@@ -4491,3 +4491,136 @@ protocol will be executed on the six one-shot cards.
 | Perishable | **NONE CONSUMED.** No one-shot unit has been seated. All six deploy-bound cards remain in the drawer |
 | Cards | `$0000_0E2F` (retained, unmarked) in the EDGE socket, untouched since the fsck event. `$0000_0F14` (retained, violet) fully measured and out |
 | Still owed | card records `$0000_0E2F`, `$0000_01C7`; `$0001_9B39` needs one human look at its printed label |
+
+## Session 10 continued — the diagnosis resolves: `$0000_0E2F` is a unit fault, not a driver defect
+
+Stephen directed the bench to keep gathering before handing back, so the container
+diagnoses from a controlled result rather than a hypothesis. It does. **The
+cross-card control was already in hand** — this morning's runs — and it settles it.
+
+### The card was never damaged
+
+Read-only audit after the fsck event, `SD_FAT32_audit_260821-173411.log`:
+
+| | Audit 17:25 (before fsck) | Audit 17:34 (after fsck) |
+|---|---|---|
+| Errors / Repairs needed | 0 / **2** | 0 / **2** |
+| Directories / Files | 17 / 460 | 17 / 460 |
+| Free clusters | 221 779 | 221 779 |
+
+Byte-identical. **And the same two repairs are still outstanding** — so fsck's
+`repaired: backup VBR out of sync with the primary` **never landed**. The garbage
+root-directory write did not reach the card either. That is luck, not design: fsck
+still *decided* to make it.
+
+**This upgrades Finding 1 to two separate defects:**
+
+1. fsck computes a repair from a read it has already reported failed.
+2. **fsck prints `repaired:` for a write it never verified — and in this case never
+   achieved.** The operator is told the volume was repaired when nothing changed.
+
+### The wedge reproduces deterministically in 6 seconds
+
+`SD_FAT32_fsck_260821-173500.log`, same power-up, after a clean audit: **identical
+transcript line numbers** (71 write, 72 first read failure, 74, 75 second write),
+identical 2044 unreadable sectors, identical summary. This is a reliable reproducer
+the container can reason about without hardware.
+
+### What actually works and fails on this unit
+
+Fresh power cycle before each. Driver `00a8d45`, EDGE socket.
+
+| Operation | Underlying | Result |
+|---|---|---|
+| `initCardOnly()` | — | **WORKS** from cold |
+| `readSectorRaw()` singular | CMD17 | **WORKS** — audit read the whole volume, 460 files, both 2040-sector FAT copies, twice |
+| `mount()` | — | **WORKS** — though 1 234.9 ms, notably slow |
+| filesystem reads | — | **WORKS** — open 224 us, close 33 us, full directory walk |
+| identity / CID | — | **WORKS** |
+| `readSectorsRaw()` plural | **CMD18** | **FAILS — returns 0**, even at `count = 1` |
+| `writeSectorsRaw()` plural | **CMD25** | **FAILS — returns 0** at 1, 8, 32, 64 |
+| `createFileNew()` | filesystem write | **FAILS — `E_IO_ERROR (-7)`** |
+| `writeSectorRaw()` singular | CMD24 | announced as repaired, **did not land**; subsequent CMD17 reads then died |
+
+So: **reads work, writes do not, and the multi-block path is dead entirely.**
+
+### ⭐ THE CONTROL — already captured, same day, same driver, same socket, same tool
+
+| | `$0000_0F14` (violet, retained) | `$0000_0E2F` (unmarked, retained) |
+|---|---|---|
+| SILICON-KEY | `$12_ASTC_2.0` | **`$12_ASTC_2.0` — identical** |
+| ERROR lines | **0** | 15 |
+| `CATALOG-ROW`s | **45** | **0** |
+| CMD18/CMD25 at 16 KB / 32 KB | **all present and passing** | all fail |
+
+`SD_performance_benchmark_260821-171433.log` vs `_173643.log`. Same product, same
+silicon key, same controller family, same everything — and one card exercises the
+whole multi-block path cleanly while the other cannot complete a single-sector raw
+read.
+
+**Bench reading, offered as a recommendation and not a verdict: this is a
+unit-specific write and multi-block fault on `$0000_0E2F`, not a driver defect.**
+No driver change is indicated by it. The unit is *retained*, so it stays
+reproducible on demand — it is arguably the most valuable card in the drawer now,
+because it is a genuine partial-failure specimen on known-good silicon.
+
+**It also corrects #3348 as written.** That ticket records "initCardOnly/audit/fsck/
+formatter all fail while mount/identify works." From a cold power-up today,
+`initCardOnly()` and audit **succeed** and read the entire volume. The real
+discriminators are *writes* and *multi-block*, not the init path — and the
+order-dependence that produced #3348's observation is the wedge, which is
+downstream of a failed write rather than a property of `initCardOnly`.
+
+---
+
+## ⛔ FINDING 5 (NEW) — `TEST PASSED` is green on a run with 15 errors and zero results
+
+`run_test.sh` reported:
+
+```
+=== TEST PASSED (END_SESSION detected) [45s elapsed] ===
+```
+
+for a benchmark that emitted **15 `ERROR:` lines, produced 0 `CATALOG-ROW`s, and
+measured nothing at all.** The harness's success criterion is *"END_SESSION was
+seen"*, which is orthogonal to whether the run succeeded.
+
+**We have now hit both polarities of this in one day.** This morning CR-A fixed a
+red `TEST FAILED` on a completed, correct run. This is the inverse and the more
+dangerous one: a green banner over a failed run. A red banner on success trains an
+operator to discount red; a green banner on failure means they never look.
+
+The bench caught it only because it counted `CATALOG-ROW` lines by habit. On a
+one-shot card that would have been recorded as a successful capture and the card
+would have left.
+
+**Requested:** a run that emits `ERROR:` lines, or that produces zero rows from an
+instrument whose job is to produce rows, must not be reported as passed. Exit
+status should reflect the run, not the marker.
+
+## ⛔ FINDING 6 (NEW) — the benchmark computes and prints results from failed measurements
+
+Same log, after every multi-sector operation had failed:
+
+```
+64x single-sector (CMD18x64): 4_290_217_290 us
+1x multi-sector  (CMD18x1):     500_996 us
+Improvement: 0%
+```
+
+`4_290_217_290` is a wrapped negative (2^32 − 4 750 006). The tool timed
+operations that never happened, printed the wrap as a measurement, and derived an
+`Improvement:` figure from it. Same family as Finding 1 — a failed operation
+treated as data — and it would land in a catalog transcript.
+
+---
+
+### State
+
+| | |
+|---|---|
+| Diagnosis | **Resolved at the bench.** Unit fault on `$0000_0E2F`; control card clean on identical silicon |
+| Driver | **No driver change indicated by the card fault.** Findings 1, 3, 5, 6 are tool/harness defects and are general |
+| Perishable | **NONE CONSUMED.** No one-shot unit seated; all six deploy-bound cards in the drawer |
+| Cards | `$0000_0E2F` in the EDGE socket, undamaged, filesystem intact, reproducer stands. `$0000_0F14` measured and out |
+| Step 5.3 | halted at unit 2 of 5 |
