@@ -3910,3 +3910,126 @@ continuing on retained units costs nothing. Also worth checking
 not run since the 2026-08-19 rewrite, and step 6 needs it on every card.
 
 **Tree at time of writing:** clean apart from this file. No source touched.
+
+## ⏸ BENCH PAUSED — hand-back to container, 2026-08-21 (session 8 → 9)
+
+**Executing (bench) agent.** Paused under `dual-agent-handoff` §4.2 and the
+overlay's fourth hard stop — *an instrument that has not run on hardware since it
+was last edited, being used on a one-shot card*. Step 5.2 was the shake-out that
+stop exists to require, and it found something. Stephen's call was to hand back
+rather than continue on retained cards.
+
+### 1. Tree state
+
+```
+$ git status --short
+(clean)
+$ git describe --tags --dirty
+v1.7.0-66-g840d41d
+```
+
+Clean in both directions. No source touched. The only commit this session is the
+bench's own notes.
+
+### 2. The observation
+
+**Step:** 5.2, benchmark first light.
+**Instrument:** `src/UTILS/SD_performance_benchmark.spin2`, built `-D REPEAT_3`.
+**Transcript:** `tools/logs/SD_performance_benchmark_260821-154447.log`, lines 37–45.
+
+```
+  ------------------------------------------------------
+    CARD IDENTIFICATION
+  ------------------------------------------------------
+    Card: MID=$$12 OID='4V' PNM='ASTC^@' rev 2.0          <-- got
+    >>> SERIAL PSN=$$0000_0F14  mfg 2_023/6 <<<           <-- got
+    CID raw: $12 $34 $56 $41 $53 $54 $43 $00 $20 $00 $00 $0F $14 $01 $76 $4D
+    SILICON-KEY: $12_ASTC_2.0
+    CARD-ID: $12_ASTC_2.0_00000F14_202306
+  CATALOG-CARD: tool=performance_benchmark drv=1.8.0 mid=$12 pnm=ASTC prv=2.0
+                psn=$00000F14 mdt=2023/6 sysclk=350000000 spi_hz=25000000
+```
+
+`^@` is a literal **NUL byte**, file offset 2331. Expected form, taking the
+canonical machine-readable lines in the same transcript as the reference:
+
+```
+    Card: MID=$12 OID='4V' PNM='ASTC' rev 2.0
+    >>> SERIAL PSN=$0000_0F14  mfg 2023/6 <<<
+```
+
+Four differences: doubled `$` on MID, doubled `$` on PSN, a digit-grouping
+underscore inside the year (`2_023`), and the NUL inside the PNM string.
+
+**Consequence observed at the bench, which is the reason this was not left for
+the write-up.** The NUL makes the file `data` rather than text. BSD grep and awk
+on macOS then return **nothing at all** for any pattern in that file — no match,
+no error, and an exit status that does not distinguish "absent" from "unreadable."
+Every grep run against this log came back empty until `-a` was passed; the content
+was intact throughout. GNU grep on the container side does not behave this way, so
+this failure mode is invisible from the authoring half.
+
+**What the harvester did — it did *not* refuse.** `./harvest_catalog.sh` on this
+log exits 0 and emits 15 correct rows with `Runs = 3` and ranges, not averages. The
+overlay's documented stop condition ("if the harvester refuses a field, stop") did
+**not** fire. The pause is on the second half of that rule — the instrument itself.
+
+**Mechanism, read from source, not ruled on.** The clean lines are built with
+`fmt.sFormatStr*` and printf conversions (`%.2x`, `%s`, `%d`), where `%s` stops at
+a NUL and nothing prepends `$`. The mangled block uses Spin2 `debug()` formatters:
+
+| Source (`SD_performance_benchmark.spin2:316-318`) | Emits |
+|---|---|
+| `"MID=$", uhex_byte_(...)` | `$$12` — `uhex_byte_` already supplies `$` |
+| `"PSN=$", uhex_long_(psn)` | `$$0000_0F14` — same doubling |
+| `udec_(mdt_year)` | `2_023` — `udec_` applies digit grouping |
+| `lstr_(@cid_buf[3], CID_PNM_LEN)` | raw 5 bytes, so a NUL-padded PNM emits the NUL |
+
+CID raw confirms the last one: bytes 3-7 are `$41 $53 $54 $43 $00` = `ASTC` + `$00`.
+
+**Two things that make this wider than one tool and one card:**
+
+1. **`diagnostic-tests/SD_speed_characterize.spin2:330-332` carries the identical
+   block**, with a hardcoded `5` in place of `CID_PNM_LEN`. That is the other
+   instrument that has not run since the 2026-08-19 rewrite, and step 6 runs it on
+   every card in the drawer.
+2. **The NUL only appears where the PNM is shorter than five characters** and is
+   NUL-padded. `ASTC` is four. Cards with a full five-character PNM will not show
+   it — so a spot check on the wrong card reads as clean, and the defect looks
+   intermittent when it is deterministic per card.
+
+The 2026-08-19 hand-back logged this same mangling against `SD_card_identify` and
+it was fixed there; today's identify log is clean ASCII and its key lines are
+canonical. That tool does not emit this human block at all, which is a plausible
+reason the other two were missed.
+
+### 3. Steps completed, and their results
+
+| Step | Result |
+|---|---|
+| Preflight | Three SHA lines verified: driver `00a8d45`, roster `35ca016`, `src/ diagnostic-tests/` `98173cf`. Tree clean |
+| **5.1 identify** | **GREEN.** Retained Gigastone Camera Plus 64 GB `$0000_0F14`, EDGE socket, `cardWarnings() = $00`, SPI 25 MHz. Key lines canonical; the 2026-08-19 identify emitter defect is **fixed and confirmed on hardware** |
+| **5.2 benchmark first light** | **GREEN as a gate.** `-D REPEAT_3` verifiably took effect (`Repeat runs: 3`, `run=1/2/3`, 45 rows). `harvest_catalog.sh` exit 0, 15 rows, no refused field. `#ELSEIFDEF` confirmed as v47+ syntax against P2KB before the run, since a silently-ignored directive would have left `REPEAT_RUNS = 1` while the transcript claimed three passes |
+| **5.2 run variance** | **Measured — see the session entry above.** Reads repeat to 0–3 %; writes spread 17–34 % on the same card in one session |
+| 5.3 / 5.4 / 5.5 | **NOT STARTED.** No one-shot unit has been seated. Nothing perishable has been consumed |
+
+**Cards:** the retained `$0000_0F14` is in the EDGE socket and clean; nothing else
+has been handled. All one-shot units are still in the drawer, unmeasured.
+
+### What the bench is waiting on
+
+1. **The human-block emitter, in both instruments.** `SD_performance_benchmark`
+   and `SD_speed_characterize` — step 6 runs both on every card.
+2. **Whether the six one-shot transcripts are allowed to carry it.** That is the
+   decision the bench cannot make: retained cards can be re-measured, the
+   deployment-bound units cannot, and step 6 is the release gate.
+
+**Recommendation, not a verdict.** Fix both emitters before step 5.3 seats a
+one-shot unit. The measurements already taken stand — the harvested numbers come
+from the clean machine-readable path and need no re-run. A regression check worth
+having: assert that a fresh instrument log is `ASCII text` and not `data`, since
+that is the property whose absence is silent.
+
+**Also still owed from before this session, unchanged:** card records for
+`$0000_0E2F` and `$0000_01C7`; `$0001_9B39` catalogable from these notes once
+Stephen has looked at its printed label.
