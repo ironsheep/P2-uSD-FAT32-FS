@@ -3804,3 +3804,109 @@ restriction has already been withdrawn** in all four places — `CARD-CATALOG.md
 now reads *"Both sockets (v1.8.0)"* and the phrase appears nowhere in `DOCs/`. The
 container did it this session; the bench's 4i hand-back listing it as outstanding
 was stale by the time it was written.
+
+---
+
+# Round 16 step 5 — bench notes (run 2026-08-21)
+
+Executing (bench) agent. Preflight verified in three lines: driver `00a8d45`,
+regression roster `35ca016`, `src/ diagnostic-tests/` at `98173cf` (the benchmark
+vehicle only). Tree clean at `v1.7.0-65-g2507789`. Card in the **EDGE** socket.
+
+## 5.1 — identify: retained Gigastone Camera Plus 64 GB `$0000_0F14`
+
+`tools/logs/SD_card_identify_260821-154338.log`
+
+```
+L1: Gigastone OEM ASTC SDXC 58GB [FAT32] SD 6.x rev2.0 SN:$0000_0F14 2023/06
+L2: Class 10, U3, V30, SPI 25 MHz  [P2FMTER]
+L3: CSD claims TRAN_SPEED = 25 MHz; cardWarnings() = $00
+SILICON-KEY: $12_ASTC_2.0
+CARD-ID:     $12_ASTC_2.0_00000F14_202306
+```
+
+The violet-marked catalogued unit, as intended for first light — not its unmarked
+twin `$0000_0E2F` (the open #3348 raw-init card).
+
+**The 2026-08-19 identify emitter defect is FIXED and confirmed on hardware.** The
+key lines are canonical; the log is clean ASCII throughout. That was a stated
+precondition for the one-shot captures.
+
+## 5.2 — benchmark first light since the 2026-08-19 rewrite: PASSED
+
+`./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D REPEAT_3 -t 480`
+→ `tools/logs/SD_performance_benchmark_260821-154447.log`, 41 s, END_SESSION clean.
+
+**The new build defines work.** `-D REPEAT_3` produced `Repeat runs: 3` and
+`run=1/2/3` across 45 `CATALOG-ROW` lines. `#ELSEIFDEF` verified against P2KB as
+v47+ syntax before the run (PNut-TS v1.55.3), because a directive that silently
+no-ops would have left `REPEAT_RUNS = 1` while the transcript claimed three passes.
+
+**`harvest_catalog.sh` accepted the log — exit 0, 15 rows, no refused field.** The
+`Runs` column reads 3 and spreads print as ranges, never averaged. The overlay's
+stop condition did not fire; the gate protecting the one-shot cards is green.
+
+### Result worth carrying into step 5.3: this card's spread is asymmetric
+
+Same card, same session, three passes:
+
+| Traffic | Bytes | Spread | Width |
+|---|---:|---|---:|
+| raw_read | 32768 | 2024 KB/s flat | **0 %** |
+| raw_read | 512 | 735–754 KB/s | 3 % |
+| file_write | 4096 | 233–273 KB/s | 17 % |
+| raw_write | 512 | 327–399 KB/s | **22 %** |
+| file_write | 32768 | 360–481 KB/s | **34 %** |
+
+Reads repeat to within a few percent; writes do not. So on this card class an n=1
+**write** delta below roughly 35 % is inside one unit's own run-to-run spread and
+cannot be attributed to the unit — which is exactly what step 5.2 exists to
+establish before step 5.3 compares instances. Read deltas are trustworthy at n=1.
+
+This bears directly on the Lexar red +44 % write claim that step 5.4 is meant to
+test: 44 % is only just outside the spread measured here on a different product.
+
+## ⚠ FINDING — benchmark human-readable card block still carries the old mangling
+
+Not a harvester problem and not a data problem: the machine-readable lines the
+harvester consumes are canonical.
+
+```
+CATALOG-CARD: tool=performance_benchmark drv=1.8.0 mid=$12 pnm=ASTC prv=2.0
+              psn=$00000F14 mdt=2023/6 sysclk=350000000 spi_hz=25000000   ← clean
+SILICON-KEY: $12_ASTC_2.0                                                 ← clean
+```
+
+But the *human* block in the same transcript is still in the pre-fix form that was
+logged against `SD_card_identify` on 2026-08-19:
+
+```
+Card: MID=$$12 OID='4V' PNM='ASTC<NUL>' rev 2.0
+>>> SERIAL PSN=$$0000_0F14  mfg 2_023/6 <<<
+```
+
+Doubled `$`, the digit-grouping underscore inside the date (`2_023/6`), and a
+literal **NUL byte** at file offset 2331, inside the PNM string. The 2026-08-19 fix
+reached the machine-readable emitters and this block was missed — `SD_card_identify`
+looked fully fixed because it does not emit this block at all.
+
+**Why the NUL is the part that matters, and why it is worse than cosmetic.** It
+makes the file `data` rather than text, and BSD grep/awk on macOS then return
+**nothing at all — no match, no error, exit status hiding it**. Every grep I ran
+against this log came back empty until I passed `-a`; the file was fine the whole
+time. A future reader of a one-shot transcript gets silence and no indication that
+silence is wrong. The container's Linux grep does not behave this way, so this is
+invisible from that side.
+
+Impact today is bounded: the harvested table is correct, and every number above is
+good. Impact tomorrow is not: the three deploy-bound Camera Plus units, the two
+Lexar reds and the one SanDisk Extreme produce transcripts that cannot be
+re-created, and they would carry the NUL permanently.
+
+**Recommendation (bench does not decide this):** fix the benchmark's human block
+before step 5.3 seats a one-shot unit. Retained cards can be re-measured, so
+continuing on retained units costs nothing. Also worth checking
+`SD_speed_characterize` for the same block — it is the other instrument that has
+not run since the 2026-08-19 rewrite, and step 6 needs it on every card.
+
+**Tree at time of writing:** clean apart from this file. No source touched.
