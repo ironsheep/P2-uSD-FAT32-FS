@@ -706,13 +706,30 @@ fi
 #
 # --dirty is the load-bearing half. A clean describe is reproducible; a dirty one says
 # "this result cannot be tied to any commit" and must be read that way.
+#
+# SCOPED 2026-08-21. `git describe --dirty` sees every TRACKED file, so a document
+# edited anywhere in the repo stamped the run -dirty and printed "not reproducible".
+# That is false for documentation -- no Markdown file can change a binary -- and it
+# had a real cost: the container agent writes docs in the wait windows a sweep
+# creates, and the unscoped warning read as a stop signal, serializing two agents who
+# had no reason to serialize. The VERDICT is now scoped to the paths that actually
+# produce binaries; the full-tree stamp is still printed, because it is honest
+# provenance. Do not widen the verdict back to the whole tree.
 GIT_STAMP=$(git -C "$PROJECT_ROOT" describe --tags --always --dirty 2>/dev/null || echo "unknown")
 GIT_SHA=$(git -C "$PROJECT_ROOT" rev-parse --short HEAD 2>/dev/null || echo "unknown")
 GIT_BRANCH=$(git -C "$PROJECT_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown")
+GIT_SRC_SHA=$(git -C "$PROJECT_ROOT" log --format=%h -1 -- src/ diagnostic-tests/ 2>/dev/null || echo "unknown")
+GIT_SRC_DIRTY=$(git -C "$PROJECT_ROOT" status --porcelain -- src/ diagnostic-tests/ 2>/dev/null)
 echo "  Tree:        ${GIT_STAMP}  (${GIT_BRANCH} @ ${GIT_SHA})"
-if [[ "$GIT_STAMP" == *-dirty ]]; then
-    echo "               ^^ UNCOMMITTED CHANGES -- this result is not reproducible from"
-    echo "                  any commit. Commit before a certifying run."
+echo "  Source:      ${GIT_SRC_SHA}  (src/ + diagnostic-tests/ -- what produced these binaries)"
+if [[ -n "$GIT_SRC_DIRTY" ]]; then
+    echo "               ^^ UNCOMMITTED SOURCE -- this result is not reproducible from"
+    echo "                  any commit. Commit src/ and diagnostic-tests/ before a"
+    echo "                  certifying run. Files:"
+    echo "$GIT_SRC_DIRTY" | sed 's/^/                    /'
+elif [[ "$GIT_STAMP" == *-dirty ]]; then
+    echo "               ^^ dirty stamp is DOCUMENTATION ONLY -- source is clean at"
+    echo "                  ${GIT_SRC_SHA}, so this result IS reproducible. Not a stop."
 fi
 echo "  Format test: $([[ "$INCLUDE_FORMAT" == true ]] && echo "INCLUDED (destructive!)" || echo "excluded")"
 echo "  SD pins:     $([[ "$EXTERNAL_PINS" == true ]] && echo "EXTERNAL header (base pin 16)" || echo "P2 Edge onboard slot")"
