@@ -123,10 +123,11 @@ One physical card has been measured moving up to **3x between rounds**, with 6x
 dispersion inside a single measurement loop, while another arm on the same card
 repeated to 0.3%. So:
 
-1. **Repeat one card several times first.** Set `REPEAT_RUNS` in
-   `SD_performance_benchmark.spin2` above 1; every emitted row carries its run
-   number and the harvested table shows the spread as a **range, never an
-   average**.
+1. **Repeat one card several times first.** Build with `-D REPEAT_3` (or
+   `-D REPEAT_2` / `-D REPEAT_5`); every emitted row carries its run number and the
+   harvested table shows the spread as a **range, never an average**. `pnut-ts -D`
+   defines a symbol and cannot pass a value, which is why the useful counts are
+   named rather than numeric. Do not edit `REPEAT_RUNS` in the source.
 2. **Only then compare instances.** Comparing five cards of one model before the
    run-to-run spread is known attributes run noise to units.
 3. **Order may matter.** A card's first run can differ from its later ones, so
@@ -259,11 +260,16 @@ the catalog conflates "slow card" with "card the driver had to detune."
 ### 5. Performance benchmark — second sysclk (250 MHz)
 
 ```bash
-# Edit _CLKFREQ from 350_000_000 to 250_000_000 in:
-#   src/UTILS/SD_performance_benchmark.spin2
-./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -t 180
-# Restore _CLKFREQ to 350_000_000 when done
+./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D SYSCLK_250 -t 180
 ```
+
+> **Build the arm; do not edit the constant.** Until 2026-08-21 this step said to
+> hand-edit `_CLKFREQ` and restore it afterwards. That had two faults. It required a
+> source edit at the bench, which the bench agent is not permitted to make
+> (`dual-agent-handoff` §4.2), and *"restore when done"* is a manual step whose
+> omission is silent — every later row would carry the wrong sysclk and read as
+> correct data. `-D SYSCLK_250` cannot be left on by accident, because it lives in
+> the command rather than in the file.
 
 - Same throughput categories, lower sysclk
 - Per-card data sheet records both rows: `350 MHz` and `250 MHz`
