@@ -44,169 +44,87 @@ The one line worth repeating here, because it is the one that gets skipped:
 
 ## ▶ SESSION STATE — read this before anything
 
-*Updated by the container agent at each handback. Bench: confirm the SHA first.*
+*Updated by the container agent at each handback. Bench: confirm the SHAs first.*
 
 | | |
 |---|---|
-| **Source SHA to run** | **`98173cf`** — verify with `git log --oneline -1 -- src/ diagnostic-tests/`. **It moved since your 4j** — see the three-line check below |
-| **PROVE IT IN THREE LINES** | `git log -1 --oneline -- src/micro_sd_fat32_fs.spin2` → **`00a8d45`**, driver untouched. `git log -1 --oneline -- src/regression-tests/` → **`35ca016`**, roster untouched. `git log -1 --oneline -- src/ diagnostic-tests/` → **`98173cf`**, which is the benchmark vehicle and nothing else. Do not take this on trust — the three lines take five seconds |
-| **What changed** | **`SD_performance_benchmark.spin2`'s two catalog knobs are now build-time defines** — your finding, fixed (see ⛏ below). Plus documents, and `run_regression.sh`'s provenance banner (see 🔧). Neither the driver nor any regression suite was touched |
-| **What it invalidated** | ⭐ **NOTHING.** The source SHA moved, but only for a **measurement vehicle under `src/UTILS/`** — not the subject under test. Your **535 / 0 on both geometries stands** as the certification of `00a8d45`. No re-run, no re-baseline |
-| **Roster** | **535 / 0**, both geometries, clean closing audits — established by you at 4j on 2026-08-20 |
-| **Tree** | **Source is committed at `98173cf` — that is the only half that gates a run.** Documentation is in flight and always will be while the container works; `run_regression.sh` now says so itself (below). Do **not** pause for it |
-| **Resume at** | ▶ **Step 5 — 16e, the multi-card sweeps. THE HOLD IS RELEASED** (see below). Step 6 follows in the same session if time allows |
+| **Source SHA to run** | **`746009d`** — `git log --oneline -1 -- src/ diagnostic-tests/` |
+| **PROVE IT IN THREE LINES** | `git log -1 --oneline -- src/micro_sd_fat32_fs.spin2` → **`00a8d45`**, driver untouched. `git log -1 --oneline -- src/regression-tests/` → **`35ca016`**, roster untouched. `git log -1 --oneline -- src/ diagnostic-tests/` → **`746009d`**, the two measurement instruments and nothing else |
+| **What changed** | **Both card-block emitters fixed — your finding.** `SD_performance_benchmark` and `SD_speed_characterize` no longer emit a NUL, a doubled `$`, or a grouped year. Plus a NUL guard on captured logs in `run_test.sh` |
+| **What it invalidated** | ⚠ **Not your measurements — your shake-out.** The 5.2 numbers stand; they came through the machine-readable path, which was already correct. But **both instruments have now been edited since they last ran on hardware**, so the overlay's fourth hard stop applies to them again. Re-establish it on the retained card before any one-shot unit. Your **535 / 0 certification is untouched** |
+| **Roster** | **535 / 0**, both geometries — established by you at 4j, unaffected by any of this |
+| **Tree** | Clean and committed at `746009d`. Documentation will go dirty again while the container works; `run_regression.sh` says so itself and it is **not a stop** |
+| **Resume at** | ▶ **Step 5.2 re-shake on the retained `$0000_0F14`** (41 s), then **5.2b** for `SD_speed_characterize`, then **5.3** |
 
-### Container hand-back, session 7 → 8
+### Container hand-back, session 8 → 9
 
-**Nothing was owed to you from 4j — it closed clean. This hand-back exists to
-release the step 5 hold and to say why the order is 5 before 6.**
+**You were right to stop, and the fix was wider than the one tool you were
+holding.** Nothing perishable was spent finding it, which is what the shake-out
+gate is for.
 
-#### ⚠ What this change invalidated *(protocol item 4)*
+#### ✅ Your finding — fixed in both instruments
 
-**Nothing.** The source SHA **did** move this time — to `98173cf` — so read this
-rather than skimming it. What moved is `src/UTILS/SD_performance_benchmark.spin2`,
-a **measurement vehicle**, not the subject under test. The driver is still
-`00a8d45` and the regression suites are still `35ca016`, so your **535 / 0 on both
-geometries is the live certification** and nothing re-runs. The three `git log`
-lines in the table above prove all of that in five seconds; run them.
+Four defects in two lines, and I checked the formatter semantics against P2KB
+rather than taking them from your report alone — your reading was exact:
 
-*Two changes are called out separately below because §4.4 makes an instrument
-behaving differently from its documentation a hard stop: the benchmark now takes
-build defines, and `run_regression.sh` prints an extra banner line. Neither changes
-a measurement.*
-
-#### ✅ Answers to your two observations
-
-**1. "Six gates" versus seven `check_*.sh` scripts — you were right, and it is
-already gone.** Not fixed in response to your note: the whole handoff-protocol
-section that carried it was collapsed out of this sheet earlier the same day, and
-the rule that replaced it is the overlay's — *the gate is every `tools/check_*.sh`
-exiting clean, globbed, never counted*. Verified: the phrase appears nowhere in
-`DOCs/` now. Your report independently confirms the overlay rule was worth writing.
-
-**2. Confirming re-runs — your reading was right and the skill now says so.**
-§4.1 permits **one** confirming re-run of the *same* step, because repeating is
-not advancing, and *deterministic versus intermittent* is the single most useful
-thing a hand-back can carry. Report the count: *"4/4 identical"* and *"1 of 3"*
-are different findings. One carve-out added, and it applies to exactly what you
-did this morning: **do not re-run a step that writes when the failure suggests the
-subject is in a bad state** — `mount_tests` writes raw sectors over the FSInfo LBA,
-so a second pass can overwrite the evidence explaining the first. Capture and hand
-back on the single observation there.
-
-**3. `RUN_SHEET_DOC` pinned per campaign — closed.** §9 now makes re-pointing the
-slot part of the re-cut itself, so a closed campaign cannot leave the next session
-aimed at an archived sheet.
-
-#### ⛏ YOUR STEP-5 BLOCKER — fixed, and the procedure was the deeper fault
-
-You were right on both knobs, right that §4.2 forbade you the edit, and right to
-spend the round trip on it rather than at the socket.
-
-**`SD_performance_benchmark.spin2` now takes both as build defines**, following the
-pattern you named from `SD_socket_shmoo` and `SD_phase_sweep_test`:
-
-| Define | Effect |
+| What | Why |
 |---|---|
-| *(none)* | 350 MHz, `REPEAT_RUNS = 1` — **defaults unchanged**, an unguarded build produces exactly what it did before |
-| `-D SYSCLK_250` | the catalog's second arm at 250 MHz |
-| `-D REPEAT_2` / `-D REPEAT_3` / `-D REPEAT_5` | 2, 3 or 5 passes over the full measurement set |
+| `$$12`, `$$0000_0F14` | `UHEX_BYTE_` / `UHEX_LONG_` **already supply the `$`**; the literal `$` in the string doubled it |
+| `2_023/6` | `UDEC_` applies digit grouping |
+| `ASTC<NUL>` | `LSTR_` emits a fixed byte count, so a PNM shorter than five characters emits its NUL padding |
 
-Counts are named rather than numeric because `pnut-ts -D` defines a symbol and
-cannot carry a value — exactly as you said. Seven combinations compiled in the
-container, including stacked with `SD_PINS_EXTERNAL`. `check_style.sh` green.
+**Both human blocks now build through `sFormatStr` like every other line in these
+tools**, via a shared `buildCidKeys()` that produces the NUL-terminated,
+space-trimmed keys — which also removes the last inline copy of the trim in each
+file. `SD_speed_characterize` carried the identical block with a hardcoded `5`, as
+you said; it is fixed the same way.
 
-**The deeper fault was `CATALOG-PROCEDURE.md` §5, which told you to hand-edit
-`_CLKFREQ` and restore it afterwards.** That instruction forced a forbidden edit,
-and *"restore when done"* is a manual step whose omission is **silent** — every
-later row would carry the wrong sysclk and be indistinguishable from correct data
-in the harvested table. The procedure now builds the arm instead; a define cannot
-be left on by accident because it lives in the command, not the file.
+*What made this ours to find and not yours to fix:* both files have carried the
+comment *"built with sFormatStr, never debug()'s formatters"* above their line
+buffers since 2026-08-19. The rule was already written down and the human block
+violated it. `SD_card_identify` — the tool the 08-19 fix was verified on — does not
+emit this block at all, which is why it read as fully fixed.
 
-*No change was needed for the harvest:* the `CARD-ID` key line already emits
-`sysclk=`, so the two arms stay distinguishable after harvesting. `HIGH_SPEED` and
-`SD_PINS_EXTERNAL` were already guarded, as you found — step 6 needs nothing.
+#### 🔧 THE REGRESSION CHECK YOU ASKED FOR — `run_test.sh` now guards it
 
-#### 🔧 ONE INSTRUMENT CHANGED — read this before your first sweep
+Every captured log is checked for NUL bytes and warns loudly, naming the count.
+**A warning, not a failure:** the captured data may be perfectly good, as yours
+was, and refusing a capture is worse than flagging it.
 
-`tools/run_regression.sh` — **the tree-provenance banner only.** Nothing about what
-is built, run, or measured changed, and `src/` did not move, so **your 535
-certification stands untouched.** Flagged because §4.4 makes an instrument
-behaving differently from its documentation a hard stop, and this banner now reads
-differently.
+Worth knowing how it detects, because the obvious way is broken: **a NUL cannot be
+passed as a shell argument**, so `grep $'\x00'` silently degrades to an empty
+pattern that matches every *clean* file and misses every dirty one. The first
+version I wrote did exactly that and reported backwards on both test files.
+Detection is by byte-count difference through `tr -d`, which is portable across BSD
+and GNU — it matters that this works on your side, not mine. Both directions
+tested.
 
-**Why:** `git describe --dirty` sees every tracked file, so a Markdown edit
-anywhere printed *"this result is not reproducible from any commit."* That is false
-— no document can change a binary — and it stopped bench work yesterday when the
-container was writing docs during a sweep. The **verdict** is now scoped to
-`src/` and `diagnostic-tests/`; the full-tree stamp still prints, because it is
-honest provenance.
+#### ⚠ WHAT THIS INVALIDATED — read this before seating a card
 
-**What you will now see.** A new `Source:` line naming the SHA of the paths that
-produce binaries, then one of two verdicts:
+**Your 5.2 measurements stand.** The harvested numbers came from the
+machine-readable path, which was already canonical; no re-run is owed for the data.
 
-| Banner says | Meaning |
-|---|---|
-| `UNCOMMITTED SOURCE -- this result is not reproducible` *(plus the file list)* | **Real stop.** Hand back; the container commits before you certify |
-| `dirty stamp is DOCUMENTATION ONLY -- source is clean at <sha>, so this result IS reproducible. Not a stop.` | **Expected.** Note it in the hand-back and carry on |
+**But both instruments have been edited since they last ran on hardware**, which is
+precisely the overlay's fourth hard stop — *an instrument that has not run on
+hardware since it was last edited, being used on a one-shot card.* That stop just
+paid for itself; do not let the fix quietly re-open it. Re-shake both on the
+retained card first. It costs about a minute and it is the same gate you invoked.
 
-Both branches were exercised in the container against the live repo before this
-was handed to you. Verify on your first run that the banner prints a `Source:`
-line — if it does not, you are on a stale copy and that *is* a §4.4 stop.
+#### 📌 Your run-variance result is carried into step 5.3
 
-#### 🔓 The step 5 hold is RELEASED
-
-Stephen's standing instruction was that the parade waits until *"every remaining fix
-and its tests are specified and everything else is release-ready."* That condition is
-now met, and the reasoning that set it is what releases it:
-
-- The hold existed because **a certification run is atomic** — a driver change landing
-  after the parade would invalidate the whole sweep and burn one-shot card handling
-  for nothing.
-- **Nothing left in the queue touches the driver.** What remains on the container side
-  is documentation: stale `v1.7.1` references in two shipping docs, card records,
-  a voice pass, and the round-16 closeout. None of it can move `src/`.
-- Therefore the parade **cannot** be invalidated by what is left, and the 535
-  certification stands into it.
-
-#### Why step 5 runs before step 6
-
-Both were always in this order on this sheet; here is the reasoning, because it
-decides what to do if the session runs short:
-
-1. **Step 5 contains the benchmark's first light** since the 2026-08-19 rewrite, and
-   it is deliberately on a **retained** card. Finding an emitter or harvester fault
-   there costs a re-run; finding it on a one-shot card costs the measurement
-   permanently. Step 5 protects step 6.
-2. **Step 6's cards are all retained. Step 5's are not.** The Lexar reds and the
-   Camera Plus units bound for deployment do not come back. Perishable first.
-3. **Step 6's rows are n=1 per card.** Step 5 is what says how much an n=1 row is
-   worth — run variance first, then instance variance. Without it the catalog cannot
-   distinguish a card-to-card difference from one unit's spread.
-
-**If the session runs short, stop after step 5 and hand back.** Step 6 on a fresh
-session loses nothing; a half-captured one-shot card loses everything.
-
-#### Still open — and it needs Stephen, not the bench
-
-**Card record for Cloudisk #2 `$0001_9B39`.** Its identity is fully captured in your
-notes and needs no card handling. What it needs is **one human look at its printed
-label** — whether card #2's text is identical to the catalogued Cloudisk's — because
-`check_card_labels.sh` enforces the label master. Do it while the cards are out.
-
-*Settled since the last hand-back, so it is no longer on anyone's list:* the
-**control-arm decision is closed**. No debug-only quiesce-disable knob will be built.
-A control arm is a one-line scratch build if one is ever wanted, and a third instance
-of a single controller design would add nothing. Case-study §11 keeps its
-per-card limitation wording as it stands.
+Your asymmetry finding — reads repeating to 0–3 %, writes spreading 17–34 % on one
+card in one session — is now the acceptance rule for 5.3 and 5.4, written into
+those steps. It is exactly what 5.2 existed to produce, and it lands directly on
+the Lexar red **+44 % write** claim that 5.4 is meant to test: 44 % is only just
+outside the spread you measured on a different product.
 
 ### Earlier hand-backs — completed, and deliberately not kept here
 
-Sessions 1 → 2, 2 → 3 and 6 → 7 are done and their instructions are spent. They are
-removed rather than demoted, because a superseded hand-back is not harmless: the
-session 1 → 2 block still ended "continue at **step 2**", which is now the one step
-that must **not** run, and a bench agent skimming for its next command could act on
-it.
+Sessions 1 → 2, 2 → 3, 6 → 7 and 7 → 8 are done and their instructions are spent.
+They are removed rather than demoted, because a superseded hand-back is not
+harmless: the session 1 → 2 block still ended "continue at **step 2**", which is now
+the one step that must **not** run, and a bench agent skimming for its next command
+could act on it.
 
 The history is in git (`git log --oneline DOCs/Plans/ROUND-16-RUN-SHEET.md`) and in
 the bench's own record, `SOCKET-SHMOO-RUN-NOTES.md`. What survived from those
@@ -222,14 +140,19 @@ cd tools
 A sweep run under a stale version constant mislabels every row it produces, and
 the mislabelling is indistinguishable from correct data afterwards.
 
-**First-light status, current as of 4j (2026-08-20).** The driver is certified on
-hardware at **535 / 0 on both geometries**, and `SD_card_identify` is verified end
-to end, emitter through harvester.
-**`SD_performance_benchmark` and `SD_speed_characterize` have still not run since
-their 2026-08-19 rewrite** — their identity and CATALOG lines were fixed alongside
-`SD_card_identify` but only that one has been proven on a card. Expect first-light
-friction at step 5, and run one throwaway benchmark through `harvest_catalog.sh`
-before any one-shot card goes in the socket.
+**First-light status, current as of session 8 (2026-08-21).** The driver is certified
+on hardware at **535 / 0 on both geometries**. `SD_card_identify` is verified end to
+end, emitter through harvester.
+
+**`SD_performance_benchmark`** ran at 5.2 and its machine-readable path is proven —
+`harvest_catalog.sh` took the log, exit 0, no refused field. Its *human* card block
+was found mangled and has since been **fixed but not yet re-run**.
+**`SD_speed_characterize`** still has **never** run since its 2026-08-19 rewrite,
+and it has now been edited too.
+
+So both instruments are again in the state the fourth hard stop names — *edited
+since they last ran on hardware*. **5.2r and 5.2b re-establish that on the retained
+card, and they come before any one-shot unit is seated.**
 
 ---
 
@@ -296,44 +219,86 @@ unnecessary. The decision rule and the full cost estimate are in the punch-list 
 
 ---
 
-## Step 5 — 16e: multi-card, run variance BEFORE instance variance ◀ **START HERE**
+## Step 5 — 16e: multi-card, run variance BEFORE instance variance — ▶ IN PROGRESS
 
-> **🔓 THE HOLD IS RELEASED (2026-08-21).** It existed because a certification run is
-> atomic and a later driver change would invalidate the whole parade. **Nothing left
-> in the queue touches the driver** — what remains on the container side is
-> documentation — so the parade can no longer be invalidated by it, and your 535
-> certification stands into it. Rationale in the session 7 → 8 hand-back above.
-
+*Hold released 2026-08-21 and acted on; 5.1 and 5.2 are done. **Start at 5.2r.***
 
 **Order is not optional.** One physical card has moved up to 3× between rounds, so
 a card-to-card delta means nothing until the same-card spread is known.
 
-1. **Identify every unit first.** Same label ≠ same silicon — Gigastone labels sit
-   on four different MIDs here. If the five Camera Plus units split across silicon
-   keys, that is a *better* result, not a spoiled one, but we must know which
-   experiment we are running.
-2. **Run variance:** one Gigastone, repeat passes built in — **no source edit.**
+### 5.1 — Identify every unit — ✅ DONE (session 8)
 
-   ```bash
-   ./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D REPEAT_3 -t 180
-   ```
+Retained Gigastone Camera Plus 64 GB `$0000_0F14`, EDGE socket, `cardWarnings() = $00`,
+SPI 25 MHz, key lines canonical. The 2026-08-19 identify emitter defect is **fixed
+and confirmed on hardware**.
 
-   **This is also the benchmark's first light since its 2026-08-19 rewrite** — it is
-   a *retained* card, so put it in the socket before any one-shot unit and feed its
-   log to `harvest_catalog.sh`. If the harvester refuses a field, stop: that is the
-   emitter fix incomplete, and it must be right before a card you cannot re-measure.
+Same label ≠ same silicon — Gigastone labels sit on four different MIDs here. Identify
+each remaining unit as it is seated.
 
-   Use `-D REPEAT_5` on a card that shows wide dispersion. The second catalog arm is
-   `-D SYSCLK_250`; the pair per card is still 350 + 250, and both arms may carry
-   `-D REPEAT_n`. Every emitted row carries its run number, so the harvested table
-   shows the spread as a **range, never an average**.
-3. **Instance variance:** all 5 Camera Plus. n=5 is the only set that can show a distribution.
-4. **The 3 Lexar reds — not optional.** The Lexar red is one of the three H2 cards
-   and the clean-win case (+47% reads, +44% writes). Every H2 conclusion is **n=1
-   per card** and is about to inform a shipped default. This says whether that
-   +44% belongs to the product or to one unit.
-5. **The 2 SanDisk Extremes.** Cannot show a distribution; will catch a gross
-   outlier cheaply. Lowest priority.
+### 5.2 — Run variance — ✅ MEASURED (session 8)
+
+`-D REPEAT_3` verifiably took effect; `harvest_catalog.sh` exit 0, 15 rows, no
+refused field. **The spread is asymmetric and this is now an acceptance rule:**
+
+| Traffic | Spread on one card, one session |
+|---|---|
+| reads | **0–3 %** — an n=1 read delta is trustworthy |
+| writes | **17–34 %** — an n=1 write delta below ~35 % is inside one unit's own noise |
+
+### 5.2r — RE-SHAKE the benchmark ◀ **START HERE** (about 41 s)
+
+Both emitters were edited after your session, so the shake-out has to be
+re-established before any one-shot unit — same hard stop you invoked, do not let
+the fix quietly re-open it.
+
+```bash
+./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D REPEAT_3 -t 180
+```
+
+Retained `$0000_0F14`. **Expect:**
+
+- `Card: MID=$12 OID='4V' PNM='ASTC' rev 2.0` — single `$`, no `<NUL>`
+- `>>> SERIAL PSN=$0000_0F14  mfg 2023/6 <<<` — single `$`, **`2023` not `2_023`**
+- **No NUL warning** from `run_test.sh` after the capture
+- `file tools/logs/<newest>.log` reports **ASCII text**, not `data`
+- A bare `grep PNM tools/logs/<newest>.log` — no `-a` — now returns the line
+
+**If the NUL warning fires, stop.** The emitter fix is incomplete and a one-shot
+transcript would carry it permanently.
+
+### 5.2b — Shake out `SD_speed_characterize` too (retained card)
+
+You flagged it and you were right: it carries the identical block, it has not run
+on hardware since its 2026-08-19 rewrite, it has now been edited again, and **step 6
+runs it on every card in the drawer**.
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_speed_characterize.spin2 -t 300
+```
+
+Same expectations as 5.2r. Feed the log to `harvest_catalog.sh` as well — that
+proves the whole path before step 6 depends on it.
+
+### 5.3 — Instance variance: all 5 Camera Plus
+
+n=5 is the only set that can show a distribution. **Apply 5.2's acceptance rule:**
+report write deltas below ~35 % as *inside run-to-run spread*, not as unit
+differences. Read deltas stand at n=1.
+
+### 5.4 — The 3 Lexar reds — not optional
+
+The Lexar red is one of the three H2 cards and the clean-win case (+47 % reads,
+**+44 % writes**). Every H2 conclusion is n=1 per card and is about to inform a
+shipped default.
+
+**Your 5.2 result bears directly on this:** +44 % is only just outside the write
+spread measured on a different product. If the Lexar's own run-to-run spread is
+comparable, the +44 % claim does not survive n=1 — so take `-D REPEAT_3` on at
+least one Lexar red rather than a single pass.
+
+### 5.5 — The 2 SanDisk Extremes
+
+Cannot show a distribution; will catch a gross outlier cheaply. Lowest priority.
 
 **THE DEPLOYMENT-BOUND UNITS ARE A ONE-SHOT.** Only the retained cards stay — the
 rest are deployed and do not come back. Capture *everything* while they are in the
@@ -394,7 +359,7 @@ spanning two driver versions.
 
 **Outstanding**
 
-- [ ] ▶ **Step 5** — run variance measured before instance variance; one-shot cards fully captured
+- [~] **Step 5** — ▶ in progress. 5.1 identify ✅, 5.2 run variance ✅ *(reads 0–3 %, writes 17–34 %)*. **5.2r / 5.2b re-shake next**, then 5.3–5.5; one-shot cards not yet seated
 - [ ] **Step 6** — catalog tables harvested, single driver-version banner 🔴 **RELEASE GATE**
 - [ ] Card records for the two uncatalogued retained Gigastones (`$0000_0E2F`, `$0000_01C7`), plus `$0001_9B39` — that last one needs **one human look at its printed label**
 
