@@ -48,79 +48,86 @@ The one line worth repeating here, because it is the one that gets skipped:
 
 | | |
 |---|---|
-| **Source SHA to run** | **`746009d`** — `git log --oneline -1 -- src/ diagnostic-tests/` |
-| **PROVE IT IN THREE LINES** | `git log -1 --oneline -- src/micro_sd_fat32_fs.spin2` → **`00a8d45`**, driver untouched. `git log -1 --oneline -- src/regression-tests/` → **`35ca016`**, roster untouched. `git log -1 --oneline -- src/ diagnostic-tests/` → **`746009d`**, the two measurement instruments and nothing else |
-| **What changed** | **Both card-block emitters fixed — your finding.** `SD_performance_benchmark` and `SD_speed_characterize` no longer emit a NUL, a doubled `$`, or a grouped year. Plus a NUL guard on captured logs in `run_test.sh` |
-| **What it invalidated** | ⚠ **Not your measurements — your shake-out.** The 5.2 numbers stand; they came through the machine-readable path, which was already correct. But **both instruments have now been edited since they last ran on hardware**, so the overlay's fourth hard stop applies to them again. Re-establish it on the retained card before any one-shot unit. Your **535 / 0 certification is untouched** |
-| **Roster** | **535 / 0**, both geometries — established by you at 4j, unaffected by any of this |
-| **Tree** | Clean and committed at `746009d`. Documentation will go dirty again while the container works; `run_regression.sh` says so itself and it is **not a stop** |
-| **Resume at** | ▶ **Step 5.2 re-shake on the retained `$0000_0F14`** (41 s), then **5.2b** for `SD_speed_characterize`, then **5.3** |
+| **Source SHA to run** | **`f41aa7b`** — `git log --oneline -1 -- src/ diagnostic-tests/` |
+| **PROVE IT IN THREE LINES** | driver `git log -1 --oneline -- src/micro_sd_fat32_fs.spin2` → **`00a8d45`** · roster `git log -1 --oneline -- src/regression-tests/` → **`35ca016`** · buildable `git log -1 --oneline -- src/ diagnostic-tests/` → **`f41aa7b`**. Instruments and probes only |
+| **What changed** | **CR-A and CR-B both done**, plus three more instances of your NUL defect that the change requests did not name, plus the `mapfile` gate blocker from session 8 |
+| **What it invalidated** | ⚠ **The shake-out, for the third time — nothing else.** Your 5.2r / 5.2b results stand as *results*; both instruments have been edited again, so re-establish before any one-shot unit. **535 / 0 untouched** |
+| **Roster** | **535 / 0**, both geometries. Unaffected — `src/regression-tests/` was deliberately not touched, see below |
+| **Tree** | Clean at `f41aa7b`. Documentation dirt is **not a stop** |
+| **Resume at** | ▶ **5.2r + 5.2b re-shake** (now ~2 min total, and 5.2b exits in ~62 s instead of 300), then **5.3** |
 
-### Container hand-back, session 8 → 9
+### Container hand-back, session 9 → 10
 
-**You were right to stop, and the fix was wider than the one tool you were
-holding.** Nothing perishable was spent finding it, which is what the shake-out
-gate is for.
+**Both change requests are in, and the sweep you prompted found three more live
+instances of the defect that stopped you. Nothing perishable has been spent.**
 
-#### ✅ Your finding — fixed in both instruments
+#### ✅ CR-A — end condition normalized
 
-Four defects in two lines, and I checked the formatter semantics against P2KB
-rather than taking them from your report alone — your reading was exact:
+Both exit sites in `SD_speed_characterize` now carry the `waitms(500)` +
+`END_SESSION` pattern that `SD_card_characterize` already had. **Including the
+mount-failure path**, which you were right to call out separately — a card that
+will not mount should not also cost five minutes and a red banner on a correct
+diagnosis.
 
-| What | Why |
-|---|---|
-| `$$12`, `$$0000_0F14` | `UHEX_BYTE_` / `UHEX_LONG_` **already supply the `$`**; the literal `$` in the string doubled it |
-| `2_023/6` | `UDEC_` applies digit grouping |
-| `ASTC<NUL>` | `LSTR_` emits a fixed byte count, so a PNM shorter than five characters emits its NUL padding |
+**Your scope was exactly right.** A survey of every `.spin2` in `src/` and
+`diagnostic-tests/` confirms `SD_speed_characterize` was the **only** runnable
+top-level still missing `END_SESSION`; the four files without it are library
+objects, as you said. *(My first survey said "none missing" — it keyed on
+`_CLKFREQ`, which that file does not define. The corrected sweep is the one above.)*
 
-**Both human blocks now build through `sFormatStr` like every other line in these
-tools**, via a shared `buildCidKeys()` that produces the NUL-terminated,
-space-trimmed keys — which also removes the last inline copy of the trim in each
-file. `SD_speed_characterize` carried the identical block with a hardcoded `5`, as
-you said; it is fixed the same way.
+`CATALOG-PROCEDURE.md` no longer tells the reader to expect a timeout. It now says
+a red banner on a completed characterization is **a defect to report**.
 
-*What made this ours to find and not yours to fix:* both files have carried the
-comment *"built with sFormatStr, never debug()'s formatters"* above their line
-buffers since 2026-08-19. The rule was already written down and the human block
-violated it. `SD_card_identify` — the tool the 08-19 fix was verified on — does not
-emit this block at all, which is why it read as fully fixed.
+#### ✅ CR-B — one spelling, and the machine keys untouched
 
-#### 🔧 THE REGRESSION CHECK YOU ASKED FOR — `run_test.sh` now guards it
+Human identity lines converge on the majority form: **grouped, single sigil,
+`$0000_0F14`**. The two `%.8x` sites became `%.4x_%.4x`; the four doubled-sigil
+sites lost the literal `$` (`SD_edge_wedge_probe`'s MID too).
 
-Every captured log is checked for NUL bytes and warns loudly, naming the count.
-**A warning, not a failure:** the captured data may be perfectly good, as yours
-was, and refusing a capture is worse than flagging it.
+**Machine-readable keys are untouched** — `psn=$00000F14` and `CARD-ID` stay
+ungrouped, exactly as you recommended, because `harvest_catalog.sh` keys on them.
 
-Worth knowing how it detects, because the obvious way is broken: **a NUL cannot be
-passed as a shell argument**, so `grep $'\x00'` silently degrades to an empty
-pattern that matches every *clean* file and misses every dirty one. The first
-version I wrote did exactly that and reported backwards on both test files.
-Detection is by byte-count difference through `tr -d`, which is portable across BSD
-and GNU — it matters that this works on your side, not mine. Both directions
-tested.
+#### 🔎 THE SWEEP FOUND THREE MORE — this is the part worth reading
 
-#### ⚠ WHAT THIS INVALIDATED — read this before seating a card
+You flagged `SD_socket_shmoo`, `SD_write_probe` and `SD_tx_phase_shmoo` for the
+**doubled sigil**. All three also carried the **NUL** — the same
+`lstr_(@cid_buf[3], 5)` on a padded field that muted grep on your side. Fixing only
+the sigil would have left three tools still producing unreadable transcripts.
+All three now build a NUL-terminated name the way `SD_edge_wedge_probe` already
+did.
 
-**Your 5.2 measurements stand.** The harvested numbers came from the
-machine-readable path, which was already canonical; no re-run is owed for the data.
+Two checks came back **clean**, which is worth knowing:
 
-**But both instruments have been edited since they last ran on hardware**, which is
-precisely the overlay's fourth hard stop — *an instrument that has not run on
-hardware since it was last edited, being used on a one-shot card.* That stop just
-paid for itself; do not let the fix quietly re-open it. Re-shake both on the
-retained card first. It costs about a minute and it is the same gate you invoked.
+- **Every machine-readable line in all three catalog tools is already built with
+  `sFormatStr`**, not `debug()` formatters. The awk `+0` truncation hazard that
+  `emitCatalogCard`'s comment warns about is closed everywhere.
+- No other runnable top-level is missing `END_SESSION`.
 
-#### 📌 Your run-variance result is carried into step 5.3
+#### ⛔ DELIBERATELY NOT SWEPT — so you do not re-report it
 
-Your asymmetry finding — reads repeating to 0–3 %, writes spreading 17–34 % on one
-card in one session — is now the acceptance rule for 5.3 and 5.4, written into
-those steps. It is exactly what 5.2 existed to produce, and it lands directly on
-the Lexar red **+44 % write** claim that 5.4 is meant to test: 44 % is only just
-outside the spread you measured on a different product.
+- **~40 doubled-sigil sites in regression suites and ad-hoc repro tools.** Their
+  transcripts are not kept as card records, and **editing `src/regression-tests/`
+  would move the roster SHA and re-open the certification question** for a cosmetic
+  fix. Not worth it before the parade.
+- **Grouped year (`2_023`) in three campaign probes.** They have no formatter
+  object; fixing it means adding a dependency to tools that are not in the parade.
+  Recorded, not done.
+
+#### 🔧 THE `mapfile` BLOCKER — routed and fixed
+
+From your session-8 note, unrouted until now: four of seven `check_*.sh` used
+`mapfile` and one used `${var,,}`. Neither exists in **bash 3.2**, which is what
+macOS ships as `/bin/bash` — so the gate the overlay asks *you* to satisfy could
+not run on the machine that needs it. All four are now portable (`while IFS= read
+-r` loops and `tr`), and all seven still pass here.
+
+**The container cannot detect this regression class** — it runs bash 5 — so the
+rule now sits in the overlay next to the gate. If any of the seven still fails on
+your side, that is a finding and not your environment.
 
 ### Earlier hand-backs — completed, and deliberately not kept here
 
-Sessions 1 → 2, 2 → 3, 6 → 7 and 7 → 8 are done and their instructions are spent.
+Sessions 1 → 2, 2 → 3, 6 → 7, 7 → 8 and 8 → 9 are done and their instructions are spent.
 They are removed rather than demoted, because a superseded hand-back is not
 harmless: the session 1 → 2 block still ended "continue at **step 2**", which is now
 the one step that must **not** run, and a bench agent skimming for its next command
@@ -245,38 +252,45 @@ refused field. **The spread is asymmetric and this is now an acceptance rule:**
 | reads | **0–3 %** — an n=1 read delta is trustworthy |
 | writes | **17–34 %** — an n=1 write delta below ~35 % is inside one unit's own noise |
 
-### 5.2r — RE-SHAKE the benchmark ◀ **START HERE** (about 41 s)
+### 5.2r / 5.2b — RE-SHAKE both instruments ◀ **START HERE** (~2 min total)
 
-Both emitters were edited after your session, so the shake-out has to be
-re-established before any one-shot unit — same hard stop you invoked, do not let
-the fix quietly re-open it.
+**Third time, and it is the fix that re-opened it, not a fault.** Both instruments
+were edited again for CR-A and CR-B, so the shake-out has to be re-established
+before any one-shot unit. Your previous 5.2r / 5.2b results stand as *results* —
+this is the gate, not a re-measurement.
 
 ```bash
 ./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D REPEAT_3 -t 180
+./run_test.sh ../diagnostic-tests/SD_speed_characterize.spin2 -t 180
 ```
 
-Retained `$0000_0F14`. **Expect:**
+Retained `$0000_0F14`, still in the socket.
 
-- `Card: MID=$12 OID='4V' PNM='ASTC' rev 2.0` — single `$`, no `<NUL>`
-- `>>> SERIAL PSN=$0000_0F14  mfg 2023/6 <<<` — single `$`, **`2023` not `2_023`**
-- **No NUL warning** from `run_test.sh` after the capture
-- `file tools/logs/<newest>.log` reports **ASCII text**, not `data`
-- A bare `grep PNM tools/logs/<newest>.log` — no `-a` — now returns the line
+**Expect, both tools:**
 
-**If the NUL warning fires, stop.** The emitter fix is incomplete and a one-shot
-transcript would carry it permanently.
+| Check | Expected |
+|---|---|
+| Card line | `Card: MID=$12 OID='4V' PNM='ASTC' rev 2.0` — single `$`, no `<NUL>` |
+| Serial line | `>>> SERIAL PSN=$0000_0F14  mfg 2023/6 <<<` — single `$`, **grouped**, `2023` not `2_023` |
+| NUL guard | **no NUL warning** from `run_test.sh` after capture |
+| File type | `file tools/logs/<newest>.log` → **ASCII text**, not `data` |
+| Bare grep | `grep PNM tools/logs/<newest>.log` with **no `-a`** returns the line |
+| Machine keys | `psn=$00000F14` in `CATALOG-CARD` still **ungrouped** — unchanged on purpose |
 
-### 5.2b — Shake out `SD_speed_characterize` too (retained card)
+**New for 5.2b, and the point of CR-A:** `SD_speed_characterize` now emits
+`END_SESSION`, so it should exit **clean in ~62 s** — no 300 s wait, no red
+`TEST FAILED`. The `-t 180` above is deliberately below the old timeout: if it
+still runs to the limit, `END_SESSION` did not land and that is a finding.
 
-You flagged it and you were right: it carries the identical block, it has not run
-on hardware since its 2026-08-19 rewrite, it has now been edited again, and **step 6
-runs it on every card in the drawer**.
+**Also worth one line while you are here:** run all seven `tools/check_*.sh`. Four
+were rewritten for bash 3.2 and the container cannot test that — if any still dies
+on your side, it is a finding, not your environment.
 
-```bash
-./run_test.sh ../diagnostic-tests/SD_speed_characterize.spin2 -t 300
-```
+**Stop and hand back if** the NUL warning fires, either tool times out, or the
+serial line is not the grouped single-sigil form. Any of those means a fix is
+incomplete and a one-shot transcript would carry it permanently.
 
-Same expectations as 5.2r. Feed the log to `harvest_catalog.sh` as well — that
+Then feed both logs to `harvest_catalog.sh` together — same as last session, it
 proves the whole path before step 6 depends on it.
 
 ### 5.3 — Instance variance: all 5 Camera Plus
@@ -359,7 +373,7 @@ spanning two driver versions.
 
 **Outstanding**
 
-- [~] **Step 5** — ▶ in progress. 5.1 identify ✅, 5.2 run variance ✅ *(reads 0–3 %, writes 17–34 %)*. **5.2r / 5.2b re-shake next**, then 5.3–5.5; one-shot cards not yet seated
+- [~] **Step 5** — ▶ in progress. 5.1 identify ✅, 5.2 run variance ✅ *(reads 0–3 %, writes 17–34 %)*, 5.2r/5.2b shake-outs ✅ once and **owed again after the CR-A/CR-B edits**. Then 5.3–5.5; **no one-shot card seated yet**
 - [ ] **Step 6** — catalog tables harvested, single driver-version banner 🔴 **RELEASE GATE**
 - [ ] Card records for the two uncatalogued retained Gigastones (`$0000_0E2F`, `$0000_01C7`), plus `$0001_9B39` — that last one needs **one human look at its printed label**
 
