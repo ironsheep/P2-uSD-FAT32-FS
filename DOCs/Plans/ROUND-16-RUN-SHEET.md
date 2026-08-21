@@ -48,12 +48,12 @@ The one line worth repeating here, because it is the one that gets skipped:
 
 | | |
 |---|---|
-| **Source SHA to run** | **`35ca016`** — verify with `git log --oneline -1 -- src/ diagnostic-tests/` |
-| **THE DRIVER DID NOT MOVE** | `micro_sd_fat32_fs.spin2` is **untouched** since `00a8d45`. Confirm with `git log --oneline -1 -- src/micro_sd_fat32_fs.spin2`. `HEAD` moves with every container commit — documents, and one harness banner — which is exactly why the SHA check is scoped to the source paths |
-| **What changed** | **No source. Documents, plus one harness change.** The handoff protocol moved into the `dual-agent-handoff` skill and this sheet was brought current after 4j — and `tools/run_regression.sh`'s tree-provenance **banner** was scoped (see 🔧 below). Nothing about what is built, run or measured |
-| **What it invalidated** | ⭐ **NOTHING.** No source moved, so your **535 / 0 on both geometries stands** as the certification of `00a8d45`. There is no re-run owed and no re-baseline pending |
+| **Source SHA to run** | **`98173cf`** — verify with `git log --oneline -1 -- src/ diagnostic-tests/`. **It moved since your 4j** — see the three-line check below |
+| **PROVE IT IN THREE LINES** | `git log -1 --oneline -- src/micro_sd_fat32_fs.spin2` → **`00a8d45`**, driver untouched. `git log -1 --oneline -- src/regression-tests/` → **`35ca016`**, roster untouched. `git log -1 --oneline -- src/ diagnostic-tests/` → **`98173cf`**, which is the benchmark vehicle and nothing else. Do not take this on trust — the three lines take five seconds |
+| **What changed** | **`SD_performance_benchmark.spin2`'s two catalog knobs are now build-time defines** — your finding, fixed (see ⛏ below). Plus documents, and `run_regression.sh`'s provenance banner (see 🔧). Neither the driver nor any regression suite was touched |
+| **What it invalidated** | ⭐ **NOTHING.** The source SHA moved, but only for a **measurement vehicle under `src/UTILS/`** — not the subject under test. Your **535 / 0 on both geometries stands** as the certification of `00a8d45`. No re-run, no re-baseline |
 | **Roster** | **535 / 0**, both geometries, clean closing audits — established by you at 4j on 2026-08-20 |
-| **Tree** | **Source is committed at `35ca016` — that is the only half that gates a run.** Documentation is in flight and always will be while the container works; `run_regression.sh` now says so itself (below). Do **not** pause for it |
+| **Tree** | **Source is committed at `98173cf` — that is the only half that gates a run.** Documentation is in flight and always will be while the container works; `run_regression.sh` now says so itself (below). Do **not** pause for it |
 | **Resume at** | ▶ **Step 5 — 16e, the multi-card sweeps. THE HOLD IS RELEASED** (see below). Step 6 follows in the same session if time allows |
 
 ### Container hand-back, session 7 → 8
@@ -63,14 +63,17 @@ release the step 5 hold and to say why the order is 5 before 6.**
 
 #### ⚠ What this change invalidated *(protocol item 4)*
 
-**Nothing.** Since your 4j sweeps the container has touched documents and **one
-banner in `run_regression.sh`** — not the driver, not a suite, not a compile path.
-The driver has not moved since `00a8d45`, the suites have not moved since `35ca016`,
-and your 535 / 0 on both geometries is the live certification. Start at the socket.
+**Nothing.** The source SHA **did** move this time — to `98173cf` — so read this
+rather than skimming it. What moved is `src/UTILS/SD_performance_benchmark.spin2`,
+a **measurement vehicle**, not the subject under test. The driver is still
+`00a8d45` and the regression suites are still `35ca016`, so your **535 / 0 on both
+geometries is the live certification** and nothing re-runs. The three `git log`
+lines in the table above prove all of that in five seconds; run them.
 
-*The harness change is called out separately below because §4.4 makes an instrument
-behaving differently from its documentation a hard stop, and this one now prints an
-extra line. It changes no measurement.*
+*Two changes are called out separately below because §4.4 makes an instrument
+behaving differently from its documentation a hard stop: the benchmark now takes
+build defines, and `run_regression.sh` prints an extra banner line. Neither changes
+a measurement.*
 
 #### ✅ Answers to your two observations
 
@@ -94,6 +97,35 @@ back on the single observation there.
 **3. `RUN_SHEET_DOC` pinned per campaign — closed.** §9 now makes re-pointing the
 slot part of the re-cut itself, so a closed campaign cannot leave the next session
 aimed at an archived sheet.
+
+#### ⛏ YOUR STEP-5 BLOCKER — fixed, and the procedure was the deeper fault
+
+You were right on both knobs, right that §4.2 forbade you the edit, and right to
+spend the round trip on it rather than at the socket.
+
+**`SD_performance_benchmark.spin2` now takes both as build defines**, following the
+pattern you named from `SD_socket_shmoo` and `SD_phase_sweep_test`:
+
+| Define | Effect |
+|---|---|
+| *(none)* | 350 MHz, `REPEAT_RUNS = 1` — **defaults unchanged**, an unguarded build produces exactly what it did before |
+| `-D SYSCLK_250` | the catalog's second arm at 250 MHz |
+| `-D REPEAT_2` / `-D REPEAT_3` / `-D REPEAT_5` | 2, 3 or 5 passes over the full measurement set |
+
+Counts are named rather than numeric because `pnut-ts -D` defines a symbol and
+cannot carry a value — exactly as you said. Seven combinations compiled in the
+container, including stacked with `SD_PINS_EXTERNAL`. `check_style.sh` green.
+
+**The deeper fault was `CATALOG-PROCEDURE.md` §5, which told you to hand-edit
+`_CLKFREQ` and restore it afterwards.** That instruction forced a forbidden edit,
+and *"restore when done"* is a manual step whose omission is **silent** — every
+later row would carry the wrong sysclk and be indistinguishable from correct data
+in the harvested table. The procedure now builds the arm instead; a define cannot
+be left on by accident because it lives in the command, not the file.
+
+*No change was needed for the harvest:* the `CARD-ID` key line already emits
+`sysclk=`, so the two arms stay distinguishable after harvesting. `HIGH_SPEED` and
+`SD_PINS_EXTERNAL` were already guarded, as you found — step 6 needs nothing.
 
 #### 🔧 ONE INSTRUMENT CHANGED — read this before your first sweep
 
@@ -280,11 +312,21 @@ a card-to-card delta means nothing until the same-card spread is known.
    on four different MIDs here. If the five Camera Plus units split across silicon
    keys, that is a *better* result, not a spoiled one, but we must know which
    experiment we are running.
-2. **Run variance:** one Gigastone, `REPEAT_RUNS > 1` in `SD_performance_benchmark`.
+2. **Run variance:** one Gigastone, repeat passes built in — **no source edit.**
+
+   ```bash
+   ./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D REPEAT_3 -t 180
+   ```
+
    **This is also the benchmark's first light since its 2026-08-19 rewrite** — it is
    a *retained* card, so put it in the socket before any one-shot unit and feed its
    log to `harvest_catalog.sh`. If the harvester refuses a field, stop: that is the
    emitter fix incomplete, and it must be right before a card you cannot re-measure.
+
+   Use `-D REPEAT_5` on a card that shows wide dispersion. The second catalog arm is
+   `-D SYSCLK_250`; the pair per card is still 350 + 250, and both arms may carry
+   `-D REPEAT_n`. Every emitted row carries its run number, so the harvested table
+   shows the spread as a **range, never an average**.
 3. **Instance variance:** all 5 Camera Plus. n=5 is the only set that can show a distribution.
 4. **The 3 Lexar reds — not optional.** The Lexar red is one of the three H2 cards
    and the clean-win case (+47% reads, +44% writes). Every H2 conclusion is **n=1
