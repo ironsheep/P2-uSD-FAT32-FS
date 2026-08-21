@@ -4033,3 +4033,103 @@ that is the property whose absence is silent.
 **Also still owed from before this session, unchanged:** card records for
 `$0000_0E2F` and `$0000_01C7`; `$0001_9B39` catalogable from these notes once
 Stephen has looked at its printed label.
+
+## Session 9 — 5.2r and 5.2b: both shake-outs GREEN, full harvest path proven
+
+Executing (bench) agent. Preflight three lines: driver `00a8d45`, roster `35ca016`,
+`src/ diagnostic-tests/` `746009d` (the two instruments only). Tree clean at
+`v1.7.0-69-g3de6810`. `check_doc_version.sh` exit 0. Retained Gigastone Camera Plus
+64 GB `$0000_0F14` never left the EDGE socket, so both runs are same-card,
+same-session, same-instrument.
+
+### 5.2r — benchmark re-shake after the emitter fix: PASS on all five checks
+
+`tools/logs/SD_performance_benchmark_260821-164337.log`, 43 s, END_SESSION clean.
+
+| Check | Result |
+|---|---|
+| No NUL warning from `run_test.sh` | **did not fire** |
+| `file` reports | **`ASCII text`** (was `data`) |
+| Bare `grep PNM`, no `-a` | **returns the line** — this is the failure mode closed |
+| NUL count by byte difference | **0** |
+| Machine-readable path unchanged | `SILICON-KEY: $12_ASTC_2.0`, `CATALOG-CARD: ... pnm=ASTC psn=$00000F14 mdt=2023/6` |
+
+The repaired human block:
+
+```
+  Card: MID=$12 OID='4V' PNM='ASTC' rev 2.0
+  >>> SERIAL PSN=$00000F14  mfg 2023/6 <<<
+```
+
+Single `$`, no NUL, `2023` not `2_023`. `-D REPEAT_3` still takes (`Repeat runs: 3`,
+`run=1/2/3`). The shake-out the emitter fix re-opened is re-established.
+
+### 5.2b — `SD_speed_characterize`, FIRST hardware run since the 2026-08-19 rewrite
+
+`tools/logs/SD_speed_characterize_260821-164919.log`. Same five checks, same
+results: `ASCII text`, 0 NULs, bare grep returns both lines, keys canonical
+(`CATALOG-CARD: tool=speed_characterize ...`). 11 `CATALOG-ROW` lines.
+`>>> PRODUCTION SPEED BOUND LIFTED (debugSetOverspeedAllowed) <<<` is disclosed
+in the transcript as documented.
+
+Speed ladder on this card: PASS at every level to **50 MHz requested / 43.75 MHz
+landed**, random-access throughput climbing 906 → 1220 KB/s. Reported against the
+landed clock, not the requested one, as the tool's contract says.
+
+### THE GATE THAT MATTERED: both instruments harvested together
+
+```
+./harvest_catalog.sh logs/SD_speed_characterize_260821-164919.log \
+                     logs/SD_performance_benchmark_260821-164337.log
+```
+
+**Exit 0. Both tables emitted under one `driver v1.8.0` banner, no refused field.**
+The card-capability table and the driver-throughput table are populated from their
+own instruments and stay separate, as the procedure requires. That is the whole
+step-6 path proven end to end before a one-shot card depends on it.
+
+**Incidental confirmation of the 5.2 asymmetry finding, from the other instrument:**
+random access at 25.00 MHz landed shows **1043–1221 KB/s across 2 runs** — a 17 %
+spread at one clock in one session. Two independent instruments now agree that this
+card's run-to-run spread is real and wide.
+
+### ⚠ Two observations — neither is a stop, both are the container's call
+
+**1. The PSN group separator is gone, and the run sheet expected it kept.**
+
+The 5.2r acceptance line in the run sheet reads `>>> SERIAL PSN=$0000_0F14 ...`.
+Both instruments now emit `PSN=$00000F14` — `%.8x` does not group, where the old
+`uhex_long_` did. No information is lost and the value is correct.
+
+What makes it worth reporting rather than ignoring: `SD_card_identify` still prints
+`SN:$0000_0F14` on its L1 line, so the instrument set now writes **two spellings of
+one serial** across transcripts that sit side by side in `tools/logs/`. That is the
+same "two spellings of one card" hazard the new `buildCidKeys()` comment warns
+about for PNM padding, arriving by a different route. The machine-readable keys are
+unaffected — `psn=$00000F14` was always ungrouped there.
+
+**2. `SD_speed_characterize` always reports a red TEST FAILED on a successful run.**
+
+It ends on `END_CHARACTERIZATION`; `run_test.sh` waits for `END_SESSION`. So the
+run completed at 16:45:21 — **62 s of real work** — and then sat idle until the
+300 s timeout, exiting 3 and printing `=== TEST FAILED (Timeout after 300s) ===` in
+red. The data was complete the whole time.
+
+`CATALOG-PROCEDURE.md` documents this for the sibling `SD_card_characterize` ("the
+script will timeout, but the data is complete"). It is **not** documented for this
+tool, and run-sheet step 5.2b says `-t 300` with no warning. Two costs: ~4 minutes
+of dead wait per card across a 25-card step 6, and — the one that matters — a red
+FAILED banner on a good run, which is how an operator learns to discount red.
+
+Neither blocks 5.3. Recorded so the decision is made deliberately rather than by
+nobody noticing.
+
+### State
+
+| | |
+|---|---|
+| Steps done | 5.1, 5.2, **5.2r**, **5.2b** — all green |
+| Not started | 5.3, 5.4, 5.5, step 6. **No one-shot unit seated; nothing perishable consumed** |
+| Cards | retained `$0000_0F14` in the EDGE socket, clean. All six deploy-bound units still in the drawer |
+| Instruments | benchmark and speed_characterize both proven on hardware at `746009d`, emitter through harvester |
+| Tree | clean apart from this file |
