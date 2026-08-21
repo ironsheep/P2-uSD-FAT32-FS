@@ -274,6 +274,36 @@ esac
 if [[ -n "$LOG_FILE" ]]; then
     echo ""
     echo -e "${CYAN}Log file: $LOG_FILE${NC}"
+
+    # NUL-BYTE GUARD -- the property whose absence is silent.
+    #
+    # Added 2026-08-21 after a benchmark transcript carried a NUL inside a CID PNM
+    # string. A single NUL makes the whole file `data` rather than text, and BSD
+    # grep and awk on macOS then return NOTHING for any pattern in it: no match, no
+    # error, and an exit status that does not distinguish "absent" from
+    # "unreadable". GNU grep on Linux does not behave this way, so the failure is
+    # invisible from the container side and shows up only at the bench.
+    #
+    # A warning, not a failure: the captured data may be perfectly good (it was),
+    # and refusing a capture is worse than flagging it. But it must be LOUD,
+    # because the alternative is a reader who greps a one-shot transcript, gets
+    # silence, and has no reason to doubt it.
+    # Detected by byte-count difference, deliberately: a NUL cannot be passed as a
+    # shell argument, so `grep $'\x00'` silently degrades to an empty pattern that
+    # matches every clean file and is useless here. `tr -d` is portable across BSD
+    # and GNU, which matters because this runs on the macOS bench.
+    LOG_BYTES=$(LC_ALL=C wc -c < "$LOG_FILE" | tr -d ' ')
+    TXT_BYTES=$(LC_ALL=C tr -d '\000' < "$LOG_FILE" | LC_ALL=C wc -c | tr -d ' ')
+    if [[ "$LOG_BYTES" != "$TXT_BYTES" ]]; then
+        NUL_COUNT=$(( LOG_BYTES - TXT_BYTES ))
+        echo ""
+        echo -e "${YELLOW}  ^^ WARNING: this log contains ${NUL_COUNT} NUL byte(s).${NC}"
+        echo -e "${YELLOW}     The file is 'data', not text. BSD grep/awk on macOS will return${NC}"
+        echo -e "${YELLOW}     NOTHING for any pattern here and report no error -- pass -a to read${NC}"
+        echo -e "${YELLOW}     it. An emitter is writing a raw padded field; fix it before this${NC}"
+        echo -e "${YELLOW}     transcript is one you cannot re-create.${NC}"
+    fi
+
     echo ""
     echo "Last 20 lines:"
     echo "----------------------------------------"

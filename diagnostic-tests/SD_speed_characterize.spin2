@@ -136,6 +136,7 @@ VAR
   ' sFormatStr, never debug()'s formatters -- see emitCatalogCard.
   byte  keyBuf[200]
   byte  pnmKey[8]
+  byte  oidKey[4]
 
   ' Buffers
   byte  read_buf[sd.SECTOR_SIZE]
@@ -327,9 +328,15 @@ PRI displayCardInfo() | cid[4], sectors, cap_mb, psn, mdt_year, mdt_month
     psn := (cid.byte[9] << 24) | (cid.byte[10] << 16) | (cid.byte[11] << 8) | cid.byte[12]
     mdt_year := 2000 + ((cid.byte[13] & $0F) << 4) + (cid.byte[14] >> 4)
     mdt_month := cid.byte[14] & $0F
-    debug("  Card: MID=$", uhex_byte_(cid.byte[0]), " OID='", lstr_(@cid.byte[1], 2), ...
-        "' PNM='", lstr_(@cid.byte[3], 5), "' rev ", udec_(cid.byte[8] >> 4), ".", udec_(cid.byte[8] & $0F))
-    debug("  >>> SERIAL PSN=$", uhex_long_(psn), "  mfg ", udec_(mdt_year), "/", udec_(mdt_month), " <<<")
+    buildCidKeys(@cid.byte[3], @cid.byte[1])
+
+    fmt.sFormatStr5(@keyBuf, 200, @"  Card: MID=$%.2x OID='%s' PNM='%s' rev %d.%d", ...
+        cid.byte[0], @oidKey, @pnmKey, cid.byte[8] >> 4, cid.byte[8] & $0F)
+    debug(zstr_(@keyBuf))
+
+    fmt.sFormatStr3(@keyBuf, 200, @"  >>> SERIAL PSN=$%.8x  mfg %d/%d <<<", ...
+        psn, mdt_year, mdt_month)
+    debug(zstr_(@keyBuf))
     debug("  CID raw: ", uhex_byte_array_(@cid, 16))
     emitCatalogCard(cid.byte[0], cid.byte[8], psn, mdt_year, mdt_month, @cid.byte[3])
   else
@@ -553,6 +560,34 @@ PRI runSingleSectorTest(iterations, p_ok, p_crc_err, p_timeout) | iter, sector, 
     if (iter // 2500) == 0 and iter > 0
       debug("      Progress: ", udec_(iter))
 
+PRI buildCidKeys(p_pnm, p_oid)
+' Build the NUL-terminated PNM (and optionally OID) strings the format calls need.
+' Pass 0 for p_oid when only the PNM key is wanted.
+'
+' The CID's PNM field is five bytes, NUL-padded when the product name is shorter
+' and space-padded on some cards. Both paddings have to go, for different reasons.
+'
+' A trailing SPACE inside a key makes two spellings of one card.
+'
+' A NUL is worse. It makes the whole transcript `data` rather than text, and BSD
+' grep and awk on macOS then return NOTHING for any pattern in it -- no match, no
+' error, and an exit status that does not distinguish "absent" from "unreadable".
+' GNU grep on the container side does not behave that way, so the failure is
+' invisible from the authoring half of this project. Found at the bench on
+' 2026-08-21 in the sibling benchmark tool, on a card whose PNM is four characters;
+' a five-character PNM has no padding and would have read as clean, so the defect
+' is deterministic per card while looking intermittent across a drawer.
+
+  bytemove(@pnmKey, p_pnm, 5)
+  pnmKey[5] := 0
+  repeat while pnmKey[0] <> 0 and pnmKey[strsize(@pnmKey) - 1] == " "
+    pnmKey[strsize(@pnmKey) - 1] := 0
+
+  if p_oid <> 0
+    bytemove(@oidKey, p_oid, 2)
+    oidKey[2] := 0
+
+
 PRI emitCatalogCard(mid, prv, psn, mdt_year, mdt_month, p_pnm) | nLen
 ' Emit the canonical keys and the machine-parseable identity for this card.
 '
@@ -574,10 +609,7 @@ PRI emitCatalogCard(mid, prv, psn, mdt_year, mdt_month, p_pnm) | nLen
 
   ' Trim the CID's space padding: a trailing space inside a key would make two
   ' spellings of one card.
-  bytemove(@pnmKey, p_pnm, 5)
-  pnmKey[5] := 0
-  repeat while pnmKey[0] <> 0 and pnmKey[strsize(@pnmKey) - 1] == " "
-    pnmKey[strsize(@pnmKey) - 1] := 0
+  buildCidKeys(p_pnm, 0)
 
   fmt.sFormatStr4(@keyBuf, 200, @"  SILICON-KEY: $%.2x_%s_%d.%d", mid, @pnmKey, prv >> 4, prv & $0F)
   debug(zstr_(@keyBuf))

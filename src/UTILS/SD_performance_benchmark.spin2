@@ -160,6 +160,7 @@ cid_buf         BYTE    0[16]
 ' sFormatStr, never debug()'s formatters -- see the note in identifyCard.
 keyBuf          BYTE    0[200]
 pnmKey          BYTE    0[8]
+oidKey          BYTE    0[4]
 
 ' Write-verification read-back buffer (one sector at a time -- see verifyRawWrite)
 verifyBuf       BYTE    0[512]
@@ -313,9 +314,16 @@ PRI identifyCard() : bIdentified | psn, mdt_year, mdt_month
         mdt_year := 2000 + ((cid_buf[13] & $0F) << 4) + (cid_buf[14] >> 4)
         mdt_month := cid_buf[14] & $0F
 
-        debug("  Card: MID=$", uhex_byte_(cid_buf[0]), " OID='", lstr_(@cid_buf[1], 2), ...
-            "' PNM='", lstr_(@cid_buf[3], CID_PNM_LEN), "' rev ", udec_(cid_buf[8] >> 4), ".", udec_(cid_buf[8] & $0F))
-        debug("  >>> SERIAL PSN=$", uhex_long_(psn), "  mfg ", udec_(mdt_year), "/", udec_(mdt_month), " <<<")
+        buildCidKeys()
+
+        fmt.sFormatStr5(@keyBuf, 200, @"  Card: MID=$%.2x OID='%s' PNM='%s' rev %d.%d", ...
+            cid_buf[0], @oidKey, @pnmKey, cid_buf[8] >> 4, cid_buf[8] & $0F)
+        debug(zstr_(@keyBuf))
+
+        fmt.sFormatStr3(@keyBuf, 200, @"  >>> SERIAL PSN=$%.8x  mfg %d/%d <<<", ...
+            psn, mdt_year, mdt_month)
+        debug(zstr_(@keyBuf))
+
         debug("  CID raw: ", uhex_byte_array_(@cid_buf, 16))
 
         emitCatalogCard(psn, mdt_year, mdt_month)
@@ -464,12 +472,7 @@ PRI emitCatalogCard(psn, mdt_year, mdt_month) | nLen
 ' @param mdt_month - Manufacture month
 ' @local nLen - Characters placed by the first format call, for appending
 
-    ' Trim the CID's space padding: a trailing space inside a key would make two
-    ' spellings of one card.
-    bytemove(@pnmKey, @cid_buf[3], CID_PNM_LEN)
-    pnmKey[CID_PNM_LEN] := 0
-    repeat while pnmKey[0] <> 0 and pnmKey[strsize(@pnmKey) - 1] == " "
-        pnmKey[strsize(@pnmKey) - 1] := 0
+    buildCidKeys()
 
     fmt.sFormatStr4(@keyBuf, 200, @"  SILICON-KEY: $%.2x_%s_%d.%d", ...
         cid_buf[0], @pnmKey, cid_buf[8] >> 4, cid_buf[8] & $0F)
@@ -486,6 +489,33 @@ PRI emitCatalogCard(psn, mdt_year, mdt_month) | nLen
     fmt.sFormatStr5(@BYTE[@keyBuf][nLen], 200 - nLen, @" psn=$%.8x mdt=%d/%d sysclk=%d spi_hz=%d", ...
         psn, mdt_year, mdt_month, clkfreq, sd.getSPIFrequency())
     debug(zstr_(@keyBuf))
+
+PRI buildCidKeys()
+' Build the NUL-terminated OID and PNM strings every format call here depends on.
+'
+' The CID's PNM field is five bytes, NUL-padded when the product name is shorter
+' and space-padded on some cards. Both paddings have to go, for different reasons.
+'
+' A trailing SPACE inside a key makes two spellings of one card.
+'
+' A NUL is worse, and it is why this is a shared helper rather than an inline trim.
+' A NUL anywhere in a transcript makes the whole file `data` rather than text, and
+' BSD grep and awk on macOS then return NOTHING for any pattern in it -- no match,
+' no error, and an exit status that does not distinguish "absent" from
+' "unreadable". GNU grep on the container side does not behave that way, so the
+' failure is invisible from the authoring half of this project. Found at the bench
+' on 2026-08-21, on a card whose PNM is four characters; a five-character PNM has
+' no padding and would have read as clean, so the defect is deterministic per card
+' while looking intermittent across a drawer.
+
+    bytemove(@pnmKey, @cid_buf[3], CID_PNM_LEN)
+    pnmKey[CID_PNM_LEN] := 0
+    repeat while pnmKey[0] <> 0 and pnmKey[strsize(@pnmKey) - 1] == " "
+        pnmKey[strsize(@pnmKey) - 1] := 0
+
+    bytemove(@oidKey, @cid_buf[1], 2)
+    oidKey[2] := 0
+
 
 PRI emitCatalogRow(p_op, bytes_moved, avg_us, min_us, max_us, kbps, pct) | nLen
 ' Emit one machine-parseable row for the catalog harvester.
