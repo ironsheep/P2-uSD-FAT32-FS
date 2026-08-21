@@ -4287,3 +4287,207 @@ exits in ~62 s instead of 300.
 unrouted: four of seven `tools/check_*.sh` die on `mapfile` (bash 4 builtin, macOS
 has 3.2) — unrunnable at the bench, not failing, so overlay §8's "every
 `check_*.sh` exits clean" cannot be satisfied from this side.
+
+## ⏸ BENCH PAUSED — hand-back to container, 2026-08-21 (session 10 → 11)
+
+**Executing (bench) agent. §4.3 HARD STOP — a wrong result on a card, produced by
+our own repair tool.** Stephen directed that the on-contact detail be handed to the
+container while it is fresh, so this is written at the socket rather than at
+write-up time. Card `$0000_0E2F` is untouched since the event and still seated.
+
+### 1. Tree state
+
+Clean at `v1.7.0-73-g16f7000`. Driver `00a8d45`, roster `35ca016`, instruments
+`f41aa7b`. No source touched by the bench.
+
+### 2. First: the three CR verifications, all GREEN
+
+CR-A, CR-B and the `mapfile` fix were all confirmed on hardware before any of the
+below. `SD_speed_characterize` went from a 300 s red `TEST FAILED` to a **63 s
+green PASS**; both instruments emit `PSN=$0000_0F14`, matching
+`SD_card_identify`'s `SN:$0000_0F14`; machine keys untouched; both logs harvest
+together, exit 0, one banner, 22 rows. **All seven `check_*.sh` now pass on macOS
+bash 3.2.**
+
+---
+
+## ⛔ FINDING 1 — fsck repairs a filesystem it has already reported it cannot read
+
+**This is the one that matters, and it is independent of any card defect.**
+
+`tools/logs/SD_FAT32_fsck_260821-172651.log`, on a card that had audited **clean**
+90 seconds earlier. Transcript line numbers are from that file:
+
+```
+ 71  repaired: backup VBR out of sync with the primary                 <-- WRITE 1
+ 72  ERROR: Could not read sector 8193 -- contents unknown             <-- reads die here
+ 74  ERROR: Could not read sector 8224 -- contents unknown
+ 75  repaired: chain unterminated at cluster 2 --
+                        next ref 0 is a free/reserved entry            <-- WRITE 2
+ 77+ ERROR: Could not read sector ... (2042 distinct sectors, 8193..12304)
+```
+
+**Write 2 is the damaging one.** `cluster 2` is the **root directory**. Sector 8224
+is in the FAT region. fsck asked for the FAT, was told *contents unknown*, and then
+concluded from that unknown content that the root directory's chain was
+unterminated — and **wrote a FAT entry for the root directory on the strength of a
+read it had just declared failed.**
+
+"next ref 0 is a free/reserved entry" is precisely what a failed read looks like
+when it is treated as data: zeros. The repair is not a repair. It is fabricated
+input written to the most critical structure on the volume.
+
+**The rule this breaks is already ours.** A read error is device feedback, and the
+project rule is that every response the card returns gets decoded and acted on, not
+discarded. Here it is decoded, *printed*, and then ignored by the very next
+decision.
+
+**What the summary then claimed**, on a volume that had 460 files 90 seconds before:
+
+| Metric | Audit 17:25 (read-only) | fsck 17:26 |
+|---|---|---|
+| Errors | **0** | 2044 |
+| Structural checks | 23 pass, 0 fail | 23 pass, 0 fail |
+| Directories | **17** | 1 |
+| Files | **460** | **0** |
+| Free clusters | **221 779** | **0** |
+
+Those zeros are not the card's contents. They are what an unreadable card reports,
+presented as measurements. Note that `Structural checks: 23 pass, 0 fail` is
+**identical in both runs** — the structural gate passed while 2042 sectors were
+unreadable, so that gate cannot distinguish a healthy volume from an unreadable
+one. It is a health check that cannot report ill health.
+
+**Requested change:** the first unreadable sector must abort the repair pass, not
+annotate it. Read failure and read-returning-zeros have to be different states to
+every consumer downstream — a repair decision must never be reachable from an
+errored read. Whether this is a hard abort or a "diagnose-only, refuse to write"
+downgrade is the container's call; the bench's position is only that a write
+derived from a failed read must be unreachable.
+
+---
+
+## ⛔ FINDING 2 — a write appears to wedge this card; a power cycle clears it
+
+Hypothesis with the evidence, **not** a ruling. It needs the confirming run in
+§"What the bench proposes" below.
+
+Everything on `$0000_0E2F`, EDGE socket, driver `00a8d45`:
+
+| Time | Tool | Init path | First op | Result |
+|---|---|---|---|---|
+| 17:17:0x | `SD_card_identify` | `mount()` | reads, then **unmount writes** | **PASS** |
+| 17:17:59 | `SD_speed_characterize` | `mount()` | — | FAIL `Failed to mount SD card!` |
+| 17:23:30 | `SD_FAT32_audit` | **`initCardOnly()`** raw | — | FAIL `Cannot initialize card!` |
+| *power cycle + reseat* | | | | |
+| 17:25:29 | `SD_FAT32_audit` | **`initCardOnly()`** raw | read-only, full 4-pass | **PASS, 12 s, 0 errors, 460 files** |
+| 17:26:51 | `SD_FAT32_fsck` | `initCardOnly()` raw | ~25 structural reads OK, then **write** | reads die **immediately after the first write** |
+
+Two things this rules out, and one it points at:
+
+- **Not the filesystem.** `initCardOnly()` needs no filesystem and fails the same way.
+- **Not reads.** The 17:25 audit read the whole volume — 17 directories, 460 files,
+  2040-sector FAT, both FAT copies compared — in 12 seconds with zero errors.
+- **It points at the write.** In the fsck run the wedge lands *inside one tool
+  invocation*, between its first write and its next read. That is finer evidence
+  than "the second tool fails."
+
+**This unifies the earlier pair too.** Session 4j established that `do_unmount()`
+calls `updateFSInfo()` **unconditionally** — so `SD_card_identify` writes on its way
+out. Every failure today follows a write; every success is preceded only by reads
+or a power cycle.
+
+**Relationship to #3240.** The symptom matches its signature and
+`CATALOG-PROCEDURE.md:222` asserts #3240 was **fixed in v1.8.0**, which is the
+driver under certification. But the mechanism recorded in #3240 is "the boot
+sequence leaves the card mid-transfer," cleared by a stop-transmission at init.
+That does not explain a wedge appearing mid-run after a write on a card that
+initialised cleanly. Either #3240 is not fixed, or this is a second mechanism
+wearing its symptom. **The bench does not have the standing to say which.**
+
+**Confound, stated because it was not controlled:** the power cycle at 17:24 was
+also a reseat. One cycle without a reseat separates them.
+
+---
+
+## ⛔ FINDING 3 — the init error code is captured and thrown away
+
+`src/UTILS/isp_fsck_utility.spin2:338-340`:
+
+```spin2
+    result := sd.initCardOnly(pin_cs, pin_mosi, pin_miso, pin_sck)
+    if result < 0
+        fifo.put(@"FATAL: Cannot initialize card!")
+```
+
+`result` holds the code. It is tested and discarded. So **audit — now the first
+tool every catalog card meets on arrival — reports a failure with no diagnostic.**
+`E_NO_CARD (-8)`, `E_TIMEOUT (-1)` and `E_CARD_BUSY (-6)` are three different
+diagnoses and the operator is shown none of them. This directly cost us the
+mechanism at 17:23:30, which is now unrecoverable.
+
+`src/UTILS/SD_card_characterize.spin2:285-288` discards it identically.
+
+Under the release gate the bench reads this as **user-affecting**: `audit` and
+`fsck` are shipped utilities and their failure path is diagnostically empty.
+
+---
+
+## ⛔ FINDING 4 — CR-A missed a site, in the file that supplied the pattern
+
+Every halt path, surveyed:
+
+| File | Halt line | `END_SESSION` before it |
+|---|---|---|
+| `SD_speed_characterize` | 184, 257 | YES, YES — CR-A fixed both |
+| `SD_card_characterize` | 342 (normal completion) | YES |
+| **`SD_card_characterize`** | **288 (init failure)** | **NO — burns the full timeout** |
+
+Same failure-path asymmetry the bench flagged for the other tool, still live in the
+tool CR-A copied the fix *from*.
+
+---
+
+## 📋 PROCEDURE CHANGE — Stephen's direction, 2026-08-21, at the socket
+
+Two standing rules, given verbatim in intent and to be written into the procedure
+docs by the container:
+
+1. **"Our test sequence from here on out, for cards we have never seen, must not
+   depend upon a usable filesystem."** An unknown card must be identifiable and
+   measurable through the raw path. Today `SD_card_identify`,
+   `SD_performance_benchmark` and `SD_speed_characterize` **all use `mount()`**, so
+   a card with an absent, damaged or non-FAT32 filesystem cannot be identified at
+   all — it is indistinguishable from a dead card. Only `SD_card_characterize`,
+   `isp_format_utility` and `isp_fsck_utility` use `initCardOnly()`.
+2. **"For cards in our catalog we always, upon arriving in socket, audit — then
+   fsck if needed."** Audit-then-fsck is the arrival protocol, ahead of any
+   measurement arm. It is the right shape: audit is raw and read-only. Finding 1
+   is what stands between that protocol and being safe to run.
+
+*Bench observation on the interaction:* rule 2 sends every arriving card through
+the tool that Finding 1 says can write fabricated repairs. **Finding 1 should be
+fixed before the arrival protocol is adopted as standing procedure**, or the
+protocol will be executed on the six one-shot cards.
+
+---
+
+### What the bench proposes, in order — all read-only until step 3
+
+1. **Power cycle, then audit.** Establishes what actually survived on
+   `$0000_0E2F` — whether we lost a filesystem or only lost a session. Read-only.
+2. **Power cycle, then audit twice, back to back, no cycle between.** If both pass,
+   reads definitively do not wedge it, and the write hypothesis stands alone.
+3. **Power cycle, audit, then fsck**, to confirm the write is the trigger. Writes.
+   Stephen has authorised writes and formatting on every card in today's session,
+   and this unit is retained, so it is the correct card to spend on this.
+
+### State
+
+| | |
+|---|---|
+| Steps done | 5.1, 5.2, 5.2r, 5.2b (all green, third re-shake verified) |
+| Step 5.3 | **STARTED AND HALTED** on unit 2 of 5. Identity captured for `$0000_0E2F`; no measurement arm completed |
+| Perishable | **NONE CONSUMED.** No one-shot unit has been seated. All six deploy-bound cards remain in the drawer |
+| Cards | `$0000_0E2F` (retained, unmarked) in the EDGE socket, untouched since the fsck event. `$0000_0F14` (retained, violet) fully measured and out |
+| Still owed | card records `$0000_0E2F`, `$0000_01C7`; `$0001_9B39` needs one human look at its printed label |
