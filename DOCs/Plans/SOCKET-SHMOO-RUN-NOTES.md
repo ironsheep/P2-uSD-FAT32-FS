@@ -4624,3 +4624,147 @@ treated as data — and it would land in a catalog transcript.
 | Perishable | **NONE CONSUMED.** No one-shot unit seated; all six deploy-bound cards in the drawer |
 | Cards | `$0000_0E2F` in the EDGE socket, undamaged, filesystem intact, reproducer stands. `$0000_0F14` measured and out |
 | Step 5.3 | halted at unit 2 of 5 |
+
+---
+
+# ⏸ BENCH PAUSED FOR CONTAINER STUDY — 2026-08-21 (session 10 → 11)
+
+**Executing (bench) agent.** Stephen's instruction: pause and let the container
+study. This is the consolidated entry point for the day — the three sections above
+carry the detail, this one carries the whole picture, the priorities and the
+verdicts the bench cannot render.
+
+**Nothing here is a §4 stop the container must clear before the bench can move.**
+The bench halted because the work in front of it is now analysis, not measurement.
+
+## 1. Tree state
+
+```
+$ git status --short          (clean)
+$ git describe --tags         v1.7.0-75-gdc4813f
+```
+
+| Scope | SHA | Moved today? |
+|---|---|---|
+| Driver `src/micro_sd_fat32_fs.spin2` | `00a8d45` | **no** |
+| Roster `src/regression-tests/` | `35ca016` | **no** |
+| Buildable `src/ diagnostic-tests/` | `f41aa7b` | yes — instruments and probes only |
+
+**535 / 0 on both geometries stands.** No source was touched by the bench; every
+bench commit is this notes file.
+
+## 2. What is CLOSED — verified green on hardware, no further action
+
+| Item | Evidence |
+|---|---|
+| **CR-A** end condition | `SD_speed_characterize` 300 s red FAIL → **63 s green PASS**. Both exit sites |
+| **CR-B** PSN spelling | Both instruments emit `PSN=$0000_0F14`, matching identify's `SN:$0000_0F14`. Machine keys untouched |
+| **NUL defect** | Both instruments: `file` = `ASCII text`, 0 NULs, bare `grep` returns the line. `run_test.sh` NUL guard silent |
+| **`mapfile` gates** | **All seven `check_*.sh` pass on macOS bash 3.2** |
+| **Full harvest path** | Both instruments harvested together — exit 0, one `driver v1.8.0` banner, 22 rows, both tables |
+| **5.1 / 5.2 / 5.2r / 5.2b** | All green. Run-variance acceptance rule established and independently corroborated |
+
+## 3. What is DIAGNOSED — the bench's reading, for the container to accept or reject
+
+**`$0000_0E2F` is a unit fault. No driver change is indicated by it.**
+
+The control is decisive and was already in hand: `$0000_0F14`, **identical silicon
+key `$12_ASTC_2.0`**, same driver, socket, tool and day — 0 errors, 45 catalog
+rows, full CMD18/CMD25 path passing. The suspect unit cannot complete a single raw
+read. Reads work on it; **writes do not, and multi-block is dead entirely.**
+
+The card is **undamaged** — audits before and after are byte-identical at 460 files
+/ 221 779 free clusters — and the wedge **reproduces deterministically in 6 seconds**
+with identical transcript line numbers.
+
+**Two verdicts the bench withholds:**
+
+1. **Is this #3348, a superseding replacement for it, or a new ticket?** The bench
+   has shown #3348's *description* is wrong — from cold, `initCardOnly()` and audit
+   succeed and read the whole volume; the discriminators are writes and multi-block,
+   not the init path. What that means for the ticket is the container's call.
+2. **Does `$0000_0E2F` keep its retained status?** The bench's recommendation is
+   **yes, emphatically** — a partial-failure specimen on known-good silicon, with a
+   6-second reproducer, is worth more to this project than a working spare. But it
+   can never carry a catalog performance row again, and `CATALOG-PROCEDURE.md`'s
+   `Disposition:` vocabulary has no value for *"retained, works, cannot be
+   written."* That is a procedure gap, not a bench decision.
+
+## 4. What needs FIXING — six findings, in the bench's priority order
+
+**The ordering is a recommendation. The classification against the CLAUDE.md
+release gate is the container's to make.**
+
+| # | Finding | Where | Bench's read |
+|---|---|---|---|
+| **5** | **`TEST PASSED` green over a run with 15 errors and 0 results** | `tools/run_test.sh` | **Fix before any one-shot card is seated** |
+| **1a** | fsck computes a repair from a read it already reported failed — wrote a root-directory FAT entry from `contents unknown` | `isp_fsck_utility` | User-affecting; data-destructive by design, survived by luck |
+| **1b** | fsck prints `repaired:` for a write it never verified and never achieved | `isp_fsck_utility` | User-affecting; operator told a volume was repaired when nothing changed |
+| **3** | init error code captured into `result`, tested, discarded | `isp_fsck_utility:338-340`, `SD_card_characterize:285-288` | User-affecting; cost us the 17:23 mechanism permanently |
+| **6** | wrapped negative printed as a timing; `Improvement:` derived from operations that never ran | `SD_performance_benchmark` | Would land in a catalog transcript |
+| **4** | init-failure halt has no `END_SESSION` — burns the full timeout | `SD_card_characterize:288` | CR-A's own gap, in the file it copied from |
+
+**Why Finding 5 is first.** It is the only one that can silently destroy an
+unrepeatable measurement. A one-shot card producing 15 errors and zero rows would
+be filed as a successful capture and the card would leave. The bench caught it only
+by counting `CATALOG-ROW` lines out of habit — nothing in the harness would have.
+
+**Findings 1a, 1b, 3 and 6 are one family:** a failed operation treated as data.
+Read fails → repair from it. Write unverified → report success. Error code
+returned → discard it. Operations never ran → publish a timing. The project rule
+that every device response is decoded and acted on already exists; these are four
+places it is not kept.
+
+## 5. Procedure changes Stephen gave at the socket — container to write into the docs
+
+1. **"Our test sequence from here on out, for cards we have never seen, must not
+   depend upon a usable filesystem."** Today `SD_card_identify`,
+   `SD_performance_benchmark` and `SD_speed_characterize` **all use `mount()`** — so
+   a card with an absent, damaged or non-FAT32 filesystem cannot even be
+   identified, and is indistinguishable from a dead card. Only
+   `SD_card_characterize`, `isp_format_utility` and `isp_fsck_utility` use
+   `initCardOnly()`.
+2. **"For cards in our catalog we always, upon arriving in socket, audit — then
+   fsck if needed."**
+
+**These two interact, and the interaction is a trap.** Rule 2 routes every arriving
+card through the tool Findings 1a and 1b describe. **Fix 1a and 1b before adopting
+the arrival protocol as standing procedure**, or its first real exercise is on the
+six one-shot cards.
+
+*Bench note on rule 1:* today's session is itself the argument for it.
+`$0000_0E2F` mounts and identifies fine while being unwritable and multi-block-dead
+— a card can pass the filesystem gate and still be incapable of the thing we are
+about to measure. The gate tests the wrong property.
+
+## 6. Transcripts to study — all in `tools/logs/`
+
+| Log | What it shows |
+|---|---|
+| `SD_performance_benchmark_260821-171433.log` | **The control.** `$0000_0F14`, 0 errors, 45 rows |
+| `SD_speed_characterize_260821-171546.log` | Control card, capability arm, 11 rows |
+| `SD_card_identify_260821-171741.log` | `$0000_0E2F` identity — the one op that worked before the first wedge |
+| `SD_speed_characterize_260821-171759.log` | 2 s `Failed to mount` — the wedge, via `mount()` |
+| `SD_FAT32_audit_260821-172331.log` | 2 s `Cannot initialize card!` — the wedge, via `initCardOnly()`, **no error code** (Finding 3) |
+| `SD_FAT32_audit_260821-172529.log` | **Cold power-up: card fully healthy.** 460 files, 0 errors, 12 s |
+| `SD_FAT32_fsck_260821-172651.log` | **Findings 1a + 1b.** Lines 71/72/74/75 |
+| `SD_FAT32_audit_260821-173411.log` | **Undamaged, and both repairs still outstanding** |
+| `SD_FAT32_fsck_260821-173500.log` | **The reproducer.** Identical line numbers to `-172651` |
+| `SD_performance_benchmark_260821-173643.log` | **Findings 5 + 6**, and the write/multi-block fault |
+
+## 7. State of the parade
+
+| | |
+|---|---|
+| Step 5.3 | **Halted at unit 2 of 5.** Identity captured for `$0000_0E2F`; no measurement arm completed on it |
+| Perishable | **NONE CONSUMED.** No one-shot unit has been seated. All six deploy-bound cards remain in the drawer, unmeasured |
+| Cards | `$0000_0E2F` in the EDGE socket, undamaged, filesystem intact, reproducer live. `$0000_0F14` fully measured and out |
+| Instruments | benchmark and `speed_characterize` proven on hardware at `f41aa7b` |
+| Release gate | **Step 6 has not started.** Step 5 is 2 of 5 units into its first sub-step |
+
+**Still owed, unchanged:** card records for `$0000_0E2F` and `$0000_01C7`;
+`$0001_9B39` needs one human look at its printed label.
+
+**When the bench resumes** it re-verifies the three SHA lines, then re-shakes any
+instrument the container touches — the overlay's fourth hard stop applies again to
+anything edited, and it has already paid for itself twice today.
