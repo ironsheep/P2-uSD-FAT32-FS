@@ -3768,3 +3768,39 @@ the last open bench finding; nothing here changes that ordering.
 | Open bench findings | **none** |
 | Cards | all unloaded and clean; `$0001_9B39` FSInfo written and restored by #39, verified |
 | Still owed (container) | card records for `$0000_0E2F`, `$0000_01C7`; `$0001_9B39` catalogable from these notes; the dead "External only" claims on both `asdfg` records; the control-arm decision that gates case-study §11 |
+
+### End of bench day 2026-08-20 — next session is the catalog parade
+
+Stephen returns tomorrow for the **full catalog run against the release-candidate
+driver**. Preflight, in order, so the session starts at the socket:
+
+1. **Verify the RC.** `git log --oneline -1 -- src/micro_sd_fat32_fs.spin2`. If it
+   is **not** `00a8d45`, the driver moved and the parade **does not start**: an
+   atomic re-certification (535/0 on **both** geometries, clean closing audits,
+   clean tree stamp) comes first. That is the whole reason step 5 was held.
+2. **Benchmark first light.** `SD_performance_benchmark` has not run since its
+   2026-08-19 rewrite. It goes on a **retained** card, and its log goes through
+   `harvest_catalog.sh` **before any one-shot unit is seated**. If the harvester
+   refuses a field, **stop** — the emitter fix is incomplete, and it must be right
+   before a card that cannot be re-measured.
+3. **Order is not optional** (step 5): identify every unit → run variance on one
+   Gigastone (`REPEAT_RUNS > 1`) → instance variance across the 5 Camera Plus →
+   the 3 Lexar reds → the 2 SanDisk Extremes last. A card-to-card delta means
+   nothing until the same-card spread is known; one unit has moved 3× between
+   rounds.
+4. **The deployment-bound units are a one-shot.** Identity, *both* speed arms and
+   the full benchmark get captured while each is in the socket. A gap found at
+   write-up time cannot be filled — the n=5 and n=3 findings are unrepeatable by
+   construction. Working stock gets no card record; its numbers live in these notes.
+5. **Step 6 is two-armed** — standard and high-speed, same session, same card, same
+   instrument, on every card even where the standard arm looks dull. Harvest the
+   tables; never hand-type. The script refuses a table spanning two driver versions.
+
+**While the cards are out of the rig:** `$0001_9B39` still needs one look at its
+physical label to finish its card record. Everything else about it is captured.
+
+*Correction to this session's earlier owed-list:* the `asdfg` **"External only"
+restriction has already been withdrawn** in all four places — `CARD-CATALOG.md:165`
+now reads *"Both sockets (v1.8.0)"* and the phrase appears nowhere in `DOCs/`. The
+container did it this session; the bench's 4i hand-back listing it as outstanding
+was stale by the time it was written.
