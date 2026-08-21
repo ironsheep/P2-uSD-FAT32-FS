@@ -4133,3 +4133,157 @@ nobody noticing.
 | Cards | retained `$0000_0F14` in the EDGE socket, clean. All six deploy-bound units still in the drawer |
 | Instruments | benchmark and speed_characterize both proven on hardware at `746009d`, emitter through harvester |
 | Tree | clean apart from this file |
+
+## ⏸ BENCH PAUSED — hand-back to container, 2026-08-21 (session 9 → 10)
+
+**Executing (bench) agent. This is a DEVIATION FROM THE RUN SHEET, made at
+Stephen's explicit request**, not a §4 hard stop. Step 5.3 was ready to run and
+nothing was blocking it. Stephen chose to spend the round trip on both
+observations from session 9 before any one-shot card is seated, on the reasoning
+that a one-shot transcript cannot be re-cut later. Recording that here so the
+resume is not read as the bench having stopped on a fault.
+
+Two change requests follow. Both are bench-surveyed and container-implemented; the
+bench edits no source.
+
+### 1. Tree state
+
+```
+$ git status --short          (clean, apart from this file)
+$ git describe --tags         v1.7.0-70-g8078a71
+```
+
+Driver `00a8d45`, roster `35ca016`, instruments `746009d`. No source touched.
+
+### 2. Steps completed this session
+
+| Step | Result |
+|---|---|
+| **5.2r** benchmark re-shake | **GREEN** — NUL gone, `file` = `ASCII text`, bare `grep` returns the line, no NUL warning, `-D REPEAT_3` still takes |
+| **5.2b** `SD_speed_characterize` first hardware run since its rewrite | **GREEN** — same five checks, 11 `CATALOG-ROW`s, overspeed lift disclosed |
+| **Full harvest path** | **GREEN** — both logs harvested together, exit 0, both tables under one `driver v1.8.0` banner, no refused field |
+| 5.3 / 5.4 / 5.5 / step 6 | **NOT STARTED. No one-shot unit seated; nothing perishable consumed** |
+
+---
+
+## CHANGE REQUEST A — normalize the end condition across runnable test files
+
+**Symptom at the bench:** `SD_speed_characterize` completed successfully in **62 s**
+and then sat idle to the 300 s timeout, exiting 3 and printing
+`=== TEST FAILED (Timeout after 300s) ===` in red. The data was complete the whole
+time. Across a 25-card step 6 that is ~4 minutes of dead wait per card, and — the
+part that actually costs something — a red FAILED banner on good runs, which is how
+an operator is trained to discount red.
+
+**The fix already exists in this tree and simply was not propagated.**
+`src/UTILS/SD_card_characterize.spin2:332-342` carries the pattern, with a comment
+that states the reasoning:
+
+```spin2
+  debug("END_CHARACTERIZATION")
+  debug("##############################################")
+
+  ' Drain the headless terminal log backlog, then emit the marker the capture
+  ' tools watch for. END_CHARACTERIZATION is kept -- it is this utility's own
+  ' completion banner and log consumers may key on it -- but on its own it left
+  ' every headless run to burn its full timeout and exit non-zero.
+  waitms(500)
+  debug("END_SESSION")
+
+  repeat  ' halt
+```
+
+That is the right shape: the tool keeps its own banner, and adds the marker the
+harness contract is written against. It also carries the `waitms(500)` drain that
+this project has already been bitten by twice.
+
+**Scope — exactly one source file, and it has TWO exit sites, not one.**
+A survey of `src/` and `diagnostic-tests/` finds only two files emitting
+`END_CHARACTERIZATION`; the other hits are logs. `SD_card_characterize` is already
+fixed. So:
+
+| File | Site | What is there now |
+|---|---|---|
+| `diagnostic-tests/SD_speed_characterize.spin2` | **173-174** | early exit on mount failure — `debug("END_CHARACTERIZATION")` then `repeat` |
+| `diagnostic-tests/SD_speed_characterize.spin2` | **236-239** | normal completion — banner then `repeat` |
+
+**The early-exit site matters as much as the normal one.** A card that fails to
+mount currently burns the full timeout too — the failure path is the one where a
+fast, correct exit code is worth most.
+
+*Checked and NOT in scope:* `isp_format_utility`, `isp_string_fifo`,
+`isp_fsck_utility` and `micro_sd_fat32_fs_v161` emit neither marker, but all four
+have no `_CLKFREQ` — they are library objects, not runnable top-levels.
+
+**Also stale, same pass:** `DOCs/cards/CATALOG-PROCEDURE.md:218` still tells the
+reader that `SD_card_characterize` "ends with `END_CHARACTERIZATION` (not
+`END_SESSION`); the script will timeout, but the data is complete." That stopped
+being true when the tool was fixed. A procedure that tells an operator to expect a
+timeout is a procedure that teaches them to ignore one.
+
+*Alternative considered and not recommended:* `pnut-term-ts` does accept
+`--end-marker "PHRASE"`, so `run_test.sh` could be taught a per-tool marker. That
+puts per-tool knowledge in the harness and leaves two contracts alive. Converging
+on `END_SESSION` leaves one.
+
+---
+
+## CHANGE REQUEST B — normalize the PSN format
+
+**There are currently THREE spellings of one serial** across the tools that write
+transcripts into `tools/logs/` side by side. This is wider than the two instruments
+session 9 looked at.
+
+| Spelling | Sites | Where |
+|---|---|---|
+| `SN:$0000_0F14` — single `$`, **grouped** | 5 | `SD_card_identify:168,170`; `SD_card_characterize:1171`; `SD_card_info_tests:388,390` |
+| `PSN=$00000F14` — single `$`, **ungrouped** | 2 | `SD_performance_benchmark:323`; `SD_speed_characterize:337` — the two just repaired with `%.8x` |
+| `PSN=$$0000_0F14` — **doubled `$`** | 4 | `SD_edge_wedge_probe:224` (**MID doubled too**); `SD_socket_shmoo:293`; `SD_write_probe:581`; `SD_tx_phase_shmoo:78` |
+
+**The doubled-`$` defect is still live in four diagnostic tools.** It is the same
+`"PSN=$" + uhex_long_()` construction fixed in the two catalog instruments —
+`uhex_long_` already supplies the sigil. `SD_edge_wedge_probe:224` doubles the MID
+as well. These four were simply outside the blast radius anyone had looked at.
+
+**Recommendation, not a verdict — the canonical form is Stephen's or the
+container's call:**
+
+- **Human identity lines: grouped, single `$` — `$0000_0F14`.** That is what
+  `SD_card_identify`'s L1 already prints, it is the line pasted into card records,
+  and it is the majority spelling at 5 sites. The group separator is the whole
+  point of a human line.
+- **Machine-readable keys: leave alone.** `psn=$00000F14` in `CATALOG-CARD` and
+  `00000F14` in `CARD-ID` were always ungrouped and are what `harvest_catalog.sh`
+  keys on. Do not touch them.
+- Under that rule the two `%.8x` sites need a grouped conversion (or to go back
+  through a formatter that groups), and the four doubled-`$` sites need the literal
+  `$` dropped.
+
+*Bench note on why this is worth a round trip rather than a write-up footnote:* the
+`buildCidKeys()` comment the container just wrote warns that a padding difference
+makes "two spellings of one card." Three spellings of one serial is the same hazard
+reached by a different route, and the six one-shot transcripts would carry whichever
+spelling is live when they are cut.
+
+**Explicitly out of scope:** the driver's own `DEBUG[CH_*]` channels use the same
+`"...=$", uhex_*_()` idiom in many places. Different audience, normally masked off,
+and not what Stephen asked to normalize. Left alone deliberately.
+
+---
+
+### What the bench is waiting on
+
+Both changes, then a re-shake. **Note that CR-B touches
+`SD_performance_benchmark` and `SD_speed_characterize` again**, so the overlay's
+fourth hard stop re-opens for the third time — the re-shake on the retained
+`$0000_0F14` is owed again before any one-shot unit. It costs about two minutes and
+the card is still in the socket.
+
+CR-A additionally makes 5.2b's re-shake cheap: with `END_SESSION` emitted, that run
+exits in ~62 s instead of 300.
+
+**Also still owed, unchanged:** card records for `$0000_0E2F` and `$0000_01C7`;
+`$0001_9B39` needs one human look at its printed label. And from session 8, still
+unrouted: four of seven `tools/check_*.sh` die on `mapfile` (bash 4 builtin, macOS
+has 3.2) — unrunnable at the bench, not failing, so overlay §8's "every
+`check_*.sh` exits clean" cannot be satisfied from this side.
