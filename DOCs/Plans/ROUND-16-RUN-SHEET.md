@@ -293,6 +293,60 @@ incomplete and a one-shot transcript would carry it permanently.
 Then feed both logs to `harvest_catalog.sh` together — same as last session, it
 proves the whole path before step 6 depends on it.
 
+### 5.3d — DISCRIMINATE the `$0000_0E2F` fault before filing it ◀ **when the bench resumes**
+
+**Stephen's question was whether this falls inside the read/write defaults v1.8.0
+changed. Answered from source below; two of the three answers are structural, the
+third needs one measurement — and the card and instrument are both already here.**
+
+**What v1.8.0 actually changed on the phase defaults, and what it did not:**
+
+| Control | Path it affects | Changed in v1.8.0? |
+|---|---|---|
+| `align_delay_offset` 0 → **+5** | **READ only** — `effectiveAlignDelay()` is called from exactly two places, `readSector()` and `readSectors()` | **yes** (`a1d8b08`, 2026-08-19) |
+| `tx_align_delay` = **4** | **WRITE** — the WAITX pad in `writeSector()` / `writeSectors()` | **no.** 2 → 4 landed in `8b6cca9` on 2026-08-11, **before the v1.7.0 tag** — this card would behave the same on the released driver |
+
+So **the changed read default cannot make writes fail** — it is not in the write
+path at all. And the write pad is not new. `clampUserSpeed()` only *lowers* speed
+(more margin, and the control card ran the same clamp), the CMD6 switch-back only
+runs if high speed was negotiated, and the CMD12 quiesce is init-time.
+
+**Where the control argument is weaker than it looks.** An identical silicon key is
+MID/PNM/PRV — *product identity, not timing margin.* This campaign measured that
+same-family units differ: the tx tooth appeared on **3 of 5 cards**, and one PNY
+unit moved 3× between rounds. Step 5.3 exists because same label ≠ same behaviour.
+So `$0000_0F14` passing is strong evidence, **not proof**.
+
+**Three runs, in this order, all on the card already in the socket. Nothing
+perishable, nothing destructive.**
+
+1. **Clock discriminator — run this first, it is the cheapest and the sharpest.**
+   Re-run the failing write at roughly half clock (`setSPISpeed()` ~12.5 MHz).
+   **A dead write path does not care about clock; a marginal one does.** Writes
+   recover → this is a timing-margin story and the defaults are back in scope.
+   Writes fail identically at any clock → the write path is genuinely dead and it
+   is a unit fault.
+
+2. **tx-pad sweep — the one that could make this a fleet finding.**
+   `SD_tx_phase_shmoo` already sweeps pads 2..30 and its model predicts losing
+   teeth at pad ≡ 1 (mod hp) — 8, 15, 22, 29 at hp=7. The shipped default is **4**,
+   clear of those on the three cards measured. **If some other pad restores writes
+   on this unit, its tooth is wider or shifted and the shipped default lands on it**
+   — that is a shipped-default defect affecting an unknown fraction of cards, not a
+   card to put in a drawer. *(This is the tool whose NUL defect was fixed this
+   session, so re-shake it first.)*
+
+3. **Align discriminator — for the multi-block-read half only.**
+   `debugSetAlignDelayOffset(0)` restores the pre-v1.8.0 value. Writes are
+   unaffected by construction, but `readSectors()` (CMD18) *does* use it, so this
+   is the one part of the symptom the read default is not structurally excluded
+   from. Single-sector reads passing at the same value argues against it; measure
+   rather than argue.
+
+**Report all three outcomes even if the first is decisive** — a negative result
+here is what lets the unit-fault verdict be written down as measured rather than
+inferred.
+
 ### 5.3 — Instance variance: all 5 Camera Plus
 
 n=5 is the only set that can show a distribution. **Apply 5.2's acceptance rule:**
