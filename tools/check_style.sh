@@ -30,6 +30,11 @@
 # Exit codes: 0 = no FAIL findings (REVIEW items may still be listed), 1 = at least
 # one FAIL. Unlike the doc checks, this one CAN fail a release gate.
 
+# PORTABILITY: bash 3.2 (macOS system bash) has no `mapfile`/`readarray` and no
+# `${var,,}` case expansion. The bench runs these on macOS, so both are avoided
+# here deliberately -- a gate that cannot run in the environment that needs it is
+# not a gate. Do not "simplify" the read loops back to mapfile.
+
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -74,7 +79,7 @@ case "${1:-}" in
         exit 2 ;;
 esac
 
-mapfile -t FILES < <(git -C "$ROOT" ls-files --full-name '*.spin2' 2>/dev/null | sort)
+FILES=(); while IFS= read -r __l; do FILES+=("$__l"); done < <(git -C "$ROOT" ls-files --full-name '*.spin2' 2>/dev/null | sort)
 
 if [[ ${#FILES[@]} -eq 0 ]]; then
     echo -e "${RED}No tracked .spin2 files found -- aborting.${NC}"
@@ -227,7 +232,7 @@ done
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-mapfile -t DOCS < <(
+DOCS=(); while IFS= read -r __l; do DOCS+=("$__l"); done < <(
     git -C "$ROOT" ls-files --full-name '*.md' 2>/dev/null \
     | grep -vE '^(DOCs/Plans/|DOCs/Agent-Reports/|DOCs/Analysis/|DOCs/procedures/|\.claude/|diagnostic-tests/)' \
     | sort

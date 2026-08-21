@@ -139,6 +139,8 @@ cellBuffer_guard byte   0[16]
 
 ' CID register capture (16 bytes)
 cidBuffer       byte    0[16]
+cidOid          byte    0[4]                    ' NUL-terminated OID, for the identity line
+cidPnm          byte    0[8]                    ' NUL-terminated PNM, ditto -- see buildCidStrings
 cidBuffer_guard byte    0[16]
 
 ' Error-read totals per cell: [socket][hpIdx][mode][path], hpIdx = HP_MAX - hp.
@@ -271,6 +273,27 @@ PRI runSocket(socketIdx, pName, cs, mosi, miso, sck) | status, hp, modeIdx, mode
     debug(" ")
 
 
+PRI buildCidStrings(p_cid) | idx
+' Build NUL-terminated strings from the raw CID for the identity line.
+'
+' The CID's PNM field is five bytes, NUL-padded when the product name is shorter.
+' Emitting it with LSTR_ puts that NUL straight into the transcript, which makes
+' the whole file `data` rather than text -- and BSD grep and awk on macOS then
+' return NOTHING for any pattern in it: no match, no error, and an exit status
+' that does not distinguish "absent" from "unreadable". GNU grep on Linux does not
+' behave that way, so it is invisible from the container side. Found at the bench
+' on 2026-08-21 in the catalog instruments; this probe carried the same
+' construction and would have produced the same unreadable transcript.
+
+    repeat idx from 0 to 1
+        BYTE[@cidOid][idx] := BYTE[p_cid][1 + idx]
+    BYTE[@cidOid][2] := 0
+
+    repeat idx from 0 to 4
+        BYTE[@cidPnm][idx] := BYTE[p_cid][3 + idx]
+    BYTE[@cidPnm][5] := 0
+
+
 PRI printCID() | status, psn, mdtYear, mdtMonth
 ' Read and print the CID of the card in the current socket (self-labeling transcript).
 ' A matched same-model pair prints identical MID/OID/PNM -- the serial (PSN) and
@@ -288,9 +311,10 @@ PRI printCID() | status, psn, mdtYear, mdtMonth
     psn := (cidBuffer[9] << 24) | (cidBuffer[10] << 16) | (cidBuffer[11] << 8) | cidBuffer[12]
     mdtYear := 2000 + ((cidBuffer[13] & $0F) << 4) + (cidBuffer[14] >> 4)
     mdtMonth := cidBuffer[14] & $0F
-    debug("  Card: MID=$", uhex_byte_(cidBuffer[0]), " OID='", lstr_(@cidBuffer[1], 2), ...
-        "' PNM='", lstr_(@cidBuffer[3], 5), "' rev ", udec_(cidBuffer[8] >> 4), ".", udec_(cidBuffer[8] & $0F))
-    debug("  >>> SERIAL PSN=$", uhex_long_(psn), "  mfg ", udec_(mdtYear), "/", udec_(mdtMonth), " <<<")
+    buildCidStrings(@cidBuffer)
+    debug("  Card: MID=", uhex_byte_(cidBuffer[0]), " OID='", zstr_(@cidOid), ...
+        "' PNM='", zstr_(@cidPnm), "' rev ", udec_(cidBuffer[8] >> 4), ".", udec_(cidBuffer[8] & $0F))
+    debug("  >>> SERIAL PSN=", uhex_long_(psn), "  mfg ", udec_(mdtYear), "/", udec_(mdtMonth), " <<<")
     debug("  CID raw: ", uhex_byte_array_(@cidBuffer, 16))
 
 

@@ -69,6 +69,11 @@
 # so it can sit in a release checklist without failing the build. It never edits
 # anything and never needs hardware. Run it from tools/.
 
+# PORTABILITY: bash 3.2 (macOS system bash) has no `mapfile`/`readarray` and no
+# `${var,,}` case expansion. The bench runs these on macOS, so both are avoided
+# here deliberately -- a gate that cannot run in the environment that needs it is
+# not a gate. Do not "simplify" the read loops back to mapfile.
+
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -105,7 +110,7 @@ WATCHED='writeSector|readSector|allocateCluster|searchDirectory'
 # ---------------------------------------------------------------------------
 PREDICATE_ALLOWLIST='isLeapYear validateHandle isFileOpenForWrite isFileOpenAny isFileOpen handleReferencesEntry isComplete isHighSpeedActive getLastCMD23Used getCmd23Supported checkStackGuard'
 
-mapfile -t SRCS < <(git -C "$ROOT" ls-files --full-name 'src/*.spin2' 'src/**/*.spin2' 2>/dev/null | sort)
+SRCS=(); while IFS= read -r __l; do SRCS+=("$__l"); done < <(git -C "$ROOT" ls-files --full-name 'src/*.spin2' 'src/**/*.spin2' 2>/dev/null | sort)
 
 if [[ ${#SRCS[@]} -eq 0 ]]; then
     echo -e "${RED}No Spin2 sources discovered via git ls-files — aborting.${NC}"

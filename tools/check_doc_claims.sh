@@ -31,6 +31,11 @@
 # No hardware. Never edits anything. Advisory: always exits 0 so it can sit in a
 # release checklist without failing it. Run from tools/.
 
+# PORTABILITY: bash 3.2 (macOS system bash) has no `mapfile`/`readarray` and no
+# `${var,,}` case expansion. The bench runs these on macOS, so both are avoided
+# here deliberately -- a gate that cannot run in the environment that needs it is
+# not a gate. Do not "simplify" the read loops back to mapfile.
+
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -50,7 +55,7 @@ trap 'rm -rf "$TMP"' EXIT
 # exactly the way the documents do. Only internal working areas are excluded: sprint
 # plans, agent reports, analyses, process procedures, and the skill overlays are our
 # own workspace, not something a user reads.
-mapfile -t DOCS < <(
+DOCS=(); while IFS= read -r __l; do DOCS+=("$__l"); done < <(
     git -C "$ROOT" ls-files --full-name '*.md' 2>/dev/null \
     | grep -vE '^(DOCs/Plans/|DOCs/Agent-Reports/|DOCs/Analysis/|DOCs/procedures/|\.claude/|diagnostic-tests/)' \
     | sort

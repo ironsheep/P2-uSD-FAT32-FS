@@ -34,6 +34,11 @@
 #
 # Exit codes: 0 = clean, 1 = at least one unknown method. It gates. Run from tools/.
 
+# PORTABILITY: bash 3.2 (macOS system bash) has no `mapfile`/`readarray` and no
+# `${var,,}` case expansion. The bench runs these on macOS, so both are avoided
+# here deliberately -- a gate that cannot run in the environment that needs it is
+# not a gate. Do not "simplify" the read loops back to mapfile.
+
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -47,7 +52,7 @@ trap 'rm -rf "$TMP"' EXIT
 
 # Same user-facing set the other two audits use, discovered from git for the same
 # reason: a hand-listed set goes stale exactly the way the documents do.
-mapfile -t DOCS < <(
+DOCS=(); while IFS= read -r __l; do DOCS+=("$__l"); done < <(
     git -C "$ROOT" ls-files --full-name '*.md' 2>/dev/null \
     | grep -vE '^(DOCs/Plans/|DOCs/Agent-Reports/|DOCs/Analysis/|DOCs/procedures/|\.claude/|diagnostic-tests/)' \
     | sort
@@ -58,7 +63,7 @@ if [[ ${#DOCS[@]} -eq 0 ]]; then
     exit 0
 fi
 
-mapfile -t SRCS < <(git -C "$ROOT" ls-files --full-name 'src/*.spin2' 'src/**/*.spin2' 2>/dev/null | sort)
+SRCS=(); while IFS= read -r __l; do SRCS+=("$__l"); done < <(git -C "$ROOT" ls-files --full-name 'src/*.spin2' 'src/**/*.spin2' 2>/dev/null | sort)
 
 # ---- receiver -> object bindings -------------------------------------------
 #
@@ -159,7 +164,7 @@ while IFS=$'\t' read -r doc ln recv meth; do
     fi
     # Only judge receivers bound to an object we actually have sources for.
     grep -qP "^\Q$obj\E\t" "$TMP/pubs.txt" || { unresolved=$((unresolved + 1)); continue; }
-    if ! grep -qxF "$obj	${meth,,}" "$TMP/pubs.txt"; then
+    if ! grep -qxF "$obj	$(printf %s "$meth" | tr "A-Z" "a-z")" "$TMP/pubs.txt"; then
         printf "  ${RED}FAIL${NC}    %-56s %s\n" "$doc:$ln" "$recv.$meth() — $obj has no such PUB"
         fails=$((fails + 1))
     fi

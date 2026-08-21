@@ -215,8 +215,10 @@ the catalog conflates "slow card" with "card the driver had to detune."
 
 - Default sysclk: 350 MHz (lands on exact 25 MHz SCK; file-level constant)
 - Output: every CID/CSD/SCR/OCR/MBR/VBR field, marked `[USED]` or `[INFO]`
-- Ends with `END_CHARACTERIZATION` (not `END_SESSION`); the script will
-  timeout, but the data is complete in `tools/logs/`
+- Ends with `END_CHARACTERIZATION` **and** `END_SESSION`, so the run exits cleanly
+  as soon as it is done. If you see a red `TEST FAILED (Timeout)` on a completed
+  characterization, the tool has lost its `END_SESSION` -- that is a defect to
+  report, not a normal outcome to work around
 - **Was bug `#3240`, fixed in v1.8.0.** `SD_card_characterize` uses
   `initCardOnly()`, and running it after another tool that had used the card
   used to fail to init until the board was power-cycled. The cause was the boot

@@ -52,6 +52,7 @@ VAR
     BYTE    tx_buf[512]
     BYTE    rx_buf[512]
     BYTE    cid_buf[16]
+    BYTE    cidPnm[8]                           ' NUL-terminated PNM -- see buildCidStrings
     LONG    verdictA[PAD_MAX + 1]
     LONG    verdictB[PAD_MAX + 1]
 
@@ -75,8 +76,9 @@ PUB go() | result, pad, bandLo, bandHi, inBand, center
     ' on WHICH card a tx characterization ran against -- print the serial so the
     ' transcript carries its own card identity instead of session continuity.
     if sd.readCIDRaw(@cid_buf) == 0
-        debug("  >>> SERIAL PSN=$", uhex_long_((cid_buf[9] << 24) | (cid_buf[10] << 16) | (cid_buf[11] << 8) | cid_buf[12]), ...
-            "  PNM='", lstr_(@cid_buf[3], 5), "' <<<")
+        buildCidStrings(@cid_buf)
+        debug("  >>> SERIAL PSN=", uhex_long_((cid_buf[9] << 24) | (cid_buf[10] << 16) | (cid_buf[11] << 8) | cid_buf[12]), ...
+            "  PNM='", zstr_(@cidPnm), "' <<<")
 
     repeat pad from PAD_MIN to PAD_MAX
         sd.debugSetTxAlignDelay(pad)
@@ -111,6 +113,23 @@ PUB go() | result, pad, bandLo, bandHi, inBand, center
     debug(" ")
     waitms(500)
     debug("END_SESSION")
+
+
+PRI buildCidStrings(p_cid) | idx
+' Build NUL-terminated strings from the raw CID for the identity line.
+'
+' The CID's PNM field is five bytes, NUL-padded when the product name is shorter.
+' Emitting it with LSTR_ puts that NUL straight into the transcript, which makes
+' the whole file `data` rather than text -- and BSD grep and awk on macOS then
+' return NOTHING for any pattern in it: no match, no error, and an exit status
+' that does not distinguish "absent" from "unreadable". GNU grep on Linux does not
+' behave that way, so it is invisible from the container side. Found at the bench
+' on 2026-08-21 in the catalog instruments; this probe carried the same
+' construction and would have produced the same unreadable transcript.
+
+    repeat idx from 0 to 4
+        BYTE[@cidPnm][idx] := BYTE[p_cid][3 + idx]
+    BYTE[@cidPnm][5] := 0
 
 
 PRI onePoint(sector, patSel) : verdict | idx, result, corr, prev, nxt, late, early, nCorr, nLate, nEarly
