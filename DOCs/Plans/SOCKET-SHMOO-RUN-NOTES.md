@@ -4768,3 +4768,154 @@ about to measure. The gate tests the wrong property.
 **When the bench resumes** it re-verifies the three SHA lines, then re-shakes any
 instrument the container touches — the overlay's fourth hard stop applies again to
 anything edited, and it has already paid for itself twice today.
+
+---
+
+# ⏸ BENCH PAUSED — hand-back to container, 2026-08-21 (session 11 → 12)
+
+**Executing (bench) agent.** Step 5.3d run and answered. Stephen added a third
+axis mid-session — a card outside this campaign — and it closed the question the
+control alone could not.
+
+## 1. Tree state — scoped per §6.1
+
+| Scope | State |
+|---|---|
+| **Source** `src/ diagnostic-tests/` | **clean**, committed at `22b4007` |
+| **Documentation** | none in flight |
+| Driver | `00a8d45` — unmoved. **535 / 0 stands** |
+| Roster | `35ca016` — unmoved |
+
+## 2. THE ANSWER — card, not code
+
+Stephen's question was *"do we have a card gone bad or a code issue?"* Three cards,
+two vendors, one driver, one socket, one day:
+
+| Card | Silicon key | Write result |
+|---|---|---|
+| `$0000_0F14` Gigastone Camera Plus 64 GB | `$12_ASTC_2.0` | **45 catalog rows**, raw + file writes at every size, 3 sessions |
+| `$5BFE_CCD8` SanDisk MAX ENDURANCE 32 GB | **`$03_SH32G_8.0`** | **CMD24 PASS, second CMD24 PASS**, `card healthy -- no wedge` |
+| `$0000_0E2F` Gigastone Camera Plus 64 GB | `$12_ASTC_2.0` | CMD24 → **`-6 E_CARD_BUSY`** → wedge |
+
+**Only `$0000_0E2F` fails, and the SanDisk removes the control's weak spot** — it is
+independent silicon, a different vendor, and it was run through the *same*
+audit-then-write-tool sequence that wedged `$0000_0E2F`, with no power cycle
+between. It passed both writes, including the second one the probe's own comment
+flags as where the wedge classically bites.
+
+**The write failure is the card.** Recorded as measured, on three units.
+
+### ⚠ But one code question is untouched by that, and it is general
+
+The driver's *response* to a card that goes busy:
+
+```
+CMD24  →  -6 E_CARD_BUSY  →  -3 E_BAD_RESPONSE  →  -8 E_NO_CARD  →  -8  →  power cycle required
+```
+
+The card going busy may be a hardware fault. **The driver never recovering from it
+is a separate question, and it is not card-specific.** Any card that goes busy
+mid-write — a slow card under load, a worn card, a counterfeit — walks the same
+path into a wedge that only a power cycle clears. The SanDisk run does **not**
+test this, because a healthy card never enters the state.
+
+The bench does not have the standing to say whether that recovery path is a defect
+or accepted behaviour. It flags that the question exists, that it is a driver
+contract question rather than a card question, and that `$0000_0E2F` is now a
+**reliable, on-demand trigger** for it — which is exactly what such an
+investigation needs and never usually has.
+
+## 3. Step 5.3d — three outcomes, as the run sheet asked
+
+**Discriminator 2 — tx-pad sweep. Fleet hypothesis REJECTED.**
+`SD_tx_phase_shmoo_260821-181445.log`: **all 29 pads (2..30), both arms,
+`WRITE-FAIL`. `NO PASSING BAND FOUND`.** A `tx_align_delay` phase problem would
+show a band somewhere across two full bit periods. There is none — the shipped
+default of 4 is not sitting on this unit's tooth, because there is no tooth. This
+is **not** a shipped-default defect affecting a fraction of the fleet.
+
+**Discriminator 1 — clock. Marginal-path hypothesis REJECTED.**
+`SD_write_probe_260821-181707.log`, `-D P3_SLOW`, hp=14 (12.5 MHz), first
+operation after a power cycle: `WRITE_ERR status=-6`, then `-3`, then `-8` twice.
+**Halving the clock does not recover writes.** A marginal path improves with twice
+the setup budget; this does not move. The probe detects its own wedge, names it
+`#3240 class`, runs an autopsy and instructs the operator — which is what
+`isp_fsck_utility`'s bare `Cannot initialize card!` should do (Finding 3).
+
+**Discriminator 3 — align offset. DEFERRED, with reason, not measured.**
+It addresses the multi-block-**read** half only; writes are structurally excluded
+from `effectiveAlignDelay()`. With both write hypotheses rejected and single-sector
+reads passing at the shipped value on this unit (audit read the whole volume
+twice), it became the least informative run on the bench, and it needs a power
+cycle plus `SD_macca_diagnostic_v3` — the only tool that both sets
+`debugSetAlignDelayOffset` and issues `readSectorsRaw`. **Recorded as declined, not
+as measured.** Say if it is still wanted.
+
+## 4. The arrival-protocol rewrite works — first hardware exercise
+
+`SD_card_identify` through `initCardOnly()`, on a card whose filesystem was not
+assumed: full identity, canonical keys, `ASCII text`, 0 NULs, error code now
+reported on the failure path. `SD_speed_characterize`'s equivalent change is
+compiled but has not yet run on a card that lacks a volume.
+
+## 5. Observations for the container
+
+**5a. The card Stephen called "not seen" is in fact catalogued.**
+`SanDisk_SH32G_8.0_5BFECCD8_202508`, "SanDisk MAX ENDURANCE 32 GB", **Grade A**,
+record at `DOCs/cards/sandisk-sh32g-32gb.md`. New to this campaign, not to the
+project — so **Branch 1** applied, not Branch 2. Audit run (61 s, `STATUS: CLEAN`,
+0 errors, 23/23, 1 directory, 0 files); **fsck deliberately not run**, per the
+overlay's bar on audit-then-fsck until the two `isp_fsck_utility` defects land.
+
+**5b. `cardWarnings()` reports capabilities as warnings.** This card returns `$02`
+= `CW_CMD23_SUPPORTED` — CMD23 confirmed working, a *capability*, and a good one.
+The flags word mixes warnings and capabilities behind a method named
+`cardWarnings()`, so an operator reading *"warnings = $02"* concludes something is
+wrong with a card that is in fact better supported than one reading `$00`. The
+constant block already half-admits this: `CW_NONE = $00` is commented *"No warnings
+or capabilities."*
+
+**5c. The run sheet and an instrument disagree on destructiveness.** Step 5.3d
+states the three runs are *"nothing perishable, nothing destructive."*
+`SD_write_probe` declares itself `DESTRUCTIVE: scratch LBA 200_100+` in its banner
+and at source line 40. On `$0000_0E2F` that LBA is inside the partition and inside
+the data area of a volume holding 460 files. **Stephen granted per-card permission
+explicitly for both cards** after the bench asked, per §4.8 — but the instruction
+document said no permission was needed, and a bench agent trusting it would not
+have asked.
+
+**5d. Two gate items from the last hand-back.** The SESSION STATE table still named
+`f41aa7b` and *"Resume at 5.2r + 5.2b"* while source was at `22b4007` and the live
+work was 5.3d, and the session 9 → 10 hand-back was still at heading level. Under
+§8 that is a stale directive reached before the correct one. Separately, §7.2a now
+requires an answer to every observation a hand-back raised: **Findings 1a and 1b
+were answered** — they reached the overlay and `CATALOG-PROCEDURE.md` as stop
+conditions — but **Findings 3, 4, 5 and 6 got no response**, and the bench cannot
+distinguish those from unread.
+
+## 6. Steps completed
+
+| Step | Result |
+|---|---|
+| 5.3d re-shake of `SD_tx_phase_shmoo` | wedged card surfaced (`-8`), power cycle, then clean |
+| **5.3d disc. 2** — tx-pad sweep | **fleet hypothesis rejected**, 29 pads no band |
+| **5.3d disc. 1** — clock | **marginal hypothesis rejected**, dead at half clock, `-6 → -3 → -8` |
+| 5.3d disc. 3 — align | **deferred with reason** |
+| **New axis** — SanDisk 32 GB | identify ✅, audit CLEAN ✅, **CMD24 ×2 PASS, no wedge** ✅ |
+| 5.3 instance variance | **not resumed** |
+
+**Perishable: NONE CONSUMED.** No one-shot unit has been seated at any point. All
+six deploy-bound cards remain in the drawer, unmeasured.
+
+**Cards:** SanDisk `$5BFE_CCD8` in the EDGE socket, clean, scratch written at
+LBA 200 100+ on an empty volume with permission. `$0000_0E2F` out, undamaged,
+wedge reproducible on demand.
+
+## 7. Still open, unchanged
+
+Findings **5** (green `TEST PASSED` over a run with 15 errors and 0 rows), **1a**,
+**1b**, **3**, **6**, **4**. The bench's position on sequencing is unchanged and now
+better evidenced: **Finding 5 lands before any one-shot card is seated.** Today it
+would have filed three failed runs as successes — the `SD_tx_phase_shmoo` wedge,
+the first `SD_write_probe`, and the `$0000_0E2F` benchmark — all green, all
+counted only because the bench opens the log instead of reading the banner.
