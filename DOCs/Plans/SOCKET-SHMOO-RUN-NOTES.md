@@ -6560,3 +6560,29 @@ clears it. No format was performed; no write landed (every write refused).
 shake-out card exits at `NO WEDGE` before the ladder, so **the shake-out could not have
 caught this** — a healthy card never reaches rung 3. Any re-verification of the fixed
 probe needs the wedged specimen, or a rung-3 path a healthy card also walks.
+
+## P1.6 — `$0000_0E2F` CSD write-protect — ✅ **both bits CLEAR**
+
+Read-only, `initCardOnly()` only, after a power cycle to clear the P1.4 wedge.
+Log `SD_card_characterize_260822-155415.log`.
+
+```
+[INFO] WP_GRP_SIZE:          0
+[INFO] WP_GRP_ENABLE:        0
+[INFO] PERM_WRITE_PROTECT:   0
+[INFO] TMP_WRITE_PROTECT:    0
+```
+
+CSD raw: `$40 $0E $00 $32 $5B $59 $00 $01 $D1 $EB $7F $80 $0A $40 $00 $A1`
+
+**The card is NOT write-protected.** It is going busy, not refusing. The
+retired-to-read-only / exhausted-spare-pool explanation named in the run sheet is
+**ruled out**, and D1's busy-recovery shape stands as the right one.
+
+**Second observation, unprompted by the step:** `SD_card_characterize` uses
+`initCardOnly()` and it **succeeded** on this card. Todo #3348 records
+`initCardOnly`/`audit`/`fsck`/`formatter` as all failing on `$0000_0E2F` while
+`mount`/`identify` work. That did not hold today — this run, and the P1.3 fsck run,
+both got in. Flagged for the container; the bench draws no conclusion.
+
+Card left in the EDGE socket, unwedged, unformatted, no write landed all session.
