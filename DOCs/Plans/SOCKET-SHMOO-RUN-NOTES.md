@@ -4955,3 +4955,96 @@ exercises the **no-repair** path of the Finding 1b fix, not the **verified-write
 path. The only card known to carry outstanding repairs is `$0000_0E2F`, which is
 correctly out of bounds. Recording the gap so the re-shake is not read as more than
 it is.
+
+## Session 12 — five-tool re-shake GREEN, then 5.3 unit 3 of 5
+
+### Re-shake of all five changed tools — green, verified in the logs
+
+Retained SanDisk `$5BFE_CCD8` (roster card 1). Source `206eb47`.
+
+| Tool | file | NUL | err markers | rows |
+|---|---|---|---|---|
+| `SD_performance_benchmark` | ASCII text | 0 | 0 | 45 |
+| `SD_card_characterize` | ASCII text | 0 | 0 | register dump, 215 lines |
+| `SD_speed_characterize` | ASCII text | 0 | 0 | 9 |
+| `SD_FAT32_audit` | ASCII text | 0 | 0 | — |
+| `SD_FAT32_fsck` | ASCII text | 0 | 0 | — |
+
+**Finding 5's fix works.** Every banner now reads `RUN COMPLETED (END_SESSION, no
+error markers)`; `TEST PASSED` is gone. **Finding 4's fix confirmed by the clock** —
+`SD_card_characterize` exits in **4 s** instead of burning a 300 s timeout.
+**fsck on a clean card:** 0 `repaired:` lines, `Errors: 0 Repairs: 0`, `STATUS: CLEAN`
+— the *no-repair* path only, as recorded before the run.
+
+### Stephen's clarification of what a write grant means — 2026-08-21
+
+> *"when I say you have write perms that means the content is not needed, please
+> format and complete the test."*
+
+**A write-permission grant covers formatting.** The bench had read the roster as
+covering scratch writes but not a reformat of a deploy-bound card, and spent a round
+trip asking. It does not need to: **on the roster ⇒ content is expendable ⇒ format
+freely.** Worth folding into the overlay so the next session does not re-ask.
+
+The distinction that still holds: the grant is per card and closed, and a card drops
+out the moment its on-disk state becomes evidence (`$0000_0E2F`).
+
+### 5.3 unit 3 of 5 — `$0000_0E83`, roster slot 2 BOUND
+
+Gigastone OEM ASTC SDXC 58 GB, `$12_ASTC_2.0`, rev 2.0, 2023/06, warnings `$00`.
+**Arrived formatted exFAT.**
+
+**The arrival protocol earned itself here.** Tier 1 identity came through
+`initCardOnly()` on a card our driver cannot mount. Before this session's rewrite
+`SD_card_identify` used `mount()` and this unit would have been indistinguishable
+from a dead card — on a one-shot unit, that is a permanent misclassification.
+
+| Tier | Result |
+|---|---|
+| 1 identity | ✅ captured before any write, which is what bound the roster slot |
+| 2 random access | ✅ 11 rows, read-only, 72 s — taken **while still exFAT** |
+| format → FAT32 | ✅ `FORMAT SUCCESSFUL`, 64 sec/cluster, 1 907 821 clusters, `P2-BENCH` |
+| 2 raw + 3 file-level | ✅ 45 rows, `-D REPEAT_3`, SPI 25 000 kHz, 41 s |
+
+Harvest of both instruments together: exit 0, one `driver v1.8.0` banner, 2 tables,
+22 rows.
+
+**Write throughput, unit 1 vs unit 3, three runs each (kB/s, in run order):**
+
+| | run 1 | run 2 | run 3 |
+|---|---|---|---|
+| `$0000_0F14` raw_write 512 B | **101** | 327 | 396 |
+| `$0000_0E83` raw_write 512 B | 390 | 337 | 331 |
+| `$0000_0F14` file_write 32 KB | 280 | 363 | 361 |
+| `$0000_0E83` file_write 32 KB | **483** | 361 | 367 |
+
+Both units settle to the same band by runs 2–3; **both first runs are outliers, and
+in opposite directions** — unit 1's first raw write is 3.9× *low*, unit 3's first
+file write is 1.3× *high*. `CATALOG-PROCEDURE.md` already warns that a card's first
+run can differ from its later ones and to record run order; this is that effect
+measured on two units, going both ways. It is a further argument for reporting
+ranges rather than averages, and for never publishing an n=1 write row.
+
+## ⚠ FINDING 7 — the arrival protocol promises a tier the tooling cannot deliver
+
+`CATALOG-PROCEDURE.md`'s tier table states tier 2 — *"single- and multi-sector
+read/write throughput, random access"* — runs through `initCardOnly()` and needs
+**no filesystem**.
+
+`SD_performance_benchmark` calls `sd.mount()` at **line 342**, and it is the tool
+that produces every raw single/multi-sector throughput row. So on a card with no
+FAT32 volume, tier 2 is **half reachable**: `SD_speed_characterize` delivers random
+access, and the raw throughput half is gated behind a mount the tier explicitly says
+it does not need.
+
+This is the same gap Stephen's rule 1 was written to close. `SD_card_identify` and
+`SD_speed_characterize` were converted; the benchmark was not, and the omission is
+invisible until a card arrives without a FAT32 volume — which is what unit 3 did.
+
+**Consequence, concretely:** on this unit it forced a choice between reformatting a
+deploy-bound card and permanently losing its raw throughput rows. Stephen chose
+format, so nothing was lost here. **On a card that may not be formatted — a
+customer's card, or one whose content is evidence — the raw tier would be lost
+entirely, and the protocol says it should not be.**
+
+The benchmark's raw arm needs no volume; only its file-level arm does. Container fix.
