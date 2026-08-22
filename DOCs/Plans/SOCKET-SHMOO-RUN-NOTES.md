@@ -6050,3 +6050,118 @@ and reproducibility made "dead" feel like a description rather than a conclusion
 It is a conclusion, and it was not the bench's to draw — the same line §3 draws
 around verdicts generally. Recorded here rather than by editing the earlier entries,
 per the correction rule.
+
+---
+
+# BENCH SESSION 15 — 2026-08-22 — PHASE 1 OPENS: P1.1 GREEN
+
+*Hand-back written before reading any container reply to it, per `dual-agent-handoff` §6.*
+
+## 1. Tree state — scoped per §6.1
+
+| | |
+|---|---|
+| describe | `v1.7.0-108-g954240f`, working tree **clean** |
+| driver | `00a8d45` — **UNMOVED**. 535 / 0 stands on both geometries |
+| roster `src/regression-tests/` | `35ca016` — unmoved, no suite re-runs owed |
+| buildable `src/ diagnostic-tests/` | `4fdb826` — moved (two instruments + one new probe) |
+| `check_doc_version.sh` | **exit 0** — constants, version string and changelog all 1.8.0 |
+
+The container's three overnight commits are `d729bcb` (CRC health onto catalog rows),
+`4fdb826` (wedge-recovery probe), `954240f` (run sheet re-cut). Only the first two are
+buildable; neither touches the driver, so nothing re-certifies.
+
+## 2. P1.1 — instrument shake-out at `4fdb826` — ✅ **PASS**
+
+Card `$5BFE_CCD8` SanDisk MAX ENDURANCE 32 GB, **EDGE** socket, identified before any
+write. Write permission granted by Stephen for this session.
+
+| Leg | Result |
+|---|---|
+| `SD_card_identify` | `SanDisk SH32G SDHC 29GB [FAT32] SD 6.x rev8.0 SN:$5BFE_CCD8 2025/08`, key `$03_SH32G_8.0` |
+| `SD_performance_benchmark -D REPEAT_3` | 45 s, **45 / 45** CATALOG-ROWs carry all three CRC fields |
+| `SD_speed_characterize` | 59 s, all phases PASS, landed **35.0 MHz**, **9 / 9** rows carry all three |
+| `harvest_catalog.sh` (both logs) | **exit 0**, refused nothing, **one** banner `driver v1.8.0`, 2 tables, 21 rows |
+
+Every row read `crc_val=1 crc_retries=0 crc_mismatch=0`; the harvested `CRC` column read
+**`clean`** throughout — not `--`, which is the state that would have meant the fields
+never arrived. Both logs are plain ASCII, so no NUL muted the greps.
+
+**`SD_speed_characterize` has now run on hardware for the first time since its
+2026-08-19 rewrite.** The fourth hard stop is discharged for both instruments.
+
+## 3. The CRC column was also proven able to report ILL health
+
+Everything above was measured on a clean card, so the column had only ever rendered
+`clean`. A health field that has never rendered anything else is the shape this project
+has been bitten by six times. The other three render states were forced from synthetic
+logs derived from the real one — **no hardware, no card, nothing destructive**:
+
+| Forced condition | Rendered | Distinct? |
+|---|---|---|
+| `crc_retries=7 crc_mismatch=5` | **`7 r / 5 m`** (bolded) | ✅ |
+| fields stripped entirely | `--` | ✅ |
+| `crc_val=0` (CW_NO_DATA_CRC card) | `n/a` | ✅ |
+
+All four states are distinguishable from each other. **The column can fail**, so `clean`
+on a future sweep row is a measurement and not a default. Both counterfeits should read
+`n/a` when they reach Phase 4 — that is now a checkable prediction rather than a hope.
+
+## 4. 🔧 TWO CHANGE REQUESTS — `tools/run_test.sh`, error-marker gate (line ~276)
+
+Bench does not edit source. Both are for the container.
+
+```bash
+ERR_COUNT=$(LC_ALL=C grep -acE -- '...' "$LOG_FILE" 2>/dev/null || echo 0)
+```
+
+**CR-1 — cosmetic, wrong-looking, fires on every clean run.** `grep -c` exits **1** when
+the count is zero, so `|| echo 0` fires *in addition to* grep's own `0`. `ERR_COUNT`
+becomes the two-line string `$'0\n0'`, and `[[ "$ERR_COUNT" -gt 0 ]]` dies with
+`syntax error in expression (error token is "0")` on **every green run**. The verdict
+still lands green — a failed `[[ ]]` takes the else branch — so it is right by accident.
+It printed on all three runs today. Suggested fix: `|| true`, or `grep -c ... ; true`.
+
+**CR-2 — a real false green.** If `LOG_FILE` is set but the file is missing or
+unreadable, grep exits 2, `|| echo 0` fires, `ERR_COUNT=0`, and the harness prints
+**`RUN COMPLETED (END_SESSION, no error markers)`**. It has no evidence and reports
+health. Proven in isolation, not reasoned:
+
+| Input | `ERR_COUNT` | Verdict |
+|---|---|---|
+| clean log | `$'0\n0'` | GREEN *(right, by accident)* |
+| log with 2 markers | `2` | **RED** ✅ the gate does work |
+| **missing file** | `0` | **GREEN** ❌ |
+
+Suggested fix: fail loudly if `[[ ! -r "$LOG_FILE" ]]` rather than folding it into zero.
+
+*The gate's failure path is intact* — a dirty log does go red — so this did not stop the
+session, and today's greens are trustworthy: both logs exist and were read.
+
+## 5. Doc inconsistency, low priority
+
+This card's silicon key reads **`$03_SH32G_8.0`** from the hardware today, and the
+`CARD-ID` line agrees (`..._8.0_5BFECCD8_202508`). Two lines in these notes (5828, 5892)
+call it `$03_SH32G_8.6`. Line 4864 says `8.0`. The card is the authority; the two `8.6`
+mentions look like transcription slips. Not corrected in place, per the correction rule.
+
+## 6. Steps
+
+| Step | State |
+|---|---|
+| **P1.1** instrument shake-out | ✅ **GREEN** |
+| P1.2 Samsung EVO identity | ▶ next — read-only, two retained units |
+| P1.3 fsck 1b failure path on `$0000_0E2F` | not started — **must precede P1.4** |
+| P1.4 wedge-recovery ladder | not started |
+| P1.5 hp=4 map | instrument not in tree as of this session |
+| P1.6 `$0000_0E2F` CSD write-protect | not started |
+
+## 7. Cards
+
+`$5BFE_CCD8` is in the EDGE socket and free to remove. Nothing else is seated.
+
+**Write permission this session:** Stephen granted all cards **except the unmarked
+Gigastone 64 GB units ("2 of 5 in our group")**. `$0000_0E2F` is inside that exclusion
+and is independently off every grant by the open-finding rule, so its evidence is
+protected under either reading. The bench has **not** resolved which second unit the
+exclusion names and will ask before seating any Gigastone — it did not arise in P1.1.
