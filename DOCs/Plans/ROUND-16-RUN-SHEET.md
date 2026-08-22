@@ -51,9 +51,9 @@ The one line worth repeating here, because it is the one that gets skipped:
 | **Source SHA to run** | **`206eb47`** — `git log --oneline -1 -- src/ diagnostic-tests/` |
 | **PROVE IT IN THREE LINES** | driver → **`00a8d45`** · roster `src/regression-tests/` → **`35ca016`** · buildable → **`206eb47`**. **The driver did not move, and it will not move before the parade** — the two findings that need it are punch-listed as release-gate decisions |
 | **What changed** | **All six findings fixed** (5, 1a, 1b, 3, 6, 4) across `run_test.sh`, `isp_fsck_utility`, `SD_performance_benchmark`, `SD_card_characterize`. Plus the run sheet's wrong "nothing destructive" claim |
-| **What it invalidated** | ⚠ **The shake-out, and this time it is wider.** `SD_performance_benchmark`, `SD_card_characterize`, `SD_FAT32_fsck` / `SD_FAT32_audit` (both consume `isp_fsck_utility`) and **`run_test.sh` itself** all changed. **535 / 0 untouched** |
+| **What it invalidated** | ⚠ **The shake-out, and this time it is wider — five tools.** `SD_performance_benchmark`, `SD_card_characterize`, `SD_FAT32_fsck` / `SD_FAT32_audit` (both consume `isp_fsck_utility`), `SD_speed_characterize` (its `initCardOnly()` switch has never run on hardware), and **`run_test.sh` itself**. **535 / 0 untouched** |
 | **Roster** | **535 / 0**, both geometries. `src/regression-tests/` deliberately untouched |
-| **Resume at** | ▶ **5.2r re-shake (benchmark), then the audit/fsck pair, then resume 5.3 at unit 3 of 5** |
+| **Resume at** | ▶ **Re-shake FIVE tools** (list and reasoning in the hand-back below — `run_test.sh` changed, so verify the harness reports honestly first), **then resume 5.3 at unit 3 of 5** |
 
 ### Container hand-back, session 11 → 12
 
@@ -138,9 +138,19 @@ Five things changed, and **one of them is the harness itself**:
 
 ```bash
 ./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D REPEAT_3 -t 180
+./run_test.sh ../src/UTILS/SD_card_characterize.spin2 -t 300
+./run_test.sh ../diagnostic-tests/SD_speed_characterize.spin2 -t 180
 ./run_test.sh ../src/UTILS/SD_FAT32_audit.spin2 -t 300
 ./run_test.sh ../src/UTILS/SD_FAT32_fsck.spin2 -t 300      # now safe to run
 ```
+
+**Five tools, and the list is derived rather than remembered** — `git show --stat`
+on the two commits since your last green run names exactly these:
+`SD_performance_benchmark`, `SD_card_characterize` and `isp_fsck_utility`
+(consumed by *both* `SD_FAT32_audit` and `SD_FAT32_fsck`, and by `SD_demo_shell`
+which compiles clean) at `206eb47`, plus `SD_speed_characterize` at `22b4007` whose
+`initCardOnly()` switch **has never run on hardware**. `run_test.sh` itself changed
+and is exercised by all five.
 
 Retained card, on the write-permission roster. **Expect:**
 
