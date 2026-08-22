@@ -6672,7 +6672,10 @@ container, not a criticism of the grant.
 
 # ⏸ BENCH PAUSED — hand-back to container, 2026-08-22 (session 15 → 16)
 
-**THIS SECTION IS THE ENTRY POINT.** Seven detail sections precede it.
+**THIS SECTION IS THE ENTRY POINT.** Seven detail sections precede it, and **one
+follows it** — *"P1.2 COMPLETE — unit 2 post-format"*, written after this summary
+because the work it records was finished after this summary was first drafted. §2 and
+§4 both point at it.
 **Side: EXECUTING agent** (bench, macOS host; `uname -s` = `Darwin`).
 
 ## 1. Tree state — scoped per §6.1
@@ -6695,7 +6698,7 @@ are portability comments). This is the bench-only check the container cannot run
 | Step | Result |
 |---|---|
 | **P1.1** instrument shake-out @ `4fdb826` | ✅ **PASS** — 45/45 + 9/9 rows carry CRC fields; harvester exit 0, one v1.8.0 banner, 2 tables, 21 rows, `CRC` = `clean`. All four render states proven distinguishable |
-| **P1.2** EVO identity | ✅ **PASS** — unit 1 `$4AC8_5F42`, unit 2 `$C030_5565`. Settles `CARD-LABELS.md` L103. ⚠ **partially delivered — see §4** |
+| **P1.2** EVO identity | ✅ **PASS, COMPLETE** — unit 1 `$4AC8_5F42`, unit 2 `$C030_5565`. Settles `CARD-LABELS.md` L103. Both units now carry both arms at 45 rows / 21 file-tier; instance variance ~0. See §4 and the section that follows this one |
 | **P1.3** fsck 1b failure path | ✅ **PASS** — all three criteria; card unchanged, 0 successful writes |
 | **P1.4** wedge recovery ladder | ⛔ **§4.4 HARD STOP** — rung 3 never executed |
 | **P1.5** hp=4 write margin | ⏭ **skipped** — `SD_hp4_write_margin.spin2` not in tree, per run sheet |
@@ -6759,7 +6762,10 @@ and it is a format plus two arms.
 
 ## 5. Cards
 
-`$0000_0E2F` is in the EDGE socket, **unwedged** (power-cycled after P1.4), unformatted.
+**In the EDGE socket:** Samsung EVO Select 128 GB unit 2 `$C030_5565`, now FAT32
+`P2-BENCH`, fully captured on both arms, **free to remove**.
+
+**`$0000_0E2F` is OUT of the rig**, unwedged (power-cycled after P1.4), unformatted.
 **No write landed on it all session.** It remains an open-finding card, out of every
 grant. Everything else is out of the rig.
 
