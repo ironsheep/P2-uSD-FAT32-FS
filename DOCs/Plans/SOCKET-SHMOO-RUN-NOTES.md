@@ -4919,3 +4919,39 @@ better evidenced: **Finding 5 lands before any one-shot card is seated.** Today 
 would have filed three failed runs as successes — the `SD_tx_phase_shmoo` wedge,
 the first `SD_write_probe`, and the `$0000_0E2F` benchmark — all green, all
 counted only because the bench opens the log instead of reading the banner.
+
+## Session 12 — WRITE-PERMISSION ROSTER, granted by Stephen 2026-08-21
+
+Recorded at the moment of grant, per the overlay: the roster is **named, written
+down, and closed**. A card seated later does not inherit it.
+
+**Grant, verbatim:** *"you have write permission for the 4 cards"*
+
+**Bench's reading, stated explicitly so it can be corrected rather than assumed** —
+the four cards live on the bench for the work in front of it:
+
+| # | Card | PSN | Status |
+|---|---|---|---|
+| 1 | SanDisk MAX ENDURANCE 32 GB (catalogued, Grade A, retained) | `$5BFE_CCD8` | **bound** — seated now, identity confirmed |
+| 2 | Camera Plus 64 GB, deploy-bound unit 3 of 5 | *unbound* | PSN bound on identify |
+| 3 | Camera Plus 64 GB, deploy-bound unit 4 of 5 | *unbound* | PSN bound on identify |
+| 4 | Camera Plus 64 GB, deploy-bound unit 5 of 5 | *unbound* | PSN bound on identify |
+
+Slots 2–4 are bound to a PSN as each unit is seated and identified, and the PSN is
+appended here. Identity is tier 1 and needs no grant, so the binding is mechanical
+and happens before any write.
+
+**Explicitly NOT on this roster, and it cannot be added by a blanket grant:**
+
+- **`$0000_0E2F`** — dropped out automatically the moment it produced an open
+  finding. Its on-disk state and its wedge are the evidence. Do not write, do not
+  reformat, do not deploy.
+- **`$0000_0F14`** — already measured and out of the rig; nothing needs writing to it.
+- Any card seated after this grant that is not one of the four above.
+
+**Known limit of what the fsck re-shake can prove on card 1.** `$5BFE_CCD8` audits
+CLEAN with 0 repairs needed, so `SD_FAT32_fsck` will find nothing to repair. That
+exercises the **no-repair** path of the Finding 1b fix, not the **verified-write**
+path. The only card known to carry outstanding repairs is `$0000_0E2F`, which is
+correctly out of bounds. Recording the gap so the re-shake is not read as more than
+it is.
