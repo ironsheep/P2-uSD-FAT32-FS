@@ -5473,3 +5473,90 @@ published table on card-state grounds.
 **What it still does not establish:** a bound, not a proof. Any card-state effect
 on large-block throughput is below ~0.5 % on this unit, and below the write noise
 floor on small blocks. Unit 5 carries the same A/B and makes it n=3.
+
+## §5.3ab Step 2 — unit 5 `$0000_0EAF`: captured, but its A/B is CONFOUNDED and must not be counted
+
+Roster slot 4 bound by identify before any write. Gigastone OEM ASTC SDXC 58 GB,
+`$12_ASTC_2.0`, warnings `$00`. **Arrived FAT32 `[mkfs.fat]`, not exFAT.**
+
+| Run | Result |
+|---|---|
+| arm A, as arrived | `RUN COMPLETED`, 45 rows, 49 s — it mounts, so all tiers ran |
+| format → ours | `FORMAT SUCCESSFUL`, 64 sec/cluster, 1 907 821 clusters |
+| arm B, post-format | `RUN COMPLETED`, 45 rows, 44 s |
+
+### ⛔ The A/B on this unit is not a card-state measurement
+
+**Arm A and arm B measured different filesystems, not the same filesystem in
+different states.**
+
+```
+arm A:  Volume: bootfs       Free:    433 MB (   888_144 sectors)
+arm B:  Volume: P2-BENCH     Free: 59_635 MB (122_134_336 sectors)
+```
+
+**The as-arrived volume was a 433 MB `bootfs` partition written by `mkfs.fat`** — a
+Raspberry Pi boot partition on a 58 GB card. Arm B is our full-card 58 GB format at
+64 sectors/cluster. Different partition size, different cluster geometry, different
+FAT size.
+
+So the file-tier deltas are explained by geometry and say nothing about card state:
+
+| op / bytes | arm A | arm B | delta |
+|---|---|---|---|
+| file_write 32768 | 138, 136 | 307, 334 | **+133.6 %** |
+| file_read 32768 | 818, 818 | 1010, 1010 | **+23.5 %** |
+| raw_read 32768 | 1759, 1824 | 1468, 1558 | −15.5 % |
+| raw_write 512 | 419, 420 | 293, 340 | −24.6 % |
+| raw_read 512 | 772, 772 | 759, 757 | −1.8 % |
+| raw_read 4096 | 1708, 1708 | 1700, 1710 | −0.2 % |
+
+**The card-state A/B therefore stands at n=2, not n=3** — units 1 and 4, with unit 4
+the clean one. Unit 5 cannot be counted, and the bench is discarding it as evidence
+for that question rather than letting a +133 % number sit in the record looking like
+a card-state effect. It is a *filesystem-geometry* effect and it was never asking
+the question we posed.
+
+### ⚠ NOT ALL FIVE UNITS ARE NEW STOCK — two are ex-Raspberry-Pi cards
+
+`$0000_0EAF` and **`$0000_0E2F`** both arrived carrying a **433 MB `bootfs` volume
+formatted by `mkfs.fat`**:
+
+```
+$0000_0EAF   Volume: bootfs   Free: 433 MB (888_144 sectors)
+$0000_0E2F   Volume: bootfs   Free: 433 MB (887_128 sectors)
+```
+
+That is a Raspberry Pi boot partition, twice, on two of the five Camera Plus units.
+**These are used cards with prior service life, not blank stock**, which is a
+different population from the exFAT-fresh units 3 and 4.
+
+**Recorded, not concluded:** `$0000_0E2F` — the one unit in five that cannot write —
+is one of the two. The bench notes the coincidence and explicitly does **not** claim
+causation: n=2, and one of those two writes fine. It is worth Stephen knowing which
+cards in the set have been used before, because the instance-variance finding reads
+differently if the population is "five new units" versus "three new and two
+ex-service".
+
+*It also qualifies the exFAT rule.* The procedure now says new cards arrive exFAT and
+that Branch 2 is the default path. True for units 3 and 4; **units 2 and 5 arrived
+FAT32 from another system.** The arrival protocol handles both correctly — that is
+the point of not assuming — but the doc's "most never-seen cards arrive exFAT"
+should not harden into "all", and provenance is a thing to ask about rather than
+infer from the filesystem.
+
+### Unit 5's own throughput is lower than unit 4's — a genuine instance difference
+
+Post-format, canonical state, runs 2–3, same driver and socket:
+
+| op / bytes | unit 4 `$0000_0C0E` | unit 5 `$0000_0EAF` |
+|---|---|---|
+| raw_read 32768 | 2021, 2021 | **1468, 1558** |
+| raw_read 4096 | 1699, 1701 | 1700, 1710 |
+| raw_read 512 | 758, 760 | 759, 757 |
+
+**Small and medium blocks match to within a percent; the 32 KB read is ~25 % slower
+on unit 5 and much noisier.** That is exactly what an instance-variance sweep exists
+to find, and it is a read figure — the low-noise arm — so it is not dismissible as
+write spread. Whether it is prior wear, a different flash bin, or something else is
+not something the bench can say from throughput alone.
