@@ -5860,3 +5860,142 @@ be deployed whenever Stephen chooses, **with one exception**: `$0000_0E2F` must 
 be deployed or reformatted while its wedge is the only reproducer for the
 busy-recovery punch-list item. Units 3, 4 and 5 of the Camera Plus set no longer need
 to be held; the group is closed.
+
+---
+
+# ⏸ BENCH PAUSED — end of bench day 2026-08-21 (session 13 → 14)
+
+**Executing (bench) agent.** Written from the transcripts before reading anything the
+container has produced since, per the independence rule now in `dual-agent-handoff`
+§6. **Not a §4 stop** — step 5 closed clean and step 6 could start tomorrow morning.
+
+## 1. Tree state — scoped per §6.1
+
+| Scope | State |
+|---|---|
+| **Source** `src/ diagnostic-tests/` | **clean**, committed at **`0bf1d47`** |
+| **Documentation** | none in flight |
+| Driver | **`00a8d45`** — unmoved all day. **535 / 0 stands** |
+| Roster | **`35ca016`** — unmoved all day |
+| Stamp | `v1.7.0-102-ged33f1d` |
+
+## 2. STEP 5 (16e) IS COMPLETE
+
+**Eleven physical units. Every one identified before any write. Every perishable
+unit captured completely before it left the socket. Nothing lost.**
+
+| Set | Units | Run spread | Instance spread | High speed |
+|---|---|---|---|---|
+| Gigastone Camera Plus 64 GB `$12_ASTC_2.0` | **5** (4 measurable) | **17–34 %** | large | not measured |
+| Lexar red 64 GB `$AD_MSSD0_6.1` | **3** | **< 0.1 %** | ≈ 0 | **+47.0 % read / +43.4 % write, all three** |
+| SanDisk Extreme 64 GB `$03_SN64G_8.6` | **2** | **< 0.6 %** | ≈ 0 | **DECLINED by both** |
+| SanDisk MAX ENDURANCE 32 GB `$03_SH32G_8.6` | 1 | — | — | re-shake vehicle |
+
+**PSNs, all bound to roster slots before any write:** `$0000_0F14`, `$0000_0E2F`,
+`$0000_0E83`, `$0000_0C0E`, `$0000_0EAF` · `$3354_9024`, `$3219_8E9E`, `$3189_9471` ·
+`$7E65_0771`, `$7DF5_023B` · `$5BFE_CCD8`.
+
+### The five findings
+
+1. **Run variance is real, large, and card-family-specific** — 17–34 % on one family
+   against < 0.1 % on another, measured with the same instrument on the same day.
+   `-D REPEAT_3` and range reporting are mandatory, and **cannot be dropped
+   selectively**, because which family a card belongs to is only knowable after
+   measuring it.
+2. **The instrument is not the variable.** The SanDisk Extreme's declined high-speed
+   arm accidentally produced a second measurement of the identical configuration, 44 s
+   later with a full instrument reload; it reproduced to **0.6 % including writes**.
+   The Gigastone's spread is the card, not the benchmark.
+3. **The Lexar +47 / +44 high-speed claim is a product property** — three units,
+   identical to the decimal, all negotiating 43 750 kHz. It was n=1 and about to
+   inform a shipped default; it is now n=3 and it stands.
+4. **High speed is not universally available** — both SanDisk Extremes refuse CMD6
+   outright. **Direct input to the deferred step 3 policy decision:** any policy
+   assuming the mode is reachable where it helps is wrong on at least one product here.
+5. **The card-state confound is void** — unit 4's A/B (pristine on arrival) shows
+   **0.0 %** on both 32 KB figures and ≤ 1.1 % on all reads across the format. Units 1
+   and 3 are comparable; **no card-state caveat is owed in the published table.**
+
+### Two things the sweep was not looking for
+
+- **One unit in five of the Camera Plus product cannot write** (`$0000_0E2F`), on
+  silicon identical to four units that can. Root-caused to the card at three units and
+  two vendors; the driver's *unrecoverable response* to it is separately punch-listed.
+- **Two of the five Camera Plus units are ex-Raspberry-Pi cards** (`$0000_0E2F`,
+  `$0000_0EAF`), both arriving with a 433 MB `bootfs` / `mkfs.fat` volume. That makes
+  the population "three new, two ex-service" rather than "five new". Recorded without
+  claiming causation: one of the two is the write-dead unit, and the other writes fine.
+
+## 3. Bench corrections to its own earlier work — both on the record
+
+- **The ~35 % write-attribution rule is retired as a fleet rule.** It was the
+  Gigastone's noise floor, and the bench applied it to the Lexar to warn that +44 %
+  "may not survive n=1". The Lexar's floor is < 0.1 % and +43.4 % is far outside it.
+  As a fleet rule it would have dismissed a real effect. **Each card's own spread is
+  measured by `-D REPEAT_3`, and that is what a delta is judged against.**
+- **Unit 5's A/B is discarded, not counted.** `$0000_0EAF` arrived as a 433 MB
+  `bootfs` partition, so its arm A and arm B measured *different filesystems*. The
+  +133 % file-write delta is geometry, not card state. The card-state result is
+  **n=2**, not n=3.
+
+## 4. Instrument state — all six fixes plus Finding 7 verified on hardware
+
+| # | Verified how |
+|---|---|
+| 5 | Every banner now `RUN COMPLETED (…)`; `TEST PASSED` gone. **~35 runs today, zero false greens** |
+| 4 | `SD_card_characterize` exits in 4 s, not a 300 s timeout |
+| 3 | `initCardOnly() returned %d` — and `SD_tx_phase_shmoo` reporting `-8` is what let the bench read the wedge |
+| 1b | fsck clean-card path: 0 `repaired:`, `STATUS: CLEAN`. **Verified-write path still unexercised** — punch-listed with a method |
+| 1a / 6 | no error markers in any transcript today |
+| **7** | **Proven on `$0000_0C0E`**: `NO FAT32 VOLUME -- falling back to raw tier`, 24 raw rows captured where the tool previously produced none |
+
+## 5. Harvest check — the whole day holds together
+
+```
+./harvest_catalog.sh logs/SD_speed_characterize_260821-*.log \
+                     logs/SD_performance_benchmark_260821-*.log
+```
+
+**exit 0 · one `driver v1.8.0` banner · 2 tables · 170 data rows.** Every card
+measured today harvests into a single consistent pair of tables with no version
+split and no refused field. Step 6's output path is proven at full scale before
+step 6 runs.
+
+## 6. Steps completed / not started
+
+| Step | State |
+|---|---|
+| 5.1, 5.2, 5.2r, 5.2b, 6th re-shake | ✅ green |
+| **5.3** 5 Camera Plus | ✅ **complete** (4 measurable, 1 write-dead) |
+| **5.3ab** card-state A/B | ✅ **complete**, n=2, confound void |
+| **5.4** 3 Lexar reds | ✅ **complete**, both arms each |
+| **5.5** 2 SanDisk Extremes | ✅ **complete**, both arms each |
+| **Step 6 — catalog sweep 🔴 RELEASE GATE** | **not started** |
+
+## 7. Cards, and the one constraint that survives tonight
+
+All units are out of the rig except `$7DF5_023B`. **Every deploy-bound unit is fully
+captured and free to deploy** — the Camera Plus group is closed, so units 3, 4 and 5
+no longer need holding.
+
+> **⚠ `$0000_0E2F` must not be deployed, reformatted or written.** Its wedge is the
+> only reproducer for the busy-recovery punch-list item, and its on-disk state is the
+> evidence. It is off the write-permission roster by the open-finding rule.
+
+**The write-permission roster is fully consumed and expires with this session.**
+Tomorrow's step 6 touches ~25 cards and will need a fresh, enumerated grant.
+
+## 8. What the bench proposes for tomorrow
+
+1. **Re-verify the three SHA lines**, then re-shake anything the container touched
+   overnight — the fourth hard stop has fired usefully six times today.
+2. **Step 6, two arms per card, ~25 cards.** Roughly 2 minutes of run time per card
+   plus handling; the eleven units done today already have both arms and should not
+   need re-running unless the driver moves.
+3. **Ask for the step-6 write-permission roster up front**, as one enumerated list,
+   rather than card by card.
+
+**Still owed, unchanged:** card records for `$0000_0E2F` and `$0000_01C7`;
+`$0001_9B39` needs one human look at its printed label. The two driver punch-list
+items — busy-recovery and `cardWarnings()` reporting capabilities as warnings —
+remain release-gate decisions for Stephen, not bench work.
