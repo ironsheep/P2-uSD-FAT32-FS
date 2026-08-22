@@ -6520,3 +6520,43 @@ left to it.** The bench's only observation on shape: `readOrFail()` returning FA
 to reach the verdict, not just the loop — a scan that aborted has no verdict to render.
 
 **Log:** `tools/logs/SD_FAT32_fsck_260822-154406.log`
+
+## P1.4 — wedge recovery ladder — ⛔ **§4.4 HARD STOP: rung 3 did not run**
+
+**Shake-out first, `$5BFE_CCD8` SanDisk MAX ENDURANCE — PASS.** `NO WEDGE`, ladder
+correctly not climbed, `Identity, liveness and provoke stages all exercised: INSTRUMENT
+VERIFIED`. Log `SD_wedge_recovery_probe_260822-154908.log`.
+
+**Specimen run, `$0000_0E2F`, identity confirmed read-only first.**
+Log `SD_wedge_recovery_probe_260822-155039.log`.
+
+| Stage | Result |
+|---|---|
+| Phase B baseline read | status 0 — card live and readable |
+| Phase C provoke CMD24 | **−6** `E_CARD_BUSY` — signature reproduces |
+| Rung 0 post-write read | **−3** — wedge confirmed |
+| Rung 1 `initCardOnly()` CMD0 visible | −8 |
+| Rung 2, 6 attempts 1 s apart | −8, −8, −8, −8, −8, −8 |
+| **Rung 3, "bus idle for 45 s"** | ⛔ **NEVER EXECUTED** |
+
+**The stop.** Whole run spans `15:50:28.951` → `15:50:39.355` = **10.4 s**. Rung 3's
+header is at `15:50:38.589` and its `initCardOnly(): status -8` at `15:50:38.839` —
+**250 ms**, not 45 s. The idle wait did not happen.
+
+**Therefore the probe's printed verdict is unsupported** and must not be carried
+forward. It states: *"Every rung failed, including a 45 s quiet wait with the bus
+idle"*, *"'Still programming' has run out of room as an explanation"*, and
+*"A CMD0-based recovery path in the driver would NOT fix this card."* All three rest on
+rung 3, which did not run. **D1's design question is still open.**
+
+What IS established by this run: the wedge reproduces on demand (−6 → −3 → −8), and it
+survives CMD0-visible init plus six retries at 1 s spacing — i.e. recovery does not
+happen within ~7 s of patience. Whether it happens within 45 s is unmeasured.
+
+**Card state:** `$0000_0E2F` is currently WEDGED and in the EDGE socket. Power cycle
+clears it. No format was performed; no write landed (every write refused).
+
+**Bench does not edit source — handed to the container.** Bench observation only: the
+shake-out card exits at `NO WEDGE` before the ladder, so **the shake-out could not have
+caught this** — a healthy card never reaches rung 3. Any re-verification of the fixed
+probe needs the wedged specimen, or a rung-3 path a healthy card also walks.
