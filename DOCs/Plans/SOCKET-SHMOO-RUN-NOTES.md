@@ -5627,3 +5627,54 @@ earlier framing to stand.
 +43 % belongs to the product or to this unit — which is the question 5.4 exists to
 answer, and it is now sharper: the measurement is precise enough that a real
 instance difference would be visible against a sub-1 % noise floor.
+
+## 5.4 — Lexar red #2 `$3219_8E9E` (deploy-bound, one-shot), both speed arms
+
+Roster slot 7 bound by identify before any write. `$AD_MSSD0_6.1`, rev 6.1, 2024/11,
+warnings `$00`. **Arrived exFAT** — consistent with unused deploy-bound stock, and
+unlike unit 1 which was already `[P2FMTER]`.
+
+Format → canonical (10 s), standard arm (45 rows, 35 s), high-speed arm (45 rows,
+31 s, **negotiated 43 750 kHz**). Logs `SD_performance_benchmark_260821-225954.log`
+and `_230026.log`.
+
+### Two Lexar reds, and they are the same card
+
+| op / bytes | | `$3354_9024` #1 | `$3219_8E9E` #2 |
+|---|---|---|---|
+| raw_read 32768 | std | 2299, 2297 | 2297, 2299 |
+| | HS | 3378, 3381 | 3381, 3378 |
+| | **delta** | **+47.0 %** | **+47.0 %** |
+| raw_write 32768 | std | 2179, 2179 | 2178, 2177 |
+| | HS | 3125, 3123 | 3120, 3123 |
+| | **delta** | **+43.4 %** | **+43.4 %** |
+| raw_read 4096 | delta | +38.2 % | +38.3 % |
+| raw_write 4096 | delta | +32.2 % | +32.4 % |
+
+**Every figure agrees to within 0.1 %, on both arms, at every block size, across two
+physical units.** The absolute throughputs match as closely as the deltas do —
+`raw_write 32768` standard is 2179/2179 on one unit and 2178/2177 on the other.
+
+### What this says, at n=2
+
+**Instance variance on the Lexar red is effectively zero**, and that is a finding in
+its own right — it is the direct opposite of the Gigastone Camera Plus, where the
+same measurement spreads 17–34 % within a single card and where one unit in five
+cannot write at all.
+
+**The +47 % / +43.4 % high-speed gain is a property of the product, not of a unit.**
+That is what 5.4 existed to determine, and at n=2 it is already unambiguous: two
+units, independently formatted, measured minutes apart, agreeing to a tenth of a
+percent.
+
+**It also settles the bench's 5.2 caution properly.** The worry was that +44 % might
+be one unit's noise. It is not: the noise floor on this product is under 0.1 %, and
+two units land on the same number. The third unit will confirm rather than decide.
+
+*Worth stating because it changes how the catalog should read:* **run-to-run spread
+and instance spread are both card-family properties**, and they vary enormously
+between families. The Gigastone needs `-D REPEAT_3` and range reporting to be honest;
+the Lexar would be honestly represented by a single pass. Reporting both families
+with one methodology is right — but the *reason* the ranges differ is a property of
+the silicon, and the catalog should say so rather than leaving a reader to assume
+the wide ranges are measurement error.
