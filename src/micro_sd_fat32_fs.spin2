@@ -262,12 +262,30 @@ CON ' error codes
   E_NOT_A_DIR_HANDLE       = -93                                              ' Handle is not a directory handle (or vice versa)
   E_INVALID_PARAM          = -94                                              ' Parameter value out of valid range
 
-CON ' card warning/capability flags
+CON ' card WARNING flags -- things that are WRONG or DEGRADED about this card
   {Spin2_Doc_CON}
-  CW_NONE              = $00                                                  ' No warnings or capabilities
+  ' Read with cardWarnings(). Every flag here means something the card cannot do
+  ' properly, so a set bit is bad news and an application may reasonably warn a user.
+  ' Capabilities live in the CC_* block below and are read with cardCapabilities();
+  ' the two were once a single bitmask, which meant cardWarnings() reported GOOD news
+  ' (CMD23 support) as a warning.
+  CW_NONE              = $00                                                  ' No warnings
   CW_CMD13_UNRELIABLE  = $01                                                  ' CMD13 probe failed at init; status checks disabled for this card
-  CW_CMD23_SUPPORTED   = $02                                                  ' CMD23 (SET_BLOCK_COUNT) confirmed working in SPI mode
   CW_NO_DATA_CRC       = $04                                                  ' Card returns a dummy data-block CRC; read-CRC validation disabled for this card
+
+CON ' card CAPABILITY flags -- things this card CAN do
+  {Spin2_Doc_CON}
+  ' Read with cardCapabilities(). A set bit is GOOD news. Bit values are shared with
+  ' the CW_* block above -- both are masked out of one internal store -- so no value
+  ' collides and a flag can never be misread as the other kind.
+  CC_NONE              = $00                                                  ' No capabilities detected
+  CC_CMD23_SUPPORTED   = $02                                                  ' CMD23 (SET_BLOCK_COUNT) confirmed working in SPI mode
+
+  ' Masks that split the internal store. Kept adjacent to the flags so adding a flag
+  ' and forgetting to classify it is a visible omission rather than a silent one:
+  ' an unclassified bit would be returned by NEITHER accessor.
+  CW_WARNING_MASK      = CW_CMD13_UNRELIABLE | CW_NO_DATA_CRC
+  CC_CAPABILITY_MASK   = CC_CMD23_SUPPORTED
 
 #ifdef SD_INCLUDE_TEST_HOOKS
 CON ' targeted fault-injection modes [SD_INCLUDE_TEST_HOOKS]
@@ -2031,16 +2049,39 @@ PUB clearFlushError()
   flush_error := SUCCESS
 
 PUB cardWarnings() : warning_flags
-'' Get card capability and advisory flags discovered during mount.
-'' Returns bitmask of conditions probed at init time.
-'' Check after mount() to learn what the card actually supports in SPI mode.
+'' Get card WARNING flags discovered during init -- things that are wrong or degraded.
+'' Every set bit is bad news: it names something this card cannot do properly, and the
+'' driver has disabled a check or a feature because of it.
 ''
 ''   CW_CMD13_UNRELIABLE ($01) - CMD13 status checks disabled (broken SPI implementation)
-''   CW_CMD23_SUPPORTED  ($02) - CMD23 SET_BLOCK_COUNT confirmed working in SPI mode
+''   CW_NO_DATA_CRC      ($04) - card sends a dummy data-block CRC; read-CRC validation
+''                               is skipped, so a zero CRC-mismatch count on this card is
+''                               zero BY CONSTRUCTION, not by health
 ''
-'' @returns warning_flags - Bitmask of CW_* constants (CW_NONE if no flags set)
+'' *** CHANGED IN v1.8.0: this no longer reports CMD23 support. *** It used to return one
+'' bitmask of warnings AND capabilities, so CW_CMD23_SUPPORTED -- which is GOOD news --
+'' arrived through a method named "warnings" and an application displaying the result had
+'' no way to tell an advisory from a feature. Capabilities moved to cardCapabilities()
+'' and the constant is now CC_CMD23_SUPPORTED. Code testing for CMD23 must call the other
+'' method; nothing else changes.
+''
+'' @returns warning_flags - Bitmask of CW_* constants (CW_NONE if the card is clean)
 
-  warning_flags := card_warning_flags
+  warning_flags := card_warning_flags & CW_WARNING_MASK
+
+PUB cardCapabilities() : capability_flags
+'' Get card CAPABILITY flags discovered during init -- things this card CAN do.
+'' Every set bit is good news, which is exactly why these no longer come back from
+'' cardWarnings(). Check after mount() or initCardOnly().
+''
+''   CC_CMD23_SUPPORTED ($02) - CMD23 SET_BLOCK_COUNT confirmed working in SPI mode.
+''                              Cards that support it can be given a block count up
+''                              front on multi-block transfers instead of an explicit
+''                              CMD12 stop
+''
+'' @returns capability_flags - Bitmask of CC_* constants (CC_NONE if none detected)
+
+  capability_flags := card_warning_flags & CC_CAPABILITY_MASK
 
 PUB checkStackGuard() : bIntact | idx
 '' Verify worker cog stack guard is intact.
@@ -9155,7 +9196,7 @@ PRI probeCmd23() | scr[2], cmd_support, resp
         DEBUG[CH_STATUS]("    [probeCmd23] CMD23 R1 NEVER ARRIVED (cmd() timed out) - leaving cmd23_supported FALSE")
       elseif resp == $00
         cmd23_supported := TRUE
-        card_warning_flags |= CW_CMD23_SUPPORTED
+        card_warning_flags |= CC_CMD23_SUPPORTED                                 ' capability, surfaced by cardCapabilities()
         DEBUG[CH_STATUS]("    [probeCmd23] CMD23 CONFIRMED - card accepts SET_BLOCK_COUNT in SPI mode")
       else
         DEBUG[CH_STATUS]("    [probeCmd23] CMD23 REJECTED R1=$", uhex_byte_(resp), " - not supported in SPI mode")
