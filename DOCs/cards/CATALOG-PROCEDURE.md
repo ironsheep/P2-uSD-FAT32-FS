@@ -214,10 +214,20 @@ the card where it counts.
 
 ### Formatting — permission is granted over a roster, and the roster is closed
 
-**A card is formatted only when write permission covers it.** Permission is not
+**A card is formatted only when FORMAT permission covers it.** Permission is not
 per card — that is unworkable at twenty-plus cards and an unworkable safety rule
 gets bypassed rather than followed. It is granted **per session, over an
 enumerated roster**.
+
+> *** FORMAT PERMISSION AND WRITE PERMISSION ARE NOT THE SAME GRANT, AND THIS ROSTER
+> GOVERNS FORMATTING. *** Stephen, 2026-08-22: *"write tests are not the issue, they are
+> needed here, but FORMATTING is how I distinguish."* Writing is ordinary test activity;
+> **formatting is the destructive act**, because it replaces on-disk state that on some
+> cards *is* the evidence and cannot be recreated. A card can therefore be fully
+> write-testable and still absolutely not formattable — `$0000_0E2F` is the worked
+> example, where provoking a write that FAILS is the whole measurement. Do not read a
+> withheld format permission as a prohibition on writing, and do not read a granted one
+> as permission to reformat a card whose state is under investigation.
 
 **The grant, in the form that is both practical and safe:**
 

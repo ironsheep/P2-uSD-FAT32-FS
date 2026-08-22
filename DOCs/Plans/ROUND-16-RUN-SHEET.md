@@ -126,12 +126,16 @@ still programming"* is closed rather than left open.
    cog-independence principle outright — CLAUDE.md is explicit that every cycle a cog
    spends waiting is wasted, and 45 s at 350 MHz is 15.75 BILLION wasted cycles. *** The
    probe could afford that wait; the driver cannot.
-2. **Replace the `E_NO_CARD` cascade with a distinct error.** *This is the part that is
-   certain, and it is user-affecting on its own.* Today the sequence is
+2. *** `E_CARD_WEDGED = -9` — A NEW UNIQUE ERROR CODE. APPROVED BY STEPHEN 2026-08-22. ***
+   *This is the certain part, and it is user-affecting on its own.* Today the sequence is
    `-6 → -3 → -8 → -8`, and `-8` is `E_NO_CARD` — **which is false. The card is present.**
    That single wrong code is what makes a wedged card indistinguishable from an empty
-   socket, and it is why the state reads as "the driver lost the card" rather than "the
-   card stopped answering". A new code — `E_CARD_WEDGED` — says the true thing.
+   socket, and it is why the state reads as *"the driver lost the card"* rather than
+   *"the card stopped answering"*.
+
+   **Slot:** `-9`, in the **card-level tier** (`E_TIMEOUT` −1 … `E_NO_CARD` −8; the
+   filesystem tier does not start until −20). It sits immediately after the code it
+   replaces, which is where a reader looking up `-8` will find it.
 3. **Tell the caller the volume may be inconsistent.** The provoking write did not land,
    so any FAT or directory state the caller believed is suspect. That belongs in the
    contract, documented, not inferred.
@@ -483,7 +487,7 @@ spanning two driver versions.
 
 ---
 
-## Roster — the Phase 4 write/format grant — ✅ RESOLVED TO SERIALS
+## Roster — the Phase 4 FORMAT grant — ✅ RESOLVED TO SERIALS
 
 **Stephen's scope, 2026-08-22, verbatim:** *"any card in catalog is formattable but our
 known exceptions (not our cards, dead cards, and our protected write failing card)...
@@ -496,14 +500,29 @@ extraction was tried and was wrong — it returned a cross-referenced serial for
 `gigastone-astc-64gb`. A roster with one wrong serial is worse than none, because the
 bench's check is mechanical: read the PSN, is it on the list?)*
 
-### ⛔ NO WRITE, NO FORMAT — four exceptions
+### ⚠ THE GRANT IS ABOUT **FORMATTING**, NOT ABOUT WRITING
 
-| PSN | Card | Why |
-|---|---|---|
-| `$D9FB_539C` | Samsung 8 GB | `not-located` — cannot be found in the drawer |
-| `$006C_D5B2` | SanDisk SU01G 1 GB | **not ours** — customer's card, off-site in Italy |
-| *(no record)* | Kingston **2 GB** | **dead** — in hand, unusable. Not the 8 GB `$43F6_5DC9`, which IS in the set |
-| `$0000_0E2F` | Gigastone Camera Plus 64 GB, unmarked twin | **the protected write-failing card** — open finding, and its on-disk state is the evidence |
+*** Stephen, 2026-08-22: "I never said readable is formattable... write tests are not the
+issue, they are needed here, but FORMATTING is how I distinguish." ***
+
+**These are two different permissions and only one of them is being withheld.** An earlier
+version of this table read *"NO WRITE, NO FORMAT"* — that was wrong, and it would have
+blocked the exact tests `$0000_0E2F` exists to provide. Corrected: **the axis is format.**
+
+- **Writing** is ordinary test activity. On `$0000_0E2F` it is not merely allowed, it is
+  **the measurement** — P1.3 and P1.4-R both provoke writes that must fail, and that
+  failure is the result. The session-15 grant said so in as many words.
+- **Formatting** is the destructive act, because it replaces the on-disk state — and on a
+  card whose state *is* the evidence, that state cannot be recreated.
+
+### ⛔ NO FORMAT — four exceptions
+
+| PSN | Card | Format | Write | Why |
+|---|---|---|---|---|
+| `$0000_0E2F` | Gigastone Camera Plus 64 GB, unmarked twin | ⛔ **NEVER** | ✅ **YES — and needed** | Open finding. Its on-disk state is the only evidence behind D1, and its wedge is the only reproducer. Writes cannot land on it anyway, which is what makes write-testing safe here |
+| `$D9FB_539C` | Samsung 8 GB | ⛔ | — | `not-located` — cannot be found. Moot until it turns up; if it does and runs, capability is superseded and it joins the formattable set |
+| `$006C_D5B2` | SanDisk SU01G 1 GB | ⛔ | ⛔ | **Not ours** — customer's card, off-site in Italy. The one entry where writing is *also* out, because the content belongs to someone else |
+| *(no record)* | Kingston **2 GB** | ⛔ | — | **Dead** — in hand, unusable. Not the 8 GB `$43F6_5DC9`, which IS in the set. If it turns up working, capability is superseded |
 
 ### ⚖ THE CARD IN HAND BEATS THE RECORD — but only about CAPABILITY
 
@@ -548,7 +567,7 @@ Power 64 · `$EEBA_D6C0` WD 64
 *** A roster keyed on PSN cannot enumerate a serial nobody has read. *** These are named
 rather than numbered, and the rule that keeps *identity precedes permission* intact is:
 **capture identity read-only FIRST — tier 1 needs no filesystem — write the PSN into this
-table at that moment, and only then does write permission attach.** That is a closed
+table at that moment, and only then does FORMAT permission attach.** That is a closed
 grant over a named unit, not an open one.
 
 | Unit | Status |
