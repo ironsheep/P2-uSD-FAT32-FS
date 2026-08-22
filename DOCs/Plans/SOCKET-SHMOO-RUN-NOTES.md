@@ -5999,3 +5999,54 @@ Tomorrow's step 6 touches ~25 cards and will need a fresh, enumerated grant.
 `$0001_9B39` needs one human look at its printed label. The two driver punch-list
 items — busy-recovery and `cardWarnings()` reporting capabilities as warnings —
 remain release-gate decisions for Stephen, not bench work.
+
+### CORRECTION — `$0000_0E2F`: provenance and status, from Stephen 2026-08-21
+
+Two facts the bench did not have, and both change how the finding reads:
+
+1. **It was a working card for months before it failed.** It is not a unit that
+   arrived faulty and was caught at first measurement — it saw real service and
+   subsequently developed the write fault.
+2. **Whether the failure is hard is NOT determined.** The card is going to be studied
+   first. No determination has been made.
+
+**What the bench wrote, and why it is wrong:** the day's notes call the unit
+*"write-dead"* and *"cannot write"*, and summarise the set as *"one unit in five of
+this product cannot write."* Every one of those phrasings asserts a settled, terminal
+state. The bench measured a reproducible write failure across several tools — that
+part stands — but it inferred permanence from reproducibility, which does not follow.
+A deterministic failure today is not a proven hard failure.
+
+**How it should read:**
+
+> `$0000_0E2F` — **in-service write failure, under investigation.** A unit that
+> worked for months and subsequently began failing every write attempt. The failure
+> is reproducible on demand (CMD24 → `-6 E_CARD_BUSY` → `-3` → `-8`, cleared only by
+> power cycle) and was root-caused to the card rather than the driver at three units
+> and two vendors. **Whether it is permanent is not yet determined.**
+
+**And the statistic must not stand as written.** *"One unit in five of this product
+cannot write"* reads as a claim about the product as shipped — a manufacturing or
+batch quality statement. It is not one. The honest version:
+
+> Of five Camera Plus units, four measure normally and one — a card with **months of
+> prior service**, and one of the two ex-Raspberry-Pi units in the set — has developed
+> a write failure now under investigation.
+
+That is a **wear / in-service-failure** observation, not an instance-variance one, and
+it does not belong in the instance-variance conclusion at all. Instance variance on
+this product is measured across the **four** units that are functioning normally; the
+fifth is a separate case with its own provenance.
+
+**It also strengthens the coherence of the ex-service finding.** Both `$0000_0E2F`
+and `$0000_0EAF` carry the 433 MB `bootfs` signature; `$0000_0E2F` is the one with
+known months of service and a subsequent fault. The bench previously recorded the
+overlap while declining to claim causation, and that remains the right posture — but
+the population statement is now firmer: **this set is three new units and two
+ex-service units, and the failing card is one of the ex-service two.**
+
+*Bench note on its own error:* the failure was reproduced five ways in one session,
+and reproducibility made "dead" feel like a description rather than a conclusion.
+It is a conclusion, and it was not the bench's to draw — the same line §3 draws
+around verdicts generally. Recorded here rather than by editing the earlier entries,
+per the correction rule.
