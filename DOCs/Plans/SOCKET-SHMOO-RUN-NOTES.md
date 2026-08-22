@@ -5048,3 +5048,198 @@ customer's card, or one whose content is evidence — the raw tier would be lost
 entirely, and the protocol says it should not be.**
 
 The benchmark's raw arm needs no volume; only its file-level arm does. Container fix.
+
+---
+
+# ⏸ BENCH PAUSED — hand-back to container, 2026-08-21 (session 12 → 13)
+
+**Executing (bench) agent.** Paused at Stephen's instruction to record progress
+before continuing. **This is not a §4 stop** — nothing is blocking, unit 4 could be
+seated now. The pause exists so the round is on the record and so the sixth
+re-shake is taken deliberately rather than skipped.
+
+## 1. Tree state — scoped per §6.1
+
+| Scope | State |
+|---|---|
+| **Source** `src/ diagnostic-tests/` | **clean**, committed at **`0bf1d47`** |
+| **Documentation** | none in flight |
+| Driver `micro_sd_fat32_fs.spin2` | **`00a8d45`** — unmoved. **535 / 0 stands** |
+| Roster `src/regression-tests/` | **`35ca016`** — unmoved |
+| Stamp | `v1.7.0-88-g0bf1d47` |
+
+The bench ran against `206eb47`; source has since moved to `0bf1d47`. **Everything
+below was measured on `206eb47`**, which is why §5 opens the shake-out again.
+
+## 2. All six finding fixes VERIFIED ON HARDWARE
+
+Five-tool re-shake, retained SanDisk `$5BFE_CCD8` (roster card 1), source `206eb47`.
+Verified in the logs, not from the banners — that habit is why Finding 5 exists.
+
+| Tool | file | NUL | err markers | rows |
+|---|---|---|---|---|
+| `SD_performance_benchmark` | ASCII text | 0 | 0 | 45 |
+| `SD_card_characterize` | ASCII text | 0 | 0 | register dump, 215 lines |
+| `SD_speed_characterize` | ASCII text | 0 | 0 | 9 |
+| `SD_FAT32_audit` | ASCII text | 0 | 0 | — |
+| `SD_FAT32_fsck` | ASCII text | 0 | 0 | — |
+
+| # | Verified how |
+|---|---|
+| **5** | Every banner now reads `RUN COMPLETED (END_SESSION, no error markers)`. `TEST PASSED` is gone from all five |
+| **4** | `SD_card_characterize` exits in **4 s** instead of burning a 300 s timeout — the init-failure halt has its marker |
+| **3** | Error code now reported: `initCardOnly() returned %d` |
+| **1b** | fsck on a clean card: **0 `repaired:` lines**, `Errors: 0 Repairs: 0`, `STATUS: CLEAN` |
+| **1a / 6** | No error markers in any of the five transcripts; nothing to trigger either path on healthy cards |
+
+**Stated limit, recorded before the run so it is not read as more than it is:**
+`$5BFE_CCD8` audits clean, so fsck exercised the **no-repair** path of the 1b fix,
+**not** the verified-write path. The only card known to carry outstanding repairs is
+`$0000_0E2F`, correctly out of bounds. **1b's verified-write path remains unexercised
+on hardware.**
+
+## 3. Write-permission roster — granted, recorded, one slot bound
+
+Recorded at the moment of grant per the overlay: **named and closed**.
+
+| # | Card | PSN | State |
+|---|---|---|---|
+| 1 | SanDisk MAX ENDURANCE 32 GB (catalogued, Grade A) | `$5BFE_CCD8` | bound |
+| 2 | Camera Plus 64 GB, unit 3 of 5 | **`$0000_0E83`** | **bound this session** |
+| 3 | Camera Plus 64 GB, unit 4 of 5 | *unbound* | binds on identify |
+| 4 | Camera Plus 64 GB, unit 5 of 5 | *unbound* | binds on identify |
+
+Not reachable by this grant: **`$0000_0E2F`** (dropped out on producing an open
+finding — its on-disk state is the evidence), `$0000_0F14` (measured and out), and
+anything seated after the grant.
+
+**Stephen's clarification, recorded so the next session does not re-ask:**
+*"when I say you have write perms that means the content is not needed, please
+format and complete the test."* **A write grant covers formatting.** The bench had
+read the roster as covering scratch writes but not a reformat of a deploy-bound
+card, and spent a round trip asking.
+
+## 4. 5.3 unit 3 of 5 — `$0000_0E83`, complete across all three tiers
+
+Gigastone OEM ASTC SDXC 58 GB, `$12_ASTC_2.0`, rev 2.0, 2023/06, warnings `$00`.
+**Arrived formatted exFAT.**
+
+| Tier | Result | Transcript |
+|---|---|---|
+| 1 identity | ✅ via `initCardOnly()`, before any write — this is what bound the roster slot | `SD_card_identify_260821-213530.log` |
+| 2 random access | ✅ 11 rows, read-only, 72 s — **taken while still exFAT** | `SD_speed_characterize_260821-213733.log` |
+| format → FAT32 | ✅ `FORMAT SUCCESSFUL`, 64 sec/cluster, 1 907 821 clusters, `P2-BENCH` | `SD_format_card_260821-214147.log` |
+| 2 raw + 3 file | ✅ 45 rows, `-D REPEAT_3`, SPI 25 000 kHz, 41 s | `SD_performance_benchmark_260821-214247.log` |
+
+Harvest of both instruments together: **exit 0, one `driver v1.8.0` banner, 2 tables,
+22 rows.**
+
+**The arrival-protocol rewrite earned itself on this card.** Tier 1 came through
+`initCardOnly()` on a card this driver cannot mount. Before this session's change
+`SD_card_identify` used `mount()`, and this unit — a one-shot — would have been
+recorded as a dead card, permanently and wrongly.
+
+### Measurement worth carrying forward: first runs are outliers, both directions
+
+Write throughput, three runs each, **in run order** (kB/s):
+
+| | run 1 | run 2 | run 3 |
+|---|---|---|---|
+| `$0000_0F14` raw_write 512 B | **101** | 327 | 396 |
+| `$0000_0E83` raw_write 512 B | 390 | 337 | 331 |
+| `$0000_0F14` file_write 32 KB | 280 | 363 | 361 |
+| `$0000_0E83` file_write 32 KB | **483** | 361 | 367 |
+
+Both units settle to the same band by runs 2–3. **Both first runs are outliers and
+they deviate in opposite directions** — unit 1's first raw write is 3.9× low, unit
+3's first file write 1.3× high. `CATALOG-PROCEDURE.md` already warns that a first
+run can differ and to record run order; this is that effect measured on two units,
+going both ways. It is a second, independent argument for ranges over averages and
+for never publishing an n=1 write row.
+
+**Instance variance so far: 2 of 5 measurable units captured, and they agree.**
+
+## 5. ⚠ THE SHAKE-OUT IS OPEN AGAIN — sixth time
+
+`SD_performance_benchmark` changed at `0bf1d47` (the Finding 7 fix). Everything in
+§2 and §4 was measured at `206eb47`. **The benchmark must be re-shaken on the
+retained card before unit 4 is seated.** Its results as *results* stand — no
+re-measurement of unit 3 is owed.
+
+## 6. Finding 7 — raised and already answered, with more than was asked
+
+The bench reported that `CATALOG-PROCEDURE.md`'s tier table promised tier 2 needs no
+filesystem while `SD_performance_benchmark:342` gated every arm behind `mount()`.
+`0bf1d47` fixes it: a failed mount now falls back to `initCardOnly()`, the raw arms
+still yield rows, and only the file-level tier is skipped with the transcript saying
+so.
+
+**Two things in that fix the bench did not ask for and both are right:**
+
+- **`-D READ_ONLY`** — the benchmark can now run without writing at all. That is the
+  arm for a card we may *not* format: a customer's card, or one whose state is
+  evidence. It converts *"unreachable pending a decision"* into *"measured to the
+  read tier."*
+- **Mount is still attempted first, deliberately**, because a cold mount is what
+  every catalogued mount-time figure measured; initialising raw first would silently
+  turn it into a cheaper `MODE_RAW → MODE_FILESYSTEM` upgrade and stop being the
+  same measurement. That is a subtlety the bench's report did not raise.
+
+### 6a. One stale line left by the ordering of the two commits
+
+`838b040` (doc) landed **before** `0bf1d47` (code), so `CATALOG-PROCEDURE.md` still
+says of the raw fallback: *"that is a limitation of the tool, not the driver, and
+the raw fallback is **owed work**."* It is no longer owed — it shipped in the very
+next commit. Minor, but it is the kind of line a future reader trusts.
+
+## 7. Stephen's exFAT ruling — the reframe, and what it costs
+
+**"All my new cards will arrive exFAT, yes."** Recorded in the procedure with the SD
+spec citation (`Part1PhysicalLayer.txt:15812` — the FAT Update sequence is exFAT-based
+for SDXC/SDUC), and every 64 GB and 128 GB card in the drawer is SDXC.
+
+So **Branch 2 is the default path, not the exception**, and the ruling is that our own
+new stock is formatted to FAT32 at no cost — it is reformatted for its purpose at
+deployment anyway, so its arrival content is not wanted.
+
+**The bench's one substantive caveat, recorded because it is measurable and unmeasured:**
+with the pre-`0bf1d47` tooling, every new card's raw throughput was taken **on a card
+that had just absorbed a full format**, while existing catalog rows were taken on cards
+at rest. SD cards do wear-levelling and background garbage collection, so those are not
+obviously the same state. The bench has **not** measured the size of that effect and does
+not claim it is significant — only that it was a variable being introduced for no reason,
+on unrepeatable cards, into the table that is the v1.8.0 release gate. `0bf1d47` removes
+it for free by making the raw tier reachable before the format.
+
+**It is now cheaply testable and worth one run:** raw arm before format, raw arm after,
+same card, same session. That converts the bench's speculation into a measurement. Unit
+4 or 5 can carry it at the cost of one extra benchmark pass.
+
+## 8. Steps completed
+
+| Step | Result |
+|---|---|
+| Five-tool re-shake at `206eb47` | ✅ all green, logs verified |
+| Roster grant | ✅ recorded, closed, slot 2 bound |
+| **5.3 unit 3 of 5** | ✅ **complete, all three tiers, harvested** |
+| 5.3 units 4, 5 | **not started** |
+| 5.4 Lexar reds, 5.5 SanDisk Extremes, step 6 | not started |
+
+**Perishable:** unit 3 is the **first one-shot card consumed this campaign**, and it
+was captured completely — identity, random access, raw and file-level, all harvested
+before it left the socket. Units 4 and 5 remain in the drawer, untouched.
+
+**Cards:** `$0000_0E83` in the EDGE socket, now FAT32 `P2-BENCH`, fully captured and
+free to remove. `$5BFE_CCD8` out. `$0000_0E2F` out, undamaged, reproducer intact.
+
+## 9. What the bench proposes next
+
+1. **Re-shake `SD_performance_benchmark` at `0bf1d47`** on the retained card — ~45 s.
+2. **Add the format-state A/B on unit 4**: raw arm before format, raw arm after. One
+   extra pass, and it answers §7 with a measurement.
+3. **Resume 5.3 at unit 4 of 5**, then unit 5, then 5.4 and 5.5.
+
+**Still owed, unchanged:** card records for `$0000_0E2F` and `$0000_01C7`;
+`$0001_9B39` needs one human look at its printed label. And the two driver items on
+the punch list — busy-recovery and `cardWarnings()` mixing capabilities into
+warnings — remain release-gate decisions for Stephen, not bench work.
