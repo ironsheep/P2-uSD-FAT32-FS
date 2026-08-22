@@ -170,7 +170,7 @@ str_bus_bound   BYTE    "BUS-bound", 0
 str_card_bound  BYTE    "CARD-bound", 0
 str_mixed       BYTE    "mixed", 0
 
-PUB go() | result, spi_hz, runIdx
+PUB go() | result, spi_hz, runIdx, fsAvailable
 '' Main entry point - runs comprehensive SD card performance benchmark.
 
     debug(" ")
@@ -188,8 +188,27 @@ PUB go() | result, spi_hz, runIdx
     debug("Repeat runs: ", udec_(REPEAT_RUNS))
     debug(" ")
 
-    ' Mount the card first (for accurate cold-mount timing)
+    ' TIER GATE (2026-08-22). Mount is attempted FIRST and that ordering is
+    ' deliberate: a cold mount is what every catalogued mount-time figure measured,
+    ' and initialising raw first would turn this into a MODE_RAW -> MODE_FILESYSTEM
+    ' upgrade -- a cheaper operation, and no longer the same measurement.
+    '
+    ' If the card has no FAT32 volume the tool used to stop dead, which made the
+    ' arrival protocol's tier 2 (raw throughput, no filesystem required) a promise
+    ' the tooling could not keep. Every raw arm here calls only readSectorsRaw /
+    ' writeSectorsRaw, which need MODE_RAW and nothing more. So a failed mount now
+    ' falls back to initCardOnly() and the raw tier still yields its rows; only the
+    ' file-level tier is skipped, and the transcript says which tier was reached.
     result := runMountBenchmark()
+    fsAvailable := result >= 0
+    if not fsAvailable
+        debug(" ")
+        debug("  NO FAT32 VOLUME -- falling back to raw tier (arrival protocol tier 2)")
+        debug("  This is a recorded state, not a failed run. File-level arms are skipped.")
+        result := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        if result < 0
+            debug("  initCardOnly() also failed: ", sdec_(result), " -- the card is not readable")
+
     if result >= 0
 
 #ifdef HIGH_SPEED
@@ -212,7 +231,10 @@ PUB go() | result, spi_hz, runIdx
         debug("  SPI Frequency: ", udec_(spi_hz / 1000), " kHz")
         debug("  Bus ceiling at this clock: ", udec_(busCeilingKBps()), " KB/s (spi_freq / 8; 1 data line)")
         debug("  Rates below are annotated [% of bus, limiter] -- see the tool header")
-        showVolumeInfo()
+        if fsAvailable
+            showVolumeInfo()
+        else
+            debug("  Volume: NONE -- raw tier only")
 
         ' Identify card AFTER mount (reads CID via worker cog)
         debug("------------------------------------------------------")
@@ -260,22 +282,41 @@ PUB go() | result, spi_hz, runIdx
             debug("------------------------------------------------------")
             debug("  FILE-LEVEL (handle API, includes FAT overhead)")
             debug("------------------------------------------------------")
-            runFileLevelBenchmarks()
+#ifdef READ_ONLY
+            debug("  SKIPPED (-D READ_ONLY -- the file-level tier creates and writes files)")
+#else
+            if fsAvailable
+                runFileLevelBenchmarks()
+            else
+                debug("  SKIPPED -- no FAT32 volume. This tier needs one; the raw tiers above do not.")
+#endif
 
         ' Unmount with timing
         debug(" ")
         debug("------------------------------------------------------")
         debug("  OVERHEAD")
         debug("------------------------------------------------------")
-        runFileOpenCloseBenchmark()
-        runUnmountBenchmark()
+#ifdef READ_ONLY
+        debug("  SKIPPED (-D READ_ONLY)")
+        if fsAvailable
+            runUnmountBenchmark()
+        else
+            sd.stop()
+#else
+        if fsAvailable
+            runFileOpenCloseBenchmark()
+            runUnmountBenchmark()
+        else
+            debug("  SKIPPED -- no FAT32 volume to open files on or unmount.")
+            sd.stop()
+#endif
 
         debug(" ")
         debug("======================================================")
         debug("  Benchmark Complete")
         debug("======================================================")
     else
-        debug("ERROR: Could not mount SD card!")
+        debug("ERROR: the card will neither mount nor initialize -- it is not readable")
 
     ' Drain the headless terminal log backlog before END_SESSION triggers
     ' shutdown -- without this the closing banner above is cut off mid-line
@@ -374,14 +415,24 @@ PRI showVolumeInfo() | free_sectors, free_mb
 PRI runSingleSectorBenchmarks()
 ' Measure raw single-sector read and write performance.
 ' Uses readSectorsRaw/writeSectorsRaw with count=1 to avoid debug print overhead.
+'
+' READ_ONLY (2026-08-22). The raw tier is two halves with different consequences:
+' raw READS touch nothing, raw WRITES scribble at TEST_SECTOR. Reaching the raw
+' tier on a card whose contents must survive -- a customer's card, or one whose
+' state is evidence -- therefore means reads only. Build with -D READ_ONLY.
 
     debug(" ")
     debug("Single-Sector Read (", udec_(ITERATIONS), " iterations):")
     runRawReadTest(1)
 
+#ifdef READ_ONLY
+    debug(" ")
+    debug("Single-Sector Write: SKIPPED (-D READ_ONLY -- this card must not be written)")
+#else
     debug(" ")
     debug("Single-Sector Write (", udec_(ITERATIONS), " iterations):")
     runRawWriteTest(1)
+#endif
 
 
 ' RAW MULTI-SECTOR BENCHMARKS
@@ -395,6 +446,11 @@ PRI runMultiSectorBenchmarks()
     runRawReadTest(MULTI_32)
     runRawReadTest(MULTI_64)
 
+#ifdef READ_ONLY
+    debug(" ")
+    debug("Multi-Sector Write: SKIPPED (-D READ_ONLY)")
+    debug("Single vs Multi Comparison: SKIPPED (-D READ_ONLY -- its setup writes)")
+#else
     debug(" ")
     debug("Multi-Sector Write (CMD25):")
     runRawWriteTest(MULTI_8)
@@ -404,6 +460,7 @@ PRI runMultiSectorBenchmarks()
     debug(" ")
     debug("Single vs Multi Comparison (", udec_(MULTI_64), " sectors):")
     runComparisonTest(MULTI_64)
+#endif
 
 
 PRI runRawReadTest(count) | iter, start_ct, elapsed_ct, min_us, max_us, total_us, avg_us, kbps, size, readCt, pct, ok
