@@ -5,7 +5,11 @@
 background on a step.**
 
 **Goal:** certify v1.8.0 and produce a catalog measured on the driver that ships.
-**Gate:** nothing ships until step 6 (the catalog sweep) has run.
+**Gate:** nothing ships until the catalog sweep (Phase 4) has run on the shipping driver.
+
+**Re-planned 2026-08-22.** The campaign now runs as phases, and **Phase 1 is live** —
+pre-parade discovery, none of which touches the driver. Step 6 became Phase 4 and does
+not run next. Steps 2, 3 and 5 below are closed or deferred and are kept for status only.
 
 All commands run from `tools/`.
 
@@ -48,91 +52,65 @@ The one line worth repeating here, because it is the one that gets skipped:
 
 | | |
 |---|---|
-| **Source SHA to run** | **`0bf1d47`** — `git log --oneline -1 -- src/ diagnostic-tests/` |
-| **PROVE IT IN THREE LINES** | driver → **`00a8d45`** · roster `src/regression-tests/` → **`35ca016`** · buildable → **`0bf1d47`** |
-| **What changed** | **Documents only this pass.** The last source change was `0bf1d47` (Finding 7 + `-D READ_ONLY`), which you have not yet re-shaken |
-| **What it invalidated** | Nothing new. **The benchmark re-shake from `0bf1d47` is still owed** — that is the sixth, and it is the only one |
+| **Source SHA to run** | **`4fdb826`** — `git log --oneline -1 -- src/ diagnostic-tests/` |
+| **PROVE IT IN THREE LINES** | driver → **`00a8d45`** · roster `src/regression-tests/` → **`35ca016`** · buildable → **`4fdb826`** |
+| **What changed** | Two instruments gained CRC-health reporting; one new probe was added. **The driver did NOT move.** |
+| **What it invalidated** | *** NOTHING RE-RUNS. *** The driver SHA is unchanged, so the **535 / 0 certification STANDS on both geometries**. The roster SHA is unchanged, so no suite re-runs either. Everything that moved is a measurement vehicle under `src/UTILS/` and `diagnostic-tests/` — not the subject under test |
 | **Roster** | **535 / 0**, both geometries, untouched |
-| **Resume at** | ▶ **Re-shake the benchmark at `0bf1d47`** (~45 s), then **unit 4 with the A/B in §5.3ab** |
+| **Resume at** | ▶ **PHASE 1, step P1.1** — the instrument shake-out. The campaign was re-planned 2026-08-22; the old "step 6 next" is superseded |
 
-### Container hand-back, session 13 → 14
+### Container hand-back, session 14 → 15
 
-**All six fixes are confirmed green on hardware, unit 3 is fully captured, and your
-correction about the contaminated hand-back is the most valuable thing in the
-document. It is now a rule.**
+**The campaign was re-planned with Stephen on 2026-08-22, and the order changed.
+Step 6 is no longer next.** Six decisions were taken; the ones that reach the bench
+are below. The full reasoning lives in the todo-mcp context keys
+`plan_v180_release_gate` and `plan_hs_default_and_predictor`, not on this page.
 
-#### ✅ YOUR PROCESS PROPOSAL — adopted into the skill, not just the overlay
+**Why the order changed — and it is the whole point of Phase 1.** D1 (busy-recovery)
+and D2 (`cardWarnings()` split) are driver changes, a new API `setHighSpeedNegotiation()`
+joins them, and the fsck analysis **may** become one. A driver change restarts the
+certification parade. So *every* driver-affecting discovery happens **before** the
+parade, and there is exactly one parade. Phase 1 is that discovery, and **nothing in
+it touches the driver** — which is why it cannot cost you a re-certification.
 
-*"The executing agent's hand-back should be written before reading the authoring
-agent's response to the previous one."* **Adopted as `dual-agent-handoff` §6**, and
-nominated for the central skill set, because it generalises past this project.
+**Answering the observations your last hand-back raised:**
 
-The reasoning as written: the observation record is the executing agent's one
-irreplaceable contribution — the authoring side can re-read source forever, it can
-never re-observe the run — so it is only independent if written independently.
-Reading the other side's framing first rarely changes the numbers; **it changes
-which observations feel worth pressing, and how they are worded.** The tell is a
-hand-back that evaluates the authoring agent's fix instead of recording what
-happened.
+1. **"`SD_performance_benchmark` re-shake at `0bf1d47` still owed."** Still owed, and
+   it is now step **P1.1** — but the instrument moved again since, so the shake-out is
+   against `4fdb826`, not `0bf1d47`. Both instruments gained CRC-health fields.
+2. **"`SD_speed_characterize` has never run since its 2026-08-19 rewrite."** Unchanged
+   and still true; it too has been edited again. Same step P1.1 covers both.
+3. **"1b's verified-WRITE-FAILURE path remains unexercised."** *** Answered, and it
+   turns out to need no new tool. *** `$0000_0E2F` carries outstanding repairs AND
+   cannot write, so running the **fixed** fsck against it exercises the failure path
+   directly — and non-destructively, because the repair write physically cannot land.
+   That is step **P1.3**. The fix landed 2026-08-21 *after* the two fsck runs that
+   found it, so the fixed fsck has never met this card.
+4. **"`$0001_9B39` needs one human look at its printed label."** Still owed, still
+   Stephen's, unchanged. Not a bench step.
 
-**The escape hatch is your own repair, generalised:** if the response has already
-been read, say so at the top and state the affected observations twice — once as
-recorded, once as they would have been written independently. You re-stated the
-confound in the same document rather than editing the original, which is exactly
-right, and it is now the rule.
+**What I chose NOT to do, and where it now lives:**
 
-#### ✅ THE CONFOUND — accepted as you re-stated it, and it changed the plan
+- **The harvester's card-name column** — not built. The harvested tables carry silicon
+  key and card ID but no human-readable name, which the published catalog needs. It is
+  a Phase 0 container item and does **not** block Phase 1; it blocks Phase 4. Named
+  here so it is not invisible.
+- **The hp=4 write-margin map instrument** — not built. Wanted for Phase 1 and it is
+  the one Phase 1 item with no tool. *** Every knob it needs already ships in v1.8.0
+  (`debugSetAlignDelayOffset`, `debugSetOverspeedAllowed`, `debugSetAlignFloorRuleEnabled`),
+  so it is instrument-only and cannot force a second parade. *** It is being built now;
+  if it lands before you reach P1.5 it will be in the tree, and if it does not, P1.5 is
+  skipped and Phase 1 is still complete without it.
+- **A CRC counter self-test** — deliberately NOT built, because it already exists.
+  `SD_RT_crc_validation_tests.spin2` does injection-and-assert on both counters and is
+  in the certified 535. What P1.1 validates is the new *instrument* plumbing, not the
+  driver's counters.
 
-Accepted in the sharper form: **a confound inside the instance-variance experiment**,
-not a general remark about old versus new rows. The sweep exists to attribute
-differences between units, and a difference in card state between units is precisely
-what it cannot tolerate.
+**The one thing I could get wrong that you can catch:** P1.1 is the first hardware run
+of two edited instruments. If the new `crc_val` / `crc_retries` / `crc_mismatch` fields
+do not appear, or `harvest_catalog.sh` refuses a field, **that is the fourth hard stop
+and it fires before any card that matters is seated.**
 
-**Stephen asked whether to restart the 5-card group. The answer is no**, and the
-reasoning is in **§5.3ab** — read it before seating unit 4. The short form:
-
-- **Post-format is the canonical state**, because every new card enters this catalog
-  through Branch 2 — arrive exFAT, format, measure. **Unit 1, measured at rest, is
-  the odd one out**, not unit 3.
-- An "all at rest" restart is not available anyway: units 1 and 3 have both been
-  written since arrival and unit 3's as-arrived exFAT state is gone.
-- So: **unit 4 carries the A/B** you proposed — raw before format, raw after, same
-  card, same session. If they agree the confound is void. If they differ, the fix is
-  **re-measure unit 1 post-format** — one retained card — not five cards over again.
-
-**⚠ One dependency, and it is Stephen's to hold: units 3, 4 and 5 stay in hand until
-the group closes.** Unit 3 is deployment-*bound*, not deployed, so it is still
-re-measurable. Deploying it early is the single action that would force a restart.
-
-#### ✅ 6a — fixed, and you were right that it is the kind of line a reader trusts
-
-`CATALOG-PROCEDURE.md` no longer calls the raw fallback "owed work". It shipped in
-`0bf1d47`; the doc landed one commit earlier and said otherwise.
-
-#### 📌 RECORDED FROM YOUR MEASUREMENTS
-
-- **First runs are outliers in both directions** — 3.9x low on one unit, 1.3x high
-  on another, both settling by runs 2–3. Now in `CATALOG-PROCEDURE.md` as run-variance
-  rule 5, with its consequence: **never publish a write row from a single pass.**
-  It is also why §5.3ab compares runs 2–3 only.
-- **The write grant covers formatting** — Stephen's wording is recorded verbatim in
-  the procedure so it is not asked a third time.
-- **Roster state** — slot 2 bound to `$0000_0E83`; slots 3 and 4 bind on identify.
-
-#### 📋 1b's UNEXERCISED PATH — punch-listed with a method, not deferred
-
-You flagged that fsck exercised only the **no-repair** path, so the verified-write
-fix has never actually failed a write on hardware. Correct, and it is now a
-punch-list item with the method spelled out — **it is testable without going near
-`$0000_0E2F`**, because the driver already ships `setTestFailWriteAfter()` and
-`setTestFailSector()`. Plant a defect on a roster card, arm the hook, confirm three
-things: the failure line appears, `Errors:` is non-zero so the run does not reach
-CLEAN, and the failed repair is **not** counted in `Repairs:`.
-
-It needs one small tool that does not exist — a raw write of one corrupted sector —
-which is why it is on the list rather than in this commit. **Named here so it is
-visible to you rather than living in my summary**, which is the failure mode that
-produced Findings 7 and the `mapfile` blocker.
 
 ### Earlier hand-backs — completed, and deliberately not kept here
 
@@ -156,19 +134,17 @@ cd tools
 A sweep run under a stale version constant mislabels every row it produces, and
 the mislabelling is indistinguishable from correct data afterwards.
 
-**First-light status, current as of session 8 (2026-08-21).** The driver is certified
-on hardware at **535 / 0 on both geometries**. `SD_card_identify` is verified end to
-end, emitter through harvester.
+**Instrument status, current as of session 15 (2026-08-22).** The driver is certified
+on hardware at **535 / 0 on both geometries**, and it has **not moved since** — the
+certification stands. `SD_card_identify` is verified end to end, emitter through harvester.
 
-**`SD_performance_benchmark`** ran at 5.2 and its machine-readable path is proven —
-`harvest_catalog.sh` took the log, exit 0, no refused field. Its *human* card block
-was found mangled and has since been **fixed but not yet re-run**.
-**`SD_speed_characterize`** still has **never** run since its 2026-08-19 rewrite,
-and it has now been edited too.
+**Both measurement instruments were edited on 2026-08-22** and gained CRC-health
+reporting. `SD_speed_characterize` additionally still has **never** run on hardware since
+its 2026-08-19 rewrite.
 
-So both instruments are again in the state the fourth hard stop names — *edited
-since they last ran on hardware*. **5.2r and 5.2b re-establish that on the retained
-card, and they come before any one-shot unit is seated.**
+So both are in the state the fourth hard stop names — *edited since they last ran on
+hardware*. **P1.1 re-establishes them on a retained card, and it is the first step of
+Phase 1 for exactly that reason.** No one-shot unit is seated anywhere in Phase 1.
 
 ---
 
@@ -209,13 +185,13 @@ phase sweep at hp=7 *inside* high-speed mode to find the sampling centre there. 
 is **H2's next campaign, after v1.8.0 tags**, on the retained Samsung — not this
 round, whose scarce resource is the one-shot deployment-bound cards.
 
-Nothing downstream depends on it: step 6 is two-armed, so the sweep is valid for
+Nothing downstream depends on it: Phase 4 is two-armed, so the sweep is valid for
 whichever policy is eventually chosen, and v1.8.0 does not change the high-speed
 default.
 
 ---
 
-## Step 3 — decide the policy — ⏸ STEPHEN'S CALL, deferred to after step 6
+## Step 3 — decide the policy — ⏸ STEPHEN'S CALL, deferred to Phase 6
 
 **Not decided by the container.** Whether to spend bench time reaching the 16d cell
 is Stephen's decision, and he has asked to make it himself.
@@ -225,292 +201,244 @@ it stays opt-in via `attemptHighSpeed()`, now with correct mode bookkeeping and 
 switch-back on every exit. That is the state the driver was just certified in, and no
 driver change is proposed, so **step 1 does not re-run**.
 
-**Why the decision waits for step 6 rather than preceding it.** The value of any
+**Why the decision waits for Phase 4 rather than preceding it.** The value of any
 asymmetric policy depends on how many cards actually lose writes in high-speed mode,
 and today that is n=1 per card on three cards — with one of the three already
-withdrawn on re-measurement. Step 6 runs both arms on every working card at no extra
+withdrawn on re-measurement. Phase 4 runs both arms on every working card at no extra
 bench cost, which either makes the 16d campaign clearly worth funding or makes it
 unnecessary. The decision rule and the full cost estimate are in the punch-list entry
 "Read/write speed policy is undecided".
 
 ---
 
-## Step 5 — 16e: multi-card, run variance BEFORE instance variance — ▶ IN PROGRESS
-
-*Hold released 2026-08-21 and acted on; 5.1 and 5.2 are done. **Start at 5.2r.***
-
-### What step 5 is actually for — the question under all three groups
-
-**Every performance number this project has ever published is n=1 per card.** The
-catalog says a card does X KB/s; H2 says high speed buys +47 % reads and +44 %
-writes. The question step 5 exists to answer is: **when we publish a number for a
-card, what is that number a property OF?**
-
-Three possible answers, and they have very different consequences:
-
-| If the number is a property of… | Then a catalog row… |
-|---|---|
-| **the unit** — this one physical card | generalises to nothing. Every row is an anecdote and the catalog must say so |
-| **the product** — all units of that SKU | generalises to anyone buying that SKU. This is what the catalog implicitly claims today |
-| **the silicon** — the MID/PNM/PRV key | generalises across SKUs sharing a controller, which is the strongest and least likely |
-
-**The three groups attack that question at three different strengths, and only one
-of them can actually answer it:**
-
-- **5 Gigastone Camera Plus, one silicon key.** The only set large enough to show a
-  distribution. If five units agree, an n=1 row *is* a product property and the whole
-  catalog becomes meaningful. If they scatter, every published row is about the unit
-  that was measured, and that has to be stated.
-- **3 Lexar reds.** A second product, chosen because it carries the **+44 % write**
-  claim that would inform a shipped default (step 3). Tests whether that specific
-  claim survives n>1.
-- **2 SanDisk Extremes.** A third vendor. **n=2 cannot show a distribution** — it can
-  catch a gross outlier and add a third controller family to the question of whether
-  spread itself depends on vendor.
-
-**The denominator is already in hand.** 5.2 measured one card against itself: reads
-repeat to 0–3 %, writes spread **17–34 %**. Units cannot be said to differ until they
-differ by more than that — which sets what this sweep can and cannot detect.
-
-#### What this design can honestly conclude, and what it cannot
-
-- **Can:** whether units of one product differ *a lot* — a difference larger than the
-  17–34 % within-unit write spread. That is the question that decides whether catalog
-  rows generalise.
-- **Cannot:** whether units differ *a little*. The within-unit write spread swamps
-  small effects, and no number of units fixes that without many more runs each.
-- **Cannot:** compare vendors with any strength. n=3 and n=2 catch outliers; they do
-  not measure distributions. **The write-up must not claim otherwise.**
-
-#### ⚠ CORRECTED 2026-08-22 — what the fifth unit is, and what it is not
-
-An earlier version of this block read *"1 unit in 5 of the Camera Plus cannot write
-at all"* and called it the sweep's most valuable result. **That phrasing is wrong
-and must not reach the write-up.** It asserts a settled terminal state and reads as
-a claim about the product as shipped — a batch-quality statement. Stephen supplied
-the two facts that retire it:
-
-- **`$0000_0E2F` worked for months before it failed.** It did not arrive faulty; it
-  saw real service and subsequently developed the fault.
-- **Whether the failure is permanent is NOT determined.** The card is to be studied
-  first. The bench measured a *reproducible* failure — that stands — and inferred
-  permanence from reproducibility, which does not follow.
-
-**How it reads instead:** *of five Camera Plus units, four measure normally and one
-— a card with months of prior service, and one of the two ex-Raspberry-Pi units in
-the set — has developed a write failure now under investigation.*
-
-**And it is not an instance-variance result at all.** It is a wear / in-service
-failure with its own provenance. **Instance variance on this product is measured
-across the four units functioning normally**, and the fifth is reported separately.
-Keeping them apart is the difference between a defensible finding and a product
-accusation the data does not support.
-
-**Order is not optional.** One physical card has moved up to 3× between rounds, so
-a card-to-card delta means nothing until the same-card spread is known.
-
-### 5.1 — Identify every unit — ✅ DONE (session 8)
-
-Retained Gigastone Camera Plus 64 GB `$0000_0F14`, EDGE socket, `cardWarnings() = $00`,
-SPI 25 MHz, key lines canonical. The 2026-08-19 identify emitter defect is **fixed
-and confirmed on hardware**.
-
-Same label ≠ same silicon — Gigastone labels sit on four different MIDs here. Identify
-each remaining unit as it is seated.
-
-### 5.2 — Run variance — ✅ MEASURED (session 8)
-
-`-D REPEAT_3` verifiably took effect; `harvest_catalog.sh` exit 0, 15 rows, no
-refused field. **The spread is asymmetric and this is now an acceptance rule:**
-
-| Traffic | Spread on one card, one session |
-|---|---|
-| reads | **0–3 %** — an n=1 read delta is trustworthy |
-| writes | **17–34 %** — an n=1 write delta below ~35 % is inside one unit's own noise |
-
-### 5.2r / 5.2b — instrument shake-outs — ✅ DONE (sessions 9 and 11)
-
-Both green: NUL gone, `ASCII text`, bare `grep` returns the line, grouped single-`$`
-PSN, machine keys unchanged, `SD_speed_characterize` 300 s red FAIL → **63 s green**.
-Full harvest path proven — both logs together, exit 0, one `driver v1.8.0` banner,
-22 rows. All seven `check_*.sh` pass on macOS bash 3.2.
-
-**A re-shake is owed again** — five things changed since, including `run_test.sh`
-itself. The list is in the session 11 → 12 hand-back above; that is where to start.
-
-### 5.3d — is the `$0000_0E2F` fault ours? — ✅ ANSWERED: **card, not code**
-
-Three cards, two vendors, one driver, one day. Detail in the run notes.
-
-| Discriminator | Result |
-|---|---|
-| **Third axis** — SanDisk `$5BFE_CCD8`, independent silicon `$03_SH32G_8.0`, same sequence, no power cycle | **CMD24 ×2 PASS, no wedge.** This is what closed it |
-| **2 — tx-pad sweep** | 29 pads, both arms, `NO PASSING BAND`. **Fleet-default hypothesis rejected** — there is no tooth for the default to sit on |
-| **1 — clock** | Dead at 12.5 MHz, first op after a power cycle. **Marginal-path hypothesis rejected** |
-| **3 — align offset** | **Declined with reason, accepted.** Writes are structurally excluded from `effectiveAlignDelay()`; least informative run available |
-
-**One code question survives the verdict and is punch-listed, not fixed:** the
-driver never recovers from a card that goes busy mid-write (`-6 → -3 → -8 → -8 →
-power cycle`). Not card-specific; any card that goes busy walks it. A driver change
-would invalidate 535/0, so it is a release-gate decision. **`$0000_0E2F` is retained
-as a 6-second deterministic trigger for it** — do not deploy or reformat.
-
-### 5.3 — Instance variance: **5 Camera Plus units, 4 of them measurable** — ▶ 2 of 4 captured
-
-**The set is still n=5. `$0000_0E2F` is not dropped from it — it is a result in
-it.** Four units yield throughput rows; the fifth cannot complete a write. Report
-the sweep as *five units, four measurable, one write-dead*, never as "four units".
-
-*Why this is not pedantry:* excluding the failure and publishing a four-unit spread
-would hide the most consequential thing this sweep can find — **one unit in five of
-this product, in our own drawer, cannot write.** That is a property of the product
-family, it is exactly what an instance-variance experiment exists to surface, and
-it is far more useful to a reader than the throughput spread of the survivors. A
-sample that quietly drops its failures reports the health of the units that
-happened to work.
-
-The throughput **table** therefore has four rows; the **finding** is over five
-units, and the fifth is named with its fault.
-
-**Captured so far:** unit 1 `$0000_0F14` (at rest) and unit 3 `$0000_0E83`
-(post-format, all three tiers). They agree. **Unit 2 `$0000_0E2F` is the write-dead
-result.** Next is unit 4, carrying the A/B in §5.3ab.
-
-**The ~35 % write-attribution rule is RETIRED as a fleet rule** *(2026-08-22)*. It
-was the Gigastone family's own noise floor, and applying it across products would
-have dismissed a real effect: the Lexar's floor is **< 0.1 %**, so its +43.4 % write
-gain is far outside its own spread. **Each card's spread is measured by `-D REPEAT_3`
-and a delta is judged against that card's floor, never against a number carried over
-from another family.**
-
-### 5.3ab — Card state: make the units uniform, and measure the effect on two of them
-
-**The question (Stephen, 2026-08-22): units 1 and 3 were measured in different card
-states — is it worth starting the 5-card group over?**
-
-**Recommendation: no — a restart is the wrong instrument. What is needed is
-uniformity, and it is reachable without one. The reframe first: which measurement
-is actually the outlier?**
-
-**Post-format is the canonical state, not the exception.** Every new card entering
-this catalog goes through Branch 2 — arrives exFAT, gets formatted, gets measured.
-That is the shipping path, so unit 3's post-format rows are the ones taken in the
-state that ships. **Unit 1, measured on a volume sitting at rest, is the odd one
-out.** A restart aimed at "all at rest" is not available anyway: units 1 and 3 have
-both been written since arrival, and unit 3's as-arrived exFAT state is gone
-permanently.
-
-So the fix is not five cards over again. It is **make the measurable units uniform,
-after finding out whether uniformity even matters.**
-
-#### The canonical measurement state — decide it first, then bring every unit into it
-
-*With no time pressure (Stephen, 2026-08-22), the stronger option is available and
-should be taken.* **A null A/B result is a measurement with error bars, not a proof
-of equivalence.** Making the units uniform is stronger than showing the difference
-is small — so do both, and do not make the uniformity conditional on the outcome.
-
-**Canonical state for every catalog row: formatted by us, `-D REPEAT_3`, publish the
-runs 2–3 band.** Post-format because that is the path every new card takes into this
-catalog; runs 2–3 because run 1 is a measured outlier in both directions.
-
-#### Step 1 — re-measure unit 1 post-format. Unconditionally.
-
-`$0000_0F14` is retained and freely re-measurable. Format it and re-run the
-benchmark, so all four measurable units sit in the canonical state **by
-construction** rather than by an argument that the difference is small.
-
-```bash
-./run_test.sh ../src/UTILS/SD_format_card.spin2 -t 300
-./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D REPEAT_3 -t 180
-```
-
-Its at-rest rows are kept in the notes — they become the *other* arm of the
-card-state question, on a card that can be re-measured freely.
-
-#### Step 2 — the A/B on units 4 **and** 5, not just one
-
-Unit 4 arrives exFAT, so `0bf1d47` makes the pre-format raw tier free:
-
-```bash
-./run_test.sh ../src/UTILS/SD_card_identify.spin2                              # binds the roster slot
-./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D REPEAT_3 -t 180   # ARM A: as arrived (exFAT -> raw tier only)
-./run_test.sh ../src/UTILS/SD_format_card.spin2 -t 300                         # format to FAT32
-./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D REPEAT_3 -t 180   # ARM B: post-format, all tiers
-```
-
-**Run the same four steps on unit 5.** The card-state effect is a *methodology*
-finding that the catalog will cite, so it deserves better than n=1 — the same
-standard this campaign applies to everything else it publishes. Two units is cheap
-now and cannot be recovered after deployment.
-
-**Compare arm A raw rows against arm B raw rows, runs 2–3 only.**
-
-*Honest limit of the design:* arm A's own write tests perturb the card before the
-format, so A is "as arrived, then written by us", not pristine. Arm A's **raw_read**
-rows are the cleanest at-rest figure available and are the ones to weigh hardest.
-
-#### What the two steps produce together
-
-| | Result |
-|---|---|
-| **The catalog** | Four measurable units, all post-format, all `-D REPEAT_3`, uniform by construction. No caveat needed |
-| **A methodology finding** | The size of the card-state effect, measured on **two** units in both directions — worth a section in the write-up, and the answer to "are these rows comparable to the older ones" |
-| **Unit 2** | Unaffected. Write-dead is a result; no restart or re-measure recovers it |
-
-#### ⚠ The one thing this plan depends on, and it is Stephen's to hold
-
-**Units 3, 4 and 5 stay in hand until the group closes** — confirmed available for
-days as of 2026-08-22, so this is not a constraint today, only the one thing that
-would become one. Unit 3 is deployment-*bound*, not deployed, and therefore still
-re-measurable. **Deploying it before the group closes is the single action that
-would cost us a unit's worth of the experiment.**
-
-Unit 3 is already post-format and needs nothing further unless the A/B shows a
-large effect, in which case it is re-seatable like any other card in hand.
-
-### 5.4 — The 3 Lexar reds — not optional
-
-The Lexar red is one of the three H2 cards and the clean-win case (+47 % reads,
-**+44 % writes**). Every H2 conclusion is n=1 per card and is about to inform a
-shipped default.
-
-**Your 5.2 result bears directly on this:** +44 % is only just outside the write
-spread measured on a different product. If the Lexar's own run-to-run spread is
-comparable, the +44 % claim does not survive n=1.
-
-**`-D REPEAT_3` on all three Lexars, and format each first** — canonical state, same
-as §5.3ab. Not "at least one": the claim under test *is* a write figure, and the
-run-variance rule now says never publish a write row from a single pass. Testing an
-n=1 write claim with n=1 write measurements would repeat the error being examined.
-There is no time pressure to trade against this.
-
-### 5.5 — The 2 SanDisk Extremes
-
-Cannot show a distribution; will catch a gross outlier cheaply. Lowest priority —
-but **same canonical state and `-D REPEAT_3`**, because a row published beside the
-others has to have been taken like the others. "Lowest priority" sets the order it
-runs in, not the standard it is held to.
-
-**THE DEPLOYMENT-BOUND UNITS ARE ONE-SHOT — BUT THE TRIGGER IS RELEASE, NOT
-SEATING.** *(Corrected 2026-08-22 on Stephen's instruction: the five Gigastones are
-in hand for days; there is no immediate need for them.)*
-
-Only the retained cards stay permanently. The rest are eventually deployed and do
-not come back — so **nothing may be left uncaptured when a card is released.** That
-is the rule, and it is unchanged.
-
-What is *not* required is compressing an experiment into a single seating. A card
-can be seated, measured, set aside and seated again while it is still in hand. **Do
-not let a sense of urgency shape the design** — shape it by what has to be
-characterized, and re-seat a card when the experiment needs a second pass. The
-n=5 / n=3 findings become unrepeatable only at deployment.
-
-Working stock gets **no card record** — its numbers go in this round's run notes.
+## Step 5 — 16e: multi-card instance variance — ✅ COMPLETE (2026-08-21)
+
+*Procedure collapsed per `dual-agent-handoff` §9. Full account: `SOCKET-SHMOO-RUN-NOTES.md`
+sessions 8–14; full text of every sub-step is in this file's git history. **Does not run again.***
+
+**Eleven physical units. Every one identified before any write. Every perishable unit
+captured completely before it left the socket. Nothing lost.**
+
+| Set | Units | Run spread | Instance spread | High speed |
+|---|---|---|---|---|
+| Gigastone Camera Plus 64 GB `$12_ASTC_2.0` | **5** (4 measurable) | **17–34 %** | large | not measured |
+| Lexar red 64 GB `$AD_MSSD0_6.1` | **3** | **< 0.1 %** | ~0 | **+47.0 % read / +43.4 % write, all three** |
+| SanDisk Extreme 64 GB `$03_SN64G_8.6` | **2** | **< 0.6 %** | ~0 | **DECLINED by both** |
+| SanDisk MAX ENDURANCE 32 GB `$03_SH32G_8.0` | 1 | — | — | re-shake vehicle |
+
+Sub-steps 5.1 / 5.2 / 5.2r / 5.2b / 5.3d / 5.3 / 5.3ab / 5.4 / 5.5 — all ✅.
+
+**Five findings, and two of them still govern how you run every later step:**
+
+1. **Run variance is real, large, and card-family-specific** — 17–34 % on one family
+   against < 0.1 % on another, same instrument, same day. *** `-D REPEAT_3` and range
+   reporting are MANDATORY and cannot be dropped selectively *** — which family a card
+   belongs to is only knowable after measuring it.
+2. **The instrument is not the variable.** An accidental re-measure of an identical
+   configuration 44 s later, with a full reload, reproduced to **0.6 % including writes**.
+3. **The Lexar +47 / +44 high-speed claim is a product property** — three units, identical
+   to the decimal, all at 43 750 kHz. It was n=1 and about to inform a shipped default.
+4. **High speed is not universally available** — both SanDisk Extremes refuse CMD6.
+5. **The card-state confound is void** — unit 4's A/B: 0.0 % on both 32 KB figures,
+   ≤ 1.1 % on reads across a format. **No card-state caveat is owed in the published table.**
+
+> **⚠ The ~35 % write-attribution rule was RETIRED as a fleet rule on 2026-08-21.** It was
+> one family's own noise floor, and applied to the Lexar it would have dismissed a real
+> +43.4 % effect. **Judge every delta against that card's own measured floor.** Now rule 4a
+> in `DOCs/cards/CATALOG-PROCEDURE.md`.
 
 ---
 
-## Step 6 — 16c: the catalog sweep 🔴 RELEASE GATE
+## ▶ PHASE 1 — pre-parade discovery. NOTHING HERE TOUCHES THE DRIVER
+
+**This is the live section. Start at P1.1 and work down.**
+
+**Why this exists and why it is first.** v1.8.0 is about to take a driver change
+(busy-recovery, the `cardWarnings()` split, a new `setHighSpeedNegotiation()` API).
+A driver change restarts the certification parade, which is atomic. So everything that
+*might* add to that driver change is discovered **now**, before the parade, and the
+parade is paid for once. Nothing in Phase 1 edits source, so nothing in Phase 1 can
+cost you a re-certification.
+
+**Card handling for this phase.** Steps P1.1, P1.2, P1.5 and P1.6 use retained cards
+and are ordinary work. **P1.3 and P1.4 both use `$0000_0E2F`, and their order is
+load-bearing — see the warning above P1.4.**
+
+### P1.1 — Shake out both instruments at `4fdb826` — ▶ START HERE
+
+*The fourth hard stop, discharged: both instruments have been edited since they last
+ran on hardware, and one of them has never run since its 2026-08-19 rewrite.*
+
+Use a **retained** card. The SanDisk MAX ENDURANCE `$5BFE_CCD8` is the established
+shake-out vehicle.
+
+```bash
+cd tools
+./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D REPEAT_3 -t 300
+./run_test.sh ../diagnostic-tests/SD_speed_characterize.spin2 -t 300
+./harvest_catalog.sh logs/SD_performance_benchmark_<stamp>.log logs/SD_speed_characterize_<stamp>.log
+```
+
+**What is new, and what you are checking.** Both instruments now report the driver's
+CRC counters as a per-measurement delta. Every `CATALOG-ROW` should carry three new
+fields:
+
+```
+crc_val=1 crc_retries=0 crc_mismatch=0
+```
+
+and the harvested tables should show a new **`CRC`** column reading `clean`.
+
+**PASS** = the fields appear, the harvester exits 0, refuses nothing, and prints one
+driver-version banner.
+**STOP (§4.4 — instrument contradicting its documented behaviour)** = a field missing,
+the harvester refusing a field, or the `CRC` column reading `--` (which means the
+fields never arrived).
+
+*Why the counters are worth a step of their own:* a high-speed write regression that is
+byte-correct is the signature of retry-driven recovery, and the driver has counted read
+retries all along while no instrument reported them. Without this, a sweep can measure a
+card losing half its write throughput and discard the one number that says whether the
+cause was our timing margin or the card.
+
+**Four render states, so you can tell a real reading from an absent one:** `--` = the
+log predates these emitters; `n/a` = the card is `CW_NO_DATA_CRC` and validation was
+skipped entirely, so zero would be *by construction* rather than by health (both
+counterfeits will read this); a count; and a **bolded** count when mismatches occurred.
+
+### P1.2 — Resolve the Samsung EVO identity — cheap, and it may decide a shipped default
+
+*** We own TWO physical Samsung EVO Select units *** — `samsung-gd4qt-128gb.md` line 15
+says so explicitly. The catalog summary row names PSN `C0305565`; the card record's
+designator line names `4AC85F42`.
+
+**Why this is worth bench time.** The EVO's **−52 % high-speed write** is the *entire*
+evidence base for keeping high speed opt-in. It is n=1, on a two-unit product, with no
+unit attribution. If that measurement belongs to a card we cannot name, the case for
+opt-in is thinner than the project has been treating it.
+
+```bash
+cd tools
+./run_test.sh ../src/UTILS/SD_card_identify.spin2          # unit 1
+./run_test.sh ../src/UTILS/SD_card_identify.spin2          # unit 2
+```
+
+Record both PSNs. **Read-only; no write permission needed.** Both are retained.
+
+If the two arms are cheap to add while the cards are in hand, a `-D REPEAT_3` benchmark
+on each — standard arm only — gives the −52 % a variance floor for the first time. That
+is the second half of the question and it is worth the extra four minutes.
+
+### P1.3 — fsck's verified-write FAILURE path, on `$0000_0E2F` — ✅ no new tool needed
+
+*** RUN THIS BEFORE P1.4. THE ORDER IS THE PROTECTION. ***
+
+`doRepairWrite()` now checks the write status, reports failure, counts an error and
+returns false. Only the **no-repair** path has ever run on hardware, because roster cards
+audit clean. `$0000_0E2F` carries **outstanding repairs** *and* **cannot write** — so the
+fixed fsck meets its failure path naturally, with no injection hooks at all.
+
+**It is non-destructive precisely because the repair write cannot land.** The card came
+through two fsck runs on 2026-08-21 undamaged with both repairs still outstanding. The
+1b fix landed *after* those runs, so the fixed fsck has never met this card.
+
+```bash
+cd tools
+./run_test.sh ../src/UTILS/SD_FAT32_fsck.spin2 -t 300
+```
+
+**Confirm all three, and they are the whole test:**
+
+- the line `ERROR: repair write to sector N FAILED` appears
+- `Errors:` is **non-zero**, so the run does **not** reach `STATUS: CLEAN`
+- the failed repair is **NOT** counted in `Repairs:`
+
+Expect the card to wedge partway — that is its nature and is not a stop here. Capture
+the transcript either way.
+
+### P1.4 — Can a wedged card be recovered on the bus? — the D1 design question
+
+> **⚠ RUN P1.3 FIRST. THIS STEP MAY DESTROY WHAT P1.3 MEASURES.**
+> Physical Layer §7.2.4 warns that CMD0 mid-programming *"may destroy the data formats
+> on the card."* `$0000_0E2F`'s outstanding repairs are the evidence for P1.3 and cannot
+> be recreated. Harvest them first.
+
+```bash
+cd tools
+./run_test.sh ../diagnostic-tests/SD_wedge_recovery_probe.spin2 -t 300
+```
+
+**Shake it out on a retained card first** — a healthy card reports `NO WEDGE` and exits
+before the ladder, which exercises the identity, liveness and provoke stages without
+risking anything. Then point it at `$0000_0E2F`.
+
+**What it settles.** D1 is decided (fix it), but the fix's *shape* is not. The spec names
+CMD0 — not CMD12, which a busy reselected card rejects along with every other command —
+but **the driver already sends CMD0 five times during init, after clocking ~2 s while
+MISO is held low, and the specimen survived that.** So a naive "add CMD0 to the recovery
+path" fix would probably not have worked, and nothing would have told us until it shipped.
+That conclusion is inference: the run that failed had `DEBUG_MASK = 0`. This probe turns
+`CH_INIT`, `CH_STATUS` and `CH_RECOVER` on so the CMD0 responses are finally visible, then
+climbs three rungs of increasing patience, ending with a **45 s quiet wait** chosen past
+the SDSC write timeout so *"it is still programming"* runs out of room rather than staying
+open.
+
+**Either outcome is a result.** Recovered → build the driver's recovery to the cheapest
+rung that worked. Not recovered → the recovery has a floor set by the silicon, and the
+honest fix becomes *detect, report a distinct error, tell the caller the volume may be
+inconsistent*. Hand back which, and at which rung.
+
+### P1.5 — hp=4 write-margin map — ⏸ ONLY IF THE INSTRUMENT IS IN THE TREE
+
+**Skip this step if `diagnostic-tests/SD_hp4_write_margin.spin2` does not exist.** It is
+being built container-side and may not land before you reach here. Phase 1 is complete
+without it.
+
+The last uncharted cell in the timing map: **writes at hp=4 inside verified high-speed
+mode.** Round 12d mapped that cell for *reads* (`[-3..+4]` centre 0, which is why offset 0
+ships there under the floor rule). Writes there have never been mapped, and offset 0 is
+what ships into it.
+
+### P1.6 — `$0000_0E2F` CSD write-protect read — read-only, two minutes
+
+*Ordering note: Stephen placed the dead-card reads after the catalog. This one is pulled
+forward because it changes how the D1 fix is designed — if `PERM_WRITE_PROTECT` is set,
+the card is not "going busy", it is refusing writes, and a recovery built for a busy
+timeout is the wrong shape.*
+
+```bash
+cd tools
+./run_test.sh ../src/UTILS/SD_card_characterize.spin2 -t 300
+```
+
+`SD_card_characterize` uses `initCardOnly()` only — no mount, no writes — and already
+decodes `PERM_WRITE_PROTECT` and `TMP_WRITE_PROTECT`. Report both bits.
+
+If `PERM_WRITE_PROTECT` is set the whole card is explained in one line: the controller
+has retired it to read-only, which is what a worn card does when its spare block pool is
+exhausted. That is an end-of-life state, not a defect — and it would also mean a format
+cannot recover it.
+
+---
+
+## Phases 2–6 — not yours yet
+
+| Phase | What | Where it runs |
+|---|---|---|
+| **2** | Implement D1 + D2 + `setHighSpeedNegotiation()` + two error-contract fixes + anything Phase 1 found. **One** driver change, then frozen | container |
+| **3** | **ONE parade** — full regression, both geometries — plus busy-recovery verified against `$0000_0E2F` | bench |
+| **4** | The catalog sweep (below), on the shipping driver | bench |
+| **5** | `$0000_0E2F` read-only characterization | bench |
+| **6** | The high-speed default decision, with everything in hand | Stephen |
+
+---
+
+
+## PHASE 4 (was step 6) — 16c: the catalog sweep 🔴 RELEASE GATE — ⏸ NOT YET
+
+**Do not start this until Phase 3's parade is green.** The sweep's whole promise is that
+its rows were measured on the driver that ships, and the harvester refuses a table spanning
+two driver versions — so a sweep run before the Phase 2 driver change would be thrown away.
 
 **Two-armed: standard and high-speed, same session, same card, same instrument.**
 
@@ -556,12 +484,47 @@ spanning two driver versions.
 **Deferred by decision**
 
 - [~] Step 2 — 16d cell unreachable on the shipped driver; funding the campaign is Stephen's call
-- [~] Step 3 — policy decision waits for step 6; no default change in v1.8.0 either way
+- [~] Step 3 — policy decision waits for **Phase 6**; no default change in v1.8.0 either way
 
-**Outstanding**
+**Outstanding — in phase order**
 
 - [x] **Step 5 — COMPLETE 2026-08-21.** Eleven physical units, every one identified before any write, every perishable unit captured completely before it left the socket. 5.1 / 5.2 / 5.2r / 5.2b / 5.3d ✅, **5.3** 5 Camera Plus ✅ (4 measurable, 1 write-failed), **5.3ab** card-state A/B ✅ (n=2, **confound void**), **5.4** 3 Lexar reds ✅ both arms each, **5.5** 2 SanDisk Extremes ✅ both arms each. Five findings; full account in the run notes
-- [ ] **Step 6** — catalog tables harvested, single driver-version banner 🔴 **RELEASE GATE**
+- [ ] ▶ **PHASE 1** — pre-parade discovery, six steps, **no driver change**. P1.1 instrument shake-out · P1.2 EVO identity · P1.3 fsck 1b failure path · P1.4 wedge recovery ladder · P1.5 hp=4 map *(only if the instrument lands)* · P1.6 CSD write-protect
+- [ ] **PHASE 2** *(container)* — D1 busy-recovery + D2 `cardWarnings()`/`cardCapabilities()` split + `setHighSpeedNegotiation()` + two error-contract fixes + anything Phase 1 found. **One** driver change, then the bundle freezes
+- [ ] **PHASE 3** — **ONE parade**, both geometries. Expected total moves off 535, since Phase 2 adds coverage. Plus busy-recovery verified against `$0000_0E2F`
+- [ ] **PHASE 4** — catalog tables harvested, single driver-version banner 🔴 **RELEASE GATE**
+- [ ] **PHASE 5** — `$0000_0E2F` read-only characterization; its card record written from what that produces
+- [ ] **PHASE 6** *(Stephen)* — the high-speed default decision
 - [ ] Card records for the two uncatalogued retained Gigastones (`$0000_0E2F`, `$0000_01C7`), plus `$0001_9B39` — that last one needs **one human look at its printed label**
 
 **Then and only then** the v1.8.0 release gate is satisfied.
+
+---
+
+## Roster — the step-6 / Phase 4 write-permission grant
+
+**Set by Stephen 2026-08-22 as a rule rather than a list:** *the current catalog set,
+less cards owned by customers and less cards known to be dead.* Resolved against the
+26 catalog entries, that is **26 cards** — the 24 surviving entries plus two retained
+twins that owe records.
+
+**OUT, and why:** `sandisk-su01g-1gb` `$006C_D5B2` (customer's card, Italy —
+`not-in-possession`) · `samsung-00000-8gb` `$D9FB_539C` (`not-located`) ·
+Kingston-labelled **2 GB** (dead in round 10a; no card record, so never in the set) ·
+**`$0000_0E2F`** (held for evaluation — and it is an open finding, so it drops out of
+every grant by the overlay's own rule).
+
+**IN, with a note:** `kingston-sd8gb-8gb` `$43F6_5DC9` is the **working 8 GB** unit, not
+the dead 2 GB — `CARD-LABELS.md` is explicit about the distinction. Stephen expects it is
+in catalog stock but it **needs locating and testing**. Also newly in: `$0000_01C7`
+(Gigastone 32 GB twin) and `$0001_9B39` (Cloudisk 2 GB twin), both owing full records.
+
+**⚠ Still open, and it needs Stephen:** the disposition of **`$7DF5_023B`**, the second
+SanDisk Extreme. Nothing in the tree says whether it is retained or departing. If it is
+staying it needs a record and a roster slot. The three Camera Plus deploy units
+(`$0000_0E83`, `$0000_0C0E`, `$0000_0EAF`) and two Lexar reds (`$3219_8E9E`, `$3189_9471`)
+are recorded as deploy-bound and fully captured, so they are treated as leaving.
+
+*** THE GRANT IS NOT LIVE YET. *** It is recorded here so Phase 4 does not have to
+re-derive it. Phase 1 needs no write permission beyond the retained shake-out card and
+`$0000_0E2F`, whose two steps are read-mostly and ordered to protect their own evidence.
