@@ -196,10 +196,11 @@ the card where it counts.
 > does **not** require a filesystem — every raw arm calls only `readSectorRaw` /
 > `writeSectorRaw`, which work under `initCardOnly()`. Today it requires one anyway
 > because `SD_performance_benchmark` gates **all** its arms behind a successful
-> `mount()`; that is a limitation of the tool, not the driver, and the raw fallback
-> is owed work. It buys nothing for blank stock. What it buys is identity and raw
-> numbers from a card we may **not** format — which is the only case where the
-> ordering matters at all.
+> `mount()`. **That shipped in `0bf1d47`:** a failed mount now falls back to
+> `initCardOnly()` and the raw arms still yield rows, and **`-D READ_ONLY`** runs
+> the benchmark without writing at all. So the raw tier is reachable on a card we
+> may **not** format — the case where the ordering matters — and it buys nothing
+> extra for blank stock, which gets formatted anyway.
 
 ### Formatting — permission is granted over a roster, and the roster is closed
 
@@ -236,6 +237,12 @@ enumerated roster**.
   example: it arrived as ordinary stock and became a live reproducer mid-session,
   at which point formatting it would have destroyed the only instance we have.
 
+**A write grant covers formatting.** Stephen, 2026-08-22: *"when I say you have
+write perms that means the content is not needed, please format and complete the
+test."* There is no narrower reading where scratch writes are permitted but a
+reformat is not — the bench spent a round trip asking, and the answer is recorded
+here so it is not asked twice.
+
 **Standing exception:** the regression card. Authorizing a regression run
 authorizes destroying and reformatting it.
 
@@ -261,6 +268,20 @@ repeated to 0.3%. So:
    record the order runs were taken in.
 4. **Any card showing wide dispersion needs repeat runs before a delta is
    believed** — including a delta against a previous release.
+5. **The FIRST run is an outlier, and it deviates in either direction.** Measured
+   2026-08-21 on two units of one product, three runs each:
+
+   | | run 1 | run 2 | run 3 |
+   |---|---|---|---|
+   | `$0000_0F14` raw_write 512 B | **101** | 327 | 396 |
+   | `$0000_0E83` file_write 32 KB | **483** | 361 | 367 |
+
+   Both settle to the same band by runs 2–3; unit 1's first raw write is 3.9x
+   **low** and unit 3's first file write 1.3x **high**. So this cannot be corrected
+   with a fixed adjustment and it cannot be assumed to be warm-up in one direction.
+   **Consequence: never publish a write row from a single pass.** Use `-D REPEAT_3`
+   or better on every write measurement, publish the range, and record run order —
+   which is what the run-number stamp on each `CATALOG-ROW` exists for.
 
 ## Prerequisites
 
