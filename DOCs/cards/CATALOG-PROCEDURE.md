@@ -162,6 +162,45 @@ Three tiers, in this order:
 still produce a complete, publishable row — the transcript says which tier was
 reached, and a missing tier 3 is a recorded state, not a failed run.
 
+### exFAT arrivals — the normal case for SDXC, and Stephen's standing ruling
+
+**Most never-seen cards above 32 GB arrive as exFAT.** The SD spec ties exFAT to
+the SDXC/SDUC classes (`DOCs/Specs/Part1PhysicalLayer.txt:15812` — *"the FAT Update
+sequence is based on the exFAT file system for SDXC/SDUC"*), and every 64 GB and
+128 GB card in this drawer is SDXC. **This driver is FAT32-only.** So an exFAT
+arrival is the expected state for most of the catalog, not an anomaly and not a
+fault.
+
+**Standing ruling (Stephen, 2026-08-22): a never-seen card from our own stock that
+arrives non-FAT32 is formatted to FAT32, and that is a no-cost operation.** These
+are new cards held for deployment; they are formatted again for their purpose when
+they are deployed, so **their arrival content is not wanted and nothing is lost by
+replacing it.** A catalog row needs both raw and file-level numbers and the
+file-level tier cannot exist without a FAT32 volume, so the format is simply part
+of onboarding.
+
+**Do not add ceremony here.** Roster membership is the whole check — nothing on
+these cards is evidence, and a procedure that treats blank stock as if it were is a
+procedure the bench learns to skim, which is exactly how the caution gets missed on
+the card where it counts.
+
+**The pre-capture discipline applies where content can matter, and only there:**
+
+| Case | Format | Capture before it |
+|---|---|---|
+| **Our own new stock** *(these)* | free, on the roster | nothing owed — identity and measurements are captured anyway because that is the point of seating it |
+| **A card that is not ours** — customer, returned, sent to diagnose | **never** | its content *is* the evidence |
+| **A card whose state is part of an open finding** | **not until released** | the finding. `$0000_0E2F` is the worked example |
+
+> *A note on ordering, for the two rows that are not blank stock.* Raw throughput
+> does **not** require a filesystem — every raw arm calls only `readSectorRaw` /
+> `writeSectorRaw`, which work under `initCardOnly()`. Today it requires one anyway
+> because `SD_performance_benchmark` gates **all** its arms behind a successful
+> `mount()`; that is a limitation of the tool, not the driver, and the raw fallback
+> is owed work. It buys nothing for blank stock. What it buys is identity and raw
+> numbers from a card we may **not** format — which is the only case where the
+> ordering matters at all.
+
 ### Formatting — permission is granted over a roster, and the roster is closed
 
 **A card is formatted only when write permission covers it.** Permission is not
