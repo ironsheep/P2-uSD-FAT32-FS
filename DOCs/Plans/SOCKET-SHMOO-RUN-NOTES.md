@@ -5288,3 +5288,51 @@ answer it while units 3 and 4 are still comparable.
 **before** reading the authoring agent's response to the previous one. The observation
 record is the bench's one irreplaceable contribution, and it is only independent if it
 is written independently. Worth an overlay rule.
+
+## Session 13 — 6th re-shake green, and the WRITE-PERMISSION ROSTER EXTENDED
+
+### 6th re-shake — `SD_performance_benchmark` at `0bf1d47`
+
+Seated `$0000_0E83` (roster slot 2, already fully captured, nothing at risk).
+`RUN COMPLETED (END_SESSION, no error markers)`, 41 s. **45 rows, 0 NULs, 0 error
+markers, all four arms present** — `raw_read`, `raw_write`, `file_read`,
+`file_write` — and the tier gate took the full path on a mounted `P2-BENCH` volume.
+
+**The Finding 7 fix has not disturbed the FAT32 path**, which is the half that had to
+keep working. Its new half — the raw fallback on a volume-less card — is *not*
+exercised by this run and gets its first real test on unit 4, which arrives exFAT.
+
+### Roster extension, granted by Stephen 2026-08-21
+
+**Grant, verbatim:** *"violet 64GB, all lexar red, both Sandisk Extremes - clear to
+format"*
+
+Recorded at the moment of grant per the overlay. The roster is now **ten cards** and
+remains closed — anything not listed does not inherit it.
+
+| # | Card | PSN | State |
+|---|---|---|---|
+| 1 | SanDisk MAX ENDURANCE 32 GB (catalogued) | `$5BFE_CCD8` | bound |
+| 2 | Camera Plus 64 GB, unit 3 | `$0000_0E83` | bound |
+| 3 | Camera Plus 64 GB, unit 4 | *unbound* | binds on identify |
+| 4 | Camera Plus 64 GB, unit 5 | *unbound* | binds on identify |
+| **5** | **Camera Plus 64 GB, unit 1 — violet-marked, CATALOGUED** | **`$0000_0F14`** | **bound** |
+| **6–8** | **Lexar red 64 GB ×3** (1 catalogued + 2 deploy-bound) | *unbound* | bind on identify |
+| **9–10** | **SanDisk Extreme 64 GB ×2** (1 catalogued + 1 deploy-bound) | *unbound* | bind on identify |
+
+**The bench asked for `$0000_0F14` explicitly rather than inferring it**, because it
+is the *catalogued* unit and carries a published performance row that reformatting
+will change. "Retained" is not the same permission as "reformat the catalogued card,"
+and the roster had deliberately excluded it. Grant given; row change is intended —
+it is what makes all four measurable units uniform by construction.
+
+**Still NOT on the roster and not reachable by this grant:** `$0000_0E2F` — dropped
+out when it produced an open finding; its on-disk state and its wedge are the
+evidence. Do not write, do not format, do not deploy.
+
+**Note on the catalogued units in slots 6–10.** Three of these six cards are the
+catalogued members of their matched sets (one Lexar red, one SanDisk Extreme, plus
+`$0000_0F14`). Formatting and re-measuring them replaces their published rows with
+canonical-state rows, which is the intent of §5.3ab — but it means **the catalog's
+performance table will be rewritten for these products**, not merely extended. Flagged
+so the container expects the harvest to supersede rather than append.
