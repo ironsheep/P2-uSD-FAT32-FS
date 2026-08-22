@@ -5560,3 +5560,70 @@ on unit 5 and much noisier.** That is exactly what an instance-variance sweep ex
 to find, and it is a read figure — the low-noise arm — so it is not dismissible as
 write spread. Whether it is prior wear, a different flash bin, or something else is
 not something the bench can say from throughput alone.
+
+## 5.4 — Lexar red #1 `$3354_9024` (catalogued unit), both speed arms
+
+Roster slot 6 bound by identify before any write. Longsys/Lexar MSSD0 SDXC 58 GB,
+`$AD_MSSD0_6.1`, rev 6.1, 2024/11, warnings `$00`, arrived `[P2FMTER]`.
+
+**Both arms taken, not just the standard one.** 5.4 as written specifies format +
+`-D REPEAT_3`; the bench added `-D HIGH_SPEED` because the claim under test *is* a
+high-speed figure and **two of the three Lexars are one-shot**. The original
+one-shot rule requires both speed arms captured while the card is in the socket, and
+step 6 cannot recover them after the units deploy. Not a scope expansion —
+compliance with the rule that already governs perishable units.
+
+| Run | Result |
+|---|---|
+| format → canonical | `FORMAT SUCCESSFUL`, 64 sec/cluster, 10 s |
+| standard arm | 45 rows, 35 s, SPI 25 000 kHz |
+| high-speed arm | 45 rows, 31 s, **negotiated 43 750 kHz** |
+
+### The H2 claim reproduces, to within a point
+
+| op / bytes | standard | high speed | delta |
+|---|---|---|---|
+| raw_read 32768 | 2299, 2297 | 3378, 3381 | **+47.0 %** |
+| raw_write 32768 | 2179, 2179 | 3125, 3123 | **+43.4 %** |
+| raw_read 4096 | 1974, 1974 | 2728, 2728 | +38.2 % |
+| raw_write 4096 | 1751, 1751 | 2314, 2314 | +32.2 % |
+| file_read 32768 | 1198, 1198 | 1438, 1436 | +19.9 % |
+| raw_read 512 | 927, 927 | 1073, 1073 | +15.7 % |
+| file_write 32768 | 501, 465 | 540, 508 | +8.5 % |
+| raw_write 512 | 600, 603 | 644, 648 | +7.5 % |
+
+**The catalogued claim is +47 % reads / +44 % writes. Measured: +47.0 % and
++43.4 %.** On this unit the claim is exact.
+
+The gain scales with block size — +7.5 % at 512 B rising to +43.4 % at 32 KB on
+writes — which is what a clock-limited large transfer against an overhead-limited
+small one should look like. The 1.75× clock (25 000 → 43 750 kHz) yields about 63 %
+of its theoretical ceiling at the largest block.
+
+### ⚠ CORRECTION TO THE BENCH'S OWN ACCEPTANCE RULE
+
+At 5.2 the bench measured 17–34 % write spread within a single session and adopted
+the rule *"a write delta below ~35 % is inside run-to-run spread and cannot be
+attributed."* The bench then applied it to the +44 % claim and warned it *"may not
+survive n=1."*
+
+**That rule is a property of the Gigastone Camera Plus, not of the fleet.** On this
+Lexar the write spread is **effectively zero**: `raw_write 32768` reads 2179, 2179 on
+the standard arm and 3125, 3123 on the high-speed arm — runs 2 and 3 agree to better
+than 0.1 %, on both arms.
+
+So the honest statement is the opposite of the bench's earlier caution: **on a card
+this quiet, +43.4 % is enormously outside its own noise floor and is unambiguously
+real.** Had the ~35 % rule been applied to this card as a fleet rule it would have
+dismissed a genuine effect as noise.
+
+**What the rule should say:** run-to-run write spread is **card-dependent and must be
+measured per card**, which is precisely why `-D REPEAT_3` belongs on every unit. A
+threshold derived from one product cannot gate a finding on another. The bench
+generalised from a single card class and states that plainly rather than leaving the
+earlier framing to stand.
+
+**Still n=1 for this product.** The remaining two Lexar reds are what say whether
++43 % belongs to the product or to this unit — which is the question 5.4 exists to
+answer, and it is now sharper: the measurement is precise enough that a real
+instance difference would be visible against a sub-1 % noise floor.
