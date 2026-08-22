@@ -272,18 +272,47 @@ fi
 # markers that mean a tool reported trouble. Patterns are deliberately narrow:
 # "-> FAIL" is the regression framework's per-check failure line, and matches
 # neither "Fail: 0" in its own summary nor the word "fail" in prose.
+#
+# Two defects were found in this block at the bench on 2026-08-22 and fixed here.
+#
+#   CR-1  `grep -c` PRINTS "0" and EXITS 1 when nothing matches, so the old
+#         `|| echo 0` fallback fired on every CLEAN run and left ERR_COUNT as the
+#         two-line string "0\n0". `[[ "$ERR_COUNT" -gt 0 ]]` then died with an
+#         arithmetic syntax error -- the breakage fired precisely when the run passed.
+#         A zero count is not an error, so the fallback is gone entirely.
+#
+#   CR-2  When LOG_FILE was set but missing or unreadable, grep exited 2, the
+#         fallback yielded 0, and this printed "no error markers" on NO EVIDENCE --
+#         a false green in the one instrument whose whole job is preventing them.
+#         "Could not scan" is now its own outcome, distinct from "scanned, clean".
+#
+# One pattern, one variable: the counting grep and the display grep read the same
+# string so they cannot drift apart. Kept bash 3.2 clean for the macOS bench --
+# no mapfile, no readarray, no ${var,,}, no declare -A.
+ERR_PATTERN='-> FAIL|WRITE_ERR|CONFIRMED WRITE CORRUPTION|FATAL|ERROR:|MISMATCH|Cannot initialize|BAD TEST COUNTS'
+
 ERR_COUNT=0
-if [[ -n "$LOG_FILE" ]]; then
-    ERR_COUNT=$(LC_ALL=C grep -acE -- '-> FAIL|WRITE_ERR|CONFIRMED WRITE CORRUPTION|FATAL|ERROR:|MISMATCH|Cannot initialize|BAD TEST COUNTS' "$LOG_FILE" 2>/dev/null || echo 0)
+ERR_SCANNED=0
+if [[ -n "$LOG_FILE" && -r "$LOG_FILE" ]]; then
+    ERR_COUNT=$(LC_ALL=C grep -acE -- "$ERR_PATTERN" "$LOG_FILE" 2>/dev/null)
+    # Anything non-numeric means grep itself failed, not that the log was clean.
+    case "$ERR_COUNT" in
+        ''|*[!0-9]*) ERR_COUNT=0 ;;
+        *)           ERR_SCANNED=1 ;;
+    esac
 fi
 
 case $PNUT_EXIT_CODE in
     0)
-        if [[ "$ERR_COUNT" -gt 0 ]]; then
+        if [[ "$ERR_SCANNED" -eq 0 ]]; then
+            echo -e "${YELLOW}=== RUN COMPLETED (END_SESSION) -- TRANSCRIPT NOT SCANNED [${RUN_ELAPSED}s elapsed] ===${NC}"
+            echo -e "${YELLOW}    The log could not be read, so this run is UNVERIFIED, not clean.${NC}"
+            echo -e "${YELLOW}    Log path: ${LOG_FILE:-<none>}${NC}"
+        elif [[ "$ERR_COUNT" -gt 0 ]]; then
             echo -e "${RED}=== RUN COMPLETED WITH ERRORS -- ${ERR_COUNT} marker line(s) [${RUN_ELAPSED}s elapsed] ===${NC}"
             echo -e "${RED}    END_SESSION was reached, so the run finished; it did NOT pass.${NC}"
             echo -e "${RED}    First lines that matched:${NC}"
-            LC_ALL=C grep -anE -- '-> FAIL|WRITE_ERR|CONFIRMED WRITE CORRUPTION|FATAL|ERROR:|MISMATCH|Cannot initialize|BAD TEST COUNTS' "$LOG_FILE" 2>/dev/null | head -5 | sed 's/^/      /'
+            LC_ALL=C grep -anE -- "$ERR_PATTERN" "$LOG_FILE" 2>/dev/null | head -5 | sed 's/^/      /'
         else
             echo -e "${GREEN}=== RUN COMPLETED (END_SESSION, no error markers) [${RUN_ELAPSED}s elapsed] ===${NC}"
         fi
