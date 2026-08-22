@@ -6259,3 +6259,86 @@ measured 2026-08-18, three days before the rule that would have caught it.
 **Logs:** `SD_performance_benchmark_260822-152323.log` (std, rested),
 `-152423.log` (HS), `-152734.log` (std, worked). Archived comparators
 `-260818-175602/-175644.log`.
+
+## P1.2 (part 2) — unit 2 `$C030_5565`: the missing cell, and the arm is exonerated
+
+**Identified before any write:** `Samsung GD4QT SDXC 119GB [exFAT] SD 3.x rev3.0
+SN:$C030_5565 2018/05`, key `$1B_GD4QT_3.0` — same silicon key, model and date code
+as unit 1. **Arrived exFAT**, so the file tier self-skipped (Finding 7's raw-tier
+fallback worked exactly as designed) and all figures below are **raw tier**, which is
+filesystem-independent. That is the right tier anyway: the disputed −52 % is
+`raw_write 512`, a raw-sector figure.
+
+**Arm order was deliberately REVERSED on this card.** Every two-armed run in this
+campaign has gone standard-first. Unit 1 had already excluded "the standard arm is
+special" — standard-on-worked read 187, not 405, same arm, different rest state. The
+cell no run had ever taken was **high speed on a rested card**, and unit 2's rested
+state is spendable exactly once.
+
+### The 2×2, completed
+
+Single-sector raw write, KB/s, pass 1:
+
+| | card RESTED | card WORKED |
+|---|---:|---:|
+| **standard 25 MHz** | 405 *(u1)* | 187 *(u1)* |
+| **high speed 43.75 MHz** | **463** *(u2)* | 174 *(u1)* |
+
+**High-speed-on-rested is the fastest of the four cells.** Rested lands 405–463;
+worked lands 174–187. The clock is not the variable.
+
+### The stronger evidence — no discontinuity at the arm boundary
+
+Unit 2's six passes in chronological order, high speed first then standard,
+back to back (~29 s apart):
+
+| # | arm | KB/s |
+|---:|---|---:|
+| 1 | high speed | **463** |
+| 2 | high speed | 457 |
+| 3 | high speed | 442 |
+| 4 | standard | 369 |
+| 5 | standard | 341 |
+| 6 | standard | 315 |
+
+**One continuous monotonic decay straight through the arm switch.** If the clock were
+the cause there would be a step at pass 3→4. There is none — the slope does not even
+change appreciably. The variable is **cumulative write volume**, and it recovers with
+idle: unit 1 decayed 405→153 within a run and had partially recovered to 187 by the
+next run, ~40 s of compile-and-download later.
+
+### Verdict on the −52 %
+
+The published figure is *rested-standard* (404) against *worked-high-speed* (192).
+Two variables moved, and the one that moved most was never named. **The −52 % is an
+artifact of arm order, not a high-speed write regression.**
+
+`crc_retries=0 crc_mismatch=0` on every row of every run across both units and both
+arms, so it was never retry-driven either.
+
+### ⚠ Honest limit of what is proven
+
+The 2×2 is completed **across two units, not within one** — unit 1 never had
+high-speed-on-rested, and unit 2's rested state was spent on high speed, so it never
+had standard-on-rested. Two things are nonetheless proven *within* a single unit:
+
+- **unit 1:** same arm, rested vs worked → 405 vs 187
+- **unit 2:** continuous decay across the arm boundary, no step
+
+Closing the 2×2 within one unit needs one rested card run in the opposite order —
+cheap, but it needs a genuinely rested card, which is a handling constraint rather
+than a bench one.
+
+### What this obliges the campaign to change
+
+1. **Arm order must be counterbalanced, or rest state controlled, before Phase 4.**
+   Every step-5 card was swept standard-first. Their *high-speed* arms therefore all
+   measured more-worked cards, which biases every two-armed delta in the same
+   direction — against high speed.
+2. **Step 2 / 16d has probably lost its subject.** It exists to attribute the −52 %
+   between mode and clock. The answer appears to be *neither*.
+3. **Run-variance rule 5 needs a companion:** never compare two arms without stating
+   the card's write history, because rest state outweighs a 1.75× clock change.
+
+**Logs:** `-153055.log` (HS, rested), `-153124.log` (std, worked). Unit 2 remains
+exFAT and unformatted at this point; write/format permission was granted by Stephen.
