@@ -117,6 +117,71 @@ Availability used to live in prose scattered across three documents. Reading it
 that way is how the working 8 GB Kingston came to be annotated with the death of a
 different, uncatalogued 2 GB Kingston.
 
+## Arrival protocol — what happens when a card reaches the socket
+
+*Set by Stephen at the bench, 2026-08-21. Two branches, and which one applies is
+decided by whether we have seen the card before — not by what the card appears to
+contain.*
+
+### Branch 1 — a card already in our catalog
+
+**Audit on arrival, then fsck only if the audit says so.**
+
+```bash
+./run_test.sh ../src/UTILS/SD_FAT32_audit.spin2 -t 300
+```
+
+A catalogued card has a known-good state to be compared against, so an audit is
+meaningful and a divergence is a finding rather than a surprise.
+
+> **The audit-then-fsck rule routes every arriving card through `fsck`.** Until the
+> two `isp_fsck_utility` defects found on 2026-08-21 are fixed — it computes a
+> repair from a read it already reported failed, and prints `repaired:` for a write
+> it never verified — **this branch is not safe to adopt as standing procedure.**
+> Its first real exercise would otherwise be on the one-shot cards.
+
+### Branch 2 — a card we have never seen
+
+**Assume nothing about the filesystem. It may be absent, damaged, non-FAT32, or a
+foreign format, and none of those mean the card is faulty.**
+
+The rule, in Stephen's words: *"our test sequence from here on out, for cards we
+have never seen, must not depend upon a usable filesystem."* And the corollary:
+**mount()-dependent tests cannot run until the card is formatted — but everything
+else can, and it runs first.**
+
+Three tiers, in this order:
+
+| Tier | Needs | What it yields |
+|---|---|---|
+| **1. Identity** | `initCardOnly()` — **no filesystem** | CID/CSD/SCR/SD-Status, silicon key, PSN. This is what makes the card *known*, and it must never be blocked by filesystem state |
+| **2. Raw measurement** | `initCardOnly()` — **no filesystem** | Single- and multi-sector read/write throughput, random access. The whole raw arm of the catalog |
+| **3. File-level measurement** | a mounted FAT32 volume | Handle-API throughput, FAT overhead, mount/unmount timing |
+
+**Tier 3 is the only tier that needs a volume.** If the card has none, tiers 1 and 2
+still produce a complete, publishable row — the transcript says which tier was
+reached, and a missing tier 3 is a recorded state, not a failed run.
+
+### Formatting — permission is per card, and it is never implied
+
+**A card is formatted only when write permission has been given for *that* card.**
+
+- Permission is **per physical unit**, never per class, per session, or per "the
+  cards on the bench today". Authorizing one card authorizes one card.
+- Permission to *measure* is not permission to *format*. Seating a card and
+  identifying it costs nothing; formatting it destroys whatever was on it, which on
+  a customer card or a returned unit may be the only copy of the evidence.
+- **Without permission the card is measured to tier 2 and stopped there**, and the
+  hand-back records that tier 3 is unreachable pending a decision. That is a
+  complete outcome.
+- The regression card is a standing exception: authorizing a regression run
+  authorizes destroying and reformatting it.
+
+*Why this is written down rather than assumed:* a never-seen card that will not
+mount is indistinguishable, to a tool that requires `mount()`, from a card that is
+dead. Formatting is the reflex that makes it measurable, and the reflex is
+irreversible.
+
 ## Run variance is measured BEFORE instance variance
 
 One physical card has been measured moving up to **3x between rounds**, with 6x
