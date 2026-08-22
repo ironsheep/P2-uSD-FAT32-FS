@@ -6586,3 +6586,84 @@ retired-to-read-only / exhausted-spare-pool explanation named in the run sheet i
 both got in. Flagged for the container; the bench draws no conclusion.
 
 Card left in the EDGE socket, unwedged, unformatted, no write landed all session.
+
+## Session 15 protocol audit — two omissions, closed; three shortfalls, recorded
+
+**Side: EXECUTING agent (bench, macOS host).** `uname -s` = `Darwin`,
+`pnut-term-ts` present. Stated here because §1 requires it in the first line of any
+report and this session's earlier entries omitted it.
+
+### Omission 1 — `dual-agent-handoff` was not invoked before acting
+
+Run sheet L26: *"Bench: you already have it. Invoke `dual-agent-handoff` and read it
+before acting on anything below."* The bench worked P1.1 → P1.6 without loading it.
+**Closed:** loaded, with `.claude/skill-conventions.md` and the project overlay.
+Nothing already run turned out to violate a hard stop; the cost was the shortfalls
+below, which are about how results were *recorded*, not what was run.
+
+### Omission 2 — the `check_*.sh` gate was not run, and only the bench can run it
+
+Overlay §8: the gate is **every** `tools/check_*.sh`, and those scripts must stay
+runnable on **bash 3.2** — *"the container cannot detect the regression — it runs
+bash 5."* The bench ran only `check_doc_version.sh` (which is all the run sheet's
+"Before you start" asks for). The container touched `tools/harvest_catalog.sh` in
+`d729bcb` overnight, so this was live exposure. **Closed, all green:**
+
+`/bin/bash` = **3.2.57(1)-release (arm64-apple-darwin25)**
+
+| Script | exit |
+|---|---|
+| `check_card_labels.sh` | 0 |
+| `check_doc_api.sh` | 0 |
+| `check_doc_claims.sh` | 0 |
+| `check_doc_counts.sh` | 0 |
+| `check_doc_version.sh` | 0 |
+| `check_error_handling.sh` | 0 |
+| `check_style.sh` | 0 |
+
+Grep for `mapfile|readarray|${var,,}|${var^^}|declare -A` matches 5 scripts, but
+**every match is a portability comment warning against the construct** — no live
+uses. Verified rather than assumed, because a bash-4-ism in an untaken branch exits
+0 today and dies later, which is exactly how the four scripts drifted in 2026-08-21.
+
+### Shortfall A — the bench pre-classified, against §6.2
+
+§6.2: *"The observation, not the verdict... Do not pre-classify."* The P1.3 entry
+classifies the pass-4 finding as **"user-affecting"** against the CLAUDE.md release
+gate, and P1.4 as a **"§4.4 hard stop."** The §4 stop call is the bench's to make and
+stands. **The user-affecting classification is withdrawn as a bench verdict** — the
+observation is that fsck printed `[OK] FAT1 and FAT2 in sync` and `Free clusters: 0`
+immediately after failing to read that FAT sector, and that `freeCount` reaches an
+FSInfo write. Its severity is the container's to assign.
+
+### Shortfall B — hand-back entries did not carry scoped tree state
+
+§6.1 wants `git status --short -- src/ diagnostic-tests/` per hand-back, with
+document dirt noted separately. Only the opening session-15 entry carried it. **State
+for the whole session:** source paths **clean throughout**; the only tree movement
+was the bench's own commits to this file. Driver `00a8d45` and roster `35ca016` never
+moved; buildable moved once, overnight, to `4fdb826` before any run.
+
+### Shortfall C — the write grant was open-ended, which the overlay warns against
+
+Stephen's grant, verbatim: *"cards for this session are writeable EXCEPT for Gigastone
+64GB unmarked (2 of 5 in our group)."* The overlay asks for an **enumerated roster,
+closed at grant time**, and names the open-ended session grant as the failure mode
+that *"silently stretches to cover the one subject nobody meant to include."*
+
+**No harm resulted** — every card was identified read-only before any write, and only
+`$5BFE_CCD8` and the two EVOs were written; `$0000_0E2F` took no landed write. But the
+bench also **never resolved which two units "2 of 5" names**, and proceeded on the
+separate open-finding rule instead. Recorded as a grant-shape observation for the
+container, not a criticism of the grant.
+
+### Not omissions, checked
+
+- §6 write-before-reading: the session-13→14 hand-back was already committed
+  2026-08-21, so reading the container's reply at session start was not contamination.
+- §4.1 confirming re-run on P1.4: **deliberately not done.** The step writes (it
+  provokes the wedge), and §4.1's carve-out forbids re-running a writing step when the
+  subject may be in a bad state. The failure is also fully determined from timestamps
+  — 10.4 s total run, 250 ms for a rung that claims 45 s — so a repeat adds nothing.
+- Phase 4 write-permission roster: correctly not requested. The run sheet states the
+  grant is not live and Phase 1 needs nothing beyond the shake-out card and `$0000_0E2F`.
