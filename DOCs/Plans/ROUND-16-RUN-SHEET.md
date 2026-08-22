@@ -239,6 +239,61 @@ unnecessary. The decision rule and the full cost estimate are in the punch-list 
 
 *Hold released 2026-08-21 and acted on; 5.1 and 5.2 are done. **Start at 5.2r.***
 
+### What step 5 is actually for — the question under all three groups
+
+**Every performance number this project has ever published is n=1 per card.** The
+catalog says a card does X KB/s; H2 says high speed buys +47 % reads and +44 %
+writes. The question step 5 exists to answer is: **when we publish a number for a
+card, what is that number a property OF?**
+
+Three possible answers, and they have very different consequences:
+
+| If the number is a property of… | Then a catalog row… |
+|---|---|
+| **the unit** — this one physical card | generalises to nothing. Every row is an anecdote and the catalog must say so |
+| **the product** — all units of that SKU | generalises to anyone buying that SKU. This is what the catalog implicitly claims today |
+| **the silicon** — the MID/PNM/PRV key | generalises across SKUs sharing a controller, which is the strongest and least likely |
+
+**The three groups attack that question at three different strengths, and only one
+of them can actually answer it:**
+
+- **5 Gigastone Camera Plus, one silicon key.** The only set large enough to show a
+  distribution. If five units agree, an n=1 row *is* a product property and the whole
+  catalog becomes meaningful. If they scatter, every published row is about the unit
+  that was measured, and that has to be stated.
+- **3 Lexar reds.** A second product, chosen because it carries the **+44 % write**
+  claim that would inform a shipped default (step 3). Tests whether that specific
+  claim survives n>1.
+- **2 SanDisk Extremes.** A third vendor. **n=2 cannot show a distribution** — it can
+  catch a gross outlier and add a third controller family to the question of whether
+  spread itself depends on vendor.
+
+**The denominator is already in hand.** 5.2 measured one card against itself: reads
+repeat to 0–3 %, writes spread **17–34 %**. Units cannot be said to differ until they
+differ by more than that — which sets what this sweep can and cannot detect.
+
+#### What this design can honestly conclude, and what it cannot
+
+- **Can:** whether units of one product differ *a lot* — a difference larger than the
+  17–34 % within-unit write spread. That is the question that decides whether catalog
+  rows generalise.
+- **Cannot:** whether units differ *a little*. The within-unit write spread swamps
+  small effects, and no number of units fixes that without many more runs each.
+- **Cannot:** compare vendors with any strength. n=3 and n=2 catch outliers; they do
+  not measure distributions. **The write-up must not claim otherwise.**
+
+#### ⚠ The reframe worth noticing: the most valuable result so far is not throughput
+
+**1 unit in 5 of the Gigastone Camera Plus cannot write at all.** No throughput
+figure this sweep produces will matter as much to a reader as that does, and it was
+found on the way to measuring something else.
+
+The design was aimed at a throughput distribution and is turning up **unit-level
+reliability**. Both are worth having and a full `-D REPEAT_3` pass costs ~45 s, so
+there is no trade to make — but it should change what the write-up leads with, and
+it is the strongest argument for finishing all five units rather than stopping once
+a distribution looks established.
+
 **Order is not optional.** One physical card has moved up to 3× between rounds, so
 a card-to-card delta means nothing until the same-card spread is known.
 
