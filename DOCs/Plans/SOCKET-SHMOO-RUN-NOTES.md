@@ -5243,3 +5243,48 @@ free to remove. `$5BFE_CCD8` out. `$0000_0E2F` out, undamaged, reproducer intact
 `$0001_9B39` needs one human look at its printed label. And the two driver items on
 the punch list — busy-recovery and `cardWarnings()` mixing capabilities into
 warnings — remain release-gate decisions for Stephen, not bench work.
+
+### CORRECTION to the session 12 hand-back — bench observation, stated independently
+
+**Stephen's point, 2026-08-21: the bench read the container's two new commits before
+writing the hand-back above, and that polluted it.** Sections 6, 6a and 7 are the
+bench evaluating the container's fix rather than recording what the bench observed.
+The measurement sections (2, 3, 4, 8) are unaffected — those are bench data. This
+correction states the one observation that got softened.
+
+**The observation, as it should have been written:**
+
+> **Unit 3's raw throughput rows were taken after a full format. Unit 1's were not.**
+>
+> `$0000_0F14` was benchmarked on a volume that had been sitting formatted. `$0000_0E83`
+> was benchmarked minutes after `SD_format_card` rewrote its FAT structures. Those are
+> the only two measurable units captured so far, and they differ in a variable nobody
+> chose.
+>
+> **This is a confound inside the instance-variance experiment, not a general remark
+> about old versus new catalog rows** — which is how the hand-back above phrased it,
+> after reading the container's procedural framing. The sweep's whole purpose is to
+> attribute differences between units. A difference in card state between units is
+> precisely what it cannot tolerate.
+>
+> **And unit 3 is one-shot.** It cannot be re-measured at rest. Whatever this is worth,
+> it is now permanent for that unit.
+
+**Bench does not know the size of the effect and has not measured it.** SD cards do
+wear-levelling and background garbage collection, so a card that has just absorbed a
+full FAT rewrite is not self-evidently in the same internal state as one at rest — but
+"not self-evidently the same" is not evidence of a difference, and the bench is not
+claiming one.
+
+**What would settle it, and it is cheap:** on unit 4, raw arm → format → raw arm, same
+card, same session. If the two agree, the confound is void and unit 3's rows stand
+unqualified. If they differ, we learn the size of it *and* unit 1 vs unit 3 needs a
+caveat in the published table.
+
+**Recorded now rather than at write-up**, because unit 4 is the last card that can
+answer it while units 3 and 4 are still comparable.
+
+*Process note for both agents:* the executing agent's hand-back should be written
+**before** reading the authoring agent's response to the previous one. The observation
+record is the bench's one irreplaceable contribution, and it is only independent if it
+is written independently. Worth an overlay rule.
