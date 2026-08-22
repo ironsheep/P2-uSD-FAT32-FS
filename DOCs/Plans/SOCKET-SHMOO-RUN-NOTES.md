@@ -5401,3 +5401,75 @@ superseded for the catalog by the post-format run.
 card at 5.2. Applying it to this card is legitimate — it is the measured spread of
 this unit — but it is not independent evidence, and the units 4 and 5 A/Bs are what
 make the finding stand on more than one card.
+
+## §5.3ab Step 2 — unit 4 `$0000_0C0E`: the A/B, and the Finding 7 fix proven
+
+Roster slot 3 bound by identify before any write. Gigastone OEM ASTC SDXC 58 GB,
+`$12_ASTC_2.0`, warnings `$00`. **Arrived exFAT**, as Stephen predicted for all new
+stock.
+
+### The Finding 7 raw fallback — first hardware exercise, and it does what it says
+
+Arm A on the as-arrived exFAT card:
+
+```
+NO FAT32 VOLUME -- falling back to raw tier (arrival protocol tier 2)
+This is a recorded state, not a failed run. File-level arms are skipped.
+Volume: NONE -- raw tier only
+SKIPPED -- no FAT32 volume. This tier needs one; the raw tiers above do not.   (x3)
+```
+
+**24 rows captured, `op=raw_read` and `op=raw_write` only, file arms cleanly absent,
+green banner.** Before `0bf1d47` this card produced *nothing* — the tool stopped at
+the failed mount. The arrival protocol's tier-2 promise is now kept by the tooling,
+and the transcript is self-labelling about which tier it reached.
+
+Note the banner is correctly **green**: a card with no FAT32 volume is a recorded
+state, not an error, and the harness does not confuse the two.
+
+### The card-state A/B — arm A (as arrived) vs arm B (post-format), runs 2–3
+
+| op / bytes | arm A | arm B | delta |
+|---|---|---|---|
+| raw_read 512 | 750, 752 | 758, 760 | **+1.1 %** |
+| raw_read 4096 | 1705, 1708 | 1699, 1701 | **−0.4 %** |
+| raw_read 16384 | 1970, 1970 | 1971, 1968 | **−0.1 %** |
+| raw_read 32768 | 2020, 2020 | 2021, 2021 | **+0.0 %** |
+| raw_write 32768 | 2081, 2078 | 2078, 2080 | **+0.0 %** |
+| raw_write 4096 | 1284, 1406 | 1429, 1440 | +6.6 % |
+| raw_write 512 | 335, 330 | 394, 402 | +19.9 % |
+
+`SD_performance_benchmark_260821-223330.log` (A) and `_223438.log` (B); format
+`SD_format_card` 64 sec/cluster, 1 907 821 clusters, 11 s.
+
+### What the bench reads from this
+
+**The confound is void.** Every large-block figure is identical across the format —
+`raw_read 32768` goes 2020, 2020 → 2021, 2021 and `raw_write 32768` goes 2081, 2078
+→ 2078, 2080. **Both are 0.0 %.** All four read sizes are within ±1.1 %.
+
+**This arm A is the strongest at-rest measurement this campaign can produce.** The
+card was pristine on arrival — never written by us — so its raw_read rows are the
+cleanest possible baseline, and they match post-format to a tenth of a percent at
+the large blocks.
+
+**Only the small writes move**, +19.9 % at 512 B and +6.6 % at 4 KB, and those are
+the arms 5.2 already measured as noisy at 17–34 % within one session. A 19.9 %
+delta on the noisiest measurement, alongside 0.0 % on the quiet ones, is noise and
+not a card-state effect. If the format changed the card's internal state we would
+see it in the 32 KB figures, which are the ones with the resolution to show it.
+
+**Two independent units now agree**, and they answer the circularity the bench
+flagged on unit 1:
+
+| | reads | large writes | verdict |
+|---|---|---|---|
+| `$0000_0F14` (retained, formatted after measurement) | ≤ 2.5 % | −9.7 % @32 K | inside write noise |
+| `$0000_0C0E` (pristine on arrival) | **≤ 1.1 %** | **0.0 % @32 K** | **no effect** |
+
+**Unit 1's rows and unit 3's rows are comparable.** No caveat is owed in the
+published table on card-state grounds.
+
+**What it still does not establish:** a bound, not a proof. Any card-state effect
+on large-block throughput is below ~0.5 % on this unit, and below the write noise
+floor on small blocks. Unit 5 carries the same A/B and makes it n=3.
