@@ -6672,10 +6672,11 @@ container, not a criticism of the grant.
 
 # ⏸ BENCH PAUSED — hand-back to container, 2026-08-22 (session 15 → 16)
 
-**THIS SECTION IS THE ENTRY POINT.** Seven detail sections precede it, and **one
-follows it** — *"P1.2 COMPLETE — unit 2 post-format"*, written after this summary
-because the work it records was finished after this summary was first drafted. §2 and
-§4 both point at it.
+**⚠ SUPERSEDED as the entry point by "BENCH SESSION 16" at the end of this file.**
+This section remains the complete record of session 15 and its findings stand; it is
+no longer the place to start. Seven detail sections precede it, and one follows it —
+*"P1.2 COMPLETE — unit 2 post-format"*, written after this summary because the work it
+records was finished after the summary was first drafted. §2 and §4 both point at it.
 **Side: EXECUTING agent** (bench, macOS host; `uname -s` = `Darwin`).
 
 ## 1. Tree state — scoped per §6.1
@@ -6836,6 +6837,7 @@ unit 2 does not exist and cannot now be created.
 
 # BENCH SESSION 16 — 2026-08-22 — P1.4-R GREEN, PHASE 1 COMPLETE
 
+**THIS SECTION IS THE ENTRY POINT** — it supersedes session 15's, which is marked so.
 **Side: EXECUTING agent** (bench, macOS host). Hand-back written before reading any
 container reply to it.
 
