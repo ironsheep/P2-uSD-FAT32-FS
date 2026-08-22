@@ -362,38 +362,55 @@ repeated to 0.3%. So:
    first burst and then folding once exhausted; cache size scales with capacity, which
    is an open question (see the punch list) rather than a settled fact.
 
-## Label identity is not identity — clones make the CID the only key
+## Look-alike units, and what actually distinguishes them
 
-Our set contains **cheap clones that are nearly indistinguishable from genuine cards by
-sight** (Stephen, 2026-08-22). Counterfeits are catalog citizens here — the Lerdisk 1 GB
-and Cloudisk 2 GB both hold full records — so this is about identification, not exclusion.
+Our set contains **cheap clones**, and Stephen's read as of 2026-08-22 is that **most of
+them differ by label in ways we can use — perhaps only two are genuinely identical to
+each other.** *(An earlier version of this section claimed labels were unreliable across
+the board. That was an overreach and is corrected: the printed label is real information
+for most of the set. The exact set of look-alike pairs will be settled as the sweep
+runs.)*
 
-**Three consequences, and they are operational rather than philosophical:**
+Counterfeits are catalog citizens here — the Lerdisk 1 GB and Cloudisk 2 GB both hold
+full records — so this is about telling units apart, not about excluding them.
 
-1. *** You do not know which card is in your hand until you have read its CID. ***
-   "Pick the Lexar red out of the drawer" is not an identification. Every seating reads
-   the PSN **first**, read-only, and checks it against whatever roster is in force — with
-   no exception for a card that obviously looks like what it claims to be. This is why
-   the catalog is keyed on `Unique ID` (`MID_PNM_PRV_PSN_MDT`, read from the CID) and
-   never on the printed label. Brand does not predict controller: Gigastone-branded cards
-   here carry three different MIDs.
-2. **The violet mark is load-bearing.** With labels unreliable it is the *only* physical
-   way to distinguish a catalogued unit from one that owes a record. That is the real
-   reason the green highlighter rubbing off on 2026-08-20 mattered — it did not merely
-   look untidy, it silently returned a catalogued card to the "record owed" pile with
-   nothing to flag it.
-3. **PSN may not be unique.** Cheap clones can duplicate a CID. So a census reconciles
-   **physical count against distinct PSNs captured** — if five cards yield four PSNs, two
-   collided. *** A collision is a finding, not a tidy-up: *** PSN has stopped being a
-   unique key for that pair, and both need a second discriminator (capacity, MDT,
-   measured behaviour) before either can be catalogued.
+**So there are three tiers of discrimination, cheapest first:**
 
-**Closing the set.** A full-catalog sweep reads every roster card's PSN, so its byproduct
-is a census of the drawer. Any physical card whose PSN matched no roster entry is
-uncatalogued by definition: identify it read-only, mark it uniquely in violet, write its
-record. **It gets no format permission from the sweep's grant** — that roster closed when
-it was given, and a card surfacing afterwards does not inherit permission by being
-present. Measure it to the raw tier and stop.
+| Tier | Distinguishes | Use it when |
+|---|---|---|
+| **Printed label** | Most of the set | Different products. Real information — do not discard it |
+| **Violet permanent mark** | The members of a look-alike pair | Two units are identical to the eye. **Marked = catalogued; unmarked = record owed.** This is the existing convention, already worked for the 32 GB Gigastone pair — it extends to clone pairs unchanged |
+| **CID / PSN** | Everything, always | **The roster check, every seating, no exceptions** |
+
+**Why the PSN check is still mandatory even when the label is clear.** Not because labels
+are worthless — because **the roster is keyed on PSN, so permission is a PSN question.**
+"Read the serial, is it on the list?" is auditable and mechanical; "it looks like the
+Lexar red" is a judgement made at the bench with a card already in the socket. Identity
+precedes permission, and identity here means the CID.
+
+**The mark is doing more work than it looks like.** For a look-alike pair it is the only
+physical carrier of *which one is catalogued* — the labels agree and nothing else on the
+outside differs. That is the real reason the green highlighter rubbing off on 2026-08-20
+mattered: not untidiness, but a catalogued card silently returning to the "record owed"
+pile with nothing to flag it.
+
+### Closing the set, and one thing to watch
+
+A full-catalog sweep reads every roster card's PSN, so its byproduct is a census of the
+drawer. **Any physical card whose PSN matched no roster entry is uncatalogued by
+definition:** identify it read-only, mark it uniquely in violet, write its record. **It
+gets no format permission from the sweep's grant** — that roster closed when it was
+given, and a card surfacing afterwards does not inherit permission by being present.
+Measure it to the raw tier and stop.
+
+> **Watch for, not yet observed: a duplicate PSN.** Cheap controllers can use naive serial
+> counters — several units here carry low sequential values (`$0000_01C7`, `$0000_01C9`,
+> `$0000_01F4`, `$0000_03FB`) — so two units reporting the same PSN is plausible even
+> though we have never seen it. It costs nothing to catch: **reconcile the physical count
+> handled against the number of distinct PSNs captured.** If they disagree, PSN has
+> stopped being a unique key for that pair and both need a second discriminator
+> (capacity, MDT, measured behaviour) before either is catalogued. That is a finding, not
+> a tidy-up.
 
 ## Prerequisites
 

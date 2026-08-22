@@ -557,51 +557,40 @@ grant over a named unit, not an open one.
 | **Samsung EVO Select 32 GB** | Newly in catalog per Stephen. No record. **P4-PRE subject** |
 | **SanDisk Extreme 64 GB, 2nd unit `$7DF5_023B`** | PSN known, but **disposition still unresolved** — nothing in the tree says retained or departing. If retained it owes a record and holds this slot; if departing it is a one-shot and leaves the roster |
 
-### 🧬 CLONES ARE IN THE SET — and they make PSN-at-the-socket mandatory, not merely tidy
+### 🧬 LOOK-ALIKE UNITS — most of the set IS distinguishable by label
 
-**Stephen, 2026-08-22:** *"I have a number of cheap China-made clones nearly
-indistinguishable in my set of cards... if we get through the list and some of these
-didn't get called up, I propose we run them, mark them uniquely and add to catalog."*
+**Stephen, 2026-08-22:** *"maybe two are identical, rest have label differences we can
+use... so yes, violet mark on one identical makes them unique. We'll clarify as we run."*
 
-**Agreed, and adopted.** Counterfeits are already catalog citizens here — the Lerdisk 1 GB
-and Cloudisk 2 GB both have full records — so this is closing the set, not policing it.
+**So this is the existing marking problem, extended — not a new identity crisis.**
+*(My first draft of this section said labels were unreliable across the board. Corrected:
+the printed label is real information for most of the set and should be used.)*
 
-**The consequence that upgrades an existing rule.** If clones are indistinguishable by
-label, then *** you cannot know which card is in your hand until you have read its CID.
-"Pick the Lexar red out of the drawer" is not an identification. *** That turns
-*identity precedes permission* from a good principle into the only thing standing between
-the roster and the wrong card: **every seating reads the PSN first and checks it against
-the roster, every time, with no exceptions for a card that "obviously" is what it looks
-like.** The catalog's `Unique ID` (`MID_PNM_PRV_PSN_MDT`) is silicon identity read from
-the CID — which is exactly why it, and not the printed label, is what the roster is keyed
-on.
+| Tier | Distinguishes | When |
+|---|---|---|
+| **Printed label** | Most of the set | Different products — use it |
+| **Violet mark** | Members of a look-alike pair | **Marked = catalogued, unmarked = record owed.** Already worked for the 32 GB Gigastone pair; extends to clone pairs unchanged |
+| **CID / PSN** | Everything | **The roster check, every seating** |
 
-**And it makes the violet mark load-bearing.** With labels unreliable, the mark is the
-*only* physical way to tell a catalogued unit from one that owes a record. That is worth
-knowing in hindsight about the green highlighter that rubbed off on 2026-08-20 — it was
-not a cosmetic failure, it silently returned a catalogued card to the "record owed" pile
-with no way to notice.
+**The PSN check stays mandatory even when the label is obvious** — not because labels are
+worthless, but because **the roster is keyed on PSN, so permission is a PSN question.**
+*"Read the serial, is it on the list"* is mechanical and auditable; *"that's the Lexar
+red"* is a judgement made with a card already in the socket.
 
-**The sweep produces the census for free.** Phase 4 seats every roster card and reads
-every PSN, so its byproduct is a complete list of what is actually in the drawer.
+**Which pairs are genuinely identical is OPEN and gets settled as the sweep runs.** Record
+it in the run notes when you meet one, and mark one of the pair.
 
-**Procedure for the leftovers, after the roster is exhausted:**
+> **Watch for, never yet observed: a duplicate PSN.** Several units here carry low
+> sequential serials (`$0000_01C7`, `$0000_01C9`, `$0000_01F4`, `$0000_03FB`), which is
+> what naive controller counters look like — so a collision is plausible. Free to catch:
+> **reconcile physical cards handled against distinct PSNs captured.** A mismatch means
+> PSN has stopped being a unique key for that pair; both then need a second discriminator
+> before either is catalogued. Finding, not tidy-up.
 
-1. **Reconcile by COUNT, not just by set.** Count the physical cards handled against the
-   distinct PSNs captured. *** If 5 cards yield 4 distinct PSNs, two of them collided —
-   and cheap clones duplicating a CID is exactly the kind of thing that happens. *** A
-   collision is a **finding**, not a tidy-up: it means PSN alone stops being a unique key
-   and the pair needs a second discriminator (capacity, MDT, measured behaviour) before
-   either can be catalogued.
-2. **Any physical card whose PSN matched no roster entry is uncatalogued by definition.**
-   Identity read-only first — tier 1 needs no filesystem, and a card that will not mount
-   is not a dead card.
-3. **Mark it uniquely in violet permanent marker**, then write its record. It joins the
-   catalog like any other unit.
-4. **It gets no format permission from this grant.** The roster was closed when it was
-   given, and a card that surfaces afterwards does not inherit permission by being
-   present — that is the precise failure mode the closed-roster rule exists to stop.
-   Measure it to the raw tier, stop, and hand back that the file tier is pending.
+**Closing the set (Stephen's proposal, adopted).** The sweep's byproduct is a census of
+the drawer. Any physical card whose PSN matched no roster entry is uncatalogued by
+definition → identify read-only, mark uniquely in violet, write its record. **No format
+permission from this grant** — the roster closed when it was given.
 
 ### Not in the set at all — deploy-bound, already captured and leaving
 
