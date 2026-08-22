@@ -5336,3 +5336,68 @@ catalogued members of their matched sets (one Lexar red, one SanDisk Extreme, pl
 canonical-state rows, which is the intent of §5.3ab — but it means **the catalog's
 performance table will be rewritten for these products**, not merely extended. Flagged
 so the container expects the harvest to supersede rather than append.
+
+## §5.3ab Step 1 — `$0000_0F14` re-measured post-format, and it carries the card-state A/B
+
+Roster slot 5 confirmed by identify before any write: Gigastone OEM ASTC SDXC 58 GB,
+`$12_ASTC_2.0`, warnings `$00`, arrived `[P2FMTER]` FAT32.
+
+| Run | Result |
+|---|---|
+| format → FAT32 | `FORMAT SUCCESSFUL`, 64 sec/cluster, 1 907 821 clusters, `P2-BENCH`, 11 s |
+| benchmark `-D REPEAT_3` | `RUN COMPLETED`, 45 rows, 0 NULs, 0 error markers, 44 s |
+
+Transcripts: at rest `SD_performance_benchmark_260821-171433.log`, post-format
+`SD_performance_benchmark_260821-222909.log`.
+
+**This unit is the card-state A/B on a card that can be re-measured freely** — the
+property units 3, 4 and 5 do not have. Same card, same day, same driver, same
+socket, same instrument; only the format intervened.
+
+### At rest vs post-format, runs 2–3 only
+
+| op / bytes | at rest | post-format | delta |
+|---|---|---|---|
+| raw_read 512 | 757, 759 | 757, 743 | **−1.1 %** |
+| raw_read 4096 | 1713, 1703 | 1699, 1700 | **−0.5 %** |
+| raw_read 32768 | 1996, 1940 | 2018, 2019 | **+2.5 %** |
+| file_read 32768 | 969, 959 | 948, 948 | **−1.7 %** |
+| raw_write 512 | 327, 396 | 408, 340 | +3.6 % |
+| raw_write 4096 | 1419, 1430 | 1301, 1292 | −9.0 % |
+| raw_write 32768 | 2080, 2078 | 2078, **1676** | −9.7 % |
+| file_write 32768 | 363, 361 | 279, 294 | **−21.0 %** |
+
+### What the bench reads from this
+
+**Reads show no card-state effect.** All four read figures sit within **±2.5 %**,
+and three of the four are inside ±1.7 %. Reads are the low-noise arm on this card —
+5.2 measured their run-to-run spread at 0–3 % — so a card-state effect large enough
+to matter would have shown here, and it did not.
+
+**Writes cannot answer the question, and that is a property of writes, not of the
+format.** The deltas run to −21 %, but 5.2 measured this card class's own
+write spread at **17–34 % within a single session**, and the acceptance rule adopted
+from it says a write delta below ~35 % cannot be attributed. −21 % is inside that
+band. The post-format `raw_write 32768` pair is the tell: **2078 then 1676 — a 24 %
+spread between two consecutive runs of the same measurement on the same card**,
+which is larger than the at-rest-to-post-format delta it is supposed to be
+explaining.
+
+**So: no card-state effect is detectable above write noise, and the read arm — the
+one instrument sensitive enough to see one — shows nothing.**
+
+**What this does NOT establish.** A null result here is a bound, not a proof of
+equivalence: it says any card-state effect on reads is smaller than ~2.5 %, and that
+on writes it is unmeasurable with n=3. It does not say the effect is zero. The
+container's reasoning for making uniformity unconditional rather than contingent on
+this A/B stands, and this result is why that was the right call — the experiment
+could never have licensed skipping it.
+
+**Consequence for the sweep:** all measurable units are now in canonical state by
+construction. Unit 1's at-rest rows are retained above as the other arm; they are
+superseded for the catalog by the post-format run.
+
+**Circularity noted honestly:** the ~35 % acceptance rule was derived from this same
+card at 5.2. Applying it to this card is legitimate — it is the measured spread of
+this unit — but it is not independent evidence, and the units 4 and 5 A/Bs are what
+make the finding stand on more than one card.
