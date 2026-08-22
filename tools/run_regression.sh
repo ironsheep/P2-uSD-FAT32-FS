@@ -715,14 +715,50 @@ fi
 # had no reason to serialize. The VERDICT is now scoped to the paths that actually
 # produce binaries; the full-tree stamp is still printed, because it is honest
 # provenance. Do not widen the verdict back to the whole tree.
-GIT_STAMP=$(git -C "$PROJECT_ROOT" describe --tags --always --dirty 2>/dev/null || echo "unknown")
-GIT_SHA=$(git -C "$PROJECT_ROOT" rev-parse --short HEAD 2>/dev/null || echo "unknown")
-GIT_BRANCH=$(git -C "$PROJECT_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown")
-GIT_SRC_SHA=$(git -C "$PROJECT_ROOT" log --format=%h -1 -- src/ diagnostic-tests/ 2>/dev/null || echo "unknown")
-GIT_SRC_DIRTY=$(git -C "$PROJECT_ROOT" status --porcelain -- src/ diagnostic-tests/ 2>/dev/null)
+# Is git usable here AT ALL? Ask once, and treat "cannot tell" as its own outcome.
+#
+# Two defects lived in this block until 2026-08-22, both found in the dev container:
+#
+#   1. `GIT_SRC_DIRTY=$(... 2>/dev/null)` carried NO `||` guard while `set -e` is in
+#      force, so any git failure killed the entire run right here, exit 128, with the
+#      banner half-printed and no explanation. On the bench git always works, so this
+#      never fired there; in the container git reports "dubious ownership" unless
+#      safe.directory is set, so it fired EVERY time and `--compile-only` -- the
+#      project's declared container-side BUILD_COMMAND -- could not complete at all.
+#
+#   2. An empty `GIT_SRC_DIRTY` was read as "source is clean". That is only true if git
+#      actually ran. If git failed, empty means "no idea", and the banner went on to
+#      print "this result IS reproducible" on no evidence -- the same false-green shape
+#      as run_test.sh's CR-2, in the instrument whose entire job is provenance.
+#
+# So: probe git once, and if it cannot answer, say UNKNOWN rather than guessing in
+# either direction. A provenance stamp that cannot be trusted must not read as clean.
+if git -C "$PROJECT_ROOT" rev-parse --git-dir >/dev/null 2>&1; then
+    GIT_USABLE=true
+else
+    GIT_USABLE=false
+fi
+
+if [[ "$GIT_USABLE" == true ]]; then
+    GIT_STAMP=$(git -C "$PROJECT_ROOT" describe --tags --always --dirty 2>/dev/null || echo "unknown")
+    GIT_SHA=$(git -C "$PROJECT_ROOT" rev-parse --short HEAD 2>/dev/null || echo "unknown")
+    GIT_BRANCH=$(git -C "$PROJECT_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown")
+    GIT_SRC_SHA=$(git -C "$PROJECT_ROOT" log --format=%h -1 -- src/ diagnostic-tests/ 2>/dev/null || echo "unknown")
+    GIT_SRC_DIRTY=$(git -C "$PROJECT_ROOT" status --porcelain -- src/ diagnostic-tests/ 2>/dev/null || echo "?")
+else
+    GIT_STAMP="unknown"; GIT_SHA="unknown"; GIT_BRANCH="unknown"
+    GIT_SRC_SHA="unknown"; GIT_SRC_DIRTY=""
+fi
 echo "  Tree:        ${GIT_STAMP}  (${GIT_BRANCH} @ ${GIT_SHA})"
 echo "  Source:      ${GIT_SRC_SHA}  (src/ + diagnostic-tests/ -- what produced these binaries)"
-if [[ -n "$GIT_SRC_DIRTY" ]]; then
+if [[ "$GIT_USABLE" != true ]]; then
+    echo "               ^^ PROVENANCE UNAVAILABLE -- git could not read this repository,"
+    echo "                  so this run canNOT be tied to a commit. Not a false clean:"
+    echo "                  we do not know whether source was modified. In the dev"
+    echo "                  container this usually means safe.directory is unset --"
+    echo "                  export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory \\"
+    echo "                         GIT_CONFIG_VALUE_0=$PROJECT_ROOT"
+elif [[ -n "$GIT_SRC_DIRTY" ]]; then
     echo "               ^^ UNCOMMITTED SOURCE -- this result is not reproducible from"
     echo "                  any commit. Commit src/ and diagnostic-tests/ before a"
     echo "                  certifying run. Files:"
