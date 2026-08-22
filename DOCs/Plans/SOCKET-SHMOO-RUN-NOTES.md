@@ -6418,3 +6418,105 @@ Samsung entries are `samsung-gd4qt-128gb` (EVO Select 128 GB — the two units r
 **Handed to the container:** whether to run this at all, which units and in what order,
 where it sits relative to P1.3–P1.6 and Phase 4, and whether it is Phase 1 discovery or
 a separate line. The bench has not run any of it and holds no cards for it.
+
+## P1.3 — fsck's verified-write FAILURE path — ✅ **PASS**, and it surfaced a defect
+
+**Card `$0000_0E2F`, EDGE socket, identity confirmed read-only before the run.**
+Stephen's grant, verbatim: *"you do NOT have format permission for this card, yes we are
+attempting writes that should fail...that's ok."* No format was performed.
+
+### The three criteria, all met
+
+| Criterion | Evidence |
+|---|---|
+| failure line appears | `ERROR: repair write to sector 8198 FAILED (status -6) -- the card was NOT changed` |
+| `Errors:` non-zero, not CLEAN | `Errors: 2046`, `STATUS: ERRORS REMAIN` |
+| failed repair NOT in `Repairs:` | `Repairs: 0` |
+
+**Successful writes: 0.** The card was not changed and its evidence is intact. Status
+`-6` is `E_CARD_BUSY`, matching the recorded wedge signature exactly. Exactly **one**
+repair write was attempted — fsck did not hammer the card after the first failure. The
+2046 errors are 2044 read failures (the wedge cascade downstream of the failed write) +
+1 repair-write failure + 1 unjudgeable chain.
+
+**The 1b fix is now exercised on hardware on its failure path.** The punch-list item is
+discharged, and it needed no injection hooks and no new tool, exactly as planned.
+
+*Side confirmation:* `run_test.sh`'s error gate went correctly **RED** here
+(`RUN COMPLETED WITH ERRORS -- 2046 marker line(s)`), which is live proof of the CR-1 /
+CR-2 analysis from P1.1 — the gate's failure path is intact and only the clean-run and
+missing-file cases are wrong.
+
+### 🐞 DEFECT FOUND — pass 4 renders verdicts from reads that failed
+
+`readOrFail()`'s own docstring sets the contract:
+
+> *"Callers must treat FALSE as 'this sector's contents are unknown' and **skip whatever
+> they were about to conclude from it**."*
+
+`isp_fsck_utility.spin2` pass 4 (~L1209-1258) breaks that contract three times.
+
+**Observed on hardware, verbatim and adjacent in the transcript:**
+
+```
+ERROR: Could not read sector 8224 -- contents unknown
+[OK] FAT1 and FAT2 in sync
+Free clusters: 0
+```
+
+**1. `[OK] FAT1 and FAT2 in sync` after an aborted scan.** The compare loop `quit`s on an
+unreadable FAT sector, then falls into `if syncCount > 0 ... else [OK] in sync`. Since
+nothing was compared, `syncCount` is 0 and the tool prints OK. **An aborted scan and a
+completed clean scan produce the identical verdict.** The author saw half of this — the
+comment on the `quit` reads *"a FAT mismatch reported from stale bytes would be a lie"* —
+and correctly prevented a false *mismatch* while creating a false ***[OK]***.
+
+**2. `Free clusters: 0` is not a measurement.** It is printed from a partial count. Here
+the loop quit on the first FAT sector, so **zero FAT sectors were counted** and the
+figure is an artifact of aborting, indistinguishable from a genuinely full volume.
+
+**3. ⚠ THE SERIOUS ONE — that artifact is then WRITTEN.** Immediately after:
+
+```spin2
+if LONG[@buf + FSINFO_FREE_COUNT_OFFSET] <> freeCount
+    ... "FSInfo free count wrong (says %d, actually %d)"
+    LONG[@buf + FSINFO_FREE_COUNT_OFFSET] := freeCount
+    doRepairWrite(partitionStart + 1, @buf)
+    if doRepairWrite(partitionStart + 7, @buf)
+        v_repairCount++
+```
+
+`freeCount` may be a partial count from an aborted scan, and fsck writes it into **both**
+FSInfo copies while calling it *"actually %d"*. **This is
+`lesson_no_repair_from_failed_read` recurring at a second site** — a repair derived from
+a read the tool had already reported as failed.
+
+**Proven vs inferred, stated separately:**
+
+- **Proven on hardware:** the `[OK]` and the `Free clusters: 0` after a failed read.
+- **Proven by code reading:** the `quit`/`else` structure, and that `freeCount` reaches
+  the FSInfo write with no provenance check.
+- **NOT observed, and therefore inferred:** that the bogus count would actually land.
+  It could not here — this card refuses every write, which is why the run was safe. **On
+  a card with a localized or transient read failure and working writes, fsck would
+  overwrite correct FSInfo metadata with a free-cluster count derived from a FAT it never
+  finished reading.**
+
+**Classification (CLAUDE.md RELEASE GATE): user-affecting.** It writes wrong data to a
+user's card in normal use, and the on-screen verdict misdescribes what the code did. Not
+card-specific — `$0000_0E2F` only made it visible.
+
+**Testable without this card**, with hooks the driver already ships: `setTestFailSector()`
+can force a FAT-sector read failure on an ordinary roster card whose writes work — the
+same method already punch-listed for 1b.
+
+**Minor, same block:** the primary FSInfo write's return is discarded
+(`doRepairWrite(partitionStart + 1, @buf)`) while the backup's is checked. Asymmetric;
+`doRepairWrite()` still reports and counts the error internally, so nothing is silently
+lost, but the two sites should agree.
+
+**Bench does not edit source. Handed to the container as a defect, with the fix shape
+left to it.** The bench's only observation on shape: `readOrFail()` returning FALSE needs
+to reach the verdict, not just the loop — a scan that aborted has no verdict to render.
+
+**Log:** `tools/logs/SD_FAT32_fsck_260822-154406.log`
