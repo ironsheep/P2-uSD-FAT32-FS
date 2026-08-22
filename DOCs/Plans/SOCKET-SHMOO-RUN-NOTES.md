@@ -5784,3 +5784,79 @@ card being variable. It was not: on this card the same instrument, same arms, sa
 session reproduces writes to 0.6 %. **The Gigastone's spread is the card.** Three
 products now sort cleanly — Gigastone 17–34 %, Lexar < 0.1 %, SanDisk Extreme < 0.6 %
 — and the instrument is not the variable.
+
+## 5.5 COMPLETE — SanDisk Extreme #2 `$7DF5_023B`, and STEP 5 IS DONE
+
+Roster slot 10 bound by identify before any write — **the roster is now fully
+consumed.** SanDisk SN64G SDXC 59 GB, `$03_SN64G_8.6`, rev 8.6, 2022/11, warnings
+`$02`, **arrived exFAT** (deploy-bound stock). Format → canonical (14 s), standard
+arm (45 rows, 44 s), high-speed arm (45 rows, 44 s).
+
+**`HIGH-SPEED ARM: card DECLINED (ERROR(): 0)` — same as unit #1.** Both units of the
+product refuse CMD6 high speed. That is now a product property at n=2, not a
+one-unit quirk.
+
+### Two SanDisk Extremes, standard arm, runs 2–3
+
+| op / bytes | #1 `$7E65_0771` | #2 `$7DF5_023B` | delta |
+|---|---|---|---|
+| raw_read 512 | 867, 859 | 867, 859 | **+0.0 %** |
+| raw_read 32768 | 2354, 2353 | 2354, 2353 | **+0.0 %** |
+| raw_read 4096 | 1982, 1977 | 1972, 1982 | −0.1 % |
+| raw_write 4096 | 1579, 1579 | 1573, 1588 | +0.1 % |
+| raw_write 32768 | 2097, 2115 | 2106, 2116 | +0.2 % |
+| file_read 32768 | 932, 932 | 933, 937 | +0.2 % |
+| file_write 32768 | 345, 346 | 346, 347 | +0.6 % |
+| raw_write 512 | 309, 308 | 312, 316 | +1.9 % |
+
+**Instance variance ≈ 0 on this product too** — worst case 1.9 % on the noisiest
+measurement, everything else inside 0.6 %, and the two 32 KB read figures identical
+to the digit.
+
+---
+
+# STEP 5 (16e) COMPLETE — the multi-card sweep
+
+**Eleven physical units handled, every one identified before any write, every
+perishable unit fully captured before it left the socket.**
+
+| Set | Units | Result |
+|---|---|---|
+| Gigastone Camera Plus 64 GB `$12_ASTC_2.0` | **5** (4 measurable) | run spread **17–34 %**; instance spread large; **one unit cannot write** |
+| Lexar red 64 GB `$AD_MSSD0_6.1` | **3** | spread **< 0.1 %**; instance variance ≈ 0; **HS +47.0 % read / +43.4 % write on all three** |
+| SanDisk Extreme 64 GB `$03_SN64G_8.6` | **2** | spread **< 0.6 %**; instance variance ≈ 0; **both DECLINE high speed** |
+| SanDisk MAX ENDURANCE 32 GB `$03_SH32G_8.6` | 1 | re-shake vehicle; catalogued, clean |
+
+### The four findings step 5 was run to produce
+
+1. **Run variance is real, large, and card-family-specific.** 17–34 % on one family,
+   under 0.1 % on another, measured identically. **`-D REPEAT_3` and range reporting
+   are mandatory** — and cannot be dropped selectively, because which family a card
+   belongs to is only known after measuring it.
+2. **The instrument is not the variable.** The SanDisk Extreme's declined high-speed
+   arm accidentally produced a repeat measurement of the same configuration, and it
+   reproduced to 0.6 % including writes. The Gigastone's spread is the card.
+3. **The Lexar +47 / +44 high-speed claim is a product property**, confirmed on three
+   units to the decimal. It was n=1 and about to inform a shipped default; it is now
+   n=3 and stands.
+4. **High speed is not universally available.** Both SanDisk Extremes refuse CMD6
+   outright. A policy that assumes the mode is reachable wherever it would help is
+   wrong on at least one product in this drawer. **Direct input to the deferred step 3
+   decision.**
+
+### And one the sweep was not looking for
+
+**One unit in five of the Camera Plus product cannot write** (`$0000_0E2F`), on
+silicon identical to four units that can. Root-caused to the card at three units and
+two vendors; the driver's *unrecoverable response* to it is separately punch-listed.
+Reporting the set as "five units, four measurable, one write-dead" is what carries
+this; a four-unit table would have hidden it.
+
+### Card state
+
+All eleven units are out of the rig except `$7DF5_023B`. Every deploy-bound unit is
+fully captured — identity, both speed arms, raw and file tiers, harvested — and can
+be deployed whenever Stephen chooses, **with one exception**: `$0000_0E2F` must not
+be deployed or reformatted while its wedge is the only reproducer for the
+busy-recovery punch-list item. Units 3, 4 and 5 of the Camera Plus set no longer need
+to be held; the group is closed.
