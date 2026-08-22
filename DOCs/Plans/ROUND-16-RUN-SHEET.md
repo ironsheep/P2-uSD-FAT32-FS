@@ -53,102 +53,99 @@ The one line worth repeating here, because it is the one that gets skipped:
 
 | | |
 |---|---|
-| **Source SHA to run** | **`faf1d12`** — `git log --oneline -1 -- src/ diagnostic-tests/` |
+| **Source SHA to run** | **`faf1d12`** — `git log --oneline -1 -- src/ diagnostic-tests/` — *unchanged; nothing new to build yet* |
 | **PROVE IT IN THREE LINES** | driver → **`00a8d45`** · roster `src/regression-tests/` → **`35ca016`** · buildable → **`faf1d12`** |
-| **What changed** | Three repairs to things that lied: the wedge probe's rung-3 wait, fsck's pass-4 verdicts, and `run_test.sh`'s error gate. **The driver did NOT move.** |
-| **What it invalidated** | *** NOTHING RE-RUNS. *** Driver SHA unchanged → the **535 / 0 certification STANDS on both geometries**. Roster SHA unchanged → no suite re-runs. What moved is one `src/UTILS/` support vehicle and one `diagnostic-tests/` probe — not the subject under test. **P1.4 re-runs, but only because its own instrument was broken, not because the tree moved under it.** |
-| **Roster** | **535 / 0**, both geometries, untouched |
-| **Resume at** | ▶ **P1.4-R** — re-run the *fixed* wedge probe on `$0000_0E2F`. It is the one Phase 1 step that did not complete, and D1's fix design is blocked on it |
+| **What changed** | Nothing buildable. The container is working **Phase 2**, which is the driver bundle. When it lands, all three lines move and you will be told so explicitly |
+| **What it invalidated** | Nothing yet. **535 / 0 still stands.** *** The NEXT hand-back will invalidate it — Phase 2 is a driver change and the parade restarts, both geometries *** |
+| **Roster** | **535 / 0**, both geometries — the last one taken on `00a8d45` |
+| **Resume at** | ⏸ **NOTHING. The bench is idle.** Phase 1 is CLOSED; Phase 2 is container work. Your next step is **Phase 3, the parade**, and it does not start until the container hands back a frozen bundle |
 
-### Container hand-back, session 15 → 16
+### ▶ BENCH: YOU ARE IDLE. Phase 1 closed 2026-08-22.
 
-**Phase 1 is complete except P1.4, and P1.4 failed because its own instrument was
-broken.** Three defects you reported are fixed; three observations needed an answer
-rather than a fix; one question of Stephen's is planned below. **The driver did not
-move**, so nothing you certified is at risk.
+**Do not start Phase 4.** It runs on the shipping driver, and the driver has not changed
+yet. A sweep taken now would be thrown away — the harvester refuses a table spanning two
+driver versions, and Phase 2 will move the driver.
 
-**Answering every observation your hand-back raised — all six, including the ones that
-turned out to be non-issues.**
+**What is waiting on the container, in order:** the Phase 2 driver bundle (D1 + D2 +
+`setHighSpeedNegotiation()` + two error-contract fixes + the fsck fix already landed),
+then a freeze, then a hand-back that tells you the parade is on and what the new expected
+total is.
 
-1. **P1.4 rung 3 did not run.** *** You were right, and the cause is worse than a
-   missed call: it could never have worked. *** `waitms(45_000)` at 350 MHz overflows
-   the 32-bit tick product Spin2 computes for it (`WAITX((CLKFREQ/1000) * ms - 1)`;
-   350 000 × 45 000 = 15.75 G, past 2³²), so it returned in ~250 ms — which is exactly
-   the 250 ms rung 1 takes for a bare init, and that coincidence is what makes your
-   timestamp reading airtight. **Your call to withhold the verdict was correct and I
-   have carried it: rungs 1 and 2 stand, rung 3 is unmeasured, and D1's design question
-   is open.** *** The tree already documented this exact hazard at
-   `SD_la_streamer_read.spin2:63`, which loops `waitms(1000)` for this reason — the
-   knowledge existed and was not applied. *** Fixed: `quietWait()` slices the window and
-   **measures** it with `getms()`, the closing verdict reports the measured figure, and
-   if the wait falls short the verdict is withheld in the transcript rather than
-   printed. I swept every `waitms()` in `src/` and `diagnostic-tests/`: **this was the
-   only overflowing site**; next largest is `waitms(5000)` at 1.75 G ticks, safe.
-2. **fsck pass 4 renders verdicts from failed reads.** Confirmed by code reading, all
-   three limbs exactly as you described. **Severity, which you correctly left to me:
-   USER-AFFECTING** — it meets *both* limbs of the CLAUDE.md gate (writes wrong data in
-   normal use; output misdescribes what the code did). **Fixed**, and your steer on
-   shape was right — `readOrFail()` FALSE now reaches the verdict, not just the loop. A
-   `scanComplete` flag withholds the sync verdict, declares the free count unmeasured
-   instead of printing it, and leaves FSInfo untouched. Sectors that *did* compare are
-   still reported, since those reads succeeded. Your "minor, same block" asymmetry is
-   fixed too: the primary write's return was discarded while only the backup's counted,
-   so a primary-only success scored zero repairs.
-3. **`run_test.sh` CR-1 / CR-2.** Both confirmed — I reproduced them in the container
-   before touching anything. Fixed: `[[ -r ]]` guard, the `|| echo 0` dropped (a zero
-   count is not an error), numeric validation, and **"not scanned" is now its own
-   outcome in yellow** rather than collapsing into green. One shared pattern variable so
-   the counting and display greps cannot drift. Five states verified here. *** The bash
-   3.2 half is yours — the container runs bash 5 and structurally cannot check it. ***
-4. **The EVO −52 % is an arm-order artifact.** Accepted in full, and it is the most
-   consequential thing to come out of Phase 1. Recorded on the punch list, which now
-   carries the 2×2, the withdrawal, and the note that **round 16d has probably lost its
-   subject**. Your part-3 self-correction is carried as you wrote it: the decay is
-   Samsung-specific, Lexar and SanDisk are flat to ±3 %, **so the Lexar +47/+44 stands
-   unaffected**. D3 is untouched — Stephen's Phase 6 call, and you were right not to
-   recommend a default change.
-5. **`initCardOnly()` succeeded on `$0000_0E2F`, contra #3348.** *** You are the second
-   bench session to observe this, and the first observation was never dispositioned —
-   that is a container failure, not a repeat by you. *** #3348's description was
-   falsified in an earlier session, the call was handed to the container, and it landed
-   nowhere durable: the ticket is gone from the todo store and was on no list. **It is
-   now a punch-list entry** carrying the corrected description (the discriminators are
-   *writes* and *multi-block*, not the init path; the order-dependence is the wedge).
-   Drop it; it will not come back to you.
-6. **Stephen's capacity question.** Planned below as **P4-PRE**, and the answer to
-   "whether to run it at all" is *yes, but folded into Phase 4 rather than scheduled
-   against it*. Reasoning in that step — the short version is that your perishability
-   constraint is what decides the placement.
+**When you come back, the first thing that will have changed is the driver SHA.** Verify
+all three lines before building anything.
 
-**Two things you raised that I am NOT treating as faults, so you can stop carrying them:**
+### Container hand-back, session 16 → 17
 
-- **Shortfall A, pre-classifying.** Your §4 stop call was yours to make and it was
-  right. The severity withdrawal was correct protocol, but note what it cost: nothing.
-  I assigned the same classification you had. **Keep sending the analysis** — §3 asks
-  you to withhold the *verdict*, not the thinking, and your read of pass 4 saved me the
-  diagnosis entirely.
-- **Shortfall C, the open-ended grant.** That was Stephen's grant shape, not your error,
-  and you protected `$0000_0E2F` correctly under the open-finding rule regardless of
-  which reading of "2 of 5" was intended. **I am asking Stephen for a closed enumerated
-  roster before Phase 4** — see the roster section at the foot of this page.
+**Phase 1 is COMPLETE and your P1.4-R closed it.** Both things you were owed are
+answered below. **The driver has not moved yet** — Phase 2 is in progress container-side.
+
+**Answering what your hand-back raised:**
+
+1. **D1's shape — decided, and your null result is what decided it.** See the box below.
+   Short version: **a bounded single-rung attempt, then a truthful distinct error.** Your
+   45 s measurement is the reason the driver will *not* carry a patience ladder.
+2. **The fsck pass-4 fix is unexercised — correct, and it stays that way for now.** You
+   were right not to run it: it was off the Phase 1 path deliberately. It is punch-listed
+   with its method and it will be covered in **Phase 3**, where a roster card and
+   `setTestFailSector()` are both available and the parade is already paying for the
+   bench time. Not deferred — scheduled, and named here so you can hold me to it.
+
+**Your instrument verification is what makes P1.4-R usable.** `quiet wait complete:
+45_002 ms measured (asked 45_000 ms)` and a 55.4 s run against ~10.4 s establishes the
+fix *independently of the card*, which is exactly the right way to report a repaired
+instrument — the pass condition did not depend on what the specimen did. Same for
+carrying the `run_test.sh` verification on bash 3.2.57 across all five states; that is
+the half the container structurally cannot check.
 
 **What I chose NOT to do, and where each now lives — none of it is "deferred":**
 
-- **The hp=4 write-margin instrument (P1.5)** — still not built, so P1.5 stays skipped.
-  Phase 1 is complete without it and it cannot force a second parade (every knob it
-  needs already ships). It moves to **Phase 5**, with the dead-card work.
-- **The harvester's card-name column** — still not built. **Blocks Phase 4, not Phase 1.**
-  Named again here so it does not go quiet a second time.
-- **Arm-order counterbalancing** — designed but not yet a run-sheet procedure; it is now
-  **rule 5a** in `CATALOG-PROCEDURE.md` and a punch-list entry, and it **gates Phase 4**.
-- **A regression test covering fsck's failure paths** — not written. Punch-listed under
-  the 1b entry, which your P1.3 run otherwise discharged.
+- **The hp=4 write-margin instrument** — still unbuilt. **Phase 5.**
+- **The harvester's card-name column** and a **`-D REPEAT_10`** option — both fold into
+  ONE instrument edit before Phase 4, so the re-shake is paid once. Named in the punch
+  list.
+- **`samsung-gd4qt-128gb.md` covers two physical units in one file**, which the
+  one-record-per-unit convention forbids. Punch-listed; it does not block you.
+- **The dead Kingston 2 GB has no record at all**, so nothing documents why it is
+  excluded from the roster. Punch-listed.
 
-**The one thing I could have got wrong that you can catch:** the wedge probe's fix is
-unexercised. If `quietWait()` prints its progress lines but the run still completes in
-seconds, or the `quiet wait complete: N ms measured` line reports a figure far from
-45 000, **the fix did not work and that is a §4.4 stop** — hand it back rather than
-reading anything into the rungs.
+### 🔧 D1's SHAPE — DECIDED 2026-08-22 from P1.4-R
+
+**The observation:** on `$0000_0E2F` the wedge survives CMD0-visible `initCardOnly()`,
+six retries at 1 s spacing, and **45 s of measured bus-idle quiet with the driver
+stopped**. Not recovered at any rung. 45 s is past the SDSC write timeout, so *"it is
+still programming"* is closed rather than left open.
+
+**Decision: a bounded single-rung attempt, then a truthful distinct error. Three parts.**
+
+1. **Attempt recovery ONCE, at rung 1 only** — one `initCardOnly()` with CMD0. It costs
+   ~250 ms and it is the rung the driver already effectively performs. **Rungs 2 and 3
+   are NOT going into the driver**, and P1.4-R is the reason: six retries bought nothing
+   and 45 s of quiet bought nothing, so a patience ladder would spend a caller's time to
+   buy a result we have measured to be absent.
+   *** And a 45 s blocking wait inside the driver would violate the project's own
+   cog-independence principle outright — CLAUDE.md is explicit that every cycle a cog
+   spends waiting is wasted, and 45 s at 350 MHz is 15.75 BILLION wasted cycles. *** The
+   probe could afford that wait; the driver cannot.
+2. **Replace the `E_NO_CARD` cascade with a distinct error.** *This is the part that is
+   certain, and it is user-affecting on its own.* Today the sequence is
+   `-6 → -3 → -8 → -8`, and `-8` is `E_NO_CARD` — **which is false. The card is present.**
+   That single wrong code is what makes a wedged card indistinguishable from an empty
+   socket, and it is why the state reads as "the driver lost the card" rather than "the
+   card stopped answering". A new code — `E_CARD_WEDGED` — says the true thing.
+3. **Tell the caller the volume may be inconsistent.** The provoking write did not land,
+   so any FAT or directory state the caller believed is suspect. That belongs in the
+   contract, documented, not inferred.
+
+**Why parts 2 and 3 do not depend on part 1 working.** Recovery is speculative — n=1, on
+a card with months of in-service history whose failure permanence is undetermined, so it
+**cannot** show that a recoverable card does not exist. The transient-busy population
+(a slow card under load, a worn card mid-GC) is the one D1 was written for and is
+untested. But the *error contract* fix is correct whether or not recovery ever succeeds,
+and it is the half a user actually sees. **Ship both; let the cheap attempt be cheap.**
+
+**What still cannot be judged, stated plainly:** D1's *effectiveness*. That needs a card
+that CAN be recovered, and none is currently known. The fix will ship with its floor
+documented rather than with a claim it cannot support.
 
 ### Earlier hand-backs — completed, and deliberately not kept here
 
@@ -312,76 +309,28 @@ Sub-steps 5.1 / 5.2 / 5.2r / 5.2b / 5.3d / 5.3 / 5.3ab / 5.4 / 5.5 — all ✅.
 
 ---
 
-## ▶ PHASE 1 — pre-parade discovery. NOTHING HERE TOUCHES THE DRIVER
-
-**Five of six steps are done. One step remains, and it is where you start.**
-
-**Why this phase exists.** v1.8.0 is about to take a driver change (busy-recovery, the
-`cardWarnings()` split, a new `setHighSpeedNegotiation()` API). A driver change restarts
-the certification parade, which is atomic. So everything that *might* add to that change
-is discovered **now**, and the parade is paid for once. Nothing in Phase 1 edits source,
-so nothing in Phase 1 can cost you a re-certification.
-
-### ✅ Completed in session 15 — status only
+## ✅ PHASE 1 — pre-parade discovery — **COMPLETE 2026-08-22**
 
 *Procedure collapsed per `dual-agent-handoff` §9. Full account in
-`SOCKET-SHMOO-RUN-NOTES.md`; the full text of every step is in this file's git history.
-**These do not run again.***
+`SOCKET-SHMOO-RUN-NOTES.md`; full text of every step is in this file's git history.
+**None of these run again.***
+
+**It did its job: nothing in it touched the driver, and it found two driver-affecting
+things before the parade rather than after — which is the whole reason the phase exists.**
 
 | Step | Result | Recorded |
 |---|---|---|
-| **P1.1** instrument shake-out | ✅ **PASS** — 45/45 + 9/9 rows carry `crc_val` / `crc_retries` / `crc_mismatch`; harvester exit 0, one v1.8.0 banner, 2 tables, 21 rows, `CRC` = `clean`. All four render states proven distinguishable | notes, session 15 |
-| **P1.2** EVO identity + both arms | ✅ **PASS, COMPLETE** — unit 1 `$4AC8_5F42`, unit 2 `$C030_5565`; settles `CARD-LABELS.md` L103. Both units carry both arms at 45 rows / 21 file-tier. **Instance variance ~0** (−2.0 % to +6.0 % standard). *** And it retired the −52 %. *** | notes, P1.2 parts 1–3 + "P1.2 COMPLETE" |
-| **P1.3** fsck 1b failure path | ✅ **PASS** — all three criteria; 0 successful writes, card unchanged. **Surfaced the pass-4 defect, now fixed** | notes, P1.3 |
-| **P1.5** hp=4 write margin | ⏭ **skipped** — instrument still not in the tree. **Moved to Phase 5.** Phase 1 is complete without it | — |
-| **P1.6** CSD write-protect | ✅ **PASS** — `PERM_WRITE_PROTECT: 0`, `TMP_WRITE_PROTECT: 0`. **The card is not write-protected; it goes busy.** D1's busy-recovery shape is the right one, and the retired-to-read-only explanation is ruled out | notes, P1.6 |
+| **P1.1** instrument shake-out | ✅ **PASS** — 45/45 + 9/9 rows carry the CRC fields; harvester exit 0, one v1.8.0 banner, 21 rows, `CRC` = `clean`; all four render states distinguishable | notes, session 15 |
+| **P1.2** EVO identity + both arms, both units | ✅ **PASS** — `$4AC8_5F42` and `$C030_5565`; settles `CARD-LABELS.md` L103; instance variance ~0. *** And it RETIRED the −52 %, which was the entire evidence base for high-speed opt-in *** | notes, P1.2 parts 1–3 + "P1.2 COMPLETE" |
+| **P1.3** fsck 1b failure path | ✅ **PASS** — all three criteria, 0 successful writes, card unchanged. **Surfaced the pass-4 defect** (fixed `0e6dbb6`, hardware re-verification scheduled for Phase 3) | notes, P1.3 |
+| **P1.4-R** wedge recovery ladder | ✅ **PASS — not recovered at any rung.** Instrument fix confirmed independently of the card: 55.4 s run, `quiet wait complete: 45_002 ms measured`. **Decided D1's shape** — see the box near the top | notes, session 16 |
+| **P1.5** hp=4 write margin | ⏭ **skipped** — instrument never built. **Moved to Phase 5.** Phase 1 is complete without it | — |
+| **P1.6** CSD write-protect | ✅ **PASS** — both WP bits clear. **The card goes busy; it does not refuse.** Ruled out retired-to-read-only and confirmed D1's busy-recovery shape | notes, P1.6 |
 
-> **Carried forward because Phase 4 depends on it:** P1.2 found that the EVO's
-> *"−52 % high-speed write regression"* is an **arm-order artifact** — rest state, not
-> the clock. That is now rule **5a** in `CATALOG-PROCEDURE.md` and it changes how Phase 4
-> must be run. See **P4-PRE** below.
+> **Two things from Phase 1 govern everything downstream.** P1.2's arm-order finding is
+> now rule **5a** in `CATALOG-PROCEDURE.md` and **gates Phase 4**. P1.4-R's null result
+> decided D1's shape and, just as importantly, decided what will *not* go into the driver.
 
-### ▶ P1.4-R — re-run the FIXED wedge probe on `$0000_0E2F` — START HERE
-
-**Your §4.4 stop was correct and the instrument was broken.** `waitms(45_000)` at
-350 MHz overflows the tick product Spin2 computes for it, so rung 3's quiet wait
-returned in ~250 ms and its verdict rested on nothing. Fixed at `faf1d12`: the wait is
-sliced into 1 s pieces and **measured** with `getms()`.
-
-> **⚠ THE CARD IS THE INSTRUMENT HERE, AND IT IS THE ONLY ONE.** `$0000_0E2F` is an
-> open-finding card, out of every write grant. This step provokes a write that **cannot
-> land** — that is why it is safe — but Physical Layer §7.2.4 warns CMD0 mid-programming
-> *"may destroy the data formats on the card."* P1.3 already harvested what it needed, so
-> that ordering debt is discharged. **Do not format or repair this card.**
-
-**Shake out on a retained card first** — a healthy card reports `NO WEDGE` and exits
-before the ladder. `$5BFE_CCD8` did this correctly in session 15.
-
-```bash
-cd tools
-./run_test.sh ../diagnostic-tests/SD_wedge_recovery_probe.spin2 -t 300
-```
-
-**What is new, and what you are checking.** Rung 3 now prints a progress line every 5 s
-while the bus is idle, then:
-
-```
-  quiet wait complete: 45000 ms measured (asked 45000 ms)
-```
-
-**PASS** = that line reports a figure at or near 45 000, and the run takes **~55 s**
-rather than ~10 s.
-**STOP (§4.4)** = the run completes in seconds, or the measured figure is far below the
-asked figure. The fix did not work; hand it back and read nothing into the rungs. The
-probe will say so itself — it withholds its own verdict in that case.
-
-**Then the actual question, which is still open.** Rungs 1 and 2 established that the
-wedge survives CMD0-visible init plus six retries at 1 s spacing — no recovery within
-~7 s of patience. **Whether it recovers given 45 s of real quiet is unmeasured.**
-Recovered → build D1's recovery to the cheapest rung that worked. Not recovered → the
-recovery has a floor set by the silicon, and the honest fix becomes *detect, report a
-distinct error, tell the caller the volume may be inconsistent*. **Hand back which, and
-at which rung.** D1 is decided (fix it); its *shape* is what this settles.
 
 ## Phases 2–6 — not yours yet
 
@@ -519,11 +468,10 @@ spanning two driver versions.
 **Outstanding — in phase order**
 
 - [x] **Step 5 — COMPLETE 2026-08-21.** Eleven physical units, every one identified before any write, every perishable unit captured completely before it left the socket. 5.1 / 5.2 / 5.2r / 5.2b / 5.3d ✅, **5.3** 5 Camera Plus ✅ (4 measurable, 1 write-failed), **5.3ab** card-state A/B ✅ (n=2, **format confound void — but see the 2026-08-22 narrowing: rested-vs-worked is a different card-state effect and it is real**), **5.4** 3 Lexar reds ✅ both arms each, **5.5** 2 SanDisk Extremes ✅ both arms each. Five findings; full account in the run notes
-- [~] **PHASE 1 — five of six done (2026-08-22).** P1.1 ✅ · P1.2 ✅ *(and it retired the −52 %)* · P1.3 ✅ *(and it surfaced the fsck pass-4 defect)* · P1.6 ✅ *(both WP bits clear — the card goes busy, it does not refuse)* · P1.5 ⏭ moved to Phase 5
-- [ ] ▶ **P1.4-R** — re-run the **fixed** wedge probe on `$0000_0E2F`. The one Phase 1 step that did not complete; **D1's fix shape is blocked on it**
+- [x] **PHASE 1 — COMPLETE 2026-08-22.** P1.1 ✅ · P1.2 ✅ *(retired the −52 %)* · P1.3 ✅ *(surfaced the fsck pass-4 defect)* · **P1.4-R ✅** *(not recovered at any rung — decided D1's shape)* · P1.6 ✅ *(both WP bits clear)* · P1.5 ⏭ moved to Phase 5
+- [ ] ▶ **PHASE 2** *(container, LIVE)* — D1 busy-recovery + D2 `cardWarnings()`/`cardCapabilities()` split + `setHighSpeedNegotiation()` + two error-contract fixes + `E_CARD_WEDGED`. **One** driver change, then the bundle freezes
 - [ ] **P4-PRE** — Stephen's capacity question, folded into the EVO 64 GB / 32 GB units' Phase 4 passes. Rested-first, `-D REPEAT_5`, identity before anything
-- [ ] **PHASE 2** *(container)* — D1 busy-recovery + D2 `cardWarnings()`/`cardCapabilities()` split + `setHighSpeedNegotiation()` + two error-contract fixes + anything Phase 1 found. **One** driver change, then the bundle freezes
-- [ ] **PHASE 3** — **ONE parade**, both geometries. Expected total moves off 535, since Phase 2 adds coverage. Plus busy-recovery verified against `$0000_0E2F`
+- [ ] **PHASE 3** — **ONE parade**, both geometries. Expected total moves off 535, since Phase 2 adds coverage. Plus busy-recovery verified against `$0000_0E2F`, **and the fsck pass-4 fix re-verified on hardware** (`setTestFailSector()` on a roster card)
 - [ ] **PHASE 4** — catalog tables harvested, single driver-version banner 🔴 **RELEASE GATE**. **Arm order counterbalanced** (rule 5a) and the harvester's card-name column built first
 - [ ] **PHASE 5** — `$0000_0E2F` read-only characterization; its card record written from what that produces
 - [ ] **PHASE 6** *(Stephen)* — the high-speed default decision
@@ -535,51 +483,135 @@ spanning two driver versions.
 
 ---
 
-## Roster — the step-6 / Phase 4 write-permission grant
+## Roster — the Phase 4 write/format grant — ✅ RESOLVED TO SERIALS
 
-**Set by Stephen 2026-08-22 as a rule rather than a list:** *the current catalog set,
-less cards owned by customers and less cards known to be dead.* Resolved against the
-26 catalog entries, that is **26 cards** — the 24 surviving entries plus two retained
-twins that owe records.
+**Stephen's scope, 2026-08-22, verbatim:** *"any card in catalog is formattable but our
+known exceptions (not our cards, dead cards, and our protected write failing card)...
+no format perms for these."* Plus: *"those two cards"* — the Samsung EVO Select **64 GB
+and 32 GB** — *"should be considered in the catalog from here forward."*
 
-**OUT, and why:** `sandisk-su01g-1gb` `$006C_D5B2` (customer's card, Italy —
-`not-in-possession`) · `samsung-00000-8gb` `$D9FB_539C` (`not-located`) ·
-Kingston-labelled **2 GB** (dead in round 10a; no card record, so never in the set) ·
-**`$0000_0E2F`** (held for evaluation — and it is an open finding, so it drops out of
-every grant by the overlay's own rule).
+**Resolved by the container against the 26 card records**, reading each record's
+`**Unique ID:**` field rather than its first serial-shaped string. *(A naive first-match
+extraction was tried and was wrong — it returned a cross-referenced serial for
+`gigastone-astc-64gb`. A roster with one wrong serial is worse than none, because the
+bench's check is mechanical: read the PSN, is it on the list?)*
 
-**IN, with a note:** `kingston-sd8gb-8gb` `$43F6_5DC9` is the **working 8 GB** unit, not
-the dead 2 GB — `CARD-LABELS.md` is explicit about the distinction. Stephen expects it is
-in catalog stock but it **needs locating and testing**. Also newly in: `$0000_01C7`
-(Gigastone 32 GB twin) and `$0001_9B39` (Cloudisk 2 GB twin), both owing full records.
+### ⛔ NO WRITE, NO FORMAT — four exceptions
 
-**⚠ Still open, and it needs Stephen:** the disposition of **`$7DF5_023B`**, the second
-SanDisk Extreme. Nothing in the tree says whether it is retained or departing. If it is
-staying it needs a record and a roster slot. The three Camera Plus deploy units
-(`$0000_0E83`, `$0000_0C0E`, `$0000_0EAF`) and two Lexar reds (`$3219_8E9E`, `$3189_9471`)
-are recorded as deploy-bound and fully captured, so they are treated as leaving.
+| PSN | Card | Why |
+|---|---|---|
+| `$D9FB_539C` | Samsung 8 GB | `not-located` — cannot be found in the drawer |
+| `$006C_D5B2` | SanDisk SU01G 1 GB | **not ours** — customer's card, off-site in Italy |
+| *(no record)* | Kingston **2 GB** | **dead** — in hand, unusable. Not the 8 GB `$43F6_5DC9`, which IS in the set |
+| `$0000_0E2F` | Gigastone Camera Plus 64 GB, unmarked twin | **the protected write-failing card** — open finding, and its on-disk state is the evidence |
 
-*** THE GRANT IS NOT LIVE YET. *** It is recorded here so Phase 4 does not have to
-re-derive it. **P1.4-R needs no write permission at all** — it provokes a write that
-cannot land on a card that is already out of every grant.
+### ⚖ THE CARD IN HAND BEATS THE RECORD — but only about CAPABILITY
 
-### ⚠ Owed by Stephen before Phase 4 — ONE enumerated, closed roster
+**Stephen, 2026-08-22:** *"if we test and one of these appears, having the physical card
+and running it supersedes our recorded status."*
 
-**The session-15 grant was open-ended** — *"cards for this session are writeable EXCEPT
-for Gigastone 64GB unmarked (2 of 5 in our group)"* — and it **expired with that
-session**. The overlay names exactly that shape as the failure mode that *"silently
-stretches to cover the one subject nobody meant to include"*, and it bit in a small way:
-**the bench never resolved which two units "2 of 5" names**, and proceeded on the
-open-finding rule instead. No harm followed, because that rule protected `$0000_0E2F`
-under either reading — but it protected it by luck of overlap, not by the grant.
+**Correct, and it applies to the first two exceptions only.** The four exclusions above
+are two different kinds of claim, and only one kind is a claim the card itself can
+refute:
 
-**What Phase 4 needs from Stephen, before a card is seated:** one enumerated list of
-PSNs that may be written and formatted, fixed at the moment it is given. Not a rule to
-be resolved at the bench — *identity precedes permission*, and the check has to be
-mechanical: read the PSN, is it on the list? The rule-shaped grant above ("the current
-catalog set, less customers' and less dead") is the right *intent*; it needs to be
-resolved into serials once, by him, rather than re-derived per card at the socket.
+| Kind | Exceptions | Does presence supersede it? |
+|---|---|---|
+| **CAPABILITY** — a claim about whether the card exists or works | `not-located`, `dead` | ✅ **YES.** Find the Samsung 8 GB and it runs → it is not lost. The Kingston 2 GB turns up and passes identity → it is not dead. The record is stale and the card corrects it. **Update the record from the run, then it joins the formattable set** |
+| **PERMISSION** — a claim about whether we may write to it | `not ours`, `open finding` | ⛔ **NO. Presence is irrelevant to both.** Holding the customer's SU01G would not make it ours. And *** `$0000_0E2F` IS in hand and DOES run — `initCardOnly()` succeeds on it today *** — so "it runs" cannot be what releases it. Its on-disk state is the evidence for the busy-recovery finding, and it is the only reproducer we have |
 
-**Two additions to resolve while he is at it:** the disposition of **`$7DF5_023B`** (the
-second SanDisk Extreme — nothing in the tree says retained or departing), and the
-**Samsung EVO Select 64 GB and 32 GB** units that P4-PRE brings newly into scope.
+*** The distinction matters because `$0000_0E2F` satisfies a literal reading of "the
+physical card runs" RIGHT NOW. *** It is present, it initialises, it reads. Under a
+blanket precedence rule it would become formattable, and formatting it would destroy the
+only specimen behind D1. It stays out until the finding closes and Stephen releases it —
+which is a decision, not an observation.
+
+### ✅ FORMATTABLE — 25 catalogued units
+
+`$3584_1E2E` Amazon Basics 64 · `$0000_1680` Cloudisk 2 · `$0000_01C9` Gigastone 32
+(marked) · `$0001_B9D5` Gigastone High Endurance 8 · `$0000_0F14` Gigastone Camera Plus
+64 (marked) · `$0000_03FB` Gigastone 16 · `$43F6_5DC9` Kingston 8 · `$0000_01F4` Lerdisk
+1 · `$3449_0F1E` Lexar PLAY 128 (blue) · `$3354_9024` Lexar red 64 · `$DA00_094B`
+Phison/Sony 16 · `$01CD_5CF5` PNY 16 · `$4AC8_5F42` Samsung EVO Select 128 **u1** ·
+`$C030_5565` Samsung EVO Select 128 **u2** · `$D276_54A6` Samsung Pro Endurance 128 ·
+`$DD1C_1144` SanDisk 64 · `$E05C_352B` SanDisk 128 · `$93E9_C0A1` SanDisk 16 ·
+`$5BFE_CCD8` SanDisk MAX ENDURANCE 32 · `$F79E_34F6` SanDisk 128 · `$7E65_0771` SanDisk
+Extreme 64 · `$DAAE_E8AD` SanDisk 8 · `$0AA8_1F11` SanDisk 8 · `$0094_0105` Silicon
+Power 64 · `$EEBA_D6C0` WD 64
+
+### ✅ FORMATTABLE — 2 twins in the set that owe records
+
+`$0000_01C7` Gigastone 32 GB unmarked twin · `$0001_9B39` Cloudisk 2 GB unmarked twin
+*(the latter still needs one human look at its printed label before its record closes)*
+
+### ⚠ FORMATTABLE, BUT IDENTITY NOT YET CAPTURED — 3 units
+
+*** A roster keyed on PSN cannot enumerate a serial nobody has read. *** These are named
+rather than numbered, and the rule that keeps *identity precedes permission* intact is:
+**capture identity read-only FIRST — tier 1 needs no filesystem — write the PSN into this
+table at that moment, and only then does write permission attach.** That is a closed
+grant over a named unit, not an open one.
+
+| Unit | Status |
+|---|---|
+| **Samsung EVO Select 64 GB** | Newly in catalog per Stephen. No record. **P4-PRE subject** |
+| **Samsung EVO Select 32 GB** | Newly in catalog per Stephen. No record. **P4-PRE subject** |
+| **SanDisk Extreme 64 GB, 2nd unit `$7DF5_023B`** | PSN known, but **disposition still unresolved** — nothing in the tree says retained or departing. If retained it owes a record and holds this slot; if departing it is a one-shot and leaves the roster |
+
+### 🧬 CLONES ARE IN THE SET — and they make PSN-at-the-socket mandatory, not merely tidy
+
+**Stephen, 2026-08-22:** *"I have a number of cheap China-made clones nearly
+indistinguishable in my set of cards... if we get through the list and some of these
+didn't get called up, I propose we run them, mark them uniquely and add to catalog."*
+
+**Agreed, and adopted.** Counterfeits are already catalog citizens here — the Lerdisk 1 GB
+and Cloudisk 2 GB both have full records — so this is closing the set, not policing it.
+
+**The consequence that upgrades an existing rule.** If clones are indistinguishable by
+label, then *** you cannot know which card is in your hand until you have read its CID.
+"Pick the Lexar red out of the drawer" is not an identification. *** That turns
+*identity precedes permission* from a good principle into the only thing standing between
+the roster and the wrong card: **every seating reads the PSN first and checks it against
+the roster, every time, with no exceptions for a card that "obviously" is what it looks
+like.** The catalog's `Unique ID` (`MID_PNM_PRV_PSN_MDT`) is silicon identity read from
+the CID — which is exactly why it, and not the printed label, is what the roster is keyed
+on.
+
+**And it makes the violet mark load-bearing.** With labels unreliable, the mark is the
+*only* physical way to tell a catalogued unit from one that owes a record. That is worth
+knowing in hindsight about the green highlighter that rubbed off on 2026-08-20 — it was
+not a cosmetic failure, it silently returned a catalogued card to the "record owed" pile
+with no way to notice.
+
+**The sweep produces the census for free.** Phase 4 seats every roster card and reads
+every PSN, so its byproduct is a complete list of what is actually in the drawer.
+
+**Procedure for the leftovers, after the roster is exhausted:**
+
+1. **Reconcile by COUNT, not just by set.** Count the physical cards handled against the
+   distinct PSNs captured. *** If 5 cards yield 4 distinct PSNs, two of them collided —
+   and cheap clones duplicating a CID is exactly the kind of thing that happens. *** A
+   collision is a **finding**, not a tidy-up: it means PSN alone stops being a unique key
+   and the pair needs a second discriminator (capacity, MDT, measured behaviour) before
+   either can be catalogued.
+2. **Any physical card whose PSN matched no roster entry is uncatalogued by definition.**
+   Identity read-only first — tier 1 needs no filesystem, and a card that will not mount
+   is not a dead card.
+3. **Mark it uniquely in violet permanent marker**, then write its record. It joins the
+   catalog like any other unit.
+4. **It gets no format permission from this grant.** The roster was closed when it was
+   given, and a card that surfaces afterwards does not inherit permission by being
+   present — that is the precise failure mode the closed-roster rule exists to stop.
+   Measure it to the raw tier, stop, and hand back that the file tier is pending.
+
+### Not in the set at all — deploy-bound, already captured and leaving
+
+`$0000_0E83`, `$0000_0C0E`, `$0000_0EAF` (Camera Plus) and `$3219_8E9E`, `$3189_9471`
+(Lexar red). Fully captured in step 5; they are not catalog members, so the grant does
+not reach them and does not need to.
+
+> **Two record-keeping debts this resolution exposed, both container-side:**
+> `samsung-gd4qt-128gb.md` **covers two physical units in one file** (`$C030_5565` in
+> its `Unique ID`, `$4AC8_5F42` in its designator block), which the one-record-per-unit
+> convention forbids — it owes a split to `samsung-gd4qt-128gb-4AC85F42.md`. And the
+> **dead Kingston 2 GB is in hand with no record at all**, so nothing in the catalog
+> documents why it is excluded. Both are punch-listed.

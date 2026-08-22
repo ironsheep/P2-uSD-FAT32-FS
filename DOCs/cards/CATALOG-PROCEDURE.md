@@ -134,11 +134,21 @@ contain.*
 A catalogued card has a known-good state to be compared against, so an audit is
 meaningful and a divergence is a finding rather than a surprise.
 
-> **The audit-then-fsck rule routes every arriving card through `fsck`.** Until the
-> two `isp_fsck_utility` defects found on 2026-08-21 are fixed — it computes a
-> repair from a read it already reported failed, and prints `repaired:` for a write
-> it never verified — **this branch is not safe to adopt as standing procedure.**
-> Its first real exercise would otherwise be on the one-shot cards.
+> **The audit-then-fsck rule routes every arriving card through `fsck`, so this branch
+> is still NOT safe to adopt as standing procedure — but the reason has changed.**
+> Status as of 2026-08-22, both defects addressed, neither fully closed:
+>
+> - *Prints `repaired:` for a write it never verified* — **FIXED and VERIFIED on
+>   hardware.** `doRepairWrite()` checks the write status, reports failure, counts an
+>   error and returns false; bench P1.3 exercised the failure path on `$0000_0E2F`
+>   (`Errors: 2046`, `Repairs: 0`, zero successful writes).
+> - *Computes a repair from a read it already reported failed* — **FIXED, NOT YET
+>   VERIFIED.** The pass-4 site (commit `0e6dbb6`) withholds the sync verdict, declares
+>   the free count unmeasured, and leaves FSInfo untouched when the FAT scan aborts.
+>   **It has not run on hardware.** Re-verification is scheduled for Phase 3.
+>
+> **Adopt this branch only after that hardware verification passes.** Its first real
+> exercise would otherwise be on arriving cards, some of them one-shot.
 
 ### Branch 2 — a card we have never seen
 
@@ -351,6 +361,39 @@ repeated to 0.3%. So:
    measurement. The mechanism consistent with this is an SLC write cache absorbing the
    first burst and then folding once exhausted; cache size scales with capacity, which
    is an open question (see the punch list) rather than a settled fact.
+
+## Label identity is not identity — clones make the CID the only key
+
+Our set contains **cheap clones that are nearly indistinguishable from genuine cards by
+sight** (Stephen, 2026-08-22). Counterfeits are catalog citizens here — the Lerdisk 1 GB
+and Cloudisk 2 GB both hold full records — so this is about identification, not exclusion.
+
+**Three consequences, and they are operational rather than philosophical:**
+
+1. *** You do not know which card is in your hand until you have read its CID. ***
+   "Pick the Lexar red out of the drawer" is not an identification. Every seating reads
+   the PSN **first**, read-only, and checks it against whatever roster is in force — with
+   no exception for a card that obviously looks like what it claims to be. This is why
+   the catalog is keyed on `Unique ID` (`MID_PNM_PRV_PSN_MDT`, read from the CID) and
+   never on the printed label. Brand does not predict controller: Gigastone-branded cards
+   here carry three different MIDs.
+2. **The violet mark is load-bearing.** With labels unreliable it is the *only* physical
+   way to distinguish a catalogued unit from one that owes a record. That is the real
+   reason the green highlighter rubbing off on 2026-08-20 mattered — it did not merely
+   look untidy, it silently returned a catalogued card to the "record owed" pile with
+   nothing to flag it.
+3. **PSN may not be unique.** Cheap clones can duplicate a CID. So a census reconciles
+   **physical count against distinct PSNs captured** — if five cards yield four PSNs, two
+   collided. *** A collision is a finding, not a tidy-up: *** PSN has stopped being a
+   unique key for that pair, and both need a second discriminator (capacity, MDT,
+   measured behaviour) before either can be catalogued.
+
+**Closing the set.** A full-catalog sweep reads every roster card's PSN, so its byproduct
+is a census of the drawer. Any physical card whose PSN matched no roster entry is
+uncatalogued by definition: identify it read-only, mark it uniquely in violet, write its
+record. **It gets no format permission from the sweep's grant** — that roster closed when
+it was given, and a card surfacing afterwards does not inherit permission by being
+present. Measure it to the raw tier and stop.
 
 ## Prerequisites
 
