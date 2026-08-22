@@ -295,6 +295,14 @@ repeated to 0.3%. So:
    record the order runs were taken in.
 4. **Any card showing wide dispersion needs repeat runs before a delta is
    believed** — including a delta against a previous release.
+4a. **A spread measured on one card family is NOT a threshold for another.**
+   Measured 2026-08-21: the Gigastone Camera Plus family spreads **17–34 %** on
+   writes while the Lexar red spreads **< 0.1 %** and the SanDisk Extreme **< 0.6 %**
+   — same instrument, same day. A ~35 % attribution bar taken from the first would
+   have dismissed the Lexar's real +43.4 % high-speed gain as noise. **Judge every
+   delta against that card's own measured floor**, which is what `-D REPEAT_3`
+   produces. And since which family a card belongs to is only knowable *after*
+   measuring it, repeat runs cannot be dropped selectively.
 5. **The FIRST run is an outlier, and it deviates in either direction.** Measured
    2026-08-21 on two units of one product, three runs each:
 

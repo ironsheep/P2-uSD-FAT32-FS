@@ -282,17 +282,29 @@ differ by more than that — which sets what this sweep can and cannot detect.
 - **Cannot:** compare vendors with any strength. n=3 and n=2 catch outliers; they do
   not measure distributions. **The write-up must not claim otherwise.**
 
-#### ⚠ The reframe worth noticing: the most valuable result so far is not throughput
+#### ⚠ CORRECTED 2026-08-22 — what the fifth unit is, and what it is not
 
-**1 unit in 5 of the Gigastone Camera Plus cannot write at all.** No throughput
-figure this sweep produces will matter as much to a reader as that does, and it was
-found on the way to measuring something else.
+An earlier version of this block read *"1 unit in 5 of the Camera Plus cannot write
+at all"* and called it the sweep's most valuable result. **That phrasing is wrong
+and must not reach the write-up.** It asserts a settled terminal state and reads as
+a claim about the product as shipped — a batch-quality statement. Stephen supplied
+the two facts that retire it:
 
-The design was aimed at a throughput distribution and is turning up **unit-level
-reliability**. Both are worth having and a full `-D REPEAT_3` pass costs ~45 s, so
-there is no trade to make — but it should change what the write-up leads with, and
-it is the strongest argument for finishing all five units rather than stopping once
-a distribution looks established.
+- **`$0000_0E2F` worked for months before it failed.** It did not arrive faulty; it
+  saw real service and subsequently developed the fault.
+- **Whether the failure is permanent is NOT determined.** The card is to be studied
+  first. The bench measured a *reproducible* failure — that stands — and inferred
+  permanence from reproducibility, which does not follow.
+
+**How it reads instead:** *of five Camera Plus units, four measure normally and one
+— a card with months of prior service, and one of the two ex-Raspberry-Pi units in
+the set — has developed a write failure now under investigation.*
+
+**And it is not an instance-variance result at all.** It is a wear / in-service
+failure with its own provenance. **Instance variance on this product is measured
+across the four units functioning normally**, and the fifth is reported separately.
+Keeping them apart is the difference between a defensible finding and a product
+accusation the data does not support.
 
 **Order is not optional.** One physical card has moved up to 3× between rounds, so
 a card-to-card delta means nothing until the same-card spread is known.
@@ -364,8 +376,12 @@ units, and the fifth is named with its fault.
 (post-format, all three tiers). They agree. **Unit 2 `$0000_0E2F` is the write-dead
 result.** Next is unit 4, carrying the A/B in §5.3ab.
 
-**Apply 5.2's acceptance rule** to the four that measure: write deltas below ~35 %
-are *inside run-to-run spread*, not unit differences. Read deltas stand at n=1.
+**The ~35 % write-attribution rule is RETIRED as a fleet rule** *(2026-08-22)*. It
+was the Gigastone family's own noise floor, and applying it across products would
+have dismissed a real effect: the Lexar's floor is **< 0.1 %**, so its +43.4 % write
+gain is far outside its own spread. **Each card's spread is measured by `-D REPEAT_3`
+and a delta is judged against that card's floor, never against a number carried over
+from another family.**
 
 ### 5.3ab — Card state: make the units uniform, and measure the effect on two of them
 
