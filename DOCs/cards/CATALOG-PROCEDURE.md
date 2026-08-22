@@ -162,25 +162,48 @@ Three tiers, in this order:
 still produce a complete, publishable row — the transcript says which tier was
 reached, and a missing tier 3 is a recorded state, not a failed run.
 
-### Formatting — permission is per card, and it is never implied
+### Formatting — permission is granted over a roster, and the roster is closed
 
-**A card is formatted only when write permission has been given for *that* card.**
+**A card is formatted only when write permission covers it.** Permission is not
+per card — that is unworkable at twenty-plus cards and an unworkable safety rule
+gets bypassed rather than followed. It is granted **per session, over an
+enumerated roster**.
 
-- Permission is **per physical unit**, never per class, per session, or per "the
-  cards on the bench today". Authorizing one card authorizes one card.
-- Permission to *measure* is not permission to *format*. Seating a card and
-  identifying it costs nothing; formatting it destroys whatever was on it, which on
-  a customer card or a returned unit may be the only copy of the evidence.
-- **Without permission the card is measured to tier 2 and stopped there**, and the
-  hand-back records that tier 3 is unreachable pending a decision. That is a
-  complete outcome.
-- The regression card is a standing exception: authorizing a regression run
-  authorizes destroying and reformatting it.
+**The grant, in the form that is both practical and safe:**
 
-*Why this is written down rather than assumed:* a never-seen card that will not
-mount is indistinguishable, to a tool that requires `mount()`, from a card that is
-dead. Formatting is the reflex that makes it measurable, and the reflex is
-irreversible.
+1. **Enumerate the roster when the grant is given**, not as cards arrive. Name the
+   set — *"the five Camera Plus units"*, *"working stock"*, a list of PSNs. Record
+   it in the run notes at grant time; that record is what a later transcript is
+   audited against.
+2. **The roster is closed at grant time.** A card seated afterwards **does not
+   inherit the grant** merely by being present in the same session. That is the
+   whole failure mode an open-ended session grant has: someone grants *"format as
+   needed today"*, a card arrives mid-session that should not be touched, and the
+   grant silently stretches to cover it.
+3. **Identity precedes permission, and it is now free.** Tier 1 needs no
+   filesystem, so the membership check is mechanical: read the PSN, ask whether it
+   is on the roster. **Not on the roster → no permission → measure to tier 2 and
+   stop.** No judgement call at the socket.
+4. **The grant expires with the session.** It is not carried into the next one,
+   because the roster that justified it was assembled for this one.
+
+**Never inside a blanket grant, whatever the roster says:**
+
+- **Cards that are not ours** — customer cards, returned units, anything sent to us
+  to diagnose. Their content *is* the evidence.
+- **Any card whose current on-disk state is part of an open finding.** A card that
+  produces a finding **drops out of the grant** the moment it does, and stays out
+  until the container releases it. `$0000_0E2F` on 2026-08-21 is the worked
+  example: it arrived as ordinary stock and became a live reproducer mid-session,
+  at which point formatting it would have destroyed the only instance we have.
+
+**Standing exception:** the regression card. Authorizing a regression run
+authorizes destroying and reformatting it.
+
+*Why the shape matters:* permission to **measure** is not permission to **format**.
+Seating and identifying a card costs nothing and is reversible; formatting is
+neither. The roster is what lets a sweep move at speed without the grant quietly
+widening to cover the one card nobody meant to include.
 
 ## Run variance is measured BEFORE instance variance
 
