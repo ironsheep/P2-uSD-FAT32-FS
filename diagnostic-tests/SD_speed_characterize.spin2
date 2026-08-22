@@ -73,6 +73,12 @@ CON
   ' Speed test levels (Hz)
   NUM_SPEED_LEVELS   = 11
 
+  ' Line buffer for the machine-readable key lines. Sized for the worst-case
+  ' CATALOG-ROW with every field at full width, including the three CRC fields added
+  ' 2026-08-22. A truncated row is worse than none, because the harvester would parse
+  ' the short line as a valid one. Buffer and every maxLen bound read this symbol.
+  KEYBUF_LEN         = 256
+
 ' Enable driver features needed for speed characterization
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_RAW
@@ -127,6 +133,16 @@ VAR
   long  last_run_min_us                                         ' Fastest single read in that run
   long  last_run_max_us                                         ' Slowest single read in that run
 
+  ' CRC health for the run just completed, as DELTAS across the timed reads only.
+  ' The driver counts retries and mismatches continuously; what the catalog needs is
+  ' what happened during THIS measurement, so the run brackets the counters. A
+  ' high-speed read that is slower than it should be, with a non-zero retry count, is
+  ' our timing margin rather than the card -- that distinction is the whole reason
+  ' these reach the harvested row.
+  long  last_run_crc_retries                                    ' Read retries during that run
+  long  last_run_crc_mismatch                                   ' CRC mismatches during that run
+  long  last_run_crc_valid                                      ' 1 = validation was in force, 0 = card sends no data CRC
+
   ' Card info
   long  card_capacity_mb
   long  cmd6_supported
@@ -134,7 +150,7 @@ VAR
 
   ' Line buffer + trimmed PNM for the machine-readable key lines. Built with
   ' sFormatStr, never debug()'s formatters -- see emitCatalogCard.
-  byte  keyBuf[200]
+  byte  keyBuf[KEYBUF_LEN]
   byte  pnmKey[8]
   byte  oidKey[4]
 
@@ -352,11 +368,11 @@ PRI displayCardInfo() | cid[4], sectors, cap_mb, psn, mdt_year, mdt_month
     mdt_month := cid.byte[14] & $0F
     buildCidKeys(@cid.byte[3], @cid.byte[1])
 
-    fmt.sFormatStr5(@keyBuf, 200, @"  Card: MID=$%.2x OID='%s' PNM='%s' rev %d.%d", ...
+    fmt.sFormatStr5(@keyBuf, KEYBUF_LEN, @"  Card: MID=$%.2x OID='%s' PNM='%s' rev %d.%d", ...
         cid.byte[0], @oidKey, @pnmKey, cid.byte[8] >> 4, cid.byte[8] & $0F)
     debug(zstr_(@keyBuf))
 
-    fmt.sFormatStr4(@keyBuf, 200, @"  >>> SERIAL PSN=$%.4x_%.4x  mfg %d/%d <<<", ...
+    fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"  >>> SERIAL PSN=$%.4x_%.4x  mfg %d/%d <<<", ...
         psn >> 16, psn & $FFFF, mdt_year, mdt_month)
     debug(zstr_(@keyBuf))
     debug("  CID raw: ", uhex_byte_array_(@cid, 16))
@@ -550,6 +566,15 @@ PRI runSingleSectorTest(iterations, p_ok, p_crc_err, p_timeout) | iter, sector, 
   last_run_min_us := $7FFF_FFFF                                 ' Same sentinel SD_performance_benchmark uses
   last_run_max_us := 0
 
+  ' Bracket the driver's CRC counters around the timed reads. Read BEFORE the loop
+  ' and subtracted after, so the row carries this run's retries and not the total
+  ' accumulated since mount.
+  last_run_crc_retries := sd.getCRCRetryCount()
+  last_run_crc_mismatch := sd.getCRCMismatchCount()
+  ' A CW_NO_DATA_CRC card has validation skipped entirely, so it scores zero retries
+  ' by construction rather than by health. Recorded so the row can say "n/a", never "0".
+  last_run_crc_valid := ((sd.cardWarnings() & sd.CW_NO_DATA_CRC) == 0) ? 1 : 0
+
   repeat iter from 1 to iterations
     ' Get random sector within test range
     sector := getRandomTestSector()
@@ -581,6 +606,10 @@ PRI runSingleSectorTest(iterations, p_ok, p_crc_err, p_timeout) | iter, sector, 
     ' Progress every 2500
     if (iter // 2500) == 0 and iter > 0
       debug("      Progress: ", udec_(iter))
+
+  ' Close the CRC bracket: what the counters moved by IS this run's contribution.
+  last_run_crc_retries := sd.getCRCRetryCount() - last_run_crc_retries
+  last_run_crc_mismatch := sd.getCRCMismatchCount() - last_run_crc_mismatch
 
 PRI buildCidKeys(p_pnm, p_oid)
 ' Build the NUL-terminated PNM (and optionally OID) strings the format calls need.
@@ -633,16 +662,16 @@ PRI emitCatalogCard(mid, prv, psn, mdt_year, mdt_month, p_pnm) | nLen
   ' spellings of one card.
   buildCidKeys(p_pnm, 0)
 
-  fmt.sFormatStr4(@keyBuf, 200, @"  SILICON-KEY: $%.2x_%s_%d.%d", mid, @pnmKey, prv >> 4, prv & $0F)
+  fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"  SILICON-KEY: $%.2x_%s_%d.%d", mid, @pnmKey, prv >> 4, prv & $0F)
   debug(zstr_(@keyBuf))
 
-  nLen := fmt.sFormatStr4(@keyBuf, 200, @"  CARD-ID: $%.2x_%s_%d.%d", mid, @pnmKey, prv >> 4, prv & $0F)
-  fmt.sFormatStr3(@BYTE[@keyBuf][nLen], 200 - nLen, @"_%.8x_%d%.2d", psn, mdt_year, mdt_month)
+  nLen := fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"  CARD-ID: $%.2x_%s_%d.%d", mid, @pnmKey, prv >> 4, prv & $0F)
+  fmt.sFormatStr3(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @"_%.8x_%d%.2d", psn, mdt_year, mdt_month)
   debug(zstr_(@keyBuf))
 
-  nLen := fmt.sFormatStr5(@keyBuf, 200, @"CATALOG-CARD: tool=speed_characterize drv=%s mid=$%.2x pnm=%s prv=%d.%d", ...
+  nLen := fmt.sFormatStr5(@keyBuf, KEYBUF_LEN, @"CATALOG-CARD: tool=speed_characterize drv=%s mid=$%.2x pnm=%s prv=%d.%d", ...
       sd.driverVersionString(), mid, @pnmKey, prv >> 4, prv & $0F)
-  fmt.sFormatStr4(@BYTE[@keyBuf][nLen], 200 - nLen, @" psn=$%.8x mdt=%d/%d sysclk=%d", ...
+  fmt.sFormatStr4(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" psn=$%.8x mdt=%d/%d sysclk=%d", ...
       psn, mdt_year, mdt_month, clkfreq)
   debug(zstr_(@keyBuf))
 
@@ -700,10 +729,12 @@ PRI reportRandomAccess(level, iterations) | total_ms, kbps, mean_us, hundredths,
   ' stays, because a bench session reads these live and a harvester reads them after.
   ' Plain digits only -- see emitCatalogCard. Every field here is read
   ' numerically by harvest_catalog.sh.
-  nLen := fmt.sFormatStr4(@keyBuf, 200, @"CATALOG-ROW: instr=random_access op=random_read_1x512 iters=%d kbps=%d mean_us=%d min_us=%d", ...
+  nLen := fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"CATALOG-ROW: instr=random_access op=random_read_1x512 iters=%d kbps=%d mean_us=%d min_us=%d", ...
       iterations, kbps, mean_us, last_run_min_us)
-  fmt.sFormatStr3(@BYTE[@keyBuf][nLen], 200 - nLen, @" max_us=%d req_hz=%d landed_hz=%d", ...
+  nLen += fmt.sFormatStr3(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" max_us=%d req_hz=%d landed_hz=%d", ...
       last_run_max_us, speed_hz[level], landed_hz[level])
+  fmt.sFormatStr3(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" crc_val=%d crc_retries=%d crc_mismatch=%d", ...
+      last_run_crc_valid, last_run_crc_retries, last_run_crc_mismatch)
   debug(zstr_(@keyBuf))
   debug(" ")
 

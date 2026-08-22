@@ -90,6 +90,14 @@ CON
     REPEAT_RUNS     = 1                 ' Passes over the full measurement set
 #endif
 
+    ' Line buffer for the machine-readable key lines. Sized for the WORST CASE
+    ' CATALOG-ROW, which is the longest line this tool emits: every field at full
+    ' width plus the three CRC fields added 2026-08-22 runs to roughly 218 bytes.
+    ' The previous 200 would have truncated it silently, and a truncated row is
+    ' worse than no row -- the harvester would parse a short line as a valid one.
+    ' Both the buffer and every maxLen bound read this symbol so they cannot drift.
+    KEYBUF_LEN      = 256
+
     ' Test sizes (in bytes)
     SIZE_512B       = 512
     SIZE_4KB        = 4096
@@ -153,12 +161,27 @@ timings         LONG    0[ITERATIONS]
 ' every CATALOG-ROW so repeat runs stay distinguishable after harvesting.
 currentRun      LONG    1
 
+' CRC counter marks, snapshotted immediately before each measurement loop so that
+' emitCatalogRow can report the DELTA across that one traffic type rather than the
+' driver's running total. Published to DAT for the same reason currentRun is: it
+' avoids threading two more values through four reporters.
+'
+' WHY THESE ARE ON THE ROW AT ALL. A high-speed write regression that is BYTE-CORRECT
+' is the signature of retry-driven recovery -- the data lands, only time is lost. The
+' driver has counted retries all along (getCRCRetryCount), but no instrument reported
+' them, so a sweep could measure a card losing 52% of its write throughput and throw
+' away the one number that says whether the cause was our timing margin or the card's
+' own programming time. Non-zero retries on a losing card means the fault is ours and
+' is fixable; zero means it is the card.
+crcRetryMark    LONG    0
+crcMismMark     LONG    0
+
 ' Card identification buffer
 cid_buf         BYTE    0[16]
 
 ' Line buffer + trimmed PNM for the machine-readable key lines. Built with
 ' sFormatStr, never debug()'s formatters -- see the note in identifyCard.
-keyBuf          BYTE    0[200]
+keyBuf          BYTE    0[KEYBUF_LEN]
 pnmKey          BYTE    0[8]
 oidKey          BYTE    0[4]
 
@@ -357,11 +380,11 @@ PRI identifyCard() : bIdentified | psn, mdt_year, mdt_month
 
         buildCidKeys()
 
-        fmt.sFormatStr5(@keyBuf, 200, @"  Card: MID=$%.2x OID='%s' PNM='%s' rev %d.%d", ...
+        fmt.sFormatStr5(@keyBuf, KEYBUF_LEN, @"  Card: MID=$%.2x OID='%s' PNM='%s' rev %d.%d", ...
             cid_buf[0], @oidKey, @pnmKey, cid_buf[8] >> 4, cid_buf[8] & $0F)
         debug(zstr_(@keyBuf))
 
-        fmt.sFormatStr4(@keyBuf, 200, @"  >>> SERIAL PSN=$%.4x_%.4x  mfg %d/%d <<<", ...
+        fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"  >>> SERIAL PSN=$%.4x_%.4x  mfg %d/%d <<<", ...
             psn >> 16, psn & $FFFF, mdt_year, mdt_month)
         debug(zstr_(@keyBuf))
 
@@ -480,6 +503,7 @@ PRI runRawReadTest(count) | iter, start_ct, elapsed_ct, min_us, max_us, total_us
     total_us := 0
     ok := true
 
+    markCRC()
     repeat iter from 0 to ITERATIONS - 1
         start_ct := getct()
         readCt := sd.readSectorsRaw(TEST_SECTOR, count, @testBuffer)
@@ -531,19 +555,19 @@ PRI emitCatalogCard(psn, mdt_year, mdt_month) | nLen
 
     buildCidKeys()
 
-    fmt.sFormatStr4(@keyBuf, 200, @"  SILICON-KEY: $%.2x_%s_%d.%d", ...
+    fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"  SILICON-KEY: $%.2x_%s_%d.%d", ...
         cid_buf[0], @pnmKey, cid_buf[8] >> 4, cid_buf[8] & $0F)
     debug(zstr_(@keyBuf))
 
-    nLen := fmt.sFormatStr4(@keyBuf, 200, @"  CARD-ID: $%.2x_%s_%d.%d", ...
+    nLen := fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"  CARD-ID: $%.2x_%s_%d.%d", ...
         cid_buf[0], @pnmKey, cid_buf[8] >> 4, cid_buf[8] & $0F)
-    fmt.sFormatStr3(@BYTE[@keyBuf][nLen], 200 - nLen, @"_%.8x_%d%.2d", ...
+    fmt.sFormatStr3(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @"_%.8x_%d%.2d", ...
         psn, mdt_year, mdt_month)
     debug(zstr_(@keyBuf))
 
-    nLen := fmt.sFormatStr5(@keyBuf, 200, @"CATALOG-CARD: tool=performance_benchmark drv=%s mid=$%.2x pnm=%s prv=%d.%d", ...
+    nLen := fmt.sFormatStr5(@keyBuf, KEYBUF_LEN, @"CATALOG-CARD: tool=performance_benchmark drv=%s mid=$%.2x pnm=%s prv=%d.%d", ...
         sd.driverVersionString(), cid_buf[0], @pnmKey, cid_buf[8] >> 4, cid_buf[8] & $0F)
-    fmt.sFormatStr5(@BYTE[@keyBuf][nLen], 200 - nLen, @" psn=$%.8x mdt=%d/%d sysclk=%d spi_hz=%d", ...
+    fmt.sFormatStr5(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" psn=$%.8x mdt=%d/%d sysclk=%d spi_hz=%d", ...
         psn, mdt_year, mdt_month, clkfreq, sd.getSPIFrequency())
     debug(zstr_(@keyBuf))
 
@@ -574,6 +598,31 @@ PRI buildCidKeys()
     oidKey[2] := 0
 
 
+PRI markCRC()
+' Snapshot the driver's CRC counters immediately before a measurement loop.
+'
+' Every measurement block calls this first, and emitCatalogRow subtracts, so each
+' row carries the retries and mismatches attributable to THAT traffic type at THAT
+' size -- not the run-to-date total, which would smear a single bad cell across
+' every row after it.
+
+    crcRetryMark := sd.getCRCRetryCount()
+    crcMismMark  := sd.getCRCMismatchCount()
+
+
+PRI crcValidated() : yes
+' Is read-CRC validation actually in force for the card in the socket?
+'
+' THIS MATTERS MORE THAN IT LOOKS. The driver skips validation entirely on a card
+' flagged CW_NO_DATA_CRC -- the counterfeit asdfg class sends idle filler in the CRC
+' slot, so there is nothing to check. Those cards therefore report zero retries by
+' CONSTRUCTION, not by health. Emitting a bare "0" would let the catalog claim two
+' counterfeits had perfect CRC integrity, which is the opposite of what we know about
+' them. The row carries this flag so the harvester can render "n/a" instead of "0".
+
+    yes := (sd.cardWarnings() & sd.CW_NO_DATA_CRC) == 0
+
+
 PRI emitCatalogRow(p_op, bytes_moved, avg_us, min_us, max_us, kbps, pct) | nLen
 ' Emit one machine-parseable row for the catalog harvester.
 '
@@ -600,10 +649,12 @@ PRI emitCatalogRow(p_op, bytes_moved, avg_us, min_us, max_us, kbps, pct) | nLen
 
   ' Plain digits only -- see emitCatalogCard for why debug()'s formatters cannot
   ' be used here. Every field below is read numerically by harvest_catalog.sh.
-  nLen := fmt.sFormatStr5(@keyBuf, 200, @"CATALOG-ROW: instr=throughput run=%d op=%s bytes=%d avg_us=%d min_us=%d", ...
+  nLen := fmt.sFormatStr5(@keyBuf, KEYBUF_LEN, @"CATALOG-ROW: instr=throughput run=%d op=%s bytes=%d avg_us=%d min_us=%d", ...
       currentRun, p_op, bytes_moved, avg_us, min_us)
-  fmt.sFormatStr5(@BYTE[@keyBuf][nLen], 200 - nLen, @" max_us=%d kbps=%d pct_bus=%d limiter=%s spi_hz=%d", ...
+  nLen += fmt.sFormatStr5(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" max_us=%d kbps=%d pct_bus=%d limiter=%s spi_hz=%d", ...
       max_us, kbps, pct, limiterTag(pct), sd.getSPIFrequency())
+  fmt.sFormatStr3(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" crc_val=%d crc_retries=%d crc_mismatch=%d", ...
+      crcValidated() ? 1 : 0, sd.getCRCRetryCount() - crcRetryMark, sd.getCRCMismatchCount() - crcMismMark)
   debug(zstr_(@keyBuf))
 
 PRI busCeilingKBps() : kbps
@@ -658,6 +709,7 @@ PRI runRawWriteTest(count) | iter, start_ct, elapsed_ct, min_us, max_us, total_u
     total_us := 0
     ok := true
 
+    markCRC()
     repeat iter from 0 to ITERATIONS - 1
         start_ct := getct()
         written := sd.writeSectorsRaw(TEST_SECTOR, count, @testBuffer)
@@ -859,6 +911,7 @@ PRI runFileWriteTest(size, p_label) | iter, handle, start_ct, elapsed_ct, min_us
     total_us := 0
     ok := true
 
+    markCRC()
     repeat iter from 0 to ITERATIONS - 1
         ' Delete previous iteration's file
         sd.deleteFile(@testFile)
@@ -916,6 +969,7 @@ PRI runFileReadTest(size, p_label) | iter, handle, start_ct, elapsed_ct, min_us,
         max_us := 0
         total_us := 0
 
+        markCRC()
         repeat iter from 0 to ITERATIONS - 1
             ' Time the full read cycle
             start_ct := getct()

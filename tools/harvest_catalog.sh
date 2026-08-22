@@ -55,6 +55,31 @@ function rate(lo, hi) {
     return sprintf("%d-%d KB/s", lo, hi)
 }
 
+function crcstate(prev, raw) {
+    # Combine one row`s crc_val into the running state for this cell.
+    #
+    # THREE STATES, NOT TWO, AND THE DISTINCTION MATTERS. A missing field means the
+    # log predates the 2026-08-22 emitters and says NOTHING about CRC health. A
+    # crc_val of 0 means the driver skipped validation entirely -- the counterfeit
+    # asdfg class sends idle filler in the CRC slot -- so that card scores zero
+    # retries BY CONSTRUCTION, not by health. Rendering either of those as "0" would
+    # let the catalog claim clean CRC integrity for cards we know were never checked.
+    # Precedence is absent > off > on: the least-informative row governs the cell.
+    if (prev == "absent" || raw == "") return "absent"
+    if (prev == "off" || raw == "0")   return "off"
+    return "on"
+}
+
+function crccell(state, r, m) {
+    # Render the CRC health cell. A mismatch is bolded because a mismatch is the
+    # attention-worthy event; retries alone mean the recovery path did its job.
+    if (state == "" || state == "absent") return "--"
+    if (state == "off")                   return "n/a"
+    if (m > 0)                            return sprintf("**%d r / %d m**", r, m)
+    if (r > 0)                            return sprintf("%d r", r)
+    return "clean"
+}
+
 function field(line, name,   m, rest) {
     # Extract "name=value" from a CATALOG-* line. Values never contain spaces.
     if (match(line, name "=[^ ]+") == 0) return ""
@@ -143,6 +168,11 @@ function numfield(line, name,   raw) {
         cap_max[key]     = numfield($0, "max_us")
         cap_landed[key]  = numfield($0, "landed_hz")
         cap_iters[key]   = numfield($0, "iters")
+        # Counts SUM across repeat runs -- they are events, not rates, so a range
+        # would be meaningless where a total is exactly what the reader wants.
+        cap_crcr[key]   += numfield($0, "crc_retries") + 0
+        cap_crcm[key]   += numfield($0, "crc_mismatch") + 0
+        cap_crcv[key]    = crcstate(cap_crcv[key], field($0, "crc_val"))
     } else if (instr == "throughput") {
         key = card SUBSEP field($0, "op") SUBSEP numfield($0, "bytes")
         kbps = numfield($0, "kbps") + 0
@@ -172,6 +202,9 @@ function numfield(line, name,   raw) {
         thr_pct[key]     = numfield($0, "pct_bus")
         thr_lim[key]     = field($0, "limiter")
         thr_spi[key]     = numfield($0, "spi_hz")
+        thr_crcr[key]   += numfield($0, "crc_retries") + 0
+        thr_crcm[key]   += numfield($0, "crc_mismatch") + 0
+        thr_crcv[key]    = crcstate(thr_crcv[key], field($0, "crc_val"))
     }
     next
 }
@@ -208,13 +241,14 @@ END {
         print "every read pays the controller full internal seek latency, which is why"
         print "these figures spread widely across cards."
         print ""
-        print "| Silicon key | Card ID | Reads | Landed clock | Throughput | Runs | Mean latency | Min | Max |"
-        print "|---|---|---:|---:|---:|---:|---:|---:|---:|"
+        print "| Silicon key | Card ID | Reads | Landed clock | Throughput | Runs | Mean latency | Min | Max | CRC |"
+        print "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"
         for (i = 1; i <= cap_n; i++) {
             k = cap_order[i]
-            printf "| `%s` | `%s` | %s | %.2f MHz | **%s** | %d | %s us | %s us | %s us |\n", \
+            printf "| `%s` | `%s` | %s | %.2f MHz | **%s** | %d | %s us | %s us | %s us | %s |\n", \
                 cap_silicon[k], cap_card[k], cap_iters[k], cap_landed[k] / 1000000, \
-                rate(cap_lo[k], cap_hi[k]), cap_runs[k], cap_mean[k], cap_min[k], cap_max[k]
+                rate(cap_lo[k], cap_hi[k]), cap_runs[k], cap_mean[k], cap_min[k], cap_max[k], \
+                crccell(cap_crcv[k], cap_crcr[k], cap_crcm[k])
         }
         print ""
     }
@@ -226,13 +260,14 @@ END {
         print "belongs on THIS table only: the random-access metric above is card-bound"
         print "for every card by construction, so it would carry one constant answer."
         print ""
-        print "| Silicon key | Card ID | Traffic | Bytes | SPI | Throughput | Runs | % of bus | Limiter |"
-        print "|---|---|---|---:|---:|---:|---:|---:|---|"
+        print "| Silicon key | Card ID | Traffic | Bytes | SPI | Throughput | Runs | % of bus | Limiter | CRC |"
+        print "|---|---|---|---:|---:|---:|---:|---:|---|---:|"
         for (i = 1; i <= thr_n; i++) {
             k = thr_order[i]
-            printf "| `%s` | `%s` | %s | %s | %.2f MHz | **%s** | %d | %s%% | %s |\n", \
+            printf "| `%s` | `%s` | %s | %s | %.2f MHz | **%s** | %d | %s%% | %s | %s |\n", \
                 thr_silicon[k], thr_card[k], thr_op[k], thr_bytes[k], thr_spi[k] / 1000000, \
-                rate(thr_lo[k], thr_hi[k]), thr_runs[k], thr_pct[k], thr_lim[k]
+                rate(thr_lo[k], thr_hi[k]), thr_runs[k], thr_pct[k], thr_lim[k], \
+                crccell(thr_crcv[k], thr_crcr[k], thr_crcm[k])
         }
         print ""
     }

@@ -560,7 +560,7 @@ spanning two driver versions.
 
 **Outstanding**
 
-- [~] **Step 5** — ▶ in progress. 5.1 ✅, 5.2 ✅, 5.2r/5.2b ✅, 5.3d ✅ **card not code**, **5.3 unit 3 ✅ fully captured** (first one-shot consumed). Owed: benchmark re-shake at `0bf1d47`, then **unit 4 with the §5.3ab A/B**, then unit 5, 5.4, 5.5
+- [x] **Step 5 — COMPLETE 2026-08-21.** Eleven physical units, every one identified before any write, every perishable unit captured completely before it left the socket. 5.1 / 5.2 / 5.2r / 5.2b / 5.3d ✅, **5.3** 5 Camera Plus ✅ (4 measurable, 1 write-failed), **5.3ab** card-state A/B ✅ (n=2, **confound void**), **5.4** 3 Lexar reds ✅ both arms each, **5.5** 2 SanDisk Extremes ✅ both arms each. Five findings; full account in the run notes
 - [ ] **Step 6** — catalog tables harvested, single driver-version banner 🔴 **RELEASE GATE**
 - [ ] Card records for the two uncatalogued retained Gigastones (`$0000_0E2F`, `$0000_01C7`), plus `$0001_9B39` — that last one needs **one human look at its printed label**
 
