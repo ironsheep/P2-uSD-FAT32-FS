@@ -251,6 +251,33 @@ Seating and identifying a card costs nothing and is reversible; formatting is
 neither. The roster is what lets a sweep move at speed without the grant quietly
 widening to cover the one card nobody meant to include.
 
+## Shape the measurement by what must be characterized, not by urgency
+
+**Standing instruction (Stephen, 2026-08-22): *"let's shape our testing based on
+what we need to characterize, not some sense of urgency."***
+
+Cards bound for deployment are one-shot **at release**, not at seating. While a card
+is in hand it can be seated, measured, set aside and seated again. The rule that
+nothing may be left uncaptured when a card is released is unchanged; what it does
+**not** license is compressing an experiment into a single pass because the card
+feels scarce.
+
+Two ways that distortion showed up here before it was named, both worth recognising
+again:
+
+- **A defensive capture instead of a design.** "Get everything while it is in the
+  socket" produces a complete row and a confounded experiment — which is exactly how
+  two units of one product came to be measured in different card states.
+- **A weaker instrument chosen because it fits one seating.** A null result from one
+  card is a measurement with error bars; uniform conditions across every card is a
+  property. Prefer the property when time allows, and time usually allows.
+
+**The canonical state for a catalog row:** formatted by us, `-D REPEAT_3` or better,
+publish the runs 2–3 band. Post-format because that is the path every new card takes
+into this catalog; runs 2–3 because run 1 is a measured outlier in both directions.
+A row taken any other way is not comparable to the rows beside it, and a table of
+rows that are not comparable is the defect this catalog already carries once.
+
 ## Run variance is measured BEFORE instance variance
 
 One physical card has been measured moving up to **3x between rounds**, with 6x

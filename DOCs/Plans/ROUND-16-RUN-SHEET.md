@@ -312,13 +312,14 @@ result.** Next is unit 4, carrying the A/B in §5.3ab.
 **Apply 5.2's acceptance rule** to the four that measure: write deltas below ~35 %
 are *inside run-to-run spread*, not unit differences. Read deltas stand at n=1.
 
-### 5.3ab — The format-state confound: measure it on unit 4, do NOT restart the group
+### 5.3ab — Card state: make the units uniform, and measure the effect on two of them
 
 **The question (Stephen, 2026-08-22): units 1 and 3 were measured in different card
 states — is it worth starting the 5-card group over?**
 
-**Recommendation: no. Two cheaper moves settle it, and one of them reframes which
-measurement is actually the outlier.**
+**Recommendation: no — a restart is the wrong instrument. What is needed is
+uniformity, and it is reachable without one. The reframe first: which measurement
+is actually the outlier?**
 
 **Post-format is the canonical state, not the exception.** Every new card entering
 this catalog goes through Branch 2 — arrives exFAT, gets formatted, gets measured.
@@ -331,10 +332,34 @@ permanently.
 So the fix is not five cards over again. It is **make the measurable units uniform,
 after finding out whether uniformity even matters.**
 
-#### Step 1 — unit 4 carries the A/B. One extra pass.
+#### The canonical measurement state — decide it first, then bring every unit into it
 
-Unit 4 arrives exFAT, so `0bf1d47` makes this free — the raw tier is now reachable
-before the format:
+*With no time pressure (Stephen, 2026-08-22), the stronger option is available and
+should be taken.* **A null A/B result is a measurement with error bars, not a proof
+of equivalence.** Making the units uniform is stronger than showing the difference
+is small — so do both, and do not make the uniformity conditional on the outcome.
+
+**Canonical state for every catalog row: formatted by us, `-D REPEAT_3`, publish the
+runs 2–3 band.** Post-format because that is the path every new card takes into this
+catalog; runs 2–3 because run 1 is a measured outlier in both directions.
+
+#### Step 1 — re-measure unit 1 post-format. Unconditionally.
+
+`$0000_0F14` is retained and freely re-measurable. Format it and re-run the
+benchmark, so all four measurable units sit in the canonical state **by
+construction** rather than by an argument that the difference is small.
+
+```bash
+./run_test.sh ../src/UTILS/SD_format_card.spin2 -t 300
+./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D REPEAT_3 -t 180
+```
+
+Its at-rest rows are kept in the notes — they become the *other* arm of the
+card-state question, on a card that can be re-measured freely.
+
+#### Step 2 — the A/B on units 4 **and** 5, not just one
+
+Unit 4 arrives exFAT, so `0bf1d47` makes the pre-format raw tier free:
 
 ```bash
 ./run_test.sh ../src/UTILS/SD_card_identify.spin2                              # binds the roster slot
@@ -343,31 +368,35 @@ before the format:
 ./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D REPEAT_3 -t 180   # ARM B: post-format, all tiers
 ```
 
-**Compare arm A's raw rows against arm B's raw rows, runs 2–3 only** — run 1 is a
-known outlier in both directions (see `CATALOG-PROCEDURE.md`), and using the settled
-band controls for it.
+**Run the same four steps on unit 5.** The card-state effect is a *methodology*
+finding that the catalog will cite, so it deserves better than n=1 — the same
+standard this campaign applies to everything else it publishes. Two units is cheap
+now and cannot be recovered after deployment.
+
+**Compare arm A raw rows against arm B raw rows, runs 2–3 only.**
 
 *Honest limit of the design:* arm A's own write tests perturb the card before the
 format, so A is "as arrived, then written by us", not pristine. Arm A's **raw_read**
 rows are the cleanest at-rest figure available and are the ones to weigh hardest.
 
-#### Step 2 — only if A and B differ
+#### What the two steps produce together
 
-| A vs B | What it means | What to do |
-|---|---|---|
-| **Agree** *(within the run-to-run band)* | The confound is void | Nothing. Unit 3's rows stand unqualified, unit 1's too, group closes at 4 measurable + 1 write-dead |
-| **Differ** | Card state moves the numbers, by a now-known amount | **Re-measure unit 1 post-format** — one retained card, freely re-measurable. That makes all four measurable units uniform and matches the shipping path. Units 3, 4, 5 need nothing |
-
-Either way the group does **not** restart, and unit 2 is unaffected — it is
-write-dead, which is a result rather than a measurement, and no restart recovers it.
+| | Result |
+|---|---|
+| **The catalog** | Four measurable units, all post-format, all `-D REPEAT_3`, uniform by construction. No caveat needed |
+| **A methodology finding** | The size of the card-state effect, measured on **two** units in both directions — worth a section in the write-up, and the answer to "are these rows comparable to the older ones" |
+| **Unit 2** | Unaffected. Write-dead is a result; no restart or re-measure recovers it |
 
 #### ⚠ The one thing this plan depends on, and it is Stephen's to hold
 
-**Units 3, 4 and 5 must stay in hand until the group closes.** They are
-deployment-bound, not deployed — unit 3 is still physically present and therefore
-still re-measurable if step 2 calls for it. **Deploying unit 3 before the group
-closes is the single action that would force a restart**, because it is the only
-unit that could not then be brought into a uniform state.
+**Units 3, 4 and 5 stay in hand until the group closes** — confirmed available for
+days as of 2026-08-22, so this is not a constraint today, only the one thing that
+would become one. Unit 3 is deployment-*bound*, not deployed, and therefore still
+re-measurable. **Deploying it before the group closes is the single action that
+would cost us a unit's worth of the experiment.**
+
+Unit 3 is already post-format and needs nothing further unless the A/B shows a
+large effect, in which case it is re-seatable like any other card in hand.
 
 ### 5.4 — The 3 Lexar reds — not optional
 
@@ -377,17 +406,34 @@ shipped default.
 
 **Your 5.2 result bears directly on this:** +44 % is only just outside the write
 spread measured on a different product. If the Lexar's own run-to-run spread is
-comparable, the +44 % claim does not survive n=1 — so take `-D REPEAT_3` on at
-least one Lexar red rather than a single pass.
+comparable, the +44 % claim does not survive n=1.
+
+**`-D REPEAT_3` on all three Lexars, and format each first** — canonical state, same
+as §5.3ab. Not "at least one": the claim under test *is* a write figure, and the
+run-variance rule now says never publish a write row from a single pass. Testing an
+n=1 write claim with n=1 write measurements would repeat the error being examined.
+There is no time pressure to trade against this.
 
 ### 5.5 — The 2 SanDisk Extremes
 
-Cannot show a distribution; will catch a gross outlier cheaply. Lowest priority.
+Cannot show a distribution; will catch a gross outlier cheaply. Lowest priority —
+but **same canonical state and `-D REPEAT_3`**, because a row published beside the
+others has to have been taken like the others. "Lowest priority" sets the order it
+runs in, not the standard it is held to.
 
-**THE DEPLOYMENT-BOUND UNITS ARE A ONE-SHOT.** Only the retained cards stay — the
-rest are deployed and do not come back. Capture *everything* while they are in the
-socket: identity, both speed arms, the full benchmark. A gap found at write-up time
-cannot be filled, and the n=5 / n=3 findings are unrepeatable by construction.
+**THE DEPLOYMENT-BOUND UNITS ARE ONE-SHOT — BUT THE TRIGGER IS RELEASE, NOT
+SEATING.** *(Corrected 2026-08-22 on Stephen's instruction: the five Gigastones are
+in hand for days; there is no immediate need for them.)*
+
+Only the retained cards stay permanently. The rest are eventually deployed and do
+not come back — so **nothing may be left uncaptured when a card is released.** That
+is the rule, and it is unchanged.
+
+What is *not* required is compressing an experiment into a single seating. A card
+can be seated, measured, set aside and seated again while it is still in hand. **Do
+not let a sense of urgency shape the design** — shape it by what has to be
+characterized, and re-seat a card when the experiment needs a second pass. The
+n=5 / n=3 findings become unrepeatable only at deployment.
 
 Working stock gets **no card record** — its numbers go in this round's run notes.
 
