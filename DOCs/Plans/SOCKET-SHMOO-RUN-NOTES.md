@@ -6377,50 +6377,44 @@ the set — the same error shape as the retired ~35 % fleet threshold, which was
 card's noise floor promoted to a rule. The logs to check it were already on disk and
 the scan took two minutes.
 
-### 📌 FROM STEPHEN — is the decay CAPACITY-independent within the EVO Select line?
+### 📌 FROM STEPHEN — OPEN QUESTION FOR THE CONTAINER TO PLAN
 
-*(Corrected in place: the bench first transcribed this as "card-side independent" and
-framed it as a controller-family question. Stephen's actual question is **card SIZE**
-— whether the behaviour holds across capacities of the same product. The record should
-say what was asked, so the misquote is repaired rather than annotated.)*
+*(Recorded twice-corrected: the bench first transcribed this as "card-side independent"
+and framed it as a controller-family question — Stephen's actual question is **card
+SIZE**. The bench then went further and proposed a method and a running order for it.
+**That was out of scope.** Planning and ordering tests is the container's role; the
+bench observes and hands back. The prescriptive version is withdrawn and replaced with
+the observation and the open question, which is what the bench owes.)*
 
-Stephen has **Samsung EVO Select 64 GB and 32 GB** units in hand and proposes running
-the same rested/worked test on them, to determine whether the decay is a property of
-the EVO Select product line **independent of capacity**.
+**Stephen's question:** the Samsung EVO Select line also comes in **64 GB and 32 GB**,
+and he has units in hand. Is the rested/worked decay **independent of card capacity**?
 
 **Catalog state, checked:** there is **no** EVO Select 64 GB or 32 GB record. The only
 Samsung entries are `samsung-gd4qt-128gb` (EVO Select 128 GB — the two units run today),
 `samsung-jd1y7-128gb` (Pro Endurance 128 GB, `$D276_54A6`), and `samsung-00000-8gb`
-(likely counterfeit, `not-located`). **These units are uncatalogued and owe full
-records**, like `$0000_01C7` and `$0001_9B39`.
+(likely counterfeit, `not-located`). Any EVO Select 64 GB / 32 GB units are
+**uncatalogued and owe full records**, as `$0000_01C7` and `$0001_9B39` do.
 
-**Why the question is well posed, and why capacity is the right axis.** The scan above
-shows the decay is card-dependent — Samsung has it, Lexar and SanDisk do not. The
-leading mechanism for a rested-then-decaying write rate is an **SLC write cache that
-absorbs the first burst and then forces folding/GC once exhausted**, and *cache size
-scales with capacity*. So capacity is not an incidental label here, it is the variable
-the mechanism predicts:
+**Bench observations bearing on it, offered as input and not as a plan:**
 
-- **If the decay is capacity-independent** (same depth on 32 / 64 / 128 GB) → it is a
-  controller/firmware policy of the product line, and the fleet rule is simply
-  "EVO Select decays."
-- **If depth or onset scales with capacity** → it is cache-size driven, the knee is a
-  *volume* threshold rather than a card identity, and **the same effect must be expected
-  on any card once its cache is exhausted** — including the flat ones, if a burst runs
-  long enough. That would make it a property of the *measurement*, not of Samsung.
+- The decay is card-dependent (part 3 scan): Samsung EVO Select shows it, Lexar and
+  SanDisk are flat to ±3 %, Gigastone is noisy rather than decaying.
+- The mechanism consistent with rested-then-decaying write rate is an **SLC write cache
+  absorbing the first burst, then folding/GC once exhausted**. **Cache size scales with
+  capacity**, so capacity is a variable that mechanism predicts rather than an
+  incidental label.
+- Therefore the two outcomes are not equally cheap in consequence: if depth is the same
+  across capacities, it is an EVO Select firmware property. **If depth or onset scales
+  with capacity, the knee is a write-VOLUME threshold rather than a card identity — and
+  the flat cards may simply have caches our 3-pass window never exhausts.** That second
+  outcome would make the decay a property of the *measurement window*, and would reach
+  Phase 4, because every catalog write row would then be sampling an unmeasured curve
+  at an arbitrary point.
+- One constraint the bench does flag, because it is perishable rather than procedural:
+  **a card's rested state is spendable exactly once**, and it is the measurement. Any
+  run intended to observe it has to be the first write that card sees after resting.
+  Whatever order the container chooses, that constraint binds.
 
-The second outcome is the one that would reach Phase 4, because it would mean our
-3-pass window is simply too short to exhaust the Lexar and SanDisk caches, not that
-those cards lack the behaviour.
-
-**Method, and it is cheap — ~1 minute per unit:**
-
-1. `SD_card_identify` first — these units are uncatalogued, so bind PSN before any write.
-2. One `-D REPEAT_3` **standard** arm, raw tier, and read the three passes.
-3. **It must be the FIRST write the card sees after resting.** Rest state is spendable
-   exactly once per card and it *is* the measurement.
-
-**Worth adding while the cards are in hand:** Pro Endurance `$D276_54A6` (catalogued,
-retained, silicon key `$1B_JD1Y7_3.0`) is a *different Samsung product*. It separates
-"EVO Select line" from "Samsung controller family" — a second axis to Stephen's
-capacity axis, at the same one-minute cost.
+**Handed to the container:** whether to run this at all, which units and in what order,
+where it sits relative to P1.3–P1.6 and Phase 4, and whether it is Phase 1 discovery or
+a separate line. The bench has not run any of it and holds no cards for it.
