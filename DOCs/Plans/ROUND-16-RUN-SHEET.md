@@ -48,86 +48,114 @@ The one line worth repeating here, because it is the one that gets skipped:
 
 | | |
 |---|---|
-| **Source SHA to run** | **`f41aa7b`** — `git log --oneline -1 -- src/ diagnostic-tests/` |
-| **PROVE IT IN THREE LINES** | driver `git log -1 --oneline -- src/micro_sd_fat32_fs.spin2` → **`00a8d45`** · roster `git log -1 --oneline -- src/regression-tests/` → **`35ca016`** · buildable `git log -1 --oneline -- src/ diagnostic-tests/` → **`f41aa7b`**. Instruments and probes only |
-| **What changed** | **CR-A and CR-B both done**, plus three more instances of your NUL defect that the change requests did not name, plus the `mapfile` gate blocker from session 8 |
-| **What it invalidated** | ⚠ **The shake-out, for the third time — nothing else.** Your 5.2r / 5.2b results stand as *results*; both instruments have been edited again, so re-establish before any one-shot unit. **535 / 0 untouched** |
-| **Roster** | **535 / 0**, both geometries. Unaffected — `src/regression-tests/` was deliberately not touched, see below |
-| **Tree** | Clean at `f41aa7b`. Documentation dirt is **not a stop** |
-| **Resume at** | ▶ **5.2r + 5.2b re-shake** (now ~2 min total, and 5.2b exits in ~62 s instead of 300), then **5.3** |
+| **Source SHA to run** | **`206eb47`** — `git log --oneline -1 -- src/ diagnostic-tests/` |
+| **PROVE IT IN THREE LINES** | driver → **`00a8d45`** · roster `src/regression-tests/` → **`35ca016`** · buildable → **`206eb47`**. **The driver did not move, and it will not move before the parade** — the two findings that need it are punch-listed as release-gate decisions |
+| **What changed** | **All six findings fixed** (5, 1a, 1b, 3, 6, 4) across `run_test.sh`, `isp_fsck_utility`, `SD_performance_benchmark`, `SD_card_characterize`. Plus the run sheet's wrong "nothing destructive" claim |
+| **What it invalidated** | ⚠ **The shake-out, and this time it is wider.** `SD_performance_benchmark`, `SD_card_characterize`, `SD_FAT32_fsck` / `SD_FAT32_audit` (both consume `isp_fsck_utility`) and **`run_test.sh` itself** all changed. **535 / 0 untouched** |
+| **Roster** | **535 / 0**, both geometries. `src/regression-tests/` deliberately untouched |
+| **Resume at** | ▶ **5.2r re-shake (benchmark), then the audit/fsck pair, then resume 5.3 at unit 3 of 5** |
 
-### Container hand-back, session 9 → 10
+### Container hand-back, session 11 → 12
 
-**Both change requests are in, and the sweep you prompted found three more live
-instances of the defect that stopped you. Nothing perishable has been spent.**
+**All six findings are fixed. Your card-not-code verdict is accepted. Every
+observation from both hand-backs is answered below — §7.2a, which I owed you last
+time and did not deliver.**
 
-#### ✅ CR-A — end condition normalized
+#### ✅ THE VERDICT — accepted, and the third axis is what earned it
 
-Both exit sites in `SD_speed_characterize` now carry the `waitms(500)` +
-`END_SESSION` pattern that `SD_card_characterize` already had. **Including the
-mount-failure path**, which you were right to call out separately — a card that
-will not mount should not also cost five minutes and a red banner on a correct
-diagnosis.
+**`$0000_0E2F` is a card fault.** Accepted as measured, on three units and two
+vendors. The SanDisk `$5BFE_CCD8` is what closed it: **independent silicon
+(`$03_SH32G_8.0`), a different vendor, and run through the same audit-then-write
+sequence with no power cycle** — passing both CMD24s including the second one the
+probe flags as where the wedge classically bites. That removes exactly the weak
+spot I named in the control argument, which was that an identical silicon key is
+product identity and not timing margin. You answered the objection with an
+experiment rather than an argument.
 
-**Your scope was exactly right.** A survey of every `.spin2` in `src/` and
-`diagnostic-tests/` confirms `SD_speed_characterize` was the **only** runnable
-top-level still missing `END_SESSION`; the four files without it are library
-objects, as you said. *(My first survey said "none missing" — it keyed on
-`_CLKFREQ`, which that file does not define. The corrected sweep is the one above.)*
+**Both discriminators rejected their hypotheses cleanly.** 29 pads with no passing
+band is not a phase problem — there is no tooth for the shipped default to sit on,
+so this is *not* a fleet-wide default defect. And halving the clock not moving it
+is not a marginal path; a marginal path improves with twice the setup budget.
 
-`CATALOG-PROCEDURE.md` no longer tells the reader to expect a timeout. It now says
-a red banner on a completed characterization is **a defect to report**.
+**Discriminator 3 — deferral ACCEPTED, do not run it.** Your reasoning is right:
+writes are structurally excluded from `effectiveAlignDelay()`, both write
+hypotheses are dead, single-sector reads pass at the shipped value on that unit,
+and it needs a power cycle plus a tool that does two things at once. It is the
+least informative run available. Recorded as declined with reason, which is a
+complete outcome.
 
-#### ✅ CR-B — one spelling, and the machine keys untouched
+#### ⚠ YOUR CODE QUESTION — you were right to raise it, and right that it is not yours to rule on
 
-Human identity lines converge on the majority form: **grouped, single sigil,
-`$0000_0F14`**. The two `%.8x` sites became `%.4x_%.4x`; the four doubled-sigil
-sites lost the literal `$` (`SD_edge_wedge_probe`'s MID too).
+The driver's response to a card that goes busy — `-6 → -3 → -8 → -8 → power
+cycle` — **is a driver contract question, is not card-specific, and is now on the
+punch list as a release-gate decision for Stephen.** Any card that goes busy
+mid-write walks the same path, and a healthy card never enters the state, so no
+amount of testing on good cards exercises it.
 
-**Machine-readable keys are untouched** — `psn=$00000F14` and `CARD-ID` stay
-ungrouped, exactly as you recommended, because `harvest_catalog.sh` keys on them.
+**It is not fixed here, and the reason is the one you would give:** the fix is in
+`micro_sd_fat32_fs.spin2`, and a driver change invalidates 535/0 and restarts the
+parade on both geometries. Fixing it quietly to be helpful would have cost the
+certification.
 
-#### 🔎 THE SWEEP FOUND THREE MORE — this is the part worth reading
+**`$0000_0E2F` is now a documented asset, not a dud** — a 6-second deterministic
+trigger for a recovery path that would otherwise be untestable. The punch list says
+do not deploy or reformat it, and the open-finding rule drops it out of any
+write-permission roster automatically.
 
-You flagged `SD_socket_shmoo`, `SD_write_probe` and `SD_tx_phase_shmoo` for the
-**doubled sigil**. All three also carried the **NUL** — the same
-`lstr_(@cid_buf[3], 5)` on a padded field that muted grep on your side. Fixing only
-the sigil would have left three tools still producing unreadable transcripts.
-All three now build a NUL-terminated name the way `SD_edge_wedge_probe` already
-did.
+#### ✅ ANSWERS TO FINDINGS 3, 4, 5 AND 6 — which got no response last time
 
-Two checks came back **clean**, which is worth knowing:
+| # | What was done |
+|---|---|
+| **5** | `run_test.sh` no longer claims `TEST PASSED`. It says **RUN COMPLETED**, because completion is all the harness knows, and scans the transcript for error markers — `RUN COMPLETED WITH ERRORS -- n marker line(s)` in red, with the first five lines shown. `-> FAIL` matches the framework's per-check failure and **not** `Fail: 0` in its own summary; both directions tested |
+| **1a** | `readFAT`'s zero-fill now **records** that the value was substituted, and the chain walker reports instead of repairing when it was. The zero-fill itself stays — handing back the previous sector's links would be worse |
+| **1b** | `doRepairWrite` verifies the write, reports failure, counts an **error** so the run cannot reach CLEAN, and returns false. **Seven call sites** now count a repair only when one happened |
+| **3** | Both tools report the code: `initCardOnly() returned %d` |
+| **6** | The comparison checks every read and the setup write, and **withholds** timings and the Improvement figure if any failed |
+| **4** | `SD_card_characterize`'s init-failure halt has `END_SESSION` — CR-A's own gap, in the file it was copied from |
 
-- **Every machine-readable line in all three catalog tools is already built with
-  `sFormatStr`**, not `debug()` formatters. The awk `+0` truncation hazard that
-  `emitCatalogCard`'s comment warns about is closed everywhere.
-- No other runnable top-level is missing `END_SESSION`.
+#### ✅ ANSWERS TO 5a–5d
 
-#### ⛔ DELIBERATELY NOT SWEPT — so you do not re-report it
+- **5a — you were right, and I was wrong in the procedure.** The SanDisk is
+  catalogued (`sandisk-sh32g-32gb.md`, Grade A); Branch 1 applied. Branch 2 is for
+  cards with **no record**, not cards new to a campaign. Holding fsck back was
+  correct under the overlay's bar — **and that bar is now lifted: 1a and 1b are
+  fixed**, so audit-then-fsck is safe to adopt.
+- **5b — punch-listed, not fixed.** `cardWarnings()` mixing capabilities into
+  warnings is real and your reading of `$02` is right. It is a **driver** change
+  and a public-API one, so it goes to the release gate with the busy-recovery item.
+- **5c — my defect, corrected.** Step 5.3d said "nothing destructive" while
+  `SD_write_probe` declares itself destructive in its own banner. You asked anyway;
+  a bench agent that trusted the sheet would not have. The step now names run 1 as
+  destructive and requires the card on the write-permission roster.
+- **5d — both gate misses were mine.** Stale SESSION STATE and a spent hand-back at
+  heading level, in the same document whose §8 checklist forbids exactly that. Both
+  cleared here. And §7.2a is the rule I wrote and then broke: this hand-back answers
+  every observation, including the ones that turned out to need no change.
 
-- **~40 doubled-sigil sites in regression suites and ad-hoc repro tools.** Their
-  transcripts are not kept as card records, and **editing `src/regression-tests/`
-  would move the roster SHA and re-open the certification question** for a cosmetic
-  fix. Not worth it before the parade.
-- **Grouped year (`2_023`) in three campaign probes.** They have no formatter
-  object; fixing it means adding a dependency to tools that are not in the parade.
-  Recorded, not done.
+#### 🔧 WHAT TO RE-SHAKE — wider than usual, and `run_test.sh` is in it
 
-#### 🔧 THE `mapfile` BLOCKER — routed and fixed
+Five things changed, and **one of them is the harness itself**:
 
-From your session-8 note, unrouted until now: four of seven `check_*.sh` used
-`mapfile` and one used `${var,,}`. Neither exists in **bash 3.2**, which is what
-macOS ships as `/bin/bash` — so the gate the overlay asks *you* to satisfy could
-not run on the machine that needs it. All four are now portable (`while IFS= read
--r` loops and `tr`), and all seven still pass here.
+```bash
+./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D REPEAT_3 -t 180
+./run_test.sh ../src/UTILS/SD_FAT32_audit.spin2 -t 300
+./run_test.sh ../src/UTILS/SD_FAT32_fsck.spin2 -t 300      # now safe to run
+```
 
-**The container cannot detect this regression class** — it runs bash 5 — so the
-rule now sits in the overlay next to the gate. If any of the seven still fails on
-your side, that is a finding and not your environment.
+Retained card, on the write-permission roster. **Expect:**
+
+- The banner reads **`RUN COMPLETED (END_SESSION, no error markers)`** — the words
+  `TEST PASSED` are gone. If a run shows `RUN COMPLETED WITH ERRORS`, read the five
+  lines it prints before deciding anything
+- `SD_FAT32_fsck` on a clean card: no `repaired:` lines, no repair-write errors
+- Identity block unchanged from your last green run — single `$`, grouped PSN, no NUL
+
+**Then resume 5.3 at unit 3 of 5.** Three Camera Plus units remain, then the Lexar
+reds (5.4, `-D REPEAT_3` on at least one), then the SanDisk Extremes.
 
 ### Earlier hand-backs — completed, and deliberately not kept here
 
-Sessions 1 → 2, 2 → 3, 6 → 7, 7 → 8 and 8 → 9 are done and their instructions are spent.
+Sessions 1 → 2, 2 → 3, 6 → 7, 7 → 8, 8 → 9, 9 → 10 and 10 → 11 are done and their instructions are spent.
 They are removed rather than demoted, because a superseded hand-back is not
 harmless: the session 1 → 2 block still ended "continue at **step 2**", which is now
 the one step that must **not** run, and a bench agent skimming for its next command
@@ -252,108 +280,32 @@ refused field. **The spread is asymmetric and this is now an acceptance rule:**
 | reads | **0–3 %** — an n=1 read delta is trustworthy |
 | writes | **17–34 %** — an n=1 write delta below ~35 % is inside one unit's own noise |
 
-### 5.2r / 5.2b — RE-SHAKE both instruments ◀ **START HERE** (~2 min total)
+### 5.2r / 5.2b — instrument shake-outs — ✅ DONE (sessions 9 and 11)
 
-**Third time, and it is the fix that re-opened it, not a fault.** Both instruments
-were edited again for CR-A and CR-B, so the shake-out has to be re-established
-before any one-shot unit. Your previous 5.2r / 5.2b results stand as *results* —
-this is the gate, not a re-measurement.
+Both green: NUL gone, `ASCII text`, bare `grep` returns the line, grouped single-`$`
+PSN, machine keys unchanged, `SD_speed_characterize` 300 s red FAIL → **63 s green**.
+Full harvest path proven — both logs together, exit 0, one `driver v1.8.0` banner,
+22 rows. All seven `check_*.sh` pass on macOS bash 3.2.
 
-```bash
-./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D REPEAT_3 -t 180
-./run_test.sh ../diagnostic-tests/SD_speed_characterize.spin2 -t 180
-```
+**A re-shake is owed again** — five things changed since, including `run_test.sh`
+itself. The list is in the session 11 → 12 hand-back above; that is where to start.
 
-Retained `$0000_0F14`, still in the socket.
+### 5.3d — is the `$0000_0E2F` fault ours? — ✅ ANSWERED: **card, not code**
 
-**Expect, both tools:**
+Three cards, two vendors, one driver, one day. Detail in the run notes.
 
-| Check | Expected |
+| Discriminator | Result |
 |---|---|
-| Card line | `Card: MID=$12 OID='4V' PNM='ASTC' rev 2.0` — single `$`, no `<NUL>` |
-| Serial line | `>>> SERIAL PSN=$0000_0F14  mfg 2023/6 <<<` — single `$`, **grouped**, `2023` not `2_023` |
-| NUL guard | **no NUL warning** from `run_test.sh` after capture |
-| File type | `file tools/logs/<newest>.log` → **ASCII text**, not `data` |
-| Bare grep | `grep PNM tools/logs/<newest>.log` with **no `-a`** returns the line |
-| Machine keys | `psn=$00000F14` in `CATALOG-CARD` still **ungrouped** — unchanged on purpose |
+| **Third axis** — SanDisk `$5BFE_CCD8`, independent silicon `$03_SH32G_8.0`, same sequence, no power cycle | **CMD24 ×2 PASS, no wedge.** This is what closed it |
+| **2 — tx-pad sweep** | 29 pads, both arms, `NO PASSING BAND`. **Fleet-default hypothesis rejected** — there is no tooth for the default to sit on |
+| **1 — clock** | Dead at 12.5 MHz, first op after a power cycle. **Marginal-path hypothesis rejected** |
+| **3 — align offset** | **Declined with reason, accepted.** Writes are structurally excluded from `effectiveAlignDelay()`; least informative run available |
 
-**New for 5.2b, and the point of CR-A:** `SD_speed_characterize` now emits
-`END_SESSION`, so it should exit **clean in ~62 s** — no 300 s wait, no red
-`TEST FAILED`. The `-t 180` above is deliberately below the old timeout: if it
-still runs to the limit, `END_SESSION` did not land and that is a finding.
-
-**Also worth one line while you are here:** run all seven `tools/check_*.sh`. Four
-were rewritten for bash 3.2 and the container cannot test that — if any still dies
-on your side, it is a finding, not your environment.
-
-**Stop and hand back if** the NUL warning fires, either tool times out, or the
-serial line is not the grouped single-sigil form. Any of those means a fix is
-incomplete and a one-shot transcript would carry it permanently.
-
-Then feed both logs to `harvest_catalog.sh` together — same as last session, it
-proves the whole path before step 6 depends on it.
-
-### 5.3d — DISCRIMINATE the `$0000_0E2F` fault before filing it ◀ **when the bench resumes**
-
-**Stephen's question was whether this falls inside the read/write defaults v1.8.0
-changed. Answered from source below; two of the three answers are structural, the
-third needs one measurement — and the card and instrument are both already here.**
-
-**What v1.8.0 actually changed on the phase defaults, and what it did not:**
-
-| Control | Path it affects | Changed in v1.8.0? |
-|---|---|---|
-| `align_delay_offset` 0 → **+5** | **READ only** — `effectiveAlignDelay()` is called from exactly two places, `readSector()` and `readSectors()` | **yes** (`a1d8b08`, 2026-08-19) |
-| `tx_align_delay` = **4** | **WRITE** — the WAITX pad in `writeSector()` / `writeSectors()` | **no.** 2 → 4 landed in `8b6cca9` on 2026-08-11, **before the v1.7.0 tag** — this card would behave the same on the released driver |
-
-So **the changed read default cannot make writes fail** — it is not in the write
-path at all. And the write pad is not new. `clampUserSpeed()` only *lowers* speed
-(more margin, and the control card ran the same clamp), the CMD6 switch-back only
-runs if high speed was negotiated, and the CMD12 quiesce is init-time.
-
-**Where the control argument is weaker than it looks.** An identical silicon key is
-MID/PNM/PRV — *product identity, not timing margin.* This campaign measured that
-same-family units differ: the tx tooth appeared on **3 of 5 cards**, and one PNY
-unit moved 3× between rounds. Step 5.3 exists because same label ≠ same behaviour.
-So `$0000_0F14` passing is strong evidence, **not proof**.
-
-**Three runs, in this order, all on the card already in the socket. Nothing
-perishable.**
-
-> ⚠ **CORRECTION (2026-08-22): run 1 IS destructive.** `SD_write_probe` declares
-> `DESTRUCTIVE: scratch LBA 200_100+` in its own banner, and on a card with a
-> populated volume that LBA is inside the data area. An earlier version of this
-> section said "nothing destructive", which is exactly the kind of instruction a
-> bench agent is entitled to trust — it asked anyway and Stephen granted permission
-> per card. **Run 1 needs the card on the session's write-permission roster
-> (`CATALOG-PROCEDURE.md` §Arrival protocol); runs 2 and 3 are read-only.**
-
-1. **Clock discriminator — run this first, it is the cheapest and the sharpest.**
-   Re-run the failing write at roughly half clock (`setSPISpeed()` ~12.5 MHz).
-   **A dead write path does not care about clock; a marginal one does.** Writes
-   recover → this is a timing-margin story and the defaults are back in scope.
-   Writes fail identically at any clock → the write path is genuinely dead and it
-   is a unit fault.
-
-2. **tx-pad sweep — the one that could make this a fleet finding.**
-   `SD_tx_phase_shmoo` already sweeps pads 2..30 and its model predicts losing
-   teeth at pad ≡ 1 (mod hp) — 8, 15, 22, 29 at hp=7. The shipped default is **4**,
-   clear of those on the three cards measured. **If some other pad restores writes
-   on this unit, its tooth is wider or shifted and the shipped default lands on it**
-   — that is a shipped-default defect affecting an unknown fraction of cards, not a
-   card to put in a drawer. *(This is the tool whose NUL defect was fixed this
-   session, so re-shake it first.)*
-
-3. **Align discriminator — for the multi-block-read half only.**
-   `debugSetAlignDelayOffset(0)` restores the pre-v1.8.0 value. Writes are
-   unaffected by construction, but `readSectors()` (CMD18) *does* use it, so this
-   is the one part of the symptom the read default is not structurally excluded
-   from. Single-sector reads passing at the same value argues against it; measure
-   rather than argue.
-
-**Report all three outcomes even if the first is decisive** — a negative result
-here is what lets the unit-fault verdict be written down as measured rather than
-inferred.
+**One code question survives the verdict and is punch-listed, not fixed:** the
+driver never recovers from a card that goes busy mid-write (`-6 → -3 → -8 → -8 →
+power cycle`). Not card-specific; any card that goes busy walks it. A driver change
+would invalidate 535/0, so it is a release-gate decision. **`$0000_0E2F` is retained
+as a 6-second deterministic trigger for it** — do not deploy or reformat.
 
 ### 5.3 — Instance variance: all 5 Camera Plus
 
@@ -435,7 +387,7 @@ spanning two driver versions.
 
 **Outstanding**
 
-- [~] **Step 5** — ▶ in progress. 5.1 identify ✅, 5.2 run variance ✅ *(reads 0–3 %, writes 17–34 %)*, 5.2r/5.2b shake-outs ✅ once and **owed again after the CR-A/CR-B edits**. Then 5.3–5.5; **no one-shot card seated yet**
+- [~] **Step 5** — ▶ in progress. 5.1 ✅, 5.2 ✅ *(reads 0–3 %, writes 17–34 %)*, 5.2r/5.2b ✅, 5.3d ✅ **card not code**. **Re-shake owed** (5 things changed incl. run_test.sh), then **5.3 resumes at unit 3 of 5**; **no one-shot card seated yet**
 - [ ] **Step 6** — catalog tables harvested, single driver-version banner 🔴 **RELEASE GATE**
 - [ ] Card records for the two uncatalogued retained Gigastones (`$0000_0E2F`, `$0000_01C7`), plus `$0001_9B39` — that last one needs **one human look at its printed label**
 
