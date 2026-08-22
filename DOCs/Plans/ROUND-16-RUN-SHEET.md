@@ -318,7 +318,15 @@ unit moved 3× between rounds. Step 5.3 exists because same label ≠ same behav
 So `$0000_0F14` passing is strong evidence, **not proof**.
 
 **Three runs, in this order, all on the card already in the socket. Nothing
-perishable, nothing destructive.**
+perishable.**
+
+> ⚠ **CORRECTION (2026-08-22): run 1 IS destructive.** `SD_write_probe` declares
+> `DESTRUCTIVE: scratch LBA 200_100+` in its own banner, and on a card with a
+> populated volume that LBA is inside the data area. An earlier version of this
+> section said "nothing destructive", which is exactly the kind of instruction a
+> bench agent is entitled to trust — it asked anyway and Stephen granted permission
+> per card. **Run 1 needs the card on the session's write-permission roster
+> (`CATALOG-PROCEDURE.md` §Arrival protocol); runs 2 and 3 are read-only.**
 
 1. **Clock discriminator — run this first, it is the cheapest and the sharpest.**
    Re-run the failing write at roughly half clock (`setSPISpeed()` ~12.5 MHz).

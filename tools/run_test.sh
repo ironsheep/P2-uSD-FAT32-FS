@@ -259,9 +259,34 @@ fi
 
 # --- Report Results ---
 
+# RESULT-AWARE VERDICT (2026-08-21).
+#
+# The banner used to read "TEST PASSED" whenever END_SESSION appeared. That is a
+# claim this harness cannot support: it knows the run COMPLETED, not that the tool
+# was satisfied. A benchmark run that logged 15 errors and emitted zero catalog
+# rows was reported green, and would have been filed as a successful capture of a
+# card that does not come back. It was caught only because the bench counts rows by
+# habit -- nothing here would have said otherwise.
+#
+# So the wording now says what is actually known, and the transcript is scanned for
+# markers that mean a tool reported trouble. Patterns are deliberately narrow:
+# "-> FAIL" is the regression framework's per-check failure line, and matches
+# neither "Fail: 0" in its own summary nor the word "fail" in prose.
+ERR_COUNT=0
+if [[ -n "$LOG_FILE" ]]; then
+    ERR_COUNT=$(LC_ALL=C grep -acE -- '-> FAIL|WRITE_ERR|CONFIRMED WRITE CORRUPTION|FATAL|ERROR:|MISMATCH|Cannot initialize|BAD TEST COUNTS' "$LOG_FILE" 2>/dev/null || echo 0)
+fi
+
 case $PNUT_EXIT_CODE in
     0)
-        echo -e "${GREEN}=== TEST PASSED (END_SESSION detected) [${RUN_ELAPSED}s elapsed] ===${NC}"
+        if [[ "$ERR_COUNT" -gt 0 ]]; then
+            echo -e "${RED}=== RUN COMPLETED WITH ERRORS -- ${ERR_COUNT} marker line(s) [${RUN_ELAPSED}s elapsed] ===${NC}"
+            echo -e "${RED}    END_SESSION was reached, so the run finished; it did NOT pass.${NC}"
+            echo -e "${RED}    First lines that matched:${NC}"
+            LC_ALL=C grep -anE -- '-> FAIL|WRITE_ERR|CONFIRMED WRITE CORRUPTION|FATAL|ERROR:|MISMATCH|Cannot initialize|BAD TEST COUNTS' "$LOG_FILE" 2>/dev/null | head -5 | sed 's/^/      /'
+        else
+            echo -e "${GREEN}=== RUN COMPLETED (END_SESSION, no error markers) [${RUN_ELAPSED}s elapsed] ===${NC}"
+        fi
         ;;
     124)
         echo -e "${RED}=== TEST FAILED (Timeout after ${TIMEOUT_SECS}s) [${RUN_ELAPSED}s elapsed] ===${NC}"

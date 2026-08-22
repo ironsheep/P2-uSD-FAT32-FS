@@ -709,29 +709,48 @@ PRI verifyRawWrite(count) : status | sec, idx, bad, first_bad, exp, got, was_hs
 
     debug("  NOTE: speed was dropped to attribute this; high-speed mode is now OFF and later timings in this run are not comparable.")
 
-PRI runComparisonTest(count) | idx, start_ct, elapsed_ct, single_us, multi_us, size, improvement, readCt
+PRI runComparisonTest(count) | idx, start_ct, elapsed_ct, single_us, multi_us, size, improvement, readCt, ok
 ' Compare N individual single-sector reads vs one multi-sector read.
 '
 ' @param count - Number of sectors for comparison
 
     size := count * sd.SECTOR_SIZE
 
+    ' EVERY OPERATION IS CHECKED BEFORE ITS TIMING IS PUBLISHED (2026-08-21).
+    ' This routine used to time whatever happened, failed or not. On a card whose
+    ' multi-sector path was dead it printed "4_290_217_290 us" -- a wrapped negative
+    ' -- and then derived an "Improvement:" percentage from operations that never
+    ' ran. A number that shape is obviously wrong to a human reading it once; it is
+    ' not obviously wrong to a harvester, and this transcript feeds the catalog.
+    ' A failed comparison now reports the failure and publishes nothing.
+
     ' Ensure test data exists
     fillBuffer(size, $CC)
-    sd.writeSectorsRaw(TEST_SECTOR, count, @testBuffer)
+    if sd.writeSectorsRaw(TEST_SECTOR, count, @testBuffer) <> count
+        debug("  ERROR: comparison setup write failed -- no comparison is possible on this card")
+        return
 
     ' Time N individual single-sector reads
+    ok := true
     start_ct := getct()
     repeat idx from 0 to count - 1
         readCt := sd.readSectorsRaw(TEST_SECTOR + idx, 1, @testBuffer + (idx * sd.SECTOR_SIZE))
+        if readCt <> 1
+            ok := false
     elapsed_ct := getct() - start_ct
     single_us := elapsed_ct / (clkfreq / 1_000_000)
 
     ' Time one multi-sector read
     start_ct := getct()
     readCt := sd.readSectorsRaw(TEST_SECTOR, count, @testBuffer)
+    if readCt <> count
+        ok := false
     elapsed_ct := getct() - start_ct
     multi_us := elapsed_ct / (clkfreq / 1_000_000)
+
+    if not ok
+        debug("  ERROR: one or more reads failed -- timings withheld, no Improvement figure")
+        return
 
     if single_us > 0
         improvement := ((single_us - multi_us) * 100) / single_us

@@ -137,6 +137,7 @@ VAR
   ' FAT cache state
   LONG    fatBufSector          ' which FAT1 sector is cached (-1 = none)
   LONG    fatBufDirty           ' TRUE if fatBuf needs writing
+  LONG    fatBufUnknown         ' TRUE if the cached sector could NOT be read -- see readFAT
 
   ' Filesystem geometry (populated by readGeometry)
   LONG    partitionStart
@@ -337,7 +338,11 @@ PRI run() | result, cardSectors
     ' Initialize card for raw sector access
     result := sd.initCardOnly(pin_cs, pin_mosi, pin_miso, pin_sck)
     if result < 0
-        fifo.put(@"FATAL: Cannot initialize card!")
+        ' The code was captured, tested and thrown away until 2026-08-21. "Cannot
+        ' initialize card!" is the same sentence for a wedged card, an absent card
+        ' and a wiring fault, and on 2026-08-21 it cost the mechanism behind a
+        ' 17:23 failure permanently -- the run that could have named it was over.
+        fifo.putFmt1(@"FATAL: Cannot initialize card -- initCardOnly() returned %d", result)
     else
         cardSectors := sd.cardSizeSectors()
 
@@ -371,6 +376,7 @@ PRI runFsck(cardSectors)
     longfill(@v_failNames, 0, MAX_FAIL_NAMES)
     scanDepth := 0
     fatBufSector := -1
+    fatBufUnknown := false
     fatBufDirty := false
 
     if dryRun
@@ -523,17 +529,30 @@ PRI readOrFail(sector, pBuf) : bOk
     return true
 
 
-PRI doRepairWrite(sector, pBuf)
+PRI doRepairWrite(sector, pBuf) : bOk | wrStatus
 ' Perform a repair sector write, or skip the write in MODE_AUDIT (dry-run).
 ' Every fsck repair site routes its write through here so audit mode can
 ' exercise the same detection logic with zero risk to the card.
 '
+' THE WRITE STATUS IS CHECKED. It was discarded until 2026-08-21, so a repair that
+' never landed still printed "repaired:" and still counted toward the repair total.
+' An operator was told a volume had been fixed while nothing on the card had
+' changed -- and the next thing anyone does with a volume believed repaired is
+' trust it. A failed repair is reported here, counted as an error so the run cannot
+' reach CLEAN, and returned FALSE so the caller does not count it as a repair.
+'
 ' @param sector - Sector number to write
 ' @param pBuf - Pointer to 512-byte buffer to write
+' @returns bOk - TRUE if the sector was written (or skipped in audit mode)
 
     if dryRun
-        return                                                                  '  MODE_AUDIT -- detection only, no writes
-    sd.writeSectorRaw(sector, pBuf)
+        return true                                                             '  MODE_AUDIT -- detection only, no writes
+    wrStatus := sd.writeSectorRaw(sector, pBuf)
+    if wrStatus < 0
+        fifo.putFmt2(@"  ERROR: repair write to sector %d FAILED (status %d) -- the card was NOT changed", sector, wrStatus)
+        v_errorCount++
+        return false
+    return true
 
 
 ' =========================================================================
@@ -684,8 +703,8 @@ PRI fsckPass1() | idx, mismatch, fsinfoDirty, startRepairs
 
     if mismatch
         fifo.putFmt1(@"  %s: backup VBR out of sync with the primary", repairTag())
-        doRepairWrite(partitionStart + 6, @buf)
-        v_repairCount++
+        if doRepairWrite(partitionStart + 6, @buf)
+            v_repairCount++
     else
         fifo.put(@"  [OK] Backup VBR matches")
 
@@ -731,8 +750,8 @@ PRI fsckPass1() | idx, mismatch, fsinfoDirty, startRepairs
 
     if mismatch
         fifo.putFmt1(@"  %s: backup FSInfo out of sync with the primary", repairTag())
-        doRepairWrite(partitionStart + 7, @buf)
-        v_repairCount++
+        if doRepairWrite(partitionStart + 7, @buf)
+            v_repairCount++
     else
         fifo.put(@"  [OK] Backup FSInfo matches")
 
@@ -746,8 +765,8 @@ PRI fsckPass1() | idx, mismatch, fsinfoDirty, startRepairs
     if (LONG[@buf] & sd.FAT32_ENTRY_MASK) <> (($0FFFFF00 | mediaType) & sd.FAT32_ENTRY_MASK)
         fifo.putFmt1(@"  %s: FAT[0] media type byte wrong", repairTag())
         LONG[@buf] := ($0FFFFF00 | mediaType) | (LONG[@buf] & $F0000000)
-        doRepairWrite(fat1Start, @buf)
-        v_repairCount++
+        if doRepairWrite(fat1Start, @buf)
+            v_repairCount++
     else
         fifo.put(@"  [OK] FAT[0] media type")
 
@@ -755,8 +774,8 @@ PRI fsckPass1() | idx, mismatch, fsinfoDirty, startRepairs
     if (LONG[@buf + 4] & sd.FAT32_ENTRY_MASK) <> sd.FAT32_EOC_MARK
         fifo.putFmt1(@"  %s: FAT[1] end-of-chain marker wrong", repairTag())
         LONG[@buf + 4] := sd.FAT32_EOC_MARK | (LONG[@buf + 4] & $F0000000)
-        doRepairWrite(fat1Start, @buf)
-        v_repairCount++
+        if doRepairWrite(fat1Start, @buf)
+            v_repairCount++
     else
         fifo.put(@"  [OK] FAT[1] EOC marker")
 
@@ -764,8 +783,8 @@ PRI fsckPass1() | idx, mismatch, fsinfoDirty, startRepairs
     if (LONG[@buf + 8] & sd.FAT32_ENTRY_MASK) == FAT_FREE
         fifo.putFmt1(@"  %s: root cluster marked free", repairTag())
         LONG[@buf + 8] := sd.FAT32_EOC_MARK | (LONG[@buf + 8] & $F0000000)
-        doRepairWrite(fat1Start, @buf)
-        v_repairCount++
+        if doRepairWrite(fat1Start, @buf)
+            v_repairCount++
     else
         fifo.put(@"  [OK] FAT[2] root cluster")
 
@@ -1026,6 +1045,15 @@ PRI fsckValidateChain(startClus, fSize, isDir) | clus, nextClus, chainLen, expec
         ' log could print ERROR and then summarise "Errors: 0". One line now carries
         ' the cluster, the bad reference and the repair state together.
         if nextClus < 2
+            ' The zero-fill in readFAT is what makes an unreadable FAT sector SAFE to
+            ' walk -- but it also makes it look exactly like a free entry, and this is
+            ' the site that would then "repair" a chain on the strength of it. On
+            ' 2026-08-21 that wrote a root-directory FAT entry from a sector whose own
+            ' transcript line said "contents unknown". Report, do not repair.
+            if fatBufUnknown
+                fifo.putFmt2(@"  ERROR: chain at cluster %d cannot be judged -- its FAT sector was unreadable (next ref %d is substituted, not read)", clus, nextClus)
+                v_errorCount++
+                quit
             if currentWindow == 0
                 writeFAT(clus, sd.FAT32_EOC_MARK)
                 fifo.putFmt3(@"  %s: chain unterminated at cluster %d -- next ref %d is a free/reserved entry", repairTag(), clus, nextClus)
@@ -1204,8 +1232,8 @@ PRI fsckPass4() | fatSector, entIdx, clus, fatVal, freeCount, syncCount, mismatc
 
         if mismatch
             ' Copy FAT1 to FAT2
-            doRepairWrite(fat2Start + fatSector, @buf)
-            syncCount++
+            if doRepairWrite(fat2Start + fatSector, @buf)
+                syncCount++
 
     if syncCount > 0
         fifo.putFmt2(@"  %s: %d FAT sectors out of sync with the backup", repairTag(), syncCount)
@@ -1224,8 +1252,8 @@ PRI fsckPass4() | fatSector, entIdx, clus, fatVal, freeCount, syncCount, mismatc
         LONG[@buf + FSINFO_FREE_COUNT_OFFSET] := freeCount
         doRepairWrite(partitionStart + 1, @buf)
         ' Update backup FSInfo too
-        doRepairWrite(partitionStart + 7, @buf)
-        v_repairCount++
+        if doRepairWrite(partitionStart + 7, @buf)
+            v_repairCount++
     else
         fifo.put(@"  [OK] FSInfo free count correct")
 
@@ -1266,8 +1294,10 @@ PRI readFAT(cluster) : value | sector, offset
 
     if sector <> fatBufSector
         flushFAT()
+        fatBufUnknown := false
         if not readOrFail(sector, @fatBuf)
             longfill(@fatBuf, FAT_FREE, FAT_ENTRIES_PER_SECTOR)                 '  never hand back the previous sector's links
+            fatBufUnknown := true                                               '  and never let a caller REPAIR from the substitute
         fatBufSector := sector
 
     value := LONG[@fatBuf + offset]
