@@ -317,6 +317,40 @@ repeated to 0.3%. So:
    **Consequence: never publish a write row from a single pass.** Use `-D REPEAT_3`
    or better on every write measurement, publish the range, and record run order —
    which is what the run-number stamp on each `CATALOG-ROW` exists for.
+5a. **NEVER COMPARE TWO ARMS WITHOUT STATING THE CARD'S WRITE HISTORY, AND NEVER
+   LEAVE ARM ORDER UNCOUNTERBALANCED.** Rule 5 says the first *run* is an outlier;
+   this says the first *arm* is too, and for a different reason. On some cards the
+   write rate decays with **cumulative write volume** and recovers with idle, so
+   whichever arm runs first measures a more-rested card. Every two-armed run in this
+   campaign held the order constant — standard first — and it produced a false
+   finding that stood for four days.
+
+   Measured 2026-08-22, Samsung EVO Select 128 GB, single-sector raw write, KB/s:
+
+   | | card RESTED | card WORKED |
+   |---|---:|---:|
+   | **standard 25 MHz** | 405 | 187 |
+   | **high speed 43.75 MHz** | **463** | 174 |
+
+   High-speed-on-rested is the **fastest of the four cells**, and a second unit run
+   high-speed-first decays monotonically **straight through the arm switch with no
+   step at the boundary** (463, 457, 442 ‖ 369, 341, 315). The published *"−52 %
+   write regression at high speed"* compared rested-standard against worked-high-speed:
+   **rest state, not the clock.** On this card the bias outweighs a 1.75× clock change.
+
+   **It is not universal, and that is exactly why it cannot be ignored.** A scan of
+   every `REPEAT_3` log on disk: Samsung EVO Select decays deeply (−62 % p1→p3), Lexar
+   red and SanDisk are **flat to ±3 %**, Gigastone Camera Plus is noisy rather than
+   monotonic. Like rule 4a, which family a card belongs to is only knowable *after*
+   measuring it — so the control cannot be dropped selectively.
+
+   **What to do:** counterbalance arm order across the roster (or reverse it on a
+   sample and bound the effect), record for every arm how much writing the card has
+   taken since it was last idle, and treat a rested card's first arm as a spendable
+   one-shot — **a card's rested state can be measured exactly once**, and it *is* the
+   measurement. The mechanism consistent with this is an SLC write cache absorbing the
+   first burst and then folding once exhausted; cache size scales with capacity, which
+   is an open question (see the punch list) rather than a settled fact.
 
 ## Prerequisites
 
