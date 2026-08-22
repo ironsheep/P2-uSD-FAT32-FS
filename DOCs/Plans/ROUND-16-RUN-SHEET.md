@@ -307,11 +307,25 @@ power cycle`). Not card-specific; any card that goes busy walks it. A driver cha
 would invalidate 535/0, so it is a release-gate decision. **`$0000_0E2F` is retained
 as a 6-second deterministic trigger for it** — do not deploy or reformat.
 
-### 5.3 — Instance variance: all 5 Camera Plus
+### 5.3 — Instance variance: **5 Camera Plus units, 4 of them measurable**
 
-n=5 is the only set that can show a distribution. **Apply 5.2's acceptance rule:**
-report write deltas below ~35 % as *inside run-to-run spread*, not as unit
-differences. Read deltas stand at n=1.
+**The set is still n=5. `$0000_0E2F` is not dropped from it — it is a result in
+it.** Four units yield throughput rows; the fifth cannot complete a write. Report
+the sweep as *five units, four measurable, one write-dead*, never as "four units".
+
+*Why this is not pedantry:* excluding the failure and publishing a four-unit spread
+would hide the most consequential thing this sweep can find — **one unit in five of
+this product, in our own drawer, cannot write.** That is a property of the product
+family, it is exactly what an instance-variance experiment exists to surface, and
+it is far more useful to a reader than the throughput spread of the survivors. A
+sample that quietly drops its failures reports the health of the units that
+happened to work.
+
+The throughput **table** therefore has four rows; the **finding** is over five
+units, and the fifth is named with its fault. Resume at unit 3 of 5.
+
+**Apply 5.2's acceptance rule** to the four that measure: write deltas below ~35 %
+are *inside run-to-run spread*, not unit differences. Read deltas stand at n=1.
 
 ### 5.4 — The 3 Lexar reds — not optional
 
