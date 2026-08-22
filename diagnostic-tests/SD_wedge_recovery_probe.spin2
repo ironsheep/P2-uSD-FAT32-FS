@@ -123,6 +123,19 @@ CON
      ' of room as an explanation before this rung reports failure.
      RUNG3_QUIET_MS   = 45_000
 
+     ' *** waitms() CANNOT BE HANDED RUNG3_QUIET_MS DIRECTLY, AND IT FAILS SILENTLY. ***
+     ' Spin2 computes waitms(ms) as WAITX((CLKFREQ/1000) * ms - 1) in 32-bit arithmetic, so at
+     ' 350 MHz the tick product overflows past roughly 6_100 ms and the wait collapses to
+     ' nothing -- no error, no warning, an instant return. Session 15 lost rung 3 to exactly
+     ' this: waitms(45_000) returned in 250 ms and the probe then printed a verdict that rested
+     ' on a 45 s wait it had never taken. The same hazard is documented at
+     ' SD_la_streamer_read.spin2:63, which loops waitms(1000) for the same reason.
+     '
+     ' So the wait is sliced, and quietWait() MEASURES it with getms() instead of asserting it.
+     ' 1_000 ms is 350M ticks at 350 MHz -- 16% of the ceiling, and safe at any P2 clock.
+     QUIET_SLICE_MS   = 1_000
+     QUIET_REPORT_S   = 5                        ' progress line cadence, in seconds
+
 ' Same pragma set as the other socket-campaign probes (known-good binary shape on both pin bases)
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_RAW
@@ -163,6 +176,11 @@ provokeBuf      byte    0[512]
 provokeBuf_guard byte   0[16]
 readBuf         byte    0[512]
 readBuf_guard   byte    0[16]
+
+' What rung 3's quiet wait ACTUALLY took, in ms, measured rather than assumed. The final
+' verdict reads this instead of RUNG3_QUIET_MS, so a wait that does not happen can never
+' again be reported as one that did. Zero means rung 3 was never reached.
+quietActualMs   long    0
 
 
 
@@ -248,11 +266,21 @@ PUB go() | status, rung
     if rung == 0
         debug("RESULT: NOT RECOVERABLE ON THE BUS.")
         debug("=================================================================")
-        debug("  Every rung failed, including a ", udec_(RUNG3_QUIET_MS / 1000), " s quiet wait with the bus idle.")
-        debug("  'Still programming' has run out of room as an explanation.")
-        debug("  *** A CMD0-based recovery path in the driver would NOT fix this card. ***")
-        debug("  The busy-recovery fix must be judged on cards that CAN be recovered;")
-        debug("  this specimen is evidence the fix has a floor, not that it is worthless.")
+        ' Every claim below rests on rung 3 having actually waited. It is reported from the
+        ' MEASURED figure, and withheld entirely if the wait fell short -- session 15 printed
+        ' this verdict off a 45 s wait that took 250 ms, and the conclusions were unsupported.
+        if quietActualMs >= (RUNG3_QUIET_MS - QUIET_SLICE_MS)
+            debug("  Every rung failed, including a ", udec_(quietActualMs / 1000), " s quiet wait with the bus idle (measured).")
+            debug("  'Still programming' has run out of room as an explanation.")
+            debug("  *** A CMD0-based recovery path in the driver would NOT fix this card. ***")
+            debug("  The busy-recovery fix must be judged on cards that CAN be recovered;")
+            debug("  this specimen is evidence the fix has a floor, not that it is worthless.")
+        else
+            debug("  *** VERDICT WITHHELD -- rung 3's quiet wait measured only ", udec_(quietActualMs), " ms. ***")
+            debug("  What IS established: the wedge survives CMD0-visible init plus ", udec_(RUNG2_ATTEMPTS), " retries")
+            debug("  at ", udec_(RUNG2_GAP_MS), " ms spacing. Whether real quiet time recovers it is UNMEASURED,")
+            debug("  so nothing here rules out 'still programming' and nothing here says what")
+            debug("  a driver-side recovery path would or would not fix.")
     else
         debug("RESULT: RECOVERED AT RUNG ", udec_(rung))
         debug("=================================================================")
@@ -300,11 +328,42 @@ PRI climbLadder() : rung | attempt
     debug("  time with nothing on the bus, does it finish? Chosen well beyond the 30 s SDSC")
     debug("  write timeout so a failure here rules the explanation out rather than leaving it open.")
     sd.stop()                                           ' bus goes idle for the whole quiet window
-    waitms(RUNG3_QUIET_MS)
+    quietActualMs := quietWait(RUNG3_QUIET_MS)
+    if quietActualMs < (RUNG3_QUIET_MS - QUIET_SLICE_MS)
+        debug(" ")
+        debug("  *** THE QUIET WAIT DID NOT HAPPEN. Asked for ", udec_(RUNG3_QUIET_MS), " ms, measured ", udec_(quietActualMs), " ms.")
+        debug("      Rung 3 has not been taken, whatever it reports below. Do not draw a")
+        debug("      conclusion about 'still programming' from this run.")
     if tryRecover()
         return 3
 
     return 0
+
+
+PRI quietWait(totalMs) : actualMs | startMs, remaining, slice, nextReportS, elapsedS
+' Wait totalMs with the bus idle, and return what was ACTUALLY waited, in ms.
+'
+' Sliced because waitms() overflows its 32-bit tick product past roughly 6_100 ms at 350 MHz
+' and returns instantly rather than complaining -- see QUIET_SLICE_MS above for the full
+' account. Measured with getms(), whose 49.7-day wrap has room to spare, because the failure
+' this replaces was a wait that was asserted and never taken. An instrument that reports its
+' own elapsed time cannot lose a rung silently a second time.
+
+    startMs := getms()
+    remaining := totalMs
+    nextReportS := QUIET_REPORT_S
+
+    repeat while remaining > 0
+        slice := remaining <# QUIET_SLICE_MS
+        waitms(slice)
+        remaining -= slice
+        elapsedS := (getms() - startMs) / 1000
+        if elapsedS >= nextReportS
+            debug("    ... ", udec_(elapsedS), " s of ", udec_(totalMs / 1000), " s elapsed, bus idle")
+            nextReportS := elapsedS + QUIET_REPORT_S
+
+    actualMs := getms() - startMs
+    debug("  quiet wait complete: ", udec_(actualMs), " ms measured (asked ", udec_(totalMs), " ms)")
 
 
 PRI tryRecover() : recovered | status
