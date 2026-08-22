@@ -6667,3 +6667,106 @@ container, not a criticism of the grant.
   — 10.4 s total run, 250 ms for a rung that claims 45 s — so a repeat adds nothing.
 - Phase 4 write-permission roster: correctly not requested. The run sheet states the
   grant is not live and Phase 1 needs nothing beyond the shake-out card and `$0000_0E2F`.
+
+---
+
+# ⏸ BENCH PAUSED — hand-back to container, 2026-08-22 (session 15 → 16)
+
+**THIS SECTION IS THE ENTRY POINT.** Seven detail sections precede it.
+**Side: EXECUTING agent** (bench, macOS host; `uname -s` = `Darwin`).
+
+## 1. Tree state — scoped per §6.1
+
+`git status --short -- src/ diagnostic-tests/` → **empty, all session.** The bench
+touched no source. All tree movement is the bench's own commits to this file.
+
+| Line | SHA | Moved? |
+|---|---|---|
+| driver `src/micro_sd_fat32_fs.spin2` | **`00a8d45`** | **NO — 535 / 0 stands, both geometries** |
+| roster `src/regression-tests/` | **`35ca016`** | NO — no suite re-runs |
+| buildable `src/ diagnostic-tests/` | **`4fdb826`** | yes, overnight, before any run |
+
+**Document dirt:** none outstanding; seen and committed. `check_doc_version.sh` exit 0.
+**All seven `tools/check_*.sh` exit 0 on bash 3.2.57** — no live bash-4-isms (5 matches
+are portability comments). This is the bench-only check the container cannot run.
+
+## 2. Steps completed
+
+| Step | Result |
+|---|---|
+| **P1.1** instrument shake-out @ `4fdb826` | ✅ **PASS** — 45/45 + 9/9 rows carry CRC fields; harvester exit 0, one v1.8.0 banner, 2 tables, 21 rows, `CRC` = `clean`. All four render states proven distinguishable |
+| **P1.2** EVO identity | ✅ **PASS** — unit 1 `$4AC8_5F42`, unit 2 `$C030_5565`. Settles `CARD-LABELS.md` L103. ⚠ **partially delivered — see §4** |
+| **P1.3** fsck 1b failure path | ✅ **PASS** — all three criteria; card unchanged, 0 successful writes |
+| **P1.4** wedge recovery ladder | ⛔ **§4.4 HARD STOP** — rung 3 never executed |
+| **P1.5** hp=4 write margin | ⏭ **skipped** — `SD_hp4_write_margin.spin2` not in tree, per run sheet |
+| **P1.6** CSD write-protect | ✅ **PASS** — `PERM_WRITE_PROTECT: 0`, `TMP_WRITE_PROTECT: 0` |
+
+**All cards Phase 1 names were tested:** `$5BFE_CCD8`, both EVO units, `$0000_0E2F`.
+
+## 3. Observations owed an answer (§7 item 2a)
+
+1. **P1.4 rung 3 did not run.** 10.4 s total; rung 3 header → result = 250 ms for a
+   claimed 45 s wait. Its printed verdict (*"CMD0-based recovery would NOT fix this
+   card"*) is unsupported. **D1's design question is still open.** A healthy card exits
+   at `NO WEDGE` before the ladder, so the shake-out structurally cannot catch this.
+2. **fsck pass 4 renders verdicts from failed reads.** `[OK] FAT1 and FAT2 in sync` and
+   `Free clusters: 0` printed immediately after `ERROR: Could not read sector 8224`, and
+   `freeCount` from that aborted scan reaches an FSInfo write. Severity is yours to
+   assign — the bench withdrew its own classification.
+3. **`run_test.sh` error gate, two defects.** CR-1: `grep -c` exits 1 on zero, so
+   `|| echo 0` yields `$'0\n0'` and a shell syntax error on every clean run. CR-2: a
+   missing/unreadable log gives `ERR_COUNT=0` → prints "no error markers" on no evidence.
+   Failure path is intact (dirty log → RED, confirmed live in P1.3).
+4. **The EVO −52 % is an arm-order artifact**, not a high-speed regression. 2×2 complete;
+   high-speed-on-rested is the fastest cell. Decay is **card-side, Samsung-specific** —
+   Lexar and SanDisk flat to ±3 %, so **step 5's Lexar +47/+44 stands unaffected**.
+   The bench's earlier fleet-wide bias claim was withdrawn in part 3.
+5. **`initCardOnly()` succeeded on `$0000_0E2F`** (P1.3 and P1.6), which todo **#3348**
+   says it should not. Bench draws no conclusion.
+6. **Stephen's question, handed over unplanned:** is the decay independent of **card
+   capacity**? EVO Select 64 GB / 32 GB units exist physically but are **uncatalogued**.
+   Container to plan and order.
+
+## 4. ⚠ What the bench did NOT finish, and it is the bench's own miss
+
+**P1.2's benchmark half is only delivered on unit 1.** The run sheet asked for a
+`-D REPEAT_3` benchmark on each unit. Unit 2 produced **raw-tier rows only**:
+
+| Runs | Card | rows | file-tier rows |
+|---|---|---:|---:|
+| 3 | `$4AC8_5F42` | 45 | **21** |
+| 2 | `$C030_5565` | 24 | **0** |
+
+Unit 2 arrived **exFAT**, so the file tier self-skipped (Finding 7 fallback working as
+designed). **Stephen granted format on unit 2 and the bench never used it** — it flagged
+the format as pending, moved to P1.3, and did not return. Consequences:
+
+- No file-level numbers for unit 2; unit-to-unit attribution exists on the raw tier only.
+- Unit 2's standard arm ran on a **worked** card — its one rested state was deliberately
+  spent on the high-speed arm to fill the missing 2×2 cell. That trade bought finding 4
+  and the bench would make it again, but unit 2 has no rested-standard number and cannot
+  now acquire one.
+- Post-format is the canonical catalog state (§5.3ab), so a format costs nothing further.
+
+**Closing it needs no new card** — unit 2 is retained, format is already authorized,
+and it is a format plus two arms.
+
+## 5. Cards
+
+`$0000_0E2F` is in the EDGE socket, **unwedged** (power-cycled after P1.4), unformatted.
+**No write landed on it all session.** It remains an open-finding card, out of every
+grant. Everything else is out of the rig.
+
+**Write grant this session, verbatim:** *"cards for this session are writeable EXCEPT for
+Gigastone 64GB unmarked (2 of 5 in our group)"*, plus for `$0000_0E2F` specifically:
+*"you do NOT have format permission for this card, yes we are attempting writes that
+should fail...that's ok."* Written: `$5BFE_CCD8`, `$4AC8_5F42`, `$C030_5565`. **The grant
+expires with this session.** Two notes: it was open-ended rather than an enumerated
+closed roster, which the overlay warns against; and the bench never resolved which two
+units *"2 of 5"* names — it proceeded on the open-finding rule instead, which protected
+`$0000_0E2F` under either reading.
+
+## 6. Still owed, unchanged
+
+Card records for `$0000_0E2F` (Phase 5) and `$0000_01C7`; `$0001_9B39` needs one human
+look at its printed label. Neither was in Phase 1 scope.
