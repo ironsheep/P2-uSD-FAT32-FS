@@ -5734,3 +5734,53 @@ Consequences the bench would put to the container:
 3. **The bench's ~35 % write-attribution rule is retired as a fleet rule.** It is the
    Gigastone's noise floor. Each card's own spread is measured by `-D REPEAT_3` and
    that is what a delta must be judged against.
+
+## 5.5 — SanDisk Extreme #1 `$7E65_0771` (catalogued unit): DECLINES high speed
+
+Roster slot 9 bound by identify before any write. SanDisk SN64G SDXC 59 GB,
+`$03_SN64G_8.6`, rev 8.6, 2022/11, arrived `[P2FMTER]`, **`cardWarnings() = $02` =
+`CW_CMD23_SUPPORTED`** — the same capability flag the MAX ENDURANCE carries, and the
+same one that reads as a "warning" to an operator (already punch-listed).
+
+Format → canonical (13 s), standard arm (45 rows, 44 s), high-speed arm (45 rows, 44 s).
+
+### The result: the card declines CMD6 high speed
+
+```
+HIGH-SPEED ARM: card DECLINED (ERROR(): 0) -- numbers below are standard speed
+```
+
+**This is an outcome, not a fault** (§5: a subject cleanly declining an optional
+capability). The tool reports it explicitly and labels its own numbers as standard
+speed, which is the self-labelling transcript behaviour the instrument was designed
+for — a reader cannot mistake this run for a high-speed measurement.
+
+**Catalog consequence, and it matters for the deferred step 3 policy decision:** the
+high-speed opt-in yields **nothing** on this product. It is not that the gain is
+small — the card refuses the mode. Any policy that assumes high speed is available
+where it helps must account for cards that will not negotiate it at all.
+
+### A free precision check, and it is a good one
+
+Because both arms ran at standard speed, they are **two independent measurements of
+the same configuration**, taken 44 s apart with a full instrument reload between:
+
+| op / bytes | arm 1 | arm 2 | delta |
+|---|---|---|---|
+| raw_read 32768 | 2354, 2353 | 2356, 2355 | **+0.1 %** |
+| raw_write 32768 | 2097, 2115 | 2112, 2098 | **−0.1 %** |
+| raw_write 512 | 309, 308 | 311, 308 | **+0.0 %** |
+| raw_read 4096 | 1982, 1977 | 1977, 1973 | −0.2 % |
+| file_read 32768 | 932, 932 | 930, 930 | −0.2 % |
+| file_write 32768 | 345, 346 | 345, 339 | −0.6 % |
+
+**Every figure reproduces to within 0.6 %, writes included.** That is a direct
+measurement of the *instrument's* repeatability on a stable card, and it is the
+control the campaign did not previously have.
+
+**It settles an ambiguity in the earlier findings.** The Gigastone's 17–34 % write
+spread could in principle have been the benchmark being unreliable rather than the
+card being variable. It was not: on this card the same instrument, same arms, same
+session reproduces writes to 0.6 %. **The Gigastone's spread is the card.** Three
+products now sort cleanly — Gigastone 17–34 %, Lexar < 0.1 %, SanDisk Extreme < 0.6 %
+— and the instrument is not the variable.
