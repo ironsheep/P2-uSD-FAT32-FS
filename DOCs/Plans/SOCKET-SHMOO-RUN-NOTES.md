@@ -5678,3 +5678,59 @@ the Lexar would be honestly represented by a single pass. Reporting both familie
 with one methodology is right — but the *reason* the ranges differ is a property of
 the silicon, and the catalog should say so rather than leaving a reader to assume
 the wide ranges are measurement error.
+
+## 5.4 COMPLETE — Lexar red #3 `$3189_9471`, and the three-unit result
+
+Roster slot 8 bound by identify before any write. `$AD_MSSD0_6.1`, rev 6.1, 2024/11,
+warnings `$00`, **arrived exFAT** (deploy-bound stock, like #2). Format → canonical
+(11 s), standard arm (45 rows, 36 s), high-speed arm (45 rows, 32 s, **negotiated
+43 750 kHz** — the same clock all three units reached).
+
+### Three units, one number
+
+| op / bytes | #1 `$3354_9024` | #2 `$3219_8E9E` | #3 `$3189_9471` |
+|---|---|---|---|
+| raw_read 32768 | **+47.0 %** | **+47.0 %** | **+47.0 %** |
+| raw_write 32768 | **+43.4 %** | **+43.4 %** | **+43.4 %** |
+| raw_read 4096 | +38.2 % | +38.3 % | +38.4 % |
+| raw_write 4096 | +32.2 % | +32.4 % | +32.4 % |
+
+All three negotiated the identical high-speed clock, and the two headline figures
+are **identical to the decimal across three physical units**. The 4 KB figures
+spread by 0.2 points, which is the entire measured instance variance of this product.
+
+### 5.4's question, answered
+
+**The +47 % read / +44 % write high-speed gain is a property of the Lexar red
+product.** It is not one unit, it is not measurement noise, and it does not depend on
+which unit is in the socket. Catalogued claim +47 / +44; measured +47.0 / +43.4 on
+three units. **The claim stands and is now backed by n=3 rather than n=1.**
+
+This was the finding the campaign most needed, because it is about to inform a
+shipped default: the high-speed opt-in is worth ~47 % on reads and ~43 % on writes on
+this product, reliably.
+
+### The methodological result, which is the more transferable one
+
+| | Gigastone Camera Plus `$12_ASTC_2.0` | Lexar red `$AD_MSSD0_6.1` |
+|---|---|---|
+| run-to-run write spread, one card, one session | **17–34 %** | **< 0.1 %** |
+| instance spread across units | large; one unit in five **cannot write** | **≈ 0** |
+| units measured | 5 (4 measurable) | 3 |
+
+**Two products, measured on the same driver, socket, instrument and day, differ by
+two orders of magnitude in measurement stability.** That is not an artefact of our
+method — the method was identical — it is a property of the silicon.
+
+Consequences the bench would put to the container:
+
+1. **The catalog should say which figures are ranges because the card is variable**,
+   rather than leaving a reader to read a wide Gigastone range as our measurement
+   error and a tight Lexar figure as better instrumentation. They were measured the
+   same way.
+2. **`-D REPEAT_3` earns its cost on some families and not others** — but it cannot
+   be dropped selectively, because *which* family a card belongs to is only known
+   after measuring it. Keep it everywhere; the cost is 20 s.
+3. **The bench's ~35 % write-attribution rule is retired as a fleet rule.** It is the
+   Gigastone's noise floor. Each card's own spread is measured by `-D REPEAT_3` and
+   that is what a delta must be judged against.
