@@ -6831,3 +6831,112 @@ for measuring the rest effect, which part 2 already covered. The rested-standard
 unit 2 does not exist and cannot now be created.
 
 **Logs:** `-161309.log` (std), `-161412.log` (HS). Format run at `16:12`.
+
+---
+
+# BENCH SESSION 16 — 2026-08-22 — P1.4-R GREEN, PHASE 1 COMPLETE
+
+**Side: EXECUTING agent** (bench, macOS host). Hand-back written before reading any
+container reply to it.
+
+## 1. Tree state — scoped per §6.1
+
+`git status --short -- src/ diagnostic-tests/` → **empty**. Whole tree clean.
+
+| Line | SHA | Moved? |
+|---|---|---|
+| driver | **`00a8d45`** | **NO — 535 / 0 stands, both geometries** |
+| roster | **`35ca016`** | NO |
+| buildable | **`faf1d12`** | yes — probe + fsck repairs |
+
+## 2. Preflight — including the half the container cannot run
+
+`check_doc_version.sh` exit 0. **All seven `tools/check_*.sh` exit 0 on bash 3.2.57**,
+and no bash-4-ism was introduced by the `run_test.sh` rewrite (every grep match is a
+portability comment).
+
+**Both of the bench's `run_test.sh` findings verified FIXED, on bash 3.2:**
+
+| Input | Verdict |
+|---|---|
+| clean log | GREEN clean — **no syntax error** (CR-1 fixed) |
+| log with 2 markers | **RED**, 2 markers — gate still fails correctly |
+| missing file | **YELLOW — NOT SCANNED** (CR-2 fixed) |
+| unreadable file (chmod 000) | YELLOW — NOT SCANNED |
+| empty `LOG_FILE` | YELLOW — NOT SCANNED |
+
+The false green is gone and *"could not scan"* is now distinct from *"scanned, clean"*.
+First clean run under the fix printed its green banner with no arithmetic error.
+
+## 3. P1.4-R — ✅ **PASS**. The probe now measures its own wait
+
+**Shake-out `$5BFE_CCD8`:** `NO WEDGE`, `INSTRUMENT VERIFIED`, exits before the ladder.
+
+**Specimen `$0000_0E2F`**, identity confirmed read-only first.
+Log `SD_wedge_recovery_probe_260822-170744.log`.
+
+**Instrument fix confirmed:** total run **55.4 s** (`17:06:48.891` → `17:07:44.308`)
+against ~10.4 s for the broken version, progress lines every 5 s, and
+`quiet wait complete: 45_002 ms measured (asked 45_000 ms)`. Rung 3's header-to-complete
+is a real 45 s (`17:06:58` → `17:07:43`). **The pass condition is met on the fix itself,
+independent of what the card did.**
+
+| Stage | Result |
+|---|---|
+| Phase B baseline read | status 0 — live and readable |
+| Phase C provoke CMD24 | **−6** `E_CARD_BUSY` |
+| Rung 0 post-write read | **−3** — wedge confirmed |
+| Rung 1 `initCardOnly()`, CMD0 visible | −8 |
+| Rung 2, 6 attempts 1 s apart | −8 × 6 |
+| **Rung 3, 45 s quiet, measured** | **−8** |
+
+### The observation D1 was blocked on
+
+**Not recovered, at any rung.** The wedge survives CMD0-visible init, six retries at 1 s
+spacing, and **45 s of genuinely measured bus-idle quiet** with the driver stopped. The
+run sheet's own framing: *"'Still programming' has run out of room as an explanation."*
+
+**Analysis offered, verdict withheld (§3).** 45 s is past the SDSC write timeout, which
+is what makes the null result mean something rather than leaving the question open — the
+figure was chosen to close it in either direction. So on this specimen the bus-level
+recovery ladder has no rung that works, and a CMD0-based recovery path would not have
+rescued it.
+
+**What this does NOT establish, and the probe says so itself:** *"this specimen is
+evidence the fix has a floor, not that it is worthless."* This is **n=1**, on a card
+with months of in-service history whose failure is under investigation and whose
+permanence is undetermined. It cannot say a recoverable card does not exist — only that
+this one is not recoverable on the bus. Judging D1's *effectiveness* needs a card that
+can be recovered; none is currently known.
+
+**Card state:** wedged at end of run (expected — the probe provokes it), power cycle
+clears. **No write landed. No format, no repair.** Still an open-finding card.
+
+## 4. Phase 1 — COMPLETE
+
+| Step | Result |
+|---|---|
+| P1.1 instrument shake-out | ✅ PASS (session 15) |
+| P1.2 EVO identity + both arms, both units | ✅ PASS, complete (session 15) |
+| P1.3 fsck 1b failure path | ✅ PASS (session 15) |
+| **P1.4-R** wedge recovery ladder | ✅ **PASS — not recovered at any rung** |
+| P1.5 hp=4 write margin | ⏭ skipped — instrument not in tree |
+| P1.6 CSD write-protect | ✅ PASS (session 15) |
+
+## 5. Owed to the container
+
+1. **D1's shape** — the bench hands back the observation, not the decision. Per the run
+   sheet's own branch: not recovered → *detect, report a distinct error, tell the caller
+   the volume may be inconsistent*. Container's call.
+2. **The fsck pass-4 fix (`0e6dbb6`) is UNEXERCISED on hardware.** The run sheet places
+   it off the Phase 1 path and on the punch list as owing re-verification. The bench did
+   **not** run it this session. Its failure path is reachable on `$0000_0E2F`, which
+   still carries outstanding repairs, and its *no-repair* path is reachable on any clean
+   roster card — the punch list's `setTestFailSector()` method covers the middle case.
+
+## 6. Cards
+
+`$0000_0E2F` in the EDGE socket, **wedged** (expected), unformatted, no write landed.
+`$5BFE_CCD8` out. Write grant this session: none requested and none used — **P1.4-R
+attempts a write that cannot land, which is the test**, exactly as authorized in
+session 15 for this card.
