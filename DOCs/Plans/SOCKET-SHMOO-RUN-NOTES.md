@@ -6165,3 +6165,97 @@ Gigastone 64 GB units ("2 of 5 in our group")**. `$0000_0E2F` is inside that exc
 and is independently off every grant by the open-finding rule, so its evidence is
 protected under either reading. The bench has **not** resolved which second unit the
 exclusion names and will ask before seating any Gigastone — it did not arise in P1.1.
+
+## P1.2 (part 1) — the EVO's −52 % does not survive `-D REPEAT_3`
+
+**Unit 1 of 2, `$4AC8_5F42`, EDGE socket, retained, write permission granted.**
+Identified before any write: `Samsung GD4QT SDXC 119GB [FAT32] SD 3.x rev3.0
+SN:4AC85F42 2018/05`, key `$1B_GD4QT_3.0`, `cardWarnings() = $00`.
+
+### First, two premises in the run sheet are wrong, and one is right
+
+The run sheet motivates P1.2 with *"n=1, on a two-unit product, with no unit
+attribution... if that measurement belongs to a card we cannot name."*
+
+- **"No unit attribution" — false.** These notes attribute it at line 2142:
+  `**Samsung** $4AC8_5F42 | −55% | **−52%** (404 -> 192 KB/s) | **REPRODUCIBLE**`.
+  The card record also attributes per benchmark section (L197 `SN:C0305565`,
+  L244 `SN:4AC85F42`).
+- **"n=1" — false as to runs.** It reproduced across rounds 10b (−55 %) and 11b
+  (−52 %), and that reproducibility is what the bench used to *refute* the PNY's
+  regression as variance while keeping this one.
+- **"n=1 unit" — TRUE, and it is the part that mattered.** `$C030_5565` has never
+  been measured on either arm.
+
+### What three passes show that one pass could not
+
+Both arms, same card, same session, same instrument, `-D REPEAT_3`. Single-sector
+raw write, per pass, KB/s:
+
+| Arm / card state | pass 1 | pass 2 | pass 3 |
+|---|---:|---:|---:|
+| standard 25 MHz, **card rested** | **405** | 289 | **153** |
+| high speed 43.75 MHz, card worked | 174 | 180 | 191 |
+| standard 25 MHz, **card worked** (repeat) | 187 | 205 | 221 |
+
+**The historical figure is standard pass 1 against high-speed pass 1.** Round 11b's
+archived logs are single-pass — `Iterations per test: 10` is ten iterations *inside*
+one pass — and read `Avg=1_267 us => 404 KB/s` standard, `Avg=2_659 us => 192 KB/s`
+high speed. Today's standard pass 1 reproduces that at `avg_us=1264 => 405 KB/s`.
+
+**The 405 is a rested-card artifact, not a clock effect.** Re-running the standard
+arm on the now-worked card gives 187 / 205 / 221 — pass 1 no longer inflates. On a
+worked card the two arms overlap (standard 187–221, high speed 174–191).
+
+**Corrected statement:** at settled state the EVO's single-sector raw write is
+**not 52 % slower** at high speed. The −52 % conflates three variables, not the two
+the brief identified — mode, clock, **and card rest state** — and rest state alone
+accounts for the effect. Judged against this card's own standard-arm spread (**89.3 %**
+on this figure), today's −35.7 % mean-vs-mean delta is not attributable at all.
+
+### Everything else on this card GAINS at high speed
+
+| Traffic | delta | own spread |
+|---|---:|---:|
+| `raw_read` 32 KB | **+46.3 %** | 3.7 % |
+| `raw_write` 32 KB | **+41.1 %** | 1.8 % |
+| `raw_write` 16 KB | **+40.3 %** | 2.0 % |
+| `file_read` 128 KB | **+28.6 %** | 9.3 % |
+| `file_write` 32 KB | **+19.9 %** | 0.6 % |
+
+### And it is not retry-driven — the new counters earned their step
+
+**Both arms: 45 / 45 rows `crc_val=1 crc_retries=0 crc_mismatch=0`.** Twelve verify
+checks per arm, all `bytes match`, zero corruption. The container added these counters
+because *"a byte-correct high-speed write regression is the signature of retry-driven
+recovery."* This card is the canonical byte-correct-but-slow case, and the answer is
+**no retries at all** — so our timing margin was never the mechanism.
+
+### Consequence for Phase 6, stated plainly
+
+The −52 % is *"the entire evidence base for keeping high speed opt-in"* (run sheet
+L315). On this unit it does not survive three passes. **The bench is not recommending
+a default change** — that is Stephen's Phase 6 call and needs unit 2 and the fleet
+sweep. It reports that the evidence base is materially weaker than the project has
+been treating it.
+
+**It may also retire step 2 / 16d.** 16d exists to attribute the −52 % between mode
+and clock. If the effect is card rest state, there is nothing left for 16d to
+attribute — which matters, because 16d is currently marked *unreachable on the
+shipped driver*.
+
+### ⚠ Method consequence, general to the whole campaign
+
+**Arm order is a variable, and every two-armed run so far has held it constant:
+standard first, high speed second.** So in every such pair, the standard arm measured
+a more-rested card. Step 5's cards were swept in this same fixed order.
+
+Cheapest control, and it is free: **unit 2 is rested right now.** If its standard arm
+shows the same inflated-then-decaying pass 1, the artifact replicates on a second unit
+and the order rule must change fleet-wide before Phase 4. Run-variance rule 5
+(*never publish a write row from a single pass*) was written 2026-08-21; the −52 % was
+measured 2026-08-18, three days before the rule that would have caught it.
+
+**Logs:** `SD_performance_benchmark_260822-152323.log` (std, rested),
+`-152423.log` (HS), `-152734.log` (std, worked). Archived comparators
+`-260818-175602/-175644.log`.
