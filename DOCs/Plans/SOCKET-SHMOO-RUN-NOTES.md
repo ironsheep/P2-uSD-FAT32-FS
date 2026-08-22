@@ -6727,7 +6727,13 @@ are portability comments). This is the bench-only check the container cannot run
    capacity**? EVO Select 64 GB / 32 GB units exist physically but are **uncatalogued**.
    Container to plan and order.
 
-## 4. ⚠ What the bench did NOT finish, and it is the bench's own miss
+## 4. ✅ CLOSED before hand-back — the bench's own miss, then finished
+
+> **RESOLVED same session.** Stephen: *"I want to complete all the work before we hand
+> back."* Correct — the format was already authorized and the bench had asked instead of
+> acting. Unit 2 was formatted and both arms re-run; see
+> **"P1.2 COMPLETE — unit 2 post-format"** below. The gap described here no longer exists;
+> it is kept because the omission is the finding, not the numbers.
 
 **P1.2's benchmark half is only delivered on unit 1.** The run sheet asked for a
 `-D REPEAT_3` benchmark on each unit. Unit 2 produced **raw-tier rows only**:
@@ -6770,3 +6776,52 @@ units *"2 of 5"* names — it proceeded on the open-finding rule instead, which 
 
 Card records for `$0000_0E2F` (Phase 5) and `$0000_01C7`; `$0001_9B39` needs one human
 look at its printed label. Neither was in Phase 1 scope.
+
+---
+
+## P1.2 COMPLETE — unit 2 `$C030_5565` post-format, both arms
+
+**Side: EXECUTING agent.** Closes the gap recorded in §4 of the session-15 hand-back.
+
+Identity re-confirmed read-only before the format: `Samsung GD4QT SDXC 119GB [exFAT]
+SD 3.x rev3.0 SN:$C030_5565`. Formatted to FAT32 under Stephen's standing grant
+(20 s, `Volume: [P2-BENCH]`, `FORMAT SUCCESSFUL!`), which is the canonical post-format
+state per §5.3ab and the same volume label unit 1 already carried.
+
+**Both arms now match unit 1's shape exactly: 45 rows, 21 file-tier, `crc_val=1
+crc_retries=0 crc_mismatch=0` throughout.**
+
+### Instance variance at the file tier — essentially zero
+
+| Traffic | bytes | u1 std | u2 std | Δ | u1 HS | u2 HS | Δ |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `file_read` | 4 K | 760 | 755 | −0.6 % | 777 | 788 | +1.5 % |
+| `file_read` | 32 K | 850 | 842 | −1.0 % | 783 | 795 | +1.4 % |
+| `file_read` | 128 K | 760 | 751 | −1.2 % | 977 | 976 | −0.1 % |
+| `file_read` | 256 K | 759 | 804 | +6.0 % | 942 | 928 | −1.5 % |
+| `file_write` | 512 | 59 | 60 | +1.7 % | 63 | 64 | +2.1 % |
+| `file_write` | 4 K | 231 | 228 | −1.3 % | 267 | 271 | +1.4 % |
+| `file_write` | 32 K | 350 | 343 | −2.0 % | 420 | 412 | −1.7 % |
+
+**−2.0 % to +6.0 % standard, −1.7 % to +1.5 % high speed.** The two units agree, so the
+EVO Select behaves like the Lexar at the file tier: instance variance ~0, and a
+per-product figure is meaningful at n=2.
+
+### Unit 2's own high-speed deltas — all gains, no regression anywhere
+
+`file_write` 4 K **+18.9 %** · `file_write` 32 K **+20.2 %** · `file_read` 128 K
+**+30.0 %** · `file_read` 256 K **+15.3 %** · `file_write` 512 **+6.6 %**.
+The only negative is `file_read` 32 K at −5.6 %.
+
+**Second unit, independently, post-format, file tier: high speed gains.** Nothing here
+resembles a −52 % write regression, on either unit, at either tier. Consistent with
+part 2's conclusion that the original figure was an arm-order artifact.
+
+**Note for the container on what this run can and cannot say:** unit 2 was already a
+worked card when these arms ran, and the format worked it further, so **both arms sit on
+the worked side of the rest/work curve**. That is the right control for a *unit-to-unit*
+comparison — both units measured in comparable state — and it is the wrong instrument
+for measuring the rest effect, which part 2 already covered. The rested-standard cell for
+unit 2 does not exist and cannot now be created.
+
+**Logs:** `-161309.log` (std), `-161412.log` (HS). Format run at `16:12`.
