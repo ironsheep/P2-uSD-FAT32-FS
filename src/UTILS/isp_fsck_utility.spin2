@@ -1192,9 +1192,22 @@ PRI fsckPass3Window() | clus, fatVal, startClus
 ' FSCK Pass 4: FAT sync + free count
 ' =========================================================================
 
-PRI fsckPass4() | fatSector, entIdx, clus, fatVal, freeCount, syncCount, mismatch, idx, startRepairs
+PRI fsckPass4() | fatSector, entIdx, clus, fatVal, freeCount, syncCount, mismatch, idx, startRepairs, scanComplete, primaryOk, backupOk
 ' Synchronize FAT1 -> FAT2 and correct the free cluster count.
 ' Reads each FAT1 sector, counts free entries, compares with FAT2, syncs if different.
+'
+' *** A SCAN THAT ABORTED HAS NO VERDICT TO RENDER, AND NOTHING TO REPAIR FROM. ***
+' readOrFail()'s contract is that FALSE means "this sector's contents are unknown -- skip
+' whatever you were about to conclude from it", and that has to reach the VERDICT, not just
+' the loop. It previously reached only the loop: a quit left syncCount at 0, which fell into
+' the else branch and printed "[OK] FAT1 and FAT2 in sync", so an aborted scan and a completed
+' clean scan produced the identical line. The free count was printed from a partial tally,
+' indistinguishable from a genuinely full volume -- and then WRITTEN into both FSInfo copies
+' while calling itself "actually %d". On a card with a localized read failure and working
+' writes, that overwrites correct metadata with a count derived from a FAT never finished.
+' Observed on hardware 2026-08-22 (SD_FAT32_fsck_260822-154406.log): "[OK] FAT1 and FAT2 in
+' sync" and "Free clusters: 0" printed immediately below "ERROR: Could not read sector 8224".
+' This is lesson_no_repair_from_failed_read at a second site, so scanComplete gates all three.
 
     fifo.put(@"--- Pass 4: FAT Sync & Free Count ---")
     startRepairs := v_repairCount
@@ -1205,10 +1218,12 @@ PRI fsckPass4() | fatSector, entIdx, clus, fatVal, freeCount, syncCount, mismatc
     freeCount := 0
     syncCount := 0
     clus := 0
+    scanComplete := true
 
     repeat fatSector from 0 to sectorsPerFat - 1
         ' Read FAT1 sector
         if not readOrFail(fat1Start + fatSector, @buf)
+            scanComplete := false
             quit                                                                '  a FAT mismatch reported from stale bytes would be a lie
 
         ' Count free clusters in this sector
@@ -1222,6 +1237,7 @@ PRI fsckPass4() | fatSector, entIdx, clus, fatVal, freeCount, syncCount, mismatc
 
         ' Read FAT2 sector and compare
         if not readOrFail(fat2Start + fatSector, @buf2)
+            scanComplete := false
             quit
 
         mismatch := false
@@ -1235,11 +1251,23 @@ PRI fsckPass4() | fatSector, entIdx, clus, fatVal, freeCount, syncCount, mismatc
             if doRepairWrite(fat2Start + fatSector, @buf)
                 syncCount++
 
+    ' Sectors that DID compare and needed syncing were read successfully, so they are real
+    ' repairs and are reported either way. What an aborted scan cannot support is the [OK]:
+    ' nothing was compared past the failure, and "no mismatch seen" is not "no mismatch".
     if syncCount > 0
         fifo.putFmt2(@"  %s: %d FAT sectors out of sync with the backup", repairTag(), syncCount)
         v_repairCount += syncCount
-    else
+    elseif scanComplete
         fifo.put(@"  [OK] FAT1 and FAT2 in sync")
+
+    if not scanComplete
+        fifo.put(@"  [--] FAT scan ABORTED on an unreadable sector -- sync verdict WITHHELD")
+        fifo.put(@"       Free cluster count is UNMEASURED, so it is neither reported nor written.")
+        fifo.put(@"       FSInfo left untouched: a count from a scan that did not finish would")
+        fifo.put(@"       overwrite a correct value with an artifact of the abort.")
+        fifo.putFmt1(@"  Pass 4: %d repairs", v_repairCount - startRepairs)
+        fifo.put(@" ")
+        return
 
     fifo.putFmt1(@"  Free clusters: %d", freeCount)
 
@@ -1250,9 +1278,11 @@ PRI fsckPass4() | fatSector, entIdx, clus, fatVal, freeCount, syncCount, mismatc
     if LONG[@buf + FSINFO_FREE_COUNT_OFFSET] <> freeCount
         fifo.putFmt3(@"  %s: FSInfo free count wrong (says %d, actually %d)", repairTag(), LONG[@buf + FSINFO_FREE_COUNT_OFFSET], freeCount)
         LONG[@buf + FSINFO_FREE_COUNT_OFFSET] := freeCount
-        doRepairWrite(partitionStart + 1, @buf)
-        ' Update backup FSInfo too
-        if doRepairWrite(partitionStart + 7, @buf)
+        ' One repair, two copies, counted once. The primary's return used to be discarded
+        ' while only the backup's was checked, so a primary-only success scored zero repairs.
+        primaryOk := doRepairWrite(partitionStart + 1, @buf)
+        backupOk := doRepairWrite(partitionStart + 7, @buf)
+        if primaryOk or backupOk
             v_repairCount++
     else
         fifo.put(@"  [OK] FSInfo free count correct")
