@@ -6342,3 +6342,66 @@ than a bench one.
 
 **Logs:** `-153055.log` (HS, rested), `-153124.log` (std, worked). Unit 2 remains
 exFAT and unformatted at this point; write/format permission was granted by Stephen.
+
+## P1.2 (part 3) — the decay is CARD-SIDE, and the bench corrects its own overclaim
+
+### ⚠ CORRECTION to P1.2 part 2, consequence 1
+
+Part 2 stated: *"Every step-5 card was swept standard-first... every two-armed delta
+from step 5 carries the same directional bias."* **That is too strong, and it is
+withdrawn.** It was reasoned from one card's mechanism rather than measured across the
+set. Every `REPEAT_3` benchmark log on disk was then scanned for the signature.
+
+Pass 1 → pass 3, single-sector raw write:
+
+| Card | Product | p1→p3 | Reading |
+|---|---|---:|---|
+| `$4AC8_5F42` | Samsung EVO Select 128 GB | **−62 %** | deep monotonic collapse |
+| `$C030_5565` | Samsung EVO Select 128 GB | −5 %, −15 % | same direction, milder |
+| `$3354_9024` | Lexar red 64 GB | −1 % | **flat** |
+| `$3219_8E9E` | Lexar red 64 GB | 0 % | **flat** |
+| `$3189_9471` | Lexar red 64 GB | −3 % | **flat** |
+| `$5BFE_CCD8` | SanDisk MAX ENDURANCE 32 GB | −1 % | **flat** |
+| `$7E65_0771` | SanDisk Extreme 64 GB | +10 %, −1 % | **flat** |
+| `$7DF5_023B` | SanDisk Extreme 64 GB | +1 %, −13 % | **flat** |
+| `$0000_0F14` etc. | Gigastone Camera Plus 64 GB | ±15–24 %, one +292 % | **noisy, not monotonic** |
+
+**Corrected statement:** the rested/worked decay is **not universal**. Lexar and SanDisk
+are flat to ±3 % across three passes, so **their two-armed deltas are not materially
+biased and the Lexar +47 / +44 result stands unchanged**. The effect is concentrated in
+the Samsung EVO Select, and the Gigastone's separate problem is high *variance*, not
+decay. Only conclusions drawn from Samsung numbers need revisiting.
+
+*Why the bench got it wrong:* it generalised a mechanism from n=1 card without checking
+the set — the same error shape as the retired ~35 % fleet threshold, which was one
+card's noise floor promoted to a rule. The logs to check it were already on disk and
+the scan took two minutes.
+
+### 📌 FROM STEPHEN — the Samsung line has more capacities, and they are NOT catalogued
+
+Stephen notes the **Samsung EVO Select** brand also has **64 GB and 32 GB** units in his
+possession, and proposes running the same rested/worked test on them to see whether the
+behaviour is card-side independent.
+
+**Catalog state, checked:** there is **no** EVO Select 64 GB or 32 GB record. The only
+Samsung entries are `samsung-gd4qt-128gb` (EVO Select 128 GB — the two units run today),
+`samsung-jd1y7-128gb` (Pro Endurance 128 GB, `$D276_54A6`), and `samsung-00000-8gb`
+(likely counterfeit, `not-located`). **If those 64 GB / 32 GB units exist physically they
+are uncatalogued and owe full records**, like `$0000_01C7` and `$0001_9B39`.
+
+**The proposal is now better motivated than when it was made**, because the scan above
+shows the decay *is* card-side dependent — Samsung has it, Lexar and SanDisk do not. So
+the open question is its scope, and there are two distinct hypotheses to separate:
+
+- **Samsung controller family** — then Pro Endurance `$D276_54A6` (catalogued, retained,
+  different product, different silicon key `$1B_JD1Y7_3.0`) should also decay.
+- **EVO Select product line** — then Pro Endurance should be flat and the EVO Select
+  64 GB / 32 GB units should decay.
+
+**Both are cheap:** one `-D REPEAT_3` standard arm on a rested card, ~1 minute per unit,
+raw tier only, and the answer is visible in three numbers. Running Pro Endurance first
+is the higher-information move — it is in the catalog, it is retained, and it
+discriminates the two hypotheses on its own.
+
+**Any such run must be the FIRST write the card sees after resting.** Rest state is
+spendable exactly once per card, and it is the measurement.
