@@ -1,0 +1,415 @@
+'' =================================================================================================
+''
+''   File....... SD_wedge_recovery_probe.spin2
+''   Purpose.... Can a card wedged by a failed write be recovered ON THE BUS, without power cycling?
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... AUG 2026
+''   Updated.... 22 AUG 2026
+''
+'' =================================================================================================
+''
+'' THE QUESTION, AND WHY IT IS NOT ALREADY ANSWERED
+''
+'' Gigastone $0000_0E2F walks this path on every attempt, in about six seconds:
+''
+''     CMD24  ->  -6 E_CARD_BUSY  ->  -3 E_BAD_RESPONSE  ->  -8 E_NO_CARD  ->  -8  ->  power cycle
+''
+'' The card going busy is a hardware fault and is not the subject here. The driver never
+'' recovering from it is, and that is NOT card-specific: any card that goes busy mid-write --
+'' a slow card under load, a worn card, a counterfeit -- walks the same path into a wedge that
+'' only a power cycle clears. A healthy card never enters the state, so no amount of testing on
+'' good cards exercises it.
+''
+'' WHAT THE SPEC SAYS, AND WHY IT POINTS AT CMD0 RATHER THAN CMD12
+''
+'' Physical Layer 9.10 section 7.2.4 (Data Write), on SPI mode specifically:
+''
+''     "While the card is busy, resetting the CS signal will not terminate the programming
+''      process. The card will release the DataOut line (tri-state) and continue with
+''      programming. If the card is reselected before the programming is finished, the
+''      DataOut line will be forced back to low and all commands will be rejected.
+''      Resetting a card (using CMD0 for SD memory card) will terminate any pending or
+''      active programming operation. This may destroy the data formats on the card."
+''
+'' Three consequences, and they are the reason this probe exists:
+''
+''   1. CMD12 CANNOT DO IT IN SPI MODE. The abort-by-CMD12 language lives in section 4 --
+''      SD bus mode, where busy is DAT0 and the command line stays live. In SPI, once the card
+''      is busy and reselected, ALL commands are rejected. CMD12 is a command.
+''
+''   2. OUR CURRENT RECOVERY IS THE DOCUMENTED NO-OP. On busy timeout writeSector() does
+''      pinh(cs) and returns E_CARD_BUSY. The spec says CS deassert does not terminate
+''      programming. The measured -3/-8 cascade is the documented consequence, not a mystery.
+''
+''   3. CMD0 IS THE DOCUMENTED TERMINATE -- BUT THE DRIVER ALREADY SENDS IT AND THE WEDGE
+''      SURVIVED. initCard() step 4 sends CMD0 up to CMD0_MAX_RETRIES (5) times, and step 3
+''      first clocks RECOVERY_FLUSH_CLKS (4096) plus up to RECOVERY_BUSY_TIMEOUT_CLKS (65536,
+''      about 2 s) while MISO is held low. On $0000_0E2F initCardOnly() still failed.
+''
+'' *** SO A NAIVE "ADD CMD0 TO THE RECOVERY PATH" FIX WOULD PROBABLY NOT HAVE WORKED, AND WE
+''     WOULD HAVE SHIPPED IT BELIEVING IT DID. ***
+''
+'' But that conclusion rests on inference, not observation: the audit run that produced the
+'' failure had DEBUG_MASK = 0, so nothing recorded whether CMD0 drew a response, a garbage byte,
+'' or silence. This probe enables CH_INIT and CH_RECOVER so the CMD0 responses are visible, and
+'' then climbs a ladder of increasingly patient recovery attempts, reporting at every rung.
+''
+'' THE LADDER -- each rung is strictly more patient than the one before
+''
+''   Rung 0  Confirm the wedge is real. A read must FAIL here. Without this a later
+''           "recovered!" might only mean the card was never wedged.
+''   Rung 1  One initCardOnly(), CMD0 responses VISIBLE. This is what the driver does today,
+''           observed properly for the first time.
+''   Rung 2  Repeated initCardOnly() with delays -- a longer cumulative window, in case the
+''           card is still programming and merely needs more time than one init allows.
+''   Rung 3  stop(), a long quiet wait with the bus idle, then start()/initCardOnly(). Per the
+''           spec the card tri-states and CONTINUES programming while deselected, so this asks
+''           the one question the other rungs cannot: is it still working, or is it faulted?
+''
+'' A rung that recovers the card is confirmed by a read, never by the init return alone.
+''
+'' *** RUN THIS AFTER THE fsck 1b FAILURE-PATH RUN, NOT BEFORE. ***
+'' The spec warns CMD0 mid-programming "may destroy the data formats on the card." The card's
+'' outstanding fsck repairs are evidence for a separate punch-list item, and once destroyed they
+'' cannot be recreated. Harvest that first. The scratch LBA below is far outside the filesystem,
+'' but the warning is about the card's formats generally, not only the sector in flight.
+''
+'' SAFE ON A HEALTHY CARD, AND THAT IS THE SHAKE-OUT PATH. A card that completes the write
+'' reports NO WEDGE and exits without climbing the ladder -- which verifies the instrument's
+'' identity, liveness and provoke stages on a retained card before it is pointed at the specimen.
+''
+'' DESTRUCTIVE: writes one scratch sector at PROVOKE_SECTOR. Not for a card whose contents matter.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 350_000_000
+
+     ' The whole point of this probe is to SEE what the card answers. CH_INIT carries the
+     ' CMD0 responses, CH_RECOVER carries the busy-wait timeouts and bus recovery, CH_STATUS
+     ' carries CMD13. Three channels stays under the compiler's 255-record debug limit.
+     ' Bits per driver: CH_INIT=0, CH_STATUS=5, CH_RECOVER=9.
+     DEBUG_MASK      = (1 << 0) | (1 << 5) | (1 << 9)
+     DEBUG_BAUD      = 2_000_000
+
+     ' P2 Edge module onboard microSD socket
+     EDGE_CS   = 60
+     EDGE_MOSI = 59
+     EDGE_MISO = 58
+     EDGE_SCK  = 61
+
+     ' External microSD adapter on header (base pin 16)
+     ADPT_CS   = 20
+     ADPT_MOSI = 19
+     ADPT_MISO = 18
+     ADPT_SCK  = 21
+
+     ' Scratch sector, following the freq-sweep convention. Far outside any filesystem this
+     ' project's cards carry, so the provoking write cannot touch a volume.
+     PROVOKE_SECTOR   = 200_100
+
+     ' Byte offset of pnm[5] within the driver's cid_t (mid, oid[2], then pnm).
+     PNM_OFFSET       = 3
+
+     ' Rung 2: how many further init attempts, and how long to wait between them.
+     RUNG2_ATTEMPTS   = 6
+     RUNG2_GAP_MS     = 1_000
+
+     ' Rung 3: the quiet wait, with the driver stopped and the bus idle. Chosen well beyond
+     ' the SDSC-permitted 30 s write timeout so that "still programming" has genuinely run out
+     ' of room as an explanation before this rung reports failure.
+     RUNG3_QUIET_MS   = 45_000
+
+' Same pragma set as the other socket-campaign probes (known-good binary shape on both pin bases)
+#ifdef __SPINTOOLS__
+#define SD_INCLUDE_RAW
+#define SD_INCLUDE_REGISTERS
+#define SD_INCLUDE_SPEED
+#define SD_INCLUDE_DEBUG
+#elseifdef __FLEXSPIN__
+#define SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_RAW
+#define SD_INCLUDE_REGISTERS
+#pragma exportdef SD_INCLUDE_REGISTERS
+#define SD_INCLUDE_SPEED
+#pragma exportdef SD_INCLUDE_SPEED
+#define SD_INCLUDE_DEBUG
+#pragma exportdef SD_INCLUDE_DEBUG
+#else
+#pragma exportdef SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_REGISTERS
+#pragma exportdef SD_INCLUDE_SPEED
+#pragma exportdef SD_INCLUDE_DEBUG
+#endif
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+
+DAT
+
+' Pins of the socket under test
+curCS           long    0
+curMOSI         long    0
+curMISO         long    0
+curSCK          long    0
+
+' One sector of non-uniform payload for the provoking write, and a read-back buffer.
+' Non-uniform so that if a write ever DOES land, a shifted or partial one is distinguishable
+' from a clean one -- the same reason SD_write_probe uses a period-256 pattern.
+provokeBuf      byte    0[512]
+provokeBuf_guard byte   0[16]
+readBuf         byte    0[512]
+readBuf_guard   byte    0[16]
+
+
+
+PUB go() | status, rung
+'' Entry: identify, prove liveness, provoke, then climb the recovery ladder.
+
+#ifdef SD_PINS_EXTERNAL
+    curCS := ADPT_CS
+    curMOSI := ADPT_MOSI
+    curMISO := ADPT_MISO
+    curSCK := ADPT_SCK
+    debug("SOCKET: ADAPTER (header, base 16)")
+#else
+    curCS := EDGE_CS
+    curMOSI := EDGE_MOSI
+    curMISO := EDGE_MISO
+    curSCK := EDGE_SCK
+    debug("SOCKET: EDGE (onboard)")
+#endif
+
+    debug("=================================================================")
+    debug("SD_wedge_recovery_probe -- can a wedged card be recovered on the bus?")
+    debug("=================================================================")
+    debug("  DESTRUCTIVE: writes scratch sector ", udec_(PROVOKE_SECTOR))
+    debug("  Run this AFTER the fsck 1b failure-path harvest -- see file header.")
+    debug(" ")
+
+    ' ---- Phase A: identity, bound BEFORE any write ------------------------------------------
+    if NOT identifyCard()
+        debug("ABORT: cannot identify the card. Nothing was written.")
+        finish()
+        return
+
+    ' ---- Phase B: prove the card is alive before we provoke it -------------------------------
+    debug(" ")
+    debug("--- Phase B: baseline liveness (reads work on the specimen) ---")
+    status := sd.readSectorRaw(PROVOKE_SECTOR, @readBuf)
+    debug("  baseline read of scratch sector: status ", sdec_(status))
+    if status < 0
+        debug("  *** The card is ALREADY not readable. This probe assumes a card that reads")
+        debug("      and cannot write. Nothing was written; stopping so the state is preserved.")
+        finish()
+        return
+    debug("  baseline read OK -- the card is live and readable")
+
+    ' ---- Phase C: provoke ---------------------------------------------------------------------
+    debug(" ")
+    debug("--- Phase C: provoke the wedge (single-block CMD24 write) ---")
+    fillProvokePattern()
+    status := sd.writeSectorRaw(PROVOKE_SECTOR, @provokeBuf)
+    debug("  provoking write: status ", sdec_(status), "  error() ", sdec_(sd.error()))
+
+    if status >= 0
+        debug(" ")
+        debug("=================================================================")
+        debug("RESULT: NO WEDGE -- the write completed.")
+        debug("=================================================================")
+        debug("  This card is not a wedge specimen, and the ladder is not climbed.")
+        debug("  Identity, liveness and provoke stages all exercised: INSTRUMENT VERIFIED.")
+        finish()
+        return
+
+    ' ---- Rung 0: confirm the wedge is real ----------------------------------------------------
+    debug(" ")
+    debug("--- Rung 0: confirm the wedge (a read must now FAIL) ---")
+    status := sd.readSectorRaw(PROVOKE_SECTOR, @readBuf)
+    debug("  post-write read: status ", sdec_(status), "  error() ", sdec_(sd.error()))
+    if status >= 0
+        debug(" ")
+        debug("  *** The write failed but the card still READS. That is a rejected write, not")
+        debug("      a wedge, and the ladder below would report a recovery that never happened.")
+        debug("      Recording it as its own outcome rather than climbing.")
+        debug("RESULT: WRITE REJECTED, CARD NOT WEDGED.")
+        finish()
+        return
+    debug("  wedge CONFIRMED -- the card no longer answers reads")
+
+    ' ---- The ladder ----------------------------------------------------------------------------
+    rung := climbLadder()
+
+    debug(" ")
+    debug("=================================================================")
+    if rung == 0
+        debug("RESULT: NOT RECOVERABLE ON THE BUS.")
+        debug("=================================================================")
+        debug("  Every rung failed, including a ", udec_(RUNG3_QUIET_MS / 1000), " s quiet wait with the bus idle.")
+        debug("  'Still programming' has run out of room as an explanation.")
+        debug("  *** A CMD0-based recovery path in the driver would NOT fix this card. ***")
+        debug("  The busy-recovery fix must be judged on cards that CAN be recovered;")
+        debug("  this specimen is evidence the fix has a floor, not that it is worthless.")
+    else
+        debug("RESULT: RECOVERED AT RUNG ", udec_(rung))
+        debug("=================================================================")
+        debug("  *** A bus-level recovery path IS reachable, and rung ", udec_(rung), " is the cheapest one")
+        debug("      that worked. Build the driver's recovery to that rung, and no deeper. ***")
+        debug("  The write did NOT land. Any volume on this card may now be inconsistent.")
+
+    finish()
+
+
+PRI climbLadder() : rung | attempt
+' Climb the recovery ladder, cheapest rung first. Returns the rung that recovered the card,
+' or 0 if none did.
+'
+' Every rung is confirmed by a READ, never by the init return alone: init can report success
+' on a card that then answers nothing, and that would be the most misleading result this probe
+' could produce.
+'
+' @returns rung - 1..3 = the rung that recovered it, 0 = not recovered
+
+    ' ---- Rung 1: one initCardOnly(), with CMD0 responses visible --------------------------
+    debug(" ")
+    debug("--- Rung 1: initCardOnly() with CMD0 VISIBLE ---")
+    debug("  This is what the driver does today. The CH_INIT lines below are the first")
+    debug("  recorded observation of what CMD0 actually draws from a wedged card.")
+    if tryRecover()
+        return 1
+
+    ' ---- Rung 2: repeated init, longer cumulative window -----------------------------------
+    debug(" ")
+    debug("--- Rung 2: ", udec_(RUNG2_ATTEMPTS), " further init attempts, ", udec_(RUNG2_GAP_MS), " ms apart ---")
+    debug("  Tests whether the card is still programming and merely needs more time than")
+    debug("  one init allows. Init already clocks about 2 s per attempt while MISO is low.")
+    repeat attempt from 1 to RUNG2_ATTEMPTS
+        waitms(RUNG2_GAP_MS)
+        debug("  attempt ", udec_(attempt), " of ", udec_(RUNG2_ATTEMPTS), "...")
+        if tryRecover()
+            return 2
+
+    ' ---- Rung 3: stop the driver, wait quietly, restart ------------------------------------
+    debug(" ")
+    debug("--- Rung 3: driver stopped, bus idle for ", udec_(RUNG3_QUIET_MS / 1000), " s, then restart ---")
+    debug("  Per spec 7.2.4 the card tri-states DataOut and CONTINUES programming while")
+    debug("  deselected. This rung asks the one question the others cannot: given real quiet")
+    debug("  time with nothing on the bus, does it finish? Chosen well beyond the 30 s SDSC")
+    debug("  write timeout so a failure here rules the explanation out rather than leaving it open.")
+    sd.stop()                                           ' bus goes idle for the whole quiet window
+    waitms(RUNG3_QUIET_MS)
+    if tryRecover()
+        return 3
+
+    return 0
+
+
+PRI tryRecover() : recovered | status
+' One recovery attempt: bring the card up, then PROVE it with a read.
+'
+' *** THE stop() IS NOT OPTIONAL, AND OMITTING IT SILENTLY VOIDS THIS ENTIRE PROBE. ***
+' initCardOnly() short-circuits when driver_mode is already MODE_RAW:
+'
+'     elseif driver_mode == MODE_RAW
+'       ' Already in raw mode - already initialized
+'       status := SUCCESS
+'
+' It returns SUCCESS without going near the card. After Phase A the driver IS in MODE_RAW, so
+' every rung would have reported "initCardOnly(): status 0" followed by a failed read, at every
+' rung, WITH CMD0 NEVER SENT ONCE -- and the transcript would have read exactly like a genuine
+' failed recovery. stop() resets driver_mode to MODE_NONE and cog_id to -1, which is what forces
+' the real init path and therefore the real CMD0.
+'
+' The confirming read is the other half. initCardOnly() reporting success on a card that then
+' answers nothing would be a false recovery, and a false recovery is worse than none -- it is
+' what would put a broken fix into the driver.
+'
+' @returns recovered - TRUE only if a full init ran AND a read succeeded afterwards
+
+    recovered := false
+
+    sd.stop()                                           ' MUST precede init -- see note above
+    status := sd.initCardOnly(curCS, curMOSI, curMISO, curSCK)
+    debug("    initCardOnly(): status ", sdec_(status), "  error() ", sdec_(sd.error()))
+    if status < 0
+        return
+
+    status := sd.readSectorRaw(PROVOKE_SECTOR, @readBuf)
+    debug("    confirming read: status ", sdec_(status), "  error() ", sdec_(sd.error()))
+    if status < 0
+        debug("    *** init reported success but the card does not read. NOT a recovery. ***")
+        return
+
+    recovered := true
+
+
+PRI identifyCard() : ok | sd.cid_t cid, status, psn
+' Bring the card up read-only and print its identity, so the transcript names the specimen
+' before anything is written to it. Uses initCardOnly() -- no mount, no filesystem, no writes.
+'
+' Uses the driver's own cid_t rather than hand-indexed byte offsets, so this cannot drift from
+' the layout the driver parses.
+'
+' @returns ok - TRUE if the card identified
+
+    ok := false
+    debug("--- Phase A: identity (bound before any write) ---")
+
+    status := sd.initCardOnly(curCS, curMOSI, curMISO, curSCK)
+    if status < 0
+        debug("  initCardOnly() failed: status ", sdec_(status), "  error() ", sdec_(sd.error()))
+        return
+
+    if sd.readCIDRaw(@cid) < 0
+        debug("  CID read failed -- cannot name this card")
+        return
+
+    psn := (cid.psn[0] << 24) | (cid.psn[1] << 16) | (cid.psn[2] << 8) | cid.psn[3]
+    debug("  >>> SERIAL PSN=$", uhex_word_(psn >> 16), "_", uhex_word_(psn & $FFFF), " <<<")
+    debug("  MID=$", uhex_byte_(cid.mid), "  PRV=", udec_(cid.prv >> 4), ".", udec_(cid.prv & $0F))
+    debug("  PNM='", zstr_(pnmString(@cid)), "'")
+    debug("  cardWarnings() = $", uhex_byte_(sd.cardWarnings()))
+
+    ok := true
+
+
+PRI pnmString(p_cid) : p_str | idx
+' The CID's five-byte product name as a NUL-terminated string.
+'
+' A trailing space or NUL inside a product name makes two spellings of one card, so both are
+' trimmed. See the longer note in SD_speed_characterize.buildCidKeys.
+'
+' @param p_cid - Pointer to a populated cid_t
+' @returns p_str - Pointer to the NUL-terminated name
+
+    bytefill(@pnmBuf, 0, 8)
+    bytemove(@pnmBuf, p_cid + PNM_OFFSET, 5)
+    repeat idx from 4 to 0
+        if pnmBuf[idx] == " " or pnmBuf[idx] == 0
+            pnmBuf[idx] := 0
+        else
+            quit
+    return @pnmBuf
+
+
+PRI fillProvokePattern() | idx
+' Non-uniform payload, period 256, so a partially-landed or bit-shifted write is measurable
+' from a dump rather than merely "wrong".
+
+    repeat idx from 0 to 511
+        provokeBuf[idx] := (idx + (idx >> 8)) & $FF
+
+
+PRI finish()
+' Drain the debug FIFO before the end marker -- final lines were truncating at END_SESSION.
+
+    waitms(500)
+    debug("END_SESSION")
+
+
+DAT
+
+pnmBuf          byte    0[8]
