@@ -53,8 +53,26 @@
 ''
 '' But that conclusion rests on inference, not observation: the audit run that produced the
 '' failure had DEBUG_MASK = 0, so nothing recorded whether CMD0 drew a response, a garbage byte,
-'' or silence. This probe enables CH_INIT and CH_RECOVER so the CMD0 responses are visible, and
-'' then climbs a ladder of increasingly patient recovery attempts, reporting at every rung.
+'' or silence.
+''
+'' *** AND THIS PROBE DID NOT FIX THAT, THOUGH IT CLAIMED TO FOR THREE BENCH RUNS. ***
+'' It sets DEBUG_MASK in its own CON -- but DEBUG_MASK is a PER-OBJECT constant, so that
+'' governs only this file's debug statements and never the driver's. The driver compiled its
+'' DEBUG[CH_*] calls against its own DEBUG_MASK = 0, and every [initCard] line this header
+'' promised was omitted. P1.4, P1.4-R and the Phase 3 E_CARD_WEDGED verification all ran blind
+'' on precisely the channel the probe exists to expose. Measured 2026-08-23: this file compiles
+'' to 43_664 bytes either way, and only changing the DRIVER's mask moves it (52_319).
+''
+'' TWO THINGS FIXED IT, and both matter:
+''   1. The driver's DEBUG_MASK is now derived from -D build flags, so channels can be enabled
+''      WITHOUT editing the driver:
+''          ./run_test.sh ../diagnostic-tests/SD_wedge_recovery_probe.spin2 -D SD_DBG_INIT -D SD_DBG_RECOVER
+''   2. reportInitProbe() below reads getLastInitProbe() and prints what initCard() actually
+''      observed. *** That path does NOT depend on DEBUG_MASK at all *** -- which is the point,
+''      because the evidence that explains a wedge must not be the first thing a production
+''      build throws away.
+''
+'' The ladder then climbs increasingly patient recovery attempts, reporting at every rung.
 ''
 '' THE LADDER -- each rung is strictly more patient than the one before
 ''
@@ -88,10 +106,9 @@ CON
 
      _CLKFREQ        = 350_000_000
 
-     ' The whole point of this probe is to SEE what the card answers. CH_INIT carries the
-     ' CMD0 responses, CH_RECOVER carries the busy-wait timeouts and bus recovery, CH_STATUS
-     ' carries CMD13. Three channels stays under the compiler's 255-record debug limit.
-     ' Bits per driver: CH_INIT=0, CH_STATUS=5, CH_RECOVER=9.
+     ' This governs THIS FILE's debug statements only. It does NOT reach the driver --
+     ' DEBUG_MASK is a per-object CON, which is the defect described in the header. To see
+     ' the driver's own channels, build with -D SD_DBG_INIT / -D SD_DBG_RECOVER / -D SD_DBG_STATUS.
      DEBUG_MASK      = (1 << 0) | (1 << 5) | (1 << 9)
      DEBUG_BAUD      = 2_000_000
 
@@ -366,6 +383,31 @@ PRI quietWait(totalMs) : actualMs | startMs, remaining, slice, nextReportS, elap
     debug("  quiet wait complete: ", udec_(actualMs), " ms measured (asked ", udec_(totalMs), " ms)")
 
 
+PRI reportInitProbe() | packed, misoHeld, gotResp, flushExtra
+' Print what initCard() OBSERVED, read back through getLastInitProbe().
+'
+' *** THIS DOES NOT DEPEND ON DEBUG_MASK, AND THAT IS THE POINT. *** The driver's
+' DEBUG[CH_INIT] lines are compiled against the DRIVER's own DEBUG_MASK, not this
+' probe's -- a per-object CON, which is why this probe's header promised CMD0
+' visibility it never once delivered. The Phase 3 verification returned -8 on a card
+' known to be present and nothing in the transcript could say why. These three values
+' are the inputs to that decision, and they are always compiled.
+
+    packed     := sd.getLastInitProbe()
+    misoHeld   := packed & 1
+    gotResp    := (packed >> 1) & 1
+    flushExtra := packed >> 8
+
+    debug("      init probe: MISO_held=", udec_(misoHeld), " got_CMD0_response=", udec_(gotResp), " flush_extra=", udec_(flushExtra))
+    if misoHeld == 0
+        debug("        ^^ MISO was HIGH after the flush, so the pull-up could not tell a")
+        debug("           present-but-wedged card from an empty socket. Per Physical Layer")
+        debug("           7.2.4 a DESELECTED card tri-states DataOut, and the flush runs")
+        debug("           with CS HIGH -- so this is the expected reading if the card")
+        debug("           released the line, and it is why initCard() answered E_NO_CARD.")
+    else
+        debug("        ^^ MISO was still held LOW: a card IS present and holding the bus.")
+
 PRI tryRecover() : recovered | status
 ' One recovery attempt: bring the card up, then PROVE it with a read.
 '
@@ -393,6 +435,7 @@ PRI tryRecover() : recovered | status
     sd.stop()                                           ' MUST precede init -- see note above
     status := sd.initCardOnly(curCS, curMOSI, curMISO, curSCK)
     debug("    initCardOnly(): status ", sdec_(status), "  error() ", sdec_(sd.error()))
+    reportInitProbe()                                   ' ALWAYS -- independent of DEBUG_MASK
     if status < 0
         return
 
