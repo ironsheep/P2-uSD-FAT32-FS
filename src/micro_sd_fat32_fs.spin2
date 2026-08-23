@@ -273,6 +273,17 @@ CON ' card WARNING flags -- things that are WRONG or DEGRADED about this card
   CW_CMD13_UNRELIABLE  = $01                                                  ' CMD13 probe failed at init; status checks disabled for this card
   CW_NO_DATA_CRC       = $04                                                  ' Card returns a dummy data-block CRC; read-CRC validation disabled for this card
 
+CON ' high-speed negotiation policy [SD_INCLUDE_SPEED]
+  {Spin2_Doc_CON}
+  ' Passed to setHighSpeedNegotiation(). Per-mount; reset to HS_AUTO on unmount.
+  '
+  ' An ENUM rather than a boolean, deliberately. A later release may want a mode that
+  ' negotiates high speed for reads while holding writes at the default clock, and a
+  ' boolean cannot grow that third state without becoming a lie.
+  HS_AUTO              = 0                                                    ' DEFAULT -- exactly today's behaviour: no attempt at mount; attemptHighSpeed() works normally when called
+  HS_ALWAYS            = 1                                                    ' Attempt high speed at mount, with the usual clean fallback if the card declines
+  HS_NEVER             = 2                                                    ' Hard lock -- no attempt at mount, and attemptHighSpeed() returns FALSE without asking the card
+
 CON ' card CAPABILITY flags -- things this card CAN do
   {Spin2_Doc_CON}
   ' Read with cardCapabilities(). A set bit is GOOD news. Bit values are shared with
@@ -656,6 +667,10 @@ DAT  ' ---- Singleton Control ----
         ' speed feature this stays 0 forever -- correct by construction, since there
         ' is then no way into high-speed mode at all.
         hs_mode_active                          LONG    0                        ' TRUE while the card is in CMD6 high-speed mode
+        ' Declared unconditionally for the same reason as hs_mode_active above: a build
+        ' without the speed feature never sets it and never reads it, and HS_AUTO == 0
+        ' means the zero-initialised value is already the correct default.
+        hs_negotiation_mode                     LONG    0                        ' HS_AUTO / HS_ALWAYS / HS_NEVER -- per-mount, reset on unmount
         advance_cluster_error                   LONG    0                        ' Companion to writeAdvanceCluster(): E_IO_ERROR vs E_DISK_FULL when it returns FALSE
         search_io_status                        LONG    0                        ' Companion to searchDirectory(): SUCCESS, or E_IO_ERROR when FALSE means "could not look" not "not there"
         search_parent_sec                       LONG    0                        ' Companion to searchDirectory(): first sector of the directory the final component was scanned in
@@ -1202,6 +1217,20 @@ PUB mount(_cs, _mosi, _miso, _sck) : status
       status := send_command(CMD_MOUNT, 0, 0, 0, 0)
       if status == SUCCESS
         DEBUG[CH_API]("  [mount] Mount successful, mode=FILESYSTEM")
+#ifdef SD_INCLUDE_SPEED
+        ' HS_ALWAYS is the only mode that acts here. HS_AUTO deliberately does nothing,
+        ' which is what makes v1.8.0 change no observable default.
+        '
+        ' The mount's own status is NOT touched by the outcome: a card that declines
+        ' CMD6 is ordinary -- both SanDisk Extremes in our card set refuse it -- and a
+        ' failed speed negotiation must never turn a good mount into a failed one. The
+        ' caller asked to mount a filesystem, and the filesystem is mounted either way.
+        ' Read isHighSpeedActive() to learn whether the negotiation took.
+        if hs_negotiation_mode == HS_ALWAYS
+          DEBUG[CH_API]("  [mount] HS_ALWAYS set -- negotiating high speed")
+          if NOT attemptHighSpeed()
+            DEBUG[CH_API]("  [mount] high speed not entered; continuing at default clock")
+#endif
       else
         DEBUG[CH_API]("  [mount] Mount failed with error ", sdec_(status))
 
@@ -2405,6 +2434,53 @@ CON ' ---- Speed Control [SD_INCLUDE_SPEED] + Card Info ----
 
 #ifdef SD_INCLUDE_SPEED
 
+PUB setHighSpeedNegotiation(mode) : status
+'' Choose whether the driver negotiates CMD6 high-speed mode.
+''
+'' *** SET IT BEFORE mount(), NOT AFTER. *** HS_ALWAYS is acted on as part of mount, so a
+'' call made afterwards is too late for that mount. The setting is per-MOUNT: unmount()
+'' resets it to HS_AUTO, so the next card cannot inherit a policy chosen for this one.
+'' It needs no worker cog and is safe to call before the driver is started.
+''
+''   HS_AUTO   (0) - DEFAULT. Exactly the behaviour of every release before v1.8.0:
+''                   nothing is attempted at mount, and attemptHighSpeed() works
+''                   normally if the application calls it.
+''   HS_ALWAYS (1) - Attempt high speed as part of mount(). A card that declines CMD6
+''                   falls back cleanly and the mount still succeeds -- declining is
+''                   common and is not an error.
+''   HS_NEVER  (2) - Hard lock. Nothing is attempted at mount, AND attemptHighSpeed()
+''                   returns FALSE without asking the card. Use this to pin a card to
+''                   the default clock regardless of what any future default does.
+''
+'' *** WHY THIS EXISTS NOW, BEFORE THE POLICY IT CONTROLS. *** v1.8.0 changes no
+'' observable default -- HS_AUTO is what the driver already did. The knob ships early
+'' on purpose: it is the escape hatch for a later change of what HS_AUTO MEANS. Ship
+'' the hatch in the same release as the change and an application hurt by it has no
+'' lever and must pin an old version; ship it now and that later change is a behaviour
+'' change rather than a breaking one, because HS_NEVER has existed since v1.8.0 and
+'' needs no code edit to adopt.
+''
+'' @param mode - HS_AUTO, HS_ALWAYS or HS_NEVER
+'' @returns status - SUCCESS (0), or E_INVALID_PARAM (-94) if mode is not one of the three
+''                   (the current setting is then left unchanged)
+
+  if mode < HS_AUTO OR mode > HS_NEVER
+    status := set_error(E_INVALID_PARAM)
+  else
+    hs_negotiation_mode := mode
+    status := SUCCESS
+    DEBUG[CH_HSPEED]("  [setHighSpeedNegotiation] mode=", udec_(mode))
+
+PUB highSpeedNegotiation() : mode
+'' Read the current high-speed negotiation setting.
+''
+'' Bare-noun name, matching freeSpace() and cardWarnings(): this reports a property of
+'' the driver, not a register read or a diagnostic.
+''
+'' @returns mode - HS_AUTO, HS_ALWAYS or HS_NEVER
+
+  mode := hs_negotiation_mode
+
 PUB attemptHighSpeed() : hs_ok
 '' Attempt to enable 50 MHz high-speed mode with verification.
 '' Routes through worker cog which owns the SPI pins.
@@ -2427,7 +2503,15 @@ PUB attemptHighSpeed() : hs_ok
 '' @returns hs_ok - TRUE if high-speed mode is active, FALSE if not (see ERROR() for
 ''                  whether the card declined or could not be asked)
 
-  if cog_id == -1
+  if hs_negotiation_mode == HS_NEVER
+    ' A hard lock, and it reports as the card declining rather than as an error, because
+    ' that is what it is from the caller's side: high speed is not going to happen, and
+    ' nothing went wrong. ERROR() stays SUCCESS for exactly the reason the docstring
+    ' above gives -- "the card said no" and "we could not ask" must not look alike, and
+    ' this is the former by policy.
+    set_error(SUCCESS)
+    DEBUG[CH_HSPEED]("  [attemptHighSpeed] HS_NEVER is set -- not asking the card")
+  elseif cog_id == -1
     set_error(E_NOT_MOUNTED)                            ' Could not ask at all -- do not report it as "no"
   else
     if send_command(CMD_ATTEMPT_HIGH_SPEED, 0, 0, 0, 0) == SUCCESS
@@ -4392,6 +4476,11 @@ PRI do_unmount() : status | sync_status, close_status
   ' and hs_mode_active can only be TRUE in such a build.)
   if hs_mode_active
     applyDefaultSpeedMode()
+
+  ' The negotiation setting is per-MOUNT, not per-session: the next card to arrive is
+  ' a different card and must not inherit a policy chosen for this one. Reset here, in
+  ' the same place the card's own mode is handed back, so the two cannot drift apart.
+  hs_negotiation_mode := HS_AUTO
 #endif
 
   ' From this moment the card belongs to the user (may be pulled or swapped).
