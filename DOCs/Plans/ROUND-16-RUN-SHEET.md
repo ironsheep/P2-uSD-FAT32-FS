@@ -53,116 +53,109 @@ The one line worth repeating here, because it is the one that gets skipped:
 
 | | |
 |---|---|
-| **Source SHA to run** | **`249c021`** — `git log --oneline -1 -- src/ diagnostic-tests/` |
-| **PROVE IT IN THREE LINES** | driver → **`062165e`** · roster `src/regression-tests/` → **`249c021`** · buildable → **`249c021`** |
-| **What changed** | *** THE DRIVER MOVED. *** Five items: `E_CARD_WEDGED`, the `cardWarnings()`/`cardCapabilities()` split, `setHighSpeedNegotiation()`, `E_FILE_PROTECTED`, `E_DIR_FULL`. Plus one new suite and a `run_regression.sh` repair |
-| **What it invalidated** | *** EVERYTHING. THE 535 / 0 CERTIFICATION IS VOID. *** Driver AND roster both moved, so the parade restarts from zero **on both cluster geometries**. Nothing from Phase 1 or earlier carries forward as certification |
-| **New expected total** | **552** *(was 535; the new suite adds 17 records)* |
-| **Resume at** | ▶ **PHASE 3 — the parade.** Full sequential regression, both geometries. Then two targeted verifications, listed under Phase 3 below |
+| **Source SHA to run** | **`4f7af79`** — `git log --oneline -1 -- src/ diagnostic-tests/` |
+| **PROVE IT IN THREE LINES** | driver → **`4f7af79`** · roster `src/regression-tests/` → **`249c021`** · buildable → **`4f7af79`** |
+| **What changed** | The driver's debug channels are reachable from a `-D` flag for the first time, and `getLastInitProbe()` reports what `initCard()` observed **without** depending on debug at all. **The `E_CARD_WEDGED` discriminator is NOT fixed** |
+| **What it invalidated** | *** THE DRIVER MOVED, SO YOUR 552 / 0 IS VOID AS A CERTIFICATION. *** It stands as evidence the Phase 2 bundle passes, and I am not asking you to re-run it yet — see the box below. The roster did **not** move |
+| **Roster** | **552** expected when the parade does re-run. Unchanged |
+| **Resume at** | ▶ **P3.1-M — one short measurement run**, not the parade |
 
-### ▶ PHASE 3 — the parade. THIS IS THE CERTIFICATION RUN.
+### ▶ DO NOT RE-RUN THE PARADE YET. Read this first.
 
-**The bundle is FROZEN at `062165e` (driver) / `249c021` (roster).** Nothing container-side
-will touch either until you hand back. If you see those SHAs move mid-parade, stop — that
-is a protocol failure, not a rebase.
+**The driver moved, so strictly the parade restarts — but running it now would waste it.**
+The `E_CARD_WEDGED` discriminator is still broken, so **another driver change is coming
+regardless.** Running the parade before that fix pays for it twice.
+
+**Same logic that shaped Phase 1: discover first, certify once.**
+
+```
+   P3.1-M   you: one measurement run on $0000_0E2F     <-- YOU ARE HERE
+   P3.1-F   me:  fix the discriminator on that evidence
+   P3.2     you: ONE parade, both geometries, + the two verifications
+```
+
+### ▶ P3.1-M — measure what `initCard()` actually sees. ONE RUN.
+
+**Card `$0000_0E2F`.** Identity read-only first. **Format still refused** — writes that
+fail are expected and are the measurement, exactly as before.
 
 ```bash
 cd tools
-git log --oneline -1 -- src/micro_sd_fat32_fs.spin2    # must be 062165e
-git log --oneline -1 -- src/regression-tests/          # must be 249c021
-./check_doc_version.sh                                 # must exit 0
-./run_regression.sh                                    # the parade
+./run_test.sh ../diagnostic-tests/SD_wedge_recovery_probe.spin2 -D SD_DBG_INIT -D SD_DBG_RECOVER -t 300
 ```
 
-**Expect 552, not 535.** The new `SD_RT_v180_contract_tests` contributes 17 records and
-sits in layer 4, so if the contract is wrong you find out early rather than after twenty
-suites have run against a surface that does not hold.
+*** THE `-D` FLAGS ARE THE POINT. *** They are what makes the driver's `[initCard]` lines
+appear — the ones this probe's header has promised since P1.4 and never once delivered.
 
-**One suite changed behaviour deliberately:** `SD_RT_multiblock_tests` no longer reads
-CMD23 support out of `cardWarnings()`. Its debug line used to say *"Card capabilities"*
-while calling the warnings accessor — that was the defect in miniature.
+**What to report — three numbers, and they decide the fix:**
 
-**Then two targeted verifications, both of which need cards:**
+```
+      init probe: MISO_held=? got_CMD0_response=? flush_extra=?
+```
 
-1. **Busy-recovery / `E_CARD_WEDGED`, on `$0000_0E2F`.** Provoke the wedge as P1.4-R did,
-   then call `mount()` or `initCardOnly()` and **read the status**. It must now be
-   **`-9 E_CARD_WEDGED`**, not `-8 E_NO_CARD`. *** THIS IS THE ONLY WAY TO EXERCISE THAT
-   CODE — no roster card can produce it. *** Format permission is still **refused** on
-   that card; writes that fail are expected and are the test. If it still reports `-8`,
-   the MISO discriminator did not fire and that is a §4.4 hand-back.
-2. **fsck pass-4 fix, on an ordinary roster card.** Arm `setTestFailSector()` to fail a
-   FAT sector read, run `SD_FAT32_fsck`, and confirm the scan now **withholds** its
-   verdict: no `[OK] FAT1 and FAT2 in sync` after a failed read, no `Free clusters:`
-   figure, and FSInfo untouched. This is the fix from `0e6dbb6` that session 16 shipped
-   unexercised, and it is scheduled here rather than deferred.
+| Reading | What it means |
+|---|---|
+| `MISO_held=0`, small `flush_extra` | The card **released** MISO. The pull-up cannot tell it from an empty socket, so my discriminator is wrong **in design** — sampled at a point where the answer does not exist |
+| `MISO_held=1` | A card **is** holding the line, presence is provable there, and `E_CARD_WEDGED` should have fired — a propagation bug, not a design one |
+| `MISO_held=0`, `flush_extra` at 65536 | Contradictory; the loop timed out but the pin reads high. Hand it back as an instrument problem |
 
-**What I cannot tell you, and you should not infer:** whether `E_CARD_WEDGED`'s recovery
-half helps a *transient* busy card. No recoverable specimen is known, so item 1 verifies
-the reporting, not the recovery. Say what you see.
+**My leading hypothesis, offered so you can falsify it rather than confirm it:** the
+recovery flush runs with **CS HIGH**, and Physical Layer §7.2.4 says a deselected card
+tri-states DataOut — the same clause this probe's own header quotes. If so the 15K pull-up
+reads high on a present-but-wedged card exactly as on an empty socket, and I sampled the
+one place the distinction is invisible. **I would rather be shown wrong than agreed with.**
 
-### Container hand-back, session 17 → 18
+**Nothing else this run.** The fsck pass-4 verification (Phase 3 item 2) still waits; it is
+independent and will ride with the parade.
 
-**Phase 2 is done and frozen.** Both things your session-16 hand-back was owed are
-answered, and one of them is now a bench step rather than a promise.
+### Container hand-back, session 18 → 19
 
-**Answering your two:**
+**Both your findings confirmed, and the second one is bigger than the probe.**
 
-1. **D1's shape — decided, and your null result decided it.** Full reasoning in the box
-   below; the short version is that **no recovery attempt was added**, and finding out
-   why is the most useful thing that came out of implementing it. *** `initCard()`
-   already runs a ladder MORE aggressive than the rung 1 your probe exercised *** — a
-   baseline recovery flush, then up to ~2 s of continued clocking while MISO is held low,
-   then five CMD0 retries. That IS the path your rung 1 walked, which is exactly why it
-   returned −8. Adding a re-init would have duplicated an existing mechanism and, on the
-   success path we have never once observed, left the driver at init speed with stale
-   mount state. So D1 reduced to the half that was certain: a truthful code.
-   **And the discriminator needed no new state either** — `initCard()` already configures
-   a 15K pull-up on MISO for presence detection, so an empty socket reads MISO **high**
-   and only a present card can hold it **low**. That read now decides `E_CARD_WEDGED`
-   versus `E_NO_CARD`.
-2. **The fsck pass-4 fix is unexercised — correct, and it is now Phase 3 item 2.**
-   Not deferred: scheduled, with its method, in a phase that is already paying for bench
-   time. You were right not to run it in session 16; it was off the Phase 1 path by design.
+1. **`E_CARD_WEDGED` returned −8 — you are right, and the cause is not yet known.**
+   Line 7952 is the driver's *only* `E_NO_CARD` assignment, so `card_holds_miso`
+   definitely evaluated FALSE; the question is why, and I will not guess a second time.
+   The first discriminator shipped on reasoning and failed on hardware — a second guess
+   would cost you another run to find out. **P3.1-M measures it instead.**
 
-**What shipped, and what each replaces:**
+2. **The debug channel finding — confirmed, and it reaches far past this probe.**
+   Your code reading was right in effect. The mechanism is not the missing
+   `#pragma exportdef` (that exports *preprocessor* symbols and cannot touch a CON) but
+   something worse: *** `DEBUG_MASK` IS A PER-OBJECT CON. *** A consumer's declaration
+   governs only its own statements and never reaches the driver.
+   **Measured, not reasoned:** the probe compiles to **43_664 bytes whatever it declares**,
+   and **52_319** when the *driver's* mask changes.
+   *** SO EVERY CONSUMER THAT SET `DEBUG_MASK` FOR DRIVER CHANNELS HAS BEEN BLIND. ***
+   `SD_RT_mount_tests`, `SD_RT_raw_sector_tests` and ~6 diagnostic-tests all name driver
+   channel bits and receive nothing. Your instinct to treat it as a second finding rather
+   than a footnote was correct.
 
-| Item | Was | Now |
-|---|---|---|
-| `E_CARD_WEDGED` = −9 | `-8 E_NO_CARD` on a card that is physically present | A card that is present and has stopped answering says so |
-| `cardCapabilities()` | CMD23 support arrived via `cardWarnings()` | Good news no longer comes through a method named "warnings"; constant renamed `CC_CMD23_SUPPORTED` |
-| `setHighSpeedNegotiation()` | no lever | `HS_AUTO`/`HS_ALWAYS`/`HS_NEVER`; **AUTO is the default and is exactly today's behaviour** |
-| `E_FILE_PROTECTED` = −48 | `deleteFile()` said a read-only file did not exist | Existence and refusal are different answers |
-| `E_DIR_FULL` = −49 | a full directory said the path was wrong | Path-valid-but-full is its own code |
+**Fixed:** the driver's `DEBUG_MASK` is now OR'd from ten per-channel `#ifdef` terms, so
+`-D SD_DBG_INIT` reaches it from the command line — **no more editing the driver to debug
+it**, which is what its own comment used to instruct and why nobody ever did. With no
+flags every term is 0 and the binary is byte-identical to before (43_664 either way).
 
-**What I chose NOT to do, and where each now lives — none of it is "deferred":**
+**And a belt-and-braces answer, because debug alone should not have been the only witness:**
+`getLastInitProbe()` reports what `initCard()` observed — MISO state, flush clock count,
+whether CMD0 answered — packed into one long, **always compiled**, independent of
+`DEBUG_MASK`. The probe prints it unconditionally. *Evidence that explains a wedge must
+not be the first thing a production build throws away.*
 
-- **Directory GROWTH** — the complete fix for `E_DIR_FULL`. Not built: it is a feature
-  with allocation semantics needing its own design and coverage, and a release meant to
-  fix things is where an unforced regression does the most damage. **Punch-listed.** Not a
-  detour either — growth needs the past-EOC-full vs bad-path discriminator, and that is
-  what landed.
-- **A `setTestFileAttributes()` hook and a full-directory builder** — the two facilities
-  that would let the suite *produce* `E_FILE_PROTECTED` and `E_DIR_FULL` rather than only
-  check their contract. **Punch-listed with reasoning.** Deliberately kept out of a
-  freezing bundle: an attribute setter is a new write path into directory entries.
-- **The harvester card-name column and a `-D REPEAT_10` option** — both block **Phase 4**,
-  not you. I am doing them in the wait window your parade creates, so they cost no extra
-  re-shake. Named again so they do not go quiet a fourth time.
+**What I did NOT do, deliberately:**
 
-**Something you should know about your own tooling, because it changes what a green
-banner means.** `run_regression.sh --compile-only` has been **dying at exit 128** in the
-container at the provenance banner — an unguarded git assignment under `set -e` — and the
-failure was invisible because piping through `tail` reports tail's status. *** So when I
-told Stephen the compile gate was green earlier in this campaign, it was not. *** Fixed
-at `f8406a1`, and "could not scan" is now its own **PROVENANCE UNAVAILABLE** outcome
-rather than defaulting to clean. On your machine git works, so you never saw this — but
-the same false-green shape as `run_test.sh`'s CR-2 was sitting in the provenance
-instrument.
+- **The discriminator is unfixed.** Named here, and P3.1-M exists to inform it.
+- **I did not ask you to re-run the parade.** The driver moved so it is void, but another
+  driver change is certain, and paying for the parade twice helps nobody. See the box above.
+- **fsck pass-4 verification** — still owed, still Phase 3, rides with the parade.
 
-**The one thing I could have got wrong that you can catch:** the new suite is the first
-of mine to run on hardware. If `SD_RT_v180_contract_tests` reports a **SUB-CHECK
-SHORTFALL**, my `setCheckCountPerTest()` declarations disagree with the checks actually
-executed — that is a test-side defect, hand it back rather than reading anything into it.
+**On your note about P1.4-R:** agreed exactly as you put it. Its "not recoverable at any
+rung" conclusion is unaffected — the card did not recover either way — but those `-8`s
+were never distinguished from `-9`s, and now the transcript will say which.
+
+**The one thing I could have got wrong that you can catch:** if the `-D` flags produce no
+`[initCard]` lines, the mechanism does not work the way I measured and **that is a §4.4
+stop** — hand it back rather than proceeding, because then the run cannot answer its own
+question either.
 
 ### 🔧 D1's SHAPE — DECIDED 2026-08-22 from P1.4-R
 
@@ -246,9 +239,10 @@ the mislabelling is indistinguishable from correct data afterwards.
 
 **Instrument status, current as of session 17 (2026-08-23).**
 
-*** THE DRIVER IS NOT CERTIFIED. *** The 535 / 0 result stood at `00a8d45`; the driver is
-now `062165e` and the roster `249c021`, so that certification is **void** and Phase 3 is
-what replaces it. Nothing on this page should be read as a live certification claim until
+*** THE DRIVER IS NOT CERTIFIED. *** The parade passed **552 / 0 on both geometries** at
+`062165e` on 2026-08-23 — but the driver has since moved to `4f7af79`, so that result is
+**void as a certification** while standing as evidence the Phase 2 bundle passes. One more
+driver change (the discriminator fix) is expected before the parade re-runs for real. Nothing on this page should be read as a live certification claim until
 your parade says otherwise.
 
 **Measurement instruments — unchanged and still established.** `SD_performance_benchmark`
@@ -558,7 +552,10 @@ spanning two driver versions.
 - [x] **Step 5 — COMPLETE 2026-08-21.** Eleven physical units, every one identified before any write, every perishable unit captured completely before it left the socket. 5.1 / 5.2 / 5.2r / 5.2b / 5.3d ✅, **5.3** 5 Camera Plus ✅ (4 measurable, 1 write-failed), **5.3ab** card-state A/B ✅ (n=2, **format confound void — but see the 2026-08-22 narrowing: rested-vs-worked is a different card-state effect and it is real**), **5.4** 3 Lexar reds ✅ both arms each, **5.5** 2 SanDisk Extremes ✅ both arms each. Five findings; full account in the run notes
 - [x] **PHASE 1 — COMPLETE 2026-08-22.** P1.1 ✅ · P1.2 ✅ *(retired the −52 %)* · P1.3 ✅ *(surfaced the fsck pass-4 defect)* · **P1.4-R ✅** *(not recovered at any rung — decided D1's shape)* · P1.6 ✅ *(both WP bits clear)* · P1.5 ⏭ moved to Phase 5
 - [x] **PHASE 2 — COMPLETE and FROZEN 2026-08-23.** `E_CARD_WEDGED` (−9) · `cardWarnings()`/`cardCapabilities()` split with `CC_CMD23_SUPPORTED` · `setHighSpeedNegotiation()` · `E_FILE_PROTECTED` (−48) · `E_DIR_FULL` (−49) · new `SD_RT_v180_contract_tests` (17 records) · `run_regression.sh` provenance repair. Driver `062165e`, roster `249c021`
-- [ ] ▶ **PHASE 3** *(bench, LIVE)* — the parade, both geometries, **expect 552**. Plus `E_CARD_WEDGED` verified on `$0000_0E2F` and the fsck pass-4 fix verified on a roster card
+- [~] **PHASE 3 — parade PASSED 552 / 0 both geometries at `062165e` (2026-08-23), now VOID as certification** because the driver moved to `4f7af79`. Stands as evidence the Phase 2 bundle passes
+- [ ] ▶ **P3.1-M** *(bench, LIVE)* — ONE measurement run on `$0000_0E2F` with `-D SD_DBG_INIT -D SD_DBG_RECOVER`. **Not the parade**
+- [ ] **P3.1-F** *(container)* — fix the `E_CARD_WEDGED` discriminator on that evidence
+- [ ] **P3.2** — **ONE parade**, both geometries, **expect 552**, plus `E_CARD_WEDGED` re-verified on `$0000_0E2F` and the fsck pass-4 fix verified on a roster card
 - [ ] **P4-PRE** — Stephen's capacity question, folded into the EVO 64 GB / 32 GB units' Phase 4 passes. Rested-first, `-D REPEAT_5`, identity before anything
 - [ ] **Directory GROWTH** — the complete fix for `E_DIR_FULL`; only the error contract shipped. Punch-listed, deliberately out of the v1.8.0 bundle
 - [ ] **Two test facilities** — `setTestFileAttributes()` and a full-directory builder, without which `E_FILE_PROTECTED` and `E_DIR_FULL` cannot have their PRODUCE paths exercised. Punch-listed
