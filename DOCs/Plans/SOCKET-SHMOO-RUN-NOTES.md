@@ -7029,3 +7029,42 @@ that is the missing datum that made this unanswerable at the bench.
 | Arm 2 — 64 sec/cluster | ⬜ not started | Amazon Basics 64 GB `$3584_1E2E` |
 | `E_CARD_WEDGED` verification | ⬜ not started | `$0000_0E2F` — the ONLY card that can produce it |
 | fsck pass-4 fix verification | ⬜ not started | any ordinary roster card + `setTestFailSector()` |
+
+## 5. ✅ Arm 2 — 64 sectors/cluster — **552 / 0**. THE PARADE IS COMPLETE
+
+**Card `$3584_1E2E`**, Amazon Basics microSD XC I (10) U3 A2 V30 64 GB —
+`Longsys/Lexar USD00 SDXC 58GB [FAT32] SD 6.x rev2.0 ... 2025/07`, key `$AD_USD00_2.0`.
+Identity confirmed read-only first, and again by the sweep's own preflight.
+SHA gate re-verified immediately before the run: driver `062165e`, roster `249c021` —
+**the bundle did not move mid-parade.**
+
+Transcript `tools/logs/parade552_AmazonBasics64_260822.txt`.
+
+| | |
+|---|---|
+| **Total** | **552 / 0** |
+| Suites | **28 / 28 passed** |
+| Time | 366 s |
+| Tree stamp | `Source: 249c021` — no `-dirty` |
+| Sweep-start fsck | **clean, nothing to reclaim** |
+| Closing audit | **clean** |
+
+### The certification result
+
+| Geometry | Card | Total | Time |
+|---|---|---|---|
+| 8 sectors/cluster | Gigastone HE 8 GB `$0001_B9D5` | **552 / 0** | 574 s |
+| 64 sectors/cluster | Amazon Basics 64 GB `$3584_1E2E` | **552 / 0** | 366 s |
+
+**552 / 0 on both geometries at driver `062165e` / roster `249c021`.** Both arms tie to
+the same committed source with no dirty stamp, both opened on a clean fsck and closed on
+a clean audit, and both hit the predicted 552 exactly. **552 is the roster from here;
+535 is retired.**
+
+The v1.8.0 driver bundle — `E_CARD_WEDGED`, the `cardWarnings()`/`cardCapabilities()`
+split, `setHighSpeedNegotiation()`, `E_FILE_PROTECTED`, `E_DIR_FULL` — is certified on
+hardware on both geometries. **Phase 3's parade half is complete.**
+
+**Still owed in Phase 3, both needing cards:** the `E_CARD_WEDGED` verification on
+`$0000_0E2F`, and the fsck pass-4 verification on a roster card. Neither is covered by
+the parade — the parade proves the suites pass, not that those two specific paths behave.
