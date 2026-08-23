@@ -6837,7 +6837,8 @@ unit 2 does not exist and cannot now be created.
 
 # BENCH SESSION 16 — 2026-08-22 — P1.4-R GREEN, PHASE 1 COMPLETE
 
-**THIS SECTION IS THE ENTRY POINT** — it supersedes session 15's, which is marked so.
+**⚠ SUPERSEDED as the entry point by "BENCH SESSION 19" at the end of this file.**
+Session 16's record stands; it is no longer where to start.
 **Side: EXECUTING agent** (bench, macOS host). Hand-back written before reading any
 container reply to it.
 
@@ -6947,7 +6948,9 @@ session 15 for this card.
 
 # BENCH SESSION 18 — 2026-08-22 — PHASE 3, THE PARADE
 
-**THIS SECTION IS THE ENTRY POINT** — supersedes session 16's.
+**⚠ SUPERSEDED as the entry point by "BENCH SESSION 19" at the end of this file.**
+Session 18's record stands — including the 552 / 0 parade, which remains valid as
+evidence though void as a certification — but it is no longer where to start.
 **Side: EXECUTING agent** (bench, macOS host). Written before reading any container
 reply to it. **IN PROGRESS** — arm 1 of 2 complete; see §4 for what remains.
 
