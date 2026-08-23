@@ -6942,3 +6942,90 @@ clears. **No write landed. No format, no repair.** Still an open-finding card.
 `$5BFE_CCD8` out. Write grant this session: none requested and none used — **P1.4-R
 attempts a write that cannot land, which is the test**, exactly as authorized in
 session 15 for this card.
+
+---
+
+# BENCH SESSION 18 — 2026-08-22 — PHASE 3, THE PARADE
+
+**THIS SECTION IS THE ENTRY POINT** — supersedes session 16's.
+**Side: EXECUTING agent** (bench, macOS host). Written before reading any container
+reply to it. **IN PROGRESS** — arm 1 of 2 complete; see §4 for what remains.
+
+## 1. Tree state and the SHA gate
+
+`git status --short -- src/ diagnostic-tests/` → **empty**.
+
+| Line | SHA | Run sheet demands | Match |
+|---|---|---|---|
+| driver | `062165e` | `062165e` | ✅ |
+| roster | `249c021` | `249c021` | ✅ |
+| buildable | `249c021` | `249c021` | ✅ |
+
+`check_doc_version.sh` exit 0. **The driver MOVED** (`00a8d45` → `062165e`), so the
+535 / 0 certification is void and this parade restarts from zero, as the run sheet says.
+
+## 2. ✅ Arm 1 — 8 sectors/cluster — **552 / 0**
+
+**Card `$0001_B9D5`**, Gigastone 10x High Endurance 8 GB — `SharedOEM 00000 SDHC 7GB
+[FAT32] SD 3.x rev0.0 ... 2021/09`, key `$9F_00000_0.0`. Identity confirmed read-only
+before anything destructive, and **confirmed again by the sweep's own preflight**.
+
+Transcript `tools/logs/parade552_HE8GB_260822.txt`.
+
+| | |
+|---|---|
+| **Total** | **552 / 0** — matches the predicted 552 exactly |
+| Suites | **28 / 28 passed** |
+| Time | 574 s + 28 s card reformats (2) |
+| Tree stamp | `Source: 249c021` — **no `-dirty`**, result ties to a commit |
+| Tree | `v1.7.0-138-g6cce67f (main @ 6cce67f)` |
+| Sweep-start fsck | **clean, nothing to reclaim** |
+| Closing audit | **OK (23/23)** |
+
+**The new suite passed on its first hardware run:** `SD_RT_v180_contract_tests`
+**17 / 0** in 3 s, at layer 4 — so the v1.8.0 contract held before twenty later suites
+ran against it, which is the reason it was placed there.
+
+`SD_RT_multiblock_tests` **7 / 0** — the suite whose behaviour changed deliberately
+(it no longer reads CMD23 support out of `cardWarnings()`).
+
+Every suite that has ever been a problem child came back clean: `mount_tests` 45 / 0,
+`error_injection_tests` 36 / 0, `read_write_tests` 49 / 0, `defrag_tests` 14 / 0,
+`seek_tests` 38 / 0.
+
+**The predicted total was met on the nose.** 552 is not a number the bench chose or
+reconciled to — the container predicted it from 535 + 17 before the run, and the run
+produced it.
+
+## 3. 📌 Observation — `--clean-each` and whether these two runs are comparable
+
+`run_regression.sh --help` says of `--clean-each`: *"Reformat before EVERY suite, so each
+one starts from a known-clean card. **Use for certification sweeps**: without it a suite
+inherits whatever the previous one left, and debris is indistinguishable from a real
+defect."*
+
+**This is a certification sweep, and the run sheet's command line is the bare form.** The
+bench ran the bare form as instructed rather than substituting its own judgement
+mid-certification. Recording the question rather than resolving it:
+
+- The 535 / 0 baseline transcripts (`sweep535_HE8GB_260820.txt`,
+  `sweep535_AmazonBasics64_260820.txt`) **do not record their own invocation**, so the
+  bench cannot tell which form produced them, and therefore cannot say whether 552 and
+  535 were measured the same way.
+- `--clean-each` was added in `5960286`. Whether that predates the 2026-08-20 baseline
+  decides the question.
+- This run reported **2 card reformats**, not one-per-suite, which is consistent with the
+  bare form.
+
+**Two things the container may want:** a decision on which form certifies, and — either
+way — **having `run_regression.sh` stamp its own invocation into the transcript**, since
+that is the missing datum that made this unanswerable at the bench.
+
+## 4. What remains in Phase 3
+
+| Item | State | Needs |
+|---|---|---|
+| Arm 1 — 8 sec/cluster | ✅ **552 / 0** | done |
+| Arm 2 — 64 sec/cluster | ⬜ not started | Amazon Basics 64 GB `$3584_1E2E` |
+| `E_CARD_WEDGED` verification | ⬜ not started | `$0000_0E2F` — the ONLY card that can produce it |
+| fsck pass-4 fix verification | ⬜ not started | any ordinary roster card + `setTestFailSector()` |
