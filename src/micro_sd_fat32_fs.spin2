@@ -247,6 +247,7 @@ CON ' error codes
   E_END_OF_FILE            = -46                                              ' Read past end of file
   E_FILE_OPEN              = -47                                              ' File has an open handle (delete refused; close it first)
   E_FILE_PROTECTED         = -48                                              ' Entry is read-only, hidden, system or a volume label -- it EXISTS and the delete was refused. Distinct from E_FILE_NOT_FOUND, which means it is not there at all
+  E_DIR_FULL               = -49                                              ' Directory has no free entry slot and its cluster chain has ended -- the PATH IS VALID, there is simply nowhere to put the new entry. Distinct from E_FILE_NOT_FOUND, which means the path itself was not found
   E_DISK_FULL              = -60                                              ' No free clusters
 #ifdef SD_INCLUDE_DEFRAG
   E_NO_CONTIGUOUS_SPACE    = -61                                              ' No contiguous run of sufficient length
@@ -674,6 +675,13 @@ DAT  ' ---- Singleton Control ----
         hs_negotiation_mode                     LONG    0                        ' HS_AUTO / HS_ALWAYS / HS_NEVER -- per-mount, reset on unmount
         advance_cluster_error                   LONG    0                        ' Companion to writeAdvanceCluster(): E_IO_ERROR vs E_DISK_FULL when it returns FALSE
         search_io_status                        LONG    0                        ' Companion to searchDirectory(): SUCCESS, or E_IO_ERROR when FALSE means "could not look" not "not there"
+        ' Second companion to searchDirectory(), and it exists because entry_address == 0
+        ' has TWO causes that the create paths were reporting as one. TRUE means "the
+        ' directory was read to the end of its chain and has no free slot"; FALSE means
+        ' "the path itself was never resolved". Both leave entry_address == 0, and until
+        ' v1.8.0 both were reported as E_FILE_NOT_FOUND -- which is right for the second
+        ' and wrong for the first, where the path was found perfectly well.
+        search_dir_full                         LONG    0                        ' Companion to searchDirectory(): TRUE when entry_address == 0 because the directory is FULL, not because the path is bad
         search_parent_sec                       LONG    0                        ' Companion to searchDirectory(): first sector of the directory the final component was scanned in
 
         ' CMD13 STATUS STAGING - Preserved for diagnostic inspection
@@ -4707,10 +4715,14 @@ PRI do_create(p_path) : handle | temp, first_cluster
     freeHandle(handle)
     handle := search_io_status
   elseif entry_address == 0
-    ' Guard: entry_address 0 means searchDirectory never found a valid directory
-    DEBUG[CH_FILE]("  [do_create] entry_address=0 -- path not valid, aborting")
+    ' entry_address == 0 has two causes and they are NOT the same error. The directory
+    ' may be FULL (path resolved, chain walked to its end, no free slot -- legal FAT32,
+    ' and what a PC writes when it fills a directory), or the PATH may be bad. Both were
+    ' reported as E_FILE_NOT_FOUND until v1.8.0, which told a caller its path was wrong
+    ' when the path was fine.
+    DEBUG[CH_FILE]("  [do_create] entry_address=0 -- ", zstr_(search_dir_full ? @"directory FULL" : @"path not valid"), ", aborting")
     freeHandle(handle)
-    handle := E_FILE_NOT_FOUND
+    handle := search_dir_full ? E_DIR_FULL : E_FILE_NOT_FOUND
   else
     ' searchDirectory() sets entry_address to first free directory entry
     ' Check if we need to allocate a new cluster for the directory
@@ -5578,10 +5590,14 @@ PRI do_newfile(name_ptr) : status | temp
     DEBUG[CH_DIR]("  [do_newfile] Existence check FAILED, refusing to create")
     status := search_io_status
   elseif entry_address == 0
-    ' Guard: entry_address 0 means searchDirectory never found a valid directory
-    ' (e.g., path component doesn't exist). Writing at address 0 would corrupt the MBR.
-    DEBUG[CH_DIR]("  [do_newfile] entry_address=0 -- path not valid, aborting")
-    status := E_FILE_NOT_FOUND
+    ' Writing at address 0 would corrupt the MBR, so this stays fail-closed either way.
+    ' entry_address == 0 has two causes and they are NOT the same error. The directory
+    ' may be FULL (path resolved, chain walked to its end, no free slot -- legal FAT32,
+    ' and what a PC writes when it fills a directory), or the PATH may be bad. Both were
+    ' reported as E_FILE_NOT_FOUND until v1.8.0, which told a caller its path was wrong
+    ' when the path was fine.
+    DEBUG[CH_DIR]("  [do_newfile] entry_address=0 -- ", zstr_(search_dir_full ? @"directory FULL" : @"path not valid"), ", aborting")
+    status := search_dir_full ? E_DIR_FULL : E_FILE_NOT_FOUND
   else
     temp := (entry_address + cluster_offset << SECTOR_SHIFT) & (sec_per_clus << SECTOR_SHIFT - 1)
     if temp == (sec_per_clus << SECTOR_SHIFT - DIR_ENTRY_SIZE)
@@ -5625,10 +5641,14 @@ PRI do_newdir(name_ptr) : status | temp, dir_clus, parent_clus
     DEBUG[CH_DIR]("  [do_newdir] Existence check FAILED, refusing to create")
     status := search_io_status
   elseif entry_address == 0
-    ' Guard: entry_address 0 means searchDirectory never found a valid directory
-    ' (e.g., path component doesn't exist). Writing at address 0 would corrupt the MBR.
-    DEBUG[CH_DIR]("  [do_newdir] entry_address=0 -- path not valid, aborting")
-    status := E_FILE_NOT_FOUND
+    ' Writing at address 0 would corrupt the MBR, so this stays fail-closed either way.
+    ' entry_address == 0 has two causes and they are NOT the same error. The directory
+    ' may be FULL (path resolved, chain walked to its end, no free slot -- legal FAT32,
+    ' and what a PC writes when it fills a directory), or the PATH may be bad. Both were
+    ' reported as E_FILE_NOT_FOUND until v1.8.0, which told a caller its path was wrong
+    ' when the path was fine.
+    DEBUG[CH_DIR]("  [do_newdir] entry_address=0 -- ", zstr_(search_dir_full ? @"directory FULL" : @"path not valid"), ", aborting")
+    status := search_dir_full ? E_DIR_FULL : E_FILE_NOT_FOUND
   else
     temp := (entry_address + cluster_offset << SECTOR_SHIFT) & (sec_per_clus << SECTOR_SHIFT - 1)
     if temp == sec_per_clus << SECTOR_SHIFT - DIR_ENTRY_SIZE
@@ -6516,6 +6536,7 @@ PRI searchDirectory(name_ptr) : bFound | p_temp, p_entry, idx, search_sec, jdx, 
 '              free-slot address may be minted from the current scan position
 
   search_io_status := SUCCESS
+  search_dir_full  := false
   p_temp := @"FILENAMETXT"
   search_sec := cog_dir_sec[pb_caller]
   if BYTE[name_ptr] == "/"
@@ -6588,6 +6609,15 @@ PRI searchDirectory(name_ptr) : bFound | p_temp, p_entry, idx, search_sec, jdx, 
         if (entry_address == 0) AND (adv <> END_OF_CHAIN) AND (BYTE[p_temp] == DIR_ENTRY_DELETED OR BYTE[p_temp] == $00)  '  if entry_address not set, and 1st byte is $E5 or $00
           entry_address := (n_sec << SECTOR_SHIFT) | (idx & SECTOR_OFFSET_MASK)                   '    set entry_address to 1st unused entry (for newFile / newDirectory)
           DEBUG[CH_DIR]("  [searchDir] Free slot at n_sec=", udec_(n_sec), " idx=", udec_(idx), " entry_address=$", uhex_(entry_address))
+        elseif (entry_address == 0) AND (adv == END_OF_CHAIN)
+          ' We walked the whole chain and it ended without a free slot. The path resolved
+          ' fine -- we are standing in the right directory -- it is simply full. Record
+          ' that, so the create paths can say so instead of claiming the path was bad.
+          ' (This is also the discriminator directory GROWTH will need: "past-EOC full"
+          ' is the case where allocating another cluster is the right answer, and it is
+          ' now distinguishable without re-deriving it.)
+          search_dir_full := true
+          DEBUG[CH_DIR]("  [searchDir] Directory FULL -- chain ended with no free slot")
 
       if BYTE[p_temp] == $00                                                                      '  entry not found in directory
         bFound := false
@@ -7008,9 +7038,14 @@ PRI do_create_contiguous(p_path, file_size) : handle | cluster_count, new_first,
     freeHandle(handle)
     handle := search_io_status
   elseif entry_address == 0
-    DEBUG[CH_FILE]("  [do_create_contiguous] entry_address=0 -- path not valid")
+    ' entry_address == 0 has two causes and they are NOT the same error. The directory
+    ' may be FULL (path resolved, chain walked to its end, no free slot -- legal FAT32,
+    ' and what a PC writes when it fills a directory), or the PATH may be bad. Both were
+    ' reported as E_FILE_NOT_FOUND until v1.8.0, which told a caller its path was wrong
+    ' when the path was fine.
+    DEBUG[CH_FILE]("  [do_create_contiguous] entry_address=0 -- ", zstr_(search_dir_full ? @"directory FULL" : @"path not valid"))
     freeHandle(handle)
-    handle := E_FILE_NOT_FOUND
+    handle := search_dir_full ? E_DIR_FULL : E_FILE_NOT_FOUND
   else
     ' Check if directory needs a new cluster for the entry
     ' (must stay adjacent to searchDirectory -- reads its dir_buf state)
