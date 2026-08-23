@@ -322,7 +322,7 @@ CON ' error codes
   E_CARD_BUSY              = -6                                               ' Card busy
   E_IO_ERROR               = -7                                               ' General I/O error during read/write
   E_NO_CARD                = -8                                               ' No card detected in slot (MISO idle during CMD0 probe)
-  E_CARD_WEDGED            = -9                                               ' Card is PRESENT but has stopped answering -- it holds MISO low and no longer responds to CMD0. Recovery on the bus has been attempted and failed; only a power cycle clears it. Any volume on the card may be inconsistent
+  E_CARD_WEDGED            = -9                                               ' RESERVED, NOT CURRENTLY PRODUCED. Means: card PRESENT but no longer answering; only a power cycle clears it, and any volume on it may be inconsistent. The v1.8.0 detection for this state was measured INVERTED at the bench and withdrawn -- see initCard() and PUNCH-LIST. The code and its meaning stand; nothing returns it until presence can be detected soundly
   E_BAD_PIN_CONFIG         = -9                                               ' SPI pins too far apart (SCK must be within +/-3 of MOSI and MISO)
   E_NOT_MOUNTED            = -20                                              ' Filesystem not mounted
   E_INIT_FAILED            = -21                                              ' Card initialization failed
@@ -1287,24 +1287,21 @@ PUB mount(_cs, _mosi, _miso, _sck) : status
 '' E_BAD_FSINFO only if an update to it later fails at unmount/sync time.
 ''
 ''
-'' *** E_CARD_WEDGED (-9) means the card is PRESENT and has stopped answering. ***
-'' It is NOT E_NO_CARD. Recovery on the bus has already been attempted and failed --
-'' initCard() clocks a recovery flush plus up to ~2 s more while MISO is held low, then
-'' retries CMD0 -- so by the time you see this code, everything the driver can do from
-'' the host side has been done. Only a power cycle clears it.
+'' *** KNOWN LIMITATION: a card that is PRESENT but has stopped answering reports
+'' E_NO_CARD (-8), the same as an empty socket. *** The two are not currently
+'' distinguishable. A card that goes busy mid-write and wedges walks
+'' -6 -> -3 -> -8, and only a power cycle clears it; if that happens, treat any volume
+'' on the card as POSSIBLY INCONSISTENT, because the write that caused it did not land.
 ''
-'' What a caller should do with it: do NOT re-seat or check the socket, which is what
-'' E_NO_CARD would rightly prompt. The card is there. Treat any volume on it as
-'' POSSIBLY INCONSISTENT -- the state is reached through a write that did not land, so
-'' directory and FAT contents may disagree with what the application believes it wrote.
-'' It is worth distinguishing in a UI, because "card removed" and "card stopped
-'' responding mid-write" call for opposite responses from a user.
+'' E_CARD_WEDGED (-9) is reserved for that state and is not yet returned. v1.8.0 shipped
+'' a detection for it that bench measurement found INVERTED -- it reported an EMPTY socket
+'' as a wedged card -- so it was withdrawn rather than left to mislead. See PUNCH-LIST.
 '' @param _cs - Chip select pin number
 '' @param _mosi - Master Out Slave In pin number
 '' @param _miso - Master In Slave Out pin number
 '' @param _sck - Serial clock pin number
 '' @returns status - SUCCESS (0) on success, negative error code on failure
-''                   (E_CARD_WEDGED, E_NO_CARD, E_NOT_FAT32, E_BAD_SECTOR_SIZE, ...)
+''                   (E_NO_CARD, E_NOT_FAT32, E_BAD_SECTOR_SIZE, ...)
 
 ' Check if already mounted
 
@@ -2277,24 +2274,21 @@ PUB initCardOnly(_cs, _mosi, _miso, _sck) : status
 '' Use this for low-level operations like formatting. Does NOT read filesystem.
 '' Starts worker cog and initializes card for raw sector access (MODE_RAW).
 '' Refused with E_NOT_MOUNTED while a filesystem is mounted -- unmount first.''
-'' *** E_CARD_WEDGED (-9) means the card is PRESENT and has stopped answering. ***
-'' It is NOT E_NO_CARD. Recovery on the bus has already been attempted and failed --
-'' initCard() clocks a recovery flush plus up to ~2 s more while MISO is held low, then
-'' retries CMD0 -- so by the time you see this code, everything the driver can do from
-'' the host side has been done. Only a power cycle clears it.
+'' *** KNOWN LIMITATION: a card that is PRESENT but has stopped answering reports
+'' E_NO_CARD (-8), the same as an empty socket. *** The two are not currently
+'' distinguishable. A card that goes busy mid-write and wedges walks
+'' -6 -> -3 -> -8, and only a power cycle clears it; if that happens, treat any volume
+'' on the card as POSSIBLY INCONSISTENT, because the write that caused it did not land.
 ''
-'' What a caller should do with it: do NOT re-seat or check the socket, which is what
-'' E_NO_CARD would rightly prompt. The card is there. Treat any volume on it as
-'' POSSIBLY INCONSISTENT -- the state is reached through a write that did not land, so
-'' directory and FAT contents may disagree with what the application believes it wrote.
-'' It is worth distinguishing in a UI, because "card removed" and "card stopped
-'' responding mid-write" call for opposite responses from a user.
+'' E_CARD_WEDGED (-9) is reserved for that state and is not yet returned. v1.8.0 shipped
+'' a detection for it that bench measurement found INVERTED -- it reported an EMPTY socket
+'' as a wedged card -- so it was withdrawn rather than left to mislead. See PUNCH-LIST.
 '' @param _cs - Chip select pin number
 '' @param _mosi - Master Out Slave In pin number
 '' @param _miso - Master In Slave Out pin number
 '' @param _sck - Serial clock pin number
 '' @returns status - SUCCESS (0) on success, negative error code on failure
-''                   (E_CARD_WEDGED, E_NO_CARD, E_INIT_FAILED, ...)
+''                   (E_NO_CARD, E_INIT_FAILED, ...)
 
   DEBUG[CH_INIT]("  [initCardOnly] Pins: CS=P", udec_(_cs), " MOSI=P", udec_(_mosi), " MISO=P", udec_(_miso), " SCK=P", udec_(_sck))
 
@@ -7976,7 +7970,10 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
     waitus(10)
     flush_extra++
 
-  ' *** THIS READ IS THE WEDGED-vs-ABSENT DISCRIMINATOR. CAPTURE IT HERE. ***
+  ' *** THIS READ WAS THE WEDGED-vs-ABSENT DISCRIMINATOR, AND IT MEASURED BACKWARDS. ***
+  ' It no longer decides anything -- see the withdrawal note at the CMD0 branch below --
+  ' but it is still CAPTURED, because getLastInitProbe() reporting it is what let the
+  ' bench prove the inversion in one session. Keep recording it while it is under study.
   ' It must be taken BEFORE initSPIPins() reconfigures MISO as a smart pin, and it is
   ' only meaningful now: the 15K pull-up configured in step 2 means an EMPTY SOCKET
   ' reads MISO HIGH, while a card present on the bus drives it. So MISO still LOW after
@@ -8076,14 +8073,36 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
       ' measured bus-idle quiet with the driver stopped all failed on the specimen. So
       ' there is no deeper rung to add here, and a longer wait would only burn the
       ' caller's cog -- 45 s at 350 MHz is 15.75 billion cycles.
-      if card_holds_miso
-        DEBUG[CH_INIT]("    [initCard] Card PRESENT but WEDGED (holds MISO low, no CMD0 response)")
-        bSuccess := false
-        last_init_error := E_CARD_WEDGED
-      else
-        DEBUG[CH_INIT]("    [initCard] No card detected (MISO idle across all CMD0 attempts)")
-        bSuccess := false
-        last_init_error := E_NO_CARD
+      ' *** THE MISO DISCRIMINATOR IS WITHDRAWN. IT WAS INVERTED, NOT MERELY BLIND. ***
+      '
+      ' It shipped in the v1.8.0 bundle reading `if card_holds_miso` here, and bench
+      ' session 19 measured both limbs against reality:
+      '
+      '   wedged card PRESENT ($0000_0E2F) -> MISO reads 1 after the flush, extra=0   -> said E_NO_CARD
+      '   socket EMPTY, 3 runs             -> MISO reads 0, extra 11_155..12_364      -> said E_CARD_WEDGED
+      '
+      ' Deterministic, 8/8 with the card and 3/3 without. So it did not merely fail to
+      ' spot a wedge -- *** IT TOLD A USER WITH NO CARD INSERTED THAT THEIR CARD WAS
+      ' PRESENT AND WEDGED ***, which is a wrong answer reaching a far broader population
+      ' than the state it was built for. Reverted to the pre-v1.8.0 behaviour until the
+      ' signalling is understood rather than guessed at a second time.
+      '
+      ' Why the premise failed, as far as it is measured: the recovery flush runs with CS
+      ' HIGH, and Physical Layer 7.2.4 says a deselected card tri-states DataOut -- so the
+      ' sample is taken where presence is invisible. The comment above the pull-up claims
+      ' "if no card is present, MISO reads $FF"; the bench measured the opposite, and that
+      ' claim is now suspect too. *** CS-asserted MISO does NOT separate them either ***
+      ' (0 in both cases, 41/41 with a card and 5/5 without), so the obvious relocation of
+      ' the sample point is already refuted -- do not reach for it.
+      '
+      ' What DID separate the two cleanly is `flush_extra` (0 with a card, 11k+ without,
+      ' three orders of magnitude, no overlap) -- recorded on the punch list as the
+      ' leading candidate, NOT adopted here, because it is one card against one empty
+      ' socket with no mechanism established, and this path has already been shipped once
+      ' on reasoning that measured out backwards.
+      DEBUG[CH_INIT]("    [initCard] No card detected (MISO idle across all CMD0 attempts)")
+      bSuccess := false
+      last_init_error := E_NO_CARD
     else
       DEBUG[CH_INIT]("    [initCard] Card responded but CMD0 failed: $", uhex_(resp))
       bSuccess := false
