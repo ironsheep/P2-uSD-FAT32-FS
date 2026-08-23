@@ -7260,3 +7260,70 @@ measurement above cannot distinguish them on its own.
 **Cards:** `$0000_0E2F` in the EDGE socket, **wedged** again at end of run (the probe
 provokes it; power cycle clears), unformatted, **no write landed all session**, still an
 open-finding card out of every grant.
+
+## 6. ⛔ §4.3 STOP — the empty-socket control INVERTS the finding
+
+**Stephen pulled the card and the control was run. It changes the answer.** Three runs,
+no card in the socket, nothing written, nothing to write to.
+
+### Both cases report the OPPOSITE of the truth
+
+| Reality | `MISO after recovery flush` | `flush_extra` | Limb taken | Reported |
+|---|---|---|---|---|
+| **Wedged card present** (`$0000_0E2F`) | **1** | **0** | `No card detected` | **−8 `E_NO_CARD`** ❌ |
+| **Empty socket**, run 1 | **0** | 12_364 | `Card PRESENT but WEDGED` | **−9 `E_CARD_WEDGED`** ❌ |
+| **Empty socket**, run 2 | **0** | 11_155 | `Card PRESENT but WEDGED` | **−9** ❌ |
+| **Empty socket**, run 3 | **0** | 11_553 | `Card PRESENT but WEDGED` | **−9** ❌ |
+
+**Deterministic, 3 / 3 on the empty socket**, and the card case was 8 / 8 in the same
+session. §4.1's re-run was taken because this run writes nothing, so the writing-step
+carve-out does not apply.
+
+**An empty socket now prints `Card PRESENT but WEDGED (holds MISO low, no CMD0
+response)` and returns `E_CARD_WEDGED`.** A user with no card inserted is told their card
+is present and wedged.
+
+### The bench's own suggestion from §4 is REFUTED — recorded because the bench raised it
+
+§4 above proposed that the answer might exist one sample point later, with CS asserted.
+**It does not.** `CS after pinl: 0 MISO=0` appears **41 / 41** with the wedged card and
+**5 / 5** with an empty socket. CS-asserted MISO reads low in both cases and is **not**
+diagnostic. The bench flagged that suggestion as unproven pending this control; the
+control killed it. `CMD0 response: $00` likewise appears in both.
+
+### What DOES separate them, offered as data and not as a design
+
+`flush_extra` is **0** with the card present and **11_155 – 12_364** with an empty
+socket — three orders of magnitude, no overlap across four runs. The recovery flush
+terminates immediately when a card is there and spins to a large count when nothing is.
+Whether that is a sound basis for a discriminator is the container's call, not the
+bench's; it is reported because it is the one field in the probe that separated the two
+cases cleanly, and it separates them in the **opposite** sense to the field currently
+being used.
+
+### Scope
+
+The bench is not claiming to know why MISO sits low on an empty socket and high on a
+tri-stated wedged card — that is a signalling question, and P2KB / the Physical Layer
+spec are the authorities, not this transcript. **What is measured is that the current
+discriminator is not merely insensitive, it is inverted**, and that the empty-socket case
+is a live user-facing wrong answer in the shipping v1.8.0 bundle, independent of any
+wedged card.
+
+**Classification is the container's** (§6.2). The bench notes only that this reaches a
+user who has inserted no card at all, which is a broader population than the wedge case.
+
+## 7. State
+
+| Item | State |
+|---|---|
+| P3.1-M measurement | ✅ done |
+| Empty-socket control | ⛔ **§4.3 STOP — discriminator inverted, 3/3 deterministic** |
+| P3.1-F discriminator fix | container — **now has both limbs measured** |
+| P3.2 parade + 2 verifications | waits on P3.1-F |
+
+**Cards: none in the socket.** `$0000_0E2F` is out, unformatted, no write landed all
+session, still an open-finding card.
+
+**Logs:** `SD_wedge_recovery_probe_260823-001402.log` (card),
+`-001710`, `-001759`, `-001808` (empty socket).
