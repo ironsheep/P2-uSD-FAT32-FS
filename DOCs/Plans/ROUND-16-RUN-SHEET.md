@@ -53,8 +53,8 @@ The one line worth repeating here, because it is the one that gets skipped:
 
 | | |
 |---|---|
-| **Source SHA to run** | **`4f7af79`** — `git log --oneline -1 -- src/ diagnostic-tests/` |
-| **PROVE IT IN THREE LINES** | driver → **`4f7af79`** · roster `src/regression-tests/` → **`249c021`** · buildable → **`4f7af79`** |
+| **Source SHA to run** | **`9bb4996`** — `git log --oneline -1 -- src/ diagnostic-tests/` |
+| **PROVE IT IN THREE LINES** | driver → **`9bb4996`** · roster `src/regression-tests/` → **`249c021`** · buildable → **`9bb4996`** |
 | **What changed** | The driver's debug channels are reachable from a `-D` flag for the first time, and `getLastInitProbe()` reports what `initCard()` observed **without** depending on debug at all. **The `E_CARD_WEDGED` discriminator is NOT fixed** |
 | **What it invalidated** | *** THE DRIVER MOVED, SO YOUR 552 / 0 IS VOID AS A CERTIFICATION. *** It stands as evidence the Phase 2 bundle passes, and I am not asking you to re-run it yet — see the box below. The roster did **not** move |
 | **Roster** | **552** expected when the parade does re-run. Unchanged |
@@ -86,6 +86,22 @@ cd tools
 
 *** THE `-D` FLAGS ARE THE POINT. *** They are what makes the driver's `[initCard]` lines
 appear — the ones this probe's header has promised since P1.4 and never once delivered.
+
+> **There is now a second way in, added after Stephen asked about CON overrides.**
+> `DEBUG_MASK` itself cannot be overridden at instantiation — it is a compiler special
+> symbol and the override fails with *"Expected a symbol"* — but it now derives from an
+> ordinary CON that can be:
+>
+> ```spin2
+> OBJ
+>   sd : "micro_sd_fat32_fs" | SD_DEBUG_CHANNELS = $201    ' CH_INIT + CH_RECOVER
+> ```
+>
+> **You do not need it for this run** — the `-D` flags above do the same job and cost you
+> no source edit, which is the right shape for the bench. It is recorded because it is the
+> better mechanism for a probe that should ALWAYS carry its channels, and because someone
+> will try the direct `| DEBUG_MASK =` form and deserves to know why it fails. Both were
+> measured: 44_340 bytes default, 50_744 by either route, byte-identical.
 
 **What to report — three numbers, and they decide the fix:**
 
