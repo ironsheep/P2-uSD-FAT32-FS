@@ -7165,7 +7165,7 @@ unformatted, no write landed, still an open-finding card out of every grant.
 
 ---
 
-# BENCH SESSION 19 — 2026-08-23 — P3.1-M: the discriminator measured
+# BENCH SESSION 19 — 2026-08-23 — P3.1-M, and the discriminator is INVERTED
 
 **THIS SECTION IS THE ENTRY POINT** — supersedes session 18's.
 **Side: EXECUTING agent** (bench, macOS host). Written before reading any container reply.
@@ -7224,7 +7224,11 @@ CS deselected, where a tri-stated DataOut and an empty socket are indistinguisha
 through the pull-up. `CMD0 response: $00` on all 40 attempts, and `No card detected (MISO
 idle across all CMD0 attempts)` on all 8 — the `E_NO_CARD` limb, exactly as the −8 said.
 
-## 4. ⚠ AND THE ANSWER APPEARS TO EXIST ONE LINE LATER — but it is NOT yet proven
+## 4. ⚠ A bench suggestion — ⛔ **SUBSEQUENTLY REFUTED IN §6, DO NOT ACT ON THIS**
+
+> Kept as written because the bench raised it and the correction rule records rather
+> than edits. **The empty-socket control in §6 killed it:** CS-asserted MISO reads low
+> with a card AND with no card, so it is not diagnostic. Read §6 before §4.
 
 With CS asserted, this card drives MISO **low, 41 times out of 41**, and the CMD0
 response byte reads `$00` rather than the `$FF` a floating pull-up gives. Both are
@@ -7248,18 +7252,18 @@ available, and the container decides whether it wants it.**
 The bench notes only that the two outcomes point at different fixes, and that the
 measurement above cannot distinguish them on its own.
 
-## 5. State
+## 5. State — ⛔ **SUPERSEDED BY §7.** Written before the empty-socket control ran; both rows below are now false
 
-| Item | State |
+| Item | State (AS RECORDED MID-SESSION — see §7 for current) |
 |---|---|
 | P3.1-M measurement | ✅ **done — `MISO_held=0 got_CMD0_response=0 flush_extra=0`** |
 | Empty-socket control | ⬜ **not run** — available, free, needs an empty socket |
 | P3.1-F discriminator fix | container |
 | P3.2 parade + 2 verifications | waits on P3.1-F |
 
-**Cards:** `$0000_0E2F` in the EDGE socket, **wedged** again at end of run (the probe
-provokes it; power cycle clears), unformatted, **no write landed all session**, still an
-open-finding card out of every grant.
+**Cards (as recorded mid-session):** `$0000_0E2F` in the EDGE socket, wedged at end of
+run. **NOW FALSE — the card was removed for the §6 control and the socket is empty.**
+See §7.
 
 ## 6. ⛔ §4.3 STOP — the empty-socket control INVERTS the finding
 
