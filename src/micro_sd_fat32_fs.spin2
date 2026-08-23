@@ -246,6 +246,7 @@ CON ' error codes
   E_FILE_NOT_OPEN          = -45                                              ' RESERVED -- never produced; the driver reports E_INVALID_HANDLE for a closed handle
   E_END_OF_FILE            = -46                                              ' Read past end of file
   E_FILE_OPEN              = -47                                              ' File has an open handle (delete refused; close it first)
+  E_FILE_PROTECTED         = -48                                              ' Entry is read-only, hidden, system or a volume label -- it EXISTS and the delete was refused. Distinct from E_FILE_NOT_FOUND, which means it is not there at all
   E_DISK_FULL              = -60                                              ' No free clusters
 #ifdef SD_INCLUDE_DEFRAG
   E_NO_CONTIGUOUS_SPACE    = -61                                              ' No contiguous run of sufficient length
@@ -1557,9 +1558,18 @@ PUB deleteFile(name_ptr) : status
 '' - a non-empty directory returns E_DIR_NOT_EMPTY (-44) and is left intact;
 ''   delete its contents first (there is no recursive delete)
 ''
+'' And one protected one:
+'' - a read-only, hidden, system or volume-label entry returns E_FILE_PROTECTED (-48)
+''
+'' *** CHANGED IN v1.8.0: a protected entry used to return E_FILE_NOT_FOUND. *** That
+'' said the file was not there when it was, so a caller could not distinguish "no such
+'' file" from "refused" -- and those call for opposite responses. Code that treats
+'' E_FILE_NOT_FOUND as "nothing to do" will now correctly see a refusal instead.
+''
 '' @param name_ptr - Pointer to null-terminated filename string
 '' @returns status - SUCCESS (0) on success, negative error code on failure
-''                   (E_FILE_NOT_FOUND, E_FILE_OPEN, E_DIR_NOT_EMPTY, E_IO_ERROR)
+''                   (E_FILE_NOT_FOUND, E_FILE_PROTECTED, E_FILE_OPEN, E_DIR_NOT_EMPTY,
+''                   E_IO_ERROR)
 
   status := send_command(CMD_DELETE, name_ptr, 0, 0, 0)
 
@@ -5748,6 +5758,7 @@ PRI do_delete(name_ptr) : status
 '
 ' @param name_ptr - Pointer to null-terminated filename string
 ' @returns status - SUCCESS on success, E_FILE_NOT_FOUND if not found,
+'                   E_FILE_PROTECTED if it exists but is read-only/hidden/system/volume,
 '                   E_FILE_OPEN if a handle still references the file,
 '                   E_DIR_NOT_EMPTY if a directory still has entries,
 '                   E_IO_ERROR if the entry could not be marked deleted
@@ -5755,8 +5766,14 @@ PRI do_delete(name_ptr) : status
   do_close()
   if searchDirectory(name_ptr) == 0
     status := (search_io_status < 0) ? search_io_status : E_FILE_NOT_FOUND
-  elseif attributes() & ATTR_LFN                                                ' Check read-only, hidden, system, volume label
-    status := E_FILE_NOT_FOUND                                                  ' Protected file (but allow directories)
+  elseif attributes() & ATTR_LFN                                                ' read-only, hidden, system or volume label (directories are allowed through)
+    ' *** THIS RETURNED E_FILE_NOT_FOUND UNTIL v1.8.0, AND THAT WAS A LIE. ***
+    ' The entry was found -- searchDirectory() just succeeded on it -- and the driver
+    ' declined to delete it. Reporting "not found" left a caller unable to tell "there
+    ' is no such file" from "I refuse", which are opposite facts: the first invites a
+    ' create, the second must not be retried. A create-if-missing path would loop or
+    ' silently do nothing, and neither failure names its cause.
+    status := E_FILE_PROTECTED
   elseif isFileOpen(entry_address >> SECTOR_SHIFT, entry_address & SECTOR_OFFSET_MASK)
     status := E_FILE_OPEN                                                       ' See header: delete-while-open corruption path
   else
