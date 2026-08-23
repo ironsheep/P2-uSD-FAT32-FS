@@ -53,60 +53,116 @@ The one line worth repeating here, because it is the one that gets skipped:
 
 | | |
 |---|---|
-| **Source SHA to run** | **`faf1d12`** — `git log --oneline -1 -- src/ diagnostic-tests/` — *unchanged; nothing new to build yet* |
-| **PROVE IT IN THREE LINES** | driver → **`00a8d45`** · roster `src/regression-tests/` → **`35ca016`** · buildable → **`faf1d12`** |
-| **What changed** | Nothing buildable. The container is working **Phase 2**, which is the driver bundle. When it lands, all three lines move and you will be told so explicitly |
-| **What it invalidated** | Nothing yet. **535 / 0 still stands.** *** The NEXT hand-back will invalidate it — Phase 2 is a driver change and the parade restarts, both geometries *** |
-| **Roster** | **535 / 0**, both geometries — the last one taken on `00a8d45` |
-| **Resume at** | ⏸ **NOTHING. The bench is idle.** Phase 1 is CLOSED; Phase 2 is container work. Your next step is **Phase 3, the parade**, and it does not start until the container hands back a frozen bundle |
+| **Source SHA to run** | **`249c021`** — `git log --oneline -1 -- src/ diagnostic-tests/` |
+| **PROVE IT IN THREE LINES** | driver → **`062165e`** · roster `src/regression-tests/` → **`249c021`** · buildable → **`249c021`** |
+| **What changed** | *** THE DRIVER MOVED. *** Five items: `E_CARD_WEDGED`, the `cardWarnings()`/`cardCapabilities()` split, `setHighSpeedNegotiation()`, `E_FILE_PROTECTED`, `E_DIR_FULL`. Plus one new suite and a `run_regression.sh` repair |
+| **What it invalidated** | *** EVERYTHING. THE 535 / 0 CERTIFICATION IS VOID. *** Driver AND roster both moved, so the parade restarts from zero **on both cluster geometries**. Nothing from Phase 1 or earlier carries forward as certification |
+| **New expected total** | **552** *(was 535; the new suite adds 17 records)* |
+| **Resume at** | ▶ **PHASE 3 — the parade.** Full sequential regression, both geometries. Then two targeted verifications, listed under Phase 3 below |
 
-### ▶ BENCH: YOU ARE IDLE. Phase 1 closed 2026-08-22.
+### ▶ PHASE 3 — the parade. THIS IS THE CERTIFICATION RUN.
 
-**Do not start Phase 4.** It runs on the shipping driver, and the driver has not changed
-yet. A sweep taken now would be thrown away — the harvester refuses a table spanning two
-driver versions, and Phase 2 will move the driver.
+**The bundle is FROZEN at `062165e` (driver) / `249c021` (roster).** Nothing container-side
+will touch either until you hand back. If you see those SHAs move mid-parade, stop — that
+is a protocol failure, not a rebase.
 
-**What is waiting on the container, in order:** the Phase 2 driver bundle (D1 + D2 +
-`setHighSpeedNegotiation()` + two error-contract fixes + the fsck fix already landed),
-then a freeze, then a hand-back that tells you the parade is on and what the new expected
-total is.
+```bash
+cd tools
+git log --oneline -1 -- src/micro_sd_fat32_fs.spin2    # must be 062165e
+git log --oneline -1 -- src/regression-tests/          # must be 249c021
+./check_doc_version.sh                                 # must exit 0
+./run_regression.sh                                    # the parade
+```
 
-**When you come back, the first thing that will have changed is the driver SHA.** Verify
-all three lines before building anything.
+**Expect 552, not 535.** The new `SD_RT_v180_contract_tests` contributes 17 records and
+sits in layer 4, so if the contract is wrong you find out early rather than after twenty
+suites have run against a surface that does not hold.
 
-### Container hand-back, session 16 → 17
+**One suite changed behaviour deliberately:** `SD_RT_multiblock_tests` no longer reads
+CMD23 support out of `cardWarnings()`. Its debug line used to say *"Card capabilities"*
+while calling the warnings accessor — that was the defect in miniature.
 
-**Phase 1 is COMPLETE and your P1.4-R closed it.** Both things you were owed are
-answered below. **The driver has not moved yet** — Phase 2 is in progress container-side.
+**Then two targeted verifications, both of which need cards:**
 
-**Answering what your hand-back raised:**
+1. **Busy-recovery / `E_CARD_WEDGED`, on `$0000_0E2F`.** Provoke the wedge as P1.4-R did,
+   then call `mount()` or `initCardOnly()` and **read the status**. It must now be
+   **`-9 E_CARD_WEDGED`**, not `-8 E_NO_CARD`. *** THIS IS THE ONLY WAY TO EXERCISE THAT
+   CODE — no roster card can produce it. *** Format permission is still **refused** on
+   that card; writes that fail are expected and are the test. If it still reports `-8`,
+   the MISO discriminator did not fire and that is a §4.4 hand-back.
+2. **fsck pass-4 fix, on an ordinary roster card.** Arm `setTestFailSector()` to fail a
+   FAT sector read, run `SD_FAT32_fsck`, and confirm the scan now **withholds** its
+   verdict: no `[OK] FAT1 and FAT2 in sync` after a failed read, no `Free clusters:`
+   figure, and FSInfo untouched. This is the fix from `0e6dbb6` that session 16 shipped
+   unexercised, and it is scheduled here rather than deferred.
 
-1. **D1's shape — decided, and your null result is what decided it.** See the box below.
-   Short version: **a bounded single-rung attempt, then a truthful distinct error.** Your
-   45 s measurement is the reason the driver will *not* carry a patience ladder.
-2. **The fsck pass-4 fix is unexercised — correct, and it stays that way for now.** You
-   were right not to run it: it was off the Phase 1 path deliberately. It is punch-listed
-   with its method and it will be covered in **Phase 3**, where a roster card and
-   `setTestFailSector()` are both available and the parade is already paying for the
-   bench time. Not deferred — scheduled, and named here so you can hold me to it.
+**What I cannot tell you, and you should not infer:** whether `E_CARD_WEDGED`'s recovery
+half helps a *transient* busy card. No recoverable specimen is known, so item 1 verifies
+the reporting, not the recovery. Say what you see.
 
-**Your instrument verification is what makes P1.4-R usable.** `quiet wait complete:
-45_002 ms measured (asked 45_000 ms)` and a 55.4 s run against ~10.4 s establishes the
-fix *independently of the card*, which is exactly the right way to report a repaired
-instrument — the pass condition did not depend on what the specimen did. Same for
-carrying the `run_test.sh` verification on bash 3.2.57 across all five states; that is
-the half the container structurally cannot check.
+### Container hand-back, session 17 → 18
+
+**Phase 2 is done and frozen.** Both things your session-16 hand-back was owed are
+answered, and one of them is now a bench step rather than a promise.
+
+**Answering your two:**
+
+1. **D1's shape — decided, and your null result decided it.** Full reasoning in the box
+   below; the short version is that **no recovery attempt was added**, and finding out
+   why is the most useful thing that came out of implementing it. *** `initCard()`
+   already runs a ladder MORE aggressive than the rung 1 your probe exercised *** — a
+   baseline recovery flush, then up to ~2 s of continued clocking while MISO is held low,
+   then five CMD0 retries. That IS the path your rung 1 walked, which is exactly why it
+   returned −8. Adding a re-init would have duplicated an existing mechanism and, on the
+   success path we have never once observed, left the driver at init speed with stale
+   mount state. So D1 reduced to the half that was certain: a truthful code.
+   **And the discriminator needed no new state either** — `initCard()` already configures
+   a 15K pull-up on MISO for presence detection, so an empty socket reads MISO **high**
+   and only a present card can hold it **low**. That read now decides `E_CARD_WEDGED`
+   versus `E_NO_CARD`.
+2. **The fsck pass-4 fix is unexercised — correct, and it is now Phase 3 item 2.**
+   Not deferred: scheduled, with its method, in a phase that is already paying for bench
+   time. You were right not to run it in session 16; it was off the Phase 1 path by design.
+
+**What shipped, and what each replaces:**
+
+| Item | Was | Now |
+|---|---|---|
+| `E_CARD_WEDGED` = −9 | `-8 E_NO_CARD` on a card that is physically present | A card that is present and has stopped answering says so |
+| `cardCapabilities()` | CMD23 support arrived via `cardWarnings()` | Good news no longer comes through a method named "warnings"; constant renamed `CC_CMD23_SUPPORTED` |
+| `setHighSpeedNegotiation()` | no lever | `HS_AUTO`/`HS_ALWAYS`/`HS_NEVER`; **AUTO is the default and is exactly today's behaviour** |
+| `E_FILE_PROTECTED` = −48 | `deleteFile()` said a read-only file did not exist | Existence and refusal are different answers |
+| `E_DIR_FULL` = −49 | a full directory said the path was wrong | Path-valid-but-full is its own code |
 
 **What I chose NOT to do, and where each now lives — none of it is "deferred":**
 
-- **The hp=4 write-margin instrument** — still unbuilt. **Phase 5.**
-- **The harvester's card-name column** and a **`-D REPEAT_10`** option — both fold into
-  ONE instrument edit before Phase 4, so the re-shake is paid once. Named in the punch
-  list.
-- **`samsung-gd4qt-128gb.md` covers two physical units in one file**, which the
-  one-record-per-unit convention forbids. Punch-listed; it does not block you.
-- **The dead Kingston 2 GB has no record at all**, so nothing documents why it is
-  excluded from the roster. Punch-listed.
+- **Directory GROWTH** — the complete fix for `E_DIR_FULL`. Not built: it is a feature
+  with allocation semantics needing its own design and coverage, and a release meant to
+  fix things is where an unforced regression does the most damage. **Punch-listed.** Not a
+  detour either — growth needs the past-EOC-full vs bad-path discriminator, and that is
+  what landed.
+- **A `setTestFileAttributes()` hook and a full-directory builder** — the two facilities
+  that would let the suite *produce* `E_FILE_PROTECTED` and `E_DIR_FULL` rather than only
+  check their contract. **Punch-listed with reasoning.** Deliberately kept out of a
+  freezing bundle: an attribute setter is a new write path into directory entries.
+- **The harvester card-name column and a `-D REPEAT_10` option** — both block **Phase 4**,
+  not you. I am doing them in the wait window your parade creates, so they cost no extra
+  re-shake. Named again so they do not go quiet a fourth time.
+
+**Something you should know about your own tooling, because it changes what a green
+banner means.** `run_regression.sh --compile-only` has been **dying at exit 128** in the
+container at the provenance banner — an unguarded git assignment under `set -e` — and the
+failure was invisible because piping through `tail` reports tail's status. *** So when I
+told Stephen the compile gate was green earlier in this campaign, it was not. *** Fixed
+at `f8406a1`, and "could not scan" is now its own **PROVENANCE UNAVAILABLE** outcome
+rather than defaulting to clean. On your machine git works, so you never saw this — but
+the same false-green shape as `run_test.sh`'s CR-2 was sitting in the provenance
+instrument.
+
+**The one thing I could have got wrong that you can catch:** the new suite is the first
+of mine to run on hardware. If `SD_RT_v180_contract_tests` reports a **SUB-CHECK
+SHORTFALL**, my `setCheckCountPerTest()` declarations disagree with the checks actually
+executed — that is a test-side defect, hand it back rather than reading anything into it.
 
 ### 🔧 D1's SHAPE — DECIDED 2026-08-22 from P1.4-R
 
@@ -117,11 +173,19 @@ still programming"* is closed rather than left open.
 
 **Decision: a bounded single-rung attempt, then a truthful distinct error. Three parts.**
 
-1. **Attempt recovery ONCE, at rung 1 only** — one `initCardOnly()` with CMD0. It costs
-   ~250 ms and it is the rung the driver already effectively performs. **Rungs 2 and 3
-   are NOT going into the driver**, and P1.4-R is the reason: six retries bought nothing
-   and 45 s of quiet bought nothing, so a patience ladder would spend a caller's time to
-   buy a result we have measured to be absent.
+1. **A bounded single-rung attempt — which implementation then found ALREADY EXISTS.**
+   *** IMPLEMENTED 2026-08-23: NO recovery code was added, and that is the finding. ***
+   `initCard()` already runs a ladder **more aggressive than rung 1**: a baseline recovery
+   flush, then up to `RECOVERY_BUSY_TIMEOUT_CLKS` (~2 s) of continued clocking while MISO
+   is held low, then five CMD0 retries. **That is precisely the path P1.4-R's rung 1
+   exercised**, which is why it returned −8. Adding a re-init would have duplicated a
+   mechanism already present and already measured to fail — and on the success path we
+   have never once observed, it would have left the driver at init speed with stale mount
+   state. *Do not add one later without re-reading this.*
+
+   **Rungs 2 and 3 are NOT going into the driver**, and P1.4-R is the reason: six retries
+   bought nothing and 45 s of quiet bought nothing, so a patience ladder would spend a
+   caller's time to buy a result we have measured to be absent.
    *** And a 45 s blocking wait inside the driver would violate the project's own
    cog-independence principle outright — CLAUDE.md is explicit that every cycle a cog
    spends waiting is wasted, and 45 s at 350 MHz is 15.75 BILLION wasted cycles. *** The
@@ -140,6 +204,13 @@ still programming"* is closed rather than left open.
    so any FAT or directory state the caller believed is suspect. That belongs in the
    contract, documented, not inferred.
 
+**How the driver tells a wedge from an empty socket — also already measured.** No new
+state was needed. `initCard()` step 2 configures a **15K pull-up on MISO** for card-presence
+detection, so an empty socket reads MISO **high** while a present card drives the line.
+MISO still **low** after the full recovery flush therefore proves a card is there, which an
+empty socket physically cannot do; if CMD0 then draws no response, that is a wedge. The
+read is captured before `initSPIPins()` reconfigures MISO as a smart pin.
+
 **Why parts 2 and 3 do not depend on part 1 working.** Recovery is speculative — n=1, on
 a card with months of in-service history whose failure permanence is undetermined, so it
 **cannot** show that a recoverable card does not exist. The transient-busy population
@@ -153,7 +224,7 @@ documented rather than with a claim it cannot support.
 
 ### Earlier hand-backs — completed, and deliberately not kept here
 
-Sessions 1 → 2, 2 → 3, and 6 → 7 through 14 → 15 are done and their instructions are spent.
+Sessions 1 → 2, 2 → 3, and 6 → 7 through 16 → 17 are done and their instructions are spent.
 They are removed rather than demoted, because a superseded hand-back is not
 harmless: the session 1 → 2 block still ended "continue at **step 2**", which is now
 the one step that must **not** run, and a bench agent skimming for its next command
@@ -173,24 +244,37 @@ cd tools
 A sweep run under a stale version constant mislabels every row it produces, and
 the mislabelling is indistinguishable from correct data afterwards.
 
-**Instrument status, current as of session 15 (2026-08-22).** The driver is certified
-on hardware at **535 / 0 on both geometries**, and it has **not moved since** — the
-certification stands. `SD_card_identify` is verified end to end, emitter through harvester.
+**Instrument status, current as of session 17 (2026-08-23).**
 
-**Both measurement instruments are now re-established on hardware** — P1.1 passed on
-2026-08-22 at `4fdb826`, and neither has been edited since. `SD_performance_benchmark`
-and `SD_speed_characterize` both emit the CRC-health fields and the harvester renders
-them. They are **out** of the state the fourth hard stop names.
+*** THE DRIVER IS NOT CERTIFIED. *** The 535 / 0 result stood at `00a8d45`; the driver is
+now `062165e` and the roster `249c021`, so that certification is **void** and Phase 3 is
+what replaces it. Nothing on this page should be read as a live certification claim until
+your parade says otherwise.
 
-**Two instruments ARE in that state and are the exception.** `SD_wedge_recovery_probe`
-and `SD_FAT32_fsck` (via `isp_fsck_utility`) were both repaired 2026-08-22 and have
-**not run on hardware since**. Neither is a measurement vehicle for a one-shot card, and
-**P1.4-R is itself the shake-out for the probe** — its pass condition is a property of
-the fix, not of the card. The fsck change is unexercised and is named in the punch list
-as owing hardware re-verification; it is **not** on the Phase 1 path.
+**Measurement instruments — unchanged and still established.** `SD_performance_benchmark`
+and `SD_speed_characterize` last passed their shake-out at `4fdb826` (P1.1) and have not
+been edited since. They are **out** of the state the fourth hard stop names, and they are
+**not used by Phase 3** — they are Phase 4 vehicles. `SD_card_identify` is verified end to
+end, emitter through harvester.
 
-`run_test.sh` was also repaired. Its clean-run path now works for the first time since
-2026-08-21, so **a green banner from it means something it did not mean yesterday.**
+> ⚠ **They WILL be edited during your parade, and that is deliberate.** The harvester's
+> card-name column and a `-D REPEAT_10` option are being added in the wait window Phase 3
+> creates, so the re-shake is paid once rather than twice. **They are Phase 4 vehicles, so
+> this cannot affect your parade** — but it means the buildable SHA may move while you
+> run. The **driver and roster SHAs will not.** Those two are frozen; if either moves
+> mid-parade, stop.
+
+**Two instruments carry repairs that have never run on hardware:**
+
+- `SD_wedge_recovery_probe` — repaired and then **verified in P1.4-R** (55.4 s run,
+  `quiet wait complete: 45_002 ms measured`). No longer outstanding.
+- `SD_FAT32_fsck` via `isp_fsck_utility` — the pass-4 fix (`0e6dbb6`) is **still
+  unexercised**, and closing that is **Phase 3 item 2** on this page.
+
+`run_test.sh` was repaired 2026-08-22 (CR-1/CR-2) and you verified it on bash 3.2.57
+across all five states, so **a green banner from it means what it says.**
+`run_regression.sh` was repaired 2026-08-23 — see the hand-back above; it had been unable
+to complete `--compile-only` in the container at all.
 
 ---
 
@@ -473,9 +557,11 @@ spanning two driver versions.
 
 - [x] **Step 5 — COMPLETE 2026-08-21.** Eleven physical units, every one identified before any write, every perishable unit captured completely before it left the socket. 5.1 / 5.2 / 5.2r / 5.2b / 5.3d ✅, **5.3** 5 Camera Plus ✅ (4 measurable, 1 write-failed), **5.3ab** card-state A/B ✅ (n=2, **format confound void — but see the 2026-08-22 narrowing: rested-vs-worked is a different card-state effect and it is real**), **5.4** 3 Lexar reds ✅ both arms each, **5.5** 2 SanDisk Extremes ✅ both arms each. Five findings; full account in the run notes
 - [x] **PHASE 1 — COMPLETE 2026-08-22.** P1.1 ✅ · P1.2 ✅ *(retired the −52 %)* · P1.3 ✅ *(surfaced the fsck pass-4 defect)* · **P1.4-R ✅** *(not recovered at any rung — decided D1's shape)* · P1.6 ✅ *(both WP bits clear)* · P1.5 ⏭ moved to Phase 5
-- [ ] ▶ **PHASE 2** *(container, LIVE)* — D1 busy-recovery + D2 `cardWarnings()`/`cardCapabilities()` split + `setHighSpeedNegotiation()` + two error-contract fixes + `E_CARD_WEDGED`. **One** driver change, then the bundle freezes
+- [x] **PHASE 2 — COMPLETE and FROZEN 2026-08-23.** `E_CARD_WEDGED` (−9) · `cardWarnings()`/`cardCapabilities()` split with `CC_CMD23_SUPPORTED` · `setHighSpeedNegotiation()` · `E_FILE_PROTECTED` (−48) · `E_DIR_FULL` (−49) · new `SD_RT_v180_contract_tests` (17 records) · `run_regression.sh` provenance repair. Driver `062165e`, roster `249c021`
+- [ ] ▶ **PHASE 3** *(bench, LIVE)* — the parade, both geometries, **expect 552**. Plus `E_CARD_WEDGED` verified on `$0000_0E2F` and the fsck pass-4 fix verified on a roster card
 - [ ] **P4-PRE** — Stephen's capacity question, folded into the EVO 64 GB / 32 GB units' Phase 4 passes. Rested-first, `-D REPEAT_5`, identity before anything
-- [ ] **PHASE 3** — **ONE parade**, both geometries. Expected total moves off 535, since Phase 2 adds coverage. Plus busy-recovery verified against `$0000_0E2F`, **and the fsck pass-4 fix re-verified on hardware** (`setTestFailSector()` on a roster card)
+- [ ] **Directory GROWTH** — the complete fix for `E_DIR_FULL`; only the error contract shipped. Punch-listed, deliberately out of the v1.8.0 bundle
+- [ ] **Two test facilities** — `setTestFileAttributes()` and a full-directory builder, without which `E_FILE_PROTECTED` and `E_DIR_FULL` cannot have their PRODUCE paths exercised. Punch-listed
 - [ ] **PHASE 4** — catalog tables harvested, single driver-version banner 🔴 **RELEASE GATE**. **Arm order counterbalanced** (rule 5a) and the harvester's card-name column built first
 - [ ] **PHASE 5** — `$0000_0E2F` read-only characterization; its card record written from what that produces
 - [ ] **PHASE 6** *(Stephen)* — the high-speed default decision
