@@ -604,6 +604,10 @@ SUITES+=(
 
 # Layer 4: Error handling and recovery
 SUITES+=(
+    # v1.8.0 API and error-contract changes. Placed here rather than later because a
+    # failure means the new codes or accessors are wrong at the contract level, and
+    # every suite below would then be testing against a surface that does not hold.
+    "SD_RT_v180_contract_tests.spin2:120"
     "SD_RT_error_handling_tests.spin2:120"
     # Test 36 (dir-extend true-code witness) creates+deletes ~1 cluster of
     # directory entries (~250 file ops at 8 sec/clus) -- budget raised from 120

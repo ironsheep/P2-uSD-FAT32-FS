@@ -1,0 +1,251 @@
+'' =================================================================================================
+''
+''   File....... SD_RT_v180_contract_tests.spin2
+''   Purpose.... This object tests the API and error-contract changes introduced in v1.8.0
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... AUG 2026
+''   Updated.... 23 AUG 2026
+''
+'' =================================================================================================
+''
+'' Tests the following v1.8.0 changes:
+''   - cardWarnings() narrowed to real warnings; cardCapabilities() added
+''   - setHighSpeedNegotiation() / highSpeedNegotiation()  [HS_AUTO | HS_ALWAYS | HS_NEVER]
+''   - E_CARD_WEDGED  (-9)  distinct from E_NO_CARD
+''   - E_FILE_PROTECTED (-48) distinct from E_FILE_NOT_FOUND
+''   - E_DIR_FULL     (-49)  distinct from E_FILE_NOT_FOUND
+''
+'' WHAT THIS SUITE DELIBERATELY DOES NOT COVER, AND WHY.
+''
+'' Three of the new codes cannot have their PRODUCE path exercised on an ordinary roster
+'' card, and saying so here is better than a suite that looks complete and is not:
+''
+''   E_CARD_WEDGED    needs a card that has gone busy mid-write and stopped answering.
+''                    Only $0000_0E2F does that on demand, and it is an open-finding card
+''                    excluded from every write roster. Covered here as a CONTRACT check
+''                    (the value is distinct and reachable); the produce path is bench work.
+''   E_FILE_PROTECTED needs a read-only, hidden or system directory entry. The driver has
+''                    no API or test hook that sets attribute bits, and the volume label --
+''                    the one ATTR_VOLUME_ID entry that exists -- is deliberately INVISIBLE
+''                    to searchDirectory(), so it cannot reach the guard either. The
+''                    facility is owed; see PUNCH-LIST.
+''   E_DIR_FULL       needs a directory whose cluster chain is full with no $00 terminator.
+''                    Building one costs thousands of creates. The facility is owed.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 350_000_000
+
+     ' SD card pin assignments
+     ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL
+     ' to use the external SD header (base pin 16).
+#ifdef SD_PINS_EXTERNAL
+     SD_CS   = 20
+     SD_MOSI = 19
+     SD_MISO = 18
+     SD_SCK  = 21
+#else
+     SD_CS   = 60
+     SD_MOSI = 59
+     SD_MISO = 58
+     SD_SCK  = 61
+#endif
+
+' Enable the full feature set -- setHighSpeedNegotiation() is [SD_INCLUDE_SPEED]
+#ifdef __SPINTOOLS__
+#define SD_INCLUDE_ALL
+#elseifdef __FLEXSPIN__
+#define SD_INCLUDE_ALL
+#pragma exportdef SD_INCLUDE_ALL
+#else
+#pragma exportdef SD_INCLUDE_ALL
+#endif
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+
+DAT
+
+' A name that must not exist on the card, for the "still E_FILE_NOT_FOUND" regression guard
+absentFile      BYTE    "NOSUCH99.XXX", 0
+
+PUB go() | result, warnings, capabilities, mode, hsOk
+'' Main entry point for the v1.8.0 contract regression tests
+
+    debug(" ")
+    debug("==============================================")
+    debug("  SD Card Driver - v1.8.0 Contract Tests")
+    debug("==============================================")
+
+    result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(result == 0, @"SETUP: mount SD card")
+        debug("ERROR: Could not mount SD card!")
+        utils.ShowTestEndCounts()
+        debug("END_SESSION")
+        return
+
+    ' ======================================================================
+    ' TEST GROUP: cardWarnings() / cardCapabilities() split
+    ' ======================================================================
+    utils.startTestGroup(@"Warnings and capabilities are separate")
+
+    warnings := sd.cardWarnings()
+    capabilities := sd.cardCapabilities()
+    debug("   cardWarnings()     = $", uhex_byte_(warnings))
+    debug("   cardCapabilities() = $", uhex_byte_(capabilities))
+
+    ' The defect this split fixed: CMD23 support -- GOOD news -- arrived through a method
+    ' named "warnings". A capability bit appearing here again is that regression.
+    utils.startTest(@"cardWarnings() reports no capability bits")
+    utils.evaluateBool((warnings & sd.CC_CAPABILITY_MASK) == 0, @"no CC_* bit in warnings", true)
+
+    utils.startTest(@"cardCapabilities() reports no warning bits")
+    utils.evaluateBool((capabilities & sd.CW_WARNING_MASK) == 0, @"no CW_* bit in capabilities", true)
+
+    ' Bit values are shared across the two blocks, so the masks must not overlap or a
+    ' single flag could be returned by both accessors and mean two different things.
+    utils.startTest(@"warning and capability masks are disjoint")
+    utils.evaluateBool((sd.CW_WARNING_MASK & sd.CC_CAPABILITY_MASK) == 0, @"masks disjoint", true)
+
+    ' Every bit the driver actually set must be claimed by exactly one accessor. An
+    ' unclassified bit would be returned by NEITHER, which is how a new flag goes silently
+    ' missing -- this is the check that makes that visible.
+    utils.startTest(@"no set flag is unclassified")
+    utils.evaluateBool(((warnings | capabilities) & !(sd.CW_WARNING_MASK | sd.CC_CAPABILITY_MASK)) == 0, @"all set bits classified", true)
+
+    ' ======================================================================
+    ' TEST GROUP: setHighSpeedNegotiation()
+    ' ======================================================================
+    utils.startTestGroup(@"High-speed negotiation policy")
+
+    ' v1.8.0 must change NO observable default. HS_AUTO is what every prior release did.
+    utils.startTest(@"default is HS_AUTO")
+    utils.evaluateSingleValue(sd.highSpeedNegotiation(), @"default mode", sd.HS_AUTO)
+
+    utils.setCheckCountPerTest(2)
+    utils.startTest(@"set/get round-trips HS_ALWAYS")
+    result := sd.setHighSpeedNegotiation(sd.HS_ALWAYS)
+    utils.evaluateSubValue(result, @"setter returns SUCCESS", 0)
+    utils.evaluateSubValue(sd.highSpeedNegotiation(), @"getter reads HS_ALWAYS", sd.HS_ALWAYS)
+    utils.showSubTestResults()
+
+    utils.setCheckCountPerTest(2)
+    utils.startTest(@"set/get round-trips HS_NEVER")
+    result := sd.setHighSpeedNegotiation(sd.HS_NEVER)
+    utils.evaluateSubValue(result, @"setter returns SUCCESS", 0)
+    utils.evaluateSubValue(sd.highSpeedNegotiation(), @"getter reads HS_NEVER", sd.HS_NEVER)
+    utils.showSubTestResults()
+
+    ' HS_NEVER is a hard lock: attemptHighSpeed() must not even ask the card. And it must
+    ' report the CARD-DECLINED shape, not the COULD-NOT-ASK shape -- attemptHighSpeed()'s
+    ' whole contract is that those two are distinguishable via ERROR().
+    utils.setCheckCountPerTest(3)
+    utils.startTest(@"HS_NEVER blocks attemptHighSpeed()")
+    hsOk := sd.attemptHighSpeed()
+    utils.evaluateSubBool(hsOk, @"attemptHighSpeed() returns FALSE", false)
+    utils.evaluateSubValue(sd.error(), @"ERROR() is SUCCESS (declined, not failed)", 0)
+    utils.evaluateSubBool(sd.isHighSpeedActive(), @"card did NOT enter high speed", false)
+    utils.showSubTestResults()
+
+    utils.setCheckCountPerTest(2)
+    utils.startTest(@"invalid mode is rejected")
+    result := sd.setHighSpeedNegotiation(99)
+    utils.evaluateSubValue(result, @"returns E_INVALID_PARAM", sd.E_INVALID_PARAM)
+    utils.evaluateSubValue(sd.highSpeedNegotiation(), @"setting left unchanged at HS_NEVER", sd.HS_NEVER)
+    utils.showSubTestResults()
+
+    utils.startTest(@"negative mode is rejected")
+    result := sd.setHighSpeedNegotiation(-1)
+    utils.evaluateSingleValue(result, @"returns E_INVALID_PARAM", sd.E_INVALID_PARAM)
+
+    ' ======================================================================
+    ' TEST GROUP: error-code contract
+    ' ======================================================================
+    utils.startTestGroup(@"v1.8.0 error codes are distinct")
+
+    ' Each new code exists because an EXISTING code was being returned for a situation it
+    ' misdescribed. If any of these collide, the driver is back to reporting two different
+    ' facts with one value, which is the whole defect.
+    utils.setCheckCountPerTest(2)
+    utils.startTest(@"E_CARD_WEDGED distinct from E_NO_CARD")
+    utils.evaluateSubBool(sd.E_CARD_WEDGED <> sd.E_NO_CARD, @"differs from E_NO_CARD", true)
+    utils.evaluateSubValue(sd.E_CARD_WEDGED, @"value is -9", -9)
+    utils.showSubTestResults()
+
+    utils.setCheckCountPerTest(2)
+    utils.startTest(@"E_FILE_PROTECTED distinct from E_FILE_NOT_FOUND")
+    utils.evaluateSubBool(sd.E_FILE_PROTECTED <> sd.E_FILE_NOT_FOUND, @"differs from E_FILE_NOT_FOUND", true)
+    utils.evaluateSubValue(sd.E_FILE_PROTECTED, @"value is -48", -48)
+    utils.showSubTestResults()
+
+    utils.setCheckCountPerTest(2)
+    utils.startTest(@"E_DIR_FULL distinct from E_FILE_NOT_FOUND")
+    utils.evaluateSubBool(sd.E_DIR_FULL <> sd.E_FILE_NOT_FOUND, @"differs from E_FILE_NOT_FOUND", true)
+    utils.evaluateSubValue(sd.E_DIR_FULL, @"value is -49", -49)
+    utils.showSubTestResults()
+
+    ' Regression guard for the deleteFile change: an ABSENT file must still report
+    ' E_FILE_NOT_FOUND. The fix narrowed what returns that code; it must not have
+    ' narrowed away the case the code is actually for.
+    utils.startTest(@"deleteFile() on an absent file still returns E_FILE_NOT_FOUND")
+    result := sd.deleteFile(@absentFile)
+    utils.evaluateSingleValue(result, @"absent file", sd.E_FILE_NOT_FOUND)
+
+    ' ======================================================================
+    ' TEST GROUP: the setting is per-mount
+    ' ======================================================================
+    utils.startTestGroup(@"Negotiation policy is per-mount")
+
+    ' Left at HS_NEVER above. unmount() must reset it, so the next card cannot inherit a
+    ' policy chosen for this one -- that is what "per-mount" has to mean to be safe.
+    utils.startTest(@"unmount() resets policy to HS_AUTO")
+    sd.unmount()
+    mode := sd.highSpeedNegotiation()
+    utils.evaluateSingleValue(mode, @"mode after unmount", sd.HS_AUTO)
+
+    ' Remount so the suite leaves the card in the state it found it.
+    result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.startTest(@"remount succeeds after policy reset")
+    utils.evaluateSingleValue(result, @"remount status", 0)
+
+    ' Structural, not feature-specific: the worker stack must survive the mount/unmount/
+    ' remount cycle this suite performs. Given its own record so a guard violation is a
+    ' named failure rather than an unattributed one.
+    utils.startTest(@"worker stack guard intact")
+    utils.evaluateBool(sd.checkStackGuard(), @"guard bytes unmodified", true)
+
+    sd.unmount()
+    utils.ShowTestEndCounts()
+    debug("END_SESSION")
+
+CON { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+  PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+  LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+  TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE
+  OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}
