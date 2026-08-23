@@ -7162,3 +7162,101 @@ are what remain.
 
 **Cards:** `$0000_0E2F` in the EDGE socket, **wedged** (expected; power cycle clears),
 unformatted, no write landed, still an open-finding card out of every grant.
+
+---
+
+# BENCH SESSION 19 — 2026-08-23 — P3.1-M: the discriminator measured
+
+**THIS SECTION IS THE ENTRY POINT** — supersedes session 18's.
+**Side: EXECUTING agent** (bench, macOS host). Written before reading any container reply.
+
+## 1. Tree and gate
+
+`git status --short -- src/ diagnostic-tests/` → empty. Driver **`9bb4996`** (moved from
+`062165e`), roster `249c021` unmoved, buildable `9bb4996`. Matches the run sheet.
+
+**Understood and not re-run:** the driver moved, so session 18's 552 / 0 is void as a
+*certification*. It stands as evidence the Phase 2 bundle passes. The parade waits for
+P3.1-F, per the run sheet's own instruction.
+
+## 2. P3.1-M — the three numbers
+
+Card `$0000_0E2F`, identity confirmed read-only first; it identified cleanly, so the
+wedge from session 18 had cleared. **No format. No write landed.** 57 s.
+Transcript `tools/logs/SD_wedge_recovery_probe_260823-001402.log`.
+
+```
+init probe: MISO_held=0 got_CMD0_response=0 flush_extra=0
+```
+
+**That is row 1 of the container's table**, and `flush_extra=0` is as small as it gets —
+not row 3's contradictory 65536 case.
+
+**The `-D` flags worked. 154 driver debug lines reached the transcript** —
+`[initCard]`, `[initSPIPins]`, `[applySPISpeed]`, `[cmd]`, `[sp_transfer_8]`. First time
+in this probe's life; P1.4, P1.4-R and session 18 all ran blind.
+
+## 3. The container's hypothesis — CONFIRMED, and the sequence shows why
+
+Its hypothesis: *"the recovery flush runs with CS HIGH, and a deselected card tri-states
+DataOut... I sampled the one place the distinction is invisible."*
+
+One init attempt, in order:
+
+```
+[initCard] Step 3: Recovery flush + busy poll...
+[initCard] MISO after recovery flush: 1 (extra=0)      <-- CS HIGH, reads 1
+...
+[initCard] Step 4: CMD0 (GO_IDLE_STATE)...
+[cmd] CS before assert: 1
+[cmd] CS after pinl: 0 MISO=0                          <-- CS LOW, reads 0
+```
+
+Unanimous across the run:
+
+| Sample point | CS | MISO | Count |
+|---|---|---|---|
+| after recovery flush | **high** | **1** | 9 / 9 |
+| immediately after `pinl` | **low** | **0** | 41 / 41 |
+
+**So the discriminator is wrong in design, as the container suspected** — it samples with
+CS deselected, where a tri-stated DataOut and an empty socket are indistinguishable
+through the pull-up. `CMD0 response: $00` on all 40 attempts, and `No card detected (MISO
+idle across all CMD0 attempts)` on all 8 — the `E_NO_CARD` limb, exactly as the −8 said.
+
+## 4. ⚠ AND THE ANSWER APPEARS TO EXIST ONE LINE LATER — but it is NOT yet proven
+
+With CS asserted, this card drives MISO **low, 41 times out of 41**, and the CMD0
+response byte reads `$00` rather than the `$FF` a floating pull-up gives. Both are
+consistent with a present card actively holding the line.
+
+**The bench is NOT claiming that is a working discriminator, because the control has not
+been run.** What is missing is the empty-socket case:
+
+- If an **empty socket** also reads `MISO=0` after `pinl`, then CS-asserted MISO is not
+  diagnostic either, and the container's "wrong in design" verdict extends to the whole
+  approach.
+- If an **empty socket** reads `MISO=1` after `pinl` (pull-up undisturbed), then presence
+  **is** provable — just one sample point later than the current code looks — and the fix
+  is a relocation rather than a redesign.
+
+**That control is free, read-only, and needs no card at all** — only that the socket be
+empty. The bench did not run it: the run sheet said *"Nothing else this run,"* and
+removing the card is Stephen's physical act, not a bench decision. **Recorded as
+available, and the container decides whether it wants it.**
+
+The bench notes only that the two outcomes point at different fixes, and that the
+measurement above cannot distinguish them on its own.
+
+## 5. State
+
+| Item | State |
+|---|---|
+| P3.1-M measurement | ✅ **done — `MISO_held=0 got_CMD0_response=0 flush_extra=0`** |
+| Empty-socket control | ⬜ **not run** — available, free, needs an empty socket |
+| P3.1-F discriminator fix | container |
+| P3.2 parade + 2 verifications | waits on P3.1-F |
+
+**Cards:** `$0000_0E2F` in the EDGE socket, **wedged** again at end of run (the probe
+provokes it; power cycle clears), unformatted, **no write landed all session**, still an
+open-finding card out of every grant.
