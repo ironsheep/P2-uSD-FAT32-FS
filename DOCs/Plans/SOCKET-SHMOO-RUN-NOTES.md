@@ -7068,3 +7068,97 @@ hardware on both geometries. **Phase 3's parade half is complete.**
 **Still owed in Phase 3, both needing cards:** the `E_CARD_WEDGED` verification on
 `$0000_0E2F`, and the fsck pass-4 verification on a roster card. Neither is covered by
 the parade — the parade proves the suites pass, not that those two specific paths behave.
+
+## 6. ⛔ `E_CARD_WEDGED` verification — **§4.4 STOP: still reports `-8`**
+
+**Card `$0000_0E2F`**, identity confirmed read-only first. **No format performed** —
+Stephen re-confirmed the refusal at grant time (*"yes, no FORMAT.."*). No write landed.
+Transcript `tools/logs/SD_wedge_recovery_probe_260822-230220.log`.
+
+The run sheet: *"It must now be `-9 E_CARD_WEDGED`, not `-8 E_NO_CARD`. If it still
+reports `-8`, the MISO discriminator did not fire and that is a §4.4 hand-back."*
+
+### Observed
+
+| Stage | Status |
+|---|---|
+| baseline read | 0 |
+| provoke CMD24 | **−6** `E_CARD_BUSY` |
+| post-write read | **−3** |
+| `initCardOnly()` × **8** (rungs 1, 2, 3) | **−8 every time**, `error()` −8 |
+
+**Eight calls, `-8` on all eight. `-9` never appeared.** Rung 3's quiet wait measured
+`45_003 ms`, so the ladder itself behaved; run took 56 s.
+
+### The build was fresh — checked before reporting
+
+`SD_wedge_recovery_probe.bin` rebuilt **23:01:24**; driver source last modified
+**18:35:56**; driver SHA in tree `062165e`. The binary was compiled against the new
+driver, so this is not a stale-artifact result.
+
+### ⚠ AND THE REASON CANNOT BE DETERMINED AT THE BENCH — second finding
+
+The driver's branch is:
+
+```spin2
+if card_holds_miso
+  DEBUG[CH_INIT]("    [initCard] Card PRESENT but WEDGED (holds MISO low, no CMD0 response)")
+  last_init_error := E_CARD_WEDGED
+else
+  DEBUG[CH_INIT]("    [initCard] No card detected (MISO idle across all CMD0 attempts)")
+  last_init_error := E_NO_CARD
+```
+
+Those two DEBUG lines are exactly what would say whether `card_holds_miso` was false
+(discriminator did not fire) or whether it was true and the error did not propagate.
+**Neither line appears in the transcript, and no `[initCard]` line does.**
+
+**Cause, by code reading:** `SD_wedge_recovery_probe.spin2:95` sets
+`DEBUG_MASK = (1 << 0) | (1 << 5) | (1 << 9)` in its **own** CON, and the file's
+`#pragma exportdef` list (lines 147–158) carries `SD_INCLUDE_RAW`,
+`SD_INCLUDE_REGISTERS`, `SD_INCLUDE_SPEED`, `SD_INCLUDE_DEBUG` — **but not
+`DEBUG_MASK`.** The driver therefore keeps its own `DEBUG_MASK = 0`
+(`micro_sd_fat32_fs.spin2:129`) and every `DEBUG[CH_*]` call compiles out.
+
+**So the probe's stated purpose has never been met.** Its header says *"This probe
+enables CH_INIT and CH_RECOVER so the CMD0 responses are visible"* and *"the CH_INIT
+lines below are the first..."* — those lines have never been emitted. **P1.4, P1.4-R and
+this run all ran blind on precisely the channel the probe exists to expose**, and the
+rung results were read from return codes alone.
+
+This is why the bench cannot say which limb of the branch fired. **Two observations, one
+of which blocks diagnosing the other.**
+
+### What the bench is NOT saying
+
+Not that the discriminator is wrong — only that it did not produce `-9` here, and that
+the evidence which would explain it was compiled out. Whether `card_holds_miso` is false
+because MISO genuinely is not held low on *this* specimen, or because the detection has a
+defect, is **not determinable from this transcript** and is not the bench's call.
+
+*Note the interaction with P1.4-R:* that step concluded "not recoverable at any rung"
+from `-8` return codes. That conclusion is unaffected — the card did not recover either
+way — but the bench now knows those `-8`s were never distinguished from `-9`s, and no
+`[initCard]` line was available to check them against.
+
+### STOPPED HERE per §4
+
+Phase 3 item 2 — the **fsck pass-4 verification on a roster card** — was **not run**.
+§4 says stop without continuing to the next step, and the run sheet named this outcome a
+§4.4 hand-back. It is independent work on a different card and can proceed the moment the
+container says so.
+
+## 7. Phase 3 state
+
+| Item | State |
+|---|---|
+| Arm 1 — 8 sec/cluster | ✅ **552 / 0** |
+| Arm 2 — 64 sec/cluster | ✅ **552 / 0** |
+| `E_CARD_WEDGED` on `$0000_0E2F` | ⛔ **§4.4 STOP — `-8`, and the diagnostic channel is compiled out** |
+| fsck pass-4 on a roster card | ⬜ **not run** — stopped per §4 |
+
+**The parade half of Phase 3 is certified and stands.** The two targeted verifications
+are what remain.
+
+**Cards:** `$0000_0E2F` in the EDGE socket, **wedged** (expected; power cycle clears),
+unformatted, no write landed, still an open-finding card out of every grant.
