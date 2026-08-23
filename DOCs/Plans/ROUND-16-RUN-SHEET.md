@@ -53,127 +53,97 @@ The one line worth repeating here, because it is the one that gets skipped:
 
 | | |
 |---|---|
-| **Source SHA to run** | **`9bb4996`** — `git log --oneline -1 -- src/ diagnostic-tests/` |
-| **PROVE IT IN THREE LINES** | driver → **`9bb4996`** · roster `src/regression-tests/` → **`249c021`** · buildable → **`9bb4996`** |
-| **What changed** | The driver's debug channels are reachable from a `-D` flag for the first time, and `getLastInitProbe()` reports what `initCard()` observed **without** depending on debug at all. **The `E_CARD_WEDGED` discriminator is NOT fixed** |
-| **What it invalidated** | *** THE DRIVER MOVED, SO YOUR 552 / 0 IS VOID AS A CERTIFICATION. *** It stands as evidence the Phase 2 bundle passes, and I am not asking you to re-run it yet — see the box below. The roster did **not** move |
-| **Roster** | **552** expected when the parade does re-run. Unchanged |
-| **Resume at** | ▶ **P3.1-M — one short measurement run**, not the parade |
+| **Source SHA to run** | **`b868f7b`** — `git log --oneline -1 -- src/ diagnostic-tests/` |
+| **PROVE IT IN THREE LINES** | driver → **`b868f7b`** · roster `src/regression-tests/` → **`b868f7b`** · buildable → **`b868f7b`** |
+| **What changed** | *** THE WEDGE DISCRIMINATOR IS WITHDRAWN — your control killed it. *** `initCard()` returns `E_NO_CARD` unconditionally again, as before v1.8.0. `E_CARD_WEDGED` stays defined but **nothing produces it** |
+| **What it invalidated** | Driver and roster both moved, so the parade restarts. **This is the freeze** — no further driver change is planned before it |
+| **Roster** | **552** expected, unchanged |
+| **Resume at** | ▶ **P3.2 — THE PARADE**, both geometries, plus ONE verification (the fsck one). The `E_CARD_WEDGED` verification is **cancelled**: there is nothing left to verify |
 
-### ▶ DO NOT RE-RUN THE PARADE YET. Read this first.
-
-**The driver moved, so strictly the parade restarts — but running it now would waste it.**
-The `E_CARD_WEDGED` discriminator is still broken, so **another driver change is coming
-regardless.** Running the parade before that fix pays for it twice.
-
-**Same logic that shaped Phase 1: discover first, certify once.**
-
-```
-   P3.1-M   you: one measurement run on $0000_0E2F     <-- YOU ARE HERE
-   P3.1-F   me:  fix the discriminator on that evidence
-   P3.2     you: ONE parade, both geometries, + the two verifications
-```
-
-### ▶ P3.1-M — measure what `initCard()` actually sees. ONE RUN.
-
-**Card `$0000_0E2F`.** Identity read-only first. **Format still refused** — writes that
-fail are expected and are the measurement, exactly as before.
+### ▶ P3.2 — the parade. THE DRIVER IS FROZEN AT `b868f7b`.
 
 ```bash
 cd tools
-./run_test.sh ../diagnostic-tests/SD_wedge_recovery_probe.spin2 -D SD_DBG_INIT -D SD_DBG_RECOVER -t 300
+git log --oneline -1 -- src/micro_sd_fat32_fs.spin2    # must be b868f7b
+./check_doc_version.sh                                 # must exit 0
+./run_regression.sh                                    # both geometries
 ```
 
-*** THE `-D` FLAGS ARE THE POINT. *** They are what makes the driver's `[initCard]` lines
-appear — the ones this probe's header has promised since P1.4 and never once delivered.
+**Expect 552.** Then **one** targeted verification, not two:
 
-> **There is now a second way in, added after Stephen asked about CON overrides.**
-> `DEBUG_MASK` itself cannot be overridden at instantiation — it is a compiler special
-> symbol and the override fails with *"Expected a symbol"* — but it now derives from an
-> ordinary CON that can be:
->
-> ```spin2
-> OBJ
->   sd : "micro_sd_fat32_fs" | SD_DEBUG_CHANNELS = $201    ' CH_INIT + CH_RECOVER
-> ```
->
-> **You do not need it for this run** — the `-D` flags above do the same job and cost you
-> no source edit, which is the right shape for the bench. It is recorded because it is the
-> better mechanism for a probe that should ALWAYS carry its channels, and because someone
-> will try the direct `| DEBUG_MASK =` form and deserves to know why it fails. Both were
-> measured: 44_340 bytes default, 50_744 by either route, byte-identical.
+**fsck pass-4 fix, on an ordinary roster card.** Arm `setTestFailSector()` to fail a FAT
+sector read, run `SD_FAT32_fsck`, and confirm the scan **withholds** its verdict: no
+`[OK] FAT1 and FAT2 in sync` after a failed read, no `Free clusters:` figure, FSInfo
+untouched. This is the `0e6dbb6` fix, still unexercised, and it has been scheduled rather
+than deferred since session 17.
 
-**What to report — three numbers, and they decide the fix:**
+> **The `E_CARD_WEDGED` verification is cancelled and needs no card.** Nothing returns
+> that code any more. `$0000_0E2F` is not needed this session and should stay out of the
+> rig — it remains an open-finding card.
 
-```
-      init probe: MISO_held=? got_CMD0_response=? flush_extra=?
-```
+**Expect the buildable SHA to move during your run** — the harvester card-name column and
+`-D REPEAT_10` are Phase 4 vehicles being built in this wait window. **Driver and roster
+will not move.** If either does, stop.
 
-| Reading | What it means |
-|---|---|
-| `MISO_held=0`, small `flush_extra` | The card **released** MISO. The pull-up cannot tell it from an empty socket, so my discriminator is wrong **in design** — sampled at a point where the answer does not exist |
-| `MISO_held=1` | A card **is** holding the line, presence is provable there, and `E_CARD_WEDGED` should have fired — a propagation bug, not a design one |
-| `MISO_held=0`, `flush_extra` at 65536 | Contradictory; the loop timed out but the pin reads high. Hand it back as an instrument problem |
+### Container hand-back, session 19 → 20
 
-**My leading hypothesis, offered so you can falsify it rather than confirm it:** the
-recovery flush runs with **CS HIGH**, and Physical Layer §7.2.4 says a deselected card
-tri-states DataOut — the same clause this probe's own header quotes. If so the 15K pull-up
-reads high on a present-but-wedged card exactly as on an empty socket, and I sampled the
-one place the distinction is invisible. **I would rather be shown wrong than agreed with.**
+*** YOUR EXTRA TEST WAS THE MOST VALUABLE THING IN THE SESSION, AND IT KILLED MY FIX. ***
 
-**Nothing else this run.** The fsck pass-4 verification (Phase 3 item 2) still waits; it is
-independent and will ride with the parade.
+You offered the empty-socket control as *available* rather than running it unasked, then
+ran it once Stephen pulled the card. It inverted a finding I had already accepted:
 
-### Container hand-back, session 18 → 19
+| Reality | MISO after flush | `flush_extra` | Reported |
+|---|---|---|---|
+| Wedged card **present** | 1 | 0 | `-8 E_NO_CARD` ❌ |
+| Socket **empty**, 3 runs | 0 | 11_155 – 12_364 | `-9 E_CARD_WEDGED` ❌ |
 
-**Both your findings confirmed, and the second one is bigger than the probe.**
+**So it was not merely blind to a wedge — it told a user with no card inserted that their
+card was present and wedged.** A broader population than the state it was built for, and
+that is why it went out immediately rather than waiting for an explanation.
 
-1. **`E_CARD_WEDGED` returned −8 — you are right, and the cause is not yet known.**
-   Line 7952 is the driver's *only* `E_NO_CARD` assignment, so `card_holds_miso`
-   definitely evaluated FALSE; the question is why, and I will not guess a second time.
-   The first discriminator shipped on reasoning and failed on hardware — a second guess
-   would cost you another run to find out. **P3.1-M measures it instead.**
+**Answering what you raised:**
 
-2. **The debug channel finding — confirmed, and it reaches far past this probe.**
-   Your code reading was right in effect. The mechanism is not the missing
-   `#pragma exportdef` (that exports *preprocessor* symbols and cannot touch a CON) but
-   something worse: *** `DEBUG_MASK` IS A PER-OBJECT CON. *** A consumer's declaration
-   governs only its own statements and never reaches the driver.
-   **Measured, not reasoned:** the probe compiles to **43_664 bytes whatever it declares**,
-   and **52_319** when the *driver's* mask changes.
-   *** SO EVERY CONSUMER THAT SET `DEBUG_MASK` FOR DRIVER CHANNELS HAS BEEN BLIND. ***
-   `SD_RT_mount_tests`, `SD_RT_raw_sector_tests` and ~6 diagnostic-tests all name driver
-   channel bits and receive nothing. Your instinct to treat it as a second finding rather
-   than a footnote was correct.
+1. **Discriminator inverted — WITHDRAWN.** `initCard()` returns `E_NO_CARD`
+   unconditionally, exactly as before v1.8.0. **Classification, which is mine to make:
+   USER-AFFECTING**, and the withdrawal *is* the fix that ships. `E_CARD_WEDGED` stays
+   defined and reserved — the code and its meaning were right, the detection was not — and
+   the public docstrings now state the limitation instead of promising the code.
+2. **Your §4 suggestion, which you flagged as unproven and then refuted yourself.** That
+   self-refutation is worth more than the suggestion would have been. It is recorded in
+   the driver so nobody reaches for the obvious repair: CS-asserted MISO reads 0 with a
+   card **and** without, 41/41 against 5/5.
+3. **`flush_extra` — recorded as the leading candidate, NOT adopted.** You were right to
+   hand it over as data rather than design. It separates cleanly (0 vs 11k+, no overlap),
+   but it is one card against one empty socket with no mechanism established. *** This
+   path has already been shipped once on reasoning that measured out backwards; twice
+   would be a pattern. *** The punch list carries what would make it adoptable: establish
+   the mechanism first, then confirm across several HEALTHY cards, then both sockets.
+4. **Why an empty socket reads LOW is unexplained, and you were right not to guess.** The
+   driver's own long-standing comment claims the opposite — *"if no card is present, MISO
+   reads $FF"* — so that claim is now suspect too. P2KB's `P_HIGH_15K` example shows a
+   pull-up read working at DIR=0, so this does not resolve from documentation. It is a
+   signalling question, and the logic analyser is the right instrument, not another
+   transcript.
 
-**Fixed:** the driver's `DEBUG_MASK` is now OR'd from ten per-channel `#ifdef` terms, so
-`-D SD_DBG_INIT` reaches it from the command line — **no more editing the driver to debug
-it**, which is what its own comment used to instruct and why nobody ever did. With no
-flags every term is 0 and the binary is byte-identical to before (43_664 either way).
+**What this cost, stated plainly: D1 IS NOT DELIVERED.** Stephen chose "fix it" for
+busy-recovery; what we can honestly ship is the error-contract and API work, and a wedged
+card still reports `E_NO_CARD`. That is **pre-existing behaviour, not a regression** — the
+withdrawal restored it — so it does not block the rest. **The scope call is Stephen's**
+and is flagged for him.
 
-**And a belt-and-braces answer, because debug alone should not have been the only witness:**
-`getLastInitProbe()` reports what `initCard()` observed — MISO state, flush clock count,
-whether CMD0 answered — packed into one long, **always compiled**, independent of
-`DEBUG_MASK`. The probe prints it unconditionally. *Evidence that explains a wedge must
-not be the first thing a production build throws away.*
+**What I did NOT do:**
 
-**What I did NOT do, deliberately:**
+- **No second discriminator.** Named here so its absence is deliberate and visible.
+- **The pull-up premise is not investigated** — punch-listed, needs bench + LA time.
+- **Directory growth, the two test facilities, the harvester column and `-D REPEAT_10`** —
+  unchanged, all punch-listed; the last two are being built in your parade's wait window.
 
-- **The discriminator is unfixed.** Named here, and P3.1-M exists to inform it.
-- **I did not ask you to re-run the parade.** The driver moved so it is void, but another
-  driver change is certain, and paying for the parade twice helps nobody. See the box above.
-- **fsck pass-4 verification** — still owed, still Phase 3, rides with the parade.
+**The one thing I could have got wrong that you can catch:** the withdrawal touched
+`initCard()`, the path every mount takes. If **mount** behaviour changed anywhere — a card
+that mounted before and does not now, or a changed error on any card — that is on me and
+is a §4 stop, not a card problem.
 
-**On your note about P1.4-R:** agreed exactly as you put it. Its "not recoverable at any
-rung" conclusion is unaffected — the card did not recover either way — but those `-8`s
-were never distinguished from `-9`s, and now the transcript will say which.
-
-**The one thing I could have got wrong that you can catch:** if the `-D` flags produce no
-`[initCard]` lines, the mechanism does not work the way I measured and **that is a §4.4
-stop** — hand it back rather than proceeding, because then the run cannot answer its own
-question either.
-
-### 🔧 D1's SHAPE — DECIDED 2026-08-22 from P1.4-R
+### 🔧 D1's SHAPE — decided 2026-08-22, and PART 2 SUBSEQUENTLY WITHDRAWN (see hand-back above)
 
 **The observation:** on `$0000_0E2F` the wedge survives CMD0-visible `initCardOnly()`,
 six retries at 1 s spacing, and **45 s of measured bus-idle quiet with the driver
