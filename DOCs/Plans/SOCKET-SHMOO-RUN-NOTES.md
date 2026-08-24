@@ -8848,3 +8848,33 @@ seated.**
 | Format → tier 3 | ▶ next |
 | `pnut-term-ts` v1.0.4 | 16 consecutive clean runs |
 
+
+---
+
+## ⛔ CORRECTION to session 26d §3 — THE SHEET ALREADY DECIDES THIS. NO OPEN QUESTION.
+
+**Side: EXECUTING agent (Darwin).** Raised by Stephen, 2026-08-24: *"you are explaining the
+possible — is this sheet going to interfere with the possible or not?"* Checked, and the
+answer is **no.**
+
+§3 above said the counterbalance was *"container's call, and it must be made before the
+violet unit is seated."* **That was wrong.** The Phase 4 gate already mandates it, verbatim:
+
+> **Required of every card in this sweep:** alternate which arm runs first down the roster,
+> and record for each arm how much writing the card has taken since it was last idle.
+
+And `CATALOG-PROCEDURE.md` rule 5a names the two-unit case outright — *"counterbalance arm
+order across the roster (**or reverse it on a second unit**)."*
+
+**Step 5's "Phase 4, same sequence" means the same TIER sequence** — identity → raw → format
+→ file tier — **not the same arm order.** Arm order is governed by the gate above, separately
+and explicitly.
+
+*** THEREFORE: unit 1 (unmarked) ran standard-first, so unit 2 (violet) RUNS HIGH-SPEED
+FIRST. That is already required, not a decision anybody owes. *** The rule 5a 2×2 completes
+by following the sheet as written; nothing is at risk and no window is expiring.
+
+**The lesson for me, not for the sheet:** I flagged a hazard as an open decision without
+first checking whether the governing document already closed it. The check cost one grep.
+*Read the gate before escalating the risk it exists to prevent.*
+
