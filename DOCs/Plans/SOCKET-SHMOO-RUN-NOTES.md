@@ -8263,3 +8263,102 @@ one if it is the first the reader reaches*), and it has recurred. A fresh bench 
 reading top-down re-runs a ten-minute parade that is already green. **§9 collapse: the P3.2
 procedure should lose its body and keep its status line.**
 
+
+---
+
+# BENCH SESSION 25b — 2026-08-24 — ⭐ STEP 4: THE EMPTY-SOCKET LIMB. A CLEAN NULL,
+# AND IT KILLS THE LEAD I FLAGGED ONE HOUR AGO AS CONFOUNDED.
+
+**Side: EXECUTING agent (Darwin).** **⚠ SUPERSEDES `BENCH SESSION 25` as the entry point.**
+
+Stephen pulled the Gigastone; Edge socket EMPTY. Probe run **twice**, read-only, no card
+command issued. Both runs `exit 0`, no terminal anomalies.
+
+## 1. ⛔ EDGE SOCKET: CARD-IN AND EMPTY ARE INDISTINGUISHABLE. ALL 20 CELLS.
+
+| | CARD IN | EMPTY run 1 | EMPTY run 2 |
+|---|---|---|---|
+| **every one of the 20 configurations** | **32/32** | **32/32** | **32/32** |
+
+Both DIR values · both config orders · all five drive modes · all three settle times.
+**Zero cells differ. Deterministic across two runs.**
+
+*** ON THE EDGE SOCKET, MISO CANNOT TELL A CARD FROM AN EMPTY SOCKET AT THIS SAMPLE POINT,
+IN ANY CONFIGURATION TESTED. *** That is the probe's own criterion, applied: a cell is a
+usable discriminator only if it reads one way with a card and the other way empty. None does.
+
+## 2. ⭐ AND IT RETROSPECTIVELY KILLS MY OWN STEP-3 LEAD — the confound was real
+
+In step 3 I reported that DIR=0 appeared to separate (card `32/32` vs empty `0/32`) and
+**flagged it as confounded because the two rows came from two different sockets**, refusing
+to adopt it. The control now settles it:
+
+**The external adapter's readings are IDENTICAL whether the Edge socket held a card or was
+empty — zero of its cells changed.** DIR=0 → `0/32`, DIR=1 → `32/32`, both times.
+
+*** So the external socket's DIR=0 reading is a SOCKET PROPERTY, not presence detection. ***
+The apparent discriminator was entirely an artifact of comparing Edge-with-card against
+External-empty. Had it been adopted it would have been the second discriminator in this
+campaign built on a comparison that was never a control — which is exactly the shape of the
+one the empty-socket control already killed on 2026-08-23.
+
+## 3. What this answers on the sheet's Open-questions list
+
+Offered as measurement and reading; **the verdict is the container's (§3).**
+
+| Q | Answer from this run |
+|---|---|
+| **1. Does an empty socket's MISO actually sit LOW?** | **Socket-dependent, and on the EDGE socket the answer is NO — it sits HIGH (`32/32`), in every configuration including DIR=0 with no WRPIN at all.** The external adapter empty sits LOW at DIR=0. The driver's long-standing comment *"if no card is present, MISO reads $FF"* matches the Edge socket — but so does a card being present, which is the problem |
+| **2. Is the 15K pull-up actually driving at DIR=0?** | **NO — and the external socket shows it cleanly:** DIR=0 + `P_HIGH_15K` reads `0/32` (LOW, floating), while DIR=1 reads `32/32`. The pull-up only appears at DIR=1. **This is consistent with this project's already-recorded lesson that `P_HIGH_15K` is a DRIVE CHARACTERISTIC, not a pull-up** — at DIR=0 the pin is an input, so an output-drive setting has nothing to act on. The premise the withdrawn discriminator was reasoned from was a misreading of what `P_HIGH_15K` means |
+| **4. Does pin-configuration ORDER change what is read?** | **NO. Clean null.** `pinf/h -> WRPIN` and `WRPIN -> pinf/h` are identical in all 40 cells across both sockets |
+| **5. Is there ANY configuration where present-vs-absent separates reliably, on BOTH sockets?** | **On the Edge socket: NO, none of 20.** ⚠ **Cannot be answered for the external socket** — see the gap below |
+
+## 4. ⚠ THE ONE CELL THE MATRIX IS MISSING — and it is one card-seat away
+
+**The external adapter has only ever been measured EMPTY.** There is no card-in limb for it,
+so the honest statement is *"no configuration separates on the Edge socket"*, **not** *"no
+configuration separates."* Q5 asks about both sockets and I can only answer for one.
+
+**It matters because the external socket behaves differently and might genuinely work.**
+Empty at DIR=0 it floats LOW. If a card seated there reads HIGH at DIR=0, then that cell
+**is** a working discriminator on that socket — the first one this campaign has found — and
+Q5's answer flips from a null to a qualified yes.
+
+**This is an OFFER, not an action** — it needs a physical change (§5b). One card into the
+external adapter, one 2-second read-only run, and the matrix is complete either way. A null
+there is just as publishable and would close Q5 outright.
+
+## 5. Mechanism — stated as a candidate, NOT as a finding
+
+Why does the Edge socket's MISO read HIGH with nothing in it, when the external adapter
+floats LOW? The obvious candidate is a **pull-up on the P2 Edge module itself**, external to
+the P2 and therefore invisible to any `WRPIN` setting — which would explain why all five
+drive modes and both DIR values are indistinguishable there.
+
+*** I have not verified this and I am not asserting it. *** It is a schematic question or a
+logic-analyser question, not a transcript question, and this project's standing rule is no
+speculative mechanism without an authoritative source. Recorded so the next person does not
+re-derive it, flagged so nobody cites it.
+
+## 6. State
+
+| Item | State |
+|---|---|
+| Baton | `holder: bench` — **held**; steps 5-6 are mine the moment a Lexar is seated |
+| Step 4 | ✅ **COMPLETE — clean null on the Edge socket, deterministic 2/2** |
+| Step 3's DIR=0 lead | ⛔ **WITHDRAWN by its own control.** Socket property, not presence |
+| Open Q1 / Q2 / Q4 | **answered** (see §3) |
+| Open Q5 | **partially answered** — Edge NO; external unanswerable without a card in it |
+| Socket | **EMPTY** |
+| `pnut-term-ts` v1.0.4 | 6 hardware runs this session, **still zero terminal anomalies** |
+| Bounce count | **1**, unchanged |
+
+## 7. ▶ NEXT — steps 5 and 6, and they need Stephen
+
+**Seat the UNMARKED Lexar Silver Plus** → identity only, mark→PSN bound in the transcript.
+Then the **VIOLET-MARKED** one → identity, then compare PSNs. No format permission needed
+or requested; identity is tier 1 and needs no filesystem.
+
+**If the external-socket offer in §4 is taken, the cheapest moment is now** — the Edge
+socket is already empty and any retained card would do.
+
