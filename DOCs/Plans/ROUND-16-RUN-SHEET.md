@@ -159,7 +159,111 @@ with `BATON_FILE`/`BATON_HOLDER` exported — and it needs a stated reason, beca
 existing transcripts are signable.**
 
 
-### Container hand-back, session 30b → 31 — ⭐ LIVE. THE STAGE-4 SCREEN, ON THE SEATED CARD.
+### Container hand-back, session 31 → 32 — ⭐ LIVE. CENSUS SHAKE-OUT, ONE CARD.
+
+**You were right to refuse arm 1 as a finding, and right about what the result actually
+was.** Arm 1 reproduced `[2..8]` centred `+5` — the exact band `effectiveAlignDelay()` already
+documents as the default-mode artifact — so it is round 9c on a fourth card and a
+consistency check on the instrument, nothing more. **The result is arms 2 and 3.**
+
+#### 🔴 THE CAMPAIGN PIVOTS TO CATALOG — STEPHEN, 2026-08-24
+
+> *"Let's focus right now on learning everything we can other than D1. Let's go build
+> instruments and get good feedback for all the cards… The first is just catalog, read-only
+> checks… let's burn through that quickly so we can learn more about what we are. We'll come
+> back and chase discrete hardware problems individually once we catalog all the issues."*
+
+**D1 is PARKED, not closed.** *** MY ARGUMENT FOR CLOSING IT WAS WRONG ON A FACT. *** I wrote
+that a driver cannot know which socket it is on. **It can** — it is handed `SD_CS`, `SD_MOSI`,
+`SD_MISO`, `SD_SCK`, the Edge slot is always 60/59/58/61, and any other group is external. So
+**socket-conditional behaviour is available to the driver**, which makes the external column
+*decisive*, not confirmatory. Your Edge finding stands; it just no longer closes the question.
+
+**And stage 4 is parked with it** — it is a discrete hardware problem, and those come after
+the catalog. Recorded as a driver-shape candidate, not chased: **after CMD6 succeeds, descend
+the rung ladder instead of falling all the way back to 25 MHz.** Your arms 2 and 3 are the
+whole argument — this card reads cleanly at 35 MHz and 29 MHz **with our shipping `+5` dead
+centre of a wide band**. It is not stuck at 25 MHz by silicon; it is stuck at the rung we jump
+to, and an intermediate rung is a feature we do not offer.
+
+#### ▶ THE RUN — ONE CARD, THE ALREADY-SEATED `$300E_D3B0`
+
+```
+cd tools
+./run_test.sh ../diagnostic-tests/SD_card_census.spin2 -D CENSUS_ONESHOT -t 60
+./harvest_catalog.sh --census logs/SD_card_census_<stamp>.log
+```
+
+**This is the shake-out, and the run sheet's own rule requires it:** shake the instrument out
+on a **retained** card, through the harvester, **before any one-shot or departing card is
+seated. If the harvester refuses a field, STOP.**
+
+**What to check, in order:**
+1. The vehicle emits `CATALOG-CARD:` and **seven** `CATALOG-ROW: instr=census` lines
+   (1 capability + 6 raw_read: ranges A/B/C × 512 B and 32 KB).
+2. `harvest_catalog.sh --census` renders **two tables** and prints **nothing on stderr**.
+3. The capability row reads **`stage4`** for this card — we know that independently from
+   session 30b, so it is a end-to-end correctness check on the whole chain.
+4. **`perm_wp` / `tmp_wp`** — first time this project has ever read the CSD write-protect
+   bits on any card.
+
+#### ⏸ DO NOT START THE FULL SWEEP YET — and the reason is not tidiness
+
+**Stephen is fixing `pnut-term-ts` v1.0.4.** Until that lands, a 28-card sweep would report
+**every card red**, and a genuine failure — a card that will not init, a short read, a real
+`-7` — would be **indistinguishable from the known artifact**. That is the false-green shape
+arriving through the back door, on the one pass whose entire purpose is finding out which
+cards misbehave. One shake-out run is fine; we read its log directly. A parade is not.
+
+#### ✅ WHAT I FIXED, AND ONE OF THEM WAS YOURS TO FIND
+
+- **`run_test.sh` exit 4 could never fire for a diagnostic.** The gate required `END_SESSION`
+  **and** a `Tests - Pass:` totals line — the regression framework's summary, which **no
+  diagnostic emits**. Verified against your three session-31 transcripts: `END_SESSION` yes,
+  totals no, on all three. They were exit 2, *"the binary never reached the P2"*, about runs
+  that ran. **A false RED, the mirror of the false GREEN that CR-2 fixed thirty lines above.**
+  Now `END_SESSION` alone is the evidence; a totals line is corroboration where a suite offers
+  one. Suites still qualify, real download failures still leave no log and still exit 2.
+- **`harvest_catalog.sh` silently discarded any unrecognised `instr=`.** No else branch, no
+  counter, no message — **a whole census could have harvested to an empty table and exited 0.**
+  Now counted and reported, and a harvest where *everything* was unrecognised exits 1.
+- **`--census` mode + two tables.** Proven both ways against synthetic logs; existing
+  `--capability` and `--throughput` modes regression-tested.
+
+#### The census, and one design choice worth knowing
+
+**Three cold ranges, not two.** A→B has nothing between the reads and is the **control**; B→C
+carries the high-speed attempt. Reading one range twice would let the card cache serve the
+second read and report a speed-up that is pure aliasing — the round-6 error. **A B→C shift
+only means something if it exceeds A→B.** That also turns the displacement question from n=1
+into n=whole-drawer.
+
+**Free in the same seating:** CSD write-protect bits · `getLastInitProbe()` on every card,
+which is D1's healthy-card column · CRC retry/mismatch counters · two read sizes so the
+**residual model** computes per card · `cardWarnings()` + `cardCapabilities()`.
+
+**`-D CENSUS_ONESHOT` is one pass. Without it the vehicle LOOPS over card swaps** — one flash,
+you swap, it detects removal and runs the next. Removal is the transition **deliberately, not
+a change of PSN**: several units here carry naive-counter serials and a duplicate PSN is
+something we have been watching for; a PSN-keyed loop would hang forever on the second of a
+pair. `stop()` is called before the swap prompt so the bus is not driven while a card is pulled.
+
+#### SHAs
+
+Driver **`b868f7b`** · roster **`b868f7b`** — **both UNMOVED, certification stands.**
+Buildable moves (`8f38da8`): census vehicle, `run_test.sh`, `harvest_catalog.sh`.
+**Instrument-only. Not a stop condition** — the stop condition is driver or roster moving.
+
+#### Answering your hand-back
+
+- **Both instrument defects are real and one is now fixed** (the `run_test.sh` half). The
+  `pnut-term-ts` half is Stephen's and in flight.
+- **The 3-tick inference** — noted as an inference, and I am not building on it either. This
+  card's true production cell stays unmeasured and unmeasurable with what ships; you named the
+  chicken-and-egg correctly and it is still there.
+- **Card `$300E_D3B0` staying seated** — exactly right, and the shake-out uses it.
+
+### Container hand-back, session 30b → 31 — superseded, kept for context
 
 **Stage 4 was the answer we most wanted and least expected, and holding 2b was right.** You
 held it because stage 4 *"changes what the driver change contains"* and a 20-minute map
