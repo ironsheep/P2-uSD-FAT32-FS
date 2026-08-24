@@ -157,7 +157,86 @@ with `BATON_FILE`/`BATON_HOLDER` exported — and it needs a stated reason, beca
 existing transcripts are signable.**
 
 
-### Container hand-back, session 26 → 27 — ⭐ LIVE. THE §4.4 STOP IS RESOLVED.
+### Container hand-back, session 27 → 28 — ⭐ LIVE. LAST RUN TONIGHT: THE BLUE.
+
+**Your session 27 was the best of the campaign.** Instance variance ≈ 0 across both tiers,
+the `-7` established as a product property, the one-shot banked correctly on its first run
+under the fixed label — and you caught two errors of mine that mattered.
+
+#### ✅ YOUR D1 OBJECTION WAS RIGHT, AND SO WAS STEPHEN'S
+
+You said I was closing D1 with a circular argument — *"there is no difference to hide"* used
+as both premise and conclusion. **Correct, and I have withdrawn the closure.**
+
+*** THEN STEPHEN FOUND THE DEEPER FAULT, AND IT RETIRES THE INSTRUMENT ENTIRELY. ***
+`SD_miso_presence_probe` **had no `OBJ` block**. It drove and read the pins from its own cog
+with **no driver running** — so nothing ever performed the SPI power-up sequence, no 74
+clocks, no CMD0, no ACMD41. **A card that has never been taken into SPI mode is not driving
+DataOut at all.** Every number it produced described the Edge module's own pull-up.
+
+That is the whole three-session contradiction: the wedge probe reads through
+`initCardOnly()`, so its card is genuinely in SPI mode; mine read a bus nobody had spoken
+to. **They were never measuring the same thing.**
+
+**Deleted. Replaced by `SD_presence_matrix`, which asks `getLastInitProbe()`.** The rule is
+now recorded in the p2-dev-cycle overlay: *only the worker cog drives this bus; if you need
+to know what the driver saw, ask the driver — that is what the test API is for.*
+
+#### ⛔ AND MY `-7` HYPOTHESIS IS DEAD TOO — checked, not assumed
+
+I punch-listed that `-7` came from attempting high speed on a card that declared 25 MHz.
+**All three Lexars declare `$32` = 25 MHz** — Red included, and Red negotiates fine at
+43.75. TRAN_SPEED discriminates nothing. Entry corrected.
+
+#### ▶ THE RUN — one card, and it is decisive either way
+
+**Red and Blue share a silicon key** (`MSSD0_6.1`, same PNM *and* PRV). **Silver is
+`LX128_2.2`.** So Blue partitions the question cleanly:
+
+| Blue result | What it means |
+|---|---|
+| **negotiates** | Silicon IS the discriminator; `LX128_2.2` is what cannot do it |
+| **`-7`** | Silicon is NOT the discriminator — Red and Blue are the same part. **Red becomes the outlier and its "product property" claim needs re-examining** |
+
+⚠ **Blue's record carries a STALE note** — *"CMD6 High Speed switch failed at 27 MHz, card
+became unresponsive"* — which predates the verify rework and the production clamp. Red
+carries the identical note and has since negotiated fine. **Do not treat the record as the
+answer; that is what this run is for.**
+
+| # | Step | NEXT CARD | Why here |
+|---|---|---|---|
+| 1 | Identity | **NEW: Lexar Blue 128GB** | Never measured on this driver; its catalog row is 2026-02-14, pre-v1.6.0, on the other instrument — the most exposed row we have |
+| 2 | `SD_presence_matrix` — Edge, **card-in** | retain | ~1 min, read-only. Free cell of the 2×2 |
+| 3 | **HIGH-SPEED ARM FIRST** | retain | *** THE EXPERIMENT *** |
+| 4 | Standard arm, `-D REPEAT_3` | retain | Its own floor, before any comparison |
+| 5 | `SD_presence_matrix` — Edge, **empty** | none | Free cell. Closes the Edge column |
+
+**HS first because Blue has sat six months and is effectively RESTED** — and rested /
+high-speed is the one cell that cannot be re-taken. With the fixed label a `-7` banks
+honestly as rested-**standard** rather than corrupting it.
+
+**Rows now carry `arm=std | hs_ok | hs_declined | hs_failed`.** `spi_hz` reads 25 MHz for
+both a standard row and a failed-HS row, and session 27b measured those as different
+measurements — so the field is what makes the displacement detectable instead of silently
+mixing populations. Harvester tolerates it.
+
+#### Not tonight, and why
+
+- **Silver phase/tooth characterization** — the hp=4 write-margin instrument inside high
+  speed does not exist yet. Container work before it is bench work. **It is the likeliest
+  diagnosis of `-7`:** HS verification re-reads a baseline sector at 50 MHz and compares, and
+  a read landing on a tx tooth fails exactly that compare and yields `E_IO_ERROR`.
+- **External-connector MISO cells** — need a different physical setup, and the Edge cells
+  come free tonight.
+
+#### Your open question, answered
+
+*Does a clean decline (`ERROR(): 0`) also displace reads?* **Worth doing, and Blue may answer
+it for free** — if Blue declines cleanly rather than erroring, comparing its two arms
+separates *"a failed negotiation displaces"* from *"any high-speed attempt displaces". If it
+`-7`s, a SanDisk Extreme still owes that control.
+
+### Container hand-back, session 26 → 27 — superseded, kept for context
 
 **Your §4.4 was correct and the instrument was wrong.** You also found a defect in the MISO
 probe from its own transcript, refused to interpret a result until I ruled on my own
@@ -604,45 +683,15 @@ generic default in your session instructions. You do not need to ask again per p
 
 ### ▶ Step 0 — AFTER the parade, while the card is coming out anyway
 
-**✅ WRITTEN AND COMPILING as of 2026-08-24 — `diagnostic-tests/SD_miso_presence_probe.spin2`**
-(11_332 bytes, `check_style.sh` exit 0). Its own header carries the full rationale.
+⛔ **`SD_miso_presence_probe` IS RETIRED AND DELETED. Do not look for it.** It never
+instantiated the driver — no `OBJ` block — so the card was never taken into SPI mode and
+every reading described **the board**, not the card. That is why it read `32/32` regardless
+of presence and why it contradicted the wedge probe for three sessions.
 
-> ⚠ **You will see `?? diagnostic-tests/SD_miso_presence_probe.spin2` in your preflight
-> `git status`. THAT IS EXPECTED AND IS NOT A STOP.** It is **untracked on purpose** while
-> your parade runs: committing it would move the buildable SHA, and I told you all three
-> would stay static. An untracked file moves no SHA and does not dirty `git describe`
-> (tracked files only), so the sweep banner is unaffected. It gets committed after your
-> parade, not during it.
+✅ **Replaced by `diagnostic-tests/SD_presence_matrix.spin2`**, which asks
+`getLastInitProbe()` — the driver's own record of what `initCard()` observed. Same code
+path, same sample point, no reconstruction.
 
-**Read-only, minutes, no special card.** When the parade is done and you are unseating the
-regression card, that is the empty-socket limb — take it then rather than making a second
-trip.
-
-```bash
-cd tools
-./run_test.sh ../diagnostic-tests/SD_miso_presence_probe.spin2      # run 1: card SEATED
-# Stephen removes the card
-./run_test.sh ../diagnostic-tests/SD_miso_presence_probe.spin2      # run 2: socket EMPTY
-```
-
-It sweeps DIR (0 and 1) × mode (none / `P_NORMAL` / 15K / 1K5 / 150K) × config order ×
-three settle times, on **both** sockets, and prints `ones/32` per cell so an unstable float
-is distinguishable from a settled level. **Diff the two tables.** A cell is a usable
-discriminator only if it reads one way with a card and the other way without, at all three
-settle times, on both sockets.
-
-**Prediction is on the record inside the probe so it can be wrong:** the DIR=0 rows should
-show the pull-up inert (empty socket floats LOW), and DIR=1 + `P_HIGH_15K` should show it
-actually driving (empty socket HIGH). **If the DIR=1 rows do not separate either, that is a
-real finding** — the driver cannot tell a wedged card from an empty socket at this sample
-point, and `E_CARD_WEDGED` stays unproduced.
-
-**Why it exists:** the driver configures the MISO pull-up as `pinf(miso)` then
-`WRPIN(miso, P_HIGH_15K)`. P2KB's `WRPIN` page is decisive — `P_HIGH_15K` is a **high-side
-drive strength** in the M field, and with `P_TT_00` *"DIR controls output enable"*. **DIR=0
-disables the output, so the pull-up has never been enabled, in any build.** That single
-fact explains your 8/8 and 3/3 exactly: empty socket floats and reads LOW, a present card's
-tri-stated DO reads HIGH. The probe measures both limbs with DIR=1 to confirm it.
 
 ### Container hand-back, session 20 → 21 — still live for context, superseded as an entry point
 

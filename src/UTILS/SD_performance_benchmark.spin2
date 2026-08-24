@@ -166,6 +166,12 @@ testBuffer      BYTE    0[BUFFER_SIZE]
 ' Statistics arrays
 timings         LONG    0[ITERATIONS]
 
+' What the high-speed negotiation actually did: 1 = negotiated, 2 = declined cleanly,
+' 3 = FAILED with an error. Stamped into every CATALOG-ROW as arm=, because spi_hz cannot
+' tell a standard row from a failed-negotiation row and bench session 27b measured that
+' those are different measurements. Unused in a standard build.
+hsOutcome       LONG    3
+
 ' Which pass over the measurement set is running (1..REPEAT_RUNS). Stamped into
 ' every CATALOG-ROW so repeat runs stay distinguishable after harvesting.
 currentRun      LONG    1
@@ -276,11 +282,14 @@ PUB go() | result, spi_hz, runIdx, fsAvailable
         ' manufactured this campaign's withdrawn -52%. A rested card's arm is a ONE-SHOT, so
         ' a mislabelled cell cannot be re-measured. ***
         if sd.attemptHighSpeed()
+            hsOutcome := 1
             debug("  HIGH-SPEED ARM: negotiated, running at ", udec_(sd.getSPIFrequency() / 1000), " kHz")
         elseif sd.ERROR() == 0
+            hsOutcome := 2
             debug("  HIGH-SPEED ARM: card DECLINED cleanly (ERROR(): 0) -- the card said no.")
             debug("    *** THIS ARM RAN AT STANDARD SPEED (", udec_(sd.getSPIFrequency() / 1000), " kHz). Do not label it high speed. ***")
         else
+            hsOutcome := 3
             debug("  *** HIGH-SPEED NEGOTIATION FAILED -- THIS IS NOT A DECLINE (ERROR(): ", sdec_(sd.ERROR()), ") ***")
             debug("    The query or the verification failed; the card never said no. That is a")
             debug("    FINDING, not a card capability. Do not record this card as declining.")
@@ -693,9 +702,41 @@ PRI emitCatalogRow(p_op, bytes_moved, avg_us, min_us, max_us, kbps, pct) | nLen
       currentRun, p_op, bytes_moved, avg_us, min_us)
   nLen += fmt.sFormatStr5(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" max_us=%d kbps=%d pct_bus=%d limiter=%s spi_hz=%d", ...
       max_us, kbps, pct, limiterTag(pct), sd.getSPIFrequency())
-  fmt.sFormatStr3(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" crc_val=%d crc_retries=%d crc_mismatch=%d", ...
+  nLen += fmt.sFormatStr3(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" crc_val=%d crc_retries=%d crc_mismatch=%d", ...
       crcValidated() ? 1 : 0, sd.getCRCRetryCount() - crcRetryMark, sd.getCRCMismatchCount() - crcMismMark)
+
+  ' *** WHICH ARM PRODUCED THIS ROW. WITHOUT IT THE CONTAMINATION BELOW IS INVISIBLE. ***
+  '
+  ' `spi_hz` alone CANNOT distinguish a standard-arm row from a high-speed-arm row taken on
+  ' a card whose negotiation failed -- both read 25000000. And bench session 27b measured
+  ' that those are NOT the same measurement: after a failed attemptHighSpeed(), reads are
+  ' systematically displaced -- large file reads +9 to +11 %, raw_read_512 -12 %, writes
+  ' untouched -- reproducible to the decimal across two physical cards.
+  '
+  ' So two rows that look identical in every recorded field can differ by ~10 % on reads
+  ' for a reason that has nothing to do with the card. This field is what makes that
+  ' detectable in the harvested table instead of silently mixing populations.
+  '
+  '   arm=std        this build never called attemptHighSpeed()
+  '   arm=hs_ok      negotiated; the row really is high speed
+  '   arm=hs_declined  card said no cleanly (ERROR() == 0); ran at standard
+  '   arm=hs_failed  *** negotiation ERRORED; ran at standard AND the read path is
+  '                  displaced. NOT comparable to an arm=std row. ***
+  fmt.sFormatStr1(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" arm=%s", armTag())
   debug(zstr_(@keyBuf))
+
+PRI armTag() : p_tag
+' Which arm this build is, and for a high-speed build what actually happened. Set once by
+' the negotiation block; see the emitter above for why spi_hz cannot answer this.
+
+#ifdef HIGH_SPEED
+    case hsOutcome
+        1: p_tag := @"hs_ok"
+        2: p_tag := @"hs_declined"
+        other: p_tag := @"hs_failed"
+#else
+    p_tag := @"std"
+#endif
 
 PRI busCeilingKBps() : kbps
 ' The transfer ceiling of the SPI bus at the CURRENT clock, in KB/s (KB = 1000,

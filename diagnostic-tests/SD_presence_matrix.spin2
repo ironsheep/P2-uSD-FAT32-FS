@@ -1,0 +1,188 @@
+'' =================================================================================================
+''
+''   File....... SD_presence_matrix.spin2
+''   Purpose.... Can initCard() tell a present card from an empty socket? Ask the DRIVER, not the pins.
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... AUG 2026
+''   Updated.... 24 AUG 2026
+''
+'' =================================================================================================
+''
+'' *** THIS REPLACES SD_miso_presence_probe, WHICH WAS RETIRED BECAUSE IT COULD NOT WORK. ***
+''
+'' READ THIS BEFORE WRITING ANY BUS-LEVEL DIAGNOSTIC. The retired probe took three revisions
+'' and produced three interpretations of a number that never meant what it was read to mean.
+''
+'' WHY IT COULD NOT WORK -- and the rule it violated
+''
+'' *** ONLY THE DRIVER'S WORKER COG MAY DRIVE THIS BUS. *** The driver launches a dedicated
+'' cog that exclusively owns CS, MOSI, MISO and SCK; every public call routes through a hub
+'' mailbox to it. A test that manipulates those pins itself is not observing the system, it
+'' is replacing part of it.
+''
+'' The retired probe had **no OBJ block at all**. It called pinclear/pinf/pinh/WRPIN/pinr
+'' directly from its own cog, so:
+''
+''   1. The driver never ran, so nothing performed the SPI power-up sequence -- no 74-clock
+''      init, no CMD0, no ACMD41. *** A microSD that has never been taken into SPI mode is
+''      not driving DataOut at all. ***
+''   2. Therefore every reading described THE BOARD, not the card. That is exactly why the
+''      Edge socket read 32/32 whether or not a card was seated: an unaddressed card
+''      contributes nothing, and something on the Edge module holds the line high.
+''   3. And it explains the contradiction that stalled this question for three sessions --
+''      the wedge probe measured 0 on an empty Edge socket while the retired probe measured
+''      32/32. They were not measuring the same thing. The wedge probe goes through
+''      initCardOnly(), so its card is IN SPI MODE and actually answering or actually stuck.
+''
+'' *** THE RULE, STATED SO IT IS NOT REDISCOVERED: A BUS READING TAKEN OUTSIDE THE DRIVER
+'' MEASURES THE BOARD. To learn what the DRIVER sees, ask the driver. ***
+''
+'' WHAT THIS VEHICLE DOES INSTEAD
+''
+'' It asks. getLastInitProbe() already reports exactly what initCard() observed while making
+'' the presence decision -- the getter exists for this, and its own docstring says so:
+'' "This getter makes the input inspectable from a test."
+''
+''   bit  0      MISO held LOW after the recovery flush (1 = something is holding the line)
+''   bit  1      at least one CMD0 attempt drew a non-timeout response
+''   bits 31..8  extra flush clocks spent waiting for MISO to release
+''
+'' Same code path the driver takes in production, same sample point, no reconstruction.
+''
+'' THE MATRIX -- AND IT IS THE WHOLE POINT
+''
+'' Four cells. Presence detection is available only if the two rows differ on the SAME
+'' socket; a difference BETWEEN sockets is a socket property and says nothing about cards.
+''
+''                  |  Edge socket  |  External adapter
+''     -------------+---------------+-------------------
+''     card seated  |      ?        |   *** NEVER MEASURED ***
+''     socket empty |      ?        |   measured empty only
+''
+'' *** THE EXTERNAL ADAPTER HAS ONLY EVER BEEN MEASURED EMPTY. *** Every apparent
+'' discriminator this campaign has produced came from comparing one socket's card-in
+'' against the other socket's empty, which is not a control. Run all four cells or the
+'' matrix answers nothing.
+''
+'' RUN IT ONCE PER CELL and record which cell in the run notes. Build with
+'' -D SD_PINS_EXTERNAL for the adapter cells.
+''
+'' READ-ONLY. initCardOnly() takes the card to the point of identification and stops -- no
+'' mount, no filesystem, no write. Any card will do, including one with no volume.
+''
+'' WHAT AN ANSWER LOOKS LIKE, WRITTEN BEFORE THE RUN
+''
+''   Both rows of a socket IDENTICAL  -> that socket cannot distinguish presence. If both
+''                                       sockets say this, D1 closes as a documented
+''                                       limitation and E_CARD_WEDGED stays unproduced.
+''   Rows DIFFER on a socket          -> presence detection is available there. Say which
+''                                       bit differs; do NOT ship a discriminator on one
+''                                       card -- the mechanism comes first. This path has
+''                                       already shipped once on reasoning that measured
+''                                       out backwards.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 350_000_000
+
+     DEBUG_MASK      = (1 << 0)
+     DEBUG_BAUD      = 2_000_000
+
+#ifdef SD_PINS_EXTERNAL
+     SD_CS   = 20
+     SD_MOSI = 19
+     SD_MISO = 18
+     SD_SCK  = 21
+#else
+     SD_CS   = 60
+     SD_MOSI = 59
+     SD_MISO = 58
+     SD_SCK  = 61
+#endif
+
+     ' Repeats. The decision is a single sampled bit, so a one-shot cannot tell a settled
+     ' reading from a coincidence -- and this campaign has already adopted one discriminator
+     ' that separated cleanly on n=1 and inverted on measurement.
+     ATTEMPTS        = 5
+
+' Fault-injection hooks are not needed; the debug getters are.
+#pragma exportdef SD_INCLUDE_ALL
+
+DAT
+
+' Which socket this build targets. In DAT, not CON -- a CON cannot hold @"...".
+#ifdef SD_PINS_EXTERNAL
+    socketName  BYTE    "EXTERNAL adapter", 0
+#else
+    socketName  BYTE    "EDGE onboard", 0
+#endif
+
+OBJ
+
+    sd : "micro_sd_fat32_fs"
+
+PUB go() | idx, status, packed, misoHeld, gotResp, flushExtra, heldCount, respCount
+
+    waitms(500)
+
+    debug(" ")
+    debug("==================================================================")
+    debug("  PRESENCE MATRIX -- what initCard() ACTUALLY observed")
+    debug("==================================================================")
+    debug("  Socket: ", zstr_(@socketName))
+    debug("  Pins:   CS=", udec_(SD_CS), " MOSI=", udec_(SD_MOSI), " MISO=", udec_(SD_MISO), " SCK=", udec_(SD_SCK))
+    debug(" ")
+    debug("  *** STATE THE CELL IN THE RUN NOTES: card SEATED or socket EMPTY. ***")
+    debug("  The number below is meaningless without it, and a cross-socket")
+    debug("  comparison is not a control.")
+    debug(" ")
+    debug("  Read-only: initCardOnly() identifies and stops. No mount, no write.")
+    debug(" ")
+
+    heldCount := 0
+    respCount := 0
+
+    repeat idx from 1 to ATTEMPTS
+        ' Every attempt is a FULL init from cold, because that is what the driver does and
+        ' the recovery flush is part of the measurement. A cached state would answer a
+        ' question nobody asked.
+        status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+
+        packed     := sd.getLastInitProbe()
+        misoHeld   := packed & 1
+        gotResp    := (packed >> 1) & 1
+        flushExtra := packed >> 8
+
+        if misoHeld
+            heldCount++
+        if gotResp
+            respCount++
+
+        debug("  attempt ", udec_(idx), ": initCardOnly -> ", sdec_(status), ...
+              "   miso_held=", udec_(misoHeld), "  cmd0_response=", udec_(gotResp), ...
+              "  flush_extra=", udec_(flushExtra))
+
+        sd.stop()
+        waitms(200)
+
+    debug(" ")
+    debug("  ---- summary over ", udec_(ATTEMPTS), " attempts ----")
+    debug("    miso_held set:     ", udec_(heldCount), " / ", udec_(ATTEMPTS))
+    debug("    cmd0 response:     ", udec_(respCount), " / ", udec_(ATTEMPTS))
+    debug(" ")
+    debug("  Compare against the SAME SOCKET's other row. Identical -> that socket")
+    debug("  cannot distinguish presence. Different -> say which bit moved, and")
+    debug("  establish the mechanism BEFORE anything is built on it.")
+    debug(" ")
+
+    finish()
+
+PRI finish()
+' Drain the debug FIFO before the end marker -- the last line truncates otherwise.
+
+    waitms(500)
+    debug("END_SESSION")
