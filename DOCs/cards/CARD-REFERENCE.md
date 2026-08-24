@@ -325,3 +325,57 @@ Cards that need to be re-run through the updated `SD_card_characterize.spin2` to
 
 *Created: 2026-02-15*
 *Cards: 23*
+
+## Uncharacterized — capability census only, no throughput rating
+
+Added 2026-08-24. These carry **measured capability and identity but no throughput**,
+because the census is read-only. They are deliberately **not** given a rating letter:
+a rating is a throughput claim and none was measured.
+
+### lexar-lx128-128gb
+
+**Label:** Lexar Silver Plus 128GB
+
+```
+Lexar LX128 SDXC 117GB [FAT32] SD 6.x rev2.2 SN:$300E_D3B0 2026/02
+```
+
+### lexar-lx128-128gb-D10C
+
+**Label:** Lexar Silver Plus 128GB
+
+```
+Lexar LX128 SDXC 117GB [FAT32] SD 6.x rev2.2 SN:$300E_D10C 2026/02
+```
+
+### maxell-ncard-4gb
+
+**Label:** Maxell microSD HC 4GB C2
+
+```
+Maxell NCard SDHC 3GB [???] rev1.0 SN:$0000_058F 2010/08
+```
+
+### samsung-gb1qt-32gb
+
+**Label:** Samsung 32GB EVO Select microSD HC I U3
+
+```
+Samsung GB1QT SDHC 29GB [FAT32] SD 6.x rev3.0 SN:$5597_6740 2020/03
+```
+
+### sandisk-sl32g-32gb
+
+**Label:** SanDisk Ultra 32GB microSD HC I C10
+
+```
+SanDisk SL32G SDHC 29GB [FAT32] rev8.0 SN:$4369_4009 2016/11
+```
+
+### samsung-evo-64gb-faulty
+
+**Label:** Samsung EVO 64GB
+
+```
+identity unreadable -- all-zero CID, stage-1 SCR failure
+```

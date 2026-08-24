@@ -24,7 +24,7 @@ from proven under write load.
 | **Stage 4 — the card switched and OUR verify read failed** | **4** |
 | Other failure | 1 |
 | Recovery flush **saturated** (≥65_536, ~1.31 s on every mount) | 8 |
-| **No card record yet** (name shows blank) | 10 |
+| **No card record yet** (name shows blank) | 0 |
 
 *** THERE IS NO CARD-SIDE HIGH-SPEED FAILURE IN THIS DRAWER. *** Every failure is
 stage 4 — the card was asked, said yes, switched, and then our 50 MHz verify read
@@ -35,9 +35,9 @@ failed. Across three silicon keys and two vendors they share one fingerprint,
 
 | Card | Silicon key | PSN | `crc_hs` |
 |---|---|---|---|
-| *(record owed)* | `$AD_LX128_2.2` | `$300ED3B0` | **2/3** |
+| Lexar Silver Plus 128GB | `$AD_LX128_2.2` | `$300ED3B0` | **2/3** |
 | Amazon Basics 64GB SDXC | `$AD_USD00_2.0` | `$35841E2E` | **2/3** |
-| *(record owed)* | `$AD_LX128_2.2` | `$300ED10C` | **2/3** |
+| Lexar Silver Plus 128GB | `$AD_LX128_2.2` | `$300ED10C` | **2/3** |
 | Lexar Blue MicroSD XC A2 128GB | `$C9_MSSD0_6.1` | `$34490F1E` | **2/3** |
 
 ## Every card
@@ -49,41 +49,41 @@ failed. Across three silicon keys and two vendors they share one fingerprint,
 
 | Card | Silicon key | PSN | MDT | HS | err | flush | WP p/t | warn/caps | CRC std | CRC hs |
 |---|---|---|---|---|---:|---|---|---|---|---|
-| *(record owed)* | `$AD_LX128_2.2` | `$300ED3B0` | 2026/2 | **stage4** | -7 | 0 | 0/0 | $00/$00 | 0/0 | 2/3 |
+| Lexar Silver Plus 128GB | `$AD_LX128_2.2` | `$300ED3B0` | 2026/2 | **stage4** | -7 | 0 | 0/0 | $00/$00 | 0/0 | 2/3 |
 | Amazon Basics 64GB SDXC | `$AD_USD00_2.0` | `$35841E2E` | 2025/7 | **stage4** | -7 | 0 | 0/0 | $00/$00 | 0/0 | 2/3 |
 | Gigastone "High Endurance" 8GB SDHC MLC | `$9F_00000_0.0` | `$0001B9D5` | 2021/9 | **yes** | 0 | 203 | 0/0 | $00/$00 | 0/0 | 0/0 |
 | Gigastone "High Endurance" 16GB SDHC MLC | `$00_SD16G_2.0` | `$000003FB` | 2025/2 | **yes** | 0 | 0 | 0/0 | $00/$00 | 0/0 | 0/0 |
 | Gigastone "Camera Plus" 64GB SDXC | `$12_ASTC_2.0` | `$00000F14` | 2023/6 | **yes** | 0 | 0 | 0/0 | $00/$00 | 0/0 | 0/0 |
-| *(record owed)* | `$74_00000_0.0` | `$000001C7` | 2023/7 | **yes** | 0 | 1195 | 0/0 | $00/$00 | 0/0 | 0/0 |
+| Gigastone Camera Plus 32GB | `$74_00000_0.0` | `$000001C7` | 2023/7 | **yes** | 0 | 1195 | 0/0 | $00/$00 | 0/0 | 0/0 |
 | Gigastone 32GB SDHC | `$74_00000_0.0` | `$000001C9` | 2023/7 | **yes** | 0 | 846 | 0/0 | $00/$00 | 0/0 | 0/0 |
 | SanDisk MAX Endurance 32GB SDHC | `$03_SH32G_8.0` | `$5BFECCD8` | 2025/8 | decline | 0 | **65536+** | 0/0 | $00/$02 | 0/0 | 0/0 |
 | SanDisk Extreme 64GB SDXC | `$03_SN64G_8.6` | `$7E650771` | 2022/11 | decline | 0 | **65536+** | 0/0 | $00/$02 | 0/0 | 0/0 |
-| *(record owed)* | `$AD_LX128_2.2` | `$300ED10C` | 2026/2 | **stage4** | -7 | 0 | 0/0 | $00/$00 | 0/0 | 2/3 |
+| Lexar Silver Plus 128GB | `$AD_LX128_2.2` | `$300ED10C` | 2026/2 | **stage4** | -7 | 0 | 0/0 | $00/$00 | 0/0 | 2/3 |
 | SanDisk Industrial 16GB SDHC | `$03_SA16G_8.0` | `$93E9C0A1` | 2025/11 | decline | 0 | 6266 | 0/0 | $00/$02 | 0/0 | 0/0 |
-| *(record owed)* | `$1B_GD4QT_3.0` | `$4AC85F42` | 2018/5 | **yes** | 0 | 0 | 0/0 | $00/$00 | 0/0 | 0/0 |
+| Samsung EVO Select 128GB | `$1B_GD4QT_3.0` | `$4AC85F42` | 2018/5 | **yes** | 0 | 0 | 0/0 | $00/$00 | 0/0 | 0/0 |
 | Samsung EVO Select 128GB SDXC | `$1B_GD4QT_3.0` | `$C0305565` | 2018/5 | **yes** | 0 | 0 | 0/0 | $00/$00 | 0/0 | 0/0 |
 | SanDisk Nintendo Switch 128GB SDXC | `$03_SN128_8.0` | `$F79E34F6` | 2019/12 | decline | 0 | **65536+** | 0/0 | $00/$02 | 0/0 | 0/0 |
 | SanDisk Extreme PRO 64GB SDXC | `$03_AGGCE_8.0` | `$DD1C1144` | 2017/3 | decline | 0 | 3284 | 0/0 | $00/$02 | 0/0 | 0/0 |
 | SanDisk Extreme PRO 128GB SDXC | `$03_AGGCF_8.0` | `$E05C352B` | 2017/7 | decline | 0 | 6378 | 0/0 | $00/$02 | 0/0 | 0/0 |
 | PNY 16GB SDHC | `$27_SD16G_3.0` | `$01CD5CF5` | 2018/8 | **yes** | 0 | **65536+** | 0/0 | $00/$00 | 0/0 | 0/0 |
-| *(record owed)* | `$01_SD16G_6.0` | `$DADBEF2C` | 2018/8 | **yes** | 0 | 5644 | 0/0 | $00/$00 | 0/0 | 0/0 |
+| PNY 16GB (Panasonic silicon) | `$01_SD16G_6.0` | `$DADBEF2C` | 2018/8 | **yes** | 0 | 5644 | 0/0 | $00/$00 | 0/0 | 0/0 |
 | Kingston 8GB SDHC | `$41_SD8GB_3.0` | `$43F65DC9` | 2015/4 | **yes** | 0 | 121 | 0/0 | $00/$00 | 0/0 | 0/0 |
 | Western Digital WD Purple QD101 64GB SDXC | `$03_WX64G_8.0` | `$EEBAD6C0` | 2024/3 | decline | 0 | **65536+** | 0/0 | $00/$02 | 0/0 | 0/0 |
-| *(record owed)* | `$1B_GB1QT_3.0` | `$55976740` | 2020/3 | **yes** | 0 | 0 | 0/0 | $00/$00 | 0/0 | 0/0 |
+| Samsung EVO Select 32GB | `$1B_GB1QT_3.0` | `$55976740` | 2020/3 | **yes** | 0 | 0 | 0/0 | $00/$00 | 0/0 | 0/0 |
 | Samsung PRO Endurance 128GB SDXC | `$1B_JD1Y7_3.0` | `$D27654A6` | 2025/12 | **yes** | 0 | 5574 | 0/0 | $00/$00 | 0/0 | 0/0 |
-| *(record owed)* | `$89_NCard_1.0` | `$0000058F` | 2010/8 | **yes** | 0 | **65536+** | 0/0 | $00/$00 | 0/0 | 0/0 |
+| Maxell NCard 4GB | `$89_NCard_1.0` | `$0000058F` | 2010/8 | **yes** | 0 | **65536+** | 0/0 | $00/$00 | 0/0 | 0/0 |
 | "Cloudisk" 2 GB SDSC (counterfeit twin of Lerdisk asdfg) | `$05_asdfg_2.2` | `$00001680` | 2025/11 | decline | 0 | 1211 | 0/0 | $04/$00 | 0/0 | 0/0 |
 | Lexar Red MicroSD XC A1 V30 U3 64GB | `$AD_MSSD0_6.1` | `$33549024` | 2024/11 | **yes** | 0 | 0 | 0/0 | $00/$00 | 0/0 | 0/0 |
 | "Chinese Made" #1 8GB SDHC (claims SanDisk) | `$03_SU08G_8.0` | `$0AA81F11` | 2010/10 | decline | 0 | **65536+** | 0/0 | $00/$00 | 0/0 | 0/0 |
 | "Chinese Made" #2 8GB SDHC (Samsung inside) | `$1B_00000_1.0` | `$D9FB539C` | 2014/8 | **yes** | 0 | **65536+** | 0/0 | $00/$00 | 0/0 | 0/0 |
 | Silicon Power Elite MicroSD XC 64GB | `$9F_SPCC_0.7` | `$00940105` | 2025/7 | **yes** | 0 | 1933 | 0/0 | $00/$00 | 0/0 | 0/0 |
-| *(record owed)* | `$05_asdfg_2.2` | `$00019B39` | 2025/11 | decline | 0 | 2929 | 0/0 | $04/$00 | 0/0 | 0/0 |
-| *(record owed)* | `$00__0.0` | `$00000000` | 2000/0 | **stage1** | -7 | 0 | -1/-1 | $00/$00 | 0/0 | 0/0 |
+| Cloudisk 2GB (counterfeit, 2nd unit) | `$05_asdfg_2.2` | `$00019B39` | 2025/11 | decline | 0 | 2929 | 0/0 | $04/$00 | 0/0 | 0/0 |
+| Samsung EVO 64GB (FAULTY) | `$00__0.0` | `$00000000` | 2000/0 | **stage1** | -7 | 0 | -1/-1 | $00/$00 | 0/0 | 0/0 |
 | Sony SR-16UY 16GB SDHC (Taiwan) | `$27_SD16G_3.0` | `$DA00094B` | 2016/10 | **yes** | 0 | 0 | 0/0 | $00/$02 | 0/0 | 0/0 |
 | SanDisk 8GB SDHC (Taiwan) | `$03_SS08G_3.0` | `$DAAEE8AD` | 2015/9 | **yes** | 0 | 2276 | 0/0 | $00/$00 | 0/0 | 0/0 |
 | Lexar Blue MicroSD XC A2 128GB | `$C9_MSSD0_6.1` | `$34490F1E` | 2025/4 | **stage4** | -7 | 0 | 0/0 | $00/$00 | 0/0 | 2/3 |
 | "Lerdisk" 1 GB SDSC (counterfeit twin of Cloudisk asdfg) | `$05_asdfg_2.2` | `$000001F4` | 2025/12 | decline | 0 | 4091 | 0/0 | $04/$00 | 0/0 | 0/0 |
-| *(record owed)* | `$03_SL32G_8.0` | `$43694009` | 2016/11 | decline | 0 | 10793 | 0/0 | $00/$02 | 0/0 | 0/0 |
+| SanDisk Ultra 32GB | `$03_SL32G_8.0` | `$43694009` | 2016/11 | decline | 0 | 10793 | 0/0 | $00/$02 | 0/0 | 0/0 |
 
 ## Cards owing a record
 
@@ -94,23 +94,13 @@ is the printed label, which no driver can read.**
 
 | PSN | Silicon key | MDT | HS |
 |---|---|---|---|
-| `$300ED3B0` | `$AD_LX128_2.2` | 2026/2 | stage4 |
-| `$000001C7` | `$74_00000_0.0` | 2023/7 | yes |
-| `$300ED10C` | `$AD_LX128_2.2` | 2026/2 | stage4 |
-| `$4AC85F42` | `$1B_GD4QT_3.0` | 2018/5 | yes |
-| `$DADBEF2C` | `$01_SD16G_6.0` | 2018/8 | yes |
-| `$55976740` | `$1B_GB1QT_3.0` | 2020/3 | yes |
-| `$0000058F` | `$89_NCard_1.0` | 2010/8 | yes |
-| `$00019B39` | `$05_asdfg_2.2` | 2025/11 | decline |
-| `$00000000` | `$00__0.0` | 2000/0 | stage1 |
-| `$43694009` | `$03_SL32G_8.0` | 2016/11 | decline |
 
 ## Raw registers
 
 Captured in the same seating as everything above, so a card record can be written
 without re-seating the card.
 
-### `$300ED3B0` — *(record owed)*
+### `$300ED3B0` — Lexar Silver Plus 128GB
 
 ```
 CID: $AD $4C $53 $4C $58 $31 $32 $38 $22 $30 $0E $D3 $B0 $A1 $A2 $AD
@@ -150,7 +140,7 @@ CSD: $40 $0E $00 $32 $5B $59 $00 $01 $D1 $EB $7F $80 $0A $40 $00 $A1
 SCR: $02 $C5 $84 $83 $00 $00 $00 $00
 ```
 
-### `$000001C7` — *(record owed)*
+### `$000001C7` — Gigastone Camera Plus 32GB
 
 ```
 CID: $74 $4A $60 $30 $30 $30 $30 $30 $00 $00 $00 $01 $C7 $01 $77 $0B
@@ -182,7 +172,7 @@ CSD: $40 $0E $00 $32 $DB $79 $00 $01 $DB $D3 $7F $80 $0A $40 $40 $F9
 SCR: $02 $45 $84 $87 $00 $00 $00 $00
 ```
 
-### `$300ED10C` — *(record owed)*
+### `$300ED10C` — Lexar Silver Plus 128GB
 
 ```
 CID: $AD $4C $53 $4C $58 $31 $32 $38 $22 $30 $0E $D1 $0C $A1 $A2 $49
@@ -198,7 +188,7 @@ CSD: $40 $0E $00 $32 $5B $59 $00 $00 $76 $B2 $7F $80 $0A $40 $40 $13
 SCR: $02 $35 $84 $43 $00 $00 $00 $00
 ```
 
-### `$4AC85F42` — *(record owed)*
+### `$4AC85F42` — Samsung EVO Select 128GB
 
 ```
 CID: $1B $53 $4D $47 $44 $34 $51 $54 $30 $4A $C8 $5F $42 $01 $25 $B9
@@ -246,7 +236,7 @@ CSD: $40 $0E $00 $32 $5B $59 $00 $00 $74 $27 $7F $80 $0A $40 $00 $0F
 SCR: $02 $35 $80 $00 $01 $00 $00 $00
 ```
 
-### `$DADBEF2C` — *(record owed)*
+### `$DADBEF2C` — PNY 16GB (Panasonic silicon)
 
 ```
 CID: $01 $50 $41 $53 $44 $31 $36 $47 $60 $DA $DB $EF $2C $01 $28 $CB
@@ -270,7 +260,7 @@ CSD: $40 $0E $00 $32 $DB $79 $00 $01 $DB $D3 $7F $80 $0A $40 $40 $F9
 SCR: $02 $45 $84 $87 $00 $00 $00 $00
 ```
 
-### `$55976740` — *(record owed)*
+### `$55976740` — Samsung EVO Select 32GB
 
 ```
 CID: $1B $53 $4D $47 $42 $31 $51 $54 $30 $55 $97 $67 $40 $01 $43 $9D
@@ -286,7 +276,7 @@ CSD: $40 $0E $00 $32 $DB $79 $00 $03 $BA $FF $7F $80 $0A $40 $00 $2D
 SCR: $02 $05 $84 $87 $00 $00 $00 $00
 ```
 
-### `$0000058F` — *(record owed)*
+### `$0000058F` — Maxell NCard 4GB
 
 ```
 CID: $89 $03 $02 $4E $43 $61 $72 $64 $10 $00 $00 $05 $8F $00 $A8 $39
@@ -334,7 +324,7 @@ CSD: $40 $0E $00 $32 $DB $59 $00 $01 $CF $9B $7F $80 $0A $40 $00 $81
 SCR: $02 $45 $84 $8F $33 $33 $30 $39
 ```
 
-### `$00019B39` — *(record owed)*
+### `$00019B39` — Cloudisk 2GB (counterfeit, 2nd unit)
 
 ```
 CID: $05 $00 $0C $61 $73 $64 $66 $67 $22 $00 $01 $9B $39 $01 $9B $00
@@ -342,7 +332,7 @@ CSD: $00 $0E $00 $32 $5B $5A $83 $BF $DD $FF $FF $9F $0A $80 $40 $00
 SCR: $01 $85 $00 $00 $00 $00 $00 $00
 ```
 
-### `$00000000` — *(record owed)*
+### `$00000000` — Samsung EVO 64GB (FAULTY)
 
 ```
 CID: $00 $00 $00 $00 $00 $00 $00 $00 $00 $00 $00 $00 $00 $00 $00 $00
@@ -382,7 +372,7 @@ CSD: $00 $0E $00 $32 $5B $59 $83 $BF $DD $FF $FF $BF $0A $40 $40 $00
 SCR: $01 $85 $00 $00 $00 $00 $00 $00
 ```
 
-### `$43694009` — *(record owed)*
+### `$43694009` — SanDisk Ultra 32GB
 
 ```
 CID: $03 $53 $44 $53 $4C $33 $32 $47 $80 $43 $69 $40 $09 $01 $0B $1D

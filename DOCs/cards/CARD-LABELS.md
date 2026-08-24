@@ -76,6 +76,7 @@ append a disambiguator when the second one is found.
 
 ### gigastone-microsd-hc-a1-u1-32gb
 - **Printed:** Gigastone 32GB microSD HC I A1 U1 (10)
+- **⚠ Second reading disagrees:** the bench's live read of `$0000_01C7` on 2026-08-24 gave *"Gigastone Camera Plus 32GB microSD HC U1 C10 I A1"* — different word order and a "Camera Plus" model name this transcription lacks. **Not overwritten**; needs a microscope pass. Covers both units of the pair, `$0000_01C7` (unmarked) and `$0000_01C9` (violet).
 - **Notes:** Referenced by two records — the card record and its 2026-05-24 recertification.
 
 ### kingston-microsd-hc-8gb
@@ -94,13 +95,29 @@ append a disambiguator when the second one is found.
 - **Printed:** Lexar PLAY A2 128GB microSD XC
 - **Notes:** Blue card body. "Blue card" is our disambiguator against the Lexar A1 64GB, not printed text. Fastest card measured to date.
 
+### lexar-silver-plus-128gb
+- **Printed:** Lexar Silver Plus 128GB
+- **Notes:** Two physical units, `$300E_D3B0` (unmarked, 1st) and `$300E_D10C` (violet, 2nd). Both bound on Stephen's report during the census, **not** on a live PSN read — weaker evidence than the live-bound entries here. Both are stage-4 on high speed, which is a driver-side failure and not a property of this product.
+
+### maxell-ncard-4gb
+- **Printed:** Maxell microSD HC 4GB C2
+- **Notes:** Live-bound (PSN `$0000_058F` confirmed by `SD_card_identify` before binding). **The brand is MAXELL, not Maxwell** — the campaign carried the wrong name throughout, including in the changelog and on the release-gate roster. Silicon Motion NCard controller. Reports **no recognised filesystem** (`[???]`, and 3 GB against the 4 GB printed) so it is raw-only in its current state.
+
 ### pny-microsd-hc-16gb
 - **Printed:** PNY 16GB microSD HC I
 - **Notes:** Same silicon key as the Sony SR-16D 16GB (`Phison_SD16G_3.0`) — a worked example of one silicon carrying two labels.
 
+### samsung-evo-64gb
+- **Printed:** Samsung EVO 64GB
+- **Notes:** Bound on report, not a live read — and it **cannot** be live-bound now: the card is **faulty**, reading an all-zero identity and failing at stage 1 on the SCR read across four attempts, two sockets, cleaned contacts and a power cycle. Stephen reports it worked on 2026-08-23; no Samsung card of any capacity was seated on the bench that day, so our driver did not touch it then.
+
+### samsung-evo-select-32gb
+- **Printed:** Samsung 32GB EVO Select microSD HC I U3
+- **Notes:** Live-bound (PSN `$5597_6740`). Note this text **carries its capacity**, where the 128GB entry records that its label does not — the two EVO Select labels are not laid out alike.
+
 ### samsung-evo-select-128gb
 - **Printed:** Samsung EVO Select microSD XC I U3
-- **Notes:** Printed text carries no capacity. Serial discrepancy open between the catalog row and the card record; any sweep run settles it.
+- **Notes:** ⚠ **Two readings of this label disagree and it has not been re-read to settle them.** This transcription (2026-08-19, synthesised from the card records) carries no capacity; the bench's live read on 2026-08-24 gave *"Samsung 128GB EVO Select microSD XC I U3"*, with the capacity present. Recorded rather than overwritten — a second reading is not automatically the better one, and the rule here is that `Printed` is a literal transcription. **Needs a microscope pass to settle.** Original note follows: printed text carries no capacity. Serial discrepancy open between the catalog row and the card record; any sweep run settles it.
 
 ### samsung-pro-endurance-128gb
 - **Printed:** Samsung Pro Endurance microSD XC I U3 V30
@@ -129,6 +146,10 @@ append a disambiguator when the second one is found.
 ### sandisk-max-endurance-32gb
 - **Printed:** SanDisk MAX ENDURANCE microSD HC I U3 V30 (10)
 - **Notes:** Printed text carries no capacity.
+
+### sandisk-ultra-32gb
+- **Printed:** SanDisk Ultra 32GB microSD HC I C10
+- **Notes:** Live-bound (PSN `$4369_4009`). Declines CMD6 cleanly, consistent with the other SanDisk silicon in this drawer.
 
 ### sandisk-microsd-hc-8gb-taiwan
 - **Printed:** SanDisk 8GB (4) microSD HC, Made in Taiwan
