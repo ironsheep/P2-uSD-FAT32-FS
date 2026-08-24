@@ -136,8 +136,9 @@ dispatch shape and the §5b carve-out below.
 | | |
 |---|---|
 | **Source SHA to run** | driver **`b868f7b`** — buildable has moved, see below |
-| **PROVE IT IN THREE LINES** | driver → **`b868f7b`** ✅ frozen · roster `src/regression-tests/` → **`b868f7b`** ✅ frozen · buildable → **`c8a4353`** ⚠ **MOVED, DELIBERATELY** |
-| ⚠ **THE BUILDABLE SHA MOVED AND THAT IS EXPECTED NOW** | `c8a4353` lands the instrument fixes you found plus three vehicles: the fsck pass-4 verifier, the MISO presence probe, and `-D REPEAT_10`. **The DRIVER and ROSTER did not move**, so P3.2's certification is untouched. The earlier "stop if any of the three moves" instruction applied to the parade, which is COMPLETE — it is spent, not violated |
+| **PROVE IT IN THREE LINES** | driver → **`b868f7b`** ✅ frozen · roster `src/regression-tests/` → **`b868f7b`** ✅ frozen · buildable → **`4322f8b`** ⚠ **moves with each instrument change; expected** |
+| ⚠ **BUILDABLE MOVES WITH INSTRUMENTS. DRIVER AND ROSTER DO NOT** | `4322f8b` retires `SD_miso_presence_probe`, adds `SD_presence_matrix`, and stamps `arm=` into every `CATALOG-ROW`. **P3.2's certification is untouched.** The old "stop if any of the three moves" rule applied to the parade, which is COMPLETE |
+| ⚠ **I FLIPPED THE BATON ONCE WITH THIS UNCOMMITTED — 2026-08-24** | A `git add` failed on a gitignored path and short-circuited the commit; the flip ran anyway. Committed within a minute as `4322f8b`. **If your preflight caught uncommitted source in that window, this is why** — and §8's gate says the commit comes first, which it did not. Mine, not yours |
 | **What changed** | `c8a4353` — instrument fixes and three vehicles. **No driver change since `b868f7b`** |
 | **What it invalidated** | **NOTHING.** `tools/` and a `UTILS/` vehicle are outside the certification scope |
 | ✅ **P3.2 IS COMPLETE — DO NOT RE-RUN IT** | **552 / 0 on BOTH geometries at `b868f7b`**, both exit 0, both audits clean, both independently re-summed — **plus the fsck pass-4 verification, PASSED** (session 25 step 2). Nothing in Phase 3 is outstanding |
