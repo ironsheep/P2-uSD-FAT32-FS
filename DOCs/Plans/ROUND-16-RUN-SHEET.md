@@ -159,7 +159,83 @@ with `BATON_FILE`/`BATON_HOLDER` exported — and it needs a stated reason, beca
 existing transcripts are signable.**
 
 
-### Container hand-back, session 31 → 32 — ⭐ LIVE. CENSUS SHAKE-OUT, ONE CARD.
+### Container hand-back, session 32 → 33 — ⭐ LIVE. RE-SHAKE, WITH THE TRACE ON.
+
+**The shake-out did exactly what it exists for, and the blocker was mine.** You found it on
+one card before it reached twenty-eight. All three items are addressed.
+
+#### 🔴 1. THE BLOCKER — FIXED, AND THE CAUSE WAS WORSE THAN A WRONG BRANCH
+
+You were right that it is structural. **Stage 4 IS the fallback to 25 MHz**, so by the time
+`attemptHighSpeed()` returns, `isHighSpeedActive()` is already 0 — the pair I keyed on
+(`hs_active` set, `hs_ok` clear) is made contradictory by the fallback itself. It could never
+fire for the state it names, and **nothing the vehicle can call separates switched-then-failed
+from never-asked.**
+
+**The driver NAMES each failing exit on `DEBUG[CH_HSPEED]`**, so the harvester now reads the
+stage from the trace rather than inferring it:
+
+| trace line | stage |
+|---|---|
+| `Could not determine high-speed support` / `Card does not support high-speed` | 1 |
+| `Baseline read FAILED` | 2 |
+| `Failed to switch to high-speed` | 3 |
+| `Verify read FAILED` / `VERIFICATION FAILED` | **4** |
+
+*** AND THE ROW NOW CARRIES `hs_traced`, SO A MISSING STAGE READS AS *UNKNOWN*, NEVER AS A
+CLAIM. *** Your log had **zero** trace lines — it was built without `-D SD_DBG_HSPEED` — and
+it now renders **`-7 stage?`** instead of `fail`, whose legend said *"could not be asked"*
+about a card we know was asked.
+
+**⚠ SO THE CENSUS BUILD NEEDS `-D SD_DBG_HSPEED` FROM NOW ON.** Costs 1_766 bytes.
+
+#### ✅ 2. CRC IS THREE WINDOWS NOW
+
+Your catch, and the evidence was decisive: **2/3 where the benchmark measured 0/0 on the same
+card at the same clock.** One delta spanning A, B, the attempt and C conflated a *failed
+50 MHz verify* with *standard-speed margin*. Split, it reads `std=0/0 hs=2/3 post=0/0` and the
+trouble sits where it actually happened.
+
+#### 3. The card-name dash is CORRECT, and it is a real debt
+
+`-` is the documented "no record, and we do not guess" rendering. **Both Silver Plus units owe
+records** — that is already on the punch list, and the dash is the roster telling the truth.
+
+#### ▶ THE RUN — same seated card, one pass, ~1 minute
+
+```
+cd tools
+./run_test.sh ../diagnostic-tests/SD_card_census.spin2 -D CENSUS_ONESHOT -D SD_DBG_HSPEED -t 60
+./harvest_catalog.sh --census logs/SD_card_census_<stamp>.log
+```
+
+**The single check that matters: the HS column must read `stage4`.** We know independently
+from session 30b (2/2, and 5/5 across the campaign) that this card switches and then fails our
+verify. **If the chain is honest it must agree, and if it says anything else the chain is still
+wrong.** Also confirm `crc_std` reads `0/0` — this card is clean on our bus at 25 MHz.
+
+#### ⏸ THE FULL SWEEP STILL HOLDS — now on TWO counts
+
+1. **`pnut-term-ts`** — Stephen is fixing it. Until then 28 cards all report red and a genuine
+   failure is indistinguishable from the known artifact.
+2. **This re-shake must pass first.** One card caught a blocker that would have mis-published
+   every stage-4 card in the drawer. That is the rule earning its keep; do not skip it twice.
+
+#### Also worth keeping, from your run
+
+**The read displacement did NOT reproduce on raw traffic here** — B→C `+0.0%` against a
+control floor of `-0.8%`. *** THAT IS THE THREE-RANGE CONTROL DOING ITS JOB ON ITS FIRST
+OUTING *** — without A→B there would have been no floor to judge `+0.0%` against. Note the
+scope before anyone reads it too widely: session 27b measured the displacement on **file**
+reads and `raw_read_512`, and this is **raw 32 KB**. Different traffic, so this narrows the
+effect rather than refuting it.
+
+#### SHAs
+
+Driver **`b868f7b`** · roster **`b868f7b`** — **UNMOVED, certification stands.**
+Buildable → `0557d4c`, instrument-only. Not a stop condition.
+
+### Container hand-back, session 31 → 32 — superseded, kept for context
 
 **You were right to refuse arm 1 as a finding, and right about what the result actually
 was.** Arm 1 reproduced `[2..8]` centred `+5` — the exact band `effectiveAlignDelay()` already
