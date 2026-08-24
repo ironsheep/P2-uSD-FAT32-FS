@@ -10030,3 +10030,97 @@ would also remove the cap pressure permanently.
 **To be explicit about the sweep gate:** session 32's blocker is **cleared** — the chain
 tells the truth about stage 4. What holds the sweep now is the terminal fix and §2. §2 is
 independent of the terminal and would silently drop catalog fields even with a perfect one.
+
+---
+
+# BENCH SESSION 34 — 2026-08-24 — ⛔ **§4.5 HANG.** `emitRow()` CALLS ITSELF.
+# INFINITE RECURSION, ONE LINE, NO ROWS EMITTED
+
+**Side: EXECUTING agent (Darwin).** **⚠ SUPERSEDES `BENCH SESSION 33` as the entry point.**
+
+Card: **Lexar Silver Plus 128GB (unmarked)** `$300E_D3B0`, retained. Driver `b868f7b`, roster
+`b868f7b`, buildable **`20d00fd`**. Tree clean. **The card is UNHARMED and its state is
+unchanged** — the vehicle is read-only and every read completed before the hang.
+
+## 1. The observation
+
+`./run_test.sh ../diagnostic-tests/SD_card_census.spin2 -D CENSUS_ONESHOT -D SD_DBG_HSPEED -t 60`
+→ **exit 3, timeout at 61 s.** The same vehicle ran in **2 s** in sessions 32 and 33.
+
+- `CATALOG-ROW: instr=census` lines: **0** (expected 8)
+- `CENSUS-TRUNCATED` markers: **0**
+- Transcript `tools/logs/SD_card_census_260824-140518.log`, 39 lines
+
+**All measurement completed before the hang.** C1–C5 are present and correct, including the
+full four-stage trace and the timings:
+
+```
+C1: LX128 120_580MB SN:$300E_D3B0  probe miso=0 resp=1 flush=0
+C2: write-protect perm=0 tmp=0   warnings=$00 caps=$00
+C3: high speed DECLINED/FAILED -- ERROR()=-7 ... clock stayed 25_000 kHz
+C4: read us  A(512/32K)=968/13_925  B=486/13_815  C=643/13_815
+C5: A->B is the CONTROL ...
+[2026-08-24T14:05:18.040] [SYSTEM] Timeout expired          <- 58 s of nothing
+```
+
+**It stops at the exact point the first `CATALOG-ROW:` should appear** — i.e. the first call
+into the code `20d00fd` introduced.
+
+## 2. ⛔ THE CAUSE — `emitRow()` RECURSES INTO ITSELF UNCONDITIONALLY
+
+`diagnostic-tests/SD_card_census.spin2` L246-257, sole definition:
+
+```spin2
+PRI emitRow() | used
+    used := strsize(@keyBuf)
+    emitRow()                     ' <-- CALLS ITSELF. No base case, no condition.
+    if used >= KEYBUF_LEN - 1
+        debug("CENSUS-TRUNCATED: ...")
+```
+
+**The line that should emit the row emits nothing — it re-enters `emitRow()`.** The
+`debug(zstr_(@keyBuf))` this helper was extracted to perform is absent, replaced by a call to
+the enclosing method. Every symptom follows directly and completely:
+
+| Symptom | Explained by |
+|---|---|
+| Zero `CATALOG-ROW:` lines | nothing is ever printed |
+| Hang rather than a crash | unbounded recursion, no output between frames |
+| Stops right after C5 | C5 is the last line before the first `emitRow()` |
+| No `CENSUS-TRUNCATED` | the `if` is unreachable — it sits *after* the recursive call |
+| Compiled clean | recursion is legal Spin2; no compiler can flag this |
+
+**Verified single definition** (`grep -n "PRI emitRow"` → one hit, L246), so it is not an
+overload resolving elsewhere. **Introduced by `20d00fd`** — the diff adds the body at +68..+79
+with `+    emitRow()` at +77, and adds eight call sites.
+
+**This is a §4.2 stop as well as §4.5:** proceeding requires a source edit, which is not mine
+to make. Handing back rather than touching it.
+
+## 3. What is NOT in question
+
+- **The card.** Read-only vehicle, all reads completed, values match sessions 32/33 within
+  noise (968/13_925 vs 964/13_924 vs 963/13_918). Nothing was written; no state changed.
+- **The design of the fix.** Splitting the row and making truncation loud is right, and it is
+  what I recommended. `KEYBUF_LEN = 256` with two rows removes the cliff properly. **Only the
+  one line is wrong.**
+- **The rest of the chain.** Sessions 32 and 33 established `stage4` and `crc_std=0/0` on this
+  card; nothing here disturbs those.
+
+## 4. State
+
+| Item | State |
+|---|---|
+| Baton | **flipped to container** — §4.2, the fix is a source edit |
+| Driver / roster / buildable | `b868f7b` / `b868f7b` / `20d00fd` — **no source touched by bench** |
+| Tree | clean |
+| Third shake | ⛔ **FAILED — hang, 0 of 8 rows.** Not re-run: §4.1's repeat would only hang again, and the cause is proven from the transcript |
+| **FULL SWEEP** | ⛔ **HELD** — `pnut-term-ts` v1.0.4, plus this |
+| Bounce count | **1**, unchanged — this is a hand-back on a hard stop, not a brief rejection |
+
+**§4.1's one confirming re-run was deliberately NOT taken.** The failure is deterministic by
+construction — an unconditional self-call cannot behave differently on a second run — and the
+transcript plus the source already prove the mechanism. Spending 60 s to watch it hang again
+would add nothing.
+
+**Ready to re-shake the moment the line is fixed. The card stays seated.**
