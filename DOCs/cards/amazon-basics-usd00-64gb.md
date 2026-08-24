@@ -142,7 +142,27 @@ Class 10, U3, A2, V30, SPI 25 MHz
 | 25 MHz | 25.0 MHz | 0 CRC err | 0 CRC err | 0 CRC err | PASS |
 | 27 MHz | 25.0 MHz | CMD6 FAIL, timeout | -- | -- | FAIL |
 
-**Recommended Max: 25 MHz** (CMD6 High Speed switch fails at 27 MHz)
+**Recommended Max: 25 MHz** — *on the driver of the day.* The parenthetical that used to read "CMD6 High Speed switch fails at 27 MHz" attributed this to the card and has been withdrawn; see below.
+
+> ⚠ **THE `CMD6 FAIL` ROW ABOVE IS NOT A CARD PROPERTY, AND THIS RECORD NO LONGER CLAIMS IT
+> IS.** Corrected 2026-08-24.
+>
+> That row was measured **at 27 MHz, at `SYSCLK = 200 MHz`, on a driver that no longer
+> exists** — it predates the high-speed verify rework, the `clampUserSpeed()` production
+> bound, and `align_delay_offset` defaulting to `+5`. The general form of the claim it
+> supported (`SD-CARD-PERFORMANCE` §7, *"CMD6 fails on all cards"*) is **falsified**: the
+> Gigastone/Transcend `$0000_01C7` negotiates high speed to 43.75 MHz, and the Lexar Red
+> `$3354_9024` negotiates **43_750 kHz on the current driver `b868f7b`**, with all four
+> `E_IO_ERROR` exits traced and passing.
+>
+> **What is actually known about THIS card today: nothing about its high-speed capability.**
+> It has never been asked by a driver we still ship. The capability census
+> (`diagnostic-tests/SD_card_census.spin2`) measures the negotiation rather than reading a
+> CSD claim, and this record gets a real answer when the census sweep reaches it.
+>
+> Note also that `TRAN_SPEED` in the CSD does not predict the answer: every Lexar in this
+> drawer declares 25 MHz and one of them negotiates 43_750 kHz anyway.
+
 
 ### Test Results
 

@@ -380,7 +380,25 @@ Multi-sector operations carry 40% combined weight to reflect real embedded workl
   | Clock reached | **43.75 MHz** at 350 MHz sysclk — not 50 MHz. The SPI clock is `sysclk / (2 x hp)`, and no integer divisor lands on 50 |
   | Sequential reads | **Up to +47%** — measured on multi-block reads across three cards |
   | Single-sector reads | Little or no gain. Card seek latency dominates, and the bus was never the limit |
-  | Writes | **Correct, but not faster.** Every write verified byte-for-byte at high speed across three cards. One card of three is reproducibly slower (−52% on single-sector); one is faster; one showed a large apparent regression that did not reproduce. Do not assume writes benefit |
+  | Writes | **Correct, and no confirmed loss.** Every write verified byte-for-byte at high speed across three cards. **All three measured write regressions have since been withdrawn** — see the correction below. Gains vary by card; do not assume writes benefit, but do not expect a penalty either |
+
+  **Correction (2026-08-24): the −52% write regression published here was
+  withdrawn on 2026-08-22 and should not have survived in this table.** It
+  compared a **rested** card on the standard arm against a **worked** card on the
+  high-speed arm — two variables moved, and the one that moved most was never
+  named. Re-measured with arm order deliberately reversed on a second unit, the
+  decay runs **monotonically straight through the arm switch with no step at the
+  boundary**, and **high-speed-on-rested is the fastest of the four cells**. The
+  effect is cumulative write volume, not the clock, and it is card-side and
+  specific to that family: every repeat-run log on disk was rescanned, and Lexar
+  and SanDisk are flat to ±3%.
+
+  The other two regressions are also gone — the PNY figure was withdrawn as card
+  noise, and the third was never confirmed. *** SO THERE IS CURRENTLY NO
+  CONFIRMED HIGH-SPEED WRITE LOSS ANYWHERE IN THE TESTED FLEET. *** The method
+  rule that came out of it: never compare two arms without stating the card's
+  write history, and never leave arm order uncounterbalanced — a rested card's
+  first arm is a one-shot.
 
   **It is opt-in.** `attemptHighSpeed()` is gated behind `SD_INCLUDE_SPEED` and
   the driver does not negotiate high speed on its own; the production speed bound
