@@ -111,6 +111,10 @@ CON
     '   PERM_WRITE_PROTECT = CSD[13:13]      TMP_WRITE_PROTECT = CSD[12:12]
     ' readCSDRaw() returns 16 bytes MSB-first, so CSD bit n lives in byte (15 - n>>3), bit n&7.
     ' Both therefore land in byte 14: bit 5 and bit 4.
+    ' Swap-loop poll interval. An init against an EMPTY socket takes ~6 s to fail
+    ' (measured, session 30), so the poll cost is dominated by that timeout, not by this.
+    POLL_MS         = 500
+
     CSD_WP_BYTE     = 14
     CSD_PERM_WP_BIT = $20
     CSD_TMP_WP_BIT  = $10
@@ -145,17 +149,83 @@ DAT
     largeOk       LONG    0[3]
 
 
-PUB go() | status
+PUB go() | status, nCards
 
+'' ONE FLASH, MANY CARDS -- and this is where the sweep time actually goes.
+''
+'' The measurement itself is under five seconds a card. Everything else is flashing the
+'' P2 and handling the card. Flashing once and looping over swaps is the difference
+'' between a multi-hour parade and about forty minutes, and the whole roster is roughly
+'' 28 units.
+''
+'' *** REMOVAL is the transition, NOT a change of PSN. *** Keying on "wait for a different
+'' serial" looks simpler and has a trap in it: several units in this drawer carry low
+'' sequential serials ($0000_01C7, $01C9, $01F4, $03FB -- naive-counter shaped) and a
+'' DUPLICATE PSN is a thing this project has been explicitly watching for. If two cards
+'' ever shared one, a PSN-keyed loop would sit forever refusing to admit the second card
+'' had been inserted. Waiting for the card to LEAVE cannot be fooled that way.
+''
+'' Build -D CENSUS_ONESHOT for a single pass -- that is the shake-out form, and the form
+'' to use for a one-shot or departing card where nobody should be waiting on a prompt.
+
+#ifdef CENSUS_ONESHOT
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     if status < 0
         debug("CENSUS: initCardOnly() failed: ", sdec_(status), " -- card not readable")
         emitProbeOnly(status)
     else
         runCensus()
-        sd.stop()
+    sd.stop()
     waitms(300)
     debug("END_SESSION")
+    return
+#endif
+
+    debug(" ")
+    debug("=== CAPABILITY CENSUS -- continuous. Seat a card to begin. ===")
+    debug("    Read-only: initCardOnly() only. No mount, no write, no format.")
+    debug("    Reset the P2 when the last card is done.")
+    debug(" ")
+
+    nCards := 0
+    repeat
+        ' ---- wait for a card ------------------------------------------------------------
+        repeat until cardPresent()
+            waitms(POLL_MS)
+
+        nCards++
+        debug(" ")
+        debug("---- card ", udec_(nCards), " ----")
+        runCensus()
+
+        ' ---- release the bus BEFORE inviting a swap -------------------------------------
+        ' stop() first so the worker cog is not driving CS/SCK/MOSI while the card is
+        ' pulled. The card is read-only throughout, so nothing is mid-write, but a bus
+        ' left driven during a swap is a needless risk on a socket we cannot probe.
+        sd.stop()
+        debug(" ")
+        debug(">>> SAFE TO SWAP. Remove this card and insert the next. <<<")
+
+        ' ---- wait for it to LEAVE, then loop round --------------------------------------
+        repeat while cardPresent()
+            waitms(POLL_MS)
+        debug("    card removed.")
+
+
+PRI cardPresent() : yes | status
+' Ask the DRIVER, never the pins.
+'
+' *** A BUS READING TAKEN OUTSIDE THE DRIVER MEASURES THE BOARD. *** The retired
+' SD_miso_presence_probe read CS/MISO from its own cog with no OBJ block at all, so the
+' driver never ran, no SPI power-up happened, and an unaddressed card drove nothing --
+' every reading described the Edge module. That cost three sessions. initCardOnly() is
+' the only honest presence question we have, and session 30 measured its cmd0_response
+' separating a seated card from an empty socket 5/5 against 0/10.
+
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    yes := (status == 0)
+    if not yes
+        sd.stop()
 
 
 PRI emitProbeOnly(status) | probe, nLen
