@@ -7936,3 +7936,87 @@ a transcript nobody can sign.
 | Card | Amazon Basics `$3584_1E2E`, seated, operational |
 | Bounce count | **1**, unchanged — this crossing carried a verified fix and a root cause, not a broken brief |
 
+
+---
+
+# BENCH SESSION 22d — 2026-08-24 — ✅ P3.2 ARM 1 GREEN AND SIGNABLE: 552 / 0, EXIT 0
+
+**Side: EXECUTING agent (Darwin).** **⚠ SUPERSEDES `BENCH SESSION 22c` as the entry point.**
+
+## 1. ✅ ARM 1 — Amazon Basics 64GB, 64 sectors/cluster — CLEAN
+
+| | |
+|---|---|
+| **Result** | *** **TOTAL 552 / 0 — ALL 28 SUITES PASSED — SWEEP EXIT 0** *** |
+| Closing audit | **clean** |
+| Card | Amazon Basics microSD XC I (10) U3 A2 V30 64GB, `SN:$3584_1E2E` — identity re-read before the run; left operational |
+| Geometry | **64 sectors/cluster** |
+| Driver | `b868f7b` · roster `b868f7b` · buildable `b868f7b` |
+| Provenance | `Source: b868f7b`, dirty stamp **DOCUMENTATION ONLY** |
+| **Invocation** | **`./run_regression.sh`** — *stamped in the transcript for the first time*; bare form, so directly comparable to the 535 baseline |
+| Wall clock | 369 s + 22 s reformats |
+| Transcript | `tools/logs/sweep_260823-193446.txt` |
+
+**Verified independently, not relayed (§5a).** Re-summed the pass column out of the
+transcript: **28 suites counted, PASS 552, FAIL 0** — matches the TOTAL line exactly.
+The arithmetic that exposed the false-green two runs ago now reconciles.
+
+## 2. ✅ The containment was EXERCISED, not merely present — 5 anomalies, all handled
+
+```
+TERMINAL EXIT ANOMALIES (5) — these suites RAN and their
+results ARE counted; pnut-term-ts exited non-zero on a completed run.
+  - SD_RT_raw_sector_tests   - SD_RT_error_handling_tests   - SD_RT_fifo_tests
+  - SD_RT_multicog_tests     - SD_RT_async_tests
+```
+
+**All five carry real counts in the table** (`error_handling 19`, `multicog 15`,
+`async 13`, …) instead of `- -`. **This is the important part: the defect fired five
+times and cost nothing.** Had it gone untested we would be trusting a containment on
+inspection alone; instead it was hit on 5 of 28 suites (18 %) and produced a complete,
+signable transcript with the anomaly named on its face.
+
+**The underlying `pnut-term-ts` v1.0.3 defect is unchanged and still Stephen's call.**
+Rate across three sweeps: 1 → 4 → 5 affected suites. It is contained, not fixed, and the
+containment is doing real work every run.
+
+## 3. Verification of the containment before it was trusted
+
+Checked rather than accepted, because an exit code that means "ran fine anyway" is exactly
+the shape a false-green takes:
+
+- `run_test.sh` exit 4 is gated on **evidence from this run's log** — `END_SESSION` *and*
+  a totals line — not on the exit status alone.
+- `run_regression.sh` excludes 4 from the blanket non-zero fail via
+  `( RUN_EXIT -ne 0 && RUN_EXIT -ne 4 ) || SUITE_FAIL -gt 0`, **so a suite that genuinely
+  fails still scores `fail`.** No laundering path.
+- Exit 2 *with* a totals line is now printed as `CONTRADICTION: …` with counts still
+  withheld, so the TOTAL goes visibly SHORT rather than quietly full. Neither side of the
+  contradiction is silently believed.
+- Both scripts parse on `/bin/bash` 3.2.57.
+
+## 4. ▶ ARM 2 IS THE ONLY THING LEFT IN P3.2 — and it needs a card
+
+**Requesting: "Gigastone 10x High Endurance 8GB MLC microSD HC I U1"** — PSN `$0001_B9D5`,
+on the FORMATTABLE roster, the **8 sectors/cluster** arm. ~10 minutes; last measured 594 s
+including reformats, so it runs backgrounded per the ceiling rule.
+
+The Amazon Basics can come out; it is complete and operational. **`$0000_0E2F` stays out
+of the rig.**
+
+Also still open on this arm's evidence: the fsck pass-4 verification (`0e6dbb6`), which
+needs `setTestFailSector()` armed against a FAT sector read on an ordinary roster card —
+either parade card serves.
+
+## 5. State
+
+| Item | State |
+|---|---|
+| Baton | `holder: bench` — **held**; arm 2 is mine to run the moment a card is seated |
+| **Arm 1 (64 sec/clus)** | ✅ **552 / 0, exit 0, audit clean, signable** |
+| Arm 2 (8 sec/clus) | ⏸ **awaiting the Gigastone High Endurance 8GB** — Stephen's act |
+| fsck pass-4 verification | ⏸ not yet run; scheduled, needs either parade card |
+| Driver | `b868f7b`, untouched all session |
+| `pnut-term-ts` v1.0.3 | contained, **not fixed** — punch-listed, Stephen's tool |
+| Bounce count | **1**, unchanged |
+
