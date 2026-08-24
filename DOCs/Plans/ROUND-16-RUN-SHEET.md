@@ -159,7 +159,102 @@ with `BATON_FILE`/`BATON_HOLDER` exported — and it needs a stated reason, beca
 existing transcripts are signable.**
 
 
-### Container hand-back, session 29 → 30 — ⭐ LIVE. SHAPE-DETERMINING WORK FIRST.
+### Container hand-back, session 30b → 31 — ⭐ LIVE. THE STAGE-4 SCREEN, ON THE SEATED CARD.
+
+**Stage 4 was the answer we most wanted and least expected, and holding 2b was right.** You
+held it because stage 4 *"changes what the driver change contains"* and a 20-minute map
+aimed at the wrong thing is wasted. It did re-point the map — **twice**, as it turns out.
+
+#### 🔴 WHAT STAGE 4 MEANS, AND WHERE IT POINTS
+
+`applySPISpeed(50_000_000)` **resolves to hp=4 / 43_750_000 Hz** (driver L756). And hp=4 is
+the one cell where the driver **deliberately withholds positive align offsets** — the
+floor-cell rule in `effectiveAlignDelay()`, added because the band was uncharted there and
+`+5` exceeded the whole bit period (`2*hp` = 8 sysclks) and broke HS verify in the first 8a
+run. So **the verify read that fails on this card runs at a different align delay from every
+other read the driver takes**, in a cell we chose not to characterize.
+
+That is a driver-shape lead, not a card verdict.
+
+#### ⛔ AND THE OBVIOUS INSTRUMENT ARM CANNOT RUN ON THIS CARD — BY CONSTRUCTION
+
+`SD_phase_sweep_test -D SPI_43M_HS` is the arm that sweeps the band *inside verified high
+speed*. **It calls `attemptHighSpeed()` and returns early if it fails** — printing *"use a
+card that negotiates."* **Stage 4 IS a failed negotiation.** So the in-HS band cannot be
+measured on a stage-4 card at all: the verify read is the very thing failing, so we cannot
+get inside HS to sweep it. Chicken and egg, and worth stating plainly before anyone burns a
+session on it.
+
+#### ▶ THE RUN — three arms, one seated card, all READ-ONLY, ~30 min total
+
+`SD_phase_sweep_test`, built `-D SYSCLK_350`, on **`$300E_D3B0`, already seated**:
+
+| # | Build | What it answers |
+|---|---|---|
+| 1 | `-D SYSCLK_350 -D SPI_43M` | **Is there ANY passing read band at hp=4 on this card?** The arm reaches 43.75 MHz by *setting* the clock, so it needs no negotiation and works on a stage-4 card. It lifts the floor rule itself, so positive offsets actually take effect |
+| 2 | `-D SYSCLK_350 -D SPI_35M` | hp=5. **Where does this card stop working on our bus?** |
+| 3 | `-D SYSCLK_350 -D SPI_29M` | hp=6. Same question, one rung lower |
+
+**Reading arm 1:**
+- **A band exists, and the floor value sits OUTSIDE it** → the floor-cell rule is plausibly
+  what fails this card, and `-7` on it is **ours**. Driver shape.
+- **A band exists and the floor value is INSIDE it** → phase is not the story; look elsewhere.
+- **No band at any offset** → this card cannot do hp=4 on our bus regardless of phase, and
+  its `-7` is honest. That is a real answer too, and it retires the tooth hypothesis here.
+
+**Arms 2 and 3 matter independently of arm 1.** `plan_research_heads` already names hp=5 and
+hp=6 as rungs that *"may buy the read gain without the write loss."* If this card is clean at
+35 MHz but not 43.75, then the Silver Plus is not stuck at 25 MHz — it is stuck at *our
+choice of rung*, and an intermediate rung is a driver feature we do not currently offer.
+
+#### ⚠ THE LIMIT, STATED BEFORE THE RUN — DO NOT LET THIS BECOME 9c AGAIN
+
+*** THE `SPI_43M` BAND IS NOT THE PRODUCTION BAND. *** That arm drives the card at 43.75 MHz
+in **default speed mode**; hp=4 occurs in production only **inside high-speed mode**, where
+the card's own output timing differs by definition. The instrument's own header says so, and
+records that **round 9c measured this band and it was mistakenly read as deciding the
+production exemption — it does not.**
+
+So arm 1 is a **SCREEN, not a decision**: it can rule the phase hypothesis OUT for this card,
+or motivate a driver change that would let us measure the real cell. It cannot on its own
+justify touching the floor rule. Write the result as a screen.
+
+#### What I am NOT asking for
+
+- **No driver change**, still. All three arms use knobs that already ship.
+- **No writes.** All three arms are read-only, so the rested cell stays banked and no format
+  permission is in play.
+- **No tooth/write map today.** Stage 4 is a *read* failure; a write-margin map is aimed at
+  the wrong path.
+
+#### Answering your hand-back
+
+- **Step 2 / D1 — I accept your reading and I think Edge alone is sufficient.** A driver
+  **cannot know which socket it is on**, so a presence detector that fails on the Edge slot is
+  not shippable *whatever the adapter does*. The external column is therefore **confirmatory,
+  not decisive** — worth capturing when the adapter is attached anyway, but it cannot rescue
+  the discriminator. **Disposition is Stephen's; it is with him now.**
+- **The power-on transient (n=1)** — noted, not chased. It is explained well enough by your
+  code reading, and it is not on the path to any shipping decision.
+- **The external column** — not asked for today; it needs a physical act and cannot change the
+  disposition.
+- **`arm=hs_failed` at `spi_hz=25000000` on all 15 rows, `crc_retries=0`** — exactly what the
+  three-branch repair was for. **And it is a real finding in its own right: this card is
+  clean on our bus at 25 MHz and fails only at the negotiated rung.**
+
+#### SHAs and what moved
+
+`git log -1 --format=%h -- src/micro_sd_fat32_fs.spin2` → **`b868f7b`** ·
+`... -- src/regression-tests/` → **`b868f7b`** · `... -- src/ diagnostic-tests/ tools/` →
+**moves this session**, see below.
+
+**Driver and roster are UNMOVED.** The buildable SHA moves because I added
+`diagnostic-tests/SD_card_census.spin2` (compiles clean, 77_407 bytes; never run). **That is
+expected and is NOT a stop condition** — the stop condition is the driver or the roster
+moving. An earlier version of the "Before you start" block said all three must be static;
+that rule belonged to the parade, which is complete, and it is corrected below.
+
+### Container hand-back, session 29 → 30 — superseded, kept for context
 
 **Your confound was the finding of the campaign, and refuting it was the right outcome.**
 That is the second session running in which you withdrew your own inference on measurement.
@@ -1140,10 +1235,14 @@ been edited since. They are **out** of the state the fourth hard stop names, and
 **not used by Phase 3** — they are Phase 4 vehicles. `SD_card_identify` is verified end to
 end, emitter through harvester.
 
-> ✅ **All three SHAs — driver, roster, buildable — are static.** If any of them moves
-> mid-run, stop. **Updated 2026-08-24:** the harvester's **card-name column is now BUILT**
-> (with a duplicate-PSN check); `-D REPEAT_10` remains unbuilt and is not needed by the
-> session-30 queue.
+> ⚠ **THE STOP CONDITION IS THE DRIVER OR THE ROSTER MOVING — NOT THE BUILDABLE SHA.**
+> **Corrected 2026-08-24 (session 30b → 31); I wrote the stricter form earlier that day and
+> it contradicted the SESSION STATE table two screens up.** "All three static" was the
+> **parade's** rule, and the parade is COMPLETE. Instruments are authored container-side
+> between runs, so **buildable moving is expected and normal**; driver or roster moving
+> during a run still means **stop**.
+> The harvester's **card-name column is BUILT** (with a duplicate-PSN check); `-D REPEAT_10`
+> remains unbuilt and is not needed.
 
 **Two instruments carry repairs that have never run on hardware:**
 

@@ -1,0 +1,330 @@
+'' =================================================================================================
+''
+''   File....... SD_card_census.spin2
+''   Purpose.... Capability census -- what a card CAN do, measured read-only, in one seating.
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... AUG 2026
+''   Updated.... 24 AUG 2026
+''
+'' =================================================================================================
+''
+'' WHY THIS EXISTS -- the sweep is split by what it COSTS
+''
+'' The catalog sweep was one thing and is now two, because two different measurements were
+'' travelling under one word:
+''
+''   CAPABILITY (this tool)  read-only, spends NO rested write state, informs DRIVER SHAPE.
+''                           Runs BEFORE the driver change.
+''   THROUGHPUT              expensive, perishable, gate-bearing. Runs ONCE afterwards, on
+''                           the driver that ships.
+''
+'' Stephen, 2026-08-24: "if we can't tell from that first phase if the card will negotiate
+'' high speed, we're missing something we need from that first phase."
+''
+'' *** THAT RULES OUT A REGISTER-ONLY CENSUS. *** All three Lexars declare TRAN_SPEED = 25 MHz
+'' in their CSD and the Red negotiates 43_750 anyway. A register-derived prediction is a guess
+'' at exactly the value we care about, so this tool MEASURES the negotiation.
+''
+'' It can afford to. attemptHighSpeed() is a capability probe, a baseline read, the CMD6
+'' switch and a 50 MHz verify read -- ALL READS. No writes, so no card's rested one-shot is
+'' spent and every write cell survives for the throughput sweep.
+''
+'' AND IT IS URGENT. Not one of the 28 card records documents a confirmed high-speed
+'' negotiation, while FOUR assert CMD6 FAIL -- two of them concluding "Recommended Max:
+'' 25 MHz". Every one was measured at 27 MHz, at SYSCLK 200 MHz, on a driver that no longer
+'' exists. The catalog currently publishes the wrong answer.
+''
+'' ARRIVAL PROTOCOL -- initCardOnly(), NEVER mount()
+''
+'' Nothing here needs a filesystem. Gating identity on mount() makes a card with an absent,
+'' damaged or non-FAT32 volume indistinguishable from a dead card, which is backwards:
+'' identity is how an unknown card becomes known. See DOCs/cards/CATALOG-PROCEDURE.md.
+''
+'' *** AND unmount() WRITES FSInfo. *** A census that mounts is NOT read-only. Staying in raw
+'' mode is what makes the read-only claim true -- and it is also why this tool works on
+'' volume-less cards and on the counterfeits.
+''
+'' THE READ TIMING, AND THE CONTROL THAT MAKES IT MEAN SOMETHING
+''
+'' Three COLD, NON-OVERLAPPING ranges are read, not two:
+''
+''   A -> B   with NOTHING in between        = the no-intervention delta (THE CONTROL)
+''   B -> C   with the HS attempt in between = the with-intervention delta
+''
+'' *** THE CONTROL IS THE WHOLE POINT. *** Reading one range twice would let the card's own
+'' cache serve the second read and report a speed-up that is pure aliasing -- the round-6
+'' reference-content error, already paid for once. Three cold ranges make the A->B pair an
+'' honest floor for run-to-run variation, so a B->C shift is only interesting if it exceeds
+'' it. Without A->B this tool would manufacture the very displacement it is measuring.
+''
+'' Two SIZES (512 B and 32 KB) at each range, because that is what makes the residual model
+'' computable per card:  total = payload + residual,  payload_us = bytes * 8 / spi_hz * 1e6.
+'' On a card that negotiates we get residual at TWO clocks, and that is the discriminator:
+'' clock-INVARIANT residual is normal and the gain is payload shrinking; residual that GROWS
+'' with the clock means running faster is COSTING the card -- poll pressure, OURS and fixable.
+'' Scope it to raw traffic; the model misses by up to 13.6 % on file traffic.
+''
+'' MACHINE LINES ARE BUILT WITH sFormatStr, NOT debug() FORMATTERS
+''
+'' debug() formats for a human: it digit-groups numbers. harvest_catalog.sh reads numeric
+'' fields with awk's "+0", and awk parses "2_500" as 2 -- so every rate and clock in a
+'' harvested table would be silently truncated to its leading digits. See
+'' SD_card_identify.emitCatalogKeys for the full account.
+''
+'' =================================================================================================
+
+CON
+
+    _CLKFREQ        = 350_000_000
+
+    ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL for the
+    ' external SD header (base pin 16).
+#ifdef SD_PINS_EXTERNAL
+    SD_CS   = 20
+    SD_MOSI = 19
+    SD_MISO = 18
+    SD_SCK  = 21
+#else
+    SD_CS   = 60
+    SD_MOSI = 59
+    SD_MISO = 58
+    SD_SCK  = 61
+#endif
+
+    DEBUG_MASK      = 0
+    DEBUG_BAUD      = 2_000_000
+
+    ' ---- read-timing geometry -------------------------------------------------------------
+    ' Three COLD ranges, chosen far apart so no card's read-ahead spans two of them, and all
+    ' low enough to exist on the smallest card in the drawer (1 GB = 1_953_125 sectors).
+    LBA_A           = 4_096                                     ' 2 MB in
+    LBA_B           = 262_144                                   ' 128 MB in
+    LBA_C           = 524_288                                   ' 256 MB in
+
+    SMALL_SECTORS   = 1                                         ' 512 B
+    LARGE_SECTORS   = 64                                        ' 32 KB
+    LARGE_BYTES     = LARGE_SECTORS * 512
+
+    ' CSD write-protect bits. Confirmed against DOCs/Specs/Part1PhysicalLayer.txt, NOT recall:
+    '   PERM_WRITE_PROTECT = CSD[13:13]      TMP_WRITE_PROTECT = CSD[12:12]
+    ' readCSDRaw() returns 16 bytes MSB-first, so CSD bit n lives in byte (15 - n>>3), bit n&7.
+    ' Both therefore land in byte 14: bit 5 and bit 4.
+    CSD_WP_BYTE     = 14
+    CSD_PERM_WP_BIT = $20
+    CSD_TMP_WP_BIT  = $10
+
+' Census needs registers (CID/CSD/SCR/SD Status), raw sectors, CMD6 high speed,
+' and the debug getters (getLastInitProbe, CRC counters).
+#ifdef __SPINTOOLS__
+#define SD_INCLUDE_ALL
+#elseifdef __FLEXSPIN__
+#define SD_INCLUDE_ALL
+#pragma exportdef SD_INCLUDE_ALL
+#else
+#pragma exportdef SD_INCLUDE_ALL
+#endif
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    fmt   : "isp_mem_strings"
+
+DAT
+
+    keyBuf        BYTE    0[200]
+    pnmKey        BYTE    0[8]
+    sdst_buf      BYTE    0[64]
+    csd_buf       BYTE    0[16]
+    read_buf      BYTE    0[LARGE_BYTES]
+
+    ' Per-range timings, us. Index 0 = A, 1 = B, 2 = C.
+    smallUs       LONG    0[3]
+    largeUs       LONG    0[3]
+    smallOk       LONG    0[3]
+    largeOk       LONG    0[3]
+
+
+PUB go() | status
+
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if status < 0
+        debug("CENSUS: initCardOnly() failed: ", sdec_(status), " -- card not readable")
+        emitProbeOnly(status)
+    else
+        runCensus()
+        sd.stop()
+    waitms(300)
+    debug("END_SESSION")
+
+
+PRI emitProbeOnly(status) | probe, nLen
+' A card that will not initialize still produces ONE useful row: what initCard() observed.
+' Emitting it is the difference between "we asked and it said nothing" and "we never asked".
+
+    probe := sd.getLastInitProbe()
+    nLen := fmt.sFormatStr4(@keyBuf, 200, @"CENSUS-NOINIT: status=%d miso_held=%d cmd0_resp=%d flush_extra=%d", ...
+        status, probe & 1, (probe >> 1) & 1, probe >> 8)
+    debug(zstr_(@keyBuf))
+
+
+PRI runCensus() | sd.cid_t cid, sd.scr_t scr, probe, ocr, sizeMB, psn, mdtYear, mdtMonth, ...
+                  pnm[2], sdstOk, csdOk, permWP, tmpWP, hsOk, hsErr, hsActive, ...
+                  spiStd, spiHs, crcR0, crcM0, crcR1, crcM1
+
+    ' ---- 1. what initCard() observed, on EVERY card ------------------------------------------
+    ' D1 needs flush_extra confirmed across several HEALTHY cards, not just the wedged
+    ' specimen -- a presence detector must work for every card. The census seats them all
+    ' anyway, so this is a column rather than an errand.
+    probe := sd.getLastInitProbe()
+
+    ' ---- 2. registers -------------------------------------------------------------------------
+    sd.readCIDRaw(@cid)
+    sd.readSCRRaw(@scr)
+    csdOk  := sd.readCSDRaw(@csd_buf)
+    sdstOk := sd.readSDStatusRaw(@sdst_buf)
+    ocr    := sd.getOCR()
+    sizeMB := sd.cardSizeSectors() / 2048
+    spiStd := sd.getSPIFrequency()
+
+    bytemove(@pnm, @cid.pnm, 5)
+    BYTE[@pnm + 5] := 0
+    psn := (cid.psn[0] << 24) | (cid.psn[1] << 16) | (cid.psn[2] << 8) | cid.psn[3]
+    mdtYear  := 2000 + ((cid.mdt[0] & $0F) << 4) + ((cid.mdt[1] >> 4) & $0F)
+    mdtMonth := cid.mdt[1] & $0F
+
+    ' ---- 3. write protect -- never checked on any card ---------------------------------------
+    ' A candidate ROOT CAUSE for $0000_0E2F, whose writes "cannot land anyway".
+    if csdOk == sd.SUCCESS
+        permWP := (csd_buf[CSD_WP_BYTE] & CSD_PERM_WP_BIT) <> 0 ? 1 : 0
+        tmpWP  := (csd_buf[CSD_WP_BYTE] & CSD_TMP_WP_BIT) <> 0 ? 1 : 0
+    else
+        permWP := -1
+        tmpWP  := -1
+
+    ' ---- 4. read pair A, then B -- the CONTROL, nothing in between ---------------------------
+    crcR0 := sd.getCRCRetryCount()
+    crcM0 := sd.getCRCMismatchCount()
+    timeRange(0, LBA_A)
+    timeRange(1, LBA_B)
+
+    ' ---- 5. MEASURE the negotiation. Do not read a claim about it. ---------------------------
+    hsOk     := sd.attemptHighSpeed()
+    hsErr    := sd.ERROR()
+    hsActive := sd.isHighSpeedActive() ? 1 : 0
+    spiHs    := sd.getSPIFrequency()
+
+    ' ---- 6. read pair C -- with the HS attempt in between ------------------------------------
+    timeRange(2, LBA_C)
+    crcR1 := sd.getCRCRetryCount()
+    crcM1 := sd.getCRCMismatchCount()
+
+    emitHuman(@pnm, sizeMB, psn, probe, permWP, tmpWP, hsOk, hsErr, hsActive, spiStd, spiHs)
+    emitCensusRows(cid.mid, cid.prv, psn, mdtYear, mdtMonth, @pnm, spiStd, spiHs, ...
+                   probe, permWP, tmpWP, hsOk, hsErr, hsActive, ...
+                   crcR1 - crcR0, crcM1 - crcM0, sdstOk)
+
+
+PRI timeRange(idx, lba) | t0, ticksPerUs, got
+' Time a 512 B and a 32 KB read at one COLD range. Never re-reads a range measured earlier.
+
+    ticksPerUs := clkfreq / 1_000_000
+
+    t0  := getct()
+    got := sd.readSectorsRaw(lba, SMALL_SECTORS, @read_buf)
+    smallUs[idx] := (getct() - t0) / ticksPerUs
+    smallOk[idx] := (got == SMALL_SECTORS) ? 1 : 0
+
+    t0  := getct()
+    got := sd.readSectorsRaw(lba + SMALL_SECTORS, LARGE_SECTORS, @read_buf)
+    largeUs[idx] := (getct() - t0) / ticksPerUs
+    largeOk[idx] := (got == LARGE_SECTORS) ? 1 : 0
+
+
+PRI emitHuman(p_pnm, sizeMB, psn, probe, permWP, tmpWP, hsOk, hsErr, hsActive, spiStd, spiHs)
+' Human lines keep debug()'s formatters -- digit grouping helps a reader here.
+
+    debug("C1: ", zstr_(p_pnm), " ", udec_(sizeMB), "MB SN:", uhex_long_(psn), "  probe miso=", udec_(probe & 1), " resp=", udec_((probe >> 1) & 1), " flush=", udec_(probe >> 8))
+    debug("C2: write-protect perm=", sdec_(permWP), " tmp=", sdec_(tmpWP), "   warnings=", uhex_byte_(sd.cardWarnings()), " caps=", uhex_byte_(sd.cardCapabilities()))
+    if hsOk
+        debug("C3: HIGH SPEED NEGOTIATED -- ", udec_(spiStd / 1_000), " kHz -> ", udec_(spiHs / 1_000), " kHz, active=", udec_(hsActive))
+    else
+        debug("C3: high speed DECLINED/FAILED -- ERROR()=", sdec_(hsErr), " (0 = clean decline), clock stayed ", udec_(spiHs / 1_000), " kHz")
+    debug("C4: read us  A(512/32K)=", udec_(smallUs[0]), "/", udec_(largeUs[0]), "  B=", udec_(smallUs[1]), "/", udec_(largeUs[1]), "  C=", udec_(smallUs[2]), "/", udec_(largeUs[2]))
+    debug("C5: A->B is the CONTROL (no intervention); B->C carries the high-speed attempt")
+
+
+PRI emitCensusRows(mid, prv, psn, mdtYear, mdtMonth, p_pnm, spiStd, spiHs, ...
+                   probe, permWP, tmpWP, hsOk, hsErr, hsActive, crcRetries, crcMismatch, sdstOk) | nLen, idx, p_range, hsFlag
+' CATALOG-CARD then one CATALOG-ROW per range, instr=census.
+'
+' instr= is what lets harvest_catalog.sh keep instruments apart -- the fix for the catalog's
+' existing defect, where a table titled "10,000 random single-sector reads" silently contained
+' raw-1x figures for five cards and its rows were not comparable to each other.
+
+    bytemove(@pnmKey, p_pnm, 5)
+    pnmKey[5] := 0
+    repeat while pnmKey[0] <> 0 and pnmKey[strsize(@pnmKey) - 1] == " "
+        pnmKey[strsize(@pnmKey) - 1] := 0
+
+    nLen := fmt.sFormatStr5(@keyBuf, 200, @"CATALOG-CARD: tool=card_census drv=%s mid=$%.2x pnm=%s prv=%d.%d", ...
+        sd.driverVersionString(), mid, @pnmKey, prv >> 4, prv & $0F)
+    fmt.sFormatStr5(@BYTE[@keyBuf][nLen], 200 - nLen, @" psn=$%.8x mdt=%d/%d sysclk=%d spi_hz=%d", ...
+        psn, mdtYear, mdtMonth, clkfreq, spiStd)
+    debug(zstr_(@keyBuf))
+
+    ' One capability row -- the card's answers, independent of any range.
+    ' Resolved into a local rather than written inline: a bare ternary in an argument
+    ' position is a precedence risk, and this line is the one the harvester keys on.
+    hsFlag := hsOk ? 1 : 0
+    nLen := fmt.sFormatStr3(@keyBuf, 200, @"CATALOG-ROW: instr=census op=capability hs_ok=%d hs_err=%d hs_active=%d", ...
+        hsFlag, hsErr, hsActive)
+    nLen += fmt.sFormatStr5(@BYTE[@keyBuf][nLen], 200 - nLen, @" hs_hz=%d perm_wp=%d tmp_wp=%d warnings=%d caps=%d", ...
+        spiHs, permWP, tmpWP, sd.cardWarnings(), sd.cardCapabilities())
+    fmt.sFormatStr5(@BYTE[@keyBuf][nLen], 200 - nLen, @" miso_held=%d cmd0_resp=%d flush_extra=%d crc_retries=%d crc_mismatch=%d", ...
+        probe & 1, (probe >> 1) & 1, probe >> 8, crcRetries, crcMismatch)
+    debug(zstr_(@keyBuf))
+
+    ' Three timing rows. range= is what makes A->B usable as the control.
+    repeat idx from 0 to 2
+        ' Nested ternaries were tried here and read badly; a plain branch is clearer and
+        ' cannot be mis-parenthesised.
+        if idx == 0
+            p_range := @"A"
+        elseif idx == 1
+            p_range := @"B"
+        else
+            p_range := @"C"
+
+        fmt.sFormatStr3(@keyBuf, 200, @"CATALOG-ROW: instr=census op=raw_read range=%s bytes=512 us=%d ok=%d", ...
+            p_range, smallUs[idx], smallOk[idx])
+        debug(zstr_(@keyBuf))
+        fmt.sFormatStr4(@keyBuf, 200, @"CATALOG-ROW: instr=census op=raw_read range=%s bytes=%d us=%d ok=%d", ...
+            p_range, LARGE_BYTES, largeUs[idx], largeOk[idx])
+        debug(zstr_(@keyBuf))
+
+
+CON { license }
+{{
+ -------------------------------------------------------------------------------------------------
+  MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify, merge,
+  publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons
+  to whom the Software is furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies or
+  substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+  PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
+  FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+  OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  DEALINGS IN THE SOFTWARE.
+ -------------------------------------------------------------------------------------------------
+}}
