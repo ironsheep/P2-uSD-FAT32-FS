@@ -8362,3 +8362,61 @@ or requested; identity is tier 1 and needs no filesystem.
 **If the external-socket offer in §4 is taken, the cheapest moment is now** — the Edge
 socket is already empty and any retained card would do.
 
+
+---
+
+# BENCH SESSION 25c — 2026-08-24 — STEP 5: LEXAR SILVER PLUS, **UNMARKED** UNIT — IDENTITY
+
+**Side: EXECUTING agent (Darwin).** Committed immediately and on its own, ahead of the
+violet unit, because **the mark→PSN binding is the one thing that cannot be recovered
+later** — once both cards have been handled, nothing in any transcript says which physical
+card produced which serial.
+
+## *** THE BINDING — UNMARKED unit ***
+
+| | |
+|---|---|
+| **Physical handle in the socket** | **UNMARKED** (no violet mark) |
+| **PSN** | *** **`$300E_D3B0`** *** |
+| **Full Unique ID** | **`$AD_LX128_2.2_300ED3B0_202602`** |
+| **Silicon key** | **`$AD_LX128_2.2`** |
+| Product string | `Longsys/Lexar LX128 SDXC 117GB` |
+| Filesystem | **exFAT** — as predicted; this driver is FAT32-only |
+| Spec / rev | SD 6.x rev 2.2 · Class 10, U3, V30 · SPI 25 MHz |
+| Manufactured | **2026/02** — the newest card in the drawer |
+| `cardWarnings()` | `$00` |
+| Transcript | `tools/logs/SD_card_identify_260823-233625.log` |
+| Seated at | 2026-08-23 23:36:25 local |
+
+**Read-only. No mount, no write, no format. Tier 1 needs no filesystem, and the exFAT
+volume was never touched.**
+
+## ⭐ THE SILICON-KEY QUESTION IS ANSWERED, AND THE ANSWER IS THE REASSURING ONE
+
+The sheet flagged: *"If Silver Plus also reads `MSSD0_6.1`, that is three retail tiers on
+one silicon identity, and the retail class stops predicting anything about what we get in
+SPI."*
+
+*** IT DOES NOT. Silver Plus reads `LX128_2.2`. *** Distinct PNM **and** distinct PRV from
+the Red 64GB and Blue 128GB, which share `MSSD0_6.1`.
+
+| Product | Silicon key | |
+|---|---|---|
+| Lexar Red 64GB | `$AD_MSSD0_6.1` | shared |
+| Lexar Blue 128GB | `…_MSSD0_6.1` | shared |
+| **Lexar Silver Plus 128GB** | **`$AD_LX128_2.2`** | **its own** |
+
+So the feared collapse does not happen here: **this retail tier is a genuinely different
+silicon identity**, and the Blue's `Unknown` MID is now more likely a decode gap than a
+different vendor, since Silver Plus decodes `$AD` cleanly on the same Longsys/Lexar line.
+*** Reported as measurement; the catalog consequence is the container's call. ***
+
+## Not done, deliberately
+
+**No performance measurement.** The rested state is a one-shot and spending it needs
+Stephen's decision on whether these join the Phase 4 gate. **No format** — exFAT confirmed,
+so tier 3 would need an explicit grant that has not been given and was not requested.
+
+**Next: the VIOLET-MARKED unit, identity only, then the PSN comparison.** Watching for a
+duplicate PSN per the sheet's live-experiment note.
+
