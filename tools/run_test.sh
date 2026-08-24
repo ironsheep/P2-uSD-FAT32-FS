@@ -406,10 +406,26 @@ fi
 # This does not weaken the suite case that exit 4 was created for: suites emit both markers,
 # so they still qualify. And a genuine download failure leaves no log for this run at all,
 # so LOG_FILE stays empty and the exit-2 path is still reached correctly.
+# *** THE BANNER SAYS "END_SESSION" TOO. *** pnut-term-ts prints
+#     End Markers: "END_SESSION", "DEBUG_END_SESSION"
+# in its header, BEFORE it has downloaded anything. A bare grep for END_SESSION therefore
+# matches on a run that never reached the P2, and this reported exit 4 -- "it ran" -- about
+# a failed download. Bench session 36 caught it firing on EVERY run.
+#
+# That is a FALSE GREEN, introduced here on 2026-08-24 while fixing the false RED directly
+# above it. Both halves of this gate have now been wrong in opposite directions, which is
+# the argument for testing it against a real failed-download transcript and not only a
+# passing one.
+#
+# Excluding the banner LINE rather than matching the detection line is deliberate: the
+# detection wording is version-dependent (v1.0.3 said "Initiating shutdown: End marker
+# detected", v1.0.4 says 'End marker "END_SESSION" detected - initiating shutdown'), while
+# the banner label has been stable and is the only line that carries the string without the
+# run having happened.
 _ran_to_completion=false
 _totals_seen=false
 if [[ -n "$LOG_FILE" && -f "$LOG_FILE" ]]; then
-    if grep -aq "END_SESSION" "$LOG_FILE"; then
+    if grep -av 'End Markers:' "$LOG_FILE" | grep -aq "END_SESSION"; then
         _ran_to_completion=true
         grep -aq "Tests - Pass:" "$LOG_FILE" && _totals_seen=true
     fi
