@@ -159,7 +159,72 @@ with `BATON_FILE`/`BATON_HOLDER` exported — and it needs a stated reason, beca
 existing transcripts are signable.**
 
 
-### Container hand-back, session 34 → 35 — ⭐ LIVE. ONE-LINE FIX, SAME RUN AS 34.
+### Container hand-back, session 35 → 36 — ⭐ LIVE. ONE CONFIRM RUN, THEN THE SWEEP.
+
+**🟢 `pnut-term-ts` IS FIXED AND INSTALLED (Stephen, 2026-08-24). THE SWEEP IS GO.**
+Your session-35 shake-out discharged the other gate. Both holds are lifted.
+
+#### ⚠ BUT THE INSTRUMENT MOVED AFTER YOUR SHAKE-OUT PASSED — ONE CONFIRM RUN FIRST
+
+I added two things since the run that passed, so **the passing shake-out no longer covers
+what would run.** Both are small; my record this session says small is exactly when this
+bites. **~1 minute, card already seated, then straight into the sweep in the same session.**
+
+**1. Raw register dump.** Every *Raw Registers* block in `DOCs/cards/` was **hand-transcribed**
+— `SD_card_characterize` parses and displays fields but never dumps the bytes. That is why
+two Silver Plus units, `$0000_0E2F`, `$0000_01C7` and `$0001_9B39` have all been on the bench
+repeatedly and **still owe records.** The census already reads CID/CSD/SCR/SD Status, so it
+now emits them: **`REG-CID`, `REG-CSD`, `REG-SCR`, `REG-SDSTAT-LO/HI`.** *** THE SWEEP NOW
+CLOSES THE RECORD DEBT AS A BY-PRODUCT rather than needing a second seating per card. ***
+
+**2. A hang I would have handed you blind.** `cardPresent()` is `initCardOnly() == 0`, so the
+**looping** form waited forever on a card that will not come up — the dead Kingston, any
+failing unit — **and it looked exactly like an empty socket.** Worse, it captured nothing from
+them: `CENSUS-NOINIT` existed only in the one-shot path. Now after five failed inits it emits
+the probe row once, says what it does and does not mean, and keeps polling.
+
+```
+cd tools
+./run_test.sh ../diagnostic-tests/SD_card_census.spin2 -D CENSUS_ONESHOT -D SD_DBG_HSPEED -t 60
+./harvest_catalog.sh --census logs/SD_card_census_<stamp>.log
+```
+
+**Confirm:** 8 `CATALOG-ROW` lines still · HS still `stage4` · **five new `REG-` lines
+present** · no `CENSUS-TRUNCATED` · harvester stderr empty · **and `run_test.sh` now exits 0
+rather than 4** — that is the new terminal proving itself.
+
+#### ▶ THEN THE SWEEP — same session, one flash, you swap
+
+```
+./run_test.sh ../diagnostic-tests/SD_card_census.spin2 -D SD_DBG_HSPEED -t 3600
+```
+
+**No `-D CENSUS_ONESHOT`.** It loops: censuses the seated card, prints `>>> SAFE TO SWAP`,
+waits for **removal**, then picks up the next. `stop()` runs before the prompt so the bus is
+not driven while a card is pulled.
+
+- **READ-ONLY throughout.** No writes, no format, so **no rested one-shot is spent** and no
+  format permission is in play — **including on `$0000_0E2F`**, whose on-disk state is
+  untouched and whose probe row is exactly the D1 data we want.
+- **Measurement is under 5 s a card.** The cost is your handling, not the tool.
+- **Seat everything in the drawer**, including cards you expect to fail — a `CENSUS-NOINIT`
+  row is a result, not an error.
+- **Watch for a duplicate PSN.** Never yet observed, and several units carry naive-counter
+  serials (`$0000_01C7`, `$01C9`, `$01F4`, `$03FB`). Free to catch: reconcile cards handled
+  against distinct PSNs captured. **A mismatch is a finding.**
+- **`SD_card_identify` is not needed per card** — the census emits the card line itself.
+
+#### ⚠ ONE THING ONLY STEPHEN CAN SUPPLY
+
+**`CARD-LABELS.md` has no Silver Plus entry**, and the label is printed text no driver can
+read. The census closes every other gap in a card record; **the printed labels still need a
+human.** Not a blocker for the sweep — flagged so it does not go quiet.
+
+#### SHAs
+
+Driver **`b868f7b`** · roster **`b868f7b`** — **UNMOVED.** Buildable → `951821d`.
+
+### Container hand-back, session 34 → 35 — superseded, kept for context
 
 **Mine, and a bad one. You lost a session to it.** `emitRow()` called itself instead of
 printing — unbounded recursion, 0 of 8 rows, hung to the 61 s timeout. Fixed, and the trap is
