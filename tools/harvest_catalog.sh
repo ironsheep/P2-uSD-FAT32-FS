@@ -228,6 +228,25 @@ function numfield(line, name,   raw) {
     next
 }
 
+# ---- HIGH-SPEED STAGE, RECOVERED FROM THE DRIVER TRACE --------------------------------
+#
+# *** hs_active CANNOT IDENTIFY STAGE 4. *** Stage 4 IS the fallback to 25 MHz, so by the
+# time attemptHighSpeed() returns, isHighSpeedActive() is already 0 -- the pair we wanted
+# to key on is made contradictory by the fallback and can never occur. Bench session 32
+# caught a card that was asked, said yes, switched, and whose verify read then failed
+# being published as "could not be asked".
+#
+# The driver NAMES each failing exit on DEBUG[CH_HSPEED], so the stage is read from the
+# trace rather than inferred. These lines appear before the CATALOG-ROW for the same card.
+# Requires the census to be built -D SD_DBG_HSPEED; the row carries hs_traced to say so.
+/\[do_attempt_high_speed\] Could not determine high-speed support/ { hs_stage = 1; next }
+/\[do_attempt_high_speed\] Card does not support high-speed/       { hs_stage = 1; next }
+/\[do_attempt_high_speed\] Baseline read FAILED/                   { hs_stage = 2; next }
+/\[do_attempt_high_speed\] Failed to switch to high-speed/         { hs_stage = 3; next }
+/\[applyHighSpeed\] Successfully switched to high-speed mode/      { hs_switched = 1; next }
+/\[do_attempt_high_speed\] Verify read FAILED/                     { hs_stage = 4; next }
+/\[do_attempt_high_speed\] VERIFICATION FAILED/                    { hs_stage = 4; next }
+
 /CATALOG-ROW:/ {
     if (card == "") { orphans++; next }
     instr = field($0, "instr")
@@ -310,8 +329,16 @@ function numfield(line, name,   raw) {
             cen_miso[card]    = numfield($0, "miso_held")
             cen_resp[card]    = numfield($0, "cmd0_resp")
             cen_flush[card]   = numfield($0, "flush_extra")
-            cen_crcr[card]    = numfield($0, "crc_retries")
-            cen_crcm[card]    = numfield($0, "crc_mismatch")
+            cen_traced[card]  = numfield($0, "hs_traced")
+            cen_stage[card]   = hs_stage
+            cen_switched[card] = hs_switched
+            # A pre-2026-08-24 census log has no crc_std/hs/post fields. Render those as "-"
+            # rather than a bare "/", which reads like a measured zero.
+            split(field($0, "crc_std"),  _c, "/"); cen_crcRstd[card]  = (_c[1] == "" ? "-" : _c[1]); cen_crcMstd[card]  = (_c[2] == "" ? "-" : _c[2])
+            split(field($0, "crc_hs"),   _c, "/"); cen_crcRhs[card]   = (_c[1] == "" ? "-" : _c[1]); cen_crcMhs[card]   = (_c[2] == "" ? "-" : _c[2])
+            split(field($0, "crc_post"), _c, "/"); cen_crcRpost[card] = (_c[1] == "" ? "-" : _c[1]); cen_crcMpost[card] = (_c[2] == "" ? "-" : _c[2])
+            # Reset per-card so the next card in a looping census cannot inherit this one.
+            hs_stage = 0; hs_switched = 0
         } else if (op == "raw_read") {
             rk = card SUBSEP field($0, "range") SUBSEP numfield($0, "bytes")
             cen_us[rk] = numfield($0, "us")
@@ -378,23 +405,44 @@ END {
         print "Lexar in this drawer declares 25 MHz and one of them negotiates 43_750 kHz"
         print "anyway. HS is what the card and this driver actually did together."
         print ""
-        print "HS values: **yes** the switch and the verify read both passed. **stage4** the"
-        print "card switched and OUR verify read failed, which is a driver-side candidate."
-        print "**decline** the card refused CMD6 cleanly with err=0. **fail** it could not be asked."
+        print "HS values: **yes** switch and verify both passed. **decline** the card refused"
+        print "CMD6 cleanly, err=0. **stage4** the card switched and OUR verify read failed --"
+        print "a driver-side candidate. **stage1/2/3** it never got there. **-7 stage?** means"
+        print "the census was built without -D SD_DBG_HSPEED so the stage is UNKNOWN, which is"
+        print "NOT the same claim as never-asked."
         print ""
-        print "| Card | Silicon key | Card ID | HS | at | err | WP perm/tmp | warn/caps | miso/resp/flush | CRC r/m |"
-        print "|---|---|---|---|---|---|---|---|---|---|"
+        print "The stage is read from the driver CH_HSPEED trace, not inferred: hs_active"
+        print "cannot identify stage 4, because stage 4 IS the fallback and high speed is"
+        print "already off by the time attemptHighSpeed() returns."
+        print ""
+        print "CRC is three separate windows, because one delta spanning all of them"
+        print "conflates a FAILED 50 MHz verify with standard-speed bus margin: a stage-4"
+        print "card published 2/3 that way where the benchmark measured 0/0 on the same"
+        print "card at the same clock. std = ranges A and B at 25 MHz. hs = the high-speed"
+        print "attempt itself. post = range C afterwards."
+        print ""
+        print "| Card | Silicon key | Card ID | HS | at | err | WP perm/tmp | warn/caps | miso/resp/flush | CRC std | CRC hs | CRC post |"
+        print "|---|---|---|---|---|---|---|---|---|---|---|---|"
         for (i = 1; i <= cen_n; i++) {
             k = cen_order[i]
-            if (cen_hsok[k] + 0 == 1)       verdict = "**yes**"
-            else if (cen_hsact[k] + 0 == 1) verdict = "**stage4**"
-            else if (cen_hserr[k] + 0 == 0) verdict = "decline"
-            else                            verdict = "fail"
+            # ORDER MATTERS, AND NONE OF THESE GUESS.
+            # A clean decline is err=0 and is unambiguous from the row alone. Everything
+            # else that failed needs the stage, and where the stage is not available the
+            # honest answer is UNKNOWN -- never "could not be asked", which is a claim.
+            if (cen_hsok[k] + 0 == 1)             verdict = "**yes**"
+            else if (cen_hserr[k] + 0 == 0)       verdict = "decline"
+            else if (cen_stage[k] + 0 == 4)       verdict = "**stage4**"
+            else if (cen_stage[k] + 0 == 3)       verdict = "stage3 switch"
+            else if (cen_stage[k] + 0 == 2)       verdict = "stage2 baseline"
+            else if (cen_stage[k] + 0 == 1)       verdict = "stage1 probe"
+            else if (cen_traced[k] + 0 != 1)      verdict = "**-7 stage?**"
+            else                                  verdict = "**-7 untraced?**"
             at = (cen_hsok[k] + 0 == 1) ? sprintf("%d kHz", cen_hshz[k] / 1000) : "-"
-            printf "| %s | `%s` | `%s` | %s | %s | %s | %s/%s | $%02x/$%02x | %s/%s/%s | %s/%s |\n", \
+            printf "| %s | `%s` | `%s` | %s | %s | %s | %s/%s | $%02x/$%02x | %s/%s/%s | %s/%s | %s/%s | %s/%s |\n", \
                 nameof(cen_psn[k]), cen_silicon[k], k, verdict, at, cen_hserr[k], \
                 cen_permwp[k], cen_tmpwp[k], cen_warn[k], cen_caps[k], \
-                cen_miso[k], cen_resp[k], cen_flush[k], cen_crcr[k], cen_crcm[k]
+                cen_miso[k], cen_resp[k], cen_flush[k], \
+                cen_crcRstd[k], cen_crcMstd[k], cen_crcRhs[k], cen_crcMhs[k], cen_crcRpost[k], cen_crcMpost[k]
         }
         print ""
         print "#### Read timing, three cold ranges -- A to B is the CONTROL"

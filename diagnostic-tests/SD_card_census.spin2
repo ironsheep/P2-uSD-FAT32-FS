@@ -240,7 +240,8 @@ PRI emitProbeOnly(status) | probe, nLen
 
 PRI runCensus() | sd.cid_t cid, sd.scr_t scr, probe, ocr, sizeMB, psn, mdtYear, mdtMonth, ...
                   pnm[2], sdstOk, csdOk, permWP, tmpWP, hsOk, hsErr, hsActive, ...
-                  spiStd, spiHs, crcR0, crcM0, crcR1, crcM1
+                  spiStd, spiHs, crcR0, crcM0, ...
+                  crcRstd, crcMstd, crcRhs, crcMhs, crcRpost, crcMpost
 
     ' ---- 1. what initCard() observed, on EVERY card ------------------------------------------
     ' D1 needs flush_extra confirmed across several HEALTHY cards, not just the wedged
@@ -273,26 +274,40 @@ PRI runCensus() | sd.cid_t cid, sd.scr_t scr, probe, ocr, sizeMB, psn, mdtYear, 
         tmpWP  := -1
 
     ' ---- 4. read pair A, then B -- the CONTROL, nothing in between ---------------------------
+    '
+    ' *** THREE CRC WINDOWS, NOT ONE. *** The shake-out (bench session 32) caught this: a
+    ' single delta spanning A, B, the high-speed attempt and C conflates the FAILED 50 MHz
+    ' verify reads with standard-speed bus margin. On $300E_D3B0 that published 2/3 where
+    ' the benchmark measured 0/0 on the same card at the same clock -- a stage-4 card would
+    ' have been reported as having CRC trouble at 25 MHz, which it does not.
     crcR0 := sd.getCRCRetryCount()
     crcM0 := sd.getCRCMismatchCount()
     timeRange(0, LBA_A)
     timeRange(1, LBA_B)
+    crcRstd := sd.getCRCRetryCount() - crcR0                                    ' ranges A+B, 25 MHz
+    crcMstd := sd.getCRCMismatchCount() - crcM0
 
     ' ---- 5. MEASURE the negotiation. Do not read a claim about it. ---------------------------
+    crcR0    := sd.getCRCRetryCount()
+    crcM0    := sd.getCRCMismatchCount()
     hsOk     := sd.attemptHighSpeed()
     hsErr    := sd.ERROR()
     hsActive := sd.isHighSpeedActive() ? 1 : 0
     spiHs    := sd.getSPIFrequency()
+    crcRhs   := sd.getCRCRetryCount() - crcR0                                   ' the attempt itself
+    crcMhs   := sd.getCRCMismatchCount() - crcM0
 
     ' ---- 6. read pair C -- with the HS attempt in between ------------------------------------
+    crcR0 := sd.getCRCRetryCount()
+    crcM0 := sd.getCRCMismatchCount()
     timeRange(2, LBA_C)
-    crcR1 := sd.getCRCRetryCount()
-    crcM1 := sd.getCRCMismatchCount()
+    crcRpost := sd.getCRCRetryCount() - crcR0                                   ' range C, after
+    crcMpost := sd.getCRCMismatchCount() - crcM0
 
     emitHuman(@pnm, sizeMB, psn, probe, permWP, tmpWP, hsOk, hsErr, hsActive, spiStd, spiHs)
     emitCensusRows(cid.mid, cid.prv, psn, mdtYear, mdtMonth, @pnm, spiStd, spiHs, ...
                    probe, permWP, tmpWP, hsOk, hsErr, hsActive, ...
-                   crcR1 - crcR0, crcM1 - crcM0, sdstOk)
+                   crcRstd, crcMstd, crcRhs, crcMhs, crcRpost, crcMpost)
 
 
 PRI timeRange(idx, lba) | t0, ticksPerUs, got
@@ -325,7 +340,8 @@ PRI emitHuman(p_pnm, sizeMB, psn, probe, permWP, tmpWP, hsOk, hsErr, hsActive, s
 
 
 PRI emitCensusRows(mid, prv, psn, mdtYear, mdtMonth, p_pnm, spiStd, spiHs, ...
-                   probe, permWP, tmpWP, hsOk, hsErr, hsActive, crcRetries, crcMismatch, sdstOk) | nLen, idx, p_range, hsFlag
+                   probe, permWP, tmpWP, hsOk, hsErr, hsActive, ...
+                   crcRstd, crcMstd, crcRhs, crcMhs, crcRpost, crcMpost) | nLen, idx, p_range, hsFlag, traced
 ' CATALOG-CARD then one CATALOG-ROW per range, instr=census.
 '
 ' instr= is what lets harvest_catalog.sh keep instruments apart -- the fix for the catalog's
@@ -347,12 +363,34 @@ PRI emitCensusRows(mid, prv, psn, mdtYear, mdtMonth, p_pnm, spiStd, spiHs, ...
     ' Resolved into a local rather than written inline: a bare ternary in an argument
     ' position is a precedence risk, and this line is the one the harvester keys on.
     hsFlag := hsOk ? 1 : 0
-    nLen := fmt.sFormatStr3(@keyBuf, 200, @"CATALOG-ROW: instr=census op=capability hs_ok=%d hs_err=%d hs_active=%d", ...
-        hsFlag, hsErr, hsActive)
+
+    ' *** hs_active CANNOT IDENTIFY STAGE 4, AND THE SHAKE-OUT PROVED IT. ***
+    '
+    ' Stage 4 IS the driver falling back to 25 MHz after a failed 50 MHz verify -- so by the
+    ' time attemptHighSpeed() returns, isHighSpeedActive() is 0. The pair we wanted to key on
+    ' (hs_active set, hs_ok clear) is made contradictory by the fallback itself and can never
+    ' occur. Bench session 32 caught $300E_D3B0 publishing as "could not be asked" when we
+    ' knew from five runs that it was asked, said yes, switched, and then OUR read failed.
+    '
+    ' *** NOTHING THIS OBJECT CAN CALL DISTINGUISHES THEM. *** The driver knows which of the
+    ' four exits it took, but says so only through DEBUG[CH_HSPEED] lines. So the stage is
+    ' recovered by the HARVESTER from the trace, and this row carries hs_traced to say whether
+    ' the trace is even present -- because "no stage line found" must read as UNKNOWN, never
+    ' as "never asked". A getter would be better and belongs in the one driver change.
+#ifdef SD_DBG_HSPEED
+    traced := 1
+#else
+    traced := 0
+#endif
+
+    nLen := fmt.sFormatStr4(@keyBuf, 200, @"CATALOG-ROW: instr=census op=capability hs_ok=%d hs_err=%d hs_active=%d hs_traced=%d", ...
+        hsFlag, hsErr, hsActive, traced)
     nLen += fmt.sFormatStr5(@BYTE[@keyBuf][nLen], 200 - nLen, @" hs_hz=%d perm_wp=%d tmp_wp=%d warnings=%d caps=%d", ...
         spiHs, permWP, tmpWP, sd.cardWarnings(), sd.cardCapabilities())
-    fmt.sFormatStr5(@BYTE[@keyBuf][nLen], 200 - nLen, @" miso_held=%d cmd0_resp=%d flush_extra=%d crc_retries=%d crc_mismatch=%d", ...
-        probe & 1, (probe >> 1) & 1, probe >> 8, crcRetries, crcMismatch)
+    nLen += fmt.sFormatStr3(@BYTE[@keyBuf][nLen], 200 - nLen, @" miso_held=%d cmd0_resp=%d flush_extra=%d", ...
+        probe & 1, (probe >> 1) & 1, probe >> 8)
+    fmt.sFormatStr6(@BYTE[@keyBuf][nLen], 200 - nLen, @" crc_std=%d/%d crc_hs=%d/%d crc_post=%d/%d", ...
+        crcRstd, crcMstd, crcRhs, crcMhs, crcRpost, crcMpost)
     debug(zstr_(@keyBuf))
 
     ' Three timing rows. range= is what makes A->B usable as the control.
