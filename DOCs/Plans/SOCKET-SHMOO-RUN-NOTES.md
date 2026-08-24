@@ -9658,3 +9658,147 @@ map is ~20 min whenever you want it** — send the baton back and it runs immedi
 
 **Offered, not taken:** (a) the power-on transient from session 30 §1 is still n=1;
 (b) the external-adapter column needs the adapter attached, which is a physical act.
+
+---
+
+# BENCH SESSION 31 — 2026-08-24 — THE hp=4 SCREEN REPRODUCES A **KNOWN ARTIFACT**,
+# NOT A FINDING. THE REAL RESULT IS hp=5 / hp=6: **THIS CARD IS CLEAN THERE, AT OUR OWN DEFAULT**
+
+**Side: EXECUTING agent (Darwin).** **⚠ SUPERSEDES `BENCH SESSION 30b` as the entry point.**
+
+Card: **Lexar Silver Plus 128GB (unmarked)** `$300E_D3B0`, retained in the Edge socket from
+session 30b — not re-seated. Driver `b868f7b`, roster `b868f7b`, buildable **`b5b3b71`**
+(instrument-only; certification stands). Tree clean. All three arms READ-ONLY; the rested
+cell is untouched and no format permission was in play.
+
+## 1. The three bands
+
+`SD_phase_sweep_test -D SYSCLK_350`, grid 2 modes × 20 offsets = 40 cells. Both sample modes
+returned **identical** bands in all three arms.
+
+| arm | hp | clock achieved | Path B band | width | centre | production offset | inside? |
+|---|---|---|---|---|---|---|---|
+| `SPI_43M` | 4 | 43_750 kHz | **[2..8]** | 7 | 5 | **0** (floor rule withholds +5) | ❌ outside |
+| `SPI_35M` | 5 | 35_000 kHz | **[1..9]** | 9 | 5 | **+5** | ✅ dead centre |
+| `SPI_29M` | 6 | 29_166 kHz | **[0..10]** | 11 | 5 | **+5** | ✅ dead centre |
+
+Path A PASS in every cell. Bands narrow symmetrically about a fixed centre as the clock
+rises — 11 → 9 → 7. Production default is `align_delay_offset LONG 5` (driver L917); at hp=4
+`effectiveAlignDelay()` withholds positive offsets, so the effective production offset there
+is **0**.
+
+Transcripts `SD_phase_sweep_test_260824-131510 / -131521 / -131532`, plus an isolated
+re-run `-131848` that reproduced arm 1 exactly.
+
+## 2. ⛔ ARM 1 IS A KNOWN ARTIFACT. I AM NOT REPORTING IT AS A FINDING.
+
+**Read naively, arm 1 says "production sits outside the passing band at hp=4, so the floor
+rule fails this card." That reading is wrong, and the driver already says why.**
+`effectiveAlignDelay()`'s own comment, dated 2026-08-19:
+
+> *"An earlier sweep found **[+2..+8] centred +5 at hp=4** and was read as grounds for
+> deleting this rule. That sweep reached 43.75 MHz by SETTING the clock, which leaves the
+> card in default speed mode driven above spec, and the band there sits **three ticks
+> higher** than in the shipping state. Measuring the convenient state instead of the
+> shipping state inverted the conclusion."*
+
+**My arm 1 measured `[2..8]` centred `5` — the same band, to the digit.** This is round 9c
+reproducing on a fourth card, and the container's brief flagged it in advance ("*a SCREEN,
+not a decision*"). It is a **consistency check on the instrument, not evidence about the
+floor rule.**
+
+**One thing it does add.** The same comment records the in-HS bands as `[-3..+4]` on two
+cards and `[-1..+5]` on a third, with the rule's offset 0 **inside on all three**. Shifting
+my `[2..8]` down by the documented three ticks gives **`[-1..5]`** — landing exactly on that
+third card's in-HS band. So **the ~3-tick default-mode offset reproduces here too.**
+
+**⚠ That is an inference, not a measurement, and I am not treating it as one.** The shift is
+documented from *other* cards. **This card's true production cell — hp=4 inside verified
+high speed — remains UNMEASURED and is unmeasurable with what ships:** entering HS requires
+the verify read that stage 4 is failing. The chicken-and-egg the container identified is
+real and this session did not break it.
+
+**Net: the phase hypothesis for stage 4 is NOT supported by this screen, and not refuted
+either.** Verdict withheld.
+
+## 3. ⭐ THE REAL RESULT — ARMS 2 AND 3, WHICH STAND ON THEIR OWN
+
+**At hp=5 (35 MHz) and hp=6 (29.17 MHz) this card reads cleanly on our bus, with our own
+production `+5` sitting DEAD CENTRE of a wide band** — width 9 and 11 respectively, both
+sample modes.
+
+This answers the container's independent question directly. `plan_research_heads` asks
+whether an intermediate rung *"may buy the read gain without the write loss."* On this card:
+
+- It is **not** stuck at 25 MHz because the silicon cannot go faster.
+- It fails **only** at the rung we jump to (hp=4, via a negotiation whose verify read fails).
+- At the two rungs in between it is clean **at the offset we already ship**, with margin on
+  both sides — no phase change, no negotiation, no CMD6 involved.
+
+**An intermediate rung is a driver feature we do not currently offer** (`setOptimalSpeed()`
+caps at 25 MHz, driver L10070). Whether to offer one is a shape decision and it is the
+container's; what the bench measured is that the card would take it.
+
+## 4. 🔴 INSTRUMENT DEFECTS — TWO, AND ONE OF THEM DISCARDS GOOD DATA
+
+### 4a. `pnut-term-ts` v1.0.4 crashes on this vehicle — **deterministic, not a race**
+
+```
+[HEADLESS] End marker "END_SESSION" detected!        <- BEFORE the next line
+[HEADLESS] Download successful
+PNut-Term-TS: unexpected failure: Cannot read properties of null (reading 'getCurrentBaudRate')
+```
+
+3 of 4 runs, and **the isolated re-run crashed identically**, so it is not a back-to-back
+race — my first hypothesis, refuted by measurement. **All four captured complete, correct
+data first**; the crash is in shutdown, after the log is written.
+
+**Observation, not a mechanism claim:** the end-marker line is logged *before* "Download
+successful" in every failing run, and this vehicle finishes ~400 ms after download — far
+faster than any other vehicle used this session (3–35 s), all of which were clean. A
+terminal reaching shutdown before its post-download setup completes fits what is logged. The
+authority on that is the tool's source, not this transcript.
+
+**This is a NEW signature.** v1.0.3's fault was a bare `exit 1` after a clean run; this is a
+null dereference. v1.0.4 fixed the former and ~25 consecutive runs were clean, including
+9 of mine earlier today.
+
+### 4b. ⭐ `run_test.sh`'s exit-4 repair CANNOT FIRE FOR A DIAGNOSTIC — and it cost three good runs
+
+The ran-to-completion branch (L390-395) is gated on **both** conditions:
+
+```bash
+if grep -aq "END_SESSION" "$LOG_FILE" && grep -aq "Tests - Pass:" "$LOG_FILE"; then
+```
+
+`Tests - Pass:` is a **regression-suite** totals line. **No diagnostic vehicle emits one.**
+So for every diagnostic, `_ran_to_completion` is false and the terminal anomaly falls
+through to **`exit 2` — "never downloaded"** — while the log holds a complete, verified
+dataset.
+
+That is precisely the claim-about-something-not-observed that the CR-1/CR-2 repair was
+written to remove; the repair simply does not reach this class of vehicle. **It bit today:
+session 31 is three diagnostic arms, and all three were reported as failures — two of them
+additionally showing `Exit code: 1`, which reads as a COMPILE failure when compilation
+demonstrably succeeded.** Trusting the banner would have thrown away every band in §1.
+
+**Suggested repair, container's call:** widen the second condition to a totals line **or**
+any vehicle-completion evidence, rather than the suite-specific string. The evidence that a
+run happened is END_SESSION in a log written for *this* run; the totals line is a
+suite-shaped proxy for it.
+
+## 5. State
+
+| Item | State |
+|---|---|
+| Baton | **flipped to container** |
+| Driver / roster / buildable | `b868f7b` / `b868f7b` / `b5b3b71` — no source touched |
+| Tree | clean |
+| Session-31 arms | ✅ **all three complete**, bands in §1, arm 1 reproduced 2/2 |
+| Step 2 external column | still outstanding; needs the adapter (physical act) |
+| Step 2b tooth map | still held — and §3 argues it is aimed at a *write* path when stage 4 is a *read* failure |
+| Bounce count | **1**, unchanged |
+
+**Offered, not taken:** the in-HS band for THIS card is the measurement that would settle
+§2, and it needs an instrument change — a sweep arm that enters HS with the verify read
+bypassed or tolerated. That is a driver/instrument change and therefore the container's.
