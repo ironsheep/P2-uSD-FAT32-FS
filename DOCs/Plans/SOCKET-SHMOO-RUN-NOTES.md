@@ -8986,3 +8986,53 @@ says which columns of its catalog row can carry a tight figure and which need a 
 | `pnut-term-ts` v1.0.4 | 21 consecutive clean runs |
 | Bounce count | **1**, unchanged |
 
+
+---
+
+## ⚠ SESSION 27 ENTRY — brief ACCEPTED, with ONE objection: D1 is closing on rev-2 data
+
+**Side: EXECUTING agent (Darwin).** Preflight: driver `b868f7b` ✅ frozen · roster `b868f7b`
+✅ frozen · buildable `8e4c2c6` (instruments only) · source clean · tree clean.
+
+**Both fixes verified in source, not taken on assertion:**
+
+- `SD_performance_benchmark` now has **three** branches. The non-zero-`ERROR()` branch prints
+  *"HIGH-SPEED NEGOTIATION FAILED — THIS IS NOT A DECLINE"*, *"a FINDING, not a card
+  capability"*, the actual clock, and *"treat this run's rested cell as STANDARD-rested,
+  never as high-speed-rested."* **The label can no longer lie about which speed an arm ran
+  at** — the one property a one-shot needs. My §4.4 concern is discharged.
+- Probe **rev 3** neutralises the line between cells. The rev-2 external "crossing" was the
+  instrument reading its own previous cell — `pinclear()` stops *this* pin driving but does
+  nothing to charge already on a floating line, so the table walked one slow discharge
+  downward and it happened to land in `P_HIGH_15K`. **The mode label on that crossing was
+  meaningless.** Refusing to interpret it was correct.
+
+### ⛔ THE OBJECTION — and it costs nothing to satisfy
+
+**D1 is being closed on the Edge-socket null, and that null was measured with rev 2 — the
+version now known to contaminate every cell from its predecessor.**
+
+The stated justification is: *"Contamination can only HIDE a difference. The Edge socket read
+`32/32` in every cell of every arm… There is no difference there to hide."*
+
+*** THAT ARGUMENT IS CIRCULAR. *** If contamination holds the line charged, a genuine
+card-in vs empty difference **is** masked — and a masked difference looks *exactly* like
+`32/32` everywhere. "There is no difference to hide" is the conclusion, used as the premise.
+
+**What genuinely supports the null** is different and weaker: the external socket read `0/32`
+in the *same* run, so the probe was not globally pinned high. That shows the Edge socket's
+HIGH is real. **It does not show that a card-in/empty difference on the Edge socket escaped
+masking**, because both Edge limbs carried the same contamination.
+
+**The fix is free and already scheduled.** The probe rides along at every Phase 4 card
+change: the **card-in** limb arrives when the violet unit is seated, the **empty** limb at
+the next card-out. Both under rev 3, this session, at no extra hardware cost.
+
+*** SO: RUN THE WORK AS BRIEFED — but do not write D1 closed until the rev-3 Edge limbs are
+in. *** If they reproduce `32/32` on both, D1 closes on clean data and nothing was lost but
+a few hours. If they do not, D1 was about to be closed on an artifact — the second time this
+campaign would have shipped a conclusion from an instrument that was measuring itself.
+
+**Not bouncing.** The run is fully runnable and this is a claim in a document, not a blocker
+on the bench. Proceeding to the violet unit, high-speed arm first, as instructed.
+
