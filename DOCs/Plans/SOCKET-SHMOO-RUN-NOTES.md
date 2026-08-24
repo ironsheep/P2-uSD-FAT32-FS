@@ -8878,3 +8878,111 @@ by following the sheet as written; nothing is at risk and no window is expiring.
 first checking whether the governing document already closed it. The check cost one grep.
 *Read the gate before escalating the risk it exists to prevent.*
 
+
+---
+
+# BENCH SESSION 26e — 2026-08-24 — ⛔ §4.4 STOP: "card DECLINED" IS THE WRONG LABEL, AND
+# THE DRIVER'S OWN DOCSTRING SAYS SO. **RESOLVE BEFORE THE VIOLET CARD IS SEATED.**
+
+**Side: EXECUTING agent (Darwin).** **⚠ SUPERSEDES `BENCH SESSION 26d` as the entry point.**
+
+## 1. What completed on the unmarked Lexar `$300E_D3B0`
+
+| Tier | State |
+|---|---|
+| 1 identity | ✅ `$AD_LX128_2.2_300ED3B0_202602` |
+| 2 raw, **RESTED**, standard | ✅ **captured pre-format, committed `37d6f9f`** |
+| format → FAT32 | ✅ **FORMAT SUCCESSFUL**, 3_857_489 clusters, 20 s |
+| 3 file tier, standard | ✅ `file_read_32768` **1131**, `file_write_32768` **721**, `file_write_512` **101** KB/s |
+| 3 file tier, **high speed** | ⛔ **DID NOT RUN AT HIGH SPEED — see below** |
+
+## 2. ⛔ THE CARD RETURNED `ERROR(): -7`, AND THAT IS **NOT** A DECLINE
+
+```
+HIGH-SPEED ARM: card DECLINED (ERROR(): -7) -- numbers below are standard speed
+```
+
+**Deterministic: 3 / 3** (initial + two confirming re-runs, §4.1). `spi_hz=25000000` in every
+row of both arms. `CSD claims TRAN_SPEED = 25 MHz`, `cardWarnings() = $00`.
+
+*** THE DRIVER'S OWN DOCSTRING ON `attemptHighSpeed()` DRAWS EXACTLY THIS DISTINCTION, AND
+THE INSTRUMENT COLLAPSES IT: ***
+
+> *"'The card does not offer high speed' and 'the card could not be asked' are both FALSE
+> here, but they call for completely different responses, so which one it was is in
+> `ERROR()`: **SUCCESS when the card simply said no, an error code when the query or the
+> verification failed.** Without that split, **a card with SPI trouble reports 'high speed
+> not supported' and sends you diagnosing the wrong thing.**"*
+
+| `ERROR()` | Driver's documented meaning | Correct label |
+|---|---|---|
+| `0` | the card simply said no | **DECLINED** ✅ |
+| **`-7`** (`E_IO_ERROR`) | **the query or the verification FAILED** | **NOT a decline** ⛔ |
+
+**Every prior decline in this campaign recorded `ERROR(): 0`** (run notes L5750, L5795 — both
+SanDisk Extremes). **This is the first `-7`, and it is being printed under the same word.**
+
+`SD_performance_benchmark.spin2:258` prints `card DECLINED` on the `else` branch
+**regardless of `ERROR()`**. The value is in the text, so the datum survives — but the
+**label is false**, and a catalog row built from it would publish *"declined high speed"*
+for a card that errored during negotiation. That is the precise failure the driver's author
+wrote that paragraph to prevent.
+
+**I am not diagnosing the `-7`.** Card, driver, or signal integrity at the 50 MHz target —
+the transcript cannot separate them and I will not guess (standing rule: no speculative
+mechanism without an authoritative source). **What I can say is that it is not what the
+instrument calls it.**
+
+## 3. *** WHY THIS BLOCKS THE VIOLET UNIT — AND WHY IT CANNOT WAIT ***
+
+The counterbalance requires unit 2 to run **high-speed FIRST**, on its rested state.
+
+*** IF THE VIOLET UNIT ALSO RETURNS `-7`, ITS RESTED ONE-SHOT IS SPENT ON A RUN THAT SAYS
+"HIGH SPEED" AND IS ACTUALLY 25 MHz. *** `attemptHighSpeed()` fails safe and the run
+proceeds at standard speed — so the numbers are real, but the **cell is mislabelled**, and
+`rested / high-speed` is the one cell in rule 5a's 2×2 that cannot be re-measured on this
+product.
+
+**An arm mislabelled as a different speed is exactly the mechanism that manufactured the
+−52 %.** This campaign has already been burned once by a figure whose two halves were not
+what the label said.
+
+**Not a decision I will make.** The obvious repairs (have the instrument branch on `ERROR()`
+and label the two outcomes differently; or decide the rested arm should be standard on both
+units and take the counterbalance loss knowingly) are **design, and design is the
+container's.**
+
+## 4. ⭐ A FREE CONTROL, since both "arms" were actually standard speed
+
+The two arms are therefore **two independent full runs at identical settings** — an
+unplanned replication of the entire measurement:
+
+| metric | run A | run B | delta |
+|---|---:|---:|---:|
+| `raw_write_16384` | 2205 | 2206 | **+0.0 %** |
+| `raw_write_32768` | 2210 | 2211 | **+0.0 %** |
+| `raw_write_4096` | 1923 | 1925 | +0.1 % |
+| `raw_read_32768` | 2351 | 2349 | −0.1 % |
+| `file_write_32768` | 721 | 725 | +0.6 % |
+| `file_write_512` | 101 | 103 | +2.0 % |
+| `file_read_32768` | 1131 | 1232 | **+8.9 %** |
+| `file_read_262144` | 1064 | 1178 | **+10.7 %** |
+| `raw_read_512` | 752 | 662 | **−12.0 %** |
+
+*** This card's write path reproduces across whole runs to 0.0-2 %, while small reads and
+file reads swing 9-12 %. *** That is a sharper noise floor than `REPEAT_3` alone gave, and it
+says which columns of its catalog row can carry a tight figure and which need a range.
+**Reads are the noisy metric on this unit; writes are not.**
+
+## 5. State
+
+| Item | State |
+|---|---|
+| Baton | handed to **container** |
+| Unit 1 tiers 1-3 standard | ✅ complete, incl. the rested raw one-shot |
+| Unit 1 high-speed arm | ⛔ **`-7`, deterministic 3/3, mislabelled DECLINED** |
+| **Violet unit** | ⛔ **DO NOT SEAT until §3 is resolved** — its rested one-shot is at risk |
+| Driver | `b868f7b`, untouched all session |
+| `pnut-term-ts` v1.0.4 | 21 consecutive clean runs |
+| Bounce count | **1**, unchanged |
+
