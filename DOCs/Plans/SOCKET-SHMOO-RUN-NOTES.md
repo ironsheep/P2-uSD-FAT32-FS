@@ -10124,3 +10124,82 @@ transcript plus the source already prove the mechanism. Spending 60 s to watch i
 would add nothing.
 
 **Ready to re-shake the moment the line is fixed. The card stays seated.**
+
+---
+
+# BENCH SESSION 35 — 2026-08-24 — ✅ **CENSUS SHAKE-OUT PASSES CLEAN.**
+# 8 / 8 ROWS, `crc_post=0/0`, NO TRUNCATION. THE CHAIN IS READY.
+
+**Side: EXECUTING agent (Darwin).** **⚠ SUPERSEDES `BENCH SESSION 34` as the entry point.**
+
+Card: **Lexar Silver Plus 128GB (unmarked)** `$300E_D3B0`, retained — same seating since
+session 30b, no swap. Driver `b868f7b`, roster `b868f7b`, buildable **`a1c0729`**. Tree clean.
+Read-only, one pass, `-D CENSUS_ONESHOT -D SD_DBG_HSPEED`.
+Transcript `tools/logs/SD_card_census_260824-140856.log`.
+
+## 1. ✅ EVERY CHECK PASSES
+
+| Check | Required | Measured |
+|---|---|---|
+| exit / runtime | 0 | ✅ **0**, 2 s (was a 61 s hang) |
+| `CATALOG-ROW: instr=census` rows | 8 | ✅ **8** |
+| `CENSUS-TRUNCATED` markers | 0 | ✅ **0** |
+| **HS column** | `stage4` | ✅ **`stage4`** |
+| `crc_std` | `0/0` | ✅ **`0/0`** |
+| **`crc_post`** | `0/0`, not a dash | ✅ **`0/0`** |
+| harvester stderr / RC | empty / 0 | ✅ 0 bytes, RC=0 |
+
+`crc_hs=2/3` as before — the CRC trouble is confined to the high-speed attempt, and this card
+is clean on our bus at 25 MHz in both the standard and post windows.
+
+## 2. THE BUFFER CLIFF IS GONE, NOT MOVED — measured, since that was the whole objection
+
+Session 33's caution was that a bigger buffer alone would only relocate the cliff to the next
+field somebody adds. **The split plus `KEYBUF_LEN = 256` removes it structurally.** Measured
+line lengths against the 256 cap:
+
+| line | chars | headroom |
+|---|---|---|
+| `CATALOG-CARD` | 124 | 132 |
+| `op=capability` | **133** (longest) | 123 |
+| `op=probe` | 108 | 148 |
+| six `op=raw_read` | 67 – 71 | 185+ |
+
+**Worst-case widening still clears it comfortably.** `flush_extra` at its maximum 65_536 adds
+4 characters to the probe row (108 → 112); `warnings` / `caps` at 255 add 2 each to the
+capability row (133 → ~137). Nothing approaches 256. **The longest line now uses 52 % of the
+cap where the single row used 99.5 %.**
+
+And the guard is real: `emitRow()` checks `used >= KEYBUF_LEN - 1` **after** printing, so a
+future overrun announces itself instead of vanishing.
+
+## 3. Timing — third consecutive reproduction
+
+512 B **963 / 486 / 643 µs**, 32 K **13918 / 13808 / 13808 µs** — identical to session 33 to
+the microsecond, and within noise of session 32. **A→B −0.8 %, B→C +0.0 %** for the third
+time. The read displacement does not appear on raw 32 KB traffic on this card; scope stands
+as the container narrowed it (session 27b measured *file* reads and `raw_read_512`).
+
+## 4. What remains, and it is one thing
+
+The `Card` column still renders `-`. **That is correct behaviour, not a defect** — both Silver
+Plus units owe catalog records and the dash is the roster declining to guess. Already on the
+punch list.
+
+**The census chain is READY.** Four passes were needed and each found something real: the
+unreachable `stage4` verdict, the conflated CRC window, the silent 199/200 truncation, and the
+`emitRow()` recursion. **All four are closed and verified on hardware.**
+
+## 5. State
+
+| Item | State |
+|---|---|
+| Baton | **flipped to container** |
+| Driver / roster / buildable | `b868f7b` / `b868f7b` / `a1c0729` — **no source touched by bench** |
+| Tree | clean |
+| Census shake-out | ✅ **PASSES — chain verified end to end** |
+| **FULL SWEEP** | ⛔ **held on ONE count only: `pnut-term-ts` v1.0.4.** The census no longer blocks it |
+| Bounce count | **1**, unchanged |
+
+**The sweep gate is now a single item.** Everything the shake-out was meant to catch has been
+caught and fixed; when the terminal lands, the drawer can run.
