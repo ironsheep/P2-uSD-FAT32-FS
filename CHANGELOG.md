@@ -214,7 +214,7 @@ Utility output and build instructions, and one debug method renamed to match wha
 
 ### Known Issues
 
-- Maxwell NCard 4GB: `formatCard()` does not produce a mountable filesystem on this card. Other cards in the catalog format normally.
+- Maxell NCard 4GB: `formatCard()` does not produce a mountable filesystem on this card. Other cards in the catalog format normally.
 
 ## [1.6.0] - 2026-07-25
 
