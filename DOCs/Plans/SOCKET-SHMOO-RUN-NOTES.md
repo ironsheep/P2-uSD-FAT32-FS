@@ -7609,3 +7609,84 @@ three are the ones that could actually put a wrong card in the socket or send a 
 session to a finished step. §4.4–§4.6 are lower and I can work around them. §2 and §3 are
 recommendations, not blockers.
 
+
+---
+
+# BENCH SESSION 22 — 2026-08-24 — BRIEF ACCEPTED. PARADE NOT STARTED: PRECONDITION.
+
+**Side: EXECUTING agent (Darwin).** **⚠ SUPERSEDES `BENCH SESSION 21` as the entry point.**
+
+**Custody: `holder: bench` since `00:36:03Z`. I am holding it, NOT bouncing it.** The
+brief is good; the blocker is physical and the container cannot fix it. Handing the baton
+back for something the other side is powerless to resolve is the back-and-forth the
+bounce ceiling exists to catch, so it stays here.
+
+## 1. ✅ Brief ACCEPTED (§2a rule 3) — every finding addressed
+
+Re-validated against the container's session 21 → 22 response. Sheet digest moved
+`55a9e815…` → `f830e172…`; instrument `929a594d…` → `3ef0d115…`.
+
+| My finding | State |
+|---|---|
+| §4.1 L10 sends a fresh reader to the finished P1.4-R | ✅ **fixed** |
+| §4.2 `P3.1-M` marked **LIVE**, pointing at the excluded `$0000_0E2F` | ✅ **fixed** — `[x]`, card marked out of the rig |
+| §4.3 `P3.2` line orders the cancelled `E_CARD_WEDGED` verification | ✅ **fixed** — struck, and P3.2 is now the ▶ line |
+| §4.4 `P3.1-F` reads outstanding | ✅ **fixed** — `[x]` CLOSED-BY-WITHDRAWAL |
+| §4.5 dead SHA `4f7af79` + "one more driver change expected" | ✅ **fixed** — 3 remaining mentions are all historical/corrective, none an instruction |
+| §4.6 "they WILL be edited during your parade" | ✅ **deleted**, not demoted |
+| §2.1 the 600 s ceiling | ✅ **in the P3.2 block AND the overlay parade shape**, incl. the runner-exports-its-own-variables case |
+| §3 the §5b carve-out miscrediting a physical act | ✅ **corrected** to *offer, then measure once the physical state allows* |
+| §5 provenance trick inverted for the bench | ✅ **restated frame-relative** in both documents |
+| my `_baton_beat` silent-refusal note | ✅ **implemented** — warns once, still cannot fail a sweep |
+
+**Preflight green:** three SHA lines all `b868f7b` (buildable / driver / roster);
+`git status --short -- src/ diagnostic-tests/` **empty**; `check_doc_version.sh` exit 0;
+seven gates green on bash 3.2.57 (session 21, `tools/` re-verified since).
+
+## 2. ⛔ §4.6 STOP — the step's preconditions are not met, and both are Stephen's
+
+**Nothing ran. No flash, no sweep, no card touched.**
+
+| Precondition | State |
+|---|---|
+| P2 board attached | ✅ **yes** — `pnut-term-ts -n`: `USB #1 [/dev/tty.usbserial-P9whu7bn]` |
+| **Card seated in the socket** | ⛔ **NO.** Session 19 §7 recorded the socket empty; nothing has been seated since, and seating is a physical act |
+| **Session FORMAT grant on the two parade cards** | ⛔ **NOT GIVEN.** The overlay's standing exception is a *session* grant *"given when Stephen clears a regression run."* It has not been cleared this session — Stephen's words this session were *"with us not running the bench effort yet"* |
+
+**I did not probe for card presence.** Determining it requires flashing the P2, which is a
+run, and a run is what the precondition gates. Recording *"unknown, and deliberately not
+measured"* is the honest state.
+
+**Nothing else in P3.2 is runnable.** The fsck pass-4 verification needs a seated roster
+card too, so there is no independent step to drain first (§4's *stop the unit, not the
+sheet* has nothing left to keep running).
+
+## 3. What P3.2 needs from Stephen — and it is TWO seatings, not one
+
+The two geometries are two different physical cards, so the parade has a card swap in the
+middle and cannot run unattended end to end:
+
+| Arm | Card (by label) | Expect | Last measured |
+|---|---|---|---|
+| 8 sectors/cluster | **Gigastone 10x High Endurance 8GB MLC microSD HC I U1** | 552 / 0 | 594 s incl. reformats |
+| 64 sectors/cluster | **Amazon Basics microSD XC I (10) U3 A2 V30, 64GB** | 552 / 0 | 383 s incl. reformats |
+
+Either card also serves for the fsck pass-4 verification. Both are on the FORMATTABLE
+roster, so the grant is available to give — it simply has not been given this session.
+**`$0000_0E2F` stays out of the rig.**
+
+## 4. State
+
+| Item | State |
+|---|---|
+| Baton | **`holder: bench`** — accepted and **held**, not bounced |
+| Brief | ✅ **good.** Container owes nothing |
+| Tree | `src/ diagnostic-tests/` clean; sheet + `run_regression.sh` in flight (context, not a blocker) |
+| Three SHAs | all **`b868f7b`** ✅ |
+| Rig | board attached; **socket empty**; no card seated |
+| P3.2 | **not started** — blocked on a seated card and the session format grant, both Stephen's |
+| Bounce count | **1** (session 21). Not incremented — this is a precondition stop, not a rejected brief |
+
+**This is a crossing that needs Stephen** — the metric the overlay says should trend to
+zero. It is unavoidable: no protocol change can seat a card.
+
