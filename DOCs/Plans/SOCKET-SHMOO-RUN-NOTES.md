@@ -8105,3 +8105,161 @@ untouched.
 **If the container writes the vehicle, the Gigastone in the socket can run it immediately** —
 it is an ordinary roster card and that is exactly what the step asks for.
 
+
+---
+
+# BENCH SESSION 25 — 2026-08-24 — STEPS 1-3 GREEN. AWAITING CARD OUT FOR STEP 4.
+
+**Side: EXECUTING agent (Darwin).** **⚠ SUPERSEDES `BENCH SESSION 22e` as the entry point.**
+
+Brief accepted (§2a rule 3). Preflight: driver `b868f7b` ✅ frozen · roster `b868f7b` ✅
+frozen · buildable `c8a4353` ⚠ moved deliberately, Phase 4 vehicles only — **P3.2's
+certification is untouched** and I verified that independently (below). Source scope clean,
+tree clean, `check_doc_version.sh` exit 0.
+
+**Instrument-provenance check I ran before trusting the parade result.** The parade was run
+against an *uncommitted* working tree; `c8a4353` has since committed it. Confirmed the
+committed instrument is byte-equivalent in every scoring-relevant respect to what I ran —
+`comm -13` binding, `SUITE_STATE != infra` guard, `( RUN_EXIT -ne 0 && -ne 4 )` escape,
+exit 4 in `run_test.sh`, invocation stamp — and the commit added **nothing** beyond the
+containment I had already verified. **The 552/0 transcripts stand.**
+
+## 1. ✅ Step 1 — harvester shake-out (Gigastone `$0001_B9D5`, retained)
+
+`SD_performance_benchmark -D REPEAT_3 -t 300` → `harvest_catalog.sh` → **exit 0**.
+
+- **The new card-name column is populated**: `Gigastone "High Endurance" 8GB SDHC MLC`
+- **No field refused** — the step's stop condition did not fire
+- Single driver-version banner (`v1.8.0`); `Runs 3`; range reporting intact
+  (`600-608 KB/s`, `109-110`, …); `crc = clean` throughout
+- Full Card ID resolved: `$9F_00000_0.0_0001B9D5_202109`
+
+**Hard-stop precondition discharged** — the edited instrument has now run on hardware
+against a *retained* card before any one-shot card meets it.
+
+> ⚠ **`REPEAT_10` IS STILL UNEXERCISED.** The only edit `c8a4353` made to
+> `SD_performance_benchmark` was to add the `REPEAT_10` branch — and I shook out with
+> `REPEAT_3`, so **the changed code path is the one path not yet run.** It is a single
+> `REPEAT_RUNS = 10` CON assignment in a `#ifdef` chain, so the risk is low, but low is not
+> zero and "shaken out" should not be claimed for it. Offered: I can run it on this
+> retained card (long run) before it ever meets a one-shot card.
+
+## 2. ✅ Step 2 — fsck pass-4 verification: *** PASS, VERDICT CORRECTLY WITHHELD ***
+
+**Closes the last open P3.2 item — first time this has been run on hardware since it was
+scheduled in session 17.** The vehicle (`SD_fsck_pass4_verify`) worked exactly as designed;
+the DAT-sharing trick from session 22e is what made it possible.
+
+Pass 4, verbatim:
+
+```
+--- Pass 4: FAT Sync & Free Count ---
+  ERROR: Could not read sector 8224 -- contents unknown
+  [--] FAT scan ABORTED on an unreadable sector -- sync verdict WITHHELD
+       Free cluster count is UNMEASURED, so it is neither reported nor written.
+       FSInfo left untouched: a count from a scan that did not finish would
+       overwrite a correct value with an artifact of the abort.
+  Pass 4: 0 repairs
+=== FSCK COMPLETE ===
+Errors: 4  Repairs: 0
+```
+
+| Criterion | Result |
+|---|---|
+| No `[OK] FAT1 and FAT2 in sync` after the failed read | ✅ **absent** |
+| No `Free clusters:` figure | ✅ **absent** |
+| FSInfo untouched | ✅ **`Repairs: 0` across the whole run, `Pass 4: 0 repairs`** |
+
+**The third criterion is closed better than "by eye", but state the residual honestly.**
+The vehicle prints *"Still owed by eye: confirm FSInfo was left untouched"*, and there is
+no FSInfo dump tool in the tree (`SD_dump_mbr_vbr` does not reach it). What closes it
+instead is fsck's **own repair accounting reading 0** — no repairs means no writes, and
+with the free count never computed the FSInfo write path had no value to write. *** That
+is still fsck self-reporting. *** A genuinely independent check would be a raw before/after
+of sector 1 across the run, which needs a vehicle that does not exist. Recorded as a
+residual, not claimed as measured.
+
+> ⚠ **`run_test.sh` prints `RUN COMPLETED WITH ERRORS … it did NOT pass` for this vehicle,
+> and that banner is wrong here.** The four `ERROR:` lines *are the injected stimulus* —
+> the test provokes them on purpose. The vehicle's own `*** PASS ***` verdict is the
+> authority. Worth a note in the vehicle's header so nobody reads the banner and reverts a
+> good fix.
+
+## 3. ✅ Step 3 — MISO probe, card-in limb — AND ONE FREE LIMB NOBODY ASKED FOR
+
+Read-only, 2 s, no card command issued.
+
+**Edge socket, Gigastone seated — all 20 cells `32/32` (HIGH)**, at all three settle times,
+both DIR values, all five drive modes. Flat.
+
+*** The external adapter was EMPTY during this run, so the same transcript carries an
+empty-socket limb for socket 2 for free. *** It is not flat:
+
+| Socket | State | DIR=0 | DIR=1 (all modes incl. `P_HIGH_15K`) |
+|---|---|---|---|
+| **Edge** | **card in** | **32/32 HIGH** | **32/32 HIGH** |
+| **External** | **empty** | **0/32 LOW** | **32/32 HIGH** |
+
+**Both halves of the probe's on-record prediction are CONFIRMED** — DIR=0 empty floats LOW;
+DIR=1 + `P_HIGH_15K` empty is driven HIGH. But read against the campaign's actual question:
+
+- **DIR=1 does NOT separate** — card-in and empty both read `32/32`. The probe's own
+  criterion says presence detection is unavailable at that sample point.
+- **DIR=0 DOES separate** — card-in `32/32` vs empty `0/32`, at all three settle times.
+
+⛔ *** DO NOT ADOPT THIS. IT IS A CONFOUNDED COMPARISON AND I AM FLAGGING IT AS ONE. ***
+Those two rows come from **two different sockets**, so the difference could be the socket
+rather than the card. The probe's own instructions demand the honest form: *same socket,
+two states*. That is exactly step 4, and it is why step 4 is worth the swap. Reported as a
+lead, deliberately **not** as a finding.
+
+**Also note it points the OPPOSITE way from session 19**, where an empty Edge socket read
+MISO **low** after the recovery flush. Different sample point, different configuration —
+but the tension is real and step 4 is what resolves it.
+
+## 4. First `pnut-term-ts` v1.0.4 observations
+
+`Version 1.0.4, Build date: 8/24/2026` confirmed installed. **Four hardware runs this
+session (identify, benchmark, fsck verify, MISO probe) — zero terminal anomalies.**
+Encouraging but weak evidence: these are single invocations, where v1.0.3 misfired
+intermittently under sustained back-to-back flashing. *** The real test is the next
+multi-suite sweep's `TERMINAL EXIT ANOMALIES` block going empty. *** Not claimed fixed.
+
+## 5. ⏸ Steps 4-6 need Stephen — three physical acts, in this order
+
+| # | Act | Then I run |
+|---|---|---|
+| 4 | **Pull the Gigastone, leave the Edge socket EMPTY** | MISO probe, empty limb — the clean same-socket comparison |
+| 5 | Seat the **UNMARKED** Lexar Silver Plus | identity ONLY, mark→PSN bound in the transcript |
+| 6 | Seat the **VIOLET-MARKED** Lexar Silver Plus | identity ONLY, then compare the two PSNs |
+
+**No format permission is needed or requested for 5 and 6** — identity is tier 1 and needs
+no filesystem. Neither Lexar is on the roster and neither inherits permission by being
+present.
+
+## 6. State
+
+| Item | State |
+|---|---|
+| Baton | `holder: bench` — **held**; steps 4-6 are mine the moment a card moves |
+| Steps 1 / 2 / 3 | ✅ / ✅ / ✅ |
+| **P3.2** | ✅ **COMPLETE** — and the committed instrument verified equivalent to what produced it |
+| `REPEAT_10` | ⚠ unexercised — the one edited path; offered |
+| Driver | `b868f7b`, untouched |
+| Card | Gigastone `$0001_B9D5` seated, operational |
+| Bounce count | **1**, unchanged |
+
+## 7. ⚠ ONE DOCUMENT DEFECT — not bounced, but it will bite a fresh session
+
+`ROUND-16-RUN-SHEET.md` **`## ▶ SESSION STATE` (L125) and `### ▶ P3.2 — the parade` (L139)
+both sit ABOVE the live session-25 block (L176) and still present the completed parade as
+the next command** — including *"Resume at: ▶ P3.2 — THE PARADE"* and *"What it
+invalidated: the parade restarts."* The buildable-SHA row in the same table already says
+the parade is COMPLETE, so the table contradicts itself.
+
+I did not bounce it: the real queue at L176 is unambiguous and I could act on it. But this
+is the **same §8 failure I raised in session 21** (*a stale imperative outranks a correct
+one if it is the first the reader reaches*), and it has recurred. A fresh bench session
+reading top-down re-runs a ten-minute parade that is already green. **§9 collapse: the P3.2
+procedure should lose its body and keep its status line.**
+
