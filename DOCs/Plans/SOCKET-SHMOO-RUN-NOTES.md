@@ -9539,3 +9539,122 @@ Transcript `tools/logs/SD_wedge_recovery_probe_260824-124146.log`.
 §1 is n = 1 for its condition. One power-cycle with the socket still empty, then an immediate
 `SD_presence_matrix` run, would say whether the transient is reproducible or was a one-off.
 ~40 s of bench time once the power is toggled.
+
+---
+
+# BENCH SESSION 30b — 2026-08-24 — 🔴 **STEP 1 IS STAGE 4.** THE CARD SWITCHED;
+# **OUR 50 MHz READ FAILED.** AND THE EDGE PRESENCE COLUMN CLOSES: **NOTHING SEPARATES**
+
+**Side: EXECUTING agent (Darwin).** **⚠ SUPERSEDES `BENCH SESSION 30` as the entry point.**
+
+Card: **Lexar Silver Plus 128GB (unmarked unit)**, identity bound before any write —
+`SN:$300E_D3B0`, `mid=$AD pnm=LX128 prv=2.2 mdt=2026/2`, silicon key `$AD_LX128_2.2`,
+SDXC 117GB FAT32. On the roster, retained + formattable. Driver `b868f7b`, roster
+`b868f7b`, buildable `4322f8b`, tree clean. Baton held by bench throughout.
+
+## 1. 🔴 STEP 1 — **STAGE 4.** THE CONTAINER'S NAMED STOP CONDITION
+
+`SD_performance_benchmark -D HIGH_SPEED -D SD_DBG_HSPEED`. **Deterministic 2 / 2**, traces
+character-identical. The instrument's own header records this unit at −7 **3 / 3** in a prior
+session, so **5 / 5** across the campaign.
+
+```
+[probeHighSpeed]        High-speed (50 MHz) IS SUPPORTED           <- stage 1 PASS
+[applyHighSpeed]        Sending CMD6 switch command...
+[applyHighSpeed]        Successfully switched to high-speed mode   <- stage 3 PASS
+[do_attempt_high_speed] SPI set to 50 MHz, verifying (read-only)...
+[do_attempt_high_speed] Verify read FAILED at 50 MHz - falling back to 25 MHz   <- stage 4 FAIL
+*** HIGH-SPEED NEGOTIATION FAILED -- THIS IS NOT A DECLINE (ERROR(): -7) ***
+```
+
+**The card was asked, said yes, and switched. The read we then took at 50 MHz is what
+failed.** Per the run sheet's own key, stage 4 means *"the card switched and 50 MHz reads
+are corrupt — the tx-tooth candidate, DRIVER-SIDE and fixable."*
+
+Transcripts `tools/logs/SD_performance_benchmark_260824-130511.log` and `..._130611.log`.
+
+### What this does to the session-29 conclusion — narrowed, not overturned
+
+Session 29 concluded `-7` is *a card property*. **On this unit that is now too coarse.** The
+card's CMD6 capability probe and its switch both succeed; the failure is on our side of the
+bus, at the clock we moved to. The **outcome** remains card-dependent — the Red verifies
+cleanly at 43_750 kHz where this unit does not — but the **failing stage is ours**, and that
+is a different object to fix. I am not claiming to know why one card verifies at that clock
+and another does not; that is the tx-tooth question and it is the container's to route.
+
+### The arm is correctly labelled, and that fix is doing its job
+
+Every row stamps `arm=hs_failed` with `spi_hz=25000000` — the run is self-labelling as
+standard-speed, exactly as the 2026-08-24 three-branch repair intended. `crc_val=1
+crc_retries=0 crc_mismatch=0` on all 15 rows: **no CRC trouble whatsoever at 25 MHz.** This
+card is clean on our bus at standard speed and only fails at the negotiated clock.
+
+## 2. ⭐ STEP 2 — THE EDGE COLUMN IS COMPLETE, AND **BOTH ROWS ARE IDENTICAL**
+
+`SD_presence_matrix`, `ATTEMPTS = 5`, read-only. Seated cell exit 0 in 4 s.
+
+| Edge socket cell | status | `miso_held` | `cmd0_response` | `flush_extra` | n |
+|---|---|---|---|---|---|
+| **card SEATED** (healthy, `$300E_D3B0`) | 0 | **0** | **1** (5/5) | **0** | 5 |
+| **socket EMPTY** (warm) | −8 | **0** | **0** (0/10) | **0** | 10 |
+
+Transcript `tools/logs/SD_presence_matrix_260824-130644.log`.
+
+**`flush_extra` is 0 in BOTH rows. `miso_held` is 0 in BOTH rows.** By the vehicle's own
+criterion, written before the run — *"Both rows of a socket IDENTICAL → that socket cannot
+distinguish presence"* — **neither field distinguishes anything on the Edge socket.**
+
+**Only `cmd0_response` separates**, 5/5 against 0/10 — and that is precisely the field
+`initCard()` already uses to return `E_NO_CARD`. It is not new capability.
+
+## 3. ⭐ AND FOR THE WEDGE QUESTION SPECIFICALLY, ALL THREE STATES COLLAPSE
+
+Folding in session 19's wedged specimen `$0000_0E2F`. **Note the field convention:** the
+session-19 table logged *raw* `pinr(miso)`; `getLastInitProbe()` bit 0 is the inverted flag
+`miso_held := (pinr(miso) == 0)`. Normalised to raw MISO:
+
+| State | raw MISO after flush | `flush_extra` | `cmd0_response` |
+|---|---|---|---|
+| Healthy card seated (session 30) | **1** | **0** | 1 |
+| **Wedged** card present (session 19, `$0000_0E2F`) | **1** | **0** | **0** |
+| Socket **empty**, warm (session 30) | **1** | **0** | **0** |
+
+*** A WEDGED CARD AND A WARM EMPTY SOCKET ARE IDENTICAL ON ALL THREE CAPTURED FIELDS. ***
+`cmd0_response` separates a *healthy* card from both, which is what we already do; it cannot
+separate wedged from absent, because a wedged card by definition stops answering CMD0.
+
+**This is the direct answer to open question 5 on the Edge socket:** with the fields
+`getLastInitProbe()` captures today, present-vs-absent does **not** separate for the state
+`E_CARD_WEDGED` exists to name.
+
+**⚠ Two honest limits on that table.** The wedged row is **cross-session** — a different day
+and a different card — because `$0000_0E2F` is a live finding and outside any grant, so I
+could not re-measure it beside the others. And the **external adapter column is entirely
+unmeasured**, so this closes the Edge socket only, not the matrix.
+
+**Recommendation, verdict withheld per §3:** on Edge-socket evidence, neither `flush_extra`
+nor `miso_held` is adoptable, and D1 looks like it closes as a documented limitation with
+`E_CARD_WEDGED` staying unproduced. The container decides.
+
+## 4. State
+
+| Item | State |
+|---|---|
+| Baton | **flipped to container** — stage 4 is the container's named stop condition |
+| Driver / roster / buildable | `b868f7b` / `b868f7b` / `4322f8b` — unmoved; **no source touched** |
+| Tree | clean |
+| Step 1 | ✅ **STAGE 4**, deterministic 2/2 (5/5 campaign) |
+| Step 2 | **2 of 4 cells** — Edge column COMPLETE. External/empty + External/seated outstanding |
+| Step 2b tooth map | **NOT run** — held deliberately, see below |
+| Step 3 | not started; needs other healthy cards |
+| Bounce count | **1**, unchanged |
+
+**Why I held step 2b rather than running it.** It was runnable — card seated, permission
+standing, rested cell already banked — and §4 says not to skip runnable work. I held it
+because the container's brief named stage 4 as *"stop and say so immediately: that changes
+what the driver change contains,"* and a 20-minute tooth map is exactly the wrong thing to
+spend if stage 4 re-points what the map should look for. **The card is still seated and the
+map is ~20 min whenever you want it** — send the baton back and it runs immediately.
+
+**Offered, not taken:** (a) the power-on transient from session 30 §1 is still n=1;
+(b) the external-adapter column needs the adapter attached, which is a physical act.
