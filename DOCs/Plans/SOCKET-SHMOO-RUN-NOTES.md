@@ -8420,3 +8420,110 @@ so tier 3 would need an explicit grant that has not been given and was not reque
 **Next: the VIOLET-MARKED unit, identity only, then the PSN comparison.** Watching for a
 duplicate PSN per the sheet's live-experiment note.
 
+
+---
+
+# BENCH SESSION 25d — 2026-08-24 — STEP 6 + SESSION CLOSE. ✅ SESSION 25 COMPLETE.
+
+**Side: EXECUTING agent (Darwin).** **⚠ SUPERSEDES `BENCH SESSION 25c` as the entry point.**
+
+## *** THE BINDING — VIOLET-MARKED unit ***
+
+| | |
+|---|---|
+| **Physical handle in the socket** | **VIOLET MARK** |
+| **PSN** | *** **`$300E_D10C`** *** |
+| **Full Unique ID** | **`$AD_LX128_2.2_300ED10C_202602`** |
+| Silicon key | `$AD_LX128_2.2` — **identical to its twin, as expected** |
+| Everything else | `Longsys/Lexar LX128 SDXC 117GB [exFAT]`, SD 6.x rev 2.2, Class 10 U3 V30, 25 MHz, `cardWarnings() = $00`, mfd 2026/02 |
+| Transcript | `tools/logs/SD_card_identify_260823-233830.log` |
+
+Read-only. No mount, no write, no format. exFAT volume untouched.
+
+## ✅ THE LIVE EXPERIMENT: PSN SURVIVES AS A UNIQUE KEY
+
+| Unit | PSN |
+|---|---|
+| **UNMARKED** | `$300E_D3B0` |
+| **VIOLET** | `$300E_D10C` |
+| **Gap** | **676** (`0x2A4`) |
+
+*** DISTINCT. No duplicate. *** Same product, same silicon key, same manufacture month
+(2026/02), serials 676 apart in one `$300E_` block — **the closest-manufactured pair this
+campaign has ever seated, and PSN still separates them.** The sheet's stop condition (*"if
+these two read the same PSN, stop and hand back"*) **did not fire.**
+
+Both are also distinct from **all 27** catalogued Unique IDs. Neither has an existing
+record; both are owed one.
+
+## ⚠ BUT THE CENSUS FOUND A DUPLICATE ELSEWHERE — and it is NOT a uniqueness failure
+
+Checking the two new PSNs against the catalog, I ran a full census of the authoritative
+`**Unique ID:**` field across all card records. One PSN appears as the Unique ID of **two
+different records**:
+
+```
+000001C9   gigastone-00000-32gb.md
+000001C9   gigastone-00000-32gb-recert-2026-05-24.md
+```
+
+**Both are the SAME physical card** — `Gigastone 32GB SDHC`, `Disposition: retained` in
+both. It is a base record plus a 2026-05-24 re-certification record, not two units.
+
+*** So PSN uniqueness holds. What is broken is one-record-per-unit. *** It matters
+mechanically, not cosmetically: the bench's roster check is *"read the PSN, find the
+record"*, and this PSN returns **two** records. It is also the exact condition the sheet
+says the harvester now detects and **refuses to guess a winner** on — so this pair will
+trip it the next time both records are in scope. This is the mirror image of the already
+punch-listed `samsung-gd4qt-128gb.md` defect (two units in one file); here it is one unit
+in two files. **Container's to route.**
+
+> **Method note, recorded because I nearly filed a false alarm.** My first census grepped
+> every serial-shaped string and ran `uniq -d`, which flags any PSN that appears more than
+> once *inside its own record* — cross-references and designator blocks do that routinely.
+> It reported ten "duplicates", all spurious. The sound form extracts **one authoritative
+> `Unique ID:` per file, then looks for repeats across files.** That is the same trap the
+> sheet already records the container falling into when it built the roster (*"a naive
+> first-match extraction was tried and was wrong"*). It is worth a line in
+> `CATALOG-PROCEDURE.md` so the next person does not fall in a third time.
+
+## ✅ SESSION 25 — ALL SIX STEPS COMPLETE
+
+| # | Step | Result |
+|---|---|---|
+| 1 | Harvester shake-out | ✅ exit 0, card-name column populated, no field refused |
+| 2 | fsck pass-4 verification | ✅ **PASS — verdict correctly WITHHELD.** Closes the last open P3.2 item |
+| 3 | MISO card-in limb | ✅ Edge flat `32/32`; produced a lead, flagged confounded |
+| 4 | MISO empty limb | ✅ **clean null** — and it killed step 3's lead by its own control |
+| 5 | Lexar UNMARKED identity | ✅ `$300E_D3B0` bound to the mark |
+| 6 | Lexar VIOLET identity + compare | ✅ `$300E_D10C` — **distinct, PSN key holds** |
+
+## Carried to the container — nothing here is mine to decide
+
+1. **`REPEAT_10` is still unexercised** — the only path `c8a4353` edited. Offered; one long
+   run on a retained card closes it.
+2. **The external-socket card-in cell** — the one missing cell in the MISO matrix. Open Q5
+   cannot be closed for that socket without it. An **offer**, needs a physical change.
+3. **`$0000_01C9` has two records.** Route it.
+4. **`run_test.sh` mislabels `SD_fsck_pass4_verify`** as *"did NOT pass"* — its four errors
+   are the injected stimulus. A header note would stop someone reverting a good fix.
+5. **FSInfo-untouched rests on fsck's own repair counter.** An independent raw before/after
+   of sector 1 needs a vehicle that does not exist.
+6. **Run-sheet §8 defect** (session 25 §7): `SESSION STATE` + the `▶ P3.2` procedure still
+   sit above the live block and still order a finished parade.
+7. **Two Lexar records are owed**, and whether these join the Phase 4 gate or are catalogued
+   after the tag is **Stephen's scope call** — it decides when their one-shot rested state
+   gets spent.
+
+## State
+
+| Item | State |
+|---|---|
+| Baton | handed to **container** |
+| Session 25 | ✅ **COMPLETE, 6 / 6** |
+| P3.2 | ✅ COMPLETE — parade both geometries + fsck verification |
+| Driver | `b868f7b`, untouched all session |
+| Socket | **VIOLET Lexar still seated** — say if it should come out |
+| `pnut-term-ts` v1.0.4 | **8 hardware runs, zero terminal anomalies.** Still single invocations; the next sweep is the real test |
+| Bounce count | **1**, unchanged |
+
