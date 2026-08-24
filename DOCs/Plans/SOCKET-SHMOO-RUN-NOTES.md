@@ -9125,3 +9125,98 @@ the null being real rather than an artifact.
 | Rev-3 Edge empty | ⏸ owed, free at next card-out |
 | Format → file tier | ▶ next on this card |
 
+
+---
+
+# BENCH SESSION 27b — 2026-08-24 — ⛔⛔ A FAILED HIGH-SPEED NEGOTIATION SYSTEMATICALLY
+# SHIFTS EVERY SUBSEQUENT READ. DETERMINISTIC, AND IDENTICAL ON BOTH UNITS.
+
+**Side: EXECUTING agent (Darwin).** **⚠ SUPERSEDES `BENCH SESSION 27` as the entry point.**
+
+## 1. ⛔ CORRECTION TO MY OWN SESSION-26e §4 — I CALLED THIS NOISE. IT IS NOT.
+
+Session 26e reported unit 1's two arms as *"a free control… writes reproduce to 0.0–2 %,
+file reads and small reads swing 9–12 %"* and concluded **"reads are the noisy metric on
+this unit."** *** THAT CONCLUSION WAS WRONG. *** The reads are not noisy. They are
+**systematically displaced by the failed `-7` negotiation that precedes them.**
+
+**What exposed it:** unit 1's std-vs-HS runs differed by ~9–11 % on file reads, but unit 1's
+std run vs unit 2's std run agreed to **0.3 %**. Noise cannot be large within a unit and
+absent between units. So I ran the discriminating test — unit 2 **with** the HS flag.
+
+## 2. *** THE SIGNATURE REPRODUCES ACROSS TWO PHYSICAL CARDS, TO THE DECIMAL ***
+
+Both runs at `spi_hz=25000000`. The only difference is whether `attemptHighSpeed()` was
+called and returned `-7` first.
+
+| metric | unit 1 Δ | unit 2 Δ | |
+|---|---:|---:|---|
+| `file_read_262144` | **+10.7 %** | **+10.7 %** | identical |
+| `file_read_32768` | +8.9 % | +8.8 % | ±0.1 |
+| `file_read_131072` | +8.8 % | +8.7 % | ±0.1 |
+| `file_read_4096` | **−6.7 %** | **−6.7 %** | identical |
+| `raw_read_512` | **−12.0 %** | **−12.0 %** | identical |
+| `file_write_512` | +2.0 % | +3.0 % | |
+| `raw_write_16384` | +0.0 % | +0.1 % | |
+| `raw_write_32768` | +0.0 % | +0.1 % | |
+| `raw_read_32768` | −0.1 % | +0.1 % | |
+
+*** THREE METRICS MATCH TO THE DECIMAL ACROSS TWO DIFFERENT PHYSICAL CARDS. *** That is not
+run-to-run variance by any reading — it is a reproducible state change.
+
+**Its shape is specific, which is why it is not a clock effect:** large file reads get
+**faster**, small file reads and `raw_read_512` get **slower**, large transfers are
+untouched, and **writes barely move at all** (≤ 0.2 % on every raw write). A clock change
+would move everything in one direction. `getSPIFrequency()` reports 25 MHz in both cases.
+
+**I am not proposing a mechanism.** The clock is unchanged and that is all the transcript
+establishes; sampling phase, mode bookkeeping and cache state are all candidates and I
+cannot separate them here. **The driver docstring's claim is that `attemptHighSpeed()` is
+*"safe to call — will not break operation on failure (falls back to 25 MHz)"*. It does fall
+back, and nothing breaks. But it does not leave the read path where it found it.**
+
+## 3. 🔴 WHY THIS HITS PHASE 4 — THE RELEASE GATE — DIRECTLY
+
+**Phase 4 is two-armed and every catalog row carries read figures.** If a card's rows come
+from an HS-flagged run and another card's come from a standard run, *** their read columns
+carry a systematic ~9–11 % offset that has nothing to do with the cards. ***
+
+That is the same class of defect as the withdrawn −52 %: **a number whose two halves were
+not measured under the conditions the label claims.** Here it would not even be a
+mislabelling — both arms honestly say 25 MHz — it is that *attempting* the negotiation
+changes what is measured afterwards.
+
+**Consequence to decide (container's, not mine):** whether every card's standard arm must
+run **before** any high-speed attempt, whether the two arms need separate power-cycles or
+re-mounts, or whether the harvester must record which arm a row came from. **Every catalog
+row already harvested may need checking against this.**
+
+## 4. Also complete on the violet unit
+
+| Tier | Result |
+|---|---|
+| format | ✅ **FORMAT SUCCESSFUL**, 3_857_489 clusters — **identical geometry to unit 1** |
+| file tier, standard | ✅ `file_read_32768` 1128, `file_write_32768` 721, `file_write_512` 100 |
+| **instance comparison, file tier** | ✅ **all 15 metrics ≤ ±1.0 %, most ≤ ±0.3 %**; `file_write_32768` and `file_write_4096` identical to the digit |
+
+**Instance variance ≈ 0 now holds across BOTH tiers**, raw and file. The §2 finding does not
+disturb it — both units were compared std-to-std and HS-to-HS, never across.
+
+## 5. State
+
+| Item | State |
+|---|---|
+| Baton | handed to **container** |
+| Both Lexar units | tiers 1-3 complete, both arms, rested cells correctly banked |
+| **Instance variance** | ✅ **≈ 0 across raw and file tiers** |
+| **`-7` read displacement** | ⛔ **NEW FINDING — deterministic, cross-unit, hits Phase 4** |
+| My 26e "reads are noisy" | ⛔ **RETRACTED — it was this effect, not noise** |
+| D1 / rev-3 empty limb | ⏸ still owed, free at next card-out |
+| Driver | `b868f7b`, untouched all session |
+| Bounce count | **1**, unchanged |
+
+**Open and cheap:** does the same displacement appear on a card that declines *cleanly*
+(`ERROR(): 0`, e.g. a SanDisk Extreme)? That separates *"a failed negotiation displaces
+reads"* from *"any high-speed attempt displaces reads"*, and it decides how wide the Phase 4
+consequence is. Needs a card change — **an offer, not an action.**
+
