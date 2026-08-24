@@ -450,6 +450,58 @@ outside differs. That is the real reason the green highlighter rubbing off on 20
 mattered: not untidiness, but a catalogued card silently returning to the "record owed"
 pile with nothing to flag it.
 
+### The closed roster stops a card admitting ITSELF — it never outranks Stephen
+
+**Clarified 2026-08-24, because the container got this wrong three times in one session.**
+
+Two rules sit next to each other and look like they conflict:
+
+- **The standing grant:** *"any card in catalog is formattable but our known exceptions —
+  not our cards, dead cards, and our protected write-failing card."*
+- **Closing the set:** *a card whose PSN matched no roster entry does not inherit format
+  permission by being present; the roster closed when the grant was given.*
+
+*** THEY DO NOT CONFLICT. The second one governs a card that turns up; it says nothing
+about a card STEPHEN ADMITS. *** Admission to the catalog is his act, and once a card is
+admitted the standing grant covers it like any other catalogued card. The exemption list is
+what carves out — not the date the card arrived.
+
+**The failure it produced:** the two Lexar Silver Plus 128GB units were explicitly accepted
+into the catalog, and the container went on reporting *"no format permission, needs an
+explicit grant"* on three consecutive hand-backs — manufacturing a decision he had already
+made and asking him to make it again.
+
+**The test, when it is unclear:** *has Stephen admitted this card to the catalog?* If yes,
+the standing grant applies unless it is on the exemption list. If it merely appeared in the
+drawer, measure to the raw tier and stop. **Do not ask him to re-grant what the standing
+rule already covers** — a question that re-asks a settled decision costs the same attention
+as a real one and teaches him to skim.
+
+### Censusing serials: one authoritative field per file, never a grep
+
+**Third time this trap has been walked into, so it is written down.** A census that
+greps every serial-shaped string and pipes to `uniq -d` reports duplicates that are
+not duplicates: records routinely repeat their own PSN in cross-references,
+comparison tables and designator blocks. The bench's first attempt this way flagged
+**ten** collisions, all spurious.
+
+> **Extract exactly ONE `**Unique ID:**` per record file, then look for repeats
+> ACROSS files.** The PSN is field 4 of `MID_PNM_PRV_PSN_MDT`.
+
+The same trap produced a wrong answer when the Phase 4 roster was built — a naive
+first-match grep returned a **cross-referenced** serial from another card's table
+(`gigastone-astc-64gb` owns `00000F14`; the grep returned `$0001_B9D5`).
+`tools/harvest_catalog.sh` extracts this way for that reason.
+
+**What a real duplicate means:** the roster is keyed on PSN, so permission is a PSN
+question. Two *distinct units* sharing one PSN would mean the key is no longer unique
+and both need a second discriminator. **That has still never been observed** — the
+closest-manufactured pair yet seated (Lexar Silver Plus, same product, same month,
+serials 676 apart) separated cleanly.
+
+**What a duplicate usually means instead:** one physical card with two record files.
+Distinguish before raising an alarm.
+
 ### Closing the set, and one thing to watch
 
 A full-catalog sweep reads every roster card's PSN, so its byproduct is a census of the

@@ -7,9 +7,16 @@ background on a step.**
 **Goal:** certify v1.8.0 and produce a catalog measured on the driver that ships.
 **Gate:** nothing ships until the catalog sweep (Phase 4) has run on the shipping driver.
 
-**Re-planned 2026-08-22.** The campaign runs as phases. **Phase 1 is COMPLETE (2026-08-22) — P1.4-R
-included.** ▶ **You start at P3.2, the parade.** None of Phase 1 touches the
-driver. Step 6 became Phase 4 and does not run next. Steps 2, 3 and 5 below are closed
+**Re-planned 2026-08-22.** The campaign runs as phases. **Phase 1 is COMPLETE (2026-08-22)** and **Phase 3 / P3.2 is COMPLETE (2026-08-24)**.
+
+> ⭐ *** THERE IS EXACTLY ONE LIVE ENTRY POINT: THE NEWEST `Container hand-back` BLOCK. ***
+> **This opening paragraph will never name your next step again.** It named a finished
+> P1.4-R until session 21 caught it, then named a finished P3.2 until session 25 caught the
+> same class twice more — four instances of one defect, because several places in this
+> sheet claimed to say "what is next" and only one of them ever got updated. Now only the
+> hand-back does. Everything above it is background or status.
+
+None of Phase 1 touches the driver. Step 6 became Phase 4 and does not run next. Steps 2, 3 and 5 below are closed
 or deferred and are kept for status only.
 
 All commands run from `tools/`.
@@ -131,49 +138,78 @@ dispatch shape and the §5b carve-out below.
 | **Source SHA to run** | driver **`b868f7b`** — buildable has moved, see below |
 | **PROVE IT IN THREE LINES** | driver → **`b868f7b`** ✅ frozen · roster `src/regression-tests/` → **`b868f7b`** ✅ frozen · buildable → **`c8a4353`** ⚠ **MOVED, DELIBERATELY** |
 | ⚠ **THE BUILDABLE SHA MOVED AND THAT IS EXPECTED NOW** | `c8a4353` lands the instrument fixes you found plus three vehicles: the fsck pass-4 verifier, the MISO presence probe, and `-D REPEAT_10`. **The DRIVER and ROSTER did not move**, so P3.2's certification is untouched. The earlier "stop if any of the three moves" instruction applied to the parade, which is COMPLETE — it is spent, not violated |
-| **What changed** | *** THE WEDGE DISCRIMINATOR IS WITHDRAWN — your control killed it. *** `initCard()` returns `E_NO_CARD` unconditionally again, as before v1.8.0. `E_CARD_WEDGED` stays defined but **nothing produces it** |
-| **What it invalidated** | Driver and roster both moved, so the parade restarts. **This is the freeze** — no further driver change is planned before it |
-| **Roster** | **552** expected, unchanged |
-| **Resume at** | ▶ **P3.2 — THE PARADE**, both geometries, plus ONE verification (the fsck one). The `E_CARD_WEDGED` verification is **cancelled**: there is nothing left to verify |
+| **What changed** | `c8a4353` — instrument fixes and three vehicles. **No driver change since `b868f7b`** |
+| **What it invalidated** | **NOTHING.** `tools/` and a `UTILS/` vehicle are outside the certification scope |
+| ✅ **P3.2 IS COMPLETE — DO NOT RE-RUN IT** | **552 / 0 on BOTH geometries at `b868f7b`**, both exit 0, both audits clean, both independently re-summed — **plus the fsck pass-4 verification, PASSED** (session 25 step 2). Nothing in Phase 3 is outstanding |
+| **Resume at** | ▶ **See the newest `Container hand-back` block below.** This table no longer names a step — it kept ordering a finished parade twice, which is exactly the §8 failure the bench raised in sessions 21 and 25 |
 
-### ▶ P3.2 — the parade. THE DRIVER IS FROZEN AT `b868f7b`.
+### ✅ P3.2 — COMPLETE 2026-08-24. Status only; procedure collapsed per §9.
 
-```bash
-cd tools
-git log --oneline -1 -- src/micro_sd_fat32_fs.spin2    # must be b868f7b
-./check_doc_version.sh                                 # must exit 0
+**Both geometries 552 / 0 at `b868f7b`, both exit 0, both audits clean.**
+Arm 1 Amazon Basics `$3584_1E2E` (369 s) · arm 2 Gigastone HE 8GB `$0001_B9D5` (577 s).
+Transcripts `sweep_260823-193446.txt` and `sweep_260823-194816.txt`.
+**fsck pass-4 verification: PASS**, verdict correctly withheld — `SD_fsck_pass4_verify_260823-232353.log`.
 
-export BATON_FILE="$(git rev-parse --show-toplevel)/.claude/baton-round-16"
-export BATON_HOLDER=bench
-./run_regression.sh                                    # ⛔ run_in_background — see below
-```
+*The full procedure lived here and has been removed rather than demoted.* It was read as
+the next command twice after the parade finished. Git holds it; the observation log holds
+the results. **If a re-run is ever needed the command is `./run_regression.sh`, backgrounded,
+with `BATON_FILE`/`BATON_HOLDER` exported — and it needs a stated reason, because the
+existing transcripts are signable.**
 
-> ⛔ **RUN THE SWEEP BACKGROUNDED. IT DOES NOT FIT IN A FOREGROUND CALL.** The Bash
-> foreground ceiling is 600 s and the **8 sectors/cluster arm measured 594 s at 534
-> records**; at 552 it goes over. A foreground call is **killed mid-sweep**, which leaves
-> the card indeterminate and destroys the parade. This applies to a dispatched runner too
-> — and a runner starts a fresh shell, so **it must export those two variables itself** or
-> the sweep emits no heartbeats. *(Your own finding, 2026-08-24, before it cost a run.)*
 
-**Expect 552.** Then **one** targeted verification, not two:
+### Container hand-back, session 25 → 26 — ⭐ LIVE. PHASE 4 STARTS.
 
-**fsck pass-4 fix, on an ordinary roster card.** Arm `setTestFailSector()` to fail a FAT
-sector read, run `SD_FAT32_fsck`, and confirm the scan **withholds** its verdict: no
-`[OK] FAT1 and FAT2 in sync` after a failed read, no `Free clusters:` figure, FSInfo
-untouched. This is the `0e6dbb6` fix, still unexercised, and it has been scheduled rather
-than deferred since session 17.
+**Session 25 was 6/6 and everything you carried is closed or routed.** All four run-sheet
+stale-imperative instances fixed structurally — there is now **exactly one live entry point,
+this block**, and the P3.2 procedure is deleted rather than demoted. `run_test.sh`'s
+mislabel is warned about in the fsck vehicle's own header. `$0000_01C9`'s two records and
+the census method are punch-listed and in `CATALOG-PROCEDURE.md` respectively. Your
+instrument-provenance check on the parade was the right instinct and I have said so.
 
-> **The `E_CARD_WEDGED` verification is cancelled and needs no card.** Nothing returns
-> that code any more. `$0000_0E2F` is not needed this session and should stay out of the
-> rig — it remains an open-finding card.
+#### ⭐ DECIDED, so nobody asks again
 
-**⛔ CORRECTED 2026-08-24 — the buildable SHA will NOT move.** This paragraph used to
-promise that the harvester card-name column and `-D REPEAT_10` were being built in your
-wait window. **They were not** — session 20 went to the v9 skill reconcile instead. So
-nothing is in flight on the container side, and a static buildable SHA means nothing is
-wrong. **Driver and roster will not move either.** If either does, stop.
+- **The two Lexar Silver Plus units ARE in Phase 4.** Stephen accepted them into the
+  catalog; a catalog omitting the card he hunted for ships stale.
+- **THEY ARE FORMATTABLE.** Standing rule: every catalogued card is formattable except the
+  four named exemptions, and neither Lexar is one. **Do not request this grant.** I asked
+  three times for a decision already made; that was my error, not an open question.
+- **`REPEAT_10` shake-out: yes, take your own offer.** It is the one path `c8a4353` edited
+  and the one path the shake-out did not run.
 
-### Container hand-back, session 22e → 25 — ⭐ LIVE. NEXT BENCH SESSION, ORDERED.
+#### ▶ THE SESSION
+
+**Card line convention, new and binding on both of us:** every step names `NEW: <card>` /
+`retain` / `none`. **Nothing else about hardware state gets reported to Stephen** — no
+"still seated", no "can come out". Removal is implied by the next step's card line.
+
+| # | Step | NEXT CARD | Why |
+|---|---|---|---|
+| 1 | `SD_performance_benchmark -D REPEAT_10` | **NEW: Gigastone High Endurance 8GB** | Closes the unexercised path — **on a card whose rested state is long spent**, never on a pristine one. Long run; background it |
+| 2 | MISO probe **rev 2** | **retain** | Validates the new long-settle and post-flush arms before they ride along on Phase 4 |
+| 3 | MISO probe **rev 2**, empty limb | **none** | The post-flush arm is the one that matters — see below |
+| 4 | **Phase 4 begins:** identity → raw → format → file tier | **NEW: Lexar Silver Plus 128GB, unmarked** | Rested, and this is the pass that spends it. `-D REPEAT_3` first: run variance before instance variance |
+| 5 | Phase 4, same sequence | **NEW: Lexar Silver Plus 128GB, violet** | The n=2 instance comparison, judged against unit 1's own measured floor |
+
+**Step 3 is the real experiment.** Rev 1 sampled an idle bus and returned a null; the driver
+reads after 80–300 ms of clocking, and at *that* point session 19 measured clean separation
+(card 1 8/8, empty 0 3/3). Rev 2 adds settles out to 1 s and a post-flush arm reproducing
+`initCard()`'s conditions. **Prediction on record: empty crosses HIGH→LOW past 1 ms, card
+stays flat. If it does not cross, the mechanism is wrong and the null stands** — which
+closes D1 as a documented limitation, and that is a real result, not a failure.
+
+**On steps 4–5, the ordering rule that matters:** `-D REPEAT_3` on the first Lexar before
+comparing the two. Comparing instances before the run-to-run spread is known attributes run
+noise to units, and the spread cannot be borrowed from the Red — the procedure is explicit
+that a floor measured on one family is not a threshold for another.
+
+**Do not compare either Lexar to the Blue's 1,196 KB/s.** That figure is 2026-02-14,
+pre-v1.6.0, on the other instrument. Same-instrument same-session or it is not a comparison.
+
+**From here on the MISO probe rides along at every Phase 4 card change** — it needs no card
+for one limb and ~58 s for both sockets, so 26 cards turns an n=1 question into a dataset.
+It is in the arrival protocol; run it without being asked.
+
+### Container hand-back, session 22e → 25 — superseded, kept for context
 
 **P3.2 IS COMPLETE AND SIGNED OFF — 552 / 0 on both geometries at `b868f7b`, both exit 0,
 both audits clean, both independently re-summed.** Nothing about the parade is outstanding.
@@ -193,7 +229,7 @@ that is a finding, and the containment means it costs nothing either way.
 | **Physical handles** | one is **UNMARKED**, one carries a **VIOLET MARK**. That is the only way to tell them apart in the hand |
 | **Records** | **NEITHER EXISTS YET.** Both are owed |
 | **Roster** | **NOT ON IT.** They arrived after the roster closed |
-| **FORMAT PERMISSION** | ⛔ **NOT GRANTED.** None is inherited by being present — that is the whole point of a closed roster |
+| **FORMAT PERMISSION** | ✅ **GRANTED — they are in the catalog.** Stephen accepted both 2026-08-24, and the standing rule is that every catalogued card is formattable except the four named exemptions. Neither Lexar is one. **Do not ask him to re-grant this** |
 
 **THE LEXAR GROUP THESE TWO JOIN**, so the identity read can be placed immediately:
 
@@ -238,14 +274,17 @@ changed once while a serial cannot.
 
 #### ▶ THE SESSION, IN ORDER — the order is forced, not preferred
 
-| # | Step | Card | Why it is here and not elsewhere |
+**Each step names its card as `NEW` / `retain` / `none`. That is the only hardware line
+Stephen needs — removal is implied, never instructed.**
+
+| # | Step | NEXT CARD | Why it is here and not elsewhere |
 |---|---|---|---|
-| 1 | **Harvester shake-out** — `SD_performance_benchmark` → log → `harvest_catalog.sh` | Gigastone *(seated)* | **Hard-stop precondition:** never put a one-shot card through an instrument that has not run since it was edited. Uses a RETAINED card. Also the first `.4` observation. **The harvester has a NEW card-name column — if it refuses a field, STOP** |
-| 2 | **fsck pass-4 verification** | Gigastone | Closes the **last open P3.2 item**. Needs an ordinary roster card; this is one |
-| 3 | **MISO probe — card-in limb** | Gigastone | ~1 min, read-only |
-| 4 | **CARD OUT** → **MISO probe — empty-socket limb** | *none* | ⭐ The empty socket is free at a swap and expensive at any other moment. This is the whole D1 research question |
-| 5 | **Lexar — identity ONLY** | **UNMARKED** | No permission needed, no rested state spent. Say in the log that it is the unmarked one |
-| 6 | **Lexar — identity ONLY** | **VIOLET MARK** | Same. Then **compare the two PSNs** |
+| 1 | **Harvester shake-out** — `SD_performance_benchmark` → log → `harvest_catalog.sh` | **retain** | **Hard-stop precondition:** never put a one-shot card through an instrument that has not run since it was edited. Uses a RETAINED card. Also the first `.4` observation. **The harvester has a NEW card-name column — if it refuses a field, STOP** |
+| 2 | **fsck pass-4 verification** | **retain** | Closes the **last open P3.2 item**. Needs an ordinary roster card; this is one |
+| 3 | **MISO probe — card-in limb** | **retain** | ~1 min, read-only |
+| 4 | **MISO probe — empty-socket limb** | **none** | ⭐ The empty socket is free at a swap and expensive at any other moment. This is the whole D1 research question |
+| 5 | **Lexar — identity ONLY** | **NEW: Lexar Silver Plus 128GB, unmarked** | No permission needed, no rested state spent. Say in the log that it is the unmarked one |
+| 6 | **Lexar — identity ONLY** | **NEW: Lexar Silver Plus 128GB, violet** | Same. Then **compare the two PSNs** |
 | 7 | **Hand back** | — | Performance scope is decided with identity in hand, not before |
 
 **Step 6 is a live experiment, not bookkeeping.** *** WATCH FOR A DUPLICATE PSN. *** The
@@ -261,10 +300,9 @@ discriminator.
 - **No Lexar performance measurement.** That is where the one-shot rested state gets spent,
   and spending it needs their identity first *and* Stephen's decision on whether they join
   the Phase 4 gate or are catalogued after the tag. Both are open.
-- **No format.** A 128 GB SDXC will almost certainly arrive **exFAT**, and this driver is
-  FAT32-only — so tier 3 needs a format and therefore an explicit grant. Tiers 1 and 2
-  (identity, raw throughput) need no filesystem at all and produce a publishable row on
-  their own.
+- **Format is available whenever tier 3 is wanted** — both are catalogued, so the standing
+  grant covers them. They arrived exFAT and this driver is FAT32-only, so tier 3 needs one.
+  Tiers 1 and 2 need no filesystem and produce a publishable row without it.
 - **No re-parade.** See above.
 
 ### Container response, session 22c → 24 — superseded, kept for context
@@ -1065,7 +1103,7 @@ spanning two driver versions.
 - [~] **PHASE 3 — parade PASSED 552 / 0 both geometries at `062165e` (2026-08-23), now VOID as certification** because the driver moved on (via `4f7af79`, now `b868f7b`). Historical record, not an instruction. Stands as evidence the Phase 2 bundle passes
 - [x] **P3.1-M — COMPLETE, session 19 (2026-08-23).** The measurement run that produced the inverted-discriminator finding. `$0000_0E2F` is **out of the rig** and stays out
 - [x] **P3.1-F — CLOSED by WITHDRAWAL, not by fix (`b868f7b`).** The discriminator measured inverted, so it was removed rather than repaired. Nothing is outstanding here
-- [ ] ▶ **P3.2 — YOUR NEXT COMMAND.** **ONE parade**, both geometries, **expect 552**, plus **ONE** verification: the fsck pass-4 fix on an ordinary roster card. *** The `E_CARD_WEDGED` verification is CANCELLED and `$0000_0E2F` is NOT needed *** — nothing produces that code any more
+- [x] ✅ **P3.2 — COMPLETE 2026-08-24.** 552 / 0 both geometries at `b868f7b`, both exit 0, both audits clean **plus the fsck pass-4 verification PASSED**. Nothing in Phase 3 outstanding
 - [ ] **P4-PRE** — Stephen's capacity question, folded into the EVO 64 GB / 32 GB units' Phase 4 passes. Rested-first, `-D REPEAT_5`, identity before anything
 - [ ] **Directory GROWTH** — the complete fix for `E_DIR_FULL`; only the error contract shipped. Punch-listed, deliberately out of the v1.8.0 bundle
 - [ ] **Two test facilities** — `setTestFileAttributes()` and a full-directory builder, without which `E_FILE_PROTECTED` and `E_DIR_FULL` cannot have their PRODUCE paths exercised. Punch-listed

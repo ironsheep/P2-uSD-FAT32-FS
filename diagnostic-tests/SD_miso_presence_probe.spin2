@@ -72,6 +72,48 @@
 '' configures the pin itself, exactly as a fixed driver would, and touches no driver state --
 '' so it answers the question without spending a certification.
 ''
+'' *** REVISION 2, 2026-08-24 — THE FIRST VERSION MEASURED THE WRONG POINT. ***
+''
+'' Revision 1 returned a clean null on the Edge socket: card-in and empty read 32/32 in all
+'' twenty cells. That result is real, and it is NOT the driver's question, because this
+'' probe sampled an IDLE BUS and the driver does not.
+''
+''     initCard() reads MISO after RECOVERY_FLUSH_CLKS toggles of SCK, plus up to
+''     RECOVERY_BUSY_TIMEOUT_CLKS more, each edge wrapped in waitus(10).
+''     *** THAT IS ROUGHLY 80 TO 300 MILLISECONDS OF BUS ACTIVITY. ***
+''     Revision 1's longest settle was 1 ms. Three orders of magnitude short.
+''
+'' And at the driver's real sample point the two states DO separate. Session 19, same Edge
+'' socket, same pin configuration:
+''
+''     wedged card present  ->  MISO 1   (8/8)
+''     socket empty         ->  MISO 0   (3/3)
+''
+'' *** SO THE TWO SESSIONS DO NOT CONTRADICT EACH OTHER. THEY MEASURED DIFFERENT POINTS. ***
+'' Idle: both HIGH, no separation. After the flush: clean separation, 11/11 -- and INVERTED
+'' relative to what the driver's code assumed, which is why the withdrawn discriminator
+'' scored 0/11 rather than 11/11.
+''
+'' CANDIDATE MECHANISM, AND THIS PROBE IS BUILT TO FALSIFY IT
+''
+'' An unloaded Edge socket may read HIGH initially and DECAY LOW over hundreds of
+'' milliseconds, while a seated card actively holds the line HIGH indefinitely. That single
+'' shape explains both sessions exactly. It predicts something specific and checkable: with
+'' long settle times the EMPTY socket crosses from HIGH to LOW somewhere past 1 ms, and the
+'' CARD-IN case never crosses at all.
+''
+'' *** IF THE EMPTY SOCKET DOES NOT CROSS, THE MECHANISM IS WRONG AND THE NULL STANDS. ***
+'' That is a real result too, and it is the one that closes D1 as a documented limitation.
+'' Do not go looking for a fourth story to fit the data.
+''
+'' Revision 2 adds two arms and changes nothing else:
+''
+''   1. LONG SETTLES -- 10 ms, 100 ms, 300 ms, 1 s, alongside the original three. This is
+''      where a decay would show, and where revision 1 could not have seen one.
+''   2. A POST-FLUSH ARM -- reproduces initCard()'s actual sample point by clocking SCK
+''      with CS high before reading, so the driver's own conditions are measured rather
+''      than approximated.
+''
 '' WHAT IT MEASURES
 ''
 '' The full cross product on MISO, with CS deasserted throughout:
@@ -123,6 +165,20 @@ CON
      ' immediate sample would miss entirely.
      SETTLE_US_SHORT = 10
      SETTLE_MS_LONG  = 1
+
+     ' Long settles. A decay over hundreds of ms is invisible to a 1 ms window, and the
+     ' driver's own sample point sits at 80-300 ms of bus activity.
+     ' waitms() overflows silently past ~6_100 ms at 350 MHz, so every value here stays far
+     ' below that -- see SD_wedge_recovery_probe's header for what that bug cost once.
+     SETTLE_MS_10    = 10
+     SETTLE_MS_100   = 100
+     SETTLE_MS_300   = 300
+     SETTLE_MS_1000  = 1000
+
+     ' Post-flush arm: reproduce initCard()'s conditions rather than approximate them.
+     ' The driver clocks RECOVERY_FLUSH_CLKS as a baseline with waitus(10) around each edge.
+     FLUSH_CLKS      = 4096
+     FLUSH_HALF_US   = 10
 
      ' How many times to read the pin at each cell. A floating input can be unstable; one
      ' sample cannot tell "settled low" from "noisy". Reported as ones-out-of-N.
@@ -221,8 +277,8 @@ PRI idleTheBus()
 PRI sweepSocket() | dir, mode, order
 
     debug(" ")
-    debug("  DIR  ORDER            MODE               imm     +10us    +1ms")
-    debug("  ---  ---------------  -----------------  ------  ------  ------")
+    debug("  DIR  ORDER            MODE               imm     +10us   +1ms    +10ms   +100ms  +300ms  +1s")
+    debug("  ---  ---------------  -----------------  ------  ------  ------  ------  ------  ------  ------")
 
     repeat dir from 0 to 1
         repeat order from 0 to 1
@@ -230,7 +286,10 @@ PRI sweepSocket() | dir, mode, order
                 measureCell(dir, order, mode)
         debug(" ")
 
-PRI measureCell(dir, order, mode) | sImm, sShort, sLong, p_name
+    ' The arm that actually answers the driver's question.
+    sweepPostFlush()
+
+PRI measureCell(dir, order, mode) | sImm, sShort, sLong, s10, s100, s300, s1000, p_name
 ' One cell of the cross product: configure, then sample at three settle points.
 '
 ' ORDER IS SWEPT DELIBERATELY. The driver does pinf() THEN WRPIN(); P2KB's example does
@@ -249,15 +308,71 @@ PRI measureCell(dir, order, mode) | sImm, sShort, sLong, p_name
         applyMode(mode)
         setDir(dir)
 
+    ' Settles are CUMULATIVE -- each wait adds to the last, so the columns read as a
+    ' timeline from configuration rather than as seven independent samples. A decay shows
+    ' up as a row that starts high and walks down; a driven level stays flat across all
+    ' seven. That difference is the whole experiment.
     sImm := sampleOnes()
     waitus(SETTLE_US_SHORT)
     sShort := sampleOnes()
     waitms(SETTLE_MS_LONG)
     sLong := sampleOnes()
+    waitms(SETTLE_MS_10)
+    s10 := sampleOnes()
+    waitms(SETTLE_MS_100)
+    s100 := sampleOnes()
+    waitms(SETTLE_MS_300)
+    s300 := sampleOnes()
+    waitms(SETTLE_MS_1000)
+    s1000 := sampleOnes()
 
     p_name := @modeName + (mode * 18)
 
-    debug("   ", udec_(dir), "   ", zstr_(orderName(order)), "  ", zstr_(p_name), "  ", udec_(sImm), "/32   ", udec_(sShort), "/32   ", udec_(sLong), "/32")
+    debug("   ", udec_(dir), "   ", zstr_(orderName(order)), "  ", zstr_(p_name), "  ", udec_(sImm), "/32   ", udec_(sShort), "/32   ", udec_(sLong), "/32   ", udec_(s10), "/32   ", udec_(s100), "/32   ", udec_(s300), "/32   ", udec_(s1000), "/32")
+
+PRI sweepPostFlush() | dir, mode, before, after
+
+' *** THE ARM THAT REPRODUCES initCard()'s ACTUAL SAMPLE POINT. ***
+'
+' Revision 1 measured an idle bus and returned a null. The driver does not read an idle
+' bus: it reads after clocking SCK with CS HIGH for thousands of edges. Session 19 measured
+' clean separation at that point (card 1, 8/8; empty 0, 3/3) while revision 1 measured none
+' at idle -- so the flush is the variable, and this arm is the one that isolates it.
+'
+' Config order here matches the driver exactly: pinf/pinh, then WRPIN P_HIGH_15K.
+
+    debug(" ")
+    debug("  POST-FLUSH ARM -- reproduces initCard()'s sample point")
+    debug("  (", udec_(FLUSH_CLKS), " SCK edges, CS HIGH, waitus(", udec_(FLUSH_HALF_US), ") per half)")
+    debug(" ")
+    debug("  DIR  MODE               before   after")
+    debug("  ---  -----------------  ------   ------")
+
+    repeat dir from 0 to 1
+        repeat mode from 0 to 4
+            pinclear(misoPin)
+            waitus(SETTLE_US_SHORT)
+            setDir(dir)
+            applyMode(mode)
+            waitms(SETTLE_MS_LONG)
+            before := sampleOnes()
+
+            flushBus()
+            after := sampleOnes()
+
+            debug("   ", udec_(dir), "   ", zstr_(@modeName + (mode * 18)), "  ", udec_(before), "/32    ", udec_(after), "/32")
+    debug(" ")
+
+PRI flushBus() | idx
+' initCard() step 3's baseline flush: clock SCK with CS deasserted. MISO is NOT touched --
+' that is the point. Whatever the flush does to the line, it does it without this probe
+' reconfiguring anything mid-measurement.
+
+    repeat idx from 1 to FLUSH_CLKS
+        pinh(sckPin)
+        waitus(FLUSH_HALF_US)
+        pinl(sckPin)
+        waitus(FLUSH_HALF_US)
 
 PRI setDir(dir)
 ' DIR=0 is pinf() -- what the driver does today, and per P2KB's WRPIN entry it disables the
