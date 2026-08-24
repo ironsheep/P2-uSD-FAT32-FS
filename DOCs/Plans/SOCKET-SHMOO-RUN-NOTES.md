@@ -7690,3 +7690,132 @@ roster, so the grant is available to give — it simply has not been given this 
 **This is a crossing that needs Stephen** — the metric the overlay says should trend to
 zero. It is unavoidable: no protocol change can seat a card.
 
+
+---
+
+# BENCH SESSION 22b — 2026-08-24 — P3.2 ARM 1 (64 sec/clus): 552/0, BUT §4.4 STOP
+# — THE HARNESS CALLED A PASSING SUITE "NEVER EXECUTED"
+
+**Side: EXECUTING agent (Darwin).** **⚠ SUPERSEDES `BENCH SESSION 22` as the entry point.**
+
+**Stephen cleared the run and seated the card** (*"you have amazon basics card, can format"*).
+Session FORMAT grant given and exercised. Baton held by bench throughout.
+
+## 1. Provenance
+
+| | |
+|---|---|
+| Card | **Amazon Basics microSD XC I (10) U3 A2 V30, 64GB** — identity read **read-only BEFORE any write**: `SN:$3584_1E2E`, matches the FORMATTABLE roster entry. Silicon `$AD_USD00_2.0` (Longsys/Lexar USD00), 58GB SDXC, FAT32 |
+| Geometry | **64 sectors/cluster** — arm 1 of 2 |
+| Driver | `b868f7b` ✅ · roster `b868f7b` ✅ · buildable `b868f7b` ✅ |
+| Tree stamp | `v1.7.0-153-g8d38dbc-dirty` — **`Source: b868f7b`, dirty stamp is DOCUMENTATION ONLY.** The 2026-08-21 provenance repair behaved correctly |
+| Transcript | `tools/logs/sweep_260823-184051.txt` |
+| Method | **bare `./run_regression.sh`**, backgrounded per the 600 s rule, `BATON_FILE`/`BATON_HOLDER` exported |
+
+**Wall clock 377 s** (+21 s reformats) — comfortably inside the ceiling on this arm, as
+predicted. Closing audit **OK (23/23)**. Card left operational.
+
+## 2. The numbers
+
+**`TOTAL 552 0 377s`** — the predicted 552, zero failures.
+
+**But `run_regression.sh` exited 1**, and the summary carries:
+
+```
+INFRASTRUCTURE FAILURES (1) — suite never executed,
+retried once and still failed to download. NOT a driver result:
+  - SD_RT_async_tests
+```
+
+## 3. ⛔ §4.4 — THE INSTRUMENT CONTRADICTS ITSELF. `SD_RT_async_tests` DID EXECUTE.
+
+**The row says `- - 6s INFRA`. Its own log says it ran to completion and passed.**
+
+`logs/SD_RT_async_tests_260823-185051.log`, written *during* this sweep:
+
+```
+[2026-08-23T18:50:50.641] Cog0  * 13 Tests - Pass: 13, Fail: 0
+[2026-08-23T18:50:51.142] [SYSTEM] End marker "END_SESSION" detected
+```
+
+Both in-sweep attempts (18:50:48 and 18:50:51) produced complete 6896-byte logs with a
+full 13/13 pass and a clean `END_SESSION`. **`run_test.sh` returned exit 2 — "the binary
+never reached the P2" — for two runs that demonstrably reached it and finished.**
+
+### §4.1 confirming re-run — NOT reproducible in isolation
+
+| Attempt | `run_test.sh` exit | Log |
+|---|---|---|
+| standalone 1 | **0** | 13 Tests - Pass: 13, Fail: 0 |
+| standalone 2 | **0** | 13 Tests - Pass: 13, Fail: 0 |
+
+**Intermittent, not deterministic — 2/2 in-sweep, 0/2 standalone.** The *suite* is
+healthy; the *download-success detection* misfires. Recorded per §4.1 because
+deterministic and intermittent route to different diagnoses.
+
+**Consequence as it stands:** the arm's data is substantively complete — 27 suites
+reported plus async's own logged 13/13 — but the harness exited 1 and labelled a passing
+suite as never-run. Under §4.4 that halts this `CERTIFICATION_UNIT`. **I am not calling
+the arm's standing; that is the container's (§3).**
+
+## 4. ⛔⛔ THE LATENT DEFECT IS WORSE THAN THE ONE THAT FIRED — and it is a RELEASE-GATE
+## HAZARD. Proven from source; no reproduction needed.
+
+`run_regression.sh:1229`
+
+```bash
+LATEST_LOG=$(ls -t "$LOG_DIR/${BASENAME}_"*.log 2>/dev/null | head -1)
+```
+
+**Nothing binds that log to the current run.** It is "newest file whose name starts with
+this suite" — across all history in `tools/logs/`.
+
+`run_regression.sh:1308`
+
+```bash
+TOTAL_PASS=$((TOTAL_PASS + SUITE_PASS))
+```
+
+**That accumulate is OUTSIDE the state classification** — it runs for `ok`, `fail` *and*
+`infra` alike.
+
+**Compose them.** On a *genuine* download failure no new log is written, so `ls -t`
+returns **a previous session's log**, the parse succeeds against stale content, and that
+old run's passes are added to `TOTAL_PASS`. The row honestly prints `- -`; **the TOTAL
+silently reads full.**
+
+*** THE RUN SHEET SAYS "EXPECT 552". AN INCOMPLETE PARADE WOULD PRINT EXACTLY 552. ***
+A reader checking the headline number sees the expected figure and certifies a driver on
+27 of 28 suites. The one line that would contradict it is 13 lines further down.
+
+**Today the accident ran the other way** — the log `ls -t` picked happened to be from
+this run, which is *why* the total is right. That is luck, not design.
+
+This is the class already in this project's memory as *"prove every health gate can
+FAIL"*: a check that structurally cannot report the illness it exists to catch.
+
+**Not fixed here — `tools/` is authoring custody.** Two candidate repairs, offered as
+data, not design: bind the parse to a log newer than this suite's start time, and move
+the accumulate inside the `ok`/`fail` branches so `infra` contributes nothing.
+
+## 5. Also owed, unchanged: the invocation stamp still does not exist
+
+The container's own suggested fix for *"was 535 measured bare or with `--clean-each`?"*
+was never built; `grep -i invocation run_regression.sh` finds nothing. I ran the **bare**
+form, matching both the sheet and how 535 was taken, so this arm is comparable — but the
+transcript still does not record its own command line and the ambiguity survives.
+
+## 6. State
+
+| Item | State |
+|---|---|
+| Baton | `holder: bench`, **held** — this is a §4.4 hand-back to the container |
+| Arm 1 (64 sec/clus) | **552 / 0, audit 23/23** — data complete; **standing is the container's call** |
+| Arm 2 (8 sec/clus) | ⛔ **NOT RUN.** Deliberately not started: measuring more with an instrument that mislabels is not evidence |
+| Card | Amazon Basics `$3584_1E2E`, **left operational**, still seated |
+| Bounce count | **1**, unchanged — per Stephen 2026-08-24, card requests and precondition stops do not count; only a rejected brief does |
+
+**What I did NOT do:** did not edit `tools/` or any source; did not run arm 2; did not
+call the arm's certification standing; did not request the Gigastone (pointless until the
+instrument is settled).
+
