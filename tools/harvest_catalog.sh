@@ -32,17 +32,19 @@ set -uo pipefail
 
 WANT_CAPABILITY=1
 WANT_THROUGHPUT=1
+WANT_CENSUS=1
 
 case "${1:-}" in
-    --capability) WANT_CAPABILITY=1; WANT_THROUGHPUT=0; shift ;;
-    --throughput) WANT_CAPABILITY=0; WANT_THROUGHPUT=1; shift ;;
+    --capability) WANT_CAPABILITY=1; WANT_THROUGHPUT=0; WANT_CENSUS=0; shift ;;
+    --throughput) WANT_CAPABILITY=0; WANT_THROUGHPUT=1; WANT_CENSUS=0; shift ;;
+    --census)     WANT_CAPABILITY=0; WANT_THROUGHPUT=0; WANT_CENSUS=1; shift ;;
     -h|--help)
-        echo "Usage: $0 [--capability|--throughput] <log>..."
+        echo "Usage: $0 [--capability|--throughput|--census] <log>..."
         exit 0 ;;
 esac
 
 if [[ $# -eq 0 ]]; then
-    echo "Usage: $0 [--capability|--throughput] <log>..." >&2
+    echo "Usage: $0 [--capability|--throughput|--census] <log>..." >&2
     exit 2
 fi
 
@@ -109,7 +111,7 @@ if [[ -d "$CARD_DIR" ]]; then
     fi
 fi
 
-awk -v want_cap="$WANT_CAPABILITY" -v want_thr="$WANT_THROUGHPUT" -v namemap="$NAME_MAP" '
+awk -v want_cap="$WANT_CAPABILITY" -v want_thr="$WANT_THROUGHPUT" -v want_cen="$WANT_CENSUS" -v namemap="$NAME_MAP" '
 BEGIN {
     # PSN -> name, loaded from the card records. A PSN with no record resolves to "-"
     # rather than to a guess: an unnamed row is a record we owe, and it should read that
@@ -291,6 +293,40 @@ function numfield(line, name,   raw) {
         thr_crcr[key]   += numfield($0, "crc_retries") + 0
         thr_crcm[key]   += numfield($0, "crc_mismatch") + 0
         thr_crcv[key]    = crcstate(thr_crcv[key], field($0, "crc_val"))
+    } else if (instr == "census") {
+        op = field($0, "op")
+        if (op == "capability") {
+            if (!(card in cen_seen)) { cen_seen[card] = 1; cen_order[++cen_n] = card }
+            cen_silicon[card] = silicon
+            cen_psn[card]     = bare_psn
+            cen_hsok[card]    = numfield($0, "hs_ok")
+            cen_hserr[card]   = numfield($0, "hs_err")
+            cen_hsact[card]   = numfield($0, "hs_active")
+            cen_hshz[card]    = numfield($0, "hs_hz")
+            cen_permwp[card]  = numfield($0, "perm_wp")
+            cen_tmpwp[card]   = numfield($0, "tmp_wp")
+            cen_warn[card]    = numfield($0, "warnings")
+            cen_caps[card]    = numfield($0, "caps")
+            cen_miso[card]    = numfield($0, "miso_held")
+            cen_resp[card]    = numfield($0, "cmd0_resp")
+            cen_flush[card]   = numfield($0, "flush_extra")
+            cen_crcr[card]    = numfield($0, "crc_retries")
+            cen_crcm[card]    = numfield($0, "crc_mismatch")
+        } else if (op == "raw_read") {
+            rk = card SUBSEP field($0, "range") SUBSEP numfield($0, "bytes")
+            cen_us[rk] = numfield($0, "us")
+            cen_ok[rk] = numfield($0, "ok")
+        } else {
+            unknown_op[instr "/" op]++
+        }
+    } else {
+        # *** NO SILENT DROPS. ***
+        # Until 2026-08-24 an unrecognised instr= fell through every branch and was
+        # discarded with no counter and no message, so a whole sweep could emit good
+        # rows, harvest to an empty table, and exit 0. That is a false green in the one
+        # instrument whose job is to prevent them, and it is the same defect class as
+        # the run_test.sh CR-1/CR-2 and run_regression.sh repairs.
+        unknown_instr[instr]++
     }
     next
 }
@@ -317,8 +353,73 @@ END {
     if (orphans > 0)
         printf "note: %d CATALOG-ROW line(s) had no preceding CATALOG-CARD and were skipped\n\n", orphans > "/dev/stderr"
 
+    n_unknown = 0
+    for (u in unknown_instr) {
+        printf "WARNING: %d row(s) carried an unrecognised instr=%s and were NOT harvested\n", unknown_instr[u], u > "/dev/stderr"
+        n_unknown += unknown_instr[u]
+    }
+    for (u in unknown_op) {
+        printf "WARNING: %d row(s) carried an unrecognised op for %s and were NOT harvested\n", unknown_op[u], u > "/dev/stderr"
+        n_unknown += unknown_op[u]
+    }
+    if (n_unknown > 0 && cap_n == 0 && thr_n == 0 && cen_n == 0) {
+        print "" > "/dev/stderr"
+        print "No table emitted: every row carried an unrecognised instrument." > "/dev/stderr"
+        exit 1
+    }
+
     print "**All figures measured on driver v" onever ".**"
     print ""
+
+    if (want_cen && cen_n > 0) {
+        print "### Card capability census (read-only)"
+        print ""
+        print "Measured, not claimed. A CSD TRAN_SPEED figure does not predict this: every"
+        print "Lexar in this drawer declares 25 MHz and one of them negotiates 43_750 kHz"
+        print "anyway. HS is what the card and this driver actually did together."
+        print ""
+        print "HS values: **yes** the switch and the verify read both passed. **stage4** the"
+        print "card switched and OUR verify read failed, which is a driver-side candidate."
+        print "**decline** the card refused CMD6 cleanly with err=0. **fail** it could not be asked."
+        print ""
+        print "| Card | Silicon key | Card ID | HS | at | err | WP perm/tmp | warn/caps | miso/resp/flush | CRC r/m |"
+        print "|---|---|---|---|---|---|---|---|---|---|"
+        for (i = 1; i <= cen_n; i++) {
+            k = cen_order[i]
+            if (cen_hsok[k] + 0 == 1)       verdict = "**yes**"
+            else if (cen_hsact[k] + 0 == 1) verdict = "**stage4**"
+            else if (cen_hserr[k] + 0 == 0) verdict = "decline"
+            else                            verdict = "fail"
+            at = (cen_hsok[k] + 0 == 1) ? sprintf("%d kHz", cen_hshz[k] / 1000) : "-"
+            printf "| %s | `%s` | `%s` | %s | %s | %s | %s/%s | $%02x/$%02x | %s/%s/%s | %s/%s |\n", \
+                nameof(cen_psn[k]), cen_silicon[k], k, verdict, at, cen_hserr[k], \
+                cen_permwp[k], cen_tmpwp[k], cen_warn[k], cen_caps[k], \
+                cen_miso[k], cen_resp[k], cen_flush[k], cen_crcr[k], cen_crcm[k]
+        }
+        print ""
+        print "#### Read timing, three cold ranges -- A to B is the CONTROL"
+        print ""
+        print "A to B has NOTHING between the two reads, so it is the run-to-run floor for"
+        print "that card. B to C carries the high-speed attempt. **A B-to-C shift only means"
+        print "something if it exceeds A-to-B.** Without that control the tool would"
+        print "manufacture the displacement it exists to measure."
+        print ""
+        print "| Card | 512B A/B/C us | 32K A/B/C us | A-to-B 32K | B-to-C 32K |"
+        print "|---|---|---|---|---|"
+        for (i = 1; i <= cen_n; i++) {
+            k = cen_order[i]
+            a32 = cen_us[k SUBSEP "A" SUBSEP 32768] + 0
+            b32 = cen_us[k SUBSEP "B" SUBSEP 32768] + 0
+            c32 = cen_us[k SUBSEP "C" SUBSEP 32768] + 0
+            ab = (a32 > 0) ? sprintf("%+.1f%%", (b32 - a32) * 100.0 / a32) : "-"
+            bc = (b32 > 0) ? sprintf("%+.1f%%", (c32 - b32) * 100.0 / b32) : "-"
+            printf "| %s | %s/%s/%s | %d/%d/%d | %s | %s |\n", \
+                nameof(cen_psn[k]), \
+                cen_us[k SUBSEP "A" SUBSEP 512], cen_us[k SUBSEP "B" SUBSEP 512], cen_us[k SUBSEP "C" SUBSEP 512], \
+                a32, b32, c32, ab, bc
+        }
+        print ""
+    }
 
     if (want_cap && cap_n > 0) {
         print "### Card capability (random access)"
@@ -358,7 +459,10 @@ END {
         print ""
     }
 
-    if (cap_n == 0 && thr_n == 0)
+    # Census rows count here too. Before 2026-08-24 this tested only cap_n and thr_n, so a
+    # pure-census harvest printed a full table underneath the words "No CATALOG-ROW lines
+    # found" -- a message contradicting the output directly below it.
+    if (cap_n == 0 && thr_n == 0 && cen_n == 0)
         print "No CATALOG-ROW lines found in these logs." > "/dev/stderr"
 }
 ' "$@"
