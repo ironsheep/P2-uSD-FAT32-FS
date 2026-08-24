@@ -9802,3 +9802,133 @@ suite-shaped proxy for it.
 **Offered, not taken:** the in-HS band for THIS card is the measurement that would settle
 §2, and it needs an instrument change — a sweep arm that enters HS with the verify read
 bypassed or tolerated. That is a driver/instrument change and therefore the container's.
+
+---
+
+# BENCH SESSION 32 — 2026-08-24 — 🔴 **THE SHAKE-OUT CAUGHT ONE.** THE `stage4`
+# VERDICT IS **STRUCTURALLY UNREACHABLE**: EVERY STAGE-4 CARD WOULD PUBLISH "COULD NOT BE ASKED"
+
+**Side: EXECUTING agent (Darwin).** **⚠ SUPERSEDES `BENCH SESSION 31` as the entry point.**
+
+Card: **Lexar Silver Plus 128GB (unmarked)** `$300E_D3B0`, retained from session 30b — not
+re-seated, no card swap this session. Driver `b868f7b`, roster `b868f7b`, buildable
+**`8f38da8`** (instrument-only). Tree clean. Read-only; rested cell untouched.
+
+**This is exactly the run the overlay's fourth hard stop demands** — shake a never-run
+instrument out on a *retained* card, through the harvester, before any one-shot is seated.
+**It paid for itself on the first pass.**
+
+## 1. ✅ What passed
+
+| Check | Result |
+|---|---|
+| Vehicle emits `CATALOG-CARD:` + **7** `instr=census` rows | ✅ 1 + 7, exactly as specified |
+| `harvest_catalog.sh --census` renders two tables | ✅ both rendered |
+| Harvester stderr | ✅ **empty**, 0 bytes, RC=0 |
+| `perm_wp` / `tmp_wp` | ✅ **`0 / 0`** — first CSD write-protect read this project has taken on any card |
+| `run_test.sh` exit-4 repair | ✅ run returned **0**; no terminal anomaly on this vehicle |
+
+Transcript `tools/logs/SD_card_census_260824-134946.log`.
+
+**And the three-range control worked, with a negative result worth having.** A→B (control,
+nothing in between) = **−0.8 %**; B→C (spans the HS attempt) = **+0.0 %**. B→C does **not**
+exceed A→B, so **the read displacement did NOT reproduce on this card**. Session 29 measured
+it deterministically on both Silver units; this instrument, on this unit, does not see it.
+Recorded as an observation — the two runs differ in vehicle and in what surrounds the reads,
+and reconciling them is the container's.
+
+## 2. 🔴 THE BLOCKER — `stage4` CAN NEVER BE EMITTED
+
+**The harvester rendered `HS = fail` for this card.** Its own legend, printed directly above
+the table, defines that as *"it could not be asked."* But we know independently — session 30b,
+deterministic 3/3 then 2/2 today, **5/5 with the `-D SD_DBG_HSPEED` stage trace** — that this
+card **was** asked, said **yes**, **switched**, and then our verify read failed. By the
+harvester's own definition that is **`stage4`**.
+
+**The chain reports the opposite of the truth, and the cause is structural, not a typo.**
+
+Harvester verdict ladder (`harvest_catalog.sh` L389-392):
+
+```awk
+if      (hs_ok  == 1) verdict = "**yes**"
+else if (hs_act == 1) verdict = "**stage4**"      <-- keyed on hs_active
+else if (hs_err == 0) verdict = "decline"
+else                  verdict = "fail"
+```
+
+Vehicle (`SD_card_census.spin2` L282-284):
+
+```spin2
+hsOk     := sd.attemptHighSpeed()
+hsErr    := sd.ERROR()
+hsActive := sd.isHighSpeedActive() ? 1 : 0        <-- sampled AFTER the call returns
+```
+
+*** STAGE 4 IS DEFINED BY THE DRIVER FALLING BACK. *** The driver's own trace reads
+`Verify read FAILED at 50 MHz - falling back to 25 MHz`. So by the time `hsActive` is
+sampled, high speed is **not** active — `hs_active=0`, necessarily, on **every** stage-4
+card. The `stage4` branch requires `hs_active == 1` **together with** `hs_ok == 0`, which the
+fallback makes contradictory.
+
+**The branch is dead. It cannot fire for the state it names.** Emitted row, verbatim:
+
+```
+CATALOG-ROW: instr=census op=capability hs_ok=0 hs_err=-7 hs_active=0 hs_hz=25000000 ...
+```
+
+Nothing in that row distinguishes *"switched, then our read failed"* from *"never got
+asked."* **This is the four-exits-one-error-code problem reappearing one layer up** — the
+exact distinction session 30b spent a session establishing, discarded at the emit boundary.
+
+**Consequence had this gone to the sweep:** all 28 cards would be classified from a ladder
+whose driver-side verdict is unreachable, and every stage-4 card would publish **"could not
+be asked."** That is a false statement about our own driver, in the catalog, on the one pass
+whose purpose is finding out which cards misbehave.
+
+**Recommendation, verdict withheld per §3:** the vehicle needs to emit the *stage*, not a
+post-hoc activity flag — the driver already names it under `-D SD_DBG_HSPEED`. Until it does,
+`stage4` should not appear in the legend as if it were producible.
+
+**This is the same shape as the two the campaign already paid for** — the wedge discriminator
+that measured inverted, and the health gates that structurally could not report ill health.
+A verdict that can never be emitted is as broken as one that is always emitted.
+
+## 3. ⚠ SECOND DEFECT — THE CRC WINDOW SPANS THE HIGH-SPEED ATTEMPT
+
+Row reads `crc_retries=2 crc_mismatch=3`. **The same card, same session-30b benchmark,
+reported `crc_retries=0 crc_mismatch=0` across all 15 rows.**
+
+Not a contradiction — a **different measurement window**, and the vehicle makes it plain
+(L278-296). The emitted value is the delta `crcR1 - crcR0`, and that window spans range A,
+range B, **the high-speed attempt including the failed 50 MHz verify read**, and range C.
+
+So on any stage-4 or failing card the counters **conflate 50 MHz verify failures with 25 MHz
+margin.** The brief's stated purpose for this field is *"a card needing retries at 25 MHz is
+reporting OUR margin"* — which this window cannot answer. A clean card and a stage-4 card
+are not comparable in this column.
+
+**Suggested repair, container's call:** sample the counters *before* the HS attempt as well,
+and emit two deltas — standard-speed margin and attempt cost — or close the window before
+step 5.
+
+## 4. ⚠ THIRD, MINOR — THE CARD-NAME COLUMN RENDERS `-`
+
+The table's `Card` column is empty for this row. Consistent with the known roster gap already
+recorded as owed container-side: **neither Silver Plus PSN (`$300E_D3B0` unmarked,
+`$300E_D10C` violet) is in the roster table**, so the name lookup has nothing to find. Not a
+new defect; confirming the cause, and the sweep will render `-` for any unrostered card.
+
+## 5. State
+
+| Item | State |
+|---|---|
+| Baton | **flipped to container** |
+| Driver / roster / buildable | `b868f7b` / `b868f7b` / `8f38da8` — **no source touched** |
+| Tree | clean |
+| Census shake-out | ✅ ran; **3 defects found, 1 blocking** |
+| **FULL SWEEP** | ⛔ **STILL HELD** — now on two counts: `pnut-term-ts` v1.0.4, and §2 |
+| Bounce count | **1**, unchanged |
+
+**The sweep must not run until §2 is resolved.** It was already held on the terminal fix; §2
+is independent of that and would corrupt the catalog's capability column even with a perfect
+terminal.
