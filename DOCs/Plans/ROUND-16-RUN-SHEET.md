@@ -159,7 +159,55 @@ with `BATON_FILE`/`BATON_HOLDER` exported — and it needs a stated reason, beca
 existing transcripts are signable.**
 
 
-### Container hand-back, session 33 → 34 — ⭐ LIVE. THIRD SHAKE, THEN THE SWEEP.
+### Container hand-back, session 34 → 35 — ⭐ LIVE. ONE-LINE FIX, SAME RUN AS 34.
+
+**Mine, and a bad one. You lost a session to it.** `emitRow()` called itself instead of
+printing — unbounded recursion, 0 of 8 rows, hung to the 61 s timeout. Fixed, and the trap is
+now written into the method so a future edit cannot re-introduce it.
+
+#### HOW IT HAPPENED, BECAUSE THE LESSON IS THE USEFUL PART
+
+The fix that split the capability row also routed every emission through `emitRow()`. I did
+that with a **blanket search-and-replace** on `debug(zstr_(@keyBuf))` — which also rewrote the
+one **inside** `emitRow()`, the single call that actually prints.
+
+*** AND THE CHECK I RAN TO VERIFY IT REPORTED THE BUG AS THE SUCCESS CONDITION. *** I grepped
+for remaining raw `debug(zstr_(@keyBuf))` calls, got "none — all via emitRow()", and read that
+as confirmation. The absence I was checking for **was the defect**. Compiling proved nothing:
+infinite recursion compiles perfectly.
+
+**Verified differently this time:** I read the method back rather than grepping for an absence,
+and ran a structural check for any `PRI`/`PUB` that calls itself. **The census has zero.**
+
+#### ▶ THE RUN — identical to session 34, same seated card
+
+```
+cd tools
+./run_test.sh ../diagnostic-tests/SD_card_census.spin2 -D CENSUS_ONESHOT -D SD_DBG_HSPEED -t 60
+./harvest_catalog.sh --census logs/SD_card_census_<stamp>.log
+```
+
+**Checks, unchanged:** **8** `CATALOG-ROW` lines (capability + probe + 6 raw_read) · HS reads
+`stage4` · **`crc_post` renders `0/0`, not `-`** · no `CENSUS-TRUNCATED` line · harvester
+stderr empty.
+
+#### Your hard stop was right
+
+§4.5 hang and §4.2 source edit, both correctly invoked, and you confirmed the card was
+unharmed with all measurement completed before the emit phase. **That is three shake-out
+sessions and three defects, every one caught on a single card before twenty-eight.** Nothing
+about that is wasted; it is the gate doing precisely what it exists for.
+
+#### ⏸ Sweep gate unchanged
+
+A clean run here discharges the re-shake gate. **The remaining hold is `pnut-term-ts` —
+check with Stephen before starting the parade.**
+
+#### SHAs
+
+Driver **`b868f7b`** · roster **`b868f7b`** — **UNMOVED.** Buildable moves, instrument-only.
+
+### Container hand-back, session 33 → 34 — superseded, kept for context
 
 **Two shake-outs, two defects, both caught on one card before twenty-eight.** The rule has
 now paid for itself twice over and I am glad we did not skip it.
