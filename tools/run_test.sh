@@ -387,10 +387,31 @@ fi
 #
 #   0 = clean          2 = never downloaded      3 = timeout
 #   4 = RAN TO COMPLETION, terminal exited non-zero  <-- new, and NOT a download failure
+# WHAT COUNTS AS EVIDENCE THAT A RUN HAPPENED -- corrected 2026-08-24 (bench session 31).
+#
+# This test used to require END_SESSION *and* a "Tests - Pass:" totals line. That second
+# clause is the REGRESSION FRAMEWORK's summary, and *** NO DIAGNOSTIC EMITS IT. *** So every
+# diagnostic that ran perfectly, produced good data, and hit its own end marker was reported
+# as exit 2 -- "the binary never reached the P2" -- whenever the terminal exited non-zero.
+# Session 31 lost three good phase-sweep arms that way. A false RED, and the mirror image of
+# the false GREEN that CR-2 fixed a few lines above: both assert something the harness did
+# not observe.
+#
+# END_SESSION is the vehicle's OWN declaration that it reached the end of its run, and it is
+# the last thing every vehicle here prints -- suite and diagnostic alike. Combined with the
+# fact that LOG_FILE was already selected by mtime against BEFORE_TIME (so it belongs to THIS
+# run, not a previous one), that is the evidence. A totals line is corroboration where a
+# suite offers it, never the requirement.
+#
+# This does not weaken the suite case that exit 4 was created for: suites emit both markers,
+# so they still qualify. And a genuine download failure leaves no log for this run at all,
+# so LOG_FILE stays empty and the exit-2 path is still reached correctly.
 _ran_to_completion=false
+_totals_seen=false
 if [[ -n "$LOG_FILE" && -f "$LOG_FILE" ]]; then
-    if grep -aq "END_SESSION" "$LOG_FILE" && grep -aq "Tests - Pass:" "$LOG_FILE"; then
+    if grep -aq "END_SESSION" "$LOG_FILE"; then
         _ran_to_completion=true
+        grep -aq "Tests - Pass:" "$LOG_FILE" && _totals_seen=true
     fi
 fi
 
@@ -399,8 +420,13 @@ case $PNUT_EXIT_CODE in
     124) exit 3 ;;
     *)
         if [[ "$_ran_to_completion" == true ]]; then
+            if [[ "$_totals_seen" == true ]]; then
+                _evidence="END_SESSION and a totals line"
+            else
+                _evidence="END_SESSION (no totals line -- normal for a diagnostic)"
+            fi
             echo -e "${YELLOW}  NOTE: pnut-term-ts exited ${PNUT_EXIT_CODE}, but this run's log carries${NC}"
-            echo -e "${YELLOW}        END_SESSION and a totals line -- the suite RAN. Reporting exit 4${NC}"
+            echo -e "${YELLOW}        ${_evidence} -- it RAN. Reporting exit 4${NC}"
             echo -e "${YELLOW}        (ran-to-completion, terminal exit anomaly), NOT a download failure.${NC}"
             exit 4
         fi
