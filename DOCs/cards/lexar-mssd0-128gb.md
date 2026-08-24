@@ -2,7 +2,18 @@
 
 **Label:** [`lexar-play-a2-128gb`](CARD-LABELS.md#lexar-play-a2-128gb) — printed text is mastered there, not here
 **Disposition:** `retained`
-**Unique ID:** `Unknown_MSSD0_6.1_34490F1E_202504`
+**Unique ID:** `$C9_MSSD0_6.1_34490F1E_202504`
+
+> **Corrected 2026-08-24.** This line read `Unknown_MSSD0_6.1_…` — using the *decoded
+> vendor name* where the MID was not in our decode table. **The measured value was in this
+> same record all along** (MID `$C9`, register table below), and `CARD-CATALOG.md` filled
+> the apparent gap with **`Lexar (Longsys $AD)`** — a guess that then contradicted this
+> card's own register dump two documents away.
+>
+> *** THE HEX IS THE MEASUREMENT; A VENDOR NAME IS AN INTERPRETATION OF IT. *** Unique ID
+> now carries the hex, so an undecoded MID reads as a naming gap rather than as missing
+> data. **`$C9` is NOT `$AD`** — this card and the Lexar Red 64GB are *not* the same part,
+> which is what the 2026-08-24 high-speed experiment was built on getting right.
 **Test Date:** 2026-02-14 (characterization)
 
 ### Card Designator

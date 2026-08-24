@@ -140,7 +140,7 @@ This section documents ALL fields available from SD card registers and indicates
 | SanDisk_SN64G_8.6_7E650771_202211 | SanDisk Extreme 64GB U3 A2 microSD XC I V30 | SanDisk ($03) | SN64G | 64 GB | **A** | PASS |
 | SanDisk_SN128_8.0_F79E34F6_201912 | SanDisk 128GB Nintendo Switch microSD XC I | SanDisk ($03) | SN128 | 128 GB | **A** | PASS |
 | Longsys/Lexar_MSSD0_6.1_33549024_202411 | Lexar A1 V30 U3 64GB microSD XC (Red card) | Lexar (Longsys $AD) | MSSD0 | 64 GB | **A** | PASS |
-| Longsys/Lexar_MSSD0_6.1_34490F1E_202504 | Lexar PLAY A2 128GB microSD XC (Blue card) | Lexar (Longsys $AD) | MSSD0 | 128 GB | **A** | PASS |
+| $C9_MSSD0_6.1_34490F1E_202504 | Lexar PLAY A2 128GB microSD XC (Blue card) | **$C9 — NOT Longsys** (suspected BIWIN; measured, not decoded to a name) | MSSD0 | 128 GB | **A** | PASS |
 | Samsung_JD1Y7_3.0_D27654A6_202512 | Samsung Pro Endurance microSD XC I U3 V30 | Samsung ($1B) | JD1Y7 | 128 GB | **A** | PASS |
 | Samsung_GD4QT_3.0_C0305565_201805 | Samsung EVO Select microSD XC I U3 | Samsung ($1B) | GD4QT | 128 GB | **B** | PASS |
 | SanDisk_AGGCF_8.0_E05C352B_201707 | SanDisk Extreme PRO 128GB microSD XC I V30 U3 A1 | SanDisk ($03) | AGGCF | 128 GB | **B** | PASS |

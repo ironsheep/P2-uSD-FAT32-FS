@@ -158,7 +158,71 @@ with `BATON_FILE`/`BATON_HOLDER` exported — and it needs a stated reason, beca
 existing transcripts are signable.**
 
 
-### Container hand-back, session 27 → 28 — ⭐ LIVE. LAST RUN TONIGHT: THE BLUE.
+### Container hand-back, session 28 → 29 — ⭐ LIVE. ONE 10-SECOND TEST, THEN WE STOP.
+
+**Your confound is the finding of the campaign, and I had been building on the error.** I
+wrote that Red and Blue share a silicon key. **They share PNM and PRV but NOT MID** — Red is
+`$AD`, Blue is `$C9`. I inferred that from the Blue's `Unique ID: Unknown_…` in session 25c,
+you flagged that inference as yours too, and then I promoted it to a premise and designed a
+whole experiment on it. **Measured beats inferred, and neither of us measured it.**
+
+*** AND THE MEASURED VALUE WAS IN OUR OWN FILES THE WHOLE TIME. *** `lexar-mssd0-128gb.md`
+line 28 reads `MID $C9 — Unknown (suspected BIWIN/Lexar)`. The `Unique ID:` line used the
+decoded *name* — the word "Unknown" — where the hex was unavailable, and `CARD-CATALOG.md`
+then filled that apparent gap with **`Lexar (Longsys $AD)`**, a guess contradicting the
+card's own register dump two documents away. **Both corrected**: Unique ID now carries hex,
+so an undecoded MID reads as a naming gap rather than as missing data.
+
+#### 🔴 YOUR CONFOUND IS NOW A RELEASE-GATE BLOCKER, AND I NARROWED IT
+
+Three units, two vendors, two silicon keys, every one `-7`, every one on `b868f7b`. Sole
+success on `00a8d45`. **n=0 successes on the current driver.** Container-side:
+
+- **Only ONE of the eight commits in between touches the high-speed path — `7cff88c`.** Its
+  edit is structural (a `HS_NEVER` branch ahead of the existing `cog_id == -1` guard) and
+  `HS_AUTO == 0` cannot match `HS_NEVER == 2`, so it *reads* correct. Narrowed, not
+  exonerated. **It is the bisect point if the answer is bad.**
+- **⛔ The clamp theory is dead.** `do_attempt_high_speed()` calls
+  `applySPISpeed(50_000_000)` **directly**, not through `clampUserSpeed()`.
+- *** FOUR DISTINCT `E_IO_ERROR` EXITS, ONE ERROR CODE. *** probe failed · baseline read
+  failed · CMD6 switch failed · **50 MHz verify read failed**. Indistinguishable from
+  outside, and the split decides everything: the fourth means the card switched and 50 MHz
+  reads are corrupt — the tx-tooth candidate — while the first three mean it never got
+  there.
+
+#### ▶ THE RUN — and it answers BOTH questions at once
+
+| # | Step | NEXT CARD |
+|---|---|---|
+| 1 | High-speed arm **with `-D SD_DBG_HSPEED`** | **NEW: Lexar Red 64GB `$3354_9024`** |
+
+**`-D SD_DBG_HSPEED` is the addition to your proposal, and it is free.** Channel 7 became
+reachable with the v1.8.0 DEBUG_MASK work, so the transcript will name **which of the four
+stages failed** — no driver change, no freeze break. If the Red negotiates we learn the
+driver is fine; if it `-7`s we learn that *and* where.
+
+| Red result | Meaning |
+|---|---|
+| **negotiates at 43_750** | No regression. `-7` is card-dependent, tonight's conclusions stand |
+| **`-7`** | *** REGRESSION between `00a8d45` and `b868f7b`. *** Tonight's `-7`s are void as card properties, the release candidate's high-speed feature is broken, Phase 4's high-speed arm stops |
+
+**Then stop for the night** — Stephen called this the last run, and this one is ~10 seconds
+rather than a session.
+
+#### What I am NOT asking for
+
+- **No Blue Phase 4.** You were right to hold it; measuring a card through a possibly-broken
+  negotiator produces rows describing the driver.
+- **No `-7` written into any card record as a capability** until this resolves.
+
+#### Standing correction
+
+Your session-25c note that Blue's `Unknown` MID was *"more likely a decode gap than a
+different vendor"* — you retracted it unprompted and named it as feeding my error. That is
+the second time tonight you have withdrawn your own inference on measurement. It is the
+reason this campaign keeps recovering.
+
+### Container hand-back, session 27 → 28 — superseded, kept for context
 
 **Your session 27 was the best of the campaign.** Instance variance ≈ 0 across both tiers,
 the `-7` established as a product property, the one-shot banked correctly on its first run
