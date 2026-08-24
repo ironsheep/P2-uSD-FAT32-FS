@@ -8571,3 +8571,93 @@ instance variance is attributed.
 *** The violet Lexar is RESTED and its first arm is spendable exactly once, so nothing is
 run against it out of order. *** Awaiting `NEW: Gigastone High Endurance 8GB`.
 
+
+---
+
+# BENCH SESSION 26b — 2026-08-24 — STEPS 1-2. ⭐ REPEAT_10 SHOWS **NO KNEE** ON THIS CARD.
+
+**Side: EXECUTING agent (Darwin).** **⚠ SUPERSEDES `BENCH SESSION 26` as the entry point.**
+Preflight: driver `b868f7b` ✅ frozen · roster `b868f7b` ✅ frozen · buildable `f9abdee`
+(vehicles only) · source scope clean · tree clean.
+
+## 1. ✅ Step 1 — `REPEAT_10` shake-out — Gigastone HE 8GB `$0001_B9D5`
+
+**Branch confirmed taken:** `run=1 … run=10`, all ten present. 228 s, `exit 0`.
+**Harvester: exit 0, 17 rows, ZERO refusals / errors / unknowns.** The edited path is now
+exercised end to end — the last thing I had outstanding from my own offer.
+
+### ⭐ AND THE ANSWER TO THE QUESTION IT WAS BUILT FOR: **THIS CARD DOES NOT DECAY**
+
+First-3 mean vs last-3 mean, all 16 metrics:
+
+| metric | min | max | first3 | last3 | trend |
+|---|---:|---:|---:|---:|---:|
+| `raw_read_32768` | 2004 | 2005 | 2004 | 2004 | **+0.0 %** |
+| `raw_read_4096` | 1590 | 1598 | 1593 | 1593 | −0.0 % |
+| `raw_read_16384` | 1931 | 1935 | 1932 | 1933 | +0.1 % |
+| `raw_write_32768` | 1567 | 1928 | 1921 | 1887 | −1.8 % |
+| `raw_write_4096` | 513 | 670 | 664 | 668 | +0.5 % |
+| `raw_write_16384` | 938 | 1439 | 1203 | 1251 | **+4.0 %** |
+| `raw_write_512` | 79 | 111 | 109 | 100 | −8.8 % |
+| `file_write_32768` | 66 | 87 | 72 | 69 | −4.6 % |
+| `file_write_4096` | 62 | 84 | 76 | 69 | −8.8 % |
+| `file_write_512` | 16 | 20 | 18 | 20 | +9.3 % |
+| `file_read_262144` | 492 | 651 | 639 | 592 | −7.4 % |
+| *(remaining reads)* | | | | | ≤ ±1.2 % |
+
+*** Every trend is inside ±9.3 %, and the SIGNS ARE MIXED — seven up, nine down. That is
+noise around a stable mean, not a knee. *** For scale, the Samsung EVO fell **405 → 289 →
+153, −62 %, in three passes.** Nothing of that shape appears here in ten.
+
+⚠ **STATE PRECISELY WHAT THIS DOES AND DOES NOT SHOW — the distinction is the whole value.**
+This card's rested state was **long spent** before the run (a full 552-record parade, then a
+`REPEAT_3` benchmark). The container chose it deliberately for exactly that reason. So:
+
+- ✅ **Shown:** a *worked* card's throughput is **stable across ten further passes**. The
+  measurement window is not drifting under us, and a catalog row taken from a worked card
+  samples a flat region.
+- ⛔ **NOT shown:** whether a **rested** Gigastone exhibits a rest→worked knee. There was no
+  rested state left to spend, so this run could not have seen one. *** The knee question is
+  untouched by this result and still needs a rested card. ***
+
+**Also visible: the family's known wide dispersion, on the write side only.**
+`raw_write_16384` spans 938–1439 (max/min 1.53×) and `raw_write_32768` dips once to 1567
+from a 1922 baseline — while `raw_read_32768` spans **2004–2005 across all ten**. Reads on
+this card are almost noiseless; writes are not. Consistent with the standing rule to judge
+every delta against that card's own measured floor.
+
+## 2. ✅ Step 2 — MISO probe **rev 2**, card-in limb, same card
+
+62 s, `exit 0`. Rev 2's new arms are present and working: settles extended to
+**+10 ms / +100 ms / +300 ms / +1 s**, plus a **POST-FLUSH ARM** (4_096 SCK edges, CS HIGH,
+`waitus(10)` per half) reporting before/after.
+
+**Edge socket, card present: `32/32` in EVERY cell.** All 20 configurations × all seven
+settle times, and the post-flush arm `32/32` both before and after. **Completely flat —
+the card-in baseline extends unchanged out to 1 s and through a full flush.**
+
+That is what makes step 3 a clean experiment: **any** deviation in the empty limb is signal,
+because this limb has none anywhere.
+
+## 3. `pnut-term-ts` v1.0.4
+
+Three more hardware runs (identify, a **228 s** benchmark, a 62 s probe) — **zero terminal
+anomalies. Eleven consecutive clean runs now.** The 228 s run is the first sustained one
+since v1.0.3 was replaced. Still not a sweep; the next multi-suite run remains the real test.
+
+## 4. State
+
+| Item | State |
+|---|---|
+| Baton | `holder: bench` — held |
+| Step 1 `REPEAT_10` | ✅ **COMPLETE** — branch exercised, harvester clean, **no knee on this card** |
+| Step 2 MISO rev 2 card-in | ✅ **COMPLETE** — flat `32/32` everywhere, incl. post-flush |
+| Step 3 | ⏸ **needs `NEW: none`** — the empty socket |
+| Driver | `b868f7b`, untouched |
+| Bounce count | **1**, unchanged |
+
+**Carried:** the rest→worked knee question is **not** answered by step 1 and cannot be
+answered on a spent card. If it matters for the catalog's write rows, it needs a rested
+unit — and the two Lexars are the only rested cards in play, which is exactly the state
+steps 4-5 are about to spend. **Container's call whether to instrument for it there.**
+
