@@ -7819,3 +7819,120 @@ transcript still does not record its own command line and the ambiguity survives
 call the arm's certification standing; did not request the Gigastone (pointless until the
 instrument is settled).
 
+
+---
+
+# BENCH SESSION 22c — 2026-08-24 — INSTRUMENT FIX VERIFIED GREEN, AND THE REAL CULPRIT
+# IS `pnut-term-ts` RETURNING 1 ON A CLEAN RUN
+
+**Side: EXECUTING agent (Darwin).** **⚠ SUPERSEDES `BENCH SESSION 22b` as the entry point.**
+
+*** THE DRIVER IS NOT IMPLICATED. Across two full sweeps, 56 suite executions, every
+single suite that ran, PASSED. Zero test failures. Both sweeps are 552/0 in substance. ***
+
+## 1. ✅ The container's instrument fix WORKS — verified against the failure case, not read
+
+Not accepted on inspection. Built the failure case (`comm` binding + guarded accumulate,
+simulated genuine download failure with a stale previous-session log present):
+
+| | old binding | new binding |
+|---|---|---|
+| `LATEST_LOG` when no new log is written | **a previous session's log** | *(empty)* |
+| `SUITE_PASS` | **13 — imported** | **0** |
+| resulting `TOTAL` | **552** — the expected number, camouflaged | **539** — discrepancy visible |
+
+`_PRE_LOGS` (1217, sorted) is captured before `run_test.sh` (1227/1231); `_POST_LOGS`
+(1258, sorted); `comm -13` is therefore valid. Accumulate is guarded by
+`SUITE_STATE != infra`, elapsed time still unconditional (correct). Parses on bash 3.2.
+**The gate can now report the illness it exists to catch.** ✅
+
+## 2. The fix immediately exposed how big the real problem is
+
+| Run | INFRA suites | reported TOTAL | true TOTAL |
+|---|---|---|---|
+| arm 1 first pass (`sweep_260823-184051`) | **1** — async | 552 *(right by luck — stale log was this run's)* | 552 |
+| arm 1 re-run (`sweep_260823-190943`) | **4** — multiblock, error_handling, crc_validation, multicog | **505** | **552** |
+
+`505 + 7 + 19 + 6 + 15 = 552.` All four "never executed" suites wrote logs **inside the
+sweep window** and every one shows a full pass:
+
+```
+SD_RT_multiblock_tests       * 7 Tests  - Pass: 7,  Fail: 0
+SD_RT_error_handling_tests   * 19 Tests - Pass: 19, Fail: 0
+SD_RT_crc_validation_tests   * 6 Tests  - Pass: 6,  Fail: 0
+SD_RT_multicog_tests         * 15 Tests - Pass: 15, Fail: 0
+```
+
+**The under-count is the fix behaving correctly.** It refuses to count a suite the
+harness believes never ran. The belief is what is wrong.
+
+## 3. ⛔ ROOT CAUSE — `pnut-term-ts` EXITS 1 AFTER A CLEAN, COMPLETE RUN
+
+Traced the whole chain. `run_test.sh:233` captures `PNUT_EXIT_CODE=$?` **directly** off
+`pnut-term-ts` — no pipeline, no wrapper. So it reports faithfully. The lie starts
+upstream.
+
+**Reproduced, `SD_RT_multicog_tests`, six consecutive attempts:**
+
+| Attempt | `run_test.sh` | `pnut-term-ts` | Log |
+|---|---|---|---|
+| 1 | 2 | **exit 1** | 15/15 pass |
+| 2 | 0 | 0 | 15/15 pass |
+| 3 | 0 | 0 | 15/15 pass |
+| 4 | 2 | **exit 1** | 15/15 pass |
+| 5 | 2 | **exit 1** | 15/15 pass |
+| 6 | 0 | 0 | 15/15 pass |
+
+*** 3 of 6. And in every failing case pnut-term-ts's OWN headless output says
+`Initiating shutdown: End marker detected (exit code: 0)` — then the process exits 1. ***
+It contradicts itself within one run.
+
+**The propagation chain, each link doing what it was told:**
+
+1. `pnut-term-ts` completes the run, prints `exit code: 0`, **exits 1**
+2. `run_test.sh:372-376` — `case $PNUT_EXIT_CODE in 0) exit 0;; 124) exit 3;; *) exit 2;;`
+   → **any** unknown non-zero is *asserted* to be a download failure
+3. `run_regression.sh` — `RUN_EXIT -eq 2` → `SUITE_STATE="infra"` → *"suite never executed"*
+4. counts suppressed, sweep exits 1, parade under-reports
+
+**Version note, offered as correlation and NOT as a conclusion:**
+`pnut-term-ts Version 1.0.3, Build date: 8/23/2026` — **built today**, the same day these
+false download-failures first appear. Session 18's parade (552/0, both geometries) predates
+it. The bench has not established causation and has no way to; **this is Stephen's tool and
+his call.** If a 1.0.2 binary exists, rolling back would test the correlation in one sweep.
+
+**A defensive fix is available regardless, and it is the container's:** step 2's `*) exit 2`
+should not claim *"the binary never reached the P2"* when a log for this run exists, carries
+`END_SESSION`, and carries a totals line. *"Ran to completion but the terminal exited N"* is
+a different state from *"never downloaded"*, and only one of them justifies discarding the
+result. **Offered as data, not written — `tools/` is authoring custody.**
+
+## 4. Where the parade stands
+
+**Arm 1 (Amazon Basics `$3584_1E2E`, 64 sectors/cluster) is substantively GREEN, twice:**
+552 records, 0 failures, closing audit 23/23 both times, card left operational, wall clock
+377 s / 376 s. Source `b868f7b` on both, dirty stamp DOCUMENTATION ONLY.
+
+**But neither sweep can be presented as a clean certification transcript**, because both
+exited 1 with suites mislabelled. *** The standing of arm 1 is the container's call, not
+mine (§3). *** My reading, offered and not asserted: the driver evidence is sound and what
+is broken is downstream of it — but a release gate should rest on a transcript that says
+so on its face.
+
+**Arm 2 (8 sectors/cluster) NOT RUN, and I am not asking for the Gigastone yet.** Seating
+a card to feed an instrument that mislabels ~14 % of suites would spend a physical act for
+a transcript nobody can sign.
+
+## 5. State
+
+| Item | State |
+|---|---|
+| Baton | handed to **container** |
+| Container's instrument fix | ✅ **verified against the failure case — works** |
+| Driver | **not implicated.** 56/56 suite executions passed across two sweeps |
+| Blocker | `pnut-term-ts` v1.0.3 exits 1 on ~50 % of clean runs (suite-dependent) |
+| Needs Stephen | his tool, his call — rollback to a prior build is the cheapest test |
+| Needs container | the `*) exit 2` conflation in `run_test.sh` |
+| Card | Amazon Basics `$3584_1E2E`, seated, operational |
+| Bounce count | **1**, unchanged — this crossing carried a verified fix and a root cause, not a broken brief |
+
