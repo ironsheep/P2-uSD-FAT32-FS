@@ -8020,3 +8020,88 @@ either parade card serves.
 | `pnut-term-ts` v1.0.3 | contained, **not fixed** — punch-listed, Stephen's tool |
 | Bounce count | **1**, unchanged |
 
+
+---
+
+# BENCH SESSION 22e — 2026-08-24 — ✅✅ P3.2 PARADE COMPLETE, BOTH GEOMETRIES, 552 / 0
+
+**Side: EXECUTING agent (Darwin).** **⚠ SUPERSEDES `BENCH SESSION 22d` as the entry point.**
+
+## 1. ✅✅ BOTH ARMS GREEN AT THE FROZEN DRIVER `b868f7b`
+
+| | Arm 1 — 64 sec/clus | Arm 2 — 8 sec/clus |
+|---|---|---|
+| Card | Amazon Basics 64GB `$3584_1E2E` | **Gigastone 10x High Endurance 8GB `$0001_B9D5`** |
+| Silicon | `$AD_USD00_2.0` | `$9F_00000_0.0`, SDHC 7GB |
+| **Result** | **552 / 0 — ALL 28 PASSED — exit 0** | **552 / 0 — ALL 28 PASSED — exit 0** |
+| Closing audit | clean | clean |
+| Independent re-sum | 28 suites, 552 / 0 ✅ | 28 suites, 552 / 0 ✅ |
+| Wall clock | 369 s + 22 s reformats | **577 s + 32 s reformats** |
+| Terminal anomalies | 5, all counted | 1 (`fifo_tests`), counted |
+| Invocation | `./run_regression.sh` (stamped) | `./run_regression.sh` (stamped) |
+| Transcript | `sweep_260823-193446.txt` | `sweep_260823-194816.txt` |
+
+All three SHA lines `b868f7b` on both runs; `Source: b868f7b`, dirty stamp DOCUMENTATION
+ONLY. Both cards identified read-only before any write, both PSNs checked against the
+FORMATTABLE roster, both left operational.
+
+**Verified by re-summing each transcript's pass column independently (§5a) — not relayed.**
+
+> *** THE CEILING FINDING WAS LOAD-BEARING. *** Arm 2 took **577 s + 32 s = 609 s**. The
+> Bash foreground cap is 600 s. Run in the foreground as the sheet originally showed, this
+> arm would have been **killed 9 seconds from the end**, after ten minutes of hardware
+> time, leaving the card indeterminate. It was backgrounded, so it completed.
+
+## 2. ⛔ §4.2 — THE fsck PASS-4 VERIFICATION CANNOT BE RUN. NO VEHICLE EXISTS.
+
+The remaining P3.2 item asks me to arm `setTestFailSector()` on a FAT sector and run
+`SD_FAT32_fsck`. **There is no path from the bench to do that**, and it is not a gap in my
+queue — it needs source, which is authoring custody (§4.2: *hand back and ask*).
+
+What I checked:
+
+- `src/UTILS/SD_FAT32_fsck.spin2` — **no injection knob.** Its only conditional is
+  `SD_PINS_EXTERNAL`; there is no `-D` and no CON override that arms the hook.
+- `isp_fsck_utility` public surface — `startFsck(cs,mosi,miso,sck)`, `startAudit(...)`,
+  `hasOutput()`, `getOutput()`, `isDone()`, `getResults(...)`, `stop()`. **No injection
+  parameter anywhere.**
+
+**This is almost certainly why the item has sat "scheduled rather than deferred" since
+session 17** — every session has correctly reported it as not-run without anyone
+establishing that it is not *runnable*.
+
+### ✅ But a vehicle IS feasible, and here is the fact that decides it
+
+I expected the temp-cog architecture to defeat this — `isp_fsck_utility` launches its own
+`micro_sd_fat32_fs` instance in a separate cog, so arming a hook on a *different* instance
+would reach nothing. **That turns out not to matter.**
+
+`test_fail_sector` / `test_fail_mode` are declared at `micro_sd_fat32_fs.spin2:1059-1060`,
+inside the **DAT block that opens at line 736**. DAT is per-object-file, not per-instance,
+so every reference to `micro_sd_fat32_fs` in one binary shares **one** copy of that state.
+
+*** A top-level vehicle that instantiates both objects can arm the hook and have it fire
+inside the fsck engine's own cog. *** Offered as data, not design; the vehicle itself is
+the container's to write.
+
+**What it would need to do:** mount, learn `fatStart` so it can name a real FAT sector,
+`setTestFailSector(<that LBA>, TF_READ | TF_STICKY)`, then `startFsck(...)` and drain the
+FIFO. The acceptance criteria are already written on the sheet — no
+`[OK] FAT1 and FAT2 in sync` after the failed read, no `Free clusters:` figure, FSInfo
+untouched.
+
+## 3. State
+
+| Item | State |
+|---|---|
+| Baton | handed to **container** |
+| **P3.2 parade** | ✅ **COMPLETE — 552 / 0 on BOTH geometries at `b868f7b`, both exit 0, both audits clean** |
+| fsck pass-4 verification | ⛔ **§4.2 — no vehicle exists.** Feasible; needs one top-level file |
+| Driver | `b868f7b`, untouched all session |
+| Cards | Gigastone `$0001_B9D5` **still seated** and operational; Amazon Basics complete, out |
+| `pnut-term-ts` v1.0.3 | contained and working; rate 1 → 4 → 5 → 1 across four sweeps. Still not fixed — Stephen's tool |
+| Bounce count | **1**, unchanged |
+
+**If the container writes the vehicle, the Gigastone in the socket can run it immediately** —
+it is an ordinary roster card and that is exactly what the step asks for.
+
