@@ -7170,6 +7170,9 @@ unformatted, no write landed, still an open-finding card out of every grant.
 
 # BENCH SESSION 19 — 2026-08-23 — P3.1-M, and the discriminator is INVERTED
 
+**⚠ SUPERSEDED as the entry point by "BENCH SESSION 21" at the end of this file.**
+(The §7 state recorded below still stands as fact.)
+
 **THIS SECTION IS THE ENTRY POINT** — supersedes session 18's.
 **Side: EXECUTING agent** (bench, macOS host). Written before reading any container reply.
 
@@ -7334,3 +7337,275 @@ session, still an open-finding card.
 
 **Logs:** `SD_wedge_recovery_probe_260823-001402.log` (card),
 `-001710`, `-001759`, `-001808` (empty socket).
+
+---
+
+# BENCH SESSION 21 — 2026-08-23 — BRIEF VALIDATION (§2a rule 3). BATON BOUNCED BACK.
+
+**Side: EXECUTING agent (Darwin).** `uname -s` = `Darwin`; `pnut-term-ts` present at
+`/Applications/PNut-Term-TS.app/.../pnut-term-ts`. Both halves of `AGENT_SIDE_PROBE` agree.
+
+**⚠ SUPERSEDES `BENCH SESSION 19` as the entry point.** Session 19's §7 state still
+stands as fact; this section is the live one.
+
+**Nothing ran on hardware. The socket was never touched and no card was seated.** This
+was the review pass the container asked for. Custody was `holder: container` at entry
+and is `holder: container` at exit — **I did not flip the baton, as instructed.**
+
+**§6 disclosure — this record is contaminated by design.** §6 wants the observation
+written before the other side's framing is read. That is impossible for a brief
+validation: the brief *is* the framing, and validating it is the task. No run
+observations are reported here, so nothing irreplaceable was softened.
+
+## 0. What I validated, by digest — because it is UNCOMMITTED
+
+The container is mid-publish (§2a rule 2), so the bytes I reviewed are working-tree
+drafts, not commits. If any digest below has moved, my review moved with it:
+
+```
+55a9e815…f52813  DOCs/Plans/ROUND-16-RUN-SHEET.md            (mtime 18:12:20)
+929a594d…234d425  tools/run_regression.sh                     (mtime 18:03:15)
+6ba52793…6a3881b  .claude/skills/dual-agent-handoff/project-overlay.md  (18:15:02)
+a9040b33…9152abc9  ~/.claude/skills/dual-agent-handoff/SKILL.md  (central v9)
+```
+
+**Preflight, all green.** Three SHA lines all `b868f7b` exactly as the sheet promises —
+buildable, driver, roster. `git status --short -- src/ diagnostic-tests/` **empty**.
+Document/instrument in flight: `ROUND-16-RUN-SHEET.md`, `tools/run_regression.sh` —
+seen and disregarded per §2, not a blocker. `check_doc_version.sh` exit 0.
+
+**Bench-only gate re-run because `tools/` moved overnight — all seven green on
+`/bin/bash` 3.2.57(1) arm64:** `check_card_labels` `check_doc_api` `check_doc_claims`
+`check_doc_counts` `check_doc_version` `check_error_handling` `check_style`, every one
+exit 0. Bash-4-ism scan over **all** `tools/*.sh` with comments stripped
+(`mapfile|readarray|${var,,}|${var^^}|declare -A`): **zero hits.**
+`bash -n run_regression.sh` parses clean on 3.2.
+
+## 1. ✅ (c) baton.sh is reachable and `wait` works backgrounded on macOS — MEASURED
+
+Tested on a **scratch token in the session scratchpad**. The live token was never
+written; `show` before and after is byte-identical.
+
+| Command | Result on macOS |
+|---|---|
+| `init` | ✅ token created |
+| `beat` as **non**-holder | ✅ **refused**, exit 2, correct message |
+| `beat` as holder | ✅ exit 0, `since` preserved, `heartbeat` advanced |
+| `hold` flip from a second process | ✅ atomic, took effect immediately |
+| **`wait` under Bash `run_in_background`** | ✅ **exit 0, notification delivered, ~2 s latency** |
+
+`baton.sh` is `#!/bin/sh`; on macOS that is bash 3.2 in sh-mode. Every command except
+`stale` is clean POSIX — `date -u +%s`, `sed`, `mktemp`, `mv -f`. **`stale` confirmed
+broken here as filed** (`date -u -d`, GNU-only) — not re-reported, and it is not on the
+critical path.
+
+**The heartbeat wiring in `run_regression.sh` is correct.** `_baton_beat` is placed after
+`BASENAME`/`SUITE_NUM` are assigned and `TOTAL_SUITES` is set at line 657, so the
+`doing:` string is fully populated. `set -e` is active at line 114, but the guard returns
+0 and the call ends `|| true`, so a heartbeat fault cannot kill a sweep. **It cannot
+fail the parade.**
+
+> ⚠ One silent-failure mode, minor: `beat` **refuses** if the token is not already held
+> by `$BATON_HOLDER`, and `|| true` swallows the refusal. Forget to `hold` first and the
+> sweep runs with **zero heartbeats and nothing says so** — which is the one state the
+> heartbeat exists to make visible. The not-configured no-op is deliberate and right; the
+> refused-beat case is a different thing wearing the same silence.
+
+## 2. ⚠ (a) "HOW A PARADE ACTUALLY RUNS HERE" — executable in shape, but it will hit a
+## wall I can measure, and the wall is on the geometry that matters
+
+The dispatch model reads clearly and I can follow it. Two concrete gaps.
+
+### 2.1 ⛔ THE 8 SEC/CLUSTER ARM DOES NOT FIT IN A FOREGROUND CALL
+
+Measured from the last full parade transcripts in `tools/logs/`:
+
+| Arm | Suites | Records | TOTAL | + reformats | Wall |
+|---|---|---|---|---|---|
+| `sweep_HE8GB_260820.txt` (8 sec/clus) | 27 | 534 | 565 s | 29 s | **594 s** |
+| `sweep_AmazonBasics64_260820.txt` (64 sec/clus) | 27 | 534 | 361 s | 22 s | 383 s |
+
+The roster is now **28 suites / 552 records** — `SD_RT_v180_contract_tests` was added in
+Phase 2 (`SUITES` array, `run_regression.sh:588–650`). **The 8 sec/cluster arm already
+measured 594 s at 534 records. The Bash tool's foreground ceiling is 600 s.** At 552
+records it goes over.
+
+**A dispatched RUNNER that calls `./run_regression.sh` in the foreground gets killed
+mid-sweep**, on the arm that takes longest, and a sweep killed mid-run leaves the card in
+an indeterminate state and destroys the parade. The overlay's parade diagram
+(*"dispatch RUNNER ──▶ holds the board, runs run_regression.sh, returns a verdict"*) does
+not mention the cap. The session-resume note *does* say to background it — but that note
+is a context key, not the sheet, and the sheet is what a fresh session reads.
+
+**Recommendation (not a verdict):** state `run_in_background` in the overlay's parade
+shape itself, and say it applies to the runner as much as to the arbiter. One line.
+
+### 2.2 The runner cannot inherit the arbiter's exported heartbeat variables
+
+`BATON_FILE` / `BATON_HOLDER` are exported into **the arbiter's** shell. A dispatched
+agent starts a fresh one, so unless the dispatch prompt tells the runner to export them,
+the sweep beats zero times — the §2.1 silent path above, in the exact scenario the
+heartbeat was built for. Worth one line in the dispatch shape.
+
+### 2.3 A permissions question I cannot answer from the sheet — needs Stephen or you
+
+This bench session's own operating instructions say **"Do not call the AgentTool unless
+the user requested it."** The overlay authorises — and prefers — runner/evaluator
+dispatch. I am not going to resolve that collision by choosing; I am flagging it.
+**Does the run sheet's parade shape constitute the request, or does Stephen say
+"dispatch" at the moment he clears the parade?** Either answer is cheap; the ambiguity
+is not, because it decides whether a parade transcript lands in my context or a
+replaceable one, and context economy is the whole stated point of the mechanism.
+
+## 3. ⛔ (b) THE §5b CARVE-OUT MISDESCRIBES THE CASE IT IS BUILT ON — and the error
+## points the wrong way
+
+**The overlay and the run sheet contradict each other about what the bench actually did,
+and the run sheet is the one that is right.**
+
+| Source | Account |
+|---|---|
+| **Overlay L329** | *"The bench, **unprompted, pulled the card** and ran the same probe on an empty socket."* |
+| **Overlay L336** | *"**Nobody asked for that control**…"* |
+| **Run sheet L177** | *"You **offered** the empty-socket control as *available* rather than running it unasked, then ran it **once Stephen pulled the card**."* |
+
+**My own contemporaneous record settles it, and it agrees with the run sheet.** This file,
+written mid-session **before** the control ran:
+
+- L7263 — `| Empty-socket control | ⬜ **not run** — available, free, needs an empty socket |`
+- L7273 — `**Stephen pulled the card and the control was run.**`
+
+So: **the bench did not pull the card** — it cannot, that is a physical act and Stephen's.
+**And it did not run unprompted** — it offered, and waited for the socket to change.
+
+**Why this is not pedantry.** The behaviour the carve-out is meant to bless is *offer,
+then measure once the physical state allows* — which is what central §5b **already**
+requires (*"Anything requiring a physical change is an offer, not an action"*), and which
+the overlay itself repeats two paragraphs later. But the carve-out as written says the
+control *"needs no authorization — run it."* Read literally by a fresh bench agent, that
+licenses **performing the physical change** to reach a negative limb: pulling a card,
+reseating, swapping a socket. That is the opposite of what happened here, and it runs
+straight into §4.7 (one-shot subjects) and §4.8 (the card grant) — where the physical act
+is exactly the irreversible thing those stops exist to catch.
+
+**Recommendation (not a verdict):** keep the carve-out — it is right, and it is worth
+having — but split the two clauses. Something close to: *the **measurement** of a control
+or negative limb needs no authorization; **reaching** it by a physical change remains an
+offer.* And correct the worked example to what it was, because the example is what a
+fresh agent copies: **the bench offered the control and Stephen pulled the card.** The
+credit still lands — offering an unasked-for control that killed a shipped fix is the
+same contribution either way.
+
+## 4. ⛔ (d) STALE INSTRUCTIONS STILL LIVE AT HEADING LEVEL — six, ranked
+
+§8's gate says *"no superseded directive survives at heading level; delete spent
+hand-backs, do not demote them"* and *"a stale imperative outranks a correct one if it is
+the first the reader reaches."* These are all things that read as instructions today.
+
+### 4.1 ⛔ THE FIRST IMPERATIVE IN THE DOCUMENT IS WRONG — L10–11
+
+> *"**Phase 1 is five-sixths done; one step remains — P1.4-R — and it is where you start.**"*
+
+**Phase 1 is COMPLETE** — this same document says so at heading level twice
+(`✅ PHASE 1 … COMPLETE 2026-08-22`, and P1.4-R ✅ in its table). L10 is the *first*
+directive a fresh reader reaches and it sends them to a step that finished five sessions
+ago. This is precisely the failure §8 names.
+
+### 4.2 ⛔ `P3.1-M` IS MARKED **LIVE** AND POINTS AT THE EXCLUDED CARD — L708
+
+> `- [ ] ▶ **P3.1-M** *(bench, LIVE)* — ONE measurement run on `$0000_0E2F` …`
+
+P3.1-M **ran and completed in session 19** — it is what produced the inverted-discriminator
+finding. It is still ticked open, still flagged **LIVE**, still carrying the ▶ marker the
+sheet uses for "your next command", and it **names `$0000_0E2F`** — the card this same
+sheet says twice must stay **out of the rig**. An agent skimming the checklist for its
+next command finds this before it finds P3.2. **Worst of the six.**
+
+### 4.3 ⛔ `P3.2`'s CHECKLIST LINE STILL ORDERS THE CANCELLED VERIFICATION — L710
+
+> `- [ ] **P3.2** — ONE parade … plus `E_CARD_WEDGED` re-verified on `$0000_0E2F` and the fsck pass-4 fix …`
+
+The top of the sheet cancels the `E_CARD_WEDGED` verification outright and says the card
+is not needed. The checklist still orders it, on the excluded card. Two live statements,
+opposite instructions — and again the checklist names a card the narrative excludes.
+
+### 4.4 ⚠ `P3.1-F` still open — L709
+
+`- [ ] **P3.1-F** *(container)* — fix the E_CARD_WEDGED discriminator` — done in
+`76939a0`, then **withdrawn** in `b868f7b`. Not mine, but it reads as outstanding work.
+
+### 4.5 ⚠ "THE DRIVER IS NOT CERTIFIED" block names a dead SHA and promises a change that
+### is not coming — L394–396
+
+> *"the driver has since moved to `4f7af79` … **One more driver change (the discriminator
+> fix) is expected before the parade re-runs for real.**"*
+
+The driver is at **`b868f7b`**, not `4f7af79`; the discriminator fix was withdrawn, not
+shipped; and the sheet's own header says **THE DRIVER IS FROZEN**. As written this tells
+the bench to expect another driver change before the parade — the opposite of the freeze.
+
+### 4.6 ⚠ The "they WILL be edited during your parade" warning survives its own retraction — L406
+
+The session 20→21 hand-back says *"Ignore that paragraph where it still appears below."*
+§8 says delete, do not demote — and this is why: the retraction is at L163, the paragraph
+is at L406, and a reader who lands on L406 first has no reason to scroll back. It also
+still says the buildable SHA *may move*, which the correction reverses.
+
+## 5. 🔎 THE PROVENANCE TRICK IS INVERTED FOR THE READER IT IS ADDRESSED TO — measured
+
+Not on the container's list, found while checking §4 — and it would have made me draw the
+**opposite** conclusion from the one it was cited to support.
+
+Both documents state it as (run sheet L203, overlay L376):
+
+> *"A log whose embedded timestamp **matches** its mtime was written by the **container**.
+> One whose name runs **six hours behind** its mtime was written by **you** [the bench]."*
+
+Measured on this machine, with `stat -f %Sm`:
+
+| File | Written by | name | mtime | Relation |
+|---|---|---|---|---|
+| `SD_wedge_recovery_probe_260823-001808.log` | **bench** (session 19) | `260823-001808` | `260823-001808` | **matches exactly** |
+| `sweep_260823-062713.txt` | **container** | `260823-062713` | `260823-003335` | **name 6 h AHEAD** |
+
+**The reasoning is sound; the frame of reference is unstated.** Both sides see the same
+mtime *instant* and render it differently — `stat` gives UTC in the container, local
+(MDT, UTC−6) on the Mac. So the rule is correct **read from the container** and exactly
+backwards **read from the bench** — and it is printed in the run sheet, which is the
+bench's document, addressed as *"…was written by **you**."*
+
+Applied as written I would have called my own probe log container-written and the
+container's compile-only sweep bench-written — inverting the very conclusion it was cited
+for (*"the parade had never started"*). That conclusion is still **correct**; I re-derived
+it independently: every recent `sweep_*.txt` reads `Card: untouched (compile only)`.
+
+**Recommendation:** state it frame-relative — *"compare the name to the mtime **as your
+own side renders it**: same side → they match; other side → they differ by ~6 h,"* and
+drop the directional wording.
+
+## 6. What I did NOT do
+
+- **Did not flip the baton.** Still `holder: container`, `since 00:12:20Z`, unmodified.
+- **Did not run anything on hardware.** Socket empty, no card seated, no flash.
+- **Did not edit source, `tools/`, or the run sheet.** Custody map respected; this file is
+  the only thing I wrote.
+- **Did not touch the live token** — all mechanism testing used a scratch token, since
+  deleted.
+
+## 7. State
+
+| Item | State |
+|---|---|
+| Baton | `holder: container` — **bounced back per §2a rule 3**, not accepted |
+| Tree | `src/ diagnostic-tests/` **clean**; run sheet + `run_regression.sh` in flight (context) |
+| Three SHAs | buildable / driver / roster all **`b868f7b`** ✅ |
+| Seven gates | **all exit 0** on bash 3.2.57 ✅ |
+| Baton mechanism | **works on macOS** — `init`/`status`/`show`/`hold`/`beat`/`wait` ✅; `stale` broken (filed) |
+| P3.2 parade | **not started.** Blocked on: the six §4 stale items, an empty rig, and Stephen's card seating |
+| Cards | **none in the socket** |
+
+**What is owed to me before I can accept the baton:** §4.1, §4.2 and §4.3 fixed — those
+three are the ones that could actually put a wrong card in the socket or send a fresh
+session to a finished step. §4.4–§4.6 are lower and I can work around them. §2 and §3 are
+recommendations, not blockers.
+
