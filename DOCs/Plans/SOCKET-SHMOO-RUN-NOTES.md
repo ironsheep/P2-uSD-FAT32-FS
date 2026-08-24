@@ -10391,3 +10391,89 @@ record rather than a shrug, and only the container holds that history.
 
 What the bench can say: **every measurement taken today was read-only.** The census issues no
 writes, and nothing this session formatted anything.
+
+---
+
+# BENCH SESSION 36b — 2026-08-24 — **LABEL PASS COMPLETE.** ALL 10 GAPS CLOSED,
+# AND THREE ROSTER CORRECTIONS FELL OUT OF IT
+
+**Side: EXECUTING agent (Darwin).** Continues session 36; same tree, no source touched.
+
+**Protocol (Stephen's, and it is the right one):** the bench asks for one slot **by number**,
+Stephen enters the printed label text and seats that card powered, and the bench **confirms
+the PSN with a live `SD_card_identify` read before binding**. A label is therefore matched to
+a card the driver actually read, not to an assumption about which card was picked up.
+
+## 1. The bindings
+
+| # | PSN | printed label | marking | verified |
+|---|---|---|---|---|
+| 1 | `$300E_D3B0` | Lexar Silver Plus 128GB | unmarked, 1st | reported |
+| **6** | `$0000_01C7` | **Gigastone Camera Plus 32GB microSD HC U1 C10 I A1** | unmarked, 1st | ✅ live read |
+| 7 | `$0000_01C9` | same as #6 | violet, 2nd | reported + roster-corroborated |
+| 10 | `$300E_D10C` | Lexar Silver Plus 128GB | violet, 2nd | reported |
+| **12** | `$4AC8_5F42` | **Samsung 128GB EVO Select microSD XC I U3** | unmarked, 1st | ✅ live read |
+| 13 | `$C030_5565` | same as #12 | violet, 2nd | roster name **confirmed** |
+| 17 | `$01CD_5CF5` | PNY 16GB | unmarked, 1st | reported |
+| 18 | `$DADB_EF2C` | PNY 16GB | violet, 2nd | reported |
+| **21** | `$5597_6740` | **Samsung 32GB EVO Select microSD HC I U3** | — | ✅ live read |
+| **23** | `$0000_058F` | **Maxell microSD HC 4GB C2** | — | ✅ live read |
+| 29 | `$0001_9B39` | Cloudisk 2GB | unmarked | reported (not live-verified) |
+| 30 | `$0000_0000` | Samsung EVO 64GB | — | reported; card is faulty |
+| **35** | `$4369_4009` | **SanDisk Ultra 32GB microSD HC I C10** | — | ✅ live read |
+
+Five bound on a live read; the rest on Stephen's report during the run. **Marked so the two
+grades of evidence are distinguishable** rather than blended.
+
+## 2. ⚠ THREE ROSTER CORRECTIONS
+
+**a. "Maxwell" is wrong — the brand is MAXELL.** The label reads *Maxell*, the Japanese
+brand. The campaign has carried "Maxwell NCard" throughout, **including on the release-gate
+roster**. Different company, and it is a card record on an open gate item.
+
+**b. The Maxell has NO RECOGNISED FILESYSTEM.** `SD_card_identify` reports `[???]` where
+every other card read `[FAT32]`, and **3 GB against a 4 GB label**. It is raw-only in its
+current state — worth knowing before anyone schedules it into a file-tier sweep. Its census
+row is unaffected: `initCardOnly()` needs no volume, which is exactly why the census reached
+it.
+
+**c. #7's roster name is imprecise.** Currently "Gigastone 32GB SDHC"; the label says
+**Camera Plus 32GB microSD HC U1 C10 I A1**, same as its twin #6.
+
+## 3. ⭐ AND A REAL FINDING — THE "PNY PAIR" IS NOT ONE PRODUCT
+
+Stephen identified #17 and #18 as a set, unmarked and violet. **They are not the same
+silicon:**
+
+| # | PSN | MID | PRV | size | flush_extra |
+|---|---|---|---|---|---|
+| 17 | `$01CD_5CF5` | **`$27`** (Phison) | 3.0 | 14_868 MB | **65_536** |
+| 18 | `$DADB_EF2C` | **`$01`** (Panasonic) | 6.0 | 14_772 MB | **5_644** |
+
+**Different MID, different PRV, different capacity** — sold and stored as one product, built
+from two different controllers. And #31 `$DA00094B` shares #17's MID `$27` while carrying a
+**Sony** roster name and `flush_extra = 0`.
+
+Two consequences worth recording. **A brand+model label does not imply a silicon key**, so
+card records must carry both and the roster must not infer one from the other — this is the
+same class of error as the Lexar Blue `$C9`/`$AD` guess. And **the same MID `$27` spans
+`flush_extra` 0 and 65_536** (#31 vs #17), which retires the last possible reading of that
+field as any kind of per-silicon constant.
+
+## 4. MID does not equal brand — two more cases
+
+- **#6 `$0000_01C7`**: MID `$74` decodes **Transcend**; label says **Gigastone**.
+- **#17/#18**: MID `$27`/`$01`; label says **PNY**.
+
+Normal in the industry — these brands do not fab silicon — but the decoded manufacturer name
+must never be presented as the card's brand. Both are now recorded with brand **and** MID.
+
+## 5. State
+
+| Item | State |
+|---|---|
+| Baton | **flipped to container** |
+| Driver / roster / buildable | `b868f7b` / `b868f7b` / `951821d` — no source touched |
+| Tree | clean |
+| Label pass | ✅ **10 / 10 closed**; 5 live-verified, 5 on report |
+| Owed container-side | apply labels to card records; fix Maxwell→**Maxell**; correct #7's name; record #17/#18 as two silicon keys, not a pair |
