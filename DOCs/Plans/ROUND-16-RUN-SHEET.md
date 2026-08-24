@@ -128,8 +128,9 @@ dispatch shape and the §5b carve-out below.
 
 | | |
 |---|---|
-| **Source SHA to run** | **`b868f7b`** — `git log --oneline -1 -- src/ diagnostic-tests/` |
-| **PROVE IT IN THREE LINES** | driver → **`b868f7b`** · roster `src/regression-tests/` → **`b868f7b`** · buildable → **`b868f7b`** |
+| **Source SHA to run** | driver **`b868f7b`** — buildable has moved, see below |
+| **PROVE IT IN THREE LINES** | driver → **`b868f7b`** ✅ frozen · roster `src/regression-tests/` → **`b868f7b`** ✅ frozen · buildable → **`c8a4353`** ⚠ **MOVED, DELIBERATELY** |
+| ⚠ **THE BUILDABLE SHA MOVED AND THAT IS EXPECTED NOW** | `c8a4353` lands the instrument fixes you found plus three vehicles: the fsck pass-4 verifier, the MISO presence probe, and `-D REPEAT_10`. **The DRIVER and ROSTER did not move**, so P3.2's certification is untouched. The earlier "stop if any of the three moves" instruction applied to the parade, which is COMPLETE — it is spent, not violated |
 | **What changed** | *** THE WEDGE DISCRIMINATOR IS WITHDRAWN — your control killed it. *** `initCard()` returns `E_NO_CARD` unconditionally again, as before v1.8.0. `E_CARD_WEDGED` stays defined but **nothing produces it** |
 | **What it invalidated** | Driver and roster both moved, so the parade restarts. **This is the freeze** — no further driver change is planned before it |
 | **Roster** | **552** expected, unchanged |
