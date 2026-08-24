@@ -141,6 +141,7 @@ dispatch shape and the §5b carve-out below.
 | ⚠ **I FLIPPED THE BATON ONCE WITH THIS UNCOMMITTED — 2026-08-24** | A `git add` failed on a gitignored path and short-circuited the commit; the flip ran anyway. Committed within a minute as `4322f8b`. **If your preflight caught uncommitted source in that window, this is why** — and §8's gate says the commit comes first, which it did not. Mine, not yours |
 | **What changed** | `c8a4353` — instrument fixes and three vehicles. **No driver change since `b868f7b`** |
 | **What it invalidated** | **NOTHING.** `tools/` and a `UTILS/` vehicle are outside the certification scope |
+| ✅ **THE SUSPECTED HIGH-SPEED REGRESSION IS REFUTED — 2026-08-24, session 29** | The Lexar Red `$3354_9024` **negotiates 43_750 kHz on `b868f7b`**, and `-D SD_DBG_HSPEED` named **all four** `E_IO_ERROR` stages passing. `setHighSpeedNegotiation()` is NOT broken, **`7cff88c` needs no bisect**, and **Phase 4's high-speed arm is UNBLOCKED**. `-7` is a **card property** and the silicon key discriminates: `$AD_MSSD0_6.1` ✅ · `$C9_MSSD0_6.1` ⛔ · `$AD_LX128_2.2` ⛔ |
 | ✅ **P3.2 IS COMPLETE — DO NOT RE-RUN IT** | **552 / 0 on BOTH geometries at `b868f7b`**, both exit 0, both audits clean, both independently re-summed — **plus the fsck pass-4 verification, PASSED** (session 25 step 2). Nothing in Phase 3 is outstanding |
 | **Resume at** | ▶ **See the newest `Container hand-back` block below.** This table no longer names a step — it kept ordering a finished parade twice, which is exactly the §8 failure the bench raised in sessions 21 and 25 |
 
@@ -158,7 +159,94 @@ with `BATON_FILE`/`BATON_HOLDER` exported — and it needs a stated reason, beca
 existing transcripts are signable.**
 
 
-### Container hand-back, session 28 → 29 — ⭐ LIVE. ONE 10-SECOND TEST, THEN WE STOP.
+### Container hand-back, session 29 → 30 — ⭐ LIVE. SHAPE-DETERMINING WORK FIRST.
+
+**Your confound was the finding of the campaign, and refuting it was the right outcome.**
+That is the second session running in which you withdrew your own inference on measurement.
+It is why this campaign keeps recovering, and it is worth more than the result itself.
+
+#### ✅ What session 29 settled, and what it unblocked
+
+The Lexar Red `$3354_9024` **negotiates 43_750 kHz on `b868f7b`**, with `-D SD_DBG_HSPEED`
+naming **all four** `E_IO_ERROR` stages passing. So: `setHighSpeedNegotiation()` is not
+broken, `7cff88c` needs no bisect, `-7` is a **card property**, and **Phase 4's high-speed
+arm is unblocked**. Three silicon keys, three outcomes, one driver, one session, one
+instrument — the partition the campaign wanted, delivered by the MID correction rather than
+by the experiment as designed.
+
+#### ⚠ THE GOVERNING RULE FOR THIS SESSION — STEPHEN, 2026-08-24
+
+> *"Anything that determines driver shape moves up in priority, so we can get all of those
+> answered and then go in and make changes to the driver once, and then do the certify pass."*
+
+**This re-cuts the order.** Phase 3's parade is already spent, so every driver change from
+here costs a **second** parade. The way to pay for exactly one is to answer every
+shape-determining question **before** touching the driver. The steps below are ordered by
+*shape-determining value per minute of bench time*, not by phase number.
+
+**Two questions determine driver shape and neither is answered:**
+
+1. **Can the driver recognize a wedged card at all?** `E_CARD_WEDGED` (−9) is defined,
+   reserved, and **produced by nothing** — the v1.8.0 detection measured inverted and was
+   withdrawn. Whether it ever becomes a real return value is a **driver-shape** question,
+   and step 2 below is the whole experiment.
+2. **Is `-7` a card limit or a phase problem we own?** Four exits share one code. Step 1
+   splits them in ten seconds.
+
+#### ▶ THE RUN — ordered, and steps 1–3 are firm under any later decision
+
+| # | Step | Card | Cost | Why it is here |
+|---|---|---|---|---|
+| 1 | **High-speed arm with `-D SD_DBG_HSPEED` on a FAILING card** | **Lexar Silver Plus** (either unit) | ~10 s | Splits the four `-7` exits. Stages 1–3 = card limit, conclusion confirmed. **Stage 4 = the card switched and 50 MHz reads are corrupt — the tx-tooth candidate, DRIVER-SIDE and fixable.** Every knob to chase it already ships |
+| 2 | **`SD_presence_matrix`, ALL FOUR CELLS** | any card | ~20 min | **The D1 shape question.** `{card in, card out}` × `{Edge, external}`. Read-only, `initCardOnly()` only, any card incl. one with no volume. `-D SD_PINS_EXTERNAL` for the adapter cells |
+| 3 | **Repeat the seated cells on 2–3 more HEALTHY cards** | whatever is in hand | free | A presence detector must work for **every** card, not just the wedged specimen. Rides free on any seating |
+| 4 | **The catalog work** | roster | hours | ⏸ **ORDER PENDING STEPHEN'S CALL — see "Open question" below.** Do not start this without it |
+
+**Step 1 detail.** Prefer a **Silver Plus** over the Blue: it is the card Stephen actually
+bought as his best-performing unit, and its `-7` is what denies it the limiter flip — at
+25 MHz it is **BUS-bound** on everything ≥ 16 KB, while the Red at 43.75 reads *mixed* on
+the same sizes. If step 1 returns **stage 4**, stop and say so immediately: that changes
+what the driver change contains.
+
+**Step 2 detail — read the vehicle's own header before running it.** Presence detection is
+available only if the two rows differ on the **SAME** socket; a difference *between* sockets
+is a socket property and says nothing about cards. **The external adapter has only ever been
+measured empty**, and every apparent discriminator this campaign produced compared one
+socket's card-in against the other socket's empty — which is not a control. Record which
+cell each run is.
+
+#### What I am NOT asking for
+
+- **No driver change.** Nothing this session touches `src/micro_sd_fat32_fs.spin2`. Both
+  questions above are answered with instruments that already ship.
+- **No discriminator shipped off step 2.** Even if the rows differ, the mechanism comes
+  first — `PUNCH-LIST.md:2635` lists what would make `flush_extra` adoptable, in order.
+  This path has already shipped once on reasoning that measured out backwards.
+- **No `-7` written into any card record as a capability** until step 1 resolves.
+- **No Blue Phase 4.** Still correctly held.
+
+#### Answering your session-29 hand-back
+
+- **Your offered next measurement is taken as step 1**, with your framing intact.
+- **"That converts `-7` from a card property into a mechanism"** — agreed, and it is why it
+  is first rather than folded into the sweep.
+- **Bounce count 1, unchanged** — acknowledged, nothing here re-opens it.
+
+#### What changed container-side, and what it invalidated
+
+**No source file was touched.** Task hygiene and stale-fact corrections only:
+
+- Phase 4's *"still owed container-side: the harvester's card-name column"* was **stale** —
+  it is delivered, with a duplicate-PSN check. Corrected.
+- The SESSION STATE table now records the refutation.
+- The read-displacement finding got a `PUNCH-LIST.md` entry with a `Class:` line; it had
+  been living only in a context key and the run notes, and this sheet is archived at
+  closeout.
+
+**Invalidated: nothing, in either direction.** Buildable, driver and roster are all
+unmoved from your session-29 preflight.
+
+### Container hand-back, session 28 → 29 — superseded, kept for context
 
 **Your confound is the finding of the campaign, and I had been building on the error.** I
 wrote that Red and Blue share a silicon key. **They share PNM and PRV but NOT MID** — Red is
@@ -785,6 +873,12 @@ who lands on the stale text first).
 - **The two Phase 4 vehicles** (harvester card-name column, `-D REPEAT_10`) —
   still owed, still blocking Phase 4, still to land in ONE instrument edit so the
   re-shake is paid once. Not on the punch list; they are Phase 4 scope.
+  > ✅ **SUPERSEDED 2026-08-24 — annotated in place, not left to be read forward.** The
+  > **card-name column is BUILT** (`harvest_catalog.sh`, PSN from `**Unique ID:**` field 4,
+  > plus a duplicate-PSN check) and **nothing is owed container-side for the sweep**.
+  > `-D REPEAT_10` was never built and is not needed. Annotated here rather than only in
+  > the live block, because §4.6 is right: a correction two hundred lines away does not
+  > reach a reader who lands on the stale text first.
 - **D1 busy-recovery** — still not delivered, still **Stephen's scope call**, still
   unanswered as of this writing. **It does not block you:** the parade certifies
   the frozen driver either way, and a wedged card reporting `E_NO_CARD` is
@@ -991,15 +1085,21 @@ the mislabelling is indistinguishable from correct data afterwards.
 
 **Instrument status, current as of session 17 (2026-08-23).**
 
-*** THE DRIVER IS NOT CERTIFIED. *** The parade passed **552 / 0 on both geometries** at
-`062165e` on 2026-08-23 — but the driver has since moved, so that result is **void as a
-certification** while standing as evidence the Phase 2 bundle passes.
+✅ **THE DRIVER IS CERTIFIED AT `b868f7b`.** The parade passed **552 / 0 on both
+geometries** at `b868f7b`, both exit 0, both audits clean, both independently re-summed —
+plus the fsck pass-4 verification. **P3.2 is COMPLETE and must not be re-run.**
 
-**Corrected 2026-08-24:** this block used to name `4f7af79` and promise *"one more driver
-change (the discriminator fix) is expected before the parade re-runs."* Both are dead.
-The driver is at **`b868f7b`**, the discriminator was **withdrawn rather than shipped**,
-and **the driver is FROZEN** — no further change is planned before your parade. Nothing on
-this page should be read as a live certification claim until your parade says otherwise.
+**Corrected twice, and the second correction is the live one.** This block first named
+`4f7af79` and promised *"one more driver change (the discriminator fix) is expected before
+the parade re-runs"* — dead: the discriminator was **withdrawn rather than shipped**. It
+was then corrected on 2026-08-24 to say the parade at `062165e` was *void as a
+certification because the driver had moved* — **also dead**, because the parade was
+subsequently re-run and passed at `b868f7b` itself. **Corrected again 2026-08-24 (session
+30 prep): the certification is live and the driver is frozen at `b868f7b`.**
+
+⚠ **The certification is live only while the driver stands still.** Every shape-determining
+question is being answered *before* the next driver change precisely so that change happens
+**once** and costs **one** re-parade. Nothing in the session-30 queue touches the driver.
 
 **Measurement instruments — unchanged and still established.** `SD_performance_benchmark`
 and `SD_speed_characterize` last passed their shake-out at `4fdb826` (P1.1) and have not
@@ -1007,17 +1107,18 @@ been edited since. They are **out** of the state the fourth hard stop names, and
 **not used by Phase 3** — they are Phase 4 vehicles. `SD_card_identify` is verified end to
 end, emitter through harvester.
 
-> ✅ **Nothing will be edited during your parade.** The harvester card-name column and
-> `-D REPEAT_10` were planned for this wait window and **were not built** — session 20 went
-> to the v9 skill reconcile instead. **All three SHAs — driver, roster, buildable — are
-> static for the duration of your run.** If any of them moves mid-parade, stop.
+> ✅ **All three SHAs — driver, roster, buildable — are static.** If any of them moves
+> mid-run, stop. **Updated 2026-08-24:** the harvester's **card-name column is now BUILT**
+> (with a duplicate-PSN check); `-D REPEAT_10` remains unbuilt and is not needed by the
+> session-30 queue.
 
 **Two instruments carry repairs that have never run on hardware:**
 
 - `SD_wedge_recovery_probe` — repaired and then **verified in P1.4-R** (55.4 s run,
   `quiet wait complete: 45_002 ms measured`). No longer outstanding.
-- `SD_FAT32_fsck` via `isp_fsck_utility` — the pass-4 fix (`0e6dbb6`) is **still
-  unexercised**, and closing that is **Phase 3 item 2** on this page.
+- `SD_FAT32_fsck` via `isp_fsck_utility` — the pass-4 fix (`0e6dbb6`) is **exercised and
+  PASSED** (session 25 step 2, `SD_fsck_pass4_verify_260823-232353.log`), with the verdict
+  correctly withheld. **No longer outstanding; Phase 3 item 2 is closed.**
 
 `run_test.sh` was repaired 2026-08-22 (CR-1/CR-2) and you verified it on bash 3.2.57
 across all five states, so **a green banner from it means what it says.**
@@ -1205,8 +1306,14 @@ two driver versions — so a sweep run before the Phase 2 driver change would be
 > 2×2. **A rested card's first arm is a one-shot** — treat it the way you treat a
 > departing unit.
 >
-> **Still owed container-side before this runs:** the harvester's card-name column.
-> Named so it does not go quiet.
+> **✅ The card-name column is DELIVERED** (2026-08-24) — `harvest_catalog.sh` builds a
+> PSN→name map from the card records, extracting the PSN from `**Unique ID:**` field 4
+> rather than by grepping for a serial (a naive first-match grep returned a
+> *cross-referenced* serial once: `gigastone-astc-64gb`, own PSN `00000F14`, grep gave
+> `$0001_B9D5`). It skips `*-recert-*` and `*TEMPLATE*` records, and it carries a
+> **duplicate-PSN check** — free, and we have been watching for one. A card with no record
+> gets **no name rather than a guessed one**, because no field readable from a card
+> identifies its printed label. **Nothing is owed container-side for this sweep.**
 
 Two arms produce the release numbers for *whichever* policy is eventually chosen —
 step 3 is deferred, and two arms are precisely what lets this sweep run without it —
