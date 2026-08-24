@@ -346,7 +346,10 @@ function numfield(line, name,   raw) {
             cen_psn[card]     = bare_psn
             cen_miso[card]    = numfield($0, "miso_held")
             cen_resp[card]    = numfield($0, "cmd0_resp")
-            cen_flush[card]   = numfield($0, "flush_extra")
+            # *** 65536 IS A CENSORED VALUE, NOT A MEASUREMENT. *** It is
+            # RECOVERY_BUSY_TIMEOUT_CLKS -- the loop gave up, so the true figure is
+            # "at least this", and rendering a bare number invites reading it as one.
+            cen_flush[card]   = (numfield($0, "flush_extra") + 0 >= 65536) ? "65536+" : numfield($0, "flush_extra")
             # A pre-2026-08-24 census log has no crc_std/hs/post fields. Render those as "-"
             # rather than a bare "/", which reads like a measured zero.
             split(field($0, "crc_std"),  _c, "/"); cen_crcRstd[card]  = (_c[1] == "" ? "-" : _c[1]); cen_crcMstd[card]  = (_c[2] == "" ? "-" : _c[2])
