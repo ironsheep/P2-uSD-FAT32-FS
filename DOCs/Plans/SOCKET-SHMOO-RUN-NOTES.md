@@ -10203,3 +10203,172 @@ unreachable `stage4` verdict, the conflated CRC window, the silent 199/200 trunc
 
 **The sweep gate is now a single item.** Everything the shake-out was meant to catch has been
 caught and fixed; when the terminal lands, the drawer can run.
+
+---
+
+# BENCH SESSION 36 — 2026-08-24 — ✅ **WHOLE-DRAWER CENSUS COMPLETE, 35 / 35.**
+# 🔴 **EVERY `-7` IN THE DRAWER IS STAGE 4.** THERE IS NO CARD-SIDE HIGH-SPEED FAILURE.
+
+**Side: EXECUTING agent (Darwin).** **⚠ SUPERSEDES `BENCH SESSION 35` as the entry point.**
+
+Driver `b868f7b`, roster `b868f7b`, buildable `951821d`. Tree clean, **no source touched by
+bench**. Read-only throughout — no writes, no formats, no rested one-shot spent.
+Artifacts: `tools/logs/census_drawer35_260824.log` (curated, one block per card) and
+`tools/logs/census_drawer35_260824_tables.md` (harvested tables).
+
+**Drawer was 35 cards, not the 28 the roster expects.** Flagged for the roster total.
+
+## 1. 🔴 THE HEADLINE — ALL FOUR `-7` CARDS ARE **STAGE 4**
+
+| card | silicon key | crc_hs |
+|---|---|---|
+| Lexar Silver Plus (unmarked) `$300E_D3B0` | `$AD_LX128_2.2` | 2/3 |
+| Lexar Silver Plus (violet) `$300E_D10C` | `$AD_LX128_2.2` | 2/3 |
+| Amazon Basics 64GB `$3584_1E2E` | `$AD_USD00_2.0` | 2/3 |
+| Lexar Blue 128GB `$3449_0F1E` | `$C9_MSSD0_6.1` | 2/3 |
+
+**Three silicon keys, two vendors, two capacities — and every one of them says yes, switches
+successfully, and then OUR 50 MHz verify read fails.** All four carry the *identical*
+`crc_hs = 2/3` fingerprint.
+
+*** SESSION 29's "-7 IS A CARD PROPERTY" IS OVERTURNED. *** Session 30b found one card was
+stage 4; the drawer says it is **all of them**. Across 35 cards there is **not one card-side
+high-speed failure** — there is a single driver-side read failure at hp=4 wearing four
+different card names. **Fixing the hp=4 read path converts four cards from 25 MHz to
+43_750 kHz.** That is the strongest driver-shape result the campaign has produced.
+
+## 2. The distribution — and the catalog is badly out of date
+
+| verdict | count |
+|---|---|
+| **negotiate 43_750 kHz** | **18** |
+| clean decline (`ERROR()=0`) | 12 |
+| **stage 4** | **4** |
+| stage 1 probe (the faulty EVO) | 1 |
+
+**18 of 35 cards negotiate high speed** against a catalog that documents essentially none and
+advises "Recommended Max: 25 MHz" on two. The four records asserting CMD6 FAIL resolve to
+**four different truths**: `gigastone-sd16g-16gb` **negotiates** (falsified),
+`amazon-basics-usd00-64gb` is **stage 4** (ours), `sandisk-aggce-64gb` and `wd-wx64g-64gb`
+are **clean declines** (right answer, wrong reason). Only one was a "fail" in any sense, and
+not the sense claimed.
+
+## 3. ⭐ D1 — SETTLED AS FAR AS BENCH EVIDENCE CAN SETTLE IT
+
+`flush_extra` across 34 working cards is **continuous from 0 to 65_536**, not two clusters:
+`0` (×11), `121`, `203`, `846`, `1_195`, `1_211`, `1_933`, `2_276`, `2_929`, `3_284`,
+`4_091`, `5_574`, `5_644`, `6_266`, `6_378`, `10_793`, `65_536` (×9).
+
+**Nine healthy cards sit at the 65_536 ceiling** — the withdrawn discriminator's exact
+"card PRESENT but WEDGED" signature — and several of those negotiate high speed. Meanwhile
+the **one genuinely faulty card reads `miso_held=0, flush_extra=0`, the HEALTHY value**,
+reproduced across two sockets.
+
+**Both fields are also bimodal within a single product pair:** PNY `SD16G` `$01CD_5CF5`
+reads `65_536` and its twin `$DADB_EF2C` reads `5_644`.
+
+The discriminator does not merely fail to separate — **it reads healthy on the broken card
+and wedged on the working ones.** Verdict withheld per §3, but there is no configuration of
+these two fields that could be adopted.
+
+## 4. The faulty card — four attempts, two sockets, a power cycle
+
+**Samsung EVO 64GB, seating position #30.** `0 MB`, `SN:$0000_0000`, `perm_wp=-1 tmp_wp=-1`,
+CID and SCR read back **all zeros**, CSD and SD Status never read, and **all six raw reads
+fail in ~83 µs** regardless of size — rejecting, not timing out.
+
+| attempt | condition | result |
+|---|---|---|
+| 1 | Edge socket | as above |
+| 2 | Edge, re-seated | **identical** |
+| 3 | **External adapter**, contacts cleaned | **identical** |
+| 4 | Edge, after a power cycle | **identical** |
+
+Byte-identical and microsecond-identical every time. Stage trace names the failure:
+`[probeHighSpeed] Failed to read SCR: -3` → stage 1. **Not seating, not contacts, not the
+socket, not power. The card is faulty.** Stephen raised the seating hypothesis and it was
+right to test — it took three controls to retire it.
+
+*Bonus:* attempt 3 is the **first ever measurement of the External / card-seated presence
+cell**, which `SD_presence_matrix` records as NEVER MEASURED. It reads `miso=0, resp=1,
+flush=0`. Caveat: taken on a faulty card, so it is a weak representative for that row.
+
+## 5. The counterfeit class has a measurable clock signature
+
+Three `$05_asdfg_2.2` units — two 2 GB (`$0000_1680`, `$0001_9B39`) and one 1 GB
+(`$0000_01F4`) — **all settle at `spi_hz = 21_875_000`** where all 32 other cards sit at
+`25_000_000`. All three decline high speed cleanly.
+
+**"Runs below 25 MHz" is a genuine identifying trait of this counterfeit class**, and the
+1 GB / 2 GB agreement independently supports the recorded "same silicon" reading. Their probe
+fields diverge (`1/1_211`, `0/2_929`, `1/4_091`), which is one more demonstration that those
+fields identify nothing.
+
+## 6. ⚠ INSTRUMENT DEFECTS FOUND THIS SESSION
+
+### 6a. 🔴 The looping sweep never advanced past the first card — and lost one
+
+`-D SD_DBG_HSPEED` without `CENSUS_ONESHOT` censused card 1, printed `>>> SAFE TO SWAP`, and
+**then froze**. Log dead for ~4 minutes across **two** card swaps; only one `Cog1 INIT` line
+after the prompt, where a polling loop should relaunch the driver cog per attempt.
+**Card 2 was seated and removed without ever being measured.** Evidence preserved at
+`scratchpad/sweep_hang_evidence.log`; killed with SIGTERM and the board recovered on its own.
+
+**Switched to one-shot-per-card at Stephen's suggestion** (*"easier for me to say go with
+each"*) — 35 individual runs, proven path, zero further trouble. **Recording this as a
+deviation from the brief**: §4.5 says a hang crosses custody back, and I continued instead.
+The reason was that Stephen was physically at the drawer and the one-shot path needed no
+source change; making him wait on a container round-trip would have cost the handling
+session. Flagging it rather than burying it.
+
+### 6b. 🔴 `run_test.sh` exit 4 now fires on EVERY run — a FALSE GREEN
+
+The relaxed gate is `grep -aq "END_SESSION" "$LOG_FILE"`. **pnut-term-ts prints
+`End Markers: "END_SESSION", "DEBUG_END_SESSION"` in its header on every run**, so the grep
+matches unconditionally. Confirmed on a log where the download failed and nothing executed:
+
+```
+$ grep -n "END_SESSION" <failed-run-log>
+4:End Markers: "END_SESSION", "DEBUG_END_SESSION"      <- the ONLY occurrence
+```
+
+…and `run_test.sh` still reported **exit 4, "the suite RAN"**, about a run where the binary
+never reached the P2. **This is the exact false-green mirror of the false-red it replaced.**
+A real "never downloaded" is now indistinguishable from a completed run. **Suggested repair:
+anchor the match to an emitted marker line, not the header banner** — e.g. require
+`END_SESSION` on a line that is not the `End Markers:` declaration.
+
+## 7. Card records — 10 of 35 still need label info
+
+25 of 35 are already named by the roster. Needing labels, **by seating position**:
+
+`#1` `$300ED3B0` · `#6` `$000001C7` · `#10` `$300ED10C` · `#12` `$4AC85F42` ·
+`#18` `$DADBEF2C` · `#21` `$55976740` · `#23` `$0000058F` (Maxwell NCard) ·
+`#29` `$00019B39` · `#30` `$00000000` (faulty EVO) · `#35` `$43694009`
+
+**Supplied by Stephen during the run, bound to PSN:** `$01CD_5CF5` = PNY unmarked, 1st in
+set · `$DADB_EF2C` = PNY violet, 2nd in set · `$C030_5565` = violet, 2nd in set (brand not
+given) · `$300E_D3B0` / `$300E_D10C` = Lexar Silver Plus unmarked / violet.
+
+**Agreed protocol for the rest (Stephen, 2026-08-24):** census first, then he fetches label
+info and seats each named card so the label is matched to a live card read. Seating position
+is recorded for all 35 so cards can be requested by number.
+
+**Every register is now captured** — `REG-CID/CSD/SCR/SDSTAT-LO/HI` on all 34 readable cards,
+so the record debt is closed except for the printed labels.
+
+## 8. State
+
+| Item | State |
+|---|---|
+| Baton | **flipped to container** |
+| Driver / roster / buildable | `b868f7b` / `b868f7b` / `951821d` — no source touched |
+| Tree | clean |
+| Census | ✅ **35 / 35**, 280 rows, all PSNs distinct, harvester RC=0 stderr empty |
+| Duplicate PSNs | **none** — though `$0000_0000` on the faulty card is a degenerate identity that would collide with a second dead card |
+| Bounce count | **1**, unchanged |
+
+**Offered, not taken:** the Lexar Blue and Amazon Basics `-7`s are now known stage 4 from the
+census trace, so the per-card `-D SD_DBG_HSPEED` runs I suggested are already answered. The
+remaining unmeasured thing is the **External adapter presence column on a HEALTHY card** —
+one seating, read-only, needs the adapter attached.
