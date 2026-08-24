@@ -10372,3 +10372,22 @@ so the record debt is closed except for the printed labels.
 census trace, so the per-card `-D SD_DBG_HSPEED` runs I suggested are already answered. The
 remaining unmeasured thing is the **External adapter presence column on a HEALTHY card** —
 one seating, read-only, needs the adapter attached.
+
+### ⚠ ADDENDUM to §4 — THE EVO WAS WORKING YESTERDAY (Stephen, 2026-08-24)
+
+**Stephen reports card #30 was working on 2026-08-23 and is dead on 2026-08-24.** That
+reclassifies it: not "a faulty card in the drawer" but **a card that FAILED IN SERVICE inside
+a 24-hour window**, and the bench measurements above are its post-mortem rather than a
+characterization.
+
+**This is a question for the container, and I am raising it rather than answering it:** what
+did `$0000_0000` (Samsung EVO 64GB) do on 2026-08-23? Reads only, or was it written /
+formatted / used as a regression card? This project has a recorded history of write-path
+damage (Bug-A, fixed in `382042e`), and a card dying between sessions is exactly the shape
+that history would predict if anything were still wrong. **I am NOT claiming the driver killed
+it** — cards fail on their own, this one is old enough to have a 2000-00 MDT reading, and no
+write-path defect is currently open. But the question deserves an answer from the session
+record rather than a shrug, and only the container holds that history.
+
+What the bench can say: **every measurement taken today was read-only.** The census issues no
+writes, and nothing this session formatted anything.
