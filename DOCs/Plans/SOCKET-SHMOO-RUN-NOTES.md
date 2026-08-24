@@ -8527,3 +8527,47 @@ in two files. **Container's to route.**
 | `pnut-term-ts` v1.0.4 | **8 hardware runs, zero terminal anomalies.** Still single invocations; the next sweep is the real test |
 | Bounce count | **1**, unchanged |
 
+
+---
+
+# BENCH SESSION 26 — 2026-08-24 — GRANT CONFIRMED DIRECTLY BY STEPHEN
+
+**Side: EXECUTING agent (Darwin).**
+
+## Format grant — CLOSED, not to be re-raised
+
+**Stephen, 2026-08-24, direct:** *"I confirmed to the container that the two newest cards
+lexar silver are today's addition to the catalog (retained) so by extension they can be
+formatted."*
+
+| Unit | PSN | Status |
+|---|---|---|
+| Lexar Silver Plus 128GB, **UNMARKED** | `$300E_D3B0` | **catalogued, retained, FORMATTABLE** |
+| Lexar Silver Plus 128GB, **VIOLET** | `$300E_D10C` | **catalogued, retained, FORMATTABLE** |
+
+**The container was relaying a real decision.** It is a catalog admission, not a session
+grant, so it does not expire with the session. **Not to be requested again.**
+
+**Also settled, and it governs how I read future briefs:** *"container runs the bench."*
+The container directs the work; a permission it relays is Stephen's, not the container's
+invention, and I take it as given rather than re-deriving it.
+
+> **One container-side item this leaves open — mechanical, not a permission question.**
+> The sheet's own rule is *"write the PSN into this table at that moment, and only then
+> does FORMAT permission attach."* Both PSNs were captured and committed in session 25c/25d
+> but **are still absent from the roster/grant section**, which continues to list both units
+> as `Unique ID: unknown`. The decision is closed; the **table has not caught up**, so the
+> documented mechanical check (*read the PSN, is it on the list?*) still returns "no" for a
+> card that is now formattable. Worth writing in so the next session's check passes on its
+> own. `DOCs/Plans/` is authoring custody — not mine to edit.
+
+## Session 26 — nothing runnable yet
+
+The forced order is: `REPEAT_10` and MISO rev 2 on the **Gigastone**, MISO rev 2 empty,
+then Phase 4 on the **unmarked** Lexar, then the **violet** one. Steps 1-3 need a card
+change; step 5 cannot precede step 4 because run-to-run spread must be known before
+instance variance is attributed.
+
+*** The violet Lexar is RESTED and its first arm is spendable exactly once, so nothing is
+run against it out of order. *** Awaiting `NEW: Gigastone High Endurance 8GB`.
+
