@@ -472,19 +472,29 @@ END {
         print "something if it exceeds A-to-B.** Without that control the tool would"
         print "manufacture the displacement it exists to measure."
         print ""
-        print "| Card | 512B A/B/C us | 32K A/B/C us | A-to-B 32K | B-to-C 32K |"
-        print "|---|---|---|---|---|"
+        print "*** THE 512B CONTROL IS ENORMOUS AND THAT IS THE POINT OF SHOWING IT. ***"
+        print "On the shake-out card a single-sector read moved -49.5% between two cold"
+        print "ranges with NOTHING in between, while 32K moved -0.8%. So a 512B B-to-C"
+        print "shift is not evidence of anything on its own, and this table shows both"
+        print "control limbs rather than only the 32K one, so nobody reads single-sector"
+        print "noise as displacement. Judge each size against ITS OWN control."
+        print ""
+        print "| Card | 512B A/B/C us | 512B A-to-B | 512B B-to-C | 32K A/B/C us | 32K A-to-B | 32K B-to-C |"
+        print "|---|---|---|---|---|---|---|"
         for (i = 1; i <= cen_n; i++) {
             k = cen_order[i]
             a32 = cen_us[k SUBSEP "A" SUBSEP 32768] + 0
             b32 = cen_us[k SUBSEP "B" SUBSEP 32768] + 0
             c32 = cen_us[k SUBSEP "C" SUBSEP 32768] + 0
+            a5 = cen_us[k SUBSEP "A" SUBSEP 512] + 0
+            b5 = cen_us[k SUBSEP "B" SUBSEP 512] + 0
+            c5 = cen_us[k SUBSEP "C" SUBSEP 512] + 0
+            ab5 = (a5 > 0) ? sprintf("%+.1f%%", (b5 - a5) * 100.0 / a5) : "-"
+            bc5 = (b5 > 0) ? sprintf("%+.1f%%", (c5 - b5) * 100.0 / b5) : "-"
             ab = (a32 > 0) ? sprintf("%+.1f%%", (b32 - a32) * 100.0 / a32) : "-"
             bc = (b32 > 0) ? sprintf("%+.1f%%", (c32 - b32) * 100.0 / b32) : "-"
-            printf "| %s | %s/%s/%s | %d/%d/%d | %s | %s |\n", \
-                nameof(cen_psn[k]), \
-                cen_us[k SUBSEP "A" SUBSEP 512], cen_us[k SUBSEP "B" SUBSEP 512], cen_us[k SUBSEP "C" SUBSEP 512], \
-                a32, b32, c32, ab, bc
+            printf "| %s | %d/%d/%d | %s | %s | %d/%d/%d | %s | %s |\n", \
+                nameof(cen_psn[k]), a5, b5, c5, ab5, bc5, a32, b32, c32, ab, bc
         }
         print ""
     }
