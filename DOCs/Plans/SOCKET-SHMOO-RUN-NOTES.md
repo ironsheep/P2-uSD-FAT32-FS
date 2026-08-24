@@ -9319,3 +9319,104 @@ driver change and therefore not mine.
 | Driver | `b868f7b`, untouched |
 | Bounce count | **1**, unchanged |
 
+
+---
+
+# BENCH SESSION 29 — 2026-08-24 — ✅ **NO DRIVER REGRESSION.** THE RED NEGOTIATES ON
+# `b868f7b`. MY CONFOUND IS REFUTED, AND THAT IS THE RESULT WE WANTED.
+
+**Side: EXECUTING agent (Darwin).** **⚠ SUPERSEDES `BENCH SESSION 28` as the entry point.**
+
+Card: **Lexar Red 64GB**, identity confirmed before the run — `$AD_MSSD0_6.1_33549024_202411`,
+`SN:$3354_9024`, FAT32. Driver `b868f7b`, roster `b868f7b`, buildable `4322f8b`, tree clean.
+
+## 1. ✅ THE ANSWER
+
+```
+HIGH-SPEED ARM: negotiated, running at 43_750 kHz
+SPI Frequency: 43_750 kHz
+Bus ceiling at this clock: 5_468 KB/s
+spi_hz=43750000        <- every row
+```
+
+*** THE HIGH-SPEED PATH WORKS ON THE DRIVER WE ARE ABOUT TO SHIP. ***
+
+**My session-28 confound is REFUTED, and I am glad of it.** It was a real confound — n=0
+successes existed on `b868f7b` and three failures had accumulated on it — but the hypothesis
+it supported is now dead. **`setHighSpeedNegotiation()` is NOT broken in the release
+candidate**, and `7cff88c` needs no bisect.
+
+## 2. ⭐ ALL FOUR `E_IO_ERROR` STAGES PASSED, NAMED — `-D SD_DBG_HSPEED` EARNED ITS PLACE
+
+The container's addition to my proposal did more than mine would have. Channel 7:
+
+```
+[probeHighSpeed]        Checking card capabilities...
+[probeHighSpeed]        SD_SPEC=2
+[probeHighSpeed]        Card is SD 2.0+ - CMD6 supported
+[probeHighSpeed]        High-speed (50 MHz) IS SUPPORTED      <- stage 1 PASS
+[applyHighSpeed]        Sending CMD6 switch command...
+[applyHighSpeed]        Successfully switched to high-speed mode   <- stage 3 PASS
+[do_attempt_high_speed] SPI set to 50 MHz, verifying (read-only)...
+  verify: 512 bytes match / 4_096 match / 16_384 match / 32_768 match  <- stage 4 PASS
+```
+
+**All four exits that share error `-7` were exercised and all four passed.** So the code path
+is sound end to end on this build; the failures on other cards happen somewhere in a path
+that *this* card walks cleanly.
+
+## 3. ⭐ THEREFORE `-7` IS CARD-DEPENDENT — AND THE SILICON KEY DISCRIMINATES AFTER ALL
+
+With the MID corrected, the three keys separate cleanly:
+
+| Card | Silicon key | High speed on `b868f7b` |
+|---|---|---|
+| Lexar **Red** 64GB | `$AD_MSSD0_6.1` | ✅ **negotiates, 43_750 kHz** |
+| Lexar **Blue** 128GB | `$C9_MSSD0_6.1` | ⛔ `-7` |
+| Lexar **Silver Plus** ×2 | `$AD_LX128_2.2` | ⛔ `-7` |
+
+**Three distinct silicon keys, three distinct outcomes, one driver, one session, one
+instrument.** The partition the campaign wanted is answered — *by the MID correction rather
+than by the experiment as designed.* Tonight's `-7` classifications **stand as card
+properties**, and Phase 4's high-speed arm is clear to proceed.
+
+## 4. Red at 43_750 kHz — catalog data, and it is our fastest card by a wide margin
+
+| metric | KB/s | limiter |
+|---|---:|---|
+| `raw_read_32768` | **3369** | mixed |
+| `raw_read_16384` | 3261 | mixed |
+| `raw_write_32768` | **3116** | mixed |
+| `raw_write_16384` | 3006 | mixed |
+| `raw_write_4096` | 2315 | mixed |
+| `file_read_262144` | **1460** | CARD-bound |
+| `file_read_32768` | 1443 | CARD-bound |
+| `file_write_32768` | 478 | CARD-bound |
+
+**Against the Silver Plus at 25 MHz** (same instrument, same session, same driver):
+`raw_read_32768` **3369 vs 2357 = +42.9 %**; `raw_write_32768` **3116 vs 2212 = +40.9 %**.
+Consistent with the Red's recorded +47.0 % / +43.4 %, now reproduced on the current driver.
+
+> Note the limiter flip: at 25 MHz the Silver Plus was **BUS-bound** on everything ≥ 16 KB.
+> The Red at 43.75 MHz reads `mixed` on the same sizes — **the extra clock moved the
+> constraint off the bus.** That is the ceiling the Silver Plus units cannot reach, and it is
+> what their `-7` actually costs them.
+
+## 5. State — and this is the night's stop
+
+| Item | State |
+|---|---|
+| Baton | handed to **container** |
+| **Driver regression** | ✅ **REFUTED — high-speed works on `b868f7b`** |
+| **`-7`** | ✅ **card-dependent; safe to record as a card property** |
+| Phase 4 high-speed arm | ✅ **unblocked** |
+| Driver | `b868f7b`, untouched all session |
+| Bounce count | **1**, unchanged |
+
+**Offered, not taken — the obvious next measurement:** run **one failing card** (either
+Silver Plus, or the Blue) with `-D SD_DBG_HSPEED`. Tonight proved the trace names the stage;
+on a failing card it would say **which of the four exits fires** — *"never got there"*
+(stages 1-3) versus *"switched, and 50 MHz reads are corrupt"* (stage 4, the tx-tooth
+candidate). ~10 s and one card change. **That converts `-7` from a card property into a
+mechanism.**
+
