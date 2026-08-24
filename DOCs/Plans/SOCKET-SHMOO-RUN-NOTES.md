@@ -9220,3 +9220,102 @@ disturb it — both units were compared std-to-std and HS-to-HS, never across.
 reads"* from *"any high-speed attempt displaces reads"*, and it decides how wide the Phase 4
 consequence is. Needs a card change — **an offer, not an action.**
 
+
+---
+
+# BENCH SESSION 28 — 2026-08-24 — ⛔⛔⛔ EVERY `-7` IS AT `b868f7b`. THE ONLY SUCCESSFUL
+# NEGOTIATION EVER RECORDED WAS AT `00a8d45`. **`-7` MAY BE A DRIVER REGRESSION.**
+
+**Side: EXECUTING agent (Darwin).** **⚠ SUPERSEDES `BENCH SESSION 27b` as the entry point.**
+
+## 1. ⛔ FIRST: TONIGHT'S EXPERIMENT LOST ITS PREMISE BEFORE IT RAN
+
+The brief partitions on *"Red and Blue share a silicon key (`MSSD0_6.1`, same PNM **and**
+PRV)."* **The Blue's measured key is `$C9_MSSD0_6.1`.**
+
+| Card | Silicon key | High speed |
+|---|---|---|
+| Lexar **Red** 64GB | **`$AD`**`_MSSD0_6.1` | ✅ **+47.0 % / +43.4 %**, 3 units |
+| Lexar **Blue** 128GB | **`$C9`**`_MSSD0_6.1` | ⛔ **`-7`** *(tonight)* |
+| Lexar **Silver Plus** ×2 | **`$AD`**`_LX128_2.2` | ⛔ **`-7`** |
+
+*** Red and Blue share PNM and PRV but NOT MID. They are not the same part. *** So a `-7` on
+Blue does **not** make Red an outlier, and the brief's inference table does not apply.
+
+**The catalog is wrong about this too:** `CARD-CATALOG.md:143` records the Blue as
+*"Lexar (Longsys `$AD`)"* — an assumption. Its own record says `Unknown_MSSD0_6.1_…`,
+undecoded. **It decodes as `$C9`.**
+
+**And I helped put it there.** In session 25c I wrote that the Blue's `Unknown` MID was
+*"more likely a decode gap than a different vendor, since Silver Plus decodes `$AD` cleanly
+on the same Longsys/Lexar line."* **That inference was wrong** and it pointed at the
+conclusion the brief then built on. Measured beats inferred; I should have said "unknown
+until read."
+
+## 2. ⛔⛔⛔ THE REAL FINDING — AND IT IS A RELEASE-GATE PROBLEM
+
+*** EVERY HIGH-SPEED SUCCESS EVER RECORDED IN THIS CAMPAIGN PREDATES THE CURRENT DRIVER.
+EVERY `-7` IS ON IT. ***
+
+| Observation | Driver | Result |
+|---|---|---|
+| Lexar Red ×3, step 5, **2026-08-21** | **`00a8d45`** (2026-08-20) | ✅ **negotiated, 43_750 kHz, +47 %** |
+| Silver Plus unmarked, tonight | **`b868f7b`** | ⛔ `-7` |
+| Silver Plus violet, tonight | **`b868f7b`** | ⛔ `-7` |
+| **Lexar Blue, tonight** | **`b868f7b`** | ⛔ **`-7`** |
+
+**The driver moved seven times in between — and one of them is named for this exact code:**
+
+```
+7cff88c 2026-08-23  setHighSpeedNegotiation(): ship the escape hatch before the thing it escapes
+1f14b35 2026-08-22  Split cardWarnings() ...
+e90d82b 2026-08-22  A card that is present and wedged ...
+00a8d45 2026-08-20  <-- the last driver under which negotiation was OBSERVED TO WORK
+```
+
+*** NO CARD HAS EVER BEEN OBSERVED TO NEGOTIATE HIGH SPEED ON `b868f7b`. *** Three units,
+two vendors, two silicon keys, all `-7`, all on this driver. **That is a confound, not a
+card property — and I have been recording it as a card property all night.**
+
+**I am not claiming causation.** What is established: every failure is on one driver, the
+sole success is on an older one, a commit between them explicitly touches high-speed
+negotiation, and n=0 successes exist on the current build.
+
+### 🔴 WHY THIS IS A RELEASE GATE ISSUE, NOT A CURIOSITY
+
+- **v1.8.0 ships `setHighSpeedNegotiation()` as a feature.** If negotiation is broken at
+  `b868f7b`, the release ships a feature that cannot succeed.
+- **Phase 4's high-speed arm is half the catalog.** Every high-speed row taken on this
+  driver may be measuring a broken negotiator rather than a card, and every card would be
+  published as failing a capability it may well have.
+- **Tonight's "`-7` is a product property of `LX128_2.2`" conclusion is unsafe** and should
+  not be written into any card record until §3 runs.
+
+## 3. ▶ THE DECISIVE TEST IS ONE CARD AND ~10 SECONDS
+
+*** SEAT THE LEXAR RED 64GB `$3354_9024` AND RUN THE HIGH-SPEED ARM ON `b868f7b`. ***
+
+| Red result | Meaning |
+|---|---|
+| **negotiates at 43_750** | Driver is fine. `-7` is genuinely card/silicon-dependent, tonight's conclusions stand, Phase 4 proceeds |
+| **`-7`** | *** **DRIVER REGRESSION between `00a8d45` and `b868f7b`.** *** Every `-7` tonight is void as a card property, `setHighSpeedNegotiation()` is broken in the release candidate, and Phase 4's high-speed arm stops until it is fixed |
+
+The Red is catalogued, retained and formattable, and its high-speed behaviour is the
+best-established datum in the campaign — **three units, identical to the decimal, < 0.1 %
+spread.** It is the only card that can answer this.
+
+**If the container wants it narrower:** `7cff88c` is the obvious bisect point, but that is a
+driver change and therefore not mine.
+
+## 4. State
+
+| Item | State |
+|---|---|
+| Baton | handed to **container** |
+| Blue identity | `$C9_MSSD0_6.1_34490F1E_202504` — **MID corrects the catalog** |
+| Blue high speed | ⛔ `-7` at `b868f7b` |
+| Blue Phase 4 | ⏸ **not started** — pointless until §3 resolves which driver the numbers describe |
+| **`-7` classification** | ⛔ **UNSAFE — confounded with driver version** |
+| Driver | `b868f7b`, untouched |
+| Bounce count | **1**, unchanged |
+
