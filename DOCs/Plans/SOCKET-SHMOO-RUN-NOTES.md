@@ -8661,3 +8661,99 @@ answered on a spent card. If it matters for the catalog's write rows, it needs a
 unit — and the two Lexars are the only rested cards in play, which is exactly the state
 steps 4-5 are about to spend. **Container's call whether to instrument for it there.**
 
+
+---
+
+# BENCH SESSION 26c — 2026-08-24 — ⭐ STEP 3: THE PREDICTION IS REFUTED. THE NULL STANDS.
+# AND THE EXTERNAL SOCKET DID SOMETHING THE EDGE SOCKET NEVER DOES.
+
+**Side: EXECUTING agent (Darwin).** **⚠ SUPERSEDES `BENCH SESSION 26b` as the entry point.**
+
+Socket empty. Probe rev 2 run **twice**, 61 s / 60 s, both `exit 0`.
+
+## 1. ⛔ THE PREDICTION ON RECORD IS REFUTED — NO CROSSING, ANYWHERE
+
+The sheet's prediction: *"empty crosses HIGH→LOW past 1 ms, card stays flat. If it does not
+cross, the mechanism is wrong and the null stands."*
+
+**It does not cross.**
+
+| Comparison | Result |
+|---|---|
+| Empty run 1 vs empty run 2, all cells | **IDENTICAL** — deterministic |
+| **Card-in vs empty, every cell, both sockets, all 7 settles + post-flush** | *** **ZERO CELLS DIFFER** *** |
+
+Edge socket, empty: `32/32` at `imm`, `+10us`, `+1ms`, `+10ms`, `+100ms`, `+300ms`, `+1s`,
+and `32/32` both before **and** after the post-flush arm — in all 20 configurations.
+**Identical to the card-in limb in every one.**
+
+*** Extending the settle window to 1 s and adding a post-flush arm that reproduces
+`initCard()`'s sample point changed NOTHING on the Edge socket. The mechanism proposed for
+rev 2 is not what produced session 19's separation. ***
+
+**By the container's own framing, this closes it: D1 becomes a documented limitation.**
+On the Edge socket the driver **cannot** distinguish a wedged card from an empty socket,
+and `E_CARD_WEDGED` stays defined and unproduced. That is a real result.
+
+## 2. ⭐ BUT THE EXTERNAL SOCKET'S POST-FLUSH ARM **DOES** CROSS — one cell, and it is the
+## cell that reproduces `initCard()`
+
+Same run, same transcript, socket 2 — **which is also empty:**
+
+```
+POST-FLUSH ARM -- reproduces initCard()'s sample point
+DIR  MODE               before   after
+ 0   none (no WRPIN)    32/32    32/32
+ 0   P_NORMAL           32/32    32/32
+ 0   P_HIGH_15K         32/32 -> 0/32     <<< CROSSES HIGH -> LOW
+ 0   P_HIGH_1K5          0/32     0/32
+ 0   P_HIGH_150K         0/32     0/32
+ 1   (all five modes)   32/32    32/32
+```
+
+*** A HIGH→LOW crossing exists, at DIR=0 + `P_HIGH_15K`, caused by the flush, at exactly the
+sample point `initCard()` uses. *** That is the shape session 19 saw and rev 2 went looking
+for — **on the other socket.**
+
+⛔ **AND IT IS UNINTERPRETABLE AS PRESENCE DETECTION, FOR THE SAME REASON AS LAST SESSION.**
+The external adapter has **still only ever been measured EMPTY.** A crossing that happens
+with no card present tells us the flush moves that line; it does **not** tell us a card
+would move it differently. **Not adopted, not a finding — a lead, and the same lead I
+refused to adopt in session 25 for the same missing control.**
+
+**What changed is how much it now matters.** In session 25 the missing cell was tidiness.
+Now it is the only place in the entire matrix where anything moves at all, and it moves at
+the driver's own sample point. *** One card into the external adapter, one 60 s read-only
+run, and Q5 closes either way. *** Still an **offer** — it needs a physical change (§5b).
+
+## 3. ⚠ AN INTERNAL DISCREPANCY IN THE INSTRUMENT — naming it, not resolving it
+
+On the external socket, the two arms disagree about the same nominal condition:
+
+- **Settle table**, DIR=0, `P_HIGH_15K`: `0/32` at **every** column, including `imm`
+- **Post-flush arm**, DIR=0, `P_HIGH_15K`, **`before`**: `32/32`
+
+Same socket, same DIR, same mode, and `before` should precede any flush effect. The two
+plausibly measure genuinely different setups — the post-flush arm states it reproduces
+`initCard()`'s conditions (CS HIGH, `waitus(10)` per half), which need not match the settle
+table's configuration. **If so this is fine and only needs a word in the header.**
+
+*** But I cannot tell from the transcript which it is, and an instrument reporting two
+values for what reads as one condition is the shape §4.4 exists to catch. *** I am **not**
+calling it a fault — I am declining to interpret the crossing in §2 until the container says
+which reading is right. It is the container's instrument.
+
+## 4. State
+
+| Item | State |
+|---|---|
+| Baton | `holder: bench` — held |
+| Step 3 | ✅ **COMPLETE — clean null on the Edge socket, deterministic 2/2. Prediction refuted** |
+| D1 | **closes as a documented limitation** on the Edge socket — container's call to write it |
+| External-socket crossing | ⚠ **real, at `initCard()`'s sample point, and uninterpretable without a card-in limb** |
+| Instrument discrepancy | ⚠ named in §3, unresolved, container's |
+| Steps 4-5 | ⏸ need `NEW: Lexar Silver Plus 128GB, unmarked` |
+| Driver | `b868f7b`, untouched |
+| `pnut-term-ts` v1.0.4 | 13 consecutive clean runs |
+| Bounce count | **1**, unchanged |
+
