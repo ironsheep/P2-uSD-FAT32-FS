@@ -200,7 +200,8 @@ shape-determining question **before** touching the driver. The steps below are o
 | 1 | **High-speed arm with `-D SD_DBG_HSPEED` on a FAILING card** | **Lexar Silver Plus** (either unit) | ~10 s | Splits the four `-7` exits. Stages 1–3 = card limit, conclusion confirmed. **Stage 4 = the card switched and 50 MHz reads are corrupt — the tx-tooth candidate, DRIVER-SIDE and fixable.** Every knob to chase it already ships |
 | 2 | **`SD_presence_matrix`, ALL FOUR CELLS** | any card | ~20 min | **The D1 shape question.** `{card in, card out}` × `{Edge, external}`. Read-only, `initCardOnly()` only, any card incl. one with no volume. `-D SD_PINS_EXTERNAL` for the adapter cells |
 | 3 | **Repeat the seated cells on 2–3 more HEALTHY cards** | whatever is in hand | free | A presence detector must work for **every** card, not just the wedged specimen. Rides free on any seating |
-| 4 | **The catalog work** | roster | hours | ⏸ **ORDER PENDING STEPHEN'S CALL — see "Open question" below.** Do not start this without it |
+| 2b | **TOOTH MAP the card from step 1, if it is a high-performance unit** | **same Silver Plus, same seating** | ~20 min | **Stephen, 2026-08-24: high-performance cards get stripped and the teeth looked for.** Writes, so it spends a rested one-shot — **but both Silver Plus units and the Red already have theirs banked**, so these specific cards cost nothing. DO NOT tooth-map any card whose rested cell is not yet banked (protects the EVO Selects for P4-PRE) |
+| 4 | **CAPABILITY CENSUS — read-only, whole drawer** | roster | instrument in build | **DECIDED 2026-08-24: split the sweep by what it costs.** Census now (read-only, spends no rested state, informs driver shape); throughput sweep once, later, on the final driver |
 
 **Step 1 detail.** Prefer a **Silver Plus** over the Blue: it is the card Stephen actually
 bought as his best-performing unit, and its `-7` is what denies it the limiter flip — at
@@ -214,6 +215,38 @@ is a socket property and says nothing about cards. **The external adapter has on
 measured empty**, and every apparent discriminator this campaign produced compared one
 socket's card-in against the other socket's empty — which is not a control. Record which
 cell each run is.
+
+#### STEP 4 — WHY THE CENSUS EXISTS, AND WHAT IT MUST CARRY
+
+**Stephen's requirement, 2026-08-24:** *"if we can't tell from that first phase if the card
+will negotiate high speed, we're missing something we need from that first phase."*
+Correct, and it rules out a register-only census: **all three Lexars declare
+`TRAN_SPEED = 25 MHz` and the Red negotiates 43_750 anyway.** The census must **measure**
+the negotiation, not read a claim about it.
+
+**That is affordable because `attemptHighSpeed()` is all reads** -- capability probe,
+baseline read, CMD6 switch, 50 MHz verify read. **No writes, so no rested one-shot is
+spent** and every card's write cell survives for the throughput sweep.
+
+**AND IT IS URGENT, because the catalog currently publishes the WRONG ANSWER.** Not one of
+the 28 card records documents a confirmed negotiation, while **four assert CMD6 FAIL** --
+`gigastone-sd16g-16gb`, `sandisk-aggce-64gb`, `amazon-basics-usd00-64gb`, `wd-wx64g-64gb` --
+two of them concluding **"Recommended Max: 25 MHz"**. Every one was measured **at 27 MHz, at
+SYSCLK 200 MHz, on a driver that no longer exists**, and PERFORMANCE section 7's general
+form of that claim is already **FALSIFIED** by `$01C7` negotiating 43.75.
+
+**Free in the same seating -- all read-only, all currently owed:** CSD **write-protect bits**
+(may be the root cause on `$0000_0E2F`, never checked) · **CRC retry/mismatch counters**
+(a card needing retries at 25 MHz is reporting *our* margin) · **two read sizes (512 B and
+32 KB)** so the **residual model** computes per card, and at two clocks on any negotiator --
+invariant is normal, **growing means poll pressure, ours and fixable** · `cardWarnings()` +
+`cardCapabilities()` (D2 never exercised outside the roster; CMD23 is a predictor candidate)
+· SD Status AU size / PERFORMANCE_MOVE / erase params · reported capacity vs printed label ·
+MDT as a wear proxy · `getLastInitProbe()` on every card, which is D1's healthy-card column.
+
+**WARNING: `unmount()` WRITES FSInfo.** A census that mounts is **not** read-only. It stays
+in raw mode via `initCardOnly()` -- which also makes it work on volume-less cards and the
+counterfeits.
 
 #### What I am NOT asking for
 
