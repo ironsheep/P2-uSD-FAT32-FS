@@ -115,6 +115,21 @@ CON
     ' (measured, session 30), so the poll cost is dominated by that timeout, not by this.
     POLL_MS         = 500
 
+    ' Machine-line buffer. 256 matches SD_performance_benchmark, the sibling emitter, so
+    ' the two instruments do not disagree about how long a CATALOG line may be.
+    '
+    ' *** AND THE LENGTH IS CHECKED, NOT TRUSTED. *** Bench session 33 caught the capability
+    ' row at 199 characters against a 200-byte buffer, with crc_post silently cut off
+    ' mid-field. The truncation moved THE WRONG WAY: that row was at the cap carrying its
+    ' NARROWEST possible values, while flush_extra reaches 65_536 on a card that never
+    ' releases MISO and warnings/caps are non-zero on exactly the cards worth cataloguing.
+    ' *** THE CARDS THAT WOULD TRUNCATE MOST ARE THE ONES THE CENSUS EXISTS TO FIND *** --
+    ' and a half-written number renders as a WRONG value, not an absent one.
+    ' It arrived as a correct fix (hs_traced, closing the stage-4 blocker) exhausting a
+    ' resource nobody was watching. So the row is now SPLIT in two, and emitRow() refuses
+    ' to let a truncation pass quietly.
+    KEYBUF_LEN      = 256
+
     CSD_WP_BYTE     = 14
     CSD_PERM_WP_BIT = $20
     CSD_TMP_WP_BIT  = $10
@@ -136,7 +151,7 @@ OBJ
 
 DAT
 
-    keyBuf        BYTE    0[200]
+    keyBuf        BYTE    0[KEYBUF_LEN]
     pnmKey        BYTE    0[8]
     sdst_buf      BYTE    0[64]
     csd_buf       BYTE    0[16]
@@ -228,14 +243,28 @@ PRI cardPresent() : yes | status
         sd.stop()
 
 
+PRI emitRow() | used
+' Emit keyBuf as one machine line, and REFUSE to let a truncation pass quietly.
+'
+' sFormatStr stops at maxLen and says nothing. A silently short CATALOG-ROW is worse than
+' a missing one: the harvester cannot tell a cut-off "crc_std=12" from a measured
+' "crc_std=1". So any line that reaches the cap is reported as a defect in its own right,
+' loudly enough that a sweep cannot bank it.
+
+    used := strsize(@keyBuf)
+    emitRow()
+    if used >= KEYBUF_LEN - 1
+        debug("CENSUS-TRUNCATED: a machine line hit the ", udec_(KEYBUF_LEN), "-byte cap -- THE ROW ABOVE IS INCOMPLETE AND MUST NOT BE HARVESTED")
+
+
 PRI emitProbeOnly(status) | probe, nLen
 ' A card that will not initialize still produces ONE useful row: what initCard() observed.
 ' Emitting it is the difference between "we asked and it said nothing" and "we never asked".
 
     probe := sd.getLastInitProbe()
-    nLen := fmt.sFormatStr4(@keyBuf, 200, @"CENSUS-NOINIT: status=%d miso_held=%d cmd0_resp=%d flush_extra=%d", ...
+    nLen := fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"CENSUS-NOINIT: status=%d miso_held=%d cmd0_resp=%d flush_extra=%d", ...
         status, probe & 1, (probe >> 1) & 1, probe >> 8)
-    debug(zstr_(@keyBuf))
+    emitRow()
 
 
 PRI runCensus() | sd.cid_t cid, sd.scr_t scr, probe, ocr, sizeMB, psn, mdtYear, mdtMonth, ...
@@ -353,11 +382,11 @@ PRI emitCensusRows(mid, prv, psn, mdtYear, mdtMonth, p_pnm, spiStd, spiHs, ...
     repeat while pnmKey[0] <> 0 and pnmKey[strsize(@pnmKey) - 1] == " "
         pnmKey[strsize(@pnmKey) - 1] := 0
 
-    nLen := fmt.sFormatStr5(@keyBuf, 200, @"CATALOG-CARD: tool=card_census drv=%s mid=$%.2x pnm=%s prv=%d.%d", ...
+    nLen := fmt.sFormatStr5(@keyBuf, KEYBUF_LEN, @"CATALOG-CARD: tool=card_census drv=%s mid=$%.2x pnm=%s prv=%d.%d", ...
         sd.driverVersionString(), mid, @pnmKey, prv >> 4, prv & $0F)
-    fmt.sFormatStr5(@BYTE[@keyBuf][nLen], 200 - nLen, @" psn=$%.8x mdt=%d/%d sysclk=%d spi_hz=%d", ...
+    fmt.sFormatStr5(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" psn=$%.8x mdt=%d/%d sysclk=%d spi_hz=%d", ...
         psn, mdtYear, mdtMonth, clkfreq, spiStd)
-    debug(zstr_(@keyBuf))
+    emitRow()
 
     ' One capability row -- the card's answers, independent of any range.
     ' Resolved into a local rather than written inline: a bare ternary in an argument
@@ -383,15 +412,22 @@ PRI emitCensusRows(mid, prv, psn, mdtYear, mdtMonth, p_pnm, spiStd, spiHs, ...
     traced := 0
 #endif
 
-    nLen := fmt.sFormatStr4(@keyBuf, 200, @"CATALOG-ROW: instr=census op=capability hs_ok=%d hs_err=%d hs_active=%d hs_traced=%d", ...
+    ' *** TWO ROWS, NOT ONE -- and the split is the fix, not the bigger buffer. ***
+    ' A single row carrying all of this sat at 199 of 200 characters with its NARROWEST
+    ' values. Growing the buffer alone would only move the cliff to the next field somebody
+    ' adds, which is exactly how this arrived. Split, each line is roughly half the cap even
+    ' at worst-case widths (flush_extra 65_536, warnings/caps $FF, hs_hz 43_750_000).
+    nLen := fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"CATALOG-ROW: instr=census op=capability hs_ok=%d hs_err=%d hs_active=%d hs_traced=%d", ...
         hsFlag, hsErr, hsActive, traced)
-    nLen += fmt.sFormatStr5(@BYTE[@keyBuf][nLen], 200 - nLen, @" hs_hz=%d perm_wp=%d tmp_wp=%d warnings=%d caps=%d", ...
+    fmt.sFormatStr5(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" hs_hz=%d perm_wp=%d tmp_wp=%d warnings=%d caps=%d", ...
         spiHs, permWP, tmpWP, sd.cardWarnings(), sd.cardCapabilities())
-    nLen += fmt.sFormatStr3(@BYTE[@keyBuf][nLen], 200 - nLen, @" miso_held=%d cmd0_resp=%d flush_extra=%d", ...
+    emitRow()
+
+    nLen := fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"CATALOG-ROW: instr=census op=probe miso_held=%d cmd0_resp=%d flush_extra=%d", ...
         probe & 1, (probe >> 1) & 1, probe >> 8)
-    fmt.sFormatStr6(@BYTE[@keyBuf][nLen], 200 - nLen, @" crc_std=%d/%d crc_hs=%d/%d crc_post=%d/%d", ...
+    fmt.sFormatStr6(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" crc_std=%d/%d crc_hs=%d/%d crc_post=%d/%d", ...
         crcRstd, crcMstd, crcRhs, crcMhs, crcRpost, crcMpost)
-    debug(zstr_(@keyBuf))
+    emitRow()
 
     ' Three timing rows. range= is what makes A->B usable as the control.
     repeat idx from 0 to 2
@@ -404,12 +440,12 @@ PRI emitCensusRows(mid, prv, psn, mdtYear, mdtMonth, p_pnm, spiStd, spiHs, ...
         else
             p_range := @"C"
 
-        fmt.sFormatStr3(@keyBuf, 200, @"CATALOG-ROW: instr=census op=raw_read range=%s bytes=512 us=%d ok=%d", ...
+        fmt.sFormatStr3(@keyBuf, KEYBUF_LEN, @"CATALOG-ROW: instr=census op=raw_read range=%s bytes=512 us=%d ok=%d", ...
             p_range, smallUs[idx], smallOk[idx])
-        debug(zstr_(@keyBuf))
-        fmt.sFormatStr4(@keyBuf, 200, @"CATALOG-ROW: instr=census op=raw_read range=%s bytes=%d us=%d ok=%d", ...
+        emitRow()
+        fmt.sFormatStr4(@keyBuf, KEYBUF_LEN, @"CATALOG-ROW: instr=census op=raw_read range=%s bytes=%d us=%d ok=%d", ...
             p_range, LARGE_BYTES, largeUs[idx], largeOk[idx])
-        debug(zstr_(@keyBuf))
+        emitRow()
 
 
 CON { license }

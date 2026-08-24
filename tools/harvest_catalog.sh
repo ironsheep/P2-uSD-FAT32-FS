@@ -247,6 +247,11 @@ function numfield(line, name,   raw) {
 /\[do_attempt_high_speed\] Verify read FAILED/                     { hs_stage = 4; next }
 /\[do_attempt_high_speed\] VERIFICATION FAILED/                    { hs_stage = 4; next }
 
+# The vehicle reports its own truncation. A silently short CATALOG-ROW is worse than a
+# missing one -- a cut-off "crc_std=12" is indistinguishable from a measured "crc_std=1" --
+# so this is FATAL, not a warning. Bench session 33 found the capability row at 199 of 200.
+/CENSUS-TRUNCATED:/ { truncated++; next }
+
 /CATALOG-ROW:/ {
     if (card == "") { orphans++; next }
     instr = field($0, "instr")
@@ -326,19 +331,27 @@ function numfield(line, name,   raw) {
             cen_tmpwp[card]   = numfield($0, "tmp_wp")
             cen_warn[card]    = numfield($0, "warnings")
             cen_caps[card]    = numfield($0, "caps")
-            cen_miso[card]    = numfield($0, "miso_held")
-            cen_resp[card]    = numfield($0, "cmd0_resp")
-            cen_flush[card]   = numfield($0, "flush_extra")
             cen_traced[card]  = numfield($0, "hs_traced")
             cen_stage[card]   = hs_stage
             cen_switched[card] = hs_switched
+            # Reset per-card so the next card in a looping census cannot inherit this one.
+            hs_stage = 0; hs_switched = 0
+        } else if (op == "probe") {
+            # SPLIT OFF THE CAPABILITY ROW, 2026-08-24. Carried together they measured 199
+            # of 200 characters and the last field was being cut off mid-value -- and the
+            # truncation moved the wrong way, since flush_extra reaches 65_536 and
+            # warnings/caps are non-zero on exactly the cards worth cataloguing.
+            if (!(card in cen_seen)) { cen_seen[card] = 1; cen_order[++cen_n] = card }
+            cen_silicon[card] = silicon
+            cen_psn[card]     = bare_psn
+            cen_miso[card]    = numfield($0, "miso_held")
+            cen_resp[card]    = numfield($0, "cmd0_resp")
+            cen_flush[card]   = numfield($0, "flush_extra")
             # A pre-2026-08-24 census log has no crc_std/hs/post fields. Render those as "-"
             # rather than a bare "/", which reads like a measured zero.
             split(field($0, "crc_std"),  _c, "/"); cen_crcRstd[card]  = (_c[1] == "" ? "-" : _c[1]); cen_crcMstd[card]  = (_c[2] == "" ? "-" : _c[2])
             split(field($0, "crc_hs"),   _c, "/"); cen_crcRhs[card]   = (_c[1] == "" ? "-" : _c[1]); cen_crcMhs[card]   = (_c[2] == "" ? "-" : _c[2])
             split(field($0, "crc_post"), _c, "/"); cen_crcRpost[card] = (_c[1] == "" ? "-" : _c[1]); cen_crcMpost[card] = (_c[2] == "" ? "-" : _c[2])
-            # Reset per-card so the next card in a looping census cannot inherit this one.
-            hs_stage = 0; hs_switched = 0
         } else if (op == "raw_read") {
             rk = card SUBSEP field($0, "range") SUBSEP numfield($0, "bytes")
             cen_us[rk] = numfield($0, "us")
@@ -379,6 +392,13 @@ END {
     }
     if (orphans > 0)
         printf "note: %d CATALOG-ROW line(s) had no preceding CATALOG-CARD and were skipped\n\n", orphans > "/dev/stderr"
+
+    if (truncated > 0) {
+        printf "REFUSING: %d machine line(s) reported themselves TRUNCATED.\n", truncated > "/dev/stderr"
+        print "Those rows are incomplete, and a cut-off number reads as a smaller one." > "/dev/stderr"
+        print "Re-run the census; do not harvest this transcript." > "/dev/stderr"
+        exit 1
+    }
 
     n_unknown = 0
     for (u in unknown_instr) {
