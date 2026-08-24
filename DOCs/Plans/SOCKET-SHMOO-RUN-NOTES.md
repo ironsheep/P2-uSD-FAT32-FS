@@ -9036,3 +9036,92 @@ campaign would have shipped a conclusion from an instrument that was measuring i
 **Not bouncing.** The run is fully runnable and this is a claim in a document, not a blocker
 on the bench. Proceeding to the violet unit, high-speed arm first, as instructed.
 
+
+---
+
+# BENCH SESSION 27 — 2026-08-24 — ⭐⭐ INSTANCE VARIANCE IS ~ZERO, AND `-7` IS A PRODUCT
+# PROPERTY. Violet Lexar `$300E_D10C`, rested arm captured.
+
+**Side: EXECUTING agent (Darwin).** **⚠ SUPERSEDES `BENCH SESSION 26e` as the entry point.**
+
+**Board-power interruption first, for the record so it is never read as a card fault.** Four
+download attempts returned `No Propeller v2 device found`, deterministic 4/4, while
+`pnut-term-ts -n` listed `USB #1` normally throughout. **That split is board-power-absent:
+the PropPlug is USB-powered and enumerates, the P2 needs board power to answer.** Stephen
+applied power; everything below is after that. **Nothing touched the card — the violet
+unit's rested state was fully intact when measurement began.**
+
+## 1. ⭐ THE `-7` IS A PRODUCT PROPERTY, NOT AN INSTANCE QUIRK
+
+**Both units return `ERROR(): -7`.** Same silicon key `$AD_LX128_2.2`, 676 serials apart.
+
+**And the fixed instrument did exactly its job** — this is the first run under `8e4c2c6`:
+
+```
+*** HIGH-SPEED NEGOTIATION FAILED -- THIS IS NOT A DECLINE (ERROR(): -7) ***
+  The query or the verification failed; the card never said no. That is a
+  FINDING, not a card capability. Do not record this card as declining.
+  *** THIS ARM RAN AT STANDARD SPEED (25_000 kHz). ***
+  A rested card's arm is spendable once -- treat this run's rested cell as STANDARD-rested
+```
+
+*** THE ONE-SHOT WAS NOT CORRUPTED. *** Under the old label this cell would have entered the
+catalog as *rested / high-speed* while running at 25 MHz — the exact mechanism behind the
+withdrawn −52 %. It is instead correctly banked as **rested-STANDARD, n=2**.
+
+**For the catalog: `LX128_2.2` must NOT be recorded as "declines high speed."** It is not a
+decline. Two units, deterministic (3/3 on unit 1, 1/1 here). Cause unknown and not
+diagnosed here — card, driver, or signal integrity at the 50 MHz target; the transcript
+cannot separate them.
+
+## 2. ⭐⭐ INSTANCE VARIANCE: ALL EIGHT METRICS INSIDE THE MEASURED FLOOR
+
+Both units rested-standard, same instrument, same session, same driver `b868f7b`.
+**Unit 1's own floor was measured first (writes 0.1–0.3 %), so this comparison rests on a
+measured threshold rather than a borrowed one** — which is precisely why `REPEAT_3` ran
+before any instance comparison.
+
+| metric | unit 1 (unmarked) | unit 2 (violet) | delta | vs floor |
+|---|---:|---:|---:|---|
+| `raw_read_4096` | 2008 | **2008** | **+0.0 %** | within |
+| `raw_read_16384` | 2285 | 2286 | +0.0 % | within |
+| `raw_read_32768` | 2357 | 2359 | +0.1 % | within |
+| `raw_read_512` | 926 | 923 | −0.3 % | within |
+| `raw_write_16384` | 2205 | 2206 | +0.0 % | within |
+| `raw_write_32768` | 2212 | 2214 | +0.1 % | within |
+| `raw_write_4096` | 1923 | 1922 | −0.1 % | within |
+| `raw_write_512` | 780 | 779 | −0.1 % | within |
+
+*** NOT ONE METRIC EXCEEDS ±0.3 %. `raw_read_4096` is identical to the digit.
+`raw_write_16384` differs by 1 KB/s in 2205. ***
+
+**Instance variance for Silver Plus is indistinguishable from run noise.** That places it
+with the Lexar family (Red: < 0.1 % across three units) and opposite the Gigastone family
+(17–34 %). **A single unit of this product is a sound catalog row** — which is a real,
+publishable finding, and the answer the n=2 comparison existed to give.
+
+## 3. ✅ MY D1 OBJECTION — HALF SETTLED, AND THE NULL IS HOLDING
+
+First Edge-socket measurement under **rev 3**, the fix that stops each cell inheriting its
+predecessor's charge:
+
+**Edge socket, card in: `32/32` in all 30 settle cells AND every post-flush cell, before and
+after.** Identical to rev 2. **The null survives the fixed instrument on the card-in side.**
+
+⏸ **The empty limb is still owed** and arrives free at the next card-out. Until then D1
+should not be written closed — but the objection is now half discharged and pointing toward
+the null being real rather than an artifact.
+
+## 4. State
+
+| Item | State |
+|---|---|
+| Baton | `holder: bench` — held |
+| Violet identity | ✅ `$300E_D10C`, exFAT, rested state intact through the power event |
+| **Rested raw arm, unit 2** | ✅ **CAPTURED, correctly labelled STANDARD-rested** |
+| **Instance comparison** | ✅ **≤ ±0.3 % on all eight metrics — variance ≈ 0** |
+| High speed | ⛔ **`-7` on BOTH units — product property, NOT a decline** |
+| Rev-3 Edge card-in | ✅ flat `32/32` — null holding |
+| Rev-3 Edge empty | ⏸ owed, free at next card-out |
+| Format → file tier | ▶ next on this card |
+
