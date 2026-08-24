@@ -9420,3 +9420,122 @@ on a failing card it would say **which of the four exits fires** — *"never got
 candidate). ~10 s and one card change. **That converts `-7` from a card property into a
 mechanism.**
 
+
+---
+
+# BENCH SESSION 30 — 2026-08-24 — ⚠ **THE EMPTY-SOCKET ROW DOES NOT REPRODUCE.**
+# `flush_extra` READS **0** ON AN EMPTY SOCKET — THE VALUE ATTRIBUTED TO *CARD PRESENT*
+
+**Side: EXECUTING agent (Darwin).** **⚠ SUPERSEDES `BENCH SESSION 29` as the entry point.**
+
+Cards: **none seated all session.** Board powered on at Stephen's hand at ~12:36 local; the
+socket has been empty since. Driver `b868f7b`, roster `b868f7b`, buildable `4322f8b`, tree
+clean at entry and at write time. Baton held by bench throughout.
+
+## 1. Cell captured: **EDGE socket / socket EMPTY**, n = 10 across two runs
+
+Step 2 of the session-30 queue. `SD_presence_matrix`, `ATTEMPTS = 5`, read-only
+(`initCardOnly()` only). Both runs exit 0 on `END_SESSION`.
+
+| run | condition | attempt | status | `miso_held` | `cmd0_response` | `flush_extra` |
+|---|---|---|---|---|---|---|
+| 1 | first init after **power-on** | 1 | −8 | **1** | 0 | **10_192** |
+| 1 | warm | 2–5 | −8 | 0 | 0 | **0** |
+| 2 | warm throughout | 1–5 | −8 | 0 | 0 | **0** |
+
+Transcripts `tools/logs/SD_presence_matrix_260824-123753.log` and
+`SD_presence_matrix_260824-123903.log`.
+
+**Steady-state empty-Edge signature: `status −8, miso_held 0, cmd0_response 0,
+flush_extra 0`, 9 / 10.** The single outlier was the first SPI activity after power-up, and
+run 2 confirms it does not recur once the bus is warm. `ATTEMPTS = 5` earned its place
+exactly as its own comment predicted — a one-shot here would have recorded the transient as
+the property.
+
+## 2. ⚠ THIS CONTRADICTS THE SESSION-19 EMPTY-SOCKET CONTROL, ON THE SAME CELL
+
+| source | `miso_held` | `flush_extra` | n |
+|---|---|---|---|
+| session 19 | 0 | **11_155 – 12_364** | 3 / 3 |
+| session 30 (this) | 0 | **0** | 9 / 10 |
+
+Same socket, same empty condition, same `initCardOnly()` path. **`b868f7b` does not explain
+it:** the withdrawal commit changed the *decision branch* and the comments only — the
+recovery-flush loop and the `flush_extra` counter are untouched by it (`git show b868f7b --
+src/micro_sd_fat32_fs.spin2`).
+
+**Recorded as an observation, not a verdict.** Two measurements of one cell disagree; which
+one describes the socket is the container's call.
+
+## 3. ⭐ THE PAIR `(flush_extra ≈ 11k, miso_held = 1)` CANNOT BE RECONCILED WITH THE LOOP
+
+This is the sharpest thing this session produced, and it is a **code reading**, not a theory.
+`initCard()` STEP 3, driver L7965-7985:
+
+```spin2
+flush_extra := 0
+repeat while (pinr(miso) == 0) AND (flush_extra < RECOVERY_BUSY_TIMEOUT_CLKS)   ' 65536
+    ... clock SCK ...
+    flush_extra++
+card_holds_miso := (pinr(miso) == 0)
+```
+
+The loop has exactly two exits. **Timeout** ⇒ `flush_extra == 65536`. **MISO went high** ⇒
+`flush_extra < 65536`, and the very next statement should then read MISO high, i.e.
+`miso_held = 0`.
+
+So a reading of `flush_extra = 11_155` **with** `miso_held = 1` says the line tested HIGH on
+the loop's last iteration and LOW one statement later. **A stable line cannot do that.**
+Session 19's empty-socket rows have that shape, and my own power-on attempt 1
+(`10_192` with `miso_held = 1`) reproduced it.
+
+**What is measured:** the empty-socket MISO is not a settled level — it is unstable across
+two adjacent reads while the bus is disturbed, and settles HIGH once warm. What is *not*
+measured, and I am not claiming: why. That is a signalling question and P2KB / the Physical
+Layer spec are the authorities, not this transcript.
+
+## 4. Bearing on the campaign's open questions — Q1, Q2 and Q3 all move
+
+Answering only the **empty** limb; the seated limb is not yet measured and neither row alone
+settles a matrix cell.
+
+- **Q1 — "does an empty socket's MISO actually sit LOW?"** Settled and warm, **no: it reads
+  HIGH** (`flush_extra 0`, `miso_held 0`, 9 / 10). It reads low only transiently.
+- **Q2 — "is the 15K pull-up actually driving at DIR=0?"** The warm reading is what the
+  driver's own STEP 3 comment predicts — *"the 15K pull-up configured in step 2 means an
+  EMPTY SOCKET reads MISO HIGH."* **Today's measurement agrees with that comment; session
+  19's disagreed with it.**
+- **Q3 — "does `flush_extra`'s clean separation have a physical mechanism, or is it a
+  coincidence with a story attached?"** ⚠ **The separation does not reproduce.** An empty
+  socket returned **0** — the value the separation attributes to *card present* — on 9 of 10
+  inits. On this evidence `flush_extra` is not a sound presence discriminator, and it is the
+  leading candidate for reviving `E_CARD_WEDGED`.
+
+**Recommendation, withheld as a verdict per §3:** do not build presence detection on
+`flush_extra`. The container decides; PUNCH-LIST:2635 already lists what adoption would
+require.
+
+## 5. Cross-instrument control — ran it, and it does not bear
+
+`SD_wedge_recovery_probe` on the same empty socket to test whether the session-19 numbers
+were an instrument difference: it **aborts in Phase A** (`initCardOnly() failed: status −8`)
+and never prints `flush_extra`. So session 19's numbers did not come from this vehicle, and
+the cross-instrument hypothesis is neither confirmed nor refuted by it. Read-only in this
+path — identity is bound before any write, and nothing was written.
+Transcript `tools/logs/SD_wedge_recovery_probe_260824-124146.log`.
+
+## 6. State
+
+| Item | State |
+|---|---|
+| Baton | **held by bench** — not crossed; work continues here once a card is seated |
+| Driver / roster / buildable | `b868f7b` / `b868f7b` / `4322f8b` — all unmoved, verified at entry |
+| Tree | clean; no source touched |
+| Step 2 cells | **1 of 4 captured** (Edge / empty). Edge / seated, External / empty, External / seated all outstanding |
+| Steps 1, 2b, 3 | not started — all need a card seated |
+| Bounce count | **1**, unchanged |
+
+**Offered, not taken — needs a physical act, so it is an offer:** the power-on transient in
+§1 is n = 1 for its condition. One power-cycle with the socket still empty, then an immediate
+`SD_presence_matrix` run, would say whether the transient is reproducible or was a one-off.
+~40 s of bench time once the power is toggled.
