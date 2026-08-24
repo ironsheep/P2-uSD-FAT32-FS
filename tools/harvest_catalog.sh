@@ -46,7 +46,91 @@ if [[ $# -eq 0 ]]; then
     exit 2
 fi
 
-awk -v want_cap="$WANT_CAPABILITY" -v want_thr="$WANT_THROUGHPUT" '
+# --- PSN -> human card name -------------------------------------------------
+# The harvested tables were keyed on silicon and PSN alone, which is correct and
+# unreadable: "$AD_USD00_2.0_35841E2E_202312" tells you nothing about which card is on
+# the bench. Named in four consecutive bench hand-backs as blocking Phase 4.
+#
+# The name comes from the card records, because it cannot come from the card: as
+# CARD-LABELS.md states, NO FIELD READABLE FROM A CARD IDENTIFIES ITS LABEL -- the
+# relationship between printed label and silicon is many-to-many in both directions in
+# this drawer. So the record is the only authority, and a card with no record gets no
+# name rather than a guessed one.
+#
+# *** EXTRACT THE PSN FROM `**Unique ID:**`, NEVER BY GREPPING FOR A SERIAL. *** A naive
+# first-match grep was tried once and returned a CROSS-REFERENCED serial from another
+# card's comparison table (gigastone-astc-64gb: own PSN 00000F14, grep returned
+# $0001_B9D5). Unique ID is MID_PNM_PRV_PSN_MDT, so the PSN is field 4.
+CARD_DIR="$(cd "$(dirname "$0")/.." && pwd)/DOCs/cards"
+NAME_MAP="$(mktemp)"
+trap 'rm -f "$NAME_MAP"' EXIT
+if [[ -d "$CARD_DIR" ]]; then
+    for _rec in "$CARD_DIR"/*.md; do
+        [[ -f "$_rec" ]] || continue
+        case "$(basename "$_rec")" in
+            # A re-certification record is the SAME physical unit measured later -- a
+            # different axis, not a second card. It legitimately shares a PSN, so it must
+            # not look like the collision check below.
+            *-recert-*) continue ;;
+            # The template's placeholder PSN would otherwise enter the map as a card.
+            *TEMPLATE*|*template*) continue ;;
+        esac
+        _uid=$(grep -m1 '^\*\*Unique ID:\*\*' "$_rec" | sed -E 's/.*`([^`]*)`.*/\1/')
+        [[ -n "$_uid" ]] || continue
+        _psn=$(echo "$_uid" | awk -F_ '{print $4}' | tr -d '$' | tr 'a-f' 'A-F')
+        [[ -n "$_psn" ]] || continue
+        case "$_psn" in *[!0-9A-F]*) continue ;; esac      # placeholders like [SEriAl]
+        _name=$(grep -m1 '^# Card:' "$_rec" | sed -E 's/^# Card:[[:space:]]*//')
+        [[ -n "$_name" ]] || _name=$(basename "$_rec" .md)
+        printf '%s\t%s\t%s\n' "$_psn" "$_name" "$(basename "$_rec")" >> "$NAME_MAP"
+    done
+
+    # *** DUPLICATE-PSN CHECK -- FREE, AND WE HAVE BEEN WATCHING FOR THIS. ***
+    # The roster is KEYED on PSN, so permission is a PSN question. If two DIFFERENT
+    # physical units ever share one, PSN stops being a unique key and every card in that
+    # pair needs a second discriminator (capacity, MDT, measured behaviour). Plausible and
+    # never yet observed: several units here carry naive-counter-shaped serials
+    # ($0000_01C7, $0000_01C9, $0000_01F4, $0000_03FB). A pair bought together and
+    # manufactured consecutively is the likeliest population to trip it.
+    # This is a FINDING, not tidy-up -- so it is loud, and it does not guess which name wins.
+    _dupes=$(cut -f1 "$NAME_MAP" | sort | uniq -d)
+    if [[ -n "$_dupes" ]]; then
+        echo "" >&2
+        echo "*** DUPLICATE PSN ACROSS DISTINCT CARD RECORDS ***" >&2
+        echo "PSN is the roster key. Two units sharing one means it is no longer unique," >&2
+        echo "and both need a second discriminator before either can be trusted." >&2
+        for _d in $_dupes; do
+            echo "  PSN \$$_d:" >&2
+            awk -F'\t' -v d="$_d" '$1 == d' "$NAME_MAP" | while IFS=$'\t' read -r _p _n _f; do
+                echo "      $_f  ->  $_n" >&2
+            done
+        done
+        echo "" >&2
+    fi
+fi
+
+awk -v want_cap="$WANT_CAPABILITY" -v want_thr="$WANT_THROUGHPUT" -v namemap="$NAME_MAP" '
+BEGIN {
+    # PSN -> name, loaded from the card records. A PSN with no record resolves to "-"
+    # rather than to a guess: an unnamed row is a record we owe, and it should read that
+    # way instead of quietly inheriting the name of a neighbouring row.
+    if (namemap != "") {
+        while ((getline _line < namemap) > 0) {
+            # PSN <TAB> name <TAB> source-file. Take field 2 only -- the filename is
+            # carried for the duplicate-PSN report, not for display.
+            _n = split(_line, _f, "\t")
+            if (_n >= 2) cardname[_f[1]] = _f[2]
+        }
+        close(namemap)
+    }
+}
+
+function nameof(psn_hex,    up) {
+    up = toupper(psn_hex)
+    gsub(/\$/, "", up)
+    return (up in cardname) ? cardname[up] : "-"
+}
+
 function rate(lo, hi) {
     # One run prints a number; several print the RANGE they spanned. Never an
     # average -- see the aggregation comment above. A range that collapses to one
@@ -163,6 +247,7 @@ function numfield(line, name,   raw) {
         cap_runs[key]++
         cap_card[key]    = card
         cap_silicon[key] = silicon
+        cap_psn[key]     = bare_psn
         cap_mean[key]    = numfield($0, "mean_us")
         cap_min[key]     = numfield($0, "min_us")
         cap_max[key]     = numfield($0, "max_us")
@@ -196,6 +281,7 @@ function numfield(line, name,   raw) {
         thr_runs[key]++
         thr_card[key]    = card
         thr_silicon[key] = silicon
+        thr_psn[key]     = bare_psn
         thr_op[key]      = field($0, "op")
         thr_bytes[key]   = numfield($0, "bytes")
         thr_avg[key]     = numfield($0, "avg_us")
@@ -241,12 +327,12 @@ END {
         print "every read pays the controller full internal seek latency, which is why"
         print "these figures spread widely across cards."
         print ""
-        print "| Silicon key | Card ID | Reads | Landed clock | Throughput | Runs | Mean latency | Min | Max | CRC |"
-        print "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"
+        print "| Card | Silicon key | Card ID | Reads | Landed clock | Throughput | Runs | Mean latency | Min | Max | CRC |"
+        print "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"
         for (i = 1; i <= cap_n; i++) {
             k = cap_order[i]
-            printf "| `%s` | `%s` | %s | %.2f MHz | **%s** | %d | %s us | %s us | %s us | %s |\n", \
-                cap_silicon[k], cap_card[k], cap_iters[k], cap_landed[k] / 1000000, \
+            printf "| %s | `%s` | `%s` | %s | %.2f MHz | **%s** | %d | %s us | %s us | %s us | %s |\n", \
+                nameof(cap_psn[k]), cap_silicon[k], cap_card[k], cap_iters[k], cap_landed[k] / 1000000, \
                 rate(cap_lo[k], cap_hi[k]), cap_runs[k], cap_mean[k], cap_min[k], cap_max[k], \
                 crccell(cap_crcv[k], cap_crcr[k], cap_crcm[k])
         }
@@ -260,12 +346,12 @@ END {
         print "belongs on THIS table only: the random-access metric above is card-bound"
         print "for every card by construction, so it would carry one constant answer."
         print ""
-        print "| Silicon key | Card ID | Traffic | Bytes | SPI | Throughput | Runs | % of bus | Limiter | CRC |"
-        print "|---|---|---|---:|---:|---:|---:|---:|---|---:|"
+        print "| Card | Silicon key | Card ID | Traffic | Bytes | SPI | Throughput | Runs | % of bus | Limiter | CRC |"
+        print "|---|---|---|---|---:|---:|---:|---:|---:|---|---:|"
         for (i = 1; i <= thr_n; i++) {
             k = thr_order[i]
-            printf "| `%s` | `%s` | %s | %s | %.2f MHz | **%s** | %d | %s%% | %s | %s |\n", \
-                thr_silicon[k], thr_card[k], thr_op[k], thr_bytes[k], thr_spi[k] / 1000000, \
+            printf "| %s | `%s` | `%s` | %s | %s | %.2f MHz | **%s** | %d | %s%% | %s | %s |\n", \
+                nameof(thr_psn[k]), thr_silicon[k], thr_card[k], thr_op[k], thr_bytes[k], thr_spi[k] / 1000000, \
                 rate(thr_lo[k], thr_hi[k]), thr_runs[k], thr_pct[k], thr_lim[k], \
                 crccell(thr_crcv[k], thr_crcr[k], thr_crcm[k])
         }

@@ -121,6 +121,9 @@ CYAN='\033[0;36m'
 BOLD='\033[1m'
 NC='\033[0m'
 
+# Preserve the invocation verbatim for the transcript stamp printed in the banner.
+REGRESSION_ARGV="$*"
+
 # --- Verify we're in tools directory ---
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 TOOLS_DIR_NAME="$(basename "$SCRIPT_DIR")"
@@ -699,6 +702,13 @@ else
     echo "  Test suites: ${TOTAL_SUITES}"
 fi
 
+# INVOCATION -- the transcript must record the command that produced it.
+# Without it, "was 535 measured bare or with --clean-each?" is unanswerable after the
+# fact, and two runs that are NOT comparable look identical in the log. Owed since
+# session 17; the bench re-raised it 2026-08-24 having had to state by hand which form
+# it used, which is exactly the ambiguity this removes.
+echo "  Invocation:  ./$(basename "$0")${REGRESSION_ARGV:+ }${REGRESSION_ARGV}"
+
 # TREE PROVENANCE -- stamp what was actually built, not just how.
 #
 # Added 2026-08-14. Pinning which tree produced the 2026-08-06..08-11 sweeps took
@@ -1091,6 +1101,10 @@ SUITES_RUN=0
 FAILED_SUITE=""
 declare -a FAILED_SUITES=()
 declare -a INFRA_SUITES=()
+# Suites that RAN and produced a result while pnut-term-ts exited non-zero. Not failures,
+# not infra -- reported separately so a flaky terminal is visible without contaminating
+# either tally. See run_test.sh's exit 4.
+declare -a TERMINAL_ANOMALIES=()
 REFORMAT_FAILED=false
 CARD_LEFT_DIRTY=false
 CARD_IS_FRESH=false        # true = nothing has touched the card since the last format
@@ -1137,6 +1151,41 @@ if [[ "$REFORMAT" == true ]]; then
     echo ""
 fi
 
+# --- Baton heartbeat -----------------------------------------------------------
+# dual-agent-handoff section 2a wants a heartbeat while a side holds custody. Neither
+# the arbiter NOR a dispatched runner agent can emit one during a sweep: both are
+# blocked in this script for its whole duration, so the only thing that can report
+# liveness from inside a long run is the long run itself.
+#
+# Beats once per suite. A sweep is the longest blocking call on this bench, and a
+# per-suite beat is real progress ("suite 12 of 28"), not a synthetic tick.
+#
+# No-op unless BATON_FILE is exported AND the token already exists -- this script
+# never creates custody, it only reports liveness for custody someone else took.
+# Never fails the sweep: a heartbeat problem is not a test result.
+# NOT-CONFIGURED and REFUSED are different states wearing the same silence, and the
+# second one is the failure the heartbeat exists to prevent. baton.sh refuses a beat from
+# a non-holder (correct -- beating for a token you do not hold forges liveness for the
+# side that does), but swallowing that refusal means "forgot to `hold` first" reads
+# exactly like "no campaign token", and the sweep runs with ZERO heartbeats while nothing
+# says so. Found by the bench at brief validation, 2026-08-24. Warn ONCE; never fail --
+# a heartbeat problem is still not a test result.
+_BATON_WARNED=false
+_baton_beat() {
+    [[ -n "${BATON_FILE:-}" && -f "$BATON_FILE" ]] || return 0    # not configured: silent, deliberate
+    local holder="${BATON_HOLDER:-bench}"
+    if ! "$HOME/.claude/skills/dual-agent-handoff/references/baton.sh" \
+            beat "$BATON_FILE" "$holder" "$1" >/dev/null 2>&1; then
+        if [[ "$_BATON_WARNED" != true ]]; then
+            echo -e "${YELLOW}  ⚠ baton: beat REFUSED — '${holder}' does not hold ${BATON_FILE}.${NC}"
+            echo -e "${YELLOW}     This sweep will emit NO heartbeats. Take custody first:${NC}"
+            echo -e "${YELLOW}     baton.sh hold \"\$BATON_FILE\" ${holder} \"regression sweep\"${NC}"
+            _BATON_WARNED=true
+        fi
+    fi
+    return 0
+}
+
 for i in "${!SUITES[@]}"; do
     if [[ $i -lt $START_INDEX ]]; then
         continue
@@ -1148,6 +1197,8 @@ for i in "${!SUITES[@]}"; do
     BASENAME="${FILE%.spin2}"
     SUITES_RUN=$((SUITES_RUN + 1))
     SUITE_NUM=$((i + 1))
+
+    _baton_beat "regression sweep: suite ${SUITE_NUM} of ${TOTAL_SUITES} (${BASENAME})"
 
     # Suites that require a guaranteed-clean card going in. Skipped when the
     # card was just formatted and nothing has run since (avoids a double format
@@ -1163,6 +1214,12 @@ for i in "${!SUITES[@]}"; do
     CARD_IS_FRESH=false
     START_TIME=$(date +%s)
 
+    # Snapshot this suite's existing logs BEFORE the run. The parse below must read a
+    # log THIS run produced -- see the block at LATEST_LOG for why `ls -t` alone was a
+    # false-green generator. Set difference, not timestamps: it cannot be fooled by
+    # filesystem granularity, and it states the actual requirement.
+    _PRE_LOGS=$(ls "$LOG_DIR/${BASENAME}_"*.log 2>/dev/null | sort)
+
     # Run the test via run_test.sh.
     # run_test.sh exit 2 == download/serial failure: the binary never reached the
     # P2, so the suite did not execute. That is an INFRASTRUCTURE fault (the known
@@ -1173,6 +1230,8 @@ for i in "${!SUITES[@]}"; do
     set +e
     ./run_test.sh "../src/regression-tests/$FILE" -t "$TIMEOUT" $EXTERNAL_FLAG $STACK_FLAG > /dev/null 2>&1
     RUN_EXIT=$?
+    # Only a genuine no-show is worth a retry. Exit 4 means it ran; re-running it would
+    # spend a minute of hardware time re-proving something already in the log.
     if [[ $RUN_EXIT -eq 2 ]]; then
         RETRIED=true
         ./run_test.sh "../src/regression-tests/$FILE" -t "$TIMEOUT" $EXTERNAL_FLAG $STACK_FLAG > /dev/null 2>&1
@@ -1189,7 +1248,21 @@ for i in "${!SUITES[@]}"; do
     SUMMARY_FOUND=false
     BAD_COUNTS=false
 
-    LATEST_LOG=$(ls -t "$LOG_DIR/${BASENAME}_"*.log 2>/dev/null | head -1)
+    # *** DO NOT REVERT THIS TO `ls -t ... | head -1`. ***
+    # That picked the newest log whose NAME matched the suite, across ALL history in
+    # tools/logs/ -- nothing bound it to the current run. On a genuine download failure
+    # no new log is written, so it returned a PREVIOUS SESSION'S log, the parse succeeded
+    # against stale content, and (with the accumulate that used to sit outside the state
+    # classification) that old run's passes were added to TOTAL_PASS. The row printed an
+    # honest `- -` while the TOTAL silently read FULL.
+    #
+    # The run sheet says "expect 552". An incomplete parade would have printed exactly
+    # 552, and the only line contradicting it sat 13 rows further down. That is a
+    # certification instrument structurally unable to report the illness it exists to
+    # catch. Found by the bench 2026-08-24 from source, without a reproduction; the
+    # sweep that exposed it got the right total only by luck.
+    _POST_LOGS=$(ls "$LOG_DIR/${BASENAME}_"*.log 2>/dev/null | sort)
+    LATEST_LOG=$(comm -13 <(echo "$_PRE_LOGS") <(echo "$_POST_LOGS") | grep -v '^$' | tail -1)
 
     if [[ -n "$LATEST_LOG" ]]; then
         # pnut-term-ts timestamps can split summary lines mid-word.
@@ -1249,15 +1322,39 @@ for i in "${!SUITES[@]}"; do
     # END_SESSION used to score ok 0/0 — it now scores fail/no-summary.
     SUITE_STATE="ok"
     SUITE_REASON=""
+    if [[ $RUN_EXIT -eq 4 ]]; then
+        # run_test.sh exit 4: pnut-term-ts exited non-zero, but this run's log carries
+        # END_SESSION and a totals line, so the suite RAN. Score it on its result -- the
+        # anomaly is in the terminal, not the subject. Falls through to the normal
+        # summary/count checks below, exactly like exit 0, and is only marked `fail` if
+        # the suite itself actually failed.
+        SUITE_REASON="terminal exit anomaly (pnut-term-ts non-zero on a completed run)"
+        TERMINAL_ANOMALIES+=("$BASENAME")
+    fi
     if [[ $RUN_EXIT -eq 2 ]]; then
         SUITE_STATE="infra"
+        # run_test.sh exit 2 means "the binary never reached the P2". If a log from THIS
+        # run nevertheless carries a complete totals line, those two statements cannot
+        # both be true -- the download-success detection misfired on a suite that ran.
+        # Observed 2026-08-24: SD_RT_async_tests scored INFRA twice in-sweep while both
+        # its logs showed 13/13 and a clean END_SESSION; 0/2 standalone. Intermittent.
+        #
+        # DO NOT silently resolve this in either direction. Trusting the exit code
+        # discards a real result; trusting the log masks a real download failure. Name
+        # the contradiction and let a human route it -- this is the shape the executing
+        # agent's hard stop for "an instrument contradicting its own documented
+        # behaviour" exists to catch. Counts are still withheld (infra contributes
+        # nothing), so the TOTAL goes visibly SHORT rather than quietly full.
+        if [[ "$SUMMARY_FOUND" == true ]]; then
+            SUITE_REASON="CONTRADICTION: exit 2 (never downloaded) but this run's log shows ${SUITE_PASS} pass / ${SUITE_FAIL} fail"
+        fi
     elif [[ "$SUMMARY_FOUND" == false && $RUN_EXIT -eq 0 ]]; then
         SUITE_STATE="fail"
         SUITE_REASON="no-summary"
     elif [[ "$BAD_COUNTS" == true ]]; then
         SUITE_STATE="fail"
         SUITE_REASON="count-mismatch"
-    elif [[ $RUN_EXIT -ne 0 || $SUITE_FAIL -gt 0 ]]; then
+    elif [[ ( $RUN_EXIT -ne 0 && $RUN_EXIT -ne 4 ) || $SUITE_FAIL -gt 0 ]]; then
         SUITE_STATE="fail"
     fi
 
@@ -1268,8 +1365,14 @@ for i in "${!SUITES[@]}"; do
     RESULT_TIME+=("$ELAPSED")
     RESULT_STATE+=("$SUITE_STATE")
     RESULT_REASON+=("$SUITE_REASON")
-    TOTAL_PASS=$((TOTAL_PASS + SUITE_PASS))
-    TOTAL_FAIL=$((TOTAL_FAIL + SUITE_FAIL))
+    # Counts accumulate ONLY from a suite that actually produced a result. This used to
+    # sit outside the classification and ran for `infra` too, which is the second half of
+    # the false-green above: a suite that never executed could still add counts. Elapsed
+    # time always accumulates -- the wall clock was really spent.
+    if [[ "$SUITE_STATE" != "infra" ]]; then
+        TOTAL_PASS=$((TOTAL_PASS + SUITE_PASS))
+        TOTAL_FAIL=$((TOTAL_FAIL + SUITE_FAIL))
+    fi
     TOTAL_TIME=$((TOTAL_TIME + ELAPSED))
 
     RETRY_NOTE=""
@@ -1409,6 +1512,14 @@ if [[ ${#FAILED_SUITES[@]} -gt 0 ]]; then
         done
     fi
     RUN_OK=false
+fi
+
+if [[ ${#TERMINAL_ANOMALIES[@]} -gt 0 ]]; then
+    echo -e "  ${YELLOW}TERMINAL EXIT ANOMALIES (${#TERMINAL_ANOMALIES[@]}) — these suites RAN and their${NC}"
+    echo -e "  ${YELLOW}results ARE counted; pnut-term-ts exited non-zero on a completed run.${NC}"
+    echo -e "  ${YELLOW}A tool defect, not a driver or test result (punch-listed 2026-08-24):${NC}"
+    for _s in "${TERMINAL_ANOMALIES[@]}"; do echo -e "  ${YELLOW}  - ${_s}${NC}"; done
+    echo ""
 fi
 
 if [[ ${#INFRA_SUITES[@]} -gt 0 ]]; then

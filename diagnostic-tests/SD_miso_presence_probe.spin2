@@ -1,0 +1,306 @@
+'' =================================================================================================
+''
+''   File....... SD_miso_presence_probe.spin2
+''   Purpose.... Does the 15K pull-up on MISO actually drive? And can present-vs-absent be told apart?
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... AUG 2026
+''   Updated.... 24 AUG 2026
+''
+'' =================================================================================================
+''
+'' THE CLAIM THIS PROBE TESTS, AND WHY IT IS ALREADY SUSPECT
+''
+'' micro_sd_fat32_fs.spin2 has said this for years, immediately above its pull-up setup:
+''
+''     "Enable 15K pull-up on MISO for card-presence detection
+''      If no card is present, MISO reads $FF (pulled high by P2 internal resistor)
+''      If card is present, card drives MISO (easily overpowers 15K pull-up)"
+''
+'' Bench session 19 (2026-08-23) measured the OPPOSITE, deterministically:
+''
+''     wedged card PRESENT  ->  MISO reads 1,  flush_extra 0
+''     socket EMPTY, 3 runs ->  MISO reads 0,  flush_extra 11_155 .. 12_364
+''
+'' 8/8 with a card, 3/3 without. A v1.8.0 discriminator built on the comment told a user with
+'' NO CARD INSERTED that their card was present and wedged, and was withdrawn (b868f7b).
+''
+'' WHAT THE DRIVER ACTUALLY DOES, AND WHY IT CANNOT WORK AS WRITTEN
+''
+''     pinf(miso)                    ' DIRL -> DIR = 0
+''     WRPIN(miso, P_HIGH_15K)       ' high-side drive strength = 15K
+''
+'' P2KB's WRPIN reference is decisive about what those two lines compose to. The mode long is
+'' %AAAA_BBBB_FFF_MMMMMMMMMMMMM_TT_SSSSS_0, where bits 20:8 (M) are "low-level pin control -
+'' drive strength, DAC, ADC" and bits 7:6 (TT) are the DIR/OUT control. P_HIGH_15K lives in the
+'' M field. With TT = P_TT_00 -- which is what you get when P_OE is not OR'd in -- the entry
+'' reads "Default - DIR controls output enable", and the smart-pin-off context is stated as
+'' "DIR enables output".
+''
+'' *** SO WITH DIR = 0 THE OUTPUT DRIVER IS DISABLED, AND A DISABLED OUTPUT DRIVES NOTHING --
+'' AT 15K OR AT ANY OTHER STRENGTH. THE PULL-UP HAS NEVER BEEN ENABLED, IN ANY BUILD. ***
+''
+'' That single fact predicts both measured limbs without needing anything else:
+''
+''   - EMPTY SOCKET: MISO is a floating input. It reads LOW, and it stays low for the whole
+''     11k+ clock busy poll because nothing is pulling it anywhere.
+''   - CARD PRESENT, CS HIGH: Physical Layer 7.2.4 says a deselected card tri-states DataOut,
+''     but the module/board leaves the line HIGH. The busy loop exits before its first
+''     iteration, which is exactly the observed flush_extra = 0.
+''
+'' It also explains why `flush_extra` separated so cleanly (0 vs 11k+, no overlap) while
+'' carrying no independent information: it is the loop-exit condition restated. That is a good
+'' reason NOT to have adopted it as a discriminator, and it was not adopted.
+''
+'' THE P2 PULL-UP IDIOM IS DIR = 1, NOT DIR = 0
+''
+'' To use P_HIGH_15K as a pull-up the pin must DRIVE HIGH WEAKLY: DIR = 1 and OUT = 1, i.e.
+'' pinh(). An external strong low then overpowers the 15K and the pin reads 0. That is the
+'' whole mechanism, and `pinf()` gets none of it.
+''
+'' *** A NOTE ON P2KB, BECAUSE THIS BUG CAME FROM THERE. *** p2kbArchSmartPin00000NormalMode
+'' shows exactly the broken idiom in its "read button with pull-up" example --
+'' WRPIN(BUTTON_PIN, P_NORMAL | P_HIGH_15K) then PINFLOAT(BUTTON_PIN) then PINREAD -- on the
+'' same page that states "DIR=0: Input mode (Hi-Z)" a few sections earlier. The two cannot
+'' both be right. This probe is the measurement that settles it on real silicon.
+''
+'' WHY A PROBE AND NOT A DRIVER EDIT
+''
+'' The driver is FROZEN at b868f7b for the v1.8.0 certification parade. Changing one character
+'' in micro_sd_fat32_fs.spin2 restarts that parade on both cluster geometries. This probe
+'' configures the pin itself, exactly as a fixed driver would, and touches no driver state --
+'' so it answers the question without spending a certification.
+''
+'' WHAT IT MEASURES
+''
+'' The full cross product on MISO, with CS deasserted throughout:
+''
+''     DIR      : 0 (pinf, today's driver) and 1 (pinh, the idiom)
+''     MODE     : no WRPIN at all, P_NORMAL, P_HIGH_15K, P_HIGH_1K5, P_HIGH_150K
+''     ORDER    : pinf-then-WRPIN (driver) and WRPIN-then-pinf (P2KB's example)
+''     SETTLE   : immediately, after 10 us, after 1 ms
+''
+'' Run it TWICE -- once with a card seated, once with the socket EMPTY -- and diff the tables.
+'' A configuration is a usable presence discriminator ONLY if it reads one way with a card and
+'' the other way without, on BOTH runs, at every settle time.
+''
+'' READ-ONLY. It issues no card command, mounts nothing, and writes nothing. Any card will do:
+'' it measures the SOCKET, not the card's contents. `$0000_0E2F` is NOT needed and should stay
+'' out of the rig.
+''
+'' WHAT A NULL RESULT MEANS, STATED BEFORE THE RUN
+''
+'' If no configuration separates present from absent, that is a real finding and not a failed
+'' probe: it means the driver CANNOT tell a wedged card from an empty socket at this sample
+'' point, E_CARD_WEDGED stays reserved and unproduced, and the docstring limitation stands as
+'' the honest answer. Do not go looking for a fourth story to fit the data -- this path has
+'' already shipped once on reasoning that measured out backwards.
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 350_000_000
+
+     DEBUG_MASK      = (1 << 0)
+     DEBUG_BAUD      = 2_000_000
+
+     ' P2 Edge module onboard microSD socket
+     EDGE_CS   = 60
+     EDGE_MOSI = 59
+     EDGE_MISO = 58
+     EDGE_SCK  = 61
+
+     ' External microSD adapter on header (base pin 16)
+     ADPT_CS   = 20
+     ADPT_MOSI = 19
+     ADPT_MISO = 18
+     ADPT_SCK  = 21
+
+     ' Settle points. The 1 ms arm exists because the empty socket's 11k-clock busy poll
+     ' suggests the line may take real time to reach wherever it ends up, which a single
+     ' immediate sample would miss entirely.
+     SETTLE_US_SHORT = 10
+     SETTLE_MS_LONG  = 1
+
+     ' How many times to read the pin at each cell. A floating input can be unstable; one
+     ' sample cannot tell "settled low" from "noisy". Reported as ones-out-of-N.
+     SAMPLES         = 32
+
+DAT
+
+    modeName    BYTE    "none (no WRPIN)  ", 0
+                BYTE    "P_NORMAL         ", 0
+                BYTE    "P_HIGH_15K       ", 0
+                BYTE    "P_HIGH_1K5       ", 0
+                BYTE    "P_HIGH_150K      ", 0
+
+    csPin       LONG    0
+    misoPin     LONG    0
+    mosiPin     LONG    0
+    sckPin      LONG    0
+
+PUB go() | socket
+
+    waitms(500)
+
+    debug(" ")
+    debug("========================================================================")
+    debug("  MISO PRESENCE PROBE -- is the 15K pull-up actually driving?")
+    debug("========================================================================")
+    debug(" ")
+    debug("  READ-ONLY. No card command is issued. Nothing is mounted or written.")
+    debug("  Run this TWICE: once with a card seated, once with the socket EMPTY,")
+    debug("  then diff the two tables.")
+    debug(" ")
+
+    ' Edge socket first -- it is the one the wedge finding came from. The adapter arm is
+    ' second because a >= 7.5 MHz timing delta between the two sockets is already measured,
+    ' so socket-dependence here is not hypothetical either.
+    repeat socket from 0 to 1
+        if socket == 0
+            csPin := EDGE_CS
+            misoPin := EDGE_MISO
+            mosiPin := EDGE_MOSI
+            sckPin := EDGE_SCK
+            debug(" ")
+            debug("------------------------------------------------------------------------")
+            debug("  SOCKET: P2 Edge onboard  (CS=60 MOSI=59 MISO=58 SCK=61)")
+            debug("------------------------------------------------------------------------")
+        else
+            csPin := ADPT_CS
+            misoPin := ADPT_MISO
+            mosiPin := ADPT_MOSI
+            sckPin := ADPT_SCK
+            debug(" ")
+            debug("------------------------------------------------------------------------")
+            debug("  SOCKET: external adapter  (CS=20 MOSI=19 MISO=18 SCK=21)")
+            debug("------------------------------------------------------------------------")
+
+        idleTheBus()
+        sweepSocket()
+
+    debug(" ")
+    debug("========================================================================")
+    debug("  HOW TO READ THIS")
+    debug("========================================================================")
+    debug("  ones/32 near 32 = line HIGH.  near 0 = line LOW.  anything between =")
+    debug("  UNSTABLE, which is itself the answer for a floating input.")
+    debug(" ")
+    debug("  A cell is a usable presence discriminator ONLY if it reads one way with")
+    debug("  a card and the other way with an EMPTY socket, at ALL THREE settle")
+    debug("  times, on BOTH sockets. Anything less is a coincidence with a story.")
+    debug(" ")
+    debug("  PREDICTION ON RECORD, so it can be wrong:")
+    debug("    DIR=0 rows -- pull-up inert, empty socket floats and reads LOW")
+    debug("    DIR=1 + P_HIGH_15K -- pull-up drives, empty socket reads HIGH")
+    debug("  If the DIR=1 rows do NOT separate, presence detection is not available")
+    debug("  at this sample point and E_CARD_WEDGED stays unproduced.")
+    debug(" ")
+
+    finish()
+
+PRI idleTheBus()
+' Put the bus in the state initCard() step 2 leaves it in, minus the MISO configuration
+' that is the subject of the sweep. CS HIGH throughout: this probe deliberately samples
+' where the driver samples, and a deselected card tri-states DataOut per 7.2.4.
+'
+' CS-ASSERTED SAMPLING IS ALREADY REFUTED and is not swept here -- MISO reads 0 with a card
+' AND without (41/41 vs 5/5, session 19), so relocating the sample point that way is a dead
+' end. Do not add it back without new evidence.
+
+    pinclear(sckPin)
+    pinclear(mosiPin)
+    pinclear(misoPin)
+    pinh(csPin)                                       ' CS HIGH = deselected
+    pinh(mosiPin)                                     ' MOSI HIGH (card expects high at idle)
+    pinl(sckPin)                                      ' SCK LOW (SPI mode 0 idle)
+    waitms(2)
+
+PRI sweepSocket() | dir, mode, order
+
+    debug(" ")
+    debug("  DIR  ORDER            MODE               imm     +10us    +1ms")
+    debug("  ---  ---------------  -----------------  ------  ------  ------")
+
+    repeat dir from 0 to 1
+        repeat order from 0 to 1
+            repeat mode from 0 to 4
+                measureCell(dir, order, mode)
+        debug(" ")
+
+PRI measureCell(dir, order, mode) | sImm, sShort, sLong, p_name
+' One cell of the cross product: configure, then sample at three settle points.
+'
+' ORDER IS SWEPT DELIBERATELY. The driver does pinf() THEN WRPIN(); P2KB's example does
+' WRPIN() THEN PINFLOAT(). On paper both end at the same DIR and the same mode register, so
+' they should be indistinguishable -- but "should be" is what put us here, and the cost of
+' measuring it is one extra row.
+
+    ' Always start from a fully reset pin so the previous cell cannot leak into this one.
+    pinclear(misoPin)
+    waitus(SETTLE_US_SHORT)
+
+    if order == 0                                     ' driver order: direction, then mode
+        setDir(dir)
+        applyMode(mode)
+    else                                              ' P2KB example order: mode, then direction
+        applyMode(mode)
+        setDir(dir)
+
+    sImm := sampleOnes()
+    waitus(SETTLE_US_SHORT)
+    sShort := sampleOnes()
+    waitms(SETTLE_MS_LONG)
+    sLong := sampleOnes()
+
+    p_name := @modeName + (mode * 18)
+
+    debug("   ", udec_(dir), "   ", zstr_(orderName(order)), "  ", zstr_(p_name), "  ", udec_(sImm), "/32   ", udec_(sShort), "/32   ", udec_(sLong), "/32")
+
+PRI setDir(dir)
+' DIR=0 is pinf() -- what the driver does today, and per P2KB's WRPIN entry it disables the
+' output entirely, so no drive strength in the M field can reach the pin.
+' DIR=1 is pinh() -- DIR=1 with OUT=1, which is what makes P_HIGH_15K a pull-up rather than
+' a dormant setting. An external strong low overpowers 15K; that is the whole idiom.
+
+    if dir == 0
+        pinf(misoPin)
+    else
+        pinh(misoPin)
+
+PRI applyMode(mode)
+' Mode 0 leaves WRPIN untouched (pinclear() already zeroed it) so the sweep carries a true
+' no-configuration baseline. Without it, "P_NORMAL behaves like nothing" would be an
+' assumption rather than a measured row.
+
+    case mode
+        1: WRPIN(misoPin, P_NORMAL)
+        2: WRPIN(misoPin, P_HIGH_15K)
+        3: WRPIN(misoPin, P_HIGH_1K5)
+        4: WRPIN(misoPin, P_HIGH_150K)
+
+PRI sampleOnes() : highCount | idx
+' Count how many of SAMPLES reads come back 1. A single read cannot distinguish a settled
+' level from an unstable float, and the empty-socket case is precisely where a float is
+' expected -- so the interesting answer may well be "17/32", which is neither high nor low
+' and is a finding in its own right.
+
+    highCount := 0
+    repeat idx from 1 to SAMPLES
+        if pinr(misoPin) <> 0
+            highCount++
+
+PRI orderName(order) : p_str
+
+    if order == 0
+        p_str := @"pinf/h -> WRPIN"
+    else
+        p_str := @"WRPIN -> pinf/h"
+
+PRI finish()
+' Drain the debug FIFO before the end marker -- final lines truncate at END_SESSION otherwise.
+
+    waitms(200)
+    debug("END_SESSION")

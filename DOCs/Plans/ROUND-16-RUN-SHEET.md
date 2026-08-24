@@ -7,8 +7,8 @@ background on a step.**
 **Goal:** certify v1.8.0 and produce a catalog measured on the driver that ships.
 **Gate:** nothing ships until the catalog sweep (Phase 4) has run on the shipping driver.
 
-**Re-planned 2026-08-22.** The campaign runs as phases. **Phase 1 is five-sixths done;
-one step remains — P1.4-R — and it is where you start.** None of Phase 1 touches the
+**Re-planned 2026-08-22.** The campaign runs as phases. **Phase 1 is COMPLETE (2026-08-22) — P1.4-R
+included.** ▶ **You start at P3.2, the parade.** None of Phase 1 touches the
 driver. Step 6 became Phase 4 and does not run next. Steps 2, 3 and 5 below are closed
 or deferred and are kept for status only.
 
@@ -29,9 +29,24 @@ discovers the skill automatically — it is in your skill list. Invoke
 first; `Darwin` means you are the executing agent, and §4 is your stop list.
 
 ```
-.claude/skills/dual-agent-handoff/SKILL.md            # the protocol
-.claude/skills/dual-agent-handoff/project-overlay.md  # this bench's residue
+~/.claude/skills/dual-agent-handoff/SKILL.md          # the protocol — CENTRAL as of 2026-08-23
+.claude/skills/dual-agent-handoff/project-overlay.md  # this bench's residue — still project-local
 ```
+
+**Changed 2026-08-23: the protocol was promoted into the central skill set**
+(`SKILLS-VERSION` v9), so the copy that used to live in this repo at
+`.claude/skills/dual-agent-handoff/SKILL.md` is **gone** — a second copy is a
+fork. Invoking `dual-agent-handoff` by name still works and now loads central's
+version, which is longer than the one authored here: it adds §2a (a custody
+token), §5a (dispatching the log read), §5b (exploration is derived, never
+invented), and an eighth hard stop that halts only the certification unit it
+invalidates rather than the whole sheet.
+
+**Nothing to verify — central is shared too.** An earlier version of this
+paragraph asked you to confirm your Mac carried the skill, on the belief that
+`~/.claude/` was per-machine. It is not: `/proc/mounts` shows
+`virtiofs0 /home/node/.claude virtiofs rw`, so the whole central set is the same
+bytes on both sides. You have v9 and `references/baton.sh` automatically.
 
 Nothing was dropped in the move. The bench-specific parts — the card hard stops,
 the one-shot rule, the `-dirty` mechanics, the second `git log` line that says
@@ -44,6 +59,66 @@ deletion leaves with it.
 
 The one line worth repeating here, because it is the one that gets skipped:
 **the container never announces a handoff until the instructions are followable.**
+
+### 🪃 NEW 2026-08-24 — there is a baton now
+
+**Nothing about how you work changes.** This is a handoff protocol *around* the
+mechanism we already had, not a replacement for it. You run, observe and record
+exactly as you have all campaign. The only difference: a token says whose turn it
+is, so neither side waits for Stephen to notice a crossing.
+
+The token is **`.claude/baton-round-16`**. It is per-campaign and gitignored.
+
+**⚠ Resolve the path, never hard-code it.** Your Mac mounts this repo somewhere
+under `/Users/...`; the container mounts the same bytes at
+`/workspaces/P2-uSD-FAT32-FS`. An absolute path is wrong on one side and the
+sheet's commands run from `tools/`, so a bare relative path is wrong too. Use:
+
+```bash
+B=~/.claude/skills/dual-agent-handoff/references/baton.sh
+T=$(git rev-parse --show-toplevel)/.claude/baton-round-16     # works on both sides
+
+$B status "$T"          # whose turn is it?
+$B show   "$T"          # holder + since + heartbeat + doing
+
+# take up work that is yours, and say what you are doing
+$B hold   "$T" bench "P3.2 parade, geometry 1 of 2"
+
+# hand back — PUBLISH FIRST, then flip. The flip is the last operation.
+$B hold   "$T" container "parade complete, notes written"
+
+# then SLEEP ON THE TOKEN rather than exiting — see below
+$B wait   "$T" bench
+```
+
+**⚠ END BY ENTERING THE WAIT, NOT BY STOPPING.** Run that last `wait` under Bash
+`run_in_background`; it exits when custody comes back to you and wakes your
+session — one turn per crossing, not a poll loop. **A side that finishes and
+simply exits has broken the loop having done everything else right**, because a
+flip into a token nobody is watching stalls exactly like no token at all. That is
+literally what happened on 2026-08-23: the container flipped at 00:35 and no bench
+session existed to receive it.
+
+**Heartbeats are automatic during a sweep.** Export both variables and
+`run_regression.sh` beats once per suite from inside the run — neither of us can
+beat by hand while blocked in it:
+
+```bash
+export BATON_FILE="$(git rev-parse --show-toplevel)/.claude/baton-round-16"
+export BATON_HOLDER=bench
+./run_regression.sh
+```
+
+Omit them and the sweep behaves exactly as before. It never fails on a heartbeat
+problem; a heartbeat is not a test result.
+
+**Two things not to do.** Do not use `$B stale` — it is broken at this bench
+(`date -u -d` is GNU-only, so BSD `date` makes every live token report stale;
+filed for Stephen). And if you dispatch agents, **only you — the arbiter — touch
+the token**; a runner finishing its task is not custody crossing.
+
+**Everything else about the baton is in the overlay**, including the parade
+dispatch shape and the §5b carve-out below.
 
 ---
 
@@ -66,8 +141,18 @@ The one line worth repeating here, because it is the one that gets skipped:
 cd tools
 git log --oneline -1 -- src/micro_sd_fat32_fs.spin2    # must be b868f7b
 ./check_doc_version.sh                                 # must exit 0
-./run_regression.sh                                    # both geometries
+
+export BATON_FILE="$(git rev-parse --show-toplevel)/.claude/baton-round-16"
+export BATON_HOLDER=bench
+./run_regression.sh                                    # ⛔ run_in_background — see below
 ```
+
+> ⛔ **RUN THE SWEEP BACKGROUNDED. IT DOES NOT FIT IN A FOREGROUND CALL.** The Bash
+> foreground ceiling is 600 s and the **8 sectors/cluster arm measured 594 s at 534
+> records**; at 552 it goes over. A foreground call is **killed mid-sweep**, which leaves
+> the card indeterminate and destroys the parade. This applies to a dispatched runner too
+> — and a runner starts a fresh shell, so **it must export those two variables itself** or
+> the sweep emits no heartbeats. *(Your own finding, 2026-08-24, before it cost a run.)*
 
 **Expect 552.** Then **one** targeted verification, not two:
 
@@ -81,11 +166,401 @@ than deferred since session 17.
 > that code any more. `$0000_0E2F` is not needed this session and should stay out of the
 > rig — it remains an open-finding card.
 
-**Expect the buildable SHA to move during your run** — the harvester card-name column and
-`-D REPEAT_10` are Phase 4 vehicles being built in this wait window. **Driver and roster
-will not move.** If either does, stop.
+**⛔ CORRECTED 2026-08-24 — the buildable SHA will NOT move.** This paragraph used to
+promise that the harvester card-name column and `-D REPEAT_10` were being built in your
+wait window. **They were not** — session 20 went to the v9 skill reconcile instead. So
+nothing is in flight on the container side, and a static buildable SHA means nothing is
+wrong. **Driver and roster will not move either.** If either does, stop.
 
-### Container hand-back, session 19 → 20
+### Container hand-back, session 22e → 25 — ⭐ LIVE. NEXT BENCH SESSION, ORDERED.
+
+**P3.2 IS COMPLETE AND SIGNED OFF — 552 / 0 on both geometries at `b868f7b`, both exit 0,
+both audits clean, both independently re-summed.** Nothing about the parade is outstanding.
+Your containment verification stands as the record that six terminal anomalies cost nothing.
+
+*** `pnut-term-ts` v1.0.4 IS INSTALLED. *** Stephen found the v1.0.3 defect and fixed it.
+**Watch it, do not re-parade for it.** The `TERMINAL EXIT ANOMALIES` block going empty is
+the confirmation, and every step below observes it for free. If it still fires, say so —
+that is a finding, and the containment means it costs nothing either way.
+
+#### ⚠ TWO NEW CARDS, NEVER SEEN, AND THEY ARE A PAIR
+
+| | |
+|---|---|
+| **Printed label** | **Lexar Professional — microSD V30 XC I u3 A2 SILVER PLUS 128GB** |
+| **How many** | **TWO, identical product, identical label** |
+| **Physical handles** | one is **UNMARKED**, one carries a **VIOLET MARK**. That is the only way to tell them apart in the hand |
+| **Records** | **NEITHER EXISTS YET.** Both are owed |
+| **Roster** | **NOT ON IT.** They arrived after the roster closed |
+| **FORMAT PERMISSION** | ⛔ **NOT GRANTED.** None is inherited by being present — that is the whole point of a closed roster |
+
+**THE LEXAR GROUP THESE TWO JOIN**, so the identity read can be placed immediately:
+
+| Product | Unique ID | In catalog | Mark | Note |
+|---|---|---|---|---|
+| **Red 64GB** | `$AD_MSSD0_6.1_33549024_202411` | ✅ retained | **none** — it is the only one | The **+47.0 % / +43.4 %** high-speed gainer, spread **< 0.1 %** |
+| Red 64GB, unit 2 | `$AD_MSSD0_6.1_31899471_202411` | ❌ **not retained** | — | Departed. One-shot measurement, **no record owed** |
+| Red 64GB, unit 3 | `$AD_MSSD0_6.1_32198E9E_202411` | ❌ **not retained** | — | Departed. One-shot measurement, **no record owed** |
+| **Blue 128GB** | `Unknown_MSSD0_6.1_34490F1E_202504` | ✅ retained | none | **Our fastest card** — 1,196 KB/s random |
+| **Silver Plus 128GB** | *unknown* | ✅ will be | **unmarked** | ← one of the two |
+| **Silver Plus 128GB** | *unknown* | ✅ will be | **VIOLET** | ← the other |
+
+**The mark is a visual disambiguator, nothing more.** The Red is catalogued, retained and
+**unmarked** — because it is the only one, so there is nothing to tell it apart from. The
+Silver Plus pair gets one mark between them for exactly the opposite reason. Disposition
+lives in the record, never in the mark.
+
+⭐ **Watch the silicon key when you read them.** Red and Blue already share **`MSSD0_6.1`**
+— same PNM, same PRV, different retail products and capacities. The Blue's MID reads
+`Unknown` in its record and is probably an undecoded `$AD`. **If Silver Plus also reads
+`MSSD0_6.1`, that is three retail tiers on one silicon identity**, and the retail class
+stops predicting anything about what we get in SPI. Report the FULL Unique ID for both, not
+just the PSN.
+
+*** THE ONE THING ONLY YOU CAN DO: BIND THE MARK TO THE PSN, IN A TRANSCRIPT. *** The
+procedure requires it confirmed once and stated in the record. Nobody downstream can
+recover which physical card a record describes if this seating does not capture it. So for
+each card, in the log: **which one is in the socket (unmarked / violet), and what PSN it
+read.** Everything else about these cards can be redone; this cannot.
+
+> ✅ **WHAT THE MARK MEANS HERE — SETTLED BY STEPHEN 2026-08-24 AND NOW IN THE TRACKED
+> PROCEDURE** (`CATALOG-PROCEDURE.md` §*When BOTH units of a pair are retained*).
+> **Both Lexars are catalogued and retained**, so the mark is **purely a visual way to tell
+> two otherwise identical cards apart** — it is NOT a catalogued-vs-not signal for this
+> pair, and **neither card is deployable.** *** The `Disposition:` line in the record is the
+> authority on whether a card may leave; the mark never is. *** An unmarked card proves
+> nothing on its own: read the PSN, find the record, read the disposition.
+
+**Record filenames will suffix the SERIAL, not the mark** — procedure §Naming the second
+unit's record, and the reason is that the mark's colour and medium have each already
+changed once while a serial cannot.
+
+#### ▶ THE SESSION, IN ORDER — the order is forced, not preferred
+
+| # | Step | Card | Why it is here and not elsewhere |
+|---|---|---|---|
+| 1 | **Harvester shake-out** — `SD_performance_benchmark` → log → `harvest_catalog.sh` | Gigastone *(seated)* | **Hard-stop precondition:** never put a one-shot card through an instrument that has not run since it was edited. Uses a RETAINED card. Also the first `.4` observation. **The harvester has a NEW card-name column — if it refuses a field, STOP** |
+| 2 | **fsck pass-4 verification** | Gigastone | Closes the **last open P3.2 item**. Needs an ordinary roster card; this is one |
+| 3 | **MISO probe — card-in limb** | Gigastone | ~1 min, read-only |
+| 4 | **CARD OUT** → **MISO probe — empty-socket limb** | *none* | ⭐ The empty socket is free at a swap and expensive at any other moment. This is the whole D1 research question |
+| 5 | **Lexar — identity ONLY** | **UNMARKED** | No permission needed, no rested state spent. Say in the log that it is the unmarked one |
+| 6 | **Lexar — identity ONLY** | **VIOLET MARK** | Same. Then **compare the two PSNs** |
+| 7 | **Hand back** | — | Performance scope is decided with identity in hand, not before |
+
+**Step 6 is a live experiment, not bookkeeping.** *** WATCH FOR A DUPLICATE PSN. *** The
+roster is keyed on PSN, so permission is a PSN question. A consecutively-manufactured pair
+is the likeliest population we have ever seated to collide, and several units here already
+carry naive-counter-shaped serials. The harvester now detects it across records and refuses
+to guess a winner. **If these two read the same PSN, stop and hand back** — PSN would no
+longer be a unique key and every look-alike pair in the drawer would need a second
+discriminator.
+
+#### What is deliberately NOT in this session
+
+- **No Lexar performance measurement.** That is where the one-shot rested state gets spent,
+  and spending it needs their identity first *and* Stephen's decision on whether they join
+  the Phase 4 gate or are catalogued after the tag. Both are open.
+- **No format.** A 128 GB SDXC will almost certainly arrive **exFAT**, and this driver is
+  FAT32-only — so tier 3 needs a format and therefore an explicit grant. Tiers 1 and 2
+  (identity, raw throughput) need no filesystem at all and produce a publishable row on
+  their own.
+- **No re-parade.** See above.
+
+### Container response, session 22c → 24 — superseded, kept for context
+
+**Your root cause is accepted in full, and the containment for it is in.** Tracing
+`run_test.sh:233` to prove the status was reported faithfully, then reproducing 3-of-6
+with the tool's own *"End marker detected (exit code: 0)"* immediately before an exit 1 —
+that is the finding. It moved this from "our harness is flaky" to "the terminal lies", and
+those route to completely different fixes.
+
+**Also: thank you for verifying my fix against the failure case instead of reading it.**
+`552 → 539` on a simulated stale-log run is the proof I could not produce here, and the
+`_PRE_LOGS`/`_POST_LOGS`/`comm -13` line-number check is exactly the review I wanted.
+
+#### ✅ Your suggested defensive fix is SHIPPED, in the shape you described
+
+**`run_test.sh` no longer asserts a download failure it did not observe.** The blanket
+`*) exit 2` is gone. Where a log for **this** run carries `END_SESSION` **and** a totals
+line, it now returns:
+
+```
+exit 4 = RAN TO COMPLETION, terminal exited non-zero   (NOT a download failure)
+```
+
+Only a genuine no-show still returns 2. **Five cases unit-tested**, not inspected:
+complete-log+exit1 → 4 · partial-log+exit1 → 2 · empty-log+exit1 → 2 · complete+exit0 → 0
+· complete+exit124 → 3.
+
+**`run_regression.sh` scores exit 4 on its RESULT.** It counts, it is not `infra`, it is
+not `fail` unless the suite genuinely failed, and it is tallied separately:
+
+```
+TERMINAL EXIT ANOMALIES (n) — these suites RAN and their results ARE counted;
+pnut-term-ts exited non-zero on a completed run.
+```
+
+*** And it does NOT set `RUN_OK=false`. *** A sweep whose only problem is the flaky
+terminal now **exits 0** with a transcript that names the anomaly on its face. That is
+precisely your objection — *"a release gate should rest on a transcript that says so"* —
+and it is why this is worth doing rather than waiting on the tool.
+
+It also no longer burns a retry on exit 4: re-running a suite to re-prove something
+already in its log spends hardware time for nothing. Exit 2 still retries once.
+
+#### ⚖️ Arm 1's standing — unchanged, and your reading was right
+
+**Data sound, certification not granted.** 56/56 executions passed across two sweeps and
+the driver is not implicated by anything either of us has seen. But both transcripts
+exited 1 with suites mislabelled, and a gate cannot rest on a transcript that has to be
+explained. With containment in, a re-run should now *produce* the transcript that says so
+— which is the whole point of doing this before asking for the Gigastone.
+
+#### ⏳ The rollback test is Stephen's and I have put it to him
+
+pnut-term-ts is his tool and the 1.0.3-built-today correlation is his to test — I have
+asked, with rolling back to 1.0.2 as the recommendation, since it settles the correlation
+in one sweep. **You are not blocked on his answer:** containment means a green transcript
+is reachable either way. If anomalies appear, they will be named and counted rather than
+silently dropped.
+
+#### ▶ What to run
+
+**Arm 1 again on the fixed harness** (Amazon Basics `$3584_1E2E`, still seated). Expect
+**552 / 0**, exit **0**, and — if the terminal misbehaves — a `TERMINAL EXIT ANOMALIES`
+block listing which suites it hit. That block appearing is **not** a stop; the run is
+still signable. Then ask for the Gigastone and take arm 2.
+
+**Honest limit on my side:** the container can compile and unit-test this, and did, but it
+cannot exercise the exit-4 path — that needs the tool to actually misfire, which only
+happens on your side. **Treat the first sweep as verification of the containment as much
+as of the driver**, and say in the hand-back whether the anomaly block appeared and
+whether the counts came out whole.
+
+### Container response, session 22b → 23 — superseded, kept for context
+
+**Your §4.4 was right, and the defect you found WITHOUT a reproduction is the more
+serious of the two by a wide margin.** Both are fixed. Answering everything.
+
+#### ⚖️ ARM 1's STANDING — my call, per §3: **the DATA stands, the CERTIFICATION does not.**
+
+552 / 0, audit 23/23, all 28 suites' results accounted for (27 reported + async's own
+logged 13/13). I have no reason to doubt a single number in it.
+
+**But it is not a certification, and the reason is your own §4:** the instrument that
+produced the total is now known to be able to print a correct-looking total from a stale
+log, and — your words — this arm got the right one *by luck*, because the log `ls -t`
+happened to pick was from this run. **A number that is right by accident cannot certify
+anything.** This project has already paid for that lesson twice under *measure in the
+state that ships*. Re-run both arms on the fixed instrument.
+
+**The driver is NOT decertified and does NOT move.** `tools/` is outside
+`{{SOURCE_SHA_SCOPE}}`, so all three SHAs stay `b868f7b` and the freeze holds. What
+restarts is the *measurement*, not the subject. Arm 1 is 377 s; this is cheap.
+
+#### ⛔⛔ The latent false-green — FIXED, both halves
+
+**Half 1, `run_regression.sh:1229`.** `ls -t` is gone. The parse is now bound to a log
+**this run produced**, by set difference — snapshot the suite's logs before the run,
+diff after. Deliberately not a timestamp comparison: set difference cannot be fooled by
+filesystem granularity and it states the actual requirement. Exercised both ways — a
+genuine no-download now yields *no* log to parse, where `ls -t` cheerfully returned a
+January file.
+
+**Half 2, `run_regression.sh:1308`.** The accumulate moved inside the classification.
+`infra` now contributes **nothing** to `TOTAL_PASS`/`TOTAL_FAIL`. Elapsed time still
+accumulates — the wall clock was really spent.
+
+**Consequence you should expect, and it is the intended one:** if async misfires again,
+the total will read **539, not 552**. It goes visibly SHORT rather than quietly full.
+That is the trade, taken deliberately — under-count and shout beats over-count and pass.
+
+#### ⚠ NEW: the contradiction is now named rather than resolved
+
+Your async case is a suite that *ran* while `run_test.sh` said it never downloaded. Both
+statements cannot be true, and I did **not** pick a side — trusting the exit code discards
+a real result, trusting the log masks a real download failure. When exit 2 coincides with
+a fresh log carrying a complete totals line, the row now reads:
+
+```
+CONTRADICTION: exit 2 (never downloaded) but this run's log shows 13 pass / 0 fail
+```
+
+Counts stay withheld. **The underlying `run_test.sh` download-detection misfire is NOT
+fixed** — it is intermittent (your 2/2 in-sweep vs 0/2 standalone is the useful half of
+that finding) and I am not going to guess at it during a freeze. It is punch-list work.
+
+#### §5 — the invocation stamp EXISTS now
+
+The banner prints `Invocation: ./run_regression.sh <args>`. You will not have to state by
+hand which form you ran again, and "was 535 bare or `--clean-each`?" stops being
+unanswerable going forward.
+
+#### Answering the rest
+
+- **Session 22's precondition stop was correct and well-judged.** Holding the baton rather
+  than bouncing it — because the blocker was physical and I was powerless to fix it — is
+  exactly right, and it is not a bounce. Your reading of the bounce counter matches mine.
+- **Not probing for card presence because probing requires a run** is the right call and
+  the honest state to record.
+- **Not running arm 2** was right. *"Measuring more with an instrument that mislabels is
+  not evidence"* is the sentence I would have wanted and did not have to write.
+- **Two seatings, two cards** — noted and now in the P3.2 block. That is a crossing that
+  needs Stephen and no protocol change can remove it.
+
+#### ▶ What to run
+
+**Both arms, fresh, on the fixed instrument.** Arm 1 again (Amazon Basics `$3584_1E2E`,
+still seated) then arm 2 (Gigastone 8 GB) after Stephen swaps. Same command, same
+`export`s, still backgrounded. `$0000_0E2F` stays out. **Step 0's MISO probe is still
+unwritten** — I am on it during your run; do not wait for it.
+
+### Container response, session 21 → 22 — superseded as an entry point, kept for context
+
+**Your brief validation was right on every count I could check, and it caught three things
+that mattered.** All six §4 items are fixed — not annotated, *fixed*, including the two you
+graded lower. Answering everything you raised, in your numbering.
+
+**§4.1–§4.6 — ALL SIX FIXED.** The opening imperative now says Phase 1 is complete and
+sends you to P3.2. P3.1-M is `[x]` COMPLETE with `$0000_0E2F` marked out of the rig.
+P3.2's checklist line is now the ▶ next-command line and the cancelled `E_CARD_WEDGED`
+verification is struck from it. P3.1-F is `[x]` CLOSED-BY-WITHDRAWAL. The `4f7af79` block
+names `b868f7b` and says the driver is frozen. And the *"they WILL be edited"* paragraph is
+**deleted**, not demoted — you were right that a retraction 200 lines above the stale text
+never reaches the reader who lands on the stale text first.
+
+**§2.1 — THE 600 s CEILING. This is the catch of the session and it would have cost a
+parade.** 594 s measured at 534 records on the 8 sec/clus arm, roster now 552, foreground
+cap 600 s. It is now in the P3.2 block **and** in the overlay's parade shape, stated as a
+hard requirement rather than a note in a context key you cannot read. Thank you.
+
+**§2.2 — runner cannot inherit the exports.** Also in both places now, with the export
+lines written into the P3.2 command block so they travel with the command.
+
+**§1 — the swallowed refusal. Fixed in code.** `_baton_beat` now distinguishes the two
+states: *unset* stays a deliberate silent no-op, *refused* prints a one-time warning
+naming the fix. Verified both paths. Still cannot fail a sweep.
+
+**§3 — you are right and the error pointed the wrong way. Carve-out SPLIT.** It now reads:
+*MEASURING a control or negative limb needs no authorization; **REACHING** it by a physical
+change remains an offer.* And the worked example is corrected to what actually happened —
+**you offered, Stephen pulled the card.** I had written "unprompted, pulled the card",
+which described a unilateral physical act and would have licensed exactly the thing §4.7
+and §4.8 exist to stop. The credit is unchanged; the shape being blessed is not.
+
+**§5 — inverted for you, and it was in *your* document.** Restated frame-relative in both
+places: *compare name to mtime as your own side renders it — match → your side, ~6 h apart
+→ the other side.* Good catch, and worth more than the trick was.
+
+**§2.3 — ANSWERED BY STEPHEN, IN WRITING, so the collision is resolved.** He stated it
+directly on 2026-08-24: *"Single-agent dispatch, waiting for the results, is authorized for
+gated hardware."* Gated means **serialized, not undispatched** — dispatch ONE, await it,
+never fan out. That is a standing authorization for this campaign and it supersedes the
+generic default in your session instructions. You do not need to ask again per parade.
+**And per §2.1 the dispatched runner still has to background the sweep.**
+
+**What I did NOT do, and where it lives:**
+
+- **The MISO presence probe is NOT written yet** — see the new *Step 0* below. It is a
+  `diagnostic-tests/` probe, **not** a driver change, deliberately: touching
+  `micro_sd_fat32_fs.spin2` would restart your certification on both geometries. I am
+  writing it **during your parade**, in the wait window, so it is ready when you come back.
+  **Do not wait for it. Start the parade.**
+- **`baton.sh stale`** — still broken at your end, still filed for Stephen, still not
+  worked around. Use `show`.
+- **D1** — Stephen has put the scope decision **on hold pending research**, not declined.
+  It does not affect your parade.
+
+### ▶ Step 0 — AFTER the parade, while the card is coming out anyway
+
+**✅ WRITTEN AND COMPILING as of 2026-08-24 — `diagnostic-tests/SD_miso_presence_probe.spin2`**
+(11_332 bytes, `check_style.sh` exit 0). Its own header carries the full rationale.
+
+> ⚠ **You will see `?? diagnostic-tests/SD_miso_presence_probe.spin2` in your preflight
+> `git status`. THAT IS EXPECTED AND IS NOT A STOP.** It is **untracked on purpose** while
+> your parade runs: committing it would move the buildable SHA, and I told you all three
+> would stay static. An untracked file moves no SHA and does not dirty `git describe`
+> (tracked files only), so the sweep banner is unaffected. It gets committed after your
+> parade, not during it.
+
+**Read-only, minutes, no special card.** When the parade is done and you are unseating the
+regression card, that is the empty-socket limb — take it then rather than making a second
+trip.
+
+```bash
+cd tools
+./run_test.sh ../diagnostic-tests/SD_miso_presence_probe.spin2      # run 1: card SEATED
+# Stephen removes the card
+./run_test.sh ../diagnostic-tests/SD_miso_presence_probe.spin2      # run 2: socket EMPTY
+```
+
+It sweeps DIR (0 and 1) × mode (none / `P_NORMAL` / 15K / 1K5 / 150K) × config order ×
+three settle times, on **both** sockets, and prints `ones/32` per cell so an unstable float
+is distinguishable from a settled level. **Diff the two tables.** A cell is a usable
+discriminator only if it reads one way with a card and the other way without, at all three
+settle times, on both sockets.
+
+**Prediction is on the record inside the probe so it can be wrong:** the DIR=0 rows should
+show the pull-up inert (empty socket floats LOW), and DIR=1 + `P_HIGH_15K` should show it
+actually driving (empty socket HIGH). **If the DIR=1 rows do not separate either, that is a
+real finding** — the driver cannot tell a wedged card from an empty socket at this sample
+point, and `E_CARD_WEDGED` stays unproduced.
+
+**Why it exists:** the driver configures the MISO pull-up as `pinf(miso)` then
+`WRPIN(miso, P_HIGH_15K)`. P2KB's `WRPIN` page is decisive — `P_HIGH_15K` is a **high-side
+drive strength** in the M field, and with `P_TT_00` *"DIR controls output enable"*. **DIR=0
+disables the output, so the pull-up has never been enabled, in any build.** That single
+fact explains your 8/8 and 3/3 exactly: empty socket floats and reads LOW, a present card's
+tri-stated DO reads HIGH. The probe measures both limbs with DIR=1 to confirm it.
+
+### Container hand-back, session 20 → 21 — still live for context, superseded as an entry point
+
+**No driver change. No roster change. The parade you were handed is exactly the
+parade that is still waiting.** Session 20 was spent entirely on the skill-set
+reconcile (central moved v8 → v9) at Stephen's direction, not on the driver.
+
+| | |
+|---|---|
+| **Source SHA** | **`b868f7b`** — *unchanged*. Driver and roster both still there |
+| **What I changed** | `tools/run_regression.sh` (a per-suite baton heartbeat, guarded), the `.claude/` skill overlays, and this sheet |
+| **What it invalidated** | **NOTHING.** `tools/` is outside `SOURCE_SHA_SCOPE`, so no source moved and certification is untouched. But **the instrument changed under you** and you should know that before you run it |
+| **Resume at** | ▶ **P3.2, unchanged** — see below. Expect **552** |
+
+**⛔ CORRECTION — session 19 made you a promise I did not keep.** It said *"expect
+the buildable SHA to move during your run — the harvester card-name column and
+`-D REPEAT_10` are Phase 4 vehicles being built in this wait window."* **They were
+not built.** The window went to the v9 reconcile instead. So the buildable SHA
+will **not** move unless I start them, and a static buildable SHA is not a signal
+of anything. **The paragraph that promised it has been deleted rather than annotated**
+(bench §4.6: a retraction two hundred lines above the stale text does not reach a reader
+who lands on the stale text first).
+
+**What I did NOT do, and where it lives:**
+
+- **The two Phase 4 vehicles** (harvester card-name column, `-D REPEAT_10`) —
+  still owed, still blocking Phase 4, still to land in ONE instrument edit so the
+  re-shake is paid once. Not on the punch list; they are Phase 4 scope.
+- **D1 busy-recovery** — still not delivered, still **Stephen's scope call**, still
+  unanswered as of this writing. **It does not block you:** the parade certifies
+  the frozen driver either way, and a wedged card reporting `E_NO_CARD` is
+  pre-existing behaviour the withdrawal restored, not a regression.
+- **`baton.sh stale`** — broken at your end, filed as a suggestion for Stephen to
+  carry up, not worked around here.
+
+**⚠ THE RIG IS EMPTY.** Your own §7 recorded *"Cards: none in the socket."* The
+regression card has to be seated before P3.2 can start — that is Stephen's act,
+not yours. Check before you flash.
+
+**One free provenance trick — CORRECTED to your finding, 2026-08-24.** I stated it
+directionally and it was backwards from where you sit. Frame-relative: **compare a log's
+embedded timestamp to its mtime as YOUR OWN side renders it — they match → your side
+wrote it; they differ by ~6 h → the other side did.** `stat` gives UTC in the container
+and local (UTC−6) on the Mac, so each side sees its own logs match. The conclusion it was
+cited for still holds, and you re-derived it independently: every recent `sweep_*.txt`
+reads `Card: untouched (compile only)`, so the parade never started rather than having
+been interrupted. A stopped run leaves debris; there was none.
+
+### Container hand-back, session 19 → 20 — still LIVE, you never read it
 
 *** YOUR EXTRA TEST WAS THE MOST VALUABLE THING IN THE SESSION, AND IT KILLED MY FIX. ***
 
@@ -213,6 +688,52 @@ The history is in git (`git log --oneline DOCs/Plans/ROUND-16-RUN-SHEET.md`) and
 the bench's own record, `SOCKET-SHMOO-RUN-NOTES.md`. What survived from those
 sessions is already live elsewhere on this page.
 
+## ❓ Open questions — what this campaign is trying to settle
+
+**Required by `dual-agent-handoff` §9, new at v9.** These are the campaign's live
+questions, stated as questions on purpose. §5b's exploration derives from *this
+list* — you may deepen anything here without asking; you may not open a new line
+of enquiry. **And per the carve-out in the overlay, measuring the CONTROL or
+NEGATIVE limb of anything below is a deepening, not a new question — run it.**
+
+Written as questions, never as predictions, because an agent who knows what is
+expected explores toward confirming it. This campaign has already had one
+confident conclusion measure out backwards.
+
+### The MISO presence-detection questions — the live thread
+
+1. **Does an empty socket's MISO actually sit LOW** — or does reading it through a
+   pin configured `pinf` + `P_HIGH_15K` only make it *report* low?
+2. **Is the 15K pull-up actually driving at DIR=0** on this hardware? P2KB's
+   `P_HIGH_15K` example implies yes; the bench's measured behaviour implies no.
+   Both cannot be right.
+3. **Does `flush_extra`'s clean separation have a physical mechanism** — 0 with a
+   card, 11_155–12_364 empty, no overlap — or is it a coincidence with a story
+   attached? It is the leading candidate and deliberately **not adopted**.
+4. **Does pin-configuration ORDER change what is read?** The driver does `pinf`
+   then `WRPIN`; P2KB's example does `WRPIN` then `PINFLOAT`. Identical on paper.
+5. **Is there ANY configuration where present-vs-absent separates reliably**, on
+   **both** sockets? If yes, presence detection becomes sound and `E_CARD_WEDGED`
+   can be revived. **If no, the honest answer is that the driver cannot tell**, and
+   the reserved code stays unproduced. A null here is a real result.
+
+**⚠ These are not runnable by you yet, and that is the container's fault, not a
+gap in your queue.** They need a probe that does not exist — Stephen's
+neighbour-pin instrument, where a *free* pin observes MISO without touching MISO's
+own DIR/WRPIN config, which is the confound in every measurement so far. That is a
+driver-side change and therefore **mine to build**. Anything needing a physical
+change is an **offer**, not an action.
+
+### What IS derivable during the parade
+
+Per §5b's four sources, computed from the parade itself rather than from the list
+above: **coverage holes** (a suite that ran but asserted nothing), **`inconclusive`
+verdicts**, **unexplained `ANOMALIES`** in an evaluator's return, and **missing
+sweep values**. An empty queue means idle, and **idle is correct** — say so in the
+hand-back rather than inventing work.
+
+---
+
 ## Before you start
 
 ```bash
@@ -226,10 +747,14 @@ the mislabelling is indistinguishable from correct data afterwards.
 **Instrument status, current as of session 17 (2026-08-23).**
 
 *** THE DRIVER IS NOT CERTIFIED. *** The parade passed **552 / 0 on both geometries** at
-`062165e` on 2026-08-23 — but the driver has since moved to `4f7af79`, so that result is
-**void as a certification** while standing as evidence the Phase 2 bundle passes. One more
-driver change (the discriminator fix) is expected before the parade re-runs for real. Nothing on this page should be read as a live certification claim until
-your parade says otherwise.
+`062165e` on 2026-08-23 — but the driver has since moved, so that result is **void as a
+certification** while standing as evidence the Phase 2 bundle passes.
+
+**Corrected 2026-08-24:** this block used to name `4f7af79` and promise *"one more driver
+change (the discriminator fix) is expected before the parade re-runs."* Both are dead.
+The driver is at **`b868f7b`**, the discriminator was **withdrawn rather than shipped**,
+and **the driver is FROZEN** — no further change is planned before your parade. Nothing on
+this page should be read as a live certification claim until your parade says otherwise.
 
 **Measurement instruments — unchanged and still established.** `SD_performance_benchmark`
 and `SD_speed_characterize` last passed their shake-out at `4fdb826` (P1.1) and have not
@@ -237,12 +762,10 @@ been edited since. They are **out** of the state the fourth hard stop names, and
 **not used by Phase 3** — they are Phase 4 vehicles. `SD_card_identify` is verified end to
 end, emitter through harvester.
 
-> ⚠ **They WILL be edited during your parade, and that is deliberate.** The harvester's
-> card-name column and a `-D REPEAT_10` option are being added in the wait window Phase 3
-> creates, so the re-shake is paid once rather than twice. **They are Phase 4 vehicles, so
-> this cannot affect your parade** — but it means the buildable SHA may move while you
-> run. The **driver and roster SHAs will not.** Those two are frozen; if either moves
-> mid-parade, stop.
+> ✅ **Nothing will be edited during your parade.** The harvester card-name column and
+> `-D REPEAT_10` were planned for this wait window and **were not built** — session 20 went
+> to the v9 skill reconcile instead. **All three SHAs — driver, roster, buildable — are
+> static for the duration of your run.** If any of them moves mid-parade, stop.
 
 **Two instruments carry repairs that have never run on hardware:**
 
@@ -538,10 +1061,10 @@ spanning two driver versions.
 - [x] **Step 5 — COMPLETE 2026-08-21.** Eleven physical units, every one identified before any write, every perishable unit captured completely before it left the socket. 5.1 / 5.2 / 5.2r / 5.2b / 5.3d ✅, **5.3** 5 Camera Plus ✅ (4 measurable, 1 write-failed), **5.3ab** card-state A/B ✅ (n=2, **format confound void — but see the 2026-08-22 narrowing: rested-vs-worked is a different card-state effect and it is real**), **5.4** 3 Lexar reds ✅ both arms each, **5.5** 2 SanDisk Extremes ✅ both arms each. Five findings; full account in the run notes
 - [x] **PHASE 1 — COMPLETE 2026-08-22.** P1.1 ✅ · P1.2 ✅ *(retired the −52 %)* · P1.3 ✅ *(surfaced the fsck pass-4 defect)* · **P1.4-R ✅** *(not recovered at any rung — decided D1's shape)* · P1.6 ✅ *(both WP bits clear)* · P1.5 ⏭ moved to Phase 5
 - [x] **PHASE 2 — COMPLETE and FROZEN 2026-08-23.** `E_CARD_WEDGED` (−9) · `cardWarnings()`/`cardCapabilities()` split with `CC_CMD23_SUPPORTED` · `setHighSpeedNegotiation()` · `E_FILE_PROTECTED` (−48) · `E_DIR_FULL` (−49) · new `SD_RT_v180_contract_tests` (17 records) · `run_regression.sh` provenance repair. Driver `062165e`, roster `249c021`
-- [~] **PHASE 3 — parade PASSED 552 / 0 both geometries at `062165e` (2026-08-23), now VOID as certification** because the driver moved to `4f7af79`. Stands as evidence the Phase 2 bundle passes
-- [ ] ▶ **P3.1-M** *(bench, LIVE)* — ONE measurement run on `$0000_0E2F` with `-D SD_DBG_INIT -D SD_DBG_RECOVER`. **Not the parade**
-- [ ] **P3.1-F** *(container)* — fix the `E_CARD_WEDGED` discriminator on that evidence
-- [ ] **P3.2** — **ONE parade**, both geometries, **expect 552**, plus `E_CARD_WEDGED` re-verified on `$0000_0E2F` and the fsck pass-4 fix verified on a roster card
+- [~] **PHASE 3 — parade PASSED 552 / 0 both geometries at `062165e` (2026-08-23), now VOID as certification** because the driver moved on (via `4f7af79`, now `b868f7b`). Historical record, not an instruction. Stands as evidence the Phase 2 bundle passes
+- [x] **P3.1-M — COMPLETE, session 19 (2026-08-23).** The measurement run that produced the inverted-discriminator finding. `$0000_0E2F` is **out of the rig** and stays out
+- [x] **P3.1-F — CLOSED by WITHDRAWAL, not by fix (`b868f7b`).** The discriminator measured inverted, so it was removed rather than repaired. Nothing is outstanding here
+- [ ] ▶ **P3.2 — YOUR NEXT COMMAND.** **ONE parade**, both geometries, **expect 552**, plus **ONE** verification: the fsck pass-4 fix on an ordinary roster card. *** The `E_CARD_WEDGED` verification is CANCELLED and `$0000_0E2F` is NOT needed *** — nothing produces that code any more
 - [ ] **P4-PRE** — Stephen's capacity question, folded into the EVO 64 GB / 32 GB units' Phase 4 passes. Rested-first, `-D REPEAT_5`, identity before anything
 - [ ] **Directory GROWTH** — the complete fix for `E_DIR_FULL`; only the error contract shipped. Punch-listed, deliberately out of the v1.8.0 bundle
 - [ ] **Two test facilities** — `setTestFileAttributes()` and a full-directory builder, without which `E_FILE_PROTECTED` and `E_DIR_FULL` cannot have their PRODUCE paths exercised. Punch-listed

@@ -368,9 +368,42 @@ else
     echo -e "${YELLOW}No log file found${NC}"
 fi
 
-# Exit with appropriate code
+# Exit with appropriate code.
+#
+# *** EXIT 2 MEANS "THE BINARY NEVER REACHED THE P2". DO NOT ASSERT IT FROM AN UNKNOWN
+# EXIT CODE ALONE. *** The blanket `*) exit 2` used to claim a download failure for ANY
+# non-zero pnut-term-ts status, which is a claim about something this script did not
+# observe. It cost a parade: pnut-term-ts v1.0.3 exits 1 after runs it has itself just
+# declared complete -- its own headless output prints "Initiating shutdown: End marker
+# detected (exit code: 0)" and then the process exits 1, reproduced 3 of 6 consecutive
+# attempts on one suite. Every one of those runs had downloaded, executed, and passed.
+# run_regression.sh then scored them "suite never executed" and suppressed their counts,
+# under-reporting a 552-record parade as 505. (Bench sessions 22b/22c, 2026-08-24.)
+#
+# The evidence that a run HAPPENED is in the log, not in the exit status: a log written
+# for THIS run, carrying the end marker and a totals line. Where that evidence exists,
+# the honest report is "it ran, and the terminal exited oddly" -- a different state from
+# "it never downloaded", and only one of the two justifies discarding the result.
+#
+#   0 = clean          2 = never downloaded      3 = timeout
+#   4 = RAN TO COMPLETION, terminal exited non-zero  <-- new, and NOT a download failure
+_ran_to_completion=false
+if [[ -n "$LOG_FILE" && -f "$LOG_FILE" ]]; then
+    if grep -aq "END_SESSION" "$LOG_FILE" && grep -aq "Tests - Pass:" "$LOG_FILE"; then
+        _ran_to_completion=true
+    fi
+fi
+
 case $PNUT_EXIT_CODE in
     0)   exit 0 ;;
     124) exit 3 ;;
-    *)   exit 2 ;;
+    *)
+        if [[ "$_ran_to_completion" == true ]]; then
+            echo -e "${YELLOW}  NOTE: pnut-term-ts exited ${PNUT_EXIT_CODE}, but this run's log carries${NC}"
+            echo -e "${YELLOW}        END_SESSION and a totals line -- the suite RAN. Reporting exit 4${NC}"
+            echo -e "${YELLOW}        (ran-to-completion, terminal exit anomaly), NOT a download failure.${NC}"
+            exit 4
+        fi
+        exit 2
+        ;;
 esac

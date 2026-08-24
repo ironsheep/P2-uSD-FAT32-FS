@@ -1,0 +1,216 @@
+'' =================================================================================================
+''
+''   File....... SD_fsck_pass4_verify.spin2
+''   Purpose.... Does fsck WITHHOLD its pass-4 verdict when a FAT sector read fails? (commit 0e6dbb6)
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... AUG 2026
+''   Updated.... 24 AUG 2026
+''
+'' =================================================================================================
+''
+'' WHAT IS BEING VERIFIED
+''
+'' `isp_fsck_utility` pass 4 syncs FAT1 -> FAT2 and recomputes the free-cluster count. Before
+'' `0e6dbb6` it did that even when a FAT sector READ had failed -- so it could report
+'' "FAT1 and FAT2 in sync" and a free-cluster figure derived from a sector it never read,
+'' and then write that figure into FSInfo. A repair reported from absent data is worse than
+'' no repair: it looks like the disk was checked.
+''
+'' The fix makes pass 4 WITHHOLD its verdict on a failed read. This vehicle proves it fires.
+''
+'' WHY THIS DID NOT EXIST UNTIL NOW, AND WHY IT LOOKED IMPOSSIBLE
+''
+'' The item has been "scheduled rather than deferred" since session 17, reported not-run five
+'' times, and nobody established that it was not *runnable*. Bench session 22e finally checked:
+''
+''   - `SD_FAT32_fsck.spin2` has no injection knob -- its only conditional is SD_PINS_EXTERNAL.
+''   - `isp_fsck_utility`'s entire public surface is startFsck / startAudit / hasOutput /
+''     getOutput / isDone / getResults / stop. No injection parameter anywhere.
+''
+'' And the obvious objection is that `isp_fsck_utility` launches its OWN `micro_sd_fat32_fs`
+'' in a separate cog, so arming a hook on a *different* instance should reach nothing.
+''
+'' *** THAT OBJECTION IS WRONG, AND THE REASON IS THE WHOLE TRICK. *** `test_fail_sector` and
+'' `test_fail_mode` are declared inside the driver's DAT block. **DAT is per-object-FILE, not
+'' per-instance** -- every reference to `micro_sd_fat32_fs` in one binary shares ONE copy.
+'' So this file instantiates BOTH objects, arms the hook through its own handle, and the arm
+'' is live inside the fsck engine's cog. No driver change, no new API.
+''
+'' TWO PROPERTIES THAT MAKE THE SEQUENCE WORK, both verified in the driver source:
+''
+''   1. `setTestFailSector()` is a plain DAT assignment (~L3323). It needs no worker cog, so it
+''      can be armed AFTER this object's driver is stopped.
+''   2. `TF_STICKY` survives. Nothing in mount/unmount/stop clears the arm -- only an explicit
+''      disarm or the one-shot self-clear on consumption, which STICKY suppresses.
+''
+'' Hence the order below: mount to LEARN the FAT LBA, stop to release the pins, THEN arm, then
+'' hand the bus to fsck.
+''
+'' WHAT IT DOES NOT PROVE
+''
+'' It exercises a READ failure at the FIRST FAT sector. It does not prove the withhold holds
+'' for a failure deeper into the FAT, nor for a WRITE failure during the sync itself. Those are
+'' separate arms and are not claimed here.
+''
+'' READS ONLY WHAT IT MUST. It mounts to learn geometry and it lets fsck run; fsck may repair.
+'' *** RUN IT ON AN ORDINARY ROSTER CARD WITH FORMAT PERMISSION, NEVER ON AN OPEN-FINDING CARD. ***
+''
+'' =================================================================================================
+
+CON
+
+     _CLKFREQ        = 350_000_000
+
+     DEBUG_MASK      = (1 << 0)
+     DEBUG_BAUD      = 2_000_000
+
+#ifdef SD_PINS_EXTERNAL
+     SD_CS   = 20
+     SD_MOSI = 19
+     SD_MISO = 18
+     SD_SCK  = 21
+#else
+     SD_CS   = 60
+     SD_MOSI = 59
+     SD_MISO = 58
+     SD_SCK  = 61
+#endif
+
+' Fault-injection hooks are NOT implied by SD_INCLUDE_DEBUG -- deliberately, since a debug
+' build has a legitimate place in a shipped product and a fault injector does not. Only
+' SD_INCLUDE_ALL turns them on, which is what isp_fsck_utility already exports.
+#pragma exportdef SD_INCLUDE_ALL
+
+OBJ
+
+    sd   : "micro_sd_fat32_fs"
+    fsck : "isp_fsck_utility"
+
+DAT
+
+    ' The two claims pass 4 must NOT make once a FAT read has failed.
+    markerSync      BYTE    "FAT1 and FAT2 in sync", 0
+    markerFree      BYTE    "Free clusters:", 0
+
+PUB go() | fatLba, pStr, sawSync, sawFree, lineCount, started
+
+    waitms(500)
+
+    debug(" ")
+    debug("==================================================================")
+    debug("  FSCK PASS-4 WITHHOLD VERIFICATION  (fix 0e6dbb6)")
+    debug("==================================================================")
+    debug(" ")
+
+    ' ---- 1. Mount only to LEARN the FAT start LBA, then get out of the way ----
+    if sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) < 0
+        debug("  FATAL: mount failed -- this vehicle needs a mounted FAT32 volume to")
+        debug("         learn which LBA is a real FAT sector. Not a driver finding.")
+        finish()
+        return
+
+    fatLba := sd.debugGetFatSec()
+    debug("  FAT1 starts at LBA ", udec_(fatLba))
+
+    sd.unmount()
+    sd.stop()
+    debug("  Driver stopped -- pins released for the fsck engine's own cog")
+
+    ' ---- 2. Arm AFTER stopping. DAT is file-scoped, so this reaches fsck's instance ----
+    sd.setTestFailSector(fatLba, sd.TF_READ | sd.TF_STICKY)
+    debug("  ARMED: readSector(", udec_(fatLba), ") will fail, STICKY")
+    debug(" ")
+    debug("  ---- fsck output follows ----")
+
+    ' ---- 3. Run fsck and watch what it claims ----
+    sawSync := FALSE
+    sawFree := FALSE
+    lineCount := 0
+
+    started := fsck.startFsck(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if not started
+        debug("  FATAL: could not start the fsck cog")
+        sd.setTestFailSector(-1, 0)
+        finish()
+        return
+
+    repeat
+        pStr := fsck.getOutput()
+        if pStr
+            lineCount++
+            debug("  | ", zstr_(pStr))
+            if strContains(pStr, @markerSync)
+                sawSync := TRUE
+            if strContains(pStr, @markerFree)
+                sawFree := TRUE
+        elseif fsck.isDone()
+            repeat while (pStr := fsck.getOutput())
+                lineCount++
+                debug("  | ", zstr_(pStr))
+                if strContains(pStr, @markerSync)
+                    sawSync := TRUE
+                if strContains(pStr, @markerFree)
+                    sawFree := TRUE
+            quit
+
+    fsck.stop()
+
+    ' ---- 4. Disarm before reporting, so a failed verdict cannot leave the hook set ----
+    sd.setTestFailSector(-1, 0)
+
+    ' ---- 5. Verdict ----
+    debug(" ")
+    debug("==================================================================")
+    debug("  VERDICT")
+    debug("==================================================================")
+    debug("  fsck output lines: ", udec_(lineCount))
+    debug(" ")
+
+    if lineCount == 0
+        debug("  INCONCLUSIVE: fsck produced no output at all. The injection cannot")
+        debug("  be credited or blamed -- investigate the harness, not the fix.")
+    elseif sawSync or sawFree
+        debug("  *** FAIL -- PASS 4 DID NOT WITHHOLD ITS VERDICT ***")
+        if sawSync
+            debug("    saw: 'FAT1 and FAT2 in sync'  <- claimed after a FAILED FAT read")
+        if sawFree
+            debug("    saw: 'Free clusters:'         <- a count derived from data never read")
+        debug("  This is the exact defect 0e6dbb6 was written to fix.")
+    else
+        debug("  *** PASS -- verdict correctly WITHHELD ***")
+        debug("    no 'FAT1 and FAT2 in sync' after the failed read")
+        debug("    no 'Free clusters:' figure")
+        debug("  Still owed by eye: confirm FSInfo was left untouched.")
+
+    debug(" ")
+    finish()
+
+PRI strContains(p_hay, p_needle) : found | h, n, hh, nn
+' Substring match. Spin2 has no strstr, and the FIFO hands us whole formatted lines whose
+' prefixes vary (tags, indentation), so anchoring on a marker anywhere in the line is what
+' the check actually needs.
+
+    found := FALSE
+    if p_hay == 0 or p_needle == 0
+        return
+    if BYTE[p_needle] == 0
+        return TRUE
+
+    h := p_hay
+    repeat while BYTE[h] <> 0
+        hh := h
+        nn := p_needle
+        repeat while BYTE[nn] <> 0 and BYTE[hh] == BYTE[nn]
+            hh++
+            nn++
+        if BYTE[nn] == 0
+            return TRUE
+        h++
+
+PRI finish()
+' Drain the debug FIFO before the end marker -- the last line truncates otherwise.
+
+    waitms(500)
+    debug("END_SESSION")

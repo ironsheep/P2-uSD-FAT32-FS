@@ -75,7 +75,53 @@ permanent marker; the colour changed only because the medium had to.
 
 That makes the mark carry information rather than being an arbitrary tiebreak, and
 it doubles as a **do-not-deploy** signal — a marked card is committed to the project,
-and retained cards leave the population only by dying. Cards bearing a mark record
+and retained cards leave the population only by dying.
+
+#### When BOTH units of a pair are retained, the mark means something narrower
+
+**Amended 2026-08-24 (Stephen), prompted by the incoming Lexar Silver Plus 128GB
+pair — the first pair where both units are catalogued from the start.**
+
+The rule above reads the mark as *catalogued vs. not*, which is correct only while
+exactly one twin of a pair is in the catalog. Where **both** are retained, that
+reading fails in the dangerous direction: the unmarked unit becomes a catalogued,
+retained card wearing a "deployable" signal — precisely the state the
+green-highlighter incident was about.
+
+*** SO THE MARK IS NOT A STATUS SIGNAL AT ALL. IT IS A VISUAL DISAMBIGUATOR AMONG
+IDENTICAL CARDS, AND NOTHING ELSE, EVER. *** It is applied only when there is
+ambiguity to resolve, which means:
+
+| Situation | Marked? |
+|---|---|
+| **One** catalogued unit of a product | **No mark** — nothing to tell it apart from. The Lexar Red 64GB is the worked example: catalogued, retained, **unmarked** |
+| **Two** catalogued units of one product | **Mark one, leave one unmarked** — the mark says *which of these two*, not *whether this one counts* |
+
+**That is why it cannot mean "catalogued".** Read the two rows together: an
+unmarked card is catalogued in the first and is one of two catalogued cards in the
+second — while an unmarked twin of a *non*-catalogued pair means something else
+again. Three situations, three meanings, one absent mark. The mark simply does not
+carry that information and never did reliably.
+
+In Stephen's words: *"when paired in the catalog (retained) I need to tell them
+apart from the label; the violet mark is my way of telling them apart with
+otherwise identical cards in the catalog, visually."*
+
+> *** THE `Disposition:` LINE IN THE RECORD IS THE AUTHORITY ON WHETHER A CARD MAY
+> LEAVE. THE MARK NEVER IS. ***
+
+That is the rule that makes both readings safe, and it costs nothing because
+`Disposition:` already exists and is validated by `tools/check_card_labels.sh`.
+An unmarked card is **not** evidence of anything on its own: read its PSN, find its
+record, read its disposition. The mark is a handle for the hand, not a claim about
+status — and unlike a record, a mark cannot be validated by a script.
+
+**Practical consequence for a both-retained pair:** mark one, leave one unmarked,
+record the state in each card's `Physical mark:` line, and **confirm the mark
+against the PSN in a transcript at first seating**. Nothing downstream can recover
+which physical card a record describes if that binding is never captured, and the
+cards are indistinguishable by every other means — same label, same silicon key,
+often the same manufacturing month. Cards bearing a mark record
 it in a **`Physical mark:`** line, so the hand-to-record mapping survives outside
 the run notes where it currently lives.
 
