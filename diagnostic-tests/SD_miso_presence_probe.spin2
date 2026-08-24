@@ -114,6 +114,39 @@
 ''      with CS high before reading, so the driver's own conditions are measured rather
 ''      than approximated.
 ''
+'' *** REVISION 3, 2026-08-24 — THE POST-FLUSH ARM WAS MEASURING ITS OWN PREVIOUS CELL. ***
+''
+'' The bench refused to interpret rev 2's external-socket "crossing" and was right to. It
+'' reported an internal contradiction: on the same socket, same DIR, same mode, the settle
+'' table read `0/32` at every column while the post-flush arm's `before` read `32/32`.
+'' Both cannot describe one condition.
+''
+'' *** DIAGNOSIS, FROM THE BENCH'S OWN TRANSCRIPT: NO CELL RESET THE LINE. *** `pinclear()`
+'' stops THIS pin driving; it does nothing to charge already sitting on a floating line. So
+'' each cell inherited its predecessor, and the external socket's post-flush arm reads as a
+'' single slow discharge walking down the table:
+''
+''     dir=0 mode=none    before 32/32 -> after 32/32     <- still charged from the settle
+''     dir=0 mode=P_NORMAL       32/32 ->       32/32        table's last cell, which was
+''     dir=0 mode=P_HIGH_15K     32/32 ->        0/32     <- DIR=1 DRIVING HIGH
+''     dir=0 mode=P_HIGH_1K5      0/32 ->        0/32     <- and it never recovers, because
+''     dir=0 mode=P_HIGH_150K     0/32 ->        0/32        nothing recharges it
+''
+'' The line simply took longer than 1 ms and less than one flush (~80 ms) to discharge, and
+'' the discharge happened to land inside the `P_HIGH_15K` cell. *** THE MODE LABEL ON THAT
+'' CROSSING IS MEANINGLESS. It is not presence detection, not a flush effect on a
+'' card-relevant signal, and not a lead. *** Rev 3 neutralises the line between cells.
+''
+'' WHY THE EDGE-SOCKET NULL IS UNAFFECTED, AND STILL STANDS
+''
+'' Contamination can only HIDE a difference. The Edge socket read `32/32` in every cell of
+'' every arm — card in and socket empty, all seven settles, before and after the flush.
+'' There is no difference there to hide. *** D1 CLOSES ON THAT RESULT. *** On the socket
+'' that ships, MISO cannot distinguish a wedged card from an empty socket, and the most
+'' likely reason is a pull-up on the Edge module itself, external to the P2 and therefore
+'' invisible to any WRPIN setting. That is a schematic question, not a transcript one, and
+'' it is not asserted here.
+''
 '' WHAT IT MEASURES
 ''
 '' The full cross product on MISO, with CS deasserted throughout:
@@ -297,9 +330,9 @@ PRI measureCell(dir, order, mode) | sImm, sShort, sLong, s10, s100, s300, s1000,
 ' they should be indistinguishable -- but "should be" is what put us here, and the cost of
 ' measuring it is one extra row.
 
-    ' Always start from a fully reset pin so the previous cell cannot leak into this one.
-    pinclear(misoPin)
-    waitus(SETTLE_US_SHORT)
+    ' Always start from a KNOWN state, not merely a reset one. pinclear() stops this pin
+    ' driving; on a floating line that leaves the previous cell's charge behind.
+    neutraliseMiso()
 
     if order == 0                                     ' driver order: direction, then mode
         setDir(dir)
@@ -350,8 +383,12 @@ PRI sweepPostFlush() | dir, mode, before, after
 
     repeat dir from 0 to 1
         repeat mode from 0 to 4
-            pinclear(misoPin)
-            waitus(SETTLE_US_SHORT)
+            ' *** NEUTRALISE FIRST. THE ARM WAS WRONG WITHOUT THIS -- SEE THE HEADER. ***
+            ' pinclear() alone does not put a FLOATING line in a known state; it only stops
+            ' this pin driving. On an unloaded socket the line then holds whatever charge the
+            ' previous cell left on it, so each cell was reading its predecessor.
+            neutraliseMiso()
+
             setDir(dir)
             applyMode(mode)
             waitms(SETTLE_MS_LONG)
@@ -362,6 +399,25 @@ PRI sweepPostFlush() | dir, mode, before, after
 
             debug("   ", udec_(dir), "   ", zstr_(@modeName + (mode * 18)), "  ", udec_(before), "/32    ", udec_(after), "/32")
     debug(" ")
+
+PRI neutraliseMiso()
+' Put MISO in a KNOWN state between cells, then release it.
+'
+' *** THIS IS THE FIX FOR THE ARTEFACT DESCRIBED IN THE HEADER. *** Driving the line LOW
+' briefly discharges whatever the previous cell left on it; pinclear() then returns the pin
+' to a true reset (WRPIN = 0, DIR = 0) with no charge carried forward. Without it, every
+' cell inherited its predecessor and the arm reported a "crossing" that was a slow discharge
+' walking through the table.
+'
+' It biases toward LOW by construction, and that is deliberate and stated: a line that reads
+' HIGH after being deliberately discharged is being HELD high by something -- which is
+' exactly the question this probe exists to answer. A neutral start that biased HIGH could
+' not tell "held" from "left over".
+
+    pinl(misoPin)                                     ' drive LOW: discharge the line
+    waitus(SETTLE_US_SHORT)
+    pinclear(misoPin)                                 ' WRPIN = 0, DIR = 0: true reset
+    waitus(SETTLE_US_SHORT)
 
 PRI flushBus() | idx
 ' initCard() step 3's baseline flush: clock SCK with CS deasserted. MISO is NOT touched --

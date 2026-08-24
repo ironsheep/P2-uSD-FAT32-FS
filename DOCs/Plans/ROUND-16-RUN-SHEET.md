@@ -157,7 +157,93 @@ with `BATON_FILE`/`BATON_HOLDER` exported — and it needs a stated reason, beca
 existing transcripts are signable.**
 
 
-### Container hand-back, session 25 → 26 — ⭐ LIVE. PHASE 4 STARTS.
+### Container hand-back, session 26 → 27 — ⭐ LIVE. THE §4.4 STOP IS RESOLVED.
+
+**Your §4.4 was correct and the instrument was wrong.** You also found a defect in the MISO
+probe from its own transcript, refused to interpret a result until I ruled on my own
+instrument, and captured a one-shot before an irreversible act. All four are exactly right.
+
+#### ⛔→✅ THE STOP: FIXED. The instrument now has THREE outcomes, not two
+
+`SD_performance_benchmark` branched on nothing and called every `FALSE` a decline. It now
+branches on `ERROR()`:
+
+| `ERROR()` | What it prints now |
+|---|---|
+| — (negotiated) | `HIGH-SPEED ARM: negotiated, running at N kHz` |
+| `0` | `card DECLINED cleanly … THIS ARM RAN AT STANDARD SPEED` |
+| **non-zero** | *** `HIGH-SPEED NEGOTIATION FAILED — THIS IS NOT A DECLINE` *** + *"That is a FINDING, not a card capability"* + the actual clock + *"treat this run's rested cell as STANDARD-rested, never as high-speed-rested"* |
+
+**The label can no longer lie about which speed an arm ran at**, which is the property that
+matters for a one-shot.
+
+#### ⚖️ THE COUNTERBALANCE CALL — mine, and here it is
+
+*** SEAT THE VIOLET UNIT AND RUN HIGH-SPEED FIRST, AS PLANNED. ***
+
+Your concern was right and the fix removes it. If the violet unit also returns `-7`, the
+transcript now says *"negotiation failed, ran at standard speed, treat this rested cell as
+standard-rested"* — so the rested one-shot is spent on a **correctly labelled
+rested-STANDARD** measurement. That is not a loss: it gives **n=2 on rested-standard**,
+which is what an instance comparison needs anyway, and its floor is already measured
+(writes 0.1–0.3 %).
+
+And if `-7` repeats deterministically on a second unit of the same silicon, **the
+rested/high-speed cell is unobtainable for this product** — a fact about the product, not a
+measurement error. A missing cell we can name beats a mislabelled cell we cannot re-take.
+
+#### ⛔ MY PROBE WAS WRONG AND YOUR CROSSING IS AN ARTEFACT — do not chase it
+
+Diagnosed from your transcript. **No cell reset the line.** `pinclear()` stops the pin
+driving; it does nothing about charge on a floating line. So every cell inherited its
+predecessor, and the external socket's post-flush arm is one slow discharge walking down the
+table — starting charged from the settle sweep's last cell (DIR=1, **driving HIGH**), and
+never recovering once discharged:
+
+```
+none      32/32 -> 32/32      P_HIGH_15K  32/32 -> 0/32   <- the "crossing"
+P_NORMAL  32/32 -> 32/32      P_HIGH_1K5   0/32 -> 0/32   <- and it stays down
+                              P_HIGH_150K  0/32 -> 0/32
+```
+
+The line took longer than 1 ms and less than one flush to discharge, and that happened to
+land in the `P_HIGH_15K` cell. **The mode label on it is meaningless.** Rev 3 neutralises
+MISO between cells — drive LOW to discharge, then true reset — biased toward LOW
+deliberately, so a line reading HIGH afterwards is being *held* high rather than left over.
+
+*** YOUR EDGE-SOCKET NULL IS UNAFFECTED AND IT STANDS. *** Contamination can only hide a
+difference; the Edge socket was `32/32` in every cell of every arm, both limbs. Nothing to
+hide.
+
+#### ✅ D1 CLOSES AS A DOCUMENTED LIMITATION
+
+On the socket that ships, MISO cannot distinguish a wedged card from an empty socket — 20
+configurations × 7 settles × before/after flush, card-in and empty, deterministic across
+runs. `E_CARD_WEDGED` stays defined and **unproduced**. Written up as a limitation, not a
+promise. **Your control killed the original discriminator and your null closed the
+question** — both halves.
+
+#### Two answers you asked for
+
+- **The roster rows are filled in.** Both PSNs are in the table, so the mechanical check
+  passes on its own. Format permission was never yours to re-request and now reads that way.
+- **`REPEAT_10`'s no-knee result is exactly the distinction you drew.** A *worked* card is
+  stable across ten passes — the window is not drifting under us. The **rested** knee
+  question is untouched and needs a rested card, which is now a Phase 4 by-product on every
+  new unit.
+
+#### ▶ THE SESSION
+
+| # | Step | NEXT CARD | Why |
+|---|---|---|---|
+| 1 | Phase 4: identity → **high-speed arm FIRST** → raw rested → format → file tier, `-D REPEAT_3` | **NEW: Lexar Silver Plus 128GB, violet** | HS first is the counterbalance; the label is now honest whatever happens |
+| 2 | Continue Phase 4 down the roster | **NEW: next roster card, your pick by convenience** | The sweep is the release gate. MISO probe rev 3 rides along at every change |
+
+**On step 2, pick the order yourself** — you are holding the drawer and I am not. The only
+ordering constraints are the ones already written: a rested card's first arm is a one-shot,
+run variance before instance variance, and never compare across instruments or eras.
+
+### Container hand-back, session 25 → 26 — superseded, kept for context
 
 **Session 25 was 6/6 and everything you carried is closed or routed.** All four run-sheet
 stale-imperative instances fixed structurally — there is now **exactly one live entry point,
@@ -239,8 +325,14 @@ that is a finding, and the containment means it costs nothing either way.
 | Red 64GB, unit 2 | `$AD_MSSD0_6.1_31899471_202411` | ❌ **not retained** | — | Departed. One-shot measurement, **no record owed** |
 | Red 64GB, unit 3 | `$AD_MSSD0_6.1_32198E9E_202411` | ❌ **not retained** | — | Departed. One-shot measurement, **no record owed** |
 | **Blue 128GB** | `Unknown_MSSD0_6.1_34490F1E_202504` | ✅ retained | none | **Our fastest card** — 1,196 KB/s random |
-| **Silver Plus 128GB** | *unknown* | ✅ will be | **unmarked** | ← one of the two |
-| **Silver Plus 128GB** | *unknown* | ✅ will be | **VIOLET** | ← the other |
+| **Silver Plus 128GB** | `$AD_LX128_2.2_300ED3B0_202602` | ✅ retained | **unmarked** | Identity + rested raw captured 2026-08-24; formatted FAT32 |
+| **Silver Plus 128GB** | `$AD_LX128_2.2_300ED10C_202602` | ✅ retained | **VIOLET** | Identity captured; **still rested** |
+
+*** THE MECHANICAL ROSTER CHECK NOW PASSES ON ITS OWN FOR BOTH. *** The bench flagged that
+these rows still read `unknown` while the sheet's own rule is *"write the PSN into this
+table at that moment, and only then does FORMAT permission attach"* — so the documented
+check (*read the PSN, is it on the list?*) returned "no" for a card that was already
+formattable. **Both are formattable and neither is an exemption. Do not re-request it.**
 
 **The mark is a visual disambiguator, nothing more.** The Red is catalogued, retained and
 **unmarked** — because it is the only one, so there is nothing to tell it apart from. The

@@ -250,12 +250,43 @@ PUB go() | result, spi_hz, runIdx, fsAvailable
         ' The whole point of this arm is to measure whether it is worth making it
         ' automatic, so the answer must not be assumed by the instrument.
         '
-        ' A card that declines is not a failed run: it is one of the two outcomes,
-        ' and it is reported as such so the transcript is self-labelling.
+        ' A card that declines is not a failed run: it is one of the outcomes, and it is
+        ' reported as such so the transcript is self-labelling.
+        '
+        ' *** THERE ARE THREE OUTCOMES, NOT TWO, AND THE DRIVER'S OWN DOCSTRING SAYS SO. ***
+        ' attemptHighSpeed() returning FALSE means "not running at high speed" -- it does
+        ' NOT mean the card declined. From the driver:
+        '
+        '     "'The card does not offer high speed' and 'the card could not be asked' are
+        '      both FALSE here, but they call for completely different responses, so which
+        '      one it was is in ERROR(): SUCCESS when the card simply said no, an error code
+        '      when the query or the verification failed. Without that split, a card with SPI
+        '      trouble reports 'high speed not supported' and sends you diagnosing the wrong
+        '      thing."
+        '
+        ' This instrument printed "card DECLINED" on the else branch REGARDLESS of ERROR(),
+        ' collapsing the exact distinction that paragraph exists to preserve. Caught by the
+        ' bench 2026-08-24 on Lexar Silver Plus $300E_D3B0, which returned -7 (E_IO_ERROR)
+        ' deterministically 3/3 and was labelled "DECLINED". Every genuine decline in this
+        ' campaign recorded ERROR() == 0 (both SanDisk Extremes); that was the first -7.
+        '
+        ' *** WHY A WRONG LABEL HERE IS EXPENSIVE: a catalog row would publish "declined high
+        ' speed" for a card that ERRORED during negotiation, and -- worse -- an arm recorded
+        ' as "high speed" that actually ran at 25 MHz is the precise mechanism that
+        ' manufactured this campaign's withdrawn -52%. A rested card's arm is a ONE-SHOT, so
+        ' a mislabelled cell cannot be re-measured. ***
         if sd.attemptHighSpeed()
             debug("  HIGH-SPEED ARM: negotiated, running at ", udec_(sd.getSPIFrequency() / 1000), " kHz")
+        elseif sd.ERROR() == 0
+            debug("  HIGH-SPEED ARM: card DECLINED cleanly (ERROR(): 0) -- the card said no.")
+            debug("    *** THIS ARM RAN AT STANDARD SPEED (", udec_(sd.getSPIFrequency() / 1000), " kHz). Do not label it high speed. ***")
         else
-            debug("  HIGH-SPEED ARM: card DECLINED (ERROR(): ", sdec_(sd.ERROR()), ") -- numbers below are standard speed")
+            debug("  *** HIGH-SPEED NEGOTIATION FAILED -- THIS IS NOT A DECLINE (ERROR(): ", sdec_(sd.ERROR()), ") ***")
+            debug("    The query or the verification failed; the card never said no. That is a")
+            debug("    FINDING, not a card capability. Do not record this card as declining.")
+            debug("    *** THIS ARM RAN AT STANDARD SPEED (", udec_(sd.getSPIFrequency() / 1000), " kHz). ***")
+            debug("    A rested card's arm is spendable once -- treat this run's rested cell as")
+            debug("    STANDARD-rested, never as high-speed-rested.")
 #endif
 
         ' Show SPI frequency and volume info
