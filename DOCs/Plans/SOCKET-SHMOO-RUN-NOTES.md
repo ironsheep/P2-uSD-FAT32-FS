@@ -8757,3 +8757,94 @@ which reading is right. It is the container's instrument.
 | `pnut-term-ts` v1.0.4 | 13 consecutive clean runs |
 | Bounce count | **1**, unchanged |
 
+
+---
+
+# BENCH SESSION 26d — 2026-08-24 — ⭐ THE RESTED ONE-SHOT IS CAPTURED. Lexar Silver Plus
+# UNMARKED `$300E_D3B0`, raw tier, standard arm, PRE-FORMAT.
+
+**Side: EXECUTING agent (Darwin).** **Committed BEFORE the format**, because the next act is
+irreversible and this measurement cannot be retaken on this unit — ever.
+
+## 1. Provenance
+
+Identity re-confirmed against the session-25c binding before anything ran: `SN:$300E_D3B0`,
+`$AD_LX128_2.2_300ED3B0_202602`, still `[exFAT]` — **nothing had touched the card.**
+MISO probe rode along first (read-only, 61 s, no card command, spends no rested state).
+
+**exFAT fallback behaved exactly as documented:** mount attempted and timed (244.5 ms), then
+`SKIPPED -- no FAT32 volume. This tier needs one; the raw tiers above do not.` **24
+CATALOG-ROWs produced, all raw, runs 1-3.** The 9 s runtime is the file tier being absent,
+not a short measurement.
+
+## 2. *** THE RESTED RAW ARM — standard speed, `-D REPEAT_3` ***
+
+| metric | run1 | run2 | run3 | spread | limiter |
+|---|---:|---:|---:|---:|---|
+| `raw_read_32768` | **2360** | 2358 | 2354 | **0.3 %** | **BUS-bound** |
+| `raw_read_16384` | 2308 | 2254 | 2295 | 2.4 % | **BUS-bound** |
+| `raw_read_4096` | 2029 | 2006 | 1989 | 2.0 % | mixed |
+| `raw_read_512` | 960 | 924 | 895 | 7.3 % | CARD-bound |
+| `raw_write_32768` | **2214** | 2208 | 2215 | **0.3 %** | **BUS-bound** |
+| `raw_write_16384` | 2205 | 2205 | 2207 | **0.1 %** | **BUS-bound** |
+| `raw_write_4096` | 1923 | 1923 | 1924 | **0.1 %** | mixed |
+| `raw_write_512` | **781** | 780 | 780 | **0.1 %** | CARD-bound |
+
+### ⭐ THIS UNIT'S OWN MEASURED FLOOR — the number rule 5a needs, and it is TINY
+
+**Writes: 0.1-0.3 %. Large reads: 0.3-2.4 %. Small reads: 7.3 %.**
+
+*** So any inter-unit write delta above ~1 % against the violet twin is REAL, not run
+noise. *** That is the entire point of running `REPEAT_3` before comparing instances, and it
+is now a measured number rather than a borrowed one. It also **cannot** be borrowed from the
+Red 64GB — different product, and the procedure forbids it — but it is *consistent* with the
+Lexar family pattern (Red: < 0.1 % across three units) and utterly unlike the Gigastone
+family's 17-34 %.
+
+### The card outruns the bus
+
+`limiter=BUS-bound` on every transfer ≥ 16 KB, at 70-75 % of theoretical bus. **At 25 MHz
+SPI this card is not the constraint — our bus is.** Its true ceiling is not visible at this
+clock, and the high-speed arm is where that gets tested.
+
+### Against the Gigastone measured in this same session, on this same instrument
+
+| metric | Lexar Silver Plus | Gigastone HE 8GB | ratio |
+|---|---:|---:|---:|
+| `raw_write_512` | **781** | 109 | **7.2×** |
+| `raw_read_512` | 960 | 600 | 1.6× |
+| `raw_read_32768` | 2360 | 2004 | 1.18× |
+| `raw_write_32768` | 2214 | 1922 | 1.15× |
+
+Same instrument, same session, same driver — so this comparison is legitimate under the
+same-instrument rule. **The small-block write gap is the striking one.**
+
+> ⛔ **NOT compared to the Blue 128GB's 1,196 KB/s random figure.** That is 2026-02-14,
+> pre-v1.6.0, on the other instrument. The sheet forbids it and I have not done it.
+
+## 3. ⚠ THE COUNTERBALANCE DECISION IS NOW LIVE AND EXPIRES WITH THE NEXT CARD
+
+**Rested-standard is spent on this unit.** Everything measured on it from here is a *worked*
+card. Only one arm per unit can ever be rested, so across this pair:
+
+| | rested | worked |
+|---|---|---|
+| **standard** | ✅ **unit 1 (unmarked), just captured** | available on both |
+| **high speed** | ⚠ **only obtainable from unit 2 (violet)** | available on both |
+
+*** If the violet unit is run standard-first, rested-high-speed is lost for this product
+permanently, and the 2×2 rule 5a was written for cannot be completed. *** I have not run it
+and will not decide it — **container's call, and it must be made before the violet unit is
+seated.**
+
+## 4. State
+
+| Item | State |
+|---|---|
+| Baton | `holder: bench` — held |
+| Tier 1 identity | ✅ `$300E_D3B0` confirmed |
+| **Tier 2 raw, RESTED, standard** | ✅ **CAPTURED — irreplaceable, committed** |
+| Tier 2 raw, high speed | ⏸ would now be *worked* on this unit |
+| Format → tier 3 | ▶ next |
+| `pnut-term-ts` v1.0.4 | 16 consecutive clean runs |
+
