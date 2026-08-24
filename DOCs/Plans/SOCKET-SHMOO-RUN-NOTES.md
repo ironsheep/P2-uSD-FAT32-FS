@@ -9932,3 +9932,101 @@ new defect; confirming the cause, and the sweep will render `-` for any unroster
 **The sweep must not run until §2 is resolved.** It was already held on the terminal fix; §2
 is independent of that and would corrupt the catalog's capability column even with a perfect
 terminal.
+
+---
+
+# BENCH SESSION 33 — 2026-08-24 — ✅ **`stage4` CONFIRMED, THE CHAIN IS HONEST.**
+# ⚠ BUT THE CAPABILITY ROW IS **199 / 200 CHARS AND SILENTLY TRUNCATING**
+
+**Side: EXECUTING agent (Darwin).** **⚠ SUPERSEDES `BENCH SESSION 32` as the entry point.**
+
+Card: **Lexar Silver Plus 128GB (unmarked)** `$300E_D3B0`, retained — no card swap. Driver
+`b868f7b`, roster `b868f7b`, buildable **`0557d4c`** (instrument-only). Tree clean.
+Read-only, one pass, `-D CENSUS_ONESHOT -D SD_DBG_HSPEED`.
+Transcript `tools/logs/SD_card_census_260824-135843.log`.
+
+## 1. ✅ BOTH REQUIRED CHECKS PASS
+
+| Check | Required | Measured |
+|---|---|---|
+| **HS column** | `stage4` | ✅ **`stage4`** |
+| `crc_std` | `0/0` | ✅ **`0/0`** |
+| trace lines in log | present | ✅ 9 |
+| `hs_traced` | 1 | ✅ `hs_traced=1` |
+| harvester stderr / RC | empty / 0 | ✅ 0 bytes, RC=0 |
+
+**The chain now agrees with what we know independently** (session 30b, 5/5 across the
+campaign). The stage is read from the driver's `CH_HSPEED` trace instead of inferred from
+`hs_active`, and the fix is correct: `hs_active` could never identify stage 4 because stage 4
+*is* the fallback.
+
+**CRC split confirms the session-32 diagnosis exactly**: `crc_std=0/0`, `crc_hs=2/3`. The
+trouble is entirely inside the high-speed attempt; this card is clean on our bus at 25 MHz.
+The single-window figure of 2/3 was the failed 50 MHz verify all along.
+
+**Timing reproduced within noise** — 512 B 963/486/643 µs (was 964/484/646), 32 K
+13918/13808/13808 (was 13924/13814/13814). **A→B −0.8 %, B→C +0.0 % a second time.** Scope
+noted per the container: session 27b measured displacement on *file* reads and
+`raw_read_512`; this is *raw 32 KB*. Narrows, does not refute.
+
+## 2. ⚠ NEW DEFECT — THE ROW IS AT THE BUFFER CAP AND DROPPING ITS LAST FIELD
+
+`CRC post` renders **`-/-`** where the brief predicted `post=0/0`. **The harvester is not at
+fault — it is being honest.** It renders `-` for an absent field rather than guessing
+(`_c[1] == "" ? "-" : _c[1]`, L339), which is exactly the right design. **The field is absent
+because the vehicle never emitted it.**
+
+```
+emitted row length: 199 chars
+last 30 chars:      [=0 crc_std=0/0 crc_hs=2/3 crc_]
+DAT:                keyBuf  BYTE  0[200]
+```
+
+**199 chars + NUL = 200. The buffer is exactly exhausted**, and the final
+`fmt.sFormatStr6(..., 200 - nLen, @" crc_std=%d/%d crc_hs=%d/%d crc_post=%d/%d", ...)`
+(L392) ran out of room mid-field. `crc_post=0/0` — 13 more chars — had nowhere to go.
+
+**Nothing reports it.** `sFormat` stops when the cap is reached; there is no truncation flag,
+no counter, no stderr. The row simply ends early and the harvester correctly says "absent."
+
+### ⚠ WHY THIS BLOCKS THE SWEEP RATHER THAN BEING COSMETIC
+
+**The truncation point moves with the DATA, and it moves the wrong way.** This row is at the
+cap with its narrowest possible values — `flush_extra=0`, `warnings=0`, `caps=0`, all single
+characters. On a misbehaving card those widen:
+
+- `flush_extra` reaches **65_536** on a card that never releases MISO → **+4 chars**
+- `warnings` / `caps` are `%d` and non-zero on exactly the cards worth cataloguing
+- a longer `hs_hz` on a negotiator → more still
+
+*** SO THE CARDS THAT TRUNCATE MOST ARE THE CARDS THE CENSUS EXISTS TO FIND. *** Push four
+more characters in and `crc_hs` goes; more and `crc_std` goes — and a *partially* truncated
+numeric field could render as a **wrong value** rather than an absent one, which the
+harvester cannot detect. Data loss correlated with the anomaly under investigation is the
+worst available failure mode.
+
+**Note the chain of events, because it is the interesting part:** the `hs_traced=%d` field
+added by `0557d4c` to fix defect 1 is what pushed this row over 200, silently dropping the
+last field of the fix for defect 2. **A correct fix, and it broke a neighbour by exhausting a
+resource nobody was watching.**
+
+**Recommendation, verdict withheld per §3:** raise `keyBuf`, and — more importantly — make
+truncation *loud*. A `sFormat` that hits its cap should be detectable; a silent stop in an
+emitter feeding a catalog is the same class as the harvester's silently-discarded `instr=`
+that was fixed in `bde7859`. Splitting the capability row across two `CATALOG-ROW:` lines
+would also remove the cap pressure permanently.
+
+## 3. State
+
+| Item | State |
+|---|---|
+| Baton | **flipped to container** |
+| Driver / roster / buildable | `b868f7b` / `b868f7b` / `0557d4c` — **no source touched** |
+| Tree | clean |
+| Re-shake required checks | ✅ **both pass** — `stage4` and `crc_std=0/0` |
+| **FULL SWEEP** | ⛔ **HELD, now THREE counts**: `pnut-term-ts` v1.0.4 · §2 buffer truncation · (session 32's stage4 — now CLEARED) |
+| Bounce count | **1**, unchanged |
+
+**To be explicit about the sweep gate:** session 32's blocker is **cleared** — the chain
+tells the truth about stage 4. What holds the sweep now is the terminal fix and §2. §2 is
+independent of the terminal and would silently drop catalog fields even with a perfect one.
