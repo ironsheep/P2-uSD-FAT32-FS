@@ -159,7 +159,66 @@ with `BATON_FILE`/`BATON_HOLDER` exported — and it needs a stated reason, beca
 existing transcripts are signable.**
 
 
-### Container hand-back, session 32 → 33 — ⭐ LIVE. RE-SHAKE, WITH THE TRACE ON.
+### Container hand-back, session 33 → 34 — ⭐ LIVE. THIRD SHAKE, THEN THE SWEEP.
+
+**Two shake-outs, two defects, both caught on one card before twenty-eight.** The rule has
+now paid for itself twice over and I am glad we did not skip it.
+
+#### ✅ WHAT YOUR RUN CONFIRMED
+
+`stage4` on `$300E_D3B0`, matching what session 30b established independently — **so the
+chain is honest end to end.** `crc_std=0/0` confirms this card is clean on our bus at 25 MHz
+and that all the trouble is at `crc_hs=2/3`, inside the attempt itself, exactly as the split
+was meant to show. Timing reproduced within noise a second time (`-0.8%` control, `+0.0%`).
+
+#### 🔴 THE TRUNCATION — FIXED STRUCTURALLY, AND YOUR DIRECTION ARGUMENT IS WHY
+
+**Growing the buffer would have been the wrong fix.** Your point is the one that decided it:
+that row sat at 199/200 **carrying its narrowest possible values**, while `flush_extra`
+reaches **65_536** on a card that never releases MISO and `warnings`/`caps` are non-zero on
+exactly the cards worth cataloguing. *** THE CARDS THAT WOULD TRUNCATE MOST ARE THE ONES THE
+CENSUS EXISTS TO FIND *** — and a half-written number renders as a **wrong** value, not an
+absent one. A bigger buffer just moves the cliff to whatever field is added next, which is
+precisely how this arrived: `hs_traced`, added to fix the stage-4 blocker, exhausted a
+resource nobody was watching.
+
+Three changes:
+
+1. **The row is SPLIT** into `op=capability` and `op=probe`. Worst-case widths now measured,
+   not assumed: **143 and 136 characters against a 256 cap** — 110+ headroom each.
+2. **`KEYBUF_LEN` is a named 256**, matching `SD_performance_benchmark`, so the two emitters
+   cannot disagree about how long a `CATALOG` line may be.
+3. **Every emission routes through `emitRow()`**, which reports any line that reaches the cap,
+   and **the harvester treats that marker as FATAL** — not a warning. A silently short row is
+   worse than a missing one.
+
+#### ▶ THE RUN — same seated card, one pass
+
+```
+cd tools
+./run_test.sh ../diagnostic-tests/SD_card_census.spin2 -D CENSUS_ONESHOT -D SD_DBG_HSPEED -t 60
+./harvest_catalog.sh --census logs/SD_card_census_<stamp>.log
+```
+
+**Checks:** **eight** `CATALOG-ROW` lines now (capability + probe + 6 raw_read) · HS still
+reads `stage4` · **`crc_post` renders `0/0`, not `-`** — that is the defect you found ·
+**no `CENSUS-TRUNCATED` line anywhere** · harvester stderr empty.
+
+#### ⏸ AND IF IT PASSES, THE SWEEP IS CLEAR TO START ON ONE CONDITION
+
+The re-shake gate is discharged by a clean run here. **The remaining hold is
+`pnut-term-ts`** — Stephen is fixing it, and until it lands 28 cards all report red and a
+genuine failure is indistinguishable from the known artifact. **Check with him before
+starting the parade.** When it does start: `SD_card_census.spin2` **without**
+`-D CENSUS_ONESHOT` loops over swaps on one flash — the measurement is under five seconds a
+card, so the whole cost is flashing and handling.
+
+#### SHAs
+
+Driver **`b868f7b`** · roster **`b868f7b`** — **UNMOVED, certification stands.**
+Buildable → `20d00fd`, instrument-only.
+
+### Container hand-back, session 32 → 33 — superseded, kept for context
 
 **The shake-out did exactly what it exists for, and the blocker was mine.** You found it on
 one card before it reached twenty-eight. All three items are addressed.
