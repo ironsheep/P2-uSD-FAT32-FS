@@ -193,6 +193,8 @@ CON
     SCK_EDGE_SKIP = 200
 #endif
 
+    CS_PROFILE_MAX = 8
+
     CAND_COUNT = 6
     GUARD_SIZE = 64                             ' $CC sentinels after the DMA target
 
@@ -227,6 +229,10 @@ DAT
     capStage    LONG    0
     capMode     LONG    0
     capEdges    LONG    0
+    ' CS-cycle profile: SCK rising edges counted inside each CS-low period, published
+    ' incrementally per the session-59 rule so a partial profile is still a measurement.
+    capCsCount  LONG    0
+    capCsProf   LONG    0[CS_PROFILE_MAX]
     capCog      LONG    0
     secBuf      BYTE    0[512]
 
@@ -524,7 +530,9 @@ PRI armCapture(pBuf, nSamples) | ignored
     capTrigger := 0
     capDone    := 0
     capStage   := 0
-    capEdges   := -1                             '  -1 = NOT WRITTEN, distinct from 0 edges
+    capEdges   := -1
+    capCsCount := 0
+    longfill(@capCsProf, -1, CS_PROFILE_MAX)                             '  -1 = NOT WRITTEN, distinct from 0 edges
     if capMode == 0
         capMode := modeFor(CAP_BASE, nSamples)
     capCog     := COGSPIN(NEWCOG, captureCog(pBuf, nSamples), @capStack) + 1
@@ -540,7 +548,7 @@ PRI triggerCapture()
     capTrigger := 1
 
 
-PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, stageAddr, edgeAddr, tmp, csPin, csWait, sckPin, edgeSkip, prevSck
+PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, stageAddr, edgeAddr, profAddr, csCntAddr, csIdx, tmp, csWait, edgeSkip, prevSck
 ' Runs in its own cog. Everything after the ORG is cogexec, so the FIFO is ours.
 
     mode := capMode
@@ -549,8 +557,8 @@ PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, stageAddr, edgeAd
     doneAddr  := @capDone
     stageAddr := @capStage
     edgeAddr  := @capEdges
-    csPin     := SD_CS
-    sckPin    := SD_SCK
+    profAddr  := @capCsProf
+    csCntAddr := @capCsCount
     csWait    := 200_000_000                    '  bounded spin, ~0.6 s at 350 MHz
     edgeSkip  := SCK_EDGE_SKIP
 
@@ -582,7 +590,7 @@ PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, stageAddr, edgeAd
               MOV       tmp, #1                 '  1 = software trigger seen
               WRLONG    tmp, stageAddr
 
-.cswait       TESTP     csPin                   wc  '  C = pin state; CS is active LOW
+.cswait       TESTP     #SD_CS                   wc  '  C = pin state; CS is active LOW
       if_nc   JMP       #.gotcs
               DJNZ      csWait, #.cswait
               MOV       tmp, #2                 '  2 = CS NEVER FELL -- bus was never selected
@@ -608,6 +616,53 @@ PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, stageAddr, edgeAd
               '  Session 53 proved this block was ABSENT: three skip values gave byte-for-byte
               '  identical captures and no run ever reported stage 5. A silent no-op patch put
               '  it there. Stage 6 now marks entry so its presence is measured, not assumed.
+#ifdef CS_CENSUS
+              '  *** PROFILE THE CS CYCLES: WHICH ONE CARRIES THE BURST? ***
+              '
+              '  Session 60 established where the burst is NOT. The census counted 89 SCK
+              '  rising edges across an ENTIRE transaction where a 512-byte read is >=4_096 on
+              '  its data phase alone -- and the streamer capture, which samples 1 per sysclk
+              '  against a 14-sysclk SCK period and therefore CANNOT alias, independently
+              '  agreed at tens. Two instruments of different construction, one aliasing-immune,
+              '  both reporting tens. So the data burst does not occur on the CS cycle the
+              '  trigger fires on, and the anchor must MOVE rather than widen.
+              '
+              '  Where it must move to is the open question, and guessing has been expensive on
+              '  this instrument. So measure it: count SCK rising edges inside EACH CS-low
+              '  period and report the profile. A cycle carrying ~48 is a command frame; one
+              '  carrying thousands is the burst, and its index is the anchor.
+              MOV       csIdx, #0
+              MOV       edgeSkip, #0
+              MOV       prevSck, #0
+.csc_lo       TESTP     #SD_SCK                  wc      '  --- inside a CS-low period ---
+      if_nc   JMP       #.csc_slow
+              TJNZ      prevSck, #.csc_chk
+              MOV       prevSck, #1
+              ADD       edgeSkip, #1
+              WRLONG    edgeSkip, edgeAddr              '  publish running total every edge
+              JMP       #.csc_chk
+.csc_slow     MOV       prevSck, #0
+.csc_chk      TESTP     #SD_CS                   wc      '  has CS risen?
+      if_nc   JMP       #.csc_next
+              '  CS went high: close this cycle out
+              ALTS      csIdx, profAddr
+              MOV       0-0, edgeSkip
+              ADD       csIdx, #1
+              WRLONG    csIdx, csCntAddr
+              MOV       edgeSkip, #0
+              CMP       csIdx, #CS_PROFILE_MAX  wc
+      if_nc   JMP       #.csc_done
+.csc_hi       TESTP     #SD_CS                   wc      '  --- wait for the next CS fall ---
+      if_nc   JMP       #.csc_reset
+              DJNZ      csWait, #.csc_hi
+              JMP       #.csc_done
+.csc_reset    MOV       prevSck, #0
+.csc_next     DJNZ      csWait, #.csc_lo
+.csc_done     MOV       tmp, #9                 '  9 = CS profile complete or spin expired
+              WRLONG    tmp, stageAddr
+              JMP       #.finish
+#endif
+
 #ifdef EDGE_CENSUS
               '  *** COUNT EVERY SCK RISING EDGE AFTER CS-FALL, AND CAPTURE NOTHING. ***
               '
@@ -637,7 +692,7 @@ PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, stageAddr, edgeAd
               '  waiter gives up -- and a partial count is a measurement where an unwritten one
               '  is not. Edges are rare relative to loop iterations, so the hub write costs
               '  nothing that matters.
-.censloop     TESTP     sckPin                  wc
+.censloop     TESTP     #SD_SCK                  wc
       if_nc   JMP       #.censlow
               TJNZ      prevSck, #.censnext
               MOV       prevSck, #1
@@ -656,7 +711,7 @@ PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, stageAddr, edgeAd
               WRLONG    tmp, stageAddr
               TJZ       edgeSkip, #.armnow
               MOV       prevSck, #0
-.edgeloop     TESTP     sckPin                  wc
+.edgeloop     TESTP     #SD_SCK                  wc
       if_nc   JMP       #.edgelow
               TJNZ      prevSck, #.edgenext     '  already high: not a new rising edge
               MOV       prevSck, #1
@@ -787,7 +842,9 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, nWritten, nExpe
         armCapture(@capBuf, CAP_SAMPLES)
         triggerCapture()
         sec := sd.readSectorRaw(PROBE_SECTOR, @secBuf)
-#ifdef EDGE_CENSUS
+#ifdef CS_CENSUS
+        waitCapture(6000)
+#elseifdef EDGE_CENSUS
         waitCapture(6000)                       '  the census spin outlives a 500 ms wait
 #else
         waitCapture(500)
@@ -878,6 +935,17 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, nWritten, nExpe
         '     ~64      exactly one FIFO block landed -- a FIFO/blocking problem, not a base
         '     32768    it ran to completion and the base is the only open question
 
+#ifdef CS_CENSUS
+        debug("  cand ", udec_(idx), "  ", zstr_(candName[idx]))
+        debug("    CS CYCLES SEEN: ", udec_(capCsCount), "   (stage=", udec_(capStage), ")")
+        repeat n from 0 to CS_PROFILE_MAX - 1
+            if n < capCsCount
+                debug("      CS cycle ", udec_(n), ": ", udec_(capCsProf[n]), " SCK rising edges", ...
+                      zstr_(capCsProf[n] > 1000 ? @isBurst : @isFrame))
+        debug("      (in progress: ", udec_(capEdges), " edges in the current cycle)")
+        debug("    A cycle with thousands is the BURST and its index is the anchor.")
+        next
+#endif
 #ifdef EDGE_CENSUS
         debug("  cand ", udec_(idx), "  ", zstr_(candName[idx]))
         if capEdges < 0
@@ -1430,6 +1498,8 @@ DAT
     cn5         BYTE    "16P WFWORD base 48  (no overlap)", 0
     sawBus      BYTE    "   <<< SAW THE BUS", 0
     sawNothing  BYTE    "   (nothing)", 0
+    isBurst     BYTE    "   <<< THE BURST -- ANCHOR HERE", 0
+    isFrame     BYTE    "   (command frame)", 0
     censFull    BYTE    "  (COMPLETE)", 0
     censPart    BYTE    "  (PARTIAL -- waiter gave up first, but this IS a measurement)", 0
     stPass      BYTE    "   PASS", 0

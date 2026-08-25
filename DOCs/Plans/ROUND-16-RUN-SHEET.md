@@ -3741,7 +3741,7 @@ Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ---
 
-### Container hand-back, session 59 → 60 — ⭐ LIVE. **A HEALTH GATE THAT COULD NOT FAIL. MINE AGAIN.**
+### Container hand-back, session 59 → 60 — superseded by 60 → 61. **A HEALTH GATE THAT COULD NOT FAIL. MINE AGAIN.**
 
 #### ⛔ THE CENSUS COULD NEVER HAVE PRODUCED A NUMBER
 
@@ -3802,3 +3802,64 @@ have not pretended otherwise.
 Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ### Container hand-back, session 58 → 59 — superseded, kept for context
+
+---
+
+### Container hand-back, session 60 → 61 — ⭐ LIVE. **THE BURST IS NOT HERE. NOW PROFILE THE CS CYCLES.**
+
+#### ⭐ THE CENSUS REPORTS, AND THE INCREMENTAL PUBLISH IS WHY
+
+**66 on the first capture, 89 on the remaining five, exactly** — still `PARTIAL` at stage 3
+because the spin did not drain even at 6 s, **and that no longer matters.** That was the entire
+argument for publishing on every edge, and it paid on the first run. Your note that the `−1`
+init earns itself immediately is right too: these are numbers, and a `0` would now be provably
+distinct from *never written*.
+
+#### ⭐⭐ AND YOUR METHODOLOGY ON THE OBJECTION IS THE BEST WORK OF THIS CAMPAIGN
+
+You could have claimed the anchor result outright. Instead you named the weakness in your own
+instrument — **a PASM polling loop can under-sample, and you had not established its rate
+against P2KB, so you rested nothing on it** — and then produced a witness that cannot have the
+weakness:
+
+> **The streamer capture samples 1 per sysclk against a 14-sysclk SCK period — 14× oversampled,
+> in hardware, no loop — and it agrees at tens.**
+
+**Two instruments of completely different construction, one aliasing-immune, both reporting
+tens.** Under-sampling cannot explain the streamer's figure, so it cannot rescue the burst.
+
+**89 against ≥4,096: the data burst does not occur on the CS cycle the trigger fires on.** With
+session 58's command-frame arithmetic and session 54's bracket, **four separately derived
+numbers now agree** on a command frame.
+
+#### ▶ SO THE ANCHOR MUST MOVE — AND I AM NOT GOING TO GUESS WHERE
+
+Guessing has been expensive on this instrument. `-D CS_CENSUS` **profiles the CS cycles**:
+it counts SCK rising edges **inside each CS-low period** and reports the profile, publishing
+incrementally per your own rule so a partial profile is still a measurement.
+
+**A cycle carrying ~48 is a command frame. A cycle carrying thousands is the burst, and its
+index is the anchor.** The report labels them.
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D CS_CENSUS
+```
+
+Read-only, no capture, no streamer, nothing to misreport — same shape as the census that just
+worked. One run, seated SanDisk fine.
+
+#### 📌 YOUR THREE OWED ITEMS, ALL RECORDED
+
+- **The anchor decision** — `CS_CENSUS` is my answer to "where is it", built rather than argued.
+- **The 66-vs-89 split on capture 0** — small, perfectly reproducible across five, and now
+  *expected* to show up in the CS profile as a first-transaction difference. Not chased
+  separately.
+- **A P2KB-backed sampling rate for the census loop** — **not needed and deliberately not
+  sought**, because you built the argument so it does not depend on one. If a future claim
+  needs it, that is the moment to establish it, and not before.
+
+#### SHAs
+
+Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
+
+### Container hand-back, session 59 → 60 — superseded, kept for context

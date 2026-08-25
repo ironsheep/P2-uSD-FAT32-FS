@@ -43,3 +43,18 @@ short-lived reader, **publish incrementally** so a partial result is still a mea
 
 **A partial count is a measurement. An unwritten one is not.** That distinction is the fix for
 both bugs, and it is why the census now writes on every edge rather than once at the end.
+
+---
+
+## Spin2 gotchas this instrument has paid for
+
+| symptom | cause |
+|---|---|
+| `Expected a unique parameter name` | `pA`/`pB` — **`PA` and `PB` are cog registers** and Spin2 identifiers are case-insensitive |
+| `Expected a unique result name` | result names `dly` and `ns10` rejected; rename to something clearly local |
+| `Local variable must be LONG and within first 16 longs` | **inline PASM reaches only the first 16 longs** of a method's params+locals. Pin numbers that are `CON` should be `TESTP #PIN`, not locals |
+| silently identical binaries across `-D` arms | arms that change only **constants** produce identical size — **declare the constant in the banner** or a failed flag is invisible |
+| `#error` does not fail the build | guards must **execute**, not compile-check |
+
+None of these name their cause in the error text. Each cost at least one edit-compile cycle,
+and the 16-long ceiling was reached by adding diagnostic locals to an already-large PASM block.
