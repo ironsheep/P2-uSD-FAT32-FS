@@ -2,7 +2,7 @@
 ''
 ''   File....... SD_tx_phase_shmoo.spin2
 ''   Purpose.... Step 3 of the layout-sensitivity bench verification
-''               (DOCs/Analysis/LAYOUT-SENSITIVITY-ROOTCAUSE-ANALYSIS.md §6.3):
+''               (DOCs/Analysis/LAYOUT-SENSITIVITY-ROOTCAUSE-ANALYSIS.md section 6.3):
 ''               walk debugSetTxAlignDelay() over one full SPI bit period and map the
 ''               write-path passing window. At each pad value: write pattern A
 ''               (sequential) and pattern B (AA/55) to the sanctioned scratch sectors,
@@ -60,7 +60,7 @@ CON
     ' Pad sweep: extended to two full bit periods. The pad->phase map is a sawtooth
     ' with period hp (SCK starts on base-period boundaries; streamer start moves
     ' continuously), so only hp distinct phases exist; the extended range tests the
-    ' model's prediction that failures recur at pad ≡ 1 (mod 7): 8, 15, 22, 29.
+    ' model's prediction that failures recur at pad == 1 (mod 7): 8, 15, 22, 29.
     PAD_MIN  = 2
     PAD_MAX  = 30
 
@@ -84,8 +84,9 @@ VAR
     BYTE    cidPnm[8]                           ' NUL-terminated PNM -- see buildCidStrings
     LONG    verdictA[PAD_MAX + 1]
     LONG    verdictB[PAD_MAX + 1]
+    LONG    failPad[PAD_MAX + 2]
 
-PUB go() | result, pad, bandLo, bandHi, inBand, center, prodPad
+PUB go() | result, pad, bandLo, bandHi, inBand, center, prodPad, nFail, period, isTooth, idx
 
     debug(" ")
     debug("============================================================")
@@ -198,9 +199,24 @@ PUB go() | result, pad, bandLo, bandHi, inBand, center, prodPad
     '       -> ordering is not it; something else sets the band and the model is still open.
     '   Band moves but still does not recur
     '       -> ordering contributes but is not the whole story.
+    ' *** ORDER B IS REFUTED (session 44). RETAINED ONLY TO REPRODUCE THE REFUTATION. ***
+    ' It produced NO correct write at any pad at either rung -- strictly worse than shipped,
+    ' and both arms raised the NO PASSING BAND hard stop.
+    '
+    ' WHY, and it is not bad luck. p2kbPasm2StreamerSmartpinControl scopes the pattern this
+    ' arm copied: the WYPIN -> WAITX -> XINIT alignment pad is documented for "when the
+    ' streamer SAMPLES AN INPUT PIN" -- authority GOLDEN, production flash loader. Our READ
+    ' path is input and is correct there. OUTPUT is the opposite requirement: the data must
+    ' already be on MOSI when the clock edge arrives. Order B starts the clock first and only
+    ' begins driving data tx_pad sysclks later, so the card samples garbage on the leading
+    ' bits at EVERY pad.
+    '
+    ' The diagnosis behind this arm still stands -- its pad-4 predictions were 3 for 3 under
+    ' shipped order. The REMEDY was wrong on direction.
     sd.debugSetTxWypinEarly(true)
-    debug("  *** ORDER B: WYPIN EARLY (read-path order). Shipped order is A. ***")
-    debug("  *** If the sawtooth returns here, the instruction order is the mechanism. ***")
+    debug("  *** ORDER B -- REFUTED in session 44, expect NO PASSING BAND. ***")
+    debug("  *** The input-side alignment pattern does not transfer to output: data must ***")
+    debug("  *** be on MOSI before the clock edge. Retained to reproduce the refutation. ***")
 #else
     debug("  order A: shipped (WAITX pad between DIR-rise and WYPIN)")
 #endif
@@ -211,6 +227,61 @@ PUB go() | result, pad, bandLo, bandHi, inBand, center, prodPad
         verdictA[pad] := onePoint(SECTOR_A, 0)
         verdictB[pad] := onePoint(SECTOR_B, 1)
         debug("* pad=", udec_(pad), ": A=", zstr_(verdictName(verdictA[pad])), "  B=", zstr_(verdictName(verdictB[pad])))
+
+    ' ==================================================================================
+    ' TOOTH DETECTION FIRST -- because the band finder answers the WRONG QUESTION here.
+    '
+    ' Session 44 found this: at hp=5 the tool printed "PASSING BAND 5..8 centre 6", but the
+    ' passing set was EVERY pad except residue 4 mod 5. So 5..8 was the largest GAP BETWEEN
+    ' TEETH and its "centre" was a gap midpoint -- while the actual result, a textbook
+    ' sawtooth with SHIFTED-LATE at pads 4, 9, 14, 19, 24, 29, six recurrences and no
+    ' exceptions, appeared only in the per-pad lines. Brief section 6 asked for recurrence to
+    ' be CONFIRMED, and the summary line hid the very thing it asked for.
+    '
+    ' The band finder assumes one contiguous passing region with failures outside it. The
+    ' sawtooth is the opposite shape: MOST pads pass and a few recur as teeth. Both shapes
+    ' are real -- hp=5 is periodic, hp=4 gave one island in ~7 periods -- so the tool must
+    ' report whichever it actually sees rather than forcing one onto the other.
+    ' ==================================================================================
+    nFail := 0
+    repeat pad from PAD_MIN to PAD_MAX
+        if verdictA[pad] <> V_CORRECT or verdictB[pad] <> V_CORRECT
+            failPad[nFail] := pad
+            nFail++
+
+    debug(" ")
+    debug("* ---------------- SHAPE OF THE RESULT ----------------")
+    if nFail == 0
+        debug("* NO TOOTH EXPRESSED -- every pad passed. This card constrains nothing here.")
+    elseif nFail == 1
+        debug("* ONE failing pad (", udec_(failPad[0]), ") -- not enough to establish periodicity.")
+    else
+        ' A sawtooth of period p puts every failure at the same residue mod p. Take the
+        ' first gap as the candidate period and require EVERY failure to fit it.
+        period := failPad[1] - failPad[0]
+        isTooth := period > 0
+        if isTooth
+            repeat idx from 0 to nFail - 1
+                if ((failPad[idx] - failPad[0]) // period) <> 0
+                    isTooth := false
+
+        if isTooth
+            debug("* >>> PERIODIC TOOTH -- period ", udec_(period), ", residue ", ...
+                  udec_(failPad[0] // period), " mod ", udec_(period), ", ", ...
+                  udec_(nFail), " recurrences, NO EXCEPTIONS")
+            debug("*    failing pads: ", udec_(failPad[0]), " ", udec_(failPad[1]), " ", ...
+                  udec_(failPad[2]), " ...  (see per-pad lines for the full set)")
+            debug("*    hp=", udec_(sd.debugGetCurrentHp()), " -- period ", ...
+                  zstr_(period == sd.debugGetCurrentHp() ? @eqHp : @neHp))
+            debug("*    SAFE CENTRE = midway between consecutive teeth = pad ", ...
+                  udec_(failPad[0] + (period / 2)))
+            debug("*    production pad ", udec_(prodPad), " is ", ...
+                  zstr_((prodPad // period) == (failPad[0] // period) ? @onTooth : @offTooth))
+        else
+            debug("* NOT PERIODIC -- ", udec_(nFail), " failures that do not share a residue.")
+            debug("*    The sawtooth model does NOT describe this rung. Falling through to")
+            debug("*    the contiguous-band report, which is the only shape left to try.")
+    debug(" ")
 
     ' Find the contiguous passing band (both patterns CORRECT)
     bandLo := -1
@@ -377,3 +448,10 @@ PRI nsX10(nTicks) : nTenths
 ' ns = nTicks * 1e9 / CLKFREQ, so tenths = nTicks * 10_000 / (CLKFREQ / 1_000_000).
 
     nTenths := nTicks * 10_000 / (CLKFREQ / 1_000_000)
+
+
+DAT
+    eqHp        BYTE    "EQUALS hp -- classic sawtooth", 0
+    neHp        BYTE    "DOES NOT equal hp -- period is set by something else", 0
+    onTooth     BYTE    "ON A TOOTH -- production is on a losing phase", 0
+    offTooth    BYTE    "clear of the teeth", 0

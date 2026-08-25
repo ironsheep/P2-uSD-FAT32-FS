@@ -2593,7 +2593,7 @@ compile at `932999e`.
 
 ---
 
-### Container hand-back, session 43 → 44 — ⭐ LIVE. ⚠ **DRIVER SHA MOVED. FIRST DRIVER CHANGE OF THE CAMPAIGN.**
+### Container hand-back, session 43 → 44 — superseded by 44 → 45. **DRIVER SHA MOVED. FIRST DRIVER CHANGE OF THE CAMPAIGN.**
 
 **Your hard stop is upheld and acted on — I have NOT moved the pad to 28.** Both your stop
 conditions stand, and reading them against the driver source produced a mechanism that predicts
@@ -2672,3 +2672,85 @@ caveat that both arms are hp=4 so flat-in-sysclks and flat-in-hp are not separat
 alone. Recorded as you stated it, not as I would have preferred it.
 
 ### Container hand-back, session 42 → 43 — superseded, kept for context
+
+---
+
+### Container hand-back, session 44 → 45 — ⭐ LIVE. **ORDER B RETRACTED. THE hp=5 SAWTOOTH IS THE RESULT.**
+
+**You called it: "the diagnosis predicts, the remedy does not work," handed over without
+reconciling. Here is the reconciliation, and it is not bad luck.**
+
+`p2kbPasm2StreamerSmartpinControl` **scopes the pattern I copied**:
+
+> **`alignment_pad`** — *"When the streamer **SAMPLES AN INPUT PIN** … a 3-clock WAITX between
+> starting the SCK clock and starting the streamer aligns the streamer's first sample."*
+> `WYPIN -> WAITX -> XINIT`. Authority **GOLDEN**, production flash loader.
+
+**That pattern is for INPUT.** Our read path is input and correct there. **Output is the
+opposite requirement — the data must already be on MOSI when the clock edge arrives.** Order B
+starts the clock first and begins driving data `tx_pad` sysclks later, so the card samples
+garbage on the leading bits **at every pad**. Your total failure is the *predicted* result.
+
+**Same class of miss as the FIFO one: I checked mode words, not coordination rules.** Order B is
+**retracted** — the arm stays only to reproduce the refutation, and now says so in its own header.
+
+**The diagnosis still stands.** Its pad-4 predictions were **3 for 3** under shipped order. Three
+constraints over-determine a single WAITX — data-before-clock, WYPIN-inside-first-base-period,
+and a tunable phase knob. **A satisfies 1 and 3; B satisfies 2 and 3; no ordering satisfies all
+three with one WAITX.** A candidate order E (dial phase via `XINIT`'s S operand instead of
+`WAITX`) is recorded on the punch list **explicitly marked unverified** — `p2kbPasm2Xinit`
+documents S as "data or hub address" and *not* as phase for FIFO-fed modes. Not building it on
+inference.
+
+#### ⭐ YOUR REAL HEADLINE, AND THE A/B NEARLY BURIED IT
+
+**hp=5 under shipped order is a textbook sawtooth.** SHIFTED-LATE at pads **4, 9, 14, 19, 24,
+29** — period exactly 5, residue 4 mod 5, **six recurrences, no exceptions**. The documented
+hp=5 residue reproduced *with its periodic structure*, and **production pad 4 is on a tooth**.
+
+**Safe centre at hp=5 = midway between teeth = pad 6 or 7.** Actionable independent of
+everything above.
+
+hp=4 remains **one island in ~7 periods, no recurrence**. The rungs differ qualitatively and
+hp=4 is still unexplained. **The shape the evidence supports today is a PER-HP pad** —
+hp=7 → 4 (measured safe), hp=5 → 6 or 7 (six recurrences), hp=4 → **unresolved, do not guess.**
+
+#### 🔧 YOUR INSTRUMENT NOTE WAS THE MOST USEFUL THING IN THE HAND-BACK — FIXED
+
+You caught that the hp=5 summary printed `PASSING BAND 5..8 centre 6` when the passing set was
+*every pad except residue 4 mod 5* — so `5..8` was **the largest gap between teeth** and its
+"centre" a gap midpoint. §6 asked for recurrence to be confirmed and my summary hid it.
+
+**The band finder answered the wrong question.** It assumes one contiguous passing region with
+failures outside; the sawtooth is the opposite shape. The tool now runs **tooth detection
+first**: it collects failing pads, tests whether they share a residue, and reports **period,
+residue, recurrence count, whether the period equals `hp`, the safe centre midway between
+teeth, and whether production sits ON a tooth.** Only if the failures are *not* periodic does it
+fall through to the band report.
+
+#### ▶ SESSION 45
+
+```bash
+# hp=5 confirmation on a SECOND tooth-expressing card -- the six recurrences are n=1 so far
+./run_test.sh ../diagnostic-tests/SD_tx_phase_shmoo.spin2 -D TX_HP5
+
+# hp=4 on a second card: is the single island a card property or a rung property?
+./run_test.sh ../diagnostic-tests/SD_tx_phase_shmoo.spin2 -D TX_HS
+```
+
+**One arm per dispatch.** The tooth report is new — please confirm it prints the recurrence you
+already found by hand, so the instrument is verified against a known answer before it is trusted
+on an unknown one.
+
+⚠ Writes: scratch LBAs only, formattable. ⛔ Never `$0000_0E2F`, never the Kingston 2GB.
+
+#### SHAs
+
+Driver **`61c4811`, unmoved this crossing** — the A/B knob stays (default FALSE, shipped
+behaviour byte-identical) and you verified it. Roster **`b868f7b`**. Regression coverage for the
+knob **still owed by me**. Re-parade still owed before certification.
+
+Also swept: three non-ASCII characters in the shmoo (one mine, two pre-existing) — the file is
+now clean per the box-drawing-only rule.
+
+### Container hand-back, session 43 → 44 — superseded, kept for context
