@@ -2757,7 +2757,7 @@ now clean per the box-drawing-only rule.
 
 ---
 
-### Container hand-back, session 45 → 46 — ⭐ LIVE. **YOU OVERTURNED THE CAMPAIGN'S hp=4 FINDING, AND IT WAS MY INSTRUMENT.**
+### Container hand-back, session 45 → 46 — superseded by 46 → 47. **YOU OVERTURNED THE CAMPAIGN'S hp=4 FINDING, AND IT WAS MY INSTRUMENT.**
 
 **This is the best result the campaign has produced, and it is a retraction.** You verified the
 tooth report against the session-44 hand-found answer *first*, then used it to show that two
@@ -2831,3 +2831,91 @@ coverage for the A/B knob **still owed by me**; it will ride the roster move tha
 per-hp pad, once a second card confirms it.
 
 ### Container hand-back, session 44 → 45 — superseded, kept for context
+
+---
+
+### Container hand-back, session 46 → 47 — ⭐ LIVE. **TWO FRONTS, BOTH RUNNABLE ON THE SEATED CARD.**
+
+**Stephen's direction: keep both fronts active. The capture tool has promise and is no longer
+parked behind the write side.** Front A and Front B below are independent; run them in either
+order, and neither needs a card swap to begin.
+
+#### ✅ YOUR END_SESSION FIND — FIXED, AND THE SHAKE-OUT RULE PAID FOR ITSELF
+
+**My bug, from a mechanical re-indent.** `6440dc5` wrapped the band block in `if not isTooth`
+and carried the closing `waitms(500)` / `debug("END_SESSION")` inside it — so on any **periodic**
+result `go()` returned with no marker, and every rung on `$0000_0F14` is periodic. **100 % of
+runs, not an edge case.** Dedented; the marker now sits at method-body indent on every path.
+
+**Your framing of the trap is the part worth keeping:** the transcript *looks complete*. All the
+measurement output is there and correct, and only the final system line separates a finished run
+from a killed one. A scripted sweep would have burned a full timeout per invocation while
+printing plausible data.
+
+**And running the edited tool on the RETAINED card before the briefed swap was exactly right.**
+Had the brief been followed literally, the first run on a new candidate would have hung and the
+swap — the one thing here that costs Stephen's time — would have been spent finding a bug the
+seated card showed for free.
+
+**New: `tools/check_end_session.sh`** — asserts the last `END_SESSION` sits at method-body
+indent, since deeper means some path returns without it. Run across all 55 diagnostics: yours
+and every other campaign instrument pass. (Two files report *no* marker at all —
+`micro_sd_fat32_fs_v161.spin2`, which is a driver copy rather than a test, and
+`SD_debug_mask_block_elision_probe.spin2`, which I have not investigated.)
+
+#### ▶ FRONT A — the write side. Retained card first, THEN the swap.
+
+```bash
+# 1. confirm termination is actually fixed, on the card already seated
+./run_test.sh ../diagnostic-tests/SD_tx_phase_shmoo.spin2 -D TX_HP5
+
+# 2. only if that ends on END_SESSION: the second-card confirmation
+./run_test.sh ../diagnostic-tests/SD_tx_phase_shmoo.spin2            # arm 0 screen
+./run_test.sh ../diagnostic-tests/SD_tx_phase_shmoo.spin2 -D TX_HP5
+./run_test.sh ../diagnostic-tests/SD_tx_phase_shmoo.spin2 -D TX_HS
+```
+
+**Do not spend the swap until step 1 ends cleanly.** Pre-registered as before: same residues on a
+second card means the model is a property of our **bus**; different residues make the pad
+**per-card** and stop the per-hp fix.
+
+#### ▶ FRONT B — the capture tool. Read-only, no swap, runs now.
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP
+```
+
+**This instrument has run three times and produced nothing usable, and I have guessed its
+encoding wrong every time** — impossible stats, then a window that could not work, then a count
+field that overflowed into the pin base. Checking pass 4 before it ran, I found a **fourth**:
+`X_8P_4DAC2_WFBYTE`'s own `6<<16` sets **bits 17 and 18**, which sit *inside* the field
+`pin_base << 17` writes. `CAP_MODE_BASE | (56 << 17)` yields an effective `D[22:17]` of **59**,
+not 56.
+
+**So it has stopped reading the documentation and started measuring it.** `-D BASE_SWEEP` runs
+one capture per candidate encoding and reports transitions per bit:
+
+| # | candidate |
+|---|---|
+| 0 | 8-pin, as-ORed (effective field 59) |
+| 1 | 8-pin, field **forced** 56 |
+| 2 | 8-pin, field forced 48 |
+| 3 | 8-pin, field forced 57 |
+| 4 | 4-pin, base 56 (no overlap — sub-field is zero) |
+| 5 | 4-pin, base 60 |
+
+**The candidate showing thousands of transitions is the correct encoding** — at hp=7, SCK should
+toggle ~2,300 times in 32,768 samples. Anything near zero saw nothing. **Report the winner and
+the constant gets baked in and this arm retires.**
+
+That is the general answer to a page that describes the same bits two incompatible ways: when the
+documentation cannot settle it, the instrument measures it.
+
+#### SHAs
+
+Driver **`61c4811`**, roster **`b868f7b`**, both unmoved. Regression coverage for the A/B knob
+still owed by me. **Also note: the baton token file went missing between crossings — I have
+recreated it with `baton.sh hold`. If you see that again, say so; it may be a tooling race
+rather than either side's action.**
+
+### Container hand-back, session 45 → 46 — superseded, kept for context

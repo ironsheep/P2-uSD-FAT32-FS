@@ -174,6 +174,8 @@ CON
     CMD17_OPCODE  = $51                         ' $40 | 17
 
     ' Signature classification
+    CAND_COUNT = 6
+
     CH_UNKNOWN = 0
     CH_STATIC  = 1
     CH_SCK     = 2
@@ -191,6 +193,7 @@ DAT
     capTrigger  LONG    0
     capDone     LONG    0
     capStage    LONG    0
+    capMode     LONG    0
     capCog      LONG    0
     secBuf      BYTE    0[512]
 
@@ -258,6 +261,12 @@ PUB go() | status, hp, sckBit, csBit, mosiBit, misoBit, csIdx, period, nOk, nFai
     debug("    xfrq       = $", uhex_long_(capXfrq()), "   ($8000_0000 = 1 sample/sysclk)")
     debug("    buffer     = $", uhex_long_(@capBuf), "  (", udec_(CAP_SAMPLES), " bytes)")
     debug(" ")
+
+#ifdef BASE_SWEEP
+    encodingSweep()
+    finish()
+    return
+#endif
 
     armCapture(@capBuf, CAP_SAMPLES)            ' dedicated cog, parked on the trigger
     triggerCapture()                            ' open the window...
@@ -380,6 +389,22 @@ PRI finish()
 ' Capture
 ' -------------------------------------------------------------------------------------------
 
+PRI modeFor(pinBase, nSamples) : mode
+' Build a mode word with D[22:17] FORCED to pinBase rather than ORed into it.
+'
+' *** WHY FORCED, AND WHY THIS MATTERS. *** X_8P_4DAC2_WFBYTE is $E006_0000, and its own
+' 6<<16 sets BITS 17 AND 18 -- which sit inside the field p2kbArchPinSelection calls
+' "pin_base << 17". So the natural-looking CAP_MODE_BASE | (56 << 17) yields an effective
+' D[22:17] of 59, NOT 56. That is the same documentation ambiguity as P2KB Finding 1: the
+' page describes those bits twice, as a free 6-bit base and as a mode-width-constrained
+' sub-pin selector, and the two readings disagree.
+'
+' Masking the field clear before inserting the base is the ONE reading we can construct
+' unambiguously. Whether it is the CORRECT reading is what BASE_SWEEP measures.
+
+    mode := (CAP_MODE_BASE & !$007E_0000) | ((pinBase & $3F) << 17) | (nSamples & $FFFF)
+
+
 PRI capXfrq() : xf
 ' ONE definition of the NCO rate, used by both the banner and the capture cog, so what we
 ' print cannot drift from what we run.
@@ -420,6 +445,8 @@ PRI armCapture(pBuf, nSamples) | ignored
     capTrigger := 0
     capDone    := 0
     capStage   := 0
+    if capMode == 0
+        capMode := modeFor(CAP_BASE, nSamples)
     capCog     := COGSPIN(NEWCOG, captureCog(pBuf, nSamples), @capStack) + 1
     if capCog == 0
         debug("  *** FATAL: no free cog for the capture ***")
@@ -436,7 +463,7 @@ PRI triggerCapture()
 PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, stageAddr, tmp
 ' Runs in its own cog. Everything after the ORG is cogexec, so the FIFO is ours.
 
-    mode := CAP_MODE_BASE | (CAP_BASE << 17) | nSamples
+    mode := capMode
     xf   := capXfrq()
     trigAddr  := @capTrigger
     doneAddr  := @capDone
@@ -479,6 +506,56 @@ PRI waitCapture(msLimit) : ok | deadline
     if capCog > 0
         cogstop(capCog - 1)
         capCog := 0
+
+
+PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec
+' *** MEASURE THE ENCODING INSTEAD OF ASSERTING IT. ***
+'
+' Three passes of this instrument failed on mode-word encoding -- impossible stats, then a
+' window that could not work, then a count field that overflowed into the pin base -- and a
+' fourth was about to fail on the base field overlapping the mode nibble. P2KB describes
+' those bits two incompatible ways and cannot settle it, so we stop reading and start
+' measuring: run a capture per candidate encoding and let the hardware say which one sees
+' the bus.
+'
+' The winner is the candidate showing SCK-like transition counts on some bit. At hp=7 SCK
+' should toggle roughly 2_300 times in 32_768 samples; anything near zero saw nothing.
+
+    debug("  ================ ENCODING SWEEP ================")
+    debug("  Candidate mode words, one capture each. The hardware decides.")
+    debug(" ")
+
+    repeat idx from 0 to CAND_COUNT - 1
+        capMode := candMode[idx]
+        bytefill(@capBuf, CAP_SENTINEL, CAP_SAMPLES)
+        armCapture(@capBuf, CAP_SAMPLES)
+        triggerCapture()
+        sec := sd.readSectorRaw(PROBE_SECTOR, @secBuf)
+        waitCapture(500)
+
+        best  := -1
+        bestN := 0
+        repeat b from 0 to 7
+            n    := 0
+            prev := (capBuf[0] >> b) & 1
+            repeat i from 1 to CAP_SAMPLES - 1
+                cur := (capBuf[i] >> b) & 1
+                if cur <> prev
+                    n++
+                prev := cur
+            if n > bestN
+                bestN := n
+                best  := b
+
+        debug("  cand ", udec_(idx), "  ", zstr_(candName[idx]), "  mode=$", ...
+              uhex_long_(candMode[idx]), "  stage=", udec_(capStage), ...
+              "  busiest bit=", sdec_(best), "  transitions=", udec_(bestN), ...
+              zstr_(bestN > 100 ? @sawBus : @sawNothing))
+        capMode := 0
+
+    debug(" ")
+    debug("  >>> The candidate with thousands of transitions is the correct encoding.")
+    debug("  >>> Report it back; the constant gets baked in and this arm retires.")
 
 
 PRI captureLanded() : landed | i, n
@@ -768,6 +845,26 @@ PRI measureLaunchDelay(sckBit, misoBit, csIdx, hp) | i, prev, cur, edgeIdx, n, t
 
 
 DAT
+    ' Candidate encodings. Deliberately spans BOTH readings of the disputed bits, plus the
+    ' 4-pin mode whose sub-field is zero and therefore cannot overlap at all.
+    candMode    LONG    $E086_0000 | (56 << 17) | 32768          ' as-ORed  (effective field 59)
+                LONG    ($E086_0000 & !$007E_0000) | (56 << 17) | 32768   ' field FORCED 56
+                LONG    ($E086_0000 & !$007E_0000) | (48 << 17) | 32768   ' field FORCED 48
+                LONG    ($E086_0000 & !$007E_0000) | (57 << 17) | 32768   ' field FORCED 57
+                LONG    $E080_0000 | (56 << 17) | 32768          ' 4-pin mode, no overlap
+                LONG    $E080_0000 | (60 << 17) | 32768          ' 4-pin, the other half
+
+    candName    LONG    @cn0, @cn1, @cn2, @cn3, @cn4, @cn5
+
+    cn0         BYTE    "8P as-ORed  (field=59)", 0
+    cn1         BYTE    "8P forced   (field=56)", 0
+    cn2         BYTE    "8P forced   (field=48)", 0
+    cn3         BYTE    "8P forced   (field=57)", 0
+    cn4         BYTE    "4P base 56  (56..59)  ", 0
+    cn5         BYTE    "4P base 60  (60..63)  ", 0
+    sawBus      BYTE    "   <<< SAW THE BUS", 0
+    sawNothing  BYTE    "   (nothing)", 0
+
     nmStatic    BYTE    "static (undriven)", 0
     nmSck       BYTE    "SCK", 0
     nmCs        BYTE    "CS", 0
