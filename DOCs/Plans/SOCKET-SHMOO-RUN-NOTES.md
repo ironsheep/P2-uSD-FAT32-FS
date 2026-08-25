@@ -10868,3 +10868,104 @@ the container's evaluation as a replacement for the floor rule. It would keep th
 | Source scope / whole tree | **clean** |
 | Runs complete | **2 of 4** |
 | Bounce count | **1**, unchanged |
+
+---
+
+# BENCH SESSION 39 — RUNS 3 & 4 — **NO TOOTH ON THIS CARD AT EITHER RUNG.**
+# ⚠ AND THE INSTRUMENT SUGGESTS A DAT DEFAULT FROM A BAND IT NEVER BOUNDED
+
+**Side: EXECUTING agent (Darwin).** Both on the seated Lexar Red 64GB, identity live-read in
+each: `>>> SERIAL PSN=$3354_9024  PNM='MSSD0' <<<`. Writes confined to the sanctioned scratch
+LBAs — `SD_tx_phase_shmoo.spin2:37-38` defines `SECTOR_A = 100_000`, `SECTOR_B = 100_001`, and
+the only card calls are `writeSectorRaw`/`readSectorRaw` (L216, L221). **No format call in the
+instrument.** Verified before running, not after.
+
+## 1. The two arms ran at different rungs — checked, because identical output demanded it
+
+| Run | Flag | Arm line from the log | Transcript |
+|---|---|---|---|
+| 3 | `-D TX_HS` | `HS ARM: high speed ACTIVE at 43_750 kHz, **hp=4**` | `SD_tx_phase_shmoo_260825-112841.log` |
+| 4 | `-D TX_HP5` | `hp=5 ARM: requested 35_000 kHz, got 35_000 kHz, **hp=5**` | `SD_tx_phase_shmoo_260825-112929.log` |
+
+Two arms returning byte-identical bands is the shape of a flag that did not take, so I checked
+rather than assumed. They are genuinely different rungs, and the binaries differ (43_818 vs
+43_639 bytes). **Run 3 is the high-coverage measurement the brief wanted:** `applySPISpeed`
+floors hp at 4, so this one pad map covers 200/250/300/350 MHz sysclk alike.
+
+## 2. Result — both arms, all pads correct
+
+**`PASSING BAND: pad 2..30 (width 29 sysclks)` in both. 29 `CORRECT` lines, zero failures,
+zero mismatches, at hp=4 AND at hp=5.** Our shipped pad 4 is inside — trivially, since
+everything is.
+
+**This is a §5 outcome, not a fault.** `SPI-PHASE-MARGIN-API.md:262` already records that of
+three cards measured, *"the third expresses no tooth at all, consistent with the earlier
+finding that only some cards are sensitive to it."* The Lexar Red is one of the insensitive
+ones at both rungs.
+
+**What that costs us: this card cannot discriminate.** The brief's premise is that the hp=5
+pad is *measured losing at pad 4 on 3 of 5 cards, with whole-sector silent corruption*. This
+card is not one of the three, so runs 3-4 have produced **a valid data point that constrains
+nothing**. The coverage the brief asked for — *"then 2-3 more that negotiate, spanning MIDs"* —
+is **1 card of 3-4, and the one that turned out to be blind.**
+
+## 3. ⚠ INSTRUMENT DEFECT — A SUGGESTION DERIVED FROM UNMEASURED EDGES
+
+Both runs print:
+
+```
+* PASSING BAND: pad 2..30 (width 29 sysclks)
+* SUGGESTED DAT DEFAULT: 16 (band center)
+```
+
+**`2` and `30` are the sweep limits, not measured edges.** Every pad in range passed, so
+neither edge was ever found — the band is *unbounded within the sweep*, and "16" is the centre
+of **the sweep range**, not of a band. The instrument states it as a DAT default with no
+qualification.
+
+This is the same class as the census `stage4` verdict that was structurally unreachable
+(session 36 defect 1): **a derived value whose inputs were clipped, reported as if measured.**
+A later session taking `16` as a characterised recommendation would be taking the midpoint of
+`OFF_MIN..OFF_MAX`.
+
+**Suggested repair (container's call):** when the passing band touches either sweep limit, say
+so — *"NO TOOTH: band unbounded within [2..30]; no default can be derived from this card"* —
+and withhold the suggestion. A no-tooth card should widen the sweep or be reported as
+non-discriminating, never produce a confident constant.
+
+## 4. Where the sheet now stands, and what is NOT done
+
+| Run | Card | Status |
+|---|---|---|
+| 1 | Silver Plus violet `$300E_D10C` | ✅ band `[2..8]`, delay 6..12 |
+| 2 | Lexar Red `$3354_9024` | ✅ band `[-8..+4]`, delay 2..8 — replicates the prior |
+| 3 | Lexar Red `$3354_9024` | ✅ hp=4, no tooth — **2-3 more cards still owed** |
+| 4 | Lexar Red `$3354_9024` | ✅ hp=5, no tooth — **2-3 more cards still owed** |
+
+**Everything runnable on the seated card is done.** Both remaining items need a physical swap,
+so both are OFFERS under §5b, not actions:
+
+**OFFER A — the decisive one.** Run `SD_hs_align_sweep` on another **stage-4** card. This
+deepens run 1's own question (*does a stage-4 card pass at some offset?*) across more subjects,
+and it is what decides whether offset `+3` is universal or the offset must go per-card.
+**Best single card: the Lexar Blue 128GB `$3449_0F1E`** — silicon key `$C9_MSSD0_6.1` against
+the Red's `$AD_MSSD0_6.1`: **same product name, same PRV, different MID, opposite outcome.**
+A near-matched pair, so if the Blue reads delay 6..12 where the Red reads 2..8, the band tracks
+the MID. The other two candidates are Amazon Basics 64GB `$3584_1E2E` (`$AD_USD00_2.0`) and
+Silver Plus unmarked `$300E_D3B0` — the latter least informative, since it shares the violet's
+exact silicon key.
+
+**OFFER B — coverage.** Runs 3-4 on 2-3 more negotiating cards spanning MIDs, per the brief.
+Needs a **tooth-expressing** card to be worth anything; this one was blind.
+
+## 5. State
+
+| | |
+|---|---|
+| Baton | **bench**, beating |
+| driver / roster | `b868f7b` / `b868f7b` — **unmoved. No source change made this session.** |
+| buildable | `95e81ed` |
+| Source scope / whole tree | **clean** |
+| Runs complete | **4 of 4 on the seated card**; sheet coverage incomplete by 2-3 cards |
+| Card writes | scratch LBAs 100_000/100_001 only, on a formattable card; specimen untouched |
+| Bounce count | **1**, unchanged |
