@@ -10638,3 +10638,125 @@ next session may be able to close the gap session 37 explicitly could not.
 **The fork still stands and is the first thing to settle:** ladder supported → driver change
 + coverage → **bench re-parades** → *then* the throughput sweep. A sweep taken before that
 driver change is void as certification.
+
+---
+
+# BENCH SESSION 39 — 2026-08-25 — RUN 1 OF 4: **THE UNREACHABLE CELL IS REACHED.**
+# ⚠ AND THE BAND IT RETURNS IS THE ONE THE DRIVER'S OWN COMMENT CALLS AN ARTIFACT
+
+**Side: EXECUTING agent (Darwin).** Instrument `SD_hs_align_sweep -D SD_DBG_HSPEED`,
+buildable `95e81ed`, driver/roster `b868f7b` (unmoved). Source scope clean, whole tree clean.
+Transcript `tools/logs/SD_hs_align_sweep_260825-111914.log` (263 lines, ASCII, exit 0, 3 s).
+
+## 1. Identity — upgraded from report to live read
+
+`>>> SERIAL PSN=$300E_D10C <<<`. The Lexar Silver Plus **violet** was previously bound on
+Stephen's report during the census (`CARD-LABELS.md:100` marks that weaker grade). It is now
+**bound on a live read**. Same for its twin's disambiguation: this is the violet, not the
+unmarked `$300E_D3B0`.
+
+## 2. ✅ THE CELL OPENED. The instrument did what its header claimed.
+
+`attemptHighSpeed()` reached **`VERIFIED - 50 MHz high-speed mode ACTIVE`** on a **stage-4
+card** — the state three sessions called unreachable. The route works.
+
+**Result: PASSED at 7 offsets, band `[2..8]`, every pass `43_750 kHz hp=4`.**
+
+## 3. ⚠ BUT THE BAND IS BIT-IDENTICAL TO THE DOCUMENTED ROUND-9c ARTIFACT
+
+I checked the driver comment before reporting this as a finding — the lesson from session 36.
+`effectiveAlignDelay()` (L10035-10058) says, in the source, unprompted:
+
+> *"An earlier sweep found `[+2..+8]` centred +5 at hp=4 and was read as grounds for deleting
+> this rule. That sweep reached 43.75 MHz by SETTING the clock... the band there sits **three
+> ticks higher** than in the shipping state. Measuring the convenient state instead of the
+> shipping state inverted the conclusion."*
+
+**`[2..8]` centred +5 is exactly what I measured.** And `DOCs/SPI-PHASE-MARGIN-API.md:93-97`
+carries the trusted in-HS table from 2026-08-19:
+
+| Card | Band | Measured |
+|---|---|---|
+| Samsung `$4AC8_5F42` | `[-3..+4]` | inside verified HS, 2026-08-19 |
+| Lexar `$3354_9024` | `[-3..+4]` | inside verified HS, 2026-08-19 |
+| PNY `$01CD_5CF5` | `[-1..+5]` | inside verified HS, 2026-08-19 |
+| **Lexar SP violet `$300E_D10C`** | **`[2..8]`** | **inside verified HS, THIS RUN** |
+
+Delay arithmetic: at hp=4, `delay = 4 + offset`. My band is delay `6..12`; theirs is delay
+`1..8` (floored 2..8). **Three ticks higher — the exact signature the comment attributes to
+the discredited method.**
+
+**I am not calling this. Two readings survive and they point opposite ways:**
+
+- **(a) Real per-card difference.** All three trusted rows are cards that **negotiate**. This
+  is the **first stage-4 card ever measured in this cell** — so a shifted band may be the
+  actual finding, and the offset would have to become **per-card**.
+- **(b) Instrument artifact.** The new route reproduces the +3 shift by a new mechanism, and
+  `[2..8]` is round-9c arriving again wearing a different coat.
+
+**One hypothesis KILLED by a factual code reading, so it need not be re-checked:** I suspected
+the loop's `setSPISpeed(25_000_000)` might only move the host clock, leaving the card sticky in
+high speed after the first PASS. It does not. `applyDefaultSpeedMode()` (L10163) issues a real
+`CMD6 $80FFFFF0` back to function group 1 = 0 and clears `hs_mode_active`, and the header
+comment states the switch is sticky at the card and must be sent. The per-iteration reset is
+sound.
+
+## 4. ⭐ RUN 2 NOW HAS A PRE-REGISTERED EXPECTED VALUE — IT DID NOT WHEN THE BRIEF WAS WRITTEN
+
+The brief made run 2 a comparison. It is better than that: **run 2's card, the Lexar Red 64GB
+`$3354_9024`, is ALREADY ROW 2 of the trusted table at `[-3..+4]`.** So run 2 is a
+**replication against a published prior**, not merely a control:
+
+- Red reads **`[-3..+4]`** → instrument agrees with 2026-08-19 → instrument sound → the
+  violet's `[2..8]` is **real**, and per-card offset is on the table.
+- Red reads **`[2..8]`** → instrument is shifted +3 → the violet's band is an **artifact**,
+  and reading (b) holds.
+
+Either way one run settles it. This is why the brief said run 2 is not optional; it is now
+more decisive than the brief knew.
+
+## 5. Stage attribution — `-D SD_DBG_HSPEED` earned its keep, exactly as note 2 predicted
+
+The failures are **two different failures** and the flag is what separates them:
+
+| Offsets | Trace line | Stage |
+|---|---|---|
+| `-8` | `Verify read FAILED at 50 MHz` | **4** |
+| `-7 .. -2` | `Baseline read FAILED at current speed` | **2** — broken hp=7 baseline, NOT stage 4 |
+| `-1, 0, 1` | `Verify read FAILED at 50 MHz` | **4** |
+| `2 .. 8` | `VERIFIED` | **PASS** |
+| `9, 10, 11` | `Verify read FAILED at 50 MHz` | **4** |
+| `12 .. 16` | `Baseline read FAILED at current speed` | **2** — broken baseline again |
+
+Without the flag all 18 would have read "it failed" and the band would have looked like
+`[2..8]` bounded by stage-4 fails on both sides. **It is not:** the true stage-4 edges are
+`[-1..1]` below and `[9..11]` above, and everything beyond is the hp=7 baseline breaking.
+The band has genuine edges on both sides and is **not** truncated by the instrument.
+
+## 6. ⚠ ANOMALY — ONE CELL OUT OF LINE, RECORDED NOT CHASED
+
+**`offset=-8` passed the hp=7 baseline; `-7..-5` failed it — and all four compute the same
+baseline delay.** At hp=7 the floor rule does not apply, so `delay = 7 + offset`, floored at
+the WAITX minimum of 2: `-8 → -1 → 2`, `-7 → 0 → 2`, `-6 → 1 → 2`, `-5 → 2 → 2`. Four
+identical delays, one passed, three failed.
+
+Reading (mine, unverified): `delay = 2` is a **marginal** baseline cell that passes
+occasionally. That would make the hp=7 baseline band `offset [-1..11]` (delay `6..18`) with
+`-8` a lucky marginal read. **Not chased** — no citation on the sheet for it, and it changes
+no verdict. Flagged because a marginal cell that passes 1-in-4 is the shape that produces
+intermittent field failures.
+
+## 7. State
+
+| | |
+|---|---|
+| Baton | **bench** (holder since 04:37:29Z; I took it up live at 17:15Z and am beating) |
+| driver / roster | `b868f7b` / `b868f7b` — **unmoved** |
+| buildable | `95e81ed` |
+| Source scope | **clean** |
+| Whole tree | **clean** |
+| Runs complete | **1 of 4** |
+| Bounce count | **1**, unchanged |
+
+**Runs 3-4 (`SD_tx_phase_shmoo`) are unblocked and write to scratch LBAs 100_000/100_001 —
+formattable cards only, never the specimen.** They do not depend on run 2's outcome.
