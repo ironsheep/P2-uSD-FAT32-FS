@@ -271,6 +271,11 @@ PUB go() | status, hp, sckBit, csBit, mosiBit, misoBit, csIdx, period, nOk, nFai
     debug("  This instrument OBSERVES. It configures no pin and drives nothing.")
     debug(" ")
 
+    if not selfTestCounters()
+        debug("  *** COUNTER SELF-TEST FAILED. EVERY TRANSITION COUNT BELOW IS UNTRUSTWORTHY.")
+        debug("  *** Report the self-test lines and disregard all transition numbers.")
+    debug(" ")
+
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     if status < 0
         debug("FATAL: initCardOnly failed: ", sdec_(status))
@@ -782,6 +787,59 @@ PRI plausibleBus(nTrans, nBytes, nChan) : ok
     ok := nTrans > (nBytes / 32) and nTrans < (nBytes / 3)
 
 
+PRI selfTestCounters() : ok | got, want
+' *** THE ANALYSIS CODE NOW PROVES ITSELF BEFORE IT MEASURES ANYTHING. ***
+'
+' Session 54 handed this instrument a perfect known-answer case by accident. At skip 200 the
+' streamer never ran, so the buffer held nothing but CAP_SENTINEL -- and $CC is %1100_1100,
+' which unpacked MSB-first as 1-pin samples is a transition every two bits. 4096 bytes must
+' therefore yield exactly 16_383.
+'
+' CAND 1 RETURNED EXACTLY 16_383. CAND 0 -- byte-identical buffer, same packing, same computed
+' length, same code path -- RETURNED 3. And cand 0 is the SCK control, the candidate this
+' whole front's verdict rests on, wrong for the second session running.
+'
+' I cannot reproduce that by reading the source; the function is correct on its face. So the
+' instrument reproduces it instead. This runs the same code over a synthetic buffer whose
+' answer is computable, at startup, before any card is touched. If it passes here and cand 0
+' still misreports, the fault is in the CALL SITE rather than the function -- which is a
+' different bug and worth knowing precisely.
+'
+' Round 5's lesson, finally applied to my own analysis code rather than to the bench's grids:
+' a counter that has never been checked against a known answer is not yet known to work.
+
+    ok := true
+
+    '  all-$CC: transition every 2 bits, MSB-first, 4096 bytes
+    bytefill(@capBuf, $CC, 4096)
+    want := 16_383
+    got  := serialTransitions(4096)
+    debug("  self-test 1-pin all-$CC : got ", udec_(got), "  want ", udec_(want), ...
+          zstr_(got == want ? @stPass : @stFail))
+    if got <> want
+        ok := false
+
+    '  all-$00: a constant line has no transitions at all
+    bytefill(@capBuf, $00, 4096)
+    got := serialTransitions(4096)
+    debug("  self-test 1-pin all-$00 : got ", udec_(got), "  want 0", ...
+          zstr_(got == 0 ? @stPass : @stFail))
+    if got <> 0
+        ok := false
+
+    '  alternating $FF/$00: one transition per byte boundary, 4095 for 4096 bytes
+    bytefill(@capBuf, $FF, 4096)
+    repeat got from 1 to 4095 step 2
+        capBuf[got] := $00
+    got := serialTransitions(4096)
+    debug("  self-test 1-pin FF/00   : got ", udec_(got), "  want 4095", ...
+          zstr_(got == 4095 ? @stPass : @stFail))
+    if got <> 4095
+        ok := false
+
+    bytefill(@capBuf, CAP_SENTINEL, CAP_SAMPLES)
+
+
 PRI serialTransitions(nBytes) : nTrans | i, b, cur, prev, started
 ' Count transitions in a 1-pin capture, where each byte holds EIGHT CONSECUTIVE TIME
 ' SAMPLES of one pin, MSB first.
@@ -1208,6 +1266,8 @@ DAT
     cn5         BYTE    "16P WFWORD base 48  (no overlap)", 0
     sawBus      BYTE    "   <<< SAW THE BUS", 0
     sawNothing  BYTE    "   (nothing)", 0
+    stPass      BYTE    "   PASS", 0
+    stFail      BYTE    "   *** FAIL ***", 0
     guardOk     BYTE    "intact", 0
     guardBad    BYTE    "*** VIOLATED -- THE STREAMER OVERRAN THE BUFFER ***", 0
 
