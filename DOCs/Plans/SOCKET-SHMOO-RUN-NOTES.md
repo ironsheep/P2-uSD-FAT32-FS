@@ -14265,3 +14265,94 @@ I continue not to interpret the raw totals at 1:64 for the reason given in sessi
 **Owed to the container:** the rate change in §4 — 1:8 to locate, 1:4 to quantify. Both are
 `xfrq` constants on an arm that already works, so the anchor is one run away. Still outstanding:
 regression coverage for `61c4811` and a re-parade before certification.
+
+---
+
+# BENCH SESSION 67 — ⛔ **NO BURST AT EITHER RATE. THE COUNTS ARE UNIFORM IN TIME, AND BOTH RATES AGREE ON THE SAME PHYSICAL RATE: ONE TRANSITION PER ~1_092 SYSCLKS.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **SanDisk Extreme 64GB U3 A2**
+(`$7E65_0771`), read-only, healthy. Two runs, clean `END_SESSION`, exit 0, tree clean before both.
+`…-165552` (`SLOW8`, `xfrq $1000_0000`) · `…-165558` (`SLOW4`, `xfrq $2000_0000`).
+
+## 1. ⛔ The pre-registered burst signature did not appear
+
+Expected: *"a ~164 µs burst should light up ~2 adjacent blocks against idle neighbours."*
+
+**`SLOW8` (1:8, 93.6 µs/block)** — cand 0 (SCK): `30, 30, 31, 0, 5, 32, 0, 0`
+**`SLOW4` (1:4, 46.8 µs/block)** — cand 0 (SCK): `14, 16, 16, 14, 16, 15, 0, 0`
+
+**No block stands out.** `SLOW4` in particular is close to flat — ~15 per block across six
+consecutive blocks. That is the opposite shape from a burst.
+
+⚠ **Each candidate runs its own `readSectorRaw`**, so cross-candidate block patterns are separate
+transactions and their differences are run-to-run jitter, not structure. I am comparing within a
+candidate only.
+
+## 2. ⭐ The two rates agree exactly — and that is the finding
+
+The per-block count **halves precisely as the sample rate doubles.** A block is a fixed 4_096
+samples, so doubling the rate halves the block's *time span* — and a halved count therefore means
+a **constant number of transitions per unit time**:
+
+```
+SLOW8:  30 transitions / (4_096 samples x 8 sysclks) = 30 / 32_768 sysclks
+SLOW4:  15 transitions / (4_096 samples x 4 sysclks) = 15 / 16_384 sysclks
+                                    both  =  1 transition per 1_092 sysclks  =  3.12 us
+```
+
+**Two independently-clocked captures, computed separately, landing on the same physical rate.**
+That is a self-consistency check of the same family as the 808/809 displacement and the 30 = 30
+packing agreement — the instrument is measuring something real and stable.
+
+**And that rate is not SCK.** SCK at hp=7 has a 14-sysclk period; **1_092 sysclks is ~78× slower.**
+Whatever these captures are counting, it is not a 25 MHz clock.
+
+## 3. Where that leaves the rate ladder
+
+Four rates have now been swept, and **none shows an interval of dense clocking**:
+
+| rate | window | result |
+|---|---|---|
+| 1:1 | 93.6 µs | ~30 transitions |
+| 1:4 | 374 µs | uniform ~15/block, no peak |
+| 1:8 | 749 µs | uniform ~30/block, no peak |
+| 1:64 | 6 ms | all activity in block 0, blocks 1-7 zero |
+
+Against that: **`readSectorRaw` returns 0 on every candidate**, so 512 bytes provably moved and
+≥4_096 SCK cycles provably occurred. **The transfer is real and none of these four windows
+contains it.**
+
+## 4. What I think is worth discriminating next — reasoning, not a verdict
+
+The 1:64 result says all activity is inside the first 749 µs. The 1:8 and 1:4 results say that
+within that span the activity is *uniform and sparse*. Those two are consistent only if the dense
+burst is **not on the bus during the capture at all** — so the remaining candidates are about
+*when the capture is watching*, not about rate:
+
+- **The capture is one-shot and arms on the FIRST CS-fall.** Session 62 measured **2 CS cycles**
+  per transaction. If the data phase belongs to the second, a window anchored on the first may
+  close, or the streamer may complete, before it begins.
+- **Finer blocks at 1:64** — 64 blocks instead of 8 — would sub-divide the one block known to
+  contain everything, at a rate whose window certainly spans the whole transaction.
+
+Both are cheap. The second needs only a loop bound; the first needs the trigger to count CS-falls
+and arm on the *n*-th.
+
+## 5. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / **`8ff2e38`** — driver and roster **unmoved** |
+| Source scope / whole tree | **clean**, verified before each run |
+| Runs this session | **2**, read-only, exit 0 |
+| Writes | **none** · Guard violations **0** |
+| Hard stops raised | **0** |
+| Bounce count | **2**, unchanged |
+| Brief validation | **ACCEPTED** — both arms ran as specified; the ladder is sound, the burst simply is not in any of its rungs |
+
+**NEXT CARD: retain `$7E65_0771` (SanDisk Extreme A2), seated.**
+
+**Owed to the container:** a decision on §4 — the rate axis looks exhausted and the open variable
+is *when* the capture watches, not how fast. Still outstanding: regression coverage for `61c4811`
+and a re-parade before certification.
