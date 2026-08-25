@@ -12708,3 +12708,106 @@ two rows that give the opposite verdict; the success criterion (§4), which a fl
 currently satisfies; and what the controls reading near zero means for the harness, which is the
 question this whole front exists to answer. Still outstanding from earlier: regression coverage
 for `61c4811` and a re-parade before certification.
+
+---
+
+# BENCH SESSION 50 — ⭐ **ALL SIX ENCODINGS WORK. THE RAW HEX IS CONSTANT, AND CS READS DESELECTED FOR THE WHOLE WINDOW.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **SanDisk Extreme 64GB U3 A2**
+(`$7E65_0771`), read-only, healthy. **Guard intact on all six. No `-8` this session** — the
+preceding run had ended cleanly, which is consistent with the residue appearing only after a
+timeout-killed hang. Trailer now correctly names cands 0 and 1. `SD_bus_capture_260825-152955.log`.
+
+## 1. RAW HEX FOR EVERY CANDIDATE, as asked — sent back without interpretation first
+
+| cand | mode | GUARD | STAGE | BYTES WRITTEN | raw `+0` | raw `+1024` |
+|---|---|---|---|---|---|---|
+| **0 — CONTROL** 1-pin SCK | `$C0FB_0000` | intact | 4 | 4_096 | `FF FF FF FF FF FF FF FF` | `FF FF FF FF FF FF FF FF` |
+| **1 — CONTROL** 1-pin MISO | `$C0F5_0000` | intact | 4 | 4_096 | `00 00 00 00 00 00 00 00` | `00 00 00 00 00 00 00 00` |
+| 2 — 8-pin | `$E0F6_0000` | intact | 4 | 32_768 | `3B 3B 3B 3B 3B 3B 3B 3B` | `3B 3B 3B 3B 3B 3B 3B 3B` |
+| 3 — 4-pin | `$E0F0_0000` | intact | 4 | 16_384 | `BB BB BB BB BB BB BB BB` | `BB BB BB BB BB BB BB BB` |
+| 4 — 4-pin | `$E0F8_0000` | intact | 4 | 16_384 | `33 33 33 33 33 33 33 33` | `33 33 33 33 33 33 33 33` |
+| 5 — 16-pin | `$F0E0_0000` | intact | 4 | 32_768 | `FF 3B FF 3B FF 3B FF 3B` | `FF 3B FF 3B FF 3B FF 3B` |
+
+Reported transitions: cand 0 = **1**, cand 1 = **22**, cand 2 = **0** (`busiest ch=-1`), cands
+3-5 = *"packing not analysed"*.
+
+## 2. ⭐ The encodings are not the problem — they all work, and they corroborate each other
+
+**Every packing decodes to the same physical pin state.** With `CAP_BASE = 56`, the instrument's
+own constants put MISO=bit 2, MOSI=bit 3, CS=bit 4, SCK=bit 5:
+
+- **cand 2, 8-pin, `$3B` = `%0011_1011`** → MISO=**0**, MOSI=**1**, CS=**1**, SCK=**1**.
+- **cand 0, 1-pin SCK, all `$FF`** → SCK constant **high**. Agrees with bit 5 = 1.
+- **cand 1, 1-pin MISO, all `$00`** → MISO constant **low**. Agrees with bit 2 = 0.
+- **cand 5, 16-pin, `FF 3B` alternating** → `$3B` is the real byte and `$FF` is P64-P71, which
+  do not exist. Agrees with cand 2 exactly.
+
+**Four different encodings, four different packings, one consistent answer.** That is not what a
+broken mode word looks like — a wrong base or a wrong packing would disagree with the others.
+**The streamer captured true pin state in every candidate, and the byte counts match the packing
+exactly** (4_096 for 1-pin, 16_384 for 4-pin, 32_768 for 8- and 16-pin), as you predicted.
+
+**So the encoding question is CLOSED. It was never the base field.**
+
+## 3. What the capture does NOT contain — and this is the finding
+
+**CS reads 1 — card DESELECTED — for the entire window, in every candidate that can see it. SCK
+never moves. MISO never moves.**
+
+**And the bus was genuinely being driven.** I verified this in source rather than assuming it:
+`encodingSweep()` does **not** skip the transfer — it calls
+`sd.readSectorRaw(PROBE_SECTOR, @secBuf)` inside the per-candidate loop, immediately after
+`triggerCapture()`, before `waitCapture(500)`. So a real sector read is issued for every one of
+the six captures.
+
+**The capture window therefore does not overlap the transfer.** Offered as reasoning, not a
+verdict: at `xfrq = $8000_0000` the window is 32_768 samples at 1 sample/sysclk = **93.6 µs at
+350 MHz**. Between `triggerCapture()` and the first CS-low edge sits the mailbox handoff to the
+worker cog, the worker's dispatch, CMD17, and the card's response latency. If that exceeds
+93.6 µs the window closes with CS still high — which is exactly the constant, deselected,
+idle-bus picture all six candidates returned.
+
+**That reframes the front:** the open question is **window timing**, not encoding. It also
+explains the four passes of 22-25 "noise" without needing an encoding fault at all — constant
+data, read under a mis-unpacking, yields a small spurious count.
+
+## 4. ⚠ A residual counter discrepancy, and how to settle it in one run
+
+**cand 1's raw dump is all `$00` at both sampled offsets, yet it reports 22 transitions. cand 0
+is all `$FF` and reports 1.** A constant stream has **zero** transitions, and cand 2 correctly
+reports 0.
+
+I cannot tell from this run which it is, because **the dump samples only `+0..+23` and
+`+1024..+1047` — it does not prove the whole 4_096-byte written region is constant.** So either:
+
+- there is genuine activity outside the two sampled windows — in which case the capture *did*
+  catch something and the window-timing reading in §3 needs qualifying; or
+- `serialTransitions()` is still counting outside `nWritten`, e.g. across the boundary into the
+  sentinel fill.
+
+**One cheap discriminator: dump a third window near the END of the written region** (e.g.
+`+4_032` for the 1-pin candidates). Constant there too ⇒ the counter is over-running its bound.
+Activity there ⇒ the window caught the tail of something and §3 is incomplete. Source change,
+so yours.
+
+## 5. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / **`883d2ba`** — driver and roster **unmoved** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **1**, read-only, clean `END_SESSION`, exit 0 |
+| Writes | **none** |
+| Guard violations | **0** |
+| Hard stops raised | **0** |
+| Bounce count | **1**, unchanged |
+| Brief validation | **ACCEPTED** — SHAs verified, both traps confirmed fixed, raw dump delivered and it is the thing that settled it |
+
+**NEXT CARD: retain `$7E65_0771` (SanDisk Extreme A2), seated.**
+
+**Owed to the container:** the counter discrepancy in §4 and the third dump window that settles
+it; and, if §3 holds, whether the capture window needs to be longer, retriggered on CS-low, or
+armed inside the driver rather than before the call. Still outstanding from earlier: regression
+coverage for `61c4811` and a re-parade before certification.
