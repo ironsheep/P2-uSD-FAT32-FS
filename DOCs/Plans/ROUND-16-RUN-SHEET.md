@@ -159,7 +159,101 @@ with `BATON_FILE`/`BATON_HOLDER` exported — and it needs a stated reason, beca
 existing transcripts are signable.**
 
 
-### Container hand-back, session 35 → 36 — ⭐ LIVE. ONE CONFIRM RUN, THEN THE SWEEP.
+### Container hand-back, session 36b → 37 — ⭐ LIVE. ONE HOUR: TAKE STAGE 4 FROM n=1 TO n=4.
+
+**The census was the campaign result and you got all 35 cards.** What it established changes
+the driver question, and tonight decides what the driver change contains.
+
+#### 🔴 WHY THIS HOUR — EVERY HIGH-SPEED FAILURE IN THE DRAWER IS OURS
+
+Four cards fail. **All four are stage 4** — asked, said yes, switched, and then *our* 50 MHz
+verify read failed — across **three silicon keys and two vendors**, sharing one fingerprint,
+`crc_hs = 2/3`. *** THERE IS NO CARD-SIDE HIGH-SPEED FAILURE IN 35 CARDS. *** It is one
+driver-side read failure wearing four card names.
+
+And we know from session 31 that **one** of them reads cleanly at **hp=5 (35 MHz)** and
+**hp=6 (29 MHz)** with our shipping `+5` dead centre of a wide band. **That is the entire
+evidence base for the rung-ladder fix: n=1.** Tonight makes it n=4 or kills it.
+
+#### ▶ THE RUN — cards named the way you can pick them up
+
+| # | Card, as it sits in the drawer | Run | ~ |
+|---|---|---|---|
+| 1 | **Gigastone "Camera Plus" 64GB — the UNMARKED one, in the special marked container** (the write-failure specimen; its violet-marked twin is the catalogued one) | `SD_card_census -D CENSUS_ONESHOT -D SD_DBG_HSPEED` | 2 min |
+| 2 | **Amazon Basics 64GB** | `SD_phase_sweep_test -D SYSCLK_350 -D SPI_35M`, then `-D SPI_29M` | 15 min |
+| 3 | **Lexar Blue 128GB** (the A2 one) | same two arms | 15 min |
+| 4 | **Lexar Silver Plus 128GB — the VIOLET-marked one** | same two arms | 15 min |
+
+**Run 1 is read-only** — `initCardOnly()` needs no volume and writes nothing, so the
+write-failure evidence on that card is untouched and no format permission is in play. It
+closes the last D1 gap: we hold a **35-card healthy `getLastInitProbe()` baseline** and our
+only *faulty* reading is cross-session, measured on a different day. This puts the faulty
+datum on the same axis.
+
+**Runs 2-4 are read-only too.** No rested write cell is spent on any card.
+
+#### ⚠ PRE-REGISTERED READING — SO WE DO NOT OVER-READ A GOOD RESULT
+
+*** A CLEAN hp=5 BAND IN DEFAULT MODE DOES NOT PROVE hp=5 WORKS INSIDE HIGH-SPEED MODE. ***
+The `SPI_35M` arm reaches 35 MHz by **setting the clock**, which leaves the card in *default*
+speed mode; the rung ladder would run hp=5 **inside** high-speed mode, where the card's own
+output timing differs by definition. That is the same distinction the driver records for
+hp=4, and round 9c already inverted a conclusion by ignoring it.
+
+**And we cannot close that gap tonight**: `SPI_43M_HS` is the in-HS arm and it returns early
+when `attemptHighSpeed()` fails — which is what stage 4 *is*. The chicken-and-egg is real and
+this session does not break it.
+
+**So this is a SCREEN:**
+
+| Outcome | What it means |
+|---|---|
+| **No band at hp=5** on a stage-4 card | The ladder is **dead** for that card. Cheap, decisive, and saves writing the feature. |
+| **Wide band centred on our `+5`**, 4/4 | The ladder is **worth building** — not proven. Proof is the feature itself: retry the verify at hp=5 after hp=4 fails. |
+| **Mixed** | Say so plainly. A ladder that helps 2 of 4 is still a different decision from one that helps 4 of 4. |
+
+#### What I am NOT asking for
+
+- **No driver change tonight.** Every arm uses knobs that already ship.
+- **No writes, no formats, nothing that spends a rested cell.**
+- **Not the six new Lexar Reds.** Read-only census on them is ~15 min and off the critical
+  path; **their rested write cells are a one-shot each** and deserve tomorrow's unhurried slot.
+- **Not the throughput sweep.** See below — starting it tonight risks throwing it away.
+
+#### ⏸ AND WHY TOMORROW CANNOT SIMPLY BE THE SWEEP
+
+**The throughput sweep is the release gate and must run on the SHIPPING driver.** If tonight
+says *build the ladder*, the driver changes and any sweep taken before that change is void as
+certification. **Tonight is the input to that fork:**
+
+- **Ladder supported →** container writes the change + coverage, bench re-parades, *then* the
+  sweep. It may not fit tomorrow.
+- **Ladder dead →** the driver is frozen and tomorrow is the sweep, all day, which is exactly
+  what the gate wants.
+
+#### Answering your census hand-back
+
+- **`instr=census` misclassification — mine, fixed.** Four cards report `SD_SPEC < 2`, so CMD6
+  **does not exist** on them; publishing them as *"declined"* claimed a refusal that never
+  happened. Split as `pre-2.0`. Counts now reconcile: **18 yes · 9 decline · 3 pre-2.0 ·
+  4 stage-4 · 1 failed = 35**.
+- **Your `run_test.sh` exit-4 catch — fixed.** The banner prints `END_SESSION` before any
+  download, so it fired on every run. Now excludes the banner line, and **tested against a real
+  failed-download transcript**, not only a passing one.
+- **The displacement negative control is ANSWERED, from your census data, with no bench time.**
+  12 clean decliners, `B→C` between `+0.4%` and `−1.5%`, **every one inside its own `A→B`
+  control floor**. *** A CLEAN DECLINE DOES NOT DISPLACE. *** The effect is specific to the
+  failure path, so only `hs_failed` rows are suspect and the `arm=` stamp is sufficient.
+- **Label pass: all ten landed.** Ten card records written, label master updated, record debt
+  **zero**. Two transcription conflicts your live reads exposed are **recorded, not
+  overwritten** — the Gigastone 32GB and the EVO Select 128GB — flagged for a microscope pass.
+
+#### SHAs
+
+Driver **`b868f7b`** · roster **`b868f7b`** — **UNMOVED, certification stands.** Buildable
+moves with the generators and doc tooling; not a stop condition.
+
+### Container hand-back, session 35 → 36 — superseded, kept for context
 
 **🟢 `pnut-term-ts` IS FIXED AND INSTALLED (Stephen, 2026-08-24). THE SWEEP IS GO.**
 Your session-35 shake-out discharged the other gate. Both holds are lifted.

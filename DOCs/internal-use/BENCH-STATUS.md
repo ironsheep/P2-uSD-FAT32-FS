@@ -34,6 +34,27 @@ that is the file which must never carry a dead unit or a bench-only caveat.
 
 ---
 
+## How units are told apart physically
+
+**Serials do not identify a card in your hand.** `$0000_0E2F` is a transcript key, not
+something anyone can see on a card. Always name a unit the way it can be picked up:
+**brand + printed label + marking**.
+
+That matters more than it sounds, because look-alikes are common here. The Gigastone
+"Camera Plus" 64GB family is **five visually identical units**, and only one carries the
+violet mark — so *"the unmarked Camera Plus 64GB"* describes four cards, not one.
+
+**Stephen's physical protocol closes that gap, and it is part of the method:**
+
+| Convention | Meaning |
+|---|---|
+| **Violet permanent marker** | Catalogued, do not deploy. *(Marker, not highlighter — the green highlighter rubbed off in handling on 2026-08-20, and a do-not-deploy signal a thumb can remove is not a signal.)* |
+| **Special marked container** | Holds the **unmarked Gigastone Camera Plus 64GB write-failure specimen**, so it is retrievable despite being unmarked. |
+| **Kept separate** | The three non-catalog Camera Plus 64GB units are stored away from the working set, so they cannot be picked up by mistake. |
+
+*** SO A NAMED CARD IS FINDABLE. *** Do not schedule an identify-and-mark discovery pass to
+locate a look-alike — the storage already resolves it. **Just name the card properly.**
+
 ## States
 
 | State | Meaning |
