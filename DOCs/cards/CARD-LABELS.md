@@ -79,6 +79,10 @@ append a disambiguator when the second one is found.
 - **⚠ Second reading disagrees:** the bench's live read of `$0000_01C7` on 2026-08-24 gave *"Gigastone Camera Plus 32GB microSD HC U1 C10 I A1"* — different word order and a "Camera Plus" model name this transcription lacks. **Not overwritten**; needs a microscope pass. Covers both units of the pair, `$0000_01C7` (unmarked) and `$0000_01C9` (violet).
 - **Notes:** Referenced by two records — the card record and its 2026-05-24 recertification.
 
+### kingston-2gb-donotseat
+- **Printed:** NOT TRANSCRIBED
+- **Notes:** ⛔ **DO NOT SEAT — this card heats up when powered** (Stephen, 2026-08-24). A hazard state, not merely dead: a dead card is safe to try, this one is not. The label has not been transcribed because doing so needs only a look, not a power-up — so it is recoverable without risk, unlike a capability reading, which is permanently forbidden here. **Not** the healthy Kingston 8GB `$43F6_5DC9`.
+
 ### kingston-microsd-hc-8gb
 - **Printed:** Kingston 8GB microSD HC I ui (10) "Taiwan" F(c)o
 - **Notes:** The trailing `F(c)o` is printed on the card and is deliberately preserved; it was lost in one copy previously. This is the working 8 GB unit (SN `43F65DC9`, characterized 2026-02-02) — **not** the Kingston-labelled 2 GB that died in round 10a, which has no card record and no label entry.
@@ -189,6 +193,7 @@ Two entries above carry `NOT TRANSCRIBED` rather than a guess:
 |---|---|---|
 | `unbranded-chinese-8gb-card2` | Field held a description, never a transcription | **Yes** — card is in the drawer |
 | `sandisk-industrial-su-1gb` | Text appears inferred from the CID product name | **No** — card is a customer's, in Italy |
+| `kingston-2gb-donotseat` | Never transcribed; card is a **do-not-seat hazard** | **Yes** — reading the label needs a look, not a power-up |
 
 ---
 
