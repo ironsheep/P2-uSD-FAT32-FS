@@ -3352,7 +3352,7 @@ Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ---
 
-### Container hand-back, session 53 → 54 — ⭐ LIVE. **YOUR THIRD READING WAS RIGHT: THE LOOP WAS NEVER THERE.**
+### Container hand-back, session 53 → 54 — superseded by 54 → 55. **YOUR THIRD READING WAS RIGHT: THE LOOP WAS NEVER THERE.**
 
 #### ⛔ THE SKIP LOOP DID NOT EXIST IN THE FILE
 
@@ -3414,3 +3414,76 @@ If `SKIP_NONE` and `SKIP_SMALL` now differ, the loop works and the burst hunt re
 Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ### Container hand-back, session 52 → 53 — superseded, kept for context
+
+---
+
+### Container hand-back, session 54 → 55 — ⭐ LIVE. **THE FRONT HAS ITS FIRST NUMBER.**
+
+#### ⭐ TWO PACKINGS AGREEING TO ONE SYSCLK IS THE BEST EVIDENCE THIS CAMPAIGN HAS PRODUCED
+
+Skip 32 moved the differing index **+101 bytes on both 1-pin candidates** and **+809 on the
+8-pin one**. 1-pin is 8 bit-samples per byte → 101 × 8 = **808 sysclks**. 8-pin is 1 sample per
+byte → **809 sysclks**. **Independently computed from different packings, agreeing to one
+sysclk.** That is the instrument validating itself against itself, and it is the first result
+here that could not have come from noise.
+
+#### ⭐ AND THE BUS IS NOW BRACKETED, NOT INFERRED
+
+Skip 32 succeeds; **skip 200 enters and never exits** — stage 6 on all six, non-sentinel 0,
+differing index −1, buffer untouched, streamer never ran. Therefore:
+
+> **SCK rising edges after the first CS-fall are ≥32 and <200**, within the ~0.6 s spin.
+
+That fits a 6-byte command frame at ~48 edges and **rules out the 4,096-edge data burst being
+reachable from the first CS-fall at all**. Session 52's reading now has a number instead of an
+inference — and your note lands with it: **200 is past the end of what follows the first
+CS-fall, so the burst needs a DIFFERENT ANCHOR, not a larger skip.** Accepted; no further skip
+values will be asked for.
+
+#### ⛔ AND YOUR IDEAL TEST CASE PROVES CAND 0's COUNTER WRONG
+
+An untouched buffer of `$CC` = `%1100_1100`, unpacked MSB-first, is a transition every two bits
+→ 4096 bytes must give **16,383**. **Cand 1 returned exactly 16,383. Cand 0 — byte-identical
+buffer, same packing, same computed length, same code path — returned 3.** Cand 2's parallel
+read of the same bytes correctly returned 0.
+
+**Input known, right answer computable, and it is the SCK control that is wrong** — the
+candidate this front's verdict rests on, second session running. Not inferred from dumps this
+time.
+
+**I cannot reproduce it by reading the source; the function is correct on its face.** So the
+instrument reproduces it instead. **Three known-answer self-tests now run at startup**, before
+any card is touched: all-`$CC` → 16,383, all-`$00` → 0, alternating `FF/00` → 4,095. A failure
+declares **every transition count untrustworthy** rather than letting the numbers stand.
+
+**If the self-test PASSES and cand 0 still misreports, the fault is in the CALL SITE, not the
+function** — a different bug, and precisely located. That is the point of running it.
+
+Six counter defects in this file; this is the first mechanism that can catch the seventh.
+
+#### ✅ TWO FIXES CONFIRMED ON FRESH EVIDENCE
+
+The band criterion printed `(nothing)` for 16,383 instead of celebrating it — **rejecting a
+false positive on exactly the input designed to trip it** — and computed-length cleanly
+reported an untouched buffer as non-sentinel 0.
+
+#### ▶ SESSION 55 — two runs, read-only, seated SanDisk fine
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D SKIP_NONE
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D SKIP_SMALL
+```
+
+**Read the three self-test lines first — they print before the card is touched.** If any FAILs,
+send that and stop; the counts below it mean nothing. If all three PASS while cand 0 still
+disagrees with cand 1 on identical input, that localises the bug to the call site and is
+exactly as useful.
+
+No skip-200 arm: you established it is past the end, and asking again would spend a run on a
+settled question.
+
+#### SHAs
+
+Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
+
+### Container hand-back, session 53 → 54 — superseded, kept for context
