@@ -13569,3 +13569,86 @@ The open question is what it was blocking: with every count now trustworthy, the
 **where to anchor the window** so it reaches the 4_096-edge data burst, which §4 confirms is not
 what we are looking at. Still outstanding from earlier: regression coverage for `61c4811` and a
 re-parade before certification.
+
+---
+
+# BENCH SESSION 59 — ⛔ **THE EDGE CENSUS CANNOT REPORT A NUMBER. ITS "0" WAS NEVER WRITTEN, AND `stage=3` PROVES THE LOOP NEVER FINISHED.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **SanDisk Extreme 64GB U3 A2**
+(`$7E65_0771`), read-only, healthy. Two runs, self-test 3/3 in both, clean `END_SESSION`, exit 0.
+`…-161611` (`EDGE_CENSUS`) · `…-161728` (`SKIP_SMALL`).
+
+## 1. ⛔ Neither pre-registered outcome occurred — and the third result is "no measurement"
+
+All six captures printed, identically:
+
+```
+EDGE CENSUS: 0 SCK rising edges after CS-fall  (stage=3)
+```
+
+**Not ~48. Not thousands. Zero — and it is not a count.**
+
+**Located in source, by line:**
+
+```
+:554   csWait := 200_000_000        ' YOUR OWN COMMENT: "bounded spin, ~0.6 s at 350 MHz"
+:635   WRLONG edgeSkip, edgeAddr    ' the count reaches hub ONLY after the DJNZ loop drains
+:636   MOV tmp, #8                  ' stage 8 = "edge census complete"
+:776   waitCapture(500)             ' the main cog waits 500 ms, then gives up
+```
+
+**The census writes its result only after `csWait` iterations complete. By your own estimate that
+is ~0.6 s. The main cog waits 500 ms.** It gives up first and reads `capEdges` — never written
+this pass — so it prints `0` every time.
+
+**`stage=3` is the corroboration and it is decisive.** Stage 8 is written at `:636` immediately
+after the loop. We observed **3 on all six captures, never 8**, so the loop provably never
+reached its exit. (My own measurement of the loop body — 4-6 instructions per iteration — puts it
+nearer 3-5 s than 0.6 s, but the 0.6 s figure already exceeds the 500 ms wait, so the arithmetic
+fails on your estimate alone.)
+
+**The arm as built can never produce a number**, whatever the bus does. That is the *health gate
+that cannot fail* shape: an instrument structurally incapable of reporting the thing it exists to
+report. **So the anchor-versus-skip question is still open** — this run does not narrow it.
+
+Three ways out, all source and therefore yours: shorten `csWait` so the loop finishes inside the
+wait; lengthen `waitCapture` for this arm only; or `WRLONG` the running count each pass so a
+partial census is still readable when the waiter gives up. **The third also makes the arm immune
+to this class permanently** — a partial count is a measurement, an unwritten one is not.
+
+## 2. ✅ Run 2 — the corrected figures now have their second observation
+
+| candidate | s58 run 2 | **s59 run 2** | scanned |
+|---|---|---|---|
+| cand 0 — 1-pin **SCK** | 31 | **29** | 4_096 |
+| cand 1 — 1-pin **MISO** | 32 | **30** | 4_096 |
+| cand 2 — 8-pin, ch 2 (**MISO**) | 32 | **30** | 32_768 |
+
+**The 1-pin MISO and the 8-pin MISO channel agree EXACTLY again — 30 and 30**, having agreed
+exactly at 32 and 32 last session. **Two independent packings, two consecutive runs, exact
+agreement both times.** Run-to-run spread is ±2, and SCK continues to track MISO closely (29 vs
+30) rather than sitting near zero as it appeared to before session 56.
+
+**Standing figures, n=2:** SCK **29-31**, MISO **30-32**, in the skip-32 window. Nothing here
+resembles the ~2_300 of a data burst, which leaves session 58's command-frame arithmetic intact.
+
+## 3. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / **`66bfcd5`** — driver and roster **unmoved** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **2**, read-only, both exit 0, self-test 3/3 in each |
+| Writes | **none** · Guard violations **0** |
+| Hard stops raised | **1** — §4.4, an instrument that cannot report its own measurement. The sweep itself completed, so the run was not aborted |
+| Bounce count | **1**, unchanged |
+| Brief validation | **ACCEPTED** — SHAs verified, both arms run as specified. The census design is right; only its timing budget defeats it |
+
+**NEXT CARD: retain `$7E65_0771` (SanDisk Extreme A2), seated.**
+
+**Owed to the container:** the census timing budget (§1) — the arm is one constant away from
+working and its question is still the live one; and note that **this is the second instrument in
+this campaign to return a confident value that was never computed** (the first being `nWritten`
+reading stale locals). Both printed a plausible number above a broken derivation. Still
+outstanding from earlier: regression coverage for `61c4811` and a re-parade before certification.
