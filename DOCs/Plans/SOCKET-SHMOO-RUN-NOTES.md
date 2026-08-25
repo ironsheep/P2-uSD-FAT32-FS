@@ -12906,3 +12906,109 @@ That would also settle the shape of §2 cheaply: whether SCK's single transition
 dump-at-differing-index (§4), which is one line and puts the real data in view; and the degenerate
 differing-index for alternating packings. Still outstanding from earlier: regression coverage for
 `61c4811` and a re-parade before certification.
+
+---
+
+# BENCH SESSION 52 — ⭐ **THE DUMP-AT-THE-DIFFERENCE PRODUCED REAL SIGNAL.** ⛔ **AND IT CAUGHT THE SCK COUNTER CONTRADICTING ITS OWN RAW DATA.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **SanDisk Extreme 64GB U3 A2**
+(`$7E65_0771`), read-only, healthy. **Guard intact, STAGE=4, all six candidates, both runs.**
+Run 1 `-D SLOW4` (`…-153901.log`, `xfrq=$2000_0000`), run 2 full rate (`…-154004.log`,
+`xfrq=$8000_0000`), in the order you set.
+
+## 1. The new dump works — first real bus edges of the campaign
+
+Six passes of *a-priori* windows all landed flat. The first run with the dump aimed at the
+computed index returned actual transitions:
+
+| | run 2 — full rate, 93.6 µs | run 1 — `SLOW4`, 374 µs |
+|---|---|---|
+| **cand 0** SCK, at diff | `FF FF [F8] 00 00 00 00 00` (idx 146) | `FF FF [FC] 00 00 00 7F FF` (idx 36) |
+| **cand 0** tail | `FF` (idle high) | **`00`** |
+| **cand 1** MISO, at diff | `00 00 [0F] FE 00 00 00 00` (idx 160) | `00 00 [30] 00 00 00 00 00` (idx 40) |
+| **cand 2** 8-pin, at diff | `2B 2B [23] 23 23 2B … 0B 0B` (idx 1_161) | `2B 2B [0B] 0B 0B 0B …` (idx 294) |
+
+**The window did widen as intended.** MISO transitions scaled with it almost exactly 4×:
+**30 → 124** on the 1-pin control, and **4 → 14** on the 8-pin channel 2. Activity is spread
+across the window rather than concentrated, which is consistent with your polling model.
+
+## 2. ⛔ THE SCK COUNTER DISAGREES WITH THE TOOL'S OWN RAW DUMP
+
+**cand 0 reports `transitions=1` in BOTH runs. Its own dump shows more than that, in a single
+16-byte window.**
+
+Run 1, `SLOW4`, cand 0 at `+36`:
+
+```
+$FF $FF [$FC] $00 $00 $00 $7F $FF
+       $FC = %1111_1100  -> a FALLING edge inside this byte
+       $7F = %0111_1111  -> a RISING edge inside this byte
+```
+
+That is **two transitions visible in sixteen bytes** — and the **tail is `$00` while the head is
+`$FF`**, so at least one further falling edge exists between them. **Minimum three. Reported:
+one.** Run 2 is the same shape: `[$F8] $00 …` is a falling edge, and the tail returns to `$FF`,
+so at least two. Reported: one.
+
+**This is not a rounding disagreement — it is the counter and the raw bytes describing different
+worlds, on the same candidate, in the same run.** The counter is not stuck at 1 generally
+(cand 1 returns 124), so it is specific, not global.
+
+**Why it matters more than a bad number:** *the entire verdict of this front rests on SCK's
+transition count.* "SCK never clocks" has been the finding for two sessions, and it is read off
+the one counter now shown to under-report on that exact candidate. **Until it is fixed, no
+SCK-based conclusion from this instrument is safe** — and this is the fifth counter/criterion
+defect in this file's history (band finder, parallel-vs-serial unpacking, floating-pin criterion,
+sentinel-bound question, now this).
+
+## 3. That said — SCK really is not densely clocking, on independent evidence
+
+The conclusion survives, because **the 8-pin path does not use `serialTransitions()`** — it counts
+parallel channels directly, and it agrees:
+
+- Busiest channel is **2 (MISO)**, not 5 (SCK), in both runs.
+- The 8-pin raw bytes hold SCK steady for long runs: `$2B` (bit5=1) for 14 consecutive samples at
+  `+1_161`, then `$0B` (bit5=0). At `SLOW4`, `$0B` repeats 14 times unbroken.
+
+An hp=7 clock has a 7-sysclk half-period; these are steady states lasting far longer. **So SCK is
+parked, not clocking — confirmed by a path that does not depend on the suspect counter.**
+
+## 4. ⚠ The burst is STILL not in the window at 374 µs — the timing model needs revision
+
+Your model put the dense 512-byte streamer burst at ~164 µs, starting after CS and past the
+93.6 µs window; `SLOW4` was meant to reach it. **It does not.** In run 1, head, `+1024` and tail
+are all idle for every candidate, and the only activity is the sparse edges above.
+
+Offered as reasoning: **the driver may cycle CS more than once per `readSectorRaw`** — command,
+response polling, then the data phase — and the trigger fires on the **first** CS-fall. The
+dumps fit that: cand 2 at `+1_161` shows **MOSI** dropping (`$2B`→`$23`, bit 3) for three samples
+before SCK moves at all, which is the shape of command bits going out, not a data burst. If the
+data phase follows a later CS cycle, no widening of the window from the first fall will ever
+reach it. Trigger on the *nth* CS-fall, or on sustained SCK activity, would discriminate — source,
+so yours.
+
+## 5. Minor — the difference dump reads one byte out of bounds
+
+cand 5's differing index is 1, and its context dump prints **`$00 $FF [$2B]`** while its own head
+dump shows byte 0 = `$FF`. The `$00` is `capBuf[-1]` — the two-bytes-of-context reach goes below
+the buffer when the index is < 2. Cosmetic here, but it is a real OOB read.
+
+## 6. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / **`842c964`** — driver and roster **unmoved** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **2**, both read-only, both clean `END_SESSION`, exit 0, run in the order set |
+| Writes | **none** · Guard violations **0** · stages **4** across the board |
+| Hard stops raised | **0** — §2 is an instrument finding, not a stop; the run completed and its raw data is trustworthy |
+| Bounce count | **1**, unchanged |
+| Brief validation | **ACCEPTED** — SHAs verified, both runs as specified, and the dump-at-index you added is what exposed §2 |
+
+**NEXT CARD: retain `$7E65_0771` (SanDisk Extreme A2), seated.**
+
+**Owed to the container:** `serialTransitions()` under-reporting on cand 0 (§2) — it is the
+number this front's verdict rests on; the timing model now that 374 µs still misses the burst
+(§4); and the one-byte OOB in the context dump (§5). Still outstanding from earlier: regression
+coverage for `61c4811` and a re-parade before certification.
