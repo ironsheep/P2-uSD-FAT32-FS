@@ -106,27 +106,38 @@ CON
 #endif
     DEBUG_BAUD  = 2_000_000
 
-    ' *** THE EXTERNAL HEADER IS THE ONLY PLACE THE EDGE COUNTER CAN LIVE. ***
-    ' Session 72: the AAAA selector reaches only +/-1..3, so a counter watching SCK must sit
-    ' within three pins of it -- and on the Edge ONBOARD socket every such pin is committed:
-    ' P58/59/60 to MISO/MOSI/CS, and P62/63 to the PropPlug serial link this bench downloads
-    ' and captures over. There is no free neighbour of SCK there, which is why the counter came
-    ' back exactly zero six times: it was configured on the live serial pin.
+    ' *** WHERE THE EDGE COUNTER LIVES, AND WHY P63 IS THE ONBOARD CHOICE. ***
+    ' The AAAA selector reaches only +/-1..3, so a counter watching SCK must sit within three
+    ' pins of it. On the Edge ONBOARD socket that list is exhaustively P58/P59/P60 (the bus
+    ' itself), P62 and P63. P62 is out: it is the DEBUG TX pin, and every debug() call
+    ' reconfigures it as a serial transmitter -- which is what destroyed the session-72
+    ' counter before RDPIN could read it, and it was our own program that did it.
     '
-    ' The external header is P18-P21 -- ordinary GPIO with no boot-ROM role (see
-    ' DOCs/Research/SD-CARD-WEDGE-CASE-STUDY.md). P22 is +1 from SCK and clear of both the SD
-    ' group and the serial group, so the counter has a legal home there and nowhere else.
+    ' *** SO P63 IT IS, AND ITS RISK IS SHARED-PIN, NOT FATAL. *** It is the PropPlug RX
+    ' direction; Spin2 DEBUG is TX-only unless PC_KEY/PC_MOUSE is used and this instrument
+    ' uses neither, so nothing here reconfigures it. And the counter counts A, which is
+    ' ROUTED FROM P61 rather than being P63's own level, so host activity on P63 cannot
+    ' reach the count. Flagged, not assumed away.
+    '
+    ' P56/P57 are NOT committed -- they are high-impedance Schmitt-buffer inputs driving the
+    ' status LEDs, and the "LED" dip-switch can cut LED power outright. But they sit FOUR and
+    ' FIVE pins from SCK, out of AAAA's reach, so they cannot watch it whatever the wiring
+    ' says. They carry the MOSI and CS channels instead; see the EDGE_COUNTER arm.
+    '
+    ' The external header P18-P21 remains the conflict-free alternative -- ordinary GPIO with
+    ' no boot-ROM role (see DOCs/Research/SD-CARD-WEDGE-CASE-STUDY.md), with P22 at SCK+1 and
+    ' well inside the free P0-P55 range. Build -D SD_PINS_EXTERNAL to use it.
 #ifdef SD_PINS_EXTERNAL
     SD_CS   = 20
     SD_MOSI = 19
     SD_MISO = 18
     SD_SCK  = 21                                '  counter lands on P22: free
 #else
-    ' P2 Edge onboard SD slot -- EDGE_COUNTER will REFUSE here, by design
+    ' P2 Edge onboard SD slot -- EDGE_COUNTER watches SCK from P63 (rel-2)
     SD_CS   = 60
     SD_MOSI = 59
     SD_MISO = 58
-    SD_SCK  = 61                                '  counter would land on P62: PropPlug
+    SD_SCK  = 61                                '  SCK counter sits on P63, not P62
 #endif
 
     ' ---- Streamer capture configuration -------------------------------------------------
@@ -290,7 +301,6 @@ DAT
     ' stamps XINIT and WAITXFI-complete, the caller stamps either side of readSectorRaw. If the
     ' capture closes before the transfer opens, every rate and every anchor would miss it
     ' identically, which is exactly the pattern five configurations have produced.
-    cntPin      LONG    0                   ' silicon edge-counter pin, derived in go()
     capT0       LONG    0                   ' cog: at XINIT
     capT1       LONG    0                   ' cog: after WAITXFI
     rdT0        LONG    0                   ' caller: before readSectorRaw
@@ -422,42 +432,80 @@ PUB go() | status, hp, sckBit, csBit, mosiBit, misoBit, csIdx, period, nOk, nFai
     ' A 512-byte read is 4096 SCK cycles on its data phase alone. IF THIS COUNTER REPORTS
     ' ~4_096+ EDGES PER SECTOR READ, THE BURST WAS ALWAYS ON THE WIRE AND EVERY NEGATIVE ON
     ' THIS FRONT IS EXPLAINED.
-    ' *** THE COUNTER PIN IS DERIVED AND CHECKED, NEVER TYPED. ***
-    ' Session 72: P62 IS THE STANDARD P2 SERIAL / PROGRAMMING PIN, and this bench talks to the
-    ' board over a PropPlug at 2 Mbaud -- that is how every run is downloaded and every debug
-    ' line captured. I reconfigured it as a counter WHILE THE HOST WAS DRIVING IT. The banner
-    ' said "observes, never drives", which was true of the counter and said nothing about the
-    ' host driving from the other end. A pin under active external drive is not a free
-    ' observation post. Session 71's mirror sat on the same pin.
+    ' *** THREE COUNTERS AT ONCE. THE THIRD ONE IS THE CONTROL, AND IT IS THE POINT. ***
     '
-    ' The AAAA selector reaches only +/-1..3, so a counter watching SCK must sit within three
-    ' pins of it -- and on the Edge onboard socket EVERY such pin is committed: P58/59/60 to
-    ' MISO/MOSI/CS and P62/63 to the PropPlug. THERE IS NO FREE NEIGHBOUR OF SCK ON THAT SOCKET.
+    ' Board allocation, from Stephen:
+    '     P56, P57  DUAL SCHMITT-TRIGGER BUFFER INPUTS -- HIGH IMPEDANCE to the P2, driving a
+    '               status LED when the P2 line is high. The dip-switch marked "LED" cuts LED
+    '               power entirely if wanted. So these are NOT committed pins: they present a
+    '               high-Z load, and our counter never drives (TT=%00), so the LEDs simply
+    '               stay dark. THE EARLIER "ALTERNATIVE FUNCTION" OBJECTION IS WITHDRAWN.
+    '     P58..P61  MISO / MOSI / CS / SCK
+    '     P62, P63  PropPlug TX / RX
+    '     P0..P55   free user pins
     '
-    ' On the EXTERNAL header (P18-P21, ordinary GPIO with no boot-ROM role) P22 is +1 from SCK
-    ' and clear of both groups. So the pin is derived from SD_SCK and REFUSED if it lands
-    ' anywhere committed.
-    cntPin := SD_SCK + 1
-    if cntPin >= 56 or (cntPin >= 18 and cntPin <= 21)
-        debug("  *** EDGE COUNTER REFUSED: P", udec_(cntPin), " is a committed pin.")
-        debug("  *** P56-P63 carry the SD bus and the PropPlug serial link; P18-P21 carry")
-        debug("  *** the external SD bus. Build with -D SD_PINS_EXTERNAL and use the")
-        debug("  *** external adapter, where P22 is a free neighbour of SCK.")
-    else
-        pinclear(cntPin)                       '  reset before configure, per the smart-pin rule
-        WRPIN(cntPin, $7000_0000 | P_COUNT_RISES)  '  AAAA %0111 = relative -1 -> SCK; no P_OE
-        WXPIN(cntPin, 0)                       '  X=0: continuous totaliser
-        '  ORDER NOTE -- P2KB's two pages DISAGREE here, flagged by the bench rather than
-        '  blamed. p2kbArchSmartPins gives the universal order as DIRL -> WRPIN/WXPIN -> DIRH
-        '  -> WYPIN, "write Y AFTER enable", correct for EVERY mode. But
-        '  p2kbArchSmartPin01110CountAEdgesOptionalBDec's own PASM example puts wypin BEFORE
-        '  dirh. We follow the GENERAL page: Y[0]=0 is the reset default anyway, and the
-        '  trigger-mode hazard it warns about only bites the other way.
-        pinh(cntPin)                           '  DIRH: enable AFTER configure
-        WYPIN(cntPin, 0)                       '  Y[0]=0: count A edges only. Y AFTER enable.
-        debug("  *** EDGE COUNTER on P", udec_(cntPin), ": SCK's REAL edges, in silicon.")
-        debug("  *** No streamer, no TESTP, DIR=1 with NO P_OE -- observes, never drives.")
-        debug("  *** ~4_096+ per sector read means the burst was always on the wire.")
+    ' AAAA reaches -3..-1 and +1..+3 -- verified against p2kbArchSmartPins,
+    ' configuration_format.fields.aaaa: x001/x010/x011 = +1/+2/+3, x101/x110/x111 = -3/-2/-1.
+    '
+    ' *** AND THAT GEOMETRY, NOT ALLOCATION, IS WHAT DECIDES THE SCK OBSERVER. ***
+    ' P57 is FOUR pins from SCK and P56 is FIVE. BOTH ARE OUT OF AAAA'S REACH OF P61, and no
+    ' dip-switch changes that. Every pin that CAN see SCK is P58/P59/P60 (the bus itself),
+    ' P62 or P63. So P63 remains the only onboard observer of SCK -- now for a reason that
+    ' survives the correction, because it was never really about the LEDs.
+    '
+    ' What P56/P57 CAN reach is the rest of the bus, and that is worth having:
+    '     P57 -> P58 (+1) MISO   P57 -> P59 (+2) MOSI   P57 -> P60 (+3) CS
+    '     P56 -> P58 (+2) MISO   P56 -> P59 (+3) MOSI
+    '
+    ' *** BUT P62 IS EXCLUDED, AND WORKING OUT WHY EXPLAINS SESSION 72's EXACT ZERO. ***
+    ' P62 is the DEBUG TX pin. Spin2's DEBUG reconfigures it as a serial transmitter on EVERY
+    ' debug() call -- so our counter was set up and then destroyed by the very next line of
+    ' output, before RDPIN ever read it. That is a better account than "the host was driving
+    ' it": the host drives P63 (RX), not P62, and our OWN PROGRAM took P62 back.
+    '
+    ' P63 is the RX direction. Spin2 DEBUG is TX-only unless PC_KEY/PC_MOUSE is used, and this
+    ' instrument uses neither, so nothing here reconfigures P63. And the counter counts A --
+    ' which is ROUTED FROM THE NEIGHBOUR, not P63's own level -- so even a host idling or
+    ' driving P63 cannot affect what is counted.
+    '
+    ' *** SO P57 IS AIMED AT CS, AND THAT IS A POSITIVE CONTROL, NOT A SPARE CHANNEL. ***
+    ' Session 72's whole failure was that an exact zero on SCK could not be told apart from a
+    ' dead counter, and the verdict text picked the flattering reading. A control fixes that
+    ' STRUCTURALLY. CS IS PLAIN GPIO -- no smart pin on it at all, ever -- and it rises once
+    ' per transaction when the driver deselects. Its count is therefore SMALL, NON-ZERO and
+    ' PREDICTABLE, which is exactly what a calibration channel has to be.
+    '
+    ' Three channels now carry three different expected magnitudes, so the result is a
+    ' SIGNATURE rather than a single number:
+    '     P63 -> SCK  (rel-2)  expect ~4_096+   live P_TRANSITION smart pin, the open question
+    '     P56 -> MOSI (rel+3)  expect tens      P_SYNC_TX, disabled during the streamer burst
+    '     P57 -> CS   (rel+3)  expect ~1        plain GPIO -- THE CONTROL
+    '
+    ' Read it as a set, and it decides between the three live accounts on its own:
+    '     all three zero          -> the COUNTER MECHANISM is dead. Measures nothing.
+    '     CS/MOSI real, SCK zero  -> counters work and SCK GENUINELY READS ZERO through AAAA,
+    '                                which would be a finding about P_TRANSITION's read state.
+    '     SCK ~4_096+             -> the burst was always on the wire, and every streamer
+    '                                negative in sessions 51-70 is explained.
+    ' NOTE THE MIDDLE ROW. It is the one session 72 could not have reached, and the reason
+    ' the control is here.
+    '
+    ' Safety: TT=%00 throughout. p2kbArchSmartPins, non_dac_smart_pin_modes: "x0 = disabled
+    ' regardless of DIR", and which_modes_need_p_oe lists counters under "not_needed". DIRH
+    ' enables the counter WITHOUT enabling output. These observe and cannot drive.
+    startCounter(63, $6000_0000)                '  rel-2 -> P61 SCK   <<< THE ONE THAT MATTERS
+    startCounter(56, $3000_0000)                '  rel+3 -> P59 MOSI
+    startCounter(57, $3000_0000)                '  rel+3 -> P60 CS    <<< THE CONTROL
+    debug("  *** EDGE COUNTERS, mode %01110, silicon. AAAA checked against p2kbArchSmartPins.")
+    debug("  ***   P63 -> SCK  (rel-2)  expect ~4_096+   -- the open question")
+    debug("  ***   P56 -> MOSI (rel+3)  expect tens")
+    debug("  ***   P57 -> CS   (rel+3)  expect ~1        -- THE CONTROL: plain GPIO, no")
+    debug("  ***      smart pin ever, so a real count here proves the MECHANISM is alive.")
+    debug("  *** P62 DELIBERATELY EXCLUDED -- it is the DEBUG TX pin and every debug() call")
+    debug("  *** reconfigures it, which is what returned exactly zero in session 72.")
+    debug("  *** P56/P57 are high-Z Schmitt buffer inputs; TT=%00 means we never drive them,")
+    debug("  *** so the LEDs stay dark. The 'LED' dip-switch can cut their power if wanted.")
+    debug("  *** All three zero = dead mechanism. CS alive + SCK zero = a real finding.")
     debug(" ")
 #endif
 
@@ -989,7 +1037,7 @@ PRI waitCapture(msLimit) : ok | deadline
         capCog := 0
 
 
-PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, secErr, edgeBefore, edgeAfter, nWritten, nExpect, nSent, tmpMode
+PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, secErr, edgeBefore, edgeAfter, csBefore, csAfter, mosiBefore, mosiAfter, nWritten, nExpect, nSent, tmpMode
 ' *** MEASURE THE ENCODING INSTEAD OF ASSERTING IT. ***
 '
 ' Three passes of this instrument failed on mode-word encoding -- impossible stats, then a
@@ -1079,13 +1127,17 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, secErr, edgeBef
         armCapture(@capBuf, CAP_SAMPLES)
         triggerCapture()
 #ifdef EDGE_COUNTER
-        edgeBefore := RDPIN(cntPin)
+        edgeBefore := RDPIN(63)
+        mosiBefore := RDPIN(56)
+        csBefore   := RDPIN(57)
 #endif
         rdT0 := GETCT()
         sec  := sd.readSectorRaw(PROBE_SECTOR, @secBuf)
         rdT1 := GETCT()
 #ifdef EDGE_COUNTER
-        edgeAfter := RDPIN(cntPin)
+        edgeAfter := RDPIN(63)
+        mosiAfter := RDPIN(56)
+        csAfter   := RDPIN(57)
 #endif
         secErr := sd.error()
 #ifdef CS_CENSUS
@@ -1195,8 +1247,10 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, secErr, edgeBef
         else
             debug("    read OK (status 0) -- a data phase DID occur on this transaction")
 #ifdef EDGE_COUNTER
-        debug("    *** SILICON EDGE COUNT across this read: ", udec_(edgeAfter - edgeBefore), ...
-              " SCK rising edges ***")
+        debug("    *** SILICON EDGE COUNTS across this read ***")
+        debug("      P63 -> SCK  : ", udec_(edgeAfter - edgeBefore), zstr_(edgeAfter == edgeBefore ? @cDead : @cLive))
+        debug("      P56 -> MOSI : ", udec_(mosiAfter - mosiBefore), zstr_(mosiAfter == mosiBefore ? @cDead : @cLive))
+        debug("      P57 -> CS   : ", udec_(csAfter - csBefore), zstr_(csAfter == csBefore ? @cDead : @cLive), zstr_(@cCtl))
         ' *** AN EXACT ZERO IS NOT A MEASUREMENT. ***
         ' Session 72: this printed the "still tens" verdict ON A ZERO and concluded the streamer
         ' would be exonerated. NOTHING IS EXONERATED BY A ZERO. A command frame alone should
@@ -1207,10 +1261,19 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, secErr, edgeBef
         ' Seventh instance of this front's signature defect, and the same shape as the sixth:
         ' a guard fired and the verdict text gave back what it protected. The rule now applies
         ' to DERIVED VERDICTS, not just to printed values.
-        if edgeAfter - edgeBefore == 0
-            debug("    >>> *** EXACTLY ZERO -- THE COUNTER NEVER COUNTED. ***")
-            debug("    >>> A command frame alone should give ~48. This is an instrument")
-            debug("    >>> failure, NOT a silent bus, and it exonerates nothing.")
+        ' *** THE CONTROL IS READ FIRST, AND IT GATES THE SCK VERDICT. ***
+        ' Without this branch an SCK zero has two readings and no way to choose. With it,
+        ' the CS channel answers "is the mechanism alive?" BEFORE anything is concluded
+        ' about SCK -- which is the discrimination session 72 did not have.
+        if csAfter - csBefore == 0 and mosiAfter - mosiBefore == 0 and edgeAfter - edgeBefore == 0
+            debug("    >>> *** ALL THREE COUNTERS ZERO -- THE MECHANISM IS DEAD. ***")
+            debug("    >>> CS is plain GPIO and MUST rise on deselect. Zero there means the")
+            debug("    >>> counters never ran. THIS RUN MEASURED NOTHING and exonerates nothing.")
+        elseif edgeAfter - edgeBefore == 0
+            debug("    >>> *** SCK EXACTLY ZERO WHILE THE CONTROL IS ALIVE. ***")
+            debug("    >>> The counters DO work, so this is not an instrument failure -- it")
+            debug("    >>> says SCK's read state does not reach AAAA while P_TRANSITION runs.")
+            debug("    >>> That is a FINDING about the smart pin, and it is a P2KB gap.")
         elseif edgeAfter - edgeBefore > 3000
             debug("    >>> THE BURST IS ON THE WIRE. Every streamer negative on this front is")
             debug("    >>> explained by the smart pin corrupting the SCK channel.")
@@ -1887,6 +1950,9 @@ DAT
     cn5         BYTE    "16P WFWORD base 48  (no overlap)", 0
     sawBus      BYTE    "   <<< SAW THE BUS", 0
     sawNothing  BYTE    "   (nothing)", 0
+    cDead       BYTE    "   *** EXACTLY 0 -- COUNTER DEAD, not a silent wire ***", 0
+    cLive       BYTE    "   (counter alive)", 0
+    cCtl        BYTE    "   <- CONTROL: plain GPIO, must be non-zero", 0
     isBurst     BYTE    "   <<< THE BURST -- ANCHOR HERE", 0
     isFrame     BYTE    "   (command frame)", 0
     censFull    BYTE    "  (COMPLETE)", 0
@@ -1905,3 +1971,16 @@ DAT
     nmMosi      BYTE    "MOSI", 0
     yesStr      BYTE    "MATCH", 0
     noStr       BYTE    "no", 0
+
+
+PRI startCounter(pin, aRoute)
+' Bring up one silicon edge counter on an observer pin, routed to a neighbour.
+' TT=%00 means output stays DISABLED regardless of DIR, so this observes and never drives.
+' Order follows p2kbArchSmartPins' universal sequence -- see the ORDER NOTE where AMBIGUOUS-5
+' is recorded: the %01110 mode page's own example disagrees with the general page.
+
+    pinclear(pin)                               '  reset before configure
+    WRPIN(pin, aRoute | P_COUNT_RISES)          '  A routed from the neighbour; no P_OE
+    WXPIN(pin, 0)                               '  X=0: continuous totaliser
+    pinh(pin)                                   '  DIRH: enable AFTER configure
+    WYPIN(pin, 0)                               '  Y[0]=0: count A edges only, Y AFTER enable

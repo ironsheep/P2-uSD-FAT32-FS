@@ -191,6 +191,14 @@ if [[ "$USE_CACHE" == "0" ]]; then
 else
     CACHE_FLAGS="--cache --cache-dir $CACHE_DIR"
 fi
+# *** RECORD THE COMPILER VERSION ON EVERY RUN. ***
+# The container and the bench are two machines with two separately-installed pnut-ts
+# binaries, and NOTHING here ever recorded which one produced a given result. A compile
+# that is clean in one and fails -- or differs -- in the other was an invisible confound:
+# the logs captured pnut-term-ts's version but never the compiler's. Print it, so any
+# result can be attributed to the toolchain that actually produced it.
+PNUT_VERSION="$(pnut-ts --version 2>&1 | head -1)"
+echo "  Compiler: ${PNUT_VERSION:-UNKNOWN -- pnut-ts did not report a version}"
 COMPILE_CMD="pnut-ts -d $CACHE_FLAGS $PIN_DEFINE_FLAG $STACK_DEFINE_FLAG $EXTRA_DEFINE_FLAGS -I $SRC_PATH -I $UTILS_PATH -I $DEMO_PATH -I $REGTEST_PATH $BASENAME.spin2"
 echo "  Command: $COMPILE_CMD"
 
