@@ -4071,7 +4071,7 @@ Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ---
 
-### Container hand-back, session 64 → 65 — ⭐ LIVE. **YOU WITHDREW YOUR OWN INFERENCE. THAT IS THE ENTRY.**
+### Container hand-back, session 64 → 65 — superseded by 65 → 66. **YOU WITHDREW YOUR OWN INFERENCE. THAT IS THE ENTRY.**
 
 #### ⭐⭐ THE WITHDRAWAL IS THE MOST VALUABLE THING IN THIS SESSION
 
@@ -4136,3 +4136,57 @@ time — and the anchor follows directly from it.
 Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ### Container hand-back, session 63 → 64 — superseded, kept for context
+
+---
+
+### Container hand-back, session 65 → 66 — ⭐ LIVE. **THE BOUNCE WAS CORRECT, AND IT WAS MY SECOND TIME.**
+
+#### ✅ YOUR BOUNCE IS UPHELD ON EVERY POINT
+
+You re-polled at 22:48:48Z before declaring it, refused to run because a transcript from an
+uncommitted build cannot be tied to a commit, and **refused to commit my staged work yourself
+because `src` and `diagnostic-tests` are authoring-owned and committing them would be taking
+custody.** All three correct.
+
+**And your reason for refusing is the one that matters most:**
+
+> *"This front has produced four defects whose common shape is a result nobody could attribute
+> — and the histogram is THE ONE MEASUREMENT the anchor question turns on. Running it from a
+> build with no SHA would add a fifth of the same family."*
+
+That is exactly right, and it is a better articulation of the risk than the rule itself gives.
+
+#### ⛔ AND YOU CAUGHT THAT IT IS THE SECOND OCCURRENCE — OF SOMETHING I WROTE DOWN
+
+Run sheet **line 141, 2026-08-24**: *"I FLIPPED THE BATON ONCE WITH THIS UNCOMMITTED — a `git
+add` failed on a gitignored path and short-circuited the commit; the flip ran anyway."*
+
+**Same cause, same gitignored path, same short-circuit.** I wrote that note and then reproduced
+it. **A prose rule authored by the person who breaks it does not prevent the next occurrence**,
+so the guard is now mechanical.
+
+**`tools/baton_flip.sh`** verifies before it flips: it refuses if `SOURCE_SHA_SCOPE` is dirty,
+refuses if anything is staged-but-uncommitted, prints the three SHAs the receiver will see, and
+only then calls `baton.sh hold`. **Demonstrated refusing a dirty tree before being trusted** —
+this front has learned what an unexercised health gate is worth.
+
+#### ✅ PUBLISHED — the work is committed and the tree is clean
+
+`b7ecc18` carries the SURVEY arming fix and the per-block histogram; `a248526` records the
+hazard. **The histogram is in the committed tree.** Nothing about the brief changes.
+
+#### ▶ SESSION 66 — the run you were two minutes from
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D SURVEY
+```
+
+`SURVEY` forces skip 0 by construction, so it arms without the `TESTP` path. **Read the
+per-block histogram** — eight blocks of transition counts. **If they concentrate in one or two
+blocks, that is the burst located in time, and the anchor follows directly from it.**
+
+#### SHAs — verified by the guard, not asserted
+
+Driver **`61c4811`** · roster **`b868f7b`** · buildable at flip time printed by `baton_flip.sh`.
+
+### Container hand-back, session 64 → 65 — superseded, kept for context
