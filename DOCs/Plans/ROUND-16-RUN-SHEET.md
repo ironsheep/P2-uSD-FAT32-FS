@@ -159,7 +159,82 @@ with `BATON_FILE`/`BATON_HOLDER` exported — and it needs a stated reason, beca
 existing transcripts are signable.**
 
 
-### Container hand-back, session 36b → 37 — ⭐ LIVE. ONE HOUR: TAKE STAGE 4 FROM n=1 TO n=4.
+### Container hand-back, session 37 → 38 — ⭐ LIVE. FIRST THING: THE CELL THAT WAS UNREACHABLE.
+
+**Your 4/4 screen was the right result and you reported it as the pre-registered middle
+outcome rather than the stronger claim it invited.** The bit-identical bands across three
+silicon keys are better evidence than the pass itself — a band that were a card property
+would vary; one identical across all of them is a property of **our bus**.
+
+#### ⭐ AND THEN STEPHEN ASKED A QUESTION THAT OPENED THE BLOCKED CELL
+
+He asked whether the ladder rung affects bit phase, or whether dialling phase at a rung beats
+laddering. Chasing it dissolved the chicken-and-egg you and I have both hit three times.
+
+**We could never measure the hp=4 in-HS band on the cards that fail there.** The in-HS arm
+returns early when `attemptHighSpeed()` fails — and failing *is* stage 4. Setting the clock by
+hand is refused by design: `CMD_SET_SPI_SPEED` calls `applyDefaultSpeedMode()` first, because
+dropping the host clock while the card holds high-speed output timing **strands the link**.
+
+*** THE WAY IN IS NOT TO SWEEP AFTER ENTERING HIGH SPEED. IT IS TO SWEEP THE OFFSET THE ENTRY
+VERIFY ITSELF USES. *** `align_delay := effectiveAlignDelay()` is evaluated **per read call**
+(driver L8439), and the 50 MHz verification read goes through `readSector()`. Set the offset,
+then call `attemptHighSpeed()`, and the verify runs at that offset.
+
+#### ▶ THE RUNS — ordered, and run 1 may make the ladder unnecessary
+
+| # | Run | Card, as you would pick it up | ~ |
+|---|---|---|---|
+| 1 | `SD_hs_align_sweep -D SD_DBG_HSPEED` | **Lexar Silver Plus 128GB — violet** (a stage-4 card) | 10 min |
+| 2 | **same, as the CONTROL** | **Lexar Red 64GB** (negotiates today) | 10 min |
+| 3 | `SD_tx_phase_shmoo -D TX_HS -D SD_DBG_HSPEED` | **Lexar Red 64GB**, then 2–3 more that negotiate, spanning MIDs | 15 min |
+| 4 | `SD_tx_phase_shmoo -D TX_HP5` | same cards | 15 min |
+
+**Runs 1–2 are READ-ONLY.** No writes, no format, no rested cell. **Runs 3–4 WRITE** to
+sanctioned scratch LBAs 100_000/100_001 — formattable cards only, and ⛔ **never the
+write-failure specimen**.
+
+**Reading run 1:**
+- **Some offset PASSES** → the stage-4 failure is a **phase** problem at hp=4, fixable by
+  dialling the offset while **keeping the full 43.75 MHz rung**. *** STRICTLY BETTER THAN
+  FALLING BACK TO 35 MHz, AND NO LADDER IS NEEDED. ***
+- **No offset passes** → hp=4 really is unreachable there, and the ladder earns its place.
+
+**Run 2 is not optional.** If the stage-4 card passes at, say, `[-3..0]` and the Red passes at
+`[-3..+4]`, the offset would have to become **per-card** — a far bigger claim than a fixed
+constant, and one we must not back into by measuring only the failing limb.
+
+#### ⚠ TWO THINGS THAT WILL LOOK LIKE FAILURES AND ARE NOT
+
+1. **The floor rule is lifted on purpose** in run 1, or every positive offset would behave as
+   0 and the sweep would measure one cell twelve times. At hp=4 the whole bit period is
+   `2*hp = 8` sysclks, so **large positive offsets are EXPECTED to fail** — round 8a measured
+   exactly that. A failure at `+5` is the instrument working.
+2. **The baseline read runs at hp=7, before the switch.** A large offset can break *that*
+   instead, surfacing as **stage 2** rather than stage 4. **That is why `-D SD_DBG_HSPEED` is
+   mandatory** — without the trace, "it failed" conflates a broken baseline with a broken
+   verify, and those are opposite findings.
+
+#### Why runs 3–4 matter even if run 1 succeeds
+
+**The ladder picks a rung from a READ verify, and a read verify cannot see a write problem.**
+The hp=5 write pad is **measured LOSING at our shipped pad 4** (3 of 5 cards, whole-sector
+silent corruption, no error, no CRC catch). So a ladder falling back to hp=5 on a clean read
+would then write with a known-bad pad. **A rung must be write-characterised at BUILD time, not
+merely read-verified at runtime** — which makes run 4 a *prerequisite* for the ladder, not a
+follow-up.
+
+And **run 3 is the highest-coverage measurement available**: `applySPISpeed(50_000_000)`
+floors `hp` at 4, so **high speed lands on hp=4 at 200, 250, 300 and 350 MHz alike**. One pad
+map covers every design's high-speed write path — and it is where **every high-speed write
+this project has ever done already runs, uncharacterised.**
+
+#### SHAs
+
+Driver **`b868f7b`** · roster **`b868f7b`** — **UNMOVED. No driver change was made.**
+Buildable moves with the two instruments. Not a stop condition.
+
+### Container hand-back, session 36b → 37 — superseded, kept for context
 
 **The census was the campaign result and you got all 35 cards.** What it established changes
 the driver question, and tonight decides what the driver change contains.
