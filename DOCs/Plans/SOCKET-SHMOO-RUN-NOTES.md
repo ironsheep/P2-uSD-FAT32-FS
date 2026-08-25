@@ -10477,3 +10477,121 @@ must never be presented as the card's brand. Both are now recorded with brand **
 | Tree | clean |
 | Label pass | ✅ **10 / 10 closed**; 5 live-verified, 5 on report |
 | Owed container-side | apply labels to card records; fix Maxwell→**Maxell**; correct #7's name; record #17/#18 as two silicon keys, not a pair |
+
+---
+
+# BENCH SESSION 37 — 2026-08-24/25 — ✅ **STAGE-4 SCREEN: 4 / 4, BIT-IDENTICAL.**
+# THE RUNG LADDER IS **WORTH BUILDING** — AND IT IS A SCREEN, NOT PROOF
+
+**Side: EXECUTING agent (Darwin).** **⚠ SUPERSEDES `BENCH SESSION 36b` as the entry point.**
+
+Driver `b868f7b`, roster `b868f7b`, buildable `951821d` — all unmoved; **no source touched by
+bench**. Tree clean. **Every arm read-only**: no writes, no formats, no rested cell spent, no
+format permission in play on any card.
+
+## 1. ✅ THE SCREEN — ALL FOUR STAGE-4 CARDS, IDENTICAL AT BOTH RUNGS
+
+Each card identity confirmed by a live `SD_card_identify` read before its arms ran, so every
+band is attributed to a card the driver actually read.
+
+| card | silicon key | hp=5 (35_000 kHz) | hp=6 (29_166 kHz) |
+|---|---|---|---|
+| Silver Plus unmarked `$300E_D3B0` *(session 31)* | `$AD_LX128_2.2` | `[1..9]` w=9 c=5 | `[0..10]` w=11 c=5 |
+| Amazon Basics 64GB `$3584_1E2E` | `$AD_USD00_2.0` | `[1..9]` w=9 c=5 | `[0..10]` w=11 c=5 |
+| Lexar Blue 128GB `$3449_0F1E` | `$C9_MSSD0_6.1` | `[1..9]` w=9 c=5 | `[0..10]` w=11 c=5 |
+| Silver Plus violet `$300E_D10C` | `$AD_LX128_2.2` | `[1..9]` w=9 c=5 | `[0..10]` w=11 c=5 |
+
+**Production `align_delay_offset = 5` is DEAD CENTRE of all eight bands.** Both sample modes
+agree in every arm. All eight runs exit 0.
+
+### ⭐ The identicalness is itself the finding
+
+**Four cards, three silicon keys, two vendors, two capacities — and the bands do not differ
+by a single tick.** A band that were a property of the *cards* would vary across three
+silicon keys. One that is bit-identical across all of them is a property of **our bus and our
+driver**, measured through four different cards.
+
+That is independent corroboration of the census conclusion by a completely different
+instrument: **the hp=4 failure is ours, not theirs.**
+
+## 2. ⚠ THE PRE-REGISTERED READING — HONOURED EXACTLY
+
+The container pre-registered three outcomes. This is the middle one, and I am reporting it as
+written rather than as the stronger claim it invites:
+
+> **Wide band centred on our `+5`, 4/4 → the ladder is WORTH BUILDING — not proven.**
+
+*** A CLEAN hp=5 BAND IN DEFAULT MODE DOES NOT PROVE hp=5 WORKS INSIDE HIGH-SPEED MODE. ***
+`SPI_35M` reaches 35 MHz by **setting the clock**, leaving the card in default speed mode; the
+ladder would run hp=5 **inside** HS mode, where the card's own output timing differs by
+definition. This is the same distinction that inverted round 9c and that the driver records
+against hp=4.
+
+**And this session did not break the chicken-and-egg.** `SPI_43M_HS` is the in-HS arm and it
+returns early when `attemptHighSpeed()` fails — which is what stage 4 *is*. **Proof is the
+feature itself**: retry the verify at hp=5 after hp=4 fails.
+
+**Verdict withheld per §3.** What the bench measured is that all four cards read cleanly at
+both intermediate rungs at the offset we already ship, with margin on both sides.
+
+## 3. Run 1 — the write-failure specimen, read-only, and it closed three things
+
+**`$0000_0E2F`** (unmarked Gigastone Camera Plus 64GB), `initCardOnly()` only — its on-disk
+write-failure evidence is untouched.
+
+### 3a. ⭐ D1 — THE SAME CARD AGAINST ITSELF, WEDGED vs HEALTHY
+
+| state | raw MISO after flush | `flush_extra` | `cmd0_resp` |
+|---|---|---|---|
+| **wedged** (session 19, this card) | 1 | **0** | 0 |
+| **healthy** (tonight, this card) | 1 | **0** | 1 |
+
+**Both discriminator fields are IDENTICAL across the card's own wedged and healthy states.**
+The only field that moves is `cmd0_response` — which `initCard()` already uses to return
+`E_NO_CARD`. Every prior argument was cross-card or cross-session; **this is one physical card
+against itself**, and it leaves the discriminator nowhere to stand.
+
+### 3b. The write-protect hypothesis is DEAD
+
+`perm_wp=0 tmp_wp=0` — **the CSD write-protect bits are CLEAR** on the write-failure
+specimen. The run sheet listed them as a possible root cause "never checked". Now checked, and
+they are not it.
+
+### 3c. It negotiates high speed, and its record debt is closed
+
+`hs_ok=1, hs_active=1, hs_hz=43_750_000, crc_hs=0/0`. **The card that fails writes has no
+high-speed problem at all.** All five `REG-` lines captured, all six raw reads `ok=1`.
+
+### 3d. ⚠ Anomaly recorded, not explained — a 19.8 ms first read
+
+`C4: read us A(512/32K)=19_821/16_220  B=754/16_068  C=684/11_500`
+
+**Its first 512 B read took 19_821 µs — roughly 26× the 754 µs it managed moments later, and
+~20× the ~1 ms every other card in 35 needed for its first range.** I am not explaining it; a
+first-access stall on the one specimen that fails writes is suggestive and belongs on the
+record rather than in a summary.
+
+## 4. `pnut-term-ts` v1.0.5 — the crash is FIXED, on the case that found it
+
+`SD_phase_sweep_test` crashed v1.0.4 **deterministically 4/4** in session 31
+(`Cannot read properties of null (reading 'getCurrentBaudRate')`), including an isolated run.
+Tonight it ran **eight times on that exact vehicle, exit 0 every time, no crash.** Confirmed
+on the reproducer, not merely "not seen".
+
+## 5. State — and this decides tomorrow
+
+| Item | State |
+|---|---|
+| Baton | **flipped to container** |
+| Driver / roster / buildable | `b868f7b` / `b868f7b` / `951821d` — unmoved |
+| Tree | clean |
+| Screen | ✅ **4/4 identical**, ladder **worth building**, NOT proven |
+| Bounce count | **1**, unchanged |
+
+**Per the container's own fork:** ladder supported → the driver changes, coverage is written,
+the bench re-parades, and *then* the throughput sweep. **A sweep taken before that change is
+void as certification**, so tomorrow is not simply the sweep. That call is the container's and
+Stephen's, not the bench's.
+
+**Not run tonight, correctly:** the six new Lexar Reds (off critical path, one-shot write
+cells deserve an unhurried slot), and the throughput sweep.
