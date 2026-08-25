@@ -237,7 +237,10 @@ PUB go() | status, hp, sckBit, csBit, mosiBit, misoBit, csIdx, period, nOk, nFai
     ' ---- PROOF-1: the time base ---------------------------------------------------------
     period := sckPeriod(sckBit)
     debug("  ---------------- PROOF-1: time base ----------------")
-    debug("    measured SCK period = ", udec_(period), " sysclks   expected ", udec_(hp * 2))
+    if period < 0
+        debug("    SCK period NOT MEASURABLE -- no complete run in the capture window")
+    else
+        debug("    measured SCK period = ", udec_(period), " sysclks   expected ", udec_(hp * 2))
     if period == hp * 2
         debug("    PROOF-1 PASS -- sample rate and time base confirmed")
         nOk++
@@ -277,10 +280,16 @@ PUB go() | status, hp, sckBit, csBit, mosiBit, misoBit, csIdx, period, nOk, nFai
     debug("  ================ PROOF SUMMARY ================")
     debug("    passed=", udec_(nOk), "  failed=", udec_(nFail))
 #ifdef WRONG_BASE
+    ' Session 40: PROOF-4 came back UNINFORMATIVE because the right-base arm failed too,
+    ' so "the wrong base failed" discriminated nothing. State the dependency instead of
+    ' claiming a pass the run cannot support.
     if nFail > 0
-        debug("    PROOF-4 PASS -- the wrong base was DETECTED. Checks are not vacuous.")
+        debug("    Wrong base was DETECTED (failed as intended).")
+        debug("    *** PROOF-4 IS ONLY MEANINGFUL IF THE RIGHT-BASE ARM PASSED. ***")
+        debug("    *** Run the no-flag arm first. If BOTH arms fail, this proves     ***")
+        debug("    *** nothing -- a broken instrument fails at every base.           ***")
     else
-        debug("    *** PROOF-4 FAIL -- a deliberately wrong base passed. ***")
+        debug("    *** PROOF-4 FAIL -- a deliberately wrong base PASSED. ***")
         debug("    *** Every green result from this instrument is meaningless. ***")
 #else
     if nFail == 0
@@ -335,15 +344,32 @@ PRI captureLanded() : landed | i, n
 ' Channel identification -- signatures, not assumptions
 ' -------------------------------------------------------------------------------------------
 
-PRI classifyChannels(hp) | b, i, prev, cur, trans, run, minRun, maxRun, firstLo
+PRI classifyChannels(hp) | b, i, prev, cur, trans, run, minRun, maxRun, firstLo, nInterior
+
+' RUN STATISTICS ARE ONLY DEFINED FOR INTERIOR RUNS.
+'
+' Session 40 Phase P failed here and the transcript said why: every static bit reported
+' minRun=32_768 with maxRun=0, which is arithmetically impossible and so obviously a
+' reporting bug rather than a measurement. It was: for a bit with NO transitions the
+' recording branch never executed, so both left their initialisers untouched and got
+' printed raw as though measured.
+'
+' Two more defects in the same loop: the run AFTER the last transition was never counted,
+' and the run BEFORE the first transition was counted even though the capture window
+' truncates it. A truncated run is not a run -- including either one corrupts minRun,
+' which is exactly the quantity the SCK half-period test depends on.
+'
+' So: count only runs bounded by a transition on BOTH sides, and when there are none,
+' SAY the statistics are undefined instead of printing an initialiser.
 
     repeat b from 0 to 7
-        trans   := 0
-        run     := 0
-        minRun  := CAP_SAMPLES
-        maxRun  := 0
-        firstLo := -1
-        prev    := (capBuf[0] >> b) & 1
+        trans      := 0
+        run        := 1                         '  the first sample is already one sample
+        minRun     := CAP_SAMPLES
+        maxRun     := 0
+        nInterior  := 0
+        firstLo    := -1
+        prev       := (capBuf[0] >> b) & 1
 
         repeat i from 1 to CAP_SAMPLES - 1
             cur := (capBuf[i] >> b) & 1
@@ -351,37 +377,50 @@ PRI classifyChannels(hp) | b, i, prev, cur, trans, run, minRun, maxRun, firstLo
                 run++
             else
                 trans++
-                if run > 0
+                if trans > 1                    '  skip run #1: truncated by the window start
+                    nInterior++
                     if run < minRun
                         minRun := run
                     if run > maxRun
                         maxRun := run
-                run := 0
+                run := 1
                 if cur == 0 and firstLo < 0
                     firstLo := i
             prev := cur
+        '  the trailing run is truncated by the window end -- deliberately NOT counted
 
         chTrans[b]   := trans
-        chMinRun[b]  := minRun
-        chMaxRun[b]  := maxRun
         chFirstLo[b] := firstLo
+        if nInterior > 0
+            chMinRun[b] := minRun
+            chMaxRun[b] := maxRun
+        else
+            chMinRun[b] := -1                   '  UNDEFINED, and printed as such
+            chMaxRun[b] := -1
 
-        ' Signature rules, in order of specificity:
-        '   no transitions at all      -> a pin nobody is driving (P62/P63, or wrong base)
-        '   many transitions, minimum run == hp -> SCK (half period is hp sysclks)
-        '   very few transitions, huge low run  -> CS
-        '   everything else with SCK-scale runs -> a data line
+        '  Signature rules. A clean periodic clock has EVERY interior run identical, so
+        '  minRun == maxRun is a far stronger SCK test than minRun alone -- and when it
+        '  holds but the value is not hp, that is PROOF-1 failing informatively rather
+        '  than a misclassification.
         if trans == 0
             chKind[b] := CH_STATIC
-        elseif trans > 20 and minRun == hp
+        elseif nInterior == 0
+            chKind[b] := CH_UNKNOWN
+        elseif trans > 20 and minRun == maxRun
             chKind[b] := CH_SCK
         elseif trans <= 4 and maxRun > (hp * 16)
             chKind[b] := CH_CS
         else
             chKind[b] := CH_DATA
 
-        debug("    bit ", udec_(b), " (P", udec_(CAP_BASE + b), ")  trans=", udec_(trans), ...
-              "  minRun=", udec_(minRun), "  maxRun=", udec_(maxRun), "  -> ", zstr_(kindName(chKind[b])))
+        if nInterior > 0
+            debug("    bit ", udec_(b), " (P", udec_(CAP_BASE + b), ")  trans=", udec_(trans), ...
+                  "  interior=", udec_(nInterior), "  minRun=", udec_(minRun), ...
+                  "  maxRun=", udec_(maxRun), "  -> ", zstr_(kindName(chKind[b])))
+        else
+            debug("    bit ", udec_(b), " (P", udec_(CAP_BASE + b), ")  trans=", udec_(trans), ...
+                  "  interior=0  run stats UNDEFINED (no complete run in window)", ...
+                  "  -> ", zstr_(kindName(chKind[b])))
 
 
 PRI kindName(k) : p
@@ -402,7 +441,12 @@ PRI findKind(k) : idx | b
 
 PRI sckPeriod(sckBit) : period
 ' Full SCK period = two half-periods. minRun is the measured half-period in sysclks.
-    period := chMinRun[sckBit] * 2
+' Returns -1 when the run statistics are undefined, so PROOF-1 reports "not measurable"
+' rather than deriving a period from an initialiser -- the Phase P defect, one level up.
+    if chMinRun[sckBit] < 0
+        period := -1
+    else
+        period := chMinRun[sckBit] * 2
 
 
 PRI firstCsLow(csBit) : idx

@@ -100,6 +100,27 @@ CON
     OFF_MIN         = -8
     OFF_MAX         = 16
 
+    ' ---- STANDARD-SPEED ARM (-D STD_SPEED, added 2026-08-25 after session 40) -----------
+    ' *** THE GRID WAS NOT THE GRID, AND THIS IS THE FIX. ***
+    ' Session 40 ran the sysclk arms and found every cell landed at hp=4: attemptHighSpeed()
+    ' plus the driver's hp floor of 4 means high speed pins hp REGARDLESS of sysclk, so the
+    ' arms moved the RATE and never moved hp. What came back was an accidental constant-hp
+    ' row -- 25.00/31.25/37.50/43.75 MHz giving bands [-1..6]/[0..7]/[1..7]/[2..8], moving
+    ' monotonically at one offset per 6.25 MHz. Valuable, but it answers only half of Q2:
+    ' phase tracks BIT RATE, and hp's own contribution is still untested because hp never
+    ' varied.
+    '
+    ' This arm skips attemptHighSpeed() entirely and sweeps at the DEFAULT rung, where
+    ' hp = ceil(sysclk/50) -- so sysclk 200/250/300/350 give hp 4/5/6/7 at EXACTLY
+    ' 25.000 MHz. Rate held still, hp varying: the constant-RATE row.
+    '
+    ' Pass/fail is a data comparison rather than a negotiation: read the probe sector at
+    ' the shipped offset for a reference, then re-read at each swept offset and compare all
+    ' 512 bytes. CRC retry and mismatch deltas are reported alongside, because a read that
+    ' only succeeded AFTER a retry is reporting our timing margin, not the card's -- and a
+    ' bare pass would hide that.
+    PROBE_SECTOR    = $0000_5A5A
+
     ' ---- ORDER CONTROLS (added 2026-08-25) ----------------------------------------------
     ' WHY THESE EXIST. Session 39 reported that offset -8 clears the hp=7 baseline where
     ' -7 does not, on 3 of 3 stage-4 cards, deterministically -- even though
@@ -147,10 +168,12 @@ OBJ
 
 DAT
     cid_buf       BYTE    0[16]
+    refBuf        BYTE    0[512]
+    cmpBuf        BYTE    0[512]
     passLo        LONG    0
     passHi        LONG    0
 
-PUB go() | status, offset, ok, err, hz, hp, nPass, inBand
+PUB go() | status, offset, ok, err, hz, hp, nPass, inBand, rdst, crc0, mis0, dCrc, dMis
 
     debug(" ")
     debug("==================================================================")
@@ -211,6 +234,21 @@ PUB go() | status, offset, ok, err, hz, hp, nPass, inBand
 #endif
     debug(" ")
 
+#ifdef STD_SPEED
+    ' Reference read at the SHIPPED offset, before anything is swept. Every cell is then a
+    ' comparison against known-good bytes from this same card, this same session.
+    sd.debugSetAlignDelayOffset(5)
+    if sd.readSectorRaw(PROBE_SECTOR, @refBuf) <> 0
+        debug("FATAL: reference read of sector ", uhex_long_(PROBE_SECTOR), " failed -- cannot compare")
+        waitms(500)
+        debug("END_SESSION")
+        return
+    debug("  STD_SPEED ARM: constant-RATE row. NO negotiation -- hp is whatever this sysclk")
+    debug("  gives, and the rate stays at 25 MHz. Reference read captured at offset +5.")
+    debug("  hp=", udec_(sd.debugGetCurrentHp()), "  rate=", udec_(sd.getSPIFrequency() / 1000), " kHz")
+    debug(" ")
+#endif
+
     nPass := 0
     passLo := 99
     passHi := -99
@@ -237,6 +275,19 @@ PUB go() | status, offset, ok, err, hz, hp, nPass, inBand
 
         sd.debugSetAlignDelayOffset(offset)
 
+#ifdef STD_SPEED
+        ' Constant-RATE row: no negotiation, so hp stays at whatever this sysclk gives.
+        crc0 := sd.getCRCRetryCount()
+        mis0 := sd.getCRCMismatchCount()
+        bytefill(@cmpBuf, 0, 512)
+        rdst := sd.readSectorRaw(PROBE_SECTOR, @cmpBuf)
+        dCrc := sd.getCRCRetryCount() - crc0
+        dMis := sd.getCRCMismatchCount() - mis0
+        ok   := (rdst == 0) and bufMatch(@refBuf, @cmpBuf, 512)
+        err  := rdst
+        hz   := sd.getSPIFrequency()
+        hp   := sd.debugGetCurrentHp()
+#else
         ' Each attempt starts from default speed mode. A previous PASS left the card in
         ' high-speed mode, and the only sanctioned way out is touching the clock -- which
         ' applyDefaultSpeedMode() does inside the CMD_SET_SPI_SPEED handler.
@@ -250,6 +301,7 @@ PUB go() | status, offset, ok, err, hz, hp, nPass, inBand
         err := sd.ERROR()
         hz  := sd.getSPIFrequency()
         hp  := sd.debugGetCurrentHp()
+#endif
 
         if ok
             nPass++
@@ -257,9 +309,17 @@ PUB go() | status, offset, ok, err, hz, hp, nPass, inBand
                 passLo := offset
             if offset > passHi
                 passHi := offset
+#ifdef STD_SPEED
+            debug("  offset=", sdec_(offset), "  PASS   ", udec_(hz / 1000), " kHz  hp=", udec_(hp), ...
+                  "  crcRetry+", udec_(dCrc), " mismatch+", udec_(dMis))
+        else
+            debug("  offset=", sdec_(offset), "  fail   rd=", sdec_(err), "  ", udec_(hz / 1000), ...
+                  " kHz  hp=", udec_(hp), "  crcRetry+", udec_(dCrc), " mismatch+", udec_(dMis))
+#else
             debug("  offset=", sdec_(offset), "  PASS   ", udec_(hz / 1000), " kHz  hp=", udec_(hp))
         else
             debug("  offset=", sdec_(offset), "  fail   ERROR()=", sdec_(err), "  (", udec_(hz / 1000), " kHz)")
+#endif
 
     ' Leave the card where production would have it.
     sd.setSPISpeed(25_000_000)
@@ -307,3 +367,19 @@ CON { license }
   DEALINGS IN THE SOFTWARE.
  -------------------------------------------------------------------------------------------------
 }}
+
+
+PRI bufMatch(pRef, pGot, nLen) : isSame | idx
+' Byte-exact compare. A read that returns 0 but delivers different bytes is exactly the
+' silent-corruption case this campaign exists to find, so status alone is not enough.
+'
+' NOTE ON THE PARAMETER NAMES: these were pA/pB and would not compile -- PA and PB are P2
+' cog registers ($1F6/$1F7) and Spin2 identifiers are case-insensitive, so pA IS PA. The
+' compiler said "Expected a unique parameter name", which is accurate but does not name
+' the collision. Worth knowing before reaching for pA/pB again.
+
+    isSame := true
+    repeat idx from 0 to nLen - 1
+        if BYTE[pRef][idx] <> BYTE[pGot][idx]
+            isSame := false
+            quit
