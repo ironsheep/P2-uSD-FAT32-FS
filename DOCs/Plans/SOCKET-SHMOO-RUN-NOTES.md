@@ -13652,3 +13652,78 @@ working and its question is still the live one; and note that **this is the seco
 this campaign to return a confident value that was never computed** (the first being `nWritten`
 reading stale locals). Both printed a plausible number above a broken derivation. Still
 outstanding from earlier: regression coverage for `61c4811` and a re-parade before certification.
+
+---
+
+# BENCH SESSION 60 — ⭐ **THE CENSUS REPORTS AT LAST: 66 THEN 89 EDGES. YOUR PRE-REGISTERED READING FIRES — THE BURST IS NOT ON THIS CS CYCLE, AND THE ANCHOR MUST MOVE.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **SanDisk Extreme 64GB U3 A2**
+(`$7E65_0771`), read-only, healthy. One run, 41 s, clean `END_SESSION`, exit 0, self-test 3/3.
+`SD_bus_capture_260825-162112.log`.
+
+## 1. ✅ The incremental publish worked — a still-incomplete loop produced a real measurement
+
+```
+EDGE CENSUS: 66 SCK rising edges after CS-fall  (PARTIAL -- waiter gave up first, but this IS a measurement)  (stage=3)
+EDGE CENSUS: 89 SCK rising edges after CS-fall  (PARTIAL …)  (stage=3)   x5
+```
+
+**Still `PARTIAL`, still `stage=3` — the spin never drained even at 6 s.** That no longer matters,
+which was the whole point: publishing on every edge turned an arm that could report nothing into
+one that reports a real count from an unfinished loop. **The `-1` init also earns itself
+immediately** — these are numbers, and a `0` would now be provably distinct from "never written".
+
+**First capture 66, the remaining five 89, exactly.** Recorded, not interpreted; the warm-up read
+is already in place, so the first-transaction explanation does not obviously apply.
+
+## 2. ⭐ The reading — and it is decisively "tens", not "thousands"
+
+Your pre-registration: *"~48 ⇒ the burst is NOT on this CS cycle and the ANCHOR must move.
+Thousands ⇒ the anchor is fine and the skip logic is wrong."*
+
+**66 and 89 are tens.** And the window they were counted over is not a narrow one — **the census
+ran until the 6 s waiter gave up, and `readSectorRaw` completes before that wait is even
+entered.** So the count spans the *entire* transaction, and a 512-byte read is **≥4_096 SCK
+cycles** on the data phase alone.
+
+**89 against ≥4_096.** The data burst did not occur on the CS cycle the trigger fires on.
+
+## 3. Why that survives the obvious objection — an aliasing-immune second witness
+
+**The objection to raise against a PASM polling loop is that it under-samples**: it is software,
+its sample rate is bounded by its loop length, and SCK's half-period at hp=7 is 7 sysclks. I have
+**not** established that loop's rate against P2KB, so **I am resting nothing on it.**
+
+**It does not matter, because the streamer capture is an independent witness that cannot alias.**
+It samples at `xfrq = $8000_0000` — **one sample per sysclk — against a 14-sysclk SCK period, so
+it is 14× oversampled**, in hardware, with no loop. And it agrees: SCK **29-31 transitions**
+(≈15 rising edges) in its 93.6 µs window, session 58 and 59, n=2.
+
+**Two instruments of completely different construction — one hardware-sampled and
+aliasing-immune, one a software counter — both report SCK activity in the tens.** The
+under-sampling objection cannot explain the streamer's figure, so it cannot rescue the burst.
+
+Together with session 58's command-frame arithmetic (32 skipped + ~15 captured ≈ 47-48 ≈ 6 bytes
+× 8) and session 54's independent bracket (≥32, <200), **four separately derived numbers now
+agree** that what follows the first CS-fall is a command frame.
+
+## 4. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / **`cc1cbb8`** — driver and roster **unmoved** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **1**, read-only, exit 0, self-test 3/3 |
+| Writes | **none** · Guard violations **0** |
+| Hard stops raised | **0** |
+| Bounce count | **1**, unchanged |
+| Brief validation | **ACCEPTED** — SHAs verified. The fix did exactly what it was argued for: a partial count is a measurement, and it is the measurement that answered the question |
+
+**NEXT CARD: retain `$7E65_0771` (SanDisk Extreme A2), seated.**
+
+**Owed to the container:** the anchor decision itself — §2 answers *where the burst is not*, and
+the front now needs *where it is*; the 66-versus-89 split on the first capture, which is small but
+perfectly reproducible across five; and, if it matters to any future claim, an actual P2KB-backed
+figure for the census loop's sampling rate, which I deliberately did not assert. Still
+outstanding: regression coverage for `61c4811` and a re-parade before certification.
