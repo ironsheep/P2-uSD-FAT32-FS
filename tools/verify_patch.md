@@ -97,3 +97,31 @@ the *explanatory comment* — so the patch was correct and the file was never wr
 assertion did its job**: a wrong assertion fails loudly, where a missing one fails silently.
 Assert on the **presence of the new text and the absence of the old code**, not on a word that
 may legitimately appear in prose.
+
+---
+
+## The one that cost eleven sessions: a discarded status code
+
+`sec := sd.readSectorRaw(...)` was **declared, assigned, and read zero times.** The return
+status of every read in the capture front was discarded, unexamined, from session 51 to 62.
+
+**If those reads were failing there was no data phase to find** — and an 87-edge bus is exactly
+what command-plus-error-response looks like. Eleven sessions of anchor-hunting may have been
+aimed at a burst that never occurred.
+
+**This project had already documented, fixed and swept for this exact class.**
+`DOCs/Research/SD-CARD-WEDGE-CASE-STUDY.md` §3, verbatim:
+
+> *"A discarded status code does not merely fail to help; it **manufactures false symptoms**."*
+
+`isp_format_utility.doFormat()` discarded `readSectorRaw`'s return and reported a write failure
+that had not occurred; the fsck utility carried the same defect. Both were fixed. The standing
+project rule `feedback_verify_every_sync_opportunity` exists to stop it.
+
+**It reappeared in a diagnostic instrument** — the one place nobody thinks to apply driver
+discipline, because "it is only a probe." A probe that lies is worse than no probe: it
+manufactures a research programme.
+
+**The rule:** every device call that returns a status has that status **examined and printed**,
+in instruments as much as in shipped code. Where a status can invalidate the whole measurement,
+print it **before** the measurement, not after.

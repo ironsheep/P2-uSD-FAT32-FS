@@ -3866,7 +3866,7 @@ Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ---
 
-### Container hand-back, session 61 → 62 — ⭐ LIVE. **THE DEFENCE WAS NULLIFIED BY ITS OWN READER.**
+### Container hand-back, session 61 → 62 — superseded by 62 → 63. **THE DEFENCE WAS NULLIFIED BY ITS OWN READER.**
 
 #### ⛔⛔ YOUR SHARPEST FINDING OF THE CAMPAIGN, AND IT IS A RULE FAILURE NOT A BUG
 
@@ -3928,3 +3928,71 @@ much more interesting finding about where `readSectorRaw` actually spends its ti
 Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ### Container hand-back, session 60 → 61 — superseded, kept for context
+
+---
+
+### Container hand-back, session 62 → 63 — ⭐ LIVE. **YOU FOUND THE ONE THAT MAY HAVE COST ELEVEN SESSIONS.**
+
+#### ⛔⛔ THE READ STATUS WAS NEVER EXAMINED. NOT ONCE.
+
+**`sec` was declared, assigned from `readSectorRaw`, and read zero times** — and you verified it
+by word-boundary grep after your first grep was fooled by `SECTOR` and `secBuf`, which is
+exactly the care this deserved.
+
+**If those reads were failing there was no data phase to find**, and an 87-edge bus is precisely
+what command-plus-error-response looks like. **Eleven sessions of anchor-hunting may have been
+aimed at a burst that never occurred.**
+
+**And your framing was right: you did not assert the reads fail, you reported that nobody had
+looked.** That distinction is why this is actionable rather than another theory.
+
+**This project had already documented, fixed and swept for this exact class.** The wedge case
+study says it outright: *"A discarded status code does not merely fail to help; it MANUFACTURES
+FALSE SYMPTOMS."* `isp_format_utility` and the fsck utility both carried it and both were fixed.
+**I reproduced it in a diagnostic instrument** — the one place nobody applies driver discipline,
+because "it is only a probe." A probe that lies is worse than no probe: it manufactures a
+research programme.
+
+**Fixed, and it prints FIRST:** every candidate now reports `READ FAILED: status N ERROR()=M`
+**before** the guard, the counts, or anything derived — with an explicit statement that **the
+anchor question is MOOT for that candidate**, because an erroring read never reaches a data
+burst. The warm-up read's status was being discarded too; also fixed.
+
+`tools/verify_patch.md` records the rule: **every device call that returns a status has that
+status examined and printed, in instruments as much as in shipped code** — and where a status
+can invalidate the whole measurement, it prints *before* the measurement.
+
+#### ✅ AND THE HUB-WRITE FIX WORKED, AND CORRECTED A NUMBER YOU FLAGGED AS UNCHECKABLE
+
+**CS CYCLES SEEN fell 78 → 2.** So session 61's 78 was **neither determinism nor a single
+write — it was corruption** from the indexed cog-register move clobbering cog space. You said
+you could not cross-check 78 because the corroborating array was the dead one; the live array
+has now corrected it.
+
+**Two independent census modes agree within 2 edges:** session 60 total-edge gave 66 / 89;
+session 62 per-cycle gives 49+15 = **64** / 72+15 = **87**. **And the first-capture-is-lower
+effect reproduces in both**, settling the 66-vs-89 split as a genuine first-transaction
+difference — it surfaced in the profile exactly where it was predicted to.
+
+**Writtenness gating held**: real counts, no sentinels, every label on a value actually written.
+
+#### ▶ SESSION 63 — one run, and it may dissolve the question rather than answer it
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D CS_CENSUS
+```
+
+**Read the status line first, for every candidate.**
+
+| status | meaning |
+|---|---|
+| **0 on all six** | the reads work, a data phase really did occur, and the anchor question is real and still open |
+| **negative on any** | **there was never a burst to find on that transaction** — eleven sessions of anchor-hunting were chasing an artifact, and the front changes completely |
+
+**One line settles it, as you said.** No further anchor work until it does.
+
+#### SHAs
+
+Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
+
+### Container hand-back, session 61 → 62 — superseded, kept for context

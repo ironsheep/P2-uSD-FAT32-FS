@@ -764,7 +764,7 @@ PRI waitCapture(msLimit) : ok | deadline
         capCog := 0
 
 
-PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, nWritten, nExpect, nSent, tmpMode
+PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, secErr, nWritten, nExpect, nSent, tmpMode
 ' *** MEASURE THE ENCODING INSTEAD OF ASSERTING IT. ***
 '
 ' Three passes of this instrument failed on mode-word encoding -- impossible stats, then a
@@ -833,8 +833,11 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, nWritten, nExpe
     ' One discarded read removes it. -D NO_WARMUP reproduces the old behaviour so the effect
     ' can still be observed rather than merely asserted away.
 #ifndef NO_WARMUP
-    sd.readSectorRaw(PROBE_SECTOR, @secBuf)
-    debug("  warm-up read done -- slot 0 is NOT the first transaction after init")
+    if sd.readSectorRaw(PROBE_SECTOR, @secBuf) < 0
+        debug("  *** WARM-UP READ FAILED: ", sdec_(sd.error()), " -- the card is not")
+        debug("  *** delivering sector ", uhex_long_(PROBE_SECTOR), ". Everything below is moot.")
+    else
+        debug("  warm-up read OK -- slot 0 is NOT the first transaction after init")
 #else
     debug("  *** NO WARM-UP: slot 0 IS the first transaction after init (s52-56 behaviour)")
 #endif
@@ -851,6 +854,7 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, nWritten, nExpe
         armCapture(@capBuf, CAP_SAMPLES)
         triggerCapture()
         sec := sd.readSectorRaw(PROBE_SECTOR, @secBuf)
+        secErr := sd.error()
 #ifdef CS_CENSUS
         waitCapture(6000)
 #elseifdef EDGE_CENSUS
@@ -988,6 +992,24 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, nWritten, nExpe
         next
 #endif
         debug("  cand ", udec_(idx), "  ", zstr_(candName[idx]))
+        ' *** THE READ STATUS, PRINTED FIRST. ***
+        ' Session 62: `sec` was declared and assigned from readSectorRaw and READ ZERO TIMES --
+        ' the return status of every read in this front had been discarded, unexamined, for
+        ' ELEVEN SESSIONS. If those reads were failing there was no data phase to find, and an
+        ' 87-edge bus is exactly what command-plus-error-response looks like: eleven sessions of
+        ' anchor-hunting aimed at a burst that may never have occurred.
+        '
+        ' This project had ALREADY documented, fixed and swept for this exact class. The wedge
+        ' case study says it outright: "A discarded status code does not merely fail to help; it
+        ' MANUFACTURES FALSE SYMPTOMS." isp_format_utility and the fsck utility both carried it.
+        ' I reproduced it in a diagnostic instrument, and the standing project rule
+        ' feedback_verify_every_sync_opportunity exists precisely to stop it.
+        if sec < 0
+            debug("    *** READ FAILED: status ", sdec_(sec), "  ERROR()=", sdec_(secErr), " ***")
+            debug("    *** THERE IS NO DATA PHASE TO CAPTURE. The anchor question is MOOT")
+            debug("    *** for this candidate -- an erroring read never reaches a data burst.")
+        else
+            debug("    read OK (status 0) -- a data phase DID occur on this transaction")
         debug("    guard: ", zstr_(guardIntact() ? @guardOk : @guardBad))
         if not guardIntact()
             debug("    *** ABORTING THE SWEEP. A streamer that overran once has already")
