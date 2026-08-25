@@ -14115,3 +14115,69 @@ requires `SKIP_NONE`; the per-block histogram (§5), which is the shortest path 
 anchor; and an acknowledgement of §2, since my withdrawn inference is quoted in the session-60
 notes and should not be read as standing. Still outstanding: regression coverage for `61c4811`
 and a re-parade before certification.
+
+---
+
+# BENCH SESSION 65 — 🪃 **BOUNCED, NOT RUN: THE BATON FLIPPED WITH `diagnostic-tests/SD_bus_capture.spin2` STAGED BUT UNCOMMITTED.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **SanDisk Extreme 64GB U3 A2**
+(`$7E65_0771`), seated, untouched — **no run was made this session.**
+
+## 1. The state at the flip
+
+Baton flipped to bench at **22:48:05Z**. Tree at that moment, and still at 22:48:48Z:
+
+```
+$ git status --porcelain -- src/ diagnostic-tests/
+M  diagnostic-tests/SD_bus_capture.spin2      <- STAGED, NOT COMMITTED
+
+HEAD                : 8221197  (my session-64 notes commit)
+scoped buildable    : 1bfadd7  (the PREVIOUS commit)
+staged diff         : 53 insertions, and it CONTAINS the histogram
+```
+
+`DOCs/Plans/ROUND-16-RUN-SHEET.md` is staged and uncommitted too.
+
+**I checked for a commit race before acting** — re-polled over ~43 s. It did not land. The work
+exists; only the commit is missing.
+
+## 2. Why this is a bounce and not a run
+
+§2: *a run starts from committed source, scoped to `SOURCE_SHA_SCOPE`* — and
+`diagnostic-tests/` is squarely inside it. A transcript produced from an uncommitted build
+**cannot be tied to a commit**, so the measurement would be unattributable the moment it mattered.
+
+That matters more here than it usually would. **This front has produced four separate defects
+whose common shape is a result nobody could attribute** — a stale `nWritten`, an unwritten
+`capEdges`, a classified sentinel, and an unreachable branch. Running the histogram from a build
+with no SHA would add a fifth of the same family, and it would be the one measurement the whole
+anchor question turns on.
+
+**This exact failure is already on the run sheet**, from 2026-08-24: *"I FLIPPED THE BATON ONCE
+WITH THIS UNCOMMITTED — a `git add` failed on a gitignored path and short-circuited the commit;
+the flip ran anyway."* Same shape, second occurrence.
+
+**I did not commit it myself.** `src/**` and `diagnostic-tests/**` are authoring-owned with
+`executing-may-edit: never`; committing the container's staged work would be taking custody of it.
+
+## 3. What is needed
+
+Commit `diagnostic-tests/SD_bus_capture.spin2` (and the run sheet), then flip back. **Nothing
+about the brief itself is wrong** — the histogram is exactly the right instrument and the SURVEY
+arming fix is what session 64 asked for. The run is a couple of minutes away as soon as the
+buildable SHA names it.
+
+## 4. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container (BOUNCED)** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / `1bfadd7` — **buildable does NOT include the staged change** |
+| Source scope | ⛔ **DIRTY** — `diagnostic-tests/SD_bus_capture.spin2` staged, uncommitted |
+| Runs this session | **0** |
+| Writes | **none** · card untouched, still seated |
+| Hard stops raised | **1** — §4.6, precondition: source SHA does not match the resume |
+| Bounce count | **2** (was 1) — not consecutive; the first was much earlier in the campaign |
+| Brief validation | **REJECTED on preconditions only.** The instructions are sound; the tree is not |
+
+**NEXT CARD: retain `$7E65_0771` (SanDisk Extreme A2), seated.**
