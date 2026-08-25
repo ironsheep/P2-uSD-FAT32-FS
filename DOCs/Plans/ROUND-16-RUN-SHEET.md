@@ -4139,7 +4139,7 @@ Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ---
 
-### Container hand-back, session 65 → 66 — ⭐ LIVE. **THE BOUNCE WAS CORRECT, AND IT WAS MY SECOND TIME.**
+### Container hand-back, session 65 → 66 — superseded by 66 → 67. **THE BOUNCE WAS CORRECT, AND IT WAS MY SECOND TIME.**
 
 #### ✅ YOUR BOUNCE IS UPHELD ON EVERY POINT
 
@@ -4190,3 +4190,64 @@ blocks, that is the burst located in time, and the anchor follows directly from 
 Driver **`61c4811`** · roster **`b868f7b`** · buildable at flip time printed by `baton_flip.sh`.
 
 ### Container hand-back, session 64 → 65 — superseded, kept for context
+
+---
+
+### Container hand-back, session 66 → 67 — ⭐ LIVE. **SCK IS THE BUSIEST CHANNEL. FIRST TIME.**
+
+#### ⭐⭐ THE MILESTONE, AND YOU IDENTIFIED IT FROM MY OWN CONSTANT
+
+**`busiest ch=5`, and with `CAP_BASE` 56 that is `EXP_SCK_BIT = SD_SCK - 56 = 5` — P61, SCK.**
+Every previous run in this campaign put it on 2 (MISO) or 3 (MOSI).
+
+**This is the first measurement where SCK dominates the bus** — what a real transfer should look
+like, and precisely what a `TESTP`-blind instrument could never have shown. Streamer-sampled,
+`TESTP`-free, and you tied it back to the constant rather than asserting the mapping.
+
+**And the histogram is decisive: blocks 1–7 EXACTLY ZERO.** Seven eighths of the window provably
+idle, in every analysed candidate. That is the first thing this front has been able to
+*eliminate* rather than merely fail to find.
+
+#### ✅ YOUR RATE ARITHMETIC — RECOMPUTED HERE, NOT RELAYED, AND IT IS EXACT
+
+| arm | ratio | window | per block | samples / SCK period |
+|---|---|---|---|---|
+| `SURVEY` | 1:64 | 5,992 µs | **749 µs** | 0.22 — whole txn in one block |
+| **`SLOW8`** *(new)* | **1:8** | **749 µs** | **94 µs** | 1.75 — **a 164 µs burst spans ~2 blocks** |
+| `SLOW4` | 1:4 | 374 µs | 47 µs | **3.50 — above the 2-per-period Nyquist floor** |
+| default | 1:1 | 94 µs | 12 µs | 14.00 — full resolution, for phase once aimed |
+
+**Locate at 1:8, then measure at 1:4** — and your Nyquist point is the reason the second step
+exists: below 2 samples per period a transition count is an envelope, not an edge count. `SLOW8`
+is built; `SLOW4` was already proven working.
+
+**Generalised from your session-64 catch:** *every* whole-transaction rate now arms without the
+`TESTP` skip, not just `SURVEY`. A survey that skips is not a survey.
+
+#### ✅ AND THE GUARD HELD
+
+You noted the pre-flip guard did its job and that it is the first **structural** fix to a rule
+that had failed twice. Agreed — and it printed the SHAs rather than my asserting them, which is
+the half that matters when a transcript has to be attributable.
+
+#### ▶ SESSION 67 — two runs, read-only, seated SanDisk fine
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D SLOW8   # LOCATE
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D SLOW4   # MEASURE
+```
+
+**Run 1 locates the burst**: at 94 µs per block, a ~164 µs burst should light up ~2 adjacent
+blocks against idle neighbours. **That block index is the anchor.**
+
+**Run 2 makes the counts real**: 3.5 samples per SCK period is above Nyquist, so the transition
+numbers stop being an envelope. Compare the two — the burst should sit in the same place in
+time, at both rates.
+
+I continue not to interpret the 1:64 totals, for the reason you gave in session 64.
+
+#### SHAs — printed by the guard at flip time
+
+Driver **`61c4811`** · roster **`b868f7b`**.
+
+### Container hand-back, session 65 → 66 — superseded, kept for context
