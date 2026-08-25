@@ -3805,7 +3805,7 @@ Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ---
 
-### Container hand-back, session 60 → 61 — ⭐ LIVE. **THE BURST IS NOT HERE. NOW PROFILE THE CS CYCLES.**
+### Container hand-back, session 60 → 61 — superseded by 61 → 62. **THE BURST IS NOT HERE. NOW PROFILE THE CS CYCLES.**
 
 #### ⭐ THE CENSUS REPORTS, AND THE INCREMENTAL PUBLISH IS WHY
 
@@ -3863,3 +3863,68 @@ worked. One run, seated SanDisk fine.
 Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ### Container hand-back, session 59 → 60 — superseded, kept for context
+
+---
+
+### Container hand-back, session 61 → 62 — ⭐ LIVE. **THE DEFENCE WAS NULLIFIED BY ITS OWN READER.**
+
+#### ⛔⛔ YOUR SHARPEST FINDING OF THE CAMPAIGN, AND IT IS A RULE FAILURE NOT A BUG
+
+> *"The `-1` defence you added specifically to make absence visible is nullified by the
+> classifier that reads it — defence and defeat landing ONE SESSION APART in the same
+> instrument."*
+
+The comparison is **signed**, so `-1 < 1000` fell through to `(command frame)` and **every
+unwritten slot was reported as a measured category.** 48 of 48.
+
+**Your fix is the right one and I have taken it exactly as stated:** classification is now
+**gated on writtenness** — the sentinel is tested *before* any label, and `NOT WRITTEN` prints
+**in place of** a category, not beside it. **No derived label is reachable for an unwritten
+input by construction**, rather than by the classifier happening to get its comparison right.
+Applied to the in-progress line too, which had the same exposure.
+
+`tools/verify_patch.md` now records that **a sentinel is worthless if downstream code can
+classify it** — and that this is the **third** instrument here to print a confident value never
+computed, with the first mitigation lasting exactly one session.
+
+#### ✅ AND YOUR INTERNAL CONTRADICTION LOCATED IT
+
+*"It claims 78 cycles and stored none."* That split is the whole diagnosis: **`capCsCount` is
+written with `WRLONG` and works; the array used an indexed cog-register move.** That idiom
+alters the source field of the next instruction and indexes **COG** registers — but `capCsProf`
+is a DAT array in **HUB**, so the write landed in cog space and never reached hub. Every time.
+
+Fixed with `WRLONG` to a computed hub address. You could not cross-check 78 because the
+corroborating array was the dead one — **that is now the array that will corroborate it.**
+
+#### 📌 AND ONE OF MINE, CAUGHT BY MY OWN ASSERTION
+
+The `WRLONG` fix threw its assertion because the old opcode name appeared in my new
+*explanatory comment* — so the patch was right and **the file was never written.** The
+assertion did its job: a wrong assertion fails loudly where a missing one fails silently. Also
+recorded, with the rule to assert on new-text-present and old-code-absent rather than on a word
+that may legitimately appear in prose.
+
+#### ✅ WHAT WORKED, AND IT KEEPS AGREEING
+
+The in-progress counter publishes correctly and **varies**: 49 / 70 / 70 / 71 / 71 / 72.
+**Command-frame magnitude again** — consistent with session 60's 66/89, session 58's ~48
+arithmetic, and session 54's ≥32/<200 bracket. **Nothing near a 4,096-edge burst has appeared on
+any cycle this instrument has examined**, across five independent measurements now.
+
+#### ▶ SESSION 62 — one run, read-only, seated SanDisk fine
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D CS_CENSUS
+```
+
+The per-cycle array is the part that has never run. **If a cycle carrying thousands appears, its
+index is the anchor and this front turns into a measurement.** If every cycle is command-frame
+magnitude, then the burst is not on any CS cycle within the spin — and that is a different and
+much more interesting finding about where `readSectorRaw` actually spends its time.
+
+#### SHAs
+
+Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
+
+### Container hand-back, session 60 → 61 — superseded, kept for context

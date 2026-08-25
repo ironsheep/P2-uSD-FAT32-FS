@@ -58,3 +58,42 @@ both bugs, and it is why the census now writes on every edge rather than once at
 
 None of these name their cause in the error text. Each cost at least one edit-compile cycle,
 and the 16-long ceiling was reached by adding diagnostic locals to an already-large PASM block.
+
+---
+
+## The rule that failed once: a sentinel is worthless if downstream code can classify it
+
+**Session 59** added a `-1` "not written" sentinel so absence could not masquerade as a
+measurement. **Session 61 found that defence nullified by the classifier that read it** — one
+session apart, in the same instrument.
+
+```spin2
+zstr_(capCsProf[n] > 1000 ? @isBurst : @isFrame)    ' -1 < 1000 -> "(command frame)"
+```
+
+The comparison is **signed**, so every unwritten slot was reported as a **measured category**.
+48 of 48 cycle lines printed `4_294_967_295` labelled `(command frame)`.
+
+**The fix is not a bigger sentinel. Classification must be gated on writtenness:**
+
+```spin2
+if capCsProf[n] < 0
+    debug("*** NOT WRITTEN -- no measurement ***")     ' in place of a category, not beside it
+else
+    ...classify...
+```
+
+**No derived label may be reachable for an unwritten input, by construction** — not by the
+classifier happening to get its comparison right.
+
+**That makes three instruments in one campaign** printing a confident value that was never
+computed: `nWritten` reading stale locals, `capEdges` written after its reader gave up, and this.
+The first mitigation lasted exactly one session.
+
+## Assertions must not be stricter than the change
+
+The `ALTS`→`WRLONG` fix threw its own assertion (`"ALTS" not in s`) because the word appeared in
+the *explanatory comment* — so the patch was correct and the file was never written. **The
+assertion did its job**: a wrong assertion fails loudly, where a missing one fails silently.
+Assert on the **presence of the new text and the absence of the old code**, not on a word that
+may legitimately appear in prose.

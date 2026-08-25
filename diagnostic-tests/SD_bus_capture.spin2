@@ -548,7 +548,7 @@ PRI triggerCapture()
     capTrigger := 1
 
 
-PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, stageAddr, edgeAddr, profAddr, csCntAddr, csIdx, tmp, csWait, edgeSkip, prevSck
+PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, stageAddr, edgeAddr, profAddr, csCntAddr, csIdx, addrTmp, tmp, csWait, edgeSkip, prevSck
 ' Runs in its own cog. Everything after the ORG is cogexec, so the FIFO is ours.
 
     mode := capMode
@@ -645,8 +645,17 @@ PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, stageAddr, edgeAd
 .csc_chk      TESTP     #SD_CS                   wc      '  has CS risen?
       if_nc   JMP       #.csc_next
               '  CS went high: close this cycle out
-              ALTS      csIdx, profAddr
-              MOV       0-0, edgeSkip
+              '  *** WRLONG, NOT AN INDEXED COG MOVE. ***
+              '  Session 61: 48 of 48 cycle slots came back holding the -1 sentinel, while
+              '  capCsCount -- written with WRLONG -- reported 78. The contradiction the bench
+              '  flagged is exactly that split. The indexed-move idiom alters the SOURCE field
+              '  of the next instruction and indexes COG registers, but capCsProf is a DAT
+              '  array in HUB, so the write landed in cog space and never reached hub. Every
+              '  time, which is why the array was entirely dead while the counter was not.
+              MOV       addrTmp, csIdx
+              SHL       addrTmp, #2                     '  long index -> byte offset
+              ADD       addrTmp, profAddr
+              WRLONG    edgeSkip, addrTmp
               ADD       csIdx, #1
               WRLONG    csIdx, csCntAddr
               MOV       edgeSkip, #0
@@ -940,9 +949,28 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, nWritten, nExpe
         debug("    CS CYCLES SEEN: ", udec_(capCsCount), "   (stage=", udec_(capStage), ")")
         repeat n from 0 to CS_PROFILE_MAX - 1
             if n < capCsCount
-                debug("      CS cycle ", udec_(n), ": ", udec_(capCsProf[n]), " SCK rising edges", ...
-                      zstr_(capCsProf[n] > 1000 ? @isBurst : @isFrame))
-        debug("      (in progress: ", udec_(capEdges), " edges in the current cycle)")
+                ' *** CLASSIFICATION IS GATED ON WRITTENNESS. ***
+                '
+                ' Session 61 found the -1 sentinel -- added ONE SESSION EARLIER precisely to
+                ' make absence visible -- being nullified by the classifier that read it. The
+                ' threshold compared SIGNED, so -1 < 1000 fell through to "(command frame)" and
+                ' EVERY UNWRITTEN SLOT WAS REPORTED AS A MEASURED CATEGORY. Defence and defeat
+                ' landed one session apart in the same instrument.
+                '
+                ' So the rule is not "use a bigger sentinel". A SENTINEL IS WORTHLESS IF
+                ' DOWNSTREAM CODE CAN CLASSIFY IT. Writtenness is tested BEFORE any label is
+                ' applied, and NOT WRITTEN is printed IN PLACE OF a category -- so no derived
+                ' label is reachable for an unwritten input, by construction rather than by
+                ' the classifier happening to get the comparison right.
+                if capCsProf[n] < 0
+                    debug("      CS cycle ", udec_(n), ": *** NOT WRITTEN -- no measurement ***")
+                else
+                    debug("      CS cycle ", udec_(n), ": ", udec_(capCsProf[n]), " SCK rising edges", ...
+                          zstr_(capCsProf[n] > 1000 ? @isBurst : @isFrame))
+        if capEdges < 0
+            debug("      (in progress: *** NOT WRITTEN ***)")
+        else
+            debug("      (in progress: ", udec_(capEdges), " edges in the current cycle)")
         debug("    A cycle with thousands is the BURST and its index is the anchor.")
         next
 #endif
