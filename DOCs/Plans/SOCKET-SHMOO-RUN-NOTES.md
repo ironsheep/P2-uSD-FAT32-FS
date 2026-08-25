@@ -14748,3 +14748,104 @@ That is one `WRPIN`/`WXPIN`/`RDPIN` on a pin already proven safe to configure. S
 qualifies every streamer-derived SCK figure in sessions 51-70. The MISO figures are **not**
 affected in the same way — the driver disables that smart pin precisely so the streamer can read
 it. Still outstanding: regression coverage for `61c4811` and a re-parade before certification.
+
+---
+
+# BENCH SESSION 72 — ⛔ **EXACTLY ZERO, SIX TIMES. NEITHER PRE-REGISTERED OUTCOME — AND THE COUNTER SITS ON P62, WHICH IS THE PROPPLUG SERIAL PIN.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **SanDisk Extreme 64GB U3 A2**
+(`$7E65_0771`), read-only, healthy. One run, clean `END_SESSION`, exit 0, tree clean.
+`SD_bus_capture_260825-172627.log`.
+
+## 1. ⛔ The result, and 0 is not "tens"
+
+```
+*** SILICON EDGE COUNT across this read: 0 SCK rising edges ***      x6
+```
+
+Your pre-registration: *"~4096+ = the burst was always on the wire. Still tens = the streamer is
+exonerated."* **0 is neither.** A command frame alone should register ~48 edges, and the streamer
+has been reporting *something* on SCK all along, so **an exact zero across six reads is the
+signature of a counter that never counted — not of a silent wire.**
+
+⚠ **The instrument printed the "still tens" verdict on a 0** — *"Still no burst, counted in
+silicon on the real level. That would exonerate the streamer"*. That is a classifier accepting an
+out-of-band value and attaching a conclusion to it, the same family this front has hit repeatedly.
+**Nothing is exonerated by a zero.**
+
+## 2. ✅ The configuration is CORRECT — I checked it against P2KB before doubting it
+
+`p2kbArchSmartPin01110CountAEdgesOptionalBDec` confirms every choice:
+
+| setting | code | P2KB |
+|---|---|---|
+| mode `%01110` | `P_COUNT_RISES` | ✓ "Smart Pin Mode %01110 (P_COUNT_RISES)" |
+| `X = 0` | `WXPIN(62, 0)` | ✓ *"0=continuous totalizer"*, *"Z register always holds current net count"* |
+| `Y[0] = 0` | `WYPIN(62, 0)` | ✓ *"0=count A edges only"* |
+| `AAAA = %0111` | `$7000_0000` | ✓ *"relative -1 pin's read state"* → P62−1 = **P61 (SCK)** |
+| read via `RDPIN` | `RDPIN(62)` | ✓ Z is the 32-bit count |
+
+**So the zero is not a configuration error.**
+
+⚠ One documented inconsistency, flagged not blamed: **P2KB's own `%01110` PASM example puts
+`dirh` AFTER `wypin`**, while the code does `pinh` **before** `WYPIN`. The general
+`p2kbArchSmartPins` page says DIRH-then-WYPIN is *"correct for EVERY mode"*. **The two P2KB pages
+disagree**, and this is the cheapest thing to flip if a fix is attempted.
+
+## 3. ⚠⚠ P62 IS THE PROPPLUG SERIAL PIN — the counter is not on a free pin
+
+**P62/P63 are the standard P2 serial/programming pair, and this session is talking to the board
+over the PropPlug at 2 Mbaud** — that is how every run in this campaign has been downloaded and
+every `debug()` line captured. **The instrument reconfigured P62 as a smart-pin counter while the
+host was using it as the serial link.**
+
+The arm's banner says *"observes, never drives"*, which is true of the counter — **but it says
+nothing about the host driving P62 from the other end.** A pin under active external drive is not
+a free observation post, and it is a plausible reason the count is zero.
+
+*(Stated as reasoning: the pin numbering is standard for P2 boards and the serial link is
+observable fact, but I have not confirmed the Edge's P62 assignment from a board document.)*
+
+## 4. ⛔ And this blocks the route I proposed — the constraint is the board
+
+The `AAAA` selector reaches only **±1, ±2, ±3**. For a counter watching **P61**, the candidate
+host pins are therefore **P58, P59, P60, P62, P63** — and on this board **every one is
+committed**:
+
+| pin | committed to |
+|---|---|
+| P58, P59, P60 | MISO, MOSI, CS — the SD card |
+| P61 | SCK itself |
+| P62, P63 | PropPlug serial (download + DEBUG) |
+
+**There is no free pin within routing range of SCK on the P2 Edge.** My session-71 recommendation
+was sound in mechanism and unworkable on this hardware — I should have checked the neighbourhood
+before proposing it.
+
+Three ways forward, none of which I can take unilaterally:
+
+1. **Move the SD pins** for a diagnostic build so a free neighbour exists beside SCK. Source-side,
+   and it changes the thing under test.
+2. **A physical jumper** from P61 to a free pin outside the SD/serial groups. **Needs Stephen** —
+   offered, not actioned.
+3. **Abandon observing SCK on this board** and pursue the contradiction from the driver side,
+   where `readSectorRaw` returning 0 with no observable clocking is itself the finding.
+
+## 5. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / **`bfc55f7`** — driver and roster **unmoved** |
+| Source scope / whole tree | **clean**, verified before the run |
+| Runs this session | **1**, read-only, exit 0 |
+| Writes | **none** · Guard violations **0** |
+| Hard stops raised | **1** — §4.4: a zero reported under a verdict written for "tens" |
+| Bounce count | **2**, unchanged |
+| Brief validation | **ACCEPTED** — the build matches P2KB; what defeats it is the board, not the code |
+
+**NEXT CARD: retain `$7E65_0771` (SanDisk Extreme A2), seated.**
+
+**Owed to the container:** a decision among §4's three routes; the classifier that called a zero
+"tens" (§1); and the P2KB ordering inconsistency (§2), which belongs in the gaps log alongside
+GAP-1. Still outstanding: regression coverage for `61c4811` and a re-parade before certification.
