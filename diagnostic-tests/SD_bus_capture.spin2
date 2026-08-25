@@ -175,6 +175,7 @@ CON
 
     ' Signature classification
     CAND_COUNT = 6
+    GUARD_SIZE = 64                             ' $CC sentinels after the DMA target
 
     CH_UNKNOWN = 0
     CH_STATIC  = 1
@@ -189,6 +190,18 @@ OBJ
 
 DAT
     capBuf      BYTE    0[CAP_SAMPLES]
+    ' *** GUARD ZONE ON A DMA TARGET. Should have been here from the first line of this file.
+    ' Session 48: candidate 0 was a 16-pin WFWORD mode -- TWO BYTES PER SAMPLE -- issued with a
+    ' count of 32768 against a 32768-BYTE buffer. It wrote 64 KB into 32 KB and the 32 KB
+    ' overrun ran past capStack, the handshake longs and secBuf into the DRIVER'S OWN DAT,
+    ' corrupting the mailbox while readSectorRaw() was in flight. The caller slept in WAITATN
+    ' for a signal that could never come: hang, no output, deterministic, and a transient
+    ' E_NO_CARD afterwards from the wreckage.
+    '
+    ' CLAUDE.md has prescribed $CC guard zones for exactly this since before I touched the
+    ' file. A streamer writes at sysclk rate with no bounds check of any kind; it is the last
+    ' place to omit one.
+    capGuard    BYTE    $CC[GUARD_SIZE]
     capStack    LONG    0[64]
     capTrigger  LONG    0
     capDone     LONG    0
@@ -526,8 +539,9 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, nWritten
     debug(" ")
 
     repeat idx from 0 to CAND_COUNT - 1
-        capMode := candMode[idx]
+        capMode := candMode[idx] | sweepCount(candBPS[idx])
         bytefill(@capBuf, CAP_SENTINEL, CAP_SAMPLES)
+        bytefill(@capGuard, $CC, GUARD_SIZE)
         armCapture(@capBuf, CAP_SAMPLES)
         triggerCapture()
         sec := sd.readSectorRaw(PROBE_SECTOR, @secBuf)
@@ -560,6 +574,12 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, nWritten
                 nWritten++
 
         debug("  cand ", udec_(idx), "  ", zstr_(candName[idx]))
+        debug("    guard: ", zstr_(guardIntact() ? @guardOk : @guardBad))
+        if not guardIntact()
+            debug("    *** ABORTING THE SWEEP. A streamer that overran once has already")
+            debug("    *** written into the driver's DAT; every later result is suspect")
+            debug("    *** and the next capture could hang the run. ***")
+            quit
         debug("    mode=$", uhex_long_(candMode[idx]), "  STAGE=", udec_(capStage), ...
               "  BYTES WRITTEN=", udec_(nWritten), " of ", udec_(CAP_SAMPLES))
         debug("    busiest bit=", sdec_(best), "  transitions=", udec_(bestN), ...
@@ -573,6 +593,25 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, nWritten
     debug("  >>> If the CONTROLS also come back near zero, the encoding was never the")
     debug("  >>> problem and the fault is in this harness. Report BYTES WRITTEN and STAGE")
     debug("  >>> for every candidate -- those two numbers decide it, not the transitions.")
+
+
+PRI sweepCount(bytesPerSample) : n
+' Samples that FIT the buffer for this mode, also clamped to the 16-bit count field.
+' The instrument computes this; nobody types it into a table again.
+
+    n := CAP_SAMPLES / bytesPerSample
+    if n > CAP_MAX_COUNT
+        n := CAP_MAX_COUNT
+
+
+PRI guardIntact() : ok | i
+' Every guard byte still $CC means the streamer stayed inside its buffer.
+
+    ok := true
+    repeat i from 0 to GUARD_SIZE - 1
+        if capGuard[i] <> $CC
+            ok := false
+            quit
 
 
 PRI captureLanded() : landed | i, n
@@ -862,51 +901,39 @@ PRI measureLaunchDelay(sckBit, misoBit, csIdx, hp) | i, prev, cur, edgeIdx, n, t
 
 
 DAT
-    ' Candidate encodings, revised after session 47's clean negative.
+    ' Candidate encodings. *** CONTROLS FIRST -- session 48's lesson. ***
     '
-    ' WHAT THAT NEGATIVE SAID. Six candidates measured 22/23/1/23/23/23 transitions where
-    ' ~2300 was expected -- and five of them sat within ONE COUNT of each other across FIVE
-    ' DIFFERENT mode words. If one encoding were correct it would stand out by two orders of
-    ' magnitude. Nothing did. *** THE BASE IS NOT THE VARIABLE. *** The bench also caught that
-    ' candidates 1 and 4 were the SAME word ($E0F0_8000) -- forcing the base field to 56
-    ' clears the mode-width bits and silently turns the 8-pin mode into the 4-pin one, which
-    ' is itself the proof that width and base are not independently settable in that field.
+    ' The positive control was candidate 4 and a hang in candidate 0 made it UNREACHABLE, so
+    ' the one test that could have settled the question did not run. The highest-value
+    ' candidate now goes first, where nothing downstream can block it.
     '
-    ' 22-23 transitions is also suspiciously like ONE 64-BYTE FIFO BLOCK of real bus data at
-    ' hp=7. So the new table is built to separate "wrong encoding" from "harness never runs":
-    '
-    '   cand 0  16-pin WFWORD. Its sub-mode nibble is ZERO, so it CANNOT overlap pin_base --
-    '           the ambiguity that has cost four passes does not exist in this mode. Base 48
-    '           covers pins 48..63, which contains all four of ours.
-    '   cand 1  8-pin as-ORed, kept for continuity with session 47.
-    '   cand 2  4-pin base 56 (was the duplicate; now stated as what it actually is).
-    '   cand 3  4-pin base 60 -- CS and SCK.
-    '   cand 4  *** POSITIVE CONTROL: THE DRIVER'S OWN PROVEN MODE WORD. ***
-    '   cand 5  same, on MISO.
-    '
-    ' *** CANDIDATES 4 AND 5 ARE THE CONTROL THE SWEEP LACKED. *** $C081_0000 | (pin<<17) is
-    ' STREAM_RX_BASE -- the encoding the shipping driver uses for every sector read, on every
-    ' card, every day. If a capture with THAT word also comes back at ~22 transitions, the
-    ' encoding was never the problem and the fault is in this harness. That is a far more
-    ' valuable answer than another base guess, and it is the question five encodings agreeing
-    ' was already pointing at.
-    candMode    LONG    $F000_0000 | $0080_0000 | (48 << 17) | 32768   ' 16P WFWORD, no overlap
-                LONG    $E086_0000 | (56 << 17) | 32768               ' 8P as-ORed (field 59)
-                LONG    $E080_0000 | (56 << 17) | 32768               ' 4P base 56
-                LONG    $E080_0000 | (60 << 17) | 32768               ' 4P base 60 (CS,SCK)
-                LONG    $C081_0000 | (SD_SCK  << 17) | 32768          ' CONTROL: driver's own
-                LONG    $C081_0000 | (SD_MISO << 17) | 32768          ' CONTROL: driver's own
+    ' Counts are NOT baked into these words. Each mode has its own bytes-per-sample, and the
+    ' count is computed from the buffer size at run time -- see sweepCount(). Three unit
+    ' mismatches have now cost bench passes on this one instrument: bits vs samples (the
+    ' 16-bit count field), samples vs bytes (the 131_072 overflow), and samples vs WORDS
+    ' (session 48). Computing the count removes the class rather than the instance.
+    candMode    LONG    $C081_0000 | (SD_SCK  << 17)      ' 0 CONTROL: driver's own word, SCK
+                LONG    $C081_0000 | (SD_MISO << 17)      ' 1 CONTROL: driver's own word, MISO
+                LONG    $E086_0000 | (56 << 17)           ' 2 8P as-ORed (field 59)
+                LONG    $E080_0000 | (56 << 17)           ' 3 4P base 56 (MISO,MOSI)
+                LONG    $E080_0000 | (60 << 17)           ' 4 4P base 60 (CS,SCK)
+                LONG    $F000_0000 | $0080_0000 | (48 << 17)  ' 5 16P WFWORD base 48, no overlap
+
+    ' Bytes the streamer writes PER SAMPLE in each mode. WFBYTE modes are 1; WFWORD is 2.
+    candBPS     LONG    1, 1, 1, 1, 1, 2
 
     candName    LONG    @cn0, @cn1, @cn2, @cn3, @cn4, @cn5
 
-    cn0         BYTE    "16P WFWORD base 48 (no overlap)", 0
-    cn1         BYTE    "8P as-ORed          (field 59)", 0
-    cn2         BYTE    "4P base 56          (MISO,MOSI)", 0
-    cn3         BYTE    "4P base 60          (CS,SCK)  ", 0
-    cn4         BYTE    "CONTROL 1P SCK  driver's word ", 0
-    cn5         BYTE    "CONTROL 1P MISO driver's word ", 0
+    cn0         BYTE    "CONTROL 1P SCK  driver's word ", 0
+    cn1         BYTE    "CONTROL 1P MISO driver's word ", 0
+    cn2         BYTE    "8P as-ORed          (field 59)", 0
+    cn3         BYTE    "4P base 56          (MISO,MOSI)", 0
+    cn4         BYTE    "4P base 60          (CS,SCK)  ", 0
+    cn5         BYTE    "16P WFWORD base 48  (no overlap)", 0
     sawBus      BYTE    "   <<< SAW THE BUS", 0
     sawNothing  BYTE    "   (nothing)", 0
+    guardOk     BYTE    "intact", 0
+    guardBad    BYTE    "*** VIOLATED -- THE STREAMER OVERRAN THE BUFFER ***", 0
 
     nmStatic    BYTE    "static (undriven)", 0
     nmSck       BYTE    "SCK", 0

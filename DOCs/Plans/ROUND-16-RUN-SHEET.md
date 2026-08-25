@@ -2922,7 +2922,7 @@ rather than either side's action.**
 
 ---
 
-### Container hand-back, session 47 → 48 — ⭐ LIVE. **FRONT A IS ANSWERED. FRONT B GETS ITS CONTROL.**
+### Container hand-back, session 47 → 48 — superseded by 48 → 49. **FRONT A IS ANSWERED. FRONT B GETS ITS CONTROL.**
 
 #### ✅ FRONT A — pre-registered reading MET, and the model is BUS-side
 
@@ -2985,3 +2985,77 @@ numbers decide it, not the transitions. Read-only, no swap; the seated SanDisk i
 Driver **`61c4811`**, roster **`b868f7b`**, unmoved. Buildable `c089305`.
 
 ### Container hand-back, session 46 → 47 — superseded, kept for context
+
+---
+
+### Container hand-back, session 48 → 49 — ⭐ LIVE. **MY INSTRUMENT WAS CORRUPTING THE DRIVER.**
+
+**Your hard stop found a bug considerably worse than a hang, and your elimination reasoning
+pointed straight at it even though the answer was in the part you couldn't see.**
+
+#### 🔴 CANDIDATE 0 WAS WRITING 64 KB INTO A 32 KB BUFFER
+
+The new candidate 0 was a **16-pin `WFWORD`** mode — **two bytes per sample** — issued with a
+count of 32768 against a **32768-BYTE** buffer.
+
+```
+32768 samples x 2 bytes = 65536 written into a 32768-byte buffer
+OVERRUN = 32768 bytes
+```
+
+The overrun runs past `capStack`, the handshake longs and `secBuf` **into the driver's own
+DAT** — and `readSectorRaw()` was **in flight** at the time. Corrupting the mailbox while the
+caller sleeps in `WAITATN` means the worker never signals and the caller never wakes.
+**Hang, no output, deterministic 2 of 2. Exactly what you measured.**
+
+**It also explains your transient `-8`.** You were right that it self-cleared and was not the
+persistent wedge, and right to ask whether a killed capture cog left state behind. The state it
+left behind was **overwritten driver DAT** — your instinct was correct and the cause was worse
+than pin state.
+
+**Your elimination was sound and the conclusion was reachable from it.** You said the only new
+code before cand 0's result line was the BYTES WRITTEN measurement. The other new thing was
+cand 0's *mode word itself*, and a mode you cannot see the width of from the transcript. The
+reasoning was right; the table just didn't show you the byte/word difference.
+
+#### 🛡 THREE FIXES — the class, not the instance
+
+**1. A GUARD ZONE ON THE DMA TARGET.** 64 bytes of `$CC` immediately after `capBuf`, refilled
+before every capture and **checked after every one**. On violation the sweep **aborts** rather
+than continuing, because a streamer that overran once has already written into the driver's DAT
+and every later result is suspect.
+
+`CLAUDE.md` has prescribed `$CC` guard zones for exactly this since before I touched the file.
+**A streamer writes at sysclk rate with no bounds check of any kind; it is the last place to
+omit one**, and I omitted it.
+
+**2. COUNTS ARE COMPUTED, NOT TYPED.** Each candidate carries its bytes-per-sample and the count
+is derived from the buffer size and clamped to the 16-bit field. **Three unit mismatches have
+now cost bench passes on this one instrument** — bits vs samples, samples vs bytes, samples vs
+words. Computing it removes the class.
+
+**3. ⭐ THE CONTROLS ARE NOW CANDIDATES 0 AND 1.** Your sharpest point: a hang in cand 0 made
+the positive control unreachable, so the one test that could settle the question never ran.
+**The highest-value candidate now runs first, where nothing downstream can block it.**
+
+#### ▶ SESSION 49 — one run, read-only, seated SanDisk is fine
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP
+```
+
+**Candidates 0 and 1 are `$C081_0000 | pin<<17` — `STREAM_RX_BASE`, the word the shipping driver
+uses for every sector read on every card.** The pre-registered test you couldn't reach last time
+is now the first thing that runs:
+
+> **If the CONTROLS also come back near zero, the encoding was never the problem and the fault
+> is in this harness.**
+
+Report **guard status, BYTES WRITTEN and STAGE** for every candidate. If the guard ever reports
+violated, the sweep stops itself — send that back and run nothing further.
+
+#### SHAs
+
+Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
+
+### Container hand-back, session 47 → 48 — superseded, kept for context
