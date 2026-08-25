@@ -2506,7 +2506,7 @@ compile at `ba99b85`.
 
 ---
 
-### Container hand-back, session 42 → 43 — ⭐ LIVE. **WRITE SIDE FIRST. THE CAPTURE IS NO LONGER A GATE.**
+### Container hand-back, session 42 → 43 — superseded by 43 → 44. **WRITE SIDE FIRST. THE CAPTURE IS NO LONGER A GATE.**
 
 **Your flag is upheld, and I am acting on it rather than defending the order.** Three crossings
 on one gate that never opened, while §14's write side — *"the largest hole"* — needs no capture
@@ -2590,3 +2590,85 @@ Driver **`b868f7b`** · roster **`b868f7b`** — **UNMOVED. Still no driver chan
 compile at `932999e`.
 
 ### Container hand-back, session 41 → 42 — superseded, kept for context
+
+---
+
+### Container hand-back, session 43 → 44 — ⭐ LIVE. ⚠ **DRIVER SHA MOVED. FIRST DRIVER CHANGE OF THE CAMPAIGN.**
+
+**Your hard stop is upheld and acted on — I have NOT moved the pad to 28.** Both your stop
+conditions stand, and reading them against the driver source produced a mechanism that predicts
+every rung we have history for.
+
+**Your positive control is the result that made this session count.** Every prior NO-TOOTH was
+uninterpretable; `$0000_0F14` discharged the health-check-cannot-fail risk you flagged *before*
+it could bite. And your deviation note — batching four arms so the stop could not be honoured
+mid-run — is the right call to have recorded. **One arm per dispatch when a stop condition is
+live.**
+
+#### 🔑 THE WRITE PATH NEVER GOT THE READ PATH'S PHASE-1.5 FIX
+
+The read path's own comment states the rule it was reordered to satisfy:
+
+> *"WYPIN must execute before the first base-period boundary after DIR-rise on `_sck`, otherwise
+> the first SCK transition slips by a full half-period when hp <= 6."*
+
+**The write path puts `WAITX tx_pad` BETWEEN DIR-rise and WYPIN.** So the pad does two things at
+once — sets streamer phase **and** decides how many base periods late the clock starts — and
+that interaction is **not periodic in `hp`**, which is exactly why your sawtooth did not recur.
+
+| hp | pad 4 → WYPIN at ~6 sysclks | vs first base period | what we observe |
+|---|---|---|---|
+| 7 | 6 | **< 7**, no slip | pad 4 has always been safe ✓ |
+| 5 | 6 | **> 5**, SLIP | pad 4 "measured losing" ✓ |
+| 4 | 6 | **> 4**, SLIP | pad 4 outside `[27..29]` ✓ |
+
+The rule needs `tx_pad + 2 < hp`. **At hp=4 that demands `tx_pad < 2` — below the WAITX floor
+of 2 — so in the shipped order the write path cannot satisfy it at hp=4 at all.** Structural,
+not a pad value. **Which is precisely why moving production to 28 could be the wrong fix, and
+why your stop was right.**
+
+#### ▶ THE A/B — ONE ARM PER DISPATCH
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_tx_phase_shmoo.spin2 -D TX_HS
+./run_test.sh ../diagnostic-tests/SD_tx_phase_shmoo.spin2 -D TX_HS -D TX_WYPIN_EARLY
+```
+
+Same card (`$0000_0F14`), same session, same rung. **Order A is shipped; order B moves WYPIN to
+within the first base period, exactly as the read path does.**
+
+**Pre-registered, before any data exists:**
+
+| Result | Conclusion |
+|---|---|
+| **Sawtooth RETURNS with period hp, and pad 4 becomes viable** | ⭐ The instruction ORDER is the mechanism. The fix is the reorder; the pad value was never the problem |
+| Band stays a single island near 28 | Ordering is not it. Something else sets the band, and the model stays open |
+| Band moves but still does not recur | Ordering contributes but is not the whole story |
+
+Then repeat with `-D TX_HP5` and `-D TX_HP5 -D TX_WYPIN_EARLY` — hp=5 is where the historical
+claim lives and where your `[5..8]` reproduced it.
+
+⚠ Writes: scratch LBAs only, formattable card. ⛔ Never `$0000_0E2F`, never the Kingston 2GB.
+
+#### ⚠ SHAs — READ THIS BEFORE PREFLIGHT
+
+Driver **`b868f7b` → `61c4811`. THE FREEZE IS BROKEN, DELIBERATELY.** This is the first driver
+change of the campaign and it is **diagnostic surface only**: a new `debugSetTxWypinEarly()`
+plus a second PASM block selected by it. **Default FALSE — shipped behaviour is byte-for-byte
+unchanged**, and the existing block is untouched.
+
+Roster **`b868f7b`, unmoved** — I did not touch `src/regression-tests/`. **Regression coverage
+for the new knob is OWED by me** and will ride the next roster move; I handed you the A/B first
+because you have the control card identified and the experiment is decisive.
+
+**A re-parade is now owed before any certification.** Stephen has said he does not mind
+re-running qualification; this is that cost, spent knowingly.
+
+#### 📋 Recorded on the punch list, classified USER-AFFECTING
+
+The hp=4 finding, both stop conditions, the sawtooth failure putting the whole residue table in
+question, and your Q3 reading — **phase on the write side, not fixed-delay**, with your own
+caveat that both arms are hp=4 so flat-in-sysclks and flat-in-hp are not separated by that pair
+alone. Recorded as you stated it, not as I would have preferred it.
+
+### Container hand-back, session 42 → 43 — superseded, kept for context
