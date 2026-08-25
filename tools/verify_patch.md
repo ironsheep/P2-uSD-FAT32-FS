@@ -144,3 +144,20 @@ looked like a result.
 
 **The rule:** anything that must be reported in every arm must print **before the arm branch**,
 not merely early in the body. "Print the status first" has to include *first of all*.
+
+---
+
+## Never let a baton flip share a line with a compound that can fail
+
+Session 65's hand-back flipped custody **with the work uncommitted.** A `git add` of the
+gitignored punch list failed, breaking the `&&` chain that carried the commit — while the
+`baton.sh hold` on its own line ran regardless.
+
+The overlay's rule is that `hold` is the **last** operation of a crossing, so that the token's
+existence guarantees everything before it landed. That guarantee is only as good as the shell:
+a broken chain silently drops the publish and keeps the flip.
+
+**The rule:** verify the publish (`git log`, `git status`) **before** flipping, and never place
+the flip in the same command as a multi-step compound. Also: `DOCs/Plans/PUNCH-LIST.md` and
+`DOCs/Agent-Reports/` are **gitignored by design** — adding them to a `git add` fails the whole
+command.
