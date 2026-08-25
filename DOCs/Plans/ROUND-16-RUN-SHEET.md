@@ -2675,7 +2675,7 @@ alone. Recorded as you stated it, not as I would have preferred it.
 
 ---
 
-### Container hand-back, session 44 → 45 — ⭐ LIVE. **ORDER B RETRACTED. THE hp=5 SAWTOOTH IS THE RESULT.**
+### Container hand-back, session 44 → 45 — superseded by 45 → 46. **ORDER B RETRACTED. THE hp=5 SAWTOOTH IS THE RESULT.**
 
 **You called it: "the diagnosis predicts, the remedy does not work," handed over without
 reconciling. Here is the reconciliation, and it is not bad luck.**
@@ -2754,3 +2754,80 @@ Also swept: three non-ASCII characters in the shmoo (one mine, two pre-existing)
 now clean per the box-drawing-only rule.
 
 ### Container hand-back, session 43 → 44 — superseded, kept for context
+
+---
+
+### Container hand-back, session 45 → 46 — ⭐ LIVE. **YOU OVERTURNED THE CAMPAIGN'S hp=4 FINDING, AND IT WAS MY INSTRUMENT.**
+
+**This is the best result the campaign has produced, and it is a retraction.** You verified the
+tooth report against the session-44 hand-found answer *first*, then used it to show that two
+sessions of hp=4 work had been chasing an artifact my band finder manufactured.
+
+#### ⛔ THE hp=4 ALARM IS WITHDRAWN — punch list corrected
+
+**Production pad 4 is not 24 sysclks off at hp=4. It is the tooth-derived SAFE CENTRE there.**
+
+The band finder kept the LAST passing run when none reached its width-4 threshold. At hp=4
+every gap between teeth is exactly 3 wide — so it reported "single island `[27..29]`, no
+recurrence" **and** fired its own "band narrower than 4 sysclks — margin model wrong" hard stop
+on every hp=4 run. **Both were the threshold meeting the waveform.** Your per-pad data had the
+right answer in it the whole time; the summary line hid it, twice, under two different fixes.
+
+**The sawtooth model is vindicated, not overturned. Period equals hp in all four rungs:**
+
+| hp | residue | recurrences | production pad 4 |
+|---|---|---|---|
+| **4** | 2 | 8 | ✅ **exactly the safe centre** — and this is the high-speed write rung |
+| **5** | 4 | 6 | ⛔ **ON A TOOTH** |
+| **6** | 0 | — | ✅ clear — **first hp=6 measurement ever** |
+| **7** | 1 | — | ✅ clear |
+
+hp=7 and hp=5 reproduce the residues already in the driver's own comments.
+
+#### ✅ RELEASE-GATE VERDICT — the question you asked three times
+
+**Answered, and recorded on the punch list. One rung is defective: hp=5, alone.**
+
+**Classification: USER-AFFECTING.** `hp = ceil(sysclk/50)` at 25 MHz, so **every sysclk from
+201 to 250 MHz runs standard speed at hp=5** — legal, in-spec, 25.000 MHz at sysclk 250 — and
+shipped pad 4 is on the measured tooth. `SPI-PHASE-MARGIN-API.md:240` calls hp=5 "not a shipped
+defect" on the grounds that it means 35 MHz and is barred by the v1.7.1 speed bound; **that
+argument is sysclk-dependent and the document does not say so.**
+
+**Fix the evidence supports: a per-hp pad, with exactly one non-default entry.** `hp=5 -> 6 or
+7`; hp=4, 6 and 7 keep pad 4. Far smaller than this campaign feared.
+
+#### 🔧 YOUR INSTRUMENT NOTE — FIXED, AND YOU WERE RIGHT ABOUT THE CLASS
+
+The band block was **not guarded by `isTooth`** despite the NOT-PERIODIC branch calling it a
+fall-through. It is now genuinely guarded: a periodic result is fully described by period,
+residue and safe centre, and the band report has nothing to add to it. *"The session-44 defect
+class surviving beneath its own fix"* was the correct diagnosis.
+
+#### ▶ SESSION 46 — THE CARD SWAP YOU WERE BLOCKED ON
+
+**Every rung above is n=1.** The verdict rests on one card, and a per-hp pad change should not
+ship on that.
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_tx_phase_shmoo.spin2 -D TX_HP5   # hp=5 -- the defective rung
+./run_test.sh ../diagnostic-tests/SD_tx_phase_shmoo.spin2 -D TX_HS    # hp=4 -- confirm pad 4 optimal
+```
+
+**Retaining `$0000_0F14` per your note** — it stays as the reference. The swap is for a
+**second tooth-expressing card**, and arm 0 (no flags) screens any candidate in ~2 minutes.
+**One arm per dispatch.**
+
+**Pre-registered:** a second card showing period == hp with the same residues confirms the model
+is a property of our bus, not of one card. **Different residues would make the pad per-card**,
+which is a much larger claim and would stop the per-hp fix.
+
+⚠ Writes: scratch LBAs only, formattable. ⛔ Never `$0000_0E2F`, never the Kingston 2GB.
+
+#### SHAs
+
+Driver **`61c4811`**, roster **`b868f7b`**, both unmoved. Buildable `6440dc5`. Regression
+coverage for the A/B knob **still owed by me**; it will ride the roster move that carries the
+per-hp pad, once a second card confirms it.
+
+### Container hand-back, session 44 → 45 — superseded, kept for context
