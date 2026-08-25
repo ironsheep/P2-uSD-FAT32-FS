@@ -549,17 +549,30 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, nWritten
 
         best  := -1
         bestN := 0
-        repeat b from 0 to 7
-            n    := 0
-            prev := (capBuf[0] >> b) & 1
-            repeat i from 1 to CAP_SAMPLES - 1
-                cur := (capBuf[i] >> b) & 1
-                if cur <> prev
-                    n++
-                prev := cur
-            if n > bestN
-                bestN := n
-                best  := b
+        if candChan[idx] == 1
+            '  ONE PIN, EIGHT TIME SAMPLES PER BYTE. Unpack MSB-first (X_ALT_ON is set in
+            '  $C081_0000) and count transitions in the SERIAL stream. This is the control,
+            '  and it is the measurement that matters.
+            bestN := serialTransitions(nWritten)
+            best  := 0
+        elseif candChan[idx] == 8
+            '  ONE SAMPLE PER BYTE: the bits ARE parallel channels and the old counter holds.
+            repeat b from 0 to 7
+                n    := 0
+                prev := (capBuf[0] >> b) & 1
+                repeat i from 1 to nWritten - 1
+                    cur := (capBuf[i] >> b) & 1
+                    if cur <> prev
+                        n++
+                    prev := cur
+                if n > bestN
+                    bestN := n
+                    best  := b
+        else
+            '  4-pin and 16-pin packings are NOT analysed. Saying so beats reporting a number
+            '  computed under the wrong model -- which is the whole history of this file.
+            bestN := -1
+            best  := -1
 
         ' *** BYTES WRITTEN IS THE DISCRIMINATOR SESSION 47 LACKED. ***
         ' Transition counts cannot tell "the streamer never ran" from "it ran for one
@@ -582,17 +595,74 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, nWritten
             quit
         debug("    mode=$", uhex_long_(candMode[idx]), "  STAGE=", udec_(capStage), ...
               "  BYTES WRITTEN=", udec_(nWritten), " of ", udec_(CAP_SAMPLES))
-        debug("    busiest bit=", sdec_(best), "  transitions=", udec_(bestN), ...
-              zstr_(bestN > 100 ? @sawBus : @sawNothing))
+        if bestN < 0
+            debug("    packing not analysed for this mode -- read the raw dump below")
+        else
+            debug("    busiest ch=", sdec_(best), "  transitions=", udec_(bestN), ...
+                  zstr_(plausibleBus(bestN, nWritten, candChan[idx]) ? @sawBus : @sawNothing))
+        dumpRaw(nWritten)
         capMode := 0
 
     debug(" ")
     debug(" ")
-    debug("  >>> READ THE CONTROLS (cand 4 and 5) FIRST. They use $C081_0000 | pin<<17 --")
+    debug("  >>> READ THE CONTROLS -- CANDIDATES 0 AND 1. They use $C081_0000 | pin<<17 --")
     debug("  >>> STREAM_RX_BASE, the word the shipping driver uses for EVERY sector read.")
     debug("  >>> If the CONTROLS also come back near zero, the encoding was never the")
     debug("  >>> problem and the fault is in this harness. Report BYTES WRITTEN and STAGE")
     debug("  >>> for every candidate -- those two numbers decide it, not the transitions.")
+
+
+PRI plausibleBus(nTrans, nBytes, nChan) : ok
+' *** "THOUSANDS OF TRANSITIONS" WAS A BAD CRITERION AND IT PRODUCED A FALSE POSITIVE. ***
+' Session 49: candidate 5 was flagged SAW THE BUS on 32_767 transitions in 32_768 samples --
+' a toggle EVERY sample, on bit 6 = P62, which is NOT CONNECTED TO THE CARD. A floating pin
+' satisfies "thousands" trivially, and the stale trailer pointed a reader straight at that
+' row for the FLATTERING verdict.
+'
+' A real SCK at hp=7 toggles once per 7 sysclks, so roughly nSamples/7 -- comfortably under a
+' third of the samples. Anything at or near one-per-sample is a floating input, not a clock.
+
+    ok := nTrans > (nBytes / 32) and nTrans < (nBytes / 3)
+
+
+PRI serialTransitions(nBytes) : nTrans | i, b, cur, prev, started
+' Count transitions in a 1-pin capture, where each byte holds EIGHT CONSECUTIVE TIME
+' SAMPLES of one pin, MSB first.
+
+    nTrans  := 0
+    started := false
+    prev    := 0
+    repeat i from 0 to nBytes - 1
+        repeat b from 7 to 0
+            cur := (capBuf[i] >> b) & 1
+            if started and cur <> prev
+                nTrans++
+            prev    := cur
+            started := true
+
+
+PRI dumpRaw(nBytes) | i, j, ln
+' *** PRINT THE RAW DATA. ***
+' Every failure of this instrument has been the summary layer lying about bytes that were
+' fine. Session 49 settled it: the streamer wrote exactly the right count in all six modes
+' while the summary reported noise. A reader can classify 32 bytes by eye -- bus activity,
+' idle, or sentinel -- and needs no model at all to do it.
+
+    debug("    raw head:")
+    repeat i from 0 to 1
+        ln := i * 16
+        debug("      +", udec_(ln), ": ", uhex_byte_(capBuf[ln+0]), " ", uhex_byte_(capBuf[ln+1]), ...
+              " ", uhex_byte_(capBuf[ln+2]), " ", uhex_byte_(capBuf[ln+3]), " ", ...
+              uhex_byte_(capBuf[ln+4]), " ", uhex_byte_(capBuf[ln+5]), " ", ...
+              uhex_byte_(capBuf[ln+6]), " ", uhex_byte_(capBuf[ln+7]))
+    if nBytes > 1024
+        debug("    raw at +1024:")
+        repeat i from 0 to 1
+            ln := 1024 + i * 16
+            debug("      +", udec_(ln), ": ", uhex_byte_(capBuf[ln+0]), " ", uhex_byte_(capBuf[ln+1]), ...
+                  " ", uhex_byte_(capBuf[ln+2]), " ", uhex_byte_(capBuf[ln+3]), " ", ...
+                  uhex_byte_(capBuf[ln+4]), " ", uhex_byte_(capBuf[ln+5]), " ", ...
+                  uhex_byte_(capBuf[ln+6]), " ", uhex_byte_(capBuf[ln+7]))
 
 
 PRI sweepCount(bytesPerSample) : n
@@ -920,7 +990,16 @@ DAT
                 LONG    $F000_0000 | $0080_0000 | (48 << 17)  ' 5 16P WFWORD base 48, no overlap
 
     ' Bytes the streamer writes PER SAMPLE in each mode. WFBYTE modes are 1; WFWORD is 2.
-    candBPS     LONG    1, 1, 1, 1, 1, 2
+    candBPS     LONG    1, 1, 1, 1, 1, 2       ' bytes the streamer writes per SAMPLE
+    ' Samples PACKED per byte, and channels per sample. *** THIS IS WHAT THE ANALYSIS GOT
+    ' WRONG FOR FOUR PASSES. *** The transition counter read every byte as 8 PARALLEL
+    ' CHANNELS -- true only for the 8-pin mode. In 1-pin a byte is EIGHT CONSECUTIVE TIME
+    ' SAMPLES OF ONE PIN; in 4-pin it is two samples of four pins. Reading packed serial data
+    ' as parallel channels yields exactly the 22-25 counts every candidate returned in every
+    ' pass of this instrument. Session 49's bytes-written column proved the streamer had been
+    ' correct all along: 4096/4096/32768/16384/16384/32768 is EXACTLY right for each mode.
+    candSamp    LONG    8, 8, 1, 2, 2, 1       ' time samples packed per byte
+    candChan    LONG    1, 1, 8, 4, 4, 16      ' channels per sample
 
     candName    LONG    @cn0, @cn1, @cn2, @cn3, @cn4, @cn5
 

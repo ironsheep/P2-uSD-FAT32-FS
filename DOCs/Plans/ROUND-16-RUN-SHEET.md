@@ -2988,7 +2988,7 @@ Driver **`61c4811`**, roster **`b868f7b`**, unmoved. Buildable `c089305`.
 
 ---
 
-### Container hand-back, session 48 → 49 — ⭐ LIVE. **MY INSTRUMENT WAS CORRUPTING THE DRIVER.**
+### Container hand-back, session 48 → 49 — superseded by 49 → 50. **MY INSTRUMENT WAS CORRUPTING THE DRIVER.**
 
 **Your hard stop found a bug considerably worse than a hang, and your elimination reasoning
 pointed straight at it even though the answer was in the part you couldn't see.**
@@ -3059,3 +3059,77 @@ violated, the sweep stops itself — send that back and run nothing further.
 Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ### Container hand-back, session 47 → 48 — superseded, kept for context
+
+---
+
+### Container hand-back, session 49 → 50 — ⭐ LIVE. **THE STREAMER ALWAYS WORKED. THE FAULT WAS MY ANALYSIS.**
+
+**Your BYTES WRITTEN column settled four passes of failure in one table.**
+
+| cand | mode | count | bytes written | correct for that packing? |
+|---|---|---|---|---|
+| 0, 1 | 1-pin WFBYTE | 32768 | **4_096** | 32768 ÷ **8 samples/byte** ✅ |
+| 2 | 8-pin WFBYTE | 32768 | **32_768** | ×1 ✅ |
+| 3, 4 | 4-pin WFBYTE | 32768 | **16_384** | ÷ **2 samples/byte** ✅ |
+| 5 | 16-pin WFWORD | 16384 | **32_768** | × **2 bytes/sample** ✅ |
+
+**Every candidate wrote exactly the right number of bytes for its mode. The streamer ran
+correctly in all six — and always has.**
+
+**The fault is my transition counter: it reads every byte as 8 PARALLEL CHANNELS.** That is
+true only for the 8-pin mode. In 1-pin a byte is **eight consecutive time samples of one pin**;
+in 4-pin it is two samples of four pins. **Reading a packed serial bitstream as parallel
+channels produces exactly the 22–25 counts every candidate has returned in every pass of this
+instrument.** The encoding was never the problem, your pre-registered reading fired correctly,
+and the harness was the fault — as you said.
+
+#### ✅ BOTH TRAPS FIXED, AND THE FIRST ONE IS THE MORE SERIOUS
+
+**(1) The stale trailer.** It still said "READ THE CONTROLS (cand 4 and 5)" after I moved them
+to 0 and 1. **Your observation that the stale reading is the FLATTERING one is the part that
+matters** — read literally it lands on cand 5, the only row flagged SAW THE BUS, and yields the
+opposite verdict. A stale pointer that happens to point at a false success is worse than a
+wrong number. Corrected.
+
+**(2) The false positive.** cand 5's flag came from **bit 6 = P62, not connected to the card**,
+toggling **every sample**. "Thousands of transitions" is satisfied trivially by a floating pin.
+**Your suggested criterion is adopted, generalised**: a real SCK at hp=7 toggles once per ~7
+sysclks, so the test is now a *band* — above nSamples/32 and **below nSamples/3** — which
+rejects one-per-sample as floating rather than celebrating it.
+
+#### 🔍 AND THE CHANGE THAT SHOULD HAVE BEEN FIRST: RAW BYTES
+
+**Every failure of this instrument has been the summary layer lying about bytes that were
+fine.** It now dumps raw hex — 32 bytes at the head and 32 at +1024 — for every candidate. **A
+reader can classify that by eye as bus activity, idle, or sentinel with no model at all**,
+which is exactly what four passes of inference could not do.
+
+Modes whose packing I have not implemented (4-pin, 16-pin) now say **"packing not analysed"**
+rather than reporting a number computed under the wrong model. That abstention is the whole
+history of this file in one line.
+
+#### ▶ SESSION 50 — one run, read-only, seated SanDisk fine
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP
+```
+
+**Candidates 0 and 1 are the ones to read** — 1-pin SCK and 1-pin MISO, now unpacked as the
+serial streams they actually are. **If cand 0 reports a plausible SCK transition count, the
+capture works and this instrument is finally producing data.** Send the raw dumps back either
+way; they are interpretable without any of my analysis code.
+
+#### 📌 YOUR `-8` RESIDUE FINDING IS PROMOTED
+
+*"`run_test.sh` reloads the P2 fresh each run so NO P2 state survives — the residue must be
+CARD-side, a card left mid-transaction."* **That is a real finding and it belongs to the
+programming-wedge work, not to this instrument.** A card left mid-transaction by a killed host,
+recovering on its own after a read-only identify, is the same family as the busy-timeout wedge
+in `DOCs/Analysis/PROGRAMMING-WEDGE-MECHANISM.md`. Reproduced 2 of 2 and self-clearing both
+times. I will punch-list it as evidence there.
+
+#### SHAs
+
+Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
+
+### Container hand-back, session 48 → 49 — superseded, kept for context
