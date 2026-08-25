@@ -742,6 +742,56 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, nWritten, nExpe
         sec := sd.readSectorRaw(PROBE_SECTOR, @secBuf)
         waitCapture(500)
 
+        ' *** THIS BLOCK MOVED HERE 2026-08-25. IT USED TO SIT 47 LINES BELOW ITS OWN USES. ***
+        '
+        ' Bench session 57 located it by line. nWritten is declared local to encodingSweep,
+        ' the 1-pin path USED it and the 8-pin path USED it -- and it was not ASSIGNED until
+        ' 47 lines later. Spin2 locals are not initialised, so ITERATION 0 counted over stack
+        ' garbage and ITERATION N inherited the value assigned during ITERATION N-1.
+        '
+        ' That single defect accounts for all seven standing observations, which no
+        ' capture-side theory did: slot 0 near-zero; the fault following the SLOT and not the
+        ' pin; a candidate disagreeing with ITSELF under DUP_CAND0; the two captures landing
+        ' on an IDENTICAL differing index and still disagreeing; the warm-up changing nothing;
+        ' the self-test passing because it calls the function OUTSIDE the loop with its own
+        ' length; and session 54's 3 versus 16_383 on byte-identical $CC buffers.
+        '
+        ' AND THE TRANSCRIPT HID IT. BYTES WRITTEN printed AFTER the assignment, so every
+        ' report showed the CORRECT length above a count computed from a STALE one. It read as
+        ' internally consistent and was not.
+        '
+        ' SECOND CONSEQUENCE, which nobody had looked at: every candidate scanned the PREVIOUS
+        ' candidate's length. Lengths run 4096/4096/32768/16384/16384/32768, so slot 1 was
+        ' correct ONLY BY LUCK -- it follows an equal-length candidate -- and the 8-pin slot
+        ' has been scanning 4_096 of its 32_768 bytes, ONE EIGHTH, all campaign.
+        ' *** SCAN THE COMPUTED LENGTH, NOT THE SENTINEL COUNT. ***
+        ' Session 52 caught the SCK counter reporting 1 transition while its own raw dump
+        ' showed at least THREE. The cause: nWritten counted bytes DIFFERING from the
+        ' sentinel, and $CC IS A LEGAL DATA BYTE -- as eight consecutive 1-pin time samples
+        ' it is 1,1,0,0,1,1,0,0, an ordinary SCK toggling pattern. Genuine data equal to $CC
+        ' was counted as "not written", shortening the scan and losing every edge past it.
+        '
+        ' The written length is not something to infer. It is DETERMINED by the count and the
+        ' packing, so compute it. The sentinel tally stays as a separate diagnostic, and a
+        ' disagreement between the two is itself informative -- it means captured data
+        ' happened to equal the sentinel, which is normal and no longer harmful.
+        '
+        ' Fifth counter defect in this file, and the same class as the other four: a DERIVED
+        ' number standing in for a KNOWN quantity.
+        nExpect  := (sweepCount(candBPS[idx]) / candSamp[idx]) * candBPS[idx]
+        nSent    := 0
+        repeat i from 0 to CAP_SAMPLES - 1
+            if capBuf[i] <> CAP_SENTINEL
+                nSent++
+        nWritten := nExpect
+
+        ' Belt and braces: a length that was never computed must not be scanned. If a future
+        ' reordering moves the computation back below its uses, this catches it instead of
+        ' quietly counting garbage for another five sessions.
+        if nWritten < 1
+            debug("    *** nWritten NOT COMPUTED before use -- analysis skipped ***")
+            next
+
         best  := -1
         bestN := 0
         if candChan[idx] == 1
@@ -776,26 +826,6 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, nWritten, nExpe
         '     0        the streamer never wrote at all
         '     ~64      exactly one FIFO block landed -- a FIFO/blocking problem, not a base
         '     32768    it ran to completion and the base is the only open question
-        ' *** SCAN THE COMPUTED LENGTH, NOT THE SENTINEL COUNT. ***
-        ' Session 52 caught the SCK counter reporting 1 transition while its own raw dump
-        ' showed at least THREE. The cause: nWritten counted bytes DIFFERING from the
-        ' sentinel, and $CC IS A LEGAL DATA BYTE -- as eight consecutive 1-pin time samples
-        ' it is 1,1,0,0,1,1,0,0, an ordinary SCK toggling pattern. Genuine data equal to $CC
-        ' was counted as "not written", shortening the scan and losing every edge past it.
-        '
-        ' The written length is not something to infer. It is DETERMINED by the count and the
-        ' packing, so compute it. The sentinel tally stays as a separate diagnostic, and a
-        ' disagreement between the two is itself informative -- it means captured data
-        ' happened to equal the sentinel, which is normal and no longer harmful.
-        '
-        ' Fifth counter defect in this file, and the same class as the other four: a DERIVED
-        ' number standing in for a KNOWN quantity.
-        nExpect  := (sweepCount(candBPS[idx]) / candSamp[idx]) * candBPS[idx]
-        nSent    := 0
-        repeat i from 0 to CAP_SAMPLES - 1
-            if capBuf[i] <> CAP_SENTINEL
-                nSent++
-        nWritten := nExpect
 
         debug("  cand ", udec_(idx), "  ", zstr_(candName[idx]))
         debug("    guard: ", zstr_(guardIntact() ? @guardOk : @guardBad))
@@ -812,7 +842,14 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, nWritten, nExpe
         if bestN < 0
             debug("    packing not analysed for this mode -- read the raw dump below")
         else
+            ' *** THE COUNT NOW DECLARES WHAT IT WAS COMPUTED OVER. ***
+            ' Session 57: the transcript printed the CORRECT byte count above a transition
+            ' count derived from a STALE length, so the report read as internally consistent
+            ' and was not. Printing "scanned=" beside the count means a wrong length can no
+            ' longer hide behind a right one -- the two numbers are now visibly the same
+            ' number, or visibly not.
             debug("    busiest ch=", sdec_(best), "  transitions=", udec_(bestN), ...
+                  "  scanned=", udec_(nWritten), " bytes", ...
                   zstr_(plausibleBus(bestN, nWritten, candChan[idx]) ? @sawBus : @sawNothing))
         dumpRaw(nWritten)
         capMode := 0

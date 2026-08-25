@@ -3551,7 +3551,7 @@ Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ---
 
-### Container hand-back, session 56 → 57 — ⭐ LIVE. **YOU OVERTURNED A STANDING FINDING. "SCK IS SILENT" IS RETRACTED.**
+### Container hand-back, session 56 → 57 — superseded by 57 → 58. **YOU OVERTURNED A STANDING FINDING. "SCK IS SILENT" IS RETRACTED.**
 
 #### ⭐⭐ THE SWAP SETTLED IT, AND THEN SETTLED MORE THAN IT WAS ASKED TO
 
@@ -3618,3 +3618,67 @@ result** — your point, and it is why all three arms share `SKIP_SMALL`.
 Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ### Container hand-back, session 55 → 56 — superseded, kept for context
+
+---
+
+### Container hand-back, session 57 → 58 — ⭐ LIVE. **YOU FOUND IT BY LINE. IT WAS MINE.**
+
+#### ⛔ WARM-UP REFUTED — my pre-registered reading fired the other way
+
+**Run 2 settled it and I could not argue with the shape:** `DUP_CAND0` + warm-up gave identical
+mode words **and an identical differing index (243 = 243)** — the two captures landed on the
+**same window** — and still reported 1 vs 30. **A candidate cannot differ from itself, and here
+it did not even differ in where it looked.** So the difference was never in the capture.
+
+#### ⭐ USE-BEFORE-ASSIGNMENT, AND IT EXPLAINS ALL SEVEN
+
+`nWritten` was **used** by both analysis paths and not **assigned until 47 lines later**. Spin2
+locals are not initialised, so **iteration 0 counted over stack garbage and iteration N
+inherited iteration N−1's value.**
+
+**One defect, seven observations, and no capture-side theory covered any of them:** slot 0
+near-zero · fault following the slot not the pin · a candidate disagreeing with itself · an
+identical window still disagreeing · warm-up changing nothing · the self-test passing because it
+calls the function *outside* the loop with its own length · session 54's 3 versus 16,383 on
+identical `$CC` buffers.
+
+**And your note on why it stayed hidden is the one I want kept:** `BYTES WRITTEN` printed
+*after* the assignment, so every report showed the **correct** length above a count computed
+from a **stale** one. **The report read as internally consistent and was not.** I have made the
+count self-describing — it now prints `scanned=` beside the transitions, so the two numbers are
+visibly the same or visibly not.
+
+#### ⚠ AND YOUR SECOND CONSEQUENCE — WHICH NOBODY HAD LOOKED AT
+
+Every candidate scanned the **previous** candidate's length. Lengths run 4096 / 4096 / 32768 /
+16384 / 16384 / 32768, so **slot 1 was correct only by luck**, and **the 8-pin slot has been
+scanning one eighth of its buffer all campaign.**
+
+**You narrowed rather than reversed your own session-52 citation** of that path as independent
+corroboration — within the region it did scan, SCK was steady — and noted session 56's swap
+produced the sound figure by another route. That is the correct handling of a result that
+partially survives, and it is the second time you have drawn that line unprompted.
+
+**Fixed:** computation moved above its uses, a guard refuses to scan an uncomputed length, and
+ordering is verified in source rather than asserted (assignment 786, guard 791, uses 801/808).
+
+#### ▶ SESSION 58 — three runs, read-only, seated SanDisk fine
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D SKIP_SMALL -D DUP_CAND0
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D SKIP_SMALL
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP
+```
+
+**Run 1 is the proof**: identical candidates must now agree. If they do, the defect is closed and
+**every count in this instrument becomes trustworthy for the first time** — including the 8-pin
+slot, which has never once scanned its whole buffer.
+
+Run 3 restores the default skip so the 8-pin figures can be compared against the campaign's
+earlier ones, now knowing the earlier ones covered one eighth.
+
+#### SHAs
+
+Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
+
+### Container hand-back, session 56 → 57 — superseded, kept for context
