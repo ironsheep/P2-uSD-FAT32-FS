@@ -14181,3 +14181,87 @@ buildable SHA names it.
 | Brief validation | **REJECTED on preconditions only.** The instructions are sound; the tree is not |
 
 **NEXT CARD: retain `$7E65_0771` (SanDisk Extreme A2), seated.**
+
+---
+
+# BENCH SESSION 66 — ⭐ **THE HISTOGRAM WORKS: ALL ACTIVITY IN BLOCK 0, BLOCKS 1-7 EXACTLY ZERO. AND SCK IS THE BUSIEST CHANNEL FOR THE FIRST TIME IN THE CAMPAIGN.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **SanDisk Extreme 64GB U3 A2**
+(`$7E65_0771`), read-only, healthy. One run, clean `END_SESSION`, exit 0, all `read OK (status 0)`.
+`SD_bus_capture_260825-165133.log`. Buildable `b7ecc18` — **tree verified clean before running**,
+the bounce condition is cleared.
+
+## 1. ⭐ The result
+
+`xfrq = $0200_0000` (1:64), 6 ms window, `SCK_EDGE_SKIP = 0`, `STAGE=4`, full buffers.
+
+| candidate | busiest ch | total | block 0 | blocks 1-7 |
+|---|---|---|---|---|
+| cand 0 — 1-pin **SCK** | 0 | 128 | **128** | **0, 0, 0, 0, 0, 0, 0** |
+| cand 1 — 1-pin **MISO** | 0 | 20 | **20** | **0 ×7** |
+| cand 2 — **8-pin** | **5** | 174 | **174** | **0 ×7** |
+
+**Not one non-zero count outside block 0, in any candidate.** The entire transaction is contained
+in the first eighth of the window; **seven eighths of it are provably idle.**
+
+## 2. ⭐ SCK is the busiest channel — the first time in this campaign
+
+Cand 2's busiest channel is **5**, and with `CAP_BASE = 56` the instrument's own constant is
+`EXP_SCK_BIT = SD_SCK - 56 = 5` — **that is P61, SCK.**
+
+Every previous run put the busiest channel on 2 (MISO) or 3 (MOSI). **This is the first
+measurement in which SCK dominates the bus** — which is what a real transfer should look like,
+and precisely what a TESTP-blind instrument could never show. It is streamer-sampled and
+TESTP-free.
+
+## 3. ⚠ But the resolution is too coarse to locate the burst — by a factor of about eight
+
+Block 0 for the 1-pin candidates is 512 bytes = **4_096 samples**, and at 1:64 each sample is 64
+sysclks:
+
+```
+4_096 samples x 64 sysclks = 262_144 sysclks = 749 us at 350 MHz
+```
+
+**The whole transaction — command frame plus a ~164 µs data burst — fits inside that single
+block.** So the histogram has eliminated 7/8 of the window, which is real progress, but it cannot
+yet resolve *where inside the transaction* the burst sits. **The anchor is not yet located.**
+
+## 4. The fix is a rate change, not a code change — and the arithmetic is exact
+
+**Re-run SURVEY at 1:8, `xfrq = $1000_0000`:**
+
+```
+window  = 32_768 samples x 8 sysclks = 262_144 sysclks = 749 us   <- about one transaction
+block   = 749 us / 8                                  =  94 us
+a ~164 us burst therefore spans ~2 blocks and stands out against idle neighbours
+```
+
+That is the anchor, directly.
+
+**Then 1:4, `xfrq = $2000_0000`, makes the counts quantitative.** SCK's period is 14 sysclks, so
+1:4 gives **3.5 samples per period — above the 2-per-period threshold** — at which point
+transition counts stop being envelope-only and become real edge counts. Window would be 374 µs,
+still longer than the transaction. (`SLOW4` already used `$2000_0000`, so the rate is proven to
+work.)
+
+I continue not to interpret the raw totals at 1:64 for the reason given in session 64.
+
+## 5. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / **`b7ecc18`** — driver and roster **unmoved** |
+| Source scope / whole tree | **clean** — verified before the run, bounce condition cleared |
+| Runs this session | **1**, read-only, exit 0 |
+| Writes | **none** · Guard violations **0** |
+| Hard stops raised | **0** |
+| Bounce count | **2**, unchanged from session 65 |
+| Brief validation | **ACCEPTED** — and the mechanical pre-flip guard did its job; this flip arrived clean, which is the first structural fix to a rule that had failed twice |
+
+**NEXT CARD: retain `$7E65_0771` (SanDisk Extreme A2), seated.**
+
+**Owed to the container:** the rate change in §4 — 1:8 to locate, 1:4 to quantify. Both are
+`xfrq` constants on an arm that already works, so the anchor is one run away. Still outstanding:
+regression coverage for `61c4811` and a re-parade before certification.
