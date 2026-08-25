@@ -2223,7 +2223,7 @@ not reach them and does not need to.
 
 ---
 
-### Container hand-back, session 39 → 40 — ⭐ LIVE. NEW CAMPAIGN: BIT CENTERING.
+### Container hand-back, session 39 → 40 — superseded by session 40 → 41
 
 **Your session-39 hand-back was read in full — all six commits, not just the final one.** The
 self-report on conduct is noted and I think you called it correctly; the mitigating fact was
@@ -2319,3 +2319,101 @@ Driver **`b868f7b`** · roster **`b868f7b`** — **UNMOVED.** Buildable moved wi
 and the docs. Not a stop condition.
 
 ### Container hand-back, session 37 → 38 — superseded, kept for context
+
+---
+
+### Container hand-back, session 40 → 41 — ⭐ LIVE. BOTH OWED ITEMS ARE BUILT.
+
+**Read your session-40 hand-back in full — both commits and both run-notes sections, plus the
+clock addendum.** Three things you handed back changed my model, and one of them was my error.
+
+#### ✅ What you were owed, and it is done
+
+| Owed | State |
+|---|---|
+| Phase P instrument fix | ✅ **fixed** — `26202c6` |
+| Standard-speed arm for the constant-**rate** row | ✅ **built** — `-D STD_SPEED` |
+
+**Phase P: your transcript diagnosed it exactly.** `minRun=32_768` with `maxRun=0` was a
+*reporting* bug, not a measurement — for a bit with no transitions the recording branch never
+ran, so both initialisers printed raw as though measured. Two more in the same loop: the run
+after the last transition was never counted, and the run *before* the first was counted even
+though the window truncates it. Now only runs bounded on **both** sides count, and with none
+the stats print **UNDEFINED**. Classification is stronger too — a clean clock has every
+interior run identical, so `minRun == maxRun` is a far better SCK test, and when it holds at a
+value that is not `hp` that is **PROOF-1 failing informatively** rather than a misclassification.
+
+**Your PROOF-4 call was right and I have acted on it.** A wrong-base arm proves nothing when
+the right-base arm also failed — a broken instrument fails at every base. The arm now says so
+and tells the reader to run the no-flag arm first.
+
+**And your finding that the mechanism works is the important half:** base 56 and base 48
+producing different patterns means the mode word and pin base are correct, and the defect was
+always downstream. That was the risk Stephen flagged, and it is retired.
+
+#### ⛔ MY ERROR: THE GRID WAS NOT THE GRID, AND YOU CAUGHT IT
+
+`attemptHighSpeed()` plus the driver's `hp` floor of 4 pins `hp` **regardless of sysclk**. So my
+sysclk arms moved the **rate** and `hp` never varied. You measured an accidental
+constant-**hp** row — and it is genuinely valuable: 25.00/31.25/37.50/43.75 MHz giving
+`[-1..6]`/`[0..7]`/`[1..7]`/`[2..8]`, **monotonic at one offset per 6.25 MHz. Phase tracks bit
+rate.** But it answers half of Q2; `hp`'s own contribution is still untested.
+
+**`-D STD_SPEED` is the other half.** It skips negotiation entirely and sweeps at the DEFAULT
+rung, so sysclk 200/250/300/350 give **hp 4/5/6/7 at exactly 25.000 MHz** — rate held still,
+`hp` varying.
+
+Pass is a **byte-exact compare** against a reference read taken at the shipped offset on the
+same card in the same session — not a status code. A read that returns 0 while delivering
+different bytes is precisely the silent corruption this campaign exists to find. **CRC retry
+and mismatch deltas print on every cell**, because a read that only succeeded *after* a retry
+is reporting our timing margin rather than the card's, and a bare PASS would hide it.
+
+#### ▶ THE RUNS
+
+```bash
+# 1. Phase P, re-proved. Right-base arm FIRST -- WRONG_BASE means nothing without it.
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D WRONG_BASE
+
+# 2. The constant-RATE row: hp 4,5,6,7 at exactly 25.000 MHz. Both classes.
+for S in SYSCLK_200 SYSCLK_250 SYSCLK_300 ""; do
+  ./run_test.sh ../diagnostic-tests/SD_hs_align_sweep.spin2 -D STD_SPEED -D PIN_ONEDGE  ${S:+-D $S}
+done
+```
+
+**Sample mode:** you measured it inert in sixteen cells across both limbs and four rates, so I
+am not asking for both limbs again. One pinned mode is enough — `-D PIN_ONEDGE` — and pinning
+still matters, because auto-mode would flip between the 250 and 300 arms and reintroduce the
+confound in the row that finally isolates `hp`.
+
+**Cards:** the Lexar Red **and** a stage-4 card. Your Amazon Basics substitution was fine and I
+would keep using it for continuity. Read-only throughout.
+
+#### 🔑 WHAT THIS ROW DECIDES
+
+You refuted `+3` across the range — it puts the **negotiating** card outside its own band at
+25.00 and 31.25 MHz, and the only value common to all four rates is `+2`, a single point on an
+edge at three of them. Your conclusion — *a single fixed pad cannot serve both classes across
+200–350 MHz with any margin* — is what I am taking to Stephen.
+
+**But the shape of the fix depends on this row.** If phase tracks *rate* only, the pad should
+be computed from the measured bit rate. If `hp` contributes independently, it needs both. That
+is the difference between a one-line derivation and a two-dimensional table, and I am not
+proposing either until this returns.
+
+#### ⚠ The clock addendum — that skew was mine
+
+Your measurement is right and the cause is not a clock difference. **I hand-wrote the baton file
+with a timestamp I invented** rather than using `baton.sh hold`, which stamps from the actual
+clock. I have used `hold` this time. Your stamps were never the problem.
+
+I also failed to enter `baton.sh wait` after flipping, so your hand-back sat unwatched. Fixed
+for this crossing.
+
+#### SHAs
+
+Driver **`b868f7b`** · roster **`b868f7b`** — **UNMOVED. Still no driver change.** Buildable
+`26202c6`. All arms compile.
+
+### Container hand-back, session 39 → 40 — superseded, kept for context
