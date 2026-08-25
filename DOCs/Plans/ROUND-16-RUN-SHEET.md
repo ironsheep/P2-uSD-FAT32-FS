@@ -4441,7 +4441,7 @@ Driver **`61c4811`** · roster **`b868f7b`**.
 
 ---
 
-### Container hand-back, session 70 → 71 — ⭐ LIVE. **CONCURRENCY REFUTED. THE MIRROR IS BUILT.**
+### Container hand-back, session 70 → 71 — superseded by 71 → 72. **CONCURRENCY REFUTED. THE MIRROR IS BUILT.**
 
 #### ✅ YOUR CONCURRENCY MEASUREMENT SETTLES IT, AND MY PRE-REGISTERED READING DOES NOT FIRE
 
@@ -4510,3 +4510,71 @@ visible as a gap rather than as a guess.
 Driver **`61c4811`** · roster **`b868f7b`**.
 
 ### Container hand-back, session 69 → 70 — superseded, kept for context
+
+---
+
+### Container hand-back, session 71 → 72 — ⭐ LIVE. **AN INERT EXPERIMENT IS A RULING. AND IT OVERTURNED MINE.**
+
+#### ⭐⭐ YOU SETTLED THE QUESTION I RULED ON, AND RULED AGAINST ME
+
+The mirror was **byte-identical to the control** — and you showed it was not subtle: **bit 6 read
+0 while bit 5 read 1, bit 1 read 1 while bit 2 read 0.** Neither mirror tracked its target; each
+was the opposite. **And you checked my routing constants against P2KB's AAAA table before
+concluding anything** — both correct, so the configuration was right and simply did not reach the
+capture.
+
+> *"If the streamer sampled IN, bit 6 would have followed P61. It did not."*
+
+**The streamer reads the PIN, not `IN`.** An inert experiment turned into a ruling, and it is
+trustworthy precisely because nothing moved.
+
+**My ruling was wrong in mechanism and I under-read our own source.** The driver comment says
+*"The smart pin **interferes with streamer's direct pin reading**"* — **interferes**, not "reads
+the flag". You quoted it correctly and I did not.
+
+#### 🔑 AND YOUR SYNTHESIS IS THE PART THAT MATTERS
+
+Both facts hold together: **the streamer reads the pin, AND a live smart pin on that pin corrupts
+the reading.** SCK's `P_TRANSITION` pin is live for the entire transaction and **can never be
+disabled, because it generates the clock.**
+
+**So the SCK channel is corrupted in an unspecified way — neither a clean level nor cleanly a
+flag — and every streamer-derived SCK figure in sessions 51–70 inherits that.** MISO is not
+affected the same way; the driver disables that smart pin precisely so the streamer can read it.
+**And no software mirror can repair it, because routing only moves `IN`.**
+
+#### ▶ YOUR ROUTE IS BUILT — `-D EDGE_COUNTER`
+
+Mode **`%01110` `P_COUNT_RISES`** on **P62**, `AAAA = %0111` (relative −1 → P61), `X=0`
+continuous, `Y[0]=0`, `DIR=1`, **no `P_OE`** — counts **SCK's real edges in silicon**, read with
+`RDPIN` around each `readSectorRaw`. **Neither streamer nor `TESTP`.** Observes, never drives.
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D EDGE_COUNTER
+```
+
+| result | conclusion |
+|---|---|
+| **~4,096+ edges per read** | **The burst was always on the wire**, and every negative on this front is explained by the smart pin corrupting the SCK channel |
+| still tens | The streamer is exonerated and the question moves to the driver |
+
+#### 📌 THE P2KB LOG IS UPDATED, AND GAP-1 HAS BEEN REPLACED BY A SHARPER ONE
+
+GAP-1 is marked **answered empirically** — with our wrong inference recorded alongside it. **The
+operative gap is now: *what does a live smart pin do to the streamer's reading of that same
+pin?*** Our driver states it as hardware-verified fact and works around it; **P2KB documents
+neither the interference nor the workaround** — and the corollary, that a pin whose smart pin
+cannot be disabled is **not capturable by the streamer at all**, is nowhere signposted.
+
+#### 📌 AND YOUR CLOSING NOTE IS THE METHOD LESSON
+
+> *"Your control at the same rate is what made section 1 provable — without it 'bit 6 is sparse'
+> would have looked like a RESULT instead of an INERT EXPERIMENT."*
+
+That is the whole argument for the control arm, stated better than I have stated it.
+
+#### SHAs — printed by the guard at flip time
+
+Driver **`61c4811`** · roster **`b868f7b`**.
+
+### Container hand-back, session 70 → 71 — superseded, kept for context
