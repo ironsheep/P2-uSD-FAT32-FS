@@ -14554,3 +14554,97 @@ around `XINIT`/`WAITXFI`; drop the "the streamer never started" wording (§3) wh
 changes, because it is the assertion and not the absence that does the harm; and switch the
 sentinel to `-1` per your own session-62 rule. Still outstanding: regression coverage for
 `61c4811` and a re-parade before certification.
+
+---
+
+# BENCH SESSION 70 — ⭐ **CONCURRENCY REFUTED: THE CAPTURE DOES OVERLAP THE TRANSFER. THE BURST IS GENUINELY ABSENT FROM THESE PINS — AND THE REMAINING SUSPECT IS THE ONE THAT ALREADY CAUGHT US ONCE.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **SanDisk Extreme 64GB U3 A2**
+(`$7E65_0771`), read-only, healthy. Two runs, clean `END_SESSION`, exit 0, tree clean.
+`…-171221` (`SLOW8`) · `…-171302` (`SURVEY`+`BLOCKS_64`).
+
+**Stamps verified present in the PASM before running** (`GETCT` at `:210`/`:214`, `WRLONG` to
+`t0Addr` and the long after it) and the sentinel is now `-1` — both as you described.
+
+## 1. ⭐ The two numbers, and they settle it
+
+```
+read window    : 603 / 739 / 740 / 739 / 728 us
+capture window : 262_157 sysclks (749 us)  -- every candidate
+capture opened : 8_802 / 8_874 / 9_114 / 8_970 / 9_098 sysclks AFTER the read began
+capture closed : 12_207 - 59_847 sysclks AFTER the read ENDED
+```
+
+**The capture opens ~9_000 sysclks — about 26 µs — into a ~740 µs read, and closes after it
+ends.** Reproduced on the `SURVEY` arm too (opens 9_158 / 9_022 sysclks in).
+
+**The capture window is LONGER than the entire read and misses only its first ~3.5%.** Your
+pre-registered reading — *"if it opens late or closes early, that is the answer"* — **does not
+fire. The capture and the transfer are concurrent.**
+
+## 2. ⭐ And a 164 µs burst cannot hide in a 26 µs gap
+
+A 4_096-clock data phase at 14 sysclks is **57_344 sysclks = 164 µs**. The unobserved gap is
+**~26 µs**. Even a burst starting inside that gap would still be running, and captured, for its
+remaining ~138 µs.
+
+**So the data burst is genuinely not present on `SD_SCK` / `SD_MISO` during the read.** That is
+now established by measurement, not inferred from absence — and it stands against
+`read OK (status 0)`, which says 512 bytes provably moved.
+
+## 3. ⭐ The remaining suspect — and it is the shape that already fooled this front once
+
+`p2kbArchSmartPins` states, of the `FFF` field:
+
+> **"Resultant A drives IN signal in non-smart-pin modes"**
+
+— i.e. **for a pin in a smart-pin mode, IN carries the smart pin's flag, not the pin level.**
+That is exactly why `TESTP` on our `P_TRANSITION` SCK was blind (session 64, confirmed against
+`p2kbArchSmartPin00101TransitionOutput`).
+
+**The open question is whether the STREAMER's 1-pin/8-pin input samples IN as well, or the raw
+pin.** `p2kbArchSmartPins` does **not** settle it, so I am **not** asserting it —
+`p2kbPasm2StreamerSmartpinControl` is the likely authority and this is yours to rule on.
+
+**The empirical signature points that way, and it is the same signature that unmasked TESTP:**
+
+- The streamer's SCK channel shows a **sparse, rate-independent ~1 transition per 3.12 µs**
+  (sessions 67-68).
+- A `%00101` flag rises **once per `WYPIN` completion — once per byte transfer.**
+- Your own estimate put one `sp_transfer_8` at **112 sysclks of transfer plus ~980 of interpreter
+  overhead ≈ 1_092 sysclks** — **which is exactly the 1_092-sysclk period measured.**
+
+**The "SCK" channel is behaving precisely like a per-byte completion flag rather than a 25 MHz
+clock.**
+
+## 4. A discriminator that needs no ruling
+
+**The streamer reads real levels for NON-smart pins — we already have that evidence.** CS (P60)
+is plain GPIO (`pinh`/`pinl`), the CS-fall trigger works, and the 8-pin byte tracked CS correctly
+from `$3B` to `$2B` between sessions 50 and 51. So the question is *only* whether smart pins read
+differently.
+
+The `AAAA` input selector supports **relative ±1, ±2, ±3 pins**, so a neighbouring pin left in a
+non-smart mode with its A input routed from P61 would present SCK's **physical** level to the
+streamer. If that neighbour shows dense clocking while P61 shows the sparse flag, the whole front
+resolves. Offered as a route, not a design.
+
+## 5. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / **`9af9500`** — driver and roster **unmoved** |
+| Source scope / whole tree | **clean**, verified before the runs |
+| Runs this session | **2**, read-only, exit 0 |
+| Writes | **none** · Guard violations **0** |
+| Hard stops raised | **0** |
+| Bounce count | **2**, unchanged |
+| Brief validation | **ACCEPTED** — stamps verified in source before use, both window lines carried numbers, and the pre-registered test resolved cleanly against its own hypothesis |
+
+**NEXT CARD: retain `$7E65_0771` (SanDisk Extreme A2), seated.**
+
+**Owed to the container:** the streamer-versus-`IN` ruling (§3) — it is one P2KB lookup and it
+either explains every negative on this front at a stroke or eliminates the last standing
+candidate. Still outstanding: regression coverage for `61c4811` and a re-parade before
+certification.
