@@ -332,6 +332,47 @@ PUB go() | status, hp, sckBit, csBit, mosiBit, misoBit, csIdx, period, nOk, nFai
         debug("  *** Report the self-test lines and disregard all transition numbers.")
     debug(" ")
 
+#ifdef MIRROR
+    ' *** THE NEIGHBOUR-PIN MIRROR -- THE BENCH'S DISCRIMINATOR, AND IT NEEDS NO RULING. ***
+    '
+    ' Session 70 proved the capture DOES overlap the transfer -- it opens ~9_000 sysclks into a
+    ' ~740 us read and closes after it ends -- so the burst is genuinely not visible on
+    ' SD_SCK / SD_MISO, while read status 0 says 512 bytes provably moved. The bench then named
+    ' the remaining suspect and declined to assert it, correctly: p2kbArchSmartPins says of the
+    ' FFF field "Resultant A drives IN signal in NON-SMART-PIN modes", so a pin in a smart-pin
+    ' mode presents its FLAG rather than its level -- which is exactly why TESTP was blind --
+    ' but P2KB does NOT say whether the STREAMER input samples IN or the raw pin.
+    '
+    ' OUR OWN SHIPPING DRIVER ANSWERS IT BEHAVIOURALLY. micro_sd_fat32_fs.spin2:8528 reads
+    ' "CRITICAL: Must disable MISO smart pin before streamer capture!", and re-enables it
+    ' afterwards for sp_transfer_8. That disable would be UNNECESSARY if the streamer read raw
+    ' levels. SCK is never disabled -- it stays P_TRANSITION for the whole transaction -- so the
+    ' capture's SCK channel has been reading the transition-completion flag all along. Same
+    ' defect as TESTP, one level down, and it matches the measured ~1 event per byte completion.
+    '
+    ' THE MIRROR SIDESTEPS THE QUESTION ENTIRELY. The AAAA input selector routes a NEIGHBOUR's
+    ' read state into this pin's A, and a pin left in NORMAL (non-smart) mode has "Resultant A
+    ' drives IN". So:
+    '     P62, A = relative -1  ->  presents P61 (SCK) as a LEVEL
+    '     P57, A = relative +1  ->  presents P58 (MISO) as a LEVEL
+    ' Both stay DIR=0 with no P_OE, so they OBSERVE and never drive -- Stephen's neighbour-pin
+    ' principle, and the same rule that governs this whole instrument.
+    '
+    ' The existing 8-pin capture at base 56 already spans 56..63, so the mirrors land on
+    ' bit 1 (P57) and bit 6 (P62) with no new capture mode. Compare bit 5 (SCK direct) against
+    ' bit 6 (SCK mirrored): IF BIT 6 SHOWS DENSE CLOCKING WHILE BIT 5 SHOWS THE SPARSE FLAG,
+    ' THE WHOLE FRONT RESOLVES.
+    pinf(62)                                    '  DIR=0 first, per the smart-pin reset rule
+    WRPIN(62, $7000_0000)                       '  AAAA = %0111 = relative -1 -> P61 (SCK)
+    pinf(57)
+    WRPIN(57, $1000_0000)                       '  AAAA = %0001 = relative +1 -> P58 (MISO)
+    debug("  *** MIRROR ARM: P62 presents SCK's LEVEL (bit 6), P57 presents MISO's (bit 1).")
+    debug("  *** Compare bit 6 against bit 5 (SCK direct). Dense on 6 and sparse on 5 means")
+    debug("  *** the streamer reads smart-pin FLAGS, and the burst was always on the wire.")
+    debug("  *** Both mirrors are DIR=0 with no P_OE: they observe, they never drive.")
+    debug(" ")
+#endif
+
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     if status < 0
         debug("FATAL: initCardOnly failed: ", sdec_(status))

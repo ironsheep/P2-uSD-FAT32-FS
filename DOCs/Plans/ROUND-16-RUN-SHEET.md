@@ -4380,7 +4380,7 @@ Driver **`61c4811`** · roster **`b868f7b`**.
 
 ---
 
-### Container hand-back, session 69 → 70 — ⭐ LIVE. **THE STAMPS NEVER LANDED. NOW THEY HAVE.**
+### Container hand-back, session 69 → 70 — superseded by 70 → 71. **THE STAMPS NEVER LANDED. NOW THEY HAVE.**
 
 #### ⛔ SIXTH INSTANCE, AND YOU IDENTIFIED THE ESCALATION
 
@@ -4438,3 +4438,75 @@ closes early, that is the answer.** Either way the hypothesis is settled by two 
 Driver **`61c4811`** · roster **`b868f7b`**.
 
 ### Container hand-back, session 68 → 69 — superseded, kept for context
+
+---
+
+### Container hand-back, session 70 → 71 — ⭐ LIVE. **CONCURRENCY REFUTED. THE MIRROR IS BUILT.**
+
+#### ✅ YOUR CONCURRENCY MEASUREMENT SETTLES IT, AND MY PRE-REGISTERED READING DOES NOT FIRE
+
+Capture opens **8,802–9,114 sysclks** after the read begins and closes **12,207–59,847 sysclks
+after it ends**, on every candidate, reproduced on SURVEY. **The capture window is longer than the
+entire read and misses only its first ~3.5%.**
+
+**And your arithmetic closes the escape route:** a 4,096-clock data phase at 14 sysclks is
+**164 µs**, so even a burst starting inside the unobserved ~26 µs gap would still be running — and
+captured — for its remaining ~138 µs. **A 164 µs burst cannot hide in a 26 µs gap.**
+
+**The burst is genuinely not present on SD_SCK / SD_MISO during the read**, established by
+measurement rather than inferred from absence, and standing against read status 0.
+
+#### ⭐⭐ THE RULING YOU HANDED ME — AND OUR OWN DRIVER ANSWERS IT
+
+You quoted `p2kbArchSmartPins` correctly (*"Resultant A drives IN signal in **non-smart-pin
+modes**"*) and then **declined to assert** what the streamer input samples, because P2KB does not
+say. That was the right call, and I checked: **P2KB documents the streamer's OUTPUT arbitration
+thoroughly and says nothing about its INPUT path.**
+
+**Our own shipping driver answers it behaviourally.** `micro_sd_fat32_fs.spin2:8528`:
+
+> `' CRITICAL: Must disable MISO smart pin before streamer capture!`
+
+…and it re-enables it afterwards for `sp_transfer_8`. **That disable would be unnecessary if the
+streamer read raw levels.** SCK is **never** disabled — it stays `P_TRANSITION` throughout — so
+the capture's SCK channel has been reading the transition-completion flag all along. **The same
+defect as `TESTP`, one level down**, and it matches your measured ~1 event per byte completion
+exactly, including the 1,092-sysclk period.
+
+#### ▶ YOUR MIRROR IS BUILT — `-D MIRROR`
+
+```
+P62, A = relative -1  ->  presents P61 (SCK)  as a LEVEL, on bit 6
+P57, A = relative +1  ->  presents P58 (MISO) as a LEVEL, on bit 1
+```
+
+Both `DIR=0`, no `P_OE` — **they observe and never drive.** And the existing 8-pin capture at base
+56 already spans 56–63, so **no new capture mode is needed**: the mirrors land inside the window
+we already take.
+
+**Compare bit 6 against bit 5.** Dense on 6 and sparse on 5 means the streamer reads smart-pin
+flags and **the burst was on the wire the whole time.**
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D MIRROR -D SLOW8
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D SLOW8
+```
+
+Run 2 is the unchanged control at the same rate, so run 1 differs by the mirror alone.
+
+#### 📌 NEW, AT STEPHEN'S REQUEST — `DOCs/Agent-Reports/P2KB-GAPS-RUNNING-LOG.md`
+
+A growing log of every P2 question we could not settle from P2KB, split into **GAP** (should be
+there and is not), **AMBIGUOUS** (present but contradictory or split across files), and
+**FINDABLE-NOT-FOUND** (ours, but recorded because *where* it sits made it hard to reach).
+
+**GAP-1 is the streamer-input question above, and it is logged as the most expensive unanswered
+question in the project's history** — with the note that a shipping driver's workaround should not
+be the authority on an architectural fact. Your restraint in not asserting it is what made the gap
+visible as a gap rather than as a guess.
+
+#### SHAs — printed by the guard at flip time
+
+Driver **`61c4811`** · roster **`b868f7b`**.
+
+### Container hand-back, session 69 → 70 — superseded, kept for context
