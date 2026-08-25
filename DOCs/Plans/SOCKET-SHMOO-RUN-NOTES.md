@@ -10595,3 +10595,17 @@ Stephen's, not the bench's.
 
 **Not run tonight, correctly:** the six new Lexar Reds (off critical path, one-shot write
 cells deserve an unhurried slot), and the throughput sweep.
+
+### Correction to §5 — tree state, scoped properly
+
+My §5 line said "Tree: clean" from an unconditional echo. **Scoped correctly (§6 item 1):**
+
+- **`src/ diagnostic-tests/` — CLEAN.** That is the half that governs run provenance, and
+  every band above ties to committed source.
+- **`tools/spi_clock_plan.py` — modified, uncommitted**, mtime 22:15 local, i.e. **while my
+  arms were running**. It is **container-owned** (`CUSTODY_MAP`: `tools/**` = authoring,
+  executing-may-edit: no), last committed as `d1f7b5c`.
+
+**This is documentation/tooling in flight, not source dirt, and it blocks nothing** — it is
+the intended concurrent shape, the container working on `tools/` in the window my runs
+create. Noting it so it reads as *seen and disregarded* rather than *missed*.
