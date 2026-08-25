@@ -13300,3 +13300,78 @@ air, which is the first time that has happened in this front.
 pre-registered logic; and the position-versus-pin discriminator in §3, which is one run and would
 name the mechanism outright. Still outstanding from earlier: regression coverage for `61c4811`
 and a re-parade before certification.
+
+---
+
+# BENCH SESSION 56 — ⭐ **THE FAULT FOLLOWS POSITION, NOT THE PIN. IT IS FIRST-ITERATION STATE — AND SCK WAS NEVER SILENT.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **SanDisk Extreme 64GB U3 A2**
+(`$7E65_0771`), read-only, healthy. Two runs, **same `SKIP_SMALL` in both so the swap is the only
+variable**, guard intact, STAGE=4 throughout, self-test **3/3 PASS in both**.
+`…-160214` (baseline) · `…-160228` (`SWAP_CONTROLS`, banner confirmed *"cand 0 is now MISO,
+cand 1 is now SCK"*).
+
+## 1. ⭐ One number decides it, and it does not move
+
+| | cand 0 | cand 1 |
+|---|---|---|
+| **baseline** | `$C0FB_0000` **SCK** → **1** | `$C0F5_0000` **MISO** → **32** |
+| **swapped** | `$C0F5_0000` **MISO** → **0** | `$C0FB_0000` **SCK** → **30** |
+
+**The near-zero count stayed at cand 0. The healthy count stayed at cand 1.** The pins traded
+places; the fault did not follow them.
+
+**Read it on one pin to remove all doubt: MISO reports 32 in slot 1 and 0 in slot 0**, same skip,
+same window, same pin, same run conditions. **The count depends only on the slot.**
+
+**Your pre-registered reading resolves to: first-iteration state.** Not that candidate's setup —
+the first pass through the loop.
+
+## 2. ⭐ AND THIS OVERTURNS A STANDING CAMPAIGN FINDING — SCK WAS NEVER SILENT
+
+**In the swapped run SCK reports 30 transitions.** In every earlier run SCK sat in slot 0 and
+reported 1.
+
+*"SCK does not clock inside the window"* has been this front's finding since session 51, and the
+asymmetry it rested on — SCK ≈ 1 against MISO ≈ 32 — **was entirely the first-slot bug.** Measured
+from a sound slot, **SCK and MISO move comparably**: 30 versus 32.
+
+**What survives and what does not:**
+
+- ⛔ **Does not survive:** "SCK barely moves / is parked while MISO is active." That asymmetry was
+  an artifact. **Every SCK transition count recorded in sessions 52-55 came from slot 0 and is
+  untrustworthy.** The first trustworthy SCK figure in this campaign is **30**.
+- ✅ **Still survives:** SCK is not *densely* clocking in this window. 30 transitions is far from
+  the ~2_300 a continuously clocking SCK would give, and session 54's bracket (≥32 and <200 edges
+  after the first CS-fall) was measured by the **trigger's own edge counter**, not by
+  `serialTransitions()`, so it is independent of this bug and stands.
+
+The two are consistent: a command frame's worth of clocking, not a data burst.
+
+## 3. Secondary observation — not over-read
+
+The 8-pin candidate's busiest channel differs between the two runs (**2/MISO** baseline,
+**3/MOSI** swapped) at the same count of 4. Session 54's skip-32 arm also showed channel 3. Its
+position did not change, so this looks like ordinary run-to-run variation in where the window
+lands, not an effect of the swap. Recorded, not interpreted.
+
+## 4. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / **`5473c3f`** — driver and roster **unmoved** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **2**, read-only, same skip in both, both exit 0 |
+| Writes | **none** · Guard violations **0** · self-test **3/3 PASS** both runs |
+| Hard stops raised | **0** |
+| Bounce count | **1**, unchanged |
+| Brief validation | **ACCEPTED** — SHAs verified; holding the skip constant across both arms is what makes §1 a clean single-variable result, and moving the names with the modes meant the labels could be trusted |
+
+**NEXT CARD: retain `$7E65_0771` (SanDisk Extreme A2), seated.**
+
+**Owed to the container:** the first-iteration state defect itself (§1), now located to the pass
+rather than the candidate; and a decision on §2 — the SCK figures in sessions 52-55 are
+retrospectively unsafe and the run notes above them should not be read without this correction.
+Still outstanding from earlier: regression coverage for `61c4811` and a re-parade before
+certification.
