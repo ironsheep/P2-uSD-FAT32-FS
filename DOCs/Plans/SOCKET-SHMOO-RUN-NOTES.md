@@ -13820,3 +13820,95 @@ the sentinel (§2), which is the more dangerous of the two because it turns a vi
 into a plausible reading; and the 78-cycles-seen versus 0-recorded contradiction (§3), which may
 be the same defect or a second one. Still outstanding: regression coverage for `61c4811` and a
 re-parade before certification.
+
+---
+
+# BENCH SESSION 62 — ⭐ **THE PROFILE WORKS: 2 CS CYCLES, 72 + 15 EDGES, NO BURST ANYWHERE.** ⛔ **AND `readSectorRaw`'s RETURN HAS BEEN DISCARDED, UNREAD, ON EVERY CAPTURE OF THIS ENTIRE FRONT.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **SanDisk Extreme 64GB U3 A2**
+(`$7E65_0771`), read-only, healthy. One run, 32 s, clean `END_SESSION`, exit 0, self-test 3/3.
+`SD_bus_capture_260825-163148.log`.
+
+## 1. ✅ The hub-write fix works, and it also corrects a number I could not cross-check
+
+```
+CS CYCLES SEEN: 2   (stage=9)
+  CS cycle 0: 49 SCK rising edges   (command frame)     <- first capture
+  CS cycle 0: 72 SCK rising edges   (command frame)     <- captures 1-5
+  CS cycle 1: 15 SCK rising edges   (command frame)
+  (in progress: 15 edges in the current cycle)
+```
+
+**Real counts, no sentinels, and the writtenness gating held** — every label now sits on a value
+that was actually written.
+
+**`CS CYCLES SEEN` fell from 78 to 2.** Session 61 recorded 78 with the caveat that I could not
+cross-check it because the array that would corroborate it was the dead one. **It resolves as
+neither determinism nor a single write — it was corruption**, the indexed cog-register move
+clobbering cog space. The fix corrected the cycle count as well as the array.
+
+## 2. ⭐ Two independent census modes agree to within 2 edges
+
+| | session 60 (total-edge census) | **session 62 (per-cycle census)** |
+|---|---|---|
+| first capture | 66 | **49 + 15 = 64** |
+| captures 1-5 | 89 | **72 + 15 = 87** |
+
+**64 against 66, and 87 against 89.** Two differently-built census modes, agreeing within 2 on
+both figures — and **the first-capture-is-lower effect reproduces in both**, which settles the
+66-vs-89 split I flagged in session 60 as a genuine first-transaction difference rather than
+noise. It surfaced in the profile exactly as you predicted it would.
+
+## 3. ⭐ Your pre-registered reading fires — the burst is on NO CS cycle in the spin
+
+Every cycle is command-frame magnitude. **Nothing carrying thousands appears anywhere.**
+
+And the arithmetic is tight: **72 + 15 = 87 rising edges ≈ 11 bytes.** CMD17 is 6 bytes plus an
+R1 response — call it 8 bytes, 64 clocks — so ~87 edges is *command and response and essentially
+nothing else*. A 512-byte data phase would add **≥4_096**.
+
+## 4. ⛔ AND HERE IS WHY THAT MAY BE THE WHOLE STORY — the read status is thrown away
+
+```
+:767  PRI encodingSweep() | … sec, …
+:853  sec := sd.readSectorRaw(PROBE_SECTOR, @secBuf)
+```
+
+**Those are the only two occurrences of `sec` in the file. Assigned once. Read zero times.**
+(Verified by word-boundary grep: 1 assignment, 0 reads — my first grep missed it because the
+line contains `SECTOR` and `secBuf`, so I re-ran it properly before claiming this.)
+
+**The return status of every `readSectorRaw` in this front has been discarded, unexamined, for
+eleven sessions.**
+
+**If those reads are failing, there is no data phase to find** — and an ~87-edge bus is exactly
+what a command-plus-error-response looks like. Eleven sessions of anchor-hunting would then have
+been aimed at a burst that never occurred. **I am not asserting the reads fail; I am reporting
+that nobody has looked.**
+
+This is the project's own standing rule, `feedback_verify_every_sync_opportunity`: *decode every
+token, response and status the card returns; never discard device feedback as minor.* The
+instrument assigns the status and drops it on the floor.
+
+**One line settles it: print `sec` per candidate.** It is the cheapest question left on this
+front and it gates the meaning of everything above.
+
+## 5. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / **`db4502e`** — driver and roster **unmoved** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **1**, read-only, exit 0, self-test 3/3 |
+| Writes | **none** · Guard violations **0** · sentinels printed **0** |
+| Hard stops raised | **0** |
+| Bounce count | **1**, unchanged |
+| Brief validation | **ACCEPTED** — SHAs verified. The hub-write diagnosis was right and it fixed both symptoms |
+
+**NEXT CARD: retain `$7E65_0771` (SanDisk Extreme A2), seated.**
+
+**Owed to the container:** print `sec` (§4) before any further anchor work — if the reads are
+erroring, the anchor question dissolves rather than being answered; and a decision on §3's
+reading now that it is confirmed on real data. Still outstanding: regression coverage for
+`61c4811` and a re-parade before certification.
