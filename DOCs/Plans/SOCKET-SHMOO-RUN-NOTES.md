@@ -12395,3 +12395,110 @@ reference.**
 overturn **accepted**, the punch-list alarm **withdrawn**, and the release-gate verdict
 **recorded as hp=5 alone, user-affecting** because sysclk 201-250 runs hp=5 at a legal 25 MHz.
 That closes the question this bench had asked three times.
+
+---
+
+# BENCH SESSION 47 — ⭐ **CROSS-CARD: FOUR RUNGS, TWO MANUFACTURERS, EVERY RESIDUE IDENTICAL. THE MODEL IS BUS-SIDE.**
+
+**Side: EXECUTING agent (bench, macOS host).** Both fronts complete. `END_SESSION` fix confirmed.
+
+**Card swap performed by Stephen.** Out: Gigastone `"Camera Plus"` 64GB, violet marker
+(`$0000_0F14`). In: **SanDisk Extreme 64GB U3 A2** (`$7E65_0771`), confirmed by read-only
+`SD_card_identify` before any write arm — `CARD-ID: $03_SN64G_8.6_7E650771_202211`,
+silicon key `$03_SN64G_8.6`, SD 6.x rev8.6, 2022/11.
+
+## 1. `END_SESSION` — FIXED, confirmed on five consecutive periodic runs
+
+`308017f`'s dedent works. Every arm below returned `End marker "END_SESSION" detected` and
+`RUN COMPLETED`, on results that were **periodic** — the exact path that hung in session 46.
+The new `tools/check_end_session.sh` lint did not need to fire.
+
+## 2. ⭐ FRONT A — the residues are card-invariant
+
+| rung | Gigastone `$0000_0F14` (`$12_ASTC_2.0`) | SanDisk `$7E65_0771` (`$03_SN64G_8.6`) | |
+|---|---|---|---|
+| **hp=4** | period 4, residue 2, teeth 2,6,…,30, 8 recur, **pad 4 CLEAR** (safe centre) | period 4, residue 2, teeth 2,6,…,30, 8 recur, **pad 4 CLEAR** (safe centre) | ✅ identical |
+| **hp=5** | period 5, residue 4, teeth 4,9,…,29, 6 recur, **pad 4 ON A TOOTH** | period 5, residue 4, teeth 4,9,…,29, 6 recur, **pad 4 ON A TOOTH** | ✅ identical |
+| **hp=6** | period 6, residue 0, teeth 6,12,…,30, 5 recur, **pad 4 CLEAR** | period 6, residue 0, teeth 6,12,…,30, 5 recur, **pad 4 CLEAR** | ✅ identical |
+| **hp=7** | period 7, residue 1, teeth 8,15,22,29, 4 recur, **pad 4 CLEAR** | period 7, residue 1, teeth 8,15,22,29, 4 recur, **pad 4 CLEAR** | ✅ identical |
+
+Logs: `150642` (hp=7), `150703` (hp=5), `150759` (hp=4), `150814` (hp=6).
+
+**The pre-registered reading is met: same residues on both cards.** And the match survives more
+variation than the A/B asked for — it holds across **manufacturer** (`$12` Gigastone vs `$03`
+SanDisk), **controller**, **sysclk** (350 vs 200/300/350), **bit rate** (hp=4 at 43.75 MHz on
+one card vs 25.00 MHz on the other), and **mode** (CMD6 high-speed vs standard). Period == hp in
+all eight cells.
+
+## 3. hp=4 was reached WITHOUT CMD6 — and that removes a constraint the plan assumed
+
+**The SanDisk DECLINES high speed** — cleanly, `sd.error() == 0`, so a §5 outcome and not a
+stop. It matches the catalog note on `sandisk-ultra-32gb`: *"Declines CMD6 cleanly, consistent
+with the other SanDisk silicon in this drawer."* The `TX_HS` arm therefore refused, correctly
+(`150722`).
+
+**So hp=4 was reached by the other route: `-D SYSCLK_200`, which lands hp=4 at 25.00 MHz in
+STANDARD mode.** It produced the identical residue 2 mod 4.
+
+**This is worth holding onto:** the `TX_HS` arm's header says it *"requires a card that
+NEGOTIATES; the arm refuses to run otherwise"*, and the 45 → 46 brief framed hp=4-on-a-second-card
+as needing a negotiating card. It does not. `SYSCLK_200` reaches the same rung on any card, so
+**hp=4 characterisation is not gated on CMD6 support** — which matters because a whole
+manufacturer's silicon in this drawer declines it.
+
+## 4. FRONT B — the encoding sweep is a clean NEGATIVE. None of the six.
+
+`-D BASE_SWEEP`, read-only, one `readSectorRaw` of sector `$0000_5A5A`, card up at hp=7,
+25_000 kHz (`SD_bus_capture_260825-150857.log`).
+
+Pre-registered criterion: *"the one with thousands of transitions is correct (hp=7 => ~2300 per
+32768)."* Measured:
+
+| cand | mode word | busiest bit | transitions |
+|---|---|---|---|
+| 0 | `$E0F6_8000` | 2 | **22** |
+| 1 | `$E0F0_8000` | 2 | **23** |
+| 2 | `$E0E0_8000` | 0 | **1** |
+| 3 | `$E0F2_8000` | 2 | **23** |
+| 4 | `$E0F0_8000` | 2 | **23** |
+| 5 | `$E0F8_8000` | 1 | **23** |
+
+**No candidate is within two orders of magnitude of ~2300.** There is no winner to report and
+no constant to bake in. Reported as measured, not interpreted — but two observations that are
+facts about the sweep rather than about the encoding:
+
+- **Candidates 1 and 4 carry the SAME mode word `$E0F0_8000`.** The six-way sweep tested five
+  distinct encodings, not six, and the duplicate pair agreeing (23/23) is not independent
+  corroboration of anything.
+- **Five of six cluster at 22-23 transitions** with only cand 2 differing (1). A set of
+  candidates that all land within one count of each other, two orders of magnitude below the
+  target, does not look like *"one of these is right"* — it looks like none of them changed what
+  was being sampled.
+
+This is the fifth pass in which `SD_bus_capture` has not reached PROOF-0. It is **not a gate**
+(agreed after session 42), and nothing in Front A depends on it.
+
+## 5. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / **`308017f`** — driver and roster **unmoved** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **7** (1 identify + 5 shmoo arms + 1 capture), all exit 0, all clean `END_SESSION`, PSN live-read on every write arm |
+| Writes | scratch LBAs `100_000`/`100_001` on `$7E65_0771` only; no format call |
+| Hard stops raised | **0** |
+| Bounce count | **1**, unchanged |
+| Brief validation | **ACCEPTED.** Both fronts runnable as written; the only deviation is §3 — `TX_HS` was unreachable on this card, so hp=4 came via `SYSCLK_200` instead |
+
+**Sheet: COMPLETE, both fronts.** Front A answered its pre-registered question; Front B returned
+a negative that answers its question too.
+
+**NEXT CARD: retain `$7E65_0771` (SanDisk Extreme A2)** — currently seated. The Gigastone
+`"Camera Plus"` 64GB violet `$0000_0F14` is out of the socket and remains the reference; its
+**unmarked** twin `$0000_0E2F` was never seated.
+
+**Owed to the container:** whether n=2 across two manufacturers is enough to ship a **per-hp**
+pad (the per-card branch of the pre-registered reading is now the *un*supported one); what Front
+B's uniform negative means for the capture instrument; and, still outstanding from its own note,
+regression coverage for `61c4811` plus a re-parade before certification.
