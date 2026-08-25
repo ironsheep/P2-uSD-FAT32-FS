@@ -10760,3 +10760,111 @@ intermittent field failures.
 
 **Runs 3-4 (`SD_tx_phase_shmoo`) are unblocked and write to scratch LBAs 100_000/100_001 —
 formattable cards only, never the specimen.** They do not depend on run 2's outcome.
+
+---
+
+# BENCH SESSION 39 — RUN 2 OF 4 — ✅ **THE CONTROL REPLICATES THE PUBLISHED PRIOR EXACTLY.**
+# **THE INSTRUMENT IS SOUND, AND THE VIOLET'S BAND IS REAL.**
+
+**Side: EXECUTING agent (Darwin).** Same instrument, same flags, same build.
+Transcript `tools/logs/SD_hs_align_sweep_260825-112416.log`, exit 0, 3 s.
+**Identity bound on a live read: `>>> SERIAL PSN=$3354_9024 <<<`** — Lexar Red 64GB, which is
+**row 2 of the trusted table** in `DOCs/SPI-PHASE-MARGIN-API.md:96`.
+
+**Result: PASSED at 13 offsets, band `[-8..+4]`.** Stage-4 fails at `5..11`; hp=7 baseline
+fails (stage 2) at `12..16`. No baseline failures anywhere below +5.
+
+## 1. ⭐ `[-8..+4]` AND THE TABLE'S `[-3..+4]` ARE THE SAME BAND. BOTH LOWER EDGES ARE ARTEFACTS.
+
+At hp=4, `delay = 4 + offset`, floored at the WAITX minimum of 2. So **every offset ≤ -2
+collapses onto delay 2** — they are one physical cell measured seven times:
+
+| offset | -8 | -7 | -6 | -5 | -4 | -3 | -2 | -1 | 0 | +1 | +2 | +3 | +4 | +5 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| delay | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 |
+| Red | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
+
+**In delay terms the Red's band is `2..8`. The trusted table's `[-3..+4]` is delay `1..8`,
+floored to `2..8`. Identical.**
+
+And the prior's lower edge was never a measurement either: **`SD_phase_sweep_test.spin2:80`
+sets `OFFSET_MIN = -3`** — its sweep floor. It could not have reported anything lower. My `-8`
+floor and its `-3` floor are two different ways of not measuring the same unmeasurable edge.
+
+*** THE INSTRUMENT REPLICATES THE 2026-08-19 RESULT ON THE SAME CARD. Reading (b) from run 1
+— that `SD_hs_align_sweep` is shifted +3 and reproduces round-9c by a new route — is
+REFUTED. ***
+
+## 2. ⭐ THEREFORE THE VIOLET'S BAND IS A REAL PER-CARD DIFFERENCE
+
+All four cards, converted to **delay** so they are comparable:
+
+| Card | PSN | Offset band | **Delay band** | Lower edge |
+|---|---|---|---|---|
+| Samsung | `$4AC8_5F42` | `[-3..+4]` | **2..8** | sweep floor, not measured |
+| Lexar Red 64GB | `$3354_9024` | `[-8..+4]` | **2..8** | WAITX floor, not measured |
+| PNY | `$01CD_5CF5` | `[-1..+5]` | **3..9** | **measured** |
+| **Lexar SP violet** | **`$300E_D10C`** | **`[+2..+8]`** | **6..12** | **measured** (fails at +1 → delay 5) |
+
+Both violet edges are genuine: offset `+1` → delay 5 fails at stage 4, offset `+9` → delay 13
+fails at stage 4. Not truncated by the instrument at either end.
+
+**Every band is 7 cells wide.** The bit period at hp=4 is `2*hp = 8` sysclks, so a ~7-cell band
+is coherent on all four. The violet's is **shifted by exactly +4 — half a bit period.**
+*Recorded as an observation, not a mechanism:* I have no code reading or P2KB backing for a
+card-side half-bit output-timing claim, and both cards use pre-edge at hp=4 (`hp_thresh` 5),
+so it is not a driver sample-mode difference. Suggestive; unexplained.
+
+## 3. 🔴 THIS EXPLAINS THE STAGE-4 FAILURE, AND THE FLOOR RULE IS THE MECHANISM
+
+The hp=4 floor-cell rule withholds positive offsets, pinning **delay = hp = 4**:
+
+| Card | Delay band | Production delay 4 | Reality |
+|---|---|---|---|
+| Samsung | 2..8 | **inside** | negotiates |
+| Lexar Red | 2..8 | **inside** | negotiates ✅ (confirmed today) |
+| PNY | 3..9 | **inside** | negotiates |
+| **Lexar SP violet** | **6..12** | ⛔ **OUTSIDE** | **stage 4** ✅ (confirmed today) |
+
+*** THE VIOLET IS A STAGE-4 CARD BECAUSE THE FLOOR RULE PARKS IT TWO CELLS BELOW ITS BAND. ***
+The rule is correct for the three cards it was measured on and wrong for this one. It is not a
+card fault, and it is not `setHighSpeedNegotiation()`.
+
+## 4. AND A SINGLE FIXED OFFSET COVERS ALL FOUR — the per-card claim is NOT forced
+
+Intersection of all four delay bands: `max(lower) = 6` (violet), `min(upper) = 8` (Samsung,
+Red) → **delay 6..8, i.e. offset +2..+4. Centre: offset +3 (delay 7).**
+
+Verified against the two cards measured today rather than inferred: **the Red passes at +2, +3,
++4 and the violet passes at +2, +3, +4.** One constant clears both.
+
+**Recommendation (bench's, and the verdict is not mine to give):** offset `+3` at hp=4 is worth
+the container's evaluation as a replacement for the floor rule. It would keep the **full
+43.75 MHz rung** on the violet with no ladder at all.
+
+**⚠ WHAT WOULD HAVE TO BE TRUE, AND IS NOT YET:**
+
+1. **Only two of the four rows were measured by this instrument.** The Samsung and PNY rows
+   come from `SD_phase_sweep_test` on 2026-08-19. Cross-instrument comparison is now *earned*
+   — run 2 replicated its own card's row exactly — but that is **one** replication, not three.
+2. **The other three stage-4 cards have NOT been measured in this cell.** Session 37's 4/4
+   bit-identical screen was in **default** speed mode, not inside HS. If they share the
+   violet's `6..12`, `+3` fixes all four. If they do not, per-card may still be forced.
+   *** THIS IS THE MEASUREMENT THAT WOULD SETTLE THE FEATURE, AND IT NEEDS THREE CARD SWAPS —
+   so it is an OFFER, not something I ran. ***
+3. **Margins are thin.** At `+3` the violet sits 1 cell above its lower edge and Samsung/Red
+   sit 1 cell below their upper edge. Nobody has margin to spare, which argues for measuring
+   more cards before adopting a constant, not fewer.
+4. **This is a READ band and cannot see a write problem** — the brief's own point. Runs 3-4
+   remain prerequisites regardless of how this resolves.
+
+## 5. State
+
+| | |
+|---|---|
+| Baton | **bench**, beating |
+| driver / roster | `b868f7b` / `b868f7b` — **unmoved. No source change made.** |
+| buildable | `95e81ed` |
+| Source scope / whole tree | **clean** |
+| Runs complete | **2 of 4** |
+| Bounce count | **1**, unchanged |
