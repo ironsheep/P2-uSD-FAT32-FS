@@ -1,0 +1,239 @@
+# Bit-Centering Campaign — Bench Run Brief
+
+**Purpose: stop mapping pass/fail bands and start measuring the physics.** Every phase result this project holds is a pass/fail map — *which pad passes*. This run measures *where the data edge actually sits*, in sysclks, per card, on both bus directions, and separates the two variables (`hp` and bit rate) that every prior measurement confounded.
+
+**Date authored:** 2026-08-25 · **Baton:** container · **Driver:** `b868f7b`, frozen — **no driver change is committed until this run returns.** A second run is anticipated and provided for (§9).
+
+---
+
+## 1. The three questions
+
+**Q1 — Why is the stage-4 read band displaced by exactly half a bit period?**
+Three stage-4 cards, three silicon keys, two MIDs, two vendors, band identical cell for cell at delay 6–12, against negotiating cards at 2–8. Bit period at hp=4 is 8 sysclks; the displacement is **exactly 4**. Half a bit period is the signature of a clock-edge relationship, not of per-card variation. Session 39 recorded it as *"an observation, not a mechanism."* This run makes it a mechanism or kills the idea.
+
+**Q2 — Is the phase residue a function of `hp`, of bit rate, or of both?**
+Our four residue measurements each come from a different `hp` **and** a different rate:
+
+| hp | Residue | Rate it was measured at |
+|---|---|---|
+| 4 | 2 | 43.75 MHz |
+| 5 | 4 | 35 MHz |
+| 7 | 1 | 25 MHz |
+| 14 | 8 | 12.5 MHz |
+
+`SPI-PHASE-MARGIN-API.md` concludes "no formula fits them that is worth trusting." **That conclusion is forced by the confound, not by the physics.** §3 separates them.
+
+**Q3 — Do the read centre and the write centre track each other?**
+`align_delay` and `tx_align_delay` are both WAITX pads in sysclks, so they are directly commensurable as phase. If they move together across `hp` and rate there is **one** bit-timing relationship and the two pads are projections of it — a model. If they move independently, they must always be measured separately, and that finally explains the missing formula.
+
+**Underneath all three:** we have never computed *where centre is* as a quantity. §6 makes centre-and-margin the reported unit, not a band.
+
+---
+
+## 2. Where production actually sits today
+
+Derived from data already in the run notes. This is the baseline the run must confirm or overturn.
+
+**READ, hp=4, bit period 8 sysclks:**
+
+| Class | Band (delay) | Centre | Half-width | Production `delay=4` | Proposed `+3` → delay 7 |
+|---|---|---|---|---|---|
+| Negotiating | 2–8 | **5** | 3 | −1, margin 2 | +2, **margin 1** |
+| Stage-4 | 6–12 | **9** | 3 | **−5, two cells OUTSIDE the band** | −2, **margin 1** |
+
+**WRITE, sawtooth period `hp`:**
+
+| hp | Losing phase | Safe centre | Production pad 4 |
+|---|---|---|---|
+| 4 | ≡2 (mod 4) → 2, 6, 10 | **4** | ✅ exactly centred, margin 2 |
+| 5 | ≡4 (mod 5) → 4, 9 | **6–7** | ⛔ **ON the loser**, margin 0 |
+| 7 | ≡1 (mod 7) → 1, 8, 15 | **4–5** | ✅ centred, margin 3 |
+
+**`+3`'s one-cell margin is arithmetic, not luck.** Two populations whose optima are half a period apart, each band 7 wide in an 8-wide period: their intersection is necessarily near both edges. That is why the margin did not improve as cards were added.
+
+---
+
+## 3. ⭐ The grid — the axis we have never drawn
+
+`hp = ceil(sysclk / 50)` for a 25 MHz target. Four sysclks give four different `hp` values **at exactly 25.000 MHz**:
+
+| Arm | sysclk | Mode | `hp` | Rate |
+|---|---|---|---|---|
+| **F** | 200 MHz | standard | **4** | 25.00 MHz |
+| **D** | 250 MHz | standard | **5** | 25.00 MHz |
+| **E** | 300 MHz | standard | **6** | 25.00 MHz |
+| **C** | 350 MHz | standard | **7** | 25.00 MHz |
+| **B** | 250 MHz | high speed | **4** | 31.25 MHz |
+| **A** | 350 MHz | high speed | **4** | 43.75 MHz |
+
+Read the two axes out of it:
+
+- **Constant rate, varying `hp`:** F, D, E, C — four `hp` values at *identical* 25.000 MHz. If phase depends on `hp`, these differ. If it depends on rate, **all four are identical**.
+- **Constant `hp`, varying rate:** F (25.00), B (31.25), A (43.75) — three rates at `hp=4`. If phase depends on rate, these differ.
+
+**One run answers Q2 outright.** No prior measurement could, because no prior measurement held either variable still.
+
+**Arm E also fills a real hole:** `hp=6` has never been measured at all, and it is the standard-speed rung for every sysclk from 251–300 MHz.
+
+**Arm D is the exposure:** `hp=5` at 25 MHz is the legal, in-spec standard rung for sysclk 201–250, and our shipped pad 4 is the measured losing phase there.
+
+### 3.1 The free control hiding in arm F
+
+At **sysclk 200, high speed and standard speed are the same rung** — `hp=4`, 25 MHz, both. So run F **twice**: once standard, once after a successful CMD6.
+
+Identical `hp`, identical rate, **only the card's output-timing mode differs.** The SD spec changes card output timing in high-speed mode (§7.2.14, "same as SD mode"). If the band shifts between F-STD and F-HS, **the card's high-speed output timing is a mechanism candidate for Q1** — and it costs one extra build on a card already seated.
+
+### 3.2 And it tests stage-4 directly
+
+A stage-4 card at sysclk 200 attempts high speed at **25 MHz**, not 43.75. If it now negotiates, stage-4 is **rate**-dependent. If it still fails at hp=4/25 MHz, stage-4 is **phase**-dependent and the rate is irrelevant. That is a one-build, one-bit answer to a question three sessions have circled.
+
+---
+
+## 4. ⭐ New instrument — `SD_bus_capture.spin2`, a streamer logic analyser
+
+**This is the instrument that turns phenomenology into physics.** All values below are P2KB-verified, not recalled.
+
+The P2 streamer has a **4-pin capture mode**, and our bus is four consecutive pins:
+
+| Pin | Signal |
+|---|---|
+| P58 | MISO |
+| P59 | MOSI |
+| P60 | CS |
+| P61 | SCK |
+
+```
+X_4P_4DAC1_WFBYTE  = $E000_0000   ' 4 pins -> WFBYTE  (p2kbSpin2StreamerSymbols)
+X_WRITE_ON         = $0080_0000   ' enable WRFAST
+mode := $E080_0000 | (58 << 17) | sample_count
+SETXFRQ ##$8000_0000              ' 1:1 -- "every clock cycle, maximum rate" (p2kbArchNcoTiming)
+```
+
+**Sysclk-rate capture of all four SPI wires into hub RAM.** At 350 MHz that is 2.857 ns per sample — and since the pad we tune *is* measured in sysclks, the capture resolution exactly matches the resolution of the phenomenon. 8 samples per bit at hp=4.
+
+**Why the measurement is valid.** `p2kbArchIoPinTiming` gives the input path 2–3 clocks of synchronization latency — but that latency is **common to all four channels**. We are measuring SCK-edge-to-MISO-transition, a *relative* delay, so the common offset cancels. Absolute timing is offset; relative timing is exact.
+
+**Sizing:** 4 bits/sample, 8 samples per long. 2 KB of hub = 4096 samples = 11.7 µs at 350 MHz ≈ 64 bytes of SPI traffic at 43.75 MHz. Ample to characterise the eye; a whole sector is neither needed nor affordable.
+
+**What it outputs, per card and arm:**
+
+| Quantity | How |
+|---|---|
+| **SCK→MISO launch delay**, in sysclks | Edge-find SCK, edge-find MISO, difference. **The physical quantity Q1 is about** |
+| Data-valid window (eye) width | Distance between MISO transitions either side of the sampling instant |
+| Where our sampling instant sits **inside that eye** | The centring question, measured directly rather than inferred from pass/fail |
+| SCK duty and period in sysclks | Confirms `hp` and catches smart-pin surprises |
+
+⚠ **Custody rule — this instrument OBSERVES, it never drives.** Capture runs with pin output disabled; it records the bus while the *driver's worker cog* performs a normal transaction. This is Stephen's neighbour-pin principle applied to all four wires at once. It is **not** a test cog reading pins to infer card state — that error cost three sessions and is recorded in `feedback_never_touch_the_bus_directly`. Nothing here addresses the card; the driver does, exactly as it always does, and we watch.
+
+**Trigger:** CS falling edge, then capture through the data-block start token and the first bytes of payload.
+
+---
+
+## 5. The sample-mode arm — Q1's sharpest test
+
+MISO is configured `P_SYNC_RX | P_PLUS3_B` with `%1_00111` (ON-edge). `debugSetSampleMode()` exists.
+
+`CLAUDE.md` forbids flipping sample modes "to see if it helps." **This is the permitted form: a stated hypothesis with a predicted magnitude, measured in both limbs.**
+
+> **Hypothesis:** the stage-4 read band's displacement is a sampling-edge relationship.
+> **Prediction:** flipping to PRE-edge moves the band by **exactly 4 sysclks at hp=4** — half the bit period. Not 3, not 5.
+
+| Result | Reading |
+|---|---|
+| Stage-4 band moves 6–12 → 2–8, negotiating band unchanged | ⭐ **Mechanism found.** The correction is the edge, and `+3` is a workaround we would have shipped |
+| **Both** bands move by 4 | The edge is a global property, not the discriminator. Q1 stays open, and the capture data in §4 becomes the primary evidence |
+| Neither moves, or moves by ≠4 | Sampling edge is not the mechanism. Kills the hypothesis cleanly |
+
+Run on **one stage-4 card and one negotiating card** — both limbs, per `feedback_measure_both_limbs_before_shipping`. Measuring only the stage-4 limb is exactly how we would back into a wrong answer.
+
+---
+
+## 6. Reporting unit: centre and margin, never a bare band
+
+Both existing instruments report bands and a "suggested default," and session 39 found the defect that follows from it — `SD_tx_phase_shmoo` printed `SUGGESTED DAT DEFAULT: 16 (band center)` where 16 was the centre of the *sweep range*, from unmeasured limits.
+
+**Specification for every sweep in this campaign:**
+
+1. Report **centre**, **half-width**, and **production's signed distance from centre** — not just a pass band.
+2. **Never emit a derived value whose inputs touched a sweep limit.** If a band touches either limit, print `UNBOUNDED — no tooth expressed within sweep` and **withhold the suggestion entirely**.
+3. Sweep at least **two full periods** so recurrence confirms the sawtooth model rather than assuming it.
+4. Print the raw per-cell verdicts alongside the derived numbers, so a reader can recompute.
+
+This applies to `SD_tx_phase_shmoo`, `SD_hs_align_sweep`, and the new capture instrument.
+
+---
+
+## 7. Cards
+
+**Screen empirically rather than trusting a roster.** The historical record says "two of three controllers share the residue" and "3 of 5 cards" without naming units, and I have not been able to reconstruct the roster. Rather than paper over that, **arm 0 identifies tooth-expressers on the bench**: one pad sweep over two periods per card, ~2 minutes each. A card that fails no cell expresses no tooth and is excluded from write arms — the Lexar Red is already known to be one, so the screen has a positive control for its own negative case.
+
+| Class | Card | Silicon key | Role |
+|---|---|---|---|
+| **Stage-4** | Lexar Silver Plus **violet** `$300E_D10C` | `$AD_LX128_2.2` | Primary stage-4; the campaign's reference unit |
+| **Stage-4** | Lexar **Blue** `$3449_0F1E` | `$C9_MSSD0_6.1` | Different MID/product/PRV, identical band |
+| **Stage-4** | **Amazon Basics** `$3584_1E2E` | `$AD_USD00_2.0` | Third key, second vendor |
+| **Negotiating** | Lexar **Red** `$3354_9024` | `$AD_MSSD0_6.1` | ⭐ **Near-matched pair with the Blue** — same product & PRV, different MID, opposite outcome |
+| **Negotiating** | Gigastone Camera Plus `$0000_0F14` | `$12_ASTC_2.0` | Known tooth-expresser at hp=7; heavy write history, formattable |
+
+**The Blue/Red pair is the most informative object in the drawer** — same product name, same PRV, different MID, opposite stage-4 outcome, bands differing by exactly half a bit period. Any mechanism we propose must explain that pair.
+
+⛔ **Never seat:** the write-failure specimen `$0000_0E2F` (its on-disk state is evidence), and the **Kingston 2GB, which heats when powered.**
+
+**Writes:** scratch LBAs 100_000 / 100_001 via `writeSectorRaw` only. No format call anywhere. Read arms and all capture arms are read-only.
+
+---
+
+## 8. Run order
+
+Ordered so the cheapest kills land first and no seating is wasted.
+
+| # | Arm | Cards | Read/Write | Answers |
+|---|---|---|---|---|
+| 0 | Tooth screen, 2 periods | all five | write | Who is eligible for write arms |
+| 1 | **Sample-mode ×2**, read band, hp=4 in HS | violet + Red | read | **Q1 — the sharpest test** |
+| 2 | **Bus capture**, arms A / B / F-STD / F-HS | violet + Red | read | **Q1 physics** + §3.1 + §3.2 |
+| 3 | Read + write sweep, arm **D** (hp=5 @ 25 MHz) | tooth-expressers | both | The exposure; Q2 |
+| 4 | Read + write sweep, arms **F, E, C** (hp 4,6,7 @ 25 MHz) | tooth-expressers | both | **Q2 — constant-rate row** |
+| 5 | Read + write sweep, arms **A, B** (hp=4 @ 43.75, 31.25) | tooth-expressers | both | **Q2 — constant-hp row** |
+| 6 | Blue + Amazon Basics on the best-discriminating arm | 2 cards | as above | Generality across keys |
+
+Runs 1 and 2 are read-only and can go on any card including one-shots. Runs 3–5 write.
+
+---
+
+## 9. Pre-registered readings
+
+Written **before** the run so no result gets a story fitted to it afterwards.
+
+| Observation | Conclusion |
+|---|---|
+| F, D, E, C bands **identical** (constant rate, varying hp) | Phase is a function of **bit rate**. Every existing residue is one point on a curve; the per-`hp` table is the wrong shape entirely |
+| F, D, E, C bands **differ**, A/B/F identical (constant hp) | Phase is a function of **`hp`**. A per-`hp` table is correct and now measurable in one pass |
+| **Both** vary | Phase is a function of both. A 2-D table is required, and this run is its first two rows |
+| Read centre tracks write centre across all arms | **One** bit-timing relationship. Derive one pad from the other; one knob's worth of physics |
+| They diverge | Independent mechanisms. Explains the missing formula. Both must always be measured |
+| Sample-mode flip moves stage-4 band by exactly 4 | ⭐ Q1 solved — correct at the edge, not the delay |
+| Capture shows stage-4 cards launching MISO measurably later | Q1 solved physically — a card output-delay property, and `+3` is the right *class* of fix |
+
+**A second run is expected.** If run 1 or 2 identifies a mechanism, the follow-up characterises the *correction* rather than the workaround, and the driver change waits for it. Nothing here is a commitment to ship `+3`.
+
+---
+
+## 10. Container prerequisites — before the bench is asked for anything
+
+1. **The `-8` offset-path question.** `-8` and `-7` compute an identical floored delay of 2, yet `-8` clears the hp=7 baseline and `-7` does not — 3 of 3 stage-4 cards, deterministic. Something in the offset path is not a pure function of the computed delay, and **the `+3` constant is chosen from that very sweep.** Source read; no hardware.
+2. **Build `SD_bus_capture.spin2`** to §4.
+3. **Rework both existing instruments** to the §6 reporting contract.
+4. **Add the sysclk arms** (200/250/300/350 × standard/HS) as `-D` selected builds — `_CLKFREQ` is a CON, so each is its own binary.
+5. **Resolve the planner/doc inconsistency** — `spi_clock_plan.py` reports hp=4's write pad `UNCHARTED` while `SPI-PHASE-MARGIN-API.md:246` records it measured on 2026-08-19.
+
+All five are container-side, move no driver or roster SHA, and can proceed now.
+
+---
+
+## 11. Why this is worth the seatings
+
+We are about to choose a phase constant with **one cell of margin on each side**, for a bus that our own knowledge base says needs tuning at high speed (`p2kbArchIoPinTiming`: *"sdcard_interface: high_speed: 50 MHz (with tuning)"*). Choosing it from pass/fail maps that confound `hp` with rate, without knowing why two card populations sit half a bit period apart, is how a workaround gets shipped as a design.
+
+The P2 gives us a sysclk-resolution, four-channel capture of the exact bus, in the socket where no external analyser can reach. Not using it to answer a bit-timing question would be leaving the instrument in the drawer.
