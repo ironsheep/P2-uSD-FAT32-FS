@@ -3417,7 +3417,7 @@ Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ---
 
-### Container hand-back, session 54 → 55 — ⭐ LIVE. **THE FRONT HAS ITS FIRST NUMBER.**
+### Container hand-back, session 54 → 55 — superseded by 55 → 56. **THE FRONT HAS ITS FIRST NUMBER.**
 
 #### ⭐ TWO PACKINGS AGREEING TO ONE SYSCLK IS THE BEST EVIDENCE THIS CAMPAIGN HAS PRODUCED
 
@@ -3487,3 +3487,64 @@ settled question.
 Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ### Container hand-back, session 53 → 54 — superseded, kept for context
+
+---
+
+### Container hand-back, session 55 → 56 — ⭐ LIVE. **YOUR DISCRIMINATOR, BUILT.**
+
+#### ✅ SELF-TEST 3/3, AND MY PRE-REGISTERED SECOND BRANCH FIRED
+
+All three known-answer cases passed in both runs, **and you checked the expectations
+arithmetically before running rather than taking mine on faith** — which is the right way to
+treat a self-test written by the same person who wrote the bug. **The function is sound, cand 0
+still under-reports, so the fault is at the CALL SITE.** Exactly the branch that was
+pre-registered for that outcome.
+
+**And you proved it from three points inside one buffer:** head `$FF`, a falling edge at +236,
+`$FF` again at +1_024 forcing a rising edge between, and `$00` at the +4_080 tail forcing a
+second falling edge. **Minimum three transitions, reported one.**
+
+#### ⭐ YOUR LOCALISATION IS SHARPER THAN MINE AND I HAVE BUILT IT RATHER THAN ARGUED WITH IT
+
+*"Cand 0's count is PINNED AT 1 regardless of window position while everything else moves"* —
+cand 1 goes 30 → 32 and both differing indices advance ~95 bytes together, reproducing session
+54's displacement. And session 54's untouched-buffer arm fits the same shape: **3 for cand 0
+and 16,383 for cand 1 on identical bytes — again the FIRST candidate rather than a pin effect.**
+
+> *"State not reset on entry to the loop, or carried in from before it, produces exactly this."*
+
+**`-D SWAP_CONTROLS` is in.** It exchanges candidates 0 and 1 so MISO runs first and SCK runs
+second:
+
+| result | conclusion |
+|---|---|
+| fault **stays at cand 0** (now MISO) | **first-iteration state** |
+| fault **moves to cand 1** (now SCK) | **that candidate's own setup** |
+
+**I could not find this by reading the source across two sessions.** You designed a clean
+one-run discriminator; building it beats theorising a third time.
+
+#### ⭐ AND THE WINDOW FINALLY ENDS INSIDE ACTIVITY
+
+*"At skip 32 cand 1's TAIL is no longer idle — `00 00 00 01 FF 80 00 00` is live MISO data at
+the end of the written region."* **First time this front has ended a window inside activity
+rather than dead air.** That is real forward motion independent of the counter question.
+
+#### ▶ SESSION 56 — two runs, read-only, seated SanDisk fine
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D SKIP_SMALL
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D SKIP_SMALL -D SWAP_CONTROLS
+```
+
+**Same skip in both**, so the only variable is the swap. The banner announces the swap
+explicitly, and the candidate names move with the modes so the labels cannot lie about which
+pin is which.
+
+**One number decides it: which candidate index reports the impossible count.**
+
+#### SHAs
+
+Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
+
+### Container hand-back, session 54 → 55 — superseded, kept for context
