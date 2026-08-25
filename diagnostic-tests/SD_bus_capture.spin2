@@ -185,7 +185,17 @@ CON
     '   -D SKIP_NONE   0    capture on the CS edge itself (session 51/52 behaviour)
     '   -D SKIP_SMALL  32   just past the 6-byte command frame
     '   (default)      200  past command + R1 + a bounded number of token polls
-#ifdef SKIP_NONE
+    ' *** SURVEY FORCES SKIP 0. ***
+    ' Session 64: SURVEY did not run at all -- stage 6, streamer never started -- because its
+    ' STREAMER BODY is TESTP-free but its ARMING is not. The skip loop counts P_TRANSITION
+    ' completion flags, and a default skip of 200 against ~87 completions per transaction can
+    ' NEVER be satisfied. So the one arm briefed as "the tool that can actually see the burst"
+    ' was gated behind the exact defect the same brief diagnoses.
+    '
+    ' A survey exists to look at the WHOLE transaction, so it has no business skipping anything.
+#ifdef SURVEY
+    SCK_EDGE_SKIP = 0
+#elseifdef SKIP_NONE
     SCK_EDGE_SKIP = 0
 #elseifdef SKIP_SMALL
     SCK_EDGE_SKIP = 32
@@ -1043,6 +1053,7 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, secErr, nWritte
             debug("    busiest ch=", sdec_(best), "  transitions=", udec_(bestN), ...
                   "  scanned=", udec_(nWritten), " bytes", ...
                   zstr_(plausibleBus(bestN, nWritten, candChan[idx]) ? @sawBus : @sawNothing))
+        blockHistogram(nWritten, best, candChan[idx], candSamp[idx])
         dumpRaw(nWritten)
         capMode := 0
 
@@ -1146,6 +1157,47 @@ PRI serialTransitions(nBytes) : nTrans | i, b, cur, prev, started
                 nTrans++
             prev    := cur
             started := true
+
+
+PRI blockHistogram(nBytes, ch, nChan, sampPerByte) | blk, i, lo, hi, prev, cur, n, b, best, bestN
+' *** WHERE IS THE ACTIVITY? EIGHT BLOCKS, TRANSITIONS PER BLOCK. ***
+'
+' Session 64's proposal, and it is the cheapest thing that answers the anchor question
+' directly: a total tells you nothing about WHERE, and this front has spent twelve sessions
+' on where. At 1:64 the whole transaction lives in the first ~900 samples of a 32_768-sample
+' buffer, so a total of 128 spread across the buffer and a total of 128 concentrated in the
+' first 3% are completely different findings and the total cannot tell them apart.
+'
+' The bench also declined to interpret that 128, explicitly, because reading an aliased 1:64
+' capture of a 14-sysclk clock is not a back-of-envelope calculation -- and this front has
+' been burned four times by numbers asserted ahead of their derivation. The distribution
+' needs no such derivation: a block that holds most of the transitions IS the active region,
+' whatever the aliasing does to the absolute count.
+
+    if ch < 0 or nBytes < 64
+        return
+    debug("    transitions per block (8 blocks of ", udec_(nBytes / 8), " bytes):")
+    repeat blk from 0 to 7
+        lo := (nBytes / 8) * blk
+        hi := lo + (nBytes / 8) - 1
+        n  := 0
+        if nChan == 1
+            '  serial packing: unpack MSB-first within each byte
+            prev := (capBuf[lo] >> 7) & 1
+            repeat i from lo to hi
+                repeat b from 7 to 0
+                    cur := (capBuf[i] >> b) & 1
+                    if cur <> prev
+                        n++
+                    prev := cur
+        else
+            prev := (capBuf[lo] >> ch) & 1
+            repeat i from lo to hi
+                cur := (capBuf[i] >> ch) & 1
+                if cur <> prev
+                    n++
+                prev := cur
+        debug("      block ", udec_(blk), " (+", udec_(lo), "): ", udec_(n), " transitions")
 
 
 PRI dumpRaw(nBytes) | i, ln

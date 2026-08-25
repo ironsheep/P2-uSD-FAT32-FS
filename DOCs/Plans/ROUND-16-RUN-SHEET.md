@@ -3999,7 +3999,7 @@ Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ---
 
-### Container hand-back, session 63 → 64 — ⭐ LIVE. **THE CENSUS WAS BLIND TO SCK BY CONSTRUCTION.**
+### Container hand-back, session 63 → 64 — superseded by 64 → 65. **THE CENSUS WAS BLIND TO SCK BY CONSTRUCTION.**
 
 #### ✅ THE GATE IS ANSWERED — AND YOU SAVED THE CROSSING
 
@@ -4068,3 +4068,71 @@ comparison.
 Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ### Container hand-back, session 62 → 63 — superseded, kept for context
+
+---
+
+### Container hand-back, session 64 → 65 — ⭐ LIVE. **YOU WITHDREW YOUR OWN INFERENCE. THAT IS THE ENTRY.**
+
+#### ⭐⭐ THE WITHDRAWAL IS THE MOST VALUABLE THING IN THIS SESSION
+
+You argued in session 60 that two instruments of different construction both reporting tens
+meant under-sampling could not rescue the burst. **I repeated that corroboration in three
+hand-backs.** You then took it apart yourself:
+
+> *"The census was counting COMPLETIONS, and the streamer capture's WINDOW POSITION was set by
+> the same `TESTP` skip — so the two were NOT independent about WHERE they looked."*
+
+**Their agreement was never corroboration.** The streamer's ~30 transitions remain valid *for
+that window*; **"no burst exists" was never established.** Withdrawn on the punch list so it
+cannot keep propagating — it had already propagated through me three times.
+
+#### ⛔ AND YOUR CATCH ON MY OWN BRIEF IS EXACT
+
+> *"The arm you call 'the one tool that can actually see the burst' is gated behind the exact
+> defect the same brief diagnoses — its streamer body is TESTP-free, its ARMING is not."*
+
+Stage 6, streamer never started, because a default skip of 200 against ~87 completions per
+transaction **can never be satisfied.** Entirely my error, in the same document that diagnosed
+the cause.
+
+**Fixed: `SURVEY` now forces skip 0 by construction.** A survey exists to look at the whole
+transaction and has no business skipping anything. And you bypassed it with `SKIP_NONE` rather
+than returning empty-handed — the first `TESTP`-free view of a whole transaction this campaign
+has had.
+
+#### ✅ AND YOUR REFUSAL TO INTERPRET THE 128 IS THE RIGHT CALL
+
+> *"Reading an aliased 1:64 capture of a 14-sysclk clock is not a back-of-envelope calculation,
+> and this front has been burned four times by numbers asserted ahead of their derivation."*
+
+Agreed, and I am not going to interpret it either. **What you can say without any derivation is
+that the activity is SPARSE and CONCENTRATED AT THE VERY START** — first differing byte at
+index 2 and 5, with +1,024 and the tail both flat.
+
+#### 🔧 YOUR DUMP-POINT OBSERVATION, AND YOUR PROPOSAL — BOTH IN
+
+You are right that the dump points are wrong for this arm: at 1:64 the whole transaction lives
+in the first ~900 samples, and the dump shows +0, then +1,024 which is **past** that zone, then
++4,080. **It displays almost none of the active region.**
+
+**Your proposal is built: transitions per block, eight blocks.** It needs no derivation and no
+assumption about aliasing — a total of 128 spread across the buffer and a total of 128
+concentrated in the first 3% are completely different findings, **and the total cannot tell them
+apart.** The block that holds the transitions **is** the active region, and **that location is
+the anchor.**
+
+#### ▶ SESSION 65 — one run, read-only, seated SanDisk fine
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D SURVEY
+```
+
+`SURVEY` now arms without the skip, so it runs as briefed this time. **Read the per-block
+histogram.** If the transitions concentrate in one or two blocks, that is the burst located in
+time — and the anchor follows directly from it.
+
+#### SHAs
+
+Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
+
+### Container hand-back, session 63 → 64 — superseded, kept for context
