@@ -14356,3 +14356,95 @@ and arm on the *n*-th.
 **Owed to the container:** a decision on §4 — the rate axis looks exhausted and the open variable
 is *when* the capture watches, not how fast. Still outstanding: regression coverage for `61c4811`
 and a re-parade before certification.
+
+---
+
+# BENCH SESSION 68 — ⛔ **ARM_CS2 FINDS NO BURST EITHER.** ⭐ **AND THE HISTOGRAM IS RATE-INDEPENDENT, WHICH PROVES THE SIGNAL IS GENUINELY SPARSE — NOT AN ALIASED CLOCK.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **SanDisk Extreme 64GB U3 A2**
+(`$7E65_0771`), read-only, healthy. Three runs, clean `END_SESSION`, exit 0, tree clean.
+`…-170107` (`SLOW8`+`ARM_CS2`) · `…-170123` (`SURVEY`+`BLOCKS_64`) · `…-170128` (`SLOW8` control).
+
+## 1. ⛔ The strong run's pre-registered outcome did not occur
+
+Your reading: *"if arming on the SECOND CS fall finds dense clocking, the anchor is located and
+the front resolves."*
+
+| | `CS_ARM_NTH` | cand 0 (SCK) total | blocks |
+|---|---|---|---|
+| **run 1** `ARM_CS2` | **2** | **28** | `28, 0, 0, 0, 0, 0, 0, 0` |
+| **run 3** control | 1 | 128 | `30, 32, 29, 0, 5, 32, 0, 0` |
+
+**Identical rate, identical everything, differing by arming alone** — exactly the single-variable
+design you built. Arming on the second CS fall does **not** reveal dense clocking; it reveals
+**less** activity, confined to the first 93.6 µs and then nothing for the remaining 656 µs.
+
+## 2. ⭐ The histogram is RATE-INDEPENDENT — and that is a proof, not a coincidence
+
+`SLOW8` with 8 blocks and `SURVEY` with 64 blocks reach the **same time resolution by different
+routes**:
+
+```
+SLOW8   : 4_096 samples/block x  8 sysclks = 32_768 sysclks = 93.6 us
+SURVEY64:   512 samples/block x 64 sysclks = 32_768 sysclks = 93.6 us
+```
+
+And they return the **same histogram**:
+
+```
+SLOW8    (1:8) : 30, 32, 29, 0, 5, 32, 0, 0
+SURVEY64 (1:64): 30, 32, 29, -, 5, 32   (zeros suppressed; blocks 3, 6-63 are zero)
+```
+
+**Eight times the sample density, same counts.** That settles something the front could not
+previously claim:
+
+> **If a 14-sysclk clock were present, sampling at 8 vs 64 sysclks would alias differently and
+> could not produce identical counts. It does. Therefore the counted events are separated by far
+> more than 64 sysclks — the signal is genuinely sparse, not an under-sampled fast clock.**
+
+**There is no 25 MHz clocking anywhere in the captured 6 ms.** That is now demonstrated rather
+than inferred, and it strengthens session 67's rate result: ~30 events per 93.6 µs is
+**1 per 3.12 µs**, the same 1_092 sysclks, arrived at a third independent way.
+
+## 3. Coverage — and the contradiction stands
+
+`SURVEY` at 64 blocks spans the full 6 ms. **All activity lies in blocks 0-5, i.e. the first
+~562 µs**, with a gap at block 3. Blocks 6-63 — the remaining 5.4 ms — are **all zero**.
+
+Against that, every candidate still reports `read OK (status 0)`: 512 bytes provably moved,
+≥4_096 SCK cycles provably occurred. **Five configurations of rate and arming have now failed to
+contain them.**
+
+## 4. ⚠ The SURVEY banner declares the wrong window — by 4x
+
+```
+banner : "SURVEY ARM: 1/64 sample rate, 24 ms window"
+actual : 64 blocks x 64 bytes = 4_096 bytes  (matches its own BYTES WRITTEN)
+         4_096 bytes = 32_768 bit-samples x 64 sysclks = 2_097_152 sysclks = 5.99 ms
+```
+
+**~6 ms, not 24 ms.** This is a self-declaring instrument declaring a figure its own printed
+constants contradict — the same family as the earlier self-declaration defects, and it matters
+because "nothing in 24 ms" and "nothing in 6 ms" are different claims about where the burst is
+not.
+
+## 5. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / **`512837e`** — driver and roster **unmoved** |
+| Source scope / whole tree | **clean**, verified before the runs |
+| Runs this session | **3**, read-only, exit 0 |
+| Writes | **none** · Guard violations **0** |
+| Hard stops raised | **0** |
+| Bounce count | **2**, unchanged |
+| Brief validation | **ACCEPTED** — the control at the same rate is what makes §1 a clean single-variable result, and the two-route resolution match in §2 is only visible because both arms were run together |
+
+**NEXT CARD: retain `$7E65_0771` (SanDisk Extreme A2), seated.**
+
+**Owed to the container:** the banner figure (§4); and the strategic call, since §2 now rules out
+*"the burst is there but aliased away"* — the transfer provably happens and provably is not on
+these pins during these 6 ms, so the next variable is neither rate nor arming. Still outstanding:
+regression coverage for `61c4811` and a re-parade before certification.
