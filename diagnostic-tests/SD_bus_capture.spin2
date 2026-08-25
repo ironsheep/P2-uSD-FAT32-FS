@@ -317,6 +317,11 @@ PUB go() | status, hp, sckBit, csBit, mosiBit, misoBit, csIdx, period, nOk, nFai
         elseif capStage == 2
             debug("    2 = CS NEVER FELL. The card was never selected inside the wait, so")
             debug("        the bus was not driven at all -- look upstream of the capture.")
+        elseif capStage == 6
+            debug("    6 = skip loop ENTERED but never satisfied or exited. If SCK_EDGE_SKIP")
+            debug("        is 0 this should be impossible; otherwise SCK is not toggling.")
+        elseif capStage == 7
+            debug("    7 = skip satisfied, streamer armed, WAITXFI never returned.")
         elseif capStage == 5
             debug("    5 = CS fell but fewer than ", udec_(SCK_EDGE_SKIP), " SCK edges followed.")
             debug("        Lower it with -D SCK_SKIP=n, or the burst is not on this CS cycle.")
@@ -576,7 +581,42 @@ PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, stageAddr, tmp, c
               WRLONG    tmp, stageAddr
               JMP       #.finish
 
-.gotcs        MOV       tmp, #3                 '  3 = CS low seen, arming on the edge
+.gotcs        MOV       tmp, #3                 '  3 = CS low seen
+              WRLONG    tmp, stageAddr
+
+              '  *** SKIP PAST THE COMMAND PHASE TO REACH THE DATA BURST. ***
+              '  Session 52: at 374 us the window sits inside the transaction with CS proven
+              '  low and STILL never reaches the burst -- head, +1024 and tail all idle, and
+              '  cand 2 shows MOSI moving BEFORE SCK moves at all, which is the shape of
+              '  command bits. After CMD17's R1 the driver polls for the $FE start token, and
+              '  that poll runs for hundreds of us to milliseconds on a real card, so NO
+              '  window anchored at the CS fall reaches past it by widening.
+              '
+              '  So count SCK rising edges and start after SCK_EDGE_SKIP of them. The command
+              '  frame is ~48 edges plus a bounded few polls; the data burst is 4096. Skipping
+              '  a couple of hundred lands inside the burst WITHOUT needing to know how long
+              '  the token wait took -- the very unknown that defeated widening.
+              '
+              '  Session 53 proved this block was ABSENT: three skip values gave byte-for-byte
+              '  identical captures and no run ever reported stage 5. A silent no-op patch put
+              '  it there. Stage 6 now marks entry so its presence is measured, not assumed.
+              MOV       tmp, #6                 '  6 = skip loop ENTERED
+              WRLONG    tmp, stageAddr
+              TJZ       edgeSkip, #.armnow
+              MOV       prevSck, #0
+.edgeloop     TESTP     sckPin                  wc
+      if_nc   JMP       #.edgelow
+              TJNZ      prevSck, #.edgenext     '  already high: not a new rising edge
+              MOV       prevSck, #1
+              DJNZ      edgeSkip, #.edgenext    '  counted one rising edge
+              JMP       #.armnow
+.edgelow      MOV       prevSck, #0
+.edgenext     DJNZ      csWait, #.edgeloop
+              MOV       tmp, #5                 '  5 = ran out of patience waiting for edges
+              WRLONG    tmp, stageAddr
+              JMP       #.finish
+
+.armnow       MOV       tmp, #7                 '  7 = skip satisfied, arming the streamer
               WRLONG    tmp, stageAddr
 
               WRFAST    #0, pBuf                '  FIFO -> write mode, ours alone
