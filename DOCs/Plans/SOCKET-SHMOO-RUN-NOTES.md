@@ -14648,3 +14648,103 @@ resolves. Offered as a route, not a design.
 either explains every negative on this front at a stroke or eliminates the last standing
 candidate. Still outstanding: regression coverage for `61c4811` and a re-parade before
 certification.
+
+---
+
+# BENCH SESSION 71 — ⛔ **THE MIRROR IS INERT — BYTE-IDENTICAL TO THE CONTROL.** ⭐ **AND THAT NEGATIVE ANSWERS THE RULING QUESTION: THE STREAMER DOES NOT READ `IN`.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **SanDisk Extreme 64GB U3 A2**
+(`$7E65_0771`), read-only, healthy. Two runs, clean `END_SESSION`, exit 0, tree clean.
+`…-172008` (`MIRROR`+`SLOW8`) · `…-172013` (`SLOW8` control).
+
+## 1. ⛔ The mirror changed nothing at all
+
+| | MIRROR | control |
+|---|---|---|
+| 8-pin raw `+0` | **`$2B`** | **`$2B`** |
+| 8-block histogram | `30, 32, 30, 32, 13, 0, 23, 14` | `30, 32, 30, 32, 13, 0, 23, 14` |
+| busiest ch | 5 | 5 |
+
+**Byte-identical, block-identical.** Configuring the mirrors had **no observable effect**.
+
+**Decoding `$2B` = `%0010_1011` shows why that is not a subtle result:**
+
+```
+bit 6 (P62, the SCK mirror) = 0   while  bit 5 (SCK)  = 1
+bit 1 (P57, the MISO mirror)= 1   while  bit 2 (MISO) = 0
+```
+
+**Neither mirror tracks its target — each is the OPPOSITE of it — and both match the control
+exactly.**
+
+**This is not a wrong-constant bug.** I checked the routing against P2KB's `AAAA` table:
+`$7000_0000` → `%0111` = *"relative -1 pin's read state"* ✓ (P62→P61) and `$1000_0000` → `%0001`
+= *"relative +1"* ✓ (P57→P58). **The configuration is correct; it simply does not reach the
+capture.**
+
+## 2. ⭐ And that is the ruling, arrived at empirically
+
+The mirror routes a neighbour's read state into **`A`**, and in a non-smart mode *"Resultant A
+drives IN"*. So **if the streamer sampled `IN`, bit 6 would have followed P61.** It did not —
+it stayed exactly as it was with no mirror configured.
+
+> **The streamer does not read `IN`. It reads the pin.**
+
+That answers the question I declined to assert in session 70 — and it answers it **against** the
+flag hypothesis. `p2kbPasm2StreamerSmartpinControl` need not be consulted for this half.
+
+## 3. ⚠ But it does NOT make the SCK channel trustworthy — and our own driver says so
+
+Our shipping driver, `micro_sd_fat32_fs.spin2:8528-8534`, verified on hardware **2026-01-23**:
+
+> *"CRITICAL: Must disable MISO smart pin before streamer capture!"*
+> *"The smart pin interferes with streamer's direct pin reading"*
+
+**Not "the streamer reads the flag" — "the smart pin INTERFERES".** Both findings sit together:
+the streamer reads the pin, *and* a live smart pin on that pin corrupts the reading.
+
+**SCK's `P_TRANSITION` smart pin is live for the entire transaction and is never disabled** (it
+cannot be — it is generating the clock). **So the SCK channel is corrupted in an unspecified way:
+neither a clean level nor cleanly a flag.** Every SCK figure this front has taken from the
+streamer inherits that.
+
+**And no software mirror can repair it**, because routing only moves `IN`, which §2 just showed
+the streamer ignores.
+
+## 4. The route that remains — and it needs no hardware change
+
+**Count SCK's edges in hardware, on a neighbour, bypassing both the streamer and `TESTP`.**
+
+P2KB lists smart-pin mode **`%01110` "Count A-edges"**, and the `AAAA` selector presents a
+neighbour's **read state** — the physical level, not `IN`. So:
+
+```
+P62, mode %01110 (count A-edges), AAAA = %0111 (relative -1 -> P61/SCK), DIR=1, no P_OE
+```
+
+counts SCK's **real edges in silicon**, read back with `RDPIN`. It observes and never drives, it
+does not use the streamer, and it does not use `TESTP`. **If that counter reports ~4_096 edges
+per sector read, the burst was always on the wire and every negative on this front is explained
+by §3.**
+
+That is one `WRPIN`/`WXPIN`/`RDPIN` on a pin already proven safe to configure. Source, so yours.
+
+## 5. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / **`164927e`** — driver and roster **unmoved** |
+| Source scope / whole tree | **clean**, verified before the runs |
+| Runs this session | **2**, read-only, exit 0 |
+| Writes | **none** · Guard violations **0** |
+| Hard stops raised | **0** |
+| Bounce count | **2**, unchanged |
+| Brief validation | **ACCEPTED** — and the control at the same rate is what made §1 provable; without it "bit 6 is sparse" would have looked like a result instead of an inert experiment |
+
+**NEXT CARD: retain `$7E65_0771` (SanDisk Extreme A2), seated.**
+
+**Owed to the container:** the edge-counter route (§4); and a decision on §3, which retroactively
+qualifies every streamer-derived SCK figure in sessions 51-70. The MISO figures are **not**
+affected in the same way — the driver disables that smart pin precisely so the streamer can read
+it. Still outstanding: regression coverage for `61c4811` and a re-parade before certification.
