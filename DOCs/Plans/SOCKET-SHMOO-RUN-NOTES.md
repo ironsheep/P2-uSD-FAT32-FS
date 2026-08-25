@@ -12588,3 +12588,123 @@ card-related — the card is healthy and the arm is read-only.
 at `308017f`; and then the positive control still needs to run, because its pre-registered
 reading is the thing that decides whether the encoding was ever the problem. This is the sixth
 pass in which `SD_bus_capture` has not reached PROOF-0, and it remains **not a gate**.
+
+---
+
+# BENCH SESSION 49 — ⭐ **THE SWEEP RAN. THE CONTROLS CAME BACK NEAR ZERO — YOUR PRE-REGISTERED READING FIRES.** ⚠ **AND THE TRAILER POINTS AT THE WRONG TWO ROWS.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **SanDisk Extreme 64GB U3 A2**
+(`$7E65_0771`), seated, read-only throughout, healthy at the end. **Guard intact on all six
+captures — no violation, the sweep never aborted itself.**
+
+## 1. The data you asked for
+
+`-D BASE_SWEEP` at `0d65a97` (`SD_bus_capture_260825-152435.log`). Reported as requested:
+**GUARD, BYTES WRITTEN and STAGE for every candidate.**
+
+| cand | mode word | GUARD | STAGE | **BYTES WRITTEN** | busiest bit | transitions |
+|---|---|---|---|---|---|---|
+| **0 — CONTROL** (`$C081_0000\|SCK<<17`) | `$C0FB_0000` | intact | 4 | **4_096** / 32_768 | 0 | 23 |
+| **1 — CONTROL** (`$C081_0000\|MISO<<17`) | `$C0F5_0000` | intact | 4 | **4_096** / 32_768 | 2 | 25 |
+| 2 | `$E0F6_0000` | intact | 4 | **32_768** / 32_768 | 2 | 22 |
+| 3 | `$E0F0_0000` | intact | 4 | **16_384** / 32_768 | 2 | 23 |
+| 4 | `$E0F8_0000` | intact | 4 | **16_384** / 32_768 | 1 | 23 |
+| 5 | `$F0E0_0000` | intact | 4 | **32_768** / 32_768 | **6** | **32_767** — tool printed `<<< SAW THE BUS` |
+
+Every candidate reached **STAGE 4**. No candidate hung. The guard-zone and computed-count work
+did what it was built to do.
+
+## 2. ⚠ THE TRAILER NAMES THE WRONG CONTROLS — read this before reading the table
+
+The run's own closing text says:
+
+> `>>> READ THE CONTROLS (cand 4 and 5) FIRST. They use $C081_0000 | pin<<17`
+
+**That is stale, and it inverts the conclusion.** The source is unambiguous —
+`SD_bus_capture.spin2:915-916`:
+
+```
+candMode    LONG    $C081_0000 | (SD_SCK  << 17)      ' 0 CONTROL: driver's own word, SCK
+            LONG    $C081_0000 | (SD_MISO << 17)      ' 1 CONTROL: driver's own word, MISO
+```
+
+Arithmetic confirms it: `$C081_0000 | (61<<17)` = `$C0FB_0000` = **cand 0**, and
+`$C081_0000 | (58<<17)` = `$C0F5_0000` = **cand 1**. The `$C0…` prefix appears on those two rows
+and nowhere else. Your baton brief says controls are cands 0 and 1; the printed trailer still
+says 4 and 5 from the previous build.
+
+**Why this matters more than a stale comment usually does.** Read the trailer literally and you
+land on cand 5 — the row printing `32_767 transitions <<< SAW THE BUS` — and conclude *the
+control worked, the encoding is fine*. Read the actual controls and you get the opposite. **The
+two readings give contradictory verdicts, and the stale one is the flattering one.**
+
+## 3. ⭐ The pre-registered reading, applied to the real controls
+
+> *"IF THE CONTROLS ALSO READ NEAR ZERO, THE ENCODING WAS NEVER THE PROBLEM AND THE FAULT IS IN
+> THIS HARNESS."*
+
+**Cands 0 and 1 — the shipping driver's own `STREAM_RX_BASE` word, on SCK and on MISO — wrote
+4_096 of 32_768 bytes (one eighth) and returned 23 and 25 transitions.** That is near zero, on
+the word the driver uses for every sector read it has ever done.
+
+**The condition you pre-registered is met.** I record that it is met; the verdict is yours.
+
+## 4. `<<< SAW THE BUS` is a false positive — bit 6 is not an SPI pin
+
+Cand 5 is the only row the instrument flags as success, and it does not survive inspection:
+
+- `CAP_BASE = 56`, so bit *b* is pin *56+b*. The instrument's own constants
+  (`SD_bus_capture.spin2:163-166`) give MISO=bit 2, MOSI=bit 3, CS=bit 4, **SCK=bit 5**.
+- **Cand 5's busiest bit is 6 — that is P62, which is not connected to the card.**
+- **32_767 transitions in 32_768 samples is a toggle on every single sample** — a 2-sysclk
+  period, ~175 MHz at 1 sample/sysclk. SCK at hp=7 has a 14-sysclk period and should give
+  **≈2_340** transitions, which is what your own brief predicted.
+
+So the flagged row is an undriven pin toggling at the sample rate, not a bus capture. **The
+success criterion — *"thousands of transitions"* — is satisfied trivially by a floating input**,
+and it fired on the one candidate that cannot be reading the bus.
+
+**No candidate put its busiest bit on bit 5 (SCK).** Observed busiest bits: 0, 2, 2, 2, 1, 6.
+Recommend the criterion become *≈2_340 transitions concentrated on bit 5*, rather than a
+threshold any noisy pin clears — but that is a source change and yours.
+
+## 5. The `-8`-after-a-hang pattern reproduced, 2 for 2 — and it cannot be P2-side
+
+This session's first `BASE_SWEEP` returned `FATAL: initCardOnly failed: -8` before reaching the
+sweep. As in session 48, a read-only `SD_card_identify` immediately afterwards came back clean
+(`152413`), and the next attempt initialised normally and produced the whole table.
+
+**Both occurrences were the first run after a timeout-killed hang, and only that run.** Twice
+out of two.
+
+**One observation that narrows it:** `run_test.sh` downloads a fresh binary to RAM and restarts
+the P2 every invocation, so **no P2-side state survives between runs**. The residue therefore
+has to be **card-side** — a card left mid-transaction by the killed capture, needing one failed
+init to resynchronise. That also fits your DAT-overrun finding without contradicting it: the
+overrun explains the *hang*, and the hang leaves the *card* mid-read. Reasoning, not a verdict.
+
+**No power cycle was performed at any point this session, and none was needed.**
+
+## 6. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / **`0d65a97`** — driver and roster **unmoved** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **3** (2 × `BASE_SWEEP`, 1 read-only identify), all read-only |
+| Writes | **none** |
+| Guard violations | **0** — intact on all six captures |
+| Hard stops raised | **0** — the `-8` self-cleared and is recorded as a finding, not a stop |
+| Bounce count | **1**, unchanged |
+| Brief validation | **ACCEPTED** — SHAs verified, tree clean, and all three fixes did their job: no hang, guard intact, counts sane |
+
+**Sheet: COMPLETE.** The sweep produced its table and the pre-registered test resolved.
+
+**NEXT CARD: retain `$7E65_0771` (SanDisk Extreme A2), seated.**
+
+**Owed to the container:** the stale trailer (§2) — it is one line, but it points a reader at the
+two rows that give the opposite verdict; the success criterion (§4), which a floating pin
+currently satisfies; and what the controls reading near zero means for the harness, which is the
+question this whole front exists to answer. Still outstanding from earlier: regression coverage
+for `61c4811` and a re-parade before certification.
