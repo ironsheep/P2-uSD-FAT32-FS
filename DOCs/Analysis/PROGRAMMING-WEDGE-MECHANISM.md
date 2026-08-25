@@ -255,6 +255,10 @@ It would upgrade `-9` from *we remember* to *we remember and the card just re-as
 
 **Until this number exists, "the write failure is the card" is a conclusion drawn from inside the window we are about to widen.** It should not be treated as settled.
 
+⚠ **This is not a free bench run — there is no instrument for it yet.** `card_write_timeout_ms` has a public getter (`getWriteTimeout()`, L2723) and **no setter**; no `debugSet*` knob reaches it. Measuring §8.1 therefore requires a driver change, which moves the roster and forces a re-parade.
+
+**Recommended sequencing — measure before committing to the fix.** Add `debugSetWriteTimeout(ms)` alongside the existing `debugSet*` family, and land the busy-duration recording (§7.4 item 3) with it. That is a *measurement enabler*, not the fix: it lets §8.1, §8.2 and §8.4 all be answered on real cards before the timeout value, the exit behaviour and the `-9` latch are decided. It mirrors how `debugSetAlignDelayOffset()` opened the phase campaign without pre-committing to an answer. Both changes are debug-surface only and leave the default behaviour identical.
+
 ### 8.2 The healthy limb
 
 The busy-duration distribution across the drawer. Per [[feedback_measure_both_limbs_before_shipping]], no threshold ships on the pathological limb alone. This rides free on any seating — it is read-adjacent and costs one write per card.
@@ -307,6 +311,7 @@ The entire §4.3 argument predicts one is possible. **We have never observed one
 | Where | Claim | Correction |
 |---|---|---|
 | `micro_sd_fat32_fs.spin2:9954` | `' 500ms write timeout (2x spec for margin)` | 500 ms is the **permitted ceiling** for the last busy in any write (§4.6.2.2 a), not 2× a 250 ms limit. Margin is zero, and the Application Note asks for more than 500 ms |
+| `micro_sd_fat32_fs.spin2:2723` | **`getWriteTimeout()` docstring:** *"SDHC/SDXC: Fixed 250ms per spec"* | ⛔ **A public API docstring that states the opposite of what the code does** — L9954 sets `500`. Same defect class as the `debugClearRootDir()` docstring that shipped in v1.6.0 and motivated the release gate. Fix regardless of the mechanism work |
 | `micro_sd_fat32_fs.spin2:10001` | SDSC timeout computed from R2W_FACTOR | §4.6.2.2 Application Note: use a fixed timeout rather than one calculated from R2W_FACTOR |
 | `micro_sd_fat32_fs.spin2:1292`, `:2279` | *"The two are not currently distinguishable"* | True of initialization-time observation. **Not true of the session as a whole** — §5.2 |
 | `SOCKET-SHMOO-RUN-NOTES.md` §2 (session ~15) | *"The write failure is the card."* Recorded as measured on three units | The three-card comparison stands. But the conclusion is drawn from inside a window §4.2 shows to be at the specification's ceiling, and §8.1 has never been run. **Scope it to: `$0000_0E2F` fails where two other cards succeed, at our current timeout** |
