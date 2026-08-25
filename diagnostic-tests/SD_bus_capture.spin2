@@ -142,7 +142,20 @@ CON
     '   * the full-rate window is now 374 us, and
     '   * -D SURVEY samples at 1/64 rate for 24 ms and REPORTS WHERE THE TRAFFIC IS, so the
     '     full-rate window can be placed from a measurement instead of a guess.
-    CAP_SAMPLES   = 131072                      ' 374 us at 350 MHz, full rate
+    ' *** THE COUNT FIELD IS 16 BITS. THIS IS WHY PASS 3 WROTE NOTHING. ***
+    ' p2kbPasm2Xinit: "The streamer's bit-count field is 16 bits." The mode word packs
+    ' count into D[15:0] and the PIN BASE at D[22:17]. Session 42 ran CAP_SAMPLES =
+    ' 131_072 = $20000 -- which does not fit, and spills into bit 17. So
+    ' $E086_0000 | (56<<17) | $20000 became base 57 with a count of ZERO: a corrupt mode
+    ' word, a streamer that transferred nothing, and a WAITXFI that never fired. Exactly
+    ' the reported symptom, and the bench flagged the clue ("sample count rose from 32_768
+    ' to 131_072") without having the field width.
+    '
+    ' 32_768 = $8000 fits. Anything above 65_535 does NOT. For a longer window, chunk with
+    ' successive XINITs -- WRFAST is configured once and need not be reissued
+    ' (p2kbPasm2Xinit, large_transfer_chunking).
+    CAP_MAX_COUNT = 65535
+    CAP_SAMPLES   = 32768                       ' 93.6 us at 350 MHz, full rate
     CAP_SENTINEL  = $CC                         ' project guard-byte convention
 
     ' Expected bit position within each captured byte IF the asserted encoding holds.
@@ -177,6 +190,7 @@ DAT
     capStack    LONG    0[64]
     capTrigger  LONG    0
     capDone     LONG    0
+    capStage    LONG    0
     capCog      LONG    0
     secBuf      BYTE    0[512]
 
@@ -205,6 +219,12 @@ PUB go() | status, hp, sckBit, csBit, mosiBit, misoBit, csIdx, period, nOk, nFai
     debug("  *** traffic is, NOT what it says. PROOF-1/2 are expected to fail here --")
     debug("  *** 64 sysclks per sample cannot resolve a bit. Read the traffic window only.")
 #endif
+    if CAP_SAMPLES > CAP_MAX_COUNT
+        debug("  *** FATAL: CAP_SAMPLES ", udec_(CAP_SAMPLES), " EXCEEDS THE 16-BIT COUNT")
+        debug("  *** FIELD (max ", udec_(CAP_MAX_COUNT), "). The mode word would be corrupt:")
+        debug("  *** the overflow lands in the PIN BASE field. This is what broke pass 3.")
+        finish()
+        return
     debug("  capture base=", udec_(CAP_BASE), "  samples=", udec_(CAP_SAMPLES))
     debug("  SYSCLK = ", udec_(CLKFREQ / 1_000_000), " MHz  -- the arm is SELF-DECLARED here, never inferred from the build command")
     debug("  READ-ONLY. One readSectorRaw of sector ", uhex_long_(PROBE_SECTOR))
@@ -225,12 +245,34 @@ PUB go() | status, hp, sckBit, csBit, mosiBit, misoBit, csIdx, period, nOk, nFai
     ' ---- capture around one ordinary driver transaction ---------------------------------
     bytefill(@capBuf, CAP_SENTINEL, CAP_SAMPLES)
 
+    ' ---- EVERY SUSPECT, PRINTED. The instrument named three and showed none. ---------
+    ' Session 42, verbatim: "The instrument names three suspects -- mode word, WRFAST
+    ' setup, NCO rate -- and prints none of them... a cog that launches and never
+    ' completes is currently indistinguishable from one that hung before XINIT, at XINIT,
+    ' or in WAITXFI." Correct, and it is why pass 3 cost a crossing to learn one bit.
+    debug("  ---------------- what the capture cog will be given ----------------")
+    debug("    mode word  = $", uhex_long_(CAP_MODE_BASE | (CAP_BASE << 17) | CAP_SAMPLES))
+    debug("      base $E006_0000 = X_8P_4DAC2_WFBYTE | $0080_0000 = WRFAST enable")
+    debug("      pin base ", udec_(CAP_BASE), " -> bits[22:17] = $", uhex_long_(CAP_BASE << 17))
+    debug("      count ", udec_(CAP_SAMPLES), " -> bits[15:0]  = $", uhex_long_(CAP_SAMPLES))
+    debug("    xfrq       = $", uhex_long_(capXfrq()), "   ($8000_0000 = 1 sample/sysclk)")
+    debug("    buffer     = $", uhex_long_(@capBuf), "  (", udec_(CAP_SAMPLES), " bytes)")
+    debug(" ")
+
     armCapture(@capBuf, CAP_SAMPLES)            ' dedicated cog, parked on the trigger
     triggerCapture()                            ' open the window...
     status := sd.readSectorRaw(PROBE_SECTOR, @secBuf)     ' ...and make the bus move
     if not waitCapture(500)
         debug("  *** capture cog did not report completion within 500 ms ***")
-        debug("  *** streamer may not have run -- check the mode word ***")
+        debug("    stage reached = ", udec_(capStage))
+        if capStage == 0
+            debug("    0 = NEVER SAW THE TRIGGER. The cog did not reach the poll exit --")
+            debug("        check COGSPIN launched, and that @capTrigger is what it polls.")
+        elseif capStage == 1
+            debug("    1 = trigger seen, then hung in WRFAST/XINIT/WAITXFI.")
+            debug("        WAITXFI never returning means THE STREAMER NEVER FINISHED --")
+            debug("        the usual cause is a corrupt mode word (see the count-field")
+            debug("        guard above), not a window in the wrong place.")
 
     if status < 0
         debug("  NOTE: readSectorRaw returned ", sdec_(status), " -- capture still analysed")
@@ -338,6 +380,16 @@ PRI finish()
 ' Capture
 ' -------------------------------------------------------------------------------------------
 
+PRI capXfrq() : xf
+' ONE definition of the NCO rate, used by both the banner and the capture cog, so what we
+' print cannot drift from what we run.
+#ifdef SURVEY
+    xf := $0200_0000                            '  1:64 -- coarse, locates traffic only
+#else
+    xf := $8000_0000                            '  1:1 -- every clock (p2kbArchNcoTiming)
+#endif
+
+
 PRI armCapture(pBuf, nSamples) | ignored
 ' Launch a DEDICATED COG to perform the capture, and wait for it to be primed.
 '
@@ -367,6 +419,7 @@ PRI armCapture(pBuf, nSamples) | ignored
 
     capTrigger := 0
     capDone    := 0
+    capStage   := 0
     capCog     := COGSPIN(NEWCOG, captureCog(pBuf, nSamples), @capStack) + 1
     if capCog == 0
         debug("  *** FATAL: no free cog for the capture ***")
@@ -380,28 +433,33 @@ PRI triggerCapture()
     capTrigger := 1
 
 
-PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, tmp
+PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, stageAddr, tmp
 ' Runs in its own cog. Everything after the ORG is cogexec, so the FIFO is ours.
 
     mode := CAP_MODE_BASE | (CAP_BASE << 17) | nSamples
-#ifdef SURVEY
-    '  1:64 -- coarse on purpose. This arm answers WHERE the traffic is, not what it says.
-    xf   := $0200_0000
-#else
-    xf   := $8000_0000                          '  1:1, every clock (p2kbArchNcoTiming)
-#endif
-    trigAddr := @capTrigger
-    doneAddr := @capDone
+    xf   := capXfrq()
+    trigAddr  := @capTrigger
+    doneAddr  := @capDone
+    stageAddr := @capStage
 
+    '  STAGE MARKERS. A cog that launches and never completes must say WHERE it stopped.
+    '  Markers bracket the FIFO section rather than sitting inside it -- WRFAST through
+    '  WAITXFI is a handful of fixed-cost instructions, so a hang between them is not the
+    '  question; the question is whether it reached XINIT and whether WAITXFI ever returned.
     ORG
 .poll         RDLONG    tmp, trigAddr           '  ordinary hub read -- NOT a FIFO op
               TJZ       tmp, #.poll
+
+              MOV       tmp, #1                 '  1 = trigger seen, about to touch the FIFO
+              WRLONG    tmp, stageAddr
 
               WRFAST    #0, pBuf                '  FIFO -> write mode, ours alone
               SETXFRQ   xf
               XINIT     mode, #0
               WAITXFI                           '  block HERE, in cogexec, to completion
 
+              MOV       tmp, #4                 '  4 = streamer reported finished
+              WRLONG    tmp, stageAddr
               MOV       tmp, #1
               WRLONG    tmp, doneAddr
     END
