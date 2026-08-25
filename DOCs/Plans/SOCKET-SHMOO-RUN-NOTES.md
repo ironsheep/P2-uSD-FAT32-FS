@@ -11855,3 +11855,86 @@ correctly did **not** run.
 is at least diagnostic. **Owed to the container/Stephen:** whether to keep spending crossings on
 the capture, or to run the write side (which needs no capture and is the campaign's largest
 untouched hole) while the capture is worked on in parallel.
+
+---
+
+# BENCH SESSION 43 — PHASE W, THE WRITE SIDE AT LAST — ⚠ **THE SEATED CARD IS BLIND AT ALL THREE RUNGS**
+
+**Side: EXECUTING agent (Darwin).** Amazon Basics `$3584_1E2E` (`PNM='USD00'`), PSN live-read in
+every arm. **First writes of this campaign** — scratch LBAs `100_000`/`100_001` via
+`writeSectorRaw` only, verified in source (`SD_tx_phase_shmoo.spin2:57-58`, `:183-184`) before
+running; **no format call exists in the instrument.** Specimen and Kingston never seated.
+Driver/roster **frozen `b868f7b`**, buildable `3137473`, tree clean, no bench source change.
+
+## 1. ✅ THE §6 REPORTING CONTRACT IS FIXED, AND VERIFIED ON HARDWARE
+
+My session-39 defect is closed. Where the tool used to print `SUGGESTED DAT DEFAULT: 16 (band
+center)` off unmeasured limits, it now prints:
+
+```
+* NO TOOTH EXPRESSED -- band spans the whole sweep, both edges UNMEASURED
+* SUGGESTION WITHHELD: pad 2 and pad 30 are sweep LIMITS, not measured edges.
+* This card constrains nothing at this hp. It is not a subject for pad work.
+```
+
+**That is exactly right, and it is what made this session's result readable instead of
+misleading.**
+
+## 2. Results — three rungs, no tooth at any of them
+
+| Arm | sysclk | Rate | `hp` | Result |
+|---|---|---|---|---|
+| **arm-0 screen** | 350 | 25.000 MHz | 7 | pad 2..30, **NO TOOTH**, both edges unmeasured |
+| `-D TX_HS` | 350 | — | 4 | ⛔ **could not run** — `negotiation FAILED, ERROR(): -7 -- NOT a decline` |
+| `-D TX_HS -D SYSCLK_250` | 250 | 31.250 MHz | 4 | pad 2..30, **NO TOOTH** |
+| `-D TX_HP5` | 350 | 35.000 MHz | 5 | pad 2..30, **NO TOOTH** |
+
+*** THIS CARD EXPRESSES NO WRITE TOOTH AT hp=7, hp=5, OR hp=4. It is screened out of pad work
+entirely. ***
+
+**Two useful side-effects:**
+
+- **The `-D TX_HS` refusal is a stage-4 cross-check in a different instrument.** This card is
+  stage-4, so at sysclk 350 it cannot enter high speed — and the shmoo **detects that and
+  refuses the arm** rather than measuring garbage, naming `-7` and distinguishing it from a
+  clean decline. Good instrument behaviour, and independent corroboration of the stage-4
+  finding from a tool that was not built to test it.
+- **It negotiates at sysclk 250 (31.25 MHz) and runs the hp=4 arm there** — consistent with
+  session 40's rate-threshold reading, again from a different instrument.
+
+## 3. ⚠ THE WRITE CAMPAIGN HAS NO SUBJECT AMONG THE CARDS TESTED SO FAR
+
+| Card | Screened at | Tooth? |
+|---|---|---|
+| Lexar Red `$3354_9024` | hp=4 (43.75), hp=5 (session 39) | **none** |
+| Amazon Basics `$3584_1E2E` | hp=7, hp=4 (31.25), hp=5 (this session) | **none** |
+
+**Two cards, five rung-measurements, zero teeth.** The historical claim the campaign rests on
+— *the hp=5 pad is losing at our shipped pad 4 on 3 of 5 cards, whole-sector silent corruption*
+— **has not been reproduced by anything this bench has measured**, and the brief itself (§7)
+records that the roster of those "3 of 5" could not be reconstructed.
+
+**That is a finding about the campaign's premise, and I am flagging it rather than drawing the
+conclusion.** It has two readings and they are very different: either the tooth-expressing
+cards are simply ones we have not yet seated, or the historical claim does not survive
+re-measurement. **`$0000_0F14` decides it** — brief §7 names it *"known tooth-expresser at hp=7,
+heavy write history, formattable"*, so it is both the designated subject **and** the positive
+control for the screen itself. If it too shows no tooth, the screen has never been shown
+capable of finding one, and every "no tooth" above becomes uninterpretable.
+
+*** THAT MAKES IT A `lesson_health_check_cannot_fail` SITUATION IN WAITING: the screen has
+returned only negatives so far, and has not yet been demonstrated able to return a positive. ***
+
+## 4. State
+
+| | |
+|---|---|
+| Baton | **bench**, beating |
+| driver / roster / buildable | `b868f7b` / `b868f7b` / `3137473` — driver and roster frozen |
+| Source scope / whole tree | **clean** — no bench source change |
+| Runs this session | **4**, all exit 0, PSN live-read |
+| Writes | scratch LBAs `100_000`/`100_001` only, on `$3584_1E2E`; **no format anywhere** |
+| Bounce count | **1**, unchanged |
+
+**Sheet: all four Phase W arms run on the seated card.** Remaining work needs a
+**tooth-expressing** card, which this one is not.
