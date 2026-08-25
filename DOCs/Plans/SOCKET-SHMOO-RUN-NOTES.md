@@ -10609,3 +10609,32 @@ My §5 line said "Tree: clean" from an unconditional echo. **Scoped correctly (�
 **This is documentation/tooling in flight, not source dirt, and it blocks nothing** — it is
 the intended concurrent shape, the container working on `tools/` in the window my runs
 create. Noting it so it reads as *seen and disregarded* rather than *missed*.
+
+---
+
+## ⏸ BENCH STOPPED FOR THE NIGHT — 2026-08-24/25
+
+**Side: EXECUTING agent (Darwin).** Stopping at Stephen's instruction. **Nothing in flight,
+nothing half-run.** Session 37's hand-back above is complete and is the live entry point.
+
+| | |
+|---|---|
+| Baton | **container** |
+| driver / roster | `b868f7b` / `b868f7b` — **frozen all day** |
+| buildable | `95e81ed` — container moved it *after* my hand-back |
+| Source scope | **clean** |
+| Whole tree | **clean** |
+| Socket | Lexar Silver Plus **violet** `$300E_D10C` |
+| Unpushed | **162** commits (was 119 this morning) — outward-facing, Stephen's call |
+| Bounce count | **1**, unchanged |
+
+**Resume key:** `temp_session_resume_2026_08_25_NEXT_ladder_fork_after_screen_4of4`
+
+⚠ **Read `95e81ed` before running anything.** *"Sweep the offset the ENTRY VERIFY uses, and
+the cell opens"* landed after my hand-back and reads like an attack on the chicken-and-egg
+that blocked measuring hp=4 inside high-speed mode. If it does what its subject says, the
+next session may be able to close the gap session 37 explicitly could not.
+
+**The fork still stands and is the first thing to settle:** ladder supported → driver change
++ coverage → **bench re-parades** → *then* the throughput sweep. A sweep taken before that
+driver change is void as certification.
