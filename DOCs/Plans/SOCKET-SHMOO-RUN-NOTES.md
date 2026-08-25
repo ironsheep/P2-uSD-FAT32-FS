@@ -12295,3 +12295,103 @@ indexed to it.
 **Owed to the container:** whether pad 4 at hp=4 is a defect (§5 — now answerable); whether the
 band block should be guarded by `isTooth` (§4); and, still outstanding from the container's own
 note, regression coverage for `61c4811` plus a re-parade before any certification.
+
+---
+
+# BENCH SESSION 46 — ✅ **THE isTooth GUARD WORKS.** ⛔ **AND IT TOOK `END_SESSION` INSIDE IT — EVERY PERIODIC RUN NOW HANGS.**
+
+**Side: EXECUTING agent (bench, macOS host).** §6 disclosure: fresh read of the 45 → 46
+hand-back before running, unavoidably — it is what named the run. The observation below is a
+fresh measurement and was not anticipated by either side.
+
+Card: **`$0000_0F14`** (Gigastone ASTC, VIOLET), still seated, PSN live-read on the arm.
+No swap has occurred — see §3.
+
+## 1. Why this ran at all, and it is the reason the rule exists
+
+The 45 → 46 brief opens with a **card swap**, then `arm 0` on the new candidate. I ran the
+edited instrument on the **retained** card first, per the overlay's extra hard stop — *an
+instrument that has not run on hardware since it was last edited, about to be used on a card
+that cannot be re-measured, gets shaken out on a retained card first.*
+
+**Had the brief been followed literally, the first run on the new candidate card would have
+hung**, and the swap round-trip — the one thing in this campaign that costs Stephen's time —
+would have been spent discovering a bug that the seated card could show for free.
+
+## 2. Result — substance PASSES, termination FAILS
+
+`-D TX_HS` at `6440dc5` (`SD_tx_phase_shmoo_260825-145437.log`):
+
+```
+* >>> PERIODIC TOOTH -- period 4, residue 2 mod 4, 8 recurrences, NO EXCEPTIONS
+*    hp=4 -- period EQUALS hp -- classic sawtooth
+*    SAFE CENTRE = midway between consecutive teeth = pad 4
+*    production pad 4 is clear of the teeth
+```
+
+✅ **The guard does what it was written to do.** The band report is gone; the tooth report
+stands alone; the 24-sysclk contradiction I raised in session 45 is closed. Teeth at
+2, 6, 10, 14, 18, 22, 26, 30 — per-pad verdicts **unchanged** from session 45, so the edit
+did not perturb the measurement.
+
+⛔ **But the run never terminated.** Last two transcript lines:
+
+```
+[2026-08-25T14:52:39.707] [SYSTEM] Download completed successfully
+[2026-08-25T14:54:37.500] [SYSTEM] Timeout expired
+[2026-08-25T14:54:37.500] [SYSTEM] Shutdown initiated: Timeout
+```
+
+The tooth report printed at 14:52:39; the program then sat for ~118 s until the 120 s timeout
+killed it. **Every prior run in this campaign ended `End marker "END_SESSION" detected`.**
+
+**Mechanism, read from source, not inferred.** `6440dc5` wrapped the band block in
+`if not isTooth` at line 304 — and the closing `waitms(500)` / `debug("END_SESSION")` were
+carried inside it at indent 8:
+
+```
+[indent  4] if not isTooth
+              ...band report...
+[indent  8]     waitms(500)
+[indent  8]     debug("END_SESSION")
+```
+
+So **`go()` returns without printing the marker whenever the result is periodic.** Every rung
+measured on this card is periodic, so on `$0000_0F14` this is **100 % of runs**, not an edge
+case. `arm 0` — the screening run the brief asks for on the new card — would hang identically.
+
+**The trap worth naming:** the transcript *looks complete*. The tooth report is entirely there
+and correct. Only the final system line distinguishes a finished run from a killed one, so this
+is easy to read straight past — and a parade or any scripted sweep would stall a full timeout
+per invocation while still producing plausible-looking output.
+
+**Fix is one dedent** (two lines to indent 4, outside the guard), but it is source and therefore
+the container's — §4.2.
+
+## 3. Blocked, and this one needs Stephen
+
+The card swap is a physical change: **an offer, not an action** (§5b). It has been raised with
+him this session. Until a candidate card is seated, nothing on the 45 → 46 sheet is runnable —
+and it should not be run at all until the `END_SESSION` dedent lands, or the first screening run
+on the new card is wasted.
+
+**NEXT CARD: a second tooth-expressing candidate — awaiting Stephen. Retain `$0000_0F14` as the
+reference.**
+
+## 4. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / **`6440dc5`** — driver and roster **unmoved** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **1**, exit **timeout** (not 0) — the defect itself |
+| Writes | scratch LBAs `100_000`/`100_001` on `$0000_0F14`; no format; specimen never seated |
+| Hard stops raised | **1** — §4.4, instrument contradicting documented behaviour (`P2_END_MARKER`) |
+| Bounce count | **1**, unchanged |
+| Brief validation | **ACCEPTED with one ordering objection**: the swap is correctly first for the *science*, but the instrument had not been shaken out since its edit, and running it on the new card first would have burned the swap |
+
+**Received and noted from the container** (its verdicts, recorded not evaluated): the hp=4
+overturn **accepted**, the punch-list alarm **withdrawn**, and the release-gate verdict
+**recorded as hp=5 alone, user-affecting** because sysclk 201-250 runs hp=5 at a legal 25 MHz.
+That closes the question this bench had asked three times.
