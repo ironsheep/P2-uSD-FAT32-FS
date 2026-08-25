@@ -11070,3 +11070,89 @@ One cell at the marginal boundary; unlike `-8`, that one does look like variance
 | Source scope / whole tree | **clean** |
 | Runs this session | **5** — sheet runs 1-4, plus offer A |
 | Bounce count | **1**, unchanged |
+
+---
+
+# BENCH SESSION 39 — THIRD STAGE-4 CARD — ⭐⭐ **THREE KEYS, TWO VENDORS, ONE BAND, CELL FOR CELL.**
+
+**Side: EXECUTING agent (Darwin).** `SD_hs_align_sweep -D SD_DBG_HSPEED`, read-only, exit 0.
+Transcript `tools/logs/SD_hs_align_sweep_260825-113814.log`.
+Identity live-read: `>>> SERIAL PSN=$3584_1E2E <<<` — Amazon Basics 64GB, key `$AD_USD00_2.0`.
+
+**`PASSED at 7 offset(s), band [2..8]`. Delay band 6..12. Identical for the third time.**
+
+## 1. The stage-4 class now has three distinct silicon keys and one band
+
+| Stage-4 card | Silicon key | Vendor | Band | Delay |
+|---|---|---|---|---|
+| Silver Plus violet `$300E_D10C` | `$AD_LX128_2.2` | Lexar | `[2..8]` | 6..12 |
+| Lexar Blue `$3449_0F1E` | `$C9_MSSD0_6.1` | Lexar | `[2..8]` | 6..12 |
+| Amazon Basics 64GB `$3584_1E2E` | `$AD_USD00_2.0` | Amazon | `[2..8]` | 6..12 |
+
+**Three keys, two MIDs, two vendors, three products, three capacities — the band does not move
+by one tick.** And the Blue and the Amazon Basics are identical **cell for cell**, not merely
+in their band edges: `-8` stage 4, `-7..-3` baseline, `-2..1` stage 4, `2..8` PASS, `9..11`
+stage 4, `12..16` baseline. The violet differs in exactly one cell (`-2`), at the marginal
+boundary already noted.
+
+This is the session-37 argument, now measured in the cell session 37 could not reach: **a band
+bit-identical across three silicon keys is a property of our bus, not of the cards.**
+
+## 2. Six cards, both classes — the constant holds
+
+| Card | Class | Delay band | +2/+3/+4 | Measured by this instrument? |
+|---|---|---|---|---|
+| Samsung `$4AC8_5F42` | negotiates | 2..8 | ✅ | no — table, 2026-08-19 |
+| Lexar Red `$3354_9024` | negotiates | 2..8 | ✅ | **yes, today** |
+| PNY `$01CD_5CF5` | negotiates | 3..9 | ✅ | no — table, 2026-08-19 |
+| SP violet `$300E_D10C` | **stage 4** | 6..12 | ✅ | **yes, today** |
+| Lexar Blue `$3449_0F1E` | **stage 4** | 6..12 | ✅ | **yes, today** |
+| Amazon Basics `$3584_1E2E` | **stage 4** | 6..12 | ✅ | **yes, today** |
+
+**Intersection unchanged: delay 6..8 → offset `+2..+4`, centre `+3`. Six of six pass there.**
+Four measured directly today; the two table rows are corroborated by run 2 replicating its own
+row exactly.
+
+**The margin is still one cell** on both sides across the two classes, and that has not
+improved with more cards — it is structural, not a sampling artefact. Worth the container
+weighing explicitly: `+3` is the only value with margin on both sides for both classes, and it
+has exactly one cell of it.
+
+## 3. ⚠ The `-8` anomaly is now 3 for 3 — deterministic across every stage-4 card
+
+`-8` and `-7` compute an identical floored hp=7 baseline delay of **2**. On **all three**
+stage-4 cards, `-8` clears the baseline and `-7` does not. Three silicon keys, two vendors,
+same split every time. **Not variance.** Something in the offset path does not reduce to the
+computed delay; `debugSetAlignDelayOffset`'s range is documented `[-8, +16]` with out-of-range
+*silently ignored*, and `-8` is the boundary. Source question, handed over.
+
+## 4. What is left, and what it is worth
+
+**Read side: effectively settled** at six cards across both classes. The one remaining stage-4
+card, Silver Plus unmarked `$300E_D3B0`, **shares the violet's exact silicon key** — it would
+make the set 4/4 to mirror session 37, but adds no new key and is near-zero information.
+
+**Write side: the real gap.** The brief's own argument stands untouched — *a rung must be
+write-characterised at BUILD time, not merely read-verified at runtime*. Runs 3-4 covered one
+card, and that card expressed **no tooth at either rung**, so it constrained nothing. The hp=5
+pad is on record as *losing at our shipped pad 4 on 3 of 5 cards, with whole-sector silent
+corruption and no CRC catch*. **Nothing measured today touches that.**
+
+Offered, in the order I would take them:
+
+- **B1 — runs 3-4 on a tooth-expressing card.** The highest-value remaining measurement, and
+  the actual prerequisite for the feature. Needs a formattable card known to express the
+  tooth; the roster of which 3 of 5 lost at pad 4 is the container's record, not mine.
+- **B2 — Silver Plus unmarked `$300E_D3B0`** for a 4/4 read set. Cheap, complete, low
+  information.
+
+## 5. State
+
+| | |
+|---|---|
+| Baton | **bench**, beating |
+| driver / roster | `b868f7b` / `b868f7b` — **unmoved. No source change made this session.** |
+| buildable | `95e81ed` |
+| Source scope / whole tree | **clean** |
+| Runs this session | **6** — sheet 1-4, plus two stage-4 extensions |
+| Bounce count | **1**, unchanged |
