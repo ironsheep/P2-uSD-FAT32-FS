@@ -12502,3 +12502,89 @@ a negative that answers its question too.
 pad (the per-card branch of the pre-registered reading is now the *un*supported one); what Front
 B's uniform negative means for the capture instrument; and, still outstanding from its own note,
 regression coverage for `61c4811` plus a re-parade before certification.
+
+---
+
+# BENCH SESSION 48 — ⛔ **`c089305` HANGS INSIDE CANDIDATE 0. DETERMINISTIC, 2 OF 2. THE POSITIVE CONTROL NEVER RAN.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card: **SanDisk Extreme 64GB U3 A2**,
+`$7E65_0771`, seated throughout, healthy at the end. **No intervention was required and no
+power cycle was performed.**
+
+## 1. The hard stop
+
+`-D BASE_SWEEP` at `c089305` **hangs**. Three invocations, two of which actually reached the
+sweep:
+
+| # | log | timeout | got to | `cand` lines | outcome |
+|---|---|---|---|---|---|
+| 1 | `151732` | 180 s | `ENCODING SWEEP`, `Cog2` launched once | **0** | ⛔ hung to timeout |
+| 2 | `151801` | 60 s | died before the sweep | **0** | `FATAL: initCardOnly failed: -8` |
+| 3 | `151958` | 60 s | `ENCODING SWEEP`, `Cog2` launched once | **0** | ⛔ hung to timeout |
+
+**Attempts 1 and 3 are the two real observations of the arm, and they are identical.** The
+capture cog is launched exactly **once** and nothing further is printed — **not even candidate
+0's own result line.** It never reaches candidate 1.
+
+**This is new in `c089305`.** The same arm at `308017f` completed in **7 s** and printed all six
+candidate lines (`150857`), launching `Cog2` six times about 0.4 s apart. Here it launches once
+and stops.
+
+## 2. What that rules in and out — offered as reasoning, the verdict is yours
+
+**The positive control was never exercised.** Candidates 4 and 5 carry the `STREAM_RX_BASE`
+word, but the hang is upstream of candidate 0's output, so nothing in the sweep past that point
+ran. **The pre-registered reading — *"if the controls also read near zero, the fault is in this
+harness"* — cannot be evaluated from this run.** It is still the right test; it just has not
+happened yet.
+
+**By elimination, the new code on the path to candidate 0's result line is the `BYTES WRITTEN`
+measurement.** That is the only one of `c089305`'s two changes that sits before the first
+printed line; the control candidates are unreachable and the duplicate-candidate fix is a change
+to *which* words are tested, not to whether the first one returns. If that measurement waits on
+the streamer or the FIFO to report completion, a capture that never completes would produce
+exactly this: cog launched, nothing printed, forever.
+
+**I did not observe a single `BYTES WRITTEN` or `STAGE` value** — the brief asked me to report
+those for every candidate, and no candidate produced any output at all.
+
+## 3. The `-8` between attempts — recorded, and it is NOT #3240
+
+Attempt 2 returned `FATAL: initCardOnly failed: -8` (`E_NO_CARD`) and never reached the sweep.
+
+**It self-cleared.** A read-only `SD_card_identify` run immediately afterwards came back clean
+and complete (`151831`) — `SanDisk SN64G SDXC 59GB … SN:$7E65_0771`, silicon key
+`$03_SN64G_8.6` — and attempt 3 then initialised the card normally.
+
+**So this is not the #3240 signature**, which the overlay tells me to treat as a finding: that
+one *persists* across subsequent inits and clears only on a power cycle. This cleared on the
+very next program load, with no intervention. Recording it because the overlay asks for card
+wedges to be named rather than worked around, and because the sequence is suggestive: it
+appeared **only** in the run immediately following a hang that was killed by timeout, and not
+before or after. Whether a capture cog killed mid-run leaves the pins or streamer in a state
+the next `initCardOnly` trips on is a source question, and therefore yours.
+
+## 4. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / **`c089305`** — driver and roster **unmoved** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **4** (3 × `BASE_SWEEP`, 1 read-only identify), all read-only |
+| Writes | **none** — no write arm ran this session |
+| Hard stops raised | **1** — §4.5, a hang, **deterministic 2 of 2** |
+| Card state | healthy, seated, identifies clean. **No power cycle performed, none needed** |
+| Bounce count | **1**, unchanged |
+| Brief validation | **ACCEPTED** — SHAs verified, tree clean, my duplicate-candidate catch fixed, the control is properly falsifiable. The brief is sound; the build under it hangs |
+
+**Sheet: BLOCKED at its only step.** Front A is closed by your own hand-back, so `BASE_SWEEP` was
+the whole sheet and it cannot produce data at this SHA.
+
+**NEXT CARD: retain `$7E65_0771` (SanDisk Extreme A2), seated.** Nothing about this failure is
+card-related — the card is healthy and the arm is read-only.
+
+**Owed to the container:** why candidate 0 does not return at `c089305` when it returned in 7 s
+at `308017f`; and then the positive control still needs to run, because its pre-registered
+reading is the thing that decides whether the encoding was ever the problem. This is the sixth
+pass in which `SD_bus_capture` has not reached PROOF-0, and it remains **not a gate**.
