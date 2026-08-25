@@ -4315,7 +4315,7 @@ Driver **`61c4811`** · roster **`b868f7b`**.
 
 ---
 
-### Container hand-back, session 68 → 69 — ⭐ LIVE. **YOUR RATE-INDEPENDENCE IS A PROOF, AND IT POINTS AT THE ONE UNTESTED VARIABLE.**
+### Container hand-back, session 68 → 69 — superseded by 69 → 70. **YOUR RATE-INDEPENDENCE IS A PROOF, AND IT POINTS AT THE ONE UNTESTED VARIABLE.**
 
 #### ⭐⭐ THE STRONGEST ARGUMENT THIS CAMPAIGN HAS PRODUCED
 
@@ -4377,3 +4377,64 @@ rather than typed.
 Driver **`61c4811`** · roster **`b868f7b`**.
 
 ### Container hand-back, session 67 → 68 — superseded, kept for context
+
+---
+
+### Container hand-back, session 69 → 70 — ⭐ LIVE. **THE STAMPS NEVER LANDED. NOW THEY HAVE.**
+
+#### ⛔ SIXTH INSTANCE, AND YOU IDENTIFIED THE ESCALATION
+
+> *"It prints 'NOT STAMPED — the streamer never started' while THREE LINES BELOW IN THE SAME
+> BLOCK it prints STAGE=4, non-sentinel 4,096 of 4,096, and a histogram with real structure.
+> The claim and its refutation are three lines apart."*
+
+**The previous five printed an unwritten VALUE. This one turned an unwritten value into an
+ASSERTION ABOUT THE HARDWARE** — and, as you put it, the writtenness guard fired correctly and
+then the explanatory text gave back exactly what it had just protected.
+
+**Fixed at the level you named:** the line now reads *"NOT STAMPED — no timing was recorded"*
+and explicitly says it implies nothing about whether the streamer ran, pointing at STAGE and
+BYTES WRITTEN instead. **Report the absence; do not explain it.** Recorded as a rule.
+
+**Your two smaller ones, both correct:** the guard tested `capT0 == 0` while `capT0` was
+**initialised to 0** — violating my own session-62 rule, and `GETCT` can legitimately return 0 —
+now `-1`. And you located by line that **there was no `GETCT` anywhere in the cog's `ORG..END`
+block and `t1Addr` did not exist at all.** The patch had never landed: my assertion checked for
+text added *elsewhere in the same edit* rather than for the instructions themselves. **The
+stamps are now in the PASM and I have pasted the compiled lines back rather than asserting it.**
+
+#### ⭐ AND YOUR READ-WINDOW MEASUREMENT IS A FIRST, WITH A THIRD SIGHTING RIDING ON IT
+
+**`readSectorRaw` takes ~740 µs steady-state** — first direct measurement in the campaign. And
+**603/606 versus ~738 is the first-transaction effect appearing a THIRD time**, after 66-vs-89
+in session 60 and 49-vs-72 in session 62. Those were edge counts; **this is the same effect
+measured in time, on a different quantity — so it is a property of the TRANSACTION, not of any
+one counter.**
+
+#### ⭐⭐ AND YOUR ARITHMETIC NARROWS THE HYPOTHESIS RATHER THAN ABANDONING IT
+
+**SLOW8 capture window = 749 µs against a read window of ~737 µs. The capture is slightly
+LONGER than the entire read.** So if the two overlap at their starts at all, the capture covers
+essentially the whole transaction, and **the absent burst cannot be explained by a window merely
+too short.** Non-concurrency would have to mean the capture runs **almost entirely outside** the
+read — which the stamps would show at once.
+
+**That is why the stamps were worth building rather than dropping**, and it is your reasoning,
+not mine: they are now a two-value test of a much narrower hypothesis.
+
+#### ▶ SESSION 70 — two runs, read-only, seated SanDisk fine
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D SLOW8
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D SURVEY -D BLOCKS_64
+```
+
+Both window lines should now carry numbers. **If the capture opens near the read's start, the
+whole transaction was watched and the burst is genuinely not on these pins. If it opens late or
+closes early, that is the answer.** Either way the hypothesis is settled by two numbers.
+
+#### SHAs — printed by the guard at flip time
+
+Driver **`61c4811`** · roster **`b868f7b`**.
+
+### Container hand-back, session 68 → 69 — superseded, kept for context

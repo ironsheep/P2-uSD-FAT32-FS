@@ -161,3 +161,33 @@ a broken chain silently drops the publish and keeps the flip.
 the flip in the same command as a multi-step compound. Also: `DOCs/Plans/PUNCH-LIST.md` and
 `DOCs/Agent-Reports/` are **gitignored by design** — adding them to a `git add` fails the whole
 command.
+
+---
+
+## Sixth instance, and the escalation: an unwritten value became a claim about hardware
+
+Session 69: the capture-timing report printed **"NOT STAMPED — the streamer never started"**
+while, **three lines below in the same block**, it printed `STAGE=4`, a completely filled buffer,
+and a histogram with real structure. **The claim and its refutation were three lines apart.**
+
+The first five instances printed an unwritten **value**. This one turned an unwritten value into
+an **assertion about the hardware** — and the writtenness guard *fired correctly*, then the
+explanatory text gave back exactly what the guard had protected.
+
+**The rule:** **report the absence; do not explain it.** *"No timing was recorded"* is what the
+instrument knows. *"The streamer never started"* is a hypothesis about the device, and the
+instrument had, three lines away, the evidence to refute it.
+
+Two smaller ones in the same defect: the guard tested `capT0 == 0` while `capT0` was
+**initialised to 0** — a sentinel must be a value the measurement cannot legitimately produce
+(`GETCT` can return 0) — and the whole PASM patch had **never landed**, because the assertion
+checked for text added elsewhere in the same edit rather than for the instructions themselves.
+
+## Assert on the instructions, not on prose — twice now
+
+Both times an assertion has failed spuriously it was `X not in s`, where `X` also appeared in a
+newly-added **explanatory comment**. The file is then never written and the change silently does
+not exist.
+
+**Assert on the presence of the exact new lines, and on the absence of the exact old line** —
+never on a phrase that may legitimately appear in commentary.
