@@ -102,12 +102,25 @@ The P2 streamer has a **4-pin capture mode**, and our bus is four consecutive pi
 | P60 | CS |
 | P61 | SCK |
 
+### 4.1 ⛔ The 4-pin mode is WRONG here — our pins straddle a group boundary
+
+**Caught before any code was written; recorded because it is the exact failure class this instrument must be built to resist.**
+
+`p2kbArchPinSelection` describes the same bits two ways: a *sub-pin selection* field `D[19:17]` whose 4-pin table offers only **4-aligned groups** (0–3, 4–7, 8–11 …), and a *pin base* formula `pin_base << 17`. Under the aligned reading, **P58–P61 spans two groups** — 56–59 and 60–63.
+
+A 4-pin capture based at 58 would therefore capture **56–59**: MISO and MOSI, silently **dropping CS and SCK** — the two channels every measurement here depends on. It would have produced plausible, well-formed, meaningless data.
+
+**Therefore: 8-pin capture at base 56.** The 56–63 group contains all four signals; extract bits 2–5.
+
 ```
-X_4P_4DAC1_WFBYTE  = $E000_0000   ' 4 pins -> WFBYTE  (p2kbSpin2StreamerSymbols)
+X_8P_4DAC2_WFBYTE  = $E006_0000   ' 8 pins -> WFBYTE   (p2kbSpin2StreamerSymbols)
 X_WRITE_ON         = $0080_0000   ' enable WRFAST
-mode := $E080_0000 | (58 << 17) | sample_count
-SETXFRQ ##$8000_0000              ' 1:1 -- "every clock cycle, maximum rate" (p2kbArchNcoTiming)
+mode := $E086_0000 | (56 << 17) | sample_count
+SETXFRQ ##$8000_0000              ' 1:1 -- "every clock cycle" (p2kbArchNcoTiming)
 ```
+One byte per sample, 8 pin states. 2 KB hub = 2048 samples = 5.85 µs at 350 MHz.
+
+**This encoding is still ASSERTED, not proven.** §4.2 is why that is acceptable.
 
 **Sysclk-rate capture of all four SPI wires into hub RAM.** At 350 MHz that is 2.857 ns per sample — and since the pad we tune *is* measured in sysclks, the capture resolution exactly matches the resolution of the phenomenon. 8 samples per bit at hp=4.
 
@@ -127,6 +140,31 @@ SETXFRQ ##$8000_0000              ' 1:1 -- "every clock cycle, maximum rate" (p2
 ⚠ **Custody rule — this instrument OBSERVES, it never drives.** Capture runs with pin output disabled; it records the bus while the *driver's worker cog* performs a normal transaction. This is Stephen's neighbour-pin principle applied to all four wires at once. It is **not** a test cog reading pins to infer card state — that error cost three sessions and is recorded in `feedback_never_touch_the_bus_directly`. Nothing here addresses the card; the driver does, exactly as it always does, and we watch.
 
 **Trigger:** CS falling edge, then capture through the data-block start token and the first bytes of payload.
+
+### 4.2 ⭐ PROVING GATE — the instrument identifies its own channels
+
+**The encoding in §4.1 is a reading of documentation that contradicts itself. It is not trusted.** (Written up for the P2KB maintainers as `DOCs/Agent-Reports/P2KB-FINDINGS-STREAMER-PIN-SELECTION.md` — that directory is gitignored by design, so the report is hand-delivered rather than tracked.) The instrument therefore **discovers** its channel mapping from known-truth signatures rather than asserting it:
+
+| Signal | Signature it must exhibit | Ground truth |
+|---|---|---|
+| **CS** | Low across the burst, high outside | The driver asserts it |
+| **SCK** | Period exactly `2 × hp` sysclks | The driver's own clock config |
+| **MOSI** | Decodes to `$40 $00 $00 $00 $00 $95` | CMD0 is a fixed byte string |
+| **MISO** | Decodes to the card's R1 | Cross-checked against the driver's reported R1 |
+
+**Proof arms, all read-only, any card, run before the campaign:**
+
+| Proof | Passes when | Establishes |
+|---|---|---|
+| **PROOF-0** | Each of the four signatures is found on exactly one captured bit | Channel map, and the mode word by implication |
+| **PROOF-1** | Measured SCK period == `2 × hp` sysclks | Time base and sample rate |
+| **PROOF-2** | MOSI decodes to the CMD0 byte string | Bit order, framing, trigger placement |
+| **PROOF-3** | MISO R1 matches the driver's own reported R1 | The receive channel carries real card data |
+| **PROOF-4** ⭐ | A deliberately wrong base produces **garbage**, and the report says so | **The detection path can fail** |
+
+**PROOF-4 is not optional.** Round 5 of this campaign ran ~336 write cells with zero failures and had to run two deliberately-broken cells before the green grids counted as evidence. A channel map that has never failed is not yet known to be capable of failing.
+
+**If PROOF-0 disagrees with §4.1, that is a successful run, not a failed one** — the report names which captured bit carried which signature, and the encoding is corrected from data. Expect one or two bench round-trips here; budget for them. **No §3 grid result is interpreted through an unproven capture.**
 
 ---
 
