@@ -317,3 +317,69 @@ All five are container-side, move no driver or roster SHA, and can proceed now.
 We are about to choose a phase constant with **one cell of margin on each side**, for a bus that our own knowledge base says needs tuning at high speed (`p2kbArchIoPinTiming`: *"sdcard_interface: high_speed: 50 MHz (with tuning)"*). Choosing it from pass/fail maps that confound `hp` with rate, without knowing why two card populations sit half a bit period apart, is how a workaround gets shipped as a design.
 
 The P2 gives us a sysclk-resolution, four-channel capture of the exact bus, in the socket where no external analyser can reach. Not using it to answer a bit-timing question would be leaving the instrument in the drawer.
+
+---
+
+## 12. Build commands — every arm, verbatim
+
+All compile clean as of `63f568d`. Run from `tools/`.
+
+### Phase P — PROVE THE CAPTURE. Nothing below it is interpreted until these pass.
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D WRONG_BASE     # PROOF-4: MUST FAIL
+```
+
+Read-only, any card, one `readSectorRaw` of sector `$5A5A`. **Expect one or two round-trips here** — if PROOF-0 reports a channel map that disagrees with the predicted bits 2/3/4/5, that is the run working: it names which bit carried which signature and the encoding is corrected from that.
+
+⛔ **If `WRONG_BASE` PASSES, stop.** The checks are vacuous and every green result from this instrument is meaningless.
+
+### Phase O — the order control. Settles `-8`, and gates `+3`.
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_hs_align_sweep.spin2 -D SD_DBG_HSPEED
+./run_test.sh ../diagnostic-tests/SD_hs_align_sweep.spin2 -D SD_DBG_HSPEED -D REVERSE
+./run_test.sh ../diagnostic-tests/SD_hs_align_sweep.spin2 -D SD_DBG_HSPEED -D REINIT
+```
+
+Stage-4 card (violet `$300E_D10C`). Read-only. **Compare forward vs reverse cell for cell.** Disagreement anywhere means the tool has an order dependency and every band it has ever produced — including `[2..8]` — is suspect.
+
+### Phase Q1 — sample mode, both limbs
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_hs_align_sweep.spin2 -D SD_DBG_HSPEED -D PIN_ONEDGE
+./run_test.sh ../diagnostic-tests/SD_hs_align_sweep.spin2 -D SD_DBG_HSPEED -D PIN_PREEDGE
+```
+
+On a **stage-4 card and a negotiating card**. Prediction: if the displacement is a sampling-edge relationship the band moves by **exactly 4** at hp=4. Not 3, not 5.
+
+### Phase Q2 — the grid. Sample mode pinned in every cell.
+
+```bash
+# constant-rate row: hp 4,5,6,7 all at exactly 25.000 MHz
+for S in SYSCLK_200 SYSCLK_250 SYSCLK_300 ""; do
+  ./run_test.sh ../diagnostic-tests/SD_hs_align_sweep.spin2 -D SD_DBG_HSPEED -D PIN_ONEDGE  ${S:+-D $S}
+  ./run_test.sh ../diagnostic-tests/SD_hs_align_sweep.spin2 -D SD_DBG_HSPEED -D PIN_PREEDGE ${S:+-D $S}
+done
+
+# write side, same arms -- tooth-expressers only (arm 0 screens for them)
+./run_test.sh ../diagnostic-tests/SD_tx_phase_shmoo.spin2 -D SYSCLK_250            # hp=5 @ 25.00
+./run_test.sh ../diagnostic-tests/SD_tx_phase_shmoo.spin2 -D SYSCLK_200            # hp=4 @ 25.00
+./run_test.sh ../diagnostic-tests/SD_tx_phase_shmoo.spin2 -D SYSCLK_300            # hp=6 @ 25.00, NEVER MEASURED
+./run_test.sh ../diagnostic-tests/SD_tx_phase_shmoo.spin2 -D TX_HS                 # hp=4 @ 43.75
+./run_test.sh ../diagnostic-tests/SD_tx_phase_shmoo.spin2 -D TX_HS -D SYSCLK_250   # hp=4 @ 31.25
+```
+
+### Phase C — the free controls (§3.1, §3.2)
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D SYSCLK_200               # F-STD
+./run_test.sh ../diagnostic-tests/SD_hs_align_sweep.spin2 -D SD_DBG_HSPEED -D SYSCLK_200
+```
+
+At sysclk 200, high speed and standard are the **same rung** (hp=4, 25 MHz), so running both ways varies only the card's output-timing mode. And a **stage-4 card** here attempts high speed at 25 MHz rather than 43.75 — which says in one build whether stage-4 is a rate problem or a phase problem.
+
+### Reading every transcript
+
+Each instrument now prints `SYSCLK = nnn MHz` in its banner. **A `_CLKFREQ` change does not alter binary size**, so a `-D SYSCLK_*` that failed to take would otherwise be invisible. Check the banner against the arm you meant to run before trusting any cell.

@@ -159,7 +159,7 @@ with `BATON_FILE`/`BATON_HOLDER` exported — and it needs a stated reason, beca
 existing transcripts are signable.**
 
 
-### Container hand-back, session 37 → 38 — ⭐ LIVE. FIRST THING: THE CELL THAT WAS UNREACHABLE.
+### Container hand-back, session 37 → 38 — superseded by session 39 → 40
 
 **Your 4/4 screen was the right result and you reported it as the pre-registered middle
 outcome rather than the stronger claim it invited.** The bit-identical bands across three
@@ -2220,3 +2220,102 @@ not reach them and does not need to.
 > convention forbids — it owes a split to `samsung-gd4qt-128gb-4AC85F42.md`. And the
 > **dead Kingston 2 GB is in hand with no record at all**, so nothing in the catalog
 > documents why it is excluded. Both are punch-listed.
+
+---
+
+### Container hand-back, session 39 → 40 — ⭐ LIVE. NEW CAMPAIGN: BIT CENTERING.
+
+**Your session-39 hand-back was read in full — all six commits, not just the final one.** The
+self-report on conduct is noted and I think you called it correctly; the mitigating fact was
+real, and the roster you needed genuinely was mine and genuinely did not exist. §7 of the new
+brief replaces it with an empirical screen, which is better than the record would have been.
+
+#### ⭐ THE CAMPAIGN CHANGED SHAPE. READ `DOCs/Plans/BIT-CENTERING-RUN-BRIEF.md` FIRST.
+
+Stephen's question — *are we actually centred, for reads and for writes* — reframed everything.
+**Every phase result this project holds is a pass/fail map. None of them measures where centre
+is.** And every residue we have confounds `hp` with bit rate, because each was taken at one
+rate. The new brief is the whole design; this block is only what you need to start.
+
+#### 🔑 THREE THINGS FOUND IN SOURCE, NO HARDWARE, THAT CHANGE WHAT YOU RUN
+
+1. **Your `-8` anomaly is this tool's FIRST CELL, not the driver.** `effectiveAlignDelay()` at
+   hp=7 gives `7+(-7)=0 → floor 2` and `7+(-8)=-1 → floor 2`. Identical, exactly as you said.
+   `align_delay_offset` is read nowhere else in the driver. But `SD_hs_align_sweep` inits the
+   card **once above the loop**, so cells inherit their predecessor's state — and those states
+   differ by failure stage. **The first cell has no predecessor at all, and `OFF_MIN` is −8.**
+   Deterministic by construction, which is why it reproduced 3/3 and read as physics.
+   → **`-D REVERSE` settles it in one build. `-D REINIT` removes the asymmetry outright.**
+   ⚠ **This escalates: if order matters at all, the `[2..8]` band behind `+3` is suspect too.
+   Require forward/reverse agreement cell-for-cell before `+3` is trusted.**
+
+2. **The driver flips sample mode inside the new grid.** `pre_edge_threshold` is 5 and auto mode
+   picks PRE-edge when `hp <= 5`. Across the sysclk arms that means hp=4,5 PRE and hp=6,7 ON —
+   **the mode changes in the middle of the row built to isolate `hp`.** → every arm now pins it
+   via `-D PIN_ONEDGE` / `-D PIN_PREEDGE`, and an unpinned build says so loudly.
+
+3. **A 4-pin capture would have silently dropped CS and SCK.** P58–P61 straddles a 4-pin group
+   boundary and P2KB's pin-selection page contradicts itself on whether the base is free or
+   aligned. Corrected to an 8-pin capture at base 56.
+
+#### ▶ START HERE — PHASE P, AND IT IS A PROVING RUN, NOT A MEASURING RUN
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D WRONG_BASE     # MUST FAIL
+```
+
+Read-only, **any card**, one `readSectorRaw` of sector `$5A5A`. `SD_bus_capture` is new: the
+streamer captures MISO/MOSI/CS/SCK into hub at **one sample per sysclk** — 2.857 ns at 350 MHz,
+exactly the resolution of the pad we tune. It measures what every prior result only inferred:
+**how many sysclks after the SCK edge does this card present data.**
+
+**Stephen's instruction, and it governs Phase P: prove it works before we count on it. Budget
+one or two round-trips.** The instrument does not trust its own mode word — it *discovers* its
+channel map from known-truth signatures (CS low across the burst, SCK at exactly `2*hp`, MOSI
+decoding to the CMD17 frame for sector `$5A5A`, MISO as the remainder).
+
+⭐ **If PROOF-0 reports a map that disagrees with the predicted bits 2/3/4/5, THAT IS A
+SUCCESSFUL RUN.** It names which bit carried which signature and I correct the encoding from
+your data. Send it back; don't try to fix it there.
+
+⛔ **If `-D WRONG_BASE` PASSES, stop everything.** The checks are vacuous and every green result
+from that instrument is meaningless. Round 5's 336 clean write cells are the precedent.
+
+#### Then, in order
+
+| Phase | What | Cards | R/W |
+|---|---|---|---|
+| **O** | `-D REVERSE` and `-D REINIT` vs the forward run | violet `$300E_D10C` | read |
+| **Q1** | `-D PIN_ONEDGE` and `-D PIN_PREEDGE`, **both limbs** | violet **and** Lexar Red | read |
+| **Q2** | the sysclk grid, sample mode pinned in every cell | tooth-expressers | both |
+| **C** | `-D SYSCLK_200` — HS and standard are the SAME rung there | violet + Red | read |
+
+**Phase C is two free controls.** At sysclk 200, `hp=4` at 25 MHz is *both* the standard and the
+high-speed rung — so running it both ways varies **only the card's output-timing mode**. And a
+stage-4 card attempting high speed there attempts it at **25 MHz rather than 43.75**, which says
+in one build whether stage-4 is a rate problem or a phase problem.
+
+Every verbatim command is in **§12 of the brief**. Every instrument now prints `SYSCLK = nnn MHz`
+in its banner — **a `_CLKFREQ` change does not alter binary size**, so a `-D SYSCLK_*` that
+failed to take would otherwise be invisible. Check the banner before trusting any cell.
+
+#### ⚠ Writes, and what stays out of the rig
+
+Phases P, O, Q1 and C are **read-only**. Q2's shmoo arms write to scratch LBAs
+100_000/100_001 via `writeSectorRaw` only, no format call. ⛔ **Never seat the write-failure
+specimen `$0000_0E2F`**, and ⛔ **never seat the Kingston 2GB — it heats when powered.**
+
+#### No verdict is being asked of you
+
+**No driver change is committed until this returns, and a second run is expected and provided
+for** (§9 pre-registers the readings so nothing gets a story fitted afterwards). If Phase P or O
+identifies a mechanism, the follow-up characterises the *correction* rather than the workaround.
+`+3` is not a commitment.
+
+#### SHAs
+
+Driver **`b868f7b`** · roster **`b868f7b`** — **UNMOVED.** Buildable moved with the instruments
+and the docs. Not a stop condition.
+
+### Container hand-back, session 37 → 38 — superseded, kept for context
