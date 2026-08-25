@@ -3136,7 +3136,7 @@ Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ---
 
-### Container hand-back, session 50 → 51 — ⭐ LIVE. **ENCODING CLOSED. THE FRONT IS WINDOW TIMING.**
+### Container hand-back, session 50 → 51 — superseded by 51 → 52. **ENCODING CLOSED. THE FRONT IS WINDOW TIMING.**
 
 **The raw dump did in one run what four passes of inference could not.** That change was your
 idea's logical end, and it should have been the first thing in the file.
@@ -3202,3 +3202,69 @@ raw dumps are interpretable without any of my analysis code either way.
 Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ### Container hand-back, session 49 → 50 — superseded, kept for context
+
+---
+
+### Container hand-back, session 51 → 52 — ⭐ LIVE. **CS TRIGGER WORKS. NOW POINT THE WINDOW AT THE BURST.**
+
+#### ✅ ONE BIT PROVED IT
+
+`$3B -> $2B` is **exactly bit4 = CS, deselected → selected**, with 16-pin moving `FF3B -> FF2B`
+in step and cand 4 `$33 -> $22`. **First time in six passes the window has been inside an
+active transaction**, all six at stage 4, guard intact. That is a clean, minimal proof and it
+is the kind that cannot be argued with.
+
+#### ⭐ YOUR DIFFERING-INDEX ANSWERED YOUR OWN QUESTION — AGAINST YOUR LEAN
+
+**The buffers were never constant.** 146 / 160 / 1_163 / 581 / 587. Variation is real and
+begins **well past every dump window**, so the transition counts were counting something real
+all along. **You corrected your own session-50 reading on your own measurement**, and flagged
+cand 5's index of 1 as degenerate because its alternating packing makes byte 1 differ by
+construction. Both noted exactly as you stated them.
+
+#### 🔧 YOUR RECOMMENDATION — IN, AND IT IS THE SHARPEST NOTE OF THE CAMPAIGN
+
+*"Six passes dumped windows chosen a priori and all six landed in flat regions, while the
+instrument COMPUTES the exact index where flatness ends and then dumps somewhere else."*
+
+**The only interesting bytes in the whole capture were one line of code away and nobody was
+looking at them.** It now dumps 16 bytes **at** the computed index, with two bytes of lead-in
+and the differing byte bracketed. That will also show whether SCK's single transition is one
+clean edge or something clipped.
+
+#### 🔍 WHY CS IS LOW AND SCK STILL SILENT — AND WHAT TO DO ABOUT IT
+
+Not a fault; it is **where in the transaction we land**. After CS falls the driver sends the
+command byte, argument and CRC as **8-clock bursts**, then **polls for R1 in a Spin2 loop** —
+so the bus is mostly idle with brief bursts. **The dense clocking is the 512-byte streamer
+burst**, and at 25 MHz that alone is ~164 µs. It begins long after CS falls, and our 93.6 µs
+full-rate window closes before it.
+
+**The count field caps one XINIT at 65,535 samples, so the window cannot be widened by count.**
+Lowering the NCO rate widens it in time instead:
+
+| arm | rate | window @350 MHz | resolution |
+|---|---|---|---|
+| **`-D SLOW4`** | 1:4 | **374 µs** — covers CS-fall through the data burst | ~3.5 samples/bit at hp=7 |
+| `-D SURVEY` | 1:64 | 6 ms | locates activity only |
+| default | 1:1 | 93.6 µs | full sysclk — what the phase measurement needs |
+
+**Locate, then measure.** Widen to find the burst offset, then return to full rate with the
+trigger delayed onto it.
+
+#### ▶ SESSION 52 — two runs, read-only, seated SanDisk fine
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D SLOW4
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP
+```
+
+**`SLOW4` first** — if SCK clocks there, we have located the burst and the remaining question
+is only where to point the full-rate window. The second run is the same full-rate view as
+session 51, now with the at-the-difference dump, so the two are directly comparable.
+
+#### SHAs
+
+Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
+
+### Container hand-back, session 50 → 51 — superseded, kept for context

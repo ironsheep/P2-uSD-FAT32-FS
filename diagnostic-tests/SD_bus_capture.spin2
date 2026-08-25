@@ -425,10 +425,32 @@ PRI modeFor(pinBase, nSamples) : mode
 
 
 PRI capXfrq() : xf
+' *** WHY A SLOWER RATE IS NOW ON OFFER. ***
+' Session 51 put the window inside an active transaction for the first time -- CS low, proved
+' by bit4 -- and SCK still never clocked across 93.6 us. That is consistent with WHERE in the
+' transaction we land: after CS falls the driver sends the command byte, argument and CRC in
+' 8-clock bursts and then POLLS for R1 in a Spin2 loop, so the bus is mostly idle with brief
+' bursts. The DENSE clocking is the 512-byte streamer burst, and at 25 MHz that alone is
+' ~164 us -- it begins long after CS falls and our full-rate window closes before it.
+'
+' The count field caps one XINIT at 65_535 samples, so the window cannot be widened by count
+' alone. Lowering the NCO rate widens it in TIME at the cost of resolution:
+'
+'   -D SLOW4    1:4  -> 32_768 samples span 374 us at 350 MHz. Covers CS-fall through the
+'               data burst. At hp=7 a bit is 14 sysclks, so ~3.5 samples per bit -- ample to
+'               SEE clocking and locate the burst, too coarse for fine phase.
+'   -D SURVEY   1:64 -> 6 ms. Locates activity only.
+'   (default)   1:1  -> 93.6 us at full sysclk resolution, which is what the phase
+'               measurement ultimately needs once we know WHERE to point it.
+'
+' The intended sequence is locate-then-measure: widen, find the burst offset, then return to
+' full rate with the trigger delayed onto it.
 ' ONE definition of the NCO rate, used by both the banner and the capture cog, so what we
 ' print cannot drift from what we run.
 #ifdef SURVEY
     xf := $0200_0000                            '  1:64 -- coarse, locates traffic only
+#elseifdef SLOW4
+    xf := $2000_0000                            '  1:4  -- 374 us window, ~3.5 samples/bit
 #else
     xf := $8000_0000                            '  1:1 -- every clock (p2kbArchNcoTiming)
 #endif
@@ -688,7 +710,7 @@ PRI serialTransitions(nBytes) : nTrans | i, b, cur, prev, started
             started := true
 
 
-PRI dumpRaw(nBytes) | i, j, ln
+PRI dumpRaw(nBytes) | i, ln
 ' *** PRINT THE RAW DATA. ***
 ' Every failure of this instrument has been the summary layer lying about bytes that were
 ' fine. Session 49 settled it: the streamer wrote exactly the right count in all six modes
@@ -717,7 +739,24 @@ PRI dumpRaw(nBytes) | i, j, ln
               " ", uhex_byte_(capBuf[ln+10]), " ", uhex_byte_(capBuf[ln+11]), " ", ...
               uhex_byte_(capBuf[ln+12]), " ", uhex_byte_(capBuf[ln+13]), " ", ...
               uhex_byte_(capBuf[ln+14]), " ", uhex_byte_(capBuf[ln+15]))
-        debug("    first byte differing from byte 0: ", sdec_(firstDiff(nBytes)))
+        ' *** DUMP AT THE COMPUTED INDEX, NOT AT AN INDEX CHOSEN A PRIORI. ***
+        ' Session 51: six passes dumped +0, +1024 and the tail -- and ALL SIX landed in flat
+        ' regions -- while the instrument was already COMPUTING the exact offset where
+        ' flatness ends and then dumping somewhere else. First-differing indices came back
+        ' 146 / 160 / 1_163 / 581 / 587. The only interesting bytes in the whole capture were
+        ' one line of code away and nobody was looking at them.
+        i := firstDiff(nBytes)
+        debug("    first byte differing from byte 0: ", sdec_(i))
+        if i > 0 and i < (nBytes - 16)
+            debug("    raw AT THE DIFFERENCE (+", udec_(i), "):")
+            debug("      ", uhex_byte_(capBuf[i-2]), " ", uhex_byte_(capBuf[i-1]), " [", ...
+                  uhex_byte_(capBuf[i+0]), "] ", uhex_byte_(capBuf[i+1]), " ", ...
+                  uhex_byte_(capBuf[i+2]), " ", uhex_byte_(capBuf[i+3]), " ", ...
+                  uhex_byte_(capBuf[i+4]), " ", uhex_byte_(capBuf[i+5]))
+            debug("      ", uhex_byte_(capBuf[i+6]), " ", uhex_byte_(capBuf[i+7]), " ", ...
+                  uhex_byte_(capBuf[i+8]), " ", uhex_byte_(capBuf[i+9]), " ", ...
+                  uhex_byte_(capBuf[i+10]), " ", uhex_byte_(capBuf[i+11]), " ", ...
+                  uhex_byte_(capBuf[i+12]), " ", uhex_byte_(capBuf[i+13]))
 
     if nBytes > 1024
         debug("    raw at +1024:")
