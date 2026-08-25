@@ -11245,3 +11245,204 @@ was never seated.
 | Sheet | **runs 1-2 complete; runs 3-4 PARTIAL, 1 card of 3-4** |
 | Crossings that needed Stephen | **4** — all physical card seatings, none a protocol relay |
 | Bounce count | **1**, unchanged |
+
+---
+
+# BENCH SESSION 40 — 2026-08-25 — BIT-CENTERING CAMPAIGN, FIRST BENCH PASS
+# ⛔ PHASE P FAILS · ✅ PHASE O SETTLES `-8` AND CLEARS `+3` · ⭐ THE GRID IS NOT THE GRID
+
+**Side: EXECUTING agent (Darwin).** Brief `DOCs/Plans/BIT-CENTERING-RUN-BRIEF.md` **validated
+and accepted** before running (§2a rule 3): open questions present (§1), pre-registered readings
+present (§9), verbatim commands present (§12), never-seat list present (§7), and all five §10
+container prerequisites verified built — `SD_bus_capture.spin2` exists and every named `-D` flag
+resolves in source.
+
+**SHAs at run:** driver `b868f7b` · roster `b868f7b` — **both frozen.** Buildable `63f568d`.
+Source scope and whole tree **clean** throughout. **No bench source change.**
+
+⚠ **CARD SUBSTITUTION, DECLARED UP FRONT.** The brief names the **violet** `$300E_D10C` for
+Phases O and Q1. The socket held the **Amazon Basics `$3584_1E2E`** (retained from session 39),
+also stage-4, `$AD_USD00_2.0`, and the card on which the `-8` anomaly reproduced identically.
+**Every run below is on `$3584_1E2E`, PSN live-read in every single arm.** A violet repeat is
+seconds if the container wants the named unit.
+
+---
+
+## 1. ⛔ PHASE P — BOTH ARMS FAIL PROOF-0. THE CAPTURE IS NOT PROVEN.
+
+`SD_bus_capture`, read-only, one `readSectorRaw` of `$0000_5A5A`, card up at hp=7 / 25 MHz.
+
+| Arm | Base | Result |
+|---|---|---|
+| PROOF baseline | 56 | `*** PROOF-0 FAIL: no bit shows an SCK signature ***` |
+| `-D WRONG_BASE` | 48 | `*** PROOF-0 FAIL: no bit shows an SCK signature ***` |
+
+**Per-bit statistics, base=56:**
+
+```
+bit 0 (P56) trans=1 minRun=1      maxRun=1 -> data line
+bit 1 (P57) trans=1 minRun=1      maxRun=1 -> data line
+bit 2 (P58) trans=1 minRun=1      maxRun=1 -> data line
+bit 3 (P59) trans=0 minRun=32_768 maxRun=0 -> static (undriven)
+bit 4 (P60) trans=1 minRun=1      maxRun=1 -> data line
+bit 5 (P61) trans=1 minRun=1      maxRun=1 -> data line
+bit 6 (P62) trans=1 minRun=1      maxRun=1 -> data line
+bit 7 (P63) trans=1 minRun=1      maxRun=1 -> data line
+```
+
+**Three observations, no source archaeology:**
+
+1. ⛔ **`minRun=32_768  maxRun=0` is arithmetically impossible** — a minimum cannot exceed a
+   maximum. It appears on every "static" bit in **both** arms. §4.4's *"a count that cannot be
+   reconciled."*
+2. ⛔ **`trans=1` with `minRun=maxRun=1`** — one transition in 32_768 samples cannot yield a
+   longest run of 1. Also self-inconsistent, and reported identically on seven different pins.
+3. ✅ **The base IS taking effect.** base=56 and base=48 produce **different** static/data
+   patterns (56: bit 3 static; 48: bits 2,3,6,7 static). So the mode word and pin base are
+   doing something real — **the defect is downstream, in the run/transition statistics, not in
+   the capture setup.** That is a useful narrowing and it is free.
+
+**This is not the "channel map disagrees with prediction" outcome the brief called a success.**
+No channel was identified at all, and the analysis path reports impossible numbers.
+**PROOF-4 is therefore uninformative**: the wrong-base arm did fail, but so did the right-base
+arm, so nothing was shown to discriminate.
+
+**Nothing below is interpreted through the capture, per the brief.** Phases O/Q1/Q2 use the
+sweep instruments and do not depend on it, so they stayed runnable (§4 unit scoping).
+
+---
+
+## 2. ✅ PHASE O — `-8` IS A SWEEP-ORDER ARTIFACT. THE CONTAINER'S PREDICTION, EXACTLY.
+
+Three arms, same seated card, read-only. **Verdict identical in all three: `band [2..8]`.**
+
+Cell for cell:
+
+| offset | FORWARD | REVERSE | REINIT |
+|---|---|---|---|
+| **-8** | **stage4-verify** | **stage2-baseline** | stage4-verify |
+| -7 … -3 | stage2-baseline | stage2-baseline | stage4-verify |
+| -2 … 1 | stage4-verify | stage4-verify | stage4-verify |
+| **2 … 8** | **PASS** | **PASS** | **PASS** |
+| 9 … 11 | stage4-verify | stage4-verify | stage4-verify |
+| 12 … 15 | stage2-baseline | stage2-baseline | stage4-verify |
+| **16** | **stage2-baseline** | **stage4-verify** | stage4-verify |
+
+**§10.1's second reading fired precisely:** *"−8 fails when moved, and whatever is now first
+clears instead."* In REVERSE, `-8` is last and behaves like its neighbours; `16` is now first
+and clears the baseline instead. **The property tracks POSITION, not the offset value.**
+
+*** MY SESSION-39 ESCALATION IS REFUTED BY MY OWN MEASUREMENT. *** I wrote that "something in
+the offset path is not purely a function of the computed delay." It is not the offset path; it
+is the instrument's first cell running on a freshly-initialised card. **The driver is clean, as
+the container said from source.**
+
+**⭐ AND THE GATE ON `+3` IS CLEARED.** The container required forward/reverse agreement
+cell-for-cell before `+3` could be trusted. **The band `[2..8]` and both its stage-4 edges
+(`-2..1`, `9..11`) are identical in all three arms.** `+3` is **not** order-contaminated.
+
+**REINIT is the clean mode, and it shows the stage-2 fringe was ALSO an artifact.** With every
+cell re-initialised, **every** non-passing cell becomes stage4-verify and the hp=7 baseline
+never fails at all. So session 39's reported "hp=7 baseline band, offset [-1..11]" was
+inherited state, not phase. **The band survives; the fringe around it does not.**
+
+⚠ **Instrument gap:** `REVERSE` announces itself in the banner; **`REINIT` does not.** Its
+8 s runtime against 2 s, and the changed cell pattern, are what prove it took — inference, not
+declaration. The brief's own "self-declared arm" principle should extend to it.
+
+---
+
+## 3. ✅ PHASE Q1 — SAMPLE MODE MOVES THE BAND BY **ZERO**. HYPOTHESIS KILLED.
+
+Both limbs pinned and **both self-declared** (`SAMPLE MODE PINNED: on-edge (%1_00111)` /
+`pre-edge (%0_00111)`).
+
+| Arm | Band |
+|---|---|
+| `-D PIN_ONEDGE` | `[2..8]` |
+| `-D PIN_PREEDGE` | `[2..8]` |
+
+**Prediction was "exactly 4 sysclks at hp=4. Not 3, not 5." Observed: 0.**
+Pre-registered reading: *"Neither moves … Sampling edge is not the mechanism. Kills the
+hypothesis cleanly."*
+
+**And §4 below strengthens this from one cell to eight:** sample mode changed nothing at **all
+four sysclks**, both modes, bit-identical bands every time. The stage-4 limb is settled; the
+**negotiating limb is still owed** and needs the Lexar Red.
+
+---
+
+## 4. ⭐⭐ THE GRID IS NOT THE GRID THE BRIEF DESIGNED — AND WHAT IT IS, IS BETTER
+
+**§3 predicted F/D/E/C = hp 4/5/6/7 all at 25.000 MHz — a constant-RATE row.
+That is not what the arms produce.** `SD_hs_align_sweep` calls `attemptHighSpeed()`, and
+`applySPISpeed(50_000_000)` floors `hp` at 4, so **every cell ran at hp=4** and the rate moved
+instead. Banner-verified in all eight cells.
+
+**What actually got measured is the constant-`hp` row, at four rates instead of three:**
+
+| sysclk | hp | Rate | Band (on-edge) | Band (pre-edge) | Delay band | Delay centre |
+|---|---|---|---|---|---|---|
+| 200 | 4 | **25.000 MHz** | `[-1..6]` | `[-1..6]` | 3..10 | 6.5 |
+| 250 | 4 | **31.250 MHz** | `[0..7]` | `[0..7]` | 4..11 | 7.5 |
+| 300 | 4 | **37.500 MHz** | `[1..7]` | `[1..7]` | 5..11 | 8.0 |
+| 350 | 4 | **43.750 MHz** | `[2..8]` | `[2..8]` | 6..12 | 9.0 |
+
+*** CONSTANT hp, VARYING RATE, AND THE BAND MOVES MONOTONICALLY: +1 OFFSET PER +6.25 MHz. ***
+Four points, no exceptions, and **sample mode is inert in every one of the eight cells.**
+
+Pre-registered reading §9: *"A/B/F identical (constant hp) → phase is a function of hp."*
+**They are NOT identical.** By that table the surviving reading is that **phase depends on bit
+rate**, and this row is four points of it. `hp` was held at 4 throughout, so `hp`'s own
+contribution is **untested by this data** — the constant-rate row still needs an arm that does
+**not** enter high speed.
+
+**⛔ CONSEQUENCE FOR THE BRIEF: §3's constant-rate row cannot be obtained from this instrument
+as written.** It needs a standard-speed arm that skips `attemptHighSpeed()`, or `hp` is floored
+at 4 in every cell. That is a brief/instrument mismatch, not a bench result — flagged, not fixed.
+
+### 4.1 ⭐ §3.2 answered in one bit: STAGE-4 IS RATE-DEPENDENT
+
+**The stage-4 card NEGOTIATES high speed at sysclk 200, 250 and 300. It fails only at 350.**
+
+§3.2's pre-registered reading: *"If it now negotiates, stage-4 is **rate**-dependent. If it
+still fails at hp=4/25 MHz, stage-4 is **phase**-dependent and the rate is irrelevant."*
+**It negotiates. Rate-dependent.**
+
+**And production's floor rule (`delay = hp = 4`, i.e. offset 0) against each measured band:**
+
+| Rate | Band | Offset 0 inside? | Production outcome predicted |
+|---|---|---|---|
+| 25.000 MHz | `[-1..6]` | ✅ inside | negotiates |
+| 31.250 MHz | `[0..7]` | ✅ **on the lower edge, margin 0** | negotiates |
+| 37.500 MHz | `[1..7]` | ⛔ outside | **fails stage 4** |
+| 43.750 MHz | `[2..8]` | ⛔ outside | **fails stage 4** |
+
+So "stage-4" on this card is a **rate threshold between 31.25 and 37.5 MHz**, not a card
+property — and at 31.25 MHz production sits on the band edge with **zero** margin. Handing the
+reading over; the verdict is the container's.
+
+---
+
+## 5. State
+
+| | |
+|---|---|
+| Baton | **bench**, beating |
+| driver / roster / buildable | `b868f7b` / `b868f7b` / `63f568d` |
+| Source scope / whole tree | **clean** — no bench source change |
+| Runs this session | **15**, all exit 0, all PSN live-read, all read-only |
+| Card | Amazon Basics `$3584_1E2E` throughout (substituted for violet — declared §0) |
+| Writes | **NONE this session.** No write arm ran; specimen and Kingston 2GB never seated |
+| Bounce count | **1**, unchanged |
+
+**Sheet status — everything runnable on the seated card is done:**
+
+| Phase | Status |
+|---|---|
+| P | ⛔ **FAILED** — container owes an instrument fix; PROOF-4 uninformative |
+| O | ✅ **COMPLETE** (3 arms) — on substituted card |
+| Q1 | ✅ stage-4 limb complete; ⏳ **negotiating limb owed** (needs Lexar Red) |
+| Q2 read | ✅ 8 cells — but they are the constant-**hp** row, not the constant-rate row (§4) |
+| Q2 write | ⏳ **owed** — needs arm-0 tooth screen, and a tooth-expresser |
+| C | ✅ sweep arm done (§4.1); ⛔ capture arm blocked by Phase P |
