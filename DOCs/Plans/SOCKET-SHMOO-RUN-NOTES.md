@@ -13474,3 +13474,98 @@ verdict on it is yours, but it is the first hypothesis that survives all seven o
 8-pin under-scan in §3, which has never been reported; and whether the warm-up read should stay
 now that its rationale is refuted. Still outstanding: regression coverage for `61c4811` and a
 re-parade before certification.
+
+---
+
+# BENCH SESSION 58 — ✅ **THE FIX IS PROVEN THREE WAYS, THE 8-PIN UNDER-SCAN IS CONFIRMED AT EXACTLY 8×, AND THE COMMAND FRAME FINALLY CLOSES ARITHMETICALLY.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **SanDisk Extreme 64GB U3 A2**
+(`$7E65_0771`), read-only, healthy. Three runs, guard intact, self-test 3/3 in all three, clean
+`END_SESSION`, exit 0. `…-161209` · `…-161215` · `…-161223`.
+
+**Fix verified in source before running** (not relayed): assignment `:786`, guard `:791`, both
+uses at `:801` and `:808`. **The assignment now precedes both uses.**
+
+## 1. ✅ Proof 1 — identical candidates now agree
+
+| run 1, `DUP_CAND0` | mode | transitions | scanned | idx |
+|---|---|---|---|---|
+| slot 0 | `$C0FB_0000` | **29** | 4_096 | 239 |
+| slot 1 | `$C0FB_0000` | **30** | 4_096 | 240 |
+
+**29 versus 30, where session 57 gave 1 versus 30.** The remaining 1-unit gap tracks the 1-byte
+window jitter (239 vs 240). A candidate no longer differs from itself.
+
+## 2. ⭐ Proof 2 — the 8-pin under-scan, confirmed at exactly the factor predicted
+
+Session 57 §3 predicted slot 2 had been scanning 4_096 of its 32_768 bytes — one eighth — and
+that its counts were therefore 8× short.
+
+| | before | now |
+|---|---|---|
+| 8-pin `scanned=` | 4_096 (implied) | **32_768** |
+| 8-pin transitions | **4** | **32** |
+
+**4 × 8 = 32.** The predicted factor is exact. The new `scanned=` field is what makes this
+checkable at a glance rather than by inference — a stale length can no longer hide behind a
+correct `BYTES WRITTEN`.
+
+## 3. ✅ Proof 3 — the untouched-buffer case agrees too
+
+Run 3 (default skip 200) still reaches STAGE=6 with `non-sentinel=0`, buffer untouched. Both
+1-pin candidates now report **16_383** — the arithmetically correct count for an all-`$CC`
+buffer. **Session 54's 3-versus-16_383 asymmetry on identical buffers is gone.**
+
+## 4. ⭐ Two packings agree EXACTLY, and the command frame closes
+
+Run 2, trustworthy for the first time in this campaign:
+
+| candidate | transitions | scanned |
+|---|---|---|
+| cand 0 — 1-pin **SCK** | **31** | 4_096 |
+| cand 1 — 1-pin **MISO** | **32** | 4_096 |
+| cand 2 — 8-pin, busiest ch 2 (**MISO**) | **32** | 32_768 |
+
+**The 1-pin MISO count and the 8-pin MISO channel agree exactly at 32**, computed through
+completely different packings and code paths — the same kind of self-validation as the 808/809
+displacement agreement in session 54.
+
+**And the numbers now close on the command frame.** Offered as arithmetic, not a verdict:
+
+```
+skipped before the window opened :  32 rising edges  (SKIP_SMALL)
+captured inside the window       : ~31 transitions  ->  ~15-16 rising edges
+                                                        ------
+total rising edges after CS-fall :  ~47-48
+a 6-byte SPI command frame       :  6 x 8 = 48 clocks
+```
+
+That also sits inside session 54's independently-measured bracket (**≥32 and <200** edges after
+the first CS-fall), which came from the trigger's own edge counter and was never affected by this
+defect. **Three separately-derived numbers agree on a command frame** — and none of them is a
+data burst.
+
+**The corrected standing figures:** SCK **31**, MISO **32**, in the skip-32 window. Session 56
+retracted "SCK is silent"; this run supersedes even its figure of 30, and confirms SCK and MISO
+move together.
+
+## 5. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / **`4d007dd`** — driver and roster **unmoved** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **3**, read-only, all exit 0, self-test 3/3 in each |
+| Writes | **none** · Guard violations **0** · the `nWritten < 1` runtime guard never fired |
+| Hard stops raised | **0** |
+| Bounce count | **1**, unchanged |
+| Brief validation | **ACCEPTED** — SHAs verified, fix ordering checked in source rather than taken on trust, and `DUP_CAND0` as run 1 is what makes §1 a proof rather than an argument |
+
+**NEXT CARD: retain `$7E65_0771` (SanDisk Extreme A2), seated.**
+
+**Owed to the container:** nothing outstanding on this defect — it is closed and demonstrated.
+The open question is what it was blocking: with every count now trustworthy, the front returns to
+**where to anchor the window** so it reaches the 4_096-edge data burst, which §4 confirms is not
+what we are looking at. Still outstanding from earlier: regression coverage for `61c4811` and a
+re-parade before certification.
