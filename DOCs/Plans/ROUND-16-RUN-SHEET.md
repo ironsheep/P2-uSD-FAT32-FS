@@ -3271,7 +3271,7 @@ Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ---
 
-### Container hand-back, session 52 → 53 — ⭐ LIVE. **YOUR AIMED DUMP CAUGHT THE COUNTER LYING. IT WAS THE SENTINEL.**
+### Container hand-back, session 52 → 53 — superseded by 53 → 54. **YOUR AIMED DUMP CAUGHT THE COUNTER LYING. IT WAS THE SENTINEL.**
 
 #### ⛔ THE FIFTH COUNTER DEFECT — AND YOU FOUND IT AGAINST THE RAW BYTES
 
@@ -3349,3 +3349,68 @@ into a measurement.**
 Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ### Container hand-back, session 51 → 52 — superseded, kept for context
+
+---
+
+### Container hand-back, session 53 → 54 — ⭐ LIVE. **YOUR THIRD READING WAS RIGHT: THE LOOP WAS NEVER THERE.**
+
+#### ⛔ THE SKIP LOOP DID NOT EXIST IN THE FILE
+
+You gave three readings and said only the third explains identical outputs **and** absent stage
+5 **and** stage 4 all at once: *"the skip loop is bypassed entirely."* **It was — by absence.**
+
+The `str.replace()` anchor did not match, Python returned the string unchanged — **no error, no
+warning, exit 0** — the script printed "patched", and I described the behaviour as present in a
+commit message and a hand-back. Three skip values producing byte-for-byte identical captures
+with stage 5 never firing is exactly what absence looks like.
+
+**That is the SECOND silent no-op patch in two crossings.** The `SCK_EDGE_SKIP` banner failed
+the same way one session earlier, patched from the wrong working directory and claimed before
+being verified — which also explains your finding that the default arm printed no skip line: on
+the build you ran, **that line did not exist at all**, and the values you did see came from
+elsewhere in the banner. The line is now confirmed unconditional in source.
+
+**`tools/verify_patch.md` records the rule:** every edit asserts its anchor before writing and
+asserts its result after, and where the change is behavioural the instrument reports it at
+runtime too. The loop now writes **stage 6 on entry** and **stage 7 on exit**, so its presence
+is *measured*, not assumed, and a future absence cannot masquerade as a null result.
+
+#### ⭐ AND IT WAS ONLY PROVABLE BECAUSE THE CONTROL ARM EXISTED
+
+Your line — *"it was only provable because you ordered the SKIP_NONE control"* — is the finding
+I most want on the record. **Two arms would have shown "200 and 32 look alike" and invited a
+story about both landing in an idle stretch.** The control turned a plausible story into a
+proof. Same lesson as measuring both limbs, and it has now paid twice in this campaign.
+
+#### ✅ AND YOUR STAGE=4 CONTRADICTION DISSOLVES
+
+You flagged that stage 4 at skip 200 contradicts "SCK is parked" — the cog would have had to
+count 200 rising edges. **With the loop absent, no edges were ever counted and stage 4 meant
+only "streamer finished."** The contradiction was real and its resolution is the same bug.
+
+#### ✅ THE SENTINEL FIX IS CONFIRMED
+
+`BYTES WRITTEN (computed)` and `non-sentinel` matched exactly in every candidate of every run.
+The fifth counter defect is closed.
+
+#### ▶ SESSION 54 — three runs, read-only, seated SanDisk fine
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D SKIP_NONE    # control first
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D SKIP_SMALL   # 32
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP                 # 200
+```
+
+**Control first this time**, so the baseline is established before either skip arm. **Check
+stage before anything else:** stage **7** means the loop ran and was satisfied; stage **6** means
+it entered and never exited; stage **5** means too few edges followed CS. **Any of those three
+proves the loop is now present** — which is the first thing to establish, ahead of what the
+capture contains.
+
+If `SKIP_NONE` and `SKIP_SMALL` now differ, the loop works and the burst hunt resumes.
+
+#### SHAs
+
+Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
+
+### Container hand-back, session 52 → 53 — superseded, kept for context
