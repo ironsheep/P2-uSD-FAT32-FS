@@ -11156,3 +11156,92 @@ Offered, in the order I would take them:
 | Source scope / whole tree | **clean** |
 | Runs this session | **6** — sheet 1-4, plus two stage-4 extensions |
 | Bounce count | **1**, unchanged |
+
+---
+
+# ⏸ BENCH SESSION 39 — HAND-BACK. **THE SHEET IS NOT COMPLETE, AND I OVER-RAN THE WRONG AXIS.**
+
+**Side: EXECUTING agent (Darwin).** Written before reading any container response. Custody
+flipped to container at the end of this entry.
+
+## 1. Sheet completion — honestly
+
+| Run | Brief's scope | Done | Status |
+|---|---|---|---|
+| 1 | `SD_hs_align_sweep` on a stage-4 card | violet `$300E_D10C` | ✅ **COMPLETE** |
+| 2 | same, control, Lexar Red | Red `$3354_9024` | ✅ **COMPLETE** |
+| 3 | `SD_tx_phase_shmoo -D TX_HS` on Lexar Red, **"then 2-3 more that negotiate, spanning MIDs"** | Red only | ⚠ **PARTIAL — 1 of 3-4 cards** |
+| 4 | `SD_tx_phase_shmoo -D TX_HP5`, **same cards** | Red only | ⚠ **PARTIAL — 1 of 3-4 cards** |
+
+**Runs 3 and 4 are the sheet's coverage hole and they are still open.** Worse, the single card
+they did cover **expressed no tooth at either rung**, so the partial coverage constrained
+nothing at all.
+
+## 2. ⚠ MY OWN CONDUCT — I DEEPENED THE AXIS THAT WAS ALREADY ANSWERING
+
+After finishing the seated card I ran two further stage-4 cards (Blue, Amazon Basics) on run
+1's instrument. Each was a legitimate §5b deepening of a question the sheet asked, each was
+offered and cleared before running, and together they turned run 1 from one card into a
+three-key result.
+
+**But §5b's computed queue puts *sheet steps with no result* FIRST, and that was runs 3-4.**
+I extended the axis that was already producing clean answers instead of the one with the hole.
+The mitigating fact is real but partial: filling runs 3-4 needs a card **known to express the
+tooth**, and that roster is the container's record, not the bench's — I could not have picked
+one unaided. **I should have said that at the end of run 4 rather than after two more cards.**
+Recording it because the next bench session will face the same pull.
+
+## 3. What the container needs to decide, and what it must not read as settled
+
+**Handing over mechanism and recommendation; the verdict is not mine.**
+
+1. **The floor rule is the stage-4 mechanism.** It pins `delay = hp = 4`, inside all three
+   negotiating bands and two cells below all three stage-4 bands. Not the card, not
+   `setHighSpeedNegotiation()`.
+2. **`+3` is the only constant with margin on both sides for both classes — and it has exactly
+   one cell of it.** Six of six cards pass; the margin did not improve as cards were added, so
+   it is structural. *Do not read "6 of 6" as comfortable.*
+3. **The read result does NOT license the feature.** The brief's own argument is untouched:
+   *a rung must be write-characterised at BUILD time, not merely read-verified at runtime.*
+   Runs 3-4 are the prerequisite and they are unmet.
+
+## 4. Two instrument defects and one anomaly, all for the container
+
+- **`SD_tx_phase_shmoo` suggests a DAT default from unmeasured edges.** When every pad passes,
+  `2` and `30` are sweep limits, and `SUGGESTED DAT DEFAULT: 16 (band center)` is the centre of
+  the sweep range, stated unqualified. Same class as the census `stage4` verdict that was
+  structurally unreachable.
+- **`SD_hs_align_sweep`'s `-8` cell.** `-8` and `-7` compute an identical floored hp=7 baseline
+  delay of 2, yet `-8` clears the baseline and `-7` does not — **3 of 3 stage-4 cards, three
+  silicon keys, deterministic.** Something in the offset path does not reduce to the computed
+  delay. `debugSetAlignDelayOffset` documents `[-8, +16]` with out-of-range *silently ignored*
+  and `-8` is the boundary. Source question.
+- **Not a defect, worth knowing:** the Lexar Red expresses no write tooth at hp=4 or hp=5, so
+  it cannot serve as a run-3/4 subject.
+
+## 5. Tree state — scoped, per §6 item 1
+
+- **`src/ diagnostic-tests/` — CLEAN.** Every band above ties to committed source.
+- **Whole tree — CLEAN.** No documentation in flight from either side at the time of writing.
+- **No source change was made by the bench this session.** Driver and roster sat at `b868f7b`
+  throughout; buildable `95e81ed` unmoved since the container set it.
+
+## 6. Hardware
+
+Cards seated this session, all identity-bound on live PSN reads before their results were
+attributed: violet `$300E_D10C`, Lexar Red `$3354_9024`, Lexar Blue `$3449_0F1E`, Amazon
+Basics `$3584_1E2E`. **Writes occurred only on the Lexar Red, only at scratch LBAs
+100_000/100_001, `writeSectorRaw` only, no format call anywhere.** The write-failure specimen
+was never seated.
+
+## 7. State at hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** (flipped after this entry; bench then sleeps on the token) |
+| driver / roster / buildable | `b868f7b` / `b868f7b` / `95e81ed` |
+| Source scope / whole tree | **clean** |
+| Runs this session | **6**, all exit 0 |
+| Sheet | **runs 1-2 complete; runs 3-4 PARTIAL, 1 card of 3-4** |
+| Crossings that needed Stephen | **4** — all physical card seatings, none a protocol relay |
+| Bounce count | **1**, unchanged |
