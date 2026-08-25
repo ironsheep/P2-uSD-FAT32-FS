@@ -10969,3 +10969,104 @@ Needs a **tooth-expressing** card to be worth anything; this one was blind.
 | Runs complete | **4 of 4 on the seated card**; sheet coverage incomplete by 2-3 cards |
 | Card writes | scratch LBAs 100_000/100_001 only, on a formattable card; specimen untouched |
 | Bounce count | **1**, unchanged |
+
+---
+
+# BENCH SESSION 39 — OFFER A RUN — ⭐ **SECOND STAGE-4 CARD, DIFFERENT SILICON, IDENTICAL BAND.**
+# **THE BAND TRACKS STAGE-4-NESS, NOT THE CARD. A SINGLE CONSTANT COVERS ALL FIVE MEASURED CARDS.**
+
+**Side: EXECUTING agent (Darwin).** `SD_hs_align_sweep -D SD_DBG_HSPEED`, read-only, exit 0, 3 s.
+Transcript `tools/logs/SD_hs_align_sweep_260825-113311.log`.
+Identity live-read: `>>> SERIAL PSN=$3449_0F1E <<<` — Lexar Blue 128GB, silicon key
+`$C9_MSSD0_6.1`.
+
+## 1. ⭐ THE RESULT — `[2..8]`, BIT-IDENTICAL TO THE VIOLET
+
+**`PASSED at 7 offset(s), band [2..8]`**, every pass `43_750 kHz hp=4`. Delay band **6..12**.
+
+The near-matched pair test the card was chosen for **returns a clean answer**:
+
+| Card | Silicon key | Product | PRV | MID | Outcome | **Delay band** |
+|---|---|---|---|---|---|---|
+| Lexar **Red** `$3354_9024` | `$AD_MSSD0_6.1` | MSSD0 | 6.1 | `$AD` | negotiates | **2..8** |
+| Lexar **Blue** `$3449_0F1E` | `$C9_MSSD0_6.1` | MSSD0 | 6.1 | `$C9` | **stage 4** | **6..12** |
+
+**Same product name, same PRV, different MID, opposite outcome — and the bands differ by
+exactly the +4 shift measured on the violet.**
+
+And across the two stage-4 cards, the silicon is *not* shared:
+
+| Stage-4 card | Silicon key | Band | Delay |
+|---|---|---|---|
+| Silver Plus violet `$300E_D10C` | `$AD_LX128_2.2` | `[2..8]` | 6..12 |
+| Lexar Blue `$3449_0F1E` | `$C9_MSSD0_6.1` | `[2..8]` | 6..12 |
+
+**Different MID, different product, different PRV — and the band does not differ by a single
+tick.** This is the same shape as session 37's screen, now extended into the hp=4 in-HS cell
+that session explicitly could not reach: *a band that were a property of the cards would vary
+across silicon keys; one that is bit-identical across them is a property of our bus.*
+
+*** THE BAND TRACKS STAGE-4-NESS, NOT THE INDIVIDUAL CARD. ***
+
+## 2. Every card measured, in delay terms — the intersection holds
+
+| Card | Class | Delay band | Passes offset +2/+3/+4? | Source |
+|---|---|---|---|---|
+| Samsung `$4AC8_5F42` | negotiates | 2..8 | ✅ | table, 2026-08-19 |
+| Lexar Red `$3354_9024` | negotiates | 2..8 | ✅ **measured today** | run 2 |
+| PNY `$01CD_5CF5` | negotiates | 3..9 | ✅ | table, 2026-08-19 |
+| Lexar SP violet `$300E_D10C` | **stage 4** | 6..12 | ✅ **measured today** | run 1 |
+| Lexar Blue `$3449_0F1E` | **stage 4** | 6..12 | ✅ **measured today** | this run |
+
+**Intersection: delay 6..8 = offset `+2..+4`. Centre: `+3`.**
+**Five cards, both classes, three measured directly by this instrument today — all five pass
+at `+3`.**
+
+Production today pins `delay = hp = 4` via the floor rule: inside all three negotiating bands,
+**two cells below both stage-4 bands.** That is the whole of the stage-4 failure.
+
+**Still not mine to call, and two things still bound it:**
+
+1. **Two stage-4 cards remain unmeasured** — Amazon Basics 64GB `$3584_1E2E` (`$AD_USD00_2.0`,
+   a **third distinct key**, worth measuring) and Silver Plus unmarked `$300E_D3B0` (shares the
+   violet's exact key, so low information).
+2. **Margins are one cell.** At `+3` the stage-4 cards sit 1 above their lower edge and
+   Samsung/Red sit 1 below their upper edge. A constant with 1 cell of margin on both sides
+   across two card classes is a real finding and a thin one; it argues for measuring the third
+   key before adopting it.
+3. **This remains a READ band.** Runs 3-4 showed the one card measured expresses no write tooth
+   at all, so the write side is still uncharacterised on a discriminating card.
+
+## 3. ⚠ THE `offset=-8` ANOMALY REPRODUCES — UPGRADE IT FROM ODDITY TO FINDING
+
+Run 1 flagged one cell out of line on the violet. **The Blue does exactly the same thing.**
+
+| offset | -8 | -7 | -6 | -5 | -4 | -3 | -2 |
+|---|---|---|---|---|---|---|---|
+| hp=7 baseline delay (`7+off`, floored 2) | **2** | **2** | **2** | **2** | 3 | 4 | 5 |
+| violet | **stage 4** | base fail | base fail | base fail | base fail | base fail | base fail |
+| Blue | **stage 4** | base fail | base fail | base fail | base fail | base fail | **stage 4** |
+
+**`-8` and `-7` compute an identical baseline delay of 2, and on BOTH cards `-8` clears the
+baseline while `-7` does not.** Two cards, two different silicon keys, same deterministic
+split. That is no longer a marginal read.
+
+**It means something in the offset path is not purely a function of the computed delay** — and
+I cannot say what. `debugSetAlignDelayOffset`'s documented range is `[-8, +16]` with
+out-of-range *silently ignored*, so `-8` sits exactly on the boundary; whether it is accepted,
+clamped, or ignored is a source question, not a bench one. Handing it over rather than
+guessing.
+
+*(The `-2` cell differs between the two cards — violet baseline-failed, Blue reached stage 4.
+One cell at the marginal boundary; unlike `-8`, that one does look like variance.)*
+
+## 4. State
+
+| | |
+|---|---|
+| Baton | **bench**, beating |
+| driver / roster | `b868f7b` / `b868f7b` — **unmoved. No source change made this session.** |
+| buildable | `95e81ed` |
+| Source scope / whole tree | **clean** |
+| Runs this session | **5** — sheet runs 1-4, plus offer A |
+| Bounce count | **1**, unchanged |
