@@ -11695,3 +11695,83 @@ sensitivity does not exist in standard mode and appears in high-speed mode.**
 **Sheet status:** item (1) Phase P re-prove — **done, still FAILS**, container owes another pass.
 Item (2) constant-rate row — **Lexar Red COMPLETE**; ⏳ **the stage-4 card half is owed and
 needs a card swap.**
+
+---
+
+# BENCH SESSION 41 — STAGE-4 HALF OF THE CONSTANT-RATE ROW
+# ⭐⭐⭐ **THE STAGE-4 / NEGOTIATING SPLIT DOES NOT EXIST IN STANDARD MODE.**
+
+**Side: EXECUTING agent (Darwin).** Amazon Basics `$3584_1E2E` (stage-4, `$AD_USD00_2.0`),
+PSN live-read in every arm. Read-only. Approved before running.
+
+| sysclk | `hp` | Rate | Band | Cells | CRC / mismatch |
+|---|---|---|---|---|---|
+| 200 | 4 | 25.000 MHz | `[-8..16]` | 25 of 25 | 0 / 0 |
+| 250 | 5 | 25.000 MHz | `[-8..16]` | 25 of 25 | 0 / 0 |
+| 300 | 6 | 25.000 MHz | `[-8..16]` | 25 of 25 | 0 / 0 |
+| 350 | 7 | 25.000 MHz | `[-8..16]` | 25 of 25 | 0 / 0 |
+
+**Bit-identical to the Lexar Red's row. Both classes, four `hp` values, all unbounded.**
+
+## 1. The two-by-two, all four cells measured on this bench today
+
+| | **Standard mode, 25.000 MHz** | **High-speed mode** |
+|---|---|---|
+| **Negotiating** (Red `$3354_9024`) | `[-8..16]` unbounded, hp 4-7 | `[-8..2]` … `[-8..4]` by rate |
+| **Stage-4** (Amazon `$3584_1E2E`) | `[-8..16]` unbounded, hp 4-7 | `[-1..6]` … `[2..8]` by rate |
+
+*** IN STANDARD MODE THE TWO CLASSES ARE INDISTINGUISHABLE. THE ENTIRE PHENOMENON — THE PHASE
+SENSITIVITY *AND* THE CLASS SPLIT — LIVES IN CMD6 HIGH-SPEED MODE. ***
+
+Two independent controls, both fired, both on single cards within one session:
+
+1. **§3.1 (Red, F-STD vs F-HS):** identical `hp`, identical 25.000 MHz, sensitivity appears
+   only after CMD6.
+2. **This row (stage-4 vs negotiating, standard mode):** the class difference **vanishes** when
+   CMD6 is not entered.
+
+## 2. What this settles, and what it does not
+
+**Settles — handing over, not deciding:**
+
+- **Q2 as posed is answered in the negative at 25 MHz.** `hp` 4→7 at constant 25.000 MHz
+  produces no band change **because there is no band to change**. `hp` is not the variable.
+- Session 40's four-point "rate dependence" was measured **entirely inside high-speed mode**, so
+  rate and high-speed-mode were confounded there. The surviving discriminator across every
+  measurement this bench has taken is **standard vs CMD6 high-speed output timing.**
+- **"Stage-4 card" is not a card class.** It is a card's behaviour *in high-speed mode only*.
+  The same silicon is indistinguishable from a negotiating card at 25 MHz standard.
+
+**Does NOT settle:**
+
+- **Why** two populations diverge once in high-speed mode. Both are in HS when they diverge, so
+  this row does not separate them there. The `SD_bus_capture` measurement — still unproven — is
+  the instrument aimed at that, and it remains the open route.
+- Anything about the **write** side. No write arm has run in this campaign; the tooth screen and
+  Q2's write half are untouched.
+
+**One scoping observation, from a source line already read this campaign:** `setOptimalSpeed()`
+caps SPI at 25 MHz for SPI mode, and high speed is opt-in. If that is the shipping default, then
+on the default path `align_delay_offset` has **no observable effect on either class at any `hp`
+from 4 to 7** — which would scope the entire pad question to the high-speed feature. **Stated as
+a question for the container, not a conclusion:** is the 25 MHz standard path the shipping
+default for users who never call `setHighSpeedNegotiation()`?
+
+## 3. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `b868f7b` / `b868f7b` / `26202c6` — **driver and roster frozen** |
+| Source scope / whole tree | **clean** — no bench source change this session |
+| Runs this session | **10**, all exit 0, read-only, PSN live-read |
+| Writes | **NONE.** Specimen and Kingston 2GB never seated |
+| Bounce count | **1**, unchanged |
+
+**Sheet: COMPLETE.** Item (1) Phase P re-prove — done, **still FAILS**, diagnosis narrowed to
+"capture window is not seeing the bus toggle" (`trans=1` where ~2_300 are expected). Item (2)
+constant-rate row — **done on both cards**, and flat on both.
+
+**Owed to the bench:** a third Phase P pass. **Owed to the container:** whether the campaign's
+question should now be re-cut around high-speed output timing rather than `hp`/rate, and the
+25 MHz-default scoping question in §2.
