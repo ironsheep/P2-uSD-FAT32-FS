@@ -943,6 +943,10 @@ DAT  ' ---- Singleton Control ----
         ' speed path clamps at the card ceiling (see clampUserSpeed) -- and any
         ' future change that raises SPI speed must re-derive this pad for its hp.
         tx_align_delay                          LONG    4                        ' Sysclks; sweep range [2, 2+2*hp]
+        ' DIAGNOSTIC ONLY (2026-08-25). Selects the WRITE path's SCK-start instruction
+        ' order. 0 = shipped order, unchanged. 1 = the READ path's order, where WYPIN
+        ' lands within the first base period after DIR-rise. See debugSetTxWypinEarly().
+        tx_wypin_early                          LONG    0
 
         ' PRODUCTION SPEED BOUND (2026-08-18, Stephen: above-ceiling SPI is
         ' "diagnostic / developer only"). Consumed by clampUserSpeed at the
@@ -3208,6 +3212,39 @@ PUB debugGetTxAlignDelay() : pad
 '' @returns pad - configured tx_align_delay in sysclks
 
   pad := tx_align_delay
+
+PUB debugSetTxWypinEarly(enabled)
+'' DIAGNOSTIC ONLY: select the WRITE path's SCK-start instruction order.
+''
+''   FALSE (default) -- shipped order: DIRL/DRVL, WAITX tx_pad, XINIT, WYPIN.
+''   TRUE            -- read-path order: FLTL, DIRH, WYPIN, WAITX tx_pad, XINIT.
+''
+'' The read path was fixed in Phase 1.5 to guarantee WYPIN lands within the first
+'' base period after DIR-rise, because otherwise "the first SCK transition slips by
+'' a full half-period when hp <= 6". The write path never received that fix, and its
+'' pad sits BETWEEN DIR-rise and WYPIN -- so the pad both sets streamer phase and
+'' slips the clock start, by an amount that varies with the pad itself.
+''
+'' That predicts bench session 43 exactly: pad 4 is safe at hp=7 (WYPIN at ~6 < 7),
+'' loses at hp=5 (~6 > 5) and sits far outside the band at hp=4 (~6 > 4). It also
+'' explains why the sawtooth does not recur with period hp -- two mechanisms are
+'' moving at once.
+''
+'' Production applications must NOT call this. Default FALSE preserves shipped
+'' behaviour byte for byte.
+''
+'' @param enabled - TRUE selects the read-path order for diagnostic A/B
+
+  tx_wypin_early := (enabled <> 0)
+
+
+PUB debugGetTxWypinEarly() : enabled
+'' DIAGNOSTIC ONLY: report which write-path SCK-start order is selected.
+''
+'' @returns enabled - TRUE if the read-path (WYPIN-early) order is active
+
+  enabled := tx_wypin_early
+
 
 PUB debugSetOverspeedAllowed(enabled)
 '' DIAGNOSTIC ONLY: allow setSPISpeed() targets above the production ceiling
@@ -8931,7 +8968,40 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
     ' WHAT SELECTS THE FAILING PHASE IS NOT IDENTIFIED. Do not write "layout" here
     ' as though it were the cause -- that attribution was withdrawn 2026-08-13, and
     ' no released build has ever been shown to produce the fault.
-    ORG
+    ' DIAGNOSTIC ORDER B (2026-08-25) -- WYPIN EARLY, mirroring the READ path.
+    '
+    ' *** WHY THIS EXISTS. *** The read path's own comment states the rule it was fixed to
+    ' satisfy in Phase 1.5: "WYPIN must execute before the first base-period boundary after
+    ' DIR-rise on _sck, otherwise the first SCK transition slips by a full half-period when
+    ' hp <= 6." The WRITE path below does NOT satisfy that rule -- WAITX tx_pad sits between
+    ' DIR-rise and WYPIN, so WYPIN lands tx_pad+~4 sysclks late, and HOW late is a function
+    ' of the very knob we sweep. The pad therefore does two things at once: it sets streamer
+    ' phase AND it slips the clock start, and that interaction is not periodic in hp.
+    '
+    ' It predicts what bench session 43 measured, at every rung we have history for:
+    '   hp=7  pad 4 -> WYPIN at ~6 < 7  no slip  -> pad 4 has always been safe
+    '   hp=5  pad 4 -> WYPIN at ~6 > 5  SLIP     -> pad 4 "measured losing"
+    '   hp=4  pad 4 -> WYPIN at ~6 > 4  SLIP     -> pad 4 outside the measured band [27..29]
+    '
+    ' Satisfying the rule needs tx_pad + 2 < hp. At hp=4 that demands tx_pad < 2, which is
+    ' BELOW the WAITX floor of 2 -- so in the shipped order the write path cannot satisfy it
+    ' at hp=4 at all. That is a structural property, not a pad value, and it is why moving
+    ' production to pad 28 could be exactly the wrong fix.
+    '
+    ' Order B is the A/B test. Default is 0 -- SHIPPED BEHAVIOUR IS UNCHANGED.
+    if tx_wypin_early
+      ORG
+              SETXFRQ   xfrq                            ' Before DIR-rise
+              RDFAST    #0, p_buf                       ' Variable-latency op, outside the window
+              FLTL      _sck                            ' Reset SCK smart pin (as the read path does)
+              DIRH      _sck                            ' DIR=1 -- base period counter starts
+              WYPIN     clk_count, _sck                 ' Y written 2 sysclks after DIR-rise -- WITHIN first hp
+              WAITX     tx_pad                          ' Phase pad now AFTER the clock is armed
+              XINIT     stream_mode, #0                 ' Start streamer
+              WAITXFI                                   ' Wait for streamer to complete
+      END
+    else
+      ORG
               SETXFRQ   xfrq                            ' Set streamer bit rate (before SCK reset)
               RDFAST    #0, p_buf                       ' Prime FIFO -- variable-latency op lands HERE, outside the phase window
               DIRL      _sck                            ' Reset SCK: counter stops, output LOW, Y=0
@@ -8940,7 +9010,7 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
               XINIT     stream_mode, #0                 ' Start streamer; NCO ramps from zero -- fixed offset from DRVL
               WYPIN     clk_count, _sck                 ' Start clock -- fixed offset from DRVL
               WAITXFI                                   ' Wait for streamer to complete
-    END
+      END
 
     ' Rebuild MOSI smart pin for CRC and response byte transfers
     WRPIN(_mosi, spi_tx_mode)                                                   ' P_SYNC_TX | P_OE | B-input->SCK
