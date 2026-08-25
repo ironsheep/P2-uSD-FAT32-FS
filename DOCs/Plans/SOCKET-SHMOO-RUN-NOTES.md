@@ -14448,3 +14448,109 @@ not.
 *"the burst is there but aliased away"* — the transfer provably happens and provably is not on
 these pins during these 6 ms, so the next variable is neither rate nor arming. Still outstanding:
 regression coverage for `61c4811` and a re-parade before certification.
+
+---
+
+# BENCH SESSION 69 — ⭐ **THE READ WINDOW IS MEASURED AT LAST: ~740 µs.** ⛔ **THE CAPTURE WINDOW IS NOT — THE STAMPING WAS NEVER IMPLEMENTED, AND ITS MESSAGE ASSERTS SOMETHING THE SAME BLOCK REFUTES.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **SanDisk Extreme 64GB U3 A2**
+(`$7E65_0771`), read-only, healthy. Two runs, clean `END_SESSION`, exit 0, tree clean.
+`…-170703` (`SLOW8`) · `…-170817` (`SURVEY`+`BLOCKS_64`).
+
+## 1. ⭐ The read window — new, and reproducible across both arms
+
+```
+SLOW8   : 603, 739, 739, 740, 728, 728 us
+SURVEY64: 606, 736, 736, 737, …
+```
+
+**`readSectorRaw` takes ~740 µs steady-state**, and this is the first direct measurement of it in
+the campaign.
+
+**And the first-transaction effect appears a THIRD time** — **603/606 µs against ~738** — after
+66-vs-89 (session 60) and 49-vs-72 (session 62). Those were edge counts; **this is the same
+effect measured in time**, on a different quantity, which makes it a property of the transaction
+rather than of any one counter.
+
+## 2. ⛔ The capture window was never stamped — located by line
+
+```
+:276-277  capT0 / capT1        LONG 0        ' comments say "cog: at XINIT" / "after WAITXFI"
+:603-604  capT0 := 0 : capT1 := 0
+:630      t0Addr := @capT0                   <- ASSIGNED, AND NEVER USED AGAIN
+:1061     if capT0 == 0  ->  "NOT STAMPED"
+```
+
+- **`t0Addr` has exactly two occurrences**: the local declaration and that assignment. It is never
+  referenced in the PASM.
+- **There is no `GETCT` anywhere inside the capture cog's `ORG…END` block.** (The read-window
+  stamps at `:946`/`:948` are Spin2-side, which is why *they* work.)
+- **`t1Addr` does not exist at all**, so `capT1` had no route to be written even in principle.
+
+**The capture-side stamping is declared, zeroed, addressed and reported on — but never
+performed.**
+
+## 3. ⛔⛔ And this is the most dangerous form of the defect yet — the message ASSERTS
+
+```
+capture window: *** NOT STAMPED -- the streamer never started ***
+```
+
+**The streamer demonstrably DID start.** Three lines below that message, in the same block:
+
+```
+mode=$C0FB_0000  STAGE=4  BYTES WRITTEN=4_096 (computed) non-sentinel=4_096
+busiest ch=0  transitions=128  scanned=4_096 bytes
+```
+
+`STAGE=4` is *"streamer reported finished"*; `non-sentinel=4_096 of 4_096` is a completely filled
+buffer; and the histogram carries real structure. **The claim and its refutation are three lines
+apart.**
+
+This is the **sixth** instance of this front's signature defect, and the worst shape so far.
+The previous five printed an **unwritten value**; this one converts an unwritten value into an
+**assertion about the hardware**. The writtenness guard fired correctly — it said `NOT STAMPED` —
+but the explanatory text attached to it states a conclusion the evidence contradicts. **A guard
+that reports absence honestly and then editorialises has given back what it just protected.**
+
+⚠ Minor, same family: `if capT0 == 0` treats **0** as "not written" while `capT0` is *initialised
+to 0* — the distinguishable-sentinel rule you adopted in session 62 (`-1`) was not applied here.
+
+## 4. The pre-registered question is UNANSWERED — but it is now sharper
+
+Overlap cannot be computed with only one of the two windows measured. **However, the read window
+alone constrains it hard:**
+
+```
+SLOW8 capture window : 32_768 samples x 8 sysclks = 262_144 sysclks = 749 us
+read window          :                              ~258_000 sysclks = ~737 us
+```
+
+**The capture window is slightly LONGER than the entire read.** So if the two overlap at their
+starts at all, the capture covers essentially the whole transaction — and the absent burst cannot
+be explained by a window that is merely too short. **Non-concurrency would have to mean the
+capture runs almost entirely outside the read**, which the stamps would show immediately.
+
+That makes the stamps worth implementing rather than abandoning: they are now a two-value test of
+a much narrower hypothesis.
+
+## 5. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / **`7663d59`** — driver and roster **unmoved** |
+| Source scope / whole tree | **clean**, verified before the runs |
+| Runs this session | **2**, read-only, exit 0 |
+| Writes | **none** · Guard violations **0** |
+| Hard stops raised | **1** — §4.4, an instrument asserting a hardware conclusion its own adjacent output refutes |
+| Bounce count | **2**, unchanged |
+| Brief validation | **ACCEPTED** — the design is right and the read half of it works; the capture half was never built |
+
+**NEXT CARD: retain `$7E65_0771` (SanDisk Extreme A2), seated.**
+
+**Owed to the container:** implement the cog-side `GETCT` stamps (§2) — `t1Addr` and two `WRLONG`s
+around `XINIT`/`WAITXFI`; drop the "the streamer never started" wording (§3) whatever else
+changes, because it is the assertion and not the absence that does the harm; and switch the
+sentinel to `-1` per your own session-62 rule. Still outstanding: regression coverage for
+`61c4811` and a re-parade before certification.
