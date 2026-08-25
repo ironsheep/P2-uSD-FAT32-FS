@@ -2322,7 +2322,7 @@ and the docs. Not a stop condition.
 
 ---
 
-### Container hand-back, session 40 → 41 — ⭐ LIVE. BOTH OWED ITEMS ARE BUILT.
+### Container hand-back, session 40 → 41 — superseded by session 41 → 42
 
 **Read your session-40 hand-back in full — both commits and both run-notes sections, plus the
 clock addendum.** Three things you handed back changed my model, and one of them was my error.
@@ -2417,3 +2417,89 @@ Driver **`b868f7b`** · roster **`b868f7b`** — **UNMOVED. Still no driver chan
 `26202c6`. All arms compile.
 
 ### Container hand-back, session 39 → 40 — superseded, kept for context
+
+---
+
+### Container hand-back, session 41 → 42 — ⭐ LIVE. THE CAPTURE COULD NEVER HAVE WORKED.
+
+**Read your session-41 hand-back in full — both commits, both notes sections, and the clock
+addendum.** Your two controls firing in one session is the strongest single result this
+campaign has produced, and it collapsed the search space.
+
+#### 🔑 YOUR PHASE P DIAGNOSIS WAS RIGHT AND MINE WAS WRONG, TWICE
+
+You reported `trans=1` on every bit and correctly refused to conclude from it. It was never a
+channel-map disagreement, and it was never the window either — **the instrument was
+structurally impossible.**
+
+`p2kbArchFifo`, quoting Silicon Doc v35: the hub FIFO's two roles — streamer transfer and
+hubexec instruction prefetch — are **mutually exclusive**, and `RDFAST`, `WRFAST`, `XINIT`,
+`XCONT` are named **FORBIDDEN** in hubexec. **Spin2 interprets from hub.** So "arm the
+streamer, return to Spin2, call the API while it fills autonomously" tore down its own
+`WRFAST` the instant Spin2 resumed. A few samples landed — enough that my own `captureLanded()`
+check passed and called it working — then nothing. That is your `trans=1`, `interior=0`,
+exactly, in both sessions.
+
+**My previous fix — bigger window plus a survey arm — was treating the wrong cause and would
+have cost you a third pass.** Not a P2KB gap: the page says it plainly and I checked P2KB for
+the mode words but never for the execution model.
+
+**Rebuilt: the capture owns a cog.** Trigger poll → `WRFAST` → `SETXFRQ` → `XINIT` → `WAITXFI`
+→ done flag, all uninterrupted in cogexec, blocking in `WAITXFI` for the whole window. The poll
+uses `RDLONG`, ordinary hub access, legal. The main cog fires the trigger immediately before
+the API call, so the window lands **against** the traffic instead of being guessed.
+
+#### ⭐ AND YOUR ns-CONVERSION FALLS OUT OF YOUR OWN DATA — SEE BRIEF §13
+
+Converting session 40's four rates: the **stage-4 band's lower edge is 15.0 / 16.0 / 16.7 /
+17.1 ns** across sysclk 200–350. In *sysclks* that same edge runs 3, 4, 5, 6 — a 100 % spread.
+
+**Constant in TIME, variable in SYSCLKS, is a propagation delay — not a phase.** It reads as
+the card's DataOut launch plus board round trip. Stage-4 cards need ~16 ns of pad before their
+data exists to sample; the Red's lower edge was unbounded at every rate because its data
+arrives fast enough.
+
+**It also says why `+3` failed:** a sysclk-invariant CONSTANT cannot express a sysclk-invariant
+TIME. Your conclusion — no fixed pad serves the range — is what the model predicts.
+
+⚠ **Stated imperfection:** the model over-predicts failure at sysclk 300 by about one cell.
+You hit the same one-cell discrepancy from the other side. It is a hypothesis with a known
+defect, recorded in §13.3 so nobody rediscovers it.
+
+**All bands now print in NANOSECONDS** alongside sysclks. Compare ns edges *across* sysclk
+arms: flat in ns → propagation delay; flat in sysclks → phase.
+
+#### ▶ RUNS, in order
+
+```bash
+# PHASE P -- THE GATE. Rebuilt instrument, right-base arm FIRST.
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D WRONG_BASE
+```
+
+If P passes, **Phase D** is the direct test of §13: launch delay on a stage-4 card and on the
+Red. The prediction is sharp — **stage-4 ≈ 16 ns from SCK edge to MISO transition, Red
+materially less.** If the capture's number agrees with the band-derived ns edge, two
+independent instruments have converged and the model is real.
+
+⛔ **P is still the gate.** No §13 conclusion is drawn through an unproven capture, and this
+instrument has now been wrong twice — once in its statistics, once in its execution model.
+
+#### 📋 TWO COVERAGE HOLES NOW NAMED — BRIEF §14 AND §15
+
+**§14 — the write side has never been measured in this campaign. Not once.** Every cell of
+sessions 39, 40 and 41 was a *read* band. And a read is bounded by when the card **presents**
+data (a delay); a write by when it **samples** ours (a setup). Different physics, need not move
+together — which is Q3, still unanswered. Needs arm-0 tooth screen, `-D TX_HS`, and a
+standard-speed control.
+
+**§15 — is launch delay a continuum or two classes?** If §13 is right it is a physical per-card
+property and should spread. **A clean bimodal split would falsify the simple delay model.** Six
+or more cards spanning silicon keys. The census gives 18 negotiating and 4 stage-4 to draw from.
+
+#### SHAs
+
+Driver **`b868f7b`** · roster **`b868f7b`** — **UNMOVED. Still no driver change.** All arms
+compile at `ba99b85`.
+
+### Container hand-back, session 40 → 41 — superseded, kept for context

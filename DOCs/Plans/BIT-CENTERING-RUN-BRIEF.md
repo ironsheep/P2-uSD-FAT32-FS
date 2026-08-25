@@ -383,3 +383,124 @@ At sysclk 200, high speed and standard are the **same rung** (hp=4, 25 MHz), so 
 ### Reading every transcript
 
 Each instrument now prints `SYSCLK = nnn MHz` in its banner. **A `_CLKFREQ` change does not alter binary size**, so a `-D SYSCLK_*` that failed to take would otherwise be invisible. Check the banner against the arm you meant to run before trusting any cell.
+
+---
+
+## 13. ⭐ THE FIXED-DELAY MODEL — pre-registered before the next run
+
+Session 41 collapsed the search space: **the phase sensitivity and the class split both live
+inside CMD6 high-speed mode.** At 25 MHz standard, hp 4–7, both classes, all 25 offsets pass
+with zero CRC retries — there is no band at all. Two controls fired in one session: the Red's
+F-STD `[-8..16]` versus F-HS `[-8..2]` at *identical* hp, rate and card; and the stage-4 row
+going bit-identical to the negotiating row once CMD6 is not entered.
+
+So `"stage-4 card"` is not a card class. **It is a card's behaviour in high-speed mode only.**
+
+### 13.1 Converting the bands to nanoseconds
+
+Every session-40 cell ran `hp=4`, so the bit period was 8 sysclks throughout — but 8 sysclks
+is a different *time* at each sysclk.
+
+| sysclk | rate | ns/sysclk | stage-4 (sysclks) | **stage-4 ns** | Red (sysclks) | **Red ns** |
+|---|---|---|---|---|---|---|
+| 200 | 25.00 | 5.000 | 3–10 | **15.0** – 50.0 | 2–6 | 10.0 – **30.0** |
+| 250 | 31.25 | 4.000 | 4–11 | **16.0** – 44.0 | 2–6 | 8.0 – **24.0** |
+| 300 | 37.50 | 3.333 | 5–11 | **16.7** – 36.7 | 2–7 | 6.7 – **23.3** |
+| 350 | 43.75 | 2.857 | 6–12 | **17.1** – 34.3 | 2–8 | 5.7 – **22.9** |
+
+**The stage-4 lower edge is 15.0 / 16.0 / 16.7 / 17.1 ns.** In sysclks that same edge runs
+3, 4, 5, 6 — a 100 % spread. In nanoseconds it is essentially flat.
+
+**A quantity constant in TIME and variable in SYSCLKS is a propagation delay, not a phase.**
+It reads as the card's DataOut launch time plus the board round trip.
+
+### 13.2 What the model claims
+
+- **Stage-4 cards** present data ~16 ns after the SCK edge. They need at least that much pad
+  before the data exists to sample. Their band therefore *starts* at ~16 ns.
+- **The Lexar Red** presents data fast enough that even the minimum pad works — its lower edge
+  was unbounded at every rate.
+- Production pins `delay = hp = 4` sysclks via the floor rule, which is **20.0 / 16.0 / 13.3 /
+  11.4 ns** at sysclk 200/250/300/350. Against a ~16 ns requirement that is pass / marginal /
+  short / short — the right shape for *"negotiates at 200 and 250, fails at 350."*
+
+**And it explains why `+3` failed.** A sysclk-invariant CONSTANT cannot express a
+sysclk-invariant TIME. No fixed offset can serve the range; the bench reached that conclusion
+from the data and the model says why.
+
+### 13.3 ⚠ The known imperfection, stated up front
+
+The model **over-predicts failure at sysclk 300** by about one cell: production's 13.3 ns is
+below the measured 16.7 ns lower edge, so the card should fail there — and it negotiates. The
+bench independently hit the same one-cell discrepancy from the other direction. **This is a
+hypothesis with a known defect, not a conclusion.** It is recorded here so nobody has to
+rediscover it, and so a result that resolves it is recognised when it arrives.
+
+### 13.4 Pre-registered readings
+
+| Observation | Conclusion |
+|---|---|
+| Band edges **flat in ns**, varying in sysclks, across all arms | **Propagation delay.** Pad must be derived from time, at runtime |
+| Band edges **flat in sysclks**, varying in ns | Phase. A per-`hp` constant is the right shape after all |
+| Neither flat | Both contribute; a two-dimensional model is required |
+| Capture's SCK→MISO launch delay ≈ the band-derived ns edge | ⭐ **Two independent routes agree — the model is real** |
+| Capture disagrees with the band-derived edge | One of the two instruments is wrong. Do not proceed on either |
+
+---
+
+## 14. ⛔ THE WRITE SIDE HAS NEVER BEEN MEASURED IN THIS CAMPAIGN
+
+Not once. Every cell of sessions 39, 40 and 41 was a **read** band. The write pad is a separate
+knob (`tx_align_delay`) with its own separately-measured tooth, and everything above concerns
+`align_delay` only.
+
+**If the read side is a launch-delay story, the write side has an equivalent and it is not the
+same quantity.** A read is bounded by when the card *presents* data — a delay. A write is
+bounded by when the card *samples* ours — a setup requirement. Those are different physics and
+they need not move together, which is exactly what §1's Q3 asked and no run has yet answered.
+
+**Required coverage, and it is now the largest hole in the campaign:**
+
+1. **Arm 0 — the tooth screen.** One pad sweep over two periods per card. A card failing no
+   cell expresses no tooth and is excluded from write arms. The Lexar Red is a known negative,
+   so the screen has a control for its own null result.
+2. **Write pad in high-speed mode**, where the read sensitivity lives — `-D TX_HS`. Session 39
+   ran this on one card that expressed no tooth, so it constrained nothing.
+3. **Write pad at standard speed**, the control. If the read band is flat at 25 MHz standard,
+   is the write tooth flat there too? If the write tooth persists where the read band vanishes,
+   **the two knobs are independent and must always be measured separately** — and that alone
+   changes the driver's shape.
+4. **Write pad in nanoseconds**, same conversion as §13.1, across the sysclk arms.
+
+---
+
+## 15. IS LAUNCH DELAY A CONTINUUM OR TWO CLASSES?
+
+If §13 is right, launch delay is a **physical property of each card** and should spread
+continuously across the drawer. Two tight clusters would mean something else is going on —
+a controller-family behaviour, or a mode difference — and that is worth knowing either way.
+
+We currently have **two** cards characterised across rates. The census identified **18 that
+negotiate and 4 stage-4** out of 35, which is a ready-made sample.
+
+**Run the ns-band measurement across at least six cards spanning silicon keys**, and plot the
+lower edge in ns. The prediction is a spread, not a gap. **A clean bimodal split would falsify
+the simple delay model** and send us back to §13.4's third row.
+
+The Blue/Red pair remains the most informative object available — same product name, same PRV,
+different MID, opposite outcome. Any model must explain that pair.
+
+---
+
+## 16. REVISED RUN ORDER
+
+| Phase | What | Why now |
+|---|---|---|
+| **P** | Capture proving run, **rebuilt on a dedicated cog** | Everything in §13 hinges on it, and it has failed twice |
+| **N** | Re-read existing bands in ns (no new runs) | Free; already done in §13.1 |
+| **D** | Launch-delay measurement, capture, stage-4 + Red | The direct test of §13 |
+| **W** | Write side — arm 0 screen, then `-D TX_HS` and standard | §14, the largest hole |
+| **B** | ns-band across six+ cards | §15, continuum vs classes |
+
+**Phase P is still the gate.** No §13 conclusion is drawn through an unproven capture, and the
+instrument has now been wrong twice — once in its statistics, once in its execution model.
