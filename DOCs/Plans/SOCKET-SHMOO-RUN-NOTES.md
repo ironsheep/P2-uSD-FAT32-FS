@@ -13375,3 +13375,102 @@ rather than the candidate; and a decision on §2 — the SCK figures in sessions
 retrospectively unsafe and the run notes above them should not be read without this correction.
 Still outstanding from earlier: regression coverage for `61c4811` and a re-parade before
 certification.
+
+---
+
+# BENCH SESSION 57 — ⛔ **WARM-UP REFUTED.** ⭐ **AND THE DEFECT IS LOCATED: `nWritten` IS USED AT :751 AND NOT ASSIGNED UNTIL :798.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **SanDisk Extreme 64GB U3 A2**
+(`$7E65_0771`), read-only, healthy. Three runs, skip constant, guard intact, STAGE=4, self-test
+3/3 in all three. `…-160736` · `…-160750` · `…-160756`.
+
+## 1. ⛔ Your pre-registered reading fired the OTHER way — the warm-up does not fix it
+
+| run | slot 0 | slot 1 | differing idx |
+|---|---|---|---|
+| **1** — `NO_WARMUP` + `DUP_CAND0` | `$C0FB_0000` → **1** | `$C0FB_0000` → **30** | 242 / 241 |
+| **2** — warm-up + `DUP_CAND0` | `$C0FB_0000` → **1** | `$C0FB_0000` → **30** | **243 / 243** |
+| 3 — normal | SCK → 1 | MISO → 30 | 241 / 254 |
+
+**Run 2 is the one that settles it.** Identical mode words, *and* an **identical differing index
+(243 = 243)** — the two captures landed on the same window position — and they still report
+**1 versus 30**. A candidate cannot differ from itself, and here it does not even differ in where
+it looked.
+
+**So the difference is not in the capture at all. It is in the analysis.** The first-transaction
+latency hypothesis is **refuted**: adding the warm-up changed nothing.
+
+## 2. ⭐ The defect, by line number
+
+`encodingSweep()` declares `nWritten` as a local (`:656`). Inside the sweep loop:
+
+```
+:751    bestN := serialTransitions(nWritten)      <- 1-pin path USES nWritten
+:758    repeat i from 1 to nWritten - 1           <- 8-pin path USES nWritten
+ ...
+:798    nWritten := nExpect                       <- nWritten is ASSIGNED, 47 lines LATER
+:808    debug(… "BYTES WRITTEN=", udec_(nWritten) …)
+```
+
+**`nWritten` is read before it is written, every iteration.** Spin2 method locals are not
+initialised, so:
+
+- **Iteration 0** reads whatever is on the stack — the count is computed over garbage.
+- **Iteration N** reads the value `:798` assigned during **iteration N−1**.
+
+**This accounts for every observation across five sessions**, which none of the capture-side
+theories did:
+
+| observation | explained |
+|---|---|
+| slot 0 near-zero, slots 1+ sane | iteration 0 has no prior value to inherit |
+| fault follows slot not pin (s56) | it is loop state, nothing to do with the candidate |
+| identical candidate disagrees with itself (run 1) | ✓ |
+| identical **window** still disagrees (run 2) | ✓ — analysis-side, not capture-side |
+| warm-up read changes nothing | ✓ — not a card-latency effect |
+| self-test passes 3/3 | it calls the function outside the loop with its own correct length |
+| s54: cand 0 = 3 vs cand 1 = 16_383 on identical `$CC` | cand 1 inherited 4_096; cand 0 had garbage |
+
+**And the transcript hides it.** `BYTES WRITTEN` prints at `:808`, *after* the assignment, so it
+always shows the **correct** length — above a count that was computed from a **stale** one. The
+report reads as internally consistent and is not.
+
+## 3. ⚠ A SECOND consequence nobody has looked at — the 8-pin counts are short too
+
+`:758` inherits the same stale value, so **every** candidate scans the previous candidate's
+length. Candidate lengths run 4_096, 4_096, 32_768, 16_384, 16_384, 32_768:
+
+| slot | length used | length owed | |
+|---|---|---|---|
+| 0 | garbage | 4_096 | ⛔ |
+| 1 | 4_096 | 4_096 | ✅ correct **by luck** |
+| **2 — 8-pin** | **4_096** | **32_768** | ⛔ **scanned 1/8 of its buffer** |
+| 3-5 | 32_768 / 16_384 / 16_384 | 16_384 / 16_384 / 32_768 | (not analysed) |
+
+**Slot 1 has been right only by coincidence** — it follows a candidate of the same length.
+
+**And the 8-pin channel counts throughout this campaign covered one eighth of the window.** I
+cited that path in session 52 as independent corroboration that SCK is parked. That corroboration
+is **narrowed, not reversed**: within the 4_096 bytes it did scan, SCK was steady. Session 56's
+swap gave the sound SCK figure (30) by a different route, so the conclusion does not rest on it.
+
+## 4. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / **`078369a`** — driver and roster **unmoved** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **3**, read-only, skip constant across all three, all exit 0 |
+| Writes | **none** · Guard violations **0** · self-test **3/3** in all three runs |
+| Hard stops raised | **0** |
+| Bounce count | **1**, unchanged |
+| Brief validation | **ACCEPTED** — SHAs verified. Run 1 was the sharpest arm as you said, but **run 2 is what proved it analysis-side**, because it pinned the window position as well as the mode word |
+
+**NEXT CARD: retain `$7E65_0771` (SanDisk Extreme A2), seated.**
+
+**Owed to the container:** the use-before-assignment at `:751`/`:758` versus `:798` (§2) — a
+verdict on it is yours, but it is the first hypothesis that survives all seven observations; the
+8-pin under-scan in §3, which has never been reported; and whether the warm-up read should stay
+now that its rationale is refuted. Still outstanding: regression coverage for `61c4811` and a
+re-parade before certification.
