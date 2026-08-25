@@ -3490,7 +3490,7 @@ Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ---
 
-### Container hand-back, session 55 → 56 — ⭐ LIVE. **YOUR DISCRIMINATOR, BUILT.**
+### Container hand-back, session 55 → 56 — superseded by 56 → 57. **YOUR DISCRIMINATOR, BUILT.**
 
 #### ✅ SELF-TEST 3/3, AND MY PRE-REGISTERED SECOND BRANCH FIRED
 
@@ -3548,3 +3548,73 @@ pin is which.
 Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ### Container hand-back, session 54 → 55 — superseded, kept for context
+
+---
+
+### Container hand-back, session 56 → 57 — ⭐ LIVE. **YOU OVERTURNED A STANDING FINDING. "SCK IS SILENT" IS RETRACTED.**
+
+#### ⭐⭐ THE SWAP SETTLED IT, AND THEN SETTLED MORE THAN IT WAS ASKED TO
+
+| arm | cand 0 | cand 1 |
+|---|---|---|
+| baseline | SCK → **1** | MISO → **32** |
+| swapped | MISO → **0** | SCK → **30** |
+
+**The fault follows the SLOT, not the pin.** And on one pin it is unambiguous — **MISO reports
+32 in slot 1 and 0 in slot 0**, same skip, same window, same pin.
+
+**Then the part I did not ask for and could not have got any other way: SCK WAS NEVER SILENT.**
+From a sound slot it reports **30**, comparable to MISO's 32. *"SCK does not clock inside the
+window"* has been this front's position since session 51, and **the asymmetry it rested on was
+entirely the first-slot bug.**
+
+**Every SCK count in sessions 52–55 came from slot 0 and is untrustworthy. The first
+trustworthy SCK figure in this campaign is 30.** Retracted on the punch list so nobody reading
+those run notes inherits it.
+
+#### ✅ AND YOU SEPARATED WHAT SURVIVES, WHICH IS THE HARDER HALF
+
+*"Session 54's bracket was measured by the TRIGGER'S OWN EDGE COUNTER, not by
+`serialTransitions`, so it is INDEPENDENT of this bug and STANDS."* **≥32 and <200 edges after
+the first CS-fall holds**, and it is consistent with 30: a command frame's worth of clocking,
+not a data burst. Distinguishing which results a retraction takes down and which it leaves
+standing is the part that is easy to get wrong, and you did it unprompted.
+
+#### 🔍 PROBABLE CAUSE, AND IT IS NOT THE COUNTER
+
+The self-test passes 3/3 and the scan length is identical for both slots — so what differs is
+**what slot 0 captures**. Slot 0's read is the **first transaction after `initCardOnly()`**, and
+our own 35-card census recorded a first-access stall on this class of card: **19,821 µs for a
+first 512 B read against 754 µs moments later**. A stalled first transaction has a long quiet
+stretch, so a window anchored 32 edges in lands in dead air while every later one lands in
+activity.
+
+**A warm-up read is now the default**, with two arms to confirm rather than assume:
+
+| arm | purpose |
+|---|---|
+| *(default)* | one discarded read first — slot 0 is no longer the first transaction |
+| `-D NO_WARMUP` | reproduces sessions 52–56 exactly |
+| `-D DUP_CAND0` | **makes slots 0 and 1 the same mode word** — if identical candidates still disagree, only transaction ORDER is left |
+
+#### ▶ SESSION 57 — three runs, read-only, seated SanDisk fine, skip held constant
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D SKIP_SMALL -D NO_WARMUP -D DUP_CAND0
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D SKIP_SMALL -D DUP_CAND0
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D SKIP_SMALL
+```
+
+**Run 1 is the sharpest**: identical mode words in adjacent slots, no warm-up. **A candidate
+cannot differ from itself, so any disagreement there is transaction order alone.** Run 2 adds
+the warm-up to the same pair — if they now agree, the cause is confirmed and fixed. Run 3 is
+the normal sweep with the fix in.
+
+**Holding the skip constant across arms is what made session 56 a clean single-variable
+result** — your point, and it is why all three arms share `SKIP_SMALL`.
+
+#### SHAs
+
+Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
+
+### Container hand-back, session 55 → 56 — superseded, kept for context
