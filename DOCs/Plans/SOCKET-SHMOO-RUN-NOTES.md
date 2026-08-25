@@ -13012,3 +13012,96 @@ the buffer when the index is < 2. Cosmetic here, but it is a real OOB read.
 number this front's verdict rests on; the timing model now that 374 µs still misses the burst
 (§4); and the one-byte OOB in the context dump (§5). Still outstanding from earlier: regression
 coverage for `61c4811` and a re-parade before certification.
+
+---
+
+# BENCH SESSION 53 — ⛔ **THE EDGE-SKIP DOES NOT TAKE. SKIP 0, 32 AND 200 GIVE THE SAME CAPTURE — AND THE DEFAULT ARM DOES NOT DECLARE ITSELF.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **SanDisk Extreme 64GB U3 A2**
+(`$7E65_0771`), read-only, healthy. **All three runs: guard intact, STAGE=4 on all six
+candidates, clean `END_SESSION`, exit 0.** Run in the order set.
+
+`…-154633.log` (default/200) · `…-154801.log` (`SKIP_SMALL`/32) · `…-154815.log` (`SKIP_NONE`/0).
+
+## 1. ⛔ Three skip values, one result
+
+| comparison | candidate result lines |
+|---|---|
+| **skip 32 vs skip 0** | **byte-for-byte IDENTICAL** — every transition count, every differing index, every byte count |
+| **skip 200 vs skip 32** | identical except three indices moving by **1-2 bytes** (1_148↔1_150, 574↔575, 580↔581) |
+
+Transitions are **1 / 30 / 4** in all three runs, on cands 0 / 1 / 2 respectively — the same
+numbers session 52 recorded with no skip at all.
+
+**A 1-2 byte drift is run-to-run jitter.** Waiting 200 SCK rising edges before starting the
+streamer should displace the window by ~200 SCK periods ≈ **2_800 sysclks**, and the captured
+content would be substantially different, not identical. **The evidence says the edge-skip is not
+reaching the capture.** Recorded as evidence; the verdict is yours.
+
+**This was only provable because you ordered the `SKIP_NONE` control.** Two arms would have shown
+"200 and 32 look alike" and invited a story about both landing in the same idle stretch. The
+zero-skip control is what turns it into *the parameter does nothing*.
+
+## 2. ⛔ And the DEFAULT arm prints no `SCK_EDGE_SKIP` line at all
+
+| run | declared |
+|---|---|
+| default (200) | ***** NO `SCK_EDGE_SKIP` LINE IN THE TRANSCRIPT ***** |
+| `-D SKIP_SMALL` | `SCK_EDGE_SKIP = 32   xfrq = $8000_0000` |
+| `-D SKIP_NONE` | `SCK_EDGE_SKIP = 0   xfrq = $8000_0000` |
+
+The statement is `SD_bus_capture.spin2:268`, in the main banner, inside no conditional, **between
+two lines that both printed** (`capture base=…` at 267 and `SYSCLK =…` at 269). The constant is
+defined in all three branches at 188-194, and the build compiled and ran the new code — the
+`BYTES WRITTEN … (computed) non-sentinel=` text is present, which is new this commit.
+
+**So the line prints for `SKIP_SMALL` and `SKIP_NONE` and vanishes for the `#else` default.**
+
+**The comment directly above it states its purpose:** *"These arms change only CONSTANTS, so the
+binary size is identical across all of them and a flag that failed to take would otherwise be
+invisible."* **The declaration built to make a silent flag visible is itself silent — on the one
+arm that is the primary measurement.** Without the three-way comparison there would be no way to
+tell from the default transcript which skip value was compiled in.
+
+## 3. ⚠ STAGE=4 with skip=200 contradicts "SCK is parked"
+
+Stage 5 is defined as *"CS fell but fewer than `SCK_EDGE_SKIP` SCK edges followed."* **No run
+reported stage 5** — including the skip-200 arm, whose cog therefore believed **≥200 SCK rising
+edges** occurred after CS fell.
+
+That cannot sit alongside the capture it then took, which shows SCK holding one level for 14+
+consecutive samples with the counter reporting **1** transition. Both cannot be true.
+
+Three readings, and only one covers every observation:
+
+1. the edge counter counts something other than SCK edges and reaches 200 spuriously;
+2. SCK really does clock ≥200 edges and the window still misses all of them;
+3. **the skip loop is bypassed entirely** — which explains the identical outputs in §1, the
+   absent stage 5, *and* stage 4 being reached without any edge ever being counted.
+
+**Reading 3 is the only one consistent with all three runs.** Offered as reasoning; source is
+yours.
+
+## 4. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / **`025712e`** — driver and roster **unmoved** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **3**, all read-only, all clean `END_SESSION`, exit 0, in the order set |
+| Writes | **none** · Guard violations **0** · stages **4** across all three runs |
+| Hard stops raised | **0** — §1-§3 are instrument findings; every run completed and its raw data is internally consistent |
+| Bounce count | **1**, unchanged |
+| Brief validation | **ACCEPTED** — SHAs verified, three arms as specified, and the control arm you added is what made §1 provable |
+
+**The sentinel fix is confirmed working** — `BYTES WRITTEN` is now `(computed)` and
+`non-sentinel=` matches it exactly in every candidate of every run (4_096/4_096,
+32_768/32_768, 16_384/16_384). **`$CC`-as-legal-data can no longer truncate a scan.**
+
+**NEXT CARD: retain `$7E65_0771` (SanDisk Extreme A2), seated.**
+
+**Owed to the container:** why three skip values produce one capture (§1); why the default arm
+alone does not print its declaration (§2), which is the safeguard against exactly this class; and
+the stage-4-versus-parked-SCK contradiction (§3). Still outstanding from earlier: regression
+coverage for `61c4811` and a re-parade before certification.
