@@ -11446,3 +11446,105 @@ reading over; the verdict is the container's.
 | Q2 read | ✅ 8 cells — but they are the constant-**hp** row, not the constant-rate row (§4) |
 | Q2 write | ⏳ **owed** — needs arm-0 tooth screen, and a tooth-expresser |
 | C | ✅ sweep arm done (§4.1); ⛔ capture arm blocked by Phase P |
+
+---
+
+# BENCH SESSION 40 — Q1 NEGOTIATING LIMB + RATE ROW ON THE LEXAR RED
+# 🔴🔴 **`+3` DOES NOT SURVIVE THE SYSCLK RANGE. IT WAS DERIVED FROM 350 MHz ALONE.**
+
+**Side: EXECUTING agent (Darwin).** Lexar Red `$3354_9024`, PSN live-read in **all eight**
+cells. Read-only. Approved by Stephen before running.
+
+| sysclk | Rate | Band, on-edge | Band, pre-edge | Delay band |
+|---|---|---|---|---|
+| 200 | 25.000 MHz | `[-8..2]` | `[-8..2]` | 2..6 |
+| 250 | 31.250 MHz | `[-8..2]` | `[-8..2]` | 2..6 |
+| 300 | 37.500 MHz | `[-8..3]` | `[-8..3]` | 2..7 |
+| 350 | 43.750 MHz | `[-8..4]` | `[-8..4]` | 2..8 |
+
+Lower edges are all the sweep floor `-8`; at hp=4 every offset ≤ −2 collapses to delay 2, so
+the true lower edge is the WAITX floor in every cell, exactly as session 39 established. **The
+350 MHz row reproduces session 39's `[-8..+4]` on this card** — the instrument is repeating.
+
+## 1. ✅ Q1's negotiating limb agrees with the stage-4 limb: sample mode moves the band by ZERO
+
+Eight more cells, both modes, bit-identical at every rate. **Q1 is now settled on both limbs
+and at four rates: the sampling edge is not the mechanism.** Sixteen cells, zero movement.
+
+## 2. ✅ Rate-dependence is UNIVERSAL, not a stage-4 property
+
+Upper edge in delay, by rate:
+
+| Rate | Red (negotiating) | Amazon Basics (stage-4) |
+|---|---|---|
+| 25.000 | 6 | 10 |
+| 31.250 | 6 | 11 |
+| 37.500 | 7 | 11 |
+| 43.750 | 8 | 12 |
+
+**Both classes move ~+2 across the range.** The rate dependence found on the stage-4 card is
+not a stage-4 phenomenon — the control confirms it is a property of the bus, present in both
+populations. What differs between the classes is the band's **position and width**, not its
+rate sensitivity.
+
+## 3. 🔴 AND THIS IS THE ONE THAT MATTERS — `+3` FAILS THE NEGOTIATING CARD BELOW 300 MHz
+
+**Session 39 derived `+3` from six cards measured at sysclk 350 ONLY.** Across the range:
+
+| Rate | Red band | Is `+3` inside? | Amazon band | Is `+3` inside? |
+|---|---|---|---|---|
+| 25.000 | `[-8..2]` | ⛔ **NO — outside by 1** | `[-1..6]` | ✅ |
+| 31.250 | `[-8..2]` | ⛔ **NO — outside by 1** | `[0..7]` | ✅ |
+| 37.500 | `[-8..3]` | ✅ upper edge, margin 0 | `[1..7]` | ✅ |
+| 43.750 | `[-8..4]` | ✅ margin 1 | `[2..8]` | ✅ edge |
+
+*** AT SYSCLK 200 AND 250, `+3` PUTS THE NEGOTIATING CARD OUTSIDE ITS OWN READ BAND. ***
+Those are the standard, in-spec sysclks for this driver — not exotic corners.
+
+### 3.1 The intersection exists at every rate, but it MOVES
+
+| Rate | Red ∩ Amazon (offset) | (delay) |
+|---|---|---|
+| 25.000 | `[-1..2]` | 3..6 |
+| 31.250 | `[0..2]` | 4..6 |
+| 37.500 | `[1..3]` | 5..7 |
+| 43.750 | `[2..4]` | 6..8 |
+
+**Common to all four: delay 6 exactly — a single point, i.e. offset `+2`.** And it sits on an
+edge at 200, 250 **and** 350. *** ONE VALUE, ZERO MARGIN, AT THREE OF FOUR RATES. ***
+
+**The reading I am handing over, not deciding:** a single fixed pad cannot serve both card
+classes across 200-350 MHz with any margin at all. Session 39's *"one-cell margin"* was
+measured at one sysclk; measured across the range the margin goes to **zero**, and `+3`
+specifically is **wrong** at two of the four. If a constant is still wanted, `+2` is the only
+candidate — and it has no margin. The alternative shapes (rate-dependent pad, per-class pad)
+are the container's call, not the bench's.
+
+**⛔ This is why the driver change waited.** Shipping `+3` off the 350 MHz data would have
+broken high-speed negotiation on a *working* card at sysclk 200 and 250.
+
+## 4. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `b868f7b` / `b868f7b` / `63f568d` — **driver and roster frozen** |
+| Source scope / whole tree | **clean** — no bench source change this session |
+| Runs this session | **23**, all exit 0, all read-only, all PSN live-read |
+| Writes | **NONE.** Specimen and Kingston 2GB never seated |
+| Bounce count | **1**, unchanged |
+
+**Sheet status:**
+
+| Phase | Status |
+|---|---|
+| P | ⛔ **FAILED** — container owes the instrument fix (§1 of the previous entry) |
+| O | ✅ **COMPLETE** — `+3` gate cleared for order-contamination |
+| Q1 | ✅ **COMPLETE, both limbs, four rates** — hypothesis killed |
+| Q2 read | ✅ constant-**hp** row complete on both classes; ⏳ constant-**rate** row still needs a standard-speed arm |
+| Q2 write | ⏳ **owed** — needs arm-0 tooth screen and a tooth-expresser |
+| C | ✅ sweep arm; ⛔ capture arm blocked by P |
+
+**Owed to the bench:** the Phase P instrument fix, and a standard-speed arm if the constant-rate
+row is still wanted. **Owed to the container:** a decision on the pad shape now that `+3` is
+refuted across the range.
