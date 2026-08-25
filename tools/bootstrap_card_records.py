@@ -57,6 +57,11 @@ LABELS = {
     "00000000": dict(name="Samsung EVO 64GB (FAULTY)", key="samsung-evo-64gb",
                      printed="Samsung EVO 64GB", mark="—",
                      grade="reported", disposition="faulty"),
+    "00000E2F": dict(name="Gigastone Camera Plus 64GB (unmarked twin — WRITE-FAILURE SPECIMEN)",
+                     key="gigastone-camera-plus-64gb",
+                     printed='Gigastone "Camera Plus" microSD XC I, A1 V30 U3 64GB',
+                     mark="UNMARKED — kept in the special marked container",
+                     grade="live", disposition="retained"),
     "43694009": dict(name="SanDisk Ultra 32GB", key="sandisk-ultra-32gb",
                      printed="SanDisk Ultra 32GB microSD HC I C10", mark="—",
                      grade="live", disposition="retained"),
@@ -73,6 +78,7 @@ FILENAME = {
     "00019B39": "cloudisk-asdfg-2gb-9B39.md",
     "00000000": "samsung-evo-64gb-faulty.md",
     "43694009": "sandisk-sl32g-32gb.md",
+    "00000E2F": "gigastone-astc-64gb-0E2F.md",
 }
 
 
