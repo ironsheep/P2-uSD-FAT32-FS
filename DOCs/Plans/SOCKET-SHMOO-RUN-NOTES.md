@@ -12811,3 +12811,98 @@ so yours.
 it; and, if §3 holds, whether the capture window needs to be longer, retriggered on CS-low, or
 armed inside the driver rather than before the call. Still outstanding from earlier: regression
 coverage for `61c4811` and a re-parade before certification.
+
+---
+
+# BENCH SESSION 51 — ✅ **THE CS TRIGGER WORKED: THE CARD IS SELECTED IN THE WINDOW AT LAST.** ⚠ **SCK STILL DOES NOT CLOCK — AND THE BUFFER IS NOT CONSTANT.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **SanDisk Extreme 64GB U3 A2**
+(`$7E65_0771`), read-only, healthy. **Guard intact on all six. STAGE=4 on all six** — you
+predicted 3 or 4; every candidate completed. `SD_bus_capture_260825-153420.log`.
+
+## 1. ✅ The trigger fix landed, and one bit proves it
+
+**The 8-pin byte changed from `$3B` to `$2B`, and it is exactly the CS bit:**
+
+```
+session 50:  $3B = %0011_1011   MISO=0  MOSI=1  CS=1  SCK=1   card DESELECTED
+session 51:  $2B = %0010_1011   MISO=0  MOSI=1  CS=0  SCK=1   card SELECTED
+                        ^bit4
+```
+
+Corroborated by the 16-pin row moving `FF 3B` → `FF 2B` in step, and by cand 4 moving
+`$33` → `$22`. **Every candidate that can see CS now reports the card selected.** Triggering off
+CS-falling instead of a software trigger did what it was meant to do — this is the first time in
+six passes the capture window has been inside an active transaction.
+
+## 2. ⚠ But SCK still does not clock inside the window
+
+| cand | mode | GUARD | STAGE | BYTES WRITTEN | head / +1024 / TAIL | transitions |
+|---|---|---|---|---|---|---|
+| **0 — CONTROL** 1-pin SCK | `$C0FB_0000` | intact | 4 | 4_096 | `FF` / `FF` / `FF` | **1** |
+| **1 — CONTROL** 1-pin MISO | `$C0F5_0000` | intact | 4 | 4_096 | `00` / `00` / `00` | **30** |
+| 2 — 8-pin | `$E0F6_0000` | intact | 4 | 32_768 | `2B` / `2B` / `2B` | **4** (ch 2) |
+| 3 — 4-pin | `$E0F0_0000` | intact | 4 | 16_384 | `BB` / `BB` / `BB` | not analysed |
+| 4 — 4-pin | `$E0F8_0000` | intact | 4 | 16_384 | `22` / `22` / `22` | not analysed |
+| 5 — 16-pin | `$F0E0_0000` | intact | 4 | 32_768 | `FF 2B` ×3 | not analysed |
+
+**SCK reads constant high** — bit 5 = 1 in the 8-pin byte, and the dedicated 1-pin SCK control is
+`$FF` at head, `+1024` **and tail**, with **1** transition across 32_768 bit-samples. Your own
+figure is ~2_300 at hp=7. **So the card is selected but not being clocked for the duration of
+the window.**
+
+## 3. ⭐ Your differing-index settled my §4 question — and the answer is the OTHER branch
+
+Session 50 left two possibilities for the counter reporting non-zero on a dump that looked
+constant. **The first-differing-index field answers it outright:**
+
+| cand | first byte differing from byte 0 | written region |
+|---|---|---|
+| 0 | **146** | 4_096 |
+| 1 | **160** | 4_096 |
+| 2 | **1_163** | 32_768 |
+| 3 | **581** | 16_384 |
+| 4 | **587** | 16_384 |
+| 5 | 1 | 32_768 |
+
+**The buffers are NOT constant.** There is real variation in every candidate, and it begins at
+byte 146-1_163 — which is why three dump windows at `+0`, `+1024` and the tail all missed it.
+The transition counts are therefore **not** a counter over-running its bound; they are counting
+something real. **My session-50 reading that the capture contained nothing needs that
+correction — it contains a little, in a place none of the dumps look.**
+
+**One caveat on that field:** cand 5 reports **1**, which is degenerate — its packing alternates
+`FF 2B`, so byte 1 differs from byte 0 by construction. The metric is uninformative for
+alternating packings, and should not be read as "signal starts immediately" there.
+
+## 4. Recommendation — dump the window the instrument already knows about
+
+Six passes have dumped windows chosen *a priori* (`+0`, `+1024`, tail) and all six have landed in
+flat regions. **The instrument now computes the exact index where the data stops being flat, and
+then dumps somewhere else.** Dumping 16 bytes *at* that index — `+146` for cand 0, `+1_163` for
+cand 2 — puts the only interesting bytes in the capture directly in front of you, at no extra
+cost. Reasoning and recommendation only; source is yours.
+
+That would also settle the shape of §2 cheaply: whether SCK's single transition is one clean edge
+(CS asserted, one burst, then idle) or the tail of something clipped.
+
+## 5. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / **`214a5a7`** — driver and roster **unmoved** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **1**, read-only, clean `END_SESSION`, exit 0 |
+| Writes | **none** |
+| Guard violations | **0** · stages: **4, 4, 4, 4, 4, 4** — no candidate reported 1, 2 or 3 |
+| Hard stops raised | **0** |
+| Bounce count | **1**, unchanged |
+| Brief validation | **ACCEPTED** — SHAs verified, and both requested additions (tail dump, differing index) are exactly what resolved the open question |
+
+**NEXT CARD: retain `$7E65_0771` (SanDisk Extreme A2), seated.**
+
+**Owed to the container:** why the card is selected but unclocked for a 93.6 µs window (§2); the
+dump-at-differing-index (§4), which is one line and puts the real data in view; and the degenerate
+differing-index for alternating packings. Still outstanding from earlier: regression coverage for
+`61c4811` and a re-parade before certification.
