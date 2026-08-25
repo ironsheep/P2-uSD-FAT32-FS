@@ -11775,3 +11775,83 @@ constant-rate row — **done on both cards**, and flat on both.
 **Owed to the bench:** a third Phase P pass. **Owed to the container:** whether the campaign's
 question should now be re-cut around high-speed output timing rather than `hp`/rate, and the
 25 MHz-default scoping question in §2.
+
+---
+
+# BENCH SESSION 42 — PHASE P, THIRD PASS — ⛔ **STILL FAILS. THE STREAMER NEVER WROTE AT ALL.**
+
+**Side: EXECUTING agent (Darwin).** Rebuilt `SD_bus_capture` (dedicated cog, `ba99b85`),
+seated Amazon Basics `$3584_1E2E`, read-only. Driver/roster **frozen `b868f7b`**, buildable
+`ba99b85`, tree clean, no bench source change.
+
+**Both arms, identical outcome:**
+
+```
+capture base=56 (and 48)   samples=131_072
+Cog2  INIT $0000_0FA8 $0002_18E0 jump        <- the capture cog DOES launch
+*** capture cog did not report completion within 500 ms ***
+*** streamer may not have run -- check the mode word ***
+*** FAIL: buffer still all-sentinel. The streamer never wrote. ***
+```
+
+## 1. The failure MOVED, and the new diagnostic is better than the old data
+
+| Pass | Symptom | What it showed |
+|---|---|---|
+| Session 40 | impossible stats (`minRun` > `maxRun`) | analysis path broken |
+| Session 41 | `trans=1`, `interior=0`, honest `UNDEFINED` | buffer had *some* content; capture not seeing the bus |
+| **Session 42** | **buffer all-sentinel, cog never reports** | **the streamer never wrote a single byte** |
+
+**The hubexec/FIFO diagnosis was right about the old design being impossible** — but the
+dedicated-cog rebuild has not produced a running streamer. **Cog2 launches** (its `INIT` line is
+in the transcript), so the cog starts and then does not complete within 500 ms.
+
+Sample count also rose 32_768 → 131_072 between passes; noted in case it interacts.
+
+## 2. ⚠ THE INSTRUMENT NAMES THREE SUSPECTS AND PRINTS NONE OF THEM
+
+`*** Mode word, WRFAST setup, or NCO rate is wrong. ***` — but the transcript contains **no
+mode word, no NCO value, no buffer address.** The bench cannot supply what the tool does not
+emit, so the container is debugging from a symptom rather than from values.
+
+**Bench suggestion, and it is the cheapest thing that could shorten pass 4:** have the capture
+cog print the **actual** `mode`, `xfrq`, buffer address and sample count it is about to use,
+*before* `XINIT`, plus a one-line "cog reached XINIT / cog reached WAITXFI" progress marker.
+A cog that launches and never completes is currently indistinguishable from one that hung
+before `XINIT`, at `XINIT`, or in `WAITXFI` — and those are three different bugs.
+
+## 3. ⚠ THIRD CONSECUTIVE FAILURE OF THE SAME GATE — RAISING IT, NOT DECIDING IT
+
+Phase P has now failed on three separate sessions with three different mechanisms, and each
+pass has consumed a full crossing. The overlay's runaway guard is *"bounce-backs in a row: 2,
+then stop"* — these are not formal bounce-backs (the briefs were valid and I accepted and ran
+them), but the shape the guard exists to catch is **two sides handing a broken thing back and
+forth while making steady progress in the wrong direction**, and three passes on one instrument
+is that shape.
+
+**Not a judgement on the instrument's worth** — the capture is the only route to the launch-delay
+measurement, and §11 of the brief argues that case well. It is a flag that the *cost* is now
+three crossings and the gate has never opened, which is Stephen's call to weigh, not mine.
+
+**Everything else in the campaign is gated behind it:** Phase D cannot run, and the write side
+(brief §14, *"the largest hole"*) has still never been measured — no write arm has run in this
+campaign at all.
+
+## 4. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `b868f7b` / `b868f7b` / `ba99b85` — **driver and roster frozen** |
+| Source scope / whole tree | **clean** — no bench source change |
+| Runs this session | **2**, both exit 0, read-only |
+| Writes | **NONE this session, and none in the campaign to date** |
+| Bounce count | **1**, unchanged |
+
+**Sheet: COMPLETE as specified.** Phase P ran and **failed**; Phase D was gated behind it and
+correctly did **not** run.
+
+**Owed to the bench:** Phase P pass 4, ideally with the value-printing of §2 so a fourth failure
+is at least diagnostic. **Owed to the container/Stephen:** whether to keep spending crossings on
+the capture, or to run the write side (which needs no capture and is the campaign's largest
+untouched hole) while the capture is worked on in parallel.
