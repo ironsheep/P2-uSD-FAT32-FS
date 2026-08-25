@@ -244,6 +244,7 @@ PUB go() | result, pad, bandLo, bandHi, inBand, center, prodPad, nFail, period, 
     ' report whichever it actually sees rather than forcing one onto the other.
     ' ==================================================================================
     nFail := 0
+    isTooth := false
     repeat pad from PAD_MIN to PAD_MAX
         if verdictA[pad] <> V_CORRECT or verdictB[pad] <> V_CORRECT
             failPad[nFail] := pad
@@ -283,91 +284,109 @@ PUB go() | result, pad, bandLo, bandHi, inBand, center, prodPad, nFail, period, 
             debug("*    the contiguous-band report, which is the only shape left to try.")
     debug(" ")
 
-    ' Find the contiguous passing band (both patterns CORRECT)
-    bandLo := -1
-    bandHi := -1
-    inBand := false
-    repeat pad from PAD_MIN to PAD_MAX
-        if verdictA[pad] == V_CORRECT and verdictB[pad] == V_CORRECT
-            if not inBand
-                bandLo := pad
-                inBand := true
-            bandHi := pad
+    ' ==================================================================================
+    ' THE BAND REPORT IS NOW A FALL-THROUGH, AND IS GUARDED. Session 45 caught that it was
+    ' not: the NOT-PERIODIC branch described the band report as a fall-through while the
+    ' block ran unconditionally, so at hp=4 the two summaries disagreed by 24 SYSCLKS ON
+    ' IDENTICAL DATA -- the tooth report said safe centre 4, the band report said
+    ' "SUGGESTED DAT DEFAULT: 28". The bench called it "the session-44 defect class
+    ' surviving beneath its own fix," and that is exactly what it was.
+    '
+    ' Worse, the band finder had already MANUFACTURED a finding. Its fall-through keeps the
+    ' LAST passing run when none reaches the width-4 threshold; at hp=4 every gap between
+    ' teeth is exactly 3 wide, so it reported "single island [27..29], no recurrence" and
+    ' fired the "band narrower than 4 sysclks" hard stop on every hp=4 run. Both were the
+    ' THRESHOLD MEETING THE WAVEFORM, not the margin model failing -- and they cost the
+    ' campaign two sessions chasing a mechanism for an artifact.
+    '
+    ' A periodic result is fully described by period, residue and safe centre. The band
+    ' report has nothing to add to it and must not speak over it.
+    if not isTooth
+        ' Find the contiguous passing band (both patterns CORRECT)
+        bandLo := -1
+        bandHi := -1
+        inBand := false
+        repeat pad from PAD_MIN to PAD_MAX
+            if verdictA[pad] == V_CORRECT and verdictB[pad] == V_CORRECT
+                if not inBand
+                    bandLo := pad
+                    inBand := true
+                bandHi := pad
+            else
+                if inBand and bandHi - bandLo + 1 >= 4     ' keep first band >= 4 wide
+                    quit
+                inBand := false
+
+        debug(" ")
+        if bandLo >= 0
+            center := (bandLo + bandHi) / 2
+            debug("* PASSING BAND: pad ", udec_(bandLo), "..", udec_(bandHi), " (width ", udec_(bandHi - bandLo + 1), " sysclks)")
+
+            ' ------------------------------------------------------------------------------
+            ' NEVER EMIT A DERIVED VALUE WHOSE INPUTS TOUCHED A SWEEP LIMIT.
+            '
+            ' Session 39 ran this tool on the Lexar Red, every pad passed, and it printed
+            ' "SUGGESTED DAT DEFAULT: 16 (band center)" -- where PAD_MIN=2 and PAD_MAX=30 are
+            ' the SWEEP LIMITS, not measured edges. 16 was the centre of the sweep RANGE. The
+            ' band had no measured edge on either side, so its "centre" was an artifact of
+            ' where we chose to stop looking, stated unqualified as a recommendation.
+            '
+            ' Same defect class as the census stage4 verdict that was structurally
+            ' unreachable: a derived value whose inputs were clipped, reported as measured.
+            '
+            ' A card that fails no cell EXPRESSES NO TOOTH. That is a legitimate section 5
+            ' outcome (SPI-PHASE-MARGIN-API.md:262 records one), but it constrains nothing --
+            ' and the honest report is to say so and WITHHOLD the suggestion.
+            ' ------------------------------------------------------------------------------
+            if bandLo == PAD_MIN and bandHi == PAD_MAX
+                debug("* NO TOOTH EXPRESSED -- band spans the whole sweep, both edges UNMEASURED")
+                debug("* SUGGESTION WITHHELD: pad ", udec_(PAD_MIN), " and pad ", udec_(PAD_MAX), ...
+                      " are sweep LIMITS, not measured edges.")
+                debug("* This card constrains nothing at this hp. It is not a subject for pad work.")
+            elseif bandLo == PAD_MIN or bandHi == PAD_MAX
+                debug("* BAND UNBOUNDED ON ONE SIDE -- one edge is a sweep limit, not a measurement")
+                debug("* SUGGESTION WITHHELD. Widen the sweep until BOTH edges are measured.")
+            else
+                debug("* centre=", udec_(center), "  half-width=", udec_((bandHi - bandLo) / 2), ...
+                      "  BOTH EDGES MEASURED")
+                debug("* production pad is ", udec_(prodPad), " -- signed distance from centre = ", ...
+                      sdec_(prodPad - center))
+                debug("* SUGGESTED DAT DEFAULT: ", udec_(center), " (measured band centre)")
+
+            ' ------------------------------------------------------------------------------
+            ' THE WRITE BAND IN NANOSECONDS -- and this is the FIRST write-side test of the
+            ' fixed-delay model (brief section 13).
+            '
+            ' On the READ side, converting session 40's four rates put the stage-4 band's lower
+            ' edge at 15.0/16.0/16.7/17.1 ns across sysclk 200-350 -- flat in TIME while running
+            ' 3,4,5,6 in SYSCLKS. That is a propagation delay: the card's DataOut launch.
+            '
+            ' *** THE WRITE SIDE NEED NOT BEHAVE THE SAME WAY, AND THAT IS THE POINT. *** A read
+            ' is bounded by when the card PRESENTS data -- a delay. A write is bounded by when
+            ' the card SAMPLES ours -- a setup requirement. Different physics, and nothing so far
+            ' has measured whether they move together. Brief section 1 asked it as Q3 and no run
+            ' has answered it.
+            '
+            ' Read the ns figures ACROSS sysclk arms: flat in ns means the write constraint is
+            ' also a fixed time; flat in SYSCLKS means it is genuinely a phase and the two knobs
+            ' are governed by different physics -- which would settle Q3 on its own.
+            ' ------------------------------------------------------------------------------
+            debug("* in NANOSECONDS: pad ", udec_(bandLo), "..", udec_(bandHi), " sysclks = ", ...
+                  udec_(nsX10(bandLo) / 10), ".", udec_(nsX10(bandLo) // 10), " .. ", ...
+                  udec_(nsX10(bandHi) / 10), ".", udec_(nsX10(bandHi) // 10), " ns")
+            debug("* hp=", udec_(sd.debugGetCurrentHp()), "  sawtooth period = hp = ", ...
+                  udec_(nsX10(sd.debugGetCurrentHp()) / 10), ".", ...
+                  udec_(nsX10(sd.debugGetCurrentHp()) // 10), " ns")
+            debug("* *** COMPARE ns FIGURES ACROSS SYSCLK ARMS -- flat in ns = fixed time,")
+            debug("* *** flat in sysclks = phase. That comparison answers Q3.")
+
+            if bandHi - bandLo + 1 < 4
+                debug("* WARNING: band narrower than 4 sysclks - HARD STOP per plan (margin model wrong)")
         else
-            if inBand and bandHi - bandLo + 1 >= 4     ' keep first band >= 4 wide
-                quit
-            inBand := false
-
-    debug(" ")
-    if bandLo >= 0
-        center := (bandLo + bandHi) / 2
-        debug("* PASSING BAND: pad ", udec_(bandLo), "..", udec_(bandHi), " (width ", udec_(bandHi - bandLo + 1), " sysclks)")
-
-        ' ------------------------------------------------------------------------------
-        ' NEVER EMIT A DERIVED VALUE WHOSE INPUTS TOUCHED A SWEEP LIMIT.
-        '
-        ' Session 39 ran this tool on the Lexar Red, every pad passed, and it printed
-        ' "SUGGESTED DAT DEFAULT: 16 (band center)" -- where PAD_MIN=2 and PAD_MAX=30 are
-        ' the SWEEP LIMITS, not measured edges. 16 was the centre of the sweep RANGE. The
-        ' band had no measured edge on either side, so its "centre" was an artifact of
-        ' where we chose to stop looking, stated unqualified as a recommendation.
-        '
-        ' Same defect class as the census stage4 verdict that was structurally
-        ' unreachable: a derived value whose inputs were clipped, reported as measured.
-        '
-        ' A card that fails no cell EXPRESSES NO TOOTH. That is a legitimate section 5
-        ' outcome (SPI-PHASE-MARGIN-API.md:262 records one), but it constrains nothing --
-        ' and the honest report is to say so and WITHHOLD the suggestion.
-        ' ------------------------------------------------------------------------------
-        if bandLo == PAD_MIN and bandHi == PAD_MAX
-            debug("* NO TOOTH EXPRESSED -- band spans the whole sweep, both edges UNMEASURED")
-            debug("* SUGGESTION WITHHELD: pad ", udec_(PAD_MIN), " and pad ", udec_(PAD_MAX), ...
-                  " are sweep LIMITS, not measured edges.")
-            debug("* This card constrains nothing at this hp. It is not a subject for pad work.")
-        elseif bandLo == PAD_MIN or bandHi == PAD_MAX
-            debug("* BAND UNBOUNDED ON ONE SIDE -- one edge is a sweep limit, not a measurement")
-            debug("* SUGGESTION WITHHELD. Widen the sweep until BOTH edges are measured.")
-        else
-            debug("* centre=", udec_(center), "  half-width=", udec_((bandHi - bandLo) / 2), ...
-                  "  BOTH EDGES MEASURED")
-            debug("* production pad is ", udec_(prodPad), " -- signed distance from centre = ", ...
-                  sdec_(prodPad - center))
-            debug("* SUGGESTED DAT DEFAULT: ", udec_(center), " (measured band centre)")
-
-        ' ------------------------------------------------------------------------------
-        ' THE WRITE BAND IN NANOSECONDS -- and this is the FIRST write-side test of the
-        ' fixed-delay model (brief section 13).
-        '
-        ' On the READ side, converting session 40's four rates put the stage-4 band's lower
-        ' edge at 15.0/16.0/16.7/17.1 ns across sysclk 200-350 -- flat in TIME while running
-        ' 3,4,5,6 in SYSCLKS. That is a propagation delay: the card's DataOut launch.
-        '
-        ' *** THE WRITE SIDE NEED NOT BEHAVE THE SAME WAY, AND THAT IS THE POINT. *** A read
-        ' is bounded by when the card PRESENTS data -- a delay. A write is bounded by when
-        ' the card SAMPLES ours -- a setup requirement. Different physics, and nothing so far
-        ' has measured whether they move together. Brief section 1 asked it as Q3 and no run
-        ' has answered it.
-        '
-        ' Read the ns figures ACROSS sysclk arms: flat in ns means the write constraint is
-        ' also a fixed time; flat in SYSCLKS means it is genuinely a phase and the two knobs
-        ' are governed by different physics -- which would settle Q3 on its own.
-        ' ------------------------------------------------------------------------------
-        debug("* in NANOSECONDS: pad ", udec_(bandLo), "..", udec_(bandHi), " sysclks = ", ...
-              udec_(nsX10(bandLo) / 10), ".", udec_(nsX10(bandLo) // 10), " .. ", ...
-              udec_(nsX10(bandHi) / 10), ".", udec_(nsX10(bandHi) // 10), " ns")
-        debug("* hp=", udec_(sd.debugGetCurrentHp()), "  sawtooth period = hp = ", ...
-              udec_(nsX10(sd.debugGetCurrentHp()) / 10), ".", ...
-              udec_(nsX10(sd.debugGetCurrentHp()) // 10), " ns")
-        debug("* *** COMPARE ns FIGURES ACROSS SYSCLK ARMS -- flat in ns = fixed time,")
-        debug("* *** flat in sysclks = phase. That comparison answers Q3.")
-
-        if bandHi - bandLo + 1 < 4
-            debug("* WARNING: band narrower than 4 sysclks - HARD STOP per plan (margin model wrong)")
-    else
-        debug("* NO PASSING BAND FOUND - HARD STOP per plan")
-    debug(" ")
-    waitms(500)
-    debug("END_SESSION")
+            debug("* NO PASSING BAND FOUND - HARD STOP per plan")
+        debug(" ")
+        waitms(500)
+        debug("END_SESSION")
 
 
 PRI buildCidStrings(p_cid) | idx
