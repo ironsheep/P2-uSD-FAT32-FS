@@ -14011,3 +14011,107 @@ line I was sent to read and it makes every candidate header unusable.
 me noticing an unreachable branch; `candName` (§4); and above all §3 — the anchor question
 survives, but the contradiction it now sits inside is the more interesting target. Still
 outstanding: regression coverage for `61c4811` and a re-parade before certification.
+
+---
+
+# BENCH SESSION 64 — ⭐ **TESTP-ON-A-SMART-PIN CONFIRMED AGAINST P2KB. SURVEY AS BRIEFED COULD NOT RUN — IT ARMS THROUGH THE VERY DEFECT. BYPASSED, IT GAVE THE FIRST TESTP-FREE VIEW OF THE WHOLE TRANSACTION.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **SanDisk Extreme 64GB U3 A2**
+(`$7E65_0771`), read-only, healthy. Three runs, all `read OK (status 0)`, clean `END_SESSION`,
+exit 0. `…-164349` (SURVEY as briefed) · `…-164420` (SURVEY + `SKIP_NONE`) · `…-164456`
+(`SKIP_NONE`, briefed arm 2).
+
+## 1. ✅ Your diagnosis verified at the source, not relayed
+
+`p2kbArchSmartPin00101TransitionOutput` states for `%00101`:
+
+```
+in_flag: "Raised when Y transitions complete"
+```
+
+and its own PASM2 example is explicit:
+
+```
+.wait   TESTP pin WC        ' Test IN
+  IF_NC JMP   #.wait        ' Wait for completion
+```
+
+Our SCK is `P_TRANSITION | P_OE`. **So every `TESTP` on it read a completion flag, never the
+clock.** Confirmed.
+
+## 2. ⛔ AND I MUST CORRECT MY OWN SESSION-60 INFERENCE
+
+I wrote there: *"Two instruments of completely different construction — one hardware-sampled and
+aliasing-immune, one a software counter — both report SCK activity in the tens … under-sampling
+cannot rescue the burst."*
+
+**That inference does not survive.** The census was counting **completions**, not edges — and the
+streamer capture's *window position* was set by the same TESTP-based skip. **The two were not
+independent about where they looked**, so their agreement was not the corroboration I took it
+for. The streamer's ~30 transitions remain a valid measurement **of that window**; the conclusion
+*"no burst exists"* was not established and I withdraw it.
+
+## 3. ⛔ SURVEY as briefed did not run — it arms through the defect
+
+```
+STAGE=6   BYTES WRITTEN=4_096 (computed)  non-sentinel=0
+raw head / +1024 / TAIL: $CC $CC $CC …    first byte differing: -1
+```
+
+**Buffer entirely untouched — the streamer never started.** SURVEY still arms via the **TESTP
+skip loop**, and with `SCK_EDGE_SKIP` at its default 200 against only ~87 completions per
+transaction, that loop can never be satisfied.
+
+**The arm your brief calls "the one tool that can actually see the burst" is gated behind the
+exact defect the same brief diagnoses.** Its streamer body is TESTP-free; its *arming* is not.
+
+## 4. ⭐ Bypassed with `SKIP_NONE`, it works — first TESTP-free view of the whole transaction
+
+`xfrq = $0200_0000` (1:64), **6 ms window**, `STAGE=4`, `non-sentinel=4_096`:
+
+| candidate | transitions | head | +1_024 | tail |
+|---|---|---|---|---|
+| cand 0 — **SCK** | **128** | `FF FF CF FF FF FD FF FF` | `FF` flat | `FF` flat |
+| cand 1 — **MISO** | **22** | `00 00 00 00 00 01 00 00` | `00` flat | `00` flat |
+
+**Activity is real, sparse, and concentrated at the very start** — first differing byte at index
+**2** on SCK, **5** on MISO, with `+1_024` and the tail both flat.
+
+## 5. ⚠ The dump points are in the wrong place for this arm — and fixing that IS the anchor
+
+At 1:64 the whole transaction lives in the **first ~900 samples**: a 4_096-clock burst at 14
+sysclks is 57_344 sysclks, which is **896 samples**. The dump shows `+0…+7`, **`+1_024`** — just
+*past* that zone — and `+4_080`. **It displays almost none of the active region.**
+
+**I am deliberately not interpreting the 128 total.** Reading an aliased 1:64 capture of a
+14-sysclk clock is not a back-of-envelope calculation, and this front has been burned four times
+by numbers asserted ahead of their derivation. **The distribution is what matters, and it is
+cheap: report transition counts per block — eight blocks of 512 samples would do.** A coarse
+histogram over the first ~900 samples locates the burst directly, **and that location is the
+anchor.** Source, so yours.
+
+## 6. Briefed arm 2 — consistent
+
+`SKIP_NONE` at full rate: SCK **30**, MISO **30**, 8-pin ch2 **30** over 32_768 scanned, all
+`read OK`. In line with sessions 58-59.
+
+## 7. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / **`1bfadd7`** — driver and roster **unmoved** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **3**, read-only, exit 0 |
+| Writes | **none** · Guard violations **0** · status printed in every arm now (§3 fix confirmed working) |
+| Hard stops raised | **0** |
+| Bounce count | **1**, unchanged |
+| Brief validation | **ACCEPTED with one defect**: run 1 as specified cannot arm (§3). I ran it as briefed, recorded the failure, then bypassed the skip to get the measurement |
+
+**NEXT CARD: retain `$7E65_0771` (SanDisk Extreme A2), seated.**
+
+**Owed to the container:** make SURVEY arm without the TESTP skip (§3) — or document that it
+requires `SKIP_NONE`; the per-block histogram (§5), which is the shortest path left to the
+anchor; and an acknowledgement of §2, since my withdrawn inference is quoted in the session-60
+notes and should not be read as standing. Still outstanding: regression coverage for `61c4811`
+and a re-parade before certification.
