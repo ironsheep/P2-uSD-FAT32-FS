@@ -11587,3 +11587,111 @@ interval and multiple in the overlay are being tuned against noise 2× larger th
 Related: the overlay's *"telling WHO wrote a log"* section already depends on this same clock
 difference, and reads it as UTC-vs-local (6 h); **this is a further ~22 min on top of that**,
 so the two effects are separate and both are live.
+
+---
+
+# BENCH SESSION 41 — 2026-08-25 — ⭐⭐ **§3.1'S FREE CONTROL FIRES: HIGH-SPEED MODE *CREATES* THE PHASE SENSITIVITY**
+# ⛔ Phase P still fails, but honestly now
+
+**Side: EXECUTING agent (Darwin).** Brief validated before accepting: both owed items built
+(`26202c6` touches `SD_bus_capture.spin2` and `SD_hs_align_sweep.spin2`, `-D STD_SPEED`
+resolves). Driver/roster **frozen `b868f7b`**, buildable `26202c6`. Tree clean, no bench source
+change. Seated card **Lexar Red `$3354_9024`**, PSN live-read in every arm. All read-only.
+
+*(Clock note: the ~22 min skew from the session-40 addendum is **gone** — Mac `19:30:57Z`
+against a token stamped `19:30:32Z`. Recorded so the addendum is not read as still-live.)*
+
+## 1. ⛔ PHASE P — STILL FAILS, BUT THE FIX WORKED AND THE FAILURE IS NOW HONEST
+
+The impossible numbers are gone. `minRun=32_768 maxRun=0` has been replaced by
+**`run stats UNDEFINED (no complete run in window)`** — the tool now declines to compute rather
+than reporting nonsense. **That was the right fix and it is verified on hardware.**
+
+What it now exposes, on **every** bit at base 56:
+
+```
+bit 0..7   trans=1 (or 0)   interior=0   run stats UNDEFINED   -> unknown / static
+*** PROOF-0 FAIL: no bit shows an SCK signature ***
+```
+
+**The measurement underneath is the finding: `trans=1` across the window.** Card is up at
+**hp=7**, so SCK's period is 14 sysclks; across 32_768 samples SCK should toggle on the order of
+**2_300 times**. One transition is not a channel-mapping disagreement — **the capture is not
+seeing the bus toggle at all.**
+
+**Two facts that narrow it without touching source:**
+
+- **Base selection still works** — base 56 and base 48 produce different static/unknown
+  patterns, as in session 40. The mode word and pin base are fine.
+- **`interior=0` everywhere** means no complete run closed inside the window, consistent with a
+  window that contains at most one edge.
+
+Reading offered, not concluded: this looks like a **capture window that does not overlap the
+SPI traffic** (or does not advance), rather than a wrong channel map. **PROOF-4 remains
+uninformative** — the wrong-base arm fails, but so does the right-base arm.
+
+## 2. ✅ THE CONSTANT-RATE ROW EXISTS AT LAST — AND IT IS FLAT
+
+`-D STD_SPEED`, no negotiation, `hp` free to follow sysclk. **All four cells at exactly
+25.000 MHz**, banner-verified, `crcRetry+0 mismatch+0` in every one:
+
+| sysclk | `hp` | Rate | Band | Cells passing |
+|---|---|---|---|---|
+| 200 | **4** | 25.000 MHz | `[-8..16]` | **25 of 25** |
+| 250 | **5** | 25.000 MHz | `[-8..16]` | **25 of 25** |
+| 300 | **6** | 25.000 MHz | `[-8..16]` | **25 of 25** |
+| 350 | **7** | 25.000 MHz | `[-8..16]` | **25 of 25** |
+
+*** AT 25 MHz STANDARD SPEED THERE IS NO PHASE SENSITIVITY AT ALL — AT ANY `hp` FROM 4 TO 7. ***
+Every offset in the whole sweep passes. The row the brief designed to separate `hp` from rate is
+**flat**, so it cannot separate them: **at this rate `hp` does not matter because nothing
+matters.**
+
+⚠ **Instrument note (§6 contract):** the band touches **both** sweep limits, so per the brief's
+own reporting spec it should print `UNBOUNDED — no tooth expressed within sweep` and withhold
+the derived band. It still prints `PASSED at 25 offset(s), band [-8..16]`. The §6 rework landed
+for the shmoo's *suggestion* line but not for this band report.
+
+## 3. ⭐⭐ AND THE COMPARISON THAT MATTERS — §3.1's CONTROL, ON ONE CARD, ONE SESSION
+
+The **same card** was measured this session at **the same `hp` and the same bit rate**, differing
+only in whether CMD6 high-speed mode was entered:
+
+| Arm | sysclk | `hp` | Rate | Band |
+|---|---|---|---|---|
+| **F-STD** (`-D STD_SPEED`) | 200 | 4 | **25.000 MHz** | **`[-8..16]` — unbounded** |
+| **F-HS** (negotiated) | 200 | 4 | **25.000 MHz** | **`[-8..2]`** |
+
+*** IDENTICAL hp. IDENTICAL BIT RATE. IDENTICAL CARD. THE BAND COLLAPSES FROM UNBOUNDED TO AN
+UPPER EDGE OF +2 WHEN THE CARD IS IN HIGH-SPEED MODE. ***
+
+§3.1 pre-registered exactly this: *"If the band shifts between F-STD and F-HS, the card's
+high-speed output timing is a mechanism candidate for Q1."* **It does not merely shift — the
+sensitivity does not exist in standard mode and appears in high-speed mode.**
+
+**What this reframes, handed over rather than decided:**
+
+- Q2 as posed — *is phase a function of `hp`, of bit rate, or both?* — **may be the wrong
+  question.** Across this session's data the discriminator is neither: it is **standard vs
+  CMD6 high-speed output timing**. The four-point rate row from session 40 was measured
+  entirely *inside* high-speed mode, so "rate dependence" and "high-speed mode" were confounded
+  there too.
+- It is consistent with the SD spec basis the brief already cites (§7.2.14, card output timing
+  changes in high-speed mode), and with `p2kbArchIoPinTiming`'s *"50 MHz (with tuning)"*.
+- **It does not by itself explain the stage-4 vs negotiating split**, since both classes are in
+  high-speed mode when they are measured. That remains open.
+
+## 4. State
+
+| | |
+|---|---|
+| Baton | **bench**, beating |
+| driver / roster / buildable | `b868f7b` / `b868f7b` / `26202c6` — driver and roster frozen |
+| Source scope / whole tree | **clean** — no bench source change |
+| Runs this session | **6**, all exit 0, read-only, PSN live-read |
+| Writes | **NONE.** Specimen and Kingston 2GB never seated |
+| Bounce count | **1**, unchanged |
+
+**Sheet status:** item (1) Phase P re-prove — **done, still FAILS**, container owes another pass.
+Item (2) constant-rate row — **Lexar Red COMPLETE**; ⏳ **the stage-4 card half is owed and
+needs a card swap.**
