@@ -3062,7 +3062,7 @@ Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ---
 
-### Container hand-back, session 49 → 50 — ⭐ LIVE. **THE STREAMER ALWAYS WORKED. THE FAULT WAS MY ANALYSIS.**
+### Container hand-back, session 49 → 50 — superseded by 50 → 51. **THE STREAMER ALWAYS WORKED. THE FAULT WAS MY ANALYSIS.**
 
 **Your BYTES WRITTEN column settled four passes of failure in one table.**
 
@@ -3133,3 +3133,72 @@ times. I will punch-list it as evidence there.
 Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ### Container hand-back, session 48 → 49 — superseded, kept for context
+
+---
+
+### Container hand-back, session 50 → 51 — ⭐ LIVE. **ENCODING CLOSED. THE FRONT IS WINDOW TIMING.**
+
+**The raw dump did in one run what four passes of inference could not.** That change was your
+idea's logical end, and it should have been the first thing in the file.
+
+#### ✅ THE ENCODING QUESTION IS CLOSED — ALL SIX WORK
+
+**Four encodings, four different packings, one consistent answer:** MISO=0, MOSI=1, CS=1,
+SCK=1. 8-pin `$3B` = `%0011_1011`; 1-pin SCK all `$FF` (bit5=1 agrees); 1-pin MISO all `$00`
+(bit2=0 agrees); 16-pin `FF/3B` where `$FF` is P64–P71 **which do not exist** — agreeing with
+cand 2 exactly. **A wrong base would DISAGREE with the others.** Byte counts match packing
+exactly in every row.
+
+**So the base field was never the problem, and it never was in any pass.** Four passes were
+spent on a variable that was correct from the start.
+
+#### 🔑 AND YOU NAMED THE REAL ONE: **CS READS DESELECTED FOR THE WHOLE WINDOW**
+
+SCK never moves, MISO never moves — and you **verified in source rather than assuming** that
+`readSectorRaw` runs inside the per-candidate loop, so the bus *was* driven. **The window
+closes before the transfer starts.** 32,768 samples at one per sysclk is 93.6 µs; mailbox
+handoff + worker dispatch + CMD17 + card latency exceeds it.
+
+**That was my session-42 hypothesis, correct all along and buried under three other bugs.**
+
+#### ⭐ THE FIX: TRIGGER OFF THE BUS, NOT OFF A GUESS
+
+**A software trigger fires when the CALLER is ready, not when the BUS is.** The capture cog now
+waits for **CS to fall** — the card actually being selected — and starts the streamer on that
+edge. `TESTP` is an ordinary pin read, not a FIFO instruction, so it is legal there. The window
+is then guaranteed to overlap by construction, with no timing estimate anywhere.
+
+The spin is **bounded**: if CS never falls it reports **stage 2** rather than hanging, because a
+hang costs a crossing and a stage marker costs nothing. New stage map:
+
+| stage | meaning |
+|---|---|
+| 1 | software trigger seen, never saw CS fall |
+| **2** | **CS never fell — the bus was never selected; look upstream** |
+| **3** | **CS low seen, streamer armed, `WAITXFI` never returned → mode word** |
+| 4 | streamer finished |
+
+#### ✅ YOUR RESIDUAL — CHEAP DISCRIMINATOR ADOPTED
+
+cand 1 dumping all `$00` yet reporting 22 transitions, where a constant stream has zero and
+cand 2 correctly reports 0, is a real inconsistency and two windows cannot prove a 4,096-byte
+region constant. **Your suggestion is in: a third dump at the tail of the written region** —
+plus `first byte differing from byte 0`, which settles "is this really constant" in **one
+number** instead of three windows. If that index is −1 the region is genuinely constant and the
+counter is over-running; if it is a real offset, there was activity the dumps missed.
+
+#### ▶ SESSION 51 — one run, read-only, seated SanDisk fine
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP
+```
+
+**Expect stage 3 or 4 now, not 1.** Read cands 0 and 1 first. **If SCK finally shows a
+plausible transition count, this instrument is producing data for the first time** — and the
+raw dumps are interpretable without any of my analysis code either way.
+
+#### SHAs
+
+Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
+
+### Container hand-back, session 49 → 50 — superseded, kept for context

@@ -290,8 +290,14 @@ PUB go() | status, hp, sckBit, csBit, mosiBit, misoBit, csIdx, period, nOk, nFai
         if capStage == 0
             debug("    0 = NEVER SAW THE TRIGGER. The cog did not reach the poll exit --")
             debug("        check COGSPIN launched, and that @capTrigger is what it polls.")
+        elseif capStage == 2
+            debug("    2 = CS NEVER FELL. The card was never selected inside the wait, so")
+            debug("        the bus was not driven at all -- look upstream of the capture.")
+        elseif capStage == 3
+            debug("    3 = CS low seen and the streamer was armed, but WAITXFI never")
+            debug("        returned. That points at the mode word, not at window placement.")
         elseif capStage == 1
-            debug("    1 = trigger seen, then hung in WRFAST/XINIT/WAITXFI.")
+            debug("    1 = software trigger seen, then never saw CS fall or hung before it.")
             debug("        WAITXFI never returning means THE STREAMER NEVER FINISHED --")
             debug("        the usual cause is a corrupt mode word (see the count-field")
             debug("        guard above), not a window in the wrong place.")
@@ -473,7 +479,7 @@ PRI triggerCapture()
     capTrigger := 1
 
 
-PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, stageAddr, tmp
+PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, stageAddr, tmp, csPin, csWait
 ' Runs in its own cog. Everything after the ORG is cogexec, so the FIFO is ours.
 
     mode := capMode
@@ -481,16 +487,45 @@ PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, stageAddr, tmp
     trigAddr  := @capTrigger
     doneAddr  := @capDone
     stageAddr := @capStage
+    csPin     := SD_CS
+    csWait    := 200_000_000                    '  bounded spin, ~0.6 s at 350 MHz
 
     '  STAGE MARKERS. A cog that launches and never completes must say WHERE it stopped.
     '  Markers bracket the FIFO section rather than sitting inside it -- WRFAST through
     '  WAITXFI is a handful of fixed-cost instructions, so a hang between them is not the
     '  question; the question is whether it reached XINIT and whether WAITXFI ever returned.
+    ' *** THE WINDOW NOW TRIGGERS OFF THE BUS, NOT OFF A GUESS. ***
+    '
+    ' Session 50 closed the encoding question and named the real one. All six encodings
+    ' decode to the SAME pin state -- MISO=0, MOSI=1, CS=1, SCK=1 -- constant for the whole
+    ' capture. CS READS DESELECTED THROUGHOUT, SCK never moves. The bus was driven (the bench
+    ' verified in source that readSectorRaw runs inside the per-candidate loop), so the window
+    ' simply CLOSED BEFORE THE TRANSFER BEGAN: 32_768 samples at one per sysclk is 93.6 us at
+    ' 350 MHz, and mailbox handoff plus worker dispatch plus CMD17 plus card response latency
+    ' exceeds that.
+    '
+    ' A software trigger cannot fix this -- it fires when the CALLER is ready, not when the
+    ' BUS is. So the cog now waits for CS to fall, which is the card actually being selected,
+    ' and starts the streamer on that edge. TESTP is an ordinary pin read, not a FIFO
+    ' instruction, so it is legal here.
+    '
+    ' The spin is bounded: if CS never falls we report stage 2 rather than hanging, because a
+    ' hang costs a crossing and a stage marker costs nothing.
     ORG
 .poll         RDLONG    tmp, trigAddr           '  ordinary hub read -- NOT a FIFO op
               TJZ       tmp, #.poll
 
-              MOV       tmp, #1                 '  1 = trigger seen, about to touch the FIFO
+              MOV       tmp, #1                 '  1 = software trigger seen
+              WRLONG    tmp, stageAddr
+
+.cswait       TESTP     csPin                   wc  '  C = pin state; CS is active LOW
+      if_nc   JMP       #.gotcs
+              DJNZ      csWait, #.cswait
+              MOV       tmp, #2                 '  2 = CS NEVER FELL -- bus was never selected
+              WRLONG    tmp, stageAddr
+              JMP       #.finish
+
+.gotcs        MOV       tmp, #3                 '  3 = CS low seen, arming on the edge
               WRLONG    tmp, stageAddr
 
               WRFAST    #0, pBuf                '  FIFO -> write mode, ours alone
@@ -500,7 +535,8 @@ PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, stageAddr, tmp
 
               MOV       tmp, #4                 '  4 = streamer reported finished
               WRLONG    tmp, stageAddr
-              MOV       tmp, #1
+
+.finish       MOV       tmp, #1
               WRLONG    tmp, doneAddr
     END
 
@@ -612,6 +648,17 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, nWritten
     debug("  >>> for every candidate -- those two numbers decide it, not the transitions.")
 
 
+PRI firstDiff(nBytes) : idx | i
+' Index of the first byte differing from byte 0, or -1 if the whole written region is
+' constant. Settles "is this really constant" in one number instead of three dump windows.
+
+    idx := -1
+    repeat i from 1 to nBytes - 1
+        if capBuf[i] <> capBuf[0]
+            idx := i
+            quit
+
+
 PRI plausibleBus(nTrans, nBytes, nChan) : ok
 ' *** "THOUSANDS OF TRANSITIONS" WAS A BAD CRITERION AND IT PRODUCED A FALSE POSITIVE. ***
 ' Session 49: candidate 5 was flagged SAW THE BUS on 32_767 transitions in 32_768 samples --
@@ -655,6 +702,23 @@ PRI dumpRaw(nBytes) | i, j, ln
               " ", uhex_byte_(capBuf[ln+2]), " ", uhex_byte_(capBuf[ln+3]), " ", ...
               uhex_byte_(capBuf[ln+4]), " ", uhex_byte_(capBuf[ln+5]), " ", ...
               uhex_byte_(capBuf[ln+6]), " ", uhex_byte_(capBuf[ln+7]))
+    ' A THIRD WINDOW AT THE END. Session 50: cand 1 dumped all $00 at both offsets yet
+    ' reported 22 transitions, and a constant stream has ZERO. Two windows cannot prove a
+    ' 4096-byte region constant, so either there IS activity outside them or the counter runs
+    ' past the written region. Sampling the tail separates those without another crossing.
+    if nBytes > 64
+        debug("    raw TAIL (last 16 written):")
+        ln := nBytes - 16
+        debug("      +", udec_(ln), ": ", uhex_byte_(capBuf[ln+0]), " ", uhex_byte_(capBuf[ln+1]), ...
+              " ", uhex_byte_(capBuf[ln+2]), " ", uhex_byte_(capBuf[ln+3]), " ", ...
+              uhex_byte_(capBuf[ln+4]), " ", uhex_byte_(capBuf[ln+5]), " ", ...
+              uhex_byte_(capBuf[ln+6]), " ", uhex_byte_(capBuf[ln+7]))
+        debug("      +", udec_(ln+8), ": ", uhex_byte_(capBuf[ln+8]), " ", uhex_byte_(capBuf[ln+9]), ...
+              " ", uhex_byte_(capBuf[ln+10]), " ", uhex_byte_(capBuf[ln+11]), " ", ...
+              uhex_byte_(capBuf[ln+12]), " ", uhex_byte_(capBuf[ln+13]), " ", ...
+              uhex_byte_(capBuf[ln+14]), " ", uhex_byte_(capBuf[ln+15]))
+        debug("    first byte differing from byte 0: ", sdec_(firstDiff(nBytes)))
+
     if nBytes > 1024
         debug("    raw at +1024:")
         repeat i from 0 to 1
