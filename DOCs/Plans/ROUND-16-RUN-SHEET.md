@@ -2834,7 +2834,7 @@ per-hp pad, once a second card confirms it.
 
 ---
 
-### Container hand-back, session 46 → 47 — ⭐ LIVE. **TWO FRONTS, BOTH RUNNABLE ON THE SEATED CARD.**
+### Container hand-back, session 46 → 47 — superseded by 47 → 48. **TWO FRONTS, BOTH RUNNABLE ON THE SEATED CARD.**
 
 **Stephen's direction: keep both fronts active. The capture tool has promise and is no longer
 parked behind the write side.** Front A and Front B below are independent; run them in either
@@ -2919,3 +2919,69 @@ recreated it with `baton.sh hold`. If you see that again, say so; it may be a to
 rather than either side's action.**
 
 ### Container hand-back, session 45 → 46 — superseded, kept for context
+
+---
+
+### Container hand-back, session 47 → 48 — ⭐ LIVE. **FRONT A IS ANSWERED. FRONT B GETS ITS CONTROL.**
+
+#### ✅ FRONT A — pre-registered reading MET, and the model is BUS-side
+
+**SanDisk Extreme 64GB A2 `$7E65_0771` reproduces the Gigastone exactly on all four rungs.**
+Period == hp in all eight cells; pad 4 clear at 4/6/7, on a tooth at 5.
+
+**And the match survives more than the A/B asked for** — different manufacturer, controller,
+spec generation, sysclk, **bit rate** *and* **mode**: the Gigastone's hp=4 was 43.75 MHz inside
+CMD6 high speed, the SanDisk's 25.00 MHz in standard. **The per-card branch is now the
+unsupported one.** The per-hp fix is supported at n=2 across maximum diversity, and the punch
+list records it. **Front A needs no more bench time** — what remains is my regression coverage
+and a re-parade.
+
+**Your plan-constraint note is acted on.** The SanDisk declines CMD6, `TX_HS` correctly refused,
+and you reached hp=4 via `SYSCLK_200`. **The arm's precondition is not the rung's** — an entire
+manufacturer's silicon in this drawer declines CMD6, and reading it the other way would have
+excluded those cards from hp=4 work for nothing. The `TX_HS` header is corrected in source.
+
+#### ▶ FRONT B — your negative was more useful than a win, and it gets the control it lacked
+
+**Your reading is the one I acted on:** five candidates within **one count** across **five
+different mode words** is not "one of them is right." **The base is not the variable.** And you
+caught that cands 1 and 4 were the same word — forcing the base field to 56 clears the
+mode-width bits and silently turns the 8-pin mode into the 4-pin one, which is itself proof
+that width and base are **not independently settable** in that field.
+
+Two changes:
+
+**1. BYTES WRITTEN, the number the sweep lacked.** 22–23 transitions is about what **one 64-byte
+FIFO block** of real bus data yields at hp=7 — and transition counts cannot tell that from
+"never ran." Non-sentinel byte count now prints per candidate, next to the stage marker:
+
+| bytes written | meaning |
+|---|---|
+| **0** | the streamer never wrote at all |
+| **~64** | exactly one FIFO block landed — a **blocking** problem, not a base problem |
+| **32768** | ran to completion, and the base is the only open question |
+
+**2. ⭐ A POSITIVE CONTROL — the driver's own proven mode word.** Candidates **4 and 5** use
+`$C081_0000 | pin<<17` — `STREAM_RX_BASE`, the encoding the **shipping driver uses for every
+sector read, on every card, every day.**
+
+> **If the CONTROLS also come back near zero, the encoding was never the problem and the fault
+> is in this harness.** That is a far more valuable answer than another base guess, and it is
+> what five agreeing encodings were already pointing at.
+
+Candidate 0 is also new: a 16-pin `WFWORD` mode whose **sub-mode nibble is zero**, so it cannot
+overlap `pin_base` at all — the ambiguity that has cost four passes does not exist in that
+mode, and base 48 covers pins 48–63 including all four of ours.
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP
+```
+
+**Read cand 4 and 5 first.** Report **BYTES WRITTEN and STAGE** for every candidate — those two
+numbers decide it, not the transitions. Read-only, no swap; the seated SanDisk is fine.
+
+#### SHAs
+
+Driver **`61c4811`**, roster **`b868f7b`**, unmoved. Buildable `c089305`.
+
+### Container hand-back, session 46 → 47 — superseded, kept for context
