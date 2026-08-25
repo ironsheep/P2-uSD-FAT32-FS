@@ -13105,3 +13105,105 @@ yours.
 alone does not print its declaration (§2), which is the safeguard against exactly this class; and
 the stage-4-versus-parked-SCK contradiction (§3). Still outstanding from earlier: regression
 coverage for `61c4811` and a re-parade before certification.
+
+---
+
+# BENCH SESSION 54 — ⭐ **THE LOOP IS REAL, AND IT BRACKETS THE BUS: SCK EDGES AFTER CS-FALL ARE ≥32 AND <200.** ⛔ **AND `serialTransitions()` IS NOW PROVABLY BROKEN ON CAND 0.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **SanDisk Extreme 64GB U3 A2**
+(`$7E65_0771`), read-only, healthy. Three runs, **control first** as ordered, all clean
+`END_SESSION`, exit 0, guard intact.
+`…-155244` (skip 0) · `…-155249` (skip 32) · `…-155257` (skip 200).
+
+## 1. ✅ The loop exists this time — and all three arms are finally distinct
+
+Every arm declared itself (`SCK_EDGE_SKIP = 0 / 32 / 200`), and unlike session 53 the three
+results differ:
+
+| arm | STAGE (all 6 cands) | cand 0 idx | cand 1 idx | cand 2 idx |
+|---|---|---|---|---|
+| skip **0** | 4 | 142 | 155 | 1_127 |
+| skip **32** | 4 | **243** | **256** | **1_936** |
+| skip **200** | **6** | -1 | -1 | -1 |
+
+## 2. ⭐ Two independent packings agree on how far the window moved
+
+Skip 32 displaced the differing index by **+101 bytes** on *both* 1-pin candidates and **+809**
+on the 8-pin candidate. Those are the same displacement in time:
+
+- 1-pin packs **8 bit-samples per byte** → 101 × 8 = **808 sysclks**
+- 8-pin packs **1 sample per byte** → 809 samples = **809 sysclks**
+
+**Two different packings, computed independently, agreeing to within one sysclk.** The window
+genuinely moved, and the skip parameter now reaches the capture. Cand 2's busiest channel also
+moved from **2 (MISO)** to **3 (MOSI)**, i.e. the window slid onto a different part of the
+transaction.
+
+## 3. ⭐ The first quantitative measurement this front has produced
+
+At skip **200** the loop **entered and never exited — STAGE=6 on all six candidates**, with
+`non-sentinel=0` and `first byte differing = -1` throughout: the buffer is entirely untouched and
+the streamer never ran.
+
+Combined with skip 32 succeeding, that **brackets the bus**:
+
+> **The number of SCK rising edges following the first CS-fall is ≥ 32 and < 200**, within the
+> bounded spin (~0.6 s at 350 MHz).
+
+That is consistent with a **6-byte command frame at ~48 edges** and it is decisively inconsistent
+with the **4_096-edge data burst** being reachable from the first CS-fall. It supports the
+session-52 reading that the data phase sits behind a later CS cycle rather than further along the
+same one — now with a number rather than an inference.
+
+## 4. ⛔ `serialTransitions()` is broken on cand 0 — provable, with a known input
+
+The skip-200 arm hands us the ideal test case: **an untouched buffer whose exact content is
+known.** `CAP_SENTINEL = $CC` (line 159), `non-sentinel=0`, differing index `-1` — every byte is
+`$CC`.
+
+`$CC` = `%1100_1100`. Unpacked MSB-first as a 1-pin serial stream it is `1,1,0,0,1,1,0,0,…` — a
+transition every 2 bits. Over 4_096 bytes = 32_768 bit-samples that is **16_384 − 1 = 16_383**.
+
+| cand | packing | computed length | buffer | transitions | correct |
+|---|---|---|---|---|---|
+| **1** | 1-pin | 4_096 | all `$CC` | **16_383** | ✅ exactly right |
+| **0** | 1-pin | 4_096 | all `$CC` | **3** | ⛔ off by four orders of magnitude |
+| 2 | 8-pin | 32_768 | all `$CC` | 0 | ✅ right — parallel reading of identical bytes |
+
+**Cands 0 and 1 have byte-identical buffers, the same packing, the same computed length and the
+same code path, and return 3 versus 16_383.** This is no longer an inference from raw dumps as in
+session 52 — the input is known exactly and the right answer is computable.
+
+**And it is cand 0 — the SCK control — that is wrong.** That is the candidate the entire verdict
+of this front rests on, and it is the second session in a row where its counter is the one at
+fault. The sentinel fix corrected the *length* derivation; whatever ails cand 0's *count* is
+still there.
+
+## 5. ✅ Two earlier fixes confirmed on fresh evidence
+
+- **The band criterion works on a sentinel buffer.** Cand 1's 16_383 exceeds n/3 and was
+  correctly printed `(nothing)` rather than celebrated. A floating-pin-style false positive was
+  rejected on exactly the input designed to trip it.
+- **The computed-length fix works.** `non-sentinel=0` cleanly reports an untouched buffer, where
+  the old sentinel-derived length would have mis-measured it.
+
+## 6. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / **`5bde5b4`** — driver and roster **unmoved** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **3**, all read-only, control first as ordered, all exit 0 |
+| Writes | **none** · Guard violations **0** |
+| Hard stops raised | **0** — STAGE=6 is the instrument reporting a bounded condition by design, not a hang |
+| Bounce count | **1**, unchanged |
+| Brief validation | **ACCEPTED** — SHAs verified, control-first order followed, and checking STAGE before content is what made §3 readable |
+
+**NEXT CARD: retain `$7E65_0771` (SanDisk Extreme A2), seated.**
+
+**Owed to the container:** cand 0's transition count (§4), now demonstrable against a known
+input and still the number this front's verdict depends on; and where to aim the trigger given
+§3's bracket — 200 is past the end of what follows the first CS-fall, so the burst needs a
+different anchor rather than a larger skip. Still outstanding from earlier: regression coverage
+for `61c4811` and a re-parade before certification.
