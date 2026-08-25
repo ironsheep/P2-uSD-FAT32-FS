@@ -32,8 +32,11 @@ CARD_DIR="$REPO/DOCs/cards"
 # Same rule as harvest_catalog.sh: extract from `**Unique ID:**` field 4, never by grepping
 # for a serial. A naive first-match grep once returned a CROSS-REFERENCED serial from
 # another card's comparison table. A card with no record gets no name rather than a guess.
+# Scan the INTERNAL records too. A unit whose record lives in DOCs/internal-use/ -- a dead
+# or do-not-seat unit, kept out of the public catalog -- is still a real card in the census,
+# and reading only the public tree would silently report it as "(record owed)" forever.
 NAME_MAP="$(mktemp)"; trap 'rm -f "$NAME_MAP"' EXIT
-for _rec in "$CARD_DIR"/*.md; do
+for _rec in "$CARD_DIR"/*.md "$REPO/DOCs/internal-use"/*.md; do
     [[ -f "$_rec" ]] || continue
     case "$(basename "$_rec")" in *-recert-*|*TEMPLATE*|CARD-*) continue ;; esac
     _uid=$(grep -m1 '^\*\*Unique ID:\*\*' "$_rec" 2>/dev/null | sed -E 's/.*`([^`]*)`.*/\1/')

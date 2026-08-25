@@ -1,6 +1,6 @@
 # Card: Samsung EVO 64GB (FAULTY)
 
-**Label:** [`samsung-evo-64gb`](CARD-LABELS.md#samsung-evo-64gb) — printed text is mastered there, not here
+**Label:** `Samsung EVO 64GB` — held here, not in the public label master. Reported by Stephen, never confirmed by a live PSN read and now unconfirmable.
 **Disposition:** `dead`
 **Unique ID:** `$00__0.0_00000000_200000`
 **Physical mark:** —

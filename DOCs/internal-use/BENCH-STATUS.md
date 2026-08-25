@@ -12,7 +12,7 @@ exception, not the default. A page where everything demands a look is a page nob
 
 **It carries INTENT. It does not carry MEASUREMENTS.**
 
-Measured state lives in [CARD-STATE.md](CARD-STATE.md), which is *generated* from a census
+Measured state lives in [CARD-STATE.md](../cards/CARD-STATE.md), which is *generated* from a census
 transcript and must not be hand-edited. This page links to it and never copies from it.
 
 *** THAT SEPARATION IS NOT TIDINESS. *** The catalog already carries the scar: a table
@@ -102,7 +102,7 @@ so use outside this bench is outside our view.*
 ## 🟢 Green — nothing planned
 
 **Everything else.** 33 of the 35 censused units have current measured state, a card record,
-a label entry, and no open question. See [CARD-STATE.md](CARD-STATE.md) for what each one did.
+a label entry, and no open question. See [CARD-STATE.md](../cards/CARD-STATE.md) for what each one did.
 
 **Not "finished" — just not owed anything today.** The whole drawer still has **no throughput
 measurement on the shipping driver**: the census is read-only by design, so it spends no

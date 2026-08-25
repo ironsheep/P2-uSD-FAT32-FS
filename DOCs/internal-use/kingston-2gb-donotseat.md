@@ -1,6 +1,6 @@
 # Card: Kingston 2GB (DO NOT SEAT)
 
-**Label:** [`kingston-2gb-donotseat`](CARD-LABELS.md#kingston-2gb-donotseat) — printed text is mastered there, not here
+**Label:** `NOT TRANSCRIBED` — held here, not in the public label master. Reading it needs only a look, not a power-up, so it stays recoverable.
 **Disposition:** `dead`
 **Unique ID:** `NEVER_READ` — this card has never been read by our driver and never will be
 **Physical mark:** —
@@ -26,7 +26,7 @@ run-sheet-only exception vanishes when the sheet is archived."* That was exactly
 the hazard above is why it matters: an undocumented exclusion is one somebody re-tries.
 
 **Not the Kingston 8GB.** `$43F6_5DC9` is a different, healthy unit that negotiates high
-speed at 43_750 kHz — see [kingston-sd8gb-8gb.md](kingston-sd8gb-8gb.md). Do not confuse them.
+speed at 43_750 kHz — see [kingston-sd8gb-8gb.md](../cards/kingston-sd8gb-8gb.md). Do not confuse them.
 
 ## What is known
 
