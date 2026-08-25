@@ -129,8 +129,20 @@ CON
     CAP_BASE      = 56                          ' 56..63 contains MISO/MOSI/CS/SCK
 #endif
 
-    CAP_SAMPLES   = 32768                       ' 93.6 us at 350 MHz -- covers mailbox
-                                                ' latency plus the whole command frame
+    ' ---- CAPTURE WINDOW ----------------------------------------------------------------
+    ' Session 41: every bit reported trans=1 across the whole window when the card was up at
+    ' hp=7 and SCK should have toggled ~2_300 times in 32_768 samples. One transition is not
+    ' a channel-map disagreement -- IT IS A WINDOW THAT DOES NOT OVERLAP THE TRAFFIC. The
+    ' streamer starts at XINIT, but the SPI does not: the mailbox round trip (locktry, write
+    ' params, COGATN, worker wake, dispatch) happens first, and 93.6 us was simply too short
+    ' to still be recording when the bus finally moved.
+    '
+    ' Two changes rather than one, because guessing a bigger number is how a third blind pass
+    ' happens:
+    '   * the full-rate window is now 374 us, and
+    '   * -D SURVEY samples at 1/64 rate for 24 ms and REPORTS WHERE THE TRAFFIC IS, so the
+    '     full-rate window can be placed from a measurement instead of a guess.
+    CAP_SAMPLES   = 131072                      ' 374 us at 350 MHz, full rate
     CAP_SENTINEL  = $CC                         ' project guard-byte convention
 
     ' Expected bit position within each captured byte IF the asserted encoding holds.
@@ -184,6 +196,11 @@ PUB go() | status, hp, sckBit, csBit, mosiBit, misoBit, csIdx, period, nOk, nFai
     debug("  *** PROOF-4 ARM: base is DELIBERATELY WRONG. FAILURE IS THE ***")
     debug("  *** EXPECTED RESULT. A pass here means the checks are vacuous ***")
 #endif
+#ifdef SURVEY
+    debug("  *** SURVEY ARM: 1/64 sample rate, 24 ms window. This arm answers WHERE the")
+    debug("  *** traffic is, NOT what it says. PROOF-1/2 are expected to fail here --")
+    debug("  *** 64 sysclks per sample cannot resolve a bit. Read the traffic window only.")
+#endif
     debug("  capture base=", udec_(CAP_BASE), "  samples=", udec_(CAP_SAMPLES))
     debug("  SYSCLK = ", udec_(CLKFREQ / 1_000_000), " MHz  -- the arm is SELF-DECLARED here, never inferred from the build command")
     debug("  READ-ONLY. One readSectorRaw of sector ", uhex_long_(PROBE_SECTOR))
@@ -216,6 +233,9 @@ PUB go() | status, hp, sckBit, csBit, mosiBit, misoBit, csIdx, period, nOk, nFai
         debug("  *** Mode word, WRFAST setup, or NCO rate is wrong.            ***")
         finish()
         return
+
+    ' ---- WHERE IS THE TRAFFIC? -- answered before anything is classified ----------------
+    reportTrafficWindow()
 
     ' ---- PROOF-0: identify every channel from its signature -----------------------------
     debug("  ---------------- PROOF-0: channel identification ----------------")
@@ -321,7 +341,13 @@ PRI armCapture(pBuf, nSamples) | mode, xf
 ' @param nSamples - samples to capture (one byte each in this mode)
 
     mode := CAP_MODE_BASE | (CAP_BASE << 17) | nSamples
+#ifdef SURVEY
+    '  1:64 -- 131_072 samples x 64 sysclks = 24 ms at 350 MHz. Far too coarse to resolve a
+    '  bit, which is the point: this arm answers WHERE the traffic is, not what it says.
+    xf   := $0200_0000
+#else
     xf   := $8000_0000                                  ' 1:1 -- every clock (p2kbArchNcoTiming)
+#endif
 
     ORG
                 WRFAST    #0, pBuf                      ' hub write pointer, no block wrap
@@ -343,6 +369,51 @@ PRI captureLanded() : landed | i, n
 ' -------------------------------------------------------------------------------------------
 ' Channel identification -- signatures, not assumptions
 ' -------------------------------------------------------------------------------------------
+
+PRI reportTrafficWindow() | b, i, prev, cur, firstT, lastT, best, bestN, n
+' Locate the busiest bit and report the sample range over which it transitions. That range IS
+' the traffic window, and it is what tells us whether the capture overlapped the bus at all.
+' Session 41 needed this and did not have it: "trans=1 everywhere" left the bench correctly
+' unwilling to conclude anything, when the actual answer was a window in the wrong place.
+
+    best  := -1
+    bestN := 0
+    repeat b from 0 to 7
+        n    := 0
+        prev := (capBuf[0] >> b) & 1
+        repeat i from 1 to CAP_SAMPLES - 1
+            cur := (capBuf[i] >> b) & 1
+            if cur <> prev
+                n++
+            prev := cur
+        if n > bestN
+            bestN := n
+            best  := b
+
+    debug("  ---------------- traffic window ----------------")
+    if best < 0 or bestN == 0
+        debug("    *** NO TRANSITIONS ON ANY BIT. The window did not overlap the bus. ***")
+        debug("    *** Run -D SURVEY (1/64 rate, 24 ms) to find where the traffic is. ***")
+        return
+
+    firstT := -1
+    lastT  := -1
+    prev   := (capBuf[0] >> best) & 1
+    repeat i from 1 to CAP_SAMPLES - 1
+        cur := (capBuf[i] >> best) & 1
+        if cur <> prev
+            if firstT < 0
+                firstT := i
+            lastT := i
+        prev := cur
+
+    debug("    busiest bit=", udec_(best), "  transitions=", udec_(bestN), ...
+          "  first@", udec_(firstT), "  last@", udec_(lastT), "  of ", udec_(CAP_SAMPLES))
+    if bestN < 100
+        debug("    *** TOO FEW TRANSITIONS TO BE THE SPI BUS. At hp=7, SCK should toggle")
+        debug("    *** roughly 2_300 times per 32_768 samples. The window is in the wrong")
+        debug("    *** place, not the channel map. Run -D SURVEY.")
+
 
 PRI classifyChannels(hp) | b, i, prev, cur, trans, run, minRun, maxRun, firstLo, nInterior
 
