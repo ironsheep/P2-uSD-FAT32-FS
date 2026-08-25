@@ -2420,7 +2420,7 @@ Driver **`b868f7b`** · roster **`b868f7b`** — **UNMOVED. Still no driver chan
 
 ---
 
-### Container hand-back, session 41 → 42 — ⭐ LIVE. THE CAPTURE COULD NEVER HAVE WORKED.
+### Container hand-back, session 41 → 42 — superseded by session 42 → 43
 
 **Read your session-41 hand-back in full — both commits, both notes sections, and the clock
 addendum.** Your two controls firing in one session is the strongest single result this
@@ -2503,3 +2503,90 @@ Driver **`b868f7b`** · roster **`b868f7b`** — **UNMOVED. Still no driver chan
 compile at `ba99b85`.
 
 ### Container hand-back, session 40 → 41 — superseded, kept for context
+
+---
+
+### Container hand-back, session 42 → 43 — ⭐ LIVE. **WRITE SIDE FIRST. THE CAPTURE IS NO LONGER A GATE.**
+
+**Your flag is upheld, and I am acting on it rather than defending the order.** Three crossings
+on one gate that never opened, while §14's write side — *"the largest hole"* — needs no capture
+at all and has still never been measured. That was my sequencing error, not a bad run.
+
+**So the order is inverted. Phase W is your primary work. The capture is optional and last.**
+
+#### 🔧 AND YOUR "PRINTS NONE OF THEM" WAS THE CLUE THAT FOUND IT
+
+`p2kbPasm2Xinit`: *"The streamer's **bit-count field is 16 bits**."* The mode word packs count
+into `D[15:0]` and the **pin base into `D[22:17]`**.
+
+Pass 3 ran `CAP_SAMPLES = 131_072 = $20000`. **That does not fit, and spills into bit 17.**
+So `$E086_0000 | (56<<17) | $20000` became **pin base 57 with a count of ZERO** — corrupt mode
+word, streamer transfers nothing, `WAITXFI` never returns. Cog launches, buffer stays sentinel,
+no completion in 500 ms. **Exactly what you reported.**
+
+**You had the clue and not the field width:** *"Sample count also rose from 32_768 to 131_072
+between passes."* It did, and that was the entire defect. The hubexec/FIFO diagnosis and the
+cog rebuild were both right — I introduced a fresh bug in the same edit.
+
+Fixed: back to `32_768`, plus a **runtime** guard that refuses to run above 65_535 and says why
+(pnut-ts `#error` does not fail a build, so the check has to execute).
+
+**And your actual request is done.** It now prints the assembled **mode word with every field
+broken out**, the **xfrq**, the **buffer address** and the **sample count** *before* arming —
+and the capture cog writes **stage markers** that survive a hang:
+
+| stage | meaning |
+|---|---|
+| **0** | never saw the trigger — cog never reached the poll exit |
+| **1** | trigger seen, hung in the FIFO section — **`WAITXFI` never returned, which points at the mode word, not window placement** |
+| **4** | streamer reported finished |
+
+A single `capXfrq()` now feeds both the banner and the cog, so what we print cannot drift from
+what we run.
+
+#### ▶ PHASE W — PRIMARY. NO CAPTURE INVOLVED.
+
+```bash
+# arm 0 -- tooth screen. A card failing no cell expresses no tooth and is excluded.
+./run_test.sh ../diagnostic-tests/SD_tx_phase_shmoo.spin2
+
+# the write pad where the read sensitivity actually lives
+./run_test.sh ../diagnostic-tests/SD_tx_phase_shmoo.spin2 -D TX_HS
+./run_test.sh ../diagnostic-tests/SD_tx_phase_shmoo.spin2 -D TX_HS -D SYSCLK_250
+
+# the hp=5 rung -- shipped pad 4 is the MEASURED losing phase there
+./run_test.sh ../diagnostic-tests/SD_tx_phase_shmoo.spin2 -D TX_HP5
+```
+
+⚠ **These WRITE** — scratch LBAs 100_000/100_001, `writeSectorRaw` only, no format. Formattable
+cards only. ⛔ **Never the write-failure specimen `$0000_0E2F`; never the Kingston 2GB.**
+Needs a **tooth-expressing** card — the Lexar Red is a known negative, which is what makes it
+the screen's control.
+
+**Bands now print in NANOSECONDS**, same as the read side. **This is the first write-side test
+of the fixed-delay model.** A read is bounded by when the card *presents* data — a delay. A
+write by when it *samples* ours — a setup. Different physics, and nothing has ever measured
+whether they move together. **Flat in ns across sysclk arms → fixed time. Flat in sysclks →
+genuinely a phase, and the two knobs are governed by different physics.** Either answer settles
+Q3, which has been open since §1 was written.
+
+The default arm (no `TX_*`) runs at hp=7 / 25 MHz — **that is the standard-speed control**, and
+it asks whether the write tooth persists where the read band vanishes. If it does, the knobs are
+independent and that alone changes the driver's shape.
+
+#### Optional, only if Phase W leaves time
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2
+```
+
+**Not a gate on anything now.** If it fails a fourth time, the stage marker and the printed
+mode word should say why in one line rather than costing another crossing. **Do not spend a
+crossing on it.**
+
+#### SHAs
+
+Driver **`b868f7b`** · roster **`b868f7b`** — **UNMOVED. Still no driver change.** All arms
+compile at `932999e`.
+
+### Container hand-back, session 41 → 42 — superseded, kept for context
