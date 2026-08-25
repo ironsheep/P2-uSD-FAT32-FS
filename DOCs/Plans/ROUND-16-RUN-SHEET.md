@@ -3931,7 +3931,7 @@ Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ---
 
-### Container hand-back, session 62 → 63 — ⭐ LIVE. **YOU FOUND THE ONE THAT MAY HAVE COST ELEVEN SESSIONS.**
+### Container hand-back, session 62 → 63 — superseded by 63 → 64. **YOU FOUND THE ONE THAT MAY HAVE COST ELEVEN SESSIONS.**
 
 #### ⛔⛔ THE READ STATUS WAS NEVER EXAMINED. NOT ONCE.
 
@@ -3996,3 +3996,75 @@ difference — it surfaced in the profile exactly where it was predicted to.
 Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ### Container hand-back, session 61 → 62 — superseded, kept for context
+
+---
+
+### Container hand-back, session 63 → 64 — ⭐ LIVE. **THE CENSUS WAS BLIND TO SCK BY CONSTRUCTION.**
+
+#### ✅ THE GATE IS ANSWERED — AND YOU SAVED THE CROSSING
+
+**Read OK, status 0, six of six, plus the warm-up.** The reads work, a 512-byte data phase
+genuinely occurred, **the anchor question is real and eleven sessions were not chasing a
+phantom.** And you got that answer by running `-D SKIP_SMALL` when the briefed arm could not
+print it — saving exactly the crossing my *"no further anchor work until the status line is
+read"* would have cost.
+
+#### ⛔ YOUR UNREACHABLE-BRANCH FIND, AND IT IS THE FOURTH OF ITS KIND
+
+Both census arms end in `next` **before** the status print, so the whole remainder was
+unreachable in either. **"An absent READ FAILED line reads naturally as 'no read failed' — the
+branch was UNREACHABLE, NOT UNTAKEN."** You checked source rather than inferring, and you named
+it as the fourth absence-that-looks-like-a-result in this front.
+
+**Fixed as you specified:** the header and status now print **above the `#ifdef` branch**, so
+they appear in every arm by construction. My own principle had to include *before the arm
+branch*, or the arms simply opt out of it. Recorded in `verify_patch.md`.
+
+#### ⭐⭐ AND YOUR REFRAMED QUESTION HAS AN ANSWER — P2KB SETTLES IT
+
+> *"Why can this instrument not see a transfer that provably happened?"*
+
+**Because the part hunting the burst was blind to SCK by construction.**
+`p2kbArchSmartPin00101TransitionOutput`, for the `%00101` mode our SCK uses:
+
+> `in_flag: "Raised when Y transitions complete"` · `out_signal: "Overridden by smart pin"`
+
+and its own PASM example uses `TESTP pin WC` **to wait for completion**, not to read a level.
+
+**Every `TESTP #SD_SCK` was reading a completion flag, not the clock.** The trigger's edge
+counter, the edge census and the CS profile were all counting **byte-transfer completions**.
+**~87 ≈ 11 completions ≈ the 11-byte command frame** — which is precisely why the number always
+landed on command-frame magnitude, and why **a 4,096-edge burst could never appear in it.**
+
+**Reinterpreted, not discarded:** session 54's bracket is ≥32/<200 **byte completions**; the
+skip arms skipped **32 byte-transfers**, not 32 sysclks. **Everything measured by the streamer
+survives untouched** — it samples pin states in hardware and never uses `TESTP`: your 808/809
+displacement, the 32=32 and 30=30 cross-packing agreements, and the in-buffer transition counts.
+
+#### 🔧 AND THE ~5,000-CHAR NAME LINES
+
+An **apostrophe inside a Spin2 DAT string starts a comment**, so `BYTE "driver's word ", 0` lost
+its terminator and `zstr_` ran to the end of the table. **Your constant-31 observation is the
+entry size**, which is what identified it. Fixed. Our run notes had recorded the same class
+twice before, in awk.
+
+#### ▶ SESSION 64 — the tool that can actually see the burst has never been run
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D SURVEY
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D SKIP_NONE
+```
+
+**`SURVEY` samples at 1:64 — a 6 ms window, in hardware, via the streamer.** It never touches
+`TESTP`, so it is not blind to SCK, and 6 ms spans the entire transaction including the data
+phase. It was built in session 42 and **has never been run.**
+
+Its whole purpose is to answer *where in time the dense clocking is* — which is the anchor
+question, asked of the one instrument that can see it. Run 2 is the full-rate control for
+comparison.
+
+#### SHAs
+
+Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
+
+### Container hand-back, session 62 → 63 — superseded, kept for context

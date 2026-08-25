@@ -125,3 +125,22 @@ manufactures a research programme.
 **The rule:** every device call that returns a status has that status **examined and printed**,
 in instruments as much as in shipped code. Where a status can invalidate the whole measurement,
 print it **before** the measurement, not after.
+
+---
+
+## Two more this instrument paid for
+
+**An apostrophe inside a Spin2 DAT string starts a comment.** `BYTE "driver's word ", 0` — the
+`, 0` is commented out, so the string has **no terminator** and `zstr_` runs to the end of the
+whole table. The bench spotted it as ~5,000-char lines falling by a constant **31**, which is
+exactly the entry size. This project's run notes had already recorded the same class twice, in
+awk.
+
+**A `#ifdef` arm that ends in `next` makes everything after it unreachable.** Both census arms
+ended with `next` *before* the read-status print, so the status could not print in either — and
+**an absent "READ FAILED" line reads naturally as "no read failed."** The branch was
+**unreachable, not untaken.** That was the *fourth* time this front produced an absence that
+looked like a result.
+
+**The rule:** anything that must be reported in every arm must print **before the arm branch**,
+not merely early in the body. "Print the status first" has to include *first of all*.
