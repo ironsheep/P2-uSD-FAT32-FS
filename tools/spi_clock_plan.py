@@ -133,8 +133,95 @@ def point(mhz):
     print("\n  Reachable is arithmetic. Characterised is measurement. Read both columns.")
 
 
+def tradeoff(mhz, span=40):
+    """Nearby clocks, and what each one trades.
+
+    *** THE TWO RUNGS ARE OPTIMISED BY OPPOSITE PROPERTIES OF SYSCLK. *** The default rung
+    wants a multiple of 50 so 25 MHz lands exactly -- a sawtooth. The high-speed rung wants
+    sysclk as high as it will go, since it is always sysclk/8 -- monotonic. So a designer can
+    deliberately give up a little of the 25 MHz rung to buy a better high-speed rung, and
+    whether that is a good trade depends on something outside this arithmetic entirely:
+
+      * SHIPS WITH A KNOWN CARD THAT NEGOTIATES -> you run in high speed nearly always. The
+        default rung matters only for init and fallback. FAVOUR THE HIGH-SPEED RUNG.
+      * FIELD-REPLACEABLE / ANY CARD -> 17 of the 35 cards surveyed never negotiate, so the
+        default rung IS your throughput for half the population. FAVOUR THE 25 MHz LANDING.
+
+    Neither is the right answer in general, which is why both columns are shown and neither
+    is scored.
+    """
+    lo, hi = max(100, int(mhz - span)), int(mhz + span)
+    print("Trade-off window around %g MHz\n" % mhz)
+    print("  sysclk   default rung    %%ideal   high-speed rung   vs %g MHz" % mhz)
+    print("  ------   -------------   ------   ---------------   ---------")
+    _, fd0 = rung(mhz * 1e6, DEFAULT_CEIL)
+    _, fh0 = rung(mhz * 1e6, HS_CEIL)
+    for s_ in range(lo, hi + 1, 10):
+        sy = s_ * 1e6
+        hpd, fd = rung(sy, DEFAULT_CEIL)
+        hph, fh = rung(sy, HS_CEIL)
+        here = "  <-- you" if s_ == int(mhz) else ""
+        print("  %3d MHz  %6.3f (hp%d)   %5.1f%%   %6.3f (hp%d)    def %+5.1f%%  HS %+5.1f%%%s"
+              % (s_, fd / 1e6, hpd, fd / DEFAULT_CEIL * 100, fh / 1e6, hph,
+                 (fd - fd0) / fd0 * 100, (fh - fh0) / fh0 * 100, here))
+    print()
+    print("  Which column to favour is NOT an arithmetic question:")
+    print("    ships with a KNOWN card that negotiates -> favour the high-speed rung")
+    print("    ANY card / field-replaceable            -> favour the 25 MHz landing,")
+    print("                                               17 of 35 cards never negotiate")
+
+
+def candidates(mhz_list):
+    """Annotate a candidate set the DESIGNER brings.
+
+    *** WE CANNOT BUILD THE VIDEO TABLE AND SHOULD NOT TRY. *** Which sysclks are available
+    depends on the resolution and how pixel-accurate the timing has to be, it varies per
+    design, and it is not this project's domain. What IS stable is the SD-side desirability
+    of any given clock -- so the useful shape is: the designer brings the clocks their video
+    already permits, and this says which of them are good for the card, and why.
+
+    No single score is emitted. Two designs with the same candidate set can correctly choose
+    differently depending on whether their cards negotiate, so scoring would quietly pick one
+    design's answer for everyone.
+    """
+    print("SD-side assessment of a designer-supplied candidate set\n")
+    print("  sysclk   default rung     %ideal  hp   high-speed rung   flags")
+    print("  ------   --------------   ------  --   ---------------   -----")
+    for mhz in mhz_list:
+        sy = mhz * 1e6
+        hpd, fd = rung(sy, DEFAULT_CEIL)
+        hph, fh = rung(sy, HS_CEIL)
+        f = []
+        if fd < DEFAULT_CEIL - 1e3 and hpd == HP_FLOOR:
+            f.append("*** 25 MHz UNREACHABLE (hp floor) ***")
+        elif abs(fd - DEFAULT_CEIL) < 1e3:
+            f.append("exact 25 MHz")
+        else:
+            f.append("25 MHz not exact (-%.1f%%)" % (100 - fd / DEFAULT_CEIL * 100))
+        st, _ = pad_state(hpd)
+        if st == "LOSES":
+            f.append("*** DEFAULT RUNG ON A MEASURED-LOSING WRITE PAD ***")
+        elif st == "UNCHARTED":
+            f.append("default-rung pad uncharted")
+        else:
+            f.append("default-rung pad characterised")
+        if pad_state(hph)[0] == "UNCHARTED":
+            f.append("HS pad uncharted (true at every sysclk today)")
+        print("  %6.6g   %6.3f MHz (hp%d)  %5.1f%%  %-2d   %6.3f MHz (hp%d)   %s"
+              % (mhz, fd / 1e6, hpd, fd / DEFAULT_CEIL * 100, hpd, fh / 1e6, hph, "; ".join(f)))
+    print()
+    print("  Choosing between them is NOT arithmetic -- see --trade. Briefly:")
+    print("    known card that negotiates -> take the highest sysclk, the HS rung is sysclk/8")
+    print("    any card / field-replaceable -> take an exact 25 MHz landing; 17 of 35 never negotiate")
+    print("    either way -> prefer a CHARACTERISED hp for the rung you will actually live on")
+
+
 if __name__ == "__main__":
-    if len(sys.argv) > 1:
+    if len(sys.argv) > 2 and sys.argv[1] == "--candidates":
+        candidates([float(a) for a in sys.argv[2:]])
+    elif len(sys.argv) > 2 and sys.argv[1] == "--trade":
+        tradeoff(float(sys.argv[2]))
+    elif len(sys.argv) > 1:
         point(float(sys.argv[1]))
     else:
         table()
