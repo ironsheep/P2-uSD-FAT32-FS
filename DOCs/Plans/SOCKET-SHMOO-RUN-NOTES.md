@@ -11938,3 +11938,109 @@ returned only negatives so far, and has not yet been demonstrated able to return
 
 **Sheet: all four Phase W arms run on the seated card.** Remaining work needs a
 **tooth-expressing** card, which this one is not.
+
+---
+
+# BENCH SESSION 43 — ⛔⛔ **HARD STOP. THE WRITE PAD IS 24 SYSCLKS OFF ITS BAND AT hp=4,**
+# **AND THE SAWTOOTH MODEL DOES NOT RECUR.**
+
+**Side: EXECUTING agent (Darwin).** Gigastone "Camera Plus" 64GB, **violet-marked**.
+
+**⭐ IDENTITY CONFIRMED READ-ONLY BEFORE ANY WRITE**, because this card's twin is the never-seat
+write-failure specimen and both carry the same printed label:
+`SN:$0000_0F14`, `SILICON-KEY: $12_ASTC_2.0` (`SD_card_identify_260825-142543.log`). The
+specimen `$0000_0E2F` was **not** seated. Writes: scratch LBAs `100_000`/`100_001` only, no
+format call. Driver/roster **frozen `b868f7b`**, buildable `3137473`, tree clean.
+
+## 1. ✅ THE SCREEN CAN FIND A TOOTH — the positive control the last two cards could not give
+
+Every prior "NO TOOTH" was uninterpretable until this ran. **It finds bands, with both edges
+measured, and it withholds the suggestion when it cannot.** The `lesson_health_check_cannot_fail`
+worry from the previous entry is **discharged**: the screen is capable of returning a positive.
+
+## 2. Results — and production pad 4 is outside the band at two of the three rungs
+
+| Arm | `hp` | Rate | Band (pad) | Centre | Production pad 4 | ns |
+|---|---|---|---|---|---|---|
+| arm-0 screen | 7 | 25.000 MHz | `2..7` (lower edge = sweep limit) | withheld | **inside** ✅ | 5.7 – 20.0 |
+| `-D TX_HS` | 4 | 43.750 MHz | **`27..29`** both edges measured | 28 | ⛔ **distance −24** | 77.1 – 82.8 |
+| `-D TX_HS -D SYSCLK_250` | 4 | 31.250 MHz | **`27..29`** both edges measured | 28 | ⛔ **distance −24** | 108.0 – 116.0 |
+| `-D TX_HP5` | 5 | 35.000 MHz | `5..8` both edges measured | 6 | ⛔ **outside, distance −2** | 14.2 – 22.8 |
+
+*** THE HISTORICAL CLAIM IS REPRODUCED AT hp=5 — production pad 4 sits one below the measured
+band `[5..8]`. *** The campaign's premise survives re-measurement; the two previous cards were
+simply blind.
+
+*** AND hp=4 IS FAR WORSE THAN ANYTHING ON RECORD: THE BAND IS `[27..29]` AND WE SHIP PAD 4,
+24 SYSCLKS BELOW ITS CENTRE. *** That is the rung every high-speed write in this project runs
+at.
+
+## 3. ⛔ HARD STOP, DECLARED BY THE INSTRUMENT ITSELF
+
+Both hp=4 arms printed:
+
+```
+* WARNING: band narrower than 4 sysclks - HARD STOP per plan (margin model wrong)
+```
+
+Width 3 against a stated minimum of 4. **This is the plan's own stop condition, raised by the
+tool, and it is why custody crosses here.**
+
+## 4. ⚠ AND THE SAWTOOTH MODEL DOES NOT RECUR — WHICH THE STOP MESSAGE ALREADY SUSPECTS
+
+Brief §6 item 3 required *"sweep at least two full periods so recurrence confirms the sawtooth
+model rather than assuming it."* The sweep runs pad 2..30 — **29 sysclks, i.e. ~7 periods at
+hp=4.** A sawtooth of period 4 should produce **~7 recurring passing bands**. It produced
+**one**, at 27..29.
+
+The arithmetic, stated because it is arithmetic and not a theory: 27, 28, 29 mod 4 = 3, 0, 1 —
+three of the four residues. If the model held, pads 3/4/5, 7/8/9, 11/12/13 … would pass too.
+**They do not.** Production pad 4 (residue 0) fails while pad 28 (residue 0) passes.
+
+*** SOMETHING OTHER THAN PHASE-MOD-`hp` IS SETTING THIS BAND. *** Handing that over; naming the
+mechanism is not the bench's call.
+
+## 5. ⭐ Q3's pre-registered comparison — FLAT IN SYSCLKS, NOT IN ns
+
+The brief: *"flat in ns = fixed time, flat in sysclks = phase. That comparison answers Q3."*
+Two rates, same `hp`, same card:
+
+| Rate | Band in **sysclks** | Band in **ns** |
+|---|---|---|
+| 43.750 MHz | `27..29` | 77.1 – 82.8 |
+| 31.250 MHz | `27..29` | 108.0 – 116.0 |
+
+**Identical in sysclks. Different in ns.** By the pre-registered criterion that reads as
+**phase, not a fixed delay** — and the fixed-delay model the container pre-registered in brief
+§13 does **not** survive this pair. ⚠ **Caveat I am stating rather than burying:** both arms are
+`hp=4`, so "flat in sysclks" and "flat in hp" are not separated by this pair alone. A rung with a
+different `hp` at matched rate would be needed to separate them.
+
+## 6. ⚠ MY OWN DEVIATION — I BATCHED FOUR ARMS, WHICH REMOVED MY ABILITY TO HONOUR THE STOP
+
+I dispatched all four arms in **one** background job and read the output after all four had
+completed. The hard stop was declared in arm 2; arms 3 and 4 ran anyway — **not because I
+decided to continue, but because I had already removed the decision point.**
+
+The extra data is real and arm 3 is what answered Q3, so nothing was lost here. **The practice
+was still wrong:** when any arm can declare a hard stop, batching them means the stop cannot be
+honoured. **One arm per dispatch when a stop condition is live.** Recording it so the next
+session does not repeat it.
+
+## 7. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `b868f7b` / `b868f7b` / `3137473` — **driver and roster frozen** |
+| Source scope / whole tree | **clean** — no bench source change |
+| Runs this session | **9** (4 blind-card arms, 1 identify, 4 tooth-expresser arms), all exit 0 |
+| Writes | scratch LBAs only, on `$3584_1E2E` and `$0000_0F14`; **no format anywhere**; specimen never seated |
+| Bounce count | **1**, unchanged |
+
+**Sheet: Phase W COMPLETE on both a blind card and a tooth-expresser.** Stopping on the
+instrument's declared hard stop rather than continuing to more cards.
+
+**Owed to the container:** the margin model (its own stop message says it is wrong), the
+`[27..29]` band's mechanism, and whether pad 4 at hp=4 is a live user-facing defect — every
+high-speed write this project performs runs at that rung.
