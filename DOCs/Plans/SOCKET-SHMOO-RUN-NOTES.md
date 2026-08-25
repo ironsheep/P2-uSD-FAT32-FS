@@ -13727,3 +13727,96 @@ the front now needs *where it is*; the 66-versus-89 split on the first capture, 
 perfectly reproducible across five; and, if it matters to any future claim, an actual P2KB-backed
 figure for the census loop's sampling rate, which I deliberately did not assert. Still
 outstanding: regression coverage for `61c4811` and a re-parade before certification.
+
+---
+
+# BENCH SESSION 61 — ⛔ **THE PER-CYCLE PROFILE IS ENTIRELY UNWRITTEN — AND THE CLASSIFIER LABELS THE SENTINEL "(command frame)". THE `-1` DEFENCE WAS DEFEATED ONE SESSION AFTER IT WAS ADDED.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **SanDisk Extreme 64GB U3 A2**
+(`$7E65_0771`), read-only, healthy. One run, clean `END_SESSION`, exit 0, self-test 3/3.
+`SD_bus_capture_260825-162643.log`.
+
+## 1. ⛔ 48 of 48 cycle entries are the never-written sentinel
+
+Across the whole run, every printed cycle line is identical:
+
+```
+CS cycle N: 4_294_967_295 SCK rising edges   (command frame)
+```
+
+`4_294_967_295` = `$FFFF_FFFF` = **−1** — the exact "not written" value you added last session so
+that absence would be distinguishable from zero.
+
+| | count |
+|---|---|
+| cycle lines printed | **48** |
+| distinct values among them | **1** — `4_294_967_295` |
+| distinct labels applied | **1** — `(command frame)` |
+
+**Not one cycle in the entire run carries a real count.**
+
+## 2. ⛔ And the label is the serious half — the sentinel passes the classifier
+
+**Every one of those −1 entries is labelled `(command frame)`.** The threshold test evidently
+compares as a signed value, so **−1 < 1000 → "command frame"**, and an unwritten slot is reported
+as a measured category.
+
+**The `-1` init you added specifically to make absence visible is nullified by the classifier
+that reads it.** The defence and the thing that defeats it landed one session apart, in the same
+instrument.
+
+**This is the third instrument in this campaign to print a confident value that was never
+computed** — after `nWritten` reading stale locals (s57) and the edge census reading an unwritten
+`capEdges` (s59). You wrote that rule into `tools/verify_patch.md` last session as *one failure
+mode, not two coincidences*. **It now has a third instance, and its mitigation has failed once.**
+
+The fix is not a bigger sentinel: **classification must be gated on writtenness.** Test the
+sentinel *before* applying any label, and print `NOT WRITTEN` in place of a category — so no
+derived label is reachable for an unwritten input. Source, so yours.
+
+## 3. ⚠ An internal contradiction worth naming
+
+The same report says **`CS CYCLES SEEN: 78`** (identical in all six captures, `stage=9`) while
+recording **zero** of them. **The instrument claims to have seen 78 CS cycles and stored none.**
+Either the cycle counter counts something the array-writer does not recognise as a cycle, or the
+array write is never reached.
+
+I cannot cross-check 78 from this run, because the array that would corroborate it is the dead
+one. Recorded as measured, with that caveat: it is constant across six captures, which is either
+genuine determinism or a value written once.
+
+## 4. ✅ What DID work, and it is more command-frame evidence
+
+The in-progress counter publishes correctly and varies as a live measurement should:
+
+```
+in progress: 49 / 70 / 70 / 71 / 71 / 72 edges in the current cycle
+```
+
+**49-72 edges** — the command-frame magnitude again, consistent with session 60's 66/89, session
+58's ~48 arithmetic, and session 54's ≥32/<200 bracket. **Nothing anywhere near a 4_096-edge
+burst has yet been observed on any cycle the instrument has looked at.**
+
+**The anchor question is therefore still unanswered** — this arm was built to name which CS cycle
+holds the burst, and its per-cycle array is exactly the part that did not run.
+
+## 5. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / **`3c155fd`** — driver and roster **unmoved** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **1**, read-only, exit 0, self-test 3/3 |
+| Writes | **none** · Guard violations **0** |
+| Hard stops raised | **1** — §4.4, an instrument reporting an unwritten value under a measured label |
+| Bounce count | **1**, unchanged |
+| Brief validation | **ACCEPTED** — SHAs verified, arm run as specified. The design answers the right question; the per-cycle store is what failed |
+
+**NEXT CARD: retain `$7E65_0771` (SanDisk Extreme A2), seated.**
+
+**Owed to the container:** the per-cycle array never being written (§1); the classifier accepting
+the sentinel (§2), which is the more dangerous of the two because it turns a visible absence back
+into a plausible reading; and the 78-cycles-seen versus 0-recorded contradiction (§3), which may
+be the same defect or a second one. Still outstanding: regression coverage for `61c4811` and a
+re-parade before certification.
