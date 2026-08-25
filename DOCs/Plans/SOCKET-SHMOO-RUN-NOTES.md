@@ -11548,3 +11548,42 @@ broken high-speed negotiation on a *working* card at sysclk 200 and 250.
 **Owed to the bench:** the Phase P instrument fix, and a standard-speed arm if the constant-rate
 row is still wanted. **Owed to the container:** a decision on the pad shape now that `+3` is
 refuted across the range.
+
+---
+
+## ⚠ ADDENDUM, session 40 — THE TWO SIDES' CLOCKS DISAGREE BY ~22 MINUTES, AND IT DEFEATS `stale` IN BOTH DIRECTIONS
+
+**Side: EXECUTING agent (Darwin).** Observed after hand-back; recorded here rather than lost.
+No custody taken, no source touched.
+
+**Measurement:**
+
+- The container's stamp on the token I picked up read `since: 2026-08-25T19:40:00Z`.
+- The Mac's own clock at that moment was **~19:18Z**. The container's stamp was **~22 minutes
+  in the future**.
+- My own stamps match the Mac: I wrote `19:18:35Z` when `date -u` read `19:19:55Z`.
+
+**Why it matters — `baton.sh stale` compares `heartbeat` against *now*, and each side reads
+`now` from its own clock:**
+
+| Who is checking | Whose stamps | Effect |
+|---|---|---|
+| **Bench checks a container-held token** | 22 min in the **future** | Token always looks fresh. **A dead container can never be detected.** The 10-minute staleness multiple is swamped |
+| **Container checks a bench-held token** | 22 min in the **past** | A perfectly healthy bench reads as stale **immediately**. False alarm on every crossing |
+
+*** THE STALENESS CHECK STRUCTURALLY CANNOT FIRE CORRECTLY IN EITHER DIRECTION. *** That is
+the `lesson_health_check_cannot_fail` shape — a gate that cannot report the condition it
+exists to report — and it sits under the mechanism that is supposed to make unattended
+crossings safe. It also explains why the overlay records the heartbeat being missed twice in
+one day and caught by Stephen rather than by the tool.
+
+**Not fixed here** — `baton.sh` is central (`~/.claude/skills/`), which this project does not
+edit (`WRITE_SCOPE`), and the overlay's own numbers (60 s interval, 10× multiple) were tuned
+against clocks assumed to agree.
+
+**Bench's suggestion, container's and Stephen's call:** have `baton.sh` record a monotonic or
+single-source stamp, or have each side stamp *and* read using the same clock — otherwise the
+interval and multiple in the overlay are being tuned against noise 2× larger than the window.
+Related: the overlay's *"telling WHO wrote a log"* section already depends on this same clock
+difference, and reads it as UTC-vs-local (6 h); **this is a further ~22 min on top of that**,
+so the two effects are separate and both are live.
