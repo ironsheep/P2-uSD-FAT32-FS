@@ -12044,3 +12044,95 @@ instrument's declared hard stop rather than continuing to more cards.
 **Owed to the container:** the margin model (its own stop message says it is wrong), the
 `[27..29]` band's mechanism, and whether pad 4 at hp=4 is a live user-facing defect — every
 high-speed write this project performs runs at that rung.
+
+---
+
+# BENCH SESSION 44 — THE A/B — 🔴 **THE REORDER IS REFUTED. BUT THE SAWTOOTH IS ALIVE AT hp=5.**
+
+**Side: EXECUTING agent (Darwin).** Gigastone Camera Plus `$0000_0F14` (violet), PSN live-read in
+all four arms. **One arm per dispatch**, per my session-43 deviation note — so each hard stop was
+seen before the next arm was launched. Writes: scratch LBAs only, no format. Specimen never seated.
+
+**⚠ DRIVER SHA MOVED `b868f7b` → `61c4811`, declared deliberate by the container. I verified the
+claim before running on it** rather than relaying it: `tx_wypin_early LONG 0` (default FALSE),
+`debugSetTxWypinEarly()` documented *"Production applications must NOT call this."* **And arm 1
+reproduced session 43's band bit-for-bit — `[27..29]`, centre 28, distance −24 — which is the
+empirical half of "shipped behaviour byte-identical."** Roster unmoved at `b868f7b`.
+
+## 1. The complete A/B
+
+| Rung | **Order A — shipped** | **Order B — WYPIN early** |
+|---|---|---|
+| hp=7, 25.000 MHz *(session 43)* | band `2..7`, **pad 4 inside** ✅ | not run |
+| hp=4, 43.750 MHz | single island `27..29`, **no recurrence**, pad 4 **−24** | ⛔ **NO PASSING BAND** |
+| hp=5, 35.000 MHz | ⭐ **clean sawtooth, period 5**, pad 4 **losing** | ⛔ **NO PASSING BAND** |
+
+*** ORDER B PRODUCES NO CORRECT WRITE AT ANY PAD, AT EITHER RUNG. The reorder is not the fix —
+it is strictly worse everywhere it was measured. *** Both order-B arms raised the plan's own
+`NO PASSING BAND FOUND - HARD STOP`.
+
+**Neither pre-registered outcome occurred.** The sheet enumerated *"sawtooth returns + pad 4
+viable"* (ordering is the mechanism) and *"single island near 28"* (it is not). Order B gave a
+**third** result — total loss — which the pre-registration did not anticipate.
+
+## 2. ⭐ AND THE HEADLINE THE A/B ALMOST BURIED: hp=5 ORDER A IS A TEXTBOOK SAWTOOTH
+
+Per-pad, hp=5, shipped order — `SHIFTED-LATE` at:
+
+```
+pad 4, 9, 14, 19, 24, 29      <- every 5 pads, six times across the sweep
+```
+
+**Period exactly 5. Residue ≡ 4 (mod 5). Six recurrences, no exceptions.** That is the
+documented `hp=5 → residue 4` reproduced precisely, and **production pad 4 is one of the
+losing phases.** The historical claim the campaign rests on is now confirmed with its full
+periodic structure, not just a single failing point.
+
+**Contrast with hp=4 order A: ~7 periods swept, ONE island, no recurrence.** The two rungs
+behave qualitatively differently, and that asymmetry is now firmly established rather than
+suspected.
+
+## 3. What the mechanism got right, and what it did not
+
+The container's pad-4 predictions under shipped order were **three for three**:
+
+| Rung | Predicted | Measured |
+|---|---|---|
+| hp=7 | pad 4 safe (WYPIN ~6 < 7) | ✅ inside `2..7` |
+| hp=5 | pad 4 losing (~6 > 5) | ✅ losing, residue 4 |
+| hp=4 | pad 4 far outside (~6 > 4) | ✅ −24 from centre |
+
+**The diagnosis predicts the symptom at every rung. The proposed remedy makes it worse.** Those
+are separable, and I am handing both over without reconciling them — that is the container's.
+
+## 4. ⚠ Instrument note — the summary line HIDES the recurrence it was asked to confirm
+
+At hp=5 order A the tool prints `PASSING BAND: pad 5..8 … centre=6 … SUGGESTED DAT DEFAULT: 6`.
+But **the passing set is not `5..8`** — it is *every pad except residue 4 mod 5*. `5..8` is
+merely the largest contiguous run between two teeth, and its "centre" is the centre of one gap,
+not of a band.
+
+Brief §6 item 3 asked for **two full periods so recurrence confirms the sawtooth model**. The
+per-pad data confirms it beautifully; the **summary line does not express it**, and a reader
+taking `centre=6` at face value would be reading a gap midpoint as a design constant. Suggest
+the summary detect periodicity and report *period + losing residue* when the failures recur.
+
+## 5. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | **`61c4811`** / `b868f7b` / `61c4811` — **driver MOVED, declared, verified default-off** |
+| Source scope / whole tree | **clean** — no bench source change |
+| Runs this session | **4**, one per dispatch, all exit 0, PSN live-read |
+| Writes | scratch LBAs `100_000`/`100_001` on `$0000_0F14` only; no format; specimen never seated |
+| Hard stops raised | **2** (both order-B arms), each seen before the next arm launched |
+| Bounce count | **1**, unchanged |
+
+**Sheet: COMPLETE.** All four A/B arms run.
+
+**Owed to the container:** the reorder is refuted, so the remedy is open; why hp=4 has no
+recurrence while hp=5 has a clean one; and — still outstanding from session 43 — **whether pad 4
+at hp=4 is a live user-facing defect**, since every high-speed write this project performs runs
+at that rung. **Also still owed by the container's own note:** regression coverage for
+`61c4811` and a re-parade before any certification.
