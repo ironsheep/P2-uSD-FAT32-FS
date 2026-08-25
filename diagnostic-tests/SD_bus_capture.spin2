@@ -210,6 +210,22 @@ CON
     SCK_EDGE_SKIP = 200
 #endif
 
+    ' How many CS falls to let pass before arming. 1 = the first fall (all sessions to date).
+#ifdef ARM_CS2
+    CS_ARM_NTH = 2
+#elseifdef ARM_CS3
+    CS_ARM_NTH = 3
+#else
+    CS_ARM_NTH = 1
+#endif
+
+    ' Histogram resolution. 64 sub-divides the single block known to contain everything.
+#ifdef BLOCKS_64
+    N_BLOCKS = 64
+#else
+    N_BLOCKS = 8
+#endif
+
     CS_PROFILE_MAX = 8
 
     CAND_COUNT = 6
@@ -289,7 +305,8 @@ PUB go() | status, hp, sckBit, csBit, mosiBit, misoBit, csIdx, period, nOk, nFai
     ' take would otherwise be invisible -- the same trap the sysclk arms hit, where a
     ' _CLKFREQ change also left the size unchanged.
     debug("  capture base=", udec_(CAP_BASE), "  samples=", udec_(CAP_SAMPLES))
-    debug("  SCK_EDGE_SKIP = ", udec_(SCK_EDGE_SKIP), "   xfrq = $", uhex_long_(capXfrq()))
+    debug("  SCK_EDGE_SKIP = ", udec_(SCK_EDGE_SKIP), "   xfrq = $", uhex_long_(capXfrq()), ...
+          "   CS_ARM_NTH = ", udec_(CS_ARM_NTH), "   N_BLOCKS = ", udec_(N_BLOCKS))
     debug("  SYSCLK = ", udec_(CLKFREQ / 1_000_000), " MHz  -- the arm is SELF-DECLARED here, never inferred from the build command")
     debug("  READ-ONLY. One readSectorRaw of sector ", uhex_long_(PROBE_SECTOR))
     debug("  This instrument OBSERVES. It configures no pin and drives nothing.")
@@ -626,9 +643,27 @@ PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, stageAddr, edgeAd
               MOV       tmp, #1                 '  1 = software trigger seen
               WRLONG    tmp, stageAddr
 
+              '  *** ARM ON THE Nth CS FALL, NOT ALWAYS THE FIRST. ***
+              '  Session 67 exhausted the rate axis: four rungs -- 1:1, 1:4, 1:8, 1:64 -- and
+              '  none shows dense clocking, while readSectorRaw returns 0 on every candidate so
+              '  512 bytes provably moved and >=4_096 SCK cycles provably occurred. The transfer
+              '  is real and none of those windows contains it, so the open variable is WHEN the
+              '  capture watches, not how fast.
+              '
+              '  Session 62 measured TWO CS cycles per transaction. This capture is ONE-SHOT and
+              '  has always armed on the FIRST fall. If the data phase belongs to the second, a
+              '  window anchored on the first can close before it begins -- and every rate in the
+              '  ladder would miss it identically, which is exactly the pattern observed.
+              MOV       csIdx, #CS_ARM_NTH
 .cswait       TESTP     #SD_CS                   wc  '  C = pin state; CS is active LOW
-      if_nc   JMP       #.gotcs
-              DJNZ      csWait, #.cswait
+      if_nc   JMP       #.csfell
+              MOV       prevSck, #0                  '  CS high: re-arm the fall detector
+              JMP       #.csnext
+.csfell       TJNZ      prevSck, #.csnext            '  already low: not a NEW fall
+              MOV       prevSck, #1
+              DJNZ      csIdx, #.csnext              '  counted one fall; is it the Nth?
+              JMP       #.gotcs
+.csnext       DJNZ      csWait, #.cswait
               MOV       tmp, #2                 '  2 = CS NEVER FELL -- bus was never selected
               WRLONG    tmp, stageAddr
               JMP       #.finish
@@ -1202,10 +1237,14 @@ PRI blockHistogram(nBytes, ch, nChan, sampPerByte) | blk, i, lo, hi, prev, cur, 
 
     if ch < 0 or nBytes < 64
         return
-    debug("    transitions per block (8 blocks of ", udec_(nBytes / 8), " bytes):")
-    repeat blk from 0 to 7
-        lo := (nBytes / 8) * blk
-        hi := lo + (nBytes / 8) - 1
+    ' Block count is selectable. Session 67: at 1:64 ALL activity is in block 0 of 8, and that
+    ' one block spans 749 us -- the whole transaction. Sub-dividing it at a rate whose window
+    ' certainly covers the transaction is only a loop bound, and it looks inside the one place
+    ' everything is known to be.
+    debug("    transitions per block (", udec_(N_BLOCKS), " blocks of ", udec_(nBytes / N_BLOCKS), " bytes):")
+    repeat blk from 0 to N_BLOCKS - 1
+        lo := (nBytes / N_BLOCKS) * blk
+        hi := lo + (nBytes / N_BLOCKS) - 1
         n  := 0
         if nChan == 1
             '  serial packing: unpack MSB-first within each byte
@@ -1223,7 +1262,8 @@ PRI blockHistogram(nBytes, ch, nChan, sampPerByte) | blk, i, lo, hi, prev, cur, 
                 if cur <> prev
                     n++
                 prev := cur
-        debug("      block ", udec_(blk), " (+", udec_(lo), "): ", udec_(n), " transitions")
+        if n > 0 or N_BLOCKS <= 8
+            debug("      block ", udec_(blk), " (+", udec_(lo), "): ", udec_(n), " transitions")
 
 
 PRI dumpRaw(nBytes) | i, ln

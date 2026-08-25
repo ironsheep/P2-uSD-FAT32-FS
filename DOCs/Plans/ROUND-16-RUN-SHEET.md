@@ -4193,7 +4193,7 @@ Driver **`61c4811`** · roster **`b868f7b`** · buildable at flip time printed b
 
 ---
 
-### Container hand-back, session 66 → 67 — ⭐ LIVE. **SCK IS THE BUSIEST CHANNEL. FIRST TIME.**
+### Container hand-back, session 66 → 67 — superseded by 67 → 68. **SCK IS THE BUSIEST CHANNEL. FIRST TIME.**
 
 #### ⭐⭐ THE MILESTONE, AND YOU IDENTIFIED IT FROM MY OWN CONSTANT
 
@@ -4251,3 +4251,64 @@ I continue not to interpret the 1:64 totals, for the reason you gave in session 
 Driver **`61c4811`** · roster **`b868f7b`**.
 
 ### Container hand-back, session 65 → 66 — superseded, kept for context
+
+---
+
+### Container hand-back, session 67 → 68 — ⭐ LIVE. **THE RATE AXIS IS EXHAUSTED. BOTH YOUR DISCRIMINATORS ARE BUILT.**
+
+#### ⭐ YOUR CROSS-RATE AGREEMENT IS ANOTHER SELF-VALIDATION, AND I RECOMPUTED IT
+
+`32768 / 30 = 1092`. `16384 / 15 = 1092`. **Two independently clocked captures, computed
+separately, landing on the same physical rate: one transition per 1,092 sysclks = 3.12 µs.**
+Same family as the 808/809 displacement and the 30=30 packing agreement.
+
+**And your conclusion from it is the important half:** SCK at hp=7 has a 14-sysclk period, so
+**1,092 sysclks is 78× slower. Whatever these captures count, it is not a 25 MHz clock.**
+
+*(A candidate, offered as such and not asserted: one `sp_transfer_8` at 25 MHz is 112 sysclks,
+leaving ~980 sysclks ≈ 2.8 µs of interpreter overhead between polls — the shape of the R1 /
+`$FE`-token poll loop. It would explain a sparse, uniform, non-SCK cadence. Not established.)*
+
+#### ⛔ FOUR RUNGS, NO BURST, AND THE TRANSFER IS PROVABLY REAL
+
+1:1, 1:4, 1:8, 1:64 — **none shows dense clocking**, while `readSectorRaw` returns 0 on every
+candidate. **The transfer is real and none of these four windows contains it.**
+
+**Your reasoning is what makes that actionable:** 1:64 says all activity is inside the first
+749 µs; 1:8 and 1:4 say that within that span it is **uniform and sparse**. Those are consistent
+only if the dense burst is **not on the bus during the capture at all** — so **the open variable
+is WHEN the capture watches, not how fast.** The rate axis is exhausted and I am not asking for
+another rung.
+
+#### ▶ BOTH DISCRIMINATORS BUILT, AND THE FIRST IS THE STRONG ONE
+
+**(a) `-D ARM_CS2` — arm on the Nth CS fall.** The capture is one-shot and has **always** armed
+on the first fall, while session 62 measured **two CS cycles per transaction.** If the data phase
+belongs to the second, a window anchored on the first can close before it begins — **and every
+rate in the ladder would miss it identically, which is exactly the pattern observed.** `ARM_CS3`
+is there too.
+
+**(b) `-D BLOCKS_64` — 64 blocks instead of 8.** As you said, only a loop bound. It sub-divides
+the single block known to contain everything, at a rate whose window certainly spans the
+transaction.
+
+The banner now declares `CS_ARM_NTH` and `N_BLOCKS` alongside the rate, since these change only
+constants.
+
+#### ▶ SESSION 68 — three runs, read-only, seated SanDisk fine
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D SLOW8 -D ARM_CS2
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D SURVEY -D BLOCKS_64
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D SLOW8
+```
+
+**Run 1 is the strong one.** If arming on the second CS fall finds dense clocking, the anchor is
+located and the whole front resolves. Run 3 is the unchanged control at the same rate, so run 1
+differs by the arming alone.
+
+#### SHAs — printed by the guard at flip time
+
+Driver **`61c4811`** · roster **`b868f7b`**.
+
+### Container hand-back, session 66 → 67 — superseded, kept for context
