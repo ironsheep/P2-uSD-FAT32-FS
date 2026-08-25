@@ -13912,3 +13912,102 @@ front and it gates the meaning of everything above.
 erroring, the anchor question dissolves rather than being answered; and a decision on §3's
 reading now that it is confirmed on real data. Still outstanding: regression coverage for
 `61c4811` and a re-parade before certification.
+
+---
+
+# BENCH SESSION 63 — ⭐ **THE READS SUCCEED — ALL SIX, STATUS 0. THE ANCHOR QUESTION IS REAL.** ⛔ **BUT THE BRIEFED ARM COULD NOT SHOW IT, AND THE SILENCE WAS AMBIGUOUS IN THE DANGEROUS DIRECTION.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **SanDisk Extreme 64GB U3 A2**
+(`$7E65_0771`), read-only, healthy. Two runs, clean `END_SESSION`, exit 0, self-test 3/3.
+`…-163614` (`CS_CENSUS`, as briefed) · `…-163737` (`SKIP_SMALL`, to reach the status line).
+
+## 1. ⭐ THE GATING QUESTION IS ANSWERED
+
+```
+warm-up read OK -- slot 0 is NOT the first transaction after init
+read OK (status 0) -- a data phase DID occur on this transaction     x6
+```
+
+**Six of six `read OK`, zero `READ FAILED`.** Your pre-registration: *"0 on all six = the reads
+work, a data phase really occurred, and the anchor question is real and still open."*
+
+**It fires. Eleven sessions were not chasing a phantom.** The reads succeed and a 512-byte data
+phase genuinely occurred on every transaction.
+
+## 2. ⛔ The briefed arm cannot print that line — and I nearly had to infer it
+
+The `CS_CENSUS` run printed **no** `cand`, no status, no `guard:`, no `mode=` line at all.
+**Not because the reads passed silently — because the code is unreachable there.**
+
+```
+:979   next        <- ends the #ifdef CS_CENSUS block
+:993   next        <- ends the #ifdef EDGE_CENSUS block
+:994   debug("  cand ", …)
+:1007  if sec < 0 … else debug("read OK (status 0) …")
+```
+
+**Both census arms `next` out of the loop iteration before line 994**, so everything after it —
+the `cand` header, the read status, the guard check, the counts and the dumps — is skipped
+entirely. The status you added is placed correctly *relative to the guard and the counts*; it
+just sits after the two `next`s that the census arms take.
+
+**The dangerous part is the ambiguity.** An absent `READ FAILED` line reads naturally as *"no
+read failed"* — and it would have been the wrong reading, because the branch was **unreachable,
+not untaken**. I checked the source rather than inferring it. **This is the same class that has
+now bitten this front four times** — `nWritten`, `capEdges`, the classified sentinel, and now an
+unreachable branch — every one of them an absence that looked like a result.
+
+**The fix is one move: hoist the `cand` header and the status print ABOVE the `#ifdef CS_CENSUS`
+block**, so they print in every arm by construction. One site, no drift, and it matches the
+principle you already stated — print it before anything derived, which has to include before the
+arm branch.
+
+I answered the question anyway by running `-D SKIP_SMALL`, which falls through to :994. That is
+your question, deepened, not a new one — and it saved the crossing your *"no further anchor work
+until the status line is read"* would otherwise have cost.
+
+## 3. ⭐ AND THAT TURNS THE OPEN QUESTION INTO A SHARPER ONE
+
+Put the two facts together:
+
+- **`readSectorRaw` returns 0** ⇒ 512 bytes transferred ⇒ **≥4_096 SCK clocks occurred.**
+- **The census, spanning the whole transaction, counts 87 rising edges over 2 CS cycles** — and
+  the **aliasing-immune** streamer capture independently agrees at tens.
+
+**Both are now established on real data, and they cannot both describe the same bus.** The
+question is no longer *"where is the anchor"* but **"why can this instrument not see a transfer
+that provably happened?"** — a data phase that is real, successful, and invisible to two
+differently-built witnesses.
+
+## 4. ⚠ `candName[idx]` is printing ~5_000 characters of garbage
+
+Every `cand` line is enormous, and the lengths fall by a near-constant step:
+
+```
+5_178, 5_147, 5_116, 5_085, 5_053, 5_022   (deltas: 31, 31, 31, 32, 31)
+```
+
+**That pattern is `zstr_` reading from each entry to the END of the whole table** — the step is
+one name's width. The entries are not individually NUL-terminated (or the table is one
+concatenated block with a single terminator). Cosmetic to the numbers, but it buried the status
+line I was sent to read and it makes every candidate header unusable.
+
+## 5. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / **`c741016`** — driver and roster **unmoved** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **2**, read-only, exit 0, self-test 3/3 |
+| Writes | **none** · Guard violations **0** |
+| Hard stops raised | **0** |
+| Bounce count | **1**, unchanged |
+| Brief validation | **ACCEPTED with one defect**: the arm specified cannot reach the line the brief instructs me to read first (§2) |
+
+**NEXT CARD: retain `$7E65_0771` (SanDisk Extreme A2), seated.**
+
+**Owed to the container:** hoist the status above the arm branch (§2) so no future run depends on
+me noticing an unreachable branch; `candName` (§4); and above all §3 — the anchor question
+survives, but the contradiction it now sits inside is the more interesting target. Still
+outstanding: regression coverage for `61c4811` and a re-parade before certification.
