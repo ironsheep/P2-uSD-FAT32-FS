@@ -6,6 +6,7 @@ Technical deep-dives into driver design decisions, predecessor driver analysis, 
 
 | Document | Description |
 |----------|-------------|
+| [PROGRAMMING-WEDGE-MECHANISM.md](PROGRAMMING-WEDGE-MECHANISM.md) | Abandoning a write mid-program wedges any card — the write busy-timeout sits on the SD spec ceiling, and returning to the bus at expiry is what creates the wedge. Also the platform for producing `E_CARD_WEDGED` without presence detection |
 | [CMD12-SPCE-ANALYSIS.md](CMD12-SPCE-ANALYSIS.md) | CMD12 framing anomaly on SP Elite card — read-ahead pipeline vs STOP_TRANSMISSION |
 | [CMD13-ROOT-CAUSE-ANALYSIS.md](CMD13-ROOT-CAUSE-ANALYSIS.md) | R1 response parsing fix — the actual root cause of CMD13 failures across all cards |
 | [ERROR-REPORTING-AUDIT-2026-07-31.md](ERROR-REPORTING-AUDIT-2026-07-31.md) | Public API error flow audit — 19 findings on dropped, misreported, and unreachable errors |
