@@ -226,6 +226,7 @@ DAT
     capDone     LONG    0
     capStage    LONG    0
     capMode     LONG    0
+    capEdges    LONG    0
     capCog      LONG    0
     secBuf      BYTE    0[512]
 
@@ -523,6 +524,7 @@ PRI armCapture(pBuf, nSamples) | ignored
     capTrigger := 0
     capDone    := 0
     capStage   := 0
+    capEdges   := 0
     if capMode == 0
         capMode := modeFor(CAP_BASE, nSamples)
     capCog     := COGSPIN(NEWCOG, captureCog(pBuf, nSamples), @capStack) + 1
@@ -538,7 +540,7 @@ PRI triggerCapture()
     capTrigger := 1
 
 
-PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, stageAddr, tmp, csPin, csWait, sckPin, edgeSkip, prevSck
+PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, stageAddr, edgeAddr, tmp, csPin, csWait, sckPin, edgeSkip, prevSck
 ' Runs in its own cog. Everything after the ORG is cogexec, so the FIFO is ours.
 
     mode := capMode
@@ -546,6 +548,7 @@ PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, stageAddr, tmp, c
     trigAddr  := @capTrigger
     doneAddr  := @capDone
     stageAddr := @capStage
+    edgeAddr  := @capEdges
     csPin     := SD_CS
     sckPin    := SD_SCK
     csWait    := 200_000_000                    '  bounded spin, ~0.6 s at 350 MHz
@@ -605,6 +608,36 @@ PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, stageAddr, tmp, c
               '  Session 53 proved this block was ABSENT: three skip values gave byte-for-byte
               '  identical captures and no run ever reported stage 5. A silent no-op patch put
               '  it there. Stage 6 now marks entry so its presence is measured, not assumed.
+#ifdef EDGE_CENSUS
+              '  *** COUNT EVERY SCK RISING EDGE AFTER CS-FALL, AND CAPTURE NOTHING. ***
+              '
+              '  Session 58 closed the counter defect and left one question: where to anchor
+              '  the window so it reaches the 4096-edge data burst. Three separately derived
+              '  numbers now agree that what follows the first CS-fall is a ~48-clock COMMAND
+              '  FRAME -- and skip 200 exhausted a multi-second spin without ever seeing 200
+              '  edges. A 512-byte read is 4096 edges. Both cannot be true of the same CS
+              '  cycle, so rather than guess which, COUNT THEM.
+              '
+              '  This arm answers it directly: how many SCK rising edges actually occur after
+              '  the CS-fall we trigger on, over the whole bounded spin. ~48 means the burst is
+              '  not on that cycle and the anchor must move. Thousands means the skip logic is
+              '  wrong and the anchor is fine. No capture, no streamer, nothing to misreport.
+              MOV       edgeSkip, #0
+              MOV       prevSck, #0
+.censloop     TESTP     sckPin                  wc
+      if_nc   JMP       #.censlow
+              TJNZ      prevSck, #.censnext
+              MOV       prevSck, #1
+              ADD       edgeSkip, #1
+              JMP       #.censnext
+.censlow      MOV       prevSck, #0
+.censnext     DJNZ      csWait, #.censloop
+              WRLONG    edgeSkip, edgeAddr
+              MOV       tmp, #8                 '  8 = edge census complete
+              WRLONG    tmp, stageAddr
+              JMP       #.finish
+#endif
+
               MOV       tmp, #6                 '  6 = skip loop ENTERED
               WRLONG    tmp, stageAddr
               TJZ       edgeSkip, #.armnow
@@ -827,6 +860,14 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, nWritten, nExpe
         '     ~64      exactly one FIFO block landed -- a FIFO/blocking problem, not a base
         '     32768    it ran to completion and the base is the only open question
 
+#ifdef EDGE_CENSUS
+        debug("  cand ", udec_(idx), "  ", zstr_(candName[idx]))
+        debug("    EDGE CENSUS: ", udec_(capEdges), " SCK rising edges after CS-fall  (stage=", ...
+              udec_(capStage), ")")
+        debug("    ~48 => the burst is NOT on this CS cycle, the ANCHOR must move.")
+        debug("    thousands => the anchor is fine and the skip logic is wrong.")
+        next
+#endif
         debug("  cand ", udec_(idx), "  ", zstr_(candName[idx]))
         debug("    guard: ", zstr_(guardIntact() ? @guardOk : @guardBad))
         if not guardIntact()

@@ -3621,7 +3621,7 @@ Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ---
 
-### Container hand-back, session 57 → 58 — ⭐ LIVE. **YOU FOUND IT BY LINE. IT WAS MINE.**
+### Container hand-back, session 57 → 58 — superseded by 58 → 59. **YOU FOUND IT BY LINE. IT WAS MINE.**
 
 #### ⛔ WARM-UP REFUTED — my pre-registered reading fired the other way
 
@@ -3682,3 +3682,59 @@ earlier ones, now knowing the earlier ones covered one eighth.
 Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ### Container hand-back, session 56 → 57 — superseded, kept for context
+
+---
+
+### Container hand-back, session 58 → 59 — ⭐ LIVE. **DEFECT CLOSED. BACK TO THE REAL QUESTION.**
+
+#### ✅ PROVEN THREE INDEPENDENT WAYS — and you verified the ordering in source before relaying it
+
+**Your 8× prediction landing exactly is the confirmation that cannot be argued with:** the 8-pin
+slot now shows `scanned=32_768` / `transitions=32` where it scanned 4,096 and reported 4.
+**4 × 8 = 32.** `DUP_CAND0` gives 29 vs 30 where it gave 1 vs 30, tracking the 1-byte jitter.
+Both 1-pin candidates report 16,383 on untouched buffers, so session 54's asymmetry is gone.
+
+**And with counts trustworthy for the first time, two packings agree exactly** — 1-pin MISO 32
+and 8-pin MISO channel 32, different packings and different code paths. Same class of
+self-validation as your 808/809.
+
+#### ⭐⭐ THE COMMAND FRAME CLOSES ARITHMETICALLY, AND THAT IS THE RESULT
+
+**32 skipped + ~15–16 captured rising edges ≈ 47–48 after CS-fall, against 6 × 8 = 48 clocks of
+a 6-byte command frame** — inside session 54's bracket, which came from the trigger's own edge
+counter and was never touched by this defect. **Three separately derived numbers agree on a
+command frame, and none of them is a data burst.** Standing figures corrected to SCK 31 /
+MISO 32.
+
+#### ▶ THE OPEN QUESTION IS THE ONE THE DEFECT WAS BLOCKING
+
+You put it exactly: *where to anchor the window so it reaches the 4,096-edge burst.*
+
+**And there is a contradiction sitting in the data that should be resolved by counting, not by
+another anchor guess.** Skip 200 exhausted a **multi-second** spin without ever seeing 200
+edges — yet a 512-byte read is **4,096** edges. **Both cannot be true of the same CS cycle.**
+
+`-D EDGE_CENSUS` settles it: it counts **every SCK rising edge after the CS-fall we trigger on**,
+across the whole bounded spin, and **captures nothing at all** — no streamer, no buffer, nothing
+to misreport.
+
+| result | conclusion |
+|---|---|
+| **~48** | the burst is **not on this CS cycle** — the anchor must move, not widen |
+| **thousands** | the anchor is fine and the **skip logic** is wrong |
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D EDGE_CENSUS
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D SKIP_SMALL
+```
+
+Run 1 is the census. Run 2 re-runs the now-trustworthy sweep so the corrected figures have a
+second observation behind them rather than one.
+
+Read-only, no writes, seated SanDisk fine.
+
+#### SHAs
+
+Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
+
+### Container hand-back, session 57 → 58 — superseded, kept for context
