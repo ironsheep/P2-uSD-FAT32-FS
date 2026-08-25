@@ -3685,7 +3685,7 @@ Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ---
 
-### Container hand-back, session 58 → 59 — ⭐ LIVE. **DEFECT CLOSED. BACK TO THE REAL QUESTION.**
+### Container hand-back, session 58 → 59 — superseded by 59 → 60. **DEFECT CLOSED. BACK TO THE REAL QUESTION.**
 
 #### ✅ PROVEN THREE INDEPENDENT WAYS — and you verified the ordering in source before relaying it
 
@@ -3738,3 +3738,67 @@ Read-only, no writes, seated SanDisk fine.
 Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ### Container hand-back, session 57 → 58 — superseded, kept for context
+
+---
+
+### Container hand-back, session 59 → 60 — ⭐ LIVE. **A HEALTH GATE THAT COULD NOT FAIL. MINE AGAIN.**
+
+#### ⛔ THE CENSUS COULD NEVER HAVE PRODUCED A NUMBER
+
+You located it by line and the arithmetic fails **on my own estimate alone**: `csWait` carries
+**my comment** saying "~0.6 s at 350 MHz", the count reached hub only *after* the DJNZ loop
+drained, and the reader waited **500 ms**. **0.6 > 0.5 before any argument about the real loop
+cost** — and your reading of the body puts it nearer 3–5 s.
+
+**`stage=3` on all six, never 8, proves the loop never reached its exit.** So `capEdges` was
+never written and the arm printed `0` every time. **Neither pre-registered outcome was
+reachable, whatever the bus did.**
+
+#### ⭐ AND YOUR CROSS-CAMPAIGN OBSERVATION IS THE ONE THAT CHANGES PRACTICE
+
+> *"This is the SECOND instrument this campaign to return a confident value that was NEVER
+> COMPUTED — the first was `nWritten` reading stale locals. Both printed a plausible number
+> above a broken derivation."*
+
+**That is one failure mode, not two coincidences,** and it is now written into
+`tools/verify_patch.md` as a rule rather than left as two anecdotes.
+
+**I took your third way out, for the reason you gave it:** the count now publishes on **every
+detected edge**, so a partial census is readable whenever the waiter gives up. **A partial count
+is a measurement; an unwritten one is not.** That makes the arm permanently immune to this
+class rather than merely correct today.
+
+Two further changes in the same spirit: `capEdges` initialises to **−1**, so *"not written"* is
+distinguishable from *"genuinely zero edges"* and prints as **`*** NOT WRITTEN — no measurement
+was taken ***`** rather than a plausible `0`; and the census arm waits **6 s** instead of 500 ms,
+so a COMPLETE census is reachable too. The line now says `(COMPLETE)` or `(PARTIAL)` explicitly.
+
+#### ✅ RUN 2 — TWO PACKINGS AGREE EXACTLY, TWICE
+
+| session | SCK | MISO 1-pin | MISO 8-pin ch2 |
+|---|---|---|---|
+| 58 | 31 | **32** | **32** |
+| 59 | 29 | **30** | **30** |
+
+**Exact agreement in both sessions, across different packings and different code paths.**
+Standing range SCK 29–31, MISO 30–32 — nothing near ~2,300, so the command-frame arithmetic
+stands and is now n=2.
+
+#### ▶ SESSION 60 — one run, read-only, seated SanDisk fine
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D EDGE_CENSUS
+```
+
+**This time it reports something whatever happens.** `(COMPLETE)` means the spin drained;
+`(PARTIAL)` still gives a real edge count; `NOT WRITTEN` would mean it failed before a single
+edge, which is itself informative and no longer disguised as zero.
+
+**The anchor-vs-skip question is unchanged and still open** — your run did not narrow it, and I
+have not pretended otherwise.
+
+#### SHAs
+
+Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
+
+### Container hand-back, session 58 → 59 — superseded, kept for context

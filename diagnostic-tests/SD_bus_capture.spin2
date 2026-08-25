@@ -524,7 +524,7 @@ PRI armCapture(pBuf, nSamples) | ignored
     capTrigger := 0
     capDone    := 0
     capStage   := 0
-    capEdges   := 0
+    capEdges   := -1                             '  -1 = NOT WRITTEN, distinct from 0 edges
     if capMode == 0
         capMode := modeFor(CAP_BASE, nSamples)
     capCog     := COGSPIN(NEWCOG, captureCog(pBuf, nSamples), @capStack) + 1
@@ -624,16 +624,30 @@ PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, stageAddr, edgeAd
               '  wrong and the anchor is fine. No capture, no streamer, nothing to misreport.
               MOV       edgeSkip, #0
               MOV       prevSck, #0
+              '  *** PUBLISH THE RUNNING COUNT ON EVERY EDGE, NOT ONCE AT THE END. ***
+              '  Session 59: the count reached hub only AFTER the DJNZ loop drained, and the
+              '  main cog gave up 500 ms in while the spin runs 0.6 s on my own estimate and
+              '  nearer 3-5 s on the bench's. So capEdges was NEVER WRITTEN and the arm printed
+              '  0 every time -- stage 3 on all six, never 8, proving the loop never exited.
+              '  THE ARM AS BUILT COULD NEVER PRODUCE A NUMBER, WHATEVER THE BUS DID. That is
+              '  the health-gate-that-cannot-fail shape, and it is the SECOND instrument this
+              '  campaign to print a confident value that was never computed.
+              '
+              '  Writing on each detected edge makes a PARTIAL census readable whenever the
+              '  waiter gives up -- and a partial count is a measurement where an unwritten one
+              '  is not. Edges are rare relative to loop iterations, so the hub write costs
+              '  nothing that matters.
 .censloop     TESTP     sckPin                  wc
       if_nc   JMP       #.censlow
               TJNZ      prevSck, #.censnext
               MOV       prevSck, #1
               ADD       edgeSkip, #1
+              WRLONG    edgeSkip, edgeAddr      '  publish immediately, every edge
               JMP       #.censnext
 .censlow      MOV       prevSck, #0
 .censnext     DJNZ      csWait, #.censloop
               WRLONG    edgeSkip, edgeAddr
-              MOV       tmp, #8                 '  8 = edge census complete
+              MOV       tmp, #8                 '  8 = census ran to completion
               WRLONG    tmp, stageAddr
               JMP       #.finish
 #endif
@@ -773,7 +787,11 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, nWritten, nExpe
         armCapture(@capBuf, CAP_SAMPLES)
         triggerCapture()
         sec := sd.readSectorRaw(PROBE_SECTOR, @secBuf)
+#ifdef EDGE_CENSUS
+        waitCapture(6000)                       '  the census spin outlives a 500 ms wait
+#else
         waitCapture(500)
+#endif
 
         ' *** THIS BLOCK MOVED HERE 2026-08-25. IT USED TO SIT 47 LINES BELOW ITS OWN USES. ***
         '
@@ -862,10 +880,15 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, nWritten, nExpe
 
 #ifdef EDGE_CENSUS
         debug("  cand ", udec_(idx), "  ", zstr_(candName[idx]))
-        debug("    EDGE CENSUS: ", udec_(capEdges), " SCK rising edges after CS-fall  (stage=", ...
-              udec_(capStage), ")")
-        debug("    ~48 => the burst is NOT on this CS cycle, the ANCHOR must move.")
-        debug("    thousands => the anchor is fine and the skip logic is wrong.")
+        if capEdges < 0
+            debug("    EDGE CENSUS: *** NOT WRITTEN -- no measurement was taken ***  (stage=", ...
+                  udec_(capStage), ")")
+            debug("    A count that was never computed is not a zero. Do not read this as one.")
+        else
+            debug("    EDGE CENSUS: ", udec_(capEdges), " SCK rising edges after CS-fall", ...
+                  zstr_(capStage == 8 ? @censFull : @censPart), "  (stage=", udec_(capStage), ")")
+            debug("    ~48 => the burst is NOT on this CS cycle, the ANCHOR must move.")
+            debug("    thousands => the anchor is fine and the skip logic is wrong.")
         next
 #endif
         debug("  cand ", udec_(idx), "  ", zstr_(candName[idx]))
@@ -1407,6 +1430,8 @@ DAT
     cn5         BYTE    "16P WFWORD base 48  (no overlap)", 0
     sawBus      BYTE    "   <<< SAW THE BUS", 0
     sawNothing  BYTE    "   (nothing)", 0
+    censFull    BYTE    "  (COMPLETE)", 0
+    censPart    BYTE    "  (PARTIAL -- waiter gave up first, but this IS a measurement)", 0
     stPass      BYTE    "   PASS", 0
     stFail      BYTE    "   *** FAIL ***", 0
     guardOk     BYTE    "intact", 0
