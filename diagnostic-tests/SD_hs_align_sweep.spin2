@@ -59,7 +59,27 @@
 
 CON
 
+    ' ---- SYSCLK ARMS (bit-centering campaign, 2026-08-25) -------------------------------
+    ' hp = ceil(sysclk / 50) for a 25 MHz target, so these four sysclks give FOUR DIFFERENT
+    ' hp VALUES AT EXACTLY 25.000 MHz -- a constant-rate row that isolates hp from bit rate
+    ' for the first time. High speed floors at hp=4 everywhere, so 350/250 HS plus 200 std
+    ' give hp=4 at three different rates: the constant-hp row.
+    '
+    '   -D SYSCLK_200   hp=4 @ 25.00 MHz   (and HS is the SAME rung -- see the brief 3.1)
+    '   -D SYSCLK_250   hp=5 @ 25.00 MHz   (HS -> hp=4 @ 31.25 MHz)
+    '   -D SYSCLK_300   hp=6 @ 25.00 MHz   -- hp=6 HAS NEVER BEEN MEASURED
+    '   (default)       hp=7 @ 25.00 MHz   (HS -> hp=4 @ 43.75 MHz)
+    '
+    ' See DOCs/Plans/BIT-CENTERING-RUN-BRIEF.md section 3.
+#ifdef SYSCLK_200
+    _CLKFREQ        = 200_000_000
+#elseifdef SYSCLK_250
+    _CLKFREQ        = 250_000_000
+#elseifdef SYSCLK_300
+    _CLKFREQ        = 300_000_000
+#else
     _CLKFREQ        = 350_000_000
+#endif
 
 #ifdef SD_PINS_EXTERNAL
     SD_CS   = 20
@@ -79,6 +99,39 @@ CON
     ' Matches the widened debugSetAlignDelayOffset clamp [-8, +16].
     OFF_MIN         = -8
     OFF_MAX         = 16
+
+    ' ---- ORDER CONTROLS (added 2026-08-25) ----------------------------------------------
+    ' WHY THESE EXIST. Session 39 reported that offset -8 clears the hp=7 baseline where
+    ' -7 does not, on 3 of 3 stage-4 cards, deterministically -- even though
+    ' effectiveAlignDelay() computes an IDENTICAL floored delay of 2 for both. A source
+    ' read (micro_sd_fat32_fs.spin2:10035) confirmed the driver has no boundary case:
+    ' 7 + (-7) = 0 -> floored to 2, and 7 + (-8) = -1 -> floored to 2. align_delay_offset
+    ' is read nowhere else in the driver.
+    '
+    ' THE ASYMMETRY IS HERE, IN THIS TOOL. The card is initialised ONCE, above the loop,
+    ' so every cell inherits the state its predecessor left -- and those states differ by
+    ' failure stage. A stage-2 failure never switched, so the card is still in default
+    ' mode; a stage-4 failure DID switch, so setSPISpeed must walk it back through
+    ' applyDefaultSpeedMode(). And the FIRST cell has no predecessor at all: it runs on a
+    ' card fresh from initCardOnly(). OFF_MIN is -8, so -8 is always first, always fresh,
+    ' every run. Deterministic by construction -- which is exactly why it reproduced 3/3
+    ' and read as physics.
+    '
+    ' -D REVERSE ... sweep OFF_MAX -> OFF_MIN. If -8 still clears the baseline when it is
+    '                NOT first, the offset value matters and the finding is real. If it
+    '                fails when moved -- and whatever is now first clears instead -- it is
+    '                an order artifact that says nothing about the offset path.
+    '
+    ' -D REINIT .... re-initialise the card at the top of EVERY cell, so no cell can
+    '                inherit another's state. Costs run time; buys an unconditional
+    '                guarantee. This is the fix, not the diagnosis.
+    '
+    ' *** THIS ESCALATES PAST THE -8 CELL. *** If cell order matters at all, every band
+    ' this tool has produced is potentially order-contaminated -- INCLUDING the [2..8]
+    ' band the proposed +3 constant is derived from. Band cells are all mid-sweep and so
+    ' probably sound, but "probably" is not the standard for a constant with one cell of
+    ' margin on each side. REQUIRE FORWARD/REVERSE AGREEMENT CELL FOR CELL BEFORE +3 IS
+    ' TRUSTED. See DOCs/Plans/BIT-CENTERING-RUN-BRIEF.md section 10.1.
 
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_ALL
@@ -104,6 +157,7 @@ PUB go() | status, offset, ok, err, hz, hp, nPass, inBand
     debug("  HIGH-SPEED ALIGN SWEEP -- does a stage-4 card pass at SOME offset?")
     debug("==================================================================")
     debug("  READ-ONLY. attemptHighSpeed() probes, reads, switches, re-reads.")
+    debug("  SYSCLK = ", udec_(CLKFREQ / 1_000_000), " MHz  -- the arm is SELF-DECLARED here, never inferred from the build command")
     debug("  Build with -D SD_DBG_HSPEED or a failure cannot be attributed to a stage.")
     debug(" ")
 
@@ -125,17 +179,71 @@ PUB go() | status, offset, ok, err, hz, hp, nPass, inBand
     ' keeps it; this tool is characterisation and says so in its own output.
     sd.debugSetAlignFloorRuleEnabled(false)
     debug("  FLOOR-CELL RULE LIFTED for measurement (production keeps it)")
+
+    ' ---- SAMPLE MODE PINNING (bit-centering campaign, 2026-08-25) ----------------------
+    ' *** THE DRIVER CHANGES SAMPLE MODE INSIDE OUR OWN CONSTANT-RATE ROW. ***
+    ' pre_edge_threshold defaults to 5, and auto mode picks PRE-edge when hp <= threshold.
+    ' So across the sysclk arms: hp=4 and hp=5 run PRE-edge, hp=6 and hp=7 run ON-edge --
+    ' the mode FLIPS between the SYSCLK_250 and SYSCLK_300 arms, in the middle of the row
+    ' built to isolate hp. A discontinuity there would be uninterpretable: hp, or the
+    ' auto-switch, and no way to tell which. That is the exact confound this grid exists
+    ' to remove, walked back in by a default.
+    '
+    ' So every arm pins the mode EXPLICITLY, and the row is run twice -- once each way.
+    ' The difference between the two passes IS the sample-mode contribution, at every hp,
+    ' at constant rate. That also gives the section 5 hypothesis four hp values of
+    ' evidence instead of one.
+    '
+    '   -D PIN_PREEDGE   force pre-edge  (%0_00111)
+    '   -D PIN_ONEDGE    force on-edge   (%1_00111)
+    '   (neither)        auto-by-hp -- REPORTED AS A CONFOUND, not silently accepted
+#ifdef PIN_PREEDGE
+    sd.debugSetSampleMode(0)
+    debug("  SAMPLE MODE PINNED: pre-edge (%0_00111)")
+#elseifdef PIN_ONEDGE
+    sd.debugSetSampleMode(1)
+    debug("  SAMPLE MODE PINNED: on-edge (%1_00111)")
+#else
+    debug("  *** SAMPLE MODE NOT PINNED -- auto-by-hp is active. ***")
+    debug("  *** At hp<=5 that is PRE-edge, at hp>=6 ON-edge. Comparing arms across")
+    debug("  *** that boundary CONFOUNDS hp with sample mode. Use -D PIN_PREEDGE or")
+    debug("  *** -D PIN_ONEDGE for any cross-hp comparison.")
+#endif
     debug(" ")
 
     nPass := 0
     passLo := 99
     passHi := -99
+#ifdef REVERSE
+    debug("  *** REVERSE ORDER ARM: sweeping ", sdec_(OFF_MAX), " down to ", sdec_(OFF_MIN), " ***")
+    debug("  Compare cell-for-cell against the forward run. Any disagreement means")
+    debug("  THIS TOOL has an order dependency and every band it produced is suspect.")
+    debug(" ")
+    repeat offset from OFF_MAX to OFF_MIN
+#else
     repeat offset from OFF_MIN to OFF_MAX
+#endif
+
+#ifdef REINIT
+        ' Every cell starts from an identical card state -- no cell inherits another's.
+        ' This is what removes the first-cell asymmetry entirely.
+        sd.stop()
+        waitms(5)
+        if sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK) < 0
+            debug("  offset=", sdec_(offset), "  RE-INIT FAILED -- cell skipped")
+            next
+        sd.debugSetAlignFloorRuleEnabled(false)         ' re-init restores defaults
+#endif
+
         sd.debugSetAlignDelayOffset(offset)
 
         ' Each attempt starts from default speed mode. A previous PASS left the card in
         ' high-speed mode, and the only sanctioned way out is touching the clock -- which
         ' applyDefaultSpeedMode() does inside the CMD_SET_SPI_SPEED handler.
+        '
+        ' NOTE: this does NOT equalise cell state. A stage-2 failure never switched, a
+        ' stage-4 failure did, and the first cell had no predecessor. Use -D REINIT for
+        ' an actual guarantee; see the CON block.
         sd.setSPISpeed(25_000_000)
 
         ok  := sd.attemptHighSpeed()

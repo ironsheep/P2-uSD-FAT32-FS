@@ -50,6 +50,19 @@ HS_CEIL = 50_000_000         # SD high-speed ceiling
 # What the bench has actually MEASURED, indexed by hp. Anything absent is uncharted, and
 # uncharted must never be rendered as "fine".
 WRITE_PAD = {
+    # hp=4 WAS characterised -- SPI-PHASE-MARGIN-API.md:246, "hp=4, measured inside
+    # high-speed mode (2026-08-19)". Failures at pads 2, 6, 10 (residue 2 mod 4), repeated
+    # four times byte-identical, on three cards, cross-checked by a benchmark that verified
+    # 24 of 24 writes clean. This table reported it UNCHARTED until 2026-08-25, which
+    # understated what we know and would have sent someone to re-measure a solved cell.
+    #
+    # CAVEAT THAT SURVIVES THE CORRECTION: that measurement was taken at 43.75 MHz
+    # (sysclk 350, high speed). hp=4 is ALSO reached at 31.25 MHz (sysclk 250 HS) and at
+    # 25.00 MHz (sysclk 200 std). Whether the residue is a function of hp or of BIT RATE
+    # has never been separated -- every residue below came from a different rate. See
+    # DOCs/Plans/BIT-CENTERING-RUN-BRIEF.md section 3; the constant-hp row settles it.
+    4:  ("safe*", "pad 4 mid-band, 2 clear each side (losing pads 2,6,10); "
+                  "measured 2026-08-19 AT 43.75 MHz ONLY -- rate-transfer unverified"),
     5:  ("LOSES", "default pad 4 is on the losing phase; 3 of 5 cards surveyed corrupt"),
     7:  ("safe",  "pad 4 sits mid-band (losing pads 8,15); characterised 2026-08-11"),
     14: ("safe",  "losing pads 8,22"),

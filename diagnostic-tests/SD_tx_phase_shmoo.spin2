@@ -24,7 +24,27 @@
 
 CON
 
+    ' ---- SYSCLK ARMS (bit-centering campaign, 2026-08-25) -------------------------------
+    ' hp = ceil(sysclk / 50) for a 25 MHz target, so these four sysclks give FOUR DIFFERENT
+    ' hp VALUES AT EXACTLY 25.000 MHz -- a constant-rate row that isolates hp from bit rate
+    ' for the first time. High speed floors at hp=4 everywhere, so 350/250 HS plus 200 std
+    ' give hp=4 at three different rates: the constant-hp row.
+    '
+    '   -D SYSCLK_200   hp=4 @ 25.00 MHz   (and HS is the SAME rung -- see the brief 3.1)
+    '   -D SYSCLK_250   hp=5 @ 25.00 MHz   (HS -> hp=4 @ 31.25 MHz)
+    '   -D SYSCLK_300   hp=6 @ 25.00 MHz   -- hp=6 HAS NEVER BEEN MEASURED
+    '   (default)       hp=7 @ 25.00 MHz   (HS -> hp=4 @ 43.75 MHz)
+    '
+    ' See DOCs/Plans/BIT-CENTERING-RUN-BRIEF.md section 3.
+#ifdef SYSCLK_200
+    _CLKFREQ    = 200_000_000
+#elseifdef SYSCLK_250
+    _CLKFREQ    = 250_000_000
+#elseifdef SYSCLK_300
+    _CLKFREQ    = 300_000_000
+#else
     _CLKFREQ    = 350_000_000
+#endif
     DEBUG_BAUD  = 2_000_000
 
     ' P2 Edge onboard SD slot
@@ -65,13 +85,15 @@ VAR
     LONG    verdictA[PAD_MAX + 1]
     LONG    verdictB[PAD_MAX + 1]
 
-PUB go() | result, pad, bandLo, bandHi, inBand, center
+PUB go() | result, pad, bandLo, bandHi, inBand, center, prodPad
 
     debug(" ")
     debug("============================================================")
     debug("  TX phase shmoo (tx_align_delay walk) - step 3")
     debug("============================================================")
-    debug("  default tx_align_delay (shipped): ", udec_(sd.debugGetTxAlignDelay()))
+    prodPad := sd.debugGetTxAlignDelay()        ' capture BEFORE the sweep overwrites it
+    debug("  SYSCLK = ", udec_(CLKFREQ / 1_000_000), " MHz  -- the arm is SELF-DECLARED here, never inferred from the build command")
+    debug("  default tx_align_delay (shipped): ", udec_(prodPad))
     debug(" ")
 
     result := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
@@ -181,7 +203,38 @@ PUB go() | result, pad, bandLo, bandHi, inBand, center
     if bandLo >= 0
         center := (bandLo + bandHi) / 2
         debug("* PASSING BAND: pad ", udec_(bandLo), "..", udec_(bandHi), " (width ", udec_(bandHi - bandLo + 1), " sysclks)")
-        debug("* SUGGESTED DAT DEFAULT: ", udec_(center), " (band center)")
+
+        ' ------------------------------------------------------------------------------
+        ' NEVER EMIT A DERIVED VALUE WHOSE INPUTS TOUCHED A SWEEP LIMIT.
+        '
+        ' Session 39 ran this tool on the Lexar Red, every pad passed, and it printed
+        ' "SUGGESTED DAT DEFAULT: 16 (band center)" -- where PAD_MIN=2 and PAD_MAX=30 are
+        ' the SWEEP LIMITS, not measured edges. 16 was the centre of the sweep RANGE. The
+        ' band had no measured edge on either side, so its "centre" was an artifact of
+        ' where we chose to stop looking, stated unqualified as a recommendation.
+        '
+        ' Same defect class as the census stage4 verdict that was structurally
+        ' unreachable: a derived value whose inputs were clipped, reported as measured.
+        '
+        ' A card that fails no cell EXPRESSES NO TOOTH. That is a legitimate section 5
+        ' outcome (SPI-PHASE-MARGIN-API.md:262 records one), but it constrains nothing --
+        ' and the honest report is to say so and WITHHOLD the suggestion.
+        ' ------------------------------------------------------------------------------
+        if bandLo == PAD_MIN and bandHi == PAD_MAX
+            debug("* NO TOOTH EXPRESSED -- band spans the whole sweep, both edges UNMEASURED")
+            debug("* SUGGESTION WITHHELD: pad ", udec_(PAD_MIN), " and pad ", udec_(PAD_MAX), ...
+                  " are sweep LIMITS, not measured edges.")
+            debug("* This card constrains nothing at this hp. It is not a subject for pad work.")
+        elseif bandLo == PAD_MIN or bandHi == PAD_MAX
+            debug("* BAND UNBOUNDED ON ONE SIDE -- one edge is a sweep limit, not a measurement")
+            debug("* SUGGESTION WITHHELD. Widen the sweep until BOTH edges are measured.")
+        else
+            debug("* centre=", udec_(center), "  half-width=", udec_((bandHi - bandLo) / 2), ...
+                  "  BOTH EDGES MEASURED")
+            debug("* production pad is ", udec_(prodPad), " -- signed distance from centre = ", ...
+                  sdec_(prodPad - center))
+            debug("* SUGGESTED DAT DEFAULT: ", udec_(center), " (measured band centre)")
+
         if bandHi - bandLo + 1 < 4
             debug("* WARNING: band narrower than 4 sysclks - HARD STOP per plan (margin model wrong)")
     else

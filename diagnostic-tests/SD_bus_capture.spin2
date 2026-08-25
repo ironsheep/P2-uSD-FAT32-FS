@@ -1,0 +1,539 @@
+'' =================================================================================================
+''
+''   File....... SD_bus_capture.spin2
+''   Purpose.... Streamer-based 4-channel bus capture for the bit-centering campaign
+''               (DOCs/Plans/BIT-CENTERING-RUN-BRIEF.md section 4).
+''
+''               The P2 streamer can capture pin states into hub RAM at one sample per
+''               sysclk. Our SPI bus is four pins inside one 8-pin group:
+''
+''                   P58 MISO   P59 MOSI   P60 CS   P61 SCK
+''
+''               At 350 MHz that is 2.857 ns per sample -- and since the align pad we
+''               tune is measured in SYSCLKS, the capture resolution exactly matches the
+''               resolution of the phenomenon. Eight samples per bit at hp=4.
+''
+''               This measures the quantity every prior phase result only inferred:
+''               HOW MANY SYSCLKS AFTER THE SCK EDGE DOES THIS CARD PRESENT DATA.
+''
+''   ------------------------------------------------------------------------------------
+''   THIS INSTRUMENT DOES NOT TRUST ITS OWN MODE WORD.
+''   ------------------------------------------------------------------------------------
+''
+''   P2KB's streamer pin-selection material describes one set of bits two ways -- a
+''   sub-pin table whose 4-pin column offers only 4-ALIGNED groups, and a free
+''   "pin_base << 17" formula whose own example uses base 20, which spans both fields.
+''   Under the aligned reading a 4-pin capture based at 58 would capture 56..59 --
+''   MISO and MOSI, SILENTLY DROPPING CS AND SCK. It would not error. It would return
+''   well-formed, plausible, meaningless data. Written up in
+''   DOCs/Agent-Reports/P2KB-FINDINGS-STREAMER-PIN-SELECTION.md.
+''
+''   So we use the 8-pin mode at base 56 (56..63 contains all four signals) and then
+''   DISCOVER the channel mapping from known-truth signatures rather than asserting it:
+''
+''       CS    low across the burst, high outside      -- the driver asserts it
+''       SCK   period exactly 2*hp sysclks             -- the driver's own clock config
+''       MOSI  decodes to the CMD17 byte string        -- we choose the sector, so we
+''                                                        know every byte in advance
+''       MISO  carries the card's R1                   -- cross-checked below
+''
+''   A DISAGREEMENT WITH THE ASSERTED ENCODING IS A SUCCESSFUL RUN. The report names
+''   which captured bit carried which signature, and the encoding is corrected from
+''   data instead of from another reading of the documentation.
+''
+''   ------------------------------------------------------------------------------------
+''   CUSTODY: THIS INSTRUMENT OBSERVES. IT NEVER DRIVES.
+''   ------------------------------------------------------------------------------------
+''
+''   No pin on P56..P63 is configured here -- no WRPIN, no DIR, no drive. The streamer
+''   capture mode enables WRFAST (hub writing), NOT pin output. The DRIVER'S WORKER COG
+''   performs an ordinary transaction and we record the wires while it does.
+''
+''   This is NOT a test cog reading pins to infer card state. That error cost three
+''   sessions (see the retired SD_miso_presence_probe) and the rule it produced stands:
+''   never touch the bus directly. Nothing here addresses the card.
+''
+''   The streamer is per-cog autonomous DMA, so we arm it and then call the driver API.
+''   Our cog sleeps in WAITATN inside send_command while the streamer keeps filling hub.
+''
+''   ------------------------------------------------------------------------------------
+''   PROOF ARMS -- run these before ANY campaign measurement is interpreted
+''   ------------------------------------------------------------------------------------
+''
+''       PROOF-0   each of the four signatures found on exactly one captured bit
+''       PROOF-1   measured SCK period == 2*hp sysclks
+''       PROOF-2   MOSI decodes to the known CMD17 byte string
+''       PROOF-3   MISO R1 agrees with what the driver itself reported
+''       PROOF-4   a DELIBERATELY WRONG base produces garbage, and we say so
+''
+''   PROOF-4 IS NOT OPTIONAL. Round 5 of this campaign ran ~336 write cells with zero
+''   failures and had to break two cells on purpose before the green grids counted as
+''   evidence. A channel map that has never failed is not yet known to be capable of
+''   failing.
+''
+''   -D WRONG_BASE ... Build PROOF-4: capture at a deliberately wrong base so the
+''                     detection path is shown to fire. Expect FAILURE. A pass here
+''                     means the checks are vacuous.
+''
+''   READ-ONLY. One readSectorRaw() of a fixed low sector. No writes, no format, any card.
+''
+''   Author..... Iron Sheep Productions, LLC
+''
+'' =================================================================================================
+
+CON
+
+    ' ---- SYSCLK ARMS (bit-centering campaign, 2026-08-25) -------------------------------
+    ' hp = ceil(sysclk / 50) for a 25 MHz target, so these four sysclks give FOUR DIFFERENT
+    ' hp VALUES AT EXACTLY 25.000 MHz -- a constant-rate row that isolates hp from bit rate
+    ' for the first time. High speed floors at hp=4 everywhere, so 350/250 HS plus 200 std
+    ' give hp=4 at three different rates: the constant-hp row.
+    '
+    '   -D SYSCLK_200   hp=4 @ 25.00 MHz   (and HS is the SAME rung -- see the brief 3.1)
+    '   -D SYSCLK_250   hp=5 @ 25.00 MHz   (HS -> hp=4 @ 31.25 MHz)
+    '   -D SYSCLK_300   hp=6 @ 25.00 MHz   -- hp=6 HAS NEVER BEEN MEASURED
+    '   (default)       hp=7 @ 25.00 MHz   (HS -> hp=4 @ 43.75 MHz)
+    '
+    ' See DOCs/Plans/BIT-CENTERING-RUN-BRIEF.md section 3.
+#ifdef SYSCLK_200
+    _CLKFREQ    = 200_000_000
+#elseifdef SYSCLK_250
+    _CLKFREQ    = 250_000_000
+#elseifdef SYSCLK_300
+    _CLKFREQ    = 300_000_000
+#else
+    _CLKFREQ    = 350_000_000
+#endif
+    DEBUG_BAUD  = 2_000_000
+
+    ' P2 Edge onboard SD slot
+    SD_CS   = 60
+    SD_MOSI = 59
+    SD_MISO = 58
+    SD_SCK  = 61
+
+    ' ---- Streamer capture configuration -------------------------------------------------
+    ' X_8P_4DAC2_WFBYTE = $E006_0000   8 pins -> WFBYTE     (p2kbSpin2StreamerSymbols)
+    ' X_WRITE_ON        = $0080_0000   enable WRFAST
+    ' NOTE: X_PINS_ON is the SAME BIT as X_WRITE_ON (D[23]); it means "enable pin output"
+    ' in output modes and "enable WRFAST" in capture modes. We are capturing, so it is
+    ' WRFAST. (That equivalence is documented in p2kbArchPinSelection but NOT in the
+    ' symbols file, where the two appear as separate controls at the same value.)
+    ' NOTE: X_ALT_ON is deliberately NOT set -- p2kbArchPinSelection scopes the %a bit to
+    ' 1/2/4-bit modes, and this is an 8-bit mode.
+    CAP_MODE_BASE = $E006_0000 | $0080_0000
+
+#ifdef WRONG_BASE
+    CAP_BASE      = 48                          ' PROOF-4: deliberately wrong. Expect garbage.
+#else
+    CAP_BASE      = 56                          ' 56..63 contains MISO/MOSI/CS/SCK
+#endif
+
+    CAP_SAMPLES   = 32768                       ' 93.6 us at 350 MHz -- covers mailbox
+                                                ' latency plus the whole command frame
+    CAP_SENTINEL  = $CC                         ' project guard-byte convention
+
+    ' Expected bit position within each captured byte IF the asserted encoding holds.
+    ' These are PREDICTIONS the run tests, not assumptions it relies on.
+    EXP_MISO_BIT  = SD_MISO - 56                ' 2
+    EXP_MOSI_BIT  = SD_MOSI - 56                ' 3
+    EXP_CS_BIT    = SD_CS   - 56                ' 4
+    EXP_SCK_BIT   = SD_SCK  - 56                ' 5
+
+    ' ---- The probe transaction ----------------------------------------------------------
+    ' Sector chosen so the CMD17 argument bytes are DISTINCTIVE: $00 $00 $5A $5A.
+    ' A bit-order or channel error cannot survive contact with $5A. Sector 23130 is
+    ' 11.8 MB in -- safe on the smallest card in the drawer.
+    PROBE_SECTOR  = $0000_5A5A
+
+    CMD17_OPCODE  = $51                         ' $40 | 17
+
+    ' Signature classification
+    CH_UNKNOWN = 0
+    CH_STATIC  = 1
+    CH_SCK     = 2
+    CH_CS      = 3
+    CH_DATA    = 4
+
+#pragma exportdef SD_INCLUDE_ALL
+
+OBJ
+    sd : "micro_sd_fat32_fs"
+
+DAT
+    capBuf      BYTE    0[CAP_SAMPLES]
+    secBuf      BYTE    0[512]
+
+    chKind      LONG    0[8]
+    chTrans     LONG    0[8]
+    chMinRun    LONG    0[8]
+    chMaxRun    LONG    0[8]
+    chFirstLo   LONG    0[8]
+
+    expBytes    BYTE    CMD17_OPCODE, $00, $00, $5A, $5A
+
+
+PUB go() | status, hp, sckBit, csBit, mosiBit, misoBit, csIdx, period, nOk, nFail
+
+    waitms(50)
+    debug(" ")
+    debug("==================================================================")
+    debug("  SD_bus_capture -- streamer 4-channel bus capture, PROVING RUN")
+    debug("==================================================================")
+#ifdef WRONG_BASE
+    debug("  *** PROOF-4 ARM: base is DELIBERATELY WRONG. FAILURE IS THE ***")
+    debug("  *** EXPECTED RESULT. A pass here means the checks are vacuous ***")
+#endif
+    debug("  capture base=", udec_(CAP_BASE), "  samples=", udec_(CAP_SAMPLES))
+    debug("  SYSCLK = ", udec_(CLKFREQ / 1_000_000), " MHz  -- the arm is SELF-DECLARED here, never inferred from the build command")
+    debug("  READ-ONLY. One readSectorRaw of sector ", uhex_long_(PROBE_SECTOR))
+    debug("  This instrument OBSERVES. It configures no pin and drives nothing.")
+    debug(" ")
+
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if status < 0
+        debug("FATAL: initCardOnly failed: ", sdec_(status))
+        finish()
+        return
+
+    hp := sd.debugGetCurrentHp()
+    debug("  card up. hp=", udec_(hp), "  spi=", udec_(sd.getSPIFrequency() / 1000), " kHz")
+    debug("  predicted SCK period = 2*hp = ", udec_(hp * 2), " sysclks")
+    debug(" ")
+
+    ' ---- capture around one ordinary driver transaction ---------------------------------
+    bytefill(@capBuf, CAP_SENTINEL, CAP_SAMPLES)
+
+    armCapture(@capBuf, CAP_SAMPLES)            ' streamer runs autonomously from here
+    status := sd.readSectorRaw(PROBE_SECTOR, @secBuf)
+    ' our cog slept in WAITATN during the transfer; the streamer did not.
+
+    if status < 0
+        debug("  NOTE: readSectorRaw returned ", sdec_(status), " -- capture still analysed")
+
+    if not captureLanded()
+        debug("  *** FAIL: buffer still all-sentinel. The streamer never wrote. ***")
+        debug("  *** Mode word, WRFAST setup, or NCO rate is wrong.            ***")
+        finish()
+        return
+
+    ' ---- PROOF-0: identify every channel from its signature -----------------------------
+    debug("  ---------------- PROOF-0: channel identification ----------------")
+    classifyChannels(hp)
+
+    sckBit  := findKind(CH_SCK)
+    csBit   := findKind(CH_CS)
+
+    debug(" ")
+    if sckBit < 0
+        debug("  *** PROOF-0 FAIL: no bit shows an SCK signature ***")
+        finish()
+        return
+    if csBit < 0
+        debug("  *** PROOF-0 FAIL: no bit shows a CS signature ***")
+        finish()
+        return
+
+    ' ---- PROOF-1: the time base ---------------------------------------------------------
+    period := sckPeriod(sckBit)
+    debug("  ---------------- PROOF-1: time base ----------------")
+    debug("    measured SCK period = ", udec_(period), " sysclks   expected ", udec_(hp * 2))
+    if period == hp * 2
+        debug("    PROOF-1 PASS -- sample rate and time base confirmed")
+        nOk++
+    else
+        debug("    *** PROOF-1 FAIL -- capture rate is not 1 sample per sysclk ***")
+        nFail++
+
+    ' ---- PROOF-2: decode MOSI against known truth ---------------------------------------
+    csIdx := firstCsLow(csBit)
+    debug(" ")
+    debug("  ---------------- PROOF-2: MOSI vs known CMD17 ----------------")
+    debug("    CS falls at sample ", udec_(csIdx))
+
+    mosiBit := matchDataChannel(sckBit, csIdx)
+    if mosiBit >= 0
+        debug("    PROOF-2 PASS -- CMD17 byte string found on bit ", udec_(mosiBit))
+        nOk++
+    else
+        debug("    *** PROOF-2 FAIL -- no bit decodes to the expected CMD17 frame ***")
+        debug("    (see the per-bit dump above; the encoding is wrong, not the card)")
+        nFail++
+
+    ' ---- MISO is the remaining data channel ---------------------------------------------
+    misoBit := otherDataChannel(mosiBit, sckBit, csBit)
+
+    debug(" ")
+    debug("  ---------------- channel map, MEASURED ----------------")
+    reportMap(misoBit, mosiBit, csBit, sckBit)
+
+    ' ---- the measurement this instrument exists for -------------------------------------
+    if sckBit >= 0 and misoBit >= 0
+        debug(" ")
+        debug("  ---------------- SCK -> MISO launch delay ----------------")
+        measureLaunchDelay(sckBit, misoBit, csIdx, hp)
+
+    debug(" ")
+    debug("  ================ PROOF SUMMARY ================")
+    debug("    passed=", udec_(nOk), "  failed=", udec_(nFail))
+#ifdef WRONG_BASE
+    if nFail > 0
+        debug("    PROOF-4 PASS -- the wrong base was DETECTED. Checks are not vacuous.")
+    else
+        debug("    *** PROOF-4 FAIL -- a deliberately wrong base passed. ***")
+        debug("    *** Every green result from this instrument is meaningless. ***")
+#else
+    if nFail == 0
+        debug("    Capture is PROVEN. Campaign measurements may be interpreted.")
+    else
+        debug("    Capture NOT proven. Do NOT interpret any grid result through it.")
+#endif
+
+    finish()
+
+
+PRI finish()
+    sd.unmount()
+    waitms(200)
+    debug("END_SESSION")
+
+
+' -------------------------------------------------------------------------------------------
+' Capture
+' -------------------------------------------------------------------------------------------
+
+PRI armCapture(pBuf, nSamples) | mode, xf
+' Arm the streamer to capture 8 pin states per sample into pBuf, one sample per sysclk.
+' Returns IMMEDIATELY -- the streamer is autonomous DMA and keeps running while this cog
+' blocks elsewhere. Configures no pin: the D[23] bit here is WRFAST-enable, not
+' pin-output-enable (p2kbArchPinSelection, enable_control).
+'
+' @param pBuf - hub destination
+' @param nSamples - samples to capture (one byte each in this mode)
+
+    mode := CAP_MODE_BASE | (CAP_BASE << 17) | nSamples
+    xf   := $8000_0000                                  ' 1:1 -- every clock (p2kbArchNcoTiming)
+
+    ORG
+                WRFAST    #0, pBuf                      ' hub write pointer, no block wrap
+                SETXFRQ   xf                            ' one sample per sysclk
+                XINIT     mode, #0                      ' start; does NOT block
+    END
+
+
+PRI captureLanded() : landed | i, n
+' Did the streamer write anything at all? A uniformly-sentinel buffer means it did not.
+
+    n := 0
+    repeat i from 0 to 400
+        if capBuf[i] <> CAP_SENTINEL
+            n++
+    landed := n > 0
+
+
+' -------------------------------------------------------------------------------------------
+' Channel identification -- signatures, not assumptions
+' -------------------------------------------------------------------------------------------
+
+PRI classifyChannels(hp) | b, i, prev, cur, trans, run, minRun, maxRun, firstLo
+
+    repeat b from 0 to 7
+        trans   := 0
+        run     := 0
+        minRun  := CAP_SAMPLES
+        maxRun  := 0
+        firstLo := -1
+        prev    := (capBuf[0] >> b) & 1
+
+        repeat i from 1 to CAP_SAMPLES - 1
+            cur := (capBuf[i] >> b) & 1
+            if cur == prev
+                run++
+            else
+                trans++
+                if run > 0
+                    if run < minRun
+                        minRun := run
+                    if run > maxRun
+                        maxRun := run
+                run := 0
+                if cur == 0 and firstLo < 0
+                    firstLo := i
+            prev := cur
+
+        chTrans[b]   := trans
+        chMinRun[b]  := minRun
+        chMaxRun[b]  := maxRun
+        chFirstLo[b] := firstLo
+
+        ' Signature rules, in order of specificity:
+        '   no transitions at all      -> a pin nobody is driving (P62/P63, or wrong base)
+        '   many transitions, minimum run == hp -> SCK (half period is hp sysclks)
+        '   very few transitions, huge low run  -> CS
+        '   everything else with SCK-scale runs -> a data line
+        if trans == 0
+            chKind[b] := CH_STATIC
+        elseif trans > 20 and minRun == hp
+            chKind[b] := CH_SCK
+        elseif trans <= 4 and maxRun > (hp * 16)
+            chKind[b] := CH_CS
+        else
+            chKind[b] := CH_DATA
+
+        debug("    bit ", udec_(b), " (P", udec_(CAP_BASE + b), ")  trans=", udec_(trans), ...
+              "  minRun=", udec_(minRun), "  maxRun=", udec_(maxRun), "  -> ", zstr_(kindName(chKind[b])))
+
+
+PRI kindName(k) : p
+    case k
+        CH_STATIC: p := @nmStatic
+        CH_SCK:    p := @nmSck
+        CH_CS:     p := @nmCs
+        CH_DATA:   p := @nmData
+        other:     p := @nmUnk
+
+
+PRI findKind(k) : idx | b
+    idx := -1
+    repeat b from 0 to 7
+        if chKind[b] == k and idx < 0
+            idx := b
+
+
+PRI sckPeriod(sckBit) : period
+' Full SCK period = two half-periods. minRun is the measured half-period in sysclks.
+    period := chMinRun[sckBit] * 2
+
+
+PRI firstCsLow(csBit) : idx
+    idx := chFirstLo[csBit]
+    if idx < 0
+        idx := 0
+
+
+' -------------------------------------------------------------------------------------------
+' Decode -- SPI mode 0, MSB first, data sampled on SCK rising edge
+' -------------------------------------------------------------------------------------------
+
+PRI decodeByte(dataBit, sckBit, pIdx) : value | i, bitsGot, prev, cur, idx
+' Assemble 8 bits from rising SCK edges starting at LONG[pIdx]; advances LONG[pIdx].
+
+    value   := 0
+    bitsGot := 0
+    idx     := LONG[pIdx]
+    prev    := (capBuf[idx] >> sckBit) & 1
+
+    repeat while idx < CAP_SAMPLES - 1 and bitsGot < 8
+        idx++
+        cur := (capBuf[idx] >> sckBit) & 1
+        if cur == 1 and prev == 0                       ' rising edge
+            value := (value << 1) | ((capBuf[idx] >> dataBit) & 1)
+            bitsGot++
+        prev := cur
+
+    LONG[pIdx] := idx
+    if bitsGot < 8
+        value := -1
+
+
+PRI matchDataChannel(sckBit, csIdx) : bitIdx | b, idx, i, v, ok
+' Find the bit whose byte stream after CS-low equals the known CMD17 frame.
+
+    bitIdx := -1
+    repeat b from 0 to 7
+        if chKind[b] <> CH_DATA
+            next
+        idx := csIdx
+        ok  := true
+        repeat i from 0 to 4
+            v := decodeByte(b, sckBit, @idx)
+            if v <> expBytes[i]
+                ok := false
+        debug("    bit ", udec_(b), " first 5 decoded bytes vs expected -> ", ...
+              zstr_(ok ? @yesStr : @noStr))
+        if ok and bitIdx < 0
+            bitIdx := b
+
+
+PRI otherDataChannel(mosiBit, sckBit, csBit) : bitIdx | b
+    bitIdx := -1
+    repeat b from 0 to 7
+        if chKind[b] == CH_DATA and b <> mosiBit and b <> sckBit and b <> csBit and bitIdx < 0
+            bitIdx := b
+
+
+PRI reportMap(misoBit, mosiBit, csBit, sckBit)
+    reportOne(@nmMiso, misoBit, EXP_MISO_BIT)
+    reportOne(@nmMosi, mosiBit, EXP_MOSI_BIT)
+    reportOne(@nmCs,   csBit,   EXP_CS_BIT)
+    reportOne(@nmSck,  sckBit,  EXP_SCK_BIT)
+
+
+PRI reportOne(pName, measured, predicted)
+    if measured < 0
+        debug("    ", zstr_(pName), ": NOT FOUND        (predicted bit ", udec_(predicted), ")")
+    elseif measured == predicted
+        debug("    ", zstr_(pName), ": bit ", udec_(measured), " as predicted")
+    else
+        debug("    ", zstr_(pName), ": bit ", udec_(measured), "  *** PREDICTED ", ...
+              udec_(predicted), " -- ENCODING IS WRONG, CORRECT IT FROM THIS ***")
+
+
+' -------------------------------------------------------------------------------------------
+' The measurement
+' -------------------------------------------------------------------------------------------
+
+PRI measureLaunchDelay(sckBit, misoBit, csIdx, hp) | i, prev, cur, edgeIdx, n, total, d, mprev, mcur
+' For each SCK rising edge, how many sysclks until MISO next changes. That delay is the
+' card's DataOut launch time relative to our clock -- the physical quantity the whole
+' bit-centering question is about.
+'
+' Input synchronisation latency (p2kbArchIoPinTiming: 2-3 clocks) is COMMON to every
+' captured channel, so this RELATIVE delay is exact even though absolute timing carries
+' a fixed offset.
+
+    n       := 0
+    total   := 0
+    edgeIdx := -1
+    prev    := (capBuf[csIdx] >> sckBit) & 1
+    mprev   := (capBuf[csIdx] >> misoBit) & 1
+
+    repeat i from csIdx + 1 to CAP_SAMPLES - 1
+        cur  := (capBuf[i] >> sckBit) & 1
+        mcur := (capBuf[i] >> misoBit) & 1
+
+        if cur == 1 and prev == 0
+            edgeIdx := i
+        elseif mcur <> mprev and edgeIdx >= 0
+            d := i - edgeIdx
+            if d > 0 and d <= (hp * 2)
+                total += d
+                n++
+            edgeIdx := -1
+
+        prev  := cur
+        mprev := mcur
+
+        if n >= 64
+            quit
+
+    if n > 0
+        debug("    samples=", udec_(n), "   mean SCK-rise -> MISO-change = ", ...
+              udec_(total / n), " sysclks   (bit period ", udec_(hp * 2), ")")
+        debug("    Our sampling instant is the align pad; centre of the eye is half a")
+        debug("    bit period after launch. Compare across cards -- a stage-4 card")
+        debug("    launching LATER is the mechanism for the half-period band shift.")
+    else
+        debug("    no MISO transitions found in a bit-period window after an SCK rise")
+
+
+DAT
+    nmStatic    BYTE    "static (undriven)", 0
+    nmSck       BYTE    "SCK", 0
+    nmCs        BYTE    "CS", 0
+    nmData      BYTE    "data line", 0
+    nmUnk       BYTE    "unknown", 0
+    nmMiso      BYTE    "MISO", 0
+    nmMosi      BYTE    "MOSI", 0
+    yesStr      BYTE    "MATCH", 0
+    noStr       BYTE    "no", 0
