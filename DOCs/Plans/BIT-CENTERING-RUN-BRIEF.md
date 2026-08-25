@@ -75,6 +75,25 @@ Read the two axes out of it:
 
 **Arm E also fills a real hole:** `hp=6` has never been measured at all, and it is the standard-speed rung for every sysclk from 251–300 MHz.
 
+### 3.0 ⛔ PIN THE SAMPLE MODE — the driver changes it inside our own row
+
+**Found in source while answering §10.1; it would have invalidated the constant-rate row.**
+
+`pre_edge_threshold` defaults to **5** (L888), and in auto mode the driver selects **pre-edge (`%0_00111`) when `hp <= threshold`**, on-edge (`%1_00111`) otherwise (L3096, L3661, L7731). So across the constant-rate row:
+
+| Arm | `hp` | Auto sample mode |
+|---|---|---|
+| F | 4 | **PRE-edge** |
+| D | 5 | **PRE-edge** |
+| E | 6 | **ON-edge** |
+| C | 7 | **ON-edge** |
+
+**The mode flips between D and E — in the middle of the row we are using to isolate `hp`.** Run it as-is and a discontinuity there is uninterpretable: `hp`, or the auto-switch, and no way to tell which. That is precisely the confound this grid exists to remove, reintroduced by a default.
+
+**Requirement: every arm pins the sample mode explicitly via `debugSetSampleMode()`, and the run sheet records which mode each cell used.** Run the constant-rate row **twice** — once pinned ON-edge, once pinned PRE-edge. That converts the confound into a *measured axis*: the difference between the two passes **is** the sample-mode contribution, at every `hp`, at constant rate.
+
+It also feeds §5 directly — the sample-mode hypothesis then has four `hp` values of evidence instead of one.
+
 **Arm D is the exposure:** `hp=5` at 25 MHz is the legal, in-spec standard rung for sysclk 201–250, and our shipped pad 4 is the measured losing phase there.
 
 ### 3.1 The free control hiding in arm F
@@ -260,7 +279,30 @@ Written **before** the run so no result gets a story fitted to it afterwards.
 
 ## 10. Container prerequisites — before the bench is asked for anything
 
-1. **The `-8` offset-path question.** `-8` and `-7` compute an identical floored delay of 2, yet `-8` clears the hp=7 baseline and `-7` does not — 3 of 3 stage-4 cards, deterministic. Something in the offset path is not a pure function of the computed delay, and **the `+3` constant is chosen from that very sweep.** Source read; no hardware.
+1. ### ✅ The `-8` question — ANSWERED IN SOURCE. It is a sweep-order artifact, not an offset-path defect.
+
+   **The driver is clean.** `effectiveAlignDelay()` (L10035) at hp=7 computes `7 + offset`, then `if delay < 2: delay := 2`. Offset −7 → 0 → 2. Offset −8 → −1 → 2. **Identical, as the bench said.** `align_delay_offset` is read nowhere else in the driver (only L10061/10063), and `debugSetAlignDelayOffset`'s guard is `offset < -8`, so −8 is accepted and stored normally. There is no boundary special-case anywhere.
+
+   **The asymmetry is in the instrument.** `SD_hs_align_sweep.spin2` initialises the card **once**, above the loop, then per cell does `debugSetAlignDelayOffset` → `setSPISpeed(25_000_000)` → `attemptHighSpeed()`. So **each cell inherits the state the previous cell left**, and:
+
+   - A cell that fails at **stage 2** (baseline) never switched — the card is still in default mode.
+   - A cell that fails at **stage 4** (verify) *did* switch — the card is in high-speed mode and `setSPISpeed` must walk it back via `applyDefaultSpeedMode()`.
+   - **The first cell has no predecessor at all** — it runs on a card fresh from `initCardOnly()`.
+
+   `OFF_MIN = -8`, so **−8 is always the first cell**, always on a freshly-initialised card, on every run. Deterministic by construction — which is exactly why it reproduced 3 of 3.
+
+   **The decisive test is one build:** add a `-D REVERSE` arm sweeping `OFF_MAX` → `OFF_MIN`.
+
+   | Result | Reading |
+   |---|---|
+   | −8 still clears the baseline when it is **not** first | The offset value matters. Real finding; the offset path is not a pure function of the computed delay |
+   | −8 fails when moved, and whatever is now first clears instead | **Sweep-order artifact.** The "anomaly" is the instrument's first-cell state, and it says nothing about the offset path |
+
+   ⚠ **This escalates beyond the −8 cell.** If cell order matters at all, **every band this instrument has produced is potentially order-contaminated — including the `[2..8]` band that `+3` is derived from.** Band cells are all mid-sweep and share the has-a-predecessor property, so they are probably sound; but "probably" is not the standard we are applying to a constant with one cell of margin. **Run the reverse arm and require forward/reverse agreement cell-for-cell before `+3` is trusted.**
+
+   **Instrument fix regardless of outcome:** re-initialise the card at the top of every cell, so no cell can inherit another's state. Costs run time, buys an unconditional guarantee. The reverse arm then becomes a permanent control rather than a one-off.
+
+   Container-side; **no driver change.**
 2. **Build `SD_bus_capture.spin2`** to §4.
 3. **Rework both existing instruments** to the §6 reporting contract.
 4. **Add the sysclk arms** (200/250/300/350 × standard/HS) as `-D` selected builds — `_CLKFREQ` is a CON, so each is its own binary.
