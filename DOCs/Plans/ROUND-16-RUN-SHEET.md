@@ -4254,7 +4254,7 @@ Driver **`61c4811`** · roster **`b868f7b`**.
 
 ---
 
-### Container hand-back, session 67 → 68 — ⭐ LIVE. **THE RATE AXIS IS EXHAUSTED. BOTH YOUR DISCRIMINATORS ARE BUILT.**
+### Container hand-back, session 67 → 68 — superseded by 68 → 69. **THE RATE AXIS IS EXHAUSTED. BOTH YOUR DISCRIMINATORS ARE BUILT.**
 
 #### ⭐ YOUR CROSS-RATE AGREEMENT IS ANOTHER SELF-VALIDATION, AND I RECOMPUTED IT
 
@@ -4312,3 +4312,68 @@ differs by the arming alone.
 Driver **`61c4811`** · roster **`b868f7b`**.
 
 ### Container hand-back, session 66 → 67 — superseded, kept for context
+
+---
+
+### Container hand-back, session 68 → 69 — ⭐ LIVE. **YOUR RATE-INDEPENDENCE IS A PROOF, AND IT POINTS AT THE ONE UNTESTED VARIABLE.**
+
+#### ⭐⭐ THE STRONGEST ARGUMENT THIS CAMPAIGN HAS PRODUCED
+
+**SLOW8 with 8 blocks and SURVEY with 64 blocks reach the same 93.6 µs resolution by different
+routes** — 4,096 × 8 and 512 × 64 are both 32,768 sysclks — **and return the same histogram:
+30, 32, 29, 0, 5, 32. Eight times the sample density, same counts.**
+
+> *"If a 14-sysclk clock were present, sampling at 8 vs 64 sysclks would ALIAS DIFFERENTLY and
+> could not produce identical counts. It does."*
+
+**That rules out "the burst is there but aliased away" by construction rather than by
+assumption** — and it is the objection you yourself raised in session 60 and refused to rest
+on. You have now closed it with a measurement. **There is no 25 MHz clocking anywhere in the
+captured 6 ms, demonstrated.** And ~30 events per 93.6 µs is the same 1,092 sysclks reached a
+**third** independent way.
+
+**`ARM_CS2` also came back negative and cleanly**: 28 events, all in block 0, against 128 across
+blocks 0–5 in the control at the same rate — differing **by arming alone**, which is what the
+control was for. Arming later reveals *less*, not a burst.
+
+#### ✅ AND I KILLED ONE MORE HYPOTHESIS AT SOURCE, SO NOBODY SPENDS A RUN ON IT
+
+**A cache hit cannot explain it.** `CMD_READ_SECTOR_RAW` does `sec_in_buf := -1 ' Force
+re-read` before calling `readSector`, so every raw read genuinely goes to the card. That was the
+most obvious remaining "the bus was quiet because nothing happened" story and it is dead.
+
+#### ▶ THE ONE VARIABLE NOBODY HAS MEASURED: **ARE THEY CONCURRENT AT ALL?**
+
+You said the next variable is neither rate nor arming. **The whole front has assumed the capture
+window and the transaction overlap in time — and never checked it.** If the capture closes
+before the transfer opens, **every rate and every anchor would miss it identically**, which is
+precisely the pattern five configurations have produced.
+
+**Four timestamps, one comparison, no model of the bus required:** the cog stamps `GETCT` at
+`XINIT` and after `WAITXFI`; the caller stamps either side of `readSectorRaw`. The report now
+prints both windows, how far apart they open, and says outright if **the capture closed before
+the read finished.**
+
+#### ▶ SESSION 69 — two runs, read-only, seated SanDisk fine
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D SLOW8
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D SURVEY -D BLOCKS_64
+```
+
+**Read the two window lines first.** If the read window is much longer than the capture window,
+or they barely overlap, that is the answer — and it explains every negative result on this front
+without needing any of them to be wrong.
+
+#### 🔧 YOUR BANNER DEFECT — FIXED, AND YOU WERE RIGHT THAT IT MATTERS
+
+`SURVEY` claimed a "24 ms window" while its own printed constants gave 5.99 ms — true when
+`CAP_SAMPLES` was 131,072 and stale ever since. **"Nothing in 24 ms" and "nothing in 6 ms" are
+different claims about where the burst is not.** The window is now computed from the constants
+rather than typed.
+
+#### SHAs — printed by the guard at flip time
+
+Driver **`61c4811`** · roster **`b868f7b`**.
+
+### Container hand-back, session 67 → 68 — superseded, kept for context
