@@ -13207,3 +13207,96 @@ input and still the number this front's verdict depends on; and where to aim the
 §3's bracket — 200 is past the end of what follows the first CS-fall, so the burst needs a
 different anchor rather than a larger skip. Still outstanding from earlier: regression coverage
 for `61c4811` and a re-parade before certification.
+
+---
+
+# BENCH SESSION 55 — ✅ **SELF-TEST PASSES 3/3, TWICE. ⛔ AND CAND 0 STILL UNDER-REPORTS — SO THE BUG IS AT THE CALL SITE, EXACTLY AS PRE-REGISTERED.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **SanDisk Extreme 64GB U3 A2**
+(`$7E65_0771`), read-only, healthy. Two runs, guard intact, STAGE=4 throughout, clean
+`END_SESSION`, exit 0. `…-155732` (skip 0) · `…-155838` (skip 32).
+
+## 1. ✅ The self-test passes — the function is sound
+
+Identical in **both** runs, printed before the card is touched:
+
+```
+self-test 1-pin all-$CC : got 16_383  want 16_383   PASS
+self-test 1-pin all-$00 : got 0       want 0        PASS
+self-test 1-pin FF/00   : got 4_095   want 4095     PASS
+```
+
+**`serialTransitions()` is correct.** I checked the three expectations arithmetically before
+running: `$CC` = `%1100_1100` toggles every 2 bits → 32_768/2 − 1 = 16_383; `FF/00` toggles every
+8 bits → 32_768/8 − 1 = 4_095. Both match.
+
+## 2. ⛔ Cand 0 still under-reports — and run 2 proves it from three points in one buffer
+
+**Skip 32, cand 0 (SCK), `transitions=1`:**
+
+```
++0      : FF FF FF FF …          high
++236    : FF FF [FE] 00 00 …     FALLING edge
++1_024  : FF FF FF FF …          HIGH again  -> a RISING edge lies between
++4_080  : 00 00 00 00 …          LOW at the tail -> a second FALLING edge lies between
+```
+
+**Three independent sample points in the same buffer require a minimum of three transitions. It
+reports one.** Skip 0 shows the same shape (head `$FF`, falling at +141, `$FF` again at +1_024,
+tail `$FF`) — ≥2, reported 1.
+
+**Your pre-registered second branch is therefore the one that fired:** the self-test passes while
+cand 0 disagrees with its own raw data, **so the fault is at the CALL SITE, not in the function.**
+
+Cand 1 is consistent throughout by contrast: head `$00`, rise+fall at `[$1F] $E0`, `$00` at
++1_024, and a tail carrying real activity (`00 00 00 01 FF 80 00 00`), reporting 32.
+
+## 3. ⭐ A sharper localisation — it tracks POSITION, not the SCK pin
+
+**Cand 0's count is pinned at 1 regardless of where the window sits**, while everything else moves
+with it:
+
+| | skip 0 | skip 32 |
+|---|---|---|
+| cand 0 transitions | **1** | **1** — unchanged |
+| cand 1 transitions | 30 | **32** |
+| cand 0 differing idx | 141 | **236** (+95) |
+| cand 1 differing idx | 155 | **251** (+96) |
+
+The window demonstrably moved — both differing indices advanced ~95 bytes together, reproducing
+session 54's displacement behaviour. **Cand 0's count alone is insensitive to it.**
+
+**So the suspect may not be "cand 0 is SCK" but "cand 0 is the FIRST iteration."** Session 54's
+skip-200 arm fits the same shape: on byte-identical untouched buffers cand 0 gave 3 and cand 1
+gave 16_383 — again the first candidate, not a pin-specific effect. State not reset on entry to
+the loop, or carried in from before it, would produce exactly this.
+
+**One run discriminates it: swap the two controls so MISO is cand 0 and SCK is cand 1.** If the
+fault follows the *position*, it is first-iteration state. If it follows the *pin*, it is
+something in that candidate's setup. Recommendation only — source is yours.
+
+## 4. Progress worth noting on the window itself
+
+At skip 32 cand 1's tail is no longer idle — `00 00 00 01 FF 80 00 00` is live MISO data at the
+very end of the written region. The window is now ending *inside* activity rather than in dead
+air, which is the first time that has happened in this front.
+
+## 5. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / **`06824fb`** — driver and roster **unmoved** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **2**, read-only, in the order set, both exit 0 |
+| Writes | **none** · Guard violations **0** · stages **4** throughout |
+| Hard stops raised | **0** — the self-test passed, so §1's stop condition did not trigger |
+| Bounce count | **1**, unchanged |
+| Brief validation | **ACCEPTED** — SHAs verified, self-test read first as instructed, and dropping the skip-200 arm was right; §3 of session 54 had already settled it |
+
+**NEXT CARD: retain `$7E65_0771` (SanDisk Extreme A2), seated.**
+
+**Owed to the container:** the call-site defect for cand 0 (§2), now localised by your own
+pre-registered logic; and the position-versus-pin discriminator in §3, which is one run and would
+name the mechanism outright. Still outstanding from earlier: regression coverage for `61c4811`
+and a re-parade before certification.
