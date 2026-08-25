@@ -66,7 +66,19 @@ function fld(l, k,   t) { t = l; if (match(t, k "=[^ ]*")) { t = substr(t, RSTAR
 
 /^ *REG-CID:/  { cid  = $0; sub(/^ *REG-CID: */,  "", cid);  next }
 /^ *REG-CSD:/  { csd  = $0; sub(/^ *REG-CSD: */,  "", csd);  next }
-/^ *REG-SCR:/  { scr  = $0; sub(/^ *REG-SCR: */,  "", scr);  next }
+/^ *REG-SCR:/  {
+    scr = $0; sub(/^ *REG-SCR: */, "", scr)
+    # SD_SPEC lives in SCR byte 0, bits [3:0]. *** SD_SPEC < 2 MEANS CMD6 DOES NOT EXIST
+    # ON THIS CARD *** -- it predates the command, so it cannot decline it. Reporting such
+    # a card as "declined" is a claim about a refusal that never happened.
+    split(scr, _s, " "); _b0 = _s[1]; sub(/^\$/, "", _b0)
+    sd_spec = index("0123456789ABCDEF", toupper(substr(_b0, 2, 1))) - 1
+    # *** SD_SPEC IS ONLY CONSULTED WHEN ERROR() WAS CLEAN. *** The dead EVO returned an
+    # ALL-ZERO SCR -- present, not absent -- which reads as SD_SPEC 0 and briefly published
+    # as pre-2.0 on a card that had simply failed. Both pre-2.0 and decline mean the card
+    # gave an honest no, so both require hs_err == 0; a card that errored can be neither.
+    next
+}
 
 /\[do_attempt_high_speed\] Could not determine high-speed support/ { stage = 1; next }
 /\[do_attempt_high_speed\] Card does not support high-speed/       { stage = 1; next }
@@ -80,7 +92,12 @@ function fld(l, k,   t) { t = l; if (match(t, k "=[^ ]*")) { t = substr(t, RSTAR
     mid = fld($0, "mid"); pnm = fld($0, "pnm"); prv = fld($0, "prv"); mdt = fld($0, "mdt")
     n++; order[n] = psn
     o_mid[psn] = mid; o_pnm[psn] = pnm; o_prv[psn] = prv; o_mdt[psn] = mdt
-    o_cid[psn] = cid; o_csd[psn] = csd; o_scr[psn] = scr
+    o_cid[psn] = cid; o_csd[psn] = csd; o_scr[psn] = scr; o_spec[psn] = sd_spec; o_specok[psn] = spec_known
+    # *** RESET, OR A CARD THAT EMITS NO REG- LINE INHERITS THE REGISTERS OF THE CARD BEFORE IT. ***
+    # The dead EVO emits no REG-SCR at all, so spec_known simply kept the value left by the
+    # card before it and the card still published as pre-2.0 after the first fix. Per-card
+    # state must be cleared per card, exactly as hs_stage is.
+    cid = ""; csd = ""; scr = ""; sd_spec = 0; spec_known = 0
     gsub(/\$/, "", mid)
     o_key[psn] = mid "_" pnm "_" prv
     next
@@ -123,9 +140,9 @@ END {
     for (i = 1; i <= n; i++) {
         p = order[i]
         if (o_hsok[p] + 0 == 1) { yes++ }
-        else if (o_hserr[p] + 0 == 0) { dec++ }
-        else if (o_stage[p] + 0 == 4) { s4++ }
-        else { oth++ }
+        else if (o_hserr[p] + 0 != 0) { if (o_stage[p] + 0 == 4) s4++; else oth++ }
+        else if (o_spec[p] + 0 < 2) { pre++ }
+        else { dec++ }
         if (o_flush[p] + 0 >= 65536) sat++
         if (nameof(p) == "") noname++
     }
@@ -133,7 +150,8 @@ END {
     print ""
     printf "| | count |\n|---|---:|\n"
     printf "| **Negotiate high speed** (43_750 kHz) | **%d** |\n", yes
-    printf "| **Clean decline** (card refuses CMD6, `ERROR()==0`) | %d |\n", dec
+    printf "| **Clean decline** — asked, and the card said no | %d |\n", dec
+    printf "| **Pre-2.0** — `SD_SPEC < 2`, so CMD6 does not exist and it was never asked | %d |\n", pre
     printf "| **Stage 4 — the card switched and OUR verify read failed** | **%d** |\n", s4
     printf "| Other failure | %d |\n", oth
     printf "| Recovery flush **saturated** (≥65_536, ~1.31 s on every mount) | %d |\n", sat
@@ -161,7 +179,14 @@ END {
     print "## Every card"
     print ""
     print "`HS`: **yes** = switched and verified · **stage4** = switched, our read failed ·"
-    print "`decline` = card refused CMD6 cleanly · `stage1/2/3` = never got there."
+    print "`decline` = **asked, and the card said no** · **`pre-2.0` = `SD_SPEC < 2`, so CMD6"
+    print "does not exist on that card and it was never asked** · `stage1/2/3` = never got there."
+    print ""
+    print "*** `pre-2.0` AND `decline` ARE NOT THE SAME ANSWER. *** Both come back from the"
+    print "driver as FALSE with `ERROR() == 0`, which is honest -- neither offers high speed"
+    print "and nothing went wrong. But calling a 2010-era SD 1.x card a *decline* claims a"
+    print "refusal that never happened: the command it supposedly refused post-dates it."
+    print "Split here from the SCR, which the census captures for every card."
     print "`flush` = recovery-flush clocks; **`65536+` is censored**, the loop gave up."
     print "`CRC std` is ranges A+B at 25 MHz; `CRC hs` is the high-speed attempt itself."
     print ""
@@ -170,9 +195,9 @@ END {
     for (i = 1; i <= n; i++) {
         p = order[i]
         if (o_hsok[p] + 0 == 1)            v = "**yes**"
-        else if (o_hserr[p] + 0 == 0)      v = "decline"
-        else if (o_stage[p] + 0 > 0)       v = sprintf("**stage%d**", o_stage[p])
-        else                               v = "**-7 ?**"
+        else if (o_hserr[p] + 0 != 0)      v = (o_stage[p] + 0 > 0) ? sprintf("**stage%d**", o_stage[p]) : "**-7 ?**"
+        else if (o_spec[p] + 0 < 2)        v = "pre-2.0"
+        else                               v = "decline"
         fl = (o_flush[p] + 0 >= 65536) ? "**65536+**" : o_flush[p]
         printf "| %s | `$%s` | `$%s` | %s | %s | %s | %s | %s | $%02x/$%02x | %s | %s |\n", \
             (nameof(p) == "" ? "*(record owed)*" : nameof(p)), o_key[p], p, o_mdt[p], \

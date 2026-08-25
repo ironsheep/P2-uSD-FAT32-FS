@@ -20,7 +20,8 @@ from proven under write load.
 | | count |
 |---|---:|
 | **Negotiate high speed** (43_750 kHz) | **18** |
-| **Clean decline** (card refuses CMD6, `ERROR()==0`) | 12 |
+| **Clean decline** — asked, and the card said no | 9 |
+| **Pre-2.0** — `SD_SPEC < 2`, so CMD6 does not exist and it was never asked | 3 |
 | **Stage 4 — the card switched and OUR verify read failed** | **4** |
 | Other failure | 1 |
 | Recovery flush **saturated** (≥65_536, ~1.31 s on every mount) | 8 |
@@ -43,7 +44,14 @@ failed. Across three silicon keys and two vendors they share one fingerprint,
 ## Every card
 
 `HS`: **yes** = switched and verified · **stage4** = switched, our read failed ·
-`decline` = card refused CMD6 cleanly · `stage1/2/3` = never got there.
+`decline` = **asked, and the card said no** · **`pre-2.0` = `SD_SPEC < 2`, so CMD6
+does not exist on that card and it was never asked** · `stage1/2/3` = never got there.
+
+*** `pre-2.0` AND `decline` ARE NOT THE SAME ANSWER. *** Both come back from the
+driver as FALSE with `ERROR() == 0`, which is honest -- neither offers high speed
+and nothing went wrong. But calling a 2010-era SD 1.x card a *decline* claims a
+refusal that never happened: the command it supposedly refused post-dates it.
+Split here from the SCR, which the census captures for every card.
 `flush` = recovery-flush clocks; **`65536+` is censored**, the loop gave up.
 `CRC std` is ranges A+B at 25 MHz; `CRC hs` is the high-speed attempt itself.
 
@@ -72,17 +80,17 @@ failed. Across three silicon keys and two vendors they share one fingerprint,
 | Samsung EVO Select 32GB | `$1B_GB1QT_3.0` | `$55976740` | 2020/3 | **yes** | 0 | 0 | 0/0 | $00/$00 | 0/0 | 0/0 |
 | Samsung PRO Endurance 128GB SDXC | `$1B_JD1Y7_3.0` | `$D27654A6` | 2025/12 | **yes** | 0 | 5574 | 0/0 | $00/$00 | 0/0 | 0/0 |
 | Maxell NCard 4GB | `$89_NCard_1.0` | `$0000058F` | 2010/8 | **yes** | 0 | **65536+** | 0/0 | $00/$00 | 0/0 | 0/0 |
-| "Cloudisk" 2 GB SDSC (counterfeit twin of Lerdisk asdfg) | `$05_asdfg_2.2` | `$00001680` | 2025/11 | decline | 0 | 1211 | 0/0 | $04/$00 | 0/0 | 0/0 |
+| "Cloudisk" 2 GB SDSC (counterfeit twin of Lerdisk asdfg) | `$05_asdfg_2.2` | `$00001680` | 2025/11 | pre-2.0 | 0 | 1211 | 0/0 | $04/$00 | 0/0 | 0/0 |
 | Lexar Red MicroSD XC A1 V30 U3 64GB | `$AD_MSSD0_6.1` | `$33549024` | 2024/11 | **yes** | 0 | 0 | 0/0 | $00/$00 | 0/0 | 0/0 |
 | "Chinese Made" #1 8GB SDHC (claims SanDisk) | `$03_SU08G_8.0` | `$0AA81F11` | 2010/10 | decline | 0 | **65536+** | 0/0 | $00/$00 | 0/0 | 0/0 |
 | "Chinese Made" #2 8GB SDHC (Samsung inside) | `$1B_00000_1.0` | `$D9FB539C` | 2014/8 | **yes** | 0 | **65536+** | 0/0 | $00/$00 | 0/0 | 0/0 |
 | Silicon Power Elite MicroSD XC 64GB | `$9F_SPCC_0.7` | `$00940105` | 2025/7 | **yes** | 0 | 1933 | 0/0 | $00/$00 | 0/0 | 0/0 |
-| Cloudisk 2GB (counterfeit, 2nd unit) | `$05_asdfg_2.2` | `$00019B39` | 2025/11 | decline | 0 | 2929 | 0/0 | $04/$00 | 0/0 | 0/0 |
+| Cloudisk 2GB (counterfeit, 2nd unit) | `$05_asdfg_2.2` | `$00019B39` | 2025/11 | pre-2.0 | 0 | 2929 | 0/0 | $04/$00 | 0/0 | 0/0 |
 | Samsung EVO 64GB (FAULTY) | `$00__0.0` | `$00000000` | 2000/0 | **stage1** | -7 | 0 | -1/-1 | $00/$00 | 0/0 | 0/0 |
 | Sony SR-16UY 16GB SDHC (Taiwan) | `$27_SD16G_3.0` | `$DA00094B` | 2016/10 | **yes** | 0 | 0 | 0/0 | $00/$02 | 0/0 | 0/0 |
 | SanDisk 8GB SDHC (Taiwan) | `$03_SS08G_3.0` | `$DAAEE8AD` | 2015/9 | **yes** | 0 | 2276 | 0/0 | $00/$00 | 0/0 | 0/0 |
 | Lexar Blue MicroSD XC A2 128GB | `$C9_MSSD0_6.1` | `$34490F1E` | 2025/4 | **stage4** | -7 | 0 | 0/0 | $00/$00 | 0/0 | 2/3 |
-| "Lerdisk" 1 GB SDSC (counterfeit twin of Cloudisk asdfg) | `$05_asdfg_2.2` | `$000001F4` | 2025/12 | decline | 0 | 4091 | 0/0 | $04/$00 | 0/0 | 0/0 |
+| "Lerdisk" 1 GB SDSC (counterfeit twin of Cloudisk asdfg) | `$05_asdfg_2.2` | `$000001F4` | 2025/12 | pre-2.0 | 0 | 4091 | 0/0 | $04/$00 | 0/0 | 0/0 |
 | SanDisk Ultra 32GB | `$03_SL32G_8.0` | `$43694009` | 2016/11 | decline | 0 | 10793 | 0/0 | $00/$02 | 0/0 | 0/0 |
 
 ## Cards owing a record
@@ -336,7 +344,7 @@ SCR: $01 $85 $00 $00 $00 $00 $00 $00
 
 ```
 CID: $00 $00 $00 $00 $00 $00 $00 $00 $00 $00 $00 $00 $00 $00 $00 $00
-CSD: $00 $0E $00 $32 $5B $5A $83 $BF $DD $FF $FF $9F $0A $80 $40 $00
+CSD: 
 SCR: $00 $00 $00 $00 $00 $00 $00 $00
 ```
 
