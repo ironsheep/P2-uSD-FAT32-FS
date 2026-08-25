@@ -174,6 +174,25 @@ CON
     CMD17_OPCODE  = $51                         ' $40 | 17
 
     ' Signature classification
+    ' How many SCK rising edges to let pass after CS falls before capturing.
+    '
+    ' DISCRETE FLAGS, NOT A VALUED -D. reference_pnut_ts_preprocessor_gotchas records that
+    ' this compiler's -D handling is not to be trusted with values, and a valued define that
+    ' silently resolves to something unintended is exactly the class of failure this file has
+    ' already produced five times. Discrete flags cannot do that, and they match how every
+    ' other arm here is selected.
+    '
+    '   -D SKIP_NONE   0    capture on the CS edge itself (session 51/52 behaviour)
+    '   -D SKIP_SMALL  32   just past the 6-byte command frame
+    '   (default)      200  past command + R1 + a bounded number of token polls
+#ifdef SKIP_NONE
+    SCK_EDGE_SKIP = 0
+#elseifdef SKIP_SMALL
+    SCK_EDGE_SKIP = 32
+#else
+    SCK_EDGE_SKIP = 200
+#endif
+
     CAND_COUNT = 6
     GUARD_SIZE = 64                             ' $CC sentinels after the DMA target
 
@@ -293,9 +312,12 @@ PUB go() | status, hp, sckBit, csBit, mosiBit, misoBit, csIdx, period, nOk, nFai
         elseif capStage == 2
             debug("    2 = CS NEVER FELL. The card was never selected inside the wait, so")
             debug("        the bus was not driven at all -- look upstream of the capture.")
+        elseif capStage == 5
+            debug("    5 = CS fell but fewer than ", udec_(SCK_EDGE_SKIP), " SCK edges followed.")
+            debug("        Lower it with -D SCK_SKIP=n, or the burst is not on this CS cycle.")
         elseif capStage == 3
-            debug("    3 = CS low seen and the streamer was armed, but WAITXFI never")
-            debug("        returned. That points at the mode word, not at window placement.")
+            debug("    3 = CS low and edges counted, but WAITXFI never returned.")
+            debug("        That points at the mode word, not at window placement.")
         elseif capStage == 1
             debug("    1 = software trigger seen, then never saw CS fall or hung before it.")
             debug("        WAITXFI never returning means THE STREAMER NEVER FINISHED --")
@@ -501,7 +523,7 @@ PRI triggerCapture()
     capTrigger := 1
 
 
-PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, stageAddr, tmp, csPin, csWait
+PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, stageAddr, tmp, csPin, csWait, sckPin, edgeSkip, prevSck
 ' Runs in its own cog. Everything after the ORG is cogexec, so the FIFO is ours.
 
     mode := capMode
@@ -510,7 +532,9 @@ PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, stageAddr, tmp, c
     doneAddr  := @capDone
     stageAddr := @capStage
     csPin     := SD_CS
+    sckPin    := SD_SCK
     csWait    := 200_000_000                    '  bounded spin, ~0.6 s at 350 MHz
+    edgeSkip  := SCK_EDGE_SKIP
 
     '  STAGE MARKERS. A cog that launches and never completes must say WHERE it stopped.
     '  Markers bracket the FIFO section rather than sitting inside it -- WRFAST through
@@ -579,7 +603,7 @@ PRI waitCapture(msLimit) : ok | deadline
         capCog := 0
 
 
-PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, nWritten
+PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, nWritten, nExpect, nSent
 ' *** MEASURE THE ENCODING INSTEAD OF ASSERTING IT. ***
 '
 ' Three passes of this instrument failed on mode-word encoding -- impossible stats, then a
@@ -639,10 +663,26 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, nWritten
         '     0        the streamer never wrote at all
         '     ~64      exactly one FIFO block landed -- a FIFO/blocking problem, not a base
         '     32768    it ran to completion and the base is the only open question
-        nWritten := 0
+        ' *** SCAN THE COMPUTED LENGTH, NOT THE SENTINEL COUNT. ***
+        ' Session 52 caught the SCK counter reporting 1 transition while its own raw dump
+        ' showed at least THREE. The cause: nWritten counted bytes DIFFERING from the
+        ' sentinel, and $CC IS A LEGAL DATA BYTE -- as eight consecutive 1-pin time samples
+        ' it is 1,1,0,0,1,1,0,0, an ordinary SCK toggling pattern. Genuine data equal to $CC
+        ' was counted as "not written", shortening the scan and losing every edge past it.
+        '
+        ' The written length is not something to infer. It is DETERMINED by the count and the
+        ' packing, so compute it. The sentinel tally stays as a separate diagnostic, and a
+        ' disagreement between the two is itself informative -- it means captured data
+        ' happened to equal the sentinel, which is normal and no longer harmful.
+        '
+        ' Fifth counter defect in this file, and the same class as the other four: a DERIVED
+        ' number standing in for a KNOWN quantity.
+        nExpect  := (sweepCount(candBPS[idx]) / candSamp[idx]) * candBPS[idx]
+        nSent    := 0
         repeat i from 0 to CAP_SAMPLES - 1
             if capBuf[i] <> CAP_SENTINEL
-                nWritten++
+                nSent++
+        nWritten := nExpect
 
         debug("  cand ", udec_(idx), "  ", zstr_(candName[idx]))
         debug("    guard: ", zstr_(guardIntact() ? @guardOk : @guardBad))
@@ -652,7 +692,10 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, nWritten
             debug("    *** and the next capture could hang the run. ***")
             quit
         debug("    mode=$", uhex_long_(candMode[idx]), "  STAGE=", udec_(capStage), ...
-              "  BYTES WRITTEN=", udec_(nWritten), " of ", udec_(CAP_SAMPLES))
+              "  BYTES WRITTEN=", udec_(nWritten), " (computed) non-sentinel=", udec_(nSent))
+        if nSent <> nExpect
+            debug("    note: ", udec_(nExpect - nSent), " captured byte(s) equal the sentinel")
+            debug("          -- expected and harmless; the scan uses the computed length")
         if bestN < 0
             debug("    packing not analysed for this mode -- read the raw dump below")
         else
@@ -747,7 +790,13 @@ PRI dumpRaw(nBytes) | i, ln
         ' one line of code away and nobody was looking at them.
         i := firstDiff(nBytes)
         debug("    first byte differing from byte 0: ", sdec_(i))
-        if i > 0 and i < (nBytes - 16)
+        if i == 1
+            debug("    (index 1 is DEGENERATE for an alternating packing -- byte 1 differs")
+            debug("     from byte 0 by construction; uninformative, per session 51)")
+        if i > 1 and i < (nBytes - 16)
+            '  i > 1 guarded above: session 52 caught cand 5 printing $00 $FF as lead-in
+            '  when its index was 1, which reads capBuf[-1]. Small, but a dump that invents
+            '  a byte is worse than one that declines.
             debug("    raw AT THE DIFFERENCE (+", udec_(i), "):")
             debug("      ", uhex_byte_(capBuf[i-2]), " ", uhex_byte_(capBuf[i-1]), " [", ...
                   uhex_byte_(capBuf[i+0]), "] ", uhex_byte_(capBuf[i+1]), " ", ...

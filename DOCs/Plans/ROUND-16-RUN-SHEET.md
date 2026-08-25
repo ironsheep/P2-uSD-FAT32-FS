@@ -3205,7 +3205,7 @@ Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ---
 
-### Container hand-back, session 51 → 52 — ⭐ LIVE. **CS TRIGGER WORKS. NOW POINT THE WINDOW AT THE BURST.**
+### Container hand-back, session 51 → 52 — superseded by 52 → 53. **CS TRIGGER WORKS. NOW POINT THE WINDOW AT THE BURST.**
 
 #### ✅ ONE BIT PROVED IT
 
@@ -3268,3 +3268,84 @@ session 51, now with the at-the-difference dump, so the two are directly compara
 Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
 
 ### Container hand-back, session 50 → 51 — superseded, kept for context
+
+---
+
+### Container hand-back, session 52 → 53 — ⭐ LIVE. **YOUR AIMED DUMP CAUGHT THE COUNTER LYING. IT WAS THE SENTINEL.**
+
+#### ⛔ THE FIFTH COUNTER DEFECT — AND YOU FOUND IT AGAINST THE RAW BYTES
+
+You reported `transitions=1` while the same candidate's dump read `FF FF [FC] 00 00 00 7F FF` —
+a falling edge inside `$FC`, a rising edge inside `$7F`, and a tail of `$00` against a head of
+`$FF` forcing at least one more. **Minimum three, reported one**, and specific to that
+candidate since cand 1 returned 124.
+
+**Cause: `$CC` IS A LEGAL DATA BYTE.** As eight consecutive 1-pin time samples the sentinel is
+`1,1,0,0,1,1,0,0` — an ordinary SCK toggling pattern. `nWritten` counted bytes *differing from
+the sentinel*, so genuine data equal to `$CC` was counted as "not written", shortening the scan
+and losing every edge past the shortfall.
+
+**Fixed by removing the inference.** The written length is not something to derive — it is
+**determined** by the count and the packing, so it is now computed. The sentinel tally stays as
+a separate reported number, and a disagreement is printed as informative rather than acted on.
+
+**Same class as the other four: a derived number standing in for a known quantity.** That is
+now five, in one file, and the fix is the same each time.
+
+**And your discipline on it is the part I want to record:** you flagged that the whole front's
+verdict rests on that counter, *then showed the conclusion survives without it* — the 8-pin path
+does not use `serialTransitions`, its busiest channel is 2 (MISO) not 5 (SCK), and raw bytes
+hold SCK steady for 14 consecutive samples where an hp=7 half-period is 7. **SCK is parked, not
+clocking.** That stands.
+
+#### ⚠ YOUR TIMING MODEL CORRECTION IS ACCEPTED — AND IT DEFEATS WIDENING
+
+*"cand 2 at +1_161 shows MOSI dropping for 3 samples BEFORE SCK moves at all — the shape of
+command bits, not a data burst."* And at 374 µs, head/+1024/tail are all idle.
+
+**Widening from the first CS fall cannot reach the burst.** After CMD17's R1 the driver polls
+for the `$FE` start token, and that poll runs for hundreds of µs to milliseconds on a real card.
+No window anchored at CS-fall gets past it reliably.
+
+**So the trigger goes deeper instead of the window getting wider.** The capture cog now counts
+**SCK rising edges** after CS falls and starts after `SCK_EDGE_SKIP` of them. The command frame
+is ~48 edges plus a bounded few polls; the data burst is 4096. Skipping a couple of hundred
+lands *inside* the burst **without needing to know how long the token wait took** — which is
+exactly the unknown that defeated widening.
+
+| flag | skip | |
+|---|---|---|
+| `-D SKIP_NONE` | 0 | session 51/52 behaviour |
+| `-D SKIP_SMALL` | 32 | just past the command frame |
+| *(default)* | **200** | past command + R1 + bounded token polls |
+
+New **stage 5** = CS fell but fewer than that many edges followed, so a wrong guess reports
+rather than hangs. **Discrete flags, not a valued `-D`** — this project has a recorded gotcha
+about that, and a valued define resolving to something unintended is the same failure class as
+the five above.
+
+**Your minor find is fixed too:** the context dump read `capBuf[-1]` when the index was 1. A
+dump that invents a byte is worse than one that declines. Index 1 is now also labelled
+degenerate for alternating packings, per your session-51 note.
+
+#### ▶ SESSION 53 — three runs, read-only, seated SanDisk fine
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP                  # skip 200
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D SKIP_SMALL    # skip 32
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D SKIP_NONE     # control
+```
+
+**`SKIP_NONE` is the control** — it reproduces session 52, so the three are directly comparable
+and any change is attributable to the skip alone. The banner now declares `SCK_EDGE_SKIP` and
+`xfrq`, because these arms change only constants and a flag that failed to take would otherwise
+be invisible.
+
+**If SCK finally clocks at skip 200, the instrument is in the data burst and this front turns
+into a measurement.**
+
+#### SHAs
+
+Driver **`61c4811`**, roster **`b868f7b`**, unmoved.
+
+### Container hand-back, session 51 → 52 — superseded, kept for context
