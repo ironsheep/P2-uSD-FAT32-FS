@@ -174,6 +174,10 @@ OBJ
 
 DAT
     capBuf      BYTE    0[CAP_SAMPLES]
+    capStack    LONG    0[64]
+    capTrigger  LONG    0
+    capDone     LONG    0
+    capCog      LONG    0
     secBuf      BYTE    0[512]
 
     chKind      LONG    0[8]
@@ -221,9 +225,12 @@ PUB go() | status, hp, sckBit, csBit, mosiBit, misoBit, csIdx, period, nOk, nFai
     ' ---- capture around one ordinary driver transaction ---------------------------------
     bytefill(@capBuf, CAP_SENTINEL, CAP_SAMPLES)
 
-    armCapture(@capBuf, CAP_SAMPLES)            ' streamer runs autonomously from here
-    status := sd.readSectorRaw(PROBE_SECTOR, @secBuf)
-    ' our cog slept in WAITATN during the transfer; the streamer did not.
+    armCapture(@capBuf, CAP_SAMPLES)            ' dedicated cog, parked on the trigger
+    triggerCapture()                            ' open the window...
+    status := sd.readSectorRaw(PROBE_SECTOR, @secBuf)     ' ...and make the bus move
+    if not waitCapture(500)
+        debug("  *** capture cog did not report completion within 500 ms ***")
+        debug("  *** streamer may not have run -- check the mode word ***")
 
     if status < 0
         debug("  NOTE: readSectorRaw returned ", sdec_(status), " -- capture still analysed")
@@ -331,29 +338,89 @@ PRI finish()
 ' Capture
 ' -------------------------------------------------------------------------------------------
 
-PRI armCapture(pBuf, nSamples) | mode, xf
-' Arm the streamer to capture 8 pin states per sample into pBuf, one sample per sysclk.
-' Returns IMMEDIATELY -- the streamer is autonomous DMA and keeps running while this cog
-' blocks elsewhere. Configures no pin: the D[23] bit here is WRFAST-enable, not
-' pin-output-enable (p2kbArchPinSelection, enable_control).
+PRI armCapture(pBuf, nSamples) | ignored
+' Launch a DEDICATED COG to perform the capture, and wait for it to be primed.
 '
-' @param pBuf - hub destination
-' @param nSamples - samples to capture (one byte each in this mode)
+' *** WHY A SECOND COG, AND WHY THIS INSTRUMENT FAILED TWICE WITHOUT ONE. ***
+'
+' The original design armed the streamer from this cog and then returned to Spin2 to call
+' the driver API, expecting the streamer to keep filling hub autonomously. IT CANNOT.
+' p2kbArchFifo, quoting Silicon Doc v35: the hub FIFO has two roles -- streamer/software
+' transfer, and hubexec instruction prefetch -- and "these two roles are MUTUALLY EXCLUSIVE:
+' while a cog is in hub-execute mode, the FIFO is committed to instruction prefetch and the
+' streamer/software FIFO instructions are forbidden." RDFAST, WRFAST, XINIT and XCONT are
+' named FORBIDDEN in hubexec.
+'
+' The Spin2 interpreter executes from hub. So the moment the inline PASM block ended and
+' Spin2 resumed interpreting bytecodes, the cog re-committed the FIFO to instruction
+' prefetch and TORE DOWN the WRFAST the streamer was writing through. A few samples landed
+' -- enough for captureLanded() to pass -- and then nothing. Sessions 40 and 41 both
+' reported trans=1 with interior=0 on every bit, which is exactly that signature.
+'
+' It is also why the driver's own streamer sites always run WRFAST -> XINIT -> WAITXFI
+' inside ONE PASM block: the transfer must COMPLETE before Spin2 resumes.
+'
+' So the capture owns a cog. Its whole sequence -- trigger poll, WRFAST, SETXFRQ, XINIT,
+' WAITXFI, done flag -- runs uninterrupted in cogexec, and it blocks in WAITXFI for the
+' full window rather than returning between arming and finishing. The trigger poll uses
+' RDLONG, which is ordinary hub access and not a FIFO instruction, so it is legal.
+
+    capTrigger := 0
+    capDone    := 0
+    capCog     := COGSPIN(NEWCOG, captureCog(pBuf, nSamples), @capStack) + 1
+    if capCog == 0
+        debug("  *** FATAL: no free cog for the capture ***")
+        return
+    waitms(2)                                   '  let it reach the trigger poll
+
+
+PRI triggerCapture()
+' Fire the capture. Called immediately before the driver API call so the window opens as
+' close as possible to the traffic rather than a guessed number of microseconds earlier.
+    capTrigger := 1
+
+
+PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, tmp
+' Runs in its own cog. Everything after the ORG is cogexec, so the FIFO is ours.
 
     mode := CAP_MODE_BASE | (CAP_BASE << 17) | nSamples
 #ifdef SURVEY
-    '  1:64 -- 131_072 samples x 64 sysclks = 24 ms at 350 MHz. Far too coarse to resolve a
-    '  bit, which is the point: this arm answers WHERE the traffic is, not what it says.
+    '  1:64 -- coarse on purpose. This arm answers WHERE the traffic is, not what it says.
     xf   := $0200_0000
 #else
-    xf   := $8000_0000                                  ' 1:1 -- every clock (p2kbArchNcoTiming)
+    xf   := $8000_0000                          '  1:1, every clock (p2kbArchNcoTiming)
 #endif
+    trigAddr := @capTrigger
+    doneAddr := @capDone
 
     ORG
-                WRFAST    #0, pBuf                      ' hub write pointer, no block wrap
-                SETXFRQ   xf                            ' one sample per sysclk
-                XINIT     mode, #0                      ' start; does NOT block
+.poll         RDLONG    tmp, trigAddr           '  ordinary hub read -- NOT a FIFO op
+              TJZ       tmp, #.poll
+
+              WRFAST    #0, pBuf                '  FIFO -> write mode, ours alone
+              SETXFRQ   xf
+              XINIT     mode, #0
+              WAITXFI                           '  block HERE, in cogexec, to completion
+
+              MOV       tmp, #1
+              WRLONG    tmp, doneAddr
     END
+
+
+PRI waitCapture(msLimit) : ok | deadline
+' Wait for the capture cog to report completion, then reclaim the cog.
+
+    deadline := GETMS() + msLimit
+    ok := false
+    repeat
+        if capDone <> 0
+            ok := true
+            quit
+        if GETMS() - deadline > 0
+            quit
+    if capCog > 0
+        cogstop(capCog - 1)
+        capCog := 0
 
 
 PRI captureLanded() : landed | i, n

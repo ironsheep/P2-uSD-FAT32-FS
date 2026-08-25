@@ -357,6 +357,29 @@ PUB go() | status, offset, ok, err, hz, hp, nPass, inBand, rdst, crc0, mis0, dCr
         else
             debug("  band centre=", sdec_((passLo + passHi) / 2), ...
                   "  half-width=", udec_((passHi - passLo) / 2), "  BOTH EDGES MEASURED")
+
+        ' ------------------------------------------------------------------------------
+        ' THE BAND IN NANOSECONDS -- the unit the phenomenon may actually live in.
+        '
+        ' Converting session 40's four rates to ns showed the stage-4 band's LOWER edge
+        ' sitting at 15.0 / 16.0 / 16.7 / 17.1 ns across sysclk 200..350 -- essentially
+        ' constant -- while the same edge in SYSCLKS ran 3, 4, 5, 6, a 100% spread. A
+        ' quantity that is constant in TIME and variable in SYSCLKS is a propagation
+        ' delay, not a phase: the card's DataOut launch plus the board round trip.
+        '
+        ' If that model holds, a fixed offset can never serve the sysclk range, because a
+        ' sysclk-invariant CONSTANT cannot express a sysclk-invariant TIME -- which is
+        ' exactly why +3 failed. The pad would instead be derived at runtime from a
+        ' measured per-card delay.
+        '
+        ' So every band prints in ns from here on. Compare the ns edges ACROSS sysclk
+        ' arms: flat in ns = propagation delay; flat in sysclks = phase.
+        ' ------------------------------------------------------------------------------
+        debug("  in NANOSECONDS: delay ", udec_(delayOf(passLo)), "..", udec_(delayOf(passHi)), ...
+              " sysclks = ", udec_(nsX10(delayOf(passLo)) / 10), ".", udec_(nsX10(delayOf(passLo)) // 10), ...
+              " .. ", udec_(nsX10(delayOf(passHi)) / 10), ".", udec_(nsX10(delayOf(passHi)) // 10), " ns")
+        debug("  (bit period ", udec_(2 * hp), " sysclks = ", udec_(nsX10(2 * hp) / 10), ".", ...
+              udec_(nsX10(2 * hp) // 10), " ns)   *** COMPARE ns EDGES ACROSS SYSCLK ARMS ***")
         debug("  *** THIS CARD CAN DO hp=4 -- the stage-4 failure is a PHASE problem. ***")
         debug("  Dialling the offset keeps the FULL 43.75 MHz rung, which beats falling")
         debug("  back to 35 MHz. Compare this band against a card that already negotiates:")
@@ -406,3 +429,20 @@ PRI bufMatch(pRef, pGot, nLen) : isSame | idx
         if BYTE[pRef][idx] <> BYTE[pGot][idx]
             isSame := false
             quit
+
+
+PRI delayOf(offset) : nSysclks
+' The WAITX value the driver actually uses for a given offset: hp + offset, floored at the
+' WAITX minimum of 2. Mirrors effectiveAlignDelay() with the floor rule lifted, which is the
+' state this tool sweeps in.
+
+    nSysclks := sd.debugGetCurrentHp() + offset
+    if nSysclks < 2
+        nSysclks := 2
+
+
+PRI nsX10(nTicks) : nTenths
+' Tenths of a nanosecond for a sysclk count, without overflowing 32 bits.
+' ns = sysclks * 1e9 / CLKFREQ, so tenths = sysclks * 10_000 / (CLKFREQ / 1_000_000).
+
+    nTenths := nTicks * 10_000 / (CLKFREQ / 1_000_000)
