@@ -9,6 +9,15 @@
 ''               read back, classify CORRECT / SHIFTED-LATE / SHIFTED-EARLY / OTHER.
 ''               Output: one line per pad + the passing band. The DAT default ships at
 ''               the band's center (applied as a follow-up edit, not by this tool).
+''
+''   -D TX_HS ... Run the sweep at hp=4 INSIDE verified high-speed mode, rather than at
+''               whatever initCardOnly settles (hp=7 / 25 MHz at 350 MHz sysclk, which is
+''               how the existing map was made). High speed lands on hp=4 at EVERY practical
+''               sysclk, so this one map covers every design's high-speed write path -- and
+''               it is where every high-speed write we have ever done already runs, without
+''               ever having been characterised. Requires a card that NEGOTIATES; the arm
+''               refuses to run otherwise, because without hp=4 it measures nothing.
+''
 ''   Author..... Iron Sheep Productions, LLC
 ''
 '' =================================================================================================
@@ -79,6 +88,73 @@ PUB go() | result, pad, bandLo, bandHi, inBand, center
         buildCidStrings(@cid_buf)
         debug("  >>> SERIAL PSN=", uhex_long_((cid_buf[9] << 24) | (cid_buf[10] << 16) | (cid_buf[11] << 8) | cid_buf[12]), ...
             "  PNM='", zstr_(@cidPnm), "' <<<")
+
+#ifdef TX_HS
+    ' ---- hp=4 ARM, INSIDE VERIFIED HIGH-SPEED MODE (added 2026-08-25) -----------------
+    '
+    ' *** THIS IS THE CONFIGURATION THAT ACTUALLY SHIPS, AND IT HAS NEVER BEEN MEASURED. ***
+    ' applySPISpeed(50_000_000) computes ceil(sysclk / 100 MHz) and the driver floors
+    ' half_period at 4, so HIGH SPEED LANDS ON hp=4 AT EVERY PRACTICAL SYSCLK -- 200, 250,
+    ' 300 and 350 MHz alike, only the resulting frequency differs. One pad map at hp=4
+    ' therefore covers every design's high-speed write path at once. Every high-speed write
+    ' this project has ever done already ran here, uncharacterised.
+    '
+    ' *** AND UNLIKE THE READ-SIDE hp=5 QUESTION, THIS ONE IS REACHABLE. *** That one needed
+    ' a card that FAILS at hp=4 to get inside high-speed mode at hp=5 -- chicken and egg,
+    ' because the failure is the thing blocking entry. This needs a card that SUCCEEDS at
+    ' hp=4, and 18 of the 35 surveyed do. Use one of those.
+    '
+    ' ORDER MATTERS -- the same trap that bit SD_phase_sweep_test. NEGOTIATE FIRST, with
+    ' every knob still at its shipped value. Touching the phase knobs before the CMD6 verify
+    ' read puts an untested alignment on the very read that decides whether negotiation
+    ' succeeded, and makes a perfectly good card look like it failed.
+    if not sd.attemptHighSpeed()
+        if sd.error() == 0
+            debug("  HS ARM: card DECLINED high speed -- pick a card that negotiates.")
+        else
+            debug("  HS ARM: negotiation FAILED, ERROR(): ", sdec_(sd.error()), ...
+                  " -- NOT a decline. This card cannot host the hp=4 arm.")
+        debug("  This arm is MEANINGLESS without hp=4. Not a failure in itself.")
+        waitms(500)
+        debug("END_SESSION")
+        return
+    debug("  HS ARM: high speed ACTIVE at ", udec_(sd.getSPIFrequency() / 1000), ...
+          " kHz, hp=", udec_(sd.debugGetCurrentHp()))
+    if sd.debugGetCurrentHp() <> 4
+        debug("  *** UNEXPECTED hp -- this arm exists to characterise hp=4. STOP. ***")
+        waitms(500)
+        debug("END_SESSION")
+        return
+#endif
+
+#ifdef TX_HP5
+    ' ---- hp=5 ARM, DEFAULT MODE, ABOVE SPEC (added 2026-08-25) ------------------------
+    '
+    ' *** THIS IS THE RUNG THE FALLBACK LADDER WOULD USE, AND ITS WRITE PAD IS MEASURED
+    ' LOSING. *** The driver records the losing residue moving with hp -- pads 8,22 at
+    ' hp=14, 8,15 at hp=7, 4,9 at hp=5 -- and our shipped default IS pad 4. So at hp=5 the
+    ' default lands on the cliff, on 3 of 5 cards surveyed, as whole-sector silent
+    ' corruption with no error and no CRC catch.
+    '
+    ' *** WHY THIS BLOCKS THE LADDER RATHER THAN FOLLOWING IT. *** The ladder decides which
+    ' rung to use from a READ verify, and a read verify cannot see a write problem. A ladder
+    ' that fell back to hp=5 on a clean read would then write with a known-bad pad. So the
+    ' rung has to be write-characterised at BUILD time, not just read-verified at runtime,
+    ' and that makes this measurement a PREREQUISITE for the feature.
+    '
+    ' Reached by setting the clock in default mode, deliberately above spec, because the
+    ' write-pad question is indexed by hp and this is the only way to reach hp=5 at all.
+    ' Overspeed is exactly what debugSetOverspeedAllowed exists for.
+    sd.debugSetOverspeedAllowed(true)
+    debug("  hp=5 ARM: requested 35_000 kHz, got ", udec_(sd.setSPISpeed(35_000_000) / 1000), ...
+          " kHz, hp=", udec_(sd.debugGetCurrentHp()))
+    if sd.debugGetCurrentHp() <> 5
+        debug("  *** UNEXPECTED hp -- this arm exists to characterise hp=5. STOP. ***")
+        waitms(500)
+        debug("END_SESSION")
+        return
+    debug("  ABOVE SPEC BY DESIGN. Scratch LBAs only; expect corruption AT the losing pads.")
+#endif
 
     repeat pad from PAD_MIN to PAD_MAX
         sd.debugSetTxAlignDelay(pad)

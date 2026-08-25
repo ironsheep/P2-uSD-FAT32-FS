@@ -1,0 +1,201 @@
+'' =================================================================================================
+''
+''   File....... SD_hs_align_sweep.spin2
+''   Purpose.... Does a stage-4 card negotiate high speed at SOME OTHER align offset?
+''   Author..... Stephen M Moraco
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... AUG 2026
+''   Updated.... 25 AUG 2026
+''
+'' =================================================================================================
+''
+'' *** THIS REACHES A CELL THE CAMPAIGN HAS CALLED UNREACHABLE FOR THREE SESSIONS. ***
+''
+'' The open question is whether the hp=4 read band exists INSIDE verified high-speed mode on
+'' the four cards that fail there. Every attempt to measure it has been blocked the same way:
+'' SD_phase_sweep_test's in-HS arm calls attemptHighSpeed() and returns early when it fails --
+'' and failing is precisely what a stage-4 card does. Chicken and egg. The other route,
+'' setting the clock by hand, is refused by design: CMD_SET_SPI_SPEED calls
+'' applyDefaultSpeedMode() first, because dropping the host clock while the card stays on
+'' high-speed output timing STRANDS THE LINK.
+''
+'' The way in is not to sweep after entering high speed. It is to sweep the offset that the
+'' ENTRY VERIFY ITSELF USES.
+''
+''   align_delay := effectiveAlignDelay()      ' driver L8439, evaluated PER READ CALL
+''
+'' The 50 MHz verification read goes through readSector(), so it honours whatever offset is
+'' set when it runs. Set the offset, then call attemptHighSpeed(), and the verify happens at
+'' that offset. A pass means THAT OFFSET WORKS AT hp=4 ON THIS CARD.
+''
+'' WHAT IT DECIDES, AND WHY IT OUTRANKS THE LADDER
+''
+''   A passing offset exists  -> the stage-4 failure is a PHASE problem at hp=4, fixable by
+''                               dialling the offset, and the card keeps the FULL 43.75 MHz
+''                               rung. *** THAT IS STRICTLY BETTER THAN FALLING BACK TO
+''                               35 MHz, AND IT NEEDS NO LADDER AT ALL. ***
+''   No offset passes         -> hp=4 is genuinely unreachable for this card and a lower
+''                               rung is the only remedy. The ladder earns its place.
+''
+'' Either answer is decisive, and this is READ-ONLY: attemptHighSpeed() probes, reads a
+'' baseline, switches, and re-reads. No writes, no format, no rested write cell spent.
+''
+'' TWO THINGS THAT WILL LOOK LIKE FAILURES AND ARE NOT
+''
+'' 1. THE FLOOR RULE IS LIFTED HERE ON PURPOSE. effectiveAlignDelay() withholds POSITIVE
+''    offsets at hp=4 in production, so without lifting it every positive offset would behave
+''    as 0 and the sweep would measure one cell twelve times. Lifting it is what makes the
+''    range reachable -- and it is also why large positive offsets are EXPECTED to fail: at
+''    hp=4 the whole bit period is 2*hp = 8 sysclks, so an offset of +5 exceeds it. Round 8a
+''    measured exactly that breakage. A failure at +5 is the instrument working.
+''
+'' 2. THE BASELINE READ RUNS AT hp=7, BEFORE THE SWITCH. A large offset can break THAT read
+''    instead, which surfaces as stage 2 rather than stage 4. *** BUILD WITH -D SD_DBG_HSPEED
+''    AND READ THE STAGE. *** Without the trace, "it failed" conflates a broken baseline with
+''    a broken verify, and those are opposite findings.
+''
+'' =================================================================================================
+
+CON
+
+    _CLKFREQ        = 350_000_000
+
+#ifdef SD_PINS_EXTERNAL
+    SD_CS   = 20
+    SD_MOSI = 19
+    SD_MISO = 18
+    SD_SCK  = 21
+#else
+    SD_CS   = 60
+    SD_MOSI = 59
+    SD_MISO = 58
+    SD_SCK  = 61
+#endif
+
+    DEBUG_MASK      = 0
+    DEBUG_BAUD      = 2_000_000
+
+    ' Matches the widened debugSetAlignDelayOffset clamp [-8, +16].
+    OFF_MIN         = -8
+    OFF_MAX         = 16
+
+#ifdef __SPINTOOLS__
+#define SD_INCLUDE_ALL
+#elseifdef __FLEXSPIN__
+#define SD_INCLUDE_ALL
+#pragma exportdef SD_INCLUDE_ALL
+#else
+#pragma exportdef SD_INCLUDE_ALL
+#endif
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+
+DAT
+    cid_buf       BYTE    0[16]
+    passLo        LONG    0
+    passHi        LONG    0
+
+PUB go() | status, offset, ok, err, hz, hp, nPass, inBand
+
+    debug(" ")
+    debug("==================================================================")
+    debug("  HIGH-SPEED ALIGN SWEEP -- does a stage-4 card pass at SOME offset?")
+    debug("==================================================================")
+    debug("  READ-ONLY. attemptHighSpeed() probes, reads, switches, re-reads.")
+    debug("  Build with -D SD_DBG_HSPEED or a failure cannot be attributed to a stage.")
+    debug(" ")
+
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if status < 0
+        debug("FATAL: initCardOnly failed: ", sdec_(status))
+        waitms(500)
+        debug("END_SESSION")
+        return
+
+    if sd.readCIDRaw(@cid_buf) == 0
+        debug("  >>> SERIAL PSN=", uhex_long_((cid_buf[9] << 24) | (cid_buf[10] << 16) | ...
+              (cid_buf[11] << 8) | cid_buf[12]), " <<<")
+    debug("  effective align delay as shipped: ", sdec_(sd.debugGetEffectiveAlignDelay()), ...
+          "  (offset default is +5; the hp=4 floor rule may be withholding it)")
+    debug(" ")
+
+    ' The floor rule is lifted for the whole sweep -- see note 1 in the header. Production
+    ' keeps it; this tool is characterisation and says so in its own output.
+    sd.debugSetAlignFloorRuleEnabled(false)
+    debug("  FLOOR-CELL RULE LIFTED for measurement (production keeps it)")
+    debug(" ")
+
+    nPass := 0
+    passLo := 99
+    passHi := -99
+    repeat offset from OFF_MIN to OFF_MAX
+        sd.debugSetAlignDelayOffset(offset)
+
+        ' Each attempt starts from default speed mode. A previous PASS left the card in
+        ' high-speed mode, and the only sanctioned way out is touching the clock -- which
+        ' applyDefaultSpeedMode() does inside the CMD_SET_SPI_SPEED handler.
+        sd.setSPISpeed(25_000_000)
+
+        ok  := sd.attemptHighSpeed()
+        err := sd.ERROR()
+        hz  := sd.getSPIFrequency()
+        hp  := sd.debugGetCurrentHp()
+
+        if ok
+            nPass++
+            if offset < passLo
+                passLo := offset
+            if offset > passHi
+                passHi := offset
+            debug("  offset=", sdec_(offset), "  PASS   ", udec_(hz / 1000), " kHz  hp=", udec_(hp))
+        else
+            debug("  offset=", sdec_(offset), "  fail   ERROR()=", sdec_(err), "  (", udec_(hz / 1000), " kHz)")
+
+    ' Leave the card where production would have it.
+    sd.setSPISpeed(25_000_000)
+    sd.debugSetAlignFloorRuleEnabled(true)
+    sd.debugSetAlignDelayOffset(5)
+
+    debug(" ")
+    debug("  ---- verdict ----")
+    if nPass == 0
+        debug("  NO OFFSET PASSED. hp=4 is unreachable on this card at any phase in")
+        debug("  [", sdec_(OFF_MIN), "..", sdec_(OFF_MAX), "]. A lower rung is the only remedy --")
+        debug("  the fallback ladder earns its place for this card.")
+    else
+        debug("  PASSED at ", udec_(nPass), " offset(s), band [", sdec_(passLo), "..", sdec_(passHi), "]")
+        debug("  *** THIS CARD CAN DO hp=4 -- the stage-4 failure is a PHASE problem. ***")
+        debug("  Dialling the offset keeps the FULL 43.75 MHz rung, which beats falling")
+        debug("  back to 35 MHz. Compare this band against a card that already negotiates:")
+        debug("  if the bands DIFFER, the offset must become per-card, which is a much")
+        debug("  bigger claim than a fixed constant and needs saying out loud.")
+    debug(" ")
+    sd.stop()
+    waitms(300)
+    debug("END_SESSION")
+
+
+CON { license }
+{{
+ -------------------------------------------------------------------------------------------------
+  MIT License -- Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify, merge,
+  publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons
+  to whom the Software is furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies or
+  substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+  PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
+  FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+  OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  DEALINGS IN THE SOFTWARE.
+ -------------------------------------------------------------------------------------------------
+}}
