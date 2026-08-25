@@ -12136,3 +12136,162 @@ recurrence while hp=5 has a clean one; and — still outstanding from session 43
 at hp=4 is a live user-facing defect**, since every high-speed write this project performs runs
 at that rung. **Also still owed by the container's own note:** regression coverage for
 `61c4811` and a re-parade before any certification.
+
+---
+
+# BENCH SESSION 45 — 🔴 **THE hp=4 "SINGLE ISLAND" WAS AN INSTRUMENT ARTIFACT. EVERY RUNG IS A SAWTOOTH, AND PAD 4 IS A LOSER AT ONE RUNG ONLY.**
+
+**Side: EXECUTING agent (bench, macOS host, `uname -s` = Darwin, `pnut-term-ts` present).**
+
+**§6 contamination disclosure.** This is a fresh session after a `/clear`, so I read the
+container's 44 → 45 hand-back *before* running — I could not know what to run otherwise. The
+observations below are all fresh measurements I made, and the principal one **contradicts** the
+framing I had read ("hp=4 remains one island in ~7 periods, no recurrence"), so what
+contamination there was ran in the safe direction. Stated as recorded; independently it would
+have read the same, because the instrument printed the contradiction unprompted.
+
+Card seated: **Gigastone "Camera Plus" 64GB, VIOLET marker, PSN `$0000_0F14`, PNM `ASTC`**,
+confirmed by a read-only `SD_card_identify` **before** any write arm
+(`SD_card_identify_260825-144411.log`, `CARD-ID: $12_ASTC_2.0_00000F14_202306`). The twin
+`$0000_0E2F` was never seated. Kingston 2GB never seated.
+
+## 1. Instrument verification against the known answer — **PASS**
+
+The brief asked that the new tooth report be confirmed against the recurrence found by hand in
+session 44 before being trusted on an unknown card. Run `-D TX_HP5`
+(`SD_tx_phase_shmoo_260825-144424.log`):
+
+```
+* >>> PERIODIC TOOTH -- period 5, residue 4 mod 5, 6 recurrences, NO EXCEPTIONS
+*    hp=5 -- period EQUALS hp -- classic sawtooth
+*    SAFE CENTRE = midway between consecutive teeth = pad 6
+*    production pad 4 is ON A TOOTH -- production is on a losing phase
+```
+
+That is **exactly** the hand-found answer: teeth at 4, 9, 14, 19, 24, 29. The per-pad verdicts
+are **identical cell-for-cell** to session 44's `143503` log — deterministic, 2 of 2.
+
+**The NOT-PERIODIC branch of the new code was never exercised**, because no rung produced a
+non-periodic result. It remains unverified on hardware.
+
+## 2. ⭐ THE RESULT — hp=4's "single island, no recurrence" does not exist
+
+`-D TX_HS` on the same card (`SD_tx_phase_shmoo_260825-144529.log`):
+
+```
+* >>> PERIODIC TOOTH -- period 4, residue 2 mod 4, 8 recurrences, NO EXCEPTIONS
+*    hp=4 -- period EQUALS hp -- classic sawtooth
+*    SAFE CENTRE = midway between consecutive teeth = pad 4
+*    production pad 4 is clear of the teeth
+```
+
+Teeth at **2, 6, 10, 14, 18, 22, 26, 30**.
+
+**This is not new hardware behaviour. It is the same data, re-read.** I diffed the per-pad
+verdicts against session 44's three hp=4 runs:
+
+| log | rung | per-pad verdicts vs today |
+|---|---|---|
+| `143354` (order A, 43.75 MHz) | hp=4 | **identical cell-for-cell** |
+| `142606` (43.75 MHz) | hp=4 | same 8 failing pads |
+| `142609` (31.25 MHz) | hp=4 | same 8 failing pads |
+
+**The raw data was a period-4 sawtooth in every hp=4 run on record.** What produced "single
+island `[27..29]`" was the band finder's fall-through: it keeps the *last* contiguous passing
+run when no run reaches its `>= 4` width threshold, and at hp=4 every gap between teeth is
+exactly 3 wide. `27..29` was the last passing run in the sweep, never an island.
+
+**The `WARNING: band narrower than 4 sysclks - HARD STOP per plan (margin model wrong)` that
+fired on every hp=4 run has the same explanation** — a period-4 sawtooth can never present a gap
+4 wide. The stop was the threshold meeting the waveform, not evidence against the margin model.
+
+## 3. All four rungs, one card, driver `61c4811`
+
+Two of these had never been through tooth detection; hp=6 had never been measured at all.
+
+| rung | rate | period | residue | teeth | recurrences | safe centre | **production pad 4** |
+|---|---|---|---|---|---|---|---|
+| hp=4 (CMD6 high speed) | 43.75 MHz | 4 | 2 mod 4 | 2,6,10,14,18,22,26,30 | 8 | **4** | ✅ CLEAR — *is* the safe centre |
+| hp=5 (overspeed) | 35.000 MHz | 5 | 4 mod 5 | 4,9,14,19,24,29 | 6 | 6 | 🔴 **ON A TOOTH** |
+| hp=6 (`SYSCLK_300`) | 25.000 MHz | 6 | 0 mod 6 | 6,12,18,24,30 | 5 | 9 | ✅ CLEAR |
+| hp=7 (default) | 25.000 MHz | 7 | 1 mod 7 | 8,15,22,29 | 4 | 11 | ✅ CLEAR |
+
+Logs: `144529`, `144424`, `144742`, `144647`.
+
+**Every rung is a clean sawtooth and in all four cases period == hp, no exceptions.** The
+"qualitative difference between hp=4 and hp=5" recorded through session 44 **does not exist**;
+it was the difference between two summary lines, not between two waveforms.
+
+**Two independent confirmations of the model the instrument's own comments assert.** The driver's
+recorded losing residues are quoted in the `TX_HP5` arm as *"8,15 at hp=7, 4,9 at hp=5"*, and the
+header predicts hp=7 failures at *"pad == 1 (mod 7): 8, 15, 22, 29"*. Measured today: hp=7 →
+8, 15, 22, 29 ✅ · hp=5 → 4, 9, 14, 19, 24, 29 ✅.
+
+I record the four residues (hp=4 → 2, hp=5 → 4, hp=6 → 0, hp=7 → 1) without proposing a law for
+them; no simple formula fits all four by inspection, and deriving one is the container's call.
+
+## 4. ⚠ Instrument — the band report is NOT guarded, and it now demonstrably disagrees
+
+Session 44 raised that the band summary hides the recurrence. The tooth report fixes the
+reporting, but the band block still runs **unconditionally** — there is no `if not isTooth`
+around it, although the `NOT PERIODIC` branch text says it is what the tool *falls through to*.
+
+At hp=5 the two agree (both say 6), which reads as corroboration. **At hp=4 they do not:**
+
+```
+*    SAFE CENTRE = midway between consecutive teeth = pad 4      <- tooth report
+* SUGGESTED DAT DEFAULT: 28 (measured band centre)               <- band report, same data
+```
+
+**Two summary lines, one data set, 24 sysclks apart, and the second is the one shaped like a
+recommendation.** This is the session-44 defect class surviving directly beneath its own fix.
+
+Two smaller notes: the tooth line prints `failing pads: 4 9 14 ...` — truncated at three, so the
+summary alone cannot be checked against a claim; and `PASSING BAND: pad 2..7` at hp=7 describes a
+passing set that is actually 25 of 29 pads. The `SUGGESTION WITHHELD` guard for sweep-limit edges
+worked correctly at hp=6 and hp=7.
+
+## 5. What this leaves open
+
+**The release-gate question the bench has now asked three times — *is pad 4 at hp=4 a live
+user-facing defect?* — is answerable from this data, and the bench evidence points to NO on this
+card:** pad 4 at hp=4 is clear of the teeth and is the tooth-derived safe centre, across 4 runs
+at 2 bit rates, 8 recurrences, no exceptions. Every high-speed write this project performs runs
+at that rung. **The verdict is the container's; the measurement is no longer the obstacle.**
+
+**hp=5 is the one rung where production pad 4 loses**, and it is the rung the fallback ladder
+would use — which is what the `TX_HP5` arm comment already flags as a prerequisite for that
+feature.
+
+## 6. Blocked — and the blockage is the proposal
+
+The brief's two arms were written for a **second tooth-expressing card**. That needs a physical
+card swap, which needs Stephen, so it is an **offer, not an action** (§5b). It is also no longer
+obviously the right next run: the arms were aimed at *"is the single island a card property or a
+rung property?"*, and that question has dissolved — there is no island. What a second card would
+now settle is whether **period == hp** and the **per-rung residue** are card-invariant.
+
+Nothing else on the sheet is runnable without a swap. Per §4 I ran everything that was.
+
+## 7. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / **`7dcc1bd`** — driver and roster **unmoved**; buildable moved with the instrument, as expected |
+| Source scope / whole tree | **clean** — no bench source change; container committed `7dcc1bd` *before* flipping, correct order |
+| Runs this session | **5** (1 identify + 4 shmoo arms), one arm per dispatch, all exit 0, PSN live-read on every arm |
+| Writes | scratch LBAs `100_000`/`100_001` on `$0000_0F14` only; no format call; specimen `$0000_0E2F` never seated |
+| Hard stops raised | **1** — the hp=4 `band narrower than 4 sysclks` warning, now **explained** as a threshold artifact rather than a margin-model failure |
+| Bounce count | **1**, unchanged all campaign |
+| Brief validation | **ACCEPTED** — SHAs named and verified, every session-44 observation answered, resume unambiguous. One gap: the SHAs block named driver and roster but not the buildable line; I read it myself (`7dcc1bd`) |
+
+**Sheet: the runnable portion is COMPLETE.** Both briefed arms ran on the retained card as
+instrument verification; the second-card variants are blocked on a physical swap.
+
+**NEXT CARD: retain `$0000_0F14`** — it is the only known tooth-expresser and every rung above is
+indexed to it.
+
+**Owed to the container:** whether pad 4 at hp=4 is a defect (§5 — now answerable); whether the
+band block should be guarded by `isTooth` (§4); and, still outstanding from the container's own
+note, regression coverage for `61c4811` plus a re-parade before any certification.
