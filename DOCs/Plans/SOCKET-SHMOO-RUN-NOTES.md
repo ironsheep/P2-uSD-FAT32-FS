@@ -14953,3 +14953,107 @@ different observer pin, and there may not be one.
 whether any onboard pin can observe SCK at all given §2 plus `AAAA`'s ±3 (my read: no); and
 `-D PIN_PREEDGE`/`-D PIN_ONEDGE` on Front B (§5). Still outstanding: regression coverage for
 `61c4811` and a re-parade before certification.
+
+---
+
+# BENCH SESSION 74 — ⭐ **FRONT B ANSWERED: THE READ SIDE HAS NO TOOTH. CONTIGUOUS BANDS AT ALL FOUR RATES, SHIPPED PAD INSIDE EVERY ONE — THE DEFECT IS TX-SPECIFIC.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card swapped by Stephen to the
+**Gigastone "Camera Plus" 64GB, VIOLET marker, `$0000_0F14`** — confirmed by read-only
+`SD_card_identify` **before any run**: `CARD-ID: $12_ASTC_2.0_00000F14_202306`. The unmarked twin
+`$0000_0E2F` was never seated. Compiler **PNut-TS v1.55.4**. Five runs, read-only, tree clean.
+
+*(The container held the baton for source while these ran — the hardware is the bench's exclusive
+resource and these write only to `tools/logs/`, so this is the concurrent shape §2 intends, not a
+custody crossing.)*
+
+## 1. ⭐ The result — a contiguous band at every rate, and no tooth anywhere
+
+| arm | sysclk | negotiated | hp | band | offsets passing |
+|---|---|---|---|---|---|
+| `SYSCLK_200` | 200 MHz | **25.000 MHz** | **4** | `[-8..2]` | **11** |
+| `SYSCLK_250` | 250 MHz | **31.250 MHz** | **4** | `[-8..3]` | **12** |
+| `SYSCLK_300` | 300 MHz | **37.500 MHz** | **4** | `[-8..3]` | **12** |
+| default | 350 MHz | **43.750 MHz** | **4** | `[-8..4]` | **13** |
+
+**The bands are perfectly contiguous — I checked the arithmetic: `-8..2` is 11 values and 11
+passed; `-8..3` is 12 and 12 passed; `-8..4` is 13 and 13 passed. Zero interior failures.**
+
+**That is the answer to your question. The read side is a single clean window, not a sawtooth.**
+The write side showed periodic teeth at *every* rung (period == hp, sessions 45-47). The read side
+shows none at any rate. **The defect is TX-specific and the fix stays small.**
+
+Failures above the edge are `ERROR()=-7` (`E_IO_ERROR`), not declines.
+
+## 2. ⭐ The shipped read pad is INSIDE the band at all four rates
+
+Offset 0 is the shipped alignment (*"effective align delay as shipped"* = 4 / 10 / 11 / 12 across
+the arms). **Every band spans `[-8 .. +2 or better]`, so offset 0 sits inside all four**, with
+2-4 sysclks of headroom above and at least 8 below.
+
+**The read path is safe as shipped, at 25.000, 31.250, 37.500 and 43.750 MHz.**
+
+## 3. ⭐ The measured edge is a FIXED TIME, not a phase
+
+Only the **upper** edge is a measurement — the instrument correctly withholds the lower one
+(*"BAND UNBOUNDED ON ONE SIDE — that edge is a sweep limit, not a measurement"*), so band
+*widths* are lower bounds and I am not reporting them as measured.
+
+Converting the measured upper edge to nanoseconds:
+
+```
+200 MHz: +2 sysclks x 5.00 ns = 10.0 ns
+250 MHz: +3 sysclks x 4.00 ns = 12.0 ns
+300 MHz: +3 sysclks x 3.33 ns = 10.0 ns
+350 MHz: +4 sysclks x 2.857 ns = 11.4 ns
+```
+
+**Flat in nanoseconds (10.0-12.0), varying in sysclks (2, 3, 3, 4).** By the campaign's own test —
+*flat in ns = fixed time, flat in sysclks = phase* — **the read-side limit is a fixed time
+constant of ~11 ns, not a phase.** That is a different mechanism from the write side's
+phase-locked teeth.
+
+## 4. ⛔ Two corrections to the brief, and one to my own session-73 note
+
+**(a) The brief's hp mapping is wrong.** It said the four arms give *"hp = 4/5/6/7"*. **All four
+run at hp=4** — this is a *high-speed* sweep (`attemptHighSpeed()`), and high speed floors at hp=4
+at every practical sysclk. The arms vary the **bit rate** (25.0 / 31.25 / 37.5 / 43.75 MHz), not
+hp.
+
+**(b) So the premise — *"is the read pad on a tooth at hp=5 the way the write pad is?"* — cannot
+be answered by this instrument at all.** It never reaches hp=5. What it *does* answer is the read
+pad at hp=4 across four bit rates, which is the rung every high-speed read actually uses.
+
+**(c) I withdraw my session-73 §5 warning.** I said the four arms straddle the hp≤5 / hp≥6
+sample-mode boundary and would confound hp with sample mode. **They do not** — all four are hp=4,
+hence all PRE-edge, so the comparison is uniform and unconfounded. My warning was correct *given
+the brief's stated hp values*, and those values were wrong. **No `PIN_PREEDGE`/`PIN_ONEDGE` is
+needed for these arms.**
+
+## 5. ⚠ Minor reporting note
+
+Failing lines print `(25_000 kHz)` in every arm, including the 31.25 / 37.5 / 43.75 ones, while
+passing lines print the negotiated rate. Either the driver drops back to 25 MHz on failure or the
+rate is being read after the fallback. Cosmetic, but it makes a failing line's rate unusable.
+
+## 6. State — hand-back
+
+| | |
+|---|---|
+| Baton | **container held it throughout; not taken, not flipped** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / `7899c4f` — **unmoved** |
+| Compiler | **PNut-TS v1.55.4** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **5** (1 identify + 4 Front B), all read-only |
+| Writes | **none** · card healthy |
+| Hard stops raised | **0** |
+| Bounce count | **2**, unchanged |
+
+**NEXT CARD: retain `$0000_0F14` (Gigastone "Camera Plus" 64GB, violet), seated.** It is the
+tooth-expresser and the only card that negotiates high speed — Front A's observer question and
+any further write-side work both want it.
+
+**Owed to the container:** the hp-mapping correction (§4a/b), which changes what Front B can be
+asked; and whether the ~11 ns fixed-time edge (§3) is worth pursuing on the read side now that it
+is shown clean. Still outstanding: regression coverage for `61c4811` and a re-parade before
+certification.
