@@ -61,6 +61,9 @@ usage() {
     echo "  --external - Compile with -D SD_PINS_EXTERNAL (external SD header, base pin 16)"
     echo "               Default (no flag): P2 Edge onboard SD slot."
     echo "  -D <sym>   - Pass -D <sym> through to pnut-ts (repeatable)"
+    echo "  --cache-verify - Compile twice, cached and uncached, and FAIL if they differ."
+    echo "                   Slower. Use it on any target that reaches the driver by"
+    echo "                   two paths -- see the note at CACHE_VERIFY below."
     echo "  --stack-report - Compile with -D SD_INCLUDE_STACK_REPORT (measurement build:"
     echo "               enlarged worker stack + per-suite watermark line; see the"
     echo "               STACK_SIZE CON in the driver)"
@@ -85,6 +88,7 @@ shift
 
 TIMEOUT_SECS="60"
 PIN_DEFINE_FLAG=""
+CACHE_VERIFY=0
 STACK_DEFINE_FLAG=""
 EXTRA_DEFINE_FLAGS=""
 
@@ -100,6 +104,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --external)
             PIN_DEFINE_FLAG="-D SD_PINS_EXTERNAL"
+            shift
+            ;;
+        --cache-verify)
+            CACHE_VERIFY=1
             shift
             ;;
         --stack-report)
@@ -186,7 +194,30 @@ DEMO_PATH="$(_relpath "$PROJECT_ROOT/src/DEMO" "$TEST_DIR")/"
 REGTEST_PATH="$(_relpath "$PROJECT_ROOT/src/regression-tests" "$TEST_DIR")/"
 CACHE_DIR="$PROJECT_ROOT/.pnut-cache"
 # Cache toggle: set USE_CACHE=0 to disable pnut-ts object cache. Default: enabled.
-if [[ "$USE_CACHE" == "0" ]]; then
+# *** WHY --cache-verify EXISTS AND WHEN TO REACH FOR IT. ***
+# pnut-ts v1.55.4 fixed a cache bug that was SILENT and whose exposure pattern is
+# exactly this project's. Under --cache, an edit two or more levels down left the
+# levels above it cached; a driver reached BOTH directly AND through another object
+# could have one copy rebuilt and the other left stale. Because identical objects
+# are merged by comparing COMPILED contents, the two copies then failed to merge --
+# and micro_sd_fat32_fs is a DAT singleton, so that means SEPARATE LOCK, SEPARATE
+# STATE, SEPARATE COG HANDLE, with nothing reporting it.
+#
+# The targets that reach the driver by two paths:
+#     src/regression-tests/SD_RT_format_tests.spin2   (via isp_format_utility)
+#     diagnostic-tests/SD_diag_fsck_window_test.spin2 (via isp_fsck_utility)
+#     diagnostic-tests/SD_fsck_pass4_verify.spin2     (via isp_fsck_utility)
+#     src/DEMO/SD_demo_shell.spin2                    (via both)
+#     ANY suite built with --stack-report -- isp_rt_utilities declares the driver
+#     under SD_INCLUDE_STACK_REPORT, and its own comment asserts the singleton is
+#     shared. That assertion is what the bug broke.
+#
+# v1.55.4 fixes it and discards any older cache on upgrade, so this is a GUARD, not
+# a workaround. Use it when a cached result looks wrong, and on the list above after
+# a driver edit.
+if [[ "$CACHE_VERIFY" == "1" ]]; then
+    CACHE_FLAGS="--cache-verify --cache-dir $CACHE_DIR"
+elif [[ "$USE_CACHE" == "0" ]]; then
     CACHE_FLAGS=""
 else
     CACHE_FLAGS="--cache --cache-dir $CACHE_DIR"

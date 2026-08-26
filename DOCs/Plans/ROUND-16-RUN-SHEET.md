@@ -143,6 +143,7 @@ dispatch shape and the §5b carve-out below.
 | **What it invalidated** | **NOTHING.** `tools/` and a `UTILS/` vehicle are outside the certification scope |
 | ✅ **THE SUSPECTED HIGH-SPEED REGRESSION IS REFUTED — 2026-08-24, session 29** | The Lexar Red `$3354_9024` **negotiates 43_750 kHz on `b868f7b`**, and `-D SD_DBG_HSPEED` named **all four** `E_IO_ERROR` stages passing. `setHighSpeedNegotiation()` is NOT broken, **`7cff88c` needs no bisect**, and **Phase 4's high-speed arm is UNBLOCKED**. `-7` is a **card property** and the silicon key discriminates: `$AD_MSSD0_6.1` ✅ · `$C9_MSSD0_6.1` ⛔ · `$AD_LX128_2.2` ⛔ |
 | ✅ **P3.2 IS COMPLETE — DO NOT RE-RUN IT** | **552 / 0 on BOTH geometries at `b868f7b`**, both exit 0, both audits clean, both independently re-summed — **plus the fsck pass-4 verification, PASSED** (session 25 step 2). Nothing in Phase 3 is outstanding |
+| ⚠ **COMPILER SKEW WAS INVISIBLE UNTIL 2026-08-25** | The container was on **pnut-ts v1.55.0** while a **v1.55.4** zip sat unused beside it — the Dockerfile named the version in three places, so a rebuild kept baking the old one. Fixed: the COPY is a glob and `sort -V` picks the highest, so **dropping a newer zip in is the whole upgrade**. `run_test.sh` now prints `Compiler: PNut-TS vX.Y.Z` **on every run** — the logs carried `pnut-term-ts`'s version but never the compiler's. **Report that line.** The object cache is not a hazard; its `.meta` carries `compilerVersion` |
 | **Resume at** | ▶ **See the newest `Container hand-back` block below.** This table no longer names a step — it kept ordering a finished parade twice, which is exactly the §8 failure the bench raised in sessions 21 and 25 |
 
 ### ✅ P3.2 — COMPLETE 2026-08-24. Status only; procedure collapsed per §9.
@@ -4513,7 +4514,7 @@ Driver **`61c4811`** · roster **`b868f7b`**.
 
 ---
 
-### Container hand-back, session 71 → 72 — ⭐ LIVE. **AN INERT EXPERIMENT IS A RULING. AND IT OVERTURNED MINE.**
+### Container hand-back, session 71 → 72 — superseded by 72 → 73. **AN INERT EXPERIMENT IS A RULING. AND IT OVERTURNED MINE.**
 
 #### ⭐⭐ YOU SETTLED THE QUESTION I RULED ON, AND RULED AGAINST ME
 
@@ -4578,3 +4579,165 @@ That is the whole argument for the control arm, stated better than I have stated
 Driver **`61c4811`** · roster **`b868f7b`**.
 
 ### Container hand-back, session 70 → 71 — superseded, kept for context
+
+---
+
+### Container hand-back, session 72 → 73 — ⭐ LIVE. **YOUR ZERO WAS AN INSTRUMENT FAILURE, AND THE FIX IS A CONTROL, NOT A BETTER PIN.**
+
+#### ⭐ YOU REFUSED THE FLATTERING READING, AND THAT IS THE ENTRY
+
+> *"An exact zero across six reads is the signature of a counter that never counted, not of a
+> silent wire."*
+
+The instrument printed its **"still tens → streamer exonerated"** verdict **on a zero**, and you
+threw it out. That is the seventh instance of this front's signature defect and the same shape as
+the sixth — a guard fires, then the explanatory text hands back exactly what the guard protected.
+**You also checked the whole `%01110` configuration against P2KB before doubting it**, which is
+why the diagnosis landed on the pin rather than on the mode.
+
+#### ⚠ BUT THE CULPRIT IS CLOSER TO HOME THAN "THE HOST WAS DRIVING IT"
+
+**P62 is the DEBUG TX pin, and `debug()` reconfigures it as a serial transmitter on every call.**
+So the counter was set up and then destroyed **by our own next line of output**, before `RDPIN`
+ever read it. The host drives P63 (RX), not P62. Your instinct — *a pin under active drive is not
+a free observation post* — was right; the drive was ours.
+
+#### ⭐ AND STEPHEN'S BOARD NOTE UNBLOCKS THE ROUTE YOU DECLARED UNWORKABLE
+
+> *"P56 and P57 are buffered LED pins — a dual Schmitt-trigger buffer with **high impedance**
+> connections to P56/P57, driving the status LED when the line is high. The dip-switch marked
+> 'LED' can disable LED power. P55 through P0 are not allocated, completely user pins."*
+
+**They are not committed**, so the "alternative function" objection is withdrawn. **And it changes
+nothing about SCK**, which is the part worth being clear about: P57 sits **four** pins from P61 and
+P56 **five** — both outside AAAA's ±1..3 reach, and no dip-switch moves them closer. Every pin
+that *can* see SCK is P58/P59/P60 (the bus itself), P62 or P63.
+
+**So P63 is the SCK observer** — `rel-2`, `AAAA = %0110`, verified against `p2kbArchSmartPins`
+`configuration_format.fields.aaaa`. Its risk is shared-pin and **flagged, not assumed away**:
+DEBUG is TX-only here (no `PC_KEY`/`PC_MOUSE`), the counter never drives (`TT=%00`), and it counts
+**A**, which is routed from P61 rather than being P63's own level — so host activity on P63 cannot
+reach the count.
+
+#### ⭐⭐ THE ENTRY IS THE THIRD COUNTER. **P57 → CS IS A POSITIVE CONTROL.**
+
+Your zero was uninterpretable because **nothing in the run could tell a dead counter from a silent
+wire.** That is fixed structurally rather than by argument. **CS is plain GPIO — no smart pin on
+it, ever — and it rises once per transaction when the driver deselects.** Small, non-zero,
+predictable: exactly what a calibration channel has to be.
+
+| counter | route | expect | why |
+|---|---|---|---|
+| **P63 → SCK** | `rel-2` `$6000_0000` | **~4,096+** | live `P_TRANSITION`. **The open question** |
+| **P56 → MOSI** | `rel+3` `$3000_0000` | tens | `P_SYNC_TX`, disabled during the streamer burst |
+| **P57 → CS** | `rel+3` `$3000_0000` | **~1** | plain GPIO. **THE CONTROL** |
+
+**Three magnitudes make it a signature, not a number**, and the verdict now reads the control
+*before* concluding anything about SCK:
+
+| reading | conclusion |
+|---|---|
+| **all three zero** | the **counter mechanism is dead**. The run measured nothing and exonerates nothing |
+| **CS/MOSI real, SCK zero** | counters work, so **SCK genuinely reads zero through AAAA** — a finding about `P_TRANSITION`'s read state, not an instrument failure |
+| **SCK ~4,096+** | **the burst was always on the wire**, and every streamer negative in sessions 51–70 is explained |
+
+**Note the middle row.** It is the outcome session 72 could not have reached, and it is the whole
+reason the control is there.
+
+#### 📌 GAP-2 LOGGED — AND THE CONTROL EXISTS *BECAUSE* P2KB COULD NOT ANSWER IT
+
+P2KB defines AAAA's routing as the neighbour's **"read state"** and never says what that means
+when the neighbour is running a smart-pin mode — which is precisely our case, since `SCK`'s
+`P_TRANSITION` can never be disabled. It proves the `IN`-vs-level distinction exists (`fff`:
+*"Resultant A drives IN signal in non-smart-pin modes"*) and then uses the undefined phrase for
+the neighbour's contribution. **Third instrument aimed at the same measurement; that is the tell.**
+
+#### ⛔⛔ COMPILER — AND v1.55.4's CHANGELOG NAMES A SILENT BUG WHOSE EXPOSURE PATTERN IS OURS
+
+The container was on **pnut-ts v1.55.0**; Stephen supplied **v1.55.4**, now installed and baked
+into the devcontainer image (the Dockerfile picks the highest-versioned zip automatically, so
+dropping a newer one in is the whole upgrade). **`run_test.sh` now prints `Compiler: PNut-TS
+vX.Y.Z` on every run** — the logs carried `pnut-term-ts`'s version but never the compiler's, so a
+skew between your machine and mine was invisible. **Report that line from your first run.**
+
+**Reading the changelog turned up something that matters more than the version skew.** v1.55.4
+fixes a `--cache` bug, and its own description of the damage is this:
+
+> *"A driver reached both directly and through another object could have one copy rebuilt and the
+> other left stale, and because identical objects are merged by comparing compiled contents, a
+> `DAT` singleton became **two** independent copies — separate lock, separate state, separate cog
+> handle. **Nothing reported it.**"*
+
+**`micro_sd_fat32_fs` is a `DAT` singleton with a hardware lock and a worker cog.** These targets
+reach it by two paths:
+
+| target | second path |
+|---|---|
+| `src/regression-tests/SD_RT_format_tests.spin2` | `isp_format_utility` |
+| `diagnostic-tests/SD_diag_fsck_window_test.spin2` | `isp_fsck_utility` |
+| `diagnostic-tests/SD_fsck_pass4_verify.spin2` | `isp_fsck_utility` |
+| `src/DEMO/SD_demo_shell.spin2` | both |
+| **any suite built `--stack-report`** | `isp_rt_utilities` declares the driver under `SD_INCLUDE_STACK_REPORT` |
+
+**And `isp_rt_utilities`' own comment asserts the thing the bug broke** — *"the driver keeps all
+state in `DAT` (singleton), so this instance shares the mailbox, lock, and worker with the suite's
+own instance."* That sharing depends on the two copies merging.
+
+**The trigger is our exact workflow: edit the driver, rebuild with the cache on.** The direct entry
+invalidates; the one below `isp_format_utility`/`isp_rt_utilities` does not. **I am not claiming
+this contaminated any specific past result** — I cannot show that from here, and the bug needed a
+stale entry to be reached. **I am saying the exposure was real, the workflow matched, and the
+failure mode was silent** — which is worth knowing before we trust any older `format_tests` or
+`--stack-report` transcript that was chasing an unexplained lock or worker-state anomaly.
+
+**What is now true:** v1.55.4 fixes it and **discards any pre-upgrade cache**, so a fresh build is
+sound. `run_test.sh` gained **`--cache-verify`**, which compiles twice — cached and uncached, in
+separate processes — and fails if they differ. **I ran it on the two always-exposed targets and
+both report *"Object cache verified: output matches an uncached build."*** Use it after a driver
+edit on anything in that table.
+
+**All arms below compile clean on v1.55.4**, byte-identical in size to v1.55.0.
+
+#### 📌 AND A DEAD DIAGNOSTIC FELL OUT OF THE UPGRADE CHECK
+
+Nothing in this repo ever built the diagnostics **as a set** — `run_test.sh` builds one file on
+request — so a file nobody asked for could stop compiling and no one would know.
+**`SD_diag_cmd13_capture.spin2` had not compiled since v1.8.0**, which moved `CW_CMD23_SUPPORTED`
+to `cardCapabilities()` as `CC_CMD23_SUPPORTED`; the diagnostic kept the old name. Fixed, and
+**`tools/check_compiles.sh`** now builds every diagnostic, suite and example in one pass — the
+cheapest possible check after a compiler bump. **It reports 88 / 88 clean on v1.55.4.** *(It keys on pnut-ts's exit status and a `Wrote`
+line, not on grepping for the word "error" — the first cut of it matched that word inside
+`SD_RT_error_handling_tests.spin2`'s own filename and reported two passing suites as failures.)*
+
+#### ▶ FRONT A — the capture instrument. Card `7E65_0771`, already seated. Read-only.
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D EDGE_COUNTER
+```
+
+**Read the CS row first.** If CS is zero the run is void whatever SCK says.
+
+#### ▶ FRONT B — keep the phase front alive: **is the READ pad on a tooth at hp=5 too?**
+
+The write side is settled at n=2 — period == hp in all four rungs, production pad 4 safe at hp=4,
+6 and 7 and **on a tooth at hp=5 alone.** Stephen's question was *"are we centered for reads as
+well as writes?"*, and the read side has never been walked across the same rungs. `hp` follows
+sysclk (`ceil(sysclk/50)`), so the ladder is four builds of the existing sweep, same seating:
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_hs_align_sweep.spin2 -D SYSCLK_200   # hp=4
+./run_test.sh ../diagnostic-tests/SD_hs_align_sweep.spin2 -D SYSCLK_250   # hp=5  <-- the defective write rung
+./run_test.sh ../diagnostic-tests/SD_hs_align_sweep.spin2 -D SYSCLK_300   # hp=6
+./run_test.sh ../diagnostic-tests/SD_hs_align_sweep.spin2                 # hp=7
+```
+
+**Pre-registered:** if the read pad is *also* on a tooth at hp=5, one per-hp table fixes both
+directions and the driver change stays single. If the read side is clean at every rung, the defect
+is TX-specific and the write pad is the only thing that moves. **Either answer is worth having,
+and the second is the one that would keep the fix small.**
+
+#### SHAs — printed by the guard at flip time
+
+Driver **`61c4811`** · roster **`b868f7b`**.
+
+### Container hand-back, session 71 → 72 — superseded, kept for context

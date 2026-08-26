@@ -1,0 +1,57 @@
+#!/bin/bash
+# check_compiles.sh -- compile EVERY buildable target in the tree.
+#
+# WHY THIS EXISTS. run_test.sh builds one file at a time, on request, so a file
+# nobody asks for can stop compiling and nothing reports it. Found on the first
+# run: diagnostic-tests/SD_diag_cmd13_capture.spin2 had referenced
+# sd.CW_CMD23_SUPPORTED since v1.8.0 moved that constant to cardCapabilities()
+# as CC_CMD23_SUPPORTED -- a dead diagnostic, silently, for an entire release.
+#
+# It is also the cheapest check after a compiler upgrade: it says in one pass
+# whether the new pnut-ts broke anything.
+#
+# *** THE FAILURE DETECTOR IS NOT A GREP FOR "error". *** The first version of
+# this matched the word inside SD_RT_error_handling_tests.spin2's own filename,
+# echoed back on pnut-ts's command-line line, and reported two passing suites as
+# failures. It keys on pnut-ts's EXIT STATUS and on the absence of a "Wrote"
+# line -- facts about the build, not about the text of the path.
+#
+# Usage:  tools/check_compiles.sh [--no-cache]
+set -u
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+CACHE="--cache --cache-dir $ROOT/.pnut-cache"
+[[ "${1:-}" == "--no-cache" ]] && CACHE=""
+
+echo "compiler: $(pnut-ts --version 2>&1 | head -1)"
+echo ""
+
+pass=0; fail=0; failed=""
+for f in "$ROOT"/diagnostic-tests/*.spin2 \
+         "$ROOT"/src/regression-tests/SD_RT_*.spin2 \
+         "$ROOT"/src/EXAMPLES/*.spin2; do
+    [[ -f "$f" ]] || continue
+    d="$(dirname "$f")"; b="$(basename "$f")"
+    rel() { python3 -c "import os;print(os.path.relpath('$1','$d'))"; }
+    out="$(cd "$d" && timeout 300 pnut-ts -d $CACHE \
+            -I "$(rel "$ROOT/src")/" -I "$(rel "$ROOT/src/UTILS")/" \
+            -I "$(rel "$ROOT/src/DEMO")/" -I "$(rel "$ROOT/src/regression-tests")/" \
+            "$b" 2>&1)"
+    rc=$?
+    if [[ $rc -ne 0 ]] || ! grep -q "Wrote " <<<"$out"; then
+        fail=$((fail+1)); failed+="  $b"$'\n'
+        printf 'FAIL  %s\n' "$b"
+        grep -E ":[0-9]+:error:" <<<"$out" | head -2 | sed 's/^/        /'
+        [[ $rc -ne 0 ]] && grep -qv ":[0-9]+:error:" <<<"$out" && printf '        (exit %d)\n' "$rc"
+    else
+        pass=$((pass+1))
+    fi
+done
+
+echo ""
+echo "TOTAL pass=$pass fail=$fail"
+if [[ $fail -gt 0 ]]; then
+    echo ""
+    echo "Files that do not compile:"
+    printf '%s' "$failed"
+    exit 1
+fi
