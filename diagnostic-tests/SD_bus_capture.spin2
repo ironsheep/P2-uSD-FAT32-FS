@@ -232,7 +232,17 @@ CON
     ' Sector chosen so the CMD17 argument bytes are DISTINCTIVE: $00 $00 $5A $5A.
     ' A bit-order or channel error cannot survive contact with $5A. Sector 23130 is
     ' 11.8 MB in -- safe on the smallest card in the drawer.
-#ifdef PROBE_MBR
+#ifdef PATTERN_LBA
+    ' *** SESSION 84: THE ONLY PROBE WITH ANYTHING TO SEE. ***
+    ' Session 83 measured BOTH read-only candidates and both are effectively blank on this
+    ' card: $5A5A is 0 non-zero bytes / 0 bit transitions, and sector 0 -- which I predicted
+    ' would be non-uniform on any formatted card -- is 10 non-zero bytes / 32 transitions on
+    ' a P2FMTER volume. A capture cannot show activity the data does not contain.
+    ' LBA 100_000 is the campaign's established scratch sector (session 80 wrote it in RAW
+    ' mode on this same card). Filled with $AA it yields ~4_095 bit transitions -- 128x the
+    ' MBR -- which is unmissable rather than marginal.
+    PROBE_SECTOR  = 100_000
+#elseifdef PROBE_MBR
     ' *** SESSION 83: A PROBE SECTOR THAT IS GUARANTEED TO CONTAIN SOMETHING. ***
     ' Sector 0 is the MBR: partition table, boot code and the $55AA signature. It is
     ' NON-UNIFORM on every formatted card, so the data phase carries real transitions.
@@ -361,7 +371,7 @@ DAT
     expBytes    BYTE    CMD17_OPCODE, $00, $00, $5A, $5A
 
 
-PUB go() | status, hp, sckBit, csBit, mosiBit, misoBit, csIdx, period, nOk, nFail, jumpBefore, jumpAfter, jumpHi, jumpLo
+PUB go() | status, hp, sckBit, csBit, mosiBit, misoBit, csIdx, period, nOk, nFail, jumpBefore, jumpAfter, jumpHi, jumpLo, i
 
     waitms(50)
     debug(" ")
@@ -739,8 +749,33 @@ PUB go() | status, hp, sckBit, csBit, mosiBit, misoBit, csIdx, period, nOk, nFai
     debug("    buffer     = $", uhex_long_(@capBuf), "  (", udec_(CAP_SAMPLES), " bytes)")
     debug(" ")
 
+#ifdef PATTERN_LBA
+    ' ############################################################################
+    ' ### THIS ARM WRITES. Every other arm in this file is strictly read-only. ###
+    ' ############################################################################
+    repeat i from 0 to 511
+        secBuf[i] := $AA
+    if sd.writeSectorRaw(PROBE_SECTOR, @secBuf) < 0
+        debug("  *** PATTERN WRITE FAILED: ", sdec_(sd.error()), " -- everything below is moot ***")
+        finish()
+        return
+    debug("  *** PATTERN WRITTEN: $AA x 512 to LBA ", udec_(PROBE_SECTOR), " ***")
+    debug("  *** Expect ~4_095 bit transitions on read-back. The read-only probes offered 0 and 32. ***")
+    ' Clear it so a FAILED read-back cannot leave the pattern behind and look like a success.
+    bytefill(@secBuf, 0, 512)
+    debug(" ")
+#endif
+
+' ##############################################################################
+' ### ⚠ EVERYTHING BELOW THIS BLOCK IS UNREACHABLE FROM EVERY SWEEP ARM.     ###
+' ### Reported TWICE by the bench -- session 63 (the read-status print) and  ###
+' ### session 83 (analyseSector). A print added below here is invisible to   ###
+' ### -D BASE_SWEEP and every arm that implies it. PUT SHARED REPORTING      ###
+' ### INSIDE THE BLOCK BELOW, NOT AFTER IT.                                  ###
+' ##############################################################################
 #ifdef BASE_SWEEP
     encodingSweep()
+    analyseSector()                             ' *** session 83: was unreachable from here ***
     finish()
     return
 #endif

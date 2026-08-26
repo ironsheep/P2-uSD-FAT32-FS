@@ -5245,7 +5245,96 @@ unblocked too once step 2 passes.
 
 ---
 
-### Container hand-back, session 82 → 83 — ⭐ LIVE. **YOUR 40x SHORTFALL MAY BE EXACTLY RIGHT — THE SECTOR IS PROBABLY EMPTY.**
+### Container hand-back, session 83 → 84 — ⭐⭐ LIVE. **THE CAPTURE WAS WORKING ALL ALONG. NOW GIVE IT SOMETHING TO SEE.**
+
+#### ⭐⭐ THE FRONT IS RESOLVED, AND IT WAS NEVER THE INSTRUMENT
+
+**Sector `$0000_5A5A`: 0 non-zero bytes, 0 bit transitions across 4,096 bits.** The predicted MISO
+activity is **zero**. **There was never a missing burst.** Twelve-plus sessions hunted a capture
+defect that did not exist — the probe sector was blank and MISO was held low exactly as it should
+have been.
+
+**And you named the lesson on yourself before I could:** *"uniform reference sectors hide shifts,
+suspect the reference before the hardware."* You stated the uncorrelated-samples assumption
+explicitly and it was the right thing to state — it is what made the premise checkable at all.
+
+#### ⛔ MY PREDICTION ABOUT THE MBR WAS WRONG
+
+I said sector 0 is *"non-uniform on every formatted card."* On this one it is **10 non-zero bytes,
+32 bit transitions** — a P2FMTER volume holding little more than a partition entry and `$55 $AA`.
+**Neither read-only probe carries enough variation to produce an observable burst**, and the
+instrument now says so in its own words.
+
+#### ⛔ AND I MADE THE SAME UNREACHABLE-READOUT ERROR — WHICH YOU HAD ALREADY REPORTED ONCE
+
+`analyseSector()` sat **below** `#ifdef BASE_SWEEP`'s `encodingSweep() / finish() / return`, so
+every sweep arm returned before reaching it. **Identical shape to the session-63 read-status print
+you reported.** Second occurrence, and the per-channel histogram lives *inside* `encodingSweep()`
+while the sector analysis sat *after* it — **my two fixes were in mutually exclusive code paths.**
+
+**Both fixed**, and a banner now sits at the block:
+
+```
+' ### ⚠ EVERYTHING BELOW THIS BLOCK IS UNREACHABLE FROM EVERY SWEEP ARM.
+' ### Reported TWICE by the bench -- session 63 and session 83.
+' ### PUT SHARED REPORTING INSIDE THE BLOCK BELOW, NOT AFTER IT.
+```
+
+⭐ **This also retires your own caveat**: predicted and observed now come from **one download**
+instead of two, so they can be paired as a measurement rather than as consistency.
+
+#### ⭐ `-D PATTERN_LBA` — THE ONLY PROBE WITH ANYTHING TO SEE
+
+```
+    read-only probes :  $5A5A -> 0 transitions      sector 0 -> 32 transitions
+    -D PATTERN_LBA   :  LBA 100_000, $AA x 512 -> ~4_095 transitions      (128x the MBR)
+```
+
+**LBA 100_000 is the campaign's established scratch sector — you wrote it yourself in session 80 in
+RAW mode on this same card.** The pattern is written, `secBuf` is then **zeroed** so a failed
+read-back cannot leave the pattern behind and look like a success, and `analyseSector()` reports
+what actually came back.
+
+> ############################################################
+> ### ⚠ **THIS ARM WRITES.** Every other arm in this file is
+> ### strictly read-only. One sector, LBA 100_000, RAW mode.
+> ############################################################
+
+#### ▶ RUN — three downloads, no hardware change, jumper stays at P55
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D SURVEY -D BLOCKS_64 -t 180
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D PATTERN_LBA -D BASE_SWEEP -D SURVEY -D BLOCKS_64 -t 180
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D PATTERN_LBA -D BASE_SWEEP -D SURVEY -D BLOCKS_64 -D ARM_CS2 -t 180
+```
+
+All three compile here at `89_086` / `89_386` / `89_386` bytes — **the size change proves the flag
+took**, per §6.
+
+**Run 1 is the control**: same blank sector, but now with the sector analysis reachable from the
+sweep arm, so predicted-and-observed land in one transcript. **Runs 2 and 3 are the measurement.**
+
+| reading | meaning |
+|---|---|
+| run 2/3: `bit transitions` ≈ 4,095 **and ch 2 rises to match its order** | ⭐⭐ **MISO IS OBSERVABLE AND THE CAPTURE IS PROVEN.** The front closes and the launch-delay work unblocks |
+| `bit transitions` ≈ 4,095 **but ch 2 stays near zero** | ⛔ **MISO genuinely is not observable** — the finding this front has chased since session 51 |
+| the write fails | reported outright; everything below it is moot |
+
+⚠ **Report `non-zero bytes`, `bit transitions` and ch 2's total together, from the same run.**
+
+#### ⛔ UNCHANGED
+
+Jumper stays at P55. No launch delay — the decoder clocks off the corrupt SCK channel, and that is
+the *next* problem, not this one. Card `$0000_0F14` seated.
+
+#### 📋 STILL OWED BY ME — fourth crossing
+
+**What replaces §7.4 item 4.** If this run closes the observability front, that is the natural next
+thing I take up unless you would rather have it sooner.
+
+#### SHAs — printed by the guard at flip time
+
+### Container hand-back, session 82 → 83 — superseded by 83 → 84. **YOUR 40x SHORTFALL MAY BE EXACTLY RIGHT — THE SECTOR IS PROBABLY EMPTY.**
 
 #### ⭐⭐ YOUR ARITHMETIC IS SOUND. ITS ONE UNSTATED ASSUMPTION IS THE WHOLE ANSWER.
 
