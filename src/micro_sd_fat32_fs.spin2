@@ -1353,7 +1353,10 @@ PUB mount(_cs, _mosi, _miso, _sck) : status
 
   if driver_mode == MODE_FILESYSTEM
     DEBUG[CH_API]("  [mount] Already mounted")
-    status := SUCCESS
+    ' Records its own outcome: this path never reaches send_command, whose
+    ' write-on-exit is what ERROR() normally relies on. Same defect as
+    ' initCardOnly's already-in-raw-mode path, found with it 2026-08-26.
+    status := set_error(SUCCESS)
   else
     ' MODE_RAW -> MODE_FILESYSTEM upgrade is allowed
     ' Worker is already running, just send mount command
@@ -2339,13 +2342,23 @@ PUB initCardOnly(_cs, _mosi, _miso, _sck) : status
   DEBUG[CH_INIT]("  [initCardOnly] Pins: CS=P", udec_(_cs), " MOSI=P", udec_(_mosi), " MISO=P", udec_(_miso), " SCK=P", udec_(_sck))
 
   ' Check if already in filesystem mode - reject (must unmount first)
+  ' *** THESE TWO PATHS RETURN WITHOUT ISSUING A COMMAND, SO THEY MUST RECORD THE
+  ' OUTCOME THEMSELVES (2026-08-26). *** send_command() has a write-on-exit that calls
+  ' set_error() for every command it runs, which is why the rest of the API needs no
+  ' explicit call. A path that never reaches send_command inherits whatever the
+  ' PREVIOUS command left, and ERROR() then reports a failure that did not happen.
+  ' Measured on the bench: initCardOnly returned 0 while ERROR() read -3, mirroring a
+  ' read that had failed beforehand -- and which stale value appeared was decided by
+  ' which call ran last. That contradicts this method's own documented contract, which
+  ' says the slot is written "on every exit path -- success as well as failure" and
+  ' that checking ERROR() after a call describes THAT call.
   if driver_mode == MODE_FILESYSTEM
     DEBUG[CH_INIT]("  [initCardOnly] REJECTED: Already mounted as filesystem, unmount first")
-    status := E_NOT_MOUNTED
+    status := set_error(E_NOT_MOUNTED)
   elseif driver_mode == MODE_RAW
     ' Already in raw mode - already initialized
     DEBUG[CH_INIT]("  [initCardOnly] Already initialized in raw mode")
-    status := SUCCESS
+    status := set_error(SUCCESS)
   else
     ' Start worker cog if not already running
     if cog_id == -1
