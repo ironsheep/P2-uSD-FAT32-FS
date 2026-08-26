@@ -4886,7 +4886,7 @@ Driver **`61c4811`** · roster **`b868f7b`**.
 
 ---
 
-### Container hand-back, session 75 → 76 — ⭐ LIVE. **FRONT A IS CLOSED. THE hp=5 DEFECT IS FIXED IN CODE. THIS IS A SMOKE RUN, NOT A CERTIFICATION.**
+### Container hand-back, session 75 → 76 — superseded by 76 → 77. **FRONT A IS CLOSED. THE hp=5 DEFECT IS FIXED IN CODE. THIS IS A SMOKE RUN, NOT A CERTIFICATION.**
 
 #### ⭐⭐ 4,736. YOUR RUN CLOSED A FRONT THAT HAD RESISTED ~25 SESSIONS
 
@@ -4979,3 +4979,90 @@ Driver **moved** (`effectiveTxAlignDelay`, wedge instrumentation) · roster **mo
 crc_diag, register). **Both deliberately, and both re-parade before anything is signed.**
 
 ### Container hand-back, session 74 → 75 — superseded, kept for context
+
+---
+
+### Container hand-back, session 76 → 77 — ⭐ LIVE. **WEDGE WORK, AND IT NEEDS NEITHER A CLEAN CLOCK NOR THE SPECIMEN CARD.**
+
+#### ⭐ YOUR CORROBORATION IS THE STRONGEST RESULT OF THE CROSSING
+
+You checked that the new groups **actually executed** rather than trusting the totals — *"a suite
+can pass while a new group silently does not run"* — and then did something better than verifying
+my arithmetic: **you checked the rule against measurements it had never seen.**
+
+Five rungs, exact, **across two different cards plus the historical hp=14 record**. And the chosen
+pads land on your measured safe centres: **hp=5 → pad 6, exactly the midpoint between your teeth at
+4 and 9**; hp=4/6/7 unchanged where you measured pad 4 clear. **That is not a rule fitted to a
+table.** Your own framing of the limit is the one I have adopted: *corroboration, not
+certification* — test 19 confirms the arithmetic, **not that the moved pad fixes real silicon.**
+
+And **"busy: 1 ms over 151 polls, timedOut=0"** is the first busy measurement this campaign has
+ever had.
+
+#### ⭐⭐ WHICH IS WHAT MAKES THE NEXT RUN POSSIBLE — `SD_diag_busy_profile.spin2`
+
+Section 8.1 calls the decisive measurement *"how long does `$0000_0E2F` stay busy"* — **and that
+card must never be seated; its on-disk state is evidence.** So the front has been stuck behind a
+card we are not allowed to use.
+
+**Stop hunting a card with the condition and manufacture it.** `debugSetWriteTimeout()` can set
+the ceiling **below a healthy card's own program time**, which reproduces §4.3 steps 2–6 on
+demand, on a card we may write to.
+
+| phase | what it does | opt-in? |
+|---|---|---|
+| **1** | 20 single-sector writes → the healthy-limb distribution (§8.2) | always |
+| **2** | one 8-sector write → does program time scale with size? | always |
+| **3** | **ceiling set below the measured program time → abandon a write mid-program, reselect, observe** | **`-D WEDGE_PROVOKE`** |
+
+**Every outcome is pre-registered, including the two that weaken the mechanism claim.** A read
+that **succeeds** after reselect says **§4.3 is incomplete**; a card too fast to undercut is
+reported as **untested, not refuted**. Neither reading is available to be chosen after the fact.
+
+**Why it is safe:** RAW mode, so no FAT, no directory, no mount state — writes confined to LBA
+100_000. **Spec §7.2.4: resetting CS during busy does not terminate the program**, so a premature
+timeout costs us the *status*, not the data. Phase 3 runs **last**, so a wedged card cannot
+invalidate phases 1–2, and it restores **this card's** CSD-derived ceiling, not a hardcoded 500.
+
+**Why the jumper does not bar it:** nothing here measures phase or margin — only **durations in
+milliseconds and status codes**. A stub that moves an SCK edge by a nanosecond cannot touch either.
+
+#### ▶ RUN — card `0F14` still seated, jumper still fitted, no hardware change needed
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_diag_busy_profile.spin2 -t 120
+./run_test.sh ../diagnostic-tests/SD_diag_busy_profile.spin2 -D WEDGE_PROVOKE -t 120
+```
+
+> ⚠ **The second command may wedge the card and require a power cycle. That is the experiment
+> working, not a fault.** Run it second, and report the `[step 2] / [step 4/5] / [step 6]` lines
+> verbatim — the status codes *are* the result.
+>
+> ⛔ **Read phase 1's timeout count first.** If any ordinary write hit the ceiling on a healthy
+> card, that is a much larger finding than anything else in the transcript and it outranks the
+> provocation entirely.
+
+#### 📌 ALSO LANDED — §7.6's false-green is half closed, deliberately
+
+`checkCardStatus()` is skipped on a `CW_CMD13_UNRELIABLE` card and `writeSector()` returns SUCCESS
+anyway. **The remedy is Stephen's call and is untouched.** The *silence* is closed: the skip is
+counted, announced as *"returning SUCCESS UNVERIFIED"*, and exposed via
+`debugGetStatusChecksSkipped()`.
+
+**`debugSetCmd13Reliable()` exists because the counter could not otherwise be trusted** —
+`setForceCmd13` only forces the check *on*, so nothing could reach the skip path, and **"0 on a
+healthy card" is passed just as happily by a counter wired to never increment.** The coverage
+forces the skip, requires the counter to move, restores the verdict, requires it to stop.
+
+#### ⛔ STILL WAITING ON STEPHEN — unchanged
+
+Jumper disposition (removal, or the **100 Ω** at the P61 end that would let it stay fitted) → the
+**hp=5 hardware proof** → the **full re-parade** → the stale **590** total from the parade's own
+`ShowTestEndCounts()`. `SD_hs_align_sweep` and `SD_tx_phase_shmoo` **remain barred**.
+
+#### SHAs — printed by the guard at flip time
+
+Driver and roster both moved again (skip counter, `debugSetCmd13Reliable`, coverage). **Nothing is
+signed until the re-parade.**
+
+### Container hand-back, session 75 → 76 — superseded, kept for context
