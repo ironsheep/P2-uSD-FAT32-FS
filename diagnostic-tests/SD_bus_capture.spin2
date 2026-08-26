@@ -1230,7 +1230,7 @@ PRI waitCapture(msLimit) : ok | deadline
         capCog := 0
 
 
-PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, secErr, edgeBefore, edgeAfter, csBefore, csAfter, mosiBefore, mosiAfter, nWritten, nExpect, nSent, tmpMode
+PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, secErr, edgeBefore, edgeAfter, csBefore, csAfter, mosiBefore, mosiAfter, nWritten, nExpect, nSent, tmpMode, histCh
 ' *** MEASURE THE ENCODING INSTEAD OF ASSERTING IT. ***
 '
 ' Three passes of this instrument failed on mode-word encoding -- impossible stats, then a
@@ -1612,7 +1612,18 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, secErr, edgeBef
             debug("    busiest ch=", sdec_(best), "  transitions=", udec_(bestN), ...
                   "  scanned=", udec_(nWritten), " bytes", ...
                   zstr_(plausibleBus(bestN, nWritten, candChan[idx]) ? @sawBus : @sawNothing))
-        blockHistogram(nWritten, best, candChan[idx], candSamp[idx])
+        ' *** SESSION 81: EVERY CHANNEL, NOT JUST THE BUSIEST. ***
+        ' The histogram followed `best`, and in BOTH armed runs `best` was bit 5 -- SCK,
+        ' the one channel sessions 71 and 75 established CANNOT BE TRUSTED, because its
+        ' P_TRANSITION smart pin is live for the whole transaction and is never disabled.
+        ' A histogram of the corrupted channel cannot answer a question about MISO, and
+        ' the brief that asked for bit 2 was unanswerable from this build. The busiest
+        ' channel is a summary; WHICH channel is the question. Print them all.
+        if candChan[idx] == 1
+            blockHistogram(nWritten, best, candChan[idx], candSamp[idx])
+        else
+            repeat histCh from 0 to candChan[idx] - 1
+                blockHistogram(nWritten, histCh, candChan[idx], candSamp[idx])
         dumpRaw(nWritten)
         capMode := 0
 
@@ -1718,7 +1729,7 @@ PRI serialTransitions(nBytes) : nTrans | i, b, cur, prev, started
             started := true
 
 
-PRI blockHistogram(nBytes, ch, nChan, sampPerByte) | blk, i, lo, hi, prev, cur, n, b, best, bestN
+PRI blockHistogram(nBytes, ch, nChan, sampPerByte) | blk, i, lo, hi, prev, cur, n, b, best, bestN, total
 ' *** WHERE IS THE ACTIVITY? EIGHT BLOCKS, TRANSITIONS PER BLOCK. ***
 '
 ' Session 64's proposal, and it is the cheapest thing that answers the anchor question
@@ -1739,7 +1750,11 @@ PRI blockHistogram(nBytes, ch, nChan, sampPerByte) | blk, i, lo, hi, prev, cur, 
     ' one block spans 749 us -- the whole transaction. Sub-dividing it at a rate whose window
     ' certainly covers the transaction is only a loop bound, and it looks inside the one place
     ' everything is known to be.
-    debug("    transitions per block (", udec_(N_BLOCKS), " blocks of ", udec_(nBytes / N_BLOCKS), " bytes):")
+    total := 0
+    if nChan == 1
+        debug("    ch (serial packing) -- transitions per block (", udec_(N_BLOCKS), " blocks of ", udec_(nBytes / N_BLOCKS), " bytes):")
+    else
+        debug("    ch ", udec_(ch), " (P", udec_(CAP_BASE + ch), ") -- transitions per block (", udec_(N_BLOCKS), " blocks of ", udec_(nBytes / N_BLOCKS), " bytes):")
     repeat blk from 0 to N_BLOCKS - 1
         lo := (nBytes / N_BLOCKS) * blk
         hi := lo + (nBytes / N_BLOCKS) - 1
@@ -1760,8 +1775,17 @@ PRI blockHistogram(nBytes, ch, nChan, sampPerByte) | blk, i, lo, hi, prev, cur, 
                 if cur <> prev
                     n++
                 prev := cur
+        total += n
         if n > 0 or N_BLOCKS <= 8
             debug("      block ", udec_(blk), " (+", udec_(lo), "): ", udec_(n), " transitions")
+    ' *** FLAT MUST BE REPORTED AS FLAT. *** With BLOCKS_64 the per-block lines are
+    ' suppressed when zero, so a silent channel and an absent channel printed identically --
+    ' the same defect session 81 named between an UNARMED capture and an ARMED-BUT-IDLE one.
+    ' They mean opposite things and must never look alike.
+    if total == 0
+        debug("      *** FLAT -- 0 transitions across all ", udec_(N_BLOCKS), " blocks (channel observed, nothing moved) ***")
+    else
+        debug("      total = ", udec_(total), " transitions")
 
 
 PRI dumpRaw(nBytes) | i, ln

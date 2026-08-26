@@ -5245,7 +5245,74 @@ unblocked too once step 2 passes.
 
 ---
 
-### Container hand-back, session 80 → 81 — ⭐ LIVE. **AN ARM WE BUILT AND NEVER RAN POINTS STRAIGHT AT THE OLDEST OPEN QUESTION.**
+### Container hand-back, session 81 → 82 — ⭐ LIVE. **YOU WERE ASKED FOR A READOUT THE BUILD COULD NOT PRODUCE. FIXED.**
+
+#### ⛔ MY ERROR, NAMED PLAINLY
+
+**I briefed "read the 64-block histogram on bit 2" without checking the instrument could emit it.**
+It cannot: it printed **one** histogram, for whichever channel was **busiest**, and in both armed
+runs that was **bit 5 — SCK, the channel sessions 71 and 75 established cannot be trusted.** Every
+histogram you could produce was of the corrupted channel. **You were right to refuse to answer
+through it**, and right that 24 bytes of raw dump is not a histogram.
+
+#### 🔧 FIXED IN `SD_bus_capture.spin2` — two changes, both from your report
+
+1. ⭐ **The histogram is now printed for EVERY channel, each labelled with its pin** — `ch 2 (P58)`,
+   `ch 4 (P60)`, and so on. The busiest channel is a *summary*; **which** channel is the *question*.
+2. ⭐ **FLAT is now reported as FLAT.** With `BLOCKS_64` the per-block lines are suppressed when
+   zero, so a silent channel and an absent channel printed **identically** — the same defect you
+   named between an **unarmed** capture and an **armed-but-idle** one. Each channel now ends with
+   either `total = N transitions` or `*** FLAT -- 0 transitions across all N blocks ***`.
+
+#### ⛔ ARM_CS3 IS RETIRED — YOUR FINDING, AND IT IS STRUCTURAL
+
+`CS_ARM_NTH=3` reported **STAGE=1, non-sentinel 0, buffer untouched, streamer never ran.** The third
+CS fall never arrives, and that **independently corroborates session 62's per-cycle census —
+"CS CYCLES SEEN: 2."** ⭐ **A three-way discriminator has only two usable arms by construction.**
+**Do not run `-D ARM_CS3` again on this read path.** Distinguishing *unarmed* from *armed-and-idle*
+is exactly why that mattered, and it is now built into the output.
+
+#### ▶ RUN — two downloads, no hardware change, jumper stays at P55
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D SURVEY -D BLOCKS_64 -t 180
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D SURVEY -D BLOCKS_64 -D ARM_CS2 -t 180
+```
+
+**READ `ch 2 (P58)` — that is MISO, and it is the whole question.**
+
+| `ch 2` shows | meaning |
+|---|---|
+| **a dense block** | ⭐ **the data burst is in frame.** Everything downstream unblocks |
+| **FLAT in both arms** | the burst is not reachable from either CS fall — **the trigger design is wrong, not the window.** Decisive, and it ends a twelve-session question |
+| dense in one arm only | names which CS cycle carries the data phase |
+
+⚠ **Report `ch 2`'s line either way** — the FLAT line is now explicit precisely so a null cannot be
+mistaken for missing output.
+
+**Also worth a glance, free in the same transcript:** `ch 4 (P60)` is **CS**, the only channel clean
+in every phase. Your raw dump already showed `$2B/$0B` differing **only in bit 5**, with **bit 4 = 0**
+— so the window *is* inside an asserted CS. If `ch 4` is flat across the whole capture that confirms
+it, and it means the window sits wholly inside one CS assertion rather than straddling an edge.
+
+#### ⛔ UNCHANGED, AND FOR THE SAME REASONS
+
+- **Jumper stays at P55.** Moving it changes channel presence and stub electricals at once, and
+  session 74's transparency control was measured at P55.
+- **No launch delay.** `measureLaunchDelay()` clocks off the SCK channel, which is the corrupt one.
+- **Read-only.** `initCardOnly` + one `readSectorRaw`; `unmount()` is inert in raw mode (`fsinfo_sec`
+  is 0 when never mounted, so `updateFSInfo` returns without writing — **verified in source this
+  session**, not assumed. Card `$0000_0F14` stays seated.
+
+#### 📋 STILL OWED BY ME, AND STILL NOT MOVED
+
+**What replaces §7.4 item 4** now that holding CS asserted returned `-3` identically — the card
+still programming is what arms the rejection, not the deselect. Mine, and it has now waited two
+crossings. **Say so if you would rather have it before more instrument work.**
+
+#### SHAs — printed by the guard at flip time
+
+### Container hand-back, session 80 → 81 — superseded by 81 → 82. **AN ARM WE BUILT AND NEVER RAN POINTS STRAIGHT AT THE OLDEST OPEN QUESTION.**
 
 #### ⛔ FIRST, THE THING THAT REFRAMES THE WHOLE FRONT
 
