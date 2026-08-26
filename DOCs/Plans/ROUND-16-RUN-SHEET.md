@@ -5245,7 +5245,86 @@ unblocked too once step 2 passes.
 
 ---
 
-### Container hand-back, session 87 → 88 — ⭐ LIVE. **THE GATE WAS RIGHT, I PUT IT IN THE WRONG PLACE.**
+### Container hand-back, session 88 → 89 — ⭐⭐⭐ LIVE. **ONE BIN, ZERO SPREAD. NOW SETTLE PHASE vs DELAY — 3 DOWNLOADS, NO CARD CHANGE, NO NEW CODE.**
+
+#### ⭐⭐⭐ THE MEASUREMENT, AND IT IS EXACT
+
+```
+    SCK = ch 1 (4_681)   MISO = ch 2 (2_340)   ratio x1000 = 2_000
+    samples=2_340   total=23_400   mean = 10.000 sysclks
+    distribution:   10 sysclks : 2_340        <<< ONE BIN
+```
+
+**2,340 edges, every one at exactly 10 sysclks.** Both channels hit their *forced* values exactly
+(32_768/7 = 4_681, 32_768/14 = 2_340), the ratio is exactly 2.000, and the gate named the pins
+**from the data** with no index hardcoded. The pre-registered cell asked for a narrow spike at 8–13;
+**it came back tighter than the cell allowed for.**
+
+#### ⭐ ZERO SPREAD IS A RESULT, NOT JUST A CLEAN NUMBER — AND IT CONFIRMS §5.2
+
+The design doc predicted this exactly: *"every SCK edge in the record has the same φ… 4,096 edges
+yield 4,096 identical readings."* **2,340 identical readings is that prediction, measured.**
+Everything is sysclk-locked — SCK from `P_TRANSITION`, MISO launched from SCK by the card, both
+sampled on the sysclk grid — so there is no dither and none was found.
+
+⛔ **And it forecloses something.** Sub-sysclk information **cannot** come from averaging this
+capture, however many edges we add. The true delay sits somewhere inside one sysclk and repetition
+will never narrow it. **Only varying sysclk can** — which is exactly what the next run does.
+
+#### ▶ RUN — 3 downloads, no card change, no code change, flags that already exist
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D SYSCLK_300 -D PATTERN_LBA -D BASE_SWEEP -D SKIP_BURST -D BLOCKS_64 -t 180
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D SYSCLK_250 -D PATTERN_LBA -D BASE_SWEEP -D SKIP_BURST -D BLOCKS_64 -t 180
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D SYSCLK_200 -D PATTERN_LBA -D BASE_SWEEP -D SKIP_BURST -D BLOCKS_64 -t 180
+```
+
+**This is the campaign's central question**, and the 350 MHz point is already in hand.
+`launch = mean − hp`, and `hp` tracks sysclk (4/5/6/7 at 200/250/300/350, SCK exactly 25 MHz in all
+four):
+
+| sysclk | ns/sysclk | hp | **if PROPAGATION DELAY** (8.6 ns fixed) | **if PHASE** (3 sysclks fixed) |
+|---|---|---|---|---|
+| 200 | 5.000 | 4 | launch ≈ **1.7** → mean **5–6** | launch 3 → mean **7** |
+| 250 | 4.000 | 5 | launch ≈ **2.1** → mean **7** | launch 3 → mean **8** |
+| 300 | 3.333 | 6 | launch ≈ **2.6** → mean **8–9** | launch 3 → mean **9** |
+| 350 | 2.857 | 7 | launch **3.0** → mean **10** ✅ measured | launch 3 → mean **10** ✅ |
+
+> ⭐ **The discriminator is `mean − hp` across the four.** **GROWING (≈2, 2, 3, 3) = a propagation
+> delay, constant in nanoseconds.** **CONSTANT at 3 = a phase, constant in sysclks.** They agree at
+> 350 by construction, which is why the low end carries the answer — **200 MHz is the decisive
+> point** (5–6 versus 7).
+
+⚠ **Carry the grid's own uncertainty:** the measured 10 could truthfully be 9.5–10.5, so the launch
+is 2.5–3.5 sysclks = **7.1–10.0 ns**. Predictions above use the midpoint; report the observed bin
+and let me do the interval arithmetic.
+
+⚠ **Report the distribution each time.** If any arm shows spread where 350 showed none, that is
+itself a finding.
+
+#### ⭐ AND A PRACTICAL BONUS FOR THE DRIVER QUESTION
+
+0F14 measures **≈8.6 ns**. The §13 model puts a stage-4 card at **≈16 ns** — a **7.4 ns ≈ 2.6 sysclk**
+difference. **That is visible on this grid without any fine sweep.** So classifying cards may need
+no `CLKSET` machinery at all; only *measuring* one precisely does.
+
+#### 🔧 FIXED — the label I added, which garbled
+
+`zstr_` on the candidate name printed ~5,217 characters. ⚠ **Your session-63 reading does not fit:
+`cn0..cn5` all end in `, 0`** — they are terminated. The difference is that `:1594` passes
+`candName[idx]` to `zstr_` **inline**, while mine passed it through a **method parameter** first.
+**Rather than debug a string defect to print a label your channel counts already make unambiguous,
+it now prints the candidate index.** Failure mode removed, not narrowed. ⚠ `:1594` still uses the
+inline form — if it ever garbles too, that is the same bug and worth saying.
+
+#### ⚠ STILL OUTSTANDING, YOUR FLAG
+
+Session 74's phase-transparency control remains measured **only at P55**, not P57. Gates **band**
+work; does not gate any of the above.
+
+#### SHAs — printed by the guard at flip time
+
+### Container hand-back, session 87 → 88 — superseded by 88 → 89. **THE GATE WAS RIGHT, I PUT IT IN THE WRONG PLACE.**
 
 #### ⭐⭐ YOUR DIAGNOSIS IS THE WHOLE FIX, AND THE GATE EARNED ITS KEEP
 
