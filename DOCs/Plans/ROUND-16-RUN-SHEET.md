@@ -164,16 +164,118 @@ dispatch shape and the §5b carve-out below.
 
 | | |
 |---|---|
-| **Source SHA to run** | driver **`b868f7b`** — buildable has moved, see below |
-| **PROVE IT IN THREE LINES** | driver → **`b868f7b`** ✅ frozen · roster `src/regression-tests/` → **`b868f7b`** ✅ frozen · buildable → **`4322f8b`** ⚠ **moves with each instrument change; expected** |
+| **Source SHA to run** | driver **`ec92ebc`** — moved 2026-08-26, see below |
+| **PROVE IT IN THREE LINES** | driver → **`ec92ebc`** · roster `src/regression-tests/` → **`ca56c83`** · buildable `src/ diagnostic-tests/` → **`ec92ebc`**. Repo HEAD is `ec6e184`, **documents only** |
+| ⭐⭐ **NEW SPRINT AS OF 2026-08-26 — FOUR-WIRE BUS DECODER** | Round 16's open questions are **not** what the bench is answering now. The plan is `DOCs/Plans/FOUR-WIRE-BUS-DECODER-SPRINT-PLAN.md`; the release is **v1.8.0**. This sheet stays the run sheet |
+| ⛔ **THE DRIVER IS ABOUT TO BE REORGANIZED** | `ec92ebc` is the **last pre-reorg driver**. The entry baseline taken on it is the "before" limb of the sprint's pre-registered *green before and after*, and it is **unrecoverable once the container starts editing** |
 | ⚠ **BUILDABLE MOVES WITH INSTRUMENTS. DRIVER AND ROSTER DO NOT** | `4322f8b` retires `SD_miso_presence_probe`, adds `SD_presence_matrix`, and stamps `arm=` into every `CATALOG-ROW`. **P3.2's certification is untouched.** The old "stop if any of the three moves" rule applied to the parade, which is COMPLETE |
 | ⚠ **I FLIPPED THE BATON ONCE WITH THIS UNCOMMITTED — 2026-08-24** | A `git add` failed on a gitignored path and short-circuited the commit; the flip ran anyway. Committed within a minute as `4322f8b`. **If your preflight caught uncommitted source in that window, this is why** — and §8's gate says the commit comes first, which it did not. Mine, not yours |
 | **What changed** | `c8a4353` — instrument fixes and three vehicles. **No driver change since `b868f7b`** |
 | **What it invalidated** | **NOTHING.** `tools/` and a `UTILS/` vehicle are outside the certification scope |
 | ✅ **THE SUSPECTED HIGH-SPEED REGRESSION IS REFUTED — 2026-08-24, session 29** | The Lexar Red `$3354_9024` **negotiates 43_750 kHz on `b868f7b`**, and `-D SD_DBG_HSPEED` named **all four** `E_IO_ERROR` stages passing. `setHighSpeedNegotiation()` is NOT broken, **`7cff88c` needs no bisect**, and **Phase 4's high-speed arm is UNBLOCKED**. `-7` is a **card property** and the silicon key discriminates: `$AD_MSSD0_6.1` ✅ · `$C9_MSSD0_6.1` ⛔ · `$AD_LX128_2.2` ⛔ |
+| ⚠ **P3.2's 552 IS NOT TODAY'S EXPECTED TOTAL** | It is a **28-suite** figure (`--include-format` excluded) at roster `b868f7b`, on a different card. The roster has moved since — `ca56c83` and later, including `SD_RT_v180_contract_tests`. **Do not reconcile a new sweep toward 552** |
 | ✅ **P3.2 IS COMPLETE — DO NOT RE-RUN IT** | **552 / 0 on BOTH geometries at `b868f7b`**, both exit 0, both audits clean, both independently re-summed — **plus the fsck pass-4 verification, PASSED** (session 25 step 2). Nothing in Phase 3 is outstanding |
 | ⚠ **COMPILER SKEW WAS INVISIBLE UNTIL 2026-08-25** | The container was on **pnut-ts v1.55.0** while a **v1.55.4** zip sat unused beside it — the Dockerfile named the version in three places, so a rebuild kept baking the old one. Fixed: the COPY is a glob and `sort -V` picks the highest, so **dropping a newer zip in is the whole upgrade**. `run_test.sh` now prints `Compiler: PNut-TS vX.Y.Z` **on every run** — the logs carried `pnut-term-ts`'s version but never the compiler's. **Report that line.** The object cache is not a hazard; its `.meta` carries `compilerVersion` |
 | **Resume at** | ▶ **See the newest `Container hand-back` block below.** This table no longer names a step — it kept ordering a finished parade twice, which is exactly the §8 failure the bench raised in sessions 21 and 25 |
+
+## ⭐ ENTRY BASELINE — the "before" limb of the four-wire sprint
+
+**Status: ✅ TAKEN 2026-08-26, session 94. GREEN ON EVERY CELL.** ⭐ **REDUCED BY STEPHEN** —
+*"a minimal certification of the driver … make sure that high performance runs and normal
+performance runs. If that all works with reads and writes, that's all we need."* The 29-suite form
+is withdrawn.
+
+**Taken on:** driver `ec92ebc` (the last pre-reorg driver) · roster `ca56c83` · compiler
+**PNut-TS v1.55.4** · sysclk 350 MHz · card **Gigastone Camera Plus 64GB** `$0000_0F14`.
+
+⚠ **NOT the Lexar Red the brief asked for — a swap is physical and the bench cannot perform one.**
+The bench re-read identity at session top rather than assuming it (`SD_card_identify_260826-162905.log`),
+found `$0000_0F14` still seated, and ran the three commands on it as the normal limb plus what it
+expected to be the `hs_declined` control. ⭐ **The control was not a decline** — see the finding
+below. The substitution cost nothing: the high-speed arm we needed is exactly the arm we got.
+
+**The run:** `SD_performance_benchmark` twice — standard arm, then `-D HIGH_SPEED` — plus
+`SD_RT_speed_tests`. Four cells: reads and writes, at each speed.
+
+**What it is for:** the sprint pre-registers *green before and after the reorg*. This is the before.
+⛔ A cell green here and red after A0.4 has found a **real behavioural change** — something
+classified as instrumentation was not — and that is a stop, not a fix-forward.
+
+⚠ **What the reduction costs, stated so it is not over-read later:** the before/after diff is now
+exact only on these cells. Suites outside them (mount, file ops, directory, multicog, fatchain, …)
+have no *pre-reorg* limb at `ec92ebc`; their most recent green is 552/0 at `b868f7b`, 24 driver
+commits back. A red in one of those at A0.4 is therefore **ambiguous between the reorg and the
+existing drift** — which was already true before this reduction, since no sweep has ever run at
+`ec92ebc` either.
+
+| cell | value |
+|---|---|
+| **STD arm** — arm tag / SPI | `arm=std` · **25_000 kHz** · 15 rows · exit 0 · 26 s |
+| **HS arm** — arm tag / SPI | `arm=hs_ok` · **43_750 kHz** · 15 rows · exit 0 · 24 s — ⭐ 15/15, zero `hs_declined`, zero `hs_failed` |
+| **CRC, both arms** | `crc_mismatch=0` and `crc_retries=0` on **all 30 rows** |
+| **VERIFY re-reads** | **8 of 8 matched** (4 per arm) |
+| `SD_RT_speed_tests` | **21 pass, 0 fail** · exit 0 · 13 s |
+| compiler | `PNut-TS v1.55.4` on every run |
+| hard stops | **0** · source scope clean throughout |
+| transcripts | `SD_performance_benchmark_260826-163115.log` (HS arm) + std arm + suite; notes `4f52cf0` |
+
+**Throughput, kbps, STD → HS** (raw path is where high speed pays):
+
+| op | 512 | 4 K | 16 K | 32 K | 128 K | 256 K |
+|---|---|---|---|---|---|---|
+| raw_read | 725 → 850 | 1_691 → 2_253 | 1_968 → 2_726 | 2_024 → **2_728** (+35 %) | — | — |
+| raw_write | 104 → 343 | 1_263 → 1_718 | 1_981 → 1_667 ⚠ | 2_033 → **2_835** (+39 %) | — | — |
+| file_write | 44 → 44 | 192 → 199 | — | 278 → 294 | — | — |
+| file_read | — | 906 → 1_038 | — | 990 → 1_117 | 978 → 1_131 | 982 → **1_135** (+16 %) |
+
+⚠ **raw_write 16 K moved the wrong way** (1_981 → 1_667, `max_us` 42_261 against `min_us` 5_913).
+Recorded as run-to-run card variance per §5 — an outcome, not a fault. File writes are card-bound at
+both rates and barely move; also expected, also recorded rather than read as a shortfall.
+
+### ✅ Stephen's bar — MET
+
+- **Normal performance, reads and writes:** 25 MHz, raw and file-level, verified.
+- **High performance, reads and writes:** 43.75 MHz, raw and file-level, verified.
+- **Suite:** 21/21.
+
+⛔ **NO FORMAT WAS PERFORMED.** The card already carried a usable FAT32 volume. Stephen's format
+grant of 2026-08-26 was relayed to the bench, was never needed, and **remains unexercised** — this
+run must not be read as having spent it.
+
+### ⭐⭐ THE FINDING — and it is NOT the contradiction it first looked like
+
+`$0000_0F14` negotiated high speed cleanly, while `DOCs/cards/gigastone-astc-64gb.md` records CMD6
+as **failing** on this exact card, with *"Maximum Reliable Speed: 25 MHz."* The bench reported the
+observation and explicitly declined to name a cause, which was the right call. **Resolved by the
+container:**
+
+**The two runs differ in both variables that matter, and the catalog says so — in its Test
+Configuration block, but not in its Summary.**
+
+| | 2026-02-02 characterization | 2026-08-26 benchmark |
+|---|---|---|
+| SYSCLK | **200 MHz** (`gigastone-astc-64gb.md:188`) | **350 MHz** |
+| driver | February v1.x | `ec92ebc` |
+| half-period at the failing / working rate | **4 clocks** → 25.0 MHz | **4 clocks** → 43.75 MHz |
+
+⭐ **The half-period is 4 clocks in BOTH cases**, so this was never *"the card cannot clock
+faster"* — February failed at the same divider that works today. And session 90 → 91 measured the
+read burst as **sysclk-dependent**: contiguous at 350 MHz, 4 interior gaps at 250, and **36 gaps at
+200**. A CMD6 switch failing at 200 MHz sysclk is consistent with that.
+
+⛔ **Not settled by one run, and the catalog was NOT reversed.** Its Summary now carries its
+conditions instead of reading as a card property; establishing the capability as a property is B7's
+job. ⚠ **Correcting one point in the bench's hand-back: `DOCs/cards/` does NOT ship** —
+`.github/workflows/release.yml` enumerates the DOCs it copies and the card catalog is not among
+them. The shipped `DOCs/SD-CARD-PERFORMANCE.md` was checked and **does not repeat the claim**. So
+this is not a release blocker.
+
+### ⏸ Still available, and Stephen's to schedule
+
+The **Lexar Red 64GB** arm was never run — it needs him to seat the card. His bar is met without it,
+so this is an option, not an outstanding gate.
+
+---
 
 ### ✅ P3.2 — COMPLETE 2026-08-24. Status only; procedure collapsed per §9.
 
@@ -5245,7 +5347,260 @@ unblocked too once step 2 passes.
 
 ---
 
-### Container hand-back, session 90 → 91 — ⭐⭐ LIVE. **THE LADDER IS SOLVED: THE BURST IS INTERRUPTED. AND GAP-2 NEEDS A DIFFERENT RIG.**
+### Container hand-back, session 93 → 94 — ⭐⭐ LIVE. **STEPHEN REDUCED IT. TWO BENCHMARK ARMS ON THE LEXAR RED, AND THAT IS THE RUN.**
+
+> ⭐ **You were right to bounce the brief, and right about the format grant.** I minted it from
+> *"Stephen cleared a regression run"*; that is not the same as him clearing a **format**, and the
+> distinction is exactly the one `CATALOG-PROCEDURE §4.8` draws. It is now granted **explicitly**
+> — see the grant line below — so this run has it in writing rather than by my inference.
+
+#### ⭐⭐ WHAT STEPHEN ACTUALLY ASKED FOR, IN HIS WORDS
+
+> *"a minimal certification of the driver … Make sure that high performance runs and normal
+> performance runs. If that all works with reads and writes, that's all we need."*
+
+**So the deliverable is four cells, not a sweep:** reads and writes, at standard speed and at high
+speed. The 29-suite baseline I briefed is withdrawn.
+
+#### ⛔ AND THE SUITE I WOULD HAVE REACHED FOR DOES NOT ACTUALLY COVER IT
+
+I checked before choosing, and this is worth your attention because it looks like coverage and is
+not. `SD_RT_speed_tests`'s **"Data integrity after HS attempt"** (:270) opens with
+`sd.setSPISpeed(computedSpeed)` — it **restores standard speed before it reads or writes**. That
+test exists to catch the sticky-CMD6 defect (a real defect, caught 2026-08-18, and the guard is
+right) — but it means **no regression suite in the roster reads or writes AT high speed.** Stephen's
+question is precisely the cell the roster does not have.
+
+⭐ **`src/UTILS/SD_performance_benchmark.spin2` does have it**, and it is already built for exactly
+this: a `-D HIGH_SPEED` arm that negotiates and then runs **raw single-sector, raw multi-sector
+(CMD18/CMD25) and file-level `writeHandle`/`readHandle`** at the negotiated clock, with a verify
+pass that re-reads at a trusted speed on mismatch. It also refuses to mislabel its own arm — three
+outcomes, not two. Nothing needs to be written for this run.
+
+#### ▶ THE RUN — three commands, ~2 minutes of hardware
+
+```bash
+cd tools
+
+# 1. NORMAL-PERFORMANCE ARM  -> expect arm=std, ~25 MHz
+./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -t 180
+
+# 2. HIGH-PERFORMANCE ARM    -> expect arm=hs_ok, 43_750 kHz
+./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D HIGH_SPEED -t 180
+
+# 3. the diffable regression limb for the speed API (17 tests, ~18 s)
+./run_test.sh ../src/regression-tests/SD_RT_speed_tests.spin2 -t 120
+```
+
+Foreground is fine here — these are single suites, nowhere near the 600 s ceiling. The heartbeat
+exports are harmless but unnecessary for runs this short.
+
+**Commands 1 and 2 are the answer to Stephen's question.** Command 3 is the pass/fail limb A0.4
+will diff against, and it carries the sticky-CMD6 guard that the benchmark does not.
+
+#### ⚠ PRE-REGISTERED — AND THE PASS COUNT IS NOT THE ANSWER
+
+⛔ **A green run that negotiated nothing satisfies every assertion and answers none of this.** That
+is why the card matters. Read the arm label, not the exit code:
+
+| what the HIGH arm prints | what it means |
+|---|---|
+| `HIGH-SPEED ARM: negotiated, running at 43750 kHz` → `arm=hs_ok` | ✅ **this is the cell we want.** Both arms real, question answered |
+| `card DECLINED cleanly (ERROR(): 0)` → `arm=hs_declined` | ⚠ the run did **not** produce a high-speed cell. Report it; do **not** substitute the std arm for it |
+| `HIGH-SPEED NEGOTIATION FAILED … ERROR(): -7` → `arm=hs_failed` | 🔴 **a FINDING, not a card capability.** The Lexar Red is the one card proven to negotiate (43_750 kHz at `b868f7b`, session 29, silicon key `$AD_MSSD0_6.1`). A `-7` **on this card** is new and is a stop |
+
+**Report, for each arm:** the arm tag, the negotiated `SPI Frequency`, the throughput rows, and
+**the `VERIFY:` line — the mismatched-byte count is the "reads and writes actually worked" fact**,
+and it is the one I care about most. Plus `Compiler: PNut-TS vX.Y.Z`.
+
+For command 3: pass/fail counts, and the `attemptHighSpeed: … isHSActive: … ERROR():` line plus
+`SPI freq before: … after: …` that the suite prints at :219–220.
+
+#### 🟢 FORMAT GRANT — STEPHEN'S, IN WRITING, 2026-08-26
+
+> *"this run has the format grant for the catalog cards, except for the right defect one, which we
+> are not going to mount at this point."*
+
+**Granted for catalog cards, this run.** ⛔ **`$0000_0E2F` is excluded outright — not formatted and
+not mounted.** You will not need the grant unless the Lexar Red arrives without a usable FAT32
+volume; the benchmark's file-level arm needs one (it degrades to "raw tier only" without it, which
+would silently drop half the cells). **If it needs a format, you have it.**
+
+#### SHAs — unchanged from the withdrawn brief
+
+```bash
+git log --oneline -1 -- src/ diagnostic-tests/        # buildable -> expect ec92ebc
+git log --oneline -1 -- src/micro_sd_fat32_fs.spin2   # DRIVER    -> expect ec92ebc
+git log --oneline -1 -- src/regression-tests/         # ROSTER    -> expect ca56c83
+```
+
+⚠ **`tools/baton_flip.sh` is mine and uncommitted — you spotted it and you were right.** It is a
+one-line fix to the guard's own output (it printed whole-repo HEAD labelled `buildable`, which is
+wrong exactly when the last commit is docs-only — i.e. today). Outside `SOURCE_SHA_SCOPE`, so it
+does not gate you. I commit it with this task.
+
+*On the three names for one PSN: that is the known label-vs-reported split — `Camera Plus 64GB` is
+the label, `ASTC SDXC 58GB` is what the card reports. Not a defect. `Agent-Reports/README.md:39`
+using the reported string as a name is mildly wrong and is punch-listed, not fixed here.*
+
+**NEXT CARD: Lexar Red 64GB**
+
+---
+
+### Container hand-back, session 92 → 93 — ⛔ **WITHDRAWN by 93 → 94. Stephen reduced the scope; the 29-suite baseline below is NOT the run to take.** Kept for the mechanism notes only.
+
+> ▶ **This is the first bench step of the FOUR-WIRE BUS DECODER sprint.** Round 16's questions are
+> not what you are answering today. Nothing below asks for a capture, a jumper, or a probe.
+
+#### 🔴 ADDENDUM 22:20Z — READ THIS BEFORE YOU START. SUITE 29 IS NOT LIKE THE OTHER 28.
+
+**Added minutes after the flip, while you were validating. It changes a reading, not the run.**
+
+I told you below that I could not find a prior 29-suite sweep *on this card*. I went and checked
+properly instead of leaving it at an impression, and the true statement is stronger:
+
+- **No sweep in `tools/logs/` has EVER included the format test.** 42 sweep transcripts, spanning
+  2026-08-06 to 2026-08-23, every one of them stamped `Format test: excluded`.
+- **`SD_RT_format_tests` last ran standalone on 2026-08-14** — `57 pass, 0 fail`
+  (`SD_RT_format_tests_260814-154318.log`).
+- **The driver has moved 24 commits since that run.** The suite file itself has not moved at all.
+
+⚠ **So suite 29 carries twelve days and twenty-four driver commits of unmeasured drift, and it is
+the destructive one.** That is not a reason to drop it — a before/after diff is only a diff if both
+limbs are the same shape, and A0.4's gate 1 specifies 29. It is a reason to read a red there
+differently:
+
+| if suite 29 goes red | the honest first reading |
+|---|---|
+| — | **"this suite has been unmeasured since 2026-08-14 across 24 driver commits"**, NOT "the reorg broke it" — the reorg has not happened yet |
+| — | it is still a **STOP** under the same rule. A red entry baseline changes the sprint. But it changes it toward *"find out when this broke"*, not *"the sprint is unsafe"* |
+
+⛔ **The other 28 keep their reading unchanged** — those have a recent green at `b868f7b` and a red
+in one of them is a genuine surprise.
+
+**Nothing about the command changes.** Run it exactly as written below.
+
+#### ⭐⭐ WHY THIS RUN EXISTS, AND WHY IT IS FIRST
+
+The sprint reorganizes the driver: it renames four load-bearing variables, mints a new
+`SD_INCLUDE_INSTRUMENT` gate, moves destructive debug operations off the shippable `DEBUG` gate,
+and **relocates thirteen diagnostic writes out of `readSector`'s timing window**. That last one is
+the reason this run cannot wait.
+
+The plan pre-registers the claim it will be judged on: **regression is green BEFORE and AFTER the
+reorg.** ⛔ **A suite that passes before and fails after has found a real behavioural change** —
+meaning something we classified as instrumentation was not — **and that is a stop, not a
+fix-forward.**
+
+**The "before" limb is what you are taking.** It is unrecoverable the moment I touch `src/`, and I
+am holding off on doing that until this comes back.
+
+#### ⛔ I AM NOT EDITING `src/` WHILE YOU RUN — AND HERE IS THE MECHANISM, NOT A PROMISE
+
+I checked rather than assumed, and the answer surprised me. **`run_regression.sh` Phase 2 calls
+`run_test.sh` once per suite, and `run_test.sh` recompiles.** The binaries are *not* frozen by Phase
+1. So a driver edit landing in the container at suite 12 would silently change what suites 13–29
+run, and the transcript would look completely normal.
+
+The sprint plan says container work "runs during bench waits". **For this particular run it cannot,
+and I am not doing it.** `src/` and `diagnostic-tests/` are frozen at `ec92ebc` until your verdict
+is in. What I will actually do in the wait is read-only: enumerate the rename sites for the next
+task and draft the gate design. Nothing lands.
+
+**Practical consequence for you:** your provenance banner should read clean. If it says
+**`UNCOMMITTED SOURCE ... not reproducible`** against anything under `src/` or `diagnostic-tests/`,
+**that is a stop and it is mine** — bounce it back rather than running through it.
+
+#### ▶ THE RUN — one command, backgrounded
+
+```bash
+cd tools
+export BATON_FILE="$(git rev-parse --show-toplevel)/.claude/baton-round-16"
+export BATON_HOLDER=bench
+./run_regression.sh --include-format --log logs/sweep_entry_baseline.txt
+```
+
+⛔ **Background it.** The 8 sec/clus arm already measured **594 s** at 534 records and the roster has
+grown since; **`--include-format` adds a 300 s-budget suite on top.** The Bash tool's foreground
+ceiling is 600 s, so a foreground call is killed mid-sweep and leaves the card indeterminate. This
+applies to a dispatched runner exactly as it applies to you — and **a runner does not inherit your
+exported variables**, so if you dispatch, the dispatch prompt must export both itself or the sweep
+beats zero times across its longest run.
+
+**`--include-format` is deliberate: 29 suites, not 28.** A0.4's gate 1 specifies the 29-suite shape,
+and a before/after diff is only a diff if both limbs are the same shape. The card grant covers it —
+Stephen cleared this regression run, which is the standing session grant for destroy-and-reformat,
+with the one constraint that the card comes back operational.
+
+#### ⚠ PRE-REGISTERED READINGS — SO NEITHER OF US OVER-READS THIS
+
+| what you see | what it means |
+|---|---|
+| all 29 green | the "before" limb is signed. Record the grand total; **that number becomes the reference A0.4 is diffed against** |
+| any suite red | ⛔ **STOP and hand back.** Per CLAUDE.md there is no such thing as a pre-existing failure — a red entry baseline **changes the sprint**, it is not noted and passed |
+| `INFRA` on a suite | the known USB download transient; the runner retries once. If it survives the retry, report it as INFRA and keep going — it is not a test failure |
+
+⛔ **Do not expect 552.** That figure is from a **28-suite** sweep at roster `b868f7b`, on a
+different card. The roster has moved since (`ca56c83` and later, including
+`SD_RT_v180_contract_tests`). **Whatever total you get is the number** — I have deliberately not
+predicted one, because a predicted total is something to unconsciously reconcile toward.
+
+⚠ **One confound worth naming before you hit it:** ⭐ **superseded by the ADDENDUM at the top of
+this block — read that, it is stronger than this paragraph.** The short form: no sweep has ever
+included the format test, so suite 29 is unmeasured since 2026-08-14. And on the other 28, a red may
+still be a card property rather than a driver defect — the two are not distinguishable from one
+transcript. **Report the red, do not attribute it** — attribution is my problem and it is the next
+thing I would work on.
+
+#### 📋 WHAT TO RECORD — into the RUN NOTES, which are yours; I transcribe into this sheet
+
+⚠ **Custody, so neither of us writes over the other:** `DOCs/Plans/SOCKET-SHMOO-RUN-NOTES.md` is
+**your** document and you edit it freely. This run sheet is **mine** — record your observations in
+the notes and name the numbers in your hand-back, and I will lift them into the *Entry baseline*
+section I have already scaffolded below the SESSION STATE table. The task I am working under said
+"record into the run sheet"; the custody map says you may not, and the custody map wins.
+
+Six things:
+
+1. **Per-suite pass counts**, all 29 rows — the summary table copied as-is is fine and is what the
+   diff will be run against.
+2. **The grand total** and the exit code.
+3. **The negotiated SPI rate** — the preflight's `L2:` line carries it (`SPI 25 MHz` on the last
+   sweep), and `L3:` carries the CSD `TRAN_SPEED` claim and `cardWarnings()`.
+4. **CRC retry / mismatch counters** — `SD_RT_crc_diag_tests`'s own log is where these live
+   (`getCRCMismatchCount()` / `getCRCRetryCount()`).
+5. **The compiler line.** `run_test.sh` now prints `Compiler: PNut-TS vX.Y.Z` on every run. Report
+   it — the container was silently a version behind for an unknown stretch and nothing caught it.
+6. **Wall-clock per suite**, which the table already gives. A0.2 is expected to move `t_entry` /
+   `t_exit`, so these are the "before" timings that number gets measured against.
+
+**If a grep for one of those fields returns nothing, say so.** An absent field reported as absent
+costs me a minute; an invented one costs a sprint.
+
+#### SHAs — confirm these three before you start
+
+```bash
+git log --oneline -1 -- src/ diagnostic-tests/        # buildable -> expect ec92ebc
+git log --oneline -1 -- src/micro_sd_fat32_fs.spin2   # DRIVER    -> expect ec92ebc
+git log --oneline -1 -- src/regression-tests/         # ROSTER    -> expect ca56c83
+```
+
+Repo HEAD is `ec6e184`, which is **documents only** — three files under `DOCs/`, correcting a card
+rule that three documents had hardened the wrong way. It does not move any of the three lines above.
+
+⚠ **A dirty stamp scoped outside `src/` and `diagnostic-tests/` is DOCUMENTATION ONLY and is not a
+stop.** I will be writing into `DOCs/` during your run and the banner may well say so.
+
+**NEXT CARD: retain**
+
+*(One note, not an instruction: the `$AA`-at-LBA-100 000 fixture on that card does not survive the
+sweep's baseline reformat. I checked before writing this — it belonged to the GAP-2 edge-counter
+probe, whose confound was the P62 debug pin rather than anything on the card, and #116's
+pre-registrations explicitly do not carry into this sprint. Nothing live depends on it.)*
+
+---
+
+### Container hand-back, session 90 → 91 — superseded by 92 → 93. **THE LADDER IS SOLVED: THE BURST IS INTERRUPTED. AND GAP-2 NEEDS A DIFFERENT RIG.**
 
 > ⏸ **Night ended here. Baton with the container. Pick up tomorrow.**
 

@@ -205,9 +205,42 @@ SCR: $02 $C5 $84 $83 $00 $00 $00 $00
 
 *At 27 MHz, CMD6 High Speed switch failed; card became unresponsive during Phase 1.
 
-**Summary:**
-- **Maximum Reliable Speed: 25 MHz** (47,200 total sector reads at 0% failure rate)
-- CMD6 High Speed mode: Switch **failed** at 27 MHz, card became unresponsive
+**Summary — CONDITIONAL ON THE CONFIGURATION ABOVE. Re-qualified 2026-08-26; see the note.**
+- **Maximum Reliable Speed: 25 MHz** *at SYSCLK 200 MHz, on the 2026-02-02 driver*
+  (47,200 total sector reads at 0% failure rate)
+- CMD6 High Speed mode: Switch **failed** at 27 MHz *under those same conditions*, card became
+  unresponsive
+
+> ### ⚠ 2026-08-26 — THIS CARD NEGOTIATED CMD6 HIGH SPEED CLEANLY. THE TWO RESULTS ARE NOT IN CONFLICT.
+>
+> `SD_performance_benchmark -D HIGH_SPEED` on driver `ec92ebc` reported **15 of 15 rows
+> `arm=hs_ok` at `spi_hz=43_750_000`**, with `crc_mismatch=0`, `crc_retries=0`, and 4/4 verify
+> re-reads matching across raw single-sector, raw multi-sector (CMD18/CMD25) and file-level
+> reads and writes. Log `SD_performance_benchmark_260826-163115.log`.
+>
+> **That does not make the table above wrong — it makes its Summary unqualified.** The two runs
+> differ in both variables that matter here:
+>
+> | | 2026-02-02 characterization | 2026-08-26 benchmark |
+> |---|---|---|
+> | SYSCLK | **200 MHz** | **350 MHz** |
+> | driver | February v1.x | `ec92ebc` (v1.8.0 dev) |
+> | half-period at the failing/working rate | 4 clocks → 25.0 MHz | 4 clocks → 43.75 MHz |
+>
+> ⭐ **Note the half-period is 4 clocks in BOTH cases** — so this was never a "the card cannot
+> clock faster" result. Whatever failed in February failed at the *same divider* that works today.
+>
+> **Candidate mechanism, with in-repo evidence, offered as a lead and not a conclusion:** the
+> round-16 capture work found the read burst is **sysclk-dependent** — at 350 MHz it is contiguous
+> (64 non-zero blocks, no gaps), at 250 MHz it has 4 interior gaps, and **at 200 MHz it is broken
+> into pieces with 36 gaps**. A CMD6 switch failing at 200 MHz sysclk is consistent with that and
+> says little about the card's CMD6 capability. It is also possible the driver simply fixed this in
+> the intervening seven months.
+>
+> ⛔ **Not settled by one run, and deliberately not reversed here.** Establishing this card's
+> high-speed capability as a *property* needs the B7 characterization arm. What is settled is that
+> the flat claims "Maximum Reliable Speed: 25 MHz" and "CMD6 ... failed" could not be read as
+> card properties, which is why they now carry their conditions.
 
 ### Internal Throughput (measured at 25 MHz SPI)
 

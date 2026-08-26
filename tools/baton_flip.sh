@@ -37,7 +37,8 @@ if [ -n "$staged" ]; then
 fi
 
 echo "publish verified. SHAs the receiver will see:"
-echo "  buildable : $(git log -1 --format=%h)"
+echo "  buildable : $(git log -1 --format=%h -- $SCOPE)"
+echo "  repo HEAD : $(git log -1 --format=%h)"
 echo "  driver    : $(git log -1 --format=%h -- src/micro_sd_fat32_fs.spin2)"
 echo "  roster    : $(git log -1 --format=%h -- src/regression-tests/)"
 exec ~/.claude/skills/dual-agent-handoff/references/baton.sh hold "$BATON" "$HOLDER" "$DOING"
