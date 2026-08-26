@@ -30,7 +30,7 @@ Automated regression test suite for the P2 SD Card Driver. All tests execute on 
 | **Directory Handle Tests** | V3 directory handle enumeration, pool interaction, E_NOT_A_DIR_HANDLE | 25 |
 | **Volume Tests** | Volume label, label protection from file operations, VBR access, syncAll, sync, setDate, disk full, auto-flush | 38 |
 | **Register Tests** | CSD, CID, SCR, SD Status and OCR register access, timeout values, capacity cross-check, RAW-mode repeat | 17 |
-| **Speed Tests** | SPI frequency, CMD6, high-speed mode, speed boundaries | 15 |
+| **Speed Tests** | SPI frequency, CMD6, high-speed mode, speed boundaries, **TX phase-cliff rule (hp-aware write pad)** | 21 |
 | **CRC Diagnostic Tests** | CRC counters, validation toggle, CMD13 diagnostics | 14 |
 | **Error Handling Tests** | Error conditions, invalid handles, dir handle type mismatch, rename edge cases | 19 |
 | **Error Injection Tests** | Targeted fault injection: named-LBA read/write failure, nth-write failure, one-shot vs sticky, clean disarm; failure paths turned back on the driver (primitive reporting, Tier-1 corruption, search failure, short counts); background flush reporting (slow: waits out idle windows); sync/freeSpace/stop status propagation; directory-extend true error codes | 36 |
@@ -44,8 +44,17 @@ Automated regression test suite for the P2 SD Card Driver. All tests execute on 
 | **Defrag Tests** | fileFragments, isFileContiguous, compactFile, createFileContiguous, duplicate-create leak witness, bystander-chain integrity across a compaction, next-fit allocation | 14 |
 | **FAT Chain Tests** | Cross-boundary overwrite follows the FAT chain; mid-sector append preserves leading bytes | 2 |
 | **Write Integrity Tests** | Content written is content stored: byte-level verification against an independently generated pattern across sector boundaries (511/512/513, 1023/1024/1025), cluster boundaries derived from `clusterBytes()` at run time, three files written interleaved, and a raw multi-block round-trip that bypasses the file layer. Classifies a mismatch as SHIFTED-LATE / SHIFTED-EARLY / OTHER so a write-phase fault is named on sight | 13 |
+| **v1.8.0 Contract Tests** | API contract surface introduced in v1.8.0 | 17 |
 | | **Additional Total** | **256** |
-| | **Grand Total (28 suites)** | **590** |
+| | **Grand Total (29 suites)** | **590** |
+
+> ⚠ **590 IS STALE AND KNOWINGLY SO.** It predates `SD_RT_v180_contract_tests` (17) and the
+> `TX Phase-Cliff Rule` group added to the speed suite (4). It is left as a **parseable number**
+> rather than replaced with a guess, so `tools/check_doc_counts.sh` keeps reporting the drift
+> until a full regression run supplies the real figure — the totals cannot be derived from source
+> (see the two corrections above), and substituting one unverified number for another would defeat
+> the check that found this. **Update it, and the four copies the checker lists, from the next
+> run's `ShowTestEndCounts()`.**
 
 **How a test is counted.** One test is one *executed* `utils.startTest()` call — the same
 unit the framework prints as `* Test #N`. Every suite, including `SD_RT_multiblock_tests`
@@ -57,8 +66,24 @@ are not counted separately. The numbers above are reproducible from source:
 cd src/regression-tests && grep -c "utils.startTest(" SD_RT_<suite>_tests.spin2
 ```
 
-One correction applies: a `startTest()` inside a helper executes once per call — the mount
-suite's `corruptCase()` helper runs 4 times, so its grep count of 40 executes as 43.
+Two corrections apply, and together they mean **the grep is a hint, not the number**:
+
+1. **A `startTest()` inside a helper executes once per call** — the mount suite's `corruptCase()`
+   helper runs 4 times, so a grep count of 40 executes as 43.
+2. ⛔ **A `startTest()` inside a loop executes once per iteration.**
+   `SD_RT_write_integrity_tests` has **four** source occurrences and executes **thirteen** tests —
+   `repeat idx from 0 to 6` and `repeat idx from 0 to 3` wrap two of them.
+
+**So the authoritative total is the figure a full regression run reports**, not a static count.
+*Recorded 2026-08-26, after the grep disagreed with the per-suite table above and the table turned
+out to be right.*
+
+> ⚠ **THE TOTALS BELOW ARE STALE AND ARE DELIBERATELY NOT GUESSED.** The suite count is now **29**
+> (was 28 — `SD_RT_v180_contract_tests` was added and, until 2026-08-26, **was also missing from
+> `release.yml`, so it did not ship**). Per-suite rows that are statically determinable have been
+> corrected; the **grand totals need the next regression run**, because `mount` and
+> `write_integrity` cannot be resolved from source. Substituting one unverified number for another
+> would defeat the point of the check that caught this.
 
 `tools/check_doc_counts.sh` compares documents to each other and cannot see drift between
 a document and the suites on disk, so these counts are verified by the command above, not

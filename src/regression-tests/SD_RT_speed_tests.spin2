@@ -74,6 +74,12 @@ OBJ
 
 DAT
 
+' TX phase-cliff probe rungs. At _CLKFREQ 350 MHz these give hp = 7, 6, 5, 4, 14 --
+' every hp the campaign has measured a losing residue for. Kept as a table so the
+' test reads as one property checked five times, not five hand-written cases.
+' LONG-aligned deliberately: it is indexed as LONG[@hpProbeHz][n].
+hpProbeHz       LONG    25_000_000, 29_166_667, 35_000_000, 43_750_000, 12_500_000
+
 ' Test filenames
 spTestFile      BYTE    "SPTEST1.BIN", 0
 spTestFile2     BYTE    "SPTEST2.BIN", 0
@@ -85,7 +91,7 @@ readBuffer      BYTE    0[BUFFER_SIZE]
 readBuffer_guard BYTE   0[16]
 surveyBuf       BYTE    0[BUFFER_SIZE]           ' failure-path raw directory read (printSurveyCoords)
 
-PUB go() | result, handle, spiFreq, maxSpeed, hsActive, cmd6Sup, hsCap, hsResult, bytesRead, bytesWritten, readTimeout, writeTimeout, computedSpeed, errCode
+PUB go() | result, handle, spiFreq, maxSpeed, hsActive, cmd6Sup, hsCap, hsResult, bytesRead, bytesWritten, readTimeout, writeTimeout, computedSpeed, errCode, padIdx, hpNow, padEff, cliff, padDist
 '' Main entry point for speed API regression tests
 
     debug(" ")
@@ -426,6 +432,75 @@ PUB go() | result, handle, spiFreq, maxSpeed, hsActive, cmd6Sup, hsCap, hsResult
         else
             debug("   createFileNew after HS unmount failed: ", sdec_(handle))
         utils.evaluateSubBool(handle >= 0, @"file op works after HS unmount", true)
+
+    ' ======================================================================
+    ' TX phase-cliff rule -- the hp-aware write pad (added 2026-08-26)
+    ' ======================================================================
+    ' WHY THIS GROUP EXISTS. The write-path streamer's WAITX pad maps to SCK phase
+    ' as a SAWTOOTH of period hp, so exactly one residue per hp loses -- and losing
+    ' means SILENT WHOLE-SECTOR WRITE CORRUPTION, not an error code. The shipped pad
+    ' 4 is safe at hp = 4, 6, 7 and 14 and LANDS EXACTLY ON THE CLIFF AT hp = 5.
+    '
+    ' hp = ceil(clkfreq / (target * 2)), so at _CLKFREQ 350 MHz the reachable rungs
+    ' are 25 MHz -> hp 7, 29.17 -> 6, 35 -> 5, 43.75 -> 4, 12.5 -> 14. Requests above
+    ' the production ceiling need debugSetOverspeedAllowed(); NO I/O is performed at
+    ' those speeds -- setSPISpeed only rewrites the SCK smart pin's period, and no
+    ' clock is emitted until a transaction, so nothing is risked by visiting them.
+    utils.startTestGroup(@"TX Phase-Cliff Rule")
+
+    sd.debugSetOverspeedAllowed(true)
+
+    ' Test: the effective pad is never ON the cliff, at any reachable hp.
+    ' This is the property that matters; the exact value is an implementation detail.
+    utils.startTest(@"effective TX pad clears the cliff at every reachable hp")
+    utils.setCheckCountPerTest(5)
+    repeat padIdx from 0 to 4
+        sd.setSPISpeed(LONG[@hpProbeHz][padIdx])
+        hpNow   := sd.debugGetCurrentHp()
+        padEff  := sd.debugGetEffectiveTxAlignDelay()
+        cliff   := (hpNow - (6 // hpNow)) // hpNow                              ' losing residue = -6 (mod hp)
+        padDist := (padEff // hpNow) - cliff
+        if padDist < 0
+            padDist += hpNow
+        padDist := padDist <# (hpNow - padDist)
+        debug("   hp=", udec_(hpNow), "  effective pad=", udec_(padEff), ...
+              "  cliff residue=", udec_(cliff), "  distance=", udec_(padDist))
+        utils.evaluateSubBool(padDist >= 2, @"pad >= 2 sysclks from the cliff", true)
+    utils.showSubTestResults()
+
+    ' Test: hp=5 is the rung the defect lives on, and the rule MOVES the pad there.
+    ' Guards the specific regression: if this ever reports 4 again, the cliff is back.
+    utils.startTest(@"hp=5 moves the pad off the configured default")
+    sd.setSPISpeed(35_000_000)                                                  ' 350 MHz / 70 = hp 5
+    utils.setCheckCountPerTest(3)
+    utils.evaluateSubValue(sd.debugGetCurrentHp(), @"hp is 5 at 35 MHz", 5)
+    utils.evaluateSubValue(sd.debugGetTxAlignDelay(), @"configured pad still 4", 4)
+    utils.evaluateSubValue(sd.debugGetEffectiveTxAlignDelay(), @"effective pad moved to 6", 6)
+    utils.showSubTestResults()
+
+    ' Test: the rule is defeatable, or a shmoo would measure the RULE, not the pad.
+    ' Both limbs are checked -- disabled returns the raw value, re-enabled restores
+    ' the correction. A one-sided check would pass with the setter wired backwards.
+    utils.startTest(@"debugSetTxPadRuleEnabled defeats and restores the rule")
+    utils.setCheckCountPerTest(2)
+    sd.debugSetTxPadRuleEnabled(false)
+    utils.evaluateSubValue(sd.debugGetEffectiveTxAlignDelay(), @"rule off: raw pad 4", 4)
+    sd.debugSetTxPadRuleEnabled(true)
+    utils.evaluateSubValue(sd.debugGetEffectiveTxAlignDelay(), @"rule on: corrected 6", 6)
+    utils.showSubTestResults()
+
+    ' Test: at the shipped rung the rule changes NOTHING. This is the other limb --
+    ' without it, a rule that moved the pad at every hp would pass everything above
+    ' while silently decertifying every configuration already qualified.
+    utils.startTest(@"shipped hp=7 configuration is untouched by the rule")
+    sd.setSPISpeed(25_000_000)                                                  ' 350 MHz / 50 = hp 7
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(sd.debugGetCurrentHp(), @"hp is 7 at 25 MHz", 7)
+    utils.evaluateSubValue(sd.debugGetEffectiveTxAlignDelay(), @"effective pad still 4", 4)
+    utils.showSubTestResults()
+
+    sd.debugSetOverspeedAllowed(false)
+    sd.setSPISpeed(computedSpeed)                                               ' back to the driver-chosen safe speed
 
     ' ======================================================================
     ' Cleanup and Summary

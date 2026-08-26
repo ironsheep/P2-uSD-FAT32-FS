@@ -939,9 +939,17 @@ DAT  ' ---- Singleton Control ----
         ' phase). The losing residue MOVES with hp (pads 8,22 at hp=14; 8,15 at
         ' hp=7; 4,9 at hp=5), so distance-from-cliff computed at one frequency
         ' does not transfer to another: at hp=5 this default LANDS ON the losing
-        ' phase. That configuration is unreachable in production -- the user
-        ' speed path clamps at the card ceiling (see clampUserSpeed) -- and any
-        ' future change that raises SPI speed must re-derive this pad for its hp.
+        ' phase.
+        '
+        ' *** 2026-08-26 CORRECTION -- "UNREACHABLE IN PRODUCTION" WAS WRONG. ***
+        ' This comment used to say the hp=5 cell could not be reached because the
+        ' user speed path clamps at the card ceiling. That reasoning is about
+        ' FREQUENCY, and hp is not a frequency: hp = ceil(clkfreq / (target*2)),
+        ' so at the ORDINARY 25 MHz ceiling any sysclk in 201..250 MHz gives hp=5.
+        ' No overspeed, no diagnostic mode, no above-spec request -- just a sysclk
+        ' choice a user is entitled to make. THE DEFECT WAS REACHABLE AND SILENT
+        ' (whole-sector write corruption), which is why it is now FIXED IN CODE by
+        ' effectiveTxAlignDelay() rather than argued away in a comment.
         tx_align_delay                          LONG    4                        ' Sysclks; sweep range [2, 2+2*hp]
         ' DIAGNOSTIC ONLY (2026-08-25). Selects the WRITE path's SCK-start instruction
         ' order. 0 = shipped order, unchanged. 1 = the READ path's order, where WYPIN
@@ -961,6 +969,9 @@ DAT  ' ---- Singleton Control ----
         ' This knob lets a characterization tool lift the rule to MEASURE the band;
         ' production keeps it. Set ONLY by debugSetAlignFloorRuleEnabled.
         floor_rule_disabled                     BYTE    0                        ' 1 = apply offsets at hp=4 too (characterization)
+        ' TX PHASE-CLIFF RULE (2026-08-26). Production keeps it. Set ONLY by
+        ' debugSetTxPadRuleEnabled(), so a shmoo can sweep the raw pad unfiltered.
+        tx_pad_rule_disabled                    BYTE    0                        ' 1 = use tx_align_delay verbatim
         BYTE    0[2]                                                             ' pad to long boundary
 
         ' FILESYSTEM STATE (moved from VAR)
@@ -2725,10 +2736,19 @@ PUB getReadTimeout() : ms
   ms := card_read_timeout_ms
 
 PUB getWriteTimeout() : ms
-'' Get write timeout from CSD register in milliseconds.
-'' SDHC/SDXC: Fixed 250ms per spec. SDSC: Read timeout * R2W_FACTOR.
+'' Get the write timeout this driver actually applies, in milliseconds.
 ''
-'' @returns ms - Write timeout in milliseconds
+''   SDHC/SDXC: 500 ms -- TWICE the 250 ms the spec fixes, deliberately, for
+''              margin. See parseTimeouts().
+''   SDSC:      read timeout * R2W_FACTOR, clamped to [250 ms, 30 s].
+''
+'' *** CORRECTED 2026-08-26: this said "Fixed 250ms per spec". *** The spec value
+'' is 250; THE DRIVER HAS NEVER USED IT. A caller sizing its own supervision
+'' window from this method was told 250 and handed 500 -- the doc described the
+'' standard rather than the code, which is the failure mode the release gate
+'' exists to catch.
+''
+'' @returns ms - Write timeout in milliseconds, as applied
 
   ms := card_write_timeout_ms
 
@@ -3245,6 +3265,30 @@ PUB debugGetTxWypinEarly() : enabled
 
   enabled := tx_wypin_early
 
+
+PUB debugSetTxPadRuleEnabled(enabled)
+'' DIAGNOSTIC ONLY: enable/disable the hp-aware TX phase-cliff rule.
+'' Production applications must NOT call this -- the rule is what keeps the
+'' write pad off the losing phase at hp=5.
+''
+'' Disable it before sweeping tx_align_delay with SD_tx_phase_shmoo: with the
+'' rule live, pads near the cliff are silently relocated and THE SWEEP WOULD
+'' MEASURE THE RULE INSTEAD OF THE PAD.
+''
+'' @param enabled - non-zero applies the rule (default); zero uses the raw pad
+
+  tx_pad_rule_disabled := (enabled <> 0) ? 0 : 1
+
+PUB debugGetEffectiveTxAlignDelay() : pad
+'' DIAGNOSTIC ONLY: return the pad the next write-path streamer burst will
+'' actually use, after the hp-aware rule and the WAITX floor.
+''
+'' Differs from debugGetTxAlignDelay(), which returns the CONFIGURED value.
+'' At hp=5 the configured 4 reports here as 6.
+''
+'' @returns pad - effective WAITX pad in sysclks
+
+  pad := effectiveTxAlignDelay()
 
 PUB debugSetOverspeedAllowed(enabled)
 '' DIAGNOSTIC ONLY: allow setSPISpeed() targets above the production ceiling
@@ -6520,8 +6564,14 @@ PRI clampUserSpeed(freq) : hz
 ' 2026-08-17/18 socket campaign measured silent whole-sector write corruption
 ' where the fixed tx_align_delay phase pad meets above-spec frequencies (losing
 ' phase at pads 4,9 at hp=5 / 35 MHz on three of five cards; see
-' DOCs/Plans/SOCKET-SHMOO-RUN-NOTES.md round 7b) -- nothing at or below the
-' ceiling can reach that configuration. Characterization tools re-enable the
+' DOCs/Plans/SOCKET-SHMOO-RUN-NOTES.md round 7b).
+'
+' *** THE OLD CLAIM HERE -- "nothing at or below the ceiling can reach that
+' configuration" -- WAS WRONG, corrected 2026-08-26. *** The clamp bounds
+' FREQUENCY; the cliff is indexed by hp, and hp = ceil(clkfreq/(target*2)),
+' so sysclk 201..250 MHz reaches hp=5 at the ordinary 25 MHz ceiling. The
+' clamp is still correct and still wanted -- it just never protected against
+' this. effectiveTxAlignDelay() does. Characterization tools re-enable the
 ' full range via debugSetOverspeedAllowed() [SD_INCLUDE_DEBUG].
 '
 ' @param freq - Requested SPI frequency in Hz
@@ -8922,9 +8972,7 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
     ' For 512 bytes: 512 * 8 = 4096 bits = $1000
     stream_mode := STREAM_TX_BASE | (_mosi << 17) | (SECTOR_SIZE * 8)           ' TX mode + MOSI pin + bit count
     clk_count := SECTOR_SIZE * 8 * 2                                            ' 8192 clock transitions
-    tx_pad := tx_align_delay
-    if tx_pad < 2                                                               '  WAITX floor (cog needs 2 sysclks min)
-      tx_pad := 2
+    tx_pad := effectiveTxAlignDelay()                                           '  hp-aware; floor 2 applied inside
 
     ' Calculate streamer NCO frequency to match SPI clock
     ' Same formula as readSector: one bit per full clock period
@@ -9131,9 +9179,7 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
     _sck := sck
     _mosi := mosi
     stream_mode := STREAM_TX_BASE | (_mosi << 17) | (SECTOR_SIZE * 8)           ' TX mode + MOSI pin + 4096 bits
-    tx_pad := tx_align_delay
-    if tx_pad < 2                                                               '  WAITX floor (cog needs 2 sysclks min)
-      tx_pad := 2
+    tx_pad := effectiveTxAlignDelay()                                           '  hp-aware; floor 2 applied inside
     clk_count := SECTOR_SIZE * 8 * 2                                            ' 8192 clock transitions
     xfrq := $4000_0000 / spi_period                                             ' One output per full clock period
     if ($4000_0000 // spi_period) == 0                                          ' Exact division (power-of-2 hp)?
@@ -9325,7 +9371,8 @@ PRI waitDataResponse() : response | timeout, resp
 
 PRI waitBusyComplete() : status | timeout, resp
 ' Wait for card to finish programming - polls until MISO returns $FF (not busy).
-' Timeout: Uses card_write_timeout_ms from CSD (default 250ms for SDHC, calculated for SDSC)
+' Timeout: Uses card_write_timeout_ms from CSD (500 ms for SDHC -- 2x the spec's
+' 250 for margin; calculated and clamped for SDSC). See getWriteTimeout().
 ' CRITICAL: Must keep clocking and CS LOW during busy period!
 '
 ' @returns status - 0 on success, negative error code on timeout
@@ -10101,6 +10148,66 @@ PRI identifyCard() | cid[4], csd[4]
     card_max_speed_hz := 25_000_000                     ' Default to 25 MHz
     card_read_timeout_ms := 100                         ' Safe defaults
     card_write_timeout_ms := 500
+
+PRI effectiveTxAlignDelay() : pad | losing, dist
+' The ONE computation of the WRITE-streamer WAITX phase pad, shared by both
+' burst sites. Mirrors effectiveAlignDelay() on the read side.
+'
+' *** WHY THIS EXISTS: pad 4 SITS ON THE CLIFF AT hp=5, AND hp=5 IS REACHABLE. ***
+' The pad-to-phase relationship is a SAWTOOTH of period hp -- SCK starts on the
+' next base-period boundary after WYPIN while the streamer start moves
+' continuously -- so only hp distinct phases exist and exactly one of them loses.
+' A pad chosen for one hp does not transfer to another. The shipped default 4 is
+' maximally distant from the cliff at hp=7 and safe at 4, 6 and 14 -- and lands
+' EXACTLY ON IT at hp=5, where the failure is silent whole-sector write
+' corruption. hp = ceil(clkfreq/(target*2)), so ANY sysclk in 201..250 MHz at the
+' ordinary 25 MHz ceiling gives hp=5. It needed no overspeed and no diagnostic
+' mode; the old comments claiming otherwise reasoned about frequency, not hp.
+'
+' THE MODEL: the losing pad satisfies  pad == -6 (mod hp).  Fitted to five
+' independently measured rungs and matching every one of them:
+'
+'     hp    measured losing residue    (-6) mod hp
+'      4              2                     2
+'      5              4                     4
+'      6              0                     0
+'      7              1                     1
+'     14              8                     8
+'
+' It also REDERIVES THE SHIPPED DEFAULT: at hp=7 the cliff is residue 1, and pad
+' 4 is the maximal-distance choice (3 either way) -- which is exactly the reason
+' recorded when 4 was picked, arrived at independently. That is corroboration
+' rather than curve-fitting, but it is still a fit to five points: TREAT IT AS A
+' MODEL, NOT A LAW, and re-measure before trusting it at an unmeasured hp.
+'
+' THE RULE IS DELIBERATELY MINIMAL. The configured pad is kept unless it is
+' within 2 sysclks of the cliff; only then is it moved to the maximal-distance
+' phase. On the five measured rungs that moves NOTHING except hp=5 (4 -> 6), so
+' every already-qualified configuration is bit-identical to before.
+'
+' debugSetTxPadRuleEnabled(false) lifts the rule so a shmoo can sweep the raw
+' pad -- without that, a sweep would silently measure the rule instead of the pad.
+
+  pad := tx_align_delay
+  if tx_pad_rule_disabled
+    if pad < 2
+      pad := 2                                            ' WAITX floor, still enforced
+    return
+
+  losing := (spi_period - (6 // spi_period)) // spi_period ' cliff residue = -6 (mod hp)
+  ' Circular distance, written without an absolute-value operator on purpose:
+  ' in P2 Spin2 "||" is LOGICAL OR, not abs -- that is a P1 habit, and it compiles
+  ' to something that is not an error and is not what you meant.
+  dist   := (pad // spi_period) - losing
+  if dist < 0
+    dist += spi_period                                    ' bring the residue back into [0, hp)
+  dist   := dist <# (spi_period - dist)                   ' shorter way round the sawtooth
+  if dist < 2
+    pad := losing + (spi_period >> 1)                     ' jump to the far side
+    repeat while pad < 2
+      pad += spi_period                                   ' lift over the WAITX floor, same phase
+  if pad < 2
+    pad := 2                                              ' WAITX floor (cog needs 2 sysclks min)
 
 PRI effectiveAlignDelay() : delay
 ' The ONE computation of the read-streamer WAITX phase pad, shared by both
