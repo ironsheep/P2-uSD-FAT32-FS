@@ -917,6 +917,86 @@ passes cannot give — and it is exactly what the transient question needs. **Su
 burst** (does `V_OH` sag as the transfer proceeds?) becomes answerable, and it is a plausible
 mechanism for a card that reads fine at the start of a sector and badly at the end.
 
+### 9.5.2 ⭐⭐ THE FOUR-PIN POWER DOMAIN — what it actually constrains, and the allocation it forces
+
+**There are two groupings and they are different numbers** (`p2kbArchPinPowerDomains`). Getting them
+confused is the whole trap:
+
+```
+SILICON — 16 ISOLATED DOMAINS OF FOUR (true on every board):
+
+    | P48 P49 P50 P51 | P52 P53 P54 P55 | P56 P57 P58 P59 | P60 P61 P62 P63 |
+    └─── VIO_48_51 ───┘└─── VIO_52_55 ──┘└─── VIO_56_59 ──┘└─── VIO_60_63 ──┘
+      own package pin    own package pin    own package pin    own package pin
+      own bond wire      own bond wire      own bond wire      own bond wire
+
+BOARD (P2 Edge) — 8 LDOs OF EIGHT (a board property, not the chip's):
+
+    |◄─────────────── V48, 300 mA ──────────────►|◄────────── V56 ──────────►|
+```
+
+The package even shows it physically: each rail repeats `P(n), P(n+1), VIO_n_(n+3), P(n+2), P(n+3),
+VDD` — **the VIO pin sits centred inside the exact four I/O pins it names.**
+
+#### Why four and not eight
+
+On an Edge, two adjacent silicon groups share an LDO **net**, so eight pins *look* like one domain.
+**They are not.** Each four-pin group reaches the die through **its own package pin and its own bond
+wire**, so **IR drop and bond-wire drop still differ between them.** "Within eight" is an
+Edge-specific relaxation; **"within four" is correct on every board.**
+
+#### ⭐ What it actually constrains — and it is narrower than it sounds
+
+The ADC is **ratiometric**: it divides by `(VIO − GIO)` **of that pin's own four-pin group**. So each
+group is a slightly different **ruler**.
+
+| what you are doing | does the group matter? |
+|---|---|
+| **one pin, absolute reading** | ✅ **No.** Each pin's own ruler is self-consistent and supply drift divides out — that is what makes a single-pin reading absolute. Any pin, anywhere |
+| **comparing two ADC channels** | ⛔ **Yes.** Cross-group means two readings taken with **two different rulers**, differing by bond-wire and IR drop |
+| **any digital channel** | ✅ **No — not at all.** The rule is purely about ADC references. Digital mirrors ignore it completely |
+
+> ⚠ **Note in passing:** the SD signals themselves **straddle a boundary** — P58/P59 are in
+> `VIO_56_59`, P60/P61 in `VIO_60_63`. Irrelevant, because they carry live smart pins and are never
+> ADC channels. It is only a trap for someone who later tries to measure the bus pins directly.
+
+#### ⭐ Why this makes the two-channel choice *mandatory* rather than merely tidy
+
+§9.5 chose **two** ADC channels — the MISO mirror (measurand) and one P2-driven mirror (known-answer
+control) — because CS is quasi-static and the second P2-driven line is redundant. **The domain rule
+now upgrades that from a preference to a requirement**: the control only *functions* as a control if
+it is **compared against** the measurand, and a cross-group comparison compares two different
+rulers. **Both must sit in the same four-pin group.**
+
+⭐ **And the hardware agrees with itself:** `SETSCP` captures **exactly four pins at a multiple-of-4
+base** — which is **exactly one silicon power domain**. The scope pipe's granularity *is* the ADC
+reference granularity. **One `SETSCP` block = one reference domain = our four mirrors at P52–P55.**
+
+#### ⚠ The conflict this exposes, and how the fourth stub resolves it
+
+**ADC mode is a `WRPIN` change, not a rewire**, so the four stubs are re-roled per pass — except for
+one clash: **the timing measurand is MISO and the level measurand is *also* MISO**, and one mirror
+cannot be digital and ADC in the same instant. So §9.5.1's droop question (does `V_OH` sag as a
+burst proceeds?) needs **two mirrors on the MISO net.**
+
+**Drop CS to get it** — framing already comes from the software trigger (§3), so CS costs nothing.
+⭐ **And that same second MISO tap is U1's `MISO′` duplicate stub**, the noise-floor channel on the
+card-driven net. **One wire, two roles.**
+
+| pin | net | digital (timing) pass | ADC (level) pass | simultaneous pass |
+|---|---|---|---|---|
+| **P52** | SCK | SCK mirror | ⭐ **ADC control** — P2-driven, known-good levels | SCK mirror |
+| **P53** | MOSI | ⭐ **U2 known-answer control** | ADC (redundant — free, so take it) | U2 control |
+| **P54** | MISO | ⭐ **the measurand** | ⭐ **ADC measurand** | the measurand |
+| **P55** | MISO, 2nd tap | ⭐ **`MISO′` noise floor** | ADC | ⭐ **ADC — live level, alongside timing** |
+
+**All four inside `VIO_52_55`.** Three digital mirrors is the certification minimum (SCK, MOSI,
+MISO). CS is dropped and costs nothing.
+
+⭐ **And the freeing consequence:** the `SCK′` duplicate — the noise floor on the *P2-driven* side —
+can live at **P48–P51, a different silicon group**, because **digital channels do not care about the
+domain at all.** P48–P51 is already inside the same base-48 capture window, so it is free.
+
 ### 9.6 Which of the five measurements benefit
 
 | # | measurement | does the ADC help? |
