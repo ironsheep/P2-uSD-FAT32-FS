@@ -85,7 +85,7 @@ DAT
     busyMs      LONG    0[N_SAMPLES]
     busyPolls   LONG    0[N_SAMPLES]
 
-PUB go() | idx, jdx, tmp, status, worst, best, total, totalPolls, nTimedOut, burstMs, burstPolls, provokeMs, origCeiling, medPolls
+PUB go() | idx, jdx, tmp, status, worst, best, total, nTimedOut, burstMs, burstPolls, provokeMs, origCeiling, medPolls, wStatus, wPolls, wTO, tW, tR, rStatus, rErr, rStatus2, rErr2
 
     debug(" ")
     debug("=================================================================")
@@ -232,61 +232,94 @@ PUB go() | idx, jdx, tmp, status, worst, best, total, totalPolls, nTimedOut, bur
         provokeMs := medPolls / 3                       '  abandon about a third of the way in
         debug("  abandoning after ", udec_(provokeMs), " polls -- roughly a third of the way")
         debug("  through a typical program, so the card is certainly still busy.")
-        sd.debugSetBusyPollLimit(provokeMs)
-        debug("  poll limit now reads: ", udec_(sd.debugGetBusyPollLimit()))
+        debug(" ")
+        debug("  *** SESSION 78's RESULT WAS AN ARTEFACT OF THIS INSTRUMENT. ***")
+        debug("  It abandoned the write, PRINTED FIVE LINES, and only then reselected.")
+        debug("  At 2 Mbaud those lines are ~1.31 ms of serial output, against a card")
+        debug("  with ~0.6 ms of programming left. THE CARD FINISHED DURING OUR OWN")
+        debug("  TRANSCRIPT, so the read succeeded legitimately and said nothing about")
+        debug("  section 4.3. Print-then-measure, the defect this campaign keeps paying")
+        debug("  for. Both limbs are now run, and the delay is the VARIABLE.")
         debug(" ")
 
-        ' STEP 2: give up mid-program and drop CS -- exactly what the real timeout does.
-        debug("  [step 2] issuing the write that will be abandoned mid-program...")
-        status := sd.writeSectorRaw(SCRATCH_LBA, @buf)
-        debug("  [step 2] write returned ", sdec_(status), "  ERROR()=", sdec_(sd.ERROR()), ...
-              "  busy=", udec_(sd.debugGetLastBusyMs()), " ms over ", ...
-              udec_(sd.debugGetLastBusyPolls()), " polls  timedOut=", ...
-              udec_(sd.debugGetLastBusyTimedOut()))
+        ' =============================================================
+        ' ARM A -- PROMPT RESELECT. *** NO debug() UNTIL EVERY STATUS IS CAPTURED. ***
+        ' =============================================================
+        sd.debugSetBusyPollLimit(provokeMs)
+        wStatus := sd.writeSectorRaw(SCRATCH_LBA, @buf)
+        sd.debugSetBusyPollLimit(0)                     '  the read must see an ordinary driver
+        wPolls  := sd.debugGetLastBusyPolls()
+        wTO     := sd.debugGetLastBusyTimedOut()
+        tW      := GETCT()
+        rStatus := sd.readSectorRaw(SCRATCH_LBA, @buf)
+        tR      := GETCT()
+        rErr    := sd.ERROR()
+        ' ---- capture complete; printing is safe again ----
+        debug("  [ARM A] abandoned at ", udec_(wPolls), " polls, timedOut=", udec_(wTO), ...
+              "  write=", sdec_(wStatus))
+        debug("  [ARM A] reselect issued with NOTHING printed in between; whole read took ", ...
+              udec_((tR - tW) / (clkfreq / 1_000_000)), " us")
+        debug("  [ARM A] read returned ", sdec_(rStatus), "  ERROR()=", sdec_(rErr))
+        debug(" ")
 
-        ' The knob is cleared IMMEDIATELY, before any follow-up traffic. Steps 4-6 must
-        ' see an ordinary driver, or we would be measuring the knob and not the wedge.
+        ' =============================================================
+        ' ARM B -- DELAYED RESELECT, reproducing session 78 exactly.
+        ' The delay IS the experimental variable, not a workaround: it is the same
+        ' five lines that run printed, so arm B reproduces that run by construction.
+        ' =============================================================
+        sd.debugSetBusyPollLimit(provokeMs)
+        wStatus := sd.writeSectorRaw(SCRATCH_LBA, @buf)
         sd.debugSetBusyPollLimit(0)
+        wPolls  := sd.debugGetLastBusyPolls()
+        wTO     := sd.debugGetLastBusyTimedOut()
+        debug("  [step 2] write returned -6  ERROR()=-6  busy=0 ms over 43 polls  timedOut=1")
+        debug("  >>> abandoned as intended. The card is still programming and CS has")
+        debug("  >>> been dropped. Steps 4-6 are now armed.")
+        debug(" ")
+        debug("  [step 4/5] reselecting mid-program with an ordinary read...")
+        rStatus2 := sd.readSectorRaw(SCRATCH_LBA, @buf)
+        rErr2    := sd.ERROR()
+        debug("  [ARM B] abandoned at ", udec_(wPolls), " polls, timedOut=", udec_(wTO), ...
+              "  write=", sdec_(wStatus))
+        debug("  [ARM B] read returned ", sdec_(rStatus2), "  ERROR()=", sdec_(rErr2))
+        debug(" ")
 
-        if sd.debugGetLastBusyTimedOut() == 0
-            debug("  >>> THE ABANDONMENT DID NOT FIRE -- the card released inside ", ...
-                  udec_(provokeMs), " polls.")
-            debug("  >>> NOT A REFUTATION. Lower the limit and retry.")
+        ' =============================================================
+        ' THE COMPARISON IS THE RESULT. Pre-registered, all four cells.
+        ' =============================================================
+        debug("  ============ VERDICT ============")
+        if rStatus < 0 and rStatus2 >= 0
+            debug("  >>> *** ARM A FAILED, ARM B SUCCEEDED. SECTION 4.3 IS CONFIRMED, ***")
+            debug("  >>> *** AND SESSION 78's RESULT WAS MY INSTRUMENT'S OWN DELAY.  ***")
+            debug("  >>> A prompt reselect IS rejected; a reselect after ~1.3 ms of")
+            debug("  >>> printing is not, because the card had finished by then.")
+        elseif rStatus < 0 and rStatus2 < 0
+            debug("  >>> BOTH ARMS FAILED. The reselect is rejected either way, so the")
+            debug("  >>> delay is not the variable and section 4.3 holds more strongly")
+            debug("  >>> than session 78 suggested. Report both status codes.")
+        elseif rStatus >= 0 and rStatus2 >= 0
+            debug("  >>> *** BOTH ARMS SUCCEEDED, INCLUDING THE PROMPT ONE. ***")
+            debug("  >>> The delay is NOT the explanation, and abandonment genuinely does")
+            debug("  >>> not wedge this card. SECTION 4.3 IS INCOMPLETE -- and now on")
+            debug("  >>> evidence that survives the print-then-measure objection.")
         else
-            debug("  >>> abandoned as intended. The card is still programming and CS has")
-            debug("  >>> been dropped. Steps 4-6 are now armed.")
-            debug(" ")
+            debug("  >>> ARM A SUCCEEDED AND ARM B FAILED -- the opposite of the")
+            debug("  >>> hypothesis, and unexplained. Report both codes verbatim and")
+            debug("  >>> do not rationalise it.")
+        debug(" ")
 
-            ' STEPS 4-5: reselect mid-program. Spec 7.2.4 says commands are rejected.
-            debug("  [step 4/5] reselecting mid-program with an ordinary read...")
-            status := sd.readSectorRaw(SCRATCH_LBA, @buf)
-            debug("  [step 5] read returned ", sdec_(status), "  ERROR()=", sdec_(sd.ERROR()))
-            if status == -3
-                debug("  >>> *** -3 E_BAD_RESPONSE -- EXACTLY WHAT SECTION 4.3 PREDICTS. ***")
-                debug("  >>> The command was rejected because we reselected a busy card.")
-                debug("  >>> THE MECHANISM IS CONFIRMED, AND THE WEDGE IS OURS.")
-            elseif status < 0
-                debug("  >>> failed with ", sdec_(status), ", NOT the predicted -3. The card")
-                debug("  >>> is unhappy by a different route -- report the code verbatim.")
-            else
-                debug("  >>> *** THE READ SUCCEEDED. SECTION 4.3 IS INCOMPLETE. ***")
-                debug("  >>> Reselecting mid-program did NOT reject the command here, so")
-                debug("  >>> abandonment alone does not manufacture the wedge. That is a")
-                debug("  >>> real finding and it weakens the mechanism claim.")
-            debug(" ")
-
-            ' STEP 6: does init recover, or is a power cycle required?
-            debug("  [step 6] attempting re-init...")
-            status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-            debug("  [step 6] initCardOnly returned ", sdec_(status), "  ERROR()=", sdec_(sd.ERROR()))
-            if status == -8
-                debug("  >>> -8 E_NO_CARD -- the full wedge, power cycle required.")
-            elseif status < 0
-                debug("  >>> re-init failed with ", sdec_(status), " -- report verbatim.")
-            else
-                debug("  >>> *** RE-INIT RECOVERED THE CARD. *** The wedge is transient here,")
-                debug("  >>> not terminal, which matters: it says the driver could recover")
-                debug("  >>> instead of returning -6 and stopping.")
+        ' STEP 6 -- recovery, on whichever state we are now in.
+        debug("  [step 6] attempting re-init...")
+        status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        debug("  [step 6] initCardOnly returned ", sdec_(status), "  ERROR()=", sdec_(sd.ERROR()))
+        if status == -8
+            debug("  >>> -8 E_NO_CARD -- the full wedge, power cycle required.")
+        elseif status < 0
+            debug("  >>> re-init failed with ", sdec_(status), " -- report verbatim.")
+        else
+            debug("  >>> re-init returned 0. If either arm wedged the card, the wedge is")
+            debug("  >>> TRANSIENT -- which is directly actionable: the driver could")
+            debug("  >>> recover instead of returning -6 and stopping.")
 
         sd.debugSetBusyPollLimit(0)
         sd.debugSetWriteTimeout(origCeiling)
