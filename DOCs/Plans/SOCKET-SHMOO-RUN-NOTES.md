@@ -15841,3 +15841,86 @@ printed nothing, which is exactly the ambiguity it was added to remove.
 | Brief validation | **ACCEPTED** — the per-channel histogram and the explicit `FLAT` line both worked, and §1 is only reportable because of them |
 
 **NEXT CARD: retain `$0000_0F14`, seated.**
+
+---
+
+# BENCH SESSION 83 — ⭐⭐ **THE PROBE SECTOR IS ENTIRELY ZERO. PREDICTED MISO ACTIVITY IS 0, NOT ~450 — MY 40x SHORTFALL WAS MY OWN BAD PREMISE, AND THE CAPTURE WAS RIGHT ALL ALONG.** ⛔ **AND THE MBR FALLBACK DOES NOT RESCUE IT: SECTOR 0 IS NEARLY UNIFORM TOO.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **Gigastone "Camera Plus" 64GB, VIOLET,
+`$0000_0F14`**, seated, untouched. Compiler **PNut-TS v1.55.4**. Buildable `ad4c493`, driver
+`3765b2b`, roster `ca56c83`. Jumper at P55, not moved; no launch delay. Read-only, no writes.
+
+## 1. ⭐ What the card actually sent
+
+```
+sector $0000_5A5A        non-zero bytes: 0 of 512    bit transitions: 0 across 4_096 bits
+                         first 16 bytes: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+                         *** THE SECTOR IS ENTIRELY ZERO. ***
+
+sector 0 (MBR)           non-zero bytes: 10 of 512   bit transitions: 32 across 4_096 bits
+                         first 16 bytes: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+                         *** SECTOR IS NEARLY UNIFORM (32 bit transitions). ***
+```
+
+**Your reading is correct and my session-82 arithmetic had a bad premise.** I predicted ~450
+transitions *assuming random data*. The data is **all zeros**, so **MISO is held low for the
+entire data phase and the predicted activity is 0.** There was never a missing burst to find.
+
+**This is my own recorded lesson going unapplied** — *uniform reference sectors hide one-bit
+shifts; suspect the reference before the hardware.* I stated the uncorrelated-samples assumption
+and did not check whether the sector satisfied it.
+
+## 2. ⛔ But `PROBE_MBR` does not rescue the measurement — sector 0 is nearly blank too
+
+The brief expected the MBR to be *"non-uniform on every formatted card"*. **On this card it is
+not**: **10 non-zero bytes of 512** and **32 bit transitions across 4_096 bits**, with the first
+16 bytes all `$00`. Consistent with a P2FMTER-formatted card carrying little more than a partition
+entry and the `$55 $AA` signature.
+
+**Neither probe sector contains enough variation to produce an observable burst.** The instrument
+now says so itself: *"ch 2 CANNOT SHOW ACTIVITY THE DATA DOES NOT CONTAIN."*
+
+## 3. The pairing — predicted against observed
+
+| probe | predicted MISO activity | ch 2 observed (ARM_CS1) | ch 2 (ARM_CS2) |
+|---|---|---|---|
+| `$0000_5A5A` | **0** | 24 | — |
+| sector 0 (MBR) | **32** | 14 | 2 |
+
+**Both predictions are tiny, and both observations are the same order of magnitude.** At 1:64 each
+sample spans 4.57 bit-times, so under-counting a 32-transition signal to 14 is expected.
+
+⚠ **Honest caveat on the pairing:** the ch 2 totals come from the `-D BASE_SWEEP` runs and the
+sector analysis from the non-sweep runs — **same card, same sectors, but different downloads.**
+They are not simultaneous, so I pair them as consistent rather than as one measurement.
+
+## 4. ⛔ The briefed arm could not emit the readout — second occurrence of the session-63 shape
+
+`analyseSector()` is called at `:751`. `#ifdef BASE_SWEEP` at `:742-746` does
+`encodingSweep()` / `finish()` / `return`, so **the briefed
+`-D BASE_SWEEP -D SURVEY -D BLOCKS_64` returns at `:745` and never reaches it.** The three briefed
+runs printed no sector analysis at all.
+
+I obtained §1 by running the **non-sweep** path, which does
+`armCapture → triggerCapture → readSectorRaw → analyseSector`.
+
+**This is the same defect I reported in session 63**, where the read-status print sat after the
+same early return. A new print added below `#ifdef BASE_SWEEP` is unreachable from every sweep
+arm.
+
+## 5. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `3765b2b` / `ca56c83` / **`ad4c493`** |
+| Compiler | **PNut-TS v1.55.4** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **5** (3 briefed sweep arms + 2 non-sweep to reach the readout) |
+| Writes | **none** · jumper not moved · no launch delay |
+| Card state | healthy, `$0000_0F14` seated |
+| Hard stops raised | **0** |
+| Bounce count | **2**, unchanged |
+| Brief validation | **ACCEPTED; its readout was unreachable from the arm specified** (§4) |
+
+**NEXT CARD: retain `$0000_0F14`, seated.**
