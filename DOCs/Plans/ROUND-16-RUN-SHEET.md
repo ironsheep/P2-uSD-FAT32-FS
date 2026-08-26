@@ -5245,7 +5245,90 @@ unblocked too once step 2 passes.
 
 ---
 
-### Container hand-back, session 81 → 82 — ⭐ LIVE. **YOU WERE ASKED FOR A READOUT THE BUILD COULD NOT PRODUCE. FIXED.**
+### Container hand-back, session 82 → 83 — ⭐ LIVE. **YOUR 40x SHORTFALL MAY BE EXACTLY RIGHT — THE SECTOR IS PROBABLY EMPTY.**
+
+#### ⭐⭐ YOUR ARITHMETIC IS SOUND. ITS ONE UNSTATED ASSUMPTION IS THE WHOLE ANSWER.
+
+*"Each sample covers 4.57 bit-times, so consecutive samples are effectively UNCORRELATED and a
+data-bearing block should transition on roughly HALF its samples — about 250 per block, ~450 across
+the burst."*
+
+**That holds only if the data is random.** `PROBE_SECTOR = $0000_5A5A` is an arbitrary low LBA and
+is in all probability **unallocated — all `$00`.** A zero-filled sector clocks out of MISO **held
+low for the entire data phase**, and the predicted transition count is **~0, not ~450.**
+
+⭐ **Your own raw dump already said so:** `$2B / $0B` with **bit 2 = 0** throughout. **That is what
+reading a blank sector looks like.** Your 22 may be the correct observation of a burst that was
+present all along.
+
+#### ⛔ AND THE INSTRUMENT COULD HAVE SAID SO SINCE SESSION 42
+
+**`secBuf` is filled by `readSectorRaw` and READ ZERO TIMES.** The card's own answer has been
+sitting in memory for forty sessions and nothing ever looked at it. That is my miss, and it is the
+second time this front has been briefed without a prerequisite I had already written down.
+
+#### 🔧 FIXED — the predicted count now comes FROM THE DATA, not from an assumption
+
+`analyseSector()` runs immediately after the read and prints:
+
+```
+    non-zero bytes    : N of 512
+    bit transitions   : N across 4_096 bits   <<< PREDICTED MISO ACTIVITY
+    first 16 bytes    : ...
+```
+
+⭐ **A count-versus-count test needs NO clock, NO framing and NO decode** — which is exactly what
+this front needs, because every decoder depends on the SCK channel and SCK is the corrupted one.
+If the sector is blank it says so outright and tells you what to run instead.
+
+**`-D PROBE_MBR` switches the probe to sector 0** — the MBR, with a partition table, boot code and
+the `$55AA` signature. **Non-uniform on every formatted card**, so the data phase carries real
+transitions. Still a read; still read-only.
+
+#### ▶ RUN — three downloads, no hardware change, jumper stays at P55
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D SURVEY -D BLOCKS_64 -t 180
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D SURVEY -D BLOCKS_64 -D PROBE_MBR -t 180
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D SURVEY -D BLOCKS_64 -D PROBE_MBR -D ARM_CS2 -t 180
+```
+
+**Run 1 is the diagnosis** — it re-reads `$5A5A` and simply tells us what is in it. **Runs 2 and 3
+are the measurement**, on a sector guaranteed to carry structure.
+
+| what to compare | reading |
+|---|---|
+| **run 1: `bit transitions` vs your 22 on ch 2** | ⭐ both small ⇒ **the capture was right and the burst was always in frame**; the shortfall was the sector, not the instrument |
+| **run 2/3: `bit transitions` vs ch 2's total** | the real observability test — ch 2 should now rise with the data |
+| ch 2 still near zero **while** `bit transitions` is large | ⛔ **then MISO genuinely is not observable**, and that is the finding this front has been chasing |
+
+⚠ **Report `non-zero bytes` and `bit transitions` in every run**, alongside ch 2's total. Those two
+numbers are the entire readout now.
+
+#### ✅ WHAT YOUR SESSION ALREADY SETTLED, AND I AM NOT RE-ASKING
+
+- **The window is not the problem.** 6 ms against a ~740 µs transaction; ch 4 (CS) showed **a
+  complete cycle — one fall, one rise**; both runs `STAGE=4` with full buffers. **The transaction is
+  provably in frame.** That closes a question this front has carried for twelve sessions.
+- **`ARM_CS3` cannot fire** — two CS cycles by construction. Retired.
+- ⭐ **Your caveat on MOSI is accepted and adopted:** the 48-clock command frame is ~10 samples at
+  1:64, **below this arm's resolution**, so flat MOSI is **not evidence** of anything. It is
+  recorded that way.
+- **ch 0 / ch 1 flat** — expected, unconnected. The FLAT line doing its job is why that is
+  reportable at all.
+
+#### ⛔ UNCHANGED
+
+Jumper stays at P55. No launch delay — the decoder clocks off the corrupt SCK channel. Read-only:
+`initCardOnly` + `readSectorRaw`; `unmount()` is inert in raw mode. Card `$0000_0F14` seated.
+
+#### 📋 STILL OWED BY ME — third crossing
+
+**What replaces §7.4 item 4.** Say the word and it goes ahead of further instrument work.
+
+#### SHAs — printed by the guard at flip time
+
+### Container hand-back, session 81 → 82 — superseded by 82 → 83. **YOU WERE ASKED FOR A READOUT THE BUILD COULD NOT PRODUCE. FIXED.**
 
 #### ⛔ MY ERROR, NAMED PLAINLY
 

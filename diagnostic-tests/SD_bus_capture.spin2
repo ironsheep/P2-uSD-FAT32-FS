@@ -232,7 +232,16 @@ CON
     ' Sector chosen so the CMD17 argument bytes are DISTINCTIVE: $00 $00 $5A $5A.
     ' A bit-order or channel error cannot survive contact with $5A. Sector 23130 is
     ' 11.8 MB in -- safe on the smallest card in the drawer.
+#ifdef PROBE_MBR
+    ' *** SESSION 83: A PROBE SECTOR THAT IS GUARANTEED TO CONTAIN SOMETHING. ***
+    ' Sector 0 is the MBR: partition table, boot code and the $55AA signature. It is
+    ' NON-UNIFORM on every formatted card, so the data phase carries real transitions.
+    ' $0000_5A5A is an arbitrary low LBA in all probability UNALLOCATED, i.e. all $00 --
+    ' and a zero-filled sector clocks out of MISO with essentially NO transitions.
+    PROBE_SECTOR  = $0000_0000
+#else
     PROBE_SECTOR  = $0000_5A5A
+#endif
 
     CMD17_OPCODE  = $51                         ' $40 | 17
 
@@ -739,6 +748,7 @@ PUB go() | status, hp, sckBit, csBit, mosiBit, misoBit, csIdx, period, nOk, nFai
     armCapture(@capBuf, CAP_SAMPLES)            ' dedicated cog, parked on the trigger
     triggerCapture()                            ' open the window...
     status := sd.readSectorRaw(PROBE_SECTOR, @secBuf)     ' ...and make the bus move
+    analyseSector()                                       ' *** WHAT DID THE CARD ACTUALLY SEND? ***
     if not waitCapture(500)
         debug("  *** capture cog did not report completion within 500 ms ***")
         debug("    stage reached = ", udec_(capStage))
@@ -859,6 +869,65 @@ PUB go() | status, hp, sckBit, csBit, mosiBit, misoBit, csIdx, period, nOk, nFai
 #endif
 
     finish()
+
+
+PRI analyseSector() | i, nz, bits
+' *** THE SECTOR THE DRIVER RECEIVED -- PRINTED, BECAUSE IT WAS NEVER ONCE EXAMINED. ***
+'
+' secBuf has been filled by readSectorRaw since session 42 and READ ZERO TIMES. The
+' instrument held the card's own answer in memory for forty sessions and never looked.
+'
+' *** WHY IT DECIDES SESSION 82'S RESULT. *** The bench measured 22 transitions on ch 2
+' (MISO) and computed that a data phase should show ~450, concluding the burst is 40x
+' short and therefore absent. THAT ARITHMETIC ASSUMES THE DATA IS RANDOM. If the probe
+' sector is unallocated -- all $00 -- then MISO is HELD LOW for the entire data phase and
+' the expected transition count is ~0, not ~450. The observation would then be correct
+' and the burst present all along.
+'
+' So the predicted count is computed FROM THE DATA THE CARD RETURNED, not from an
+' assumption about it. A count-versus-count test needs NO clock, NO framing and NO
+' decode -- which matters, because the SCK channel every decoder depends on is the
+' corrupted one.
+
+    nz   := 0
+    repeat i from 0 to 511
+        if secBuf[i] <> 0
+            nz++
+    bits := sectorBitTransitions()
+
+    debug("  ---------------- THE SECTOR THE CARD RETURNED ----------------")
+    debug("    non-zero bytes    : ", udec_(nz), " of 512")
+    debug("    bit transitions   : ", udec_(bits), " across 4_096 bits  <<< PREDICTED MISO ACTIVITY")
+    debug("    first 16 bytes    : ", uhex_byte_(secBuf[0]),  " ", uhex_byte_(secBuf[1]),  " ", uhex_byte_(secBuf[2]),  " ", uhex_byte_(secBuf[3]), ...
+                                 " ", uhex_byte_(secBuf[4]),  " ", uhex_byte_(secBuf[5]),  " ", uhex_byte_(secBuf[6]),  " ", uhex_byte_(secBuf[7]), ...
+                                 " ", uhex_byte_(secBuf[8]),  " ", uhex_byte_(secBuf[9]),  " ", uhex_byte_(secBuf[10]), " ", uhex_byte_(secBuf[11]), ...
+                                 " ", uhex_byte_(secBuf[12]), " ", uhex_byte_(secBuf[13]), " ", uhex_byte_(secBuf[14]), " ", uhex_byte_(secBuf[15]))
+    if nz == 0
+        debug("    *** THE SECTOR IS ENTIRELY ZERO. ***")
+        debug("    *** MISO IS HELD LOW THROUGH THE WHOLE DATA PHASE, SO NEAR-ZERO       ***")
+        debug("    *** TRANSITIONS ON ch 2 IS THE CORRECT OBSERVATION, NOT A MISSING     ***")
+        debug("    *** BURST. Re-run with -D PROBE_MBR to read sector 0 instead.         ***")
+    elseif bits < 64
+        debug("    *** SECTOR IS NEARLY UNIFORM (", udec_(bits), " bit transitions). ***")
+        debug("    *** ch 2 CANNOT SHOW ACTIVITY THE DATA DOES NOT CONTAIN.  Use -D PROBE_MBR. ***")
+    else
+        debug("    Sector carries real structure -- ch 2 activity is now interpretable.")
+    debug(" ")
+
+
+PRI sectorBitTransitions() : n | i, b, cur, prev
+' Count 0->1 and 1->0 transitions across the sector's 4_096 bits, MSB-first per byte --
+' the order they are clocked onto MISO. This is what the capture should see, derived
+' from the card's own data rather than assumed.
+
+    n    := 0
+    prev := (secBuf[0] >> 7) & 1
+    repeat i from 0 to 511
+        repeat b from 7 to 0
+            cur := (secBuf[i] >> b) & 1
+            if cur <> prev
+                n++
+            prev := cur
 
 
 PRI finish()
