@@ -1333,6 +1333,110 @@ a PropPlug is attached.
 **Without P62 the mux reaches MISO, MOSI and CS but not SCK — and SCK is the reference every
 measurement is differenced against, so three-without-SCK is worth nothing.**
 
+#### 10.7.4a ⭐ THE HYBRID: ONE 100 Ω WIRE FOR SCK, THE OTHER THREE THROUGH THE MUX
+
+**Stephen's proposal:** since SCK is the one signal the mux cannot reach from a free pin, run **one**
+100 Ω stub from P61 to a free pin sited in the middle of free neighbours, and read the other three
+(MISO, MOSI, CS) through the mux from P55/P56/P57.
+
+**Does it mitigate the debug-relocation problem? Yes — completely.** P62/P63 are not needed at all.
+**Does it damage the results? It introduces one residual that is NOT small**, plus one large and
+under-appreciated *gain*. Both are below, ranked.
+
+##### ✅ The gain, and it is bigger than the residual — the mux adds ZERO load to the bus
+
+A mirror wire puts a pad, a wire and a resistor on the monitored net; that is what §4.5 is about and
+what the 100 Ω exists to isolate. **A mux'd channel adds none of it** — the read happens **on-die**,
+with no external connection whatsoever. **For three of the four channels, §4.5's loading concern
+disappears entirely**, and only the single SCK stub perturbs anything.
+
+##### ⭐ Free symmetry — use the SAME relative offset for every mux'd channel
+
+| reader | signal | offset |
+|---|---|---|
+| P55 | P58 MISO | **rel +3** |
+| P56 | P59 MOSI | **rel +3** |
+| P57 | P60 CS | **rel +3** |
+
+⭐ **All three are rel +3.** Whatever on-die routing delay the selector adds, it is **structurally
+identical** across the three and **cancels exactly** in any difference between them. That is free,
+and it would not hold for a mixture of ±1/±2/±3 — **so pick the assignment that keeps the offsets
+equal.**
+
+##### ⛔ The residual: a mixed topology is an UNCANCELLABLE asymmetry
+
+Three channels read on-die (`m ≈ 0`); one reads through a wire (`m ≈ 0.8–1.5 ns`). So
+
+```
+    Δm  =  m_MISO − m_SCK  ≈  0 − m_wire  =  −m_wire        ← the FULL stub delay, not a mismatch
+```
+
+**Two consequences, and the second is the sharp one:**
+
+1. `m_wire` is a **ns-constant**, and so is `D`. **§5.4's core result applies: no sysclk sweep can
+   separate them.** The measurement is biased by the whole stub delay.
+2. ⛔ **U6's swap is unavailable.** A reversal needs **two** stubs to exchange, and there is only
+   one. **The exact cancellation this design depends on is gone.**
+
+> **That is the honest cost.** The wired four-stub plan has a *small* `Δm` that the swap cancels
+> **exactly**; the hybrid has a *large* `Δm` with **no cancellation mechanism at all**.
+
+##### ⭐ The fix, and it is better than the swap it replaces
+
+**Read SCK both ways.** SCK is the one signal reachable **through the mux** (P62 at rel−1, P63 at
+rel−2) **and** through the wire. Capture both:
+
+```
+    channel W :  SCK via the 100 Ω wire        →  arrives at  t_SCK + m_wire
+    channel M :  SCK via the on-die mux        →  arrives at  t_SCK + m_mux
+
+    ⭐  W − M  =  m_wire − m_mux    ← the asymmetry, MEASURED, not cancelled blind
+```
+
+**That restores what the swap provided, and arguably improves on it** — it measures the offending
+quantity rather than nulling it unseen. Cost: one extra capture channel.
+
+⚠ **And it needs P62 or P63 after all** — but only as a *mux* reader, where **P63's own pad level is
+irrelevant** and the PropPlug does not matter (§10.7.2's table). **No debug relocation required.**
+
+##### ⭐⭐ Which raises the obvious question: if the mux reaches SCK from P63, why wire it at all?
+
+**If IN-redirection works (§10.7.3), it does not need to be wired.** P63 reads P61 at rel−2, its own
+PropPlug-held level overridden by the redirect. Then:
+
+| reader | signal | offset | wire? |
+|---|---|---|---|
+| P63 | **P61 SCK** | rel −2 | **none** |
+| P55 | P58 MISO | rel +3 | none |
+| P56 | P59 MOSI | rel +3 | none |
+| P57 | P60 CS | rel +3 | none |
+
+⭐ **Zero wires, zero bus loading, no debug relocation, no PropPlug interaction, no `Δm` at all.**
+
+⚠ **Capture window:** those readers span **P55–P63 = 9 pins**, so an 8-pin window will not hold them.
+**16-pin mode at base 48** covers P48–P63 and is correct under either reading of the base-alignment
+ambiguity (§10.5.3). Cost is half depth — **16,384 samples = 46.8 µs at 350 MHz, which is ample.**
+⚠ §6's overrun history applies: **guard zones from the start.**
+
+⚠ **Offsets are then mixed** (one rel−2 against three rel+3), so the free symmetry above is lost and
+the selector's per-offset routing delay no longer cancels between SCK and the rest. **It is a
+ns-constant like every other term here** — which is exactly what the both-ways SCK read measures, so
+keep that channel even in the wireless build if a spare exists.
+
+##### The ranking that falls out
+
+| option | wires | bus loading | `Δm` handling | depends on |
+|---|---|---|---|---|
+| ⭐ **wireless** — all four via mux | **none** | **none** | mixed offsets, measured | ⛔ **IN-redirection (unverified)** |
+| **hybrid** — SCK wired, three via mux | 1 | one stub | **needs the both-ways read**, or it is uncancelled | ⛔ IN-redirection (unverified) |
+| ✅ **Phase 1 wired** — four stubs at P52–P55 | 4 | four stubs | **small, and U6 cancels it exactly** | **nothing unverified** |
+
+**Recommendation: keep Phase 1 as the wired plan and run §10.7.2's experiment alongside it.** The
+hybrid is not a safe substitute — it trades a *cancellable* error for an *uncancellable* one unless
+the both-ways SCK read is included, and it rests on the same unverified inference the wireless
+option does. **If the experiment passes, go straight to wireless rather than to the hybrid** — the
+hybrid's single wire buys nothing the mux would not already give.
+
 #### 10.7.5 What this changes today — nothing yet, and that is deliberate
 
 ⭐ **§10.5.1's wired plan (four mirrors at P52–P55, one window at base 48) stands as Phase 1.** It
