@@ -1006,7 +1006,7 @@ exist yet.
 
 | socket | signals | mirror geometry | span |
 |---|---|---|---|
-| Edge module onboard microSD | 4 (P58–P61) | ⚠ **encumbered — see §10.5** | — |
+| Edge module onboard microSD | 4 (P58–P61) | ⭐ **four mirrors at P52–P55** (§10.5.1) | one 8-pin window at base 48 |
 | external microSD connector | 4 | **2 above + 2 below** | 8 pins |
 | future **6-signal 4-bit / quad** card | 6 | **3 above + 3 below** | 12 pins |
 
@@ -1057,185 +1057,81 @@ No second cog, no 16-pin mode. **Constraint:** the four signals must sit at offs
 **16-pin mode is the simpler answer** and 46.8 µs is ample; two cogs is the fallback if depth turns
 out to matter more than simplicity.
 
-### 10.5 ⛔ PIN AVAILABILITY — CHECKED, AND ONE HARD BLOCKER
+### 10.5 ⭐ PIN AVAILABILITY — AND THE EDGE SOCKET IS NOT BLOCKED AFTER ALL
 
 From `p2kbHwEdgeStandardModuleEdgeStandardModule` (P2-EC Rev D):
 
 | pins | status |
 |---|---|
-| P0–P55 | **fully free** |
-| **P56, P57** | **buffered LEDs** — inputs of a **`74LVC2G04GW` dual inverter**. ✅ Fully usable as mirrors; the buffer never drives the pin |
-| P58–P61 | flash **and** microSD (shared) |
-| **P62, P63** | **serial programming — TX/RX to the PropPlug** |
+| **P0–P55** | **fully free** |
+| P56, P57 | buffered LEDs — inputs of a **`74LVC2G04GW` dual inverter**; usable, the buffer never drives the pin |
+| P58–P61 | flash **and** microSD (shared) — **the four SPI signals** |
+| P62, P63 | serial programming — TX/RX to the PropPlug |
 
-⛔ **The Edge module's own microSD socket cannot get the 2-above/2-below treatment as things stand.**
-Its neighbours are P56/P57 and P62/P63, and **P62/P63 are the download and transcript path.**
+**The pin order is `P55 < P56 < P57 < [P58 P59 P60 P61] < P62 < P63`.**
 
-> ⭐ **§10.6 shows a way through this** — relocate the *debug* stream with `DEBUG_PIN_TX`/`_RX`,
-> leave *download* on P62/P63 where the ROM fixes it, and switch the two upper mirror stubs in after
-> boot. It is feasible and it is what gets the Edge socket its **third mirror, which certification
-> requires.** Read §10.6 before treating the blocker below as final.
+> ⛔ **An earlier revision called this a hard blocker.** It is not. That conclusion came from
+> assuming the mirrors had to be the *immediately* adjacent pins, two above and two below, carried
+> over from the external-connector case. **Nothing requires that symmetry, and nothing requires
+> adjacency** — only free pins on the same header, a few positions away.
 
-**What is still possible there — and it is enough:**
+#### 10.5.1 ⭐⭐ THE ANSWER: ALL FOUR MIRRORS AT P52–P55
 
-- ⭐ **Two mirrors on P56/P57**, carrying **SCK and MISO** — the exact pair the timing question lives
-  in. MOSI and CS are the two we can most afford to lose.
-- ✅ **The LED buffers do not impair them — the part is a `74LVC2G04GW`.** P56/P57 are the **inputs**
-  of a dual inverter, so the pin drives an ordinary CMOS gate input and **never the LED itself**: no
-  DC load (µA-class leakage), no contention, no pull. The ESD diodes conduct only outside the rails,
-  and our signals are 0–3.3 V.
+**P52, P53, P54, P55 — four free pins, all below the SPI signals, and everything converges on them:**
 
-  | | |
-  |---|---|
-  | added load | **`C_I` ≈ 1.5 pF typ, ≤3 pF max** (74LVC family — ⚠ confirm on the fitted part's datasheet) |
-  | where it sits | **behind the 100 Ω isolation resistor** — it **cannot load the SD net being measured** |
-  | effect on that mirror's edge | `0.693 × 200 Ω × 1.5 pF` ≈ **0.21 ns** (0.42 ns at the 3 pF max) |
-  | does it matter | only when comparing an LED pin against a **non**-LED pin. **P56 vs P57 match**, and **U6's swap cancels it exactly** either way |
+| requirement | why P52–P55 satisfies it |
+|---|---|
+| **all four SPI lines covered** | SCK, MOSI, MISO, CS — one mirror each |
+| **one 8-pin capture window** | base **48** is 8-aligned and spans P48–P55, so **all four mirrors land in a single `WFBYTE` capture** at 1 byte/sample. No 16-pin mode, no second cog |
+| **U1's eight channels** | P48–P51 are the **four spare channels in the same window** — SCK′ and MISO′ duplicate stubs (the noise floor) plus room to spare |
+| **§9's ADC constraint** | P52–P55 is **one four-pin silicon power group** — the ADC's reference domain |
+| **`SETSCP`'s pin base** | `D[5:2]` requires a **multiple of 4**, and **52 is** |
+| **P62 / P63** | ⭐ **never touched.** No PropPlug interaction, no debug relocation, no isolation switch |
+| **P56 / P57** | not needed either — the `74LVC2G04` question becomes moot |
 
-  **Treat P56/P57 as ordinary mirror pins.** (An earlier revision guessed ~4 pF and ≈0.55 ns; naming
-  the actual part halves it. If the module also fits a series resistor between pin and buffer input,
-  the load is smaller still — unknown, and it only helps.)
+⭐ **So the Edge socket takes the full four-mirror treatment with no flying wires, no serial
+changes, and no extra hardware.** Traces run from P58–P61 to P52–P55 — a few positions along the
+same header.
 
-  > ⚠ **P2KB discrepancy worth reporting.** `p2kbHwEdgeStandardModuleEdgeStandardModule` describes
-  > the P56/P57 buffer as a *"Dual Schmitt-trigger"*. The fitted part is **`74LVC2G04GW`, a plain
-  > dual inverter** — the Schmitt-trigger member of that family is the **`74LVC2G14`**. Nothing here
-  > depends on the difference, but the KB page is the project's authority on this board and should
-  > be corrected.
-- The external and 6-signal sockets sit in free territory and take the full treatment.
+> ⛔ **This makes §10.6's debug relocation unnecessary.** It is retained below only because the
+> knowledge is worth keeping for a socket where pins ever do get tight.
 
-### 10.6 ⭐ RELOCATING THE DEBUG SERIAL — how to get all four Edge mirrors, with no flying wire
+#### 10.5.2 ⚠ The one thing that still has to be confirmed
 
-**Stephen's proposal:** `DEBUG_PIN_TX` / `DEBUG_PIN_RX` move the debug stream off P62/P63. Download
-still uses P62/P63, but our code immediately switches debug to relocated pins, and a **second**
-serial adapter is wired up to receive it. P62/P63 then become the two upper mirrors, and the Edge
-socket gets the **full four-mirror treatment with no flying wire.**
+⛔ **Which module is fitted — and it now matters more, not less.** On the **P2-EC32MB**, **P40–P57
+are PSRAM**. That takes away **P48–P55 entirely**, which is the whole plan above, *and* P56/P57 with
+it. On that variant the Edge socket has no free neighbours at all and §10.6 stops being optional.
+**Confirm the module before drawing a pin plan.**
 
-**It is feasible, and it is worth doing — but there is a hardware interaction that will bite on the
-first attempt, and it is not the one you would guess.**
+### 10.6 Relocating the debug serial — NOT NEEDED, retained for the record
 
-#### 10.6.1 What moves, and what cannot
+⚠ **§10.5.1 supersedes this section for the Edge socket.** It is kept because the mechanism is real
+and may be wanted if a future socket runs out of pins — for example the 6-signal card, or the
+P2-EC32MB variant where P48–P55 do not exist.
 
-| | pins | changeable? |
-|---|---|---|
-| **Download / programming** | P62 TX, P63 RX | ⛔ **No — ROM boot loader, fixed in silicon.** `DEBUG_PIN_*` does not touch it |
-| **Debug output stream** | P62/P63 by default | ✅ **Yes** — `DEBUG_PIN_TX` / `DEBUG_PIN_RX`, CON symbols, integer constants |
+**The mechanism.** `DEBUG_PIN_TX` (default **62**) and `DEBUG_PIN_RX` (default **63**) are CON
+integer constants that move the *debug* stream. **Download stays on P62/P63 — that is the ROM boot
+loader, fixed in silicon, and `DEBUG_PIN_*` does not touch it.** `DEBUG_BAUD` defaults to
+`DOWNLOAD_BAUD`; `DEBUG_DELAY` covers the sync gap. One caveat in the KB — *"must be 62 for DEBUG
+windows to open"* — does not apply to us, since we capture text headlessly.
 
-Verified against `p2kbSpin2SpecialConfigurationSymbols`:
+**Cost, if it is ever taken up:**
+- ⚠ **`run_test.sh` would need a second port** — it downloads *and* captures on one device today.
+  Prove that on a do-nothing build before any measurement session depends on it.
+- ⚠ **A blind spot opens**: anything failing before debug comes up on the new pins is invisible on
+  both ports. Keep a known-good old-pins build for bisecting.
 
-| symbol | default | note |
-|---|---|---|
-| `DEBUG_PIN_TX` | **62** | ⚠ *"Must be 62 for DEBUG windows to open"* — **irrelevant to us, we run headless**; `run_test.sh` captures text |
-| `DEBUG_PIN_RX` | **63** | PC→P2 interaction only. Our capture is one-way, so RX is not strictly needed — but it must still be **moved off 63**, not merely unused |
-| `DEBUG_BAUD` | `DOWNLOAD_BAUD` (2 M) | *"May need `DEBUG_DELAY` if slower than `DOWNLOAD_BAUD`"* |
-| `DEBUG_DELAY` | 0 | startup delay in ms — gives the second capture port time to settle |
+**And the pin-by-pin picture, which is the part worth remembering:**
 
-#### 10.6.2 The boot-time worry, decomposed — most of it is not a worry
+| pin | usable as a mirror? |
+|---|---|
+| **P62** | ✅ **Yes**, once `DEBUG_PIN_TX` moves. The ROM drives it only during the serial window, and the SD lines are quiescent then — the ROM releases P58–P61 to high-Z before opening it. The PropPlug's RX is a high-Z receiver, so nothing contends afterwards |
+| **P63** | ⛔ **No, while a PropPlug is attached.** Its **TX idles HIGH and never stops driving** — an always-on *external* driver. This is the one case a start delay genuinely cannot reach, because our code is not the thing doing the driving. It would need the PropPlug unplugged, a jumper, or a switched stub |
 
-An earlier revision of this section claimed that boot-time flash/SD traffic would corrupt the
-download. **Stephen pushed back that a driver start delay disposes of it, and he is right about most
-of it.** Splitting the timeline shows exactly which part survives:
-
-| phase | what is happening | is the mirror a problem? |
-|---|---|---|
-| **A — ROM boot attempt** (flash or SD), before the serial window | ROM actively drives P58–P61 | ✅ **No.** Traffic appears on the mirror, but **nothing is downloading yet**, so there is nothing to corrupt |
-| **B — serial window / download** | ROM transmits on P62; PropPlug drives P63 | ⚠ **The only real one** — see below |
-| **C — our code runs** | we own every pin | ✅ **No.** A start delay or a `WRPIN` at entry handles it completely |
-
-> **So the concern was mis-stated.** It is **not** "boot traffic corrupts the download" (phase A) and
-> it is **not** anything a delay in our code could reach (phase C — our code is not running yet).
-> **What survives is narrower and has a different cause.**
-
-#### 10.6.3 ⚠ What actually survives — phase B, and it is about always-on drivers
-
-During the serial window, **both pins are being driven by something we do not control:**
-
-- **P62** is the ROM's TX **output**. A 100 Ω mirror tie to an SD net fights it. If that net is
-  *actively driven high* by another P2 pad (100 Ω) the divider puts P62 at
-  `3.3 × 100/300 ≈ 1.1 V` — squarely in the forbidden band between `VIL` 0.8 V and `VIH` 2.0 V, so
-  the host sees corrupted responses. If the net is only **weakly pulled**, the ROM's driver wins
-  easily and nothing happens.
-- **P63** is driven by the **PropPlug's TX, which idles HIGH and never stops driving.** That is an
-  external, always-on driver. No delay, no `WRPIN`, and nothing our code does can reach it.
-
-**Neither is a boot-*traffic* problem. Both are an active-driver problem, and only P63's is structural.**
-
-#### 10.6.3.1 ⭐ The resolution: choose the assignment so nothing contends — three mirrors, no switch
-
-**P63 is the only pin that needs hardware. So do not use P63.**
-
-Three mirrors is the certification minimum (§10.6.5), and three are available without touching the
-PropPlug at all:
-
-| mirror pin | signal | why it is safe |
-|---|---|---|
-| **P56** | SCK | free pin, `74LVC2G04` input only |
-| **P57** | MOSI | free pin — ⭐ this is the **U2 known-answer control**, the gate that was missing |
-| **P62** | **MISO** | ⭐ MISO is a P2 **input**, driven by the card. With CS deasserted the card's DO is **high-Z and only weakly pulled up** — and a weak pull-up **loses to the ROM's TX driver**, so the download is clean |
-| ~~P63~~ | — | **not used.** The PropPlug problem disappears with it |
-
-**CS is dropped**, which costs nothing: transaction framing already comes from the software trigger
-(§3), not from a CS channel.
-
-> ⭐ **This removes the analog switch, the PropPlug modification, and the manual step.** All that
-> remains is relocating `DEBUG_PIN_TX` and making P62 an input once our code starts — which is
-> exactly the "simple driver start delay" Stephen described. **`DEBUG_PIN_RX` need not move at all**;
-> it is only used for PC→P2 interaction, which our headless capture does not use, so leaving it on
-> P63 is harmless.
-
-**The one residual risk, and it is cheap to settle:** the safety of P62 rests on the SD net being
-only *weakly* pulled during the serial window. **If a boot-time SD attempt leaves CS asserted, the
-card would be actively driving DO** and the divider above applies. Two ways to settle it, and both
-should be done once:
-
-1. **Pick and record a boot mode** in which SD boot is not attempted (§10.5's source lists the DIP
-   combinations); a boot-mode change silently changes what is on P58–P61.
-2. **Measure it** — attempt a download with the P62 stub fitted, on a build that does nothing. If it
-   is clean across a dozen downloads and both card-present and card-absent, phase B is closed.
-
-#### 10.6.4 Tooling and visibility consequences
-
-- ⚠ **`run_test.sh` needs a second port.** It currently downloads *and* captures on one serial
-  device. With debug relocated it must **download on the PropPlug and capture on a second adapter**
-  wired to the relocated TX pin (plus a ground reference). That is a real change to the harness, and
-  it should be built and proven **before** any of this reaches a measurement session.
-- ⚠ **A blind spot opens.** Anything that fails **before** the debug system comes up on the new pins
-  is invisible on both ports. `DEBUG_DELAY` helps the capture tool sync; it does **not** restore
-  visibility of pre-switch failures. Keep a known-good build on the old pins for bisecting.
-- The relocated pins must be free and **not** wanted as mirrors — on the P2-EC standard module,
-  something well clear of the action (P0/P1 territory) rather than borrowing from P48–P55.
-
-#### 10.6.5 ⭐ Why it is worth the trouble — it is a certification gate, not a convenience
-
-With only P56/P57 the Edge socket gets **two** mirrors, and they must be **SCK and MISO** — the
-measurand and its reference. **That leaves no pin for MOSI, which is U2's known-answer control —
-and U2 is gate 2 of the certification suite (§11.2).**
-
-> ⛔ **So a two-mirror Edge instrument cannot pass certification as specified.** It would produce
-> numbers with no positive control on the one socket where we have never been able to check anything
-> independently — which is precisely the failure mode this whole document exists to prevent.
-
-**Three mirrors is the true minimum (SCK, MISO, MOSI); four adds CS framing.** Freeing P62/P63 is
-what gets us there without a flying wire.
-
-#### 10.6.6 Settle these on the first attempt
-
-1. ⚠ **Prove the two-port harness first**, on a build that does nothing else.
-2. ⚠ **Pick and record a boot mode**, and confirm a dozen clean downloads with the **P62 stub
-   fitted** — card present *and* card absent. That closes phase B (§10.6.3.1).
-3. **Confirm the fitted module** (§10.5) — on the 32MB variant none of this pin plan exists.
-4. If P63 is ever wanted after all, **only then** does the isolation switch discussion reopen; the
-   three-mirror plan is specifically designed to avoid needing it.
-
----
-
-⚠ **Two things to confirm before freezing any pin plan:**
-1. ⛔ **Which module — this is the real variant risk, and it is bigger than the LED buffers.** On the
-   **P2-EC32MB**, P40–P57 are **PSRAM** and the LEDs move to P38/P39. That kills **P48–P55 as free
-   pins *and* P56/P57 as mirrors** — the Edge socket would then have *no* usable neighbours at all,
-   and §10.6's debug relocation stops being an optimisation and becomes the only route.
-   **Confirm the fitted module before any pin plan is drawn.**
-2. **P56–P63 all share one VIO LDO (V56).** Relevant to §9's ADC work, whose reference domain is the
-   four-pin silicon group (P56–P59, P60–P63), not the eight-pin LDO group.
+> **An earlier revision claimed boot-time flash/SD traffic would corrupt the download. That was
+> wrong** — during the ROM's boot attempt nothing is downloading yet, and by the time the serial
+> window opens those pins are released. **The only durable constraint is P63's always-on external
+> driver**, and §10.5.1 sidesteps it by never using P63.
 
 ---
 
@@ -1316,5 +1212,6 @@ is wrong with our model of one of them** — and that would be the finding, not 
 
 ## 12. Open question, before anything is built
 
-Nothing on this document is blocked. **§10.5's hard blocker (P62/P63 are the serial link) and the
-module-variant question are the two items to settle before a pin plan is frozen.**
+Nothing on this document is blocked, and **the Edge socket's supposed pin blocker turned out not to
+exist** (§10.5.1). **The one item to settle before a pin plan is frozen is which module is fitted** —
+on the P2-EC32MB, P40–P57 are PSRAM and the P52–P55 plan does not exist.
