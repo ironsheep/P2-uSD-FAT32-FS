@@ -4,15 +4,15 @@
 bench run pending. Everything here is unblocked by hardware — the jumper and its 100 Ω are fitted
 and measured phase-transparent (session 74, four bands reproduced four-for-four).
 
-⚠ **Stephen flagged "a whole other leg we haven't spoken of" that should be weighed before
-building. It has not been raised yet — ask for it before acting on this document.**
+✅ **Stephen's flagged "whole other leg" was the ADC observation — that each mirror pin can run in
+ADC mode instead of as a plain digital input. It is answered in §9, alongside the digital form.**
 
 > **Revision note, 2026-08-26.** This document previously claimed that one sector read could
 > calibrate the SCK mirror path to ~20 ps by exploiting MISO as an asynchronous edge source.
 > **That claim is withdrawn — see §5.3.** MISO is not asynchronous to sysclk, so the statistics it
 > rested on do not apply.
 >
-> **§3, §4, §7 and §8 are new.** §3 states what the instrument *is* in one place, §4 what being
+> **§3, §4, §7, §8 and §9 are new.** §9 answers the ADC leg. §3 states what the instrument *is* in one place, §4 what being
 > all-digital costs, §7 specifies each of the five measurements with its own limits, and §8 says
 > what would change to get the most out of each — including two upgrades (U2, U3) that are the
 > difference between a suggestive campaign and a decisive one.
@@ -100,6 +100,10 @@ consequences, in descending order of how much they matter:
 never reaches 2.0 V, a slow RC edge that loiters in the forbidden band — **every one of these is
 invisible**. If a card's signal integrity is the actual fault, this instrument will show a clean
 digital trace and tell us nothing. It can only ever answer *when*, never *how well*.
+
+> ⭐ **Narrowed by §9.** Running a mirror pin in ADC mode recovers an amplitude axis **at
+> bit-and-slower timescales** — enough to settle the *marginal high* named above, which is a DC
+> question. Everything faster than about two bit periods stays invisible.
 
 **4.2 Rising and falling edges are timed at different voltages.** The Schmitt trips at 1.65 V
 going up and 1.35 V going down. A pulse-*width* measurement therefore carries a systematic error
@@ -765,9 +769,10 @@ control.** More cards then buy coverage rather than power.
 Four limits are structural. No pass design, precision, or run count reaches them, and they should
 be stated in any result this instrument produces:
 
-1. **No amplitude axis.** If the fault is signal integrity — overshoot, a marginal high, a slow
-   edge loitering in the forbidden band — this instrument shows a clean trace and says nothing, at
-   any precision. Only a scope sees it, and the Edge module socket is not probeable.
+1. **No amplitude axis** *(⭐ partially lifted — see §9)*. The ADC option recovers **levels** at
+   bit-and-slower timescales, which settles the *marginal high* case. What stays structural is
+   amplitude at **edge** timescales: ringing, overshoot and edge shape above ~12 MHz. Only a scope
+   sees those, and the Edge module socket is not probeable.
 2. **The loop delay cannot be decomposed** into board round-trip and card launch.
 3. **The MISO sampling instant is not observable** while the pin is being captured.
 4. **The Schmitt width bias cannot be measured from inside** the instrument that has it.
@@ -776,8 +781,177 @@ Everything else above is reachable, and most of it is reachable cheaply.
 
 ---
 
-## 9. Open question, before anything is built
+## 9. ⭐ THE ADC OPTION — AN AMPLITUDE AXIS, BUT NOT AT EDGE TIMESCALES
 
-⚠ **Stephen's "whole other leg we haven't spoken of" is still unraised.** It could bear on the pin
-choice (P48–P55 — now eight channels, not four, per U1), on the wire discipline §5.4 and U6 make
-mandatory, or on the approach itself. **Ask for it before cutting wire.**
+**Stephen's observation:** each mirror pin can be run in ADC mode instead of as a plain digital
+input. §4.1 says the instrument's worst limit is having **no amplitude axis at all**. So: does the
+ADC lift it?
+
+**The answer, up front.** The ADC **cannot** time edges — it is one to two orders of magnitude too
+slow, and that is fundamental rather than a tuning problem. But it **can** measure the bus's actual
+*logic levels*, and one of the failures §4.1 named — *"a marginal high that never reaches 2.0 V"* —
+lives entirely at DC. **So it lifts part of the limit, on a different timescale, and it costs no
+pins: it is a mode on a mirror we are already fitting, taken as a separate pass.**
+
+### 9.1 What the hardware actually offers
+
+| mode | what it produces | cadence | resolution |
+|---|---|---|---|
+| `%11000` X=`%00` **SINC2 sampling** | complete conversion in hardware, power-of-2 periods | 128 clocks → **366 ns** @350 MHz | 8 bits |
+| `%11000` X=`%01` **SINC2 filtering** | accumulator, software difference | period settable by `WYPIN` **up to 11,585 clocks** | trades rate for bits; the basis of the µV-absolute technique |
+| `%11000` X=`%11` **bitstream capture** | **raw sigma-delta, 1 bit/sysclk**, 32-bit snapshot every 32 clocks | 1 bit per sysclk | 1 bit — amplitude only after decimation |
+| `%11010` **P_ADC_SCOPE** | 8-bit sample **every clock**, windowed FIR (68/45/28-tap Tukey/Hann) | 1 sample/sysclk | 8-bit word, **~5–6 effective bits** |
+
+Supporting facts, all from `p2kbArchSmartPin11000AdcInternalClock`, `p2kbArchSmartPin11010AdcScopeTrigger`
+and `p2kbAppNoteP2an001SinglePinInstrumentationAdc`:
+
+- Pin input resistance **~500 kΩ** — negligible DC load on the monitored net.
+- Ratiometric absolute measurement is available: `µV = (pin − GIO)/(VIO − GIO) × 3_300_000`.
+- **Pin-to-pin absolute spread up to 15 mV** (designer-stated, not a characterised spec). It is a
+  hardware matching limit, so **averaging does not remove it** — but it **cancels entirely** when
+  the same pin compares one card against another, which is how we would use it.
+- A multi-pin measurement must stay inside **one four-pin silicon power group** (P48–P51, P52–P55).
+- `SETSCP`/`GETSCP` — the cog's SCOPE data pipe can aggregate **four 4-pin-block samples per clock
+  for the streamer**, which is the documented route to *streaming* amplitude.
+
+### 9.2 ⛔ The governing trade — and why it forbids edge timing
+
+A sigma-delta converter buys amplitude resolution with time. **Amplitude × time is a fixed budget**,
+and the exchange rate is set by the modulator, not by us. Against our signal:
+
+| view | effective time window @350 MHz | in SCK bit periods (25 MHz, 40 ns) |
+|---|---|---|
+| SCK bit period | 40 ns | 1 |
+| **fastest ADC view** — scope, 28-tap Hann | **80 ns** | **2.0** |
+| scope, 68-tap Tukey | 194 ns | 4.9 |
+| SINC2 sampling, 128 clocks | 366 ns | 9.1 |
+
+**The fastest amplitude view available is two bit periods wide.** It cannot resolve a bit, let alone
+a 2 ns edge. Raw bitstream mode does not escape this: it gives 1 bit/sysclk, and recovering
+amplitude means decimating over N samples — spending exactly the time resolution back again. **The
+trade is the physics, not the configuration.**
+
+> ⛔ **Therefore the ADC contributes nothing to M1, M3 or M4, and nothing to M2's fast features.**
+> Ringing, overshoot and reflections above ~12 MHz remain invisible. **§8.7's limit 1 is narrowed,
+> not removed.**
+
+### 9.3 ⭐ The trick that makes it useful: measure levels slowly, on purpose
+
+The level questions **do not need speed** — and the driver already runs the bus at 400 kHz during
+init, where one bit is **2.5 µs**. At that rate the 28-tap scope window is 3 % of a bit and SINC2
+at 128 clocks is 15 % of a bit. **The ADC resolves individual bits comfortably; it simply must not
+be asked to do so at 25 MHz.**
+
+Three static targets, all easy:
+
+| target | how to hold the line still | what it answers |
+|---|---|---|
+| **V_OH of the card's driver** | read a sector of `$FF` **at 400 kHz** | does MISO's high actually clear `VIH` = 2.0 V, and by how much |
+| **V_OL of the card's driver** | read a sector of `$00`, or simply sample **during the busy signal** — the card holds DO low for **milliseconds** while programming | is the low solid; free, card-driven, full-strength, no special pattern |
+| **idle / pull-up level** | CS deasserted, DO high-Z | a **board** number: the pull-up rail (never file it against a card) |
+
+### 9.4 Is 8 bits enough? — the direct answer
+
+**For the question that matters, yes; for a driver-impedance number, no — and the fix is integration
+time, not bits.**
+
+- **Scope mode's ~5–6 effective bits** over 3.3 V is **~52–103 mV**. That is comfortably enough to
+  separate 3.3 V from 2.4 V from 2.0 V, so it settles *"is this high marginal?"* — the go/no-go
+  question — on its own.
+- **It is not enough to infer a driver impedance**, where tens of millivolts are the signal.
+- **For a real number, use SINC2 filtering with long integration.** The line is static, so we can
+  integrate as long as we like — `WYPIN` allows up to 11,585 clocks per sample, and the app note's
+  technique reaches microvolts. **Bits stop being the limit; the 15 mV pin-matching floor becomes
+  it — and that floor cancels in same-pin card-to-card comparison.**
+
+### 9.5 Which pins benefit — and it costs no pins
+
+**ADC is worth it on exactly two channels**, and both are modes on mirrors U1 already fits:
+
+| channel | mode | why |
+|---|---|---|
+| **MISO mirror** | ADC | the **only** channel whose levels we do not control. Everything interesting is here |
+| **one P2-driven mirror** (SCK or MOSI) | ADC | ⭐ **known-answer control**, the same discipline as U2: a P2 pad's `V_OH`/`V_OL` are known good, so it proves the ADC path works and calibrates that pin's 15 mV offset |
+| CS, and the second P2-driven signal | digital only | nothing to learn; their levels are ours and already known |
+
+⭐ **ADC mode is a `WRPIN` change, not a rewire.** The same physical stub can be a digital channel in
+one pass and an ADC channel in the next. **So the ADC costs passes, not pins** — U1's eight digital
+channels stand unchanged, and no extra wire is cut.
+
+**Recommendation: take levels as a separate low-speed pass, keep all eight channels digital for the
+timing passes.** Levels are static, so nothing is lost by separating them. Allocate ADC channels
+permanently **only** if a *transient* level question arises — supply droop during a burst is the one
+that would need level and timing in the same transaction. **If ADC channels are ever allocated
+permanently, keep both inside one four-pin silicon group (P52–P55).**
+
+### 9.6 Which of the five measurements benefit
+
+| # | measurement | does the ADC help? |
+|---|---|---|
+| M1 | loop delay | ⛔ **No.** Edge timing; §9.2 forbids it |
+| M4 | band cross-check | ⛔ **No.** Rides on M1 |
+| M3 | sampling instant | ⛔ **No.** Rides on M1/M2 |
+| M2 | eye / edge histogram | ⚠ **Partly, and importantly.** No help with edge *position* or fast ringing — but it supplies the **vertical context the histogram structurally lacks**: the levels the edges are moving *between*. A histogram plus measured `V_OH`/`V_OL` is a far more honest artefact than a histogram alone |
+| M5 | continuum vs classes | ⭐ **Yes — and it adds an axis we have never drawn** |
+
+### 9.7 ⭐ THE NEW AXIS: DRIVE LEVEL PER CARD
+
+This is the strongest thing the ADC brings, and it is not a refinement of an existing measurement —
+it is a column the campaign has never had.
+
+**Every card in the roster is characterised by timing and by capability. None is characterised by
+how hard it drives.** Yet §5.4 shows the one error term the stub swap **cannot** cancel is
+`0.693·(R_card − R_P2)·C̄` — it depends on the card's output impedance, and we have never measured
+anything about a card's output stage.
+
+**Add `V_OH` and `V_OL` per card, on the same pin, at 400 kHz**, and two things follow:
+
+1. **It is a candidate physical explanation for the stage-4 class.** If stage-4 cards drive
+   systematically weaker, the "class" stops being a bare label and becomes a measured property.
+   ⭐ **And it is a falsification test for the class itself**: §7.5 says a clean bimodal *delay*
+   split falsifies the simple delay model — if the split instead tracks **drive level**, that is
+   the mechanism, and the delay was a symptom.
+2. **It bounds §5.4's residual per card** rather than leaving it a global estimate.
+
+⚠ **Deriving `R_card` outright needs a known DC load**, which the ~500 kΩ ADC input is not. Fitting a
+switchable pull-down would do it — but that **loads the live bus**, and it is exactly the kind of
+change this project does not make casually. **It is a separate proposal needing its own decision;
+do not fold it into this build.** `V_OH` unloaded is still a usable covariate without it.
+
+### 9.8 What must be verified before relying on any of it
+
+Two unknowns, and the first one could be a windfall:
+
+1. ⭐ **Does a pin in ADC mode still present a digital `IN` to the streamer — and is it the raw
+   sigma-delta comparator bit?** If **yes**, the existing 8-pin digital capture picks up the raw
+   bitstream **for free, in the same record**, and software can then decimate with any window it
+   likes — choosing the time/amplitude trade **per region, after the fact**, which is strictly
+   better than the hardware FIR. If **no**, those pins contribute garbage to the digital record and
+   must be masked. **Cheap to settle, and worth settling first.**
+2. **Does the ADC-mode input present a different capacitance to the stub than a digital input?** If
+   it does, an ADC pass and a digital pass are not measuring the same loaded net, and §4.5's
+   loading concern differs between them. Levels are robust to this; it matters only if 9.8.1 opens
+   the shared-capture route.
+
+⚠ **A third item is a constraint, not an unknown:** the app note warns the ADC works "from ~10 MHz
+up" and that **over-clocking to gain resolution is the wrong move — use integration time.** The
+level passes should therefore run at a **normal sysclk**, and must not be folded into U3's fine
+sysclk sweep.
+
+### 9.9 What the ADC still cannot do
+
+Restating §8.7's limit 1 in its **narrowed** form, so no one over-reads this section:
+
+- ⛔ **No amplitude information at edge timescales.** Ringing, overshoot, reflections and edge shape
+  above ~12 MHz remain invisible. The ADC moved the amplitude limit from *"everywhere"* to
+  *"anything faster than about two bit periods"* — a real gain, and a bounded one.
+- ⛔ **It does not measure the stub's capacitive loading** (§4.5), which is an AC effect.
+- ⛔ **It does not help edge timing at all**, so §8.7's limits 2, 3 and 4 are untouched.
+
+---
+
+## 10. Open question, before anything is built
+
+**Stephen's flagged leg was the ADC observation, and §9 is its answer.** Nothing further is
+outstanding on this document — but nothing is built, and §9.8's first item should be settled before
+the pin allocation is frozen.
