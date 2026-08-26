@@ -16157,3 +16157,91 @@ fired.**
 **NEXT CARD: retain `$0000_0F14`, seated.** ⚠ Session 74's phase-transparency control was measured
 at **P55** and still has not been re-measured at P57 — it does not affect §2, which is a count and
 a ratio, but it stands between this and any band result through this stub.
+
+---
+
+# BENCH SESSION 87 — ⛔ **NO HISTOGRAM: THE GATE REFUSED. BUT ITS OWN CRITERION IS SATISFIED IN THE SAME TRANSCRIPT — IT RUNS AFTER THE SWEEP AND READS THE 16-PIN BUFFER.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **Gigastone "Camera Plus" 64GB, VIOLET,
+`$0000_0F14`**, seated. Compiler **PNut-TS v1.55.4**. Buildable `9ea50cf`, driver `3765b2b`,
+roster `ca56c83`. Jumper at P57, untouched. Writes: one sector, `$AA` × 512, LBA `100_000`, RAW.
+
+## 1. ⛔ The result — verbatim, and there is no distribution to report
+
+```
+---------------- SCK -> MISO LAUNCH DELAY ----------------
+  *** REFUSING TO MEASURE. *** No channel pair matches the forced signature:
+  expected SCK ~4_681 and MISO ~2_340 transitions.
+  Either the window is not inside the burst or the pattern is not $AA.
+```
+
+**The gate did not produce a histogram, narrow or broad.** Neither pre-registered cell applies.
+
+## 2. ⭐ Both of its stated causes are false — the same run disproves them
+
+**"the pattern is not `$AA`"** — the sector analysis five lines above says otherwise:
+
+```
+bit transitions   : 4_095 across 4_096 bits
+first 16 bytes    : $AA $AA $AA $AA $AA $AA $AA $AA $AA $AA $AA $AA $AA $AA $AA $AA
+```
+
+**"the window is not inside the burst"** — the window stamps say otherwise:
+
+```
+read window   : 217_680 sysclks (621 us)
+capture window:  32_781 sysclks (93 us)
+capture opened 127_272 sysclks after the read began,
+and closed -57_627 sysclks after the read ended.
+```
+
+**Opened 127_272 sysclks in and closed 57_627 sysclks before the read ended — squarely interior.**
+
+**And the signature the gate looks for is present in the same transcript:** the 8-pin candidate
+reported **SCK 4_672** and **MISO 2_340**, against `wantSck = 32_768/7 = 4_681` and
+`wantMiso = 32_768/14 = 2_340` — **both inside the gate's own ±10% window**, and MISO exact.
+
+## 3. ⭐ Located: the gate runs AFTER the sweep, on the last candidate's buffer
+
+Transcript line numbers, in order:
+
+```
+:177   mode=$E0F6_0000   8-pin    <- the only layout that can present the signature
+:346   mode=$E0F0_0000   4-pin
+:506   mode=$E0F8_0000   4-pin
+:536   mode=$F0E0_0000   16-pin   <- LAST candidate
+:973   THE SECTOR THE CARD RETURNED
+:979   SCK -> MISO LAUNCH DELAY   <- the gate runs HERE
+```
+
+The gate scans `capBuf` bits 0-7 via `channelTransitions(b, CAP_SAMPLES)` (`:2298-2306`), and by
+the time it runs **`capBuf` holds the 16-pin capture**. The 8-pin buffer was overwritten three
+candidates earlier.
+
+**A 16-pin capture packs two bytes per sample**, with the upper byte covering **P64-P71, which do
+not exist** — so consecutive bytes alternate real / `$FF` and no bit 0-7 can present an 8-pin
+channel count. **The refusal is correct for what it was given.**
+
+## 4. The gate itself behaved well
+
+It is, as designed, a check that **can only fail in the safe direction** — and it did: it declined
+rather than measuring garbage, and it named its two candidate causes. **Both causes happen to be
+false here, which is what makes the third one findable.** A gate that had guessed would have
+produced a histogram off the 16-pin buffer and it would have looked like data.
+
+## 5. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `3765b2b` / `ca56c83` / **`9ea50cf`** |
+| Compiler | **PNut-TS v1.55.4** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **1** |
+| Writes | one sector, `$AA` × 512, LBA `100_000`, RAW mode |
+| Hardware | jumper at P57 — **not touched** |
+| Hard stops raised | **0** |
+| Bounce count | **2**, unchanged |
+| Brief validation | **ACCEPTED**; the arm cannot reach its measurement from the sweep path (§3) |
+
+**NEXT CARD: retain `$0000_0F14`, seated.**
