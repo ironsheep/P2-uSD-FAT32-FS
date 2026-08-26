@@ -1123,10 +1123,28 @@ windows to open"* — does not apply to us, since we capture text headlessly.
 
 **And the pin-by-pin picture, which is the part worth remembering:**
 
-| pin | usable as a mirror? |
-|---|---|
-| **P62** | ✅ **Yes**, once `DEBUG_PIN_TX` moves. The ROM drives it only during the serial window, and the SD lines are quiescent then — the ROM releases P58–P61 to high-Z before opening it. The PropPlug's RX is a high-Z receiver, so nothing contends afterwards |
-| **P63** | ⛔ **No, while a PropPlug is attached.** Its **TX idles HIGH and never stops driving** — an always-on *external* driver. This is the one case a start delay genuinely cannot reach, because our code is not the thing doing the driving. It would need the PropPlug unplugged, a jumper, or a switched stub |
+⭐ **With the PropPlug left attached, it conditions only ONE of the two lines — P63.** The
+directions are what decide it:
+
+| pin | PropPlug side | conditioned? | usable as a mirror? |
+|---|---|---|---|
+| **P62** — P2 TX | PropPlug **RX**, an **input** | ✅ **No** — high-Z receiver, a weak pull at most | ✅ **Yes**, once `DEBUG_PIN_TX` moves. The ROM drives P62 only during the serial window, and the SD lines are quiescent by then — the ROM releases P58–P61 to high-Z before opening it |
+| **P63** — P2 RX | PropPlug **TX**, an **output** | ⛔ **Yes** — a UART TX **idles HIGH and never stops driving** | ⛔ **No, while a PropPlug is attached.** An always-on *external* driver, for the whole session and not merely during download. This is the one case a start delay genuinely cannot reach, because our code is not what is driving. It needs the PropPlug unplugged, a jumper, or a switched stub |
+
+⚠ **And even where P62 is electrically free, it is the *worst* mirror pin available**, for a reason
+unrelated to all of the above: it carries **the PropPlug's RX input capacitance plus its cable** —
+plausibly **10–20 pF** against the ~5.5 pF a bare short stub sees. That makes P62's mirror the
+**slowest-edged channel in the set**, with the largest `Δm` *and* the worst §4.2 Schmitt-asymmetry
+contribution. **U6's swap cancels the `Δm`; it does not fix the degraded edge rate.**
+
+⭐ **Capacitance therefore ranks the candidates the same way the capture window already did:**
+
+```
+    P52–P55  (bare, short, matched)   >   P56/P57  (+1.5 pF gate input)   >   P62  (+ cable)
+    P63  — unusable while a PropPlug is attached
+```
+
+**Two independent reasons converging on P52–P55 (§10.5.1).**
 
 > **An earlier revision claimed boot-time flash/SD traffic would corrupt the download. That was
 > wrong** — during the ROM's boot attempt nothing is downloading yet, and by the time the serial
