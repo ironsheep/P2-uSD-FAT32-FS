@@ -15924,3 +15924,74 @@ arm.
 | Brief validation | **ACCEPTED; its readout was unreachable from the arm specified** (§4) |
 
 **NEXT CARD: retain `$0000_0F14`, seated.**
+
+---
+
+# BENCH SESSION 84 — ⭐⭐⭐ **MISO IS OBSERVABLE AND THE CAPTURE IS PROVEN. ch 2 ROSE 26 → 535 WHEN THE DATA ROSE 0 → 4_095. AND THE BURST IS IN CS CYCLE 1.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **Gigastone "Camera Plus" 64GB, VIOLET,
+`$0000_0F14`**, seated. Compiler **PNut-TS v1.55.4**. Buildable `be0b25a`, driver `3765b2b`,
+roster `ca56c83`. Jumper at P55, not moved; no launch delay. Tree clean.
+**Writes: one sector, `$AA` × 512 to LBA `100_000`, RAW mode — the sanctioned scratch LBA.**
+
+## 1. ⭐⭐ Predicted and observed, from one download each
+
+| arm | non-zero bytes | bit transitions (**predicted**) | **ch 2 observed** |
+|---|---|---|---|
+| control, blank sector | 0 of 512 | **0** | **26** |
+| `PATTERN_LBA`, `ARM_CS1` | **512 of 512** | **4_095** | **535** |
+| `PATTERN_LBA`, `ARM_CS2` | 512 of 512 | 4_095 | **4** |
+
+**ch 2 rose from 26 to 535 — a factor of 20.6 — driven entirely by what was in the sector.**
+
+**Your pre-registered reading fires: MISO IS OBSERVABLE AND THE CAPTURE IS PROVEN.**
+
+## 2. ⭐ The aliasing arithmetic confirms it quantitatively
+
+The data phase is 4_096 bits × 14 sysclks = 57_344 sysclks = **896 samples at 1:64**. `$AA` is
+`%1010_1010`, so MISO toggles **every bit** — a 28-sysclk period sampled every 64 sysclks, i.e.
+**2.29 periods per sample**: heavily aliased, effectively random phase.
+
+```
+535 transitions / ~896 samples = 0.60 transitions per sample
+```
+
+**A randomly-phased square wave sampled below Nyquist yields ~0.5 transitions per sample.**
+Observed 0.60. **That is the signature of a continuously toggling line, at the right magnitude,
+in the right span.** Not "some activity" — the expected value.
+
+## 3. ⭐ And it answers the anchor question: the burst is in CS cycle 1
+
+`ARM_CS1` sees **535**; `ARM_CS2` sees **4**, with identical data (512 of 512, 4_095 predicted).
+**The data phase lies in the window opening at the FIRST CS fall and is absent from the one
+opening at the second.**
+
+With session 62's census of exactly two CS cycles and session 81's finding that a third fall never
+arrives, **the burst is in cycle 1** — which is what twelve sessions were trying to locate.
+
+## 4. The flag is proven by behaviour, not by size
+
+You offered the build sizes as proof `-D PATTERN_LBA` took. **The behavioural evidence is
+stronger and is in the transcript**: the banner `*** PATTERN WRITTEN: $AA x 512 to LBA 100_000 ***`
+printed, and **non-zero bytes went 0 → 512 of 512** in the same run. A size differential says the
+binary changed; this says the write happened and the card returned it.
+
+**And predicted and observed now come from one download** — my session-83 pairing caveat is
+retired.
+
+## 5. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `3765b2b` / `ca56c83` / **`be0b25a`** |
+| Compiler | **PNut-TS v1.55.4** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **3**, one per arm |
+| Writes | **one sector, `$AA` × 512, LBA `100_000`, RAW mode** — no format, no FAT/dir touched |
+| Card state | healthy, `$0000_0F14` seated |
+| Hard stops raised | **0** |
+| Bounce count | **2**, unchanged |
+| Brief validation | **ACCEPTED** — and putting the sector analysis in both paths is what makes §1 a single-run pairing instead of a cross-run inference |
+
+**NEXT CARD: retain `$0000_0F14`, seated.** LBA `100_000` now holds `$AA` × 512 rather than zeros.
