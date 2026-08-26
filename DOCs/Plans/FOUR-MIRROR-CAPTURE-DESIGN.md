@@ -1129,42 +1129,68 @@ Verified against `p2kbSpin2SpecialConfigurationSymbols`:
 | `DEBUG_BAUD` | `DOWNLOAD_BAUD` (2 M) | *"May need `DEBUG_DELAY` if slower than `DOWNLOAD_BAUD`"* |
 | `DEBUG_DELAY` | 0 | startup delay in ms — gives the second capture port time to settle |
 
-#### 10.6.2 ⛔ The interaction that will bite first: contention during boot
+#### 10.6.2 The boot-time worry, decomposed — most of it is not a worry
 
-The obvious worry is that the PropPlug is still attached after download. That part is manageable:
+An earlier revision of this section claimed that boot-time flash/SD traffic would corrupt the
+download. **Stephen pushed back that a driver start delay disposes of it, and he is right about most
+of it.** Splitting the timeline shows exactly which part survives:
 
-- **P62** is the P2's TX *output*. Afterwards we make it an input; the PropPlug's RX is a receiver,
-  so it merely adds a little load and receives garbage. **Tolerable.**
-- **P63** is worse — **a UART TX idles HIGH and drives it actively.** The PropPlug would hold P63
-  high and swamp any mirrored signal. Resistive coexistence is arithmetically possible (≈1 kΩ in the
-  PropPlug TX line puts a mirrored low at ≈0.55 V, under `VIL` = 0.8 V, and 1 kΩ into ~10 pF is
-  ~2–3 % of a 2 Mbaud bit) —
+| phase | what is happening | is the mirror a problem? |
+|---|---|---|
+| **A — ROM boot attempt** (flash or SD), before the serial window | ROM actively drives P58–P61 | ✅ **No.** Traffic appears on the mirror, but **nothing is downloading yet**, so there is nothing to corrupt |
+| **B — serial window / download** | ROM transmits on P62; PropPlug drives P63 | ⚠ **The only real one** — see below |
+| **C — our code runs** | we own every pin | ✅ **No.** A start delay or a `WRPIN` at entry handles it completely |
 
-⛔ **— but that is not the failure that matters. The real one runs the other way.**
+> **So the concern was mis-stated.** It is **not** "boot traffic corrupts the download" (phase A) and
+> it is **not** anything a delay in our code could reach (phase C — our code is not running yet).
+> **What survives is narrower and has a different cause.**
 
-**During boot, P58–P61 are actively driven by the ROM** — they are the flash *and* microSD pins, and
-the boot loader uses them for flash boot or SD boot. So a mirror stub tying an SD signal to P63
-**injects boot-time flash/SD traffic straight onto the download RX line.** The download would be
-corrupted before our code ever runs, and the symptom — an intermittent, boot-mode-dependent download
-failure — points nowhere near the mirror.
+#### 10.6.3 ⚠ What actually survives — phase B, and it is about always-on drivers
 
-> ⭐ **Conclusion: the P62/P63 mirror stubs must be ISOLATED during boot, not resistively shared.**
-> A series resistor is not sufficient. This is the item that would consume the first attempt if it
-> were not written down.
+During the serial window, **both pins are being driven by something we do not control:**
 
-#### 10.6.3 The fix, and an automatable version of it
+- **P62** is the ROM's TX **output**. A 100 Ω mirror tie to an SD net fights it. If that net is
+  *actively driven high* by another P2 pad (100 Ω) the divider puts P62 at
+  `3.3 × 100/300 ≈ 1.1 V` — squarely in the forbidden band between `VIL` 0.8 V and `VIH` 2.0 V, so
+  the host sees corrupted responses. If the net is only **weakly pulled**, the ROM's driver wins
+  easily and nothing happens.
+- **P63** is driven by the **PropPlug's TX, which idles HIGH and never stops driving.** That is an
+  external, always-on driver. No delay, no `WRPIN`, and nothing our code does can reach it.
 
-**Minimum:** a jumper or switch that connects the two upper mirror stubs **only after download**.
-Works, but it is a manual step per run — which breaks the automated `run_test.sh` loop the bench
-depends on.
+**Neither is a boot-*traffic* problem. Both are an active-driver problem, and only P63's is structural.**
 
-⭐ **Better: let the P2 close the switch itself.** A dual analog switch (74LVC1G66-class, or a
-`74CBTLV` bus switch) in the two mirror stubs, its enable driven by **one spare P2 pin**. Boot runs
-with the stubs open; our code closes them after the debug stream has moved. **No manual step, fully
-automatable, and it costs one pin and one small part.**
+#### 10.6.3.1 ⭐ The resolution: choose the assignment so nothing contends — three mirrors, no switch
 
-This also disposes of the PropPlug-TX problem entirely — with the stub open during boot and the
-capture moved elsewhere afterwards, P63 never has to arbitrate between two drivers.
+**P63 is the only pin that needs hardware. So do not use P63.**
+
+Three mirrors is the certification minimum (§10.6.5), and three are available without touching the
+PropPlug at all:
+
+| mirror pin | signal | why it is safe |
+|---|---|---|
+| **P56** | SCK | free pin, `74LVC2G04` input only |
+| **P57** | MOSI | free pin — ⭐ this is the **U2 known-answer control**, the gate that was missing |
+| **P62** | **MISO** | ⭐ MISO is a P2 **input**, driven by the card. With CS deasserted the card's DO is **high-Z and only weakly pulled up** — and a weak pull-up **loses to the ROM's TX driver**, so the download is clean |
+| ~~P63~~ | — | **not used.** The PropPlug problem disappears with it |
+
+**CS is dropped**, which costs nothing: transaction framing already comes from the software trigger
+(§3), not from a CS channel.
+
+> ⭐ **This removes the analog switch, the PropPlug modification, and the manual step.** All that
+> remains is relocating `DEBUG_PIN_TX` and making P62 an input once our code starts — which is
+> exactly the "simple driver start delay" Stephen described. **`DEBUG_PIN_RX` need not move at all**;
+> it is only used for PC→P2 interaction, which our headless capture does not use, so leaving it on
+> P63 is harmless.
+
+**The one residual risk, and it is cheap to settle:** the safety of P62 rests on the SD net being
+only *weakly* pulled during the serial window. **If a boot-time SD attempt leaves CS asserted, the
+card would be actively driving DO** and the divider above applies. Two ways to settle it, and both
+should be done once:
+
+1. **Pick and record a boot mode** in which SD boot is not attempted (§10.5's source lists the DIP
+   combinations); a boot-mode change silently changes what is on P58–P61.
+2. **Measure it** — attempt a download with the P62 stub fitted, on a build that does nothing. If it
+   is clean across a dozen downloads and both card-present and card-absent, phase B is closed.
 
 #### 10.6.4 Tooling and visibility consequences
 
@@ -1193,13 +1219,12 @@ what gets us there without a flying wire.
 
 #### 10.6.6 Settle these on the first attempt
 
-1. **Does the ROM boot loader tolerate the stubs open?** It should — open stubs are simply absent —
-   but confirm the download is clean with the switch fitted and disabled.
-2. **Which boot mode?** DIP settings change whether flash or SD is driven during boot (§10.5's
-   source). Pick and record one; a boot-mode change silently changes what is on P58–P61 at boot.
-3. **Switch charge injection / on-resistance** adds to the stub's `R` and `C`, so it lands in
-   §5.4's residual. Measure it with the U6 swap rather than assuming it is negligible.
-4. **Prove the two-port harness first**, on a build that does nothing else.
+1. ⚠ **Prove the two-port harness first**, on a build that does nothing else.
+2. ⚠ **Pick and record a boot mode**, and confirm a dozen clean downloads with the **P62 stub
+   fitted** — card present *and* card absent. That closes phase B (§10.6.3.1).
+3. **Confirm the fitted module** (§10.5) — on the 32MB variant none of this pin plan exists.
+4. If P63 is ever wanted after all, **only then** does the isolation switch discussion reopen; the
+   three-mirror plan is specifically designed to avoid needing it.
 
 ---
 
