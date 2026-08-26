@@ -15685,3 +15685,77 @@ contract to state explicitly. Still Stephen's to schedule: the **full re-parade*
 roster have moved repeatedly and **nothing is signed** — and the stale 590 total from that
 parade's own `ShowTestEndCounts()`, with the new `getWriteTimeout() == 1000` assertion as a
 tripwire to watch.
+
+---
+
+# BENCH SESSION 81 — ⛔ **THE REQUESTED READOUT IS NOT OBTAINABLE: THE HISTOGRAM TRACKS THE BUSIEST CHANNEL, AND THAT IS BIT 5 (SCK) — THE CORRUPTED ONE.** ⭐ **AND ARM_CS3 CANNOT ARM: THERE ARE ONLY TWO CS FALLS.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **Gigastone "Camera Plus" 64GB, VIOLET,
+`$0000_0F14`**, seated, untouched. Compiler **PNut-TS v1.55.4**. Driver **`3765b2b`**, roster
+`ca56c83`. Jumper at P55, not moved. No launch delay taken. Read-only, no writes. Tree clean.
+
+## 1. ⛔ Bit 2 is not in the output, and cannot be
+
+The brief: *"READ THE 64-BLOCK HISTOGRAM ON BIT 2 (MISO) — that is the whole readout."*
+
+**The instrument does not print per-bit data.** It prints one `busiest ch=` and one histogram, and
+the histogram is computed for a **single channel passed in as `ch`** (`:1752-1760`) — which is the
+**busiest** channel, not a chosen one. There are no `bit N (P…)` lines in any of the three logs.
+
+**In both runs that captured, `busiest ch = 5`.** Bit 5 is **SCK** — the channel sessions 71 and
+75 established cannot be trusted, because its `P_TRANSITION` smart pin is live for the whole
+transaction and is never disabled. **So every histogram below is of the corrupted channel**, and
+none of them answers the question asked.
+
+Bit 2 is only readable from the raw dumps, 24 bytes at a time: at `+0` the 8-pin bytes are
+`$2B $2B $0B $0B $2B …`, and **bit 2 is 0 in both `$2B` and `$0B`** — MISO flat across that
+window. That is 24 bytes of 32_768 and is not a histogram.
+
+**To answer the brief the histogram has to be pinned to a channel rather than following the
+busiest.**
+
+## 2. ⭐ ARM_CS3 never armed — and that is a real finding, not a flat result
+
+| arm | `CS_ARM_NTH` | STAGE | non-sentinel | busiest ch | transitions |
+|---|---|---|---|---|---|
+| default | 1 | **4** | **32_768** of 32_768 | 5 | 152 |
+| `ARM_CS2` | 2 | **4** | **32_768** of 32_768 | 5 | 28 |
+| `ARM_CS3` | 3 | **1** | **0** | −1 | 0 |
+
+**`ARM_CS3` shows `STAGE=1` with `non-sentinel=0` — the buffer is untouched and the streamer never
+ran.** That is **not** "flat"; it is **unarmed**. The third CS fall never arrived.
+
+**This corroborates session 62's per-cycle census independently: `CS CYCLES SEEN: 2`.** Two CS
+falls per transaction, so **a three-way discriminator has only two usable arms by construction** —
+`ARM_CS3` can never fire on this driver's read path, whatever the window.
+
+**Reporting it distinctly matters:** an unarmed capture and an armed-but-idle capture look alike in
+a totals column and mean opposite things.
+
+## 3. What the two armed runs did show — on the corrupted channel, so carried as context only
+
+```
+CS_ARM_NTH = 1 : blocks 0,1,2,3,5,6 non-zero (30, 30, 32, 23, 7, 30) — 152 total
+CS_ARM_NTH = 2 : block 0 only (28)                                   —  28 total
+```
+
+Both `STAGE=4` with full buffers, so the captures themselves ran. **I am not drawing a conclusion
+from these** — they are bit 5, and bit 5 is the channel this campaign has already proved
+unreadable through a live smart pin.
+
+## 4. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | **`3765b2b`** / `ca56c83` / `3765b2b` — **driver moved** |
+| Compiler | **PNut-TS v1.55.4** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **3**, read-only, `readSectorRaw` only |
+| Writes | **none** · jumper not moved · no launch delay taken |
+| Card state | healthy, `$0000_0F14` seated |
+| Hard stops raised | **0** |
+| Bounce count | **2**, unchanged |
+| Brief validation | **ACCEPTED, but its readout is unreachable in this build** (§1) |
+
+**NEXT CARD: retain `$0000_0F14`, seated.**
