@@ -69,7 +69,7 @@ writeBuffer     BYTE    0[BUFFER_SIZE]
 readBuffer      BYTE    0[BUFFER_SIZE]
 readBuffer_guard BYTE   0[16]
 
-PUB go() | result, handle, bytesRead, matchCount, mismatchCount, retryCount, lastRecvCRC, lastCalcCRC, lastSentCRC, matchBefore, matchAfter, cmd13val, cmd13err, dummyCRC, bRemounted
+PUB go() | result, handle, bytesRead, matchCount, mismatchCount, retryCount, lastRecvCRC, lastCalcCRC, lastSentCRC, matchBefore, matchAfter, cmd13val, cmd13err, dummyCRC, bRemounted, busyMs, busyPolls, busyTO
 '' Main entry point for CRC diagnostic regression tests
 
     debug(" ")
@@ -316,6 +316,64 @@ PUB go() | result, handle, bytesRead, matchCount, mismatchCount, retryCount, las
     cmd13err := sd.getLastCMD13Error()
     debug("   Last CMD13 error: $", uhex_(cmd13err))
     utils.evaluateSingleValue(cmd13err, @"CMD13 error", 0)
+
+    ' ======================================================================
+    ' TEST GROUP: Write busy instrumentation (the healthy limb)
+    ' ======================================================================
+    ' PROGRAMMING-WEDGE-MECHANISM.md section 8.2: no threshold ships on the
+    ' pathological limb alone. This is the HEALTHY limb -- what a normal write's
+    ' busy period looks like on a working card -- and it rides free on a write
+    ' this suite already performs.
+    '
+    ' The instrumentation is a MEASUREMENT ENABLER, not the wedge fix. The timeout
+    ' value, the exit behaviour and the -9 latch are all still undecided and are to
+    ' be decided FROM these numbers. What is asserted here is only that the
+    ' recording works and is self-consistent.
+    utils.startTestGroup(@"Write Busy Instrumentation")
+
+    ' Test: a normal write records a real busy period, not a timeout
+    ' The DIRECTION of the timed-out flag is the point. A healthy write must end
+    ' by the card releasing MISO; if this ever reports a timeout on the regression
+    ' card, the busy ceiling has become too tight for ordinary traffic.
+    utils.startTest(@"healthy write ends by release, not by timeout")
+    handle := sd.createFileNew(@crcTestFile3)
+    if handle < 0
+        sd.deleteFile(@crcTestFile3)
+        handle := sd.createFileNew(@crcTestFile3)
+    if handle < 0
+        debug("   createFileNew failed: ", sdec_(handle), " -- busy limb not exercisable")
+        utils.evaluateBool(false, @"write handle obtained", true)
+    else
+        sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)
+        sd.closeFileHandle(handle)
+        busyMs    := sd.debugGetLastBusyMs()
+        busyPolls := sd.debugGetLastBusyPolls()
+        busyTO    := sd.debugGetLastBusyTimedOut()
+        debug("   busy: ", udec_(busyMs), " ms over ", udec_(busyPolls), ...
+              " polls, timedOut=", udec_(busyTO))
+        utils.setCheckCountPerTest(3)
+        utils.evaluateSubValue(busyTO, @"card released MISO (not a timeout)", 0)
+        utils.evaluateSubBool(busyPolls > 0, @"at least one poll recorded", true)
+        utils.evaluateSubBool(busyMs <= sd.getWriteTimeout(), @"duration within the ceiling", true)
+        utils.showSubTestResults()
+
+    ' Test: the ceiling is settable, and settable BOTH ways
+    ' Section 8.1 cannot be measured without raising this ceiling, so the knob has
+    ' to work -- and both limbs are checked, because a setter that ignores its
+    ' argument passes a one-sided test. Restored via remount, which re-parses CSD.
+    utils.startTest(@"debugSetWriteTimeout moves the ceiling in both directions")
+    utils.setCheckCountPerTest(3)
+    sd.debugSetWriteTimeout(1000)
+    utils.evaluateSubValue(sd.getWriteTimeout(), @"raised to 1000 ms", 1000)
+    sd.debugSetWriteTimeout(250)
+    utils.evaluateSubValue(sd.getWriteTimeout(), @"lowered to 250 ms", 250)
+    sd.debugSetWriteTimeout(0)                                                  ' below the floor: ignored
+    utils.evaluateSubValue(sd.getWriteTimeout(), @"0 ignored, still 250 ms", 250)
+    utils.showSubTestResults()
+
+    ' Restore the CSD-derived ceiling before anything else writes.
+    sd.unmount()
+    sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
 
     ' ======================================================================
     ' Cleanup and Summary

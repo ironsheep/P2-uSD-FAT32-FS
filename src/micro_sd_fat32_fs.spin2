@@ -1011,6 +1011,14 @@ DAT  ' ---- Singleton Control ----
         card_max_speed_hz                       LONG    0                        ' Maximum speed from CSD TRAN_SPEED (Hz)
         card_read_timeout_ms                    LONG    100                      ' Read timeout in ms (from CSD or spec default)
         card_write_timeout_ms                   LONG    500                      ' Write timeout in ms (from CSD or spec default)
+        ' BUSY-DURATION INSTRUMENTATION (2026-08-26). Two LONGs, ZERO bus time --
+        ' they record what waitBusyComplete() already observes. This is the
+        ' MEASUREMENT ENABLER for PROGRAMMING-WEDGE-MECHANISM.md section 8.1, not
+        ' the fix: the timeout value, the exit behaviour and the -9 latch are all
+        ' still undecided and must be decided FROM these numbers, not before them.
+        last_busy_ms                            LONG    0                        ' ms the last write busy period lasted (or the timeout)
+        last_busy_polls                         LONG    0                        ' MISO poll count across that period
+        last_busy_timed_out                     LONG    0                        ' 1 = the period ended at the ceiling, not by release
         card_erase_block_sectors                LONG    128                      ' Erase block size in sectors (from CSD SECTOR_SIZE+1; default 128 = SDHC)
 
         ' PER-COG ERROR STORAGE (for thread-safe error reporting)
@@ -3265,6 +3273,62 @@ PUB debugGetTxWypinEarly() : enabled
 
   enabled := tx_wypin_early
 
+
+PUB debugSetWriteTimeout(ms)
+'' DIAGNOSTIC ONLY: override the write busy-wait ceiling, in milliseconds.
+''
+'' *** THIS IS A MEASUREMENT ENABLER, NOT A FIX. *** The driver ships 500 ms and
+'' that default is unchanged. PROGRAMMING-WEDGE-MECHANISM.md section 8.1 states
+'' the problem plainly: we have never measured how long a failing card actually
+'' stays busy, BECAUSE WE STOP ASKING AT EXACTLY THE MOMENT THE SPEC SAYS NOT TO.
+'' Every "the write failure is the card" conclusion so far was drawn from inside
+'' the window this knob exists to widen.
+''
+'' Raise the ceiling, run the write, then read debugGetLastBusyMs(). If the card
+'' releases at any duration, the wedge was OURS. If it never releases at 1 s, 5 s,
+'' 30 s, the card is genuinely gone. THE TIMEOUT VALUE, THE EXIT BEHAVIOUR AND THE
+'' -9 LATCH ARE ALL TO BE DECIDED FROM THAT NUMBER, not before it.
+''
+'' Also overrides the SDSC R2W_FACTOR-derived value. Reset by the next mount()
+'' or initCardOnly(), which re-parses the CSD.
+''
+'' @param ms - ceiling in milliseconds; values below 1 are ignored
+
+  if ms >= 1
+    card_write_timeout_ms := ms
+
+PUB debugGetLastBusyMs() : ms
+'' DIAGNOSTIC ONLY: milliseconds the most recent write busy period lasted.
+''
+'' *** READ debugGetLastBusyTimedOut() BEFORE INTERPRETING THIS. *** If the period
+'' ended at the ceiling this is the CEILING, not the card's busy time -- we stopped
+'' asking, so the card's real duration is unknown and strictly greater. Reporting
+'' it as a busy time would be the exact error this instrumentation exists to end.
+''
+'' @returns ms - duration in milliseconds
+
+  ms := last_busy_ms
+
+PUB debugGetLastBusyPolls() : polls
+'' DIAGNOSTIC ONLY: MISO poll count across the most recent write busy period.
+''
+'' Cross-checks debugGetLastBusyMs() against a second, independent quantity: at a
+'' known SPI rate the polls imply a duration, so a disagreement between the two
+'' means one of them is measuring something else.
+''
+'' @returns polls - number of $FF poll bytes sent
+
+  polls := last_busy_polls
+
+PUB debugGetLastBusyTimedOut() : flag
+'' DIAGNOSTIC ONLY: did the most recent write busy period end at the ceiling?
+''
+'' 1 = we stopped asking (debugGetLastBusyMs() is the ceiling, not the card).
+'' 0 = the card released MISO (debugGetLastBusyMs() is a real busy duration).
+''
+'' @returns flag - 1 if the period hit the timeout, 0 if the card released
+
+  flag := last_busy_timed_out
 
 PUB debugSetTxPadRuleEnabled(enabled)
 '' DIAGNOSTIC ONLY: enable/disable the hp-aware TX phase-cliff rule.
@@ -9369,7 +9433,7 @@ PRI waitDataResponse() : response | timeout, resp
       DEBUG[CH_RECOVER]("  [waitDataResponse] TIMEOUT")
       quit
 
-PRI waitBusyComplete() : status | timeout, resp
+PRI waitBusyComplete() : status | timeout, resp, started, polls
 ' Wait for card to finish programming - polls until MISO returns $FF (not busy).
 ' Timeout: Uses card_write_timeout_ms from CSD (500 ms for SDHC -- 2x the spec's
 ' 250 for margin; calculated and clamped for SDSC). See getWriteTimeout().
@@ -9382,15 +9446,27 @@ PRI waitBusyComplete() : status | timeout, resp
   ' v1.5.3: GETMS-based deadline (was GETCT-based, overflowed at low sysclk
   ' for SDSC's spec'd long write timeouts up to 30s)
   status := E_TIMEOUT                                                           '  default: timeout
-  timeout := GETMS() + card_write_timeout_ms                                    ' CSD-based timeout (ms)
+  started := GETMS()
+  timeout := started + card_write_timeout_ms                                    ' CSD-based timeout (ms)
+  polls := 0
+  last_busy_timed_out := 0
   repeat
     resp := sp_transfer_8($FF)
+    polls++
     if resp == $FF                                                              ' Card released MISO = done
       status := 0
       quit
     if GETMS() - timeout > 0
+      last_busy_timed_out := 1
       DEBUG[CH_RECOVER]("  [waitBusyComplete] TIMEOUT - card still busy")
       quit
+  ' Record what we just watched. Costs no bus time and answers the question the
+  ' campaign has never been able to ask: HOW LONG WAS THE CARD ACTUALLY BUSY.
+  ' Note the asymmetry deliberately preserved -- on timeout this is the CEILING,
+  ' not the card's busy time, because we stopped asking. Section 8.1 exists to
+  ' widen that ceiling and find out.
+  last_busy_ms    := GETMS() - started
+  last_busy_polls := polls
 
 PRI sendStopTransmission() : status | resp, idx, timeout
 ' Send CMD12 to stop multi-block operation - terminates multi-block read/write.
