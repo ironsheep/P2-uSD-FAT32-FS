@@ -269,6 +269,16 @@ echo ""
 # CHECK 4 -- the size-delta gate.
 # *** IF THE PRODUCTION AND INSTRUMENTED BUILDS ARE THE SAME SIZE, THE GATING
 # IS NOT REAL. *** Proven-capable: DEBUG[] elision shows as ~90 KB vs ~94 KB.
+#
+# TWO PAIRS, and the second is the one that can actually fail. The first pair
+# (core-only vs SD_INCLUDE_ALL) is dominated by RAW/REGISTERS/SPEED/DEBUG, so it
+# reports a large delta whatever the newest flag does -- it would have passed
+# unchanged if SD_INCLUDE_INSTRUMENT had been minted and then gated nothing at
+# all. That is a gate that cannot go red, which is not a gate. The second pair
+# holds every other flag fixed and moves ONLY the instrument flag, so its delta
+# is the instrument surface and nothing else. A0.4 gate 2 asks for exactly this
+# comparison ("compile production and instrumented and diff"); until 2026-08-26
+# the heading claimed it and the code did not do it.
 # ---------------------------------------------------------------------------
 echo -e "${CYAN}4. Size-delta gate -- production vs instrumented${NC}"
 
@@ -307,6 +317,26 @@ FIXEOF
             findings=$((findings + 1))
         else
             echo -e "  ${GREEN}core-only $prod_sz B vs SD_INCLUDE_ALL $inst_sz B -- delta $((inst_sz - prod_sz)) B. Gating is real.${NC}"
+        fi
+
+        # --- pair 2: DEBUG vs DEBUG+INSTRUMENT -- isolates the instrument flag ---
+        dbg_sz=""; ins_sz=""
+        if ( cd "$TMP" && pnut-ts -DSD_INCLUDE_DEBUG -I "$ROOT/src/" audit_fixture.spin2 >/dev/null 2>&1 ); then
+            dbg_sz=$(wc -c < "$TMP/audit_fixture.bin" | tr -d ' ')
+        fi
+        if ( cd "$TMP" && pnut-ts -DSD_INCLUDE_DEBUG -DSD_INCLUDE_INSTRUMENT -I "$ROOT/src/" audit_fixture.spin2 >/dev/null 2>&1 ); then
+            ins_sz=$(wc -c < "$TMP/audit_fixture.bin" | tr -d ' ')
+        fi
+        if [[ -z "$dbg_sz" || -z "$ins_sz" ]]; then
+            echo -e "  ${YELLOW}UNCLASSIFIED -- could not build the DEBUG / DEBUG+INSTRUMENT pair.${NC}"
+            echo -e "  ${YELLOW}This is NOT a pass; the instrument flag's own gate is unproven.${NC}"
+            findings=$((findings + 1))
+        elif [[ "$dbg_sz" -eq "$ins_sz" ]]; then
+            echo -e "  ${RED}SD_INCLUDE_INSTRUMENT changes nothing ($dbg_sz bytes both ways)${NC}"
+            echo -e "  ${RED}-- THE INSTRUMENT GATE IS NOT REAL.${NC}"
+            findings=$((findings + 1))
+        else
+            echo -e "  ${GREEN}DEBUG $dbg_sz B vs DEBUG+INSTRUMENT $ins_sz B -- delta $((ins_sz - dbg_sz)) B. Instrument gate is real.${NC}"
         fi
     fi
 fi

@@ -26,7 +26,8 @@
 '   #pragma exportdef SD_INCLUDE_SPEED      ' High-speed mode control (requires SD_INCLUDE_REGISTERS)
 '
 '   Diagnostic features:
-'   #pragma exportdef SD_INCLUDE_DEBUG      ' Debug/diagnostic methods & CRC getters
+'   #pragma exportdef SD_INCLUDE_DEBUG      ' Debug/diagnostic methods & CRC getters (OBSERVE)
+'   #pragma exportdef SD_INCLUDE_INSTRUMENT ' Characterization knobs (ALTER) -- implies SD_INCLUDE_DEBUG
 '   #pragma exportdef SD_INCLUDE_STACK_CHECK ' Worker cog stack depth measurement
 '   SD_INCLUDE_STACK_REPORT: measurement-build flag, normally injected by the tools
 '   as a compile-line define (-D SD_INCLUDE_STACK_REPORT), not a pragma. Implies
@@ -35,6 +36,14 @@
 '
 '   Test features:
 '   #pragma exportdef SD_INCLUDE_TEST_HOOKS ' Fault injection: make sector I/O fail on purpose
+'
+'   SD_INCLUDE_INSTRUMENT is the middle of three points on one axis: DEBUG methods
+'   OBSERVE state the driver already computes and are safe to ship; INSTRUMENT methods
+'   ALTER what the driver does (sample edge, streamer phase, busy limits, CMD13 policy,
+'   speed ceiling) and are not; TEST_HOOKS methods BREAK an operation on purpose. A
+'   mis-set instrument knob does not raise an error, it corrupts a sector silently --
+'   which is why altering is not on the flag a product may carry. Placement rule and
+'   the two-question test: DOCs/CONDITIONAL-COMPILATION-GUIDE.md.
 '
 '   SD_INCLUDE_TEST_HOOKS is deliberately NOT implied by SD_INCLUDE_DEBUG. A debug
 '   build is a legitimate production-diagnostic build that a user may ship enabled;
@@ -68,6 +77,15 @@
 #endif
 #ifndef SD_INCLUDE_TEST_HOOKS
 #define SD_INCLUDE_TEST_HOOKS
+#endif
+#ifndef SD_INCLUDE_INSTRUMENT
+#define SD_INCLUDE_INSTRUMENT
+#endif
+#endif
+
+#ifdef SD_INCLUDE_INSTRUMENT
+#ifndef SD_INCLUDE_DEBUG
+#define SD_INCLUDE_DEBUG
 #endif
 #endif
 
@@ -367,6 +385,9 @@ CON ' card WARNING flags -- things that are WRONG or DEGRADED about this card
   ' Write busy ceiling, one value for every card class. See parseTimeouts() for why
   ' 1000 and not 250, 500 or 30_000; measured against a real card in session 79.
   WRITE_TIMEOUT_MS     = 1_000
+  PRE_EDGE_HP_THRESH   = 5
+  ALIGN_OFFSET_DEFAULT = 5
+  TX_PAD_DEFAULT       = 4
 
   CW_NONE              = $00                                                  ' No warnings
   CW_CMD13_UNRELIABLE  = $01                                                  ' CMD13 probe failed at init; status checks disabled for this card
@@ -804,7 +825,6 @@ DAT  ' ---- Singleton Control ----
         cmd13_pre_capture                       BYTE    0[7]                     ' MISO bytes received DURING CMD13 command transmission (full-duplex)
         cmd13_capture                           BYTE    0[8]                     ' Raw bytes post-command: NCR gap $FFs, R1, STATUS, extra bytes
         cmd13_capture_len                       BYTE    0                        ' Position of first non-$FF byte in cmd13_capture (NCR gap length)
-        test_force_cmd13                        BYTE    FALSE                    ' Diagnostic: force CMD13 even on cards flagged unreliable
 
         ' PARAMETER BLOCK - Communication between API and worker cog
         pb_cmd                                  LONG    0                        ' Command (0 = idle/done)
@@ -888,8 +908,9 @@ DAT  ' ---- Singleton Control ----
         ' use pre-edge, preserving on-edge behavior at hp >= 6 (sysclk >= 255 MHz at
         ' 25 MHz target). Set by applySPISpeed; consumed by every WXPIN(_miso, ...) site.
         miso_wxpin                              LONG    %1_00111                 ' X value for MISO WXPIN (default on-edge)
+#ifdef SD_INCLUDE_INSTRUMENT
         sample_mode_override                    LONG    -1                       ' -1 = auto-by-hp, 0 = pre-edge, 1 = on-edge
-        pre_edge_threshold                      LONG    5                        ' hp <= this -> pre-edge in auto mode
+#endif
 
         ' S.3 -- Cached target SPI rate for debugOnClockChange() recompute path.
         ' applySPISpeed sets this on every call so debugOnClockChange() knows
@@ -918,7 +939,9 @@ DAT  ' ---- Singleton Control ----
         '
         ' Floor: align_delay must be >= 2 (cog needs at least 2 sysclks to execute
         ' WAITX before XINIT); the floor clamp engages in effectiveAlignDelay.
+#ifdef SD_INCLUDE_INSTRUMENT
         align_delay_offset                      LONG    5                        ' Signed integer; accepted range [-8, +16]
+#endif
 
         ' LAYOUT-INVARIANCE FIX (2026-08-12) -- TX streamer phase pad.
         ' tx_align_delay is the WAITX value between the SCK counter reset
@@ -954,17 +977,24 @@ DAT  ' ---- Singleton Control ----
         ' choice a user is entitled to make. THE DEFECT WAS REACHABLE AND SILENT
         ' (whole-sector write corruption), which is why it is now FIXED IN CODE by
         ' effectiveTxAlignDelay() rather than argued away in a comment.
+#ifdef SD_INCLUDE_INSTRUMENT
         tx_align_delay                          LONG    4                        ' Sysclks; sweep range [2, 2+2*hp]
+#endif
         ' DIAGNOSTIC ONLY (2026-08-25). Selects the WRITE path's SCK-start instruction
         ' order. 0 = shipped order, unchanged. 1 = the READ path's order, where WYPIN
         ' lands within the first base period after DIR-rise. See debugSetTxWypinEarly().
+#ifdef SD_INCLUDE_INSTRUMENT
         tx_wypin_early                          LONG    0
+#endif
 
         ' PRODUCTION SPEED BOUND (2026-08-18, Stephen: above-ceiling SPI is
         ' "diagnostic / developer only"). Consumed by clampUserSpeed at the
         ' CMD_SET_SPI_SPEED handler; set ONLY by debugSetOverspeedAllowed
         ' [SD_INCLUDE_DEBUG]. Zero = production behavior (clamped).
+#ifdef SD_INCLUDE_INSTRUMENT
         overspeed_allowed                       BYTE    0                        ' 1 = diagnostics may exceed the card ceiling
+        BYTE    0[3]                                                             ' keep the long grid identical in both configurations
+#endif
 
         ' FLOOR-CELL RULE ESCAPE (2026-08-18). The hp=4 rule in effectiveAlignDelay
         ' withholds positive align offsets at that cell because its passing band was
@@ -972,11 +1002,13 @@ DAT  ' ---- Singleton Control ----
         ' there would see every positive offset collapse to the same align value.
         ' This knob lets a characterization tool lift the rule to MEASURE the band;
         ' production keeps it. Set ONLY by debugSetAlignFloorRuleEnabled.
+#ifdef SD_INCLUDE_INSTRUMENT
         floor_rule_disabled                     BYTE    0                        ' 1 = apply offsets at hp=4 too (characterization)
         ' TX PHASE-CLIFF RULE (2026-08-26). Production keeps it. Set ONLY by
         ' debugSetTxPadRuleEnabled(), so a shmoo can sweep the raw pad unfiltered.
         tx_pad_rule_disabled                    BYTE    0                        ' 1 = use tx_align_delay verbatim
         BYTE    0[2]                                                             ' pad to long boundary
+#endif
 
         ' FILESYSTEM STATE (moved from VAR)
         fat_sec                                 LONG    0                        ' Starting sector of FAT
@@ -1014,7 +1046,9 @@ DAT  ' ---- Singleton Control ----
         card_mfr_id                             LONG    0                        ' Manufacturer ID from CID (byte 0)
         card_max_speed_hz                       LONG    0                        ' Maximum speed from CSD TRAN_SPEED (Hz)
         card_read_timeout_ms                    LONG    100                      ' Read timeout in ms (from CSD or spec default)
+#ifdef SD_INCLUDE_INSTRUMENT
         card_write_timeout_ms                   LONG    1_000                    ' Write busy ceiling in ms -- see WRITE_TIMEOUT_MS
+#endif
         ' BUSY-DURATION INSTRUMENTATION (2026-08-26). Two LONGs, ZERO bus time --
         ' they record what waitBusyComplete() already observes. This is the
         ' MEASUREMENT ENABLER for PROGRAMMING-WEDGE-MECHANISM.md section 8.1, not
@@ -1037,11 +1071,14 @@ DAT  ' ---- Singleton Control ----
         ' reachable ms ceiling fires only AFTER 1 ms has elapsed. Poll count is the
         ' fine axis -- the SAME 0-1 ms spans 134-187 polls -- so a poll limit lands
         ' mid-program deterministically where a time limit cannot land at all.
+#ifdef SD_INCLUDE_INSTRUMENT
         busy_poll_limit                         LONG    0                        ' >0 = abandon busy wait after N polls
         ' KEEP CS ON BUSY TIMEOUT (2026-08-26). Diagnostic only, default 0 = shipped
         ' behaviour. Section 7.4 item 4 proposes NOT deselecting at expiry; this
         ' exists so that proposal can be MEASURED before it is adopted.
         keep_cs_on_busy_timeout                 LONG    0                        ' 1 = leave CS asserted at busy timeout
+        cmd13_check_override                    LONG    0                        ' 0 = follow probe, +1 = force check, -1 = force skip
+#endif
         card_erase_block_sectors                LONG    128                      ' Erase block size in sectors (from CSD SECTOR_SIZE+1; default 128 = SDHC)
 
         ' PER-COG ERROR STORAGE (for thread-safe error reporting)
@@ -2805,7 +2842,11 @@ PUB getWriteTimeout() : ms
 ''
 '' @returns ms - Write timeout in milliseconds, as applied
 
+#ifdef SD_INCLUDE_INSTRUMENT
   ms := card_write_timeout_ms
+#else
+  ms := WRITE_TIMEOUT_MS
+#endif
 
 PUB eraseBlockSectors() : sectors
 '' Get erase block size in sectors as reported by the card's CSD SECTOR_SIZE field.
@@ -2968,16 +3009,6 @@ PUB getLastCMD13PreCapture(p_dest)
 
   bytemove(p_dest, @cmd13_pre_capture, 7)
 
-PUB setForceCmd13(enabled)
-'' Force CMD13 status checks even on cards flagged as unreliable.
-'' Diagnostic use only: overrides the cmd13_reliable flag so checkCardStatus()
-'' always sends CMD13. Use this to capture CMD13 byte streams on problem cards.
-'' Set to FALSE (or call clearTestErrors()) to restore normal behavior.
-''
-'' @param enabled - TRUE to force CMD13, FALSE to respect probe result
-
-  test_force_cmd13 := (enabled <> 0) ? TRUE : FALSE
-
 PUB getLastCMD18R1() : r1
 '' Get last CMD18 R1 response - returns the R1 byte from the most recent CMD18 (READ_MULTIPLE_BLOCK).
 '' $00 = accepted, non-zero = rejected (see R1 bit definitions).
@@ -3130,6 +3161,97 @@ PUB getCRCRetryCount() : count
 
   count := diag_crc_retries
 
+PUB debugGetEffectiveSampleMode() : mode
+'' DIAGNOSTIC ONLY: return the actual MISO WXPIN value currently in use (the X
+'' register value applied to the MISO smart pin). %1_00111 means on-edge,
+'' %0_00111 means pre-edge. Production applications must NOT call this.
+''
+'' @returns mode - the current miso_wxpin value (one of %1_00111 or %0_00111)
+
+  mode := miso_wxpin
+PUB debugGetCurrentHp() : hp
+'' DIAGNOSTIC ONLY: return the current SPI half-period in sysclks (the value
+'' the SCK P_TRANSITION smart pin uses for its base period). Equals spi_period.
+'' Production applications must NOT call this.
+''
+'' @returns hp - current half-period in sysclks
+
+  hp := spi_period
+PUB debugGetEffectiveAlignDelay() : delay
+'' DIAGNOSTIC ONLY: return the streamer-DMA align_delay value that will be
+'' used on the next streamer-driven sector transfer (Path B) -- the shared
+'' effectiveAlignDelay() computation, including the hp=4 floor-cell rule and
+'' the WAITX floor of 2. Production applications must NOT call this.
+''
+'' @returns delay - the effective WAITX value in sysclks
+
+  delay := effectiveAlignDelay()
+PUB debugGetStatusChecksSkipped() : count
+'' DIAGNOSTIC ONLY: how many times post-write status verification was SKIPPED.
+''
+'' checkCardStatus() sends CMD13, which Physical Layer 7.2.4 names as the only way
+'' to learn about errors "detected during programming only" -- address out of range,
+'' write protect violation. The data-response token checks CRC and a general write
+'' error, and nothing else, so $05 is NOT proof a write landed.
+''
+'' *** ON A CARD FLAGGED CW_CMD13_UNRELIABLE THE CHECK IS SKIPPED AND writeSector()
+'' RETURNS SUCCESS ANYWAY. *** A non-zero count here means that many writes reported
+'' success WITHOUT the spec-designated verification behind them.
+''
+'' This getter does not fix that -- the remedy is open, because "skip the check" is
+'' the one option that cannot be right and read-back compare is expensive. It makes
+'' the skip COUNTABLE instead of invisible, which is the part that needed no decision.
+''
+'' @returns count - skipped verifications since the last mount/initCardOnly
+
+  count := status_checks_skipped
+PUB debugGetLastBusyMs() : ms
+'' DIAGNOSTIC ONLY: milliseconds the most recent write busy period lasted.
+''
+'' *** READ debugGetLastBusyTimedOut() BEFORE INTERPRETING THIS. *** If the period
+'' ended at the ceiling this is the CEILING, not the card's busy time -- we stopped
+'' asking, so the card's real duration is unknown and strictly greater. Reporting
+'' it as a busy time would be the exact error this instrumentation exists to end.
+''
+'' @returns ms - duration in milliseconds
+
+  ms := last_busy_ms
+PUB debugGetLastBusyPolls() : polls
+'' DIAGNOSTIC ONLY: MISO poll count across the most recent write busy period.
+''
+'' Cross-checks debugGetLastBusyMs() against a second, independent quantity: at a
+'' known SPI rate the polls imply a duration, so a disagreement between the two
+'' means one of them is measuring something else.
+''
+'' @returns polls - number of $FF poll bytes sent
+
+  polls := last_busy_polls
+PUB debugGetLastBusyTimedOut() : flag
+'' DIAGNOSTIC ONLY: did the most recent write busy period end at the ceiling?
+''
+'' 1 = we stopped asking (debugGetLastBusyMs() is the ceiling, not the card).
+'' 0 = the card released MISO (debugGetLastBusyMs() is a real busy duration).
+''
+'' @returns flag - 1 if the period hit the timeout, 0 if the card released
+
+  flag := last_busy_timed_out
+PUB debugGetEffectiveTxAlignDelay() : pad
+'' DIAGNOSTIC ONLY: return the pad the next write-path streamer burst will
+'' actually use, after the hp-aware rule and the WAITX floor.
+''
+'' Differs from debugGetTxAlignDelay(), which returns the CONFIGURED value.
+'' At hp=5 the configured 4 reports here as 6.
+''
+'' @returns pad - effective WAITX pad in sysclks
+
+  pad := effectiveTxAlignDelay()
+
+#endif                                                  ' SD_INCLUDE_DEBUG (read-only diagnostic getters)
+
+CON ' ---- Characterization instrument [SD_INCLUDE_INSTRUMENT] ----
+
+#ifdef SD_INCLUDE_INSTRUMENT
+
 PUB setCRCValidation(enabled)
 '' Enable/disable CRC validation for sector reads.
 '' When enabled, each sector read validates CRC and updates match/mismatch counts.
@@ -3137,8 +3259,15 @@ PUB setCRCValidation(enabled)
 '' @param enabled - TRUE (non-zero) enables CRC checking, FALSE (0) disables
 
   diag_crc_enabled := (enabled <> 0) ? 1 : 0
+PUB setForceCmd13(enabled)
+'' Force CMD13 status checks even on cards flagged as unreliable.
+'' Diagnostic use only: overrides the cmd13_reliable flag so checkCardStatus()
+'' always sends CMD13. Use this to capture CMD13 byte streams on problem cards.
+'' Set to FALSE (or call clearTestErrors()) to restore normal behavior.
+''
+'' @param enabled - TRUE to force CMD13, FALSE to respect probe result
 
-#ifdef SD_INCLUDE_DEBUG
+  cmd13_check_override := (enabled <> 0) ? 1 : 0
 
 PUB debugSetSampleMode(mode)
 '' DIAGNOSTIC ONLY: select MISO sample mode for the smart-pin direct (Path A)
@@ -3172,7 +3301,7 @@ PUB debugSetSampleMode(mode)
     0:        miso_wxpin := %0_00111
     1:        miso_wxpin := %1_00111
     other:                                                                  '  -1 = auto
-      if spi_period <= pre_edge_threshold
+      if spi_period <= PRE_EDGE_HP_THRESH
         miso_wxpin := %0_00111
       else
         miso_wxpin := %1_00111
@@ -3180,47 +3309,6 @@ PUB debugSetSampleMode(mode)
   ' WXPIN is safe to write while the smart pin is running (DIR=1) per
   ' p2kbArchSmartPins live-update behavior.
   WXPIN(miso, miso_wxpin)
-
-PUB debugSetPreEdgeThreshold(hp_thresh)
-'' DIAGNOSTIC ONLY: set the half-period threshold at and below which auto-mode
-'' chooses pre-edge sampling. Default 5 (hp=4 and hp=5 use pre-edge in auto
-'' mode). Only effective when sample_mode_override = -1 (auto). Forced modes
-'' ignore. Production applications must NOT call this.
-''
-'' Range 4..32: hp values are clamped to >=4 by applySPISpeed, and hp=32
-'' represents an extreme low-sysclk case far beyond practical SD use.
-'' Out-of-range thresholds are silently ignored.
-''
-'' @param hp_thresh - threshold half-period value (4..32)
-
-  if hp_thresh < 4 or hp_thresh > 32
-    return                                                                  '  silently ignore invalid input
-  pre_edge_threshold := hp_thresh
-  ' Recompute miso_wxpin in case current hp is near the new threshold
-  if sample_mode_override == -1
-    if spi_period <= pre_edge_threshold
-      miso_wxpin := %0_00111
-    else
-      miso_wxpin := %1_00111
-    WXPIN(miso, miso_wxpin)
-
-PUB debugGetEffectiveSampleMode() : mode
-'' DIAGNOSTIC ONLY: return the actual MISO WXPIN value currently in use (the X
-'' register value applied to the MISO smart pin). %1_00111 means on-edge,
-'' %0_00111 means pre-edge. Production applications must NOT call this.
-''
-'' @returns mode - the current miso_wxpin value (one of %1_00111 or %0_00111)
-
-  mode := miso_wxpin
-
-PUB debugGetCurrentHp() : hp
-'' DIAGNOSTIC ONLY: return the current SPI half-period in sysclks (the value
-'' the SCK P_TRANSITION smart pin uses for its base period). Equals spi_period.
-'' Production applications must NOT call this.
-''
-'' @returns hp - current half-period in sysclks
-
-  hp := spi_period
 
 PUB debugSetAlignDelayOffset(offset)
 '' DIAGNOSTIC ONLY: set the signed integer offset added to spi_period (= hp)
@@ -3251,16 +3339,6 @@ PUB debugSetAlignDelayOffset(offset)
   if offset < -8 or offset > 16
     return                                                                  '  silently ignore invalid input
   align_delay_offset := offset
-
-PUB debugGetEffectiveAlignDelay() : delay
-'' DIAGNOSTIC ONLY: return the streamer-DMA align_delay value that will be
-'' used on the next streamer-driven sector transfer (Path B) -- the shared
-'' effectiveAlignDelay() computation, including the hp=4 floor-cell rule and
-'' the WAITX floor of 2. Production applications must NOT call this.
-''
-'' @returns delay - the effective WAITX value in sysclks
-
-  delay := effectiveAlignDelay()
 
 PUB debugSetTxAlignDelay(pad)
 '' DIAGNOSTIC ONLY: set the WAITX phase pad used between the SCK counter
@@ -3393,27 +3471,7 @@ PUB debugSetCmd13Reliable(reliable)
 ''
 '' @param reliable - non-zero restores the probe verdict path; zero forces the skip
 
-  cmd13_reliable := (reliable <> 0) ? TRUE : FALSE
-
-PUB debugGetStatusChecksSkipped() : count
-'' DIAGNOSTIC ONLY: how many times post-write status verification was SKIPPED.
-''
-'' checkCardStatus() sends CMD13, which Physical Layer 7.2.4 names as the only way
-'' to learn about errors "detected during programming only" -- address out of range,
-'' write protect violation. The data-response token checks CRC and a general write
-'' error, and nothing else, so $05 is NOT proof a write landed.
-''
-'' *** ON A CARD FLAGGED CW_CMD13_UNRELIABLE THE CHECK IS SKIPPED AND writeSector()
-'' RETURNS SUCCESS ANYWAY. *** A non-zero count here means that many writes reported
-'' success WITHOUT the spec-designated verification behind them.
-''
-'' This getter does not fix that -- the remedy is open, because "skip the check" is
-'' the one option that cannot be right and read-back compare is expensive. It makes
-'' the skip COUNTABLE instead of invisible, which is the part that needed no decision.
-''
-'' @returns count - skipped verifications since the last mount/initCardOnly
-
-  count := status_checks_skipped
+  cmd13_check_override := (reliable <> 0) ? 0 : -1
 
 PUB debugSetWriteTimeout(ms)
 '' DIAGNOSTIC ONLY: override the write busy-wait ceiling, in milliseconds.
@@ -3438,39 +3496,6 @@ PUB debugSetWriteTimeout(ms)
   if ms >= 1
     card_write_timeout_ms := ms
 
-PUB debugGetLastBusyMs() : ms
-'' DIAGNOSTIC ONLY: milliseconds the most recent write busy period lasted.
-''
-'' *** READ debugGetLastBusyTimedOut() BEFORE INTERPRETING THIS. *** If the period
-'' ended at the ceiling this is the CEILING, not the card's busy time -- we stopped
-'' asking, so the card's real duration is unknown and strictly greater. Reporting
-'' it as a busy time would be the exact error this instrumentation exists to end.
-''
-'' @returns ms - duration in milliseconds
-
-  ms := last_busy_ms
-
-PUB debugGetLastBusyPolls() : polls
-'' DIAGNOSTIC ONLY: MISO poll count across the most recent write busy period.
-''
-'' Cross-checks debugGetLastBusyMs() against a second, independent quantity: at a
-'' known SPI rate the polls imply a duration, so a disagreement between the two
-'' means one of them is measuring something else.
-''
-'' @returns polls - number of $FF poll bytes sent
-
-  polls := last_busy_polls
-
-PUB debugGetLastBusyTimedOut() : flag
-'' DIAGNOSTIC ONLY: did the most recent write busy period end at the ceiling?
-''
-'' 1 = we stopped asking (debugGetLastBusyMs() is the ceiling, not the card).
-'' 0 = the card released MISO (debugGetLastBusyMs() is a real busy duration).
-''
-'' @returns flag - 1 if the period hit the timeout, 0 if the card released
-
-  flag := last_busy_timed_out
-
 PUB debugSetTxPadRuleEnabled(enabled)
 '' DIAGNOSTIC ONLY: enable/disable the hp-aware TX phase-cliff rule.
 '' Production applications must NOT call this -- the rule is what keeps the
@@ -3483,17 +3508,6 @@ PUB debugSetTxPadRuleEnabled(enabled)
 '' @param enabled - non-zero applies the rule (default); zero uses the raw pad
 
   tx_pad_rule_disabled := (enabled <> 0) ? 0 : 1
-
-PUB debugGetEffectiveTxAlignDelay() : pad
-'' DIAGNOSTIC ONLY: return the pad the next write-path streamer burst will
-'' actually use, after the hp-aware rule and the WAITX floor.
-''
-'' Differs from debugGetTxAlignDelay(), which returns the CONFIGURED value.
-'' At hp=5 the configured 4 reports here as 6.
-''
-'' @returns pad - effective WAITX pad in sysclks
-
-  pad := effectiveTxAlignDelay()
 
 PUB debugSetOverspeedAllowed(enabled)
 '' DIAGNOSTIC ONLY: allow setSPISpeed() targets above the production ceiling
@@ -3524,7 +3538,9 @@ PUB debugSetAlignFloorRuleEnabled(enabled)
 
   floor_rule_disabled := (enabled <> 0) ? 0 : 1
 
-#endif                                                  ' SD_INCLUDE_DEBUG (Phase 2/3 diagnostic tuning APIs)
+#endif                                                  ' SD_INCLUDE_INSTRUMENT (characterization knobs)
+
+#ifdef SD_INCLUDE_DEBUG
 
 CON ' ---- Fault injection [SD_INCLUDE_TEST_HOOKS] ----
 
@@ -3692,7 +3708,9 @@ PUB clearTestErrors()
   test_force_read_crc_error := 0
   test_force_write_crc_error := 0
   test_error_count := 0
-  test_force_cmd13 := FALSE
+#ifdef SD_INCLUDE_INSTRUMENT
+  cmd13_check_override := 0
+#endif
   test_max_clusters := 0
   test_fail_sector := -1
   test_fail_mode := TF_OFF
@@ -3940,14 +3958,21 @@ PRI recompute_clock_state() | half_period
   spi_freq := clkfreq / (half_period * 2)
 
   ' Recompute Phase 2 miso_wxpin against the new hp
+#ifdef SD_INCLUDE_INSTRUMENT
   case sample_mode_override
     0:        miso_wxpin := %0_00111
     1:        miso_wxpin := %1_00111
     other:                                                                  '  -1 = auto
-      if half_period <= pre_edge_threshold
+      if half_period <= PRE_EDGE_HP_THRESH
         miso_wxpin := %0_00111
       else
         miso_wxpin := %1_00111
+#else
+  if half_period <= PRE_EDGE_HP_THRESH
+    miso_wxpin := %0_00111
+  else
+    miso_wxpin := %1_00111
+#endif
 
   ' Apply new period and sample mode to smart pins (live-update is safe per
   ' p2kbArchSmartPins live-update behavior for WXPIN with DIR=1)
@@ -6783,8 +6808,10 @@ PRI clampUserSpeed(freq) : hz
 ' @returns hz - The request, clamped to the production ceiling unless overridden
 
   hz := freq
+#ifdef SD_INCLUDE_INSTRUMENT
   if overspeed_allowed
     return
+#endif
   if hs_mode_active                                     ' Verified high-speed mode active
     hz := hz <# 50_000_000
   elseif card_max_speed_hz > 0
@@ -8014,16 +8041,23 @@ PRI applySPISpeed(freq) | half_period, actual_freq
   ' At default settings (sample_mode_override = -1, pre_edge_threshold = 5) and
   ' hp >= 6, miso_wxpin = %1_00111 (on-edge), preserving pre-Phase-2 behavior
   ' at sysclk >= 255 MHz with 25 MHz SPI target.
+#ifdef SD_INCLUDE_INSTRUMENT
   case sample_mode_override
     0:                                                  ' Force pre-edge
       miso_wxpin := %0_00111
     1:                                                  ' Force on-edge
       miso_wxpin := %1_00111
     other:                                              ' -1 (auto) or any other = auto-by-hp
-      if half_period <= pre_edge_threshold
+      if half_period <= PRE_EDGE_HP_THRESH
         miso_wxpin := %0_00111                          ' Narrow bit cell -> pre-edge for trailing margin
       else
         miso_wxpin := %1_00111                          ' Wide bit cell -> on-edge (current default)
+#else
+  if half_period <= PRE_EDGE_HP_THRESH
+    miso_wxpin := %0_00111                              ' Narrow bit cell -> pre-edge for trailing margin
+  else
+    miso_wxpin := %1_00111                              ' Wide bit cell -> on-edge (current default)
+#endif
 
   ' Configure SCK smart pin X register and enable with DRVL
   WXPIN(sck, half_period)                               ' Set transition period
@@ -8575,8 +8609,11 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
     ' ============================================
     cmd13_reliable := TRUE
     status_checks_skipped := 0                                                  ' per-card, cleared with the probe that decides it
+#ifdef SD_INCLUDE_INSTRUMENT
     busy_poll_limit := 0                                                        ' diagnostic knob never survives an init
     keep_cs_on_busy_timeout := 0                                                ' likewise
+    cmd13_check_override := 0                                                   ' likewise
+#endif
     probeCmd13()
 
     ' STEP 10: Check CMD23 support from SCR CMD_SUPPORT field
@@ -9266,6 +9303,7 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
     ' production to pad 28 could be exactly the wrong fix.
     '
     ' Order B is the A/B test. Default is 0 -- SHIPPED BEHAVIOUR IS UNCHANGED.
+#ifdef SD_INCLUDE_INSTRUMENT
     if tx_wypin_early
       ORG
               SETXFRQ   xfrq                            ' Before DIR-rise
@@ -9278,6 +9316,14 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
               WAITXFI                                   ' Wait for streamer to complete
       END
     else
+      ' *** TWIN COPY -- KEEP IDENTICAL TO THE #else BLOCK BELOW. ***
+      ' The shipped order appears twice because the production build must compile it with
+      ' no enclosing `if`. Hoisting it into a PRI is NOT an option: that would change cog
+      ' register allocation inside the phase window. Editing one copy and not the other
+      ' makes the instrumented and production builds diverge on the shipped path itself,
+      ' which is the one difference no test here would catch.
+      ' The duplication is temporary -- when B1 retires the losing arm, the `if` and this
+      ' copy go together and the #else block becomes the only one.
       ORG
               SETXFRQ   xfrq                            ' Set streamer bit rate (before SCK reset)
               RDFAST    #0, p_buf                       ' Prime FIFO -- variable-latency op lands HERE, outside the phase window
@@ -9288,6 +9334,19 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
               WYPIN     clk_count, _sck                 ' Start clock -- fixed offset from DRVL
               WAITXFI                                   ' Wait for streamer to complete
       END
+#else
+    ' *** TWIN COPY -- KEEP IDENTICAL TO THE `else` BLOCK ABOVE. *** See the note there.
+    ORG
+              SETXFRQ   xfrq                            ' Set streamer bit rate (before SCK reset)
+              RDFAST    #0, p_buf                       ' Prime FIFO -- variable-latency op lands HERE, outside the phase window
+              DIRL      _sck                            ' Reset SCK: counter stops, output LOW, Y=0
+              DRVL      _sck                            ' Re-enable: DIR=1 restarts base period counter fresh
+              WAITX     tx_pad                          ' Engineered phase pad (tx_align_delay, floor 2)
+              XINIT     stream_mode, #0                 ' Start streamer; NCO ramps from zero -- fixed offset from DRVL
+              WYPIN     clk_count, _sck                 ' Start clock -- fixed offset from DRVL
+              WAITXFI                                   ' Wait for streamer to complete
+    END
+#endif
 
     ' Rebuild MOSI smart pin for CRC and response byte transfers
     WRPIN(_mosi, spi_tx_mode)                                                   ' P_SYNC_TX | P_OE | B-input->SCK
@@ -9358,8 +9417,12 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
         ' do not deselect-and-return. THAT IS NOT ASSUMED HERE: the knob below lets
         ' the bench measure whether staying selected actually avoids the rejection,
         ' before any of it becomes shipped behaviour. Default keeps the deselect.
+#ifdef SD_INCLUDE_INSTRUMENT
         ifnot keep_cs_on_busy_timeout
           pinh(cs)
+#else
+        pinh(cs)
+#endif
         status := E_CARD_BUSY
 
     if status == SUCCESS
@@ -9620,7 +9683,11 @@ PRI waitBusyComplete() : status | timeout, resp, started, polls
   ' for SDSC's spec'd long write timeouts up to 30s)
   status := E_TIMEOUT                                                           '  default: timeout
   started := GETMS()
-  timeout := started + card_write_timeout_ms                                    ' CSD-based timeout (ms)
+#ifdef SD_INCLUDE_INSTRUMENT
+  timeout := started + card_write_timeout_ms                                    ' overridable ceiling (ms)
+#else
+  timeout := started + WRITE_TIMEOUT_MS                                         ' one ceiling for every card class
+#endif
   polls := 0
   last_busy_timed_out := 0
   repeat
@@ -9637,10 +9704,12 @@ PRI waitBusyComplete() : status | timeout, resp, started, polls
     ' behaviour is byte-for-byte unchanged. Set, it reproduces exactly what the
     ' real timeout does -- give up mid-program and let the caller return to the
     ' bus -- but at a resolution the millisecond ceiling cannot reach.
+#ifdef SD_INCLUDE_INSTRUMENT
     if busy_poll_limit > 0 and polls >= busy_poll_limit
       last_busy_timed_out := 1
       DEBUG[CH_RECOVER]("  [waitBusyComplete] POLL LIMIT - abandoning at ", udec_(polls), " polls (diagnostic)")
       quit
+#endif
   ' Record what we just watched. Costs no bus time and answers the question the
   ' campaign has never been able to ask: HOW LONG WAS THE CARD ACTUALLY BUSY.
   ' Note the asymmetry deliberately preserved -- on timeout this is the CEILING,
@@ -10084,7 +10153,7 @@ PRI probeSpiCeiling() | saved_target_hz, default_hp, hp, idx, status, truth_crc,
   else
     DEBUG[CH_INIT]("    [probeSpiCeiling] WARNING: exhausted hp ladder, no clean rate found; operating at hp=32")
 
-PRI checkCardStatus(caller) : status | r1, cmd_status
+PRI checkCardStatus(caller) : status | r1, cmd_status, cmd13_do_check
 ' Send CMD13 to verify card status after operation - checks R2 response for errors.
 ' R2 response format: R1 byte + status byte.
 ' Call this after every write operation and after CMD12.
@@ -10097,14 +10166,23 @@ PRI checkCardStatus(caller) : status | r1, cmd_status
 
 ' Skip CMD13 on cards with broken implementation (unless diagnostic override is set)
 
-  ifnot cmd13_reliable OR test_force_cmd13
+#ifdef SD_INCLUDE_INSTRUMENT
+  if cmd13_check_override <> 0
+    cmd13_do_check := cmd13_check_override > 0
+  else
+    cmd13_do_check := cmd13_reliable
+#else
+  cmd13_do_check := cmd13_reliable
+#endif
+
+  ifnot cmd13_do_check
     ' *** THE SKIP IS NOW COUNTED AND ANNOUNCED, NOT SILENT. ***
     ' Returning SUCCESS here is a claim we did not verify. The contract is not
     ' changed (that is a punch-list decision), but it is no longer invisible.
     status_checks_skipped++
     DEBUG[CH_STATUS]("  [checkCardStatus] ", zstr_(caller), ": *** SKIPPED -- CMD13 unreliable on this card. Returning SUCCESS UNVERIFIED (skip #", udec_(status_checks_skipped), ")")
 
-  if cmd13_reliable OR test_force_cmd13
+  if cmd13_do_check
     r1, cmd_status := sendCmd13Transaction()
 
     ' Log pre-capture for diagnostic visibility
@@ -10351,8 +10429,10 @@ PRI parseTimeouts(p_csd) | csd_ver, taac, nsac, r2w_factor, read_timeout_ns, tim
     ' 100 writes with ZERO timeouts at the old 500 ms, so this costs healthy traffic
     ' nothing. IT BITES ONLY ON FAILING WRITES, where the caller now stalls twice as
     ' long -- a cost this document states and accepts, because correctness wins.
+#ifdef SD_INCLUDE_INSTRUMENT
     card_write_timeout_ms := WRITE_TIMEOUT_MS
-    DEBUG[CH_IDENT]("  [parseTimeouts] SDHC/SDXC: read=", udec_(card_read_timeout_ms), "ms, write=", udec_(card_write_timeout_ms), "ms")
+#endif
+    DEBUG[CH_IDENT]("  [parseTimeouts] SDHC/SDXC: read=", udec_(card_read_timeout_ms), "ms, write=", udec_(WRITE_TIMEOUT_MS), "ms")
   else
     ' CSD Version 1.0 (SDSC): Calculate from TAAC, NSAC, R2W_FACTOR
     taac := BYTE[p_csd + 1]                                                       ' Data read access time-1 (TAAC)
@@ -10403,10 +10483,12 @@ PRI parseTimeouts(p_csd) | csd_ver, taac, nsac, r2w_factor, read_timeout_ns, tim
     ' not a conformance win -- it is a cog halted for 10.5 billion cycles. The same
     ' fixed ceiling now applies to every card class, so there is one number to
     ' reason about instead of two, and r2w_factor is read for diagnostics only.
+#ifdef SD_INCLUDE_INSTRUMENT
     card_write_timeout_ms := WRITE_TIMEOUT_MS
+#endif
 
     DEBUG[CH_IDENT]("  [parseTimeouts] SDSC: TAAC=$", uhex_byte_(taac), " NSAC=", udec_(nsac), " R2W=", udec_(r2w_factor))
-    DEBUG[CH_IDENT]("  [parseTimeouts] SDSC: read=", udec_(card_read_timeout_ms), "ms, write=", udec_(card_write_timeout_ms), "ms")
+    DEBUG[CH_IDENT]("  [parseTimeouts] SDSC: read=", udec_(card_read_timeout_ms), "ms, write=", udec_(WRITE_TIMEOUT_MS), "ms")
 
 PRI identifyCard() | cid[4], csd[4]
 ' Read card identity and configure adaptive timing.
@@ -10435,7 +10517,9 @@ PRI identifyCard() | cid[4], csd[4]
     DEBUG[CH_IDENT]("  [identifyCard] WARNING: Could not read CSD")
     card_max_speed_hz := 25_000_000                     ' Default to 25 MHz
     card_read_timeout_ms := 100                         ' Safe defaults
+#ifdef SD_INCLUDE_INSTRUMENT
     card_write_timeout_ms := WRITE_TIMEOUT_MS
+#endif
 
 PRI effectiveTxAlignDelay() : pad | losing, dist
 ' The ONE computation of the WRITE-streamer WAITX phase pad, shared by both
@@ -10476,11 +10560,15 @@ PRI effectiveTxAlignDelay() : pad | losing, dist
 ' debugSetTxPadRuleEnabled(false) lifts the rule so a shmoo can sweep the raw
 ' pad -- without that, a sweep would silently measure the rule instead of the pad.
 
+#ifdef SD_INCLUDE_INSTRUMENT
   pad := tx_align_delay
   if tx_pad_rule_disabled
     if pad < 2
       pad := 2                                            ' WAITX floor, still enforced
     return
+#else
+  pad := TX_PAD_DEFAULT
+#endif
 
   losing := (spi_period - (6 // spi_period)) // spi_period ' cliff residue = -6 (mod hp)
   ' Circular distance, written without an absolute-value operator on purpose:
@@ -10522,10 +10610,17 @@ PRI effectiveAlignDelay() : delay
 ' Negative (diagnostic) offsets still apply, floored at the WAITX minimum of 2.
 ' debugSetAlignFloorRuleEnabled() lifts the rule for characterization only.
 
+#ifdef SD_INCLUDE_INSTRUMENT
   if spi_period >= 5 or floor_rule_disabled
     delay := spi_period + align_delay_offset
   else
     delay := spi_period + (align_delay_offset <# 0)     ' hp=4: positive offsets withheld
+#else
+  if spi_period >= 5
+    delay := spi_period + ALIGN_OFFSET_DEFAULT
+  else
+    delay := spi_period                                 ' hp=4: the +5 default is withheld
+#endif
   if delay < 2
     delay := 2                                          ' WAITX floor (cog needs 2 sysclks min)
 
@@ -10830,7 +10925,7 @@ PRI do_erase_block(start_sector) : status | resp, end_sector, timeout, failed_cm
         ' Wait for busy completion (MISO returns to $FF)
         ' v1.5.3: GETMS-based deadline (was GETCT-based, overflowed at low sysclk)
         status := E_TIMEOUT
-        timeout := GETMS() + card_write_timeout_ms
+        timeout := GETMS() + WRITE_TIMEOUT_MS
         repeat
           if sp_transfer_8($FF) == $FF
             status := 0

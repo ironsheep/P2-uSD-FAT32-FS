@@ -49,9 +49,11 @@ Force MISO sample mode for the smart-pin direct path.
 
 Out-of-range values are silently ignored. The change re-applies `WXPIN` to MISO immediately so subsequent transfers use the new value.
 
-### `debugSetPreEdgeThreshold(hp_thresh)`
+### `debugSetPreEdgeThreshold(hp_thresh)` — REMOVED in v1.8.0
 
-Set the half-period threshold for auto mode. When `debugSetSampleMode(-1)` is in effect (default), `hp ≤ hp_thresh` selects pre-edge and `hp > hp_thresh` selects on-edge. Default 5: only hp=4 and hp=5 use pre-edge, hp ≥ 6 uses on-edge. Range 4..32; out-of-range silently ignored.
+The auto-mode threshold is now the fixed constant `PRE_EDGE_HP_THRESH` (5): hp=4 and hp=5 use
+pre-edge, hp ≥ 6 uses on-edge. Nothing ever called this method — every sweep forced the edge
+directly with `debugSetSampleMode(0|1)`, which is unchanged and remains the way to do it.
 
 ### `debugGetEffectiveSampleMode() : mode`
 

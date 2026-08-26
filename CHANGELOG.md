@@ -55,6 +55,25 @@ behave alike, and high-speed mode can be left without stranding the card.
 
 ### Changes
 
+- **The characterization knobs moved to their own feature flag, `SD_INCLUDE_INSTRUMENT`.**
+  `SD_INCLUDE_DEBUG` previously carried both the diagnostic getters and the tuning
+  controls that change how the driver clocks the card — sample edge, streamer phase,
+  busy limits, CMD13 policy, the speed ceiling. They are now split by what they do.
+  A build with `SD_INCLUDE_DEBUG` still reports everything it reported before and can
+  still be shipped; the knobs that alter behaviour need the new flag, which implies
+  `SD_INCLUDE_DEBUG` and is included in `SD_INCLUDE_ALL`. The reason for the split is
+  that a mis-set phase knob does not raise an error — it corrupts a sector silently, and
+  that capability has no place in a shipped product. A program that calls any of the
+  `debugSet*` tuning methods, or `setCRCValidation()` or `setForceCmd13()`, needs to add
+  `#pragma exportdef SD_INCLUDE_INSTRUMENT`; a program using `SD_INCLUDE_ALL` needs no
+  change. A production build no longer compiles the knobs at all, so it also no longer
+  carries the branches that read them.
+
+- **`debugSetPreEdgeThreshold()` was removed.** The auto-mode threshold it set is now a
+  fixed constant with the same value it always defaulted to, so the driver behaves
+  identically. `debugSetSampleMode(0)` and `debugSetSampleMode(1)` force the sample edge
+  directly and are unchanged.
+
 - **Streamer read alignment moved to the centre of its measured passing band.**
   The phase pad the read path uses to sample MISO previously sat at the band's
   lower edge, which is where cards with slow clock-to-output timing, and sockets

@@ -23,7 +23,8 @@ Feature flags are declared in your **top-level application file** (the file that
 | `SD_INCLUDE_RAW` | Raw sector read/write, `initCardOnly()`, multi-block CMD18/CMD25 | Utility | ~2 KB |
 | `SD_INCLUDE_SPEED` | High-speed mode switch via CMD6 (up to 50 MHz SPI) | Utility | ~2 KB |
 | `SD_INCLUDE_REGISTERS` | Card register access: CID, CSD, SCR, SD Status | Utility | ~3 KB |
-| `SD_INCLUDE_DEBUG` | Debug/diagnostic methods and CRC error getters | Diagnostic | ~8 KB |
+| `SD_INCLUDE_DEBUG` | Debug/diagnostic methods and CRC error getters — **observation only** | Diagnostic | ~8 KB |
+| `SD_INCLUDE_INSTRUMENT` | Characterization knobs: sample edge, streamer phase, busy limits, CMD13 policy, speed ceiling — **these change what the driver does** | Diagnostic | ~0.6 KB |
 | `SD_INCLUDE_TEST_HOOKS` | Fault injection: make a named sector's read or write fail on purpose | Test | <1 KB |
 | `SD_INCLUDE_STACK_CHECK` | Worker cog stack depth measurement | Diagnostic | ~1 KB |
 | `SD_INCLUDE_ALL` | Convenience: enables all of the above except STACK_CHECK | All | ~16 KB |
@@ -32,6 +33,55 @@ Feature flags are declared in your **top-level application file** (the file that
 
 `SD_INCLUDE_TEST_HOOKS` is enabled by `SD_INCLUDE_ALL` but deliberately **not** by `SD_INCLUDE_DEBUG`. A debug build is a legitimate thing to ship -- diagnostic getters are how you get field data back from a card that misbehaves in the wild. The test hooks are not: they include methods whose whole purpose is to corrupt the next write, and a shipped product has no business being able to do that on request. Keeping them on their own flag means turning on field diagnostics never turns on fault injection.
 
+### Which flag does a method go behind? — the observe / alter / break test
+
+**This is the rule to apply to any new method, and it decides placement by what the method
+*does*, never by where it happens to sit in the file.** Three flags sit at three points on one
+axis, and the axis is *what a build carrying this flag is safe to do*:
+
+| flag | the method... | is a build carrying it shippable? |
+|---|---|---|
+| `SD_INCLUDE_DEBUG` | **observes** — reports state the driver already computes | **Yes.** This is how field data comes back from a card misbehaving in the wild |
+| `SD_INCLUDE_INSTRUMENT` | **alters** — changes what the driver does, or reconfigures hardware | **No.** Characterization only |
+| `SD_INCLUDE_TEST_HOOKS` | **breaks** — makes a named operation fail on purpose | **Never.** Regression suites only |
+
+**Apply it as two questions, in order:**
+
+1. **Does the method change what the driver does?** Setting a knob, reconfiguring a smart pin,
+   disabling a production rule, lifting a ceiling — all *alter*. → `SD_INCLUDE_INSTRUMENT`.
+2. **If it only observes: does the state it reads exist in a build without the instrument flag?**
+   - **Yes** — it reads production state. → `SD_INCLUDE_DEBUG`.
+   - **No** — it reads a knob that only exists when the instrument is compiled in, so it
+     *cannot* compile without it. → `SD_INCLUDE_INSTRUMENT`, by necessity rather than by category.
+
+**Why the split is drawn at "alters", and not somewhere more convenient.** A debug build is a
+legitimate thing to ship, and the reason is stated above for `SD_INCLUDE_TEST_HOOKS`: fault
+injection has no place in a product. The instrument flag fails the same test by a quieter
+mechanism. `debugSetSampleMode` and `debugSetAlignDelayOffset` move the sampling edge and the
+streamer phase; a wrong value there does not raise an error, it produces **silent whole-sector
+corruption**. Fault injection at least announces itself. A mis-tuned phase does not. So the
+capability to alter belongs on a flag a product does not carry — and *observing* stays on the flag
+a product may.
+
+**The consequence, and it is deliberate: `SD_INCLUDE_INSTRUMENT` is not simply "the rest of the
+debug block."** When the flag was minted, eight read-only getters — `debugGetCurrentHp`,
+`debugGetEffectiveSampleMode`, `debugGetEffectiveAlignDelay`, `debugGetEffectiveTxAlignDelay`,
+`debugGetStatusChecksSkipped`, `debugGetLastBusyMs`, `debugGetLastBusyPolls`,
+`debugGetLastBusyTimedOut` — **stayed on `SD_INCLUDE_DEBUG` even though they sat inside the same
+region of the file as the knobs.** Every one reports state a production build genuinely computes,
+so every one passes question 2. `debugGetStatusChecksSkipped` is the clearest case: it counts
+writes that returned SUCCESS *without being verified*, which is a correctness datum a field
+diagnosis needs and a characterization run merely happens to use.
+
+Four `debugGet*` methods went the other way for the same reason applied honestly —
+`debugGetTxAlignDelay`, `debugGetTxWypinEarly`, `debugGetKeepCsOnBusyTimeout` and
+`debugGetBusyPollLimit` each read a variable that only exists in an instrumented build, so
+question 2 answers *no* and they move.
+
+⛔ **Do not place a method by which `#ifdef` block it currently falls inside.** File position
+records where someone once put it; the test above records what it is. Where the two disagree, the
+test wins and the block boundary moves.
+
 ### Flag Dependencies
 
 `SD_INCLUDE_SPEED` **requires** `SD_INCLUDE_REGISTERS`. The driver enforces this at compile time -- if you enable SPEED without REGISTERS, you get a clear compilation error:
@@ -39,6 +89,10 @@ Feature flags are declared in your **top-level application file** (the file that
 ```
 SD_INCLUDE_SPEED_REQUIRES_SD_INCLUDE_REGISTERS
 ```
+
+`SD_INCLUDE_INSTRUMENT` **implies** `SD_INCLUDE_DEBUG` — the driver defines it for you. An
+instrument build is a superset of a diagnostic one: the knobs are only useful next to the
+getters that read back what they did. It **is** included by `SD_INCLUDE_ALL`.
 
 `SD_INCLUDE_ASYNC` is independent — it can be enabled alongside any other flags or alone. It **is** included by `SD_INCLUDE_ALL`.
 
