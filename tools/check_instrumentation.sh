@@ -225,12 +225,14 @@ echo ""
 # CHECK 5 -- diag_-named variables that are actually LOAD-BEARING.
 #
 # *** THIS CHECK EXISTS TO STOP A CATASTROPHIC REPAIR. *** The obvious reading of
-# check 1 is "gate the ungated diag_ writes." Four of them carry production
-# control flow behind a diagnostic name: diag_sent_crc is transmitted on the wire
-# (sp_transfer_8(diag_sent_crc >> 8)), diag_calc_crc and diag_recv_crc drive the
-# CRC validation branch, and diag_cmd_r1_ms is the timeout-versus-R1-$00
-# discriminator at thirteen ungated sites across init, read, write and probe.
-# Gating any of them breaks the driver.
+# check 1 is "gate the ungated diag_ writes." Four variables used to carry
+# production control flow behind a diagnostic name: diag_sent_crc was transmitted
+# on the wire (sp_transfer_8(diag_sent_crc >> 8)), diag_calc_crc and diag_recv_crc
+# drove the CRC validation branch, and diag_cmd_r1_ms was the timeout-versus-R1-$00
+# discriminator read at ungated sites across init, read, write and probe. Gating
+# any of them would have broken the driver -- so they were RENAMED instead, to
+# crc_sent, crc_calc, crc_recv and cmd_r1_ms, dropping the diag_ prefix that made
+# them look safe to gate.
 #
 # The test is mechanical, not a list: a diagnostic-only variable is READ only by
 # gated getters and by DEBUG[] statements. An ungated non-DEBUG[] read means the

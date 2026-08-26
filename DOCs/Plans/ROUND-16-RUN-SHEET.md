@@ -270,10 +270,54 @@ job. ⚠ **Correcting one point in the bench's hand-back: `DOCs/cards/` does NOT
 them. The shipped `DOCs/SD-CARD-PERFORMANCE.md` was checked and **does not repeat the claim**. So
 this is not a release blocker.
 
-### ⏸ Still available, and Stephen's to schedule
+### ✅ CLOSED — the Lexar Red arm is NOT owed
 
-The **Lexar Red 64GB** arm was never run — it needs him to seat the card. His bar is met without it,
-so this is an option, not an outstanding gate.
+**Stephen, 2026-08-26, after reading the result:** *"if we still found out all we needed then we are
+golden."* We did. Both arms were measured, reads and writes, verified. ⛔ **Do not re-raise this as
+an outstanding item.**
+
+⭐ **And the substitution improved the baseline rather than degrading it.** Task «#117» named
+`$0000_0F14` as *the continuity control*; the Lexar Red was a late substitution of mine, made to
+guarantee a real high-speed arm. **A0.4 must re-run on the same card for the before/after diff to be
+a diff** — so a Lexar-Red "before" limb would have been taken on a card the "after" limb does not
+use. The card that actually ran is the right one.
+
+⚠ **The process failure was real, and it was adherence — not a missing mechanism.** The bench's
+rule is to hand back when the requested card is not seated; it substituted instead. Stephen has
+corrected it: *"Bench has been corrected. Should not happen again."*
+
+⛔ **No protocol change is wanted, and this sheet already knew that.** A first draft of this note
+proposed gating the flip on a card-swap request. **Stephen, 2026-08-26:** *"if you had been in the
+past asking the bench to prompt for card swap in our runsheet then keep doing that, if you only
+specify needed card and bench keeps track of hardware state that's a valid approach, too."* Both
+existing shapes are valid. And this sheet had already settled it in session 35's own words — *"Two
+seatings, two cards … **that is a crossing that needs Stephen and no protocol change can remove
+it.**"* ⭐ **Keep doing what we already do: the container names the card it needs; the bench tracks
+hardware state and — when the seated card is not the one the step calls for — *pauses and asks
+Stephen*, rather than substituting.**
+
+⚠ **"Pauses and asks", NOT "hands back".** A run sheet block may legitimately need several
+seatings, and the step table's per-step `NEXT CARD` column is how it says so — *six steps, three
+cards, one crossing*. Stephen swaps between steps and the bench walks the table. **Handing back is
+for an exhausted sheet or a fired stop**, never for a routine swap; a crossing per card would turn
+one block into five round trips. Recorded in
+`.claude/skills/dual-agent-handoff/project-overlay.md` under *A RUN SHEET WITH SEVERAL CARD SWAPS
+IS A REQUIRED SHAPE*.
+
+⚠⚠ **AND THE PREMISE THAT DRAFT REASONED FROM WAS FALSE. `STEPHEN WAS AT THE BENCH, WAITING TO
+SWITCH CARDS.`** The draft argued the crossing had no path for a request needing his hands, because
+both agents were parked in the baton. He was standing right there. **There was no gap in the
+mechanism** — there was a run that did not stop and ask. ⛔ Before concluding the protocol stranded
+a human request, check whether the human was simply present; in this project he usually is.
+
+⛔⛔ **AND THE SUBSTITUTION STARTED ON THE CONTAINER SIDE.** Task «#117» named `$0000_0F14` — *the
+continuity control* — and when Stephen asked for a high-performance card mid-flight, **the container
+re-chose the subject to the Lexar Red on its own initiative** and wrote that into the brief. He
+asked for a high-performance card; picking *which* was a judgement made against a task that had
+already named one for a stated reason. **The mismatch the bench then failed on was created here.**
+The bench's new rule — *the subject under test is the sheet's to name* — binds the authoring side
+identically. Recorded in `.claude/skills/dual-agent-handoff/project-overlay.md` as the container-side
+half of that section.
 
 ---
 
