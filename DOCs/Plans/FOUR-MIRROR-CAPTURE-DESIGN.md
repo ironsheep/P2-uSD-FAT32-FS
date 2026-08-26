@@ -1096,12 +1096,31 @@ same header.
 > ⛔ **This makes §10.6's debug relocation unnecessary.** It is retained below only because the
 > knowledge is worth keeping for a socket where pins ever do get tight.
 
-#### 10.5.2 ⚠ The one thing that still has to be confirmed
+#### 10.5.2 ✅ THE MODULE QUESTION IS CLOSED — standard P2-EC, confirmed twice
 
-⛔ **Which module is fitted — and it now matters more, not less.** On the **P2-EC32MB**, **P40–P57
-are PSRAM**. That takes away **P48–P55 entirely**, which is the whole plan above, *and* P56/P57 with
-it. On that variant the Edge socket has no free neighbours at all and §10.6 stops being optional.
-**Confirm the module before drawing a pin plan.**
+The P2-EC32MB would have killed this plan outright: **P40–P57 are PSRAM** on that variant, taking
+away P48–P55 *and* P56/P57. **It is not the fitted board.**
+
+| evidence | where |
+|---|---|
+| *"✅ CLEARED 2026-08-26 — board swapped, no PSRAM, jumper fitted"* — Stephen hit the PSRAM conflict on an EC32MB and swapped boards the same day | `ROUND-16-RUN-SHEET.md:135` |
+| ⭐ **Empirical, not just declared:** session 39's transcript reads `P55 -> SCK (jumper): 4_736` and `P56 -> MOSI: 15` — **P55/P56/P57 demonstrably work as plain input pins on the seated board** | `SOCKET-SHMOO-RUN-NOTES.md:15489` |
+
+**P48–P55 are free. §10.5.1's plan stands, and P55 has already been proven in service as a mirror
+pin — it is the existing `P61→P55` jumper.**
+
+#### 10.5.3 ⚠ Capture base — use 48, and do not rely on non-aligned bases
+
+`p2kbArchPinSelection` describes the streamer's pin base **two ways that do not agree**: as a 6-bit
+`pin_base << 17` taking any pin (its worked example uses base **20**), and as a `%ppp` 32-pin group
+plus a sub-pin field whose table implies **N-aligned** groups for sub-8-pin modes.
+
+⛔ **Do not resolve this by assumption.** This is the same pin-base / mode-constant overlap already
+logged as `AMBIGUOUS-1` in the P2KB gaps log, **and it has cost this project a session once.**
+
+✅ **Base 48 is correct under either reading** — which is a further reason for §10.5.1's allocation.
+If a non-aligned base is ever wanted, **settle the ambiguity on hardware first**, with the
+`-D WRONG_BASE` arm as the control.
 
 ### 10.6 Relocating the debug serial — NOT NEEDED, retained for the record
 
@@ -1129,7 +1148,17 @@ directions are what decide it:
 | pin | PropPlug side | conditioned? | usable as a mirror? |
 |---|---|---|---|
 | **P62** — P2 TX | PropPlug **RX**, an **input** | ✅ **No** — high-Z receiver, a weak pull at most | ✅ **Yes**, once `DEBUG_PIN_TX` moves. The ROM drives P62 only during the serial window, and the SD lines are quiescent by then — the ROM releases P58–P61 to high-Z before opening it |
-| **P63** — P2 RX | PropPlug **TX**, an **output** | ⛔ **Yes** — a UART TX **idles HIGH and never stops driving** | ⛔ **No, while a PropPlug is attached.** An always-on *external* driver, for the whole session and not merely during download. This is the one case a start delay genuinely cannot reach, because our code is not what is driving. It needs the PropPlug unplugged, a jumper, or a switched stub |
+| **P63** — P2 RX | PropPlug **TX**, an **output** | ⛔ **Yes** — a UART TX **idles HIGH and never stops driving** | ⛔ **Not as a streamer mirror**, while a PropPlug is attached. An always-on *external* driver, for the whole session and not merely during download — the one case a start delay genuinely cannot reach, because our code is not what is driving |
+
+> ⭐ **Scope that correctly — P63 is not useless, and this project already uses it.** The existing
+> `-D EDGE_COUNTER` instrument puts a **smart-pin counter on P63 reading SCK at rel−2** (and CS at
+> rel−3), which works precisely because **a smart pin's B input can be taken from a relative
+> neighbour, so P63's own pin level never enters the measurement.** The PropPlug holding it high is
+> irrelevant there.
+>
+> **The streamer has no such mux — it samples pin `IN` states directly.** So the distinction is:
+> **P63 is fine as a smart-pin counter host, and unusable as a streamer mirror.** Those are
+> different instruments and the constraint applies to only one of them.
 
 ⚠ **And even where P62 is electrically free, it is the *worst* mirror pin available**, for a reason
 unrelated to all of the above: it carries **the PropPlug's RX input capacitance plus its cable** —
@@ -1230,6 +1259,9 @@ is wrong with our model of one of them** — and that would be the finding, not 
 
 ## 12. Open question, before anything is built
 
-Nothing on this document is blocked, and **the Edge socket's supposed pin blocker turned out not to
-exist** (§10.5.1). **The one item to settle before a pin plan is frozen is which module is fitted** —
-on the P2-EC32MB, P40–P57 are PSRAM and the P52–P55 plan does not exist.
+✅ **Nothing on this document is blocked, and no pin question remains open.** The Edge socket's
+supposed blocker did not exist (§10.5.1), and the module question is closed — standard P2-EC,
+confirmed by the run sheet *and* by P55/P56/P57 working in a transcript (§10.5.2).
+
+**Phase 1 (§11) is buildable as specified.** The remaining unknowns are all things the certification
+suite is designed to measure rather than assume.
