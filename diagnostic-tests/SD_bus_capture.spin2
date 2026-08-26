@@ -396,6 +396,11 @@ DAT
     capCog      LONG    0
     secBuf      BYTE    0[512]
 
+    ' *** SESSION 87: the launch-delay distribution, not just its mean. ***
+    ' A mean of a fixed delay says one number; the DISTRIBUTION is where ISI and any
+    ' spread live, and it is the quantity section 8.4 of the design doc actually wants.
+    ldDist      LONG    0[17]
+
     chKind      LONG    0[8]
     chTrans     LONG    0[8]
     chMinRun    LONG    0[8]
@@ -811,6 +816,7 @@ PUB go() | status, hp, sckBit, csBit, mosiBit, misoBit, csIdx, period, nOk, nFai
 #ifdef BASE_SWEEP
     encodingSweep()
     analyseSector()                             ' *** session 83: was unreachable from here ***
+    launchDelayAuto(hp)                         ' *** session 87: self-identifying, gated on 2:1 ***
     finish()
     return
 #endif
@@ -2252,6 +2258,64 @@ PRI reportOne(pName, measured, predicted)
 ' The measurement
 ' -------------------------------------------------------------------------------------------
 
+PRI channelTransitions(ch, nBytes) : n | i, prev, cur
+' Total sample-to-sample transitions on one channel across the buffer.
+
+    n    := 0
+    prev := (capBuf[0] >> ch) & 1
+    repeat i from 1 to nBytes - 1
+        cur := (capBuf[i] >> ch) & 1
+        if cur <> prev
+            n++
+        prev := cur
+
+
+PRI launchDelayAuto(hp) | b, t, sckB, misoB, sckT, misoT, wantSck, wantMiso
+' *** IDENTIFY THE CHANNELS FROM THE DATA, THEN REFUSE IF THEY DO NOT CHECK OUT. ***
+'
+' Session 86 proved the full-rate capture sits ENTIRELY INSIDE the data phase, so nothing
+' aliases and the transition counts are a straight division: SCK toggles every hp sysclks
+' and $AA makes MISO toggle every 2*hp, giving CAP_SAMPLES/hp and CAP_SAMPLES/(2*hp) -- and
+' the bench measured 4_672 and 2_331 against 4_681 and 2_340, a ratio of 2.004.
+'
+' So the channels IDENTIFY THEMSELVES. No classifier, no CMD17 decode on a MOSI channel that
+' is smart-pin-corrupted during a read, and no hardcoded bit numbers to be silently wrong.
+' *** AND THE 2:1 RATIO IS THE GATE. *** If no pair of channels shows it at the right
+' magnitude, this refuses to measure rather than reporting a number from the wrong pins --
+' a check that can only produce a false NEGATIVE, which is the standard this front now holds.
+
+    if hp < 1
+        debug("  *** REFUSING TO MEASURE: hp reads ", udec_(hp), " -- no expected signature to check against ***")
+        return
+    wantSck  := CAP_SAMPLES / hp
+    wantMiso := CAP_SAMPLES / (hp * 2)
+    sckB     := -1
+    misoB    := -1
+    sckT     := 0
+    misoT    := 0
+
+    debug("  ---------------- SCK -> MISO LAUNCH DELAY ----------------")
+    repeat b from 0 to 7
+        t := channelTransitions(b, CAP_SAMPLES)
+        if t > (wantSck * 9 / 10) and t < (wantSck * 11 / 10)
+            sckB  := b
+            sckT  := t
+        elseif t > (wantMiso * 9 / 10) and t < (wantMiso * 11 / 10)
+            misoB := b
+            misoT := t
+
+    if sckB < 0 or misoB < 0
+        debug("    *** REFUSING TO MEASURE. *** No channel pair matches the forced signature:")
+        debug("    expected SCK ~", udec_(wantSck), " and MISO ~", udec_(wantMiso), " transitions.")
+        debug("    Either the window is not inside the burst or the pattern is not $AA.")
+        return
+
+    debug("    channels identified FROM THE DATA: SCK = ch ", udec_(sckB), " (", udec_(sckT), ...
+          " transitions), MISO = ch ", udec_(misoB), " (", udec_(misoT), ")")
+    debug("    ratio x1000 = ", udec_((sckT * 1000) / misoT), "   (2000 = the forced 2:1)")
+    measureLaunchDelay(sckB, misoB, 0, hp)
+
+
 PRI measureLaunchDelay(sckBit, misoBit, csIdx, hp) | i, prev, cur, edgeIdx, n, total, d, mprev, mcur
 ' For each SCK rising edge, how many sysclks until MISO next changes. That delay is the
 ' card's DataOut launch time relative to our clock -- the physical quantity the whole
@@ -2264,6 +2328,7 @@ PRI measureLaunchDelay(sckBit, misoBit, csIdx, hp) | i, prev, cur, edgeIdx, n, t
     n       := 0
     total   := 0
     edgeIdx := -1
+    longfill(@ldDist, 0, 17)
     prev    := (capBuf[csIdx] >> sckBit) & 1
     mprev   := (capBuf[csIdx] >> misoBit) & 1
 
@@ -2278,20 +2343,30 @@ PRI measureLaunchDelay(sckBit, misoBit, csIdx, hp) | i, prev, cur, edgeIdx, n, t
             if d > 0 and d <= (hp * 2)
                 total += d
                 n++
+                ldDist[d]++
             edgeIdx := -1
 
         prev  := cur
         mprev := mcur
 
-        if n >= 64
+        if n >= 4096
             quit
 
     if n > 0
-        debug("    samples=", udec_(n), "   mean SCK-rise -> MISO-change = ", ...
-              udec_(total / n), " sysclks   (bit period ", udec_(hp * 2), ")")
-        debug("    Our sampling instant is the align pad; centre of the eye is half a")
-        debug("    bit period after launch. Compare across cards -- a stage-4 card")
-        debug("    launching LATER is the mechanism for the half-period band shift.")
+        debug("    samples=", udec_(n), "   total=", udec_(total), ...
+              "   mean x100 = ", udec_((total * 100) / n), " sysclks/100   (bit period ", ...
+              udec_(hp * 2), ")")
+        debug("    *** total and n are printed so the mean can be recomputed exactly; an")
+        debug("    *** integer mean alone would discard the sub-sysclk information.")
+        debug("    distribution, delay -> count:")
+        repeat d from 1 to hp * 2
+            if ldDist[d] > 0
+                debug("      ", udec_(d), " sysclks : ", udec_(ldDist[d]))
+        debug("    *** THE RAW MEAN IS NOT THE LAUNCH DELAY. *** SD SPI is mode 0: the card")
+        debug("    *** changes DO on the FALLING edge, so rise-to-change carries HALF A BIT")
+        debug("    *** PERIOD before the launch itself. Launch ~= mean - ", udec_(hp), " sysclks.")
+        debug("    Compare across cards -- a stage-4 card launching LATER is the mechanism")
+        debug("    for the half-period band shift.")
     else
         debug("    no MISO transitions found in a bit-period window after an SCK rise")
 

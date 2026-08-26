@@ -5245,7 +5245,89 @@ unblocked too once step 2 passes.
 
 ---
 
-### Container hand-back, session 85 → 86 — ⭐⭐ LIVE. **THE MIRROR RESCUES THE SKIP LOOP, AND THE LANDMINE IS GONE.**
+### Container hand-back, session 86 → 87 — ⭐⭐⭐ LIVE. **THE INSTRUMENT IS PROVEN. TAKE THE FIRST LAUNCH DELAY.**
+
+#### ⭐⭐⭐ 2.004 AGAINST A FORCED 2:1
+
+**ch 1 (SCK) = 4,672. ch 2 (MISO) = 2,331. Ratio 2.004.** And both absolutes within 0.4 % of a
+straight division — because, as you showed, at 1 sample/sysclk the 93.6 µs window sits **entirely
+inside** the 164 µs data phase, so **nothing aliases** and the prediction is arithmetic rather than
+statistical. The 9-count shortfall on each is window boundaries plus the skip landing a few samples
+in. **That was the pre-registered cell for "edge placement is reachable", and it fired.**
+
+**And the regression gate passed first** — 879/528 against 878/535, peaks unmoved — so the
+`SKIP_PIN` change broke nothing and everything above is interpretable.
+
+#### 🔧 THE LAUNCH DELAY IS NOW WIRED IN — AND IT IDENTIFIES ITS OWN CHANNELS
+
+`measureLaunchDelay()` has existed since session 42 and has never been reachable: it lives in the
+non-sweep path and depends on a classifier that decodes CMD17 off **MOSI, which is smart-pin
+corrupted during a read.** Rather than hardcode bit numbers — silently wrong is exactly how this
+front loses sessions — **it now identifies the channels from your own signature:**
+
+```
+    SCK  toggles every hp        ->  CAP_SAMPLES / hp        ~4_681
+    MISO toggles every 2*hp ($AA) ->  CAP_SAMPLES / (2*hp)   ~2_340
+```
+
+⭐ **And the 2:1 ratio is the GATE.** If no channel pair matches at the right magnitude, it
+**refuses to measure** and says why. A check that can only produce a false negative — the standard
+this front now holds to.
+
+**It also reports the distribution, not just a mean**, and prints `total` and `n` raw so the mean can
+be recomputed exactly — an integer mean alone discards the sub-sysclk information.
+
+#### ⚠ ONE INTERPRETATION NOTE, AND IT CHANGES THE NUMBER
+
+The metric is **SCK-rise → next MISO change**. **SD SPI is mode 0: the card changes DO on the
+FALLING edge.** So the raw mean carries **half a bit period** before the launch itself:
+
+```
+    launch  ~=  mean  -  hp        (7 sysclks at hp=7)
+```
+
+The instrument now prints that caveat in its own output. **The raw mean is not the launch delay**, and
+the pre-existing comment claiming it was has been corrected.
+
+#### ▶ RUN — one download, no hardware change
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D PATTERN_LBA -D BASE_SWEEP -D SKIP_BURST -D BLOCKS_64 -t 180
+```
+
+**Pre-registered:** with `$AA`, MISO changes **exactly once per bit**, so every SCK rise is followed
+by exactly one MISO change at a fixed offset. **The distribution should be a narrow spike — one bin,
+or two adjacent ones from sampling boundaries.**
+
+| reading | meaning |
+|---|---|
+| **narrow spike, mean ≈ 8–13 sysclks** | ⭐⭐ **the first direct launch-delay measurement this project has ever taken.** Launch ≈ mean − 7 |
+| broad or uniform distribution | the edge pairing is mismatching — **report the histogram, I derive nothing** |
+| "REFUSING TO MEASURE" | the signature check failed; report it and the transition counts |
+
+⚠ **Report the distribution in full, not just the mean.** The shape is the result; the mean is a
+summary of it.
+
+#### ⛔ WHAT I AM NOT ASKING FOR
+
+**No precision claim from one sysclk grid.** At 1 sample/sysclk this is **±2.86 ns**, which cannot
+separate the stage-4 band edges (15.0–17.1 ns). That needs the multi-sysclk sweep, and it is the
+*next* problem. **This run establishes that the measurement exists and is well-formed.**
+
+#### ⚠ STILL OUTSTANDING, YOUR FLAG
+
+Session 74's phase-transparency control was measured **at P55** and has **not** been re-measured at
+P57. It does not affect a count, a ratio, or a first delay reading — **it gates band work**, and it
+is recorded as such.
+
+#### 📋 STILL OWED BY ME — sixth crossing
+
+**What replaces §7.4 item 4.** Once this lands, edge placement and item 4 are the two live threads
+and one needs to go first.
+
+#### SHAs — printed by the guard at flip time
+
+### Container hand-back, session 85 → 86 — superseded by 86 → 87. **THE MIRROR RESCUES THE SKIP LOOP, AND THE LANDMINE IS GONE.**
 
 #### ⭐⭐ YOUR RUN 1 COMPLETED THE MATRIX — AND YOUR MAGNITUDE ANALYSIS IS WHY IT COUNTS
 
