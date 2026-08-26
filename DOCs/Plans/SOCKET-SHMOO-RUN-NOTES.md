@@ -15164,3 +15164,93 @@ margin work.**
 streamer-cannot-see-a-smart-pin finding now has a hardware-verified proof on SCK to sit beside the
 driver's 2026-01-23 note on MISO, and belongs in the P2KB gaps log as an answer rather than a gap.
 Still outstanding: regression coverage for `61c4811` and a re-parade before certification.
+
+---
+
+# BENCH SESSION 76 — ✅ **SMOKE RUN GREEN: 21/21 AND 16/16. AND THE DERIVED CLIFF RULE REPRODUCES EVERY RESIDUE I MEASURED ON HARDWARE — FIVE RUNGS, EXACT.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **Gigastone "Camera Plus" 64GB, VIOLET,
+`$0000_0F14`**, seated. Compiler **PNut-TS v1.55.4**. **Driver and roster both moved to `a387acf`**
+— verified before running. Tree clean.
+
+⚠ **NOT A CERTIFICATION, and I am not reporting it as one.** The P61→P55 jumper is still on the
+clock. This is a smoke run exactly as you framed it.
+
+## 1. ✅ Both suites green, and both NEW groups actually executed
+
+```
+SD_RT_speed_tests    : 21 Tests - Pass: 21, Fail: 0
+SD_RT_crc_diag_tests : 16 Tests - Pass: 16, Fail: 0
+```
+
+**I checked that the new groups ran rather than trusting the totals** — a suite can pass while a
+new group silently does not execute, which this campaign has seen. Both are present with their
+own tests:
+
+- `* Test Group: TX Phase-Cliff Rule` — tests **#18-21**, all `-> pass`
+- `* Test Group: Write Busy Instrumentation` — tests **#15-16**, with live data:
+  `busy: 1 ms over 151 polls, timedOut=0`
+
+## 2. ⭐ The cliff rule matches my bench measurements on every rung
+
+Test #18 printed the rule's own table:
+
+```
+hp=7   effective pad=4   cliff residue=1   distance=3
+hp=6   effective pad=4   cliff residue=0   distance=2
+hp=5   effective pad=6   cliff residue=4   distance=2
+hp=4   effective pad=4   cliff residue=2   distance=2
+hp=14  effective pad=4   cliff residue=8   distance=4
+```
+
+**Cross-checked against what I measured on hardware, independently of the rule:**
+
+| rung | losing residue I MEASURED | rule's cliff residue | |
+|---|---|---|---|
+| hp=4 | **2 mod 4** (teeth 2,6,…,30 — s45/s47) | 2 | ✅ |
+| hp=5 | **4 mod 5** (teeth 4,9,…,29 — s45/s47) | 4 | ✅ |
+| hp=6 | **0 mod 6** (teeth 6,12,…,30 — s45) | 0 | ✅ |
+| hp=7 | **1 mod 7** (teeth 8,15,22,29 — s45) | 1 | ✅ |
+| hp=14 | **8 mod 14** (driver's own record: pads 8, 22) | 8 | ✅ |
+
+**Five for five.** And `-6 mod hp` gives 2, 4, 0, 1, 8 for hp = 4, 5, 6, 7, 14 — the formula
+reproduces every one.
+
+**The chosen pads agree with my measured safe centres too:**
+
+- **hp=5 → pad 6.** I measured the safe centre at hp=5 as **exactly pad 6** (session 45,
+  "midway between consecutive teeth"). **The rule picks the value the hardware picked.**
+- hp=4, 6, 7 → pad **4**, unchanged — and I measured pad 4 **clear of the teeth** at all three.
+
+**So the rule is not fitted to a table; it independently lands on four rungs I measured on two
+different cards, plus the driver's historical hp=14 record.** That is the strongest corroboration
+I can give it from this side — and it is corroboration, not certification.
+
+## 3. What this does NOT establish
+
+Test #19 confirms hp=5 moves the pad off the default **in the rule's arithmetic**. It does **not**
+show the moved pad fixes the write cliff on real silicon — that is the headline proof, it needs a
+clean clock, and the jumper bars it. **`SD_hs_align_sweep` and `SD_tx_phase_shmoo` remain unrun
+this crossing**, per your instruction.
+
+## 4. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | **`a387acf` / `a387acf` / `a387acf`** — **driver and roster BOTH MOVED**, deliberately, and a full re-parade is owed |
+| Compiler | **PNut-TS v1.55.4** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **2**, both suites, exit 0 |
+| Writes | the two suites' own test writes on `$0000_0F14`; no format |
+| Hard stops raised | **0** |
+| Bounce count | **2**, unchanged |
+| Brief validation | **ACCEPTED** — and framing it explicitly as a smoke run is what makes a green result safe to report; I have not treated it as certification |
+
+**NEXT CARD: retain `$0000_0F14`, seated.**
+⚠ **The P61→P55 jumper must come out (or gain the 100 Ω series resistor) before the hp=5
+verification, the phase instruments, or any parade.**
+
+**Owed to the container:** nothing from this run — it is green. The queue is Stephen's: jumper
+disposition, then the hp=5 hardware proof, then the full re-parade, then the stale 590 total taken
+from the parade's own `ShowTestEndCounts()`.
