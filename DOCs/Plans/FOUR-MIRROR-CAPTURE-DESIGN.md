@@ -189,8 +189,7 @@ as points are added.
 
 ⚠ **The 10–20-point row is conditional.** Holding SCK at exactly 25 MHz forces `sysclk = 50 × hp`
 MHz — only 200/250/300/350 are usable in range. Sweeping more freely means **SCK rate varies with
-sysclk**, which is legitimate *only if `D` is rate-independent* — which is precisely what the §13
-fixed-delay model asserts. So: sweep freely, then check that the four constant-rate points agree
+sysclk**, which is legitimate *only if `D` is rate-independent* — which is precisely what the BIT-CENTERING §13 fixed-delay model asserts. So: sweep freely, then check that the four constant-rate points agree
 with the free ones. **They must, or the model is wrong** — and that disagreement would be a
 finding, not a nuisance.
 
@@ -262,7 +261,7 @@ answer.
 
 **⛔ And Δm cannot be separated from `D` by any amount of sweeping.** Δm is a propagation-plus-RC
 delay through passive copper — **constant in nanoseconds, with no sysclk dependence whatever**.
-`D` is also constant in nanoseconds (that is the §13 model). Two ns-constants entering the same
+`D` is also constant in nanoseconds (that is the BIT-CENTERING §13 model). Two ns-constants entering the same
 difference are **algebraically indistinguishable**: the sysclk sweep of §5.2 resolves the *sum*
 `D + Δm` to ±0.1 ns, and **no number of points can split it.** There is no sysclk-varying wavefront
 term to cancel, because the wavefront offset does not vary with sysclk — which is precisely why it
@@ -359,7 +358,7 @@ That is a much stronger test than "the two numbers are close", and it is falsifi
 **Precision.** ±1.0–1.5 ns on `D`, against a 2.1 ns spread across the four band edges. Adequate,
 not luxurious.
 
-**Pre-registered prediction** (from the §13 fixed-delay model): stage-4 ≈ **16 ns** SCK-edge →
+**Pre-registered prediction** (from the BIT-CENTERING §13 fixed-delay model): stage-4 ≈ **16 ns** SCK-edge →
 MISO; the Red **materially less**.
 
 **⛔ Limits specific to M4.**
@@ -413,7 +412,7 @@ bits at one sysclk should give the same `n`. Then, with `T_i = 1/f_i` and `φ = 
 | observation | meaning |
 |---|---|
 | `n` **constant in sysclks** across the sweep | it is a **PHASE** — scales with the clock |
-| `D` **constant in ns**, so `n` grows with sysclk | it is a **PROPAGATION DELAY** — the §13 model |
+| `D` **constant in ns**, so `n` grows with sysclk | it is a **PROPAGATION DELAY** — the BIT-CENTERING §13 model |
 
 **⛔ Limits specific to M1.**
 1. **Loop delay, not card delay** — as above. Never attribute it to the card alone.
@@ -569,7 +568,7 @@ The cost is wire and solder, not capture depth. **Nothing is given up.**
 #### U2 — ⭐ MOSI is a known-answer control, and it rides free in every capture
 
 MOSI is launched by the P2's own smart pin from the same SCK. That path is a **digital pipeline**,
-so its offset from SCK is fixed **in sysclks**. MISO's offset, if the §13 model is right, is fixed
+so its offset from SCK is fixed **in sysclks**. MISO's offset, if the BIT-CENTERING §13 model is right, is fixed
 **in nanoseconds**. So one capture contains **both limbs of the campaign's central question**,
 measured by the same instrument, in the same run, on the same grid:
 
@@ -1600,7 +1599,7 @@ Only three of the five can change driver code, and the order is not the order th
 | M4, M2 | ⛔ **change nothing.** Confidence and context |
 
 ⭐⭐ **And U3 (fine sysclk stepping) may be off the critical path entirely.** 0F14 measures ≈8.6 ns
-against the §13 model's ≈16 ns for a stage-4 card — a **2.6 sysclk** difference, **visible on the
+against the BIT-CENTERING §13 model's ≈16 ns for a stage-4 card — a **2.6 sysclk** difference, **visible on the
 existing 1-sysclk grid.** Classifying cards needs no `CLKSET` machinery; only *measuring one
 precisely* does.
 
@@ -1626,9 +1625,10 @@ suite is designed to measure rather than assume.
 
 **Added 2026-08-26, container, session 91.** This section proposes no instrument. It asks a prior
 question: *of all the edges this bus produces, which ones would change what the driver does?* — and
-it answers that the campaign has been looking at the wrong ones. Numbered §14 because six live
-cross-references (§5.2, §7.1, §8.1, §11.6.4) point at a **"§13 model"** that was never written into
-this document; that slot is left reserved rather than claimed.
+it answers that the campaign has been looking at the wrong ones. Numbered §14 simply as the next section.
+(The six *"§13 model"* cross-references in §5.2, §7.1, §8.1 and §11.6.4 are **cross-document** — they
+name `BIT-CENTERING-RUN-BRIEF.md` §13, the fixed-delay model, whose 15.0 ns stage-4 figure is the
+"≈16 ns" cited in §11.6.4. They read as internal and are now qualified in place.)
 
 ### 14.1 ⭐⭐ The reframe: every measurement we have is INTERIOR, every fault we have had is at a SEAM
 
@@ -2308,7 +2308,7 @@ never been separated:
 | a measured interval `D` is… | …therefore it is | whose |
 |---|---|---|
 | constant in **sysclks** | a `WAITX` / instruction count | ⭐ **ours — fixable** |
-| constant in **nanoseconds** | a **propagation delay** | the card's silicon (the §13 model) |
+| constant in **nanoseconds** | a **propagation delay** | the card's silicon (the BIT-CENTERING §13 model) |
 | constant as a **fraction of the bit cell** | a true **phase** | the interface |
 
 ⭐⭐ **This is M1's open question, finally given its axes.** §7.2 posed exactly this fork — *"`D`
