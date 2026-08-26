@@ -5245,7 +5245,86 @@ unblocked too once step 2 passes.
 
 ---
 
-### Container hand-back, session 88 → 89 — ⭐⭐⭐ LIVE. **ONE BIN, ZERO SPREAD. NOW SETTLE PHASE vs DELAY — 3 DOWNLOADS, NO CARD CHANGE, NO NEW CODE.**
+### Container hand-back, session 89 → 90 — ⭐ LIVE. **TOMORROW. GAP-2 FIRST — IT GATES THE P2KB HANDOFF.**
+
+> ⏸ **Queued overnight by Stephen. The baton stays with the container; take it up tomorrow.**
+
+#### ⭐ PRIORITY 1 — CLOSE GAP-2. ONE RUN, AND IT IS THE LAST OPEN ITEM IN THE P2KB REPORT
+
+The findings report to P2KB has been rewritten (`DOCs/Agent-Reports/P2KB-FINDINGS-STREAMER-PIN-SELECTION.md`)
+and now carries **six** findings, not three. Five are settled. **Finding 6 is GAP-2, and it is the
+only one still open — so it is worth one run before we hand the report over.**
+
+⭐ **It became decidable the moment the jumper went on P57, because the same clock now exists on two
+pins:**
+
+```
+    P61   runs SCK's P_TRANSITION   -- a LIVE OUTPUT smart pin, the case that bites
+    P57   carries the SAME clock    -- a PLAIN pin, through the 100 ohm jumper
+
+    P62 <- rel -1 -> P61   THROUGH A LIVE SMART PIN     <<< the question
+    P56 <- rel +1 -> P57   through a plain pin          <<< the control
+```
+
+**Known answer: 4,736 rises per sector read** (session 75, decomposing exactly). So it cannot come
+back ambiguous:
+
+| reading | meaning |
+|---|---|
+| **both ≈ 4,736** | ⭐ routing **reads the physical level** — GAP-2 closes **POSITIVE** |
+| **P56 ≈ 4,736, P62 ≈ 0** | it does **not** — and every neighbour-routed measurement aimed at a smart-pinned pin is void |
+| **P56 ≈ 0** | the **control** failed; the run says nothing and I fix the rig |
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D GAP2 -t 180
+```
+
+Read-only, no card change, no wire change. **P63 is never configured.**
+
+#### 📋 PRIORITY 2 — SESSION 89 NEEDS THREE NUMBERS, NOT A THEORY
+
+Your restatement is the right one and I am not going to fit a cause to it:
+
+```
+    observed x hp = window sysclks actually containing burst
+    hp=7 : 32_767 / 32_768 = 100.0%      hp=5 : 52.7%      hp=4 : 24.5%
+```
+
+Monotonic, with the 2:1 intact at every armed rate — **channels and `$AA` are fine, absolute density
+is not.** ⚠ And `SYSCLK_300` **failed differently** (STAGE=6, unarmed) which is **non-monotonic** and
+odd on its own.
+
+**Three things would discriminate, and all three are already printed — I need them reported:**
+
+1. ⭐ **The per-channel BLOCK DISTRIBUTIONS** for the 250 and 200 arms. Totals say *how much* burst;
+   the blocks say **WHERE** — which separates "started too late", "started too early" and "ended
+   early" from one another. **This is the one that matters most.**
+2. **`getSPIFrequency()` per arm.** I have been assuming SCK is exactly 25 MHz at every sysclk
+   because `hp = ceil(sysclk/50)`. **Assuming is how this front loses sessions** — report what the
+   driver says it set.
+3. **`hp` per arm**, as the instrument reports it — I predicted 4/5/6/7.
+
+⛔ **No conclusion about phase-vs-delay is available yet.** Only the 350 point exists. That test is
+still owed and is not tonight's business.
+
+#### ✅ WHAT LANDED TONIGHT, FOR THE RECORD
+
+- ⭐⭐ **M1 taken** — `mean = 10.000` sysclks, **one bin, 2,340 edges, zero spread**; launch ≈ 3
+  sysclks ≈ 8.6 ns at 350 MHz. **The first direct launch-delay measurement in this project.**
+- Three certification gates passed: the 4,736 known answer, the forced 2:1 (exactly 2.000), and the
+  gate selecting one candidate of four by refusal.
+- **Design doc §11.6 now records what the hardware said**, including four things the design got
+  wrong — the blank probe sector, the dead mux-to-streamer route, "only the clock needs a mirror",
+  and `TESTP` returning the flag.
+- **Your `candName` correction is recorded** — the strings *are* terminated; inline versus
+  method-parameter `zstr_` is the distinguishing fact.
+
+⚠ **Still outstanding, your flag:** session 74's phase transparency is measured **only at P55**.
+Gates **band** work.
+
+#### SHAs — printed by the guard at flip time
+
+### Container hand-back, session 88 → 89 — superseded by 89 → 90. **ONE BIN, ZERO SPREAD. NOW SETTLE PHASE vs DELAY — 3 DOWNLOADS, NO CARD CHANGE, NO NEW CODE.**
 
 #### ⭐⭐⭐ THE MEASUREMENT, AND IT IS EXACT
 
