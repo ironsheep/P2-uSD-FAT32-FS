@@ -15254,3 +15254,114 @@ verification, the phase instruments, or any parade.**
 **Owed to the container:** nothing from this run — it is green. The queue is Stephen's: jumper
 disposition, then the hp=5 hardware proof, then the full re-parade, then the stale 590 total taken
 from the parade's own `ShowTestEndCounts()`.
+
+---
+
+# BENCH SESSION 77 — ✅ **NO ORDINARY WRITE APPROACHED THE CEILING.** ⭐ **BUT THE HEALTHY LIMB IS SPIKY, TWO RUNS DISAGREE 10x ON THE MAX, AND THAT IS WHY THE PROVOCATION MISSED.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **Gigastone "Camera Plus" 64GB, VIOLET,
+`$0000_0F14`**, seated, healthy at the end. Compiler **PNut-TS v1.55.4**. Buildable/driver/roster
+`8d710dd`. Tree clean. Three runs.
+
+## 1. ✅ The check that outranks everything — clean, both runs
+
+```
+run 1: min=0 ms  max=42 ms  mean=3 ms  timeouts=0
+run 2: min=0 ms  max= 4 ms  mean=1 ms  timeouts=0
+```
+
+**`timeouts=0` in both.** No ordinary write on a healthy card hit the ceiling.
+
+## 2. ⭐ The healthy limb is SPIKY, and the two runs disagree by 10x
+
+Run 1's twenty samples were **not** a flat distribution:
+
+```
+18 of 20 : 0-1 ms over 134-187 polls
+sample 12:   4 ms over   632 polls
+sample  7:  42 ms over 7_485 polls   <- 42x the typical, 50x the polls
+```
+
+Run 2, **same card, minutes later**: worst sample **4 ms**. No 42 ms outlier at all.
+
+**Consequence — the reported headroom figure is unstable and should not be read as a safety
+margin:**
+
+```
+run 1: ">>> Headroom factor ~11x against the worst sample."
+run 2: ">>> Headroom factor ~125x against the worst sample."
+```
+
+**Same card, same ceiling, an order of magnitude apart.** It is computed against *that run's*
+worst sample, so at n=20 it measures **sampling luck, not the card.**
+
+**This is the first real look at the healthy limb and its headline is that the limb is spiky.**
+Our single prior data point — 1 ms / 151 polls, session 76 — was a *typical* sample, and taken
+alone it would have understated the tail by 42x.
+
+## 3. ⭐ Phase 2 answered: program time does NOT scale with sector count
+
+```
+run 1: 8 sectors: 1 ms over 92 polls   (single-sector max was 42 ms)
+run 2: 8 sectors: 0 ms over 93 polls   (single-sector max was  4 ms)
+```
+
+**92 and 93 polls for eight sectors — fewer than a typical SINGLE-sector write (134-187).**
+Multi-block writes pipeline; program time is per-transaction, not per-sector. Reproduced twice.
+
+## 4. ⛔ Phase 3 did not take — reported UNTESTED, not refuted. Verbatim:
+
+```
+--- PHASE 3: MANUFACTURE A PREMATURE TIMEOUT (section 4.3) ---
+  longest measured program time: 4 ms
+  setting the ceiling to 3 ms -- BELOW it, deliberately
+  ceiling now reads: 3 ms
+  [step 2] issuing the write that will be abandoned mid-program...
+  [step 2] write returned 8  ERROR()=0  busy=1 ms  timedOut=0
+  >>> THE TIMEOUT DID NOT FIRE. The card finished inside the reduced
+  >>> ceiling, so steps 4-6 were never armed. NOT A REFUTATION --
+  >>> the provocation simply did not take. Lower the ceiling further.
+  ceiling restored to 500 ms
+```
+
+**Steps 4, 5 and 6 were never armed, so there are no lines for them.** The instrument called this
+correctly — the pre-registered *"too fast to undercut is UNTESTED not refuted"* branch fired, and
+it restored the ceiling.
+
+## 5. ⭐ And §2 explains §4 — the provocation is aimed at the wrong statistic
+
+**The ceiling is derived from the same unstable max.** Run 2 observed a max of 4 ms, set the
+ceiling to 3 ms — and then fired at a write that took **1 ms**, a perfectly typical sample. It was
+never going to catch it.
+
+**Undercut the TYPICAL, not the run's max.** With `min=0`, `mean=1` and 18 of 20 samples at
+0-1 ms, a ceiling at or below **1 ms** should catch a large fraction of writes, where 3 ms catches
+almost none. Chasing the max is chasing the rare tail — the one value that changes 10x between
+runs.
+
+⚠ One bound to check first: `SD_RT_crc_diag_tests` covers *"ignored-below-floor"*, so a floor
+exists and may prevent the ceiling going as low as 1 ms. **If the floor is above the typical
+program time, this card cannot be provoked this way at all** — and that is itself the answer, not
+a failure.
+
+## 6. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | **`8d710dd`** across all three |
+| Compiler | **PNut-TS v1.55.4** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **3** (2 profile + 1 identify) |
+| Writes | LBA `100_000` only, RAW mode, no FAT/dir/mount touched; ceiling restored |
+| Card state | **healthy, NOT wedged, no power cycle needed** — identify clean afterwards |
+| Hard stops raised | **0** |
+| Bounce count | **2**, unchanged |
+| Brief validation | **ACCEPTED** — pre-registering the two outcomes that weaken the claim is what let §4 be reported as untested instead of argued into a result |
+
+**NEXT CARD: retain `$0000_0F14`, seated.** ⚠ Jumper still fitted; phase instruments still barred.
+
+**Owed to the container:** the ceiling target (§5) — aim below the typical, and check the floor
+first; and whether the spiky limb (§2) changes the wedge model, since section 4.3 assumes a
+program time you can bracket, and this card's varies 42x between samples. Still on Stephen's
+queue: jumper disposition, hp=5 hardware proof, full re-parade, and the stale 590 total.
