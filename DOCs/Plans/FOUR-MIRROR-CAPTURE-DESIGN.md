@@ -1619,3 +1619,298 @@ confirmed by the run sheet *and* by P55/P56/P57 working in a transcript (§10.5.
 
 **Phase 1 (§11) is buildable as specified.** The remaining unknowns are all things the certification
 suite is designed to measure rather than assume.
+
+---
+
+## 14. ⭐⭐ THE SEAM AXIS — WHICH EDGES ACTUALLY MATTER, AND THE ONES WE HAVE NEVER LOOKED AT
+
+**Added 2026-08-26, container, session 91.** This section proposes no instrument. It asks a prior
+question: *of all the edges this bus produces, which ones would change what the driver does?* — and
+it answers that the campaign has been looking at the wrong ones. Numbered §14 because six live
+cross-references (§5.2, §7.1, §8.1, §11.6.4) point at a **"§13 model"** that was never written into
+this document; that slot is left reserved rather than claimed.
+
+### 14.1 ⭐⭐ The reframe: every measurement we have is INTERIOR, every fault we have had is at a SEAM
+
+M1 through M5 are all **interior** measurements. Each treats the burst as an infinite periodic train
+and asks about a representative cycle somewhere in the middle: how long after an SCK edge does MISO
+move, how wide is the eye, where does our sampling instant sit, is the delay a continuum or two
+classes. All five are questions about *steady state*.
+
+**Every fault this project has actually shipped or chased has been a seam fault.**
+
+| fault | where it actually lives |
+|---|---|
+| hp=5 write cliff | the **first** SCK transition after DIR-rise — the write path's own comment: *"the first SCK transition slips by a full half-period"* |
+| stored whole-sector shift (`a41c839`) | `RDFAST`'s variable latency sitting **inside the entry window** |
+| Phase 1.5 read fix | `WYPIN` landing after the first base-period boundary |
+| wedge → `-3` (§4.3, §7.4) | the **CS** transitions around a card that is programming |
+| interrupted burst (session 90) | **gaps** — a continuity property; neither entry, nor interior |
+
+⛔ **An interior measurement cannot see any of them.** A periodic train that is one whole bit out of
+index looks *perfectly in phase* from the middle. The campaign has been instrumenting the middle of
+the burst, and the driver's failures live at its edges.
+
+### 14.2 ⭐⭐ THE CARD FRAMES BYTES FROM CS — so the ranking is not ours to choose
+
+This is spec, not inference:
+
+> **SD Physical Layer §7.2** — *"Every command or data block is built of 8-bit bytes and is byte
+> aligned with the CS signal (i.e. the length is a multiple of 8 clock cycles). **The card starts to
+> count SPI bus clock cycle at the assertion of the CS signal.** Every command or data token shall be
+> aligned with 8-clock cycle boundary."*
+> `DOCs/Specs/Part1PhysicalLayer.txt:27219`
+
+The card's byte frame has exactly one origin: **the CS falling edge.** Everything after it is a
+running count of SCK edges from that origin. Our 4,736-edge budget (`4,096 + 16 + 624`) *is* that
+count — and we have only ever measured it as a **total, at the end, with the seams unlocated.**
+
+Three consequences, and they set the whole agenda below:
+
+1. ⛔ **One extra or missing SCK edge anywhere between CS assertion and the burst re-frames every
+   byte that follows, for the rest of the selection.** It is not a local error, and nothing inside
+   the burst recovers from it. A total that comes out right can still be a transaction that was
+   wrong in the middle and wrong again in compensation.
+2. ⭐ **Phase and index are different quantities.** M1/M3 measure *phase* — where within a bit cell
+   an edge falls, a sub-bit quantity. An **index** error is a whole number of bit cells. The fault
+   at `a41c839` was an index error: *495/495 bytes shifted, three patterns.* **No phase measurement
+   can see it.**
+3. ⛔ **Our reference sector is the one pattern that cannot reveal an index error.** LBA 100,000
+   holds `$AA × 512`. `$AA` has uniform run length — that is exactly why M2 shows one bin — and a
+   one-bit rotation of an alternating pattern **is identical to itself**. Every capture this
+   campaign has taken is maximally blind to the precise fault class this driver has actually
+   shipped. *This is the same shape of error as the blank probe sector in §11.6.3: the reference,
+   not the hardware.*
+
+### 14.3 The six seams in one sector read, and what sits in each window today
+
+A "seam" is a change of control regime on the bus. There are six per `readSector`, and the driver
+crosses all six with **interpreted Spin2** on at least one side.
+
+| # | seam | what changes hands | what sits in the window **today** |
+|---|---|---|---|
+| **S1** | `pinl(cs)` → first command byte | Spin2 → smart pin | Spin2 method entry, `cmd()` framing |
+| **S2** | byte → byte in the token poll | smart pin → smart pin | full Spin2 loop: `sp_transfer_8` call/return, `GETMS()`, two compares, `DEBUG` guards |
+| **S3** | last poll byte → burst start | smart pin **torn down** → streamer | `pinclear`/`pinf`, then **five Spin2 statements, four of them hub byte reads** (`diag_before_b0..b3`, `diag_spi_period`) |
+| **S4** | inside the ORG block | cog → SCK smart pin + streamer | `FLTL`/`DIRH`/`WYPIN`/`WAITX`/`XINIT` — the only seam that has ever been engineered |
+| **S5** | `WAITXFI` → CRC bytes | streamer → smart pin **rebuilt** | **eight Spin2 statements**, four of them hub byte reads, then `WRPIN`/`WXPIN`/`pinh` |
+| **S6** | last CRC byte → `pinh(cs)` | smart pin → Spin2 | CRC compute, cache commit |
+
+⭐ **S4 is the only seam anyone has ever looked at, and it is the only one with a tuning knob.** S3
+and S5 have never been measured, and both of them contain *diagnostic* Spin2 — code added to
+observe the burst, sitting inside the window that determines the burst's alignment. That is the
+same structural mistake the write path's own comment warns against in capitals (*"a
+variable-latency instruction must not sit inside the phase window"*), committed on the read side,
+in the name of diagnostics.
+
+⚠ **And `WAITXFI` does not mean "the clock stopped."** P2KB is explicit: *"The streamer-finished
+event flag is set whenever the streamer runs out of commands to process"* (`p2kbPasm2Waitxfi`). SCK
+is a free-running `P_TRANSITION` armed with 8,192 transitions and **nothing in the driver ever waits
+for it.** S5 therefore tears down and rebuilds the MISO smart pin on a clock whose state is
+assumed, not checked.
+
+### 14.4 ⭐ THE RANKING — which edges matter, by the only test that counts
+
+§11.6.4 established the test: *does it change driver code?* Applied to seams:
+
+| rank | edge-to-edge measurement | driver consequence |
+|---|---|---|
+| **1** | ⭐⭐ **CS fall → running SCK edge count at each seam** | The card's own frame origin (§14.2). Converts a 4,736 **total** into a per-seam **budget**. Any index error becomes locatable rather than merely detectable |
+| **2** | ⭐⭐ **first SCK rise of burst → streamer's first driven/sampled bit**, *in whole bits* | Decides whether `effectiveTxAlignDelay()`'s sawtooth is a **phase** law or an **index** law. Gates whether `tx_wypin_early` is ever safe to ship |
+| **3** | ⭐⭐ **S2 inter-byte gap** (last SCK of byte *n* → first SCK of byte *n+1*) | Largest throughput lever in the driver for small transfers. Decides whether the poll/command loop moves to PASM |
+| **4** | ⭐ **S3 `t_entry` and S5 `t_exit`** | Decides whether the diagnostic Spin2 comes out of the windows. Decomposes the census residual (#115) |
+| **5** | ⭐ **CS fall → first SCK; last SCK → CS rise; CS rise → next CS fall** | The wedge (`-3`) is a CS-timing question that has only ever been probed **by intervention**, never observed |
+| **6** | ⚠ **S5 exit skew: last streamer sample vs last SCK transition** | Read path appears safe *by construction* (below); the write path does not, and neither has been checked |
+| — | ⛔ interior eye, interior jitter (M2) | **Changes nothing.** Already ranked so in §11.6.4 |
+
+### 14.5 "Is the streamer content in phase?" — it is THREE questions, and we ask one
+
+| view | what it answers | instrument | can it see an index error? |
+|---|---|---|---|
+| **Phase** (time) | where in the bit cell the edge falls, sub-bit | mirror capture — M1/M3 machinery, already built | ⛔ **No** |
+| **Index** (count) | how many whole SCK cycles between the burst's first edge and the streamer's first bit | mirror capture **+ a non-uniform pattern** | ✅ Yes |
+| **Content** (payload) | what the card actually stored or returned | `SD_stored_shift_probe` technique — **no capture at all** | ✅ Yes, directly |
+
+⭐ **The content view is the cheapest and the strongest, and it already exists.** It is what proved
+the `a41c839` fault at the card (*495/495 bytes shifted*). It needs no wires, no capture cog, no
+alignment argument — and it is **false-negative-only** in exactly the sense Stephen requires of new
+verification code: a probe that fails to detect a slip reports "clean," never "shifted."
+
+⛔ **Its one precondition is a pattern with non-uniform run length**, which `$AA` is not. A
+position-stamped sector (`byte[i] := i`, or any sequence whose every 8-bit window is unique) makes
+the *content itself* name the slip and its size. **This is the single highest-value change on this
+page and it is a one-line change to a test fixture.**
+
+Used together the three views cross-check: phase and index come from the capture, content comes
+from the card, and they are independent paths to the same number. Agreement is real corroboration;
+disagreement localises the fault to the instrument or the driver.
+
+### 14.6 "Is there a huge lag at the boundary?" — and why it is the census's missing term
+
+Define, all in SCK-cycle-equivalents so they compare against payload directly:
+
+```
+t_entry  = last SCK edge of the command/token regime  ->  first SCK edge of the streamer burst
+t_exit   = last SCK edge of the streamer burst        ->  first SCK edge of the CRC regime
+t_gap[n] = last SCK edge of poll byte n               ->  first SCK edge of poll byte n+1
+```
+
+The census task (#115) models `total = payload + residual` and asks whether the residual is
+clock-invariant (normal) or growing (poll pressure — *ours*, and fixable). **It plans to infer that
+from two clock points.** These three quantities *are* the residual, decomposed:
+
+```
+residual  =  t_entry + t_exit + SUM(t_gap[n]) + card latency
+```
+
+⭐ Measuring the seams answers the census's question **directly rather than by inference from a
+two-point fit** — and it separates the one term we control (Spin2 in the windows) from the one we
+do not (card latency). A residual that is 80% `SUM(t_gap)` is a driver defect with a known fix. A
+residual that is 80% card latency is a card property, and the predictor hunt should stop.
+
+### 14.7 ⭐⭐ SESSION 90 MAY HAVE ALREADY MEASURED THIS, ACCIDENTALLY
+
+Session 90 found the read burst **interrupted at lower sysclk**: 350 MHz = 64 contiguous blocks, no
+gaps; 250 = 37 blocks over span 41, four gaps; 200 = 27 over span 63, **thirty-six gaps** — with
+per-block density *exactly* theoretical everywhere (73 vs 73.1, 102–103 vs 102.4, exactly 128 vs
+128.0).
+
+**First, the decomposition, because it fixes the units.** A block is **512 samples**, the buffer is
+**32,768 samples**, and per-block density is counted in **SCK edges, not cycles** — `512/hp` gives
+73.1 at hp=7, 102.4 at hp=5, 128.0 at hp=4, reproducing all three reported figures. It also
+reproduces the M1 pair exactly: `64 x 73.1 = 4,681` edges = **2,340 cycles**, which is the SCK 4,681
+and MISO 2,340 of §11.6.2. The window is therefore **93.6 / 131.1 / 163.8 µs** at 350 / 250 / 200
+MHz, against a ~620 µs transaction.
+
+**Now the finding, in those units:**
+
+| sysclk | window | window in SCK cycles | populated | fill |
+|---|---|---|---|---|
+| 350 | 93.6 µs | 2,341 | 2,340 (64 blocks, contiguous) | ✅ **100%** |
+| 250 | 131.1 µs | 3,277 | 1,894 (37 blocks, span 41) | ⚠ 58% |
+| 200 | 163.8 µs | 4,096 | 1,728 (27 blocks, span 63) | ⛔ **42%** |
+
+⛔ **At 200 MHz the window is EXACTLY 4,096 SCK cycles — precisely the length of the 4,096-bit
+streamer burst — and it is 42% full, spread across 63 of its 64 blocks.** A window that size, landed
+on that burst, should be saturated. It is not, and the shortfall is not at one end; it is
+distributed. **That is a seam question in the strictest sense: either the burst has internal seams
+nobody designed, or the window is not sitting where we believe it is.** Both are invisible to every
+interior measurement in this document, and both matter to the driver.
+
+⭐ **The leading hypothesis is that the window is catching the regimes on either side of the burst.**
+S2's poll and S5's CRC are, by construction, eight SCK cycles of activity separated by long
+interpreted-Spin2 idles — the exact signature of "thirty-six gaps." The trigger is a hub flag polled
+in Spin2, and Spin2 speed scales with sysclk, so **where the window lands relative to the
+transaction is itself sysclk-dependent** and has never been checked. If that is what this is, the
+number this section wants most — the inter-byte gap, rank 3 above — **is already sitting in session
+90's capture, unanalysed.**
+
+⚠ **But one discrimination must come first, and the density argument does not supply it.** Density
+being exactly theoretical *within populated blocks* is consistent with both explanations:
+
+- **Signal gaps** — the bus really was idle. A driver finding.
+- **Recording gaps** — the capture dropped samples. An **instrument** finding, which would put every
+  capture-derived number at that sysclk in doubt, M1 included.
+
+A dropped-sample recorder loses whole spans; it does not thin the spans it keeps. So density is
+right under either hypothesis, and **session 90's "this is a driver finding, not an instrument one"
+is not yet established by the evidence offered for it.**
+
+✅ **The discriminator is free and needs no bench run:** in a gap block, look at the *other seven
+channels*. If the block is present in the recording and shows CS asserted with MISO static, the bus
+was genuinely idle — signal gap. If the gap blocks are absent from the recording rather than empty,
+it is a recorder gap. The span figure (27 blocks *over a span of 63*) already leans toward
+signal-gap, since a shortened recording would not span 63 — but that is an inference from one
+number, and the per-channel check settles it from data already in hand.
+
+### 14.8 ✅ The interior is safe by construction — closing a worry rather than opening one
+
+The streamer and SCK are **two independent open-loop generators**, nominally rate-matched, that must
+stay in lockstep for 4,096 bits with nothing locking them. That deserves a number rather than a
+shrug.
+
+With `spi_period = hp` and `xfrq := $4000_0000 / hp` (one sample per full SCK period):
+
+| hp | xfrq | NCO period (sysclks) | ideal | drift over 4,096 bits |
+|---|---|---|---|---|
+| 7 | 153,391,689 | 14.0000000131 | 14 | **0.00005 sysclk** |
+| 4 | 268,435,455 (after the `-1`) | 8.0000000298 | 8 | **0.0001 sysclk** |
+
+⭐ **Accumulated interior drift is four orders of magnitude below one sysclk, and six below one bit
+cell.** The open-loop design is sound, the `xfrq -= 1` correction is not load-bearing for drift, and
+**no interior mechanism can produce a bit slip.** Which is precisely the point of this section: if
+the interior cannot slip and the driver has demonstrably slipped, **the slip entered at a seam.**
+
+### 14.9 ⭐ IF WE COULD MEASURE ANYTHING — ranked by value per line of new code
+
+Stephen's constraint governs: *less new test code is better*, and *new verification code must be
+capable only of false negatives.*
+
+| | measurement | how | cost | risk class |
+|---|---|---|---|---|
+| **A** | ⭐⭐ **A shared timebase for every seam, with no wires at all** | `GETCT` reads the **system** counter — *"free-running… increments every clock"* (`p2kbPasm2Getct`), **common to all cogs**. Stamp it into a hub array at each regime change, inside the ORG blocks where it costs 2 clocks and is exact; the capture cog stamps its own `XINIT`. Every seam then carries an absolute timestamp on a clock shared with the capture | ~8 `GETCT`+`WRLONG` pairs behind a compile flag | false-negative-only: a missing stamp reads as zero |
+| **B** | ⭐⭐ **A non-uniform reference sector** | replace `$AA × 512` with `byte[i] := i` | one line in a fixture | false-negative-only |
+| **C** | ⭐⭐ **A sliding capture window** | the transaction is ~620 µs and the window ~187 µs, but density is *exactly* theoretical, so the transaction is highly repeatable. Sweep the trigger offset over repeated reads and stitch | one `WAITX` before `XINIT`, plus a loop | a badly placed window shows nothing — it cannot invent an edge |
+| **D** | ⭐ **Running edge count against CS**, not total | count per seam, not per sector | analysis only, on existing captures | — |
+| **E** | ⚠ **Is the MISO pad floating during the S3/S5 teardown?** | a **DC** question at a seam — exactly what §9.3's measure-levels-slowly trick is for. **This is the ADC leg's first concrete application**, and §9 currently has none | §9 machinery | §9.8 gates apply |
+| — | ⛔ **True analog edge shape at a seam** | not available. §4.1 stands | — | — |
+| — | ⛔ **Sub-sysclk on a single shot** | foreclosed: M1 measured **zero spread**, so averaging cannot narrow it. Only varying sysclk does | — | — |
+
+⭐ **A and B together are the whole proposal.** A gives every seam a timestamp on a clock the capture
+shares; B makes an index error visible in the payload. Neither needs a wire, a pin, or a bench
+session to design. **Both are false-negative-only.**
+
+### 14.10 What rides free on data already in hand
+
+No new build, no card seated:
+
+1. **The gap-block channel check** (§14.7) — settles signal-gap vs recorder-gap, and with it whether
+   M1's numbers at low sysclk are trustworthy.
+2. **The S2 inter-byte gap** — if the 200 MHz gaps are the poll loop, the rank-3 measurement is
+   already recorded and needs only to be read out.
+3. **Re-reading session 90's populated-block totals against the edge budget** — at 200 MHz the
+   window spans exactly 4,096 SCK cycles and holds only 1,728 of them (§14.7). **A window the exact
+   length of the burst, landed on the burst, is 42% full.** Nothing in the current explanation
+   accounts for that, and the answer is already in the transcript.
+
+### 14.11 ⛔ PRE-REGISTERED, so nothing gets a story fitted afterwards
+
+Following §9's discipline. These are predictions from instruction-timing models, **to be measured,
+not asserted**:
+
+- **P1 — `t_entry` (S3) is 200–600 sysclks**, dominated by the five diagnostic Spin2 statements. If
+  it measures under 50, the interpreter is far faster than assumed and P2 must be revised down with it.
+- **P2 — the S2 inter-byte gap exceeds the 8-cycle byte it separates by more than 10×**, i.e. bus
+  efficiency in the command/poll regime is under 10%.
+- **P3 — the 200 MHz gaps are the command/poll regime**, not a broken streamer burst: the populated
+  blocks will contain **one** contiguous run of ≤ 4,096 SCK cycles, with the remainder scattered in
+  8-cycle clumps.
+- **P4 — ⚠ `tx_wypin_early` is predicted to produce a ONE-BIT INDEX SLIP at hp=7 with the default
+  pad.** In that arm `WYPIN` precedes `WAITX tx_pad`, so the first SCK transition lands at tick
+  `hp = 7` while `XINIT` lands at roughly `tx_pad + 6 ≈ 10` (±2 for instruction timing). **The clock's
+  first rising edge therefore precedes the streamer's first driven bit, and the card clocks in
+  whatever `pinl(_mosi)` left — a zero the driver never intended to send.** The ±2 uncertainty does
+  not reach the conclusion: 8..12 all exceed 7. The shipped order does not have this exposure,
+  because `WYPIN` is last. ⛔ **If this arm ever measures *better* than shipped, that result needs
+  explaining before it is believed** — and it must not be promoted to default on a pass/fail read
+  alone, because `$AA` cannot show the slip it is predicted to cause (§14.2 item 3).
+- **P5 — control limb**: a position-stamped sector written and read back on the shipped build shows
+  **zero** shift. Per [[feedback_measure_both_limbs_before_shipping]], the probe is not verified
+  until its negative case is measured.
+
+### 14.12 What this changes for the driver
+
+| finding | consequence |
+|---|---|
+| index ≠ phase, and `$AA` is blind to index | ⭐⭐ **the reference fixture changes**, and every past capture is re-scoped to phase-only |
+| diagnostic Spin2 sits inside S3 and S5 | ⭐⭐ **move it out** — the same rule the write path already enforces in capitals |
+| S2 dominates the residual (if P2 holds) | ⭐⭐ **PASM poll loop** — the largest throughput lever for small transfers, and it settles the census's residual question outright |
+| `WAITXFI` ≠ clock stopped | ⭐ the write path's exit needs an explicit check; the read path is safe by construction and should say so in a comment rather than by luck |
+| interior drift < 0.001 sysclk | ✅ **closed** — the open-loop pair needs no defence, and no future session needs to re-open it |
+| CS timing never observed | ⭐ the wedge (`-3`) gets its first direct observation instead of another intervention |
+
+⚠ **And the §11.6.4 caveat applies here unchanged:** none of this gives the driver a *runtime*
+capability. Whatever the seams say must come out as a **rule**, a **runtime self-calibration**, or a
+table (rejected). What the seam axis adds is that **a self-calibration would be measuring the wrong
+thing if it swept phase alone** — a pad sweep scored on `$AA` cannot distinguish a correct pad from
+one that is a whole bit out.
