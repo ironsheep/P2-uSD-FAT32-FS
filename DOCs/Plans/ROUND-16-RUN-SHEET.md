@@ -2530,7 +2530,7 @@ between passes."* It did, and that was the entire defect. The hubexec/FIFO diagn
 cog rebuild were both right — I introduced a fresh bug in the same edit.
 
 Fixed: back to `32_768`, plus a **runtime** guard that refuses to run above 65_535 and says why
-(pnut-ts `#error` does not fail a build, so the check has to execute).
+(pnut-ts `#error` does not fail a build, so the check has to execute). **[Correction, 2026-08-26: that parenthetical was true of v1.55.0 and is FALSE from v1.55.2 on — `#error` now writes no binary and exits 1. The runtime guard stays regardless: it catches a value computed at run time, which no preprocessor directive can.]**
 
 **And your actual request is done.** It now prints the assembled **mode word with every field
 broken out**, the **xfrq**, the **buffer address** and the **sample count** *before* arming —
