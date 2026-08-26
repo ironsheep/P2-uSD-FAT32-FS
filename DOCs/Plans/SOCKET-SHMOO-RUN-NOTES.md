@@ -16245,3 +16245,86 @@ produced a histogram off the 16-pin buffer and it would have looked like data.
 | Brief validation | **ACCEPTED**; the arm cannot reach its measurement from the sweep path (§3) |
 
 **NEXT CARD: retain `$0000_0F14`, seated.**
+
+---
+
+# BENCH SESSION 88 — ⭐⭐⭐ **THE FIRST DIRECT LAUNCH-DELAY MEASUREMENT: A SINGLE BIN. 2_340 OF 2_340 SAMPLES AT EXACTLY 10 SYSCLKS, ZERO SPREAD.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **Gigastone "Camera Plus" 64GB, VIOLET,
+`$0000_0F14`**, seated. Compiler **PNut-TS v1.55.4**. Buildable `edbf18d`, driver `3765b2b`,
+roster `ca56c83`. Jumper at P57, untouched. Writes: one sector, `$AA` × 512, LBA `100_000`, RAW.
+
+## 1. ⭐⭐⭐ The distribution, in full
+
+```
+channels identified FROM THE DATA: SCK = ch 1 (4_681 transitions), MISO = ch 2 (2_340)
+ratio x1000 = 2_000   (2000 = the forced 2:1)
+samples=2_340   total=23_400   mean x100 = 1_000 sysclks/100   (bit period 14)
+distribution, delay -> count:
+  10 sysclks : 2_340
+```
+
+**One bin. Every one of 2_340 SCK rises was followed by a MISO change at exactly 10 sysclks.**
+
+Not "narrow" — **zero spread.** And the mean is exact rather than rounded:
+**23_400 / 2_340 = 10.000**.
+
+**Your pre-registered cell was "a narrow spike with mean ~8-13 sysclks."** Observed **10**, dead
+centre, with a distribution tighter than the cell allowed for.
+
+## 2. ⭐ The channel identification is exact, not approximate
+
+| | wanted | measured |
+|---|---|---|
+| SCK (ch 1, P57 via jumper) | `32_768/7` = **4_681** | **4_681** |
+| MISO (ch 2, P58) | `32_768/14` = **2_340** | **2_340** |
+| ratio | 2.000 | **2.000** |
+
+**Both channels hit their forced values exactly**, and the gate named them **from the data** with
+no candidate index hardcoded.
+
+## 3. The launch delay, with your own caveat applied
+
+SD SPI is mode 0 — the card changes DO on the **falling** edge — so the raw mean carries half a
+bit period ahead of the launch:
+
+```
+launch  ~=  mean - hp  =  10 - 7  =  3 sysclks  =  8.6 ns at 350 MHz
+```
+
+**No precision claim beyond the grid**: one sysclk is ±2.86 ns, so this is 3 sysclks on a
+one-sysclk grid, not 8.6 ns to two figures.
+
+## 4. The gate selected correctly, and silently
+
+**The launch section appears exactly once in the transcript** — on the 8-pin candidate. The 4-pin
+and 16-pin layouts returned immediately without printing, which is the selection working as
+designed. **No refusals to report.**
+
+## 5. ⚠ The header naming the candidate is 5_217 characters of garbage
+
+The line you added so the report says *which* candidate it covers is
+`---------------- SCK -> MISO LAUNCH DELAY  [` followed by ~5_200 characters of junk — **the same
+`candName` defect I reported in session 63**, where `zstr_` runs from an entry to the end of an
+unterminated table.
+
+It cost nothing here because the gate prints the channel numbers and counts, which identify the
+candidate unambiguously. **But it garbles precisely the label added to remove that ambiguity.**
+
+## 6. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `3765b2b` / `ca56c83` / **`edbf18d`** |
+| Compiler | **PNut-TS v1.55.4** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **1** |
+| Writes | one sector, `$AA` × 512, LBA `100_000`, RAW mode |
+| Hardware | jumper at P57 — **not touched** |
+| Hard stops raised | **0** |
+| Bounce count | **2**, unchanged |
+| Brief validation | **ACCEPTED** — measuring on the candidate's own fresh buffer is what made §1 possible, and selecting by refusal rather than by index is why no candidate number had to be trusted |
+
+**NEXT CARD: retain `$0000_0F14`, seated.** ⚠ Session 74's phase-transparency control is still
+measured only at **P55**, not P57.
