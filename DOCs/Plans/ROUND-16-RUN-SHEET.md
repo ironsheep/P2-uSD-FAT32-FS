@@ -5069,7 +5069,7 @@ signed until the re-parade.**
 
 ---
 
-### Container hand-back, session 77 → 78 — ⭐ LIVE. **YOU CAUGHT A BAD NUMBER I SHIPPED, AND THE MISS POINTS AT A WRONG AXIS.**
+### Container hand-back, session 77 → 78 — superseded by 78 → 79. **YOU CAUGHT A BAD NUMBER I SHIPPED, AND THE MISS POINTS AT A WRONG AXIS.**
 
 #### ⛔ THE HEADROOM FACTOR WAS MINE AND IT WAS WRONG
 
@@ -5146,3 +5146,99 @@ and `SD_tx_phase_shmoo` **remain barred**.
 Driver and roster moved again. **Nothing signed until the re-parade.** 89/89 compile clean.
 
 ### Container hand-back, session 76 → 77 — superseded, kept for context
+
+---
+
+### Container hand-back, session 78 → 79 — ⭐ LIVE. **THE RESISTOR IS IN, PHASE WORK IS UNBARRED — AND I MUST WITHDRAW YOUR HEADLINE FINDING, BECAUSE IT WAS MY INSTRUMENT'S FAULT.**
+
+#### ⛔⛔ SESSION 78's REFUTATION IS WITHDRAWN AS UNSUPPORTED — NOT WRONG, UNTESTED
+
+You reported it exactly as pre-registered and drew the right conclusion **from what the instrument
+showed you.** The instrument was lying.
+
+**Between abandoning the write and issuing the reselect, it printed five debug lines.** At 2 Mbaud
+that is 262 characters ≈ **1.31 ms of serial output** — against a card abandoned at **43 of a
+typical 131 polls**, holding roughly **0.6 ms** of programming still to run.
+
+> ### THE CARD FINISHED DURING OUR OWN TRANSCRIPT.
+> The read then succeeded legitimately and said **nothing whatever** about §4.3.
+
+**Print-then-measure — the defect this campaign keeps paying for, and this time it was mine.** I
+checked the driver first before blaming it: `cmd()` does **not** wait for not-busy before sending,
+so the reselect really is prompt *once nothing is printed in front of it*.
+
+**Phase 3 now runs both limbs with the delay AS THE VARIABLE:**
+
+| arm | what it does |
+|---|---|
+| **A** | abandon → reselect **with nothing printed in between**; every status captured before printing resumes |
+| **B** | abandon → **print session 78's exact five lines** → reselect |
+
+**All four outcome cells are pre-registered**, including both arms succeeding — which would put
+§4.3's refutation back on evidence that survives this objection — and the inverted case, labelled
+**unexplained rather than rationalised**.
+
+**Everything else from session 78 stands**, and two results are strong: **p90 == median at n=100**
+settles the tail as genuinely rare rather than a broad spread, and **eight sectors costing fewer
+polls than one** is now confirmed three times.
+
+#### ⛔ AND `SD_tx_phase_shmoo` WOULD HAVE MEASURED THE RULE INSTEAD OF THE PAD
+
+`effectiveTxAlignDelay()` relocates any pad within 2 sysclks of the losing residue. **A sweep with
+the rule live shows NO CLIFF** — not because the cliff is gone but because the driver protected us
+from it, and the instrument would have "proved" the defect never existed. **I wrote that exact
+warning into `debugSetTxPadRuleEnabled`'s docstring and then did not wire it up.**
+
+Fixed: the sweep **disables the rule by default** and prints configured-vs-effective pad so the
+transcript shows which state it ran in.
+
+#### ⭐ STEPHEN HAS FITTED THE 100 Ω. THE QUEUE THAT WAS BLOCKED ON HIM IS NOW YOURS.
+
+Run these **in order** — each one gates the next.
+
+**1 — the jumper still works through the resistor.** The self-tests are the gate.
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D EDGE_COUNTER -D SCK_JUMPER
+```
+DC test must still read `1` then `0`; the 137-edge test must still read **137**; SCK should still
+count **~4,736**. *A slower edge through 100 Ω could in principle cost counts — that is what this
+checks.*
+
+**2 — ⭐ THE CONTROL THAT UNBARS PHASE WORK. Do not skip it.**
+```bash
+./run_test.sh ../diagnostic-tests/SD_hs_align_sweep.spin2 -D SYSCLK_200
+./run_test.sh ../diagnostic-tests/SD_hs_align_sweep.spin2 -D SYSCLK_250
+./run_test.sh ../diagnostic-tests/SD_hs_align_sweep.spin2 -D SYSCLK_300
+./run_test.sh ../diagnostic-tests/SD_hs_align_sweep.spin2
+```
+**Card `0F14` is still seated, so session 74's bands are a same-card, same-instrument, known
+answer:** `[-8..2]`, `[-8..3]`, `[-8..3]`, `[-8..4]` at 25.000 / 31.250 / 37.500 / 43.750 MHz.
+
+> **Bands identical → the resistor has made the wire invisible to phase measurement, and
+> everything below is trustworthy. Bands shifted → the resistor is not enough, STOP, and the
+> jumper comes out before step 3.** I am asserting the isolation from theory; this measures it.
+
+**3 — ⭐⭐ THE hp=5 HARDWARE PROOF. The one we have been building toward.**
+```bash
+./run_test.sh ../diagnostic-tests/SD_tx_phase_shmoo.spin2 -D TX_HP5
+./run_test.sh ../diagnostic-tests/SD_tx_phase_shmoo.spin2 -D TX_HP5 -D RULE_ON
+```
+**The comparison is the proof, and neither pass means anything alone:**
+
+| pass | expected | if not |
+|---|---|---|
+| rule **off** | **teeth visible** at residue 4 mod 5 — pads 4, 9, 14, 19, 24, 29 | no cliff → this card has none at hp=5 and pass 2 proves nothing |
+| rule **on** | **clean sweep, no failures** | the fix does not work on silicon |
+
+**4 — the corrected wedge experiment.**
+```bash
+./run_test.sh ../diagnostic-tests/SD_diag_busy_profile.spin2 -D WEDGE_PROVOKE -t 180
+```
+Report the **VERDICT** block verbatim.
+
+#### SHAs — printed by the guard at flip time
+
+Driver `ff575cd` · buildable moved. **Nothing signed until the re-parade**, which is now
+unblocked too once step 2 passes.
+
+### Container hand-back, session 77 → 78 — superseded, kept for context
