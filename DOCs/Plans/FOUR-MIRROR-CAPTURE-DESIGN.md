@@ -1770,58 +1770,78 @@ residual that is 80% card latency is a card property, and the predictor hunt sho
 
 ### 14.7 ⭐⭐ SESSION 90 MAY HAVE ALREADY MEASURED THIS, ACCIDENTALLY
 
-Session 90 found the read burst **interrupted at lower sysclk**: 350 MHz = 64 contiguous blocks, no
-gaps; 250 = 37 blocks over span 41, four gaps; 200 = 27 over span 63, **thirty-six gaps** — with
-per-block density *exactly* theoretical everywhere (73 vs 73.1, 102–103 vs 102.4, exactly 128 vs
-128.0).
+Session 90 reported the read burst **interrupted at lower sysclk** — 350 MHz = 64 contiguous
+blocks; 250 = 37 blocks over span 41, four gaps; 200 = 27 over span 63, **thirty-six gaps** — and
+classified it *"a finding about the driver rather than the instrument."*
 
-**First, the decomposition, because it fixes the units.** A block is **512 samples**, the buffer is
-**32,768 samples**, and per-block density is counted in **SCK edges, not cycles** — `512/hp` gives
-73.1 at hp=7, 102.4 at hp=5, 128.0 at hp=4, reproducing all three reported figures. It also
-reproduces the M1 pair exactly: `64 x 73.1 = 4,681` edges = **2,340 cycles**, which is the SCK 4,681
-and MISO 2,340 of §11.6.2. The window is therefore **93.6 / 131.1 / 163.8 µs** at 350 / 250 / 200
-MHz, against a ~620 µs transaction.
+⛔ **That classification is wrong, and its own transcripts say so.** This was checked against the
+archived logs in session 91, container-side, with no bench run and no new build.
 
-**Now the finding, in those units:**
+**First, the units.** A block is **64 bytes of serially-packed per-channel bits = 512 samples**, the
+buffer is 32,768 samples, and density is **SCK edges per block** = `512/hp`: 73.1 at hp=7, 102.4 at
+hp=5, 128.0 at hp=4. That reproduces all three reported densities and also reproduces the M1 pair
+exactly (`64 × 73.1 = 4,681` edges = **2,340 cycles** = the SCK 4,681 / MISO 2,340 of §11.6.2).
 
-| sysclk | window | window in SCK cycles | populated | fill |
-|---|---|---|---|---|
-| 350 | 93.6 µs | 2,341 | 2,340 (64 blocks, contiguous) | ✅ **100%** |
-| 250 | 131.1 µs | 3,277 | 1,894 (37 blocks, span 41) | ⚠ 58% |
-| 200 | 163.8 µs | 4,096 | 1,728 (27 blocks, span 63) | ⛔ **42%** |
+**Now the actual block shapes**, from the encoding candidate each transcript marks `<<< SAW THE BUS`:
 
-⛔ **At 200 MHz the window is EXACTLY 4,096 SCK cycles — precisely the length of the 4,096-bit
-streamer burst — and it is 42% full, spread across 63 of its 64 blocks.** A window that size, landed
-on that burst, should be saturated. It is not, and the shortfall is not at one end; it is
-distributed. **That is a seam question in the strictest sense: either the burst has internal seams
-nobody designed, or the window is not sitting where we believe it is.** Both are invisible to every
-interior measurement in this document, and both matter to the driver.
+| sysclk | block profile |
+|---|---|
+| 350 | `73` × **64 blocks, every one** — saturated, no end in view |
+| 250 | `102–103` × 33 blocks, then **block 33 → 47**, then `16, 2, 14` at blocks 37/39/40 |
+| 200 | `128` × 14 blocks, then **block 14 → 55**, then `16, 15, 1` at 18/20/21, then `13–16` at 45–62 |
 
-⭐ **The leading hypothesis is that the window is catching the regimes on either side of the burst.**
-S2's poll and S5's CRC are, by construction, eight SCK cycles of activity separated by long
-interpreted-Spin2 idles — the exact signature of "thirty-six gaps." The trigger is a hub flag polled
-in Spin2, and Spin2 speed scales with sysclk, so **where the window lands relative to the
-transaction is itself sysclk-dependent** and has never been checked. If that is what this is, the
-number this section wants most — the inter-byte gap, rank 3 above — **is already sitting in session
-90's capture, unanalysed.**
+⭐⭐ **The burst is perfectly contiguous at every rate. It is not interrupted anywhere. It simply
+ENDS inside the window at 250 and 200 MHz** — at block 33 and block 14 respectively — and everything
+after that is the post-burst, byte-at-a-time regime. **The "thirty-six gaps" are the seams, not a
+broken burst.**
 
-⚠ **But one discrimination must come first, and the density argument does not supply it.** Density
-being exactly theoretical *within populated blocks* is consistent with both explanations:
+**Why the window slides.** The capture is a fixed 32,781 **sysclks**, so it covers a larger fraction
+of a transaction that is itself shorter in sysclks as sysclk falls:
 
-- **Signal gaps** — the bus really was idle. A driver finding.
-- **Recording gaps** — the capture dropped samples. An **instrument** finding, which would put every
-  capture-derived number at that sysclk in doubt, M1 included.
+| sysclk | read | window opens | window covers |
+|---|---|---|---|
+| 350 | 217,944 sysclks (623 µs) | 58.5% in | 15.0% of the read |
+| 250 | 174,312 sysclks (697 µs) | 62.4% in | 18.8% |
+| 200 | 152,720 sysclks (764 µs) | 63.9% in | **21.5%** |
 
-A dropped-sample recorder loses whole spans; it does not thin the spans it keeps. So density is
-right under either hypothesis, and **session 90's "this is a driver finding, not an instrument one"
-is not yet established by the evidence offered for it.**
+At 350 the window is narrow enough to sit wholly inside the data phase. At 200 it is half again as
+wide *in transaction-fraction* and slides off the end of it. **Every transcript prints these offsets,
+and prints `*** THE CAPTURE CLOSED BEFORE THE READ FINISHED. ***` in capitals.** The information
+needed to reject the interrupted-burst reading was in the same transcript as the reading.
 
-✅ **The discriminator is free and needs no bench run:** in a gap block, look at the *other seven
-channels*. If the block is present in the recording and shows CS asserted with MISO static, the bus
-was genuinely idle — signal gap. If the gap blocks are absent from the recording rather than empty,
-it is a recorder gap. The span figure (27 blocks *over a span of 63*) already leans toward
-signal-gap, since a shortened recording would not span 63 — but that is an inference from one
-number, and the per-channel check settles it from data already in hand.
+⛔ **Instrument defect found while checking this: the µs conversions are hardcoded to 350 MHz.** At
+the 200 MHz arm the log prints *"capture window: 32_781 sysclks (93 us)"* for what is really 164 µs,
+and *"read window: 152_720 sysclks (436 us)"* for what is really 764 µs. Sysclk counts are correct
+throughout; **only the parenthesised µs are wrong, and they are wrong on every non-350 arm.** Any
+conclusion drawn in µs from a non-350 transcript needs re-checking.
+
+### 14.7.1 ⭐⭐ AND THE INTER-BYTE GAP IS ALREADY MEASURED — rank 3, from the archive
+
+The 200 MHz tail is not noise. On SCK it is a **regular train of single bytes**: blocks 46, 48, 50,
+52, 55, 57, 59, 62, each carrying **exactly 16 edges = 8 SCK cycles = one byte.**
+
+```
+byte-to-byte spacing  = 2.286 blocks = 1,170 sysclks = 5.85 µs
+the byte itself       =    64 sysclks  (8 SCK cycles x 8 sysclks)
+dead bus per byte     = 1,106 sysclks = 138 SCK cycles
+gap : byte            = 17.3 : 1
+bus efficiency        = 5.5%
+```
+
+⭐⭐ **In the byte-at-a-time regime this driver runs the SPI bus at 5.5% efficiency: 138 idle SCK
+cycles for every 8 it uses.** That is `t_gap` from §14.6, measured, on hardware, from a transcript
+taken for another purpose entirely.
+
+**This confirms pre-registered P2 (predicted >10×, measured 17.3×; predicted <10% efficiency,
+measured 5.5%) and P3 (the sparse region is the byte-at-a-time regime, not a fragmented burst).**
+Both were called before the archive was opened, in the commit that added this section.
+
+⚠ **Scope it honestly.** This is one card, one sysclk, one instrument, on the *post-burst* stretch —
+CRC, trailing clocks, deselect — rather than the pre-burst token poll. The poll loop has more Spin2
+per iteration (`GETMS()`, two compares, a `DEBUG` guard) than the CRC path does, so **5.5% is
+plausibly the optimistic end.** The 624 non-payload edges of the 4,736 budget are ~39 bytes; at 146
+sysclks apiece that is ~5,700 sysclks of bus time carrying 39 bytes, against ~10,700 sysclks of
+overhead — a number that now wants confirming rather than inferring.
 
 ### 14.8 ✅ The interior is safe by construction — closing a worry rather than opening one
 
@@ -1860,18 +1880,17 @@ capable only of false negatives.*
 shares; B makes an index error visible in the payload. Neither needs a wire, a pin, or a bench
 session to design. **Both are false-negative-only.**
 
-### 14.10 What rides free on data already in hand
+### 14.10 ✅ WHAT RODE FREE — run in session 91, container-side, no build and no card
 
-No new build, no card seated:
+All three were done. Results in §14.7 / §14.7.1:
 
-1. **The gap-block channel check** (§14.7) — settles signal-gap vs recorder-gap, and with it whether
-   M1's numbers at low sysclk are trustworthy.
-2. **The S2 inter-byte gap** — if the 200 MHz gaps are the poll loop, the rank-3 measurement is
-   already recorded and needs only to be read out.
-3. **Re-reading session 90's populated-block totals against the edge budget** — at 200 MHz the
-   window spans exactly 4,096 SCK cycles and holds only 1,728 of them (§14.7). **A window the exact
-   length of the burst, landed on the burst, is 42% full.** Nothing in the current explanation
-   accounts for that, and the answer is already in the transcript.
+1. ✅ **Signal-gap vs recorder-gap** — **neither.** The burst is contiguous at every rate and simply
+   ends inside the window; the window placement is the variable. M1's numbers are unaffected, because
+   the 350 MHz window is saturated end to end.
+2. ✅ **The S2 inter-byte gap** — **measured: 17.3× the byte, 5.5% bus efficiency** (§14.7.1).
+3. ✅ **Window placement against the edge budget** — the window opens 58–64% into the read at every
+   arm and covers 15–21.5% of it, and the instrument prints so. ⛔ **Plus an instrument defect: the
+   µs conversions are hardcoded to 350 MHz** (§14.7).
 
 ### 14.11 ⛔ PRE-REGISTERED, so nothing gets a story fitted afterwards
 
@@ -1880,11 +1899,10 @@ not asserted**:
 
 - **P1 — `t_entry` (S3) is 200–600 sysclks**, dominated by the five diagnostic Spin2 statements. If
   it measures under 50, the interpreter is far faster than assumed and P2 must be revised down with it.
-- **P2 — the S2 inter-byte gap exceeds the 8-cycle byte it separates by more than 10×**, i.e. bus
-  efficiency in the command/poll regime is under 10%.
-- **P3 — the 200 MHz gaps are the command/poll regime**, not a broken streamer burst: the populated
-  blocks will contain **one** contiguous run of ≤ 4,096 SCK cycles, with the remainder scattered in
-  8-cycle clumps.
+- ✅ **P2 — CONFIRMED, §14.7.1.** Predicted >10×; **measured 17.3×**. Predicted <10% efficiency;
+  **measured 5.5%.** Post-burst regime, 200 MHz, from the archive.
+- ✅ **P3 — CONFIRMED, §14.7.** One contiguous run (blocks 0–14), remainder scattered in **exactly
+  8-cycle clumps**. The burst is not interrupted at any rate.
 - **P4 — ⚠ `tx_wypin_early` is predicted to produce a ONE-BIT INDEX SLIP at hp=7 with the default
   pad.** In that arm `WYPIN` precedes `WAITX tx_pad`, so the first SCK transition lands at tick
   `hp = 7` while `XINIT` lands at roughly `tx_pad + 6 ≈ 10` (±2 for instruction timing). **The clock's
@@ -1904,7 +1922,8 @@ not asserted**:
 |---|---|
 | index ≠ phase, and `$AA` is blind to index | ⭐⭐ **the reference fixture changes**, and every past capture is re-scoped to phase-only |
 | diagnostic Spin2 sits inside S3 and S5 | ⭐⭐ **move it out** — the same rule the write path already enforces in capitals |
-| S2 dominates the residual (if P2 holds) | ⭐⭐ **PASM poll loop** — the largest throughput lever for small transfers, and it settles the census's residual question outright |
+| ⭐⭐ **S2 measured at 5.5% bus efficiency** — 138 idle SCK cycles per 8 used | ⭐⭐ **PASM poll loop.** No longer conditional: this is the largest throughput lever in the driver for small transfers, and it is the census's residual, identified |
+| session 90's interrupted burst | ⛔ **retracted** — window artifact, not a driver finding (§14.7). The burst is contiguous at every rate |
 | `WAITXFI` ≠ clock stopped | ⭐ the write path's exit needs an explicit check; the read path is safe by construction and should say so in a comment rather than by luck |
 | interior drift < 0.001 sysclk | ✅ **closed** — the open-loop pair needs no defence, and no future session needs to re-open it |
 | CS timing never observed | ⭐ the wedge (`-3`) gets its first direct observation instead of another intervention |
