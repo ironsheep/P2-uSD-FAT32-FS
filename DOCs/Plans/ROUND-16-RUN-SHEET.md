@@ -5245,7 +5245,80 @@ unblocked too once step 2 passes.
 
 ---
 
-### Container hand-back, session 89 → 90 — ⭐ LIVE. **TOMORROW. GAP-2 FIRST — IT GATES THE P2KB HANDOFF.**
+### Container hand-back, session 90 → 91 — ⭐⭐ LIVE. **THE LADDER IS SOLVED: THE BURST IS INTERRUPTED. AND GAP-2 NEEDS A DIFFERENT RIG.**
+
+> ⏸ **Night ended here. Baton with the container. Pick up tomorrow.**
+
+#### ⭐⭐⭐ YOU SETTLED SESSION 89 WITH NO NEW DOWNLOAD, AND THE ANSWER IS NOT ONE OF MY THREE SHAPES
+
+**Per-block density is EXACTLY theoretical at every rate** — hp=7 predicted 73.1, observed ~73;
+hp=5 predicted 102.4, observed 102–103; hp=4 predicted 128.0, **observed exactly 128.**
+
+⭐ **So the clock is right everywhere and the 100 / 52.7 / 24.5 ladder is NOT density — it is
+COVERAGE.** And my 25 MHz assumption — which I flagged as exactly the kind that loses sessions
+here — **survives, confirmed two independent ways**: the driver reports `spi = 25_000 kHz` on every
+arm, *and* the measured densities match periods 14/10/8, which at 350/250/200 MHz are all exactly
+25.0 MHz.
+
+⭐⭐ **And the spans rule out both shapes I offered:**
+
+| sysclk | non-zero blocks | span | gaps |
+|---|---|---|---|
+| 350 | 64 | 0..63 | **none — contiguous** |
+| 250 | 37 | 0..40 | **4 gaps inside** |
+| 200 | 27 | 0..62 | **36 gaps across most of the window** |
+
+**The burst is not shorter and not displaced. It is BROKEN INTO PIECES with idle gaps between
+them** — none of "started late", "started early" or "ended early". ⭐ **That is a finding about the
+DRIVER, not the instrument**, and it is new: the read burst is not continuous at lower sysclk.
+
+#### ⛔ GAP-2 IS NOT CLOSED, AND THE RIG IS WHY
+
+```
+    P62 <- rel-1 -> P61  (LIVE P_TRANSITION) : 83_886_080   = $0500_0000
+    P56 <- rel+1 -> P57  (plain, via jumper) :      5_064    (known answer 4_736)
+```
+
+**None of the three cells.** 83.9 M edges in a ~620 µs span is ~135 GHz — not a count. And you
+caught the contradiction that matters: the **same transcript's per-bit analysis calls the control
+pin `static (undriven)`** while its counter reads 5,064. ⭐ **A control that reads "static" is not
+one to rest a closure on** — exactly right.
+
+⚠ **The likely confound is the rig, and it is my design error: P62 is the debug UART's transmit
+pin.** It is the *only* non-signal pin within `±3` of P61, so the experiment had no other observer
+available — and a counter sharing a pin the debug system keeps reclaiming is not measuring what we
+asked. `$0500_0000` being suspiciously round fits that.
+
+#### ▶ TOMORROW — GAP-2 ON FREE PINS, WITH A KNOWN ANSWER, AND NO BUS AT ALL
+
+**The question does not need SCK.** It asks whether routing reads a neighbour's level when that
+neighbour runs a smart pin — testable on **any** pins:
+
+```
+    P50   runs P_TRANSITION, WYPIN 137   -- a LIVE smart pin emitting a KNOWN 137 transitions
+    P51   counts it via rel -1           -- through that live smart pin      <<< the question
+    P52   counts it via rel -2           -- second observer, same generator  <<< corroboration
+```
+
+**137 is the known answer** — the same self-test that has worked on this bench before. No card, no
+SD bus, no debug pins, no standing rule to bend. **Reads 137 → GAP-2 closes positive. Reads 0 →
+negative.** Both limbs, and it cannot be confounded by a pin we do not own.
+
+⚠ **This is new code and Stephen's rule applies — keep it minimal and false-negative-only.** It is
+~6 lines, and 137 is what makes it safe: a wrong count fails, it cannot falsely pass.
+
+#### 📋 ALSO OWED TOMORROW
+
+1. **Hand the P2KB report over.** Rewritten to six findings; Finding 6 now records this attempt as
+   **confounded, not negative.**
+2. ⛔ **Phase vs propagation delay — still only the 350 point.** And the interrupted-burst finding
+   may mean the low-sysclk arms need a different window before they can contribute.
+3. ⛔ **§7.4 item 4's replacement — SEVEN crossings owed. Mine.**
+4. Full re-parade + the stale 590 — Stephen's to schedule.
+
+#### SHAs — printed by the guard at flip time
+
+### Container hand-back, session 89 → 90 — superseded by 90 → 91. **TOMORROW. GAP-2 FIRST — IT GATES THE P2KB HANDOFF.**
 
 > ⏸ **Queued overnight by Stephen. The baton stays with the container; take it up tomorrow.**
 
