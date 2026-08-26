@@ -811,8 +811,13 @@ and `p2kbAppNoteP2an001SinglePinInstrumentationAdc`:
   hardware matching limit, so **averaging does not remove it** — but it **cancels entirely** when
   the same pin compares one card against another, which is how we would use it.
 - A multi-pin measurement must stay inside **one four-pin silicon power group** (P48–P51, P52–P55).
-- `SETSCP`/`GETSCP` — the cog's SCOPE data pipe can aggregate **four 4-pin-block samples per clock
-  for the streamer**, which is the documented route to *streaming* amplitude.
+- **`SETSCP`/`GETSCP` — the four-channel scope pipe.** `SETSCP` enables it and sets the input pin
+  base from `D[5:2]`, so **the base must be a multiple of 4**. `GETSCP` returns
+  `D = {ch3[7:0], ch2[7:0], ch1[7:0], ch0[7:0]}` — **four 8-bit samples packed into one long, in
+  2 clocks**. ⚠ The scope-mode page also says this pipe can feed *the streamer*; that claim rests on
+  one sentence and **is not corroborated by the `SETSCP`/`GETSCP` instruction pages, so treat the
+  streamer path as unconfirmed.** It is not needed — see §9.5.1, which uses the documented cog
+  path.
 
 ### 9.2 ⛔ The governing trade — and why it forbids edge timing
 
@@ -879,10 +884,32 @@ one pass and an ADC channel in the next. **So the ADC costs passes, not pins** �
 channels stand unchanged, and no extra wire is cut.
 
 **Recommendation: take levels as a separate low-speed pass, keep all eight channels digital for the
-timing passes.** Levels are static, so nothing is lost by separating them. Allocate ADC channels
-permanently **only** if a *transient* level question arises — supply droop during a burst is the one
-that would need level and timing in the same transaction. **If ADC channels are ever allocated
-permanently, keep both inside one four-pin silicon group (P52–P55).**
+timing passes.** Levels are static, so nothing is lost by separating them.
+
+⭐ **P52–P55 is the right home if ADC channels are ever allocated permanently, and for two
+independent reasons that happen to agree:** it is one four-pin **silicon power group** (the ADC's
+reference domain), *and* 52 is a **multiple of 4**, which `SETSCP`'s `D[5:2]` pin base requires.
+
+#### 9.5.1 ⭐ Simultaneous levels and timing, without needing the streamer to carry ADC data
+
+The "separate passes" limitation is not actually forced. **Each cog has its own hub FIFO** — that
+is why a cog's streamer conflicts with *its own* hubexec prefetch (§3) and not with another cog's.
+So two cogs can capture at once:
+
+| cog | role | mechanism |
+|---|---|---|
+| **A** | digital timing, 8 channels | streamer → `WRFAST`/`XINIT`, as already designed |
+| **B** | amplitude, 4 channels | `GETSCP` (2 clocks) + `WFLONG`, in cogexec, its own FIFO |
+
+Cog B costs **no streamer** and **no unconfirmed feature** — `GETSCP` is an ordinary 2-clock
+instruction returning four channels at once. A tight `GETSCP`/`WFLONG` loop captures four 8-bit
+channels every few sysclks, which is far faster than the ~80 ns the filter can actually resolve, so
+**the loop is never the bottleneck**.
+
+**What this buys:** levels and timing **in the same transaction**, which is the one thing separate
+passes cannot give — and it is exactly what the transient question needs. **Supply droop during a
+burst** (does `V_OH` sag as the transfer proceeds?) becomes answerable, and it is a plausible
+mechanism for a card that reads fine at the start of a sector and badly at the end.
 
 ### 9.6 Which of the five measurements benefit
 
@@ -923,7 +950,8 @@ do not fold it into this build.** `V_OH` unloaded is still a usable covariate wi
 Two unknowns, and the first one could be a windfall:
 
 1. ⭐ **Does a pin in ADC mode still present a digital `IN` to the streamer — and is it the raw
-   sigma-delta comparator bit?** If **yes**, the existing 8-pin digital capture picks up the raw
+   sigma-delta comparator bit?** *(Non-blocking: §9.5.1's cog path does not depend on the answer.
+   This is upside, not a prerequisite.)* If **yes**, the existing 8-pin digital capture picks up the raw
    bitstream **for free, in the same record**, and software can then decimate with any window it
    likes — choosing the time/amplitude trade **per region, after the fact**, which is strictly
    better than the hardware FIR. If **no**, those pins contribute garbage to the digital record and
