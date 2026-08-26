@@ -8217,16 +8217,35 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
   pinh(mosi)                                                                    '  MOSI HIGH (card expects high during idle)
   pinl(sck)                                                                     '  SCK LOW (SPI mode 0 idle state)
 
-  ' Enable 15K pull-up on MISO for card-presence detection
-  ' If no card is present, MISO reads $FF (pulled high by P2 internal resistor)
-  ' If card is present, card drives MISO (easily overpowers 15K pull-up)
-  ' Pull-up is cleared later when initSPIPins() configures MISO for smart pin SPI
+  ' *** THIS PULL-UP IS NOT A PRESENCE DETECTOR, AND THE CLAIM THAT IT WAS IS FALSE. ***
+  ' This block shipped for years reading "if no card is present, MISO reads $FF (pulled
+  ' high by P2 internal resistor)" and "if card is present, card drives MISO (easily
+  ' overpowers 15K pull-up)". Bench session 19 measured BOTH limbs and got the OPPOSITE
+  ' on each: an EMPTY socket read MISO 0, a PRESENT (wedged) card read MISO 1 --
+  ' deterministic, 3/3 empty and 8/8 present. The premise also contradicts Physical Layer
+  ' 7.2.4: the recovery flush in step 3 runs with CS HIGH, and a DESELECTED card
+  ' TRI-STATES DataOut, so a present card is not driving MISO in this window at all.
+  ' *** NOTHING ABOUT CARD PRESENCE CAN BE READ OFF THIS PIN HERE. ***
+  '
+  ' What the WRPIN below actually does, and the only reason it stays: it gives MISO a
+  ' defined level during the recovery flush instead of leaving it floating. The pull-up
+  ' does not survive into normal SPI operation -- initSPIPins() writes spi_rx_mode over
+  ' this pin, and WRPIN replaces the WHOLE mode word (%AAAA_BBBB_FFF_M[13]_TT_SSSSS_0,
+  ' pull-select living in that M field), so no pull remains. Do not assume one downstream.
+  '
+  ' *** DO NOT SUBSTITUTE ANOTHER PIN OR SAMPLE POINT HERE ON REASONING. *** CS-asserted
+  ' MISO is already REFUTED as a replacement -- 0 in both cases, 41/41 with a card and 5/5
+  ' without; see the withdrawal note at the CMD0 branch below. Physical Layer 7.2 puts card
+  ' detection on CD/DAT3, card pin 1, which on SPI wiring is the same pin as our CS.
+  ' *** THAT IS WHERE THE SPEC PUTS IT, NOT A MEASURED RESULT ON THIS HARDWARE. *** It is
+  ' unmeasured here, no code acts on it, and it stays that way until BOTH limbs are
+  ' measured. Shipping a detector on reasoning is what produced the inversion above.
   ' Order DIRL -> WRPIN per p2kbArchSmartPins canonical sequence (smart pin must
   ' be reset before WRPIN). On re-mount, MISO may be in active smart-pin state
   ' from a prior initSPIPins; pinf() ensures DIR=0 before the WRPIN.
   pinf(miso)                                                                    '  DIRL: reset MISO smart pin (input mode)
-  WRPIN(miso, P_HIGH_15K)                                                       '  Configure 15K pull-up for card-presence detection
-  waitus(10)                                                                    '  Let pull-up settle
+  WRPIN(miso, P_HIGH_15K)                                                       '  15K pull-up: defined idle level for the flush -- NOT presence detection
+  waitus(10)                                                                    '  Let the level settle
 
   DEBUG[CH_INIT]("    [initCard] Pins: CS=", udec_(pinr(cs)), " MOSI=", udec_(pinr(mosi)), " MISO=", udec_(pinr(miso)), " SCK=", udec_(pinr(sck)))
 
@@ -8258,14 +8277,15 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
   ' It no longer decides anything -- see the withdrawal note at the CMD0 branch below --
   ' but it is still CAPTURED, because getLastInitProbe() reporting it is what let the
   ' bench prove the inversion in one session. Keep recording it while it is under study.
-  ' It must be taken BEFORE initSPIPins() reconfigures MISO as a smart pin, and it is
-  ' only meaningful now: the 15K pull-up configured in step 2 means an EMPTY SOCKET
-  ' reads MISO HIGH, while a card present on the bus drives it. So MISO still LOW after
-  ' the full recovery flush -- the baseline clocks plus up to RECOVERY_BUSY_TIMEOUT_CLKS
-  ' more -- means a card IS present and is holding the line, which an empty socket
-  ' physically cannot do. If CMD0 then draws no response at all, that is a WEDGED card,
-  ' not a missing one, and reporting E_NO_CARD for it sends the user to check the socket
-  ' when the card is sitting right there and has stopped answering.
+  ' It must be taken BEFORE initSPIPins() reconfigures MISO as a smart pin.
+  ' *** THE PARAGRAPH THAT USED TO SIT HERE ASSERTED THE OPPOSITE OF WHAT WAS MEASURED. ***
+  ' It reasoned that the step-2 pull-up makes an EMPTY SOCKET read MISO HIGH, so a line
+  ' still LOW after the flush "means a card IS present and is holding the line, which an
+  ' empty socket physically cannot do." The bench measured the empty socket LOW and the
+  ' present card HIGH -- both limbs; see the withdrawal note at the CMD0 branch below.
+  ' So this value is captured as an OBSERVATION UNDER STUDY and NOTHING infers presence
+  ' from it. It is kept only because getLastInitProbe() reporting it is what let the bench
+  ' prove the inversion in one session.
   card_holds_miso := (pinr(miso) == 0)
 
   ' Recorded for getLastInitProbe(). The DEBUG line below says the same thing, but only in
@@ -8373,9 +8393,10 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
       '
       ' Why the premise failed, as far as it is measured: the recovery flush runs with CS
       ' HIGH, and Physical Layer 7.2.4 says a deselected card tri-states DataOut -- so the
-      ' sample is taken where presence is invisible. The comment above the pull-up claims
-      ' "if no card is present, MISO reads $FF"; the bench measured the opposite, and that
-      ' claim is now suspect too. *** CS-asserted MISO does NOT separate them either ***
+      ' sample is taken where presence is invisible. The comment above the pull-up USED TO
+      ' claim "if no card is present, MISO reads $FF"; the bench measured the opposite, and
+      ' that comment has now been CORRECTED IN PLACE -- read it for what the WRPIN is
+      ' actually for. *** CS-asserted MISO does NOT separate them either ***
       ' (0 in both cases, 41/41 with a card and 5/5 without), so the obvious relocation of
       ' the sample point is already refuted -- do not reach for it.
       '
@@ -9695,7 +9716,16 @@ PRI recoverToIdle() : status
   repeat 10
     sp_transfer_8($FF)                                  ' 80 clocks with CS deasserted - let card release bus
 
-  ' Verify card released MISO (should be high via pull-up when CS is deasserted)
+  ' Verify the card released MISO. *** THE PULL-UP THIS ONCE NAMED DOES NOT EXIST HERE. ***
+  ' This read was annotated "should be high via pull-up when CS is deasserted". By this
+  ' point initSPIPins() has written spi_rx_mode over MISO, and WRPIN replaces the whole
+  ' mode word -- step 2's P_HIGH_15K is gone and P_SYNC_RX sets no pull bits. Physical
+  ' Layer 7.2.4 also tri-states a deselected card's DataOut. Cards ARE observed to hold
+  ' MISO low while busy even deselected, which is what initCard()'s recovery poll leans
+  ' on; but the RELEASED (high) case has no configured mechanism behind it, so what a 1
+  ' here means is UNRESOLVED -- punch-listed, not fixed, since changing it is behavioural.
+  ' *** Do not reach for another pull or another pin to "fix" it without measuring both
+  ' limbs first. *** That shortcut is what produced the withdrawn E_CARD_WEDGED detector.
   if pinr(miso) == 0
     ' Card still holding MISO low - try extended clocking
     DEBUG[CH_RECOVER]("  [recoverToIdle] MISO still low after 80 clocks, extending...")
