@@ -364,6 +364,10 @@ CON ' card WARNING flags -- things that are WRONG or DEGRADED about this card
   ' Capabilities live in the CC_* block below and are read with cardCapabilities();
   ' the two were once a single bitmask, which meant cardWarnings() reported GOOD news
   ' (CMD23 support) as a warning.
+  ' Write busy ceiling, one value for every card class. See parseTimeouts() for why
+  ' 1000 and not 250, 500 or 30_000; measured against a real card in session 79.
+  WRITE_TIMEOUT_MS     = 1_000
+
   CW_NONE              = $00                                                  ' No warnings
   CW_CMD13_UNRELIABLE  = $01                                                  ' CMD13 probe failed at init; status checks disabled for this card
   CW_NO_DATA_CRC       = $04                                                  ' Card returns a dummy data-block CRC; read-CRC validation disabled for this card
@@ -1010,7 +1014,7 @@ DAT  ' ---- Singleton Control ----
         card_mfr_id                             LONG    0                        ' Manufacturer ID from CID (byte 0)
         card_max_speed_hz                       LONG    0                        ' Maximum speed from CSD TRAN_SPEED (Hz)
         card_read_timeout_ms                    LONG    100                      ' Read timeout in ms (from CSD or spec default)
-        card_write_timeout_ms                   LONG    500                      ' Write timeout in ms (from CSD or spec default)
+        card_write_timeout_ms                   LONG    1_000                    ' Write busy ceiling in ms -- see WRITE_TIMEOUT_MS
         ' BUSY-DURATION INSTRUMENTATION (2026-08-26). Two LONGs, ZERO bus time --
         ' they record what waitBusyComplete() already observes. This is the
         ' MEASUREMENT ENABLER for PROGRAMMING-WEDGE-MECHANISM.md section 8.1, not
@@ -1034,6 +1038,10 @@ DAT  ' ---- Singleton Control ----
         ' fine axis -- the SAME 0-1 ms spans 134-187 polls -- so a poll limit lands
         ' mid-program deterministically where a time limit cannot land at all.
         busy_poll_limit                         LONG    0                        ' >0 = abandon busy wait after N polls
+        ' KEEP CS ON BUSY TIMEOUT (2026-08-26). Diagnostic only, default 0 = shipped
+        ' behaviour. Section 7.4 item 4 proposes NOT deselecting at expiry; this
+        ' exists so that proposal can be MEASURED before it is adopted.
+        keep_cs_on_busy_timeout                 LONG    0                        ' 1 = leave CS asserted at busy timeout
         card_erase_block_sectors                LONG    128                      ' Erase block size in sectors (from CSD SECTOR_SIZE+1; default 128 = SDHC)
 
         ' PER-COG ERROR STORAGE (for thread-safe error reporting)
@@ -2761,15 +2769,18 @@ PUB getReadTimeout() : ms
 PUB getWriteTimeout() : ms
 '' Get the write timeout this driver actually applies, in milliseconds.
 ''
-''   SDHC/SDXC: 500 ms -- TWICE the 250 ms the spec fixes, deliberately, for
-''              margin. See parseTimeouts().
-''   SDSC:      read timeout * R2W_FACTOR, clamped to [250 ms, 30 s].
+''   EVERY CARD CLASS: 1000 ms (WRITE_TIMEOUT_MS). One number, not two.
 ''
-'' *** CORRECTED 2026-08-26: this said "Fixed 250ms per spec". *** The spec value
-'' is 250; THE DRIVER HAS NEVER USED IT. A caller sizing its own supervision
-'' window from this method was told 250 and handed 500 -- the doc described the
-'' standard rather than the code, which is the failure mode the release gate
-'' exists to catch.
+'' *** CHANGED 2026-08-26, AND THE HISTORY MATTERS TO ANYONE SIZING A WINDOW. ***
+'' This method's documentation once said "Fixed 250ms per spec". The spec value is
+'' 250; THE DRIVER HAS NEVER USED IT. It used 500, and now uses 1000 for every card
+'' class -- above all four 500 ms scenarios in Physical Layer 4.6.2.2, corroborated
+'' by the UHS-II 1 s figure, and deliberately bounded rather than the 30 s the old
+'' SDSC R2W_FACTOR path could produce. That path is retired.
+''
+'' Measured cost: none on healthy traffic. Session 79 saw median 1 ms, p90 1 ms and
+'' a worst of 40 ms across 100 writes, with zero timeouts at the previous 500 ms.
+'' It bites only on failing writes, where the caller stalls twice as long.
 ''
 '' @returns ms - Write timeout in milliseconds, as applied
 
@@ -3289,6 +3300,33 @@ PUB debugGetTxWypinEarly() : enabled
   enabled := tx_wypin_early
 
 
+PUB debugSetKeepCsOnBusyTimeout(enabled)
+'' DIAGNOSTIC ONLY: leave CS asserted when the write busy wait times out.
+'' Zero (the default) keeps shipped behaviour, which deselects.
+''
+'' *** WHAT THIS IS FOR. *** PROGRAMMING-WEDGE-MECHANISM.md section 4.3 step 3 is
+'' the driver dropping CS at expiry. That does NOT stop the program -- the card
+'' tri-states DataOut and keeps going -- so the caller's next command reselects it
+'' mid-program and is rejected. Session 79 measured that rejection as -3.
+''
+'' Section 7.4 item 4 proposes not deselecting. **This knob exists so the proposal
+'' can be MEASURED rather than adopted on the strength of the argument**: with it
+'' set, the same provocation should NOT produce the rejection. If it still does,
+'' the proposal is wrong and the deselect is not what arms step 5.
+''
+'' Reset by the next mount()/initCardOnly().
+''
+'' @param enabled - non-zero leaves CS asserted at busy timeout; zero deselects
+
+  keep_cs_on_busy_timeout := (enabled <> 0) ? 1 : 0
+
+PUB debugGetKeepCsOnBusyTimeout() : flag
+'' DIAGNOSTIC ONLY: 1 if CS is left asserted at busy timeout, 0 if deselected.
+''
+'' @returns flag - the configured behaviour
+
+  flag := keep_cs_on_busy_timeout
+
 PUB debugSetBusyPollLimit(limit)
 '' DIAGNOSTIC ONLY: abandon the write busy-wait after this many MISO polls.
 '' Zero (the default) disables it entirely and leaves shipped behaviour unchanged.
@@ -3359,7 +3397,7 @@ PUB debugGetStatusChecksSkipped() : count
 PUB debugSetWriteTimeout(ms)
 '' DIAGNOSTIC ONLY: override the write busy-wait ceiling, in milliseconds.
 ''
-'' *** THIS IS A MEASUREMENT ENABLER, NOT A FIX. *** The driver ships 500 ms and
+'' *** THIS IS A MEASUREMENT ENABLER, NOT A FIX. *** The driver ships 1000 ms and
 '' that default is unchanged. PROGRAMMING-WEDGE-MECHANISM.md section 8.1 states
 '' the problem plainly: we have never measured how long a failing card actually
 '' stays busy, BECAUSE WE STOP ASKING AT EXACTLY THE MOMENT THE SPEC SAYS NOT TO.
@@ -8496,6 +8534,7 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
     cmd13_reliable := TRUE
     status_checks_skipped := 0                                                  ' per-card, cleared with the probe that decides it
     busy_poll_limit := 0                                                        ' diagnostic knob never survives an init
+    keep_cs_on_busy_timeout := 0                                                ' likewise
     probeCmd13()
 
     ' STEP 10: Check CMD23 support from SCR CMD_SUPPORT field
@@ -9270,7 +9309,15 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
       ' CRITICAL for PNY: Keep CS LOW and keep clocking until card releases MISO!
       if waitBusyComplete() < 0
         diag_write_result := 6                                                  ' 6 = busy timeout
-        pinh(cs)
+        ' *** THIS pinh(cs) IS SECTION 4.3 STEP 3, AND IT IS WHAT ARMS STEP 5. ***
+        ' Dropping CS does not stop the program: the card tri-states DataOut and
+        ' keeps going, and the caller's NEXT command reselects it mid-program and is
+        ' rejected -- measured as -3 in session 79, arm A. Section 7.4 item 4 says
+        ' do not deselect-and-return. THAT IS NOT ASSUMED HERE: the knob below lets
+        ' the bench measure whether staying selected actually avoids the rejection,
+        ' before any of it becomes shipped behaviour. Default keeps the deselect.
+        ifnot keep_cs_on_busy_timeout
+          pinh(cs)
         status := E_CARD_BUSY
 
     if status == SUCCESS
@@ -9519,8 +9566,8 @@ PRI waitDataResponse() : response | timeout, resp
 
 PRI waitBusyComplete() : status | timeout, resp, started, polls
 ' Wait for card to finish programming - polls until MISO returns $FF (not busy).
-' Timeout: Uses card_write_timeout_ms from CSD (500 ms for SDHC -- 2x the spec's
-' 250 for margin; calculated and clamped for SDSC). See getWriteTimeout().
+' Timeout: card_write_timeout_ms, WRITE_TIMEOUT_MS (1000) for every card class.
+' See getWriteTimeout() and parseTimeouts().
 ' CRITICAL: Must keep clocking and CS LOW during busy period!
 '
 ' @returns status - 0 on success, negative error code on timeout
@@ -10241,9 +10288,19 @@ PRI parseTimeouts(p_csd) | csd_ver, taac, nsac, r2w_factor, read_timeout_ns, tim
   if csd_ver == 1
     ' CSD Version 2.0 (SDHC/SDXC): Use generous timeouts
     ' SD spec says 250ms max for writes, but real cards (especially large SDXC)
-    ' can exceed this on cold writes or sector 0. Use 500ms for reliability.
+    ' can exceed this on cold writes or sector 0. WRITE_TIMEOUT_MS covers it.
     card_read_timeout_ms := 100                                                   ' 100ms read timeout
-    card_write_timeout_ms := 500                                                  ' 500ms write timeout (2x spec for margin)
+    ' *** ONE FIXED CEILING FOR EVERY CARD CLASS (2026-08-26), and it is now
+    ' MEASURED rather than argued. PROGRAMMING-WEDGE-MECHANISM.md section 7.4. ***
+    ' 1000 ms clears every ceiling in Physical Layer 4.6.2.2 including all four
+    ' 500 ms scenarios, is corroborated by the UHS-II 1 s figure, and is BOUNDED --
+    ' deliberately not 30 s, because hanging a 350 MHz cog that long is 10.5 billion
+    ' wasted cycles against the cog-independence principle, for no conformance gain.
+    ' Session 79 measured a healthy card at median 1 ms, p90 1 ms, worst 40 ms over
+    ' 100 writes with ZERO timeouts at the old 500 ms, so this costs healthy traffic
+    ' nothing. IT BITES ONLY ON FAILING WRITES, where the caller now stalls twice as
+    ' long -- a cost this document states and accepts, because correctness wins.
+    card_write_timeout_ms := WRITE_TIMEOUT_MS
     DEBUG[CH_IDENT]("  [parseTimeouts] SDHC/SDXC: read=", udec_(card_read_timeout_ms), "ms, write=", udec_(card_write_timeout_ms), "ms")
   else
     ' CSD Version 1.0 (SDSC): Calculate from TAAC, NSAC, R2W_FACTOR
@@ -10290,7 +10347,12 @@ PRI parseTimeouts(p_csd) | csd_ver, taac, nsac, r2w_factor, read_timeout_ns, tim
     ' worst-case write time (TAAC * 2^R2W can produce up to ~24s on slow cards).
     ' v1.5.3 also fixes the GETCT overflow bug that was masking this; the previous
     ' 1000ms cap was incidentally protecting against that overflow at low sysclks.
-    card_write_timeout_ms := (card_read_timeout_ms << r2w_factor) #> 250 <# 30_000  ' Min 250ms, max 30s
+    ' *** THE SDSC R2W_FACTOR PATH IS RETIRED, per section 7.4 item 2 and the SD
+    ' Application Note. *** It could yield up to 30 s, and a 30-second busy wait is
+    ' not a conformance win -- it is a cog halted for 10.5 billion cycles. The same
+    ' fixed ceiling now applies to every card class, so there is one number to
+    ' reason about instead of two, and r2w_factor is read for diagnostics only.
+    card_write_timeout_ms := WRITE_TIMEOUT_MS
 
     DEBUG[CH_IDENT]("  [parseTimeouts] SDSC: TAAC=$", uhex_byte_(taac), " NSAC=", udec_(nsac), " R2W=", udec_(r2w_factor))
     DEBUG[CH_IDENT]("  [parseTimeouts] SDSC: read=", udec_(card_read_timeout_ms), "ms, write=", udec_(card_write_timeout_ms), "ms")
@@ -10322,7 +10384,7 @@ PRI identifyCard() | cid[4], csd[4]
     DEBUG[CH_IDENT]("  [identifyCard] WARNING: Could not read CSD")
     card_max_speed_hz := 25_000_000                     ' Default to 25 MHz
     card_read_timeout_ms := 100                         ' Safe defaults
-    card_write_timeout_ms := 500
+    card_write_timeout_ms := WRITE_TIMEOUT_MS
 
 PRI effectiveTxAlignDelay() : pad | losing, dist
 ' The ONE computation of the WRITE-streamer WAITX phase pad, shared by both

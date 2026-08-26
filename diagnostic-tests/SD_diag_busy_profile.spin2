@@ -85,7 +85,7 @@ DAT
     busyMs      LONG    0[N_SAMPLES]
     busyPolls   LONG    0[N_SAMPLES]
 
-PUB go() | idx, jdx, tmp, status, worst, best, total, nTimedOut, burstMs, burstPolls, provokeMs, origCeiling, medPolls, wStatus, wPolls, wTO, tW, tR, rStatus, rErr, rStatus2, rErr2
+PUB go() | idx, jdx, tmp, status, worst, best, total, nTimedOut, burstMs, burstPolls, provokeMs, origCeiling, medPolls, wStatus, wPolls, wTO, tW, tR, rStatus, rErr, rStatus2, rErr2, rStatus3, rErr3
 
     debug(" ")
     debug("=================================================================")
@@ -285,6 +285,29 @@ PUB go() | idx, jdx, tmp, status, worst, best, total, nTimedOut, burstMs, burstP
         debug(" ")
 
         ' =============================================================
+        ' ARM C -- DOES *NOT DESELECTING* AVOID THE REJECTION? (section 7.4 item 4)
+        ' Section 4.3 step 3 is the driver dropping CS at expiry, and step 5 is the
+        ' rejection that arms. Item 4 proposes not deselecting. THIS MEASURES THAT
+        ' PROPOSAL INSTEAD OF ADOPTING IT: same provocation, same prompt reselect,
+        ' the ONLY difference being that CS stays asserted. Prompt, like arm A --
+        ' nothing printed until every status is captured.
+        ' =============================================================
+        sd.debugSetKeepCsOnBusyTimeout(true)
+        sd.debugSetBusyPollLimit(provokeMs)
+        wStatus := sd.writeSectorRaw(SCRATCH_LBA, @buf)
+        sd.debugSetBusyPollLimit(0)
+        wPolls  := sd.debugGetLastBusyPolls()
+        wTO     := sd.debugGetLastBusyTimedOut()
+        rStatus3 := sd.readSectorRaw(SCRATCH_LBA, @buf)
+        rErr3    := sd.ERROR()
+        sd.debugSetKeepCsOnBusyTimeout(false)
+        ' ---- capture complete ----
+        debug("  [ARM C] CS LEFT ASSERTED at timeout; abandoned at ", udec_(wPolls), ...
+              " polls, timedOut=", udec_(wTO), "  write=", sdec_(wStatus))
+        debug("  [ARM C] read returned ", sdec_(rStatus3), "  ERROR()=", sdec_(rErr3))
+        debug(" ")
+
+        ' =============================================================
         ' THE COMPARISON IS THE RESULT. Pre-registered, all four cells.
         ' =============================================================
         debug("  ============ VERDICT ============")
@@ -306,6 +329,22 @@ PUB go() | idx, jdx, tmp, status, worst, best, total, nTimedOut, burstMs, burstP
             debug("  >>> ARM A SUCCEEDED AND ARM B FAILED -- the opposite of the")
             debug("  >>> hypothesis, and unexplained. Report both codes verbatim and")
             debug("  >>> do not rationalise it.")
+        ' Arm C's verdict is separate, because it answers a DIFFERENT question --
+        ' not "is section 4.3 real" but "does item 4's proposed fix work".
+        debug("  ---- ARM C vs ARM A: does keeping CS asserted avoid the rejection? ----")
+        if rStatus < 0 and rStatus3 >= 0
+            debug("  >>> *** YES. Arm A (deselect) failed, arm C (stay selected) succeeded. ***")
+            debug("  >>> SECTION 7.4 ITEM 4 IS VALIDATED ON HARDWARE: the deselect is what")
+            debug("  >>> arms the rejection, and not deselecting avoids it.")
+        elseif rStatus < 0 and rStatus3 < 0
+            debug("  >>> NO. Both failed, so the deselect is NOT what arms the rejection.")
+            debug("  >>> *** ITEM 4's PREMISE IS WRONG AND THE PROPOSED FIX WOULD NOT HELP. ***")
+            debug("  >>> Report both codes; this is the outcome that should change the plan.")
+        elseif rStatus >= 0
+            debug("  >>> INCONCLUSIVE -- arm A did not fail, so there was no rejection for")
+            debug("  >>> arm C to avoid. Read arm A's verdict first.")
+        else
+            debug("  >>> arm C failed where arm A passed. Unexpected; report verbatim.")
         debug(" ")
 
         ' STEP 6 -- recovery, on whichever state we are now in.
