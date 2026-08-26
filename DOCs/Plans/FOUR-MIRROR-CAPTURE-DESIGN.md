@@ -1,7 +1,13 @@
 # Four-mirror capture — the instrument, its limits, and what it can actually deliver
 
 **Status 2026-08-26:** design conversation, nothing built. Baton held by the **container**; no
-bench run pending. Everything here is unblocked by hardware — the jumper and its 100 Ω are fitted
+bench run pending.
+
+> ⭐ **Read §10 first if you want the point.** This is not a one-off probe for the phase question —
+> it is the first direct observation of a bus this project has only ever been able to reason about
+> by intervention, and it is the standing bring-up instrument for **three sockets**, one of which
+> does not exist yet. §11 is the two-phase plan: **build and certify the digital instrument, then
+> decide whether the ADC extension is owed.** Everything here is unblocked by hardware — the jumper and its 100 Ω are fitted
 and measured phase-transparent (session 74, four bands reproduced four-for-four).
 
 ✅ **Stephen's flagged "whole other leg" was the ADC observation — that each mirror pin can run in
@@ -978,8 +984,187 @@ Restating §8.7's limit 1 in its **narrowed** form, so no one over-reads this se
 
 ---
 
-## 10. Open question, before anything is built
+## 10. ⭐⭐ PURPOSE — WHY THIS INSTRUMENT MATTERS BEYOND THE PHASE QUESTION
 
-**Stephen's flagged leg was the ADC observation, and §9 is its answer.** Nothing further is
-outstanding on this document — but nothing is built, and §9.8's first item should be settled before
-the pin allocation is frozen.
+### 10.1 It converts this campaign from inference to observation
+
+**The Edge socket has never been probeable.** Every result this campaign holds was obtained by
+*diagnosis by intervention*: change the driver, run it, infer a cause from pass and fail. The
+sessions 39–41 bands, the `+3` constant, the ~11 ns read-side time constant, the whole notion of a
+"stage-4 class" — **all inferred, none observed.** That is why the campaign has been wrong twice
+about its own instruments and once about a headline finding: inference has no independent check.
+
+**This instrument is the first direct observation of the bus, ever, in this project.** That is a
+change of kind, not of degree — and it is why it deserves to be built and *certified* rather than
+run once and believed.
+
+**It also outlives the question that prompted it.** The phase work will close; this stays. It is
+the standing bring-up instrument for the driver on **every socket**, including one that does not
+exist yet.
+
+### 10.2 Three sockets, one technique
+
+| socket | signals | mirror geometry | span |
+|---|---|---|---|
+| Edge module onboard microSD | 4 (P58–P61) | ⚠ **encumbered — see §10.5** | — |
+| external microSD connector | 4 | **2 above + 2 below** | 8 pins |
+| future **6-signal 4-bit / quad** card | 6 | **3 above + 3 below** | 12 pins |
+
+**One technique covers all three**, and the 6-signal case scales without redesign — which matters,
+because the 4-bit/quad interface is the driver's next performance leap and it will need dialling in
+on hardware nobody has characterised.
+
+### 10.3 ⭐ No flying wires — and what that fixes
+
+**The mirrors are adjacent pins on the same header, not 4″ of flying wire.** That is a materially
+better instrument than §5.4 was written against, and the numbers move:
+
+| term | 4″ flying wire | adjacent header pin |
+|---|---|---|
+| propagation @150 ps/in | 0.60 ns | **~0.02 ns** |
+| wire capacitance | ~6 pF | **<1 pF** |
+| `C̄` (wire + pad) | ~11 pF | **~5.5 pF** |
+| **§5.4 uncancellable residual** `0.693·(R_card−R_P2)·C̄` | ≈0.38 ns | **≈0.19 ns** |
+
+⭐ **And it removes an unstated variable.** Flying-wire dress changes between sessions; a header
+position does not. Every cross-session comparison this campaign makes has silently assumed the
+wiring was the same, and with flying wires it was not verifiably so.
+
+> ⚠ **§5.4's numbers are now a placeholder** — they were computed for 4″ stubs. **Recompute them
+> for the real geometry before quoting any of them.**
+
+> ⚠ **One thing gets harder.** If the mirror connection is a fixed adapter rather than removable
+> jumpers, **U6's swap becomes impractical** — and U6 is what cancels `Δm` *exactly*. Either keep
+> the mirror connections **swappable**, or **prove `Δm` is below the noise floor** by construction
+> (matched adjacent traces should put it in the tens of ps). **One or the other is required; the
+> geometry does not make the problem go away, it only makes the second option plausible.**
+
+### 10.4 The capture window fits — differently per socket
+
+**4 signals — one 8-pin window, nothing extra.** `[2 mirrors][4 signals][2 mirrors]` is exactly
+**8 pins**. The four signal channels sit inside the window and read junk (their smart pins are
+live, §1) — **harmless, because each pin's bit is independent; simply ignore those four columns.**
+No second cog, no 16-pin mode. **Constraint:** the four signals must sit at offsets **2–5 of an
+8-aligned group**.
+
+**6 signals — 12 pins, so the window must grow.** Two options:
+
+| option | cost |
+|---|---|
+| **16-pin mode at a 16-aligned base** (e.g. P40–P55) | 2 bytes/sample → **half depth**: 16,384 samples = 46.8 µs @350 MHz. §6's overrun history applies — **guard zones from the start** |
+| **two cogs, two 8-pin windows** (each cog has its own FIFO — §9.5.1) | needs a **cross-alignment reference**: mirror one common signal into *both* groups so the two records align on its edges |
+
+**16-pin mode is the simpler answer** and 46.8 µs is ample; two cogs is the fallback if depth turns
+out to matter more than simplicity.
+
+### 10.5 ⛔ PIN AVAILABILITY — CHECKED, AND ONE HARD BLOCKER
+
+From `p2kbHwEdgeStandardModuleEdgeStandardModule` (P2-EC Rev D):
+
+| pins | status |
+|---|---|
+| P0–P55 | **fully free** |
+| **P56, P57** | **buffered LEDs** — usable, dual Schmitt-trigger **high-Z input attached** |
+| P58–P61 | flash **and** microSD (shared) |
+| **P62, P63** | **serial programming — TX/RX to the PropPlug** |
+
+⛔ **The Edge module's own microSD socket cannot get the 2-above/2-below treatment.** Its neighbours
+are P56/P57 and P62/P63, and **P62/P63 are the download and transcript path.** Using them costs the
+serial link — that is a hard blocker, not a trade-off.
+
+**What is still possible there — and it is enough:**
+
+- ⭐ **Two mirrors on P56/P57**, carrying **SCK and MISO** — the exact pair the timing question lives
+  in. MOSI and CS are the two we can most afford to lose.
+- The LED buffers add a few pF to those two stubs, so they are **not identical to a bare pin** — but
+  **they are identical to each other**, which is what matters, and **U6's swap cancels their `Δm`
+  exactly** regardless.
+- The external and 6-signal sockets sit in free territory and take the full treatment.
+
+⚠ **Two things to confirm before freezing any pin plan:**
+1. **Which module.** On the **P2-EC32MB**, P40–P57 are PSRAM — **P48–P55 do not exist as free pins**
+   and this whole allocation changes.
+2. **P56–P63 all share one VIO LDO (V56).** Relevant to §9's ADC work, whose reference domain is the
+   four-pin silicon group (P56–P59, P60–P63), not the eight-pin LDO group.
+
+---
+
+## 11. ⭐ THE TWO-PHASE PLAN — BUILD AND CERTIFY THE DIGITAL INSTRUMENT FIRST
+
+**Phase 1: build the digital instrument and certify it. Phase 2: build the ADC extension only if
+Phase 1 leaves a question it can answer — then certify that, and contrast the two.**
+
+This ordering is right for a reason worth stating: **the ADC is a second instrument, not a better
+one.** §9.2 shows the two do not compete — they answer disjoint questions on disjoint timescales.
+Building both at once would mean certifying neither.
+
+### 11.1 Can we meet the expected digital goals? — the honest answer
+
+**Four of five, and the fifth only after it is renamed.**
+
+| # | measurement | Phase 1 verdict |
+|---|---|---|
+| M4 | band cross-check | ⭐ **MET** — same-session, 4 cards, ±0.1 ns, with a positive control |
+| M1 | loop delay per card | ✅ **MET** — ~±0.1 ns via U3+U4, rate-independence tested not assumed |
+| M5 | continuum vs classes | ⭐ **MET** — decisive at ~20σ, inheriting M1's precision |
+| M3 | sampling instant | ⚠ **MET AS AN INFERENCE ONLY** — anchored by U2, all else controlled. **It will never be a measurement**; the sampling instant is not observable |
+| M2 | the data eye | ⛔ **NOT MET AS SPECIFIED.** Met only in the rescoped form: an ISI-versus-run-length curve, sub-ns, horizontal only |
+
+> ⚠ **Declare M2's rescope and M3's inference status at the START of Phase 1, not in the results.**
+> Both are structural, both are already known, and a limit disclosed up front is a specification —
+> the same limit disclosed at the end reads as a failure.
+
+### 11.2 ⭐ THE CERTIFICATION SUITE — what must pass before any output is believed
+
+**This is Phase 1's real deliverable.** An instrument that has been wrong twice does not get
+believed because it produced a plausible number; it gets believed because it passed gates designed
+to catch it being wrong.
+
+| # | gate | must | catches |
+|---|---|---|---|
+| 1 | `-D WRONG_BASE` arm | **MUST FAIL** | vacuous checks — if it passes, every green result is meaningless |
+| 2 | `SCK→MOSI` (U2) | **constant in SYSCLKS** across the sweep | the instrument mis-timing edges; it is a digital pipeline and cannot be otherwise |
+| 3 | `SCK` vs `SCK′` (U1) | agreement within a **measured** noise floor | pad skew, synchroniser, metastability — and it *produces* the noise floor the other gates are judged against |
+| 4 | ⭐ **4,736 SCK rises per sector read** | reproduced, decomposing **4,096 + 16 + 624** | **the best gate of the set** — a known answer of independent origin, already established by the jumper edge-count work |
+| 5 | DC + 137-edge self-tests | pass | the existing discipline, unchanged |
+| 6 | zero calibration (U6) | reads **≈ 0** | instrument offset |
+| 7 | forward/reverse sweep (U5) | agreement **cell-for-cell** | drift and order contamination |
+| 8 | stub swap (U6) | mean stable, half-difference **repeatable** | `Δm`, and proves the cancellation is real rather than assumed |
+
+⭐ **Certification is PER SOCKET.** Different stubs, different pins, different loading, different
+encumbrances (§10.5). **A certificate earned on the external socket does not transfer to the Edge
+socket or to the 6-signal card.** Gates 3, 4, 6, 7 and 8 re-run on each.
+
+### 11.3 Phase 2 gate — when is the ADC worth building?
+
+**Do not build it speculatively.** Pre-register the triggers now, so the decision is not made by
+enthusiasm later. Build Phase 2 if **any** of these fires:
+
+1. A card is suspected of a **marginal high** — the failure §4.1 named and digital cannot see.
+2. **M5's delay split is not clean** — then drive level (§9.7) is the next axis to draw, and it is
+   the one axis the roster has never had.
+3. A card **reads cleanly early in a sector and badly late** — supply droop during a burst, which
+   needs level and timing in the *same* transaction (§9.5.1).
+
+If none fires, Phase 1 answered the question and Phase 2 is not owed.
+
+### 11.4 The contrast, pre-registered
+
+State the expected outcome **before** running both, so the comparison cannot be fitted afterwards:
+
+| | digital instrument | ADC extension |
+|---|---|---|
+| time resolution | **~0.1 ns** (U3 null detection) | ~80 ns (28-tap window) |
+| amplitude resolution | **none** | ~50–100 mV, or µV with long integration |
+| answers | *when* an edge happened | *what level* the line reached |
+
+⭐ **The pre-registered prediction is that neither subsumes the other and the contrast shows no
+overlap.** If the contrast instead shows one instrument answering the other's questions, **something
+is wrong with our model of one of them** — and that would be the finding, not the disappointment.
+
+---
+
+## 12. Open question, before anything is built
+
+Nothing on this document is blocked. **§10.5's hard blocker (P62/P63 are the serial link) and the
+module-variant question are the two items to settle before a pin plan is frozen.**
