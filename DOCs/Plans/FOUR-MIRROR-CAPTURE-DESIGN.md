@@ -48,6 +48,10 @@ P61→P55 jumper is exactly this, and it is what produced the 4,736.
 8-pin `WFBYTE` mode at base 48 (1 byte/sample). Base 48 is 16-aligned, which also sidesteps the
 pin-base/mode-constant overlap that cost a session earlier (`AMBIGUOUS-1` in the P2KB gaps log).
 
+> ⭐ **Superseded by U1 (§8.1): use all eight channels, P48–P55.** The mode writes one byte per
+> sample whether four pins are read or eight, so four channels are currently being discarded at
+> zero saving. §2 and §3 describe the original four-signal proposal; **U1 is the version to build.**
+
 ---
 
 ## 3. ⭐ THE INSTRUMENT, STATED PLAINLY
@@ -56,11 +60,11 @@ This section exists because the instrument was never described in one place. Eve
 what a reader needs to know before trusting any number it produces.
 
 **It is a 4-channel, 1-bit-per-channel, sysclk-rate digital logic analyser built from the P2's own
-streamer, recording into hub RAM.**
+streamer, recording into hub RAM** — eight channels once U1 is taken up, which costs nothing.
 
 | property | value | source |
 |---|---|---|
-| channels | 4 (SCK, MOSI, MISO, CS), mirrored to P48–P51 | design |
+| channels | 4 (SCK, MOSI, MISO, CS) mirrored to P48–P51 — **U1 raises this to 8 on P48–P55 at no cost** | design |
 | vertical resolution | **1 bit per channel. There is no amplitude axis.** | — |
 | decision threshold | the pin's Schmitt trigger: **1.65 V rising, 1.35 V falling** (~300 mV hysteresis) | `p2kbArchIoPinTiming` |
 | sample instant | **sysclk edges only** — "the NCO operates on every system clock cycle" | `p2kbArchNcoTiming` |
@@ -232,8 +236,33 @@ the MISO mirror by the card's output driver (unknown, and not specified — see 
 offset to a residual of order 0.2–0.4 ns rather than removing it.** That residual is inside the
 ±1.0 ns budget, but it is not zero and must not be reported as zero.
 
-Identical wire lengths remain **required**, not optional: ragged lengths manufacture the very skew
-the design is trying to remove.
+**⭐ But 1.56 ns is the wrong number to worry about.** Every quantity this instrument produces is a
+channel *difference*, and writing the capture out shows what actually survives. With `m_X` the stub
+delay on channel X and `p` the input-path delay (§4.3, common to identical pins):
+
+```
+    D_apparent = (t_MISO + m_MISO + p) − (t_SCK + m_SCK + p)
+               = D + (m_MISO − m_SCK)        ≡  D + Δm
+```
+
+`p` cancels, and **the ≈1.56 ns absolute offset cancels with it** — it appears in both channels. The
+only surviving term is **Δm, the difference *between* stubs**, and that is the quantity the design
+must control. The earlier text computed and fretted over the absolute figure; it is not in the
+answer.
+
+**⛔ And Δm cannot be separated from `D` by any amount of sweeping.** Δm is a propagation-plus-RC
+delay through passive copper — **constant in nanoseconds, with no sysclk dependence whatever**.
+`D` is also constant in nanoseconds (that is the §13 model). Two ns-constants entering the same
+difference are **algebraically indistinguishable**: the sysclk sweep of §5.2 resolves the *sum*
+`D + Δm` to ±0.1 ns, and **no number of points can split it.** There is no sysclk-varying wavefront
+term to cancel, because the wavefront offset does not vary with sysclk — which is precisely why it
+is dangerous.
+
+**So Δm must be removed physically, not mathematically. It can be, and exactly — see U6 (§8.1).**
+
+Identical wire lengths remain **desirable**, and are **required if U6's swap is not performed**;
+ragged lengths otherwise manufacture the very skew the design is trying to remove. U6 relaxes the
+requirement by cancelling Δm outright, whatever its value.
 
 ### 5.5 There is no spec number to check against
 
@@ -589,16 +618,62 @@ forward/reverse disagreement cell-for-cell. This is the campaign's existing `-D 
 applied to a new axis — and it has already caught order contamination once, which is why the `+3`
 constant was not trusted.
 
-#### U6 — A physical stub-swap control
+#### U6 — ⭐⭐ The stub swap is not a control. It is an EXACT cancellation.
 
-§5.4's residual — 0.2–0.4 ns from the source-impedance difference between a P2-driven and a
-card-driven net — is **calculated, not measured**. Measure it: run one pass, have the bench
-**physically exchange the SCK and MISO mirror wires at the P2 end**, run it again.
+§5.4 shows the surviving error term is `Δm = m_MISO − m_SCK`, and that **no sweep can separate it
+from `D`** because both are ns-constants. It has to go physically. **A reversal does it exactly.**
 
-- `D` moves ⇒ the difference is stub-attributable **and now quantified**.
-- `D` does not move ⇒ the stubs are equivalent and the residual is bounded by run-to-run noise.
+Run the sweep twice, with the bench **physically exchanging the two mirror wires at the P2 end**
+between passes. With stubs `A` and `B`:
 
-One extra run and one wire swap, and a calculated assumption becomes a measured bound.
+```
+    pass 1   SCK via A, MISO via B :   apparent₁ = D + m_B − m_A
+    pass 2   SCK via B, MISO via A :   apparent₂ = D + m_A − m_B
+
+    ⭐  mean       ½(apparent₁ + apparent₂) = D          ← Δm cancels EXACTLY
+    ⭐  half-diff  ½(apparent₁ − apparent₂) = m_B − m_A   ← Δm is MEASURED
+```
+
+This is the classic swapped-lead reversal from metrology, and it gives both numbers from one extra
+pass. The intervals compose correctly: if the §5.2 fit returns `[l₁,u₁]` and `[l₂,u₂]`, then
+`D ∈ [½(l₁+l₂), ½(u₁+u₂)]`.
+
+> **Consequence for the build: cutting the stubs to identical lengths stops being a requirement.**
+> The swap cancels their difference whatever it is. That removes a fiddly and error-prone
+> constraint — but only if the swap is actually performed, so it is a swap **or** matched lengths,
+> never neither.
+
+**⛔ What the swap does NOT cancel, and why.** Exchanging the wires swaps which *stub* each signal
+traverses; it does **not** swap which *end drives*. SCK stays P2-driven, MISO stays card-driven. So
+with `m = prop(C) + 0.693·(R_source + R_ser)·C + schmitt`, the mean leaves:
+
+```
+    ½(apparent₁ + apparent₂) = D + 0.693 · (R_card − R_P2) · C̄        ,  C̄ = ½(C_A + C_B)
+```
+
+**Two things fall out of that expression, and one of them is counter-intuitive:**
+
+1. **The 100 Ω series resistor does not appear.** `R_ser` is common to both channels and drops out
+   entirely. **Lowering it would not reduce this residual** — and lowering it *would* weaken the
+   isolation the resistor exists to provide. Leave it at 100 Ω.
+2. **The residual is proportional to `C̄`.** So **shorten the stubs**. Going 4″ → 1″ takes wire
+   capacitance from ≈6 pF to ≈1.5 pF, `C̄` from ≈11 pF to ≈6.5 pF, and the residual from ≈0.38 ns
+   to ≈0.22 ns. **Short stubs are the only lever on this term** — length matters, matching no
+   longer does.
+
+**⭐ And a zero calibration bounds what is left.** With CS deasserted the card's DO is high-impedance
+in SPI mode, so the **P2 can drive the MISO net itself** and both edges then have the *same* source
+impedance. Run the swap pair again in that state: the mean must come out at the P2's own pin-to-pin
+skew, i.e. **≈ 0**. Any departure is the instrument's offset, and it is directly subtractable. This
+is the DC limb of the existing DC / 137-edge self-test discipline, extended to the mirror path.
+
+> ⚠ **Three guard-rails on the zero calibration, and they are not optional.**
+> - It must run **through a driver-side facility, never a test cog poking pins**. A test cog reading
+>   or driving the bus directly has already cost this project three sessions.
+> - Its result is a **board** number **by construction**. It must never be recorded, quoted, or
+>   filed as a property of any card.
+> - Drive weakly (1.5 mA, ~2000 Ω) in case a card drives DO while deselected, so contention is
+>   current-limited rather than a fight.
 
 ---
 
@@ -623,7 +698,7 @@ control.** That is a convergence test between two independent routes to a delay 
 | **Run BOTH grids: the constant-rate four (`sysclk = 50 × hp`) AND the free fine grid** | the free grid is licensed *only* if `D` is rate-independent — so **check the four constant-rate points against the free ones**. Self-validating: the assumption that permits the method is tested by the method |
 | **U1's SCK′ duplicate stub** | turns "a 1-sample disagreement between repeats" from a judgement call into a comparison against a **measured** noise floor |
 | **U5 forward/reverse** | drift |
-| **U6 stub swap** | §5.4's residual measured instead of calculated |
+| **U6 stub swap** | cancels `Δm` **exactly** rather than bounding it; leaves only the source-impedance term, which the zero calibration bounds and short stubs shrink |
 | **Hunt straddles deliberately** rather than treating them as noise | a straddling point pins `D` to a boundary within tens of ps — a straddle is **more** informative than a clean reading, and the current spec would average it away |
 
 ⛔ **Stays broken:** it remains a **loop** delay. Separating board round-trip from card launch needs
