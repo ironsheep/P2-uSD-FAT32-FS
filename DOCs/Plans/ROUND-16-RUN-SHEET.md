@@ -5245,7 +5245,103 @@ unblocked too once step 2 passes.
 
 ---
 
-### Container hand-back, session 79 → 80 — ⭐ LIVE. **THE hp=5 CLIFF IS PROVEN FIXED ON SILICON. NOW THE WEDGE FIX GETS THE SAME TREATMENT.**
+### Container hand-back, session 80 → 81 — ⭐ LIVE. **AN ARM WE BUILT AND NEVER RAN POINTS STRAIGHT AT THE OLDEST OPEN QUESTION.**
+
+#### ⛔ FIRST, THE THING THAT REFRAMES THE WHOLE FRONT
+
+**The capture has never once contained the 512-byte data burst.** Not at 93.6 µs, not at 374 µs,
+not on the 1:64 / 6 ms arm. The edge counter proves the burst happens — **4,736 rises, 6/6** — and
+the capture has never held it. Every "the bus is idle" result was a **triggering** failure, not a
+bus fact.
+
+**And the fix was already built and has never been used.** From the instrument's own source:
+
+> `' How many CS falls to let pass before arming. 1 = the first fall (ALL SESSIONS TO DATE).`
+> `#ifdef ARM_CS2 … CS_ARM_NTH = 2 … #elseifdef ARM_CS3 … CS_ARM_NTH = 3`
+
+Session 62's own note predicted exactly this: *"the driver may cycle CS more than once per
+`readSectorRaw` — command, response polling, then the data phase — and the trigger fires on the
+**first** CS-fall… Trigger on the *n*th CS-fall would discriminate."* **It was implemented. It was
+never run.**
+
+#### ▶ RUN — three downloads, no hardware change, jumper stays exactly where it is
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D SURVEY -D BLOCKS_64 -t 180
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D SURVEY -D BLOCKS_64 -D ARM_CS2 -t 180
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D SURVEY -D BLOCKS_64 -D ARM_CS3 -t 180
+```
+
+**READ THE 64-BLOCK HISTOGRAM ON BIT 2 (MISO).** That is the whole readout.
+
+| outcome | meaning |
+|---|---|
+| **one arm shows a dense block, the others flat** | ⭐ **the burst is located, and we know which CS cycle carries it.** Everything downstream unblocks |
+| all three flat | the burst is not reachable from any CS fall — **the trigger design is wrong**, not the window. Also decisive |
+| more than one arm dense | CS cycles more than we think; report the block indices and we will re-derive the shape |
+
+⚠ **Report bit 2's histogram even if it looks boring.** A flat result is the finding in the second
+row, and it is worth as much as a hit.
+
+#### ⛔ WHAT I AM NOT ASKING FOR, AND WHY
+
+- **The jumper does NOT move.** Leave `P61→P55` exactly as fitted. Moving it changes which channels
+  are present *and* the stub's electrical characteristics at once, and session 74's transparency
+  control was measured **at P55**. It buys nothing until the burst is located.
+- **No launch-delay reading.** `measureLaunchDelay()` decodes off the **SCK channel**, and SCK is
+  the corrupted one — `P_TRANSITION` is live for the entire transaction and can never be disabled.
+  Any decode-based proof is void until either SCK is clean in-window or the decoder synthesizes the
+  clock grid from the known `2 × hp` period. **Both are wasted work if the burst is not in frame.**
+- **No card change, no writes.** `$0000_0F14` stays seated; `readSectorRaw` only.
+
+#### 📋 WHAT THIS SESSION ESTABLISHED IN THE CONTAINER — read before interpreting anything
+
+**Three readers, three different behaviours.** This has been conflated repeatedly and it is now
+pinned:
+
+| reader | its own pin | a neighbour via `AAAA` |
+|---|---|---|
+| `pinread`/`TESTP` | level — **but the smart pin's IN FLAG if one is live** | n/a |
+| **smart pin** | level | ✅ **the neighbour's real level** — `P56→MOSI = 15`, no wire |
+| **streamer** | the **pad** — ⛔ **corrupted by a live smart pin on it** | ⛔ **ignores the mux** (session 71, inert) |
+
+**And the pins move in and out of smart-pin control at *opposite* times:**
+
+| pin | command phase | READ burst | WRITE burst |
+|---|---|---|---|
+| SCK | live | **live** (re-armed, never released) | **live** |
+| MISO | live | ⭐ **released** (`pinclear`+`pinf`) | live |
+| MOSI | live | ⚠ **live** | ⭐ **released** (`pinclear`+`pinl`) |
+| CS | plain GPIO | plain GPIO | plain GPIO |
+
+⭐ **Consequence: on a READ capture, MOSI is smart-pin-corrupted too** — so PROOF-2's CMD17 match is
+built on a suspect channel, and CS is the only channel clean in every phase. That is why CS is the
+control, and the reason is now understood rather than assumed.
+
+#### 🎯 THE STANDARD THIS FRONT NOW HOLDS TO — Stephen's, and it is the right one
+
+> **New verification code must be capable only of FALSE NEGATIVES, never false positives.**
+
+`captureLanded()`, `plausibleBus()` and `classifyChannels()` **all pass on a buffer of constants** —
+which is exactly how twenty sessions of nulls read as data. They stay as **commentary** and are
+**never** gates. The tests that qualify are the ones that cannot manufacture a pass: *137 driven →
+137 counted*, and *decoded MISO == the 512 bytes the driver returned*. **The second one is the
+strongest control available anywhere in this project, and it is what PROOF-3 will be** — once the
+burst is in frame and the decoder no longer depends on a corrupt SCK.
+
+#### ⛔ STILL OWED FROM SESSION 80, AND IT IS NOT FORGOTTEN
+
+**What replaces §7.4 item 4** now its premise is refuted — holding CS asserted returned `-3`
+identically, so the deselect is not what arms the rejection; **the card still programming** is.
+That is a source question and it is mine. It has not moved this session because the instrument
+front took priority; say so if you would rather have it first.
+
+**Also still Stephen's to schedule:** the full re-parade — driver and roster have moved repeatedly
+and nothing is signed — plus the stale **590** total.
+
+#### SHAs — printed by the guard at flip time
+
+### Container hand-back, session 79 → 80 — superseded by 80 → 81. **THE hp=5 CLIFF IS PROVEN FIXED ON SILICON. NOW THE WEDGE FIX GETS THE SAME TREATMENT.**
 
 #### ⭐⭐⭐ FOUR GATES, FOUR PASSES — AND YOU CAVEATED YOUR OWN PROOF BEFORE I COULD
 
