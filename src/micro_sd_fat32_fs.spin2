@@ -1019,6 +1019,14 @@ DAT  ' ---- Singleton Control ----
         last_busy_ms                            LONG    0                        ' ms the last write busy period lasted (or the timeout)
         last_busy_polls                         LONG    0                        ' MISO poll count across that period
         last_busy_timed_out                     LONG    0                        ' 1 = the period ended at the ceiling, not by release
+        ' SKIPPED STATUS CHECKS (2026-08-26). checkCardStatus() is the only
+        ' spec-designated check for programming errors (Physical Layer 7.2.4), and it
+        ' is SKIPPED on a card flagged CW_CMD13_UNRELIABLE -- after which writeSector()
+        ' returns SUCCESS regardless. THIS COUNTER DOES NOT FIX THAT; the remedy is a
+        ' punch-list decision, because "skip the check" is the one option that cannot
+        ' be right and read-back compare is expensive. What it fixes is the SILENCE:
+        ' the skip is now countable and reportable instead of invisible.
+        status_checks_skipped                   LONG    0                        ' times CMD13 verification was skipped
         card_erase_block_sectors                LONG    128                      ' Erase block size in sectors (from CSD SECTOR_SIZE+1; default 128 = SDHC)
 
         ' PER-COG ERROR STORAGE (for thread-safe error reporting)
@@ -3273,6 +3281,44 @@ PUB debugGetTxWypinEarly() : enabled
 
   enabled := tx_wypin_early
 
+
+PUB debugSetCmd13Reliable(reliable)
+'' DIAGNOSTIC ONLY: override the init-time CMD13 reliability verdict.
+''
+'' setForceCmd13() forces the check ON. *** THIS IS THE MISSING OPPOSITE: it forces
+'' the check OFF, which is the limb that actually needs testing. *** The skip path
+'' is where writeSector() returns SUCCESS without the only spec-designated check for
+'' programming errors, and until now nothing could reach it except owning a card with
+'' a genuinely broken CMD13 implementation.
+''
+'' Without this, a test of debugGetStatusChecksSkipped() can only assert "0 on a
+'' healthy card" -- WHICH A COUNTER WIRED TO NEVER INCREMENT WOULD ALSO PASS.
+''
+'' Reset by the next mount()/initCardOnly(), which re-probes.
+''
+'' @param reliable - non-zero restores the probe verdict path; zero forces the skip
+
+  cmd13_reliable := (reliable <> 0) ? TRUE : FALSE
+
+PUB debugGetStatusChecksSkipped() : count
+'' DIAGNOSTIC ONLY: how many times post-write status verification was SKIPPED.
+''
+'' checkCardStatus() sends CMD13, which Physical Layer 7.2.4 names as the only way
+'' to learn about errors "detected during programming only" -- address out of range,
+'' write protect violation. The data-response token checks CRC and a general write
+'' error, and nothing else, so $05 is NOT proof a write landed.
+''
+'' *** ON A CARD FLAGGED CW_CMD13_UNRELIABLE THE CHECK IS SKIPPED AND writeSector()
+'' RETURNS SUCCESS ANYWAY. *** A non-zero count here means that many writes reported
+'' success WITHOUT the spec-designated verification behind them.
+''
+'' This getter does not fix that -- the remedy is open, because "skip the check" is
+'' the one option that cannot be right and read-back compare is expensive. It makes
+'' the skip COUNTABLE instead of invisible, which is the part that needed no decision.
+''
+'' @returns count - skipped verifications since the last mount/initCardOnly
+
+  count := status_checks_skipped
 
 PUB debugSetWriteTimeout(ms)
 '' DIAGNOSTIC ONLY: override the write busy-wait ceiling, in milliseconds.
@@ -8412,6 +8458,7 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
     ' See DOCs/Analysis/CMD13-COMPATIBILITY-ANALYSIS.md
     ' ============================================
     cmd13_reliable := TRUE
+    status_checks_skipped := 0                                                  ' per-card, cleared with the probe that decides it
     probeCmd13()
 
     ' STEP 10: Check CMD23 support from SCR CMD_SUPPORT field
@@ -9906,6 +9953,13 @@ PRI checkCardStatus(caller) : status | r1, cmd_status
 ' @local cmd_status - Status byte (second byte of R2)
 
 ' Skip CMD13 on cards with broken implementation (unless diagnostic override is set)
+
+  ifnot cmd13_reliable OR test_force_cmd13
+    ' *** THE SKIP IS NOW COUNTED AND ANNOUNCED, NOT SILENT. ***
+    ' Returning SUCCESS here is a claim we did not verify. The contract is not
+    ' changed (that is a punch-list decision), but it is no longer invisible.
+    status_checks_skipped++
+    DEBUG[CH_STATUS]("  [checkCardStatus] ", zstr_(caller), ": *** SKIPPED -- CMD13 unreliable on this card. Returning SUCCESS UNVERIFIED (skip #", udec_(status_checks_skipped), ")")
 
   if cmd13_reliable OR test_force_cmd13
     r1, cmd_status := sendCmd13Transaction()

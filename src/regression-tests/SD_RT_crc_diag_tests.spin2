@@ -69,7 +69,7 @@ writeBuffer     BYTE    0[BUFFER_SIZE]
 readBuffer      BYTE    0[BUFFER_SIZE]
 readBuffer_guard BYTE   0[16]
 
-PUB go() | result, handle, bytesRead, matchCount, mismatchCount, retryCount, lastRecvCRC, lastCalcCRC, lastSentCRC, matchBefore, matchAfter, cmd13val, cmd13err, dummyCRC, bRemounted, busyMs, busyPolls, busyTO
+PUB go() | result, handle, bytesRead, matchCount, mismatchCount, retryCount, lastRecvCRC, lastCalcCRC, lastSentCRC, matchBefore, matchAfter, cmd13val, cmd13err, dummyCRC, bRemounted, busyMs, busyPolls, busyTO, skipBefore, skipAfter
 '' Main entry point for CRC diagnostic regression tests
 
     debug(" ")
@@ -369,6 +369,41 @@ PUB go() | result, handle, bytesRead, matchCount, mismatchCount, retryCount, las
     utils.evaluateSubValue(sd.getWriteTimeout(), @"lowered to 250 ms", 250)
     sd.debugSetWriteTimeout(0)                                                  ' below the floor: ignored
     utils.evaluateSubValue(sd.getWriteTimeout(), @"0 ignored, still 250 ms", 250)
+    utils.showSubTestResults()
+
+    ' Test: the skipped-status-check counter, BOTH LIMBS
+    ' checkCardStatus() sends the only spec-designated check for programming errors
+    ' (Physical Layer 7.2.4), and on a card flagged CW_CMD13_UNRELIABLE it is SKIPPED
+    ' while writeSector() still returns SUCCESS. The contract is a punch-list decision
+    ' and is NOT changed here; what is asserted is that the skip is now COUNTABLE.
+    '
+    ' *** THE NEGATIVE LIMB IS THE WHOLE POINT. *** "0 on a healthy card" is also what
+    ' a counter wired to never increment would report, so the skip is forced and the
+    ' counter must move. Without that, this test proves nothing.
+    utils.startTest(@"skipped status checks are counted, both limbs")
+    utils.setCheckCountPerTest(3)
+    skipBefore := sd.debugGetStatusChecksSkipped()
+    handle := sd.openFileWrite(@crcTestFile3)
+    if handle >= 0
+        sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)
+        sd.closeFileHandle(handle)
+    utils.evaluateSubValue(sd.debugGetStatusChecksSkipped(), @"healthy card skips nothing", skipBefore)
+
+    sd.debugSetCmd13Reliable(false)                                             ' force the skip path
+    handle := sd.openFileWrite(@crcTestFile3)
+    if handle >= 0
+        sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)
+        sd.closeFileHandle(handle)
+    skipAfter := sd.debugGetStatusChecksSkipped()
+    debug("   skips: before=", udec_(skipBefore), " after forcing unreliable=", udec_(skipAfter))
+    utils.evaluateSubBool(skipAfter > skipBefore, @"forced skip increments the counter", true)
+    sd.debugSetCmd13Reliable(true)                                              ' restore the probe verdict
+    skipBefore := sd.debugGetStatusChecksSkipped()
+    handle := sd.openFileWrite(@crcTestFile3)
+    if handle >= 0
+        sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)
+        sd.closeFileHandle(handle)
+    utils.evaluateSubValue(sd.debugGetStatusChecksSkipped(), @"restored: skips again", skipBefore)
     utils.showSubTestResults()
 
     ' Restore the CSD-derived ceiling before anything else writes.

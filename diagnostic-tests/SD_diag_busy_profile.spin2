@@ -1,0 +1,272 @@
+{{ =================================================================================================
+   File....... SD_diag_busy_profile.spin2
+   Purpose.... Answer PROGRAMMING-WEDGE-MECHANISM.md section 8 WITHOUT the specimen card,
+               and without a clean clock.
+
+               Two things this instrument exists for:
+
+               1. THE HEALTHY LIMB (section 8.2). How long does a WORKING card actually
+                  stay busy after a write, and how does that scale with transfer size?
+                  We have exactly one data point in the entire campaign -- "1 ms over
+                  151 polls", session 76 -- and no threshold may ship on the pathological
+                  limb alone. This builds the distribution.
+
+               2. *** THE MECHANISM TEST, AND IT IS THE POINT OF THE FILE. ***
+                  Section 4.3 says the wedge is manufactured by OUR OWN RETURN TO THE BUS:
+                  we give up at the ceiling, drop CS, the card keeps programming, we
+                  reselect mid-program, and every command is then rejected. Section 8.1
+                  calls the decisive measurement "how long does $0000_0E2F stay busy" --
+                  BUT THAT CARD MUST NEVER BE SEATED, its on-disk state is evidence.
+
+                  So provoke the condition instead of hunting a card that has it.
+                  debugSetWriteTimeout() can set the ceiling BELOW a healthy card's own
+                  programming time, which reproduces steps 2-6 exactly, on demand, on a
+                  card we are allowed to write to. If the wedge follows, the mechanism is
+                  confirmed and it is OURS. If it does not, the mechanism is incomplete
+                  and section 4.3 needs revisiting.
+
+   Why it is safe:
+     - Writes go ONLY to the scratch LBAs, never to the filesystem. Runs in RAW mode
+       (initCardOnly), so no FAT, no directory, no mount state is touched.
+     - Spec 7.2.4: resetting CS during busy DOES NOT TERMINATE THE PROGRAM. The card
+       finishes writing whatever we sent. A premature timeout costs us the status, not
+       the data.
+     - The provoke phase is OPT-IN (-D WEDGE_PROVOKE) and runs LAST, so a wedged card
+       cannot invalidate the measurements above it.
+
+   Why the jumper does not matter here:
+     Nothing in this file measures phase or margin. It measures DURATIONS in
+     milliseconds and STATUS CODES. A stub that perturbs an SCK edge by a nanosecond
+     is irrelevant to both, which is why this work is runnable while the wire is on.
+
+   Author..... Stephen M Moraco
+   Started.... 26 AUG 2026
+================================================================================================= }}
+
+CON
+    _CLKFREQ        = 350_000_000
+    DEBUG_BAUD      = 2_000_000
+
+    ' Quiet by default. The driver's own channels are noisy enough to bury the
+    ' numbers this instrument exists to print.
+    DEBUG_MASK      = 0
+
+#ifdef SD_PINS_EXTERNAL
+    SD_CS   = 20
+    SD_MOSI = 19
+    SD_MISO = 18
+    SD_SCK  = 21
+#else
+    SD_CS   = 60
+    SD_MOSI = 59
+    SD_MISO = 58
+    SD_SCK  = 61
+#endif
+
+    SECTOR_SIZE     = 512
+
+    ' Scratch LBAs -- the established convention for this project's write probes.
+    ' Far outside any filesystem structure; see SD_cmd25_single_repro.spin2.
+    SCRATCH_LBA     = 100_000
+
+    N_SAMPLES       = 20                        ' single-sector writes for the distribution
+    BURST_SECTORS   = 8                         ' multi-sector write: a longer program time
+
+#pragma exportdef SD_INCLUDE_ALL
+
+OBJ
+    sd : "micro_sd_fat32_fs"
+
+DAT
+    buf         BYTE    0[SECTOR_SIZE * BURST_SECTORS]
+    busyMs      LONG    0[N_SAMPLES]
+    busyPolls   LONG    0[N_SAMPLES]
+
+PUB go() | idx, status, worst, best, total, nTimedOut, burstMs, burstPolls, ceiling, provokeMs, origCeiling
+
+    debug(" ")
+    debug("=================================================================")
+    debug("  WRITE BUSY PROFILE -- the healthy limb, and the mechanism test")
+    debug("=================================================================")
+    debug(" ")
+
+    repeat idx from 0 to (SECTOR_SIZE * BURST_SECTORS) - 1
+        buf[idx] := idx & $FF
+
+    ' RAW mode: no filesystem is mounted, so nothing this file does can reach a
+    ' FAT, a directory or a file. The scratch LBAs are the only sectors touched.
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if status < 0
+        debug("FATAL: initCardOnly failed: ", sdec_(status), "  ERROR()=", sdec_(sd.ERROR()))
+        finish()
+        return
+
+    ' Capture the CSD-derived ceiling so phase 3 restores THIS card's value rather
+    ' than a hardcoded 500. SDHC lands on 500, but SDSC derives it from R2W_FACTOR,
+    ' and restoring the wrong number would leave the card mis-configured for every
+    ' run after this one on the same power cycle.
+    origCeiling := sd.getWriteTimeout()
+    debug("  card up in RAW mode. write ceiling as configured: ", udec_(origCeiling), " ms")
+    debug("  hp=", udec_(sd.debugGetCurrentHp()), "  spi=", udec_(sd.getSPIFrequency() / 1000), " kHz")
+    debug(" ")
+
+    ' ---------------------------------------------------------------------
+    ' PHASE 1 -- the healthy limb, single-sector writes (section 8.2)
+    ' ---------------------------------------------------------------------
+    debug("--- PHASE 1: ", udec_(N_SAMPLES), " single-sector writes to LBA ", udec_(SCRATCH_LBA), " ---")
+    worst := 0
+    best  := POSX
+    total := 0
+    nTimedOut := 0
+    repeat idx from 0 to N_SAMPLES - 1
+        status := sd.writeSectorRaw(SCRATCH_LBA, @buf)
+        busyMs[idx]    := sd.debugGetLastBusyMs()
+        busyPolls[idx] := sd.debugGetLastBusyPolls()
+        if sd.debugGetLastBusyTimedOut() <> 0
+            nTimedOut++
+        if status < 0
+            debug("  sample ", udec_(idx), ": WRITE FAILED status=", sdec_(status), ...
+                  "  ERROR()=", sdec_(sd.ERROR()))
+        else
+            debug("  sample ", udec_(idx), ": ", udec_(busyMs[idx]), " ms over ", ...
+                  udec_(busyPolls[idx]), " polls")
+        if busyMs[idx] > worst
+            worst := busyMs[idx]
+        if busyMs[idx] < best
+            best := busyMs[idx]
+        total += busyMs[idx]
+
+    debug(" ")
+    debug("  min=", udec_(best), " ms   max=", udec_(worst), " ms   mean=", ...
+          udec_(total / N_SAMPLES), " ms   timeouts=", udec_(nTimedOut))
+    ' *** A TIMEOUT HERE IS NOT A DETAIL. *** It would mean the shipped ceiling is
+    ' too tight for ORDINARY traffic on a healthy card, which is a far larger finding
+    ' than anything else in this file, so it is called out rather than tallied.
+    if nTimedOut > 0
+        debug("  >>> *** ", udec_(nTimedOut), " OF ", udec_(N_SAMPLES), ...
+              " ORDINARY WRITES HIT THE CEILING ON A HEALTHY CARD. ***")
+        debug("  >>> The shipped ceiling is too tight for normal traffic. Report this")
+        debug("  >>> above everything else in this transcript.")
+    else
+        debug("  >>> no ordinary write approached the ceiling. Headroom factor ~", ...
+              udec_(sd.getWriteTimeout() / (worst #> 1)), "x against the worst sample.")
+    debug(" ")
+
+    ' ---------------------------------------------------------------------
+    ' PHASE 2 -- does busy scale with transfer size?
+    ' ---------------------------------------------------------------------
+    ' Establishes whether a longer transfer buys a longer program time, which is
+    ' what the provoke phase needs in order to have room to undercut.
+    debug("--- PHASE 2: one ", udec_(BURST_SECTORS), "-sector write ---")
+    status := sd.writeSectorsRaw(SCRATCH_LBA, BURST_SECTORS, @buf)
+    burstMs    := sd.debugGetLastBusyMs()
+    burstPolls := sd.debugGetLastBusyPolls()
+    if status < 0
+        debug("  multi-sector write FAILED status=", sdec_(status), "  ERROR()=", sdec_(sd.ERROR()))
+    else
+        debug("  ", udec_(BURST_SECTORS), " sectors: ", udec_(burstMs), " ms over ", ...
+              udec_(burstPolls), " polls  (single-sector max was ", udec_(worst), " ms)")
+    debug(" ")
+
+    ' ---------------------------------------------------------------------
+    ' PHASE 3 -- provoke the wedge (OPT-IN, and last)
+    ' ---------------------------------------------------------------------
+#ifdef WEDGE_PROVOKE
+    debug("=================================================================")
+    debug("--- PHASE 3: MANUFACTURE A PREMATURE TIMEOUT (section 4.3) ---")
+    debug("=================================================================")
+    debug(" ")
+
+    ' Pick a ceiling strictly below the longest program time we just measured, so
+    ' the timeout fires WHILE THE CARD IS STILL PROGRAMMING -- the exact condition
+    ' section 4.3 describes. The floor is 1 ms because that is what the setter
+    ' accepts; a card too fast to undercut is REPORTED AS SUCH, never faked.
+    provokeMs := burstMs #> worst
+    if provokeMs < 2
+        debug("  *** CANNOT PROVOKE ON THIS CARD. ***")
+        debug("  *** Longest measured program time is ", udec_(provokeMs), " ms, and the")
+        debug("  *** ceiling floor is 1 ms, so there is no room to undercut it. This is")
+        debug("  *** a REPORT, NOT A RESULT: the mechanism is untested here, not refuted.")
+        debug("  *** Retry on a slower card, or with a larger BURST_SECTORS.")
+    else
+        ceiling := provokeMs - 1
+        debug("  longest measured program time: ", udec_(provokeMs), " ms")
+        debug("  setting the ceiling to ", udec_(ceiling), " ms -- BELOW it, deliberately")
+        sd.debugSetWriteTimeout(ceiling)
+        debug("  ceiling now reads: ", udec_(sd.getWriteTimeout()), " ms")
+        debug(" ")
+
+        ' STEP 2 of section 4.3: the driver gives up at the ceiling and drops CS.
+        debug("  [step 2] issuing the write that will be abandoned mid-program...")
+        status := sd.writeSectorsRaw(SCRATCH_LBA, BURST_SECTORS, @buf)
+        debug("  [step 2] write returned ", sdec_(status), "  ERROR()=", sdec_(sd.ERROR()), ...
+              "  busy=", udec_(sd.debugGetLastBusyMs()), " ms  timedOut=", ...
+              udec_(sd.debugGetLastBusyTimedOut()))
+        if sd.debugGetLastBusyTimedOut() == 0
+            debug("  >>> THE TIMEOUT DID NOT FIRE. The card finished inside the reduced")
+            debug("  >>> ceiling, so steps 4-6 were never armed. NOT A REFUTATION --")
+            debug("  >>> the provocation simply did not take. Lower the ceiling further.")
+        else
+            debug("  >>> timeout fired as intended. The card is still programming and we")
+            debug("  >>> have just dropped CS. Steps 4-6 are now armed.")
+            debug(" ")
+
+            ' STEPS 4-5: reselect mid-program. The spec says every command is rejected.
+            debug("  [step 4/5] reselecting mid-program with an ordinary read...")
+            status := sd.readSectorRaw(SCRATCH_LBA, @buf)
+            debug("  [step 5] read returned ", sdec_(status), "  ERROR()=", sdec_(sd.ERROR()))
+            ' Pre-registered, so the reading is not chosen after the fact.
+            if status == -3
+                debug("  >>> *** -3 E_BAD_RESPONSE -- EXACTLY WHAT SECTION 4.3 PREDICTS. ***")
+                debug("  >>> The command was rejected because we reselected a busy card.")
+                debug("  >>> THE MECHANISM IS CONFIRMED, AND THE WEDGE IS OURS.")
+            elseif status < 0
+                debug("  >>> failed with ", sdec_(status), ", NOT the predicted -3. The card")
+                debug("  >>> is unhappy but by a different route -- report the code verbatim.")
+            else
+                debug("  >>> *** THE READ SUCCEEDED. SECTION 4.3 IS INCOMPLETE. ***")
+                debug("  >>> Reselecting mid-program did NOT reject the command here, so")
+                debug("  >>> the premature timeout alone does not manufacture the wedge.")
+                debug("  >>> That is a real finding and it weakens the mechanism claim.")
+            debug(" ")
+
+            ' STEP 6: does init recover, or is a power cycle required?
+            debug("  [step 6] attempting re-init...")
+            status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+            debug("  [step 6] initCardOnly returned ", sdec_(status), "  ERROR()=", sdec_(sd.ERROR()))
+            if status == -8
+                debug("  >>> -8 E_NO_CARD -- the full wedge, power cycle required.")
+            elseif status < 0
+                debug("  >>> re-init failed with ", sdec_(status), " -- report verbatim.")
+            else
+                debug("  >>> *** RE-INIT RECOVERED THE CARD. *** The wedge is transient")
+                debug("  >>> here, not terminal, which is itself worth knowing: it says")
+                debug("  >>> the driver could recover instead of returning -6 and stopping.")
+
+        ' Always restore, and restore what this card actually had.
+        sd.debugSetWriteTimeout(origCeiling)
+        debug(" ")
+        debug("  ceiling restored to ", udec_(sd.getWriteTimeout()), " ms")
+
+    debug(" ")
+    debug("  *** IF THE CARD IS WEDGED, POWER-CYCLE BEFORE THE NEXT RUN. ***")
+    debug("  Nothing above this line is invalidated by a wedge at this point --")
+    debug("  phases 1 and 2 completed before the provocation was armed.")
+#else
+    debug("--- PHASE 3 SKIPPED. Build with -D WEDGE_PROVOKE to run the mechanism test. ---")
+    debug("    It manufactures a premature timeout deliberately and MAY WEDGE THE CARD,")
+    debug("    requiring a power cycle. It is opt-in for that reason, and it runs last")
+    debug("    so it cannot invalidate the measurements above it.")
+#endif
+
+    finish()
+
+PRI finish()
+' Single exit point, so END_SESSION is reachable from every path above --
+' including the fatal one. A diagnostic that dies before its end marker costs
+' a bench session, which this project has paid for once already.
+
+    debug(" ")
+    debug("=== busy profile complete ===")
+    debug(" ")
+    debug("END_SESSION")
