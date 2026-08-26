@@ -30,6 +30,45 @@ Our four residue measurements each come from a different `hp` **and** a differen
 
 ---
 
+### ✅ Q3 IS ANSWERED — 2026-08-26, session 74. **THE TWO SIDES DO NOT TRACK. THEY ARE DIFFERENT MECHANISMS.**
+
+**Measured on the Gigastone Camera Plus 64GB violet `$0000_0F14`, all four rates negotiated:**
+
+| rate | passing band | interior failures |
+|---|---|---|
+| 25.000 MHz | `[-8..2]` | 0 (11 / 11) |
+| 31.250 MHz | `[-8..3]` | 0 (12 / 12) |
+| 37.500 MHz | `[-8..3]` | 0 (12 / 12) |
+| 43.750 MHz | `[-8..4]` | 0 (13 / 13) |
+
+**The read side is ONE CONTIGUOUS WINDOW. No teeth, no periodicity, no interior failures at any
+rate** — against a write side that showed **periodic teeth at every rung with period exactly equal
+to `hp`.** The shipped read pad (offset 0) sits inside all four bands with 2–4 sysclks of headroom
+above and at least 8 below.
+
+**⭐ AND THE UPPER EDGE IS FLAT IN NANOSECONDS WHILE VARYING IN SYSCLKS** — 10.0, 12.0, 10.0, 11.4
+ns for edges of 2, 3, 3, 4 sysclks. **By this campaign's own test (§13.1) that makes the read-side
+limit a FIXED TIME CONSTANT of about 11 ns, not a phase.** The write side's teeth are
+phase-locked to `hp`; the read side's limit is not. **They are not projections of one relationship
+— Q3's second branch is the true one, and it is why no single formula ever fit.**
+
+**⛔ Scope, stated honestly:** only the **upper** edge is a measurement. The instrument correctly
+withheld the lower edge as a sweep limit, so **the band widths above are lower bounds** and are not
+reported as measured. Failures above the edge are `E_IO_ERROR`, not declines.
+
+**What this settles for the driver:** the defect is **TX-specific**, so the per-`hp` write pad is
+the whole fix and the read pad does not move. **That keeps the change to one table with one
+non-default entry** — the outcome we hoped for and did not assume.
+
+**⚠ What it does NOT settle, and why:** the brief asked whether the read pad is on a tooth at
+`hp = 5`, and briefed the four arms as `hp = 4/5/6/7`. **They are all `hp = 4`** — a high-speed
+sweep floors there at every practical sysclk, so the arms vary **bit rate**, not `hp`. *That
+instrument cannot ask the `hp` question in high-speed mode at all.* `-D STD_SPEED` can, because at
+standard speed `hp` does track sysclk. **Queued, and it requires the P61→P55 jumper REMOVED** — a
+stub perturbs exactly the quantity a phase sweep measures.
+
+---
+
 ## 2. Where production actually sits today
 
 Derived from data already in the run notes. This is the baseline the run must confirm or overturn.
