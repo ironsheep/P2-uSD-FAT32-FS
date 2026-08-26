@@ -1283,6 +1283,49 @@ A and B selectors**, so a signal physically on P52 can be watched simultaneously
 each pin has **two** selectors, one pin can watch **two** neighbours at once, or watch their
 **XOR** — a pin that goes high exactly when two channels disagree is one `WRPIN` away.
 
+#### 10.7.1a ⭐⭐ THE ONE TABLE — THREE READERS, THREE DIFFERENT ANSWERS
+
+**This is the fact that gets muddled, so it lives in one place.** "Can we see a pin's data on another
+pin?" has **three** answers because the P2 has **three different readers**, and they do not behave
+alike:
+
+| reader | reads **its own** pin | reads a **neighbour** via the `AAAA`/`BBBB` selector |
+|---|---|---|
+| **`pinread()` / `TESTP`** | ⚠ the pin's **level** — **but the smart pin's `IN` FLAG instead, if a smart pin is live on it** (logged `FINDABLE-1`; this project has paid for it once) | n/a |
+| ⭐ **Smart pin** (counter, timer, ADC…) | yes | ⭐⭐ **YES — the neighbour's physical READ STATE, and it works even when the neighbour runs a live smart pin.** ±1, ±2, ±3 |
+| ⛔ **Streamer** | the **physical pad** — ⛔ **corrupted if that pin has a live smart pin** | ⛔ **NO. Measured INERT, session 71. The streamer ignores the mux entirely** |
+
+**Proven in service, not inferred** — `SD_bus_capture.spin2` runs all three of these today:
+
+```
+    startCounter(62, $7000_0000)   ' rel-1 -> P61 SCK    a smart pin reading a LIVE P_TRANSITION pin
+    startCounter(56, $3000_0000)   ' rel+3 -> P59 MOSI   measured 15 -- NO WIRE
+    startCounter(57, $3000_0000)   ' rel+3 -> P60 CS     THE CONTROL
+```
+
+⭐ **`P56 -> MOSI: 15` is a real count taken through the mux with no wire at all.** That is the "yes".
+Session 71's inert streamer mirror is the "no". **Both are correct; they are different readers.**
+
+##### What that means for this instrument, stated once
+
+| task | needs a wire? | why |
+|---|---|---|
+| **Counting or timing** SCK, MOSI, CS | ⭐ **No** | a smart pin reaches them through the mux, live smart pins and all |
+| **Capturing a waveform** of MISO, MOSI, CS | **No** | the streamer reads those pads directly; the driver disables their smart pins for the burst |
+| ⛔ **Capturing a waveform of SCK** | ⛔ **YES — a wire, always** | only the streamer captures; it cannot use the mux, and SCK's `P_TRANSITION` is live for the whole transaction and corrupts its pad reading |
+
+**That single cell is why the jumper exists, and it is the entire hardware requirement.**
+
+##### And one operational rule that is already settled
+
+⛔ **NEVER configure anything on P63.** Session 73 put a counter there and *"the transcript died at
+that exact line"*; session 72 ran one on **P62 with the transcript intact.** The instrument's own
+output says *"My briefing had P62 and P63 swapped; the bench's evidence corrected it."*
+
+⚠ §10.7.4 flags that this **contradicts two P2KB pages** on which pin is TX. **The naming dispute is
+unresolved; the operational rule is not** — **P62 is the proven-safe observer, P63 is never touched**,
+whatever the label turns out to be.
+
 #### 10.7.2 ⛔⛔ REFUTED ON HARDWARE — SESSION 71 ALREADY RAN THIS, AND IT WAS INERT
 
 **Everything §10.7.3–§10.7.4a proposed rests on the streamer sampling a pin's redirected `IN`. It
