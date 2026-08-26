@@ -15759,3 +15759,85 @@ unreadable through a live smart pin.
 | Brief validation | **ACCEPTED, but its readout is unreachable in this build** (§1) |
 
 **NEXT CARD: retain `$0000_0F14`, seated.**
+
+---
+
+# BENCH SESSION 82 — ⭐ **ch 2 (MISO) IS NOT FLAT, BUT IT IS ~40x TOO SMALL TO BE A DATA PHASE. THE BURST IS NOT IN FRAME IN EITHER ARM.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **Gigastone "Camera Plus" 64GB, VIOLET,
+`$0000_0F14`**, seated, untouched. Compiler **PNut-TS v1.55.4**. Buildable `a8a1ac8`, driver
+`3765b2b`, roster `ca56c83`. Jumper at P55, not moved; no launch delay. Read-only, no writes.
+Tree clean. **Both runs `STAGE=4` with `non-sentinel=32_768` — full buffers, captures ran.**
+
+## 1. ⭐ ch 2 (P58, MISO) — the readout, reported either way as asked
+
+**ARM_CS1** — **total = 22 transitions**, spread thinly:
+
+```
+block 1: 6    block 2: 6    block 3: 2    block 5: 4    block 6: 4
+```
+
+**ARM_CS2** — **total = 6 transitions**, block 0 only.
+
+**Neither pre-registered cell fires exactly.** It is **not flat** — so the trigger is not simply
+missing the transaction — and it is **not dense**. Reporting the numbers rather than forcing them
+into a cell.
+
+## 2. ⭐ The arithmetic says the burst is not in frame, and by how much
+
+A 512-byte data phase is **4_096 bits × 14 sysclks = 57_344 sysclks**. At 1:64 that is
+**896 samples**, and with 64 blocks of 512 samples it spans **~1.75 blocks**.
+
+Each sample covers **4.57 bit-times**, so consecutive samples of a data stream are effectively
+uncorrelated — a data-bearing block should show a transition on roughly half its samples, i.e.
+**~250 per block, ~450 across the burst.**
+
+**Observed maximum in any single block: 6.** Total across all 64: **22**.
+
+**That is roughly 40x short in total and ~40x short in the busiest block.** **No block in either
+arm contains anything resembling a data phase.**
+
+## 3. Why this is not a window-length problem
+
+- The window is **6 ms**; the transaction is **~740 µs** (measured, session 69-70).
+- ch 2's activity sits in **blocks 0-6**, i.e. the first ~655 µs — the transaction is in frame.
+- ch 4 (P60, **CS**) shows **2 transitions** on ARM_CS1 — one fall and one rise, **a complete CS
+  cycle framed** — and **1** on ARM_CS2, consistent with arming on the second fall.
+- `STAGE=4`, buffers full.
+
+**The window provably spans the whole transaction, and the burst is still absent from it.**
+
+## 4. The other channels
+
+| ch | pin | ARM_CS1 | ARM_CS2 | |
+|---|---|---|---|---|
+| 0 | P56 | **FLAT** | **FLAT** | expected — unconnected |
+| 1 | P57 | **FLAT** | **FLAT** | expected — unconnected |
+| **2** | **P58 MISO** | **22** | **6** | §1 |
+| 3 | P59 MOSI | **FLAT** | **FLAT** | see below |
+| 4 | P60 CS | 2 | 1 | one framed CS cycle |
+| 5 | P61 SCK | 152 | 28 | corrupted channel — context only |
+
+⚠ **MOSI reading FLAT is expected at this rate and is not evidence.** The command frame is 48
+clocks = 672 sysclks = **~10 samples at 1:64**, so it is below the resolution of this arm
+entirely. A flat MOSI here says nothing about whether the command was sent.
+
+**The `FLAT` line did its job** — ch 0, 1 and 3 are now distinguishable from a channel that simply
+printed nothing, which is exactly the ambiguity it was added to remove.
+
+## 5. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `3765b2b` / `ca56c83` / **`a8a1ac8`** |
+| Compiler | **PNut-TS v1.55.4** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **2**, read-only, `readSectorRaw` only |
+| Writes | **none** · jumper not moved · no launch delay |
+| Card state | healthy, `$0000_0F14` seated |
+| Hard stops raised | **0** |
+| Bounce count | **2**, unchanged |
+| Brief validation | **ACCEPTED** — the per-channel histogram and the explicit `FLAT` line both worked, and §1 is only reportable because of them |
+
+**NEXT CARD: retain `$0000_0F14`, seated.**
