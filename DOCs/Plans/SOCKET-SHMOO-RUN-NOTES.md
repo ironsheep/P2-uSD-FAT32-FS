@@ -16328,3 +16328,88 @@ candidate unambiguously. **But it garbles precisely the label added to remove th
 
 **NEXT CARD: retain `$0000_0F14`, seated.** ⚠ Session 74's phase-transparency control is still
 measured only at **P55**, not P57.
+
+---
+
+# BENCH SESSION 89 — ⛔ **NO LAUNCH MEASUREMENT BELOW 350 MHz. ONE ARM NEVER ARMED; THE OTHER TWO ARMED BUT FELL SHORT OF THE WANTS BY A FACTOR THAT GROWS AS hp SHRINKS.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **Gigastone "Camera Plus" 64GB, VIOLET,
+`$0000_0F14`**, seated. Compiler **PNut-TS v1.55.4**. Buildable `f0d3b5c`, driver `3765b2b`,
+roster `ca56c83`. Jumper at P57, untouched. Writes: one sector, `$AA` × 512, LBA `100_000`, RAW.
+**All three arms refused — no distribution exists at any of them.**
+
+## 1. The three arms, and they did not fail the same way
+
+| sysclk | hp | STAGE | fill | ch 1 (SCK) | ch 2 (MISO) | wants |
+|---|---|---|---|---|---|---|
+| **300** | 6 | **6** | **non-sentinel = 0** | **FLAT** | **FLAT** | 5_461 / 2_730 |
+| **250** | 5 | 4 | full | **3_452** | **1_719** | 6_553 / 3_276 |
+| **200** | 4 | 4 | full | **2_007** | **945** | 8_192 / 4_096 |
+| *350 (s88)* | *7* | *4* | *full* | *4_681* | *2_340* | *4_681 / 2_340* |
+
+**SYSCLK_300 never armed** — `STAGE=6`, buffer untouched. Its `FLAT` channels are **unarmed, not
+idle**; the skip of 700 was never satisfied. **No data from that arm at all.**
+
+**250 and 200 armed and captured full buffers** — the gate refused on the counts, not on arming.
+
+## 2. ⭐ The 2:1 relationship HOLDS at every armed sysclk
+
+```
+350 MHz : 4_681 / 2_340 = 2.000
+250 MHz : 3_452 / 1_719 = 2.008
+200 MHz : 2_007 /   945 = 2.124
+```
+
+**So the channels are correctly identified and the `$AA` pattern is intact at every rate.** What
+fails is the **absolute density**, not the channel pairing.
+
+## 3. ⭐ The shortfall is systematic, and it scales with hp
+
+```
+observed / wanted :   hp=7 -> 1.000     hp=5 -> 0.527     hp=4 -> 0.245
+```
+
+Restated without any assumption about cause — **`observed x hp` is the number of window sysclks
+that actually contained burst**:
+
+```
+hp=7 : 4_681 x 7 = 32_767  of 32_768 window sysclks  = 100.0%
+hp=5 : 3_452 x 5 = 17_260  of 32_768                 =  52.7%
+hp=4 : 2_007 x 4 =  8_028  of 32_768                 =  24.5%
+```
+
+**At 350 the window is entirely burst; at 250 roughly half of it is; at 200 roughly a quarter.**
+That is a monotonic trend, not scatter — and it is the reason the gate refused, since the gate
+tests absolute counts against a want that assumes a full window.
+
+I am **not** proposing a cause. Reporting the counts against the wants as you asked.
+
+## 4. What this leaves of the discriminator
+
+The test was **mean − hp across four points**, with 200 MHz decisive at 5-6 versus 7.
+**Only the 350 MHz point exists** (mean 10, launch ≈ 3 sysclks, session 88). **Propagation-delay
+versus phase is not discriminated by this run**, and no arm produced a distribution to report —
+so the "spread where 350 showed none" check is also unanswered.
+
+## 5. Correction accepted on `candName`
+
+You are right that my session-63 reading does not fit: `cn0`-`cn5` all end `, 0` and **are**
+terminated, so the unterminated-table explanation was wrong. The inline-versus-method-parameter
+difference at `:1594` is the distinguishing fact. Recorded as corrected.
+
+## 6. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `3765b2b` / `ca56c83` / **`f0d3b5c`** |
+| Compiler | **PNut-TS v1.55.4** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **3** |
+| Writes | one sector, `$AA` × 512, LBA `100_000`, RAW mode |
+| Hardware | jumper at P57 — **not touched** |
+| Hard stops raised | **0** |
+| Bounce count | **2**, unchanged |
+| Brief validation | **ACCEPTED**; the arm cannot reach its measurement below 350 MHz (§1, §3) |
+
+**NEXT CARD: retain `$0000_0F14`, seated.**
