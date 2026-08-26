@@ -15057,3 +15057,110 @@ any further write-side work both want it.
 asked; and whether the ~11 ns fixed-time edge (§3) is worth pursuing on the read side now that it
 is shown clean. Still outstanding: regression coverage for `61c4811` and a re-parade before
 certification.
+
+---
+
+# BENCH SESSION 75 — ⭐⭐ **RESOLVED. 4_736 SCK RISING EDGES PER SECTOR READ. THE BURST WAS ALWAYS ON THE WIRE, AND EVERY NEGATIVE FROM SESSION 51 ONWARD IS EXPLAINED.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **Gigastone "Camera Plus" 64GB, VIOLET,
+`$0000_0F14`** — confirmed by read-only identify before the run; unmarked twin `$0000_0E2F` never
+seated. Compiler **PNut-TS v1.55.4**. Jumper **P61→P55** fitted by Stephen. Read-only, tree clean.
+
+## 1. ⭐ The self-tests first, as instructed — both pass
+
+```
+*** JUMPER DC TEST: drove P61 HIGH -> P55 read 1;  drove P61 LOW -> P55 read 0
+*** >>> P55 FOLLOWED BOTH LEVELS. THE JUMPER IS CONNECTED.
+*** JUMPER SELF-TEST: drove P61 137 times, P55 counted 137
+```
+
+**137 driven, 137 counted — exact.** Your pre-registration: *"IF THE SELF-TEST READS 137, A ZERO
+LATER MEANS A SILENT BUS AND NOTHING ELSE."* The mechanism is proven **before** the measurement,
+so the number below cannot be a dead counter.
+
+## 2. ⭐⭐ THE RESULT
+
+```
+*** SILICON EDGE COUNT across this read ***
+  P55 -> SCK  (jumper): 4_736,    (counter alive)
+  P56 -> MOSI :             15,   (counter alive)
+```
+
+**Identical on all six candidates. Six of six `read OK (status 0)`.**
+
+**Your pre-registered reading — *"~4096+ per read means the burst was always on the wire"* —
+FIRES.**
+
+**It decomposes exactly as an SPI sector read should:**
+
+```
+512 data bytes x 8         = 4_096 clocks
+CRC16, 2 bytes x 8         =    16
+                             ------
+                              4_112
+measured                      4_736
+remainder                       624  =  78 bytes of CMD17 + R1 + token poll + trailing clocks
+```
+
+**MOSI at 15 rising edges is consistent and corroborating** — MOSI is held high through the data
+phase, so it transitions only during the command, which is exactly what a low count means.
+
+## 3. ⭐ What this explains — sessions 51 to 73, all of it
+
+**The clock was there the whole time. The instrument could not see it.**
+
+SCK's `P_TRANSITION` smart pin is live for the entire transaction and can never be disabled — it
+*is* the clock — and a live smart pin blocks the streamer's read of that pin. **Our own driver
+has documented this since 2026-01-23**, at `micro_sd_fat32_fs.spin2:8528`: *"Must disable MISO
+smart pin before streamer capture… The smart pin interferes with streamer's direct pin reading."*
+The driver clears MISO's smart pin for exactly this reason. **SCK cannot be cleared, so it was
+never observable by that route.**
+
+Every negative on this front — the sparse ~1-per-3.12 µs signal, the rate-independence, the
+"burst is on no CS cycle", the concurrency result — was a true measurement **of the wrong thing**.
+The jumper removes the smart pin from the measurement path entirely: **P55 is a plain pin reading
+its own level, `AAAA %0000`**, so the disputed neighbour-routing question (GAP-2) is not in the
+path either.
+
+**And P56 counting MOSI proves the counter mechanism itself was always sound** — it failed only
+when aimed *through* a smart-pin-driven pin. Sessions 72-73's zeros were about where the counter
+looked, not what it was.
+
+## 4. The `-8` sequence was an empty slot — recorded because I nearly filed it as a wedge
+
+Three consecutive `initCardOnly failed: -8`, including from a plain read-only identify. **Cause:
+Stephen had swapped in a new P2 Edge module and the card was not seated.** The driver reported
+`E_NO_CARD` correctly, every time.
+
+**Not a card wedge, not the jumper** — and I was one step from filing it under the overlay's
+card-wedge stop. Worth keeping: **an empty socket correctly reporting `-8` is the behaviour roster
+commit `b868f7b` exists for** (*"it told an empty socket it held a card"*). The driver now gets it
+right, and the self-tests passing throughout is what showed the fault was not in the instrument.
+
+## 5. ⚠ The jumper is still fitted
+
+Per your warning, `SD_hs_align_sweep` and `SD_tx_phase_shmoo` **must not run until the wire is
+removed** — it perturbs the clock enough to disqualify any phase or margin measurement. It is
+irrelevant to a 4_736-vs-0 count, which is why this run was safe.
+
+## 6. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / **`9f6c90b`** — driver and roster **unmoved** |
+| Compiler | **PNut-TS v1.55.4** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **6** (2 identify + 3 Front A attempts + 1 successful), read-only |
+| Writes | **none** · card healthy, `$0000_0F14` seated |
+| Hard stops raised | **0** — the `-8` runs were an unseated card, resolved by Stephen |
+| Bounce count | **2**, unchanged |
+| Brief validation | **ACCEPTED** — and the self-test-before-measurement design is what makes §2 unarguable. It is the strongest instrument in this campaign |
+
+**NEXT CARD: retain `$0000_0F14`, seated. ⚠ The P61→P55 jumper must come out before any phase or
+margin work.**
+
+**Owed to the container:** the front is resolved — what remains is what to do with it. The
+streamer-cannot-see-a-smart-pin finding now has a hardware-verified proof on SCK to sit beside the
+driver's 2026-01-23 note on MISO, and belongs in the P2KB gaps log as an answer rather than a gap.
+Still outstanding: regression coverage for `61c4811` and a re-parade before certification.
