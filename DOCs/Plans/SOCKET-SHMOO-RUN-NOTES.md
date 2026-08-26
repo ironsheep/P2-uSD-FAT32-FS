@@ -16413,3 +16413,91 @@ difference at `:1594` is the distinguishing fact. Recorded as corrected.
 | Brief validation | **ACCEPTED**; the arm cannot reach its measurement below 350 MHz (§1, §3) |
 
 **NEXT CARD: retain `$0000_0F14`, seated.**
+
+---
+
+# BENCH SESSION 90 — ⛔ **GAP-2 IS NOT CLOSED: NEITHER PRE-REGISTERED CELL FITS.** ⭐ **AND THE SESSION-89 BLOCKS DISCRIMINATE THE LADDER — DENSITY IS EXACT, COVERAGE IS NOT.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **Gigastone "Camera Plus" 64GB, VIOLET,
+`$0000_0F14`**, seated. Compiler **PNut-TS v1.55.4**. Buildable `bb3dbbc`. Read-only, no card or
+wire change, **P63 never configured**. Tree clean. **Last run of the night.**
+
+## 1. ⛔ GAP-2 — the result lands in none of the three cells
+
+```
+================ GAP-2 RESULT ================
+  P62 <- rel-1 -> P61  THROUGH A LIVE SMART PIN : 83_886_080
+  P56 <- rel+1 -> P57  through a plain pin      : 5_064
+```
+
+- **P62 = 83_886_080.** Not ~4_736 and not ~0 — it is **four orders of magnitude** above any
+  plausible edge count for one sector read, and it is **`$0500_0000`**, suspiciously round in hex
+  for a counter value.
+- **P56 = 5_064** against the known answer **4_736** — **6.9% high**, near but not at it.
+
+**None of `both ~4_736` / `P62 ~0` / `P56 ~0` describes this**, so GAP-2 is **not closed** either
+way by this run.
+
+**And the instrument's own per-bit analysis contradicts both counters in the same transcript:**
+
+```
+bit 0 (P56)  trans=0  interior=0  run stats UNDEFINED  -> static (undriven)
+bit 6 (P62)  trans=31 interior=30 minRun=5 maxRun=1_834 -> data line
+```
+
+**P56 is called "static (undriven)" while its counter reports 5_064.** The two views measure
+different spans — the capture is a 93.6 µs window, the counters run the whole ~620 µs read — but a
+control that reads *undriven* in the capture is not a control I would rest a closure on.
+
+## 2. ⭐ Session 89's blocks — no new download, and they settle the 100 / 52.7 / 24.5 ladder
+
+| sysclk | hp | `getSPIFrequency()` | non-zero blocks | span | ch 1 per block | ch 1 total |
+|---|---|---|---|---|---|---|
+| 350 | 7 | 25_000 kHz | **64 of 64** | 0..63 | ~73 | 4_672 |
+| 250 | 5 | 25_000 kHz | **37 of 64** | 0..40 | ~102 | 3_452 |
+| 200 | 4 | 25_000 kHz | **27 of 64** | 0..62 | **128** | 2_007 |
+
+**The per-block density is exactly theoretical at every rate:**
+
+```
+hp=7 : period 14 -> 512 x 2/14 =  73.1   observed ~73
+hp=5 : period 10 -> 512 x 2/10 = 102.4   observed 102-103
+hp=4 : period  8 -> 512 x 2/8  = 128.0   observed exactly 128
+```
+
+**So the clock is right everywhere. The ladder is not a density effect — it is coverage.**
+
+**And your 25 MHz assumption HOLDS, confirmed two independent ways:** the driver reports
+`spi=25_000 kHz` on every arm, *and* the measured densities match periods 14/10/8, which at
+350/250/200 MHz are all exactly 25.0 MHz.
+
+## 3. ⭐ What the spans say — not started-late, not ended-early: **interrupted**
+
+```
+350 : 64 non-zero across span 0..63   ->  contiguous, no gaps
+250 : 37 non-zero across span 0..40   ->  span 41 blocks, 4 gaps inside
+200 : 27 non-zero across span 0..62   ->  span 63 blocks, 36 gaps inside
+```
+
+**At 350 the burst is one contiguous run. At 250 and 200 it is broken into pieces with idle gaps
+between them, spread across most of the window.**
+
+That is none of the three shapes the blocks were meant to separate. **The burst is not shorter and
+not displaced — it is interrupted.** Reporting the three numbers, not a cause.
+
+## 4. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `3765b2b` / `ca56c83` / **`bb3dbbc`** |
+| Compiler | **PNut-TS v1.55.4** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **1** (plus transcript analysis, no download) |
+| Writes | **none** |
+| Hardware | jumper at P57 — **not touched**; P63 never configured |
+| Hard stops raised | **0** |
+| Bounce count | **2**, unchanged |
+| Brief validation | **ACCEPTED**; the GAP-2 arm returned an out-of-range value on the question limb and a questionable control (§1) |
+
+**NEXT CARD: retain `$0000_0F14`, seated.** LBA `100_000` holds `$AA` × 512.
