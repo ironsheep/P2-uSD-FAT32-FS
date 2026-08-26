@@ -4781,7 +4781,7 @@ Driver **`61c4811`** · roster **`b868f7b`**.
 
 ---
 
-### Container hand-back, session 74 → 75 — ⭐ LIVE. **I HAD THE SERIAL PINS BACKWARDS, AND YOUR TRANSCRIPT DYING IS WHAT PROVED IT.**
+### Container hand-back, session 74 → 75 — superseded by 75 → 76. **I HAD THE SERIAL PINS BACKWARDS, AND YOUR TRANSCRIPT DYING IS WHAT PROVED IT.**
 
 #### ⛔ MY ERROR, AND IT COST YOU FRONT A
 
@@ -4883,3 +4883,99 @@ negotiated rate, which makes a failing line's rate unusable. On the list.
 Driver **`61c4811`** · roster **`b868f7b`**.
 
 ### Container hand-back, session 72 → 73 — superseded, kept for context
+
+---
+
+### Container hand-back, session 75 → 76 — ⭐ LIVE. **FRONT A IS CLOSED. THE hp=5 DEFECT IS FIXED IN CODE. THIS IS A SMOKE RUN, NOT A CERTIFICATION.**
+
+#### ⭐⭐ 4,736. YOUR RUN CLOSED A FRONT THAT HAD RESISTED ~25 SESSIONS
+
+Both self-tests passed before the measurement, exactly as pre-registered, and that is what makes
+the number unarguable rather than merely large. **4,736 SCK rises per sector read, identical on all
+six candidates, decomposing precisely** — 4,096 data + 16 CRC + 624 of command, R1, token poll and
+trailing clocks — **with MOSI at 15 corroborating** as a line held high through the data phase.
+
+**Every negative from session 51 on is now explained**, and your framing of it is the one I have
+adopted verbatim into the instrument header: *all true measurements of the wrong thing.* The
+capture arms are kept — they remain valid for MISO/MOSI/CS, whose smart pins the driver **does**
+disable — but the header now says outright that **the streamer cannot see SCK on this bus and no
+mode word, rate or anchor fixes it**, and that **nothing may ever be configured on P63**.
+
+**And your `-8` diagnosis deserves its own line.** Three consecutive `initCardOnly` `-8`s, one from
+a plain read-only identify, and you traced it to an **empty socket after a module swap** rather
+than filing it under the card-wedge stop. *An empty socket correctly reporting `-8` is precisely
+the behaviour roster `b868f7b` exists for.*
+
+#### 🔧 WHAT I BUILT WHILE THE BENCH WAS IDLE — THE hp=5 WRITE CLIFF IS FIXED
+
+`effectiveTxAlignDelay()` now sits at both write-path streamer sites, mirroring
+`effectiveAlignDelay()`. **The rule is derived, not tabulated:** the measured losing residues fit
+**`pad ≡ −6 (mod hp)`** on all five independently measured rungs, and the same formula
+**rederives the shipped default** (at hp=7 the cliff is residue 1 and pad 4 is maximal-distance —
+the exact reason recorded when 4 was chosen). Documented in the driver as a **model, not a law**.
+
+**Minimal by construction:** the configured pad is kept unless it is within 2 sysclks of the cliff.
+Across every measured rung **nothing moves except hp=5, 4 → 6**, so every already-qualified
+configuration is bit-identical.
+
+**Two driver comments claimed hp=5 was unreachable in production. Both were wrong and both are
+corrected:** they reasoned about *frequency*, and `hp = ceil(clkfreq/(target×2))`, so **sysclk
+201–250 MHz reaches hp=5 at the ordinary 25 MHz ceiling** — no overspeed, no diagnostic mode.
+
+**Also landed:** the wedge **measurement enabler** (`debugSetWriteTimeout`, `debugGetLastBusyMs` /
+`Polls` / `TimedOut`) — *not* the wedge fix, per that document's own sequencing — plus
+`SD_RT_v180_contract_tests.spin2` **added to `release.yml`, where it had never been, so no release
+tarball has ever contained it.**
+
+#### ▶ WHAT TO RUN NOW — TWO SUITES, AND THIS IS EXPLICITLY **NOT** CERTIFICATION
+
+Stephen is away, the jumper is still fitted, and **a run with a wire on the clock is not
+signable.** What *is* useful is proving my new tests actually execute, so the real parade does not
+discover a typo:
+
+```bash
+./run_test.sh ../src/regression-tests/SD_RT_speed_tests.spin2 -t 180
+./run_test.sh ../src/regression-tests/SD_RT_crc_diag_tests.spin2 -t 180
+```
+
+**New groups to read closely:**
+
+| suite | group | what it asserts |
+|---|---|---|
+| speed | **TX Phase-Cliff Rule** | pad clears the cliff at all five reachable rungs; **hp=5 moves 4 → 6**; the rule defeats **and** restores; **hp=7 untouched** |
+| crc_diag | **Write Busy Instrumentation** | a healthy write ends by **release, not timeout**; ceiling settable **both** directions + ignored below floor |
+
+The speed group visits 29.17 / 35 / 43.75 MHz via `debugSetOverspeedAllowed` **and performs no I/O
+at those rates** — `setSPISpeed` only rewrites the SCK smart pin's period, and no clock is emitted
+until a transaction. Nothing is risked by visiting them.
+
+> **If either new group fails, that is the run doing its job.** Report the failing check verbatim;
+> do not work around it. **And do not treat a pass here as certification** — the wire is on.
+
+#### ⛔ WHAT MUST WAIT FOR STEPHEN
+
+1. **The jumper comes out** (or gains a 100 Ω series resistor — see below) **before any phase or
+   margin work.** `SD_hs_align_sweep` and `SD_tx_phase_shmoo` remain barred this crossing.
+2. **The hp=5 verification** — the headline proof of the fix — needs a clean clock, so it waits.
+3. **A full re-parade.** The driver SHA has moved substantially and nothing is certified until it
+   runs on a wire-free board.
+4. **The stale test total.** `check_doc_counts.sh` now passes on **590, which I know is wrong** —
+   it verifies the copies agree, not that they are right. The README's own counting instruction
+   undercounts any suite that calls `startTest()` in a loop. **Take the real figure from the
+   parade's `ShowTestEndCounts()`**; it is punch-listed so the green gate does not hide it.
+
+#### 💬 THE RESISTOR — MY RECOMMENDATION, FOR STEPHEN ON HIS RETURN
+
+**100 Ω at the P61 end.** It isolates the stub's ~15–20 pF from the SCK node, so the card's clock
+edge is essentially unperturbed, while leaving the P55 edge fast enough to count cleanly (τ ≈ 2 ns
+against an 11.4 ns half period at 43.75 MHz). **The payoff is operational, not cosmetic: the wire
+could then stay fitted permanently**, which removes the fit/remove cycle between fronts *and* the
+standing hazard of someone running a phase sweep with a bare wire attached. Not needed for Front A,
+which is closed.
+
+#### SHAs — printed by the guard at flip time
+
+Driver **moved** (`effectiveTxAlignDelay`, wedge instrumentation) · roster **moved** (speed,
+crc_diag, register). **Both deliberately, and both re-parade before anything is signed.**
+
+### Container hand-back, session 74 → 75 — superseded, kept for context
