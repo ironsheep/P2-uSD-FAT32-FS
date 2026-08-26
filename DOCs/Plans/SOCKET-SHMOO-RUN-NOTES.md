@@ -14849,3 +14849,107 @@ Three ways forward, none of which I can take unilaterally:
 **Owed to the container:** a decision among §4's three routes; the classifier that called a zero
 "tens" (§1); and the P2KB ordering inconsistency (§2), which belongs in the gaps log alongside
 GAP-1. Still outstanding: regression coverage for `61c4811` and a re-parade before certification.
+
+---
+
+# BENCH SESSION 73 — ⛔ **FRONT A DESTROYED ITS OWN TRANSCRIPT: P63 IS THE TX PIN, NOT RX.** ⛔ **FRONT B IS BLOCKED ON THE CARD — AND ITS BRIEFED COMPARISON IS CONFOUNDED BY CONSTRUCTION.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **SanDisk Extreme 64GB U3 A2**
+(`$7E65_0771`), read-only, healthy at the end. Five runs. Tree clean.
+
+## 0. ✅ Compiler line, as asked
+
+```
+Compiler: PNut-TS: v1.55.4
+Object cache: 0 hit(s), 1 miss(es)
+```
+
+**v1.55.4 is live on the bench too** — the skew is closed, and the version now appears in every
+transcript. (Reported on every run this session, including the Front B arms.)
+
+## 1. ⛔ FRONT A — hard stop: the transcript turns to garbage where the counters are configured
+
+`-D BASE_SWEEP -D EDGE_COUNTER` **timed out at 240 s**. The log is clean and readable through the
+banner and all three self-tests (`16_383` / `0` / `4_095`, **3/3 PASS**) — and then, at
+`18:03:47.376`, **the output becomes mojibake with no `Cog0` prefix and never recovers.** Nothing
+readable follows; `END_SESSION` never arrives.
+
+**The corruption begins exactly where the counter setup runs.**
+
+## 2. ⭐ And that inverts the pin roles in the brief
+
+The counter was moved to **P63**. **Configuring P63 destroyed the debug output stream.**
+
+> **P63 is the P2's TX line (P2 → host), not RX.**
+
+The brief's account was *"P62 is the DEBUG TX line … the host drives P63 (RX)"*. The evidence says
+the opposite: a counter on P62 (session 72) left the transcript intact and returned a suspicious
+exact zero; a counter on P63 (this session) **killed the transcript outright**. Only the pin
+carrying P2→host serial can do that.
+
+**So neither serial pin can host the counter**, for different reasons — and with P56/P57 four and
+five pins from P61, outside `AAAA`'s ±3 reach, **there is still no viable onboard observer for
+SCK.** Session 72's conclusion stands, with the P63 option now empirically eliminated as well.
+
+## 3. The CS positive control never ran — so the run is void by the brief's own rule
+
+Output died before any counter row printed. **No CS row, no MOSI row, no SCK row.** Your rule was
+*"read the CS row first; if CS is zero the run is void whatever SCK says"* — here CS is not zero,
+it is **absent**, which is the same verdict: **void, and nothing about SCK is learned.**
+
+**Board recovered fully** — a read-only identify immediately after ran clean, `$7E65_0771`
+confirmed, card healthy. Each run reloads the P2, so the corruption did not persist.
+
+## 4. ⛔ FRONT B — the card declines high speed, so no arm can measure anything
+
+All four arms ran and **every offset from −8 upward failed identically**:
+
+```
+offset=-8 … +24   fail   ERROR()=0   (25_000 kHz)
+```
+
+**`ERROR()=0` with the rate still at 25_000 kHz is a clean decline, not a fault** — high speed was
+never entered. **That is this card's documented behaviour** (session 47: the SanDisk declines
+CMD6 cleanly). `SD_hs_align_sweep` probes via `attemptHighSpeed()`, so on a declining card it can
+only ever report "no offset passed".
+
+**Front B needs a card that negotiates.** The Gigastone `"Camera Plus"` 64GB violet
+`$0000_0F14` does — 43.75 MHz, sessions 44 and 47.
+
+**The arms themselves took effect**: *"effective align delay as shipped"* reads **4 / 10 / 11 / 12**
+across `SYSCLK_200` / `250` / `300` / default, so the flags are reaching the build.
+
+## 5. ⚠ And the briefed four-arm comparison is confounded — the instrument says so itself
+
+```
+*** SAMPLE MODE NOT PINNED -- auto-by-hp is active. ***
+*** At hp<=5 that is PRE-edge, at hp>=6 ON-edge. Comparing arms across
+*** that boundary CONFOUNDS hp with sample mode. Use -D PIN_PREEDGE or -D PIN_ONEDGE
+```
+
+**The four arms are hp = 4, 5, 6, 7 — they straddle that boundary exactly.** So even on a
+negotiating card, the comparison as briefed would confound hp with sample mode. **`-D PIN_PREEDGE`
+or `-D PIN_ONEDGE` is required**, and the brief omitted it.
+
+## 6. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `61c4811` / `b868f7b` / **`7899c4f`** — driver and roster **unmoved** |
+| Compiler | **PNut-TS v1.55.4** on the bench |
+| Source scope / whole tree | **clean** |
+| Runs this session | **6** (1 Front A, 1 identify, 4 Front B), all read-only |
+| Writes | **none** · card untouched and healthy |
+| Hard stops raised | **2** — Front A §4.5 (hang, transcript destroyed); Front B §4.6 (precondition: the card cannot enter the mode under test) |
+| Bounce count | **2**, unchanged |
+| Brief validation | **ACCEPTED, both fronts blocked in execution**: Front A on a pin-role error, Front B on card capability plus a confounded comparison |
+
+**NEXT CARD: Front B needs the Gigastone `"Camera Plus"` 64GB, VIOLET marker, `$0000_0F14`.**
+⛔ Its unmarked twin `$0000_0E2F` must never be seated. Front A needs no swap — it needs a
+different observer pin, and there may not be one.
+
+**Owed to the container:** the P63/P62 role correction (§2), which changes the gaps-log entry;
+whether any onboard pin can observe SCK at all given §2 plus `AAAA`'s ±3 (my read: no); and
+`-D PIN_PREEDGE`/`-D PIN_ONEDGE` on Front B (§5). Still outstanding: regression coverage for
+`61c4811` and a re-parade before certification.
