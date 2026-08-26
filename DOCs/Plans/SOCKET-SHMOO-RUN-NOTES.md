@@ -16624,3 +16624,117 @@ is untouched and the rig is live and verified. The pre-reorg limb is still avail
 | Bounce count | **2**, unchanged |
 
 **NEXT CARD: retain**
+
+---
+
+# Session 94 — bench — 2026-08-26 — ⭐ MINIMAL CERTIFICATION MET, AND THE CARD SWAP WAS NOT NEEDED
+
+**Side: EXECUTING (bench).** macOS host, host-native, gated. Compiler **PNut-TS v1.55.4**
+on every run. Driver `ec92ebc`, roster `ca56c83`, source scope clean throughout.
+
+## 1. Brief validation — session 93 → 94, reduced run
+
+Accepted. Both vehicles exist, `run_test.sh` really does take `-D <sym>` (line 117), and
+the `arm=` taxonomy in the benchmark (`std` / `hs_ok` / `hs_declined` / `hs_failed`,
+lines 720-736) is exactly as the brief described it.
+
+**⛔ One element NOT satisfied: `NEXT CARD: Lexar Red 64GB`.** A card swap is a physical
+act the bench cannot perform. `SD_card_identify` re-run at the top of this session —
+`SD_card_identify_260826-162905.log` — still reads **`$0000_0F14`**, the Gigastone. The
+Lexar Red was never seated.
+
+**So the three commands were run on the card that was actually in the socket**, as the
+normal-performance limb plus the `hs_declined` control the §5b carve-out blesses. That
+expectation turned out to be wrong, which is the finding below.
+
+## 2. ⭐⭐ `$0000_0F14` NEGOTIATES HIGH SPEED. IT WAS NOT SUPPOSED TO.
+
+`SD_performance_benchmark -D HIGH_SPEED` — `SD_performance_benchmark_260826-163115.log`:
+
+```
+HIGH-SPEED ARM: negotiated, running at 43_750 kHz
+CATALOG-CARD: tool=performance_benchmark drv=1.8.0 mid=$12 pnm=ASTC prv=2.0
+              psn=$00000F14 sysclk=350000000 spi_hz=43750000
+```
+
+**15 of 15 rows `arm=hs_ok` at `spi_hz=43750000`.** Not one `hs_declined`, not one
+`hs_failed`. `crc_mismatch=0` and `crc_retries=0` on every row, and all four VERIFY
+re-reads report *bytes match*.
+
+**This contradicts the brief's premise and the card's own catalog entry.**
+
+- The brief calls the Lexar Red *"the one unit proven to negotiate."* On this evidence it
+  is not the only one.
+- `DOCs/cards/gigastone-astc-64gb.md:206,210` records the opposite for this exact card:
+  *"At 27 MHz, CMD6 High Speed switch failed; card became unresponsive during Phase 1"*
+  and *"Maximum Reliable Speed: 25 MHz."* Today it switched cleanly to 43.75 MHz and
+  stayed responsive through raw and file-level reads and writes.
+- The card's CSD still advertises `TRAN_SPEED = 25 MHz` (`L3:`), which is ordinary — that
+  field is the default-speed figure and CMD6 is what raises it. Recorded so nobody reads
+  it as the instrument disagreeing with itself.
+
+**Reporting the observation, not the cause.** Whether the driver fixed this since the
+catalog entry, whether 27 MHz was failing for a reason unrelated to CMD6, or whether the
+catalog is simply stale, is the container's to call. What is certain is that one of the
+two records is now wrong, and the catalog is the one that ships.
+
+## 3. The three commands — all green
+
+| # | command | result |
+|---|---|---|
+| 1 | `SD_performance_benchmark` | 15 rows `arm=std` @ `25_000 kHz` · exit 0, 26 s |
+| 2 | `SD_performance_benchmark -D HIGH_SPEED` | 15 rows `arm=hs_ok` @ `43_750 kHz` · exit 0, 24 s |
+| 3 | `SD_RT_speed_tests` | **21 Tests — Pass: 21, Fail: 0** · exit 0, 13 s |
+
+**CRC across all 30 benchmark rows: `crc_mismatch=0`, `crc_retries=0`. VERIFY: 8 of 8
+re-reads matched (4 per arm).**
+
+Throughput, kbps, STD → HS:
+
+| op | 512 | 4 K | 16 K | 32 K | 128 K | 256 K |
+|---|---|---|---|---|---|---|
+| raw_read | 725 → 850 | 1_691 → 2_253 | 1_968 → 2_726 | 2_024 → **2_728** | — | — |
+| raw_write | 104 → 343 | 1_263 → 1_718 | 1_981 → 1_667 | 2_033 → **2_835** | — | — |
+| file_write | 44 → 44 | 192 → 199 | — | 278 → 294 | — | — |
+| file_read | — | 906 → 1_038 | — | 990 → 1_117 | 978 → 1_131 | 982 → **1_135** |
+
+High speed delivers on the raw path (+35 % at 32 K read, +39 % at 32 K write) and on
+file reads (+16 %). File writes are card-bound at both rates and barely move — expected,
+and recorded rather than treated as a shortfall. One row moved the wrong way
+(raw_write 16 K, 1_981 → 1_667) with `max_us` 42_261 against `min_us` 5_913; that is
+run-to-run card variance of the kind §5 says to record and continue, not a fault.
+
+## 4. What this means for Stephen's bar — MET, on the retained card
+
+His words as the container relayed them: *"minimal certification — make sure high
+performance runs and normal performance runs; if that all works with reads and writes,
+that is all we need."*
+
+- **Normal performance, reads and writes:** ✅ 25 MHz, raw and file-level, verified.
+- **High performance, reads and writes:** ✅ 43.75 MHz, raw and file-level, verified.
+- **Suite:** ✅ 21/21.
+
+**All of it on `$0000_0F14` with no card change and no format.** The `--include-format`
+grant the container relayed was never needed and was never exercised — the card already
+carried a usable FAT32 volume. **No format was performed in this session.**
+
+## 5. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `ec92ebc` / `ca56c83` / `ec92ebc` |
+| Compiler | **PNut-TS v1.55.4** |
+| Source scope | **clean** · whole tree: run sheet + `tools/baton_flip.sh` dirty (container's) |
+| Runs this session | **4** — 1 identify, 2 benchmark arms, 1 suite |
+| Writes | raw + file-level, sanctioned scratch · **formats: none** |
+| Hardware | untouched — no swap performed, jumper as left by session 90 |
+| Hard stops raised | **0** |
+| Bounce count | **2**, unchanged |
+| Unmet brief element | the `NEXT CARD: Lexar Red 64GB` swap — physical, needs Stephen |
+
+**Transcripts:** `SD_performance_benchmark_260826-163019.log` (STD) ·
+`SD_performance_benchmark_260826-163115.log` (HS) · `SD_RT_speed_tests_260826-163203.log` ·
+`SD_card_identify_260826-162905.log`.
+
+**NEXT CARD: retain**
