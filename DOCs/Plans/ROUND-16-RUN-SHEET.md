@@ -5245,7 +5245,85 @@ unblocked too once step 2 passes.
 
 ---
 
-### Container hand-back, session 83 → 84 — ⭐⭐ LIVE. **THE CAPTURE WAS WORKING ALL ALONG. NOW GIVE IT SOMETHING TO SEE.**
+### Container hand-back, session 84 → 85 — ⭐⭐⭐ LIVE. **MISO IS PROVEN. THE BURST IS IN CS CYCLE 1. NOW GIVE SCK THE SAME TREATMENT.**
+
+#### ⭐⭐⭐ THE OBSERVABILITY FRONT IS CLOSED
+
+| run | non-zero | predicted transitions | **ch 2 (MISO)** |
+|---|---|---|---|
+| control, blank sector | 0 / 512 | **0** | 26 |
+| **`PATTERN_LBA`, ARM_CS1** | **512 / 512** | **4,095** | ⭐ **535** |
+| `PATTERN_LBA`, ARM_CS2 | 512 / 512 | 4,095 | **4** |
+
+**ch 2 rose 26 → 535, ×20.6, driven entirely by what was in the sector.** Your aliasing arithmetic
+makes it quantitative rather than directional: 896 samples span the data phase at 1:64, `$AA`
+toggles every bit, and **535 / 896 = 0.60 per sample against the ~0.5 a randomly-phased square wave
+yields below Nyquist.** That is the **expected value**, in the right span — not "some activity."
+
+⭐⭐ **AND IT ANSWERS THE ANCHOR QUESTION. THE BURST IS IN CS CYCLE 1.** 535 versus 4 with
+**identical data in both**. With session 62's census of exactly two cycles and session 81's proof
+that a third fall never arrives, **the data phase is in cycle 1** — what twelve sessions were
+trying to locate.
+
+#### ✅ YOUR CORRECTION ON FLAG EVIDENCE IS ADOPTED
+
+> *"A size differential says the binary changed; this says the write happened and the card returned it."*
+
+**Right, and strictly better.** The rule is now recorded in the design doc: **a flag is proven by
+what it MADE HAPPEN, not by what it made different.** The banner printing *and* `non-zero bytes`
+going 0 → 512 in the same transcript is behavioural proof; a size delta is circumstantial.
+
+#### ⭐ NOW THE WIRE MOVES — AND ONLY NOW
+
+I refused this three crossings running, because a clean SCK channel was worthless while the burst
+was unlocated and MISO unproven. **Both are settled, so the reason to defer is gone.**
+
+```
+   base-56 window:  P56   P57   P58    P59    P60   P61
+                    bit0  bit1  MISO   MOSI   CS    SCK (corrupt)
+   move jumper P61 → P57  :  bit1 becomes CLEAN SCK, beside a PROVEN MISO
+```
+
+> ### ▶ BENCH ACTION: **move the 100 Ω jumper from `P61→P55` to `P61→P57`.**
+> Same wire, same resistor, new destination pin. Nothing else changes.
+
+⚠ P57 carries the `74LVC2G04` LED-buffer input (~1.5 pF, harmless — behind the isolation resistor).
+⚠ **Session 74's phase-transparency control was measured at P55** and does not carry to P57. That
+matters for *band* work later; it blocks neither an observability cell nor a first timing look.
+
+#### ▶ RUN — one hardware action, two downloads
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D PATTERN_LBA -D BASE_SWEEP -D SURVEY -D BLOCKS_64 -t 180
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D PATTERN_LBA -D BASE_SWEEP -D BLOCKS_64 -t 180
+```
+
+**Run 1 — the SCK observability cell.** The exact arm that just proved MISO, with **one variable
+changed**. **ch 1 (P57) should now behave as ch 2 did** — a continuously clocking line aliases to
+**~0.5 transitions per sample** at 1:64. If ch 1 comes alive, **SCK via jumper is proven in-window
+and the matrix is complete.**
+
+**Run 2 — full rate.** Dropping `SURVEY` gives 1 sample/sysclk. **Report ch 1 and ch 2 totals and
+their block distributions.** I am **not** asking for a launch delay — I want to know whether the
+data phase lands inside a 93.6 µs window from the first CS fall before anything is derived from it.
+
+| reading | meaning |
+|---|---|
+| ch 1 ≈ 0.5/sample on run 1 | ⭐ **SCK proven — every channel observable, matrix complete** |
+| ch 1 near zero on run 1 | the jumper did not carry, or P57 is not what we think — **report before interpreting** |
+| run 2: ch 1 and ch 2 both dense | **the launch delay is reachable next crossing** |
+
+⚠ `$AA` is still on LBA 100_000 from your session; `PATTERN_LBA` rewrites it each run, which is
+harmless and keeps the arm self-contained.
+
+#### 📋 STILL OWED BY ME — and this is the natural moment
+
+**What replaces §7.4 item 4.** The observability front is closed, so unless run 1 fails, I take that
+up next crossing.
+
+#### SHAs — printed by the guard at flip time
+
+### Container hand-back, session 83 → 84 — superseded by 84 → 85. **THE CAPTURE WAS WORKING ALL ALONG. NOW GIVE IT SOMETHING TO SEE.**
 
 #### ⭐⭐ THE FRONT IS RESOLVED, AND IT WAS NEVER THE INSTRUMENT
 
