@@ -1064,7 +1064,7 @@ From `p2kbHwEdgeStandardModuleEdgeStandardModule` (P2-EC Rev D):
 | pins | status |
 |---|---|
 | P0–P55 | **fully free** |
-| **P56, P57** | **buffered LEDs** — dual Schmitt-trigger, **high-Z input**. ✅ Fully usable as mirrors; the buffer never drives the pin |
+| **P56, P57** | **buffered LEDs** — inputs of a **`74LVC2G04GW` dual inverter**. ✅ Fully usable as mirrors; the buffer never drives the pin |
 | P58–P61 | flash **and** microSD (shared) |
 | **P62, P63** | **serial programming — TX/RX to the PropPlug** |
 
@@ -1080,12 +1080,27 @@ Its neighbours are P56/P57 and P62/P63, and **P62/P63 are the download and trans
 
 - ⭐ **Two mirrors on P56/P57**, carrying **SCK and MISO** — the exact pair the timing question lives
   in. MOSI and CS are the two we can most afford to lose.
-- ✅ **The LED buffers do not impair them.** The buffer is a **dual Schmitt-trigger with a high-Z
-  input**, so the pin drives a CMOS gate input, never the LED itself — no DC load and no contention.
-  The only effect is a few pF of added input capacitance, and it sits **on the far side of the 100 Ω
-  isolation resistor**, so it **does not load the SD net being measured** at all. It perturbs only
-  that mirror's own edge (≈0.55 ns of extra `m` for ~4 pF), it **matches between P56 and P57**, and
-  **U6's swap cancels it exactly** regardless. **Treat P56/P57 as ordinary mirror pins.**
+- ✅ **The LED buffers do not impair them — the part is a `74LVC2G04GW`.** P56/P57 are the **inputs**
+  of a dual inverter, so the pin drives an ordinary CMOS gate input and **never the LED itself**: no
+  DC load (µA-class leakage), no contention, no pull. The ESD diodes conduct only outside the rails,
+  and our signals are 0–3.3 V.
+
+  | | |
+  |---|---|
+  | added load | **`C_I` ≈ 1.5 pF typ, ≤3 pF max** (74LVC family — ⚠ confirm on the fitted part's datasheet) |
+  | where it sits | **behind the 100 Ω isolation resistor** — it **cannot load the SD net being measured** |
+  | effect on that mirror's edge | `0.693 × 200 Ω × 1.5 pF` ≈ **0.21 ns** (0.42 ns at the 3 pF max) |
+  | does it matter | only when comparing an LED pin against a **non**-LED pin. **P56 vs P57 match**, and **U6's swap cancels it exactly** either way |
+
+  **Treat P56/P57 as ordinary mirror pins.** (An earlier revision guessed ~4 pF and ≈0.55 ns; naming
+  the actual part halves it. If the module also fits a series resistor between pin and buffer input,
+  the load is smaller still — unknown, and it only helps.)
+
+  > ⚠ **P2KB discrepancy worth reporting.** `p2kbHwEdgeStandardModuleEdgeStandardModule` describes
+  > the P56/P57 buffer as a *"Dual Schmitt-trigger"*. The fitted part is **`74LVC2G04GW`, a plain
+  > dual inverter** — the Schmitt-trigger member of that family is the **`74LVC2G14`**. Nothing here
+  > depends on the difference, but the KB page is the project's authority on this board and should
+  > be corrected.
 - The external and 6-signal sockets sit in free territory and take the full treatment.
 
 ### 10.6 ⭐ RELOCATING THE DEBUG SERIAL — how to get all four Edge mirrors, with no flying wire
