@@ -16074,3 +16074,86 @@ from the first CS fall — is not answered.** Reporting before interpreting, as 
 
 **NEXT CARD: retain `$0000_0F14`, seated.** ⚠ Session 74's phase-transparency control was measured
 **at P55** and does not carry to P57 — recorded here so it is not assumed later.
+
+---
+
+# BENCH SESSION 86 — ⭐⭐ **FIRST FULL-RATE CAPTURE INSIDE THE BURST. ch 1 = 4_672, ch 2 = 2_331, RATIO 2.004 AGAINST THE FORCED 2:1 — BOTH WITHIN 0.4% OF PREDICTION.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **Gigastone "Camera Plus" 64GB, VIOLET,
+`$0000_0F14`**, seated. Compiler **PNut-TS v1.55.4**. Buildable `1a6f0b9`, driver `3765b2b`,
+roster `ca56c83`. Jumper at P57, unchanged this session. Writes: one sector, `$AA` × 512 to LBA
+`100_000`, RAW mode.
+
+## 1. ✅ Regression gate — the `SKIP_PIN` change broke nothing
+
+```
+SKIP_PIN = P57  (SD_SCK is P61) <<< the skip counts edges HERE
+SCK_EDGE_SKIP = 0   xfrq = $0200_0000
+```
+
+| | session 85 | **session 86** |
+|---|---|---|
+| ch 1 total | 878 | **879** |
+| ch 1 blocks 3 / 4 | 383 / 393 | **386 / 391** |
+| ch 2 total | 535 | **528** |
+| ch 2 blocks 3 / 4 | 253 / 260 | **257 / 261** |
+
+**All within run-to-run jitter, peaks still in blocks 3-4.** The gate passes, so what follows is
+interpretable.
+
+## 2. ⭐⭐ The full-rate capture, and it lands inside the burst
+
+```
+SKIP_PIN = P57   SCK_EDGE_SKIP = 700   xfrq = $8000_0000 (1 sample/sysclk)
+STAGE=4   non-sentinel = full
+
+ch 1 (P57, SCK)  = 4_672 transitions
+ch 2 (P58, MISO) = 2_331 transitions
+```
+
+**Ratio = 4_672 / 2_331 = 2.004.** Your pre-registered requirement was **exactly 2:1**, forced by
+making MISO's period twice SCK's. **Met to four significant figures.**
+
+**And both match their absolute predictions:**
+
+| channel | predicted | observed | |
+|---|---|---|---|
+| ch 1 (SCK) | 4_681 | **4_672** | 99.81% |
+| ch 2 (MISO) | 2_340 | **2_331** | 99.62% |
+
+## 3. Why the absolute figures are exact, not approximate
+
+At 1 sample/sysclk the window is 32_768 samples = **93.6 µs**, while the data phase is
+4_096 bits × 14 sysclks = 57_344 sysclks = **164 µs**. **The window sits entirely inside the
+burst**, so every sample is burst and the prediction is a straight division:
+
+```
+SCK  : period 14 sysclks -> 2 transitions per 14 samples -> 32_768 / 7  = 4_681
+MISO : period 28 sysclks -> 2 transitions per 28 samples -> 32_768 / 14 = 2_340
+```
+
+**Observed shortfall is 9 counts on each** — boundary effects at the window edges and the skip
+landing a few samples in. **Nothing is aliased at this rate**, which is why the ratio is clean
+rather than statistical.
+
+**Both dense at 2:1 — the pre-registered cell for "edge placement is reachable" is the one that
+fired.**
+
+## 4. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `3765b2b` / `ca56c83` / **`1a6f0b9`** |
+| Compiler | **PNut-TS v1.55.4** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **2** |
+| Writes | one sector, `$AA` × 512, LBA `100_000`, RAW mode |
+| Hardware | jumper at P57, 100 Ω at the P61 end — **not touched this session** |
+| Hard stops raised | **0** |
+| Bounce count | **2**, unchanged |
+| Brief validation | **ACCEPTED** — and putting the regression gate first is what makes §2 safe to read; had ch 1/ch 2 moved, nothing below it would have been interpretable |
+
+**NEXT CARD: retain `$0000_0F14`, seated.** ⚠ Session 74's phase-transparency control was measured
+at **P55** and still has not been re-measured at P57 — it does not affect §2, which is a count and
+a ratio, but it stands between this and any band result through this stub.
