@@ -104,6 +104,35 @@ Two consequences worth stating plainly:
 
 *Corroboration on magnitude:* the same section sets UHS-II busy after a Data Burst at a maximum of 1 second. One second is the longest legitimate busy the specification contemplates anywhere.
 
+### ✅ 4.3 CONFIRMED ON HARDWARE, 2026-08-26 (session 79) — **and it survived a false refutation**
+
+**Two-limb test, the delay as the only variable, on card `$0000_0F14`:**
+
+| arm | reselect timing | result |
+|---|---|---|
+| **A** | prompt — **nothing printed in between** | **`-3 E_BAD_RESPONSE`** |
+| **B** | after ~1.3 ms of debug output | **`0` — success** |
+
+**A prompt reselect during programming IS rejected, exactly as §7.2.4 states.** Step 5 is real.
+
+⛔ **SESSION 78 APPEARED TO REFUTE THIS, AND THE REFUTATION WAS AN INSTRUMENT ARTEFACT.** That run
+reported the reselect succeeding — because between abandoning the write and issuing the reselect
+the instrument printed five debug lines: 262 characters at 2 Mbaud ≈ **1.31 ms**, against a card
+abandoned at 43 of a typical 131 polls and holding roughly **0.6 ms** of programming still to run.
+**The card finished inside our own transcript.** Arm B reproduces that exactly, which is what
+identifies it as the cause rather than merely explaining it away.
+
+*The driver was checked before being blamed: `cmd()` does not wait for not-busy before sending, so
+the reselect is genuinely prompt once nothing is printed in front of it.*
+
+### ✅ 4.3b THE WEDGE IS TRANSIENT, NOT TERMINAL — **and this is the actionable half**
+
+`initCardOnly()` returned **0** after the rejected reselect. **This finding never depended on the
+timing artefact and survives session 78 intact.**
+
+> **The driver currently returns `-6` and stops, in a situation from which re-initialisation
+> recovers.** That is a live opportunity, not a conformance nicety.
+
 ### 4.3 The return to the bus is what makes it a wedge
 
 This is the heart of it. **Spec §7.2.4:**
