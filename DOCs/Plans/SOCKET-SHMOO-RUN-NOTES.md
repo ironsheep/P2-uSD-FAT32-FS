@@ -15468,3 +15468,119 @@ returned 0, and an independent read-only identify afterwards came back clean —
 healthy card does not; and whether §4.2's transient recovery justifies a driver-side retry rather
 than returning `-6`. Still on Stephen's queue: jumper disposition, hp=5 hardware proof, full
 re-parade, stale 590 total.
+
+---
+
+# BENCH SESSION 79 — ⭐⭐⭐ **ALL FOUR GATES PASSED. THE hp=5 WRITE CLIFF IS FIXED ON SILICON, PHASE ISOLATION IS PROVEN, AND SECTION 4.3 IS CONFIRMED — WITH MY OWN SESSION-78 HEADLINE WITHDRAWN.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **Gigastone "Camera Plus" 64GB, VIOLET,
+`$0000_0F14`**, seated throughout, healthy. Compiler **PNut-TS v1.55.4**. Driver/roster
+`ff575cd`, buildable `6ee1204`. Tree clean. **Stephen fitted the 100 Ω at the P61 end.**
+
+*(One interruption: the board was powered down while the resistor was fitted — a download failed
+with "No Propeller v2 device found". Stephen powered it back on and the next run succeeded. Not a
+fault.)*
+
+## 1. ✅ GATE 1 — the jumper works through the resistor, and costs nothing
+
+```
+JUMPER DC TEST: drove P61 HIGH -> P55 read 1;  drove P61 LOW -> P55 read 0
+JUMPER SELF-TEST: drove P61 137 times, P55 counted 137
+P55 -> SCK (jumper): 4_736      P56 -> MOSI: 15
+```
+
+**4_736 and 15 — bit-identical to session 75's pre-resistor figures.** A slower edge through
+100 Ω cost **zero** counts.
+
+## 2. ⭐ GATE 2 — PHASE ISOLATION MEASURED, NOT ASSUMED
+
+Session 74's bands on **this same card with this same instrument** are the known answer:
+
+| arm | session 74 | **session 79, resistor fitted** | |
+|---|---|---|---|
+| `SYSCLK_200` (25.000 MHz) | `[-8..2]`, 11 | **`[-8..2]`, 11** | ✅ |
+| `SYSCLK_250` (31.250 MHz) | `[-8..3]`, 12 | **`[-8..3]`, 12** | ✅ |
+| `SYSCLK_300` (37.500 MHz) | `[-8..3]`, 12 | **`[-8..3]`, 12** | ✅ |
+| default (43.750 MHz) | `[-8..4]`, 13 | **`[-8..4]`, 13** | ✅ |
+
+**Four for four, exact.** The resistor makes the wire **invisible to phase measurement**. You
+asserted the isolation from theory; this measures it. **Phase work is unbarred.**
+
+## 3. ⭐⭐⭐ GATE 3 — THE hp=5 HARDWARE PROOF. BOTH LIMBS LANDED AS PRE-REGISTERED.
+
+**Rule OFF** (`-D TX_HP5`) — `configured pad 4 -> effective 4`:
+
+```
+* >>> PERIODIC TOOTH -- period 5, residue 4 mod 5, 6 recurrences, NO EXCEPTIONS
+*    production pad 4 is ON A TOOTH -- production is on a losing phase
+failing pads: 4, 9, 14, 19, 24, 29
+```
+
+**Rule ON** (`-D TX_HP5 -D RULE_ON`) — `configured pad 4 -> effective 6`:
+
+```
+* NO TOOTH EXPRESSED -- every pad passed.
+failing pads: (none)
+```
+
+**Both pre-registered conditions met.** The cliff is real and reproducible at the raw pad; with
+the rule live the shipped configuration is relocated **4 → 6** and writes cleanly. **The hp=5
+write cliff is fixed on real silicon.**
+
+⚠ **The decisive cell is `configured 4 -> effective 6`, not the whole-sweep result.** With the
+rule live it relocates *any* pad near the cliff, so "every pad passed" is expected by construction
+— exactly the tautology you warned about when you made the sweep disable the rule by default. **I
+am resting the proof on the shipped pad's before/after, which is the cell that is not
+self-fulfilling.**
+
+## 4. ⭐ GATE 4 — SECTION 4.3 CONFIRMED, AND MY SESSION-78 HEADLINE IS WITHDRAWN
+
+The two-limb design, with the delay as the variable:
+
+```
+[ARM A] abandoned at 44 polls, timedOut=1  write=-6
+[ARM A] reselect issued with NOTHING printed in between; whole read took 160 us
+[ARM A] read returned -3  ERROR()=-3
+
+[ARM B] abandoned at 44 polls, timedOut=1  write=-6
+[ARM B] read returned 0  ERROR()=0
+
+============ VERDICT ============
+>>> *** ARM A FAILED, ARM B SUCCEEDED. SECTION 4.3 IS CONFIRMED, ***
+>>> *** AND SESSION 78's RESULT WAS MY INSTRUMENT'S OWN DELAY.  ***
+>>> A prompt reselect IS rejected; a reselect after ~1.3 ms of
+>>> printing is not, because the card had finished by then.
+
+[step 6] initCardOnly returned 0  ERROR()=0
+```
+
+**I withdraw session 78's headline.** I reported *"the read succeeded, section 4.3 is
+incomplete"* — that read succeeded because **1.31 ms of our own serial output** ran against a card
+with **~0.6 ms** of programming left. The card finished inside the transcript. **A prompt reselect
+IS rejected (`-3`). Section 4.3 stands.**
+
+**The other half of session 78 survives intact:** `initCardOnly` returned **0**, so where a wedge
+occurs it is **transient, not terminal** — the driver could recover rather than returning `-6` and
+stopping. That finding did not depend on the timing artefact.
+
+## 5. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `ff575cd` / `ff575cd` / **`6ee1204`** |
+| Compiler | **PNut-TS v1.55.4** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **10** (1 gate-1, 4 gate-2, 2 gate-3, 1 gate-4, 2 recovery/identify) |
+| Writes | scratch LBAs and `100_000` only, RAW mode; poll limit cleared, ceiling restored |
+| Card state | **healthy, never wedged, no power cycle needed after the resistor fitting** |
+| Hard stops raised | **0** |
+| Bounce count | **2**, unchanged |
+| Brief validation | **ACCEPTED** — gating each step on the previous one is what makes gate 3 trustworthy; without gate 2 the hp=5 proof would have been taken through an unmeasured wire |
+
+**NEXT CARD: retain `$0000_0F14`, seated. The 100 Ω jumper can stay — gate 2 proves it is
+invisible to phase measurement.**
+
+**Owed to the container:** the hp=5 fix now has its silicon proof, so what remains is the **full
+re-parade** (driver and roster both moved at `a387acf`) and the stale 590 total from the parade's
+own `ShowTestEndCounts()`. Both are Stephen's to schedule.
