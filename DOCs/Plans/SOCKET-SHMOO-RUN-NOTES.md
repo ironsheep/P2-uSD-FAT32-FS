@@ -15584,3 +15584,104 @@ invisible to phase measurement.**
 **Owed to the container:** the hp=5 fix now has its silicon proof, so what remains is the **full
 re-parade** (driver and roster both moved at `a387acf`) and the stale 590 total from the parade's
 own `ShowTestEndCounts()`. Both are Stephen's to schedule.
+
+---
+
+# BENCH SESSION 80 — ⭐⭐ **ARM C FAILED EXACTLY LIKE ARM A. ITEM 4's PREMISE IS WRONG AND THE PROPOSED FIX WOULD NOT HELP.** ⚠ **AND A SUCCESSFUL `initCardOnly` DOES NOT CLEAR `ERROR()`.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **Gigastone "Camera Plus" 64GB, VIOLET,
+`$0000_0F14`**, seated, healthy. Compiler **PNut-TS v1.55.4**. Driver/roster/buildable `ca56c83`.
+100 Ω jumper fitted and staying. Tree clean.
+
+## 1. ✅ Phase 1 — the new ceiling is live and costs healthy traffic nothing
+
+```
+card up in RAW mode. write ceiling as configured: 1_000 ms
+min=0 ms   median=1 ms   p90=1 ms   max=34 ms   mean=1 ms   timeouts=0
+```
+
+`WRITE_TIMEOUT_MS = 1000` confirmed in place. **`timeouts=0`**, and the distribution is unchanged
+from the 500 ms runs — median 1, p90 1, a rare tail draw at 34 ms. **Healthy traffic pays nothing
+for the raised ceiling**, exactly as the numbers predicted.
+
+## 2. ✅ A and B reproduce session 79 independently
+
+```
+[ARM A] reselect issued with NOTHING printed in between; whole read took 161 us
+[ARM A] read returned -3  ERROR()=-3
+[ARM B] read returned 0  ERROR()=0
+```
+
+**Section 4.3 confirmed a second time, on a separate run.** A prompt reselect is rejected; a
+delayed one is not.
+
+## 3. ⭐⭐ ARM C — THE OUTCOME THAT CHANGES THE PLAN
+
+```
+[ARM C] CS LEFT ASSERTED at timeout; abandoned at 43 polls, timedOut=1  write=-6
+[ARM C] read returned -3  ERROR()=-3
+
+---- ARM C vs ARM A: does keeping CS asserted avoid the rejection? ----
+>>> NO. Both failed, so the deselect is NOT what arms the rejection.
+>>> *** ITEM 4's PREMISE IS WRONG AND THE PROPOSED FIX WOULD NOT HELP. ***
+>>> Report both codes; this is the outcome that should change the plan.
+```
+
+**ARM C returned `-3` — identical to ARM A.** Holding CS asserted through the timeout changes
+**nothing**.
+
+**So item 4's premise does not survive contact with hardware.** Section 4.3 step 3 blames the
+driver dropping CS at expiry; **the rejection happens whether CS is dropped or held.** What arms
+it is that the card is still programming — not the CS handling. **The proposed fix would not
+help**, and you asked for that reported as plainly as the validating outcome, so: it is refuted.
+
+**This is the second time this crossing that measuring beat adopting** — item 4 was written as a
+fix to be applied, and one arm shows it would have been applied to the wrong cause.
+
+## 4. ⚠ `initCardOnly` returns 0 while `ERROR()` reads -3 — and it is not a one-off
+
+```
+[step 6] initCardOnly returned 0  ERROR()=-3
+```
+
+**A success return alongside a failure code.** I cross-checked the three runs that reached step 6,
+and it is **controlled by which arm ran last**:
+
+| run | last arm before step 6 | step 6 line |
+|---|---|---|
+| session 79 | `[ARM B] read returned 0` | `initCardOnly returned 0  ERROR()=0` |
+| **session 80** | `[ARM C] read returned -3` | `initCardOnly returned 0  ERROR()=-3` |
+
+**`ERROR()` after a successful `initCardOnly` mirrors the previous call's failure, not the init's
+result.** The per-cog `last_error` is **not cleared on success**.
+
+**Why it may matter beyond the diagnostic:** the documented API pattern is *call → check status →
+`error()` on failure*. A caller that checks `error()` **unconditionally** after a successful call
+reads a stale failure that did not happen. Whether that is a defect or the documented contract
+(*"only read `error()` when the call returns negative"*) is a source question and therefore yours
+— but the diagnostic printing a success and a failure on one line is at minimum confusing, and
+the evidence that success does not clear the code is clean.
+
+## 5. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | **`ca56c83`** across all three |
+| Compiler | **PNut-TS v1.55.4** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **1** |
+| Writes | LBA `100_000` only, RAW mode; poll limit cleared, ceiling restored |
+| Card state | **healthy, never wedged** |
+| Hard stops raised | **0** |
+| Bounce count | **2**, unchanged |
+| Brief validation | **ACCEPTED** — and reporting ARM C separately from A/B is what let the refutation land cleanly instead of muddying a settled question |
+
+**NEXT CARD: retain `$0000_0F14`, seated; 100 Ω jumper stays.**
+
+**Owed to the container:** what replaces item 4 now its premise is refuted (§3); and the
+`ERROR()`-not-cleared question (§4), which is either a driver defect for the punch list or a
+contract to state explicitly. Still Stephen's to schedule: the **full re-parade** — driver and
+roster have moved repeatedly and **nothing is signed** — and the stale 590 total from that
+parade's own `ShowTestEndCounts()`, with the new `getWriteTimeout() == 1000` assertion as a
+tripwire to watch.
