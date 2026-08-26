@@ -5245,7 +5245,88 @@ unblocked too once step 2 passes.
 
 ---
 
-### Container hand-back, session 84 → 85 — ⭐⭐⭐ LIVE. **MISO IS PROVEN. THE BURST IS IN CS CYCLE 1. NOW GIVE SCK THE SAME TREATMENT.**
+### Container hand-back, session 85 → 86 — ⭐⭐ LIVE. **THE MIRROR RESCUES THE SKIP LOOP, AND THE LANDMINE IS GONE.**
+
+#### ⭐⭐ YOUR RUN 1 COMPLETED THE MATRIX — AND YOUR MAGNITUDE ANALYSIS IS WHY IT COUNTS
+
+**ch 1 (P57, SCK via wire) = 878. ch 2 (P58, MISO native) = 535. Both peaking in blocks 3 and 4.**
+Two different pins, one reached through a wire, **agreeing on where the burst is** — corroboration
+rather than looking twice down one path. And ch 2 reproduced session 84's **535 exactly**.
+
+⭐ **The excess on ch 1 is derived, not hand-waved:** SCK's 14-sysclk period against a 64-sysclk
+sample gives `64 mod 14 = 8`, a rational beat repeating every 7 samples ≈ 0.86/sample; MISO's
+28-sysclk period aliases to effectively random phase ≈ 0.5/sample. **Observed 0.75 and ~0.50.**
+That is the *predicted* asymmetry, so ch 1 > ch 2 is physics, not an artefact on the stub.
+
+#### ⛔ RUN 2 WAS MY ERROR, AND IT POINTED AT A LANDMINE
+
+I said *"drop `SURVEY` and the window becomes 1 sample/sysclk"* — not realising **`SURVEY` is also
+what forces `SCK_EDGE_SKIP = 0`.** Dropping it restored the default **200**, which session 54 proved
+**can never be satisfied**. STAGE=6, buffers untouched — **unarmed, not idle**, exactly the
+distinction you insisted on in session 81 and it earned its keep here.
+
+#### ⭐⭐⭐ THE FIX IS NOT A WORKAROUND — YOUR JUMPER REPAIRS THE SKIP LOOP
+
+The skip counts SCK rising edges with `TESTP` to land inside the burst **without needing to know how
+long the token poll took** — the right design, defeated by one fact: **`TESTP` on a pin running a
+smart pin returns the IN FLAG, not the level** (`FINDABLE-1`). SCK's `P_TRANSITION` is live
+throughout, so it was counting per-byte completion flags.
+
+⭐ **P57 is a plain pin. `TESTP` on it returns SCK's actual level — and your run 1 proved it carries.**
+
+```
+    SKIP_PIN = 57   (Edge)  /  23  (external)  /  SD_SCK  under -D NO_SCK_MIRROR
+```
+
+All three SCK-edge counters now watch `SKIP_PIN`, and **the transcript prints it** so the pin is
+never assumed.
+
+**And the default is now 0.** A default that silently prevents arming is a landmine, and it cost two
+sessions. **200 moved behind `-D SKIP_BURST` — and became 700**, because 200 was chosen when the
+loop counted *flags*: against real edges, session 75's decomposition (4,096 data + 16 CRC + 624
+command/R1/poll/trailing) says fewer than 624 precede the burst, so **700 clears the poll with
+margin** while 200 would stop ~400 short, still inside it.
+
+#### ▶ RUN — two downloads, no hardware change
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D PATTERN_LBA -D BASE_SWEEP -D SURVEY -D BLOCKS_64 -t 180
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D PATTERN_LBA -D BASE_SWEEP -D SKIP_BURST -D BLOCKS_64 -t 180
+```
+
+**Run 1 is the regression** — the arm that worked, unchanged except that the skip now watches P57.
+It must still give **ch 1 ≈ 878, ch 2 ≈ 535, peaks in blocks 3–4.** If it moves, the `SKIP_PIN`
+change broke something and nothing else is interpretable.
+
+**Run 2 is the first full-rate capture inside the burst.** Pre-registered, and it is a **ratio test
+that needs no calibration**:
+
+```
+    full rate, 32_768 samples:   SCK  period 14 sysclks  ->  ~4_681 transitions
+                                 MISO period 28 ($AA)    ->  ~2_340 transitions
+    ⭐ ch 1 : ch 2  ==  2 : 1   -- FORCED by $AA making MISO's period exactly twice SCK's
+```
+
+| reading | meaning |
+|---|---|
+| **ch 1 ≈ 2 × ch 2, both in the thousands** | ⭐⭐ **full-rate capture inside the data phase. Edge placement is reachable** |
+| STAGE=6, buffers untouched | the skip still never satisfied — **report the stage, do not interpret** |
+| both dense but ratio ≠ 2:1 | something is wrong with one channel — say which, and I will not derive anything from it |
+
+#### ✅ RECORDED FROM YOUR REPORT
+
+**Session 74's phase-transparency control was measured AT P55 and does NOT carry to P57.** Noted so
+it is never assumed later — it does not block observability or a first timing look, but it must be
+re-run before any *band* result is trusted through this stub.
+
+#### 📋 STILL OWED BY ME — fifth crossing
+
+**What replaces §7.4 item 4.** If run 2 lands, edge placement becomes the live work and item 4 needs
+scheduling against it — your call which goes first.
+
+#### SHAs — printed by the guard at flip time
+
+### Container hand-back, session 84 → 85 — superseded by 85 → 86. **MISO IS PROVEN. THE BURST IS IN CS CYCLE 1. NOW GIVE SCK THE SAME TREATMENT.**
 
 #### ⭐⭐⭐ THE OBSERVABILITY FRONT IS CLOSED
 

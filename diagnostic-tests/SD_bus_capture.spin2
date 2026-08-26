@@ -175,6 +175,27 @@ CON
     SD_SCK  = 61                                '  SCK counter sits on P63, not P62
 #endif
 
+    ' *** SESSION 86: THE SKIP LOOP NOW WATCHES THE MIRROR, NOT THE BUS PIN. ***
+    '
+    ' The skip counts SCK rising edges with TESTP to land inside the data burst without
+    ' needing to know how long the token poll took -- the right idea, defeated by one fact:
+    ' TESTP ON A PIN RUNNING A SMART PIN RETURNS THE SMART PIN'S IN FLAG, NOT THE LEVEL
+    ' (P2KB gaps log, FINDABLE-1). SCK's P_TRANSITION is live for the whole transaction, so
+    ' the loop was counting per-byte completion flags -- far fewer than 200 ever occur, which
+    ' is why session 54 found the default UNSATISFIABLE and session 85 hung on it again.
+    '
+    ' *** THE JUMPER FIXES IT, AND SESSION 85 PROVED THE MIRROR CARRIES. *** P57 is a PLAIN
+    ' pin with no smart pin, so TESTP on it returns SCK's actual LEVEL. Session 85 measured
+    ' 878 transitions there against MISO's 535, both peaking in the SAME blocks, with the
+    ' excess explained exactly by SCK's shorter period. Real edges, countable at last.
+#ifdef NO_SCK_MIRROR
+    SKIP_PIN = SD_SCK                           '  no jumper fitted -- historical behaviour
+#elseifdef SD_PINS_EXTERNAL
+    SKIP_PIN = 23                               '  external socket's SCK mirror
+#else
+    SKIP_PIN = 57                               '  Edge socket's SCK mirror -- fitted s85
+#endif
+
     ' ---- Streamer capture configuration -------------------------------------------------
     ' X_8P_4DAC2_WFBYTE = $E006_0000   8 pins -> WFBYTE     (p2kbSpin2StreamerSymbols)
     ' X_WRITE_ON        = $0080_0000   enable WRFAST
@@ -288,8 +309,21 @@ CON
     SCK_EDGE_SKIP = 0
 #elseifdef SKIP_SMALL
     SCK_EDGE_SKIP = 32
+#elseifdef SKIP_BURST
+    ' *** 700, AND THE NUMBER IS MEASURED RATHER THAN GUESSED. *** Session 75 counted 4_736
+    ' SCK rises per sector read, decomposing 4_096 data + 16 CRC + 624 command/R1/token-poll/
+    ' trailing. Fewer than 624 of those precede the data phase (trailing clocks come after),
+    ' so 700 clears the poll with margin and lands inside the burst with ~4_000 edges left.
+    ' The old 200 was chosen when the loop was counting per-byte completion flags; against
+    ' REAL edges it would stop ~400 short, still inside the token poll.
+    SCK_EDGE_SKIP = 700                         '  land inside the data burst -- needs SKIP_PIN
 #else
-    SCK_EDGE_SKIP = 200
+    ' *** DEFAULT IS 0, AND THAT IS A DELIBERATE CHANGE. *** It was 200, a value session 54
+    ' proved could NEVER be satisfied and which hung session 85's full-rate arm -- an arm that
+    ' reported STAGE=6 with untouched buffers, i.e. UNARMED rather than idle. A default that
+    ' silently prevents arming is a landmine, and it cost two sessions. 200 now lives behind
+    ' -D SKIP_BURST, where asking for it is deliberate.
+    SCK_EDGE_SKIP = 0
 #endif
 
     ' How many CS falls to let pass before arming. 1 = the first fall (all sessions to date).
@@ -402,6 +436,7 @@ PUB go() | status, hp, sckBit, csBit, mosiBit, misoBit, csIdx, period, nOk, nFai
     ' take would otherwise be invisible -- the same trap the sysclk arms hit, where a
     ' _CLKFREQ change also left the size unchanged.
     debug("  capture base=", udec_(CAP_BASE), "  samples=", udec_(CAP_SAMPLES))
+    debug("  SKIP_PIN = P", udec_(SKIP_PIN), "  (SD_SCK is P", udec_(SD_SCK), ") <<< the skip counts edges HERE")
     debug("  SCK_EDGE_SKIP = ", udec_(SCK_EDGE_SKIP), "   xfrq = $", uhex_long_(capXfrq()), ...
           "   CS_ARM_NTH = ", udec_(CS_ARM_NTH), "   N_BLOCKS = ", udec_(N_BLOCKS))
     debug("  SYSCLK = ", udec_(CLKFREQ / 1_000_000), " MHz  -- the arm is SELF-DECLARED here, never inferred from the build command")
@@ -1196,7 +1231,7 @@ PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, stageAddr, edgeAd
               MOV       csIdx, #0
               MOV       edgeSkip, #0
               MOV       prevSck, #0
-.csc_lo       TESTP     #SD_SCK                  wc      '  --- inside a CS-low period ---
+.csc_lo       TESTP     #SKIP_PIN                wc      '  --- inside a CS-low period ---
       if_nc   JMP       #.csc_slow
               TJNZ      prevSck, #.csc_chk
               MOV       prevSck, #1
@@ -1265,7 +1300,7 @@ PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, stageAddr, edgeAd
               '  waiter gives up -- and a partial count is a measurement where an unwritten one
               '  is not. Edges are rare relative to loop iterations, so the hub write costs
               '  nothing that matters.
-.censloop     TESTP     #SD_SCK                  wc
+.censloop     TESTP     #SKIP_PIN                wc
       if_nc   JMP       #.censlow
               TJNZ      prevSck, #.censnext
               MOV       prevSck, #1
@@ -1284,7 +1319,7 @@ PRI captureCog(pBuf, nSamples) | mode, xf, trigAddr, doneAddr, stageAddr, edgeAd
               WRLONG    tmp, stageAddr
               TJZ       edgeSkip, #.armnow
               MOV       prevSck, #0
-.edgeloop     TESTP     #SD_SCK                  wc
+.edgeloop     TESTP     #SKIP_PIN                wc
       if_nc   JMP       #.edgelow
               TJNZ      prevSck, #.edgenext     '  already high: not a new rising edge
               MOV       prevSck, #1
