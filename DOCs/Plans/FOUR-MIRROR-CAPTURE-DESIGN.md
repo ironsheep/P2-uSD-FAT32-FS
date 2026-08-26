@@ -523,8 +523,11 @@ arms per card = **24+ runs**. Read-only apart from the one `$AA` pattern write p
 2. **All cards must be measured on the SAME socket.** The two sockets already differ by a measured
    ~7.5 MHz timing delta; mixing them makes socket a confound that looks exactly like a class split.
 3. **Selection bias.** The drawer is not a random sample of the market, and the exclusions fall on
-   the small side of the split: `$0000_0E2F` (write-failure specimen) may never be seated, and the
-   Kingston 2 GB heats when powered. Both are excluded, and both are stage-4-adjacent.
+   the small side of the split: the Kingston 2 GB heats when powered and is excluded, and it is
+   stage-4-adjacent. ⚠ **CORRECTED 2026-08-26 (Q3):** this previously also excluded `$0000_0E2F`
+   as "may never be seated". **That was wrong — the axis is FORMAT, not seating.** That card is
+   seatable and read-only-testable; only formatting is forbidden. It is therefore **available to
+   the ensemble** as a read arm, which removes one of the two exclusions this caveat rested on.
 4. **Per-card stability is a precondition.** M1's empty-region test must pass **for every card**
    before the ensemble means anything — a card whose `D` is not constant cannot be placed on the
    axis at all.

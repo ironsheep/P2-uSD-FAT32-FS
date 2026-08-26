@@ -274,7 +274,9 @@ This applies to `SD_tx_phase_shmoo`, `SD_hs_align_sweep`, and the new capture in
 
 **The Blue/Red pair is the most informative object in the drawer** — same product name, same PRV, different MID, opposite stage-4 outcome, bands differing by exactly half a bit period. Any mechanism we propose must explain that pair.
 
-⛔ **Never seat:** the write-failure specimen `$0000_0E2F` (its on-disk state is evidence), and the **Kingston 2GB, which heats when powered.**
+⛔ **`$0000_0E2F` (Gigastone Camera Plus 64 GB, unmarked twin) — NEVER FORMAT.** *Stephen, 2026-08-26:* **"That card can never be formatted."** Its on-disk state is the only evidence behind D1, and formatting destroys it. ✅ **Seating, read-only tests, and deliberately exercising the write-wedge ARE permitted and needed** — it is the only reproducer of *present-but-not-answering*, and writes do not land on it, which is what makes exercising it safe. ⛔ **Never seat the Kingston 2 GB — it heats when powered.**
+
+⚠ *Corrected 2026-08-26 (Q3): this read "never seat" for `$0000_0E2F`. The axis is **format**.*
 
 **Writes:** scratch LBAs 100_000 / 100_001 via `writeSectorRaw` only. No format call anywhere. Read arms and all capture arms are read-only.
 
