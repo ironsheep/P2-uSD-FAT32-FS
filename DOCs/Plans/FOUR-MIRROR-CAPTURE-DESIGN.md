@@ -2237,3 +2237,102 @@ chosen to *exhibit* the differences rather than to cover the drawer.
 ⭐ **Production runs are 8-pin at base 48; 16-pin is a certification mode.** The decode needs exactly
 four channels, so 8-pin carries the science at half the bandwidth and twice the depth per byte, with
 P52–P55 free for the SCK observer and driver-toggled seam markers. **Certify wide, run narrow.**
+
+### 15.14 ⭐⭐ THE RESOLUTION LOCK — and the scaling test that breaks it
+
+**Raised by Stephen mid-design, session 91, and it is a real conflation — including one in §15.6's
+own table.**
+
+#### 15.14.1 ⛔ The lock: oversampling ratio IS the parameter under test
+
+The sampler runs at 1 sample/sysclk. SCK is `P_TRANSITION` counting sysclks, so its period is
+**exactly `2 × hp` sysclks**. Therefore:
+
+```
+    samples per SCK bit cell  =  2 x hp        ALWAYS
+    hp = ceil(sysclk / (2 x f_spi))
+```
+
+| sysclk | f_spi | hp | **samples/cell** | cell |
+|---|---|---|---|---|
+| 350 | 25 MHz | 7 | **14** | 40 ns |
+| 350 | 43.75 | 4 | **8** | 22.9 ns |
+| 200 | 25 | 4 | **8** | 40 ns |
+| 350 | 12.5 | 14 | **28** | 80 ns |
+| 350 | 400 kHz | 438 | **876** | 2.5 µs |
+
+⛔ **There is no combination of sysclk and f_spi that decouples them.** Resolution is welded to `hp`,
+and `hp` is the very parameter the banding work is about. **You cannot zoom in on hp=4** — slowing
+down to get more samples per cell *makes it a different hp*, and you are then measuring a cell that
+does not ship.
+
+⚠ **Correction to §15.6:** that table lists *"vary sysclk"* as the resolution lever, citing §5.2.
+True, but incomplete — **varying sysclk at fixed `f_spi` also varies `hp`**, so the resolution axis
+and the condition axis are the same axis. §5.2's lever is real but it buys resolution *by changing
+the condition*, which is exactly the confound.
+
+⚠ **And a practical consequence:** at high oversampling a capture covers very few bits. At
+`f_spi = 400 kHz` a 32 K window holds **37 bit cells**. So high-`osr` work is a **seam instrument** —
+a few bytes at enormous resolution — and low-`osr` work is a **burst instrument**. That split maps
+exactly onto §14: seams need resolution, the burst needs span.
+
+#### 15.14.2 What survives a speed change, and what does not
+
+The discriminator is the **units of the thing being measured**:
+
+| class | example | survives a speed change? |
+|---|---|---|
+| ⭐ **Structure** — counted in *bits* | R9/W5 index; W5's *ordering* (does the first SCK edge precede the streamer's first driven bit?); framing against CS; decode correctness | ✅ **Yes.** Measure it wherever it reads most easily |
+| ⭐ **Our own intervals** — counted in *sysclks* | `t_entry`, `t_exit`, `t_gap`, `align_delay`, `tx_pad` | ✅ **Yes** — they are `WAITX` and instruction counts, independent of `f_spi` entirely |
+| ⛔ **Margin** — a *fraction of the bit cell* | where centre is, eye width, which pad wins, why hp=5 loses | ⛔ **No.** These exist only near the margin. At 400 kHz the launch delay is 0.3% of the cell and **nothing fails** |
+
+⛔ **This project has already paid for that last row once.** From `effectiveAlignDelay()`'s own
+comment: *"That sweep reached 43.75 MHz by SETTING the clock, which leaves the card in default speed
+mode driven above spec… **Measuring the convenient state instead of the shipping state inverted the
+conclusion.**"*
+
+⭐ **So the rule is: structure may be measured at convenient speed; margin must be measured at
+shipping speed.** And a measurement must say which it is before it is taken.
+
+#### 15.14.3 ⭐⭐ THE SCALING TEST — two axes, three verdicts
+
+**Stephen's point, and it is the resolution of the whole worry: this rig can *test* whether a
+quantity stays relative to the speed change.** Two independent knobs separate three cases that have
+never been separated:
+
+| hold | vary | separates |
+|---|---|---|
+| `f_spi` | **sysclk** | bit cell fixed in ns, sysclk period changes → distinguishes **ns-constant** from **sysclk-constant** |
+| **sysclk** | `f_spi` | sysclk fixed in ns, bit cell changes → distinguishes **fraction-of-cell** from **ns-constant** |
+
+| a measured interval `D` is… | …therefore it is | whose |
+|---|---|---|
+| constant in **sysclks** | a `WAITX` / instruction count | ⭐ **ours — fixable** |
+| constant in **nanoseconds** | a **propagation delay** | the card's silicon (the §13 model) |
+| constant as a **fraction of the bit cell** | a true **phase** | the interface |
+
+⭐⭐ **This is M1's open question, finally given its axes.** §7.2 posed exactly this fork — *"`D`
+constant in ns → it is a PROPAGATION DELAY; `D` constant in sysclks → it is a phase"* — and §11.6.2
+records that **only the 350 MHz point exists.** The `f_spi` axis has never been drawn at all.
+
+⭐ **And the four-wire rig makes the test cheap**, because both limbs are in one capture. Today a
+speed comparison means comparing runs taken under different conditions. With four mirrors the
+*within-capture* differentials are fixed points — MOSI-vs-SCK and MISO-vs-SCK are measured against
+each other in the same sample — so only the *grid* varies between runs, not the measurement method.
+**That is the difference between a comparison and a control.**
+
+#### 15.14.4 ⚠ The axis the BITCENTER brief does not draw
+
+`BIT-CENTERING-RUN-BRIEF.md` builds a sysclk grid: a constant-rate row (hp 4/5/6/7 at exactly
+25 MHz via sysclk 200/250/300/350) and a constant-`hp` row (hp=4 at 25 / 31.25 / 43.75).
+
+⛔ **Both rows move `hp`, and `hp` is `osr`.** So every cell in that grid is measured at a *different
+resolution*, and the brief's own complaint — that the residues confound `hp` with bit rate — is
+**reproduced by its replacement grid**, one level down. `f_spi` at fixed sysclk is the third axis,
+and it is the one that holds sysclk period constant while moving the cell.
+
+⭐ **This does not invalidate the brief.** Its rows are the right rows for a *margin* question, which
+is what bit-centering is. What §15.14 adds is that the brief's readings must be labelled
+**margin**, so nobody later reads a structural conclusion off them — and that the **structural**
+questions (R9, W5, framing) should be taken on a separate, high-`osr`, low-`f_spi` pass where they
+are unambiguous, then confirmed to be `hp`-invariant rather than assumed so.
