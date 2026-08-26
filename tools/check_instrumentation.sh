@@ -222,6 +222,48 @@ fi
 echo ""
 
 # ---------------------------------------------------------------------------
+# CHECK 5 -- diag_-named variables that are actually LOAD-BEARING.
+#
+# *** THIS CHECK EXISTS TO STOP A CATASTROPHIC REPAIR. *** The obvious reading of
+# check 1 is "gate the ungated diag_ writes." Four of them carry production
+# control flow behind a diagnostic name: diag_sent_crc is transmitted on the wire
+# (sp_transfer_8(diag_sent_crc >> 8)), diag_calc_crc and diag_recv_crc drive the
+# CRC validation branch, and diag_cmd_r1_ms is the timeout-versus-R1-$00
+# discriminator at thirteen ungated sites across init, read, write and probe.
+# Gating any of them breaks the driver.
+#
+# The test is mechanical, not a list: a diagnostic-only variable is READ only by
+# gated getters and by DEBUG[] statements. An ungated non-DEBUG[] read means the
+# production build depends on the value, so the repair is RENAME, never GATE.
+# ---------------------------------------------------------------------------
+echo -e "${CYAN}5. Load-bearing variables wearing a diagnostic name${NC}"
+
+loadbearing=0
+for v in $(awk -F'|' '$2=="NONE" && $4 ~ /^[[:space:]]*(diag_|test_)[a-z_0-9]+[[:space:]]*(:=|\+\+|--)/ {
+        x=$4; sub(/^[[:space:]]*/,"",x); sub(/[[:space:]]*(:=|\+\+|--).*$/,"",x); print x
+    }' "$TMP/annot.txt" | sort -u); do
+    n=$(awk -F'|' -v v="$v" '$2=="NONE" {
+        src=$4; sub(/'"'"'.*$/, "", src)
+        if (src ~ /DEBUG\[/) next
+        if (src !~ ("(^|[^a-z_0-9])" v "([^a-z_0-9]|$)")) next
+        if (src ~ ("^[[:space:]]*" v "[[:space:]]*(:=|\\+\\+|--)")) next
+        if (src ~ ("^[[:space:]]*" v "[[:space:]]+(BYTE|WORD|LONG)")) next
+        c++ } END { print c+0 }' "$TMP/annot.txt")
+    if [[ "$n" -gt 0 ]]; then
+        printf "    ${RED}%-26s${NC} %d ungated production read(s) -- RENAME, do NOT gate\n" "$v" "$n"
+        loadbearing=$((loadbearing + 1))
+    fi
+done
+
+if [[ "$loadbearing" -eq 0 ]]; then
+    echo -e "  ${GREEN}None -- every diag_-named variable is genuinely diagnostic-only.${NC}"
+else
+    echo -e "  ${YELLOW}$loadbearing variable(s) are production state with a diagnostic name.${NC}"
+    echo -e "  ${YELLOW}They are NOT check-1 findings to gate. Renaming them is the repair.${NC}"
+fi
+echo ""
+
+# ---------------------------------------------------------------------------
 # CHECK 4 -- the size-delta gate.
 # *** IF THE PRODUCTION AND INSTRUMENTED BUILDS ARE THE SAME SIZE, THE GATING
 # IS NOT REAL. *** Proven-capable: DEBUG[] elision shows as ~90 KB vs ~94 KB.
