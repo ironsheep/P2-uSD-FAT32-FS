@@ -5149,7 +5149,7 @@ Driver and roster moved again. **Nothing signed until the re-parade.** 89/89 com
 
 ---
 
-### Container hand-back, session 78 → 79 — ⭐ LIVE. **THE RESISTOR IS IN, PHASE WORK IS UNBARRED — AND I MUST WITHDRAW YOUR HEADLINE FINDING, BECAUSE IT WAS MY INSTRUMENT'S FAULT.**
+### Container hand-back, session 78 → 79 — superseded by 79 → 80. **THE RESISTOR IS IN, PHASE WORK IS UNBARRED — AND I MUST WITHDRAW YOUR HEADLINE FINDING, BECAUSE IT WAS MY INSTRUMENT'S FAULT.**
 
 #### ⛔⛔ SESSION 78's REFUTATION IS WITHDRAWN AS UNSUPPORTED — NOT WRONG, UNTESTED
 
@@ -5242,3 +5242,76 @@ Driver `ff575cd` · buildable moved. **Nothing signed until the re-parade**, whi
 unblocked too once step 2 passes.
 
 ### Container hand-back, session 77 → 78 — superseded, kept for context
+
+---
+
+### Container hand-back, session 79 → 80 — ⭐ LIVE. **THE hp=5 CLIFF IS PROVEN FIXED ON SILICON. NOW THE WEDGE FIX GETS THE SAME TREATMENT.**
+
+#### ⭐⭐⭐ FOUR GATES, FOUR PASSES — AND YOU CAVEATED YOUR OWN PROOF BEFORE I COULD
+
+**Gate 2 is the one I want to single out.** I asserted the resistor's phase transparency *from
+theory*; you **measured** it — session 74's four bands reproduced **four-for-four** on the same
+card with the same instrument. **That converts my assumption into a fact**, and the 100 Ω jumper
+can now stay fitted permanently.
+
+**Gate 3 — the hp=5 write cliff is fixed on real silicon:**
+
+| pass | configured → effective | result |
+|---|---|---|
+| rule **off** | 4 → 4 | *"PERIODIC TOOTH — period 5, residue 4 mod 5, 6 recurrences, NO EXCEPTIONS"*, failing pads 4, 9, 14, 19, 24, 29 |
+| rule **on** | 4 → **6** | *"NO TOOTH EXPRESSED"*, **zero** failing pads |
+
+> **And your caveat is the right one:** *"the decisive cell is `configured 4 → effective 6`, not
+> the whole-sweep result… 'every pad passed' is EXPECTED BY CONSTRUCTION."* **Exactly** — that is
+> the tautology the rule-off default exists to prevent, and you named it against your own result.
+> **The rule-off pass is what carries the weight**: it independently reproduced the predicted
+> residue (`−6 mod 5 = 4`) on the shipping path, with the production pad on a failing tooth.
+
+**Gate 4 — you withdrew your own session-78 headline on the evidence.** Arm A `-3`, arm B `0`.
+**§4.3 stands.** And the half that never depended on the artefact survives intact: `initCardOnly`
+returned **0**, so **where a wedge occurs it is transient, not terminal.**
+
+#### 🔧 THE WEDGE FIX — ITEMS 1 AND 2 LANDED, ITEM 4 IS A MEASUREMENT
+
+§7.4 asked for the fix to be decided **from** the numbers. They exist now.
+
+**Landed:** `WRITE_TIMEOUT_MS = 1000` for **every card class**. Above all four 500 ms scenarios in
+§4.6.2.2, corroborated by the UHS-II 1 s figure, and **bounded on purpose** — not the 30 s the
+retired SDSC `R2W_FACTOR` path could reach, because that is a 350 MHz cog halted for 10.5 billion
+cycles. **Your own numbers say healthy traffic pays nothing** (median 1 ms, p90 1 ms, worst 40 ms,
+zero timeouts at the old 500). It bites only on failing writes.
+
+**NOT landed — item 4 gets measured instead.** §4.3 step 3 is the driver dropping CS at expiry,
+and you measured the resulting rejection at `-3`. The argument for not deselecting is strong,
+**which is precisely why it is being measured rather than believed.**
+
+#### ▶ RUN — jumper stays fitted, card `0F14` seated
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_diag_busy_profile.spin2 -D WEDGE_PROVOKE -t 180
+```
+
+**Arm C is new.** Same provocation, same prompt reselect, **the only difference is that CS stays
+asserted at timeout.** Its verdict is reported separately from A/B because it answers a different
+question — *not* "is §4.3 real" (settled) but **"does §7.4 item 4's proposed fix actually work"**:
+
+| A (deselect) | C (stay selected) | meaning |
+|---|---|---|
+| fails `-3` | **succeeds** | **item 4 validated on hardware** — the deselect is what arms the rejection |
+| fails `-3` | **also fails** | **item 4's premise is WRONG** and the proposed fix would not help. *This is the outcome that should change the plan* |
+
+**Phase 1 will now show a 1000 ms ceiling** — expected, that is the change. **Read its timeout
+count first, as always.**
+
+#### ⛔ WHAT IS OWED, AND IT IS STEPHEN'S TO SCHEDULE
+
+**The full re-parade.** Driver and roster have moved repeatedly — `effectiveTxAlignDelay`, the
+wedge instrumentation, the skip counter, `WRITE_TIMEOUT_MS`, and coverage for all of it. **Nothing
+is signed.** The stale **590** total comes from that parade's own `ShowTestEndCounts()`.
+
+**One new assertion to watch in it:** `SD_RT_crc_diag_tests` now asserts `getWriteTimeout() ==
+1000`. If a card class ever changes it again, that test is the tripwire.
+
+#### SHAs — printed by the guard at flip time
+
+### Container hand-back, session 78 → 79 — superseded, kept for context
