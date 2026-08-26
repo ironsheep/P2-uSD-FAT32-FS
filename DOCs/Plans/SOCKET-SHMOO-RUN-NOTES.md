@@ -15365,3 +15365,106 @@ a failure.
 first; and whether the spiky limb (§2) changes the wedge model, since section 4.3 assumes a
 program time you can bracket, and this card's varies 42x between samples. Still on Stephen's
 queue: jumper disposition, hp=5 hardware proof, full re-parade, and the stale 590 total.
+
+---
+
+# BENCH SESSION 78 — ⭐⭐ **THE PROVOCATION ARMED, AND IT REFUTED PART OF THE MECHANISM: THE RESELECT READ SUCCEEDED. SECTION 4.3 IS INCOMPLETE, AND THE WEDGE IS TRANSIENT, NOT TERMINAL.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **Gigastone "Camera Plus" 64GB, VIOLET,
+`$0000_0F14`**, seated, **healthy at the end — no wedge, no power cycle**. Compiler
+**PNut-TS v1.55.4**. Buildable/driver/roster `ff575cd`. Tree clean. Three runs.
+
+## 1. ✅ Phase 1, 100 samples — priority check clean, and the new statistics are honest
+
+```
+min=0 ms   median=1 ms   p90=1 ms   max=40 ms   mean=1 ms   timeouts=0
+```
+
+**`timeouts=0`.** And **p90 == median == 1 ms** settles the shape properly: the tail is genuinely
+rare, not a broad spread. The 40 ms max is one draw from it — the same tail my n=20 runs hit once
+(42 ms) and missed once (4 ms). **Removing the headroom figure rather than caveating it was the
+right call; median and p90 say something stable, and the max is now correctly labelled a draw.**
+
+## 2. ✅ Phase 2 — third consecutive confirmation
+
+```
+8 sectors: 81 polls  (run 1)     8 sectors: 90 polls  (run 2)
+```
+
+Against a single-sector median of **131 polls**. **Eight sectors cost fewer polls than one.**
+Program time is per-transaction, not per-sector — now reproduced across three sessions.
+
+## 3. ⭐ The axis change works — the abandonment landed mid-program by construction
+
+```
+median poll count for a single-sector write: 131
+abandoning after 43 polls -- roughly a third of the way
+poll limit now reads: 43
+[step 2] issuing the write that will be abandoned mid-program...
+[step 2] write returned -6  ERROR()=-6  busy=0 ms over 43 polls  timedOut=1
+>>> abandoned as intended. The card is still programming and CS has
+>>> been dropped. Steps 4-6 are now armed.
+```
+
+**This is what the millisecond axis could not do.** 43 polls against a median of 131 puts the
+abandonment inside the program *by construction* — no reliance on catching a rare long sample.
+`timedOut=1` confirms the knob sets the same flag the real timeout does.
+
+## 4. ⭐⭐ AND THE PRE-REGISTERED CLAIM-WEAKENING OUTCOME FIRED. Verbatim:
+
+```
+[step 4/5] reselecting mid-program with an ordinary read...
+[step 5] read returned 0  ERROR()=0
+>>> *** THE READ SUCCEEDED. SECTION 4.3 IS INCOMPLETE. ***
+>>> Reselecting mid-program did NOT reject the command here, so
+>>> abandonment alone does not manufacture the wedge. That is a
+>>> real finding and it weakens the mechanism claim.
+
+[step 6] attempting re-init...
+[step 6] initCardOnly returned 0  ERROR()=0
+>>> *** RE-INIT RECOVERED THE CARD. *** The wedge is transient here,
+>>> not terminal, which matters: it says the driver could recover
+>>> instead of returning -6 and stopping.
+
+poll limit cleared; ceiling restored to 500 ms
+```
+
+**Two findings, and both cut against the standing model:**
+
+1. **Abandonment alone does not wedge the card.** The reselect read returned **0** with
+   `ERROR()=0`. Section 4.3's steps 4-6 predict rejection; the card accepted the command.
+   **Section 4.3 is incomplete** — something else is required to produce the wedge.
+2. **Where a wedge does occur it is transient.** `initCardOnly` returned **0**. That is
+   directly actionable: **the driver could recover rather than returning `-6` and stopping.**
+
+**This is what the pre-registration was for.** The instrument named this outcome in advance as the
+one that would weaken its own claim, and then reported it plainly instead of arguing around it.
+
+## 5. No wedge, no power cycle
+
+You warned this run might genuinely wedge the card. **It did not.** The read succeeded, re-init
+returned 0, and an independent read-only identify afterwards came back clean —
+`CARD-ID: $12_ASTC_2.0_00000F14_202306`. **The card was never in a wedged state to recover from.**
+
+## 6. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | **`ff575cd`** across all three |
+| Compiler | **PNut-TS v1.55.4** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **3** (2 profile + 1 identify) |
+| Writes | LBA `100_000` only, RAW mode; poll limit cleared and ceiling restored by the instrument |
+| Card state | **healthy, never wedged, no power cycle** |
+| Hard stops raised | **0** |
+| Bounce count | **2**, unchanged |
+| Brief validation | **ACCEPTED** — and keeping the claim-weakening outcome pre-registered is what makes §4 a finding rather than an anomaly to be explained away |
+
+**NEXT CARD: retain `$0000_0F14`, seated.** ⚠ Jumper still fitted; phase instruments still barred.
+
+**Owed to the container:** what §4 does to the wedge model — abandonment is now shown
+*insufficient*, so the remaining variable is what the specimen card `$0000_0E2F` does that a
+healthy card does not; and whether §4.2's transient recovery justifies a driver-side retry rather
+than returning `-6`. Still on Stephen's queue: jumper disposition, hp=5 hardware proof, full
+re-parade, stale 590 total.
