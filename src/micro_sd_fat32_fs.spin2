@@ -1027,6 +1027,13 @@ DAT  ' ---- Singleton Control ----
         ' be right and read-back compare is expensive. What it fixes is the SILENCE:
         ' the skip is now countable and reportable instead of invisible.
         status_checks_skipped                   LONG    0                        ' times CMD13 verification was skipped
+        ' BUSY POLL LIMIT (2026-08-26). Diagnostic only, 0 = disabled = shipped
+        ' behaviour. THE MILLISECOND CEILING CANNOT UNDERCUT A TYPICAL PROGRAM TIME:
+        ' session 77 measured 18 of 20 single-sector writes at 0-1 ms, and the lowest
+        ' reachable ms ceiling fires only AFTER 1 ms has elapsed. Poll count is the
+        ' fine axis -- the SAME 0-1 ms spans 134-187 polls -- so a poll limit lands
+        ' mid-program deterministically where a time limit cannot land at all.
+        busy_poll_limit                         LONG    0                        ' >0 = abandon busy wait after N polls
         card_erase_block_sectors                LONG    128                      ' Erase block size in sectors (from CSD SECTOR_SIZE+1; default 128 = SDHC)
 
         ' PER-COG ERROR STORAGE (for thread-safe error reporting)
@@ -3281,6 +3288,35 @@ PUB debugGetTxWypinEarly() : enabled
 
   enabled := tx_wypin_early
 
+
+PUB debugSetBusyPollLimit(limit)
+'' DIAGNOSTIC ONLY: abandon the write busy-wait after this many MISO polls.
+'' Zero (the default) disables it entirely and leaves shipped behaviour unchanged.
+''
+'' *** WHY A POLL LIMIT AND NOT A SHORTER TIMEOUT. *** The wedge mechanism
+'' (PROGRAMMING-WEDGE-MECHANISM.md section 4.3) needs the busy wait abandoned
+'' WHILE THE CARD IS STILL PROGRAMMING. debugSetWriteTimeout() cannot do that on a
+'' healthy card: session 77 measured 18 of 20 single-sector writes at 0-1 ms, and
+'' the lowest reachable millisecond ceiling only fires AFTER 1 ms has elapsed, so
+'' it can undercut a 2 ms program and nothing shorter. THE AXIS IS TOO COARSE.
+''
+'' Poll count is the fine axis -- that same 0-1 ms spans 134-187 polls -- so a
+'' limit of, say, 50 lands mid-program on every typical sample, deterministically,
+'' where a time limit lands on none of them.
+''
+'' It sets the same last_busy_timed_out flag the real timeout does, because it is
+'' reproducing the same event and the caller must not be able to tell them apart.
+''
+'' @param limit - polls before abandoning; 0 disables (default)
+
+  busy_poll_limit := limit #> 0
+
+PUB debugGetBusyPollLimit() : limit
+'' DIAGNOSTIC ONLY: the configured busy poll limit, 0 when disabled.
+''
+'' @returns limit - polls before abandoning, or 0
+
+  limit := busy_poll_limit
 
 PUB debugSetCmd13Reliable(reliable)
 '' DIAGNOSTIC ONLY: override the init-time CMD13 reliability verdict.
@@ -8459,6 +8495,7 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
     ' ============================================
     cmd13_reliable := TRUE
     status_checks_skipped := 0                                                  ' per-card, cleared with the probe that decides it
+    busy_poll_limit := 0                                                        ' diagnostic knob never survives an init
     probeCmd13()
 
     ' STEP 10: Check CMD23 support from SCR CMD_SUPPORT field
@@ -9506,6 +9543,14 @@ PRI waitBusyComplete() : status | timeout, resp, started, polls
     if GETMS() - timeout > 0
       last_busy_timed_out := 1
       DEBUG[CH_RECOVER]("  [waitBusyComplete] TIMEOUT - card still busy")
+      quit
+    ' DIAGNOSTIC ABANDONMENT. Default 0 leaves this unreachable, so shipped
+    ' behaviour is byte-for-byte unchanged. Set, it reproduces exactly what the
+    ' real timeout does -- give up mid-program and let the caller return to the
+    ' bus -- but at a resolution the millisecond ceiling cannot reach.
+    if busy_poll_limit > 0 and polls >= busy_poll_limit
+      last_busy_timed_out := 1
+      DEBUG[CH_RECOVER]("  [waitBusyComplete] POLL LIMIT - abandoning at ", udec_(polls), " polls (diagnostic)")
       quit
   ' Record what we just watched. Costs no bus time and answers the question the
   ' campaign has never been able to ask: HOW LONG WAS THE CARD ACTUALLY BUSY.

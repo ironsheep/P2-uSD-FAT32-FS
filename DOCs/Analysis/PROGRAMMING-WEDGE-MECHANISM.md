@@ -259,6 +259,55 @@ It would upgrade `-9` from *we remember* to *we remember and the card just re-as
 
 **Recommended sequencing — measure before committing to the fix.** Add `debugSetWriteTimeout(ms)` alongside the existing `debugSet*` family, and land the busy-duration recording (§7.4 item 3) with it. That is a *measurement enabler*, not the fix: it lets §8.1, §8.2 and §8.4 all be answered on real cards before the timeout value, the exit behaviour and the `-9` latch are decided. It mirrors how `debugSetAlignDelayOffset()` opened the phase campaign without pre-committing to an answer. Both changes are debug-surface only and leave the default behaviour identical.
 
+### ✅ 8.2 MEASURED, 2026-08-26 (session 77) — **and the limb is SPIKY, which changes how §4.3 may be argued**
+
+**Two runs, same card (`$0000_0F14`), minutes apart, 20 single-sector writes each:**
+
+| | run 1 | run 2 |
+|---|---|---|
+| typical | 18/20 at **0–1 ms**, 134–187 polls | same |
+| second-worst | 4 ms / 632 polls | 4 ms |
+| **worst** | **42 ms / 7,485 polls** | **none above 4 ms** |
+
+**No ordinary write hit the ceiling in either run** — the priority check is clean, and that is the
+headline.
+
+⛔ **BUT THE MAXIMUM IS A DRAW FROM A LONG TAIL, NOT A PROPERTY OF THE CARD.** The instrument
+originally divided the ceiling by the run's worst sample and called it a *headroom factor*; it
+printed **~11×** and **~125×** on those two runs. **A number that swings tenfold between identical
+runs reads as a safety margin and is not one.** It has been removed rather than caveated, and the
+instrument now quotes **median and percentiles**, with the max labelled as the largest draw.
+
+**Consequences that reach the mechanism argument:**
+- **§4.3 assumes a program time you can bracket. This card's varies 42× between samples.** Any
+  threshold argued from "typical" must survive the tail.
+- **Session 76's single data point (1 ms / 151 polls) was a typical sample and understated the
+  tail by 42×.** One measurement was never going to be enough, which is why `N_SAMPLES` is now 100.
+
+### ✅ 8.2b ANSWERED — **program time does NOT scale with sector count**
+
+Eight sectors took **92 and 93 polls** across the two runs — **fewer than a typical single-sector
+write** at 134–187. **Multi-block writes pipeline; program time is per-transaction.** Reproduced
+twice.
+
+*This refuted a design assumption of the provocation itself*, which used a burst write to buy a
+longer busy window and was buying a shorter one.
+
+### ⛔ 8.5 THE MILLISECOND CEILING CANNOT PROVOKE THIS AT ALL — a structural limit, not a tuning miss
+
+Session 77's phase 3 set the ceiling from the observed max (4 ms → 3 ms) and fired at a write that
+took 1 ms. The bench read that as *chase the typical, not the max* — right, and the reason is
+deeper than the statistic:
+
+> **18 of 20 samples are 0–1 ms; `debugSetWriteTimeout()` floors at 1 ms; the deadline expires only
+> AFTER 1 ms has elapsed. So a time ceiling can undercut a 2 ms program and nothing shorter.
+> THE AXIS IS TOO COARSE.**
+
+**Poll count is the fine axis** — that same 0–1 ms spans 134–187 polls. `debugSetBusyPollLimit()`
+abandons the wait after N polls, landing mid-program on a typical sample **by construction rather
+than by luck**. Default 0 leaves shipped behaviour unchanged, and it sets the same
+`last_busy_timed_out` flag the real timeout does, because it is reproducing the same event.
+
 ### 8.2 The healthy limb
 
 The busy-duration distribution across the drawer. Per [[feedback_measure_both_limbs_before_shipping]], no threshold ships on the pathological limb alone. This rides free on any seating — it is read-adjacent and costs one write per card.

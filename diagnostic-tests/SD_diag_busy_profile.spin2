@@ -69,7 +69,10 @@ CON
     ' Far outside any filesystem structure; see SD_cmd25_single_repro.spin2.
     SCRATCH_LBA     = 100_000
 
-    N_SAMPLES       = 20                        ' single-sector writes for the distribution
+    ' *** n=20 WAS TOO FEW, AND SESSION 77 PROVED IT THE HARD WAY. *** Run 1 caught
+    ' one 42 ms / 7_485-poll outlier among 18 samples at 0-1 ms; run 2 on the SAME CARD
+    ' minutes later caught none at all. At n=20 the maximum measures SAMPLING LUCK.
+    N_SAMPLES       = 100                       ' single-sector writes for the distribution
     BURST_SECTORS   = 8                         ' multi-sector write: a longer program time
 
 #pragma exportdef SD_INCLUDE_ALL
@@ -82,7 +85,7 @@ DAT
     busyMs      LONG    0[N_SAMPLES]
     busyPolls   LONG    0[N_SAMPLES]
 
-PUB go() | idx, status, worst, best, total, nTimedOut, burstMs, burstPolls, ceiling, provokeMs, origCeiling
+PUB go() | idx, jdx, tmp, status, worst, best, total, totalPolls, nTimedOut, burstMs, burstPolls, provokeMs, origCeiling, medPolls
 
     debug(" ")
     debug("=================================================================")
@@ -136,9 +139,39 @@ PUB go() | idx, status, worst, best, total, nTimedOut, burstMs, burstPolls, ceil
             best := busyMs[idx]
         total += busyMs[idx]
 
+    ' Sort a copy so we can quote a MEDIAN and a high percentile. Insertion sort on
+    ' N_SAMPLES longs is trivially fast next to the writes that produced them.
+    repeat idx from 1 to N_SAMPLES - 1
+        jdx := idx
+        repeat while jdx > 0 and busyPolls[jdx - 1] > busyPolls[jdx]
+            tmp                := busyPolls[jdx]
+            busyPolls[jdx]     := busyPolls[jdx - 1]
+            busyPolls[jdx - 1] := tmp
+            jdx--
+        jdx := idx
+        repeat while jdx > 0 and busyMs[jdx - 1] > busyMs[jdx]
+            tmp             := busyMs[jdx]
+            busyMs[jdx]     := busyMs[jdx - 1]
+            busyMs[jdx - 1] := tmp
+            ' Sort the poll counts on their OWN key, not carried along with the ms
+            ' key. Phase 3 wants the median POLL COUNT, and ms is too coarse to
+            ' order them meaningfully -- 18 of 20 samples share the same 0-1 ms.
+            jdx--
+
     debug(" ")
-    debug("  min=", udec_(best), " ms   max=", udec_(worst), " ms   mean=", ...
-          udec_(total / N_SAMPLES), " ms   timeouts=", udec_(nTimedOut))
+    debug("  min=", udec_(best), " ms   median=", udec_(busyMs[N_SAMPLES / 2]), ...
+          " ms   p90=", udec_(busyMs[(N_SAMPLES * 9) / 10]), " ms   max=", udec_(worst), ...
+          " ms   mean=", udec_(total / N_SAMPLES), " ms   timeouts=", udec_(nTimedOut))
+    ' *** NO HEADROOM FACTOR IS PRINTED, AND THAT IS DELIBERATE. ***
+    ' The first version of this instrument divided the ceiling by the run's worst
+    ' sample and called it a headroom factor. Session 77 ran it twice on ONE card and
+    ' got "~11x" and "~125x" -- an order of magnitude apart, same card, same ceiling --
+    ' because at this sample size the maximum is a draw from a long tail, not a
+    ' property of the card. A number that swings 10x between identical runs reads as a
+    ' safety margin and is not one, so it is gone rather than caveated.
+    debug("  >>> THE MAXIMUM IS A TAIL SAMPLE, NOT A BOUND. Session 77 saw 42 ms on one")
+    debug("  >>> run of 20 and nothing above 4 ms on the next. Quote the median and the")
+    debug("  >>> percentiles; quote the max only as 'the largest we happened to draw'.")
     ' *** A TIMEOUT HERE IS NOT A DETAIL. *** It would mean the shipped ceiling is
     ' too tight for ORDINARY traffic on a healthy card, which is a far larger finding
     ' than anything else in this file, so it is called out rather than tallied.
@@ -148,15 +181,18 @@ PUB go() | idx, status, worst, best, total, nTimedOut, burstMs, burstPolls, ceil
         debug("  >>> The shipped ceiling is too tight for normal traffic. Report this")
         debug("  >>> above everything else in this transcript.")
     else
-        debug("  >>> no ordinary write approached the ceiling. Headroom factor ~", ...
-              udec_(sd.getWriteTimeout() / (worst #> 1)), "x against the worst sample.")
+        debug("  >>> no ordinary write hit the ceiling in this run.")
     debug(" ")
 
     ' ---------------------------------------------------------------------
     ' PHASE 2 -- does busy scale with transfer size?
     ' ---------------------------------------------------------------------
-    ' Establishes whether a longer transfer buys a longer program time, which is
-    ' what the provoke phase needs in order to have room to undercut.
+    ' *** ANSWERED, SESSION 77, REPRODUCED TWICE: IT DOES NOT. ***
+    ' Eight sectors took 92 and 93 polls -- FEWER than a typical SINGLE-sector write
+    ' at 134-187. Multi-block writes pipeline, so program time is PER-TRANSACTION,
+    ' not per-sector. The original provoke design assumed the opposite and used the
+    ' burst to buy a longer busy window; it bought a shorter one. Kept as a standing
+    ' check, because a card that behaved differently would matter.
     debug("--- PHASE 2: one ", udec_(BURST_SECTORS), "-sector write ---")
     status := sd.writeSectorsRaw(SCRATCH_LBA, BURST_SECTORS, @buf)
     burstMs    := sd.debugGetLastBusyMs()
@@ -173,61 +209,70 @@ PUB go() | idx, status, worst, best, total, nTimedOut, burstMs, burstPolls, ceil
     ' ---------------------------------------------------------------------
 #ifdef WEDGE_PROVOKE
     debug("=================================================================")
-    debug("--- PHASE 3: MANUFACTURE A PREMATURE TIMEOUT (section 4.3) ---")
+    debug("--- PHASE 3: MANUFACTURE A PREMATURE ABANDONMENT (section 4.3) ---")
     debug("=================================================================")
     debug(" ")
 
-    ' Pick a ceiling strictly below the longest program time we just measured, so
-    ' the timeout fires WHILE THE CARD IS STILL PROGRAMMING -- the exact condition
-    ' section 4.3 describes. The floor is 1 ms because that is what the setter
-    ' accepts; a card too fast to undercut is REPORTED AS SUCH, never faked.
-    provokeMs := burstMs #> worst
-    if provokeMs < 2
-        debug("  *** CANNOT PROVOKE ON THIS CARD. ***")
-        debug("  *** Longest measured program time is ", udec_(provokeMs), " ms, and the")
-        debug("  *** ceiling floor is 1 ms, so there is no room to undercut it. This is")
-        debug("  *** a REPORT, NOT A RESULT: the mechanism is untested here, not refuted.")
-        debug("  *** Retry on a slower card, or with a larger BURST_SECTORS.")
+    ' *** THE MILLISECOND CEILING CANNOT DO THIS, AND SESSION 77 PROVED IT. ***
+    ' That run set the ceiling from the observed MAX (4 ms -> 3 ms) and then fired at
+    ' a write that took 1 ms. It was never going to catch it -- and the deeper reason
+    ' is not the choice of statistic, it is the AXIS. 18 of 20 samples were 0-1 ms,
+    ' debugSetWriteTimeout floors at 1 ms, and the deadline only expires AFTER 1 ms
+    ' has elapsed, so a time ceiling can undercut a 2 ms program and NOTHING SHORTER.
+    '
+    ' Poll count is the fine axis: that same 0-1 ms spans 134-187 polls. So abandon
+    ' by POLLS, at a fraction of this card's own median, and the abandonment lands
+    ' mid-program on a typical sample by construction rather than by luck.
+    medPolls := busyPolls[N_SAMPLES / 2]
+    debug("  median poll count for a single-sector write: ", udec_(medPolls))
+    if medPolls < 4
+        debug("  *** CANNOT PROVOKE: median is only ", udec_(medPolls), " polls, so there is")
+        debug("  *** no room to abandon partway. REPORT, NOT RESULT -- untested, not refuted.")
     else
-        ceiling := provokeMs - 1
-        debug("  longest measured program time: ", udec_(provokeMs), " ms")
-        debug("  setting the ceiling to ", udec_(ceiling), " ms -- BELOW it, deliberately")
-        sd.debugSetWriteTimeout(ceiling)
-        debug("  ceiling now reads: ", udec_(sd.getWriteTimeout()), " ms")
+        provokeMs := medPolls / 3                       '  abandon about a third of the way in
+        debug("  abandoning after ", udec_(provokeMs), " polls -- roughly a third of the way")
+        debug("  through a typical program, so the card is certainly still busy.")
+        sd.debugSetBusyPollLimit(provokeMs)
+        debug("  poll limit now reads: ", udec_(sd.debugGetBusyPollLimit()))
         debug(" ")
 
-        ' STEP 2 of section 4.3: the driver gives up at the ceiling and drops CS.
+        ' STEP 2: give up mid-program and drop CS -- exactly what the real timeout does.
         debug("  [step 2] issuing the write that will be abandoned mid-program...")
-        status := sd.writeSectorsRaw(SCRATCH_LBA, BURST_SECTORS, @buf)
+        status := sd.writeSectorRaw(SCRATCH_LBA, @buf)
         debug("  [step 2] write returned ", sdec_(status), "  ERROR()=", sdec_(sd.ERROR()), ...
-              "  busy=", udec_(sd.debugGetLastBusyMs()), " ms  timedOut=", ...
+              "  busy=", udec_(sd.debugGetLastBusyMs()), " ms over ", ...
+              udec_(sd.debugGetLastBusyPolls()), " polls  timedOut=", ...
               udec_(sd.debugGetLastBusyTimedOut()))
+
+        ' The knob is cleared IMMEDIATELY, before any follow-up traffic. Steps 4-6 must
+        ' see an ordinary driver, or we would be measuring the knob and not the wedge.
+        sd.debugSetBusyPollLimit(0)
+
         if sd.debugGetLastBusyTimedOut() == 0
-            debug("  >>> THE TIMEOUT DID NOT FIRE. The card finished inside the reduced")
-            debug("  >>> ceiling, so steps 4-6 were never armed. NOT A REFUTATION --")
-            debug("  >>> the provocation simply did not take. Lower the ceiling further.")
+            debug("  >>> THE ABANDONMENT DID NOT FIRE -- the card released inside ", ...
+                  udec_(provokeMs), " polls.")
+            debug("  >>> NOT A REFUTATION. Lower the limit and retry.")
         else
-            debug("  >>> timeout fired as intended. The card is still programming and we")
-            debug("  >>> have just dropped CS. Steps 4-6 are now armed.")
+            debug("  >>> abandoned as intended. The card is still programming and CS has")
+            debug("  >>> been dropped. Steps 4-6 are now armed.")
             debug(" ")
 
-            ' STEPS 4-5: reselect mid-program. The spec says every command is rejected.
+            ' STEPS 4-5: reselect mid-program. Spec 7.2.4 says commands are rejected.
             debug("  [step 4/5] reselecting mid-program with an ordinary read...")
             status := sd.readSectorRaw(SCRATCH_LBA, @buf)
             debug("  [step 5] read returned ", sdec_(status), "  ERROR()=", sdec_(sd.ERROR()))
-            ' Pre-registered, so the reading is not chosen after the fact.
             if status == -3
                 debug("  >>> *** -3 E_BAD_RESPONSE -- EXACTLY WHAT SECTION 4.3 PREDICTS. ***")
                 debug("  >>> The command was rejected because we reselected a busy card.")
                 debug("  >>> THE MECHANISM IS CONFIRMED, AND THE WEDGE IS OURS.")
             elseif status < 0
                 debug("  >>> failed with ", sdec_(status), ", NOT the predicted -3. The card")
-                debug("  >>> is unhappy but by a different route -- report the code verbatim.")
+                debug("  >>> is unhappy by a different route -- report the code verbatim.")
             else
                 debug("  >>> *** THE READ SUCCEEDED. SECTION 4.3 IS INCOMPLETE. ***")
                 debug("  >>> Reselecting mid-program did NOT reject the command here, so")
-                debug("  >>> the premature timeout alone does not manufacture the wedge.")
-                debug("  >>> That is a real finding and it weakens the mechanism claim.")
+                debug("  >>> abandonment alone does not manufacture the wedge. That is a")
+                debug("  >>> real finding and it weakens the mechanism claim.")
             debug(" ")
 
             ' STEP 6: does init recover, or is a power cycle required?
@@ -239,14 +284,14 @@ PUB go() | idx, status, worst, best, total, nTimedOut, burstMs, burstPolls, ceil
             elseif status < 0
                 debug("  >>> re-init failed with ", sdec_(status), " -- report verbatim.")
             else
-                debug("  >>> *** RE-INIT RECOVERED THE CARD. *** The wedge is transient")
-                debug("  >>> here, not terminal, which is itself worth knowing: it says")
-                debug("  >>> the driver could recover instead of returning -6 and stopping.")
+                debug("  >>> *** RE-INIT RECOVERED THE CARD. *** The wedge is transient here,")
+                debug("  >>> not terminal, which matters: it says the driver could recover")
+                debug("  >>> instead of returning -6 and stopping.")
 
-        ' Always restore, and restore what this card actually had.
+        sd.debugSetBusyPollLimit(0)
         sd.debugSetWriteTimeout(origCeiling)
         debug(" ")
-        debug("  ceiling restored to ", udec_(sd.getWriteTimeout()), " ms")
+        debug("  poll limit cleared; ceiling restored to ", udec_(sd.getWriteTimeout()), " ms")
 
     debug(" ")
     debug("  *** IF THE CARD IS WEDGED, POWER-CYCLE BEFORE THE NEXT RUN. ***")
