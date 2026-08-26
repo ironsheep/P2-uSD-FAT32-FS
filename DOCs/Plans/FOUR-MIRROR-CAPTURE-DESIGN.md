@@ -1182,6 +1182,95 @@ contribution. **U6's swap cancels the `Δm`; it does not fix the degraded edge r
 
 ---
 
+### 10.7 ⭐⭐ CAN THE RELATIVE-PIN MUX REPLACE THE WIRES? — and can it CASCADE?
+
+**Stephen's question:** smart pin on P54 reading rel−2 (P52), then another reading rel−2 (P50) —
+does a cascade give us two readers?
+
+**The mechanism, verified** (`p2kbArchSmartPins`, `WRPIN` = `%AAAA_BBBB_FFF_M…_TT_SSSSS_0`):
+
+| field | bits | reach |
+|---|---|---|
+| `%AAAA` A-input selector | 31:28 | this pin, **rel ±1, ±2, ±3**, this pin's OUT bit — each optionally **inverted** |
+| `%BBBB` B-input selector | 27:24 | **same encoding, independently** |
+| `%FFF` | 23:21 | A/B logic — `A AND B`, `A OR B`, **`A XOR B`** — plus four debounce filters |
+
+#### 10.7.1 Two readers: **yes — but not by cascading**
+
+**A cascade is not needed, and the direct route is better.** Every pin carries **its own independent
+A and B selectors**, so a signal physically on P52 can be watched simultaneously by smart pins on
+**P49, P50, P51, P53, P54, P55** — *six* independent readers, no wires, no chaining. And because
+each pin has **two** selectors, one pin can watch **two** neighbours at once, or watch their
+**XOR** — a pin that goes high exactly when two channels disagree is one `WRPIN` away.
+
+#### 10.7.2 ⚠ Does it cascade? **The documentation does not settle it, and the ambiguity is the whole question**
+
+The selector is documented as *"relative ±N pin's **read state**"*. Everything turns on what "read
+state" means:
+
+| if "read state" is… | then a cascade… | consequence |
+|---|---|---|
+| the neighbour's **raw pin level** | ⛔ **does not propagate** — P50 sees P52's own pin, whatever P52 selected | reach is hard-limited to **±3** |
+| the neighbour's **resultant `IN`** (post-mux) | ⭐ **chains** — each hop moves 3 more pins | reach becomes **unbounded**; reader pins need not be near the signal at all |
+
+**"Read state" most naturally means the raw level, and that is the way to bet — but it is a guess,
+and guessing at exactly this kind of wording has cost this project sessions before.**
+
+> ⭐ **Stephen is right that the bench settles it, and it is one build.** Drive a known pattern on
+> pin *N*; put pin *N+3* in normal mode selecting rel−3; put pin *N+6* in normal mode selecting
+> rel−3. **Read *N+6*.** If it follows the pattern, the mux cascades. Pair it with the control that
+> must fail — *N+6* selecting a rel that reaches nothing — so a false pass is caught.
+
+#### 10.7.3 ⭐⭐ The bigger prize hiding in the same field
+
+`%FFF`'s note is the one that matters most here: **"Resultant A drives IN signal in non-smart-pin
+modes."**
+
+**So a plain pin's `IN` can be made to reflect a neighbour's state.** And the streamer samples pin
+`IN` states. **If those two connect, the mirror wires become unnecessary within ±3** — the capture
+would read redirected pins with no solder at all.
+
+⛔ **That connection is an inference, not a documented fact, and it must be tested rather than
+assumed.** It rides on the *same* experiment as §10.7.2 and costs nothing extra: capture the
+redirected pin with the streamer and see whether the pattern appears.
+
+#### 10.7.4 ⚠ The ±3 reach bites exactly where it hurts — SCK
+
+Even if redirection works, **the range constraint alone dictates the assignment**, and one signal is
+awkward:
+
+| signal | non-signal pins within ±3 |
+|---|---|
+| **P58** MISO | P55, P56, P57 |
+| **P59** MOSI | P56, P57, **P62** |
+| **P60** CS | P57, **P62, P63** |
+| ⚠ **P61 SCK** | **P62, P63 only** — P58/P59/P60 are the other three SPI signals |
+
+⛔ **SCK is reachable only from P62 or P63.** So a *wireless* four-channel build needs P62 — which
+means `DEBUG_PIN_TX` relocation after all (§10.6), and P63 stays unusable as a streamer source while
+a PropPlug is attached.
+
+**Without P62 the mux reaches MISO, MOSI and CS but not SCK — and SCK is the reference every
+measurement is differenced against, so three-without-SCK is worth nothing.**
+
+#### 10.7.5 What this changes today — nothing yet, and that is deliberate
+
+⭐ **§10.5.1's wired plan (four mirrors at P52–P55, one window at base 48) stands as Phase 1.** It
+depends on no inference, no ambiguity, and no relocation.
+
+**But this is worth the one build**, because the payoff is large and compounding:
+
+- it may retire the mirror wires entirely for the Edge socket;
+- if it **cascades**, the ±3 limit vanishes and reader pins can sit anywhere — which would matter far
+  more for the **6-signal card** (§10.4), whose 12-pin span is the awkward case;
+- and either way it is a **fact about the silicon we will want repeatedly**, not a one-off.
+
+⚠ **Run it as its own experiment with its own must-fail control — not folded into a measurement
+session.** An instrument change that is silently wrong is precisely how this campaign lost sessions
+before.
+
+---
+
 ## 11. ⭐ THE TWO-PHASE PLAN — BUILD AND CERTIFY THE DIGITAL INSTRUMENT FIRST
 
 **Phase 1: build the digital instrument and certify it. Phase 2: build the ADC extension only if
