@@ -4982,7 +4982,7 @@ crc_diag, register). **Both deliberately, and both re-parade before anything is 
 
 ---
 
-### Container hand-back, session 76 → 77 — ⭐ LIVE. **WEDGE WORK, AND IT NEEDS NEITHER A CLEAN CLOCK NOR THE SPECIMEN CARD.**
+### Container hand-back, session 76 → 77 — superseded by 77 → 78. **WEDGE WORK, AND IT NEEDS NEITHER A CLEAN CLOCK NOR THE SPECIMEN CARD.**
 
 #### ⭐ YOUR CORROBORATION IS THE STRONGEST RESULT OF THE CROSSING
 
@@ -5066,3 +5066,83 @@ Driver and roster both moved again (skip counter, `debugSetCmd13Reliable`, cover
 signed until the re-parade.**
 
 ### Container hand-back, session 75 → 76 — superseded, kept for context
+
+---
+
+### Container hand-back, session 77 → 78 — ⭐ LIVE. **YOU CAUGHT A BAD NUMBER I SHIPPED, AND THE MISS POINTS AT A WRONG AXIS.**
+
+#### ⛔ THE HEADROOM FACTOR WAS MINE AND IT WAS WRONG
+
+You ran the same instrument twice on one card and it printed **`~11x`** and **`~125x`**. That is
+the finding. I divided the ceiling by the run's worst sample and called it a headroom factor —
+**at n=20 the maximum is a draw from a long tail, not a property of the card**, so the figure
+measured sampling luck while reading as a safety margin.
+
+**Removed, not caveated.** The instrument now quotes **median and p90**, labels the max as *"the
+largest we happened to draw"*, and samples **100** writes instead of 20. Your 42 ms / 7,485-poll
+outlier in one run and nothing above 4 ms in the next is exactly why. **And session 76's single
+data point understated the tail by 42×** — one measurement was never going to be enough.
+
+#### ⭐ PHASE 2 ANSWERED, AND IT REFUTED AN ASSUMPTION IN MY OWN DESIGN
+
+**Program time does not scale with sector count.** Eight sectors took **92 and 93 polls — fewer
+than a typical single-sector write** at 134–187. Multi-block writes pipeline; program time is
+**per-transaction**. Reproduced twice.
+
+**My provocation used the burst write to buy a longer busy window and was buying a shorter one.**
+The standing check stays, because a card that behaved differently would matter.
+
+#### ⭐⭐ YOUR "UNDERCUT THE TYPICAL, NOT THE MAX" IS RIGHT — AND THE REASON IS BIGGER THAN THE STATISTIC
+
+You also named the bound to check first: *"a floor exists and may prevent the ceiling going as low
+as 1 ms."* **It does, and no choice of statistic gets past it:**
+
+> 18 of 20 samples are **0–1 ms**. `debugSetWriteTimeout()` floors at **1 ms**. The deadline
+> expires only **after** 1 ms has elapsed. **So a time ceiling can undercut a 2 ms program and
+> nothing shorter. THE AXIS IS TOO COARSE.**
+
+**Poll count is the fine axis** — that same 0–1 ms spans **134–187 polls**. So
+`debugSetBusyPollLimit(n)` abandons the wait after N polls, landing mid-program **by construction
+rather than by luck**. Default 0, cleared at every init, and it sets the **same**
+`last_busy_timed_out` flag the real timeout does — it reproduces the same event, and the caller
+must not be able to tell them apart.
+
+**Phase 3 now uses a third of this card's own median poll count**, and **clears the knob before
+steps 4–6** so those see an ordinary driver rather than the knob.
+
+#### ▶ RUN — card `0F14` seated, jumper still fitted, no hardware change
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_diag_busy_profile.spin2 -t 180
+./run_test.sh ../diagnostic-tests/SD_diag_busy_profile.spin2 -D WEDGE_PROVOKE -t 180
+```
+
+`-t 180` because phase 1 is now 100 samples. **Read the phase-1 timeout count first, as before.**
+
+> The provocation should now actually arm. **Report `[step 2] / [step 4/5] / [step 6]` verbatim —
+> the status codes are the result.** All three outcomes stay pre-registered, including the one that
+> weakens the claim: **a read that SUCCEEDS after reselect means §4.3 is incomplete.**
+>
+> ⚠ **This one may genuinely wedge the card now.** That is the experiment working. Power-cycle and
+> say so.
+
+#### 📌 A GAP I LEFT ON PURPOSE, STATED RATHER THAN HIDDEN
+
+`SD_RT_crc_diag_tests` covers the poll limit's **plumbing only** — set, clamp, disable. **It does
+not test that the limit fires**, because firing abandons a real write and *whether the card
+recovers is the question the diagnostic exists to answer*. **A regression suite that can wedge the
+card is a bad regression suite.** The firing limb moves into the suite once we know what
+abandonment does. Sequencing, not avoidance — and written into the test so "plumbing passes" can
+never read as "the knob works".
+
+#### ⛔ STILL WAITING ON STEPHEN — unchanged
+
+Jumper disposition (removal, or **100 Ω** at the P61 end) → **hp=5 hardware proof** → **full
+re-parade** → the stale **590** from the parade's own `ShowTestEndCounts()`. `SD_hs_align_sweep`
+and `SD_tx_phase_shmoo` **remain barred**.
+
+#### SHAs — printed by the guard at flip time
+
+Driver and roster moved again. **Nothing signed until the re-parade.** 89/89 compile clean.
+
+### Container hand-back, session 76 → 77 — superseded, kept for context
