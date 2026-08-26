@@ -1933,3 +1933,307 @@ capability. Whatever the seams say must come out as a **rule**, a **runtime self
 table (rejected). What the seam axis adds is that **a self-calibration would be measuring the wrong
 thing if it swept phase alone** — a pad sweep scored on `$AA` cannot distinguish a correct pad from
 one that is a whole bit out.
+
+---
+
+## 15. ⭐⭐ THE FOUR-WIRE RIG — the whole conversation, both directions, one timebase
+
+**Added 2026-08-26, session 91.** §14 established *which* edges matter. This section is the
+instrument that can actually see them, and it is a different class of thing from what §2–§11
+designed. **The four-mirror harness stops being a phase probe and becomes a bus decoder.**
+
+### 15.1 What changed, and what it retires
+
+| standing position | status |
+|---|---|
+| §10.7.3 / §11.6.3-3 — *"exactly ONE signal needs a mirror: SCK; the other three are readable on their own pins"* | ⛔ **RETIRED.** True for the burst interior only. `sp_transfer_8()` runs `WXPIN`/`WYPIN`/`DRVL` on MOSI and `WXPIN`/`AKPIN`/`DIRH` on MISO **on every byte**, so through S1, S2, S5 and S6 both carry live smart pins and the direct reads of P58/P59 are corrupted exactly as SCK's is. The verdict did not become wrong — **§14 moved the scope to the seams, where it does not hold** |
+| §10.5.1's 4-wire plan, *"over-specified by 3 wires"* | ✅ **REINSTATED**, and now the minimum rather than the maximum |
+| §10.7's neighbour-routing schemes | ⚠ **partly revived** — see §15.5. Dead for capture, alive at the landing pads |
+| §9.5.2's P52–P55 allocation | ⚠ **superseded** by §15.2's mapping, which is better for a reason §9.5.2 did not consider |
+
+### 15.2 The harness
+
+```
+   P58 (MISO) ──100Ω──▶ P48        card → P2      what the card SENDS
+   P59 (MOSI) ──100Ω──▶ P49        P2 → card      what the card is TOLD
+   P60 (CS)   ──100Ω──▶ P50        P2 → card      what the card is TOLD
+   P61 (SCK)  ──100Ω──▶ P51        P2 → card      what the card is TOLD
+
+   capture base 48.  Resistor at the SOURCE end, as on the existing P61→P57 stub.
+```
+
+⭐ **A constant −10 translation, and that is the point.** Three properties fall out of the offset
+being constant that do not fall out of any other mapping:
+
+1. ⭐⭐ **Equal-length stubs.** All four wires span the same physical distance, so they carry the
+   same delay. **Channel-to-channel differentials are only trustworthy if the stubs match** — and
+   this is what makes the whole differential method valid rather than merely convenient.
+2. **No crossovers.** A straight parallel harness, which is also the lowest-coupling geometry.
+3. **Trivial channel↔pin map**: capture bit *k* is bus pin `58+k`. No decoder table, and **no repeat
+   of the "hunt for which channel saw the bus"** that today's transcripts perform (`busiest ch=`).
+
+**Power domain:** P48–P51 is exactly `VIO_48_51` — one silicon group (§9.5.2). The ADC pass
+therefore works without rearrangement: **MISO (P48) is the measurand and SCK (P51) is the P2-driven
+known-level control, on the same ruler.** `MISO′` — §9.5.1's droop second tap — needs no fifth wire:
+**re-plug the CS stub onto the MISO net for the level pass**, since CS is irrelevant while measuring
+levels.
+
+### 15.3 ⭐⭐ What the landing pads see — and the one precision to hold
+
+**The wire presents the pad value.** It is indifferent to what is driving the source — smart pin or
+streamer — so one landing pad serves every regime. That is the property §14 needs and the property
+the direct pins cannot offer.
+
+And the four together are **both limbs of the conversation**: three P2 outputs (what the card is
+told) and one card output (what it says back), on one timebase, at one place.
+
+⚠ **The precision, and it must not be lost in the write-up.** The stubs tap the **P2 end** of each
+net. This is *what the P2 launched* and *what the card returned* — **not** what the card's input pin
+saw, which is downstream of the trace, the socket and the card's own threshold, and which the Edge
+socket cannot be probed for.
+
+⭐ **The gap is smaller than it sounds, because MISO says what the card DID about it:**
+
+| P2 launched | card answered | fault localises to |
+|---|---|---|
+| well-formed | correct | — |
+| well-formed | wrong | **the net or the card** |
+| malformed | anything | **us** |
+
+**That discriminator has never existed on this project.** Every conclusion about a card to date has
+been drawn from the *outcome* of a transaction — a status code, a CRC result, whether data came back
+shifted — never from the conversation itself. This is the both-limbs shape of
+[[feedback_measure_both_limbs_before_shipping]] applied to the bus.
+
+### 15.4 ⭐⭐ It is a protocol decoder now
+
+SCK + MOSI + MISO + CS is exactly the set required to reconstruct **every byte in both directions**:
+command, R1, tokens, data phase, CRC, data-response, busy. Sampling margin is ample — 14 samples per
+SCK cycle at hp=7, 8 at hp=4.
+
+**Four things that unlocks, in order of value:**
+
+1. ⭐⭐ **Framing stops being inferred.** §14.2: the card counts clocks from CS assertion and frames
+   on 8-clock boundaries. With CS *and* SCK on one timebase the running edge count from the CS fall
+   is directly available — **§14.4 rank 1, delivered.** A decoder that finds a byte boundary off a
+   multiple of 8 from CS **is** an index-error detector, and it is **false-negative-only**: a
+   decoder that cannot parse says so; it cannot invent a clean transaction. The position-stamped
+   sector (§14.9-B) remains worth having as an independent check, but stops being the only route.
+2. ⭐⭐ **§14.7.1's 5.5% gets its attribution.** We measured 138 idle SCK cycles per byte but cannot
+   currently say *which* bytes. Decoded, each is named: driver polling `$FF`, or card holding busy.
+   **That separates our Spin2 overhead from the card making us wait** — which is precisely the
+   census's open question (#115: clock-invariant is normal, *growing* is poll pressure and ours).
+   It converts a rate into an attribution.
+3. ⭐ **The wedge becomes observable.** §4.3 / §7.4 has been chased entirely by intervention. With
+   CS, SCK and MISO together, the card asserting busy and the exact CS motion relative to it are
+   both visible — **§14.4 rank 5**, and the first direct look at a defect we have only ever poked.
+4. **Every response byte becomes visible**, not only the one `diag_last_token` happens to retain.
+
+### 15.5 ⭐ THE GAP-2 EXEMPTION — neighbour observers work at the landing pads
+
+GAP-2 asks whether neighbour-routing reads a pin that has a **live smart pin** on it. That is the
+hard case — it is why session 90's rig watched P61's live `P_TRANSITION` — and it is still
+confounded.
+
+⭐ **On a landing pad the question does not arise.** The landing pad is a plain pin: no smart pin, no
+`IN` flag, just a pad carrying a voltage. Neighbour-routing a *plain* pad is the easy case that
+§10.7.1a already records as working — it is how `EDGE_COUNTER` operates. **Observers at the landing
+pads are available today, with no dependency on GAP-2 closing.**
+
+They deliver **smart pins, not capture channels** — mux→streamer remains inert (session 71). That is
+not a downgrade, because a smart pin has one property the capture never will:
+
+| | capture | neighbour smart pin |
+|---|---|---|
+| resolution | 1 sysclk, per edge | aggregate (counts, periods) |
+| duration | bounded by hub RAM | **unbounded — the whole transaction, and a write's busy period too** |
+| buffer | hub | none |
+
+⭐ **The highest-value single observer is on SCK's landing pad (P51),** because SCK is the one signal
+whose *source* can never be captured — `P_TRANSITION` is live for the entire transaction and can
+never be disabled. A counter there re-measures the 4,736 budget **continuously, across the whole
+transaction**, as a standing gate rather than a one-off.
+
+**Reach:** the mux spans ±1..3. From below, P45/P46/P47 reach P48/P49/P50 but **cannot reach P51**
+(P47+4 is out of range), so SCK's observer must sit at **P52** — inside a 16-pin window, costing one
+capture channel. Three below plus one above covers all four.
+
+### 15.6 ⛔ RATE IS ALREADY MAXED — depth and channels are the levers
+
+**There is no capture rate to improve.** The instrument runs `SETXFRQ $8000_0000` = **1 sample per
+sysclk**, which §3 documents as the ceiling (`p2kbArchNcoTiming`). The three real levers:
+
+| lever | mechanism | ceiling |
+|---|---|---|
+| **depth** | bigger buffer + `XCONT` chaining | hub RAM |
+| **channels** | `X_8P_4DAC2_WFBYTE` → `X_16P_2DAC8_WFWORD` (`$F000_0000`) | 16 pins, 2 bytes/sample |
+| **effective resolution** | **vary sysclk** (§5.2) — the only thing that beats 1-sysclk quantization, and M1's zero spread proves averaging cannot | — |
+
+**Chaining, verified:** `WRFAST D[13:0]` is block size in 64-byte units with **`0 = max` (16,384
+blocks = 1 MB)**, so the hub side imposes no wrap. One streamer command caps at **65,535 samples**
+(count is bits[15:0]). `XCONT` buffers the next command to *"execute on final NCO rollover,
+**continuing phase**"* — seamless. Pattern: `XINIT`, `XCONT`, then loop `WAITXMT` / `XCONT`.
+
+⭐ **Bonus:** `$F000_0000` has no bits set in [22:17], so the `AMBIGUOUS-1` mode/base overlap that
+cost a session **does not exist in 16-pin mode**. `modeFor()`'s forcing should be kept regardless.
+
+#### 15.6.1 ⭐ What 512 KB actually buys
+
+| sysclk | read | 8-pin | 16-pin |
+|---|---|---|---|
+| 350 | 217,944 sysclks | **213 KB — 42% of hub** | 426 KB — 83% |
+| 250 | 174,312 | 170 KB — 33% | 340 KB — 67% |
+| 200 | 152,720 | 149 KB — 29% | 298 KB — 58% |
+
+✅ **A whole read fits, at every rate, in both modes.** 8-pin at 350 MHz leaves 58% of hub free;
+16-pin at 350 leaves 17%, which is tight but real.
+
+⛔ **A whole WRITE does not fit, and never will.** The programming busy period is the problem:
+
+```
+write data phase  (hp=7)   =  57,344 sysclks =   56 KB      fits easily
+programming busy  1 ms     = 350,000 sysclks =  342 KB      fits, barely, alone
+programming busy  5 ms     = 1,750,000       = 1,709 KB     ⛔ 3.3x hub
+```
+
+⭐ **So the write side forces a variable-rate capture**, and that shapes the instrument:
+
+- full rate through command, token, data phase, CRC and the data-response token;
+- **decimate through busy** — `SETXFRQ` to a slow rate and `XCONT`, since busy is a level, not an
+  edge, and needs only enough resolution to timestamp its onset and release;
+- full rate again for the release and the trailing clocks.
+
+⚠ **Changing `xfrq` between chained `XCONT` commands is a GATE, not an assumption.** It is the one
+mechanism here with no precedent in this project, and §15.11 registers it as such. The fallback if
+it fails is two triggered captures — data phase, then busy release — which costs the continuous
+timebase across busy but nothing else.
+
+### 15.7 ⭐⭐ THE EDGE INVENTORY — a READ, end to end
+
+Every edge pair that matters, in transaction order. **"Knob" names what in the driver could change
+if the reading is wrong.**
+
+| # | edge pair | regime | what it measures | knob |
+|---|---|---|---|---|
+| R1 | **CS↓ → first SCK↑** | Spin2→smartpin | setup; **origin of the card's byte frame** (§7.2) | CS sequencing |
+| R2 | SCK↑ → MOSI transition, CMD17 | smartpin TX | **phase cell 1** (see §15.9) | — |
+| R3 | SCK↑ → MISO transition, R1 | smartpin RX | **phase cell 2**; card launch delay | `miso_wxpin` |
+| R4 | **last SCK of byte *n* → first SCK of byte *n+1*** | poll loop | ⭐⭐ `t_gap` — **measured 17.3×, 5.5% efficiency** | ⭐⭐ **PASM poll loop** |
+| R5 | MISO `$FF`→`$FE` | poll | token detection latency | — |
+| R6 | **last poll SCK → first burst SCK** | S3 | ⭐ `t_entry` — the 5 diagnostic Spin2 statements | move diags out |
+| R7 | `pinclear`/`pinf` → card driving | S3 | ⚠ **MISO float window** — a level question, not timing | §9 ADC pass |
+| R8 | `DIRH _sck` → first SCK↑ | S4 | launch alignment; the Phase-1.5 rule | — |
+| R9 | ⭐⭐ **first SCK↑ → streamer's first sample**, in **whole bits** | S4 | ⭐⭐ **INDEX** — invisible to every phase measurement | `effectiveAlignDelay()` |
+| R10 | SCK↑ → MISO transition, burst | S4 streamer RX | **phase cell 3**; M1 = **10.000 sysclks, zero spread** | `align_delay` |
+| R11 | last streamer sample vs last SCK transition | S5 | exit skew. Read path safe *by construction* (`align_delay+2` late) — **unverified** | — |
+| R12 | **last burst SCK → first CRC SCK** | S5 | `t_exit` — 8 Spin2 statements | move diags out |
+| R13 | `WRPIN`/`WXPIN`/`pinh` vs SCK state | S5 | ⚠ smart-pin rebuild under a clock nothing waits for | explicit wait |
+| R14 | last CRC SCK → CS↑ | S6 | spec: ≥8 clocks after last data block — **the 16 CRC clocks satisfy it** | — |
+| R15 | **CS↑ → next CS↓** | S6 | ⭐ reselect interval — **the wedge's own variable** | reselect policy |
+
+### 15.8 ⭐⭐ THE EDGE INVENTORY — a WRITE, end to end
+
+| # | edge pair | regime | what it measures | knob |
+|---|---|---|---|---|
+| W1 | CS↓ → first SCK↑, CMD24 | Spin2→smartpin | frame origin | — |
+| W2 | SCK↑ → MISO, R1 | smartpin RX | R1 latency | — |
+| W3 | SCK↑ → MOSI, `$FE` token | smartpin TX | **phase cell 1** immediately before the handover | — |
+| W4 | `pinclear`/`pinl` → first burst SCK | S3-write | ⚠ **MOSI is held LOW** through this window | — |
+| W5 | ⭐⭐⭐ **first SCK↑ vs streamer's first driven bit** | S3-write | ⭐⭐⭐ **THE most important edge pair in the driver.** §14.11 **P4** predicts `tx_wypin_early` puts the first SCK edge at tick `hp` while `XINIT` lands near `tx_pad+6` — **the card would clock in a zero we never sent.** `$AA` cannot show it | ⭐⭐ `tx_wypin_early`, `effectiveTxAlignDelay()` |
+| W6 | SCK↑ → MOSI transition, burst | S4 streamer TX | **phase cell 4** — the cell the hp=5 cliff lives in | `tx_align_delay` |
+| W7 | last streamer bit vs last SCK | S5-write | exit skew — **NOT safe by construction here**; `XINIT` precedes `WYPIN` in the shipped order | — |
+| W8 | burst end → CRC bytes | S5-write | MOSI smart-pin rebuild | — |
+| W9 | CRC → **data-response token** | smartpin RX | `$05` accepted / `$0B` CRC error / `$0D` write error | — |
+| W10 | ⭐ response → **busy onset** (MISO↓) | — | how promptly the card commits | — |
+| W11 | ⭐ **busy release** (MISO↑) | — | programming time, **per card** — the number the roster wants | — |
+| W12 | busy release → 8 trailing clocks | — | spec: *"8 clocks after the CRC status token"* — ⚠ **never verified in this driver** | trailing-clock policy |
+| W13 | trailing → CS↑, and CS↑ → next CS↓ | S6 | ⭐ **the wedge, exactly**: §4.3 reselect-during-programming → `-3` | reselect policy |
+
+⭐ **W5, W7 and W13 are the three that can change shipped driver code**, and none of them has ever
+been observed.
+
+### 15.9 ⭐⭐ THE FOUR PHASE CELLS — and the test that has never been possible
+
+Bit phase is not one quantity. It is **four**, one per (direction × mechanism):
+
+| cell | signal | driven by | appears in | measured? |
+|---|---|---|---|---|
+| **1** | MOSI | smart pin `P_SYNC_TX` | commands, `$FE`, CRC | ⛔ never |
+| **2** | MISO | smart pin `P_SYNC_RX` | R1, tokens, CRC, response | ⛔ never |
+| **3** | MISO | **streamer RX** | read burst | ✅ M1 — 10.000 sysclks, zero spread |
+| **4** | MOSI | **streamer TX** | write burst | ⛔ never directly; inferred from the pad sawtooth |
+
+⭐⭐ **Cells 1 and 3 are the same wire in two regimes. So are 2 and 4's counterparts.** With four
+mirrors, **all four cells appear in a single capture** — so *"there should be no difference between
+streamer and smart pin other than timing"* stops being an assumption and becomes a **within-capture,
+within-pin differential**, which is the strongest form of that test available.
+
+**Three ways it could be false, all of which this rig catches:**
+
+- **drive strength** — `pinclear()` leaves `WRPIN = 0` (default drive); `spi_tx_mode` is
+  `P_SYNC_TX | P_OE`. Different drive → different edge rate → a shifted crossing through a fixed
+  Schmitt threshold (§4.2);
+- **a float window** at the MISO teardown (R7) — a **level** difference, not a timing one, and only
+  the §9 ADC pass can settle it;
+- **a handover glitch** on MOSI (W4), currently invisible because MOSI's direct pin is corrupted in
+  the regime either side of it.
+
+### 15.10 What this finally makes answerable
+
+| question | why it was stuck | what the rig gives |
+|---|---|---|
+| **high-speed vs standard** | four `E_IO_ERROR` exits all return −7 and are indistinguishable from outside (task #111) | the CMD6 exchange **decoded** — which stage, and what the card actually returned |
+| **the banding** | bands are pass/fail maps of *which pad passes*; no reading measures *where centre is* (BITCENTER brief) | the four phase cells at each hp rung → the `pad ≡ −6 (mod hp)` sawtooth tested against **observed phase**, not against pass/fail |
+| **card differences** | M5 underpowered; launch delay known for exactly one card | M1 per card, plus W11 programming time and R3 R1-latency — three independent per-card axes from one capture |
+| **the wedge** | intervention only; premise already refuted once | R15/W13 observed directly against MISO busy |
+| **the residual** | one fitted number (#115) | decomposed into R4 + R6 + R12 + card latency, **and attributed** by decode |
+
+### 15.11 ⭐ CERTIFICATION GATES FOR THE NEW RIG
+
+Nothing below is believed until these pass. Following §11.2, and per Stephen's standing rule that
+**new verification code must be capable only of false negatives.**
+
+| # | gate | pass condition |
+|---|---|---|
+| **G1** | reproduce the known answer | **4,736 SCK rises/sector** on the P51 landing pad |
+| **G2** | ⭐ **stub transparency, at the new location** | ⛔ session 74 measured this at **P55** and it has never been re-measured. Must be re-run for **all four**, and the MISO stub specifically — it is the only one tapping a **card-driven** net (§4.5) |
+| **G3** | ⭐⭐ **mirror ≡ direct** | 16-pin window, **CS is the reference**: the only signal with no smart pin at either end, so mirror and direct are both always clean. Their difference **is** the stub delay |
+| **G4** | wrong-base must FAIL | `-D WRONG_BASE`, as today |
+| **G5** | ⭐ **decode round-trip** | the decoder must reproduce the driver's own known command bytes. A decoder that cannot parse must **say so**, never emit a plausible transaction |
+| **G6** | ⭐ **`XCONT` chain seamlessness** | a chained capture across a command boundary must show **no discontinuity** in the SCK grid at the seam |
+| **G7** | ⭐⭐ **mid-chain `SETXFRQ`** | the variable-rate write capture (§15.6.1). **No precedent in this project — treat as most likely to fail.** Fallback: two triggered captures |
+| **G8** | four-stub loading | the bus must behave identically with four stubs as with one. ⚠ Four taps now, one on a card-driven net |
+| **G9** | landing-pad neighbour | a counter on P52 reading P51 (rel−1, **plain** pad) must return **4,736** — the GAP-2 exemption, tested on the easy case |
+
+⚠ **G3 also settles §10.7.4's open P62/P63 TX-vs-RX record discrepancy for free**, since the 16-pin
+window at base 48 spans them: whichever channel carries serial traffic during a `debug()` is TX.
+
+### 15.12 ⛔ What it still cannot do
+
+§4 stands, narrowed only where §9 narrows it:
+
+- **no amplitude axis** in the digital pass — R7's float window and any marginal high need the ADC
+  pass, and a mirror cannot be digital and ADC in the same instant;
+- **rise and fall are timed at different voltages** (1.65 V / 1.35 V) — width measurements carry an
+  unmeasurable bias; rise-to-rise differentials do not;
+- **1-sysclk quantization**, and **M1's zero spread forecloses beating it by averaging** — only
+  varying sysclk narrows it;
+- **the card's own input pin is not observable**, and the Edge socket is not probeable (§15.3);
+- **a whole write does not fit in hub** (§15.6.1) — variable rate or two captures, either way.
+
+### 15.13 ⭐ THE SHAPE OF THE WORK
+
+Two phases, and the split is **build the thing / use the thing**:
+
+**Phase A — build and shake out the instrument.** Four-wire harness, 16-pin certify pass, 8-pin
+production mode, `XCONT` chaining to whole-transaction depth, variable-rate write capture, the
+decoder, and G1–G9. **Nothing is measured until this passes.**
+
+**Phase B — build each measurement, shake it out, then characterize.** The edge inventories of §15.7
+and §15.8 are the work-list, **ordered by driver consequence, not by transaction order** — W5, R9,
+R4 and W13 first, because those four are the ones that can change shipped code. Then a card set
+chosen to *exhibit* the differences rather than to cover the drawer.
+
+⭐ **Production runs are 8-pin at base 48; 16-pin is a certification mode.** The decode needs exactly
+four channels, so 8-pin carries the science at half the bandwidth and twice the depth per byte, with
+P52–P55 free for the SCK observer and driver-toggled seam markers. **Certify wide, run narrow.**
