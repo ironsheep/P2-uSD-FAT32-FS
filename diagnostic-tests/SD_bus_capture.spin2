@@ -317,7 +317,7 @@ DAT
     expBytes    BYTE    CMD17_OPCODE, $00, $00, $5A, $5A
 
 
-PUB go() | status, hp, sckBit, csBit, mosiBit, misoBit, csIdx, period, nOk, nFail
+PUB go() | status, hp, sckBit, csBit, mosiBit, misoBit, csIdx, period, nOk, nFail, jumpBefore, jumpAfter, jumpHi, jumpLo
 
     waitms(50)
     debug(" ")
@@ -493,49 +493,177 @@ PUB go() | status, hp, sckBit, csBit, mosiBit, misoBit, csIdx, period, nOk, nFai
     ' Safety: TT=%00 throughout. p2kbArchSmartPins, non_dac_smart_pin_modes: "x0 = disabled
     ' regardless of DIR", and which_modes_need_p_oe lists counters under "not_needed". DIRH
     ' enables the counter WITHOUT enabling output. These observe and cannot drive.
-    ' *** THE CONTROL IS A SECOND BUILD, NOT A SECOND PIN. THAT IS THE BOARD FIX. ***
-    ' Stephen is set up on a P2-EC32MB, whose PSRAM occupies the upper pins -- P56/P57
-    ' among them. Aiming counters there would have put smart pins on the PSRAM bus.
+    ' *** THE BENCH INVERTED MY PIN ROLES, AND ITS DATA REHABILITATES P62. ***
     '
-    ' Rather than encode a board-specific pin map I cannot verify (P2KB carries no
-    ' board-level allocation, and guessing one is how this front lost sessions before),
-    ' THE DEPENDENCY IS REMOVED FROM THE CRITICAL PATH ENTIRELY. P63 is the PropPlug pin
-    ' on BOTH board variants, and it reaches SCK at rel-2 AND CS at rel-3. So the control
-    ' runs as a SECOND BUILD of the same instrument, on the same one pin, on any board.
-    ' Nothing is lost: the two numbers were never needed in the same transcript, only in
-    ' the same seating.
+    ' I told the bench "P62 is the DEBUG TX pin; the host drives P63 (RX)". *** THAT IS
+    ' BACKWARDS, AND SESSION 73 PROVED IT BY DESTROYING ITS OWN TRANSCRIPT. *** Configuring
+    ' a counter on P63 turned the output to mojibake at exactly the setup line and it never
+    ' recovered; only the pin carrying P2 -> host serial can do that. P63 IS THE TX LINE.
     '
-    ' P62 stays excluded on every board -- it is the DEBUG TX pin, and every debug() call
-    ' reconfigures it, which is what returned exactly zero in session 72.
-#ifdef COUNT_CS
-    startCounter(63, $5000_0000)                '  rel-3 -> P60 CS    <<< THE CONTROL RUN
-    debug("  *** CONTROL RUN: P63 -> CS (rel-3, AAAA %0101), mode %01110, silicon.")
-    debug("  *** CS is PLAIN GPIO -- no smart pin on it, ever -- and rises once per")
-    debug("  *** transaction on deselect. EXPECT A SMALL NON-ZERO COUNT, ~1 per read.")
-    debug("  *** A REAL COUNT HERE PROVES THE COUNTER MECHANISM IS ALIVE, which is the")
-    debug("  *** one thing session 72's exact zero could not establish. Pair this run")
-    debug("  *** with the default (SCK) run from the SAME SEATING and read them together:")
-    debug("  ***   CS real + SCK zero  -> SCK genuinely reads zero through AAAA. A FINDING.")
-    debug("  ***   CS zero             -> mechanism dead. BOTH runs are void.")
+    ' *** AND THE SAME EVIDENCE SAYS P62 IS FINE. *** Session 72 put a counter on P62 and
+    ' THE TRANSCRIPT SURVIVED INTACT, start to finish, END_SESSION and all. P62 is the RX
+    ' direction; nothing in this instrument reconfigures it (no PC_KEY, no PC_MOUSE), and
+    ' the counter counts A -- ROUTED FROM P61 -- not P62's own level, so whatever the host
+    ' drives on P62 cannot reach the count.
+    '
+    ' *** WHICH MEANS SESSION 72's EXACT ZERO MAY HAVE BEEN A REAL READING ALL ALONG. ***
+    ' We dismissed it as a destroyed counter on the strength of my pin claim. With that
+    ' claim refuted, the zero is unexplained again -- and the ONE thing that separates
+    ' "dead counter" from "SCK genuinely does not reach AAAA" is the control. That is the
+    ' measurement this build exists to make.
+    '
+    ' Safety: TT=%00 throughout. p2kbArchSmartPins, non_dac_smart_pin_modes: "x0 = disabled
+    ' regardless of DIR"; which_modes_need_p_oe lists counters under "not_needed". DIRH
+    ' enables the counter WITHOUT enabling output. These observe and cannot drive.
+    '
+    ' *** P63 IS NEVER USED AGAIN. It is the TX line and the cost is the whole session. ***
+    ' *** -D SCK_JUMPER -- THE BEST OPTION ON OFFER, AND IT SIDESTEPS GAP-2 ENTIRELY. ***
+    '
+    ' Stephen offered a 4" wire from P61 (SCK) to a free pin, suggesting P55. Take it, and
+    ' not only because it clears the debug pins -- THOUGH IT DOES, COMPLETELY.
+    '
+    ' The deeper win is that IT REMOVES THE OPEN QUESTION FROM THE MEASUREMENT PATH. Every
+    ' counter design so far routes A from a NEIGHBOUR, and GAP-2 is precisely that P2KB
+    ' never says what a neighbour's "read state" delivers when that neighbour is running a
+    ' smart-pin mode -- which SCK always is, because P_TRANSITION generates the clock. We
+    ' have been trying to measure SCK THROUGH the very mechanism we cannot vouch for.
+    '
+    ' With the jumper the counter sits ON P55 and uses AAAA = %0000, "this pin's read
+    ' state" -- the DEFAULT path, the plainest thing the selector does, and the one every
+    ' counter example in P2KB uses. P55 is an ordinary pin with a wire on it; its own level
+    ' IS the clock. No relative routing, no smart pin on the observed pin, nothing to
+    ' assume. *** A ZERO HERE WOULD MEAN THE WIRE IS SILENT, AND NOTHING ELSE. ***
+    '
+    ' Electrically it is benign at this speed. A 4" unterminated stub is ~600 ps one way
+    ' against a 40 ns bit period at 25 MHz, so any ringing settles long before it matters,
+    ' and the P2 input is high-Z so the DC load on SCK is negligible. If ringing DID add
+    ' spurious edges it would INFLATE the count -- and our question is "~4_096 or ~0", which
+    ' inflation does not blur. A series resistor of 100-330 ohm at the P61 end would damp
+    ' the stub if one is handy; IT IS NOT REQUIRED for this measurement.
+    '
+    ' The CS counter on P57 still runs, so the mechanism still has its positive control.
+#ifdef SCK_JUMPER
+    ' *** STATIC HI/LO CONTINUITY FIRST -- STEPHEN'S SECOND ASK, AND IT MUST RUN HERE. ***
+    ' Drive P61 high, read P55; drive it low, read P55. A DC check is stronger than an edge
+    ' count, because an edge count could in principle come from capacitive coupling with no
+    ' wire at all, whereas a level cannot: only a conductor holds P55 low against its own
+    ' floating state and high against it too.
+    '
+    ' *** ORDER IS NOT COSMETIC. THIS RUNS BEFORE THE COUNTER IS CONFIGURED. *** Once P55
+    ' carries a smart pin, pinread() returns THE SMART PIN'S IN FLAG, NOT THE PIN LEVEL --
+    ' the trap logged as FINDABLE-1 in the P2KB gaps log, and one this project has already
+    ' paid for once. Measured here, P55 is still a plain input and its level is its level.
+    '
+    ' No settling delay is used or needed: consecutive Spin2 statements are hundreds of ns
+    ' apart, orders of magnitude beyond the pin synchroniser's few clocks. Adding a wait
+    ' here would be exactly the reflex CLAUDE.md forbids.
+    pinh(SD_CS)                                 '  DESELECT before touching SCK at all
+    pinf(55)                                    '  P55 a plain input -- no smart pin yet
+    pinh(SD_SCK)
+    jumpHi := pinread(55)
+    pinl(SD_SCK)
+    jumpLo := pinread(55)
+    pinf(SD_SCK)
+    debug(" ")
+    debug("  *** JUMPER DC TEST: drove P61 HIGH -> P55 read ", udec_(jumpHi), ...
+          ";  drove P61 LOW -> P55 read ", udec_(jumpLo))
+    if jumpHi == 1 and jumpLo == 0
+        debug("  *** >>> P55 FOLLOWED BOTH LEVELS. THE JUMPER IS CONNECTED.")
+    elseif jumpHi == jumpLo
+        debug("  *** >>> P55 DID NOT MOVE. *** THE JUMPER IS NOT CONNECTED *** -- a")
+        debug("  *** >>> floating input reads whatever it last held. FIT THE WIRE.")
+    else
+        debug("  *** >>> P55 FOLLOWED, BUT INVERTED. Unexpected; report it verbatim.")
+
+    startCounter(55, $0000_0000)                '  AAAA %0000: P55's OWN read state
+    debug("  *** SCK_JUMPER: counter on P55, AAAA %0000 -- ITS OWN READ STATE.")
+    debug("  *** REQUIRES a wire from P61 (SCK) to P55. Without it P55 floats and the")
+    debug("  *** count is meaningless -- so CHECK THE WIRE BEFORE READING THE NUMBER.")
+    debug("  *** NO DEBUG PIN IS TOUCHED: P62 and P63 are both left alone entirely.")
+    debug("  *** And this build does NOT depend on GAP-2: it never routes A from a")
+    debug("  *** neighbour, so nothing rests on what a P_TRANSITION pin exports.")
 #else
-    startCounter(63, $6000_0000)                '  rel-2 -> P61 SCK   <<< THE ONE THAT MATTERS
-    debug("  *** P63 -> SCK (rel-2, AAAA %0110), mode %01110, silicon. Checked against")
-    debug("  *** p2kbArchSmartPins configuration_format.fields.aaaa.")
-    debug("  *** ~4_096+ per sector read means the burst was always on the wire.")
-    debug("  *** AN EXACT ZERO EXONERATES NOTHING BY ITSELF -- it needs the control run.")
-    debug("  *** Rebuild with -D COUNT_CS, same seating, to get it.")
+    ' P62 carries ONE counter. Default it watches SCK; -D COUNT_CS aims it at CS instead,
+    ' which is how the control is obtained on a board where P56/P57 are unavailable (EC32MB).
+    ' On a standard Edge both run together and COUNT_CS is unnecessary.
+#ifdef COUNT_CS
+    startCounter(62, $6000_0000)                '  rel-2 -> P60 CS    <<< CONTROL, on P62
+#else
+    startCounter(62, $7000_0000)                '  rel-1 -> P61 SCK   <<< transcript-safe, s72
 #endif
-#ifdef LED_PINS_FREE
-    ' *** OPT-IN ONLY, AND BOARD-SPECIFIC. *** On a STANDARD P2 Edge, P56/P57 are
-    ' high-impedance Schmitt-buffer inputs driving the status LEDs (dip-switch "LED" cuts
-    ' their power), so counters there are harmless and give both channels in one run.
-    ' *** ON A P2-EC32MB THEY ARE PSRAM BUS PINS. DO NOT BUILD THIS ARM ON THAT BOARD. ***
+#endif
+#ifndef NO_LED_PINS
     startCounter(56, $3000_0000)                '  rel+3 -> P59 MOSI
-    startCounter(57, $3000_0000)                '  rel+3 -> P60 CS
-    debug("  *** LED_PINS_FREE: P56 -> MOSI, P57 -> CS also counting.")
-    debug("  *** THIS ARM ASSUMES A STANDARD P2 EDGE. On an EC32MB, P56/P57 belong to")
-    debug("  *** the PSRAM bus -- rebuild WITHOUT this flag on that board.")
+    startCounter(57, $3000_0000)                '  rel+3 -> P60 CS    <<< THE CONTROL
 #endif
+    debug("  *** EDGE COUNTERS, mode %01110, silicon. AAAA per p2kbArchSmartPins.")
+#ifdef SCK_JUMPER
+    debug("  ***   P55 -> SCK  (own)    expect ~4_096+   -- via the jumper wire")
+#elseifdef COUNT_CS
+    debug("  ***   P62 -> CS   (rel-2)  expect ~1        -- CONTROL RUN: says NOTHING")
+    debug("  ***      about SCK. Pair it with a default build from the SAME SEATING.")
+#else
+    debug("  ***   P62 -> SCK  (rel-1)  expect ~4_096+   -- the open question")
+#endif
+#ifndef NO_LED_PINS
+    debug("  ***   P56 -> MOSI (rel+3)  expect tens")
+    debug("  ***   P57 -> CS   (rel+3)  expect ~1        -- THE CONTROL")
+#endif
+    debug("  *** P63 IS NEVER CONFIGURED. It is the P2's TX line -- session 73 put a")
+    debug("  *** counter there and the transcript died at that exact line. My briefing")
+    debug("  *** had P62 and P63 swapped; the bench's evidence corrected it.")
+    debug("  *** P62 carries a counter in session 72 WITH THE TRANSCRIPT INTACT, so it")
+    debug("  *** is the proven-safe observer, and it is the only one in AAAA's reach.")
+    debug("  *** P56/P57 are high-Z Schmitt LED-buffer inputs on a STANDARD P2 Edge and")
+    debug("  *** we never drive them (TT=%00). On an EC32MB they are PSRAM bus pins --")
+    debug("  *** build -D NO_LED_PINS there and read CS from a -D COUNT_CS run instead.")
+    debug("  *** READ THE CS ROW FIRST. If CS is zero or absent the run is VOID.")
+    debug(" ")
+#endif
+
+#ifdef SCK_JUMPER
+    ' *** JUMPER CONTINUITY SELF-TEST -- STEPHEN'S IDEA, AND IT IS A BETTER CONTROL. ***
+    '
+    ' Drive P61 a KNOWN number of times and see whether P55 counts them. That validates
+    ' BOTH LIMBS AT ONCE -- the counter mechanism and the wire -- before a single SD
+    ' transaction happens. If it reads 137, then a zero later in the run means the bus was
+    ' silent, FULL STOP: no dead-counter escape hatch, no GAP-2 caveat, nothing left to
+    ' argue about. That is strictly stronger than the CS control, which only covered the
+    ' mechanism.
+    '
+    ' *** THIS IS THE ONE SANCTIONED DIRECT TOUCH OF THE BUS, AND IT IS DELIBERATE. ***
+    ' The standing rule is never to drive or read the SD bus directly, because a direct pin
+    ' reading measures the BOARD instead of the card -- and it has cost this project
+    ' sessions. HERE THE BOARD IS EXACTLY WHAT WE INTEND TO MEASURE: this is a continuity
+    ' test of a piece of wire, not a claim about the card. Stephen asked for it by name.
+    '
+    ' Safe by construction: CS is driven HIGH first, so the card is DESELECTED and ignores
+    ' every clock edge -- which is precisely what the SD spec's 74+ dummy init clocks do
+    ' anyway. It runs BEFORE initCardOnly(), so nothing is configured yet, and both pins are
+    ' released back to inputs afterwards for the driver to claim.
+    pinh(SD_CS)                                 '  DESELECT: the card ignores what follows
+    pinl(SD_SCK)                                '  known low start
+    jumpBefore := RDPIN(55)
+    repeat 137                                  '  a distinctive count, unmistakable in a log
+        pinh(SD_SCK)
+        pinl(SD_SCK)
+    jumpAfter := RDPIN(55)
+    pinf(SD_SCK)                                '  release both back to inputs
+    pinf(SD_CS)
+    debug(" ")
+    debug("  *** JUMPER SELF-TEST: drove P61 137 times, P55 counted ", udec_(jumpAfter - jumpBefore))
+    if jumpAfter - jumpBefore == 137
+        debug("  *** >>> WIRE GOOD AND COUNTER ALIVE. Both limbs proven before any SD")
+        debug("  *** >>> traffic. A zero later in this run therefore means A SILENT BUS,")
+        debug("  *** >>> and nothing else -- no dead-counter escape, no GAP-2 caveat.")
+    elseif jumpAfter - jumpBefore == 0
+        debug("  *** >>> ZERO. Either the wire is not fitted or the counter is dead, and")
+        debug("  *** >>> this test cannot tell which. *** THE RUN BELOW IS VOID. ***")
+        debug("  *** >>> Check the P61-to-P55 jumper before reading anything further.")
+    else
+        debug("  *** >>> COUNTED, BUT NOT 137. The wire carries something and the counter")
+        debug("  *** >>> works, so treat the figures below as REAL BUT SUSPECT -- a stub")
+        debug("  *** >>> that rings adds edges. Report this number; do not round it away.")
     debug(" ")
 #endif
 
@@ -1157,8 +1285,12 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, secErr, edgeBef
         armCapture(@capBuf, CAP_SAMPLES)
         triggerCapture()
 #ifdef EDGE_COUNTER
-        edgeBefore := RDPIN(63)
-#ifdef LED_PINS_FREE
+#ifdef SCK_JUMPER
+        edgeBefore := RDPIN(55)
+#else
+        edgeBefore := RDPIN(62)
+#endif
+#ifndef NO_LED_PINS
         mosiBefore := RDPIN(56)
         csBefore   := RDPIN(57)
 #endif
@@ -1167,8 +1299,12 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, secErr, edgeBef
         sec  := sd.readSectorRaw(PROBE_SECTOR, @secBuf)
         rdT1 := GETCT()
 #ifdef EDGE_COUNTER
-        edgeAfter := RDPIN(63)
-#ifdef LED_PINS_FREE
+#ifdef SCK_JUMPER
+        edgeAfter := RDPIN(55)
+#else
+        edgeAfter := RDPIN(62)
+#endif
+#ifndef NO_LED_PINS
         mosiAfter := RDPIN(56)
         csAfter   := RDPIN(57)
 #endif
@@ -1283,11 +1419,15 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, secErr, edgeBef
 #ifdef EDGE_COUNTER
         debug("    *** SILICON EDGE COUNT across this read ***")
 #ifdef COUNT_CS
-        debug("      P63 -> CS   : ", udec_(edgeAfter - edgeBefore), zstr_(edgeAfter == edgeBefore ? @cDead : @cLive), zstr_(@cCtl))
+        debug("      P62 -> CS   : ", udec_(edgeAfter - edgeBefore), zstr_(edgeAfter == edgeBefore ? @cDead : @cLive), zstr_(@cCtl))
 #else
-        debug("      P63 -> SCK  : ", udec_(edgeAfter - edgeBefore), zstr_(edgeAfter == edgeBefore ? @cDead : @cLive))
+#ifdef SCK_JUMPER
+        debug("      P55 -> SCK  (jumper): ", udec_(edgeAfter - edgeBefore), zstr_(edgeAfter == edgeBefore ? @cDead : @cLive))
+#else
+        debug("      P62 -> SCK  : ", udec_(edgeAfter - edgeBefore), zstr_(edgeAfter == edgeBefore ? @cDead : @cLive))
 #endif
-#ifdef LED_PINS_FREE
+#endif
+#ifndef NO_LED_PINS
         debug("      P56 -> MOSI : ", udec_(mosiAfter - mosiBefore), zstr_(mosiAfter == mosiBefore ? @cDead : @cLive))
         debug("      P57 -> CS   : ", udec_(csAfter - csBefore), zstr_(csAfter == csBefore ? @cDead : @cLive), zstr_(@cCtl))
 #endif

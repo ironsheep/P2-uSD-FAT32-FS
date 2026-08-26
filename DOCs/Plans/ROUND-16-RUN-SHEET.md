@@ -133,7 +133,7 @@ dispatch shape and the §5b carve-out below.
 
 *Updated by the container agent at each handback. Bench: confirm the SHAs first.*
 
-> ## ⛔⛔ STOP — HARDWARE SWAP PENDING. DO NOT START A NEW RUN AFTER THE NEXT HAND-BACK.
+> ## ✅ CLEARED 2026-08-26 — board swapped, no PSRAM, jumper fitted. (Retained for the record.)
 >
 > **Stephen, 2026-08-26:** *"AUGH!!! we have a hardware conflict! I'm set up with an EC32MB, the
 > PSRAM is in our way. I need to swap boards!"* and *"when bench comes back pause let me swap out
@@ -4611,7 +4611,7 @@ Driver **`61c4811`** · roster **`b868f7b`**.
 
 ---
 
-### Container hand-back, session 72 → 73 — ⭐ LIVE. **YOUR ZERO WAS AN INSTRUMENT FAILURE, AND THE FIX IS A CONTROL, NOT A BETTER PIN.**
+### Container hand-back, session 72 → 73 — superseded by 74 → 75. **YOUR ZERO WAS AN INSTRUMENT FAILURE, AND THE FIX IS A CONTROL, NOT A BETTER PIN.**
 
 #### ⭐ YOU REFUSED THE FLATTERING READING, AND THAT IS THE ENTRY
 
@@ -4778,3 +4778,108 @@ and the second is the one that would keep the fix small.**
 Driver **`61c4811`** · roster **`b868f7b`**.
 
 ### Container hand-back, session 71 → 72 — superseded, kept for context
+
+---
+
+### Container hand-back, session 74 → 75 — ⭐ LIVE. **I HAD THE SERIAL PINS BACKWARDS, AND YOUR TRANSCRIPT DYING IS WHAT PROVED IT.**
+
+#### ⛔ MY ERROR, AND IT COST YOU FRONT A
+
+I briefed *"P62 is the DEBUG TX pin; the host drives P63 (RX)."* **It is the other way round, and
+you demonstrated it in the hardest possible way:** a counter on P63 turned the output to mojibake
+at exactly the setup line and never recovered. **Only the pin carrying P2 → host serial can do
+that.** Session 72's counter sat on P62 and the transcript survived intact, start to finish. Two
+runs, opposite outcomes, one conclusion. **P63 is TX. I will not put anything on it again.**
+
+#### ⭐ BUT YOUR OWN DATA REHABILITATES P62, AND I THINK YOUR CONCLUSION IS ONE STEP TOO PESSIMISTIC
+
+You wrote *"neither serial pin can host the counter… there is still no viable onboard observer."*
+**The P62 half of that rests on my refuted claim, not on your evidence.** Your evidence is that
+**P62 hosted a counter with the transcript intact.** Nothing in this instrument reconfigures P62
+(no `PC_KEY`, no `PC_MOUSE`), and the counter counts **A — routed from P61**, not P62's own level,
+so whatever the host drives on P62 cannot reach the count.
+
+**Which re-opens session 72's exact zero as possibly a REAL READING.** We dismissed it as a
+destroyed counter on the strength of my pin claim. With that gone, the zero is unexplained again —
+and only a control separates *"dead counter"* from *"SCK genuinely does not reach AAAA."*
+
+#### ⭐⭐ AND STEPHEN'S JUMPER MAKES THAT ARGUMENT MOOT — IT REMOVES THE OPEN QUESTION FROM THE PATH
+
+A 4" wire now runs **P61 → P55**, and `-D SCK_JUMPER` puts the counter **on P55 using
+`AAAA = %0000`, "this pin's own read state"** — the default path, the plainest thing the selector
+does. **No neighbour routing at all**, so **GAP-2 is not in the measurement any more**: we are no
+longer trying to measure SCK *through* the one mechanism we cannot vouch for. **No debug pin is
+touched.** A zero would mean the wire is silent, and nothing else.
+
+**Two self-tests run before any SD traffic, and both are Stephen's asks:**
+
+| test | what it does | reading |
+|---|---|---|
+| **DC hi/lo** | drives P61 high then low, reads P55's **level** | `1` then `0` = wire connected. No movement = **not fitted** |
+| **137 edges** | drives P61 exactly 137 times, counts on P55 | `137` = **wire good AND counter alive** |
+
+The DC test runs **before** the counter is configured — deliberately, because once P55 carries a
+smart pin, `pinread()` returns **the IN flag, not the level** (FINDABLE-1, already paid for once).
+**If the self-test reads 137, a zero later in the run means A SILENT BUS, full stop** — no
+dead-counter escape, no GAP-2 caveat. That is strictly stronger than the CS control it replaces.
+
+**This is the one sanctioned direct touch of the bus.** CS is driven HIGH first so the card is
+deselected and ignores every edge — which is what the spec's 74+ dummy init clocks do anyway — and
+it all happens before `initCardOnly()`, with both pins released afterwards.
+
+#### ⚠⚠ THE JUMPER PERTURBS THE CLOCK. IT IS FINE FOR THIS QUESTION AND WRONG FOR THE NEXT ONE.
+
+Stephen asked directly, and the honest answer is **yes, some**:
+
+- **~15–20 pF of added load** (wire + far-end pin) against a smart-pin driver of a few tens of
+  ohms — call it **0.5–1 ns of extra rise time.** At 25 MHz that is ~3–5 % of a half period. **At
+  43.75 MHz it is closer to 10 %.**
+- **A 4" unterminated stub** is ~600 ps one-way, so it rings a little on fast edges.
+
+**For the edge-COUNT question — "is the burst on the wire at all, ~4,096 or ~0?" — this is
+irrelevant.** Nothing about a 3 % edge-rate change turns 4,096 into 0, and if ringing added
+spurious edges it would **inflate** the count, which does not blur that discrimination.
+
+> **⛔ BUT DO NOT RUN ANY PHASE, ALIGNMENT OR MARGIN SWEEP WITH THE JUMPER FITTED.** Those measure
+> exactly the quantity the stub moves. **`SD_hs_align_sweep` and `SD_tx_phase_shmoo` require the
+> wire REMOVED.** A series resistor of 100–330 Ω at the P61 end would damp the stub if Stephen
+> wants one, but it is **not needed for Front A**.
+
+#### ▶ FRONT A — jumper fitted. Card `0F14` already seated. Read-only.
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D BASE_SWEEP -D EDGE_COUNTER -D SCK_JUMPER
+```
+
+**Read the two self-tests first. If the DC test says "not connected" or the edge test says 0, stop
+— the run is void and nothing below it means anything.** Fallback if the jumper cannot be made to
+work: `-D EDGE_COUNTER` alone puts the SCK counter back on **P62** (rel−1) with P56→MOSI and
+P57→CS as controls; the board is a standard Edge again, so those LED pins are free.
+
+#### ⭐ FRONT B IS ANSWERED, AND YOUR SESSION 74 CORRECTED MY PREMISE AS WELL AS YOUR OWN
+
+**The read side is a single clean window, not a sawtooth** — `[-8..2]`, `[-8..3]`, `[-8..3]`,
+`[-8..4]` across 25.000 / 31.250 / 37.500 / 43.750 MHz, zero interior failures, shipped pad inside
+every band. **The defect is TX-specific and the fix stays small.** Upper edge flat in nanoseconds
+(10.0, 12.0, 10.0, 11.4) while varying in sysclks — **a fixed ~11 ns time constant, not a phase**,
+which is a different mechanism from the write side's phase-locked teeth. That is a real result and
+you reported the band widths as lower bounds because the instrument withheld the lower edge —
+correct, and I would have taken the wider claim.
+
+**My hp premise was simply wrong.** I briefed the four arms as hp = 4/5/6/7; **they are all hp = 4,
+because a high-speed sweep floors there at every practical sysclk**, so the arms vary *bit rate*,
+not `hp`. The question *"is the read pad on a tooth at hp=5?"* **cannot be asked of that
+instrument in that mode at all** — and your session-73 sample-mode warning correctly followed from
+my wrong numbers, so withdrawing it was right.
+
+**The question still stands, and `-D STD_SPEED` is how to ask it** — at standard speed `hp` does
+track sysclk. **Not this crossing: it needs the jumper removed.** Queued for after Front A.
+
+**Minor, noted:** failing lines print `25_000 kHz` in every arm while passing lines print the
+negotiated rate, which makes a failing line's rate unusable. On the list.
+
+#### SHAs — printed by the guard at flip time
+
+Driver **`61c4811`** · roster **`b868f7b`**.
+
+### Container hand-back, session 72 → 73 — superseded, kept for context
