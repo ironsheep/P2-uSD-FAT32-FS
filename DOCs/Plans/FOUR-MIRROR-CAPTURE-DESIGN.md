@@ -302,6 +302,11 @@ building the instrument and forbids any claim that a card "violates" a delay fig
   is not optional; it is how we learn the instrument works before we believe what it says.
 - **Every arm prints its own SYSCLK.** A `_CLKFREQ` change does not alter binary size, so a build
   flag that failed to take is otherwise invisible.
+- ⭐ **A flag is proven by what it MADE HAPPEN, not by what it made different** (bench, session 84).
+  A build-size delta is circumstantial — it says the binary changed. **Behavioural proof is stronger
+  and belongs in the transcript**: `PATTERN_LBA` was proven by its banner printing *and*
+  `non-zero bytes` going 0 → 512 **in the same run**, which shows the write happened and the card
+  returned it. Prefer that form of evidence wherever an arm can produce it.
 
 ---
 
