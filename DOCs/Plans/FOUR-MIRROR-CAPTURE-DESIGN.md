@@ -1,11 +1,21 @@
-# Four-mirror capture — design state, for resuming after a context clear
+# Four-mirror capture — the instrument, its limits, and what it can actually deliver
 
-**Status 2026-08-26:** design conversation, nothing built. The baton is held by the
-**container**; no bench run is pending. Everything below is unblocked by hardware — the jumper
-and its 100 Ω are fitted and measured transparent.
+**Status 2026-08-26:** design conversation, nothing built. Baton held by the **container**; no
+bench run pending. Everything here is unblocked by hardware — the jumper and its 100 Ω are fitted
+and measured phase-transparent (session 74, four bands reproduced four-for-four).
 
-⚠ **Stephen flagged "a whole other leg we haven't spoken of" that should be considered before
-building. That has not been raised yet — ask for it before acting on this document.**
+⚠ **Stephen flagged "a whole other leg we haven't spoken of" that should be weighed before
+building. It has not been raised yet — ask for it before acting on this document.**
+
+> **Revision note, 2026-08-26.** This document previously claimed that one sector read could
+> calibrate the SCK mirror path to ~20 ps by exploiting MISO as an asynchronous edge source.
+> **That claim is withdrawn — see §5.3.** MISO is not asynchronous to sysclk, so the statistics it
+> rested on do not apply.
+>
+> **§3, §4, §7 and §8 are new.** §3 states what the instrument *is* in one place, §4 what being
+> all-digital costs, §7 specifies each of the five measurements with its own limits, and §8 says
+> what would change to get the most out of each — including two upgrades (U2, U3) that are the
+> difference between a suggestive campaign and a decisive one.
 
 ---
 
@@ -25,14 +35,14 @@ building. That has not been raised yet — ask for it before acting on this docu
 
 ## 2. The proposal
 
-**Mirror all four bus signals to four ordinary pins and capture those**, rather than capturing the
+**Mirror the four bus signals to four ordinary pins and capture those**, rather than capturing the
 bus pins directly.
 
 Stephen's framing: *"4 regular pins reading 4 smart pins… there should be nothing you can't see."*
 
 **Why it works:** the blocked channel is blocked because a smart pin is live on it. A mirror pin
-carries no smart pin, so the streamer reads it normally. This is already proven for SCK — the
-existing P61→P55 jumper is exactly this, and it is what produced the 4,736.
+carries no smart pin, so the streamer reads it normally. Already proven for SCK — the existing
+P61→P55 jumper is exactly this, and it is what produced the 4,736.
 
 **Pins:** four adjacent free pins inside one 8-aligned group, e.g. **P48–P51**, captured with an
 8-pin `WFBYTE` mode at base 48 (1 byte/sample). Base 48 is 16-aligned, which also sidesteps the
@@ -40,135 +50,659 @@ pin-base/mode-constant overlap that cost a session earlier (`AMBIGUOUS-1` in the
 
 ---
 
-## 3. Resolution — the numbers, computed
+## 3. ⭐ THE INSTRUMENT, STATED PLAINLY
 
-**Quantisation:** 1 sample = 1 sysclk.
+This section exists because the instrument was never described in one place. Everything below is
+what a reader needs to know before trusting any number it produces.
 
-| sysclk | ns/sample | samples/bit @hp=7 | @hp=4 |
-|---|---|---|---|
-| 200 MHz | 5.000 | 14 | 8 |
-| 250 MHz | 4.000 | 14 | 8 |
-| 300 MHz | 3.333 | 14 | 8 |
-| 350 MHz | **2.857** | 14 | 8 |
+**It is a 4-channel, 1-bit-per-channel, sysclk-rate digital logic analyser built from the P2's own
+streamer, recording into hub RAM.**
 
-**Depth**, 8-pin mode, 1 byte/sample:
-
-| buffer | samples | hp=7 (25 MHz) | hp=4 (43.75 MHz) |
-|---|---|---|---|
-| 16 KB | 16,384 | 1,170 SCK cycles ≈ 146 B | 2,048 cycles ≈ 256 B |
-| 32 KB | 32,768 | 2,340 cycles ≈ 292 B | **4,096 cycles = the entire 512-byte data phase** |
-
-> At hp=4 the whole data phase is 4,096 × 8 = **exactly 32,768 sysclks**. A 32 KB capture records
-> a complete high-speed transaction rather than a window.
-
-**Sub-sample resolution by sysclk dithering.** A fixed delay quantises to `floor(D × f)`, so
-several sysclks bound it from both sides. Worked for D = 11 ns:
-
-| sysclk | samples | bound |
+| property | value | source |
 |---|---|---|
-| 350 MHz | 3 | [8.57, 11.43) |
-| 300 MHz | 3 | **[10.00, 11.43)** |
-| 250 MHz | 2 | [8.00, 12.00) |
-| 200 MHz | 2 | [10.00, 15.00) |
+| channels | 4 (SCK, MOSI, MISO, CS), mirrored to P48–P51 | design |
+| vertical resolution | **1 bit per channel. There is no amplitude axis.** | — |
+| decision threshold | the pin's Schmitt trigger: **1.65 V rising, 1.35 V falling** (~300 mV hysteresis) | `p2kbArchIoPinTiming` |
+| sample instant | **sysclk edges only** — "the NCO operates on every system clock cycle" | `p2kbArchNcoTiming` |
+| max sample rate | 1 sample/sysclk (`SETXFRQ $8000_0000`) | `p2kbArchNcoTiming` |
+| sample period | 5.000 / 4.000 / 3.333 / **2.857 ns** at 200 / 250 / 300 / 350 MHz | — |
+| record width | 1 byte/sample in 8-pin mode | Silicon Doc |
+| depth | 32 KB buffer = **32,768 samples** = 93.6 µs at 350 MHz | — |
+| trigger | software: main cog fires a hub flag immediately before the API call | session 41 design |
+| execution | **the capture owns a cog**: poll → `WRFAST` → `SETXFRQ` → `XINIT` → `WAITXFI`, uninterrupted in cogexec | `p2kbArchFifo` |
+| input path | pad → Schmitt → buffer → synchroniser, **2–3 sysclks**, plus Schmitt +1–2 ns | `p2kbArchIoPinTiming` |
 
-**Four sysclks bound an 11 ns delay to ±0.71 ns.** This is the same technique that produced the
-~11 ns read-side constant from band edges, so it is already validated on this campaign's data.
+**What one capture contains** at 25 MHz SCK / 350 MHz sysclk (hp=7, 14 samples per SCK cycle):
+2,340 SCK cycles ≈ **292 bytes of payload** — a window, not a whole sector. At 43.75 MHz / 350 MHz
+(hp=4, 8 samples per cycle) a 32 KB capture is exactly 4,096 SCK cycles — **the entire 512-byte
+data phase**, because 4,096 × 8 = 32,768 sysclks precisely.
+
+**Why the capture must own a cog.** The hub FIFO's two roles — streamer transfer and hubexec
+instruction prefetch — are **mutually exclusive**, and `RDFAST`/`WRFAST`/`XINIT`/`XCONT` are
+forbidden in hubexec. Spin2 interprets from hub, so the earlier "arm the streamer and return to
+Spin2" design **tore down its own `WRFAST`**: a few samples landed, then nothing. That is the
+`trans=1 / interior=0` seen in two separate sessions. The poll uses `RDLONG`, which is not a FIFO
+operation and is therefore legal.
 
 ---
 
-## 4. ⭐ The SCK wavefront offset — the precise finding
+## 4. ⛔ WHAT IT CANNOT SEE — THE COST OF BEING ALL-DIGITAL
 
-**Question (Stephen):** SCK reaches its mirror through 4″ of wire and a series 100 Ω; the other
-three are connected within the P2. *Can we calculate out the difference?*
+The instrument records **when the P2's input register changed state**. That is not the same
+quantity as when the signal crossed a voltage, and it is nothing like an analog waveform. Six
+consequences, in descending order of how much they matter:
 
-**Computed from `p2kbArchIoPinTiming` (150 ps/inch; Schmitt +ve threshold 1.65 V of 3.3 V;
-Schmitt adds +1–2 ns; 10 pF ≈ +1 ns rise):**
+**4.1 No amplitude axis, at all.** Overshoot, ringing, undershoot, droop, a marginal high that
+never reaches 2.0 V, a slow RC edge that loiters in the forbidden band — **every one of these is
+invisible**. If a card's signal integrity is the actual fault, this instrument will show a clean
+digital trace and tell us nothing. It can only ever answer *when*, never *how well*.
 
-| component | value |
+**4.2 Rising and falling edges are timed at different voltages.** The Schmitt trips at 1.65 V
+going up and 1.35 V going down. A pulse-*width* measurement therefore carries a systematic error
+of `300 mV ÷ slew_rate`: about **0.3 ns at 1 V/ns, but 3 ns at 0.1 V/ns**. Any eye-width or
+duty-cycle number from this instrument is biased by an amount we cannot measure with this
+instrument. Edge-*to*-edge measurements between two signals of the *same* direction (rise-to-rise)
+avoid this; width measurements do not.
+
+**4.3 The recorded edge is late by the input path, not by a knowable amount.** Pad → Schmitt →
+buffer → synchroniser is 2–3 sysclks plus 1–2 ns of Schmitt delay. This is **common-mode across
+four identical pins in identical modes**, so it cancels in channel differences — which is what we
+want anyway — but it means **no absolute timestamp from this instrument is meaningful**. Only
+differences are.
+
+**4.4 An edge landing near a sample instant is recorded nondeterministically.** That is
+metastability at a clock-domain crossing, resolved by the synchroniser but not eliminated as a
+decision. In practice it affects only edges within tens of ps of a sample boundary — but it means
+a single-shot reading of a marginal edge can differ run to run, and **a difference of one sample
+between two runs is not automatically a real change**.
+
+**4.5 Mirroring MISO loads the net being measured.** SCK and MOSI mirrors tap P2 *outputs*; the
+MISO mirror taps a P2 *input* — a net driven by the card. Adding a pad and 4″ of wire to that net
+adds capacitance to the very signal whose timing we are measuring. **This is what the 100 Ω series
+resistor is for** — it decouples the added pad-plus-wire capacitance from the monitored net — and
+it is why session 74's phase-transparency control mattered. That control was run on **one** stub;
+four must be re-verified the same way, on card `$0000_0F14`, **not assumed**.
+
+**4.6 The eye edges are digital.** We see input-register transitions, not analog crossings. For
+deciding *where to sample*, that is arguably the right quantity — a sampler sees what the input
+register sees. But it must be said plainly rather than implying a scope-grade eye.
+
+---
+
+## 5. QUANTIZATION — AND THE ONE LEVER THAT BEATS IT
+
+### 5.1 The floor
+
+Samples occur on sysclk edges and nowhere else. **The P2 has no sub-sysclk timing resolution
+anywhere** — not in the streamer (the NCO advances on every system clock cycle; a fractional NCO
+rate makes samples *irregular in whole sysclks*, never sub-sysclk), and not in the smart pins,
+which run on the same clock. A single capture at a single sysclk therefore resolves time to
+**±1 sample: ±2.857 ns at 350 MHz**.
+
+Against the quantity we care about — a launch delay of order **16 ns** — that is an 18 % error,
+and it is **not enough to separate the stage-4 band edges (15.0 / 16.0 / 16.7 / 17.1 ns) from one
+another**. Single-sysclk capture cannot do the job the campaign needs. This must be said before
+any capture number is quoted.
+
+### 5.2 The lever that works: sweep sysclk
+
+A delay fixed **in time** quantises differently at each sample period, so several sysclks bound it
+from both sides. This is the same technique that produced the ~11 ns read-side constant from band
+edges, so it is already validated on this campaign's own data.
+
+**But the earlier table under-counted the unknowns.** Let `t_s` be the moment the SCK mirror edge
+arrives and `D` the delay to the MISO mirror edge. Both are recorded on the same grid, at sample
+indices `a = ceil(t_s/T)` and `b = ceil((t_s+D)/T)`. Writing `φ = frac(t_s/T)`:
+
+```
+    n = b − a  ⇒  n − φ ≤ D/T < n + 1 − φ ,  φ ∈ [0,1)
+    ⇒  D ∈ ( (n−1)·T , (n+1)·T )        — width 2T, not T
+```
+
+**`φ` is a second unknown**, and it cannot be averaged away inside one capture: SCK's period is an
+integer number of sysclks, so **every SCK edge in the record has the same `φ`**. Capturing 4,096
+edges yields 4,096 *identical* readings, not 4,096 independent ones.
+
+The good news is that `φ` is *determined* by `t_s`, which is fixed in ns — so across N sysclks we
+have N constraints in **2** unknowns, and the feasible region is a 2-D intersection that shrinks
+as points are added.
+
+| points | realistic bound on `D` |
 |---|---|
-| wire propagation, 4 in × 150 ps/in | 0.60 ns |
-| RC at the receiver: 100 Ω × ~11 pF (≈6 pF wire + ≈5 pF pad), 50% crossing = 0.693 τ | 0.76 ns |
-| slower edge through the Schmitt | ~0.20 ns |
-| **total** | **≈ 1.56 ns** |
+| 1 sysclk | ±2.9 ns (350 MHz) |
+| 4 sysclks (200/250/300/350) | **≈ ±1.0–1.5 ns** — *not* the ±0.71 ns previously claimed, which assumed `φ = 0` |
+| 10–20 sysclks | ≈ ±0.5 ns or better |
 
-**The RC term exceeds the propagation term** — it is the resistor into pad-plus-wire capacitance
-doing most of the work, not the four inches.
+⚠ **The 10–20-point row is conditional.** Holding SCK at exactly 25 MHz forces `sysclk = 50 × hp`
+MHz — only 200/250/300/350 are usable in range. Sweeping more freely means **SCK rate varies with
+sysclk**, which is legitimate *only if `D` is rate-independent* — which is precisely what the §13
+fixed-delay model asserts. So: sweep freely, then check that the four constant-rate points agree
+with the free ones. **They must, or the model is wrong** — and that disagreement would be a
+finding, not a nuisance.
 
-**Against the sample:** 0.31 samples at 200 MHz, rising to **0.55 samples at 350 MHz.**
+⭐ **One more falsification for free.** The 2-D intersection assumes `D` is constant across the
+sweep. **If the feasible region comes out empty, that constancy is refuted** — the instrument
+falsifies its own premise rather than silently fitting a number.
 
-⛔ **CALCULATION ALONE IS NOT SUFFICIENT.** Honest uncertainty is **±0.6 ns**, because pad and
-flying-wire capacitance are estimates rather than datasheet values — and the target effective
-resolution is ±0.71 ns. **Calculating it out would consume the entire error budget.**
+### 5.3 ⛔ WITHDRAWN: the asynchronous-dither calibration
 
-### 4.1 Fix A — make it common-mode (design)
+The previous revision proposed calibrating the SCK mirror's ≈1.56 ns offset to ~20 ps by counting
+the fraction of edges where mirror and direct land in different samples, on the argument that
+**"MISO is card-driven, hence asynchronous."**
 
-**Mirror all four through identical 4″ + 100 Ω.** Every channel then carries the same ≈1.56 ns
-and it cancels in any channel difference — and every quantity we want *is* a channel difference.
+**That argument is wrong, and the ±20 ps figure is void.** SCK is generated by a smart pin
+toggling every `hp` sysclks, so SCK edges land at exact sysclk boundaries. The card launches
+DataOut *from the SCK edge it receives* — the SD spec's own parameter is literally "Output Delay
+from SDCLK". So MISO edges are **`SCK edge + fixed delay`, and therefore just as sysclk-locked as
+SCK is.** There is no uniform dither. Averaging N identical measurements does not beat
+quantization; dither is what makes averaging work, and there is none.
 
-> **This is the real argument for four wires: cancellation, not visibility.** It requires the four
-> wires be cut **the same length**; ragged lengths manufacture the skew being removed.
+Residual real jitter (card output jitter, tens of ps) dithers only ~1–3 % of a 2.857 ns window,
+and P2 PLL jitter is largely common to the sample clock and SCK because they share a source. **No
+statistical route to sub-sample resolution exists here.** §5.2's sysclk sweep is the only lever.
 
-### 4.2 Fix B — measure it (calibration)
+> This would have been the **third** time an instrument on this campaign was wrong before it was
+> built — once in statistics, once in the execution model, and now once in statistics again. It
+> was caught by asking what the instrument cannot do *before* writing it, which is the whole
+> purpose of this document.
 
-An **asynchronous** edge dithers uniformly across the sample window, so the **fraction** of edges
-where mirror and direct land in different samples **is** `delay ÷ sample_period`. **MISO is
-card-driven, hence asynchronous.**
+### 5.4 The SCK mirror offset, recomputed
 
-Expected fraction at 350 MHz ≈ **55 %**:
+From `p2kbArchIoPinTiming` (150 ps/inch FR4; Schmitt +ve threshold 1.65 V; Schmitt adds 1–2 ns;
+10 pF ≈ +1 ns rise):
 
-| edges | fraction error | → delay error |
+| component | value | note |
 |---|---|---|
-| 500 | ±2.23 % | **±0.064 ns** |
-| 4,096 (one sector) | ±0.78 % | **±0.022 ns** |
+| wire propagation, 4 in × 150 ps/in | 0.60 ns | firm |
+| RC at the receiver, 50 % crossing = 0.693 τ | **0.76 ns** | assumed 100 Ω × ~11 pF — **ignores source impedance** |
+| slower edge through the Schmitt | ~0.20 ns | |
+| **total** | **≈ 1.56 ns** | **±0.6 ns honest uncertainty** |
 
-**One sector read calibrates the path to ~20 ps.** This turns quantisation from the limit into
-the instrument.
+Against the sample: 0.31 samples at 200 MHz, rising to **0.55 samples at 350 MHz**.
 
-*Note a sub-sample delay canNOT be resolved by comparing two* synchronous *edges — a
-sysclk-synchronous signal lands on a sample boundary and the offset shows as a fixed 0-or-1
-sample, identically at every reachable sysclk. The asynchronous source is what makes it
-measurable.*
+⛔ **Calculating it out is not sufficient** — the ±0.6 ns uncertainty consumes essentially the
+whole ±1.0 ns budget of §5.2, because pad and flying-wire capacitance are estimates rather than
+datasheet values.
 
-### 4.3 Do both
+**And the common-mode fix does not fully cancel it.** Making all four stubs identical 4″ + 100 Ω
+cancels the wire and the pad, but the **RC term is set by `(R_source + 100 Ω) × C`, and `R_source`
+differs between channels**: SCK and MOSI mirrors are driven by a P2 pad (~100 Ω in 30 mA mode),
+the MISO mirror by the card's output driver (unknown, and not specified — see §5.5). A plausible
+50–150 Ω spread in `R_source` moves the 50 % crossing by a few hundred ps. **So Fix A reduces the
+offset to a residual of order 0.2–0.4 ns rather than removing it.** That residual is inside the
+±1.0 ns budget, but it is not zero and must not be reported as zero.
 
-Identical wires for cancellation, **and** the fractional calibration to prove the cancellation is
-real rather than assumed — the same discipline as the DC / 137-edge self-test pair.
+Identical wire lengths remain **required**, not optional: ragged lengths manufacture the very skew
+the design is trying to remove.
 
----
+### 5.5 There is no spec number to check against
 
-## 5. What it is for — the five deliverables
+Checked in-tree against `DOCs/Specs/Part1PhysicalLayer.txt`: §6.6.6 *Bus Timing (Default)* and
+§6.6.7 *Bus Timing (High-Speed Mode)* both read **"Description here is a blank in the Simplified
+Specification"** — figures 6-10 through 6-13 are present, the numeric tables are not. The 1.8 V
+tables (§6.7.3) are likewise removed. `tODLY` appears only in the glossary, defined as *"Output
+Delay from SDCLK under all delay parameters condition"*, and the one substantive mention binds
+UHS50/UHS104 cards, not our 3.3 V modes.
 
-Originally promised for the streamer instrument, which turned out unable to read SCK. **The
-jumper revived them by putting SCK on a pin with no smart pin on it.**
-
-1. **SCK→MISO launch delay per card, in sysclks.** Most directly obtainable. Anchoring — finding
-   bit boundaries — was the old blocker and is solved by having a visible clock.
-2. **The data eye.** Derived from the same capture, accumulated over many bits. The effect is
-   ~4 samples wide, so this needs the multi-sysclk accumulation, not a single run.
-3. **Where our sampling instant sits in the eye.** ⚠ **Weakest of the five.** MISO's smart pin is
-   *disabled* during capture, so the sampling instant cannot be observed — only computed from the
-   mode relative to the SCK edge. To make it observational: two passes on the same sector, capture
-   the waveform in one and let the driver read normally in the other, then check the decoded byte
-   against what the waveform says. **Trap:** `align_delay` moves the *streamer* start, which is
-   not the same quantity as where the MISO smart pin samples.
-4. **Cross-check against the band-derived ns edges.** ⭐ **Do this first** — it is a falsifiable
-   test rather than a survey, exercises the whole capture path, and we already have ~11 ns from an
-   independent route. **Disagreement would be worth more than agreement.**
-5. **Continuum vs two classes across cards.** Last; needs cards. Decides whether a per-card
-   *runtime* pad is coherent — which is Stephen's stated goal (best performance on every card,
-   decided at runtime, not compile time). The write-failure specimen `$0000_0E2F` may never be
-   seated.
+**Consequence: there is no published expectation for card output delay at 3.3 V.** Measurement is
+the only source, and no measured value can be called out-of-spec. That strengthens the case for
+building the instrument and forbids any claim that a card "violates" a delay figure.
 
 ---
 
 ## 6. Build constraints, learned the hard way
 
 - **16-pin mode writes 2 bytes/sample.** A previous overrun in that mode wrote past a 32 KB buffer
-  into the driver's DAT and corrupted the mailbox mid-read. **Guard zones from the start.**
-  8-pin mode at 1 byte/sample avoids it and doubles depth.
-- **Four stubs, not one.** One 100 Ω stub was measured phase-transparent (session 74's four bands
-  reproduced exactly). **Four must be re-verified the same way, not assumed** — same control, same
-  card `$0000_0F14`.
-- **The eye edges are digital.** We see when the P2's input register changes state, not the analog
-  crossing. For deciding where to sample, that is arguably the right quantity — but say so rather
-  than implying a scope-grade eye.
+  into the driver's DAT and corrupted the mailbox mid-read. **Guard zones from the start.** 8-pin
+  mode at 1 byte/sample avoids it and doubles depth.
+- **Four stubs, not one.** One 100 Ω stub was measured phase-transparent. **Four must be
+  re-verified the same way** — same control, same card `$0000_0F14`.
+- **Identical wire lengths**, per §5.4.
+- **A `-D WRONG_BASE` arm that MUST FAIL.** If the capture's checks pass with a deliberately wrong
+  pin base, they are vacuous and every green result from the instrument is meaningless. This gate
+  is not optional; it is how we learn the instrument works before we believe what it says.
+- **Every arm prints its own SYSCLK.** A `_CLKFREQ` change does not alter binary size, so a build
+  flag that failed to take is otherwise invisible.
+
+---
+
+## 7. THE FIVE MEASUREMENTS — SPECIFIED, EACH WITH ITS OWN LIMITS
+
+Each measurement below is specified as: **the quantity**, **the procedure**, **the computation**,
+**the precision**, **what this instrument cannot do for this particular measurement**, and **what
+outcome would falsify it**. The limits differ per measurement — that is why they are listed per
+measurement rather than once at the top.
+
+**Summary, so the order of work is visible:**
+
+| # | measurement | grade | run cost | governing limit |
+|---|---|---|---|---|
+| 4 | cross-check vs band-derived ns edges | ⭐ **STRONG** | 8 runs (2 cards) | needs one number at ±1 ns; falsifiable |
+| 1 | SCK→MISO loop delay, per card | ✅ **GOOD, conditionally** | 4 runs/card | needs the sysclk sweep; §5.2 |
+| 5 | continuum vs two classes | ⚠ **UNDERPOWERED as specified** | 24+ runs (6+ cards) | ±1 ns against a possible 2 ns split |
+| 3 | where our sampling instant sits | ⚠ **INFERENCE, not measurement** | rides on M1/M2 | the sampling instant is not observable |
+| 2 | the data eye | ⛔ **RE-SCOPE — it is a histogram** | rides on M1 | horizontal only; no amplitude axis, ever |
+
+**All five share one procedural prerequisite.** MISO only produces an edge where the data *changes*
+— a sector of `$00` yields no edges at all. So a known high-transition pattern must be written to
+the scratch LBA once, in RAW mode, before any capture. `$AA` (`10101010`) transitions every bit
+and yields the maximum 4,096 edges per sector; M2 additionally needs varied run lengths (below).
+Writes stay confined to LBA `100_000`, as in the bit-centering campaign.
+
+---
+
+### 7.1 ⭐ M4 — CROSS-CHECK AGAINST THE BAND-DERIVED ns EDGES · **do this one first**
+
+**Quantity.** Whether the *directly measured* loop delay (M1) is consistent with the delay
+*inferred* from pass/fail band edges — the stage-4 lower edges of 15.0 / 16.0 / 16.7 / 17.1 ns
+across sysclk 200–350, and the ~11 ns read-side constant.
+
+**Procedure.** Run M1 on **two cards with opposite band behaviour**: a stage-4 card (bounded lower
+edge) and the Red (lower edge unbounded at every rate). 4 sysclk points each = 8 runs.
+
+**Computation.** Not an equality test. The band edge is the threshold of a *pass/fail* process; the
+loop delay is a *physical* time. They are expected to differ by a fixed offset — the smart pin's
+setup requirement plus the streamer start offset — which is unknown but **common to every card on
+the same board**. So the test is:
+
+```
+    offset(card) = D_measured(card) − band_edge(card)
+    PREDICTION: offset is THE SAME for every card, within the error bars.
+```
+
+That is a much stronger test than "the two numbers are close", and it is falsifiable.
+
+**Precision.** ±1.0–1.5 ns on `D`, against a 2.1 ns spread across the four band edges. Adequate,
+not luxurious.
+
+**Pre-registered prediction** (from the §13 fixed-delay model): stage-4 ≈ **16 ns** SCK-edge →
+MISO; the Red **materially less**.
+
+**⛔ Limits specific to M4.**
+1. **Not fully independent in method.** The band edges came from a sysclk sweep, and M1 uses a
+   sysclk sweep. The *physics* being read is genuinely different — pass/fail of a decoded byte
+   versus direct edge timing — but a systematic error common to sysclk sweeping would appear in
+   both. Say so rather than calling them independent.
+2. **n = 2 is thin.** A "constant offset" claim over two cards is weak; four or more makes it real.
+   M5 supplies them if it runs.
+3. If the offset is *not* constant, this instrument cannot say **which** of the two numbers is
+   wrong — only that they disagree.
+
+**What falsifies it.** A card-dependent offset. **Disagreement is worth more than agreement here**
+— it would mean one of the two routes to a delay is measuring something other than what we think.
+
+---
+
+### 7.2 ✅ M1 — SCK→MISO LOOP DELAY, PER CARD
+
+**Quantity.** `D` = the interval from the SCK edge that clocks out a data bit, to the MISO
+transition presenting that bit, as seen at the mirror pins.
+
+⚠ **This is a LOOP delay, not the card's output delay.** It contains, and cannot separate: P2 SCK
+pad → board → card input, the card's internal launch, and card pad → board → P2 MISO net. **Card
+comparisons on one socket are clean** (board terms are common); **absolute values are not** the
+card's `tODLY` and must never be reported as such — the more so because §5.5 shows there is no
+published `tODLY` to compare them to.
+
+**Procedure.**
+- Write the `$AA` pattern to LBA `100_000` once (RAW mode).
+- Capture one sector read at **sysclk 200 / 250 / 300 / 350 MHz with hp 4 / 5 / 6 / 7**, which
+  holds SCK at **exactly 25.000 MHz** in all four arms — the constant-rate row.
+- 32 KB, 8-pin mode, base 48, `SETXFRQ $8000_0000` (1 sample/sysclk), capture cog owns the cog.
+- **Repeat each sysclk point at least twice** (see limit 5).
+- Locate the data phase by the `$FE` start token; measure only within it.
+
+**Computation.** For each measured bit, `n = (MISO edge sample) − (launching SCK rise sample)`. All
+bits at one sysclk should give the same `n`. Then, with `T_i = 1/f_i` and `φ = frac(t_s·f_i)` where
+`t_s` (the SCK mirror edge's absolute position) is a second unknown fixed in ns:
+
+```
+    n_i − φ_i  ≤  D/T_i  <  n_i + 1 − φ_i          for i = 200, 250, 300, 350 MHz
+    → intersect the four constraints over (t_s, D); report the surviving D-interval
+```
+
+**Precision.** ±1.0–1.5 ns from four points. ±0.5 ns only if the sweep can be widened past
+`sysclk = 50 × hp`, which is licensed **only if `D` is rate-independent** (§5.2).
+
+**⭐ The discriminator this measurement exists to settle.** Compare `n` across the four sysclks:
+
+| observation | meaning |
+|---|---|
+| `n` **constant in sysclks** across the sweep | it is a **PHASE** — scales with the clock |
+| `D` **constant in ns**, so `n` grows with sysclk | it is a **PROPAGATION DELAY** — the §13 model |
+
+**⛔ Limits specific to M1.**
+1. **Loop delay, not card delay** — as above. Never attribute it to the card alone.
+2. **Mirror residual.** The common-mode cancellation of §5.4 leaves 0.2–0.4 ns, because the MISO
+   mirror is driven by the card's output impedance while SCK/MOSI mirrors are driven by a P2 pad.
+   That residual is inside the ±1 ns budget but is **not zero**.
+3. **Only transitioning bits produce edges** — hence the `$AA` prerequisite.
+4. **Repetition inside one capture adds nothing.** Every SCK edge shares the same `φ` (§5.2), so
+   4,096 edges are 4,096 identical readings. Resolution comes only from the sysclk sweep.
+5. **Metastability at boundaries.** An edge within tens of ps of a sample instant is recorded
+   nondeterministically. A 1-sample disagreement between repeats of the same sysclk point is
+   therefore **not noise to be averaged away** — it localises `D` near a known boundary and should
+   be recorded as a straddle, not a mean.
+6. **Drift between arms.** Timing moves ~0.3 %/10 °C and ~2 %/100 mV. Four arms are four separate
+   builds and downloads; a warm board and a cold board are not the same instrument.
+
+**What falsifies it.** **An empty feasible region** — no `(t_s, D)` satisfies all four constraints.
+That refutes the premise that `D` is constant across the sweep, and it is a result, not a failure.
+
+---
+
+### 7.3 ⛔ M2 — THE DATA EYE · **must be re-scoped and renamed**
+
+**Quantity as originally stated** — an eye diagram — **is not obtainable by this instrument.** What
+*is* obtainable: **a horizontal edge-position histogram at a fixed threshold** — the distribution
+of MISO transition times relative to the launching SCK edge, over many bits.
+
+**Procedure.** Same captures as M1, but the per-bit values are **kept rather than collapsed**. The
+pattern must differ from M1's: `$AA` has uniform run length and therefore uniform ISI, which
+produces an artificially narrow histogram. Use a pattern with **mixed run lengths** (1, 2, 3, 4
+identical bits) and **record the preceding run length with every edge**, so any spread can be
+attributed to ISI rather than to the instrument.
+
+**Computation.** Histogram of `n` over the ~4,096 transitions, per sysclk; convert bins to ns and
+overlay the four sysclks.
+
+**Precision.** Bin width = one sample = **2.857 ns at 350 MHz**. The effect is ~4 samples wide, so
+expect a shape with **about four bins in it**.
+
+**⛔ Limits specific to M2 — this is the measurement the instrument serves worst.**
+1. **There is no vertical axis. Ever.** Eye *height*, overshoot, ringing, droop, a marginal high
+   that never reaches 2.0 V — all invisible (§4.1). If signal integrity is the real fault, this
+   measurement will show a clean histogram and say nothing.
+2. **Width is biased and the bias is unmeasurable here.** Rising edges are timed at 1.65 V and
+   falling at 1.35 V, so any width or duty figure carries `300 mV ÷ slew_rate` of systematic error —
+   0.3 ns at 1 V/ns, **3 ns at 0.1 V/ns** (§4.2). Prefer rise-to-rise comparisons, which cancel it.
+3. **Repetition adds no resolution.** Every bit shares `φ`, so a narrow histogram does **not** mean
+   a clean signal — it means the ISI is smaller than one sample. Absence of spread is absence of
+   evidence, not evidence of absence.
+4. **Four bins is a shape, not a distribution.** Do not fit, do not quote a standard deviation, do
+   not compute an eye-opening percentage from it.
+5. **Only transitions are visible**, so the histogram is a sample of the bits, not of the waveform.
+
+**What falsifies it.** Nothing — it is a survey, not a test. **That is precisely why it ranks last**
+and why deliverable 4 goes first.
+
+---
+
+### 7.4 ⚠ M3 — WHERE OUR SAMPLING INSTANT SITS IN THE EYE · **inference, not measurement**
+
+**Quantity.** The offset between the MISO smart pin's sampling instant and the data-valid window.
+
+**⛔ The capture cannot observe this.** MISO's smart pin is **disabled** during capture — that is
+what frees the pin for the streamer — so the sampling instant does not exist to be recorded. No
+change to the instrument fixes this; it is structural.
+
+**Procedure — two instruments, combined.**
+- **(a)** the capture (M2) gives the data-valid window edges in ns relative to the SCK edge;
+- **(b)** the **existing** align-delay band sweep gives the set of `align_delay` values that decode
+  correctly;
+- overlay the pass band, converted to ns, on the data window.
+
+**Computation.** Interval overlay. The result is *where the pass band sits inside the data window*.
+
+**⛔ Limits specific to M3.**
+1. **The headline limit:** the sampling instant is **not observable**, only computed from the mode
+   relative to the SCK edge.
+2. **The trap:** `align_delay` moves the **streamer start**, which is *not* the same quantity as
+   where the MISO smart pin samples. Conflating them is the error this note exists to prevent.
+3. **The two instruments share no measured anchor.** The capture records SCK; the band sweep
+   records nothing. Their time bases are aligned **by calculation**, so the overlay carries an
+   unquantified systematic — it is an assumption, not a result.
+4. The proposed two-pass check (capture one pass, read normally the next, compare the decoded byte
+   against the waveform) validates the **decode chain**. It is a **consistency check, not a
+   measurement** of the sampling instant, and must not be reported as one.
+
+**What falsifies it.** A pass band that lies **outside** the measured data window would mean one of
+the two instruments is mis-anchored — informative, but it would not say which.
+
+---
+
+### 7.5 ⚠ M5 — CONTINUUM VS TWO CLASSES, ACROSS CARDS
+
+**Quantity.** The distribution of `D` (M1) across many cards. A **unimodal spread** supports the
+physical-delay model and licenses a per-card **runtime** pad — Stephen's stated goal. A **clean
+bimodal split falsifies the simple delay model**, because a physical propagation delay should not
+come in exactly two values.
+
+**Procedure.** M1 on **≥ 6 cards**, drawn from the census's 18 negotiating / 4 stage-4. Four sysclk
+arms per card = **24+ runs**. Read-only apart from the one `$AA` pattern write per card.
+
+**Computation.** Plot the per-card `D` intervals; test for a gap wider than the error bars.
+
+**⛔ Limits specific to M5.**
+1. **Underpowered as specified.** ±1.0 ns against a class separation that might be ~2 ns is about
+   **1.4σ** — that will not settle a bimodality question. Needs the widened sysclk sweep (itself
+   conditional on rate-independence) or more cards, and probably both.
+2. **All cards must be measured on the SAME socket.** The two sockets already differ by a measured
+   ~7.5 MHz timing delta; mixing them makes socket a confound that looks exactly like a class split.
+3. **Selection bias.** The drawer is not a random sample of the market, and the exclusions fall on
+   the small side of the split: `$0000_0E2F` (write-failure specimen) may never be seated, and the
+   Kingston 2 GB heats when powered. Both are excluded, and both are stage-4-adjacent.
+4. **Per-card stability is a precondition.** M1's empty-region test must pass **for every card**
+   before the ensemble means anything — a card whose `D` is not constant cannot be placed on the
+   axis at all.
+5. Thermal drift across a 24-run session (limit 6 of M1) is a bigger deal here than anywhere else,
+   because the comparison is *between* runs rather than within one.
+
+**What falsifies it.** A clean bimodal split **falsifies the simple fixed-delay model** — and that
+is the outcome most worth having, because it would say the pad cannot be derived from a single
+per-card delay number and the runtime rule needs a different input.
+
+---
+
+## 8. ⭐ STRENGTHENING THE PASSES — THE BEST WE CAN DO FOR EACH
+
+§7 specifies each measurement as currently conceived. This section says what would change to get
+the most out of each, and what grade that buys. **Six of these are cross-cutting (§8.1) — they lift
+every measurement at once, and two of them are the difference between a suggestive campaign and a
+decisive one.**
+
+---
+
+### 8.1 SIX CHANGES THAT LIFT EVERY MEASUREMENT
+
+#### U1 — Use all eight channels. The mode already captures them, free.
+
+8-pin mode writes **1 byte per sample whether four pins are used or eight**. Base 48 covers
+P48–P55. Capturing only four signals **throws four channels away at zero saving**. Spend them:
+
+| pin | signal | what it buys |
+|---|---|---|
+| P48 | SCK | the reference edge |
+| P49 | **SCK′** — a second identical stub off the same net | ⭐ **the instrument's noise floor**: any P48/P49 disagreement is pad skew + synchroniser + metastability, and **nothing physical**. We currently have no empirical noise figure at all |
+| P50 | **MOSI** | ⭐ the known-answer control — see U2 |
+| P51 | MISO | the measurand |
+| P52 | **MISO′** — a second identical stub | noise floor on a **card-driven** net, where the source impedance differs from a P2 pad (§5.4) |
+| P53 | CS | transaction framing — cheap, keep it |
+| P54/P55 | a smart-pin square wave at a known integer period | confirms the sample rate is the rate we believe |
+
+The cost is wire and solder, not capture depth. **Nothing is given up.**
+
+#### U2 — ⭐ MOSI is a known-answer control, and it rides free in every capture
+
+MOSI is launched by the P2's own smart pin from the same SCK. That path is a **digital pipeline**,
+so its offset from SCK is fixed **in sysclks**. MISO's offset, if the §13 model is right, is fixed
+**in nanoseconds**. So one capture contains **both limbs of the campaign's central question**,
+measured by the same instrument, in the same run, on the same grid:
+
+```
+    SCK → MOSI    constant in SYSCLKS across the sweep   ← MUST hold, or the instrument is broken
+    SCK → MISO    constant in NANOSECONDS across sweep   ← the hypothesis under test
+```
+
+**This is the positive control the instrument has never had.** It has been wrong twice — once in
+statistics, once in the execution model — and on neither occasion could anything on the board have
+caught it. This would have.
+
+> **Make it a gate.** If `SCK→MOSI` does not come out constant in sysclks, **no other number from
+> that run is reportable.** Same standing as the `-D WRONG_BASE` arm: a check that must fail when
+> it should, paired with a check that must pass when it should.
+
+#### U3 — ⭐⭐ Fine sysclk stepping turns the quantiser into a null detector
+
+**This is the single largest gain available, and it costs bench runs rather than hardware.**
+
+A coarse sweep gives one integer `n` per sysclk. Step sysclk **finely** and `n` **flips** from `k`
+to `k+1` at some frequency — and near that flip the reading becomes **unstable run to run**
+(metastability, §4.4). **That instability is not noise. It is the balance point**, and it localises
+the edge to within the metastability window — tens of ps — rather than one sample.
+
+```
+    coarse sweep  →  find where n changes
+    fine-step sysclk across that region
+    →  find the frequency where repeated runs split ~50/50   ← the null
+```
+
+**Sensitivity:** at `D ≈ 16 ns`, a 1 MHz change in sysclk moves `D·f` by 0.016 samples, so a full
+sample takes ~60 MHz. **A 1 MHz step therefore resolves about 1/60 of a sample ≈ 0.05 ns.** Several
+flips across the range over-determine the two unknowns of §5.2 heavily.
+
+**Effect: ±1.0–1.5 ns becomes roughly ±0.1 ns — and it fixes M1, M4 and M5 simultaneously.**
+
+#### U4 — Sweep sysclk at RUNTIME, in one binary
+
+`CLKSET(mode, freq)` sets clock mode and frequency at runtime, **updates `clkfreq` automatically**,
+and needs ~10–20 ms for PLL lock (`p2kbSpin2Clkset`). So the entire sweep fits in **one build and
+one download** instead of one per point.
+
+That matters beyond convenience: it **removes build-to-build and thermal drift between points** —
+M1's limit 6 and M5's limit 5 — because every point is taken seconds apart on one warm board rather
+than across separate download cycles. **U3 is only practical because of U4**: a 20-point fine sweep
+is 20 rebuilds otherwise.
+
+**Two requirements, both mandatory:**
+- **DEBUG's baud derives from `clkfreq`.** Changing sysclk mid-run corrupts the transcript.
+  **Buffer every result in hub, restore the original sysclk, then print.** Nothing is emitted while
+  the clock is swept.
+- **The driver derives its SPI half-period from `clkfreq`.** After each `CLKSET` the SPI clock must
+  be re-established, or SCK runs at the wrong rate — **silently**, since binary size does not
+  change. **Every point prints its own measured sysclk and SCK rate**, per §6.
+
+#### U5 — Forward/reverse ordering on the sysclk axis
+
+Sweep up, then back down, in one session. Monotonic drift (thermal, supply) shows as a
+forward/reverse disagreement cell-for-cell. This is the campaign's existing `-D REVERSE` discipline
+applied to a new axis — and it has already caught order contamination once, which is why the `+3`
+constant was not trusted.
+
+#### U6 — A physical stub-swap control
+
+§5.4's residual — 0.2–0.4 ns from the source-impedance difference between a P2-driven and a
+card-driven net — is **calculated, not measured**. Measure it: run one pass, have the bench
+**physically exchange the SCK and MISO mirror wires at the P2 end**, run it again.
+
+- `D` moves ⇒ the difference is stub-attributable **and now quantified**.
+- `D` does not move ⇒ the stubs are equivalent and the residual is bounded by run-to-run noise.
+
+One extra run and one wire swap, and a calculated assumption becomes a measured bound.
+
+---
+
+### 8.2 M4 — cross-check · **from suggestive comparison to real convergence test**
+
+| change | why |
+|---|---|
+| ⭐ **Re-run the band sweep in the SAME session as the capture, same card, same build** | As specified, M4 compares a capture taken *now* against band edges from sessions 39–41 — importing temperature, driver version and seating differences as candidate explanations for any disagreement. **This is the biggest single strengthener for M4** and it costs one extra arm |
+| **n = 2 → n ≥ 4** (two stage-4, two negotiating) | "the offset is constant" needs replicates; two points define a line and prove nothing |
+| **U2 gate** | attributes a disagreement to the instrument rather than to the physics |
+| **U3 precision** | ±0.1 ns against a 2.1 ns spread across the four band edges — comfortable rather than marginal |
+| **Pre-register the offset** before measuring | §9 of the brief already requires this; it stops a story being fitted afterwards |
+
+**Best achievable: a same-session, four-card, ±0.1 ns test of a constant offset, carrying a positive
+control.** That is a convergence test between two independent routes to a delay — not a comparison.
+
+### 8.3 M1 — loop delay · **±1 ns → ~±0.1 ns, with rate-independence tested rather than assumed**
+
+| change | why |
+|---|---|
+| **U3 + U4** | the precision, and the practicality of getting it |
+| **Run BOTH grids: the constant-rate four (`sysclk = 50 × hp`) AND the free fine grid** | the free grid is licensed *only* if `D` is rate-independent — so **check the four constant-rate points against the free ones**. Self-validating: the assumption that permits the method is tested by the method |
+| **U1's SCK′ duplicate stub** | turns "a 1-sample disagreement between repeats" from a judgement call into a comparison against a **measured** noise floor |
+| **U5 forward/reverse** | drift |
+| **U6 stub swap** | §5.4's residual measured instead of calculated |
+| **Hunt straddles deliberately** rather than treating them as noise | a straddling point pins `D` to a boundary within tens of ps — a straddle is **more** informative than a clean reading, and the current spec would average it away |
+
+⛔ **Stays broken:** it remains a **loop** delay. Separating board round-trip from card launch needs
+a different board, and the Edge socket is not probeable. No amount of precision fixes attribution.
+
+**Best achievable: `D` to ~±0.1 ns, rate-independence tested, drift removed, noise floor measured —
+still a loop delay, and still reported as one.**
+
+### 8.4 M2 — the eye · **stop histogramming; regress against run length**
+
+The rescue is to change the *question*, not the instrument.
+
+⭐ **ISI depends on the preceding run length.** Design the pattern with balanced runs of 1–8
+identical bits and **record the preceding run length with every edge**. Then group by run length
+and compare groups:
+
+- edges in different run-length groups sit at genuinely **different physical times**;
+- so different **fractions** of each group land in sample `k` versus `k+1`;
+- **comparing group fractions therefore yields sub-sample resolution.**
+
+**Run length is a *physical* dither, and it works where repetition does not** (§5.2) — repetition
+re-measures the same edge, run length moves it. Combine with U3: each sysclk slides the grid
+against the fixed edge positions, slicing the ISI distribution differently.
+
+⛔ **Stays broken:** no amplitude axis, ever; and the 300 mV Schmitt width bias is unmeasurable from
+inside. Mitigate by preferring **rise-to-rise** comparisons within a run-length group, which cancel
+the threshold asymmetry.
+
+**Best achievable: an ISI-versus-run-length curve at sub-ns resolution, horizontal only.** That is a
+far better deliverable than "the eye" — it predicts which data patterns are worst case, which is a
+live candidate for why some cards fail. **Rename it accordingly; do not ship the word "eye".**
+
+### 8.5 M3 — sampling instant · **anchored inference instead of a calculated one**
+
+| change | why |
+|---|---|
+| ⭐ **U2 supplies the missing anchor** | M3's limit 3 was that capture and band sweep share **no measured reference**. MOSI is visible in the capture *and* launched by the same smart-pin infrastructure the driver's `align_delay` is expressed against. That makes it a shared, measured anchor — "aligned by calculation" becomes "aligned through a channel present in both" |
+| **Interleave, never compare across sessions** | sweep `align_delay` and at each value take **both** a capture and a normal read, same card, same run. Every other variable held |
+
+⛔ **Stays broken:** the sampling instant is **not observable** — MISO's smart pin is disabled to
+free the pin for the streamer. That is structural, and no change to the instrument reaches it.
+
+**Best achievable: an anchored inference with everything else controlled — enough to place the
+sample point in the window and state a margin, not enough to call it a measurement.** It must keep
+being reported as an inference.
+
+### 8.6 M5 — continuum vs classes · **underpowered → decisive, for free**
+
+| change | why |
+|---|---|
+| ⭐ **U3, inherited from M1** | **this is the whole fix.** ±1 ns against a ~2 ns split was ≈1.4σ; ~±0.1 ns makes it ≈20σ. M5 becomes decisive on the back of M1's upgrade, with **no extra cards required for power** |
+| **One socket, enforced** | the two sockets differ by a measured ~7.5 MHz; mixing them manufactures a split that looks exactly like a class boundary |
+| **Interleave cards** — A,B,C then C,B,A | drift across a long session shows as an order effect rather than hiding in the spread |
+| **Carry `SCK→MOSI` per card as a covariate** | it is P2-side only, so it **must** be identical for every card. Any card-to-card variation in it is instrument or board drift, and can be **subtracted from `D`** |
+| **Coverage** | all reachable stage-4 cards (minus the two standing exclusions) and 8+ negotiating, from the census's 18/4 |
+
+**Best achievable: a decisive unimodal-versus-bimodal ruling with drift subtracted via a per-card
+control.** More cards then buy coverage rather than power.
+
+---
+
+### 8.7 ⛔ WHAT STAYS BROKEN NO MATTER WHAT
+
+Four limits are structural. No pass design, precision, or run count reaches them, and they should
+be stated in any result this instrument produces:
+
+1. **No amplitude axis.** If the fault is signal integrity — overshoot, a marginal high, a slow
+   edge loitering in the forbidden band — this instrument shows a clean trace and says nothing, at
+   any precision. Only a scope sees it, and the Edge module socket is not probeable.
+2. **The loop delay cannot be decomposed** into board round-trip and card launch.
+3. **The MISO sampling instant is not observable** while the pin is being captured.
+4. **The Schmitt width bias cannot be measured from inside** the instrument that has it.
+
+Everything else above is reachable, and most of it is reachable cheaply.
+
+---
+
+## 9. Open question, before anything is built
+
+⚠ **Stephen's "whole other leg we haven't spoken of" is still unraised.** It could bear on the pin
+choice (P48–P55 — now eight channels, not four, per U1), on the wire discipline §5.4 and U6 make
+mandatory, or on the approach itself. **Ask for it before cutting wire.**
