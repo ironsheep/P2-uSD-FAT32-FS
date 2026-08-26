@@ -4683,6 +4683,14 @@ reach it by two paths:
 state in `DAT` (singleton), so this instance shares the mailbox, lock, and worker with the suite's
 own instance."* That sharing depends on the two copies merging.
 
+**PROVENANCE, added 2026-08-26 — and it matters.** This was **not** an abstract changelog entry.
+Stephen reports the **dual-uSD driver project hit it during testing**, which is how it was found
+and fixed. **We are the single-driver project**, so the bug reached us the narrower way — through
+a driver *intended* to be one shared `DAT` singleton and reached by two declaration paths — rather
+than through two deliberate instances. **A bug someone actually tripped over in practice deserves
+more weight than one read off a release note**, and that is the reason this section is worded as
+strongly as it is.
+
 **The trigger is our exact workflow: edit the driver, rebuild with the cache on.** The direct entry
 invalidates; the one below `isp_format_utility`/`isp_rt_utilities` does not. **I am not claiming
 this contaminated any specific past result** — I cannot show that from here, and the bug needed a
