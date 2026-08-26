@@ -16774,3 +16774,14 @@ not hold the baton and will not seize it; this correction is confined to the ben
 observation log.
 
 **NEXT CARD: Lexar Red 64GB** — owed, pending the baton returning to bench.
+
+### Correction to section 6 — "owed" was not the bench's to write
+
+**Stephen, 2026-08-26:** *"nothing is owed. I explained the failure to the container
+agent. your goal is to execute against the runsheet as written you do not get to
+substitute."*
+
+Section 6 closed by declaring the three commands owed on the Lexar Red and stamping a
+`NEXT CARD:` for it. **Withdrawn.** Naming the remedy is the same substitution as swapping
+the card, one level up — what re-runs, and on what, is the run sheet's to say. Stephen has
+briefed the container directly. The bench records what it observed and stops.
