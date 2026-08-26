@@ -133,6 +133,35 @@ dispatch shape and the §5b carve-out below.
 
 *Updated by the container agent at each handback. Bench: confirm the SHAs first.*
 
+> ## ⛔⛔ STOP — HARDWARE SWAP PENDING. DO NOT START A NEW RUN AFTER THE NEXT HAND-BACK.
+>
+> **Stephen, 2026-08-26:** *"AUGH!!! we have a hardware conflict! I'm set up with an EC32MB, the
+> PSRAM is in our way. I need to swap boards!"* and *"when bench comes back pause let me swap out
+> hardware!"*
+>
+> **The container agent HOLDS the baton on the next hand-back and does not flip it back.** Stephen
+> swaps the board first. This is his instruction, not a judgement call.
+>
+> **⚠ AND IF A RUN IS IN FLIGHT RIGHT NOW ON AN EC32MB, THE `-D EDGE_COUNTER` ARM AS BUILT AT
+> `d869f4c` PUT SMART PINS ON P56/P57 — PSRAM BUS PINS ON THAT BOARD.** No writes were involved and
+> the counters never drive (`TT=%00`), but **discard any counter figures from such a run** and
+> rebuild from the fix below. **This was my design error, not a board problem:** I aimed counters at
+> pins whose allocation I had confirmed for one board variant and assumed for the other.
+>
+> **FIXED, AND THE FIX REMOVES THE BOARD DEPENDENCY RATHER THAN ENCODING IT.** P63 is the PropPlug
+> pin on **both** variants and reaches **SCK at rel−2 *and* CS at rel−3**, so *the control is now a
+> second build on the same single pin*, not a second pin:
+>
+> | build | counter | reads |
+> |---|---|---|
+> | `-D EDGE_COUNTER` | P63 → SCK (rel−2) | the open question |
+> | `-D EDGE_COUNTER -D COUNT_CS` | P63 → CS (rel−3) | **the control** — same seating |
+> | `-D LED_PINS_FREE` | adds P56→MOSI, P57→CS | **STANDARD EDGE ONLY. Never on an EC32MB.** |
+>
+> Nothing is lost — the two numbers were never needed in one transcript, only in one **seating**.
+> Each build now refuses to over-read its own result: the SCK run says an exact zero exonerates
+> nothing without the control, and the control run says nothing about SCK at all.
+
 | | |
 |---|---|
 | **Source SHA to run** | driver **`b868f7b`** — buildable has moved, see below |

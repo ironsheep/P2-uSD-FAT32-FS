@@ -493,19 +493,49 @@ PUB go() | status, hp, sckBit, csBit, mosiBit, misoBit, csIdx, period, nOk, nFai
     ' Safety: TT=%00 throughout. p2kbArchSmartPins, non_dac_smart_pin_modes: "x0 = disabled
     ' regardless of DIR", and which_modes_need_p_oe lists counters under "not_needed". DIRH
     ' enables the counter WITHOUT enabling output. These observe and cannot drive.
+    ' *** THE CONTROL IS A SECOND BUILD, NOT A SECOND PIN. THAT IS THE BOARD FIX. ***
+    ' Stephen is set up on a P2-EC32MB, whose PSRAM occupies the upper pins -- P56/P57
+    ' among them. Aiming counters there would have put smart pins on the PSRAM bus.
+    '
+    ' Rather than encode a board-specific pin map I cannot verify (P2KB carries no
+    ' board-level allocation, and guessing one is how this front lost sessions before),
+    ' THE DEPENDENCY IS REMOVED FROM THE CRITICAL PATH ENTIRELY. P63 is the PropPlug pin
+    ' on BOTH board variants, and it reaches SCK at rel-2 AND CS at rel-3. So the control
+    ' runs as a SECOND BUILD of the same instrument, on the same one pin, on any board.
+    ' Nothing is lost: the two numbers were never needed in the same transcript, only in
+    ' the same seating.
+    '
+    ' P62 stays excluded on every board -- it is the DEBUG TX pin, and every debug() call
+    ' reconfigures it, which is what returned exactly zero in session 72.
+#ifdef COUNT_CS
+    startCounter(63, $5000_0000)                '  rel-3 -> P60 CS    <<< THE CONTROL RUN
+    debug("  *** CONTROL RUN: P63 -> CS (rel-3, AAAA %0101), mode %01110, silicon.")
+    debug("  *** CS is PLAIN GPIO -- no smart pin on it, ever -- and rises once per")
+    debug("  *** transaction on deselect. EXPECT A SMALL NON-ZERO COUNT, ~1 per read.")
+    debug("  *** A REAL COUNT HERE PROVES THE COUNTER MECHANISM IS ALIVE, which is the")
+    debug("  *** one thing session 72's exact zero could not establish. Pair this run")
+    debug("  *** with the default (SCK) run from the SAME SEATING and read them together:")
+    debug("  ***   CS real + SCK zero  -> SCK genuinely reads zero through AAAA. A FINDING.")
+    debug("  ***   CS zero             -> mechanism dead. BOTH runs are void.")
+#else
     startCounter(63, $6000_0000)                '  rel-2 -> P61 SCK   <<< THE ONE THAT MATTERS
+    debug("  *** P63 -> SCK (rel-2, AAAA %0110), mode %01110, silicon. Checked against")
+    debug("  *** p2kbArchSmartPins configuration_format.fields.aaaa.")
+    debug("  *** ~4_096+ per sector read means the burst was always on the wire.")
+    debug("  *** AN EXACT ZERO EXONERATES NOTHING BY ITSELF -- it needs the control run.")
+    debug("  *** Rebuild with -D COUNT_CS, same seating, to get it.")
+#endif
+#ifdef LED_PINS_FREE
+    ' *** OPT-IN ONLY, AND BOARD-SPECIFIC. *** On a STANDARD P2 Edge, P56/P57 are
+    ' high-impedance Schmitt-buffer inputs driving the status LEDs (dip-switch "LED" cuts
+    ' their power), so counters there are harmless and give both channels in one run.
+    ' *** ON A P2-EC32MB THEY ARE PSRAM BUS PINS. DO NOT BUILD THIS ARM ON THAT BOARD. ***
     startCounter(56, $3000_0000)                '  rel+3 -> P59 MOSI
-    startCounter(57, $3000_0000)                '  rel+3 -> P60 CS    <<< THE CONTROL
-    debug("  *** EDGE COUNTERS, mode %01110, silicon. AAAA checked against p2kbArchSmartPins.")
-    debug("  ***   P63 -> SCK  (rel-2)  expect ~4_096+   -- the open question")
-    debug("  ***   P56 -> MOSI (rel+3)  expect tens")
-    debug("  ***   P57 -> CS   (rel+3)  expect ~1        -- THE CONTROL: plain GPIO, no")
-    debug("  ***      smart pin ever, so a real count here proves the MECHANISM is alive.")
-    debug("  *** P62 DELIBERATELY EXCLUDED -- it is the DEBUG TX pin and every debug() call")
-    debug("  *** reconfigures it, which is what returned exactly zero in session 72.")
-    debug("  *** P56/P57 are high-Z Schmitt buffer inputs; TT=%00 means we never drive them,")
-    debug("  *** so the LEDs stay dark. The 'LED' dip-switch can cut their power if wanted.")
-    debug("  *** All three zero = dead mechanism. CS alive + SCK zero = a real finding.")
+    startCounter(57, $3000_0000)                '  rel+3 -> P60 CS
+    debug("  *** LED_PINS_FREE: P56 -> MOSI, P57 -> CS also counting.")
+    debug("  *** THIS ARM ASSUMES A STANDARD P2 EDGE. On an EC32MB, P56/P57 belong to")
+    debug("  *** the PSRAM bus -- rebuild WITHOUT this flag on that board.")
+#endif
     debug(" ")
 #endif
 
@@ -1128,16 +1158,20 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, secErr, edgeBef
         triggerCapture()
 #ifdef EDGE_COUNTER
         edgeBefore := RDPIN(63)
+#ifdef LED_PINS_FREE
         mosiBefore := RDPIN(56)
         csBefore   := RDPIN(57)
+#endif
 #endif
         rdT0 := GETCT()
         sec  := sd.readSectorRaw(PROBE_SECTOR, @secBuf)
         rdT1 := GETCT()
 #ifdef EDGE_COUNTER
         edgeAfter := RDPIN(63)
+#ifdef LED_PINS_FREE
         mosiAfter := RDPIN(56)
         csAfter   := RDPIN(57)
+#endif
 #endif
         secErr := sd.error()
 #ifdef CS_CENSUS
@@ -1247,10 +1281,16 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, secErr, edgeBef
         else
             debug("    read OK (status 0) -- a data phase DID occur on this transaction")
 #ifdef EDGE_COUNTER
-        debug("    *** SILICON EDGE COUNTS across this read ***")
+        debug("    *** SILICON EDGE COUNT across this read ***")
+#ifdef COUNT_CS
+        debug("      P63 -> CS   : ", udec_(edgeAfter - edgeBefore), zstr_(edgeAfter == edgeBefore ? @cDead : @cLive), zstr_(@cCtl))
+#else
         debug("      P63 -> SCK  : ", udec_(edgeAfter - edgeBefore), zstr_(edgeAfter == edgeBefore ? @cDead : @cLive))
+#endif
+#ifdef LED_PINS_FREE
         debug("      P56 -> MOSI : ", udec_(mosiAfter - mosiBefore), zstr_(mosiAfter == mosiBefore ? @cDead : @cLive))
         debug("      P57 -> CS   : ", udec_(csAfter - csBefore), zstr_(csAfter == csBefore ? @cDead : @cLive), zstr_(@cCtl))
+#endif
         ' *** AN EXACT ZERO IS NOT A MEASUREMENT. ***
         ' Session 72: this printed the "still tens" verdict ON A ZERO and concluded the streamer
         ' would be exonerated. NOTHING IS EXONERATED BY A ZERO. A command frame alone should
@@ -1265,20 +1305,29 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, secErr, edgeBef
         ' Without this branch an SCK zero has two readings and no way to choose. With it,
         ' the CS channel answers "is the mechanism alive?" BEFORE anything is concluded
         ' about SCK -- which is the discrimination session 72 did not have.
-        if csAfter - csBefore == 0 and mosiAfter - mosiBefore == 0 and edgeAfter - edgeBefore == 0
-            debug("    >>> *** ALL THREE COUNTERS ZERO -- THE MECHANISM IS DEAD. ***")
-            debug("    >>> CS is plain GPIO and MUST rise on deselect. Zero there means the")
-            debug("    >>> counters never ran. THIS RUN MEASURED NOTHING and exonerates nothing.")
-        elseif edgeAfter - edgeBefore == 0
-            debug("    >>> *** SCK EXACTLY ZERO WHILE THE CONTROL IS ALIVE. ***")
-            debug("    >>> The counters DO work, so this is not an instrument failure -- it")
-            debug("    >>> says SCK's read state does not reach AAAA while P_TRANSITION runs.")
-            debug("    >>> That is a FINDING about the smart pin, and it is a P2KB gap.")
+#ifdef COUNT_CS
+        ' *** THIS RUN CANNOT SPEAK ABOUT SCK AT ALL, AND MUST NOT TRY. ***
+        if edgeAfter - edgeBefore == 0
+            debug("    >>> *** CONTROL ZERO -- THE COUNTER MECHANISM IS DEAD. ***")
+            debug("    >>> CS is plain GPIO and MUST rise on deselect. THIS RUN AND ITS")
+            debug("    >>> PAIRED SCK RUN ARE BOTH VOID. Nothing is measured, nothing")
+            debug("    >>> exonerated -- session 72's lesson, applied to the control.")
+        else
+            debug("    >>> CONTROL ALIVE. The mechanism counts, so a zero in the paired")
+            debug("    >>> SCK run is a REAL READING, not an instrument failure.")
+#else
+        if edgeAfter - edgeBefore == 0
+            debug("    >>> *** SCK EXACTLY ZERO. ***")
+            debug("    >>> THIS ALONE EXONERATES NOTHING. It means dead-counter OR silent")
+            debug("    >>> wire, and this run cannot tell them apart. Rebuild -D COUNT_CS")
+            debug("    >>> from the SAME SEATING: if the control counts, this zero is a")
+            debug("    >>> real finding about P_TRANSITION's read state and a P2KB gap.")
         elseif edgeAfter - edgeBefore > 3000
             debug("    >>> THE BURST IS ON THE WIRE. Every streamer negative on this front is")
             debug("    >>> explained by the smart pin corrupting the SCK channel.")
         else
             debug("    >>> A real but small count. Command-frame magnitude, no burst.")
+#endif
 #endif
         ' *** THE OVERLAP TEST. *** Four stamps, one comparison, and it needs no model of the
         ' bus at all: if the capture closed before the transfer opened, or opened after it
