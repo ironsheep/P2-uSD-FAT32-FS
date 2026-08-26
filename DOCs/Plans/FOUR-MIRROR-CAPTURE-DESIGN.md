@@ -1547,6 +1547,70 @@ Not needed tonight, and none of it blocks the three runs above:
 
 ---
 
+## 11.6 ⭐⭐ MEASURED — THE INSTRUMENT WAS BUILT AND CERTIFIED, SESSIONS 81–88
+
+**This section is the record. Everything above it is design; this is what the hardware said.**
+
+### 11.6.1 The certification gates, and what they returned
+
+| gate (§11.2) | result |
+|---|---|
+| **4 — reproduce a known answer** | ✅ **4,736 SCK rises/sector**, 6/6 reads, decomposing `4,096 + 16 + 624` |
+| **2 — a forced signature** | ✅ **ratio exactly 2.000** — SCK 4,681 vs `32768/7`, MISO 2,340 vs `32768/14`, both exact |
+| **1 — `-D WRONG_BASE` must fail** | ✅ in place; the launch gate additionally **refused three of four candidate layouts** by design |
+| **3 — noise floor** | ⚠ not run — needs the duplicate stubs (§8.1 U1) |
+| **6 — zero calibration** | ⚠ not run |
+| **7 — forward/reverse** | ⚠ not run |
+| **8 — stub swap** | ⚠ not run; ⛔ **session 74's phase transparency was measured at P55 and has NOT been re-measured at P57** — this gates *band* work |
+
+### 11.6.2 ⭐ The five measurements, as they actually stand
+
+| # | status |
+|---|---|
+| **M1** launch delay | ⭐⭐ **TAKEN.** `mean = 10.000 sysclks`, **one bin, 2,340 edges, zero spread**. Launch = `mean − hp` = **3 sysclks ≈ 8.6 ns** at 350 MHz, ±1 sysclk |
+| **M2** edge histogram | ⭐ **exists** — the distribution prints. `$AA` has uniform run length so it shows one bin; the ISI-vs-run-length form needs a mixed pattern |
+| **M3** sampling instant | ⚠ unrun. Its anchor (U2's SCK→MOSI control) needs a **write** capture, since MOSI is corrupt on a read |
+| **M4** band cross-check | ⚠ unrun. Needs the band sweep in the same session **and** the P57 transparency re-check |
+| **M5** continuum vs classes | ⚠ unrun — **but see 11.6.4: it may not need U3 after all** |
+
+### 11.6.3 ⭐⭐ FOUR THINGS THE HARDWARE SETTLED THAT THE DESIGN GOT WRONG
+
+1. ⛔ **"The burst was never in the window" was never true.** It was a **blank probe sector**.
+   `$0000_5A5A` returned **0 non-zero bytes, 0 bit transitions**; sector 0 on a P2FMTER volume is
+   **10 bytes / 32 transitions**. The capture had been reporting an empty sector correctly for
+   twelve sessions. **`secBuf` had held the card's own answer since session 42 and was read zero
+   times.** *Suspect the reference before the hardware.*
+2. ⛔ **The mux cannot feed the streamer** (§10.7.2) — measured inert, session 71. Every wire-free
+   capture scheme in §10.7 is dead. **The streamer reads the pad.**
+3. ⭐ **Only the clock ever needs a mirror.** The data line is **released for its own burst** —
+   MISO for reads, MOSI for writes — so one jumper per socket serves both directions. **The
+   4-mirror harness in §10.5.1 was over-specified by 3 wires.**
+4. ⭐ **`TESTP` on a smart-pinned pin returns the flag**, which silently prevented arming twice.
+   The mirror **repairs** it: a plain pin returns a real level, so the edge-skip design works.
+
+### 11.6.4 ⭐ WHAT THIS CHANGES FOR THE DRIVER — the practical ranking
+
+Only three of the five can change driver code, and the order is not the order they were designed in:
+
+| | driver consequence |
+|---|---|
+| **M3** | ⭐⭐ *"move the default `align_delay` by N"* — one line, no new runtime machinery |
+| **M5** | ⭐⭐ decides the **shape**: a computed knob, or a two-way classifier |
+| **M1** | ⭐ decides **phase vs propagation delay** — the model the other two rest on |
+| M4, M2 | ⛔ **change nothing.** Confidence and context |
+
+⭐⭐ **And U3 (fine sysclk stepping) may be off the critical path entirely.** 0F14 measures ≈8.6 ns
+against the §13 model's ≈16 ns for a stage-4 card — a **2.6 sysclk** difference, **visible on the
+existing 1-sysclk grid.** Classifying cards needs no `CLKSET` machinery; only *measuring one
+precisely* does.
+
+⚠ **And none of the five gives the driver a runtime capability.** Whatever is learned must come out
+as a **rule** (the shipped `effectiveTxAlignDelay()` pattern), a **runtime self-calibration** (read a
+known sector at several pads at mount, keep the best), or a table (already rejected). **Whether the
+self-calibration is viable may matter more than any of the five.**
+
+---
+
 ## 12. Open question, before anything is built
 
 ✅ **Nothing on this document is blocked, and no pin question remains open.** The Edge socket's
