@@ -16599,3 +16599,28 @@ standing statement that the test regime is undecided.
 | Brief validation | **VALID mechanically; one element ungranted** |
 
 **NEXT CARD: retain**
+
+## 5. Stephen's ruling — 2026-08-26, and custody crosses back
+
+Put to him as one question with three options (run all 29 with the format granted · run
+28 and skip the format suite · hold until the new-hardware regime is settled). The bench
+recommended the first. **His answer: downscope the run**, and hand back immediately.
+
+So the entry baseline as briefed is **not** what will be taken. The scope reduction is
+his call and the shape of it is the container's to write — the bench does not choose
+which suites come out.
+
+**Nothing was spent.** No format, no writes, no hardware change, no suite run. The card
+is untouched and the rig is live and verified. The pre-reorg limb is still available on
+`ec92ebc` at whatever scope the container re-briefs.
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| Reason | user wants to downscope the run |
+| Runs this session | **1** — card identify only, read-only |
+| Writes / formats | **none** / **none** |
+| Hard stops raised | **1** — the format grant, now overtaken by the downscope |
+| Bounce count | **2**, unchanged |
+
+**NEXT CARD: retain**
