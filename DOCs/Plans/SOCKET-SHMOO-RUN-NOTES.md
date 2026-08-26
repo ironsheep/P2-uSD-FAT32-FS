@@ -16501,3 +16501,101 @@ not displaced — it is interrupted.** Reporting the three numbers, not a cause.
 | Brief validation | **ACCEPTED**; the GAP-2 arm returned an out-of-range value on the question limb and a questionable control (§1) |
 
 **NEXT CARD: retain `$0000_0F14`, seated.** LBA `100_000` holds `$AA` × 512.
+
+---
+
+# Session 93 — bench — 2026-08-26
+
+**Side: EXECUTING (bench).** macOS host, P2 attached. Host-native, gated; no managed
+policy file on this machine, so this session runs on discipline plus the project
+allowlist, not on enforcement.
+
+**Session opened as a resume with a standing instruction from Stephen:** *new hardware
+is in hand, the new test regime is not yet decided, ignore the in-flight bench requests
+and state, and park on the token.* The bench did exactly that, then the token flipped.
+
+## 1. Brief validation — session 92 → 93 entry baseline
+
+Baton arrived `holder: bench` at `2026-08-26T22:13:39Z`. Validated per §2a rule 3
+**before** accepting. Every mechanical claim in the brief checks out:
+
+| claim | verified |
+|---|---|
+| driver `ec92ebc` | ✅ `git log -1 -- src/micro_sd_fat32_fs.spin2` → `ec92ebc` |
+| roster `ca56c83` | ✅ `git log -1 -- src/regression-tests/` → `ca56c83` |
+| buildable `ec92ebc` | ✅ `git log -1 -- src/ diagnostic-tests/` → `ec92ebc` |
+| source scope clean | ✅ nothing in `git status --short -- src/ diagnostic-tests/` |
+| 29 suites | ✅ 28 base + `SD_RT_format_tests` gated behind `--include-format` |
+| `--include-format`, `--log` exist | ✅ both parsed by `run_regression.sh` |
+
+**Tree dirt, labelled:** `DOCs/Plans/ROUND-16-RUN-SHEET.md` and `tools/baton_flip.sh`
+modified. Both outside `src/ diagnostic-tests/`. Seen and disregarded for provenance —
+context, not a finding. Note that the dirt is **not DOCs-only** as the brief predicted;
+`tools/baton_flip.sh` is container-owned and uncommitted.
+
+## 2. Identity before permission — the card was read, not assumed
+
+`SD_card_identify` on the seated card, read-only, tier 1. Compiler **PNut-TS v1.55.4**.
+Transcript `tools/logs/SD_card_identify_260826-161551.log`.
+
+```
+L1: Gigastone OEM ASTC SDXC 58GB [FAT32] SD 6.x rev2.0 SN:$0000_0F14 2023/06
+L2: Class 10, U3, V30, SPI 25 MHz  [P2FMTER]
+L3: CSD claims TRAN_SPEED = 25 MHz; cardWarnings() = $00
+CARD-ID: $12_ASTC_2.0_00000F14_202306
+```
+
+**The card the brief names is the card that is seated** — PSN `$0000_0F14`. Stephen's
+"new hardware" has **not** displaced it, and one board enumerates and answers
+(`Prop_Ver G`). So `NEXT CARD: retain` is factually satisfied and the rig is live.
+
+⚠ **Three names for one PSN.** The run sheet calls it *Gigastone Camera Plus 64GB*, the
+card reports *Gigastone OEM ASTC SDXC 58GB*, and `DOCs/Agent-Reports/README.md:39` calls
+it *Gigastone ASTC SDXC 58GB* catalogued at `DOCs/cards/gigastone-astc-64gb.md`.
+Cosmetic, not a stop — recorded so whichever name is wrong gets corrected once.
+
+## 3. ⛔ Hard stop raised — the format grant is not the container's to give
+
+**The entry baseline was NOT run.** One element of the brief is blocked, and it is the
+destructive one.
+
+`--include-format` erases the card. Per the overlay's §4.8 residue, **format permission
+is not write permission**, and the regression card's destroy-and-reformat allowance is a
+**session grant given by Stephen when he clears a regression run** — not something a
+peer agent's brief can mint. No such grant exists in this session.
+
+Two facts that bound the stop rather than widen it:
+
+- **The card's role here is legitimate.** `FOUR-WIRE-BUS-DECODER-SPRINT-PLAN.md:94`
+  names `$0000_0F14` the sprint's *continuity control*. Its
+  *"never a certification card"* designation does not bar a reorg-regression baseline,
+  which is what this is. That objection is withdrawn.
+- **The `$AA` pattern at LBA `100_000` is NOT irreplaceable evidence.** The run sheet
+  (line 5929) records that `PATTERN_LBA` rewrites it each run. Formatting does not
+  destroy anything unrecoverable there.
+
+**And the perishability the brief leans on is not actually racing.** The brief states the
+container is FROZEN on `src/` and `diagnostic-tests/` for the duration. The pre-reorg
+limb cannot be lost while the bench holds the token — so holding custody and asking costs
+nothing, where guessing could spend the one destructive act on the wrong regime.
+
+**Escalated to Stephen**, not bounced to the container: the brief is well-formed, so a
+bounce would misreport it. What is missing is a human grant, crossed with his own
+standing statement that the test regime is undecided.
+
+## 4. State — hand-back
+
+| | |
+|---|---|
+| Baton | **HELD by bench** — deliberately, awaiting Stephen's decision; container stays frozen |
+| driver / roster / buildable | `ec92ebc` / `ca56c83` / `ec92ebc` |
+| Compiler | **PNut-TS v1.55.4** |
+| Source scope | **clean** · whole tree: run sheet + `tools/baton_flip.sh` dirty (container's) |
+| Runs this session | **1** — card identify only, read-only |
+| Writes | **none** · formats: **none** |
+| Hardware | untouched; jumper at P57 as left by session 90 |
+| Hard stops raised | **1** — the format grant (§3) |
+| Bounce count | **2**, unchanged — this is an escalation, not a bounce |
+| Brief validation | **VALID mechanically; one element ungranted** |
+
+**NEXT CARD: retain**
