@@ -15995,3 +15995,82 @@ retired.
 | Brief validation | **ACCEPTED** — and putting the sector analysis in both paths is what makes §1 a single-run pairing instead of a cross-run inference |
 
 **NEXT CARD: retain `$0000_0F14`, seated.** LBA `100_000` now holds `$AA` × 512 rather than zeros.
+
+---
+
+# BENCH SESSION 85 — ⭐⭐ **SCK IS OBSERVABLE AT P57. BOTH CHANNELS PUT THE DATA PHASE IN THE SAME TWO BLOCKS.** ⛔ **RUN 2 NEVER ARMED — DROPPING `SURVEY` RESTORED `SKIP = 200`.**
+
+**Side: EXECUTING agent (bench, macOS host).** Card **Gigastone "Camera Plus" 64GB, VIOLET,
+`$0000_0F14`**, seated. Compiler **PNut-TS v1.55.4**. Buildable `be0b25a`, driver `3765b2b`,
+roster `ca56c83`. **Stephen moved the 100 Ω jumper's far end from P55 to P57.** Writes: one
+sector, `$AA` × 512 to LBA `100_000`, RAW mode, rewritten by the arm each run.
+
+## 1. ⭐⭐ ch 1 (P57 — SCK through the jumper) is alive and dense
+
+**Run 1, `-D SURVEY -D BLOCKS_64` (1:64), 512 samples per block:**
+
+```
+ch 1 (P57, SCK) : 26,  24,  26,  383,  393,  22, …      total = 878
+ch 2 (P58, MISO):  8,   6,   4,  253,  260,   4, …      total = 535
+```
+
+**The jumper carries at P57 and SCK is observable.** ch 2's total of **535** reproduces session
+84's **535** exactly under the same conditions.
+
+## 2. ⭐ Both channels put the data phase in the SAME blocks — 3 and 4
+
+Two different pins, one of them reached through a wire, and they agree on **where** the burst is.
+That is independent corroboration of the location, not a second look at the same signal path.
+
+## 3. The magnitudes are the expected ones, and ch 1's excess is not an anomaly
+
+Block = **512 samples**; at hp=7 one SCK period is **14 sysclks** and one bit is 14 sysclks, so
+`$AA` gives MISO a **28-sysclk** period.
+
+- **ch 2 (MISO):** 64/28 = 2.29 periods per sample → heavily aliased, effectively random phase →
+  **~0.5 transitions/sample = ~256 per block.** **Observed 253 and 260.** Textbook.
+- **ch 1 (SCK):** period 14, and **64 mod 14 = 8**, so phase advances 0.571 per sample — a
+  *rational* beat repeating every 7 samples, which yields ~6 transitions per 7 ≈ **0.86/sample**.
+  **Observed 383 and 393 = 0.75/sample** — well above the random 0.5 and in line with the beat.
+
+**So ch 1 reading higher than ch 2 is the expected consequence of SCK's shorter period**, not
+evidence of anything extra on the wire.
+
+## 4. ⛔ Run 2 measured nothing — it never armed
+
+```
+SCK_EDGE_SKIP = 200
+mode=$C0FB_0000  STAGE=6  BYTES WRITTEN=4_096 (computed) non-sentinel=0
+mode=$C0F5_0000  STAGE=6  ... non-sentinel=0
+mode=$E0F6_0000  STAGE=6  ... non-sentinel=0
+```
+
+**Every candidate: `STAGE=6`, `non-sentinel=0` — buffers untouched, the streamer never ran.**
+All-zero block lists on ch 1 and ch 2 are therefore **unarmed, not idle** — the distinction I
+raised in session 81, and it applies exactly here.
+
+**Cause: `-D SURVEY` is what forces `SCK_EDGE_SKIP = 0`.** Dropping it to get full rate also
+dropped that override and restored the default **200** — the value session 54 proved can never be
+satisfied, because the skip loop counts `TESTP` completion flags rather than clock edges and far
+fewer than 200 occur.
+
+**So the question run 2 was meant to answer — whether the data phase lands inside a 93.6 µs window
+from the first CS fall — is not answered.** Reporting before interpreting, as asked.
+
+## 5. State — hand-back
+
+| | |
+|---|---|
+| Baton | **→ container** |
+| driver / roster / buildable | `3765b2b` / `ca56c83` / **`be0b25a`** |
+| Compiler | **PNut-TS v1.55.4** |
+| Source scope / whole tree | **clean** |
+| Runs this session | **2** |
+| Writes | one sector, `$AA` × 512, LBA `100_000`, RAW mode |
+| Hardware | **jumper far end now at P57** (moved by Stephen); 100 Ω still at the P61 end |
+| Hard stops raised | **0** |
+| Bounce count | **2**, unchanged |
+| Brief validation | **ACCEPTED**; run 2's flag combination cannot arm (§4) |
+
+**NEXT CARD: retain `$0000_0F14`, seated.** ⚠ Session 74's phase-transparency control was measured
+**at P55** and does not carry to P57 — recorded here so it is not assumed later.
