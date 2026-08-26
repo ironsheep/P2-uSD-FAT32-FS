@@ -1283,175 +1283,68 @@ A and B selectors**, so a signal physically on P52 can be watched simultaneously
 each pin has **two** selectors, one pin can watch **two** neighbours at once, or watch their
 **XOR** — a pin that goes high exactly when two channels disagree is one `WRPIN` away.
 
-#### 10.7.2 ⚠ Does it cascade? **The documentation does not settle it, and the ambiguity is the whole question**
+#### 10.7.2 ⛔⛔ REFUTED ON HARDWARE — SESSION 71 ALREADY RAN THIS, AND IT WAS INERT
 
-The selector is documented as *"relative ±N pin's **read state**"*. Everything turns on what "read
-state" means:
+**Everything §10.7.3–§10.7.4a proposed rests on the streamer sampling a pin's redirected `IN`. It
+does not. That was measured, not reasoned, and it was measured before this document existed.**
 
-| if "read state" is… | then a cascade… | consequence |
-|---|---|---|
-| the neighbour's **raw pin level** | ⛔ **does not propagate** — P50 sees P52's own pin, whatever P52 selected | reach is hard-limited to **±3** |
-| the neighbour's **resultant `IN`** (post-mux) | ⭐ **chains** — each hop moves 3 more pins | reach becomes **unbounded**; reader pins need not be near the signal at all |
+From `diagnostic-tests/SD_bus_capture.spin2`, the `MIRROR` arm's own record:
 
-**"Read state" most naturally means the raw level, and that is the way to bet — but it is a guess,
-and guessing at exactly this kind of wording has cost this project sessions before.**
+> *"Session 71 ruled the streamer question empirically and AGAINST my inference. The mirror was
+> **INERT** — byte-identical to the control, with bit 6 reading 0 while bit 5 read 1 and bit 1
+> reading 1 while bit 2 read 0, so neither mirror tracked its target. The routing was checked
+> correct against P2KB's `AAAA` table… IF THE STREAMER SAMPLED `IN`, BIT 6 WOULD HAVE FOLLOWED P61.
+> IT DID NOT. **THE STREAMER READS THE PIN, NOT `IN`.**"*
 
-> ⭐ **Stephen is right that the bench settles it, and it is one build.** Drive a known pattern on
-> pin *N*; put pin *N+3* in normal mode selecting rel−3; put pin *N+6* in normal mode selecting
-> rel−3. **Read *N+6*.** If it follows the pattern, the mux cascades. Pair it with the control that
-> must fail — *N+6* selecting a rel that reaches nothing — so a false pass is caught.
+**Consequences, and they are total:**
 
-#### 10.7.3 ⭐⭐ The bigger prize hiding in the same field
-
-`%FFF`'s note is the one that matters most here: **"Resultant A drives IN signal in non-smart-pin
-modes."**
-
-**So a plain pin's `IN` can be made to reflect a neighbour's state.** And the streamer samples pin
-`IN` states. **If those two connect, the mirror wires become unnecessary within ±3** — the capture
-would read redirected pins with no solder at all.
-
-⛔ **That connection is an inference, not a documented fact, and it must be tested rather than
-assumed.** It rides on the *same* experiment as §10.7.2 and costs nothing extra: capture the
-redirected pin with the streamer and see whether the pattern appears.
-
-#### 10.7.4 ⚠ The ±3 reach bites exactly where it hurts — SCK
-
-Even if redirection works, **the range constraint alone dictates the assignment**, and one signal is
-awkward:
-
-| signal | non-signal pins within ±3 |
+| proposal | status |
 |---|---|
-| **P58** MISO | P55, P56, P57 |
-| **P59** MOSI | P56, P57, **P62** |
-| **P60** CS | P57, **P62, P63** |
-| ⚠ **P61 SCK** | **P62, P63 only** — P58/P59/P60 are the other three SPI signals |
+| §10.7.3 "the mirror wires may be unnecessary" | ⛔ **DEAD.** The streamer reads the pad, not the mux |
+| the **wireless** option (all four via mux) | ⛔ **DEAD** |
+| the **hybrid** (SCK wired, three via mux) | ⛔ **DEAD** — its three mux'd channels cannot reach the streamer |
+| §10.7.2's cascade question | ⚠ **moot for capture.** Still open for *smart-pin* instruments, where the `AAAA` selector demonstrably works — that is how `EDGE_COUNTER` counts SCK on a neighbour |
+| §10.5.1's **wired** plan | ✅ **UNAFFECTED — and now the only option, not merely the safest** |
 
-⛔ **SCK is reachable only from P62 or P63.** So a *wireless* four-channel build needs P62 — which
-means `DEBUG_PIN_TX` relocation after all (§10.6), and P63 stays unusable as a streamer source while
-a PropPlug is attached.
+> ⭐ **The correct reading of the two facts together**, from the same source: *"the streamer reads
+> the pin, AND a live smart pin on that pin corrupts the reading."* Our own driver has said so since
+> 2026-01-23 — *"The smart pin **INTERFERES WITH** streamer's direct pin reading"* — which is
+> **interferes**, not "the streamer reads the flag."
 
-**Without P62 the mux reaches MISO, MOSI and CS but not SCK — and SCK is the reference every
-measurement is differenced against, so three-without-SCK is worth nothing.**
+#### 10.7.3 ⛔ WHY SCK SPECIFICALLY NEEDS A WIRE — and the other three do not
 
-#### 10.7.4a ⭐ THE HYBRID: ONE 100 Ω WIRE FOR SCK, THE OTHER THREE THROUGH THE MUX
+This is the fact the whole mirror concept exists for, and it is narrower than four channels:
 
-**Stephen's proposal:** since SCK is the one signal the mux cannot reach from a free pin, run **one**
-100 Ω stub from P61 to a free pin sited in the middle of free neighbours, and read the other three
-(MISO, MOSI, CS) through the mux from P55/P56/P57.
-
-**Does it mitigate the debug-relocation problem? Yes — completely.** P62/P63 are not needed at all.
-**Does it damage the results? It introduces one residual that is NOT small**, plus one large and
-under-appreciated *gain*. Both are below, ranked.
-
-##### ✅ The gain, and it is bigger than the residual — the mux adds ZERO load to the bus
-
-A mirror wire puts a pad, a wire and a resistor on the monitored net; that is what §4.5 is about and
-what the 100 Ω exists to isolate. **A mux'd channel adds none of it** — the read happens **on-die**,
-with no external connection whatsoever. **For three of the four channels, §4.5's loading concern
-disappears entirely**, and only the single SCK stub perturbs anything.
-
-##### ⭐ Free symmetry — use the SAME relative offset for every mux'd channel
-
-| reader | signal | offset |
+| signal | smart pin during a sector read | streamer-capturable directly? |
 |---|---|---|
-| P55 | P58 MISO | **rel +3** |
-| P56 | P59 MOSI | **rel +3** |
-| P57 | P60 CS | **rel +3** |
+| **SCK** | `P_TRANSITION`, **live for the entire transaction — it IS the clock and can never be disabled** | ⛔ **Never.** Corrupted in an unspecified way |
+| MISO | **disabled by the driver** before the streamer burst, deliberately | ✅ Yes |
+| MOSI | disabled for the burst | ✅ Yes |
+| CS | plain GPIO — no smart pin at all | ✅ Yes |
 
-⭐ **All three are rel +3.** Whatever on-die routing delay the selector adds, it is **structurally
-identical** across the three and **cancels exactly** in any difference between them. That is free,
-and it would not hold for a mixture of ±1/±2/±3 — **so pick the assignment that keeps the offsets
-equal.**
+⭐⭐ **So exactly ONE signal needs a mirror: SCK.** The other three are already readable on their own
+pins. The `P61→P55` jumper was never a workaround — **it is the instrument**, and it is what produced
+the 4,736.
 
-##### ⛔ The residual: a mixed topology is an UNCANCELLABLE asymmetry
+⚠ **And every streamer-derived SCK figure from sessions 51–73 is VOID** — the sparse ~1-per-3.12 µs
+signal, the rate-independence ladder, the concurrency result. All true measurements of a
+`P_TRANSITION` completion flag rather than a clock.
 
-Three channels read on-die (`m ≈ 0`); one reads through a wire (`m ≈ 0.8–1.5 ns`). So
+#### 10.7.4 ⚠ TWO RECORD DISCREPANCIES TO SETTLE, NEITHER BLOCKING
 
-```
-    Δm  =  m_MISO − m_SCK  ≈  0 − m_wire  =  −m_wire        ← the FULL stub delay, not a mismatch
-```
-
-**Two consequences, and the second is the sharp one:**
-
-1. `m_wire` is a **ns-constant**, and so is `D`. **§5.4's core result applies: no sysclk sweep can
-   separate them.** The measurement is biased by the whole stub delay.
-2. ⛔ **U6's swap is unavailable.** A reversal needs **two** stubs to exchange, and there is only
-   one. **The exact cancellation this design depends on is gone.**
-
-> **That is the honest cost.** The wired four-stub plan has a *small* `Δm` that the swap cancels
-> **exactly**; the hybrid has a *large* `Δm` with **no cancellation mechanism at all**.
-
-##### ⭐ The fix, and it is better than the swap it replaces
-
-**Read SCK both ways.** SCK is the one signal reachable **through the mux** (P62 at rel−1, P63 at
-rel−2) **and** through the wire. Capture both:
-
-```
-    channel W :  SCK via the 100 Ω wire        →  arrives at  t_SCK + m_wire
-    channel M :  SCK via the on-die mux        →  arrives at  t_SCK + m_mux
-
-    ⭐  W − M  =  m_wire − m_mux    ← the asymmetry, MEASURED, not cancelled blind
-```
-
-**That restores what the swap provided, and arguably improves on it** — it measures the offending
-quantity rather than nulling it unseen. Cost: one extra capture channel.
-
-⚠ **And it needs P62 or P63 after all** — but only as a *mux* reader, where **P63's own pad level is
-irrelevant** and the PropPlug does not matter (§10.7.2's table). **No debug relocation required.**
-
-##### ⭐⭐ Which raises the obvious question: if the mux reaches SCK from P63, why wire it at all?
-
-**If IN-redirection works (§10.7.3), it does not need to be wired.** P63 reads P61 at rel−2, its own
-PropPlug-held level overridden by the redirect. Then:
-
-| reader | signal | offset | wire? |
-|---|---|---|---|
-| P63 | **P61 SCK** | rel −2 | **none** |
-| P55 | P58 MISO | rel +3 | none |
-| P56 | P59 MOSI | rel +3 | none |
-| P57 | P60 CS | rel +3 | none |
-
-⭐ **Zero wires, zero bus loading, no debug relocation, no PropPlug interaction, no `Δm` at all.**
-
-⚠ **Capture window:** those readers span **P55–P63 = 9 pins**, so an 8-pin window will not hold them.
-**16-pin mode at base 48** covers P48–P63 and is correct under either reading of the base-alignment
-ambiguity (§10.5.3). Cost is half depth — **16,384 samples = 46.8 µs at 350 MHz, which is ample.**
-⚠ §6's overrun history applies: **guard zones from the start.**
-
-⚠ **Offsets are then mixed** (one rel−2 against three rel+3), so the free symmetry above is lost and
-the selector's per-offset routing delay no longer cancels between SCK and the rest. **It is a
-ns-constant like every other term here** — which is exactly what the both-ways SCK read measures, so
-keep that channel even in the wireless build if a spare exists.
-
-##### The ranking that falls out
-
-| option | wires | bus loading | `Δm` handling | depends on |
-|---|---|---|---|---|
-| ⭐ **wireless** — all four via mux | **none** | **none** | mixed offsets, measured | ⛔ **IN-redirection (unverified)** |
-| **hybrid** — SCK wired, three via mux | 1 | one stub | **needs the both-ways read**, or it is uncancelled | ⛔ IN-redirection (unverified) |
-| ✅ **Phase 1 wired** — four stubs at P52–P55 | 4 | four stubs | **small, and U6 cancels it exactly** | **nothing unverified** |
-
-**Recommendation: keep Phase 1 as the wired plan and run §10.7.2's experiment alongside it.** The
-hybrid is not a safe substitute — it trades a *cancellable* error for an *uncancellable* one unless
-the both-ways SCK read is included, and it rests on the same unverified inference the wireless
-option does. **If the experiment passes, go straight to wireless rather than to the hybrid** — the
-hybrid's single wire buys nothing the mux would not already give.
-
-#### 10.7.5 What this changes today — nothing yet, and that is deliberate
-
-⭐ **§10.5.1's wired plan (four mirrors at P52–P55, one window at base 48) stands as Phase 1.** It
-depends on no inference, no ambiguity, and no relocation.
-
-**But this is worth the one build**, because the payoff is large and compounding:
-
-- it may retire the mirror wires entirely for the Edge socket;
-- if it **cascades**, the ±3 limit vanishes and reader pins can sit anywhere — which would matter far
-  more for the **6-signal card** (§10.4), whose 12-pin span is the awkward case;
-- and either way it is a **fact about the silicon we will want repeatedly**, not a one-off.
-
-⚠ **Run it as its own experiment with its own must-fail control — not folded into a measurement
-session.** An instrument change that is silently wrong is precisely how this campaign lost sessions
-before.
+1. ⛔ **P62/P63 — which is TX?** `p2kbHwEdgeStandardModuleEdgeStandardModule` and
+   `p2kbSpin2SpecialConfigurationSymbols` both say **P62 = P2's TX, P63 = P2's RX**. The instrument's
+   header says the opposite — *"NEVER PUT A COUNTER ON P63. It is the P2's TX serial line: session 73
+   configured it and the transcript died mid-line and never recovered. P62 is the RX side and hosted
+   a counter in session 72 with the transcript intact"* — a correction made at session 75 **on
+   empirical evidence** (a dead transcript). **Two documents against one measurement. Unresolved.**
+   ✅ **Nothing in the current plan touches either pin, so it blocks nothing** — but §10.6's text
+   asserts the P2KB reading and must not be trusted until this is settled.
+2. ⭐ **The base-alignment ambiguity is already written up** — `DOCs/Agent-Reports/P2KB-FINDINGS-STREAMER-PIN-SELECTION.md`
+   — and **the instrument already defends against it**: `modeFor()` **FORCES** `D[22:17]` rather than
+   ORing, because `X_8P_4DAC2_WFBYTE`'s own `6<<16` **sets bits 17 and 18**, so the natural-looking
+   `CAP_MODE_BASE | (56 << 17)` yields an effective base of **59, not 56.** §10.5.3 rediscovered the
+   ambiguity; the tree already had the finding *and* the mitigation.
 
 ---
 
@@ -1527,6 +1420,82 @@ State the expected outcome **before** running both, so the comparison cannot be 
 ⭐ **The pre-registered prediction is that neither subsumes the other and the contrast shows no
 overlap.** If the contrast instead shows one instrument answering the other's questions, **something
 is wrong with our model of one of them** — and that would be the finding, not the disappointment.
+
+---
+
+## 11.5 ⭐⭐ BUILD READINESS — WHAT ALREADY EXISTS, AND WHAT TONIGHT COULD SETTLE
+
+**The instrument is not a blank page. `diagnostic-tests/SD_bus_capture.spin2` is 119 KB with roughly
+thirty build arms**, and much of §7's machinery is already in it.
+
+### 11.5.1 What exists today
+
+| asset | state |
+|---|---|
+| **`SD_bus_capture.spin2`** | capture cog (`WRFAST`→`SETXFRQ`→`XINIT`→`WAITXFI`), software trigger, guard checks, `captureLanded()`, `plausibleBus()` | 
+| ⭐ **`measureLaunchDelay(sckBit, misoBit, csIdx, hp)`** | **M1 is already coded** — line 2092 |
+| ⭐ **channel identification from known-truth signatures** | CS low across the burst; SCK period exactly `2×hp`; the mapping is **discovered, not asserted** |
+| ⭐ **`-D WRONG_BASE`** | the must-fail control — **certification gate 1 already exists** |
+| **`-D SYSCLK_200/250/300`** (350 default) | **M1's four-point grid is already buildable** |
+| **`-D EDGE_COUNTER -D SCK_JUMPER`** | the working silicon SCK route — the 4,736 |
+| **self-tests** | DC hi/lo and 137-edge, both already in service |
+| **hardware fitted** | the `P61→P55` 100 Ω jumper, measured phase-transparent (session 74, four bands four-for-four); card `$0000_0F14` seated |
+
+### 11.5.2 ⭐⭐ The gap is ONE WIRE, and it is a MOVE not an addition
+
+§10.7.3 collapses the hardware requirement: **only SCK needs a mirror.** MISO, MOSI and CS are
+already streamer-readable on their own pins.
+
+The capture runs at **base 56**, whose window is **P56–P63**. The fitted jumper lands SCK on **P55 —
+one pin outside it.**
+
+```
+   base-56 window:   P56  P57  P58   P59   P60  P61   P62  P63
+                     bit0 bit1 bit2  bit3  bit4 bit5  bit6 bit7
+                      ·    ·   MISO  MOSI  CS   SCK    ·    ·
+                                                (corrupt — live P_TRANSITION)
+
+   ⭐ move the jumper P61 → P57 :   bit1 becomes CLEAN SCK
+```
+
+⭐ **Moving the jumper from P55 to P57 puts a clean SCK inside the existing window, alongside MISO,
+MOSI and CS — four good channels in one capture, with no code change to the window and no new
+hardware.** That would be **the first complete four-channel bus capture this project has ever had.**
+
+⚠ **Two cautions on the move:** P57 carries the `74LVC2G04` input (~1.5 pF extra, §10.5), and the
+100 Ω's phase transparency was measured **at P55** — so **re-run session 74's four-band control at
+P57** before trusting a band result through it. For a *launch-delay* reading the transparency
+matters less, because §5.4's `Δm` is what the swap or a both-ways read handles.
+
+### 11.5.3 What 1–3 bench runs tonight would be for
+
+**All three are read-only, need no card write, and the card already seated will do.**
+
+| # | run | what it settles | why tonight |
+|---|---|---|---|
+| **1** | ⭐⭐ jumper moved **P61→P57**, capture at base 56, **default 350 MHz** | **The first four-channel capture with a clean SCK** — and `measureLaunchDelay()` yields the **first direct SCK→MISO figure this project has ever taken** | It is the whole point of the instrument, and the hardware is one wire away |
+| **2** | ⭐ same build, **`-D WRONG_BASE`** | **Certification gate 1 — it MUST FAIL.** If it passes, run 1's numbers are meaningless | Costs one download; without it run 1 is uncertified |
+| **3** | ⭐ same, **`-D SYSCLK_250`** (or 300) | **The delay-vs-phase discriminator** — constant in *sysclks* means phase, constant in *nanoseconds* means propagation delay (§7.2). Two points do not bound `D`, but they **rule on which kind of thing it is** | It is the campaign's central question and two points already answer it |
+
+⛔ **Run 2 is not optional and should not be deferred to "later."** The `MIRROR` arm looked correct
+and was inert; the streamer SCK channel looked like data for twenty sessions and was a completion
+flag. **A must-fail control is the only thing that has ever caught either.**
+
+⚠ **Order matters:** run **2 before 1** if only two slots exist. An uncertified measurement is worse
+than none, because it gets believed.
+
+### 11.5.4 What is still missing for full Phase 1
+
+Not needed tonight, and none of it blocks the three runs above:
+
+- **U1's duplicate stubs** (`SCK′`, `MISO′`) — the measured noise floor. Needs two more wires.
+- **U2's MOSI known-answer control as a *gate*** — MOSI is already captured; what is missing is the
+  assertion that `SCK→MOSI` comes out **constant in sysclks**, and the refusal to report anything
+  else from a run where it does not.
+- **U6's swap** — needs two stubs to exchange.
+- **U3/U4's fine sysclk sweep at runtime** via `CLKSET`, with results buffered and printed only
+  after the clock is restored.
+- **The certification suite run as a set**, per socket, rather than as scattered arms.
 
 ---
 
