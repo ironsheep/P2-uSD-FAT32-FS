@@ -816,7 +816,8 @@ PUB go() | status, hp, sckBit, csBit, mosiBit, misoBit, csIdx, period, nOk, nFai
 #ifdef BASE_SWEEP
     encodingSweep()
     analyseSector()                             ' *** session 83: was unreachable from here ***
-    launchDelayAuto(hp)                         ' *** session 87: self-identifying, gated on 2:1 ***
+    '  session 88: the launch delay is NOT called here -- capBuf holds the LAST candidate by
+    '  now. It runs per candidate inside encodingSweep(), on each fresh buffer.
     finish()
     return
 #endif
@@ -1769,6 +1770,8 @@ PRI encodingSweep() | idx, b, i, prev, cur, n, best, bestN, sec, secErr, edgeBef
         else
             repeat histCh from 0 to candChan[idx] - 1
                 blockHistogram(nWritten, histCh, candChan[idx], candSamp[idx])
+        '  *** THE LAUNCH DELAY, ON THIS CANDIDATE'S OWN BUFFER, WHILE IT IS STILL FRESH. ***
+        launchDelayAuto(sd.debugGetCurrentHp(), nWritten, candChan[idx], candName[idx])
         dumpRaw(nWritten)
         capMode := 0
 
@@ -2270,7 +2273,7 @@ PRI channelTransitions(ch, nBytes) : n | i, prev, cur
         prev := cur
 
 
-PRI launchDelayAuto(hp) | b, t, sckB, misoB, sckT, misoT, wantSck, wantMiso
+PRI launchDelayAuto(hp, nBytes, nChan, pName) | b, t, sckB, misoB, sckT, misoT, wantSck, wantMiso
 ' *** IDENTIFY THE CHANNELS FROM THE DATA, THEN REFUSE IF THEY DO NOT CHECK OUT. ***
 '
 ' Session 86 proved the full-rate capture sits ENTIRELY INSIDE the data phase, so nothing
@@ -2287,16 +2290,30 @@ PRI launchDelayAuto(hp) | b, t, sckB, misoB, sckT, misoT, wantSck, wantMiso
     if hp < 1
         debug("  *** REFUSING TO MEASURE: hp reads ", udec_(hp), " -- no expected signature to check against ***")
         return
-    wantSck  := CAP_SAMPLES / hp
-    wantMiso := CAP_SAMPLES / (hp * 2)
+    ' *** SESSION 88: MEASURED ON THE CANDIDATE'S OWN BUFFER, NOT ON WHATEVER SURVIVED. ***
+    ' Session 87: this ran AFTER the sweep and scanned capBuf, which by then held the LAST
+    ' candidate -- a 16-pin capture packing two bytes per sample whose upper byte covers
+    ' P64-P71, pins that DO NOT EXIST. The 8-pin candidate carrying the signature had been
+    ' overwritten three candidates earlier. The gate refused, correctly, for what it was
+    ' given -- and the bench proved BOTH stated causes false from the same transcript, which
+    ' is what made the real one findable. A gate that had guessed would have produced a
+    ' histogram off the 16-pin buffer AND IT WOULD HAVE LOOKED LIKE DATA.
+    '
+    ' It now runs PER CANDIDATE, on that candidate's fresh buffer. No candidate index is
+    ' hardcoded: the gate SELECTS THE RIGHT LAYOUT BY REFUSING THE OTHERS, which also
+    ' survives -D SWAP_CONTROLS reordering them.
+    if nChan <> 8
+        return                                  '  only an 8-pin, 1-byte-per-sample layout can carry it
+    wantSck  := nBytes / hp
+    wantMiso := nBytes / (hp * 2)
     sckB     := -1
     misoB    := -1
     sckT     := 0
     misoT    := 0
 
-    debug("  ---------------- SCK -> MISO LAUNCH DELAY ----------------")
+    debug("  ---------------- SCK -> MISO LAUNCH DELAY  [", zstr_(pName), "] ----------------")
     repeat b from 0 to 7
-        t := channelTransitions(b, CAP_SAMPLES)
+        t := channelTransitions(b, nBytes)
         if t > (wantSck * 9 / 10) and t < (wantSck * 11 / 10)
             sckB  := b
             sckT  := t

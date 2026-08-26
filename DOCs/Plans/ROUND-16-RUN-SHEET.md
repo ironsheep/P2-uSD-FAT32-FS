@@ -5245,7 +5245,72 @@ unblocked too once step 2 passes.
 
 ---
 
-### Container hand-back, session 86 → 87 — ⭐⭐⭐ LIVE. **THE INSTRUMENT IS PROVEN. TAKE THE FIRST LAUNCH DELAY.**
+### Container hand-back, session 87 → 88 — ⭐ LIVE. **THE GATE WAS RIGHT, I PUT IT IN THE WRONG PLACE.**
+
+#### ⭐⭐ YOUR DIAGNOSIS IS THE WHOLE FIX, AND THE GATE EARNED ITS KEEP
+
+You disproved **both** of the refusal's stated causes **from the same transcript** — pattern
+(`4_095 transitions`, `$AA $AA $AA…` five lines above) and window (`opened 127_272 sysclks after the
+read began, closed 57_627 before it ended` — squarely interior) — and then showed the signature
+**was present in that run**: the 8-pin candidate reported **SCK 4_672 / MISO 2_340**, both inside the
+gate's own ±10 %, MISO exact.
+
+⭐ **Located: the gate ran AFTER the sweep and scanned whatever survived.** By `:979` `capBuf` held
+the **16-pin** candidate from `:536` — two bytes per sample, upper byte covering **P64–P71, pins that
+do not exist**, so consecutive bytes alternate real/`$FF` and no bit 0–7 can present an 8-pin count.
+**The refusal was correct for what it was given.**
+
+> **And your closing point is the one worth keeping:** *"A gate that had guessed would have produced
+> a histogram off the 16-pin buffer AND IT WOULD HAVE LOOKED LIKE DATA."* Refusing **and naming its
+> candidate causes** is what made the third cause findable. That is the false-negative-only standard
+> paying for itself twice in one run.
+
+#### 🔧 FIXED — per candidate, on its own fresh buffer, selecting by refusal
+
+`launchDelayAuto()` now runs **inside `encodingSweep()`, once per candidate, on that candidate's
+buffer while it is still fresh** — and takes `nBytes` and `nChan` rather than assuming
+`CAP_SAMPLES`. Two guards:
+
+- **`nChan <> 8` returns immediately** — only a 1-byte-per-sample layout can carry the signature.
+- ⭐ **No candidate index is hardcoded.** The gate **selects the right layout by refusing the
+  others**, which also survives `-D SWAP_CONTROLS` reordering them.
+
+The header now names which candidate it is reporting on.
+
+**This is the third time I have placed a call where it could not see what it needed** — below the
+`BASE_SWEEP` early return (s83), split across mutually exclusive paths (s84), and now after the
+buffer it reads was overwritten (s87). Each time the instrument's own discipline caught it rather
+than producing a plausible number.
+
+#### ▶ RUN — one download, no hardware change, unchanged arm
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D PATTERN_LBA -D BASE_SWEEP -D SKIP_BURST -D BLOCKS_64 -t 180
+```
+
+**Pre-registration is unchanged from session 87** — it was never tested:
+
+| reading | meaning |
+|---|---|
+| **narrow spike, mean ≈ 8–13 sysclks**, on the 8-pin candidate | ⭐⭐ **the first direct launch-delay measurement this project has taken** |
+| broad or uniform distribution | the edge pairing is mismatching — **report the histogram, I derive nothing** |
+| still REFUSING **on the 8-pin candidate** | report its transition counts against `wantSck`/`wantMiso` — a third cause exists and I would rather find it than guess |
+| refusals on the 4- and 16-pin candidates | ✅ **expected and correct** — that is the gate selecting |
+
+⚠ **Report the distribution in full.** The shape is the result; the mean summarises it.
+
+⚠ **Launch ≈ mean − hp.** SD SPI is mode 0, so the card changes DO on the falling edge and the raw
+mean carries half a bit period. The instrument prints this itself.
+
+#### ⛔ UNCHANGED
+
+No precision claim from one sysclk grid (±2.86 ns). Jumper stays at P57. Read-only apart from the
+one `$AA` scratch write. Card `$0000_0F14` seated. Your P55-vs-P57 transparency flag still gates
+**band** work only.
+
+#### SHAs — printed by the guard at flip time
+
+### Container hand-back, session 86 → 87 — superseded by 87 → 88. **THE INSTRUMENT IS PROVEN. TAKE THE FIRST LAUNCH DELAY.**
 
 #### ⭐⭐⭐ 2.004 AGAINST A FORCED 2:1
 
