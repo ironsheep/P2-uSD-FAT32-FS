@@ -17351,3 +17351,115 @@ one dimension the two arms provably differ on, stated so the container does not 
 against arm 1's 46 s is 1.43×, matching the geometry cost of every passing suite. So the suite has
 **no slow limb**: it either runs at full expected speed to completion, or it stops dead inside the
 256 KB block and never resumes within 30 minutes.
+
+## D2 cell (c) — ⛔ ABORTED ON STEPHEN'S INSTRUCTION, and it was already informative
+
+**Stephen, 2026-08-27:** *"Abort cell (c). Nothing left in it is interpretable."* Aborted at
+**16:45:38**; all test processes confirmed gone (0 remaining).
+
+**Partial result, recorded because it changes the shape of the finding.** `--from read_write`
+reached suite 23 of 28 before the abort:
+
+| suite | arm-2 sweep | cell (c) | |
+|---|---|---|---|
+| `read_write` | timeout | 0 pass, 90 s timeout | |
+| **`write_integrity`** | **13 pass** | **0 pass, 180 s timeout** | ⚠ **NEW failure** |
+| `fatchain` | 2 pass | 2 pass, 18 s | |
+| **`multihandle`** | **22 pass** | **0 pass, 121 s timeout** | ⚠ **NEW failure** |
+| **`seek`** | **timeout** | **38 pass, 17 s** | ✅ **recovered** |
+| `volume` `subdir_ops` `directory` `dirhandle` `fifo` | pass | pass | |
+| `multicog` | timeout | 0 pass, 121 s timeout | |
+
+⭐⭐ **THE SET OF HANGING SUITES IS NOT STABLE BETWEEN RUNS.** `seek` recovered; `write_integrity`
+and `multihandle` newly hang. Three suites have now each been observed both hanging and passing on
+this card. **No single suite owns this**, which is consistent with the intermittency D1 established
+and inconsistent with a defect localised to one test's logic.
+
+## D3 — NOT RUN
+
+D3 (`multicog` standalone at `-t 600` with a `file` check on the log) was queued behind cell (c) in
+the same block and died with the abort. **No D3 result exists.** The transcript-corruption question
+it was to answer remains open, with only the session-98 observation standing.
+
+---
+
+# Session 99 (cont.) — A1.1 · `-D HARNESS_CONTINUITY` — ⛔ **THE INSTRUMENT PRODUCED NO OUTPUT AT ALL**
+
+**Precondition met and verified, not assumed.** Socket confirmed EMPTY by a read-only identify at
+16:48:04: `initCardOnly() failed: error -8 -- the card is not readable`, no `L1:` line, no
+`CARD-ID:`. Card removed and rail power-cycled by Stephen.
+
+**Run:** `./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D HARNESS_CONTINUITY -t 120`
+Start 16:48:13, ceiling 16:50:13. **Timed out at 16:50:21 with zero program output.**
+
+```
+[SYSTEM] Download completed successfully: SD_bus_capture.bin
+.
+[SYSTEM] Timeout expired
+```
+
+That `.` is the whole of it. 1_141 bytes of log, all of it harness banner.
+
+### What makes this a null result rather than a routing verdict
+
+⭐ **`go()` opens with an UNCONDITIONAL banner, before any self-test and before touching hardware:**
+
+```spin2
+debug(" ")
+debug("==================================================================")
+debug("  SD_bus_capture -- FOUR-MIRROR bus capture, base ", udec_(CAP_BASE))
+```
+
+**None of it appeared.** So the program did not reach the first statement of its own entry point.
+This is **not** the documented refusal path either — that prints
+`*** CONTINUITY SELF-TEST FAILED. THE EVALUATOR IS NOT TRUSTWORTHY. ***`, and those lines are
+absent too.
+
+### Three things ruled out mechanically, so the container need not re-ask
+
+| candidate | check | result |
+|---|---|---|
+| the `-D` never reached the compiler | compile command echoed in the console | `-D HARNESS_CONTINUITY` **present** |
+| the `-D` reached it but was silently ignored | ⭐ **size-differential probe** (pnut-ts no-ops some directives silently) | **honored** — no-define **370_397 B**, `HARNESS_CONTINUITY` **374_527 B**, `CERTIFY_ROUTING` **373_860 B**. Three distinct builds; the 374_527 B one is what ran |
+| a stale or uncommitted instrument | `git status` on the file | **clean and committed** |
+
+Compiler `PNut-TS v1.55.4`, `Compiling with DEBUG`, `DEBUG_BAUD = 2_000_000` declared in the file.
+
+### ⛔ THIS IS THE OVERLAY'S EXTRA HARD STOP, FIRING EXACTLY AS WRITTEN
+
+> *"An instrument that has not run on hardware since it was last edited."*
+
+`diagnostic-tests/SD_bus_capture.spin2` was last modified **2026-08-27 11:53**; its last hardware
+log before today is **`SD_bus_capture_260826-025644.log` (2026-08-26 02:56)**. It was edited in
+between by `2168ea9` (the 105-file Spin2 style audit) and `babd272`. **This was its first hardware
+run since those edits, and it did not speak.**
+
+### ⭐ WHY THIS IS A THIRD OUTCOME, NOT A FAILED CERTIFICATION
+
+Stephen framed A1.1 as a two-way gate: *"If A1.1/A1.2 come back clean, the arm-2 findings stand…
+If they don't, we just found the real cause of a week of confusing results."*
+
+⛔ **Neither limb applies.** A1.1 did not come back clean and it did not come back dirty — **it
+returned no evidence about the harness in either direction.** The arm-2 findings are therefore
+**neither vindicated nor overturned**; they stand exactly where session 98/99 left them, awaiting a
+harness certification that has not yet happened.
+
+**A1.2 NOT RUN.** It certifies the wires are non-affecting and is only interpretable once routing
+is certified. Running it against an uncertified harness would produce a number nobody could use.
+
+## Hand-back — §6
+
+1. **Tree state.** `git status --short -- src/ diagnostic-tests/` → **clean**, start and end.
+   Source scope `d5ee20b` unchanged all session — **no driver change**, as §2c required.
+2. **The observation, not the verdict.** D1: `read_write` completes in 66 s at a 1800 s budget —
+   nothing is hung, and there is no slow limb. D2 (a)/(b): both hang the full 1800 s on a
+   freshly-formatted CLEAN volume, and the volume stays CLEAN after both — volume state is not the
+   trigger. All hangs land in the 256 KB block, tests #41–#43. D4: the worker stack guard is
+   affirmatively intact via `v180_contract` #17; the four hanging suites never call
+   `checkStackGuard()`, so their silence is not evidence and is not cited. Cell (c) partial: the
+   hanging set is **not stable** — `seek` recovered while `write_integrity` and `multihandle`
+   newly hung. A1.1: instrument silent, three causes mechanically excluded.
+3. **Steps completed.** D1 ✅ · D2 (a) ✅ · D2 (b) ✅ · D2 (c) ⛔ aborted · D3 ⛔ not run ·
+   D4 ✅ · A1.1 ⛔ null · A1.2 ⛔ not run.
+
+**NEXT CARD: none**
