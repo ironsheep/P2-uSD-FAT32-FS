@@ -213,6 +213,77 @@ on a named second card is **Stephen's scope call and it has been put to him** �
 choose and not mine to substitute. **A single-geometry arm-1 pass is a complete result for this
 hand-off.** Report it as arm 1 of 2 and hand back; do not go looking for a second card.
 
+## 2b. ⭐ ARM 2 IS NOW SCHEDULED — THE CONTAINER MAY NAME CARDS
+
+**Stephen, 2026-08-27, granting this:** *"You should be able to pick and choose from the card
+catalog and specify them in your run sheet. The bench will then take whatever you specify in the
+run sheet and tell me which… I want to give you permission to set up the test you want against the
+cards you want. I'll change them as needed."*
+
+So Finding 2 is answered by scheduling rather than by re-scoping. **Gate 1 needs both cluster
+geometries and one seated card yields one arm** — so gate 1 completes over **two seatings**.
+
+⛔ **THE BENCH STILL NEVER NOMINATES A CARD.** This changes who *writes* the card into the sheet,
+not who *chooses* at the bench. A card that is not the named card remains a **hard stop**.
+
+### How every card is named from here — three fields, and all three are required
+
+| field | who it is for | why |
+|---|---|---|
+| **Printed label** | ⭐ **the person swapping the card** | They are holding a card under a lamp. They cannot read a serial. Transcribed from `DOCs/cards/CARD-LABELS.md`, which is the master |
+| **Serial (PSN)** | the transcript | Exact tracking. Identifies one *physical* card, which a label cannot |
+| **Physical mark** | the person, **when a label is ambiguous** | Where two cards in the drawer carry the *same* printed label, the label alone cannot pick one |
+
+⚠ **The printed capacity is NOT the reported capacity, and the sheet will not "correct" it.**
+`CARD-LABELS.md`: *"Capacity in the ID is the PRINTED capacity, which is not always the reported
+capacity."* A card labelled 8GB reporting 7GB is the right card. Do not treat the mismatch as a
+wrong-card stop.
+
+### ARM 1 — running now — Gigastone "Camera Plus" 64GB, VIOLET-MARKED
+
+| | |
+|---|---|
+| **Printed label** | `Gigastone "Camera Plus" microSD XC I, A1 V30 U3 64GB` |
+| ⛔ **Physical mark** | **VIOLET MARK.** Required — see below |
+| **Serial (PSN)** | `$0000_0F14` |
+| **Reports** | ASTC SDXC **58GB** — the label says 64GB. Expected |
+| **Format** | permitted |
+
+⛔⛔ **THIS LABEL IS NOT UNIQUE IN THE DRAWER.** `$0000_0E2F` is an unmarked twin carrying the
+**identical printed text**, and it is one of the four **NEVER FORMAT** cards. The violet mark is
+the only human-readable discriminator between a formattable card and one whose on-disk state is
+irreplaceable evidence. **Confirm the mark AND the PSN before any format arm.**
+
+### ⭐ ARM 2 — NEXT SEATING — Gigastone "10x High Endurance" 8GB
+
+| | |
+|---|---|
+| **Printed label** | `Gigastone 10x High Endurance 8GB MLC microSD HC I U1` |
+| **Physical mark** | none needed — this label is unique in the drawer |
+| **Serial (PSN)** | `0001B9D5` |
+| **Reports** | SDHC **7GB**, SD 3.x rev0.0 — **the label says 8GB and the card says 7GB. This is the right card.** |
+| **Format** | permitted — not on the four-card no-format list |
+| **Why this card** | it is the known **8 sectors/cluster** geometry (notes §22e, sessions 22a–22e) |
+
+**Run on arm 2:** the same bare `./run_regression.sh` — a full sweep, not a subset. Gate 1 is *full
+regression at 100 %*, and it is the geometry that changes, not the coverage.
+
+### ⛔ DO NOT ASSUME ARM 1'S GEOMETRY — REPORT IT
+
+The 64 sectors/cluster figure on record came from the **Amazon Basics 64GB** (`$3584_1E2E`), **not**
+from this Gigastone. Nobody has recorded what geometry `$0000_0F14` formats to.
+
+**So arm 1's hand-back must state the sectors-per-cluster it actually got.** Then:
+
+- **arm 1 ≠ 8 sec/clus** → arm 2 on the High Endurance 8GB gives the second geometry. Gate 1 done.
+- **arm 1 = 8 sec/clus** → the pair collides and arm 2 needs the **Amazon Basics** card instead
+  (`Amazon Basics microSD XC I (10) U3 A2 V30`, PSN `$3584_1E2E`, reports 58GB). ⚠ **That label
+  carries NO capacity at all** — it is the only Amazon Basics card in the drawer, which is what
+  makes it findable; do not ask anyone to look for a printed "64GB" on it.
+
+**Hand back after arm 1 either way.** The card swap is Stephen's, and he needs the geometry number
+to know which card he is being asked for.
+
 ## 2. What changed since you last ran
 
 Six tasks landed. **Five of them touch the driver.**
