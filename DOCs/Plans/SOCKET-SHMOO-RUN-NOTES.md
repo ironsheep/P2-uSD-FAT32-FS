@@ -17303,3 +17303,51 @@ fail, not via four suites that structurally could not have told us.**
 
 D2 cell (a) baseline captured after a fresh format: **`STATUS: CLEAN`, `[OK] No lost clusters`,
 `Free clusters: 1_897_593`** (of 1_897_594 total — i.e. one cluster in use, the root directory).
+
+## ⭐⭐ D2 cells (a) and (b) — VOLUME STATE IS NOT THE TRIGGER, AND THE HANG IS LOCALISED
+
+**Both cells hang for the FULL 1800 s and never recover.** Volume state observed, not assumed —
+a read-only audit was taken before and after each run.
+
+| point | audit |
+|---|---|
+| after fresh format | `STATUS: CLEAN` · `[OK] No lost clusters` · **1_897_593** free |
+| after cell (a) — 1801 s timeout | `STATUS: CLEAN` · `[OK] No lost clusters` · **1_897_492** free |
+| after cell (b) — 1800 s timeout | `STATUS: CLEAN` · `[OK] No lost clusters` · **1_897_492** free |
+
+**Three things this settles:**
+
+1. ⛔ **Cell (a) hangs on a freshly formatted, audited-CLEAN 4 KB volume.** Fragmentation and
+   accumulated state are **not required**. The §2c matrix's cell-(b) and cell-(c) discriminators
+   were both predicated on (a) *passing*; (a) hanging collapses them.
+2. ✅ **The hang does not corrupt the filesystem.** `STATUS: CLEAN` and zero lost clusters after
+   both 1800 s hangs. It stops; it does not damage. *(Contrast session 98, where 1 lost cluster
+   appeared — that came from the pair of 300 s interruptions, not from a single clean hang.)*
+3. **Free-cluster count is IDENTICAL after (a) and (b)** — 1_897_492 both times. Cell (b)
+   allocated nothing net new, consistent with it stopping at the same place in the same work.
+
+### ⭐ WHERE IT STOPS — every hang is in the 256 KB file block
+
+| run | budget | outcome | last test reached |
+|---|---|---|---|
+| in-sweep | 90 s | HANG | **#42** *Random access across cluster boundaries in 256KB file* |
+| standalone (s98) | 300 s | HANG | — |
+| **D1** | **1800 s** | ✅ **PASS 49/0 in 66 s** | completed all 49 |
+| **D2 (a)** fresh format | 1800 s | HANG, 40 passes | **#43** *Backward seek in 256KB file* |
+| **D2 (b)** | 1800 s | HANG, 41 passes | **#42** *Random access across cluster boundaries* |
+
+**Four hangs, all inside tests #41–#43 — the 256 KB file block** (#41 *Create 256KB file (512
+sectors)*, #42 *random access across cluster boundaries*, #43 *backward seek*). Nothing before #41
+has ever hung, and D1 shows everything after #43 passes when the block is cleared.
+
+**One arithmetic fact, offered as arithmetic and not as a mechanism:** a 256 KB file is **64
+clusters at 8 sectors/cluster** and **8 clusters at 64 sectors/cluster** — an 8× longer FAT chain
+for the same file on the arm that hangs. ⛔ **I am not proposing this as the cause.** It is the
+one dimension the two arms provably differ on, stated so the container does not have to derive it.
+
+### The intermittency, stated exactly
+
+**5 runs of `read_write` on this card: 4 hangs, 1 clean pass.** The pass was not slow — 66 s
+against arm 1's 46 s is 1.43×, matching the geometry cost of every passing suite. So the suite has
+**no slow limb**: it either runs at full expected speed to completion, or it stops dead inside the
+256 KB block and never resumes within 30 minutes.
