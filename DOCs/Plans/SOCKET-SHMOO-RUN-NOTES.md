@@ -16980,3 +16980,93 @@ dropped** — `run_test.sh` downloads to RAM, which resets the P2 without touchi
    FAIL (arm 1, one geometry) · gate 5 PASS. Findings 1 and 2 recorded above.
 
 **NEXT CARD: retain**
+
+---
+
+# Session 97 — bench — 2026-08-27 — ✅ STEP A PASSES ON `d5ee20b`. ALL FIVE GATES. 561 / 0, ARM 1 OF 2.
+
+**Executing side: the macOS host.**
+
+⚠ **The session-96 container hand-back was read before this entry was written** — it is what
+says what to run. My own session-96 hand-back was written and committed (`23bce6e`) **before**
+that reply existed, so the failing observation it records is uncontaminated. Recorded per §6.
+
+**Card: Gigastone "Camera Plus" microSD XC I, A1 V30 U3 64GB — VIOLET-MARKED.** Identity
+re-read (read-only) before the format arm, `$0000_0F14`, `$12_ASTC_2.0_00000F14_202306`. Not
+the identically-labelled **unmarked** unit, which is the never-format specimen.
+
+| | |
+|---|---|
+| source scope `src/ diagnostic-tests/` | **`d5ee20b`**, clean at start and end |
+| driver / roster | both `d5ee20b` |
+| compiler | `PNut-TS v1.55.4` on every invocation |
+
+## The driver file moved, and I measured rather than assumed what that cost
+
+`d5ee20b` touches `micro_sd_fat32_fs.spin2`, so by the overlay's three-SHA table this is a
+full re-certification. The change is **comment-only** (`parseTimeouts()` docstring). Rather
+than reason from that, I re-ran the size gate: **production 30_448 B, byte-identical to
+`babd272`**. Source went 11_175 → 11_179 lines; the build did not move at all.
+
+## ✅ Step A — all five gates
+
+| gate | result |
+|---|---|
+| **1. full regression at 100 %** | ✅ **561 pass, 0 fail, 28 suites, exit 0**, 420 s + 23 s reformats. Closing read-only audit **OK 23/23**. `Result: ALL 28 SUITES PASSED` |
+| **2. size-delta** | ✅ core-only **30_448 B** vs `SD_INCLUDE_ALL` **38_008 B** — delta **7_560 B**; `DEBUG` 32_060 vs `DEBUG+INSTRUMENT` 32_612 — delta **552 B** |
+| **3. `check_instrumentation.sh` on production** | ✅ **exit 0**, all five checks clean, 11_179 lines / 130 conditional blocks |
+| **4. A0.1 dispositions discharged** | ✅ re-verified against source on this SHA |
+| **5. warm-restart smoke cell** | ✅ `SD_RT_mount_tests` **45 / 0**, card seated, **rail never dropped**. ⛔ NON-EVIDENTIAL per the brief |
+
+**`SD_RT_crc_diag_tests` is 19 / 0** (was 18 / 1). The repair holds on hardware.
+
+Transcript `tools/logs/sweep_SN0000-0F14_260827-stepA-rerun.txt`, console `…-rerun.console`.
+
+## Gate 1's field-by-field comparison against the entry baseline
+
+The entry baseline's other limb is the two benchmark arms; `SD_RT_speed_tests` came from the
+sweep. **Every cell matches or improves. No cell green before is red now.**
+
+| cell | entry baseline (`ec92ebc`) | now (`d5ee20b`) |
+|---|---|---|
+| STD arm tag / SPI / rows | `arm=std` · 25_000 kHz · 15 rows · 26 s | `arm=std` · **25_000 kHz** · **15 rows** · 24 s |
+| HS arm tag / SPI / rows | `arm=hs_ok` · 43_750 kHz · 15 rows · 24 s | `arm=hs_ok` · **43_750 kHz** · **15 rows** · 22 s |
+| HS decline/fail count | 0 `hs_declined`, 0 `hs_failed` | **0 and 0** — 15/15 `hs_ok` |
+| CRC, both arms | `crc_mismatch=0`, `crc_retries=0`, 30 rows | **0 / 0 on all 30 rows** |
+| VERIFY re-reads | 8 of 8 | **8 of 8** (4 per arm) |
+| `SD_RT_speed_tests` | 21 pass, 0 fail, 13 s | **21 pass, 0 fail**, 13 s |
+
+**Throughput, kbps — baseline → now.** Read differences as run-to-run variance unless flagged.
+
+| op | 512 | 4 K | 16 K | 32 K |
+|---|---|---|---|---|
+| raw_read STD | 725 → 746 | 1_691 → 1_703 | 1_968 → **1_968** | 2_024 → 2_019 |
+| raw_write STD | 104 → **334** ⭐ | 1_263 → 1_267 | 1_981 → 1_973 | 2_033 → 2_031 |
+| raw_read HS | 850 → 832 | 2_253 → 2_232 | 2_726 → 2_712 | 2_728 → **2_809** |
+| raw_write HS | 343 → **343** | 1_718 → 1_695 | 1_667 → **2_605** ⭐ | 2_835 → 2_829 |
+
+⭐ **Two cells moved well beyond variance, both upward, and both are the noisy limb.**
+`raw_write` 512 B STD (104 → 334) and `raw_write` 16 K HS (1_667 → 2_605) — the latter is the
+cell the entry baseline itself flagged `⚠` as an unexplained *drop*. Both are `CARD-bound` with
+wide min/max spread (512 B STD: min 1_174 µs, max 3_968 µs). **Recorded as observations. I am
+not attributing them** — an improvement is as much a behavioural change as a regression, and
+the container has the diff.
+
+## Arm 2 — NOT RUN, and deliberately not sought
+
+Per the session-96 hand-back: *"Run arm 1 only, on the card already seated … A single-geometry
+arm-1 pass is a complete result for this hand-off … do not go looking for a second card."*
+The second cluster geometry is Stephen's scope call and has been put to him. **This is arm 1
+of 2.**
+
+## Hand-back — §6
+
+1. **Tree state.** `git status --short -- src/ diagnostic-tests/` → **clean**, start and end.
+   Source scope `d5ee20b` throughout. No documentation in flight observed this session.
+2. **The observation.** Step A passes on all five gates, 561/0, arm 1 of 2. Two throughput
+   cells moved upward beyond variance, unattributed, listed above.
+3. **Steps completed.** Gates 1–5 all PASS. Entry-baseline field-by-field complete on every
+   cell the baseline defines. Stopped short of Step B because the hand-back directed a
+   hand-back after arm 1.
+
+**NEXT CARD: retain**
