@@ -17210,3 +17210,96 @@ That narrows it; it does not settle it, and settling it is not mine.
    Gates 2–5 stand from session 97 on this same SHA.
 
 **NEXT CARD: retain**
+
+---
+
+# Session 99 — bench — 2026-08-27 — ARM 2 DIAGNOSTIC (sheet §2c). ⭐ D1 REFUTES MY OWN SESSION-98 VERDICT.
+
+**Executing side: the macOS host.** Source scope `d5ee20b`, unchanged — **no driver change**, per
+the brief. Card retained: `Gigastone 10x High Endurance 8GB MLC microSD HC I U1`, no mark,
+PSN `$0001_B9D5`, 8 sectors/cluster.
+
+## ⛔⛔ TWO CORRECTIONS TO SESSION 98, BOTH MINE, BOTH CHANGING THE READING
+
+### Correction 1 — "they produced no scored records at all" was WRONG
+
+I wrote that the four timed-out suites *"scored `0 pass, 0 fail` — they produced no scored records
+at all"* and leaned on the UNARMED-vs-ARMED-BUT-IDLE lesson to say so. **The lesson was right and I
+applied it to the wrong artifact.** I read the runner's summary column and the log tail; I did not
+count the per-test lines. They are:
+
+| suite | `-> pass` lines | `-> FAIL` lines |
+|---|---|---|
+| `read_write` | **41** | 0 |
+| `seek` | **3** | 0 |
+| `multicog` | **9** | **1** |
+| `cogcwd` | **0** | 0 |
+
+Three of the four **ran and scored normally** and then stopped. `0 pass, 0 fail` in the runner's
+table means **the runner never received the final tally line it parses** — not that no test ran.
+Only `cogcwd` genuinely completed nothing.
+
+### Correction 2 — `multicog` had a REAL ASSERTION FAILURE and I missed it
+
+Not merely a timeout. In-sweep, **before** the Test #10 hang:
+
+```
+* Test #9: Concurrent operations completed (lock mechanism works)
+   Worker 0: status=-1 (within the loose bound noted above)
+   Worker 1: status=-1 (within the loose bound noted above)
+   Worker 2: status=-1 (within the loose bound noted above)
+  Failed workers (0-2 acceptable): 3 (expected 0 to 2)
+   -> FAIL
+```
+
+**All three worker cogs returned `status=-1` (`E_TIMEOUT`).** The suite tolerates up to 2; it got 3.
+This is a scored failure of the lock/concurrency path, distinct from the transcript corruption and
+distinct from the hang, and it was in the transcript the whole time.
+
+## ⭐ D1 — NOTHING IS HUNG. "STUCK" IS RETIRED FOR `read_write`.
+
+```
+./run_test.sh ../src/regression-tests/SD_RT_read_write_tests.spin2 -t 1800
+```
+
+**COMPLETED in 66 s — 49 pass, 0 fail, exit 0**, `END_SESSION` reached.
+
+| run | budget | outcome |
+|---|---|---|
+| in-sweep | 90 s | timeout at 91 s, 41 tests in |
+| standalone (session 98) | 300 s | timeout at 300 s |
+| **D1 standalone** | **1800 s** | ✅ **PASS, 49/0, 66 s** |
+
+⛔ **My session-98 verdict of "STUCK — deterministic" is REFUTED.** Two hangs looked deterministic;
+the third run passed cleanly. **The failure is INTERMITTENT.**
+
+⭐ **And it is not a performance cliff either.** 66 s against arm 1's 46 s is **1.43×** — precisely
+the geometry cost the passing suites already showed (mount 1.38×, error_injection 1.30×, volume
+1.37×, defrag 1.58×). When this suite runs, it runs at exactly the expected speed for 4 KB
+clusters. There is no slow limb: it either completes on time or it stops.
+
+## ✅ D4 — THE WORKER STACK GUARD IS INTACT, on a check that could have failed
+
+**Answer: no guard violation anywhere, and the evidence is affirmative rather than an absence.**
+
+- ⭐ **`SD_RT_v180_contract_tests` Test #17 *"worker stack guard intact"* PASSED on arm 2**,
+  reporting `guard bytes unmodified: 4_294_967_295` ($FFFF_FFFF = TRUE). That suite ran 17/0 on
+  **both** arms. This is a positive reading of `checkStackGuard()`, not a silence.
+- **Framework buffer guards fired zero times** — `read_write` uses `initGuard`/`checkGuard` **59**
+  times and `cogcwd` **4** times; no `GUARD ZONE` or guard-violation line in any arm-2 log.
+
+⚠ **But the four hanging suites CANNOT report a worker-stack-guard violation — they never call
+`checkStackGuard()` (0 calls each).** So their silence on it is **not evidence**, and it would have
+been wrong to cite it. The retirement of the memory-corruption reading rests entirely on
+`v180_contract` #17, which is a real, passing, positive check.
+
+*(Recorded this way deliberately: a health gate that cannot report illness proves nothing, and this
+project has been bitten by that six times.)*
+
+**Net: memory corruption is largely retired as the reading — via a check that demonstrably can
+fail, not via four suites that structurally could not have told us.**
+
+## D2 / D3 — in flight at the time of writing
+
+D2 cell (a) baseline captured after a fresh format: **`STATUS: CLEAN`, `[OK] No lost clusters`,
+`Free clusters: 1_897_593`** (of 1_897_594 total — i.e. one cluster in use, the root directory).
