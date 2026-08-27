@@ -17859,3 +17859,60 @@ same binary.
 
 **This strengthens rather than weakens the arm-2 findings:** they are not a property of the 8
 sec/clus card, and they are not the wires.
+
+## ⭐ SESSION 100 CLOSE-OUT — all bench testing wrapped on Stephen's call
+
+**Stephen, 2026-08-27:** *"If I can see read/write traffic actually running and passing regression
+tests, then I'm no longer concerned about the wires interfering… That's all we should be
+accomplishing with this test: certifying the platform… wrap all the testing and hand back at this
+point, and let the container decide what to do."*
+
+**The platform question is ANSWERED: the harness is certified and it is not affecting the driver.**
+
+1. ✅ **A1.1** — four stubs each on their own pad, both levels, P54 negative control **OPEN**,
+   evaluator self-test 9/9 including every failure verdict. **G2 PASS on this arm.**
+2. ✅ **A1.2 normal arm** — 8 of 9 bus-loading suites reproduce the arm-1 baseline **field-for-field**
+   over the fitted harness, several a second faster.
+3. ⛔ **A1.2 high-speed arm — CANNOT BE RUN, and this is a change request, not a skip.**
+
+### The high-speed limb — what the container must add
+
+`HIGH_SPEED` exists **only** in `src/UTILS/SD_performance_benchmark.spin2`. It appears in **no**
+regression suite and in **no** part of `run_regression.sh`. Eight of the nine subset suites mount at
+the 25 MHz default with no build-time way to change it.
+
+⭐ **`SD_RT_speed_tests` is the exception and it PASSED 21/0** — it drives `attemptHighSpeed()` and
+probes `43_750_000` internally. So the high-speed *path* is exercised over the harness; what is
+missing is the other eight suites' **traffic** at that rate.
+
+⚠ **Why this limb is the one that matters** — the sprint plan's own words: 43.75 MHz is *"the
+tightest timing the driver ever reaches, so lost margin shows here first. A rig that is transparent
+at 25 MHz can still be fatal at 43.75."* **The half most likely to catch a harness effect is the
+half that could not run.** §4.2: a step needing a source change is handed back, and the authoring
+side turns it into a build-time option.
+
+### What remains, by owner — for the container's decision
+
+| # | item | owner | blocker |
+|---|---|---|---|
+| 1 | **The hangs** — Step A gate 1 is arm 1 PASS / arm 2 FAIL, so **gate 1 is NOT complete** | open | ⭐ the real defect; now known to cross cards, geometries and contexts |
+| 2 | A1.2 high-speed arm | container | no HS mechanism in 8 of 9 suites |
+| 3 | A2.2 / A2.3 / A2.4 / A2.5, and **G2's seated-card half** | container | every capture arm over the 16 KB DEBUG cap |
+| 4 | `check_debug_cap.sh` gate | container | punch-listed HIGH by the container |
+| 5 | A1.2 normal arm on the other four Q3 cards | bench | needs four seatings. ⚠ the unmarked twin is **never-format / read-only** and **cannot take this write-heavy subset at all** — "every Q3 card" is unreconciled with that |
+| 6 | **D3** — multicog transcript corruption | bench | never run; died with the cell (c) abort |
+| 7 | Empty-socket `E_BAD_RESPONSE` | open | unexplained; A1.1 measured MISO **driven**, this is MISO **undriven** |
+
+## Hand-back — §6
+
+1. **Tree state.** `git status --short -- src/ diagnostic-tests/` → **clean**, start and end.
+   Buildable `57b1e7a`; **driver and roster both `d5ee20b`** — arm 1's certification stands.
+2. **The observation, not the verdict.** A1.1 PASS with a live negative control. A1.2 normal arm 8/9
+   matching baseline; `stress` timed out at 300 s on the **good** card where the arm-1 sweep had it
+   at 4/0 in 14 s, stopping just after a cog launch in *"Both cogs read same file simultaneously"*.
+   Hangs now observed on **both** geometries, **both** cards, and in **both** sweep and standalone
+   contexts — in opposite directions for different suites.
+3. **Steps completed.** A1.1 ✅ · A1.2 normal arm ✅ (8/9, one hang) · A1.2 HS arm ⛔ blocked ·
+   no capture arm run, per the brief.
+
+**NEXT CARD: retain**
