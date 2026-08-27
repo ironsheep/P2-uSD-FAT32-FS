@@ -79,7 +79,7 @@ writeBuffer     BYTE    0[BUFFER_SIZE]
 readBuffer      BYTE    0[BUFFER_SIZE]
 readBuffer_guard BYTE   0[utils.GUARD_SIZE]
 
-PUB go() | status, handle, bytesRead, matchCount, mismatchCount, retryCount, lastRecvCRC, lastCalcCRC, lastSentCRC, matchBefore, matchAfter, cmd13val, cmd13err, bDummyCrcCard, bRemounted, busyMs, busyPolls, bBusyTimedOut, skipBefore, skipAfter, bPatternOk
+PUB go() | status, handle, bytesRead, matchCount, mismatchCount, retryCount, lastRecvCRC, lastCalcCRC, lastSentCRC, matchBefore, matchAfter, cmd13val, cmd13err, bDummyCrcCard, bRemounted, busyMs, busyPolls, bBusyTimedOut, skipBefore, skipAfter, bPatternOk, writeCeilingSaved
 '' Main entry point for CRC diagnostic regression tests
 
     debug(" ")
@@ -370,15 +370,30 @@ PUB go() | status, handle, bytesRead, matchCount, mismatchCount, retryCount, las
     ' Test: the ceiling is settable, and settable BOTH ways
     ' Section 8.1 cannot be measured without raising this ceiling, so the knob has
     ' to work -- and both limbs are checked, because a setter that ignores its
-    ' argument passes a one-sided test. Restored via remount, which re-parses CSD.
+    ' argument passes a one-sided test.
+    '
+    ' BOTH LIMBS ARE DERIVED FROM THE LIVE CEILING, NEVER WRITTEN DOWN. This test
+    ' used a literal 1000 as its "raised" limb. WRITE_TIMEOUT_MS moved 500 -> 1000
+    ' and the raise silently became a NO-OP -- it set the ceiling to the value it
+    ' already held, so from that day a setter that ignored its argument would have
+    ' passed the very limb written to catch one. Deriving from the entry value
+    ' cannot go one-sided again, whatever the constant becomes.
+    '
+    ' AND IT RESTORES WHAT IT MOVED. This comment once read "Restored via remount,
+    ' which re-parses CSD" -- no remount runs between here and the ceiling assertion
+    ' below, so that test read this one's leftover 250 and failed. The restore is
+    ' asserted rather than assumed, because an unasserted restore is a claim.
     utils.startTest(@"debugSetWriteTimeout moves the ceiling in both directions")
-    utils.setCheckCountPerTest(3)
-    sd.debugSetWriteTimeout(1000)
-    utils.evaluateSubValue(sd.getWriteTimeout(), @"raised to 1000 ms", 1000)
-    sd.debugSetWriteTimeout(250)
-    utils.evaluateSubValue(sd.getWriteTimeout(), @"lowered to 250 ms", 250)
+    utils.setCheckCountPerTest(4)
+    writeCeilingSaved := sd.getWriteTimeout()
+    sd.debugSetWriteTimeout(writeCeilingSaved * 2)
+    utils.evaluateSubValue(sd.getWriteTimeout(), @"raised above entry value", writeCeilingSaved * 2)
+    sd.debugSetWriteTimeout(writeCeilingSaved / 4)
+    utils.evaluateSubValue(sd.getWriteTimeout(), @"lowered below entry value", writeCeilingSaved / 4)
     sd.debugSetWriteTimeout(0)                                                  ' below the floor: ignored
-    utils.evaluateSubValue(sd.getWriteTimeout(), @"0 ignored, still 250 ms", 250)
+    utils.evaluateSubValue(sd.getWriteTimeout(), @"0 ignored, still lowered", writeCeilingSaved / 4)
+    sd.debugSetWriteTimeout(writeCeilingSaved)                                  ' RESTORE -- the ceiling test below reads this
+    utils.evaluateSubValue(sd.getWriteTimeout(), @"restored to entry value", writeCeilingSaved)
     utils.showSubTestResults()
 
     ' Test: the skipped-status-check counter, BOTH LIMBS
@@ -419,8 +434,11 @@ PUB go() | status, handle, bytesRead, matchCount, mismatchCount, retryCount, las
     ' Test: the shipped write ceiling is the one value the driver decides on
     ' Asserted HERE, where it can be seen, rather than left to a loose range check.
     ' It moved 500 -> 1000 on 2026-08-26 and the SDSC R2W_FACTOR path was retired,
-    ' so a card class no longer changes it. If this ever fails, either the constant
-    ' moved deliberately (update it) or parseTimeouts regressed to a per-class value.
+    ' so a card class no longer changes it. If this ever fails there are THREE
+    ' causes, not two: the constant moved deliberately (update it), parseTimeouts
+    ' regressed to a per-class value, or -- the one that actually happened, and the
+    ' one absent from this list when it did -- AN EARLIER TEST MOVED THE CEILING AND
+    ' DID NOT PUT IT BACK. Check the knob's restore before suspecting the driver.
     utils.startTest(@"write ceiling is one fixed value for every card class")
     debug("   getWriteTimeout(): ", udec_(sd.getWriteTimeout()), " ms")
     utils.evaluateSingleValue(sd.getWriteTimeout(), @"ceiling is 1000 ms", 1_000)
