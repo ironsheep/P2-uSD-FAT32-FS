@@ -17792,3 +17792,70 @@ position does not predict it). A1.1 measured MISO **driven**, where P48 followed
 levels. The anomaly is MISO **undriven**. **Different condition; still unexplained.**
 
 **NEXT CARD: none**
+
+## ⭐⭐ A1.2 NORMAL ARM — 8 of 9 MATCH BASELINE EXACTLY, AND THE 9th HANGS ON THE **GOOD** CARD
+
+**Card: `Gigastone "Camera Plus" microSD XC I, A1 V30 U3 64GB` — VIOLET-MARKED**, the Q3
+**continuity control**. Identity read before the format arm: `$0000_0F14`. Buildable `57b1e7a`;
+**driver and roster still `d5ee20b`**. Fresh reformat first (OK, 11 s).
+
+⭐ **The card WAS specified and I had said it was not.** The Q3 five-card set is enumerated in
+`FOUR-WIRE-BUS-DECODER-SPRINT-PLAN.md` §Q3 (agreed 2026-08-26, Option B) and names `$0000_0F14`
+*the continuity control*; A1.2's LOAD line — *"every Q3 card, not just the continuity control"* —
+makes it the baseline seating. I had searched only the run sheet. **Corrected.**
+
+| # | suite | arm-1 baseline (same card) | A1.2 normal arm | |
+|---|---|---|---|---|
+| 1 | mount | 45/0, 55 s | **45/0, 54 s** | ✅ |
+| 2 | raw_sector | 14/0, 3 s | **14/0, 2 s** | ✅ |
+| 3 | multiblock | 7/0, 3 s | **7/0, 2 s** | ✅ |
+| 4 | speed | 21/0, 13 s | **21/0, 12 s** | ✅ ⭐ this suite DOES reach 43.75 MHz internally |
+| 5 | crc_diag | 19/0, 14 s | **19/0, 12 s** | ✅ |
+| 6 | crc_validation | 6/0, 3 s | **6/0, 2 s** | ✅ |
+| 7 | **read_write** | **49/0, 46 s** | **49/0, 45 s** | ✅ |
+| 8 | multicog | 15/0, 3 s | **15/0, 2 s** | ✅ |
+| 9 | **stress** | **4/0, 14 s** | ⛔ **TIMEOUT at 300 s, no tally** | ⛔ |
+
+**Stephen's stated bar is met on its own terms** — *"if I can see read/write traffic actually
+running and passing regression tests"* — `read_write` 49/49 and `raw_sector`/`multiblock` clean over
+the fitted harness. **Eight of nine reproduce the baseline field-for-field**, several a second
+faster.
+
+### ⛔ THE NINTH — AND IT BREAKS THE ARM-1 / ARM-2 FRAMING
+
+```
+* Test Group: High-Contention Interleaved Ops
+* Test #3: Both cogs read same file simultaneously
+INIT $0000_0FA8 $0000_18F4 jump          <-- a second cog launches
+[SYSTEM] Timeout expired
+```
+
+2 pass-lines, 0 FAIL-lines, 3_085 bytes, **clean ASCII, zero NULs**. It stops immediately after a
+cog launch inside a multi-cog contention test.
+
+⭐⭐ **THE HANG CLASS IS NOT CONFINED TO THE 8 SEC/CLUS CARD.** This is the 64 sec/clus continuity
+control, on which arm 1 passed **561/0** with `stress` at **4/0 in 14 s**. Same card, same driver,
+same binary.
+
+**And the context dependence runs BOTH ways** — which no single-direction explanation covers:
+
+| suite | in a full sweep | standalone |
+|---|---|---|
+| `seek` (arm 2, 8 sec/clus) | ⛔ hung | ✅ 38/38 in 17 s |
+| `stress` (arm 1 card, 64 sec/clus) | ✅ 4/0 in 14 s | ⛔ hung 300 s |
+
+⛔ **NOT ATTRIBUTED.** What is now fixed by observation:
+
+1. Hangs occur on **both** cluster geometries and **both** cards.
+2. Hangs occur **both** inside a sweep and standalone — in opposite directions for different suites.
+3. The **hanging set is not stable** (cell (c) already showed `seek` recovering while
+   `write_integrity` and `multihandle` newly hung).
+4. ⭐ **A multi-cog thread is visible in the stop points** — `multicog` stopped after Cogs 2/3/4
+   launched; `stress` stopped after a cog launched in *"Both cogs read same file simultaneously"*;
+   `cogcwd` (per-cog CWD) stopped at directory creation. **Stated as a pattern in the stop points,
+   not as a mechanism.**
+5. ⭐ **The harness is EXCLUDED as the explanation** — A1.1 certified all four stubs with a live
+   negative control, and 8 of these 9 suites reproduce the baseline exactly over that same harness.
+
+**This strengthens rather than weakens the arm-2 findings:** they are not a property of the 8
+sec/clus card, and they are not the wires.
