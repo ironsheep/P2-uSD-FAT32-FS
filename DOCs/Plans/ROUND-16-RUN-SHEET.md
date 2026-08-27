@@ -1520,3 +1520,75 @@ not reach them and does not need to.
 their headings had cut inside fenced code blocks, leaving run commands, a SHA-verification block
 naming the pre-reorg driver, a present-tense format grant and a trailing card request all rendering
 as live instructions. Git holds them; `SOCKET-SHMOO-RUN-NOTES.md` holds what they observed.)*
+
+---
+
+## 2d. CONTAINER FINDINGS FROM THE ARCHIVE — read at the NEXT crossing, do NOT interrupt for this
+
+⛔ **This is not an interrupt and nothing here changes what you are running.** Session 100,
+container, taken from the log archive and the sources while you held custody. No file under
+`SOURCE_SHA_SCOPE` was touched.
+
+### ✅ Already settled from your logs — do not spend a run re-reporting these
+
+- **D2 cell (a) is DONE and I read it.** `SD_RT_read_write_tests_260827-154655.log`: Test #43 at
+  15:17:32, then nothing, `Shutdown initiated: Timeout` at 15:46:54. **1762 s of unbroken silence.**
+  ⭐ Fragmentation, sweep context and card wear are dead as *necessary* conditions.
+- **D1 is DONE** and its refutation is recorded in the punch list; "stuck/deterministic" is retired.
+
+### ⛔ CORRECTION — `status=-1` in `multicog` Test #9 is NOT `E_TIMEOUT`
+
+`SD_RT_multicog_tests.spin2:44` defines `STATUS_FAIL = -1`; the driver defines `E_TIMEOUT = -1` at
+`micro_sd_fat32_fs.spin2:339`. **Different constants, same value.** `worker_status[]` only ever
+holds the test's own codes, so a driver error cannot land there. Test #9 is a real scored failure,
+but it is **not** evidence of a card timeout.
+
+Also checked, so you needn't: `*** waitForWorkers TIMEOUT (30s) ***` is **absent** from the log, so
+the workers were not reaped — they ran and failed in **1 ms** (Cog4 starts `.798`, Test #9 scores
+`.799`; the passing runs are equally fast, so that speed is normal). ⛔ The cause is not recoverable
+from the transcript: `worker_read_test()` discards `sd.error()` on the open-failure path. Repair is
+queued container-side; the suite is not being edited while you hold custody.
+
+### ⭐⭐ THE STALL IS NOT EXCLUSIVE TO THE 4 KB ARM
+
+430 archived runs of the four suites, classified by whether the run reached `END_SESSION` **and how
+much it had scored before going silent** — that second axis matters, because a run that emits
+nothing and sits out its budget looks identical to a stall if you sort on silence alone. (My own
+first pass omitted it and produced a wrong answer; the corrected table is in the punch list.)
+
+- ⭐ **`seek` stalled mid-suite FOUR TIMES in Feb 2026 — at Test #4 and Test #5.** On arm 2 it
+  stalled at **Test #4** again. Same suite, same location, five months apart.
+- ⭐ **`read_write` stalled mid-suite on 2026-08-18** — 43 tests scored, 21.9 s of silence at Test
+  #44, against a suite whose worst healthy silence in 116 runs is 25.2 s.
+- `multicog` and `cogcwd` have **no** mid-suite stall before 2026-08-27; for those two the 4 KB arm
+  really is the first occurrence.
+
+### ❓ ONE QUESTION FOR YOU — cheap, and it decides how this entry is framed
+
+**What card, and what cluster geometry, was seated at ~14:50 on 2026-08-18?** The run is
+`tools/logs/SD_RT_read_write_tests_260818-144611.log`. I could not recover it: the companion
+`SD_card_identify_260818-140011.log` has no card content, the `sweep_260818-*.txt` files do not
+cover that window, and the run notes for that day describe Rounds 8–12 across five cards without
+pinning the 14:50 regression.
+
+⭐ **If that run was on a 32 KB volume, the "4 KB granularity" framing of the whole defect is too
+narrow** and the punch-list entry needs rewriting around an intermittent stall that granularity
+merely makes more frequent. If it was already a small-cluster card, the current framing holds.
+
+### 🔧 QUEUED HARNESS CHANGE — measured, validated, NOT applied
+
+`-t` is a **total** wall-clock ceiling, so it is only ever spent by a suite that has already
+stopped; the failure mode is **silence**. Measured over 1050 healthy runs, worst inter-line gap is
+**52.3 s**; the observed stalls sat mute for 267 s, 297 s and 1762 s. A `--silence 120` watchdog in
+`run_test.sh` calls a stall in ~2 min instead of 5–30, and reports *"silent N s at test X"* instead
+of *"ran out of budget"*. Validated on three limbs including the healthy control and the
+download-grace case.
+
+⚠ Also found: **`read_write` is budgeted at 90 s in the sweep roster and has passed in 104.9 s.**
+`mount` has run 119.9 s against a 120 s budget — **0.1 s of margin**, smaller than arm 2's 1.3–1.6×
+geometry cost. Those two budgets are false-timeout generators independent of this defect.
+
+⛔ **Not applied: bash reads a script incrementally while executing it and you are running
+`run_test.sh` right now.** This lands with the queued baton-beat fix for the same file, the moment
+custody returns.
+
