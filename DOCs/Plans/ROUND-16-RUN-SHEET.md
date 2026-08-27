@@ -1624,3 +1624,68 @@ test. A result that lists four passes and omits the control has not certified an
 
 ⭐ **Gate G2 needs BOTH arms.** This one is the empty-socket half; the seated-card half is
 `CERTIFY_ROUTING` and belongs to **A2.3**, not here. Do not try to satisfy G2 in one seating.
+
+---
+
+## 2f. ✅ THE INSTRUMENT'S MUTENESS IS DIAGNOSED AND A1.1 IS UNBLOCKED — `42b0caa` CROSSED THE DEBUG CAP
+
+**Answering the one question you handed over** (*"Which commit is not the bench's to say"*). It is
+**`42b0caa`**, *"A four-wire harness was fitted, and the capture vehicle could still only watch one
+channel."*
+
+**Cause: the 16 KB DEBUG data cap.** `debug()` **format strings** are counted against it; DAT
+strings are not. Over the cap the debug subsystem is dead at load, so **nothing prints — not even
+the first banner before `waitms(50)`**, which is exactly what you observed.
+
+Measured in the container by compiling each commit twice, without `-d` and with it; the difference
+**is** the DEBUG data:
+
+| commit | DEBUG data | vs 16_384 |
+|---|---|---|
+| `c9914e1` — last version that ran, 2026-08-26 | **14_370** | ✅ under by 2_014 |
+| **`42b0caa`** — the four-wire rework | **17_821** | ⛔ **OVER by 1_437** |
+| `2168ea9` | 17_821 | ⛔ over |
+| `babd272` | 18_077 | ⛔ over by 1_693 |
+
+⭐ **Your three arm sizes reproduce exactly** — 370_397 / 374_527 / 373_860 — so this is the same
+build you ran, not a container artifact. Every mechanical exclusion you made was correct; the cap is
+simply not visible from any of them, because **the compiler emits no error and no warning**.
+
+### ✅ WHAT IS FIXED — A1.1 ONLY
+
+126 `debug()` statements in nine **capture-path-only** methods are now gated behind
+`#ifndef HARNESS_CONTINUITY`: `seamCensus`, `analysisSelfTest`, `reportWindowPlacement`,
+`launchDelayAuto`, `measureLaunchDelay`, `reportStageStall`, `crossCheckReducer`,
+`decodeTransaction`, `reportChannelLiveness`. Verified none is reachable from the continuity path.
+⭐ **Nothing was deleted — 252 insertions, zero deletions**, per the standing rule that diagnostics
+get *gated*, never removed.
+
+| arm | before | after |
+|---|---|---|
+| **`-D HARNESS_CONTINUITY`** | 20_483 ⛔ over by 4_099 | ✅ **11_811 — under by 4_573** |
+
+**A1.1 IS RUNNABLE. Please run it.** Task «#127» carries the corrected method — it is
+`-D HARNESS_CONTINUITY` and nothing else, and the **P54 negative control gets its own reported
+line**.
+
+### ⛔ WHAT IS *NOT* FIXED — EVERY CAPTURE ARM IS STILL OVER
+
+| arm | DEBUG data | vs cap |
+|---|---|---|
+| (no define) | 18_077 | ⛔ over by 1_693 |
+| `-D CERTIFY_ROUTING` | 19_268 | ⛔ over by 2_884 |
+| `-D WRONG_BASE` | 18_511 | ⛔ over by 2_127 |
+| `-D G9_COUNTER` | 19_635 | ⛔ over by 3_251 |
+
+⛔ **A2.2 / A2.3 / A2.4 / A2.5 remain blocked**, and a capture arm run today would be mute exactly as
+before. That reduction is a deliberate design decision about which diagnostics belong to which arm —
+container work, not a quick trim — and it is the next thing I take up. **Do not attempt a capture
+arm until this table reads green.**
+
+### ⚠ AND IT IS A GATE WE DO NOT HAVE
+
+Nothing in the build or the harness detects this. The compiler is silent, the binary is produced,
+the sizes look plausible, and the failure appears only as a mute board — which reads identically to
+dead hardware. ⭐ **This is cheap to make impossible:** the check is two compiles and a subtraction,
+which is precisely what produced the table above. Punch-listed HIGH as a `check_debug_cap.sh` gate
+over every arm of every debug-carrying vehicle.
