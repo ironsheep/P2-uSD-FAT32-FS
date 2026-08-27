@@ -8375,9 +8375,11 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
 
   ' Recorded for getLastInitProbe(). The DEBUG line below says the same thing, but only in
   ' a build that asked for CH_INIT -- and the run that needed it most did not.
+#ifdef SD_INCLUDE_DEBUG
   diag_init_miso_held   := card_holds_miso ? 1 : 0
   diag_init_flush_extra := flush_extra
   diag_init_got_response := 0
+#endif
 
   DEBUG[CH_INIT]("    [initCard] MISO after recovery flush: ", udec_(pinr(miso)), " (extra=", udec_(flush_extra), ")")
 
@@ -8448,7 +8450,9 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
       quit
     waitms(CMD_RETRY_DELAY_MS)
 
+#ifdef SD_INCLUDE_DEBUG
   diag_init_got_response := got_response ? 1 : 0                                '  for getLastInitProbe()
+#endif
 
   bSuccess := true                                                              '  optimistic - set false on any failure
 
@@ -8705,8 +8709,10 @@ PRI cmd(op,parm) : response | timeout, timed_out, r1_start_ms
 ' @local timed_out - TRUE if response polling timed out
 ' @local r1_start_ms - GETMS() at start of R1 polling loop (for cmd_r1_ms)
 
+#ifdef SD_INCLUDE_DEBUG
   diag_cmd_last_op := op
   diag_cmd_r1_polls := 0
+#endif
   if op == CMD0
     DEBUG[CH_INIT]("      [cmd] CS before assert: ", udec_(pinr(cs)))
   sp_transfer(-1,8)                                                                 '  required for certain cards (my 512MB card fails if not present)
@@ -8727,7 +8733,9 @@ PRI cmd(op,parm) : response | timeout, timed_out, r1_start_ms
   timeout := r1_start_ms + 1000                                                   '  1s timeout
   repeat
     response := sp_transfer(-1,8)                                                   '  read 1st byte of reply
+#ifdef SD_INCLUDE_DEBUG
     diag_cmd_r1_polls++
+#endif
     if (response & $80) == 0                                                        '  valid R1 has bit 7 = 0 (SD spec 7.3.2.1)
       cmd_r1_ms := GETMS() - r1_start_ms
       quit
@@ -8863,7 +8871,9 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, data, loop_ctr, timeout
         if data == $FE
           quit                                                                  ' Got start token
         if data <> $FF
+#ifdef SD_INCLUDE_DEBUG
           diag_last_token := data                                               '  capture the actual byte the card sent (failure path - was left stale)
+#endif
           if data & $F0                                                         '  high nibble set -> not a data error token
             DEBUG[CH_SECTOR]("  [readSector] ERROR: got $", uhex_byte_(data), " (not $FF/$FE, not a data error token)")
           else
@@ -8874,7 +8884,9 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, data, loop_ctr, timeout
           status := E_BAD_RESPONSE
           quit
         if GETMS() - timeout > 0
+#ifdef SD_INCLUDE_DEBUG
           diag_last_token := data                                               '  card stayed silent ($FF); record it rather than leaving it stale
+#endif
           DEBUG[CH_SECTOR]("  [readSector] TIMEOUT waiting for start token")
           pinh(cs)
           status := E_TIMEOUT
@@ -8882,9 +8894,26 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, data, loop_ctr, timeout
       if status < 0                                                             '  token error or timeout
         quit                                                                    '   exit retry loop
 
+      ' DIAGNOSTIC (staged AHEAD of the timing window): buffer state as it stood
+      ' before the streamer burst. This capture used to sit between the MISO
+      ' teardown and the ORG block, which is inside the window. Staging it here
+      ' reports identical values: only pinclear(_miso)/pinf(_miso) intervene, and
+      ' neither writes hub memory nor changes spi_period.
+#ifdef SD_INCLUDE_DEBUG
+      diag_before_b0 := BYTE[p_buf]
+      diag_before_b1 := BYTE[p_buf+1]
+      diag_before_b2 := BYTE[p_buf+2]
+      diag_before_b3 := BYTE[p_buf+3]
+      diag_spi_period := spi_period
+#endif
+
       ' STREAMER BULK TRANSFER: Receive 512 bytes from MISO to hub buffer
       ' Pattern: SETXFRQ -> WRFAST -> WYPIN(clk) -> WAITX -> XINIT -> WAITXFI
       ' CRITICAL: Must disable MISO smart pin before streamer capture!
+      '
+      ' TIMING WINDOW OPENS at the pinclear below and CLOSES at the pinh(_miso)
+      ' restore after END. Nothing but the transfer itself belongs between those
+      ' two points -- instrumentation least of all, gated or not.
 
       ' CRITICAL FIX: Disable MISO smart pin before streamer capture
       ' The smart pin interferes with streamer's direct pin reading
@@ -8892,13 +8921,6 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, data, loop_ctr, timeout
       ' Verified fix: 2026-01-23 in SD_streamer_lut_test.spin2
       pinclear(_miso)                                                           ' Clear smart pin mode
       pinf(_miso)                                                               ' Float pin (input mode)
-
-      ' DIAGNOSTIC: Capture buffer state BEFORE streamer
-      diag_before_b0 := BYTE[p_buf]
-      diag_before_b1 := BYTE[p_buf+1]
-      diag_before_b2 := BYTE[p_buf+2]
-      diag_before_b3 := BYTE[p_buf+3]
-      diag_spi_period := spi_period
 
       ' STREAMER BULK TRANSFER: 512 bytes from MISO to hub via DMA
       ' Phase 1.5 reorder (per @evanh, KB-verified against
@@ -8920,7 +8942,21 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, data, loop_ctr, timeout
               WAITXFI                                   ' Wait for streamer to complete
       END
 
-      ' DIAGNOSTIC: Capture data for test cog to read
+      ' Re-enable MISO smart pin for CRC reads (sp_transfer_8 needs it)
+      WRPIN(_miso, spi_rx_mode)                                                 ' P_SYNC_RX | B-input->SCK
+      WXPIN(_miso, miso_wxpin)                                                  ' Phase 2: adaptive sample mode
+      pinh(_miso)                                                               ' DIRH - enable smart pin
+      ' TIMING WINDOW CLOSES HERE.
+
+      ' DIAGNOSTIC (staged AFTER the timing window): post-burst capture, moved out
+      ' from between END and the MISO restore. It sits before the CRC read rather
+      ' than after it because the CRC region branches -- a validation-skip path, a
+      ' match path, and a mismatch path that retries -- so 'after the CRC' is not one
+      ' place and on some paths is never reached. This point is the first one outside
+      ' the window that is still straight-line from the old site, so every path
+      ' records exactly what it recorded before. Nothing between END and here writes
+      ' p_buf, data, sector or buf_type: WRPIN/WXPIN/pinh touch pin registers only.
+#ifdef SD_INCLUDE_DEBUG
       diag_last_sector := sector
       diag_last_buftype := buf_type
       diag_last_token := data                                                   ' Start token ($FE if success)
@@ -8929,11 +8965,7 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, data, loop_ctr, timeout
       diag_buf_byte1 := BYTE[p_buf+1]
       diag_buf_byte2 := BYTE[p_buf+2]
       diag_buf_byte3 := BYTE[p_buf+3]
-
-      ' Re-enable MISO smart pin for CRC reads (sp_transfer_8 needs it)
-      WRPIN(_miso, spi_rx_mode)                                                 ' P_SYNC_RX | B-input->SCK
-      WXPIN(_miso, miso_wxpin)                                                  ' Phase 2: adaptive sample mode
-      pinh(_miso)                                                               ' DIRH - enable smart pin
+#endif
 
       ' Read and capture 2 CRC bytes (high byte first per SD protocol)
       crc_recv := sp_transfer_8($FF) << 8
@@ -8964,15 +8996,21 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, data, loop_ctr, timeout
         crc_calc := crc_recv ^ $FFFF                                   '  guaranteed mismatch on any card
 #endif
       if crc_calc == crc_recv
+#ifdef SD_INCLUDE_DEBUG
         diag_crc_matches++
+#endif
         pinh(cs)                                                                ' Deselect card - CRC OK
         quit                                                                    ' Exit retry loop on success
       else
+#ifdef SD_INCLUDE_DEBUG
         diag_crc_mismatches++
+#endif
         pinh(cs)                                                                ' Deselect card before retry
         sp_transfer_8($FF)                                                      ' 8 NCS recovery clocks (CS HIGH, SD spec)
         if attempt < MAX_READ_CRC_RETRIES
+#ifdef SD_INCLUDE_DEBUG
           diag_crc_retries++
+#endif
           DEBUG[CH_SECTOR]("  [readSector] CRC MISMATCH attempt ", udec_(attempt), "/", udec_(MAX_READ_CRC_RETRIES), " recv=$", uhex_(crc_recv), " calc=$", uhex_(crc_calc), " - retrying")
         else
           DEBUG[CH_SECTOR]("  [readSector] CRC FAILED after ", udec_(MAX_READ_CRC_RETRIES), " attempts recv=$", uhex_(crc_recv), " calc=$", uhex_(crc_calc))
@@ -9095,10 +9133,16 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
 
         if diag_crc_enabled AND NOT (card_warning_flags & CW_NO_DATA_CRC)
           crc_calc := calcDataCRC(p_buf, SECTOR_SIZE)
+#ifdef SD_INCLUDE_DEBUG
+          ' Counters split out of the reporting branch below. Gating the match arm
+          ' in place would leave `if crc_calc == crc_recv` with an empty body in a
+          ' production build; same predicate, same counts, same order.
           if crc_calc == crc_recv
             diag_crc_matches++
           else
             diag_crc_mismatches++
+#endif
+          if crc_calc <> crc_recv
             DEBUG[CH_SECTOR]("  [readSectors] CRC MISMATCH sec ", udec_(start_sector + sectors_read), " recv=$", uhex_(crc_recv), " calc=$", uhex_(crc_calc))
 
         sectors_read++
@@ -9234,8 +9278,10 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
   invalidateCacheRange(sector, sector)
 
   ' Capture sector for diagnostics
+#ifdef SD_INCLUDE_DEBUG
   diag_write_sector := sector
   diag_write_result := 0                                                        ' Reset: not yet determined
+#endif
 
 #ifdef SD_INCLUDE_TEST_HOOKS
   ' TEST HOOK: targeted write failure. Reported here, after cache invalidation
@@ -9259,15 +9305,21 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 #endif
 
   resp := cmd(CMD24, sector << hcs)
+#ifdef SD_INCLUDE_DEBUG
   diag_write_r1 := resp                                                         ' Capture CMD24 R1 response
+#endif
   if cmd_r1_ms < 0                                                         ' cmd() returns 0 on R1 timeout, byte-identical to a valid R1=$00 clean
     DEBUG[CH_SECTOR]("  [writeSector] CMD24 R1 NEVER ARRIVED (cmd() timed out)")
+#ifdef SD_INCLUDE_DEBUG
     diag_write_result := 8                                                      ' 8 = R1 timeout (not the same as R1-with-fatal-bits)
+#endif
     pinh(cs)
     status := E_TIMEOUT
   elseif resp & R1_FATAL_MASK                                                   ' Fatal R1 bits: illegal cmd ($04), address err ($20), parameter err ($40)
     DEBUG[CH_SECTOR]("  [writeSector] CMD24 FATAL, R1=$", uhex_byte_(resp))
+#ifdef SD_INCLUDE_DEBUG
     diag_write_result := 1                                                      ' 1 = CMD24 fatal-R1
+#endif
     pinh(cs)
     status := E_IO_ERROR
   else
@@ -9426,25 +9478,35 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
     ' Wait for data-response token (should be immediate, within a few bytes)
     resp := waitDataResponse()
     if resp < 0
+#ifdef SD_INCLUDE_DEBUG
       diag_write_result := 2                                                    ' 2 = data-response timeout
       diag_write_dresp := $FF
+#endif
       pinh(cs)
       status := E_TIMEOUT
     else
+#ifdef SD_INCLUDE_DEBUG
       diag_write_dresp := resp                                                  ' Capture data response token (masked)
+#endif
       ' Verify data-response token: bits [3:1] decode as: 010=accepted, 101=CRC error, 110=write error
       if resp <> DATA_ACCEPTED
         if resp == DATA_CRC_ERROR
           DEBUG[CH_SECTOR]("  [writeSector] Data REJECTED: CRC error (response=$", uhex_byte_(resp), ")")
+#ifdef SD_INCLUDE_DEBUG
           diag_write_result := 3                                                ' 3 = CRC reject
+#endif
           status := E_WRITE_REJECTED
         elseif resp == DATA_WRITE_ERROR
           DEBUG[CH_SECTOR]("  [writeSector] Data REJECTED: Write error (response=$", uhex_byte_(resp), ")")
+#ifdef SD_INCLUDE_DEBUG
           diag_write_result := 4                                                ' 4 = write error reject
+#endif
           status := E_WRITE_REJECTED
         else
           DEBUG[CH_SECTOR]("  [writeSector] Data REJECTED: Unknown status (response=$", uhex_byte_(resp), ")")
+#ifdef SD_INCLUDE_DEBUG
           diag_write_result := 5                                                ' 5 = unknown reject
+#endif
           status := E_IO_ERROR
         pinh(cs)
 
@@ -9452,7 +9514,9 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
       ' Wait for card to finish programming (busy period)
       ' CRITICAL for PNY: Keep CS LOW and keep clocking until card releases MISO!
       if waitBusyComplete() < 0
+#ifdef SD_INCLUDE_DEBUG
         diag_write_result := 6                                                  ' 6 = busy timeout
+#endif
         ' *** THIS pinh(cs) IS SECTION 4.3 STEP 3, AND IT IS WHAT ARMS STEP 5. ***
         ' Dropping CS does not stop the program: the card tri-states DataOut and
         ' keeps going, and the caller's NEXT command reselects it mid-program and is
@@ -9470,7 +9534,9 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 
     if status == SUCCESS
       pinh(cs)
+#ifdef SD_INCLUDE_DEBUG
       diag_write_result := 7                                                    ' 7 = success
+#endif
 
       ' CMD13: Verify card internal state after write
       ' Data response $05 confirms wire-level acceptance; CMD13 validates card-internal state
