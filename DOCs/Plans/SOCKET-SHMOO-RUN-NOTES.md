@@ -17463,3 +17463,57 @@ is certified. Running it against an uncertified harness would produce a number n
    D4 ✅ · A1.1 ⛔ null · A1.2 ⛔ not run.
 
 **NEXT CARD: none**
+
+## ⭐⭐ EMPTY-SOCKET ERROR CODE IS NON-DETERMINISTIC — and it lands on Open Questions 1 and 5
+
+**Found while verifying A1.1's precondition, not while hunting for it.** §5b: Open Questions 1
+(*"Does an empty socket's MISO actually sit LOW?"*) and 5 (*"Is there ANY configuration where
+present-vs-absent separates reliably?"*) are on the sheet, so this is a deepening, not a new line.
+
+**The socket was verifiably empty for every row below** — Stephen removed the card physically, and
+no run produced an `L1:` line or a `CARD-ID:`.
+
+| time | event | `initCardOnly()` |
+|---|---|---|
+| 16:46:19 | card still seated | identified `$0001_B9D5` |
+| | ⚡ **power cycle #1** — card removed | |
+| **16:48:05** | **first attempt after power-on** | **`-8` E_NO_CARD** |
+| 16:48:13–16:50:21 | A1.1 arm 1 — silent, no output | |
+| | ⚡ **power cycle #2** — Stephen verified harness wiring | |
+| **16:54:14** | **first attempt after power-on** | **`-3` E_BAD_RESPONSE** |
+| 16:54:39 | | `-3` |
+| 16:54:43 | | `-3` |
+| 16:54:46 | | **`-8`** |
+
+**The codes mean opposite things:**
+
+- `-8` **`E_NO_CARD`** — *"No card detected in slot (**MISO idle during CMD0 probe**)"*
+- `-3` **`E_BAD_RESPONSE`** — *"**Unexpected response from card**"*
+
+⭐ **On an empty socket the driver reports a card-shaped response 3 times in 5.** MISO is therefore
+**not reliably idle with nothing in the socket**, which is a direct, affirmative answer to Open
+Question 1 — measured rather than inferred, and measured on a pin whose state the driver reads.
+
+### Stephen's hypothesis tested: "is this a first attempt after poweron?" — ⛔ NO
+
+**It does not separate.** First-attempt-after-power-on was `-8` once (cycle #1) and `-3` once
+(cycle #2). And the code changes *within* a single power cycle: `-3`, `-3`, `-3`, then `-8` at
+16:54:46 with **no intervening actuation of any kind**. Power-on position does not predict the
+result. Recorded because the hypothesis was worth killing cleanly.
+
+### Two uncontrolled differences between the cycles — stated, not resolved
+
+1. Cycle #2 followed Stephen **physically handling the harness wiring** (verified
+   `P61→P51, P60→P50, P59→P49, P58→P48`, matching the sheet).
+2. Cycle #2 also followed **A1.1 running** — an arm whose whole purpose is to **drive P58/MISO**.
+   ⚠ Whether it actually drove anything is **unknown**, because it never reached its own first
+   debug line.
+
+⛔ **NOT attributed, and deliberately not connected to the arm-2 hangs.** What is fixed: this is the
+**same MISO line** the harness stubs at P58→P48, the overlay already names that stub as *"the only
+one tapping a line the card drives"*, and the behaviour is non-deterministic. That is what makes
+A1.1's silence expensive — it is the one instrument that would settle whether the stub is the
+cause, and it has not spoken.
+
+⚠ **Sample size is 5.** This is a real effect at 3/5 and 2/5, not a characterised distribution. No
+claim is made about the ratio.
