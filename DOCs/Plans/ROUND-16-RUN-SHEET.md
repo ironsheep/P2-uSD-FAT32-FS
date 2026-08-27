@@ -4891,6 +4891,10 @@ to `cardCapabilities()` as `CC_CMD23_SUPPORTED`; the diagnostic kept the old nam
 cheapest possible check after a compiler bump. **It reports 88 / 88 clean on v1.55.4.** *(It keys on pnut-ts's exit status and a `Wrote`
 line, not on grepping for the word "error" — the first cut of it matched that word inside
 `SD_RT_error_handling_tests.spin2`'s own filename and reported two passing suites as failures.)*
+⚠ **Stale as of «#124», 2026-08-27** — the glob this session describes did not cover `src/UTILS` or
+`src/DEMO` at all; six shipping UTILS programs and `SD_demo_shell.spin2` were compiled by nothing.
+Both are now globbed whole and the matrix reports `TOTAL pass=100 fail=0`. This session's 88/88 is
+the historical record of the narrower matrix, not the current total.
 
 #### ▶ FRONT A — the capture instrument. Card `7E65_0771`, already seated. Read-only.
 
@@ -5290,6 +5294,12 @@ and `SD_tx_phase_shmoo` **remain barred**.
 #### SHAs — printed by the guard at flip time
 
 Driver and roster moved again. **Nothing signed until the re-parade.** 89/89 compile clean.
+⚠ **Stale as of «#124», 2026-08-27:** `check_compiles.sh` globbed only `diagnostic-tests/`,
+`src/regression-tests/SD_RT_*` and `src/EXAMPLES/`; six shipping `src/UTILS` programs plus
+`src/DEMO/SD_demo_shell.spin2` were compiled by nothing. Both directories are now globbed whole and
+the matrix reports `TOTAL pass=100 fail=0` (`PUNCH-LIST.md`, "`check_compiles.sh` was compiling
+NOTHING in `src/UTILS` or `src/DEMO`"). This session's own 89/89 reading stands as the historical
+record of what the narrower matrix reported at the time.
 
 ### Container hand-back, session 76 → 77 — superseded, kept for context
 

@@ -479,16 +479,19 @@ The `#ifndef` guards prevent double-definition if you happen to enable both `SD_
 
 ### Gated Sections
 
-The driver is organized into numbered sections. Optional features occupy their own sections:
+**The driver has no numbered sections.** It is organized into `CON ' ---- <name> ----` marker
+blocks and nothing else — 25 of them, greppable with `grep -n "^CON ' ----"
+src/micro_sd_fat32_fs.spin2`. Optional features occupy their own marker blocks, keyed below by the
+marker text itself rather than by an invented number:
 
-| Section | Flag | Public Methods |
-|---------|------|----------------|
-| Section 8: Raw Sector Access | `SD_INCLUDE_RAW` | `initCardOnly()`, `readSectors()`, `writeSectors()`, `cardSizeSectors()` |
-| Section 9: Card Registers | `SD_INCLUDE_REGISTERS` | `readCIDRaw()`, `readCSDRaw()`, `readSCRRaw()`, `readSDStatusRaw()`, `getReadTimeout()`, `getWriteTimeout()`, `getCardMaxSpeed()` |
-| Section 10: Speed Control | `SD_INCLUDE_SPEED` | `attemptHighSpeed()`, `checkHighSpeedCapability()`, `setSPISpeed()`, `isHighSpeedActive()` |
-| Section 11: Debug / Diagnostics | `SD_INCLUDE_DEBUG` | `getReadDiag()`, `getWriteDiag()`, `getCRCDiag()`, `debugReadSectorSlow()` |
-| Section 12: Fault injection | `SD_INCLUDE_TEST_HOOKS` | `setTestFailSector()`, `setTestForceReadError()`, `setTestForceWriteError()`, `clearTestErrors()` |
-| Section 13: Destructive card operations | `SD_INCLUDE_TEST_HOOKS` | `debugZeroRootSector()`, `debugEraseBlock()` |
+| CON marker | Flag | Public Methods |
+|---|---|---|
+| `Raw Sector Access [SD_INCLUDE_RAW]` | `SD_INCLUDE_RAW` | `initCardOnly()`, `readSectors()`, `writeSectors()`, `cardSizeSectors()` |
+| `Card Registers [SD_INCLUDE_REGISTERS]` | `SD_INCLUDE_REGISTERS` | `readCIDRaw()`, `readCSDRaw()`, `readSCRRaw()`, `readSDStatusRaw()`, `getReadTimeout()`, `getWriteTimeout()`, `getCardMaxSpeed()` |
+| `Speed Control [SD_INCLUDE_SPEED] + Card Info` | `SD_INCLUDE_SPEED` | `attemptHighSpeed()`, `checkHighSpeedCapability()`, `setSPISpeed()`, `isHighSpeedActive()` |
+| `Debug / Diagnostics [SD_INCLUDE_DEBUG]` | `SD_INCLUDE_DEBUG` | `getReadDiag()`, `getWriteDiag()`, `getCRCDiag()`, `debugReadSectorSlow()` |
+| `Fault injection [SD_INCLUDE_TEST_HOOKS]` | `SD_INCLUDE_TEST_HOOKS` | `setTestFailSector()`, `setTestForceReadError()`, `setTestForceWriteError()`, `clearTestErrors()` |
+| `Destructive card operations [SD_INCLUDE_TEST_HOOKS]` | `SD_INCLUDE_TEST_HOOKS` | `debugZeroRootSector()`, `debugEraseBlock()` |
 
 If a flag is not defined, calling any of its methods causes a **linker error** at compile time. There is no silent failure -- you get a clear "method not found" message pointing you to the missing feature flag.
 

@@ -149,6 +149,17 @@ A stage-4 card at sysclk 200 attempts high speed at **25 MHz**, not 43.75. If it
 
 ## 4. ⭐ New instrument — `SD_bus_capture.spin2`, a streamer logic analyser
 
+⚠ **Instrument reference updated (2026-08-27).** The sections below (4.1, 4.2) describe the instrument
+as it stood when this brief was authored: a single SCK mirror jumpered onto the direct-read capture,
+8 pins at base 56. **That design is superseded.** The instrument is now the four-mirror harness of
+`FOUR-MIRROR-CAPTURE-DESIGN.md` §15: all four signals are mirrored through 100 Ω stubs onto their own
+landing pads — `P58→P48` (MISO), `P59→P49` (MOSI), `P60→P50` (CS), `P61→P51` (SCK) — captured 8-pin
+at **base 48**, not the one-wire rig at base 56. `diagnostic-tests/SD_bus_capture.spin2` implements
+this current shape; the certification gates are §15.11 there, not §4.2 here. The reasoning below is
+retained because the four-pin-mode caution it worked out (§4.1) is the same class of bug that
+recurred and was fixed in `FOUR-MIRROR-CAPTURE-DESIGN.md` §15.6 — but do not build from this section;
+build from `FOUR-MIRROR-CAPTURE-DESIGN.md` §15.
+
 **This is the instrument that turns phenomenology into physics.** All values below are P2KB-verified, not recalled.
 
 The P2 streamer has a **4-pin capture mode**, and our bus is four consecutive pins:
@@ -303,6 +314,13 @@ Runs 1 and 2 are read-only and can go on any card including one-shots. Runs 3–
 ## 9. Pre-registered readings
 
 Written **before** the run so no result gets a story fitted to it afterwards.
+
+⚠ **Re-registered against the new rig (2026-08-27).** These readings were written against §4's
+one-wire mirror (SCK only, base 56). The instrument is now the four-mirror harness of
+`FOUR-MIRROR-CAPTURE-DESIGN.md` §15 — all four signals mirrored, capture base 48 (§4's note above).
+The readings themselves do not change: every row here predicts an *outcome* (a band, a shift in
+sysclks, a launch-delay direction), not a rig wiring detail, so nothing below needed rewording. The
+"Capture shows…" row is measured on the four-mirror harness now, not the one-wire rig.
 
 | Observation | Conclusion |
 |---|---|

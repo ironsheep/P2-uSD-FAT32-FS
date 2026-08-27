@@ -2052,14 +2052,25 @@ not a downgrade, because a smart pin has one property the capture never will:
 | duration | bounded by hub RAM | **unbounded — the whole transaction, and a write's busy period too** |
 | buffer | hub | none |
 
-⭐ **The highest-value single observer is on SCK's landing pad (P51),** because SCK is the one signal
-whose *source* can never be captured — `P_TRANSITION` is live for the entire transaction and can
-never be disabled. A counter there re-measures the 4,736 budget **continuously, across the whole
-transaction**, as a standing gate rather than a one-off.
+⭐ **The highest-value single observer would be on SCK's landing pad (P51),** because SCK is the one
+signal whose *source* can never be captured — `P_TRANSITION` is live for the entire transaction and
+can never be disabled. A counter there would re-measure the 4,736 budget **continuously, across the
+whole transaction**, as a standing gate rather than a one-off — **if it could run alongside a
+capture. It cannot; see the correction below.**
 
-**Reach:** the mux spans ±1..3. From below, P45/P46/P47 reach P48/P49/P50 but **cannot reach P51**
-(P47+4 is out of range), so SCK's observer must sit at **P52** — inside a 16-pin window, costing one
-capture channel. Three below plus one above covers all four.
+⚠ **Correction (2026-08-27): the observer is not reachable, and this section previously contradicted
+§15.13 about why.** `p2kbPasm2Wrpin`'s smart-pin AAAA/BBBB input selector spans only relative
+−3..+3 (`x001`=+1 … `x011`=+3, `x101`=−3 … `x111`=−1), so the only pins that can observe P51 are
+P48/P49/P50/P52/P53/P54. P48–P51 **are** the harness, and P52/P53/P54 are **all** inside the
+8-pin capture window P48..P55 (§15.2). **There is no pin that can observe P51 and stay outside the
+capture window** — not at P52, not anywhere. §15.13's "P52–P55 free for the SCK observer" was
+equally wrong, for the same reason.
+
+**Disposition:** the G9 landing-pad counter and every capture arm are made **mutually exclusive**,
+enforced with a build-time `#error` in `diagnostic-tests/SD_bus_capture.spin2` — asking for both in
+one build fails to compile rather than silently contending for a pin. `seamCensus()` derives the
+same SCK-rise count from the captured event stream instead, so **G9 is a cross-check taken on a
+separate run, not a requirement a capture run must also satisfy.**
 
 ### 15.6 ⛔ RATE IS ALREADY MAXED — depth and channels are the levers
 
@@ -2077,8 +2088,28 @@ blocks = 1 MB)**, so the hub side imposes no wrap. One streamer command caps at 
 (count is bits[15:0]). `XCONT` buffers the next command to *"execute on final NCO rollover,
 **continuing phase**"* — seamless. Pattern: `XINIT`, `XCONT`, then loop `WAITXMT` / `XCONT`.
 
-⭐ **Bonus:** `$F000_0000` has no bits set in [22:17], so the `AMBIGUOUS-1` mode/base overlap that
-cost a session **does not exist in 16-pin mode**. `modeFor()`'s forcing should be kept regardless.
+⚠ **Correction (2026-08-27): the line this replaces said "`modeFor()`'s forcing should be kept
+regardless." That instruction is wrong and must not be followed.** The old `modeFor()` computed
+`(CAP_MODE_BASE & !$007E_0000) | ((pinBase & $3F) << 17)`, masking D[22:17] clear before inserting
+the base. `p2kbArchModesReference` (`field_notation`) states pin-select bits number *"NONE at
+8 pins and wider, where every bit of D[19:16] is fixed."* For `X_8P_4DAC2_WFBYTE` (`$E006_0000`,
+`d_19_16 = %0110`), the mask destroys that config nibble, leaving `%0000`, which under mode `%1110`
+is the `%p00a` row: `X_4P_4DAC1_WFBYTE` — a **four-pin** mode, silently captured and analysed as
+eight channels.
+
+The `$F000_0000` observation above is still true as far as it goes — no bits are set in [22:17]
+there, so the forcing is a no-op in 16-pin mode — but §15.13 makes 8-pin the *production* mode,
+where the forcing is live and destroys the config nibble every time. "No bits set in 16-pin mode"
+is not a reason to keep code that is live and wrong in the mode actually shipped.
+
+`modeFor()` no longer forces; it composes the base with `|` per the same P2KB entry's
+`field_notation_caveat` (EF-065), and `diagnostic-tests/SD_bus_capture.spin2` records the reasoning
+at the `modeFor()` definition. **This does not retroactively void the sessions 81–88 results
+(§11.6):** the old `modeFor()`'s own comment hedged — *"whether it is the CORRECT reading is what
+BASE_SWEEP measures"* — and `encodingSweep()` tried six candidate mode words and empirically
+accepted the OR-composed one, so those results came through the sweep, not the forced path. But
+`encodingSweep()` is retired in the current instrument — the harness settles the channel map by
+construction instead — which removes that empirical backstop, so the forcing had to go with it.
 
 #### 15.6.1 ⭐ What 512 KB actually buys
 
@@ -2196,20 +2227,32 @@ within-pin differential**, which is the strongest form of that test available.
 Nothing below is believed until these pass. Following §11.2, and per Stephen's standing rule that
 **new verification code must be capable only of false negatives.**
 
-| # | gate | pass condition |
-|---|---|---|
-| **G1** | reproduce the known answer | **4,736 SCK rises/sector** on the P51 landing pad |
-| **G2** | ⭐ **stub transparency, at the new location** | ⛔ session 74 measured this at **P55** and it has never been re-measured. Must be re-run for **all four**, and the MISO stub specifically — it is the only one tapping a **card-driven** net (§4.5) |
-| **G3** | ⭐⭐ **mirror ≡ direct** | 16-pin window, **CS is the reference**: the only signal with no smart pin at either end, so mirror and direct are both always clean. Their difference **is** the stub delay |
-| **G4** | wrong-base must FAIL | `-D WRONG_BASE`, as today |
-| **G5** | ⭐ **decode round-trip** | the decoder must reproduce the driver's own known command bytes. A decoder that cannot parse must **say so**, never emit a plausible transaction |
-| **G6** | ⭐ **`XCONT` chain seamlessness** | a chained capture across a command boundary must show **no discontinuity** in the SCK grid at the seam |
-| **G7** | ⭐⭐ **mid-chain `SETXFRQ`** | the variable-rate write capture (§15.6.1). **No precedent in this project — treat as most likely to fail.** Fallback: two triggered captures |
-| **G8** | four-stub loading | the bus must behave identically with four stubs as with one. ⚠ Four taps now, one on a card-driven net |
-| **G9** | landing-pad neighbour | a counter on P52 reading P51 (rel−1, **plain** pad) must return **4,736** — the GAP-2 exemption, tested on the easy case |
+| # | gate | pass condition | returned |
+|---|---|---|---|
+| **G1** | reproduce the known answer | **4,736 SCK rises/sector** on the P51 landing pad | ⛔ **not yet run on this rig** |
+| **G2** | ⭐ **stub transparency, at the new location** | ⛔ session 74 measured this at **P55** and it has never been re-measured. Must be re-run for **all four**, and the MISO stub specifically — it is the only one tapping a **card-driven** net (§4.5) | ⛔ **not yet run on this rig** |
+| **G3** | ⭐⭐ **mirror ≡ direct** | 16-pin window, **CS is the reference**: the only signal with no smart pin at either end, so mirror and direct are both always clean. Their difference **is** the stub delay | ⛔ **not yet run on this rig** |
+| **G4** | wrong-base must FAIL | `-D WRONG_BASE`, as today | ⛔ **not yet run on this rig** |
+| **G5** | ⭐ **decode round-trip** | the decoder must reproduce the driver's own known command bytes. A decoder that cannot parse must **say so**, never emit a plausible transaction | ⛔ **not yet run on this rig** |
+| **G6** | ⭐ **`XCONT` chain seamlessness** | a chained capture across a command boundary must show **no discontinuity** in the SCK grid at the seam | ⛔ **not yet run on this rig** |
+| **G7** | ⭐⭐ **mid-chain `SETXFRQ`** | the variable-rate write capture (§15.6.1). **No precedent in this project — treat as most likely to fail.** Fallback: two triggered captures | ⛔ **not yet run on this rig** |
+| **G8** | four-stub loading | the bus must behave identically with four stubs as with one. ⚠ Four taps now, one on a card-driven net | ⛔ **not yet run on this rig** |
+| **G9** | landing-pad neighbour | a counter on P52 reading P51 (rel−1, **plain** pad) must return **4,736** — the GAP-2 exemption, tested on the easy case, **as its own build** (§15.5's correction: G9 and every capture arm are mutually exclusive, enforced with a build-time `#error`) | ⛔ **not yet run on this rig** |
 
-⚠ **G3 also settles §10.7.4's open P62/P63 TX-vs-RX record discrepancy for free**, since the 16-pin
-window at base 48 spans them: whichever channel carries serial traffic during a `debug()` is TX.
+⚠ **None of G1–G9 has been executed on this rig — say so plainly, so an unrun gate does not read as
+a passed one.** For context only, because it does not transfer: the *prior* one-wire rig (capture
+base 56, SCK jumper moved to P57 — §11.5.2, not the four-mirror harness this section certifies)
+passed its own certification suite's gates 1, 2 and 4 (§11.6.1: `-D WRONG_BASE` failing as required,
+the forced SCK/MISO ratio signature, and the 4,736-rises reproduction). That suite's gate 3 (the
+noise floor) and gates 6, 7 and 8 (zero calibration, forward/reverse sweep, stub swap) were **never
+run there either**. Different rig, different base, different pins — none of it certifies G1–G9.
+
+⚠ **Correction (2026-08-27): G3 does NOT settle §10.7.4's P62/P63 TX-vs-RX record "for free."** This
+section previously claimed it did. During a capture the main cog is asleep in `WAITATN` inside the
+driver call, so no `debug()` runs and there is **no serial traffic in the capture window at all** —
+a quiet reading on P62/P63 proves nothing about which pin carries debug TX, it only proves the main
+cog was waiting. Settling that record needs a capture taken while a `debug()` statement is actually
+executing, which G3 as specified does not provide.
 
 ### 15.12 ⛔ What it still cannot do
 
@@ -2239,7 +2282,11 @@ chosen to *exhibit* the differences rather than to cover the drawer.
 
 ⭐ **Production runs are 8-pin at base 48; 16-pin is a certification mode.** The decode needs exactly
 four channels, so 8-pin carries the science at half the bandwidth and twice the depth per byte, with
-P52–P55 free for the SCK observer and driver-toggled seam markers. **Certify wide, run narrow.**
+P52–P55 free for driver-toggled seam markers captured *within* the same 8-pin window. ⚠ **Correction
+(2026-08-27): they are not free for an independent SCK observer** — that claim contradicted §15.5,
+and §15.5 now carries the resolution: P52/P53/P54 are the only pins that can neighbour-read P51, and
+all three sit inside this same capture window, so the G9 landing-pad counter is a **separate,
+mutually-exclusive build**, not a channel this window has spare. **Certify wide, run narrow.**
 
 ### 15.14 ⭐⭐ THE RESOLUTION LOCK — and the scaling test that breaks it
 

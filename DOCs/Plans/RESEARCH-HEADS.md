@@ -13,6 +13,9 @@ there, so the history accumulates without cluttering the decision surface.
 534/534**; H2's 16d found unreachable and deferred past the tag; round 16 resumes at
 the run sheet's step 4.
 
+⚠ **H1 status corrected 2026-08-27, per `FOUR-WIRE-BUS-DECODER-SPRINT-PLAN.md` §4/§0 Q2 (Stephen,
+2026-08-26): the startup wedge is CLOSED, not "remaining: step 4."** See the H1 section below.
+
 **Round 11 run sheet:** `DOCs/Plans/SOCKET-SHMOO-RUN-BRIEF.md`, section ROUND 11.
 Card selection is coordinated there — 11b and 11c are meaningless on a card that
 cannot negotiate high speed, so they run only on the Lexar Red, Samsung EVO and
@@ -28,8 +31,8 @@ root-caused fix for a months-old defect plus a public API contract change.
 
 | Head | Next action | Where | Blocked? |
 |---|---|---|---|
-| **H1 · Edge wedge** | ✅ **Root-caused, FIXED and CERTIFIED** — 534/534, 27 suites, every mount through the quiesce. Remaining: step 4, the Lerdisk in the Edge socket, which retires a documented incompatibility | bench | no |
-| **H3 · Catalog integrity** | 🔴 **RELEASE GATE.** Full catalog performance sweep (run sheet steps 5-6). Instruments built; benchmark + characterize still unproven on hardware since their rewrite | bench | no |
+| **H1 · Edge wedge** | ✅ **CLOSED 2026-08-26 (Stephen).** Step 4i ran; all three cards (Lerdisk `$0000_01F4`, Cloudisk `$0000_1680`, Cloudisk `$0001_9B39`) proven post-fix. Boot-time in origin, therefore Edge-only, and there is no further work to do on the startup wedge | — | no |
+| **H3 · Catalog integrity** | 🔴 **RELEASE GATE, independent of the four-wire-decoder sprint — must not be delayed by it.** Full catalog performance sweep (run sheet steps 5-6). Instruments built; benchmark + characterize still unproven on hardware since their rewrite. ⚠ `FOUR-MIRROR-CAPTURE-DESIGN.md` §14.7.1 and §15.4 may revise how its residual numbers are read | bench | no |
 | **H2 · High-speed performance** | ⏸ **No longer gates 16c** — the two-armed sweep discharges it, and v1.8.0 ships the default unchanged. 16d turned out **unreachable** on the shipped driver; H2's own campaign follows the tag | later | no |
 | **H4 · Release** | Blocked on H3's sweep, not on H1 and no longer on H2. Then doc close-out and tag | container | **yes — H3** |
 
@@ -90,8 +93,19 @@ purchased then, measured this", never "buy brand X".
 **Question:** why do two recently-purchased cards work in the external adapter
 and fail in the P2 Edge module socket?
 
-**Status:** blocked on our own instrument. The wedge is real and still live, but
-the probe built to study it does not trigger it.
+**Status:** ✅ **CLOSED 2026-08-26 (Stephen), per `FOUR-WIRE-BUS-DECODER-SPRINT-PLAN.md` §0 Q2 and
+§4.** All three cards proven post-fix — Lerdisk `$0000_01F4`, Cloudisk `$0000_1680`, Cloudisk
+`$0001_9B39`. The wedge is boot-time in origin and therefore Edge-only; there is no further work to
+do on it, and it is **not a campaign the four-wire-decoder sprint inherits**. §0 Q2: *"D3's whole
+rationale was that the one real detection failure is invisible to a cold-cycle matrix — that failure
+is now a **closed** mechanism, so characterizing it in B8 would be measuring a solved problem."* One
+residue only: A0.4 (that sprint) adds a warm-restart smoke cell on the Edge socket, as certification
+that reorganizing `initCard()` did not drop or reorder the fix — **non-evidential**, a smoke check,
+not a re-proof. The running history below is retained as the record of how the root cause was found;
+the account that follows is the history that led to closure, not open work.
+
+**Status as the investigation stood (superseded by the closure above):** blocked on our own
+instrument. The wedge is real and still live, but the probe built to study it does not trigger it.
 
 **Why this head is shaped as intervention, not measurement:** the Edge module
 socket cannot be probed — no logic analyzer access, physically. Only driver-side
@@ -418,6 +432,11 @@ unit.
 currently say anything trustworthy?
 
 **Status:** partly repaired; the structural fix is blocked on two decisions.
+
+⚠ **Independent of the four-wire-decoder sprint, 2026-08-27 — this release gate must not be delayed
+by it** (`FOUR-WIRE-BUS-DECODER-SPRINT-PLAN.md` §4). But `FOUR-MIRROR-CAPTURE-DESIGN.md` §14.7.1 and
+§15.4 may revise how this head's residual numbers are read once the new capture instrument decodes
+the per-byte gap that the current `total = payload + residual` model only counts, not attributes.
 
 ### Settled
 
