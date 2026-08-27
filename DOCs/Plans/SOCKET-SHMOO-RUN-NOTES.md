@@ -17572,3 +17572,97 @@ binary is pre-built (38_946 B) so the first post-power-on probe is download-only
 ⛔ **No mechanism is proposed.** *(Project rule: no speculative mechanism without P2KB backing or a
 factual code reading.)* What is measured: the empty-socket probe is **not** reliably reporting an
 empty socket, and this is the same MISO line the harness stubs at P58→P48.
+
+## ⛔⛔ THE JUMPERS CANNOT BE ASSESSED: `SD_bus_capture` IS MUTE ON **EVERY** ARM, AND IT REGRESSED TODAY
+
+**This is the answer to "return to assessing jumpers": the instrument that assesses them no longer
+speaks, and A1.1 was never going to run.**
+
+### The discriminator — build the arm that needs nothing
+
+`go()` prints its banner **before** any card operation and before every self-test:
+
+```spin2
+    waitms(50)
+    debug(" ")
+    debug("=====…")
+    debug("  SD_bus_capture -- FOUR-MIRROR bus capture, base ", udec_(CAP_BASE))
+```
+
+So the **no-define** arm was built and run. If the banner appeared and it then failed on the absent
+card, the binary, clock, and debug transport would all be proven good and the fault isolated to the
+`HARNESS_CONTINUITY` path. **It did not appear.**
+
+| run | arm | log | banner |
+|---|---|---|---|
+| 16:50:21 | `-D HARNESS_CONTINUITY` | 1_141 B | ⛔ none |
+| 16:57:09 | `-D HARNESS_CONTINUITY` (re-run, post power-cycle + wiring check) | 1_141 B | ⛔ none |
+| **17:04:04** | ⭐ **no define — default arm** | **1_141 B** | ⛔ **none** |
+
+**Three builds, three arms, byte-identical nulls.** The fault is not in the continuity path; the
+program does not reach the first statement of `go()` on **any** build.
+
+### It worked two days ago, on the same bench
+
+| | |
+|---|---|
+| `SD_bus_capture_260826-025644.log` | **6_496 bytes** — banner, `capture base=56`, `samples=32_768`, `SKIP_PIN = P57`, `SYSCLK = 350 MHz` |
+| all three runs today | **1_141 bytes**, nothing past `Prop_Ver G` and a single `.` |
+
+⚠ **Note what the working run says: `capture base=56`** — the ONE-WIRE rig at P57. Today's builds
+are the four-wire `base 48`.
+
+### Excluded mechanically, so the container does not re-tread them
+
+| candidate | evidence |
+|---|---|
+| `-D` not reaching the compiler | echoed in the console: `-D HARNESS_CONTINUITY` present |
+| `-D` silently ignored | ⭐ size-differential probe: **370_397 / 374_527 / 373_860 B** across no-define / CONTINUITY / ROUTING — three distinct builds, all honored |
+| wrong clock, so debug is unreadable | `#else _CLKFREQ = 350_000_000` default present; `DEBUG_BAUD = 2_000_000`; both match `run_test.sh` |
+| uncommitted or stale file | `git status` clean; committed |
+| a hang before the banner | nothing precedes it but `waitms(50)` |
+| the wiring | Stephen verified `P61→P51, P60→P50, P59→P49, P58→P48` and power-cycled between runs 1 and 2 — **the null is byte-identical across that** |
+
+**One observation offered without attribution:** the DAT block allocates
+`capBuf BYTE 0[CAP_BUF_BYTES]` with `CAP_BUF_BYTES = 294_912` (288 KB, 16-pin), and the binary is
+**374_527 of hub's 524_288**. That allocation happens on the continuity arm too, which the sheet
+says *"takes no capture at all."* ⛔ **Not proposed as the cause** — recorded because it is a fact
+about the build and the container has the diff.
+
+### Provenance — three commits, all today, all after the last working run
+
+```
+babd272  2026-08-27   (punch-listed source defects)
+2168ea9  2026-08-27   (Spin2 style audit, 105 tracked files)
+42b0caa  2026-08-27   (four-wire harness; capture vehicle moved off one channel)
+```
+
+`git diff --stat 42b0caa..HEAD` on this file: **97 insertions, 16 deletions.** The last working
+hardware run predates all three. ⛔ **Which commit is not the bench's to say.**
+
+⭐ **This is the overlay's untested-instrument stop, and it fired exactly as written** — *"an
+instrument that has not run on hardware since it was last edited."* It was edited three times today
+and this was its first hardware run since.
+
+### Consequence for the campaign
+
+- **A1.1 cannot be run.** Not blocked on a card, a jumper or a decision — blocked on the instrument.
+- **A1.2 cannot be interpreted**, since it presumes certified routing.
+- ⛔ **The arm-2 findings remain NEITHER vindicated NOR overturned.** Stephen's gate — *"if A1.1/A1.2
+  come back clean, the arm-2 findings stand; if they don't, we just found the real cause"* — cannot
+  be evaluated in either direction.
+- **The empty-socket non-determinism stands unexplained**, and it is on the same MISO line the
+  harness stubs at P58→P48. A1.1 is the instrument that would settle it.
+
+## Hand-back — §6
+
+1. **Tree state.** `git status --short -- src/ diagnostic-tests/` → **clean**. Source scope
+   `d5ee20b` unchanged all session; **no driver change**, as §2c required.
+2. **The observation, not the verdict.** `SD_bus_capture` emits nothing on any of three arms;
+   it emitted 6_496 bytes on 2026-08-26. Six candidate causes excluded mechanically above.
+3. **Steps completed.** D1 ✅ · D2 (a) ✅ · D2 (b) ✅ · D2 (c) ⛔ aborted on instruction ·
+   D3 ⛔ not run · D4 ✅ · A1.1 ⛔ null ×2 (deterministic) · A1.2 ⛔ not run ·
+   empty-socket characterisation: 13/14 then 12/12 then 10 more — **`E_BAD_RESPONSE` is the steady
+   state**, power-on position does not predict it.
+
+**NEXT CARD: none**
