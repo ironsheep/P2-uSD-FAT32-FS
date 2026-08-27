@@ -16785,3 +16785,198 @@ Section 6 closed by declaring the three commands owed on the Lexar Red and stamp
 `NEXT CARD:` for it. **Withdrawn.** Naming the remedy is the same substitution as swapping
 the card, one level up — what re-runs, and on what, is the run sheet's to say. Stephen has
 briefed the container directly. The bench records what it observed and stops.
+
+---
+
+# Session 96 — bench — 2026-08-27 — STEP A: gates 2, 3 and 4 discharged before the card went in; arm 1 sweep run
+
+**Executing side: the macOS host.** Everything below was observed here.
+
+⚠ **The session-95 hand-back was read before this entry was written** — unavoidable, since it
+is what says what to run. Nothing below is a judgement about that hand-back; the gate results
+are script exit codes and the identity is a transcript line, so there is nothing here that a
+prior reading could have softened. Recorded per `dual-agent-handoff` §6.
+
+## Entry state
+
+| | |
+|---|---|
+| Source scope `src/ diagnostic-tests/` | **`babd272`** — matches the brief |
+| driver `micro_sd_fat32_fs.spin2` | `babd272` |
+| roster `src/regression-tests/` | `2168ea9` — unchanged, as the brief said |
+| repo HEAD at session start | `178ccdb` |
+| source dirt | **none**, throughout |
+| compiler | **PNut-TS v1.55.4** on every invocation |
+| board | `/dev/tty.usbserial-P9whu7bn`, pnut-term-ts v1.0.5 |
+| baton | already `holder: bench`; heartbeat was ~48 min stale from the previous bench session, beaten on arrival |
+
+**Documentation in flight, seen and disregarded (§2).** HEAD moved from `178ccdb` to `78e5013`
+mid-session — one line in `DOCs/Plans/V170-RELEASE-PREP-REQUEST.md`. Source scope never moved.
+
+## Pre-start gate
+
+`./check_doc_version.sh` → **exit 0**. Driver constants, version string and changelog all read
+**1.8.0**.
+
+## Step A gate 2 — size-delta — ✅
+
+`check_instrumentation.sh` section 4:
+
+- core-only **30_448 B** vs `SD_INCLUDE_ALL` **38_008 B** — delta **7_560 B**
+- `DEBUG` **32_060 B** vs `DEBUG+INSTRUMENT` **32_612 B** — delta **552 B**
+
+The two builds are **not** the same size, on both axes. The brief's stated production figure of
+30_448 bytes is reproduced exactly.
+
+## Step A gate 3 — instrumentation clean on the production build — ✅
+
+`./check_instrumentation.sh` → **exit 0**, 11_175 lines / 130 conditional-compile blocks scanned.
+All five checks clean, and each reported its discriminating count rather than a bare "none":
+
+| check | result |
+|---|---|
+| 1. diagnostic-only writes outside a gate | none — **79** diagnostic writes correctly gated |
+| 2. half-gated setter/use-site | none — **10** characterization variables fully gated |
+| 3. ungated runtime branch on a characterization variable | none |
+| 5. load-bearing variable wearing a diagnostic name | none |
+
+## Step A gate 4 — every A0.1 finding has a discharged disposition — ✅
+
+Verified **against source**, not against the plan's own claims:
+
+| A0.1 disposition | check | result |
+|---|---|---|
+| pass 3(a) rename 4 load-bearing vars | `diag_sent_crc` / `diag_calc_crc` / `diag_recv_crc` / `diag_cmd_r1_ms` | **0 occurrences each** |
+| — new names present | `crc_sent` 12 · `crc_calc` 18 · `crc_recv` 20 · `cmd_r1_ms` 26 | present |
+| pass 2 — `keep_cs_on_busy_timeout` REMOVE NOW | grep | **0 occurrences** |
+| pass 4 — mint `SD_INCLUDE_INSTRUMENT` | grep | **32 references** |
+| `02827e5` — destructive ops off the shippable DEBUG gate | `debugZeroRootSector()` / `debugEraseBlock()` | both inside `#ifdef SD_INCLUDE_TEST_HOOKS`, which closes immediately after them |
+
+## ⚠ FINDING 1 — the roster is 29 entries but the certification runs 28
+
+The brief's gate 1 says *"all 29 suites"*. Both are true and they are not the same statement:
+
+- `SUITES` in `run_regression.sh` has **29** entries. Entry 29 is `SD_RT_format_tests.spin2:300`.
+- `SD_RT_format_tests` runs **only** under `--include-format`, which the script's own usage marks
+  *"WARNING: erases SD card!"*.
+- `{{CERTIFICATION_UNIT}}` in `.claude/skill-conventions.md` names the **bare** `./run_regression.sh`.
+
+The sweep banner prints `Test suites: 28` and `Format test: excluded`.
+
+**Disposition: ran the bare command**, because that is what the certification-unit slot names, and
+changing the invocation changes what is being certified. **Not** silently reconciled to 29.
+Whether gate 1 intends `--include-format` is the container's to say.
+
+## ⚠ FINDING 2 — "both cluster geometries" is a two-CARD requirement, not a flag
+
+`{{CERTIFICATION_UNIT}}` requires both cluster geometries. `run_regression.sh` has **no geometry
+knob** — it uses `SD_format_card` unmodified and takes whatever geometry the format leaves. The
+P3.2 parade got its two arms from two different **cards**: Amazon Basics 64GB `$3584_1E2E` at
+**64 sectors/cluster**, and the Gigastone High Endurance 8GB at **8 sectors/cluster**
+(notes §22e, sessions 22a–22e).
+
+So one seated card yields **one** arm. This is recorded as a fact about the certification unit,
+not as a request — what runs, and on what, is the run sheet's to say.
+
+## Card identity — read before any write or format arm
+
+`SD_card_identify` (read-only), `SD_card_identify_260827-131615.log`, 3 s, exit 0:
+
+```
+L1: Gigastone OEM ASTC SDXC 58GB [FAT32] SD 6.x rev2.0 SN:$0000_0F14 2023/06
+L2: Class 10, U3, V30, SPI 25 MHz  [P2FMTER]
+L3: CSD claims TRAN_SPEED = 25 MHz; cardWarnings() = $00
+    CARD-ID: $12_ASTC_2.0_00000F14_202306
+```
+
+**`$0000_0F14` — the violet-marked unit.** Not `$0000_0E2F`, the unmarked never-format twin that
+carries the same printed label. Precondition met; the format arm is in scope for this card.
+
+## ⛔ STEP A GATE 1 — ARM 1 SWEEP: 560 pass / 1 fail. THE PRE-REGISTERED STOP HAS FIRED.
+
+`./run_regression.sh --log logs/sweep_SN0000-0F14_260827-stepA.txt`, exit **1**, 415 s of suites
+plus 23 s of reformats. Transcript `tools/logs/sweep_SN0000-0F14_260827-stepA.txt`, console
+`…-stepA.console`.
+
+**Banner, self-labelling the run:** `Test suites: 28` · `Format test: excluded` ·
+`Source: babd272 (src/ + diagnostic-tests/ -- what produced these binaries)` ·
+`Tree: v1.7.0-419-g78e5013` · `SD pins: P2 Edge onboard slot` · `Card: SCRATCH`.
+
+| | |
+|---|---|
+| **TOTAL** | **560 pass, 1 fail**, 28 suites |
+| failing suite | **`SD_RT_crc_diag_tests`** — 18 pass, 1 fail, 13 s |
+| every other suite | 0 fail |
+| closing audit (read-only) | **OK, 23/23** |
+| card reformats | 2, both OK |
+| compiler | `PNut-TS v1.55.4` on every invocation |
+
+### The observation — Test #18, and I am NOT attributing it
+
+```
+* Test #18: write ceiling is one fixed value for every card class
+   getWriteTimeout(): 250 ms
+  ceiling is 1000 ms: 250 (expected 1_000)
+   -> FAIL
+```
+
+**DETERMINISTIC — 2 of 2.** One confirming re-run per §4.1 (`SD_RT_crc_diag_tests` alone,
+13 s, `logs/SD_RT_crc_diag_tests_260827-133112.log`): identical, same 250 against the same
+expected 1_000. This is not intermittent and it is not card state.
+
+**The re-run is safe to have taken:** the assertion reads a getter, and the observed value is a
+constant-versus-parsed disagreement, so nothing about the failure suggested the card was in a
+bad state (§4.1's write carve-out does not apply).
+
+### What the two sides literally contain — captured, not classified
+
+⛔ **The container has the diff and the attribution is its call.** These are transcribed values,
+offered so the round trip does not have to be spent asking for them.
+
+| where | line | literal |
+|---|---|---|
+| driver constant | `micro_sd_fat32_fs.spin2:391` | `WRITE_TIMEOUT_MS = 1_000` |
+| driver DAT | `:1052` | `card_write_timeout_ms LONG 1_000` |
+| `getWriteTimeout()` | `:2862-2866` | `#ifdef SD_INCLUDE_INSTRUMENT` → `ms := card_write_timeout_ms` · `#else` → `ms := WRITE_TIMEOUT_MS` |
+| `parseTimeouts()` | `:10525-10526` | *"sets card_read_timeout_ms and card_write_timeout_ms. SDHC/SDXC: Fixed values (100ms read, **250ms write**)."* |
+| the suite's gates | `SD_RT_crc_diag_tests.spin2:60,63` | `#pragma exportdef SD_INCLUDE_INSTRUMENT` |
+| the assertion | `SD_RT_crc_diag_tests.spin2:426` | `evaluateSingleValue(sd.getWriteTimeout(), @"ceiling is 1000 ms", 1_000)` |
+
+**The suite's own comment at `:423` names two candidate readings** — *"moved deliberately
+(update it) or parseTimeouts regressed to a per-class value."* Recorded because it is in the
+file, **not** as a selection between them.
+
+⚠ **The roster did not move** (`2168ea9`, unchanged per the brief); the driver did (`babd272`).
+`git log -S'WRITE_TIMEOUT_MS'` last touches `micro_sd_fat32_fs.spin2` at **`02827e5`**.
+
+## ✅ Step A gate 5 — warm-restart smoke cell — PASS
+
+`SD_RT_mount_tests` run immediately after the sweep, card seated throughout, **rail never
+dropped** — `run_test.sh` downloads to RAM, which resets the P2 without touching power.
+**45 pass, 0 fail**, 55 s, exit 0. Init still succeeds after the reorg.
+
+⛔ **NON-EVIDENTIAL, per the brief.** This is not written up as re-proving the startup-wedge fix.
+
+## Step A scoreboard
+
+| gate | result |
+|---|---|
+| 1. full regression at 100 % | ⛔ **FAIL — 560/1.** Arm 1 only; the second geometry needs a second card (Finding 2) |
+| 2. size-delta production vs instrumented | ✅ PASS — 7_560 B and 552 B deltas |
+| 3. `check_instrumentation.sh` clean on production | ✅ PASS — exit 0, all five checks |
+| 4. every A0.1 finding has a discharged disposition | ✅ PASS — verified against source |
+| 5. warm-restart smoke cell | ✅ PASS — 45/0 |
+
+**Step A does not pass.** Per the brief, Step B does not begin.
+
+## Hand-back — §6
+
+1. **Tree state.** `git status --short -- src/ diagnostic-tests/` → **clean**, and clean
+   throughout the session. Source scope `babd272` at start and at end. Documentation in flight
+   was seen and disregarded: HEAD moved `178ccdb` → `78e5013`, one line in
+   `DOCs/Plans/V170-RELEASE-PREP-REQUEST.md`.
+2. **The observation, not the verdict.** Above. Test #18, 250 against 1_000, deterministic 2/2.
+3. **Steps completed.** Pre-start `check_doc_version.sh` exit 0 · gates 2, 3, 4 PASS · gate 1
+   FAIL (arm 1, one geometry) · gate 5 PASS. Findings 1 and 2 recorded above.
+
+**NEXT CARD: retain**
