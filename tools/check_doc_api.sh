@@ -60,7 +60,9 @@ DOCS=(); while IFS= read -r __l; do DOCS+=("$__l"); done < <(
 
 if [[ ${#DOCS[@]} -eq 0 ]]; then
     echo -e "${RED}No user-facing Markdown discovered via git ls-files — aborting.${NC}"
-    exit 0
+        echo "  A gate that discovers nothing has not passed -- it has not run. Exiting NON-ZERO" >&2
+    echo "  so a discovery failure can never be mistaken for a clean result." >&2
+    exit 2
 fi
 
 SRCS=(); while IFS= read -r __l; do SRCS+=("$__l"); done < <(git -C "$ROOT" ls-files --full-name 'src/*.spin2' 'src/**/*.spin2' 2>/dev/null | sort)
@@ -105,7 +107,9 @@ sort -u -o "$TMP/pubs.txt" "$TMP/pubs.txt"
 
 if [[ ! -s "$TMP/pubs.txt" ]]; then
     echo -e "${RED}Could not build a PUB surface from src/ — aborting.${NC}"
-    exit 0
+        echo "  A gate that discovers nothing has not passed -- it has not run. Exiting NON-ZERO" >&2
+    echo "  so a discovery failure can never be mistaken for a clean result." >&2
+    exit 2
 fi
 
 # ---- every qualified call in the documents ---------------------------------

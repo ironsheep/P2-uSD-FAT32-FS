@@ -2436,8 +2436,10 @@ PUB cardSizeSectors() : sectorCount
 '' @returns sectorCount - Total number of 512-byte sectors on the card, or 0 if the
 ''                        query failed (see ERROR())
 
+  sectorCount := 0                                      ' Explicit default (Rule 5.1): 0 means the query never ran
   if cog_id == -1
     DEBUG[CH_API]("  [cardSizeSectors] ERROR: Worker not running")
+    set_error(E_NOT_MOUNTED)                            ' Could not ask at all -- never reaches send_command()
   else
     if send_command(CMD_GET_CARD_SIZE, 0, 0, 0, 0) == SUCCESS
       sectorCount := pb_data0                           ' Same rule as readHandle: completed commands only
@@ -2453,7 +2455,8 @@ PUB testCMD13() : r2_response | r1, status
 ' @local status - Status byte (decoded from R2 for debug output)
 
   if cog_id == -1
-    r2_response := $FFFF
+    r2_response := $FFFF                                ' Could not ask (see ERROR()) -- same shape as timeout
+    set_error(E_NOT_MOUNTED)                            ' Worker not running -- never reaches send_command()
   elseif send_command(CMD_TEST_CMD13, 0, 0, 0, 0) <> SUCCESS
     r2_response := $FFFF                                ' Could not ask (see ERROR()) -- same shape as timeout
   else
@@ -2512,7 +2515,7 @@ PUB readSectorRaw(sector, p_buffer) : status
 
   if cog_id == -1
     DEBUG[CH_SECTOR]("  [readSectorRaw] ERROR: Worker not running - call initCardOnly() or mount() first")
-    status := E_NOT_MOUNTED
+    status := set_error(E_NOT_MOUNTED)                  ' Records its own outcome -- never reaches send_command()
   else
     status := send_command(CMD_READ_SECTOR_RAW, sector, p_buffer, 0, 0)
     DEBUG[CH_SECTOR]("  [readSectorRaw] Read sector ", udec(sector))
@@ -2529,7 +2532,7 @@ PUB writeSectorRaw(sector, p_buffer) : status
 
   if cog_id == -1
     DEBUG[CH_SECTOR]("  [writeSectorRaw] ERROR: Worker not running - call initCardOnly() or mount() first")
-    status := E_NOT_MOUNTED
+    status := set_error(E_NOT_MOUNTED)                  ' Records its own outcome -- never reaches send_command()
   else
     status := send_command(CMD_WRITE_SECTOR_RAW, sector, p_buffer, 0, 0)
     if status == SUCCESS
@@ -2583,7 +2586,7 @@ PUB readVBRRaw(p_buf) : status
 
   if NOT (flags & F_MOUNTED)
     DEBUG[CH_SECTOR]("  [readVBRRaw] FAILED: Card not mounted")
-    status := E_NOT_MOUNTED
+    status := set_error(E_NOT_MOUNTED)                  ' Records its own outcome -- never reaches send_command()
   else
     status := send_command(CMD_READ_SECTOR_RAW, vbr_sec, p_buf, 0, 0)
 
@@ -2802,6 +2805,9 @@ PUB setSPISpeed(freq) : actual_hz
   if cog_id <> -1
     if send_command(CMD_SET_SPI_SPEED, freq, 0, 0, 0) == SUCCESS
       actual_hz := pb_data0                             ' Same rule as readHandle: completed commands only
+  else
+    actual_hz := 0                                      ' Explicit (Rule 5.1): 0 means the speed was not set
+    set_error(E_NOT_MOUNTED)                            ' Could not ask at all -- never reaches send_command()
 
 #endif
 
@@ -3868,7 +3874,7 @@ PUB displaySector() | address, char, ascii_ptr, idx
 ' @local idx - Loop counter
 
   ascii_ptr := string("0123456789ABCDEF")
-  repeat address from 0 TO 495 step 16
+  repeat address from 0 TO (SECTOR_SIZE - 16) step 16   ' 32 rows -- the final row covers bytes 496..511
     repeat idx from 0 TO 15
       case char := (buf[address + idx])
         $20..$7E: BYTE[ascii_ptr + idx] := char

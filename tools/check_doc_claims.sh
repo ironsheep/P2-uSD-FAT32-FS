@@ -63,7 +63,9 @@ DOCS=(); while IFS= read -r __l; do DOCS+=("$__l"); done < <(
 
 if [[ ${#DOCS[@]} -eq 0 ]]; then
     echo -e "${RED}No user-facing Markdown discovered via git ls-files — aborting.${NC}"
-    exit 0
+        echo "  A gate that discovers nothing has not passed -- it has not run. Exiting NON-ZERO" >&2
+    echo "  so a discovery failure can never be mistaken for a clean result." >&2
+    exit 2
 fi
 
 # ---- corpus of every string the code can actually print --------------------
@@ -74,7 +76,9 @@ find src -name '*.spin2' -print0 2>/dev/null \
 
 if [[ ! -s "$TMP/corpus.txt" ]]; then
     echo -e "${RED}Could not build a source-string corpus from src/ — aborting.${NC}"
-    exit 0
+        echo "  A gate that discovers nothing has not passed -- it has not run. Exiting NON-ZERO" >&2
+    echo "  so a discovery failure can never be mistaken for a clean result." >&2
+    exit 2
 fi
 
 # ---- check 1: orphaned output lines ---------------------------------------

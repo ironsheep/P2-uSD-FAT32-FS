@@ -550,13 +550,25 @@ CON ' ---- Streamer capture configuration ----
     '
     ' 224 KB at one byte per sample is 655 us at 350 MHz. A whole 512-byte read is 217_944
     ' sysclks = 623 us at 350, 174_312 at 250, 152_720 at 200 -- so ONE window now holds the
-    ' WHOLE TRANSACTION at every arm, and every seam of design 14.3 lands inside it.
+    ' WHOLE TRANSACTION at every 8-pin arm, and every seam of design 14.3 lands inside it.
     '
     ' A whole WRITE does not fit and never will: 5 ms of programming busy is 1_750_000
     ' sysclks, 3.3x hub. The write arm captures command through data-response and as much
     ' busy as fits, and says so.
+    '
+    ' *** THE CERTIFY ARM GETS A DEEPER BUFFER, PAID FOR OUT OF capEvents. *** 16-pin packs
+    ' TWO bytes per sample, so 224 KB there is only 114_688 samples -- 328 us at 350 MHz,
+    ' barely half a transaction. That arm never reduces its capture and so does not need the
+    ' 80 KB event array (see the EVENT_MAX note below), and the 62 KB it releases goes here:
+    ' 288 KB is 147_456 samples, 421 us at 350 MHz. Still not a whole read at 350 -- 623 us
+    ' -- and the arm still does not claim to hold one; it is 68 % of a transaction instead
+    ' of 53 %. This is a MOVE between two DAT arrays, not new hub demand.
     CAP_XFRQ       = $8000_0000                 ' 1 sample per sysclk (p2kbArchNcoTiming)
-    CAP_BUF_BYTES  = 229_376                    ' 224 KB
+#ifdef CERTIFY_ROUTING
+    CAP_BUF_BYTES  = 294_912                    ' 288 KB, 16-pin: 147_456 samples
+#else
+    CAP_BUF_BYTES  = 229_376                    ' 224 KB, 8-pin: 229_376 samples
+#endif
     CAP_CHUNK_MAX  = 65_535                     ' the streamer count field is D[15:0]
     CAP_SENTINEL   = $CC                        ' project guard-byte convention
     GUARD_SIZE     = 64                         ' CAP_SENTINEL bytes after the DMA target
@@ -564,9 +576,39 @@ CON ' ---- Streamer capture configuration ----
 
     ' Reduced event stream. One long per event: (sampleIdx << 8) | maskedNibble.
     ' 229_375 needs 18 bits, plus 8 for the state -- 26 bits, comfortably inside a long.
+    ' 294_911, the widest index the certify arm's buffer can name, needs 19 -- 27 bits, and
+    ' still comfortably inside a long, so the packing holds at either depth.
     ' Budget: 4_736 SCK rises is 9_472 SCK transitions, MISO adds up to ~5_000 on a
     ' position-stamped sector, MOSI a few hundred, CS two. Coincident changes are ONE event.
+#ifdef CERTIFY_ROUTING
+    ' *** THE CERTIFY ARM DOES NOT REDUCE ITS CAPTURE, SO IT DOES NOT PAY FOR THE ARRAY. ***
+    ' 16-pin packs two bytes per sample and the reducer is a BYTE reducer, so the capture cog
+    ' takes the .noreduce exit on this arm and writes NO events at all -- and go() returns
+    ' from its #ifdef CERTIFY_ROUTING branch after certifyRouting(), BEFORE reportReduction()
+    ' or any event-stream analyser is reached. Nothing on this arm ever reads a captured
+    ' event. The ONE remaining consumer is analysisSelfTest(), which runs BEFORE that return
+    ' and reduces a synthetic capture of SELFTEST_SAMPLES samples.
+    '
+    ' *** THE DEFAULT ARM CANNOT DO THIS. *** There the reducer runs on the real capture and
+    ' every analyser below walks its output, so 20_480 is a working budget, not slack.
+    '
+    ' WORST CASE HERE IS EXACT, NOT ESTIMATED. The reducer emits at most one event per sample
+    ' and emits one for sample 0 unconditionally (prevState starts at an impossible nibble),
+    ' so a SELFTEST_SAMPLES-sample capture yields at most SELFTEST_SAMPLES events -- in the
+    ' limit every sample is an event, which is 4_096 and not one more. SELFTEST_EVENT_MARGIN
+    ' is headroom for a future limb, NOT slack in the bound.
+    '
+    ' *** THE SIZE IS DERIVED, NOT TYPED, AND THAT IS THE GUARD. *** Written as the self-test's
+    ' own sample count plus a named margin, EVENT_MAX cannot be set below what the self-test
+    ' needs without deleting the expression, and the two cannot drift apart. A #error cannot
+    ' express this comparison. p2kbSpin2PreprocessorOverview: there is no #if and "no
+    ' expression evaluation of any kind -- the only question the preprocessor can ask is
+    ' defined-or-not", and it cannot see a CON's value in any case. reduceSynthetic()
+    ' therefore also refuses at RUNTIME, where the sample count is a value it can compare.
+    EVENT_MAX      = SELFTEST_SAMPLES + SELFTEST_EVENT_MARGIN
+#else
     EVENT_MAX      = 20_480
+#endif
     EVENT_IDX_SHIFT = 8
     EVENT_STATE_MASK = $FF
 
@@ -649,6 +691,11 @@ CON ' ---- The probe transaction ----
     ' Synthetic self-test geometry. Small enough to reason about by hand, large enough that
     ' an off-by-one in the reducer cannot hide.
     SELFTEST_SAMPLES  = 4_096
+    ' Slack above the self-test's EXACT worst case, which is one event per sample. EVENT_MAX
+    ' is built from these two on the certify arm, where the self-test is the event array's
+    ' only consumer -- see the EVENT_MAX note. 512 slots is 2 KB and buys a future limb a few
+    ' hundred more samples before the bound has to be re-argued.
+    SELFTEST_EVENT_MARGIN = 512
     SELFTEST_HALFPER  = 7                       ' SCK half period in samples -> hp = 7
     SELFTEST_MOSI_BYTE = $51                    ' decodes to CMD17's opcode
     TOP_GAPS          = 8                       ' largest inter-SCK gaps retained
@@ -1536,10 +1583,12 @@ PRI captureCog(pBuf, nSamples, pEvents, pCtl) | mode, chunkCnt, remaining, tmp, 
               '  *** THE CERTIFY ARM DOES NOT WAIT FOR CS. ***
               '  G3 needs a CS EDGE inside the window, and arming ON the fall puts that edge
               '  a few sysclks AHEAD of sample 0 where nothing can measure it. The 16-pin
-              '  window is 328 us at 350 MHz against a ~26 us mailbox handoff, so opening on
-              '  the software trigger captures the fall itself with ~300 us of transaction
+              '  window is 421 us at 350 MHz against a ~26 us mailbox handoff, so opening on
+              '  the software trigger captures the fall itself with ~395 us of transaction
               '  behind it -- which is what a stub-delay differential needs. It is NOT enough
-              '  to hold a whole read, and the certify arm does not claim to.
+              '  to hold a whole read at 350 MHz -- that is 623 us -- and the certify arm does
+              '  not claim to. The window grew from 328 us when this arm gave up the event
+              '  array it never reads; see the CAP_BUF_BYTES and EVENT_MAX notes.
               JMP       #.gotcs
 #endif
               '  *** ARM ON THE Nth CS FALL, AND ONLY AFTER CS HAS BEEN SEEN HIGH. ***
@@ -2945,6 +2994,10 @@ PRI analysisSelfTest() : ok | events, spinEvents, wantEvents, wantRises, gotRise
     ' Limb 1: SCK square wave at SELFTEST_HALFPER, CS low, MOSI carrying a known byte.
     wantEvents := buildSyntheticCapture(TRUE)
     events     := reduceSynthetic(SELFTEST_SAMPLES)
+    ' The event array is too small to hold this limb's worst case. reduceSynthetic() has
+    ' already said so in full; carrying on would report the truncation as a reducer fault.
+    if events < 0
+        return FALSE
     spinEvents := spinCountEvents(0, SELFTEST_SAMPLES - 1)
     gotRises   := reducedCountRises(0, SELFTEST_SAMPLES - 1)
     wantRises  := (SELFTEST_SAMPLES - 1) / (SELFTEST_HALFPER * 2)
@@ -3042,7 +3095,23 @@ PRI buildSyntheticCapture(moving) : changes | idx, state, prev, bitIdx, sckPhase
 PRI reduceSynthetic(nSamples) : events
 ' Run the PASM reducer, and only the reducer, over whatever is in capBuf. The capture cog
 ' takes the same path it takes after WAITXFI, so this exercises the shipped code rather than
-' a copy of it.
+' a copy of it. Returns -1 if the event array is too small to hold the answer.
+'
+' *** THE ARRAY MUST HOLD THE WORST CASE, AND THIS IS WHERE THAT IS CHECKED. *** The reducer
+' bounds itself at EVENT_MAX, so an undersized array cannot overrun -- it TRUNCATES, and a
+' truncated known-answer test does not report "too small", it reports three disagreeing
+' counts and reads as a broken reducer. The certify arm sizes EVENT_MAX from SELFTEST_SAMPLES
+' for exactly this reason; this catches the other direction, a caller handing the reducer
+' more samples than the array has slots. It is a RUNTIME refusal because nSamples is a
+' runtime value, and because the file's #error idiom cannot express a comparison at all:
+' the preprocessor has no #if and no expression evaluation (p2kbSpin2PreprocessorOverview).
+
+    if nSamples > EVENT_MAX
+        debug("    *** REFUSING: ", udec_(nSamples), " samples into ", udec_(EVENT_MAX), ...
+              " event slots. Worst case is ONE EVENT PER SAMPLE, so the")
+        debug("    *** reducer would truncate and every count below would measure the")
+        debug("    *** truncation. Raise EVENT_MAX or lower the sample count.")
+        return -1
 
     longfill(@capCtl, 0, CTL_LONGS)
     capCtl[CTL_REDUCE] := 1
@@ -3178,8 +3247,9 @@ PRI gateInit()
     gateResult[GATE_G5] := G_NA
     gateResult[GATE_G6] := G_NA
 #elseifdef CERTIFY_ROUTING
-    ' The certify arm returns after G2/G3. Its 16-pin window is a quarter of a transaction and
-    ' the byte reducer is deliberately skipped on it, so the census and decode gates cannot run.
+    ' The certify arm returns after G2/G3. Its 16-pin window is about two thirds of a
+    ' transaction -- 421 us of 623 at 350 MHz -- and the byte reducer is deliberately skipped
+    ' on it, so the census and decode gates still cannot run.
     gateResult[GATE_G1] := G_NA
     gateResult[GATE_G5] := G_NA
     gateResult[GATE_G6] := G_NA

@@ -164,13 +164,22 @@ channel count:
 | Mode | Packing | Buffer | Samples | Window at 350 MHz |
 |---|---|---|---|---|
 | 8-pin (production) | 1 byte/sample | 224 KB | 229,376 | 655 µs |
-| 16-pin (certification) | 2 bytes/sample | 224 KB | 114,688 | 328 µs |
+| 16-pin (certification) | 2 bytes/sample | 288 KB | 147,456 | 421 µs |
+
+**The two buffers differ on purpose.** The 16-pin arm never reduces its capture — the reducer is a
+byte reducer and 16-pin packs two bytes per sample, so the capture cog skips reduction and the arm
+returns before any analyser that walks events. The 80 KB event array it would otherwise hold is
+therefore dead weight there: it shrinks to 18 KB — enough for the startup self-test, which is its
+only remaining reader — and the capture buffer takes the released 62 KB. That is a move between two
+arrays rather than new hub demand, and it buys the certification window 28 % more depth. The 8-pin
+arm cannot make the same trade: its reducer runs, and every analyser downstream walks the events.
 
 A whole 512-byte sector read is about 218,000 system clocks at 350 MHz, so **one 8-pin window
-holds the entire transaction** and every regime change lands inside it. A whole *write* does not
-fit and never will: five milliseconds of programming busy is 1,750,000 system clocks, more than
-three times hub RAM. The write arm captures command through data-response and as much busy as
-fits, and says so.
+holds the entire transaction** and every regime change lands inside it. The 16-pin window is about
+two thirds of one, which is what a within-capture stub differential needs and all it claims. A
+whole *write* does not fit and never will: five milliseconds of programming busy is 1,750,000
+system clocks, more than three times hub RAM. The write arm captures command through
+data-response and as much busy as fits, and says so.
 
 **Certify wide, run narrow.** 16-pin mode exists so that a landing pad and the source pin driving
 it appear in the *same* capture. Production runs are 8-pin, because the decode needs exactly four
@@ -658,8 +667,8 @@ set relocates rather than being duplicated.
 a v2.0 concern and is not near.** It is not scoped, nothing here is pre-built for it, and it is
 not on a plan. It is named only so that a reader wondering whether the technique caps out at four
 channels knows that it does not: the streamer's 16-pin mode captures sixteen channels at two bytes
-per sample, at half the depth, and the same harness discipline applies. That is the extent of what
-is known and the extent of what is claimed.
+per sample, at half the depth for a given buffer, and the same harness discipline applies. That is
+the extent of what is known and the extent of what is claimed.
 
 ---
 

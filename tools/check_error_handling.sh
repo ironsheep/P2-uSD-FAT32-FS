@@ -114,7 +114,9 @@ SRCS=(); while IFS= read -r __l; do SRCS+=("$__l"); done < <(git -C "$ROOT" ls-f
 
 if [[ ${#SRCS[@]} -eq 0 ]]; then
     echo -e "${RED}No Spin2 sources discovered via git ls-files — aborting.${NC}"
-    exit 0
+        echo "  A gate that discovers nothing has not passed -- it has not run. Exiting NON-ZERO" >&2
+    echo "  so a discovery failure can never be mistaken for a clean result." >&2
+    exit 2
 fi
 
 TMP="$(mktemp -d)"

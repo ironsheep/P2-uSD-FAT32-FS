@@ -131,7 +131,11 @@ VAR { application }
   BYTE  buffer[BUFFER_SIZE]                                                   ' general purpose buffer
   BYTE  cwd[MAX_PATH]                                                         ' current working directory
   BYTE  ntokens                                                               ' number of parsed tokens
-  BYTE  mounted                                                               ' mount status flag
+
+  ' mounted is a LONG, not a BYTE: it holds Spin2 TRUE, which is -1 (all bits set).
+  ' A BYTE truncates that to 255, so the natural test (mounted == TRUE) would be
+  ' FALSE and the next person to write it would get a silent failure.
+  LONG  mounted                                                               ' mount status flag
 
 VAR { card info - driver receive buffers (moved from locals TO avoid stack issues) }
 
@@ -270,7 +274,7 @@ PUB show_help()
     bad_syntax()
   ELSE
     serial.tx(serial.CLS)
-    serial.fstr0(@"  SD Shell v1.7.0\r\n\r\n")
+    serial.fstr1(@"  SD Shell -- driver v%s\r\n\r\n", sd.driverVersionString())
     serial.fstr0(@"  Navigation                          File Operations\r\n")
     serial.fstr0(@"  mount       Mount SD card           type <f>    Show text (cat)\r\n")
     serial.fstr0(@"  unmount     Unmount (eject)         hexdump <f> Hex dump (hd)\r\n")
@@ -298,6 +302,7 @@ PUB show_version()
     bad_syntax()
   ELSE
     serial.fstr0(@"SD Card Driver - Iron Sheep Productions\r\n")
+    serial.fstr1(@"Driver Version: %s\r\n", sd.driverVersionString())
     serial.fstr1(@"SPI Frequency: %d Hz\r\n", sd.getSPIFrequency())
 
 PUB do_cls()
@@ -1223,7 +1228,7 @@ PUB do_fsck() | pStr, proceed
         if (confirmYN(@"Re-mount card"))
           do_mount()
 
-PUB do_bench() | wasMounted, card_ok, tStart, tElapsed, sector, rate, readResult, msPerTick
+PUB do_bench() | wasMounted, card_ok, tStart, tElapsed, sector, rate, readResult, readErrors, msPerTick
 '' Run read-only throughput benchmark using raw sector reads at multiple batch sizes.
 '' Works mounted or unmounted - no files are created or deleted.
 ''
@@ -1233,7 +1238,8 @@ PUB do_bench() | wasMounted, card_ok, tStart, tElapsed, sector, rate, readResult
 ' @local tElapsed - Elapsed ticks for timed section
 ' @local sector - Current sector number for reads
 ' @local rate - Calculated throughput in KB/s
-' @local readResult - Return value from readSectorsRaw
+' @local readResult - Return value from readSectorRaw / readSectorsRaw
+' @local readErrors - Count of failed reads within the batch being timed
 ' @local msPerTick - Clock ticks per millisecond
 
   if (ntokens <> 1)
@@ -1259,50 +1265,66 @@ PUB do_bench() | wasMounted, card_ok, tStart, tElapsed, sector, rate, readResult
       ' --- Single-sector test (100 reads) ---
       serial.fstr0(@"Single-sector (100 reads)... ")
       sector := BENCH_SECTOR_BASE
+      readErrors := 0
       tStart := GETCT()
       repeat 100
-        sd.readSectorRaw(sector, @buffer)
+        readResult := sd.readSectorRaw(sector, @buffer)
+        if (readResult < 0)                             ' readSectorRaw: SUCCESS (0) or negative error
+          readErrors++
         sector++
       tElapsed := GETCT() - tStart
 
       rate := (100 * SECTOR_SIZE * msPerTick) / tElapsed                        ' bytes/ms = KB/s approx
       serial.fstr2(@"%d ms, %d KB/s\r\n", tElapsed / msPerTick, rate)
+      report_bench_errors(readErrors, 100)
 
       ' --- Multi-sector x8 ---
       serial.fstr0(@"Multi-sector x8 (100 reads)... ")
       sector := BENCH_SECTOR_BASE
+      readErrors := 0
       tStart := GETCT()
       repeat 100
         readResult := sd.readSectorsRaw(sector, 8, @benchBuf)
+        if (readResult <> 8)                            ' short count -- including 0 -- means the transfer failed
+          readErrors++
         sector += 8
       tElapsed := GETCT() - tStart
 
       rate := (100 * 8 * SECTOR_SIZE * (msPerTick / 10)) / (tElapsed / 10)
       serial.fstr2(@"%d ms, %d KB/s\r\n", tElapsed / msPerTick, rate)
+      report_bench_errors(readErrors, 100)
 
       ' --- Multi-sector x32 ---
       serial.fstr0(@"Multi-sector x32 (25 reads)... ")
       sector := BENCH_SECTOR_BASE
+      readErrors := 0
       tStart := GETCT()
       repeat 25
         readResult := sd.readSectorsRaw(sector, 32, @benchBuf)
+        if (readResult <> 32)                            ' short count -- including 0 -- means the transfer failed
+          readErrors++
         sector += 32
       tElapsed := GETCT() - tStart
 
       rate := (25 * 32 * SECTOR_SIZE * (msPerTick / 10)) / (tElapsed / 10)
       serial.fstr2(@"%d ms, %d KB/s\r\n", tElapsed / msPerTick, rate)
+      report_bench_errors(readErrors, 25)
 
       ' --- Multi-sector x64 ---
       serial.fstr0(@"Multi-sector x64 (16 reads)... ")
       sector := BENCH_SECTOR_BASE
+      readErrors := 0
       tStart := GETCT()
       repeat 16
         readResult := sd.readSectorsRaw(sector, 64, @benchBuf)
+        if (readResult <> 64)                            ' short count -- including 0 -- means the transfer failed
+          readErrors++
         sector += 64
       tElapsed := GETCT() - tStart
 
       rate := (16 * 64 * SECTOR_SIZE * (msPerTick / 10)) / (tElapsed / 10)
       serial.fstr2(@"%d ms, %d KB/s\r\n", tElapsed / msPerTick, rate)
+      report_bench_errors(readErrors, 16)
 
       serial.fstr0(@"\r\nBenchmark complete.\r\n")
 
@@ -1754,6 +1776,19 @@ PRI vbrOemNameByte(^sd.vbr_t pVbrRec, byteIdx) : oemNameChar
   oemNameChar := pVbrRec.oemName[byteIdx]
 
 CON { shared utility methods }
+
+PRI report_bench_errors(errorCt, expectedReads)
+' Annotate a benchmark line when any read in the timed batch failed.
+'
+' A throughput figure computed over failed reads is not a measurement: a card that
+' aborts a multi-block transfer early returns FASTER, so a silent failure inflates
+' the rate rather than depressing it. Say so on the line it belongs to.
+'
+' @param errorCt - Number of reads in the batch that did not return the full count
+' @param expectedReads - Number of reads the batch attempted
+
+  if (errorCt <> 0)
+    serial.fstr2(@"  ** %d of %d reads FAILED -- rate above is NOT a valid measurement\r\n", errorCt, expectedReads)
 
 PRI prompt_len() : len
 ' Calculate prompt string length for cursor positioning.

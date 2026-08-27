@@ -31,6 +31,12 @@ CON
     ' Multi-sector write batch size for initFAT/initRootDirectory
     MULTI_BATCH_SIZE    = 64              ' Sectors per CMD25 batch (32 KB)
 
+    ' initFAT() progress reporting, counted in BATCHES rather than in sectors.
+    ' The old test was (sector & $FF) == 0, which could never be true: sector starts
+    ' at 1 and advances by MULTI_BATCH_SIZE, so it is always 1 modulo 64. Counting the
+    ' loop's own iterations cannot go vacuous if MULTI_BATCH_SIZE changes.
+    PROGRESS_BATCH_INTERVAL = 16          ' Report every 16 batches (16 * 64 = 512 KB)
+
     ' VBR/BPB byte offsets
     BPB_OEM_NAME        = $03
     BPB_BYTES_PER_SEC   = $0B
@@ -755,12 +761,18 @@ PRI writeBackupBoot() : bWritten
         writeFSInfo()
         bWritten := (sd.writeSectorRaw(partitionStart + BACKUP_VBR_OFFSET + FSINFO_SECTOR_OFFSET, @buf) == sd.SUCCESS)
 
-PRI initFAT(fatStart) : bWritten | ok, sector, remaining, batch, sectorsWritten
+PRI initFAT(fatStart) : bWritten | ok, sector, remaining, batch, sectorsWritten, batchCt
 ' Initialize a FAT table with media type and root cluster.
 ' Uses CMD25 multi-sector writes in 64-sector batches for ~5.5x speedup.
 '
 ' @param fatStart - Starting sector of the FAT
 ' @returns bWritten - TRUE if every sector this method writes was written, FALSE otherwise
+' @local ok - FALSE once any batch write comes up short, ending the loop
+' @local sector - Offset of the next FAT sector to write, relative to fatStart
+' @local remaining - FAT sectors still to be written
+' @local batch - Sectors in the current CMD25 batch
+' @local sectorsWritten - Sectors the driver actually wrote for the current batch
+' @local batchCt - Batches completed so far, used to pace the progress line
 
     bWritten := false
 
@@ -779,6 +791,7 @@ PRI initFAT(fatStart) : bWritten | ok, sector, remaining, batch, sectorsWritten
         ok := true
         sector := 1
         remaining := sectorsPerFat - 1
+        batchCt := 0
         repeat while remaining > 0 and ok
             batch := remaining <# MULTI_BATCH_SIZE                               ' Clamp to 64 or remainder
             sectorsWritten := sd.writeSectorsRaw(fatStart + sector, batch, @zeroBuf)
@@ -786,7 +799,8 @@ PRI initFAT(fatStart) : bWritten | ok, sector, remaining, batch, sectorsWritten
                 debug("  FAT batch write FAILED at sector ", udec_(sector), " wrote ", udec_(sectorsWritten), "/", udec_(batch))
                 ok := false
                 quit
-            if (sector & $FF) == 0 or remaining <= batch
+            batchCt++
+            if (batchCt // PROGRESS_BATCH_INTERVAL) == 0 or remaining <= batch
                 debug("  Progress: ", udec_(sector + batch), "/", udec_(sectorsPerFat))
             sector += batch
             remaining -= batch
