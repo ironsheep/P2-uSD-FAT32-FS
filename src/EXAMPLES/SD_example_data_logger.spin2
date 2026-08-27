@@ -37,10 +37,13 @@ CON
     SYNC_INTERVAL = 5                   ' Sync every N entries
 
     CSV_HEADER_LEN = 11                 ' Length of "Entry,Value"
+    CRLF_LEN = 2                        ' Length of the CRLF line terminator in the DAT block
     CHAR_CR = 13                        ' Carriage Return
     CHAR_LF = 10                        ' Line Feed
     SENSOR_RANGE_MASK = $3FF            ' 10-bit sensor mask (0-1023)
     MAX_DECIMAL_DIVISOR = 1_000_000_000 ' Largest power of 10 for 32-bit formatting
+    MAX_DECIMAL_DIGITS = 10             ' Decimal digits in the largest 32-bit value
+    DECIMAL_RADIX = 10                  ' Base of the decimal conversion
 
     DEBUG_DISABLE = 0
 
@@ -52,10 +55,12 @@ VAR
 
     byte  msg[80]
 
-PUB go() | handle, idx, result, entries_written
-'' Main entry point -- creates a LOGS directory and writes MAX_ENTRIES CSV log entries with periodic sync.
+PUB go() | handle, idx, status, entries_written
+'' Main entry point -- creates a LOGS directory and writes up to MAX_ENTRIES CSV log entries with periodic sync.
 ' @local handle - File handle for the log file
 ' @local idx - Loop index for writing log entries
+' @local status - Outcome of the most recent write, sync, or flush-error check
+' @local entries_written - Number of log entries that reached the file
 
     debug("=== SD Data Logger Example ===")
 
@@ -75,7 +80,7 @@ PUB go() | handle, idx, result, entries_written
             handle := sd.createFileNew(@"DATALOG.CSV")
             if handle >= 0
                 sd.writeHandle(handle, @"Entry,Value", CSV_HEADER_LEN)
-                sd.writeHandle(handle, @CRLF, 2)
+                sd.writeHandle(handle, @CRLF, CRLF_LEN)
 
         if handle >= 0
             debug("Log file open, writing ", udec(MAX_ENTRIES), " entries...")
@@ -84,17 +89,17 @@ PUB go() | handle, idx, result, entries_written
             entries_written := 0
             repeat idx from 1 to MAX_ENTRIES
                 ' Format a simple CSV line: "N,reading"
-                result := writeLogEntry(handle, idx, getReading())
-                if result < 0
-                    debug("  Write FAILED at entry ", udec(idx), ", error: ", sdec(result))
+                status := writeLogEntry(handle, idx, getReading())
+                if status < 0
+                    debug("  Write FAILED at entry ", udec(idx), ", error: ", sdec(status))
                     quit
                 entries_written++
 
                 ' Periodic sync -- ensures data survives power loss
                 if idx // SYNC_INTERVAL == 0
-                    result := sd.syncHandle(handle)
-                    if result < 0
-                        debug("  Sync FAILED at entry ", udec(idx), ", error: ", sdec(result))
+                    status := sd.syncHandle(handle)
+                    if status < 0
+                        debug("  Sync FAILED at entry ", udec(idx), ", error: ", sdec(status))
                         quit
                     debug("  Synced at entry ", udec(idx))
 
@@ -103,15 +108,15 @@ PUB go() | handle, idx, result, entries_written
                 ' and if one of those writes fails there is no call for it to
                 ' return through -- lastFlushError() is where that outcome lands.
                 ' Polling it is what turns a silent card failure into a noticed one.
-                result := sd.lastFlushError()
-                if result < 0
-                    debug("  Background flush FAILED before entry ", udec(idx), ", error: ", sdec(result))
+                status := sd.lastFlushError()
+                if status < 0
+                    debug("  Background flush FAILED before entry ", udec(idx), ", error: ", sdec(status))
                     quit
 
             ' closeFileHandle() flushes; its status says whether the tail landed.
-            result := sd.closeFileHandle(handle)
-            if result < 0
-                debug("Close FAILED, error: ", sdec(result), " -- final entries may not be on the card")
+            status := sd.closeFileHandle(handle)
+            if status < 0
+                debug("Close FAILED, error: ", sdec(status), " -- final entries may not be on the card")
             else
                 debug("Log file closed -- ", udec(entries_written), " entries on the card")
         else
@@ -125,53 +130,53 @@ PUB go() | handle, idx, result, entries_written
     else
         debug("Mount FAILED")
 
-PRI writeLogEntry(handle, entry_num, value) : status | len
-' Format one CSV line "entry_num,value\r\n" and write it to the log file.
+PRI writeLogEntry(handle, entry_num, reading) : bytes_written | len
+' Format one CSV line "entry_num,reading" with a CRLF terminator and write it to the log file.
 ' @param handle - File handle for the open log file
-' @param entry_num - Entry sequence number to write
-' @param value - Sensor reading value to log
-' @returns status - bytes written, or a negative error code from writeHandle()
+' @param entry_num - Entry sequence numToFormat to write
+' @param reading - Sensor reading to log
+' @returns bytes_written - Number of bytes written, or a negative error code from writeHandle()
 ' @local len - Running byte count for the formatted message
     len := 0
     len += formatDec(@msg + len, entry_num)
     msg[len++] := ","
-    len += formatDec(@msg + len, value)
+    len += formatDec(@msg + len, reading)
     msg[len++] := CHAR_CR
     msg[len++] := CHAR_LF
-    status := sd.writeHandle(handle, @msg, len)
-    if status <> len
-        debug("    short write: ", sdec(status), " of ", udec(len), " bytes")
+    bytes_written := sd.writeHandle(handle, @msg, len)
+    if bytes_written <> len
+        debug("    short write: ", sdec(bytes_written), " of ", udec(len), " bytes")
 
-PRI getReading() : value
+PRI getReading() : reading
 ' Simulate a sensor reading -- returns a random value 0-1023.
-' @returns value - Simulated sensor reading (0-1023)
-    value := getrnd() & SENSOR_RANGE_MASK                ' Random 0-1023
+' @returns reading - Simulated sensor reading (0-1023)
+    reading := getrnd() & SENSOR_RANGE_MASK              ' Random 0-1023
 
-PRI formatDec(p_buf, val) : len | digit, started, divisor
+PRI formatDec(p_buf, numToFormat) : len | digit, bStarted, divisor
 ' Format an integer as decimal ASCII into a buffer and return the character count.
 ' @param p_buf - Pointer to destination byte buffer
-' @param val - Integer value to format (handles negative values)
+' @param numToFormat - Integer to format (handles negative values)
 ' @returns len - Number of characters written to the buffer
 ' @local digit - Current digit value (0-9) during formatting
-' @local started - Flag indicating leading zeros have been passed
+' @local bStarted - TRUE once the first significant digit has been emitted
 ' @local divisor - Current power of 10 being extracted
     len := 0
-    if val < 0
+    if numToFormat < 0
         byte[p_buf] := "-"
         p_buf++
         len++
-        val := -val
-    started := false
+        numToFormat := -numToFormat
+    bStarted := false
     divisor := MAX_DECIMAL_DIVISOR
-    repeat 10
-        digit := val / divisor
-        val //= divisor
-        divisor /= 10
-        if digit > 0 or started or divisor == 0
+    repeat MAX_DECIMAL_DIGITS
+        digit := numToFormat / divisor
+        numToFormat //= divisor
+        divisor /= DECIMAL_RADIX
+        if digit > 0 or bStarted or divisor == 0
             byte[p_buf] := "0" + digit
             p_buf++
             len++
-            started := true
+            bStarted := true
 
 DAT
 

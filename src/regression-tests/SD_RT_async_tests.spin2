@@ -62,11 +62,11 @@ bigTestFile     BYTE    "ASYNC2.BIN", 0          ' 2-sector file for the partial
 
 ' Buffers for async operations
 asyncBuf        BYTE    0[BUF_SIZE]
-asyncBuf_guard  BYTE    0[16]
+asyncBuf_guard  BYTE    0[utils.GUARD_SIZE]
 blockBuf        BYTE    0[BUF_SIZE]
-blockBuf_guard  BYTE    0[16]
+blockBuf_guard  BYTE    0[utils.GUARD_SIZE]
 bigBuf          BYTE    0[1024]                  ' spans two sectors for the partial-count witness
-bigBuf_guard    BYTE    0[16]
+bigBuf_guard    BYTE    0[utils.GUARD_SIZE]
 
 ' Throwaway receivers for debugGetReadSectorDiag(); only the sector is wanted
 diagLastSector  LONG    0
@@ -96,7 +96,7 @@ samecog_collect LONG    0
 cleanup_unsafe  LONG    0
 
 
-PUB go() | result
+PUB go() | status
 '' Main entry point -- runs non-blocking file I/O tests.
 
     debug(" ")
@@ -105,15 +105,15 @@ PUB go() | result
     debug("==============================================")
     debug(" ")
 
-    result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    ifnot utils.requireSetup(result == 0, @"SETUP: mount SD card")
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")
         debug("ERROR: Could not mount SD card - aborting async tests!")
         utils.ShowTestEndCounts()
         debug("END_SESSION")
         return
 
     ' Create test file with known content. Gated: every test below depends on
-    ' this seed, so a failure is one named, scored setup failure -- not seven
+    ' this seed, so a failure is one named, scored setup failure -- not a dozen
     ' obscure downstream ones.
     ifnot utils.requireSetup(createTestFile(), @"SETUP: create async test file")
         sd.deleteFile(@asyncTestFile)
@@ -171,9 +171,9 @@ PUB go() | result
         debug("  *** api_lock stranded by deadlocked helper -- driver cleanup skipped ***")
     else
         sd.deleteFile(@asyncTestFile)
-        result := sd.unmount()
-        if result < 0
-            debug("WARNING: unmount() returned ", sdec_(result))
+        status := sd.unmount()
+        if status < 0
+            debug("WARNING: unmount() returned ", sdec_(status))
 
     utils.ShowTestEndCounts()
 
@@ -609,7 +609,7 @@ PRI runTest8_SameCogAsyncBusy() | handle, contentLen
     utils.showSubTestResults()
 
 
-PRI runTest9_CollectTimeInvalid() | status, result
+PRI runTest9_CollectTimeInvalid() | status, asyncResult
 ' Start-time validation is deliberately nil -- an invalid handle is accepted
 ' at start and the error surfaces at COLLECT time. Assert that contract
 ' explicitly at both ends.
@@ -618,12 +618,12 @@ PRI runTest9_CollectTimeInvalid() | status, result
     utils.setCheckCountPerTest(3)
     status := sd.startReadHandle(-1, @asyncBuf, 16)
     utils.evaluateSubValue(status, @"start accepts (validation deferred)", sd.PENDING)
-    result := sd.getResult()
-    utils.evaluateSubValue(result, @"getResult returns E_INVALID_HANDLE", sd.E_INVALID_HANDLE)
+    asyncResult := sd.getResult()
+    utils.evaluateSubValue(asyncResult, @"getResult returns E_INVALID_HANDLE", sd.E_INVALID_HANDLE)
     utils.evaluateSubValue(sd.error(), @"error() reports it for this cog", sd.E_INVALID_HANDLE)
     utils.showSubTestResults()
 
-PRI runTest10_InjectedReadFailure() | dataSector, handle, status, result, bytesRead, contentLen
+PRI runTest10_InjectedReadFailure() | dataSector, handle, status, asyncResult, bytesRead, contentLen
 ' An armed read failure must come back through getResult() as the negative
 ' code, land in this cog's error() slot, and clear on retry once disarmed.
 
@@ -641,18 +641,18 @@ PRI runTest10_InjectedReadFailure() | dataSector, handle, status, result, bytesR
     ' No isComplete() poll: getResult() blocks until completion itself, and on
     ' a failed start it returns promptly (E_NO_ASYNC_OP) where a poll would
     ' hang the suite forever (see test 3's gate)
-    result := sd.getResult()
+    asyncResult := sd.getResult()
     ' do_read_h coerces every data-sector read failure to E_IO_ERROR when
     ' nothing moved -- assert the exact code
-    utils.evaluateSubValue(result, @"getResult returns E_IO_ERROR", sd.E_IO_ERROR)
-    utils.evaluateSubValue(sd.error(), @"error() reports the same code", result)
+    utils.evaluateSubValue(asyncResult, @"getResult returns E_IO_ERROR", sd.E_IO_ERROR)
+    utils.evaluateSubValue(sd.error(), @"error() reports the same code", asyncResult)
     sd.clearTestErrors()
     bytesRead := sd.readHandle(handle, @asyncBuf, contentLen)
     utils.evaluateSubValue(bytesRead, @"disarmed retry reads clean", contentLen)
     sd.closeFileHandle(handle)
     utils.showSubTestResults()
 
-PRI runTest11_PartialCount() | secondSector, handle, status, result, herr
+PRI runTest11_PartialCount() | secondSector, handle, status, asyncResult, handleErr
 ' Blocking-API parity: a failure after bytes have moved returns the PARTIAL
 ' COUNT with ERROR()==SUCCESS, and handleError(handle) holds the reason.
 
@@ -675,11 +675,11 @@ PRI runTest11_PartialCount() | secondSector, handle, status, result, herr
         utils.initGuard(@bigBuf_guard)
         status := sd.startReadHandle(handle, @bigBuf, 1024)
         utils.evaluateSubValue(status, @"start PENDING", sd.PENDING)
-        result := sd.getResult()                        ' blocks until complete (see test 10 note)
-        utils.evaluateSubValue(result, @"short count 512", 512)
+        asyncResult := sd.getResult()                        ' blocks until complete (see test 10 note)
+        utils.evaluateSubValue(asyncResult, @"short count 512", 512)
         utils.evaluateSubValue(sd.error(), @"ERROR() SUCCESS on a partial (parity)", 0)
-        herr := sd.handleError(handle)
-        utils.evaluateSubBool(herr < 0, @"handleError holds the reason", true)
+        handleErr := sd.handleError(handle)
+        utils.evaluateSubBool(handleErr < 0, @"handleError holds the reason", true)
         utils.checkGuard(@bigBuf_guard, @"bigBuf guard")
         sd.clearTestErrors()
         sd.closeFileHandle(handle)
@@ -723,7 +723,7 @@ PRI runTest12_AsyncWriteAppend() | handle, status, bytesWritten, bytesRead, cont
     utils.showSubTestResults()
     createTestFile()                                    ' restore the single-copy seed
 
-PRI runTest13_ErrorAfterStart() | handle, status, result, contentLen
+PRI runTest13_ErrorAfterStart() | handle, status, asyncResult, contentLen
 ' The documented start-vs-collect contract: a successful START records
 ' SUCCESS in error(); the operation's own outcome is recorded at collect.
 
@@ -734,8 +734,8 @@ PRI runTest13_ErrorAfterStart() | handle, status, result, contentLen
     status := sd.startReadHandle(handle, @asyncBuf, contentLen)
     utils.evaluateSubValue(status, @"start PENDING", sd.PENDING)
     utils.evaluateSubValue(sd.error(), @"error() SUCCESS after start", 0)
-    result := sd.getResult()
-    utils.evaluateSubValue(result, @"collect returns the count", contentLen)
+    asyncResult := sd.getResult()
+    utils.evaluateSubValue(asyncResult, @"collect returns the count", contentLen)
     sd.closeFileHandle(handle)
     utils.showSubTestResults()
 
@@ -832,20 +832,20 @@ PRI helper_blocking_read(handle) | bytesRead, contentLen
 ' HELPER METHODS
 ' ═══════════════════════════════════════════════════════════════════════════
 
-PRI createTestFile() : bOk | handle, expected
+PRI createTestFile() : bOk | handle, contentLen
 ' Create (or recreate) the test file with known content for async tests.
 '
 ' @returns bOk - TRUE only when the file was created, fully written, and closed
 '
 ' Every test in this suite reads or rewrites this file, so the caller gates on
-' the result -- an unreported seed failure here would fan into all 7 tests.
+' the result -- an unreported seed failure here would fan into every one of them.
 
     bOk := false
     sd.deleteFile(@asyncTestFile)
     handle := sd.createFileNew(@asyncTestFile)
     if handle >= 0
-        expected := strsize(@asyncContent)
-        bOk := (sd.writeHandle(handle, @asyncContent, expected) == expected)
+        contentLen := strsize(@asyncContent)
+        bOk := (sd.writeHandle(handle, @asyncContent, contentLen) == contentLen)
         if sd.closeFileHandle(handle) < 0
             bOk := false
         debug("  Created test file: ", zstr_(@asyncTestFile))

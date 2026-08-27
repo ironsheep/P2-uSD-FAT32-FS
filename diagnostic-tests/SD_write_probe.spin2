@@ -62,19 +62,27 @@ CON
      HP_SLOW          = 14                       ' 12.5 MHz
      HP_PROD          = 7                        ' 25.0 MHz -- production default
      HP_HIGH          = 5                        ' 35.0 MHz -- fastest cell both sockets pass on the cmd path
-     NUM_FREQS        = 3
+     NUM_FREQS        = 3                        ' hpTable entries: SLOW, PROD, HIGH
+     HP_HS            = 4                        ' 43.75 MHz -- hp reached ONLY inside CMD6
+                                                 '  high speed, so it is not in hpTable
 
      ' tx_align_delay pad sweep: [2 .. 2+2*hp] covers one full SCK period of phase
      PAD_MIN          = 2                        ' WAITX floor
      TX_PAD_DEFAULT   = 4                        ' Driver's characterized default
-
-     HP_HS            = 4                        ' 43.75 MHz -- hp reached ONLY inside CMD6 high speed
 
      ' Safe readback configuration (decouples write scoring from read margin)
      READBACK_HP      = 14                       ' 12.5 MHz -- deep inside every measured read band
 
      WRITE_SECTOR_BASE = 200_100                 ' Scratch area (freq-sweep convention)
      CMD25_COUNT      = 2                        ' Sectors per multi-block write cell
+
+     ' Cell fill pattern: byte i = (i*PATTERN_STRIDE + k*PATTERN_SEED_STEP) mod 256,
+     ' where k varies the pattern per cell (cell sequence number, or pad in the HS
+     ' sweep). Both factors are odd, hence coprime with 256, so the byte sequence has
+     ' period 256 -- a shifted stream cannot alias onto itself and the absolute shift
+     ' count stays measurable from a dump.
+     PATTERN_STRIDE    = 251                     ' Per-byte step within a sector
+     PATTERN_SEED_STEP = 97                      ' Per-cell step, so no two cells share a pattern
 
      ' Result codes printed per cell
      R_PASS           = 0
@@ -118,13 +126,13 @@ hpTable         long    HP_SLOW, HP_PROD, HP_HIGH
 
 ' Write pattern + readback buffers (CMD25_COUNT sectors each)
 writeBuffer     byte    0[CMD25_COUNT * sd.SECTOR_SIZE]
-writeBuffer_guard byte  0[16]
+writeBuffer_guard byte  0[utils.GUARD_SIZE]
 readBuffer      byte    0[CMD25_COUNT * sd.SECTOR_SIZE]
-readBuffer_guard byte   0[16]
+readBuffer_guard byte   0[utils.GUARD_SIZE]
 
 cidBuffer       byte    0[16]
 cidPnm          byte    0[8]                    ' NUL-terminated PNM -- see buildCidStrings
-cidBuffer_guard byte    0[16]
+cidBuffer_guard byte    0[utils.GUARD_SIZE]
 
 ' Pins of the socket currently under test
 curCS           long    0
@@ -355,7 +363,7 @@ PRI runHighSpeedPadSweep() | pad, idx, sector, diffs, firstDiff, hp, nPads, wrOk
     repeat pad from PAD_MIN to PAD_MIN + (2 * hp)
         sector := WRITE_SECTOR_BASE + ((pad - PAD_MIN) * CMD25_COUNT)
         repeat idx from 0 to sd.SECTOR_SIZE - 1
-            writeBuffer[idx] := (idx * 251 + pad * 97) & $FF
+            writeBuffer[idx] := (idx * PATTERN_STRIDE + pad * PATTERN_SEED_STEP) & $FF
         sd.debugSetTxAlignDelay(pad)
         wrOk[pad - PAD_MIN] := (sd.writeSectorRaw(sector, @writeBuffer) >= 0) ? 1 : 0
         if wrOk[pad - PAD_MIN] == 0
@@ -378,7 +386,7 @@ PRI runHighSpeedPadSweep() | pad, idx, sector, diffs, firstDiff, hp, nPads, wrOk
             debug("  ", udec_(pad), "    READBACK_ERR (", sdec_(sd.error()), ")")
             next
         repeat idx from 0 to sd.SECTOR_SIZE - 1
-            writeBuffer[idx] := (idx * 251 + pad * 97) & $FF     ' regenerate the expectation
+            writeBuffer[idx] := (idx * PATTERN_STRIDE + pad * PATTERN_SEED_STEP) & $FF   ' regenerate the expectation
         diffs := 0
         firstDiff := -1
         repeat idx from 0 to sd.SECTOR_SIZE - 1
@@ -416,7 +424,7 @@ PRI runDetectSelftest() | status, idx, sawMismatch, sawWriteErr
 
     ' Provocation 1: genuine write+readback, deliberately wrong expectation
     repeat idx from 0 to sd.SECTOR_SIZE - 1
-        writeBuffer[idx] := (idx * 251) & $FF
+        writeBuffer[idx] := (idx * PATTERN_STRIDE) & $FF
     sd.setSPISpeed(clkfreq / (HP_PROD * 2) + 1)
     sd.debugSetTxAlignDelay(TX_PAD_DEFAULT)
     sawMismatch := false
@@ -428,7 +436,7 @@ PRI runDetectSelftest() | status, idx, sawMismatch, sawWriteErr
             debug("  SELFTEST INCONCLUSIVE: setup readback failed")
         else
             repeat idx from 0 to sd.SECTOR_SIZE - 1
-                writeBuffer[idx] := (idx * 251 + 1) & $FF   ' Corrupt the expectation
+                writeBuffer[idx] := (idx * PATTERN_STRIDE + 1) & $FF   ' Corrupt the expectation
             repeat idx from 0 to sd.SECTOR_SIZE - 1
                 if readBuffer[idx] <> writeBuffer[idx]
                     sawMismatch := true
@@ -447,7 +455,7 @@ PRI runDetectSelftest() | status, idx, sawMismatch, sawWriteErr
     sd.stop()
 
 
-PRI runWriteCell(hp, pad, useCmd25) | sector, count, idx, status, readCt, diffs, firstDiff, result
+PRI runWriteCell(hp, pad, useCmd25) | sector, count, idx, status, readCt, diffs, firstDiff, cellResult
 ' One cell: set freq+pad, write the pattern, read back at the safe config, compare.
 ' A failed write triggers the wedge check, which aborts the session if the card
 ' is truly stuck.
@@ -456,25 +464,23 @@ PRI runWriteCell(hp, pad, useCmd25) | sector, count, idx, status, readCt, diffs,
     sector := WRITE_SECTOR_BASE + (cellSeq * CMD25_COUNT)
     cellSeq++
 
-    ' Non-uniform pattern, unique per cell: byte i = (i*251 + seq*97) mod 256.
-    ' 251 is coprime with 256, so the sequence has period 256 -- a shifted stream
-    ' cannot alias onto itself and the absolute shift count is measurable.
+    ' Non-uniform pattern, unique per cell -- see PATTERN_STRIDE / PATTERN_SEED_STEP
     repeat idx from 0 to (count * sd.SECTOR_SIZE) - 1
-        writeBuffer[idx] := (idx * 251 + cellSeq * 97) & $FF
+        writeBuffer[idx] := (idx * PATTERN_STRIDE + cellSeq * PATTERN_SEED_STEP) & $FF
 
     sd.setSPISpeed(clkfreq / (hp * 2) + 1)
     sd.debugSetTxAlignDelay(pad)
 
-    result := R_PASS
+    cellResult := R_PASS
     if useCmd25
         if sd.writeSectorsRaw(sector, count, @writeBuffer) <> count
-            result := R_WRITE_ERR
+            cellResult := R_WRITE_ERR
     else
         if sd.writeSectorRaw(sector, @writeBuffer) < 0
-            result := R_WRITE_ERR
+            cellResult := R_WRITE_ERR
 
-    if result == R_WRITE_ERR
-        printCell(hp, pad, useCmd25, result, sd.error())
+    if cellResult == R_WRITE_ERR
+        printCell(hp, pad, useCmd25, cellResult, sd.error())
         wedgeCheck()                                    ' aborts the session if stuck
         return
 
@@ -507,9 +513,17 @@ PRI runWriteCell(hp, pad, useCmd25) | sector, count, idx, status, readCt, diffs,
     printCell(hp, pad, useCmd25, R_PASS, 0)
 
 
-PRI printCell(hp, pad, useCmd25, result, detail)
+PRI printCell(hp, pad, useCmd25, cellResult, detail)
+' Print one grid row for a finished cell.
+'
+' @param hp - SPI half-period the cell ran at
+' @param pad - tx_align_delay pad the cell ran at
+' @param useCmd25 - TRUE for the multi-block (CMD25) leg, FALSE for CMD24
+' @param cellResult - R_PASS, R_WRITE_ERR, R_READBACK_ERR or R_DATA_MISMATCH
+' @param detail - Driver status for the two error results, differing-byte count
+'                 for R_DATA_MISMATCH, unused for R_PASS
 
-    case result
+    case cellResult
         R_PASS:          debug("  ", udec_(hp), "  ", udec_(pad), "  ", zstr_(useCmd25 ? @"CMD25" : @"CMD24"), "  PASS")
         R_WRITE_ERR:     debug("  ", udec_(hp), "  ", udec_(pad), "  ", zstr_(useCmd25 ? @"CMD25" : @"CMD24"), "  WRITE_ERR status=", sdec_(detail))
         R_READBACK_ERR:  debug("  ", udec_(hp), "  ", udec_(pad), "  ", zstr_(useCmd25 ? @"CMD25" : @"CMD24"), "  READBACK_ERR status=", sdec_(detail))
@@ -588,6 +602,9 @@ PRI runPhase3(hp) | status, idx
 
 
 PRI printCID() | status, psn, mdtYear, mdtMonth
+' Read and print the CID of the card in the current socket (self-labeling transcript).
+' The serial (PSN) and manufacture date are what identify which card a transcript
+' actually describes when the same model sits in both sockets.
 
     utils.initGuard(@cidBuffer_guard)
     status := sd.readCIDRaw(@cidBuffer)

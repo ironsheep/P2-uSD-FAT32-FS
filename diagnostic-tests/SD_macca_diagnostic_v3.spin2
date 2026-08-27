@@ -36,8 +36,9 @@
         E (pass via pre-Edge), A (pass via Align_delay tuning), plus all
         v2 outcome codes (I/W/B/F/R/V).
 
-   IMPORTANT: Sectors 100,032-100,063 are overwritten across phases. Card
-   data is destroyed. Run only on a card whose data is expendable.
+   IMPORTANT: Sectors 100,032-100,063 (Phases 1 and 3) and 100,128-100,135
+   (Phase 4) are overwritten across phases. Card data is destroyed. Run only
+   on a card whose data is expendable.
 
 ================================================================================================= }}
 
@@ -64,7 +65,9 @@ CON
     SECTOR_SIZE     = 512
 
     ' Test sectors. SDSC erase blocks are 32 sectors; SDHC are 128.
-    ' 100,032 is aligned to both. Phase 1 uses just sector 100,032.
+    ' 100,032 is erase-block-aligned for SDSC (100,032 mod 32 = 0); on SDHC
+    ' it sits mid-block (100,032 mod 128 = 64), which is fine for a
+    ' write/read round-trip. Phase 1 uses just sector 100,032.
     ' Phase 3 stresses sectors 100,032..100,063 (one full SDSC erase block).
     ' Phase 4 multi-block uses sectors 100,128..100,135 (next region; avoids
     ' overlap with Phase 3 in case retries leave Phase 3 in mixed state).
@@ -257,7 +260,7 @@ PRI runFullCell(target_sysclk, target_spi) : outcome | initStatus, cellOutcome
         return
 
     ' If it was a card-busy outcome (B/F), no point retrying with sample-mode
-    ' overrides — the issue is timeout-related, not sample-edge.
+    ' overrides -- the issue is timeout-related, not sample-edge.
     if cellOutcome == OUT_BUSY_TIMEOUT or cellOutcome == OUT_FALSE_FAIL
         outcome := cellOutcome
         return
@@ -304,7 +307,7 @@ PRI tryAlignOffsetSweep() : outcome | offset_idx, offset_val
     outcome := OUT_VERIFY_FAIL
 
 
-PRI runRoundTrip(label) : outcome | writeStatus, readStatus, errors, write_start, read_start, write_ms, read_ms, post_busy_errors
+PRI runRoundTrip(pLabel) : outcome | writeStatus, readStatus, errors, write_start, read_start, write_ms, read_ms, post_busy_errors
 ' Single instrumented write/read/verify cycle. Returns outcome code.
 '
 ' Instrumentation:
@@ -318,23 +321,23 @@ PRI runRoundTrip(label) : outcome | writeStatus, readStatus, errors, write_start
     write_ms := (GETCT() - write_start) / (clkfreq / 1000)
 
     if writeStatus < 0
-        debug("    [", zstr_(label), "] WRITE FAILED status=", sdec_(writeStatus), " elapsed=", udec_(write_ms), "ms")
+        debug("    [", zstr_(pLabel), "] WRITE FAILED status=", sdec_(writeStatus), " elapsed=", udec_(write_ms), "ms")
 
         if writeStatus == E_CARD_BUSY
-            debug("    [", zstr_(label), "] confirm-via-read: waiting ", udec_(POST_BUSY_WAIT_MS), "ms then re-reading")
+            debug("    [", zstr_(pLabel), "] confirm-via-read: waiting ", udec_(POST_BUSY_WAIT_MS), "ms then re-reading")
             waitms(POST_BUSY_WAIT_MS)
             bytefill(@readBuf, $00, SECTOR_SIZE)
             readStatus := sd.readSectorRaw(TEST_SECTOR, @readBuf)
             if readStatus < 0
-                debug("    [", zstr_(label), "] confirm-via-read: read also failed status=", sdec_(readStatus))
+                debug("    [", zstr_(pLabel), "] confirm-via-read: read also failed status=", sdec_(readStatus))
                 outcome := OUT_BUSY_TIMEOUT
             else
                 post_busy_errors := countByteMismatches(@writeBuf, @readBuf, SECTOR_SIZE)
                 if post_busy_errors == 0
-                    debug("    [", zstr_(label), "] confirm-via-read: data IS on disk - driver clamp biting")
+                    debug("    [", zstr_(pLabel), "] confirm-via-read: data IS on disk - driver clamp biting")
                     outcome := OUT_FALSE_FAIL
                 else
-                    debug("    [", zstr_(label), "] confirm-via-read: data missing/corrupt (", udec_(post_busy_errors), " byte errors)")
+                    debug("    [", zstr_(pLabel), "] confirm-via-read: data missing/corrupt (", udec_(post_busy_errors), " byte errors)")
                     outcome := OUT_BUSY_TIMEOUT
         else
             outcome := OUT_WRITE_FAIL
@@ -346,16 +349,16 @@ PRI runRoundTrip(label) : outcome | writeStatus, readStatus, errors, write_start
     read_ms := (GETCT() - read_start) / (clkfreq / 1000)
 
     if readStatus < 0
-        debug("    [", zstr_(label), "] READ FAILED status=", sdec_(readStatus), " (write was ", udec_(write_ms), "ms)")
+        debug("    [", zstr_(pLabel), "] READ FAILED status=", sdec_(readStatus), " (write was ", udec_(write_ms), "ms)")
         outcome := OUT_READ_FAIL
         return
 
     errors := countByteMismatches(@writeBuf, @readBuf, SECTOR_SIZE)
     if errors == 0
-        debug("    [", zstr_(label), "] PASS  write=", udec_(write_ms), "ms  read=", udec_(read_ms), "ms")
+        debug("    [", zstr_(pLabel), "] PASS  write=", udec_(write_ms), "ms  read=", udec_(read_ms), "ms")
         outcome := OUT_PASS
     else
-        debug("    [", zstr_(label), "] VERIFY FAIL (", udec_(errors), " byte errors)  write=", udec_(write_ms), "ms  read=", udec_(read_ms), "ms")
+        debug("    [", zstr_(pLabel), "] VERIFY FAIL (", udec_(errors), " byte errors)  write=", udec_(write_ms), "ms  read=", udec_(read_ms), "ms")
         outcome := OUT_VERIFY_FAIL
 
 
@@ -478,13 +481,13 @@ PRI fillRandomSeeded(p_buf, length, seed) | idx, state
         BYTE[p_buf][idx] := state & $FF
 
 
-PRI countByteMismatches(p_a, p_b, length) : count | idx
+PRI countByteMismatches(pBufA, pBufB, length) : mismatchCnt | idx
 ' Count number of bytes that differ between two buffers.
 
-    count := 0
+    mismatchCnt := 0
     repeat idx from 0 to length - 1
-        if BYTE[p_a][idx] <> BYTE[p_b][idx]
-            count++
+        if BYTE[pBufA][idx] <> BYTE[pBufB][idx]
+            mismatchCnt++
 
 
 PRI printSummaryMatrix() | sysclk_idx, spi_idx, target_sysclk

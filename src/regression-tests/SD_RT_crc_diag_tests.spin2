@@ -21,6 +21,12 @@
 ''   - getLastCMD13()
 ''   - getLastCMD13Error()
 ''
+'' and the write-busy instrumentation the same card traffic exposes:
+''   - debugGetLastBusyMs() / debugGetLastBusyPolls() / debugGetLastBusyTimedOut()
+''   - getWriteTimeout() / debugSetWriteTimeout()
+''   - debugGetStatusChecksSkipped() / debugSetCmd13Reliable()
+''   - debugGetBusyPollLimit() / debugSetBusyPollLimit()
+''
 '' =================================================================================================
 
 CON
@@ -71,9 +77,9 @@ crcTestFile3    BYTE    "CRCTEST3.BIN", 0
 ' Buffers
 writeBuffer     BYTE    0[BUFFER_SIZE]
 readBuffer      BYTE    0[BUFFER_SIZE]
-readBuffer_guard BYTE   0[16]
+readBuffer_guard BYTE   0[utils.GUARD_SIZE]
 
-PUB go() | result, handle, bytesRead, matchCount, mismatchCount, retryCount, lastRecvCRC, lastCalcCRC, lastSentCRC, matchBefore, matchAfter, cmd13val, cmd13err, dummyCRC, bRemounted, busyMs, busyPolls, busyTO, skipBefore, skipAfter
+PUB go() | status, handle, bytesRead, matchCount, mismatchCount, retryCount, lastRecvCRC, lastCalcCRC, lastSentCRC, matchBefore, matchAfter, cmd13val, cmd13err, bDummyCrcCard, bRemounted, busyMs, busyPolls, bBusyTimedOut, skipBefore, skipAfter, bPatternOk
 '' Main entry point for CRC diagnostic regression tests
 
     debug(" ")
@@ -82,21 +88,21 @@ PUB go() | result, handle, bytesRead, matchCount, mismatchCount, retryCount, las
     debug("==============================================")
 
     ' Mount the card first
-    result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    ifnot utils.requireSetup(result == 0, @"SETUP: mount SD card")
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")
         debug("ERROR: Could not mount SD card!")
         utils.ShowTestEndCounts()
         debug("END_SESSION")
         return
 
     ' Detect dummy-CRC cards. Some cards (older SDSC, counterfeit media) return a
-    ' placeholder $0000 data-block CRC instead of a real one; the driver's
+    ' placeholder data-block CRC ($0000 or $FFFF) instead of a real one; the driver's
     ' probeDataCrc() flags these via CW_NO_DATA_CRC and readSector skips CRC
     ' validation. On these cards, the CRC match/mismatch/retry counters never
     ' increment and getLastReceivedCRC() reports the dummy value, not the real
     ' CRC the data would have produced. Several tests below branch on this.
-    dummyCRC := (sd.cardWarnings() & sd.CW_NO_DATA_CRC) <> 0
-    debug("   Dummy-CRC card: ", udec(dummyCRC))
+    bDummyCrcCard := (sd.cardWarnings() & sd.CW_NO_DATA_CRC) <> 0
+    debug("   Dummy-CRC card: ", udec(bDummyCrcCard))
 
     ' Show card info
     debug(" ")
@@ -120,7 +126,7 @@ PUB go() | result, handle, bytesRead, matchCount, mismatchCount, retryCount, las
     utils.startTest(@"CRC match count correct after mount")
     matchCount := sd.getCRCMatchCount()
     debug("   CRC match count: ", udec(matchCount))
-    if dummyCRC
+    if bDummyCrcCard
         utils.evaluateSubBool(matchCount == 0, @"match count == 0 (dummy-CRC, validation skipped)", true)
     else
         utils.evaluateSubBool(matchCount > 0, @"match count > 0", true)
@@ -145,7 +151,7 @@ PUB go() | result, handle, bytesRead, matchCount, mismatchCount, retryCount, las
     lastRecvCRC := sd.getLastReceivedCRC()
     lastCalcCRC := sd.getLastCalculatedCRC()
     debug("   Last received CRC: $", uhex_(lastRecvCRC), " calculated: $", uhex_(lastCalcCRC))
-    if dummyCRC
+    if bDummyCrcCard
         utils.evaluateSingleValue(lastRecvCRC, @"recv == dummy ($0000)", $0000)
     else
         utils.evaluateSingleValue(lastRecvCRC, @"recv == calc CRC", lastCalcCRC)
@@ -175,7 +181,7 @@ PUB go() | result, handle, bytesRead, matchCount, mismatchCount, retryCount, las
 
     matchAfter := sd.getCRCMatchCount()
     debug("   Match before: ", udec(matchBefore), " after: ", udec(matchAfter))
-    if dummyCRC
+    if bDummyCrcCard
         utils.evaluateSubBool(matchAfter == matchBefore, @"match count unchanged (dummy-CRC, validation skipped)", true)
     else
         utils.evaluateSubBool(matchAfter > matchBefore, @"match count increased", true)
@@ -196,14 +202,14 @@ PUB go() | result, handle, bytesRead, matchCount, mismatchCount, retryCount, las
     ' Test: Counters after unmount/remount
     utils.startTest(@"CRC counters reset after unmount/remount")
     sd.unmount()
-    result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    bRemounted := (result == sd.SUCCESS)                                        ' Captured at the point of truth, not re-read 13 lines later
-    utils.evaluateSubValue(result, @"remount succeeds", sd.SUCCESS)
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    bRemounted := (status == sd.SUCCESS)                                        ' Captured at the point of truth, not re-read 13 lines later
+    utils.evaluateSubValue(status, @"remount succeeds", sd.SUCCESS)
     matchCount := sd.getCRCMatchCount()
     debug("   Match count after remount: ", udec(matchCount))
     ' Real-CRC card: mount reads sectors, count > 0. Dummy-CRC card: validation
     ' skipped by design, count stays 0 across remount.
-    if dummyCRC
+    if bDummyCrcCard
         utils.evaluateSubBool(matchCount == 0, @"match count == 0 after remount (dummy-CRC)", true)
     else
         utils.evaluateSubBool(matchCount > 0, @"match count > 0 after remount", true)
@@ -234,7 +240,7 @@ PUB go() | result, handle, bytesRead, matchCount, mismatchCount, retryCount, las
         sd.closeFileHandle(handle)
     matchAfter := sd.getCRCMatchCount()
     debug("   CRC enabled - before: ", udec(matchBefore), " after: ", udec(matchAfter))
-    if dummyCRC
+    if bDummyCrcCard
         utils.evaluateSubBool(matchAfter == matchBefore, @"enabled: count unchanged (dummy-CRC, validation still skipped)", true)
     else
         utils.evaluateSubBool(matchAfter > matchBefore, @"enabled: count increased", true)
@@ -274,8 +280,8 @@ PUB go() | result, handle, bytesRead, matchCount, mismatchCount, retryCount, las
         bytesRead := sd.readHandle(handle, @readBuffer, BUFFER_SIZE)
         utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
         sd.closeFileHandle(handle)
-    result := utils.verifyBufferPattern(@readBuffer, BUFFER_SIZE, $5A)
-    utils.evaluateSubBool(result, @"data correct with CRC off", true)
+    bPatternOk := utils.verifyBufferPattern(@readBuffer, BUFFER_SIZE, $5A)
+    utils.evaluateSubBool(bPatternOk, @"data correct with CRC off", true)
     utils.showSubTestResults()
 
     ' Test: Reads work after re-enabling CRC
@@ -298,8 +304,8 @@ PUB go() | result, handle, bytesRead, matchCount, mismatchCount, retryCount, las
         bytesRead := sd.readHandle(handle, @readBuffer, BUFFER_SIZE)
         utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
         sd.closeFileHandle(handle)
-    result := utils.verifyBufferPattern(@readBuffer, BUFFER_SIZE, $3C)
-    utils.evaluateSubBool(result, @"data correct with CRC on", true)
+    bPatternOk := utils.verifyBufferPattern(@readBuffer, BUFFER_SIZE, $3C)
+    utils.evaluateSubBool(bPatternOk, @"data correct with CRC on", true)
     utils.showSubTestResults()
 
     ' ======================================================================
@@ -350,13 +356,13 @@ PUB go() | result, handle, bytesRead, matchCount, mismatchCount, retryCount, las
     else
         sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)
         sd.closeFileHandle(handle)
-        busyMs    := sd.debugGetLastBusyMs()
-        busyPolls := sd.debugGetLastBusyPolls()
-        busyTO    := sd.debugGetLastBusyTimedOut()
+        busyMs        := sd.debugGetLastBusyMs()
+        busyPolls     := sd.debugGetLastBusyPolls()
+        bBusyTimedOut := sd.debugGetLastBusyTimedOut()
         debug("   busy: ", udec_(busyMs), " ms over ", udec_(busyPolls), ...
-              " polls, timedOut=", udec_(busyTO))
+              " polls, timedOut=", udec_(bBusyTimedOut))
         utils.setCheckCountPerTest(3)
-        utils.evaluateSubValue(busyTO, @"card released MISO (not a timeout)", 0)
+        utils.evaluateSubValue(bBusyTimedOut, @"card released MISO (not a timeout)", 0)
         utils.evaluateSubBool(busyPolls > 0, @"at least one poll recorded", true)
         utils.evaluateSubBool(busyMs <= sd.getWriteTimeout(), @"duration within the ceiling", true)
         utils.showSubTestResults()
@@ -410,6 +416,15 @@ PUB go() | result, handle, bytesRead, matchCount, mismatchCount, retryCount, las
     utils.evaluateSubValue(sd.debugGetStatusChecksSkipped(), @"restored: skips again", skipBefore)
     utils.showSubTestResults()
 
+    ' Test: the shipped write ceiling is the one value the driver decides on
+    ' Asserted HERE, where it can be seen, rather than left to a loose range check.
+    ' It moved 500 -> 1000 on 2026-08-26 and the SDSC R2W_FACTOR path was retired,
+    ' so a card class no longer changes it. If this ever fails, either the constant
+    ' moved deliberately (update it) or parseTimeouts regressed to a per-class value.
+    utils.startTest(@"write ceiling is one fixed value for every card class")
+    debug("   getWriteTimeout(): ", udec_(sd.getWriteTimeout()), " ms")
+    utils.evaluateSingleValue(sd.getWriteTimeout(), @"ceiling is 1000 ms", 1_000)
+
     ' Test: the busy poll limit -- PLUMBING ONLY, AND THE GAP IS DELIBERATE
     ' The millisecond ceiling cannot abandon a busy wait mid-program on a healthy
     ' card: session 77 measured 18 of 20 writes at 0-1 ms, and the lowest reachable
@@ -422,15 +437,6 @@ PUB go() | result, handle, bytesRead, matchCount, mismatchCount, retryCount, las
     ' firing limb lives in the diagnostic until we know what abandonment does. THAT
     ' IS SEQUENCING, NOT AVOIDANCE -- and it is stated rather than left as a silent
     ' hole, because "plumbing passes" would otherwise read as "the knob works".
-    ' Test: the shipped write ceiling is the one value the driver decides on
-    ' Asserted HERE, where it can be seen, rather than left to a loose range check.
-    ' It moved 500 -> 1000 on 2026-08-26 and the SDSC R2W_FACTOR path was retired,
-    ' so a card class no longer changes it. If this ever fails, either the constant
-    ' moved deliberately (update it) or parseTimeouts regressed to a per-class value.
-    utils.startTest(@"write ceiling is one fixed value for every card class")
-    debug("   getWriteTimeout(): ", udec_(sd.getWriteTimeout()), " ms")
-    utils.evaluateSingleValue(sd.getWriteTimeout(), @"ceiling is 1000 ms", 1_000)
-
     utils.startTest(@"busy poll limit plumbing (firing limb lives in the diagnostic)")
     utils.setCheckCountPerTest(3)
     sd.debugSetBusyPollLimit(50)

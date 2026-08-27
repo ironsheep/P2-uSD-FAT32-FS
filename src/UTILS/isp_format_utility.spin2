@@ -103,7 +103,7 @@ CON
 
 OBJ
 
-    sd   : "micro_sd_fat32_fs"           ' Use V3 driver with smart pins for formatting
+    sd   : "micro_sd_fat32_fs"           ' SD card driver (smart pins + streamer)
     fifo : "isp_string_fifo"            ' FIFO for cog-based output
 
 VAR
@@ -151,7 +151,7 @@ PUB format(cs, mosi, miso, sck) : bSuccess
 '' @param mosi - Master Out Slave In pin number
 '' @param miso - Master In Slave Out pin number
 '' @param sck - Serial Clock pin number
-'' @returns bSuccess - TRUE if successful, FALSE if failed
+'' @returns bSuccess - TRUE if every format step succeeded, FALSE otherwise
 
     pinCS := cs
     pinMOSI := mosi
@@ -168,7 +168,7 @@ PUB formatWithLabel(cs, mosi, miso, sck, pLabel) : bSuccess | idx, ch
 '' @param miso - Master In Slave Out pin number
 '' @param sck - Serial Clock pin number
 '' @param pLabel - Pointer to null-terminated string (max 11 chars)
-'' @returns bSuccess - TRUE if successful, FALSE if failed
+'' @returns bSuccess - TRUE if every format step succeeded, FALSE otherwise
 
     pinCS := cs
     pinMOSI := mosi
@@ -203,26 +203,32 @@ PUB stop()
 '' Cog-based (asynchronous) API - for use from demo shell
 '' =========================================================================
 
-PUB startFormat(cs, mosi, miso, sck) : ok
+PUB startFormat(cs, mosi, miso, sck) : bStarted
 '' Launch format with default label in a new cog
 ''
-'' @param cs, mosi, miso, sck - SD pin configuration
-'' @returns ok - TRUE if cog launched successfully
+'' @param cs - Chip Select pin number
+'' @param mosi - Master Out Slave In pin number
+'' @param miso - Master In Slave Out pin number
+'' @param sck - Serial Clock pin number
+'' @returns bStarted - TRUE if cog launched successfully
 
     pinCS := cs
     pinMOSI := mosi
     pinMISO := miso
     pinSCK := sck
     setDefaultLabel()
-    ok := doStartCog()
+    bStarted := doStartCog()
 
 
-PUB startFormatWithLabel(cs, mosi, miso, sck, pLabel) : ok | idx, ch
+PUB startFormatWithLabel(cs, mosi, miso, sck, pLabel) : bStarted | idx, ch
 '' Launch format with custom label in a new cog
 ''
-'' @param cs, mosi, miso, sck - SD pin configuration
+'' @param cs - Chip Select pin number
+'' @param mosi - Master Out Slave In pin number
+'' @param miso - Master In Slave Out pin number
+'' @param sck - Serial Clock pin number
 '' @param pLabel - Pointer to null-terminated string (max 11 chars)
-'' @returns ok - TRUE if cog launched successfully
+'' @returns bStarted - TRUE if cog launched successfully
 
     pinCS := cs
     pinMOSI := mosi
@@ -244,15 +250,15 @@ PUB startFormatWithLabel(cs, mosi, miso, sck, pLabel) : ok | idx, ch
         volumeLabel[idx] := ch
         idx++
 
-    ok := doStartCog()
+    bStarted := doStartCog()
 
 
-PUB hasOutput() : yes
+PUB hasOutput() : bOutputWaiting
 '' Check if the format utility has produced output strings
 ''
-'' @returns yes - TRUE if strings are waiting in the FIFO
+'' @returns bOutputWaiting - TRUE if strings are waiting in the FIFO
 
-    yes := fifo.hasOutput()
+    bOutputWaiting := fifo.hasOutput()
 
 
 PUB getOutput() : pStr
@@ -263,20 +269,20 @@ PUB getOutput() : pStr
     pStr := fifo.getOutput()
 
 
-PUB isDone() : yes
+PUB isDone() : bDone
 '' Check if the format cog has finished
 ''
-'' @returns yes - TRUE if the cog has completed
+'' @returns bDone - TRUE if the cog has completed
 
-    yes := (fmt_op_done <> 0)
+    bDone := (fmt_op_done <> 0)
 
 
-PUB getResult() : ok
+PUB getResult() : bFormatOk
 '' Get the format result after isDone() returns TRUE
 ''
-'' @returns ok - TRUE if format succeeded, FALSE if failed
+'' @returns bFormatOk - TRUE if format succeeded, FALSE if failed
 
-    ok := fmt_op_result
+    bFormatOk := fmt_op_result
 
 
 PUB stopCog()
@@ -293,10 +299,10 @@ PUB stopCog()
 ' Cog launch and entry point (private)
 ' =========================================================================
 
-PRI doStartCog() : ok
+PRI doStartCog() : bStarted
 ' Initialize FIFO and launch format cog
 '
-' @returns ok - TRUE if cog launched
+' @returns bStarted - TRUE if cog launched successfully
 
     fmt_op_done := false
     fmt_op_result := false
@@ -306,24 +312,25 @@ PRI doStartCog() : ok
     bytefill(@fmt_cog_guard, FMT_GUARD_BYTE, FMT_GUARD_LONGS * 4)
 
     fmt_cog_id := cogspin(NEWCOG, runInCog(), @fmt_cog_stack)
-    ok := (fmt_cog_id >= 0)
+    bStarted := (fmt_cog_id >= 0)
 
 
-PRI runInCog() | result
+PRI runInCog() | bFormatOk
 ' Cog entry point for async format.
 ' When this method returns, the cog stops automatically.
 
-    result := doFormatCog()
+    bFormatOk := doFormatCog()
     sd.stop()
-    fmt_op_result := result
+    fmt_op_result := bFormatOk
     fmt_op_done := true
 
 
 PRI doFormatCog() : bSuccess | ok
-' Execute the format operation with FIFO output instead of debug().
-' Calls the same write methods (writeMBR, writeVBR, etc.) as doFormat().
+' Execute the format operation, sending this method's own progress lines to the
+' FIFO instead of debug(). Calls the same write methods (writeMBR, writeVBR, etc.)
+' as doFormat(); those helpers still emit their own debug() diagnostics.
 '
-' @returns bSuccess - TRUE if all steps succeeded
+' @returns bSuccess - TRUE if every format step succeeded, FALSE otherwise
 
     bSuccess := false
 
@@ -426,7 +433,7 @@ PRI setDefaultLabel()
 PRI doFormat() : bSuccess | ok, rdStatus
 ' Execute the format operation: MBR, VBR, FSInfo, FAT tables, root directory.
 '
-' @returns bSuccess - TRUE if all steps succeeded, FALSE otherwise
+' @returns bSuccess - TRUE if every format step succeeded, FALSE otherwise
 
     bSuccess := false
 
@@ -563,12 +570,12 @@ PRI doFormat() : bSuccess | ok, rdStatus
         debug("==============================================")
         bSuccess := true
 
-PRI calculateParameters() : success
+PRI calculateParameters() : bFitsFat32
 ' Calculate filesystem parameters based on card size.
 '
-' @returns success - TRUE if card large enough for FAT32, FALSE otherwise
+' @returns bFitsFat32 - TRUE if card large enough for FAT32, FALSE otherwise
 
-    success := false
+    bFitsFat32 := false
 
     ' Partition starts at sector 8192 (4MB aligned for modern cards)
     partitionStart := PARTITION_ALIGN_SECTOR
@@ -609,12 +616,12 @@ PRI calculateParameters() : success
 
     ' FAT32 requires at least 65525 clusters
     if totalClusters >= MIN_FAT32_CLUSTERS
-        success := true
+        bFitsFat32 := true
 
-PRI writeMBR() : success | partitionSectors
+PRI writeMBR() : bWritten | partitionSectors
 ' Write the Master Boot Record (sector 0) with partition table.
 '
-' @returns success - TRUE if write succeeded, FALSE otherwise
+' @returns bWritten - TRUE if every sector this method writes was written, FALSE otherwise
 
     ' Clear buffer
     bytefill(@buf, 0, sd.SECTOR_SIZE)
@@ -656,12 +663,12 @@ PRI writeMBR() : success | partitionSectors
     debug("  MBR buf addr: ", uhex_long_(@buf))
 
     ' Write MBR to sector 0
-    success := (sd.writeSectorRaw(0, @buf) == sd.SUCCESS)
+    bWritten := (sd.writeSectorRaw(0, @buf) == sd.SUCCESS)
 
-PRI writeVBR() : success
+PRI writeVBR() : bWritten
 ' Write the Volume Boot Record (first sector of partition).
 '
-' @returns success - TRUE if write succeeded, FALSE otherwise
+' @returns bWritten - TRUE if every sector this method writes was written, FALSE otherwise
 
     ' Clear buffer
     bytefill(@buf, 0, sd.SECTOR_SIZE)
@@ -712,12 +719,12 @@ PRI writeVBR() : success
     WORD[@buf + sd.BOOT_SIG_OFFSET] := sd.BOOT_SIGNATURE
 
     ' Write VBR to partition start
-    success := (sd.writeSectorRaw(partitionStart, @buf) == sd.SUCCESS)
+    bWritten := (sd.writeSectorRaw(partitionStart, @buf) == sd.SUCCESS)
 
-PRI writeFSInfo() : success
+PRI writeFSInfo() : bWritten
 ' Write the FSInfo sector with free cluster count and hint.
 '
-' @returns success - TRUE if write succeeded, FALSE otherwise
+' @returns bWritten - TRUE if every sector this method writes was written, FALSE otherwise
 
     ' Clear buffer
     bytefill(@buf, 0, sd.SECTOR_SIZE)
@@ -730,14 +737,14 @@ PRI writeFSInfo() : success
     LONG[@buf + $1FC] := FSINFO_TRAIL_SIG              ' Trail signature (includes $AA55)
 
     ' Write FSInfo to sector 1 of partition
-    success := (sd.writeSectorRaw(partitionStart + FSINFO_SECTOR_OFFSET, @buf) == sd.SUCCESS)
+    bWritten := (sd.writeSectorRaw(partitionStart + FSINFO_SECTOR_OFFSET, @buf) == sd.SUCCESS)
 
-PRI writeBackupBoot() : success
+PRI writeBackupBoot() : bWritten
 ' Write backup VBR and FSInfo to sectors 6 and 7 of partition.
 '
-' @returns success - TRUE if writes succeeded, FALSE otherwise
+' @returns bWritten - TRUE if every sector this method writes was written, FALSE otherwise
 
-    success := false
+    bWritten := false
 
     ' Re-create VBR in buffer
     writeVBR()
@@ -746,16 +753,16 @@ PRI writeBackupBoot() : success
     if sd.writeSectorRaw(partitionStart + BACKUP_VBR_OFFSET, @buf) >= 0
         ' Write backup FSInfo
         writeFSInfo()
-        success := (sd.writeSectorRaw(partitionStart + BACKUP_VBR_OFFSET + FSINFO_SECTOR_OFFSET, @buf) == sd.SUCCESS)
+        bWritten := (sd.writeSectorRaw(partitionStart + BACKUP_VBR_OFFSET + FSINFO_SECTOR_OFFSET, @buf) == sd.SUCCESS)
 
-PRI initFAT(fatStart) : success | ok, sector, remaining, batch, written
+PRI initFAT(fatStart) : bWritten | ok, sector, remaining, batch, sectorsWritten
 ' Initialize a FAT table with media type and root cluster.
 ' Uses CMD25 multi-sector writes in 64-sector batches for ~5.5x speedup.
 '
 ' @param fatStart - Starting sector of the FAT
-' @returns success - TRUE if all sectors written, FALSE otherwise
+' @returns bWritten - TRUE if every sector this method writes was written, FALSE otherwise
 
-    success := false
+    bWritten := false
 
     ' Clear buffer
     bytefill(@buf, 0, sd.SECTOR_SIZE)
@@ -774,21 +781,21 @@ PRI initFAT(fatStart) : success | ok, sector, remaining, batch, written
         remaining := sectorsPerFat - 1
         repeat while remaining > 0 and ok
             batch := remaining <# MULTI_BATCH_SIZE                               ' Clamp to 64 or remainder
-            written := sd.writeSectorsRaw(fatStart + sector, batch, @zeroBuf)
-            if written <> batch
-                debug("  FAT batch write FAILED at sector ", udec_(sector), " wrote ", udec_(written), "/", udec_(batch))
+            sectorsWritten := sd.writeSectorsRaw(fatStart + sector, batch, @zeroBuf)
+            if sectorsWritten <> batch
+                debug("  FAT batch write FAILED at sector ", udec_(sector), " wrote ", udec_(sectorsWritten), "/", udec_(batch))
                 ok := false
                 quit
             if (sector & $FF) == 0 or remaining <= batch
                 debug("  Progress: ", udec_(sector + batch), "/", udec_(sectorsPerFat))
             sector += batch
             remaining -= batch
-        success := ok
+        bWritten := ok
 
-PRI initRootDirectory() : success | written
+PRI initRootDirectory() : bWritten | sectorsWritten
 ' Initialize the root directory cluster with volume label entry.
 '
-' @returns success - TRUE if all sectors written, FALSE otherwise
+' @returns bWritten - TRUE if every sector this method writes was written, FALSE otherwise
 
     ' Clear buffer
     bytefill(@buf, 0, sd.SECTOR_SIZE)
@@ -811,18 +818,18 @@ PRI initRootDirectory() : success | written
     LONG[@buf + sd.DE_FILESIZE_OFFSET] := 0        ' File size (0 for volume label)
 
     ' Write first sector of root directory
-    success := false
+    bWritten := false
     if sd.writeSectorRaw(dataStart, @buf) >= 0
         ' Clear remaining sectors of root cluster using CMD25 batch write
         ' zeroBuf is zero-initialized by Spin2 VAR section; max 63 sectors fits in 32 KB
         if sectorsPerCluster > 1
-            written := sd.writeSectorsRaw(dataStart + 1, sectorsPerCluster - 1, @zeroBuf)
-            if written == sectorsPerCluster - 1
-                success := true
+            sectorsWritten := sd.writeSectorsRaw(dataStart + 1, sectorsPerCluster - 1, @zeroBuf)
+            if sectorsWritten == sectorsPerCluster - 1
+                bWritten := true
             else
-                debug("  Root dir batch write FAILED: wrote ", udec_(written), "/", udec_(sectorsPerCluster - 1))
+                debug("  Root dir batch write FAILED: wrote ", udec_(sectorsWritten), "/", udec_(sectorsPerCluster - 1))
         else
-            success := true
+            bWritten := true
 
 PRI showWriteDiag() | wResult, wR1, wDresp, wSector
 ' Display write diagnostic info from driver after a write failure.

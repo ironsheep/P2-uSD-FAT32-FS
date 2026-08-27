@@ -26,9 +26,19 @@ echo "compiler: $(pnut-ts --version 2>&1 | head -1)"
 echo ""
 
 pass=0; fail=0; failed=""
+# COVERAGE NOTE, 2026-08-27 (task #124's Tier 2 audit). This glob used to stop at
+# EXAMPLES, so the six SHIPPING top-level programs in src/UTILS -- SD_card_identify,
+# SD_card_characterize, SD_performance_benchmark, SD_format_card, SD_FAT32_audit,
+# SD_FAT32_fsck -- and SD_demo_shell were compiled by NOTHING. A tree-wide rename
+# pass renamed signatures inside all seven and the matrix still reported green,
+# which is the exact hole the header above says this script exists to close.
+# Every file in src/UTILS and src/DEMO compiles standalone, so both directories are
+# globbed whole rather than by a top-level-program list that would drift.
 for f in "$ROOT"/diagnostic-tests/*.spin2 \
          "$ROOT"/src/regression-tests/SD_RT_*.spin2 \
-         "$ROOT"/src/EXAMPLES/*.spin2; do
+         "$ROOT"/src/EXAMPLES/*.spin2 \
+         "$ROOT"/src/UTILS/*.spin2 \
+         "$ROOT"/src/DEMO/*.spin2; do
     [[ -f "$f" ]] || continue
     d="$(dirname "$f")"; b="$(basename "$f")"
     rel() { python3 -c "import os;print(os.path.relpath('$1','$d'))"; }

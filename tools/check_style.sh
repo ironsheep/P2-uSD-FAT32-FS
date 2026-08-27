@@ -53,23 +53,24 @@ GREEN=$'\033[0;32m'; RED=$'\033[0;31m'; YELLOW=$'\033[1;33m'; CYAN=$'\033[0;36m'
 # SD_buffer_alignment_sweep.spin2 was written with two Rule 2.1 violations copied from
 # SD_tx_phase_shmoo.spin2. Style is a property of the language, not of the audience.
 #
-# GRACE PERIOD, ends at the next release's checklist section 2. Findings OUTSIDE src/
-# report as DEBT and do NOT gate, so widening the scope cannot retroactively fail the
-# v1.7.0 tree that was already certified green under the old scope. Run with --strict
-# to make them gate. RELEASE-CHECKLIST section 2 carries the instruction to run
-# --strict next cycle, clear the debt, and then delete this grace path entirely.
-STRICT=0
+# GRACE PERIOD RETIRED at v1.8.0 -- task #124, 2026-08-27. It existed so that widening the
+# scope on 2026-08-13 could not retroactively fail the v1.7.0 tree, already certified green
+# under the narrower scope: findings outside src/ reported as non-gating DEBT until the debt
+# was cleared. IT IS CLEARED. The whole tree reached zero, so every tracked .spin2 now gates
+# identically wherever it lives and the DEBT-versus-gate distinction no longer exists.
+# --strict is kept as an accepted no-op because it is now the only behaviour, and older notes,
+# transcripts and checklists still name it.
 case "${1:-}" in
     "")         ;;
-    --strict)   STRICT=1 ;;
+    --strict)   ;;   # no-op: strict IS the behaviour now. Retained so old invocations work.
     -h|--help)
         echo "Usage: $0 [--strict]"
         echo ""
         echo "  Tier 1 style audit over every tracked .spin2 file."
+        echo "  EVERY finding gates, wherever the file lives."
         echo ""
-        echo "  (no flag)  Findings outside src/ report as DEBT and do not gate."
-        echo "             Grace period; ends at the next release (checklist section 2)."
-        echo "  --strict   Every finding gates, wherever the file lives."
+        echo "  --strict   Accepted and ignored. The grace period it opted out of was"
+        echo "             retired at v1.8.0; strict is now the only behaviour."
         echo ""
         echo "  Exit: 0 = no FAIL findings, 1 = at least one FAIL."
         exit 0 ;;
@@ -86,30 +87,17 @@ if [[ ${#FILES[@]} -eq 0 ]]; then
     exit 0
 fi
 
-gated=0
-for f in "${FILES[@]}"; do [[ "$f" == src/* ]] && gated=$((gated + 1)); done
-
 fails=0
 reviews=0
-debt=0
 
-# A finding is DEBT (non-gating) only when the grace period is in force AND it names a
-# .spin2 outside src/. Doc-fragment findings carry .md paths and are unaffected -- they
-# gate exactly as before.
+# Every finding gates, wherever the file lives. There is no DEBT class any more.
 fail() {
-    if [[ $STRICT -eq 0 && "$1" == *.spin2 && "$1" != src/* ]]; then
-        printf "  ${YELLOW}DEBT${NC}    %-52s %s\n" "$1" "$2"; debt=$((debt + 1)); return
-    fi
     printf "  ${RED}FAIL${NC}    %-52s %s\n" "$1" "$2"; fails=$((fails + 1))
 }
 review() { printf "  ${YELLOW}REVIEW${NC}  %-52s %s\n" "$1" "$2"; reviews=$((reviews + 1)); }
 
 echo ""
-if [[ $STRICT -eq 1 ]]; then
-    echo -e "${CYAN}Spin2 style audit — ${#FILES[@]} tracked .spin2 files (STRICT: all gate)${NC}"
-else
-    echo -e "${CYAN}Spin2 style audit — ${#FILES[@]} tracked .spin2 files (${gated} under src/ gate; the rest report as DEBT)${NC}"
-fi
+echo -e "${CYAN}Spin2 style audit — ${#FILES[@]} tracked .spin2 files (all gate)${NC}"
 echo ""
 
 # --- Rule 1.1: ASCII only -------------------------------------------------------
@@ -151,7 +139,7 @@ for f in "${FILES[@]}"; do
         }' "$f" 2>/dev/null | head -3)
     [[ -n "$hits" ]] && fail "$f" "illegal non-ASCII: $(echo "$hits" | tr '\n' ' ')"
 done
-[[ $fails -eq 0 && $debt -eq 0 ]] && echo -e "  ${GREEN}ASCII throughout, apart from box-drawing diagrams in comments.${NC}"
+[[ $fails -eq 0 ]] && echo -e "  ${GREEN}ASCII throughout, apart from box-drawing diagrams in comments.${NC}"
 
 # --- Rule 1.8: @"" is invalid ---------------------------------------------------
 echo ""
@@ -396,18 +384,8 @@ fi
 # --- summary -------------------------------------------------------------------
 
 echo ""
-if [[ $debt -gt 0 ]]; then
-    echo ""
-    echo -e "${YELLOW}${debt} DEBT finding(s) outside src/${NC} — non-gating this cycle."
-    echo "  Scope widened 2026-08-13; these predate the widening or were written under it."
-    echo "  At the next release's checklist section 2: run ./check_style.sh --strict,"
-    echo "  clear every finding, then delete the grace path from this script."
-fi
-
-if [[ $fails -eq 0 && $reviews -eq 0 && $debt -eq 0 ]]; then
+if [[ $fails -eq 0 && $reviews -eq 0 ]]; then
     echo -e "${GREEN}Conformant on every mechanical rule.${NC}"
-elif [[ $fails -eq 0 && $reviews -eq 0 ]]; then
-    echo -e "${GREEN}src/ conformant on every mechanical rule.${NC} ${YELLOW}${debt} finding(s) outside src/ carried as debt.${NC}"
 elif [[ $fails -eq 0 ]]; then
     echo -e "${GREEN}No FAIL findings.${NC} ${YELLOW}${reviews} REVIEW item(s) — a judgement call, see notes above.${NC}"
 else

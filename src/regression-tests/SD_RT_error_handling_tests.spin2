@@ -80,7 +80,7 @@ mbr_buf         BYTE    0[sd.SECTOR_SIZE]
 readBuffer      BYTE    0[64]
 readBuffer_guard BYTE   0[16]
 
-PUB go() | result, handle, h1, h2, h3, h4, h5, hDir, bytesRead, bytesWritten
+PUB go() | status, handle, hndl1, hndl2, hndl3, hndl4, hndl5, hDir, bytesRead, bytesWritten
 '' Main entry point for error handling regression tests
 ''
 '' Tests error conditions and edge cases for the SD card driver
@@ -91,8 +91,8 @@ PUB go() | result, handle, h1, h2, h3, h4, h5, hDir, bytesRead, bytesWritten
     debug("==============================================")
 
     ' Mount the card first
-    result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    ifnot utils.requireSetup(result == 0, @"SETUP: mount SD card")
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")
         debug("ERROR: Could not mount SD card!")
         utils.ShowTestEndCounts()
         debug("END_SESSION")
@@ -127,8 +127,9 @@ PUB go() | result, handle, h1, h2, h3, h4, h5, hDir, bytesRead, bytesWritten
     ' ----------------------------------
     utils.startTestGroup(@"File State Errors")
 
-    ' Test: Read/write/seek on invalid handle returns E_INVALID_HANDLE
-    ' (This complements the multihandle tests but focuses on closed handles)
+    ' EXPECTED ERROR: 99 is outside the handle pool and was never opened, so the
+    ' handle validation must reject it before any I/O. This complements the
+    ' multihandle tests, which cover the closed-handle and in-use cases.
     utils.startTest(@"readHandle() on never-opened handle returns error")
     bytesRead := sd.readHandle(99, @readBuffer, 10)
     utils.evaluateSingleValue(bytesRead, @"readHandle(99)", sd.E_INVALID_HANDLE)
@@ -165,21 +166,24 @@ PUB go() | result, handle, h1, h2, h3, h4, h5, hDir, bytesRead, bytesWritten
     ' Test: Create directory that already exists returns error
     utils.startTest(@"newDirectory() on existing directory fails")
     ' Create directory first time - should succeed
-    result := sd.newDirectory(@testdir1)
-    debug("  First newDirectory: ", sdec_(result))
+    status := sd.newDirectory(@testdir1)
+    debug("  First newDirectory: ", sdec_(status))
     ' Try to create same directory again - should fail
-    result := sd.newDirectory(@testdir1)
-    debug("  Second newDirectory: ", sdec_(result))
-    ' newDirectory returns boolean, not error code
-    utils.evaluateSingleValue(result, @"second newDirectory()", sd.E_FILE_EXISTS)
+    status := sd.newDirectory(@testdir1)
+    debug("  Second newDirectory: ", sdec_(status))
+    ' EXPECTED ERROR: the name already exists as a directory, so the second create
+    ' must be refused. newDirectory() returns a status code (SUCCESS or a negative
+    ' error), never a boolean -- E_FILE_EXISTS is the specific refusal.
+    utils.evaluateSingleValue(status, @"second newDirectory()", sd.E_FILE_EXISTS)
 
-    ' Test: Create file in non-existent directory
-    ' NOTE: This tests path handling - trying to create "NONEXIST/FILE.TXT"
-    ' The driver may not support path syntax - documenting behavior
+    ' EXPECTED ERROR: NONEXIST is pre-cleaned above, so there is no such directory
+    ' and the cd must report E_FILE_NOT_FOUND. That refusal is what makes creating
+    ' a file "in" a non-existent directory impossible in the first place -- this
+    ' test does not itself call createFileNew(); the bad-parent create path is
+    ' covered by the Path Safety group below.
     utils.startTest(@"createFileNew() in non-existent dir behavior")
-    ' First try to cd to non-existent directory
-    result := sd.changeDirectory(@testdir2)
-    utils.evaluateSingleValue(result, @"cd to non-existent dir", sd.E_FILE_NOT_FOUND)
+    status := sd.changeDirectory(@testdir2)
+    utils.evaluateSingleValue(status, @"cd to non-existent dir", sd.E_FILE_NOT_FOUND)
     ' Defensive: if that cd unexpectedly SUCCEEDED, every remaining test would run
     ' inside NONEXIST while its name claims root. Cost is one no-op call.
     sd.changeDirectory(@rootPath)
@@ -197,72 +201,72 @@ PUB go() | result, handle, h1, h2, h3, h4, h5, hDir, bytesRead, bytesWritten
     sd.deleteFile(@testfile5)
 
     ' Create test files for handle tests
-    h1 := sd.createFileNew(@testfile1)
-    if h1 >= 0
-        sd.writeHandle(h1, @"File1", 5)
-        sd.closeFileHandle(h1)
-    h1 := sd.createFileNew(@testfile2)
-    if h1 >= 0
-        sd.writeHandle(h1, @"File2", 5)
-        sd.closeFileHandle(h1)
-    h1 := sd.createFileNew(@testfile3)
-    if h1 >= 0
-        sd.writeHandle(h1, @"File3", 5)
-        sd.closeFileHandle(h1)
-    h1 := sd.createFileNew(@testfile4)
-    if h1 >= 0
-        sd.writeHandle(h1, @"File4", 5)
-        sd.closeFileHandle(h1)
-    h1 := sd.createFileNew(@testfile5)
-    if h1 >= 0
-        sd.writeHandle(h1, @"File5", 5)
-        sd.closeFileHandle(h1)
+    hndl1 := sd.createFileNew(@testfile1)
+    if hndl1 >= 0
+        sd.writeHandle(hndl1, @"File1", 5)
+        sd.closeFileHandle(hndl1)
+    hndl1 := sd.createFileNew(@testfile2)
+    if hndl1 >= 0
+        sd.writeHandle(hndl1, @"File2", 5)
+        sd.closeFileHandle(hndl1)
+    hndl1 := sd.createFileNew(@testfile3)
+    if hndl1 >= 0
+        sd.writeHandle(hndl1, @"File3", 5)
+        sd.closeFileHandle(hndl1)
+    hndl1 := sd.createFileNew(@testfile4)
+    if hndl1 >= 0
+        sd.writeHandle(hndl1, @"File4", 5)
+        sd.closeFileHandle(hndl1)
+    hndl1 := sd.createFileNew(@testfile5)
+    if hndl1 >= 0
+        sd.writeHandle(hndl1, @"File5", 5)
+        sd.closeFileHandle(hndl1)
 
     sd.syncDirCache()
 
     ' Test: Handle reuse - open 4, close one, new open reuses slot
     utils.startTest(@"Handle slot reuse after close")
-    h1 := sd.openFileRead(@testfile1)
-    h2 := sd.openFileRead(@testfile2)
-    h3 := sd.openFileRead(@testfile3)
-    h4 := sd.openFileRead(@testfile4)
+    hndl1 := sd.openFileRead(@testfile1)
+    hndl2 := sd.openFileRead(@testfile2)
+    hndl3 := sd.openFileRead(@testfile3)
+    hndl4 := sd.openFileRead(@testfile4)
 
-    utils.evaluateSubBool(h1 >= 0 and h2 >= 0 and h3 >= 0 and h4 >= 0, @"opened 4 files", true)
+    utils.evaluateSubBool(hndl1 >= 0 and hndl2 >= 0 and hndl3 >= 0 and hndl4 >= 0, @"opened 4 files", true)
 
     ' Close handle 1
-    sd.closeFileHandle(h1)
+    sd.closeFileHandle(hndl1)
 
     ' Open another file - should get a handle (reusing slot)
-    h5 := sd.openFileRead(@testfile5)
-    utils.evaluateSubBool(h5 >= 0, @"5th open reused slot", true)
+    hndl5 := sd.openFileRead(@testfile5)
+    utils.evaluateSubBool(hndl5 >= 0, @"5th open reused slot", true)
 
     ' Close all
-    sd.closeFileHandle(h2)
-    sd.closeFileHandle(h3)
-    sd.closeFileHandle(h4)
-    sd.closeFileHandle(h5)
+    sd.closeFileHandle(hndl2)
+    sd.closeFileHandle(hndl3)
+    sd.closeFileHandle(hndl4)
+    sd.closeFileHandle(hndl5)
 
     ' Test: Same file can be open for write AND read simultaneously
     utils.startTest(@"Same file open for write and read simultaneously")
     ' Open for write first
-    h1 := sd.openFileWrite(@testfile1)
-    utils.evaluateSubBool(h1 >= 0, @"open for write", true)
-    debug("  Write handle: ", sdec_(h1))
+    hndl1 := sd.openFileWrite(@testfile1)
+    utils.evaluateSubBool(hndl1 >= 0, @"open for write", true)
+    debug("  Write handle: ", sdec_(hndl1))
 
     ' Now open same file for read - this SHOULD be allowed
-    h2 := sd.openFileRead(@testfile1)
-    debug("  Read handle: ", sdec_(h2))
+    hndl2 := sd.openFileRead(@testfile1)
+    debug("  Read handle: ", sdec_(hndl2))
     ' Reader should see original data (before any new writes)
-    if h2 >= 0
+    if hndl2 >= 0
         utils.evaluateSubBool(true, @"read handle obtained", true)
-        sd.closeFileHandle(h2)
+        sd.closeFileHandle(hndl2)
     else
         ' Document if driver doesn't allow this
         debug("  NOTE: Driver doesn't allow read while write-open")
-        utils.evaluateSubBool(h2 == sd.E_FILE_ALREADY_OPEN, @"error is E_FILE_ALREADY_OPEN", true)
+        utils.evaluateSubBool(hndl2 == sd.E_FILE_ALREADY_OPEN, @"error is E_FILE_ALREADY_OPEN", true)
 
-    if h1 >= 0
-        sd.closeFileHandle(h1)
+    if hndl1 >= 0
+        sd.closeFileHandle(hndl1)
 
     ' ----------------------------------
     ' TEST GROUP: Path Safety (MBR corruption guard)
@@ -270,9 +274,14 @@ PUB go() | result, handle, h1, h2, h3, h4, h5, hDir, bytesRead, bytesWritten
     utils.startTestGroup(@"Path Safety")
 
     ' Test: newDirectory() with non-existent parent must not corrupt MBR
-    ' BUG: when searchDirectory("NOEXIST/CHILD") fails because "NOEXIST"
-    '       doesn't exist, entry_address stays 0. do_newdir then writes
-    '       a directory entry to sector 0 (MBR), corrupting the partition table.
+    ' REGRESSION GUARD for a defect that IS FIXED -- do not read the paragraph below
+    ' as current behaviour. It once went: searchDirectory("NOEXIST/CHILD") fails
+    ' because "NOEXIST" does not exist, entry_address stays 0, and do_newdir wrote a
+    ' directory entry to sector 0 (the MBR), corrupting the partition table.
+    ' do_newdir now refuses on entry_address == 0 and returns E_DIR_FULL when the
+    ' directory is full or E_FILE_NOT_FOUND when the path is bad (v1.8.0 split those
+    ' two apart). This test asserts the refusal AND re-reads the MBR as an
+    ' independent witness that nothing was written.
     utils.startTest(@"newDirectory() with bad parent path preserves MBR")
 
     ' Read MBR before the test -- save signature as ground truth
@@ -280,9 +289,9 @@ PUB go() | result, handle, h1, h2, h3, h4, h5, hDir, bytesRead, bytesWritten
     utils.evaluateSubValue(WORD[@mbr_buf + sd.BOOT_SIG_OFFSET], @"MBR sig before", sd.BOOT_SIGNATURE)
 
     ' Attempt to create directory with non-existent parent
-    result := sd.newDirectory(@badPath1)
-    debug("  newDirectory(NOEXIST/CHILD) returned ", sdec_(result))
-    utils.evaluateSubValue(result, @"newDirectory(bad path)", sd.E_FILE_NOT_FOUND)
+    status := sd.newDirectory(@badPath1)
+    debug("  newDirectory(NOEXIST/CHILD) returned ", sdec_(status))
+    utils.evaluateSubValue(status, @"newDirectory(bad path)", sd.E_FILE_NOT_FOUND)
 
     ' Re-read MBR -- signature MUST still be intact
     sd.readSectorRaw(0, @mbr_buf)
@@ -329,16 +338,16 @@ PUB go() | result, handle, h1, h2, h3, h4, h5, hDir, bytesRead, bytesWritten
     utils.startTest(@"tellHandle on dir handle returns error")
     hDir := sd.openDirectory(@".")
     if hDir >= 0
-        result := sd.tellHandle(hDir)
-        utils.evaluateSingleValue(result, @"tellHandle(dirH)", sd.E_NOT_A_DIR_HANDLE)
+        status := sd.tellHandle(hDir)
+        utils.evaluateSingleValue(status, @"tellHandle(dirH)", sd.E_NOT_A_DIR_HANDLE)
         sd.closeDirectoryHandle(hDir)
 
     ' Test: fileSizeHandle on dir handle returns E_NOT_A_DIR_HANDLE
     utils.startTest(@"fileSizeHandle on dir handle returns error")
     hDir := sd.openDirectory(@".")
     if hDir >= 0
-        result := sd.fileSizeHandle(hDir)
-        utils.evaluateSingleValue(result, @"fileSizeHandle(dirH)", sd.E_NOT_A_DIR_HANDLE)
+        status := sd.fileSizeHandle(hDir)
+        utils.evaluateSingleValue(status, @"fileSizeHandle(dirH)", sd.E_NOT_A_DIR_HANDLE)
         sd.closeDirectoryHandle(hDir)
 
     ' Test: eofHandle on dir handle reports TRUE, and ERROR() carries E_NOT_A_DIR_HANDLE.
@@ -348,8 +357,8 @@ PUB go() | result, handle, h1, h2, h3, h4, h5, hDir, bytesRead, bytesWritten
     hDir := sd.openDirectory(@".")
     if hDir >= 0
         utils.setCheckCountPerTest(2)
-        result := sd.eofHandle(hDir)
-        utils.evaluateSubBool(result <> 0, @"eofHandle(dirH) reports TRUE", true)
+        status := sd.eofHandle(hDir)
+        utils.evaluateSubBool(status <> 0, @"eofHandle(dirH) reports TRUE", true)
         utils.evaluateSubValue(sd.ERROR(), @"ERROR() is E_NOT_A_DIR_HANDLE", sd.E_NOT_A_DIR_HANDLE)
         utils.showSubTestResults()
         utils.setCheckCountPerTest(1)
@@ -359,8 +368,8 @@ PUB go() | result, handle, h1, h2, h3, h4, h5, hDir, bytesRead, bytesWritten
     utils.startTest(@"syncHandle on dir handle returns error")
     hDir := sd.openDirectory(@".")
     if hDir >= 0
-        result := sd.syncHandle(hDir)
-        utils.evaluateSingleValue(result, @"syncHandle(dirH)", sd.E_NOT_A_DIR_HANDLE)
+        status := sd.syncHandle(hDir)
+        utils.evaluateSingleValue(status, @"syncHandle(dirH)", sd.E_NOT_A_DIR_HANDLE)
         sd.closeDirectoryHandle(hDir)
 
     ' ----------------------------------
@@ -380,11 +389,14 @@ PUB go() | result, handle, h1, h2, h3, h4, h5, hDir, bytesRead, bytesWritten
         sd.writeHandle(handle, @"File2", 5)
         sd.closeFileHandle(handle)
 
-    ' Test: rename to existing destination returns false
+    ' EXPECTED ERROR: the destination name already exists, so the rename must be
+    ' refused rather than clobbering it. rename() returns a status code, not a
+    ' boolean -- E_FILE_EXISTS is the specific refusal. (The test's own name below
+    ' still says "returns false" and is stale; see the audit record.)
     utils.startTest(@"rename to existing destination returns false")
-    result := sd.rename(@testfile1, @testfile2)
-    debug("  rename(ERTEST1 -> ERTEST2): ", sdec_(result))
-    utils.evaluateSingleValue(result, @"rename to existing", sd.E_FILE_EXISTS)
+    status := sd.rename(@testfile1, @testfile2)
+    debug("  rename(ERTEST1 -> ERTEST2): ", sdec_(status))
+    utils.evaluateSingleValue(status, @"rename to existing", sd.E_FILE_EXISTS)
 
     ' ----------------------------------
     ' TEST GROUP: ERROR() Write-On-Exit Semantics

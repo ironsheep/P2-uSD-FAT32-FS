@@ -35,15 +35,17 @@
      D[24]    = 1 (PLL enable)
      D[23:18] = XDIV - 1   (PLL input divider, 6 bits)
      D[17:8]  = XMUL - 1   (VCO multiplier, 10 bits)
-     D[7:4]   = PPPP       (post divider: 0=/1, 1=/2, 3=/4, 5=/6, ...)
-     D[3:2]   = 01         (15pF caps for 20 MHz crystal)
+     D[7:4]   = PPPP       (post divider: %1111 = /1, %0000 = /2, %0001 = /4, ...)
+     D[3:2]   = %10        (15pF caps for 20 MHz crystal)
      D[1:0]   = 11         (PLL source)
 
    Each entry chooses XDIV and XMUL so VCO equals target (post=1), keeping
    VCO at or below the P2's ~350 MHz absolute max so the PLL stays in spec.
 
-   The test runs writeSectorsRaw(8) + readSectorsRaw(8) and checks data integrity.
-   This is the exact operation that fails at 270 MHz.
+   Each cell runs two legs and checks data integrity on both:
+     1. writeSectorRaw  + readSectorRaw                  (single-block / CMD24)
+     2. writeSectorsRaw + readSectorsRaw of TEST_COUNT    (multi-block / CMD25)
+   The multi-block leg is the exact operation that fails at 270 MHz.
 
 ================================================================================================= }}
 
@@ -87,6 +89,12 @@ CON
     ' Test mode selectors for runSweepPass()
     #0, MODE_C, MODE_A, MODE_B
 
+    ' Per-cell outcome recorded in results_c / results_a / results_b:
+    '  RSLT_UNTESTED - cell was skipped or never reached
+    '  RSLT_PASS     - both legs verified byte-for-byte
+    '  RSLT_FAIL     - one or both legs mismatched, or the API call failed
+    #0, RSLT_UNTESTED, RSLT_PASS, RSLT_FAIL
+
 ' Enable full driver features for this utility
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_ALL
@@ -126,8 +134,9 @@ DAT
                     byte    6, 6, 6, 6, 6, 6, 6   ' 255-300 range
                     byte    7, 7, 7, 7, 7, 7      ' 305, 310, 320, 330, 340, 350
 
-    ' Results storage per mode: 0=untested, 1=PASS, 2=FAIL
-    '   C = no-fix: SPI hp set at boot mount, drifts as sysclk rises (SPI overclocks)
+    ' Results storage per mode: see RSLT_* above
+    '   C = host runtime timing: debugOnClockChange() after each clkset recomputes
+    '       spi_period / MISO sample mode / thresholds WITHOUT re-initializing the card
     '   A = sysclk isolation: setSPISpeed(25 MHz) after each clkset
     '   B = full remount: unmount + mount at this sysclk (driver picks fresh hp)
     results_c       byte    0[FREQ_COUNT]
@@ -142,9 +151,16 @@ VAR
     LONG    pass_count
     LONG    fail_count
 
-PUB go() | result, freq_idx, test_freq, errors, hp, lbl_c, lbl_a, lbl_b
+PUB go() | freq_idx, test_freq, hp, lbl_c, lbl_a, lbl_b
 '' Main entry point - runs sysclk frequency sweep test.
 '' Dynamically changes sysclk to find where streamer timing fails.
+''
+' @local freq_idx - Index into freq_table / hp_table while printing the summary
+' @local test_freq - Frequency in Hz at freq_idx
+' @local hp - Expected SPI half-period at freq_idx
+' @local lbl_c - Pointer to the Mode C result label for freq_idx
+' @local lbl_a - Pointer to the Mode A result label for freq_idx
+' @local lbl_b - Pointer to the Mode B result label for freq_idx
 
     debug(" ")
     debug("============================================================")
@@ -242,9 +258,9 @@ PRI runSweepPass(results_ptr, mode) | freq_idx, test_freq, hp, errors, mount_sta
 ' Run one mode's full sweep across all frequencies.
 '
 ' Each pass is self-contained: boots at 200 MHz, mounts once at 200 MHz, then
-' for each target sysclk applies the mode-specific action and runs writeSectorsRaw
-' + readSectorsRaw + verify. This isolates each mode's semantics so Mode C truly
-' tests "stale boot-mount hp" without interference from Mode B remounts.
+' for each target sysclk applies the mode-specific action and runs both the
+' single-block and multi-block legs. This isolates each mode's semantics so Mode C
+' sees only its own debugOnClockChange() retimings, with no Mode B remount in between.
 '
 ' @param results_ptr - Address of byte array to record results in
 ' @param mode        - MODE_C, MODE_A, or MODE_B
@@ -277,7 +293,7 @@ PRI runSweepPass(results_ptr, mode) | freq_idx, test_freq, hp, errors, mount_sta
                 ' Returns 0 on success or E_BAD_RESPONSE if worker is busy.
                 if sd.debugOnClockChange() <> 0
                     debug("    Mode C: debugOnClockChange aborted (worker busy)")
-                    byte[results_ptr][freq_idx] := 2
+                    byte[results_ptr][freq_idx] := RSLT_FAIL
                     fail_count++
                     next
             MODE_A:
@@ -287,7 +303,7 @@ PRI runSweepPass(results_ptr, mode) | freq_idx, test_freq, hp, errors, mount_sta
                 mount_status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
                 if mount_status < 0
                     debug("    Mode B mount FAILED (", udec_(mount_status), ")")
-                    byte[results_ptr][freq_idx] := 2
+                    byte[results_ptr][freq_idx] := RSLT_FAIL
                     fail_count++
                     next
 
@@ -301,21 +317,21 @@ PRI recordPassResult(results_ptr, freq_idx, errors)
 ' Record a per-pass test result and bump global counters.
 
     if errors == 0
-        byte[results_ptr][freq_idx] := 1
+        byte[results_ptr][freq_idx] := RSLT_PASS
         debug("    -> PASS")
         pass_count++
     else
-        byte[results_ptr][freq_idx] := 2
+        byte[results_ptr][freq_idx] := RSLT_FAIL
         debug("    -> FAIL: ", udec_(errors), " byte errors")
         fail_count++
 
 
 PRI resultLabel(code) : label_ptr
-' Map a result code (0=untested, 1=PASS, 2=FAIL) to a printable label.
+' Map a RSLT_* result code to a printable label.
 
     case code
-        1:     label_ptr := @str_pass
-        2:     label_ptr := @str_fail
+        RSLT_PASS: label_ptr := @str_pass
+        RSLT_FAIL: label_ptr := @str_fail
         other: label_ptr := @str_skip
 
 
@@ -477,11 +493,11 @@ PRI analyzeBoundaries() | idx, prev_result, curr_result, prev_freq, curr_freq, p
         curr_hp := byte[@hp_table][idx]
 
         if prev_result <> curr_result and prev_result > 0 and curr_result > 0
-            if prev_result == 1 and curr_result == 2
+            if prev_result == RSLT_PASS and curr_result == RSLT_FAIL
                 debug("  PASS->FAIL boundary: ", udec_(prev_freq), "-", udec_(curr_freq), " MHz")
                 if prev_hp <> curr_hp
                     debug("    (hp boundary: ", udec_(prev_hp), "->", udec_(curr_hp), ")")
-            elseif prev_result == 2 and curr_result == 1
+            elseif prev_result == RSLT_FAIL and curr_result == RSLT_PASS
                 debug("  FAIL->PASS boundary: ", udec_(prev_freq), "-", udec_(curr_freq), " MHz")
                 if prev_hp <> curr_hp
                     debug("    (hp boundary: ", udec_(prev_hp), "->", udec_(curr_hp), ")")

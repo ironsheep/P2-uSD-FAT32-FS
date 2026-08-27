@@ -81,7 +81,7 @@ worker_stacks   LONG    0[NUM_WORKER_COGS * STACK_SIZE]
 
 ' Read buffers for worker cog (separate from stack)
 worker_buf      BYTE    0[64]
-worker_buf_guard BYTE   0[16]
+worker_buf_guard BYTE   0[utils.GUARD_SIZE]
 
 ' Worker status and results (shared between cogs)
 worker_status   LONG    0[NUM_WORKER_COGS]
@@ -97,13 +97,13 @@ launched_cogs   LONG    0[NUM_WORKER_COGS]
 
 ' Main cog read buffer
 main_buf        BYTE    0[64]
-main_buf_guard  BYTE    0[16]
+main_buf_guard  BYTE    0[utils.GUARD_SIZE]
 
 ' Current test phase -- tells worker which test to run
 test_phase      LONG    0
 
 
-PUB go() | result
+PUB go() | status
 '' Main entry point -- runs per-cog CWD isolation tests.
 
     debug(" ")
@@ -119,8 +119,8 @@ PUB go() | result
     launched_cogs[0] := -1
 
     ' Mount the filesystem
-    result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    ifnot utils.requireSetup(result == 0, @"SETUP: mount SD card")
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")
         debug("ERROR: Could not mount SD card - aborting CWD tests!")
         utils.ShowTestEndCounts()
         debug("END_SESSION")
@@ -156,9 +156,9 @@ PUB go() | result
     ' ----------------------------------
     cleanupTestDirectories()
 
-    result := sd.unmount()
-    if result < 0
-        debug("WARNING: unmount() returned ", sdec_(result))
+    status := sd.unmount()
+    if status < 0
+        debug("WARNING: unmount() returned ", sdec_(status))
 
     utils.ShowTestEndCounts()
 
@@ -333,7 +333,6 @@ PRI runTest3_BothCogsCreateFiles() | handle, bytesRead
     utils.evaluateSubBool(worker_status[0] == STATUS_PASS, @"worker created COG1 in its CWD", true)
     utils.evaluateSubValue(worker_errors[0], @"worker error count", 0)
 
-    ' No need for separate showSubTestResults -- evaluateSubBool tracks it
     utils.showSubTestResults()
 
     ' Clean up created files
@@ -440,46 +439,46 @@ PRI runTest5_CwdIsolationOnReset() | handle
 ' WORKER COG METHODS
 ' ═══════════════════════════════════════════════════════════════════════════
 
-PRI workerTestDispatch(worker_id)
+PRI workerTestDispatch(workerIdx)
     ' Worker cog dispatcher -- routes to correct test based on test_phase
     '
-    ' @param worker_id - Worker identifier (always 0 for this suite)
+    ' @param workerIdx - Worker identifier (always 0 for this suite)
 
     ' Wait for barrier
     repeat until sync_barrier <> 0
 
     case test_phase
-        1: workerTest1(worker_id)
-        2: workerTest2(worker_id)
-        3: workerTest3(worker_id)
-        4: workerTest4(worker_id)
-        5: workerTest5(worker_id)
+        1: workerTest1(workerIdx)
+        2: workerTest2(workerIdx)
+        3: workerTest3(workerIdx)
+        4: workerTest4(workerIdx)
+        5: workerTest5(workerIdx)
 
 
-PRI workerTest1(worker_id) | handle, bytesRead
+PRI workerTest1(workerIdx) | handle, bytesRead
     ' Worker for Test 1: cd to CWDTEST2, read FILE_B.TXT
     sd.changeDirectory(@dirName2)
     sync_barrier2 := 1    ' Signal cd complete
 
     handle := sd.openFileRead(@fileNameB)
-    worker_result[worker_id] := handle
+    worker_result[workerIdx] := handle
 
     if handle >= 0
         bytefill(@worker_buf, 0, 64)
         bytesRead := sd.readHandle(handle, @worker_buf, 4)
         sd.closeFileHandle(handle)
-        worker_status[worker_id] := STATUS_PASS
+        worker_status[workerIdx] := STATUS_PASS
     else
-        worker_status[worker_id] := STATUS_FAIL
+        worker_status[workerIdx] := STATUS_FAIL
 
 
-PRI workerTest2(worker_id)
+PRI workerTest2(workerIdx)
     ' Worker for Test 2: just cd to CWDTEST2 and report success
     sd.changeDirectory(@dirName2)
-    worker_status[worker_id] := STATUS_PASS
+    worker_status[workerIdx] := STATUS_PASS
 
 
-PRI workerTest3(worker_id) | handle
+PRI workerTest3(workerIdx) | handle
     ' Worker for Test 3: cd to CWDTEST2, create COG1.TXT
     sd.changeDirectory(@dirName2)
     sync_barrier2 := 1    ' Signal cd complete
@@ -488,13 +487,13 @@ PRI workerTest3(worker_id) | handle
     if handle >= 0
         sd.writeHandle(handle, @contentCog1, strsize(@contentCog1))
         sd.closeFileHandle(handle)
-        worker_status[worker_id] := STATUS_PASS
+        worker_status[workerIdx] := STATUS_PASS
     else
-        worker_errors[worker_id]++
-        worker_status[worker_id] := STATUS_FAIL
+        worker_errors[workerIdx]++
+        worker_status[workerIdx] := STATUS_FAIL
 
 
-PRI workerTest4(worker_id) | handle, iter
+PRI workerTest4(workerIdx) | handle, iter
     ' Worker for Test 4: cd to CWDTEST2, do 10 create/delete cycles, verify CWD
     sd.changeDirectory(@dirName2)
     sync_barrier2 := 1    ' Signal cd complete
@@ -517,12 +516,12 @@ PRI workerTest4(worker_id) | handle, iter
     if handle >= 0
         sd.closeFileHandle(handle)
         sd.deleteFile(@verifyFile)
-        worker_status[worker_id] := STATUS_PASS
+        worker_status[workerIdx] := STATUS_PASS
     else
-        worker_status[worker_id] := STATUS_FAIL
+        worker_status[workerIdx] := STATUS_FAIL
 
 
-PRI workerTest5(worker_id)
+PRI workerTest5(workerIdx)
     ' Worker for Test 5: cd to CWDTEST2, wait, then cd to root
     sd.changeDirectory(@dirName2)
     sync_barrier2 := 1    ' Signal cd complete
@@ -532,23 +531,23 @@ PRI workerTest5(worker_id)
 
     ' Reset to root
     sd.changeDirectory(@rootPath)
-    worker_status[worker_id] := STATUS_PASS
+    worker_status[workerIdx] := STATUS_PASS
 
 
 ' ═══════════════════════════════════════════════════════════════════════════
 ' HELPER METHODS
 ' ═══════════════════════════════════════════════════════════════════════════
 
-PRI bytecomp(pBuf1, pBuf2, count) : bMatch | idx
+PRI bytecomp(pBuf1, pBuf2, byteCount) : bMatch | idx
     ' Compare two byte buffers
     '
     ' @param pBuf1 - Pointer to first buffer
     ' @param pBuf2 - Pointer to second buffer
-    ' @param count - Number of bytes to compare
+    ' @param byteCount - Number of bytes to compare
     ' @returns bMatch - TRUE if all bytes match, FALSE otherwise
 
     bMatch := true
-    repeat idx from 0 to count - 1
+    repeat idx from 0 to byteCount - 1
         if BYTE[pBuf1][idx] <> BYTE[pBuf2][idx]
             bMatch := false
             quit
@@ -575,7 +574,7 @@ PRI launchWorker0()
 PRI waitBarrier2()
     ' Bounded wait for the worker's mid-test barrier. A worker that never
     ' reaches it (launch failed, worker died mid-step) makes this return after
-    ' ~3s instead of hanging the suite; the caller's worker-result checks then
+    ' ~3s instead of hanging the suite; the caller's worker-status checks then
     ' fail by name, and waitForWorkers()/stopWorkerCogs() reap the cog.
 
     repeat BARRIER_TIMEOUT_POLLS
@@ -633,7 +632,7 @@ PRI createTestDirectories() : bOk
     if bOk
         debug("  Test directories created")
 
-PRI seedDirWithFile(pDir, pFile, pContent) : bOk | handle, expected
+PRI seedDirWithFile(pDir, pFile, pContent) : bOk | handle, contentLen
     ' Create one directory, cd into it, and land one fully written seed file.
     '
     ' Postcondition: CWD is root on EVERY exit path, success or failure.
@@ -655,8 +654,8 @@ PRI seedDirWithFile(pDir, pFile, pContent) : bOk | handle, expected
         debug("    FAILED to create ", zstr_(pFile))
         sd.changeDirectory(@rootPath)
         return
-    expected := strsize(pContent)
-    bOk := (sd.writeHandle(handle, pContent, expected) == expected)
+    contentLen := strsize(pContent)
+    bOk := (sd.writeHandle(handle, pContent, contentLen) == contentLen)
     if sd.closeFileHandle(handle) < 0
         bOk := false
     sd.changeDirectory(@rootPath)

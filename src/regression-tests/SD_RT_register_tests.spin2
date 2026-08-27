@@ -6,15 +6,19 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... FEB 2026
-''   Updated.... 12 AUG 2026
+''   Updated.... 26 AUG 2026
 ''
 '' =================================================================================================
 ''
 '' Tests the following APIs:
 ''   - readCSDRaw() - CSD register raw read
+''   - readCIDRaw() / readSCRRaw() / readSDStatusRaw() - the other register reads
 ''   - getReadTimeout() / getWriteTimeout() - timeout values
 ''   - cardSizeSectors() - capacity cross-check
 ''   - getCardMaxSpeed() - TRAN_SPEED cross-check
+''   - getOCR() / getManufacturerID() / eraseBlockSectors() - cached CSD/CID/OCR getters
+''   - checkCMD6Support() - cross-checked against the SCR's SD_SPEC field
+''   - initCardOnly() - every register read above must also serve in MODE_RAW
 ''
 '' =================================================================================================
 
@@ -141,7 +145,9 @@ PUB go() | result, csdVer, tranSpeed, capacity, cardSectors, readTimeout, writeT
 
     ' Test: Capacity matches cardSizeSectors()
     utils.startTest(@"CSD capacity consistent with cardSizeSectors()")
-    ' For CSD v1 (SDHC/SDXC), capacity = (C_SIZE + 1) * 1024 sectors
+    ' CSD_STRUCTURE 1 is "CSD Version 2.0" (SDHC/SDXC) per Physical Layer 5.3.1 --
+    ' csdVer here is the raw field value, not the spec's version number. For that
+    ' layout, capacity = (C_SIZE + 1) * 1024 sectors.
     ifnot bCsdOk
         utils.evaluateBool(false, @"CSD vs cardSizeSectors (CSD was never read)", true)
     elseif csdVer == 1
@@ -184,14 +190,17 @@ PUB go() | result, csdVer, tranSpeed, capacity, cardSectors, readTimeout, writeT
     ' ======================================================================
     utils.startTestGroup(@"Timeout Values")
 
-    ' Test: getReadTimeout() within driver's clamp (1..30000ms)
-    ' SDHC fixed ~100ms; SDSC calculated from CSD TAAC/NSAC, can be much larger.
+    ' Test: getReadTimeout() reports the driver's read-busy ceiling.
+    ' SDHC/SDXC: fixed 100 ms. SDSC: derived from the CSD TAAC/NSAC fields and clamped
+    ' by parseTimeouts() to 100..5000 ms. The range asserted below is deliberately
+    ' looser than either, so it survives a retune; the exact value is decided in the
+    ' driver, not here.
     utils.startTest(@"getReadTimeout() in reasonable range")
     readTimeout := sd.getReadTimeout()
     debug("   Read timeout: ", udec(readTimeout), " ms")
     utils.evaluateRange(readTimeout, @"read timeout ms", 1, 30000)
 
-    ' Test: getWriteTimeout() within driver's clamp (1..30000ms)
+    ' Test: getWriteTimeout() reports the driver's write-busy ceiling.
     ' EVERY CARD CLASS: 1000 ms (WRITE_TIMEOUT_MS), one number rather than two.
     ' The spec fixes 250 for SDHC; the driver has never used it -- 500 previously,
     ' 1000 since 2026-08-26 -- and the SDSC R2W_FACTOR path, which could reach 30 s,

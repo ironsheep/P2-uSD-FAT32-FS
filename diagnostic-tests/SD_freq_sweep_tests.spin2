@@ -1,7 +1,7 @@
 '' =================================================================================================
 ''
 ''   File....... SD_freq_sweep_tests.spin2
-''   Purpose.... Characterize max reliable SPI speed on external header
+''   Purpose.... Characterize max reliable SPI speed on the selected SD socket
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
@@ -10,8 +10,10 @@
 ''
 '' =================================================================================================
 ''
-'' Characterizes the maximum reliable SPI speed on the external SD header
-'' by sweeping 15-25 MHz in 1 MHz steps. At each speed, performs:
+'' Characterizes the maximum reliable SPI speed by sweeping 15-25 MHz in 1 MHz
+'' steps. The default build targets the P2 Edge module slot; build with
+'' -D SD_PINS_EXTERNAL for the external header, which is what this sweep was
+'' originally written to characterize. At each speed, performs:
 ''   Phase 1: 50 single-sector reads (CMD17) with CRC check
 ''   Phase 2: 10 multi-sector reads (CMD18, 8 sectors each)
 ''   Phase 3: 5 write-read-verify round-trips (8 sectors each)
@@ -19,8 +21,9 @@
 '' The write-read-verify is the most demanding test because CMD18
 '' multi-block reads showed bit corruption at 25 MHz on the external header.
 ''
-'' Uses same pragmas as SD_RT_mount_tests (SD_INCLUDE_RAW + SD_INCLUDE_DEBUG)
-'' which are known to produce a binary that works on the external header.
+'' Exports SD_INCLUDE_RAW + SD_INCLUDE_REGISTERS + SD_INCLUDE_SPEED +
+'' SD_INCLUDE_DEBUG -- the pragma set known to produce a binary that works on
+'' the external header.
 ''
 '' =================================================================================================
 
@@ -117,8 +120,8 @@ writeBuffer     byte    0[MULTI_COUNT * sd.SECTOR_SIZE]
 readBackBuffer  byte    0[MULTI_COUNT * sd.SECTOR_SIZE]
 readBackBuffer_guard byte 0[16]
 
-PUB go() | result, speedIdx, testFreq, spiFreq, passCount, failCount, actualHz, hp, p1, p2, p3
-'' Main entry point - characterize max reliable SPI speed on external header.
+PUB go() | status, speedIdx, testFreq, spiFreq, passCount, failCount, actualHz, hp, phase1Pass, phase2Pass, phase3Pass
+'' Main entry point - characterize max reliable SPI speed on the selected SD socket.
 
     debug(" ")
     debug("============================================================")
@@ -131,8 +134,8 @@ PUB go() | result, speedIdx, testFreq, spiFreq, passCount, failCount, actualHz, 
 
     ' Mount card at default speed
     debug("Mounting SD card...")
-    result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    if result < 0
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if status < 0
         debug("FATAL: Failed to mount SD card!")
         debug("END_SESSION")
         return
@@ -166,17 +169,17 @@ PUB go() | result, speedIdx, testFreq, spiFreq, passCount, failCount, actualHz, 
         sd.setSPISpeed(testFreq)
 
         ' Run all three test phases
-        p1 := runSingleReads(speedIdx)
-        p2 := runMultiReads(speedIdx)
-        p3 := runWriteVerify(speedIdx)
+        phase1Pass := runSingleReads(speedIdx)
+        phase2Pass := runMultiReads(speedIdx)
+        phase3Pass := runWriteVerify(speedIdx)
 
-        results[speedIdx] := p1 | (p2 << 1) | (p3 << 2)
+        results[speedIdx] := phase1Pass | (phase2Pass << 1) | (phase3Pass << 2)
 
-        if p1 == 1 and p2 == 1 and p3 == 1
+        if phase1Pass == 1 and phase2Pass == 1 and phase3Pass == 1
             debug("  => ALL PASS")
             passCount++
         else
-            debug("  => FAIL (single=", udec_(p1), " multi=", udec_(p2), " write-verify=", udec_(p3), ")")
+            debug("  => FAIL (single=", udec_(phase1Pass), " multi=", udec_(phase2Pass), " write-verify=", udec_(phase3Pass), ")")
             failCount++
 
     ' Restore to 25 MHz
@@ -198,14 +201,14 @@ PUB go() | result, speedIdx, testFreq, spiFreq, passCount, failCount, actualHz, 
             hp := MIN_HP
         actualHz := clkfreq / (hp * 2)
 
-        p1 := results[speedIdx] & 1
-        p2 := (results[speedIdx] >> 1) & 1
-        p3 := (results[speedIdx] >> 2) & 1
+        phase1Pass := results[speedIdx] & 1
+        phase2Pass := (results[speedIdx] >> 1) & 1
+        phase3Pass := (results[speedIdx] >> 2) & 1
 
         if results[speedIdx] == 7
             debug("  ", udec_(testFreq / 1_000_000), " MHz ", udec_(hp), "   ", udec_(actualHz / 1_000), "      PASS    PASS   PASS      PASS")
         else
-            debug("  ", udec_(testFreq / 1_000_000), " MHz ", udec_(hp), "   ", udec_(actualHz / 1_000), "      ", udec_(p1), "       ", udec_(p2), "      ", udec_(p3), "         FAIL")
+            debug("  ", udec_(testFreq / 1_000_000), " MHz ", udec_(hp), "   ", udec_(actualHz / 1_000), "      ", udec_(phase1Pass), "       ", udec_(phase2Pass), "      ", udec_(phase3Pass), "         FAIL")
 
     debug(" ")
     debug("  ALL PASS: ", udec_(passCount), " speeds, FAIL: ", udec_(failCount), " speeds")
@@ -216,11 +219,11 @@ PUB go() | result, speedIdx, testFreq, spiFreq, passCount, failCount, actualHz, 
     debug("END_SESSION")
 
 
-PRI runSingleReads(speedIdx) : passed | idx, sector, readResult, recvCrc, calcCrc, crcErrors, readErrors
+PRI runSingleReads(speedIdx) : passed | idx, sector, readStatus, recvCrc, calcCrc, crcErrors, readErrors
 ' Phase 1: Single-sector reads (CMD17) with CRC verification.
 '
 ' @param speedIdx - Speed index (for logging)
-' @returns 1 if all reads OK, 0 if errors
+' @returns passed - 1 if all reads OK, 0 if errors
 
     crcErrors := 0
     readErrors := 0
@@ -229,10 +232,10 @@ PRI runSingleReads(speedIdx) : passed | idx, sector, readResult, recvCrc, calcCr
         sector := READ_SECTOR_BASE + (idx // 50)
 
         utils.initGuard(@sectorBuffer_guard)
-        readResult := sd.readSectorRaw(sector, @sectorBuffer)
+        readStatus := sd.readSectorRaw(sector, @sectorBuffer)
         utils.checkGuard(@sectorBuffer_guard, @"sectorBuffer guard")
 
-        if readResult == sd.SUCCESS
+        if readStatus == sd.SUCCESS
             recvCrc := sd.getLastReceivedCRC()
             calcCrc := sd.getLastCalculatedCRC()
             if recvCrc <> calcCrc
@@ -251,11 +254,11 @@ PRI runSingleReads(speedIdx) : passed | idx, sector, readResult, recvCrc, calcCr
     return 1
 
 
-PRI runMultiReads(speedIdx) : passed | idx, sector, multiResult, readErrors
+PRI runMultiReads(speedIdx) : passed | idx, sector, sctrsRead, readErrors
 ' Phase 2: Multi-sector reads (CMD18) - the known failure mode.
 '
 ' @param speedIdx - Speed index (for logging)
-' @returns 1 if all reads OK, 0 if errors
+' @returns passed - 1 if all reads OK, 0 if errors
 
     readErrors := 0
 
@@ -263,13 +266,13 @@ PRI runMultiReads(speedIdx) : passed | idx, sector, multiResult, readErrors
         sector := READ_SECTOR_BASE + (idx * MULTI_COUNT)
 
         utils.initGuard(@multiBuffer_guard)
-        multiResult := sd.readSectorsRaw(sector, MULTI_COUNT, @multiBuffer)
+        sctrsRead := sd.readSectorsRaw(sector, MULTI_COUNT, @multiBuffer)
         utils.checkGuard(@multiBuffer_guard, @"multiBuffer guard")
 
-        if multiResult <> MULTI_COUNT
+        if sctrsRead <> MULTI_COUNT
             readErrors++
             if readErrors <= 2
-                debug("    Multi read returned ", udec_(multiResult), " at sector ", udec_(sector))
+                debug("    Multi read returned ", udec_(sctrsRead), " at sector ", udec_(sector))
 
     debug("  P2-Multi: OK=", udec_(MULTI_READS - readErrors), " errors=", udec_(readErrors))
 
@@ -283,7 +286,7 @@ PRI runWriteVerify(speedIdx) : passed | iter, idx, sector, written, readCt, erro
 ' This is the most demanding test - writes known patterns, reads back, verifies.
 '
 ' @param speedIdx - Speed index (for logging)
-' @returns 1 if all verify OK, 0 if errors
+' @returns passed - 1 if all verify OK, 0 if errors
 
     errors := 0
 

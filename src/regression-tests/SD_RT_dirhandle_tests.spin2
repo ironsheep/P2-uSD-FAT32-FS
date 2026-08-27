@@ -69,9 +69,9 @@ dhContent       BYTE    "Directory handle test content", 0
 
 ' Read buffer
 readBuffer      BYTE    0[256]
-readBuffer_guard BYTE   0[16]
+readBuffer_guard BYTE   0[utils.GUARD_SIZE]
 
-PUB go() | result, h1, h2, h3, h4, h5, hDir, hDir2, pEntry, pName, attrs, entryCount, foundFiles, foundDirs, bytesRead, bFoundSub
+PUB go() | status, hndl1, hndl2, hndl3, hndl4, hndl5, hDir, hDir2, pEntry, pName, attrs, entryCount, foundFiles, foundDirs, bytesRead, bFoundSub
 '' Main entry point for directory handle regression tests
 ''
 '' Tests directory handle enumeration API
@@ -82,8 +82,8 @@ PUB go() | result, h1, h2, h3, h4, h5, hDir, hDir2, pEntry, pName, attrs, entryC
     debug("==============================================")
 
     ' Mount the card first
-    result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    ifnot utils.requireSetup(result == 0, @"SETUP: mount SD card")
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")
         debug("ERROR: Could not mount SD card!")
         utils.ShowTestEndCounts()
         debug("END_SESSION")
@@ -154,7 +154,9 @@ PUB go() | result, h1, h2, h3, h4, h5, hDir, hDir2, pEntry, pName, attrs, entryC
             pName := sd.fileName()
             debug("  Entry: [", zstr_(pName), "]")
             entryCount++
-        ' Should have: . .. DH1.TXT DH2.TXT DH3.TXT DHSUB1 = at least 4 non-dot entries
+        ' DHTDIR1 holds . .. DH1.TXT DH2.TXT DH3.TXT DHSUB1 -- readDirectoryHandle()
+        ' returns the dot entries too, so the enumeration is 6. The assertion is a
+        ' floor on the TOTAL, not on the four non-dot entries.
         utils.evaluateSubBool(entryCount >= 4, @"DHTDIR1 has >= 4 entries", true)
         sd.closeDirectoryHandle(hDir)
 
@@ -277,29 +279,29 @@ PUB go() | result, h1, h2, h3, h4, h5, hDir, hDir2, pEntry, pName, attrs, entryC
 
     ' Test: Non-existent directory returns E_FILE_NOT_FOUND
     utils.startTest(@"openDirectory non-existent returns E_FILE_NOT_FOUND")
-    result := sd.openDirectory(@dhNonExist)
-    utils.evaluateSingleValue(result, @"openDirectory(NXDIR999)", sd.E_FILE_NOT_FOUND)
+    status := sd.openDirectory(@dhNonExist)
+    utils.evaluateSingleValue(status, @"openDirectory(NXDIR999)", sd.E_FILE_NOT_FOUND)
 
     ' Test: Opening a file as directory returns E_NOT_A_DIR
     utils.startTest(@"openDirectory on a file returns E_NOT_A_DIR")
     sd.changeDirectory(@dhTestDir)
-    result := sd.openDirectory(@dhFile1)
-    utils.evaluateSingleValue(result, @"openDirectory(DH1.TXT)", sd.E_NOT_A_DIR)
+    status := sd.openDirectory(@dhFile1)
+    utils.evaluateSingleValue(status, @"openDirectory(DH1.TXT)", sd.E_NOT_A_DIR)
     sd.changeDirectory(@"/")
 
     ' Test: Invalid handle to readDirectoryHandle returns 0
     utils.startTest(@"readDirectoryHandle(-1) returns 0")
-    result := sd.readDirectoryHandle(-1)
-    utils.evaluateSingleValue(result, @"readDirectoryHandle(-1)", 0)
+    pEntry := sd.readDirectoryHandle(-1)
+    utils.evaluateSingleValue(pEntry, @"readDirectoryHandle(-1)", 0)
 
     ' Test: File handle used with readDirectoryHandle
     utils.startTest(@"readDirectoryHandle on file handle returns 0")
     sd.changeDirectory(@dhTestDir)
-    h1 := sd.openFileRead(@dhFile1)
-    if h1 >= 0
-        result := sd.readDirectoryHandle(h1)
-        utils.evaluateSingleValue(result, @"readDirHandle(fileHandle)", 0)
-        sd.closeFileHandle(h1)
+    hndl1 := sd.openFileRead(@dhFile1)
+    if hndl1 >= 0
+        pEntry := sd.readDirectoryHandle(hndl1)
+        utils.evaluateSingleValue(pEntry, @"readDirHandle(fileHandle)", 0)
+        sd.closeFileHandle(hndl1)
     else
         utils.evaluateBool(false, @"readDirHandle(fileHandle) (file would not open)", true)
     sd.changeDirectory(@"/")
@@ -324,8 +326,8 @@ PUB go() | result, h1, h2, h3, h4, h5, hDir, hDir2, pEntry, pName, attrs, entryC
     utils.startTest(@"writeHandle on dir handle returns E_NOT_A_DIR_HANDLE")
     hDir := sd.openDirectory(@".")
     if hDir >= 0
-        result := sd.writeHandle(hDir, @dhContent, 10)
-        utils.evaluateSingleValue(result, @"writeHandle(dirH)", sd.E_NOT_A_DIR_HANDLE)
+        status := sd.writeHandle(hDir, @dhContent, 10)
+        utils.evaluateSingleValue(status, @"writeHandle(dirH)", sd.E_NOT_A_DIR_HANDLE)
         sd.closeDirectoryHandle(hDir)
     else
         utils.evaluateBool(false, @"writeHandle(dirH) (directory would not open)", true)
@@ -334,8 +336,8 @@ PUB go() | result, h1, h2, h3, h4, h5, hDir, hDir2, pEntry, pName, attrs, entryC
     utils.startTest(@"seekHandle on dir handle returns E_NOT_A_DIR_HANDLE")
     hDir := sd.openDirectory(@".")
     if hDir >= 0
-        result := sd.seekHandle(hDir, 0)
-        utils.evaluateSingleValue(result, @"seekHandle(dirH)", sd.E_NOT_A_DIR_HANDLE)
+        status := sd.seekHandle(hDir, 0)
+        utils.evaluateSingleValue(status, @"seekHandle(dirH)", sd.E_NOT_A_DIR_HANDLE)
         sd.closeDirectoryHandle(hDir)
 
     ' ======================================================================
@@ -355,26 +357,26 @@ PUB go() | result, h1, h2, h3, h4, h5, hDir, hDir2, pEntry, pName, attrs, entryC
     utils.evaluateSubValue(sd.MAX_OPEN_FILES, @"handle pool is the size this test assumes", 6)
     ' Open 5 files + 1 dir = 6 handles (pool full)
     sd.changeDirectory(@dhTestDir)
-    h1 := sd.openFileRead(@dhFile1)
-    h2 := sd.openFileRead(@dhFile2)
-    h3 := sd.openFileRead(@dhFile3)
-    h4 := sd.openFileRead(@dhFile1)
-    h5 := sd.openFileRead(@dhFile2)
-    utils.evaluateSubBool(h1 >= 0 and h2 >= 0 and h3 >= 0 and h4 >= 0 and h5 >= 0, @"5 file handles OK", true)
+    hndl1 := sd.openFileRead(@dhFile1)
+    hndl2 := sd.openFileRead(@dhFile2)
+    hndl3 := sd.openFileRead(@dhFile3)
+    hndl4 := sd.openFileRead(@dhFile1)
+    hndl5 := sd.openFileRead(@dhFile2)
+    utils.evaluateSubBool(hndl1 >= 0 and hndl2 >= 0 and hndl3 >= 0 and hndl4 >= 0 and hndl5 >= 0, @"5 file handles OK", true)
     sd.changeDirectory(@"/")
     hDir := sd.openDirectory(@".")
     utils.evaluateSubBool(hDir >= 0, @"6th handle (dir) OK", true)
     ' 7th should fail
-    result := sd.openDirectory(@dhTestDir)
-    utils.evaluateSubValue(result, @"7th handle fails", sd.E_TOO_MANY_FILES)
-    if result >= 0                                      ' Must fail. If it ever opens, the slot leaks
-        sd.closeDirectoryHandle(result)                 '  and poisons the pool-recycling test later
+    status := sd.openDirectory(@dhTestDir)
+    utils.evaluateSubValue(status, @"7th handle fails", sd.E_TOO_MANY_FILES)
+    if status >= 0                                      ' Must fail. If it ever opens, the slot leaks
+        sd.closeDirectoryHandle(status)                 '  and poisons the pool-recycling test later
     ' Clean up
-    sd.closeFileHandle(h1)
-    sd.closeFileHandle(h2)
-    sd.closeFileHandle(h3)
-    sd.closeFileHandle(h4)
-    sd.closeFileHandle(h5)
+    sd.closeFileHandle(hndl1)
+    sd.closeFileHandle(hndl2)
+    sd.closeFileHandle(hndl3)
+    sd.closeFileHandle(hndl4)
+    sd.closeFileHandle(hndl5)
     sd.closeDirectoryHandle(hDir)
     utils.setCheckCountPerTest(1)
 
@@ -393,18 +395,18 @@ PUB go() | result, h1, h2, h3, h4, h5, hDir, hDir2, pEntry, pName, attrs, entryC
     ' Test: File + dir handles coexist
     utils.startTest(@"File and dir handles coexist")
     sd.changeDirectory(@dhTestDir)
-    h1 := sd.openFileRead(@dhFile1)
+    hndl1 := sd.openFileRead(@dhFile1)
     sd.changeDirectory(@"/")
     hDir := sd.openDirectory(@dhTestDir)
-    utils.evaluateSubBool(h1 >= 0, @"file handle valid", true)
+    utils.evaluateSubBool(hndl1 >= 0, @"file handle valid", true)
     utils.evaluateSubBool(hDir >= 0, @"dir handle valid", true)
     ' Read from file handle
-    if h1 >= 0
+    if hndl1 >= 0
         utils.initGuard(@readBuffer_guard)
-        result := sd.readHandle(h1, @readBuffer, 10)
+        bytesRead := sd.readHandle(hndl1, @readBuffer, 10)
         utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
-        utils.evaluateSubBool(result > 0, @"file read works", true)
-        sd.closeFileHandle(h1)
+        utils.evaluateSubBool(bytesRead > 0, @"file read works", true)
+        sd.closeFileHandle(hndl1)
     ' Read from dir handle
     if hDir >= 0
         pEntry := sd.readDirectoryHandle(hDir)
@@ -470,12 +472,12 @@ PUB go() | result, h1, h2, h3, h4, h5, hDir, hDir2, pEntry, pName, attrs, entryC
     ' scored, and the content check looks for a name only DHTDIR1 contains.
     utils.startTest(@"After changeDirectory, . reflects new CWD")
     utils.setCheckCountPerTest(3)
-    result := sd.changeDirectory(@dhTestDir)
-    utils.evaluateSubValue(result, @"cd into the test directory", sd.SUCCESS)
+    status := sd.changeDirectory(@dhTestDir)
+    utils.evaluateSubValue(status, @"cd into the test directory", sd.SUCCESS)
     hDir := sd.openDirectory(@".")
     utils.evaluateSubBool(hDir >= 0, @"openDirectory(.) after cd", true)
     if hDir >= 0
-        foundFiles := 0
+        entryCount := 0
         bFoundSub := false
         repeat
             pEntry := sd.readDirectoryHandle(hDir)
@@ -483,9 +485,9 @@ PUB go() | result, h1, h2, h3, h4, h5, hDir, hDir2, pEntry, pName, attrs, entryC
                 quit
             if strcomp(sd.fileName(), @dhSubDir)
                 bFoundSub := true
-            foundFiles++
+            entryCount++
         ' DHSUB1 exists ONLY inside DHTDIR1 -- root cannot satisfy this.
-        utils.evaluateSubBool(foundFiles >= 4 and bFoundSub, @"CWD is the subdir (DHSUB1 present)", true)
+        utils.evaluateSubBool(entryCount >= 4 and bFoundSub, @"CWD is the subdir (DHSUB1 present)", true)
         sd.closeDirectoryHandle(hDir)
     else
         utils.evaluateSubBool(false, @"CWD is the subdir (DHSUB1 present)", true)
@@ -499,18 +501,18 @@ PUB go() | result, h1, h2, h3, h4, h5, hDir, hDir2, pEntry, pName, attrs, entryC
     if hDir >= 0
         sd.closeDirectoryHandle(hDir)
     ' CWD should still be root - verify by creating file in root
-    h1 := sd.openDirectory(@".")
-    if h1 >= 0
+    hndl1 := sd.openDirectory(@".")
+    if hndl1 >= 0
         entryCount := 0
         repeat
-            pEntry := sd.readDirectoryHandle(h1)
+            pEntry := sd.readDirectoryHandle(hndl1)
             if pEntry == 0
                 quit
             pName := sd.fileName()
             if strcomp(pName, @dhTestDir)
                 entryCount++  ' Found DHTDIR1 in root listing
         utils.evaluateSubBool(entryCount > 0, @"CWD still at root", true)
-        sd.closeDirectoryHandle(h1)
+        sd.closeDirectoryHandle(hndl1)
 
     ' ======================================================================
     ' Cleanup and Summary

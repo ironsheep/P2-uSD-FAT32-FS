@@ -95,7 +95,7 @@ CON
      READS_PER_CELL   = 8                        ' Reads per path per cell
      ABORT_CONSEC     = 2                        ' Consecutive cmd failures that abort a path's cell
      REF_SECTOR       = 1_000                    ' Reference sector (early data area, read-only)
-     REF_SPEED        = 2_000_000                ' Benign speed for reference capture (hp=87)
+     REF_SPEED        = 2_000_000                ' Benign speed for reference capture (hp=88 at 350 MHz)
 
      ' Result-grid sentinel values (grid holds total error reads per cell, else:)
      CELL_NOT_RUN     = 255                      ' Cell never executed (socket absent / aborted)
@@ -135,20 +135,21 @@ DAT
 
 ' Reference copy of REF_SECTOR, captured per socket at REF_SPEED before the sweep
 refBuffer       byte    0[sd.SECTOR_SIZE]
-refBuffer_guard byte    0[16]
+refBuffer_guard byte    0[utils.GUARD_SIZE]
 
 ' Per-read capture buffer
 cellBuffer      byte    0[sd.SECTOR_SIZE]
-cellBuffer_guard byte   0[16]
+cellBuffer_guard byte   0[utils.GUARD_SIZE]
 
 ' CID register capture (16 bytes)
 cidBuffer       byte    0[16]
 cidOid          byte    0[4]                    ' NUL-terminated OID, for the identity line
 cidPnm          byte    0[8]                    ' NUL-terminated PNM, ditto -- see buildCidStrings
-cidBuffer_guard byte    0[16]
+cidBuffer_guard byte    0[utils.GUARD_SIZE]
 
-' Error-read totals per cell: [socket][hpIdx][mode][path], hpIdx = HP_MAX - hp.
-' Value = cmd+crc+data error reads (capped), or CELL_ABORTED / CELL_NOT_RUN.
+' Bad-read count per cell: [socket][hpIdx][mode][path], hpIdx = HP_MAX - hp.
+' Value = reads with at least one scored error, 0..READS_PER_CELL (a read counts
+' once whatever the mix of cmd/crc/data), or CELL_ABORTED / CELL_NOT_RUN.
 resultGrid      byte    CELL_NOT_RUN[NUM_SOCKETS * NUM_HP * NUM_MODES * NUM_PATHS]
 
 ' Whether each socket phase produced a sweep (init + reference OK)
@@ -176,8 +177,9 @@ edgeName        byte    "EDGE (onboard)", 0
 adptName        byte    "ADAPTER (header, base 16)", 0
 
 
-PUB go() | socketIdx
+PUB go()
 '' Main entry: run the full shmoo matrix on both sockets, then print the comparison.
+''
 
     ' This tool's whole purpose is above-ceiling characterization; lift the
     ' production speed bound (survives every stop()/re-init this session)
@@ -396,15 +398,15 @@ PRI captureReference() : ok | status, matchesBefore, mismatches, idx
     ok := true
 
 
-PRI refIsShiftBlind() : blind | idx, prev, shifted
+PRI refIsShiftBlind() : blind | idx, shiftInBit, shifted
 ' True when refBuffer is indistinguishable from a one-bit-right-shifted copy of
 ' itself (for either shifted-in bit value) -- on such content a whole-bit
 ' streamer misalignment produces byte-identical data AND a matching CRC.
 
-    repeat prev from 0 to 1                             ' Both shift-in polarities
+    repeat shiftInBit from 0 to 1                       ' Both shift-in polarities
         blind := true
         repeat idx from 0 to sd.SECTOR_SIZE - 1
-            shifted := ((idx == 0 ? (prev << 7) : (refBuffer[idx - 1] << 7)) | (refBuffer[idx] >> 1)) & $FF
+            shifted := ((idx == 0 ? (shiftInBit << 7) : (refBuffer[idx - 1] << 7)) | (refBuffer[idx] >> 1)) & $FF
             if shifted <> refBuffer[idx]
                 blind := false
                 quit
@@ -518,15 +520,28 @@ PRI dumpMismatch() | row
     debug("      ---- end dump ----")
 
 
-PRI setGrid(socketIdx, hp, modeIdx, path, value)
+PRI setGrid(socketIdx, hp, modeIdx, path, cellResult)
 ' Store one cell result. hpIdx runs 0 (hp=HP_MAX, slowest) to NUM_HP-1 (hp=HP_MIN).
+'
+' @param socketIdx - 0 = Edge, 1 = adapter (result-grid index)
+' @param hp - SPI half-period of the cell
+' @param modeIdx - 0 = ON-edge, 1 = PRE-edge
+' @param path - 0 = Path A (smart pin), 1 = Path B (streamer)
+' @param cellResult - Bad-read count for the cell, or CELL_ABORTED / CELL_NOT_RUN
 
-    resultGrid[((socketIdx * NUM_HP + (HP_MAX - hp)) * NUM_MODES + modeIdx) * NUM_PATHS + path] := value
+    resultGrid[((socketIdx * NUM_HP + (HP_MAX - hp)) * NUM_MODES + modeIdx) * NUM_PATHS + path] := cellResult
 
 
-PRI getGrid(socketIdx, hp, modeIdx, path) : value
+PRI getGrid(socketIdx, hp, modeIdx, path) : cellResult
+' Fetch one cell result stored by setGrid().
+'
+' @param socketIdx - 0 = Edge, 1 = adapter (result-grid index)
+' @param hp - SPI half-period of the cell
+' @param modeIdx - 0 = ON-edge, 1 = PRE-edge
+' @param path - 0 = Path A (smart pin), 1 = Path B (streamer)
+' @returns cellResult - Bad-read count for the cell, or CELL_ABORTED / CELL_NOT_RUN
 
-    value := resultGrid[((socketIdx * NUM_HP + (HP_MAX - hp)) * NUM_MODES + modeIdx) * NUM_PATHS + path]
+    cellResult := resultGrid[((socketIdx * NUM_HP + (HP_MAX - hp)) * NUM_MODES + modeIdx) * NUM_PATHS + path]
 
 
 PRI printSocketSummary(socketIdx, pName) | hp

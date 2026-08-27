@@ -363,9 +363,10 @@ CON ' ---- Clock arms: the two axes of the scaling test ----
     ' AXIS 1, sysclk at fixed f_spi. hp = ceil(sysclk / 50) for a 25 MHz target, so these
     ' four sysclks give FOUR DIFFERENT hp VALUES AT EXACTLY 25.000 MHz.
     '
-    '   -D SYSCLK_200   hp=4 @ 25.00 MHz        (default)  hp=7 @ 25.00 MHz
+    '   -D SYSCLK_200   hp=4 @ 25.00 MHz
     '   -D SYSCLK_250   hp=5 @ 25.00 MHz
     '   -D SYSCLK_300   hp=6 @ 25.00 MHz -- hp=6 HAS NEVER BEEN MEASURED
+    '   (no flag)       hp=7 @ 25.00 MHz -- 350 MHz, the default
 #ifdef SYSCLK_200
     _CLKFREQ    = 200_000_000
 #elseifdef SYSCLK_250
@@ -558,7 +559,8 @@ CON ' ---- Streamer capture configuration ----
     CAP_BUF_BYTES  = 229_376                    ' 224 KB
     CAP_CHUNK_MAX  = 65_535                     ' the streamer count field is D[15:0]
     CAP_SENTINEL   = $CC                        ' project guard-byte convention
-    GUARD_SIZE     = 64                         ' $CC sentinels after the DMA target
+    GUARD_SIZE     = 64                         ' CAP_SENTINEL bytes after the DMA target
+    CAP_WAIT_MS    = 4_000                      ' longest wait for the capture cog to report done
 
     ' Reduced event stream. One long per event: (sampleIdx << 8) | maskedNibble.
     ' 229_375 needs 18 bits, plus 8 for the state -- 26 bits, comfortably inside a long.
@@ -712,7 +714,7 @@ DAT ' ---- capture target and the state shared with the capture cog ----
     ' once wrote 64 KB into a 32 KB buffer and ran clean through the driver's own DAT while
     ' a read was in flight: the caller then slept in WAITATN for a signal that could never
     ' come. A streamer writes at sysclk rate with no bounds check of any kind.
-    capGuard    BYTE    $CC[GUARD_SIZE]
+    capGuard    BYTE    CAP_SENTINEL[GUARD_SIZE]
     capStack    LONG    0[64]
     capCtl      LONG    0[CTL_LONGS]
     capEvents   LONG    0[EVENT_MAX]
@@ -765,6 +767,15 @@ DAT ' ---- capture target and the state shared with the capture cog ----
 
 
 PUB go() | status, halfPeriod, sckRises, capOk, spiHz
+'' Run whichever arm this build selected: the no-card continuity arm, the G9 counter arm, or
+'' the default capture of one driver transaction followed by reduction, seam census, protocol
+'' decode and the gate summary.
+''
+' @local status - Outcome of the captured readSectorRaw() / writeSectorRaw() call
+' @local halfPeriod - SPI half-period (hp) the driver negotiated, read back from it
+' @local sckRises - SCK rises the seam census counted between the CS fall and the CS rise
+' @local capOk - TRUE when the capture cog reported completion inside its time limit
+' @local spiHz - Frequency setSPISpeed() landed on, on an -D FSPI_* arm
 
     waitms(50)
     debug(" ")
@@ -861,7 +872,7 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
 
     ' ---- capture around one ordinary driver transaction ---------------------------------
     bytefill(@capBuf, CAP_SENTINEL, CAP_BUF_BYTES)
-    bytefill(@capGuard, $CC, GUARD_SIZE)
+    bytefill(@capGuard, CAP_SENTINEL, GUARD_SIZE)
 
     armCapture(capSamples())
     if capCog == 0
@@ -877,7 +888,7 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
 #endif
     rdT1 := GETCT()
 
-    capOk := waitCapture(4000)
+    capOk := waitCapture(CAP_WAIT_MS)
     if not capOk
         reportStageStall()
 
@@ -1701,11 +1712,11 @@ PRI reportStageStall()
 
 
 PRI guardIntact() : ok | idx
-' Every guard byte still $CC means the streamer stayed inside its buffer.
+' Every guard byte still CAP_SENTINEL means the streamer stayed inside its buffer.
 
     ok := TRUE
     repeat idx from 0 to GUARD_SIZE - 1
-        if capGuard[idx] <> $CC
+        if capGuard[idx] <> CAP_SENTINEL
             ok := FALSE
             quit
 
@@ -3039,7 +3050,7 @@ PRI reduceSynthetic(nSamples) : events
     if capCog == 0
         debug("    *** no free cog for the reducer self-test ***")
         return
-    waitCapture(4000)
+    waitCapture(CAP_WAIT_MS)
     events := capCtl[CTL_EVENTS]
 
 

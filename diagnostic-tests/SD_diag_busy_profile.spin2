@@ -19,11 +19,13 @@
                   BUT THAT CARD MUST NEVER BE SEATED, its on-disk state is evidence.
 
                   So provoke the condition instead of hunting a card that has it.
-                  debugSetWriteTimeout() can set the ceiling BELOW a healthy card's own
-                  programming time, which reproduces steps 2-6 exactly, on demand, on a
-                  card we are allowed to write to. If the wedge follows, the mechanism is
-                  confirmed and it is OURS. If it does not, the mechanism is incomplete
-                  and section 4.3 needs revisiting.
+                  debugSetBusyPollLimit() abandons the busy wait after a fraction of
+                  THIS card's own median poll count, which reproduces steps 2-6 exactly,
+                  on demand, on a card we are allowed to write to. (The millisecond
+                  ceiling cannot do it -- see the phase 3 note; it floors at 1 ms and
+                  most programs finish inside that.) If the wedge follows, the mechanism
+                  is confirmed and it is OURS. If it does not, the mechanism is
+                  incomplete and section 4.3 needs revisiting.
 
    Why it is safe:
      - Writes go ONLY to the scratch LBAs, never to the filesystem. Runs in RAW mode
@@ -85,7 +87,7 @@ DAT
     busyMs      LONG    0[N_SAMPLES]
     busyPolls   LONG    0[N_SAMPLES]
 
-PUB go() | idx, jdx, tmp, status, worst, best, total, nTimedOut, burstMs, burstPolls, provokeMs, origCeiling, medPolls, wStatus, wPolls, wTO, tW, tR, rStatus, rErr, rStatus2, rErr2
+PUB go() | idx, jdx, swapVal, status, worst, best, total, nTimedOut, burstMs, burstPolls, provokePolls, origCeiling, medPolls, wStatus, wPolls, wTO, readStartCt, readEndCt, rStatus, rErr, rStatus2, rErr2
 
     debug(" ")
     debug("=================================================================")
@@ -104,10 +106,12 @@ PUB go() | idx, jdx, tmp, status, worst, best, total, nTimedOut, burstMs, burstP
         finish()
         return
 
-    ' Capture the CSD-derived ceiling so phase 3 restores THIS card's value rather
-    ' than a hardcoded 500. SDHC lands on 500, but SDSC derives it from R2W_FACTOR,
-    ' and restoring the wrong number would leave the card mis-configured for every
-    ' run after this one on the same power cycle.
+    ' Capture the CSD-derived ceiling for the transcript, and so phase 3's tidy-up
+    ' restores THIS card's value rather than a hardcoded 500. SDHC lands on 500, but
+    ' SDSC derives it from R2W_FACTOR, and restoring the wrong number would leave the
+    ' card mis-configured for every run after this one on the same power cycle. Phase 3
+    ' now abandons by POLL COUNT and never moves the ceiling, so that restore is
+    ' belt-and-braces rather than a necessity.
     origCeiling := sd.getWriteTimeout()
     debug("  card up in RAW mode. write ceiling as configured: ", udec_(origCeiling), " ms")
     debug("  hp=", udec_(sd.debugGetCurrentHp()), "  spi=", udec_(sd.getSPIFrequency() / 1000), " kHz")
@@ -144,15 +148,15 @@ PUB go() | idx, jdx, tmp, status, worst, best, total, nTimedOut, burstMs, burstP
     repeat idx from 1 to N_SAMPLES - 1
         jdx := idx
         repeat while jdx > 0 and busyPolls[jdx - 1] > busyPolls[jdx]
-            tmp                := busyPolls[jdx]
+            swapVal            := busyPolls[jdx]
             busyPolls[jdx]     := busyPolls[jdx - 1]
-            busyPolls[jdx - 1] := tmp
+            busyPolls[jdx - 1] := swapVal
             jdx--
         jdx := idx
         repeat while jdx > 0 and busyMs[jdx - 1] > busyMs[jdx]
-            tmp             := busyMs[jdx]
+            swapVal         := busyMs[jdx]
             busyMs[jdx]     := busyMs[jdx - 1]
-            busyMs[jdx - 1] := tmp
+            busyMs[jdx - 1] := swapVal
             ' Sort the poll counts on their OWN key, not carried along with the ms
             ' key. Phase 3 wants the median POLL COUNT, and ms is too coarse to
             ' order them meaningfully -- 18 of 20 samples share the same 0-1 ms.
@@ -229,8 +233,8 @@ PUB go() | idx, jdx, tmp, status, worst, best, total, nTimedOut, burstMs, burstP
         debug("  *** CANNOT PROVOKE: median is only ", udec_(medPolls), " polls, so there is")
         debug("  *** no room to abandon partway. REPORT, NOT RESULT -- untested, not refuted.")
     else
-        provokeMs := medPolls / 3                       '  abandon about a third of the way in
-        debug("  abandoning after ", udec_(provokeMs), " polls -- roughly a third of the way")
+        provokePolls := medPolls / 3                       '  abandon about a third of the way in
+        debug("  abandoning after ", udec_(provokePolls), " polls -- roughly a third of the way")
         debug("  through a typical program, so the card is certainly still busy.")
         debug(" ")
         debug("  *** SESSION 78's RESULT WAS AN ARTEFACT OF THIS INSTRUMENT. ***")
@@ -245,20 +249,20 @@ PUB go() | idx, jdx, tmp, status, worst, best, total, nTimedOut, burstMs, burstP
         ' =============================================================
         ' ARM A -- PROMPT RESELECT. *** NO debug() UNTIL EVERY STATUS IS CAPTURED. ***
         ' =============================================================
-        sd.debugSetBusyPollLimit(provokeMs)
+        sd.debugSetBusyPollLimit(provokePolls)
         wStatus := sd.writeSectorRaw(SCRATCH_LBA, @buf)
         sd.debugSetBusyPollLimit(0)                     '  the read must see an ordinary driver
         wPolls  := sd.debugGetLastBusyPolls()
         wTO     := sd.debugGetLastBusyTimedOut()
-        tW      := GETCT()
-        rStatus := sd.readSectorRaw(SCRATCH_LBA, @buf)
-        tR      := GETCT()
-        rErr    := sd.ERROR()
+        readStartCt := GETCT()
+        rStatus     := sd.readSectorRaw(SCRATCH_LBA, @buf)
+        readEndCt   := GETCT()
+        rErr        := sd.ERROR()
         ' ---- capture complete; printing is safe again ----
         debug("  [ARM A] abandoned at ", udec_(wPolls), " polls, timedOut=", udec_(wTO), ...
               "  write=", sdec_(wStatus))
         debug("  [ARM A] reselect issued with NOTHING printed in between; whole read took ", ...
-              udec_((tR - tW) / (clkfreq / 1_000_000)), " us")
+              udec_((readEndCt - readStartCt) / (clkfreq / 1_000_000)), " us")
         debug("  [ARM A] read returned ", sdec_(rStatus), "  ERROR()=", sdec_(rErr))
         debug(" ")
 
@@ -267,7 +271,7 @@ PUB go() | idx, jdx, tmp, status, worst, best, total, nTimedOut, burstMs, burstP
         ' The delay IS the experimental variable, not a workaround: it is the same
         ' five lines that run printed, so arm B reproduces that run by construction.
         ' =============================================================
-        sd.debugSetBusyPollLimit(provokeMs)
+        sd.debugSetBusyPollLimit(provokePolls)
         wStatus := sd.writeSectorRaw(SCRATCH_LBA, @buf)
         sd.debugSetBusyPollLimit(0)
         wPolls  := sd.debugGetLastBusyPolls()

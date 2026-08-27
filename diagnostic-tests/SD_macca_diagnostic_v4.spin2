@@ -32,10 +32,16 @@
      Phase 2: Write/verify at 6 sectors at default SPI (25 MHz)
               Categorize each cell into outcome A through F based on
               what the driver reports vs what data is actually on disk
-     Phase 2.5: Conditional retry at slower SPI (12.5/8/400k) for any
-                sector that produced an F outcome (genuine failure)
-                at default SPI. Tells us if speed margin matters.
-     Phase 3: Capture final CMD13 status for forensic context
+     Phase 2.5: Conditional retry at slower SPI (20, 18.75, 15, 12.5,
+                8 MHz, then 400 kHz) for any sector that produced an F
+                outcome (genuine failure) at default SPI. Tells us if
+                speed margin matters.
+     Phase 3: CMD0 + initCardOnly recovery retry, for each F sector that
+              no Phase 2.5 retry speed rescued
+     Phase 4: Erase-then-write test (debugEraseBlock, then write/verify)
+              on a dedicated erase-block-aligned sector
+     Phase 5: CMD13 polling test plus the final stored CMD13 state, for
+              forensic context
 
    OUTCOME CATEGORIES:
 
@@ -44,7 +50,7 @@
      C = Write OK, driver said read failed, data correct  (over-strict on read)
      D = Driver said write failed, data correct (CRANKY HYPOTHESIS CONFIRMED)
      E = Both flagged failed, data correct     (very cranky)
-     F = Both flagged failed, data wrong       (genuine card failure)
+     F = Data wrong after any flagged failure  (genuine card failure)
 
    SECTOR PROVENANCE:
 
@@ -52,7 +58,9 @@
      are erase-block-aligned (multiples of 32) and well-distributed across
      the card's 1,984,000-sector capacity. Sector 0 (MBR) is read-only.
      Sector 100,032 is v3's old test sector - read-only here so we can
-     observe whether v3's writes left data on disk.
+     observe whether v3's writes left data on disk. Sector 100,064 is
+     Phase 4's erase-then-write target, held out of the write set so it
+     cannot disturb Phase 2 results.
 
 ================================================================================================= }}
 
@@ -107,7 +115,7 @@ CON
     OUT_C  = "C"                                                                ' Write OK, read err, data correct
     OUT_D  = "D"                                                                ' Write err, read OK, data correct (CRANKY)
     OUT_E  = "E"                                                                ' Both err, data correct
-    OUT_F  = "F"                                                                ' Both err, data wrong (genuine fail)
+    OUT_F  = "F"                                                                ' Data wrong after any flagged err (genuine fail)
     OUT_SK = "."                                                                ' skipped/unattempted
 
 ' Enable raw access and debug API
@@ -392,7 +400,7 @@ PRI runReadSanity(sector) | streamerStatus, slowStatus, streamerHash, slowHash, 
             debug("    -> sector 100,032 does NOT match v3 pattern (", udec_(v3matches), " bytes differ) - no v3 write persisted")
 
 
-PRI writeVerifyCell(sector, sector_idx, spi_speed, label) : outcome | writeStatus, readStatus, write_start, read_start, write_ms, read_ms, mismatches, dataOnDisk, pre_cmd13, post_cmd13, diag_result, diag_r1, diag_dresp, diag_sector
+PRI writeVerifyCell(sector, sector_idx, spi_speed, pLabel) : outcome | writeStatus, readStatus, write_start, read_start, write_ms, read_ms, mismatches, dataOnDisk, pre_cmd13, post_cmd13, diag_result, diag_r1, diag_dresp, diag_sector
 ' Write known pattern then verify-via-read regardless of driver status codes.
 ' Captures full diagnostic context per cell:
 '   - pre-write CMD13 state (was card already in error state?)
@@ -449,7 +457,7 @@ PRI writeVerifyCell(sector, sector_idx, spi_speed, label) : outcome | writeStatu
         else
             outcome := OUT_F
 
-    debug("  [", zstr_(label), "] sector=", udec_(sector), " wr=", sdec_(writeStatus), "/", udec_(write_ms), "ms rd=", sdec_(readStatus), "/", udec_(read_ms), "ms diff=", udec_(mismatches), "/", udec_(SECTOR_SIZE), " -> ", outcomeLabel(outcome))
+    debug("  [", zstr_(pLabel), "] sector=", udec_(sector), " wr=", sdec_(writeStatus), "/", udec_(write_ms), "ms rd=", sdec_(readStatus), "/", udec_(read_ms), "ms diff=", udec_(mismatches), "/", udec_(SECTOR_SIZE), " -> ", outcomeLabel(outcome))
     debug("    diag: writeSector path=", udec_(diag_result), " (1=CMD24-fatal 2=resp-timeout 3=CRC-rej 4=write-rej 5=unknown-resp 6=busy-timeout 7=success-path)")
     debug("    diag: CMD24-R1=$", uhex_byte_(diag_r1), "  data-response=$", uhex_byte_(diag_dresp), "  CMD13-pre=$", uhex_byte_(pre_cmd13), "  CMD13-post=$", uhex_byte_(post_cmd13))
 
@@ -553,13 +561,13 @@ PRI fillRandomSeeded(p_buf, length, seed) | idx, state
         BYTE[p_buf][idx] := state & $FF
 
 
-PRI countByteMismatches(p_a, p_b, length) : count | idx
+PRI countByteMismatches(pBufA, pBufB, length) : mismatchCnt | idx
 ' Count number of bytes that differ between two buffers.
 
-    count := 0
+    mismatchCnt := 0
     repeat idx from 0 to length - 1
-        if BYTE[p_a][idx] <> BYTE[p_b][idx]
-            count++
+        if BYTE[pBufA][idx] <> BYTE[pBufB][idx]
+            mismatchCnt++
 
 
 PRI bufferHash(p_buf, length) : hash | idx

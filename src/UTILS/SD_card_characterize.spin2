@@ -18,7 +18,7 @@
      - VBR/BPB (Volume Boot Record / BIOS Parameter Block)
 
    Output: Formatted debug report with ALL fields.
-   Fields marked with [USED] are actively used by V3 driver.
+   Fields marked with [USED] are actively used by the driver.
    Fields marked with [INFO] are informational only.
 }
 
@@ -76,7 +76,7 @@ DAT
   cid_prv_major BYTE    0           ' [63:60]   Product Revision major (BCD)
   cid_prv_minor BYTE    0           ' [59:56]   Product Revision minor (BCD)
   cid_psn       LONG    0           ' [55:24]   Product Serial Number
-  cid_mdt_year  WORD    0           ' [19:8]    Manufacturing Year (2000 + value)
+  cid_mdt_year  WORD    0           ' [19:12]   Manufacturing Year (2000 + value)
   cid_mdt_month BYTE    0           ' [11:8]    Manufacturing Month
   cid_crc       BYTE    0           ' [7:1]     CRC7 checksum
 
@@ -100,7 +100,7 @@ DAT
   csd_v1_vdd_w_curr_max BYTE 0      ' [52:50]   Max write current @ VDD max
   csd_v1_c_size_mult    BYTE 0      ' [49:47]   Device size multiplier (3 bits)
   ' CSD v2.0 specific (SDHC/SDXC)
-  csd_v2_c_size     LONG    0       ' [69:48]   Device size (22 bits for SDHC, 28 for SDXC)
+  csd_v2_c_size     LONG    0       ' [69:48]   Device size (22 bits, SDHC and SDXC alike)
   ' Common fields continued
   csd_erase_blk_en  BYTE    0       ' [46]      Erase single block enable
   csd_sector_size   BYTE    0       ' [45:39]   Erase sector size (7 bits)
@@ -223,7 +223,8 @@ DAT
                     LONG    0             ' 6: reserved
                     LONG    0             ' 7: reserved
 
-  ' TRAN_SPEED time value table (bits [6:3]) - multiply by 10 to get actual
+  ' TRAN_SPEED time value table (bits [6:3]) - each entry is the value x10
+  ' (1.0 is stored as 10), so parseCSD divides the product by 10
   tran_time_table   BYTE    0             ' 0: reserved
                     BYTE    10            ' 1: 1.0
                     BYTE    12            ' 2: 1.2
@@ -268,7 +269,7 @@ DAT
   ' Manufacturing date display string buffer (e.g., "2021-09")
   mdt_str       BYTE    0[8]
 
-PUB main() | result
+PUB main() | initStatus
 '' Main entry point - runs comprehensive SD card characterization.
 '' Reads all card registers and displays detailed field information.
 
@@ -281,11 +282,11 @@ PUB main() | result
   ' Initialize card WITHOUT mounting filesystem
   ' This allows characterization of cards with any filesystem (exFAT, NTFS, etc.)
   debug("Initializing SD card (no-mount mode)...")
-  result := sd.initCardOnly(CS_PIN, MOSI_PIN, MISO_PIN, SCK_PIN)
-  if result < 0
+  initStatus := sd.initCardOnly(CS_PIN, MOSI_PIN, MISO_PIN, SCK_PIN)
+  if initStatus < 0
     ' Finding 3: the code was captured, tested and discarded. "Failed to initialize"
     ' reads the same for a wedged card, an absent card and a wiring fault.
-    debug("FATAL: Failed to initialize SD card -- initCardOnly() returned ", sdec_(result))
+    debug("FATAL: Failed to initialize SD card -- initCardOnly() returned ", sdec_(initStatus))
     debug("Check card insertion and wiring.")
 
     ' Finding 4: this halt had no END_SESSION, so the failure path burned the full
@@ -351,28 +352,28 @@ PUB main() | result
 
   repeat  ' halt
 
-PRI readAllRegisters() | result
-' Read all card registers (CID, CSD, SCR, OCR) from the SD card.
+PRI readAllRegisters() | rdStatus
+' Read all card registers (CID, CSD, SCR, OCR, SD Status) from the SD card.
 
   debug("--- Reading Card Registers ---")
 
   ' Read CID (Card Identification)
-  result := sd.readCIDRaw(@cid_buf)
-  if result == sd.SUCCESS
+  rdStatus := sd.readCIDRaw(@cid_buf)
+  if rdStatus == sd.SUCCESS
     debug("  CID: OK (16 bytes)")
   else
     debug("  CID: FAILED")
 
   ' Read CSD (Card Specific Data)
-  result := sd.readCSDRaw(@csd_buf)
-  if result == sd.SUCCESS
+  rdStatus := sd.readCSDRaw(@csd_buf)
+  if rdStatus == sd.SUCCESS
     debug("  CSD: OK (16 bytes)")
   else
     debug("  CSD: FAILED")
 
   ' Read SCR (SD Configuration Register)
-  result := sd.readSCRRaw(@scr_buf)
-  if result == sd.SUCCESS
+  rdStatus := sd.readSCRRaw(@scr_buf)
+  if rdStatus == sd.SUCCESS
     debug("  SCR: OK (8 bytes)")
   else
     debug("  SCR: FAILED")
@@ -382,8 +383,8 @@ PRI readAllRegisters() | result
   debug("  OCR: OK (4 bytes)")
 
   ' Read SD Status (ACMD13) - 64 bytes
-  result := sd.readSDStatusRaw(@sdst_buf)
-  if result == sd.SUCCESS
+  rdStatus := sd.readSDStatusRaw(@sdst_buf)
+  if rdStatus == sd.SUCCESS
     debug("  SD Status: OK (64 bytes)")
     sdst_valid := 1
   else
@@ -1161,8 +1162,10 @@ PRI parseSDStatus()
 
 PRI displayCardDesignator() | spi_mhz, p_mfr, p_type, p_fs, speedVal
 ' Display canonical 2-line card designator.
-' Line 1: <Manufacturer> <ProductName> <CardType> <CapacityGB>GB [<Filesystem>] SD <SpecVersion> rev<Major>.<Minor> SN:<Serial> <Year>/<Month>
-' Line 2: Class <N>, U<N>, V<N>, SPI <Freq> MHz  [<optional notes>]
+' Line 1: <Manufacturer> <ProductName> <CardType> <MarketedCapacity> [<Filesystem>] SD <SpecVersion> rev<Major>.<Minor> SN:<Serial> <Year>/<Month>
+'         <MarketedCapacity> already carries its unit, e.g. "2GB" or "512MB".
+' Line 2: Class <N>, U<N>[, A<N>], V<N>, SPI <Freq> MHz  [<VBR OEM name>]
+'         The A<N> field appears only when the card reports an app performance class.
 
   debug(" ")
   debug("##############################################")
@@ -1268,7 +1271,7 @@ PRI decodeSpeedClass(classByte) : speedClass
 ' ============================================================
 
 PRI displayDriverUsage()
-' Display summary of which register fields are used by the V3 driver.
+' Display summary of which register fields are used by the driver.
 
   debug(" ")
   debug("======== V3 DRIVER USAGE SUMMARY ========")

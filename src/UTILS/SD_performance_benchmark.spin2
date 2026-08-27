@@ -208,7 +208,7 @@ str_bus_bound   BYTE    "BUS-bound", 0
 str_card_bound  BYTE    "CARD-bound", 0
 str_mixed       BYTE    "mixed", 0
 
-PUB go() | result, spi_hz, runIdx, fsAvailable
+PUB go() | status, spi_hz, runIdx, fsAvailable
 '' Main entry point - runs comprehensive SD card performance benchmark.
 
     debug(" ")
@@ -237,17 +237,17 @@ PUB go() | result, spi_hz, runIdx, fsAvailable
     ' writeSectorsRaw, which need MODE_RAW and nothing more. So a failed mount now
     ' falls back to initCardOnly() and the raw tier still yields its rows; only the
     ' file-level tier is skipped, and the transcript says which tier was reached.
-    result := runMountBenchmark()
-    fsAvailable := result >= 0
+    status := runMountBenchmark()
+    fsAvailable := status >= 0
     if not fsAvailable
         debug(" ")
         debug("  NO FAT32 VOLUME -- falling back to raw tier (arrival protocol tier 2)")
         debug("  This is a recorded state, not a failed run. File-level arms are skipped.")
-        result := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-        if result < 0
-            debug("  initCardOnly() also failed: ", sdec_(result), " -- the card is not readable")
+        status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        if status < 0
+            debug("  initCardOnly() also failed: ", sdec_(status), " -- the card is not readable")
 
-    if result >= 0
+    if status >= 0
 
 #ifdef HIGH_SPEED
         ' HIGH-SPEED ARM (added 2026-08-18). Negotiate CMD6 high speed BEFORE any
@@ -312,8 +312,8 @@ PUB go() | result, spi_hz, runIdx, fsAvailable
         debug("------------------------------------------------------")
         debug("  CARD IDENTIFICATION")
         debug("------------------------------------------------------")
-        result := identifyCard()
-        if result == false
+        status := identifyCard()
+        if status == false
             debug("  WARNING: Could not read CID")
         debug(" ")
 
@@ -449,6 +449,9 @@ PRI identifyCard() : bIdentified | psn, mdt_year, mdt_month
 
 PRI runMountBenchmark() : status | start_ct, elapsed_ct, elapsed_us
 ' Mount card and display timing.
+'
+' @returns status - mount() status; negative means there is no mountable FAT32
+'                   volume, which is the caller's tier gate
 
     debug("MOUNT:")
     start_ct := getct()
@@ -659,7 +662,7 @@ PRI markCRC()
     crcMismMark  := sd.getCRCMismatchCount()
 
 
-PRI crcValidated() : yes
+PRI crcValidated() : bValidated
 ' Is read-CRC validation actually in force for the card in the socket?
 '
 ' THIS MATTERS MORE THAN IT LOOKS. The driver skips validation entirely on a card
@@ -669,7 +672,7 @@ PRI crcValidated() : yes
 ' counterfeits had perfect CRC integrity, which is the opposite of what we know about
 ' them. The row carries this flag so the harvester can render "n/a" instead of "0".
 
-    yes := (sd.cardWarnings() & sd.CW_NO_DATA_CRC) == 0
+    bValidated := (sd.cardWarnings() & sd.CW_NO_DATA_CRC) == 0
 
 
 PRI emitCatalogRow(p_op, bytes_moved, avg_us, min_us, max_us, kbps, pct) | nLen
@@ -690,7 +693,7 @@ PRI emitCatalogRow(p_op, bytes_moved, avg_us, min_us, max_us, kbps, pct) | nLen
 '
 ' @param p_op - Pointer to the traffic-type label, e.g. "raw_read"
 ' @param bytes_moved - Bytes per iteration
-' @param avg_us - Mean microseconds per iteration
+' @param avg_us - Average microseconds per iteration
 ' @param min_us - Fastest iteration
 ' @param max_us - Slowest iteration
 ' @param kbps - Throughput in KB/s (KB = 1000)
@@ -754,7 +757,7 @@ PRI pctOfCeiling(size, avg_us) : pct | kbps
 ' Measured rate as a percentage of the bus ceiling. See the CON note.
 '
 ' @param size - bytes moved per iteration
-' @param avg_us - average microseconds per iteration
+' @param avg_us - Average microseconds per iteration
 ' @returns pct - percent of the bus ceiling actually achieved
 
   if avg_us == 0

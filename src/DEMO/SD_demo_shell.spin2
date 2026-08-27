@@ -108,7 +108,7 @@ CON { command enums }
   CMD_ALIAS, CMD_TREE
   CMD_DATE
 
-'' Enable full driver features for card info display
+' Enable full driver features for card info display
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_ALL
 #elseifdef __FLEXSPIN__
@@ -209,7 +209,7 @@ PUB get_command() : len | idx
 
   ' convert tabs to spaces
   repeat idx from 0 TO cliIdx - 1
-    if (cliBuf[idx] == 9)
+    if (cliBuf[idx] == serial.TAB)
       cliBuf[idx] := " "
 
   len := cliIdx                                         ' report length of input
@@ -308,10 +308,10 @@ PUB do_cls()
   ELSE
     serial.tx(serial.CLS)
 
-PUB do_mount() | result
+PUB do_mount() | status
 '' Mount the SD card filesystem and display a brief card summary.
 ''
-' @local result - Mount return value (SUCCESS or negative error code)
+' @local status - Mount status (SUCCESS or negative error code)
 
   if (ntokens <> 1)
     bad_syntax()
@@ -319,10 +319,10 @@ PUB do_mount() | result
     serial.fstr0(@"SD card is already mounted\r\n")
   ELSE
     serial.fstr0(@"Mounting SD card...\r\n")
-    result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    DEBUG("mount result=", sdec_(result), " err=", sdec_(sd.error()))
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    DEBUG("mount status=", sdec_(status), " err=", sdec_(sd.error()))
 
-    if result == sd.SUCCESS
+    if status == sd.SUCCESS
       mounted := TRUE
       bytemove(@cwd, @"/", 2)                           ' reset to root
       serial.fstr0(@"Mounted successfully\r\n")
@@ -442,11 +442,11 @@ PUB do_stats() | total_sectors, total_mb, free_sectors, free_mb, free_err
       serial.fstr2(@"Free:   %d sectors (%d MB)\r\n", free_sectors, free_mb)
     serial.fstr1(@"Label:  %s\r\n", sd.volumeLabel())
 
-PUB do_dir() | dh, count, total_size, attrib, size, p_name, p_path, p_entry, wrt_date, wrt_time, yr, mo, dy, hr, mn
+PUB do_dir() | dh, entryCnt, total_size, attrib, size, p_name, p_path, p_entry, wrt_date, wrt_time, yr, mo, dy, hr, mn
 '' List directory contents with attributes, timestamps, sizes, and summary.
 ''
 ' @local dh - Directory handle
-' @local count - Number of entries listed
+' @local entryCnt - Number of entries listed
 ' @local total_size - Cumulative file size in bytes
 ' @local attrib - FAT attribute byte for current entry
 ' @local size - File size of current entry
@@ -483,7 +483,7 @@ PUB do_dir() | dh, count, total_size, attrib, size, p_name, p_path, p_entry, wrt
     if (dh < 0)
       serial.fstr1(@"  Error opening directory: %d\r\n", dh)
     ELSE
-      count := 0
+      entryCnt := 0
       total_size := 0
 
       repeat
@@ -532,12 +532,12 @@ PUB do_dir() | dh, count, total_size, attrib, size, p_name, p_path, p_entry, wrt
           serial.fstr2(@"  %8d  %s\r\n", size, p_name)
           total_size += size
 
-        count++
+        entryCnt++
 
       sd.closeDirectoryHandle(dh)
 
       serial.fstr0(@"\r\n")
-      serial.fstr2(@"  %d file(s), %d bytes\r\n", count, total_size)
+      serial.fstr2(@"  %d file(s), %d bytes\r\n", entryCnt, total_size)
 
 PUB do_cd() | p_path
 '' Change the current working directory. Supports "/", "..", and named subdirectories.
@@ -576,37 +576,37 @@ PUB do_pwd()
   ELSE
     serial.fstr1(@"%s\r\n", @cwd)
 
-PUB do_mkdir() | p_name, p_leaf, has_path, result
+PUB do_mkdir() | p_path, p_leaf, has_path, status
 '' Create a new directory. Supports paths like "work/logs":
 ''   - Navigates to parent ("work"), creates leaf ("logs"), navigates back.
 ''   - Parent directory must already exist.
 ''
-' @local p_name - Pointer to the full path argument
+' @local p_path - Pointer to the full path argument
 ' @local p_leaf - Pointer to leaf name within the path
 ' @local has_path - True if path contained "/" separators
-' @local result - newDirectory result (SUCCESS or negative error code)
+' @local status - newDirectory status (SUCCESS or negative error code)
 
   if (ntokens <> 2)
     bad_syntax()
   elseif (check_mount() == FALSE)
   ' error already printed by check_mount()
   ELSE
-    p_name := token(1)
-    p_leaf, has_path := navigate_to_parent(p_name)
+    p_path := token(1)
+    p_leaf, has_path := navigate_to_parent(p_path)
     if p_leaf <> 0
-      result := sd.newDirectory(p_leaf)
-      if result == sd.SUCCESS
+      status := sd.newDirectory(p_leaf)
+      if status == sd.SUCCESS
         serial.fstr1(@"Created: %s\r\n", p_leaf)
       ELSE
         serial.fstr1(@"Failed to create: %s\r\n", p_leaf)
 
       if has_path
-        nav_back(p_name)
+        nav_back(p_path)
 
-PUB do_type() | p_name, p_leaf, has_path, handle, bytes_read, total, ch, idx
+PUB do_type() | p_path, p_leaf, has_path, handle, bytes_read, total, ch, idx
 '' Display contents of a text file. Supports paths like "work/readme.txt".
 ''
-' @local p_name - Pointer to the full path argument
+' @local p_path - Pointer to the full path argument
 ' @local p_leaf - Pointer to leaf filename within the path
 ' @local has_path - True if path contained "/" separators
 ' @local handle - File read handle
@@ -620,8 +620,8 @@ PUB do_type() | p_name, p_leaf, has_path, handle, bytes_read, total, ch, idx
   elseif (check_mount() == FALSE)
   ' error already printed by check_mount()
   ELSE
-    p_name := token(1)
-    p_leaf, has_path := navigate_to_parent(p_name)
+    p_path := token(1)
+    p_leaf, has_path := navigate_to_parent(p_path)
     if p_leaf <> 0
       handle := sd.openFileRead(p_leaf)
       DEBUG("openFileRead handle=", sdec_(handle))
@@ -640,7 +640,7 @@ PUB do_type() | p_name, p_leaf, has_path, handle, bytes_read, total, ch, idx
           ' Display as text
           repeat idx from 0 TO bytes_read - 1
             ch := buffer[idx]
-            if (ch == 13) OR (ch == 10)                 ' CR or LF
+            if (ch == serial.CR) OR (ch == serial.LF)   ' CR or LF
               serial.tx(ch)
             elseif (ch >= 32 AND ch < 127)              ' printable
               serial.tx(ch)
@@ -660,12 +660,12 @@ PUB do_type() | p_name, p_leaf, has_path, handle, bytes_read, total, ch, idx
           serial.fstr1(@"\r\n\r\n[%d bytes]\r\n", total)
 
       if has_path
-        nav_back(p_name)
+        nav_back(p_path)
 
-PUB do_hexdump() | p_name, p_leaf, has_path, handle, bytes_read, offset, idx, ch, fileSize
+PUB do_hexdump() | p_path, p_leaf, has_path, handle, bytes_read, offset, idx, ch, fileSize
 '' Display file contents in hex+ASCII format. Supports paths like "work/data.bin".
 ''
-' @local p_name - Pointer to the full path argument
+' @local p_path - Pointer to the full path argument
 ' @local p_leaf - Pointer to leaf filename within the path
 ' @local has_path - True if path contained "/" separators
 ' @local handle - File read handle
@@ -680,8 +680,8 @@ PUB do_hexdump() | p_name, p_leaf, has_path, handle, bytes_read, offset, idx, ch
   elseif (check_mount() == FALSE)
   ' error already printed by check_mount()
   ELSE
-    p_name := token(1)
-    p_leaf, has_path := navigate_to_parent(p_name)
+    p_path := token(1)
+    p_leaf, has_path := navigate_to_parent(p_path)
     if p_leaf <> 0
       handle := sd.openFileRead(p_leaf)
       DEBUG("openFileRead handle=", sdec_(handle))
@@ -737,9 +737,9 @@ PUB do_hexdump() | p_name, p_leaf, has_path, handle, bytes_read, offset, idx, ch
           serial.fstr1(@"\r\n[%d bytes total]\r\n", fileSize > 0 ? fileSize : offset)
 
       if has_path
-        nav_back(p_name)
+        nav_back(p_path)
 
-PUB do_rename() | p_old, p_new, p_old_leaf, p_new_leaf, has_path, result
+PUB do_rename() | p_old, p_new, p_old_leaf, p_new_leaf, has_path, status
 '' Rename a file or directory in place. Supports paths like "work/old.txt new.txt".
 '' Both names must resolve to the same directory.
 ''
@@ -748,7 +748,7 @@ PUB do_rename() | p_old, p_new, p_old_leaf, p_new_leaf, has_path, result
 ' @local p_old_leaf - Pointer to leaf of old name
 ' @local p_new_leaf - Pointer to leaf of new name
 ' @local has_path - True if old name contained "/" separators
-' @local result - Rename result (SUCCESS or negative error code)
+' @local status - Rename status (SUCCESS or negative error code)
 
   if (ntokens <> 3)
     bad_syntax()
@@ -764,9 +764,9 @@ PUB do_rename() | p_old, p_new, p_old_leaf, p_new_leaf, has_path, result
       ' Extract leaf from new name (ignore any path prefix)
       p_new_leaf := path_leaf(p_new)
 
-      result := sd.rename(p_old_leaf, p_new_leaf)
+      status := sd.rename(p_old_leaf, p_new_leaf)
 
-      if result == sd.SUCCESS
+      if status == sd.SUCCESS
         serial.fstr2(@"Renamed '%s' to '%s'\r\n", p_old_leaf, p_new_leaf)
       ELSE
         serial.fstr1(@"Failed to rename: %s\r\n", p_old_leaf)
@@ -774,7 +774,7 @@ PUB do_rename() | p_old, p_new, p_old_leaf, p_new_leaf, has_path, result
       if has_path
         nav_back(p_old)
 
-PUB do_move() | p_src, p_dst, p_src_leaf, has_path, dh, result
+PUB do_move() | p_src, p_dst, p_src_leaf, has_path, dh, status
 '' Move a file to a directory, or rename if destination is a plain name.
 '' Examples: mv a.txt work, mv work/a.txt backup, mv a.txt b.txt
 ''
@@ -783,7 +783,7 @@ PUB do_move() | p_src, p_dst, p_src_leaf, has_path, dh, result
 ' @local p_src_leaf - Pointer to leaf of source name
 ' @local has_path - True if source contained "/" separators
 ' @local dh - Directory handle (tests if dest is a directory)
-' @local result - Move/rename result (SUCCESS or negative error code)
+' @local status - Move/rename status (SUCCESS or negative error code)
 
   if (ntokens <> 3)
     bad_syntax()
@@ -801,15 +801,15 @@ PUB do_move() | p_src, p_dst, p_src_leaf, has_path, dh, result
       if dh >= 0
         ' Dest is a directory -- move file into it
         sd.closeDirectoryHandle(dh)
-        result := sd.moveFile(p_src_leaf, p_dst)
-        if result == sd.SUCCESS
+        status := sd.moveFile(p_src_leaf, p_dst)
+        if status == sd.SUCCESS
           serial.fstr2(@"Moved '%s' to %s/\r\n", p_src_leaf, p_dst)
         ELSE
           serial.fstr1(@"Failed to move: %s\r\n", p_src_leaf)
       ELSE
         ' Dest is not a directory -- rename in place
-        result := sd.rename(p_src_leaf, path_leaf(p_dst))
-        if result == sd.SUCCESS
+        status := sd.rename(p_src_leaf, path_leaf(p_dst))
+        if status == sd.SUCCESS
           serial.fstr2(@"Renamed '%s' to '%s'\r\n", p_src_leaf, path_leaf(p_dst))
         ELSE
           serial.fstr1(@"Failed to rename: %s\r\n", p_src_leaf)
@@ -817,7 +817,7 @@ PUB do_move() | p_src, p_dst, p_src_leaf, has_path, dh, result
       if has_path
         nav_back(p_src)
 
-PUB do_copy() | p_src, p_dst, p_src_leaf, p_dst_leaf, src_has_path, dst_has_path, dst_is_dir, dh, h_src, h_dst, bytes_read, bytes_written, total, src_open, dst_open, ok
+PUB do_copy() | p_src, p_dst, p_src_leaf, p_dst_leaf, src_has_path, dst_has_path, dst_is_dir, dh, srcHndl, dstHndl, bytes_read, bytes_written, total, src_open, dst_open, ok
 '' Copy a file. Supports paths and "copy file dir" (keeps source name).
 '' Examples: copy a.txt b.txt, copy a.txt work, copy work/a.txt backup/b.txt
 ''
@@ -829,9 +829,10 @@ PUB do_copy() | p_src, p_dst, p_src_leaf, p_dst_leaf, src_has_path, dst_has_path
 ' @local dst_has_path - True if destination contained "/" separators
 ' @local dst_is_dir - True if destination is an existing directory
 ' @local dh - Directory handle (tests if dest is a directory)
-' @local h_src - Source file read handle
-' @local h_dst - Destination file write handle
+' @local srcHndl - Source file read handle
+' @local dstHndl - Destination file write handle
 ' @local bytes_read - Bytes returned from readHandle per iteration
+' @local bytes_written - Bytes accepted by writeHandle for the current buffer
 ' @local total - Cumulative bytes copied
 ' @local src_open - True if source handle is open and needs closing
 ' @local dst_open - True if destination handle is open and needs closing
@@ -861,8 +862,8 @@ PUB do_copy() | p_src, p_dst, p_src_leaf, p_dst_leaf, src_has_path, dst_has_path
         ok := FALSE
 
     if (ok)
-      h_src := sd.openFileRead(p_src_leaf)
-      if (h_src < 0)
+      srcHndl := sd.openFileRead(p_src_leaf)
+      if (srcHndl < 0)
         serial.fstr1(@"Source file not found: %s\r\n", p_src_leaf)
         ok := FALSE
       ELSE
@@ -892,8 +893,8 @@ PUB do_copy() | p_src, p_dst, p_src_leaf, p_dst_leaf, src_has_path, dst_has_path
           p_dst_leaf := p_src_leaf
 
     if (ok)
-      h_dst := sd.createFileNew(p_dst_leaf)
-      if (h_dst < 0)
+      dstHndl := sd.createFileNew(p_dst_leaf)
+      if (dstHndl < 0)
         serial.fstr1(@"Cannot create destination: %s\r\n", p_dst_leaf)
         ok := FALSE
       ELSE
@@ -914,19 +915,19 @@ PUB do_copy() | p_src, p_dst, p_src_leaf, p_dst_leaf, src_has_path, dst_has_path
       total := 0
       bytes_written := 0
       repeat
-        bytes_read := sd.readHandle(h_src, @buffer, BUFFER_SIZE)
+        bytes_read := sd.readHandle(srcHndl, @buffer, BUFFER_SIZE)
         if (bytes_read <= 0)
           quit
-        bytes_written := sd.writeHandle(h_dst, @buffer, bytes_read)
+        bytes_written := sd.writeHandle(dstHndl, @buffer, bytes_read)
         if (bytes_written <> bytes_read)
           quit
         total += bytes_written
 
     ' Always close any open handles
     if (src_open)
-      sd.closeFileHandle(h_src)
+      sd.closeFileHandle(srcHndl)
     if (dst_open)
-      sd.closeFileHandle(h_dst)
+      sd.closeFileHandle(dstHndl)
 
     if (ok)
       if (bytes_read < 0)
@@ -938,41 +939,41 @@ PUB do_copy() | p_src, p_dst, p_src_leaf, p_dst_leaf, src_has_path, dst_has_path
       ELSE
         serial.fstr2(@"Copied %d bytes to %s\r\n", total, p_dst_leaf)
 
-PUB do_delete() | p_name, p_leaf, has_path, result
+PUB do_delete() | p_path, p_leaf, has_path, status
 '' Delete a file. Supports paths like "work/test.txt".
 ''
-' @local p_name - Pointer to the full path argument
+' @local p_path - Pointer to the full path argument
 ' @local p_leaf - Pointer to leaf filename within the path
 ' @local has_path - True if path contained "/" separators
-' @local result - Delete result (SUCCESS or negative error code)
+' @local status - Delete status (SUCCESS or negative error code)
 
   if (ntokens <> 2)
     bad_syntax()
   elseif (check_mount() == FALSE)
   ' error already printed by check_mount()
   ELSE
-    p_name := token(1)
-    p_leaf, has_path := navigate_to_parent(p_name)
+    p_path := token(1)
+    p_leaf, has_path := navigate_to_parent(p_path)
     if p_leaf <> 0
-      result := sd.deleteFile(p_leaf)
+      status := sd.deleteFile(p_leaf)
 
-      if result == sd.SUCCESS
+      if status == sd.SUCCESS
         serial.fstr1(@"Deleted: %s\r\n", p_leaf)
       ELSE
         serial.fstr1(@"Failed to delete: %s\r\n", p_leaf)
 
       if has_path
-        nav_back(p_name)
+        nav_back(p_path)
 
-PUB do_rmdir() | p_name, p_leaf, has_path, dh, result, p_entry, is_empty
+PUB do_rmdir() | p_path, p_leaf, has_path, dh, result, p_name, is_empty
 '' Remove an empty directory. Supports paths like "work/logs".
 ''
-' @local p_name - Pointer to the full path argument
+' @local p_path - Pointer to the full path argument
 ' @local p_leaf - Pointer to leaf directory name within the path
 ' @local has_path - True if path contained "/" separators
 ' @local dh - Directory handle to verify existence
 ' @local result - readDirectoryHandle/deleteFile result (SUCCESS or negative error code)
-' @local p_entry - Pointer to current entry name during emptiness check
+' @local p_name - Pointer to current entry name string
 ' @local is_empty - True if directory contains no real entries
 
   if (ntokens <> 2)
@@ -980,8 +981,8 @@ PUB do_rmdir() | p_name, p_leaf, has_path, dh, result, p_entry, is_empty
   elseif (check_mount() == FALSE)
   ' error already printed by check_mount()
   ELSE
-    p_name := token(1)
-    p_leaf, has_path := navigate_to_parent(p_name)
+    p_path := token(1)
+    p_leaf, has_path := navigate_to_parent(p_path)
     if p_leaf <> 0
       ' Open directory to verify it exists and is a directory
       dh := sd.openDirectory(p_leaf)
@@ -994,8 +995,8 @@ PUB do_rmdir() | p_name, p_leaf, has_path, dh, result, p_entry, is_empty
           result := sd.readDirectoryHandle(dh)
           if (result == 0)
             quit
-          p_entry := sd.fileName()
-          if (strcomp(p_entry, @".") OR strcomp(p_entry, @".."))
+          p_name := sd.fileName()
+          if (strcomp(p_name, @".") OR strcomp(p_name, @".."))
             next
           ' Found a real entry -- not empty
           is_empty := FALSE
@@ -1014,7 +1015,7 @@ PUB do_rmdir() | p_name, p_leaf, has_path, dh, result, p_entry, is_empty
             serial.fstr1(@"Failed to remove: %s\r\n", p_leaf)
 
       if has_path
-        nav_back(p_name)
+        nav_back(p_path)
 
 PUB do_demo()
 '' Create a set of demo files (HELLO.TXT, README.TXT, NUMBERS.TXT) in the current directory.
@@ -1309,10 +1310,10 @@ PUB do_bench() | wasMounted, card_ok, tStart, tElapsed, sector, rate, readResult
       if (NOT wasMounted)
         sd.stop()
 
-PUB do_touch() | p_name, p_leaf, has_path, handle
+PUB do_touch() | p_path, p_leaf, has_path, handle
 '' Create an empty file. Supports paths like "work/newfile.txt".
 ''
-' @local p_name - Pointer to the full path argument
+' @local p_path - Pointer to the full path argument
 ' @local p_leaf - Pointer to leaf filename within the path
 ' @local has_path - True if path contained "/" separators
 ' @local handle - File write handle (created then immediately closed)
@@ -1322,8 +1323,8 @@ PUB do_touch() | p_name, p_leaf, has_path, handle
   elseif (check_mount() == FALSE)
   ' error already printed by check_mount()
   ELSE
-    p_name := token(1)
-    p_leaf, has_path := navigate_to_parent(p_name)
+    p_path := token(1)
+    p_leaf, has_path := navigate_to_parent(p_path)
     if p_leaf <> 0
       handle := sd.createFileNew(p_leaf)
 
@@ -1334,7 +1335,7 @@ PUB do_touch() | p_name, p_leaf, has_path, handle
         serial.fstr1(@"Failed to create: %s\r\n", p_leaf)
 
       if has_path
-        nav_back(p_name)
+        nav_back(p_path)
 
 PUB do_label() | p_label
 '' Display or set the volume label.
@@ -1377,7 +1378,7 @@ PUB do_alias()
   serial.fstr0(@"  label       vol         Volume label\r\n")
   serial.fstr0(@"  cls         clear       Clear screen\r\n")
 
-PUB do_date() | yr, mo, dy, hr, mn, sec, result
+PUB do_date() | yr, mo, dy, hr, mn, sec, status
 '' Display or set the driver clock. Usage: date [YYYY MM DD HH MM SS]
 ''
 ' @local yr - Year
@@ -1386,7 +1387,7 @@ PUB do_date() | yr, mo, dy, hr, mn, sec, result
 ' @local hr - Hour
 ' @local mn - Minute
 ' @local sec - Second
-' @local result - setDate return value
+' @local status - setDate status (SUCCESS or negative error code)
 
   if (ntokens <> 1 AND ntokens <> 7)
     serial.fstr0(@"Usage: date                   Show current date/time\r\n")
@@ -1401,9 +1402,9 @@ PUB do_date() | yr, mo, dy, hr, mn, sec, result
     hr  := decval(token(4))
     mn  := decval(token(5))
     sec := decval(token(6))
-    result := sd.setDate(yr, mo, dy, hr, mn, sec)
-    if (result < 0)
-      serial.fstr1(@"Invalid date/time (error %d)\r\n", result)
+    status := sd.setDate(yr, mo, dy, hr, mn, sec)
+    if (status < 0)
+      serial.fstr1(@"Invalid date/time (error %d)\r\n", status)
     ELSE
       serial.fstr0(@"Date set: ")
       emit_datetime(yr, mo, dy, hr, mn, sec)
@@ -1533,7 +1534,7 @@ PRI nav_back(p_parent) | depth, idx
   repeat depth
     sd.changeDirectory(@"..")
 
-PRI tree_walk(p_path, depth) | dh, result, p_name, attrib, name_buf[4], reopen_ok
+PRI tree_walk(p_path, depth) | dh, p_entry, p_name, attrib, name_buf[4], reopen_ok
 ' Recursively display a directory tree.
 ' Enumerates entries, prints files, and recurses into subdirectories.
 ' Max depth 8 to protect stack.
@@ -1541,10 +1542,9 @@ PRI tree_walk(p_path, depth) | dh, result, p_name, attrib, name_buf[4], reopen_o
 ' @param p_path - Pointer to directory path to enumerate (relative to CWD)
 ' @param depth - Current indentation level (0 = root of tree)
 ' @local dh - Directory handle for current level
-' @local result - readDirectoryHandle result
+' @local p_entry - Pointer to 32-byte FAT directory entry
 ' @local p_name - Pointer to current entry name string
 ' @local attrib - FAT attribute byte for current entry
-' @local idx - Loop index (reserved for future use)
 ' @local name_buf - 16-byte buffer to save directory name across reopen
 ' @local reopen_ok - True if directory reopen succeeded after recursion
 
@@ -1566,8 +1566,8 @@ PRI tree_walk(p_path, depth) | dh, result, p_name, attrib, name_buf[4], reopen_o
 
       reopen_ok := TRUE
       repeat while reopen_ok
-        result := sd.readDirectoryHandle(dh)
-        if result == 0
+        p_entry := sd.readDirectoryHandle(dh)
+        if p_entry == 0
           quit
 
         p_name := sd.fileName()
@@ -1614,20 +1614,20 @@ PRI tree_indent(depth)
   repeat depth
     serial.fstr0(@"  ")
 
-PRI tree_skip_to(dh, p_past_name) | result, p_name, found
+PRI tree_skip_to(dh, p_past_name) | p_entry, p_name, found
 ' Advance a directory handle past the named entry and all entries before it.
 ' Used after reopening a directory to resume enumeration where we left off.
 '
 ' @param dh - Open directory handle to advance
 ' @param p_past_name - Pointer to name string to skip past
-' @local result - readDirectoryHandle result
+' @local p_entry - Pointer to 32-byte FAT directory entry
 ' @local p_name - Pointer to current entry name string
 ' @local found - True when the target entry has been found
 
   found := FALSE
   repeat while NOT found
-    result := sd.readDirectoryHandle(dh)
-    if result == 0
+    p_entry := sd.readDirectoryHandle(dh)
+    if p_entry == 0
       quit
     p_name := sd.fileName()
     if strcomp(p_name, p_past_name)
@@ -1643,6 +1643,7 @@ PRI show_card_summary() | total_mb, size_gb, op_hz, op_mhz_int, op_mhz_tenths, c
 ' @local op_mhz_tenths - Tenths digit for display (e.g., 8 for 21.875 -> 21.8)
 ' @local claimed_mhz - CSD TRAN_SPEED claim in MHz
 ' @local warnings - Driver warning flags bitmask (CW_*)
+' @local capabilities - Driver capability flags bitmask (CC_*)
 
   total_mb := sd.cardSizeSectors() / SECTORS_PER_MB
   size_gb := (total_mb + 953) / 954                     ' decimal GB (marketed card size)
@@ -1664,13 +1665,13 @@ PRI show_card_summary() | total_mb, size_gb, op_hz, op_mhz_int, op_mhz_tenths, c
   if capabilities
     serial.fstr1(@"  Card capabilities: $%02x (see cardCapabilities() for meanings)\r\n", capabilities)
 
-PRI check_mount() : status
+PRI check_mount() : bMounted
 ' Check if the SD card is mounted and print an error message if not.
 '
-' @returns status - True if mounted, false otherwise
+' @returns bMounted - True if mounted, false otherwise
 
-  status := mounted
-  if (status == FALSE)
+  bMounted := mounted
+  if (bMounted == FALSE)
     serial.fstr0(@"SD card not mounted. Use 'mount' command first.\r\n")
 
 PRI go_up_directory() | idx, len
@@ -1725,32 +1726,32 @@ CON { STRUCT accessors (kept for do_card_info / detectFilesystem) }
 
 ' ── MBR partition entry accessors ──────────────────────────────────────────────
 
-PRI partType(^sd.mbr_partition_t pEntry) : value
-' Get the partition type byte from an MBR partition entry.
+PRI partType(^sd.mbr_partition_t pPartEntry) : partTypeCode
+' Get partition type code from MBR partition entry.
 '
-' @param pEntry - Typed pointer to MBR partition entry struct
-' @returns value - Partition type byte ($0C = FAT32 LBA, etc.)
+' @param pPartEntry - Pointer to MBR partition entry
+' @returns partTypeCode - Partition type code ($0B/$0C = FAT32)
 
-  value := pEntry.partType
+  partTypeCode := pPartEntry.partType
 
-PRI partLbaStart(^sd.mbr_partition_t pEntry) : value
-' Get the LBA start sector from an MBR partition entry.
+PRI partLbaStart(^sd.mbr_partition_t pPartEntry) : partLbaSctr
+' Get LBA start sector from MBR partition entry.
 '
-' @param pEntry - Typed pointer to MBR partition entry struct
-' @returns value - LBA sector number where partition begins
+' @param pPartEntry - Pointer to MBR partition entry
+' @returns partLbaSctr - First sector of partition (LBA)
 
-  value := pEntry.lbaStart
+  partLbaSctr := pPartEntry.lbaStart
 
 ' ── VBR accessor (used by resolveType07) ─────────────────────────────────────
 
-PRI vbrOemNameByte(^sd.vbr_t pRec, byteIdx) : value
+PRI vbrOemNameByte(^sd.vbr_t pVbrRec, byteIdx) : oemNameChar
 ' Get a single byte from the OEM name field in a VBR (Volume Boot Record).
 '
-' @param pRec - Typed pointer to VBR struct overlay
+' @param pVbrRec - Pointer to Volume Boot Record
 ' @param byteIdx - Byte index within the 8-byte OEM name field
-' @returns value - Character byte at the specified index
+' @returns oemNameChar - Character byte at the specified index
 
-  value := pRec.oemName[byteIdx]
+  oemNameChar := pVbrRec.oemName[byteIdx]
 
 CON { shared utility methods }
 
@@ -1941,19 +1942,21 @@ PRI lcstr(p_str) : p_lcstr | ch
       BYTE[p_str] := ch + 32
     ++p_str
 
-PRI emit_zpad(value, width) | divisor, digit
+PRI emit_zpad(number, width) | divisor, digit
 ' Emit a decimal number with leading zero padding to the specified width.
 '
-' @param value - Non-negative integer to emit
-' @param width - Minimum field width (2 or 4)
+' @param number - Non-negative integer to emit
+' @param width - Exact count of digits to emit (2 or 4); a number too large for the field is not handled
+' @local divisor - Power-of-ten place value for the digit being emitted
+' @local digit - Digit extracted for the current place
 
   divisor := 1
   repeat width - 1
     divisor *= 10
 
   repeat width
-    digit := value / divisor
-    value := value // divisor
+    digit := number / divisor
+    number := number // divisor
     divisor /= 10
     serial.tx(digit + "0")
 
@@ -1979,17 +1982,17 @@ PRI emit_datetime(yr, mo, dy, hr, mn, sec)
   serial.tx(":")
   emit_zpad(sec, 2)
 
-PRI decval(p_str) : value | ch
+PRI decval(p_str) : parsedNum | ch
 ' Parse a null-terminated decimal string to an integer.
 '
 ' @param p_str - Pointer to null-terminated decimal string
-' @returns value - Parsed integer value (0 if no digits found)
+' @returns parsedNum - Parsed integer (0 if no digits found)
 ' @local ch - Current character
 
   repeat strsize(p_str)
     ch := BYTE[p_str++]
     if (ch >= "0" AND ch <= "9")
-      value := value * 10 + (ch - "0")
+      parsedNum := parsedNum * 10 + (ch - "0")
 
 CON { inline parser }
 
@@ -2001,13 +2004,13 @@ PRI parserReset()
   longfill(@tkPtrs, 0, CLI_MAX_TKNS)
   ntokens := 0
 
-PRI parse() : count | pScan
+PRI parse() : tokenCnt | pScan
 ' Parse the input buffer into tokens separated by spaces and tabs.
 '
-' @returns count - Number of tokens found
+' @returns tokenCnt - Number of tokens found
 ' @local pScan - Scan pointer through cliBuf
 
-  count := 0
+  tokenCnt := 0
   longfill(@tkPtrs, 0, CLI_MAX_TKNS)
   ntokens := 0
 
@@ -2016,19 +2019,19 @@ PRI parse() : count | pScan
 
     repeat while (ntokens < CLI_MAX_TKNS)
       ' skip separators (space, tab)
-      repeat while (BYTE[pScan] == " ") OR (BYTE[pScan] == 9)
+      repeat while (BYTE[pScan] == " ") OR (BYTE[pScan] == serial.TAB)
         pScan++
       if (BYTE[pScan] == 0)                             ' end of string
         quit
       tkPtrs[ntokens++] := pScan                        ' save token start
       ' walk to next separator or end
       repeat while (BYTE[pScan] <> 0)
-        if (BYTE[pScan] == " ") OR (BYTE[pScan] == 9)
+        if (BYTE[pScan] == " ") OR (BYTE[pScan] == serial.TAB)
           BYTE[pScan++] := 0                            ' terminate token
           quit
         pScan++
 
-    count := ntokens
+    tokenCnt := ntokens
 
 PRI token(idx) : p_str
 ' Return pointer to the parsed token at the given index.
@@ -2040,22 +2043,22 @@ PRI token(idx) : p_str
   if (idx >= 0) AND (idx < CLI_MAX_TKNS)
     p_str := tkPtrs[idx]
 
-PRI idCommand(pCmdStr) : eCmdId | nIdx, pEntry, pStr
+PRI idCommand(pCmdStr) : eCmdId | nIdx, pCmdEntry, pStr
 ' Look up a command string in the command table and return its enum value.
 '
 ' @param pCmdStr - Pointer to lowercase command string to look up
 ' @returns eCmdId - Command enum value (CMD_UNKNOWN if not found)
 ' @local nIdx - Loop index through command table entries
-' @local pEntry - Pointer to current command table entry
+' @local pCmdEntry - Pointer to current command table entry
 ' @local pStr - Pointer to command string within the entry
 
   eCmdId := CMD_UNKNOWN
 
   repeat nIdx from 0 TO cmdCt - 1
-    pEntry := @@WORD[@cmdTable][nIdx]                   ' get pointer from table
-    pStr := @BYTE[pEntry][1]                            ' skip enum byte, point to string
+    pCmdEntry := @@WORD[@cmdTable][nIdx]                   ' get pointer from table
+    pStr := @BYTE[pCmdEntry][1]                            ' skip enum byte, point to string
     if strcomp(pCmdStr, pStr)
-      eCmdId := BYTE[pEntry][0]                         ' matched - return embedded enum
+      eCmdId := BYTE[pCmdEntry][0]                         ' matched - return embedded enum
       quit
 
 CON { strings / lists }

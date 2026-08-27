@@ -32,7 +32,6 @@ CON
      WRITE_SIZE      = 2048          ' Bytes per write chunk
      FILL_WRITES     = 32           ' Number of WRITE_SIZE writes to span multiple clusters (32*2048 = 64KB)
      PATTERN_BYTE    = $A5           ' Known byte pattern for integrity checks
-     GUARD_SIZE      = 16
 
      ' Peak on-card footprint, in units of one 64 KB fill (FILL_WRITES x
      ' WRITE_SIZE): 3 of them alive at once -- DEFRAG_A, SPACER, and the 64 KB
@@ -81,12 +80,12 @@ fillPrefix      BYTE    "FILL", 0
 
 ' Buffers
 writeBuffer     BYTE    0[WRITE_SIZE]
-writeBuffer_guard BYTE  0[GUARD_SIZE]
+writeBuffer_guard BYTE  0[utils.GUARD_SIZE]
 readBuffer      BYTE    0[WRITE_SIZE]
-readBuffer_guard BYTE   0[GUARD_SIZE]
+readBuffer_guard BYTE   0[utils.GUARD_SIZE]
 
 
-PUB go() | result, handle, h2, frags, bytesWritten, bytesRead, idx, secPerClus, cBytes, freeSec, freeClus, needClus, bystandOk, bystandBytes
+PUB go() | status, handle, hndl2, frags, bytesWritten, bytesRead, idx, secPerClus, clstrBytes, freeSec, freeClus, needClus, bBystandOk, bystandBytes, bContiguous, bDataIntact, freeAfter
 '' Main entry point for defragmentation regression tests
 
     debug(" ")
@@ -96,8 +95,8 @@ PUB go() | result, handle, h2, frags, bytesWritten, bytesRead, idx, secPerClus, 
     debug("==============================================")
 
     ' Mount the card
-    result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    ifnot utils.requireSetup(result == 0, @"SETUP: mount SD card")
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")
         debug("ERROR: Could not mount SD card!")
         utils.ShowTestEndCounts()
         debug("END_SESSION")
@@ -121,17 +120,17 @@ PUB go() | result, handle, h2, frags, bytesWritten, bytesRead, idx, secPerClus, 
     ' fragment-count assertions fail for the wrong reason.
     ' ------------------------------------------------------------------
     secPerClus := sd.sectorsPerCluster()
-    cBytes     := sd.clusterBytes()
+    clstrBytes     := sd.clusterBytes()
     freeSec    := sd.freeSpace()
     freeClus   := 0
     if secPerClus > 0
         freeClus := freeSec / secPerClus
-    needClus := utils.clustersForBytes(PEAK_BYTES, cBytes) + 1
+    needClus := utils.clustersForBytes(PEAK_BYTES, clstrBytes) + 1
 
-    debug("* Geometry: ", udec(secPerClus), " sec/clus, ", udec(cBytes), " bytes/clus, ", udec(freeClus), " free clusters")
+    debug("* Geometry: ", udec(secPerClus), " sec/clus, ", udec(clstrBytes), " bytes/clus, ", udec(freeClus), " free clusters")
 
-    if cBytes == 0 or not utils.assertFreeSpace(freeClus, needClus)
-        debug("  *** SETUP NOT MET: need ", udec_(needClus), " free clusters, have ", udec_(freeClus), " (cBytes=", udec_(cBytes), ") -- defrag tests NOT run ***")
+    if clstrBytes == 0 or not utils.assertFreeSpace(freeClus, needClus)
+        debug("  *** SETUP NOT MET: need ", udec_(needClus), " free clusters, have ", udec_(freeClus), " (clstrBytes=", udec_(clstrBytes), ") -- defrag tests NOT run ***")
         sd.unmount()
         utils.ShowTestEndCounts()
         debug("END_SESSION")
@@ -171,8 +170,8 @@ PUB go() | result, handle, h2, frags, bytesWritten, bytesRead, idx, secPerClus, 
         bytefill(@writeBuffer, PATTERN_BYTE, WRITE_SIZE)
         sd.writeHandle(handle, @writeBuffer, WRITE_SIZE)
         sd.closeFileHandle(handle)
-        result := sd.isFileContiguous(@fileA)
-        utils.evaluateBool(result, @"isFileContiguous", true)
+        bContiguous := sd.isFileContiguous(@fileA)
+        utils.evaluateBool(bContiguous, @"isFileContiguous", true)
     else
         debug("  SKIP: createFileNew failed")
         utils.recordFail()
@@ -188,12 +187,12 @@ PUB go() | result, handle, h2, frags, bytesWritten, bytesRead, idx, secPerClus, 
             sd.writeHandle(handle, @writeBuffer, WRITE_SIZE)
         sd.closeFileHandle(handle)
     ' Step 2: Create SPACER with enough data to occupy clusters after FILE_A
-    h2 := sd.createFileNew(@spacerFile)
-    if h2 >= 0
+    hndl2 := sd.createFileNew(@spacerFile)
+    if hndl2 >= 0
         bytefill(@writeBuffer, $BB, WRITE_SIZE)
         repeat FILL_WRITES
-            sd.writeHandle(h2, @writeBuffer, WRITE_SIZE)
-        sd.closeFileHandle(h2)
+            sd.writeHandle(hndl2, @writeBuffer, WRITE_SIZE)
+        sd.closeFileHandle(hndl2)
     ' Step 3: Append to FILE_A - must skip over SPACER's clusters, creating fragmentation
     if handle >= 0
         handle := sd.openFileWrite(@fileA)
@@ -224,12 +223,12 @@ PUB go() | result, handle, h2, frags, bytesWritten, bytesRead, idx, secPerClus, 
     frags := sd.fileFragments(@fileA)
     debug("  fragments before compact: ", sdec_(frags))
     utils.evaluateSubBool(frags >= 2, @"file really is fragmented going in", true)
-    result := sd.compactFile(@fileA)
-    if result == 0
-        result := sd.isFileContiguous(@fileA)
-        utils.evaluateSubBool(result, @"isFileContiguous after compact", true)
+    status := sd.compactFile(@fileA)
+    if status == 0
+        bContiguous := sd.isFileContiguous(@fileA)
+        utils.evaluateSubBool(bContiguous, @"isFileContiguous after compact", true)
     else
-        debug("  compactFile returned error: ", sdec_(result))
+        debug("  compactFile returned error: ", sdec_(status))
         utils.evaluateSubBool(false, @"isFileContiguous after compact", true)
     utils.showSubTestResults()
     ' Clean up Test 3/4 files
@@ -246,12 +245,12 @@ PUB go() | result, handle, h2, frags, bytesWritten, bytesRead, idx, secPerClus, 
         repeat FILL_WRITES
             sd.writeHandle(handle, @writeBuffer, WRITE_SIZE)
         sd.closeFileHandle(handle)
-    h2 := sd.createFileNew(@spacerFile)
-    if h2 >= 0
+    hndl2 := sd.createFileNew(@spacerFile)
+    if hndl2 >= 0
         bytefill(@writeBuffer, $BB, WRITE_SIZE)
         repeat FILL_WRITES
-            sd.writeHandle(h2, @writeBuffer, WRITE_SIZE)
-        sd.closeFileHandle(h2)
+            sd.writeHandle(hndl2, @writeBuffer, WRITE_SIZE)
+        sd.closeFileHandle(hndl2)
     handle := sd.openFileWrite(@fileA)
     if handle >= 0
         bytefill(@writeBuffer, PATTERN_BYTE, WRITE_SIZE)
@@ -262,19 +261,19 @@ PUB go() | result, handle, h2, frags, bytesWritten, bytesRead, idx, secPerClus, 
     frags := sd.fileFragments(@fileA)
     utils.evaluateSubBool(frags >= 2, @"file is fragmented", true)
     ' Compact
-    result := sd.compactFile(@fileA)
-    utils.evaluateSubValue(result, @"compactFile result", 0)
+    status := sd.compactFile(@fileA)
+    utils.evaluateSubValue(status, @"compactFile result", 0)
     ' Read back first WRITE_SIZE bytes and verify all are PATTERN_BYTE
     handle := sd.openFileRead(@fileA)
     if handle >= 0
         bytefill(@readBuffer, 0, WRITE_SIZE)
         bytesRead := sd.readHandle(handle, @readBuffer, WRITE_SIZE)
-        result := true
+        bDataIntact := true
         repeat idx from 0 to WRITE_SIZE - 1
             if readBuffer[idx] <> PATTERN_BYTE
-                result := false
+                bDataIntact := false
                 quit
-        utils.evaluateSubBool(result, @"data intact after compact", true)
+        utils.evaluateSubBool(bDataIntact, @"data intact after compact", true)
         sd.closeFileHandle(handle)
     else
         utils.evaluateSubBool(false, @"data intact after compact", true)
@@ -294,8 +293,8 @@ PUB go() | result, handle, h2, frags, bytesWritten, bytesRead, idx, secPerClus, 
         bytefill(@writeBuffer, PATTERN_BYTE, WRITE_SIZE)
         sd.writeHandle(handle, @writeBuffer, WRITE_SIZE)
         sd.closeFileHandle(handle)
-        result := sd.compactFile(@fileA)
-        utils.evaluateSingleValue(result, @"compactFile result", 0)
+        status := sd.compactFile(@fileA)
+        utils.evaluateSingleValue(status, @"compactFile result", 0)
     else
         utils.recordFail()
     sd.deleteFile(@fileA)
@@ -307,8 +306,8 @@ PUB go() | result, handle, h2, frags, bytesWritten, bytesRead, idx, secPerClus, 
         bytefill(@writeBuffer, PATTERN_BYTE, 64)
         sd.writeHandle(handle, @writeBuffer, 64)
         ' Do NOT close - attempt compact while open
-        result := sd.compactFile(@fileA)
-        utils.evaluateSingleValue(result, @"compactFile result", sd.E_FILE_OPEN_FOR_COMPACT)
+        status := sd.compactFile(@fileA)
+        utils.evaluateSingleValue(status, @"compactFile result", sd.E_FILE_OPEN_FOR_COMPACT)
         sd.closeFileHandle(handle)
     else
         utils.recordFail()
@@ -316,16 +315,16 @@ PUB go() | result, handle, h2, frags, bytesWritten, bytesRead, idx, secPerClus, 
 
     ' --- Test 8: compactFile() on nonexistent file ---
     utils.startTest(@"compactFile() on nonexistent file returns E_FILE_NOT_FOUND")
-    result := sd.compactFile(@nonexistent)
-    utils.evaluateSingleValue(result, @"compactFile result", sd.E_FILE_NOT_FOUND)
+    status := sd.compactFile(@nonexistent)
+    utils.evaluateSingleValue(status, @"compactFile result", sd.E_FILE_NOT_FOUND)
 
     ' --- Test 9: compactFile() on empty file ---
     utils.startTest(@"compactFile() on empty file returns SUCCESS")
     handle := sd.createFileNew(@fileEmpty)
     if handle >= 0
         sd.closeFileHandle(handle)
-        result := sd.compactFile(@fileEmpty)
-        utils.evaluateSingleValue(result, @"compactFile result", 0)
+        status := sd.compactFile(@fileEmpty)
+        utils.evaluateSingleValue(status, @"compactFile result", 0)
     else
         utils.recordFail()
     sd.deleteFile(@fileEmpty)
@@ -363,15 +362,15 @@ PUB go() | result, handle, h2, frags, bytesWritten, bytesRead, idx, secPerClus, 
     ' BYSTANDER first, so it occupies low clusters -- the range the defective
     ' scan mis-read. Distinct pattern byte so a stolen cluster shows up as data,
     ' not just as a count.
-    bystandOk := false
+    bBystandOk := false
     handle := sd.createFileNew(@bystander)
     if handle >= 0
         bytefill(@writeBuffer, $5C, WRITE_SIZE)
         repeat FILL_WRITES
             sd.writeHandle(handle, @writeBuffer, WRITE_SIZE)
         sd.closeFileHandle(handle)
-        bystandOk := (sd.fileFragments(@bystander) >= 1)
-    utils.evaluateSubBool(bystandOk, @"bystander created and allocated", true)
+        bBystandOk := (sd.fileFragments(@bystander) >= 1)
+    utils.evaluateSubBool(bBystandOk, @"bystander created and allocated", true)
 
     ' Now fragment a victim around a spacer, exactly as test 3 does, then free
     ' the spacer so the compaction has a hole to search into.
@@ -381,12 +380,12 @@ PUB go() | result, handle, h2, frags, bytesWritten, bytesRead, idx, secPerClus, 
         repeat FILL_WRITES
             sd.writeHandle(handle, @writeBuffer, WRITE_SIZE)
         sd.closeFileHandle(handle)
-    h2 := sd.createFileNew(@spacerFile)
-    if h2 >= 0
+    hndl2 := sd.createFileNew(@spacerFile)
+    if hndl2 >= 0
         bytefill(@writeBuffer, $BB, WRITE_SIZE)
         repeat FILL_WRITES
-            sd.writeHandle(h2, @writeBuffer, WRITE_SIZE)
-        sd.closeFileHandle(h2)
+            sd.writeHandle(hndl2, @writeBuffer, WRITE_SIZE)
+        sd.closeFileHandle(hndl2)
     handle := sd.openFileWrite(@fileA)
     if handle >= 0
         bytefill(@writeBuffer, PATTERN_BYTE + 1, WRITE_SIZE)
@@ -397,13 +396,13 @@ PUB go() | result, handle, h2, frags, bytesWritten, bytesRead, idx, secPerClus, 
     frags := sd.fileFragments(@fileA)
     utils.evaluateSubBool(frags >= 2, @"victim really is fragmented going in", true)
 
-    result := sd.compactFile(@fileA)
-    utils.evaluateSubValue(result, @"compactFile(victim)", sd.SUCCESS)
+    status := sd.compactFile(@fileA)
+    utils.evaluateSubValue(status, @"compactFile(victim)", sd.SUCCESS)
 
     ' THE ASSERTION. Read the bystander back in full and compare every byte.
     ' A chain freed under it fails here as a short read; a cluster overwritten by
     ' the victim's copy fails as a pattern mismatch.
-    bystandOk := true
+    bBystandOk := true
     bystandBytes := 0
     handle := sd.openFileRead(@bystander)
     if handle >= 0
@@ -411,20 +410,20 @@ PUB go() | result, handle, h2, frags, bytesWritten, bytesRead, idx, secPerClus, 
             bytefill(@readBuffer, 0, WRITE_SIZE)
             bytesRead := sd.readHandle(handle, @readBuffer, WRITE_SIZE)
             if bytesRead <> WRITE_SIZE
-                bystandOk := false
+                bBystandOk := false
                 quit
             bystandBytes += bytesRead
             repeat idx from 0 to WRITE_SIZE - 1
                 if readBuffer[idx] <> $5C
-                    bystandOk := false
+                    bBystandOk := false
                     quit
-            if not bystandOk
+            if not bBystandOk
                 quit
         sd.closeFileHandle(handle)
     else
-        bystandOk := false
+        bBystandOk := false
     utils.evaluateSubValue(bystandBytes, @"bystander readable in full", FILL_WRITES * WRITE_SIZE)
-    utils.evaluateSubBool(bystandOk, @"bystander bytes unchanged by the compaction", true)
+    utils.evaluateSubBool(bBystandOk, @"bystander bytes unchanged by the compaction", true)
     utils.showSubTestResults()
     utils.setCheckCountPerTest(1)
 
@@ -446,8 +445,8 @@ PUB go() | result, handle, h2, frags, bytesWritten, bytesRead, idx, secPerClus, 
         bytesWritten := sd.writeHandle(handle, @writeBuffer, WRITE_SIZE)
         utils.evaluateSubValue(bytesWritten, @"bytes written", WRITE_SIZE)
         sd.closeFileHandle(handle)
-        result := sd.isFileContiguous(@fileContig)
-        utils.evaluateSubBool(result, @"isFileContiguous", true)
+        bContiguous := sd.isFileContiguous(@fileContig)
+        utils.evaluateSubBool(bContiguous, @"isFileContiguous", true)
     else
         debug("  SKIP: createFileContiguous failed: ", sdec_(handle))
         utils.evaluateSubBool(false, @"bytes written check", true)
@@ -458,7 +457,8 @@ PUB go() | result, handle, h2, frags, bytesWritten, bytesRead, idx, secPerClus, 
     ' --- Test 12: createFileContiguous() with insufficient space ---
     ' Use test_max_clusters to constrain the FAT to 20 clusters, then request
     ' more contiguous clusters than available. Clusters 0-1 reserved, 2 is root dir,
-    ' so only clusters 3-19 are usable = 17 clusters. Request 18 clusters worth.
+    ' so only clusters 3-19 are usable = 17 clusters. The request below asks for
+    ' 1 MB, which exceeds 17 clusters at every cluster size the formatter emits.
     utils.startTest(@"createFileContiguous() returns E_NO_CONTIGUOUS_SPACE when constrained")
     sd.setTestMaxClusters(20)                                                    ' Limit FAT to 20 clusters (3-19 usable = 17)
     handle := sd.createFileContiguous(@fileContig, 1_000_000)                    ' 1 MB >> 17 clusters at any cluster size
@@ -480,12 +480,12 @@ PUB go() | result, handle, h2, frags, bytesWritten, bytesRead, idx, secPerClus, 
     if handle >= 0
         sd.closeFileHandle(handle)
     freeSec := sd.freeSpace()                                                    ' baseline with CONTIG.TXT on card
-    h2 := sd.createFileContiguous(@fileContig, 4096)
-    utils.evaluateSubValue(h2, @"duplicate create", sd.E_FILE_EXISTS)
-    if h2 >= 0
-        sd.closeFileHandle(h2)
-    result := sd.freeSpace()
-    utils.evaluateSubValue(result, @"freeSpace unchanged (leak witness)", freeSec)
+    hndl2 := sd.createFileContiguous(@fileContig, 4096)
+    utils.evaluateSubValue(hndl2, @"duplicate create", sd.E_FILE_EXISTS)
+    if hndl2 >= 0
+        sd.closeFileHandle(hndl2)
+    freeAfter := sd.freeSpace()
+    utils.evaluateSubValue(freeAfter, @"freeSpace unchanged (leak witness)", freeSec)
     sd.deleteFile(@fileContig)
     handle := sd.createFileContiguous(@fileContig, 4096)                         ' name must be reusable after delete
     utils.evaluateSubBool(handle >= 0, @"recreate after delete", true)

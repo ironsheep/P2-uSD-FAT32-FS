@@ -560,7 +560,7 @@ PUB go() | result, pLabel, freeSpace, handle, bytesRead, vbrSec, fsiSec, vMajor,
     debug("* Mount/Unmount Tests Complete")
     debug("END_SESSION")
 
-PRI corruptCase(pTitle, lba, offset, newValue, expectedCode) | result
+PRI corruptCase(pTitle, lba, offset, newValue, expectedCode) | status
 ' One structural-corruption case: capture the sector raw, patch one byte,
 ' PROVE the patch landed, assert the specific mount code, restore, verify.
 ' Entered in RAW mode; a failed mount leaves RAW mode, so the fixture holds.
@@ -570,50 +570,63 @@ PRI corruptCase(pTitle, lba, offset, newValue, expectedCode) | result
 ' @param offset - Byte offset within the sector
 ' @param newValue - Corrupting byte value
 ' @param expectedCode - The specific error mount() must return
+' @local status - Most recent raw-I/O or mount return code
 
     utils.startTest(pTitle)
     utils.setCheckCountPerTest(3)
 
-    result := sd.readSectorRaw(lba, @sectorBuffer)
-    if result == 0
+    status := sd.readSectorRaw(lba, @sectorBuffer)
+    if status == 0
         bytemove(@saveBuffer, @sectorBuffer, 512)
         sectorBuffer[offset] := newValue
-        result := sd.writeSectorRaw(lba, @sectorBuffer)
-    if result == 0
-        result := sd.readSectorRaw(lba, @sectorBuffer)   ' prove the patch landed BEFORE judging the mount
-    utils.evaluateSubBool(result == 0 AND sectorBuffer[offset] == newValue, @"corruption landed on card", true)
+        status := sd.writeSectorRaw(lba, @sectorBuffer)
+    if status == 0
+        status := sd.readSectorRaw(lba, @sectorBuffer)   ' prove the patch landed BEFORE judging the mount
+    utils.evaluateSubBool(status == 0 AND sectorBuffer[offset] == newValue, @"corruption landed on card", true)
 
-    result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    utils.evaluateSubValue(result, @"mount returns the specific code", expectedCode)
-    if result == 0
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(status, @"mount returns the specific code", expectedCode)
+    if status == 0
         ' Regression path: the mount accepted a corrupt volume. Get back to
         ' RAW mode so the restore below and the following cases still run.
         sd.unmount()
         sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
 
-    result := sd.writeSectorRaw(lba, @saveBuffer)
-    if result == 0
-        result := sd.readSectorRaw(lba, @sectorBuffer)
-    utils.evaluateSubBool(result == 0 AND sectorBuffer[offset] == saveBuffer[offset], @"restore verified", true)
+    status := sd.writeSectorRaw(lba, @saveBuffer)
+    if status == 0
+        status := sd.readSectorRaw(lba, @sectorBuffer)
+    utils.evaluateSubBool(status == 0 AND sectorBuffer[offset] == saveBuffer[offset], @"restore verified", true)
     utils.showSubTestResults()
 
-PRI rd32(pBuf, offset) : value
+PRI rd32(pBuf, offset) : longValue
 ' Little-endian 32-bit read, byte-assembled (no alignment assumption).
+'
+' @param pBuf - Pointer to the sector buffer holding the field
+' @param offset - Byte offset of the field within that buffer
+' @returns longValue - The four bytes at offset, assembled little-endian
 
-    value := BYTE[pBuf][offset] | BYTE[pBuf][offset+1] << 8 | BYTE[pBuf][offset+2] << 16 | BYTE[pBuf][offset+3] << 24
+    longValue := BYTE[pBuf][offset] | BYTE[pBuf][offset+1] << 8 | BYTE[pBuf][offset+2] << 16 | BYTE[pBuf][offset+3] << 24
 
-PRI wr32(pBuf, offset, value)
+PRI wr32(pBuf, offset, longValue)
 ' Little-endian 32-bit write, byte-assembled (no alignment assumption).
+'
+' @param pBuf - Pointer to the sector buffer holding the field
+' @param offset - Byte offset of the field within that buffer
+' @param longValue - The 32-bit value to store little-endian at offset
 
-    BYTE[pBuf][offset]   := value
-    BYTE[pBuf][offset+1] := value >> 8
-    BYTE[pBuf][offset+2] := value >> 16
-    BYTE[pBuf][offset+3] := value >> 24
+    BYTE[pBuf][offset]   := longValue
+    BYTE[pBuf][offset+1] := longValue >> 8
+    BYTE[pBuf][offset+2] := longValue >> 16
+    BYTE[pBuf][offset+3] := longValue >> 24
 
-PRI rd16(pBuf, offset) : value
+PRI rd16(pBuf, offset) : wordValue
 ' Little-endian 16-bit read, byte-assembled (no alignment assumption).
+'
+' @param pBuf - Pointer to the sector buffer holding the field
+' @param offset - Byte offset of the field within that buffer
+' @returns wordValue - The two bytes at offset, assembled little-endian
 
-    value := BYTE[pBuf][offset] | BYTE[pBuf][offset+1] << 8
+    wordValue := BYTE[pBuf][offset] | BYTE[pBuf][offset+1] << 8
 
 con { license }
 

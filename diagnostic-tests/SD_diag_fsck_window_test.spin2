@@ -128,7 +128,7 @@ VAR
 
     BYTE    buf[512]
 
-PUB go() | result, pStr, cardSectors
+PUB go() | status, pStr, cardSectors
 '' Main entry point - windowed FSCK diagnostic test
 
     debug("==============================================")
@@ -144,8 +144,8 @@ PUB go() | result, pStr, cardSectors
     ' -------------------------------------------------------
     debug("--- Preflight: Card size check ---")
 
-    result := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    if result < 0
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if status < 0
         debug("FATAL: Cannot initialize card!")
         debug("END_SESSION")
         return
@@ -171,11 +171,11 @@ PUB go() | result, pStr, cardSectors
     debug("=== Phase 1: Format card ===")
 
     utils.startTest(@"Format card")
-    result := fmt.format(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    utils.evaluateBool(result, @"format() returns true", true)
+    status := fmt.format(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateBool(status, @"format() returns true", true)
     fmt.stop()
 
-    if not result
+    if not status
         debug("FATAL: Format failed, cannot proceed")
         utils.ShowTestEndCounts()
         debug("END_SESSION")
@@ -226,8 +226,8 @@ PUB go() | result, pStr, cardSectors
     ' -------------------------------------------------------
     debug("=== Phase 3: Inject defects in window 2 ===")
 
-    result := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    if result < 0
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if status < 0
         debug("FATAL: Cannot init card for injection")
         utils.ShowTestEndCounts()
         debug("END_SESSION")
@@ -243,7 +243,7 @@ PUB go() | result, pStr, cardSectors
     writeFATEntry(LOST_CHAIN_MID, LOST_CHAIN_END)
     writeFATEntry(LOST_CHAIN_END, FAT_EOC)
 
-    ' Defect C: Cluster with bad next-pointer (points to invalid cluster 0)
+    ' Defect C: Cluster with bad next-pointer (points to reserved cluster 1)
     ' FSCK should truncate this chain and free the cluster
     debug("  Injecting: bad-ref cluster at ", udec_(BAD_REF_CLUS))
     writeFATEntry(BAD_REF_CLUS, 1)
@@ -323,12 +323,12 @@ PRI runFsckAndCapture() | pStr
     debug("  -- Results: repairs=", udec_(v_repairs), " errors=", udec_(v_errors), " warnings=", udec_(v_warnings))
 
 
-PRI readCardGeometry() | result, numFats
+PRI readCardGeometry() | status, numFats
 ' Read MBR + VBR to populate geometry variables for defect injection.
 ' Uses sd.initCardOnly() for raw sector access.
 
-    result := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    if result < 0
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if status < 0
         debug("FATAL: Cannot init card to read geometry")
         return
 
@@ -352,19 +352,19 @@ PRI readCardGeometry() | result, numFats
     sd.stop()
 
 
-PRI writeFATEntry(cluster, value) | sector, offset, existing
+PRI writeFATEntry(cluster, fatEntry) | sector, offset, existing
 ' Write a single FAT entry via raw sector access.
 ' Preserves upper 4 reserved bits.
 '
 ' @param cluster - Cluster number
-' @param value - New FAT entry value (lower 28 bits)
+' @param fatEntry - New FAT entry value (lower 28 bits)
 
     sector := fat1Sec + (cluster >> FAT_ENTRY_SHIFT)
     offset := (cluster & FAT_ENTRY_MASK) * 4
 
     sd.readSectorRaw(sector, @buf)
     existing := LONG[@buf + offset]
-    LONG[@buf + offset] := (value & FAT_MASK) | (existing & FAT_RESERVED_MASK)
+    LONG[@buf + offset] := (fatEntry & FAT_MASK) | (existing & FAT_RESERVED_MASK)
     sd.writeSectorRaw(sector, @buf)
 
 
@@ -373,7 +373,7 @@ PRI syncFAT2Entry(cluster) | fat1Sector, fat2Sector
 '
 ' @param cluster - Any cluster in the FAT sector to sync
 
-    fat1Sector := fat1Sec + (cluster >> 7)
+    fat1Sector := fat1Sec + (cluster >> FAT_ENTRY_SHIFT)
     fat2Sector := fat1Sector + secPerFat
 
     sd.readSectorRaw(fat1Sector, @buf)

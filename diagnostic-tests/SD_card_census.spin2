@@ -107,10 +107,6 @@ CON
     LARGE_SECTORS   = 64                                        ' 32 KB
     LARGE_BYTES     = LARGE_SECTORS * 512
 
-    ' CSD write-protect bits. Confirmed against DOCs/Specs/Part1PhysicalLayer.txt, NOT recall:
-    '   PERM_WRITE_PROTECT = CSD[13:13]      TMP_WRITE_PROTECT = CSD[12:12]
-    ' readCSDRaw() returns 16 bytes MSB-first, so CSD bit n lives in byte (15 - n>>3), bit n&7.
-    ' Both therefore land in byte 14: bit 5 and bit 4.
     ' Swap-loop poll interval. An init against an EMPTY socket takes ~6 s to fail
     ' (measured, session 30), so the poll cost is dominated by that timeout, not by this.
     POLL_MS         = 500
@@ -136,6 +132,10 @@ CON
     ' to let a truncation pass quietly.
     KEYBUF_LEN      = 256
 
+    ' CSD write-protect bits. Confirmed against DOCs/Specs/Part1PhysicalLayer.txt, NOT recall:
+    '   PERM_WRITE_PROTECT = CSD[13:13]      TMP_WRITE_PROTECT = CSD[12:12]
+    ' readCSDRaw() returns 16 bytes MSB-first, so CSD bit n lives in byte (15 - n>>3), bit n&7.
+    ' Both therefore land in byte 14: bit 5 and bit 4.
     CSD_WP_BYTE     = 14
     CSD_PERM_WP_BIT = $20
     CSD_TMP_WP_BIT  = $10
@@ -256,7 +256,7 @@ PUB go() | status, nCards, tries, noInitSaid
         debug("    card removed.")
 
 
-PRI cardPresent() : yes | status
+PRI cardPresent() : bPresent | status
 ' Ask the DRIVER, never the pins.
 '
 ' *** A BUS READING TAKEN OUTSIDE THE DRIVER MEASURES THE BOARD. *** The retired
@@ -267,12 +267,12 @@ PRI cardPresent() : yes | status
 ' separating a seated card from an empty socket 5/5 against 0/10.
 
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    yes := (status == 0)
-    if not yes
+    bPresent := (status == 0)
+    if not bPresent
         sd.stop()
 
 
-PRI emitRow() | used
+PRI emitRow() | lineLen
 ' Emit keyBuf as one machine line, and REFUSE to let a truncation pass quietly.
 '
 ' sFormatStr stops at maxLen and says nothing. A silently short CATALOG-ROW is worse than
@@ -287,13 +287,13 @@ PRI emitRow() | used
 ' 61 s timeout with 0 of 8 rows emitted, and the grep run to verify the change -- "no raw
 ' debug(zstr_) calls remain" -- reported the BUG as if it were the success condition.
 
-    used := strsize(@keyBuf)
+    lineLen := strsize(@keyBuf)
     debug(zstr_(@keyBuf))                                                       ' NOT emitRow() -- see below
-    if used >= KEYBUF_LEN - 1
+    if lineLen >= KEYBUF_LEN - 1
         debug("CENSUS-TRUNCATED: a machine line hit the ", udec_(KEYBUF_LEN), "-byte cap -- THE ROW ABOVE IS INCOMPLETE AND MUST NOT BE HARVESTED")
 
 
-PRI emitRegHex(p_label, p_bytes, count) | nLen, idx
+PRI emitRegHex(p_label, p_bytes, byteCnt) | nLen, idx
 ' Dump a register as raw hex, in the form a card record wants.
 '
 ' *** THE RECORDS NEED THIS AND NOTHING EMITTED IT. *** Every "Raw Registers" block in
@@ -306,7 +306,7 @@ PRI emitRegHex(p_label, p_bytes, count) | nLen, idx
 ' CATALOG line.
 
     nLen := fmt.sFormatStr1(@keyBuf, KEYBUF_LEN, @"  REG-%s:", p_label)
-    repeat idx from 0 to count - 1
+    repeat idx from 0 to byteCnt - 1
         nLen += fmt.sFormatStr1(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" $%.2x", BYTE[p_bytes][idx])
     emitRow()
 
@@ -402,20 +402,20 @@ PRI runCensus() | sd.cid_t cid, sd.scr_t scr, probe, ocr, sizeMB, psn, mdtYear, 
                    crcRstd, crcMstd, crcRhs, crcMhs, crcRpost, crcMpost)
 
 
-PRI timeRange(idx, lba) | t0, ticksPerUs, got
+PRI timeRange(rangeIdx, lba) | startTicks, ticksPerUs, sctrsRead
 ' Time a 512 B and a 32 KB read at one COLD range. Never re-reads a range measured earlier.
 
     ticksPerUs := clkfreq / 1_000_000
 
-    t0  := getct()
-    got := sd.readSectorsRaw(lba, SMALL_SECTORS, @read_buf)
-    smallUs[idx] := (getct() - t0) / ticksPerUs
-    smallOk[idx] := (got == SMALL_SECTORS) ? 1 : 0
+    startTicks := getct()
+    sctrsRead  := sd.readSectorsRaw(lba, SMALL_SECTORS, @read_buf)
+    smallUs[rangeIdx] := (getct() - startTicks) / ticksPerUs
+    smallOk[rangeIdx] := (sctrsRead == SMALL_SECTORS) ? 1 : 0
 
-    t0  := getct()
-    got := sd.readSectorsRaw(lba + SMALL_SECTORS, LARGE_SECTORS, @read_buf)
-    largeUs[idx] := (getct() - t0) / ticksPerUs
-    largeOk[idx] := (got == LARGE_SECTORS) ? 1 : 0
+    startTicks := getct()
+    sctrsRead  := sd.readSectorsRaw(lba + SMALL_SECTORS, LARGE_SECTORS, @read_buf)
+    largeUs[rangeIdx] := (getct() - startTicks) / ticksPerUs
+    largeOk[rangeIdx] := (sctrsRead == LARGE_SECTORS) ? 1 : 0
 
 
 PRI emitHuman(p_pnm, sizeMB, psn, probe, permWP, tmpWP, hsOk, hsErr, hsActive, spiStd, spiHs)
@@ -434,7 +434,8 @@ PRI emitHuman(p_pnm, sizeMB, psn, probe, permWP, tmpWP, hsOk, hsErr, hsActive, s
 PRI emitCensusRows(mid, prv, psn, mdtYear, mdtMonth, p_pnm, spiStd, spiHs, ...
                    probe, permWP, tmpWP, hsOk, hsErr, hsActive, ...
                    crcRstd, crcMstd, crcRhs, crcMhs, crcRpost, crcMpost) | nLen, idx, p_range, hsFlag, traced
-' CATALOG-CARD then one CATALOG-ROW per range, instr=census.
+' CATALOG-CARD, then a capability row, a probe row, and two CATALOG-ROWs per range
+' (512 B and 32 KB) -- all instr=census.
 '
 ' instr= is what lets harvest_catalog.sh keep instruments apart -- the fix for the catalog's
 ' existing defect, where a table titled "10,000 random single-sector reads" silently contained

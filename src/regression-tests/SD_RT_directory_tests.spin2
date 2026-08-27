@@ -35,7 +35,8 @@ CON
      STALE_POLLUTER_BYTES = 64 * 512
      PEAK_BYTES           = STALE_POLLUTER_BYTES + 32 * 1024
 
-' Uncomment SD_INCLUDE_STACK_CHECK to measure worker cog stack depth
+' SD_INCLUDE_STACK_CHECK (pnut-ts branch only) lights up the worker-cog stack
+' depth report at the end of the run; the flexspin/spintools branches leave it off
 ' RAW + TEST_HOOKS + DEBUG power the cluster-0 fixture: raw entry patch via
 ' readSectorRaw/writeSectorRaw (RAW), setTestInvalidateCaches() so the patched
 ' entry is re-read from the card (TEST_HOOKS), debugGetRootSec() to address
@@ -91,13 +92,13 @@ genFileName     BYTE    0[16]
 
 ' Buffer for read-back verification
 readBuf         BYTE    0[32]
-readBuf_guard   BYTE    0[16]
+readBuf_guard   BYTE    0[utils.GUARD_SIZE]
 
 ' Stale cluster test names and buffers
 staleDir        BYTE    "STALE", 0
 stalePolluter   BYTE    "STPOLL.TXT", 0
-staleBuf        BYTE    0[512]
-staleBuf_guard  BYTE    0[16]
+staleBuf        BYTE    0[sd.SECTOR_SIZE]
+staleBuf_guard  BYTE    0[utils.GUARD_SIZE]
 staleGenName    BYTE    0[16]
 
 ' Cluster-zero fixture (S2 witness): names, the on-disk SFN form for the raw
@@ -112,7 +113,7 @@ czOfs           LONG    0
 czOrigHi        WORD    0
 czOrigLo        WORD    0
 
-PUB go() | result, pEntry, pFilename, attrs, fileCount, idx, handle, bytesRead, secPerClus, cBytes, freeSec, freeClus, needClus, bCwdOk
+PUB go() | status, pEntry, pFilename, attrs, fileCount, idx, handle, bytesRead, secPerClus, clstrBytes, freeSec, freeClus, needClus, bCwdOk, bAllCreated, bFixtureOk
 '' Main entry point for directory regression tests
 ''
 '' Tests directory creation, navigation, listing, and nested directories
@@ -123,8 +124,8 @@ PUB go() | result, pEntry, pFilename, attrs, fileCount, idx, handle, bytesRead, 
     debug("==============================================")
 
     ' Mount the card first
-    result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    ifnot utils.requireSetup(result == 0, @"SETUP: mount SD card")
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")
         debug("ERROR: Could not mount SD card!")
         utils.ShowTestEndCounts()
         debug("END_SESSION")
@@ -145,20 +146,20 @@ PUB go() | result, pEntry, pFilename, attrs, fileCount, idx, handle, bytesRead, 
     ' calls are never chained in one Spin2 expression.
     ' ------------------------------------------------------------------
     secPerClus := sd.sectorsPerCluster()
-    cBytes     := sd.clusterBytes()
+    clstrBytes     := sd.clusterBytes()
     freeSec    := sd.freeSpace()
     freeClus   := 0
     if secPerClus > 0
         freeClus := freeSec / secPerClus
-    needClus := utils.clustersForBytes(PEAK_BYTES, cBytes) + 8                  ' + margin for the directory clusters themselves
+    needClus := utils.clustersForBytes(PEAK_BYTES, clstrBytes) + 8                  ' + margin for the directory clusters themselves
 
-    debug("* Geometry: ", udec(secPerClus), " sec/clus, ", udec(cBytes), " bytes/clus, ", udec(freeClus), " free clusters")
+    debug("* Geometry: ", udec(secPerClus), " sec/clus, ", udec(clstrBytes), " bytes/clus, ", udec(freeClus), " free clusters")
 
     ' Scored gate: the bare-counts form printed a 0-test summary that the runner
     ' read as green. requireSetup records one named failing test so a declined run
     ' is unmistakably RED.
-    ifnot utils.requireSetup(cBytes <> 0 and utils.assertFreeSpace(freeClus, needClus), @"SETUP: free clusters for directory fixtures")
-        debug("  *** SETUP NOT MET: need ", udec_(needClus), " free clusters, have ", udec_(freeClus), " (cBytes=", udec_(cBytes), ") -- directory tests NOT run ***")
+    ifnot utils.requireSetup(clstrBytes <> 0 and utils.assertFreeSpace(freeClus, needClus), @"SETUP: free clusters for directory fixtures")
+        debug("  *** SETUP NOT MET: need ", udec_(needClus), " free clusters, have ", udec_(freeClus), " (clstrBytes=", udec_(clstrBytes), ") -- directory tests NOT run ***")
         sd.unmount()
         utils.ShowTestEndCounts()
         debug("END_SESSION")
@@ -170,16 +171,16 @@ PUB go() | result, pEntry, pFilename, attrs, fileCount, idx, handle, bytesRead, 
     utils.startTestGroup(@"Directory Creation")
 
     utils.startTest(@"newDirectory() creates a directory")
-    result := sd.newDirectory(@testDir1)
-    utils.evaluateSingleValue(result, @"newDirectory()", sd.SUCCESS)
+    status := sd.newDirectory(@testDir1)
+    utils.evaluateSingleValue(status, @"newDirectory()", sd.SUCCESS)
 
     utils.startTest(@"newDirectory() fails if directory exists")
-    result := sd.newDirectory(@testDir1)
-    utils.evaluateSingleValue(result, @"newDirectory() existing", sd.E_FILE_EXISTS)
+    status := sd.newDirectory(@testDir1)
+    utils.evaluateSingleValue(status, @"newDirectory() existing", sd.E_FILE_EXISTS)
 
     utils.startTest(@"Create second directory")
-    result := sd.newDirectory(@testDir2)
-    utils.evaluateSingleValue(result, @"newDirectory() second", sd.SUCCESS)
+    status := sd.newDirectory(@testDir2)
+    utils.evaluateSingleValue(status, @"newDirectory() second", sd.SUCCESS)
 
     ' ----------------------------------
     ' TEST GROUP: Change directory
@@ -187,9 +188,9 @@ PUB go() | result, pEntry, pFilename, attrs, fileCount, idx, handle, bytesRead, 
     utils.startTestGroup(@"Change Directory")
 
     utils.startTest(@"changeDirectory() to new directory")
-    result := sd.changeDirectory(@testDir1)
-    bCwdOk := (result == sd.SUCCESS)
-    utils.evaluateSingleValue(result, @"changeDirectory()", sd.SUCCESS)
+    status := sd.changeDirectory(@testDir1)
+    bCwdOk := (status == sd.SUCCESS)
+    utils.evaluateSingleValue(status, @"changeDirectory()", sd.SUCCESS)
 
     ' Gated on the cd above. Un-gated, a failed cd created FILE1.TXT in ROOT while
     ' the test name claimed the subdirectory -- and the debris outlived the run,
@@ -206,16 +207,16 @@ PUB go() | result, pEntry, pFilename, attrs, fileCount, idx, handle, bytesRead, 
         utils.evaluateBool(false, @"createFileNew() in subdir", true)
 
     utils.startTest(@"changeDirectory() back to parent with ..")
-    result := sd.changeDirectory(@"..")
-    utils.evaluateSingleValue(result, @"changeDirectory(..) ", sd.SUCCESS)
+    status := sd.changeDirectory(@"..")
+    utils.evaluateSingleValue(status, @"changeDirectory(..) ", sd.SUCCESS)
 
     utils.startTest(@"changeDirectory() to root with /")
-    result := sd.changeDirectory(@"/")
-    utils.evaluateSingleValue(result, @"changeDirectory(/)", sd.SUCCESS)
+    status := sd.changeDirectory(@"/")
+    utils.evaluateSingleValue(status, @"changeDirectory(/)", sd.SUCCESS)
 
     utils.startTest(@"changeDirectory() fails for non-existent")
-    result := sd.changeDirectory(@"NOEXIST")
-    utils.evaluateSingleValue(result, @"changeDirectory() non-existent", sd.E_FILE_NOT_FOUND)
+    status := sd.changeDirectory(@"NOEXIST")
+    utils.evaluateSingleValue(status, @"changeDirectory() non-existent", sd.E_FILE_NOT_FOUND)
 
     ' A missing name now reports E_FILE_NOT_FOUND, so E_NOT_A_DIR below can only
     ' mean "exists but is not a directory". The existence proof stays anyway: it
@@ -227,8 +228,8 @@ PUB go() | result, pEntry, pFilename, attrs, fileCount, idx, handle, bytesRead, 
     utils.evaluateSubBool(handle >= 0, @"the file under test exists", true)
     if handle >= 0
         sd.closeFileHandle(handle)
-    result := sd.changeDirectory(@testFile1)                                    ' Should fail - FILE1.TXT is not a directory
-    utils.evaluateSubValue(result, @"changeDirectory() on file", sd.E_NOT_A_DIR)
+    status := sd.changeDirectory(@testFile1)                                    ' Should fail - FILE1.TXT is not a directory
+    utils.evaluateSubValue(status, @"changeDirectory() on file", sd.E_NOT_A_DIR)
     utils.showSubTestResults()
     sd.changeDirectory(@"/")                                                    ' Return to root
 
@@ -246,18 +247,18 @@ PUB go() | result, pEntry, pFilename, attrs, fileCount, idx, handle, bytesRead, 
     utils.startTestGroup(@"Cluster-Zero File Rejection")
 
     utils.startTest(@"Fabricate cluster-0 empty file (raw patch)")
-    bCwdOk := makeClusterZeroFile(@czFile)
-    utils.evaluateBool(bCwdOk, @"fixture fabricated", true)
+    bFixtureOk := makeClusterZeroFile(@czFile)
+    utils.evaluateBool(bFixtureOk, @"fixture fabricated", true)
 
     ' Gated on the fixture: an ungated probe against a missing/unpatched file
     ' gets E_NOT_A_DIR for ABSENCE -- a pass for the wrong reason, the same
     ' trap the file-chdir test above defends against
     utils.startTest(@"changeDirectory() onto cluster-0 file is refused")
     utils.setCheckCountPerTest(4)
-    if bCwdOk
+    if bFixtureOk
         sd.changeDirectory(@testDir1)                                           ' probe from a non-root CWD
-        result := sd.changeDirectory(@czPath)
-        utils.evaluateSubValue(result, @"chdir returns E_NOT_A_DIR", sd.E_NOT_A_DIR)
+        status := sd.changeDirectory(@czPath)
+        utils.evaluateSubValue(status, @"chdir returns E_NOT_A_DIR", sd.E_NOT_A_DIR)
         ' CWD provably unchanged: a file created NOW must land in RTDIR1
         handle := sd.createFileNew(@czWitness)
         utils.evaluateSubBool(handle >= 0, @"witness file created in CWD", true)
@@ -289,23 +290,23 @@ PUB go() | result, pEntry, pFilename, attrs, fileCount, idx, handle, bytesRead, 
     utils.startTestGroup(@"Nested Directories")
 
     utils.startTest(@"Change to first directory")
-    result := sd.changeDirectory(@testDir1)
-    bCwdOk := (result == sd.SUCCESS)
-    utils.evaluateSingleValue(result, @"changeDirectory()", sd.SUCCESS)
+    status := sd.changeDirectory(@testDir1)
+    bCwdOk := (status == sd.SUCCESS)
+    utils.evaluateSingleValue(status, @"changeDirectory()", sd.SUCCESS)
 
     ' Gated: an un-gated nested mkdir after a failed cd creates SUBDIR1 in ROOT.
     utils.startTest(@"Create subdirectory")
     if bCwdOk
-        result := sd.newDirectory(@subDir1)
-        utils.evaluateSingleValue(result, @"newDirectory() nested", sd.SUCCESS)
+        status := sd.newDirectory(@subDir1)
+        utils.evaluateSingleValue(status, @"newDirectory() nested", sd.SUCCESS)
     else
         debug("  CWD is not the first directory -- refusing to nest in the wrong place")
         utils.evaluateBool(false, @"newDirectory() nested", true)
 
     utils.startTest(@"Change to nested subdirectory")
-    result := sd.changeDirectory(@subDir1)
-    bCwdOk := (result == sd.SUCCESS)
-    utils.evaluateSingleValue(result, @"changeDirectory() nested", sd.SUCCESS)
+    status := sd.changeDirectory(@subDir1)
+    bCwdOk := (status == sd.SUCCESS)
+    utils.evaluateSingleValue(status, @"changeDirectory() nested", sd.SUCCESS)
 
     ' Gated for the same reason: FILE2.TXT belongs in SUBDIR1, nowhere else.
     utils.startTest(@"Create file in nested directory")
@@ -321,8 +322,8 @@ PUB go() | result, pEntry, pFilename, attrs, fileCount, idx, handle, bytesRead, 
 
     utils.startTest(@"Navigate back to root")
     sd.changeDirectory(@"/")
-    result := sd.changeDirectory(@"/")  ' Should succeed
-    utils.evaluateSingleValue(result, @"changeDirectory(/)", sd.SUCCESS)
+    status := sd.changeDirectory(@"/")  ' Should succeed
+    utils.evaluateSingleValue(status, @"changeDirectory(/)", sd.SUCCESS)
 
     ' ----------------------------------
     ' TEST GROUP: Path navigation
@@ -340,8 +341,8 @@ PUB go() | result, pEntry, pFilename, attrs, fileCount, idx, handle, bytesRead, 
     sd.closeFileHandle(handle)
 
     utils.startTest(@"Ensure back at root after path operations")
-    result := sd.changeDirectory(@"/")
-    utils.evaluateSingleValue(result, @"changeDirectory(/)", sd.SUCCESS)
+    status := sd.changeDirectory(@"/")
+    utils.evaluateSingleValue(status, @"changeDirectory(/)", sd.SUCCESS)
 
     ' ----------------------------------
     ' TEST GROUP: Directory listing
@@ -366,8 +367,8 @@ PUB go() | result, pEntry, pFilename, attrs, fileCount, idx, handle, bytesRead, 
     ' root's own entries, so "subdir entries" was measuring the wrong directory.
     utils.startTest(@"List subdirectory contents")
     utils.setCheckCountPerTest(2)
-    result := sd.changeDirectory(@testDir1)
-    utils.evaluateSubValue(result, @"cd to the subdirectory being listed", sd.SUCCESS)
+    status := sd.changeDirectory(@testDir1)
+    utils.evaluateSubValue(status, @"cd to the subdirectory being listed", sd.SUCCESS)
     fileCount := 0
     idx := 0
     repeat
@@ -398,8 +399,8 @@ PUB go() | result, pEntry, pFilename, attrs, fileCount, idx, handle, bytesRead, 
         sd.closeFileHandle(handle)
 
     utils.startTest(@"moveFile() to subdirectory")
-    result := sd.moveFile(@"MOVEME.TXT", @testDir2)
-    utils.evaluateSingleValue(result, @"moveFile()", sd.SUCCESS)
+    status := sd.moveFile(@"MOVEME.TXT", @testDir2)
+    utils.evaluateSingleValue(status, @"moveFile()", sd.SUCCESS)
 
     utils.startTest(@"File no longer in root")
     handle := sd.openFileRead(@"MOVEME.TXT")
@@ -411,8 +412,8 @@ PUB go() | result, pEntry, pFilename, attrs, fileCount, idx, handle, bytesRead, 
     ' is where it started. The test could report "moved" without a move happening.
     utils.startTest(@"File exists in new location")
     utils.setCheckCountPerTest(2)
-    result := sd.changeDirectory(@testDir2)
-    utils.evaluateSubValue(result, @"cd to the move destination", sd.SUCCESS)
+    status := sd.changeDirectory(@testDir2)
+    utils.evaluateSubValue(status, @"cd to the move destination", sd.SUCCESS)
     handle := sd.openFileRead(@"MOVEME.TXT")
     utils.evaluateSubBool(handle >= 0, @"openFileRead() new location", true)
     if handle >= 0
@@ -428,20 +429,20 @@ PUB go() | result, pEntry, pFilename, attrs, fileCount, idx, handle, bytesRead, 
     ' Test: Deep nesting (5 levels)
     utils.startTest(@"Deep nesting - create 5-level directory structure")
     sd.changeDirectory(@"/")
-    result := sd.newDirectory(@deepDir1)
-    utils.evaluateSubValue(result, @"create DEEP1", sd.SUCCESS)
+    status := sd.newDirectory(@deepDir1)
+    utils.evaluateSubValue(status, @"create DEEP1", sd.SUCCESS)
     sd.changeDirectory(@deepDir1)
-    result := sd.newDirectory(@deepDir2)
-    utils.evaluateSubValue(result, @"create DEEP2", sd.SUCCESS)
+    status := sd.newDirectory(@deepDir2)
+    utils.evaluateSubValue(status, @"create DEEP2", sd.SUCCESS)
     sd.changeDirectory(@deepDir2)
-    result := sd.newDirectory(@deepDir3)
-    utils.evaluateSubValue(result, @"create DEEP3", sd.SUCCESS)
+    status := sd.newDirectory(@deepDir3)
+    utils.evaluateSubValue(status, @"create DEEP3", sd.SUCCESS)
     sd.changeDirectory(@deepDir3)
-    result := sd.newDirectory(@deepDir4)
-    utils.evaluateSubValue(result, @"create DEEP4", sd.SUCCESS)
+    status := sd.newDirectory(@deepDir4)
+    utils.evaluateSubValue(status, @"create DEEP4", sd.SUCCESS)
     sd.changeDirectory(@deepDir4)
-    result := sd.newDirectory(@deepDir5)
-    utils.evaluateSubValue(result, @"create DEEP5", sd.SUCCESS)
+    status := sd.newDirectory(@deepDir5)
+    utils.evaluateSubValue(status, @"create DEEP5", sd.SUCCESS)
 
     utils.startTest(@"Navigate to deepest level and create file")
     sd.changeDirectory(@deepDir5)
@@ -456,13 +457,13 @@ PUB go() | result, pEntry, pFilename, attrs, fileCount, idx, handle, bytesRead, 
     sd.changeDirectory(@"..")  ' DEEP2
     sd.changeDirectory(@"..")  ' DEEP1
     sd.changeDirectory(@"..")  ' root
-    result := sd.changeDirectory(@"/")
-    utils.evaluateSingleValue(result, @"back at root", sd.SUCCESS)
+    status := sd.changeDirectory(@"/")
+    utils.evaluateSingleValue(status, @"back at root", sd.SUCCESS)
 
     ' Test: Empty directory listing
     utils.startTest(@"Empty directory listing")
     sd.changeDirectory(@"/")
-    result := sd.newDirectory(@manyFilesDir)
+    status := sd.newDirectory(@manyFilesDir)
     sd.changeDirectory(@manyFilesDir)
     fileCount := 0
     idx := 0
@@ -506,12 +507,12 @@ PUB go() | result, pEntry, pFilename, attrs, fileCount, idx, handle, bytesRead, 
 
     ' (a) Create RTMANY directory
     sd.changeDirectory(@"/")
-    result := sd.newDirectory(@manyFilesDir)
-    utils.evaluateSubValue(result, @"create RTMANY dir", sd.SUCCESS)
+    status := sd.newDirectory(@manyFilesDir)
+    utils.evaluateSubValue(status, @"create RTMANY dir", sd.SUCCESS)
 
     ' (b) Create 20 files FILE01.TXT through FILE20.TXT
     sd.changeDirectory(@manyFilesDir)
-    result := true
+    bAllCreated := true
     repeat idx from 1 to 20
         buildFileName(idx)
         handle := sd.createFileNew(@genFileName)
@@ -520,9 +521,9 @@ PUB go() | result, pEntry, pFilename, attrs, fileCount, idx, handle, bytesRead, 
             sd.closeFileHandle(handle)
         else
             debug("  createFileNew failed at FILE", udec_(idx))
-            result := false
+            bAllCreated := false
             quit
-    utils.evaluateSubBool(result, @"create 20 files", true)
+    utils.evaluateSubBool(bAllCreated, @"create 20 files", true)
 
     ' (c) Count entries via readDirectory - expect 22 (20 files + . + ..)
     fileCount := 0
@@ -556,8 +557,8 @@ PUB go() | result, pEntry, pFilename, attrs, fileCount, idx, handle, bytesRead, 
     sd.changeDirectory(@"/")
     sd.deleteFile(@manyFilesDir)
     ' Verify directory was removed
-    result := sd.changeDirectory(@manyFilesDir)
-    utils.evaluateSubBool(result < 0, @"RTMANY removed", true)
+    status := sd.changeDirectory(@manyFilesDir)
+    utils.evaluateSubBool(status < 0, @"RTMANY removed", true)
     sd.changeDirectory(@"/")
 
     utils.showSubTestResults()
@@ -593,28 +594,28 @@ PUB go() | result, pEntry, pFilename, attrs, fileCount, idx, handle, bytesRead, 
 
     ' (a) Create polluter file and fill with $AA (non-zero, non-$E5)
     sd.changeDirectory(@"/")
-    utils.fillBufferWithValue(@staleBuf, 512, $AA)
+    utils.fillBufferWithValue(@staleBuf, sd.SECTOR_SIZE, $AA)
     utils.initGuard(@staleBuf_guard)
     handle := sd.createFileNew(@stalePolluter)
     utils.evaluateSubBool(handle >= 0, @"create polluter", true)
     if handle >= 0
         ' Write 32 KB of $AA fill (covers cluster sizes up to 64 sectors)
         repeat 64
-            sd.writeHandle(handle, @staleBuf, 512)
+            sd.writeHandle(handle, @staleBuf, sd.SECTOR_SIZE)
         sd.closeFileHandle(handle)
     utils.checkGuard(@staleBuf_guard, @"staleBuf guard")
 
     ' (b) Delete polluter to free its cluster(s) with stale $AA data
-    result := sd.deleteFile(@stalePolluter)
-    utils.evaluateSubBool(result == sd.SUCCESS, @"delete polluter", true)
+    status := sd.deleteFile(@stalePolluter)
+    utils.evaluateSubBool(status == sd.SUCCESS, @"delete polluter", true)
 
     ' (c) Create STALE directory (should get recycled cluster)
-    result := sd.newDirectory(@staleDir)
-    utils.evaluateSubBool(result == sd.SUCCESS, @"create STALE dir", true)
+    status := sd.newDirectory(@staleDir)
+    utils.evaluateSubBool(status == sd.SUCCESS, @"create STALE dir", true)
 
     ' (d) Create 20 files in STALE (forces entries past first sector)
     sd.changeDirectory(@staleDir)
-    result := true
+    bAllCreated := true
     repeat idx from 1 to 20
         buildStaleFileName(idx)
         handle := sd.createFileNew(@staleGenName)
@@ -623,9 +624,9 @@ PUB go() | result, pEntry, pFilename, attrs, fileCount, idx, handle, bytesRead, 
             sd.closeFileHandle(handle)
         else
             debug("  createFileNew failed at STR", udec_(idx))
-            result := false
+            bAllCreated := false
             quit
-    utils.evaluateSubBool(result, @"create 20 files", true)
+    utils.evaluateSubBool(bAllCreated, @"create 20 files", true)
 
     ' (e) Enumerate directory - expect 22 (20 files + . + ..)
     fileCount := 0
@@ -657,8 +658,8 @@ PUB go() | result, pEntry, pFilename, attrs, fileCount, idx, handle, bytesRead, 
         buildStaleFileName(idx)
         sd.deleteFile(@staleGenName)
     sd.changeDirectory(@"/")
-    result := sd.deleteFile(@staleDir)
-    utils.evaluateSubBool(result == sd.SUCCESS, @"STALE removed", true)
+    status := sd.deleteFile(@staleDir)
+    utils.evaluateSubBool(status == sd.SUCCESS, @"STALE removed", true)
 
     utils.showSubTestResults()
 
@@ -688,39 +689,39 @@ PUB go() | result, pEntry, pFilename, attrs, fileCount, idx, handle, bytesRead, 
     debug("END_SESSION")
 
 
-PRI buildFileName(fileNum) | d10, d1
+PRI buildFileName(fileNum) | tensDigit, onesDigit
 ' Build filename "FILEnn.TXT" in genFileName buffer
 '
 ' @param fileNum - File number 1..99
-' @local d10 - Tens digit of file number
-' @local d1 - Ones digit of file number
+' @local tensDigit - Tens digit of file number
+' @local onesDigit - Ones digit of file number
 
-  d10 := fileNum / 10
-  d1 := fileNum // 10
+  tensDigit := fileNum / 10
+  onesDigit := fileNum // 10
   bytemove(@genFileName, @"FILE", 4)
-  BYTE[@genFileName + 4] := "0" + d10
-  BYTE[@genFileName + 5] := "0" + d1
+  BYTE[@genFileName + 4] := "0" + tensDigit
+  BYTE[@genFileName + 5] := "0" + onesDigit
   bytemove(@genFileName + 6, @".TXT", 4)
   BYTE[@genFileName + 10] := 0
 
 
-PRI buildStaleFileName(fileNum) | d10, d1
+PRI buildStaleFileName(fileNum) | tensDigit, onesDigit
 ' Build filename "STRnn.TXT" in staleGenName buffer
 '
 ' @param fileNum - File number 1..99
-' @local d10 - Tens digit of file number
-' @local d1 - Ones digit of file number
+' @local tensDigit - Tens digit of file number
+' @local onesDigit - Ones digit of file number
 
-  d10 := fileNum / 10
-  d1 := fileNum // 10
+  tensDigit := fileNum / 10
+  onesDigit := fileNum // 10
   bytemove(@staleGenName, @"STR", 3)
-  BYTE[@staleGenName + 3] := "0" + d10
-  BYTE[@staleGenName + 4] := "0" + d1
+  BYTE[@staleGenName + 3] := "0" + tensDigit
+  BYTE[@staleGenName + 4] := "0" + onesDigit
   bytemove(@staleGenName + 5, @".TXT", 4)
   BYTE[@staleGenName + 9] := 0
 
 
-PRI makeClusterZeroFile(pName) : bOk | rootSec, secIdx, entryOfs, pEntry, bDone
+PRI makeClusterZeroFile(pName) : bOk | rootSec, secIdx, entryOfs, pEntry, bDone, handle
 ' Fabricate what a PC writes for an empty file: a directory entry whose
 ' first-cluster words are 0. createFileNew() may allocate a real cluster, so
 ' the entry is patched RAW -- readSectorRaw, zero DE_CLUS_HI/LO, writeSectorRaw
@@ -737,18 +738,19 @@ PRI makeClusterZeroFile(pName) : bOk | rootSec, secIdx, entryOfs, pEntry, bDone
 ' @param pName - Pointer to filename to create in the CURRENT directory (root expected)
 ' @returns bOk - TRUE when the file exists on disk with cluster words 0
 ' @local rootSec - First sector of the root directory
-' @local secIdx - Create handle briefly, then root-sector scan index
+' @local secIdx - Root-sector scan index
 ' @local entryOfs - Byte offset of the entry within its sector
 ' @local pEntry - Pointer to the entry under inspection in staleBuf
 ' @local bDone - TRUE once the end-of-directory terminator was seen
+' @local handle - Write handle from the create that seeds the fixture
 
     bOk := false
     czSec := -1
     bDone := false
-    secIdx := sd.createFileNew(pName)
-    if secIdx < 0
+    handle := sd.createFileNew(pName)
+    if handle < 0
         return
-    sd.closeFileHandle(secIdx)
+    sd.closeFileHandle(handle)
 
     ' Scan covers the root's FIRST cluster only -- on a root grown past one
     ' cluster the fresh entry can land further out and the fixture fails

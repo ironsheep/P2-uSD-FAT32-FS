@@ -2,14 +2,20 @@
 ''
 ''   File....... SD_worker_stack_depth_probe.spin2
 ''   Purpose.... Measure the worker cog's ACTUAL peak stack usage against the shipped
-''               STACK_SIZE, to decide whether E_STACK_OVERFLOW (-26) is a real overflow
-''               or a false-tripping guard.
+''               STACK_SIZE, so the release sizing formula in the driver's stack CON has
+''               a measured watermark to work from.
 ''
 ''   WHY THIS PROBE EXISTS
 ''   Regression sweeps on two unrelated cards (SDHC 7GB SN $0001_B9D5 and SDXC 58GB
-''   SN $0000_0F14) both fail SD_RT_mount_tests 15/16 with mount() = -26 = E_STACK_OVERFLOW.
+''   SN $0000_0F14) both failed SD_RT_mount_tests 15/16 with mount() = -26 = E_STACK_OVERFLOW.
 ''   That error code was introduced by f34610f; before it, a guard violation reached DEBUG
 ''   only and the driver ships DEBUG_MASK = 0, so the condition could not be reported at all.
+''
+''   THAT -26 IS SETTLED, AND IT WAS NOT AN OVERFLOW. SD_stack_guard_collision_probe proved
+''   isp_stack_check's end-of-stack sentinel was landing on cog_stack_guard[0], so the guard
+''   was stuck-at-FAIL; commit 569f898 gave the sentinel its own long (cog_stack_end_mark).
+''   What is still live here is the MEASUREMENT: peak-vs-shipped is the input to the sizing
+''   formula, and it has to be re-measured whenever the worker's call chain grows.
 ''
 ''   HOW IT MEASURES
 ''   reportStackDepth() travels through send_command(), which now returns E_STACK_OVERFLOW
@@ -52,7 +58,7 @@ VAR
     LONG    peak
     BYTE    buffer[1024]
 
-PUB go() | status, handle, idx, n
+PUB go() | status, handle, idx, bytesRead
 
     debug(" ")
     debug("==============================================")
@@ -90,7 +96,7 @@ PUB go() | status, handle, idx, n
     handle := sd.openFileRead(@fileName)
     if handle > 0
         repeat idx from 0 to 31
-            n := sd.readHandle(handle, @buffer, 64)
+            bytesRead := sd.readHandle(handle, @buffer, 64)
         sample(@"after 32x readHandle()       ")
         sd.seekHandle(handle, 0)
         sample(@"after seekHandle()           ")
@@ -148,15 +154,15 @@ PUB go() | status, handle, idx, n
     waitms(500)                                 ' drain the debug FIFO before the marker
     debug("END_SESSION")
 
-PRI sample(p_label) | depth
+PRI sample(pLabel) | depth
 ' Read the worker's high-water mark and fold it into the running peak.
 ' A negative depth means the query itself failed -- report it rather than silently
 ' folding a -1 into the peak.
 
     depth := sd.reportStackDepth()
     if depth < 0
-        debug("  ", zstr_(p_label), " depth UNAVAILABLE (query returned ", sdec_(depth), " -- error() = ", sdec_(sd.error()), ")")
+        debug("  ", zstr_(pLabel), " depth UNAVAILABLE (query returned ", sdec_(depth), " -- error() = ", sdec_(sd.error()), ")")
     else
         if depth > peak
             peak := depth
-        debug("  ", zstr_(p_label), " depth = ", udec_(depth), "   (running peak ", udec_(peak), ")")
+        debug("  ", zstr_(pLabel), " depth = ", udec_(depth), "   (running peak ", udec_(peak), ")")

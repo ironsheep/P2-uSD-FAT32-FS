@@ -43,8 +43,6 @@ CON
 #endif
      BUFFER_SIZE = 512
 
-     MAX_READ_CRC_RETRIES = 3  ' Must match driver constant
-
 ' Enable all features including debug/test hooks
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_ALL
@@ -68,9 +66,9 @@ crcFile2        BYTE    "CRCVAL2.BIN", 0
 ' Buffers
 writeBuffer     BYTE    0[BUFFER_SIZE]
 readBuffer      BYTE    0[BUFFER_SIZE]
-readBuffer_guard BYTE   0[16]
+readBuffer_guard BYTE   0[utils.GUARD_SIZE]
 
-PUB go() | result, handle, bytesRead, bytesWritten, seedOk, retryBefore, retryAfter, mismatchBefore, mismatchAfter, errCount, dummyCRC
+PUB go() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, retryAfter, mismatchBefore, mismatchAfter, errCount, bDummyCrcCard, bPatternOk
 '' Main entry point for CRC validation regression tests
 
     debug(" ")
@@ -79,8 +77,8 @@ PUB go() | result, handle, bytesRead, bytesWritten, seedOk, retryBefore, retryAf
     debug("==============================================")
 
     ' Mount the card first
-    result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    ifnot utils.requireSetup(result == 0, @"SETUP: mount SD card")
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")
         debug("ERROR: Could not mount SD card!")
         utils.ShowTestEndCounts()
         debug("END_SESSION")
@@ -90,8 +88,8 @@ PUB go() | result, handle, bytesRead, bytesWritten, seedOk, retryBefore, retryAf
     ' permanently skips read-side CRC validation (the card's CRC is meaningless),
     ' so read-side error injection has no effect. Write-side injection still
     ' fires because the driver always sends a real computed CRC.
-    dummyCRC := (sd.cardWarnings() & sd.CW_NO_DATA_CRC) <> 0
-    debug("   Dummy-CRC card: ", udec(dummyCRC))
+    bDummyCrcCard := (sd.cardWarnings() & sd.CW_NO_DATA_CRC) <> 0
+    debug("   Dummy-CRC card: ", udec(bDummyCrcCard))
 
     ' Show card info
     debug(" ")
@@ -110,13 +108,13 @@ PUB go() | result, handle, bytesRead, bytesWritten, seedOk, retryBefore, retryAf
     ' sector never reaches the injection site.
     utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $42)
     handle := sd.createFileNew(@crcFile1)
-    seedOk := false
+    bSeedOk := false
     if handle >= 0
-        seedOk := (sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE) == BUFFER_SIZE)
-        if seedOk
-            seedOk := (sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE) == BUFFER_SIZE)
+        bSeedOk := (sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE) == BUFFER_SIZE)
+        if bSeedOk
+            bSeedOk := (sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE) == BUFFER_SIZE)
         sd.closeFileHandle(handle)
-    ifnot utils.requireSetup(seedOk, @"SETUP: create CRC validation test file")
+    ifnot utils.requireSetup(bSeedOk, @"SETUP: create CRC validation test file")
         sd.deleteFile(@crcFile1)
         sd.unmount()
         utils.ShowTestEndCounts()
@@ -148,7 +146,7 @@ PUB go() | result, handle, bytesRead, bytesWritten, seedOk, retryBefore, retryAf
     errCount := sd.getTestErrorCount()
     debug("  bytesRead=", sdec_(bytesRead), " retries before=", udec_(retryBefore), " after=", udec_(retryAfter), " errCount=", udec_(errCount))
     utils.evaluateSubValue(bytesRead, @"read returns 512 bytes", BUFFER_SIZE)
-    if dummyCRC
+    if bDummyCrcCard
         ' Dummy-CRC card: read-side validation is permanently skipped, so the
         ' injection hook never fires and no retry is triggered. Read returns
         ' 512 bytes normally - no error path exercised.
@@ -172,19 +170,19 @@ PUB go() | result, handle, bytesRead, bytesWritten, seedOk, retryBefore, retryAf
     sd.clearTestErrors()
     mismatchBefore := sd.getCRCMismatchCount()
     bytesRead := 0                                                              ' Zeroed: the checks below run on the skip path too
-    result := -1                                                                ' Preset to fail: the seek check below runs on the skip path too
+    status := -1                                                                ' Preset to fail: the seek check below runs on the skip path too
     handle := sd.openFileRead(@crcFile1)
     if handle >= 0
-        result := sd.seekHandle(handle, BUFFER_SIZE)
-        sd.setTestForceReadError(MAX_READ_CRC_RETRIES)
+        status := sd.seekHandle(handle, BUFFER_SIZE)
+        sd.setTestForceReadError(sd.MAX_READ_CRC_RETRIES)
         utils.initGuard(@readBuffer_guard)
         bytesRead := sd.readHandle(handle, @readBuffer, BUFFER_SIZE)
         utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
         sd.closeFileHandle(handle)
     mismatchAfter := sd.getCRCMismatchCount()
     debug("  bytesRead=", sdec_(bytesRead), " mismatches before=", udec_(mismatchBefore), " after=", udec_(mismatchAfter))
-    utils.evaluateSubValue(result, @"seek to second sector", 0)
-    if dummyCRC
+    utils.evaluateSubValue(status, @"seek to second sector", 0)
+    if bDummyCrcCard
         ' Dummy-CRC card: read-side validation is permanently skipped, so even
         ' exhaustive injection cannot cause failure. Read returns 512 bytes and
         ' mismatch count stays unchanged.
@@ -206,9 +204,9 @@ PUB go() | result, handle, bytesRead, bytesWritten, seedOk, retryBefore, retryAf
         bytesRead := sd.readHandle(handle, @readBuffer, BUFFER_SIZE)
         utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
         sd.closeFileHandle(handle)
-    result := utils.verifyBufferPattern(@readBuffer, BUFFER_SIZE, $42)
+    bPatternOk := utils.verifyBufferPattern(@readBuffer, BUFFER_SIZE, $42)
     utils.evaluateSubBool(bytesRead == BUFFER_SIZE, @"read returns 512", true)
-    utils.evaluateSubBool(result, @"data matches pattern", true)
+    utils.evaluateSubBool(bPatternOk, @"data matches pattern", true)
 
     ' ======================================================================
     ' TEST GROUP: Forced Write CRC Errors
@@ -228,7 +226,7 @@ PUB go() | result, handle, bytesRead, bytesWritten, seedOk, retryBefore, retryAf
         sd.closeFileHandle(handle)
     errCount := sd.getTestErrorCount()
     debug("  bytesWritten=", sdec_(bytesWritten), " errCount=", udec_(errCount))
-    if dummyCRC
+    if bDummyCrcCard
         ' Dummy-CRC card: write-side CRC injection is INAPPLICABLE on this card class.
         ' The driver (commit de9998a) sends $FF $FF idle bytes in place of a calculated
         ' CRC because the card does not validate write CRC anyway. This bypasses the
@@ -262,8 +260,8 @@ PUB go() | result, handle, bytesRead, bytesWritten, seedOk, retryBefore, retryAf
         bytesRead := sd.readHandle(handle, @readBuffer, BUFFER_SIZE)
         utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
         sd.closeFileHandle(handle)
-    result := utils.verifyBufferPattern(@readBuffer, BUFFER_SIZE, $77)
-    utils.evaluateBool(result, @"write data verified", true)
+    bPatternOk := utils.verifyBufferPattern(@readBuffer, BUFFER_SIZE, $77)
+    utils.evaluateBool(bPatternOk, @"write data verified", true)
 
     ' ======================================================================
     ' TEST GROUP: Test Hook State Management
@@ -290,8 +288,8 @@ PUB go() | result, handle, bytesRead, bytesWritten, seedOk, retryBefore, retryAf
         utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
         sd.closeFileHandle(handle)
     utils.evaluateSubValue(bytesRead, @"read returns 512", BUFFER_SIZE)
-    result := utils.verifyBufferPattern(@readBuffer, BUFFER_SIZE, $42)
-    utils.evaluateSubBool(result, @"data correct after clear", true)
+    bPatternOk := utils.verifyBufferPattern(@readBuffer, BUFFER_SIZE, $42)
+    utils.evaluateSubBool(bPatternOk, @"data correct after clear", true)
     utils.showSubTestResults()
 
     ' ======================================================================

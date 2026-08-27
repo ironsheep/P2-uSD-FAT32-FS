@@ -214,19 +214,19 @@ PUB null()
 '' This is not a top level object
 
 
-PUB startFsck(cs, mosi, miso, sck) : ok
+PUB startFsck(cs, mosi, miso, sck) : bStarted
 '' Launch FSCK (check and repair) in a new cog
 ''
 '' @param cs - SD card CS pin
 '' @param mosi - SD card MOSI pin
 '' @param miso - SD card MISO pin
 '' @param sck - SD card SCK pin
-'' @returns ok - TRUE if cog launched successfully
+'' @returns bStarted - TRUE if cog launched successfully
 
-    ok := doStart(cs, mosi, miso, sck, MODE_FSCK)
+    bStarted := doStart(cs, mosi, miso, sck, MODE_FSCK)
 
 
-PUB startAudit(cs, mosi, miso, sck) : ok
+PUB startAudit(cs, mosi, miso, sck) : bStarted
 '' Launch Audit in a new cog: the full 4-pass filesystem scan, read-only.
 '' Runs the same structural integrity, chain-validation, lost-cluster, and
 '' free-count checks fsck does, reporting every issue (including clusters
@@ -236,17 +236,17 @@ PUB startAudit(cs, mosi, miso, sck) : ok
 '' @param mosi - SD card MOSI pin
 '' @param miso - SD card MISO pin
 '' @param sck - SD card SCK pin
-'' @returns ok - TRUE if cog launched successfully
+'' @returns bStarted - TRUE if cog launched successfully
 
-    ok := doStart(cs, mosi, miso, sck, MODE_AUDIT)
+    bStarted := doStart(cs, mosi, miso, sck, MODE_AUDIT)
 
 
-PUB hasOutput() : yes
+PUB hasOutput() : bOutputWaiting
 '' Check if the utility has produced output strings
 ''
-'' @returns yes - TRUE if strings are waiting in the FIFO
+'' @returns bOutputWaiting - TRUE if strings are waiting in the FIFO
 
-    yes := fifo.hasOutput()
+    bOutputWaiting := fifo.hasOutput()
 
 
 PUB getOutput() : pStr
@@ -257,12 +257,12 @@ PUB getOutput() : pStr
     pStr := fifo.getOutput()
 
 
-PUB isDone() : yes
+PUB isDone() : bDone
 '' Check if the utility cog has finished
 ''
-'' @returns yes - TRUE if the cog has completed its work
+'' @returns bDone - TRUE if the cog has completed its work
 
-    yes := (op_done <> 0)
+    bDone := (op_done <> 0)
 
 
 PUB getResults(pPass, pFail, pRepairs, pErrors, pWarnings, pDirs, pFiles)
@@ -300,12 +300,15 @@ PUB stop()
 ' Cog launch (private)
 ' =========================================================================
 
-PRI doStart(cs, mosi, miso, sck, mode) : ok
+PRI doStart(cs, mosi, miso, sck, mode) : bStarted
 ' Store pin configuration, init FIFO, launch cog
 '
-' @param cs, mosi, miso, sck - SD pin configuration
+' @param cs - SD card CS pin
+' @param mosi - SD card MOSI pin
+' @param miso - SD card MISO pin
+' @param sck - SD card SCK pin
 ' @param mode - MODE_AUDIT (read-only) or MODE_FSCK (repair)
-' @returns ok - TRUE if cog launched
+' @returns bStarted - TRUE if cog launched
 
     ' Store pins for the new cog to read
     pin_cs := cs
@@ -324,25 +327,25 @@ PRI doStart(cs, mosi, miso, sck, mode) : ok
 
     ' Launch cog
     cog_id := cogspin(NEWCOG, run(), @cog_stack)
-    ok := (cog_id >= 0)
+    bStarted := (cog_id >= 0)
 
 
 ' =========================================================================
 ' Cog entry point (runs in new cog)
 ' =========================================================================
 
-PRI run() | result, cardSectors
+PRI run() | initStatus, cardSectors
 ' Cog entry point -- initializes card and dispatches to audit or fsck
 ' When this method returns, the cog stops automatically
 
     ' Initialize card for raw sector access
-    result := sd.initCardOnly(pin_cs, pin_mosi, pin_miso, pin_sck)
-    if result < 0
+    initStatus := sd.initCardOnly(pin_cs, pin_mosi, pin_miso, pin_sck)
+    if initStatus < 0
         ' The code was captured, tested and thrown away until 2026-08-21. "Cannot
         ' initialize card!" is the same sentence for a wedged card, an absent card
         ' and a wiring fault, and on 2026-08-21 it cost the mechanism behind a
         ' 17:23 failure permanently -- the run that could have named it was over.
-        fifo.putFmt1(@"FATAL: Cannot initialize card -- initCardOnly() returned %d", result)
+        fifo.putFmt1(@"FATAL: Cannot initialize card -- initCardOnly() returned %d", initStatus)
     else
         cardSectors := sd.cardSizeSectors()
 
@@ -444,14 +447,14 @@ PRI runFsck(cardSectors)
 ' Shared geometry reader
 ' =========================================================================
 
-PRI readGeometry() : ok | numFats, rdStatus
+PRI readGeometry() : bGeometryOk | numFats, rdStatus
 ' Read MBR and VBR to extract filesystem geometry.
 ' Populates all geometry variables needed by subsequent passes.
 '
-' @returns ok - TRUE if geometry read successfully
+' @returns bGeometryOk - TRUE if geometry read successfully
 
     ' Read MBR to get partition start
-    ok := false
+    bGeometryOk := false
     rdStatus := sd.readSectorRaw(0, @buf)
     if rdStatus < 0
         fifo.putFmt1(@"  ERROR: MBR (sector 0) read failed, status %d", rdStatus)
@@ -484,9 +487,9 @@ PRI readGeometry() : ok | numFats, rdStatus
             elseif numFats < 1 or numFats > 2
                 fifo.putFmt1(@"  ERROR: Invalid number of FATs: %d", numFats)
             else
-                ok := true
+                bGeometryOk := true
 
-    if ok
+    if bGeometryOk
         ' Compute derived values
         fat1Start := partitionStart + reservedSectors
         fat2Start := fat1Start + sectorsPerFat
@@ -503,7 +506,7 @@ PRI readGeometry() : ok | numFats, rdStatus
         fifo.put(@" ")
 
 
-PRI readOrFail(sector, pBuf) : bOk
+PRI readOrFail(sector, pBuf) : bRead
 ' Read a sector, and make a failure impossible to ignore.
 '
 ' A CHECKER THAT CANNOT READ THE MEDIA MUST SAY SO. An unchecked read leaves the PREVIOUS
@@ -520,7 +523,7 @@ PRI readOrFail(sector, pBuf) : bOk
 '
 ' @param sector - LBA to read
 ' @param pBuf - Pointer to the 512-byte destination
-' @returns bOk - TRUE if the sector was read; FALSE if its contents are unknown
+' @returns bRead - TRUE if the sector was read; FALSE if its contents are unknown
 
     if sd.readSectorRaw(sector, pBuf) < 0
         fifo.putFmt1(@"  ERROR: Could not read sector %d -- contents unknown", sector)
@@ -529,7 +532,7 @@ PRI readOrFail(sector, pBuf) : bOk
     return true
 
 
-PRI doRepairWrite(sector, pBuf) : bOk | wrStatus
+PRI doRepairWrite(sector, pBuf) : bWritten | wrStatus
 ' Perform a repair sector write, or skip the write in MODE_AUDIT (dry-run).
 ' Every fsck repair site routes its write through here so audit mode can
 ' exercise the same detection logic with zero risk to the card.
@@ -543,7 +546,7 @@ PRI doRepairWrite(sector, pBuf) : bOk | wrStatus
 '
 ' @param sector - Sector number to write
 ' @param pBuf - Pointer to 512-byte buffer to write
-' @returns bOk - TRUE if the sector was written (or skipped in audit mode)
+' @returns bWritten - TRUE if the sector was written (or skipped in audit mode)
 
     if dryRun
         return true                                                             '  MODE_AUDIT -- detection only, no writes
@@ -575,7 +578,7 @@ PRI auditRunTest(pTestName, passed)
         fifo.putFmt1(@"  [FAIL] %s", pTestName)
 
 
-PRI auditMBR() | result
+PRI auditMBR() | mbrField
 ' Read-only itemized validation of the MBR (sector 0). Reports each field;
 ' the MBR itself is never rewritten (too risky), so these are checks, not repairs.
 
@@ -587,23 +590,23 @@ PRI auditMBR() | result
 
     auditRunTest(@"MBR boot signature ($AA55)", WORD[@buf + sd.BOOT_SIG_OFFSET] == sd.BOOT_SIGNATURE)
 
-    result := buf[sd.MBR_PARTITION_OFFSET]
-    auditRunTest(@"Partition 1 boot flag ($00/$80)", result == $00 OR result == $80)
+    mbrField := buf[sd.MBR_PARTITION_OFFSET]
+    auditRunTest(@"Partition 1 boot flag ($00/$80)", mbrField == $00 OR mbrField == $80)
 
-    result := buf[MBR_PART_TYPE_OFF]
-    auditRunTest(@"Partition type FAT32 ($0B or $0C)", result == sd.PART_TYPE_FAT32_LBA OR result == sd.PART_TYPE_FAT32_LBA28)
+    mbrField := buf[MBR_PART_TYPE_OFF]
+    auditRunTest(@"Partition type FAT32 ($0B or $0C)", mbrField == sd.PART_TYPE_FAT32_LBA OR mbrField == sd.PART_TYPE_FAT32_LBA28)
 
-    result := LONG[@buf + MBR_PART_LBA_START]
-    auditRunTest(@"Partition start > 0", result > 0)
-    fifo.putFmt1(@"    Partition start: sector %d", result)
+    mbrField := LONG[@buf + MBR_PART_LBA_START]
+    auditRunTest(@"Partition start > 0", mbrField > 0)
+    fifo.putFmt1(@"    Partition start: sector %d", mbrField)
 
-    result := LONG[@buf + MBR_PART_LBA_SIZE]
-    auditRunTest(@"Partition size > 0", result > 0)
-    fifo.putFmt1(@"    Partition size: %d sectors", result)
+    mbrField := LONG[@buf + MBR_PART_LBA_SIZE]
+    auditRunTest(@"Partition size > 0", mbrField > 0)
+    fifo.putFmt1(@"    Partition size: %d sectors", mbrField)
     fifo.put(@" ")
 
 
-PRI auditVBR() | result
+PRI auditVBR() | vbrField
 ' Read-only itemized validation of the VBR (primary boot sector at partition start).
 
     fifo.put(@"Checking VBR (boot sector)...")
@@ -612,42 +615,42 @@ PRI auditVBR() | result
         fifo.put(@"  VBR checks SKIPPED -- nothing can be concluded from an unread sector")
         return
 
-    result := buf[0]
-    auditRunTest(@"VBR jump ($EB or $E9)", result == $EB OR result == $E9)
+    vbrField := buf[0]
+    auditRunTest(@"VBR jump ($EB or $E9)", vbrField == $EB OR vbrField == $E9)
 
     auditRunTest(@"VBR boot signature ($AA55)", WORD[@buf + sd.BOOT_SIG_OFFSET] == sd.BOOT_SIGNATURE)
 
-    result := WORD[@buf + BPB_BYTES_PER_SEC]
-    auditRunTest(@"Bytes/sector = 512", result == sd.SECTOR_SIZE)
+    vbrField := WORD[@buf + BPB_BYTES_PER_SEC]
+    auditRunTest(@"Bytes/sector = 512", vbrField == sd.SECTOR_SIZE)
 
-    result := buf[BPB_SEC_PER_CLUS]
-    auditRunTest(@"Sectors/cluster power of 2", result >= 1 AND result <= 128 AND (result & (result - 1)) == 0)
-    fifo.putFmt1(@"    Sectors/cluster: %d", result)
+    vbrField := buf[BPB_SEC_PER_CLUS]
+    auditRunTest(@"Sectors/cluster power of 2", vbrField >= 1 AND vbrField <= 128 AND (vbrField & (vbrField - 1)) == 0)
+    fifo.putFmt1(@"    Sectors/cluster: %d", vbrField)
 
-    result := WORD[@buf + BPB_RESERVED_SECS]
-    auditRunTest(@"Reserved sectors = 32", result == 32)
+    vbrField := WORD[@buf + BPB_RESERVED_SECS]
+    auditRunTest(@"Reserved sectors = 32", vbrField == 32)
 
-    result := buf[BPB_NUM_FATS]
-    auditRunTest(@"Number of FATs = 2", result == sd.EXPECTED_FAT_COUNT)
+    vbrField := buf[BPB_NUM_FATS]
+    auditRunTest(@"Number of FATs = 2", vbrField == sd.EXPECTED_FAT_COUNT)
 
-    result := WORD[@buf + BPB_ROOT_ENTRY_CT]
-    auditRunTest(@"Root entry count = 0 (FAT32)", result == 0)
+    vbrField := WORD[@buf + BPB_ROOT_ENTRY_CT]
+    auditRunTest(@"Root entry count = 0 (FAT32)", vbrField == 0)
 
-    result := WORD[@buf + BPB_TOTAL_SEC_16]
-    auditRunTest(@"Total sectors 16-bit = 0", result == 0)
+    vbrField := WORD[@buf + BPB_TOTAL_SEC_16]
+    auditRunTest(@"Total sectors 16-bit = 0", vbrField == 0)
 
-    result := buf[BPB_MEDIA_TYPE]
+    vbrField := buf[BPB_MEDIA_TYPE]
     ' $F0 (removable) and $F8 (fixed) are both spec-legal -- macOS writes $F0 for SD
-    auditRunTest(@"Media type valid ($F0/$F8)", result == $F0 OR result == $F8)
-    fifo.putFmt1(@"    Media type: $%x", result)
+    auditRunTest(@"Media type valid ($F0/$F8)", vbrField == $F0 OR vbrField == $F8)
+    fifo.putFmt1(@"    Media type: $%x", vbrField)
 
-    result := WORD[@buf + BPB_FAT_SIZE_16]
-    auditRunTest(@"FAT size 16-bit = 0", result == 0)
+    vbrField := WORD[@buf + BPB_FAT_SIZE_16]
+    auditRunTest(@"FAT size 16-bit = 0", vbrField == 0)
 
-    result := LONG[@buf + BPB_HIDDEN_SECS]
+    vbrField := LONG[@buf + BPB_HIDDEN_SECS]
     ' Informational BPB field -- macOS writes 0, others write the partition LBA; both OK
-    auditRunTest(@"Hidden sectors valid (0 or partition start)", result == partitionStart OR result == 0)
-    fifo.putFmt1(@"    Hidden sectors: %d", result)
+    auditRunTest(@"Hidden sectors valid (0 or partition start)", vbrField == partitionStart OR vbrField == 0)
+    fifo.putFmt1(@"    Hidden sectors: %d", vbrField)
 
     auditRunTest(@"Total sectors 32-bit > 0", totalSectors > 0)
     fifo.putFmt1(@"    Total sectors: %d", totalSectors)
@@ -655,30 +658,30 @@ PRI auditVBR() | result
     auditRunTest(@"Sectors per FAT > 0", sectorsPerFat > 0)
     fifo.putFmt1(@"    Sectors/FAT: %d", sectorsPerFat)
 
-    result := LONG[@buf + BPB_ROOT_CLUSTER]
-    auditRunTest(@"Root cluster = 2", result == sd.ROOT_CLUSTER)
+    vbrField := LONG[@buf + BPB_ROOT_CLUSTER]
+    auditRunTest(@"Root cluster = 2", vbrField == sd.ROOT_CLUSTER)
 
-    result := WORD[@buf + BPB_FSINFO_SEC]
-    auditRunTest(@"FSInfo at sector 1", result == 1)
+    vbrField := WORD[@buf + BPB_FSINFO_SEC]
+    auditRunTest(@"FSInfo at sector 1", vbrField == 1)
 
-    result := WORD[@buf + BPB_BACKUP_BOOT_SEC]
-    auditRunTest(@"Backup boot at sector 6", result == 6)
+    vbrField := WORD[@buf + BPB_BACKUP_BOOT_SEC]
+    auditRunTest(@"Backup boot at sector 6", vbrField == 6)
 
-    result := buf[BPB_EXT_BOOT_SIG]
-    auditRunTest(@"Extended boot sig = $29", result == EXT_BOOT_SIG)
+    vbrField := buf[BPB_EXT_BOOT_SIG]
+    auditRunTest(@"Extended boot sig = $29", vbrField == EXT_BOOT_SIG)
 
-    result := true
+    vbrField := true
     if buf[BPB_FS_TYPE] <> "F"
-        result := false
+        vbrField := false
     if buf[BPB_FS_TYPE + 1] <> "A"
-        result := false
+        vbrField := false
     if buf[BPB_FS_TYPE + 2] <> "T"
-        result := false
+        vbrField := false
     if buf[BPB_FS_TYPE + 3] <> "3"
-        result := false
+        vbrField := false
     if buf[BPB_FS_TYPE + 4] <> "2"
-        result := false
-    auditRunTest(@"FS type = FAT32", result)
+        vbrField := false
+    auditRunTest(@"FS type = FAT32", vbrField)
     fifo.put(@" ")
 
 
@@ -1097,7 +1100,7 @@ PRI fsckValidateChain(startClus, fSize, isDir) | clus, nextClus, chainLen, expec
                     v_warningCount++
 
 
-PRI liveEntriesPastMarker(dirCluster, fromEntSector, fromEntIdx) : bLive | clus, sec, entSector, entIdx, firstIdx, nameByte, hops
+PRI liveEntriesPastMarker(dirCluster, fromEntSector, fromEntIdx) : bLive | clus, sector, entSector, entIdx, firstIdx, nameByte, hops
 ' Look past an end-of-directory marker for entries that are still alive.
 '
 ' A $00 first byte is the normal terminator of every healthy directory, so it cannot be
@@ -1117,7 +1120,7 @@ PRI liveEntriesPastMarker(dirCluster, fromEntSector, fromEntIdx) : bLive | clus,
 ' @param fromEntIdx - Entry index of the marker within that sector
 ' @returns bLive - TRUE if any live entry exists past the marker
 ' @local clus - Cluster being examined
-' @local sec - First sector of clus
+' @local sector - First sector of clus
 ' @local entSector - Sector offset within clus
 ' @local entIdx - Entry index within the sector
 ' @local firstIdx - Where to start within the first sector examined
@@ -1129,9 +1132,9 @@ PRI liveEntriesPastMarker(dirCluster, fromEntSector, fromEntIdx) : bLive | clus,
     hops := 0
 
     repeat while clus >= 2 and clus < (totalClusters + 2) and not bLive
-        sec := clus2sec(clus)
+        sector := clus2sec(clus)
         repeat entSector from fromEntSector to sectorsPerCluster - 1
-            if not readOrFail(sec + entSector, @buf2)
+            if not readOrFail(sector + entSector, @buf2)
                 ' Unknown contents. Report NOTHING live: repairing a directory terminator
                 ' on the strength of bytes we could not read would be the worse mistake,
                 ' and readOrFail has already made the run non-CLEAN.
@@ -1296,10 +1299,12 @@ PRI fsckPass4() | fatSector, entIdx, clus, fatVal, freeCount, syncCount, mismatc
 ' =========================================================================
 
 PRI repairTag() : pStr
-' Voice for every repair line: "REPAIR" when the fix was applied, "WOULD REPAIR"
+' Voice for every repair line: "repaired" when the fix was applied, "needs repair"
 ' on a read-only audit. Single choke point - a new repair site gets the correct
 ' voice for free by formatting %s with this, exactly as doRepairWrite() is
 ' the single choke point that makes MODE_AUDIT's read-only guarantee structural.
+'
+' @returns pStr - Pointer to the tag string for the current mode (see tagRepair/tagWould)
 
     if dryRun
         pStr := @tagWould
@@ -1307,7 +1312,7 @@ PRI repairTag() : pStr
         pStr := @tagRepair
 
 
-PRI readFAT(cluster) : value | sector, offset
+PRI readFAT(cluster) : fatEntry | sector, offset
 ' Read a FAT entry with sector caching.
 '
 ' If the cache fill fails the entry cannot be known. Returning whatever the PREVIOUS FAT
@@ -1317,7 +1322,7 @@ PRI readFAT(cluster) : value | sector, offset
 ' reported the failure and made the run non-CLEAN.
 '
 ' @param cluster - Cluster number to read
-' @returns value - Raw 32-bit FAT entry, or FAT_FREE if the sector could not be read
+' @returns fatEntry - Raw 32-bit FAT entry, or FAT_FREE if the sector could not be read
 
     sector := fat1Start + (cluster >> CLUSTER_SHIFT)
     offset := (cluster & CLUSTER_OFFSET_MASK) * 4
@@ -1330,10 +1335,10 @@ PRI readFAT(cluster) : value | sector, offset
             fatBufUnknown := true                                               '  and never let a caller REPAIR from the substitute
         fatBufSector := sector
 
-    value := LONG[@fatBuf + offset]
+    fatEntry := LONG[@fatBuf + offset]
 
 
-PRI writeFAT(cluster, value) | sector, offset, existing
+PRI writeFAT(cluster, newEntry) | sector, offset, existing
 ' Write a FAT entry with sector caching. Preserves upper 4 reserved bits.
 '
 ' THIS IS A READ-MODIFY-WRITE over a whole FAT sector: 128 entries are read into the
@@ -1343,7 +1348,7 @@ PRI writeFAT(cluster, value) | sector, offset, existing
 ' The entry stays as it was on the card, and readOrFail has reported why.
 '
 ' @param cluster - Cluster number to write
-' @param value - New FAT entry value (only lower 28 bits used)
+' @param newEntry - New FAT entry value (only lower 28 bits used)
 
     sector := fat1Start + (cluster >> CLUSTER_SHIFT)
     offset := (cluster & CLUSTER_OFFSET_MASK) * 4
@@ -1357,7 +1362,7 @@ PRI writeFAT(cluster, value) | sector, offset, existing
         fatBufSector := sector
 
     existing := LONG[@fatBuf + offset]
-    LONG[@fatBuf + offset] := (value & sd.FAT32_ENTRY_MASK) | (existing & $F0000000)
+    LONG[@fatBuf + offset] := (newEntry & sd.FAT32_ENTRY_MASK) | (existing & $F0000000)
     fatBufDirty := true
 
 
@@ -1449,15 +1454,15 @@ PRI captureEntryName(pEntry) | idx, outIdx
     entryName[outIdx] := 0
 
 
-PRI printableOr(bChar) : bOut
+PRI printableOr(nameByte) : printableByte
 ' One byte as itself when printable ASCII, '?' otherwise. See captureEntryName.
 '
-' @param bChar - Byte from a directory entry name field
-' @returns bOut - The byte, or "?" if it would corrupt a transcript line
+' @param nameByte - Byte from a directory entry name field
+' @returns printableByte - The byte, or "?" if it would corrupt a transcript line
 
-    bOut := bChar
-    if bChar < $20 or bChar > $7E
-        bOut := "?"
+    printableByte := nameByte
+    if nameByte < $20 or nameByte > $7E
+        printableByte := "?"
 
 
 CON { license }

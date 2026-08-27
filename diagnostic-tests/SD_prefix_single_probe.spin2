@@ -21,9 +21,11 @@
 ''               never-executed pad block in this top file, one build per size.
 ''
 ''               PAD_n displaces this object's DAT by n bytes, which shifts the driver
-''               object that follows it. n covers one full 32-byte period in long steps, so
-''               the internal buffer visits all eight long-aligned positions across the
-''               seven builds plus the unpadded baseline.
+''               object that follows it. n runs 4,8,12,16,20,24,28,32 -- eight padded
+''               builds plus the unpadded baseline. PAD_32 was added after the first
+''               sweep, when the baseline turned out to land on slice 6 and pad 24 to
+''               duplicate it, leaving slice 0 unvisited; with it the internal buffer
+''               visits all eight long-aligned positions.
 ''
 ''   HOW TO RUN.  tools/run_prefix_single_sweep.sh walks every pad value and collects the
 ''               verdicts. Do not read a single build's result as the answer -- the whole
@@ -85,9 +87,9 @@ VAR
     BYTE    rxBuf[512]
 
 DAT
-'' Never executed, never referenced. Its only job is to displace the DAT that follows,
-'' which moves the driver object -- and with it the internal buffer writeSector() streams
-'' from. Exactly one PAD_n is defined per build.
+' Never executed, never referenced. Its only job is to displace the DAT that follows,
+' which moves the driver object -- and with it the internal buffer writeSector() streams
+' from. Exactly one PAD_n is defined per build.
 #ifdef PAD_4
         padBlock        BYTE    0[4]
 #endif
@@ -110,12 +112,12 @@ DAT
         padBlock        BYTE    0[28]
 #endif
 #ifdef PAD_32
-'' Added after the first sweep. The baseline landed on slice 6, not slice 0, and pad 24
-'' duplicated it -- so seven of eight long positions were covered and slice 0 was blind.
+' Added after the first sweep. The baseline landed on slice 6, not slice 0, and pad 24
+' duplicated it -- so seven of eight long positions were covered and slice 0 was blind.
         padBlock        BYTE    0[32]
 #endif
 
-PUB go() | verdictA, verdictB, initResult, dSec, dType, dTok, dB0, dB1, dB2, dB3, dPbuf
+PUB go() | verdictA, verdictB, initStatus, dSec, dType, dTok, dB0, dB1, dB2, dB3, dPbuf
 
     debug(" ")
     debug("============================================================")
@@ -131,9 +133,9 @@ PUB go() | verdictA, verdictB, initResult, dSec, dType, dTok, dB0, dB1, dB2, dB3
     debug("  Pad this build:  ", zstr_(padName()))
     debug(" ")
 
-    initResult := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    if initResult < 0
-        debug("ERROR: initCardOnly failed: ", sdec_(initResult))
+    initStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if initStatus < 0
+        debug("ERROR: initCardOnly failed: ", sdec_(initStatus))
         waitms(500)
         debug("END_SESSION")
         return
@@ -165,25 +167,25 @@ PUB go() | verdictA, verdictB, initResult, dSec, dType, dTok, dB0, dB1, dB2, dB3
     debug("END_SESSION")
 
 
-PRI onePoint(patSel) : verdict | idx, result
+PRI onePoint(patSel) : verdict | idx, sectorsDone
 
     repeat idx from 0 to 511
         txBuf[idx] := patByte(patSel, idx)
 
-    result := sd.writeSectorRaw(TEST_LBA, @txBuf)    ' single-block: bytemoves into internal buf
-    if result < 0
+    sectorsDone := sd.writeSectorRaw(TEST_LBA, @txBuf) ' single-block: bytemoves into internal buf
+    if sectorsDone < 0
         return V_WRFAIL
 
     bytefill(@rxBuf, $5A, 512)
-    result := sd.readSectorRaw(TEST_LBA, @rxBuf)
-    if result < 0
+    sectorsDone := sd.readSectorRaw(TEST_LBA, @rxBuf)
+    if sectorsDone < 0
         return V_RDFAIL
 
     return classify(patSel)
 
 
-'' Compare against an INDEPENDENTLY GENERATED expectation, never against txBuf.
 PRI classify(patSel) : verdict | idx, corr, prev, nxt, late, early, nCorr, nLate, nEarly, nCheck
+' Compare against an INDEPENDENTLY GENERATED expectation, never against txBuf.
 
     nCorr := 0
     nLate := 0
@@ -213,51 +215,51 @@ PRI classify(patSel) : verdict | idx, corr, prev, nxt, late, early, nCorr, nLate
     return V_OTHER
 
 
-'' Sequential and alternating. Neither is degenerate: an all-$FF or all-$00 fill cannot
-'' separate "stored correctly" from "stored one bit late".
-PRI patByte(patSel, idx) : value
+PRI patByte(patSel, idx) : patValue
+' Sequential and alternating. Neither is degenerate: an all-$FF or all-$00 fill cannot
+' separate "stored correctly" from "stored one bit late".
 
     if patSel == 0
-        value := idx & $FF
+        patValue := idx & $FF
     else
-        value := (idx & 1) ? $55 : $AA
+        patValue := (idx & 1) ? $55 : $AA
 
 
-PRI padName() : p_str
+PRI padName() : pPadName
 
-    p_str := @"0 (baseline)"
+    pPadName := @"0 (baseline)"
 #ifdef PAD_4
-    p_str := @"4"
+    pPadName := @"4"
 #endif
 #ifdef PAD_8
-    p_str := @"8"
+    pPadName := @"8"
 #endif
 #ifdef PAD_12
-    p_str := @"12"
+    pPadName := @"12"
 #endif
 #ifdef PAD_16
-    p_str := @"16"
+    pPadName := @"16"
 #endif
 #ifdef PAD_20
-    p_str := @"20"
+    pPadName := @"20"
 #endif
 #ifdef PAD_24
-    p_str := @"24"
+    pPadName := @"24"
 #endif
 #ifdef PAD_28
-    p_str := @"28"
+    pPadName := @"28"
 #endif
 #ifdef PAD_32
-    p_str := @"32"
+    pPadName := @"32"
 #endif
 
 
-PRI verdictName(verdictCode) : p_str
+PRI verdictName(verdictCode) : pVerdictName
 
     case verdictCode
-        V_CORRECT: p_str := @"CORRECT"
-        V_LATE:    p_str := @"SHIFTED-LATE"
-        V_EARLY:   p_str := @"SHIFTED-EARLY"
-        V_OTHER:   p_str := @"OTHER"
-        V_WRFAIL:  p_str := @"WRITE-FAIL"
-        other:     p_str := @"READ-FAIL"
+        V_CORRECT: pVerdictName := @"CORRECT"
+        V_LATE:    pVerdictName := @"SHIFTED-LATE"
+        V_EARLY:   pVerdictName := @"SHIFTED-EARLY"
+        V_OTHER:   pVerdictName := @"OTHER"
+        V_WRFAIL:  pVerdictName := @"WRITE-FAIL"
+        other:     pVerdictName := @"READ-FAIL"

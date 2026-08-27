@@ -22,7 +22,8 @@
      - Each cog has its own current working directory (CWD)
      - Each cog has its own error slot
      - File handles are shared resources -- allocate from one cog, use from any
-     - Only one file can be open for writing at a time (single-writer policy)
+     - Only one write handle per file is allowed (single-writer policy); different
+       files may be open for writing at the same time
 }
 
 CON
@@ -41,6 +42,7 @@ CON
     READER_LINE_LEN   = 33            ' Length of "Line of test data for reader cog."
     WRITER_LINE_COUNT = 20            ' Number of lines to write to WRITER.TXT
     WRITER_LINE_LEN   = 20            ' Length of "Written by main cog."
+    CRLF_LEN          = 2             ' Length of the CRLF line terminator in the DAT block
 
     DEBUG_DISABLE = 0
 
@@ -74,7 +76,7 @@ PUB go() | handle, idx
         if handle >= 0
             repeat idx from 1 to READER_LINE_COUNT
                 sd.writeHandle(handle, @"Line of test data for reader cog.", READER_LINE_LEN)
-                sd.writeHandle(handle, @CRLF, 2)
+                sd.writeHandle(handle, @CRLF, CRLF_LEN)
             sd.closeFileHandle(handle)
 
         sd.deleteFile(@"WRITER.TXT")
@@ -93,7 +95,7 @@ PUB go() | handle, idx
             if handle >= 0
                 repeat idx from 1 to WRITER_LINE_COUNT
                     sd.writeHandle(handle, @"Written by main cog.", WRITER_LINE_LEN)
-                    sd.writeHandle(handle, @CRLF, 2)
+                    sd.writeHandle(handle, @CRLF, CRLF_LEN)
                 sd.closeFileHandle(handle)
             debug("[Main] Write complete: ", udec(WRITER_LINE_COUNT), " lines")
 
@@ -109,11 +111,11 @@ PUB go() | handle, idx
     else
         debug("Mount FAILED")
 
-PRI readerTask() | handle, buf[128], total_bytes, bytes_read
+PRI readerTask() | handle, read_buf[128], total_bytes, bytes_read
 ' Run in a separate cog -- reads READER.TXT and reports the total bytes read.
 ' The SD driver's hardware lock ensures SPI access is serialized with the main cog.
 ' @local handle - File handle for READER.TXT
-' @local buf - Read buffer (512 bytes as long array)
+' @local read_buf - Read buffer (512 bytes as long array)
 ' @local total_bytes - Running total of bytes read from the file
 ' @local bytes_read - Bytes returned from each readHandle() call
 
@@ -127,7 +129,7 @@ PRI readerTask() | handle, buf[128], total_bytes, bytes_read
 
         total_bytes := 0
         repeat
-            bytes_read := sd.readHandle(handle, @buf, sd.SECTOR_SIZE)
+            bytes_read := sd.readHandle(handle, @read_buf, sd.SECTOR_SIZE)
             if bytes_read <= 0                          ' 0 is end of file, negative is a failure
                 quit
             total_bytes += bytes_read

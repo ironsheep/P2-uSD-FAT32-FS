@@ -528,13 +528,11 @@ CON ' FSInfo sector signatures
   FSINFO_STRUCT_SIG  = $6141_7272                                             ' FSInfo struct signature
 
 CON ' 8.3 Short Filename (SFN) constants
-  SFN_NAME_LEN      = 8
-  SFN_EXT_LEN       = 3
-  SFN_TOTAL_LEN     = 11
-  SFN_WITH_DOT_LEN  = 12
-
-CON ' ASCII constants
-  ASCII_CASE_OFFSET  = $20                                                    ' lowercase - uppercase
+  SFN_NAME_LEN       = 8
+  SFN_EXT_LEN        = 3
+  SFN_TOTAL_LEN      = 11
+  SFN_WITH_DOT_LEN   = 12
+  ASCII_CASE_OFFSET  = $20                                                    ' lowercase - uppercase; SFN and volume labels are stored upper-case
 
 CON ' Directory/FAT iteration counts
   FAT_ENTRIES_PER_SECTOR  = 128                                               ' SECTOR_SIZE / 4
@@ -813,7 +811,7 @@ DAT  ' ---- Singleton Control ----
         last_cmd18_r1                           BYTE    0                        ' Last R1 byte from CMD18 (for multi-block read diagnostics)
         last_cmd18_token                        BYTE    0                        ' Last data token or error token from CMD18 waitDataToken()
         last_cmd18_result                       BYTE    0                        ' Last waitDataToken() result: 0=ok, 1=timeout, 2=error token
-        last_cmd18_fail                         BYTE    0                        ' Failure path: 0=none, 1=R1 reject, 2=data token, 3=CMD12, 4=CMD13
+        last_cmd18_fail                         BYTE    0                        ' Failure path: 0=none, 1=R1 reject, 2=data token, 3=CMD12 incomplete, 4=CMD13, 5=CMD12 tolerated, 6=R1 timeout
         last_cmd18_sread                        BYTE    0                        ' sectors_read at end of loop (before CMD12/CMD13)
         last_cmd12_r1                           BYTE    0                        ' Last R1 from CMD12 (sendStopTransmission)
         last_cmd12_busy                         BYTE    0                        ' CMD12 busy result: 0=ok, 1=timeout, 2=R1 error, 3=busy timeout
@@ -1157,9 +1155,9 @@ DAT  ' ---- Singleton Control ----
 
         ' BUFFERS (must be in DAT for worker cog access)
         ' DIAGNOSTIC: Separate buffers for each sector type to isolate conflicts
-        dir_buf                                 BYTE    0[512]                   ' Directory sector buffer
-        fat_buf                                 BYTE    0[512]                   ' FAT sector buffer
-        buf                                     BYTE    0[512]                   ' Data sector buffer
+        dir_buf                                 BYTE    0[SECTOR_SIZE]           ' Directory sector buffer
+        fat_buf                                 BYTE    0[SECTOR_SIZE]           ' FAT sector buffer
+        buf                                     BYTE    0[SECTOR_SIZE]           ' Data sector buffer
   entry_buffer  dir_entry_t
                                                 BYTE    0[14]                    ' name[8], ext[3], attr, ntRes, crtTenth
                                                 WORD    0[7]                     ' crtTime, crtDate, accDate, clusHI, wrtTime, wrtDate, clusLO
@@ -1189,7 +1187,7 @@ DAT  ' ---- Singleton Control ----
         ' PER-HANDLE DATA BUFFERS - 512 bytes per handle
         ' Each handle has its own buffer to eliminate thrashing when switching files
         ' Cost: 512 bytes per handle, but provides significant performance benefit
-        h_buf                                   BYTE    0[512 * MAX_OPEN_FILES]  ' Per-handle sector buffers
+        h_buf                                   BYTE    0[SECTOR_SIZE * MAX_OPEN_FILES]  ' Per-handle sector buffers
         h_buf_sector                            LONG    0[MAX_OPEN_FILES]        ' Sector currently in each buffer (-1 = invalid)
 #ifdef SD_INCLUDE_DEFRAG
         h_prealloc_end                          LONG    0[MAX_OPEN_FILES]        ' Last pre-allocated cluster (0 = normal handle)
@@ -1646,7 +1644,11 @@ PUB syncAllHandles() : status
 '' Flush all handles to disk - flushes all open write handles.
 '' Useful before risky operations or for periodic safety.
 ''
-'' @returns status - SUCCESS (0) on success
+'' Every dirty handle is attempted even after one fails, so as much data as possible
+'' reaches the card; the FIRST failure encountered is what comes back.
+''
+'' @returns status - SUCCESS (0) if every write handle synced cleanly, otherwise the
+''                   negative error code of the first handle that failed
 
   status := send_command(CMD_SYNC_ALL, 0, 0, 0, 0)
   if status <> SUCCESS
@@ -1882,7 +1884,7 @@ PUB fileFragments(p_path) : fragment_count
 '' Count the number of non-contiguous fragments in a file's cluster chain.
 '' A contiguous file returns 1. An empty file returns 0.
 ''
-'' @param p_path - Pointer to null-terminated filename string
+'' @param p_path - Pointer to null-terminated path string
 '' @returns fragment_count - Fragment count (1 = contiguous), 0 if empty, or negative error code
 
   fragment_count := send_command(CMD_FILE_FRAGMENTS, p_path, 0, 0, 0)
@@ -1899,7 +1901,7 @@ PUB isFileContiguous(p_path) : bContiguous
 '' the file actually needed. A failed query now reports FALSE, and ERROR() says why. FALSE
 '' therefore means "not contiguous, or not known to be" -- the safe reading.
 ''
-'' @param p_path - Pointer to null-terminated filename string
+'' @param p_path - Pointer to null-terminated path string
 '' @returns bContiguous - TRUE only if the count was obtained AND equals 1; FALSE otherwise
 ''                        (see ERROR() to tell a fragmented file from a failed query)
 
@@ -1912,7 +1914,7 @@ PUB createFileContiguous(p_path, file_size) : handle
 '' Check-then-allocate: the name is checked first, so a rejected create
 '' (E_FILE_EXISTS, invalid path) allocates nothing -- free space is unchanged.
 ''
-'' @param p_path - Pointer to null-terminated filename string
+'' @param p_path - Pointer to null-terminated path string
 '' @param file_size - Expected file size in bytes (determines cluster count)
 '' @returns handle - Handle (0 to MAX_OPEN_FILES-1) on success, or negative error code
 
@@ -1926,7 +1928,7 @@ PUB compactFile(p_path) : status
 '' Uses copy-then-free strategy: file is always readable during compaction.
 '' Read-back verification is performed after every copy (Decision #5).
 ''
-'' @param p_path - Pointer to null-terminated filename string
+'' @param p_path - Pointer to null-terminated path string
 '' @returns status - SUCCESS, E_FILE_NOT_FOUND, E_FILE_OPEN_FOR_COMPACT, E_NO_CONTIGUOUS_SPACE, E_VERIFY_FAILED, E_IO_ERROR
 
   status := send_command(CMD_COMPACT_FILE, p_path, 0, 0, 0)
@@ -1960,7 +1962,8 @@ PUB startReadHandle(handle, p_buffer, count) : status
 '' @param handle - Valid read handle
 '' @param p_buffer - Pointer to destination buffer
 '' @param count - Number of bytes to read
-'' @returns status - PENDING (1) on success, negative error on failure
+'' @returns status - PENDING (1) on success, E_ASYNC_BUSY if an async op is already in
+''                   flight, E_NOT_MOUNTED if the worker cog is not running
 
   if async_active
     status := set_error(E_ASYNC_BUSY)
@@ -2008,7 +2011,8 @@ PUB startWriteHandle(handle, p_buffer, count) : status
 '' @param handle - Valid write handle
 '' @param p_buffer - Pointer to source data
 '' @param count - Number of bytes to write
-'' @returns status - PENDING (1) on success, negative error on failure
+'' @returns status - PENDING (1) on success, E_ASYNC_BUSY if an async op is already in
+''                   flight, E_NOT_MOUNTED if the worker cog is not running
 
   if async_active
     status := set_error(E_ASYNC_BUSY)
@@ -2038,7 +2042,7 @@ PUB startWriteHandle(handle, p_buffer, count) : status
     set_error(SUCCESS)                                  ' the START succeeded; the write's own
                                                         ' outcome is recorded by getResult()
 
-PUB isComplete() : done
+PUB isComplete() : bDone
 '' Check if THIS COG's async operation has completed.
 '' Does NOT release the lock or consume the result.
 ''
@@ -2046,9 +2050,9 @@ PUB isComplete() : done
 '' async operation, so it has none that is complete. This is a pure accessor and does
 '' not touch the error slot.
 ''
-'' @returns done - TRUE if complete, FALSE if still in progress or not this cog's
+'' @returns bDone - TRUE if complete, FALSE if still in progress or not this cog's
 
-  done := async_active AND (COGID() == async_caller) AND (pb_cmd == CMD_NONE)
+  bDone := async_active AND (COGID() == async_caller) AND (pb_cmd == CMD_NONE)
 
 PUB getResult() : byteCount
 '' Get the result of THIS COG's completed async operation and release the lock.
@@ -2131,24 +2135,24 @@ PUB cancelAsync() : status
 
 CON ' ---- Legacy ----
 
-PUB fileName() : pName | p_temp, idx
+PUB fileName() : pName | p_name_83, idx
 '' Return the 8.3 filename of the currently opened file.
 ''
 '' @returns pName - Pointer to filename string
-' @local p_temp - Pointer to temporary filename buffer
+' @local p_name_83 - Pointer to temporary filename buffer
 ' @local idx - Loop counter for parsing
 
-  p_temp := @"filename.txt"
-  bytemove(p_temp, @entry_buffer, SFN_TOTAL_LEN)
+  p_name_83 := @"filename.txt"
+  bytemove(p_name_83, @entry_buffer, SFN_TOTAL_LEN)
   idx := 0
-  repeat until BYTE[p_temp + idx++] == " " OR idx == SFN_NAME_LEN + 1
-  bytemove(p_temp + idx, p_temp + SFN_NAME_LEN, SFN_EXT_LEN)
+  repeat until BYTE[p_name_83 + idx++] == " " OR idx == SFN_NAME_LEN + 1
+  bytemove(p_name_83 + idx, p_name_83 + SFN_NAME_LEN, SFN_EXT_LEN)
   if attributes() & ATTR_DIRECTORY
-    BYTE[p_temp + idx-1] := $00
+    BYTE[p_name_83 + idx-1] := $00
   else
-    BYTE[p_temp + idx-1] := "."
-    BYTE[p_temp + idx + SFN_EXT_LEN] := $00
-  pName := p_temp
+    BYTE[p_name_83 + idx-1] := "."
+    BYTE[p_name_83 + idx + SFN_EXT_LEN] := $00
+  pName := p_name_83
 
 PUB fileSize() : size
 '' Return the size of the currently opened file in bytes.
@@ -2200,7 +2204,8 @@ PUB ERROR() : status
 '' another command. So checking ERROR() after a call describes THAT call, and a
 '' previous error stays readable for as long as possible.
 ''
-'' Pure accessors deliberately do NOT touch the slot: fileName(), fileSize(),
+'' Pure accessors -- methods that only read already-known state and perform no
+'' operation -- deliberately do NOT touch the slot. Among them: fileName(), fileSize(),
 '' attributes(), volumeLabel(), sectorsPerCluster(), clusterBytes(), getDate(),
 '' isComplete(), handleError(), lastFlushError() and ERROR() itself. Without that carve-out
 '' a diagnostic call would erase the error being diagnosed -- debug(sd.fileName()) between
@@ -2372,7 +2377,8 @@ PUB initCardOnly(_cs, _mosi, _miso, _sck) : status
 '' Initialize SD card without mounting filesystem - for raw sector access.
 '' Use this for low-level operations like formatting. Does NOT read filesystem.
 '' Starts worker cog and initializes card for raw sector access (MODE_RAW).
-'' Refused with E_NOT_MOUNTED while a filesystem is mounted -- unmount first.''
+'' Refused with E_NOT_MOUNTED while a filesystem is mounted -- unmount first.
+''
 '' *** KNOWN LIMITATION: a card that is PRESENT but has stopped answering reports
 '' E_NO_CARD (-8), the same as an empty socket. *** The two are not currently
 '' distinguishable. A card that goes busy mid-write and wedges walks
@@ -2535,12 +2541,12 @@ PUB readSectorsRaw(start_sector, count, p_buffer) : sectorCount
 '' Read multiple consecutive sectors - multi-block read using CMD18.
 '' More efficient than calling readSectorRaw() in a loop.
 ''
-'' @param start_sector - First sector to read (absolute LBA)
-'' @param count - Number of sectors to read
 '' A count short of what was asked for -- including 0 -- means the transfer failed;
 '' ERROR() carries the reason. Compare the return against count rather than testing it
 '' for zero, or a partial multi-block read reads as a complete one.
 ''
+'' @param start_sector - First sector to read (absolute LBA)
+'' @param count - Number of sectors to read
 '' @param p_buffer - Pointer to buffer (must be count * 512 bytes)
 '' @returns sectorCount - Number of sectors successfully read (0 on failure, see ERROR())
 
@@ -2553,12 +2559,12 @@ PUB writeSectorsRaw(start_sector, count, p_buffer) : sectorCount
 '' Write multiple consecutive sectors - multi-block write using CMD25.
 '' More efficient than calling writeSectorRaw() in a loop.
 ''
-'' @param start_sector - First sector to write (absolute LBA)
-'' @param count - Number of sectors to write
 '' A count short of what was asked for -- including 0 -- means the transfer failed;
 '' ERROR() carries the reason. Compare the return against count rather than testing it
 '' for zero, or a partial multi-block write reads as a complete one.
 ''
+'' @param start_sector - First sector to write (absolute LBA)
+'' @param count - Number of sectors to write
 '' @param p_buffer - Pointer to buffer with data (must be count * 512 bytes)
 '' @returns sectorCount - Number of sectors successfully written (0 on failure, see ERROR())
 
@@ -2704,7 +2710,7 @@ PUB highSpeedNegotiation() : mode
 
   mode := hs_negotiation_mode
 
-PUB attemptHighSpeed() : hs_ok
+PUB attemptHighSpeed() : bHsActive
 '' Attempt to enable 50 MHz high-speed mode with verification.
 '' Routes through worker cog which owns the SPI pins.
 '' Queries capability, switches mode, then verifies READ-ONLY: a baseline
@@ -2723,7 +2729,7 @@ PUB attemptHighSpeed() : hs_ok
 '' is the nearest achievable one for the current sysclk (43_750_000 Hz at 350 MHz),
 '' so read getSPIFrequency() for the clock and isHighSpeedActive() for the mode.
 ''
-'' @returns hs_ok - TRUE if high-speed mode is active, FALSE if not (see ERROR() for
+'' @returns bHsActive - TRUE if high-speed mode is active, FALSE if not (see ERROR() for
 ''                  whether the card declined or could not be asked)
 
   if hs_negotiation_mode == HS_NEVER
@@ -2738,9 +2744,9 @@ PUB attemptHighSpeed() : hs_ok
     set_error(E_NOT_MOUNTED)                            ' Could not ask at all -- do not report it as "no"
   else
     if send_command(CMD_ATTEMPT_HIGH_SPEED, 0, 0, 0, 0) == SUCCESS
-      hs_ok := pb_data0                                 ' Same rule as readHandle: completed commands only
+      bHsActive := pb_data0                                 ' Same rule as readHandle: completed commands only
 
-PUB checkCMD6Support() : supported | scr[2], sd_spec
+PUB checkCMD6Support() : bSupported | scr[2], sd_spec
 '' Check if card supports CMD6 command - reads SCR for SD spec version.
 '' CMD6 supported by SD 2.0 and later cards (SD_SPEC >= 2).
 ''
@@ -2748,7 +2754,7 @@ PUB checkCMD6Support() : supported | scr[2], sd_spec
 '' read at all; ERROR() says which. See attemptHighSpeed() for why the two must not be the
 '' same answer.
 ''
-'' @returns supported - TRUE if CMD6 is available, FALSE if not or unknown (see ERROR())
+'' @returns bSupported - TRUE if CMD6 is available, FALSE if not or unknown (see ERROR())
 ' @local scr - SCR register data (2 longs = 8 bytes)
 ' @local sd_spec - SD spec version from SCR
 
@@ -2757,9 +2763,9 @@ PUB checkCMD6Support() : supported | scr[2], sd_spec
   else
     sd_spec := scr.BYTE[0] & $0F                        '  SD_SPEC in bits [3:0]
     DEBUG[CH_HSPEED]("  [checkCMD6Support] SCR: $", uhex_byte_(scr.BYTE[0]), " $", uhex_byte_(scr.BYTE[1]), " SD_SPEC=", udec_(sd_spec))
-    supported := sd_spec >= 2                           '  CMD6 supported in SD 2.0+
+    bSupported := sd_spec >= 2                           '  CMD6 supported in SD 2.0+
 
-PUB checkHighSpeedCapability() : capable
+PUB checkHighSpeedCapability() : bCapable
 '' Check if card reports high-speed capability - queries function group 1.
 '' Routes through worker cog which owns the SPI pins.
 '' Uses CMD6 mode 0 (check without switch).
@@ -2768,14 +2774,14 @@ PUB checkHighSpeedCapability() : capable
 '' RETURNS AN HONEST BOOLEAN. FALSE means the card reported no high-speed function, or the
 '' question could not be put to it; ERROR() says which. See attemptHighSpeed().
 ''
-'' @returns capable - TRUE if high-speed function is supported, FALSE if not or unknown
+'' @returns bCapable - TRUE if high-speed function is supported, FALSE if not or unknown
 ''                    (see ERROR())
 
   if cog_id == -1
     set_error(E_NOT_MOUNTED)                            ' Could not ask at all -- do not report it as "no"
   else
     if send_command(CMD_CHECK_HS_CAPABILITY, 0, 0, 0, 0) == SUCCESS
-      capable := pb_data0                               ' Same rule as readHandle: completed commands only
+      bCapable := pb_data0                               ' Same rule as readHandle: completed commands only
 
 PUB setSPISpeed(freq) : actual_hz
 '' Set SPI clock frequency. Routes through worker cog which owns the SPI pins.
@@ -2867,7 +2873,7 @@ PUB eraseBlockSectors() : sectors
 
   sectors := card_erase_block_sectors
 
-PUB isHighSpeedActive() : active
+PUB isHighSpeedActive() : bActive
 '' Check whether the CARD is in CMD6 high-speed mode -- entered by a verified
 '' attemptHighSpeed(), left by a later setSPISpeed() or by unmount().
 ''
@@ -2879,9 +2885,9 @@ PUB isHighSpeedActive() : active
 ''
 '' Always FALSE in a build without [SD_INCLUDE_SPEED] -- there is no way in.
 ''
-'' @returns active - TRUE if the card is in high-speed mode
+'' @returns bActive - TRUE if the card is in high-speed mode
 
-  active := hs_mode_active
+  bActive := hs_mode_active
 
 CON ' ---- Debug / Diagnostics [SD_INCLUDE_DEBUG] ----
 
@@ -2951,7 +2957,7 @@ PUB getCmdR1Diag() : r1_ms, polls, op
   polls := diag_cmd_r1_polls
   op    := diag_cmd_last_op
 
-PUB getLastInitProbe() : packed
+PUB getLastInitProbe() : probeBits
 '' DIAG: what the last initCard() OBSERVED while deciding E_CARD_WEDGED vs E_NO_CARD.
 ''
 '' Exists because that decision was, until v1.8.0, witnessed only by DEBUG[CH_INIT] lines
@@ -2971,9 +2977,9 @@ PUB getLastInitProbe() : packed
 '' card this read can look identical to an empty socket. Bit 0 SET means the card was
 '' still holding the line and presence is certain.
 ''
-'' @returns packed - miso_held | (got_response << 1) | (flush_extra << 8)
+'' @returns probeBits - miso_held | (got_response << 1) | (flush_extra << 8)
 
-  packed := (diag_init_miso_held & 1) | ((diag_init_got_response & 1) << 1) | (diag_init_flush_extra << 8)
+  probeBits := (diag_init_miso_held & 1) | ((diag_init_got_response & 1) << 1) | (diag_init_flush_extra << 8)
 
 PUB getLastCMD13() : r2
 '' Get last CMD13 result (R1 in high byte, STATUS in low byte).
@@ -3038,13 +3044,22 @@ PUB getLastCMD18Result() : code
 
   code := last_cmd18_result
 
-PUB getLastCMD18FailPath() : path
+PUB getLastCMD18FailPath() : failPathCode
 '' Get last CMD18 failure path - indicates where readSectors() failed.
-'' 0 = no failure, 1 = R1 reject, 2 = data token fail, 3 = CMD12 fail, 4 = CMD13 fail.
+''   0 = no failure
+''   1 = R1 reject (CMD18 answered, but rejected)
+''   2 = data token fail
+''   3 = CMD12 fail, data incomplete
+''   4 = CMD13 fail
+''   5 = CMD12 fail, TOLERATED -- every sector was read, so the transfer stands
+''   6 = R1 timeout (CMD18 never acknowledged at all)
 ''
-'' @returns path - Failure path code
+'' Paths 5 and 6 were added after the original 0-4 set; 5 is the only value that
+'' does NOT mean the read failed.
+''
+'' @returns failPathCode - Failure path code
 
-  path := last_cmd18_fail
+  failPathCode := last_cmd18_fail
 
 PUB getLastCMD18SectorsRead() : count
 '' Get sectors successfully read in last CMD18 operation before any post-read failure.
@@ -3112,13 +3127,13 @@ PUB getLastCMD23Verify() : verify_byte
 
   verify_byte := last_cmd23_verify
 
-PUB getCmd23Supported() : supported
+PUB getCmd23Supported() : bSupported
 '' Get whether the current card supports CMD23 (SET_BLOCK_COUNT).
 '' Determined from SCR CMD_SUPPORT field during init.
 ''
-'' @returns supported - TRUE if CMD23 is available
+'' @returns bSupported - TRUE if CMD23 is available
 
-  supported := cmd23_supported
+  bSupported := cmd23_supported
 
 PUB getLastReceivedCRC() : crc
 '' Get CRC-16 from last sector read - returns the 16-bit CRC received from the SD card
@@ -3174,6 +3189,7 @@ PUB debugGetEffectiveSampleMode() : mode
 '' @returns mode - the current miso_wxpin value (one of %1_00111 or %0_00111)
 
   mode := miso_wxpin
+
 PUB debugGetCurrentHp() : hp
 '' DIAGNOSTIC ONLY: return the current SPI half-period in sysclks (the value
 '' the SCK P_TRANSITION smart pin uses for its base period). Equals spi_period.
@@ -3182,6 +3198,7 @@ PUB debugGetCurrentHp() : hp
 '' @returns hp - current half-period in sysclks
 
   hp := spi_period
+
 PUB debugGetEffectiveAlignDelay() : delay
 '' DIAGNOSTIC ONLY: return the streamer-DMA align_delay value that will be
 '' used on the next streamer-driven sector transfer (Path B) -- the shared
@@ -3191,6 +3208,7 @@ PUB debugGetEffectiveAlignDelay() : delay
 '' @returns delay - the effective WAITX value in sysclks
 
   delay := effectiveAlignDelay()
+
 PUB debugGetStatusChecksSkipped() : count
 '' DIAGNOSTIC ONLY: how many times post-write status verification was SKIPPED.
 ''
@@ -3210,6 +3228,7 @@ PUB debugGetStatusChecksSkipped() : count
 '' @returns count - skipped verifications since the last mount/initCardOnly
 
   count := status_checks_skipped
+
 PUB debugGetLastBusyMs() : ms
 '' DIAGNOSTIC ONLY: milliseconds the most recent write busy period lasted.
 ''
@@ -3221,6 +3240,7 @@ PUB debugGetLastBusyMs() : ms
 '' @returns ms - duration in milliseconds
 
   ms := last_busy_ms
+
 PUB debugGetLastBusyPolls() : polls
 '' DIAGNOSTIC ONLY: MISO poll count across the most recent write busy period.
 ''
@@ -3231,15 +3251,21 @@ PUB debugGetLastBusyPolls() : polls
 '' @returns polls - number of $FF poll bytes sent
 
   polls := last_busy_polls
-PUB debugGetLastBusyTimedOut() : flag
+
+PUB debugGetLastBusyTimedOut() : timedOut
 '' DIAGNOSTIC ONLY: did the most recent write busy period end at the ceiling?
 ''
 '' 1 = we stopped asking (debugGetLastBusyMs() is the ceiling, not the card).
 '' 0 = the card released MISO (debugGetLastBusyMs() is a real busy duration).
 ''
-'' @returns flag - 1 if the period hit the timeout, 0 if the card released
+'' *** THIS IS 1/0, NOT TRUE/FALSE. *** Test it against 1 or for non-zero;
+'' `== TRUE` fails, because TRUE is -1. The name carries no `b` prefix for
+'' exactly that reason.
+''
+'' @returns timedOut - 1 if the period hit the timeout, 0 if the card released
 
-  flag := last_busy_timed_out
+  timedOut := last_busy_timed_out
+
 PUB debugGetEffectiveTxAlignDelay() : pad
 '' DIAGNOSTIC ONLY: return the pad the next write-path streamer burst will
 '' actually use, after the hp-aware rule and the WAITX floor.
@@ -3264,6 +3290,7 @@ PUB setCRCValidation(enabled)
 '' @param enabled - TRUE (non-zero) enables CRC checking, FALSE (0) disables
 
   diag_crc_enabled := (enabled <> 0) ? 1 : 0
+
 PUB setForceCmd13(enabled)
 '' Force CMD13 status checks even on cards flagged as unreliable.
 '' Diagnostic use only: overrides the cmd13_reliable flag so checkCardStatus()
@@ -3396,12 +3423,12 @@ PUB debugSetTxWypinEarly(enabled)
   tx_wypin_early := (enabled <> 0)
 
 
-PUB debugGetTxWypinEarly() : enabled
+PUB debugGetTxWypinEarly() : bEnabled
 '' DIAGNOSTIC ONLY: report which write-path SCK-start order is selected.
 ''
-'' @returns enabled - TRUE if the read-path (WYPIN-early) order is active
+'' @returns bEnabled - TRUE if the read-path (WYPIN-early) order is active
 
-  enabled := tx_wypin_early
+  bEnabled := tx_wypin_early
 
 
 PUB debugSetBusyPollLimit(limit)
@@ -3682,14 +3709,22 @@ PUB setTestInvalidateCaches() : status
 '' Like the rest of the setTest* tier this needs SD_INCLUDE_TEST_HOOKS,
 '' which SD_INCLUDE_DEBUG deliberately does NOT imply - see the header note.
 ''
-'' @returns status - 0 on success
+'' @returns status - SUCCESS (0); the reset itself cannot fail, so a negative value
+''                   is a dispatch failure (E_NOT_MOUNTED, E_ASYNC_BUSY, ...)
 
   status := send_command(CMD_TEST_INVAL_CACHES, 0, 0, 0, 0)
 
 PUB clearTestErrors()
-'' Reset all test error injection state. Disarms every read/write hook,
-'' zeroes the triggered error counter, and clears diagnostic overrides.
-'' Leaves no residue for the next test.
+'' Reset all test error injection state. Disarms every read/write hook, zeroes the
+'' triggered error counter and the read/write call counters, drops the artificial
+'' cluster limit, and clears the CMD13 reliability override.
+''
+'' IT CLEARS THE FAULT-INJECTION TIER ONLY. The other [SD_INCLUDE_INSTRUMENT] knobs --
+'' debugSetSampleMode, debugSetAlignDelayOffset, debugSetTxAlignDelay,
+'' debugSetTxWypinEarly, debugSetBusyPollLimit, debugSetWriteTimeout,
+'' debugSetTxPadRuleEnabled, debugSetOverspeedAllowed, debugSetAlignFloorRuleEnabled
+'' and setCRCValidation -- SURVIVE this call and must be restored by their own setters.
+'' Several of them are reset by the next mount()/initCardOnly() instead.
 
   test_force_read_crc_error := 0
   test_force_write_crc_error := 0
@@ -3822,7 +3857,7 @@ PUB debugDumpRootDir() | sec, idx, p_entry, local_buf[128]
       elseif BYTE[p_entry] == DIR_ENTRY_DELETED
         DEBUG[CH_DIR]("  Entry ", udec_(idx), ": [DELETED]")
       else
-        DEBUG[CH_DIR]("  Entry ", udec_(idx), ": [", lstr_(p_entry, 11), "] attr=$", uhex_byte_(BYTE[p_entry+11]), " clus=", udec_(WORD[p_entry+26] | (WORD[p_entry+20] << 16)))
+        DEBUG[CH_DIR]("  Entry ", udec_(idx), ": [", lstr_(p_entry, SFN_TOTAL_LEN), "] attr=$", uhex_byte_(BYTE[p_entry+DE_ATTR_OFFSET]), " clus=", udec_(WORD[p_entry+DE_CLUS_LO_OFFSET] | (WORD[p_entry+DE_CLUS_HI_OFFSET] << 16)))
 
 PUB displaySector() | address, char, ascii_ptr, idx
 '' Display sector in buffer - prints hex dump with ASCII representation.
@@ -3920,7 +3955,7 @@ PUB debugZeroRootSector() : status
 '' is the way back to a genuinely clean one. To delete everything, format -- there
 '' is no delete-all in this driver.
 ''
-'' @returns status - 0 on success, -1 on error
+'' @returns status - SUCCESS (0), or E_IO_ERROR if the sector write failed
 
   status := send_command(CMD_DEBUG_ZERO_ROOT_SEC, 0, 0, 0, 0)
 
@@ -4555,69 +4590,69 @@ PRI initHandleTable() | idx
 
 CON ' ---- Struct Accessors ----
 
-PRI partType(^mbr_partition_t pPart) : value
+PRI partType(^mbr_partition_t pPart) : partTypeCode
 ' Get partition type code from MBR partition entry.
 '
 ' @param pPart - Pointer to MBR partition entry
-' @returns value - Partition type code ($0B/$0C = FAT32)
+' @returns partTypeCode - Partition type code ($0B/$0C = FAT32)
 
-  value := pPart.partType
+  partTypeCode := pPart.partType
 
-PRI partLbaStart(^mbr_partition_t pPart) : value
+PRI partLbaStart(^mbr_partition_t pPart) : partLbaSctr
 ' Get LBA start sector from MBR partition entry.
 '
 ' @param pPart - Pointer to MBR partition entry
-' @returns value - First sector of partition (LBA)
+' @returns partLbaSctr - First sector of partition (LBA)
 
-  value := pPart.lbaStart
+  partLbaSctr := pPart.lbaStart
 
-PRI vbrBytesPerSec(^vbr_t pVBR) : value
+PRI vbrBytesPerSec(^vbr_t pVBR) : bytesPerSctr
 ' Get bytes per sector from VBR.
 '
 ' @param pVBR - Pointer to Volume Boot Record
-' @returns value - Bytes per sector (must be 512)
+' @returns bytesPerSctr - Bytes per sector (must be 512)
 
-  value := pVBR.bytesPerSec
+  bytesPerSctr := pVBR.bytesPerSec
 
-PRI vbrSecPerClus(^vbr_t pVBR) : value
+PRI vbrSecPerClus(^vbr_t pVBR) : sctrPerClstr
 ' Get sectors per cluster from VBR.
 '
 ' @param pVBR - Pointer to Volume Boot Record
-' @returns value - Sectors per cluster (power of 2)
+' @returns sctrPerClstr - Sectors per cluster (power of 2)
 
-  value := pVBR.secPerClus
+  sctrPerClstr := pVBR.secPerClus
 
-PRI vbrReservedSec(^vbr_t pVBR) : value
+PRI vbrReservedSec(^vbr_t pVBR) : reservedSctrs
 ' Get reserved sector count from VBR.
 '
 ' @param pVBR - Pointer to Volume Boot Record
-' @returns value - Number of reserved sectors before FAT
+' @returns reservedSctrs - Number of reserved sectors before FAT
 
-  value := pVBR.reservedSec
+  reservedSctrs := pVBR.reservedSec
 
-PRI vbrNumFats(^vbr_t pVBR) : value
+PRI vbrNumFats(^vbr_t pVBR) : fatCopies
 ' Get number of FATs from VBR.
 '
 ' @param pVBR - Pointer to Volume Boot Record
-' @returns value - Number of FAT copies (typically 2)
+' @returns fatCopies - Number of FAT copies (typically 2)
 
-  value := pVBR.numFats
+  fatCopies := pVBR.numFats
 
-PRI vbrSecPerFat32(^vbr_t pVBR) : value
+PRI vbrSecPerFat32(^vbr_t pVBR) : sctrPerFat
 ' Get sectors per FAT from VBR.
 '
 ' @param pVBR - Pointer to Volume Boot Record
-' @returns value - Number of sectors per FAT
+' @returns sctrPerFat - Number of sectors per FAT
 
-  value := pVBR.secPerFat32
+  sctrPerFat := pVBR.secPerFat32
 
-PRI vbrFsInfoSec(^vbr_t pVBR) : value
+PRI vbrFsInfoSec(^vbr_t pVBR) : fsInfoSctr
 ' Get FSInfo sector offset from VBR.
 '
 ' @param pVBR - Pointer to Volume Boot Record
-' @returns value - FSInfo sector number (relative to VBR)
+' @returns fsInfoSctr - FSInfo sector number (relative to VBR)
 
-  value := pVBR.fsInfoSec
+  fsInfoSctr := pVBR.fsInfoSec
 
 PRI vbrVolLabelAddr(^vbr_t pVBR) : addr
 ' Get address of volume label field in VBR.
@@ -4627,102 +4662,102 @@ PRI vbrVolLabelAddr(^vbr_t pVBR) : addr
 
   addr := @pVBR.volLabel
 
-PRI fsiLeadSig(^fsinfo_t pFSI) : value
+PRI fsiLeadSig(^fsinfo_t pFSI) : leadSignature
 ' Get FSInfo lead signature.
 '
 ' @param pFSI - Pointer to FSInfo sector
-' @returns value - Lead signature (must be $41615252)
+' @returns leadSignature - Lead signature (must be $41615252)
 
-  value := pFSI.leadSig
+  leadSignature := pFSI.leadSig
 
-PRI fsiStructSig(^fsinfo_t pFSI) : value
+PRI fsiStructSig(^fsinfo_t pFSI) : structSignature
 ' Get FSInfo struct signature.
 '
 ' @param pFSI - Pointer to FSInfo sector
-' @returns value - Struct signature (must be $61417272)
+' @returns structSignature - Struct signature (must be $61417272)
 
-  value := pFSI.structSig
+  structSignature := pFSI.structSig
 
-PRI fsiFreeClusters(^fsinfo_t pFSI) : value
+PRI fsiFreeClusters(^fsinfo_t pFSI) : freeClstrs
 ' Get free cluster count from FSInfo.
 '
 ' @param pFSI - Pointer to FSInfo sector
-' @returns value - Number of free clusters ($FFFFFFFF if unknown)
+' @returns freeClstrs - Number of free clusters ($FFFFFFFF if unknown)
 
-  value := pFSI.freeClusters
+  freeClstrs := pFSI.freeClusters
 
-PRI fsiNextFreeHint(^fsinfo_t pFSI) : value
+PRI fsiNextFreeHint(^fsinfo_t pFSI) : nextFreeClstr
 ' Get next free cluster hint from FSInfo.
 '
 ' @param pFSI - Pointer to FSInfo sector
-' @returns value - Suggested starting cluster for free space search
+' @returns nextFreeClstr - Suggested starting cluster for free space search
 
-  value := pFSI.nextFreeHint
+  nextFreeClstr := pFSI.nextFreeHint
 
-PRI fsiSetFreeClusters(^fsinfo_t pFSI, value)
+PRI fsiSetFreeClusters(^fsinfo_t pFSI, freeClstrs)
 ' Set free cluster count in FSInfo.
 '
 ' @param pFSI - Pointer to FSInfo sector
-' @param value - New free cluster count
+' @param freeClstrs - New free cluster count
 
-  pFSI.freeClusters := value
+  pFSI.freeClusters := freeClstrs
 
-PRI fsiSetNextFreeHint(^fsinfo_t pFSI, value)
+PRI fsiSetNextFreeHint(^fsinfo_t pFSI, nextFreeClstr)
 ' Set next free cluster hint in FSInfo.
 '
 ' @param pFSI - Pointer to FSInfo sector
-' @param value - New next-free cluster hint
+' @param nextFreeClstr - New next-free cluster hint
 
-  pFSI.nextFreeHint := value
+  pFSI.nextFreeHint := nextFreeClstr
 
-PRI dirEntAttr(^dir_entry_t pEntry) : value
+PRI dirEntAttr(^dir_entry_t pEntry) : attrByte
 ' Get attribute byte from directory entry.
 '
 ' @param pEntry - Pointer to directory entry
-' @returns value - FAT attribute byte ($10=dir, $20=archive, $08=volume label)
+' @returns attrByte - FAT attribute byte ($10=dir, $20=archive, $08=volume label)
 
-  value := pEntry.attr
+  attrByte := pEntry.attr
 
-PRI dirEntStartClus(^dir_entry_t pEntry) : value
+PRI dirEntStartClus(^dir_entry_t pEntry) : startClstr
 ' Get start cluster from directory entry (combines high and low words).
 '
 ' @param pEntry - Pointer to directory entry
-' @returns value - 32-bit start cluster number
+' @returns startClstr - 32-bit start cluster number
 
-  value := pEntry.clusHI << 16 | pEntry.clusLO
+  startClstr := pEntry.clusHI << 16 | pEntry.clusLO
 
-PRI dirEntFileSize(^dir_entry_t pEntry) : value
+PRI dirEntFileSize(^dir_entry_t pEntry) : fileSizeBytes
 ' Get file size from directory entry.
 '
 ' @param pEntry - Pointer to directory entry
-' @returns value - File size in bytes
+' @returns fileSizeBytes - File size in bytes
 
-  value := pEntry.fileSize
+  fileSizeBytes := pEntry.fileSize
 
-PRI dirEntSetAttr(^dir_entry_t pEntry, value)
+PRI dirEntSetAttr(^dir_entry_t pEntry, attrByte)
 ' Set attribute byte in directory entry.
 '
 ' @param pEntry - Pointer to directory entry
-' @param value - Attribute byte to set
+' @param attrByte - Attribute byte to set
 
-  pEntry.attr := value
+  pEntry.attr := attrByte
 
-PRI dirEntSetStartClus(^dir_entry_t pEntry, value)
+PRI dirEntSetStartClus(^dir_entry_t pEntry, startClstr)
 ' Set start cluster in directory entry (splits into high and low words).
 '
 ' @param pEntry - Pointer to directory entry
-' @param value - 32-bit cluster number to set
+' @param startClstr - 32-bit cluster number to set
 
-  pEntry.clusHI := value >> 16
-  pEntry.clusLO := value & $FFFF
+  pEntry.clusHI := startClstr >> 16
+  pEntry.clusLO := startClstr & $FFFF
 
-PRI dirEntSetFileSize(^dir_entry_t pEntry, value)
+PRI dirEntSetFileSize(^dir_entry_t pEntry, fileSizeBytes)
 ' Set file size in directory entry.
 '
 ' @param pEntry - Pointer to directory entry
-' @param value - File size in bytes
+' @param fileSizeBytes - File size in bytes
 
-  pEntry.fileSize := value
+  pEntry.fileSize := fileSizeBytes
 
 PRI dirEntSetCreateStamp(^dir_entry_t pEntry, stamp)
 ' Set creation timestamp in directory entry.
@@ -5136,7 +5171,9 @@ PRI do_create(p_path) : handle | temp, first_cluster
 ' masquerade as a full disk.
 '
 ' @param p_path - Pointer to null-terminated path string
-' @returns handle - Handle (0 to MAX_OPEN_FILES-1) on success, negative error code on failure
+' @returns handle - Handle (0 to MAX_OPEN_FILES-1) on success, E_FILE_EXISTS if the name
+'                  is taken, E_TOO_MANY_FILES if the handle pool is exhausted,
+'                  E_DISK_FULL or E_IO_ERROR on failure
 ' @local temp - Temporary calculation variable
 ' @local first_cluster - First cluster allocated for the new file
 
@@ -5228,7 +5265,8 @@ PRI do_close_h(handle) : status
 ' For write handles, the directory entry is updated with the final file size.
 '
 ' @param handle - Handle to close
-' @returns status - SUCCESS (0) on success, E_INVALID_HANDLE on failure
+' @returns status - SUCCESS (0), E_INVALID_HANDLE for a bad or closed handle,
+'                   E_NOT_A_DIR_HANDLE if the handle is a directory handle
 
 ' Validate handle
 
@@ -5740,7 +5778,9 @@ PRI do_sync_h(handle) : status
 ' Does NOT close handle - file remains open for further operations.
 '
 ' @param handle - Valid file handle
-' @returns status - SUCCESS (0) on success, E_INVALID_HANDLE on failure
+' @returns status - SUCCESS (0), E_INVALID_HANDLE for a bad or closed handle,
+'                   E_NOT_A_DIR_HANDLE if the handle is a directory handle,
+'                   E_IO_ERROR if a buffer or directory-entry write failed
 
 ' Validate handle
 
@@ -5921,11 +5961,14 @@ PRI do_open_dir(p_path) : handle | start_cluster
       DEBUG[CH_DIR]("  [do_open_dir] Success: handle=", udec_(handle), " cluster=", udec_(start_cluster))
 
 PRI do_read_dir_h(handle) : status | p_hbuf, offset, char, attrib, cluster, fat_addr, next_cluster
-' Read next directory entry from handle - skips deleted and LFN entries.
+' Read next directory entry from handle - skips deleted, LFN, and hidden/system/
+' volume-label entries.
 ' Copies valid entry into entry_buffer for caller to inspect via fileName()/attributes().
 '
 ' @param handle - Valid directory handle (must have HF_DIR flag)
-' @returns status - SUCCESS on valid entry, E_FILE_NOT_FOUND at end of directory
+' @returns status - SUCCESS on a valid entry, E_FILE_NOT_FOUND at end of directory,
+'                   E_INVALID_HANDLE for a bad or non-directory handle, E_IO_ERROR if
+'                   a FAT or data sector read failed part-way through the enumeration
 ' @local p_hbuf - Pointer to handle's buffer
 ' @local offset - Byte offset within current sector
 ' @local char - First byte of entry
@@ -5978,7 +6021,7 @@ PRI do_read_dir_h(handle) : status | p_hbuf, offset, char, attrib, cluster, fat_
 
       ' Read first byte and attributes
       char := BYTE[p_hbuf + offset]
-      attrib := BYTE[p_hbuf + offset + 11]
+      attrib := BYTE[p_hbuf + offset + DE_ATTR_OFFSET]
 
       ' Advance position for next call
       h_position[handle]++
@@ -6020,7 +6063,8 @@ PRI do_newfile(name_ptr) : status | temp
 ' Internal new file operation - creates a new file in current directory.
 '
 ' @param name_ptr - Pointer to null-terminated filename string
-' @returns status - SUCCESS on success, E_FILE_EXISTS if file exists
+' @returns status - SUCCESS, E_FILE_EXISTS if the name is taken, E_DISK_FULL or
+'                   E_IO_ERROR if extending the directory failed
 ' @local temp - Temporary calculation variable
 
   do_close()
@@ -6401,7 +6445,9 @@ PRI do_rename(old_name, new_name) : status | bookmark, temp_sec, idx, saved_entr
 '
 ' @param old_name - Pointer to current filename string
 ' @param new_name - Pointer to new filename string
-' @returns status - SUCCESS on success, E_FILE_NOT_FOUND on failure
+' @returns status - SUCCESS, E_FILE_NOT_FOUND if the source name has no entry,
+'                   E_FILE_EXISTS if the destination name is taken,
+'                   E_IO_ERROR if a directory sector read or write failed
 ' @local bookmark - Saved entry address
 ' @local temp_sec - Saved directory sector
 ' @local idx - Loop counter
@@ -6562,26 +6608,28 @@ PRI do_set_vol_label(p_label) : status | idx, ch, p_entry, label_83[3], pVBR
         vol_label[11] := 0
         DEBUG[CH_MOUNT]("  [do_set_vol_label] SUCCESS")
 
-PRI do_movefile(name_ptr, dest_folder) : status | bookmark, p_temp, temp_sec
+PRI do_movefile(name_ptr, dest_folder) : status | bookmark, p_name_83, temp_sec
 ' Internal move file operation - moves file from current directory to destination.
 '
 ' @param name_ptr - Pointer to null-terminated filename to move
 ' @param dest_folder - Pointer to null-terminated destination folder name
-' @returns status - SUCCESS on success, E_FILE_NOT_FOUND on failure
+' @returns status - SUCCESS, E_FILE_NOT_FOUND if the source or the destination folder is
+'                   not there, E_FILE_EXISTS if the file is already in the destination
+'                   folder, E_IO_ERROR if a directory sector read or write failed
 ' @local bookmark - Saved entry address
-' @local p_temp - Pointer to temporary filename buffer
+' @local p_name_83 - Pointer to temporary filename buffer
 ' @local temp_sec - Saved directory sector
 
   status := E_FILE_NOT_FOUND
-  p_temp := @"FILENAME.TXT"
+  p_name_83 := @"FILENAME.TXT"
   if do_open(name_ptr) == SUCCESS
     bookmark := entry_address
-    bytemove(p_temp, filename(), 12)
+    bytemove(p_name_83, filename(), 12)
     temp_sec := cog_dir_sec[pb_caller]
     if do_chdir(dest_folder) == SUCCESS
       if bookmark >> SECTOR_SHIFT == n_sec
         status := E_FILE_EXISTS                         ' Same directory
-      elseif do_newfile(p_temp) == SUCCESS
+      elseif do_newfile(p_name_83) == SUCCESS
         DEBUG[CH_DIR]("  [do_movefile] newfile OK, new entry_address=", uhex_(entry_address))
         DEBUG[CH_DIR]("  [do_movefile] Reading sector ", udec_(bookmark >> SECTOR_SHIFT), " (dir_sec_in_buf=", sdec_(dir_sec_in_buf), ")")
         ' NOTE: error_injection Test 34 arms THIS read by ordinal (3rd card read
@@ -6632,7 +6680,8 @@ PRI do_readdir(entry_num) : status | idx, char, attrib
 ' Internal read directory operation - reads directory entry at specified index.
 '
 ' @param entry_num - Entry index to read (0-based)
-' @returns status - SUCCESS on success, E_FILE_NOT_FOUND if entry doesn't exist
+' @returns status - SUCCESS, E_FILE_NOT_FOUND if the entry does not exist,
+'                   E_IO_ERROR if the directory sector could not be read
 ' @local idx - Current byte offset in directory
 ' @local char - First character of entry
 ' @local attrib - Entry attributes
@@ -6941,7 +6990,7 @@ PRI do_check_hs_capability() : capable | status[16]
 
 CON ' ---- SD Directory / FAT Operations ----
 
-PRI searchDirectory(name_ptr) : bFound | p_temp, p_entry, idx, search_sec, jdx, adv
+PRI searchDirectory(name_ptr) : bFound | p_name_83, p_entry, idx, search_sec, jdx, adv
 ' Search directory for a file/directory by name.
 '
 ' FALSE HAS TWO MEANINGS AND THE COMPANION FIELD IS WHAT SEPARATES THEM: "the name is
@@ -6977,7 +7026,7 @@ PRI searchDirectory(name_ptr) : bFound | p_temp, p_entry, idx, search_sec, jdx, 
 '
 ' @param name_ptr - Pointer to null-terminated filename string
 ' @returns bFound - TRUE if found, FALSE if absent OR unreadable (see search_io_status)
-' @local p_temp - Pointer to temporary filename buffer
+' @local p_name_83 - Pointer to temporary filename buffer
 ' @local p_entry - Pointer to current directory entry
 ' @local idx - Loop counter
 ' @local search_sec - Local directory sector for path resolution
@@ -6988,7 +7037,7 @@ PRI searchDirectory(name_ptr) : bFound | p_temp, p_entry, idx, search_sec, jdx, 
 
   search_io_status := SUCCESS
   search_dir_full  := false
-  p_temp := @"FILENAMETXT"
+  p_name_83 := @"FILENAMETXT"
   search_sec := cog_dir_sec[pb_caller]
   if BYTE[name_ptr] == "/"
     search_sec := root_sec
@@ -7033,14 +7082,14 @@ PRI searchDirectory(name_ptr) : bFound | p_temp, p_entry, idx, search_sec, jdx, 
     adv := SUCCESS
     repeat
       p_entry := @dir_buf + (idx & SECTOR_OFFSET_MASK)                                            '  locate entry in directory (FIXED precedence)
-      bytemove(p_temp,p_entry,SFN_TOTAL_LEN)                                                      '  copy short filename into p_temp
-      BYTE[p_temp + SFN_TOTAL_LEN] := 0                                                           '  null terminate for comparison
+      bytemove(p_name_83,p_entry,SFN_TOTAL_LEN)                                                      '  copy short filename into p_temp
+      BYTE[p_name_83 + SFN_TOTAL_LEN] := 0                                                           '  null terminate for comparison
       repeat jdx from 0 TO SFN_TOTAL_LEN - 1                                                      '  uppercase on-disk entry for case-insensitive match
-        case BYTE[p_temp + jdx]
-          "a".."z" : BYTE[p_temp + jdx] -= ASCII_CASE_OFFSET
+        case BYTE[p_name_83 + jdx]
+          "a".."z" : BYTE[p_name_83 + jdx] -= ASCII_CASE_OFFSET
       ' MATCH FILTER: only live short-name entries are name-addressable -- see
       ' the MATCHING CONTRACT paragraph in this method's header
-      if BYTE[p_entry] <> DIR_ENTRY_DELETED AND ((dirEntAttr(p_entry) & ATTR_VOLUME_ID) == 0) AND strcomp(@entry_buffer,p_temp)  '  if matching LIVE entry located
+      if BYTE[p_entry] <> DIR_ENTRY_DELETED AND ((dirEntAttr(p_entry) & ATTR_VOLUME_ID) == 0) AND strcomp(@entry_buffer,p_name_83)  '  if matching LIVE entry located
         bFound := true                                                                            '   mark path component as found
         entry_address := (n_sec << SECTOR_SHIFT) | (idx & SECTOR_OFFSET_MASK)                     '   store the byte-level address of the entry
         bytemove(@entry_buffer,p_entry, DIR_ENTRY_SIZE)                                           '   copy entire entry into entry_buffer
@@ -7057,7 +7106,7 @@ PRI searchDirectory(name_ptr) : bFound | p_temp, p_entry, idx, search_sec, jdx, 
         ' /do_newdir a FOREIGN sector to write a directory entry into. A full
         ' terminator-less directory (legal FAT32, typically PC-written) therefore
         ' leaves entry_address == 0 and the create paths fail closed.
-        if (entry_address == 0) AND (adv <> END_OF_CHAIN) AND (BYTE[p_temp] == DIR_ENTRY_DELETED OR BYTE[p_temp] == $00)  '  if entry_address not set, and 1st byte is $E5 or $00
+        if (entry_address == 0) AND (adv <> END_OF_CHAIN) AND (BYTE[p_name_83] == DIR_ENTRY_DELETED OR BYTE[p_name_83] == $00)  '  if entry_address not set, and 1st byte is $E5 or $00
           entry_address := (n_sec << SECTOR_SHIFT) | (idx & SECTOR_OFFSET_MASK)                   '    set entry_address to 1st unused entry (for newFile / newDirectory)
           DEBUG[CH_DIR]("  [searchDir] Free slot at n_sec=", udec_(n_sec), " idx=", udec_(idx), " entry_address=$", uhex_(entry_address))
         elseif (entry_address == 0) AND (adv == END_OF_CHAIN)
@@ -7070,7 +7119,7 @@ PRI searchDirectory(name_ptr) : bFound | p_temp, p_entry, idx, search_sec, jdx, 
           search_dir_full := true
           DEBUG[CH_DIR]("  [searchDir] Directory FULL -- chain ended with no free slot")
 
-      if BYTE[p_temp] == $00                                                                      '  entry not found in directory
+      if BYTE[p_name_83] == $00                                                                      '  entry not found in directory
         bFound := false
         quit
       idx += DIR_ENTRY_SIZE                                                                       '  increment to next entry
@@ -7111,7 +7160,7 @@ PRI readFat(cluster) : pFatEntry
   else
     pFatEntry := @fat_buf + ((cluster << 2) & SECTOR_OFFSET_MASK)
 
-PRI allocateCluster(cluster) : result | fat_idx, buf_idx, high_bits, start_fat_idx, fat_limit, wrapped
+PRI allocateCluster(cluster) : clstrNum | fat_idx, buf_idx, high_bits, start_fat_idx, fat_limit, wrapped
 ' Search FAT for an empty cluster, allocate it, and return cluster number.
 ' If cluster parameter is non-zero, links the new cluster to that chain.
 ' Uses next-fit scanning: starts after previous cluster (or fsi_nxt_free hint)
@@ -7129,7 +7178,8 @@ PRI allocateCluster(cluster) : result | fat_idx, buf_idx, high_bits, start_fat_i
 ' therefore applied only when all required writes landed.
 '
 ' @param cluster - Previous cluster to link (0 for new chain)
-' @returns result - Cluster number on success, negative error code on failure
+' @returns clstrNum - Cluster number on success, E_DISK_FULL when the whole FAT has been
+'                     scanned with no free cell, E_IO_ERROR on a FAT read or write failure
 ' @local fat_idx - Current FAT byte index
 ' @local buf_idx - Index within FAT buffer
 ' @local high_bits - Preserved high 4 bits of FAT entry
@@ -7162,35 +7212,35 @@ PRI allocateCluster(cluster) : result | fat_idx, buf_idx, high_bits, start_fat_i
 
   if readSector(fat_sec + (fat_idx >> SECTOR_SHIFT), BUF_FAT) < 0                ' Pre-load FAT sector at starting position
     DEBUG[CH_SECTOR]("  [allocateCluster] FAT pre-load FAILED")
-    result := E_IO_ERROR
+    clstrNum := E_IO_ERROR
   else
     '   if cluster parameter <> 0, writes newly allocated cluster number in parameter cell
     repeat
       if fat_idx & SECTOR_OFFSET_MASK == 0 AND fat_idx > 0                       '  if at sector boundary (but not first iteration)
         if fat_idx >= fat_limit                                                  '   past end of FAT?
           if wrapped                                                             '    already wrapped once - entire FAT scanned
-            result := E_DISK_FULL
+            clstrNum := E_DISK_FULL
             quit
           fat_idx := 8                                                           '    wrap to cluster 2
           wrapped := true
         if wrapped AND fat_idx >= start_fat_idx                                  '   wrapped and reached starting point?
-          result := E_DISK_FULL
+          clstrNum := E_DISK_FULL
           quit
         if readSector(fat_sec + fat_idx >> SECTOR_SHIFT, BUF_FAT) < 0            '   load next sector of FAT
           DEBUG[CH_SECTOR]("  [allocateCluster] FAT scan read FAILED")
-          result := E_IO_ERROR
+          clstrNum := E_IO_ERROR
           quit
       buf_idx := fat_idx & SECTOR_OFFSET_MASK
 #ifdef SD_INCLUDE_TEST_HOOKS
       if test_max_clusters > 0 AND (fat_idx >> 2) >= test_max_clusters           '  test hook: artificial cluster limit
         if wrapped                                                               '   already wrapped - all visible clusters scanned
-          result := E_DISK_FULL
+          clstrNum := E_DISK_FULL
           quit
         fat_idx := 8                                                             '   wrap to cluster 2
         buf_idx := 8
         wrapped := true
         if fat_idx >= start_fat_idx                                              '   started at cluster 2? nowhere left to scan
-          result := E_DISK_FULL
+          clstrNum := E_DISK_FULL
           quit
         ' Same missing-load as the two production scans fixed 2026-08-20: this wrap
         ' moves the index back to cluster 2 but the sector holding it is not the one
@@ -7198,40 +7248,40 @@ PRI allocateCluster(cluster) : result | fat_idx, buf_idx, high_bits, start_fat_i
         ' non-test wrap at the end of this loop already reloads; this one did not.
         if readSector(fat_sec, BUF_FAT) < 0
           DEBUG[CH_SECTOR]("  [allocateCluster] test-hook wrap pre-load FAILED")
-          result := E_IO_ERROR
+          clstrNum := E_IO_ERROR
           quit
 #endif
-      result := LONG[@fat_buf + buf_idx]                                         '  read a cluster cell
-      if (result & FAT32_ENTRY_MASK) == $0000_0000                               '  if cluster cell is empty (check only low 28 bits)
-        high_bits := result & FAT32_RESERVED_MASK                                '  preserve high 4 bits
+      clstrNum := LONG[@fat_buf + buf_idx]                                         '  read a cluster cell
+      if (clstrNum & FAT32_ENTRY_MASK) == $0000_0000                               '  if cluster cell is empty (check only low 28 bits)
+        high_bits := clstrNum & FAT32_RESERVED_MASK                                '  preserve high 4 bits
         LONG[@fat_buf + buf_idx] := high_bits | FAT32_EOC_MARK                   '  mark as end-of-chain, preserve high bits
-        result := fat_idx >> 2                                                   '  store cluster number in result
-        if writeSector(fat_sec + result >> 7, BUF_FAT) < 0                       '  write FAT1 sector
-          DEBUG[CH_SECTOR]("  [allocateCluster] FAT1 write FAILED for cluster ", udec_(result))
-          result := E_IO_ERROR                                                   '   nothing landed: the card still shows this
+        clstrNum := fat_idx >> 2                                                   '  store cluster number in clstrNum
+        if writeSector(fat_sec + clstrNum >> 7, BUF_FAT) < 0                       '  write FAT1 sector
+          DEBUG[CH_SECTOR]("  [allocateCluster] FAT1 write FAILED for cluster ", udec_(clstrNum))
+          clstrNum := E_IO_ERROR                                                   '   nothing landed: the card still shows this
           quit                                                                   '   cluster free, so it must NOT be handed out
-        if writeSector(fat2_sec + result >> 7, BUF_FAT) < 0                      '  write FAT2 sector (MIRROR)
-          DEBUG[CH_SECTOR]("  [allocateCluster] FAT2 mirror write FAILED for cluster ", udec_(result))
-          result := E_IO_ERROR                                                   '   see HALF-WRITTEN STATE above: cluster leaks
+        if writeSector(fat2_sec + clstrNum >> 7, BUF_FAT) < 0                      '  write FAT2 sector (MIRROR)
+          DEBUG[CH_SECTOR]("  [allocateCluster] FAT2 mirror write FAILED for cluster ", udec_(clstrNum))
+          clstrNum := E_IO_ERROR                                                   '   see HALF-WRITTEN STATE above: cluster leaks
           quit
         if cluster <> 0                                                          '  if allocateCluster was called with a non-zero cluster parameter
           if readSector(fat_sec + cluster >> 7, BUF_FAT) < 0                     '   read FAT sector containing cluster cell
             DEBUG[CH_SECTOR]("  [allocateCluster] FAT chain-link read FAILED - cluster orphaned")
-            result := E_IO_ERROR
+            clstrNum := E_IO_ERROR
           else
             buf_idx := (cluster << 2) & SECTOR_OFFSET_MASK
             high_bits := LONG[@fat_buf + buf_idx] & FAT32_RESERVED_MASK          '  preserve high 4 bits
-            LONG[@fat_buf + buf_idx] := high_bits | (result & FAT32_ENTRY_MASK)  '  link to new cluster, preserve high bits
+            LONG[@fat_buf + buf_idx] := high_bits | (clstrNum & FAT32_ENTRY_MASK)  '  link to new cluster, preserve high bits
             if writeSector(fat_sec + cluster >> 7, BUF_FAT) < 0                  '  write FAT1 sector
               DEBUG[CH_SECTOR]("  [allocateCluster] chain-link FAT1 write FAILED - cluster orphaned")
-              result := E_IO_ERROR                                               '   new cluster is allocated but unreachable
+              clstrNum := E_IO_ERROR                                               '   new cluster is allocated but unreachable
             elseif writeSector(fat2_sec + cluster >> 7, BUF_FAT) < 0             '  write FAT2 sector (MIRROR)
               DEBUG[CH_SECTOR]("  [allocateCluster] chain-link FAT2 mirror write FAILED")
-              result := E_IO_ERROR
-        if result >= 0                                                           '  bookkeeping only when the allocation truly landed
+              clstrNum := E_IO_ERROR
+        if clstrNum >= 0                                                           '  bookkeeping only when the allocation truly landed
           if fsi_free_count <> $FFFF_FFFF                                        '   track free count incrementally
             fsi_free_count--                                                     '   (avoids slow FAT scan on unmount)
-          fsi_nxt_free := result + 1                                             '   update next-free hint (Decision #3)
+          fsi_nxt_free := clstrNum + 1                                             '   update next-free hint (Decision #3)
         quit
       fat_idx += 4                                                               '  advance index to next cluster cell
       if fat_idx >= fat_limit AND NOT wrapped                                    '  past end of FAT? wrap around
@@ -7239,10 +7289,10 @@ PRI allocateCluster(cluster) : result | fat_idx, buf_idx, high_bits, start_fat_i
         wrapped := true
         if readSector(fat_sec, BUF_FAT) < 0                                      '   pre-load first FAT sector after wrap
           DEBUG[CH_SECTOR]("  [allocateCluster] FAT wrap pre-load FAILED")
-          result := E_IO_ERROR
+          clstrNum := E_IO_ERROR
           quit
       elseif wrapped AND fat_idx >= start_fat_idx                                '  wrapped and back to start?
-        result := E_DISK_FULL
+        clstrNum := E_DISK_FULL
         quit
 
 PRI clearCluster(cluster) : status
@@ -7464,7 +7514,7 @@ PRI do_create_contiguous(p_path, file_size) : handle | cluster_count, new_first,
 ' Allocation failures propagate the allocator's true code (E_DISK_FULL or
 ' E_IO_ERROR), matching do_create/do_newdir.
 '
-' @param p_path - Pointer to null-terminated filename string
+' @param p_path - Pointer to null-terminated path string
 ' @param file_size - Expected file size in bytes
 ' @returns handle - Handle on success, negative error code on failure
 
@@ -7565,7 +7615,7 @@ PRI do_compact_file(p_path) : status | dir_sec, dir_off, start_cluster, file_siz
 ' Relocates a file's clusters into a contiguous chain using copy-then-free.
 ' 12-step process with mandatory read-back verification (Decision #5).
 '
-' @param p_path - Pointer to null-terminated filename string
+' @param p_path - Pointer to null-terminated path string
 ' @returns status - SUCCESS or negative error code
 
 ' Step 1: Find the file
@@ -7681,7 +7731,7 @@ PRI do_file_fragments(p_path) : count | start_cluster
 ' Worker-side handler for CMD_FILE_FRAGMENTS.
 ' Looks up the file and counts its FAT chain fragments.
 '
-' @param p_path - Pointer to null-terminated filename string
+' @param p_path - Pointer to null-terminated path string
 ' @returns count - Fragment count (1 = contiguous), 0 if empty, or negative error code
 
   if searchDirectory(p_path) == 0
@@ -7727,7 +7777,8 @@ PRI findContiguousRun(cluster_count) : first_cluster | fat_idx, entry, run_start
 ' Performs a linear scan from cluster 2 through end of FAT.
 '
 ' @param cluster_count - Number of consecutive free clusters needed
-' @returns first_cluster - First cluster of the run, or E_NO_CONTIGUOUS_SPACE
+' @returns first_cluster - First cluster of the run, E_NO_CONTIGUOUS_SPACE if no run
+'                          that long exists, or E_IO_ERROR if a FAT sector read failed
 
   run_start := ROOT_CLUSTER
   run_length := 0
@@ -7855,7 +7906,8 @@ PRI verifyClusterCopy(src_cluster, dst_cluster) : status | idx, byte_idx
 '
 ' @param src_cluster - Source cluster number (original data)
 ' @param dst_cluster - Destination cluster number (copied data)
-' @returns status - SUCCESS or E_VERIFY_FAILED
+' @returns status - SUCCESS, E_VERIFY_FAILED if the copies differ, or E_IO_ERROR if
+'                   either sector could not be read back
 
   status := SUCCESS
   repeat idx from 0 TO sec_per_clus - 1
@@ -8099,29 +8151,29 @@ PRI calcDataCRC(pData, len) : crc | raw
   raw := GETCRC(pData, CRC_POLY_REFLECTED, len)
   crc := ((raw ^ CRC_BASE_512) REV 31) >> 16
 
-PRI sp_transfer(data, bits) : rxData
+PRI sp_transfer(txData, bits) : rxData
 ' Smart pin SPI transfer (variable bits) - dispatches to 8-bit or 32-bit transfer.
 ' For now, only support 8-bit and 32-bit transfers.
 '
-' @param data - Data to transmit
+' @param txData - Data to transmit
 ' @param bits - Number of bits to transfer (8 or 32)
 ' @returns rxData - Received data
 
   if bits == 8
-    rxData := sp_transfer_8(data)
+    rxData := sp_transfer_8(txData)
   elseif bits == 32
-    rxData := sp_transfer_32(data)
+    rxData := sp_transfer_32(txData)
   else
     ' Fallback to bit-bang for unsupported sizes
-    rxData := transfer(data, bits)
+    rxData := transfer(txData, bits)
 
-PRI sp_transfer_8(data) : rxByte | _sck, _mosi, _miso, tx_data, raw_result
+PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result
 ' 8-bit smart pin SPI transfer - full-duplex 8-bit SPI transfer using smart pins.
 ' Reference: ManAtWork SpiFlash.spin2 (OBEX 2872)
 ' TX: shl #24, rev, wypin data, 16 transitions
 ' RX: wait on MISO IN flag, rdpin, rev, zerox #7
 '
-' @param data - Byte to transmit
+' @param txByte - Byte to transmit
 ' @returns rxByte - Byte received
 ' @local _sck - Local copy of SCK pin number
 ' @local _mosi - Local copy of MOSI pin number
@@ -8132,7 +8184,7 @@ PRI sp_transfer_8(data) : rxByte | _sck, _mosi, _miso, tx_data, raw_result
   _sck := sck
   _mosi := mosi
   _miso := miso
-  tx_data := data
+  tx_data := txByte
   ORG
               ' Prepare TX data: shift to MSB position and reverse for LSB-first transmission
               SHL       tx_data, #24                    ' Move byte to bits [31:24]
@@ -8168,10 +8220,10 @@ PRI sp_transfer_8(data) : rxByte | _sck, _mosi, _miso, tx_data, raw_result
     DEBUG[CH_INIT]("    [sp_transfer_8] pins: miso=", udec_(_miso), " sck=", udec_(_sck), " raw=", uhex_long_(raw_result), " final=", uhex_byte_(rxByte))
     sp_debug_ctr++
 
-PRI sp_transfer_32(data) : rxLong | _sck, _mosi, _miso, tx_data
+PRI sp_transfer_32(txLong) : rxLong | _sck, _mosi, _miso, tx_data
 ' 32-bit smart pin SPI transfer - full-duplex 32-bit SPI transfer using smart pins.
 '
-' @param data - 32-bit data to transmit
+' @param txLong - 32-bit data to transmit
 ' @returns rxLong - 32-bit data received
 ' @local _sck - Local copy of SCK pin number
 ' @local _mosi - Local copy of MOSI pin number
@@ -8181,7 +8233,7 @@ PRI sp_transfer_32(data) : rxLong | _sck, _mosi, _miso, tx_data
   _sck := sck
   _mosi := mosi
   _miso := miso
-  tx_data := data
+  tx_data := txLong
   ORG
               ' Prepare TX data: reverse for LSB-first transmission
               REV       tx_data                         ' Reverse for MSB-first SPI
@@ -8736,7 +8788,7 @@ PRI testFailArmedFor(sector, direction) : armed
       test_fail_mode := TF_OFF
 #endif
 
-PRI readSector(sector, buf_type) : status | _sck, _miso, data, loop_ctr, timeout, stream_mode, clk_count, xfrq, init_phase, p_buf, align_delay, p_cache, attempt, inject_fail
+PRI readSector(sector, buf_type) : status | _sck, _miso, rxByte, loop_ctr, timeout, stream_mode, clk_count, xfrq, init_phase, p_buf, align_delay, p_cache, attempt, inject_fail
 ' Read a sector into buffer using P2 streamer - hardware DMA for bulk 512-byte transfer.
 ' Reference: flash_loader.spin2 pattern for SPI reads
 '
@@ -8752,7 +8804,7 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, data, loop_ctr, timeout
 ' @returns status - 0 on success, negative error code on failure
 ' @local _sck - Local copy of SCK pin
 ' @local _miso - Local copy of MISO pin
-' @local data - Received data/token
+' @local rxByte - Received data/token
 ' @local loop_ctr - Token polling counter
 ' @local timeout - Timeout deadline
 ' @local stream_mode - Streamer mode word
@@ -8834,26 +8886,26 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, data, loop_ctr, timeout
       timeout := GETMS() + card_read_timeout_ms                                 ' CSD-based timeout (ms)
       loop_ctr := 0
       repeat
-        data := sp_transfer_8($FF)
+        rxByte := sp_transfer_8($FF)
         loop_ctr++
-        if data == $FE
+        if rxByte == $FE
           quit                                                                  ' Got start token
-        if data <> $FF
+        if rxByte <> $FF
 #ifdef SD_INCLUDE_DEBUG
-          diag_last_token := data                                               '  capture the actual byte the card sent (failure path - was left stale)
+          diag_last_token := rxByte                                               '  capture the actual byte the card sent (failure path - was left stale)
 #endif
-          if data & $F0                                                         '  high nibble set -> not a data error token
-            DEBUG[CH_SECTOR]("  [readSector] ERROR: got $", uhex_byte_(data), " (not $FF/$FE, not a data error token)")
+          if rxByte & $F0                                                         '  high nibble set -> not a data error token
+            DEBUG[CH_SECTOR]("  [readSector] ERROR: got $", uhex_byte_(rxByte), " (not $FF/$FE, not a data error token)")
           else
             ' Data error token (SD spec 7.3.3.3): low 4 bits = R2 error bits.
             ' The card is telling us exactly why it could not deliver data.
-            DEBUG[CH_SECTOR]("  [readSector] DATA ERROR TOKEN $", uhex_byte_(data), " - error=", udec_(data & 1), " ccErr=", udec_((data >> 1) & 1), " eccFail=", udec_((data >> 2) & 1), " outOfRange=", udec_((data >> 3) & 1))
+            DEBUG[CH_SECTOR]("  [readSector] DATA ERROR TOKEN $", uhex_byte_(rxByte), " - error=", udec_(rxByte & 1), " ccErr=", udec_((rxByte >> 1) & 1), " eccFail=", udec_((rxByte >> 2) & 1), " outOfRange=", udec_((rxByte >> 3) & 1))
           pinh(cs)
           status := E_BAD_RESPONSE
           quit
         if GETMS() - timeout > 0
 #ifdef SD_INCLUDE_DEBUG
-          diag_last_token := data                                               '  card stayed silent ($FF); record it rather than leaving it stale
+          diag_last_token := rxByte                                               '  card stayed silent ($FF); record it rather than leaving it stale
 #endif
           DEBUG[CH_SECTOR]("  [readSector] TIMEOUT waiting for start token")
           pinh(cs)
@@ -8927,7 +8979,7 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, data, loop_ctr, timeout
 #ifdef SD_INCLUDE_DEBUG
       diag_last_sector := sector
       diag_last_buftype := buf_type
-      diag_last_token := data                                                   ' Start token ($FE if success)
+      diag_last_token := rxByte                                                   ' Start token ($FE if success)
       diag_p_buf := p_buf
       diag_buf_byte0 := BYTE[p_buf]
       diag_buf_byte1 := BYTE[p_buf+1]
@@ -10025,7 +10077,7 @@ PRI probeCmd23() | scr[2], cmd_support, resp
   else
     DEBUG[CH_STATUS]("    [probeCmd23] SCR read failed - assuming CMD23 not supported")
 
-PRI probeDataCrc() | data, idx, timeout, recv_crc, calc_crc, got_token
+PRI probeDataCrc() | rxByte, idx, timeout, recv_crc, calc_crc, got_token
 ' Probe the card's data-block CRC behavior at init time.
 ' Some cards -- older SDSC and counterfeit media especially -- do not compute
 ' a real CRC-16 for the data blocks they return on a read; they transmit a
@@ -10040,7 +10092,7 @@ PRI probeDataCrc() | data, idx, timeout, recv_crc, calc_crc, got_token
 ' that return a real, matching CRC are unaffected -- they keep strict
 ' validation. See DOCs/Analysis/DUMMY-DATA-CRC-ANALYSIS.md
 '
-' @local data - Received byte / start token
+' @local rxByte - Received byte / start token
 ' @local idx - Data byte loop counter
 ' @local timeout - Token-wait deadline (ms)
 ' @local recv_crc - 16-bit CRC read from the card
@@ -10053,15 +10105,15 @@ PRI probeDataCrc() | data, idx, timeout, recv_crc, calc_crc, got_token
   got_token := FALSE
   timeout := GETMS() + card_read_timeout_ms
   repeat
-    data := sp_transfer_8($FF)
-    if data == $FE
+    rxByte := sp_transfer_8($FF)
+    if rxByte == $FE
       got_token := TRUE
       quit
-    if data <> $FF OR GETMS() - timeout > 0
+    if rxByte <> $FF OR GETMS() - timeout > 0
       quit                                                                      ' error token or timeout
 
   if NOT got_token
-    DEBUG[CH_INIT]("    [probeDataCrc] no start token (got $", uhex_byte_(data), ") - probe skipped")
+    DEBUG[CH_INIT]("    [probeDataCrc] no start token (got $", uhex_byte_(rxByte), ") - probe skipped")
     pinh(cs)
   else
     ' Read 512 data bytes + 2 CRC bytes byte-by-byte (no streamer)
@@ -10085,7 +10137,7 @@ PRI probeDataCrc() | data, idx, timeout, recv_crc, calc_crc, got_token
     else
       DEBUG[CH_INIT]("    [probeDataCrc] data CRC MISMATCH recv=$", uhex_word_(recv_crc), " calc=$", uhex_word_(calc_crc), " (not a dummy value) - validation stays ON")
 
-PRI probeSpiCeiling() | saved_target_hz, default_hp, hp, idx, status, truth_crc, cand_crc, freq_for_hp, data, timeout, got_token, operating_hp, sample, hp_is_clean
+PRI probeSpiCeiling() | saved_target_hz, default_hp, hp, idx, status, truth_crc, cand_crc, freq_for_hp, rxByte, timeout, got_token, operating_hp, sample, hp_is_clean
 ' Empirically find the highest streamer-read SCK that this card can sustain.
 '
 ' Runs ONLY on cards flagged CW_NO_DATA_CRC by probeDataCrc. Real-CRC cards
@@ -10129,7 +10181,7 @@ PRI probeSpiCeiling() | saved_target_hz, default_hp, hp, idx, status, truth_crc,
 ' @local truth_crc - CRC of ground-truth slow read
 ' @local cand_crc - CRC of candidate streamer read
 ' @local freq_for_hp - Frequency that lands applySPISpeed at the target hp
-' @local data - Received byte during slow read
+' @local rxByte - Received byte during slow read
 ' @local timeout - Token-wait deadline
 ' @local got_token - TRUE once $FE start token is seen
 ' @local operating_hp - The hp at which reads were clean (or -1 if exhausted)
@@ -10149,15 +10201,15 @@ PRI probeSpiCeiling() | saved_target_hz, default_hp, hp, idx, status, truth_crc,
   got_token := FALSE
   timeout := GETMS() + card_read_timeout_ms
   repeat
-    data := sp_transfer_8($FF)
-    if data == $FE
+    rxByte := sp_transfer_8($FF)
+    if rxByte == $FE
       got_token := TRUE
       quit
-    if data <> $FF OR GETMS() - timeout > 0
+    if rxByte <> $FF OR GETMS() - timeout > 0
       quit
 
   if NOT got_token
-    DEBUG[CH_INIT]("    [probeSpiCeiling] ground-truth read FAILED (no start token, got $", uhex_byte_(data), "); aborting probe")
+    DEBUG[CH_INIT]("    [probeSpiCeiling] ground-truth read FAILED (no start token, got $", uhex_byte_(rxByte), "); aborting probe")
     pinh(cs)
     applySPISpeed(saved_target_hz)
     return
@@ -10289,10 +10341,10 @@ PRI checkCardStatus(caller) : status | r1, cmd_status, cmd13_do_check
         DEBUG[CH_STATUS]("    -> CARD_IS_LOCKED")
       status := E_IO_ERROR
 
-PRI transfer(data,bits) : rxData | _cs, _mosi, _miso, _sck, delay
+PRI transfer(txData,bits) : rxData | _cs, _mosi, _miso, _sck, delay
 ' Transfer data to/from SD card - bit-bang fallback for unsupported sizes.
 '
-' @param data - Data to transmit
+' @param txData - Data to transmit
 ' @param bits - Number of bits to transfer
 ' @returns rxData - Received data
 ' @local _cs - Local copy of CS pin
@@ -10303,7 +10355,7 @@ PRI transfer(data,bits) : rxData | _cs, _mosi, _miso, _sck, delay
 
   longmove(@_cs,@cs,4)
   delay := bit_delay
-  rxData := data << (32-bits)                           '  move data to MSB
+  rxData := txData << (32-bits)                           '  move data to MSB
   ORG
               REP       @.end_rep, bits
                RCL      rxData, #1              wc      '  send from msb of rxData, receive into lsb of rxData
@@ -10874,14 +10926,14 @@ PRI fetchSDStatus(p_buf) : status | resp
 
 #ifdef SD_INCLUDE_DEBUG
 
-PRI readSectorSlow(sector, p_buffer) : status | data, idx, timeout
+PRI readSectorSlow(sector, p_buffer) : status | rxByte, idx, timeout
 ' DEBUG: Read sector byte-by-byte (no streamer) - for streamer debugging.
 ' This is SLOW (~50x slower than streamer) but helps isolate timing issues.
 '
 ' @param sector - Sector number to read
 ' @param p_buffer - Pointer to 512-byte destination buffer
 ' @returns status - 0 on success, negative error code on failure
-' @local data - Received byte/token
+' @local rxByte - Received byte/token
 ' @local idx - Loop counter
 ' @local timeout - Timeout deadline
 
@@ -10895,11 +10947,11 @@ PRI readSectorSlow(sector, p_buffer) : status | data, idx, timeout
   status := E_TIMEOUT                                   '  assume failure
   timeout := GETMS() + card_read_timeout_ms
   repeat
-    data := sp_transfer_8($FF)
-    if data == $FE
+    rxByte := sp_transfer_8($FF)
+    if rxByte == $FE
       status := 0                                       '  got start token
       quit
-    if data <> $FF
+    if rxByte <> $FF
       status := E_BAD_RESPONSE
       quit                                              '  error token
     if GETMS() - timeout > 0

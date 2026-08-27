@@ -30,7 +30,8 @@
 ''
 ''   READING THE RESULT
 ''
-''     ALL 8 CORRECT  -- the released write path stored correct data at every buffer
+''     ALL CORRECT    -- all 16 points (8 buffer offsets x 2 patterns) came back correct:
+''                       the released write path stored correct data at every buffer
 ''                       position on this card. It does NOT prove no release could ever
 ''                       fail; it does mean the failing condition is not reachable by
 ''                       moving the buffer, which is the mechanism most often assumed.
@@ -103,7 +104,7 @@ VAR
     LONG    verdictA[OFF_PTS]
     LONG    verdictB[OFF_PTS]
 
-PUB go() | off, slot, nShifted, nOther, guardBad, initResult
+PUB go() | off, slot, nShifted, nOther, guardBad, initStatus
 
     debug(" ")
     debug("============================================================")
@@ -115,9 +116,9 @@ PUB go() | off, slot, nShifted, nOther, guardBad, initResult
     debug("  sectors:     ", udec_(SECTOR_BASE), "..", udec_(SECTOR_BASE + SECTOR_COUNT - 1))
     debug(" ")
 
-    initResult := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    if initResult < 0
-        debug("ERROR: initCardOnly failed: ", sdec_(initResult))
+    initStatus := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    if initStatus < 0
+        debug("ERROR: initCardOnly failed: ", sdec_(initStatus))
         waitms(500)
         debug("END_SESSION")
         return
@@ -163,15 +164,15 @@ PUB go() | off, slot, nShifted, nOther, guardBad, initResult
     debug("END_SESSION")
 
 
-PRI onePoint(wrOff, patSel) : verdict | idx, result
+PRI onePoint(wrOff, patSel) : verdict | idx, sectorsDone
 
     bytefill(@txBuf, 0, OFF_MAX + XFER_BYTES)
     bytefill(@txBuf + OFF_MAX + XFER_BYTES, GUARD_BYTE, GUARD_SIZE)
     repeat idx from 0 to XFER_BYTES - 1
         txBuf[wrOff + idx] := patByte(patSel, idx)
 
-    result := sd.writeSectorsRaw(SECTOR_BASE, SECTOR_COUNT, @txBuf + wrOff)
-    if result <> SECTOR_COUNT
+    sectorsDone := sd.writeSectorsRaw(SECTOR_BASE, SECTOR_COUNT, @txBuf + wrOff)
+    if sectorsDone <> SECTOR_COUNT
         return V_WRFAIL
 
     bytefill(@rxBuf, $5A, OFF_MAX + XFER_BYTES)
@@ -179,16 +180,16 @@ PRI onePoint(wrOff, patSel) : verdict | idx, result
 
     ' Read back at offset 0 always: this probe asks what the WRITE stored, so the read
     ' side is held constant.
-    result := sd.readSectorsRaw(SECTOR_BASE, SECTOR_COUNT, @rxBuf)
-    if result <> SECTOR_COUNT
+    sectorsDone := sd.readSectorsRaw(SECTOR_BASE, SECTOR_COUNT, @rxBuf)
+    if sectorsDone <> SECTOR_COUNT
         return V_RDFAIL
 
     return classify(patSel)
 
 
-'' Compare against an INDEPENDENTLY GENERATED expectation -- never against txBuf. Then say
-'' which kind of wrong it is. Same classifier as SD_tx_phase_shmoo.
 PRI classify(patSel) : verdict | idx, corr, prev, nxt, late, early, nCorr, nLate, nEarly, nCheck
+' Compare against an INDEPENDENTLY GENERATED expectation -- never against txBuf. Then say
+' which kind of wrong it is. Same classifier as SD_tx_phase_shmoo.
 
     nCorr := 0
     nLate := 0
@@ -218,37 +219,39 @@ PRI classify(patSel) : verdict | idx, corr, prev, nxt, late, early, nCorr, nLate
     return V_OTHER
 
 
-'' Pattern A is sequential, pattern B alternating. Neither is degenerate: an all-$FF or
-'' all-$00 fill cannot separate "stored correctly" from "stored one bit late", which is
-'' why SD_stored_shift_probe reported two of its five sectors as DEGENERATE.
-PRI patByte(patSel, idx) : value
+PRI patByte(patSel, idx) : patValue
+' Pattern A is sequential, pattern B alternating. Neither is degenerate: an all-$FF or
+' all-$00 fill cannot separate "stored correctly" from "stored one bit late", which is
+' why SD_stored_shift_probe reported two of its five sectors as DEGENERATE.
 
     if patSel == 0
-        value := idx & $FF
+        patValue := idx & $FF
     else
-        value := (idx & 1) ? $55 : $AA
+        patValue := (idx & 1) ? $55 : $AA
 
 
-PRI tallyShift(verdict) : count
+PRI tallyShift(verdictCode) : shiftTally
+' 1 when this verdict is a one-bit shift, 0 otherwise -- summed by the caller.
 
-    if verdict == V_LATE or verdict == V_EARLY
+    if verdictCode == V_LATE or verdictCode == V_EARLY
         return 1
     return 0
 
 
-PRI tallyOther(verdict) : count
+PRI tallyOther(verdictCode) : otherTally
+' 1 when this verdict is inconclusive (not correct, not a shift), 0 otherwise.
 
-    if verdict == V_OTHER or verdict == V_WRFAIL or verdict == V_RDFAIL
+    if verdictCode == V_OTHER or verdictCode == V_WRFAIL or verdictCode == V_RDFAIL
         return 1
     return 0
 
 
-PRI verdictName(verdictCode) : p_str
+PRI verdictName(verdictCode) : pVerdictName
 
     case verdictCode
-        V_CORRECT: p_str := @"CORRECT"
-        V_LATE:    p_str := @"SHIFTED-LATE"
-        V_EARLY:   p_str := @"SHIFTED-EARLY"
-        V_OTHER:   p_str := @"OTHER"
-        V_WRFAIL:  p_str := @"WRITE-FAIL"
-        other:     p_str := @"READ-FAIL"
+        V_CORRECT: pVerdictName := @"CORRECT"
+        V_LATE:    pVerdictName := @"SHIFTED-LATE"
+        V_EARLY:   pVerdictName := @"SHIFTED-EARLY"
+        V_OTHER:   pVerdictName := @"OTHER"
+        V_WRFAIL:  pVerdictName := @"WRITE-FAIL"
+        other:     pVerdictName := @"READ-FAIL"

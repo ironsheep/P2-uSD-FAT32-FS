@@ -70,8 +70,8 @@ CON
   PHASE3_ITERATIONS  = 100                                      ' Multi-sector read iterations
   PHASE3_SECTORS     = 8                                        ' Sectors per multi-sector read
 
-  ' Speed test levels (Hz)
-  NUM_SPEED_LEVELS   = 11
+  ' Speed test levels -- the frequencies themselves are in the DAT test_speeds table
+  NUM_SPEED_LEVELS   = 11                                       ' Entries in test_speeds
 
   ' Line buffer for the machine-readable key lines. Sized for the worst-case
   ' CATALOG-ROW with every field at full width, including the three CRC fields added
@@ -113,7 +113,7 @@ VAR
   ' Random number generator state
   long  rand_seed
 
-  ' Test statuss per speed level
+  ' Per-speed-level outcomes, one entry per test_speeds row
   long  speed_hz[NUM_SPEED_LEVELS]
   long  actual_hz[NUM_SPEED_LEVELS]                             ' PREDICTED from the half-period formula
   long  landed_hz[NUM_SPEED_LEVELS]                             ' MEASURED: what the driver actually reports after the request
@@ -160,7 +160,7 @@ VAR
 
   ' Buffers
   byte  read_buf[sd.SECTOR_SIZE]
-  byte  multi_buf[sd.SECTOR_SIZE * 8]                           ' For 8-sector reads
+  byte  multi_buf[sd.SECTOR_SIZE * PHASE3_SECTORS]              ' For the Phase 3 multi-sector reads
 
 DAT
   ' Speed levels to test (Hz) - from 18 MHz to 50 MHz
@@ -281,7 +281,7 @@ PUB main() | status, level, max_passed_level
   repeat  ' Halt
 
 PRI initSpeedArray() | idx
-' Copy test speeds from DAT table to VAR array and initialize statuss.
+' Copy test speeds from the DAT table to the VAR array and clear the pass flags.
 
   ' Copy speeds from DAT to VAR array
   repeat idx from 0 to NUM_SPEED_LEVELS - 1
@@ -742,14 +742,20 @@ PRI reportRandomAccess(level, iterations) | total_ms, kbps, mean_us, hundredths,
   debug(zstr_(@keyBuf))
   debug(" ")
 
-PRI runMultiSectorTest(iterations, sectors_per_read, p_ok, p_crc_err, p_timeout) | iter, start_sector, status
+PRI runMultiSectorTest(iterations, sectors_per_read, p_ok, p_crc_err, p_timeout) | iter, start_sector, sectorsRead
 ' Run multi-sector read tests (CMD18 bulk transfers).
+'
+' EVERY COUNTER HERE IS IN SECTORS, not in calls -- readSectorsRaw() reports how
+' many sectors it returned, so a partial transfer contributes to two counters at
+' once. The single-sector test scores the same three counters per READ; do not
+' compare the two sets directly.
 '
 ' @param iterations - Number of multi-sector read iterations
 ' @param sectors_per_read - Number of sectors per read operation
 ' @param p_ok - Pointer to store successful sector count
-' @param p_crc_err - Pointer to store CRC error count
-' @param p_timeout - Pointer to store timeout count
+' @param p_crc_err - Pointer to store the sectors a partial read did not return
+'                    (the caller reports these in its CRC_Err column)
+' @param p_timeout - Pointer to store the sectors lost to a failed read call
 
   long[p_ok] := 0
   long[p_crc_err] := 0
@@ -762,13 +768,13 @@ PRI runMultiSectorTest(iterations, sectors_per_read, p_ok, p_crc_err, p_timeout)
       start_sector := TEST_SECTOR_BASE
 
     ' Read multiple sectors (returns count of sectors read)
-    status := sd.readSectorsRaw(start_sector, sectors_per_read, @multi_buf)
+    sectorsRead := sd.readSectorsRaw(start_sector, sectors_per_read, @multi_buf)
 
-    if status == sectors_per_read
+    if sectorsRead == sectors_per_read
       long[p_ok] += sectors_per_read
-    elseif status > 0
-      long[p_ok] += status
-      long[p_crc_err] += (sectors_per_read - status)
+    elseif sectorsRead > 0
+      long[p_ok] += sectorsRead
+      long[p_crc_err] += (sectors_per_read - sectorsRead)
     else
       long[p_timeout] += sectors_per_read
 

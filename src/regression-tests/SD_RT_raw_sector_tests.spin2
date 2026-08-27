@@ -97,7 +97,7 @@ VAR
     BYTE    read_buf_guard[16]
     BYTE    cmd13_pre[7]                                                        ' Buffer for getLastCMD13PreCapture (MISO bytes captured during CMD13 transmission)
 
-PUB go() | result, idx, sector, cardSectors, wroteA, wroteB, wroteC, wroteD, wroteE
+PUB go() | status, idx, sector, cardSectors, wroteA, wroteB, wroteC, wroteD, wroteE
 '' Main entry point for raw sector round-trip tests
 ''
 '' Tests readSectorRaw/writeSectorRaw operations with various patterns
@@ -110,8 +110,8 @@ PUB go() | result, idx, sector, cardSectors, wroteA, wroteB, wroteC, wroteD, wro
 
     ' Initialize card only (no filesystem mount - we're doing raw sector access)
     debug("Initializing SD card (V2 driver with streamer)...")
-    result := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    ifnot utils.requireSetup(result == 0, @"SETUP: initialize SD card")
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == 0, @"SETUP: initialize SD card")
         debug("ERROR: Card init failed!")
         utils.ShowTestEndCounts()
         debug("END_SESSION")
@@ -337,10 +337,10 @@ PUB go() | result, idx, sector, cardSectors, wroteA, wroteB, wroteC, wroteD, wro
     utils.startTest(@"Read sector 0 (MBR signature)")
     debug("* Test: Read sector 0 (MBR) and verify signature $55 $AA")
     utils.initGuard(@read_buf_guard)
-    result := sd.readSectorRaw(0, @read_buf)
+    status := sd.readSectorRaw(0, @read_buf)
     utils.checkGuard(@read_buf_guard, @"read_buf guard")
-    if result < 0
-        debug("  READ FAILED! status=", sdec_(result))
+    if status < 0
+        debug("  READ FAILED! status=", sdec_(status))
         dumpReadFailDiag()
         debug("  -> FAIL")
         utils.recordFail()
@@ -358,7 +358,7 @@ PUB go() | result, idx, sector, cardSectors, wroteA, wroteB, wroteC, wroteD, wro
     utils.startTest(@"Read high LBA 1,000,000 (answer agrees with card size)")
     debug("* Test: Read high sector number 1,000,000 (large LBA)")
     utils.initGuard(@read_buf_guard)
-    result := sd.readSectorRaw(1_000_000, @read_buf)
+    status := sd.readSectorRaw(1_000_000, @read_buf)
     utils.checkGuard(@read_buf_guard, @"read_buf guard")
     ' Both branches used to record a pass, which made this test incapable of
     ' failing -- it asserted only that the call returned. The real property is that
@@ -366,22 +366,22 @@ PUB go() | result, idx, sector, cardSectors, wroteA, wroteB, wroteC, wroteD, wro
     ' successfully on a card that has it, and must be refused on a card that does
     ' not. Either answer is correct; the WRONG answer for this card is the failure.
     if 1_000_000 < cardSectors
-        if result == sd.SUCCESS
-            debug("  High sector read completed (result=", sdec_(result), ")")
+        if status == sd.SUCCESS
+            debug("  High sector read completed (status=", sdec_(status), ")")
             debug("  First bytes: $", uhex_byte_(read_buf[0]), " $", uhex_byte_(read_buf[1]), " $", uhex_byte_(read_buf[2]), " $", uhex_byte_(read_buf[3]))
             debug("  -> pass (in-range large LBA read succeeded)")
             utils.recordPass()
         else
-            debug("  ERROR: sector 1,000,000 is WITHIN this card (", udec_(cardSectors), " sectors) but read returned ", sdec_(result))
+            debug("  ERROR: sector 1,000,000 is WITHIN this card (", udec_(cardSectors), " sectors) but read returned ", sdec_(status))
             debug("  -> FAIL")
             utils.recordFail()
     else
-        if result == sd.SUCCESS
+        if status == sd.SUCCESS
             debug("  ERROR: sector 1,000,000 is BEYOND this card (", udec_(cardSectors), " sectors) but the read reported success")
             debug("  -> FAIL")
             utils.recordFail()
         else
-            debug("  High sector read returned: ", sdec_(result))
+            debug("  High sector read returned: ", sdec_(status))
             debug("  -> pass (out-of-range sector correctly refused)")
             utils.recordPass()
 
@@ -402,6 +402,7 @@ PRI addBoundaryMarkers(sector, patternId) | secLow, nonce
 '
 ' @param sector - sector number for marker
 ' @param patternId - pattern identifier byte
+' @local secLow - low byte of the sector number, written into both markers
 ' @local nonce - per-run byte mixed into the magic values (see below)
 '
 ' Head (bytes 0-7): sector#, sector#, pattern, pattern, DEADBEEF ^ nonce
@@ -437,12 +438,12 @@ PRI addBoundaryMarkers(sector, patternId) | secLow, nonce
     write_buf[510] := secLow
     write_buf[511] := secLow
 
-PRI writeAndVerify(sector, expectedPattern) : success | wrStatus, rdStatus
+PRI writeAndVerify(sector, expectedPattern) : bOk | wrStatus, rdStatus
 ' Write sector and immediately read back to verify
 '
 ' @param sector - sector number to write
 ' @param expectedPattern - expected pattern ID for verification
-' @returns success - true if write succeeded and readback matches
+' @returns bOk - true if write succeeded and readback matches
 ' @local wrStatus - writeSectorRaw return code
 ' @local rdStatus - readSectorRaw return code (was previously discarded, masking real errors)
 
@@ -463,20 +464,20 @@ PRI writeAndVerify(sector, expectedPattern) : success | wrStatus, rdStatus
         return false
 
     ' Quick verify of markers
-    success := verifyMarkers(sector, expectedPattern)
-    if success
+    bOk := verifyMarkers(sector, expectedPattern)
+    if bOk
         debug("  -> pass (write + immediate readback)")
     else
         debug("  -> FAIL (readback mismatch, both API calls returned SUCCESS)")
         dumpWriteFailDiag()
         dumpReadFailDiag()
 
-PRI verifyPattern(sector, expectedPattern) : success | rdStatus
+PRI verifyPattern(sector, expectedPattern) : bOk | rdStatus
 ' Read sector and verify boundary markers match expected pattern
 '
 ' @param sector - sector number to read
 ' @param expectedPattern - expected pattern ID
-' @returns success - true if verified OK, false if mismatch
+' @returns bOk - true if verified OK, false if mismatch
 ' @local rdStatus - readSectorRaw return code (was previously discarded, masking real errors)
 
     utils.initGuard(@read_buf_guard)
@@ -486,59 +487,60 @@ PRI verifyPattern(sector, expectedPattern) : success | rdStatus
         debug("  READ FAILED! status=", sdec_(rdStatus))
         dumpReadFailDiag()
         return false
-    success := verifyMarkers(sector, expectedPattern)
-    if success
+    bOk := verifyMarkers(sector, expectedPattern)
+    if bOk
         debug("  -> pass")
     else
         debug("  -> FAIL (readback mismatch, API returned SUCCESS)")
         dumpReadFailDiag()
 
-PRI verifyMarkers(sector, expectedPattern) : success | secLow, nonce
+PRI verifyMarkers(sector, expectedPattern) : bOk | secLow, nonce
 ' Verify head and tail markers in read_buf
 '
 ' @param sector - sector number for expected marker values
 ' @param expectedPattern - expected pattern ID
-' @returns success - true if all markers match
+' @returns bOk - true if all markers match
+' @local secLow - low byte of the sector number the markers must carry
 ' @local nonce - the same per-run byte addBoundaryMarkers() mixed in; a sector left
 '                by an EARLIER run carries that run's nonce and fails here
 
-    success := true
+    bOk := true
     secLow := sector & $FF
     nonce := utils.perRunNonce()
 
     ' Check head marker
     if read_buf[0] <> secLow or read_buf[1] <> secLow
         debug("  ERROR: Sector ID mismatch! Expected $", uhex_byte_(secLow), ", got $", uhex_byte_(read_buf[0]))
-        success := false
+        bOk := false
 
     if read_buf[2] <> expectedPattern or read_buf[3] <> expectedPattern
         debug("  ERROR: Pattern ID mismatch! Expected $", uhex_byte_(expectedPattern), ", got $", uhex_byte_(read_buf[2]))
-        success := false
+        bOk := false
 
     if read_buf[4] <> ($DE ^ nonce) or read_buf[5] <> ($AD ^ nonce) or read_buf[6] <> ($BE ^ nonce) or read_buf[7] <> ($EF ^ nonce)
         debug("  ERROR: Head magic mismatch! Expected DEADBEEF^$", uhex_byte_(nonce), ", got $", uhex_byte_(read_buf[4]), uhex_byte_(read_buf[5]), uhex_byte_(read_buf[6]), uhex_byte_(read_buf[7]))
         debug("         (a mismatch here can mean STALE DATA from an earlier run, not just corruption)")
-        success := false
+        bOk := false
 
     ' Check tail marker
     if read_buf[504] <> ($CA ^ nonce) or read_buf[505] <> ($FE ^ nonce) or read_buf[506] <> ($BA ^ nonce) or read_buf[507] <> ($BE ^ nonce)
         debug("  ERROR: Tail magic mismatch! Expected CAFEBABE^$", uhex_byte_(nonce))
-        success := false
+        bOk := false
 
     if read_buf[508] <> expectedPattern or read_buf[509] <> expectedPattern
         debug("  ERROR: Tail pattern mismatch!")
-        success := false
+        bOk := false
 
     if read_buf[510] <> secLow or read_buf[511] <> secLow
         debug("  ERROR: Tail sector ID mismatch!")
-        success := false
+        bOk := false
 
-PRI verifyFullPattern(sector, baseOffset) : success | idx, expected, actual, rdStatus
+PRI verifyFullPattern(sector, baseOffset) : bOk | idx, expected, actual, rdStatus
 ' Verify all 512 bytes of a sequential pattern sector
 '
 ' @param sector - sector number to verify
 ' @param baseOffset - offset added to sequential count (0 for A, $E0 for E)
-' @returns success - true if all data bytes match
+' @returns bOk - true if all data bytes match
 ' @local rdStatus - readSectorRaw return code (was previously discarded, masking real errors)
 
     utils.initGuard(@read_buf_guard)
@@ -548,27 +550,27 @@ PRI verifyFullPattern(sector, baseOffset) : success | idx, expected, actual, rdS
         debug("  READ FAILED! status=", sdec_(rdStatus))
         dumpReadFailDiag()
         return false
-    success := true
+    bOk := true
 
     repeat idx from 8 to 503
         expected := (idx + baseOffset) & $FF
         actual := read_buf[idx]
         if actual <> expected
             debug("  ERROR at byte ", udec_(idx), ": expected $", uhex_byte_(expected), ", got $", uhex_byte_(actual))
-            success := false
+            bOk := false
             quit  ' Report first error only
 
-    if success
+    if bOk
         debug("  -> pass (496 data bytes verified)")
     else
         debug("  -> FAIL (data mismatch, API returned SUCCESS)")
         dumpReadFailDiag()
 
-PRI verifyFullPatternAlt(sector) : success | idx, expected, actual, rdStatus
+PRI verifyFullPatternAlt(sector) : bOk | idx, expected, actual, rdStatus
 ' Verify all bytes of alternating AA/55 pattern sector
 '
 ' @param sector - sector number to verify
-' @returns success - true if all data bytes match AA/55 pattern
+' @returns bOk - true if all data bytes match AA/55 pattern
 ' @local rdStatus - readSectorRaw return code (was previously discarded, masking real errors)
 
     utils.initGuard(@read_buf_guard)
@@ -578,17 +580,17 @@ PRI verifyFullPatternAlt(sector) : success | idx, expected, actual, rdStatus
         debug("  READ FAILED! status=", sdec_(rdStatus))
         dumpReadFailDiag()
         return false
-    success := true
+    bOk := true
 
     repeat idx from 8 to 503
         expected := (idx & 1) ? $55 : $AA
         actual := read_buf[idx]
         if actual <> expected
             debug("  ERROR at byte ", udec_(idx), ": expected $", uhex_byte_(expected), ", got $", uhex_byte_(actual))
-            success := false
+            bOk := false
             quit  ' Report first error only
 
-    if success
+    if bOk
         debug("  -> pass (496 data bytes verified)")
     else
         debug("  -> FAIL (data mismatch, API returned SUCCESS)")
@@ -612,6 +614,9 @@ PRI dumpWriteFailDiag() | code, r1, dresp, sec, cmd13, r1_ms, r1_polls, last_op
 ' @local dresp  - Data response token (masked) from the last write
 ' @local sec    - Sector number the last write attempted
 ' @local cmd13  - Most recent non-zero CMD13 R2 (R1 high byte, status low byte)
+' @local r1_ms  - Milliseconds the last command waited for its R1 (-1 on timeout)
+' @local r1_polls - Byte polls issued while waiting for that R1
+' @local last_op - Command number the R1 latency figures belong to
 
     code, r1, dresp, sec := sd.getWriteDiag()
     cmd13 := sd.getLastCMD13Error()
