@@ -17666,3 +17666,83 @@ and this was its first hardware run since.
    state**, power-on position does not predict it.
 
 **NEXT CARD: none**
+
+---
+
+# Session 100 — bench — 2026-08-27 — ✅✅ **A1.1 PASSES. THE FOUR-WIRE HARNESS IS CERTIFIED FOR ROUTING AND CONNECTION.**
+
+**Executing side: the macOS host.** Buildable `57b1e7a`; ⭐ **driver and roster BOTH still `d5ee20b`**
+— the capture vehicle moved, the driver did not, so **arm 1's certification stands untouched**.
+Compiler `PNut-TS v1.55.4`.
+
+**Precondition verified, not assumed:** socket EMPTY (identify produced no `CARD-ID:` line).
+
+`./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D HARNESS_CONTINUITY -t 120`
+Start 17:15:11 · **exit 0 in 6 s** · log **12_053 bytes** (the three mute runs were 1_141).
+
+## The evaluator proved it can say no, BEFORE it was pointed at hardware
+
+All nine hand-built vectors reached their verdicts — failure verdicts included:
+
+```
+GOOD -> PASS      OPEN -> OPEN       SWAP -> SWAP
+SHORT -> SHORT    COUPLE -> SHORT    STUCK -> STUCK
+INVERT -> INVERTED
+CTRL-OK -> OPEN   CTRL-NG -> SWAP
+>>> SELF-TEST PASSED. ... PASS and FAIL alike. The evaluator can say no.
+```
+
+⭐ **This is the *prove-every-health-gate-can-FAIL* discipline satisfied by construction** — the
+thing this project has been bitten by six times. A verdict function seen only to agree has been
+*run*, not verified.
+
+## The four stubs — every one on its own pad and no other
+
+| driven source | mapped pad | HIGH→ | LOW→ | verdict |
+|---|---|---|---|---|
+| **MISO P58** | **P48** | 1 | 0 | ✅ **PASS** |
+| **MOSI P59** | **P49** | 1 | 0 | ✅ **PASS** |
+| **SCK P61** | **P51** | 1 | 0 | ✅ **PASS** |
+| **CS P60** | **P50** | 1 | 0 | ✅ **PASS** |
+
+In every case the other three pads read *"quiet, as it must be"* at both levels. Harness reported
+as `P58->P48  P59->P49  P60->P50  P51` (offset −10) — **matching Stephen's physical verification
+exactly**.
+
+## ⭐ THE NEGATIVE CONTROL — reported on its own line, per the sheet
+
+```
+CTRL: drove P54 -- NO mapped pad.  Expecting OPEN
+  P48 (MISO pad): HIGH -> 0,  LOW -> 0   quiet, as it must be
+  P49 (MOSI pad): HIGH -> 0,  LOW -> 0   quiet, as it must be
+  P50 (CS   pad): HIGH -> 1,  LOW -> 1   quiet, as it must be
+  P51 (SCK  pad): HIGH -> 1,  LOW -> 1   quiet, as it must be
+>>> OPEN -- NO pad followed and NO pad moved: the driven wire reaches nothing
+```
+
+**P54 has no mirror wire and moved nothing.** This is what makes the four PASSes non-vacuous: the
+rig demonstrably *can* report a missing wire. A result listing four passes without this line would
+have certified nothing.
+
+`>>> HARNESS PASS. All four stubs follow both levels, each on its OWN pad and on no other, and the
+P54 control moved nothing.` · *"Every pin this arm drove is released. No card was touched."*
+
+## Gate ledger as reported — N/A stated honestly, not omitted
+
+**G2 stub transparency: PASS.** G1, G3–G9 all `N/A on this arm -- it cannot test this by
+construction`, under the instrument's own banner *"NOT-TESTED is not a pass."*
+
+⚠ **G2 needs both arms.** This is the empty-socket half; the seated-card half is `CERTIFY_ROUTING`
+and belongs to A2.3. **G2 is not closed by this run alone.**
+
+## What this does and does not settle
+
+- ✅ **The jumpers are good.** Routing and connection certified; Stephen's physical check is
+  confirmed by measurement, with a live negative control.
+- ⛔ **It does NOT explain the empty-socket `E_BAD_RESPONSE`.** That behaviour is MISO **undriven**;
+  this arm measures MISO **driven**, where P48 followed cleanly. Different condition.
+- ⛔ **A1.2 is still owed** — the wires-are-non-affecting limb — and it needs a card seated.
+- ⛔ **Every capture arm remains over the 16 KB DEBUG cap** (no-define 18_077, `CERTIFY_ROUTING`
+  19_268, `WRONG_BASE` 18_511, `G9_COUNTER` 19_635). Per the brief, **no capture arm was run.**
+
+**NEXT CARD: none**
