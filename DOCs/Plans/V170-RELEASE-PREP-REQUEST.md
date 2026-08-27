@@ -16,7 +16,7 @@ now proven **cross-card**:
 
 | Sweep | Card | Result | Transcript |
 |---|---|---|---|
-| 2026-08-12 | Card 2b — Gigastone ASTC SDXC 58GB, SN `$0000_0F14` | **574/574, 0 fail**, closing audit 23/23 | `tools/logs/shakedown_SN0000-0F14_260812.txt` |
+| 2026-08-12 | Card 2b — Gigastone Camera Plus 64GB (reports `ASTC SDXC 58GB`), SN `$0000_0F14` | **574/574, 0 fail**, closing audit 23/23 | `tools/logs/shakedown_SN0000-0F14_260812.txt` |
 | 2026-08-12 | Card 1 — SharedOEM/Gigastone SDHC 7GB, SN `$0001_B9D5` | **574/574, 0 fail**, closing audit 23/23 | `tools/logs/shakedown_SN0001-B9D5_260812.txt` |
 
 Both sweeps: 27 suites including format, stack-measurement build, zero infra
