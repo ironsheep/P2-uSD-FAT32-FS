@@ -147,14 +147,14 @@ below has been observed on hardware, and no claim in it is a result until you pr
 git log --oneline -1 -- src/ diagnostic-tests/
 ```
 
-**Must print `2168ea9`.** If it does not, stop and say so — do not build.
+**Must print `babd272`.** If it does not, stop and say so — do not build.
 
 | | |
 |---|---|
-| **Source scope (`src/ diagnostic-tests/`)** | **`2168ea9`** |
-| driver only | `2168ea9` |
-| regression roster | `2168ea9` |
-| repo HEAD | `246f594` — **documents only**, ahead of the source scope on purpose |
+| **Source scope (`src/ diagnostic-tests/`)** | **`babd272`** |
+| driver only | `babd272` |
+| regression roster | `2168ea9` — **unchanged**; no suite was touched by the fixes below |
+| repo HEAD | `babd272` |
 | compiler | report the `Compiler: PNut-TS vX.Y.Z` line `run_test.sh` prints on every run. Container built on **v1.55.4** |
 
 ## 2. What changed since you last ran
@@ -169,6 +169,33 @@ Six tasks landed. **Five of them touch the driver.**
 | `16a5248` | **13 diagnostic captures relocated out of the read burst's timing window**; all 40 gated |
 | `25e2476` | de-experimented: the `keep_cs` fork removed, EXPERIMENT 3 off the production write path |
 | `2168ea9` | **full Spin2 style audit, all 105 tracked files** — renames only, no logic |
+| `f6857dc` | user-facing instrument guide (docs only, no source) |
+| ⭐ **`babd272`** | **the punch-listed source defects, fixed 2026-08-27 on Stephen's instruction** — see below |
+
+⭐⭐ **`babd272` IS NEW SINCE THE PREVIOUS BRIEF AND IT CHANGES BEHAVIOUR.** Stephen: *"since the
+bench isn't avail until i return you have time to make the source changes and recommit before any
+bench runs."* So Step A now certifies the reorganization **and** these fixes in one pass. What
+changed, and why it matters for your stop condition:
+
+- **Six public methods now record their own error.** `cardSizeSectors`, `testCMD13`,
+  `readSectorRaw`, `writeSectorRaw`, `readVBRRaw`, `setSPISpeed` returned without reaching
+  `send_command()`, leaving `ERROR()` reporting the **previous** operation. Every one of those paths
+  fires only when the worker cog is **not running**, so no suite that mounts normally can reach them.
+- **`displaySector()`** printed 31 rows, not 32 — the last 16 bytes of every sector were absent. It
+  has no test callers.
+- ⭐ **The certification arm's capture window is 28.6 % deeper**: 114,688 → **147,456 samples**,
+  328 µs → **421 µs**, about two thirds of a transaction rather than a quarter. `EVENT_MAX` and
+  `CAP_BUF_BYTES` are build-conditional now; **the 8-pin arms are unchanged.**
+- **Consumer fixes**: a shipping example's one-byte buffer overrun; the demo shell's version and its
+  `mounted` BYTE-truncation; a utility printing microseconds labelled ms; a progress line that could
+  never fire; a scratch row one byte short of its terminator; and a **fabricated measurement string**
+  deleted from a diagnostic that printed it beside real values.
+- **Four static gates** (`check_doc_api`, `check_doc_claims`, `check_style`,
+  `check_error_handling`) exited **0** when git discovery returned nothing. They exit 2 now.
+
+⛔ **This sharpens Step A's pre-registered stop rather than blunting it.** A suite that passed before
+and fails now could be the reorganization *or* one of these fixes. **Do not attribute it — capture and
+hand back.** The attribution is the container's to make, and it has the diff.
 
 **Production driver is 30_448 bytes**, down from 31_036.
 
@@ -204,6 +231,13 @@ it is **atomic** — any driver change restarts it. The driver changed in five s
 4. **The unmet Lexar Red swap.** Not carried forward as a debt. It is superseded by the step below.
 
 ## 5. What I chose NOT to do, and where it now lives
+
+⭐ **UPDATED 2026-08-27 — MOST OF THIS SECTION IS NOW DONE.** Stephen authorized the source
+changes before the bench run, so the four user-affecting defects below were **FIXED in
+`babd272`**, not deferred: the `set_error()` contract on all six methods, `displaySector()`,
+the shipping example's overrun, and the demo shell's version reporting. The `EVENT_MAX`
+window improvement was **also taken** — it is in the same commit. The punch list records each
+as FIXED. Retained below so the reasoning stays findable.
 
 **No item below is "deferred".** Each has a disposition and a home.
 
@@ -517,7 +551,7 @@ reconcile (central moved v8 → v9) at Stephen's direction, not on the driver.
 | **Source SHA** | **`b868f7b`** — *unchanged*. Driver and roster both still there |
 | **What I changed** | `tools/run_regression.sh` (a per-suite baton heartbeat, guarded), the `.claude/` skill overlays, and this sheet |
 | **What it invalidated** | **NOTHING.** `tools/` is outside `SOURCE_SHA_SCOPE`, so no source moved and certification is untouched. But **the instrument changed under you** and you should know that before you run it |
-| ~~Resume at~~ | ⛔ **HISTORICAL — DO NOT ACT ON THIS ROW.** Superseded by the session 95 hand-back at the top of this sheet. P3.2 is NOT a current certification: the driver moved at `2168ea9` and the run restarts from zero. |
+| ~~Resume at~~ | ⛔ **HISTORICAL — DO NOT ACT ON THIS ROW.** Superseded by the session 95 hand-back at the top of this sheet. P3.2 is NOT a current certification: the driver has moved twice since (`2168ea9`, then `babd272`) and the run restarts from zero. |
 
 **⛔ CORRECTION — session 19 made you a promise I did not keep.** It said *"expect
 the buildable SHA to move during your run — the harvester card-name column and
@@ -748,7 +782,7 @@ the mislabelling is indistinguishable from correct data afterwards.
 
 **Instrument status, current as of session 17 (2026-08-23).**
 
-⛔ **SUPERSEDED 2026-08-27 — DO NOT ACT ON THIS BLOCK.** The driver moved at `2168ea9`; the
+⛔ **SUPERSEDED 2026-08-27 — DO NOT ACT ON THIS BLOCK.** The driver moved at `2168ea9` and again at `babd272`; the
 certification below is HISTORY and Step A's full regression is **mandatory**, not optional.
 Retained only because the correction trail beneath it explains how the figure was reached.
 
