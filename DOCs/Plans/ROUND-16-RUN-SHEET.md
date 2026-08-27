@@ -147,15 +147,71 @@ below has been observed on hardware, and no claim in it is a result until you pr
 git log --oneline -1 -- src/ diagnostic-tests/
 ```
 
-**Must print `babd272`.** If it does not, stop and say so — do not build.
+**Must print `d5ee20b`.** If it does not, stop and say so — do not build.
 
 | | |
 |---|---|
-| **Source scope (`src/ diagnostic-tests/`)** | **`babd272`** |
-| driver only | `babd272` |
-| regression roster | `2168ea9` — **unchanged**; no suite was touched by the fixes below |
-| repo HEAD | `babd272` |
+| **Source scope (`src/ diagnostic-tests/`)** | **`d5ee20b`** |
+| driver only | `d5ee20b` — docstring only; no executable driver line changed since `babd272` |
+| regression roster | ⭐ **`d5ee20b` — CHANGED.** `SD_RT_crc_diag_tests` was repaired; see §2a |
+| repo HEAD | `d5ee20b` |
 | compiler | report the `Compiler: PNut-TS vX.Y.Z` line `run_test.sh` prints on every run. Container built on **v1.55.4** |
+
+## 2a. ⭐ SESSION 96 CONTAINER HAND-BACK — YOUR GATE-1 FAILURE IS FIXED, AND THE STOP DID NOT APPLY
+
+**Your hand-back was read in full, including both findings. Nothing you raised is unanswered.**
+
+### The failure was ours in the suite, not the driver's — and NOT the reorg's
+
+You reported `SD_RT_crc_diag_tests` #18 reading `getWriteTimeout()` as **250** against an expected
+**1_000**, deterministic 2/2, and correctly refused to attribute it. The attribution:
+
+- Test **#17**, four tests earlier, calls `debugSetWriteTimeout(250)` and **leaves it there.** Its
+  comment claimed *"Restored via remount, which re-parses CSD."* **No remount runs between #17 and
+  #18.** #18 read #17's leftovers.
+- ⛔ **THE PRE-REGISTERED STOP'S CONDITION WAS NOT MET, and you were right to stop anyway.** The stop
+  asks *did this suite pass before the reorg?* It did not — it has been failing since **2026-08-26
+  01:11**, roughly **19 hours before** the reorg commit landed. The reorg is **exonerated on
+  evidence**, not on argument: `0c6de31` put an `#ifdef SD_INCLUDE_INSTRUMENT` on
+  `getWriteTimeout()`, but this suite compiles **with** that flag and therefore takes the identical
+  branch before and after. `babd272` never touched this code at all. **Nothing was misclassified as
+  instrumentation.**
+
+### What was repaired (`d5ee20b`), and the second defect you could not have seen
+
+1. **The leak.** #17 now saves the ceiling at entry and restores it at the end, and **the restore is
+   asserted** rather than assumed. Sub-checks 3 → 4.
+2. ⭐ **A one-sided limb, and this is the worse of the two.** #17's *raised* limb was the literal
+   `1000`. `WRITE_TIMEOUT_MS` moved 500 → 1000 on 2026-08-26, so from that day the "raise" set the
+   ceiling to **the value it already held** — a setter that ignored its argument would have passed
+   the very limb written to catch one. Both limbs are now derived from the value read at entry
+   (`x2` and `/4`), so no literal can go stale and the test cannot go one-sided again.
+3. **A driver docstring, not behaviour.** `parseTimeouts()` claimed *"250ms write"*; all three code
+   paths assign `WRITE_TIMEOUT_MS`. It now names the constant instead of quoting a number.
+
+**The class was swept, not just the instance.** Six persistent driver knobs are moved by tests
+across the roster; the other five already restore their DAT default (`busy_poll_limit`→0,
+`diag_crc_enabled`→1, `overspeed_allowed`→0, `tx_pad_rule_disabled`→0, and `hs_negotiation_mode`
+is documented per-mount). **This was the only leak.**
+
+Container gates after the repair: `check_compiles` **100/0** · `check_style` **0** ·
+`check_instrumentation` **exit 0**.
+
+### Your Finding 1 — accepted, and the sheet was wrong
+
+The roster has **29 entries** and gate 1 certifies **28**. **Gate 1 does not intend
+`--include-format`.** You ran the bare command, which is what `{{CERTIFICATION_UNIT}}` names, and
+you were right not to reconcile silently. §5 now names the command instead of a count.
+
+### Your Finding 2 — accepted as a fact about the unit; DO NOT try to satisfy it this run
+
+*"Both cluster geometries"* is a **two-card** requirement and `run_regression.sh` has no geometry
+knob. You are right, and the sheet cannot ask one seated card to produce two arms.
+
+⛔ **Run arm 1 only, on the card already seated.** Whether the second geometry runs now, later, or
+on a named second card is **Stephen's scope call and it has been put to him** — it is not yours to
+choose and not mine to substitute. **A single-geometry arm-1 pass is a complete result for this
+hand-off.** Report it as arm 1 of 2 and hand back; do not go looking for a second card.
 
 ## 2. What changed since you last ran
 
@@ -211,7 +267,8 @@ it is **atomic** — any driver change restarts it. The driver changed in five s
 - ⛔ **The entry baseline on `ec92ebc` is still valid as the *"before"* limb** of the sprint's
   pre-registered *green before and after* — that is the one thing that survives, and only because
   it was deliberately taken before the reorg began.
-- ⛔ The roster is **29 suites**. It has moved since 552 was measured.
+- ⛔ The roster has **29 entries and certifies 28** (entry 29, `SD_RT_format_tests`, is opt-in
+  behind `--include-format` and is NOT part of gate 1). It has moved since 552 was measured.
 
 ## 4. Answers to every observation your last hand-back raised
 
@@ -266,8 +323,13 @@ phase compares against, so it must be taken on the POST-reorg driver.
 
 Five gates, all five required:
 
-1. **Full regression at 100 %** on a **production** build — all 29 suites, zero tolerance — compared
-   **field by field** against the entry-baseline numbers.
+1. **Full regression at 100 %** on a **production** build, zero tolerance — compared **field by
+   field** against the entry-baseline numbers.
+   ⭐ **The unit is the BARE `./run_regression.sh`, whatever suite count it prints** — that is what
+   `{{CERTIFICATION_UNIT}}` names, and it currently runs **28**. Your last hand-back was right to
+   flag the sheet's "29": the roster has 29 entries, but entry 29 is `SD_RT_format_tests`, which
+   runs only under `--include-format`. **Gate 1 does NOT intend `--include-format`.** The sheet now
+   names the command rather than a number, because the number is the part that drifted.
 2. **The size-delta gate.** Compile production and instrumented, and diff. ⛔ **If the two builds are
    the same size, the gating is not real** — that is a failure, not a curiosity.
 3. **`tools/check_instrumentation.sh` reports clean on the production build** — no diagnostic-only
