@@ -17746,3 +17746,49 @@ and belongs to A2.3. **G2 is not closed by this run alone.**
   19_268, `WRONG_BASE` 18_511, `G9_COUNTER` 19_635). Per the brief, **no capture arm was run.**
 
 **NEXT CARD: none**
+
+## Hand-back — session 100 — §6
+
+**Stephen's question, answered plainly: YES, THE WIRING IS PROVEN CORRECT.** A1.1 passed on
+`57b1e7a` with a live negative control. The conditional he attached — *"if we have not, and we have
+a bad instrument"* — **does not apply**: the container's `57b1e7a` repaired the continuity arm
+(16 KB DEBUG cap, crossed by `42b0caa`), and it went from three byte-identical **1_141-byte** nulls
+to **12_053 bytes** of clean output in 6 s.
+
+1. **Tree state.** `git status --short -- src/ diagnostic-tests/` → **clean**, start and end.
+   Buildable `57b1e7a`; ⭐ **driver and roster both still `d5ee20b`** — arm 1's certification is
+   untouched by this crossing.
+2. **The observation, not the verdict.**
+   - ✅ **A1.1 PASS.** Four stubs, each following its own mapped pad at both levels, the other
+     three quiet every time. `P54` control **OPEN** — nothing followed, nothing moved. Evaluator
+     self-test **9/9 including every failure verdict**. `>>> HARNESS PASS`. **G2 PASS on this arm.**
+   - The harness reported `P58->P48  P59->P50…P61->P51` (offset −10), **matching Stephen's physical
+     verification exactly**.
+3. **Steps completed this crossing.** A1.1 ✅ (the whole of §2f's ask). **No capture arm was run**,
+   per the brief — all four remain over cap.
+
+### What is still owed, and by whom
+
+| item | owner | why it did not run |
+|---|---|---|
+| **A1.2** — wires are non-affecting, both arms | bench | ⛔ **needs a card seated**; the sheet names *"every card in the agreed five-card set"*, which is **not enumerated anywhere in this run sheet**. The bench does not nominate a card. Not blocked by the DEBUG cap — it is a regression subset, not a capture arm. ~1_110 s per arm |
+| **A2.2 / A2.3 / A2.4 / A2.5** | container | every capture arm still over the 16 KB cap (18_077 / 19_268 / 18_511 / 19_635) |
+| **G2's seated-card half** (`CERTIFY_ROUTING`) | container, then bench | belongs to A2.3; **G2 is NOT closed by A1.1 alone** |
+| `check_debug_cap.sh` gate | container | punch-listed HIGH by the container in §2f |
+
+### ⭐ CONSEQUENCE FOR STEPHEN'S GATE
+
+His framing was: *"If A1.1/A1.2 come back clean, the arm-2 findings stand and we resume the defect
+work with confidence. If they don't, we just found the real cause of a week of confusing results."*
+
+**A1.1 came back clean.** The harness is therefore **not** the explanation for the arm-2 hangs, and
+those findings survive their first real challenge. **A1.2 is the remaining half**, and until it runs
+the gate is half-answered, not answered.
+
+### Still open, and NOT addressed by A1.1
+
+⚠ **The empty-socket `E_BAD_RESPONSE`** (13/14, then 12/12, then 8/10 — steady state, power-on
+position does not predict it). A1.1 measured MISO **driven**, where P48 followed cleanly at both
+levels. The anomaly is MISO **undriven**. **Different condition; still unexplained.**
+
+**NEXT CARD: none**
