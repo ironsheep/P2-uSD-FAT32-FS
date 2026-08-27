@@ -226,40 +226,49 @@ geometries and one seated card yields one arm** — so gate 1 completes over **t
 ⛔ **THE BENCH STILL NEVER NOMINATES A CARD.** This changes who *writes* the card into the sheet,
 not who *chooses* at the bench. A card that is not the named card remains a **hard stop**.
 
-### How every card is named from here — three fields, and all three are required
+### How every card is named from here — TWO fields
 
-| field | who it is for | why |
-|---|---|---|
-| **Printed label** | ⭐ **the person swapping the card** | They are holding a card under a lamp. They cannot read a serial. Transcribed from `DOCs/cards/CARD-LABELS.md`, which is the master |
-| **Serial (PSN)** | the transcript | Exact tracking. Identifies one *physical* card, which a label cannot |
-| **Physical mark** | the person, **when a label is ambiguous** | Where two cards in the drawer carry the *same* printed label, the label alone cannot pick one |
+**Stephen, 2026-08-27:** *"consider that violet attribution to be part of the label."* That closes
+it: where two retained units share one printed text, the mark is part of the label, so a label is
+unique by construction and **label + PSN is a complete specification.**
 
-⚠ **The printed capacity is NOT the reported capacity, and the sheet will not "correct" it.**
-`CARD-LABELS.md`: *"Capacity in the ID is the PRINTED capacity, which is not always the reported
-capacity."* A card labelled 8GB reporting 7GB is the right card. Do not treat the mismatch as a
-wrong-card stop.
+| field | who it is for |
+|---|---|
+| **Label — printed text, plus the mark where the print is shared** | ⭐ **the person swapping the card.** They are holding a card under a lamp and cannot read a serial |
+| **Serial (PSN)** | the transcript. Identifies one *physical* card, which print alone cannot |
 
-### ARM 1 — running now — Gigastone "Camera Plus" 64GB, VIOLET-MARKED
+⚠ **The mark says WHICH ONE, never WHICH KIND.** `CATALOG-PROCEDURE.md`, amended 2026-08-24:
+*"A VISUAL DISAMBIGUATOR AMONG IDENTICAL CARDS, AND NOTHING ELSE, EVER."* Never read violet as
+*catalogued*, *do-not-deploy*, or *safe to format*. Format eligibility comes from the no-format
+table and from nowhere else.
+
+⚠ **Printed capacity is not reported capacity, and the sheet will not "correct" it.** A card
+labelled 8GB reporting 7GB is the right card; the mismatch is not a wrong-card stop.
+
+### ✅ ARM 1 — COMPLETE, PASSED 561/0 on `d5ee20b` (session 97)
 
 | | |
 |---|---|
-| **Printed label** | `Gigastone "Camera Plus" microSD XC I, A1 V30 U3 64GB` |
-| ⛔ **Physical mark** | **VIOLET MARK.** Required — see below |
+| **Label** | `Gigastone "Camera Plus" microSD XC I, A1 V30 U3 64GB` **+ VIOLET MARK** — the mark is part of the label here, because the print is shared |
 | **Serial (PSN)** | `$0000_0F14` |
 | **Reports** | ASTC SDXC **58GB** — the label says 64GB. Expected |
 | **Format** | permitted |
 
-⛔⛔ **THIS LABEL IS NOT UNIQUE IN THE DRAWER.** `$0000_0E2F` is an unmarked twin carrying the
-**identical printed text**, and it is one of the four **NEVER FORMAT** cards. The violet mark is
-the only human-readable discriminator between a formattable card and one whose on-disk state is
-irreplaceable evidence. **Confirm the mark AND the PSN before any format arm.**
+⛔⛔ **THIS PRINTED TEXT IS SHARED BY TWO PHYSICAL CARDS.** `$0000_0E2F` is the unmarked twin, and
+it is one of the four **NEVER FORMAT** cards. **Confirm the mark AND the PSN before any format arm.**
+
+⚠ **The mark says WHICH ONE, not WHICH KIND.** Per `DOCs/cards/CATALOG-PROCEDURE.md`, amended by
+Stephen 2026-08-24: *"THE MARK IS NOT A STATUS SIGNAL AT ALL. IT IS A VISUAL DISAMBIGUATOR AMONG
+IDENTICAL CARDS, AND NOTHING ELSE, EVER."* One catalogued unit of a product gets **no** mark;
+two catalogued units get **one marked, one unmarked**. So do not read violet as *safe to format*,
+*catalogued*, or *do-not-deploy* — **that this particular unmarked twin must never be formatted is
+a fact from the no-format table, and the mark is only how you tell the two apart in your hand.**
 
 ### ⭐ ARM 2 — NEXT SEATING — Gigastone "10x High Endurance" 8GB
 
 | | |
 |---|---|
-| **Printed label** | `Gigastone 10x High Endurance 8GB MLC microSD HC I U1` |
-| **Physical mark** | none needed — this label is unique in the drawer |
+| **Label** | `Gigastone 10x High Endurance 8GB MLC microSD HC I U1` — **no mark**, and none is wanted: this print is unique in the drawer, and a mark is applied ONLY where there is ambiguity to resolve |
 | **Serial (PSN)** | `0001B9D5` |
 | **Reports** | SDHC **7GB**, SD 3.x rev0.0 — **the label says 8GB and the card says 7GB. This is the right card.** |
 | **Format** | permitted — not on the four-card no-format list |
@@ -1378,7 +1387,7 @@ the printed label is real information for most of the set and should be used.)*
 | Tier | Distinguishes | When |
 |---|---|---|
 | **Printed label** | Most of the set | Different products — use it |
-| **Violet mark** | Members of a look-alike pair | **Marked = catalogued, unmarked = record owed.** Already worked for the 32 GB Gigastone pair; extends to clone pairs unchanged |
+| **Violet mark** | Members of a look-alike pair | ⚠ **CORRECTED 2026-08-27:** this row read *"marked = catalogued, unmarked = record owed"*, which `CATALOG-PROCEDURE.md` **retracted on 2026-08-24**. The mark is a **visual disambiguator and nothing else** — *which of these two*, never *whether this one counts*. Where both twins are catalogued, the old reading marked a retained card as deployable, which is the failure the convention exists to prevent |
 | **CID / PSN** | Everything | **The roster check, every seating** |
 
 **The PSN check stays mandatory even when the label is obvious** — not because labels are

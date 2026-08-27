@@ -46,6 +46,26 @@ flattened; their line structure is unknown, not one line.
 **Capacity in the ID is the PRINTED capacity**, which is not always the reported
 capacity.
 
+**Where two retained units share one printed label, THE MARK IS PART OF THE LABEL.**
+Stephen, 2026-08-27: *"consider that violet attribution to be part of the label."*
+A printed transcription cannot be unique when two physical cards carry the same
+print, so for those products the label identity is **printed text + mark**, and
+`label + PSN` is a complete card specification with nothing further needed.
+
+- ⛔ **The mark never goes in `Printed`.** That field is a literal transcription of
+  what the manufacturer printed; a marker stroke is ours. It goes in a `Shared by`
+  line on the label entry, which is where label *identity* lives.
+- The mark's meaning is fixed and narrow — `CATALOG-PROCEDURE.md`, amended
+  2026-08-24: *"A VISUAL DISAMBIGUATOR AMONG IDENTICAL CARDS, AND NOTHING ELSE,
+  EVER."* One retained unit of a product carries **no** mark; two carry **one
+  marked, one unmarked**. It says *which of these two*, never *whether this one
+  counts*, and never anything about whether the card is safe to write or format.
+- ⚠ **A shared label whose entry has no `Shared by` line, or whose members' records
+  are silent on the mark, CANNOT be used to specify a card** — the run sheet must
+  fall back to naming the PSN and asking for the card to be identified at the
+  bench. A silent record is worse than either answer, because nothing distinguishes
+  *"this unit is unmarked"* from *"nobody recorded it."*
+
 **ID scheme:** `<brand>-<distinguishing product words>-<printed capacity>`, lower
 case, hyphenated. Where a later product is indistinguishable under that scheme,
 append a disambiguator when the second one is found.
