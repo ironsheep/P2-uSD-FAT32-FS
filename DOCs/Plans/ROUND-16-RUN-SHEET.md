@@ -1592,3 +1592,35 @@ geometry cost. Those two budgets are false-timeout generators independent of thi
 `run_test.sh` right now.** This lands with the queued baton-beat fix for the same file, the moment
 custody returns.
 
+
+---
+
+## 2e. ⛔⛔ A1.1's METHOD WAS NOT BUILDABLE — CORRECTED BEFORE YOU REACH IT
+
+**Read this before you build anything for A1.1. Task «#127» has been corrected; do not work from
+memory of the earlier text.**
+
+The task asked for **"all sixteen channels captured in 16-pin mode"** with **"NO CARD SEATED"**, and
+pre-registered transition counts of **exactly 17, 23, 31, 41**. ⛔ **That combination cannot be
+built**, and `SD_bus_capture.spin2` enforces the reason at compile time (`:317`):
+
+| arm | card | capture | measures |
+|---|---|---|---|
+| `-D HARNESS_CONTINUITY` | ⛔ **socket EMPTY** | **none at all** | **levels**, one driven pin at a time |
+| `-D CERTIFY_ROUTING` | **card REQUIRED** | 16-pin at base 48 | pad vs source, within-capture |
+
+They are **mutually exclusive**, and neither one alone is what the task described. ⚠ **The
+dangerous case is silent:** building `CERTIFY_ROUTING` by itself against an empty socket compiles
+clean, then dies at `initCardOnly` — costing the seating with nothing learned.
+
+**A1.1 is `-D HARNESS_CONTINUITY`, and nothing else.** It is the only arm that can drive **P58**,
+because with no card seated MISO has no other owner. Discrimination comes from **which pad follows
+which driven source**, not from a transition count — which separates a swap, an open, a short and a
+wrong-pad landing just as completely.
+
+⭐ **Report the P54 negative control as its own line, not just the four positives.** P54 has no
+mirror wire and must move no pad at all; that control is what catches an inverted or always-true
+test. A result that lists four passes and omits the control has not certified anything.
+
+⭐ **Gate G2 needs BOTH arms.** This one is the empty-socket half; the seated-card half is
+`CERTIFY_ROUTING` and belongs to **A2.3**, not here. Do not try to satisfy G2 in one seating.
