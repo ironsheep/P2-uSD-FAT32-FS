@@ -17070,3 +17070,31 @@ of 2.**
    hand-back after arm 1.
 
 **NEXT CARD: retain**
+
+## Addendum to session 97 — ARM 1'S GEOMETRY, asked for by sheet §2b
+
+The sheet is right that this was never on record for this card. **Measured, not assumed** —
+from the closing read-only audit of the arm-1 sweep itself
+(`tools/logs/SD_FAT32_audit_260827-141037.log`), so it describes the very filesystem the 561
+records ran against:
+
+```
+Card: 122138624 sectors (59638 MB)
+  Geometry:
+    Sectors/cluster:  64
+    Sectors/FAT:      14909
+    Total clusters:   1907821
+    Root cluster:     2
+[PASS] Sectors/cluster power of 2
+  Sectors/cluster: 64
+```
+
+**ARM 1 = 64 SECTORS/CLUSTER.** Reported twice in that transcript — the geometry block and the
+VBR check — and the partition figures corroborate it (start 8192, size 122_130_432 sectors).
+
+**Per §2b's branch, arm 1 ≠ 8 sec/clus**, so the pair does not collide and arm 2 is the
+Gigastone "10x High Endurance" 8GB as scheduled. The Amazon Basics fallback is not needed.
+
+⚠ The 64 sec/clus figure previously on record came from the **Amazon Basics** card; this is the
+first time the violet-marked `Gigastone "Camera Plus" … 64GB` has had its own geometry recorded.
+They agree, but they are now two independent observations rather than one assumed to carry.
