@@ -17517,3 +17517,58 @@ cause, and it has not spoken.
 
 ⚠ **Sample size is 5.** This is a real effect at 3/5 and 2/5, not a characterised distribution. No
 claim is made about the ratio.
+
+## A1.1 re-run — ⛔ THE SILENCE IS DETERMINISTIC, 2 of 2
+
+Confirming re-run per §4.1, taken **after** Stephen power-cycled the rail and physically verified
+the harness wiring (`P61→P51, P60→P50, P59→P49, P58→P48`, matching the sheet).
+
+| | first run | re-run |
+|---|---|---|
+| start / end | 16:48:13 → 16:50:21 | 16:55:08 → 16:57:09 |
+| log size | **1_141 bytes** | **1_141 bytes** |
+| program output | **none** | **none** |
+| exit | timeout | timeout (3) |
+
+**Byte-identical null across a power cycle and a wiring verification.** The instrument is *mute*,
+not flaky. Its `go()` banner is unconditional and precedes every self-test, so it is not reaching
+its own first statement.
+
+⛔ **A1.1 therefore still returns NO evidence about the harness**, and it is the only arm that can
+drive P58 — an empty socket is the one condition where MISO has no other owner. The arm-2 findings
+remain neither vindicated nor overturned.
+
+## ⭐⭐ THE EMPTY SOCKET'S STEADY STATE IS `E_BAD_RESPONSE`, NOT `E_NO_CARD`
+
+**Stephen's follow-up hypothesis:** *"if power on effect then maybe this proves our boot process
+leaves signal remnants?"* — tested by dense sampling inside one power cycle, no actuation between
+samples. Socket empty throughout.
+
+**Late regime, t0+4 min to t0+5.5 min: `-3` × 12, UNBROKEN.**
+
+| regime | samples | result |
+|---|---|---|
+| cycle #1, first probe (16:48:05) | 1 | `-8` |
+| cycle #2, 16:54:14–16:54:46 | 4 | `-3`, `-3`, `-3`, **`-8`** |
+| **cycle #2, t0+4→+5.5 min (16:57:39–16:58:33)** | **12** | **`-3` × 12** |
+
+⭐⭐ **13 of 14 empty-socket probes return `E_BAD_RESPONSE` — "unexpected response from card."**
+`E_NO_CARD` (`-8`, documented as *"MISO idle during CMD0 probe"*) is the **outlier**, and both of
+its occurrences sit near a power-on.
+
+### ⛔ THIS INVERTS THE DECAY READING RATHER THAN SUPPORTING IT
+
+A decaying boot remnant predicts the late regime settling **toward** `E_NO_CARD` — MISO going idle
+once the remnant dissipates. **It does the opposite:** the late regime is uniformly *"a card
+answered."* Whatever MISO is doing with an empty socket does not fade with time on this rail; if
+anything the `-8`s cluster near power-on and the steady state is the card-shaped response.
+
+⚠ **What is NOT established.** Whether `-8` is genuinely a power-on state that settles into `-3`
+is untested — every sample above t0+1 min comes from a single power cycle, and the two `-8`s are
+one sample each. **The early limb requires a power cycle, which is Stephen's actuation**, and he
+proposed it himself: *"we should run dense sample after i power cycle board too?"* The identify
+binary is pre-built (38_946 B) so the first post-power-on probe is download-only.
+
+⛔ **No mechanism is proposed.** *(Project rule: no speculative mechanism without P2KB backing or a
+factual code reading.)* What is measured: the empty-socket probe is **not** reliably reporting an
+empty socket, and this is the same MISO line the harness stubs at P58→P48.
