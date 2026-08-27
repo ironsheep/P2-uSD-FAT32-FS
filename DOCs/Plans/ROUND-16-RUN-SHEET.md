@@ -293,6 +293,95 @@ from this Gigastone. Nobody has recorded what geometry `$0000_0F14` formats to.
 **Hand back after arm 1 either way.** The card swap is Stephen's, and he needs the geometry number
 to know which card he is being asked for.
 
+## 2c. ⛔ ARM 2 DIAGNOSTIC — DISCRIMINATE BEFORE ANYONE FIXES ANYTHING
+
+**Your arm-2 hand-back was read in full, including both transcript anomalies. Nothing is
+attributed yet, and this block exists to make attribution possible rather than to guess.**
+
+⛔ **DO NOT CHANGE THE DRIVER.** Every step below is a measurement. The card stays as you left it —
+**the one lost cluster is evidence and the sweep-start fsck reclaims it as routine.**
+
+⛔ **Card: retain the Gigastone 10x High Endurance 8GB** (`Gigastone 10x High Endurance 8GB MLC
+microSD HC I U1`, PSN `$0001_B9D5`, no mark). Every step needs the 4 KB geometry.
+
+### D1 — IS IT STUCK, OR ONLY SLOW? Run this first; it can retire the word "stuck"
+
+A timeout proves *longer than the budget*, never *infinite* — and the suites that PASSED on arm 2
+ran **1.4×** slower than arm 1, so a large constant is already in evidence.
+
+```bash
+./run_test.sh ../src/regression-tests/SD_RT_read_write_tests.spin2 -t 1800
+```
+
+**HARVEST: the wall time, and whether it COMPLETES.** If it completes at, say, 700 s, then nothing
+is hung, the finding becomes a performance cliff, and hypotheses 3 and 4 die on the spot. If it
+still runs out at 1800 s, "stuck" is earned rather than assumed.
+
+⚠ **Report the elapsed time even on a timeout** — 1800 s of silence and 1800 s of steady progress
+are different findings, and the pass/fail column hides both.
+
+### D2 — IS IT THE GEOMETRY, OR THE ACCUMULATED VOLUME STATE?
+
+⭐ **The sharpest lead you handed back, and there is a discrepancy in it worth naming.** `seek`
+timed out in-sweep at >121 s, then passed standalone **38/38 in 17 s** — and the standalone run
+happened *after* the sweep, so the volume was, if anything, dirtier. Same card, same geometry, same
+binary, **7× apart**. Something about sweep context matters and it is not simply "a dirtier card".
+
+⛔ **There is no `--only` switch.** The script offers `--from <name>` (resume from a suite,
+substring match) and `run_test.sh` for a single suite. Do not invent a flag.
+
+**Measure the volume state instead of assuming it** — that is what turns this from a guess into a
+discriminator. Before **each** run below, capture a read-only audit so fragmentation is *observed*:
+
+```bash
+# state BEFORE, every time -- read-only, safe
+./run_test.sh ../src/UTILS/SD_FAT32_fsck.spin2          # or the project's read-only audit path
+# then the run under test
+./run_test.sh ../src/regression-tests/SD_RT_read_write_tests.spin2 -t 1800
+```
+
+Three cells, in this order:
+
+| # | volume state | run | what a hang here means |
+|---|---|---|---|
+| **a** | **freshly formatted** | `read_write` standalone | hangs even on a clean 4 KB volume → granularity alone is enough; fragmentation is not required |
+| **b** | as left by (a) | `read_write` standalone again | a pass in (a) and a hang in (b) → **the suite fragments its own volume** and the trigger is accumulated state |
+| **c** | as left by (b) | `--from read_write` | reproduces the sweep context; if only this hangs, the trigger is something the sweep does that a standalone run does not |
+
+**HARVEST for each cell: the audit's free/fragmentation figures, the wall time, and pass/fail.**
+⚠ **The audit numbers are the point** — the timings alone cannot tell a fragmented volume from a
+clean one, and that distinction is the entire question.
+
+⛔ Formatting is permitted on this card. It is **not** `$0000_0E2F`.
+
+### D3 — IS THE TRANSCRIPT CORRUPTION EVEN A DRIVER SYMPTOM?
+
+⚠ **Do not reason from the binary log until this is excluded.** It began **immediately after Test
+#10 launched Cogs 2/3/4**, and `DEBUG` output from concurrent cogs is **not serialized** — so
+interleaved bytes are the ordinary explanation, not memory corruption. `seek`'s ~100-digit test
+number may be the same effect.
+
+Re-run `multicog` standalone with `-t 600`, and **`file` the log** before reading it — your own
+finding, and it is now sheet policy: *a log containing NULs reads as EMPTY to macOS `grep`, so a
+silent log must be `file`d before it is believed.*
+
+**HARVEST:** whether corruption recurs, and whether it always begins at the multi-cog launch. If it
+tracks cog count rather than filesystem activity, it is a debug-transport artifact and belongs in a
+separate finding from the hangs.
+
+### D4 — WAS MEMORY ACTUALLY CORRUPTED? The driver already answers this
+
+The worker cog carries `cog_stack_guard` ($CC sentinels) and `checkStackGuard()` runs after every
+`send_command()`. **Report whether any hanging suite reported a guard violation before it stopped.**
+A clean guard across all four largely retires the memory-corruption reading; a violation would
+promote it to the primary finding and change everything downstream.
+
+### What comes back
+
+One hand-back with all four results. ⛔ **Do not attribute and do not fix** — D1 alone may redefine
+the problem, and a fix authored against the wrong reading is worse than no fix. If a §4 hard stop
+fires, it interrupts as always.
+
 ## 2. What changed since you last ran
 
 Six tasks landed. **Five of them touch the driver.**
