@@ -1118,9 +1118,7 @@ diagnosing the wrong thing.
 | `debugGetFatSec() : sector` | FAT start sector |
 | `debugGetSecPerFat() : count` | Sectors per FAT |
 | `debugDumpRootDir()` | Print root entries to debug |
-| `debugZeroRootSector() : result` | Zero the FIRST root sector only; leaks the erased entries' chains (destructive) |
 | `debugReadSectorSlow(sector, pBuf) : result` | Byte-by-byte read (no streamer) |
-| `debugEraseBlock(start_sector) : result` | Erase one erase-block region via CMD32/33/38 |
 | `debugGetReadSectorDiag(...)` | Last readSector diagnostic data |
 | `debugGetReadSectorDiagExt(...)` | Extended diagnostic data |
 | `displaySector()` | Hex dump of sector buffer |
@@ -1144,6 +1142,15 @@ genuine one: same error code, same cache invalidation, same diagnostic counters.
 | `setTestMaxClusters(max)` | Set artificial cluster limit (disk-full testing) |
 | `getTestErrorCount() : count` | Count of injected test errors triggered |
 | `clearTestErrors()` | Reset all injection state, leaving no residue |
+
+**Destructive card operations.** Same flag, and for the same reason. These two do not
+make an operation fail -- they succeed, and the card's contents go with them. They were
+behind `SD_INCLUDE_DEBUG` until v1.8.0.
+
+| Method | Description |
+|--------|-------------|
+| `debugZeroRootSector() : result` | Zero the FIRST root sector only; leaks the erased entries' chains (destructive) |
+| `debugEraseBlock(start_sector) : result` | Erase one erase-block region via CMD32/33/38 |
 
 ### SD_INCLUDE_DEFRAG
 

@@ -69,6 +69,16 @@ behave alike, and high-speed mode can be left without stranding the card.
   change. A production build no longer compiles the knobs at all, so it also no longer
   carries the branches that read them.
 
+- **The two destructive debug methods moved to `SD_INCLUDE_TEST_HOOKS`.**
+  `debugZeroRootSector()` zeroes the first root-directory sector and `debugEraseBlock()`
+  erases a region of the card; both were reachable from `SD_INCLUDE_DEBUG`, which is a
+  build you may reasonably ship. They now need `SD_INCLUDE_TEST_HOOKS`, the same flag as
+  the fault-injection hooks and for the same reason — a shipped product has no business
+  being able to ask for either. A program that calls one of them needs to add
+  `#pragma exportdef SD_INCLUDE_TEST_HOOKS`; a program using `SD_INCLUDE_ALL` needs no
+  change. `eraseBlockSectors()`, which only reports the card's erase-block size, is
+  unaffected and remains available in every build.
+
 - **`debugSetPreEdgeThreshold()` was removed.** The auto-mode threshold it set is now a
   fixed constant with the same value it always defaulted to, so the driver behaves
   identically. `debugSetSampleMode(0)` and `debugSetSampleMode(1)` force the sample edge

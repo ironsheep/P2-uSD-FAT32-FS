@@ -1614,7 +1614,6 @@ For driver development, debugging, and regression testing. Includes CRC diagnost
 | `debugGetFatSec()` | FAT start sector number |
 | `debugGetSecPerFat()` | Sectors per FAT |
 | `debugDumpRootDir()` | Print root directory entries to debug |
-| `debugZeroRootSector()` | Zero the FIRST root sector only; entries in later root sectors survive and the erased entries' clusters are leaked. Run `SD_FAT32_fsck` after, or `SD_format_card` for a clean card. |
 | `debugReadSectorSlow(sector, buffer)` | Byte-by-byte read without streamer |
 | `getWriteDiag()` | Last writeSector diagnostic (returns 4 values: result_code, r1_resp, data_resp, sector_num) |
 | `debugGetReadSectorDiag(...)` | Last readSector diagnostic data (8 params) |
@@ -1647,6 +1646,16 @@ cache invalidation, same diagnostic counters.
 A read failure fires only when the driver actually reads the sector -- a cache hit
 is not a card access, so there is nothing to fail. Only the single-block paths are
 injected; raw multi-block transfers (CMD18/CMD25) are not.
+
+The same flag carries the two **destructive card operations**. These do not make an
+operation fail -- they succeed, and the card's contents go with them, which is the same
+reason they have no place in a shipped build. They were reachable from
+`SD_INCLUDE_DEBUG` until v1.8.0.
+
+| Method | Description |
+|--------|-------------|
+| `debugZeroRootSector()` | Zero the FIRST root sector only; entries in later root sectors survive and the erased entries' clusters are leaked. Run `SD_FAT32_fsck` after, or `SD_format_card` for a clean card. |
+| `debugEraseBlock(start_sector)` | Erase one erase-block-sized region via CMD32/33/38. `eraseBlockSectors()` reports the size; it is a plain getter and needs no flag. |
 
 ---
 

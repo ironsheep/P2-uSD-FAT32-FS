@@ -25,13 +25,15 @@ Feature flags are declared in your **top-level application file** (the file that
 | `SD_INCLUDE_REGISTERS` | Card register access: CID, CSD, SCR, SD Status | Utility | ~3 KB |
 | `SD_INCLUDE_DEBUG` | Debug/diagnostic methods and CRC error getters — **observation only** | Diagnostic | ~8 KB |
 | `SD_INCLUDE_INSTRUMENT` | Characterization knobs: sample edge, streamer phase, busy limits, CMD13 policy, speed ceiling — **these change what the driver does** | Diagnostic | ~0.6 KB |
-| `SD_INCLUDE_TEST_HOOKS` | Fault injection: make a named sector's read or write fail on purpose | Test | <1 KB |
+| `SD_INCLUDE_TEST_HOOKS` | Fault injection (make a named sector's read or write fail on purpose) **and the destructive card operations**: `debugZeroRootSector()`, `debugEraseBlock()` | Test | ~1 KB |
 | `SD_INCLUDE_STACK_CHECK` | Worker cog stack depth measurement | Diagnostic | ~1 KB |
 | `SD_INCLUDE_ALL` | Convenience: enables all of the above except STACK_CHECK | All | ~16 KB |
 
 **Application** flags add user-facing capabilities to your program. **Utility** flags support standalone tools (format, benchmark, card characterization). **Diagnostic** flags are for development and debugging. The **Test** flag is for the regression suites and belongs in no shipped program.
 
 `SD_INCLUDE_TEST_HOOKS` is enabled by `SD_INCLUDE_ALL` but deliberately **not** by `SD_INCLUDE_DEBUG`. A debug build is a legitimate thing to ship -- diagnostic getters are how you get field data back from a card that misbehaves in the wild. The test hooks are not: they include methods whose whole purpose is to corrupt the next write, and a shipped product has no business being able to do that on request. Keeping them on their own flag means turning on field diagnostics never turns on fault injection.
+
+The same flag carries the two **destructive card operations**, `debugZeroRootSector()` and `debugEraseBlock()`. They do not make an operation fail -- they *succeed*, and take the card's contents with them. The objection is word-for-word the one above, with a strictly larger blast radius, so they answer to the same flag. They were behind `SD_INCLUDE_DEBUG` until v1.8.0; a program that calls either needs `#pragma exportdef SD_INCLUDE_TEST_HOOKS`, and one already using `SD_INCLUDE_ALL` needs no change.
 
 ### Which flag does a method go behind? — the observe / alter / break test
 
@@ -43,10 +45,13 @@ axis, and the axis is *what a build carrying this flag is safe to do*:
 |---|---|---|
 | `SD_INCLUDE_DEBUG` | **observes** — reports state the driver already computes | **Yes.** This is how field data comes back from a card misbehaving in the wild |
 | `SD_INCLUDE_INSTRUMENT` | **alters** — changes what the driver does, or reconfigures hardware | **No.** Characterization only |
-| `SD_INCLUDE_TEST_HOOKS` | **breaks** — makes a named operation fail on purpose | **Never.** Regression suites only |
+| `SD_INCLUDE_TEST_HOOKS` | **breaks** — makes a named operation fail on purpose, *or* destroys card contents on request | **Never.** Regression suites and destructive probes only |
 
-**Apply it as two questions, in order:**
+**Apply it as three questions, in order:**
 
+0. **Does the method destroy card contents, or make an operation fail, on request?** Erasing a
+   region, zeroing a directory sector, arming an injected read or write failure — all belong to
+   a build a product must never be. → `SD_INCLUDE_TEST_HOOKS`.
 1. **Does the method change what the driver does?** Setting a knob, reconfiguring a smart pin,
    disabling a production rule, lifting a ceiling — all *alter*. → `SD_INCLUDE_INSTRUMENT`.
 2. **If it only observes: does the state it reads exist in a build without the instrument flag?**
@@ -78,9 +83,44 @@ Four `debugGet*` methods went the other way for the same reason applied honestly
 `debugGetBusyPollLimit` each read a variable that only exists in an instrumented build, so
 question 2 answers *no* and they move.
 
+**Why "destroys" is a second entry on the third row and not a fourth flag.** Fault injection
+*breaks* — it makes a named operation fail. `debugEraseBlock()` and `debugZeroRootSector()` do the
+opposite: they **succeed**, and the card's contents are gone. Read literally, the third row did not
+cover them, which is why they sat on `SD_INCLUDE_DEBUG` until v1.8.0. But the axis is not really
+*how* the method misbehaves; the shippability column is the axis, and it asks **what a build
+carrying this flag is safe to do**. On that question the two are identical: a shipped product has
+no business being able to ask for either, and the destructive pair is the larger blast radius of
+the two. Minting a fourth symbol needs evidence of a coherent collection to hold — two methods and
+one worker-side helper is not that, and a flag nothing ships is not made safer by being split in
+half. So the third row reads *breaks **or** destroys*, and the flag stays one flag. If a genuine
+collection of destructive operations ever accumulates, that is the evidence, and this paragraph is
+the place the split gets argued.
+
 ⛔ **Do not place a method by which `#ifdef` block it currently falls inside.** File position
 records where someone once put it; the test above records what it is. Where the two disagree, the
 test wins and the block boundary moves.
+
+### ⭐ `SD_INCLUDE_TEST_HOOKS` stands alone — and until v1.8.0 it did not
+
+Every method behind this flag — the twelve fault-injection `setTest*`/`getTest*` methods and the
+two destructive operations — compiles from `SD_INCLUDE_TEST_HOOKS` **by itself**, with no other
+flag set.
+
+**That was not true before v1.8.0, and the failure is worth recording because nothing could see
+it.** The fault-injection block was physically nested inside the `SD_INCLUDE_DEBUG` region while
+its own section marker read `[SD_INCLUDE_TEST_HOOKS]`. A `TEST_HOOKS`-only build therefore compiled
+**none** of it: the marker named one flag and the enclosing `#ifdef` enforced another. No check
+caught it and no build failed, because **every consumer that exports `TEST_HOOKS` also exports
+`SD_INCLUDE_ALL`** — so the broken combination was one nobody had ever built.
+
+It surfaced only when the destructive operations were moved here and gated on `TEST_HOOKS` alone:
+the two halves of one flag then behaved differently. Measured both ways before and after — a
+`TEST_HOOKS`-only top-level calling `setTestForceReadError`, `setTestFailSector`, `clearTestErrors`,
+`debugEraseBlock` and `debugZeroRootSector` now compiles, and a `DEBUG`-only build is unchanged.
+
+⛔ **The general lesson, and it applies to every flag here:** a section marker is a comment. The
+`#ifdef` that encloses it is the truth. Where a block's marker and its enclosing gate disagree, the
+gate wins silently — and a flag combination nobody builds is a flag combination nobody tests.
 
 ### Flag Dependencies
 
@@ -444,7 +484,9 @@ The driver is organized into numbered sections. Optional features occupy their o
 | Section 8: Raw Sector Access | `SD_INCLUDE_RAW` | `initCardOnly()`, `readSectors()`, `writeSectors()`, `cardSizeSectors()` |
 | Section 9: Card Registers | `SD_INCLUDE_REGISTERS` | `readCIDRaw()`, `readCSDRaw()`, `readSCRRaw()`, `readSDStatusRaw()`, `getReadTimeout()`, `getWriteTimeout()`, `getCardMaxSpeed()` |
 | Section 10: Speed Control | `SD_INCLUDE_SPEED` | `attemptHighSpeed()`, `checkHighSpeedCapability()`, `setSPISpeed()`, `isHighSpeedActive()` |
-| Section 11: Debug / Diagnostics | `SD_INCLUDE_DEBUG` | `getReadDiag()`, `getWriteDiag()`, `getCRCDiag()`, `debugSlowRead()`, `debugZeroRootSector()` |
+| Section 11: Debug / Diagnostics | `SD_INCLUDE_DEBUG` | `getReadDiag()`, `getWriteDiag()`, `getCRCDiag()`, `debugReadSectorSlow()` |
+| Section 12: Fault injection | `SD_INCLUDE_TEST_HOOKS` | `setTestFailSector()`, `setTestForceReadError()`, `setTestForceWriteError()`, `clearTestErrors()` |
+| Section 13: Destructive card operations | `SD_INCLUDE_TEST_HOOKS` | `debugZeroRootSector()`, `debugEraseBlock()` |
 
 If a flag is not defined, calling any of its methods causes a **linker error** at compile time. There is no silent failure -- you get a clear "method not found" message pointing you to the missing feature flag.
 
@@ -528,7 +570,7 @@ These are two different mechanisms that are easily confused:
 | `SD_INCLUDE_DEBUG` | Whether debug **API methods** are compiled into the driver | Feature flag (compile-time) |
 | `DEBUG_MASK` | Which `debug[CH_xxx]()` **print statements** compile | Driver-internal constant |
 
-You can (and typically do) enable `SD_INCLUDE_DEBUG` while leaving `DEBUG_MASK = 0` in the driver. This gives you access to the debug API (diagnostic getters, CRC diagnostic counters) without enabling the driver's hundreds of internal debug print statements. The fault-injection hooks are not part of that API -- they live behind `SD_INCLUDE_TEST_HOOKS`.
+You can (and typically do) enable `SD_INCLUDE_DEBUG` while leaving `DEBUG_MASK = 0` in the driver. This gives you access to the debug API (diagnostic getters, CRC diagnostic counters) without enabling the driver's hundreds of internal debug print statements. The fault-injection hooks and the destructive card operations are not part of that API -- they live behind `SD_INCLUDE_TEST_HOOKS`.
 
 ### Selective Debug Output with DEBUG_MASK (v1.3.2+)
 

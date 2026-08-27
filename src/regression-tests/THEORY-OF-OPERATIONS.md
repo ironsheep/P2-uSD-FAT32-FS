@@ -1214,7 +1214,7 @@ This matrix maps every public driver API method to the test file(s) that exercis
 | `setCRCValidation()` | **Y** | Enable/disable toggle |
 | `getWriteDiag()` | | Debug-only; tested manually |
 | `debugDumpRootDir()` | | Debug utility — not testable |
-| `debugZeroRootSector()` | | Debug-only; deliberately not called by any suite (zeroes one sector, leaks chains) |
+| `debugZeroRootSector()` | | `SD_INCLUDE_TEST_HOOKS`; deliberately not called by any suite (zeroes one sector, leaks chains) |
 
 ---
 

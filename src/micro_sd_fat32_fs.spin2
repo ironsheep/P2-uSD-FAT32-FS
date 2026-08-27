@@ -35,7 +35,8 @@
 '   per-suite stack-watermark line in isp_rt_utilities. Release builds never define it.
 '
 '   Test features:
-'   #pragma exportdef SD_INCLUDE_TEST_HOOKS ' Fault injection: make sector I/O fail on purpose
+'   #pragma exportdef SD_INCLUDE_TEST_HOOKS ' Fault injection (BREAK) + destructive card
+'                                           '   operations (DESTROY) -- never shippable
 '
 '   SD_INCLUDE_INSTRUMENT is the middle of three points on one axis: DEBUG methods
 '   OBSERVE state the driver already computes and are safe to ship; INSTRUMENT methods
@@ -48,7 +49,10 @@
 '   SD_INCLUDE_TEST_HOOKS is deliberately NOT implied by SD_INCLUDE_DEBUG. A debug
 '   build is a legitimate production-diagnostic build that a user may ship enabled;
 '   the injection hooks include methods that corrupt a write on purpose and have no
-'   place in a shipped product. Only SD_INCLUDE_ALL turns them on.
+'   place in a shipped product. Only SD_INCLUDE_ALL turns them on. The same flag
+'   carries the destructive card operations -- debugZeroRootSector() and
+'   debugEraseBlock() -- which do not fail an operation, they SUCCEED and take the
+'   card's contents with them. Same objection, larger blast radius, same flag.
 '
 '   OBJ
 '       sd : "micro_sd_fat32_fs"
@@ -263,14 +267,14 @@ CON ' command codes for worker cog
   CMD_MOVEFILE             = 17                                               ' Move file: param0=name, param1=dest folder
 #ifdef SD_INCLUDE_DEBUG
   CMD_DEBUG_SLOW_READ      = 25                                               ' DEBUG: Byte-by-byte sector read (no streamer)
-  CMD_DEBUG_ZERO_ROOT_SEC  = 26                                               ' DEBUG: Zero the FIRST root-directory sector only (leaks chains)
-  CMD_DEBUG_ERASE_BLOCK    = 42                                               ' DEBUG: Erase one erase-block region: param0=start_sector
 #endif
 #ifdef SD_INCLUDE_STACK_CHECK
   CMD_STACK_DEPTH          = 50                                               ' DIAG: Report stack depth used
 #endif
 #ifdef SD_INCLUDE_TEST_HOOKS
   CMD_TEST_INVAL_CACHES    = 51                                               ' TEST: Drop all three sector-cache tags (no I/O)
+  CMD_DEBUG_ZERO_ROOT_SEC  = 26                                               ' TEST: Zero the FIRST root-directory sector only (leaks chains)
+  CMD_DEBUG_ERASE_BLOCK    = 42                                               ' TEST: Erase one erase-block region: param0=start_sector
 #endif
 
   CMD_READ_SECTOR_RAW      = 20                                               ' Raw single sector read: param0=sector, param1=buffer ptr (infrastructure - used across multiple feature flags)
@@ -1209,10 +1213,15 @@ DAT  ' ---- Singleton Control ----
         msg_cmd16_stale         BYTE "CMD16 (stale R1 bits, no fatal error) - block length probably set", 0
         msg_cmd16_accepted      BYTE "CMD16 ACCEPTED - SDSC block length pinned to 512", 0
 
-        ' do_erase_block CMD outcome labels (consolidated end-of-method emit)
+#ifdef SD_INCLUDE_TEST_HOOKS
+        ' do_erase_block CMD outcome labels (consolidated end-of-method emit).
+        ' Gated with the method that reads them -- do_erase_block is destructive
+        ' and lives behind SD_INCLUDE_TEST_HOOKS, so these labels are unreferenced
+        ' in every other build.
         msg_erase_no_resp       BYTE "R1 NEVER ARRIVED (cmd() timed out)", 0
         msg_erase_fatal         BYTE "fatal R1 bits", 0
         msg_erase_busy          BYTE "busy timeout after CMD38", 0
+#endif
 
         ' writeSectors per-block / post-loop outcome labels
         msg_ws_cmd25_no_resp    BYTE "CMD25 R1 NEVER ARRIVED (cmd() timed out)", 0
@@ -3542,6 +3551,14 @@ PUB debugSetAlignFloorRuleEnabled(enabled)
 
 #ifdef SD_INCLUDE_DEBUG
 
+#endif                                                  ' SD_INCLUDE_DEBUG (closed: fault injection is a SIBLING, not a nested block)
+
+' *** TEST_HOOKS STANDS ALONE. *** The block below used to sit INSIDE the
+' SD_INCLUDE_DEBUG region, so a TEST_HOOKS-only build compiled none of it -- the
+' section marker claimed one flag and the enclosing #ifdef enforced another. It was
+' invisible because every consumer that exports TEST_HOOKS also exports DEBUG.
+' Closing DEBUG here makes the flag mean what the guide says it means.
+
 CON ' ---- Fault injection [SD_INCLUDE_TEST_HOOKS] ----
 
 #ifdef SD_INCLUDE_TEST_HOOKS
@@ -3721,6 +3738,8 @@ PUB clearTestErrors()
 
 #endif                                                  ' SD_INCLUDE_TEST_HOOKS (fault injection)
 
+#ifdef SD_INCLUDE_DEBUG
+
 PUB debugGetRootSec() : sector
 '' DEBUG: Return root_sec for diagnostic.
 ''
@@ -3756,32 +3775,6 @@ PUB debugGetSecPerFat() : count
 
   count := sec_per_fat
 
-PUB debugZeroRootSector() : status
-'' DEBUG: Zero the FIRST sector of the root directory. Diagnostic sledgehammer for
-'' a root directory too corrupt to enumerate -- it does NOT delete all files.
-''
-'' Exactly what it does, and does not do:
-''   - Zeroes ONLY root_sec, the first root-directory sector (16 entries).
-''     Entries in the second and later root sectors are left physically intact.
-''   - Frees NO cluster chains. Every entry it erases leaks its whole chain: that
-''     space becomes lost clusters and no deleteFile() will ever return it.
-''   - Leaves those intact later entries UNREACHABLE. Zeroing entry 0 writes a
-''     FAT32 end-of-directory marker, so every conforming scan -- dir(),
-''     openDirectory(), SD_FAT32_audit, and any host OS -- stops before it gets to
-''     them. They are still on the card and gone as far as any tool is concerned.
-''
-'' So this is a one-way door for the whole root directory, not just the 16 entries
-'' it overwrites. SD_FAT32_fsck will reclaim the leaked clusters, but "leaked"
-'' includes the unreachable survivors' clusters -- their data goes too, and the
-'' entries themselves stay on the card where they can resurface once the root
-'' refills past 16 entries. Treat a card as scratch after this call: SD_format_card
-'' is the way back to a genuinely clean one. To delete everything, format -- there
-'' is no delete-all in this driver.
-''
-'' @returns status - 0 on success, -1 on error
-
-  status := send_command(CMD_DEBUG_ZERO_ROOT_SEC, 0, 0, 0, 0)
-
 PUB debugReadSectorSlow(sector, p_buffer) : status
 '' DEBUG: Read sector byte-by-byte (no streamer) - for comparison with streamer.
 '' This is SLOW but useful for debugging streamer issues.
@@ -3796,27 +3789,6 @@ PUB debugReadSectorSlow(sector, p_buffer) : status
 '' @returns status - 0 on success, -1 on timeout/error
 
   status := send_command(CMD_DEBUG_SLOW_READ, sector, p_buffer, 0, 0)
-
-PUB debugEraseBlock(start_sector) : status
-'' DIAGNOSTIC ONLY: Erase one erase-block region starting at start_sector.
-''
-'' Sequence: CMD32 (ERASE_WR_BLK_START_ADDR), CMD33 (ERASE_WR_BLK_END_ADDR),
-'' CMD38 (ERASE), then waits for busy completion. End address is computed as
-'' start_sector + eraseBlockSectors() - 1 so exactly one erase block is erased.
-''
-'' Used by erase-then-write recovery tests (Phase D3 of macca diagnostic) to
-'' distinguish "card flash is recoverable" from "card flash is failing."
-''
-'' Production code MUST NOT call this. The SD spec discourages explicit erase
-'' for normal block writes - the controller handles erase internally on RMW.
-'' Misuse can corrupt the FAT32 filesystem if start_sector falls within
-'' filesystem-occupied space.
-''
-'' @param start_sector - First sector of the erase block (caller responsible
-''                       for erase-block alignment; no alignment check is done)
-'' @returns status - 0 on success, negative error code on timeout/IO error
-
-  status := send_command(CMD_DEBUG_ERASE_BLOCK, start_sector, 0, 0, 0)
 
 PUB debugGetReadSectorDiag(p_sector, p_buftype, p_token, p_b0, p_b1, p_b2, p_b3, p_pbuf)
 '' DEBUG: Get readSector diagnostic data - copies diagnostic data from last readSector call.
@@ -3938,7 +3910,78 @@ PUB displayFAT(cluster) | fat_sector, local_buf[128]
     bytemove(@buf, @local_buf, SECTOR_SIZE)             ' Copy to buf for displaySector()
     displaySector()
 
-#endif
+#endif                                                  ' SD_INCLUDE_DEBUG
+
+CON ' ---- Destructive card operations [SD_INCLUDE_TEST_HOOKS] ----
+
+' These two methods do not observe and do not merely alter: they DESTROY card
+' contents on request, and they succeed doing it. That is the same objection the
+' fault-injection hooks answer to -- a shipped product has no business being able
+' to ask for it -- with a strictly larger blast radius, so they sit on the same
+' flag rather than on a new one. Gated on SD_INCLUDE_TEST_HOOKS alone (not nested
+' inside SD_INCLUDE_DEBUG), so a debug build never carries them.
+' Placement rule: DOCs/CONDITIONAL-COMPILATION-GUIDE.md, observe/alter/break test.
+
+#ifdef SD_INCLUDE_TEST_HOOKS
+
+PUB debugZeroRootSector() : status
+'' DESTRUCTIVE [SD_INCLUDE_TEST_HOOKS]: Zero the FIRST sector of the root directory.
+'' Diagnostic sledgehammer for a root directory too corrupt to enumerate -- it does
+'' NOT delete all files.
+''
+'' This needs SD_INCLUDE_TEST_HOOKS, which SD_INCLUDE_DEBUG deliberately does NOT
+'' imply. A debug build is a legitimate thing to ship; a build that can destroy the
+'' root directory on request is not - see the header note.
+''
+'' Exactly what it does, and does not do:
+''   - Zeroes ONLY root_sec, the first root-directory sector (16 entries).
+''     Entries in the second and later root sectors are left physically intact.
+''   - Frees NO cluster chains. Every entry it erases leaks its whole chain: that
+''     space becomes lost clusters and no deleteFile() will ever return it.
+''   - Leaves those intact later entries UNREACHABLE. Zeroing entry 0 writes a
+''     FAT32 end-of-directory marker, so every conforming scan -- dir(),
+''     openDirectory(), SD_FAT32_audit, and any host OS -- stops before it gets to
+''     them. They are still on the card and gone as far as any tool is concerned.
+''
+'' So this is a one-way door for the whole root directory, not just the 16 entries
+'' it overwrites. SD_FAT32_fsck will reclaim the leaked clusters, but "leaked"
+'' includes the unreachable survivors' clusters -- their data goes too, and the
+'' entries themselves stay on the card where they can resurface once the root
+'' refills past 16 entries. Treat a card as scratch after this call: SD_format_card
+'' is the way back to a genuinely clean one. To delete everything, format -- there
+'' is no delete-all in this driver.
+''
+'' @returns status - 0 on success, -1 on error
+
+  status := send_command(CMD_DEBUG_ZERO_ROOT_SEC, 0, 0, 0, 0)
+
+PUB debugEraseBlock(start_sector) : status
+'' DESTRUCTIVE [SD_INCLUDE_TEST_HOOKS]: Erase one erase-block region starting at
+'' start_sector.
+''
+'' This needs SD_INCLUDE_TEST_HOOKS, which SD_INCLUDE_DEBUG deliberately does NOT
+'' imply. A debug build is a legitimate thing to ship; a build that can erase a
+'' region of the card on request is not - see the header note.
+''
+'' Sequence: CMD32 (ERASE_WR_BLK_START_ADDR), CMD33 (ERASE_WR_BLK_END_ADDR),
+'' CMD38 (ERASE), then waits for busy completion. End address is computed as
+'' start_sector + eraseBlockSectors() - 1 so exactly one erase block is erased.
+''
+'' Used by erase-then-write recovery tests (Phase D3 of macca diagnostic) to
+'' distinguish "card flash is recoverable" from "card flash is failing."
+''
+'' Production code MUST NOT call this. The SD spec discourages explicit erase
+'' for normal block writes - the controller handles erase internally on RMW.
+'' Misuse can corrupt the FAT32 filesystem if start_sector falls within
+'' filesystem-occupied space.
+''
+'' @param start_sector - First sector of the erase block (caller responsible
+''                       for erase-block alignment; no alignment check is done)
+'' @returns status - 0 on success, negative error code on timeout/IO error
+
+  status := send_command(CMD_DEBUG_ERASE_BLOCK, start_sector, 0, 0, 0)
+
+#endif                                                  ' SD_INCLUDE_TEST_HOOKS (destructive card operations)
 
 CON ' ---- Worker Infrastructure ----
 
@@ -4110,9 +4153,16 @@ PRI fs_worker() | cur_cmd
       CMD_DEBUG_SLOW_READ:
         ' DEBUG: Read sector byte-by-byte without streamer for comparison
         pb_status := readSectorSlow(pb_param0, pb_param1)
+#endif
+
+#ifdef SD_INCLUDE_TEST_HOOKS
+      CMD_TEST_INVAL_CACHES:
+        ' TEST: see setTestInvalidateCaches() for the contract
+        invalidateAllCaches()
+        pb_status := SUCCESS
 
       CMD_DEBUG_ZERO_ROOT_SEC:
-        ' DEBUG: Zero the FIRST root-directory sector only. Later root sectors are
+        ' TEST: Zero the FIRST root-directory sector only. Later root sectors are
         ' untouched and the erased entries' cluster chains are NOT freed -- see
         ' debugZeroRootSector() for the full contract.
         bytefill(@buf, 0, SECTOR_SIZE)                                          ' Zero the buffer
@@ -4123,15 +4173,8 @@ PRI fs_worker() | cur_cmd
           pb_status := E_IO_ERROR
 
       CMD_DEBUG_ERASE_BLOCK:
-        ' DEBUG: Erase one erase-block-sized region starting at param0
+        ' TEST: Erase one erase-block-sized region starting at param0
         pb_status := do_erase_block(pb_param0)
-#endif
-
-#ifdef SD_INCLUDE_TEST_HOOKS
-      CMD_TEST_INVAL_CACHES:
-        ' TEST: see setTestInvalidateCaches() for the contract
-        invalidateAllCaches()
-        pb_status := SUCCESS
 #endif
 
       CMD_READ_SECTOR_RAW:
@@ -10851,11 +10894,17 @@ PRI readSectorSlow(sector, p_buffer) : status | data, idx, timeout
 
   pinh(cs)                                              '  Deselect card
 
+#endif                                                  ' SD_INCLUDE_DEBUG
+
+#ifdef SD_INCLUDE_TEST_HOOKS
+
 PRI do_erase_block(start_sector) : status | resp, end_sector, timeout, failed_cmd, failed_r1, failed_msg_ptr
-' DEBUG: Erase one erase-block-sized region via CMD32/CMD33/CMD38 sequence.
+' DESTRUCTIVE [SD_INCLUDE_TEST_HOOKS]: Erase one erase-block-sized region via the
+' CMD32/CMD33/CMD38 sequence.
 ' End address is computed as start_sector + (eraseBlockSectors - 1) so exactly
 ' one erase block is erased. After CMD38 we wait for MISO to return to $FF
-' (busy completion) using card_write_timeout_ms.
+' (busy completion) using WRITE_TIMEOUT_MS -- the fixed ceiling, NOT the overridable
+' card_write_timeout_ms, because this path is destructive and must not honour a knob.
 '
 ' Consolidated debug: every failure path captures (failed_cmd, failed_r1,
 ' failed_msg_ptr) and emits one debug record at the end of the method. Saves
@@ -10942,7 +10991,7 @@ PRI do_erase_block(start_sector) : status | resp, end_sector, timeout, failed_cm
   if failed_msg_ptr <> 0
     DEBUG[CH_SECTOR]("  [do_erase_block] CMD", udec_(failed_cmd), " ", zstr_(failed_msg_ptr), " R1=$", uhex_byte_(failed_r1))
 
-#endif
+#endif                                                  ' SD_INCLUDE_TEST_HOOKS (destructive card operations)
 
 ' ---- FAT32 file system ----
 '    ┌─────────────────────────┐     The master boot record contains 446 bytes of boot code
