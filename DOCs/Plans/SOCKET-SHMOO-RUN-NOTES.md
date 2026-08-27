@@ -17098,3 +17098,115 @@ Gigastone "10x High Endurance" 8GB as scheduled. The Amazon Basics fallback is n
 ⚠ The 64 sec/clus figure previously on record came from the **Amazon Basics** card; this is the
 first time the violet-marked `Gigastone "Camera Plus" … 64GB` has had its own geometry recorded.
 They agree, but they are now two independent observations rather than one assumed to carry.
+
+---
+
+# Session 98 — bench — 2026-08-27 — ⛔ ARM 2 FAILS: 454 / 0 WITH **FOUR TIMEOUTS**. THE DRIVER IS UNCHANGED FROM THE ARM THAT PASSED.
+
+**Executing side: the macOS host.** Source scope `d5ee20b`, clean start and end — **the identical
+driver that passed arm 1 at 561/0**. Compiler `PNut-TS v1.55.4` throughout.
+
+**Card: `Gigastone 10x High Endurance 8GB MLC microSD HC I U1` — no mark.** PSN `$0001_B9D5`,
+`$9F_00000_0.0`, SDHC, reports **7GB** against an 8GB label (expected, per §2b). Identity read
+read-only before the format arm.
+
+## ✅ Both geometries are now on record, measured rather than inherited
+
+| arm | card | sectors/cluster | capacity | total clusters |
+|---|---|---|---|---|
+| 1 | `Gigastone "Camera Plus" … 64GB` + violet | **64** | 59_638 MB | 1_907_821 |
+| 2 | `Gigastone 10x High Endurance 8GB` | **8** | 7_431 MB | 1_897_594 |
+
+The pair does not collide, so arm 2 is the correct second geometry and the Amazon Basics
+fallback was not needed. ⭐ **Cluster COUNT is near-identical across the pair; it is cluster SIZE
+that differs** (32 KB vs 4 KB) — worth holding, because it means the two arms exercise a similar
+amount of FAT chain with very different cluster granularity.
+
+## The result
+
+`./run_regression.sh --log logs/sweep_SN0001-B9D5_260827-stepA-arm2.txt`, **exit 1**, 939 s of
+suites + 30 s of reformats.
+
+| | |
+|---|---|
+| **TOTAL** | **454 pass, 0 fail** — and **4 suites timed out** |
+| timed out | `read_write` · `seek` · `multicog` · `cogcwd` |
+| every other suite | 0 fail |
+| preflight identify | OK |
+| sweep-start fsck | **clean, nothing to reclaim** |
+| closing audit (read-only) | **OK 23/23** |
+
+⭐ **All four scored `0 pass, 0 fail` — they produced no scored records at all.** That is the
+UNARMED-vs-ARMED-BUT-IDLE distinction: a zero in a totals column is not a measurement until you
+check whether the step ran. Each died **exactly at its budget** (91 s against 90; 121 s against
+120, three times).
+
+**The card was healthy on both sides of the sweep.** Identify OK, sweep-start fsck found nothing
+to reclaim, closing audit 23/23. Four suites hung on a clean filesystem and the card recovered
+each time — the 15 suites after the first hang all passed.
+
+## Slow versus stuck — measured, because a repeat at the same budget cannot tell them apart
+
+Suites that PASSED ran **~1.4× slower** than arm 1 (mount 55→76 s, error_injection 40→52 s,
+volume 46→63 s, defrag 38→60 s). The four outliers are far outside that: `seek` 13→>121 s,
+`multicog` 3→>121 s, `cogcwd` 4→>121 s. So each was re-run **standalone with `-t 300`**.
+
+| suite | in sweep | standalone @ 300 s | verdict |
+|---|---|---|---|
+| `read_write` | timeout at 91 s, last line **Test #42 "Random access across cluster boundaries in 256KB file"** (41 tests in) | **timeout at 300 s** | ⛔ **STUCK — deterministic** |
+| `cogcwd` | timeout at 121 s, last line **"Creating test directories…"**, 31 lines | **timeout at 300 s** | ⛔ **STUCK — deterministic** |
+| `seek` | timeout at 121 s, last line a runaway digit string where a test number belongs | ✅ **PASS 38/38 in 17 s** | ⚠ **NOT reproducible standalone** — sequence- or state-dependent |
+| `multicog` | timeout at 121 s, last line after Cogs 2/3/4 launched for Test #10 | **timeout at 300 s**, transcript **corrupted** | ⛔ timeout reproduces; corruption is NEW |
+
+## ⚠ TWO TRANSCRIPT-INTEGRITY OBSERVATIONS, and one nearly cost me the reading
+
+1. **`seek`, in-sweep:** the test-number line rendered as
+   `* Test #0_000_000_000_…_0` — a ~100-digit zero string where an integer belongs. That log is
+   otherwise clean ASCII, so this is a **value** anomaly, not byte corruption.
+2. ⛔ **`multicog`, standalone re-run: the log is BINARY.** `file` reports `data`, not text —
+   **1_072 NUL bytes and 4_068 non-ASCII bytes**, a long garbage run beginning immediately after
+   Test #10 launched Cogs 2/3/4. The other seven logs across both runs are clean ASCII with zero
+   NULs.
+
+   ⭐ **This is the BSD-grep trap, and it fired.** A log containing NULs reads as EMPTY to macOS
+   `grep`, so my extraction returned nothing and the run looked silent when it had in fact
+   produced 101 lines. **`file` the log before believing a silent one.** Recorded because the
+   instrument lied by omission, not by contradiction — central §4.4's shape, one step earlier.
+
+## Card state left behind — READ THIS BEFORE THE NEXT RUN
+
+A read-only audit taken **after** the four standalone re-runs reports **`needs repair: 1 lost
+clusters` · `STATUS: REPAIRS NEEDED`**. The sweep's own closing audit was **clean 23/23** before
+those re-runs, so the leak came from interrupting two 300 s hangs mid-operation.
+
+**Deliberately NOT repaired.** Three reasons: it is evidence; `run_regression.sh`'s sweep-start
+fsck reclaims lost clusters as routine (it reported *"clean, nothing to reclaim"* at the start of
+this very sweep); and the overlay bars audit-then-fsck as reflex while the two 2026-08-21
+`isp_fsck_utility` defects stand. One lost cluster is a space leak, not corruption — **the card
+is operational**, satisfying the grant's one constraint.
+
+## ⛔ What I am NOT saying
+
+**I am not attributing any of this.** The container has the diff. What the observations fix:
+
+- The **driver is identical** to the one that passed arm 1 at 561/0 — same SHA, same binary.
+- The **roster is identical**.
+- The **card is healthy** by the project's own instruments, before and after the sweep.
+- What differs between the passing arm and the failing arm is **the card and its 4 KB cluster
+  granularity**.
+
+That narrows it; it does not settle it, and settling it is not mine.
+
+## Hand-back — §6
+
+1. **Tree state.** `git status --short -- src/ diagnostic-tests/` → **clean**, start and end.
+   Source scope `d5ee20b` throughout. No documentation in flight observed.
+2. **The observation, not the verdict.** Four timeouts, none an assertion failure. Two
+   deterministic hangs (`read_write` at cluster-boundary random access; `cogcwd` at directory
+   creation), one non-reproducible standalone (`seek`), one reproducing with a corrupted
+   transcript (`multicog`). Two transcript-integrity anomalies. Card left with 1 lost cluster.
+3. **Steps completed.** Arm 1 ✅ 561/0 at 64 sec/clus (session 97). Arm 2 ⛔ 454/0 + 4 timeouts
+   at 8 sec/clus. **Gate 1 is NOT complete** — it needs both geometries and one of them fails.
+   Gates 2–5 stand from session 97 on this same SHA.
+
+**NEXT CARD: retain**
