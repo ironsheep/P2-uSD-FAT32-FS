@@ -1077,10 +1077,6 @@ DAT  ' ---- Singleton Control ----
         ' mid-program deterministically where a time limit cannot land at all.
 #ifdef SD_INCLUDE_INSTRUMENT
         busy_poll_limit                         LONG    0                        ' >0 = abandon busy wait after N polls
-        ' KEEP CS ON BUSY TIMEOUT (2026-08-26). Diagnostic only, default 0 = shipped
-        ' behaviour. Section 7.4 item 4 proposes NOT deselecting at expiry; this
-        ' exists so that proposal can be MEASURED before it is adopted.
-        keep_cs_on_busy_timeout                 LONG    0                        ' 1 = leave CS asserted at busy timeout
         cmd13_check_override                    LONG    0                        ' 0 = follow probe, +1 = force check, -1 = force skip
 #endif
         card_erase_block_sectors                LONG    128                      ' Erase block size in sectors (from CSD SECTOR_SIZE+1; default 128 = SDHC)
@@ -3407,33 +3403,6 @@ PUB debugGetTxWypinEarly() : enabled
 
   enabled := tx_wypin_early
 
-
-PUB debugSetKeepCsOnBusyTimeout(enabled)
-'' DIAGNOSTIC ONLY: leave CS asserted when the write busy wait times out.
-'' Zero (the default) keeps shipped behaviour, which deselects.
-''
-'' *** WHAT THIS IS FOR. *** PROGRAMMING-WEDGE-MECHANISM.md section 4.3 step 3 is
-'' the driver dropping CS at expiry. That does NOT stop the program -- the card
-'' tri-states DataOut and keeps going -- so the caller's next command reselects it
-'' mid-program and is rejected. Session 79 measured that rejection as -3.
-''
-'' Section 7.4 item 4 proposes not deselecting. **This knob exists so the proposal
-'' can be MEASURED rather than adopted on the strength of the argument**: with it
-'' set, the same provocation should NOT produce the rejection. If it still does,
-'' the proposal is wrong and the deselect is not what arms step 5.
-''
-'' Reset by the next mount()/initCardOnly().
-''
-'' @param enabled - non-zero leaves CS asserted at busy timeout; zero deselects
-
-  keep_cs_on_busy_timeout := (enabled <> 0) ? 1 : 0
-
-PUB debugGetKeepCsOnBusyTimeout() : flag
-'' DIAGNOSTIC ONLY: 1 if CS is left asserted at busy timeout, 0 if deselected.
-''
-'' @returns flag - the configured behaviour
-
-  flag := keep_cs_on_busy_timeout
 
 PUB debugSetBusyPollLimit(limit)
 '' DIAGNOSTIC ONLY: abandon the write busy-wait after this many MISO polls.
@@ -8658,7 +8627,6 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
     status_checks_skipped := 0                                                  ' per-card, cleared with the probe that decides it
 #ifdef SD_INCLUDE_INSTRUMENT
     busy_poll_limit := 0                                                        ' diagnostic knob never survives an init
-    keep_cs_on_busy_timeout := 0                                                ' likewise
     cmd13_check_override := 0                                                   ' likewise
 #endif
     probeCmd13()
@@ -9448,32 +9416,34 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
     WXPIN(_mosi, %1_00111)                                                      ' Start-stop mode, 8 bits
     pinh(_mosi)                                                                 ' DIRH - enable smart pin
 
-    ' EXPERIMENT 3 (asdfg counterfeit wedge investigation, 2026-05-26):
-    ' For CW_NO_DATA_CRC cards (which return placeholder $0000/$FFFF as CRC on
-    ' reads, indicating non-spec CRC handling), send $FF $FF idle bytes in the
-    ' CRC packet slot instead of a calculated CRC. Per SD spec section 7.2,
-    ' CRC validation is OFF by default in SPI mode and the 2 CRC bytes are
-    ' part of the packet framing - the card is supposed to ignore their
-    ' content. But on counterfeit silicon "supposed to ignore" and "actually
-    ' ignores" may differ; this test asks whether the real CRC bytes are
-    ' confusing the card's data-response state machine.
-    ' Normal cards: unchanged (real calculated CRC).
-    if card_warning_flags & CW_NO_DATA_CRC
-      crc_sent := $FFFF                                                    ' record what was sent for diag
-      sp_transfer_8($FF)                                                        ' CRC high byte: idle filler
-      sp_transfer_8($FF)                                                        ' CRC low byte: idle filler
-    else
-      ' SD protocol: CRC high byte first, then low byte
-      crc_sent := calcDataCRC(p_buf, SECTOR_SIZE)
-      ' TEST HOOK: Corrupt write CRC for error injection testing (one-shot)
+    ' SD protocol: CRC high byte first, then low byte. EVERY card gets the real
+    ' calculated CRC -- no fork, no branch, spec behaviour for all silicon.
+    crc_sent := calcDataCRC(p_buf, SECTOR_SIZE)
 #ifdef SD_INCLUDE_TEST_HOOKS
-      if test_force_write_crc_error
-        crc_sent ^= $FFFF
-        test_force_write_crc_error := 0
-        test_error_count++
+    ' TEST HOOK: Corrupt write CRC for error injection testing (one-shot)
+    if test_force_write_crc_error
+      crc_sent ^= $FFFF
+      test_force_write_crc_error := 0
+      test_error_count++
+    ' TEST HOOK -- EXPERIMENT 3 (asdfg counterfeit wedge investigation, 2026-05-26).
+    ' Send $FF $FF idle filler in the CRC packet slot for CW_NO_DATA_CRC cards, which
+    ' return placeholder $0000/$FFFF as CRC on reads. Per SD spec section 7.2 CRC
+    ' validation is OFF by default in SPI mode and the two CRC bytes are packet
+    ' framing the card is supposed to ignore; on counterfeit silicon "supposed to
+    ' ignore" and "actually ignores" may differ, and the experiment asks whether the
+    ' real CRC bytes confuse the card's data-response state machine.
+    ' *** THIS IS NOT PRODUCTION BEHAVIOUR. *** It shipped ungated on the write hot
+    ' path until v1.8.0; production now sends the real CRC to every card. The arm
+    ' lives here, beside the corruption hook above and under the same flag, so the
+    ' question stays measurable on an asdfg-class card. A confirmed result promotes
+    ' it to a documented capability -- it does not get restored to the hot path.
+    ' Written last, so it wins over the corruption hook: that is why the hook does
+    ' nothing on a flagged card (see setTestForceWriteError).
+    if card_warning_flags & CW_NO_DATA_CRC
+      crc_sent := $FFFF
 #endif
-      sp_transfer_8(crc_sent >> 8)                                         ' CRC high byte
-      sp_transfer_8(crc_sent & $FF)                                        ' CRC low byte
+    sp_transfer_8(crc_sent >> 8)                                                ' CRC high byte
+    sp_transfer_8(crc_sent & $FF)                                               ' CRC low byte
 
     ' Wait for data-response token (should be immediate, within a few bytes)
     resp := waitDataResponse()
@@ -9517,19 +9487,14 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 #ifdef SD_INCLUDE_DEBUG
         diag_write_result := 6                                                  ' 6 = busy timeout
 #endif
-        ' *** THIS pinh(cs) IS SECTION 4.3 STEP 3, AND IT IS WHAT ARMS STEP 5. ***
-        ' Dropping CS does not stop the program: the card tri-states DataOut and
-        ' keeps going, and the caller's NEXT command reselects it mid-program and is
-        ' rejected -- measured as -3 in session 79, arm A. Section 7.4 item 4 says
-        ' do not deselect-and-return. THAT IS NOT ASSUMED HERE: the knob below lets
-        ' the bench measure whether staying selected actually avoids the rejection,
-        ' before any of it becomes shipped behaviour. Default keeps the deselect.
-#ifdef SD_INCLUDE_INSTRUMENT
-        ifnot keep_cs_on_busy_timeout
-          pinh(cs)
-#else
+        ' *** THIS pinh(cs) IS SECTION 4.3 STEP 3. *** Dropping CS does not stop the
+        ' program: the card tri-states DataOut and keeps going, so the caller's NEXT
+        ' command reselects it mid-program and is rejected -- measured as -3 in
+        ' session 79, arm A. Section 7.4 item 4 proposed NOT deselecting, and that
+        ' proposal was measured rather than adopted: holding CS asserted across the
+        ' timeout still returned -3. The deselect is therefore not what arms step 5,
+        ' the question is answered, and the A/B knob that asked it has been removed.
         pinh(cs)
-#endif
         status := E_CARD_BUSY
 
     if status == SUCCESS
@@ -9639,18 +9604,18 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
         WXPIN(_mosi, %1_00111)
         pinh(_mosi)
 
-        ' EXPERIMENT 3 (matches writeSector single-block): for CW_NO_DATA_CRC
-        ' cards send $FF $FF idle bytes in the CRC slot instead of a calculated
-        ' CRC. See writeSector for the full rationale.
+        ' Calculate and send CRC-16 for this sector's data. EVERY card gets the
+        ' real calculated CRC -- no fork, no branch, spec behaviour for all silicon.
+        crc_sent := calcDataCRC(p_buf, SECTOR_SIZE)
+#ifdef SD_INCLUDE_TEST_HOOKS
+        ' TEST HOOK -- EXPERIMENT 3, matching the writeSector single-block arm: send
+        ' $FF $FF idle filler for CW_NO_DATA_CRC cards. NOT production behaviour; see
+        ' writeSector for the full rationale and for why it is not simply restored.
         if card_warning_flags & CW_NO_DATA_CRC
           crc_sent := $FFFF
-          sp_transfer_8($FF)
-          sp_transfer_8($FF)
-        else
-          ' Calculate and send CRC-16 for this sector's data
-          crc_sent := calcDataCRC(p_buf, SECTOR_SIZE)
-          sp_transfer_8(crc_sent >> 8)                                     ' CRC high byte
-          sp_transfer_8(crc_sent & $FF)                                    ' CRC low byte
+#endif
+        sp_transfer_8(crc_sent >> 8)                                            ' CRC high byte
+        sp_transfer_8(crc_sent & $FF)                                           ' CRC low byte
 
         ' Wait for data response token
         resp := waitDataResponse()

@@ -78,10 +78,12 @@ so every one passes question 2. `debugGetStatusChecksSkipped` is the clearest ca
 writes that returned SUCCESS *without being verified*, which is a correctness datum a field
 diagnosis needs and a characterization run merely happens to use.
 
-Four `debugGet*` methods went the other way for the same reason applied honestly —
-`debugGetTxAlignDelay`, `debugGetTxWypinEarly`, `debugGetKeepCsOnBusyTimeout` and
-`debugGetBusyPollLimit` each read a variable that only exists in an instrumented build, so
-question 2 answers *no* and they move.
+Three `debugGet*` methods went the other way for the same reason applied honestly —
+`debugGetTxAlignDelay`, `debugGetTxWypinEarly` and `debugGetBusyPollLimit` each read a variable
+that only exists in an instrumented build, so question 2 answers *no* and they move.
+(A fourth, `debugGetKeepCsOnBusyTimeout`, was classified here and then removed outright in
+v1.8.0 along with its setter and the busy-timeout CS fork they selected: the proposal that pair
+existed to measure was measured and refuted, so the fork had no question left to ask.)
 
 **Why "destroys" is a second entry on the third row and not a fourth flag.** Fault injection
 *breaks* — it makes a named operation fail. `debugEraseBlock()` and `debugZeroRootSector()` do the

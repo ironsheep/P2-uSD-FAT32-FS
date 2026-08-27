@@ -98,6 +98,20 @@ behave alike, and high-speed mode can be left without stranding the card.
   corruption on some cards, and is now reserved for characterization tools via
   `debugSetOverspeedAllowed()` under `SD_INCLUDE_DEBUG`.
 
+- **Every card now receives a calculated CRC with written data.** Cards that report a
+  placeholder data CRC — the ones `cardWarnings()` flags as `CW_NO_DATA_CRC`, chiefly
+  older SDSC and counterfeit media — were sent two idle `$FF` bytes in the CRC slot of
+  every data block instead of the value computed from that block. They now receive the
+  same calculated CRC as every other card. Nothing changes for cards that were not
+  flagged, and no application change is needed.
+
+- **`debugSetKeepCsOnBusyTimeout()` and `debugGetKeepCsOnBusyTimeout()` were removed.**
+  They chose whether the driver leaves the card selected when a write's busy wait
+  reaches its ceiling, instead of deselecting it. Measurement settled that question —
+  the next command is rejected either way — so the driver always deselects, which is
+  what it did with these methods at their default. A program that called either one
+  needs the call deleted; both were available only under `SD_INCLUDE_INSTRUMENT`.
+
 ### Bug Fixes
 
 - **Leaving high-speed mode no longer strands the card.** The CMD6 high-speed
