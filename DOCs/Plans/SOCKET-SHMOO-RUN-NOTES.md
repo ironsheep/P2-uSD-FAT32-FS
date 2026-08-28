@@ -20273,3 +20273,87 @@ gap** — it is not merely 150x too small, it has **no accumulating direction to
 
 **HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched, LBA 100_000 `$AA`,
 nothing written.
+
+# Session 126 — bench — 2026-08-28 — ⭐⭐ **THE CONTROL IS FAITHFUL — IT REPRODUCES THE HISTORIC 144 / 93 us EXACTLY.** ⛔ **BUT NEITHER OUTCOME IS OBTAINABLE: `LEGACY_CHUNK` RESTORES THE BROKEN *CHAIN* AND NOT THE BROKEN *PLACEMENT*.**
+
+⚠ **DISCLOSURE (central §6):** brief read before running. Values machine-printed; the arithmetic below
+uses burst coordinates already established in sessions 121-125.
+
+**Tree:** buildable `5f15ad4` · driver `410e20e` **unmoved** · roster `1af7f0d` **unmoved** · scope
+**clean**. Card `$0000_0F14` VIOLET seated, **read-only, nothing written**, LBA 100_000 still `$AA`.
+Log `SD_bus_capture_260828-035209.log`, `exit 0`, 7 s.
+
+## ✅ ALL THREE PRE-DECLARED SYMPTOMS FIRED — reported as correct, not as failures
+
+| pre-declared | observed |
+|---|---|
+| `CAPTURE DEPTH SHORTFALL` refusal fires | ✅ fired |
+| endptr ~32_774, not 229_376 | ✅ **32_850** |
+| G1 goes NOT-TESTED | ✅ ledger: `NOT-TESTED this run -- a coverage gap, not a pass` |
+
+## ⭐⭐ THE CONTROL IS FAITHFUL, AND THE PROOF IS THAT IT LANDS ON THE CAMPAIGN'S OWN HISTORIC NUMBERS
+
+| | historic record | this control arm |
+|---|---|---|
+| capture window | **93 us** | **32_852 sysclks = 93 us** |
+| G1 SCK rises | **144** | **144** |
+
+⭐ **It does not approximate the old regime — it reproduces it exactly.** The long-standing
+*"G1 FAILS 144 vs 4_736"* and *"93 us capture"* figures are regenerated to the digit. **`LEGACY_CHUNK`
+does what it claims.**
+
+## ⛔ NEITHER PRE-REGISTERED OUTCOME IS OBTAINABLE
+
+`*** REFUSING TO MEASURE: no burst of usable length was located. ***`
+
+**No aggregate, no first half, no second half, no last quarter.** ⛔ **I am not supplying the spurious
+31-rise figures in their place** — they describe a pre-burst artefact, not a data phase, and reporting
+them against the archive's 10.000 would be the like-for-like error you explicitly warned me against.
+
+## ⭐ WHY — ARITHMETIC, NOT SPECULATION
+
+Burst coordinates are established from five full-depth runs: **samples 104_418..161_748**.
+
+```
+transaction              216_472 sysclks
+data burst               104_418 .. 161_748   =  48.1 % .. 74.4 % of the transaction
+LEGACY_CHUNK window      opens  8_201, length 32_852
+                         covers 8_201 .. 41_053   =   3.8 % .. 18.9 %
+                         -> ENTIRELY BEFORE THE BURST, short of its start by 63_424 sysclks
+```
+
+### ⭐⭐ THE DECISIVE POINT: THE ARCHIVE HAD *TWO* BROKEN CONDITIONS AND THIS CONTROL RESTORES ONE
+
+`FOUR-MIRROR-CAPTURE-DESIGN` records the archived captures **opening 58.5 % into the read**:
+`0.585 x 217_280 = 127_108` — **inside the burst.** This arm arms at the **CS fall**
+(`CS_ARM_NTH = 1`), i.e. **~3.8 %**.
+
+⛔ **So reproducing the archive needs the broken chain AND the 58.5 % arm placement together. The
+control has the chain only**, which is exactly why it caught no burst — and why it cannot decide the
+grid hypothesis either way. **The hypothesis is neither confirmed nor refuted; it is untested.**
+
+### ⭐ COROLLARY THE CONTAINER WILL WANT: THE ARCHIVE IS NOT ONE REGIME, IT IS TWO
+
+This control reproduces the **144 / 93 us** figures exactly at the **CS-fall** arm point — so those
+historic numbers were taken there, and **those captures never saw the burst either.** But M1's
+**2_340 MISO edges** require a window that *does* contain the burst, i.e. the **58.5 %** placement.
+
+⛔ **The archived numbers therefore come from two different window placements and cannot be reasoned
+about as one set.** Anything comparing a 144-era figure with an M1-era figure is comparing across that
+seam. **Recorded as mechanism; the attribution is yours.**
+
+## The instrument behaved well, with one cosmetic risk
+
+It **annotated its own forced failure** — *"G1 IS NOT TESTED THIS RUN: the capture was short of the
+depth it [declared]"* and *"G1 is forced to FAIL for exactly that reason — do not read it as a driver
+finding"* — and the **ledger correctly reads NOT-TESTED**. That is the right behaviour.
+
+⚠ **One cosmetic risk only:** the `GATE SUMMARY` block still prints `G1 ... *** FAIL ***` above those
+annotations, so **a grep that reads only the summary would misreport a NOT-TESTED as a FAIL.** No value
+is wrong; the ledger is authoritative and correct.
+
+**No confirming re-run, and the reason:** the outcome is **structural, not stochastic** — the burst sits
+where it sits, and a repeat cannot move a 63_424-sysclk shortfall.
+
+**HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched, LBA 100_000 `$AA`,
+nothing written.
