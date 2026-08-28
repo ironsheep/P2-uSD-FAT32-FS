@@ -2597,3 +2597,67 @@ it is recorded here so the campaign is not re-run against a gate that cannot pas
 matches the forced signature."* The bench reported it without interpreting, correctly. Probe sector
 `$0000_5A5A` reads entirely zero, so MISO carries almost no entropy and the signature match has
 nothing to key on — that is the likely cause and it is **why the next arm is position-stamped.**
+
+---
+
+## ⛔⛔⛔ THE INSTRUMENT'S CORE MEASUREMENT AND THE CAMPAIGN'S CORE FIXTURE RULE ARE MUTUALLY EXCLUSIVE (2026-08-28)
+
+**This blocks B1 and B2's headline harvest, and it is why the "REFUSING TO MEASURE" line keeps
+appearing.** Found by following the bench's two sightings of it back into the source.
+
+### The mechanism
+
+`launchDelayAuto()` does not use the harness map to find its channels. It **re-derives them from
+transition counts**:
+
+```
+wantSck  := (hi - lo) / halfPeriod          ' a transition every 7 sysclks  -> SCK itself
+wantMiso := (hi - lo) / (halfPeriod * 2)    ' a transition every 14 sysclks -> ONE PER BIT CELL
+```
+
+A channel matching `wantMiso` must toggle **once per bit cell — 50 % transition density.** Nothing
+matches, it prints *"REFUSING TO MEASURE — no channel pair matches the forced signature"* and
+**returns without calling `measureLaunchDelay()` at all.**
+
+⛔ **50 % transition density is the `$AA` signature, and the source says so outright** (`:170`):
+*"`-D PATTERN_AA` … Preserves `launchDelayAuto()`'s certified 2:1 forced-signature gate."* The
+instrument was built around `$AA`.
+
+⛔⛔ **AND THE CAMPAIGN HAS PRE-REGISTERED THAT `$AA` MUST NEVER BE USED** — B1 and A2.5 both carry
+it as a stop: *"an alternating pattern is identical to its own one-bit rotation, so the fixture
+physically cannot show the bit-slip this campaign exists to detect."*
+
+**So M1 — the launch delay, the core number of the whole B-series — can only be measured with a
+fixture the campaign forbids.** The rule was added later and the instrument was never adapted.
+
+### Both refusals now have causes, and they are different
+
+| arm | data-carrying channel | why it refused |
+|---|---|---|
+| read of `$5A5A` (all zero) | MISO | no entropy at all |
+| write, position-stamped | **MOSI** — MISO idle `$FF` | ⭐ identifier only ever looks for the *read* topology, **and** the stamp `$00 $01 $02 $03…` is mostly zeros, far below 50 % |
+
+⭐ My "MISO entropy" note covered only the first. The write arm has **two** independent reasons, and
+the bench was right that its run could not have tested my premise.
+
+### THE FIX — gate on SCK, which is fixture-independent; trust the map for the data channel
+
+⭐⭐ **A1.1 has now certified the harness map on silicon** — 4/4 followed, 12 quiet, control open. The
+channel identity is *known*. Re-deriving it from data entropy was a safety net for an **uncertified**
+map, and that net is now both unnecessary and actively harmful.
+
+- Identify **SCK** by signature as today. Its transition count is set by the clock, **not by the
+  data**, so it is fixture-independent — and this is what preserves the `WRONG_BASE` / G4 detection,
+  because a wrong base moves SCK off where the map says it is.
+- Take the **data channel from the map**: `CH_MISO` on a read arm, `CH_MOSI` on a write arm.
+- Keep the data-channel signature comparison, but **as a warning, never as a refusal.**
+
+⛔ **This changes instrument behaviour, and I said tonight that nothing would.** The distinction I am
+drawing, deliberately and on the record: it cannot alter any measurement already banked, because it
+only affects a path that currently **refuses and returns**. It converts "no number" into "a number".
+⚠ It is a NEW JUDGEMENT and gets this file's standing treatment — **self-test vectors before it is
+believed**, and the first run after it is a **validation run, not a measurement run.**
+
+⭐ It also unblocks **W6** for free: `measureLaunchDelay(sckCh, misoCh, …)` is already
+channel-parametric, so passing `CH_MOSI` on a write arm yields the SCK→MOSI in-burst phase — design
+15.8's phase cell 4 — with no new measurement code.
