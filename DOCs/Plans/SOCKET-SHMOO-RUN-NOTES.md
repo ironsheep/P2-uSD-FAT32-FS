@@ -19966,3 +19966,92 @@ consistent with the ruling that its constant is not an invariant. `t_entry` 1_80
 
 **HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched, **nothing written**.
 Unattended crossings since Stephen last spoke: **5**.
+
+# Session 122 — bench — 2026-08-28 — ⛔ **THE BRIEFED `$AA` CONTROL FAILED ON THE CONFOUND I REPORTED IN SESSION 119.** ⭐ **A BENCH CONTROL LIMB RECOVERED IT — AND THE ANSWER IS NEITHER PRE-REGISTERED OUTCOME.**
+
+⚠ **DISCLOSURE (central §6):** brief read before running. All values machine-printed; every mean and
+sum re-derived independently below.
+
+**Tree:** buildable `cba4f44` · driver `410e20e` **unmoved** · roster `1af7f0d` **unmoved** · scope
+**clean**. Card `$0000_0F14` VIOLET, seated. Logs `SD_bus_capture_260828-024834.log` (briefed run) ·
+`..._024938.log` (bench control limb). Both `exit 0`, 6-7 s, ASCII.
+
+## ⛔ RUN AS BRIEFED — `-D PATTERN_AA -D RPT_LAUNCH` — PRODUCED NO MEASUREMENT
+
+`*** REFUSING TO MEASURE: no burst of usable length was located. ***`
+
+**`PATTERN_AA` writes `$AA` and then reads it back — which is precisely the write-then-read pattern
+whose ~1.6x latency penalty I documented in session 119, and which `PROBE_STAMPED` was built to
+remove.** `PATTERN_AA` has **no probe-without-write variant**, so the briefed control carried the
+confound by construction.
+
+**The failure signature is identical to session 119's, on a different payload:**
+
+| | s119 (stamp write→read) | now (`$AA` write→read) |
+|---|---|---|
+| SCK rises, whole window | 904 | **904** |
+| longest run | 31 | **31** |
+| `t_exit` | 1_596 | **1_596** |
+| transaction | 380_984 | 364_208 |
+
+Pre-registered items (1), (2) and (3) were **all unevaluable** — the refusal preceded the per-channel
+block (grep: **0** `ch N P5x` lines in that log).
+
+## ⭐ BENCH CONTROL LIMB — and it was available only in this exact moment
+
+**Cited to the sheet's own question** (*is the launch difference fixture-dependent or has something
+drifted?*), run under the project carve-out: **control limb, no setup change, read-only, no new code.**
+
+The briefed run left **`$AA` sitting at LBA 100_000**. `PROBE_STAMPED` reads that LBA **without
+writing it**. So `-D PROBE_STAMPED -D RPT_LAUNCH` measures **the `$AA` fixture with the confound
+removed** — the measurement the brief wanted. It ran, and it produced the number.
+
+✅ **Pre-registered item (1) confirmed:** `ch 2 P50 MISO : 4_095 transitions` — the **full `$AA`
+reference**, against 2_047 for the stamp. SCK 8_190, MOSI 0, CS 0.
+
+### ⭐ IT IS A CLEAN A/B — the two probe runs are identical in every respect but the payload
+
+Transaction **217_280** both times · burst **4_095 rises at samples 104_418..161_748** both times ·
+SCK **8_190** both times. **Only MISO differs: 4_095 (`$AA`) vs 2_047 (stamp).**
+
+## ⛔ NEITHER PRE-REGISTERED OUTCOME — THE ANSWER IS INTERMEDIATE
+
+| fixture | mean (raw) | bins | samples |
+|---|---|---|---|
+| **archived M1** (`$AA`, 32 K window) | **10.000** | ⭐ **ONE — zero spread** | 2_340 |
+| **`$AA` now**, confound removed | **11.578** | **TWO** (11, 12) | 4_094 |
+| **stamp now**, confound removed | **12.031** | **THREE** (11, 12, 13) | 2_047 |
+
+*Arithmetic re-derived:* `$AA` 1_728+2_366 = **4_094** ✅, `1_728·11 + 2_366·12` = **47_400** ✅,
+mean **11.5779** ✅ (printed `1_157`/100, truncated).
+
+```
+fixture contribution  (stamp - AA)   = +0.453 sysclks   ->  22 % of the gap
+UNEXPLAINED residual  (AA - archive) = +1.578 sysclks   ->  78 % of the gap
+total gap             (stamp - M1)   = +2.031 sysclks
+```
+
+- Outcome **(2)** — *"near 10.000 with one bin, difference is purely fixture"* — ⛔ **REFUTED.**
+- Outcome **(3)** — *"near 12 with three bins on `$AA` too, fixture exonerated"* — ⛔ **REFUTED.**
+
+### ⭐⭐ THE SHARPEST POINT: THE ARCHIVED ZERO SPREAD IS NOT REPRODUCED BY THE ARCHIVED FIXTURE
+
+The hypothesis was that `$AA` averages jitter away, so three bins is real card jitter M1 could never
+see. **`$AA` does reduce it — 3 bins → 2, and the mean falls 12.03 → 11.58 — but it does NOT restore
+the single bin.** ⛔ **So the spread is not a fixture artifact**, and **78 % of the gap survives the
+fixture change.** Stated plainly per the brief: on this evidence the fixture explains a minority of the
+difference. **NOT banked as M1**, and one arm still cannot separate "drifted" from "differently
+measured".
+
+## ⛔ HARDWARE STATE CHANGED — AND IT IS A TRAP FOR THE NEXT ARM
+
+**LBA 100_000 NOW HOLDS `$AA`, NOT A POSITION STAMP.** The briefed run overwrote it.
+
+⚠ **`PROBE_STAMPED` reads that LBA without verifying its content**, so the next `PROBE_STAMPED` arm
+will silently read **`$AA`** and report MISO 4_095 **while its name says "stamped"**. Anything meaning
+*stamp* must run a `PATTERN_LBA` arm first to re-stamp. ⭐ **Third instance of one class in three
+sessions** — the W-inventory doc line, the `PATTERN_LBA` refusal text, and now a flag whose **name
+asserts content it never checks.**
+
+**HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched. **LBA 100_000 = `$AA`.**
+Unattended crossings since Stephen last spoke: **6** (ceiling 8).
