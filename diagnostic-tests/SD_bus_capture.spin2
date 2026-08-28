@@ -9,26 +9,35 @@
 ''   THE RIG. FOUR WIRES, ONE CONSTANT OFFSET, ONE CAPTURE WINDOW.
 ''   ====================================================================================
 ''
-''       P58 (MISO) --100R--> P48     card -> P2     what the card SENDS
-''       P59 (MOSI) --100R--> P49     P2 -> card     what the card is TOLD
-''       P60 (CS)   --100R--> P50     P2 -> card     what the card is TOLD
-''       P61 (SCK)  --100R--> P51     P2 -> card     what the card is TOLD
+''       P58 (MISO) --100R--> P50     card -> P2     what the card SENDS
+''       P59 (MOSI) --100R--> P51     P2 -> card     what the card is TOLD
+''       P60 (CS)   --100R--> P52     P2 -> card     what the card is TOLD
+''       P61 (SCK)  --100R--> P53     P2 -> card     what the card is TOLD
 ''
 ''       Resistor at the SOURCE end.  Capture base 48, 8 pins, P48..P55.
 ''
-''   A constant -10 translation, and that is the point (design 15.2):
+''   *** CORRECTED 2026-08-29: THIS DIAGRAM STATED THE V1 MAP LONG AFTER THE CODE MOVED TO V2.
+''   It read P48..P51 and "bit 0 = P48 = MISO'" while MIRROR_OFFSET has been 8 and CH_MASK has
+''   been $3C -- bits 2..5 -- for some time. *** That is precisely the two-bit-origin trap the
+''   CON block below warns about at length, sitting in the first thing a reader sees. The pads
+''   moved to P50..P53 so that BOTH extreme mirrors have a smart-pin watcher outside the window.
+''
+''   A constant -8 translation, and that is the point (design 15.2):
 ''
 ''     1. EQUAL-LENGTH STUBS. All four wires span the same distance, so they carry the
 ''        same delay. Channel-to-channel differentials are only trustworthy if the stubs
 ''        match -- that is what makes the differential method valid rather than convenient.
 ''     2. NO CROSSOVERS. A straight parallel harness, the lowest-coupling geometry.
-''     3. TRIVIAL CHANNEL MAP. Captured bit k IS bus pin 58+k. No decoder table, and no
-''        repeat of the "hunt for which channel saw the bus" that the old transcripts ran.
+''     3. FIXED CHANNEL MAP. Captured bit k is bus pin 56+k, so MISO' is bit 2 and SCK' is
+''        bit 5. *** NOT bit 0 -- the origin is the CAPTURE BASE, not the first pad. *** Still
+''        one constant with no decoder table, and no repeat of the "hunt for which channel saw
+''        the bus" that the old transcripts ran, but the offset is no longer the identity.
 ''
-''       captured bit 0 = P48 = MISO'      bit 2 = P50 = CS'
-''       captured bit 1 = P49 = MOSI'      bit 3 = P51 = SCK'
-''       bits 4..7 = P52..P55, undriven. THEY ARE MASKED OUT of every reduction; a
-''       floating input toggles at sample rate and would drown the event stream.
+''       captured bit 2 = P50 = MISO'      bit 4 = P52 = CS'
+''       captured bit 3 = P51 = MOSI'      bit 5 = P53 = SCK'
+''       bits 0,1,6,7 = P48/P49/P54/P55, undriven. THEY ARE MASKED OUT of every reduction
+''       (CH_MASK = $3C); a floating input toggles at sample rate and would drown the
+''       event stream. *** THE BIT ORIGIN IS THE CAPTURE BASE (48), NOT THE FIRST PAD. ***
 ''
 ''   ------------------------------------------------------------------------------------
 ''   WHY THE MIRRORS, AND WHAT THEY BUY THAT DIRECT PINS CANNOT
@@ -711,8 +720,15 @@ CON ' ---- The four-wire harness ----
     ' OUTSIDE the capture window now: P56 watches P53 (SCK') at AAAA rel -3, and P56/P57
     ' are free because the SD pins begin at P58. That is what lets G9 and the capture run in
     ' the SAME build -- the only independent cross-check on G1, finally simultaneous with it.
+    ' *** BOTH OBSERVERS ARE +3 AND BOTH MUST BE ROUTED MINUS3. *** The observer was routed
+    ' G9_ROUTE_MINUS1 from 42b0caa until 2026-08-29, which pointed it at P55 -- an UNDRIVEN pin
+    ' inside the capture window -- instead of the SCK pad. It would have counted nothing, left
+    ' the control alive, and taken the "OBSERVER EXACTLY ZERO WITH THE CONTROL ALIVE" branch,
+    ' whose text sends the bench to inspect a stub that is fine. *** A CODE FAULT REPORTED AS A
+    ' HARDWARE FINDING, BY A GATE, WITH CONFIDENCE. *** Caught before G9 ever ran on silicon --
+    ' no log carries a G9 verdict -- so nothing was ever misdiagnosed and nothing is retracted.
     G9_OBSERVER    = PAD_SCK + 3                ' 56, AAAA rel -3 -> P53 SCK'
-    G9_CONTROL     = PAD_CS  + 3                ' 53, AAAA rel -3 -> P50 CS'
+    G9_CONTROL     = PAD_CS  + 3                ' 55, AAAA rel -3 -> P52 CS'
     G9_ROUTE_MINUS1 = $7000_0000                ' AAAA %0111 = relative -1
     G9_ROUTE_MINUS3 = $5000_0000                ' AAAA %0101 = relative -3
 
@@ -3839,7 +3855,7 @@ PRI runG9Counter() | observerBefore, observerAfter, controlBefore, controlAfter,
 ' nor P63 is touched.
 
     debug(zstr_(@pz142))
-    debug("    P", udec_(G9_OBSERVER), " <- rel -1 -> P", udec_(PAD_SCK), " (SCK pad)  expect ", ...
+    debug("    P", udec_(G9_OBSERVER), " <- rel -3 -> P", udec_(PAD_SCK), " (SCK pad)  expect ", ...
           udec_(G1_EXPECTED_RISES))
     debug("    P", udec_(G9_CONTROL), " <- rel -3 -> P", udec_(PAD_CS), " (CS pad)   expect ~1   <<< THE CONTROL")
     debug("    *** THIS BUILD TAKES NO CAPTURE. *** The only pins that can observe P", ...
@@ -3857,7 +3873,7 @@ PRI runG9Counter() | observerBefore, observerAfter, controlBefore, controlAfter,
     ' The card is open on THIS arm too, so finish() is cleared to unmount it. See cardOpened.
     cardOpened := TRUE
 
-    startCounter(G9_OBSERVER, G9_ROUTE_MINUS1)
+    startCounter(G9_OBSERVER, G9_ROUTE_MINUS3)
     startCounter(G9_CONTROL, G9_ROUTE_MINUS3)
 
     warmUpRead()
