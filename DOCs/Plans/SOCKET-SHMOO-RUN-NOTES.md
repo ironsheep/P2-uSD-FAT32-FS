@@ -18713,3 +18713,80 @@ brief's warning: **no `-D VERBOSE` and no `-D RPT_*` were added to either arm.**
    brief.
 
 **NEXT CARD: retain**
+
+---
+
+# Session 107 — bench — 2026-08-28 — 3b: ⭐ LIMB 2 FIXED, ⛔ LIMB 1 CENSUS REGRESSED, ⛔ HANG PERSISTS
+
+Buildable `d0a4383`; driver `410e20e`; roster `1af7f0d`. Source scope clean. Card
+**`Gigastone "Camera Plus" … 64GB` VIOLET-MARKED** (`$0000_0F14`) seated throughout, wires fitted.
+**Both arms run in the background** — the 180 s foreground call that truncated session 106's first
+attempt was my error, not an instrument fault.
+
+## ✅ FIRST: the cap gate now works at this bench
+
+`./check_debug_cap.sh` → **`RESULT: PASS`**, after `baf4c88` added the `gtimeout`/bare fallback.
+Its figures reproduce my hand measurements exactly — plain **15_141** (1_243 free),
+`HARNESS_CONTINUITY` **10_729** (5_655), `CERTIFY_ROUTING` **15_531** (853, flagged THIN),
+`WRONG_BASE` 14_926, `G9_COUNTER` 9_881. ⭐ **It can now report a real violation instead of failing
+unconditionally.**
+
+## THREE SEPARABLE FINDINGS — kept apart, as the brief required
+
+### ⭐ 1. The limb-2 fix WORKED, exactly as predicted
+
+| | 3a (`b6836f7`) | 3b (`d0a4383`) |
+|---|---|---|
+| `limb 2 constant` | `1 events, **1 rises**; painter 0` ⛔ | `1 events, **0 rises**; painter 0` ✅ |
+
+The container's diagnosis was right: `repeat evtIdx from 1 to CTL_EVENTS-1` with zero events is
+`from 1 to 0`, and **Spin2 derives loop direction from the operands**, so it walked 1 then 0 and read
+never-written memory. The invented **rise** is gone, and the reading now matches what the brief
+pre-registered.
+
+### ⛔ 2. REGRESSION — the guard broke `censusWalk`, which was PASSING
+
+| check | 3a | 3b |
+|---|---|---|
+| limb 1 square wave | 586 / 585 / 585 ✅ | 586 / 585 / 585 ✅ |
+| limb 1 SCK rises | 293 vs 292 ✅ | 293 vs 292 ✅ |
+| limb 1 decode | `$51` = `$51` ✅ | `$51` = `$51` ✅ |
+| ⭐ **limb 1 census** | **293 rises, 293 in CS** ✅ | ⛔ **0 rises, 0 in CS** |
+
+```
+*** FAIL: censusWalk misses the closed-form rise count -- G1's own ***
+*** producer is wrong, so no G1 verdict from this build can stand.  ***
+```
+
+⛔ **293 → 0.** The guard now suppresses the walk on a **populated** capture, not just an empty one.
+This limb passed in 3a and fails in 3b, so **the fix caused it**. `censusWalk` is G1's producer, and
+the instrument says no G1 verdict from this build can stand.
+
+⚠ **The self-test earned its keep twice over** — it caught the original fault *and* caught the fix's
+regression. Had it only checked the empty case, this build would have looked repaired.
+
+### ⛔ 3. THE HANG PERSISTS — reporting it as a SECOND INDEPENDENT FAULT, per the brief
+
+Brief: *"THE HANG IS A PREDICTION NOT A CLAIM … If the hang PERSISTS it is a second independent
+fault — report it as such, do not fold it in."*
+
+**It persists.** Both arms, exit 3, full 180 s timeout, nothing after *"disregard the run"*:
+
+| arm | log | outcome |
+|---|---|---|
+| A2.2 plain | 3_565 B | hang → 180 s timeout |
+| A2.3 `-D CERTIFY_ROUTING` | 3_566 B | hang → 180 s timeout |
+
+⭐ **The out-of-bounds `capEvents[-1]` prediction is therefore NOT the cause** — that path is guarded
+now and the hang is unchanged in both arms. **Second, independent fault. Not folded in.**
+
+## 3a's deliverables — still ALL blocked
+
+Four channels' edge counts · CS-anchored budget · first transaction · mirror-vs-direct ·
+⭐ **M1 (10.000 sysclks, zero spread) — still UNEVALUABLE, not missed.**
+
+⛔ Not the rig (2k diffed field-for-field identical), not the card (correct unit, re-identified
+before both runs), not the driver (`410e20e` touched FAT-free and write paths; this is pure
+analysis, and the self-test runs on hand-built vectors before any hardware data).
+
+**NEXT CARD: retain**
