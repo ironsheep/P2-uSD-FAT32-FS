@@ -66,6 +66,23 @@ of which base64 is 1.33x and framing is the rest.
   engine. Binding the sequence into the checksum means a line that is intact but out of place still
   fails.
 
+### Two fields the header must always carry
+
+`capver` — the grammar version, starting at `1`. A reader that does not recognise the value refuses
+the file rather than guessing. Its absence is the omission that costs most later: a format with no
+version number can never be changed without silently breaking every reader of every file already
+written.
+
+`capseq` — which capture this is within its transcript, from `0`. **A single run may take several
+captures**, a read and a write being the ordinary case, so the extractor writes one `.cap` per
+`[[CAP-BEGIN]]`/`[[CAP-END]]` pair and names them by this index. A transcript containing an
+unterminated block is a truncated run: the completed captures before it are written and the partial
+one is not.
+
+`chanmap` — which bit of each sample byte carries which signal, written out rather than implied by
+the base pin. A capture whose channel assignment has to be inferred from a build symbol is a capture
+whose meaning lives outside the file.
+
 ### The trailer
 
 `[[CAP-END]] lines=<n> bytes=<n> crc32=<8 hex>`
