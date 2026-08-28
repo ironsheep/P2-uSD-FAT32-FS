@@ -20436,3 +20436,78 @@ sample grid (refuted **by like-for-like reproduction**) are all eliminated. **Th
 
 **HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched, LBA 100_000 `$AA`,
 nothing written.
+
+# Session 128 — bench — 2026-08-28 — ⭐ **THE STEP IS SHARED IN SHAPE BUT NOT IN SIZE.** Stamp fixture completed on equal footing; stable-region fixture offset is **+0.50 sysclks exactly**.
+
+⚠ **DISCLOSURE (central §6):** brief read before running. Values machine-printed; sums re-derived.
+
+**Tree:** buildable `72225d4` · driver `410e20e` **unmoved** · roster `1af7f0d` **unmoved** · scope
+**clean**. Card `$0000_0F14` VIOLET seated. Logs `-041008` (build 1) · `-041110`, `-041222` (build 2 ×2).
+All `exit 0`, 6-7 s.
+
+## ✅ BUILD 1 — the stamp is restored, and the session-122 trap is closed
+
+`*** POSITION-STAMPED SECTOR WRITTEN to LBA 100_000 ***`. Completed and wrote.
+**Its numbers are deliberately NOT harvested** — it carries the read-after-write confound, as you said.
+
+## ✅ THE VOIDING CHECK PASSED
+
+`fixture ON THE WIRE: about half the bits differ -- position stamp or random` — **not ALTERNATING**, on
+both build-2 runs. **The re-stamp took**, so the numbers below stand. MISO **2_047** as pre-registered,
+exactly half of `$AA`'s 4_095. SCK 8_190, MOSI 0, CS 0.
+
+## ⭐ THE ANSWER TO YOUR QUESTION — SHAPE SHARED, MAGNITUDE NOT
+
+| fixture | first half | second half | last quarter | **step** |
+|---|---|---|---|---|
+| **`$AA`** (5 runs) | 11.60 – 11.65 | **11.50** | **11.50** | **~0.13 – 0.15** |
+| **stamp** run 1 | 12.03 | **12.00** | **12.00** | **0.03** |
+| **stamp** run 2 | 12.04 | **12.00** | **12.00** | **0.04** |
+
+- ✅ **SHAPE IS SHARED.** Both fixtures show a **flat back half** — second half and last quarter equal
+  to the printed precision — with an **elevated first half**. The stamp's back half is a hard **12.00**
+  on both runs, exactly as `$AA`'s was a hard 11.50 on five.
+- ⛔ **MAGNITUDE IS NOT SHARED.** `$AA` steps ~0.13–0.15; the stamp steps ~0.03–0.04. **About 4x.**
+
+⭐ **So the step is not purely a property of the transaction.** Its *existence* survives the fixture
+change; its *size* does not. On your framing — *"if both fixtures share the step, the step is a
+property of the TRANSACTION and not of the data"* — the honest reading is **partly**: the shape is
+transaction-side, the amplitude is data-side.
+
+⚠ **The repeat was worth taking:** at 0.03 the stamp's step sits close to the printed precision, and a
+single run could not distinguish it from noise. Two runs give 0.03 and 0.04 with the back half pinned
+at 12.00 both times, so **the step is real, just small.**
+
+## ⭐ A CLEANER FIXTURE NUMBER THAN THE ONE WE HAVE BEEN USING
+
+Measured **in the stable region**, where nothing drifts:
+
+```
+stamp 12.00  -  $AA 11.50  =  +0.50 sysclks EXACTLY
+```
+
+⚠ **Session 122's +0.453 was aggregate-derived and mixes in the drifting first half**, where the two
+fixtures have different elevations. **+0.50 is the like-for-like figure** and it is exact on both sides.
+
+## ⭐ UNPROMPTED: THE BURST POSITION IS FIXTURE-CORRELATED AND REPRODUCIBLE
+
+| fixture | burst extent | length |
+|---|---|---|
+| `$AA` (both runs) | **104_418 .. 161_748** | 57_330 |
+| stamp (both runs) | **105_022 .. 162_352** | 57_330 |
+
+**Identical within a fixture, shifted +604 samples between them, same length.** Mechanism only, **cause
+not attributed.** ⛔ **Relevant to `ARM_AT_BURST`:** its constant targets 104_418, so on the stamp the
+window opens 604 samples earlier relative to the burst. The 32_877-sample window has ample margin, so
+**the constant does not need moving** — but the burst start is **not** a fixture-independent landmark
+and should not be treated as one.
+
+## Also recorded
+
+Stamp aggregates: **12.0186** (24_602; bins 473/1_063/511) and **12.0200** (24_605; 470/1_066/511),
+against session 121's **12.0308**. ⭐ **Bin 13 is 511 in all three** — the two lower bins move, the
+13-sysclk bin does not. Noted, not interpreted. `t_entry` 1_798 · `t_exit` **2_058** (reproducing the
+`$5A5A` figure again). endptr **229_376** full, guard intact, burst inside the window.
+
+**HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched. ⭐ **LBA 100_000 holds a
+POSITION STAMP again** — the `$AA` trap from session 122 is cleared.
