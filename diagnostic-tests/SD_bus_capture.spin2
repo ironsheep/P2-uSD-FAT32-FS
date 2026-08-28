@@ -1375,6 +1375,8 @@ DAT ' ---- capture target and the state shared with the capture cog ----
     capCtl      LONG    0[CTL_LONGS]
     capEvents   LONG    0[EVENT_MAX]
     capCog      LONG    0
+    exportHp    LONG    0                       ' hp and SPI Hz are read from the driver BEFORE
+    exportHz    LONG    0                       ' it is stopped; the export needs them after
     secBuf      BYTE    0[SECTOR_BYTES]
 
     rdT0        LONG    0                       ' caller: before the captured transaction
@@ -1756,7 +1758,36 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     ' flawless and worthless, so every gate verdict is stamped into the .cap header -- and a
     ' verdict cannot be stamped before it is decided. G4 in particular is recorded a few lines
     ' above this one. Emitting first would ship a header whose gate fields all read UNSET.
-    exportCapture(@capBuf, capSamples(), halfPeriod, sd.getSPIFrequency())
+    '
+    ' *** THE DRIVER IS SHUT DOWN BEFORE THE EXPORT, AND THIS IS AN EXPERIMENT, NOT A TIDY-UP.
+    ' *** Session 133 hung here: TWELVE lines emitted at full cadence, cleanly terminated, and
+    ' line thirteen never began -- then 294 s of silence to the timeout. Session 134 read two
+    ' more facts out of that same transcript without spending a run: no [finish] marker of any
+    ' kind, so the export genuinely never returned; and the eleven inter-line gaps ran a steady
+    ' ~2 ms until the LAST one, which took 16 ms. *** SOMETHING CHANGED ONE LINE EARLY, and an
+    ' abrupt stop between two well-formed records after an 8x deceleration is the shape of a
+    ' BUFFER FILLING, not of a crash. ***
+    '
+    ' The one structural difference between this arm and CERT_EXPORT -- which moved all 2_390
+    ' lines in 4.762 s -- is the COG COUNT. initCardOnly() launches the driver's worker cog and
+    ' nothing stopped it; CERT_EXPORT opens no card and exports with one cog. NOTE WHAT DOES
+    ' NOT DO THIS JOB: finish()'s sd.unmount() only unmounts the filesystem. Stopping the worker
+    ' needs sd.stop(), which is the method that reaches COGSTOP(cog_id).
+    '
+    ' *** THIS IS THE B LIMB OF A CONTROLLED PAIR AND THE A LIMB IS ALREADY MEASURED. ***
+    ' Session 133's run IS the driver-alive limb, complete with its stall point. If this
+    ' completes, the worker cog is implicated. IF IT STILL STOPS NEAR LINE 12, THE WORKER COG
+    ' IS EXONERATED and the cause is the debug path itself under sustained volume -- which is a
+    ' real answer and narrows the hunt either way. Do not read a pass here as merely "fixed".
+    exportHp := halfPeriod
+    exportHz := sd.getSPIFrequency()
+    if cardOpened
+        debug(zstr_(@pz201))
+        sd.stop()
+        cardOpened := FALSE                     ' finish() must not now call unmount() on a
+                                                ' stopped driver -- see its cardOpened guard
+        debug(zstr_(@pz202))
+    exportCapture(@capBuf, capSamples(), exportHp, exportHz)
 #endif
     finish()
 
@@ -6092,6 +6123,9 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
     pz175    BYTE    "  [finish] pre-waitms", 0
     pz176    BYTE    "  [finish] post-waitms -- emitting marker", 0
 
+    pz201    BYTE    "  [export] stopping the SD worker cog BEFORE the export -- session 133 stalled", 13, 10
+             BYTE    "  [export] at line 13 with it running, and this is the B limb of that pair.", 0
+    pz202    BYTE    "  [export] driver stopped. One cog from here to END_SESSION.", 0
     pz200    BYTE    "  *** .cap CERTIFICATION LIMB. NO CARD IS OPENED AND NO PIN IS READ. ***", 13, 10
              BYTE    "  *** No capture is taken, the streamer is never armed and the capture cog is", 13, 10
              BYTE    "  *** never launched. capBuf is filled BY ARITHMETIC and exported, so this run", 13, 10
