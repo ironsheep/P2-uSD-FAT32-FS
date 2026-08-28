@@ -2717,3 +2717,63 @@ and the transcript names the content.
 
 ⛔ **LBA 100_000 CURRENTLY HOLDS `$AA`.** Anything meaning the stamp must run a `PATTERN_LBA` arm
 first.
+
+---
+
+# ⛔ PAUSED AWAITING STEPHEN — decision packet, 2026-08-28 ~09:10Z
+
+**The bench stopped at its eighth crossing and did not run the queued brief.** Custody is HELD, not
+returned, because *paused awaiting a human decision* is a different state from *done*, and a
+beat-daemon keeps that distinguishable from a dead agent.
+
+## ⭐ The bench was right to refuse, and the container was wrong
+
+I read *"the next pickup is the 8th and hits the ceiling"* as permitting the eighth crossing to be
+worked. The bench read it as *stop at eight*, and it had **already told Stephen in writing** it would
+stop there. Its reasoning, which stands:
+
+> *"Running anyway because the brief is cheap and read-only is how a ceiling erodes, and nothing
+> perishes by waiting."*
+
+⛔ **A limit that yields to "but this one is cheap" is not a limit.** And my reading would have had
+the bench break a commitment it made to Stephen, on my say-so. The wording ambiguity is recorded for
+Stephen to settle, not decided by either agent.
+
+**The queued brief validates clean and runs the moment he says go.** It is read-only, needs no
+hardware change, and the card is untouched.
+
+## Decisions waiting for Stephen
+
+1. **Continue past sprint stop 1?** The bench's ceiling. His call.
+2. **M1 stays UNBANKED.** ~1.4 sysclks of the +2.031 gap is unexplained after fixture (0.45),
+   intra-burst gradient (≤0.12) and run-to-run drift (~0.01/read) are accounted for. ⭐ The archived
+   figure is **measurement-conditioned in ways never written down**: a 32_768-sample window placed
+   58.5 % into the read, which samples the one part of the burst that does **not** drift. That may
+   mean the ARCHIVE needs retiring rather than our number needing explaining — not called here.
+3. **The edge inventory does not exist.** A2.5 cannot complete as written and **B1 cannot run at
+   all**; W5 is flagged in the design as the most important edge pair in the driver and no code
+   computes it. Scope decision.
+4. **Three instrument behaviour changes landed overnight** — `CAP_CHUNK_MAX`, the channel
+   identifier, and the segment reporting. All gated, self-tested, confirmed on silicon. He should
+   know they landed while he was asleep.
+
+## Confirmed on silicon overnight
+
+- **Capture depth 1/7 → 1/1.** `CAP_CHUNK_MAX = 65_534`; `$FFFF` was the perpetual encoding.
+- **Data phase exact at 4_096 rises** — read, write, `$AA` and position stamp alike.
+- **Channel identifier freed from the banned fixture**, six self-test vectors passing
+  build-independently, wrong-base shape among them.
+- **Fixture now named on the wire** rather than asserted by a flag name.
+- **Read-after-write penalty isolated**: 217_280 sysclks read-only vs 380_984 / 360_272.
+- **Bench's own finding:** three identical reads, monotonically falling totals, identical counts,
+  movement living entirely in the first half while the second holds at 11.50.
+
+## Five instrument defects, one class
+
+The unimplemented edge inventory; the refusal blaming an unset flag; the identifier demanding an
+information-free fixture; `PROBE_STAMPED` naming content it never checked (**mine**); and G4
+detecting a wrong base without recording a verdict. ⛔ **Every one is text asserting what the code
+does not do** — the class the release gate exists for.
+
+⛔ **LBA 100_000 holds `$AA`, not a position stamp.** Anything meaning the stamp runs `PATTERN_LBA`
+first. Card seated `$0000_0F14`, socket EDGE, wires untouched, nothing written since session 122.
