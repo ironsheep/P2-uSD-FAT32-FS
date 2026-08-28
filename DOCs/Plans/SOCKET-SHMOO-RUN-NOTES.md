@@ -19317,3 +19317,83 @@ fixture's bits **nowhere**. **The container has the diff.**
 - ⛔ Stephen's re-land is **still not implicated** — no pin was driven on this run either.
 
 **NEXT CARD: none** *(socket empty, wires untouched — the state to stay in)*
+
+# Session 115 — bench — 2026-08-28 — ✅✅ **A1.1 V2 PASSES. THE V2 WIRING IS CERTIFIED — the first V2 baseline exists.**
+
+⚠ **DISCLOSURE (central §6):** I read the container's brief before running, as I had to — it carries
+the command. It also carried **pre-registered expectations** (*"Expect FOLLOWED 4/4 … P54 control
+OPEN, G2 PASS"*). Every number below is machine-printed and unshaped by that, but **what I chose to
+look at beyond the gate could be**, so the two anomalies at the end are flagged as mine, found by
+reading the whole log rather than by checking the expectations.
+
+**Tree at run:** buildable `2ca2556` · driver `410e20e` **unmoved** · roster `1af7f0d` **unmoved** ·
+`git status --short -- src/ diagnostic-tests/` **empty**. Doc dirt: none. Compiler **PNut-TS v1.55.4**.
+Socket EMPTY, card OUT, wires untouched. `exit 0` · `END_SESSION` · **5 s** · log
+`tools/logs/SD_bus_capture_260828-012301.log`.
+
+## ✅ BOTH GATES PASSED — and the second one is not vacuous
+
+**Gate 1 — self-test 9 of 9.** Every vector returned its expected verdict: `GOOD`→PASS, `OPEN`→OPEN,
+`SWAP`→SWAP, `SHORT`→SHORT/COUPLING, `COUPLE`→SHORT/COUPLING, `STUCK`→STUCK, `INVERT`→INVERTED,
+`CTRL-OK`→OPEN, `CTRL-NG`→SWAP.
+
+**Gate 2 — the new vacuous-pass detector is SATISFIED ON EVIDENCE, not merely un-triggered.** The
+nine verdicts are **six distinct values**, not one repeated. That is the direct answer to session
+114's 2/9: a stuck-at-one-value evaluator cannot produce this spread.
+
+## ✅ THE WIRING VERDICT — 4 FOLLOWED, 12 QUIET of 16, control OPEN
+
+| driven source | mapped pad | result | others |
+|---|---|---|---|
+| MISO **P58** | **P50** | FOLLOWED both levels | P51/P52/P53 quiet |
+| MOSI **P59** | **P51** | FOLLOWED both levels | P50/P52/P53 quiet |
+| SCK **P61** | **P53** | FOLLOWED both levels | P50/P51/P52 quiet |
+| CS **P60** | **P52** | FOLLOWED both levels | P50/P51/P53 quiet |
+| **CTRL P54** *(no mirror)* | — | ⭐ **OPEN** — nothing followed | all four quiet |
+
+`>>> HARNESS PASS. All four stubs follow both levels, each on its OWN pad and on no other, and the
+P54 control moved nothing.` **G2 stub transparency: PASS.** G1/G3–G9 print `N/A on this arm`, which
+is correct by construction.
+
+⭐ **Stephen's re-land is confirmed correct at offset -8.** Sessions 113/114 could not say this: the
+fault was the evaluator both times and no pin was ever driven. **The V2 map is now measured, not
+asserted.**
+
+## ⚠ ANOMALY 1 — A FIGURE THIS CAMPAIGN IS STILL ROUTING DECISIONS FROM IS STALE
+
+**Observation, not a verdict.** The header prints `window = 229_376 sysclks (655 us)` at
+`samples=229_376  buffer=229_376 bytes`. Across the recent log set the window takes exactly two
+values, and they are the two capture geometries:
+
+| geometry | samples / buffer | window |
+|---|---|---|
+| **8-pin** (1 byte/sample) | 229_376 / 229_376 B | **655 us** |
+| **16-pin** (2 bytes/sample) | 147_456 / 294_912 B | 421 us |
+
+⛔ **Neither is 93 us.** The record G1/M1 were routed to A2.4 on says *"93 us capture vs a 648–1066 us
+transaction = 8.8–14 % coverage."* Against **655 us** the same transaction is roughly **61–100 %**
+covered. **I am not claiming G1 is now testable** — that is the container's call and G1 prints N/A on
+this arm regardless. What I am reporting is that **the premise of the A2.4 routing has moved and
+should be re-checked before more work is planned around it.**
+
+## ⚠ ANOMALY 2 — a 34.6 MB log that BSD grep reads as EMPTY
+
+`tools/logs/SD_bus_capture_260827-235111.log` (2026-08-27 23:48, a `-t 180` run) is `file`-typed
+**`data`, not ASCII text**. On macOS grep silently returns nothing from it. ⛔ **This is the third
+firing of the NUL-mutes-BSD-grep class.** Anyone analysing that run's hang from this host will get a
+clean-looking empty result. Named here so it is not mistaken for an absent symptom.
+
+## Cosmetic — one doubled sigil in the header
+
+`mode word (no count) = $$E0E6_0000   xfrq = $$8000_0000` and `probe sector = $$0000_5A5A`. Doubled
+`$`. No value is wrong; recorded so it is fixed deliberately rather than re-found.
+
+## Rig record
+
+`.claude/rig-state` now carries the V2 harness as **`verified:` 2026-08-28T07:23Z** with this log
+cited. The run also verified three fields for free: **board power ON**, **plug
+`/dev/tty.usbserial-P9whu7bn`**, **active socket EDGE**. ⚠ `socket.contents` stays **`asserted`, not
+verified** — this arm *requires* an empty socket but does not *check* for one; the clean 4/4 with P58
+driven is corroboration, not an identify.
+
+**NEXT CARD: none** *(socket empty, wires untouched — the state to stay in)*
