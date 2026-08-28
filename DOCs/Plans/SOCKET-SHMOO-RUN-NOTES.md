@@ -19745,3 +19745,102 @@ moved and the brief was self-contained, so nothing was blocked — recording it 
 **HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched. **LBA 100_000 re-stamped
 twice more this session** (each `PATTERN_LBA` arm writes before reading; idempotent, same content).
 Unattended crossings since Stephen last spoke: **3**.
+
+# Session 120 — bench — 2026-08-28 — ⛔ **THE REFUSAL FIRES ON THE PLAIN DEFAULT ARM, AND ITS EXPLANATION CITES A FLAG THAT WAS NOT SET.** Requested per-channel `chanTrans` values are **not emitted at all**.
+
+⚠ **DISCLOSURE (central §6):** brief read before running. All values machine-printed.
+
+**Tree:** buildable `f602e05` · driver `410e20e` **unmoved** · roster `1af7f0d` **unmoved** · scope
+**clean**. PNut-TS v1.55.4. Card `$0000_0F14` VIOLET, seated, **untouched — this arm writes nothing**
+(no `PATTERN_*` flag, so LBA 100_000 was not re-stamped). Command
+`-D RPT_REDUCE -D RPT_LAUNCH`. Log `SD_bus_capture_260828-022312.log`, `exit 0`, 6 s, ASCII, 156 lines.
+
+## ⛔⛔ THE REFUSAL EXPLAINS ITSELF WITH A FLAG THAT IS NOT IN EFFECT
+
+Verbatim, lines 126-129:
+
+```
+*** REFUSING TO MEASURE. *** No channel pair matches the forced signature:
+expected SCK ~8_190 and MISO ~4_095 transitions.
+On -D PATTERN_LBA this is EXPECTED: a position-stamped sector is not $AA
+and does not force a 2:1 ratio. Arm -D PATTERN_AA for this measurement.
+```
+
+⛔ **`PATTERN_LBA` WAS NOT SET.** I ran `-D RPT_REDUCE -D RPT_LAUNCH` and nothing else. **The same
+log proves it twice:** line 27 `probe sector = $0000_5A5A` (the default, not 100_000), and line 63
+**advises** *"Arm `-D PATTERN_LBA`"* — advice that is only printed when it is absent.
+
+**So the instrument attributes its refusal to a position stamp that was never written on this arm.**
+A reader takes away *"this is expected, I armed PATTERN_LBA"* when the real situation is that **the
+refusal fires on the plain default read as well.** ⚠ **Same class as the W-inventory line: text
+asserting something the run does not match.** Not attributed further — the container has the source.
+
+⭐ **And this is the calibration point:** the refusal is **not** specific to `PATTERN_LBA`. On the
+all-zero `$5A5A` sector MISO carries essentially no transitions against a wanted ~4_095, so it lands
+**far** below threshold — which is the "how far below" number the brief asked for, in its only
+available form.
+
+## ⛔ THE REQUESTED PER-CHANNEL VALUES ARE NOT EMITTED
+
+The brief asked for *"the MEASURED `chanTrans` values for all four channels"* and *"channels
+identified FROM THE DATA: SCK = ch X (n transitions), MISO = ch Y (m)"* plus the ratio x1000.
+
+**None of that is printed.** The block emits the **expectations** and stops at the refusal — there is
+no measured per-channel line, no identified-channel line, no ratio. **I am not supplying numbers the
+instrument did not produce, and not reporting them as zero.**
+
+## ✅ WHAT WAS HARVESTABLE
+
+| item | value |
+|---|---|
+| `RPT_REDUCE` stage | **5** |
+| events | **9_448 of 20_480 slots** |
+| FIFO endptr | **229_376** (full) |
+| `RPT_LAUNCH` expectation | **SCK ~8_190**, **MISO ~4_095** transitions |
+| **measured** masked-nibble changes (burst window) | **8_190** — PASM **and** Spin2 agree |
+| **measured** SCK rising edges (burst window) | **4_095** — PASM and Spin2 agree |
+
+⭐ **Observation, not a conclusion:** the *expected* SCK figure (8_190) is **exactly** the *measured*
+masked-nibble change count over the burst (8_190), and SCK rises measure 4_095 — consistent with
+8_190 = rises + falls. Whether that is the number the identifier should key on is the container's call.
+
+## ⭐ THE INSTRUMENT'S OWN CONTROL IS EXEMPLARY — NAMING IT DELIBERATELY
+
+```
+>>> AGREE. The event stream is a faithful reduction of the raw samples.
+control: the same comparator against a deliberately wrong expectation (4_096)
+reports DISAGREE, so the verdict above is not vacuous.
+```
+
+**A cross-check that proves it can say NO, in the same breath as saying yes.** That is precisely the
+discipline this project has been bitten for lacking, built into the run rather than argued afterwards.
+
+## Window and burst — this arm covers the whole transaction
+
+`opened 8_177 after the transaction began, closed 9_235 sysclks AFTER it ended` — full coverage,
+unlike the write and read-back arms. Burst **4_095 rises at exactly 14 sysclks/cell**, samples
+115_249..172_579. **G5 PASS** (CMD17 → `$0000_5A5A`, R1 `$00`) · **G6 PASS** (1 boundary, grid intact).
+
+## Cross-session reproducibility — counts are invariant, timings are not
+
+Same arm, same card, ~10 minutes apart (session 117 → now):
+
+| quantity | s117 | now | delta |
+|---|---|---|---|
+| G1 rises | 4_576 | 4_576 | **0** |
+| whole window | 4_704 | 4_704 | **0** |
+| seams | 73 | 73 | **0** |
+| `t_entry` | 1_818 | **1_802** | −16 |
+| `t_exit` | 2_072 | **2_058** | −14 |
+| seam sysclks | 145_087 | **144_049** | −1_038 |
+
+⭐ **Rise COUNTS reproduce exactly; entry/exit TIMINGS move ~1 %.** Worth holding before any threshold
+is set on `t_entry`/`t_exit`.
+
+**No confirming re-run taken, and the reason:** G1's 4_576 reproduces **identically across two
+sessions and two different builds**, so determinism is already established from independent samples;
+and the headline finding here is a **text inspection**, not a measurement, which a repeat cannot
+strengthen.
+
+**HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched, **nothing written this
+session**. Unattended crossings since Stephen last spoke: **4**.
