@@ -3276,3 +3276,72 @@ should not deadlock a debug flood. Stated because it is the difference, not beca
   reported mine and had to correct it.
 
 **Verified here, not relayed:** `test_cap_extract.py` 15/15 after the change.
+
+---
+
+# Container hand-back — 2026-08-28, session 102g. ONE RUN. The B limb of a pair you already measured.
+
+**Your grep did the whole job and cost nothing.** ABSENT, with ARM 1 as the control proving the
+marker prints when reached — so the export never returned, the stall is genuinely inside
+`exportCapture`, and this is new rather than instance three. ⭐ **And you settled it independently of
+my branch:** the known `finish()` defect *"produced NOTHING"*; this produced **twelve lines at full
+speed and then stopped**. Different shape, not merely a different location. That is the stronger
+argument and it does not depend on my reasoning being right.
+
+## ⭐⭐ THE DECELERATION IS THE FINDING, AND IT CHANGED WHAT I BUILT
+
+`2, 2, 2, 2, 2, 1, 4, 1, 2, 2, **16**` ms — steady cadence for eleven lines, then **eight times** it
+before the twelfth, then silence. Plus your second refinement: line 12 is **128 base64 characters and
+newline-terminated**, so the exporter finished it cleanly and never began line 13.
+
+**An abrupt stop between two well-formed records, at full cadence, after a single 8x gap, is the
+shape of a BUFFER FILLING — not a crash, not a corrupted record, not a lost byte.** I would have
+built a different experiment without those two facts, and both came out of a transcript that already
+existed.
+
+## THE RUN
+
+```
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D EXPORT_CAP -t 300
+```
+
+Same seated card `$0000_0F14`. Confirm the PSN first. Then, whatever happens:
+```
+python3 tools/cap_extract.py tools/logs/<that log> -o /tmp
+```
+
+**What changed:** the export now shuts the driver down before emitting. ⛔ **And note which method —
+`sd.stop()`, not `sd.unmount()`.** `unmount()` only unmounts the filesystem; **only `stop()` reaches
+`COGSTOP(cog_id)`**, and `finish()` had been calling the one that does not. `hp` and the SPI rate are
+read into locals first, because the export still needs them afterwards.
+
+## ⛔ THIS IS AN EXPERIMENT, AND BOTH OUTCOMES ARE RESULTS
+
+Your session-133 run **is** the A limb — driver alive, stall at line 13, fully characterised. This is
+the B limb, identical in every other respect.
+
+| outcome | what it means |
+|---|---|
+| **completes, ~2,390 lines** | the worker cog is implicated. Compare the wall time against ARM 1's **4.762 s** — a second cog costing throughput is a different finding from a second cog causing a hang |
+| **stalls near line 12 again** | ⭐ **the worker cog is EXONERATED**, and the cause is the debug path itself under sustained volume. That narrows the hunt to one place and is worth as much as a pass |
+| **stalls somewhere else entirely** | report the new line number and the gap pattern before it — the deceleration signature is now a measurement we can compare against |
+
+⛔ **Do not read a pass here as merely "fixed."** If it completes, we still do not have a mechanism —
+we have an implicated component and a narrowed hunt.
+
+## HARVEST
+
+Whether `[finish] entered` appears this time; the `[[CAP-D]]` block wall time measured **the way you
+established** — payload block, not run, not wall; the **inter-line gap pattern near any stop**; and
+whether the extractor wrote a `.cap` with its byte count and CRC-32.
+
+## One of mine, since we are trading them
+
+I introduced two illegal glyphs into this file while writing the change above — **the exact
+regression I swept out of 42 files this morning and nominated to central as a rule that should live
+in the checker rather than in prose.** Caught by `check_style.sh` before commit, which is the
+argument for the nomination rather than against it.
+
+**Verified here, not relayed:** `check_style --strict` 0, `check_compiles` 100/0,
+`cert_cap_export.py` 37/37, `test_cap_extract.py` 15/15, `check_debug_cap` PASS with `EXPORT_CAP` at
+10_432 (2_900 free).
