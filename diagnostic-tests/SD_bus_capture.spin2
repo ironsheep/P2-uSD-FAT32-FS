@@ -3458,7 +3458,7 @@ PRI launchDelayAuto(halfPeriod) | chIdx, trans, sckCh, dataCh, sckTrans, dataTra
 ' four counts in the single pass above rather than four passes over the same window.
 
 
-PRI measureLaunchDelay(sckCh, misoCh, lo, hi, halfPeriod) | idx, prev, cur, edgeIdx, samples, total, delay, misoPrev, misoCur, cellGap, mid, aTotal, aSamples, bTotal, bSamples
+PRI measureLaunchDelay(sckCh, misoCh, lo, hi, halfPeriod) | idx, prev, cur, edgeIdx, samples, total, delay, misoPrev, misoCur, cellGap, mid, aTotal, aSamples, bTotal, bSamples, tailLo, tTotal, tSamples
 ' For each SCK rising edge, how many sysclks until MISO next changes. That delay is the
 ' card's DataOut launch time relative to our clock -- the physical quantity the whole
 ' bit-centering question is about.
@@ -3497,6 +3497,23 @@ PRI measureLaunchDelay(sckCh, misoCh, lo, hi, halfPeriod) | idx, prev, cur, edge
     aSamples := 0
     bTotal   := 0
     bSamples := 0
+
+    ' *** AND THE LAST QUARTER SEPARATELY, TO TEST WHETHER THE GRADIENT ACCELERATES. ***
+    ' The halves refuted truncation-to-early by SIGN -- the early half reads HIGHER, so a
+    ' capture truncated to the early part would read HIGH, while the archive sits LOW. But the
+    ' archive's window did not merely truncate: FOUR-MIRROR-CAPTURE-DESIGN records those
+    ' captures opening 58.5 % INTO THE READ, and its counts are 32768/7 and 32768/14 -- a
+    ' 32_768-sample window placed MID-BURST. That samples the LATE part, which the halves show
+    ' reads LOWER, so window placement has the RIGHT sign where truncation had the wrong one.
+    '
+    ' What it does not yet have is magnitude: the halves differ by only ~0.12 sysclks against
+    ' a 1.5 residual. A LINEAR gradient extrapolates to ~11.44 in the tail and closes nothing.
+    ' Only an ACCELERATING gradient could approach the archive's 10.000. So the final quarter
+    ' is totalled apart: tail ~= second half means linear and window placement is refuted too;
+    ' tail well BELOW it means the gradient steepens and the archive's placement matters.
+    tailLo   := lo + (((hi - lo) * 3) / 4)
+    tTotal   := 0
+    tSamples := 0
     if cellGap > 63
 #ifndef NO_CAPTURE
         debug("    *** REFUSING TO MEASURE: a bit cell of ", udec_(cellGap), " sysclks exceeds")
@@ -3529,6 +3546,9 @@ PRI measureLaunchDelay(sckCh, misoCh, lo, hi, halfPeriod) | idx, prev, cur, edge
                 else
                     bTotal += delay
                     bSamples++
+                if idx >= tailLo
+                    tTotal += delay
+                    tSamples++
             edgeIdx := -1
         prev     := cur
         misoPrev := misoCur
@@ -3577,6 +3597,14 @@ PRI measureLaunchDelay(sckCh, misoCh, lo, hi, halfPeriod) | idx, prev, cur, edge
 #endif
 #ifndef NO_CAPTURE
         debug(zstr_(@pz189))
+#endif
+    if tSamples > 0
+#ifndef NO_CAPTURE
+        debug("    burst LAST QUARTER: n=", udec_(tSamples), " mean x100 = ", ...
+              udec_((tTotal * 100) / tSamples), "   (linear would put it near the second half;")
+#endif
+#ifndef NO_CAPTURE
+        debug(zstr_(@pz190))
 #endif
 
 
@@ -4276,6 +4304,9 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
     pz189    BYTE    "    (halves differing means the launch DRIFTS across the burst -- which would", 13, 10
              BYTE    "     explain the archived M1's lower mean and single bin as artifacts of a", 13, 10
              BYTE    "     capture truncated to the early 57 %. Equal halves refutes that.)", 0
+    pz190    BYTE    "     well below it means the gradient STEEPENS, and the archive's window --", 13, 10
+             BYTE    "     32_768 samples opened 58.5 % into the read, so LATE -- would then be", 13, 10
+             BYTE    "     sampling a region that genuinely reads lower.)", 0
     ldvExact   BYTE    "EXACT    signature dead on, mapped channel  ", 0
     ldvLoBand  BYTE    "BAND-LO  95 % of the reference, accepted    ", 0
     ldvHiBand  BYTE    "BAND-HI  105 % of the reference, accepted   ", 0
