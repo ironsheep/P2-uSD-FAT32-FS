@@ -20692,3 +20692,73 @@ step earning its place on its first outing: the evaluator pattern produced a fal
 
 **HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched. The benchmark writes to
 its own scratch area; LBA 100_000's stamp was not the subject of this run.
+
+# Session 131 — bench — 2026-08-28 — ✅ **STEP A CLOSE-OUT: 18/18, AND THE WRITE-REFUSED GATE IS NOW GENUINELY READ — `write-refused count: 0`.**
+
+**Tree:** buildable `1e33f5d` · driver `ca8e1c4` **unmoved** · roster `ca8e1c4` **unmoved** · scope
+**clean**. **Card re-verified `SN:$0000_0F14`** before the run. `exit 0`, healthy termination
+(`Shutdown initiated: End marker detected`), **2 s run / 12 s wall**.
+Log `SD_RT_v180_contract_tests_260828-142136.log`, 121 lines.
+
+## ✅ THE GATE THAT COULD NOT BE READ LAST SESSION IS READ
+
+```
+* Test #18: no metadata-region write was refused
+  write-refused count: 0
+   -> pass
+* 18 Tests - Pass: 18, Fail: 0
+```
+
+⭐ **This is a MEASURED zero, not an unread one.** The vehicle carries two real call sites
+(`SD_RT_v180_contract_tests.spin2:238` and `:239`), which is precisely what the benchmark and
+`SD_RT_speed_tests` lacked. **Step A's sixth cell is now satisfied.**
+
+⚠ **One precision, and it is the project's own standard:** the gate is well *constructed* — an
+equality assertion at `:238` plus an explicit diagnostic limb at `:239-240` that prints the refused
+sector — and its source comment names the exact trap it exists for (*"mount failures as PASS the
+session before. A guard nothing reads is not a guard."*). ⛔ **But no run in this campaign has
+exercised the failing limb.** "Can fail" is **structural here, not demonstrated**. Recording the
+distinction rather than claiming the gate is proven.
+
+## Suite detail — 18 tests, four groups, all pass
+
+Warnings/capabilities disjointness (#1-4) · high-speed negotiation policy (#5-10, incl. `HS_NEVER`
+blocking `attemptHighSpeed()` and invalid/negative modes rejected with `E_INVALID_PARAM: -94`) ·
+v1.8.0 error-code distinctness (#11-14, `deleteFile()` on an absent file → `-40`) · per-mount policy
+reset (#15-16, `mode after unmount: 0`, `remount status: 0`) · worker stack guard intact (#17) ·
+the write-refused floor (#18).
+
+## ⭐ MY CROSS-STREAM FINDING REPRODUCES IN A THIRD VEHICLE
+
+`[SYSTEM] Download completed successfully` is stamped **14:21:35.084**, sitting between Test #10
+(**35.083**) and Test #11 (**35.084**) — i.e. the download-complete message lands **after 10 tests
+have already run and printed.** Same shape as the two benchmark logs.
+
+⛔ **So it is systematic across vehicles, not a benchmark artefact.** Confirms the banked rule:
+**cross-stream timestamp arithmetic is void; within-Cog0 differences remain sound.**
+
+## ⚠ The doubled `$$` sigil defect is NOT swept — it lives in this vehicle too
+
+```
+cardWarnings()     = $$00
+cardCapabilities() = $$00
+```
+
+Root cause read from source: `SD_RT_v180_contract_tests.spin2:100-101` emit a literal `$` *and* use
+`uhex_byte_()`, which prints its own `$`. **Same root cause as the six fixed in the capture
+instrument — the sweep did not reach the regression suites.** Cosmetic; no value is wrong.
+
+## Minor, recorded not chased
+
+Five tests print `4_294_967_295` as their pass value (#1-4, #17) — that is Spin2 `TRUE` (`$FFFFFFFF`)
+rendered unsigned, not a count. Correct but easy to misread as a magnitude; same convention as
+`cardOpened=4_294_967_295` seen earlier.
+
+**HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched.
+
+## ⛔ HELD FOR MY NEXT BUILD — retired flags now build the default arm SILENTLY
+
+`1e33f5d` retired `CERTIFY_ROUTING`, `WIDE_AT_40` and `LEGACY_CHUNK`. **Passing a retired `-D` flag
+produces an ordinary capture that looks like a certification pass**, and the compiler cannot warn
+because an undefined `-D` symbol is just a symbol nothing tests for. **Work only from the newest
+run-sheet block.**
