@@ -2317,7 +2317,37 @@ map is interpretable, and no V2 capture baseline exists yet.
 Add `-D RPT_REDUCE` if you also want `events : N of 20_480 slots` and the `stage` value; the depth
 gate itself no longer needs it.
 
-⛔ **CANDIDATE CAUSES — NONE ADOPTED, and the exactly-2^15 ceiling is the constraint they must all
+### ⭐⭐⭐ LEADING CANDIDATE, FROM STEPHEN: `$FFFF` MAY MEAN *CONTINUOUS*, NOT 65_535
+
+Stephen, 2026-08-28: *"`$FFFF` is unrestricted count of transfers thru streamer, use new command or
+`XSTOP` to stop the streamer."*
+
+⛔ **If that is right, `CAP_CHUNK_MAX = 65_535` is exactly the wrong constant — it IS `$FFFF`.**
+`FLE chunkCnt, ##CAP_CHUNK_MAX` clamps to `$FFFF` on every chunk where `remaining >= 65_535`, so the
+first `XINIT` would be issued **continuous** rather than for 65_535 samples — and **this file never
+issues `XSTOP` anywhere** (grep: zero occurrences).
+
+It also predicts the hangs. A continuous command has no final NCO rollover, so the `XCONT` after it
+can never execute and the *second* `XCONT` stalls forever (`p2kbPasm2Xcont`: *"Stalls until command
+buffer is empty if the buffer is full"*). ⭐ **There are unexplained hangs on this file** — the
+23:48 run, `CERTIFY_ROUTING`, and `WIDE_AT_40` — and the P62 theory was retired without accounting
+for them.
+
+⛔ **TWO OF OUR OWN OBSERVATIONS CUT AGAINST IT**, which is why it is a candidate and not a verdict:
+the **guard stayed intact** on every completing run (a continuous capture should have run past the
+229_376-byte buffer into the 64 sentinel bytes), and the **read arms completed** — reaching
+`WAITXFI`, stamping T1, writing endptr and reducing — which a stalled chain would not.
+
+⭐ **P2KB does not carry this fact in either direction**, so it could not have been caught from the
+KB alone: `p2kbPasm2Xinit` gives 16 bits and a worked 2047-long cap; `p2kbArchModesReference`
+documents `D[31:28]` and `D[19:16]` and stops. Confirming it from the Silicon Doc is worth a P2KB
+gap report.
+
+⭐ **THE RUN BELOW DISCRIMINATES THIS TOO, unchanged.** A continuous first chunk shows as an endptr
+at or beyond the buffer end **with a disturbed guard**; an early stop shows as ~32_768 with the guard
+intact. Watch the `guard:` line and the endptr together.
+
+⛔ **OTHER CANDIDATES — NONE ADOPTED, and the exactly-2^15 ceiling is the constraint they must all
 meet.** The obvious suspect is a narrow count field: `CAP_CHUNK_MAX` is **65_535** on the reading
 that the count is `D[15:0]`, and a ceiling at 32_768 is exactly *one bit* narrower.
 
