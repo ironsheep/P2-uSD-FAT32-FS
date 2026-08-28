@@ -1744,3 +1744,72 @@ startup failure) and is classified separately on purpose. Do not fold it into th
   regression result taken since the harness was fitted needs re-reading.
 - ⛔ **A handful of clean runs settles NOTHING.** At the observed ~70% rate, ten cycles with no
   failure would be surprising; two or three clean cycles would not be. Let it run.
+
+---
+
+## 2h. ▶ WIRES-LIFTED PROOF — forensics, then format, then read/write incl. HIGH SPEED
+
+**Wires are LIFTED and stay lifted for all of this.** Card is the seated one, MBR zeroed.
+Three steps, in order. Total bench time: minutes.
+
+### STEP 1 — two minutes of forensics, READ-ONLY, before the card is formatted
+
+```bash
+cd tools
+./run_test.sh ../diagnostic-tests/SD_dump_mbr_vbr.spin2 -t 60
+```
+
+⭐ Read-only and mount-free (`initCardOnly` + `readSectorRaw`); **0 write calls**, so it is safe on
+the damaged volume and cannot repeat the `fsck` hazard you correctly avoided.
+
+**The one fork worth resolving before we lose the evidence:**
+
+| sector 0 reads as | means | consequence |
+|---|---|---|
+| **all $00**, a clean 512 bytes | something wrote **512 bytes of zeros to LBA 0** | ⛔ a real driver question — neither `multicog` nor `cogcwd` has any reason to touch LBA 0 |
+| **partial / garbage / half-old-data** | an **interrupted** write | ✅ fully explained by the reset, thread closes |
+
+**Also harvest:** whether the VBR and the FAT32 **backup** VBR survive. Damage confined to exactly
+one sector is the reset-during-program signature; damage spanning an erase block is not.
+
+⚠ **Why this is worth two minutes and not more:** Stephen's call stands — *"an abort of our own
+process is an exceptional condition, that's not a normal condition."* The timeout does not kill the
+P2; `pnut-term-ts` merely stops listening, and it is the **next download** that resets the board,
+mid-program. A user's hung cog cannot do that. This step exists only to confirm the mechanism, not
+to reopen the question.
+
+### STEP 2 — format, and go
+
+Formatting is authorised on this card. Reformat to a clean FAT32 baseline and confirm it mounts.
+
+### STEP 3 — THE ACTUAL PROOF: read/write works over the lifted wires, at BOTH speeds
+
+**Normal arm** — short, exercises mount + read + write + verify:
+
+```bash
+./run_test.sh ../src/regression-tests/SD_RT_write_integrity_tests.spin2 -t 60
+./run_test.sh ../src/regression-tests/SD_RT_mount_tests.spin2 -t 150
+```
+
+⚠ `mount` gets **150 s, not 120** — it has run 119.9 s healthy against a 120 s budget, which is
+0.1 s of margin and a false-timeout generator independent of anything electrical.
+
+**High-speed arm** — ⭐ **this is the limb the sprint plan calls most likely to expose a rig effect,
+and it has never been run:**
+
+```bash
+./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D HIGH_SPEED -t 180
+```
+
+⭐ **`SD_performance_benchmark.spin2` is the ONLY vehicle in the tree carrying a `HIGH_SPEED` path**
+(`:252`). The earlier change request to plumb `HIGH_SPEED` through eight regression suites is
+**withdrawn as unnecessary** — this is the better instrument anyway, because it reports
+**throughput**, and a stub that loads the bus degrades throughput long before it breaks a test. A
+pass/fail column cannot see a margin loss; a KB/s number can.
+
+**HARVEST across all three:** pass/fail, **negotiated rate**, **throughput in KB/s**, CRC retry and
+mismatch counters, and wall duration. Compare throughput against any archived benchmark figure on
+this card.
+
+⛔ **Do NOT run `run_stall_rate.sh`.** It was repaired after scoring 3019 mount failures as PASS,
+and its repairs have not been exercised on hardware. It is not part of this step.
