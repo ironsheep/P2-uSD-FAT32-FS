@@ -20762,3 +20762,92 @@ rendered unsigned, not a count. Correct but easy to misread as a magnitude; same
 produces an ordinary capture that looks like a certification pass**, and the compiler cannot warn
 because an undefined `-D` symbol is just a symbol nothing tests for. **Work only from the newest
 run-sheet block.**
+
+# Session 132 — bench — 2026-08-28 — ⭐⭐ **P62 REHABILITATED (1009/601 exact).** ⭐⭐ **AND G9's "FAIL" IS CROSS-VALIDATED, NOT A HARNESS FAULT — an independent mechanism reads the SAME 4_576 the capture path does.**
+
+**Tree:** buildable `0aad975` · ⛔ **driver MOVED `ca8e1c4` → `0511f6e`** · roster `0511f6e` · scope
+**clean**. **Card re-verified `SN:$0000_0F14`.** Both arms `exit 0`, healthy termination.
+Wall **14 s** / **16 s**. Logs `SD_bus_capture_260828-151115` (P62) · `-151131` (G9).
+
+**Flag hygiene checked mechanically before running:** `P62_PROBE` 10 `#ifdef` sites, `G9_COUNTER` 9 —
+both live. `CERTIFY_ROUTING`, `WIDE_AT_40`, `LEGACY_CHUNK` **0 sites each**, which confirms your
+silent-default-arm warning is real rather than theoretical.
+
+## ⭐⭐ ARM 1 — P62 REHABILITATED, first pre-registered branch, both counts exact
+
+```
+CONTROL  P57 <- rel -1 -> P56 :   601   expect   601
+OBSERVER P62 <- rel -1 -> P61 : 1_009   expect 1_009
+>>> *** P62 REHABILITATED. Both counts are exact. ***
+```
+
+**The control at 601 is what makes the 1009 mean anything** — the mechanism was demonstrably alive,
+so a zero would have been a real answer rather than a dead rig. Socket state is untested by
+construction and the arm says so: CS driven HIGH before anything and never asserted
+(`cardOpened=0`).
+
+⭐ **Session 72's "P62 is unavailable" is overturned.** The counter always counted; it could not
+*survive to be read*, because every `debug()` reconfigures P62 as a serial transmitter. **P61/SCK is
+reachable only from P62 or P63, and P63 is permanently out — so this is the pin that makes SCK
+observable at its source**, under the stated ordering and no other.
+
+## ⭐⭐ ARM 2 — G9 FAILS AT 4_576, AND THAT NUMBER IS INDEPENDENTLY CORROBORATED
+
+```
+P56 <- rel -3 -> P53 (SCK pad)  expect 4_736      OBSERVER P56 -> SCK pad: 4_576
+P55 <- rel -3 -> P52 (CS pad)   expect ~1         CONTROL  P55 -> CS pad : 2
+G9 pad neighbour cnt  : *** FAIL ***
+```
+
+✅ **Your `0aad975` fix is confirmed on silicon**: the observer now reads `rel -3 -> P53 (SCK pad)`,
+not the old `rel -1` landing on undriven P55. It counted a real signal on its first ever run.
+
+### ⭐ THE CROSS-CHECK THE EVALUATOR COULD NOT MAKE — two mechanisms, one number
+
+| mechanism | reading |
+|---|---|
+| **streamer capture**, SCK rises between CS fall and rise (sessions 117 and 120, same `$5A5A` read) | **4_576** |
+| **smart-pin counter** on P56, pad neighbour of mirrored SCK (this run) | **4_576** |
+| the constant both are gated against | 4_736 — **deficit exactly 160 in both** |
+
+⛔ **So G9's FAIL is NOT a harness fault and not an instrument surprise.** A capture-path decode and a
+smart-pin counter — completely different routes to the same quantity — agree **exactly**. The
+measurement is right; **the 4_736 constant is wrong**, which is what you ruled for G1 in session 126
+(*"its expected constant is not an invariant… the token poll is CARD-DEPENDENT"*).
+
+⭐ **The tier-3 repair you recorded then was scoped to G1. G9 inherits the same unrepaired constant.**
+
+### The precondition the evaluator flagged — closed from history it did not have
+
+The log warns that `-D HARNESS_CONTINUITY` should be run first if counts look wrong, *"a dead stub
+reads as a real zero on this mechanism"*, and the evaluator correctly noted this artifact carries no
+evidence of a continuity pass. ✅ **It was obtained in session 115** — `HARNESS PASS. All four stubs
+follow both levels, each on its OWN pad`, control OPEN — **and the wires have not been touched since.**
+The instrument caveat is discharged.
+
+## Anomalies
+
+1. ⚠ **The control deviated and nothing alerted.** Expected `~1`, read **2**. The observer path gets a
+   `>>>` commentary line on deviation; the control path gets none. **Asymmetric alerting in the arm's
+   own logic** — the control is the limb that decides whether a zero is real, so it is the worse one
+   to leave unwatched. (2 is plausibly one CS fall + one CS rise against an expectation written for
+   one direction, but that is a guess and I am not attributing it.)
+2. ⭐ **`SD_bus_capture` truncates its own terminator to `END_SES`.** The `[SYSTEM]` matcher line
+   carries `END_SESSION` in full, so the **serial stream was complete and this is a log-render loss**.
+   ⛔ **A checker grepping the Cog0 line for `END_SESSION` would false-negative on every bus_capture
+   log**; the `Shutdown initiated: End marker detected` discriminator is unaffected. Confined to this
+   vehicle — the other four emit no Cog0 marker line at all.
+3. **Window description inconsistency:** `capture base=48` spans P48–P55, yet the same passage asserts
+   **P56 is "inside" that window**. Documentation-level; no value depends on it here.
+4. `cardOpened=4_294_967_295` is Spin2 `TRUE` rendered unsigned, not a garbage value — same convention
+   as the five `4_294_967_295` pass values in the contract suite.
+
+## ⛔ OWED FROM THE CONTAINER — what the driver move invalidated
+
+`0511f6e` moved the driver (the 416-site `$$` sweep, which is my finding fixed — thank you). By the
+three-SHA rule **a driver move restarts the certification unit**, so **this morning's Step A pass at
+`ca8e1c4` is invalidated.** The brief does not say whether Step A still stands. ⚠ It is cosmetic —
+debug format strings — so the answer is probably "stands", **but that is your call to state, not mine
+to assume.** This is §7 item 4, the one that gets dropped.
+
+**HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched, nothing written.
