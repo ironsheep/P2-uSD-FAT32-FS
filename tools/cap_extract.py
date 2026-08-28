@@ -187,13 +187,13 @@ def scan(lines):
     second capture still delivered its first.
     """
     blocks = []
-    truncated = 0
+    truncated = []
     current = None
 
     for raw in lines:
         if RE_BEGIN.search(raw):
             if current is not None:
-                truncated += 1
+                truncated.append(current)
             current = {"header": {}, "lines": [], "trailer": None}
             continue
         if current is None:
@@ -226,7 +226,7 @@ def scan(lines):
             current = None
 
     if current is not None:
-        truncated += 1
+        truncated.append(current)
     return blocks, truncated
 
 
@@ -252,12 +252,29 @@ def extract(transcript_path, out_dir, repo_root, verbose=True):
         lines = handle.readlines()
 
     blocks, truncated = scan(lines)
-    if truncated and verbose:
-        print(
-            "  truncated: %d block(s) opened and never closed -- not written"
-            % truncated,
-            file=sys.stderr,
-        )
+    # *** SAY WHERE IT STOPPED, NOT JUST THAT IT DID. ***
+    # A truncated block is the signature of a run that HUNG, and the last sequence number
+    # emitted localises the stall to a byte offset in the buffer. Reporting only "1 block
+    # opened and never closed" throws that away -- it was a real gap, raised by the bench on
+    # 2026-08-28 against a brief that promised this tool always names a sequence number. On a
+    # mid-stream CRC failure it did; on truncation-at-open it named nothing, which is the one
+    # case where the number is diagnostic rather than merely accurate.
+    for partial in truncated if verbose else []:
+        got = len(partial["lines"])
+        if got:
+            last = partial["lines"][-1][0]
+            print(
+                "  TRUNCATED -- no .cap written. Block opened, %d line(s) read, last sequence "
+                "%06X (payload byte offset %d), never closed."
+                % (got, last, (last + 1) * 96),
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "  TRUNCATED -- no .cap written. Block opened and NO data line followed; "
+                "the run stopped between [[CAP-BEGIN]] and its first payload.",
+                file=sys.stderr,
+            )
 
     provenance = git_provenance(repo_root)
     stem = os.path.splitext(os.path.basename(transcript_path))[0]
