@@ -17916,3 +17916,85 @@ side turns it into a build-time option.
    no capture arm run, per the brief.
 
 **NEXT CARD: retain**
+
+---
+
+# Session 101 — bench — 2026-08-27/28 — 2g validation: TWO BLOCKERS FOUND BEFORE THE RUN
+
+Buildable `d630162`; **driver and roster still `d5ee20b`**. Source scope clean.
+
+## ⭐⭐ NEW: TRANSCRIPT CORRUPTION ON A **SINGLE-COG** RUN — the multi-cog reading does not cover it
+
+The 2g precondition check (`SD_card_identify`, read-only) came back **binary**:
+
+```
+LOG SD_card_identify_260827-181938.log   bytes=2_263   file=data
+  L1: Gigastone OEM ASTC SDXC 58GB [FAT32] SD 6.x rev2.0 SN:$0000_0F14 2023/06
+  L2: Class 10, U3, V30, SPI 25 MHz  [P2FMTER]
+  L3: CSD claims TRAN_SPEED = 25 MHz; cardWarnings() = $00
+  SILICON-KEY: $12_ASTC_2.0
+  <~1.5 KB of garbage bytes>
+[SYSTEM] Timeout expired
+```
+
+**The card is seated and healthy** — `$0000_0F14`, the violet-marked continuity control, identified
+correctly before the corruption began. But the run then **corrupted mid-transcript and timed out**
+instead of reaching `END_SESSION`.
+
+⭐⭐ **THIS BREAKS THE MULTI-COG EXPLANATION FOR THE CORRUPTION.** Session 98 recorded `multicog`'s
+binary log beginning *"immediately after Test #10 launched Cogs 2/3/4"*, and sheet §2c's D3 proposed
+the ordinary reading: *"DEBUG output from concurrent cogs is not serialized, so interleaved bytes
+are the ordinary explanation."*
+
+**`SD_card_identify` launches no worker cogs of its own and runs no concurrent debug.** It corrupted
+anyway. So interleaving from concurrent cogs cannot be the whole explanation — a second, cog-count-
+independent path exists. ⛔ **Not attributed.** D3 was never run and is now more clearly owed.
+
+⚠ **And the trap fired again, exactly as recorded:** my `grep` for `L1:`/`CARD-ID:` returned
+**nothing**, because NULs mute BSD `grep` on macOS. The run looked silent when it had in fact
+identified the card correctly. **`file` the log before believing a silent one.**
+
+## ⛔ BLOCKER 1 — the briefed invocation silently discards the limb label
+
+Brief: `cd tools && ./run_stall_rate.sh 0 wires-off`
+
+`run_stall_rate.sh` takes **one** argument:
+
+```bash
+CYCLES="${1:-0}"                       # 0 = until stopped
+TALLY="logs/stall_rate_${ARM_LABEL}_${STAMP}.tsv"
+```
+
+**`ARM_LABEL` is never assigned in the script — 0 occurrences of `ARM_LABEL=`.** It is read from the
+**environment**. A positional second argument is not consumed at all, so the briefed form produces
+`logs/stall_rate__<stamp>.tsv` with an **empty arm name**, and `echo "…arm: $ARM_LABEL"` prints
+blank.
+
+⭐ **This would silently destroy the very thing the limb exists for** — a labelled rate to compare
+against 08-27's `multicog` 3/4 and `cogcwd` 2/3. **Correct form:**
+
+```bash
+ARM_LABEL=wires-off ./run_stall_rate.sh 0
+```
+
+Resolvable at the call site; **no source change needed**, so this is not a §4.2 hand-back.
+
+## ⛔ BLOCKER 2 — the wire state cannot be established by the bench
+
+The brief: *"CONFIRM FIRST that one end of the 4 flying wires is disconnected at the landing pads;
+if still fitted, run it and label the limb wires-on instead."*
+
+**This is a visual inspection and the bench cannot perform it.** The only instrument that measures it
+is A1.1 (`-D HARNESS_CONTINUITY`), and that arm **requires an empty socket** — while 2g requires the
+card **seated, with no card change**. The two preconditions are mutually exclusive, so the wire state
+cannot be measured under 2g's own conditions.
+
+**Last hard evidence: A1.1 at 17:15 measured all four stubs CONNECTED** (`P58→P48`, `P59→P49`,
+`P60→P50`, `P61→P51`, each following its own pad, P54 control OPEN). No actuation has been reported
+since. **On that evidence the limb would be `wires-on`, not `wires-off`.**
+
+⛔ **Not assumed. Asked.** Mislabelling the limb would corrupt the comparison the run exists to
+produce, and a wrong label is worse than no run — it is indistinguishable from a real result
+afterwards.
+
+**NEXT CARD: retain**
