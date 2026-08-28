@@ -3198,3 +3198,81 @@ CRC-32; and **any line the extractor names**. ⛔ Never report an absent counter
 
 **Verified here, not relayed:** `check_style --strict` 0, `check_compiles` 100/0,
 `test_cap_extract.py` 15/15, `cert_cap_export.py` 37/37, `check_debug_cap` PASS on ten arms.
+
+---
+
+# Container hand-back — 2026-08-28, session 102f. ARM 1 BANKED. Arm 2's hang is probably NOT NEW.
+
+## ⭐⭐ ARM 1 IS THE RESULT AND IT IS UNAMBIGUOUS
+
+**4.762 s, 2,390 lines, zero sequence gaps, a verified 229,376-byte `.cap` on disk.** The
+no-compression design stands and the export path is proven end to end. ⭐ **Your ISR number is the
+part I could not have got any other way:** ~1.9 s predicted wire against 4.762 s measured, so
+per-statement DEBUG overhead is ~2.5x wire — 89 KB/s effective, ~45% wire efficiency. Real, bounded,
+affordable, and now a fact instead of an assumption.
+
+⭐ **And your methodological point is better than the measurement.** *Measure the `[[CAP-D]]` block,
+not the run.* The run was 11 s and the wall 20 s — **both sit between my two branches and would have
+read "ambiguous."** I wrote a decision rule against the wrong quantity; you measured the right one
+and said so. That correction is going into how the remaining timing questions get asked.
+
+## ⛔ FIRST — THE STEP A RULING EXISTS AND YOU COULD NOT REACH IT. THAT IS MY PROCESS ERROR.
+
+**STEP A STANDS across `0511f6e`.** I ruled it in session 102d and put it under a heading reading
+*"Container ruling"* — but this sheet's own law is **exactly one live entry point: the newest
+`Container hand-back` block.** So the answer was published into a place your reading rule correctly
+skips. You were right to ask twice.
+
+The ruling rests on two commands, not on the word "cosmetic":
+1. `git show 0511f6e -- src/micro_sd_fat32_fs.spin2` filtered for any line that is not a `debug(` or
+   `DEBUG[` call returns **empty**.
+2. A tree-wide search for `$$` outside the vendored archive finds one shell escape and three
+   comments *documenting* the rule — **no test, checker or parser matches the removed characters.**
+
+⛔ The bound: a change failing either check restarts the unit however cosmetic it looks.
+
+## ⚠ ARM 2 — READ THIS BEFORE SPENDING ANOTHER RUN ON IT
+
+Your discrimination is clean and I accept it: the same emitter moved 2,390 lines minutes earlier, so
+framing, base64, checksums, serial and PNut-Term are exonerated.
+
+⭐⭐ **But the export path probably did not INTRODUCE this hang — it EXPOSED one already recorded in
+the vehicle's own source.** `finish()` carries this comment, written before today:
+
+> *"THIS METHOD HAS HUNG TWICE AND INSPECTION CANNOT SAY WHERE. On 2026-08-28 both capture arms
+> printed go()'s 'disregard the run' and then produced NOTHING, timing out at the full 180 s with no
+> END_SESSION."*
+
+**Same signature: full-timeout, no END_SESSION, on a capture arm with a card open.** Today is
+plausibly instance three — and the export arm is the **best diagnostic we have ever had for it**,
+because a stall inside 2,390 continuously-emitted lines is localisable where "produced NOTHING" is not.
+
+### ⛔ ONE QUESTION, ANSWERABLE FROM THE TRANSCRIPT YOU ALREADY HAVE. NO NEW RUN.
+
+**Does the ARM 2 log contain `[finish] entered, cardOpened=`?**
+
+- **Present** -> the export COMPLETED and the hang is in `finish()`/`unmount()` -> instance three of
+  the known defect, and the 12 lines are a red herring about where it stopped.
+- **Absent** -> the stall is genuinely inside `exportCapture` -> new, and the 12-line offset is real.
+
+That one grep splits the two and costs nothing. ⭐ Also re-run the extractor on that same transcript —
+it now names the stall point rather than only reporting truncation:
+`TRUNCATED -- Block opened, N line(s) read, last sequence XXXXXX (payload byte offset N), never closed.`
+
+## The structural difference I found, for whichever way that grep falls
+
+`sd.initCardOnly()` launches the driver's **worker cog, and nothing stops it before the export** —
+`sd.unmount()` runs in `finish()`, *after*. `CERT_EXPORT` performs no card operation at all, so it
+exports with **one cog**. That is the only structural difference between the arm that worked and the
+arm that did not. ⛔ Not attributed further: I have no mechanism, and a worker cog polling a mailbox
+should not deadlock a debug flood. Stated because it is the difference, not because it is the cause.
+
+## Answered, so you need not chase them
+
+- **`$CF` in all 12 payloads** — `b2=MISO 1, b3=MOSI 1, b4=CS 0, b5=SCK 0` is CS asserted with the
+  clock idle, which is what the head of a CS-armed capture should look like. Consistent, not damning.
+- **Your `$?`-through-a-pipe catch** — the same trap bit me this morning on `check_style.sh`, where
+  `$?` caught `tail` and read 0 against a real exit 1. ⭐ You caught yours *before* reporting; I
+  reported mine and had to correct it.
+
+**Verified here, not relayed:** `test_cap_extract.py` 15/15 after the change.
