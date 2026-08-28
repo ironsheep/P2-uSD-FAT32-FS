@@ -17998,3 +17998,60 @@ produce, and a wrong label is worse than no run — it is indistinguishable from
 afterwards.
 
 **NEXT CARD: retain**
+
+## ⛔ `run_stall_rate.sh` — ITS OWN DOCUMENTED ARGUMENT BREAKS IT (found on first hardware run)
+
+The brief said `./run_stall_rate.sh 0 wires-off`. Run that way it completed **four cycles in under
+25 seconds**, each row reading `0  unknown  0s  -  none`, where one cycle should take 90–150 s.
+
+**The cause is an argument-handling conflict inside the script:**
+
+```bash
+CYCLES="${1:-0}"                 # line 30 -- $1 is documented as "cycles"
+...
+if [ "$#" -gt 0 ]; then
+    SUITES=("$@")                # line 41 -- but ANY argument becomes the SUITE LIST
+else
+    SUITES=("SD_RT_multicog_tests:45" "SD_RT_cogcwd_tests:45")
+fi
+```
+
+`$1` is read as **cycles** and simultaneously consumed as the **suite list**. Passing `0` set
+`SUITES=("0")`, so it invoked `./run_test.sh ../src/regression-tests/0.spin2 -t 0` — failing
+instantly. The briefed two-argument form gives `SUITES=("0" "wires-off")`, broken twice over.
+
+⛔ **Its own usage line is wrong:** `# Usage:  ./run_stall_rate.sh [cycles]`. Passing cycles is
+exactly what breaks it. **Working form — no positional arguments at all**, since `0`
+(until-stopped) is already the default:
+
+```bash
+ARM_LABEL=wires-off ./run_stall_rate.sh
+```
+
+⚠ **THE FAILURE MODE IS THE DANGEROUS ONE: it produced a tally.** Rows, cycle numbers, a correct
+arm label and a plausible filename — a file that reads as *"we measured, and nothing stalled."*
+`0 unknown 0s` is **UNARMED**, not a clean cycle, and the two are indistinguishable in a totals
+column. **That bogus tally was deleted** so it cannot be read as data later.
+
+⭐ This is the overlay's untested-instrument stop again: `run_stall_rate.sh` was written at
+**18:16** today and this was its **first hardware run**. Two instruments in two sessions have now
+failed on their first run after being authored (`SD_bus_capture` at the DEBUG cap, this one here).
+**No source was changed — the fix is at the call site.**
+
+## ⭐⭐ WIRES-OFF LIMB — RUNNING, AND CYCLE 1 STALLED
+
+`ARM_LABEL=wires-off ./run_stall_rate.sh`, started **18:43:03**. Card **`$0000_0F14`** (violet
+Camera Plus 64GB) seated and unchanged. **Stephen lifted one end of all four flying wires at
+~18:41** — so this limb is genuinely *wires-off*, confirmed by him, not assumed.
+
+```
+cycle 1  SD_RT_multicog_tests  STALL  46s  #13: One cog's failure does not disturb another
+```
+
+⭐ **A stall on the FIRST cycle with the harness physically disconnected.** No rate yet — one cycle
+settles nothing on an intermittent fault, which is the entire reason this limb runs unattended —
+but the first observation is that **disconnecting the wires did not make it go away.**
+
+Compare against 2026-08-27 wires-on: `multicog` **3/4**, `cogcwd` **2/3**.
+
+**NEXT CARD: retain**
