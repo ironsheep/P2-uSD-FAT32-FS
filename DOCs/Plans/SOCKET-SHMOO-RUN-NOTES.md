@@ -19181,3 +19181,76 @@ wires-off/wires-on limbs were confounded by card, context and n.
   It is not transferable to the new rig.
 
 **NEXT CARD: none** *(socket empty, awaiting Stephen's test)*
+
+---
+
+# Session 113 — bench — 2026-08-28 — ⛔ 3g: **THE EVALUATOR SELF-TEST FAILED 4/9. THE ARM REFUSED TO RUN. THE V2 WIRING IS UNTESTED.**
+
+Buildable `7fecf55`; driver `410e20e`. Clean. **Socket verified EMPTY** by read-only identify — no
+`L1:`, no `CARD-ID:` (`error -3`, the known empty-socket steady state from session 100, 13 of 14).
+
+`./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D HARNESS_CONTINUITY -t 120`
+**exit 0 · `END_SESSION` reached · 7 s · 4_906 B.** It completed — it just refused to measure.
+
+## ✅ Two things that DID work
+
+1. ⭐ **The V2 map reached the build and printed correctly:**
+   `harness: P58->P50  P59->P51  P60->P52  P61->P53   (offset -8)` — exactly as Stephen landed it.
+2. ⭐ **`[finish]` markers now print**, so that instrumentation is live and the path is clean:
+   `[finish] entered, cardOpened=0` → `[finish] pre-waitms` → `[finish] post-waitms -- emitting marker`.
+
+## ⛔ THE SELF-TEST FAILED — 4 of 9 vectors mis-verdicted
+
+| vector | expected | **got** |
+|---|---|---|
+| `GOOD` mapped pad follows, nothing else moves | PASS | ⛔ **SWAP** |
+| `OPEN` nothing anywhere responds | OPEN | ✅ OPEN |
+| `SWAP` a different pad follows instead | SWAP | ✅ SWAP |
+| `SHORT` mapped pad AND another follow | SHORT/COUPLING | ⛔ **SWAP** |
+| `COUPLE` mapped follows, neighbour moves too | SHORT/COUPLING | ⛔ **SWAP** |
+| `STUCK` mapped pinned while another moves | STUCK | ✅ STUCK |
+| `INVERT` mapped moves the WRONG WAY | INVERTED | ⛔ **STUCK** |
+| `CTRL-OK` control: no pad responds | OPEN | ✅ OPEN |
+| `CTRL-NG` control: a stray pad follows | SWAP | ✅ SWAP |
+
+```
+*** CONTINUITY SELF-TEST FAILED. THE EVALUATOR IS NOT TRUSTWORTHY. ***
+*** REFUSING TO RUN THE ARM -- its verdicts would mean nothing.     ***
+```
+
+⭐ **The instrument behaved correctly.** It proved itself untrustworthy on known inputs and declined
+to produce hardware verdicts — the discipline working exactly as designed, for the third time this
+campaign.
+
+## ⛔⛔ THIS IS NOT A WIRING VERDICT — and the brief's pre-registration does not reach it
+
+The brief: *"⛔ A MISMATCH IS A MIS-LANDED WIRE, NOT SOFTWARE."*
+
+**That governs the HARDWARE test, which never executed.** The failures above are on **hand-built
+vectors evaluated before the arm is pointed at the board** — no pin is driven, no pad is read, no
+wire is involved. **The V2 harness is UNTESTED, not faulty.** Nothing here says anything about
+Stephen's re-land, and none of `FOLLOWED`, `quiet, as it must be`, per-channel `PASS`, or the P54
+hardware control was produced (0 / 0 / 0 / not reached).
+
+## The pattern in the failures — reported as pattern, not mechanism
+
+**Three of the four wrong verdicts returned `SWAP`** — *"a DIFFERENT pad followed: the wire landed on
+the wrong pad"* — including for the `GOOD` vector, where the mapped pad **is** the one that followed.
+The fourth returned `STUCK` where `INVERTED` was expected.
+
+⛔ **Not attributed.** Recorded because a verdict function that reports *"a different pad followed"*
+when the **correct** pad followed is consistent with a mapped-pad lookup disagreeing with the vector
+construction, and `MIRROR_OFFSET` moved 10 → 8 in this same re-land. **The container has the diff.**
+
+⚠ **Deliberately NOT diffed against 2k** — that baseline is the V1 map (P48–P51) and is superseded,
+exactly as the brief instructed. **There is still no V2 baseline**; this run could not create one.
+
+## Status of the V2 rationale (recorded, still unverified on hardware)
+
+Centring mirrors at P50–P53 is intended to give G9 a watcher outside the P48–P55 window at **both**
+ends — P47 watching P50 at +3, P56 watching P53 at −3, with P56/P57 free because the SD pins start at
+P58 — yielding a counter **and** a control without consuming a capture channel, as an independent
+cross-check on G1 (failing at 144 vs 4_736). ⛔ **None of that is testable until the evaluator is
+trustworthy.**
+
+**NEXT CARD: none** *(socket empty — the state this arm requires, and the state to stay in)*
