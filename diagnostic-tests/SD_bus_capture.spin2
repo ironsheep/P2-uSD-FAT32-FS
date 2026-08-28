@@ -358,6 +358,66 @@
 #pragma exportdef SD_INCLUDE_SPEED
 #pragma exportdef SD_INCLUDE_INSTRUMENT
 
+
+'   ------------------------------------------------------------------------------------
+'   REPORTING REGIONS -- WHICH DIAGNOSTICS EACH ARM COMPILES IN
+'   ------------------------------------------------------------------------------------
+'
+'   The P2 caps DEBUG format-string data at 16_384 bytes ACROSS THE WHOLE PROGRAM. Over
+'   that cap the debug subsystem is dead at load and the board prints NOTHING -- not even
+'   the banner below, which precedes everything but a waitms(50). The compiler emits no
+'   error and no warning, so the only symptom is a mute board, indistinguishable from dead
+'   hardware. That cost a bench evening on 2026-08-27 (commit 42b0caa).
+'
+'   *** NOTHING HERE IS DELETED. It is turned off at COMPILE TIME, per arm. ***
+'
+'   No arm needs every report. An arm compiles in the regions its GATES need, and a human
+'   who wants more adds -D RPT_<name> on the build line. Defaults, by arm:
+'
+'     HARNESS_CONTINUITY   none        -- takes no capture at all
+'     G9_COUNTER           none        -- takes no capture at all
+'     CERTIFY_ROUTING      CENSUS      -- G1; the pad-vs-source comparison is its own output
+'     WRONG_BASE           CENSUS      -- G4 needs detection to FAIL, and G1 to show it
+'     (no define)          CENSUS,     -- full capture: G1, the window-placement artifact
+'                          WINDOW,        guard from session 90, and G5 decode round-trip
+'                          DECODE
+'
+'   Opt in with any of: RPT_CENSUS RPT_DECODE RPT_WINDOW RPT_LAUNCH RPT_REDUCE
+'                       RPT_CHANNEL RPT_SECTOR RPT_EFFIC RPT_STUB
+'
+'   *** WHAT IS NEVER GATED, AND WHY. *** Any statement that reports a REFUSAL or a
+'   FAILURE stays compiled in every arm -- launchDelayAuto's "REFUSING TO MEASURE",
+'   reportStageStall's "capture cog did not report completion" and "CS NEVER FELL", every
+'   *** banner. A health gate that cannot report illness proves nothing, and this project
+'   has been bitten by exactly that six times. reportStageStall, analysisSelfTest,
+'   declareBuild, reportGateSummary and the banner are ungated entirely.
+'
+'   Verify with tools/check_debug_cap.sh, which builds each arm twice -- with and without
+'   -d -- and subtracts. It fails a breach AND flags a thin margin.
+'   ------------------------------------------------------------------------------------
+' NO_CAPTURE: the two arms that take no capture at all. A FAILURE report inside a method
+' such an arm never calls is not a health gate -- it is unreachable code -- so those arms
+' drop the capture path entirely, failure limbs included. Arms that DO capture keep every
+' failure limb, always.
+#ifdef HARNESS_CONTINUITY
+#define NO_CAPTURE
+#endif
+#ifdef G9_COUNTER
+#define NO_CAPTURE
+#endif
+
+#ifdef HARNESS_CONTINUITY
+#elseifdef G9_COUNTER
+#elseifdef CERTIFY_ROUTING
+#define RPT_CENSUS
+#elseifdef WRONG_BASE
+#define RPT_CENSUS
+#else
+#define RPT_CENSUS
+#define RPT_WINDOW
+#define RPT_DECODE
+#endif
+
 CON ' ---- Clock arms: the two axes of the scaling test ----
 
     ' AXIS 1, sysclk at fixed f_spi. hp = ceil(sysclk / 50) for a 25 MHz target, so these
@@ -826,9 +886,9 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
 
     waitms(50)
     debug(" ")
-    debug("====")
+    debug("==================================================================")
     debug("  SD_bus_capture -- FOUR-MIRROR bus capture, base ", udec_(CAP_BASE))
-    debug("====")
+    debug("==================================================================")
     declareBuild()
     gateInit()
 
@@ -1013,7 +1073,7 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
 #endif
 
     debug(" ")
-    debug("  ==== GATE SUMMARY ====")
+    debug("  ================ GATE SUMMARY ================")
     reportGate(@nmG1, sckRises == G1_EXPECTED_RISES)
     debug("      G1 measured ", udec_(sckRises), " SCK rises between CS fall and CS rise;", ...
           " expected ", udec_(G1_EXPECTED_RISES))
@@ -1198,14 +1258,14 @@ PRI harnessContinuity() : allOk
 
     allOk := TRUE
     debug(" ")
-    debug("  ====")
+    debug("  ==================================================================")
     debug("  ==             H A R N E S S   C O N T I N U I T Y              ==")
     debug("  ==                                                              ==")
     debug("  ==   *** NO CARD MUST BE SEATED. REMOVE THE microSD CARD. ***   ==")
     debug("  ==                                                              ==")
     debug("  ==   This arm DRIVES the bus, one pin at a time, P58 included.  ==")
     debug("  ==   It takes NO capture and performs NO card operation.        ==")
-    debug("  ====")
+    debug("  ==================================================================")
     debug("    The plan, stated BEFORE any reading is taken:")
     debug("      1. CS (P", udec_(SD_CS), ") is driven HIGH and HELD there. A card left in")
     debug("         the socket by accident tri-states its DO output when deselected,")
@@ -1364,26 +1424,40 @@ PRI reportStub(pName, srcPin, expectCh, hiReads, loReads, verdict, wantVerdict) 
 ' exclusivity assertion that printed only the pad it expected could not show the reader the
 ' pad that actually moved -- and naming that pad IS the diagnosis.
 
+#ifdef RPT_STUB
     debug(" ")
+#endif
     if expectCh == CH_NONE
+#ifdef RPT_STUB
         debug("    ", zstr_(pName), ": drove P", udec_(srcPin), ...
               " -- NO mapped pad. Expecting ", zstr_(verdictName(wantVerdict)))
+#endif
     else
+#ifdef RPT_STUB
         debug("    ", zstr_(pName), ": drove P", udec_(srcPin), " -- mapped pad is P", ...
               udec_(padPinFor(expectCh)), ". Expecting ", zstr_(verdictName(wantVerdict)))
+#endif
     repeat chIdx from 0 to CH_COUNT - 1
         padPin := padPinFor(chIdx)
         hiBit  := (hiReads >> chIdx) & 1
         loBit  := (loReads >> chIdx) & 1
+#ifdef RPT_STUB
         debug("      P", udec_(padPin), " (", zstr_(channelName(chIdx)), " pad): source HIGH -> ", ...
               udec_(hiBit), ",  source LOW -> ", udec_(loBit), "   ", ...
               zstr_(padTag(chIdx, expectCh, hiBit, loBit)))
+#endif
     if verdict == wantVerdict
+#ifdef RPT_STUB
         debug("      >>> ", zstr_(verdictName(verdict)))
+#endif
     else
+#ifndef NO_CAPTURE
         debug("      >>> *** ", zstr_(verdictName(verdict)), " ***")
+#endif
+#ifndef NO_CAPTURE
         debug("      >>> *** EXPECTED ", zstr_(verdictName(wantVerdict)), ...
               " -- THIS PIN IS A FINDING. ***")
+#endif
 
 
 PRI padTag(chIdx, expectCh, hiBit, loBit) : pName
@@ -1739,72 +1813,48 @@ PRI reportStageStall()
 ' The capture cog did not report completion. A cog that launches and never completes must
 ' say WHERE it stopped; a hang costs a crossing and a stage marker costs nothing.
 
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
     debug("  *** capture cog did not report completion in time ***")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
     debug("    stage reached = ", udec_(capCtl[CTL_STAGE]))
-#endif
 #endif
     case capCtl[CTL_STAGE]
         STAGE_IDLE:
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
             debug("    0 = NEVER SAW THE TRIGGER. Check COGSPIN launched and that the cog")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
             debug("        polls @capCtl -- CTL_TRIGGER is the first long of that block.")
 #endif
-#endif
         STAGE_TRIGGERED:
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
             debug("    1 = trigger seen and the FIFO was pre-armed, then it hung before CS.")
 #endif
-#endif
         STAGE_NO_CS:
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
             debug("    2 = CS NEVER FELL on P", udec_(PAD_CS), ". Either the card was never")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
             debug("        selected inside the spin, or the CS stub is not carrying. Read")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
             debug("        the harness continuity lines above before anything else.")
 #endif
-#endif
         STAGE_CS_LOW:
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
             debug("    3 = armed on the CS fall and WAITXFI never returned. That points at")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
             debug("        the mode word or the chunk plan, NOT at window placement.")
 #endif
-#endif
         STAGE_STREAMED:
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
             debug("    4 = the streamer finished and the REDUCTION never completed.")
 #endif
-#endif
         other:
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
             debug("    unexpected stage value -- report it verbatim.")
-#endif
 #endif
 
 
@@ -1841,87 +1891,63 @@ PRI reportWindowPlacement() | capT0, capT1, ticksPerUs
     capT1 := capCtl[CTL_T1]
     ticksPerUs := CLKFREQ / 1_000_000
 
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
-    debug("  ---- WINDOW PLACEMENT ----")
+#ifdef RPT_WINDOW
+    debug("  ---------------- WINDOW PLACEMENT ----------------")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_WINDOW
     debug("    transaction  : ", udec_(rdT1 - rdT0), " sysclks (", udec_((rdT1 - rdT0) / ticksPerUs), " us)")
-#endif
 #endif
     if capT0 < 0
         ' *** REPORT THE ABSENCE. DO NOT EXPLAIN IT. *** An unwritten value once became an
         ' ASSERTION ABOUT THE HARDWARE three lines above a printed STAGE=4 that refuted it.
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
         debug("    capture      : *** NOT STAMPED -- no timing was recorded. ***")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_WINDOW
         debug("    (This says nothing about whether the streamer ran. Read STAGE and the")
+#ifndef NO_CAPTURE
         debug("     event count for that.)")
 #endif
 #endif
     else
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_WINDOW
         debug("    capture      : ", udec_(capT1 - capT0), " sysclks (", ...
               udec_((capT1 - capT0) / ticksPerUs), " us)")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_WINDOW
         debug("    opened ", sdec_(capT0 - rdT0), " sysclks after the transaction began,")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_WINDOW
         debug("    closed ", sdec_(capT1 - rdT1), " sysclks after the transaction ended.")
 #endif
-#endif
         if capT1 - rdT1 < 0
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
             debug("    *** THE CAPTURE CLOSED BEFORE THE TRANSACTION FINISHED. ***")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
             debug("    *** Anything after that point was never watched.        ***")
-#endif
 #endif
         if capT0 - rdT0 < 0
 #ifdef CERTIFY_ROUTING
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_WINDOW
             debug("    (The certify arm opens on the SOFTWARE trigger, which is set just")
+#ifndef NO_CAPTURE
             debug("     before this stamp, so a small negative offset here is normal.)")
 #endif
 #endif
 #else
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
             debug("    *** THE CAPTURE OPENED BEFORE THE TRANSACTION BEGAN. *** This arm")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
             debug("    *** triggers on the CS fall, which cannot precede the driver call.")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
             debug("    *** Report this verbatim; it means the trigger fired on stale CS.")
 #endif
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_WINDOW
     debug(" ")
-#endif
 #endif
 
 
@@ -1932,35 +1958,37 @@ PRI reportReduction() | events, endPtr, expected
     endPtr   := capCtl[CTL_ENDPTR]
     expected := capSamples()
 
-#ifdef VERBOSE
-    debug("  ---- EVENT REDUCTION ----")
+#ifdef RPT_REDUCE
+    debug("  ---------------- EVENT REDUCTION ----------------")
 #endif
-#ifdef VERBOSE
+#ifdef RPT_REDUCE
     debug("    stage        : ", udec_(capCtl[CTL_STAGE]))
 #endif
-#ifdef VERBOSE
+#ifdef RPT_REDUCE
     debug("    events       : ", udec_(events), " of ", udec_(EVENT_MAX), " slots")
 #endif
-#ifdef VERBOSE
+#ifdef RPT_REDUCE
     debug("    FIFO endptr  : ", udec_(endPtr), " bytes past the buffer start (computed ", ...
           udec_(expected), ")")
 #endif
-#ifdef VERBOSE
+#ifdef RPT_REDUCE
     debug("    (GETPTR may lag the last committed byte by up to one 64-byte block; it is a")
+#ifndef NO_CAPTURE
     debug("     diagnostic, not a gate.)")
 #endif
+#endif
     if events >= EVENT_MAX
-#ifdef VERBOSE
+#ifndef NO_CAPTURE
         debug("    *** EVENT ARRAY FULL. THE STREAM IS TRUNCATED. *** Every count below is a")
 #endif
-#ifdef VERBOSE
+#ifndef NO_CAPTURE
         debug("    *** LOWER BOUND, and the census cannot see past sample ", ...
               udec_(eventIndex(events - 1)), ".")
 #endif
-#ifdef VERBOSE
+#ifndef NO_CAPTURE
         debug("    *** A floating channel inside the mask does this. Check the base. ***")
 #endif
-#ifdef VERBOSE
+#ifdef RPT_REDUCE
     debug(" ")
 #endif
 
@@ -2149,68 +2177,46 @@ PRI seamCensus(halfPeriod) : risesInCs | cellGap, csFallAt, csRiseAt, firstRise,
     byteRegime := census[CEN_BYTE_REGIME]
     cellGap    := census[CEN_CELL_GAP]
 
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
-    debug("  ---- SEAM CENSUS ----")
-#endif
+#ifdef RPT_CENSUS
+    debug("  ---------------- SEAM CENSUS ----------------")
 #endif
     if csFallAt < 0
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
         debug("    *** CS IS NOT LOW ANYWHERE IN THIS WINDOW. *** The cog armed on a CS fall,")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
         debug("    *** so this means the CS channel is not on bit ", udec_(CH_CS), " -- the base is wrong.")
 #endif
-#endif
     elseif csFallAt == 0
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_CENSUS
         debug("    CS low from sample 0 (the arm point). The fall itself is a few sysclks")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_CENSUS
         debug("    ahead of the window; R1 below is a LOWER BOUND by that much.")
 #endif
-#endif
     else
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_CENSUS
         debug("    CS falls at sample ", udec_(csFallAt))
 #endif
-#endif
     if firstRise >= 0 and csFallAt >= 0
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_CENSUS
         debug("    R1, CS fall -> first SCK rise    : ", udec_(firstRise - csFallAt), " sysclks")
 #endif
-#endif
     if csRiseAt < 0
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
         debug("    CS NEVER ROSE inside the window -- the selection outlives the capture.")
 #endif
-#endif
     else
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_CENSUS
         debug("    CS rises at sample ", udec_(csRiseAt), "  (selection = ", ...
               udec_(csRiseAt - csFallAt), " sysclks)")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_CENSUS
     debug("    SCK rises, whole window            : ", udec_(sckRises))
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_CENSUS
     debug("    SCK rises between CS fall and rise : ", udec_(risesInCs), ...
           "   <<< GATE G1, expected ", udec_(G1_EXPECTED_RISES))
-#endif
 #endif
     ' G1 is DECIDED here, so it is RECORDED here. go() still prints its own G1 line at the
     ' end; the ledger takes its value from the site that computes the number.
@@ -2218,100 +2224,66 @@ PRI seamCensus(halfPeriod) : risesInCs | cellGap, csFallAt, csRiseAt, firstRise,
         gateSet(GATE_G1, G_PASS)
     else
         gateSet(GATE_G1, G_FAIL)
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_CENSUS
     debug("    byte frame from CS: ", udec_(risesInCs), " rises = ", udec_(risesInCs / 8), ...
           " bytes + ", udec_(risesInCs // 8), " clocks")
 #endif
-#endif
     if (risesInCs // 8) <> 0 and csRiseAt >= 0
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
         debug("    *** NOT A WHOLE NUMBER OF BYTES FROM CS. *** SD 7.2 requires every token")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
         debug("    *** to be aligned on an 8-clock boundary from CS assertion. This IS an")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
         debug("    *** index-error detection, and it is false-negative-only: a decoder that")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
         debug("    *** cannot parse says so; it cannot invent a clean transaction.")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_CENSUS
     debug(" ")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_CENSUS
     debug("    longest contiguous run at exactly ", udec_(cellGap), " sysclks/cell:")
 #endif
-#endif
     if bestRun < 1
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
         debug("      *** NONE. No two consecutive SCK rises are one bit cell apart. ***")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
         debug("      *** Either the window missed the burst or hp is not ", udec_(halfPeriod), ".")
 #endif
-#endif
     else
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_CENSUS
         debug("      ", udec_(bestRun), " rises, samples ", udec_(bestLo), "..", udec_(bestHi))
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_CENSUS
         debug("      (a 512-byte data phase is ", udec_(BURST_DATA_RISES), " rises)")
-#endif
 #endif
         reportSeamGap(@nmEntry, entryGap, cellGap)
         reportSeamGap(@nmExit, exitGap, cellGap)
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_CENSUS
     debug(" ")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_CENSUS
     debug("    seams (inter-rise gaps that are NOT one bit cell): ", udec_(seamGaps))
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_CENSUS
     debug("    total sysclks spent in those gaps                : ", udec_(seamSum))
 #endif
-#endif
     if seamGaps > 0
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_CENSUS
         debug("    mean gap                                        : ", udec_(seamSum / seamGaps), " sysclks")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_CENSUS
     debug("    gaps within 4 bit cells (byte-to-byte, not seams): ", udec_(byteRegime))
-#endif
 #endif
     reportBusEfficiency(risesInCs, csFallAt, csRiseAt, cellGap)
     reportTopGaps(cellGap)
     reportChannelLiveness(csFallAt)
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_CENSUS
     debug(" ")
-#endif
 #endif
 
 
@@ -2338,65 +2310,45 @@ PRI reportChannelLiveness(csFallAt) | chIdx, dead
 ' certainly does not.
 
     dead := 0
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_CHANNEL
     debug("    ---- channel liveness (PASSIVE: derived from the event stream, no pin read) ----")
-#endif
 #endif
     repeat chIdx from 0 to CH_COUNT - 1
         if chanMoves[chIdx] > 0
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_CHANNEL
             debug("      P", udec_(padPinFor(chIdx)), " ", zstr_(channelName(chIdx)), ...
                   " : ", udec_(chanMoves[chIdx]), " transitions in the window   LIVE")
 #endif
-#endif
         elseif chIdx == CH_CS and csFallAt >= 0
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_CHANNEL
             debug("      P", udec_(padPinFor(chIdx)), " ", zstr_(channelName(chIdx)), ...
                   " : no edge in the window -- the cog ARMED on this pad's fall, so it")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_CHANNEL
             debug("             carries. The selection outlives the capture; not a dead wire.")
-#endif
 #endif
         else
             dead++
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
             debug("      P", udec_(padPinFor(chIdx)), " ", zstr_(channelName(chIdx)), ...
                   " : *** NEVER TRANSITIONED -- SUSPECTED DEAD WIRE OR DEAD STUB ***")
 #endif
-#endif
     if dead == 0
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_CHANNEL
         debug("      All four channels are accounted for. No stub went silent in this capture.")
 #endif
-#endif
     else
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
         debug("      *** ", udec_(dead), " CHANNEL(S) SILENT. A stub that came loose since the")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
         debug("      *** harness was certified reads as plausible zeros and nothing else in")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
         debug("      *** this report flags it. Re-run -D HARNESS_CONTINUITY with NO CARD")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
         debug("      *** SEATED before trusting anything measured from those channels.")
-#endif
 #endif
 
 
@@ -2449,21 +2401,23 @@ PRI reportBusEfficiency(risesInCs, csFallAt, csRiseAt, cellGap) | busy, span
 ' path stop being conflated.
 
     if csFallAt < 0 or csRiseAt < 0 or risesInCs < 1
-#ifdef VERBOSE
+#ifdef RPT_EFFIC
         debug("    bus efficiency: NOT MEASURABLE (the selection is not wholly in the window)")
 #endif
         return
     span := csRiseAt - csFallAt
     busy := risesInCs * cellGap
-#ifdef VERBOSE
+#ifdef RPT_EFFIC
     debug("    bus efficiency: ", udec_(busy), " of ", udec_(span), " sysclks carry a clock")
 #endif
-#ifdef VERBOSE
+#ifdef RPT_EFFIC
     debug("                    = ", udec_((busy * 1000) / span), " parts per thousand")
 #endif
-#ifdef VERBOSE
+#ifdef RPT_EFFIC
     debug("    (payload alone is ", udec_(BURST_DATA_RISES * cellGap), " sysclks. Everything")
+#ifndef NO_CAPTURE
     debug("     else is command, poll, CRC, trailing clocks and card latency.)")
+#endif
 #endif
 
 
@@ -2486,7 +2440,9 @@ PRI checkChainSeams(halfPeriod) | boundary, ok, checked
 ' the located burst, the SCK half-period either side must still be hp.
 
     if burstLo < 0 or burstRises < 4
+#ifdef RPT_CENSUS
         debug("  G6 (XCONT chain): NOT TESTABLE -- no burst was located to test across.")
+#endif
         gateSet(GATE_G6, G_NOT_TESTED)
         return
     ok      := TRUE
@@ -2497,20 +2453,30 @@ PRI checkChainSeams(halfPeriod) | boundary, ok, checked
             checked++
             if not gridIntactAt(boundary, halfPeriod)
                 ok := FALSE
+#ifndef NO_CAPTURE
                 debug("  *** G6 FAIL: the SCK grid breaks at chunk boundary sample ", ...
                       udec_(boundary), ". ***")
+#endif
         boundary += CAP_CHUNK_MAX
     ' NOT-TESTED is now a VALUE, not only a sentence. The prose below has argued for as long
     ' as it has existed that a coverage gap is not a pass, and until the ledger existed there
     ' was nowhere to put that distinction where a reader could not miss it.
     if checked == 0
         gateSet(GATE_G6, G_NOT_TESTED)
+#ifdef RPT_CENSUS
         debug("  G6 (XCONT chain): no chunk boundary falls inside the burst -- NOT TESTED")
+#endif
+#ifdef RPT_CENSUS
         debug("  this run. That is a coverage gap, not a pass.")
+#endif
     elseif ok
         gateSet(GATE_G6, G_PASS)
+#ifdef RPT_CENSUS
         debug("  G6 (XCONT chain): PASS -- ", udec_(checked), " boundary/boundaries inside the")
+#endif
+#ifdef RPT_CENSUS
         debug("  burst, grid intact at every one.")
+#endif
     else
         gateSet(GATE_G6, G_FAIL)
 
@@ -2572,62 +2538,42 @@ PRI crossCheckReducer() | agrees, lo, hi, spinEvents, spinRises, redEvents, redR
     redEvents  := reducedCountEvents(lo, hi)
     redRises   := reducedCountRises(lo, hi)
 
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
-    debug("  ---- REDUCER CROSS-CHECK (samples ", udec_(lo), "..", udec_(hi), ") ----")
+#ifdef RPT_REDUCE
+    debug("  ---------------- REDUCER CROSS-CHECK (samples ", udec_(lo), "..", udec_(hi), ") ----------------")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_REDUCE
     debug("    masked-nibble changes  PASM ", udec_(redEvents), "   Spin2 ", udec_(spinEvents))
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_REDUCE
     debug("    SCK rising edges       PASM ", udec_(redRises), "   Spin2 ", udec_(spinRises))
-#endif
 #endif
     agrees := (redEvents == spinEvents) and (redRises == spinRises)
     if agrees
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_REDUCE
         debug("    >>> AGREE. The event stream is a faithful reduction of the raw samples.")
 #endif
-#endif
     else
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
         debug("    >>> *** DISAGREE. THE EVENT STREAM IS NOT THE RAW CAPTURE. ***")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_REDUCE
         debug("    >>> Every census and decode number below is derived from the stream and")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_REDUCE
         debug("    >>> is therefore UNTRUSTWORTHY. Report both columns verbatim.")
-#endif
 #endif
     ' The control. A check that cannot fail has not been verified, it has been run.
     if (redRises + 1) == spinRises
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_REDUCE
         debug("    control: the comparator ALSO reports agreement against a deliberately")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
         debug("    wrong expectation -- *** THE COMPARATOR IS VACUOUS. ***")
 #endif
-#endif
     else
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_REDUCE
         debug("    control: the same comparator against a deliberately wrong expectation (", ...
               udec_(redRises + 1), ") reports DISAGREE, so the verdict above is not vacuous.")
-#endif
 #endif
 
 
@@ -2768,45 +2714,31 @@ PRI decodeTransaction() | nBytes, foundAt, opcode
 
     nBytes := decodeStream()
 
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
-    debug("  ---- PROTOCOL DECODE (GATE G5) ----")
+#ifdef RPT_DECODE
+    debug("  ---------------- PROTOCOL DECODE (GATE G5) ----------------")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_DECODE
     debug("    bytes framed from the CS fall: ", udec_(nBytes), " (retained ", ...
           udec_(DECODE_MAX), ")")
 #endif
-#endif
     if nBytes == 0
         gateSet(GATE_G5, G_FAIL)
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
         debug("    *** THE DECODER COULD NOT PARSE A SINGLE BYTE. ***")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
         debug("    *** G5 FAIL. It is saying so rather than inventing a transaction.  ***")
-#endif
 #endif
         return
     if decTrailBits <> 0
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
         debug("    *** THE SELECTION ENDED ", udec_(decTrailBits), " CLOCKS INTO A BYTE. ***")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
         debug("    *** SD 7.2 requires a whole number of bytes from CS. This is an INDEX")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
         debug("    *** error, and no phase measurement could have seen it.")
-#endif
 #endif
 
 #ifdef WRITE_CAPTURE
@@ -2821,24 +2753,18 @@ PRI decodeTransaction() | nBytes, foundAt, opcode
         ' The frame is printed as an ARRAY, not as five spelled-out formatters. expCmd[0] IS
         ' the opcode -- buildExpectedCommand() put it there -- so this shows the same five
         ' bytes and hands back DEBUG-string budget, which this file manages against a cap.
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
         debug("    *** G5 FAIL: the expected command frame ", ...
               uhex_byte_array_(@expCmd, CMD_FRAME_LEN), ...
               " is NOT in the first ", udec_(DECODE_SCAN), " decoded bytes.")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
         debug("    *** Either the channel map is wrong or the framing origin is not CS.")
-#endif
 #endif
     else
         gateSet(GATE_G5, G_PASS)
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_DECODE
         debug("    G5 PASS: the command frame decodes at byte ", udec_(foundAt), " from CS.")
-#endif
 #endif
     dumpDecoded(nBytes)
 
@@ -2899,7 +2825,7 @@ PRI dumpEvents(count) | evtIdx, limit
     limit := count
     if limit > capCtl[CTL_EVENTS]
         limit := capCtl[CTL_EVENTS]
-    debug("  ---- EVENT STREAM HEAD ----")
+    debug("  ---------------- EVENT STREAM HEAD ----------------")
     debug("    state bits: ", udec_(CH_MISO), "=MISO ", udec_(CH_MOSI), "=MOSI ", ...
           udec_(CH_CS), "=CS ", udec_(CH_SCK), "=SCK")
     repeat evtIdx from 0 to limit - 1
@@ -2925,41 +2851,41 @@ PRI analyseSector() | idx, nonZero, transitions
             nonZero++
     transitions := sectorBitTransitions()
 
-#ifdef VERBOSE
-    debug("  ---- THE SECTOR THE CARD RETURNED ----")
+#ifdef RPT_SECTOR
+    debug("  ---------------- THE SECTOR THE CARD RETURNED ----------------")
 #endif
-#ifdef VERBOSE
+#ifdef RPT_SECTOR
     debug("    non-zero bytes  : ", udec_(nonZero), " of ", udec_(SECTOR_BYTES))
 #endif
-#ifdef VERBOSE
+#ifdef RPT_SECTOR
     debug("    bit transitions : ", udec_(transitions), " across 4_096 bits  <<< PREDICTED MISO ACTIVITY")
 #endif
     ' One array formatter, not eight spelled-out ones: same eight bytes, and it hands back
     ' DEBUG-string budget on a file that is managed against a hard per-binary cap.
-#ifdef VERBOSE
+#ifdef RPT_SECTOR
     debug("    first 8 bytes   : ", uhex_byte_array_(@secBuf, 8))
 #endif
 #ifdef PATTERN_LBA
     reportPositionStamp()
 #endif
     if nonZero == 0
-#ifdef VERBOSE
+#ifndef NO_CAPTURE
         debug("    *** THE SECTOR IS ENTIRELY ZERO. MISO is held LOW through the whole data")
 #endif
-#ifdef VERBOSE
+#ifndef NO_CAPTURE
         debug("    *** phase, so near-zero activity on bit ", udec_(CH_MISO), " is the CORRECT")
 #endif
-#ifdef VERBOSE
+#ifndef NO_CAPTURE
         debug("    *** observation, not a missing burst. Arm -D PATTERN_LBA.")
 #endif
     elseif transitions < 64
-#ifdef VERBOSE
+#ifndef NO_CAPTURE
         debug("    *** SECTOR IS NEARLY UNIFORM. bit ", udec_(CH_MISO), " cannot show activity")
 #endif
-#ifdef VERBOSE
+#ifndef NO_CAPTURE
         debug("    *** the data does not contain. Arm -D PATTERN_LBA.")
 #endif
-#ifdef VERBOSE
+#ifdef RPT_SECTOR
     debug(" ")
 #endif
 
@@ -2970,16 +2896,32 @@ PRI reportPositionStamp() | shift
 
     shift := positionStampShift()
     if shift == 0
+#ifdef RPT_SECTOR
         debug("    POSITION STAMP INTACT: byte[idx] == idx for all ", udec_(SECTOR_BYTES), " bytes.")
+#endif
+#ifdef RPT_SECTOR
         debug("    This is the CONTROL LIMB. A probe is not verified until its NEGATIVE case")
+#endif
+#ifdef RPT_SECTOR
         debug("    is measured, and a clean stamp is that negative case.")
+#endif
     elseif shift > 0
+#ifndef NO_CAPTURE
         debug("    *** POSITION STAMP SHIFTED BY ", udec_(shift), " BYTE(S). ***")
+#endif
+#ifndef NO_CAPTURE
         debug("    *** The payload names the slip and its size. No phase measurement could")
+#endif
+#ifndef NO_CAPTURE
         debug("    *** have seen this: it is an INDEX error, not a phase error.")
+#endif
     else
+#ifndef NO_CAPTURE
         debug("    *** POSITION STAMP BROKEN, and NOT by a whole-byte shift. ***")
+#endif
+#ifndef NO_CAPTURE
         debug("    *** Report the first 8 bytes above verbatim. ***")
+#endif
 
 
 PRI positionStampShift() : shift | idx, offset
@@ -3041,24 +2983,18 @@ PRI launchDelayAuto(halfPeriod) | chIdx, trans, sckCh, misoCh, sckTrans, misoTra
 ' instead.
 
     if halfPeriod < 1
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
         debug("  *** REFUSING TO MEASURE: hp reads ", udec_(halfPeriod), " -- no expected signature ***")
-#endif
 #endif
         return
     lo := burstLo
     hi := burstHi
     if lo < 0 or (hi - lo) < (halfPeriod * 64)
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
-        debug("  ---- SCK -> MISO LAUNCH DELAY ----")
+#ifdef RPT_LAUNCH
+        debug("  ---------------- SCK -> MISO LAUNCH DELAY ----------------")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
         debug("    *** REFUSING TO MEASURE: no burst of usable length was located. ***")
-#endif
 #endif
         return
 
@@ -3069,10 +3005,8 @@ PRI launchDelayAuto(halfPeriod) | chIdx, trans, sckCh, misoCh, sckTrans, misoTra
     sckTrans := 0
     misoTrans := 0
 
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
-    debug("  ---- SCK -> MISO LAUNCH DELAY ----")
-#endif
+#ifdef RPT_LAUNCH
+    debug("  ---------------- SCK -> MISO LAUNCH DELAY ----------------")
 #endif
     ' *** ONE PASS, FOUR COUNTERS. *** This used to call channelTransitionsIn() once per
     ' channel, which walked the same burst window four times over for four numbers a single
@@ -3101,56 +3035,38 @@ PRI launchDelayAuto(halfPeriod) | chIdx, trans, sckCh, misoCh, sckTrans, misoTra
             misoTrans := trans
 
     if sckCh < 0 or misoCh < 0
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
         debug("    *** REFUSING TO MEASURE. *** No channel pair matches the forced signature:")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_LAUNCH
         debug("    expected SCK ~", udec_(wantSck), " and MISO ~", udec_(wantMiso), " transitions.")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_LAUNCH
         debug("    On -D PATTERN_LBA this is EXPECTED: a position-stamped sector is not $AA")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_LAUNCH
         debug("    and does not force a 2:1 ratio. Arm -D PATTERN_AA for this measurement.")
-#endif
 #endif
         return
 
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_LAUNCH
     debug("    channels identified FROM THE DATA: SCK = ch ", udec_(sckCh), " (", ...
           udec_(sckTrans), " transitions), MISO = ch ", udec_(misoCh), " (", udec_(misoTrans), ")")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_LAUNCH
     debug("    ratio x1000 = ", udec_((sckTrans * 1000) / misoTrans), "   (2000 = the forced 2:1)")
 #endif
-#endif
     if sckCh == CH_SCK and misoCh == CH_MISO
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_LAUNCH
         debug("    >>> AND THEY AGREE WITH THE HARNESS MAP. Two independent routes, one answer.")
 #endif
-#endif
     else
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
         debug("    >>> *** THE SIGNATURE DISAGREES WITH THE HARNESS MAP. *** The harness says")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_LAUNCH
         debug("    >>> SCK = ch ", udec_(CH_SCK), " and MISO = ch ", udec_(CH_MISO), ...
               ". One of the two is wrong; do not average them.")
-#endif
 #endif
     measureLaunchDelay(sckCh, misoCh, lo, hi, halfPeriod)
 
@@ -3176,20 +3092,14 @@ PRI measureLaunchDelay(sckCh, misoCh, lo, hi, halfPeriod) | idx, prev, cur, edge
     edgeIdx := -1
     cellGap := halfPeriod * 2
     if cellGap > 63
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
         debug("    *** REFUSING TO MEASURE: a bit cell of ", udec_(cellGap), " sysclks exceeds")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
         debug("    *** the distribution's range. This is the high-oversampling regime; the")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
         debug("    *** structural gates above still hold, the margin figure does not.")
-#endif
 #endif
         return
     longfill(@ldDist, 0, 64)
@@ -3212,54 +3122,36 @@ PRI measureLaunchDelay(sckCh, misoCh, lo, hi, halfPeriod) | idx, prev, cur, edge
         misoPrev := misoCur
 
     if samples < 1
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_LAUNCH
         debug("    no MISO transitions found in a bit-period window after an SCK rise")
 #endif
-#endif
         return
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_LAUNCH
     debug("    samples=", udec_(samples), "   total=", udec_(total), "   mean x100 = ", ...
           udec_((total * 100) / samples), " sysclks/100   (bit period ", udec_(cellGap), ")")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
     debug("    *** total and n are printed so the mean can be recomputed exactly; an integer")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
     debug("    *** mean alone would discard the sub-sysclk information.")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_LAUNCH
     debug("    distribution, delay -> count:")
-#endif
 #endif
     repeat delay from 1 to cellGap
         if ldDist[delay] > 0
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifdef RPT_LAUNCH
             debug("      ", udec_(delay), " sysclks : ", udec_(ldDist[delay]))
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
     debug("    *** THE RAW MEAN IS NOT THE LAUNCH DELAY. *** SD SPI is mode 0: the card")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
     debug("    *** changes DO on the FALLING edge, so rise-to-change carries HALF A BIT")
 #endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
+#ifndef NO_CAPTURE
     debug("    *** PERIOD before the launch itself. Launch ~= mean - ", udec_(halfPeriod), " sysclks.")
-#endif
 #endif
 
 
@@ -3285,7 +3177,7 @@ PRI certifyRouting() | chIdx, trans, padEdge, srcEdge, window
     window := capSamples() / 4
     if window > 65_536
         window := 65_536
-    debug("  ---- G2/G3: 16-PIN ROUTING CERTIFICATION ----")
+    debug("  ---------------- G2/G3: 16-PIN ROUTING CERTIFICATION ----------------")
     debug("    window = samples 0..", udec_(window), " of ", udec_(capSamples()))
     ' The pad and source spans are DERIVED, never restated. srcChanFor() carries the one
     ' constant (MIRROR_OFFSET) that the header says to change together or not at all; the
@@ -3376,7 +3268,7 @@ PRI runG9Counter() | observerBefore, observerAfter, controlBefore, controlAfter,
 ' enables the counter WITHOUT enabling output. These observe and cannot drive. Neither P62
 ' nor P63 is touched.
 
-    debug("  ---- G9: LANDING-PAD NEIGHBOUR COUNTERS ----")
+    debug("  ---------------- G9: LANDING-PAD NEIGHBOUR COUNTERS ----------------")
     debug("    P", udec_(G9_OBSERVER), " <- rel -1 -> P", udec_(PAD_SCK), " (SCK pad)  expect ", ...
           udec_(G1_EXPECTED_RISES))
     debug("    P", udec_(G9_CONTROL), " <- rel -3 -> P", udec_(PAD_CS), " (CS pad)   expect ~1   <<< THE CONTROL")
@@ -3471,11 +3363,7 @@ PRI analysisSelfTest() : ok | events, spinEvents, wantEvents, wantRises, gotRise
 ' re-implementation, and the shipped code can be broken underneath a green gate.
 
     ok := TRUE
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
-    debug("  ---- ANALYSIS SELF-TEST ----")
-#endif
-#endif
+    debug("  ---------------- ANALYSIS SELF-TEST ----------------")
 
     ' Limb 1: SCK square wave at SELFTEST_HALFPER, CS low, MOSI carrying a known byte.
     wantEvents := buildSyntheticCapture(TRUE)
@@ -3487,30 +3375,14 @@ PRI analysisSelfTest() : ok | events, spinEvents, wantEvents, wantRises, gotRise
     spinEvents := spinCountEvents(0, SELFTEST_SAMPLES - 1)
     gotRises   := reducedCountRises(0, SELFTEST_SAMPLES - 1)
     wantRises  := (SELFTEST_SAMPLES - 1) / (SELFTEST_HALFPER * 2)
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
     debug("    limb 1 square wave: reducer ", udec_(events), " events;  raw scan ", ...
           udec_(spinEvents), " changes;  painter ", udec_(wantEvents), " changes (+1 initial)")
-#endif
-#endif
     if events <> (spinEvents + 1) or spinEvents <> wantEvents
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
         debug("    *** FAIL: three independent routes to the same count do not agree. ***")
-#endif
-#endif
         ok := FALSE
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
     debug("    limb 1 SCK rises  : reducer ", udec_(gotRises), "   closed form ", udec_(wantRises))
-#endif
-#endif
     if gotRises < (wantRises - 1) or gotRises > (wantRises + 1)
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
         debug("    *** FAIL: rise count is not the closed-form value. ***")
-#endif
-#endif
         ok := FALSE
     ' *** THE DECODE CHECK RUNS THE SHIPPED DECODER. *** It used to run a hand copy of the
     ' rising-edge MSB-first rule that lived beside this method, which meant a green gate said
@@ -3518,18 +3390,10 @@ PRI analysisSelfTest() : ok | events, spinEvents, wantEvents, wantRises, gotRise
     decoded := -1
     if decodeStream() > 0
         decoded := decMosi[0]
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
     debug("    limb 1 decode     : first MOSI byte $", uhex_byte_(decoded), "   expected $", ...
           uhex_byte_(SELFTEST_MOSI_BYTE))
-#endif
-#endif
     if decoded <> SELFTEST_MOSI_BYTE
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
         debug("    *** FAIL: the decoder does not reproduce a byte it was handed. ***")
-#endif
-#endif
         ok := FALSE
 
     ' *** AND THE CENSUS WALK -- THE PRODUCER OF GATE G1 -- IS UNDER TEST TOO. ***
@@ -3546,39 +3410,17 @@ PRI analysisSelfTest() : ok | events, spinEvents, wantEvents, wantRises, gotRise
     ' into it, and DEBUG data is capped at 16 KB per binary with that arm nearest the ceiling.
     ' Same idiom the continuity arm's own strings already use, pointed the other way.
 #ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
     censusWalk(SELFTEST_HALFPER)
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
     debug("    limb 1 census     : ", udec_(census[CEN_SCK_RISES]), " rises, ", ...
           udec_(census[CEN_RISES_IN_CS]), " in CS;  closed form ", udec_(wantRises))
-#endif
-#endif
     if census[CEN_SCK_RISES] < (wantRises - 1) or census[CEN_SCK_RISES] > (wantRises + 1)
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
         debug("    *** FAIL: censusWalk misses the closed-form rise count -- G1's own ***")
-#endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
         debug("    *** producer is wrong, so no G1 verdict from this build can stand.  ***")
-#endif
-#endif
         ok := FALSE
     if census[CEN_CS_FALL] <> 0 or census[CEN_RISES_IN_CS] <> census[CEN_SCK_RISES]
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
         debug("    *** FAIL: CS is low for the whole synthetic capture, so censusWalk ***")
-#endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
         debug("    *** must frame from sample 0 and count every rise inside CS.       ***")
-#endif
-#endif
         ok := FALSE
-#endif
 #endif
 
     ' Limb 2: the negative case. A constant capture has exactly one event -- the initial
@@ -3587,37 +3429,17 @@ PRI analysisSelfTest() : ok | events, spinEvents, wantEvents, wantRises, gotRise
     wantEvents := buildSyntheticCapture(FALSE)
     events   := reduceSynthetic(SELFTEST_SAMPLES)
     gotRises := reducedCountRises(0, SELFTEST_SAMPLES - 1)
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
     debug("    limb 2 constant   : reducer ", udec_(events), " events, ", udec_(gotRises), ...
           " rises;  painter says ", udec_(wantEvents), " changes")
-#endif
-#endif
     if events <> 1 or gotRises <> 0 or wantEvents <> 0
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
         debug("    *** FAIL: a constant capture produced motion. The reducer invents edges. ***")
-#endif
-#endif
         ok := FALSE
 
     bytefill(@capBuf, CAP_SENTINEL, SELFTEST_SAMPLES)
     if ok
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
         debug("    >>> SELF-TEST PASSED. Both limbs measured; the negative case fired where")
-#endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
         debug("    >>> it should and stayed silent where it should.")
-#endif
-#endif
-#ifndef HARNESS_CONTINUITY
-#ifndef G9_COUNTER
     debug(" ")
-#endif
-#endif
 
 
 PRI buildSyntheticCapture(moving) : changes | idx, state, prev, bitIdx, sckPhase
@@ -3713,7 +3535,7 @@ PRI continuitySelfTest() : ok
 ' of contradicting rather than a foregone conclusion.
 
     ok := TRUE
-    debug("  ---- CONTINUITY EVALUATOR SELF-TEST ----")
+    debug("  ---------------- CONTINUITY EVALUATOR SELF-TEST ----------------")
     if not checkVerdict(@ctGood,   CH_SCK,  %1000, %0000, V_PASS)
         ok := FALSE
     if not checkVerdict(@ctOpen,   CH_SCK,  %0000, %0000, V_OPEN)
@@ -3841,7 +3663,7 @@ PRI reportGateSummary() | gateIdx
 ' that appears in the report whether or not anybody remembered to write a sentence about it.
 
     debug(" ")
-    debug("  ==== GATE LEDGER ====")
+    debug("  ================ GATE LEDGER ================")
     debug("    NOT-TESTED is not a pass. N/A = this arm cannot test it.")
     repeat gateIdx from 0 to GATE_COUNT - 1
         debug("    ", zstr_(gateName(gateIdx)), " : ", ...
