@@ -30,6 +30,14 @@ set -u
 cd "$(dirname "$0")/.." || exit 1
 
 CAP=16384
+# ⛔ macOS has no `timeout`(1). Calling it unconditionally made EVERY compile score
+# COMPILE_FAIL on the bench, so this gate failed 100% of the time and reported nothing
+# about the cap -- a gate that always fails teaches people to ignore it, which is the
+# same harm as one that always passes. Use it when present, run bare when not.
+if command -v timeout >/dev/null 2>&1; then   TMO="timeout 300"
+elif command -v gtimeout >/dev/null 2>&1; then TMO="gtimeout 300"
+else                                           TMO=""
+fi
 WARN_MARGIN=1024          # a pass with less headroom than this is reported as THIN
 # pnut-ts needs RELATIVE include paths, and we compile from the vehicle's own
 # directory, so the prefix has to be computed per file rather than fixed.
@@ -46,9 +54,9 @@ measure() {                        # measure <file> <arm-defines...>
     local base n d inc
     base="${f%.spin2}"
     inc="$(rel_inc "$(dirname "$f")")"
-    ( cd "$(dirname "$f")" && timeout 300 pnut-ts -q $arm $inc "$(basename "$f")" ) >/dev/null 2>&1 || { echo "COMPILE_FAIL"; return; }
+    ( cd "$(dirname "$f")" && $TMO pnut-ts -q $arm $inc "$(basename "$f")" ) >/dev/null 2>&1 || { echo "COMPILE_FAIL"; return; }
     n=$(stat -c %s "$base.bin" 2>/dev/null || stat -f %z "$base.bin")
-    ( cd "$(dirname "$f")" && timeout 300 pnut-ts -q -d $arm $inc "$(basename "$f")" ) >/dev/null 2>&1 || { echo "COMPILE_FAIL"; return; }
+    ( cd "$(dirname "$f")" && $TMO pnut-ts -q -d $arm $inc "$(basename "$f")" ) >/dev/null 2>&1 || { echo "COMPILE_FAIL"; return; }
     d=$(stat -c %s "$base.bin" 2>/dev/null || stat -f %z "$base.bin")
     echo $(( d - n ))
 }
