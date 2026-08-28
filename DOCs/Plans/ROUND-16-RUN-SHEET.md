@@ -2008,3 +2008,73 @@ fixing.**
 ### THEN HAND BACK
 
 Do not continue into A2. The instrument work is the container's.
+
+---
+
+## 3a. ▶ A2.2 + A2.3 — INSTRUMENT FIRST LIGHT, and mirror-equals-direct. Task «#129».
+
+✅ **A1 IS CLOSED.** A1.1 certified the routing; §2i measured the stubs as non-affecting at
+43.75 MHz on one card; §2k re-certified after the lift/refit and diffed **field-for-field identical**
+to `7e9d816` — same driven pins, same HIGH/LOW on all four pads, same verdicts, log byte-for-byte
+12_053. The instrument's own arms are all under the DEBUG cap. **A2 may begin.**
+
+### ⛔ FIRST — ASK STEPHEN TO SEAT THE CONTINUITY CONTROL
+
+**Card: `Gigastone Camera Plus 64GB`, PSN `$0000_0F14`** — the continuity control, and the card §2i
+and §2k both ran against. The socket is currently empty. Ask, wait, confirm.
+
+### A2.2 — FIRST LIGHT. Does the instrument see the bus at all?
+
+```bash
+cd tools
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -t 180
+```
+
+**HARVEST:** all four channels' edge counts, the CS-anchored running budget, and the first real
+transaction. This is the plain capture arm — 15_141 bytes of DEBUG data against the 16_384 cap,
+1_243 free, so it will print.
+
+### A2.3 — the 16-pin certification: MISO MIRROR vs MISO DIRECT
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D CERTIFY_ROUTING -t 180
+```
+
+⚠ **This arm is THIN: 15_531 against the cap, only 853 bytes free.** It builds and prints today.
+Do not add `-D VERBOSE` or any extra `-D RPT_*` to it without re-running
+`tools/check_debug_cap.sh` first — the failure mode is a silent mute board.
+
+**What it settles:** whether the mirror reports what the WIRE does rather than what the TAP does —
+the first direct observation of smart-pin behaviour on MISO.
+
+⚠ **Section 15.3 caveat binds here.** The mirror taps the **P2 end** of the wire, so it shows what
+the line is doing, **not** what our MISO pin's own configuration makes it report. ⛔ Do not
+over-read a mirror agreement as settling a pin-configuration question.
+
+### ⭐⭐ THE CONTINUITY GATE — and one thing has changed since it was pre-registered
+
+**Pre-registered: `$0000_0F14`'s M1 is 10.000 sysclks with ZERO spread.** If that does not
+reproduce, something in the rig or the driver moved and **no other number from this seating is
+trustworthy until it is explained.**
+
+⚠ **The driver DID move this session — `d5ee20b` → `410e20e`.** Before you read a M1 miss as a rig
+fault, note what those two changes actually touch:
+
+| change | path |
+|---|---|
+| `freeClusterChain` sub-`ROOT_CLUSTER` link refusal | FAT **free** path |
+| `writeSector` metadata-region floor | **write** path, one comparison before the transfer |
+
+⭐ **Neither is in `readSector`'s timing**, and M1 is a read-path launch delay (SCK → MISO). So M1
+**should still reproduce at 10.000 with zero spread** — and if it does not, that is a REAL finding
+about the rig, not an artifact of the driver edit. Stated in advance so the answer is not
+retro-fitted to whichever way it comes out.
+
+⭐ **Also new and free:** `debugGetWriteRefusedCount()` now has a caller (`v180_contract`, `82d6d4b`),
+so the metadata floor is finally observable. It is not exercised by these two runs, but any suite
+run this seating should show it at **0**.
+
+### THEN HAND BACK
+
+Hand back with both results. **Do not proceed to A2.4/A2.5** (whole-transaction depth) — that needs
+the position-stamped-sector fixture and a formattable card, and it is a separate seating.
