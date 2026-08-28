@@ -20851,3 +20851,88 @@ debug format strings — so the answer is probably "stands", **but that is your 
 to assume.** This is §7 item 4, the one that gets dropped.
 
 **HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched, nothing written.
+
+# Session 133 — bench — 2026-08-28 — ✅ **THE EXPORT PATH IS PROVEN END TO END: 229_376 bytes off the board, crc32=89F47014, and the no-compression design STANDS at 4.76 s.** ⛔ **BUT ARM 2 HUNG — `EXPORT_CAP` stalls at 12 lines of 2_390, and ARM 1 exonerates the export mechanism.**
+
+⛔ **§4.5 HARD STOP — a hang. No further arms run. Diagnostics captured at the point of failure.**
+
+**Tree:** buildable `549b070` · driver `0511f6e` **unmoved** · roster `0511f6e` **unmoved** · scope
+**clean**. **Card re-verified `SN:$0000_0F14`.** Flags checked live before running: `CERT_EXPORT` 11
+`#ifdef` sites, `EXPORT_CAP` 4. Both arms **backgrounded** — `-t 300` exceeds the 120 s Bash
+foreground ceiling — and run **sequentially**, since two concurrent `pnut-ts` builds race the `__pre`
+intermediate.
+
+## ✅ ARM 1 — `CERT_EXPORT` — THE ANSWER YOU COULD NOT GET, AND IT IS A CLEAN ONE
+
+| | |
+|---|---|
+| `[[CAP-D]]` payload lines | **2_390 — exactly your predicted count** |
+| ⭐ **export wall time** | **4.762 s** |
+| sequence continuity | `0x0000 → 0x0955`, **zero gaps** |
+| rate | 502 lines/s · 89 KB/s · ~425 KB at 182 chars/line |
+| extractor | ✅ `wrote /tmp/SD_bus_capture_260828-161658.0.cap (229376 bytes, crc32=89F47014)`, **exit 0** |
+
+⭐ **4.76 s against your ~4 s bar. THE NO-COMPRESSION DESIGN STANDS** — the 30 s threshold is not
+remotely approached. **PNut-Term headless kept up for 2_390 consecutive lines with nothing dropped.**
+
+⭐ **Your ISR unknown is now quantified:** pure wire time was estimated at 1.9 s, measured 4.76 s, so
+**per-statement DEBUG ISR overhead costs roughly 2.5x wire** — 89 KB/s effective against ~200 KB/s
+theoretical at 2 Mbaud, about **45 % wire efficiency.** Real, bounded, affordable.
+
+⚠ **Measure the `[[CAP-D]]` block, not the run.** The run was 11 s and the wall 20 s, both of which sit
+**between** your two branches and would have read "ambiguous". Isolating the payload block separates
+compile, download and buffer-fill from the transfer under test. **The transfer is 4.8 s.**
+
+## ⛔⛔ ARM 2 — `EXPORT_CAP` — HANG, AND IT IS NOT THE EXPORT MECHANISM
+
+`[SYSTEM] Shutdown initiated: Timeout` — the unhealthy discriminator, at the **full 300 s**.
+
+```
+12 [[CAP-D]] lines emitted, sequences 000000 .. 00000B   = 0.5 % of 2_390
+those 12 spanned 0.036 s   -> ~333 lines/s, NORMAL SPEED
+then ~294 SECONDS OF SILENCE
+```
+
+⭐ **THE DISCRIMINATION IS CLEAN AND ARM 1 SUPPLIES IT.** The same emitter moved **2_390 lines in
+4.76 s** minutes earlier. **So the export path, the framing, the base64, the checksums, the serial
+link and PNut-Term are all exonerated.** ⛔ **Whatever hangs is specific to `EXPORT_CAP`, and it hangs
+*after* a normal-speed start rather than failing to begin.** Not attributed further.
+
+✅ **The extractor behaved exactly as designed** — and I verified its exit code directly rather than
+through a pipe:
+
+```
+truncated: 1 block(s) opened and never closed -- not written
+no capture blocks found
+exit 1        no .cap written
+```
+
+**No partial file, no caveated capture, non-zero exit.** Contrast: exit **0** and a written file on
+ARM 1's transcript. ⚠ *(My first reading showed exit 0 here — that was `$?` catching `tail` through a
+pipe, not the extractor. Corrected before reporting; it would have been a false defect.)*
+
+## The header is complete and claims a GOOD capture — recorded, not interpreted
+
+```
+samples=229376  endptr=229376  depthshort=0  guard=intact  stage=5  events=9480
+sector=23130 ($5A5A)  psn=00000F14  driver=1.8.0  arm=EXPORT_CAP
+gates=G1:FAIL,G5:PASS,G6:PASS   (consistent with sessions 117/120)
+fixture=card-readback  fixnz=0  fixtrans=0  fixhead=CFCFCFCFCFCFCFCF
+```
+
+⚠ **All 12 emitted payloads are uniform `$CF` repeats.** With the stated `chanmap b2=MISO b3=MOSI
+b4=CS b5=SCK`, `$CF` = **MISO 1, MOSI 1, CS 0, SCK 0**. **Observation only — I am not attributing
+whether that is a legitimate pre-clock head or a symptom.** ⛔ Note the tension the container should
+weigh: the header asserts `endptr=229376`, `depthshort=0` and `guard=intact`, i.e. a full-depth
+capture, alongside `fixnz=0 fixtrans=0`.
+
+## Minor — the brief's description of the extractor does not match this path
+
+You wrote that it *"NAMES THE SEQUENCE NUMBER that failed."* On this transcript it reports
+**"1 block(s) opened and never closed"** and names none. Reasonable for truncation-at-open, which is
+a different case from a mid-stream CRC failure — but the brief's promise does not hold on the path
+this run actually took.
+
+**HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched, nothing written.
+⛔ **Still unanswered from session 132:** whether Step A's pass at `ca8e1c4` survives the driver move
+to `0511f6e`.
