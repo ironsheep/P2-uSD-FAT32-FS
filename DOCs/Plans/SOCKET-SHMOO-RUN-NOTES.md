@@ -18055,3 +18055,65 @@ but the first observation is that **disconnecting the wires did not make it go a
 Compare against 2026-08-27 wires-on: `multicog` **3/4**, `cogcwd` **2/3**.
 
 **NEXT CARD: retain**
+
+## ⭐⭐ WIRES-OFF LIMB — 2_819 SUITE-RUNS, 2 STALLS, **BOTH ON CYCLE 1**
+
+`ARM_LABEL=wires-off ./run_stall_rate.sh`, 18:43:03 → 20:52 (**129 min**, still running).
+Card `$0000_0F14` (violet Camera Plus 64GB) seated and unchanged throughout. All four flying wires
+lifted at one end by Stephen at ~18:41 — **confirmed by him, not assumed**.
+
+| suite | STALL | PASS | rate | healthy duration |
+|---|---|---|---|---|
+| `SD_RT_multicog_tests` | **1** | 1_409 | **1 / 1_410** | min 2 s, max 3 s |
+| `SD_RT_cogcwd_tests` | **1** | 1_408 | **1 / 1_409** | min 2 s, max 3 s |
+| **binary transcripts** | — | — | **0 of 2_819** | — |
+
+### ⭐ The shape matters more than the rate: BOTH stalls are cycle 1
+
+```
+cycle 1   SD_RT_multicog_tests   46s   #13: One cog's failure does not disturb another
+cycle 1   SD_RT_cogcwd_tests     45s   #4:  CWD survives repeated file operations
+```
+
+**Then ~1_408 consecutive clean cycles each.** This is **not** a low steady random rate — it is a
+**first-run effect followed by nothing**. Cycle 1 was the first activity after Stephen physically
+handled the hardware (wires lifted ~18:41, run started 18:43).
+
+⚠ **Echo worth noting, not a claim:** the empty-socket `E_NO_CARD`/`E_BAD_RESPONSE` oddity also had
+its outliers cluster near power-on/handling. Two independent observations of *first-activity-after-
+handling* behaving differently. **No mechanism proposed.**
+
+### Healthy behaviour is extremely tight — there is no slow limb
+
+`min=2 s, max=3 s` across **2_817 healthy runs**. One second of spread. When these suites run, they
+run identically; the failure mode is binary — full speed, or stopped.
+
+### ⛔ THE COMPARISON TO WIRES-ON IS CONFOUNDED — do not read this as "the wires did it"
+
+Against 2026-08-27 wires-on: `multicog` **3/4**, `cogcwd` **2/3**. That is ~70 % versus ~0.07 %, and
+it is tempting. **Three variables moved together, not one:**
+
+| | wires-on figures (08-27) | this limb |
+|---|---|---|
+| wires | fitted | **lifted** |
+| card | mostly the **8 sec/clus** High Endurance 8GB | **64 sec/clus** `$0000_0F14` |
+| context | inside **full sweeps**, after 12–22 other suites | **standalone**, repeated, nothing before it |
+| n | 4 and 3 | **1_410 and 1_409** |
+
+⛔ **Card and context moved with the wires**, so this limb cannot attribute the difference to the
+wires alone. A wires-ON limb *in this same standalone shape, on this same card* is the missing
+control — it isolates the one variable. **Not run; that is the sheet's call, not the bench's.**
+
+⭐ **What IS established, cleanly, on its own terms:** with the wires off, on this card, in this
+shape, `multicog` and `cogcwd` are **essentially 100 % reliable over 1_400+ cycles each** — and the
+only two failures were the first cycle after physical handling.
+
+### D3 gets a free, large negative result
+
+**Zero binary transcripts in 2_819 runs**, including 1_409 `multicog` runs — the very suite whose
+corrupted log prompted D3. Earlier today corruption appeared twice, once on `multicog` and once on a
+**single-cog** `SD_card_identify`. It has not recurred at all in this limb. ⛔ Not attributed;
+recorded because a 2_819-run negative is worth more than the two positives that prompted the
+question.
+
+**NEXT CARD: retain**
