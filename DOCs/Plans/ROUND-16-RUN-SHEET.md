@@ -2472,3 +2472,66 @@ in `T1 − T0`, not in the chain. That is the one result that refutes it.
 `p2kbArchModesReference` (`D[31:28]` and `D[19:16]`, no count width) mentions the perpetual `$FFFF`
 encoding. **No amount of care against the KB alone would have caught this**, and any streamer chunk
 loop written from it inherits the same trap.
+
+---
+
+## ⛔ THE SECOND A2.4 PREMISE FALLS TOO: THE WRITE DOES NOT NEED A DEEPER WINDOW (2026-08-28)
+
+**Stephen, on reading the write-vs-read depth framing:** *"the transactions are so similar, I
+wouldn't expect them to be different for our purposes."* **He is right, and the framing I inherited
+and repeated was wrong.**
+
+### For everything this campaign measures, the two arms are the same size
+
+Launch, index, phase, and the entry and exit seams — R6–R13 and W4–W8 — all live in the contiguous
+burst and its two edges. That region is **4096 SCK cycles plus two seams ≈ 61_000 sysclks at hp=7**,
+identical on both arms, against a 229_376-sample buffer. **Nearly 4× headroom, read or write.**
+
+The *"a write is 1_066 µs and needs both levers"* line sized the window against the **whole
+transaction** when every measurement sits in the burst. `CAP_BUF_BYTES` is **229_376 on both arms** —
+the write arm never had a different buffer — so there was never a read-depth and a write-depth to
+reconcile.
+
+### The asymmetry is real but is exactly one edge pair
+
+| | where the card's latency sits | consequence for a window armed on CS↓ |
+|---|---|---|
+| **read** | **before** the payload — waiting for `$FE` while the card fetches NAND | the wait is *inside* the window; tail is R14 (last CRC→CS↑) and R15 (reselect), both short |
+| **write** | **after** the payload — host clocks the data out at its own pace, *then* the card programs | tail carries **W10 busy onset → W11 busy release**, the NAND programming time, per card, up to milliseconds |
+
+**W10→W11 is the only thing the write has that the read has no counterpart for.** Everything else in
+both inventories is inside the same-sized region.
+
+### ⭐ And W11 is a DURATION, not a waveform — so it is the wrong job for this instrument
+
+W11 is *"programming time, per card — the number the roster wants."* It is the interval between two
+transitions. **Capturing 5 ms at one sample per sysclk to locate two edges is the wrong instrument:**
+1_750_000 sysclks of mostly-idle bus to find a rising edge. The driver can time that interval with
+`GETCT` around its own busy poll and needs no capture at all.
+
+⛔ **So neither arm needs a depth lever.** Do not reduce off-host, do not halve the sample rate, and
+do not size the write window against 1_066 µs. If W10/W11 are wanted, measure the busy interval
+directly; if the *shape* of busy onset is ever wanted, that is a separate, decimated arm and should
+be argued for on its own.
+
+## 8-PIN ONLY FROM HERE — and the one gap that leaves
+
+Confirmed with Stephen, 2026-08-28. Every remaining measurement is served by the 8-pin arm at
+base 48:
+
+- **A2.3's 16-pin certification** — withdrawn by Stephen; the 8-pin arm already captures all four
+  pads, and 16-pin only adds P58–P61, the driver's streamer's working set.
+- **`WIDE_AT_40`** — a discriminator, not a measurement arm; its question is answered (16-pin itself
+  hangs, not P62) and it certifies nothing by construction.
+- **G9** — no longer needs 16-pin: the V2 re-land put both watchers outside the 8-pin window.
+
+⛔ **G3 (mirror == direct) now has NO METHOD.** Its direct leg *was* the 16-pin arm. It is
+**unserved, not satisfied**, and must not be reported as anything else.
+
+⛔ **The `$FFFF` finding does NOT explain the 16-pin hang** — checked: 147_456 samples chunk as
+`[perpetual, perpetual, 16_386]` and that third command is finite, so it should complete. Retiring
+16-pin closes the hang **by retirement, not by diagnosis**. Do not record it as solved.
+
+⭐ If 16-pin is formally retired, `capWide()`, `CAP_MODE_16P`, the WFWORD packing, `srcChanFor()` and
+the certify arm's 294_912-byte buffer all become dead weight. Not proposed here — that is a scope
+call, and the code is currently harmless.

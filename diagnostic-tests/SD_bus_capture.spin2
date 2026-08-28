@@ -704,7 +704,36 @@ CON ' ---- Streamer capture configuration ----
 #else
     CAP_BUF_BYTES  = 229_376                    ' 224 KB, 8-pin: 229_376 samples
 #endif
-    CAP_CHUNK_MAX  = 65_535                     ' the streamer count field is D[15:0]
+    ' *** 65_534, NOT 65_535, AND THE DIFFERENCE IS THE WHOLE BUG. ***
+    '
+    ' The count field is 16 bits, so 65_535 looks like the natural clamp. It is not a count:
+    ' $FFFF IS THE PERPETUAL ENCODING. A command issued with $FFFF runs WITHOUT DECREMENTING
+    ' its counter, so it never reaches a final rollover -- and a buffered XCONT behind it
+    ' therefore waits only for the NEXT NCO ROLLOVER, one sample, before taking over.
+    ' (Stephen, 2026-08-28, from the Silicon Doc section 4.6. P2KB carries this NOWHERE:
+    ' p2kbPasm2Xinit gives the 16-bit field and a worked 2047-long cap, and
+    ' p2kbArchModesReference gives D[31:28] and D[19:16] and stops. It is not catchable from
+    ' the KB alone, which is why it survived here for the whole campaign.)
+    '
+    ' What that did to this chain: FLE clamped to $FFFF on every chunk with remaining >=
+    ' 65_535, so a 229_376-sample request became THREE perpetual commands -- each yielding
+    ' after a single sample to the one buffered behind it -- and then XCONT #3 carrying the
+    ' remainder, 229_376 - 3*65_535 = 32_771. That last finite command WAS the entire
+    ' capture. Measured 32_852, 32_852 and 32_864 sysclks on three runs; minus 32_771 leaves
+    ' 81, 81 and 93 clocks, which is the XINIT-to-GETCT stamping plus three loop iterations
+    ' of seven instructions. The instrument declared 655 us of window and delivered 93.
+    '
+    ' It presented as a 7x depth shortfall and as G1 failing 144 against 4_736 -- for three
+    ' sessions -- because a window holding 14 % of the transaction cannot count its rises.
+    ' *** IT WAS NEVER A 2^15 TRUNCATION: the figure is 32_771, and 229_376 / 32_768 = 7.000
+    ' *** exactly was a coincidence of 229_376 being 3.5 x 65_536. Do not restore that story.
+    '
+    ' At 65_534 the chain is [65_534, 65_534, 65_534, 32_774] = 229_376, every command is
+    ' finite, each XCONT waits for a REAL final rollover, and the one-deep command buffer
+    ' paces the loop the way the .chain comment always claimed it did.
+    '
+    ' 0 is also not a count -- an idle streamer is count 0 -- so the usable range is 1..65_534.
+    CAP_CHUNK_MAX  = 65_534                     ' $FFFE. NOT $FFFF: that is PERPETUAL.
     CAP_SENTINEL   = $CC                        ' project guard-byte convention
     GUARD_SIZE     = 64                         ' CAP_SENTINEL bytes after the DMA target
     CAP_WAIT_MS    = 4_000                      ' longest wait for the capture cog to report done
