@@ -18472,3 +18472,79 @@ measurable at the driver's tightest timing.
 reported as 0.
 
 **NEXT CARD: retain**
+
+---
+
+# Session 104 — bench — 2026-08-28 — 2j WIRING RE-CERTIFICATION: ✅ PASSES, ⛔ BUT THE FIELD-FOR-FIELD COMPARISON IS NO LONGER POSSIBLE
+
+Buildable `82d6d4b`; driver `410e20e`; roster `82d6d4b`. Source scope clean.
+
+⭐ **The container acted on session 103's refusal** — `82d6d4b`, *"A guard nothing reads is not a
+guard, so the write floor now has a caller."* Declining to report an unread counter as `0` produced
+a real fix.
+
+**Precondition verified, not assumed:** socket EMPTY — `initCardOnly() failed: error -8`, no card
+line. Stephen removed the card; **wires left exactly as he refitted them for 2i limb B**, which is
+the wiring under test.
+
+**Instrument pre-validated:** `HARNESS_CONTINUITY` DEBUG data **10_374** vs the 16_384 cap (6_010
+free), matching the container's figure — so a mute board would have been a real finding, not the cap.
+
+## ✅ THE RE-CERTIFICATION PASSES
+
+`./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D HARNESS_CONTINUITY -t 120`, 5 s, exit 0,
+`SD_bus_capture_260827-223848.log`, clean ASCII.
+
+| field | `7e9d816` | now | |
+|---|---|---|---|
+| harness map | `P58->P48 P59->P49 P60->P50 P61->P51 (offset -10)` | **identical** | ✅ |
+| evaluator self-test | 9 verdicts, PASS and FAIL alike | **9** | ✅ |
+| `>>> SELF-TEST PASSED` | yes | **yes** | ✅ |
+| `>>> HARNESS PASS` | yes | **yes** | ✅ |
+| G2 stub transparency | PASS | **PASS** | ✅ |
+| G1, G3–G9 | N/A on this arm | **identical** | ✅ |
+
+**No wire moved detectably during the 2i lift-and-refit.** `>>> HARNESS PASS` asserts *"All four
+stubs follow both levels, each on its OWN pad and on no other, and the P54 control moved nothing"* —
+and the **9/9 self-test proves the evaluator can report `SWAP`, `OPEN`, `SHORT`, `STUCK` and
+`INVERTED`**, so a moved wire would have been caught. ⭐ **2i's throughput comparison is therefore
+NOT retro-invalidated.**
+
+## ⛔ BUT THE BRIEF'S ACTUAL INSTRUCTION COULD NOT BE CARRIED OUT
+
+The brief: *"Compare FIELD FOR FIELD against `7e9d816`."* **The fields no longer exist.**
+
+| evidence line | `7e9d816` | now |
+|---|---|---|
+| `FOLLOWED` (the mapped pad tracking its source) | **4** | **0** |
+| `quiet, as it must be` (the other three pads, per test) | **16** | **0** |
+| per-channel `>>> PASS` verdicts | **4** | **0** |
+| log size | 12_053 B | **8_297 B** (−3_756) |
+
+The transcript now jumps straight from *"Every test reads ALL FOUR pads P48..P51 at each level"* to
+*"Every pin this arm drove is released"* — **the five measurement blocks in between are gone**
+(MISO, MOSI, SCK, CTRL, CS).
+
+⭐ **Cause: `d630162`**, *"Per-arm reporting regions, so no arm compiles diagnostics it will never
+print."* It removed the per-channel measurements from the **certification** arm — the arm whose
+entire product is those measurements.
+
+⛔ **AND THE P54 NEGATIVE CONTROL NO LONGER PRINTS ITS OWN LINE.** The brief requires it *"on its own
+line"* precisely because *"four positives without it certify nothing."* Its **self-test** vectors
+(`CTRL-OK`, `CTRL-NG`) still print, so the evaluator's control logic is proven — but the **hardware**
+control's own reading is now folded silently into the aggregate verdict.
+
+### What this costs, stated plainly
+
+The verdict is **trustworthy** — the self-test proves the evaluator can say no, and it said PASS.
+It is no longer **auditable**: nobody can check *which* pad followed *which* source, or confirm the
+P54 control moved nothing, from the transcript. A future re-certification has **no fields to diff
+against**, which is the whole mechanism this step exists to provide.
+
+⛔ **Not a wiring finding. It is an instrument-evidence regression, and it is the container's to
+weigh** — the trim was deliberate and the DEBUG-cap headroom (6_010 bytes free) suggests these lines
+need not have been cut.
+
+## Step 3 — HAND BACK. Not continuing into A2; instrument work is the container's.
+
+**NEXT CARD: none** *(socket empty, wires fitted — the state 2j left)*
