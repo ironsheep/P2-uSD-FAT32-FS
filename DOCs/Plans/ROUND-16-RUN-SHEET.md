@@ -2535,3 +2535,65 @@ base 48:
 ⭐ If 16-pin is formally retired, `capWide()`, `CAP_MODE_16P`, the WFWORD packing, `srcChanFor()` and
 the certify arm's 294_912-byte buffer all become dead weight. Not proposed here — that is a scope
 call, and the code is currently harmless.
+
+---
+
+## ✅ DEPTH FIX CONFIRMED ON SILICON — and my G1 pre-registration was ruling on a MIS-SPECIFIED GATE (2026-08-28, session 117)
+
+**The fix holds.** `FIFO endptr` **229_376 of 229_376**, guard intact, capture 229_378 sysclks, the
+shortfall block did not print. The refutation criterion — endptr still ~32_774 — **did not fire**, so
+the perpetual-`$FFFF` account stands and `CAP_CHUNK_MAX = 65_534` is confirmed. **Depth 1/7 → 1/1.**
+
+### ⛔ MY RULING ON G1: IT IS NOT A DRIVER FINDING, AND IT IS NOT THE WINDOW SHIFT EITHER
+
+The bench was right to refuse the verdict and hand the premise back. But the reason it fails is
+neither of the two candidates on the table — **G1's expected constant is not an invariant.**
+
+`SD_bus_capture.spin2:850` derives it:
+
+> *"512\*8 = 4_096 data, +16 CRC16 = 4_112, remaining 624 = CMD17 + R1 + **token poll** + trailing
+> clocks."*
+
+⛔⛔ **THE TOKEN POLL IS CARD-DEPENDENT AND VARIABLE.** How many `$FF` bytes the driver clocks while
+waiting for `$FE` depends on how fast the card delivers — state, cache, temperature. `4_736` was
+calibrated *"from six sector reads counted in silicon"*, so it baked in one particular poll length.
+A known-answer gate cannot rest on that.
+
+**Decompose the measurement and it lands exactly:**
+
+| quantity | rises | bytes |
+|---|---|---|
+| data + CRC — **protocol invariant** | 4_112 | 514 |
+| `4_736` constant, minus the invariant | 624 | 78 ← **variable preamble** |
+| measured whole-window 4_704, minus the invariant | 592 | 74 |
+| **difference** | **32** | **4** |
+
+⭐⭐ **The whole "deficit" is 4 fewer token-poll bytes than the day the constant was calibrated.** And
+the bench's 20-byte figure decomposes cleanly: **16 bytes that occur after CS rises** — trailing
+clocks, R14's territory, real and probably deliberate — plus those **4 poll bytes**.
+
+⭐⭐⭐ **AND THE DATA PHASE IS EXACT.** The longest contiguous run measured **4_095 intervals at
+exactly 14 sysclks/cell**, and N rises span N−1 intervals, so that is **4_096 rises** — precisely a
+512-byte data phase. The bench flagged the off-by-one as possibly definitional and declined to call
+it a defect. **It is definitional, and it confirms the invariant is satisfied.**
+
+### ⛔ THE WINDOW SHIFT IS A RED HERRING FOR G1 — G5 settles it
+
+The window opened 8_141 sysclks after the transaction began, which looks like a missing head. It is
+not, and the same run proves it: **G5 PASSED with the command frame decoding at byte 1 from CS** —
+`$51 $00 $00 $5A $5A $87`, R1 `$00` at +8, 586 bytes framed. **The command phase is inside the
+window, at its very start.** The 8_141 sysclks are the Spin2→worker mailbox handoff (~26 µs ≈ 9_100
+sysclks), which carries no bus activity. Nothing G1 counts was missed.
+
+### THE REPAIR — G1 must gate on the invariant, not the total
+
+`G1_EXPECTED_RISES = 4_736` conflates a protocol constant with a card-dependent variable. The gate
+should assert **4_112 in-burst rises (4_096 data + 16 CRC)**, and report the preamble and the
+trailing clocks as *measured commentary* rather than folding them into a pass/fail. ⛔ **Not applied
+tonight** — no driver or instrument behaviour changes during the campaign; this is a Tier 3 item and
+it is recorded here so the campaign is not re-run against a gate that cannot pass.
+
+⚠ **Carried, unattributed:** the decode block ended with *"REFUSING TO MEASURE. No channel pair
+matches the forced signature."* The bench reported it without interpreting, correctly. Probe sector
+`$0000_5A5A` reads entirely zero, so MISO carries almost no entropy and the signature match has
+nothing to key on — that is the likely cause and it is **why the next arm is position-stamped.**
