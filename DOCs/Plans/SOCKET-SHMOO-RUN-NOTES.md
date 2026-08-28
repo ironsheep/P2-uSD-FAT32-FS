@@ -20357,3 +20357,82 @@ where it sits, and a repeat cannot move a 63_424-sysclk shortfall.
 
 **HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched, LBA 100_000 `$AA`,
 nothing written.
+
+# Session 127 — bench — 2026-08-28 — ⛔⛔ **OUTCOME (2): THE GRID HYPOTHESIS IS REFUTED.** Both archive conditions together read **11.66**, twice — not 10.000, and not one bin.
+
+⚠ **DISCLOSURE (central §6):** brief read before running. Values machine-printed; sums re-derived below.
+
+**Tree:** buildable `72225d4` · driver `410e20e` **unmoved** · roster `1af7f0d` **unmoved** · scope
+**clean**. Card `$0000_0F14` VIOLET seated, **read-only, nothing written**, LBA 100_000 `$AA`.
+Logs `SD_bus_capture_260828-040409` · `-040510`. Both `exit 0`, 6 s.
+`fixture ON THE WIRE: ALTERNATING ($AA-class)` on both — nothing void.
+
+## ✅ ALL THREE PRE-DECLARED SYMPTOMS CORRECT — and ⭐ **THE G1 SUMMARY BUG IS FIXED**
+
+`CAPTURE DEPTH SHORTFALL` fired · endptr **32_875** (not 229_376) · G1 NOT-TESTED.
+
+```
+GATE SUMMARY : G1 known answer, 4_736 SCK rises per sector read: NOT-TESTED -- capture short of its declared depth
+GATE LEDGER  : G1 known answer  : NOT-TESTED this run -- a coverage gap, not a pass
+```
+
+⭐ **Confirmed as asked: the summary now defers to the ledger and prints NOT-TESTED, not `*** FAIL ***`.
+No `FAIL` appears anywhere in the run.** A summary-only grep can no longer misreport it.
+
+## ✅ THE PLACEMENT KNOB WORKED — window extents, raw, for you to place yourself
+
+```
+transaction            216_912
+window                 opens +104_353, length 32_877   ->  covers 104_353 .. 137_230
+burst (full-depth ref) 104_418 .. 161_748  (length 57_330)
+window covers burst-relative 0 .. 32_812 of 57_330     ->  THE FIRST 57.2 % OF THE BURST
+in-window uniform run  window-rel 7_897..32_873        ->  transaction-rel 112_250 .. 137_226
+```
+
+⭐ **`ARM_AT_BURST` landed 65 sysclks ahead of the burst start — effectively exact.** ⚠ Note it covers
+the **first 57.2 %** of the burst, which is *coincidentally* the "early 57 %" of your original framing —
+but here it is a window fraction, not a chain artefact. **`t_exit` correctly reports NOT MEASURABLE
+because the burst touches the window edge**, which is the honest answer, not a gap.
+
+## ⛔⛔ THE RESULT — OUTCOME (2), TWICE
+
+| | run 1 | run 2 |
+|---|---|---|
+| samples / total | 1_783 / **20_803** | 1_783 / **20_791** |
+| **mean** | **11.6674** | **11.6607** |
+| bins | 11:593 · 12:**1_190** | 11:605 · 12:**1_178** |
+| first half | 11.67 | 11.65 |
+| second half | 11.65 | 11.66 |
+| last quarter | 11.65 | 11.66 |
+
+Sums re-derived: both reconstruct n=1_783 and their printed totals exactly.
+
+**⛔ NOT ~10.000. ⛔ NOT one bin. Two bins, ~11.66, reproducible to 0.007 sysclks.**
+
+### ⭐⭐ THE LIKE-FOR-LIKE COMPARISON — and it is the decisive part
+
+Judged against **this arm's own region**, as required — the window sits in the **early burst**, so the
+clean comparator is the full-depth **first-half** figures, never 11.50:
+
+| | value |
+|---|---|
+| clean full-depth, first half (five runs) | 11.60 · 11.61 · 11.63 · 11.63 · 11.65 |
+| **this broken-chain arm** (two runs) | **11.6674 · 11.6607** |
+| archived claim | **10.000, one bin** |
+
+⭐ **With BOTH archive conditions restored, the broken chain reproduces the clean measurement.** It
+lands at the top of the clean first-half range, where the clean arm reads on the same region. **A
+~1.5-sysclk grid offset would have put this near 10.2 or 13.2. It reads 11.66.**
+
+⛔ **THE SAMPLE-GRID HYPOTHESIS IS DEAD.** The broken chain does not shift the grid, so it cannot be
+what made the archive read 10.000. Reported as flatly as the tail result, and you were not fishing for
+this one either.
+
+## Where that leaves M1
+
+Fixture (+0.453), truncation (refuted **by sign**), placement (refuted **by flatness**) and now the
+sample grid (refuted **by like-for-like reproduction**) are all eliminated. **The residual stands at
+~+1.5 sysclks against the stable region, with no surviving mechanism on the table.**
+
+**HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched, LBA 100_000 `$AA`,
+nothing written.
