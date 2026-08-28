@@ -19844,3 +19844,125 @@ strengthen.
 
 **HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched, **nothing written this
 session**. Unattended crossings since Stephen last spoke: **4**.
+
+# Session 121 — bench — 2026-08-28 — ✅ **RUN 1 GREEN ON ALL FIVE PRE-REGISTERED ITEMS — A LAUNCH DELAY NUMBER EXISTS FOR THE FIRST TIME.** ⛔ **RUN 2's CONTROL BAILED BEFORE REACHING THE GATE IT WAS BUILT TO TEST.**
+
+⚠ **DISCLOSURE (central §6):** brief read before running; it carries both commands and the
+pre-registration. All values machine-printed; arithmetic re-derived independently below.
+
+**Tree:** buildable `cba4f44` · driver `410e20e` **unmoved** · roster `1af7f0d` **unmoved** · scope
+**clean**. PNut-TS v1.55.4. Card `$0000_0F14` VIOLET, seated, **nothing written — both arms read-only**
+(`PROBE_STAMPED` reads LBA 100_000 without re-stamping it). Logs
+`SD_bus_capture_260828-024214.log` (run 1) · `..._024325.log` (run 2). Both `exit 0`, 6-7 s, ASCII.
+
+## ✅ RUN 1 — FIVE OF FIVE
+
+**(1) The six-vector self-test PASSED, and the vacuous-pass guard is satisfied ON EVIDENCE.**
+
+| vector | result |
+|---|---|
+| EXACT — signature dead on, mapped channel | **ch 5** |
+| BAND-LO — 95 % of reference, accepted | **ch 5** |
+| BAND-HI — 105 % of reference, accepted | **ch 5** |
+| OUT — 80 %, close, and REJECTED | **ch −1** |
+| SILENT — no channel moved | **ch −1** |
+| WRONG-CH — signature on MISO's channel | **ch 2** |
+
+⭐ **Three distinct answers — `{5, −1, 2}` — exactly as the brief pre-registered.** A stuck-at-one-value
+evaluator cannot produce this spread, so the pass is substantive rather than merely un-triggered.
+
+**(2) The per-channel counts I could not get in session 120 now print, all four:**
+
+| channel | transitions |
+|---|---|
+| ch 2 P50 **MISO** | **2_047** |
+| ch 3 P51 MOSI | 0 |
+| ch 4 P52 CS | 0 |
+| ch 5 P53 **SCK** | **8_190** |
+
+**(3)** MISO carries **2_047** against the `$AA` reference **4_095** — **the predicted figure exactly** —
+with the explanatory `note:` line present.
+**(4)** Burst **inside** the window: **4_095 rises** at exactly 14 sysclks/cell, samples
+104_418..161_748. Window opened 8_144 after the transaction began and closed **20_242 sysclks after it
+ended** — full coverage.
+**(5)** ⭐ **A LAUNCH DELAY NUMBER APPEARED, FOR THE FIRST TIME IN THIS CAMPAIGN.**
+
+## ⭐ THE NUMBER — arithmetic re-derived here, not relayed
+
+```
+distribution:  11 sysclks : 448      samples = 2_047
+               12 sysclks : 1_088    total   = 24_627
+               13 sysclks :  511     mean x100 = 1_203
+```
+
+| check | result |
+|---|---|
+| bins sum to n | 448+1_088+511 = **2_047** ✅ matches printed `samples` |
+| bins sum to total | **24_627** ✅ matches printed `total` |
+| mean | 24_627/2_047 = **12.0308** ✅ matches printed `1_203`/100 |
+| instrument's own correction (`mode 0, launch ≈ mean − 7`) | **5.03 sysclks** |
+
+### ⛔ IT DOES NOT MATCH M1 ON EITHER READING — AND THE SPREAD IS THE LOUDER SIGNAL
+
+The brief pre-registers M1's continuity check as **10.000 sysclks with ZERO spread on this exact card**.
+
+| | measured | vs 10.000 |
+|---|---|---|
+| raw mean | **12.03** | **+2.03** |
+| corrected (mean − 7) | **5.03** | **−4.97** |
+| **spread** | ⛔ **THREE bins (11/12/13)** | M1 had **ONE bin, zero spread** |
+
+⭐ **The qualitative difference matters more than the value.** M1 was a single bin with 2_340 edges and
+no spread at all; this is a genuine distribution over three values. **NOT banked as M1**, reported
+beside the expectation as instructed, and — per the brief's own words — **said plainly: if this lands
+far off 10.000 that is a finding about the fix, not about the card.** It lands far off on both readings.
+⚠ Also unvalidated by construction: this run proves the path executes, not that the value is right.
+
+## ⭐ MY READ-AFTER-WRITE FINDING IS NOW CONFIRMED BY CONSTRUCTION
+
+`PROBE_STAMPED` was built to remove that confound, and it removed it:
+
+| arm | transaction |
+|---|---|
+| **PROBE_STAMPED** — read, no preceding write | **217_280 sysclks** |
+| write-then-read (s119 run 1) | 380_984 |
+| write-then-read (s119 run 2) | 360_272 |
+
+**Penalty removed: 142_992 – 163_704 sysclks.** The session-119 observation reproduces as a controlled
+comparison rather than an incidental one.
+
+## ⛔⛔ RUN 2 — THE NEGATIVE CONTROL DID NOT EXERCISE THE GATE IT EXISTS FOR
+
+`WRONG_BASE` **did not pass** — so there is no false green on that axis. ⛔ **But it did not fail at the
+identifier either. It bailed two stages earlier:**
+
+```
+*** THE REDUCER EMITTED 1 EVENT(S) -- FEWER THAN THE TWO ANY SEAM NEEDS. ***
+*** Either nothing moved on P40..P47 or the reduction never ran. STAGE=5.  ***
+*** Nothing below is interpretable. ***
+```
+
+**Grepped the whole 82-line log: ZERO occurrences of `GATE LEDGER`, `G4`, `LAUNCH DELAY` or
+`forced signature`.** The channel identifier was **never reached** and **no G4 verdict was recorded**.
+
+⚠ **THIS IS THE SESSION-119 SHAPE AGAIN — a refusal firing earlier than the one under test, leaving the
+gate under test unexercised.** ⛔ **"WRONG_BASE still fails" therefore does NOT license "G4 is intact"
+or "the loosened gate is safe."** The pre-registration asked whether the *new SCK-only identifier*
+refuses; that question is **untouched**.
+
+**Why it cannot work as designed** (mechanism, not verdict): base 40 captures pins where nothing is
+connected, so the capture is **empty before the identifier runs**. Exercising the new identifier's
+refusal needs a capture **with data present but the SCK signature wrong or absent** — an empty capture
+can only ever fail upstream.
+
+✅ **One genuine positive from run 2:** the six-vector self-test ran and passed **in the WRONG_BASE
+build too**, identical results — so the self-test is build-independent.
+
+## Also recorded
+
+G1 reads **4_528** here (vs 4_576 on the `$5A5A` read) — a third distinct value across three sectors,
+consistent with the ruling that its constant is not an invariant. `t_entry` 1_805 = 128 cells + 13 ·
+`t_exit` **2_072** = 148 cells + 0 (reproducing the s117 `$5A5A` figure exactly).
+
+**HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched, **nothing written**.
+Unattended crossings since Stephen last spoke: **5**.
