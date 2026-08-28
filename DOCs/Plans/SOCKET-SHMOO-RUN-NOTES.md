@@ -21081,3 +21081,73 @@ Both self-tests passed (analysis, and channel-identification 6/6 with three dist
 **refused** — consistent with session 120 on the all-zero `$5A5A` sector.
 
 **HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched.
+
+# Session 136 — bench — 2026-08-28 — ⭐ **`MINIMAL` reached 148 lines and the 16 ms signature REPRODUCED.** ⛔⛔ **BUT THE REPRODUCIBILITY CHECK FAILED: plain `EXPORT_CAP` gave 12 lines once and ZERO now, so the slope is CONFOUNDED.**
+
+**Tree:** buildable `540003d` · driver `0511f6e` **unmoved** · roster `0511f6e` **unmoved** · scope
+**clean**. Card re-verified `SN:$0000_0F14`. `sd.stop()` confirmed withdrawn — its only two occurrences
+are comments recording the withdrawal. Both runs **timed out at 309 s wall**.
+
+⭐ **Health scored with your discriminator, not mine.** `[finish] post-waitms` absent on both →
+**UNHEALTHY**, correctly. I verified your rule on today's three prior logs first: **3 of 3**, and it
+catches the session-135 false green that my own proposal was built to catch — without the 18/51
+false-REDs mine would have caused. **Mine is withdrawn; yours is adopted.**
+
+## ⭐ RUN 1 — `-D MINIMAL` — 148 LINES, AND MY SIGNATURE REPRODUCED EXACTLY
+
+`148` payload lines, last sequence `0x0093`. Extractor: *"Block opened, 148 line(s) read, last sequence
+000093 (payload byte offset 14208), never closed"*, exit 1, no `.cap`.
+
+**Gap pattern: steady ~2 ms across all 147 intervals (jitter 1–3 ms), then ONE 16 ms GAP, then silence.**
+⭐ **Identical in shape to the A limb's `…2, 2, 16` terminal signature.** My session-134 observation is
+now a **reproduced diagnostic marker**, not a one-off — which is what makes any future stall comparable.
+
+## ⛔⛔ RUN 2 — THE REPRODUCIBILITY CHECK — AND IT FAILED
+
+You asked for it precisely because *"nothing has yet shown"* the line-13 stall to be reproducible.
+**It is not.**
+
+| run | variant | pre-export lines | CAP-D reached | outcome |
+|---|---|---|---|---|
+| session 133 A limb | plain | 139 | **12** | timeout |
+| session 135 B limb | `sd.stop()` | 133 | 0 | timeout |
+| **run 1** | **`MINIMAL`** | 110 | **148** | timeout |
+| **run 2** | **plain — same as A limb** | 125 | ⛔ **0** | timeout |
+
+⛔ **Plain `EXPORT_CAP` produced 12 lines in session 133 and ZERO now.** And run 2 died **earlier than
+any previous run**: it stopped **mid-GATE-LEDGER**, last line `G4 wrong base FAILs`, with G5–G9 never
+printed and **no `[[CAP-BEGIN]]`, no `[[CAP-H]]`, no CAP marker of any kind.** The export never started.
+
+### ⛔ CONSEQUENCE — THE SLOPE I WAS ABOUT TO HAND YOU IS NOT SUPPORTABLE
+
+I had "removing 29 pre-export lines bought 136 export lines" ready to report. **Run 2 withdraws it:**
+the plain baseline is not a fixed 12, it ranges **0 to 12**, so the 12→148 comparison has an unstable
+reference. ⭐ **What survives is weaker but real: `MINIMAL` reached 148, an order of magnitude beyond
+both plain observations (12 and 0).** That it helps is supportable; **by how much is not.**
+
+⚠ **And a measurement subtlety that bites this table:** for a run that dies *before* the export,
+"pre-export lines" is **not a controlled variable** — it is simply where death happened. Run 2's 125 is
+a death point, not a dose. Comparing it with run 1's 110, which is a completed preamble, compares two
+different quantities.
+
+## ⛔ THE CUMULATIVE-OUTPUT HYPOTHESIS DOES NOT FIT ITS OWN NUMBERS
+
+| run | total bytes emitted before death |
+|---|---|
+| **ARM 1 `CERT_EXPORT`** | **374_435 — COMPLETED, no ceiling hit** |
+| A limb | 9_526 |
+| run 1 `MINIMAL` | 29_203 |
+
+⛔ **The stalls share no total-byte figure, and ARM 1 emitted 40x more than the A limb died at.** A
+plain cumulative ceiling — bytes or records — is refuted by ARM 1 alone.
+
+⭐ **What is common to every stall and absent from the only completion: `EXPORT_CAP` opens the card;
+`CERT_EXPORT` performs no card operation at all.** So the shape across five runs is an **interaction** —
+the card operation appears necessary, and pre-export volume modulates where it lands. **Reported as the
+shape five runs make. I have no mechanism, and `sd.stop()` being withdrawn removes the obvious
+separating experiment.**
+
+⚠ **Also now on the table: the death point is migrating earlier.** No earlier run failed before
+`[[CAP-BEGIN]]`; run 2 did.
+
+**HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched.
