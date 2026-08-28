@@ -18260,3 +18260,88 @@ spent. It is `$0000_0F14`, the violet Camera Plus 64GB — a **catalogued, forma
 nothing structural prevents recovery later.
 
 **NEXT CARD: retain**
+
+---
+
+# Session 102 — bench — 2026-08-28 — ⭐⭐⭐ **A FAT SECTOR WAS WRITTEN TO LBA 0.** Neither fork branch.
+
+## ⛔ FIRST, A CORRECTION I OWE — MY WIRES-OFF RESULT WAS NOT A RESULT
+
+Container `39ff811`: *"My harness scored 3019 mount failures as PASS."* So session 101's headline —
+**"2 stalls / 3021 runs"** — is **void**. It was not a stall rate.
+
+⛔ **And my reasoning built on it was wrong.** I wrote: *"cogcwd passed 1_510 cycles, and it performs
+real directory operations that require a working filesystem, so the MBR was valid through cycle
+1_510."* **Those were not passes.** The volume was very likely broken far earlier, with every
+subsequent run failing to mount while being scored green. **The timing bracket I put around the
+damage is withdrawn.**
+
+⚠ *The lesson is one already in this project's memory and I still walked into it:* a health check
+that cannot report ill health proves nothing. I read a totals column showing 3_019 PASS and treated
+it as evidence of a mounted volume, without asking whether the harness could distinguish a mount
+failure from a pass. **It could not.**
+
+## Step 1 of 2h — read-only forensics. Instrument validated BEFORE use.
+
+`diagnostic-tests/SD_dump_mbr_vbr.spin2`, `-t 60`, 2 s, exit 0, log clean ASCII 16_505 B.
+
+Validated first, because two instruments failed on first hardware run this session:
+**0 write calls** (grep-verified, not taken on trust) · 4 read calls · DEBUG data **4_461** vs the
+16_384 cap · file dated **2026-05-25**, so not newly authored.
+
+## ⭐⭐⭐ THE RESULT — LBA 0 HOLDS FAT-TABLE CONTENT
+
+The brief's fork was: *"clean 512 bytes of `$00` = something wrote zeros to LBA 0 (real driver
+question); partial/garbage = interrupted write, thread closes."*
+
+**Neither. Sector 0 contains coherent, valid FAT32 FAT-table data.**
+
+```
+LBA 0        $0000:  F8 FF FF 0F   FF FF FF 0F   FF FF FF 0F   00 00 00 00
+LBA 0        $00C0:  00 .. 00                                  FF FF FF 0F
+LBA 0        $00D0:  FF FF FF 0F   FF FF FF 0F   FF FF FF 0F   FF FF FF 0F
+LBA 0        $00E0:  FF FF FF 0F   FF FF FF 0F   00 00 00 00   00 00 00 00
+LBA 0        $00F0:  FF FF FF 0F   FF FF FF 0F   00 00 00 00   00 00 00 00
+
+FAT[0] @8224 $00C0:  00 .. 00                                  FF FF FF 0F
+FAT[0] @8224 $00D0:  FF FF FF 0F   FF FF FF 0F   FF FF FF 0F   FF FF FF 0F
+FAT[0] @8224 $00E0:  FF FF FF 0F   FF FF FF 0F   00 00 00 00   00 00 00 00
+FAT[0] @8224 $00F0:  00 00 00 00   00 00 00 00   00 00 00 00   00 00 00 00
+```
+
+- `$0FFF_FFF8` at offset 0 is the **FAT32 media descriptor + EOC** — the canonical opening of a FAT
+  sector, and meaningless as an MBR.
+- **`$00C0`–`$00E0` on LBA 0 is BYTE-IDENTICAL to FAT[0]'s** same region.
+- ⭐ **LBA 0 carries TWO EXTRA chain entries at `$00F0` where FAT[0] has zeros** — LBA 0 holds a
+  **later state of the same table** than the real FAT does.
+
+⛔ **This is a sector-ADDRESS fault, not a zero-fill and not a torn write.** A FAT sector was
+computed to LBA 0 and written there. ⛔ **Mechanism not proposed — that is the container's.**
+
+## Everything else survived
+
+| structure | LBA | state |
+|---|---|---|
+| MBR | 0 | ⛔ **FAT content**, signature `$0000` vs `$AA55`, part1 type `$00`, LBA start 0 |
+| **VBR** | 8_192 | ✅ **INTACT** — `$55 $AA`, OEM `P2FMTER`, label `P2-BENCH`, `FAT32   `, BytsPerSec 512, SecPerClus 64, RsvdSecCnt 32, NumFATs 2, FATSz32 14_909, RootClus 2 |
+| FAT[0] | 8_224 | ✅ intact — `[0]=$0000_0000`, `[1]=$0FFF_FFFF`, `[2]=$0FFF_FFFF` |
+| Root dir | 38_042 | ✅ intact — `P2-BENCH` label, `STRESS_R.TXT`, `STRESS_W.TXT`, `MCOG1.TXT`, `CWDTEST1/`, `CWDTEST2/`, plus deleted `TCLUST.BIN`, `TONES.BIN` |
+
+⭐ **The root directory carries files from `stress`, `multicog` and `cogcwd`** — real suite activity
+did reach this volume.
+
+⚠ **BACKUP VBR NOT CAPTURED — the container asked and I cannot answer.** BPB offset 50 gives
+`BkBootSec = 6`, so it is at LBA **8_198**. `SD_dump_mbr_vbr.spin2` reads a fixed set of sectors and
+does not include it, and the bench does not edit source. **Reaching it needs a container change.**
+
+## ⛔ STOPPED BEFORE STEP 2 (FORMAT) — §4.8
+
+Step 2 formats the card. **The fork was designed so that "interrupted write" would CLOSE the thread;
+this outcome does the opposite** — it is a live driver question, and stronger than the zero-fill
+branch the brief called the real one.
+
+**LBA 0 is now a unique specimen of the driver writing a FAT sector to the wrong address.** Once
+formatted it is unrecoverable. Permission to *measure* is not permission to *destroy*, so the format
+needs an explicit call now that the fork has resolved the way it has.
+
+**NEXT CARD: retain — and do NOT format pending that call.**
