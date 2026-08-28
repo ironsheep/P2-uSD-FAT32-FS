@@ -16,7 +16,7 @@
 ''
 ''       Resistor at the SOURCE end.  Capture base 48, 8 pins, P48..P55.
 ''
-''   *** CORRECTED 2026-08-29: THIS DIAGRAM STATED THE V1 MAP LONG AFTER THE CODE MOVED TO V2.
+''   *** CORRECTED 2026-08-28: THIS DIAGRAM STATED THE V1 MAP LONG AFTER THE CODE MOVED TO V2.
 ''   It read P48..P51 and "bit 0 = P48 = MISO'" while MIRROR_OFFSET has been 8 and CH_MASK has
 ''   been $3C -- bits 2..5 -- for some time. *** That is precisely the two-bit-origin trap the
 ''   CON block below warns about at length, sitting in the first thing a reader sees. The pads
@@ -165,7 +165,7 @@
 ''   mid-line and never recovered. P2KB: DEBUG_PIN_TX default = 62, DEBUG_PIN_RX = 63.
 ''
 ''   *** P62: THE MECHANISM IS A SEQUENCING FAILURE, NOT AN AVAILABILITY ONE. ***
-''   Reconciled 2026-08-29. This header carried two statements that were each true and were
+''   Reconciled 2026-08-28. This header carried two statements that were each true and were
 ''   never read against each other, and the pair has been quoted since as "nothing above".
 ''
 ''   Statement one, from session 72: a counter on P62 returned EXACTLY ZERO while the DEBUG
@@ -186,7 +186,7 @@
 ''   *** STATUS: THE TEST IS BUILT AND IT IS -D P62_PROBE. IT HAS NOT YET BEEN RUN. ***
 ''   Everything above remains a hypothesis and stays one until the arm reports. It still
 ''   fails if the debug ISR can fire asynchronously rather than only inside a debug() call,
-''   and the session-72 evidence cannot separate those. What changed on 2026-08-29 is that
+''   and the session-72 evidence cannot separate those. What changed on 2026-08-28 is that
 ''   the hypothesis stopped being one with nothing to settle it: the arm needs no card,
 ''   drives 1_009 rises on P61 and 601 on P56 -- two distinct primes, so a cross-wired route
 ''   cannot read as a pass -- and RDPINs both counters BEFORE ITS FIRST debug() CALL. The
@@ -264,6 +264,20 @@
 ''                      *** THE ONLY ARM THAT DRIVES P58 *** -- with the socket empty, MISO
 ''                      has no other owner. Carries a hardware negative control on P54, a pin
 ''                      with no mirror wire, which MUST move no pad at all. Gate G2.
+''   -D EXPORT_CAP      bolt the .cap EXPORT onto a capture arm: after the gate ledger is
+''                      complete, capBuf leaves the board as marked lines inside the ordinary
+''                      transcript -- [[CAP-BEGIN]], [[CAP-H]] header, 2_390 [[CAP-D]] lines of
+''                      96 raw bytes each, [[CAP-END]] with the whole-buffer digest. Format:
+''                      DOCs/Research/SD-CAP-FORMAT.md. Extract with tools/cap_extract.py.
+''                      *** THIS IS THE FIRST ARM THAT CAN DELIVER A CAPTURE AT ALL. *** Until
+''                      it existed, 229_376 captured bytes reached the host as about 179 lines
+''                      of English and every analysis had to be written and debugged ON the P2.
+''   -D CERT_EXPORT     NO CAPTURE, NO CARD, NO PIN. The certification limb: fill capBuf from
+''                      an LCG known to the host, export it through the SAME emitter, and let
+''                      the host recompute the rule and compare byte for byte. It breaks the
+''                      circularity where judging a capture needs a proven exporter and proving
+''                      an exporter needs a capture already known good. Container-side companion
+''                      check: diagnostic-tests/cert_cap_export.py.
 ''   -D SYSCLK_200/250/300     sysclk axis (default 350). hp = 4/5/6/7 at 25 MHz.
 ''   -D FSPI_12M5/6M25/400K    f_spi axis at fixed sysclk. STRUCTURE ONLY -- see the lock.
 ''   -D ARM_CS2 / ARM_CS3      arm on the 2nd / 3rd CS fall instead of the 1st.
@@ -315,6 +329,48 @@
 ''     PATTERN_LBA + PATTERN_AA       two different sectors written to the same LBA; the
 ''                                    last one to run would silently decide the reference.
 ''     WRITE_CAPTURE with no PATTERN  there is no write transaction to capture.
+''     CERT_EXPORT + any measuring    the certification limb fills capBuf FROM ARITHMETIC so
+''     arm                            the host can compare against content known BY
+''                                    CONSTRUCTION. A build that also captured would overwrite
+''                                    that content with measured bytes -- or export the
+''                                    synthetic buffer and let a reader believe a bus had been
+''                                    observed.
+''     EXPORT_CAP + any arm that      there is nothing in capBuf but sentinel bytes, and a
+''     takes no capture               transcript of 2_390 perfectly-checksummed lines of $CC is
+''                                    the most expensive way this instrument could lie.
+''
+''   ------------------------------------------------------------------------------------
+''   GETTING A CAPTURE OFF THE BOARD -- WHAT THE EXPORT DOES AND WHAT IT REFUSES TO DO
+''   ------------------------------------------------------------------------------------
+''
+''   The contract is DOCs/Research/SD-CAP-FORMAT.md and the host side already exists and is
+''   green: tools/cap_extract.py, with tools/test_cap_extract.py's build_transcript() as the
+''   REFERENCE PRODUCER. Where this emitter and that function disagree, one of them is wrong.
+''
+''   *** THE CHECKSUMS ARE NAMED STANDARDS, NOT WHATEVER THE P2'S ENGINE RETURNS. *** Per
+''   line, CRC-16/CCITT-FALSE over the sequence number as four big-endian bytes then the raw
+''   payload; over the whole buffer, CRC-32/ISO-HDLC. GETCRC cannot produce the first of those
+''   at all -- $8408 is the REFLECTED $1021 and the engine consumes bytes LSB-first, while
+''   CCITT-FALSE consumes them MSB-first, so no xor-and-reverse compensation relates them.
+''   Both are computed in software from their bitwise definitions, and capCrcSelfTest()
+''   measures both against their published check vectors BEFORE the first line is emitted.
+''   *** A MISS REFUSES THE EXPORT ENTIRELY. *** Thousands of confidently-checksummed lines
+''   signed by a wrong function would all pass at the host and be trusted.
+''
+''   *** THE WHOLE EXPORT LEAVES THROUGH ONE debug() CALL SITE. *** capEmitLine(). The P2 caps
+''   DEBUG format-string data at 16 KB program-wide, a breach mutes the board with no compiler
+''   error, and it cost a bench evening on 2026-08-27. Measured: -D EXPORT_CAP costs 44 bytes
+''   and ONE record over the plain arm.
+''
+''   *** INTEGRITY IS NOT VALIDITY, so every gate verdict is a header FIELD. *** A flawlessly
+''   transferred record of a mis-armed capture is flawless and worthless. The export therefore
+''   runs AFTER the gate ledger, never before it.
+''
+''   THE UNMEASURED ASSUMPTION, STATED RATHER THAN ASSUMED AWAY: nothing here has measured
+''   debug() throughput over ~2_400 lines. The arithmetic says 2_390 lines of ~150 characters
+''   at 2 Mbaud is under two seconds of wire time, but per-statement DEBUG overhead and whether
+''   the terminal harness keeps up at that rate are BENCH QUESTIONS. Allow a generous timeout
+''   and treat the first full export as the measurement.
 ''
 ''   ------------------------------------------------------------------------------------
 ''   CERTIFICATION GATES (design 15.11). NOTHING BELOW IS BELIEVED UNTIL THESE PASS.
@@ -327,7 +383,7 @@
 ''                                          at a time, with a negative control on P54. It
 ''                                          is the ONLY form G2 has in this file.
 ''       G3  mirror == direct               *** NO SOFTWARE FORM HERE ANY MORE. *** Its
-''                                          method WAS the 16-pin arm, retired 2026-08-29,
+''                                          method WAS the 16-pin arm, retired 2026-08-28,
 ''                                          so the ledger reports G3 as N/A on every arm.
 ''                                          It is closed OUTSIDE this instrument: source
 ''                                          edge counters through the AAAA selector for
@@ -380,7 +436,7 @@
 ''                                    the four SD_* pins and MIRROR_OFFSET together.
 ''
 ''   ------------------------------------------------------------------------------------
-''   RETIRED 2026-08-29 BY RULING -- sprint plan section 11, rulings 1 and 2
+''   RETIRED 2026-08-28 BY RULING -- sprint plan section 11, rulings 1 and 2
 ''   ------------------------------------------------------------------------------------
 ''
 ''     CERTIFY_ROUTING / WIDE_AT_40   THE WHOLE 16-PIN PATH, and everything that existed
@@ -412,7 +468,9 @@
 ''
 ''   READ-ONLY unless a PATTERN_* arm is given. Sector-level access only; no filesystem.
 ''   -D HARNESS_CONTINUITY is outside that sentence entirely: it never opens the card at all,
-''   and it must be run with the socket EMPTY.
+''   and it must be run with the socket EMPTY. -D CERT_EXPORT is outside it too, and further
+''   out: it opens no card, arms no streamer and reads no pin, so it does not care whether the
+''   socket is empty or occupied.
 ''
 ''   Author..... Iron Sheep Productions, LLC
 ''
@@ -493,7 +551,56 @@
 #endif
 #endif
 
-' *** THE MATRIX LOST THREE GUARDS ON 2026-08-29 AND NOT ONE RULE. *** All three named
+' *** THE CERTIFICATION LIMB IS EXCLUSIVE WITH EVERY MEASURING ARM, AND THE REASON IS WHAT
+' *** THE LIMB IS FOR. *** -D CERT_EXPORT fills capBuf FROM ARITHMETIC and exports it, so the
+' host can compare the delivered bytes against the same rule computed independently. The whole
+' value of that comparison is that the content is known BY CONSTRUCTION. A build that also
+' captured would overwrite the known content with measured content -- or, worse, would export
+' the synthetic buffer and let a reader believe a bus had been observed. Each of these six is
+' reachable from a real build command.
+#ifdef CERT_EXPORT
+#ifdef CAPTURE
+#error "CERT_EXPORT and CAPTURE are mutually exclusive: the certification limb fills capBuf from a known arithmetic rule so the export can be checked against content known by construction. A capture would overwrite that content with measured bytes and the certification would be checking nothing. Build them as separate runs."
+#endif
+#ifdef WRONG_BASE
+#error "CERT_EXPORT and WRONG_BASE are mutually exclusive: WRONG_BASE is a capture arm, and the certification limb takes no capture at all -- there is no base for it to get wrong."
+#endif
+#ifdef WRITE_CAPTURE
+#error "CERT_EXPORT and WRITE_CAPTURE are mutually exclusive: WRITE_CAPTURE captures a write to a card, and the certification limb performs no card operation of any kind."
+#endif
+#ifdef HARNESS_CONTINUITY
+#error "CERT_EXPORT and HARNESS_CONTINUITY are mutually exclusive: the continuity arm drives the bus with an EMPTY SOCKET and reports on wires, and the certification limb reports on the EXPORT PATH. Asked for together, one of the two requests is silently discarded. Build them as separate runs."
+#endif
+#ifdef G9_COUNTER
+#error "CERT_EXPORT and G9_COUNTER are mutually exclusive: the G9 arm initialises a card and counts edges on a landing pad; the certification limb performs no card operation and reads no pin."
+#endif
+#ifdef P62_PROBE
+#error "CERT_EXPORT and P62_PROBE are mutually exclusive: the P62 probe must reach its RDPIN before the first debug() call, and the certification limb prints thousands of them. Asked for together, one of the two requests is silently discarded -- and if the discarded one is the probe's ordering, the run still prints a P62 count that had already been destroyed."
+#endif
+#endif
+
+' *** -D EXPORT_CAP NEEDS A CAPTURE TO EXPORT. *** It is a BOLT-ON to a capture arm, not an
+' arm of its own: it emits capBuf after the gate ledger is complete. On an arm that takes no
+' capture there is nothing in capBuf but sentinel bytes, and a transcript carrying 2_390
+' perfectly-checksummed lines of $CC is the most expensive way this instrument could lie. The
+' certification limb is the supported way to export without a bus -- and it SAYS SO in its own
+' header fields. Each of these four is reachable from a real build command.
+#ifdef EXPORT_CAP
+#ifdef HARNESS_CONTINUITY
+#error "EXPORT_CAP and HARNESS_CONTINUITY are mutually exclusive: the continuity arm takes no capture, so there is nothing in capBuf to export but sentinel bytes. Use -D CERT_EXPORT if you want to exercise the export path without a bus."
+#endif
+#ifdef G9_COUNTER
+#error "EXPORT_CAP and G9_COUNTER are mutually exclusive: the G9 counter arm takes no capture, so there is nothing in capBuf to export but sentinel bytes. Use -D CERT_EXPORT if you want to exercise the export path without a bus."
+#endif
+#ifdef P62_PROBE
+#error "EXPORT_CAP and P62_PROBE are mutually exclusive: the P62 probe takes no capture and must print nothing before its RDPIN, which is the opposite of an arm whose whole content is thousands of debug() lines."
+#endif
+#ifdef CERT_EXPORT
+#error "EXPORT_CAP and CERT_EXPORT are mutually exclusive: the certification limb ALREADY exports, from a buffer it generated itself. Asking for both says nothing about which buffer was meant, and a capture the reader cannot attribute is worse than no capture."
+#endif
+#endif
+
+' *** THE MATRIX LOST THREE GUARDS ON 2026-08-28 AND NOT ONE RULE. *** All three named
 ' CERTIFY_ROUTING -- against G9_COUNTER, against HARNESS_CONTINUITY, and against WRONG_BASE
 ' -- and that arm is retired; see the RETIRED BY RULING block in the header. A guard whose
 ' arm no longer exists CANNOT FIRE, and one left standing reads as a live constraint on a
@@ -530,6 +637,8 @@
 '
 '     HARNESS_CONTINUITY   none        -- takes no capture at all
 '     G9_COUNTER           none        -- takes no capture at all
+'     CERT_EXPORT          none        -- takes no capture at all; its whole output is the
+'                                         .cap block, which costs no format-string budget
 '     WRONG_BASE           CENSUS      -- G4 needs detection to FAIL, and G1 to show it
 '     (no define)          CENSUS,     -- full capture: G1, the window-placement artifact
 '                          WINDOW,        guard from session 90, and G5 decode round-trip
@@ -560,6 +669,25 @@
 #endif
 #ifdef P62_PROBE
 #define NO_CAPTURE
+#endif
+' CERT_EXPORT joins them, and for the plainest reason of the four: it never opens a card, never
+' arms the streamer and never launches the capture cog. Its buffer is filled by ARITHMETIC.
+#ifdef CERT_EXPORT
+#define NO_CAPTURE
+#endif
+
+' EXPORT_ARM: the arms that carry the .cap export path, derived for exactly the reason
+' COUNTER_ARM below is derived. -D EXPORT_CAP bolts the export onto a real capture; -D
+' CERT_EXPORT is the certification limb and exports a buffer it generated itself. They share
+' the WHOLE emitter -- base64, both checksums, the framing, the header -- and differ only in
+' where the bytes came from, which is precisely the property that makes the certification
+' limb worth anything. A build that asks for neither must not carry a 1 KB CRC-32 table and
+' 700 lines of emitter it can never reach.
+#ifdef EXPORT_CAP
+#define EXPORT_ARM
+#endif
+#ifdef CERT_EXPORT
+#define EXPORT_ARM
 #endif
 
 ' COUNTER_ARM: the arms that bring up a smart-pin edge counter, and therefore the arms that
@@ -595,6 +723,7 @@
 #elseifdef HARNESS_CONTINUITY
 #elseifdef G9_COUNTER
 #elseifdef P62_PROBE
+#elseifdef CERT_EXPORT
 #elseifdef WRONG_BASE
 #define RPT_CENSUS
 #else
@@ -721,7 +850,7 @@ CON ' ---- The four-wire harness ----
     ' are free because the SD pins begin at P58. That is what lets G9 and the capture run in
     ' the SAME build -- the only independent cross-check on G1, finally simultaneous with it.
     ' *** BOTH OBSERVERS ARE +3 AND BOTH MUST BE ROUTED MINUS3. *** The observer was routed
-    ' G9_ROUTE_MINUS1 from 42b0caa until 2026-08-29, which pointed it at P55 -- an UNDRIVEN pin
+    ' G9_ROUTE_MINUS1 from 42b0caa until 2026-08-28, which pointed it at P55 -- an UNDRIVEN pin
     ' inside the capture window -- instead of the SCK pad. It would have counted nothing, left
     ' the control alive, and taken the "OBSERVER EXACTLY ZERO WITH THE CONTROL ALIVE" branch,
     ' whose text sends the bench to inspect a stub that is fine. *** A CODE FAULT REPORTED AS A
@@ -847,7 +976,7 @@ CON ' ---- Streamer capture configuration ----
     ' and wider, so setting it would change the MODE, not the bit order.
     '
     ' *** THERE IS ONE CAPTURE MODE IN THIS FILE NOW, AND THAT IS THE POINT. *** The 16-pin
-    ' word X_16P_2DAC8_WFWORD ($F000_0000, mode %1111) was retired 2026-08-29 with the arm
+    ' word X_16P_2DAC8_WFWORD ($F000_0000, mode %1111) was retired 2026-08-28 with the arm
     ' that used it. One mode means ONE PACKING -- one byte per sample, everywhere -- which
     ' removes the samples-versus-WORDS unit mismatch that capSamples() names as one of the
     ' three that have already cost bench passes on this file.
@@ -882,7 +1011,7 @@ CON ' ---- Streamer capture configuration ----
     ' busy as fits, and says so.
     '
     ' *** ONE DEPTH, ONE PACKING, NO PER-ARM BRANCH. *** The 288 KB branch went with the
-    ' 16-pin arm on 2026-08-29. That arm needed a deeper BYTE count to reach a comparable
+    ' 16-pin arm on 2026-08-28. That arm needed a deeper BYTE count to reach a comparable
     ' sample count -- WFWORD wrote two bytes per sample -- and it paid for the difference by
     ' giving up the event array it never read. Nothing here does that any more.
     '
@@ -924,7 +1053,7 @@ CON ' ---- Streamer capture configuration ----
     ' paces the loop the way the .chain comment always claimed it did.
     '
     ' 0 is also not a count -- an idle streamer is count 0 -- so the usable range is 1..65_534.
-    ' *** THE CONTROL ARM THAT RE-INTRODUCED $FFFF IS RETIRED (2026-08-29). *** -D
+    ' *** THE CONTROL ARM THAT RE-INTRODUCED $FFFF IS RETIRED (2026-08-28). *** -D
     ' LEGACY_CHUNK existed to answer ONE question -- did the archived M1 measure a shifted
     ' sample grid, because every archived figure was taken through the broken chain -- and
     ' *** THAT QUESTION IS ANSWERED: the grid is exonerated. *** Both archive conditions
@@ -1149,6 +1278,86 @@ CON ' ---- Seam census output, so the WALK and the REPORT are separable ----
     CEN_CELL_GAP    = 13                        ' 2 * hp, the bit cell in samples
     CEN_LONGS       = 14
 
+CON ' ---- The .cap export: getting a capture OFF the board, verifiably ----
+
+    ' *** THIS INSTRUMENT HAS NEVER BEEN ABLE TO DELIVER A CAPTURE. *** capBuf is 229_376
+    ' bytes and until now not one of them was ever printed. Every emission above is truncated
+    ' PROSE -- 16 byte pairs from dumpDecoded(), 64 events from dumpEvents(), 8 sector bytes
+    ' from analyseSector() -- so a whole capture reached the host as about 179 lines of
+    ' English, and every analysis this file performs had to be written, gated and debugged ON
+    ' THE P2 because the samples could not leave it.
+    '
+    ' The wire format is DOCs/Research/SD-CAP-FORMAT.md and it is the CONTRACT, not a sketch.
+    ' The host extractor (tools/cap_extract.py) and its tests already exist and are green, so
+    ' this side is the second implementation of an agreed format rather than the first draft
+    ' of a new one. tools/test_cap_extract.py's build_transcript() is the REFERENCE PRODUCER:
+    ' where this emitter and that function disagree, one of them is wrong.
+    '
+    ' *** THE CHECKSUMS ARE NAMED STANDARDS AND GETCRC CANNOT PRODUCE ONE OF THEM. ***
+    ' Per line: CRC-16/CCITT-FALSE, poly $1021, init $FFFF, NO reflection, no final XOR, over
+    ' the sequence number as four BIG-ENDIAN bytes followed by the raw payload bytes.
+    ' Whole buffer: CRC-32/ISO-HDLC, the zlib convention -- reflected poly $EDB8_8320, init
+    ' $FFFF_FFFF, final XOR $FFFF_FFFF.
+    '
+    ' The obvious move is GETCRC, and for the per-line CRC-16 IT IS NOT AVAILABLE AT ALL. The
+    ' driver's own SD CRC-16 shows the compensation the engine needs --
+    '     crc := ((GETCRC(@data, $8408, 512) ^ CRC_BASE_512) REV 31) >> 16
+    ' -- an XOR against the engine's output over 512 ZERO bytes and a bit reversal, and that
+    ' base constant is LENGTH-SPECIFIC, so a 100-byte line would need its own and the short
+    ' final line a third. *** BUT THE DEEPER PROBLEM IS NOT THE CONSTANT. *** $8408 is the
+    ' REFLECTED form of $1021, and the engine consumes each byte LSB-FIRST. CCITT-FALSE
+    ' consumes it MSB-FIRST. Those are different functions OF THE DATA, not the same function
+    ' wearing a different output transform, so NO xor-and-reverse compensation can turn one
+    ' into the other. The reflected CRC-32 IS in the engine's family, but its compensation
+    ' constant would be specific to 229_376 bytes and unverifiable in a container.
+    '
+    ' *** SO BOTH CHECKSUMS ARE COMPUTED IN SOFTWARE FROM THEIR BITWISE DEFINITIONS, and the
+    ' *** tables are BUILT AT RUNTIME FROM THOSE DEFINITIONS rather than typed in. *** A typed
+    ' table is a second source of truth that no reader can check by eye; a generated one can
+    ' only be wrong if the definition above it is wrong. capCrcSelfTest() then measures both
+    ' against their published check vectors BEFORE a single line is emitted, and refuses to
+    ' export if either misses -- because a producer's checksum is a CLAIM until something
+    ' independent of it agrees.
+    CAP_GRAMMAR_VER = 1                         ' the format's capver. A reader that does not
+                                                ' know this value must refuse the file.
+    CAP_LINE_BYTES  = 96                        ' raw bytes per [[CAP-D]] line -> 128 base64
+    ' *** SIZED FOR THE LONGEST THING capEmitLine() EVER CARRIES, AND THAT IS NOT A DATA LINE.
+    ' A full [[CAP-D]] line is 151 characters. But the export's build declaration, its refusal
+    ' notice, its checksum self-test and the certification limb's plan all go through the SAME
+    ' buffer -- that is what keeps the whole path at ONE DEBUG record -- and certPlan alone is
+    ' over 600. *** SET AT 320 THIS SILENTLY TRUNCATED TWO OF THEM: capPutChar() stops at the
+    ' wall, so the prose simply ended mid-sentence and only capLineOver said so. *** 1_024 is
+    ' 1 KB of DAT against a 224 KB capture buffer, and diagnostic-tests/cert_cap_export.py now
+    ' checks mechanically that every string reaching capPutStr() fits inside it.
+    CAP_LINE_MAX    = 1_024                     ' line assembly buffer
+    CAP_SEQ_DIGITS  = 6                         ' hex digits in the sequence number
+    CAP_CRC16_DIGITS = 4
+    CAP_CRC32_DIGITS = 8
+    CAP_HEAD_BYTES  = 8                         ' sector bytes stamped into the header
+
+    CRC16_POLY      = $1021                     ' CCITT-FALSE, NOT reflected
+    CRC16_INIT      = $FFFF
+    CRC16_VECTOR    = $29B1                     ' CRC-16/CCITT-FALSE of "123456789"
+    CRC32_POLY_REF  = $EDB8_8320                ' ISO-HDLC, reflected
+    CRC32_INIT      = $FFFF_FFFF                ' also the final XOR
+    CRC32_VECTOR    = $CBF4_3926                ' CRC-32/ISO-HDLC of "123456789"
+    CRC_VECTOR_LEN  = 9                         ' "123456789"
+
+    ' *** THE CERTIFICATION FILL RULE, AND IT IS NOT A COUNTER ON PURPOSE. ***
+    ' A counter's low byte repeats every 256 samples, so a capture that LOST a whole line --
+    ' 96 bytes, or three whole periods short of the 288 that would realign it -- could still
+    ' reassemble into something that looks structured, and a reader comparing patterns would
+    ' see nothing wrong. An LCG has no short period, so every byte position carries a value
+    ' that only that position can carry.
+    '
+    ' *** THESE THREE CONSTANTS ARE NOT OURS TO CHOOSE. *** They are synthetic_samples() in
+    ' tools/test_cap_extract.py, byte for byte, so the host side of the certification is the
+    ' repo's OWN fixture generator rather than a second one written to agree with us.
+    CERT_LCG_SEED   = $1234_5678
+    CERT_LCG_MUL    = 1_103_515_245
+    CERT_LCG_ADD    = 12_345
+    CERT_LCG_SHIFT  = 16                        ' the byte is bits 23..16 of the new state
+
 OBJ
     sd : "micro_sd_fat32_fs"
 
@@ -1224,6 +1433,40 @@ DAT ' ---- capture target and the state shared with the capture cog ----
     ' Clocks left over in a partial trailing byte from the last decodeStream(). Published
     ' rather than returned so the walk can hand back both numbers without a second walk.
     decTrailBits LONG   0
+
+    ' The content view, as analyseSector() measured it off the card's own answer. Published
+    ' rather than kept local because TWO consumers need the same two numbers -- the prose
+    ' report and the .cap header -- and a second walk over secBuf to recover them is exactly
+    ' how a transcript and a capture header come to disagree about the same sector.
+    secNonZero  LONG    0                       ' non-zero bytes in the read-back sector
+    secTrans    LONG    0                       ' bit transitions across its 4_096 bits
+
+#ifdef EXPORT_ARM
+    ' *** ONE LINE BUFFER, ASSEMBLED IN HUB, EMITTED THROUGH ONE debug() CALL. ***
+    ' The P2 caps DEBUG format-string data at 16 KB PROGRAM-WIDE and a breach mutes the board
+    ' with NO compiler error -- see the REPORTING REGIONS block. An export written the obvious
+    ' way, with a debug() per field, would spend hundreds of bytes of that budget on framing
+    ' text that never changes. Assembling the line here and emitting it with a single
+    ' zstr_() call site costs ONE record and about five bytes, whatever the export prints.
+    capLine     BYTE    0[CAP_LINE_MAX]
+    capLineLen  LONG    0
+    capLineOver LONG    FALSE                   ' TRUE if any line ever hit the buffer wall
+    capSeqNo    LONG    0                       ' capseq: which capture this is in the transcript
+    capCrc32    LONG    0                       ' running CRC-32 over the whole exported buffer
+    capArmJoin  LONG    FALSE                   ' TRUE once arm= has emitted a token to join to
+
+    ' The head of the exported buffer, stamped into the header as fixhead. It is copied rather
+    ' than read at format time so the field says what was EXPORTED even if something later
+    ' disturbs the buffer -- the same reason the digest is written into the .cap rather than
+    ' left in a tool's exit code.
+    capExportHead BYTE  0[CAP_HEAD_BYTES]
+    capExportCid  BYTE  0[16]                   ' CID scratch, for the psn= field only
+
+    ' Generated at runtime by crcTablesInit() FROM the bitwise definitions above them. A
+    ' hand-typed table is a second source of truth nobody can check by eye.
+    crc16Tab    WORD    0[16]                   ' nibble-wide CCITT-FALSE, MSB-first
+    crc32Tab    LONG    0[256]                  ' byte-wide ISO-HDLC, reflected
+#endif
 
 #ifdef P62_PROBE
     ' *** THE P62 PROBE'S TWO READINGS, TAKEN BEFORE THE ARM'S FIRST debug() CALL. ***
@@ -1309,6 +1552,28 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     ' cross-check on a separate mechanism is worth more than a second reading from the same
     ' one. It cannot coexist with a capture; the header explains why that is geometry.
     runG9Counter()
+    reportGateSummary()
+    finish()
+    return
+#endif
+
+#ifdef CERT_EXPORT
+    ' *** PROTECTED ARM -- DO NOT STRIP. ***
+    ' The certification limb of DOCs/Research/SD-CAP-FORMAT.md, and it breaks a circularity
+    ' that would otherwise never resolve: judging a capture needs a proven exporter, and
+    ' proving the exporter needs a capture known to be good. Neither can come first while the
+    ' only content available is measured content.
+    '
+    ' So this arm supplies content KNOWN BY CONSTRUCTION. It fills capBuf from an LCG, exports
+    ' it through the SAME emitter every capture arm uses, and the host recomputes the rule and
+    ' compares. That exercises framing, base64, both checksums, sequence continuity, the
+    ' trailer, the extractor and the digest -- with no card, no bus, and no dependence on any
+    ' capture being any good. *** IT IS THE ONLY ARM IN THIS FILE THAT NEEDS NO HARDWARE
+    ' BEYOND A P2 AND A SERIAL LINK. ***
+    '
+    ' It runs here, ahead of analysisSelfTest(), because the reducer self-test needs a free cog
+    ' and several hundred milliseconds to certify machinery this arm never touches.
+    certExport()
     reportGateSummary()
     finish()
     return
@@ -1485,6 +1750,14 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
 #endif
 
     reportGateSummary()
+#ifdef EXPORT_CAP
+    ' *** THE EXPORT COMES AFTER THE LEDGER, AND THE ORDER IS LOAD-BEARING. ***
+    ' INTEGRITY IS NOT VALIDITY. A flawlessly transferred record of a mis-armed capture is
+    ' flawless and worthless, so every gate verdict is stamped into the .cap header -- and a
+    ' verdict cannot be stamped before it is decided. G4 in particular is recorded a few lines
+    ' above this one. Emitting first would ship a header whose gate fields all read UNSET.
+    exportCapture(@capBuf, capSamples(), halfPeriod, sd.getSPIFrequency())
+#endif
     finish()
 
 
@@ -1530,8 +1803,22 @@ PRI declareBuild()
     debug(zstr_(@pz192))
     debug("  observer P", udec_(P62_OBSERVER), " watches P", udec_(SD_SCK), " at rel -1;", ...
           " control P", udec_(P62_CTL_OBS), " watches P", udec_(P62_CTL_SRC), " at rel -1.")
+#elseifdef CERT_EXPORT
+    ' pz022's custody sentence is about a CAPTURE that observes a bus. This arm observes
+    ' nothing at all -- it opens no card, arms no streamer and reads no pin -- and a custody
+    ' claim that describes the wrong activity is the kind of sentence a reader trusts when
+    ' deciding what a run could possibly have disturbed.
+    debug(zstr_(@pz200))
 #else
     debug(zstr_(@pz022))
+#endif
+#ifdef EXPORT_ARM
+    ' *** EVEN THE EXPORT'S OWN BUILD DECLARATION GOES THROUGH capEmitLine(). *** Written the
+    ' ordinary way these two lines cost two more DEBUG records and about fifty bytes of a
+    ' budget this file manages against a measured ceiling. Through the line buffer they cost
+    ' NOTHING AT ALL, and the claim "the export arm adds exactly one DEBUG record" stays true
+    ' and checkable rather than nearly true.
+    declareExportArm()
 #endif
     debug(" ")
 
@@ -3256,28 +3543,33 @@ PRI dumpEvents(count) | evtIdx, limit
 ' The content view -- the card's own answer, which needs no capture at all
 ' -------------------------------------------------------------------------------------------
 
-PRI analyseSector() | idx, nonZero, transitions
+PRI analyseSector() | idx
 ' *** THE CONTENT VIEW IS THE CHEAPEST AND THE STRONGEST OF THE THREE. ***
 '
 ' Phase, index and content are three different questions. Phase comes from the capture and
 ' CANNOT see an index error. Index comes from the capture PLUS a non-uniform pattern. Content
 ' comes from the card directly, needs no wires and no alignment argument, and is
 ' false-negative-only: a probe that fails to detect a slip reports clean, never shifted.
+'
+' *** THE TWO COUNTS ARE PUBLISHED TO DAT RATHER THAN KEPT LOCAL. *** The .cap header stamps
+' the fixture identity AS READ FROM THE WIRE, and it must stamp the SAME two numbers this
+' report prints. Recomputing them at the export site would be two walks over one sector with
+' nothing forcing them to agree.
 
-    nonZero := 0
+    secNonZero := 0
     repeat idx from 0 to SECTOR_BYTES - 1
         if secBuf[idx] <> 0
-            nonZero++
-    transitions := sectorBitTransitions()
+            secNonZero++
+    secTrans := sectorBitTransitions()
 
 #ifdef RPT_SECTOR
     debug(zstr_(@pz106))
 #endif
 #ifdef RPT_SECTOR
-    debug("    non-zero bytes  : ", udec_(nonZero), " of ", udec_(SECTOR_BYTES))
+    debug("    non-zero bytes  : ", udec_(secNonZero), " of ", udec_(SECTOR_BYTES))
 #endif
 #ifdef RPT_SECTOR
-    debug("    bit transitions : ", udec_(transitions), " across 4_096 bits  <<< PREDICTED MISO ACTIVITY")
+    debug("    bit transitions : ", udec_(secTrans), " across 4_096 bits  <<< PREDICTED MISO ACTIVITY")
 #endif
     ' One array formatter, not eight spelled-out ones: same eight bytes, and it hands back
     ' DEBUG-string budget on a file that is managed against a hard per-binary cap.
@@ -3287,7 +3579,7 @@ PRI analyseSector() | idx, nonZero, transitions
 #ifdef PATTERN_LBA
     reportPositionStamp()
 #endif
-    if nonZero == 0
+    if secNonZero == 0
 #ifndef NO_CAPTURE
         debug(zstr_(@pz107))
 #endif
@@ -3297,7 +3589,7 @@ PRI analyseSector() | idx, nonZero, transitions
 #ifndef NO_CAPTURE
         debug(zstr_(@pz108))
 #endif
-    elseif transitions < 64
+    elseif secTrans < 64
 #ifndef NO_CAPTURE
         debug("    *** SECTOR IS NEARLY UNIFORM. bit ", udec_(CH_MISO), " cannot show activity")
 #endif
@@ -3834,7 +4126,7 @@ PRI measureLaunchDelay(sckCh, misoCh, lo, hi, halfPeriod) | idx, prev, cur, edge
 ' -------------------------------------------------------------------------------------------
 ' Certification arms
 '
-' One left. certifyRouting() and its two 16-pin readers stood here until 2026-08-29; the
+' One left. certifyRouting() and its two 16-pin readers stood here until 2026-08-28; the
 ' header's RETIRED BY RULING block says what went and why the hang it hit is still open.
 ' -------------------------------------------------------------------------------------------
 
@@ -3909,7 +4201,7 @@ PRI runG9Counter() | observerBefore, observerAfter, controlBefore, controlAfter,
         debug(zstr_(@pz153))
         debug(zstr_(@pz198))
 
-    ' *** THE CONTROL IS WATCHED FOR MORE THAN ZERO NOW. *** Until 2026-08-29 the control had
+    ' *** THE CONTROL IS WATCHED FOR MORE THAN ZERO NOW. *** Until 2026-08-28 the control had
     ' exactly ONE branch -- dead or not -- while the observer had three. Session 132 read a
     ' control of 2 against a stated expectation of ~1 and NOTHING SAID ANYTHING, which the bench
     ' flagged: the control is the limb that decides whether an observer zero is real, so it is
@@ -4381,7 +4673,7 @@ PRI gateInit()
     ' Permanent on every arm. G7 (mid-chain SETXFRQ) is NOT BUILT -- see the chain loop -- and
     ' G8 (four-stub loading) is a bench comparison with no software form at all.
     '
-    ' *** G3 JOINED THEM ON 2026-08-29, AND IT IS N/A FOR A DIFFERENT REASON THAN IT LOOKS. ***
+    ' *** G3 JOINED THEM ON 2026-08-28, AND IT IS N/A FOR A DIFFERENT REASON THAN IT LOOKS. ***
     ' Its method WAS the 16-pin certify arm, which is retired, so no build in this file can
     ' produce a G3 verdict any more. That is a statement about THE INSTRUMENT, not about the
     ' question: G3 itself is CLOSED, outside this file, by source-side edge counters for
@@ -4412,6 +4704,18 @@ PRI gateInit()
     ' rather than a gate of its own. G9 in particular must not be marked from here -- it is a
     ' statement about the P51 landing pad reproducing 4_736 rises during a real transaction,
     ' and nothing on this arm touches either half of that sentence.
+    gateResult[GATE_G1] := G_NA
+    gateResult[GATE_G2] := G_NA
+    gateResult[GATE_G5] := G_NA
+    gateResult[GATE_G6] := G_NA
+    gateResult[GATE_G9] := G_NA
+#elseifdef CERT_EXPORT
+    ' *** EVERY GATE IS N/A, AND THE LEDGER STILL PRINTS. *** This arm asks one question --
+    ' does the export path deliver, byte for byte, what it was handed -- and that question is
+    ' about the INSTRUMENT'S TRANSFER PATH, not about a bus. It takes no capture, opens no
+    ' card and reads no pin, so there is not one gate here it could answer. The ledger prints
+    ' anyway: a run that reports nine N/As has SAID what it did not test, and a bench operator
+    ' reading a transcript with no ledger at all cannot tell that from a run that forgot.
     gateResult[GATE_G1] := G_NA
     gateResult[GATE_G2] := G_NA
     gateResult[GATE_G5] := G_NA
@@ -4483,6 +4787,801 @@ PRI gateVerdictName(verdict) : pName
         G_NOT_TESTED: pName := @gvNotTested
         G_NA        : pName := @gvNotOnArm
         other       : pName := @gvUnset
+
+
+' -------------------------------------------------------------------------------------------
+' The .cap export -- the path that finally carries a capture OFF the board
+' -------------------------------------------------------------------------------------------
+' Contract: DOCs/Research/SD-CAP-FORMAT.md. Host side: tools/cap_extract.py, whose tests
+' (tools/test_cap_extract.py) carry build_transcript() -- THE REFERENCE PRODUCER. Where this
+' emitter and that function disagree, one of them is wrong and the format document settles it.
+'
+' *** EVERY LINE THE EXPORT PRINTS LEAVES THROUGH capEmitLine() AND NOWHERE ELSE. *** That is
+' not tidiness. The P2 caps DEBUG format-string data at 16 KB PROGRAM-WIDE, a breach mutes the
+' board with no compiler error, and it cost this project a bench evening on 2026-08-27. An
+' export written with a debug() per field would spend hundreds of bytes of that budget on
+' framing text that never changes; assembling in hub and emitting through one zstr_() call
+' site costs ONE record and about five bytes, whatever the export prints.
+
+#ifdef EXPORT_ARM
+PRI declareExportArm()
+' Declare the export the way declareBuild() declares every other arm -- and through the line
+' buffer, so it costs no DEBUG record of its own.
+
+    capPutStr(@dcArmed)
+    capPutDec(CAP_GRAMMAR_VER)
+    capPutStr(@dcPerLine)
+    capPutDec(CAP_LINE_BYTES)
+    capPutStr(@dcLines)
+    capPutDec((CAP_BUF_BYTES + CAP_LINE_BYTES - 1) / CAP_LINE_BYTES)
+    capPutStr(@dcLinesTail)
+    capEmitLine()
+    capPutStr(@dcHowTo)
+    capEmitLine()
+
+
+PRI exportCapture(pBuf, nBytes, halfPeriod, spiHz) | offset, chunk, seqNo, idx
+' Emit one whole [[CAP-BEGIN]] .. [[CAP-END]] block for nBytes at pBuf.
+'
+' *** THE CHECKSUMS ARE CERTIFIED BEFORE THE FIRST BYTE MOVES, AND A MISS REFUSES THE
+' *** EXPORT. *** A producer's checksum is a CLAIM until something independent of it agrees,
+' and a transcript of 2_390 confidently-checksummed lines whose checksum function is wrong is
+' worse than no transcript: every line passes at the host, the file is written, and it is
+' trusted. Refusing costs a run. Emitting costs the file's whole reason to exist.
+'
+' *** THE WHOLE DECLARED BUFFER TRAVELS, EVEN WHEN THE CAPTURE CAME UP SHORT. *** A capture
+' that stopped early leaves CAP_SENTINEL in the tail, and truncating the export to endptr
+' would produce a .cap whose length silently encodes the shortfall -- so a reader comparing
+' two captures would see a length difference and have to GUESS why. The header carries
+' endptr, stage and depthshort instead, which say how much of the buffer is real and name the
+' reason. The P2 dumps RAW SAMPLES and interprets nothing; deciding what to trust is the
+' host's job, and it cannot do that job from bytes it was never sent.
+'
+' @param pBuf - Start of the sample bytes to export
+' @param nBytes - How many of them
+' @param halfPeriod - hp the driver negotiated, or 0 where no card was opened
+' @param spiHz - Negotiated SPI frequency, or 0 where no card was opened
+' @local offset - Byte offset of the line being emitted
+' @local chunk - Bytes on this line: CAP_LINE_BYTES, or fewer on the last one
+' @local seqNo - The line's sequence number, ascending from 0 with no gaps
+' @local idx - Walks the chunk while the whole-buffer CRC-32 absorbs it
+
+    ' Cleared FIRST, ahead of the self-test and the refusal notice, so the flag covers EVERY
+    ' line this export emits rather than only the ones after the checksums were certified.
+    capLineOver := FALSE
+
+    crcTablesInit()
+    if not capCrcSelfTest()
+        capPutStr(@capRefuse)
+        capEmitLine()
+        return
+
+    capCrc32 := CRC32_INIT
+    ' The head sample is copied for the header BEFORE anything is emitted, so fixhead names
+    ' what was exported rather than what the buffer happens to hold once the export is over.
+    repeat idx from 0 to CAP_HEAD_BYTES - 1
+        capExportHead[idx] := BYTE[pBuf][idx]
+
+    capPutStr(@capBegin)
+    capEmitLine()
+    exportHeader(nBytes, halfPeriod, spiHz)
+
+    seqNo := 0
+    offset := 0
+    repeat while offset < nBytes
+        chunk := nBytes - offset
+        if chunk > CAP_LINE_BYTES
+            chunk := CAP_LINE_BYTES
+        capPutStr(@capData)
+        capPutHex(seqNo, CAP_SEQ_DIGITS)
+        capPutChar(" ")
+        capPutB64(pBuf + offset, chunk)
+        capPutChar(" ")
+        capPutHex(crc16Line(seqNo, pBuf + offset, chunk), CAP_CRC16_DIGITS)
+        capEmitLine()
+        ' The whole-buffer digest is accumulated ON THE WAY PAST rather than in a second walk.
+        ' Two walks over 229_376 bytes is two chances to disagree about which bytes were sent.
+        repeat idx from 0 to chunk - 1
+            capCrc32 := crc32Byte(capCrc32, BYTE[pBuf][offset + idx])
+        offset += chunk
+        seqNo++
+
+    ' *** THE TRAILER IS THE CHECK THAT MATTERS MOST, AND IT IS THE ONE A PER-LINE CHECKSUM
+    ' *** CANNOT REPLACE. *** Corruption on a short local serial link is rare; TRUNCATION is
+    ' not. A transcript that ends early because a session timed out yields a file in which
+    ' every line checksums perfectly and a third of the capture is simply absent. Only the
+    ' counts and the whole-stream digest can see that.
+    capPutStr(@capEnd)
+    capPutDec(seqNo)
+    capPutStr(@capEndBytes)
+    capPutDec(nBytes)
+    capPutStr(@capEndCrc)
+    capPutHex(capCrc32 ^ CRC32_INIT, CAP_CRC32_DIGITS)
+    capEmitLine()
+
+    capSeqNo++
+    if capLineOver
+        ' Reported AFTER the block, never inside it: a line that hit the buffer wall was
+        ' emitted short, its CRC-16 will not match at the host, and the host will name the
+        ' sequence number. This says the cause was OURS rather than the wire.
+        capPutStr(@capOverflow)
+        capEmitLine()
+
+
+PRI exportHeader(nBytes, halfPeriod, spiHz)
+' The [[CAP-H]] lines: everything about this capture that ONLY THE P2 CAN KNOW.
+'
+' *** PROVENANCE IS PART OF INTEGRITY, AND SO ARE THE GATE VERDICTS. *** Integrity says the
+' bytes are what the instrument sent. Provenance says what they MEAN. And INTEGRITY IS NOT
+' VALIDITY: a flawlessly transferred record of a mis-armed capture is flawless and worthless,
+' which is why every gate verdict is a header FIELD rather than transcript prose. A chunking
+' defect once delivered one seventh of this instrument's declared depth for weeks and every
+' byte of it was uncorrupted.
+'
+' The extractor stamps what the P2 cannot know -- source tree revision, whether it was clean,
+' the host timestamp, the transcript the payload came out of -- into the same write. Neither
+' half is recoverable afterwards.
+'
+' @param nBytes - Sample count being exported
+' @param halfPeriod - hp the driver negotiated, or 0 where no card was opened
+' @param spiHz - Negotiated SPI frequency, or 0 where no card was opened
+
+    ' ---- grammar and geometry ----
+    capPutStr(@capHdr)
+    capField(@kvCapver, CAP_GRAMMAR_VER)
+    capField(@kvCapseq, capSeqNo)
+    ' *** THE MAP IS STATED, NEVER IMPLIED BY A BUILD SYMBOL. *** A capture whose channel
+    ' assignment has to be inferred from the arm that took it is a capture whose meaning lives
+    ' outside the file. Bit k of a sample is pin base+k -- the streamer fixes that origin and
+    ' we have no say in it -- so the map is written against chanbase, and a reader seeing
+    ' base <> chanbase is looking at a capture that did NOT observe the window the map
+    ' describes. That is exactly the -D WRONG_BASE arm, and it must be visible IN THE FILE.
+    capPutStr(@kvChanmap)
+    capPutChar("b")
+    capPutDec(CH_MISO)
+    capPutStr(@kvIsMiso)
+    capPutDec(CH_MOSI)
+    capPutStr(@kvIsMosi)
+    capPutDec(CH_CS)
+    capPutStr(@kvIsCs)
+    capPutDec(CH_SCK)
+    capPutStr(@kvIsSck)
+    capField(@kvBase, CAP_BASE)
+    capField(@kvChanbase, CH_BASE)
+    capField(@kvSamples, nBytes)
+    capField(@kvWidth, CH_WINDOW)
+    capEmitLine()
+
+    ' ---- timebase and link ----
+    capPutStr(@capHdr)
+    capField(@kvSysclk, CLKFREQ)
+    capField(@kvHp, halfPeriod)
+    capField(@kvCellgap, halfPeriod * 2)
+    capField(@kvSpihz, spiHz)
+    capFieldHex(@kvXfrq, CAP_XFRQ, 8)
+    capFieldHex(@kvMode, modeFor(CAP_BASE), 8)
+    capField(@kvChunkmax, CAP_CHUNK_MAX)
+    capField(@kvArmdelay, ARM_DELAY)
+    capField(@kvCsarm, CS_ARM_NTH)
+    capEmitLine()
+
+    ' ---- which build took it, against which card, and how the capture cog ended ----
+    capPutStr(@capHdr)
+    capPutStr(@kvArm)
+    exportArmTokens()
+    capPutChar(" ")
+    capFieldStr(@kvDriver, sd.driverVersionString())
+    capField(@kvSector, PROBE_SECTOR)
+    capFieldHex(@kvPsn, exportCardPsn(), 8)
+    capField(@kvEndptr, capCtl[CTL_ENDPTR])
+    capField(@kvStage, capCtl[CTL_STAGE])
+    capField(@kvEvents, capCtl[CTL_EVENTS])
+    ' 1 or 0, NOT the Spin2 truth value: TRUE is -1, and capPutDec() is unsigned, so a
+    ' depth-short capture would have stamped depthshort=4294967295 into its own header.
+    if capDepthShort
+        capField(@kvDepthshort, 1)
+    else
+        capField(@kvDepthshort, 0)
+    capFieldStr(@kvGuard, guardWord())
+    capEmitLine()
+
+    ' ---- the fixture, AS READ FROM THE WIRE, not as the arm's name promises ----
+    ' -D PROBE_STAMPED names an LBA and not a content: it does not write and does not verify.
+    ' So the header carries what the card actually returned, and a reader never has to trust
+    ' an arm name for it.
+    capPutStr(@capHdr)
+#ifdef CERT_EXPORT
+    capFieldStr(@kvFixture, @fxSynthetic)
+    capFieldHex(@kvLcgseed, CERT_LCG_SEED, 8)
+    capField(@kvLcgmul, CERT_LCG_MUL)
+    capField(@kvLcgadd, CERT_LCG_ADD)
+    capField(@kvLcgshift, CERT_LCG_SHIFT)
+#else
+    capFieldStr(@kvFixture, @fxReadback)
+    capField(@kvFixnz, secNonZero)
+    capField(@kvFixtrans, secTrans)
+#ifdef PATTERN_LBA
+    ' SIGNED: positionStampShift() returns -1 for "no whole-byte shift explains this",
+    ' which is a real answer and must not print as 4294967295.
+    capFieldSigned(@kvFixstamp, positionStampShift())
+#endif
+#endif
+    capPutStr(@kvFixhead)
+    capPutHexBytes(@capExportHead, CAP_HEAD_BYTES)
+    capEmitLine()
+
+    ' ---- every gate verdict, because a trusted file must carry whether the capture QUALIFIED ----
+    capPutStr(@capHdr)
+    capPutStr(@kvGates)
+    exportGateTokens()
+    capEmitLine()
+
+
+PRI exportArmTokens()
+' The arm= value: every build symbol that changes what was measured, '+'-joined, no spaces.
+'
+' *** THESE ARMS CHANGE ONLY CONSTANTS, so the binary size is identical across most of them
+' and a flag that failed to take is otherwise INVISIBLE. *** declareBuild() makes that
+' argument for the transcript; the same argument makes it a header field, because a .cap
+' outlives the transcript it was extracted from.
+
+    capArmJoin := FALSE
+#ifdef CERT_EXPORT
+    capArmToken(@bsymCertExport)
+#endif
+#ifdef EXPORT_CAP
+    capArmToken(@bsymExportCap)
+#endif
+#ifdef CAPTURE
+    capArmToken(@bsymCapture)
+#endif
+#ifdef WRONG_BASE
+    capArmToken(@bsymWrongBase)
+#endif
+#ifdef WRITE_CAPTURE
+    capArmToken(@bsymWriteCapture)
+#endif
+#ifdef PATTERN_LBA
+    capArmToken(@bsymPatternLba)
+#endif
+#ifdef PATTERN_AA
+    capArmToken(@bsymPatternAa)
+#endif
+#ifdef PROBE_STAMPED
+    capArmToken(@bsymProbeStamped)
+#endif
+#ifdef PROBE_MBR
+    capArmToken(@bsymProbeMbr)
+#endif
+#ifdef ARM_AT_BURST
+    capArmToken(@bsymAtBurst)
+#endif
+#ifdef ARM_CS2
+    capArmToken(@bsymCs2)
+#endif
+#ifdef ARM_CS3
+    capArmToken(@bsymCs3)
+#endif
+#ifdef NO_WARMUP
+    capArmToken(@bsymNoWarmup)
+#endif
+#ifdef SYSCLK_200
+    capArmToken(@bsymSysclk200)
+#endif
+#ifdef SYSCLK_250
+    capArmToken(@bsymSysclk250)
+#endif
+#ifdef SYSCLK_300
+    capArmToken(@bsymSysclk300)
+#endif
+#ifdef FSPI_12M5
+    capArmToken(@bsymFspi12m5)
+#endif
+#ifdef FSPI_6M25
+    capArmToken(@bsymFspi6m25)
+#endif
+#ifdef FSPI_400K
+    capArmToken(@bsymFspi400k)
+#endif
+#ifdef MINIMAL
+    capArmToken(@bsymMinimal)
+#endif
+    ' A build that named no arm at all is the DEFAULT capture, and "nothing" is not a value a
+    ' host can key on. Say which it was.
+    if not capArmJoin
+        capPutStr(@bsymDefault)
+
+
+PRI capArmToken(pName)
+' Append one build symbol to the arm= value, '+'-joined.
+'
+' The joiner flag lives in DAT rather than in a local because the caller is a chain of twenty
+' #ifdef blocks: a local would have to be threaded through every one of them by hand, which is
+' twenty chances to write the wrong name into a field nothing downstream can check.
+'
+' @param pName - Zero-terminated symbol name
+
+    if capArmJoin
+        capPutChar("+")
+    capArmJoin := TRUE
+    capPutStr(pName)
+
+
+PRI exportGateTokens() | gateIdx
+' The gates= value: all nine verdicts, comma-joined, short codes, no spaces.
+'
+' *** SILENCE IS NOT A VERDICT, AND IT IS NOT A VERDICT INSIDE A FILE EITHER. *** The ledger
+' exists because a gate that never ran printed nothing, and a transcript with nothing in it is
+' indistinguishable from one with a pass in it. A .cap that omitted an unrun gate would
+' reproduce that failure in a form that outlives the transcript.
+'
+' @local gateIdx - Walks the ledger
+
+    repeat gateIdx from 0 to GATE_COUNT - 1
+        if gateIdx > 0
+            capPutChar(",")
+        capPutStr(gateShortName(gateIdx))
+        capPutChar(":")
+        capPutStr(gateShortVerdict(gateResult[gateIdx]))
+
+
+PRI gateShortName(gateIdx) : pName
+' A gate index as the bare token a .cap header carries. gateName() is padded for a column in a
+' bench transcript, which is exactly wrong inside a whitespace-separated key=value field.
+'
+' @param gateIdx - 0..GATE_COUNT-1
+' @returns pName - Zero-terminated short name
+
+    case gateIdx
+        GATE_G1: pName := @gsG1
+        GATE_G2: pName := @gsG2
+        GATE_G3: pName := @gsG3
+        GATE_G4: pName := @gsG4
+        GATE_G5: pName := @gsG5
+        GATE_G6: pName := @gsG6
+        GATE_G7: pName := @gsG7
+        GATE_G8: pName := @gsG8
+        GATE_G9: pName := @gsG9
+        other  : pName := @gsUnknown
+
+
+PRI gateShortVerdict(verdict) : pName
+' A ledger code as the bare token a .cap header carries.
+'
+' *** UNSET AND NOTTESTED STAY APART HERE TOO. *** One means nothing recorded a verdict; the
+' other means the gate was reached and found untestable on this run. Collapsing them would
+' throw away the whole value of the ledger at exactly the moment it becomes permanent.
+'
+' @param verdict - G_UNSET / G_PASS / G_FAIL / G_NOT_TESTED / G_NA
+' @returns pName - Zero-terminated short verdict
+
+    case verdict
+        G_PASS      : pName := @gsPass
+        G_FAIL      : pName := @gsFail
+        G_NOT_TESTED: pName := @gsNotTested
+        G_NA        : pName := @gsNotOnArm
+        other       : pName := @gsUnset
+
+
+PRI exportCardPsn() : psn | idx
+' The card's Product Serial Number, read from the CID, or 0 where no card was opened.
+'
+' *** THIS IS THE ONLY FIELD THAT COSTS AN SPI TRANSACTION, and it is taken AFTER the capture
+' has been recorded and analysed. *** Nothing it does can reach the samples. It is worth the
+' transaction because PSN is the one field that separates two cards of the same model, and a
+' capture that cannot name the card it came from is a measurement whose subject is a guess.
+'
+' CID layout, big-endian from the card: MID[1] OID[2] PNM[5] PRV[1] PSN[4] MDT[2] CRC[1].
+'
+' @returns psn - 32-bit serial number, 0 when no card was ever opened
+' @local idx - Walks the four PSN bytes
+
+    psn := 0
+    if not cardOpened
+        return
+    bytefill(@capExportCid, 0, 16)
+    if sd.readCIDRaw(@capExportCid) < 0
+        return
+    repeat idx from 0 to 3
+        psn := (psn << 8) | capExportCid[9 + idx]
+
+
+PRI guardWord() : pName
+' The DMA guard zone as one token for the header. A streamer writes at sysclk rate with no
+' bounds check of any kind, so a breach means every later result is suspect -- and that is a
+' fact about the capture which must travel WITH the capture.
+'
+' @returns pName - "intact" or "BREACHED"
+
+    if guardIntact()
+        pName := @gwIntact
+    else
+        pName := @gwBreached
+
+
+' ---- the checksums: named standards, computed from their definitions --------------------
+
+PRI crcTablesInit() | idx, acc, acc32
+' Build both lookup tables AT RUNTIME from the bitwise definitions of the two named standards.
+'
+' *** A TYPED-IN TABLE IS A SECOND SOURCE OF TRUTH NOBODY CAN CHECK BY EYE. *** 16 words and
+' 256 longs of constants would be unreviewable, and a single wrong entry produces a checksum
+' that is wrong for a few percent of inputs -- which passes every casual test and fails on the
+' bench. Generated from the polynomial, the table can only be wrong if the four lines below it
+' are wrong, and those are readable against the published definition.
+'
+' @local idx - Table index, and the nibble or byte the entry is built from
+' @local acc - CRC-16 register while a nibble is shifted through it
+' @local acc32 - CRC-32 register while a byte is shifted through it
+
+    ' CRC-16/CCITT-FALSE: poly $1021, MSB-first, NOT reflected. Entry idx is the register
+    ' state produced by clocking nibble idx in at the TOP of the 16-bit register.
+    repeat idx from 0 to 15
+        acc := idx << 12
+        repeat 4
+            if acc & $8000
+                acc := ((acc << 1) ^ CRC16_POLY) & $FFFF
+            else
+                acc := (acc << 1) & $FFFF
+        crc16Tab[idx] := acc
+
+    ' CRC-32/ISO-HDLC: reflected poly $EDB8_8320, LSB-first. The zlib and PNG convention.
+    repeat idx from 0 to 255
+        acc32 := idx
+        repeat 8
+            if acc32 & 1
+                acc32 := (acc32 >> 1) ^ CRC32_POLY_REF
+            else
+                acc32 := acc32 >> 1
+        crc32Tab[idx] := acc32
+
+
+PRI capCrcSelfTest() : ok | got16, got32
+' Measure both checksum implementations against their PUBLISHED check vectors before either is
+' allowed to sign a capture.
+'
+' *** BOTH LIMBS ARE REPORTED, PASS OR FAIL. *** A self-test that prints only on failure is
+' silent on the run where somebody needs to know it ran, and this file has been bitten by a
+' gate that could not report health six times. Both lines cost nothing: they leave through
+' capEmitLine() like every other line the export prints.
+'
+' @returns ok - TRUE only if BOTH standards reproduce their check vector
+' @local got16 - CRC-16/CCITT-FALSE of "123456789"
+' @local got32 - CRC-32/ISO-HDLC of "123456789"
+
+    got16 := crc16Of(@crcCheckVector, CRC_VECTOR_LEN)
+    got32 := crc32Of(@crcCheckVector, CRC_VECTOR_LEN)
+
+    capPutStr(@ckCrc16)
+    capPutHex(got16, CAP_CRC16_DIGITS)
+    capPutStr(@ckWant)
+    capPutHex(CRC16_VECTOR, CAP_CRC16_DIGITS)
+    capPutStr(@ckSep)
+    capPutStr(verdictWord(got16 == CRC16_VECTOR))
+    capEmitLine()
+
+    capPutStr(@ckCrc32)
+    capPutHex(got32, CAP_CRC32_DIGITS)
+    capPutStr(@ckWant)
+    capPutHex(CRC32_VECTOR, CAP_CRC32_DIGITS)
+    capPutStr(@ckSep)
+    capPutStr(verdictWord(got32 == CRC32_VECTOR))
+    capEmitLine()
+
+    ok := (got16 == CRC16_VECTOR) and (got32 == CRC32_VECTOR)
+
+
+PRI verdictWord(passed) : pName
+' PASS or FAIL as a token, for lines that leave through capEmitLine() and therefore cannot use
+' the ordinary reportGate() shape.
+'
+' @param passed - TRUE for PASS
+' @returns pName - Zero-terminated verdict word
+
+    if passed
+        pName := @ckPass
+    else
+        pName := @ckFail
+
+
+PRI crc16Byte(crc, val) : nextCrc
+' One byte through CRC-16/CCITT-FALSE, nibble-wide, MSB-first.
+'
+' THE SINGLE DEFINITION OF THE ALGORITHM in this file. The per-line checksum and the check
+' vector both come through here, so the vector certifies the function the export actually
+' uses rather than a second copy of it that happens to agree today.
+'
+' @param crc - Register before the byte
+' @param val - The byte
+' @returns nextCrc - Register after it
+
+    nextCrc := ((crc << 4) ^ crc16Tab[((crc >> 12) ^ (val >> 4)) & $F]) & $FFFF
+    nextCrc := ((nextCrc << 4) ^ crc16Tab[((nextCrc >> 12) ^ (val & $F)) & $F]) & $FFFF
+
+
+PRI crc32Byte(crc, val) : nextCrc
+' One byte through CRC-32/ISO-HDLC, byte-wide, reflected. Init and final XOR are the CALLER'S,
+' because the whole-buffer digest is accumulated across 2_390 separate calls to this.
+'
+' @param crc - Register before the byte
+' @param val - The byte
+' @returns nextCrc - Register after it
+
+    nextCrc := (crc >> 8) ^ crc32Tab[(crc ^ val) & $FF]
+
+
+PRI crc16Line(seqNo, pData, nBytes) : crc | idx
+' The per-line checksum: CRC-16/CCITT-FALSE over the sequence number as four BIG-ENDIAN bytes
+' followed by the raw payload bytes.
+'
+' *** BINDING THE SEQUENCE INTO THE CHECKSUM IS WHAT MAKES A MISPLACED LINE FAIL. *** Without
+' it a line that arrived intact but in the wrong position checksums perfectly, and only the
+' sequence field -- which nothing verifies -- would carry the error.
+'
+' @param seqNo - This line's sequence number
+' @param pData - The line's payload bytes
+' @param nBytes - How many of them
+' @returns crc - CRC-16/CCITT-FALSE over seq-then-payload
+' @local idx - Walks the four sequence bytes, then the payload
+
+    crc := CRC16_INIT
+    repeat idx from 3 to 0
+        crc := crc16Byte(crc, (seqNo >> (idx * 8)) & $FF)
+    repeat idx from 0 to nBytes - 1
+        crc := crc16Byte(crc, BYTE[pData][idx])
+
+
+PRI crc16Of(pData, nBytes) : crc | idx
+' CRC-16/CCITT-FALSE over a plain byte range. Used by the check vector.
+'
+' @param pData - Start of the bytes
+' @param nBytes - How many
+' @returns crc - The checksum
+' @local idx - Walks them
+
+    crc := CRC16_INIT
+    repeat idx from 0 to nBytes - 1
+        crc := crc16Byte(crc, BYTE[pData][idx])
+
+
+PRI crc32Of(pData, nBytes) : crc | idx
+' CRC-32/ISO-HDLC over a plain byte range, init and final XOR included. Used by the check
+' vector; the whole-buffer digest accumulates through crc32Byte() instead, because it is
+' computed across the emission loop rather than in one pass of its own.
+'
+' @param pData - Start of the bytes
+' @param nBytes - How many
+' @returns crc - The checksum
+' @local idx - Walks them
+
+    crc := CRC32_INIT
+    repeat idx from 0 to nBytes - 1
+        crc := crc32Byte(crc, BYTE[pData][idx])
+    crc ^= CRC32_INIT
+
+
+' ---- line assembly: everything the export prints is built here first --------------------
+
+PRI capEmitLine()
+' *** THE ONE debug() CALL SITE IN THE WHOLE EXPORT PATH. *** See the section header: this is
+' what keeps an arbitrarily long export inside a 16 KB program-wide DEBUG budget that mutes
+' the board when it is breached, with no compiler error to say so.
+
+    capLine[capLineLen] := 0
+    debug(zstr_(@capLine))
+    capLineLen := 0
+
+
+PRI capPutChar(chVal)
+' Append one character, and NEVER past the end of the buffer.
+'
+' A truncated line is detectable -- its CRC-16 will not match at the host, which will name the
+' sequence number -- whereas a line written past capLine is a DMA-grade fault in a file that
+' already keeps a guard zone against one. So the wall is hard and the fact is remembered.
+'
+' @param chVal - The character
+
+    if capLineLen < CAP_LINE_MAX - 1
+        capLine[capLineLen] := chVal
+        capLineLen++
+    else
+        capLineOver := TRUE
+
+
+PRI capPutStr(pStr) | idx
+' Append a zero-terminated string.
+'
+' @param pStr - The string
+' @local idx - Walks it
+
+    idx := 0
+    repeat while BYTE[pStr][idx] <> 0
+        capPutChar(BYTE[pStr][idx])
+        idx++
+
+
+PRI capPutDec(value) | tmp, count, digs[12]
+' Append an UNSIGNED decimal number, no digit separators.
+'
+' *** NO UNDERSCORES. *** udec_() groups its output for a human reading a transcript, and a
+' header field is read by a program. Unsigned throughout -- +/ and +// rather than / and //
+' -- so a value with bit 31 set prints as the number it is rather than as a negative.
+'
+' @param value - The number
+' @local tmp - Value being divided down
+' @local count - Digits produced
+' @local digs - Digits, least significant first
+
+    count := 0
+    tmp := value
+    repeat
+        digs[count] := tmp +// 10
+        count++
+        tmp := tmp +/ 10
+    while tmp <> 0
+    repeat while count > 0
+        count--
+        capPutChar("0" + digs[count])
+
+
+PRI capPutHex(value, digits) | idx
+' Append a fixed-width UPPERCASE hex number, with NO leading sigil.
+'
+' *** THERE IS NO "$" HERE AND THERE MUST NEVER BE ONE. *** These values are parsed by
+' tools/cap_extract.py, whose patterns read bare hex digits. The project rule that uhex_()
+' emits its own sigil is about the DEBUG formatters; this path does not use them at all.
+'
+' @param value - The number
+' @param digits - How many hex digits to emit
+' @local idx - Digit position, most significant first
+
+    repeat idx from digits - 1 to 0
+        capPutChar(capHexDigits[(value >> (idx * 4)) & $F])
+
+
+PRI capPutHexBytes(pSrc, nBytes) | idx
+' Append nBytes as 2*nBytes hex digits, in order.
+'
+' @param pSrc - The bytes
+' @param nBytes - How many
+' @local idx - Walks them
+
+    repeat idx from 0 to nBytes - 1
+        capPutHex(BYTE[pSrc][idx], 2)
+
+
+PRI capPutB64(pSrc, nBytes) | idx, trio, left
+' Append nBytes as standard base64, '=' padded.
+'
+' *** BASE64 IS WHAT MAKES THE MARKERS UNAMBIGUOUS. *** The alphabet spends only
+' A-Za-z0-9+/=, so a line opening with "[[" is structure and can never be payload. That is why
+' the host can anchor on the token wherever it appears in a line and stay independent of
+' whatever prefix the terminal harness prepends.
+'
+' @param pSrc - The bytes
+' @param nBytes - How many
+' @local idx - Byte offset of the group being encoded
+' @local trio - The three source bytes packed into 24 bits
+' @local left - Source bytes remaining, which decides the padding
+
+    idx := 0
+    repeat while idx < nBytes
+        left := nBytes - idx
+        trio := BYTE[pSrc][idx] << 16
+        if left > 1
+            trio |= BYTE[pSrc][idx + 1] << 8
+        if left > 2
+            trio |= BYTE[pSrc][idx + 2]
+        capPutChar(capB64Alpha[(trio >> 18) & $3F])
+        capPutChar(capB64Alpha[(trio >> 12) & $3F])
+        if left > 1
+            capPutChar(capB64Alpha[(trio >> 6) & $3F])
+        else
+            capPutChar("=")
+        if left > 2
+            capPutChar(capB64Alpha[trio & $3F])
+        else
+            capPutChar("=")
+        idx += 3
+
+
+PRI capField(pKey, value)
+' Append "key=<decimal> ". The key string carries its own "=", so no call site can spell the
+' separator differently from another.
+'
+' @param pKey - Key text ending in "="
+' @param value - Unsigned value
+
+    capPutStr(pKey)
+    capPutDec(value)
+    capPutChar(" ")
+
+
+PRI capFieldHex(pKey, value, digits)
+' Append "key=<hex> ", fixed width, no sigil.
+'
+' @param pKey - Key text ending in "="
+' @param value - Value
+' @param digits - Hex digits
+
+    capPutStr(pKey)
+    capPutHex(value, digits)
+    capPutChar(" ")
+
+
+PRI capFieldSigned(pKey, value)
+' Append "key=<signed decimal> ". For fields whose negative values MEAN something --
+' positionStampShift()'s -1 is "no whole-byte shift explains this", which is an answer.
+'
+' @param pKey - Key text ending in "="
+' @param value - Signed value
+
+    capPutStr(pKey)
+    if value < 0
+        capPutChar("-")
+        value := -value
+    capPutDec(value)
+    capPutChar(" ")
+
+
+PRI capFieldStr(pKey, pVal)
+' Append "key=<text> ". The value must carry NO whitespace: header fields are whitespace
+' separated and a space inside a value silently becomes a second, malformed field.
+'
+' @param pKey - Key text ending in "="
+' @param pVal - Zero-terminated value
+
+    capPutStr(pKey)
+    capPutStr(pVal)
+    capPutChar(" ")
+#endif
+
+
+#ifdef CERT_EXPORT
+PRI certExport()
+' *** THE CERTIFICATION LIMB. *** Fill capBuf from a rule known by construction, export it
+' through the same emitter every capture arm uses, and let the host recompute the rule and
+' compare byte for byte.
+'
+' This breaks a circularity that has no other exit: judging a capture needs a proven exporter,
+' and proving an exporter needs a capture already known to be good. While the only content
+' available is MEASURED content, neither can come first. Synthetic content is the only kind
+' that can be known before it is transferred.
+'
+' What it exercises: framing, base64, both checksums, sequence continuity, the trailer, the
+' extractor and the digest. What it does NOT exercise, and must not be read as covering: the
+' streamer, the harness, the channel map, or whether any capture is any good.
+
+    capPutStr(@certPlan)
+    capEmitLine()
+    certFill(@capBuf, CAP_BUF_BYTES)
+    exportCapture(@capBuf, CAP_BUF_BYTES, 0, 0)
+
+
+PRI certFill(pBuf, nBytes) | idx, state
+' Fill nBytes at pBuf from the LCG that tools/test_cap_extract.py's synthetic_samples() uses.
+'
+' *** NOT A COUNTER, AND THE REASON IS THE DEFECT CLASS THIS LIMB EXISTS TO CATCH. *** A
+' counter's low byte repeats every 256 samples, so a capture that lost a whole 96-byte line
+' could still reassemble into something that LOOKS structured and a reader comparing patterns
+' would see nothing wrong. An LCG has no short period: every byte position carries a value
+' only that position can carry, so a lost, duplicated or reordered line changes the content
+' from that point on and the comparison says so.
+'
+' The three constants are NOT ours to choose -- they are the host fixture's, byte for byte, so
+' the host side of this comparison is the repository's OWN generator rather than a second one
+' written to agree with us.
+'
+' @param pBuf - Destination
+' @param nBytes - How many bytes to write
+' @local idx - Walks them
+' @local state - LCG state
+
+    state := CERT_LCG_SEED
+    repeat idx from 0 to nBytes - 1
+        state := state * CERT_LCG_MUL + CERT_LCG_ADD
+        BYTE[pBuf][idx] := (state >> CERT_LCG_SHIFT) & $FF
+#endif
 
 
 PRI finish()
@@ -4574,6 +5673,156 @@ DAT ' ---- report strings ----
     gvFail      BYTE    "*** FAIL ***", 0
     gvNotTested BYTE    "NOT-TESTED this run -- a coverage gap, not a pass", 0
     gvNotOnArm  BYTE    "N/A on this arm -- it cannot test this by construction", 0
+
+#ifdef EXPORT_ARM
+    ' ---- .cap wire format. THESE ARE THE CONTRACT: DOCs/Research/SD-CAP-FORMAT.md. ----
+    ' They live in DAT and not in debug() literals for the reason the prose pool exists: DAT
+    ' strings cost NOTHING against the 16 KB program-wide DEBUG format-string cap, and every
+    ' one of these is emitted thousands of times.
+    capBegin    BYTE    "[[CAP-BEGIN]]", 0
+    capHdr      BYTE    "[[CAP-H]] ", 0
+    capData     BYTE    "[[CAP-D]] ", 0
+    capEnd      BYTE    "[[CAP-END]] lines=", 0
+    capEndBytes BYTE    " bytes=", 0
+    capEndCrc   BYTE    " crc32=", 0
+
+    ' *** A REFUSAL IS EMITTED WHERE A CAPTURE WOULD HAVE BEEN, and it opens no block. *** A
+    ' [[CAP-BEGIN]] with nothing after it is a TRUNCATED run to the extractor, which is a
+    ' different and weaker statement than "the producer refused".
+    capRefuse   BYTE    "  *** .cap EXPORT REFUSED: a checksum implementation missed its published", 13, 10
+                BYTE    "  *** check vector, so NOTHING was emitted. A producer's checksum is a CLAIM", 13, 10
+                BYTE    "  *** until something independent agrees, and 2_390 confidently-checksummed", 13, 10
+                BYTE    "  *** lines signed by a WRONG function would all pass at the host and be", 13, 10
+                BYTE    "  *** trusted. Refusing costs a run; emitting costs the format its meaning.", 0
+    capOverflow BYTE    "  *** .cap LINE BUFFER OVERFLOW: at least one line was assembled short and", 13, 10
+                BYTE    "  *** its CRC-16 will fail at the host, which will name the sequence number.", 13, 10
+                BYTE    "  *** THE CAUSE IS OURS, NOT THE WIRE. Raise CAP_LINE_MAX.", 0
+
+    capHexDigits BYTE   "0123456789ABCDEF", 0
+    ' Standard base64 alphabet. It spends only A-Za-z0-9+/=, which is exactly why a line
+    ' opening with "[[" is unambiguously structure and can never be payload.
+    capB64Alpha BYTE    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", 0
+
+    ' The published check string for both standards. Kept as data, not as a literal, so the
+    ' bytes the self-test measures are the bytes a reader can see.
+    crcCheckVector BYTE "123456789", 0
+    ckCrc16     BYTE    "  [cap] CRC-16/CCITT-FALSE of 123456789 = ", 0
+    ckCrc32     BYTE    "  [cap] CRC-32/ISO-HDLC   of 123456789 = ", 0
+    ckWant      BYTE    "  want ", 0
+    ckSep       BYTE    "  : ", 0
+    ckPass      BYTE    "PASS", 0
+    ckFail      BYTE    "*** FAIL ***", 0
+
+    ' Header keys. Each carries its own "=", so no call site can spell the separator
+    ' differently from another one.
+    kvCapver    BYTE    "capver=", 0
+    kvCapseq    BYTE    "capseq=", 0
+    kvChanmap   BYTE    "chanmap=", 0
+    kvIsMiso    BYTE    "=MISO,b", 0
+    kvIsMosi    BYTE    "=MOSI,b", 0
+    kvIsCs      BYTE    "=CS,b", 0
+    kvIsSck     BYTE    "=SCK ", 0
+    kvBase      BYTE    "base=", 0
+    kvChanbase  BYTE    "chanbase=", 0
+    kvSamples   BYTE    "samples=", 0
+    kvWidth     BYTE    "width=", 0
+    kvSysclk    BYTE    "sysclk=", 0
+    kvHp        BYTE    "hp=", 0
+    kvCellgap   BYTE    "cellgap=", 0
+    kvSpihz     BYTE    "spihz=", 0
+    kvXfrq      BYTE    "xfrq=", 0
+    kvMode      BYTE    "mode=", 0
+    kvChunkmax  BYTE    "chunkmax=", 0
+    kvArmdelay  BYTE    "armdelay=", 0
+    kvCsarm     BYTE    "csarm=", 0
+    kvArm       BYTE    "arm=", 0
+    kvDriver    BYTE    "driver=", 0
+    kvSector    BYTE    "sector=", 0
+    kvPsn       BYTE    "psn=", 0
+    kvEndptr    BYTE    "endptr=", 0
+    kvStage     BYTE    "stage=", 0
+    kvEvents    BYTE    "events=", 0
+    kvDepthshort BYTE   "depthshort=", 0
+    kvGuard     BYTE    "guard=", 0
+    kvFixture   BYTE    "fixture=", 0
+    kvFixnz     BYTE    "fixnz=", 0
+    kvFixtrans  BYTE    "fixtrans=", 0
+    kvFixstamp  BYTE    "fixstamp=", 0
+    kvFixhead   BYTE    "fixhead=", 0
+    kvLcgseed   BYTE    "lcgseed=", 0
+    kvLcgmul    BYTE    "lcgmul=", 0
+    kvLcgadd    BYTE    "lcgadd=", 0
+    kvLcgshift  BYTE    "lcgshift=", 0
+    kvGates     BYTE    "gates=", 0
+
+    ' What the sample bytes ARE. Named, so a reader never has to infer it from the arm.
+    fxReadback  BYTE    "card-readback", 0
+    fxSynthetic BYTE    "synthetic-lcg", 0
+    gwIntact    BYTE    "intact", 0
+    gwBreached  BYTE    "BREACHED", 0
+
+    ' Gate names and verdicts as BARE TOKENS. gnG1/gvPass are padded for a transcript column,
+    ' which is exactly wrong inside a whitespace-separated key=value field.
+    gsG1        BYTE    "G1", 0
+    gsG2        BYTE    "G2", 0
+    gsG3        BYTE    "G3", 0
+    gsG4        BYTE    "G4", 0
+    gsG5        BYTE    "G5", 0
+    gsG6        BYTE    "G6", 0
+    gsG7        BYTE    "G7", 0
+    gsG8        BYTE    "G8", 0
+    gsG9        BYTE    "G9", 0
+    gsUnknown   BYTE    "G?", 0
+    gsPass      BYTE    "PASS", 0
+    gsFail      BYTE    "FAIL", 0
+    gsNotTested BYTE    "NOTTESTED", 0
+    gsNotOnArm  BYTE    "NA", 0
+    gsUnset     BYTE    "UNSET", 0
+
+    ' Build symbols, for the arm= field. *** THE PREFIX IS bsym AND NOT arm: armCapture()
+    ' is a METHOD in this file, and a DAT label of the same name is rejected outright.
+    bsymDefault      BYTE    "DEFAULT", 0
+    bsymCapture      BYTE    "CAPTURE", 0
+    bsymCertExport   BYTE    "CERT_EXPORT", 0
+    bsymExportCap    BYTE    "EXPORT_CAP", 0
+    bsymWrongBase    BYTE    "WRONG_BASE", 0
+    bsymWriteCapture BYTE    "WRITE_CAPTURE", 0
+    bsymPatternLba   BYTE    "PATTERN_LBA", 0
+    bsymPatternAa    BYTE    "PATTERN_AA", 0
+    bsymProbeStamped BYTE    "PROBE_STAMPED", 0
+    bsymProbeMbr     BYTE    "PROBE_MBR", 0
+    bsymAtBurst      BYTE    "ARM_AT_BURST", 0
+    bsymCs2          BYTE    "ARM_CS2", 0
+    bsymCs3          BYTE    "ARM_CS3", 0
+    bsymNoWarmup     BYTE    "NO_WARMUP", 0
+    bsymSysclk200    BYTE    "SYSCLK_200", 0
+    bsymSysclk250    BYTE    "SYSCLK_250", 0
+    bsymSysclk300    BYTE    "SYSCLK_300", 0
+    bsymFspi12m5     BYTE    "FSPI_12M5", 0
+    bsymFspi6m25     BYTE    "FSPI_6M25", 0
+    bsymFspi400k     BYTE    "FSPI_400K", 0
+    bsymMinimal      BYTE    "MINIMAL", 0
+
+    ' The export's own build declaration, assembled in the line buffer like everything else it
+    ' prints. It is NOT in the pz prose pool: pz strings reach the transcript through their own
+    ' debug(zstr_()) call sites, and the whole point here is that there is only one.
+    dcArmed     BYTE    "  .cap export ARMED: capver=", 0
+    dcPerLine   BYTE    "  ", 0
+    dcLines     BYTE    " bytes/line -> ", 0
+    dcLinesTail BYTE    " lines", 0
+    dcHowTo     BYTE    "  The export leaves through ONE debug() call site. Format: DOCs/Research/", 13, 10
+                BYTE    "  SD-CAP-FORMAT.md. Extract with: python3 tools/cap_extract.py <transcript>", 13, 10
+                BYTE    "  *** ALLOW A GENEROUS TIMEOUT: this arm prints thousands of lines. ***", 0
+
+    certPlan    BYTE    "  [cap] CERTIFICATION LIMB: capBuf is filled from an LCG, not from a bus.", 13, 10
+                BYTE    "  [cap] Rule and constants are synthetic_samples() in tools/test_cap_extract.py,", 13, 10
+                BYTE    "  [cap] so the host recomputes with ITS OWN generator and compares byte for byte.", 13, 10
+                BYTE    "  [cap] AN LCG AND NOT A COUNTER: a counter's low byte repeats every 256 samples,", 13, 10
+                BYTE    "  [cap] so a lost 96-byte line could still reassemble into something that LOOKS", 13, 10
+                BYTE    "  [cap] structured. This exercises framing, base64, both checksums, sequence", 13, 10
+                BYTE    "  [cap] continuity, the trailer, the extractor and the digest -- and NOTHING", 13, 10
+                BYTE    "  [cap] about the streamer, the harness, the channel map or any real capture.", 0
+#endif
 
 DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget ----
 ' The P2 caps DEBUG FORMAT STRINGS -- measured usable ceiling ~13_332 here on 2026-08-28 --
@@ -4756,7 +6005,7 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
     pz129    BYTE    "    distribution, delay -> count:", 0
     pz130    BYTE    "    *** THE RAW MEAN IS NOT THE LAUNCH DELAY. *** SD SPI is mode 0: the card", 0
     pz131    BYTE    "    *** changes DO on the FALLING edge, so rise-to-change carries HALF A BIT", 0
-    ' pz132..pz137 are GONE: they were the 16-pin certification report, retired 2026-08-29.
+    ' pz132..pz137 are GONE: they were the 16-pin certification report, retired 2026-08-28.
     ' pz137 carried the P62/P63 argument -- during a capture the main cog is asleep in WAITATN,
     ' so a quiet reading on the DEBUG pins proves nothing. *** THAT ARGUMENT IS NOT LOST. ***
     ' It is in the file header, under the P62 sequencing note, where it is now load-bearing
@@ -4842,3 +6091,9 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
     pz174    BYTE    "  [finish] unmount returned", 0
     pz175    BYTE    "  [finish] pre-waitms", 0
     pz176    BYTE    "  [finish] post-waitms -- emitting marker", 0
+
+    pz200    BYTE    "  *** .cap CERTIFICATION LIMB. NO CARD IS OPENED AND NO PIN IS READ. ***", 13, 10
+             BYTE    "  *** No capture is taken, the streamer is never armed and the capture cog is", 13, 10
+             BYTE    "  *** never launched. capBuf is filled BY ARITHMETIC and exported, so this run", 13, 10
+             BYTE    "  *** can disturb nothing at all -- socket empty or occupied, it does not care.", 13, 10
+             BYTE    "  *** Any PATTERN_* / PROBE_* / FSPI_* flag given alongside it is INERT here.", 0
