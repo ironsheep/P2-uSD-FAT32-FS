@@ -424,6 +424,30 @@ hand back.** The attribution is the container's to make, and it has the diff.
 
 **Production driver is 30_448 bytes**, down from 31_036.
 
+### ⛔⛔ RE-ANCHORED 2026-08-29 — THE TARGET MOVED THREE MORE TIMES AFTER THIS BRIEF WAS WRITTEN
+
+Everything above was written against `babd272`. It is no longer the head, and one of the three
+commits since is a **behaviour change**, not a comment or a test edit. `{{CERTIFICATION_UNIT}}` is
+atomic and any driver change restarts it, so **Step A certifies `ca8e1c4`, not `babd272`** — and the
+byte figure above is stale until the production build is recompiled.
+
+| commit | scope | what |
+|---|---|---|
+| `d5ee20b` | driver + `SD_RT_crc_diag_tests` | a suite moved the write ceiling and never restored it; its raise limb had gone one-sided |
+| ⭐ `410e20e` | **driver — BEHAVIOUR** | `freeClusterChain()` followed a free link into `FAT[0]`. Two new refusal paths now return `E_BAD_CHAIN`: a link below `ROOT_CLUSTER`, and a `FREE_CHAIN_LOOP_LIMIT` of 100_000. Plus a **metadata-region write floor** in `writeSector()` — a filesystem-tier write below `vbr_sec` is refused rather than performed — and two getters, `debugGetWriteRefusedCount()` / `debugGetWriteRefusedSector()` |
+| `82d6d4b` | `SD_RT_v180_contract_tests` | the floor's counter had no caller; an unread counter and a zero counter are indistinguishable |
+| `1af7f0d` | `SD_RT_multicog_tests` | the suite discarded `sd.error()` at the point of failure, so `status=-1` was misread as `E_TIMEOUT` |
+| `ca8e1c4` | comments only, 4 files | the three commits above carried banned glyphs into source; `check_style.sh --strict` was at **exit 1** and is now 0 |
+
+⛔ **`410e20e` widens Step A's stop condition rather than narrowing it.** A suite that passed before
+and fails now could be the reorganization, the `babd272` fixes, **or** one of these two new refusal
+paths firing where nothing refused before. ⭐ **`debugGetWriteRefusedCount()` must read ZERO in every
+passing cell** — a non-zero count is not a suite failure to attribute later, it is a driver that
+computed a write destination below the boot sector, and it is a **hand-back on the spot**.
+
+⚠ **Gate 2, the size delta, needs a fresh pair of numbers.** 30_448 was measured at `babd272` and
+three commits have landed since; do not diff against it.
+
 ## 3. ⛔⛔ WHAT THIS INVALIDATED — read this twice
 
 **EVERYTHING. The certification restarts from zero.**
@@ -1349,9 +1373,21 @@ spanning two driver versions.
 ⭐ **AHEAD OF EVERYTHING BELOW: Steps A, B and C in the session 95 hand-back at the top of this
 sheet (tasks «#126», «#127», «#128»).** They are the current work. The Phase 4 items below are
 queued behind them and none of them is your next command.
-- [ ] **Step A** — certify the reorganized driver (full regression, restarts from zero)
-- [ ] **Step B** — certify routing, NO CARD SEATED
-- [ ] **Step C** — certify the wires are non-affecting, both arms
+- [ ] **Step A** — certify the reorganized driver (full regression, restarts from zero). ⛔ **STILL
+  OUTSTANDING, and B, C and A2.2 all ran ahead of it** — see the ordering note below
+- [x] **Step B** — certify routing, NO CARD SEATED. Done as «#127» (`-D HARNESS_CONTINUITY`, four
+  sources plus the P54 hardware negative control)
+- [x] **Step C** — certify the wires are non-affecting, both arms. Done as «#128», re-scoped by
+  Stephen to a short mount/read/write run plus `SD_performance_benchmark` for the high-speed arm
+
+⛔⛔ **ORDERING, RECORDED 2026-08-29 SO IT IS NOT DISCOVERED LATER.** This sheet says *"three steps,
+in order, and B does not begin until A passes."* **B, C and A2.2 (`«#129»`) all ran while A had never
+run**, and this checklist showed all three unticked the whole time. The reason is real and not a
+lapse — Step A needs the five-card set, which needs Stephen's hands, while B and C needed only the
+seated continuity control — but the consequence has to be stated: ⭐ **every bench number taken so
+far, including all of A2.2's, was taken on an UNCERTIFIED driver.** Nothing is retracted by that;
+the instrument gates are about the instrument. But **no A2.2 result may be cited as resting on a
+certified driver**, and if Step A fails, its pre-registered stop reaches backwards.
 
 
 - [x] **Step 5 — COMPLETE 2026-08-21.** Eleven physical units, every one identified before any write, every perishable unit captured completely before it left the socket. 5.1 / 5.2 / 5.2r / 5.2b / 5.3d ✅, **5.3** 5 Camera Plus ✅ (4 measurable, 1 write-failed), **5.3ab** card-state A/B ✅ (n=2, **format confound void — but see the 2026-08-22 narrowing: rested-vs-worked is a different card-state effect and it is real**), **5.4** 3 Lexar reds ✅ both arms each, **5.5** 2 SanDisk Extremes ✅ both arms each. Five findings; full account in the run notes
