@@ -1,0 +1,1444 @@
+#!/usr/bin/env python3
+"""The twenty-six edge measurements, taken over a decoded .cap bus capture.
+
+WHAT THIS COVERS
+----------------
+Fifteen edges from the READ inventory (R1-R15) and eleven from the WRITE
+inventory (W1-W9, W12, W13). W10 and W11 -- the busy onset and the programming
+time -- are deliberately absent: programming time is a duration between two
+edges milliseconds apart, and capturing millions of idle samples to find them is
+the wrong instrument. They are measured by a cycle counter on the driver side.
+Their rows appear in the table below marked EXCLUDED, because an inventory that
+silently drops two rows reads as an inventory of twenty-four.
+
+⛔ EVERY MEASUREMENT CARRIES ITS PRE-REGISTRATION, IN THIS FILE, ABOVE THE CODE
+------------------------------------------------------------------------------
+The table is defined before the first measurement function, and nothing below it
+may change it. That ordering is the whole point. Twenty-six measurements written
+against captures already in hand is fitting, not measuring, and a fitted number
+is indistinguishable from a measured one once it is in a report.
+
+So each row states, in advance: what is measured ON THE WIRE, what value or
+range is expected, where that expectation comes from, and what a departure would
+mean. Where a value is genuinely unknown the expectation is an explicit UNKNOWN
+carrying its reason -- never a blank, because a blank reads as an oversight and
+an UNKNOWN reads as a first reading, which is what it is. Ten of these edges
+have never had measuring code of any kind; five have; eleven are on the write
+side, where none has.
+
+⛔ WHAT A DISAGREEMENT WITH THE DRIVER MEANS
+-------------------------------------------
+The driver knows what it INTENDED to send. The wire shows what ARRIVED. A
+difference between them is the finding this instrument exists to produce, and
+is not automatically an instrument bug. A decoder or measurement DEFECT is one
+that ALSO fails against content known by construction -- which is why the
+synthesizer exists and why the fixtures are run first.
+
+⛔ ONE CONSTANT THAT MUST NOT BE BUILT ON
+----------------------------------------
+An SCK-rise-per-sector figure of 4736 appears in older material and is WRONG.
+Two independent mechanisms read 4576 on the same sector, and the token-poll
+length is card-dependent in any case, so no rise count is an invariant. Nothing
+here carries a hard-coded rise count: where a clock total is needed it is
+derived from the capture in front of it.
+
+THE VERDICTS, AND WHY THERE ARE SIX OF THEM
+-------------------------------------------
+`as registered` and `DEPARTURE` are the two obvious ones. The other four exist
+because collapsing them into those two is how a report starts lying:
+
+- `first reading (was UNKNOWN)` -- a value was taken against an expectation that
+  did not exist. That is neither a pass nor a failure; it is the reading.
+- `INCONCLUSIVE` -- the limb that could have answered was silent. Reporting a
+  confident verdict from a silent limb is worse than reporting nothing.
+- `not measurable` -- the instrument structurally cannot see this.
+- `no data in this capture` -- this capture does not carry the phase.
+
+WHAT IS MEASURED, AND WHAT CANNOT BE
+------------------------------------
+Everything here is an interval between two edges ON THE WIRE, in samples, which
+at this instrument's full rate are sysclks. Three inventory rows name events
+that are internal to the P2 and leave no wire signature at all -- a `DIRH`, a
+`pinclear`, a streamer's own sampling instant. Those are reported as NOT
+MEASURABLE with the reason and with the surrogate that IS visible, never as a
+number that quietly means something else.
+
+Run:  python3 tools/cap_measure.py capture.cap
+      python3 tools/cap_measure.py capture.cap --reference sector.bin
+      python3 tools/cap_measure.py --preregistration        # the table alone
+"""
+
+import argparse
+import bisect
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import cap_decode  # noqa: E402
+
+SECTOR_SIZE = 512
+
+
+# ---------------------------------------------------------------------------
+# Expectation kinds
+# ---------------------------------------------------------------------------
+class Expect(object):
+    kind = "expect"
+
+    def holds(self, value):
+        raise NotImplementedError
+
+    def __str__(self):
+        raise NotImplementedError
+
+
+class Exactly(Expect):
+    kind = "exact"
+
+    def __init__(self, value, tol=0):
+        self.value = value
+        self.tol = tol
+
+    def holds(self, value):
+        if isinstance(self.value, bool):
+            return bool(value) == self.value
+        return abs(value - self.value) <= self.tol
+
+    def __str__(self):
+        if isinstance(self.value, bool):
+            return "exactly %s" % ("true" if self.value else "false")
+        return "exactly %s" % self.value if not self.tol \
+            else "%s +/- %s" % (self.value, self.tol)
+
+
+class Between(Expect):
+    kind = "range"
+
+    def __init__(self, lo, hi):
+        self.lo, self.hi = lo, hi
+
+    def holds(self, value):
+        return self.lo <= value <= self.hi
+
+    def __str__(self):
+        return "between %s and %s" % (self.lo, self.hi)
+
+
+class AtLeast(Expect):
+    kind = "floor"
+
+    def __init__(self, lo):
+        self.lo = lo
+
+    def holds(self, value):
+        return value >= self.lo
+
+    def __str__(self):
+        return "at least %s" % self.lo
+
+
+class Unknown(Expect):
+    kind = "unknown"
+
+    def __init__(self, reason):
+        self.reason = reason
+
+    def holds(self, value):
+        return None                 # neither pass nor fail: this is a first reading
+
+    def __str__(self):
+        return "UNKNOWN -- %s" % self.reason
+
+
+class PreReg(object):
+    """One row of the pre-registration, fixed before any capture is opened."""
+
+    def __init__(self, ident, inventory, title, measures, expect, units,
+                 source, departure, sanity=None, excluded=False):
+        self.id = ident
+        self.inventory = inventory      # "READ" or "WRITE"
+        self.title = title              # the inventory's own wording
+        self.measures = measures        # what is measured ON THE WIRE
+        self.expect = expect
+        self.units = units
+        self.source = source            # where the expectation comes from
+        self.departure = departure      # what a departure would mean
+        self.sanity = sanity            # a hard constraint even when magnitude is unknown
+        self.excluded = excluded
+
+    def as_dict(self):
+        return {"id": self.id, "inventory": self.inventory, "title": self.title,
+                "measures": self.measures, "expect": str(self.expect),
+                "expect_kind": self.expect.kind, "units": self.units,
+                "source": self.source, "departure": self.departure,
+                "sanity": str(self.sanity) if self.sanity else None,
+                "excluded": self.excluded}
+
+
+# ===========================================================================
+# ⛔ THE PRE-REGISTRATION. Stated here, above every measurement function.
+# ===========================================================================
+NOT_WIRE_VISIBLE = ("the named event is internal to the P2 and leaves no "
+                    "signature on any of the four wires")
+
+PREREGISTRATION = [
+    # ---------------------------- READ ------------------------------------
+    PreReg("R1", "READ", "CS-fall to first SCK rise",
+           "samples from the CS fall to the first SCK rise inside that envelope. "
+           "Note this driver clocks a priming byte immediately after asserting "
+           "CS, so the first rise belongs to that byte and not to the command.",
+           Unknown("never measured; the interval is Spin2 statement cost, and "
+                   "the only prior for that is 200-600 sysclks for five "
+                   "statements"),
+           "samples",
+           "no prior reading exists for this edge",
+           "a value near zero would mean CS and the clock are effectively "
+           "simultaneous, which changes where the card starts its byte frame",
+           sanity=AtLeast(1)),
+
+    PreReg("R2", "READ", "SCK rise to MOSI transition, command frame",
+           "median samples from each SCK rise to the MOSI transition that "
+           "follows it, across the six command bytes. This is phase cell 1: "
+           "MOSI driven by the P_SYNC_TX smart pin.",
+           Unknown("phase cell 1 has never been measured"),
+           "samples",
+           "cell 1 of the four phase cells; no reading exists",
+           "a value outside one bit cell would mean MOSI is not launching on "
+           "the clock edge the design assumes",
+           sanity=Between(0, 64)),
+
+    PreReg("R3", "READ", "SCK rise to MISO transition, response",
+           "median samples from each SCK rise to the MISO transition that "
+           "follows it, over card-driven bytes OUTSIDE the streamer burst. "
+           "This is phase cell 2: MISO sampled by the P_SYNC_RX smart pin. The "
+           "R1 byte alone is reported separately, since it is thin on edges.",
+           Unknown("phase cell 2 has never been measured"),
+           "samples",
+           "cell 2 of the four phase cells; no reading exists",
+           "the registered relation is that cells 2 and 3 differ by no more "
+           "than one sysclk -- same wire, two regimes. A larger difference "
+           "would refute 'no difference between streamer and smart pin other "
+           "than timing'",
+           sanity=Between(0, 64)),
+
+    PreReg("R4", "READ", "inter-byte gap in the poll loop",
+           "median idle samples between one byte's last SCK rise and the next "
+           "byte's first, less one clock period. Reported also as idle SCK "
+           "cycle equivalents and as the ratio of elapsed time to payload time.",
+           Between(8.65, 34.6),
+           "ratio (elapsed / payload)",
+           "a prior reading of 17.3x the byte at 5.5% bus efficiency, taken at "
+           "200 MHz on the post-burst stretch; the band here is that prior "
+           "halved and doubled, because the definition of the interval may not "
+           "match exactly and the rate is different",
+           "whether the ratio holds at a higher sysclk is an open question this "
+           "measurement exists to answer; the token poll is expected to be "
+           "WORSE than the post-burst stretch, since it runs more interpreted "
+           "statements per iteration"),
+
+    PreReg("R5", "READ", "MISO $FF-to-$FE to first burst clock",
+           "samples from the MISO fall that distinguishes the $FE start token "
+           "from idle $FF -- it is the token's last bit -- to the first SCK "
+           "rise of the streamer burst.",
+           Unknown("never measured"),
+           "samples",
+           "no prior reading exists for this edge",
+           "this is total latency from the wire event to the burst; it bounds "
+           "R6 from above and any large excess is interpreter cost",
+           sanity=AtLeast(1)),
+
+    PreReg("R6", "READ", "last poll clock to first burst clock",
+           "idle samples between the start-token byte's last SCK rise and the "
+           "burst's first, less one clock period.",
+           Between(200, 600),
+           "samples",
+           "the prior prices five interpreted Spin2 statements at 200-600 "
+           "sysclks, and five statements sit in this window",
+           "a reading under 50 would mean the interpreter is far faster than "
+           "assumed, and the prior must be revised DOWN with it rather than "
+           "left standing"),
+
+    PreReg("R7", "READ", "MISO float window at the teardown",
+           "NOT MEASURABLE. A digital capture records a level, never an "
+           "impedance, so a floating pin and a driven one are indistinguishable "
+           "here. What is reported instead is the wire-visible upper bound: the "
+           "span between the last MISO transition before the burst and the "
+           "first inside it.",
+           Unknown("a level question; only an analogue pass can settle it"),
+           "samples (upper bound only)",
+           "the instrument has no amplitude axis",
+           "nothing measured here can confirm or deny a float; the bound is "
+           "reported so the window's size is on the record"),
+
+    PreReg("R8", "READ", "SCK enable to first burst clock",
+           "NOT MEASURABLE. " + NOT_WIRE_VISIBLE + " -- the enable is a cog "
+           "instruction. It becomes measurable the moment the vehicle toggles a "
+           "seam marker on one of the four spare capture channels.",
+           Unknown("no wire signature"),
+           "samples",
+           "structural limit of a four-wire capture",
+           "reporting a surrogate as if it were this interval would be the "
+           "error; the row stays unmeasured until a marker channel exists"),
+
+    PreReg("R9", "READ", "burst index, in whole bits",
+           "two independent readings. First, the framing residue: the clock "
+           "count from CS to the burst's first rise, modulo 8 -- the card frames "
+           "bytes on 8-clock boundaries from CS, so a non-zero residue IS an "
+           "index error. Second, the whole-bit rotation between the payload "
+           "decoded off the wire and a supplied reference.",
+           Exactly(0),
+           "bits",
+           "the read path is believed to have no index slip; this is the check "
+           "of that belief rather than a restatement of it",
+           "any non-zero value is a real index error, and the two readings "
+           "corroborate each other: they can only agree by both being right"),
+
+    PreReg("R10", "READ", "SCK rise to MISO transition, burst",
+           "median samples from each SCK rise to the MISO transition that "
+           "follows it, across the 4096 burst clocks. Phase cell 3: MISO read "
+           "by the streamer. Spread is reported, because the prior's most "
+           "striking property is that it had none.",
+           Exactly(10, tol=0),
+           "samples",
+           "the only loop delay this project has measured: 10.000 sysclks, one "
+           "bin, 2340 edges, zero spread, on one card at hp=7",
+           "this figure is CARD-SPECIFIC and rate-specific. A different card is "
+           "expected to differ and that is a result, not a fault. On the same "
+           "card at the same rate, a departure means something in the rig or "
+           "the driver moved, and no other reading in the run is trustworthy "
+           "until it is explained"),
+
+    PreReg("R11", "READ", "burst exit skew",
+           "setup margin of the LAST MISO transition inside the burst: samples "
+           "from that transition to the SCK rise that samples it. Positive "
+           "means the card had the bit up before the final clock.",
+           AtLeast(1),
+           "samples",
+           "the read path is safe by construction -- the streamer finishes "
+           "after the clock -- but that derivation has never been verified",
+           "a value at or below zero would mean the final bit is sampled before "
+           "it is presented, and the derivation is wrong"),
+
+    PreReg("R12", "READ", "last burst clock to first CRC clock",
+           "idle samples between the burst's last SCK rise and the first CRC "
+           "byte's first rise, less one clock period.",
+           Between(320, 960),
+           "samples",
+           "DERIVED, NOT MEASURED: the prior prices five interpreted statements "
+           "at 200-600 sysclks and eight statements sit in this window, so the "
+           "band is that prior scaled by 8/5",
+           "the derivation is the weak part of this row. A reading outside the "
+           "band impeaches the scaling before it impeaches the driver"),
+
+    PreReg("R13", "READ", "stray clocks -- the smart-pin rebuild under a live clock",
+           "count of SCK rises inside the envelope that do not belong to a "
+           "whole eight-clock byte run. Deliberately NOT scoped to the rebuild "
+           "window: stray clocks shift the card's own byte frame, so scoping "
+           "the count to a window whose bounds are themselves derived from that "
+           "framing makes the measurement blind to exactly the fault it is "
+           "looking for. Whether the strays land in the rebuild window is "
+           "reported as a detail.",
+           Exactly(0),
+           "clocks",
+           "the rebuild is expected to happen with the clock parked; nothing "
+           "waits for it, which is why the row exists",
+           "any clock that is not part of a byte means something is clocking "
+           "the card outside a transfer -- and the card, which frames on eight "
+           "clocks from CS, will have counted it"),
+
+    PreReg("R14", "READ", "clocks after the data block",
+           "clock count from the end of the last data block to the CS rise. The "
+           "16 CRC clocks are expected to satisfy the requirement on their own. "
+           "The CS-rise interval in samples is reported alongside.",
+           AtLeast(8),
+           "clocks",
+           "the SD specification requires eight clock cycles after the end bit "
+           "of the last data block, before the clock is shut down",
+           "fewer than eight would be a specification violation on the read "
+           "path, on the wire"),
+
+    PreReg("R15", "READ", "reselect interval",
+           "samples from the CS rise to the next CS fall.",
+           Unknown("never measured; it is the variable a known wedge turns on"),
+           "samples",
+           "no prior reading exists",
+           "this interval is what a reselect-during-programming defect turns "
+           "on, so a first reading of it is the point",
+           sanity=AtLeast(1)),
+
+    # ---------------------------- WRITE -----------------------------------
+    PreReg("W1", "WRITE", "CS-fall to first SCK rise, write command",
+           "samples from the CS fall to the first SCK rise inside the write "
+           "envelope. Identical in definition to R1 and DELIBERATELY REPORTED "
+           "UNDER ITS OWN NAME: an earlier analysis computed this with "
+           "direction-generic code and printed it under the label R1, so a "
+           "write transcript read as a read one.",
+           Unknown("never measured on the write path"),
+           "samples",
+           "no prior reading exists",
+           "the registered relation is W1 = R1, since the same Spin2 sequence "
+           "asserts CS on both paths. A difference would mean they are not the "
+           "same sequence after all",
+           sanity=AtLeast(1)),
+
+    PreReg("W2", "WRITE", "SCK rise to MISO, R1 on the write path",
+           "median samples from each SCK rise to the in-cell MISO transition "
+           "after it, over the card-driven single bytes of the write path -- the "
+           "R1 byte and the data-response token; plus the number of idle bytes "
+           "the card took before answering. The R1 byte is reported separately "
+           "because it is frequently $00, which carries no transition at all.",
+           Unknown("never measured; and the specification's SPI timing values "
+                   "section is removed from the Simplified Specification, so "
+                   "there is no published bound to register against either"),
+           "samples; bytes",
+           "no prior reading, and no spec figure available in the tracked copy "
+           "of the specification",
+           "this is phase cell 2 again, on the write path; it should match R3",
+           sanity=Between(0, 64)),
+
+    PreReg("W3", "WRITE", "SCK rise to MOSI, $FE start token",
+           "median samples from each SCK rise to the MOSI transition after it, "
+           "across the start-token byte. Phase cell 1 measured immediately "
+           "before the handover to the streamer.",
+           Unknown("phase cell 1 has never been measured"),
+           "samples",
+           "cell 1; no reading exists",
+           "the registered relation is W3 = R2, same cell, same wire. Their "
+           "difference is the cleanest available test of that claim",
+           sanity=Between(0, 64)),
+
+    PreReg("W4", "WRITE", "pre-burst hold, MOSI low",
+           "the hold window -- from the last pre-burst clock's falling edge to "
+           "ONE FULL BIT CELL before the burst's first clock -- and whether MOSI "
+           "stays LOW across all of it. The window stops short of the burst on "
+           "purpose: the streamer drives bit 0 about half a cell early, and that "
+           "launch is correct. The `pinclear` "
+           "instant itself is NOT wire-visible -- and worse, the $FE token ends "
+           "in a zero bit, so the instruction that pulls MOSI low leaves no edge "
+           "at all. The window is therefore anchored on the last clock.",
+           Exactly(True),
+           "MOSI low for the whole window (duration in samples reported)",
+           "the driver drives MOSI low across the teardown; whether it stays "
+           "low has never been looked at",
+           "any MOSI activity in this window is a handover glitch, which is one "
+           "of three named ways the streamer and smart-pin regimes could differ "
+           "by more than timing"),
+
+    PreReg("W5", "WRITE", "first burst clock against the first driven bit",
+           "samples from the FIRST MOSI transition inside the burst to the clock "
+           "that should have sampled BIT 0 -- not to whichever clock happens to "
+           "sample that transition, because those differ exactly when the fault "
+           "is present. Positive means MOSI was up before the clock. NEGATIVE OR "
+           "ZERO means the card clocked in a bit we had not yet driven. The bit "
+           "index the transition belongs to is reported alongside. Paired with "
+           "the payload rotation against a reference, which "
+           "is the definitive limb -- edge timing is SILENT when the first bit "
+           "happens to match the level already held.",
+           AtLeast(1),
+           "samples",
+           "the shipped instruction order is believed to have no exposure, "
+           "because the clock is started last. The alternate order under test "
+           "is predicted to put the first clock edge at tick hp while the "
+           "streamer starts around tick hp+3, which would slip one bit",
+           "this is the single most consequential edge pair in the driver, and "
+           "it has never been observed. A departure decides whether the "
+           "alternate ordering can ever ship. HOW IT IS JUDGED: when the first "
+           "transition is bit 0's, the edge limb decides. When it is not, the "
+           "edge limb is structurally silent about bit 0, so the payload limb "
+           "decides -- and with no reference the row reports INCONCLUSIVE "
+           "rather than a verdict neither limb earned"),
+
+    PreReg("W6", "WRITE", "SCK rise to MOSI transition, burst",
+           "median samples from each SCK rise to the MOSI transition after it, "
+           "across the 4096 burst clocks. Phase cell 4: MOSI driven by the "
+           "streamer.",
+           Unknown("cell 4 has never been measured directly; it has only ever "
+                   "been inferred from which phase pads pass and which fail"),
+           "samples",
+           "the inference is a sawtooth: the losing pad moves with the clock "
+           "rate, and the model that fits five rungs is pad congruent to -6 "
+           "modulo the half period",
+           "this row turns an inference into an observation. The registered "
+           "relation is that the phase advances one sysclk per unit of the "
+           "phase pad, which is what makes the sawtooth model testable",
+           sanity=Between(0, 64)),
+
+    PreReg("W7", "WRITE", "burst exit skew, write",
+           "setup margin of the LAST MOSI transition inside the burst.",
+           Unknown("the sign is genuinely unknown and IS the question: unlike "
+                   "the read path, the write path has no construction argument "
+                   "that makes it safe, because the streamer is started before "
+                   "the clock"),
+           "samples",
+           "no derivation and no reading",
+           "a value at or below zero means the last bit is clocked before it is "
+           "driven"),
+
+    PreReg("W8", "WRITE", "burst end to CRC bytes",
+           "idle samples between the burst's last SCK rise and the first CRC "
+           "byte's first rise, less one clock period. The MOSI smart pin is "
+           "rebuilt in this window.",
+           Unknown("never measured; the statement count in this window has not "
+                   "been counted the way the read path's was"),
+           "samples",
+           "no prior reading",
+           "this is the write-side twin of R12 and should be of the same order; "
+           "a large difference points at the rebuild",
+           sanity=AtLeast(1)),
+
+    PreReg("W9", "WRITE", "CRC to data-response token",
+           "the data-response token the card returned, masked to its five "
+           "significant bits, and the idle samples from the last CRC clock to "
+           "the token byte's first clock.",
+           Exactly(0x05),
+           "token value; samples",
+           "0x05 is accepted, 0x0B is a CRC rejection, 0x0D is a write error; "
+           "a healthy write returns 0x05",
+           "a rejection token is the card refusing the block, and it names "
+           "which of the two reasons applies -- something no status code "
+           "outside the transaction can distinguish"),
+
+    PreReg("W10", "WRITE", "response to busy onset", "EXCLUDED",
+           Unknown("moved to a driver-side cycle counter"),
+           "-",
+           "a duration between two edges milliseconds apart",
+           "capturing 1.75 million idle samples to find two edges is the wrong "
+           "instrument; a cycle counter reads it directly",
+           excluded=True),
+
+    PreReg("W11", "WRITE", "busy release, programming time", "EXCLUDED",
+           Unknown("moved to a driver-side cycle counter"),
+           "-",
+           "a duration between two edges milliseconds apart",
+           "same reason as W10; and a whole write's busy period does not fit in "
+           "hub RAM at full capture rate in any case",
+           excluded=True),
+
+    PreReg("W12", "WRITE", "trailing clocks",
+           "clock count from the end of the data-response token to the CS rise, "
+           "and separately from the busy release to the CS rise.",
+           AtLeast(8),
+           "clocks",
+           "the SD specification requires eight clock cycles after the CRC "
+           "status token before the clock is shut down",
+           "THIS DRIVER HAS NEVER BEEN VERIFIED TO PROVIDE THEM. A departure "
+           "here is a real finding about shipped code, and specifically must "
+           "not be dismissed as an instrument artefact"),
+
+    PreReg("W13", "WRITE", "trailing to CS rise, and the reselect",
+           "samples from the last SCK rise to the CS rise, and from the CS rise "
+           "to the next CS fall.",
+           Unknown("never measured"),
+           "samples",
+           "no prior reading",
+           "reselecting a card that is still programming is a known failure "
+           "mode, and this interval is the one it turns on. Holding CS asserted "
+           "has already been shown NOT to prevent it, so this row is looking at "
+           "what the card is doing, not re-testing that",
+           sanity=AtLeast(1)),
+]
+
+PREREG_BY_ID = dict((row.id, row) for row in PREREGISTRATION)
+
+# Registered relations: claims BETWEEN measurements, which no single row can
+# express. Checked after all rows are taken.
+RELATIONS = [
+    ("R3", "R10", 1,
+     "phase cells 2 and 3 are the same wire in two regimes; the design claims "
+     "no difference between streamer and smart pin other than timing"),
+    ("W3", "R2", 1,
+     "phase cell 1 measured on the write path and on the read path is the same "
+     "cell; a difference means the regimes are not equivalent"),
+    ("W1", "R1", 40,
+     "the same Spin2 sequence asserts CS on both paths"),
+]
+
+
+# ---------------------------------------------------------------------------
+# Verdicts
+# ---------------------------------------------------------------------------
+AS_REGISTERED = "as registered"
+DEPARTURE = "DEPARTURE"
+FIRST_READING = "first reading (was UNKNOWN)"
+SANITY_VIOLATION = "SANITY VIOLATION"
+NOT_MEASURABLE = "not measurable"
+INCONCLUSIVE = "INCONCLUSIVE -- the limb that could answer was silent"
+NO_DATA = "no data in this capture"
+
+
+class Result(object):
+    def __init__(self, ident, value=None, units=None, verdict=NO_DATA,
+                 detail=None, note=""):
+        self.id = ident
+        self.value = value
+        self.units = units
+        self.verdict = verdict
+        self.detail = detail or {}
+        self.note = note
+
+    def as_dict(self):
+        return {"id": self.id, "value": self.value, "units": self.units,
+                "verdict": self.verdict, "detail": self.detail,
+                "note": self.note}
+
+
+def _judge(ident, value, detail=None, note="", units=None):
+    """Apply the row's registered expectation. Nothing else decides a verdict."""
+    row = PREREG_BY_ID[ident]
+    units = units or row.units
+    if value is None:
+        return Result(ident, None, units, NO_DATA, detail, note)
+    if row.sanity is not None and not row.sanity.holds(value):
+        return Result(ident, value, units, SANITY_VIOLATION, detail,
+                      note or ("outside the hard constraint %s" % row.sanity))
+    held = row.expect.holds(value)
+    if held is None:
+        return Result(ident, value, units, FIRST_READING, detail, note)
+    return Result(ident, value, units, AS_REGISTERED if held else DEPARTURE,
+                  detail, note)
+
+
+# ---------------------------------------------------------------------------
+# Small statistics, reported in full so "zero spread" stays checkable
+# ---------------------------------------------------------------------------
+class Stats(object):
+    def __init__(self, values):
+        self.values = sorted(values)
+        self.n = len(self.values)
+
+    @property
+    def median(self):
+        if not self.n:
+            return None
+        mid = self.n // 2
+        if self.n % 2:
+            return self.values[mid]
+        return (self.values[mid - 1] + self.values[mid]) / 2.0
+
+    @property
+    def mode(self):
+        if not self.n:
+            return None
+        counts = {}
+        for value in self.values:
+            counts[value] = counts.get(value, 0) + 1
+        return max(counts.items(), key=lambda kv: (kv[1], -kv[0]))[0]
+
+    def as_dict(self):
+        if not self.n:
+            return {"n": 0}
+        return {"n": self.n, "min": self.values[0], "max": self.values[-1],
+                "median": self.median, "mode": self.mode,
+                "spread": self.values[-1] - self.values[0]}
+
+
+# ---------------------------------------------------------------------------
+# Wire helpers
+# ---------------------------------------------------------------------------
+def _edges_in(samples, bit, lo, hi):
+    """Transitions of one channel in [lo, hi), as (index, new_level)."""
+    out = []
+    if lo < 1:
+        lo = 1
+    prev = (samples[lo - 1] >> bit) & 1
+    for i in range(lo, min(hi, len(samples))):
+        cur = (samples[i] >> bit) & 1
+        if cur != prev:
+            out.append((i, cur))
+            prev = cur
+    return out
+
+
+def _rise_to_transition(rises, points, max_interval=None):
+    """For each transition, the gap back to the SCK rise that precedes it.
+
+    ⛔ `max_interval` is not an optimisation, it is a correctness filter. In the
+    byte-at-a-time regime a byte's FIRST bit is launched during the idle gap
+    before the byte, so its distance back to the previous clock is the gap and
+    not the phase. Folding those in would report the interpreter's cost as a
+    bit-cell phase. Pass one clock period and only in-cell launches survive.
+    """
+    out = []
+    for point in points:
+        pos = bisect.bisect_right(rises, point) - 1
+        if pos < 0:
+            continue
+        gap = point - rises[pos]
+        if max_interval is not None and gap >= max_interval:
+            continue
+        out.append(gap)
+    return out
+
+
+def _setup_margins(rises, points):
+    """For each transition, the gap forward to the clock that samples it."""
+    out = []
+    for point in points:
+        pos = bisect.bisect_left(rises, point)
+        if pos < len(rises):
+            out.append((rises[pos] - point, pos))
+    return out
+
+
+def _bit_string(data):
+    return "".join("1" if (byte >> shift) & 1 else "0"
+                   for byte in data for shift in range(7, -1, -1))
+
+
+def whole_bit_rotation(wire, reference):
+    """How many whole bits `wire` is rotated left relative to `reference`.
+
+    Returns None when no rotation explains the difference, which is a real
+    answer and a different one from zero: it means the content differs by
+    something that is not an index slip at all.
+    """
+    if len(wire) != len(reference):
+        return None
+    if wire == reference:
+        return 0
+    ref_bits = _bit_string(reference)
+    found = (ref_bits + ref_bits).find(_bit_string(wire))
+    if found < 0 or found >= len(ref_bits):
+        return None
+    return found
+
+
+class Context(object):
+    """Everything a measurement is allowed to look at."""
+
+    def __init__(self, result, reference=None):
+        self.decode = result
+        self.capture = result.capture
+        self.samples = result.capture.samples
+        self.chan = result.capture.chan
+        self.hp = result.capture.hp or 0
+        self.reference = reference
+        self.arm = result.capture.header.get("arm", "")
+        self.read = next(iter(result.read_transactions()), None)
+        self.write = next(iter(result.write_transactions()), None)
+
+    def next_cs_fall(self, txn):
+        for other in self.decode.transactions:
+            if other.envelope.cs_fall > (txn.envelope.cs_rise or -1):
+                return other.envelope.cs_fall
+        return None
+
+
+# ---------------------------------------------------------------------------
+# The READ inventory
+# ---------------------------------------------------------------------------
+def m_R1(ctx):
+    txn = ctx.read
+    if txn is None or not txn.bytes:
+        return Result("R1", verdict=NO_DATA)
+    value = txn.bytes[0].first_rise - txn.envelope.cs_fall
+    return _judge("R1", value,
+                  {"cs_fall": txn.envelope.cs_fall,
+                   "first_rise": txn.bytes[0].first_rise,
+                   "ns": ctx.capture.ns(value)})
+
+
+def _cell_over(ctx, txn, items, channel_bit):
+    """Phase cell over an arbitrary set of bytes: in-cell launches only."""
+    if not items:
+        return None, None
+    rises = sorted(r for b in items for r in b.rises)
+    points = []
+    for item in items:
+        points.extend(i for i, _ in _edges_in(ctx.samples, channel_bit,
+                                              item.first_rise - 2 * ctx.hp,
+                                              item.last_rise + 2 * ctx.hp))
+    points = sorted(set(points))
+    cell = 2 * ctx.hp if ctx.hp else None
+    return Stats(_rise_to_transition(rises, points, cell)), points
+
+
+def _cell_from_phase(ctx, txn, phase_name, channel_bit):
+    phase = txn.phase(phase_name)
+    if phase is None:
+        return None, None
+    return _cell_over(ctx, txn, txn.bytes[phase.first:phase.last + 1], channel_bit)
+
+
+def m_R2(ctx):
+    txn = ctx.read
+    if txn is None:
+        return Result("R2", verdict=NO_DATA)
+    stats, _ = _cell_from_phase(ctx, txn, "command", ctx.chan.mosi)
+    if stats is None or not stats.n:
+        return Result("R2", verdict=NO_DATA,
+                      note="no MOSI transitions inside the command frame")
+    return _judge("R2", stats.median, stats.as_dict())
+
+
+def _non_burst_card_bytes(ctx, txn):
+    """Card-driven bytes that are NOT part of the streamer burst."""
+    payload = txn.phase("payload")
+    lo = payload.first if payload else None
+    hi = payload.last if payload else None
+    out = []
+    for item in txn.bytes:
+        if lo is not None and lo <= item.ordinal <= hi:
+            continue
+        out.append(item)
+    return out
+
+
+def m_R3(ctx):
+    txn = ctx.read
+    if txn is None:
+        return Result("R3", verdict=NO_DATA)
+    items = _non_burst_card_bytes(ctx, txn)
+    if not items:
+        return Result("R3", verdict=NO_DATA)
+    stats, _ = _cell_over(ctx, txn, items, ctx.chan.miso)
+    if stats is None or not stats.n:
+        return Result("R3", verdict=NO_DATA,
+                      note="the card drove no MISO transitions outside the burst")
+    detail = stats.as_dict()
+    r1_stats, _ = _cell_from_phase(ctx, txn, "response", ctx.chan.miso)
+    detail["r1_byte_only"] = r1_stats.as_dict() if r1_stats else {"n": 0}
+    return _judge("R3", stats.median, detail)
+
+
+def m_R4(ctx):
+    txn = ctx.read
+    if txn is None or ctx.hp <= 0:
+        return Result("R4", verdict=NO_DATA)
+    gaps = [b.gap_before for b in txn.bytes[1:] if b.gap_before > 0]
+    if not gaps:
+        return Result("R4", verdict=NO_DATA,
+                      note="every byte in this envelope was clocked back to back")
+    stats = Stats(gaps)
+    byte_time = 8 * 2 * ctx.hp
+    idle = stats.median
+    ratio = (idle + byte_time) / float(byte_time)
+    detail = stats.as_dict()
+    detail.update({"byte_time_samples": byte_time,
+                   "idle_sck_cycle_equivalents": idle / float(2 * ctx.hp),
+                   "median_idle_samples": idle,
+                   "bus_efficiency_percent": 100.0 / ratio})
+    return _judge("R4", ratio, detail, units="ratio (elapsed / payload)")
+
+
+def m_R5(ctx):
+    txn = ctx.read
+    if txn is None or txn.phase("data-token") is None or txn.phase("payload") is None:
+        return Result("R5", verdict=NO_DATA)
+    token = txn.phase("data-token")
+    item = txn.bytes[token.first]
+    falls = [i for i, level in _edges_in(ctx.samples, ctx.chan.miso,
+                                         item.first_rise - 2 * ctx.hp,
+                                         item.last_rise + 1) if level == 0]
+    if not falls:
+        return Result("R5", verdict=NO_DATA,
+                      note="the token byte carried no MISO fall to anchor on")
+    burst_first = txn.bytes[txn.phase("payload").first].first_rise
+    value = burst_first - falls[-1]
+    return _judge("R5", value, {"token_miso_fall": falls[-1],
+                                "burst_first_rise": burst_first,
+                                "ns": ctx.capture.ns(value)})
+
+
+def _gap_before_phase(ctx, txn, name):
+    phase = txn.phase(name)
+    if phase is None:
+        return None
+    return txn.bytes[phase.first].gap_before
+
+
+def m_R6(ctx):
+    txn = ctx.read
+    if txn is None:
+        return Result("R6", verdict=NO_DATA)
+    value = _gap_before_phase(ctx, txn, "payload")
+    if value is None:
+        return Result("R6", verdict=NO_DATA)
+    return _judge("R6", value, {"ns": ctx.capture.ns(value)})
+
+
+def m_R7(ctx):
+    txn = ctx.read
+    if txn is None or txn.phase("payload") is None:
+        return Result("R7", verdict=NO_DATA)
+    payload = txn.phase("payload")
+    burst_first = txn.bytes[payload.first].first_rise
+    before = _edges_in(ctx.samples, ctx.chan.miso,
+                       txn.envelope.cs_fall, burst_first)
+    after = _edges_in(ctx.samples, ctx.chan.miso, burst_first,
+                      txn.bytes[payload.last].last_rise)
+    bound = None
+    if before and after:
+        bound = after[0][0] - before[-1][0]
+    return Result("R7", None, PREREG_BY_ID["R7"].units, NOT_MEASURABLE,
+                  {"static_window_upper_bound_samples": bound,
+                   "last_miso_edge_before_burst": before[-1][0] if before else None,
+                   "first_miso_edge_in_burst": after[0][0] if after else None},
+                  "a digital capture records a level, never an impedance")
+
+
+def m_R8(ctx):
+    return Result("R8", None, PREREG_BY_ID["R8"].units, NOT_MEASURABLE,
+                  {"marker_channels_present": False},
+                  "no seam marker channel is declared in this capture's chanmap")
+
+
+def m_R9(ctx):
+    txn = ctx.read
+    if txn is None or txn.phase("payload") is None:
+        return Result("R9", verdict=NO_DATA)
+    payload = txn.phase("payload")
+    ordinal = payload.first
+    # Byte ordinals are counted from CS in units of eight clocks, so a payload
+    # that starts on a byte ordinal is already on the card's own frame. The
+    # residue that could be non-zero is the envelope's leftover clock count.
+    residue = txn.leftover_clocks
+    detail = {"envelope_clock_residue": residue,
+              "payload_first_byte_ordinal": ordinal,
+              "payload_first_rise": txn.bytes[ordinal].first_rise}
+    slip = None
+    if ctx.reference is not None and txn.payload is not None:
+        slip = whole_bit_rotation(txn.payload, ctx.reference)
+        detail["payload_bit_slip"] = slip
+        detail["payload_matches_reference"] = (txn.payload == ctx.reference)
+        if slip is None:
+            detail["payload_bit_slip_note"] = (
+                "the wire payload is not any whole-bit rotation of the "
+                "reference -- this is a content difference, not an index slip")
+    else:
+        detail["payload_bit_slip"] = None
+        detail["payload_bit_slip_note"] = (
+            "UNKNOWN: no reference block was supplied, so the definitive limb "
+            "of this measurement was not taken")
+    value = residue if slip in (None, 0) else slip
+    if slip is not None and slip != 0:
+        value = slip
+    return _judge("R9", value, detail)
+
+
+def m_R10(ctx):
+    txn = ctx.read
+    if txn is None or txn.phase("payload") is None:
+        return Result("R10", verdict=NO_DATA)
+    payload = txn.phase("payload")
+    rises = [r for b in txn.bytes[payload.first:payload.last + 1] for r in b.rises]
+    points = [i for i, _ in _edges_in(ctx.samples, ctx.chan.miso,
+                                      rises[0] - 2 * ctx.hp, rises[-1] + 2 * ctx.hp)]
+    stats = Stats(_rise_to_transition(rises, points))
+    if not stats.n:
+        return Result("R10", verdict=NO_DATA)
+    return _judge("R10", stats.mode, stats.as_dict())
+
+
+def _exit_skew(ctx, txn, phase_name, channel_bit, which="last"):
+    phase = txn.phase(phase_name)
+    if phase is None:
+        return None
+    rises = [r for b in txn.bytes[phase.first:phase.last + 1] for r in b.rises]
+    points = [i for i, _ in _edges_in(ctx.samples, channel_bit,
+                                      rises[0] - 2 * ctx.hp, rises[-1] + 1)]
+    if not points:
+        return None
+    margins = _setup_margins(rises, points)
+    if not margins:
+        return None
+    margin, index = margins[-1 if which == "last" else 0]
+    return {"margin": margin, "bit_index": index,
+            "transition": points[-1 if which == "last" else 0],
+            "clock": rises[index], "transitions_seen": len(points)}
+
+
+def m_R11(ctx):
+    txn = ctx.read
+    if txn is None:
+        return Result("R11", verdict=NO_DATA)
+    found = _exit_skew(ctx, txn, "payload", ctx.chan.miso, "last")
+    if found is None:
+        return Result("R11", verdict=NO_DATA)
+    return _judge("R11", found["margin"], found)
+
+
+def m_R12(ctx):
+    txn = ctx.read
+    if txn is None:
+        return Result("R12", verdict=NO_DATA)
+    value = _gap_before_phase(ctx, txn, "data-crc")
+    if value is None:
+        return Result("R12", verdict=NO_DATA)
+    return _judge("R12", value, {"ns": ctx.capture.ns(value)})
+
+
+def _stray_clocks(ctx, txn):
+    """SCK rises that are not part of a whole eight-clock byte run.
+
+    A run is a maximal group of rises spaced at the clock period. Anything whose
+    run length is not a multiple of eight is a stray, and the card counted it:
+    it frames bytes on eight clocks from CS and has no way to know a clock was
+    not meant for it.
+    """
+    if ctx.hp <= 0:
+        return None
+    # ⛔ Taken from the ENVELOPE's rises, not from the byte grouping. Bytes are
+    # groups of eight and any clock that does not complete a group is dropped
+    # from them -- so reading strays out of the byte list would shorten the LAST
+    # honest byte run by however many strays there were, and report that
+    # shortfall as an extra fault. Seen, on a fixture carrying exactly two.
+    all_rises, _ = cap_decode.signal_edges(ctx.samples, ctx.chan.sck)
+    rises = [r for r in all_rises if txn.envelope.contains(r)]
+    if not rises:
+        return None
+    period = 2 * ctx.hp
+    runs = [[rises[0]]]
+    for rise in rises[1:]:
+        if rise - runs[-1][-1] <= period:
+            runs[-1].append(rise)
+        else:
+            runs.append([rise])
+    strays = [r for run in runs if len(run) % 8 for r in run]
+    return strays, runs
+
+
+def m_R13(ctx):
+    txn = ctx.read
+    if txn is None:
+        return Result("R13", verdict=NO_DATA)
+    found = _stray_clocks(ctx, txn)
+    if found is None:
+        return Result("R13", verdict=NO_DATA)
+    strays, runs = found
+    detail = {"clock_runs": len(runs),
+              "run_lengths": sorted(set(len(r) for r in runs)),
+              "stray_samples": strays[:16],
+              "envelope_clock_residue": txn.leftover_clocks}
+    # Where the strays sit is located against the LONGEST run, which is the
+    # streamer burst. That anchor survives a framing error; a phase boundary
+    # does not, because a stray is what moved the boundary.
+    if runs:
+        burst = max(runs, key=len)
+        detail["strays_after_the_burst"] = sum(1 for s in strays if s > burst[-1])
+        detail["strays_before_the_burst"] = sum(1 for s in strays if s < burst[0])
+    return _judge("R13", len(strays), detail)
+
+
+def m_R14(ctx):
+    txn = ctx.read
+    if txn is None or txn.phase("payload") is None:
+        return Result("R14", verdict=NO_DATA)
+    payload = txn.phase("payload")
+    after = [b for b in txn.bytes if b.ordinal > payload.last]
+    clocks = 8 * len(after)
+    detail = {"clocks_after_block": clocks,
+              "bytes_after_block": len(after)}
+    if txn.envelope.cs_rise is not None and after:
+        detail["last_clock_to_cs_rise"] = txn.envelope.cs_rise - after[-1].last_rise
+    return _judge("R14", clocks, detail)
+
+
+def m_R15(ctx):
+    txn = ctx.read
+    if txn is None or txn.envelope.cs_rise is None:
+        return Result("R15", verdict=NO_DATA)
+    nxt = ctx.next_cs_fall(txn)
+    if nxt is None:
+        return Result("R15", verdict=NO_DATA,
+                      note="the capture ends before the card is reselected")
+    value = nxt - txn.envelope.cs_rise
+    return _judge("R15", value, {"cs_rise": txn.envelope.cs_rise,
+                                 "next_cs_fall": nxt,
+                                 "ns": ctx.capture.ns(value)})
+
+
+# ---------------------------------------------------------------------------
+# The WRITE inventory
+# ---------------------------------------------------------------------------
+def m_W1(ctx):
+    txn = ctx.write
+    if txn is None or not txn.bytes:
+        return Result("W1", verdict=NO_DATA)
+    value = txn.bytes[0].first_rise - txn.envelope.cs_fall
+    return _judge("W1", value, {"cs_fall": txn.envelope.cs_fall,
+                                "first_rise": txn.bytes[0].first_rise,
+                                "ns": ctx.capture.ns(value)})
+
+
+def m_W2(ctx):
+    txn = ctx.write
+    if txn is None:
+        return Result("W2", verdict=NO_DATA)
+    # The R1 byte on this path is very often $00, which carries NO in-cell MISO
+    # transition at all -- every bit is the same level. Measuring cell 2 from
+    # that byte alone would return "no data" on a perfectly healthy capture, so
+    # the cell is taken over both card-driven single bytes and the R1 byte's own
+    # contribution is reported separately.
+    items = []
+    for name in ("response", "data-response"):
+        phase = txn.phase(name)
+        if phase is not None:
+            items.extend(txn.bytes[phase.first:phase.last + 1])
+    stats, _ = _cell_over(ctx, txn, items, ctx.chan.miso)
+    response = txn.phase("response")
+    detail = stats.as_dict() if stats else {"n": 0}
+    r1_stats, _ = _cell_from_phase(ctx, txn, "response", ctx.chan.miso)
+    detail["r1_byte_only"] = r1_stats.as_dict() if r1_stats else {"n": 0}
+    if response is not None:
+        detail["ncr_bytes"] = response.detail.get("ncr_bytes")
+        detail["r1"] = response.detail.get("r1")
+    if stats is None or not stats.n:
+        return Result("W2", None, PREREG_BY_ID["W2"].units, NO_DATA, detail,
+                      "the response byte carried no MISO transition")
+    return _judge("W2", stats.median, detail)
+
+
+def m_W3(ctx):
+    txn = ctx.write
+    if txn is None:
+        return Result("W3", verdict=NO_DATA)
+    stats, _ = _cell_from_phase(ctx, txn, "start-token", ctx.chan.mosi)
+    if stats is None or not stats.n:
+        return Result("W3", verdict=NO_DATA)
+    return _judge("W3", stats.median, stats.as_dict())
+
+
+def m_W4(ctx):
+    txn = ctx.write
+    if txn is None or txn.phase("payload") is None:
+        return Result("W4", verdict=NO_DATA)
+    payload = txn.phase("payload")
+    first = txn.bytes[payload.first]
+    prior = [b for b in txn.bytes if b.ordinal < payload.first]
+    if not prior:
+        return Result("W4", verdict=NO_DATA)
+    # ⛔ The window STOPS one full bit cell before the burst's first clock. The
+    # streamer legitimately drives bit 0 about half a cell ahead of that clock,
+    # and a window running right up to it would report that correct launch as a
+    # hold violation -- which it did, on a fixture known healthy by
+    # construction, until this bound was put in. Anything driving MOSI more than
+    # a whole bit cell early is what this row is looking for.
+    lo = prior[-1].last_rise + ctx.hp
+    hi = first.first_rise - 2 * ctx.hp
+    if hi <= lo:
+        return Result("W4", verdict=NO_DATA,
+                      note="the pre-burst window is shorter than one bit cell")
+    window = ctx.samples[lo:hi]
+    bit = 1 << ctx.chan.mosi
+    high = sum(1 for byte in window if byte & bit)
+    edges = _edges_in(ctx.samples, ctx.chan.mosi, lo + 1, hi)
+    all_low = (high == 0)
+    return _judge("W4", all_low,
+                  {"window_samples": hi - lo, "samples_mosi_high": high,
+                   "mosi_transitions_in_window": len(edges),
+                   "window": [lo, hi], "ns": ctx.capture.ns(hi - lo)},
+                  units="MOSI low for the whole window")
+
+
+def m_W5(ctx):
+    txn = ctx.write
+    if txn is None or txn.phase("payload") is None:
+        return Result("W5", verdict=NO_DATA)
+    found = _exit_skew(ctx, txn, "payload", ctx.chan.mosi, "first")
+    if found is None:
+        return Result("W5", verdict=NO_DATA,
+                      note="the burst carried no MOSI transition at all")
+    # ⛔ Measured against BIT 0's OWN CLOCK, not against whichever clock happens
+    # to sample the first transition. Those differ exactly when the fault is
+    # present: a late streamer leaves bit 0 undriven, so the first transition
+    # belongs to bit 1 and its own setup margin looks perfectly healthy. Against
+    # bit 0's clock the value goes negative, which is the fault stated plainly.
+    payload = txn.phase("payload")
+    bit0_clock = txn.bytes[payload.first].first_rise
+    detail = dict(found)
+    detail["bit0_clock"] = bit0_clock
+    detail["margin_against_its_own_clock"] = found["margin"]
+    detail["arm"] = ctx.arm
+    if found["bit_index"] != 0:
+        detail["edge_limb_note"] = (
+            "the first MOSI transition belongs to bit %d, not bit 0: bits "
+            "before it matched the level already held, so edge timing is "
+            "SILENT about them. The payload limb below is the one that speaks."
+            % found["bit_index"])
+    intact = None
+    if ctx.reference is not None and txn.payload is not None:
+        slip = whole_bit_rotation(txn.payload, ctx.reference)
+        intact = (txn.payload == ctx.reference)
+        detail["payload_bit_slip"] = slip
+        detail["payload_matches_reference"] = intact
+        if slip is None:
+            detail["payload_bit_slip_note"] = (
+                "the wire payload is not any whole-bit rotation of the "
+                "reference. A streamer that starts late does not rotate the "
+                "block, it displaces it -- the held level is clocked in at the "
+                "head and the tail bit never reaches the card")
+    else:
+        detail["payload_bit_slip"] = None
+        detail["payload_bit_slip_note"] = (
+            "UNKNOWN: no reference block was supplied, so the definitive limb "
+            "of this measurement was not taken")
+
+    value = bit0_clock - found["transition"]
+    if found["bit_index"] == 0:
+        # The edge limb saw bit 0 itself, so it is authoritative and the
+        # registered expectation decides.
+        return _judge("W5", value, detail)
+
+    # ⛔ THE EDGE LIMB IS SILENT, so it must not deliver a confident verdict.
+    # When the block's leading bits happen to match the level the pre-burst hold
+    # already established, there is no transition to time and the value below
+    # measures a later bit's launch against bit 0's clock. Judging that as a
+    # departure would report a HEALTHY transfer as the driver's most serious
+    # defect, purely because of what the block's first byte contained. The
+    # payload limb is the one that can speak; where it was not taken, the honest
+    # answer is that neither limb answered.
+    if intact is None:
+        return Result("W5", value, PREREG_BY_ID["W5"].units, INCONCLUSIVE, detail,
+                      "no transition on bit 0 and no reference block: neither "
+                      "limb of this measurement could answer")
+    if intact:
+        return Result("W5", value, PREREG_BY_ID["W5"].units, AS_REGISTERED,
+                      detail,
+                      "the edge limb was silent on bit 0, but the block arrived "
+                      "exactly as intended, so nothing slipped")
+    return Result("W5", value, PREREG_BY_ID["W5"].units, DEPARTURE, detail,
+                  "the edge limb was silent on bit 0; this verdict rests on the "
+                  "payload limb, which shows the block did not arrive intact")
+
+
+def m_W6(ctx):
+    txn = ctx.write
+    if txn is None or txn.phase("payload") is None:
+        return Result("W6", verdict=NO_DATA)
+    payload = txn.phase("payload")
+    rises = [r for b in txn.bytes[payload.first:payload.last + 1] for r in b.rises]
+    points = [i for i, _ in _edges_in(ctx.samples, ctx.chan.mosi,
+                                      rises[0] - 2 * ctx.hp, rises[-1] + 2 * ctx.hp)]
+    stats = Stats(_rise_to_transition(rises, points))
+    if not stats.n:
+        return Result("W6", verdict=NO_DATA)
+    return _judge("W6", stats.mode, stats.as_dict())
+
+
+def m_W7(ctx):
+    txn = ctx.write
+    if txn is None:
+        return Result("W7", verdict=NO_DATA)
+    found = _exit_skew(ctx, txn, "payload", ctx.chan.mosi, "last")
+    if found is None:
+        return Result("W7", verdict=NO_DATA)
+    return _judge("W7", found["margin"], found)
+
+
+def m_W8(ctx):
+    txn = ctx.write
+    if txn is None:
+        return Result("W8", verdict=NO_DATA)
+    value = _gap_before_phase(ctx, txn, "data-crc")
+    if value is None:
+        return Result("W8", verdict=NO_DATA)
+    return _judge("W8", value, {"ns": ctx.capture.ns(value)})
+
+
+def m_W9(ctx):
+    txn = ctx.write
+    if txn is None or txn.phase("data-response") is None:
+        return Result("W9", verdict=NO_DATA)
+    phase = txn.phase("data-response")
+    detail = dict(phase.detail)
+    detail["latency_samples"] = txn.bytes[phase.first].gap_before
+    detail["ns"] = ctx.capture.ns(txn.bytes[phase.first].gap_before)
+    return _judge("W9", phase.detail["status"], detail, units="token value")
+
+
+def m_W12(ctx):
+    txn = ctx.write
+    if txn is None or txn.phase("data-response") is None:
+        return Result("W12", verdict=NO_DATA)
+    phase = txn.phase("data-response")
+    after = [b for b in txn.bytes if b.ordinal > phase.last]
+    clocks = 8 * len(after)
+    detail = {"clocks_after_response_token": clocks,
+              "bytes_after_response_token": len(after)}
+
+    # The busy release is a MISO rise inside the busy stretch. It is reported
+    # because the specification's clock requirement and the driver's own exit
+    # are anchored on different events, and conflating them would hide a gap.
+    busy = txn.phase("busy")
+    if busy is not None and after:
+        lo = txn.bytes[busy.first].first_rise
+        hi = txn.envelope.cs_rise or len(ctx.samples)
+        rises = [i for i, level in _edges_in(ctx.samples, ctx.chan.miso, lo, hi)
+                 if level == 1]
+        if rises:
+            release = rises[0]
+            detail["busy_release_sample"] = release
+            detail["clocks_after_busy_release"] = sum(
+                1 for b in txn.bytes for r in b.rises if r > release)
+    return _judge("W12", clocks, detail)
+
+
+def m_W13(ctx):
+    txn = ctx.write
+    if txn is None or txn.envelope.cs_rise is None or not txn.bytes:
+        return Result("W13", verdict=NO_DATA)
+    trailing_to_cs = txn.envelope.cs_rise - txn.bytes[-1].last_rise
+    detail = {"last_clock_to_cs_rise": trailing_to_cs,
+              "ns": ctx.capture.ns(trailing_to_cs)}
+    nxt = ctx.next_cs_fall(txn)
+    if nxt is not None:
+        detail["cs_rise_to_next_cs_fall"] = nxt - txn.envelope.cs_rise
+    return _judge("W13", trailing_to_cs, detail)
+
+
+MEASUREMENTS = [
+    m_R1, m_R2, m_R3, m_R4, m_R5, m_R6, m_R7, m_R8, m_R9, m_R10,
+    m_R11, m_R12, m_R13, m_R14, m_R15,
+    m_W1, m_W2, m_W3, m_W4, m_W5, m_W6, m_W7, m_W8, m_W9, m_W12, m_W13,
+]
+
+assert len(MEASUREMENTS) == 26, "the inventory is 26 rows: R1-R15 and W1-W9, W12, W13"
+
+
+def measure(decode_result, reference=None):
+    """Take every measurement this capture supports. Order is the inventory's."""
+    ctx = Context(decode_result, reference)
+    return [fn(ctx) for fn in MEASUREMENTS], ctx
+
+
+def check_relations(results):
+    """The claims that live BETWEEN measurements, which no row can hold alone."""
+    by_id = dict((r.id, r) for r in results)
+    out = []
+    for left, right, tol, why in RELATIONS:
+        a, b = by_id.get(left), by_id.get(right)
+        if a is None or b is None or a.value is None or b.value is None:
+            out.append({"pair": "%s vs %s" % (left, right), "verdict": NO_DATA,
+                        "why": why})
+            continue
+        if isinstance(a.value, bool) or isinstance(b.value, bool):
+            continue
+        delta = abs(a.value - b.value)
+        out.append({"pair": "%s vs %s" % (left, right), "delta": delta,
+                    "tolerance": tol, "why": why,
+                    "verdict": AS_REGISTERED if delta <= tol else DEPARTURE})
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Report
+# ---------------------------------------------------------------------------
+def print_preregistration(stream=sys.stdout):
+    print("THE PRE-REGISTRATION -- stated before any capture is opened\n",
+          file=stream)
+    for row in PREREGISTRATION:
+        mark = "  EXCLUDED  " if row.excluded else "  "
+        print("%s%-4s %-8s %s" % (mark, row.id, row.inventory, row.title),
+              file=stream)
+        print("        measures: %s" % row.measures, file=stream)
+        print("        expect:   %s   [%s]" % (row.expect, row.units), file=stream)
+        if row.sanity is not None:
+            print("        sanity:   %s" % row.sanity, file=stream)
+        print("        source:   %s" % row.source, file=stream)
+        print("        departure: %s" % row.departure, file=stream)
+        print("", file=stream)
+    print("REGISTERED RELATIONS", file=stream)
+    for left, right, tol, why in RELATIONS:
+        print("  %s = %s  (+/- %s)  -- %s" % (left, right, tol, why), file=stream)
+
+
+def report(results, ctx, relations, stream=sys.stdout, verbose=False):
+    cap = ctx.capture
+    print("measurements over %s" % cap.path, file=stream)
+    print("  sysclk %s, hp %s, arm %s" % (cap.sysclk or "?", cap.hp or "?",
+                                          ctx.arm or "(none stated)"), file=stream)
+    if ctx.reference is None:
+        print("  NO REFERENCE BLOCK SUPPLIED -- the payload limb of R9 and W5 "
+              "is UNKNOWN, not zero", file=stream)
+    print("", file=stream)
+    tally = {}
+    for result in results:
+        row = PREREG_BY_ID[result.id]
+        tally[result.verdict] = tally.get(result.verdict, 0) + 1
+        value = "--" if result.value is None else result.value
+        if isinstance(value, float):
+            value = "%.3f" % value
+        print("  %-4s %-14s %-22s %s" % (result.id, str(value), result.units,
+                                         result.verdict), file=stream)
+        print("       registered: %s" % row.expect, file=stream)
+        if result.note:
+            print("       note:       %s" % result.note, file=stream)
+        if verbose and result.detail:
+            for key in sorted(result.detail):
+                print("       %-24s %s" % (key, result.detail[key]), file=stream)
+        if result.verdict == DEPARTURE:
+            print("       DEPARTURE MEANS: %s" % row.departure, file=stream)
+        print("", file=stream)
+
+    print("  relations", file=stream)
+    for item in relations:
+        print("    %-14s %s%s" % (item["pair"], item["verdict"],
+                                  "" if "delta" not in item
+                                  else "  (delta %s, tolerance %s)"
+                                  % (item["delta"], item["tolerance"])),
+              file=stream)
+    print("", file=stream)
+    print("  " + ", ".join("%d %s" % (count, verdict)
+                           for verdict, count in sorted(tally.items())),
+          file=stream)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Take the twenty-six edge measurements over a .cap capture. "
+                    "Every one carries its pre-registration.")
+    parser.add_argument("capture", nargs="?", help="a verified .cap file")
+    parser.add_argument("--reference", help="the 512-byte block the transfer "
+                                            "should have carried, for the "
+                                            "payload limb of R9 and W5")
+    parser.add_argument("--preregistration", action="store_true",
+                        help="print the pre-registration table and exit")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--verbose", action="store_true",
+                        help="print every detail field")
+    args = parser.parse_args(argv)
+
+    if args.preregistration:
+        print_preregistration()
+        return 0
+    if not args.capture:
+        parser.error("a capture is required unless --preregistration is given")
+
+    reference = None
+    if args.reference:
+        with open(args.reference, "rb") as handle:
+            reference = handle.read()
+        if len(reference) != SECTOR_SIZE:
+            print("  REFUSED: reference block is %d bytes, expected %d"
+                  % (len(reference), SECTOR_SIZE), file=sys.stderr)
+            return 2
+
+    try:
+        decoded = cap_decode.decode_file(args.capture)
+    except cap_decode.DecodeError as exc:
+        print("  REFUSED: %s" % exc, file=sys.stderr)
+        return 2
+
+    results, ctx = measure(decoded, reference)
+    relations = check_relations(results)
+
+    if args.json:
+        print(json.dumps({
+            "capture": args.capture,
+            "preregistration": [row.as_dict() for row in PREREGISTRATION],
+            "results": [r.as_dict() for r in results],
+            "relations": relations,
+        }, indent=2, default=str))
+    else:
+        report(results, ctx, relations, verbose=args.verbose)
+
+    departures = [r for r in results
+                  if r.verdict in (DEPARTURE, SANITY_VIOLATION)]
+    return 1 if departures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
