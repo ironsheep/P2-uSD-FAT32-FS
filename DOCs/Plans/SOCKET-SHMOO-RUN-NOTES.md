@@ -20589,3 +20589,106 @@ step finding entirely at 350 MHz, and it now looks **sysclk-dependent** rather t
 
 **HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched, LBA 100_000 stamped,
 nothing written.
+
+# Session 130 — bench — 2026-08-28 — ✅ **STEP A REDUCED: FIVE OF SIX CELLS PASS FIELD-FOR-FIELD. NO PRE-REGISTERED STOP FIRED.** ⛔ **The sixth cell — the write-refused gate — is UNREADABLE, because no vehicle in this brief calls the counter.**
+
+⚠ **DISCLOSURE (central §6):** brief read before running. First run under the new evaluation shape —
+dispatched evaluators for whole-log reads, citations verified here by me.
+
+**Tree:** buildable `1dcddee` · ⛔ **driver MOVED `410e20e` → `ca8e1c4`** · roster `ca8e1c4` · scope
+**clean**. **Card verified `SN:$0000_0F14`** by identify before the first command (11.7 h had passed
+since the last confirmation, so the record was not trusted). All three runs terminated healthy —
+`Shutdown initiated: End marker detected`, no `: Timeout`.
+
+| run | wall time |
+|---|---|
+| identify | 12 s |
+| STD benchmark | **35 s** |
+| HS benchmark | **33 s** |
+| `SD_RT_speed_tests` | **21 s** |
+
+## ✅ THE CERTIFICATION CELLS, against the `ec92ebc` entry baseline
+
+| cell | baseline | measured | |
+|---|---|---|---|
+| STD arm | `arm=std` · 25_000 kHz · 15 rows | **all 15 rows `arm=std`, 25_000 kHz** | ✅ |
+| HS arm | `arm=hs_ok` · 43_750 kHz · 15 rows · zero declined/failed | **all 15 `arm=hs_ok`, 43_750 kHz, zero of both** | ✅ |
+| CRC, both arms | `crc_mismatch=0`, `crc_retries=0`, 30 rows | **30 of 30 rows 0/0**, checked individually | ✅ |
+| VERIFY | 8 of 8 matched | **8 verify operations, all "bytes match"** | ✅ |
+| `SD_RT_speed_tests` | 21 pass, 0 fail | **21/21**, per-test lines counted independently | ✅ |
+| write-refused = 0 | must read zero | ⛔ **UNREADABLE — see below** | ⛔ |
+
+⭐ **NO PRE-REGISTERED STOP FIRED.** No cell that was green at `ec92ebc` is red here. **The A0
+reorganization did not break the driver on the axes this run can see.**
+
+## ⛔⛔ THE ONE REAL FINDING: THE WRITE-REFUSED GATE CANNOT BE READ FROM THESE VEHICLES
+
+The brief makes it mandatory — *"`debugGetWriteRefusedCount()` MUST READ ZERO in every passing cell…
+State it explicitly even when it is zero — an unread counter and a zero counter are
+indistinguishable, and that trap scored 3019 mount failures as PASS once."*
+
+**It appears in none of the three logs.** Cause established from the tree, not guessed:
+
+```
+driver defines it        micro_sd_fat32_fs.spin2:3223
+only caller in the tree  src/regression-tests/SD_RT_v180_contract_tests.spin2:238-239
+SD_performance_benchmark.spin2   calls it 0 times
+SD_RT_speed_tests.spin2          calls it 0 times
+```
+
+⛔ **So the gate is unsatisfiable from the three commands the brief names** — not failed, *unreadable*.
+Per the brief's own reasoning I am **not** reporting it as zero. ⚠ This is the exact trap my own
+records already carry: the counter *"had NO caller; saying '0' would have been the
+health-gate-cannot-fail trap."* The caller it was given lives in a suite this brief does not run.
+
+**Recommendation, not a decision:** either add `SD_RT_v180_contract_tests` as a fourth command, or
+give the benchmark the call. **Which one is yours.**
+
+## ⛔ AND A FALSE FAIL I CAUGHT IN MY OWN INSTRUCTIONS — worth recording
+
+**Both benchmark evaluators returned `VERDICT: fail`**, citing a missing *"VERIFY tally reading 8 of 8
+matched"*. **That verdict is wrong, and the fault is mine.**
+
+```
+verify lines, STD arm : 4      verify lines, HS arm : 4      total: 8, all "bytes match"
+"8 of 8" as a printed string  : 0 occurrences, either arm
+"8 of 8" in six baseline logs : 0 occurrences, all six
+"8 of 8" in the instrument source : 0 occurrences
+```
+
+⭐ **The instrument has never printed such a line, in any build.** The baseline cell *"VERIFY 8 of 8
+matched"* is a **hand-tallied aggregate** — 4 verifies × 2 arms — and I wrote it into the evaluator
+contract as a literal line to find. They correctly reported it absent; **the cell itself is satisfied.**
+
+⚠ **Left unchecked this would have handed the container a PRE-REGISTERED STOP and launched a
+driver-attribution hunt for a defect that does not exist.** Recorded because it is the verification
+step earning its place on its first outing: the evaluator pattern produced a false FAIL and the
+*verify-the-citations* half caught it. Both halves are load-bearing.
+
+## Anomalies the full read surfaced — none blocking, several worth having
+
+1. ⭐ **The two log streams are not on one timeline.** `[SYSTEM] Download completed successfully` is
+   stamped **13:53:41.560**, but Cog0 program output — banner, `Mount time: 214.8 ms`,
+   `Volume: P2-BENCH` — runs **13:53:40.570 → 40.807**, about **1 s earlier**. The program cannot
+   execute before its download completes, so the SYSTEM and Cog0 streams buffer independently.
+   ⛔ **This campaign does a great deal of timing analysis from these transcripts — cross-stream
+   timestamp arithmetic is not safe.**
+2. ⭐ **`Mount time` understates time-to-ready by ~10 s, in every log.** After `Volume: P2-BENCH`
+   (40.807) the next Cog0 line, `Free: 59_635 MB (122_134_336 sectors)`, does not appear until
+   **50.970** — a **10.16 s** silent gap that the reported `Mount time: 214.8 ms` does not cover.
+   Systematic across all three runs (`215.3 ms` on the HS arm). Presumably `freeSpace()` walking the
+   FAT on a 58 GB volume, but **the transcript never says so.**
+3. ⭐ **One latency outlier, and it is isolated:** `file_write 4096` reads min **16_263** / avg
+   **31_658** / max **154_844** µs — a **9.5x** spread, against **1.4x** and **1.5x** on its 512 B and
+   32 KB neighbours. CRC clean on the row. **Unexplained; not attributed.**
+4. **Verify coverage is asymmetric.** All 8 verifies are *raw-level writes*. The three file-level
+   (handle API) writes carry **no** verify line, and **reads are never verified at all.** So the
+   "8 of 8" cell certifies the raw write path only — narrower than the phrase suggests.
+5. `SD_RT_speed_tests`: **high-speed state reverts between test 8 and test 10 with no logged action**
+   — test 8 shows HS active at 43_750_000 Hz, test 10 shows `HS active: 0` at 25_000_000 Hz, and
+   nothing between them records the transition. Both pass; flagged as a narrative gap.
+6. `SD_RT_speed_tests` test 18 enumerates hp in the order **7, 6, 5, 4, 14** — descending then a jump.
+   Cannot tell from the transcript whether curated or symptomatic.
+
+**HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched. The benchmark writes to
+its own scratch area; LBA 100_000's stamp was not the subject of this run.
