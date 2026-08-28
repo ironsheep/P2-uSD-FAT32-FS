@@ -1960,3 +1960,51 @@ rather than re-passing it.
 ⛔ **Do not continue into A2.** Hand the baton back to the container with the four channel results,
 the P54 control line, and the self-test count. The instrument work is next and it is the
 container's.
+
+---
+
+## 2k. ▶ RE-RUN §2j — the evidence is back. Socket is still empty. Then hand back.
+
+**Your 2j verdict stands; this is about the record, not the result.** You re-certified the wiring and
+then told us the fields to certify it against were gone. They are back — `efbce4f`.
+
+**What I broke and fixed:** `reportStub` is called from `runStubTest`, which IS this arm — not the
+capture path. My `d630162` gated it behind `NO_CAPTURE` and `RPT_STUB`, which removed the
+continuity arm's own per-channel evidence from the only arm that produces it, **including the line
+that reads "THIS PIN IS A FINDING"** — a failure limb, gated out of the arm that reaches it.
+
+Seven guards removed. Verified in the **preprocessed** `HARNESS_CONTINUITY` build, not assumed:
+`tgFollowed`, `tgQuiet`, `tgWrongPad`, `tgInverted`, `tgSilent`, `padTag` and the finding line are
+all present again. Cost **355 bytes**; the arm has **5_655 free** — your point exactly, the cut was
+never needed.
+
+### THE RUN — identical to §2j, socket still empty, no actuation needed
+
+```bash
+cd tools
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D HARNESS_CONTINUITY -t 120
+```
+
+⛔ **Confirm the socket is still empty before starting.** If a card went back in, ask for it out
+again — this arm drives P58 and only an empty socket leaves that line unowned.
+
+### WHAT MUST COME BACK — the fields §2j could not give
+
+| expected | count |
+|---|---|
+| `FOLLOWED   <<< the mapped pad` | **4** — one per source pin |
+| `quiet, as it must be` | **16** |
+| per-channel PASS verdicts | **4** |
+| **P54 hardware negative control, its own line** | **1** |
+| evaluator self-test | **9/9** |
+
+⭐ **This becomes the baseline a future re-certification diffs against** — which is the whole reason
+for the re-run. §2j's log was 8_297 bytes against the earlier 12_053; expect it back near 12_053.
+
+⚠ If any field is still missing, the guard removal was incomplete — report the field and its count
+rather than passing on the verdict alone. **A pass whose evidence cannot be shown is what we are
+fixing.**
+
+### THEN HAND BACK
+
+Do not continue into A2. The instrument work is the container's.
