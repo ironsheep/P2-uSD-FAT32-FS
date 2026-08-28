@@ -2813,3 +2813,93 @@ does not do** — the class the release gate exists for.
 
 ⛔ **LBA 100_000 holds `$AA`, not a position stamp.** Anything meaning the stamp runs `PATTERN_LBA`
 first. Card seated `$0000_0F14`, socket EDGE, wires untouched, nothing written since session 122.
+
+---
+
+# Container hand-back — 2026-08-29, session 102. STEP A, REDUCED. No card swap.
+
+**Bench is live and holds the card it last held. Nothing about the hardware changes for this run.**
+
+## Why this is much smaller than the Step A above, and that is not a shortcut
+
+Stephen re-scoped it today. **A0.4 was never the driver freeze**, and the old text made it one:
+five cards, both arms, the full parade. Sprint plan §11.3 settles the ordering — **a capture is
+EVIDENCE, not a certified artifact.** A capture stamped with a driver SHA is a permanent valid
+observation of that driver, so measuring a driver that later changes costs nothing: the early
+capture becomes the *before* limb of the comparison that proves a change worked. Freezing before
+measuring buys nothing and costs a certification cycle, because the measurements exist precisely to
+find the changes that would break the freeze.
+
+So the five-card parade moves to **step 6**, where it certifies a driver that has stopped moving.
+**This run answers one question only: did the A0 reorganization break the driver we are about to
+measure?** That is a real question — A0.2 moved 13 statements out of `readSector`'s timing window
+and gated 40 more, A0.3 removed the `keep_cs` fork and took EXPERIMENT 3 off the production write
+path, and the mint re-gated 24 methods.
+
+⭐ **The shape is Stephen's own, from the entry baseline:** *"a minimal certification of the driver …
+make sure that high performance runs and normal performance runs. If that all works with reads and
+writes, that's all we need."*
+
+## THE RUN — three commands, from `tools/`, on the card already seated
+
+```
+./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2
+./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D HIGH_SPEED
+./run_test.sh ../src/regression-tests/SD_RT_speed_tests.spin2
+```
+
+**Card: Gigastone Camera Plus 64GB `$0000_0F14`.** ⛔ **Confirm the seated PSN before the first
+command and stop if it is not that card** — do not substitute, ask. This is the same card the entry
+baseline ran on, which is what makes the before/after diff field-for-field with nothing to reason
+around. **No swap is wanted and none is authorized in this run.**
+
+## What this certifies, and against what
+
+The entry baseline at driver `ec92ebc` is the *before* limb. Compare cell by cell:
+
+| cell | entry baseline (`ec92ebc`) |
+|---|---|
+| STD arm | `arm=std` · **25_000 kHz** · 15 rows · exit 0 |
+| HS arm | `arm=hs_ok` · **43_750 kHz** · 15 rows · exit 0 · zero `hs_declined`, zero `hs_failed` |
+| CRC, both arms | `crc_mismatch=0` and `crc_retries=0` on **all 30 rows** |
+| VERIFY re-reads | **8 of 8 matched** |
+| `SD_RT_speed_tests` | **21 pass, 0 fail** |
+
+⛔ **PRE-REGISTERED STOP, UNCHANGED AND IT STILL BINDS.** A cell green there and red here has found
+a **real behavioural change** — something classified as instrumentation was not. **Capture and hand
+back. Do not diagnose past it and do not fix forward.** The attribution is the container's and it
+has the diff.
+
+## ⚠ THE TARGET MOVED THREE TIMES SINCE THE OLD BRIEF — this certifies `ca8e1c4` or later
+
+`d5ee20b`, `410e20e` and `ca8e1c4`, **not** `babd272`. The 30_448-byte figure in the older section
+is retired; do not diff against it.
+
+⭐⭐ **`410e20e` IS A BEHAVIOUR CHANGE AND IT HAS ITS OWN GATE.** It added two `E_BAD_CHAIN` refusal
+paths to `freeClusterChain()` (a link below `ROOT_CLUSTER`, and a 100_000 loop limit) and a
+**metadata-region write floor** to `writeSector()` — a filesystem-tier write below `vbr_sec` is now
+refused rather than performed. **`debugGetWriteRefusedCount()` must read ZERO in every passing
+cell.** A non-zero count is not a number to report and attribute later — it means the driver
+computed a write destination below the boot sector, and it is a **hand-back on the spot.**
+
+## HARVEST
+
+Per-arm SPI rate and arm tag; `crc_mismatch` and `crc_retries` on every row; the VERIFY re-read
+tally; `SD_RT_speed_tests` pass/fail; the write-refused count; and **each run's wall time**, because
+A0.2 moved thirteen statements out of a timing window and the price of that eradication is a number
+this campaign wants.
+
+⭐ **Log outcome discriminator:** `Shutdown initiated: End marker detected` = healthy;
+`: Timeout` = not. **Reaching `END_SESSION` is not the same as passing.**
+
+## While you run this, the container is building the export path
+
+Not a dependency in either direction. The instrument is growing a `.cap` export leg
+(`DOCs/Research/SD-CAP-FORMAT.md`) so that captures leave the P2 verified and analysis moves
+host-side. Nothing in this run touches the capture vehicle.
+
+## THEN HAND BACK
+
+Three transcripts, the table above filled in, and the write-refused count stated explicitly even if
+it is zero — ⛔ **an unread counter and a zero counter are indistinguishable, and that exact trap
+scored 3019 mount failures as PASS once.**
