@@ -21000,3 +21000,84 @@ stop **between** two well-formed records, at full cadence, preceded by a single 
 
 **HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched, **nothing written and
 no run taken this session.**
+
+# Session 135 — bench — 2026-08-28 — ⛔⛔ **A FALSE COMPLETION IN THE RUN HARNESS**, and ⛔ **the B limb's `sd.stop()` KILLS DEBUG OUTPUT MID-LINE — zero export lines.**
+
+**Tree:** buildable `ede4e2d` · driver `0511f6e` **unmoved** · roster `0511f6e` **unmoved** · scope
+**clean**. Card re-verified `SN:$0000_0F14`. Log `SD_bus_capture_260828-164309.log`, 162 lines,
+7 s run / 16 s wall.
+
+## ⛔⛔ FINDING 1 — `run_test.sh` REPORTED A CLEAN COMPLETION FOR A RUN THAT DIED MID-LINE
+
+It printed `RUN COMPLETED (END_SESSION, no error markers)`. **The target never emitted `END_SESSION`.**
+
+| log | Cog0 emitted `END_SES` | `[SYSTEM]` claimed detection | |
+|---|---|---|---|
+| ARM 1 (good export) | **1** | 1 | ✅ consistent |
+| A limb (hung, session 133) | 0 | 0 | ✅ consistent — timed out, correctly |
+| **B limb (this run)** | ⛔ **0** | ⛔ **1** | ⛔ **INCONSISTENT** |
+
+The last target line is **truncated mid-word**:
+
+```
+[16:43:09.037] Cog0    [export] driver stopped. One cog from h
+[16:43:09.037] [SYSTEM] End marker "END_SESSION" detected - initiating shutdown
+```
+
+⭐ **The matcher fired on a serial stream the log never rendered, and the run was scored green.**
+The plausible mechanism is that the matcher scans raw bytes while the log writer renders lines, so a
+burst can be matched and lost — **but I am not attributing it; the fact is the mismatch.**
+
+### ⚠ THIS DEFEATS THE DISCRIMINATOR THE BRIEF SPECIFIES, AND THE ONE I HAVE USED ALL DAY
+
+The stated rule is *"`Shutdown initiated: End marker detected` = healthy, `: Timeout` = not."*
+**This run satisfies that rule and is not healthy.** ⛔ Every "healthy" verdict I have reported today
+rests on a check that can produce a false green — **I am flagging my own standing method, not just
+this run.**
+
+**Proposed replacement, and it costs one grep:** a run is healthy only when the **target** emitted the
+marker *and* the harness matched it —
+
+```
+grep -c 'Cog0.*END_SES' <log>   >= 1     AND   'Shutdown initiated: End marker detected' present
+```
+
+⭐ On today's three logs that rule separates all three correctly, where the current rule mis-scores one.
+*(Note the target's line renders as `END_SES` in `SD_bus_capture` logs — the session-132 truncation —
+so the check must match that, not the full word.)*
+
+## ⛔ FINDING 2 — THE B LIMB: `sd.stop()` KILLS THE DEBUG CHANNEL
+
+```
+[export] stopping the SD worker cog BEFORE the export -- session 133 stalled
+[export] at line 13 with it running, and this is the B limb of that pair.
+[export] driver stopped. One cog from h        <-- OUTPUT DIES MID-WORD, HERE
+```
+
+**Zero `[[CAP-D]]` lines. No `[finish]` marker. The export emitted nothing at all.** Extractor:
+`no capture blocks found`, **exit 1**, no `.cap` — correct behaviour.
+
+⛔ **This is none of your three pre-registered outcomes.** They assumed the export would at least run;
+here **the reporting channel dies at the moment the worker cog is stopped**, one line into the export
+preamble. There is no gap pattern to compare against the A-limb signature, because no payload line
+was ever emitted.
+
+### Both limbs now fail, and they fail differently
+
+| limb | worker cog | result |
+|---|---|---|
+| **A** (session 133) | **alive** | 12 payload lines at full cadence, one 8x gap, then **294 s of silence**, timeout |
+| **B** (this run) | **stopped via `sd.stop()`** | **debug output dies mid-word at the stop call**, zero payload lines |
+
+⭐ **So the worker cog is implicated in both directions** — leaving it running stalls the export at line
+13; stopping it kills the channel the export travels on. **Not attributed further.**
+
+## Everything BEFORE the export was healthy — the capture itself is fine
+
+Both self-tests passed (analysis, and channel-identification 6/6 with three distinct answers).
+`endptr 229_376` full · `guard: intact` · **G5 PASS** · **G6 PASS** · G1 FAIL at **4_592** (expected
+4_736) · transaction 233_496 sysclks · burst 4_095 rises at 120_687..178_017 · `t_exit` **2_072**.
+`fixture ON THE WIRE: UNIFORM` with MISO 0 transitions, and the launch measurement correctly
+**refused** — consistent with session 120 on the all-zero `$5A5A` sector.
+
+**HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched.
