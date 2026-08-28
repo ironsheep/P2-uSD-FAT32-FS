@@ -18200,3 +18200,63 @@ no capture arm run, per the brief.
 | 7 | D3; empty-socket `E_BAD_RESPONSE` | open |
 
 **NEXT CARD: retain**
+
+## ⛔⛔ POST-ABORT RAW AUDIT — **THE MBR IS ZEROED.** Worse than VBR / FAT / root directory.
+
+Container asked for a raw-mode scan to record *"how the FAT32 structure broke — VBR, FAT, or root
+directory."* **Answer: none of those three. Sector 0 itself.**
+
+⭐ **Ran the READ-ONLY audit, not fsck, and the reason is load-bearing.** Both wrappers drive the
+same engine through `initCardOnly()` — so **the audit is equally raw and equally mount-free**, which
+is the exact property the container cited for fsck. The difference is that `startFsck` reaches
+`writeSectorRaw` (`isp_fsck_utility.spin2:553`) and `startAudit` does not. **The goal was to RECORD
+the damage; the repair tool would have overwritten the thing being recorded.**
+
+`SD_FAT32_audit`, 21:03:56, 3 s, `SD_FAT32_audit_260827-210356.log`, clean ASCII:
+
+```
+=== FAT32 Filesystem Audit ===
+Read-only -- nothing on this card is changed.
+Card: 122138624 sectors (59638 MB)
+ERROR: Invalid MBR signature (got $0, expected $AA55)
+FATAL: Cannot read filesystem geometry
+```
+
+| | |
+|---|---|
+| card responds | ✅ **122_138_624 sectors / 59_638 MB** — correct for this unit; the media is fine |
+| MBR signature | ⛔ **`$0000`, expected `$AA55`** |
+| geometry | ⛔ unreadable — the audit cannot proceed past sector 0 |
+
+### ⭐ WHEN it broke is constrained by the run itself
+
+**The volume was intact for the whole limb.** `SD_RT_cogcwd_tests` passed **1_510 cycles**, and it
+performs real directory operations that require a working filesystem. So the MBR was valid through
+cycle 1_510 and is zeroed now — the damage is at or near the **abort**, not spread through the run.
+
+⚠ **The abort was `pkill` on `run_stall_rate.sh` / `pnut-term-ts` at 21:02:13**, i.e. the P2 was cut
+off mid-operation. ⛔ **Whether that caused it, or merely exposed it, is NOT the bench's to say** —
+and note the suites in this limb (`multicog`, `cogcwd`) have no reason to write sector 0 at all.
+**Only a format writes the MBR.** Recorded as a fact with its timing bracket, unattributed.
+
+### ⛔ FSCK NOT RUN — and this is a §4.8 refusal, not an omission
+
+The container's instruction named `SD_FAT32_fsck.spin2`. **I did not run it**, on three grounds:
+
+1. **It writes.** `startFsck` reaches `writeSectorRaw`. Permission to *measure* is never permission
+   to *destroy*, and the card's current on-disk state **is** the evidence.
+2. ⭐ **This project has a recorded defect that fires in exactly this condition** —
+   *"No repair from a failed read: fsck wrote a root-dir FAT entry from a sector it had just
+   reported unreadable; printing an error is not handling it."* The MBR is returning `$0000` and is
+   reported unreadable. That is precisely the input that defect mishandles.
+3. **The overlay bars fsck-as-reflex** until the two 2026-08-21 `isp_fsck_utility` defects are fixed.
+
+⭐ **The container's stated goal is already met** by the read-only audit: the structure's failure
+point is recorded, precisely, without altering it. **Running fsck is a separate, destructive
+decision — it needs an explicit call, and the card is now evidence.**
+
+⚠ **The card is UNMOUNTABLE and must not be reformatted** until someone decides this evidence is
+spent. It is `$0000_0F14`, the violet Camera Plus 64GB — a **catalogued, formattable** unit, so
+nothing structural prevents recovery later.
+
+**NEXT CARD: retain**
