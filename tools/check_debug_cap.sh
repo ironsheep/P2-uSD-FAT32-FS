@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# check_debug_cap.sh -- fail the build when a vehicle's DEBUG data exceeds the P2's cap.
+#
+# WHY THIS EXISTS.  On 2026-08-27 commit 42b0caa took diagnostic-tests/SD_bus_capture.spin2
+# from 14_370 bytes of DEBUG data to 17_821, past the 16_384 cap.  Over the cap the debug
+# subsystem is dead at load, so the program prints NOTHING -- not even a banner that
+# precedes every other statement.  pnut-ts emits no error and no warning.
+#
+# The bench lost an evening to it.  It excluded, correctly and mechanically, that the
+# define reached the compiler, that the arms built differently, that the clock and baud
+# were right, and that the file was clean and committed.  None of those can see this.
+# The only symptom is a mute board, which is indistinguishable from dead hardware.
+#
+# HOW IT WORKS, and it is deliberately dumb: build once without -d, once with -d, and
+# subtract.  The difference IS the DEBUG data.  No parsing, no heuristics, nothing that
+# can drift away from what the compiler actually did.
+#
+# ⚠ The cap counts debug() FORMAT STRINGS across the whole program, plus per-statement
+# overhead.  It does NOT count DAT strings.  A module compiled with DEBUG_MASK = 0
+# contributes nothing -- verified 2026-08-27: a bare vehicle and a vehicle including the
+# whole driver both measure 2_945 bytes, which is fixed subsystem overhead.
+#
+# Usage:
+#   ./check_debug_cap.sh                       # every vehicle in the built-in roster
+#   ./check_debug_cap.sh <file.spin2> [arm...] # one file, optionally specific -D arms
+#
+# Exit 0 = every arm under the cap.  Exit 1 = at least one arm over.
+
+set -u
+cd "$(dirname "$0")/.." || exit 1
+
+CAP=16384
+WARN_MARGIN=1024          # a pass with less headroom than this is reported as THIN
+# pnut-ts needs RELATIVE include paths, and we compile from the vehicle's own
+# directory, so the prefix has to be computed per file rather than fixed.
+rel_inc() {                        # rel_inc <dir-of-vehicle>
+    local d="$1" up=""
+    while [ "$d" != "." ] && [ -n "$d" ]; do up="../$up"; d="$(dirname "$d")"; done
+    echo "-I ${up}src -I ${up}src/UTILS -I ${up}src/DEMO -I ${up}src/regression-tests"
+}
+fail=0; thin=0
+
+measure() {                        # measure <file> <arm-defines...>
+    local f="$1"; shift
+    local arm="$*"
+    local base n d inc
+    base="${f%.spin2}"
+    inc="$(rel_inc "$(dirname "$f")")"
+    ( cd "$(dirname "$f")" && timeout 300 pnut-ts -q $arm $inc "$(basename "$f")" ) >/dev/null 2>&1 || { echo "COMPILE_FAIL"; return; }
+    n=$(stat -c %s "$base.bin" 2>/dev/null || stat -f %z "$base.bin")
+    ( cd "$(dirname "$f")" && timeout 300 pnut-ts -q -d $arm $inc "$(basename "$f")" ) >/dev/null 2>&1 || { echo "COMPILE_FAIL"; return; }
+    d=$(stat -c %s "$base.bin" 2>/dev/null || stat -f %z "$base.bin")
+    echo $(( d - n ))
+}
+
+check_file() {                     # check_file <file> [arms...]
+    local f="$1"; shift
+    local arms=("$@")
+    [ ${#arms[@]} -eq 0 ] && arms=("")
+    echo "== $f"
+    for a in "${arms[@]}"; do
+        local label="${a:-(no define)}"
+        local dbg; dbg=$(measure "$f" $a)
+        if [ "$dbg" = "COMPILE_FAIL" ]; then
+            printf "   %-34s COMPILE FAILED\n" "$label"; fail=1; continue
+        fi
+        if [ "$dbg" -gt "$CAP" ]; then
+            printf "   %-34s %6s  OVER CAP by %s -- THIS BUILD WILL PRINT NOTHING\n" "$label" "$dbg" "$((dbg-CAP))"
+            fail=1
+        elif [ $((CAP-dbg)) -lt "$WARN_MARGIN" ]; then
+            printf "   %-34s %6s  ok but THIN -- only %s bytes of headroom\n" "$label" "$dbg" "$((CAP-dbg))"
+            thin=1
+        else
+            printf "   %-34s %6s  ok (%s free)\n" "$label" "$dbg" "$((CAP-dbg))"
+        fi
+    done
+}
+
+if [ $# -ge 1 ]; then
+    f="$1"; shift
+    check_file "$f" "$@"
+else
+    # roster: the vehicles whose arms have actually bitten us, with every arm they carry
+    check_file diagnostic-tests/SD_bus_capture.spin2 \
+        "" "-D HARNESS_CONTINUITY" "-D CERTIFY_ROUTING" "-D WRONG_BASE" "-D G9_COUNTER"
+fi
+
+echo
+if [ "$fail" -ne 0 ]; then
+    echo "RESULT: FAIL -- at least one arm exceeds the ${CAP}-byte DEBUG cap."
+    echo "        Such a build produces NO debug output at all, which on hardware"
+    echo "        looks exactly like a dead board. Gate debug call sites behind the"
+    echo "        arm that needs them; do not delete diagnostics."
+    exit 1
+fi
+[ "$thin" -ne 0 ] && echo "RESULT: PASS, with thin margins noted above."
+[ "$thin" -eq 0 ] && echo "RESULT: PASS -- every arm has headroom."
+exit 0
