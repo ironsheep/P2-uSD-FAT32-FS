@@ -1,4 +1,15 @@
 #!/usr/bin/env bash
+# *** RUN ONE INSTANCE AT A TIME. *** Two concurrent runs race over pnut-ts's __pre
+# intermediate and silently corrupt each other's record counts. Reported 2026-08-28 by the
+# agent that built the export arm, after it cost that agent a whole sweep. The output looks
+# ordinary when this happens, which is what makes it worth a banner rather than a comment.
+#
+# *** THE ROSTER BELOW IS ENUMERATED, AND THAT IS A KNOWN DEFECT. *** Three separate agents
+# reported an arm missing from it -- P62_PROBE, then EXPORT_CAP and CERT_EXPORT -- each having
+# to measure by hand instead. Every one of them was correct and none could fix it, because
+# tools/ was outside their scope. An arm absent from this roster is measured by NOTHING, and a
+# later edit can push it past the cap with no gate to notice. The repair is to DERIVE the arm
+# list from the vehicle's own arm-selection symbols rather than restate it here; punch-listed.
 # check_debug_cap.sh -- fail the build when a vehicle's DEBUG data exceeds the P2's cap.
 #
 # WHY THIS EXISTS.  On 2026-08-27 commit 42b0caa took diagnostic-tests/SD_bus_capture.spin2
@@ -143,7 +154,8 @@ else
     # arm left in a roster measures the plain build twice and reports it as coverage.
     check_file diagnostic-tests/SD_bus_capture.spin2 \
         "" "-D HARNESS_CONTINUITY" "-D WRONG_BASE" "-D G9_COUNTER" \
-        "-D ARM_AT_BURST" "-D PATTERN_LBA" "-D MINIMAL"
+        "-D ARM_AT_BURST" "-D PATTERN_LBA" "-D MINIMAL" \
+        "-D P62_PROBE" "-D EXPORT_CAP" "-D CERT_EXPORT"
 fi
 
 echo

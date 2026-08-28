@@ -105,6 +105,15 @@ reversal — and **`CRC_BASE_512` is the engine's output over 512 ZERO BYTES, so
 LENGTH-SPECIFIC.** A per-line checksum over 96 bytes would need its own constant, and the final short
 line would need a third.
 
+⛔ **AND THE LENGTH-SPECIFIC CONSTANT IS THE SECOND OBSTACLE, NOT THE FIRST.** An earlier draft of
+this section argued only from it, which invites the reader to go looking for a cleverer
+compensation. There is none, and the driver's own constant says why: `$8408` is documented in that
+source as *"CRC-16-CCITT in LSB-first (reflected) form"*. **The engine consumes each byte
+LSB-first; CRC-16/CCITT-FALSE consumes it MSB-first.** They are therefore *different functions of
+the same data*, not one function wearing a different output transform — so **no XOR-and-reverse
+relates them at any length.** A producer that wants the named standard computes it, in software or
+from a table. It does not adapt the engine.
+
 **So the format specifies the result, never the mechanism.** A producer may use the hardware engine
 with whatever compensation makes it match, or a software loop, or a table — that is an
 implementation choice. What it may not do is define the wire value as an artefact of one part's
