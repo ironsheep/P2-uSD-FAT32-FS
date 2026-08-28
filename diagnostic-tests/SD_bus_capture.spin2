@@ -169,6 +169,10 @@
 ''                      visible in the payload. *** THIS ARM WRITES TO THE CARD. ***
 ''   -D PATTERN_AA      write $AA x 512 first. Preserves launchDelayAuto()'s certified 2:1
 ''                      forced-signature gate (design 11.6.1 gate 2). *** ALSO WRITES. ***
+''   -D ARM_AT_BURST    delay the window by 96_217 sysclks after the arming CS fall, so a
+''                      SHORT window lands ON the data burst (samples 104_418..161_748) instead
+''                      of at the head of the transaction. The placement knob the archive
+''                      comparisons have always needed. Pairs with -D LEGACY_CHUNK.
 ''   -D LEGACY_CHUNK    *** CONTROL ARM, NOT A MEASUREMENT ARM. *** Restores CAP_CHUNK_MAX to
 ''                      65_535 = $FFFF, the PERPETUAL encoding whose chain collapse was fixed
 ''                      in f602e05. Reproduces the capture conditions every ARCHIVED figure
@@ -778,6 +782,27 @@ CON ' ---- Streamer capture configuration ----
     GUARD_SIZE     = 64                         ' CAP_SENTINEL bytes after the DMA target
     CAP_WAIT_MS    = 4_000                      ' longest wait for the capture cog to report done
 
+    ' *** WINDOW PLACEMENT: how long to wait AFTER the arming CS fall before opening. ***
+    ' Every arm so far opens ON the CS fall, which puts the window at the head of the
+    ' transaction. That is right for framing and wrong for anything that lives in the data
+    ' burst, and it is why the LEGACY_CHUNK control could not decide the grid question: its
+    ' short window landed at 3.8-18.9 % of the transaction while the burst sits at 48.1-74.4 %,
+    ' missing it by 63_365 sysclks.
+    '
+    ' Burst coordinates are established from five full-depth runs -- samples 104_418..161_748
+    ' against a 216_472-sysclk transaction -- so a delay of ~96_217 after the fall opens the
+    ' window right at the burst start. ARM_AT_BURST is that number, and it is DERIVED FROM
+    ' MEASUREMENT rather than guessed.
+    '
+    ' *** IT ALSO GIVES THE CAMPAIGN THE PLACEMENT KNOB IT HAS BEEN MISSING. *** The archive's
+    ' captures opened 58.5 % into the read; nothing we ship could reproduce that until now,
+    ' which is why archive comparisons have had an uncontrolled variable in them all along.
+#ifdef ARM_AT_BURST
+    ARM_DELAY      = 96_217
+#else
+    ARM_DELAY      = 0
+#endif
+
     ' Reduced event stream. One long per event: (sampleIdx << 8) | maskedNibble.
     ' 229_375 needs 18 bits, plus 8 for the state -- 26 bits, comfortably inside a long.
     ' 294_911, the widest index the certify arm's buffer can name, needs 19 -- 27 bits, and
@@ -1255,7 +1280,16 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
 
     debug(" ")
     debug(zstr_(@pz011))
-    reportGate(@nmG1, sckRises == G1_EXPECTED_RISES)
+    ' *** THE SUMMARY MUST NOT CONTRADICT THE LEDGER. ***
+    ' This printed a bare pass/fail from the rise count alone, so on a short capture the
+    ' ledger correctly read NOT-TESTED while the summary above it still said FAIL -- and a
+    ' transcript grepped for FAIL would misreport a coverage gap as a driver finding. Found
+    ' by the bench on the LEGACY_CHUNK control, 2026-08-28. The ledger is authoritative, so
+    ' the summary now defers to it rather than recomputing a verdict of its own.
+    if capDepthShort
+        debug("    ", zstr_(@nmG1), ": NOT-TESTED -- capture short of its declared depth")
+    else
+        reportGate(@nmG1, sckRises == G1_EXPECTED_RISES)
     debug("      G1 measured ", udec_(sckRises), " SCK rises between CS fall and CS rise;", ...
           " expected ", udec_(G1_EXPECTED_RISES))
 #ifdef WRONG_BASE
@@ -1847,7 +1881,16 @@ PRI captureCog(pBuf, nSamples, pEvents, pCtl) | mode, chunkCnt, remaining, tmp, 
               WRLONG    tmp, addrTmp
               JMP       #.finish
 
-.gotcs        MOV       remaining, nSamples
+.gotcs
+#ifdef ARM_AT_BURST
+              '  *** DELIBERATE DELAY BETWEEN THE ARMING FALL AND THE WINDOW OPENING. ***
+              '  Compiled in only under ARM_AT_BURST so every other arm is byte-identical and
+              '  no existing measurement moves. WAITX is exact and adds no jitter; T0 is still
+              '  stamped immediately after XINIT, so the placement report stays truthful.
+              MOV       tmp, ##ARM_DELAY
+              WAITX     tmp
+#endif
+              MOV       remaining, nSamples
               MOV       chunkCnt, remaining
               FLE       chunkCnt, ##CAP_CHUNK_MAX
               MOV       tmp, mode

@@ -139,7 +139,7 @@ else
     # roster: the vehicles whose arms have actually bitten us, with every arm they carry
     check_file diagnostic-tests/SD_bus_capture.spin2 \
         "" "-D HARNESS_CONTINUITY" "-D CERTIFY_ROUTING" "-D WRONG_BASE" "-D G9_COUNTER" \
-        "-D LEGACY_CHUNK"
+        "-D LEGACY_CHUNK" "-D ARM_AT_BURST"
 fi
 
 echo
