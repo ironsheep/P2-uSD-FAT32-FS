@@ -18965,3 +18965,82 @@ inspection) · ⭐ **all-zero sector (this session — stamping changed nothing)
 now positively supported by `MINIMAL`.
 
 **NEXT CARD: retain** *(LBA 100_000 now holds a position-stamped sector, not zeros)*
+
+---
+
+# Session 110 — bench — 2026-08-28 — ⭐⭐ 3d: **PLAIN ARM COMPLETES.** But `CERTIFY_ROUTING` still hangs at the SAME size — so size is exonerated for it.
+
+Buildable `a49c518`; driver `410e20e`; roster `1af7f0d`. Clean. Card `$0000_0F14` (violet Camera
+Plus 64GB) re-identified. Cap gate **PASS, every arm** at the corrected 13_332 threshold.
+
+⭐ **The prose-pooling fix works.** Every arm dropped hard — plain and `CERTIFY_ROUTING` both
+15_347/15_737 → **9_106** (4_226 free), `WRONG_BASE` → 8_719, `HARNESS_CONTINUITY` → 7_389,
+`G9_COUNTER` → 6_811.
+
+## ✅ THE PLAIN ARM NOW COMPLETES — first end-to-end run of A2.2
+
+`exit 0` · **`END_SESSION` reached** · **8 seconds** · 10_928 B.
+
+**Complete gate ledger — nothing silently absent:**
+
+| gate | result |
+|---|---|
+| G1 known answer | ⛔ **FAIL** — 144 SCK rises vs 4_736 expected |
+| **G5 decode round-trip** | ✅ **PASS** — command frame decodes at byte 1 from CS |
+| G6 XCONT chain seams | **NOT-TESTED this run — a coverage gap, not a pass** |
+| G2, G3, G4, G7, G8, G9 | `N/A on this arm — cannot test by construction` |
+
+**Harvest:** transaction **227_048 sysclks (648 µs)** · capture **32_864 sysclks (93 µs)** · closed
+**186_012 sysclks early** · R1 **1_200 sysclks** · 145 rises in window / **144 in CS** · `t_entry`
+**1_750 (125 bit cells + 0)** · `t_exit` **1_596 (114 bit cells + 0)** · **15 seams** · 18 bytes
+framed, 96 retained.
+
+⚠ **G1 and M1 fail as pre-registered, and that is not a new fault** — the container and I both
+established the constraint is the **window** (93 µs against a 648 µs transaction, **14 % coverage**),
+routed to A2.4. **M1: `REFUSING TO MEASURE` — still UNEVALUABLE, still not missed.**
+
+## ⛔⛔ `CERTIFY_ROUTING` STILL HANGS — AND SIZE IS NOW EXONERATED FOR IT
+
+`exit 3` · **`END_SESSION` 0** · full 180 s · 4_113 B.
+
+⭐⭐ **THE DISCRIMINATOR: both arms compile to the IDENTICAL DEBUG footprint.**
+
+| | plain | `CERTIFY_ROUTING` |
+|---|---|---|
+| DEBUG data | **9_106** | **9_106** — identical |
+| headroom | **4_226** | **4_226** — identical |
+| outcome | ✅ completes, 8 s | ⛔ hangs, 180 s |
+
+**Same size, opposite outcomes.** ⛔ **The `CERTIFY_ROUTING` hang is therefore NOT the DEBUG cap** —
+it is a second, independent fault, exactly as suspected in session 107 but now positively
+discriminated rather than inferred.
+
+**It stops at the identical statement boundary as in session 108:**
+
+```
+>>> SELF-TEST PASSED. Both limbs measured…      <- passes
+card up. hp=7  spi=25_000 kHz                   <- reached
+warm-up read OK -- …NOT the first after init    <- LAST LINE
+                                                <- WINDOW PLACEMENT never printed
+```
+
+Self-test passes **both** limbs on this arm now (limb 2 present, unlike session 108 where it was
+missing) — so the arm is self-tested and still dies after the warm-up read.
+
+### The one structural difference between the arms, offered as fact not mechanism
+
+| | plain | `CERTIFY_ROUTING` |
+|---|---|---|
+| pin mode | 8-pin | ⭐ **16-pin, P48..P63** |
+| samples | 229_376 | **147_456** |
+| **buffer** | 229_376 B | ⭐ **294_912 B** (+65_536) |
+| window | 229_376 sysclks (655 µs) | 147_456 sysclks (421 µs) |
+| mode word | `$E0E6_0000` | `$F0E0_0000` |
+| binary | 373_538 B of 524_288 hub | **375_774 B of 524_288 hub** |
+
+⛔ **Not proposed as the cause.** Recorded because it is the only structural axis on which the two
+arms differ while their DEBUG footprints are identical.
+
+**A2.3 mirror-vs-direct: STILL NEVER RUN.** G3 remains unmeasured on both arms.
+
+**NEXT CARD: retain**
