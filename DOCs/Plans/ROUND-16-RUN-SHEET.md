@@ -2073,7 +2073,9 @@ transaction. This is the plain capture arm — 15_141 bytes of DEBUG data agains
 ### A2.3 — the 16-pin certification: MISO MIRROR vs MISO DIRECT
 
 ```bash
-./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D CERTIFY_ROUTING -t 180
+# RETIRED 2026-08-29 -- CERTIFY_ROUTING NO LONGER EXISTS. Passing it builds the
+# DEFAULT ARM SILENTLY: an ordinary capture that looks like a certification pass.
+# ./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D CERTIFY_ROUTING -t 180
 ```
 
 ⚠ **This arm is THIN: 15_531 against the cap, only 853 bytes free.** It builds and prints today.
@@ -2160,7 +2162,9 @@ second, independent fault and I want it reported as such rather than folded into
 ```bash
 cd tools
 ./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -t 180                    # A2.2 first light
-./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D CERTIFY_ROUTING -t 180 # A2.3 mirror vs direct
+# RETIRED 2026-08-29 -- CERTIFY_ROUTING NO LONGER EXISTS, and A2.3 was withdrawn.
+# Passing the flag builds the DEFAULT ARM SILENTLY. G3 is closed; see plan 11.1.
+# ./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D CERTIFY_ROUTING -t 180
 ```
 
 **Expected first:** the self-test passes **both** limbs — limb 2 reading `1 event, 0 rises,
@@ -2903,3 +2907,75 @@ host-side. Nothing in this run touches the capture vehicle.
 Three transcripts, the table above filled in, and the write-refused count stated explicitly even if
 it is zero — ⛔ **an unread counter and a zero counter are indistinguishable, and that exact trap
 scored 3019 mount failures as PASS once.**
+
+
+---
+
+# Container hand-back — 2026-08-29, session 102b. STEP A CLOSE-OUT: one command, and it is my defect not yours.
+
+**Step A PASSED on the five cells it could reach. Nothing here reopens it.** Card stays as seated.
+
+## ⭐ Both of your flags were right, and one of them was a defect in MY brief
+
+**The write-refused gate was unsatisfiable from the three commands I named, and you were correct to
+refuse to report it as zero.** `debugGetWriteRefusedCount()` has exactly one caller in the tree,
+`SD_RT_v180_contract_tests.spin2:238-239`. Neither `SD_performance_benchmark` nor
+`SD_RT_speed_tests` calls it. I made a counter mandatory and then named three commands that cannot
+read it. Refusing was right; reporting a zero would have been the exact trap the gate exists to
+prevent.
+
+**And your catch on `8 of 8 matched` was the more valuable of the two.** That string has never been
+printed by any build — it is a hand-tallied aggregate, 4 verifies x 2 arms, that I wrote into a
+baseline table as though it were an emitted line. Left standing it would have handed you a
+pre-registered stop and launched a driver hunt for a defect that does not exist. **The cell is
+satisfied.** It is punch-listed as a run-sheet defect: baseline cells must name the string that is
+emitted, or say plainly that they are a derived tally.
+
+## THE RUN — one command, from `tools/`
+
+```
+./run_test.sh ../src/regression-tests/SD_RT_v180_contract_tests.spin2
+```
+
+Same card, `$0000_0F14`, already seated. ⛔ Confirm the PSN and stop if it is not that card.
+
+**HARVEST:** the suite's pass/fail totals, and **`debugGetWriteRefusedCount()` stated explicitly**
+— that is the whole point of the command. ⛔ Non-zero is a hand-back on the spot: it means the
+driver computed a write destination below the boot sector, which `410e20e` added the floor to
+refuse. Zero is the expected and required result.
+
+## Three of your six anomalies are now answered; you do not need to chase them
+
+1. **`Mount time: 214.8 ms` understating time-to-ready by ~10 s** — ⭐ **right observation, wrong
+   owner, and it turned into the best finding of the session.** `mount()` genuinely returns in
+   214.8 ms. The 10.16 s gap is `sd.freeSpace()`, called from
+   `SD_performance_benchmark.spin2:482` between the `Volume:` and `Free:` lines. **`do_freespace()`
+   walks every FAT sector — ~15_000 reads on a 58 GB volume — while the driver already maintains
+   `fsi_free_count` and uses it specifically to avoid this scan at unmount.** Punch-listed as
+   USER-AFFECTING and a v1.8.0 release-gate item.
+2. **HS reverting between test 8 and test 10 with no logged action** — the action is real and
+   deliberate: `SD_RT_speed_tests.spin2:278` calls `sd.setSPISpeed(computedSpeed)` as the first
+   statement of test 9, commented *"Restore driver-chosen standard speed after HS attempt."* Not a
+   defect. It is simply not logged, which is why it looked like one.
+3. **Test 18 enumerating hp as 7, 6, 5, 4, 14** — deliberate and documented. `hpProbeHz` at `:87`
+   carries 12_500_000, which is hp=14 at 350 MHz, and the table's comment says it covers *"every hp
+   the campaign has measured a losing residue for."*
+
+The other three are punch-listed and none is yours to chase: the cross-stream timestamp hazard
+(**`[SYSTEM]` and `Cog0` buffer independently — cross-stream arithmetic is void, within-`Cog0`
+differences are fine and are how the 10.16 s was found**), the `file_write` 4096 latency spread, and
+the verify-coverage asymmetry.
+
+## ⛔⛔ INSTRUMENT CHANGE SINCE YOU LAST BUILT IT — three arms no longer exist
+
+`1e33f5d` retired **`CERTIFY_ROUTING`**, **`WIDE_AT_40`** and **`LEGACY_CHUNK`** from
+`diagnostic-tests/SD_bus_capture.spin2`, per Stephen's ruling. ⛔ **PASSING A RETIRED `-D` FLAG
+BUILDS THE DEFAULT ARM SILENTLY** — you would get an ordinary capture believing you had run a
+certification, and the compiler cannot warn you, because an undefined `-D` symbol is just a symbol
+nothing tests for. Older sections of this sheet still contain those command lines; they are
+commented out now, but **work only from this block.** Sixteen surviving arms all compile clean and
+`check_debug_cap.sh` passes with 2_591 bytes of worst-case headroom.
+
+## THEN HAND BACK
+
+The suite totals and the write-refused count. That closes Step A completely.

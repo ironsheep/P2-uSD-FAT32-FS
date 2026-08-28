@@ -62,7 +62,7 @@ The file is built and run like any other test in this repository, from the `tool
 ```
 cd tools
 ./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2
-./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D CERTIFY_ROUTING
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D PATTERN_LBA
 ./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D PATTERN_LBA -D WRITE_CAPTURE
 ```
 
@@ -83,7 +83,14 @@ of identical size.
 | `-D PATTERN_AA` | Writes `$AA` × 512 first. Preserves an older forced-signature gate. **Also writes.** |
 | `-D PROBE_MBR` | Reads sector 0 instead of the default probe sector. Read-only. |
 | `-D WRITE_CAPTURE` | Spends the capture window on the **write** rather than the read-back. Requires a `PATTERN_*` arm. |
-| `-D CERTIFY_ROUTING` | 16-pin certification pass at base 48 (P48..P63): landing pad **and** its source pin in one capture, so mirror-versus-direct is a within-capture differential. |
+| `-D G9_COUNTER` | **No capture.** Silicon edge counters cross-check the landing pads on a mechanism that shares nothing with the streamer. |
+> **Retired 2026-08-29: `CERTIFY_ROUTING`, `WIDE_AT_40` and `LEGACY_CHUNK`.** 16-pin capture is gone
+> from the instrument, and with it the arm that certified mirror against source in one window. If you
+> are working from an older note that names any of those three, **the flag no longer exists and
+> passing it builds the DEFAULT ARM SILENTLY** — you would get an ordinary capture believing you had
+> run a certification. The compiler cannot warn you: an undefined `-D` symbol is simply a symbol
+> nothing tests for. See §G3 in the gate table for what replaced the certification.
+
 | `-D WRONG_BASE` | Captures at base 40 (P40..P47), where nothing of ours lives. **The detection path must fail here.** A pass means every green result is vacuous. |
 | `-D G9_COUNTER` | **No capture.** A silicon edge counter on P52 reading P51, plus a control on P53 reading P50. A cross-check on a mechanism that is not the streamer. |
 | `-D HARNESS_CONTINUITY` | **No card seated, no capture, no card operation of any kind.** Drives each bus pin one at a time and asserts that exactly the mapped landing pad follows. See §3.6. |
@@ -100,7 +107,6 @@ pairing where one of the two requests would otherwise be silently discarded:
 |---|---|
 | `HARNESS_CONTINUITY` + any capture arm, or + `G9_COUNTER` | The continuity arm runs with an **empty socket** and drives the bus, MISO included. Every other arm needs a seated card and a live transaction. Together, one request always loses — and the losing one would be driving MISO into a card that is driving it back. |
 | `G9_COUNTER` + any capture arm | Pin geometry. A smart pin's input selector reaches only relative −3..+3, so the only pins that can observe the SCK landing pad P51 are P48, P49, P50, P52, P53 and P54. P48–P51 *are* the harness; P52, P53 and P54 are all inside the 8-pin capture window P48..P55. **There is no pin that can observe P51 and stay outside the capture window.** |
-| `CERTIFY_ROUTING` + `WRONG_BASE` | At base 40 the source pins fall outside the 16-pin window, so the pad-versus-source comparison would be silently *unmeasurable* rather than visibly wrong. |
 | `PATTERN_LBA` + `PATTERN_AA` | Two different patterns written to the same sector; whichever ran last would silently decide the reference. |
 | `WRITE_CAPTURE` with no `PATTERN_*` | There is no write transaction to capture. |
 
@@ -250,7 +256,7 @@ A procedure with no stated failure mode is decoration. Each row below is a check
 | Startup self-test, continuity arm | The verdict evaluator classifies hand-built OPEN / SWAP / SHORT / STUCK vectors correctly | *"CONTINUITY SELF-TEST FAILED"* and the arm refuses to run. An inverted comparison otherwise passes a green bench run in silence. |
 | **G1** — reproduce the known answer | 4,736 SCK rises between the CS fall and the CS rise, for one 512-byte sector read | Any other count. Either the channel map is wrong, the window is misplaced, or the transaction genuinely differs. **Not yet run on this rig.** |
 | **G2** — stub transparency | `-D HARNESS_CONTINUITY`, empty socket: four PASS verdicts plus an OPEN on the negative control | Any verdict other than PASS on a real stub, or anything other than OPEN on the control. See §3.6. **Not yet run.** |
-| **G3** — mirror ≡ direct | `-D CERTIFY_ROUTING`: each landing pad's edges track its source pin's edges by a constant offset. **CS is the reference** — the only signal with no smart pin at either end, so pad and source are both always clean and their difference *is* the stub delay | A varying or absent offset. **Not yet run.** |
+| **G3** — mirror ≡ direct | **Closed, in two halves.** *Completeness* is served by smart-pin counters observing the source pins through the input selector, compared against the mirrors' captured edge counts — a standing check on every capture, not a one-off. *Delay* is closed by arithmetic: a 4-inch stub is ~500–600 ps one way against a 2.857 ns sysclk at 350 MHz, which is 0.21 samples, and it is common-mode across four matched stubs so it cancels in every differential | A source-versus-mirror edge-count disagreement on any channel. |
 | **G4** — a wrong base must FAIL | `-D WRONG_BASE`: G1 must **fail** | G1 *passing* at base 40. Then every green result from this instrument is meaningless. **G4 is only interpretable if the no-flag arm passed from the same seating** — a broken instrument fails at every base. **Not yet run.** |
 | **G5** — decode round-trip | The expected command frame appears within the first 24 decoded bytes | *"the expected command frame … is NOT in the first 24 decoded bytes"* — either the channel map is wrong or the framing origin is not CS. **Not yet run.** |
 | **G6** — `XCONT` seamlessness | At every chunk boundary inside the located burst, the SCK half-period either side is still hp | A break in the SCK grid at a boundary; or *"NOT TESTABLE"* if no burst was located. **Not yet run.** |
