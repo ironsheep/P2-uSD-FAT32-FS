@@ -1891,3 +1891,72 @@ in limb B is still a wire effect, and it is the outcome the pass/fail column wou
 ⭐ **New this run:** `debugGetWriteRefusedCount()` must read **0**. Non-zero means the driver
 computed a write destination below the volume boot sector — the metadata-region floor added in
 `410e20e` — and that is a stop-and-report, not a wire question.
+
+---
+
+## 2j. ▶ RE-CERTIFY THE WIRING — A1.1 again, CARD OUT. Then hand back.
+
+**Stephen, 2026-08-28:** *"last check then before we move to instrument ... recertify the wiring,
+open, proper landing pads with card out ... it should ask for card out, run test and then handback."*
+
+⭐ **Why this is not redundant.** A1.1 passed earlier tonight (`7e9d816`) — but **the wires have
+been physically handled twice since**: lifted at the landing pads for §2i limb A, then refitted for
+limb B. A routing certification describes the wiring as it was when measured, and this wiring is not
+that wiring. §2i's throughput result rests on limb B's connections actually being what we think.
+
+### ⛔ FIRST — ASK STEPHEN TO REMOVE THE CARD, AND WAIT FOR HIM
+
+The socket must be **EMPTY**. This arm drives **P58 (MISO)**, which only has no other owner when
+nothing is seated. ⛔ Do not run it with a card in: the P2 and the card would drive the same line.
+
+⚠ Asking for the card change is the bench's own call to make — the container names cards in the
+sheet and never instructs the operator directly. Ask, wait, confirm the socket is empty, then run.
+
+### THE RUN — one build arm, and nothing else
+
+```bash
+cd tools
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D HARNESS_CONTINUITY -t 120
+```
+
+⛔ **`-D HARNESS_CONTINUITY` ONLY.** It is compile-time mutually exclusive with `CERTIFY_ROUTING`,
+every capture arm, and `G9_COUNTER` (`SD_bus_capture.spin2:317`). See §2e — the original A1.1 method
+text asked for a build that cannot exist.
+
+✅ **The DEBUG-cap blackout is fixed and this arm now has room:** 10_374 bytes against the 16_384
+cap, 6_010 free (`tools/check_debug_cap.sh`). It printed 12_053 bytes on its last run, so a mute
+board this time is a real finding, not the old failure.
+
+✅ **The driver moved to `410e20e` this session, and it does not matter here** — this arm touches no
+card, mounts nothing, and drives pins directly. Recording it so the SHA difference is not mistaken
+for a variable.
+
+### WHAT MUST COME BACK — the same four, plus the control on its own line
+
+| source | drives | must follow | others must stay quiet |
+|---|---|---|---|
+| P58 (MISO) | both levels | **P48** | ✅ |
+| P59 (MOSI) | both levels | **P49** | ✅ |
+| P60 (CS) | both levels | **P50** | ✅ |
+| P61 (SCK) | both levels | **P51** | ✅ |
+
+⭐ **P54 is the negative control and gets its OWN reported line.** It has no mirror wire and must
+move **no pad at all**. That control is what makes the four positives non-vacuous — it proves the
+rig can report a missing wire. **A result listing four passes and omitting the control has not
+certified anything.**
+
+Also report the evaluator's own self-test (9 hand-built verdicts, failure cases included) — it must
+reach all nine before the rig is pointed at hardware.
+
+### ⛔ COMPARE AGAINST THE EARLIER PASS, FIELD FOR FIELD
+
+`7e9d816` recorded: all four stubs following their mapped pad at both levels with the other three
+quiet, P54 driving nothing anywhere, self-test 9/9. **Anything that differs is a wire that moved
+during the §2i handling**, and it retro-invalidates §2i's throughput comparison — say so plainly
+rather than re-passing it.
+
+### THEN HAND BACK
+
+⛔ **Do not continue into A2.** Hand the baton back to the container with the four channel results,
+the P54 control line, and the self-test count. The instrument work is next and it is the
+container's.
