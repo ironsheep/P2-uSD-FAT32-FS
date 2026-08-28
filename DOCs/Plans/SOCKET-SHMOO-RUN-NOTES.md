@@ -18345,3 +18345,71 @@ formatted it is unrecoverable. Permission to *measure* is not permission to *des
 needs an explicit call now that the fork has resolved the way it has.
 
 **NEXT CARD: retain — and do NOT format pending that call.**
+
+---
+
+# Session 103 — bench — 2026-08-28 — 2i THE WIRE COMPARISON · LIMB A (WIRES OFF) COMPLETE
+
+⚠ **DRIVER MOVED THIS SESSION: `410e20e`** *(freeClusterChain followed a free link into FAT[0];
+writeSector floor added)*. Roster still `d5ee20b`. **Per the overlay's three-SHA table, arm 1's
+561/0 certification is INVALIDATED and a full re-certification is owed.** Not part of 2i; recorded
+so it is not lost.
+
+⭐ **The LBA-0 specimen bought the fix.** Session 102's refusal to format, and the read-only dump
+that followed, is what `410e20e` was authored against.
+
+## Step 0 — format (authorised; evidence extracted)
+
+Reformat OK 21 s; card mounts; identity re-read **`$0000_0F14`**, the violet-marked
+`Gigastone "Camera Plus" microSD XC I, A1 V30 U3 64GB` — the Q3 continuity control.
+
+## ⭐ The card question answered itself in run 1, as the brief predicted
+
+Benchmark run 1: **`arm=hs_ok` on all 15 rows, SPI 43_750 kHz.** No decline, no failure — **the card
+stays, and BOTH limbs run on it.** No swap to the Lexar red-body negotiator.
+
+*(That is the exact trap the last wires-off limb fell into — one limb per card makes the comparison
+uninterpretable.)*
+
+## LIMB A — WIRES OFF — 22:09:05 → 22:10:20, six runs, all clean
+
+| run | result |
+|---|---|
+| benchmark HS ×3 | **`hs_ok` / 43_750 kHz / `crc_retries=0 crc_mismatch=0` / 4-of-4 verifies** — all three |
+| `write_integrity` ×3 | **13/0**, **13/0**, **13/0** (6 s, 6 s, 5 s) |
+
+**Throughput, kbps — median of 3 runs (the A baseline for the A-vs-B comparison):**
+
+| op | 512 | 4 K | 16 K | 32 K | 128 K | 256 K |
+|---|---|---|---|---|---|---|
+| raw_read | 857 | 2_237 | 2_715 | 2_812 | — | — |
+| raw_write | **419** ⚠ | 1_563 | 2_709 | 2_835 | — | — |
+| file_read | — | 1_040 | — | 1_118 | 1_135 | 1_138 |
+| file_write | 45 | 203 | — | 374 | — | — |
+
+⚠ **`raw_write` 512 B is NOT usable for the comparison:** 419 / **104** / 434 across three
+otherwise-identical runs — a 4× spread within the limb itself. Any A-vs-B difference in that one
+cell is noise. The other sizes are tight (`raw_write` 32 K: 2_835 / 2_839 / 2_835).
+
+Raw data: `scratchpad/limbA_wires_off.txt`.
+
+## ⛔ THE WRITE-REFUSED FLOOR IS UNOBSERVABLE FROM THE BENCH
+
+The brief: *"`debugGetWriteRefusedCount()` must read 0; non-zero is a stop-and-report."*
+
+**`grep -rln 'debugGetWriteRefusedCount' src/regression-tests/ src/UTILS/ diagnostic-tests/` returns
+NOTHING.** The accessor exists (`micro_sd_fat32_fs.spin2:3223`) but **no test, utility or diagnostic
+calls it**, and no refusal text appears in any Limb A log.
+
+⛔ **So I am NOT reporting it as 0.** An unread counter and a counter reading zero are
+indistinguishable, and reporting the latter would be the *health-gate-that-cannot-fail* trap this
+project has been bitten by six times — the same trap I fell into last session with the harness's
+3_019 false PASSes. **Reading this floor needs a caller; that is a container change.**
+
+## Status
+
+**LIMB B (WIRES ON) NOT YET RUN** — blocked on the physical reconnect. Stephen powered the rail down
+at ~22:14 to refit `P58→P48, P59→P49, P60→P50, P61→P51`. Limb B is the **identical six commands in
+the identical order on this same card**.
+
+**NEXT CARD: retain** *(no card change in either limb — that is the design)*
