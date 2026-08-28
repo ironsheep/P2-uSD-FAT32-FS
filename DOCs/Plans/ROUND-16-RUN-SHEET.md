@@ -2195,3 +2195,60 @@ It cannot be taken without perturbing the bus. Anything that replaces it must no
 It is 16-pin at base 40, so it does **not** touch the edge-card pins and does **not** have this
 problem. It still answers whether 16-pin mode is viable at all, which matters for future design.
 ⛔ But it is no longer on the critical path, and it certifies nothing.
+
+---
+
+## 3g. ▶ WIRING SHAKEOUT AFTER THE V2 RE-LAND — card OUT, then hand back
+
+**Stephen re-landed the mirrors 2026-08-28.** New map, uniform offset **−8**, order preserved:
+
+| source | lands on | ADC domain | watcher |
+|---|---|---|---|
+| P58 MISO | **P50** | bottom (P48–P51) | P47 at +3 — ⭐ **outside the window** |
+| P59 MOSI | **P51** | bottom — **same as MISO**, correlated | — |
+| P60 CS | **P52** | top (P52–P55) | — |
+| P61 SCK | **P53** | top | P56 at −3 — ⭐ **outside the window** |
+
+**Why this map** (all three constraints at once): the uniform −8 keeps `MIRROR_OFFSET` a single
+constant; MISO+MOSI stay together in one ADC power domain, which is the pair with level questions
+(B4's float window, B4's drive strength) while CS and SCK have none; and centring the mirrors at
+P50–P53 puts a smart-pin watcher **outside** the P48–P55 capture window on **both** ends. ⭐ A
+watcher needs no wire — neighbour observation is internal to the P2 — so G9 can finally take a
+counter and a control without consuming a capture channel, which is what makes it usable as the
+independent cross-check on G1.
+
+### ⛔ FIRST — ASK STEPHEN TO CONFIRM THE CARD IS OUT
+
+Socket **EMPTY**. This arm drives P58, and only an empty socket leaves MISO unowned.
+
+### THE RUN
+
+```bash
+cd tools
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D HARNESS_CONTINUITY -t 120
+```
+
+### ⭐ WHAT MUST COME BACK — this is the whole point of the run
+
+| driven source | must be followed by | others must stay quiet |
+|---|---|---|
+| P58 | **P50** | ✅ |
+| P59 | **P51** | ✅ |
+| P60 | **P52** | ✅ |
+| P61 | **P53** | ✅ |
+
+Plus **`FOLLOWED` ×4**, **`quiet, as it must be` ×16**, per-channel PASS ×4, the **P54 negative
+control on its own line** (still free under V2 — must move nothing), and self-test **9/9**.
+
+⛔ **A mismatch here is a MIS-LANDED WIRE, not a software fault** — the software's expectation is
+derived from `MIRROR_OFFSET = 8`, and the run is what proves the board agrees. Report which source
+followed which pad rather than a bare FAIL; the verdicts name the repair by design.
+
+⚠ **Do not diff this against §2k's baseline.** That baseline is the V1 map (P48–P51) and is now
+superseded — a field-for-field difference is EXPECTED and is the point. This run becomes the new
+baseline.
+
+### THEN HAND BACK
+
+Do not continue. If the map verifies, we are clear on all fronts and the next moves are A2.4's
+window work and the G9-alongside-capture cross-check the re-land just enabled.

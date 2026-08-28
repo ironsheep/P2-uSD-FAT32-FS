@@ -479,22 +479,35 @@ CON ' ---- The four-wire harness ----
     SD_MOSI        = 59
     SD_CS          = 60
     SD_SCK         = 61
-    MIRROR_OFFSET  = 10
+    ' *** V2 MAP, re-landed 2026-08-28. Offset -8, order preserved. ***
+    ' Was -10 (pads P48..P51). Moved so that BOTH extreme mirrors have a smart-pin watcher
+    ' OUTSIDE the 8-pin capture window: P47 watches P50 at +3, P56 watches P53 at -3, and
+    ' P56/P57 are free because the SD pins start at P58. A watcher needs NO WIRE -- neighbour
+    ' observation is internal to the P2 -- so G9 gets a counter AND a control without
+    ' consuming a capture channel. At -10 every watcher of P51 fell inside the window, which
+    ' is what made G9 and the capture mutually exclusive and left G1 with no cross-check.
+    ' ⭐ ADC is preserved by which side of the domain split each signal lands on: an 8-pin
+    ' group is two 4-pin ADC power domains, and MISO+MOSI -- the only two with level
+    ' questions (B4's float window, B4's drive strength) -- stay together in P48..P51. CS is
+    ' plain GPIO with no smart pin at either end and SCK is a P_TRANSITION clock, so neither
+    ' needs a domain, and both sit in P52..P55.
+    MIRROR_OFFSET  = 8
 
-    PAD_MISO       = SD_MISO - MIRROR_OFFSET    ' 48
-    PAD_MOSI       = SD_MOSI - MIRROR_OFFSET    ' 49
-    PAD_CS         = SD_CS   - MIRROR_OFFSET    ' 50
-    PAD_SCK        = SD_SCK  - MIRROR_OFFSET    ' 51
+    PAD_MISO       = SD_MISO - MIRROR_OFFSET    ' 50  bottom ADC domain
+    PAD_MOSI       = SD_MOSI - MIRROR_OFFSET    ' 51  same ADC domain as MISO
+    PAD_CS         = SD_CS   - MIRROR_OFFSET    ' 52  top domain, no ADC need
+    PAD_SCK        = SD_SCK  - MIRROR_OFFSET    ' 53  watched from P56, OUTSIDE the window
 
     ' Channel index within a captured sample = pad - capture base. These are ASSERTIONS the
     ' run tests, not assumptions it rests on: under -D WRONG_BASE they are all wrong, and
     ' every gate below must notice.
-    CH_MISO        = PAD_MISO - PAD_MISO        ' 0
-    CH_MOSI        = PAD_MOSI - PAD_MISO        ' 1
-    CH_CS          = PAD_CS   - PAD_MISO        ' 2
-    CH_SCK         = PAD_SCK  - PAD_MISO        ' 3
+    ' Keyed off the WINDOW BASE, not off MISO's pad -- MISO no longer occupies the lowest.
+    CH_MISO        = PAD_MISO - 48              ' 2
+    CH_MOSI        = PAD_MOSI - 48              ' 3
+    CH_CS          = PAD_CS   - 48              ' 4
+    CH_SCK         = PAD_SCK  - 48              ' 5
     CH_COUNT       = 4
-    CH_MASK        = $0F                        ' bits 0..3; P52..P55 are undriven and MASKED
+    CH_MASK        = $3C                        ' bits 2..5 = P50..P53; P48/P49/P54/P55 undriven, MASKED
 
     ' Channel index of a SOURCE pin inside the 16-pin certification window. A source sits
     ' MIRROR_OFFSET pins above its landing pad, so it also sits MIRROR_OFFSET CHANNELS above
@@ -512,7 +525,10 @@ CON ' ---- The four-wire harness ----
 
     ' G9's observer and its control. Both are neighbour-routed to a LANDING PAD, which is a
     ' plain pin -- the easy case that design 15.5 calls the GAP-2 exemption.
-    G9_OBSERVER    = PAD_SCK + 1                ' 52, AAAA rel -1 -> P51 SCK'
+    ' ⭐ OUTSIDE the capture window now: P56 watches P53 (SCK') at AAAA rel -3, and P56/P57
+    ' are free because the SD pins begin at P58. That is what lets G9 and the capture run in
+    ' the SAME build -- the only independent cross-check on G1, finally simultaneous with it.
+    G9_OBSERVER    = PAD_SCK + 3                ' 56, AAAA rel -3 -> P53 SCK'
     G9_CONTROL     = PAD_CS  + 3                ' 53, AAAA rel -3 -> P50 CS'
     G9_ROUTE_MINUS1 = $7000_0000                ' AAAA %0111 = relative -1
     G9_ROUTE_MINUS3 = $5000_0000                ' AAAA %0101 = relative -3
@@ -627,7 +643,10 @@ CON ' ---- Streamer capture configuration ----
     ' CERTIFY_ROUTING + WRONG_BASE exclusion says. Do not read a routing verdict from it.
     CAP_BASE   = 40
 #else
-    CAP_BASE   = PAD_MISO                       ' 48
+    ' ⛔ NOT PAD_MISO. The base must be a multiple of 8 (it lives in D[22:20] as a group
+    ' number); at offset -8 PAD_MISO is 50, and a base of 50 would silently select a
+    ' different streamer MODE rather than a different pin.
+    CAP_BASE   = 48
 #endif
 
     ' *** DEPTH IS THE LEVER, NOT RATE. *** The instrument already runs SETXFRQ $8000_0000 =
@@ -1205,7 +1224,7 @@ PRI padPinFor(chIdx) : padPin
 ' k of a captured sample, are the SAME channel -- that is what the constant -10 harness
 ' offset buys, and it holds on both paths.
 
-    padPin := PAD_MISO + chIdx
+    padPin := 48 + chIdx                        ' window base, not MISO's pad
 
 
 PRI srcChanFor(chIdx) : srcCh
@@ -1747,7 +1766,7 @@ PRI captureCog(pBuf, nSamples, pEvents, pCtl) | mode, chunkCnt, remaining, tmp, 
               MOV       evtPtr, pEvents
               MOV       prevState, ##$1FF       '  impossible nibble: forces an event at 0
 .redloop      RFBYTE    tmp
-              AND       tmp, #CH_MASK           '  P52..P55 are undriven -- MASK THEM OUT
+              AND       tmp, #CH_MASK           '  P48/P49/P54/P55 undriven -- MASK THEM OUT
               CMP       tmp, prevState           wz
       if_z    JMP       #.rednext
               MOV       prevState, tmp
@@ -3035,7 +3054,7 @@ PRI launchDelayAuto(halfPeriod) | chIdx, trans, sckCh, misoCh, sckTrans, misoTra
     ' channel, which walked the same burst window four times over for four numbers a single
     ' XOR yields together. Same route to the same four numbers, so the signature-versus-
     ' harness-map cross-check below is untouched -- it is exactly the shape censusWalk() uses
-    ' on the event stream. Masking with CH_MASK is a no-op for channels 0..3, which is all
+    ' on the event stream. Masking with CH_MASK is a no-op for channels 2..5, which is all
     ' this loop ever classifies.
     longfill(@chanTrans, 0, CH_COUNT)
     prevSample := capBuf[lo] & CH_MASK
