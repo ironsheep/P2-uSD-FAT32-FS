@@ -19453,3 +19453,100 @@ surfaced the depth defect — and no wrong verdict propagated, because session 1
 *"I am NOT claiming G1 is now testable."* Recorded so the notes do not carry my framing as fact.
 
 **NEXT CARD: none** *(socket empty, wires untouched — the state to stay in)*
+
+# Session 117 — bench — 2026-08-28 — ✅ **DEPTH FIX CONFIRMED: endptr 229_376, full buffer.** ⛔ **G1 FAILS 4_576 vs 4_736, deterministic 2/2 — but the window is still MIS-PLACED, so the "at full depth it is a finding" premise is NOT yet satisfied.**
+
+⚠ **DISCLOSURE (central §6):** I read the brief before running — it carries the command and the
+pre-registration. Everything below is machine-printed.
+
+**Tree:** buildable `f602e05` · driver `410e20e` **unmoved** · roster `1af7f0d` **unmoved** ·
+`git status --short -- src/ diagnostic-tests/` **empty**. Compiler PNut-TS v1.55.4.
+**Card:** ⭐ full `request -> asserted -> verified` chain — requested 08:06Z, Stephen "rdy" 08:07Z,
+then **`SD_card_identify` read back `SN:$0000_0F14`**, CARD-ID `$12_ASTC_2.0_00000F14_202306`,
+`cardWarnings()=$00`, SPI 25 MHz (`SD_card_identify_260828-020638.log`). The named card, not the twin.
+**Logs:** `SD_bus_capture_260828-020713.log` (run 1), `..._260828-020852.log` (run 2). Both `exit 0`,
+`END_SESSION`, 6-7 s.
+
+## ✅ FOUR OF FIVE PRE-REGISTERED ITEMS MET — AND THE REFUTATION DID NOT FIRE
+
+| pre-registered | result |
+|---|---|
+| FIFO endptr ~229_376 (tol -64) | ✅ **229_376 exactly**, asked 229_376 |
+| guard intact | ✅ intact, 64 sentinel bytes |
+| capture ~229_376 sysclks | ✅ **229_378** |
+| CAPTURE DEPTH SHORTFALL must NOT print | ✅ did not print |
+| G1 becomes a real verdict, expect 4_736 | ⛔ **FAIL — 4_576** |
+
+⭐ **The refutation criterion did NOT fire.** endptr did not read ~32_774, so **the `$FFFF`-is-perpetual
+account STANDS** and `CAP_CHUNK_MAX = 65_534` is confirmed on silicon. Depth went from 1/7 to 1/1.
+
+## ⛔ THE OBSERVATION THAT BEARS ON G1 — FULL DEPTH IS NOT WHOLE-TRANSACTION
+
+**Not a verdict — the mechanism, stated so the container can rule on it.**
+
+```
+transaction  : 229_360 sysclks        capture : 229_378 sysclks
+opened 8_141 sysclks AFTER the transaction began
+closed 8_159 sysclks AFTER the transaction ended
+```
+
+The window is now **long enough** (+18 sysclks) but it is **SHIFTED, not aligned**: it misses the
+**first 8_141 sysclks** of the transaction and spends 8_159 sysclks past the end observing nothing.
+Coverage is ~96.4 %, and the missing 3.6 % is the **head** — where the command phase lives.
+
+⭐ **The instrument says so itself**, unprompted:
+
+> *"CS low from sample 0 (the arm point). The fall itself is a few sysclks ahead of the window;
+> R1 below is a LOWER BOUND by that much."*
+
+⛔ **So the brief's premise — "if it FAILS at full depth, that IS a finding, not an instrument
+artifact" — is not yet satisfied.** Full *depth* was achieved; whole-*transaction* was not. Whether
+that accounts for the deficit is the container's call, not mine.
+
+### The deficit arithmetic, as data
+
+| quantity | value |
+|---|---|
+| SCK rises **between CS fall and CS rise** (G1) | **4_576** = 572 bytes + 0 clocks (exact) |
+| SCK rises **whole window** | **4_704** |
+| difference — rises **after CS rose** | **128** (16 bytes) |
+| expected | **4_736** (592 bytes) |
+| deficit vs G1 | **160 rises = exactly 20 bytes** |
+| deficit vs the **whole-window** total | **32 rises = 4 bytes** |
+
+⭐ **Even counting every rise in the window, including the 128 after CS rose, the capture is still 32
+rises short of 4_736.** CS rises at sample 186_448, leaving ~43_000 samples of post-selection window.
+
+## ✅ THE OTHER GATES
+
+- **G5 PASS** — command frame decodes at byte 1 from CS: `$51 $00 $00 $5A $5A $87` (CMD17, sector
+  `$0000_5A5A`, CRC `$87`), **R1 `$00` at +8**. 586 bytes framed.
+- **G6 PASS** — 1 XCONT boundary inside the burst, grid intact at it.
+- **Analysis self-test PASSED both limbs** — limb 1 reducer 293 rises vs closed form 292, decode
+  `$51` as expected; limb 2 negative case silent.
+- G2/G3/G4/G7/G8/G9 print `N/A on this arm`.
+
+## Burst structure, recorded
+
+- longest contiguous run at exactly 14 sysclks/cell: **4_095 rises**, samples 116_549..173_879.
+  ⚠ A 512-byte data phase is **4_096** rises — one more. Recording the exact number and **not**
+  calling it a defect: N rises span N-1 intervals, so an off-by-one here may be definitional.
+- `t_entry` 1_818 sysclks = 129 bit cells + 12 · `t_exit` 2_072 = 148 cells + 0
+- **73 seams**, 145_087 sysclks total, mean 1_987 · largest **11_774 @ 177_337** (after the burst
+  ended at 173_879) · ⭐ **gaps within 4 bit cells (byte-to-byte): 0**
+
+## Two instrument notices
+
+1. *"THE SECTOR IS ENTIRELY ZERO. MISO is held LOW through the whole data phase… Arm `-D PATTERN_LBA`."*
+   Expected for probe sector `$0000_5A5A`; the position-stamped sector is at LBA 100_000.
+2. ⚠ **`*** REFUSING TO MEASURE. *** No channel pair matches the forced signature`** — printed at the
+   end of the decode block. **An instrument declining to measure is reported, not interpreted.**
+   Plausibly downstream of the all-zero sector, but **I do not attribute it.**
+
+## Determinism
+
+**2 of 2 identical, bit-for-bit** — 4_576 / 4_704 / endptr 229_376 / 8_141 / 8_159 all repeat exactly.
+**Not intermittent.**
+
+**HARDWARE NOW: card STILL SEATED** — Gigastone "Camera Plus" 64GB VIOLET `$0000_0F14`, socket EDGE,
+wires untouched. Left in place; no instruction to remove it.
