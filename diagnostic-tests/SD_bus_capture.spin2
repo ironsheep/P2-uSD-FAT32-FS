@@ -169,8 +169,11 @@
 ''                      visible in the payload. *** THIS ARM WRITES TO THE CARD. ***
 ''   -D PATTERN_AA      write $AA x 512 first. Preserves launchDelayAuto()'s certified 2:1
 ''                      forced-signature gate (design 11.6.1 gate 2). *** ALSO WRITES. ***
-''   -D PROBE_STAMPED   read LBA 100_000 WITHOUT writing it first. Read-only. Requires that
-''                      a PATTERN_LBA arm has stamped it previously. Exists because a read
+''   -D PROBE_STAMPED   read LBA 100_000 WITHOUT writing it first. Read-only. *** THE NAME
+''                      NAMES THE LBA, NOT THE CONTENT: it does not write and does not verify,
+''                      so run a PATTERN_LBA arm first if you mean the stamp. The arm PRINTS
+''                      the fixture it actually found, so the name cannot mislead a reader. ***
+''                      Requires that a PATTERN_LBA arm has stamped it previously. Exists because a read
 ''                      that FOLLOWS the stamp write runs ~1.6x long on residual programming
 ''                      busy and its data phase falls outside the window.
 ''   -D PROBE_MBR       read sector 0 instead of the default probe sector. Read-only.
@@ -3405,6 +3408,31 @@ PRI launchDelayAuto(halfPeriod) | chIdx, trans, sckCh, dataCh, sckTrans, dataTra
     dataCh    := dataChanForArm()
     dataTrans := chanTrans[dataCh]
 
+    ' *** THE ARM REPORTS THE FIXTURE IT FOUND. IT DOES NOT TRUST ITS OWN FLAG NAME. ***
+    ' -D PROBE_STAMPED reads LBA 100_000 without writing it, so its name asserts a content it
+    ' never checks -- and on 2026-08-28 the bench found that a briefed PATTERN_AA run had left
+    ' $AA at that LBA, so the next PROBE_STAMPED arm would have silently measured $AA while
+    ' its name said "stamped". That was the THIRD instance in three sessions of text asserting
+    ' something the code does not verify, after the W-inventory doc line and the PATTERN_LBA
+    ' refusal message. The classification below costs one line and makes the flag name
+    ' unable to mislead: the transcript states what was on the wire.
+    if dataTrans >= (wantData * 9 / 10)
+#ifndef NO_CAPTURE
+        debug("    fixture ON THE WIRE: ALTERNATING ($AA-class) -- every bit differs")
+#endif
+    elseif dataTrans > (wantData * 4 / 10) and dataTrans < (wantData * 6 / 10)
+#ifndef NO_CAPTURE
+        debug("    fixture ON THE WIRE: about half the bits differ -- position stamp or random")
+#endif
+    elseif dataTrans == 0
+#ifndef NO_CAPTURE
+        debug("    fixture ON THE WIRE: UNIFORM -- the sector holds one repeated value")
+#endif
+    else
+#ifndef NO_CAPTURE
+        debug("    fixture ON THE WIRE: UNRECOGNISED shape -- do not assume the flag's name")
+#endif
+
     if dataTrans < 1
 #ifndef NO_CAPTURE
         debug("    *** REFUSING TO MEASURE: ", zstr_(channelName(dataCh)), " never moved in")
@@ -3430,7 +3458,7 @@ PRI launchDelayAuto(halfPeriod) | chIdx, trans, sckCh, dataCh, sckTrans, dataTra
 ' four counts in the single pass above rather than four passes over the same window.
 
 
-PRI measureLaunchDelay(sckCh, misoCh, lo, hi, halfPeriod) | idx, prev, cur, edgeIdx, samples, total, delay, misoPrev, misoCur, cellGap
+PRI measureLaunchDelay(sckCh, misoCh, lo, hi, halfPeriod) | idx, prev, cur, edgeIdx, samples, total, delay, misoPrev, misoCur, cellGap, mid, aTotal, aSamples, bTotal, bSamples
 ' For each SCK rising edge, how many sysclks until MISO next changes. That delay is the
 ' card's DataOut launch time relative to our clock -- the physical quantity the whole
 ' bit-centering question is about.
@@ -3446,6 +3474,29 @@ PRI measureLaunchDelay(sckCh, misoCh, lo, hi, halfPeriod) | idx, prev, cur, edge
     total   := 0
     edgeIdx := -1
     cellGap := halfPeriod * 2
+
+    ' *** THE BURST IS SPLIT IN HALF AND EACH HALF REPORTED SEPARATELY. ***
+    ' Added 2026-08-28 to test a specific hypothesis rather than to add detail. The archived
+    ' M1 -- 10.000 raw, ONE bin, ZERO spread -- was taken with 2_340 samples, which is 57 % of
+    ' a full $AA burst, and it was taken BEFORE the CAP_CHUNK_MAX fix, so its capture was the
+    ' ~32_771 samples the perpetual-$FFFF chain actually delivered: THE EARLY PART OF THE
+    ' TRANSACTION ONLY. Measured at full depth the same card and the same $AA fixture give
+    ' 11.578 raw over TWO bins, and a position stamp gives 12.031 over three. The fixture
+    ' explains 0.453 of that 2.031 gap; 1.578 -- 78 % -- does not.
+    '
+    ' If the launch delay DRIFTS across a transaction, an early-window measurement is both
+    ' LOWER and TIGHTER than a whole-burst one, which is exactly the archive's signature. So
+    ' the two halves are accumulated apart: a rising A-to-B difference is drift, and it would
+    ' explain the residual AND the lost single bin together -- and would make the archived M1
+    ' an artifact of the truncated capture this campaign has just repaired.
+    '
+    ' *** THIS ADDS NO JUDGEMENT. *** Same walk, same guard, same bins; the samples are merely
+    ' also totalled by which half of [lo,hi] they fall in. It cannot change the aggregate.
+    mid      := lo + ((hi - lo) / 2)
+    aTotal   := 0
+    aSamples := 0
+    bTotal   := 0
+    bSamples := 0
     if cellGap > 63
 #ifndef NO_CAPTURE
         debug("    *** REFUSING TO MEASURE: a bit cell of ", udec_(cellGap), " sysclks exceeds")
@@ -3472,6 +3523,12 @@ PRI measureLaunchDelay(sckCh, misoCh, lo, hi, halfPeriod) | idx, prev, cur, edge
                 total += delay
                 samples++
                 ldDist[delay]++
+                if idx < mid
+                    aTotal += delay
+                    aSamples++
+                else
+                    bTotal += delay
+                    bSamples++
             edgeIdx := -1
         prev     := cur
         misoPrev := misoCur
@@ -3507,6 +3564,19 @@ PRI measureLaunchDelay(sckCh, misoCh, lo, hi, halfPeriod) | idx, prev, cur, edge
 #endif
 #ifndef NO_CAPTURE
     debug("    *** PERIOD before the launch itself. Launch ~= mean - ", udec_(halfPeriod), " sysclks.")
+#endif
+
+    ' The drift check. Printed unconditionally: it is the discriminator for whether the
+    ' archived M1 is a different measurement or a different card state, and a number that
+    ' only appears under a flag is a number nobody harvests.
+    if aSamples > 0 and bSamples > 0
+#ifndef NO_CAPTURE
+        debug("    burst FIRST half: n=", udec_(aSamples), " mean x100 = ", ...
+              udec_((aTotal * 100) / aSamples), "    SECOND half: n=", udec_(bSamples), ...
+              " mean x100 = ", udec_((bTotal * 100) / bSamples))
+#endif
+#ifndef NO_CAPTURE
+        debug(zstr_(@pz189))
 #endif
 
 
@@ -4203,6 +4273,9 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
              BYTE    "    *** G1 is forced to FAIL for exactly that reason -- do not read it as", 13, 10
              BYTE    "    *** a driver finding. Compare this endptr against the header's sample", 13, 10
              BYTE    "    *** count: their ratio names how much of the transaction was seen.", 0
+    pz189    BYTE    "    (halves differing means the launch DRIFTS across the burst -- which would", 13, 10
+             BYTE    "     explain the archived M1's lower mean and single bin as artifacts of a", 13, 10
+             BYTE    "     capture truncated to the early 57 %. Equal halves refutes that.)", 0
     ldvExact   BYTE    "EXACT    signature dead on, mapped channel  ", 0
     ldvLoBand  BYTE    "BAND-LO  95 % of the reference, accepted    ", 0
     ldvHiBand  BYTE    "BAND-HI  105 % of the reference, accepted   ", 0

@@ -2661,3 +2661,59 @@ believed**, and the first run after it is a **validation run, not a measurement 
 ⭐ It also unblocks **W6** for free: `measureLaunchDelay(sckCh, misoCh, …)` is already
 channel-parametric, so passing `CH_MOSI` on a write arm yields the SCK→MOSI in-burst phase — design
 15.8's phase cell 4 — with no new measurement code.
+
+---
+
+## M1 DOES NOT REPRODUCE, AND 78 % OF THE GAP IS NOT THE FIXTURE (2026-08-28, sessions 121-122)
+
+**The launch delay exists for the first time in this campaign, and it disagrees with the archive.**
+Both outcomes I pre-registered were refuted; the answer is intermediate.
+
+| | raw mean | bins | samples | window |
+|---|---|---|---|---|
+| **archived M1** (`$AA`) | **10.000** | **ONE, zero spread** | 2_340 | 32K-era |
+| `$AA` now, confound removed | 11.578 | two (11,12) | 4_094 | full |
+| position stamp now | 12.031 | three (11,12,13) | 2_047 | full |
+
+- fixture contribution (stamp − `$AA`) = **+0.453 — 22 %** of the gap
+- **unexplained residual (`$AA` − archive) = +1.578 — 78 %**
+
+⭐⭐ **THE SHARPEST POINT, and it is the bench's:** the archived zero spread is **not reproduced by
+the archived fixture.** `$AA` narrows three bins to two; it does not restore one. So the spread is
+not a fixture artifact, and my hypothesis that `$AA` merely averages jitter away is **refuted as a
+complete explanation**.
+
+⚠ **A raw-vs-corrected error of mine, corrected on the record.** M1 = 10.000 is a **raw** mean; under
+the instrument's own `mean − halfPeriod` correction it gives 3.00 sysclks, which matches the
+independently recorded 8.6 ns for `$0000_0F14` (3.01 sysclks at 350 MHz). The honest comparison is
+raw-to-raw, +2.031. My earlier framing invited a −4.97 subtraction that compared two different things.
+
+### The lead: the archive saw only the EARLY part of the transaction
+
+The archive's 2_340 samples are **57 % of a full `$AA` burst** — and it was taken **before the
+`CAP_CHUNK_MAX` fix**, so its capture was the ~32_771 samples the perpetual-`$FFFF` chain actually
+delivered. ⭐ If the launch delay **drifts across a burst**, an early-window measurement is both
+**lower and tighter** — which is exactly the archive's signature, offset *and* single bin together.
+
+⛔ **If that holds, the archived M1 is an artifact of the truncation this campaign has just
+repaired** — and every archived M1-derived figure inherits it.
+
+**Built to test it:** `measureLaunchDelay()` now totals its samples by which half of the burst they
+fall in and reports both means. Same walk, same guard, same bins — it adds no judgement and cannot
+change the aggregate. **Rising second half = drift, hypothesis supported. Equal halves = refuted**,
+and the residual is something else (candidates then: card state, `align_delay` differing from the
+archive's arm, or my change measuring a different instant).
+
+### Also closed: my own flag asserted content it never checked
+
+The bench named `-D PROBE_STAMPED` as the **third instance in three sessions** of text asserting what
+the code does not verify — after the W-inventory doc line and the `PATTERN_LBA` refusal message. It
+reads LBA 100_000 without writing *or verifying*, and a briefed `PATTERN_AA` run had left `$AA`
+there, so the next arm would have silently measured `$AA` under a flag named "stamped".
+
+The arm now **prints the fixture it found on the wire** — alternating / half-differing / uniform /
+unrecognised — classified from the data channel's transition count. The flag name now names the LBA,
+and the transcript names the content.
+
+⛔ **LBA 100_000 CURRENTLY HOLDS `$AA`.** Anything meaning the stamp must run a `PATTERN_LBA` arm
+first.
