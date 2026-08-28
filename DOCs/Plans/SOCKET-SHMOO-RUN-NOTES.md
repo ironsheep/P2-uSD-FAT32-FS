@@ -19550,3 +19550,101 @@ rises short of 4_736.** CS rises at sample 186_448, leaving ~43_000 samples of p
 
 **HARDWARE NOW: card STILL SEATED** — Gigastone "Camera Plus" 64GB VIOLET `$0000_0F14`, socket EDGE,
 wires untouched. Left in place; no instruction to remove it.
+
+# Session 118 — bench — 2026-08-28 — A2.5 WRITE CAPTURE. ✅ **Depth holds (endptr 229_376) and the write is decoded on the wire.** ⛔ **The W1-W13 INVENTORY WAS NOT PRINTED AT ALL**, and ⚠ **the signature refusal PERSISTS.**
+
+⚠ **DISCLOSURE (central §6):** brief read before running (it carries the command and the
+pre-registration). All values below are machine-printed.
+
+**Tree:** buildable `f602e05` · driver `410e20e` **unmoved** · roster `1af7f0d` **unmoved** · scope
+**clean**. PNut-TS v1.55.4. **Card:** Gigastone "Camera Plus" 64GB VIOLET `$0000_0F14`, verified by
+identify at 08:08Z and **not disturbed since** — no reseat between sessions 117 and 118.
+**Command:** `-D WRITE_CAPTURE -D PATTERN_LBA`. ⭐ The brief named the `PATTERN_*` *class*; the source
+names exactly one flag with the property it specified (`PATTERN_LBA` = "index/content";
+`PATTERN_AA` = the launch-delay fixture the brief ruled out, and the two are `#error` mutually
+exclusive). Resolved by reading, not chosen.
+**Log:** `SD_bus_capture_260828-021347.log`, `exit 0`, `END_SESSION`, 7 s, ASCII.
+
+## ✅ THE WRITE HAPPENED AND IS DECODED ON THE WIRE
+
+`*** POSITION-STAMPED SECTOR WRITTEN to LBA 100_000 ***`, probe sector `$0001_86A0` = 100_000.
+
+| byte from CS | MOSI | meaning |
+|---|---|---|
+| +1 | **`$58`** | **CMD24 WRITE_BLOCK** (`$40 \| 24`) |
+| +2..+5 | `$00 $01 $86 $A0` | **LBA 100_000** — the intended sector |
+| +6 | `$87` | CRC |
+| +8 | *(MISO `$00`)* | **R1 = OK** |
+| +9 | **`$FE`** | data start token |
+| +10..+15 | **`$00 $01 $02 $03 $04 $05`** | ⭐ **the position stamp, `byte[idx] := idx`, visible on the bus** |
+
+**G5 PASS · G6 PASS** (1 XCONT boundary, grid intact) · **analysis self-test passed both limbs**.
+✅ **endptr 229_376 of 229_376** — the depth fix holds on the write arm too. **Guard intact.**
+
+## ⛔ THE BRIEF'S PRIMARY HARVEST ITEM WAS NOT PRODUCED
+
+The brief asks to harvest **"the section 15.8 inventory W1-W13"**. **No W-label appears anywhere in
+the log** — not W1-W13, not the W5/W7/W13 subset, not the string "15.8". Grepped the whole file.
+
+⚠ **This is the instrument against its own documentation** (central §4.4 shape). Its own option help
+at `SD_bus_capture.spin2:173-174` says:
+
+> *"-D WRITE_CAPTURE   capture the PATTERN WRITE instead of the read-back. Requires a PATTERN_* arm;
+> **delivers the W5/W7/W13 edge pairs of design 15.8**."*
+
+It delivered none of them. **Not attributed** — the arm may compute them under a further flag the
+brief did not name, or the emit may be missing. **The container has the source; I have the absence.**
+
+## ⚠ THE SIGNATURE REFUSAL PERSISTS — BUT THIS RUN MAY NOT BE THE TEST YOU INTENDED
+
+`*** REFUSING TO MEASURE. *** No channel pair matches the forced signature:` — printed again,
+identical to session 117.
+
+**The brief's condition was:** *"if the refusal persists WITH entropy present, that is a real
+instrument finding and I want it."* Read literally, it persisted. ⛔ **But I do not think this run
+satisfies the premise, and I would rather say so than hand you a false positive:**
+
+- Your stated mechanism was **MISO** entropy — *"$0000_5A5A reads ENTIRELY ZERO, so **MISO** carries
+  no entropy for the signature to key on."*
+- On a **write** arm the stamp goes out on **MOSI** (visibly: `$00 $01 $02 $03 $04 $05`), while
+  **MISO stays `$FF`-dominated** throughout — only R1 and the data response come back.
+- So **MISO entropy was still absent.** This run changed the wrong channel.
+
+**Recommendation, not a verdict:** a **read** of LBA 100_000 — now that it holds a stamped sector —
+puts entropy on MISO and is the unambiguous discriminator. That is one build with no hardware change.
+
+## Window placement — measured against your pre-registration
+
+| | pre-registered | measured |
+|---|---|---|
+| transaction length | ~373_000 sysclks | **421_064** (1_203 us) — **1.13x longer** |
+| coverage | ~61 % | **54.5 %** |
+
+```
+opened  12_462 sysclks after the transaction began
+closed -179_224 sysclks after it ended  ->  *** CAPTURE CLOSED BEFORE THE TRANSACTION FINISHED ***
+CS NEVER ROSE inside the window -- the selection outlives the capture
+```
+
+⭐ **Per your instruction I am NOT reporting the coverage shortfall as a depth failure** — it is
+pre-registered and expected, W10/W11 are agreed GETCT territory. What I *am* reporting is that **the
+transaction ran 13 % longer than the figure the pre-registration was built on**, and the unwatched
+tail is **179_224 sysclks**. The **CS envelope is therefore incomplete** — CS low from sample 0,
+never rose; R1 = 1_172 sysclks and is a **lower bound**.
+
+## G1 on this arm — a category mismatch, recorded not argued
+
+`G1 FAIL: 4_696 vs 4_736`. ⚠ The gate's own text reads *"4_736 SCK rises **per sector read**"* — this
+is a **write**. Recording that the read-derived constant was applied to a write transaction; consistent
+with your ruling that the constant is not an invariant. No claim attached.
+
+## Burst structure
+
+- longest contiguous run at exactly 14 sysclks/cell: **4_095 intervals**, samples 18_462..75_792 —
+  ⭐ **= 4_096 rises = an exact 512-byte data phase**, per your ruling on the off-by-one.
+- `t_entry` **3_325** = 237 bit cells + 7 · `t_exit` **9_205** = 657 cells + 7
+- **72 seams**, 161_994 sysclks, mean 2_249 · largest **9_205 @ 75_792** (immediately after the burst)
+- ⭐ **byte-to-byte gaps within 4 bit cells: 0**
+
+**HARDWARE NOW: card STILL SEATED**, `$0000_0F14`, socket EDGE, wires untouched. **LBA 100_000 now
+holds a freshly written position-stamped sector.** Unattended crossings since Stephen's last message: **2**.
