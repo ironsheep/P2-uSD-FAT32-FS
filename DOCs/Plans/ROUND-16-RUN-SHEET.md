@@ -424,7 +424,7 @@ hand back.** The attribution is the container's to make, and it has the diff.
 
 **Production driver is 30_448 bytes**, down from 31_036.
 
-### ⛔⛔ RE-ANCHORED 2026-08-29 — THE TARGET MOVED THREE MORE TIMES AFTER THIS BRIEF WAS WRITTEN
+### ⛔⛔ RE-ANCHORED 2026-08-28 — THE TARGET MOVED THREE MORE TIMES AFTER THIS BRIEF WAS WRITTEN
 
 Everything above was written against `babd272`. It is no longer the head, and one of the three
 commits since is a **behaviour change**, not a comment or a test edit. `{{CERTIFICATION_UNIT}}` is
@@ -1380,7 +1380,7 @@ queued behind them and none of them is your next command.
 - [x] **Step C** — certify the wires are non-affecting, both arms. Done as «#128», re-scoped by
   Stephen to a short mount/read/write run plus `SD_performance_benchmark` for the high-speed arm
 
-⛔⛔ **ORDERING, RECORDED 2026-08-29 SO IT IS NOT DISCOVERED LATER.** This sheet says *"three steps,
+⛔⛔ **ORDERING, RECORDED 2026-08-28 SO IT IS NOT DISCOVERED LATER.** This sheet says *"three steps,
 in order, and B does not begin until A passes."* **B, C and A2.2 (`«#129»`) all ran while A had never
 run**, and this checklist showed all three unticked the whole time. The reason is real and not a
 lapse — Step A needs the five-card set, which needs Stephen's hands, while B and C needed only the
@@ -2073,7 +2073,7 @@ transaction. This is the plain capture arm — 15_141 bytes of DEBUG data agains
 ### A2.3 — the 16-pin certification: MISO MIRROR vs MISO DIRECT
 
 ```bash
-# RETIRED 2026-08-29 -- CERTIFY_ROUTING NO LONGER EXISTS. Passing it builds the
+# RETIRED 2026-08-28 -- CERTIFY_ROUTING NO LONGER EXISTS. Passing it builds the
 # DEFAULT ARM SILENTLY: an ordinary capture that looks like a certification pass.
 # ./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D CERTIFY_ROUTING -t 180
 ```
@@ -2162,7 +2162,7 @@ second, independent fault and I want it reported as such rather than folded into
 ```bash
 cd tools
 ./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -t 180                    # A2.2 first light
-# RETIRED 2026-08-29 -- CERTIFY_ROUTING NO LONGER EXISTS, and A2.3 was withdrawn.
+# RETIRED 2026-08-28 -- CERTIFY_ROUTING NO LONGER EXISTS, and A2.3 was withdrawn.
 # Passing the flag builds the DEFAULT ARM SILENTLY. G3 is closed; see plan 11.1.
 # ./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D CERTIFY_ROUTING -t 180
 ```
@@ -2820,7 +2820,7 @@ first. Card seated `$0000_0F14`, socket EDGE, wires untouched, nothing written s
 
 ---
 
-# Container hand-back — 2026-08-29, session 102. STEP A, REDUCED. No card swap.
+# Container hand-back — 2026-08-28, session 102. STEP A, REDUCED. No card swap.
 
 **Bench is live and holds the card it last held. Nothing about the hardware changes for this run.**
 
@@ -2911,7 +2911,7 @@ scored 3019 mount failures as PASS once.**
 
 ---
 
-# Container hand-back — 2026-08-29, session 102b. STEP A CLOSE-OUT: one command, and it is my defect not yours.
+# Container hand-back — 2026-08-28, session 102b. STEP A CLOSE-OUT: one command, and it is my defect not yours.
 
 **Step A PASSED on the five cells it could reach. Nothing here reopens it.** Card stays as seated.
 
@@ -2982,10 +2982,10 @@ The suite totals and the write-refused count. That closes Step A completely.
 
 ---
 
-# Container hand-back — 2026-08-29, session 102c. TWO ARMS, ONE CROSSING. Card may stay seated.
+# Container hand-back — 2026-08-28, session 102c. TWO ARMS, ONE CROSSING. Card may stay seated.
 
 **Both are minutes. Neither needs a card swap and neither needs a wiring change.**
-⛔ Work only from this block. Three arms were retired on 2026-08-29 (`CERTIFY_ROUTING`,
+⛔ Work only from this block. Three arms were retired on 2026-08-28 (`CERTIFY_ROUTING`,
 `WIDE_AT_40`, `LEGACY_CHUNK`) and **passing a retired `-D` flag silently builds the default arm** —
 an ordinary capture that looks like a certification pass, with no compiler warning, because an
 undefined `-D` symbol is just a symbol nothing tests for.
@@ -3050,7 +3050,7 @@ findings and only one is a passing gate.
 
 ---
 
-# Container ruling — 2026-08-29, session 102d. STEP A STANDS across `0511f6e`.
+# Container ruling — 2026-08-28, session 102d. STEP A STANDS across `0511f6e`.
 
 **You were right to ask and right not to assume.** The three-SHA rule says a driver move restarts
 the certification unit, `0511f6e` moved the driver at 80 sites, and my brief said nothing. That is

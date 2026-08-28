@@ -84,7 +84,7 @@ of identical size.
 | `-D PROBE_MBR` | Reads sector 0 instead of the default probe sector. Read-only. |
 | `-D WRITE_CAPTURE` | Spends the capture window on the **write** rather than the read-back. Requires a `PATTERN_*` arm. |
 | `-D G9_COUNTER` | **No capture.** Silicon edge counters cross-check the landing pads on a mechanism that shares nothing with the streamer. |
-> **Retired 2026-08-29: `CERTIFY_ROUTING`, `WIDE_AT_40` and `LEGACY_CHUNK`.** 16-pin capture is gone
+> **Retired 2026-08-28: `CERTIFY_ROUTING`, `WIDE_AT_40` and `LEGACY_CHUNK`.** 16-pin capture is gone
 > from the instrument, and with it the arm that certified mirror against source in one window. If you
 > are working from an older note that names any of those three, **the flag no longer exists and
 > passing it builds the DEFAULT ARM SILENTLY** — you would get an ordinary capture believing you had

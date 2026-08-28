@@ -137,7 +137,7 @@ if [ $# -ge 1 ]; then
     check_file "$f" "$@"
 else
     # roster: the vehicles whose arms have actually bitten us, with every arm they carry
-    # CERTIFY_ROUTING and LEGACY_CHUNK left this roster on 2026-08-29 with the arms
+    # CERTIFY_ROUTING and LEGACY_CHUNK left this roster on 2026-08-28 with the arms
     # themselves (sprint plan section 11, rulings 1 and 2). They are not merely unused
     # here: -D on a symbol nothing tests builds the DEFAULT arm silently, so a retired
     # arm left in a roster measures the plain build twice and reports it as coverage.

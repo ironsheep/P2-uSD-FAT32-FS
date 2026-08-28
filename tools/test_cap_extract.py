@@ -135,7 +135,7 @@ def main():
         build_transcript(payload), 1, None, payload)
 
     run("harness prefix does not defeat the parser",
-        build_transcript(payload, prefix="[2026-08-29T14:21:35.084] Cog0    "),
+        build_transcript(payload, prefix="[2026-08-28T14:21:35.084] Cog0    "),
         1, None, payload)
 
     lines_a = build_transcript(payload, capseq=0)
