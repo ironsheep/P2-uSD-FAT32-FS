@@ -169,6 +169,10 @@
 ''                      visible in the payload. *** THIS ARM WRITES TO THE CARD. ***
 ''   -D PATTERN_AA      write $AA x 512 first. Preserves launchDelayAuto()'s certified 2:1
 ''                      forced-signature gate (design 11.6.1 gate 2). *** ALSO WRITES. ***
+''   -D PROBE_STAMPED   read LBA 100_000 WITHOUT writing it first. Read-only. Requires that
+''                      a PATTERN_LBA arm has stamped it previously. Exists because a read
+''                      that FOLLOWS the stamp write runs ~1.6x long on residual programming
+''                      busy and its data phase falls outside the window.
 ''   -D PROBE_MBR       read sector 0 instead of the default probe sector. Read-only.
 ''   -D WRITE_CAPTURE   capture the PATTERN WRITE instead of the read-back. Requires a
 ''                      PATTERN_* arm; delivers the W5/W7/W13 edge pairs of design 15.8.
@@ -825,6 +829,25 @@ CON ' ---- The probe transaction ----
     PROBE_SECTOR  = 100_000
 #elseifdef PATTERN_AA
     PROBE_SECTOR  = 100_000
+#elseifdef PROBE_STAMPED
+    ' *** THE SAME SECTOR AS PATTERN_LBA, BUT WITHOUT THE WRITE -- and that IS the point. ***
+    ' The bench measured on 2026-08-28 that a read immediately following the stamp write runs
+    ' 1.57x to 1.66x longer than the baseline (380_984 and 360_272 sysclks against 229_360),
+    ' with the bus-side numbers deterministic and only the transaction length moving. That is
+    ' residual programming busy from the write bleeding into the following read, and it pushes
+    ' the DATA PHASE OUTSIDE a 655 us window -- three successive arms failed to get stamped
+    ' data into the capture because of it, and one of them spent its whole window on
+    ' single-byte token polling.
+    '
+    ' Reading the sector in a run that does NOT first write it removes that confound: no
+    ' preceding program cycle, so the card answers at its normal latency and the burst lands
+    ' inside the window WITH real entropy on MISO.
+    '
+    ' *** IT DOES NOT WRITE, SO IT ASSUMES A PATTERN_LBA ARM HAS STAMPED LBA 100_000 ALREADY,
+    ' and it does not verify that. analyseSector() and reportPositionStamp() report what they
+    ' actually find, so an unstamped sector shows up as an all-zero or mismatched read rather
+    ' than as a silently wrong measurement.
+    PROBE_SECTOR  = 100_000
 #elseifdef PROBE_MBR
     PROBE_SECTOR  = $0000_0000
 #else
@@ -1045,6 +1068,15 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     ' confident number that was never computed. It runs before the card is touched.
     if not analysisSelfTest()
         debug(zstr_(@pz004))
+        finish()
+        return
+
+    ' *** AND SO DOES THE CHANNEL-IDENTIFICATION RULE, WHICH CHANGED 2026-08-28. ***
+    ' Same reason and same placement as the reducer's self-test above: it decides which
+    ' channel the launch delay is measured against, so a wrong answer here misattributes
+    ' M1 -- the core number of the B-series -- rather than failing visibly.
+    if not launchDelayAutoSelfTest()
+        debug(zstr_(@pz188))
         finish()
         return
 
@@ -3126,7 +3158,124 @@ PRI sectorBitTransitions() : count | idx, bitIdx, cur, prev
 ' The phase measurement -- kept, and now cross-checked against the harness map
 ' -------------------------------------------------------------------------------------------
 
-PRI launchDelayAuto(halfPeriod) | chIdx, trans, sckCh, misoCh, sckTrans, misoTrans, wantSck, wantMiso, lo, hi, idx, prevSample, curSample, changed
+PRI launchDelayAutoSelfTest() : ok | want, got, varied, first
+' *** PROTECTED -- DO NOT STRIP. It runs before any capture is taken. ***
+'
+' The channel-identification rule changed on 2026-08-28 from "identify BOTH channels by
+' transition count" to "identify SCK by signature, take the data channel from the certified
+' map". That is a NEW JUDGEMENT, and this file's standing rule is that a judgement which has
+' only ever been seen to agree has been RUN, not verified.
+'
+' Six vectors over pickSckChan(), which is pure over chanTrans[]. wantSck is fixed at 8_190 --
+' the value measured on silicon 2026-08-28 for a 57_330-sample burst at hp=7 -- so the band
+' arithmetic is checked against a real operating point rather than a round number.
+'
+' *** The last two are the ones that matter and they are opposite failures: a signature landing
+' on the WRONG channel must be REPORTED (not silently accepted, which is the -D WRONG_BASE /
+' G4 case), and a channel that is merely close must be REJECTED. A rule that only ever
+' answers "found it" cannot distinguish a good capture from a wrong base.
+
+    ok     := TRUE
+    varied := FALSE
+    first  := -99
+    debug(zstr_(@pz185))
+    want := 8_190
+
+    ' *** EVERY VECTOR RUNS. Written as `if not ...` rather than `ok := ok and ...` because
+    ' Spin2's `and` short-circuits: one early failure would SKIP the rest, and the
+    ' vacuous-pass guard below would then never get to see the spread it convicts on.
+    ' exact, on the mapped channel
+    if not ldVector(@ldvExact, want, want, CH_SCK, @first, @varied)
+        ok := FALSE
+    ' inside the band: 95 % and 105 % both accepted
+    if not ldVector(@ldvLoBand, want, (want * 95) / 100, CH_SCK, @first, @varied)
+        ok := FALSE
+    if not ldVector(@ldvHiBand, want, (want * 105) / 100, CH_SCK, @first, @varied)
+        ok := FALSE
+    ' outside the band: 80 % rejected -- close is not a match
+    if not ldVector(@ldvOut, want, (want * 80) / 100, -1, @first, @varied)
+        ok := FALSE
+    ' nothing anywhere
+    if not ldVector(@ldvSilent, want, 0, -1, @first, @varied)
+        ok := FALSE
+    ' *** THE WRONG-BASE SHAPE: the signature sits on MISO's channel, not SCK's. ***
+    ' It must be FOUND and RETURNED so the caller's map-disagreement warning can fire.
+    if not ldVectorAt(@ldvWrongCh, want, want, CH_MISO, CH_MISO, @first, @varied)
+        ok := FALSE
+
+    ' *** THE VACUOUS-PASS GUARD, for the same reason the continuity fixture carries one: a
+    ' rule stuck at one answer passes exactly the vectors expecting that answer. These six
+    ' expect three distinct results (CH_SCK, -1, CH_MISO), so one repeated answer convicts it
+    ' regardless of the score.
+    if not varied
+        ok := FALSE
+        debug(zstr_(@pz186))
+
+    if ok
+        debug(zstr_(@pz187))
+    debug(" ")
+
+
+PRI ldVector(pName, want, place, expect, pFirst, pVaried) : passed
+' One vector with the count placed on SCK's own channel.
+    return ldVectorAt(pName, want, place, CH_SCK, expect, pFirst, pVaried)
+
+
+PRI ldVectorAt(pName, want, place, atCh, expect, pFirst, pVaried) : passed | got
+' Load chanTrans[] with a single non-zero channel and run the real rule over it.
+' chanTrans is refilled from the capture by launchDelayAuto(), so borrowing it here is safe.
+
+    longfill(@chanTrans, 0, CH_WINDOW)
+    chanTrans[atCh] := place
+    got := pickSckChan(want)
+    passed := (got == expect)
+
+    if long[pFirst] == -99
+        long[pFirst] := got
+    elseif got <> long[pFirst]
+        long[pVaried] := TRUE
+
+    if passed
+        debug("    ", zstr_(pName), " -> ch ", sdec_(got))
+    else
+        debug("    *** FAIL: ", zstr_(pName), " -> ch ", sdec_(got), ", expected ch ", ...
+              sdec_(expect), " ***")
+
+
+PRI pickSckChan(wantSck) : ch
+' *** A PURE FUNCTION OVER chanTrans[]. IT TOUCHES NO PIN AND READS NO CAPTURE. ***
+' Factored out for one reason: it is the DECISION, and this file has already paid for a
+' decision that could only be exercised by running the rig. The continuity evaluator was
+' wrong through two successive repairs and was caught only because it tested itself first.
+' launchDelayAutoSelfTest() feeds this hand-built vectors before any capture is taken.
+'
+' Returns the channel whose transition count matches the SCK signature within +/-10 %, or
+' -1 for none. SCK is chosen BY SIGNATURE rather than from the map on purpose: the count is
+' set by the clock and not by the data, so it is the one fixture-independent identification
+' available -- and it is what makes -D WRONG_BASE (gate G4) still fail, since a wrong base
+' moves SCK off the channel the map names.
+
+    ch := -1
+    repeat ch from CH_FIRST to CH_LAST
+        if chanTrans[ch] > (wantSck * 9 / 10) and chanTrans[ch] < (wantSck * 11 / 10)
+            return ch
+    return -1
+
+
+PRI dataChanForArm() : chan
+' Which channel carries the PAYLOAD on this arm, from the harness map rather than from the
+' data. A read is answered by the card on MISO; a write is driven by us on MOSI. Stated as
+' one function so the two call sites cannot drift, and so the direction is a BUILD FACT
+' rather than something re-derived from whatever happens to be on the wire.
+
+#ifdef WRITE_CAPTURE
+    chan := CH_MOSI
+#else
+    chan := CH_MISO
+#endif
+
+
+PRI launchDelayAuto(halfPeriod) | chIdx, trans, sckCh, dataCh, sckTrans, dataTrans, wantSck, wantData, lo, hi, idx, prevSample, curSample, changed
 ' *** THE CHANNELS IDENTIFY THEMSELVES, AND THE 2:1 RATIO IS THE GATE. ***
 '
 ' With the burst located, SCK toggles every hp samples and $AA makes MISO toggle every 2*hp,
@@ -3139,9 +3288,12 @@ PRI launchDelayAuto(halfPeriod) | chIdx, trans, sckCh, misoCh, sckTrans, misoTra
 ' strictly stronger than either: a signature that identifies a DIFFERENT channel than the
 ' harness does is a finding, not a detail.
 '
-' On the position-stamped arm the 2:1 signature does NOT hold -- that is the whole point of a
+' *** THIS USED TO SAY THE REFUSAL WAS CORRECT. IT WAS NOT. *** The old text read: "On the
+' position-stamped arm the 2:1 signature does NOT hold -- that is the whole point of a
 ' non-uniform pattern -- so this refuses, correctly, and the decode gate carries the map
-' instead.
+' instead." That accepted, as by-design, that M1 -- the launch delay, the core number of the
+' whole B-series -- is unmeasurable on every arm the campaign permits. See the identification
+' block below: the signature is satisfiable ONLY by $AA, which B1 and A2.5 forbid by name.
 
     if halfPeriod < 1
 #ifndef NO_CAPTURE
@@ -3160,11 +3312,9 @@ PRI launchDelayAuto(halfPeriod) | chIdx, trans, sckCh, misoCh, sckTrans, misoTra
         return
 
     wantSck  := (hi - lo) / halfPeriod
-    wantMiso := (hi - lo) / (halfPeriod * 2)
+    wantData := (hi - lo) / (halfPeriod * 2)     ' the $AA reference: one transition per bit
     sckCh    := -1
-    misoCh   := -1
     sckTrans := 0
-    misoTrans := 0
 
 #ifdef RPT_LAUNCH
     debug(zstr_(@pz118))
@@ -3187,50 +3337,93 @@ PRI launchDelayAuto(halfPeriod) | chIdx, trans, sckCh, misoCh, sckTrans, misoTra
                     chanTrans[chIdx]++
         prevSample := curSample
 
+    ' *** THE MEASURED COUNTS ARE EMITTED UNCONDITIONALLY, AND THEY NEVER WERE. ***
+    ' The old block printed only its EXPECTATIONS and then returned at the refusal, so a
+    ' refusal could not be diagnosed from its own transcript: the bench was asked for the
+    ' measured per-channel counts on 2026-08-28 and correctly reported that the instrument
+    ' emits none, rather than supplying numbers it had not produced or reporting them as zero.
+    ' A gate that refuses must show the reading it refused on.
+#ifndef NO_CAPTURE
+    debug("    burst span ", udec_(hi - lo), " samples;  SCK reference ", udec_(wantSck), ...
+          " transitions,  data reference ", udec_(wantData), " (the $AA case)")
+#endif
     repeat chIdx from CH_FIRST to CH_LAST
-        trans := chanTrans[chIdx]
-        if trans > (wantSck * 9 / 10) and trans < (wantSck * 11 / 10)
-            sckCh    := chIdx
-            sckTrans := trans
-        elseif trans > (wantMiso * 9 / 10) and trans < (wantMiso * 11 / 10)
-            misoCh    := chIdx
-            misoTrans := trans
+#ifndef NO_CAPTURE
+        debug("      ch ", udec_(chIdx), " P", udec_(padPinFor(chIdx)), " ", ...
+              zstr_(channelName(chIdx)), " : ", udec_(chanTrans[chIdx]), " transitions")
+#endif
 
-    if sckCh < 0 or misoCh < 0
+    ' *** SCK IS IDENTIFIED BY SIGNATURE. THE DATA CHANNEL IS TAKEN FROM THE MAP. ***
+    '
+    ' It used to identify BOTH by transition count, and that made the whole measurement
+    ' depend on what was written to the card. wantData is (hi-lo)/(halfPeriod*2) -- one
+    ' transition per BIT CELL -- so a data channel only matches when EVERY BIT DIFFERS FROM
+    ' THE LAST. Measured 2026-08-28 against a 4_096-bit data phase needing 4_095 transitions:
+    ' $AA gives 4_095 (100 %, the only pass), a position stamp 0..255 gives 2_047 (50 %), a
+    ' RANDOM sector gives 2_038 (49.8 %), an all-zero sector gives 0.
+    '
+    ' *** So the old gate was not merely strict, it was UNSATISFIABLE BY ANY SECTOR CARRYING
+    ' INFORMATION: an alternating pattern is the one input that passes, and it alternates
+    ' precisely because it carries none. Meanwhile B1 and A2.5 pre-register that $AA must
+    ' NEVER be used, since a pattern identical to its own one-bit rotation cannot show the
+    ' bit-slip this campaign exists to detect. The instrument's core measurement and the
+    ' campaign's core fixture rule were mutually exclusive.
+    '
+    ' SCK is different and stays a gate: its transition count is set by the CLOCK, not by the
+    ' data, so it is fixture-independent -- and keeping the refusal on SCK alone is what
+    ' preserves -D WRONG_BASE / gate G4, because a wrong base moves SCK off where the map says.
+    '
+    ' The data channel now comes from the harness map, which *** A1.1 CERTIFIED ON SILICON on
+    ' 2026-08-28 (four stubs followed their own pad and no other, control open). Deriving it
+    ' from entropy was a safety net for an UNCERTIFIED map; that net is now unnecessary and
+    ' was actively blocking the campaign.
+    sckCh := pickSckChan(wantSck)
+    if sckCh >= CH_FIRST
+        sckTrans := chanTrans[sckCh]
+
+    if sckCh < 0
 #ifndef NO_CAPTURE
         debug(zstr_(@pz119))
 #endif
-#ifdef RPT_LAUNCH
-        debug("    expected SCK ~", udec_(wantSck), " and MISO ~", udec_(wantMiso), " transitions.")
-#endif
-#ifdef RPT_LAUNCH
+#ifndef NO_CAPTURE
         debug(zstr_(@pz120))
 #endif
-#ifdef RPT_LAUNCH
+        return
+
+    if sckCh <> CH_SCK
+#ifndef NO_CAPTURE
+        debug(zstr_(@pz123))
+#endif
+#ifndef NO_CAPTURE
+        debug("    >>> the map says SCK is ch ", udec_(CH_SCK), ", the data says ch ", ...
+              udec_(sckCh), ". Do not average them.")
+#endif
+
+    ' The map names the channel the DATA rides on, and it differs by direction: a read is
+    ' answered on MISO, a write is driven on MOSI. The old code only ever looked for MISO,
+    ' which is a second reason the write arm refused -- it was watching an idle line.
+    dataCh    := dataChanForArm()
+    dataTrans := chanTrans[dataCh]
+
+    if dataTrans < 1
+#ifndef NO_CAPTURE
+        debug("    *** REFUSING TO MEASURE: ", zstr_(channelName(dataCh)), " never moved in")
+#endif
+#ifndef NO_CAPTURE
         debug(zstr_(@pz121))
 #endif
         return
 
-#ifdef RPT_LAUNCH
-    debug("    channels identified FROM THE DATA: SCK = ch ", udec_(sckCh), " (", ...
-          udec_(sckTrans), " transitions), MISO = ch ", udec_(misoCh), " (", udec_(misoTrans), ")")
+    if dataTrans < (wantData * 9 / 10)
+#ifndef NO_CAPTURE
+        debug("    note: ", zstr_(channelName(dataCh)), " carries ", udec_(dataTrans), ...
+              " transitions against the $AA reference ", udec_(wantData), " -- EXPECTED on any")
 #endif
-#ifdef RPT_LAUNCH
-    debug("    ratio x1000 = ", udec_((sckTrans * 1000) / misoTrans), "   (2000 = the forced 2:1)")
-#endif
-    if sckCh == CH_SCK and misoCh == CH_MISO
-#ifdef RPT_LAUNCH
+#ifndef NO_CAPTURE
         debug(zstr_(@pz122))
 #endif
-    else
-#ifndef NO_CAPTURE
-        debug(zstr_(@pz123))
-#endif
-#ifdef RPT_LAUNCH
-        debug("    >>> SCK = ch ", udec_(CH_SCK), " and MISO = ch ", udec_(CH_MISO), ...
-              ". One of the two is wrong; do not average them.")
-#endif
-    measureLaunchDelay(sckCh, misoCh, lo, hi, halfPeriod)
+
+    measureLaunchDelay(sckCh, dataCh, lo, hi, halfPeriod)
 
 
 ' channelTransitionsIn() is GONE. launchDelayAuto() was its only caller, and it now takes all
@@ -4010,6 +4203,20 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
              BYTE    "    *** G1 is forced to FAIL for exactly that reason -- do not read it as", 13, 10
              BYTE    "    *** a driver finding. Compare this endptr against the header's sample", 13, 10
              BYTE    "    *** count: their ratio names how much of the transaction was seen.", 0
+    ldvExact   BYTE    "EXACT    signature dead on, mapped channel  ", 0
+    ldvLoBand  BYTE    "BAND-LO  95 % of the reference, accepted    ", 0
+    ldvHiBand  BYTE    "BAND-HI  105 % of the reference, accepted   ", 0
+    ldvOut     BYTE    "OUT      80 % -- close, and REJECTED        ", 0
+    ldvSilent  BYTE    "SILENT   no channel moved at all            ", 0
+    ldvWrongCh BYTE    "WRONG-CH signature on MISO's channel        ", 0
+    pz188    BYTE    "  *** CHANNEL-IDENTIFICATION SELF-TEST FAILED. THE LAUNCH DELAY WOULD BE", 13, 10
+             BYTE    "  *** MEASURED AGAINST AN UNKNOWN CHANNEL. REFUSING TO RUN.", 0
+    pz185    BYTE    "  ------------- CHANNEL-IDENTIFICATION SELF-TEST -------------", 0
+    pz186    BYTE    "    *** VACUOUS PASS: every vector returned the same channel. The rule is", 13, 10
+             BYTE    "    *** answering with a CONSTANT -- read the score as TOTAL FAILURE.", 0
+    pz187    BYTE    "    >>> SELF-TEST PASSED. Exact, both band edges, out-of-band, silent, and a", 13, 10
+             BYTE    "    >>> signature on the WRONG channel -- found and returned, so the caller's", 13, 10
+             BYTE    "    >>> map-disagreement warning can fire. The rule can say no.", 0
     pz180    BYTE    "    *** VACUOUS PASS DETECTED. THE SCORE ABOVE MEANS NOTHING. ***", 13, 10
     pz181    BYTE    "    *** Any vector that 'passed' did so only because that constant is", 13, 10
              BYTE    "    *** the answer it expected. Read the score as TOTAL FAILURE.", 13, 10
@@ -4132,10 +4339,16 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
     pz116    BYTE    "  ---------------- SCK -> MISO LAUNCH DELAY ----------------", 0
     pz117    BYTE    "    *** REFUSING TO MEASURE: no burst of usable length was located. ***", 0
     pz118    BYTE    "  ---------------- SCK -> MISO LAUNCH DELAY ----------------", 0
-    pz119    BYTE    "    *** REFUSING TO MEASURE. *** No channel pair matches the forced signature:", 0
-    pz120    BYTE    "    On -D PATTERN_LBA this is EXPECTED: a position-stamped sector is not $AA", 0
-    pz121    BYTE    "    and does not force a 2:1 ratio. Arm -D PATTERN_AA for this measurement.", 0
-    pz122    BYTE    "    >>> AND THEY AGREE WITH THE HARNESS MAP. Two independent routes, one answer.", 0
+    pz119    BYTE    "    *** REFUSING TO MEASURE: no channel carries the SCK signature. ***", 0
+    pz120    BYTE    "    SCK's transition count is set by the CLOCK, not by the data, so this is", 13, 10
+             BYTE    "    NOT a fixture problem -- it means the capture is not looking at the bus the", 13, 10
+             BYTE    "    harness map describes. That is what -D WRONG_BASE (gate G4) provokes on", 13, 10
+             BYTE    "    purpose; unprovoked, suspect the base, the map, or the burst window.", 0
+    pz121    BYTE    "    the burst window, so there is no launch edge to measure it against.", 0
+    pz122    BYTE    "    sector carrying INFORMATION. Only $AA reaches the reference, and it does so", 13, 10
+             BYTE    "    by carrying none. Reported as commentary; the map, not the pattern, chose", 13, 10
+             BYTE    "    the channel. (Measured 2026-08-28: $AA 4_095 of 4_095, stamp 2_047, random", 13, 10
+             BYTE    "    2_038, all-zero 0.)", 0
     pz123    BYTE    "    >>> *** THE SIGNATURE DISAGREES WITH THE HARNESS MAP. *** The harness says", 0
     pz124    BYTE    "    *** the distribution's range. This is the high-oversampling regime; the", 0
     pz125    BYTE    "    *** structural gates above still hold, the margin figure does not.", 0
