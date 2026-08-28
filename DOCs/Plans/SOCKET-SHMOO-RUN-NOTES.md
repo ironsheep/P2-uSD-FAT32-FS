@@ -18608,3 +18608,108 @@ P54 control moved nothing.` · **G2 stub transparency: PASS** · G1, G3–G9 `N/
 the whole step, and is what 2j could not leave behind.
 
 **NEXT CARD: none** *(socket empty, wires fitted)*
+
+---
+
+# Session 106 — bench — 2026-08-28 — ⛔⛔ 3a / A2 CANNOT RUN: **THE REDUCER INVENTS AN EDGE, AND BOTH ARMS THEN HANG**
+
+Buildable `ff793da`; driver `410e20e`; roster `82d6d4b`. Source scope clean.
+Card: **`Gigastone "Camera Plus" microSD XC I, A1 V30 U3 64GB` — VIOLET-MARKED**, the continuity
+control, `$0000_0F14`, identity read before the runs. Wires fitted, certified field-for-field at 2k.
+
+## ⛔ THE INSTRUMENT REFUSES ITS OWN RESULTS
+
+```
+---------------- ANALYSIS SELF-TEST ----------------
+limb 1 square wave: reducer 586 events;  raw scan 585 changes;  painter 585 changes (+1 initial)
+limb 1 SCK rises  : reducer 293   closed form 292
+limb 1 decode     : first MOSI byte $$51   expected $$51
+limb 1 census     : 293 rises, 293 in CS;  closed form 292
+limb 2 constant   : reducer 1 events, 1 rises;  painter says 0 changes
+*** FAIL: a constant capture produced motion. The reducer invents edges. ***
+*** ANALYSIS SELF-TEST FAILED. EVERY NUMBER BELOW IS UNTRUSTWORTHY. ***
+*** Report the self-test lines and disregard the run.                ***
+```
+
+⭐ **limb 1 passes all four checks** — square wave, SCK rises, MOSI decode `$51`, census. **limb 2
+is a CONSTANT capture, which must yield ZERO events; the reducer reports 1 event and 1 rise** while
+the painter correctly reports 0 changes. The fault is a spurious edge at the start of a
+constant-level capture.
+
+## ⛔ AND THEN BOTH ARMS HANG
+
+| arm | self-test | after it | exit |
+|---|---|---|---|
+| **A2.2** plain (`-t 180`) | ⛔ FAIL | **no further output, hangs to timeout** | 3 |
+| **A2.2** repeat | ⛔ FAIL — identical | hangs to timeout | 3 |
+| **A2.3** `-D CERTIFY_ROUTING` (`-t 180`) | ⛔ **FAIL — identical** | hangs to timeout | 3 |
+
+Logs 3_467 B and 3_355 B, clean ASCII. **Deterministic, 3 for 3.** Neither arm reaches its capture,
+so nothing downstream of the self-test executes at all.
+
+⭐ **The fault is UNIVERSAL, not arm-specific** — A2.3 is a different build (15_531 B DEBUG vs
+15_141) and fails at the identical point. It is in the **shared analysis path**.
+
+## What 3a therefore could NOT deliver
+
+| asked for | status |
+|---|---|
+| four channels' edge counts | ⛔ never reached |
+| CS-anchored running budget | ⛔ never reached |
+| first real transaction | ⛔ never reached |
+| A2.3 MISO **mirror vs direct** | ⛔ never reached |
+| ⭐ **M1 gate — 10.000 sysclks, zero spread** | ⛔ **UNEVALUABLE** |
+
+⚠ **The brief made M1 the trust anchor**: *"a miss means no other number from the seating is
+trustworthy."* It is not a miss — **it never ran**. Those are different findings and the distinction
+matters: an unrun gate is not a failed gate.
+
+⛔ **NOT the rig, NOT the driver edit.** The self-test runs on **hand-built vectors before any
+hardware data is touched**, and limb 1 passes on the same code path. The wiring was certified
+field-for-field identical at 2k, and `d5ee20b`→`410e20e` touched the FAT-free and write paths while
+this is pure analysis. **This is an instrument defect and the fix is container-side.**
+
+⛔ `debugGetWriteRefusedCount()` — **no regression suite was run this seating**, so there is nothing
+to report. Not claiming 0.
+
+## ⛔ SEPARATE FINDING — `check_debug_cap.sh` CANNOT PASS AT THIS BENCH
+
+The gate the container built to prevent silent-mute boards reports **`COMPILE FAILED` on all five
+arms**, and **`RESULT: FAIL`** — while the same source compiles fine by hand and `HARNESS_CONTINUITY`
+had run successfully minutes earlier.
+
+**Cause:** `check_debug_cap.sh:49,51` invoke `timeout 300 pnut-ts …`.
+
+```
+command -v timeout   ->  NOT FOUND      (GNU coreutils; absent on stock macOS)
+command -v gtimeout  ->  /opt/local/bin/gtimeout
+pnut-ts -q …         ->  exit 0, works fine
+```
+
+`timeout` does not exist on macOS, so every compile returns non-zero and every arm is scored
+`COMPILE_FAIL`. ⭐ **A gate that fails unconditionally cannot report a real cap violation** — it
+would hide the very failure it was built to catch, behind universal failure. **The container cannot
+detect this: it runs GNU coreutils.** *(Same class as the bash-3.2 portability rule already in the
+overlay.)*
+
+**Measured by hand instead**, which is what unblocked the runs — and it **reproduces the container's
+figures exactly**:
+
+| arm | DEBUG data | free | |
+|---|---|---|---|
+| (plain) | **15_141** | 1_243 | ✅ matches brief |
+| `-D CERTIFY_ROUTING` | **15_531** | 853 | ✅ matches brief |
+| `-D HARNESS_CONTINUITY` | 10_729 | 5_655 | ✅ |
+
+**So the cap was never the problem here** — both arms were under it and both printed. Heeded the
+brief's warning: **no `-D VERBOSE` and no `-D RPT_*` were added to either arm.**
+
+## Hand-back — §6
+
+1. **Tree state.** clean, start and end. Buildable `ff793da`, driver `410e20e`, roster `82d6d4b`.
+2. **The observation, not the verdict.** The reducer produces a spurious edge on a constant capture;
+   both capture arms fail the self-test identically and then hang before the capture. 3/3.
+3. **Steps completed.** A2.2 ⛔ · A2.3 ⛔ · M1 ⛔ unevaluable · not proceeding to A2.4/A2.5 per the
+   brief.
+
+**NEXT CARD: retain**
