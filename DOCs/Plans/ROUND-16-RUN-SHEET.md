@@ -2078,3 +2078,67 @@ run this seating should show it at **0**.
 
 Hand back with both results. **Do not proceed to A2.4/A2.5** (whole-transaction depth) — that needs
 the position-stamped-sector fixture and a formattable card, and it is a separate seating.
+
+---
+
+## 3b. ▶ RE-RUN A2.2 + A2.3 — the reducer is exonerated; the loop was walking backwards
+
+**Your self-test call was correct and it earned its place.** It stopped the run before a single
+number was produced, which is exactly what the protected block exists for.
+
+### THE CAUSE — and the reducer never invented anything
+
+`reducedCountRises` reads `repeat evtIdx from 1 to capCtl[CTL_EVENTS] - 1`. On a constant capture
+`CTL_EVENTS` is 1, so that is **`from 1 to 0`** — and ⛔ **Spin2 derives loop direction from the
+operands.** P2KB `p2kbSpin2Repeat`: *"FROM/TO automatically determines direction."* It does not
+skip. It iterates **1, then 0**, reading `capEvents[1]` — a slot never written. **The invented edge
+was stale memory, not the reducer.**
+
+⭐ **Swept as a class, not an instance.** Four loops share the shape, and two of them produce
+certification evidence:
+
+| line | method | produces |
+|---|---|---|
+| 2048 | `censusWalk` | ⭐ **G1's rise count** |
+| 2600 | `reducedCountEvents` | event totals |
+| 2616 | `reducedCountRises` | the limb-2 failure |
+| 2661 | `decodeStream` | ⭐ **G5's decode** |
+
+All four now stop before the loop when there are fewer than two events. Fixed in `d0a4383`; both
+capture arms build; the cap is unchanged on all five arms.
+
+### ⚠ THE HANG — a prediction, not a claim
+
+I did **not** find a separate fault for it, and `finish()` looks sound (it emits `END_SESSION`
+unconditionally, and `cardOpened` is FALSE at that point so it never touches a card API).
+
+⭐ **The likely mechanism is the same bug.** With `events == 0`, `from 1 to events - 1` is
+`from 1 to -1`, which walks **1, 0, −1** — an **out-of-bounds read at `capEvents[-1]`**. That is
+enough to corrupt state and hang.
+
+⛔ **Stated as a prediction because it is one.** If the hang persists after `d0a4383`, it is a
+second, independent fault and I want it reported as such rather than folded into this one.
+
+### THE RUN — same two, same card, socket already loaded
+
+```bash
+cd tools
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -t 180                    # A2.2 first light
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D CERTIFY_ROUTING -t 180 # A2.3 mirror vs direct
+```
+
+**Expected first:** the self-test passes **both** limbs — limb 2 reading `1 event, 0 rises,
+painter 0 changes`. If limb 2 still fails, stop and report; nothing downstream is trustworthy.
+
+Then everything §3a asked for and could not reach: four channels' edge counts, the CS-anchored
+running budget, the first real transaction, and MISO mirror vs direct. **The M1 gate becomes
+evaluable again** — pre-registered 10.000 sysclks, zero spread, and the driver's two changes are in
+the FAT-free and write paths while M1 is a read-path launch delay.
+
+### ✅ AND YOUR SECOND FINDING IS FIXED
+
+`check_debug_cap.sh` called `timeout`(1), which macOS does not have, so every arm scored
+COMPILE_FAIL and the gate failed **unconditionally** — reporting nothing while looking like it was
+checking. It now uses `timeout`, falls back to `gtimeout`, and runs bare otherwise; the bare branch
+is verified rather than assumed. ⭐ **Your hand measurements matched mine exactly**, which is what
+established the cap was never the A2 blocker.
