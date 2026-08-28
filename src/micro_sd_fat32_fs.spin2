@@ -504,6 +504,9 @@ CON ' FAT32 directory entry markers
   DIR_ENTRY_SIZE     = 32                                                     ' Bytes per directory entry
 
 CON ' FAT32 cluster chain markers (FAT32 File System Spec)
+
+  FREE_CHAIN_LOOP_LIMIT = 100_000       ' freeClusterChain safety cap -- tested BEFORE any
+                                        ' zeroing, so a cyclic chain destroys nothing
   FAT32_EOC_MIN        = $0FFF_FFF8                                           ' Minimum end-of-chain marker
   FAT32_EOC_MARK       = $0FFF_FFFF                                           ' End-of-chain marker for new allocations
   FAT32_ENTRY_MASK     = $0FFF_FFFF                                           ' Low 28 bits: cluster number
@@ -814,6 +817,8 @@ DAT  ' ---- Singleton Control ----
         last_cmd18_fail                         BYTE    0                        ' Failure path: 0=none, 1=R1 reject, 2=data token, 3=CMD12 incomplete, 4=CMD13, 5=CMD12 tolerated, 6=R1 timeout
         last_cmd18_sread                        BYTE    0                        ' sectors_read at end of loop (before CMD12/CMD13)
         last_cmd12_r1                           BYTE    0                        ' Last R1 from CMD12 (sendStopTransmission)
+        diag_write_refused_sector               LONG    -1                       ' Last sector the metadata-region floor refused (-1 = never fired)
+        diag_write_refused_count                LONG    0                        ' How many times the floor fired -- MUST be 0 in a passing run
         last_cmd12_busy                         BYTE    0                        ' CMD12 busy result: 0=ok, 1=timeout, 2=R1 error, 3=busy timeout
         cmd12_capture_len                       BYTE    0                        ' Number of bytes captured in cmd12_capture[]
         cmd12_capture                           BYTE    0[16]                    ' Raw byte stream after CMD12 stuff byte (for framing analysis)
@@ -3214,6 +3219,27 @@ PUB debugGetEffectiveAlignDelay() : delay
 '' @returns delay - the effective WAITX value in sysclks
 
   delay := effectiveAlignDelay()
+
+PUB debugGetWriteRefusedCount() : count
+'' How many times writeSector()'s metadata-region floor refused a write.
+''
+'' ⛔ THIS MUST BE ZERO IN ANY PASSING RUN. The floor is a correct-by-construction
+'' backstop: a non-zero count means the driver computed a write destination below the
+'' volume's boot sector, which would have corrupted filesystem metadata -- LBA 0 being
+'' the MBR and the whole volume with it.
+''
+'' Pair with debugGetWriteRefusedSector(). Together they settle the 2026-08-28 finding:
+'' if this is non-zero the address was COMPUTED wrong; if it stays zero and LBA 0 is
+'' damaged again, the address was corrupted ON THE WIRE.
+''
+'' @returns count - Number of refusals since load (0 = the floor never fired)
+  count := diag_write_refused_count
+
+PUB debugGetWriteRefusedSector() : sector
+'' The last sector writeSector()'s metadata-region floor refused, or -1 if it never fired.
+''
+'' @returns sector - Refused sector number, or -1 when debugGetWriteRefusedCount() is 0
+  sector := diag_write_refused_sector
 
 PUB debugGetStatusChecksSkipped() : count
 '' DIAGNOSTIC ONLY: how many times post-write status verification was SKIPPED.
@@ -7477,6 +7503,23 @@ PRI freeClusterChain(first_cluster) : status | clus, next_clus, last_clus, fat_s
         DEBUG[CH_FILE]("  [freeClusterChain] FAT read FAILED at cluster ", udec_(clus))
         status := E_IO_ERROR                                                    '   Following a garbage link would free clusters
         quit                                                                    '   belonging to other files.
+      ' A link cell holding a value below ROOT_CLUSTER is not a chain link: 0 means FREE
+      ' and 1 is reserved. The `until` test only stops on END-OF-CHAIN, so without this
+      ' the loop runs again with clus == 0, readFat(0) loads FAT sector 0, and the zeroing
+      ' below destroys FAT[0]'s MEDIA DESCRIPTOR -- then commits it to both FATs.
+      ' Observed on the card 2026-08-28: FAT[0][0] read $0000_0000 where FAT32 requires
+      ' $0FFF_FFF8. Abort exactly as a failed read does, and for the same reason: following
+      ' a bad link frees clusters belonging to other files.
+      if next_clus +< ROOT_CLUSTER
+        DEBUG[CH_FILE]("  [freeClusterChain] REFUSING link below ROOT_CLUSTER: ", udec_(next_clus))
+        status := E_BAD_CHAIN
+        quit
+      ' The safety cap is tested AFTER the zeroing below, so a cyclic chain would zero
+      ' 100_001 cells before stopping. Test it here, before anything is destroyed.
+      if loop_count > FREE_CHAIN_LOOP_LIMIT
+        DEBUG[CH_FILE]("  [freeClusterChain] safety limit at cluster ", udec_(clus))
+        status := E_BAD_CHAIN
+        quit
       LONG[@fat_buf + ((clus << 2) & SECTOR_OFFSET_MASK)] := 0                  '  zero the FAT entry
       if fsi_free_count <> $FFFF_FFFF                                           '  track free count incrementally
         fsi_free_count++
@@ -9286,6 +9329,29 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
     other:                                                                      ' BUF_DATA or default
       p_buf := @buf
       p_cache := @sec_in_buf
+
+  ' *** METADATA-REGION FLOOR. Correct-by-construction backstop; must never fire in a
+  ' passing run. *** Same shape and same reasoning as do_write_h's `h_sector < root_sec`
+  ' refusal: no filesystem-tier write has any business below the volume's own boot sector,
+  ' so a destination there means an address was computed wrong -- and LBA 0 specifically is
+  ' the MBR, whose loss costs the whole volume.
+  '
+  ' WHY THIS EXISTS: on 2026-08-28 a complete, coherent FAT sector was found written to
+  ' LBA 0 on a live card. Inspection could not produce a code path that computes 0, which
+  ' leaves the address being corrupted in transit as the leading explanation -- and that
+  ' cannot be told from a computation fault while the write goes through silently. This
+  ' guard splits exactly that fork: if it FIRES, the driver computed the address and
+  ' getDiagWriteSector() names the caller; if it never fires and LBA 0 is damaged again,
+  ' the corruption happened on the wire.
+  '
+  ' ⚠ Deliberately gated on MODE_FILESYSTEM only. Raw-tier callers own the whole card by
+  ' contract -- writeSectorsRaw(0, ..) is a legitimate thing for a formatter to do -- so
+  ' this must not become a rule that raw access cannot reach sector 0.
+  if driver_mode == MODE_FILESYSTEM AND vbr_sec > 0 AND sector +< vbr_sec
+    DEBUG[CH_SECTOR]("  [writeSector] REFUSING metadata-region write at sector ", udec_(sector), " (vbr_sec=", udec_(vbr_sec), ", buf_type=", udec_(buf_type), ")")
+    diag_write_refused_sector := sector
+    diag_write_refused_count++
+    return E_BAD_CHAIN
 
   _sck := sck
   _mosi := mosi
