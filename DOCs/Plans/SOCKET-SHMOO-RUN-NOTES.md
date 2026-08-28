@@ -19116,3 +19116,68 @@ excludes both. But the two records disagree, and a future design that avoids onl
 right answer. **Flagged, not resolved; the bench does not have the authority to overwrite either.**
 
 **NEXT CARD: retain**
+
+---
+
+# Session 112 — bench — 2026-08-28 — ⭐⭐ THE RIG WAS REWIRED, AND IT MOVES THE CAMPAIGN ONTO THE ARM THAT WORKS
+
+**Stephen rewired the bench, removed the card, powered up.** Card OUT, socket empty.
+
+## The new harness — uniform offset −8 (was −10)
+
+| source | old pad | **new pad** |
+|---|---|---|
+| P58 MISO | P48 | **P50** |
+| P59 MOSI | P49 | **P51** |
+| P60 CS | P50 | **P52** |
+| P61 SCK | P51 | **P53** |
+
+## ⛔ MY FIRST READING WAS WRONG, AND STEPHEN CORRECTED IT
+
+I assessed the new map as *still requiring 16-pin mode*, because pads (P48–P55 group) and sources
+(P56–P63 group) straddle a group boundary and G3 is *"mirror == direct."*
+
+**Stephen:** *"we have no need to capture the 58-61 pins they don't show all the data… (can't show
+all the data)."*
+
+⭐ **He is right, and it is this project's own established fact:** **a live smart pin blocks the
+streamer's read of that pin** — documented in `micro_sd_fat32_fs.spin2:8528` since 2026-01-23, which
+is why the driver clears MISO's smart pin before every streamer capture, and why sessions 51–73 were
+*true measurements of the wrong thing.* **P58–P61 carry live smart pins for the whole transaction,
+so the streamer can NEVER read them.**
+
+⛔ **The mirrors are not a proxy awaiting validation against the source — they are the only readable
+copy.** A capture-based "mirror vs direct" was never obtainable. The correspondence was already
+established a different way: **A1.1 drove each source individually and confirmed only its mapped pad
+followed, with the P54 control moving nothing** (session 105, diffed field-for-field identical).
+
+## ⭐⭐ THE CONSEQUENCE — 16-pin mode leaves the critical path
+
+- All four mirrors now sit at **P50–P53**, entirely inside the 8-pin group **P48–P55**.
+- **An 8-pin capture at base 48 covers all four** — and 8-pin is the arm that **completes in 8 s
+  with a full gate ledger** (session 110).
+- ⭐ **The one surviving hang hypothesis — 16-pin capture mode itself — is no longer on the path to
+  any needed measurement.** It remains a real defect; it is no longer a blocker.
+
+## What the rewire buys, per Stephen
+
+1. **Clears ADC use.** *(His rationale, recorded as stated — no mechanism asserted here.)*
+2. **An additional observer per pin, if useful.** With mirrors at P50–P53, the group P48–P55 still
+   leaves **P48, P49, P54, P55** free.
+3. ⭐ **Pins OUTSIDE the captured 8 can COUNT without affecting the captured pins.** This follows
+   directly from the smart-pin rule above — the block is **per-pin** — so smart-pin counters parked
+   outside the window run continuously at zero cost to any captured channel.
+
+⭐ **That is what ends the two-pass structure:** streamer capture and smart-pin counting become
+**simultaneous**. Every comparison so far needed separate arms, which is precisely why 2i's
+wires-off/wires-on limbs were confounded by card, context and n.
+
+## ⚠ WHAT THIS INVALIDATES
+
+- ⛔ **2k's wiring certification is STALE** — it certified `P58→P48 … (offset −10)`, field-for-field.
+  The harness is now `offset −8`. **A fresh `HARNESS_CONTINUITY` run is owed**, and it needs the
+  empty socket it currently has.
+- ⛔ **2i's throughput comparison** (wires-off Limb A vs wires-on Limb B) rested on that harness.
+  It is not transferable to the new rig.
+
+**NEXT CARD: none** *(socket empty, awaiting Stephen's test)*
