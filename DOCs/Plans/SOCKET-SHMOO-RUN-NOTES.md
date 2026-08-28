@@ -18881,3 +18881,87 @@ to `card up`. Its limb 1 passes all four checks, but **A2.3's self-test cannot b
 so nothing from that arm is trustworthy regardless of the hang. Mirror-vs-direct **not reached**.
 
 **NEXT CARD: retain**
+
+---
+
+# Session 109 — bench — 2026-08-28 — ⭐⭐⭐ 3c: **SIZE IS THE CAUSE.** `MINIMAL` completes; and PATTERN_LBA was never hung at all.
+
+Buildable `e2b6a71`; driver `410e20e`; roster `1af7f0d`. Clean. Card **`Gigastone "Camera Plus" …
+64GB` VIOLET-MARKED** (`$0000_0F14`) — identity re-read **before** the write arm.
+
+## ⭐⭐ RUN A — `-D MINIMAL` **COMPLETED.** The dose-response is monotonic.
+
+`exit 0`, **`END_SESSION` reached**, **14 seconds**, log 8_588 B, `SELF-TEST PASSED` both limbs.
+
+| arm | DEBUG bytes | free | outcome |
+|---|---|---|---|
+| **`MINIMAL`** | 13_332 | **3_052** | ✅ **COMPLETES in 14 s** |
+| plain | 15_347 | 1_037 | ⛔ hangs |
+| `CERTIFY_ROUTING` | 15_737 | 647 | ⛔ hangs |
+| `PATTERN_LBA` | 15_936 | **448** | ⛔ times out (but see below — **not** a hang) |
+
+⭐ **Perfectly ordered by headroom.** Per the brief's own pre-registration: *"IF IT COMPLETES → size
+is the cause, the usable DEBUG ceiling is BELOW 16384, and `check_debug_cap.sh`'s threshold is wrong
+rather than the code."* **It completed.**
+
+⛔ **So the gate now passes builds that cannot run.** `check_debug_cap.sh` reports `ok` at 1_037 and
+647 bytes free, and both of those hang. The true ceiling lies **between 13_332 and 15_347** — the
+gate's 16_384 is too generous. *(Same class as its earlier `timeout` fault: a gate that cannot fail
+where it matters.)*
+
+⭐ **`MINIMAL`'s complete gate ledger** — the first full ledger this rig has produced:
+`G1 *** FAIL *** (144 vs 4_736)` · **`G5 PASS`** · `G6 NOT-TESTED this run -- a coverage gap, not a
+pass` · G2, G3, G4, G7, G8 `N/A on this arm`.
+
+## ⭐⭐ RUN B — `-D PATTERN_LBA` WAS **TRANSMIT-BOUND, NOT HUNG**
+
+**Log = 34_633_220 bytes in only 650 lines.** Lines 119+ are ~65_600 characters each — a raw
+capture-buffer hex dump, ~530 of them.
+
+**The arithmetic settles it:**
+
+```
+34_633_220 B / 180 s   = 192_406 B/s   (observed)
+2_000_000 baud / 10    = 200_000 B/s   (line rate)
+```
+
+⭐ **96 % of line rate, sustained for the entire timeout.** It never stalled — **it was still
+streaming when the clock ran out.** ⛔ **This is a different phenomenon from the plain/CERTIFY hangs
+and must not be pooled with them.**
+
+### PATTERN_LBA otherwise DID what it was sent to do
+
+| | |
+|---|---|
+| write | ✅ `*** POSITION-STAMPED SECTOR WRITTEN to LBA 100_000 ***` (probe sector `$0001_86A0`) |
+| all-zero warning | ✅ **GONE** — the sector now has content, so MISO moves |
+| DMA guard | ✅ intact, 64 sentinel bytes |
+| `G5` | ✅ **PASS** — command frame decodes at byte 1 |
+| R1 | 1_177 sysclks · `t_entry` 1_715 (122 cells +7) · `t_exit` 1_575 (112 cells +7) · 15 seams · 0 byte-to-byte gaps |
+
+### ⛔ BUT G1 AND M1 ARE UNCHANGED — and the window is why
+
+| | plain (3b-2) | **PATTERN_LBA** |
+|---|---|---|
+| transaction | 229_136 sysclks (654 µs) | ⭐ **373_208 sysclks (1_066 µs)** |
+| capture window | 32_852 sysclks (93 µs) | **32_852 sysclks (93 µs)** — unchanged |
+| closed early by | 188_084 sysclks | ⭐ **332_214 sysclks** |
+| coverage | ~14 % | ⭐ **8.8 %** |
+| `G1` | 144 vs 4_736 | **144 vs 4_736 — identical** |
+| `M1` | `REFUSING TO MEASURE` | **`REFUSING TO MEASURE` — identical** |
+
+⭐⭐ **Stamping the sector did NOT move G1 or M1 by a single count.** The write made the transaction
+**longer** (654 → 1_066 µs) while the window stayed fixed, so coverage got **worse**, not better.
+
+⛔ **The all-zero sector was therefore NOT the binding constraint — the WINDOW is.** The instrument's
+own suggestion (*"Arm `-D PATTERN_LBA`"*) has now been tested and does not lift G1 or M1. **M1 stays
+UNEVALUABLE, still not missed** — the burst is outside the window either way, and this is the
+whole-transaction-depth problem the container already routed to A2.4.
+
+## Hypotheses now dead
+
+`finish()` (zero markers) · `capEvents[-1]` (hang unchanged) · leaked reducer cog (container
+inspection) · ⭐ **all-zero sector (this session — stamping changed nothing)**. **Alive: DEBUG size**,
+now positively supported by `MINIMAL`.
+
+**NEXT CARD: retain** *(LBA 100_000 now holds a position-stamped sector, not zeros)*
