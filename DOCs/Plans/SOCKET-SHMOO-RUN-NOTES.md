@@ -19254,3 +19254,66 @@ cross-check on G1 (failing at 144 vs 4_736). ⛔ **None of that is testable unti
 trustworthy.**
 
 **NEXT CARD: none** *(socket empty — the state this arm requires, and the state to stay in)*
+
+---
+
+# Session 114 — bench — 2026-08-28 — ⛔⛔ 3g-2: **REGRESSION — 7/9 NOW FAIL (was 4/9). THE EVALUATOR IS STUCK-AT-`OPEN`.**
+
+Buildable `7f620f5`; driver `410e20e`. Clean. Socket verified EMPTY (no card line). Wires as Stephen
+landed them, untouched.
+
+**STOPPED at the pre-registered gate.** Brief: *"EXPECT FIRST: self-test 9/9. If it is not 9/9,
+STOP — the evaluator is still wrong and no wiring verdict from it can stand."* It is **2/9**.
+
+`exit 0` · `END_SESSION` · 7 s · 5_322 B. The arm **again refused to run**, correctly.
+
+## ⛔ EVERY VECTOR RETURNS `OPEN`
+
+| vector | expected | got |
+|---|---|---|
+| `GOOD` | PASS | ⛔ **OPEN** |
+| `OPEN` | OPEN | ✅ OPEN |
+| `SWAP` | SWAP | ⛔ **OPEN** |
+| `SHORT` | SHORT/COUPLING | ⛔ **OPEN** |
+| `COUPLE` | SHORT/COUPLING | ⛔ **OPEN** |
+| `STUCK` | STUCK | ⛔ **OPEN** |
+| `INVERT` | INVERTED | ⛔ **OPEN** |
+| `CTRL-OK` | OPEN | ✅ OPEN |
+| `CTRL-NG` | SWAP | ⛔ **OPEN** |
+
+`OPEN` = *"NO pad followed and NO pad moved: the driven wire reaches nothing."*
+
+## ⭐ THE TWO "PASSES" ARE VACUOUS — and that is the important part
+
+**`OPEN` and `CTRL-OK` pass only because `OPEN` is their expected answer.** A stuck-at-one-value
+evaluator passes exactly those vectors whose expectation is that value, and fails every other. ⛔ **No
+information is carried by those two passes.**
+
+⚠ **This is the health-gate-that-cannot-fail trap in a new form** — the same class this project has
+been bitten by repeatedly. A reader counting "2 passed" without checking *which* two would conclude
+partial recovery. The correct reading is **total failure with two coincidences**.
+
+## The failure MODE changed, and that is diagnostic
+
+| | 3g (`7fecf55`) | **3g-2 (`7f620f5`)** |
+|---|---|---|
+| wrong verdicts | 4 of 9 | ⛔ **7 of 9 — worse** |
+| what it returned | mostly **`SWAP`** — *"a DIFFERENT pad followed"* | ⛔ **`OPEN` on all nine** |
+| what that means | it saw motion, on the **wrong bit** | it sees **no motion at all** |
+
+⭐ **The fix moved the fault rather than removing it.** Before, the fixture set bit 3 while the
+evaluator read bit 5 — motion on a bit it was not watching. Now the evaluator observes **nothing on
+any vector**, including vectors that explicitly make the mapped pad follow.
+
+⛔ **Not attributed** — but stated as a checkable shape: deriving `ctMapped`/`ctOther` from `CH_*`
+was intended to align the masks with the fixture; the result is masks that appear to intersect the
+fixture's bits **nowhere**. **The container has the diff.**
+
+## Unchanged, and still true
+
+- ✅ **The V2 map prints correctly**: `harness: P58->P50  P59->P51  P60->P52  P61->P53   (offset -8)`.
+- ⛔ **THE V2 WIRING REMAINS UNTESTED.** `FOLLOWED` 0/4 · `quiet, as it must be` 0/16 · per-channel
+  `PASS` 0/4 · P54 hardware control **not reached**. **Still no V2 baseline.**
+- ⛔ Stephen's re-land is **still not implicated** — no pin was driven on this run either.
+
+**NEXT CARD: none** *(socket empty, wires untouched — the state to stay in)*
