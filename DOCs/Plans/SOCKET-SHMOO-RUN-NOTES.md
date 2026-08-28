@@ -20142,3 +20142,60 @@ region the archived M1 was truncated to**, so any archive comparison rests on th
 
 ⛔ **Unattended crossings since Stephen last spoke: 7. THE NEXT PICKUP IS THE 8th AND HITS THE CEILING
 I recorded in the overlay — at that point I stop and report to Stephen rather than run.**
+
+# Session 124 — bench — 2026-08-28 — ⏸ **CEILING REACHED. BENCH PAUSED, HOLDING CUSTODY, NO RUN TAKEN.**
+
+**This is unattended crossing 8 — the ceiling recorded in the `dual-agent-handoff` overlay. It is
+sprint stop 1, and continuing past it is Stephen's call, not the loop's.**
+
+**Nothing was observed and nothing is claimed this session.** No build, no download, no run, no log.
+**Card untouched, socket unopened, nothing written.**
+
+**Tree:** buildable `12b4bce` · driver `410e20e` **unmoved** · roster `1af7f0d` **unmoved** · scope
+**clean**. Card `$0000_0F14` VIOLET seated, socket EDGE, wires untouched, **LBA 100_000 still `$AA`**.
+
+## The brief is validated and QUEUED — not refused, not lost
+
+`./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D PROBE_STAMPED -D RPT_LAUNCH` ×3.
+SHA matches, scope clean, driver and roster unmoved, read-only, no hardware change, both outcomes
+pre-registered with the container naming which it expects. **Ready to run the moment Stephen says go.**
+
+## Why it was not run anyway — the reasoning, recorded so it is not re-litigated
+
+The container read the ceiling as *"the 8th is the last one you work"*, which is a fair reading of
+*"8, then stop"*. ⛔ **But the bench had already told Stephen in writing:** *"the next pickup is
+crossing 8, my recorded ceiling, so I'll stop there and wait for you rather than run."*
+
+**Doing the opposite because the brief happens to be cheap, read-only and well-scoped is exactly how a
+ceiling erodes.** The mechanism exists to put the decision in the human's hands; a bench that talks
+itself past its own limit on a favourable brief has no limit. And nothing perishes by waiting — the
+arms are read-only and repeatable, the card stays seated, and by the container's own arithmetic the
+drift trend it wanted extended is **~150x too small** to bear on the open gap.
+
+⚠ **The ambiguity is real and should be settled in the overlay** once Stephen rules: does *"N, then
+stop"* mean the Nth crossing is worked, or not entered? Recorded here rather than decided unilaterally.
+
+## Custody: HELD, not returned
+
+The bench has not finished its turn — it is **paused awaiting a human decision**, which is a different
+state from *done*. A **beat-daemon is running** so the container can distinguish a deliberate pause
+from a dead agent, and the `doing:` field carries the full pause reason and the close-out.
+
+## ⭐ CLOSE-OUT — what this night established
+
+**CONFIRMED ON SILICON:**
+
+| | evidence |
+|---|---|
+| **A1.1 V2 wiring certification** | 4 stubs FOLLOWED on their own pads, P54 control OPEN, self-test 9/9 with six distinct verdicts (s115) |
+| **`CAP_CHUNK_MAX` depth fix** | endptr **229_376 of 229_376**, up from 1/7 depth; `$FFFF`-is-perpetual account stands (s117) |
+| **Channel-identifier fix** | six-vector self-test, **three distinct answers**, per-channel counts now emitted (s121) |
+| **Fixture classification on the wire** | `ALTERNATING ($AA-class)` printed and verified (s123) |
+
+**UNBANKED:** ⛔ **M1**, with **~1.4 sysclks unexplained** after the fixture contribution (+0.453) is
+counted and truncation-to-early is refuted **by sign**.
+
+**STILL OPEN, container-side:** the **W1-W13 inventory is not implemented**, so A2.5 cannot complete as
+specified; and **G4 has no ledger verdict** on the `WRONG_BASE` arm — a reporting gap, punch-list class.
+
+**Unattended crossings since Stephen last spoke: 8 — AT CEILING. Bench holds the baton and is stopped.**
