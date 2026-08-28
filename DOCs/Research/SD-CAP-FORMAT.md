@@ -61,10 +61,10 @@ of which base64 is 1.33x and framing is the rest.
 - `seq` — six hex digits, ascending from `000000` with no gaps. **This is what detects a lost line.**
   A checksum cannot; a line that never arrived has no checksum to fail.
 - `payload` — 128 base64 characters, standard alphabet, `=` padding on the final line only.
-- `crc16` — four hex digits. CRC-16 over the sequence number as four big-endian bytes followed by
-  the 96 decoded payload bytes. Polynomial `$8005`, initial value zero, via the P2's hardware CRC
-  engine. Binding the sequence into the checksum means a line that is intact but out of place still
-  fails.
+- `crc16` — four hex digits. **CRC-16/CCITT-FALSE** (polynomial `0x1021`, initial value `0xFFFF`, no
+  reflection, no final XOR) over the sequence number as four big-endian bytes followed by the 96
+  decoded payload bytes. Binding the sequence into the checksum means a line that is intact but out
+  of place still fails.
 
 ### Two fields the header must always carry
 
@@ -87,7 +87,32 @@ whose meaning lives outside the file.
 
 `[[CAP-END]] lines=<n> bytes=<n> crc32=<8 hex>`
 
-CRC-32 (`$EDB88320`) over the entire reassembled sample buffer, with the line and byte counts.
+**CRC-32/ISO-HDLC** (the zlib/PNG convention: polynomial `0xEDB88320` reflected, initial value
+`0xFFFFFFFF`, final XOR `0xFFFFFFFF`) over the entire reassembled sample buffer, with the line and
+byte counts.
+
+### ⛔ THE FORMAT NAMES STANDARD ALGORITHMS, AND THAT IS A DELIBERATE CONSTRAINT ON THE PRODUCER
+
+An earlier draft of this document specified the checksums as *"whatever the P2's hardware CRC engine
+returns"*. **That was wrong, and this driver's own source is the proof.** Its SD CRC-16 reads:
+
+```
+crc := ((GETCRC(@data, $8408, 512) ^ CRC_BASE_512) REV 31) >> 16
+```
+
+`GETCRC`'s raw output is not a standard CRC. It needs an XOR against a base constant and a bit
+reversal — and **`CRC_BASE_512` is the engine's output over 512 ZERO BYTES, so the compensation is
+LENGTH-SPECIFIC.** A per-line checksum over 96 bytes would need its own constant, and the final short
+line would need a third.
+
+**So the format specifies the result, never the mechanism.** A producer may use the hardware engine
+with whatever compensation makes it match, or a software loop, or a table — that is an
+implementation choice. What it may not do is define the wire value as an artefact of one part's
+undocumented behaviour. **A published format has to be implementable from this page by someone who
+does not own a Propeller 2**, and "reproduce GETCRC's quirks" is not implementable from anything.
+
+⭐ The synthetic-buffer certification below is what proves the producer actually matches the named
+standard. Until that limb passes, the producer's checksum is a claim.
 
 **The trailer is the check that matters most.** Corruption on a short local serial link is rare;
 truncation is not. A transcript that ends early because a session timed out yields a file in which
