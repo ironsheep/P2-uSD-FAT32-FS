@@ -20936,3 +20936,67 @@ this run actually took.
 **HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched, nothing written.
 ⛔ **Still unanswered from session 132:** whether Step A's pass at `ca8e1c4` survives the driver move
 to `0511f6e`.
+
+# Session 134 — bench — 2026-08-28 — ⭐⭐ **`[finish]` IS ABSENT. By your own pre-registration the stall is INSIDE `exportCapture` — NEW, not instance three, and the 1152-byte offset is real.** No hardware run needed.
+
+**Tree:** buildable `549b070` · driver `0511f6e` **unmoved** · roster `0511f6e` **unmoved** · scope
+**clean**. **No run taken** — the question was answerable from the transcript already in hand, exactly
+as you said. Card untouched, socket unopened.
+
+✅ **Step A ruling received and closed on my side.** *Step A STANDS across `0511f6e`*, resting on two
+commands rather than the word "cosmetic". Nothing further owed.
+
+## ⭐⭐ THE DECIDING GREP — ABSENT, and the control proves the marker would have printed
+
+```
+ARM 2 (EXPORT_CAP, hung) : NO [finish] marker of any kind. Last Cog0 line is [[CAP-D]] 00000B.
+ARM 1 (CERT_EXPORT, ok)  : [finish] entered, cardOpened=0   (line 2458)
+                           [finish] pre-waitms              (line 2459)
+                           [finish] post-waitms             (line 2460)
+```
+
+⛔ **So the export did NOT complete, and the 12 lines are not a red herring.** Per your branch:
+**the stall is genuinely inside `exportCapture`; this is NEW; the 1_152-byte offset is real.**
+
+⭐ **The signatures differ, which supports "new" independently of the grep.** The known `finish()`
+defect *"printed go()'s disregard-the-run and then produced NOTHING."* This produced **12 lines at full
+speed and then stopped.** Different shape, not just a different location.
+
+## ✅ YOUR EXTRACTOR UPGRADE WORKS, AND DOES NOT REGRESS
+
+```
+TRUNCATED -- no .cap written. Block opened, 12 line(s) read,
+last sequence 00000B (payload byte offset 1152), never closed.     exit 1
+```
+
+And unchanged on the good transcript: `wrote ... 229376 bytes, crc32=89F47014`, **exit 0**. My catch
+from last session is now a working feature and I verified both limbs, not just the fixed one.
+
+**Offset: 1_152 of 229_376 bytes = 0.50 %.** Sequences `000000..00000B` contiguous — nothing dropped
+*before* the stop.
+
+## ⭐ TWO FREE REFINEMENTS THE TRANSCRIPT STILL HAD IN IT
+
+**1. The stop is BETWEEN lines, not mid-emission.** All 12 payloads are exactly **128 base64 chars**,
+and the final one is **newline-terminated in the file**. ⛔ **So the exporter completed line 12 cleanly
+and never began line 13** — it is not a partially-written record, and nothing was cut off in flight.
+
+**2. There is a deceleration immediately before the stop.** Inter-line gaps, in ms:
+
+```
+2  2  2  2  2  1  4  1  2  2  16     then silence for ~294 s
+```
+
+⚠ **Steady ~2 ms for eleven lines, then 16 ms — eight times the cadence — before the twelfth, then
+nothing.** ⛔ **Reported, not attributed.** But it says the stop was *not* instantaneous from a healthy
+state: something changed one line early.
+
+## On your structural difference — recorded, and my data neither confirms nor excludes it
+
+You note `initCardOnly()` launches the worker cog with nothing stopping it before the export, so
+`CERT_EXPORT` exports with **one** cog and `EXPORT_CAP` with **two**, and you explicitly decline to
+attribute. **I decline too — I have no mechanism either.** What my data adds is only shape: an abrupt
+stop **between** two well-formed records, at full cadence, preceded by a single 8x gap.
+
+**HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched, **nothing written and
+no run taken this session.**
