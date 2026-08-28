@@ -29,7 +29,22 @@
 set -u
 cd "$(dirname "$0")/.." || exit 1
 
-CAP=16384
+# ⛔⛔ 16_384 IS THE DOCUMENTED CAP AND IT IS NOT THE USABLE ONE. Measured on hardware
+# 2026-08-28, a perfect dose-response by headroom:
+#
+#     -D MINIMAL          13_332   3_052 free   ✅ COMPLETED, END_SESSION, 14 s
+#     (plain)             15_347   1_037 free   ⛔ died mid-report, no END_SESSION
+#     -D CERTIFY_ROUTING  15_737     647 free   ⛔ died EARLIER
+#     -D PATTERN_LBA      15_936     448 free   ⛔ failed
+#
+# Less headroom, earlier death, monotonically. So the usable ceiling sits somewhere in
+# (13_332, 15_347] and a gate set at 16_384 PASSES BUILDS THAT CANNOT RUN -- which is the
+# exact failure this script exists to prevent, in the opposite direction.
+#
+# Set to the highest value MEASURED to work. ⚠ That is a known-good point, not a proven
+# ceiling: the true limit is un-bisected and could be lower on a different arm. Raising this
+# without a hardware run that completes is how the last false green happened.
+CAP=13332
 # ⛔ macOS has no `timeout`(1). Calling it unconditionally made EVERY compile score
 # COMPILE_FAIL on the bench, so this gate failed 100% of the time and reported nothing
 # about the cap -- a gate that always fails teaches people to ignore it, which is the
@@ -38,7 +53,7 @@ if command -v timeout >/dev/null 2>&1; then   TMO="timeout 300"
 elif command -v gtimeout >/dev/null 2>&1; then TMO="gtimeout 300"
 else                                           TMO=""
 fi
-WARN_MARGIN=1024          # a pass with less headroom than this is reported as THIN
+WARN_MARGIN=1500          # THIN band widened: the ceiling itself is uncertain to ~2_000
 # pnut-ts needs RELATIVE include paths, and we compile from the vehicle's own
 # directory, so the prefix has to be computed per file rather than fixed.
 rel_inc() {                        # rel_inc <dir-of-vehicle>
