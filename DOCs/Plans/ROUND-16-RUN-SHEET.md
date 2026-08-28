@@ -1689,3 +1689,58 @@ the sizes look plausible, and the failure appears only as a mute board — which
 dead hardware. ⭐ **This is cheap to make impossible:** the check is two compiles and a subtraction,
 which is precisely what produced the table above. Punch-listed HIGH as a `check_debug_cap.sh` gate
 over every arm of every debug-carrying vehicle.
+
+---
+
+## 2g. ▶ RUN THIS UNATTENDED — THE WIRES-OFF LIMB. One command, no card change, no supervision.
+
+**Stephen's design, 2026-08-28:** *"We don't know if the regression failures you've been seeing are
+caused by the flying wires we have on the board. I propose that we disconnect one end of the wires
+at the landing pads. You run a sample of regression tests, one or two of which were showing the
+failures, not all of them."*
+
+⛔ **PRECONDITION — CONFIRM BEFORE YOU START:** one end of all four flying wires is **disconnected
+at the landing pads**. If they are still fitted, this is the WIRES-ON limb — run it anyway and label
+it `wires-on`, because we do not have that rate either, but say plainly which limb you ran.
+
+⛔ **Card: whatever is already seated. Do not change it.** This limb needs no actuation.
+
+```bash
+cd tools
+./run_stall_rate.sh 0 wires-off
+```
+
+It loops `multicog` (45 s budget) and `cogcwd` (45 s budget) until stopped, writing one row per run
+to `tools/logs/stall_rate_wires-off_<stamp>.tsv` **after every single run**, so a Ctrl-C or a killed
+session still leaves a usable result. It beats the baton while it runs.
+
+### ⭐ WHY THESE TWO SUITES, AND WHY REPEATED
+
+**Repetition is the whole design, because the fault is INTERMITTENT.** D1 already showed
+`read_write` timing out at 91 s and 300 s and then passing 49/0 in 66 s; `seek` hung in a sweep and
+passed standalone; `stress` passed in a sweep three times and then hung standalone. ⛔ **A single
+clean run therefore proves nothing about the wires** — a pass is the ordinary outcome even with the
+wires fitted. Only a RATE is comparable.
+
+Observed failure rates on 2026-08-27, which is why these two: **`multicog` 3 of 4** and **`cogcwd`
+2 of 3**. They also carry the shortest budgets (45 s), so they yield the most information per minute
+— roughly 40–100 cycles an hour rather than a dozen.
+
+### HARVEST
+
+The tally file is the deliverable. Per row: cycle, suite, PASS / STALL / INFRA, elapsed seconds,
+whether the transcript went binary, and the last test reached. The script prints a running count
+after every cycle, so the answer is readable at any moment without waiting for the end.
+
+⚠ **`INFRA` is not a stall** — it means the run produced no scored output at all (a download or
+startup failure) and is classified separately on purpose. Do not fold it into the stall count.
+
+### ⛔ WHAT THIS CAN AND CANNOT SETTLE
+
+- **A failure rate with the wires off that matches 2026-08-27's rate ⇒ the wires are EXONERATED.**
+  That is the outcome A1.1 already predicts, since it certified all four stubs with a live P54
+  negative control, and 8 of 9 suites reproduced the arm-1 baseline over the fitted harness.
+- **A rate that drops to near zero with the wires off ⇒ the wires ARE implicated**, and every
+  regression result taken since the harness was fitted needs re-reading.
+- ⛔ **A handful of clean runs settles NOTHING.** At the observed ~70% rate, ten cycles with no
+  failure would be surprising; two or three clean cycles would not be. Let it run.

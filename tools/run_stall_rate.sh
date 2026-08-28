@@ -29,20 +29,25 @@ cd "$(dirname "$0")" || exit 1
 
 CYCLES="${1:-0}"                       # 0 = until stopped
 STAMP=$(date +%y%m%d-%H%M%S)
-TALLY="logs/stall_rate_${STAMP}.tsv"
+TALLY="logs/stall_rate_${ARM_LABEL}_${STAMP}.tsv"
 BATON=".claude/baton-round-16"
 BATON_SH="$HOME/.claude/skills/dual-agent-handoff/references/baton.sh"
 
-# suite:budget -- see the table above
-SUITES=(
-    "SD_RT_read_write_tests:150"
-    "SD_RT_seek_tests:60"
-    "SD_RT_multicog_tests:45"
-    "SD_RT_cogcwd_tests:45"
-)
+# suite:budget -- see the table above. Overridable on the command line so a limb can
+# use the SHARPEST probes rather than the broadest set: on 2026-08-27 the observed
+# failure rates were multicog 3/4, cogcwd 2/3, read_write 4/5, and the first two also
+# carry the shortest budgets, so they yield the most information per minute.
+if [ "$#" -gt 0 ]; then
+    SUITES=("$@")
+else
+    SUITES=(
+        "SD_RT_multicog_tests:45"
+        "SD_RT_cogcwd_tests:45"
+    )
+fi
 
 printf 'cycle\tsuite\toutcome\telapsed_s\tbinary_log\tlast_test\tlog\n' > "$TALLY"
-echo "stall-rate harness -- tally: $TALLY"
+echo "stall-rate harness -- arm: $ARM_LABEL -- tally: $TALLY"
 echo "card must NOT be changed for the duration of this run."
 
 beat() {
