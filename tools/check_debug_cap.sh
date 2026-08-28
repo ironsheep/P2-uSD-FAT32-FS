@@ -34,7 +34,7 @@ cd "$(dirname "$0")/.." || exit 1
 #
 #     -D MINIMAL          13_332   3_052 free   ✅ COMPLETED, END_SESSION, 14 s
 #     (plain)             15_347   1_037 free   ⛔ died mid-report, no END_SESSION
-#     -D CERTIFY_ROUTING  15_737     647 free   ⛔ died EARLIER
+#     (retired 16-pin)    15_737     647 free   ⛔ died EARLIER
 #     -D PATTERN_LBA      15_936     448 free   ⛔ failed
 #
 # Less headroom, earlier death, monotonically. So the usable ceiling sits somewhere in
@@ -137,9 +137,13 @@ if [ $# -ge 1 ]; then
     check_file "$f" "$@"
 else
     # roster: the vehicles whose arms have actually bitten us, with every arm they carry
+    # CERTIFY_ROUTING and LEGACY_CHUNK left this roster on 2026-08-29 with the arms
+    # themselves (sprint plan section 11, rulings 1 and 2). They are not merely unused
+    # here: -D on a symbol nothing tests builds the DEFAULT arm silently, so a retired
+    # arm left in a roster measures the plain build twice and reports it as coverage.
     check_file diagnostic-tests/SD_bus_capture.spin2 \
-        "" "-D HARNESS_CONTINUITY" "-D CERTIFY_ROUTING" "-D WRONG_BASE" "-D G9_COUNTER" \
-        "-D LEGACY_CHUNK" "-D ARM_AT_BURST"
+        "" "-D HARNESS_CONTINUITY" "-D WRONG_BASE" "-D G9_COUNTER" \
+        "-D ARM_AT_BURST" "-D PATTERN_LBA" "-D MINIMAL"
 fi
 
 echo
