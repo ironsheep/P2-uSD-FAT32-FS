@@ -3532,6 +3532,16 @@ PRI reduceSynthetic(nSamples) : events
 
 #ifdef HARNESS_CONTINUITY
 
+PRI ctMapped() : bits
+' The bit for the pad the driven source SHOULD land on. Derived, never written as a literal:
+' the mirror map is allowed to move and the fixture must move with it.
+    bits := 1 << CH_SCK
+
+PRI ctOther() : bits
+' The bit for some OTHER pad, standing in for "a pad that is not the mapped one". CS is
+' chosen because it is never the source under test in these vectors.
+    bits := 1 << CH_CS
+
 PRI continuitySelfTest() : ok
 ' *** PROTECTED -- DO NOT STRIP. It runs before a single pin is driven. ***
 '
@@ -3544,18 +3554,27 @@ PRI continuitySelfTest() : ok
 ' is fed hand-built pad readings here, in the container, where every answer is checkable by
 ' eye. Nine vectors, and between them they reach EVERY branch of the evaluator:
 '
-'   pads are bit 0 = P48/MISO, bit 1 = P49/MOSI, bit 2 = P50/CS, bit 3 = P51/SCK
+' ⛔ THE VECTORS ARE BUILT FROM CH_*, NEVER FROM LITERAL BIT PATTERNS. They used to be
+' written %1000 etc., which silently encoded CH_SCK == 3 -- true only while the mirrors sat
+' at P48..P51. The 2026-08-28 re-land moved them to P50..P53, so CH_SCK became 5, the
+' evaluator read bit 5 while the vector set bit 3, and the self-test failed 4 of 9 with
+' three of the four wrong answers reading SWAP -- "a different pad followed" -- INCLUDING
+' for GOOD, where the correct pad had followed. It caught a real inconsistency; the mistake
+' was that a constant which is allowed to move had been hard-coded into the fixture.
 '
-'   vector                     HIGH-half  LOW-half   why that answer
-'   GOOD    mapped follows     %1000      %0000      only P51 moved, and correctly
-'   OPEN    nothing responds   %0000      %0000      no pad moved at all
-'   SWAP    wrong pad follows  %0100      %0000      P50 followed; P51 did not
-'   SHORT   two pads follow    %1100      %0000      P51 AND P50 followed one driven wire
-'   COUPLE  mapped + a mover   %1000      %0100      P51 followed, P50 moved with it
-'   STUCK   mapped pinned      %1000      %1100      P51 held HIGH while P50 moved
-'   INVERT  mapped backwards   %0000      %1000      P51 moved, the wrong way
-'   CTRL-OK control is quiet   %0000      %0000      CH_NONE: the negative control's PASS
-'   CTRL-NG control is heard   %0010      %0000      CH_NONE: a stray pad followed -- FAIL
+'   BIT_MAPPED  = the mapped pad for the driven source     (1 << CH_SCK)
+'   BIT_OTHER   = some OTHER pad, to stand for a wrong one (1 << CH_CS)
+'
+'   vector                     HIGH-half            LOW-half             why that answer
+'   GOOD    mapped follows     MAPPED               0                    only its pad moved
+'   OPEN    nothing responds   0                    0                    no pad moved at all
+'   SWAP    wrong pad follows  OTHER                0                    another pad followed
+'   SHORT   two pads follow    MAPPED|OTHER         0                    both followed one wire
+'   COUPLE  mapped + a mover   MAPPED               OTHER                mapped, plus a mover
+'   STUCK   mapped pinned      MAPPED               MAPPED|OTHER         held HIGH throughout
+'   INVERT  mapped backwards   0                    MAPPED               moved the wrong way
+'   CTRL-OK control is quiet   0                    0                    the control's PASS
+'   CTRL-NG control is heard   OTHER                0                    a stray pad -- FAIL
 '
 ' The last two are what make the negative control real: the control's own PASS and the
 ' control's own FAIL are both exercised, so "no pad followed" is a result the arm is capable
@@ -3563,23 +3582,23 @@ PRI continuitySelfTest() : ok
 
     ok := TRUE
     debug(zstr_(@pz168))
-    if not checkVerdict(@ctGood,   CH_SCK,  %1000, %0000, V_PASS)
+    if not checkVerdict(@ctGood,   CH_SCK,  ctMapped(), 0, V_PASS)
         ok := FALSE
-    if not checkVerdict(@ctOpen,   CH_SCK,  %0000, %0000, V_OPEN)
+    if not checkVerdict(@ctOpen,   CH_SCK,  0, 0, V_OPEN)
         ok := FALSE
-    if not checkVerdict(@ctSwap,   CH_SCK,  %0100, %0000, V_SWAP)
+    if not checkVerdict(@ctSwap,   CH_SCK,  ctOther(), 0, V_SWAP)
         ok := FALSE
-    if not checkVerdict(@ctShort,  CH_SCK,  %1100, %0000, V_SHORT)
+    if not checkVerdict(@ctShort,  CH_SCK,  ctMapped() | ctOther(), 0, V_SHORT)
         ok := FALSE
-    if not checkVerdict(@ctCouple, CH_SCK,  %1000, %0100, V_SHORT)
+    if not checkVerdict(@ctCouple, CH_SCK,  ctMapped(), ctOther(), V_SHORT)
         ok := FALSE
-    if not checkVerdict(@ctStuck,  CH_SCK,  %1000, %1100, V_STUCK)
+    if not checkVerdict(@ctStuck,  CH_SCK,  ctMapped(), ctMapped() | ctOther(), V_STUCK)
         ok := FALSE
-    if not checkVerdict(@ctInvert, CH_SCK,  %0000, %1000, V_INVERTED)
+    if not checkVerdict(@ctInvert, CH_SCK,  0, ctMapped(), V_INVERTED)
         ok := FALSE
-    if not checkVerdict(@ctCtlOk,  CH_NONE, %0000, %0000, V_OPEN)
+    if not checkVerdict(@ctCtlOk,  CH_NONE, 0, 0, V_OPEN)
         ok := FALSE
-    if not checkVerdict(@ctCtlNg,  CH_NONE, %0010, %0000, V_SWAP)
+    if not checkVerdict(@ctCtlNg,  CH_NONE, ctOther(), 0, V_SWAP)
         ok := FALSE
     if ok
         debug(zstr_(@pz169))
