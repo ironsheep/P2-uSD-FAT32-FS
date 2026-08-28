@@ -1813,3 +1813,81 @@ this card.
 
 ⛔ **Do NOT run `run_stall_rate.sh`.** It was repaired after scoring 3019 mount failures as PASS,
 and its repairs have not been exercised on hardware. It is not part of this step.
+
+---
+
+## 2i. ▶ THE WIRE COMPARISON — one short mix, run in BOTH conditions, same card
+
+**Stephen, 2026-08-28:** *"I think we're trying to figure out if wires on the landing area or wires
+off the landing area interfere with the short regression test that does reads, writes, mounts, and
+high-speed writes. I'd like to find a test mix that does that but is short. I would like to run that
+same mix for both conditions."* Plus: *"If this card doesn't support high-speed writes, let's switch
+to a card that does."*
+
+⭐ **Feasible. ~90 seconds per limb, ~3 minutes total plus one wire actuation.**
+
+### THE MIX — two vehicles, and between them they cover all four things asked for
+
+| # | vehicle | measured runtime | covers |
+|---|---|---|---|
+| 1 | `src/UTILS/SD_performance_benchmark.spin2` **`-D HIGH_SPEED`** | **22–24 s** | mount · raw read · raw **write** (512 B / 4 KB / 32 KB) · **high-speed negotiation and high-speed writes** · **throughput in KB/s** |
+| 2 | `src/regression-tests/SD_RT_write_integrity_tests.spin2` | ~6 s, 8 tests | that written data is **correct**, which a throughput number cannot see |
+
+⭐ **The benchmark negotiates CMD6 high speed BEFORE any measurement** (`:252-256`), so every number
+it reports is taken at the faster clock — this is genuinely the high-speed-write arm, not a
+normal-speed run with a label.
+
+⭐⭐ **It is also the best wire probe we have, because it reports THROUGHPUT.** A stub that loads the
+bus costs timing margin long before it costs a pass, and a pass/fail column cannot see that. A KB/s
+figure can. High speed is also where a stub bites hardest — 43.75 MHz against 25 MHz.
+
+### ⭐ THE CARD QUESTION ANSWERS ITSELF IN RUN 1 — do not pre-judge it
+
+The benchmark reports **`hs_ok` / `hs_declined` / `hs_failed`** (`:735-739`). So the first run tells
+us whether the seated card qualifies.
+
+- **`hs_ok`** → carry on, both limbs on this card.
+- **`hs_declined` or `hs_failed`** → ⛔ **STOP and swap to `Lexar A1 V30 U3 64GB red-body,
+  PSN `$3354_9024`** — the sprint plan's *"the negotiator, 43.75 MHz"*, confirmed in the 2026-08-24
+  census at `hs_ok=1 hs_active=1 hs_hz=43750000`. Then **restart BOTH limbs** on it.
+
+### THE PROCEDURE
+
+```bash
+cd tools
+# 0. FORMAT the seated card first -- its MBR is zeroed and it will not mount.
+#    (Formatting is authorised on this card; its evidence has been extracted.)
+
+# 1. LIMB A -- WIRES OFF (as the rig stands now). Three repeats of each.
+for i in 1 2 3; do
+  ./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D HIGH_SPEED -t 120
+  ./run_test.sh ../src/regression-tests/SD_RT_write_integrity_tests.spin2 -t 60
+done
+
+# 2. Stephen reconnects the four wires at the landing pads.
+
+# 3. LIMB B -- WIRES ON. IDENTICAL commands, identical order, same card.
+```
+
+⚠ **Three repeats, not one, and this is not padding.** These suites are intermittent — `stress`
+passed three times and then hung; `read_write` timed out twice and then passed 49/0. **A single run
+that differs between limbs is not a wire effect, it is noise**, and we have already been burned by
+reading one run as a result.
+
+### ⛔ THE CONTROL — hold everything else still
+
+**Same card, same mix, same order, same budgets, both limbs.** The previous wires-off limb was
+uninterpretable precisely because card, context and n all moved together with the wires. If the card
+has to be swapped for high-speed support, swap it **before limb A** and run both limbs on the new
+card — never one limb each.
+
+### HARVEST, per run
+
+**Negotiated rate**, the `hs_*` outcome tag, **throughput KB/s for every read and write size**, CRC
+retry and mismatch counters, pass/fail, and wall duration. The comparison that matters is
+**throughput limb A vs limb B**, not pass/fail — a clean pass in both limbs with a throughput drop
+in limb B is still a wire effect, and it is the outcome the pass/fail column would hide.
+
+⭐ **New this run:** `debugGetWriteRefusedCount()` must read **0**. Non-zero means the driver
+computed a write destination below the volume boot sector — the metadata-region floor added in
+`410e20e` — and that is a stop-and-report, not a wire question.
