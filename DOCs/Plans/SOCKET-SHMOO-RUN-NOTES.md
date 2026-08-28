@@ -18117,3 +18117,86 @@ recorded because a 2_819-run negative is worth more than the two positives that 
 question.
 
 **NEXT CARD: retain**
+
+## ⭐ FINAL — WIRES-OFF LIMB, stopped on the container's instruction at 21:02:16
+
+**2 h 19 min unattended.** Card `$0000_0F14` (violet Camera Plus 64GB) seated and unchanged
+throughout; all four wires lifted at one end by Stephen at ~18:41.
+
+| suite | stalls | runs | rate | stall cycles | binary logs |
+|---|---|---|---|---|---|
+| `SD_RT_multicog_tests` | **1** | **1_511** | 1 / 1_511 | **cycle 1 only** | **0** |
+| `SD_RT_cogcwd_tests` | **1** | **1_510** | 1 / 1_510 | **cycle 1 only** | **0** |
+| **total** | **2** | **3_021** | — | — | **0** |
+
+⭐⭐ **Both failures were cycle 1. Then 1_510 consecutive clean cycles each.** A first-run effect
+after physical handling, **not** a low steady rate — the distinction the sheet asked this limb to
+produce. Healthy duration held at **2–3 s** across all 3_019 healthy runs: no slow limb, the failure
+is binary.
+
+⛔ **Still not attributable to the wires.** Card, context and n all moved together (08-27 wires-on
+was 3/4 and 2/3, inside sweeps, mostly on the 8 sec/clus card). **The missing control is a wires-ON
+limb in this identical standalone shape on this identical card** — one variable, everything else
+held. That is the sheet's call and it costs Stephen a refit.
+
+---
+
+# SESSION 101 HAND-BACK — §6
+
+**Executing side: the macOS host.** Stopped and prepared on the container's instruction, relayed by
+Stephen: *"container says you can abort and prepare then return the handback."*
+
+## 1. Tree state
+
+`git status --short -- src/ diagnostic-tests/` → **clean**, start and end.
+
+| | |
+|---|---|
+| buildable | `d630162` |
+| **driver** | **`d5ee20b` — UNCHANGED all session** |
+| **roster** | **`d5ee20b` — UNCHANGED all session** |
+
+**Documentation in flight, seen and disregarded (§2):** one untracked directory, `TEMP-NO-COMMIT/`.
+Not source; did not block anything.
+
+⭐ **Nothing this session invalidates arm 1's certification** — no driver or roster commit landed.
+
+## 2. The observations, not the verdicts
+
+1. ✅ **A1.1 PASS** — four stubs each on their own pad at both levels, **P54 negative control OPEN**,
+   evaluator self-test 9/9 including every failure verdict. **G2 PASS on this arm** (its seated-card
+   half remains owed). **The wiring is proven correct.**
+2. ✅ **A1.2 normal arm** — 8 of 9 bus-loading suites reproduce the arm-1 baseline field-for-field,
+   `read_write` at **49/0**. ⛔ **The 9th, `stress`, timed out at 300 s on the GOOD card** where the
+   arm-1 sweep had it at 4/0 in 14 s — stopping just after a cog launch in *"Both cogs read same
+   file simultaneously"*.
+3. ⛔ **A1.2 high-speed arm — CANNOT RUN.** `HIGH_SPEED` exists only in
+   `SD_performance_benchmark.spin2`; it is in **no** regression suite and **nowhere** in
+   `run_regression.sh`. §4.2 change request. `SD_RT_speed_tests` is the exception and passed 21/0.
+4. ⭐ **Wires-off limb: 2 stalls in 3_021 runs, both on cycle 1.**
+5. ⭐ **Transcript corruption occurred on a SINGLE-COG run** (`SD_card_identify`), which undercuts
+   D3's premise that concurrent-cog interleaving is the ordinary explanation. Then **zero
+   corruption in 3_021 runs.**
+6. ⛔ **`run_stall_rate.sh` is broken by its own documented argument** — `$1` is read as *cycles*
+   and also consumed as the *suite list*. The briefed form ran nothing yet **still wrote a tally**.
+   Working form: `ARM_LABEL=<limb> ./run_stall_rate.sh` with **no positional arguments**.
+   Bogus tally deleted. **Call-site fix; no source changed.**
+
+## 3. Steps completed
+
+A1.1 ✅ · A1.2 normal arm ✅ (8/9) · A1.2 HS arm ⛔ blocked · wires-off limb ✅ 3_021 runs ·
+no capture arm run, per the brief.
+
+## 4. What remains, by owner
+
+| # | item | owner |
+|---|---|---|
+| 1 | ⭐ **The hangs — Step A gate 1 is arm 1 PASS / arm 2 FAIL, so gate 1 is NOT complete** | open — the release-blocking item |
+| 2 | **Wires-ON limb in the standalone shape on this card** — the one control that isolates the wires | needs Stephen to refit |
+| 3 | A1.2 high-speed arm | container — needs a build-time option |
+| 4 | Remaining capture arms + G2's seated-card half | container — DEBUG cap |
+| 5 | `check_debug_cap.sh`; `run_stall_rate.sh` argument defect | container |
+| 6 | A1.2 normal arm on the other four Q3 cards ⚠ the unmarked twin is never-format/read-only and **cannot take this write-heavy subset** | bench, needs seatings |
+| 7 | D3; empty-socket `E_BAD_RESPONSE` | open |
+
+**NEXT CARD: retain**
