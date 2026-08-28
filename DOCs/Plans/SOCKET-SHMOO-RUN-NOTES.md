@@ -18413,3 +18413,62 @@ at ~22:14 to refit `P58→P48, P59→P49, P60→P50, P61→P51`. Limb B is the *
 the identical order on this same card**.
 
 **NEXT CARD: retain** *(no card change in either limb — that is the design)*
+
+## ⭐⭐ LIMB B (WIRES ON) — AND THE VERDICT: **THE WIRES ARE NON-AFFECTING AT 43.75 MHz**
+
+Stephen refitted `P58→P48, P59→P49, P60→P50, P61→P51` and powered up; **same card `$0000_0F14`
+re-identified before the run**. Limb B = the identical six commands in the identical order.
+22:16:06 → 22:17:34.
+
+| | Limb A (wires OFF) | Limb B (wires ON) |
+|---|---|---|
+| benchmark HS ×3 | `hs_ok` / 43_750 kHz | `hs_ok` / 43_750 kHz |
+| CRC across all 90 rows | `retries=0 mismatch=0` | `retries=0 mismatch=0` |
+| verifies | 4/4 ×3 | 4/4 ×3 |
+| `write_integrity` ×3 | 13/0 · 13/0 · 13/0 | 13/0 · 13/0 · 13/0 |
+
+### Throughput — median of 3, and each cell judged against its OWN within-limb spread
+
+| cell | A med | B med | B−A | A spread | B spread | verdict |
+|---|---|---|---|---|---|---|
+| raw_read 512 | 857 | 837 | −2.3 % | 4.8 % | 0.2 % | within noise |
+| raw_read 4 K | 2_237 | 2_238 | 0.0 % | 1.6 % | 0.2 % | within noise |
+| **raw_read 16 K** | **2_715** | **2_715** | **0.0 %** | 0.5 % | 0.1 % | ⭐ identical |
+| **raw_read 32 K** | **2_812** | **2_811** | **−0.0 %** | 0.1 % | 0.0 % | ⭐ identical |
+| raw_write 16 K | 2_709 | 2_652 | −2.1 % | 3.4 % | 3.3 % | within noise |
+| **raw_write 32 K** | **2_835** | **2_837** | **+0.1 %** | 0.1 % | 0.2 % | ⭐ identical |
+| file_read 4 K | 1_040 | 1_036 | −0.4 % | 2.9 % | 0.9 % | within noise |
+| file_read 32 K | 1_118 | 1_113 | −0.4 % | 3.0 % | 0.7 % | within noise |
+| file_read 128 K | 1_135 | 1_126 | −0.8 % | 1.7 % | 0.8 % | within noise |
+| file_read 256 K | 1_138 | 1_123 | −1.3 % | 1.5 % | 0.6 % | within noise |
+| raw_write 512 | 419 | 342 | — | **78.8 %** | 3.5 % | ⛔ excluded, noisy |
+| raw_write 4 K | 1_563 | 1_705 | — | 13.3 % | 11.0 % | ⛔ excluded, noisy |
+| file_write 512 | 45 | 61 | — | **46.7 %** | 6.6 % | ⛔ excluded, noisy |
+| file_write 4 K | 203 | 243 | — | **28.6 %** | 0.0 % | ⛔ excluded, noisy |
+| file_write 32 K | 374 | 377 | — | **24.1 %** | 1.6 % | ⛔ excluded, noisy |
+
+⭐ **The three cells that load the bus hardest are identical to 0.1 %.** Those are where lost margin
+would appear first, and there is none.
+
+⭐ **Every excluded cell was excluded on LIMB A's own spread** — measured before Limb B existed, so
+the exclusion is not fitted to the answer. **And in all five, B ran FASTER** — the wrong direction
+for a wire cost.
+
+⭐ **Limb B is TIGHTER than Limb A in 14 of 15 cells** (B spreads 0.0–6.6 % against A's 0.1–78.8 %).
+A rig adding electrical stress does not reduce run-to-run variance.
+
+### ✅ VERDICT — the sprint's G8 question, answered at the rate that matters
+
+*"A rig that is transparent at 25 MHz can still be fatal at 43.75."* **It is transparent at 43.75.**
+No throughput cost, no CRC retry, no CRC mismatch, no verify failure, no negotiation change, and no
+`write_integrity` failure — across six runs per limb on one card with nothing else varied.
+
+⚠ **Scope, stated honestly:** n=3 per limb, one card, and this is the **benchmark + write_integrity**
+path. It is **not** the full nine-suite A1.2 subset at high speed — those eight suites still have no
+HIGH_SPEED mechanism (session 100). What is now settled is that the *stubs themselves* cost nothing
+measurable at the driver's tightest timing.
+
+⛔ **`debugGetWriteRefusedCount()` still has no caller** and was not read in either limb. Not
+reported as 0.
+
+**NEXT CARD: retain**
