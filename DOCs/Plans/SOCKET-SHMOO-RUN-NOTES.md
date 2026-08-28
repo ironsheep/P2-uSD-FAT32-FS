@@ -19044,3 +19044,75 @@ arms differ while their DEBUG footprints are identical.
 **A2.3 mirror-vs-direct: STILL NEVER RUN.** G3 remains unmeasured on both arms.
 
 **NEXT CARD: retain**
+
+---
+
+# Session 111 — bench — 2026-08-28 — ⭐⭐ 3e: **`WIDE_AT_40` HANGS. THE DEBUG-PORT HYPOTHESIS IS REFUTED — IT IS 16-PIN MODE ITSELF.**
+
+Buildable `7dc333f`; driver `410e20e`; roster `1af7f0d`. Clean. Card `$0000_0F14` (violet Camera
+Plus 64GB) re-identified. `WIDE_AT_40` built at **9_018 DEBUG / 4_314 free** — essentially identical
+to the two arms it is compared against (9_106), so **size is held constant across the comparison.**
+
+## The discriminator, and it went the second way
+
+Brief's pre-registration: *"COMPLETES → 16-pin is fine and P62 is the problem… HANGS → 16-pin mode
+itself is the problem, independent of P62."*
+
+**IT HANGS.** `exit 3` · `END_SESSION: 0` · full 180 s · 3_981 B.
+
+Base **40** puts the window at **P40..P55**, so **P62 and P63 are both OUTSIDE it** — and it still
+hangs. ⛔ **The debug-port-inside-the-window hypothesis is REFUTED.**
+
+`capture base=40 samples=147_456 buffer=294_912 bytes` · `mode word $F0D0_0000` · window 147_456
+sysclks (421 µs). Self-test **PASSED both limbs**; card up; `warm-up read OK`.
+
+## ⭐⭐ THE BOUNDARY IS EXACT — and it is the capture-cog launch
+
+| arm | pins | line after `warm-up read OK` | what follows |
+|---|---|---|---|
+| **plain** | **8** | `Cog2 INIT $0000_0FA8 **$0003_99B0** jump` | ✅ `guard: intact (64 sentinel bytes…)` — **execution continues** |
+| `CERTIFY_ROUTING` base 48 | **16** | `INIT $0000_0FA8 **$0004_99BC** jump` | ⛔ **nothing** |
+| `WIDE_AT_40` base 40 | **16** | `INIT $0000_0FA8 **$0004_99B0** jump` | ⛔ **nothing** |
+
+⭐ **All three launch the capture cog. Only the 8-pin one comes back.** The very next statement in the
+8-pin arm — `guard: intact` — is never reached by either 16-pin arm.
+
+### The arithmetic, offered as arithmetic
+
+- 16-pin launch address is **`$10000` = 65_536 higher** than 8-pin (`$0004_99Bx` vs `$0003_99B0`).
+- Buffer difference is **294_912 − 229_376 = 65_536** — **exactly the same 64 KB.**
+- `WIDE_AT_40` binary: **439_074 B of 524_288 hub**, leaving **85_214 free**.
+
+⛔ **NOT proposed as the mechanism.** Stated because the launch offset and the buffer growth agree
+to the byte, and because that is checkable rather than suggestive.
+
+## What is now established about this hang
+
+| candidate | status |
+|---|---|
+| DEBUG byte cap | ⛔ **dead** — plain and CERTIFY byte-identical at 9_106/4_226, opposite outcomes (3d) |
+| debug port (P62/P63) inside the capture window | ⛔ **dead — this session** |
+| `finish()` | ⛔ dead (zero markers, s108) |
+| `capEvents[-1]` | ⛔ dead (hang unchanged, s107) |
+| leaked reducer cog | ⛔ dead (container inspection) |
+| all-zero sector | ⛔ dead (stamping changed nothing, s109) |
+| ⭐ **16-pin capture mode itself** | ✅ **ALIVE — positively supported, twice, at two different bases** |
+
+## ⛔ NO ROUTING VERDICT FROM THIS RUN
+
+Per the brief: at base 40 the sources P58–P61 are outside the window, exactly as the
+`CERTIFY_ROUTING`/`WRONG_BASE` exclusion states. **Nothing here certifies routing**, and none is
+claimed. **A2.3 mirror-vs-direct still has never run; G3 remains unmeasured.**
+
+## ⚠ A DISCREPANCY TO RESOLVE — which pin is the debug TX?
+
+The brief and run sheet §7 say **P62 is the debug TX**. This bench's own memory records the
+opposite: *"P63 is the P2's TX line — NEVER configure it; session 73 put a counter there and it
+DESTROYED THE DEBUG TRANSCRIPT mid-run. **P62 is safe** — session 72 hosted a counter there with the
+transcript intact."*
+
+⚠ **It does not affect this run** — base 48 spans P48..P63 and contains **both**, and base 40
+excludes both. But the two records disagree, and a future design that avoids only one pin needs the
+right answer. **Flagged, not resolved; the bench does not have the authority to overwrite either.**
+
+**NEXT CARD: retain**
