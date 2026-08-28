@@ -37,8 +37,8 @@ BATON_SH="$HOME/.claude/skills/dual-agent-handoff/references/baton.sh"
 # use the SHARPEST probes rather than the broadest set: on 2026-08-27 the observed
 # failure rates were multicog 3/4, cogcwd 2/3, read_write 4/5, and the first two also
 # carry the shortest budgets, so they yield the most information per minute.
-if [ "$#" -gt 0 ]; then
-    SUITES=("$@")
+if [ ${#CLI_SUITES[@]} -gt 0 ]; then
+    SUITES=("${CLI_SUITES[@]}")
 else
     SUITES=(
         "SD_RT_multicog_tests:45"
@@ -46,7 +46,7 @@ else
     )
 fi
 
-printf 'cycle\tsuite\toutcome\telapsed_s\tbinary_log\tlast_test\tlog\n' > "$TALLY"
+printf 'cycle\tsuite\toutcome\tscored_fail\telapsed_s\tbinary_log\tlast_test\tlog\n' > "$TALLY"
 echo "stall-rate harness -- arm: $ARM_LABEL -- tally: $TALLY"
 echo "card must NOT be changed for the duration of this run."
 
@@ -56,6 +56,7 @@ beat() {
 }
 
 cycle=0
+barren=0          # consecutive runs that measured nothing
 while :; do
     cycle=$((cycle + 1))
     [ "$CYCLES" -gt 0 ] && [ "$cycle" -gt "$CYCLES" ] && break
@@ -70,12 +71,26 @@ while :; do
         el=$(( $(date +%s) - t0 ))
 
         log=$(ls -t "logs/${suite}_"*.log 2>/dev/null | head -1)
-        outcome="unknown"; last="-"; bin="-"
+        outcome="unknown"; last="-"; bin="-"; sfail="-"
         if [ -n "$log" ] && [ -f "$log" ]; then
-            if grep -aq 'Shutdown initiated: End marker detected' "$log"; then
-                outcome="PASS"
-            elif grep -aq 'Shutdown initiated: Timeout' "$log"; then
+            # ⛔ REACHING END_SESSION IS NOT PASSING. A suite that cannot mount aborts
+            # cleanly and still prints the marker. On 2026-08-27 that mislabelled 3019
+            # mount failures as PASS and turned a 2h19m limb into n=1.
+            # Classify on the suite's OWN tally line, which cannot be faked by an abort:
+            #     "* <n> Tests - Pass: <p>, Fail: <f>"
+            # counted INDEPENDENTLY of the terminal outcome: session 98 missed a real
+            # scored failure because the run also timed out and the timeout took the label.
+            sfail=$(grep -ac -e '-> FAIL' "$log")
+            if grep -aq 'Shutdown initiated: Timeout' "$log"; then
                 outcome="STALL"
+            elif grep -aq 'Could not mount\|SETUP FAILED\|aborting' "$log"; then
+                outcome="NOMOUNT"        # ⛔ the volume is gone -- measuring nothing
+            elif grep -aq 'Shutdown initiated: End marker detected' "$log"; then
+                nfail=$(grep -ao 'Fail: *[0-9]*' "$log" | tail -1 | grep -o '[0-9]*')
+                npass=$(grep -ao 'Pass: *[0-9]*' "$log" | tail -1 | grep -o '[0-9]*')
+                if [ -z "${npass:-}" ]; then outcome="NOSCORE"
+                elif [ "${nfail:-0}" -gt 0 ]; then outcome="FAIL"
+                else outcome="PASS"; fi
             else
                 outcome="INFRA"          # download/compile failure -- NOT a stall
             fi
@@ -94,14 +109,28 @@ while :; do
             if [ "$raw" -ne "$stripped" ]; then bin="BINARY"; else bin="clean"; fi
         fi
 
-        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-               "$cycle" "$suite" "$outcome" "$el" "$bin" "$last" "$(basename "${log:-none}")" >> "$TALLY"
-        echo "  cycle $cycle  $suite  $outcome  ${el}s  $last"
+        case "$outcome" in
+            PASS|STALL|FAIL) barren=0 ;;
+            *) barren=$((barren + 1)) ;;
+        esac
+        if [ "$barren" -ge 6 ]; then
+            echo
+            echo "⛔⛔ ABORTING: $barren consecutive runs produced no measurement"
+            echo "    (last outcome: $outcome). The volume or the board is not in a"
+            echo "    state where this limb measures anything. Continuing would fill"
+            echo "    the tally with rows that READ like data and are not."
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+                   "$cycle" "$suite" "$outcome" "$sfail" "$el" "$bin" "$last" "$(basename "${log:-none}")" >> "$TALLY"
+            exit 3
+        fi
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+               "$cycle" "$suite" "$outcome" "$sfail" "$el" "$bin" "$last" "$(basename "${log:-none}")" >> "$TALLY"
+        echo "  cycle $cycle  $suite  $outcome  (scored fails: $sfail)  ${el}s  $last"
     done
 
     # running tally after every cycle, so an interrupted run is still a result
     echo "--- after cycle $cycle: outcome counts, and BINARY-log counts ---"
-    awk -F'\t' 'NR>1 {n[$2"  "$3]++; if ($5=="BINARY") b[$2]++}
+    awk -F'\t' 'NR>1 {n[$2"  "$3]++; if ($6=="BINARY") b[$2]++}
                  END {for (k in n) printf "  %-46s %s\n", k, n[k];
                       for (k in b) printf "  [binary transcript] %-27s %s\n", k, b[k]}' "$TALLY" | sort
 done
