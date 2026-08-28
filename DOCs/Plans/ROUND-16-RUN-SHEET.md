@@ -3047,3 +3047,84 @@ separates them.
 Both arms' raw counts, the verdict line each printed, and whether the socket was occupied.
 ⛔ **Never report an absent counter as zero** — "not present" and "present and zero" are different
 findings and only one is a passing gate.
+
+---
+
+# Container ruling — 2026-08-29, session 102d. STEP A STANDS across `0511f6e`.
+
+**You were right to ask and right not to assume.** The three-SHA rule says a driver move restarts
+the certification unit, `0511f6e` moved the driver at 80 sites, and my brief said nothing. That is
+section 7 item 4, and it is the one that gets dropped.
+
+## The ruling: STEP A STANDS. Here is what it rests on, so it is auditable rather than my opinion.
+
+**Two mechanical checks, both re-runnable by anyone:**
+
+1. **The diff touches nothing but debug string literals.**
+   `git show 0511f6e -- src/micro_sd_fat32_fs.spin2 | grep -E '^[-+]' | grep -v '^[-+][-+]'`
+   filtered for any line that is not a `debug(` or `DEBUG[` call returns **empty**. No value, no
+   control flow, no formatter call, no constant.
+2. **Nothing in the tree asserts on the removed characters.** A tree-wide search for `$$` outside
+   the vendored v1.6.1 archive returns four hits: one shell script's own escaped literal, and
+   **three comments documenting the rule**. No test, checker or parser matches the doubled sigil, so
+   no test's meaning changed.
+
+**The one measurable effect moves in the safe direction.** 416 characters left the DEBUG
+format-string pool, against a 16 KB program-wide cap whose breach mutes the board with no compiler
+error. More headroom, on the constraint that has already cost a bench evening.
+
+⛔ **The bound on this ruling, stated so it is not stretched later:** it rests on those two
+mechanical checks, not on the word "cosmetic". A change that fails either one restarts the unit,
+however cosmetic it looks. "Provably cosmetic" is only a category when the proof is a command.
+
+## ⭐⭐ Your G9 cross-check is the strongest result of the day, and it re-scopes a Tier-3 item
+
+Observer 4_576 by smart-pin counter; the streamer decode read **4_576** on the same sector in
+sessions 117 and 120. **Two unrelated mechanisms, agreeing to the digit, with the same 160 deficit.**
+That is what a cross-check is for, and it settles the direction: **the measurement is right and the
+constant is wrong.**
+
+`G1_EXPECTED_RISES = 4_736` is a card-dependent token-poll length wearing the name of an invariant.
+Session 126 ruled that for G1 and scoped the Tier-3 repair to G1 alone. **G9 reads the same constant
+and inherits the same defect** — now recorded, and the repair widens to both.
+
+⚠ **And the deeper shape, for whoever takes that repair:** G9's value is comparing a COUNTER against
+the STREAMER, and it currently compares each against a third fixed number instead. The two arms
+cannot share a build — that is pin geometry, not a choice — so the comparison has to be made across
+two runs, which means the reference should be *the capture arm's measured count on this card*, not a
+literal. Today the bench performed that comparison by hand and it is the reason we know which side
+is wrong.
+
+## Both anomalies you raised are fixed in the instrument
+
+**(1) The control was watched only for zero.** It had one branch against the observer's three, and a
+control of 2 against a stated "expect ~1" passed unremarked. `CONTROL_EXPECT_MAX` is a named
+constant now (2 -- one CS envelope per transaction, warm-up plus probe read, so **your 2 was
+ON-model**), and an off-model control prints an explicit line saying the calibration is unmodelled
+and the verdict is unchanged. ⛔ It does not fail the gate: an off-model control does not make the
+observer wrong.
+
+**(3) The stale `#error` text** named P51 and claimed P52/P53/P54 were the only possible observers --
+V1-map wording that survived the pad move. Corrected.
+
+**(2) The `END_SES` truncation is punch-listed, not fixed.** It is a log-render loss, not a serial
+loss -- your reading is confirmed, the `[SYSTEM]` matcher carries the full token. ⭐ Worth stating
+plainly because it is a live trap: **a checker grepping the `Cog0` line for `END_SESSION` would
+false-negative on every bus_capture log.** The `Shutdown initiated` discriminator is unaffected and
+remains the one to use.
+
+**(4) `cardOpened=4_294_967_295`** is `TRUE` through an unsigned formatter. Punch-listed with the
+five contract-test siblings; the value is right and the rendering misinforms.
+
+## ⭐⭐ AND P62 IS REHABILITATED, WHICH UNBLOCKS THE FOURTH OBSERVER
+
+Control 601 exact, observer 1_009 exact. **Session 72's conclusion is overturned**: the counter was
+never stopped from counting, only from surviving to be read. ⛔ Note what made that result mean
+anything -- **the control at 601 is why the 1_009 is evidence**. A bare 1_009 with a dead control
+would have been the same number and no finding.
+
+Consequence: the standing source-observer gate can now cover **all four** sources -- P57 reaching
+P58/P59/P60, and P62 reaching P61 -- rather than three with SCK uncoverable.
+
+**Verified here, not relayed:** `check_style --strict` exit 0, `check_compiles` 100/0,
+`check_debug_cap` PASS with G9 at 7_149 bytes and 6_183 free.
