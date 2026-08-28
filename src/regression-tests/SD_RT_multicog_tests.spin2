@@ -226,7 +226,10 @@ PUB go() | result, idx, firstCogId, allSame, totalErrors
         if worker_status[idx] == STATUS_PASS
             debug("  Worker ", udec_(idx), ": read ", udec_(worker_result[idx]), " bytes OK")
         else
-            debug("  Worker ", udec_(idx), ": status=", sdec_(worker_status[idx]), " (within the loose bound noted above)")
+            ' worker_result carries the DRIVER ERROR when the open failed, and the BYTE
+            ' COUNT when the open succeeded but the read came up short. Negative therefore
+            ' reads as an error code, non-negative as bytes -- one field, unambiguous by sign.
+            debug("  Worker ", udec_(idx), ": STATUS_FAIL (this is -1 the TEST constant, NOT E_TIMEOUT -- they collide), worker_result=", sdec_(worker_result[idx]), " (negative = driver error, else bytes read)")
             totalErrors++
     ' At least one worker should succeed to prove lock serialization works
     utils.evaluateRange(totalErrors, @"Failed workers (0-2 acceptable)", 0, NUM_WORKER_COGS - 1)
@@ -397,6 +400,13 @@ PRI worker_read_test(worker_id) | handle, bytesRead
     ' Open file for reading via handle
     handle := sd.openFileRead(@testfile1)
     if handle < 0
+        ' ⛔ RECORD WHY. On 2026-08-27 all three workers failed here and the transcript
+        ' could not say why: this path set STATUS_FAIL and returned without ever reading
+        ' sd.error(), so the driver's reason was discarded at the point of failure. The
+        ' resulting "status=-1" was then misread as E_TIMEOUT, because STATUS_FAIL and
+        ' E_TIMEOUT collide at -1. worker_result carries the real code now.
+        worker_result[worker_id] := sd.error()
+        debug("  Worker ", udec_(worker_id), ": openFileRead FAILED, handle=", sdec_(handle), " error=", sdec_(worker_result[worker_id]))
         worker_errors[worker_id]++
         worker_status[worker_id] := STATUS_FAIL
         return
