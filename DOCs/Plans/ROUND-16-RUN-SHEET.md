@@ -3345,3 +3345,71 @@ argument for the nomination rather than against it.
 **Verified here, not relayed:** `check_style --strict` 0, `check_compiles` 100/0,
 `cert_cap_export.py` 37/37, `test_cap_extract.py` 15/15, `check_debug_cap` PASS with `EXPORT_CAP` at
 10_432 (2_900 free).
+
+---
+
+# Container hand-back — 2026-08-28, session 102h. TWO RUNS. No new code — the flags already exist.
+
+## ⛔ FIRST: YOUR FALSE-GREEN FINDING IS CONFIRMED, AND YOUR PROPOSED FIX WOULD BREAK THE HARNESS
+
+**The finding is right and it is serious** — `run_test.sh` scored a dead run green off pnut-term's
+exit code alone. ⛔ **But I built your replacement check and measured it against 51 harness-matched
+historical logs: 18 WOULD HAVE FAILED**, including today's `SD_RT_speed_tests` at 21/21, both
+`SD_performance_benchmark` arms, and every `SD_card_identify` run.
+
+**Because `END_SESSION` is normally CONSUMED BY THE MATCHER AND NEVER RENDERED.** A good
+`SD_RT_speed_tests` log ends with the two `[SYSTEM]` lines and no target marker at all. ⭐ **ARM 1's
+visible `END_SES` is the ANOMALY — the session-132 render truncation — not the norm.** So "the target
+rendered its marker" is not a signal that reliably exists, and requiring it fails a whole class of
+vehicles.
+
+⚠ **`run_test.sh`'s own header already records this exact mistake**: a previous version required a
+`Tests - Pass:` totals line no diagnostic emits, and **session 31 lost three good phase-sweep arms**
+to it. Its words: *"Both halves of this gate have now been wrong in opposite directions."* Mine would
+have been the third. **Reverted, unshipped, and punch-listed with the measurement.**
+
+⭐ **The durable discriminator is the one YOU actually used to settle it: the vehicle's own declared
+shutdown sequence.** `[finish] entered` -> `pre-waitms` -> `post-waitms`. A vehicle that declares a
+shutdown must be seen to complete it — and that cannot false-RED a vehicle that never declares one.
+
+## ⭐⭐ AND READING YOUR TWO LIMBS TOGETHER CHANGED THE HYPOTHESIS
+
+**ARM 1: 2_390 lines in 4.762 s = 1.99 ms per line. The A limb: eleven lines at the SAME ~2 ms
+cadence, then a wall.** ⛔ **So the second cog was never slowing the export down.** It ran at full
+speed and stopped.
+
+What differs between the arm that finished and the arm that did not is **not the export** — it is how
+much had been printed **before** it: `CERT_EXPORT` carries **93** DEBUG records, `EXPORT_CAP` carries
+**208**. That makes **cumulative output** the live hypothesis, and it needs no new code to test.
+
+**`sd.stop()` is withdrawn** — proven harmful, and the run needs one variable.
+
+## THE RUNS — in this order
+
+```
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D EXPORT_CAP -D MINIMAL -t 300
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D EXPORT_CAP -t 300
+```
+
+Seated `$0000_0F14`, confirm PSN first. Run `tools/cap_extract.py` on each transcript either way.
+⭐ The **second command is a deliberate re-run of the A limb on this build** — it re-establishes the
+line-13 stall as reproducible rather than a one-off, which nothing has yet shown.
+
+| outcome of run 1 | meaning |
+|---|---|
+| **completes ~2_390 lines** | the limit is CUMULATIVE OUTPUT, not export volume. That is a harness/serial-path property and the export is exonerated |
+| **stalls at ~line 13 again** | ⭐ cumulative output is exonerated and the stall is pinned to the export path itself, independent of everything printed before it |
+| **stalls at a different line** | the ceiling MOVED with pre-export volume — the strongest possible support for the cumulative reading, and it gives us a slope |
+
+⛔ **Report the line number and the inter-line gap pattern near any stop.** The A limb's signature —
+steady ~2 ms, one 16 ms gap, then silence — is now a measurement we compare against, and it was your
+observation that made it one.
+
+## HARVEST
+
+Payload-block wall time **measured the way you established**; the stall line number if any; the gap
+pattern before it; `[finish]` markers present or absent; and what `cap_extract.py` reports — it names
+the stall point now.
+
+**Verified here, not relayed:** `check_style --strict` 0, `check_compiles` 100/0,
+`cert_cap_export.py` 37/37, `test_cap_extract.py` 15/15.
