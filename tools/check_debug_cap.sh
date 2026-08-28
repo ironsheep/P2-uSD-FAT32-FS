@@ -54,6 +54,16 @@ elif command -v gtimeout >/dev/null 2>&1; then TMO="gtimeout 300"
 else                                           TMO=""
 fi
 WARN_MARGIN=1500          # THIN band widened: the ceiling itself is uncertain to ~2_000
+# ⛔ THERE ARE TWO CEILINGS AND THIS SCRIPT USED TO SEE ONLY ONE.
+# Besides the byte budget, pnut-ts enforces a hard RECORD count -- measured 2026-08-28:
+# 255 debug statements compile, 256 fails with "DEBUG data is too long: too many records:
+# max 255". That one fails LOUDLY at build time, so it cannot produce a mute board, but a
+# build sitting at 250 records is one edit from being unbuildable and nothing said so.
+# ⭐ Note the two are reduced by DIFFERENT means: moving prose to DAT via zstr_() cuts
+# BYTES while leaving the record count untouched. Only merging statements -- e.g. formatting
+# several values into one line with isp_mem_strings and emitting it once -- cuts RECORDS.
+REC_CAP=255
+REC_WARN=40
 # pnut-ts needs RELATIVE include paths, and we compile from the vehicle's own
 # directory, so the prefix has to be computed per file rather than fixed.
 rel_inc() {                        # rel_inc <dir-of-vehicle>
@@ -76,6 +86,20 @@ measure() {                        # measure <file> <arm-defines...>
     echo $(( d - n ))
 }
 
+count_records() {                  # count_records <file> <arm-defines...>
+    # Count what ACTUALLY COMPILES, from pnut-ts's own preprocessed output -- not a grep of
+    # the source, which would count statements the #ifdefs remove.
+    local f="$1"; shift
+    local d inc base pre n
+    d="$(dirname "$f")"; base="$(basename "${f%.spin2}")"; inc="$(rel_inc "$d")"
+    ( cd "$d" && rm -f "${base}__pre.spin2" && $TMO pnut-ts -q -i -d $* $inc "$(basename "$f")" ) >/dev/null 2>&1
+    pre="$d/${base}__pre.spin2"
+    [ -f "$pre" ] || { echo 0; return; }
+    n=$(grep -c -E '^[[:space:]]*(debug|DEBUG\[)' "$pre")
+    rm -f "$pre"
+    echo "$n"
+}
+
 check_file() {                     # check_file <file> [arms...]
     local f="$1"; shift
     local arms=("$@")
@@ -84,6 +108,7 @@ check_file() {                     # check_file <file> [arms...]
     for a in "${arms[@]}"; do
         local label="${a:-(no define)}"
         local dbg; dbg=$(measure "$f" $a)
+        local recs; recs=$(count_records "$f" $a)
         if [ "$dbg" = "COMPILE_FAIL" ]; then
             printf "   %-34s COMPILE FAILED\n" "$label"; fail=1; continue
         fi
@@ -94,7 +119,15 @@ check_file() {                     # check_file <file> [arms...]
             printf "   %-34s %6s  ok but THIN -- only %s bytes of headroom\n" "$label" "$dbg" "$((CAP-dbg))"
             thin=1
         else
-            printf "   %-34s %6s  ok (%s free)\n" "$label" "$dbg" "$((CAP-dbg))"
+            printf "   %-34s %6s  ok (%s free)" "$label" "$dbg" "$((CAP-dbg))"
+        fi
+        # second ceiling, reported on the same row
+        if [ "${recs:-0}" -gt "$REC_CAP" ]; then
+            printf "   | records %s OVER 255\n" "$recs"; fail=1
+        elif [ $((REC_CAP-${recs:-0})) -lt "$REC_WARN" ]; then
+            printf "   | records %s -- only %s from the 255 limit\n" "$recs" "$((REC_CAP-recs))"; thin=1
+        else
+            printf "   | records %s (%s free)\n" "${recs:-?}" "$((REC_CAP-${recs:-0}))"
         fi
     done
 }
