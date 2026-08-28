@@ -1818,6 +1818,49 @@ and *"read window: 152_720 sysclks (436 us)"* for what is really 764 µs. Sysclk
 throughout; **only the parenthesised µs are wrong, and they are wrong on every non-350 arm.** Any
 conclusion drawn in µs from a non-350 transcript needs re-checking.
 
+✅ **THE µs DEFECT IS FIXED.** `reportWindowPlacement()` computes its conversions from `CLKFREQ`,
+and `SD_bus_capture.spin2:1100` carries the history so it is not re-introduced.
+
+⛔⛔ **BUT THE 93 µs IS NOT STALE. IT IS LIVE, MEASURED, AND IT IS THE INSTRUMENT'S BIGGEST OPEN
+DEFECT** *(container, 2026-08-28, checking a bench observation that turned out the other way)*.
+
+Session 115 reported the figure as a leftover from the 32_768-sample era, on the reasonable ground
+that the header now prints `window = 229_376 sysclks (655 us)`. **Checked against the A2.2
+transcript, it is not.** That header line is the buffer's **capacity**. The same run's GETCT-stamped
+WINDOW PLACEMENT block reports what the capture **actually did**:
+
+```
+transaction  : 227_048 sysclks (648 us)
+capture      :  32_864 sysclks  (93 us)
+opened 8_172 sysclks after the transaction began,
+closed -186_012 sysclks after the transaction ended.
+*** THE CAPTURE CLOSED BEFORE THE TRANSACTION FINISHED. ***
+```
+
+**32_864 / 227_048 = 14.5 % coverage** — which is precisely the *"93 µs vs 648–1066 µs = 8.8–14 %"*
+the campaign has been routing on. The number was never a leftover. **The instrument declares 655 µs
+of depth and delivers 93 µs**, and it says so in every transcript that carries the block.
+
+⭐⭐ **AND THE SHORTFALL IS EXACTLY SEVENFOLD.** `229_376 / 32_768 = 7.000`, and the measured
+32_864 sysclks is 32_768 plus 96 of stamping overhead. The capture is landing **one chunk's worth**
+of a buffer that needs four `CAP_CHUNK_MAX` chunks to fill — but 32_768 is not `CAP_CHUNK_MAX`
+(65_535) either, so ⛔ **do not adopt "the chain is not running" as the cause yet.** It is a lead.
+
+⭐ **THE DECISIVE MEASUREMENT ALREADY EXISTS AND WAS SIMPLY NOT ENABLED.** The capture cog stores
+`GETPTR - pBuf` — the bytes the FIFO actually wrote — into `CTLB_ENDPTR`, and `reportReduction()`
+prints it as `FIFO endptr` beside the computed expectation. It is behind `RPT_REDUCE`, which the
+A2.2 run did not set. **One flag discriminates the whole question:**
+
+| `FIFO endptr` reads | conclusion |
+|---|---|
+| ≈ **229_376** | the streamer wrote the whole buffer; `T1 − T0` is mis-measured and the *timing* is the defect |
+| ≈ **32_768** | the streamer genuinely stopped early; the *depth* is the defect, and G1 has been failing on it |
+
+⛔ **THIS IS ALMOST CERTAINLY WHY G1 FAILS 144 vs 4_736.** A capture that closes 186_012 sysclks
+before the transaction ends sees 14.5 % of the read — and 14.5 % of 4_736 rises is ~687, the right
+order for a window that caught the command and the token-polling preamble and nothing else. **G1 is
+not evidence about the driver until the capture covers the transaction it is judging.**
+
 ### 14.7.1 ⭐⭐ AND THE INTER-BYTE GAP IS ALREADY MEASURED — rank 3, from the archive
 
 The 200 MHz tail is not noise. On SCK it is a **regular train of single bytes**: blocks 46, 48, 50,

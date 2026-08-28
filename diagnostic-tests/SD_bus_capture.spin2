@@ -930,6 +930,10 @@ DAT ' ---- capture target and the state shared with the capture cog ----
     ' The continuity self-test's vacuous-pass detector. Two longs rather than locals because
     ' checkVerdict() records and continuitySelfTest() judges, and the whole point is that the
     ' judgement spans all nine vectors instead of scoring each one alone.
+    ' Set by reportReduction() when the FIFO wrote materially fewer bytes than the capture
+    ' asked for. Read by the G1 verdict, which must not judge a bus through a short window.
+    capDepthShort LONG  0
+
     ctFirst     LONG    0                       ' first verdict any vector produced (V_UNSET = none yet)
     ctVaried    LONG    0                       ' TRUE once a LATER vector produced a different one
 
@@ -1185,10 +1189,10 @@ PRI declareBuild()
           "  P", udec_(SD_SCK), "->P", udec_(PAD_SCK), "   (offset -", udec_(MIRROR_OFFSET), ")")
     debug("  capture base=", udec_(CAP_BASE), "  samples=", udec_(capSamples()), ...
           "  buffer=", udec_(CAP_BUF_BYTES), " bytes")
-    debug("  mode word (no count) = $", uhex_long_(modeFor(CAP_BASE)), ...
-          "   xfrq = $", uhex_long_(CAP_XFRQ))
+    debug("  mode word (no count) = ", uhex_long_(modeFor(CAP_BASE)), ...
+          "   xfrq = ", uhex_long_(CAP_XFRQ))
     debug("  window = ", udec_(capSamples()), " sysclks (", udec_(capSamples() / (CLKFREQ / 1_000_000)), " us)")
-    debug("  CS_ARM_NTH = ", udec_(CS_ARM_NTH), "   probe sector = $", uhex_long_(PROBE_SECTOR))
+    debug("  CS_ARM_NTH = ", udec_(CS_ARM_NTH), "   probe sector = ", uhex_long_(PROBE_SECTOR))
 #ifdef WRONG_BASE
     debug("  *** GATE G4 ARM: the base is DELIBERATELY WRONG (P", udec_(CAP_BASE), "..P", ...
           udec_(CAP_BASE + 7), "). FAILURE IS THE EXPECTED RESULT. ***")
@@ -1558,7 +1562,7 @@ PRI warmUpRead()
 #ifndef NO_WARMUP
     if sd.readSectorRaw(PROBE_SECTOR, @secBuf) < 0
         debug("  *** WARM-UP READ FAILED: ", sdec_(sd.error()), " -- the card is not")
-        debug("  *** delivering sector $", uhex_long_(PROBE_SECTOR), ". Everything below is moot.")
+        debug("  *** delivering sector ", uhex_long_(PROBE_SECTOR), ". Everything below is moot.")
     else
         debug(zstr_(@pz046))
 #else
@@ -2010,12 +2014,22 @@ PRI reportWindowPlacement() | capT0, capT1, ticksPerUs
 #endif
 
 
-PRI reportReduction() | events, endPtr, expected
+PRI reportReduction() | events, endPtr, expected, expectBytes
 ' What the PASM reducer produced, and whether it ran out of room.
 
     events   := capCtl[CTL_EVENTS]
     endPtr   := capCtl[CTL_ENDPTR]
     expected := capSamples()
+
+    ' *** endPtr IS BYTES. capSamples() IS SAMPLES. THEY ARE NOT THE SAME NUMBER. ***
+    ' They coincide on the 8-pin arms, where WFBYTE writes one byte per sample -- and the
+    ' line below used to print one against the other for exactly that reason. On the 16-pin
+    ' certify arm WFWORD writes TWO bytes per sample, so 147_456 samples land as 294_912
+    ' bytes and the comparison would have been off by 2x. This file's own capSamples()
+    ' header names three unit mismatches that have already cost bench passes here -- bits vs
+    ' samples, samples vs bytes, and samples vs WORDS -- so the depth gate below is written
+    ' in BYTES on both sides rather than inheriting a coincidence that holds on one arm.
+    expectBytes := CAP_BUF_BYTES
 
 #ifdef RPT_REDUCE
     debug(zstr_(@pz068))
@@ -2026,16 +2040,33 @@ PRI reportReduction() | events, endPtr, expected
 #ifdef RPT_REDUCE
     debug("    events       : ", udec_(events), " of ", udec_(EVENT_MAX), " slots")
 #endif
-#ifdef RPT_REDUCE
-    debug("    FIFO endptr  : ", udec_(endPtr), " bytes past the buffer start (computed ", ...
-          udec_(expected), ")")
-#endif
-#ifdef RPT_REDUCE
-    debug("    (GETPTR may lag the last committed byte by up to one 64-byte block; it is a")
-#ifndef NO_CAPTURE
-    debug("     diagnostic, not a gate.)")
-#endif
-#endif
+    ' *** THIS IS NOW A GATE, UNGATED, AND IT USED TO BE A DISCLAIMED DIAGNOSTIC. ***
+    '
+    ' It printed only under -D RPT_REDUCE and said of itself "it is a diagnostic, not a
+    ' gate". THREE CAPTURES THEN RAN WITH A WINDOW 7x SHORTER THAN THE ONE THEY DECLARED AND
+    ' NOTHING REFUSED: 2026-08-27 23:33, 23:48 and 2026-08-28 00:04 each announced
+    ' "samples=229_376  window = 229_376 sysclks (655 us)" in the header and each measured
+    ' 32_852-32_864 sysclks in WINDOW PLACEMENT -- the same value on a read arm, on a write
+    ' arm, and against transactions of 227_048, 229_136 and 373_208 sysclks. An invariant
+    ' ceiling at 2^15 samples, reported as a coverage caveat, while G1 failed 144 against
+    ' 4_736 downstream of it.
+    '
+    ' The instrument HAD the number that proves it -- GETPTR minus the buffer base, already
+    ' computed and stored by the capture cog -- and had it switched off. So the comparison
+    ' now runs on every capture arm and REFUSES, on the same principle the continuity
+    ' self-test applies: an instrument that cannot show it collected what it asked for must
+    ' not be believed about what it collected.
+    '
+    ' The tolerance is ONE 64-BYTE BLOCK, which is the real and only slack: GETPTR may lag
+    ' the last committed byte by up to one FIFO block. A 7x shortfall is not in that margin.
+    debug("    FIFO endptr  : ", udec_(endPtr), " bytes past the buffer start (asked for ", ...
+          udec_(expectBytes), " bytes = ", udec_(expected), " samples)")
+    if endPtr < (expectBytes - 64)
+        debug(zstr_(@pz182))
+        debug("    *** ASKED FOR ", udec_(expectBytes), " BYTES AND THE FIFO WROTE ", ...
+              udec_(endPtr), ". ***")
+        debug(zstr_(@pz183))
+        capDepthShort := TRUE
     if events >= EVENT_MAX
 #ifndef NO_CAPTURE
         debug(zstr_(@pz069))
@@ -2287,7 +2318,17 @@ PRI seamCensus(halfPeriod) : risesInCs | cellGap, csFallAt, csRiseAt, firstRise,
 #endif
     ' G1 is DECIDED here, so it is RECORDED here. go() still prints its own G1 line at the
     ' end; the ledger takes its value from the site that computes the number.
-    if risesInCs == G1_EXPECTED_RISES
+    '
+    ' *** A SHORT CAPTURE DISQUALIFIES G1 RATHER THAN FAILING IT ON THE COUNT. ***
+    ' G1 asks whether the bus carried 4_736 rises. A window holding a fraction of the
+    ' transaction cannot answer that question either way, and reporting the shortfall as a
+    ' rise-count FAIL is how 144-versus-4_736 got carried as a driver finding for three
+    ' sessions. NOT-TESTED is the honest verdict and the ledger already distinguishes it
+    ' from a pass -- that distinction is the whole reason the ledger exists.
+    if capDepthShort
+        gateSet(GATE_G1, G_NOT_TESTED)
+        debug(zstr_(@pz184))
+    elseif risesInCs == G1_EXPECTED_RISES
         gateSet(GATE_G1, G_PASS)
     else
         gateSet(GATE_G1, G_FAIL)
@@ -2905,7 +2946,7 @@ PRI dumpDecoded(nBytes) | idx, shown
         shown := 16
     debug("    first ", udec_(shown), " byte pairs from CS (MOSI -> / MISO <-):")
     repeat idx from 0 to shown - 1
-        debug("      +", udec_(idx), ":  -> $", uhex_byte_(decMosi[idx]), "   <- $", ...
+        debug("      +", udec_(idx), ":  -> ", uhex_byte_(decMosi[idx]), "   <- ", ...
               uhex_byte_(decMiso[idx]))
 
 
@@ -3471,7 +3512,7 @@ PRI analysisSelfTest() : ok | events, spinEvents, wantEvents, wantRises, gotRise
     decoded := -1
     if decodeStream() > 0
         decoded := decMosi[0]
-    debug("    limb 1 decode     : first MOSI byte $", uhex_byte_(decoded), "   expected $", ...
+    debug("    limb 1 decode     : first MOSI byte ", uhex_byte_(decoded), "   expected ", ...
           uhex_byte_(SELFTEST_MOSI_BYTE))
     if decoded <> SELFTEST_MOSI_BYTE
         debug(zstr_(@pz157))
@@ -3931,6 +3972,15 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
 
     pz000    BYTE    "==================================================================", 0
     pz001    BYTE    "==================================================================", 0
+    pz184    BYTE    "    *** G1 IS NOT TESTED THIS RUN: the capture was short of the depth it", 13, 10
+             BYTE    "    *** declared, so the rise count above describes the WINDOW, not the bus.", 0
+    pz182    BYTE    "    *** CAPTURE DEPTH SHORTFALL. THIS CAPTURE IS NOT WHAT IT DECLARED. ***", 13, 10
+    pz183    BYTE    "    *** Every count, gap, seam and gate below is drawn from a window that", 13, 10
+             BYTE    "    *** is SHORTER THAN THE ONE THE HEADER ANNOUNCED, so a low SCK-rise", 13, 10
+             BYTE    "    *** count is a statement about the INSTRUMENT and not about the bus.", 13, 10
+             BYTE    "    *** G1 is forced to FAIL for exactly that reason -- do not read it as", 13, 10
+             BYTE    "    *** a driver finding. Compare this endptr against the header's sample", 13, 10
+             BYTE    "    *** count: their ratio names how much of the transaction was seen.", 0
     pz180    BYTE    "    *** VACUOUS PASS DETECTED. THE SCORE ABOVE MEANS NOTHING. ***", 13, 10
     pz181    BYTE    "    *** Any vector that 'passed' did so only because that constant is", 13, 10
              BYTE    "    *** the answer it expected. Read the score as TOTAL FAILURE.", 13, 10

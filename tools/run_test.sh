@@ -385,16 +385,61 @@ if [[ -n "$LOG_FILE" ]]; then
     # shell argument, so `grep $'\x00'` silently degrades to an empty pattern that
     # matches every clean file and is useless here. `tr -d` is portable across BSD
     # and GNU, which matters because this runs on the macOS bench.
+    # Widened from NUL-only 2026-08-28. NUL is what makes BSD grep give up, but it is not
+    # the only thing that makes file(1) say "data": 260827-235111.log carried 8 NULs AND 51
+    # other C0/DEL bytes, so a NUL-only repair left it still typed as binary. The set below
+    # is every control byte except TAB, LF and CR.
+    CTRL_SET='\000-\010\013\014\016-\037\177'
     LOG_BYTES=$(LC_ALL=C wc -c < "$LOG_FILE" | tr -d ' ')
-    TXT_BYTES=$(LC_ALL=C tr -d '\000' < "$LOG_FILE" | LC_ALL=C wc -c | tr -d ' ')
+    TXT_BYTES=$(LC_ALL=C tr -d "$CTRL_SET" < "$LOG_FILE" | LC_ALL=C wc -c | tr -d ' ')
     if [[ "$LOG_BYTES" != "$TXT_BYTES" ]]; then
         NUL_COUNT=$(( LOG_BYTES - TXT_BYTES ))
+
+        # *** THE WARNING ALONE WAS NOT ENOUGH, AND THREE FIRINGS PROVED IT. ***
+        # Detection has worked since it was added. What failed is DURABILITY: the
+        # warning is printed to the CONSOLE, and the console scrolls away while the
+        # log lives on. Whoever opens the transcript weeks later -- which is exactly
+        # when a one-shot capture matters -- gets silence from grep and no warning
+        # anywhere near the artifact. That is how 260827-235111.log reached a third
+        # session still unreadable.
+        #
+        # So the log is made TEXT, and made SELF-DESCRIBING. NUL is mapped 1:1 to
+        # '~', which keeps every byte offset in the file unchanged -- offsets stay
+        # quotable across the repair -- and the substitution records itself INSIDE
+        # the log, where the next reader cannot miss it.
+        #
+        # Lossless in the only sense that matters: a NUL in a serial transcript is
+        # line noise from an emitter spraying raw bytes. Its COUNT and POSITION are
+        # the whole signal, and both survive below. `tr` is POSIX 1:1 and works on
+        # the macOS bench; `perl -pe` would let the token be unambiguous but would
+        # shift every offset after the first NUL, which costs more than it buys.
+        # '[~*]' pads string2 to the length of string1 -- POSIX, and it is what keeps this
+        # a 1:1 map on both GNU and BSD tr, so every byte offset in the log survives the
+        # repair and stays quotable. TAB, LF and CR are deliberately outside CTRL_SET.
+        if LC_ALL=C tr "$CTRL_SET" '[~*]' < "$LOG_FILE" > "${LOG_FILE}.txt" 2>/dev/null; then
+            {
+                echo ""
+                echo "[SYSTEM] SANITIZED BY run_test.sh: ${NUL_COUNT} non-text control byte(s)"
+                echo "[SYSTEM]   replaced with '~' so this file is text and BSD grep on macOS can"
+                echo "[SYSTEM]   read it. TAB/LF/CR untouched; byte offsets are UNCHANGED -- the"
+                echo "[SYSTEM]   substitution is 1:1. An emitter was writing raw bytes to the debug"
+                echo "[SYSTEM]   port; the count and the positions are the evidence, and both are"
+                echo "[SYSTEM]   preserved. This makes the transcript READABLE, not correct."
+            } >> "${LOG_FILE}.txt"
+            mv -f "${LOG_FILE}.txt" "$LOG_FILE"
+            SANITIZED=" (repaired in place -- the log now says so)"
+        else
+            rm -f "${LOG_FILE}.txt"
+            SANITIZED=" (COULD NOT REPAIR -- read it with 'grep -a')"
+        fi
+
         echo ""
-        echo -e "${YELLOW}  ^^ WARNING: this log contains ${NUL_COUNT} NUL byte(s).${NC}"
-        echo -e "${YELLOW}     The file is 'data', not text. BSD grep/awk on macOS will return${NC}"
-        echo -e "${YELLOW}     NOTHING for any pattern here and report no error -- pass -a to read${NC}"
-        echo -e "${YELLOW}     it. An emitter is writing a raw padded field; fix it before this${NC}"
-        echo -e "${YELLOW}     transcript is one you cannot re-create.${NC}"
+        echo -e "${YELLOW}  ^^ WARNING: this log contained ${NUL_COUNT} non-text control byte(s).${NC}"
+        echo -e "${YELLOW}     Left alone the file is 'data', not text, and BSD grep/awk on macOS${NC}"
+        echo -e "${YELLOW}     returns NOTHING for any pattern while reporting no error.${NC}"
+        echo -e "${YELLOW}     ${SANITIZED}${NC}"
+        echo -e "${YELLOW}     An emitter is writing raw bytes to the debug port -- fix that too,${NC}"
+        echo -e "${YELLOW}     because this repair makes the transcript readable, not correct.${NC}"
     fi
 
     echo ""

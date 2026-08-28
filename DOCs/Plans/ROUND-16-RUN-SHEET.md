@@ -2252,3 +2252,108 @@ baseline.
 
 Do not continue. If the map verifies, we are clear on all fronts and the next moves are A2.4's
 window work and the G9-alongside-capture cross-check the re-land just enabled.
+
+---
+
+## ⛔⛔ NEXT BENCH RUN — A2.2 UNDER V2, WITH `-D RPT_REDUCE`. The capture is delivering 1/7 of its declared depth. (2026-08-28)
+
+**Session 115 flagged the 93 µs figure as stale. It is not — it is live, measured, and it is the
+biggest open defect on the harness.** The container checked it against the transcript it came from
+and the check came out the other way. Both figures below are printed by the **same** A2.2 run
+(`tools/logs/SD_bus_capture_260828-000412.log`):
+
+```
+header : window = 229_376 sysclks (655 us)      <- the buffer's CAPACITY
+WINDOW PLACEMENT:
+  transaction  : 227_048 sysclks (648 us)
+  capture      :  32_864 sysclks  (93 us)       <- what the capture ACTUALLY did, GETCT-stamped
+  closed -186_012 sysclks after the transaction ended.
+  *** THE CAPTURE CLOSED BEFORE THE TRANSACTION FINISHED. ***
+```
+
+**32_864 / 227_048 = 14.5 %** — exactly the *"8.8–14 % coverage"* the campaign routes on. The
+header line is capacity; the placement block is delivery; they disagree by **7.000×**
+(`229_376 / 32_768 = 7.000`, and 32_864 is 32_768 plus ~96 of stamping overhead).
+
+⛔ **G1 IS NOT EVIDENCE ABOUT THE DRIVER UNTIL THIS IS SETTLED.** Its 144-vs-4_736 was taken through
+a window holding 14.5 % of the read — the command and the token-polling preamble and nothing else,
+which is exactly what the decode showed (18 bytes: CMD17, R1 `$00`, then `$FF` polling). Do not
+plan around G1 as a driver finding yet.
+
+### ⭐ THE INSTRUMENT NOW CATCHES THIS ITSELF — no flag to remember
+
+**The number that proves the shortfall was already being computed and was switched off.** The
+capture cog stores `GETPTR - pBuf` — the bytes the FIFO actually wrote — and `reportReduction()`
+compared it against the requested count *behind `-D RPT_REDUCE`*, under a printed disclaimer that
+it was **"a diagnostic, not a gate."** Three captures then ran at 1/7 depth and nothing refused.
+
+Changed in the container this round:
+
+- **`FIFO endptr` prints on every capture arm**, ungated, beside what the arm asked for.
+- **A shortfall beyond one 64-byte FIFO block is a REFUSAL**, with a block naming the ratio.
+- ⭐⭐ **G1 is now recorded `NOT-TESTED` when the capture was short, not `FAIL`.** G1 asks whether
+  the bus carried 4_736 rises; a window holding a fraction of the transaction cannot answer that
+  either way, and reporting the shortfall as a rise-count FAIL is **how 144-versus-4_736 got carried
+  as a driver finding for three sessions.** The ledger already separates NOT-TESTED from PASS — that
+  separation is the whole reason it exists.
+
+### THE RUN
+
+```
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2
+```
+
+Card seated, ordinary read arm, **on Gigastone Camera Plus 64GB `$0000_0F14`** (the continuity
+control). This is also the **first V2 capture**: A1.1 has certified the wiring, so a capture on this
+map is interpretable, and no V2 capture baseline exists yet.
+
+**HARVEST — `FIFO endptr`, and it settles the whole question:**
+
+| `FIFO endptr` reads | conclusion | what happens next |
+|---|---|---|
+| ≈ **229_376** | the streamer wrote the whole buffer | `T1 − T0` is mis-measured; the defect is in the *timing*, and the captured data may have been good all along |
+| ≈ **32_768** | the streamer genuinely stopped at 2^15 samples | the defect is the *depth*, and it is upstream of **every** gate |
+
+Add `-D RPT_REDUCE` if you also want `events : N of 20_480 slots` and the `stage` value; the depth
+gate itself no longer needs it.
+
+⛔ **CANDIDATE CAUSES — NONE ADOPTED, and the exactly-2^15 ceiling is the constraint they must all
+meet.** The obvious suspect is a narrow count field: `CAP_CHUNK_MAX` is **65_535** on the reading
+that the count is `D[15:0]`, and a ceiling at 32_768 is exactly *one bit* narrower.
+
+⛔ **THE DOCS DO NOT SUPPORT THAT, AND THE LOOKUP HAS BEEN DONE — do not repeat it.** P2KB
+`p2kbPasm2Xinit` states the count field is **16 bits**, and while it does warn that
+*"byte/word/long-granularity modes may have different effective limits — verify against the Silicon
+Doc streamer modes-reference for the specific mode,"* `p2kbArchModesReference` **carries no count
+width at all**: it documents `D[31:28]` (mode) and `D[19:16]` (config) and stops there. So the
+field-width theory is **unsupported**, not confirmed — which makes it weaker, and makes changing
+`CAP_CHUNK_MAX` on the strength of it a guess.
+
+⭐ **This is exactly why the run harvests `FIFO endptr` rather than a fix.** Settle whether the bytes
+landed before deciding what to change; the remaining candidates (the chain never running, and a
+mis-measured `T1 − T0`) are separated by that one number.
+
+⭐ **`-D G9_COUNTER` can ride along in a second build if the seating allows** — the V2 re-land put
+both watchers outside the capture window, so G9 can finally cross-check G1 in the same session. It
+is worth taking, but it is **second**: a G9 cross-check of a gate whose window is 14 % of its subject
+settles nothing.
+
+### ⛔ DO NOT spend this seating on event-array levers
+
+The event array is **not** a second constraint. For a whole read the bound is the protocol, not the
+window: SCK contributes exactly 9_472 transitions (G1's known answer), MISO and MOSI ≤ 4_736 apiece,
+CS 2 — **≤ 18_946 worst case against 20_480 slots**, with coincident changes merging and MOSI idle
+through the data phase, so realistically ~12–14 K. **Fix the depth first**, and in particular **do
+not halve the sample rate** — that would cost a factor of two in timing resolution on the
+launch-delay measurement, the core number of the entire B-series, to buy headroom already present.
+
+### Also fixed in the container this round
+
+- **The doubled `$$` sigil**: six sites passed a literal `$` beside a `uhex_*` formatter, which
+  carries its own (P2KB `p2kbSpin2DbgDebugFormattersHexadecimal`). All five arms re-checked, each
+  8 bytes lighter, cap **PASS**.
+- **`run_test.sh` now repairs NUL-laden logs in place** and records the repair *inside the log*.
+  Detection already existed; what failed was durability — the warning went to a console that scrolls
+  away while the artifact lives on, which is how the same class reached a third session.
+  `SD_bus_capture_260827-235111.log` has been repaired retroactively (59 control bytes → `~`, 1:1,
+  offsets unchanged) and now types as UTF-8 text, so the 23:48 hang is analysable on the bench host.
