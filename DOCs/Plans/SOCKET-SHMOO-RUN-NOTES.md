@@ -20511,3 +20511,81 @@ against session 121's **12.0308**. ⭐ **Bin 13 is 511 in all three** — the tw
 
 **HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched. ⭐ **LBA 100_000 holds a
 POSITION STAMP again** — the `$AA` trap from session 122 is cleared.
+
+# Session 129 — bench — 2026-08-28 — ⭐⭐ **THE SYSCLK AXIS: NS-CONSTANT IS STRONGLY FAVOURED, SYSCLK-CONSTANT IS REFUTED.** ⛔ **But the pre-registration anchors on the wrong fixture, so I recomputed both models.**
+
+⚠ **DISCLOSURE (central §6):** brief read before running; it carries the commands and the computed
+predictions. All values machine-printed; every sum and both model fits re-derived here.
+
+**Tree:** buildable `72225d4` · driver `410e20e` **unmoved** · roster `1af7f0d` **unmoved** · scope
+**clean**. Card `$0000_0F14` VIOLET seated, **all four arms read-only, nothing written**, LBA 100_000
+holds the position stamp. Four runs, all `exit 0`, 7 s each.
+
+## ✅ THE AXIS HELD — every rung negotiated 25 MHz, so no rung is off-axis
+
+`spi=25_000 kHz` on **all four** (hp = 7/6/5/4). ⛔ **No rung was skipped.** `fixture ON THE WIRE:
+about half the bits differ` and **MISO 2_047** on all four. Sums re-derive exactly: n=2_047 and the
+printed total on every rung.
+
+## ⛔ FIXTURE MISMATCH IN THE PRE-REGISTRATION — flagged before any conclusion
+
+The brief anchors on **11.50**, which is the **`$AA` stable-region** figure. ⛔ **But `PROBE_STAMPED`
+now reads the POSITION STAMP** — I restored it in session 128 at your own instruction — **and its
+anchor measures 12.00.**
+
+So the brief's predicted numbers (9.86/10.50, 8.21/9.50, 6.57/8.50) are computed on **a fixture this
+run does not use.** ⚠ **This is the same cross-fixture slip you acknowledged one message earlier,
+recurring in the predictions.** Not a stop — the axis itself is sound — but the numbers had to be
+recomputed on the fixture actually measured. **If you want the `$AA` axis, LBA 100_000 must be
+re-written with `$AA` first; that is your call, not mine.**
+
+**Recomputed anchor: 12.00 raw at 350/hp7 → launch 5.00 sysclks = 14.29 ns.**
+
+## ⭐⭐ THE RESULT
+
+| rung | measured (stable) | NS-const pred | SYSCLK-const pred | \|err NS\| | \|err SYSCLK\| |
+|---|---|---|---|---|---|
+| 350 / hp7 | **12.00** | 12.00 | 12.00 | 0.00 | 0.00 |
+| 300 / hp6 | **9.75** | 10.29 | 11.00 | **0.54** | **1.25** |
+| 250 / hp5 | **8.75** | 8.57 | 10.00 | **0.18** | **1.25** |
+| 200 / hp4 | **6.25** | 6.86 | 9.00 | **0.61** | **2.75** |
+
+⛔ **SYSCLK-CONSTANT IS REFUTED, decisively at the far rung:** it predicts **9.00** at 200 MHz and the
+measurement reads **6.25** — off by **2.75 sysclks**, far outside anything the grid can blur.
+✅ **NS-CONSTANT fits ~4x better** (mean error 0.33 vs 1.31).
+
+### ⚠ BUT IT IS NOT A CLEAN OUTCOME (1) EITHER, AND I AM NOT FORCING IT INTO A BIN
+
+Measured launch per rung: **14.29 · 12.50 · 15.00 · 11.25 ns** — a **3.75 ns** spread, not a constant.
+
+⭐ **However that spread is smaller than ONE SYSCLK at the coarse rungs** (4.00 ns at 250 MHz, 5.00 ns
+at 200 MHz), so it is **quantization-bounded**. Two supporting signatures:
+
+- **The bin splits are near-exact quarters of 2_047** — 300: 25/75 · 250: 25/75 · 200: 75/25 — and the
+  means land on **X.00 / X.75 / X.75 / X.25**. That is what a fixed sub-grid phase looks like sampled
+  on different grids, not scatter.
+- **300 and 250 MHz both give launch 3.75 sysclks exactly** — the same grid count at two different
+  clocks, which can only be a quantization coincidence, not a physical one.
+
+**So: NS-constant survives quantization and SYSCLK-constant does not.** Stated as the evidence supports
+it and no further — **the classification is yours.**
+
+## ⭐ UNPROMPTED: THE STEP DOES NOT SURVIVE BELOW 350 MHz
+
+| rung | first half | second half | step |
+|---|---|---|---|
+| **350** | 12.03 | 12.00 | **+0.03** |
+| 300 | 9.74 | 9.75 | −0.01 |
+| 250 | 8.74 | 8.75 | −0.01 |
+| 200 | 6.24 | 6.25 | −0.01 |
+
+**The elevated first half is present at 350 and absent — very slightly inverted — at all three lower
+rungs.** Mechanism only, **cause not attributed.** ⚠ Worth holding because sessions 123-128 built the
+step finding entirely at 350 MHz, and it now looks **sysclk-dependent** rather than universal.
+
+**Per-rung bins:** 350 → 11:479 · 12:1_057 · 13:511 (three) · 300 → 9:512 · 10:1_535 ·
+250 → 8:517 · 9:1_530 · 200 → 6:1_536 · 7:511 (two each).
+**Last quarters:** 12.00 · 9.71 · 8.71 · 6.28.
+
+**HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched, LBA 100_000 stamped,
+nothing written.
