@@ -2979,3 +2979,71 @@ commented out now, but **work only from this block.** Sixteen surviving arms all
 ## THEN HAND BACK
 
 The suite totals and the write-refused count. That closes Step A completely.
+
+---
+
+# Container hand-back — 2026-08-29, session 102c. TWO ARMS, ONE CROSSING. Card may stay seated.
+
+**Both are minutes. Neither needs a card swap and neither needs a wiring change.**
+⛔ Work only from this block. Three arms were retired on 2026-08-29 (`CERTIFY_ROUTING`,
+`WIDE_AT_40`, `LEGACY_CHUNK`) and **passing a retired `-D` flag silently builds the default arm** —
+an ordinary capture that looks like a certification pass, with no compiler warning, because an
+undefined `-D` symbol is just a symbol nothing tests for.
+
+## ARM 1 — `-D P62_PROBE`. Card-free. This settles whether SCK can ever be watched at its source.
+
+```
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D P62_PROBE
+```
+
+**Why it exists.** The smart-pin `AAAA` selector reaches −3..+3. P57 observes P58 `+1`, P59 `+2`,
+P60 `+3` — three of four sources from one free pin. **P61/SCK is reachable only from P62 `−1` or
+P63 `−2`**, and P63 is out permanently: a counter there once killed the transcript mid-line, which
+loses the run *and* its evidence. So P62 is not a convenience; it is the only pin in the part that
+can watch SCK.
+
+Session 72 put a counter on P62, read **exactly zero**, and the file concluded the pin was
+unavailable. ⛔ **That conclusion outran its evidence.** During a capture the main cog sleeps in
+`WAITATN`, so no `debug()` runs — the counter was never stopped from *counting*, only from
+*surviving to be read*, because every `debug()` reconfigures P62 as a serial transmitter. Session 72
+never tried the one ordering that matters. This arm does: it measures in complete silence and
+`RDPIN`s **before the first `debug()` of the run**, which was verified against the compiler's own
+preprocessed output rather than asserted.
+
+⛔ **PRE-REGISTERED, all four stated in advance and printed as an explicit verdict line:**
+
+| observer P62 | control P57 | verdict |
+|---|---|---|
+| **1009** | **601** | ⭐ **P62 REHABILITATED.** SCK gains a source observer |
+| **0** | 601 | the mechanism works and P62 alone lost it → **the debug ISR fires asynchronously, not only inside `debug()`. P62 is genuinely out.** A real answer, not a failure |
+| any | **0** | ⛔ **THE MECHANISM IS DEAD. THE RUN IS VOID** — nothing measured, nothing exonerated |
+| any other pair | | report both raw counts, no ruling |
+
+**CS is driven HIGH and never asserted**, so a seated card is untouched. Socket may be empty or
+occupied; say which in the hand-back.
+
+## ARM 2 — `-D G9_COUNTER`. Needs the seated card. FIRST EVER RUN, and it was broken until today.
+
+```
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D G9_COUNTER
+```
+
+⭐ **Read this before you read its output.** `G9_OBSERVER` is P56 and its own comment says rel −3,
+landing on P53 — the SCK pad. **The call site passed rel −1, landing on P55, an undriven pin inside
+the capture window.** It would have counted nothing, left the control alive, and taken the
+*"OBSERVER EXACTLY ZERO WITH THE CONTROL ALIVE"* branch — whose text sends you to inspect a stub
+that is fine. ⛔ **A code fault reported as a hardware finding, by a gate, with confidence.**
+
+Fixed in `0aad975`. **No log carries a G9 verdict, so it has never run on silicon and nothing is
+retracted** — but that also means this is its first real reading and it has no history to agree
+with. Treat a surprise here as the instrument until it is shown otherwise.
+
+**HARVEST:** both counter deltas, and the control stated explicitly even when it is healthy.
+⛔ An exact zero is not a measurement — it means dead counter *or* silent wire, and only the control
+separates them.
+
+## THEN HAND BACK
+
+Both arms' raw counts, the verdict line each printed, and whether the socket was occupied.
+⛔ **Never report an absent counter as zero** — "not present" and "present and zero" are different
+findings and only one is a passing gate.
