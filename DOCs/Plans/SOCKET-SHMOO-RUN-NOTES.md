@@ -19648,3 +19648,100 @@ with your ruling that the constant is not an invariant. No claim attached.
 
 **HARDWARE NOW: card STILL SEATED**, `$0000_0F14`, socket EDGE, wires untouched. **LBA 100_000 now
 holds a freshly written position-stamped sector.** Unattended crossings since Stephen's last message: **2**.
+
+# Session 119 — bench — 2026-08-28 — ⛔⛔ **THE DISCRIMINATOR DID NOT RESOLVE — AND "THE REFUSAL DISAPPEARED" MUST NOT BE READ AS "THE INSTRUMENT IS FINE".** The read-back's data burst never entered the window. Deterministic 2/2.
+
+⚠ **DISCLOSURE (central §6):** brief read before running. All values machine-printed.
+
+**Tree:** buildable `f602e05` · driver `410e20e` **unmoved** · roster `1af7f0d` **unmoved** · scope
+**clean**. PNut-TS v1.55.4. Card `$0000_0F14` VIOLET, seated since the 08:08Z identify, **not
+disturbed**. Command `-D PATTERN_LBA` (default read arm). Logs
+`SD_bus_capture_260828-021803.log` (run 1), `..._021904.log` (run 2). Both `exit 0`, 6 s, ASCII.
+
+## ⛔ THE PRE-REGISTERED DISCRIMINATOR IS STILL UNANSWERED — THIRD ATTEMPT, THIRD UNMET PREMISE
+
+The brief pre-registered: *"if 'no channel pair matches the forced signature' DISAPPEARS, the cause
+was MISO entropy and the instrument is fine."*
+
+**It disappeared. ⛔ DO NOT BANK THAT.** A **different** refusal fired **first**:
+
+```
+was:  *** REFUSING TO MEASURE. *** No channel pair matches the forced signature:
+now:  *** REFUSING TO MEASURE: no burst of usable length was located. ***
+```
+
+⭐ **The signature check was almost certainly never reached** — the instrument bailed at an earlier
+gate. And the reason it bailed is that **there was no data burst at all**, so **MISO never carried the
+stamp**. MISO reads `$FF` at every one of the 16 decoded byte positions except R1 `$00` at +8.
+
+**So the entropy premise was NOT satisfied on this run either.** Three arms have now been aimed at
+this question and none has put stamped data on MISO inside the window: the `$5A5A` read (sector all
+zero), the write arm (stamp on **MOSI**), and now this read-back (burst outside the window).
+
+⚠ **This is the health-gate-that-cannot-fail shape in a new dress:** the gate went quiet for a reason
+unrelated to the hypothesis. Reading the disappearance as a pass would have been a false green.
+
+## What the window actually contains: 100 % token polling
+
+| | |
+|---|---|
+| SCK rises, whole window | **904** = 113 bytes + 0 clocks |
+| longest run at exactly 14 sysclks/cell | ⛔ **31 rises** (a 512-byte data phase is 4_096) |
+| seams | **109**, total 216_482 sysclks, mean 1_986 |
+| MISO in all 16 decoded positions | `$FF`, except R1 `$00` at +8. **No `$FE` token, no data.** |
+
+**The cadence is exact and it is single-byte polling.** Gaps of **1_974 sysclks** recur at samples
+15_363 / 17_442 / 19_514 / 21_586 / 23_658 — spacings **2_079, 2_072, 2_072, 2_072**. And
+`8 rises x 14 sysclks = 112`, `+ 1_974 idle = 2_086` ≈ that cadence. **113 bytes across 109 gaps is
+one byte per gap.** The driver clocked a single `$FF`, waited ~1_974 sysclks, and repeated — for the
+entire 655 us window — and the data token never came.
+
+## ⭐ NEW OBSERVATION — READ-AFTER-WRITE ON THE SAME SECTOR IS 1.6x LONGER
+
+**Mechanism reported; cause NOT attributed.**
+
+| transaction | sysclks | vs the `$5A5A` read |
+|---|---|---|
+| `$5A5A` read (session 117, burst captured fine) | 229_360 (655 us) | 1.00x |
+| stamped LBA 100_000 read, run 1 | **380_984** (1_089 us) | **1.66x** |
+| stamped LBA 100_000 read, run 2 | **360_272** (1_029 us) | **1.57x** |
+
+Each run **writes the stamp and immediately reads it back**. The read that follows a write to the same
+sector takes ~1.6x as long and its data phase lands **outside** a 655 us window. Whether that is
+ordinary post-write card latency, the poll cadence, or something else **is not mine to call.**
+
+## Determinism — 2 of 2, and the split is informative
+
+**Every bus-side number is identical across both runs:** 904 rises · 31-rise run at samples
+4_772..5_206 · `t_entry` 1_729 · `t_exit` 1_596 · 109 seams · endptr 229_376 · opened 8_251.
+⭐ **Only the transaction length moved** (380_984 → 360_272) — card-side latency variance, not
+instrument variance.
+
+## The requested harvest could NOT be obtained — and the numbers that look like it are traps
+
+The brief asked for `t_entry`/`t_exit` **on a read of a non-zero sector**, to compare against the
+all-zero `$5A5A` read (1_818 / 2_072).
+
+⛔ **The printed values — `t_entry` 1_729 = 123 cells + 7, `t_exit` 1_596 = 114 cells + 0 — are NOT
+comparable.** They are measured around the **spurious 31-rise run**, not a data burst. Reporting them
+against the `$5A5A` pair would compare two different objects. ⚠ Noted for interest only:
+**`t_exit` 1_596 = 114 bit cells reproduces the session-110 A2.2 figure exactly.**
+
+Likewise **"is the burst again 4_095 intervals?" cannot be answered** — there was no burst.
+
+## ✅ The instrument behaved WELL in one respect worth naming
+
+**G6 went `NOT-TESTED this run -- a coverage gap, not a pass`**, rather than passing on an absent
+burst. That is exactly the discipline this project has been bitten for lacking elsewhere.
+**G5 PASS** (CMD17 `$51` → `$0001_86A0`, R1 `$00`). **endptr 229_376, guard intact.**
+G1 FAIL at 904 — arithmetically true and **meaningless on a capture with no data phase.**
+
+## Protocol note, minor
+
+The brief flipped custody saying *"Notes: commit 205350f is yours; **mine follows**."* Under §2a rule 2
+the flip is meant to be the **last** operation, so the token certifies everything published. No source
+moved and the brief was self-contained, so nothing was blocked — recording it once rather than bouncing.
+
+**HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched. **LBA 100_000 re-stamped
+twice more this session** (each `PATTERN_LBA` arm writes before reading; idempotent, same content).
+Unattended crossings since Stephen last spoke: **3**.
