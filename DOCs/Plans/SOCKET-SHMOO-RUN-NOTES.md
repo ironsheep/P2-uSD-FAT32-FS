@@ -18548,3 +18548,63 @@ need not have been cut.
 ## Step 3 — HAND BACK. Not continuing into A2; instrument work is the container's.
 
 **NEXT CARD: none** *(socket empty, wires fitted — the state 2j left)*
+
+---
+
+# Session 105 — bench — 2026-08-28 — ✅✅ 2k: EVIDENCE RESTORED, AND THE DIFF IS **IDENTICAL**
+
+Buildable `efbce4f` *(container: "I gated the certification arm's own evidence out of it, findings
+included")*; driver `410e20e`; roster `82d6d4b`. Source scope clean.
+
+**Precondition: socket still EMPTY from 2j** — `initCardOnly() failed: error -8`. **No actuation
+needed**, wires untouched since Stephen's 2i refit. Same command as 2j, 6 s, exit 0.
+
+## ✅ Every field 2j could not produce is back
+
+| field | 7e9d816 | 2j (`d630162`) | **2k (`efbce4f`)** |
+|---|---|---|---|
+| `FOLLOWED` | 4 | ⛔ 0 | ✅ **4** |
+| `quiet, as it must be` | 16 | ⛔ 0 | ✅ **16** |
+| per-channel `>>> PASS` | 4 | ⛔ 0 | ✅ **4** |
+| self-test verdicts | 9 | 9 | ✅ **9** |
+| log size | 12_053 B | 8_297 B | ⭐ **12_053 B — exact** |
+
+## ⭐⭐ THE FIELD-FOR-FIELD DIFF — the thing 2j was asked for and could not deliver
+
+Every `drove P…`, every `source HIGH -> n, source LOW -> n`, every per-channel verdict, diffed
+against the `7e9d816` certification:
+
+```
+✅ IDENTICAL -- every measurement line matches field for field
+```
+
+**Not "passes again" — the same numbers.** So the wires Stephen lifted for 2i limb A and refitted
+for limb B are, pad for pad and level for level, the wiring A1.1 certified.
+
+⭐ **2i's throughput comparison is confirmed sound**, on the evidence the brief specified rather
+than on a summary verdict.
+
+## ⭐ The P54 hardware negative control — on its own line, as required
+
+```
+CTRL: drove P54 -- NO mapped pad. Expecting OPEN
+  P48 (MISO pad): source HIGH -> 0,  source LOW -> 0   quiet, as it must be
+  P49 (MOSI pad): source HIGH -> 0,  source LOW -> 0   quiet, as it must be
+  P50 (CS   pad): source HIGH -> 1,  source LOW -> 1   quiet, as it must be
+  P51 (SCK  pad): source HIGH -> 1,  source LOW -> 1   quiet, as it must be
+>>> OPEN -- NO pad followed and NO pad moved: the driven wire reaches nothing
+```
+
+P54 has no mirror wire and moved nothing. **This is what makes the four positives non-vacuous** —
+the rig can demonstrably report a missing wire.
+
+## ✅ Verdicts
+
+`>>> SELF-TEST PASSED. … PASS and FAIL alike. The evaluator can say no.` ·
+`>>> HARNESS PASS. All four stubs follow both levels, each on its OWN pad and on no other, and the
+P54 control moved nothing.` · **G2 stub transparency: PASS** · G1, G3–G9 `N/A on this arm`.
+
+⭐ **This log is now the baseline a future re-certification diffs against** — which was the point of
+the whole step, and is what 2j could not leave behind.
+
+**NEXT CARD: none** *(socket empty, wires fitted)*
