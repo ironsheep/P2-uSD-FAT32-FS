@@ -3128,3 +3128,73 @@ P58/P59/P60, and P62 reaching P61 -- rather than three with SCK uncoverable.
 
 **Verified here, not relayed:** `check_style --strict` exit 0, `check_compiles` 100/0,
 `check_debug_cap` PASS with G9 at 7_149 bytes and 6_183 free.
+
+---
+
+# Container hand-back — 2026-08-28, session 102e. THE EXPORT PATH EXISTS. Two arms, in this order.
+
+**Captures can leave the board now.** `capBuf` has been 229,376 bytes that were never printed; a
+whole capture reached you as ~179 lines of English. There is a `.cap` emitter and a verifying host
+extractor, and the format is `DOCs/Research/SD-CAP-FORMAT.md`.
+
+⛔ **RUN THEM IN THIS ORDER. The first one's content is KNOWN BY CONSTRUCTION, which is what makes a
+mismatch diagnostic instead of ambiguous.**
+
+## ARM 1 — `-D CERT_EXPORT`. Known content. Give it a generous `-t`.
+
+```
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D CERT_EXPORT -t 300
+```
+
+It fills the buffer by a **known rule** and exports it. The host already computes the same rule
+independently: `python3 diagnostic-tests/cert_cap_export.py` passes **37/37** in the container with
+no hardware at all, comparing the emitter field by field against the extractor's reference producer.
+⭐ So this run is not asking whether the format works — that is settled. **It is measuring the one
+thing the container physically cannot.**
+
+## ⚠ THE UNMEASURED ASSUMPTION, AND THIS RUN IS THE MEASUREMENT
+
+The whole no-compression decision rests on the transfer being cheap. What is known: the emission is
+**one DEBUG record and 12 bytes** of format-string budget, so the 16 KB cap is not the constraint;
+2,390 lines at ~151 characters is **~363 KB**, which at 2 Mbaud is **~1.9 s of pure wire time**;
+on-chip work should be the same order again.
+
+**What is NOT known, at all: the per-statement DEBUG ISR overhead, and whether PNut-Term headless
+keeps up at 2 Mbaud for 2,390 consecutive lines without dropping bytes.**
+
+⭐ **The failure mode is SAFE, which is why this is worth running rather than modelling.** A dropped
+byte is not silent — it fails that line's CRC-16 and the extractor names the sequence number. So a
+bad transfer announces itself precisely. **HARVEST THE WALL TIME.** If it is ~4 s the design stands;
+if it is 30+ s, compression comes back into scope and I want to know before the depth captures.
+
+## ARM 2 — `-D EXPORT_CAP` on a real transaction. Only after ARM 1.
+
+```
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D EXPORT_CAP -t 300
+```
+
+Same card, `$0000_0F14`, already seated. ⛔ Confirm the PSN first.
+
+**Then extract, on the host, from the transcript this produces:**
+```
+python3 tools/cap_extract.py tools/logs/<that log> -o /tmp
+```
+⛔ **It writes NOTHING on any failure and names the sequence number that failed.** There is no
+partial `.cap` and no caveated capture: either the file exists and is trusted, or it does not exist.
+The transcript is never modified — payload is copied out of it, not moved.
+
+## HARVEST
+
+Wall time for each arm; whether `cap_extract.py` wrote a `.cap` and its reported byte count and
+CRC-32; and **any line the extractor names**. ⛔ Never report an absent counter as zero.
+
+## Two things that changed under you
+
+- **The DEBUG-cap roster was three arms short** — `P62_PROBE`, `EXPORT_CAP`, `CERT_EXPORT`. All ten
+  arms are gated now and all PASS. Export costs **12 bytes and one record** over the plain arm.
+- ⛔ **Run `check_debug_cap.sh` ONE AT A TIME.** Two concurrent runs race over pnut-ts's `__pre`
+  intermediate and silently corrupt each other's record counts. The output looks ordinary when it
+  happens. There is a banner in the script now.
+
+**Verified here, not relayed:** `check_style --strict` 0, `check_compiles` 100/0,
+`test_cap_extract.py` 15/15, `cert_cap_export.py` 37/37, `check_debug_cap` PASS on ten arms.
