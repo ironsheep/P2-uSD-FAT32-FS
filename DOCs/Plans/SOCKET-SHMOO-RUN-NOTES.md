@@ -20055,3 +20055,90 @@ asserts content it never checks.**
 
 **HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched. **LBA 100_000 = `$AA`.**
 Unattended crossings since Stephen last spoke: **6** (ceiling 8).
+
+# Session 123 — bench — 2026-08-28 — ⛔ **NEITHER PRE-REGISTERED OUTCOME: THE HALVES DIFFER, BUT IN THE OPPOSITE DIRECTION.** ⭐ **And a monotonic run-to-run trend that settles the aggregate question.**
+
+⚠ **DISCLOSURE (central §6):** brief read before running. Values machine-printed; all sums and means
+re-derived below.
+
+**Tree:** buildable `437d184` · driver `410e20e` **unmoved** · roster `1af7f0d` **unmoved** · scope
+**clean**. Card `$0000_0F14` VIOLET, seated. **Read-only, nothing written.** Logs
+`SD_bus_capture_260828-025805.log` (run B) · `..._025907.log` (run C, confirming repeat).
+Both `exit 0`, 6-7 s.
+
+## ✅ THE VOIDING CHECK PASSED — AND IT CLOSES MY TRAP
+
+```
+fixture ON THE WIRE: ALTERNATING ($AA-class) -- every bit differs
+```
+
+Printed on **both** runs. The LBA holds what we both think it holds, so nothing below is void.
+⭐ **My session-122 third-instance catch is fixed properly**: the flag name now claims only the *LBA*,
+and the transcript names the *content* it actually found. That is the right shape for all three
+instances of that class.
+
+Also as pre-registered: **MISO 4_095 · SCK 8_190 · MOSI 0 · CS 0**, six-vector self-test passing,
+burst inside the window — all confirmed on both runs.
+
+## ⛔ THE HALVES DIFFER — AND THEY GO THE WRONG WAY
+
+| | first half | second half | second − first |
+|---|---|---|---|
+| run B | **11.63** (n=2_046) | **11.50** (n=2_048) | **−0.13** |
+| run C | **11.61** (n=2_046) | **11.50** (n=2_048) | **−0.11** |
+
+Halves sum to n exactly (2_046+2_048 = 4_094) on both runs.
+
+- Outcome **(1)** — *second half HIGHER = drift confirmed, archive is a truncation artifact* — ⛔ **the
+  halves differ, but the second is LOWER.**
+- Outcome **(2)** — *halves EQUAL = drift refuted* — ⛔ **not equal either.**
+
+### ⭐ THE DIRECTION IS ITSELF THE REFUTATION, AND IT IS STRONGER THAN "EQUAL" WOULD HAVE BEEN
+
+The hypothesis needs the **early** part of the burst to be **lower**, so a capture truncated to the
+early 57 % would read low like the archive's 10.000. **The early half is HIGHER, not lower.** So
+truncating to the early portion would push the mean **UP**, away from 10.000, while the archive sits
+**below** every full-burst figure we have measured. ⛔ **Truncation cannot explain the archive being
+low — it predicts the opposite sign.** Reported as flatly as the confirming case would have been, per
+the brief's request.
+
+## ⚠ THE AGGREGATE MOVED — AND THE REPEAT SHOWS IT IS NOT YOUR CODE
+
+The brief said the change *"CANNOT change the aggregate, so the mean you get must still be 11.578. If
+it is not, tell me — that would mean I broke something."* **It is not 11.578.** So, telling you:
+
+| run | build | total | bin 11 | bin 12 | mean |
+|---|---|---|---|---|---|
+| **A** (s122) | pre-`437d184` | 47_400 | 1_728 | 2_366 | **11.5779** |
+| **B** (s123 #1) | `437d184` | 47_354 | 1_774 | 2_320 | **11.5667** |
+| **C** (s123 #2) | `437d184` | 47_318 | 1_810 | 2_284 | **11.5579** |
+
+⭐ **But the aggregate also moves between two runs of the SAME build** (B → C, −36), so **the movement
+is not attributable to your change.** That is what the confirming repeat bought, and it is why I ran it.
+
+⚠ **A note on the check itself, offered as mechanism not criticism:** *"the mean must still be 11.578"*
+compares an aggregate against a value from a **different physical read**. Session 121 already
+established on this rig that **counts are invariant but timings move ~1 %**, so that comparison cannot
+discriminate "the code changed the math" from "the card moved". To test *cannot change the aggregate*,
+the same capture has to be processed both ways — two captures processed differently can never answer it.
+
+## ⭐ AN UNPROMPTED FINDING THE HALVES SPLIT EXPOSED: THE TREND IS MONOTONIC AND LIVES IN THE FIRST HALF
+
+Three consecutive reads of **identical `$AA` content**, minutes apart:
+
+- total **47_400 → 47_354 → 47_318** (−46, −36) — **monotonic, not scatter**
+- bin 11 **1_728 → 1_774 → 1_810** (+46, +36); bin 12 falls by the same amounts
+- **n identical at 4_094 every run**; **MISO 4_095 and SCK 8_190 identical every run**
+- ⭐ **second-half mean IDENTICAL at 11.50 on both measured runs, while the first half falls
+  11.63 → 11.61**
+
+**So the run-to-run movement is concentrated entirely in the EARLY part of the burst, and the late part
+is stable.** Mechanism only — **cause NOT attributed** (thermal, card state, and settling are all live
+and I cannot separate them from three points). ⚠ It matters because **the early part is exactly the
+region the archived M1 was truncated to**, so any archive comparison rests on the least stable segment.
+
+**HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched, **LBA 100_000 still
+`$AA`, nothing written this session.**
+
+⛔ **Unattended crossings since Stephen last spoke: 7. THE NEXT PICKUP IS THE 8th AND HITS THE CEILING
+I recorded in the overlay — at that point I stop and report to Stephen rather than run.**
