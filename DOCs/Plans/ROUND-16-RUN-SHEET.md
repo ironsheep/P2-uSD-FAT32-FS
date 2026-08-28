@@ -2387,3 +2387,88 @@ launch-delay measurement, the core number of the entire B-series, to buy headroo
   away while the artifact lives on, which is how the same class reached a third session.
   `SD_bus_capture_260827-235111.log` has been repaired retroactively (59 control bytes → `~`, 1:1,
   offsets unchanged) and now types as UTF-8 text, so the 23:48 hang is analysable on the bench host.
+
+---
+
+## ✅✅ SOLVED BEFORE THE RUN — `$FFFF` IS PERPETUAL, AND OUR CHUNK CONSTANT IS `$FFFF` (2026-08-28)
+
+**Stephen supplied the missing semantics and the arithmetic closed immediately.** This is no longer
+a discrimination; the run below becomes a **confirmation against pre-registered numbers.**
+
+> *"A perpetual command is the third case. A command issued with the maximal count `$FFFF` runs
+> without decrementing its counter, so it never reaches a final rollover to wait for. A buffered
+> `XZERO`/`XCONT` behind one waits only for the **next NCO rollover** and then takes over — one
+> rollover, not the remainder of a transfer."*
+
+### The mechanism, end to end
+
+`CAP_CHUNK_MAX = 65_535`, which **is `$FFFF`**. `FLE chunkCnt, ##CAP_CHUNK_MAX` therefore clamps to
+the perpetual encoding on every chunk where `remaining >= 65_535`. For a 229_376-sample request the
+chain becomes:
+
+| command | count issued | what actually happens |
+|---|---|---|
+| `XINIT` | `$FFFF` | **perpetual** — starts, never decrements |
+| `XCONT` #1 | `$FFFF` | buffered; takes over on the **next rollover** — after **one sample** |
+| `XCONT` #2 | `$FFFF` | same — **one sample** |
+| `XCONT` #3 | **32_771** | `229_376 − 3×65_535` — a real, finite count. **This is the capture.** |
+
+So three perpetual commands each yield after a single NCO rollover, and the whole capture collapses
+to the **remainder**: `229_376 − 196_605 = 32_771` samples, plus about three.
+
+### It matches all three transcripts to within the loop's own instruction cost
+
+| run | measured capture | minus 32_771 |
+|---|---|---|
+| 2026-08-27 23:33 (read) | 32_852 sysclks | **81 clocks** |
+| 2026-08-27 23:48 (write) | 32_852 sysclks | **81 clocks** |
+| 2026-08-28 00:04 (read) | 32_864 sysclks | **93 clocks** |
+
+81–93 clocks is exactly the size of the `XINIT`→`GETCT` stamping sequence plus three loop iterations
+of seven instructions at two clocks each. ⭐ **The invariance across a read arm, a write arm and
+three different transaction lengths is explained: the number is pure arithmetic on `nSamples` and has
+nothing to do with the bus.**
+
+⛔ **AND IT DISSOLVES THE TWO OBJECTIONS I RAISED AGAINST THE CANDIDATE.** The guard stayed intact
+because the capture is ~32_774 samples, comfortably inside a 229_376-byte buffer — it never was a
+runaway. The read arms completed because the **last** command is finite, so `WAITXFI` returns
+normally. Both objections were against a *runaway* perpetual capture, which is not what this is.
+
+⭐ It was also never a 2^15 truncation. The real figure is **32_771**, not 32_768; the 7.000 ratio
+was a coincidence of `229_376 = 3.5 × 65_536`.
+
+### THE FIX — one constant
+
+```
+CAP_CHUNK_MAX = 65_534        ' $FFFE. ⛔ NOT 65_535 -- that IS $FFFF, the perpetual encoding.
+```
+
+Chain becomes `[65_534, 65_534, 65_534, 32_774] = 229_376`. ⭐ Each `XCONT` then waits for a real
+final rollover, so the one-deep command buffer paces the loop correctly and `G6`'s seam checks land
+on genuine boundaries. ⛔ **Not applied yet — the bench holds the baton and `diagnostic-tests/` is
+inside the source scope.** It goes in on the next crossing.
+
+### ✅ THE SHIPPED DRIVER IS NOT EXPOSED — checked, and the release gate is untouched
+
+`micro_sd_fat32_fs.spin2` builds its count as `STREAM_RX_BASE | (_miso << 17) | (SECTOR_SIZE * 8)` —
+**4096 bits**, a 1-pin bit-granularity mode, one `XINIT` per sector followed by `WAITXFI`. It never
+chains and never approaches `$FFFF`. The trap is confined to the capture harness, which is the only
+code here that chunks a streamer transfer.
+
+### ⛔ PRE-REGISTERED — stated before the run, on the UNCHANGED build
+
+If the run below is taken on `03f37cf`/`f52999f` (i.e. before the constant is fixed), it must show:
+
+- `FIFO endptr` ≈ **32_774 bytes**, tolerance −64 (GETPTR may lag by up to one 64-byte block)
+- `guard: intact`
+- capture ≈ **32_850–32_870 sysclks**
+- the new **CAPTURE DEPTH SHORTFALL** refusal block prints
+- **G1 → NOT-TESTED**, not FAIL
+
+⛔ **If `FIFO endptr` comes back near 229_376 instead, this whole account is wrong** and the defect is
+in `T1 − T0`, not in the chain. That is the one result that refutes it.
+
+⭐ **P2KB GAP WORTH FILING.** Neither `p2kbPasm2Xinit` (16-bit field, worked 2047-long cap) nor
+`p2kbArchModesReference` (`D[31:28]` and `D[19:16]`, no count width) mentions the perpetual `$FFFF`
+encoding. **No amount of care against the KB alone would have caught this**, and any streamer chunk
+loop written from it inherits the same trap.
