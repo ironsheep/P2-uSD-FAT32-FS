@@ -502,11 +502,33 @@ CON ' ---- The four-wire harness ----
     ' run tests, not assumptions it rests on: under -D WRONG_BASE they are all wrong, and
     ' every gate below must notice.
     ' Keyed off the WINDOW BASE, not off MISO's pad -- MISO no longer occupies the lowest.
-    CH_MISO        = PAD_MISO - 48              ' 2
-    CH_MOSI        = PAD_MOSI - 48              ' 3
-    CH_CS          = PAD_CS   - 48              ' 4
-    CH_SCK         = PAD_SCK  - 48              ' 5
-    CH_COUNT       = 4
+    '
+    ' *** THERE IS EXACTLY ONE BIT ORIGIN IN THIS FILE, AND IT IS THE WINDOW: bit k means
+    ' *** pin CH_BASE + k, on EVERY path -- captured samples AND pinread(). The streamer
+    ' *** fixes that origin for samples (bit k of a sample IS pin base+k) and we have no say
+    ' *** in it, so every other reader must be brought to it rather than the reverse.
+    '
+    ' *** THE V1 MAP HID A SECOND ORIGIN AND THE RE-LAND EXPOSED IT. *** At offset -10 the
+    ' pads were P48..P51, so PAD_MISO WAS the window base and CH_* were 0..3. That made
+    ' "bit k of a pinread starting at PAD_MISO" and "bit k of a sample" the same bit BY
+    ' COINCIDENCE, and code was written both ways with nothing to tell them apart. Offset -8
+    ' moved the pads to P50..P53: CH_* became 2..5 while pinread(PAD_MISO ADDPINS 3) still
+    ' returned MISO in bit 0, and every `chIdx from 0 to CH_COUNT - 1` loop kept walking bits
+    ' 0..3. The continuity evaluator then compared expectCh = 5 against chIdx 0..3, matched
+    ' nothing, saw the fixture's bits 4 and 5 nowhere, and returned OPEN for all nine of its
+    ' own vectors -- 2/9, passing only the two that expected OPEN.
+    '
+    ' *** SO: CH_COUNT IS A POPULATION COUNT AND MUST NEVER BE A LOOP BOUND OR AN ARRAY SIZE.
+    ' Loop CH_FIRST..CH_LAST; size arrays CH_WINDOW, so a channel index is a legal subscript.
+    CH_BASE        = 48                         ' the ONE window base the channel map is keyed to
+    CH_MISO        = PAD_MISO - CH_BASE         ' 2
+    CH_MOSI        = PAD_MOSI - CH_BASE         ' 3
+    CH_CS          = PAD_CS   - CH_BASE         ' 4
+    CH_SCK         = PAD_SCK  - CH_BASE         ' 5
+    CH_COUNT       = 4                          ' LIVE channels. A COUNT. *** NEVER A LOOP BOUND.
+    CH_WINDOW      = 8                          ' window WIDTH -- array size, so ch 5 subscripts
+    CH_FIRST       = CH_MISO                    ' 2  lowest live channel  -- THE loop bound
+    CH_LAST        = CH_SCK                     ' 5  highest live channel -- THE loop bound
     CH_MASK        = $3C                        ' bits 2..5 = P50..P53; P48/P49/P54/P55 undriven, MASKED
 
     ' Channel index of a SOURCE pin inside the 16-pin certification window. A source sits
@@ -556,8 +578,14 @@ CON ' ---- Harness continuity: the verdicts, the pin span, and the negative cont
     ' ADDPINS counts are INCLUSIVE: N means N+1 pins (p2kbSpin2OpOpADDPINS). Four pads and
     ' four bus pins, so both spans are 3. Both groups sit inside pins 32..63, so neither
     ' crosses the 32-pin port boundary ADDPINS may not cross.
-    PAD_SPAN       = CH_COUNT - 1               ' P48..P51 in one pinread
+    PAD_SPAN       = CH_COUNT - 1               ' 3 -- the four PADS, P50..P53, in one pinfloat
     BUS_SPAN       = SD_SCK - SD_MISO           ' P58..P61 in one pinfloat
+    ' *** The continuity read spans the WHOLE WINDOW, not the four pads, so that bit k of the
+    ' reading is bit k of a captured sample -- see the one-bit-origin note above. It therefore
+    ' also picks up P48/P49/P54/P55, and CONTROL_PIN IS ONE OF THEM (P54, bit 6): reading the
+    ' control pin's own excursion as a pad response would turn the negative control's OPEN
+    ' into SWAP and destroy the only hardware check the arm has. CH_MASK removes them.
+    WIN_SPAN       = CH_WINDOW - 1              ' 7 -- P48..P55, the capture window, in one pinread
 
     ' *** THE HARDWARE NEGATIVE CONTROL. *** A source pin with NO mirror wire, driven exactly
     ' like the four real ones, whose only correct result is that NOT ONE pad follows it. It is
@@ -890,11 +918,20 @@ DAT ' ---- capture target and the state shared with the capture cog ----
 
     ' PASSIVE per-channel liveness, filled by censusWalk() from the reduced event stream.
     ' It drives nothing and reads no pin: it is a receipt, not a probe.
-    chanMoves   LONG    0[CH_COUNT]
+    ' *** SIZED CH_WINDOW, NOT CH_COUNT: it is subscripted BY CHANNEL INDEX, and at offset -8
+    ' those are 2..5. At CH_COUNT it was four longs indexed 0..3, so CS and SCK wrote off the
+    ' end of it the moment the loops were corrected -- and before that were never counted.
+    chanMoves   LONG    0[CH_WINDOW]
 
     ' Per-channel raw-sample transition counts over the located burst, filled in ONE pass by
     ' launchDelayAuto(). Four counters off one XOR, not four walks over the same window.
-    chanTrans   LONG    0[CH_COUNT]
+    chanTrans   LONG    0[CH_WINDOW]          ' *** CH_WINDOW: subscripted by channel index, 2..5
+
+    ' The continuity self-test's vacuous-pass detector. Two longs rather than locals because
+    ' checkVerdict() records and continuitySelfTest() judges, and the whole point is that the
+    ' judgement spans all nine vectors instead of scoring each one alone.
+    ctFirst     LONG    0                       ' first verdict any vector produced (V_UNSET = none yet)
+    ctVaried    LONG    0                       ' TRUE once a LATER vector produced a different one
 
     ' Everything censusWalk() computes, published so seamCensus() reports it, the self-test
     ' asserts it, and neither has to re-walk the stream to get it.
@@ -1220,11 +1257,17 @@ PRI modeFor(pinBase) : mode
 
 
 PRI padPinFor(chIdx) : padPin
-' Channel index back to the landing pad it names. Bit k of a pinread over P48..P51, and bit
-' k of a captured sample, are the SAME channel -- that is what the constant -10 harness
-' offset buys, and it holds on both paths.
+' Channel index back to the landing pad it names.
+'
+' *** THIS COMMENT USED TO SAY THE INVARIANT WAS BOUGHT BY THE -10 OFFSET. *** It said bit k
+' of a pinread over P48..P51 and bit k of a captured sample are the same channel, "and it
+' holds on both paths" -- and at -10 it did, because PAD_MISO was 48. The re-land to -8 broke
+' it and the comment went on asserting it. It is now bought STRUCTURALLY instead: the
+' continuity read is based at CH_BASE, not at PAD_MISO, so no offset can separate the two
+' paths again. An invariant that depends on a constant nobody promised to hold still is not
+' an invariant.
 
-    padPin := 48 + chIdx                        ' window base, not MISO's pad
+    padPin := CH_BASE + chIdx                   ' window base, not MISO's pad
 
 
 PRI srcChanFor(chIdx) : srcCh
@@ -1285,7 +1328,8 @@ PRI harnessContinuity() : allOk
 ' the socket, CS-high keeps that card off MISO for every test that precedes CS's own. Every
 ' driven pin is released back to an input when the arm finishes.
 '
-' The pads are read with ONE pinread() across P48..P51, so all four are sampled in the same
+' The pads are read with ONE pinread() across the capture window P48..P55, masked to the four
+' live pads, so all four are sampled in the same
 ' instant (p2kbSpin2Pinread: "atomic read -- all pins sampled simultaneously", bit 0 = the
 ' lowest-numbered pin). Order matters and is not cosmetic: no smart pin exists on a pad here.
 ' Once a pad carries a smart pin, pinread() returns THE SMART PIN'S IN FLAG, NOT THE PIN
@@ -1362,8 +1406,9 @@ PRI harnessContinuity() : allOk
 PRI runStubTest(pName, srcPin, expectCh, wantVerdict) : ok | hiReads, loReads, verdict
 ' Drive ONE source pin HIGH then LOW, sampling ALL FOUR landing pads at each level, and
 ' judge the result. The drive side (P58..P61, or the control pin) is the only part of this
-' file that touches the bus. The read side is a plain pinread() of P48..P51 -- those are the
-' MIRROR PADS, not the bus, so no special justification attaches to reading them.
+' file that touches the bus. The read side is a plain pinread() of the capture window
+' P48..P55 -- those are the MIRROR PADS and four undriven pins, not the bus, so no special
+' justification attaches to reading them.
 '
 ' Both readings are taken and stored before anything is printed: a debug() between the two
 ' halves would put milliseconds of transmission where a few hundred nanoseconds belong.
@@ -1375,10 +1420,14 @@ PRI runStubTest(pName, srcPin, expectCh, wantVerdict) : ok | hiReads, loReads, v
 ' STUCK. Both are false ALARMS, never false passes: this check can only fail in the safe
 ' direction, which is the standing rule for verification code on this project.
 
+    ' *** BASED AT CH_BASE, NOT AT PAD_MISO, AND MASKED. Bit k of this reading must be bit k
+    ' of a captured sample or the evaluator's CH_* indices address the wrong pads -- which is
+    ' exactly what offset -8 did until this line was based at the window. CH_MASK drops the
+    ' four undriven pins in the window, and P54 -- the control pin -- is one of them.
     pinh(srcPin)
-    hiReads := pinread(PAD_MISO ADDPINS PAD_SPAN)
+    hiReads := pinread(CH_BASE ADDPINS WIN_SPAN) & CH_MASK
     pinl(srcPin)
-    loReads := pinread(PAD_MISO ADDPINS PAD_SPAN)
+    loReads := pinread(CH_BASE ADDPINS WIN_SPAN) & CH_MASK
     pinf(srcPin)                                '  released before the next pin is driven
 
     verdict := continuityVerdict(expectCh, hiReads, loReads)
@@ -1414,7 +1463,7 @@ PRI continuityVerdict(expectCh, hiReads, loReads) : verdict | chIdx, hiBit, loBi
     otherFollowed  := 0
     otherMoved     := 0
 
-    repeat chIdx from 0 to CH_COUNT - 1
+    repeat chIdx from CH_FIRST to CH_LAST
         hiBit := (hiReads >> chIdx) & 1
         loBit := (loReads >> chIdx) & 1
         if chIdx == expectCh
@@ -1456,7 +1505,7 @@ PRI reportStub(pName, srcPin, expectCh, hiReads, loReads, verdict, wantVerdict) 
     else
         debug("    ", zstr_(pName), ": drove P", udec_(srcPin), " -- mapped pad is P", ...
               udec_(padPinFor(expectCh)), ". Expecting ", zstr_(verdictName(wantVerdict)))
-    repeat chIdx from 0 to CH_COUNT - 1
+    repeat chIdx from CH_FIRST to CH_LAST
         padPin := padPinFor(chIdx)
         hiBit  := (hiReads >> chIdx) & 1
         loBit  := (loReads >> chIdx) & 1
@@ -2057,7 +2106,7 @@ PRI censusWalk(halfPeriod) | evtIdx, ev, state, prev, idx, chIdx, changed, prevR
     cellGap  := halfPeriod * 2
     longfill(@gapSize, 0, TOP_GAPS)
     longfill(@gapAt, -1, TOP_GAPS)
-    longfill(@chanMoves, 0, CH_COUNT)
+    longfill(@chanMoves, 0, CH_WINDOW)
 
     prev := capEvents[0] & EVENT_STATE_MASK
     ' *** THE CS FALL IS AT SAMPLE 0, NOT AT AN EDGE IN THE STREAM. ***
@@ -2089,7 +2138,7 @@ PRI censusWalk(halfPeriod) | evtIdx, ev, state, prev, idx, chIdx, changed, prevR
         ' BIT_k is 1 << CH_k by construction, so the loop and the four hand-written tests it
         ' replaces are the same test; the reporter already reads chanMoves this way.
         changed := state ^ prev
-        repeat chIdx from 0 to CH_COUNT - 1
+        repeat chIdx from CH_FIRST to CH_LAST
             if ((changed >> chIdx) & 1) <> 0
                 chanMoves[chIdx]++
 
@@ -2331,7 +2380,7 @@ PRI reportChannelLiveness(csFallAt) | chIdx, dead
 #ifdef RPT_CHANNEL
     debug(zstr_(@pz081))
 #endif
-    repeat chIdx from 0 to CH_COUNT - 1
+    repeat chIdx from CH_FIRST to CH_LAST
         if chanMoves[chIdx] > 0
 #ifdef RPT_CHANNEL
             debug("      P", udec_(padPinFor(chIdx)), " ", zstr_(channelName(chIdx)), ...
@@ -3054,20 +3103,21 @@ PRI launchDelayAuto(halfPeriod) | chIdx, trans, sckCh, misoCh, sckTrans, misoTra
     ' channel, which walked the same burst window four times over for four numbers a single
     ' XOR yields together. Same route to the same four numbers, so the signature-versus-
     ' harness-map cross-check below is untouched -- it is exactly the shape censusWalk() uses
-    ' on the event stream. Masking with CH_MASK is a no-op for channels 2..5, which is all
-    ' this loop ever classifies.
-    longfill(@chanTrans, 0, CH_COUNT)
+    ' on the event stream. Masking with CH_MASK is a no-op for channels CH_FIRST..CH_LAST,
+    ' which is all this loop classifies -- and that is now enforced by the loop bound rather
+    ' than asserted by this comment. It previously walked bits 0..3 while claiming 2..5.
+    longfill(@chanTrans, 0, CH_WINDOW)
     prevSample := capBuf[lo] & CH_MASK
     repeat idx from lo + 1 to hi
         curSample := capBuf[idx] & CH_MASK
         changed   := curSample ^ prevSample
         if changed <> 0
-            repeat chIdx from 0 to CH_COUNT - 1
+            repeat chIdx from CH_FIRST to CH_LAST
                 if ((changed >> chIdx) & 1) <> 0
                     chanTrans[chIdx]++
         prevSample := curSample
 
-    repeat chIdx from 0 to CH_COUNT - 1
+    repeat chIdx from CH_FIRST to CH_LAST
         trans := chanTrans[chIdx]
         if trans > (wantSck * 9 / 10) and trans < (wantSck * 11 / 10)
             sckCh    := chIdx
@@ -3556,11 +3606,22 @@ PRI continuitySelfTest() : ok
 '
 ' ⛔ THE VECTORS ARE BUILT FROM CH_*, NEVER FROM LITERAL BIT PATTERNS. They used to be
 ' written %1000 etc., which silently encoded CH_SCK == 3 -- true only while the mirrors sat
-' at P48..P51. The 2026-08-28 re-land moved them to P50..P53, so CH_SCK became 5, the
-' evaluator read bit 5 while the vector set bit 3, and the self-test failed 4 of 9 with
-' three of the four wrong answers reading SWAP -- "a different pad followed" -- INCLUDING
-' for GOOD, where the correct pad had followed. It caught a real inconsistency; the mistake
-' was that a constant which is allowed to move had been hard-coded into the fixture.
+' at P48..P51.
+'
+' *** BUT THE LITERALS WERE THE SYMPTOM, NOT THE FAULT, AND THE FIRST REPAIR PROVED IT.
+' Deriving the vectors from CH_* alone took the self-test from 5/9 to 2/9 -- WORSE -- with
+' every one of the nine returning OPEN. The fault was in the EVALUATOR: continuityVerdict()
+' walked `chIdx from 0 to CH_COUNT - 1`, bits 0..3, while expectCh was CH_SCK == 5 and the
+' derived vectors set bits 4 and 5. Nothing intersected, so no pad ever "followed" or
+' "moved" and OPEN was the only answer the function could give. The two passes were VACUOUS:
+' OPEN and CTRL-OK expect OPEN, and a stuck-at-one-value evaluator passes exactly the
+' vectors expecting that value. *** 2/9 was total failure with two coincidences.
+'
+' Both halves are now on the ONE window origin -- see the bit-origin note in the harness CON
+' -- and the fixture no longer hard-codes a constant that is allowed to move. The lesson is
+' the second one: a fixture and the thing it tests disagreeing about which bit is which pad
+' cannot be repaired on the fixture side alone, and the mode CHANGING between two repairs
+' (motion on the wrong bit -> no motion at all) was the evidence that said so.
 '
 '   BIT_MAPPED  = the mapped pad for the driven source     (1 << CH_SCK)
 '   BIT_OTHER   = some OTHER pad, to stand for a wrong one (1 << CH_CS)
@@ -3581,6 +3642,8 @@ PRI continuitySelfTest() : ok
 ' of contradicting rather than a foregone conclusion.
 
     ok := TRUE
+    ctFirst  := V_UNSET
+    ctVaried := FALSE
     debug(zstr_(@pz168))
     if not checkVerdict(@ctGood,   CH_SCK,  ctMapped(), 0, V_PASS)
         ok := FALSE
@@ -3600,6 +3663,23 @@ PRI continuitySelfTest() : ok
         ok := FALSE
     if not checkVerdict(@ctCtlNg,  CH_NONE, ctOther(), 0, V_SWAP)
         ok := FALSE
+
+    ' *** THE VACUOUS-PASS DETECTOR. ADDED BECAUSE THIS FIXTURE ALREADY FAILED THIS WAY.
+    ' On 2026-08-28 the evaluator returned OPEN for all nine vectors and the fixture reported
+    ' 2 of 9 -- because OPEN is what two of the nine EXPECT. A stuck-at-one-value evaluator
+    ' passes exactly the vectors expecting that value, so a raw score cannot tell "partly
+    ' working" from "returning a constant", and 2/9 got read as partial recovery when it was
+    ' total failure with two coincidences. The nine vectors between them expect SIX DISTINCT
+    ' verdicts, so if the evaluator ever answers with only one, that alone convicts it --
+    ' independently of the score, and the diagnosis is stated here rather than re-derived by
+    ' whoever reads the transcript next.
+    if not ctVaried
+        ok := FALSE
+        debug(zstr_(@pz180))
+        debug("    *** every vector returned ", zstr_(verdictName(ctFirst)), ...
+              " -- the evaluator is answering with a CONSTANT. ***")
+        debug(zstr_(@pz181))
+
     if ok
         debug(zstr_(@pz169))
     debug(" ")
@@ -3611,6 +3691,14 @@ PRI checkVerdict(pName, expectCh, hiReads, loReads, wantVerdict) : passed | verd
 
     verdict := continuityVerdict(expectCh, hiReads, loReads)
     passed  := (verdict == wantVerdict)
+
+    ' Feed the vacuous-pass detector. Recorded for EVERY vector, passing or failing: the
+    ' failure this catches is one where some vectors pass, so a pass-only tally would miss it.
+    if ctFirst == V_UNSET
+        ctFirst := verdict
+    elseif verdict <> ctFirst
+        ctVaried := TRUE
+
     if passed
         debug("    ", zstr_(pName), " -> ", zstr_(verdictName(verdict)))
     else
@@ -3843,6 +3931,11 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
 
     pz000    BYTE    "==================================================================", 0
     pz001    BYTE    "==================================================================", 0
+    pz180    BYTE    "    *** VACUOUS PASS DETECTED. THE SCORE ABOVE MEANS NOTHING. ***", 13, 10
+    pz181    BYTE    "    *** Any vector that 'passed' did so only because that constant is", 13, 10
+             BYTE    "    *** the answer it expected. Read the score as TOTAL FAILURE.", 13, 10
+             BYTE    "    *** Look for a channel index the evaluator never visits: its loop", 13, 10
+             BYTE    "    *** bound and the fixture's bits must share ONE origin, CH_BASE.", 0
     pz002    BYTE    "  *** CONTINUITY SELF-TEST FAILED. THE EVALUATOR IS NOT TRUSTWORTHY. ***", 13, 10
              BYTE    "  *** REFUSING TO RUN THE ARM -- its verdicts would mean nothing.     ***", 0
     pz004    BYTE    "  *** ANALYSIS SELF-TEST FAILED. EVERY NUMBER BELOW IS UNTRUSTWORTHY. ***", 13, 10
