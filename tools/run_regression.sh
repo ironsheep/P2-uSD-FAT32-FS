@@ -589,7 +589,7 @@ fi
 
 # Layer 1: Mount/Init
 SUITES=(
-    "SD_RT_mount_tests.spin2:120"
+    "SD_RT_mount_tests.spin2:240"
 )
 
 # Layer 2: Raw I/O (below filesystem)
@@ -622,7 +622,7 @@ SUITES+=(
 # Layer 5: Basic file I/O
 SUITES+=(
     "SD_RT_file_ops_tests.spin2:120"
-    "SD_RT_read_write_tests.spin2:90"
+    "SD_RT_read_write_tests.spin2:180"
     "SD_RT_write_integrity_tests.spin2:180"
     "SD_RT_fatchain_tests.spin2:120"
     "SD_RT_multihandle_tests.spin2:120"

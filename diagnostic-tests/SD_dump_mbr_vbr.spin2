@@ -28,7 +28,8 @@ CON
     SD_MISO = 58
     SD_SCK  = 61
 #endif
-    VBR_SECTOR      = 8192                                                      ' partition 1 LBA start (from the MBR)
+    VBR_SECTOR      = 8192
+    BPB_BK_BOOT_SEC = $32                                                       ' BPB offset of the backup boot sector number                                                      ' partition 1 LBA start (from the MBR)
 
 #pragma exportdef SD_INCLUDE_ALL
 
@@ -38,7 +39,7 @@ OBJ
 DAT
     buf     BYTE    0[512]
 
-PUB go() | status, bytsPerSec, secPerClus, rsvdSecCnt, numFATs, fatSz32, rootClus, fatStartSec, dataStartSec, rootDirSec
+PUB go() | status, bytsPerSec, secPerClus, rsvdSecCnt, numFATs, fatSz32, rootClus, fatStartSec, dataStartSec, rootDirSec, bkBootSec
 
     debug(" ")
     debug("=== SD MBR/VBR/FAT/ROOTDIR FORENSIC DUMP (as-received) ===")
@@ -90,6 +91,10 @@ PUB go() | status, bytsPerSec, secPerClus, rsvdSecCnt, numFATs, fatSz32, rootClu
     debug("    RootClus    (off 44) = ", udec_(rootClus))
     debug("    fstype @82           = '", lstr_(@buf + 82, 8), "'")
     debug("    signature[510..511]  = ", uhex_byte_(buf[510]), " ", uhex_byte_(buf[511]))
+    ' Captured HERE, while the VBR is still in buf -- buf is reused for the FAT and root
+    ' sectors below, so reading it later would report FAT bytes as a sector number.
+    bkBootSec := buf[BPB_BK_BOOT_SEC] | (buf[BPB_BK_BOOT_SEC + 1] << 8)
+    debug("    BkBootSec   (off 50) = ", udec_(bkBootSec), "   (expect 6)")
 
     ' ---- derived geometry (computed from the card's own BPB) ----
     fatStartSec  := VBR_SECTOR + rsvdSecCnt
@@ -112,6 +117,25 @@ PUB go() | status, bytsPerSec, secPerClus, rsvdSecCnt, numFATs, fatSz32, rootClu
         debug("  FAT[0] (media+EOC) = ", uhex_long_(buf[0] | (buf[1] << 8) | (buf[2] << 16) | (buf[3] << 24)))
         debug("  FAT[1] (EOC)       = ", uhex_long_(buf[4] | (buf[5] << 8) | (buf[6] << 16) | (buf[7] << 24)))
         debug("  FAT[2] (root clus) = ", uhex_long_(buf[8] | (buf[9] << 8) | (buf[10] << 16) | (buf[11] << 24)))
+
+    ' ---- BACKUP VBR ----
+    ' The bench asked for this on 2026-08-28 and the tool could not reach it: it read a
+    ' fixed sector set that omitted the backup. FAT32 keeps a copy of the boot sector at
+    ' BPB_BkBootSec (offset $32, almost always 6) sectors into the volume, and it is the
+    ' thing that says whether damage is confined to the primary or spans the reserved area.
+    ' Read the offset from the VBR we already parsed rather than assuming 6.
+    debug(" ")
+    if bkBootSec == 0 or bkBootSec +>= rsvdSecCnt
+        debug("================ BACKUP VBR -- NOT PRESENT ================")
+        debug("  BPB_BkBootSec = ", udec_(bkBootSec), " (0 = none; must be < reserved count ", udec_(rsvdSecCnt), ")")
+    else
+        debug("================ BACKUP VBR  (sector ", udec_(VBR_SECTOR + bkBootSec), ") ================")
+        status := sd.readSectorRaw(VBR_SECTOR + bkBootSec, @buf)
+        if status < 0
+            debug("  ERROR reading backup VBR  (status ", sdec_(status), ")")
+        else
+            dumpSector()
+            debug("  boot signature = ", uhex_word_(buf[510] | (buf[511] << 8)), "  (expect $AA55)")
 
     ' ---- first root-directory sector ----
     debug(" ")
