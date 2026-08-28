@@ -18790,3 +18790,94 @@ before both runs), not the driver (`410e20e` touched FAT-free and write paths; t
 analysis, and the self-test runs on hand-built vectors before any hardware data).
 
 **NEXT CARD: retain**
+
+---
+
+# Session 108 — bench — 2026-08-28 — ⭐⭐ 3b-2: **SELF-TEST PASSES, FIRST LIGHT IS REAL, G5 PASSES.** Hang is BEFORE `finish()`.
+
+Buildable `9c9c6b5`; driver `410e20e`; roster `1af7f0d`. Clean. Card **`Gigastone "Camera Plus" …
+64GB` VIOLET-MARKED** (`$0000_0F14`), wires fitted. Cap gate **PASS** (plain 15_347 / 1_037 free;
+`CERTIFY_ROUTING` 15_737 / **647 free — THIN**, so **no `-D` was added**).
+
+## ✅ 1. THE REGRESSION IS FIXED — limb 1 census restored
+
+| check | 3b (broken) | **3b-2** |
+|---|---|---|
+| limb 1 square wave | 586/585/585 ✅ | 586/585/585 ✅ |
+| limb 1 SCK rises | 293 vs 292 ✅ | 293 vs 292 ✅ |
+| limb 1 decode | `$51` ✅ | `$51` ✅ |
+| **limb 1 census** | ⛔ **0 rises, 0 in CS** | ✅ **293 rises, 293 in CS** |
+| limb 2 constant | `1 evt, 0 rises` | `1 evt, 0 rises` ✅ |
+| verdict | ⛔ FAILED | ✅ **`SELF-TEST PASSED. Both limbs measured; the negative case fired where it should`** |
+
+## ⭐⭐ 2. FIRST LIGHT IS REAL — the plain arm captured and decoded a live transaction
+
+Log grew **3_565 → 9_261 bytes**. Harvest:
+
+| item | value |
+|---|---|
+| clock | **hp=7, spi 25_000 kHz**, predicted SCK period **14 sysclks**, oversampling **14 samples/bit** |
+| ⚠ resolution | *"WELDED TO hp. This capture cannot zoom in on hp=7."* |
+| warm-up | ✅ *"the measured transaction is NOT the first after init"* |
+| DMA guard | ✅ **intact**, 64 sentinel bytes after the target |
+| transaction | **229_136 sysclks (654 µs)** |
+| capture window | **32_852 sysclks (93 µs)** — opened 8_200 after the start |
+| ⛔ window | **`THE CAPTURE CLOSED BEFORE THE TRANSACTION FINISHED`** — closed 188_084 sysclks early; it watched **~14 %** of the transaction |
+
+**Seam census (CS-anchored budget — a 3a deliverable, now delivered):**
+
+| | |
+|---|---|
+| R1, CS fall → first SCK rise | **1_196 sysclks** *(lower bound; the fall precedes the window)* |
+| CS rise | sample **32_850** (selection = 32_850 sysclks) |
+| SCK rises, whole window / in CS | **145 / 144** |
+| longest run at exactly 14 sysclks/cell | **31 rises**, samples 4_815..5_249 |
+| `t_entry` (last pre-burst → first burst rise) | **1_750 sysclks = 125 bit cells** |
+| `t_exit` (last burst → first post-burst rise) | **1_596 sysclks = 114 bit cells** |
+| seams (gaps ≠ one bit cell) | **15**, totalling **29_848 sysclks**, mean **1_989** |
+| byte-to-byte gaps within 4 bit cells | **0** |
+| largest seams | 3_598 @11_731 · 2_422 @9_211 · 2_170 @6_943 · 1_967 ×3 · 1_960 ×2 |
+
+### ⭐ G5 PASSES — the decoder reads a real command frame off the mirror
+
+```
++1:  -> $51    ($40|17 = CMD17 READ_SINGLE_BLOCK)
++2..+5: -> $00 $00 $5A $5A     (probe sector $0000_5A5A -- exactly as armed)
++6:  -> $87    (CRC)
++8:  <- $00    (R1 = OK)
+```
+`G5 PASS: the command frame decodes at byte 1 from CS.` **18 bytes framed, 96 retained.**
+
+### The G1 miss and the M1 refusal are EXPLAINED BY THE INSTRUMENT, not mysterious
+
+- `G1 measured 144 SCK rises between CS fall and CS rise; expected 4_736`
+- `*** REFUSING TO MEASURE: no burst of usable length was located. ***` → **M1 not measured**
+
+Both follow from the window closing at 14 % of the transaction, and the instrument names a second
+cause itself: *"THE SECTOR IS ENTIRELY ZERO. MISO is held LOW through the whole data phase, so
+near-zero activity on bit 0 is the CORRECT observation, not a missing burst. **Arm `-D PATTERN_LBA`.**"*
+
+⭐ **M1 remains UNEVALUABLE, still not missed** — the burst was never in the window to measure.
+
+## ⛔ 3. THE HANG: **NOT `finish()`.** No marker printed at all.
+
+Brief: *"WHICHEVER MARKER IS LAST NAMES THE HANGING STATEMENT."*
+
+**ZERO `[finish]` markers in either arm** — not even `[finish] entered`. So **execution never reaches
+`finish()`**, and the instrumentation, correctly placed, answers by its own silence.
+
+⭐ **And the two arms hang in DIFFERENT places:**
+
+| arm | last line printed | exit |
+|---|---|---|
+| plain | `G1 measured 144 SCK rises…` — inside **GATE SUMMARY** | 3, 180 s |
+| `-D CERTIFY_ROUTING` | `warm-up read OK…` — **before window placement** | 3, 180 s |
+
+So it is **not one statement**. The plain arm completes census, decode and most of the summary; the
+certify arm dies far earlier.
+
+⚠ **AND A2.3 NEVER PRINTED limb 2 OR A SELF-TEST VERDICT** — it goes straight from `limb 1 census`
+to `card up`. Its limb 1 passes all four checks, but **A2.3's self-test cannot be confirmed passed**,
+so nothing from that arm is trustworthy regardless of the hang. Mirror-vs-direct **not reached**.
+
+**NEXT CARD: retain**
