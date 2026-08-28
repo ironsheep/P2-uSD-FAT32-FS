@@ -2142,3 +2142,56 @@ COMPILE_FAIL and the gate failed **unconditionally** — reporting nothing while
 checking. It now uses `timeout`, falls back to `gtimeout`, and runs bare otherwise; the bare branch
 is verified rather than assumed. ⭐ **Your hand measurements matched mine exactly**, which is what
 established the cap was never the A2 blocker.
+
+---
+
+## 3f. ⛔⛔ A2.3's METHOD IS WRONG AT THE ROOT — 16-pin capture DEFEATS THE HARNESS
+
+**Stephen, 2026-08-28:** *"why are you capturing more than the landing pads site? the edge card pins
+can't see all the traffic"* — and then the one that settles it: *"you'll lose streamer traffic if
+you capture the edge card pins."*
+
+**He is right, and it inverts the design rationale rather than merely trimming it.**
+
+### THE FOUR PADS ARE ALREADY FULLY CAPTURED BY THE ARM THAT WORKS
+
+`base 48, 8 pins, P48..P55`. The landing pads are **P48, P49, P50, P51** — every mirror is inside
+the 8-pin plain arm, the one that completed end-to-end in 8 s with a full gate ledger. Bits 4..7
+(P52..P55) are undriven and masked out of every reduction.
+
+⭐ **The ONLY thing 16-pin adds is the sources P58..P61.** That is the entire reason the window
+spans P48..P63 — and therefore the entire reason it contains **P62, the debug TX**.
+
+### ⛔ AND CAPTURING THE SOURCES PERTURBS WHAT IT MEASURES
+
+`micro_sd_fat32_fs.spin2` hands those pins to its own streamer for every bulk transfer: `readSector`
+**disables the MISO smart pin so the streamer can read the pin directly**, and `writeSector`
+disables MOSI for the duration of the burst. Those four pins are the driver's streamer's exclusive
+working set during exactly the transaction we are trying to observe.
+
+⭐⭐ **So the 16-pin arm is SELF-DEFEATING.** It disturbs the bus — which is precisely the property
+A1.1 certified and A1.2 measured the mirrors as NOT having. **The four-wire harness exists so that
+we never have to look at the P2's own pins**: resistor-isolated taps on landing pads, passive by
+construction. Capturing the sources throws that away and reintroduces the perturbation the whole rig
+was built to remove.
+
+⚠ **And §15.3 already said the differential was weak.** The mirror taps the **P2 end** of the wire,
+so it shows what the line is doing, **not** what our MISO pin's own configuration makes it report.
+For MISO the source is an *input*; what it "sees" is the very thing the caveat says the comparison
+cannot speak to. The within-capture differential was buying little, at the cost of the debug TX.
+
+### THE RE-SCOPE
+
+| leg | how |
+|---|---|
+| **mirror** | ✅ **already captured** — 8-pin at base 48, proven working |
+| **direct** | ⛔ **NOT by capturing the source pins.** Take it separately: a cross-capture comparison with the drift caveat stated, or the **G9 silicon counter**, which can observe P51 directly (P52/P53/P54 are the only pins that can, and all three are inside the 8-pin window) |
+
+⛔ **G3 as originally specified — mirror vs direct as a within-capture differential — is WITHDRAWN.**
+It cannot be taken without perturbing the bus. Anything that replaces it must not touch P58..P61.
+
+### `-D WIDE_AT_40` — still worth its 3 minutes, but DEMOTED
+
+It is 16-pin at base 40, so it does **not** touch the edge-card pins and does **not** have this
+problem. It still answers whether 16-pin mode is viable at all, which matters for future design.
+⛔ But it is no longer on the critical path, and it certifies nothing.
