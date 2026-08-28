@@ -19397,3 +19397,59 @@ verified** — this arm *requires* an empty socket but does not *check* for one;
 driven is corroboration, not an identify.
 
 **NEXT CARD: none** *(socket empty, wires untouched — the state to stay in)*
+
+# Session 116 — bench — 2026-08-28 — ⏹ **NO RUN. The card-seated capture was WITHDRAWN by Stephen before it ran.**
+
+**Stephen, 2026-08-28, verbatim — this is the whole reason:**
+
+> *"ok, container has new info invalidating this run, let's just hand it back... then wait"*
+
+**Nothing was observed and nothing is claimed.** The arm never built, never downloaded, never ran.
+**The card was never seated and the socket was never opened.** There is no transcript, no log, and no
+partial result to reconcile — treat this session as producing **zero observations**, not a weak one.
+
+**Tree at hand-back:** buildable `03f37cf` · driver `410e20e` **unmoved** · roster `1af7f0d`
+**unmoved** · `git status --short -- src/ diagnostic-tests/` **empty**. Compiler PNut-TS v1.55.4.
+**Hardware unchanged: socket EMPTY, card OUT, wires untouched** — exactly the state session 115 left.
+
+## What happened, in order
+
+1. Baton arrived at **07:46:27Z** with the brief for the first V2 capture, card-seated read arm on the
+   Gigastone "Camera Plus" 64GB VIOLET `$0000_0F14`, to harvest the FIFO endptr and discriminate a
+   **timing** defect (~229_376) from a **depth** defect (~32_768).
+2. Brief validated and **accepted**: SHA `03f37cf` matched, scope clean, driver and roster unmoved,
+   command complete, gate stated.
+3. ⛔ **Precondition not met** — the socket was empty. Per the multi-swap rule the bench **pauses and
+   asks** rather than handing back, so a card request was raised to Stephen at **07:47Z**.
+4. **Stephen withdrew the run** before acting on it, with the words quoted above.
+5. Request withdrawn from `.claude/rig-state`; custody handed back.
+
+## What is NOT owed, and what is
+
+- ⛔ **The withdrawn run is NOT owed back to the bench by default.** What re-runs, and on what card, is
+  the run sheet's to say and Stephen's to direct. The bench does not name the remedy — that is the
+  2026-08-26 lesson and it applies to a withdrawal exactly as it applies to a substitution.
+- The card request is **cancelled, not deferred**. If the capture is re-briefed it will carry its own
+  card line and the bench will ask again from scratch.
+
+## Received and recorded this session, independent of the withdrawn run
+
+- ⭐ **Socket 3 pinout**, via the container: `P8=DAT0 P9=DAT1 P10=DAT2 P11=CD-DAT3 P12=CMD P13=CLK`,
+  **P14/P15 unwired**. Six-signal SD-native socket driven as 4-wire SPI. ⛔ **Its SPI roles are NOT in
+  role order** unlike sockets 1 and 2 — MISO=P8, CS=P11, MOSI=P12, SCK=P13.
+  **This closes the bench's 4-bit/4-pin question**; no answer is owed from Stephen.
+- ⚠ **Capture-only note, not an operational concern:** MISO (P8) and CS (P11) sit in the P8-P11 ADC
+  silicon domain while MOSI (P12) and SCK (P13) sit in P12-P15 — so **MISO and MOSI are in different
+  domains on socket 3**. Irrelevant to ordinary SPI; relevant only if a capture/mirror arm is ever
+  built there, which is the constraint that drove the V2 re-land.
+
+## Correction to my own session-115 anomaly
+
+**Anomaly 1 was reported in the wrong direction and the container inverted it correctly.** I read the
+655 us header as evidence the 93 us figure was stale; it is the reverse — the header is **capacity**,
+the placement block is **delivery**, and delivery is **1/7** of it (229_376 / 32_768 = 7.000 exactly).
+The 93 us is live and measured. ⭐ The observation still did its job — it was the discrepancy that
+surfaced the depth defect — and no wrong verdict propagated, because session 115 stated explicitly
+*"I am NOT claiming G1 is now testable."* Recorded so the notes do not carry my framing as fact.
+
+**NEXT CARD: none** *(socket empty, wires untouched — the state to stay in)*
