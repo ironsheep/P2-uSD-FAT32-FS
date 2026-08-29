@@ -129,501 +129,178 @@ dispatch shape and the §5b carve-out below.
 
 ---
 
-## ▶ SESSION STATE — read this before anything
+## RUN SHEET — CONTAINER HAND-BACK, 2026-08-29, session 104
 
-*Updated by the container agent at each hand-back. Bench: confirm the SHA first.*
-**The live entry point is the single hand-back immediately below. Nothing else in this sheet is an instruction.**
+*Everything below the "ENTRY BASELINE" heading further down is the four-wire
+campaign's own history and reference material. It is not a live instruction. The
+only live instructions on this page are in this section.*
 
----
-
-# ⭐⭐ CONTAINER HAND-BACK, session 95 → bench. **THE DRIVER WAS REORGANIZED, RESTYLED, AND RE-DOCUMENTED. THE CERTIFICATION RESTARTS FROM ZERO.**
-
-**Authoring side: the Linux dev container.** Everything below was built and gated here; nothing
-below has been observed on hardware, and no claim in it is a result until you produce one.
-
-## 1. The SHA to run — verify this BEFORE anything else
+### 1. The SHA to run — verify this BEFORE anything else
 
 ```bash
 git log --oneline -1 -- src/ diagnostic-tests/
+# must print: 25db225 A rejected block does not mean an idle card, and the next command paid for it
 ```
 
-**Must print `d5ee20b`.** If it does not, stop and say so — do not build.
+Tree describes as `v1.7.0-567-g25db225`. If it does not match, STOP and say so.
 
-| | |
-|---|---|
-| **Source scope (`src/ diagnostic-tests/`)** | **`d5ee20b`** |
-| driver only | `d5ee20b` — docstring only; no executable driver line changed since `babd272` |
-| regression roster | ⭐ **`d5ee20b` — CHANGED.** `SD_RT_crc_diag_tests` was repaired; see §2a |
-| repo HEAD | `d5ee20b` |
-| compiler | report the `Compiler: PNut-TS vX.Y.Z` line `run_test.sh` prints on every run. Container built on **v1.55.4** |
+### 2. What changed, and why
 
-## 2a. ⭐ SESSION 96 CONTAINER HAND-BACK — YOUR GATE-1 FAILURE IS FIXED, AND THE STOP DID NOT APPLY
+**Nine commits since you handed back. Four defect fixes, each committed as a named
+red state and then a green one, because you are the only side that can watch a
+test fail.**
 
-**Your hand-back was read in full, including both findings. Nothing you raised is unanswered.**
-
-### The failure was ours in the suite, not the driver's — and NOT the reorg's
-
-You reported `SD_RT_crc_diag_tests` #18 reading `getWriteTimeout()` as **250** against an expected
-**1_000**, deterministic 2/2, and correctly refused to attribute it. The attribution:
-
-- Test **#17**, four tests earlier, calls `debugSetWriteTimeout(250)` and **leaves it there.** Its
-  comment claimed *"Restored via remount, which re-parses CSD."* **No remount runs between #17 and
-  #18.** #18 read #17's leftovers.
-- ⛔ **THE PRE-REGISTERED STOP'S CONDITION WAS NOT MET, and you were right to stop anyway.** The stop
-  asks *did this suite pass before the reorg?* It did not — it has been failing since **2026-08-26
-  01:11**, roughly **19 hours before** the reorg commit landed. The reorg is **exonerated on
-  evidence**, not on argument: `0c6de31` put an `#ifdef SD_INCLUDE_INSTRUMENT` on
-  `getWriteTimeout()`, but this suite compiles **with** that flag and therefore takes the identical
-  branch before and after. `babd272` never touched this code at all. **Nothing was misclassified as
-  instrumentation.**
-
-### What was repaired (`d5ee20b`), and the second defect you could not have seen
-
-1. **The leak.** #17 now saves the ceiling at entry and restores it at the end, and **the restore is
-   asserted** rather than assumed. Sub-checks 3 → 4.
-2. ⭐ **A one-sided limb, and this is the worse of the two.** #17's *raised* limb was the literal
-   `1000`. `WRITE_TIMEOUT_MS` moved 500 → 1000 on 2026-08-26, so from that day the "raise" set the
-   ceiling to **the value it already held** — a setter that ignored its argument would have passed
-   the very limb written to catch one. Both limbs are now derived from the value read at entry
-   (`x2` and `/4`), so no literal can go stale and the test cannot go one-sided again.
-3. **A driver docstring, not behaviour.** `parseTimeouts()` claimed *"250ms write"*; all three code
-   paths assign `WRITE_TIMEOUT_MS`. It now names the constant instead of quoting a number.
-
-**The class was swept, not just the instance.** Six persistent driver knobs are moved by tests
-across the roster; the other five already restore their DAT default (`busy_poll_limit`→0,
-`diag_crc_enabled`→1, `overspeed_allowed`→0, `tx_pad_rule_disabled`→0, and `hs_negotiation_mode`
-is documented per-mount). **This was the only leak.**
-
-Container gates after the repair: `check_compiles` **100/0** · `check_style` **0** ·
-`check_instrumentation` **exit 0**.
-
-### Your Finding 1 — accepted, and the sheet was wrong
-
-The roster has **29 entries** and gate 1 certifies **28**. **Gate 1 does not intend
-`--include-format`.** You ran the bare command, which is what `{{CERTIFICATION_UNIT}}` names, and
-you were right not to reconcile silently. §5 now names the command instead of a count.
-
-### Your Finding 2 — accepted as a fact about the unit; DO NOT try to satisfy it this run
-
-*"Both cluster geometries"* is a **two-card** requirement and `run_regression.sh` has no geometry
-knob. You are right, and the sheet cannot ask one seated card to produce two arms.
-
-⛔ **Run arm 1 only, on the card already seated.** Whether the second geometry runs now, later, or
-on a named second card is **Stephen's scope call and it has been put to him** — it is not yours to
-choose and not mine to substitute. **A single-geometry arm-1 pass is a complete result for this
-hand-off.** Report it as arm 1 of 2 and hand back; do not go looking for a second card.
-
-## 2b. ⭐ ARM 2 IS NOW SCHEDULED — THE CONTAINER MAY NAME CARDS
-
-**Stephen, 2026-08-27, granting this:** *"You should be able to pick and choose from the card
-catalog and specify them in your run sheet. The bench will then take whatever you specify in the
-run sheet and tell me which… I want to give you permission to set up the test you want against the
-cards you want. I'll change them as needed."*
-
-So Finding 2 is answered by scheduling rather than by re-scoping. **Gate 1 needs both cluster
-geometries and one seated card yields one arm** — so gate 1 completes over **two seatings**.
-
-⛔ **THE BENCH STILL NEVER NOMINATES A CARD.** This changes who *writes* the card into the sheet,
-not who *chooses* at the bench. A card that is not the named card remains a **hard stop**.
-
-### How every card is named from here — TWO fields
-
-**Stephen, 2026-08-27:** *"consider that violet attribution to be part of the label."* That closes
-it: where two retained units share one printed text, the mark is part of the label, so a label is
-unique by construction and **label + PSN is a complete specification.**
-
-| field | who it is for |
-|---|---|
-| **Label — printed text, plus the mark where the print is shared** | ⭐ **the person swapping the card.** They are holding a card under a lamp and cannot read a serial |
-| **Serial (PSN)** | the transcript. Identifies one *physical* card, which print alone cannot |
-
-⚠ **The mark says WHICH ONE, never WHICH KIND.** `CATALOG-PROCEDURE.md`, amended 2026-08-24:
-*"A VISUAL DISAMBIGUATOR AMONG IDENTICAL CARDS, AND NOTHING ELSE, EVER."* Never read violet as
-*catalogued*, *do-not-deploy*, or *safe to format*. Format eligibility comes from the no-format
-table and from nowhere else.
-
-⚠ **Printed capacity is not reported capacity, and the sheet will not "correct" it.** A card
-labelled 8GB reporting 7GB is the right card; the mismatch is not a wrong-card stop.
-
-### ✅ ARM 1 — COMPLETE, PASSED 561/0 on `d5ee20b` (session 97)
-
-| | |
-|---|---|
-| **Label** | `Gigastone "Camera Plus" microSD XC I, A1 V30 U3 64GB` **+ VIOLET MARK** — the mark is part of the label here, because the print is shared |
-| **Serial (PSN)** | `$0000_0F14` |
-| **Reports** | ASTC SDXC **58GB** — the label says 64GB. Expected |
-| **Format** | permitted |
-
-⛔⛔ **THIS PRINTED TEXT IS SHARED BY TWO PHYSICAL CARDS.** `$0000_0E2F` is the unmarked twin, and
-it is one of the four **NEVER FORMAT** cards. **Confirm the mark AND the PSN before any format arm.**
-
-⚠ **The mark says WHICH ONE, not WHICH KIND.** Per `DOCs/cards/CATALOG-PROCEDURE.md`, amended by
-Stephen 2026-08-24: *"THE MARK IS NOT A STATUS SIGNAL AT ALL. IT IS A VISUAL DISAMBIGUATOR AMONG
-IDENTICAL CARDS, AND NOTHING ELSE, EVER."* One catalogued unit of a product gets **no** mark;
-two catalogued units get **one marked, one unmarked**. So do not read violet as *safe to format*,
-*catalogued*, or *do-not-deploy* — **that this particular unmarked twin must never be formatted is
-a fact from the no-format table, and the mark is only how you tell the two apart in your hand.**
-
-### ⭐ ARM 2 — NEXT SEATING — Gigastone "10x High Endurance" 8GB
-
-| | |
-|---|---|
-| **Label** | `Gigastone 10x High Endurance 8GB MLC microSD HC I U1` — **no mark**, and none is wanted: this print is unique in the drawer, and a mark is applied ONLY where there is ambiguity to resolve |
-| **Serial (PSN)** | `0001B9D5` |
-| **Reports** | SDHC **7GB**, SD 3.x rev0.0 — **the label says 8GB and the card says 7GB. This is the right card.** |
-| **Format** | permitted — not on the four-card no-format list |
-| **Why this card** | it is the known **8 sectors/cluster** geometry (notes §22e, sessions 22a–22e) |
-
-**Run on arm 2:** the same bare `./run_regression.sh` — a full sweep, not a subset. Gate 1 is *full
-regression at 100 %*, and it is the geometry that changes, not the coverage.
-
-### ⛔ DO NOT ASSUME ARM 1'S GEOMETRY — REPORT IT
-
-The 64 sectors/cluster figure on record came from the **Amazon Basics 64GB** (`$3584_1E2E`), **not**
-from this Gigastone. Nobody has recorded what geometry `$0000_0F14` formats to.
-
-**So arm 1's hand-back must state the sectors-per-cluster it actually got.** Then:
-
-- **arm 1 ≠ 8 sec/clus** → arm 2 on the High Endurance 8GB gives the second geometry. Gate 1 done.
-- **arm 1 = 8 sec/clus** → the pair collides and arm 2 needs the **Amazon Basics** card instead
-  (`Amazon Basics microSD XC I (10) U3 A2 V30`, PSN `$3584_1E2E`, reports 58GB). ⚠ **That label
-  carries NO capacity at all** — it is the only Amazon Basics card in the drawer, which is what
-  makes it findable; do not ask anyone to look for a printed "64GB" on it.
-
-**Hand back after arm 1 either way.** The card swap is Stephen's, and he needs the geometry number
-to know which card he is being asked for.
-
-## 2c. ⛔ ARM 2 DIAGNOSTIC — DISCRIMINATE BEFORE ANYONE FIXES ANYTHING
-
-**Your arm-2 hand-back was read in full, including both transcript anomalies. Nothing is
-attributed yet, and this block exists to make attribution possible rather than to guess.**
-
-⛔ **DO NOT CHANGE THE DRIVER.** Every step below is a measurement. The card stays as you left it —
-**the one lost cluster is evidence and the sweep-start fsck reclaims it as routine.**
-
-⛔ **Card: retain the Gigastone 10x High Endurance 8GB** (`Gigastone 10x High Endurance 8GB MLC
-microSD HC I U1`, PSN `$0001_B9D5`, no mark). Every step needs the 4 KB geometry.
-
-### D1 — IS IT STUCK, OR ONLY SLOW? Run this first; it can retire the word "stuck"
-
-A timeout proves *longer than the budget*, never *infinite* — and the suites that PASSED on arm 2
-ran **1.4×** slower than arm 1, so a large constant is already in evidence.
-
-```bash
-./run_test.sh ../src/regression-tests/SD_RT_read_write_tests.spin2 -t 1800
-```
-
-**HARVEST: the wall time, and whether it COMPLETES.** If it completes at, say, 700 s, then nothing
-is hung, the finding becomes a performance cliff, and hypotheses 3 and 4 die on the spot. If it
-still runs out at 1800 s, "stuck" is earned rather than assumed.
-
-⚠ **Report the elapsed time even on a timeout** — 1800 s of silence and 1800 s of steady progress
-are different findings, and the pass/fail column hides both.
-
-### D2 — IS IT THE GEOMETRY, OR THE ACCUMULATED VOLUME STATE?
-
-⭐ **The sharpest lead you handed back, and there is a discrepancy in it worth naming.** `seek`
-timed out in-sweep at >121 s, then passed standalone **38/38 in 17 s** — and the standalone run
-happened *after* the sweep, so the volume was, if anything, dirtier. Same card, same geometry, same
-binary, **7× apart**. Something about sweep context matters and it is not simply "a dirtier card".
-
-⛔ **There is no `--only` switch.** The script offers `--from <name>` (resume from a suite,
-substring match) and `run_test.sh` for a single suite. Do not invent a flag.
-
-**Measure the volume state instead of assuming it** — that is what turns this from a guess into a
-discriminator. Before **each** run below, capture a read-only audit so fragmentation is *observed*:
-
-```bash
-# state BEFORE, every time -- read-only, safe
-./run_test.sh ../src/UTILS/SD_FAT32_fsck.spin2          # or the project's read-only audit path
-# then the run under test
-./run_test.sh ../src/regression-tests/SD_RT_read_write_tests.spin2 -t 1800
-```
-
-Three cells, in this order:
-
-| # | volume state | run | what a hang here means |
+| step | RED commit | GREEN commit | what it fixes |
 |---|---|---|---|
-| **a** | **freshly formatted** | `read_write` standalone | hangs even on a clean 4 KB volume → granularity alone is enough; fragmentation is not required |
-| **b** | as left by (a) | `read_write` standalone again | a pass in (a) and a hang in (b) → **the suite fragments its own volume** and the trigger is accumulated state |
-| **c** | as left by (b) | `--from read_write` | reproduces the sweep context; if only this hangs, the trigger is something the sweep does that a standalone run does not |
+| — | — | `633849e` | a test that declared 4 sub-checks and ran 5 (your deterministic `#19`) |
+| C6 | `46535bd` | `4fb8879` | the CRC probe's control frames could not see R1 bit 3 |
+| C7 | `9c8a274` | `bb62963` | a CRC-refused CMD24 was sent 512 bytes anyway; CMD17's R1 was discarded |
+| C8 | `e268362` | `38f68f5` | `probeSpiCeiling` left rejected bytes cached as a valid sector 0 |
+| C9 | `e1646e6` | `25db225` | a rejected write skipped the busy wait; an abort we caused demoted CMD23 |
 
-**HARVEST for each cell: the audit's free/fragmentation figures, the wall time, and pass/fail.**
-⚠ **The audit numbers are the point** — the timings alone cannot tell a fragmented volume from a
-clean one, and that distinction is the entire question.
+**`#19` is fixed.** It declared `setCheckCountPerTest(4)` and executed five on both
+branches. That was a test defect, not a driver one, and it is why suite 10 read
+19/1 on all three of your runs.
 
-⛔ Formatting is permitted on this card. It is **not** `$0000_0E2F`.
+### 3. ⛔ WHAT THIS INVALIDATED
 
-### D3 — IS THE TRANSCRIPT CORRUPTION EVEN A DRIVER SYMPTOM?
+**The driver changed. The certification unit restarts from zero.** Nothing from
+run 4 carries forward. This is a source change, not a harness change.
 
-⚠ **Do not reason from the binary log until this is excluded.** It began **immediately after Test
-#10 launched Cogs 2/3/4**, and `DEBUG` output from concurrent cogs is **not serialized** — so
-interleaved bytes are the ordinary explanation, not memory corruption. `seek`'s ~100-digit test
-number may be the same effect.
+### 4. Answers to the observations your hand-back raised
 
-Re-run `multicog` standalone with `-t 600`, and **`file` the log** before reading it — your own
-finding, and it is now sheet policy: *a log containing NULs reads as EMPTY to macOS `grep`, so a
-silent log must be `file`d before it is believed.*
+**Your test-7 third-sub-check finding — you were right about the transcript and
+wrong about the test, and the reconciliation is worth keeping.** Source at
+`455ed87` has `setCheckCountPerTest(3)` and three `evaluateSub*` calls. The
+framework prints ONLY on failure, so the passing sub-check emitted nothing. You
+read two Sub-FAIL lines and inferred two sub-checks. **Every pre-registration in
+this sheet therefore names the number of sub-checks AND the number expected to
+fail**, so the same inference is not needed again.
 
-**HARVEST:** whether corruption recurs, and whether it always begins at the multi-cog launch. If it
-tracks cog count rather than filesystem activity, it is a debug-transport artifact and belongs in a
-separate finding from the hangs.
+**Your sub-check accounting oddity at `455ed87` — same cause, now understood.** The
+shortfall warning fires on a declared-vs-executed mismatch; those tests had no
+mismatch, `#19` did.
 
-### D4 — WAS MEMORY ACTUALLY CORRUPTED? The driver already answers this
+**Card `$0000_0F14` — Stephen released it.** The closing audit named exactly one
+item, `FSInfo free count wrong (says 1907820, actually 1907814)`, six clusters,
+with passes 1-3 clean and no lost clusters. FSInfo is written at unmount and three
+suites hung without unmounting, so the drift is a CONSEQUENCE of the timeouts, not
+a second failure and not a clue about them. **You were right to refuse the repair;
+there was simply nothing further in it.**
 
-The worker cog carries `cog_stack_guard` ($CC sentinels) and `checkStackGuard()` runs after every
-`send_command()`. **Report whether any hanging suite reported a guard violation before it stopped.**
-A clean guard across all four largely retires the memory-corruption reading; a violation would
-promote it to the primary finding and change everything downstream.
+### 5. What I chose NOT to do, and where it lives
 
-### What comes back
-
-One hand-back with all four results. ⛔ **Do not attribute and do not fix** — D1 alone may redefine
-the problem, and a fix authored against the wrong reading is worse than no fix. If a §4 hard stop
-fires, it interrupts as always.
-
-## 2. What changed since you last ran
-
-Six tasks landed. **Five of them touch the driver.**
-
-| commit | what |
-|---|---|
-| `e0f0059` | four load-bearing variables renamed off the `diag_` prefix — they steer the driver and must never be gated |
-| `0c6de31` | **`SD_INCLUDE_INSTRUMENT` minted** — characterization knobs that *change driver behaviour*, split from observe-only `SD_INCLUDE_DEBUG` |
-| `02827e5` | `debugZeroRootSector()` and `debugEraseBlock()` moved behind **`SD_INCLUDE_TEST_HOOKS`**. A shipped debug build could previously erase an erase block and zero the root directory |
-| `16a5248` | **13 diagnostic captures relocated out of the read burst's timing window**; all 40 gated |
-| `25e2476` | de-experimented: the `keep_cs` fork removed, EXPERIMENT 3 off the production write path |
-| `2168ea9` | **full Spin2 style audit, all 105 tracked files** — renames only, no logic |
-| `f6857dc` | user-facing instrument guide (docs only, no source) |
-| ⭐ **`babd272`** | **the punch-listed source defects, fixed 2026-08-27 on Stephen's instruction** — see below |
-
-⭐⭐ **`babd272` IS NEW SINCE THE PREVIOUS BRIEF AND IT CHANGES BEHAVIOUR.** Stephen: *"since the
-bench isn't avail until i return you have time to make the source changes and recommit before any
-bench runs."* So Step A now certifies the reorganization **and** these fixes in one pass. What
-changed, and why it matters for your stop condition:
-
-- **Six public methods now record their own error.** `cardSizeSectors`, `testCMD13`,
-  `readSectorRaw`, `writeSectorRaw`, `readVBRRaw`, `setSPISpeed` returned without reaching
-  `send_command()`, leaving `ERROR()` reporting the **previous** operation. Every one of those paths
-  fires only when the worker cog is **not running**, so no suite that mounts normally can reach them.
-- **`displaySector()`** printed 31 rows, not 32 — the last 16 bytes of every sector were absent. It
-  has no test callers.
-- ⭐ **The certification arm's capture window is 28.6 % deeper**: 114,688 → **147,456 samples**,
-  328 µs → **421 µs**, about two thirds of a transaction rather than a quarter. `EVENT_MAX` and
-  `CAP_BUF_BYTES` are build-conditional now; **the 8-pin arms are unchanged.**
-- **Consumer fixes**: a shipping example's one-byte buffer overrun; the demo shell's version and its
-  `mounted` BYTE-truncation; a utility printing microseconds labelled ms; a progress line that could
-  never fire; a scratch row one byte short of its terminator; and a **fabricated measurement string**
-  deleted from a diagnostic that printed it beside real values.
-- **Four static gates** (`check_doc_api`, `check_doc_claims`, `check_style`,
-  `check_error_handling`) exited **0** when git discovery returned nothing. They exit 2 now.
-
-⛔ **This sharpens Step A's pre-registered stop rather than blunting it.** A suite that passed before
-and fails now could be the reorganization *or* one of these fixes. **Do not attribute it — capture and
-hand back.** The attribution is the container's to make, and it has the diff.
-
-**Production driver is 30_448 bytes**, down from 31_036.
-
-### ⛔⛔ RE-ANCHORED 2026-08-28 — THE TARGET MOVED THREE MORE TIMES AFTER THIS BRIEF WAS WRITTEN
-
-Everything above was written against `babd272`. It is no longer the head, and one of the three
-commits since is a **behaviour change**, not a comment or a test edit. `{{CERTIFICATION_UNIT}}` is
-atomic and any driver change restarts it, so **Step A certifies `ca8e1c4`, not `babd272`** — and the
-byte figure above is stale until the production build is recompiled.
-
-| commit | scope | what |
-|---|---|---|
-| `d5ee20b` | driver + `SD_RT_crc_diag_tests` | a suite moved the write ceiling and never restored it; its raise limb had gone one-sided |
-| ⭐ `410e20e` | **driver — BEHAVIOUR** | `freeClusterChain()` followed a free link into `FAT[0]`. Two new refusal paths now return `E_BAD_CHAIN`: a link below `ROOT_CLUSTER`, and a `FREE_CHAIN_LOOP_LIMIT` of 100_000. Plus a **metadata-region write floor** in `writeSector()` — a filesystem-tier write below `vbr_sec` is refused rather than performed — and two getters, `debugGetWriteRefusedCount()` / `debugGetWriteRefusedSector()` |
-| `82d6d4b` | `SD_RT_v180_contract_tests` | the floor's counter had no caller; an unread counter and a zero counter are indistinguishable |
-| `1af7f0d` | `SD_RT_multicog_tests` | the suite discarded `sd.error()` at the point of failure, so `status=-1` was misread as `E_TIMEOUT` |
-| `ca8e1c4` | comments only, 4 files | the three commits above carried banned glyphs into source; `check_style.sh --strict` was at **exit 1** and is now 0 |
-
-⛔ **`410e20e` widens Step A's stop condition rather than narrowing it.** A suite that passed before
-and fails now could be the reorganization, the `babd272` fixes, **or** one of these two new refusal
-paths firing where nothing refused before. ⭐ **`debugGetWriteRefusedCount()` must read ZERO in every
-passing cell** — a non-zero count is not a suite failure to attribute later, it is a driver that
-computed a write destination below the boot sector, and it is a **hand-back on the spot**.
-
-⚠ **Gate 2, the size delta, needs a fresh pair of numbers.** 30_448 was measured at `babd272` and
-three commits have landed since; do not diff against it.
-
-## 3. ⛔⛔ WHAT THIS INVALIDATED — read this twice
-
-**EVERYTHING. The certification restarts from zero.**
-
-`{{CERTIFICATION_UNIT}}` is one full sequential pass of all regression suites on real hardware, and
-it is **atomic** — any driver change restarts it. The driver changed in five separate ways above.
-
-- ⛔ **P3.2's `552 / 0 on both geometries` at `b868f7b` is NOT a current certification.** It is
-  history. Do not reconcile anything toward 552, and do not treat it as a baseline to diff against.
-- ⛔ **The entry baseline on `ec92ebc` is still valid as the *"before"* limb** of the sprint's
-  pre-registered *green before and after* — that is the one thing that survives, and only because
-  it was deliberately taken before the reorg began.
-- ⛔ The roster has **29 entries and certifies 28** (entry 29, `SD_RT_format_tests`, is opt-in
-  behind `--include-format` and is NOT part of gate 1). It has moved since 552 was measured.
-
-## 4. Answers to every observation your last hand-back raised
-
-*Nothing you raised is unanswered. Where the answer is "already handled", it says so.*
-
-1. **`$0000_0F14` negotiated high speed when the catalog said it could not** — 15 rows `arm=hs_ok`
-   at 43_750 kHz, clean CRC, 8/8 verify, contradicting `DOCs/cards/gigastone-astc-64gb.md:206,210`.
-   **Triaged and answered in `4f52cf0` and `f2630be`:** the finding stands, and the catalog entry was
-   measured at a **different sysclk** — the contradiction is a measurement-condition difference, not
-   a card that changed behaviour. Kept as a card-catalog correction, not as a certification result.
-2. **The session-94 substitution.** Answered in `c3c3943` — *a card that is not the named card is a
-   stop*, not an obstacle to route around. The control framing was withdrawn.
-3. **"Owed: the three commands on the Lexar Red."** Answered in `10352f8` — **nothing is owed.**
-   Stephen: *"nothing is owed. I explained the failure to the container agent. your goal is to
-   execute against the runsheet as written you do not get to substitute."* Naming the remedy was the
-   same substitution one level up. **This sheet says what runs. Run what it says.**
-4. **The unmet Lexar Red swap.** Not carried forward as a debt. It is superseded by the step below.
-
-## 5. What I chose NOT to do, and where it now lives
-
-⭐ **UPDATED 2026-08-27 — MOST OF THIS SECTION IS NOW DONE.** Stephen authorized the source
-changes before the bench run, so the four user-affecting defects below were **FIXED in
-`babd272`**, not deferred: the `set_error()` contract on all six methods, `displaySector()`,
-the shipping example's overrun, and the demo shell's version reporting. The `EVENT_MAX`
-window improvement was **also taken** — it is in the same commit. The punch list records each
-as FIXED. Retained below so the reasoning stays findable.
-
-**No item below is "deferred".** Each has a disposition and a home.
-
-- **Six public driver methods skip the documented `set_error()` write-on-exit contract**
-  (`readSectorRaw`, `writeSectorRaw`, `readVBRRaw`, `testCMD13`, `setSPISpeed`, `cardSizeSectors`).
-  Two of them *document* "see ERROR()", which then reports the **previous** operation.
-  → **`DOCs/Plans/PUNCH-LIST.md`, classified USER-AFFECTING, release-gate item for v1.8.0.**
-  Not fixed here because it is behaviour, and the task that found it was a no-behaviour-change pass.
-- **`displaySector()` never prints the last 16 bytes of any sector.** → punch list, USER-AFFECTING.
-- **`src/EXAMPLES/SD_example_read_write.spin2` writes one byte past its buffer, and it ships.**
-  → punch list, USER-AFFECTING.
-- **`SD_demo_shell`'s `version` command prints no version; its banner hard-codes v1.7.0.**
-  → punch list, USER-AFFECTING.
-- **`EVENT_MAX` could be made build-conditional, buying the certification arm a ~29% longer capture
-  window** — 64 KB is reserved for an event array the certify arm never reads. → punch list.
-  ⭐ **Worth taking before step B below**, but it needs a hub-total check first and I did not take it.
-
-## 6. ▶ WHAT TO RUN — three steps, in order, and B does not begin until A passes
-
-### ⭐ STEP A — certify the reorganized driver (task «#126», sprint plan §2.1)
-
-*Older sections of this sheet call this step **A0.4**. Same thing — Step A, task «#126».*
-
-**This is a DRIVER certification, not an instrument one.** It establishes the baseline every later
-phase compares against, so it must be taken on the POST-reorg driver.
-
-Five gates, all five required:
-
-1. **Full regression at 100 %** on a **production** build, zero tolerance — compared **field by
-   field** against the entry-baseline numbers.
-   ⭐ **The unit is the BARE `./run_regression.sh`, whatever suite count it prints** — that is what
-   `{{CERTIFICATION_UNIT}}` names, and it currently runs **28**. Your last hand-back was right to
-   flag the sheet's "29": the roster has 29 entries, but entry 29 is `SD_RT_format_tests`, which
-   runs only under `--include-format`. **Gate 1 does NOT intend `--include-format`.** The sheet now
-   names the command rather than a number, because the number is the part that drifted.
-2. **The size-delta gate.** Compile production and instrumented, and diff. ⛔ **If the two builds are
-   the same size, the gating is not real** — that is a failure, not a curiosity.
-3. **`tools/check_instrumentation.sh` reports clean on the production build** — no diagnostic-only
-   write outside an `#ifdef`, no half-gated flag, no behavioural fork.
-4. **Every A0.1 finding has a discharged disposition** — repaired, or recorded with its reason. No
-   finding may be silently absent. *(**A0.1** is the sprint plan's instrumentation-and-experiment
-   audit — `DOCs/Plans/FOUR-WIRE-BUS-DECODER-SPRINT-PLAN.md` §2.1. Its findings and their
-   dispositions are in that section and on `DOCs/Plans/PUNCH-LIST.md`; you do not need to
-   re-derive them, only to confirm none is silently absent.)*
-5. **One warm-restart smoke cell** on the Edge socket: a seated card, a reset **without dropping the
-   rail**, confirming init still succeeds.
-   ⛔ **THIS CELL IS EXPLICITLY NON-EVIDENTIAL.** It exists only to catch the reorg dropping or
-   reordering the CMD12 quiesce that `initCard` carries. **A green here must NEVER be written up as
-   re-proving the startup-wedge fix.** That wedge is closed — all three cards proven post-fix.
-
-**LOAD:** the full suite on the agreed five-card set, **both normal and high-speed arms**, plus CRC
-counters.
-**HARVEST:** per-suite CRC counters, negotiated rates, and the eradication's timing price —
-`t_entry`/`t_exit` are **expected to move**, and that number feeds the 5.5 % bus-efficiency story.
-
-⛔ **PRE-REGISTERED STOP.** A suite that passed before the reorg and fails after **has found a real
-behavioural change** — meaning something classified as instrumentation was not. **That is a STOP and
-a hand-back, not a fix-forward.** Do not diagnose past it; capture and cross custody.
-
-### STEP B — certify routing and connection (task «#127», sprint plan §2.2)
-
-**Nothing below this is interpreted until it passes.** Every later gate assumes the wires are what we
-think they are.
-
-⛔ **NO CARD SEATED** — so the P2 may drive all four source pins as outputs with no contention.
-
-Drive a distinct, **prime** transition count on each source pin and read the mirrors. Pre-registered,
-exactly: **17 on P48, 23 on P49, 31 on P50, 41 on P51**, and **ZERO on every other channel.** A
-correct unique count on the correct pad cannot happen by accident, which is what separates every
-wiring failure mode by construction — a swap, an open, a short and a wrong-pad landing each produce a
-distinct signature.
-
-**LOAD:** all sixteen channels captured in 16-pin mode, so unexpected coupling anywhere across
-P48–P63 is visible rather than assumed absent.
-**HARVEST:** per-channel transition counts, and any nonzero reading on P52–P55.
-
-⭐ **The instrument for this is new and is `-D HARNESS_CONTINUITY`.** It runs with **no card seated**,
-takes no capture, performs **no card operation at all**, and drives **one pin at a time**, high and
-low, asserting that **only** the mapped landing pad follows. It tests all four stubs **including
-P58/MISO**, which is only possible with the socket empty. It carries a **hardware negative control on
-P54** — a pin with no mirror wire, which must move nothing — and its verdict function self-tests
-against nine hand-built vectors before it is pointed at hardware. If that self-test fails it refuses
-to run; report the self-test lines and disregard the run.
-
-⚠ Session 74's stub-transparency measurement was taken at **P55** and does **not** carry to P48–P51.
-
-**Create `DOCs/Research/BENCH-CERTIFICATION-RECORD.md`** as a new tracked artifact here. It is what a
-future re-certification compares against.
-
-### STEP C — certify the wires are NON-AFFECTING (task «#128», sprint plan §2.2)
-
-Four stubs are an **electrical** perturbation, which is why this is regression rather than a bespoke
-check — a bespoke check would test only what we thought to ask.
-
-⛔ There is **no pre-wire limb and none is needed** — the harness is already fitted, so a wires-out
-comparison would require unfitting it.
-
-Run the subset of the 29 suites that loads the bus hardest, in **BOTH arms — normal AND high-speed.**
-**LOAD:** both arms on **every** card in the agreed five-card set, not just the continuity control,
-because margin is per-card.
-**HARVEST:** per-suite CRC counters, negotiated rates, and **any suite whose DURATION moved** — a
-duration shift is a bus-behaviour signal that a pass/fail column hides.
-
-If it fails, take the variables in order: **the MISO stub first**, since it is the only one tapping a
-line the card drives.
-
-Append results to `DOCs/Research/BENCH-CERTIFICATION-RECORD.md`.
-
-## 7. Standing constraints — unchanged, and none of them is negotiable
-
-- ⛔ **NEVER configure P63. P62 is the debug TX.**
-- ⛔ **Card `$0000_0E2F`: NEVER FORMAT — and the axis really is FORMAT, not writing.**
-  Seating is permitted. **Writing is permitted and is in fact the measurement** — P1.3 and
-  P1.4-R provoke writes that must *fail*, and that failure is the result. Formatting is the
-  one destructive act, because the card's on-disk state IS the evidence and cannot be recreated.
-  *(An earlier draft of this line said "read-only", which is narrower than the standing rule.)*
-- ⛔ **Kingston 2 GB: never seat** — it heats.
-- ⭐ Stephen's format grant (2026-08-26, catalog cards, `$0000_0E2F` excluded) was **never exercised**
-  — do not read it as spent, and do not read it as wider than it is.
-- ⛔ **A card that is not the named card is a hard stop.** Do not substitute. Ask.
-- ⛔ **Never edit `src/` or `diagnostic-tests/`.** `run_test.sh` recompiles per suite.
-- Harness: `P58→P48, P59→P49, P60→P50, P61→P51`, 100 Ω at source, capture base 48. **Already wired.**
-
-## 8. One thing that is genuinely new and worth knowing
-
-**Nothing has ever been captured through the four stubs.** Base 48 exists in the instrument's history
-only as `WRONG_BASE` — the deliberate-failure control. Every log mentioning base 48 before today is
-that control firing correctly. Sessions 81–88 certified the **one-wire** rig at base 56 with a single
-jumper at P57; routing gates 1, 2 and 4 passed **there**, and gates 3, 6, 7 and 8 were **never run**.
-
-Step B is therefore genuinely outstanding — but it is **cheaper than its estimate**, because it
-extends a passing gate to four channels rather than building one from nothing.
+- **The CMD8 real-card CRC arm** — the one command a conformant card must reject
+  with checking still off, and the only test that measures the CARD rather than our
+  hook. Not built. On `PUNCH-LIST.md` as `CMD8-CRC-ARM`, owed before the catalog
+  scan is read as authoritative.
+- **C10, the write-error contract** — in progress in the container while you run.
+  It does not touch anything on this sheet.
+- **R5 `recoverToIdle()` and R6 ACMD22** — already punch-listed, untouched.
 
 ---
 
+## ▶ WHAT TO RUN — four steps, in order
 
+### STEP 0 — REFORMAT THE CARD FIRST. Stephen asked for this explicitly.
+
+No bench run has reformatted it since the sweep, so it is still carrying the
+FSInfo drift. Formatting is authorised on this card.
+
+```bash
+cd tools && ./run_regression.sh --reformat-only
+```
+
+**Report the result line.** If it does not report a clean format, STOP — every
+step below assumes a good baseline.
+
+### STEP 1 — THE RED-GREEN MATRIX. Five runs of ONE suite. This is the cheap step and it proves today's work.
+
+For each row: check out that commit's driver and test file, run the suite, restore.
+
+```bash
+# from the repo root, once per RED sha below
+git checkout <SHA> -- src/micro_sd_fat32_fs.spin2 src/regression-tests/SD_RT_crc_validation_tests.spin2
+cd tools && ./run_test.sh ../src/regression-tests/SD_RT_crc_validation_tests.spin2 -t 300
+cd .. && git checkout HEAD -- src/micro_sd_fat32_fs.spin2 src/regression-tests/SD_RT_crc_validation_tests.spin2
+```
+
+**PRE-REGISTERED — every commit is cumulative, so at each red state ONLY that
+step's tests fail and every earlier step's tests PASS. That cross-check is half
+the value of running all four.**
+
+| run | SHA | expected to FAIL | sub-checks failing |
+|---|---|---|---|
+| 1 | `46535bd` | tests 18, 19 | 18: 2 of 3. 19: 3 of 3 |
+| 2 | `9c8a274` | tests 23, 24, 25 | 23: 2 of 3. 24: 1 of 2. 25: 1 of 2 |
+| 3 | `e268362` | test 26 | 1 of 2, mount status `-22` `E_NOT_FAT32` |
+| 4 | `e1646e6` | tests 27, 29 | 27: 1 of 3 (`CC_CRC_SUPPORTED` still `$08`). 29: 1 of 3 (next command rejected) |
+| 5 | HEAD `25db225` | nothing | all green |
+
+⛔ **IF A RED RUN PASSES THE TEST IT WAS PREDICTED TO FAIL, STOP AND HAND BACK.**
+A test that has never been seen to fail is indistinguishable from one that cannot.
+
+⚠ **Test 28 is a GUARD, not a red-green — do not treat its result either way as a
+verdict.** It asks whether an aborted CMD18 stream demotes CMD23. Whether the OLD
+code demoted depends on the byte on the wire when the abort lands, and a CRC abort
+stops in the inter-block gap where that byte is probably `$FF` — in which case the
+old code took the other limb instead (no CMD12, CS dropped on a streaming card).
+**A failure at run 4 is real. A pass is not proof the defect was absent.**
+
+⚠ **Test 26 will visibly pause.** It forces the SPI-ceiling ladder to walk every
+half-period to 32. That is expected, not a hang.
+
+### STEP 2 — THE CONTROL. Full regression at HEAD, CRC checking still OFF by default.
+
+```bash
+cd tools && ./run_regression.sh
+```
+
+**This is what proves the shipping path is undisturbed.** Every fix above is on a
+path that only fires when something has already gone wrong, so a clean sweep here
+is the claim, not a formality.
+
+⛔ **If the four timeouts reappear, record WHICH suites and hand back.** Do not
+attribute them to the CRC work: there is still no before-limb, so "regression" is
+not established, only "not clean now". Step 3 is what would settle it.
+
+### STEP 3 — ONLY IF STEP 2 REPRODUCES THE TIMEOUTS. The before-limb that run 4 never had.
+
+Run the hung suites standalone against the driver as it stood BEFORE any CRC
+driver change (`455ed87` is the red-tests-only commit; its driver is the
+pre-sprint one):
+
+```bash
+git checkout 455ed87 -- src/micro_sd_fat32_fs.spin2
+cd tools
+./run_test.sh ../src/regression-tests/SD_RT_directory_tests.spin2 -t 180
+./run_test.sh ../src/regression-tests/SD_RT_dirhandle_tests.spin2 -t 180
+./run_test.sh ../src/regression-tests/SD_RT_multicog_tests.spin2 -t 180
+cd .. && git checkout HEAD -- src/micro_sd_fat32_fs.spin2
+```
+
+Then the same three at HEAD. **If they hang on BOTH, the CRC sprint is exonerated
+and this is the known unresolved hang. If they hang only at HEAD, we have a
+regression and the container needs to know tonight.**
+
+---
+
+## ❓ Open questions this run is trying to settle
+
+Stated as questions, not predictions.
+
+1. Does each red state actually fail where it was predicted to, and only there?
+2. With CRC checking off by default, is the shipping path undisturbed by nine
+   commits of change to the error paths?
+3. Are the four timeouts present on a driver that predates the CRC sprint?
+4. On this card, which limb did the OLD code take when an aborted CMD18 stream
+   reached the CMD23 branch? **Answerable only from run 4, and only from test 28's
+   own result**: a FAILURE there means the byte was a data byte and the old code
+   demoted CMD23; a PASS means the byte was `$FF` and it took the silent limb
+   instead. At HEAD the byte is deliberately never clocked, so `getLastCMD23Verify()`
+   reads its `$FF` default there and proves nothing.
+
+---
 
 
 ## ⭐ ENTRY BASELINE — the "before" limb of the four-wire sprint
