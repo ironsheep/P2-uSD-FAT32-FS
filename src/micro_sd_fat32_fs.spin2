@@ -606,15 +606,19 @@ CON ' SPI R1 response bit masks (SD Physical Layer Spec section 7.3.2.1)
 CON ' Data response token mask
   DATA_RESPONSE_MASK  = $1F
 
-CON ' Pre-computed CRC bytes for fixed-argument commands
-  CRC_CMD0    = $95
-  CRC_CMD8    = $87
-  CRC_CMD9    = $AF
-  CRC_CMD10   = $1B
-  CRC_CMD12   = $61
-  CRC_CMD55   = $65
-  CRC_ACMD51  = $55
-  CRC_NONE    = $FF                                                           ' CRC not validated in SPI mode after init
+CON ' Command CRC-7
+  ' Every command frame's CRC byte is computed by calcCommandCRC(op, arg). There
+  ' is deliberately NO table of per-command literals here. A literal is only ever
+  ' right for one argument, and the commands that carry most of the traffic -
+  ' CMD17, CMD18, CMD23, CMD24, CMD25, CMD32, CMD33 - carry an LBA that changes
+  ' on every call, so half the table could never exist. What did exist was a
+  ' table for the fixed-argument half that the frame builders never consulted:
+  ' CRC_CMD55 was defined, correct, and unreferenced while cmd() sent CMD8's
+  ' byte for CMD55, and CRC_ACMD51 held $55 - the CRC-7 of CMD17 with argument
+  ' zero - where ACMD51 needs $C7. One computation, called from every frame
+  ' builder, has no seam for that to happen in again.
+  CRC7_POLY_MSB  = $09                                                        ' x^7 + x^3 + 1, MSB-first, the x^7 term implicit
+  CRC7_FRAME_BITS = 40                                                        ' 5 frame bytes: $40|op, then the 32-bit argument
 
 CON ' CMD8 / ACMD41 / OCR constants
   CMD8_CHECK_PATTERN  = $000001AA                                             ' VHS=1, pattern=$AA
@@ -3226,6 +3230,28 @@ PUB debugCalcCRC16(pData, len) : crc
 '' @returns crc - 16-bit CRC-16-CCITT
 
   crc := calcCRC16(pData, len)
+
+PUB debugCalcCommandCRC(op, arg) : crcByte
+'' DIAGNOSTIC ONLY: compute the trailing byte of the SPI command frame for this
+'' op and argument, using the same routine every frame builder in the driver
+'' calls.
+''
+'' Exposed so the routine can be pinned on real hardware to vectors whose
+'' answers are published rather than ours: CMD0/0 -> $95 and CMD8/$1AA -> $87
+'' appear in the SD spec's own SPI initialization sequence, and CMD9, CMD10,
+'' CMD12 and CMD55 with argument zero -> $AF, $1B, $61, $65 appear in every
+'' reference implementation. ACMD51/0 -> $C7 is the value the driver used to get
+'' wrong. tools/test_cmd_crc.py checks the same vectors against an
+'' independently written CRC-7 in Python; this getter is what checks the PASM2
+'' the P2 actually executes.
+''
+'' Pure computation - no card access, no worker cog needed.
+''
+'' @param op - Command number (0-63)
+'' @param arg - 32-bit command argument
+'' @returns crcByte - The frame's trailing byte: (CRC-7 << 1) | 1
+
+  crcByte := calcCommandCRC(op, arg)
 
 PUB debugGetEffectiveSampleMode() : mode
 '' DIAGNOSTIC ONLY: return the actual MISO WXPIN value currently in use (the X
@@ -8326,6 +8352,70 @@ PRI calcCRC16(pData, len) : crc | idx, byteVal
         else
           crc := (crc << 1) & $FFFF
 
+PRI calcCommandCRC(op, arg) : crcByte | frame_hi, frame_lo, crc_acc, bit_ctr
+' Compute the trailing byte of a SPI command frame: CRC-7 over the five bytes
+' the frame carries, shifted up one place with the stop bit in bit 0.
+'
+' The frame on the wire is [$40 | op][arg 31:24][arg 23:16][arg 15:8][arg 7:0]
+' followed by this byte. The CRC is x^7 + x^3 + 1, MSB-first, initial value
+' zero, no final inversion - SD Physical Layer Spec section 4.5.
+'
+' WHY THIS IS COMPUTED RATHER THAN LOOKED UP. Half the commands the driver
+' issues carry an argument that changes on every call - CMD17, CMD18, CMD23,
+' CMD24, CMD25, CMD32 and CMD33 all carry an LBA or a count - so no table can
+' cover them, and those are exactly the commands that carry the traffic. A
+' table would therefore save work only on the initialization path, where it is
+' not needed, while leaving a seam between the table and the frame builders on
+' the path that matters. That seam is not hypothetical: it is what produced the
+' defect this routine replaces, where cmd() sent CMD8's CRC byte for every
+' command except CMD0.
+'
+' WHY INLINE PASM2 RATHER THAN SPIN2. The loop is 40 bit-steps. In Spin2
+' bytecode that is several hundred interpreted operations - tens of
+' microseconds, which at 400 kHz init clocking is a quarter of the time it
+' takes to shift the frame out and at 25 MHz is a double-digit percentage of a
+' sector transaction. As PASM2 it is 8 ALU instructions per bit at 2 clocks each
+' plus a 4-clock taken branch - 20 clocks a bit, 800 clocks for the frame, 2.3 us
+' at 350 MHz. A 512-byte payload at 25 MHz SCK is roughly 164 us, so this is
+' under 1.5% of a sector operation. These are instruction counts against
+' published per-instruction timings, not a bench measurement.
+'
+' THE SHIFT ARRANGEMENT. frame_hi holds the command byte in bits 7:0 and
+' frame_lo the argument. Each step shifts frame_lo left, rotates the bit that
+' left it into frame_hi from the right, and reads the frame bit that has just
+' been pushed out of frame_hi bit 7 into bit 8. frame_hi accumulates shifted
+' history above bit 8 which is never read, so no masking is needed inside the
+' loop.
+'
+' @param op - Command number (0-63), sent as $40 | op
+' @param arg - 32-bit command argument
+' @returns crcByte - The frame's trailing byte: (CRC-7 << 1) | 1
+' @local frame_hi - Command byte, shifted left one bit per step
+' @local frame_lo - Argument, shifted left one bit per step
+' @local crc_acc - 7-bit CRC accumulator
+' @local bit_ctr - Remaining bit steps
+
+  frame_hi := $40 | op
+  frame_lo := arg
+  ORG
+              MOV       crc_acc, #0
+              MOV       bit_ctr, #CRC7_FRAME_BITS
+
+.crcBit       SHL       frame_lo, #1            wc      ' C = argument bit leaving the low register
+              RCL       frame_hi, #1                    ' rotate it in; frame bit lands in bit 8
+              TESTB     frame_hi, #8            wc      ' C = the frame bit for this step
+        if_c  XOR       crc_acc, #$40                   ' fold it into bit 6 -> bit 6 is now the feedback
+              TESTB     crc_acc, #6             wc      ' C = feedback
+              SHL       crc_acc, #1
+        if_c  XOR       crc_acc, #CRC7_POLY_MSB
+              ZEROX     crc_acc, #6                     ' keep 7 bits
+              DJNZ      bit_ctr, #.crcBit
+
+              SHL       crc_acc, #1                     ' CRC-7 occupies bits 7:1 on the wire
+              OR        crc_acc, #1                     ' bit 0 is the frame's end bit, always 1
+              MOV       crcByte, crc_acc
+  END
+
 PRI sp_transfer(txData, bits) : rxData
 ' Smart pin SPI transfer (variable bits) - dispatches to 8-bit or 32-bit transfer.
 ' For now, only support 8-bit and 32-bit transfers.
@@ -8917,11 +9007,9 @@ PRI cmd(op,parm) : response | timeout, timed_out, r1_start_ms
   sp_transfer(-1,8)                                                                 '  required for certain cards (my 512MB and 32GB cards fail if not present)
   sp_transfer($40 | op,8)
   sp_transfer(parm,32)
+  sp_transfer(calcCommandCRC(op, parm),8)                                            '  CRC-7 of THIS frame, not a stand-in for another command's
   if op == CMD0
-    sp_transfer(CRC_CMD0,8)                                                         '  send CRC for cmd(0,0)
     DEBUG[CH_INIT]("      [cmd] After CMD0 sent, MISO=", udec_(pinr(miso)))
-  else
-    sp_transfer(CRC_CMD8,8)                                                         '  send CRC for cmd(8,$1AA)
   ' v1.5.3: GETMS-based deadline (was GETCT-based, overflowed at low sysclk)
   timed_out := false
   r1_start_ms := GETMS()
@@ -10092,7 +10180,7 @@ PRI sendStopTransmission() : status | resp, idx, timeout
   cmd12_pre_capture[2] := sp_transfer_8($00)
   cmd12_pre_capture[3] := sp_transfer_8($00)
   cmd12_pre_capture[4] := sp_transfer_8($00)
-  cmd12_pre_capture[5] := sp_transfer_8(CRC_CMD12)      ' CRC7 + stop bit for CMD12
+  cmd12_pre_capture[5] := sp_transfer_8(calcCommandCRC(CMD12, 0))  ' CRC7 + stop bit for CMD12
   cmd12_pre_capture[6] := sp_transfer_8($FF)            ' Stuff byte (required by spec)
 
   ' Capture raw byte stream for framing analysis, then find R1
@@ -10200,7 +10288,7 @@ PRI sendCmd13Transaction() : r1, status | idx, resp, timeout
   cmd13_pre_capture[2] := sp_transfer_8($00)
   cmd13_pre_capture[3] := sp_transfer_8($00)
   cmd13_pre_capture[4] := sp_transfer_8($00)
-  cmd13_pre_capture[5] := sp_transfer_8($FF)            '  CRC (don't care after init)
+  cmd13_pre_capture[5] := sp_transfer_8(calcCommandCRC(CMD13, 0))  '  CRC7 + stop bit for CMD13
 
   ' Capture raw byte stream and find R1 - skip bytes with bit 7 set (SD spec 7.3.2.1)
   ' v1.5.3: GETMS-based deadline (was GETCT-based, overflowed at low sysclk)
@@ -10627,7 +10715,7 @@ PRI transfer(txData,bits) : rxData | _cs, _mosi, _miso, _sck, delay
   if bits < 32                                          '  mask to requested bit count
     rxData &= (1 << bits) - 1                           '  (skip for 32 bits - mask would wrap)
 
-PRI fetchDataRegister(cmd_num, arg, crc_byte, p_buf, byte_count) : status | attempt
+PRI fetchDataRegister(cmd_num, arg, p_buf, byte_count) : status | attempt
 ' Register read WITH CRC validation - up to MAX_REG_CRC_ATTEMPTS transactions.
 '
 ' WHAT A REGISTER CRC MISMATCH SHOULD DO, and why it is not simply fatal. Until
@@ -10656,7 +10744,6 @@ PRI fetchDataRegister(cmd_num, arg, crc_byte, p_buf, byte_count) : status | atte
 '
 ' @param cmd_num - SD command number (e.g., CMD9, CMD10, CMD6)
 ' @param arg - 32-bit command argument (0 for most register reads)
-' @param crc_byte - Pre-computed CRC-7 byte for this command
 ' @param p_buf - Pointer to buffer to receive data
 ' @param byte_count - Number of data bytes to read (8, 16, or 64)
 ' @returns status - SUCCESS (0); E_TIMEOUT if no R1 or no data token arrived;
@@ -10665,7 +10752,7 @@ PRI fetchDataRegister(cmd_num, arg, crc_byte, p_buf, byte_count) : status | atte
 ' @local attempt - Transaction attempt counter
 
   repeat attempt from 1 TO MAX_REG_CRC_ATTEMPTS
-    status := fetchDataRegisterOnce(cmd_num, arg, crc_byte, p_buf, byte_count)
+    status := fetchDataRegisterOnce(cmd_num, arg, p_buf, byte_count)
     if status <> E_CRC_ERROR
       quit                                                                      ' success, or a failure no retry can help
     if attempt < MAX_REG_CRC_ATTEMPTS
@@ -10697,7 +10784,7 @@ PRI checkRegisterCRC(p_buf, byte_count, recv_crc, cmd_num) : status | calc_crc
   DEBUG[CH_IDENT]("  [checkRegisterCRC] CMD", udec_(cmd_num), " register CRC MISMATCH recv=", uhex_word_(recv_crc), " calc=", uhex_word_(calc_crc))
   status := E_CRC_ERROR
 
-PRI fetchDataRegisterOnce(cmd_num, arg, crc_byte, p_buf, byte_count) : status | timeout, idx, resp, recv_crc
+PRI fetchDataRegisterOnce(cmd_num, arg, p_buf, byte_count) : status | timeout, idx, resp, recv_crc
 ' ONE register read transaction - sends command, waits for R1 and $FE data token,
 ' reads byte_count bytes into p_buf, validates the 2-byte CRC, deselects card.
 ' Used by: fetchCSD (CMD9, 16 bytes), fetchCID (CMD10, 16 bytes), issueCMD6 (CMD6, 64 bytes),
@@ -10717,7 +10804,6 @@ PRI fetchDataRegisterOnce(cmd_num, arg, crc_byte, p_buf, byte_count) : status | 
 '
 ' @param cmd_num - SD command number (e.g., CMD9, CMD10, CMD6)
 ' @param arg - 32-bit command argument (0 for most register reads)
-' @param crc_byte - Pre-computed CRC-7 byte for this command
 ' @param p_buf - Pointer to buffer to receive data
 ' @param byte_count - Number of data bytes to read (8, 16, or 64)
 ' @returns status - SUCCESS (0); E_TIMEOUT if no R1 or no data token arrived;
@@ -10733,7 +10819,7 @@ PRI fetchDataRegisterOnce(cmd_num, arg, crc_byte, p_buf, byte_count) : status | 
   sp_transfer_8($FF)                                    '  required by some cards
   sp_transfer_8($40 | cmd_num)                          '  command byte
   sp_transfer(arg, 32)                                  '  32-bit argument
-  sp_transfer_8(crc_byte)                               '  CRC-7
+  sp_transfer_8(calcCommandCRC(cmd_num, arg))           '  CRC-7 of this exact frame
 
   ' Wait for R1 response - skip bytes with bit 7 set (SD spec 7.3.2.1)
   ' v1.5.3: GETMS-based deadlines (was GETCT-based, overflowed at low sysclk)
@@ -10791,7 +10877,7 @@ PRI fetchCSD(p_csd) : status
 ' @param p_csd - Pointer to 16-byte buffer to receive CSD data
 ' @returns status - SUCCESS (0), or the negative code from fetchDataRegister
 
-  status := fetchDataRegister(CMD9, 0, CRC_CMD9, p_csd, 16)
+  status := fetchDataRegister(CMD9, 0, p_csd, 16)
 
 PRI fetchCID(p_cid) : status
 ' Read CID register using CMD10 - reads 16-byte Card Identification register.
@@ -10801,7 +10887,7 @@ PRI fetchCID(p_cid) : status
 ' @param p_cid - Pointer to 16-byte buffer to receive CID data
 ' @returns status - SUCCESS (0), or the negative code from fetchDataRegister
 
-  status := fetchDataRegister(CMD10, 0, CRC_CMD10, p_cid, 16)
+  status := fetchDataRegister(CMD10, 0, p_cid, 16)
 
 PRI parseTransSpeed(p_csd) : speed_hz | tran_speed, time_val, mult_val
 ' Parse TRAN_SPEED from CSD register - returns max transfer speed in Hz.
@@ -11116,7 +11202,7 @@ PRI issueCMD6(arg, p_status) : status
 ' @param p_status - Pointer to 64-byte buffer to receive status
 ' @returns status - SUCCESS (0), or the negative code from fetchDataRegister
 
-  status := fetchDataRegister(CMD6, arg, CRC_NONE, p_status, 64)
+  status := fetchDataRegister(CMD6, arg, p_status, 64)
 
 PRI probeHighSpeed() : status | scr[2], cmd6_status[16], sd_spec
 ' Ask the card whether it supports high-speed mode - queries SCR and function group 1.
@@ -11245,7 +11331,7 @@ PRI fetchSCR(p_scr) : status | resp
     DEBUG[CH_STATUS]("  [fetchSCR] CMD55 error response: ", uhex_byte_(resp))
     status := E_BAD_RESPONSE
   else
-    status := fetchDataRegister(ACMD51, 0, CRC_ACMD51, p_scr, 8)
+    status := fetchDataRegister(ACMD51, 0, p_scr, 8)
 
 PRI fetchSDStatus(p_buf) : status | resp
 ' Read SD Status register using ACMD13 - reads 64-byte SD Status.
@@ -11266,7 +11352,7 @@ PRI fetchSDStatus(p_buf) : status | resp
     DEBUG[CH_STATUS]("  [fetchSDStatus] CMD55 error response: ", uhex_byte_(resp))
     status := E_BAD_RESPONSE
   else
-    status := fetchDataRegister(CMD13, 0, CRC_NONE, p_buf, 64)
+    status := fetchDataRegister(CMD13, 0, p_buf, 64)
 
 #ifdef SD_INCLUDE_DEBUG
 

@@ -114,6 +114,18 @@ behave alike, and high-speed mode can be left without stranding the card.
 
 ### Bug Fixes
 
+- **Every command now carries its own CRC.** The driver sent one particular
+  command's CRC byte — CMD8's — on every command it issued except CMD0. Cards
+  ignore that field in SPI mode unless the host turns checking on with CMD59,
+  which this driver does not do, so no card has rejected a command because of it.
+  It matters in one situation: a card left with command CRC checking enabled by
+  whatever ran before this driver — a bootloader, or another driver sharing the
+  board — rejects every command whose CRC is wrong, and it reports the rejection
+  in a status bit the driver treats as stale rather than as an error, so the
+  failure would have surfaced as unexplained I/O errors rather than as a CRC
+  problem. Each command frame now carries the CRC computed for that command and
+  that argument.
+
 - **Leaving high-speed mode no longer strands the card.** The CMD6 high-speed
   switch is sticky at the card: a host that lowered its clock without switching the
   card back left the two running on different timings, and every subsequent

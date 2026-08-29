@@ -34,7 +34,7 @@ Automated regression test suite for the P2 SD Card Driver. All tests execute on 
 | **CRC Diagnostic Tests** | CRC counters, validation toggle, CMD13 diagnostics | 14 |
 | **Error Handling Tests** | Error conditions, invalid handles, dir handle type mismatch, rename edge cases | 19 |
 | **Error Injection Tests** | Targeted fault injection: named-LBA read/write failure, nth-write failure, one-shot vs sticky, clean disarm; failure paths turned back on the driver (primitive reporting, Tier-1 corruption, search failure, short counts); background flush reporting (slow: waits out idle windows); sync/freeSpace/stop status propagation; directory-extend true error codes | 36 |
-| **CRC Validation Tests** | CRC error injection hooks, forced read/write CRC errors, hook state management | 6 |
+| **CRC Validation Tests** | CRC error injection hooks, forced read/write CRC errors, hook state management, multi-block CRC mismatch reporting, register CRC validation and retry, init-time probe CRC, command CRC-7 published vectors | 13 |
 | **Recovery Tests** | Recovery after read/write errors, CRC counter verification, remount recovery, handle isolation | 7 |
 | **FIFO Tests** | String FIFO (isp_string_fifo) inter-cog communication | 21 |
 | **Cog CWD Tests** | Per-cog working directory isolation, multi-cog CWD independence | 5 |
@@ -45,8 +45,8 @@ Automated regression test suite for the P2 SD Card Driver. All tests execute on 
 | **FAT Chain Tests** | Cross-boundary overwrite follows the FAT chain; mid-sector append preserves leading bytes | 2 |
 | **Write Integrity Tests** | Content written is content stored: byte-level verification against an independently generated pattern across sector boundaries (511/512/513, 1023/1024/1025), cluster boundaries derived from `clusterBytes()` at run time, three files written interleaved, and a raw multi-block round-trip that bypasses the file layer. Classifies a mismatch as SHIFTED-LATE / SHIFTED-EARLY / OTHER so a write-phase fault is named on sight | 13 |
 | **v1.8.0 Contract Tests** | API contract surface introduced in v1.8.0 | 17 |
-| | **Additional Total** | **256** |
-| | **Grand Total (29 suites)** | **590** |
+| | **Additional Total** | **263** |
+| | **Grand Total (29 suites)** | **597** |
 
 > ⚠ **590 IS STALE AND KNOWINGLY SO.** It predates `SD_RT_v180_contract_tests` (17) and the
 > `TX Phase-Cliff Rule` group added to the speed suite (4). It is left as a **parseable number**

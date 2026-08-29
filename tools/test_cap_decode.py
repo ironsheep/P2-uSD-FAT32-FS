@@ -183,10 +183,13 @@ def _run():
           any("NOT sysclks" in note for note in result.notes),
           str(result.notes))
 
-    # --- the expected disagreement, which is NOT a decoder defect ----------
-    # This driver sends a fixed CRC byte on every command but CMD0, so a real
-    # CMD17 frame carries a CRC-7 that is wrong for it. The card ignores the
-    # field in SPI mode. The decoder must report the mismatch and parse on.
+    # --- a wrong command CRC must be reported, not swallowed ---------------
+    # $87 is CMD8's byte, and it is what the driver sent on every command but
+    # CMD0 until 2026-08-29 -- so this is what every archived capture of a CMD17
+    # frame carries, and what a genuine bus error would look like on a capture
+    # taken since. The card ignores the field in SPI mode either way, so the
+    # decoder is the only thing that can see it: it must report the mismatch,
+    # name the byte the frame should have carried, and still parse the payload.
     driver_like = synth.synth_read(synth.Config(command_crc=0x87))
     result = decode.decode_file(write("driver_crc.cap", driver_like))
     txn = result.read_transactions()[0]

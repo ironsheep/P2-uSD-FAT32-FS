@@ -1,0 +1,486 @@
+#!/usr/bin/env python3
+"""Cross-check the driver's command CRC-7 against the decoder's, with no card.
+
+WHAT THIS IS FOR. Until 2026-08-29 the driver sent CRC_CMD8 = $87 -- the correct
+byte for CMD8 with argument $1AA and for nothing else -- as the CRC byte of every
+command except CMD0. That is legal while CRC checking is off, and no card ever
+complained, so nothing in the tree could see it. It became visible only because
+cap_decode.py verifies CRC-7 independently and reported every real capture as
+crc7_ok=False. This module turns that accident into a standing check.
+
+THE TWO IMPLEMENTATIONS. cap_synth.crc7_command() is a byte-at-a-time CRC-7
+written in Python against the SD spec and pinned by test_cap_synth.py to six
+published frame bytes. The driver's calcCommandCRC() is a 40-step bit loop
+written in PASM2. They were written independently, from the spec, in different
+languages. Agreement between them over every command the driver can issue is
+real verification; agreement of either with itself is not.
+
+HOW THE DRIVER SIDE IS OBTAINED, and its one honest limit. This module does not
+re-type the driver's algorithm. It EXTRACTS the ORG..END block from
+src/micro_sd_fat32_fs.spin2 and executes it in a small PASM2 interpreter that
+implements exactly the nine instructions the block uses, with the operand and
+flag semantics the P2 documentation states. So an edit to the shipped
+instructions is exercised here.
+
+    What this DOES cover: the instruction sequence, the operands, the
+    conditionals, the loop count, the polynomial, the frame layout, and the
+    stop bit.
+
+    What it does NOT cover: that pnut-ts encodes those mnemonics as documented,
+    and that P2 silicon executes them as documented. Nothing in a container can
+    cover that. sd.debugCalcCommandCRC() exists so the regression suite pins the
+    same vectors on hardware; that is the limb this one cannot reach.
+
+Run:  python3 tools/test_cmd_crc.py
+"""
+
+import os
+import random
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import cap_synth as synth  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DRIVER = os.path.join(ROOT, "src", "micro_sd_fat32_fs.spin2")
+
+MASK32 = 0xFFFFFFFF
+
+PASSED = []
+FAILED = []
+
+
+def check(name, condition, detail=""):
+    if condition:
+        PASSED.append(name)
+    else:
+        FAILED.append((name, detail))
+
+
+# ---------------------------------------------------------------------------
+# Reading the driver source
+# ---------------------------------------------------------------------------
+
+def driver_source():
+    with open(DRIVER, encoding="utf-8") as handle:
+        return handle.read()
+
+
+def spin_number(text):
+    """Evaluate a Spin2 integer literal: $hex, %bin, or decimal, with _ allowed."""
+    text = text.strip().replace("_", "")
+    if text.startswith("$"):
+        return int(text[1:], 16)
+    if text.startswith("%%"):
+        return int(text[2:], 4)
+    if text.startswith("%"):
+        return int(text[1:], 2)
+    return int(text, 10)
+
+
+def strip_comments(source):
+    """Drop Spin2 line comments so identifier searches see code only."""
+    out = []
+    for line in source.splitlines():
+        text = line.split("'", 1)[0]
+        out.append(text)
+    return "\n".join(out)
+
+
+def con_symbols(source):
+    """Collect simple `NAME = literal` CON entries the PASM block may reference."""
+    out = {}
+    for line in source.splitlines():
+        body = line.split("'", 1)[0]
+        match = re.match(r"\s{2,}([A-Za-z_]\w*)\s*=\s*([$%\w]+)\s*$", body)
+        if match:
+            try:
+                out[match.group(1)] = spin_number(match.group(2))
+            except ValueError:
+                pass
+    return out
+
+
+def command_opcodes(source):
+    """The driver's own CMDnn / ACMDnn opcode constants."""
+    out = {}
+    for name, value in con_symbols(source).items():
+        if re.fullmatch(r"A?CMD\d+", name):
+            out[name] = value
+    return out
+
+
+def extract_org_block(source, method):
+    """Return the lines between ORG and END inside the named method."""
+    lines = source.splitlines()
+    start = None
+    for idx, line in enumerate(lines):
+        if line.startswith("PRI " + method) or line.startswith("PUB " + method):
+            start = idx
+            break
+    if start is None:
+        return None, None
+    setup = []
+    body = None
+    for line in lines[start + 1:]:
+        stripped = line.strip()
+        if stripped == "ORG":
+            body = []
+            continue
+        if body is None:
+            if stripped and not stripped.startswith("'"):
+                setup.append(stripped)
+            continue
+        if stripped == "END":
+            return setup, body
+        body.append(line)
+    return setup, None
+
+
+# ---------------------------------------------------------------------------
+# A PASM2 interpreter covering exactly the instructions calcCommandCRC uses
+# ---------------------------------------------------------------------------
+
+class PasmError(Exception):
+    pass
+
+
+def parse_pasm(lines, symbols):
+    """Parse the ORG block into (label, cond, mnemonic, operands, effects)."""
+    program = []
+    labels = {}
+    for raw in lines:
+        text = raw.split("'", 1)[0].rstrip()
+        if not text.strip():
+            continue
+        label = None
+        if text.startswith(".") or (text[:1] not in (" ", "\t")):
+            label = text.split()[0]
+            text = text[len(label):]
+        tokens = text.split()
+        if not tokens:
+            if label:
+                labels[label] = len(program)
+            continue
+        cond = None
+        if tokens[0].lower().startswith("if_"):
+            cond = tokens.pop(0).lower()
+        mnemonic = tokens.pop(0).upper()
+        effects = []
+        while tokens and tokens[-1].lower() in ("wc", "wz", "wcz"):
+            effects.append(tokens.pop().lower())
+        operands = [item.strip() for item in " ".join(tokens).split(",") if item.strip()]
+        if label:
+            labels[label] = len(program)
+        program.append((cond, mnemonic, operands, effects))
+    return program, labels
+
+
+def operand_value(text, regs, symbols, labels):
+    if text.startswith("#"):
+        text = text[1:]
+        if text in labels:
+            return labels[text]
+        if text in symbols:
+            return symbols[text]
+        return spin_number(text)
+    if text in regs:
+        return regs[text]
+    raise PasmError("unknown operand %r" % text)
+
+
+def run_pasm(program, labels, symbols, regs):
+    """Execute the block. regs is mutated; returns it."""
+    carry = 0
+    pc = 0
+    steps = 0
+    while pc < len(program):
+        steps += 1
+        if steps > 2000:
+            raise PasmError("interpreter step limit -- the block did not terminate")
+        cond, mnemonic, operands, effects = program[pc]
+        pc += 1
+        if cond == "if_c" and not carry:
+            continue
+        if cond == "if_nc" and carry:
+            continue
+        if cond not in (None, "if_c", "if_nc"):
+            raise PasmError("unsupported condition %r" % cond)
+        dest = operands[0]
+        if dest not in regs:
+            raise PasmError("write to unknown register %r" % dest)
+        src = operand_value(operands[1], regs, symbols, labels) if len(operands) > 1 else 0
+        value = regs[dest]
+
+        if mnemonic == "MOV":
+            regs[dest] = src & MASK32
+        elif mnemonic == "OR":
+            regs[dest] = (value | src) & MASK32
+        elif mnemonic == "XOR":
+            regs[dest] = (value ^ src) & MASK32
+        elif mnemonic == "SHL":
+            shift = src & 31
+            out = (value >> (32 - shift)) & 1 if shift else (value >> 31) & 1
+            regs[dest] = (value << shift) & MASK32
+            if "wc" in effects or "wcz" in effects:
+                carry = out
+        elif mnemonic == "RCL":
+            shift = src & 31
+            out = (value >> (32 - shift)) & 1 if shift else (value >> 31) & 1
+            fill = (1 << shift) - 1 if carry else 0
+            regs[dest] = ((value << shift) | fill) & MASK32
+            if "wc" in effects or "wcz" in effects:
+                carry = out
+        elif mnemonic == "ZEROX":
+            regs[dest] = value & ((1 << ((src & 31) + 1)) - 1)
+            if "wc" in effects or "wcz" in effects:
+                carry = (regs[dest] >> 31) & 1
+        elif mnemonic == "TESTB":
+            bit = (value >> (src & 31)) & 1
+            if "wc" in effects or "wcz" in effects:
+                carry = bit
+        elif mnemonic == "DJNZ":
+            regs[dest] = (value - 1) & MASK32
+            if regs[dest] != 0:
+                pc = src
+        else:
+            raise PasmError("unsupported mnemonic %r" % mnemonic)
+    return regs
+
+
+def make_driver_crc(source):
+    """Return a callable (op, arg) -> wire byte, driven by the shipped PASM."""
+    setup, body = extract_org_block(source, "calcCommandCRC")
+    if body is None:
+        raise PasmError("calcCommandCRC has no ORG..END block")
+    symbols = con_symbols(source)
+    program, labels = parse_pasm(body, symbols)
+
+    # The two Spin2 lines above ORG are the frame layout, so they are pinned by
+    # text rather than re-implemented silently: change the layout and this fails.
+    expect_setup = ["frame_hi := $40 | op", "frame_lo := arg"]
+    if setup != expect_setup:
+        raise PasmError("frame setup changed: %r" % (setup,))
+
+    def crc(op, arg):
+        regs = {"frame_hi": (0x40 | op) & MASK32, "frame_lo": arg & MASK32,
+                "crc_acc": 0, "bit_ctr": 0, "crcByte": 0, "op": op, "arg": arg}
+        run_pasm(program, labels, symbols, regs)
+        return regs["crcByte"]
+
+    return crc, program, symbols
+
+
+# ---------------------------------------------------------------------------
+# What the decoder says the byte should be
+# ---------------------------------------------------------------------------
+
+def reference_crc(op, arg):
+    frame = bytes([0x40 | op,
+                   (arg >> 24) & 0xFF, (arg >> 16) & 0xFF,
+                   (arg >> 8) & 0xFF, arg & 0xFF])
+    return (synth.crc7_command(frame) << 1) | 1
+
+
+# ---------------------------------------------------------------------------
+# Every command frame the driver can put on the wire
+# ---------------------------------------------------------------------------
+
+CALL_PATTERNS = [
+    # (regex, opcode group, argument group, what emits the frame)
+    (re.compile(r"(?<![A-Za-z_])cmd\(\s*(A?CMD\d+)\s*,\s*([^)]*)\)"), 1, 2, "cmd()"),
+    (re.compile(r"calcCommandCRC\(\s*(A?CMD\d+)\s*,\s*([^)]*)\)"), 1, 2, "hand-built frame"),
+    (re.compile(r"fetchDataRegister\(\s*(A?CMD\d+)\s*,\s*([^,]*),"), 1, 2, "fetchDataRegister()"),
+]
+
+
+def literal_argument(text, symbols):
+    """Return the argument's value if it is a compile-time constant, else None."""
+    text = text.strip()
+    if not text:
+        return None
+    if text in symbols:
+        return symbols[text] & MASK32
+    try:
+        return spin_number(text) & MASK32
+    except ValueError:
+        return None
+
+
+def command_inventory(source):
+    """Every (opcode name, opcode, argument text, argument value, site) pair."""
+    symbols = con_symbols(source)
+    opcodes = command_opcodes(source)
+    out = []
+    for line in source.splitlines():
+        body = line.split("'", 1)[0]
+        if body.lstrip().startswith("'"):
+            continue
+        for pattern, op_group, arg_group, site in CALL_PATTERNS:
+            for match in pattern.finditer(body):
+                name = match.group(op_group)
+                if name not in opcodes:
+                    continue
+                arg_text = match.group(arg_group)
+                out.append((name, opcodes[name], arg_text.strip(),
+                            literal_argument(arg_text, symbols), site))
+    return out
+
+
+# ---------------------------------------------------------------------------
+
+def main():
+    source = driver_source()
+    opcodes = command_opcodes(source)
+
+    # --- the algorithm, two implementations, exhaustive over opcode ---------
+    try:
+        driver_crc, program, symbols = make_driver_crc(source)
+        check("calcCommandCRC's ORG block extracts and parses", True)
+    except PasmError as exc:
+        check("calcCommandCRC's ORG block extracts and parses", False, str(exc))
+        for name in PASSED:
+            print("  PASS  %s" % name)
+        for name, why in FAILED:
+            print("  FAIL  %s -- %s" % (name, why))
+        print("\n%d passed, %d failed" % (len(PASSED), len(FAILED)))
+        return 1
+
+    check("the polynomial the block folds with is x^7+x^3+1",
+          symbols.get("CRC7_POLY_MSB") == 0x09,
+          "CRC7_POLY_MSB=%r" % symbols.get("CRC7_POLY_MSB"))
+    check("the block walks all 40 frame bits",
+          symbols.get("CRC7_FRAME_BITS") == 40,
+          "CRC7_FRAME_BITS=%r" % symbols.get("CRC7_FRAME_BITS"))
+
+    rng = random.Random(20260829)
+    args = [0, 1, 2, 0x1AA, 512, 0x200, 0xFFFFFFFF, 0x80000000, 0x40000000,
+            0x7FFFFFFF, 0xAAAAAAAA, 0x55555555]
+    args += [rng.getrandbits(32) for _ in range(120)]
+    args += [rng.getrandbits(24) for _ in range(40)]
+
+    bad = []
+    for op in range(64):
+        for arg in args:
+            got = driver_crc(op, arg)
+            want = reference_crc(op, arg)
+            if got != want:
+                bad.append((op, arg, got, want))
+    check("the shipped PASM agrees with the decoder over 64 opcodes x %d arguments"
+          % len(args), not bad,
+          "first of %d: CMD%d arg %08X gave %02X, decoder says %02X"
+          % ((len(bad),) + bad[0]) if bad else "")
+
+    # --- the block's own output shape --------------------------------------
+    check("every byte the block produces carries the frame end bit",
+          all(driver_crc(op, arg) & 1 for op in range(64) for arg in args[:12]))
+    check("every byte the block produces fits in eight bits",
+          all(driver_crc(op, arg) <= 0xFF for op in range(64) for arg in args[:12]))
+
+    # --- the published vectors, straight through the driver's own PASM -----
+    # Five are the constants the driver used to store; the sixth, ACMD51, is the
+    # one it stored WRONG. None of these six values originates in this file.
+    published = [("CMD0", 0, 0, 0x95), ("CMD8", 8, 0x1AA, 0x87),
+                 ("CMD9", 9, 0, 0xAF), ("CMD10", 10, 0, 0x1B),
+                 ("CMD12", 12, 0, 0x61), ("CMD55", 55, 0, 0x65),
+                 ("ACMD51", 51, 0, 0xC7)]
+    for label, op, arg, want in published:
+        check("the driver computes the published %s byte" % label,
+              driver_crc(op, arg) == want,
+              "got %02X, want %02X" % (driver_crc(op, arg), want))
+
+    # --- the NEGATIVE limb: the old byte must be wrong wherever it was used --
+    # A check that only ever sees agreement cannot tell a working comparison
+    # from an inverted one. $87 was sent for every command but CMD0; it is
+    # correct for exactly one frame in the driver's whole repertoire.
+    wrong_for_87 = [name for name, op, arg, value, _ in command_inventory(source)
+                    if value is not None and reference_crc(op, value) != 0x87]
+    check("$87 is the wrong byte for every fixed-argument command but CMD8",
+          len(wrong_for_87) >= 8 and "CMD8" not in wrong_for_87,
+          "wrong for %s" % sorted(set(wrong_for_87)))
+    check("$55 -- the byte the driver stored for ACMD51 -- belongs to CMD17/0",
+          reference_crc(17, 0) == 0x55 and reference_crc(51, 0) != 0x55)
+    check("$FF -- the byte the register path used to send -- is no issued frame's",
+          all(reference_crc(op, value) != 0xFF
+              for _, op, _, value, _ in command_inventory(source)
+              if value is not None))
+
+    # --- every frame builder in the driver, and nothing left holding a literal
+    inventory = command_inventory(source)
+    check("the command inventory found every frame builder",
+          len(inventory) >= 20, "found %d sites" % len(inventory))
+
+    issued = sorted({name for name, _, _, _, _ in inventory})
+    expected_issued = ["ACMD41", "ACMD51", "CMD0", "CMD10", "CMD12", "CMD13",
+                       "CMD16", "CMD17", "CMD18", "CMD23", "CMD24", "CMD25",
+                       "CMD32", "CMD33", "CMD38", "CMD55", "CMD58", "CMD6",
+                       "CMD8", "CMD9"]
+    check("every command the driver issues is accounted for",
+          issued == sorted(expected_issued),
+          "issued %s" % issued)
+
+    mismatched = []
+    for name, op, arg_text, value, site in inventory:
+        if value is None:
+            continue
+        if driver_crc(op, value) != reference_crc(op, value):
+            mismatched.append((name, arg_text, site))
+    check("every fixed-argument frame the driver issues matches the decoder",
+          not mismatched, "%s" % mismatched)
+
+    variable = sorted({name for name, _, _, value, _ in inventory if value is None})
+    check("the variable-argument commands are the ones a table could not cover",
+          variable == ["ACMD41", "CMD17", "CMD18", "CMD23", "CMD24", "CMD25",
+                       "CMD32", "CMD33", "CMD6"],
+          "variable: %s" % variable)
+
+    for name in variable:
+        op = opcodes[name]
+        agree = all(driver_crc(op, arg) == reference_crc(op, arg) for arg in args)
+        check("%s agrees with the decoder across every argument tried" % name, agree)
+
+    # --- the drift guard ---------------------------------------------------
+    check("no per-command CRC literal table has come back",
+          not re.search(r"^\s+CRC_A?CMD\d+\s*=", source, re.M),
+          "a CRC_CMDnn constant is defined again")
+    check("nothing references a stored per-command CRC any more",
+          not re.search(r"(?<![A-Za-z_])CRC_(A?CMD\d+|NONE)(?![A-Za-z_])",
+                        strip_comments(source)),
+          "a CRC_CMDnn / CRC_NONE reference survives in code")
+    # The driver shifts a command's CRC byte out in exactly four places. Each is
+    # named here, so adding a fifth without routing it through calcCommandCRC
+    # fails this rather than passing unnoticed.
+    frame_builders = [
+        "sp_transfer(calcCommandCRC(op, parm),8)",
+        "cmd12_pre_capture[5] := sp_transfer_8(calcCommandCRC(CMD12, 0))",
+        "cmd13_pre_capture[5] := sp_transfer_8(calcCommandCRC(CMD13, 0))",
+        "sp_transfer_8(calcCommandCRC(cmd_num, arg))"]
+    for builder in frame_builders:
+        check("frame builder computes its own CRC: %s" % builder.split("(")[0],
+              builder in source, builder)
+    calls = [line for line in strip_comments(source).splitlines()
+             if re.search(r"(?<![A-Za-z_])calcCommandCRC\(", line)
+             and not line.startswith("PRI ")]
+    check("exactly the four frame builders and the diagnostic getter call it",
+          len(calls) == 5, "found %d calls: %s" % (len(calls), calls))
+    check("cmd() sends the CRC of the frame it is building",
+          "sp_transfer(calcCommandCRC(op, parm),8)" in source)
+    check("the register path computes its own CRC rather than taking one",
+          "crc_byte" not in source and
+          "sp_transfer_8(calcCommandCRC(cmd_num, arg))" in source)
+    check("the hardware limb exists and calls the same routine",
+          "PUB debugCalcCommandCRC(op, arg) : crcByte" in source and
+          "crcByte := calcCommandCRC(op, arg)" in source)
+
+    for name in PASSED:
+        print("  PASS  %s" % name)
+    for name, why in FAILED:
+        print("  FAIL  %s -- %s" % (name, why))
+    print("\n%d passed, %d failed" % (len(PASSED), len(FAILED)))
+    return 1 if FAILED else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

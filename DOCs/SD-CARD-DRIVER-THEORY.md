@@ -737,6 +737,45 @@ PRI calcDataCRC(pData, len) : crc | raw
 
 Match/mismatch counters and the `setCRCValidation()` toggle are available via `SD_INCLUDE_DEBUG` (see Conditional Compilation).
 
+## Command CRC-7
+
+Every command frame ends with a byte carrying a 7-bit CRC over the five bytes
+before it — `[$40 | op]` and the 32-bit argument — shifted up one place with the
+frame's end bit in bit 0. The polynomial is x⁷ + x³ + 1, MSB-first, initial value
+zero, no final inversion.
+
+`calcCommandCRC(op, arg)` computes it, in inline PASM2, and **every frame builder
+in the driver calls it** — `cmd()`, the two hand-built frames in
+`sendStopTransmission()` and the CMD13 capture path, and `fetchDataRegisterOnce()`.
+There is deliberately no table of per-command literals. Half the commands the
+driver issues carry an argument that changes on every call (CMD17, CMD18, CMD23,
+CMD24, CMD25, CMD32, CMD33), so no table could cover them, and those are the
+commands that carry the traffic. A table would save work only on the
+initialization path, where it is not needed, while leaving a seam between the
+table and the frame builders on the path where it is.
+
+That seam is not hypothetical. Until 2026-08-29 the driver sent `CRC_CMD8 = $87`
+— the correct byte for CMD8 with argument `$1AA` and for no other frame — as the
+CRC byte of every command except CMD0, while a correct-but-unreferenced
+`CRC_CMD55` sat beside it in the same `CON` block.
+
+**This is legal, and it changes nothing a card can observe today.** In SPI mode
+the command CRC is a don't-care unless the host enables checking with CMD59,
+which this driver does not send; the two frames the spec makes mandatory (CMD0
+and CMD8) were both already correct. What changes is that the field now carries
+information: a bus capture decoded with `tools/cap_decode.py` verifies CRC-7
+independently, so `crc7_ok=False` on a command frame is now evidence rather than
+the expected reading.
+
+The routine costs 8 ALU instructions per bit at 2 clocks each plus a 4-clock
+taken branch — 20 clocks a bit, 800 clocks for the frame, 2.3 µs at 350 MHz —
+against roughly 164 µs of payload for a 512-byte transfer at 25 MHz SCK.
+
+`tools/test_cmd_crc.py` extracts the shipped PASM2 block and runs it against an
+independently written CRC-7 in Python over every command the driver can issue;
+`debugCalcCommandCRC()` (under `SD_INCLUDE_DEBUG`) is what pins the same vectors
+on real silicon in `SD_RT_crc_validation_tests`.
+
 ## Cluster Allocation
 
 ### Next-Fit Strategy

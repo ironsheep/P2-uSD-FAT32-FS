@@ -16,6 +16,7 @@
 ''   - setTestFailSector(lba, TF_READ) - Fail one named LBA, single- OR multi-block
 ''   - setTestForceRegisterCrcError(count) - Corrupt N received register CRCs
 ''   - setTestForceProbeCrcMismatch(on) - Force the init-time probe's mismatch arm
+''   - debugCalcCommandCRC(op, arg) - The command CRC-7 every frame builder uses
 ''   - getTestErrorCount() - Count of injected errors triggered
 ''   - clearTestErrors() - Reset all injection state
 ''
@@ -26,6 +27,7 @@
 ''   - Multi-Block Read CRC (CMD18 mismatch is reported, not counted as read)
 ''   - Register CRC (CSD/CID/SCR/CMD6/SD Status validation and its retry)
 ''   - Init-Time Probe CRC (a failed probe must not leave sector 0 cached)
+''   - Command CRC-7 (the byte cmd() appends is this frame's, not CMD8's)
 ''
 '' =================================================================================================
 
@@ -436,6 +438,39 @@ PUB go() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, retryA
     if status <> 0
         sd.unmount()
         sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+
+    ' ======================================================================
+    ' TEST GROUP: Command CRC-7
+    ' ======================================================================
+    utils.startTestGroup(@"Command CRC-7")
+
+    ' Test 13: pin the command CRC-7 to bytes published outside this project.
+    '
+    ' Until 2026-08-29 cmd() sent $87 -- the correct byte for CMD8 with argument
+    ' $1AA and for no other frame -- as the CRC byte of every command except
+    ' CMD0. Nothing could see it, because the card ignores the field while CRC
+    ' checking is off and no test could reach the byte. calcCommandCRC() now
+    ' computes every frame's own byte, and this is where the PASM2 that does it
+    ' meets real silicon: tools/test_cmd_crc.py checks the same vectors against
+    ' an independently written CRC-7 in Python, but nothing in a container can
+    ' say that pnut-ts encoded those mnemonics as documented or that the P2
+    ' executed them as documented.
+    '
+    ' CMD0/0 -> $95 and CMD8/$1AA -> $87 are in the SD spec's own SPI
+    ' initialization sequence. CMD9, CMD10, CMD12 and CMD55 with argument zero
+    ' appear in every reference implementation. ACMD51/0 -> $C7 is the one the
+    ' driver stored wrong: it held $55, which is the CRC-7 of CMD17 with
+    ' argument zero.
+    utils.startTest(@"Command CRC-7 matches published frame bytes")
+    utils.setCheckCountPerTest(7)
+    utils.evaluateSubValueHex(sd.debugCalcCommandCRC(0, 0), @"CMD0 arg 0 -> 95", $95)
+    utils.evaluateSubValueHex(sd.debugCalcCommandCRC(8, $1AA), @"CMD8 arg 1AA -> 87", $87)
+    utils.evaluateSubValueHex(sd.debugCalcCommandCRC(9, 0), @"CMD9 arg 0 -> AF", $AF)
+    utils.evaluateSubValueHex(sd.debugCalcCommandCRC(10, 0), @"CMD10 arg 0 -> 1B", $1B)
+    utils.evaluateSubValueHex(sd.debugCalcCommandCRC(12, 0), @"CMD12 arg 0 -> 61", $61)
+    utils.evaluateSubValueHex(sd.debugCalcCommandCRC(55, 0), @"CMD55 arg 0 -> 65", $65)
+    utils.evaluateSubValueHex(sd.debugCalcCommandCRC(51, 0), @"ACMD51 arg 0 -> C7", $C7)
+    utils.showSubTestResults()
 
     ' ======================================================================
     ' Cleanup and Summary

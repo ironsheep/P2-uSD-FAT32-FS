@@ -44,10 +44,15 @@ negotiated in the moment: run the synthetic fixtures first. If they pass and the
 real capture still disagrees with the driver, the disagreement is about the
 hardware and belongs in the record as a result.
 
-One such disagreement is expected and is NOT a defect at either end: in SPI mode
-the card ignores the command CRC, and this driver sends a fixed CRC byte on
-every command but CMD0. So a CMD17 or CMD24 frame decodes with `crc7_ok=False`.
-That is what is on the wire. The decoder reports it and parses on.
+CRC-7 ON REAL CAPTURES CHANGED MEANING ON 2026-08-29, and a capture taken before
+that date reads differently from one taken after. Until then the driver sent a
+fixed CRC byte -- CMD8's -- on every command but CMD0, so every CMD17 and CMD24
+frame in an archived capture decodes with `crc7_ok=False`. That was the wire,
+not a decoder defect. The driver now computes each frame's own CRC-7, so on a
+capture taken since, `crc7_ok=False` on a command frame is a REAL finding: either
+a bit went wrong between the P2 and the card, or the decoder is wrong. Do not
+wave it through. The card still ignores the field in SPI mode, so a mismatch
+costs nothing at the card and everything as evidence.
 
 Run:  python3 tools/cap_decode.py capture.cap
       python3 tools/cap_decode.py capture.cap --json
