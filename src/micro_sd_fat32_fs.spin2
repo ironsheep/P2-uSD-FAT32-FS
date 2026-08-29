@@ -633,6 +633,7 @@ CON ' SPI R1 response bit masks (SD Physical Layer Spec section 7.3.2.1)
   R1_CRC_ERROR   = $08                                                        ' Bit 3: the card rejected this frame's CRC-7. Spec 7.2.2: reported "regardless of command index"
   R1_FATAL_MASK  = $64                                                        ' Illegal + Address + Parameter
   R1_STALE_MASK  = $1B                                                        ' Idle + Erase reset + CRC + Erase seq
+  R1_CTRL_REJECT_MASK = R1_FATAL_MASK | R1_CRC_ERROR                          ' $6C: what makes a KNOWN-GOOD frame a refusal. Bit 3 belongs here and not in R1_FATAL_MASK -- a CRC refusal is not a fatal card condition, it is a rejection of the frame, and a probe asking "did you take this?" must count it as no
 
 CON ' Data response token mask
   DATA_RESPONSE_MASK  = $1F
@@ -10627,7 +10628,16 @@ PRI cmdCrcControlAccepted() : bAccepted | resp
 ' response byte -- which is why it and not CMD13 (R2) or CMD58 (R3) is the control:
 ' a rejected CMD13 or CMD58 would leave bytes on the wire that nothing reads.
 '
-' @returns bAccepted - TRUE if an R1 arrived with no fatal bit set
+' *** THE FRAME IS KNOWN GOOD, SO ANY REFUSAL IS THE ANSWER. *** This is judged
+' against R1_CTRL_REJECT_MASK rather than R1_FATAL_MASK, and the difference is bit 3.
+' COM_CRC_ERROR is not a fatal card condition and does not belong in the fatal mask --
+' but it is precisely how a card that HAS started checking says no, so a control
+' predicate blind to it reports a rejected frame as accepted. That blindness disabled
+' the two steps this call exists to decide: step 3 could not see a card that broke
+' under CMD59, and step 5 could not see one that never came back from it, while the
+' verdict step they bracket read bit 3 correctly the whole time.
+'
+' @returns bAccepted - TRUE if an R1 arrived and the card did not refuse the frame
 ' @local resp - R1 response byte
 
   resp := cmd(CMD16, SECTOR_SIZE)
@@ -10645,7 +10655,7 @@ PRI cmdCrcControlAccepted() : bAccepted | resp
     test_force_ctrl_r1 := -1                                                    '  one-shot: only the frame it named
     test_error_count++
 #endif
-  bAccepted := (cmd_r1_ms >= 0) AND ((resp & R1_FATAL_MASK) == 0)
+  bAccepted := (cmd_r1_ms >= 0) AND ((resp & R1_CTRL_REJECT_MASK) == 0)
 
 PRI probeCommandCrc() | resp, msg_ptr
 ' Find out whether this card actually CHECKS the CRC-7 on the commands we send it.
@@ -10756,7 +10766,14 @@ PRI probeCommandCrc() | resp, msg_ptr
         card_warning_flags |= CW_NO_CMD_CRC
         msg_ptr := @msg_crcp_no_restore
 
-  cmd_crc_on := FALSE                                                           ' whatever happened above, we are not asking for checking now
+  ' *** REPORT WHAT THE CARD CONFIRMED, NOT WHAT WE ASKED FOR. *** Every arm but one
+  ' ends with the card confirmed not checking: CMD59 was never sent, or was refused, or
+  ' the restore's control frame came back clean. CRCP_NO_RESTORE is the exception -- we
+  ' sent CMD59(0) and the card then REFUSED a known-good frame, which is evidence it is
+  ' STILL checking rather than evidence it stopped. commandCRCChecking() is public, so
+  ' recording FALSE there would publish to a caller the one thing this step just failed
+  ' to establish.
+  cmd_crc_on := (cmd_crc_probe == CRCP_NO_RESTORE) ? TRUE : FALSE
   DEBUG[CH_STATUS]("    [probeCommandCrc] ", zstr_(msg_ptr))
 
 PRI do_set_cmd_crc(bEnable) : status | resp
