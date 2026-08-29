@@ -21151,3 +21151,98 @@ separating experiment.**
 `[[CAP-BEGIN]]`; run 2 did.
 
 **HARDWARE NOW: card STILL SEATED** `$0000_0F14`, socket EDGE, wires untouched.
+
+# Session 137 — bench — 2026-08-29 — ⛔⛔ **HARD STOP. THE SWEEP FAILED: 7 SUITES, FOUR OF THEM TIMEOUTS, AND THE CLOSING AUDIT LEFT THE CARD NEEDING REPAIRS.** ✅ But runs 1-3 all landed, and the red/green pair is now measured.
+
+⛔ **§4 HARD STOP — §4.3 (wrong result, blast radius unknown) and §4.5 (hang) together. No further runs.**
+
+**Provenance:** Tree `v1.7.0-554-gce59ce4` · **Source `b6deeeb`** · 28 suites, format excluded ·
+card SCRATCH with baseline reformat · SD pins P2 Edge onboard · **1202 s wall / 866 s suites.**
+Card `SN:$0000_0F14` confirmed before the gate. Tree returned to `main`, clean.
+
+## ✅ RUNS 1-3 — ALL THREE LANDED, AND THE PAIR IS THE EVIDENCE
+
+**Run 1, canary:** ⭐ **the pre-registered stop did NOT fire** — mount healthy, the card accepts CMD59.
+The `probeCommandCrc()` step added to every mount is safe on this card.
+
+⭐ **THE FIRST CATALOG DATA POINT, verbatim:**
+
+```
+[card] command-CRC probe=1 capabilities=$08 warnings=$00
+```
+
+⭐ **`warnings=$00` settles the named unknown: this gate card is REAL-CRC, not `CW_NO_DATA_CRC` ($04).**
+That decides whether the two dormant assertions in `SD_RT_crc_diag_tests` are live.
+
+**Runs 2 and 3, the pair — reported as a pair because the pair is the evidence:**
+
+| test | RED `455ed87` | GREEN `main` |
+|---|---|---|
+| **#7** multi-block short count | `readCt=4 errCount=1 failPath=0` → **FAIL** | `readCt=0 errCount=1 failPath=7` → **pass** |
+| **#11** register read `E_CRC_ERROR` | `status=0 errCount=1` → **FAIL** | `status=-4 errCount=2` → **pass** |
+| **#12** probe leaves sector 0 cached | `remount status=-22` → **FAIL** | `remount status=0` → **pass** |
+
+Red run: **12 tests, 9 pass, 3 fail — exactly those three and nothing else.** The stop *"if the red run
+passes, the test is not testing what it claims"* did **not** fire. ✅ `-22` confirmed as `E_NOT_FAT32`
+at driver line 354, so test 12's prediction was exact rather than merely plausible.
+⭐ **Every red-green claim in this sprint was derived from source with no P2. It is now measured.**
+
+### Two pre-registration mismatches in the pair
+
+1. ⛔ **Test 7's third sub-check does not exist.** The brief pre-registered *"2 of 3 fail and THE THIRD
+   PASSES — the injection hook working while the handling does not"*, and that third was the
+   interesting observation. **Test 7 has exactly two sub-checks, both failed.** The prediction is
+   **unobtainable from this commit**, not merely unmet.
+2. ⚠ **Sub-check accounting under-reports at `455ed87`:** all three failing tests print **two**
+   `Sub-Test` lines and **two** `Sub-FAIL`s, then tally `count=1, Pass: 0, Fail: 1`. **No shortfall
+   warning fires.** On `main` the same class *does* fire — test #19's `SUB-CHECK SHORTFALL: 5 executed,
+   4 declared`. Numbers reported; I am not concluding the framework changed between commits.
+
+## ⛔⛔ RUN 4 — THE SWEEP. **TOTAL 1006 pass / 6 fail, 7 FAILED SUITES, CLOSING AUDIT: `STATUS: REPAIRS NEEDED`**
+
+**Suites 1-17 are clean** but for #10 `crc_validation` 19/1 — the known test #19, now **3 of 3
+deterministic** across canary, green and sweep.
+
+**The damage is concentrated in 18-25:**
+
+| # | suite | pass | fail | time | |
+|---|---|---|---|---|---|
+| 18 | volume_tests | 37 | **1** | 47 s | |
+| 20 | directory_tests | **0** | **0** | **120 s** | ⛔ **TIMEOUT — never reported** |
+| 21 | dirhandle_tests | **0** | **0** | **121 s** | ⛔ **TIMEOUT** |
+| 23 | multicog_tests | **0** | **0** | **121 s** | ⛔ **TIMEOUT** |
+| 24 | cogcwd_tests | 511 | **3** | **121 s** | ⛔ **TIMEOUT + count-mismatch** |
+| 25 | timestamp_tests | 7 | **1** | 13 s | |
+
+⭐ **Three suites produced 0 pass AND 0 fail — they did not fail tests, they never reported at all.**
+That is a hang, not a failure.
+
+**Closing audit:** Pass 1 — 0 repairs, no lost clusters · Pass 2/3 — 0 repairs · **Pass 4 — 1 repair**
+→ `STATUS: REPAIRS NEEDED`. The harness's own words: *"Treat as a hard blocker: on a fixed driver the
+sweep must end clean."*
+
+### ⭐⭐ THE SIGNATURE MATCHES A KNOWN, UNRESOLVED DEFECT — reported as a match, NOT an attribution
+
+**FOUR TIMEOUTS.** My own records carry gate-1 arm 2 as *"FAILED 454/0 + **4 timeouts**"*, with the
+finding that the hangs *"cross BOTH cards, BOTH geometries, and BOTH sweep-and-standalone contexts.
+**Multi-cog thread visible in the stop points. NOT the wires, NOT the geometry, NOT the card.**"*
+
+⚠ **So this is plausibly the KNOWN unresolved hang resurfacing, not a new CRC-sprint regression** —
+and `multicog_tests` and `cogcwd_tests` are literally two of the four. ⛔ **I am not attributing it.**
+The three driver commits are equally unexcluded, and `0f0696f` changed what goes on the wire for
+**every** command.
+
+### ⚠ AND THE RE-CERTIFICATION HAS NO *BEFORE* LIMB
+
+The only other sweep transcript on disk is a **reformat log**, not a run. ⛔ **I cannot say whether
+this card produced a clean full sweep before the three driver commits**, so "regression" is not
+established — only "not clean now".
+
+## ⛔ HARDWARE — NEEDS A DECISION, NOT A GUESS
+
+**Card `$0000_0F14` is left in a state the audit says needs repairs (1, on pass 4).** It is the
+scratch/shakedown card and the sweep reformats it by design, so this is recoverable — **but I have not
+run fsck, and I will not**, because repairing destroys the state that explains the failure.
+**Capture first; the repair is the container's call.**
+
+**HARDWARE NOW: card STILL SEATED, socket EDGE, wires untouched, tree on `main` and clean.**
