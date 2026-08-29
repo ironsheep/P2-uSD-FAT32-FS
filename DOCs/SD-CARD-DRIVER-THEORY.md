@@ -698,8 +698,13 @@ If CID or CSD reads fail (rare but possible on marginal cards), the driver uses 
 
 1. Send CMD18 with starting sector address
 2. For each sector: wait for `$FE` token, streamer-receive 512 bytes, validate CRC
-3. Send CMD12 (STOP_TRANSMISSION) to end the transfer
-4. Verify card status with CMD13
+3. On a CRC mismatch, stop reading. The sector is **not** counted, `last_cmd18_fail`
+   becomes 7, and the caller gets a count short of what it asked for. A CMD18 stream
+   cannot be asked to resend one block, so there is no per-sector retry here the way
+   there is in `readSector()` -- the caller retries the range, or falls back to
+   single-block reads, which do retry.
+4. Send CMD12 (STOP_TRANSMISSION) to end the transfer
+5. Verify card status with CMD13
 
 ### CMD25 (WRITE_MULTIPLE_BLOCK)
 

@@ -17,7 +17,7 @@ This project provides a robust, high-performance SD card driver for the P2 micro
 - **Multi-File Handles**: Up to 6 simultaneous file and directory handles (configurable)
 - **Cross-OS Compatibility**: Works with cards formatted on Windows, macOS, and Linux
 - **SDHC/SDXC Support**: Block-addressed cards tested up to 128GB (reformatted as FAT32)
-- **CRC Validation**: Hardware-accelerated CRC-16 on all data transfers
+- **CRC Validation**: CRC-16 computed and checked on every sector read and every card-register read. Single-block reads retry, then report `E_CRC_ERROR`; multi-block reads stop and return a short count; register reads retry once, then report. Write CRCs are computed and sent, but only the card can verify them. Cards that return a placeholder CRC instead of computing one are detected at mount and have read-CRC checking disabled for that card.
 - **Directory Operations**: Create, navigate, and enumerate directories (index-based and handle-based)
 - **File Operations**: Create, open, read, write, seek, rename, delete
 - **Live Timestamps**: `setDate()`/`getDate()` with 2-second auto-advance for file creation and modification stamps

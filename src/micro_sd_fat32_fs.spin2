@@ -675,7 +675,10 @@ CON ' struct types - SD card register and FAT32 on-disk data structures
   '  prv      - Product revision (1 byte, BCD: high=major, low=minor)
   '  psn[4]   - Product serial number (4 bytes)
   '  mdt[2]   - Manufacturing date (2 bytes: year offset from 2000, month)
-  '  crc      - CRC7 checksum (1 byte)
+  '  crc      - CRC7 checksum (1 byte), the CID's OWN internal field. Declared
+  '             for layout completeness and NOT validated by this driver. The
+  '             integrity check that does run is on the CRC-16 the card appends
+  '             to the 16-byte block on the wire -- see checkRegisterCRC().
   STRUCT cid_t(BYTE mid, BYTE oid[2], BYTE pnm[5], BYTE prv, BYTE psn[4], BYTE mdt[2], BYTE crc)
 
   ' SCR register (8 bytes, big-endian from card):
@@ -820,7 +823,7 @@ DAT  ' ---- Singleton Control ----
         last_cmd18_r1                           BYTE    0                        ' Last R1 byte from CMD18 (for multi-block read diagnostics)
         last_cmd18_token                        BYTE    0                        ' Last data token or error token from CMD18 waitDataToken()
         last_cmd18_result                       BYTE    0                        ' Last waitDataToken() result: 0=ok, 1=timeout, 2=error token
-        last_cmd18_fail                         BYTE    0                        ' Failure path: 0=none, 1=R1 reject, 2=data token, 3=CMD12 incomplete, 4=CMD13, 5=CMD12 tolerated, 6=R1 timeout
+        last_cmd18_fail                         BYTE    0                        ' Failure path: 0=none, 1=R1 reject, 2=data token, 3=CMD12 incomplete, 4=CMD13, 5=CMD12 tolerated, 6=R1 timeout, 7=data CRC mismatch
         last_cmd18_sread                        BYTE    0                        ' sectors_read at end of loop (before CMD12/CMD13)
         last_cmd12_r1                           BYTE    0                        ' Last R1 from CMD12 (sendStopTransmission)
         diag_write_refused_sector               LONG    -1                       ' Last sector the metadata-region floor refused (-1 = never fired)
@@ -2555,7 +2558,7 @@ PUB writeSectorRaw(sector, p_buffer) : status
     else
       DEBUG[CH_SECTOR]("  [writeSectorRaw] FAILED to write sector ", udec(sector))
 
-PUB readSectorsRaw(start_sector, count, p_buffer) : sectorCount
+PUB readSectorsRaw(start_sector, count, p_buffer) : sectorCount | status
 '' Read multiple consecutive sectors - multi-block read using CMD18.
 '' More efficient than calling readSectorRaw() in a loop.
 ''
@@ -2567,10 +2570,13 @@ PUB readSectorsRaw(start_sector, count, p_buffer) : sectorCount
 '' @param count - Number of sectors to read
 '' @param p_buffer - Pointer to buffer (must be count * 512 bytes)
 '' @returns sectorCount - Number of sectors successfully read (0 on failure, see ERROR())
+'' @local status - Worker status for this transfer
 
-  if send_command(CMD_READ_SECTORS, start_sector, count, p_buffer, 0) == SUCCESS
+  status := send_command(CMD_READ_SECTORS, start_sector, count, p_buffer, 0)
+  if status == SUCCESS
     sectorCount := pb_data0
   else
+    set_error(status)                                                           ' ERROR() now carries the reason -- E_CRC_ERROR for a data CRC mismatch
     sectorCount := 0
 
 PUB writeSectorsRaw(start_sector, count, p_buffer) : sectorCount
@@ -3074,9 +3080,10 @@ PUB getLastCMD18FailPath() : failPathCode
 ''   4 = CMD13 fail
 ''   5 = CMD12 fail, TOLERATED -- every sector was read, so the transfer stands
 ''   6 = R1 timeout (CMD18 never acknowledged at all)
+''   7 = data CRC mismatch on a received sector -- the transfer was stopped
 ''
-'' Paths 5 and 6 were added after the original 0-4 set; 5 is the only value that
-'' does NOT mean the read failed.
+'' Paths 5, 6 and 7 were added after the original 0-4 set; 5 is the only value
+'' that does NOT mean the read failed.
 ''
 '' @returns failPathCode - Failure path code
 
@@ -4295,8 +4302,17 @@ PRI fs_worker() | cur_cmd
 
 #ifdef SD_INCLUDE_RAW
       CMD_READ_SECTORS:
+        ' A short count IS a failed transfer, and the reason has to travel with
+        ' it: readSectorsRaw()'s contract is "0 on failure, see ERROR()", and an
+        ' unconditional SUCCESS here is what made a detected CRC mismatch
+        ' indistinguishable from a clean read.
         pb_data0 := readSectors(pb_param0, pb_param1, pb_param2)
-        pb_status := SUCCESS
+        if pb_data0 == pb_param1
+          pb_status := SUCCESS
+        elseif last_cmd18_fail == 7
+          pb_status := E_CRC_ERROR
+        else
+          pb_status := E_IO_ERROR
 
       CMD_WRITE_SECTORS:
         pb_data0 := writeSectors(pb_param0, pb_param1, pb_param2)
@@ -9338,7 +9354,24 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
             diag_crc_mismatches++
 #endif
           if crc_calc <> crc_recv
-            DEBUG[CH_SECTOR]("  [readSectors] CRC MISMATCH sec ", udec_(start_sector + sectors_read), " recv=", uhex_(crc_recv), " calc=", uhex_(crc_calc))
+            ' A MISMATCHED SECTOR IS NOT A SECTOR THAT WAS READ. Until
+            ' 2026-08-29 this emitted the line below and then fell through to
+            ' sectors_read++, so readSectorsRaw() reported corrupt data as
+            ' "successfully read" -- which is the exact comparison its own
+            ' docstring tells a caller to make. The comparison happened, the
+            ' mismatch was found, and nothing acted on it.
+            '
+            ' FAIL FAST RATHER THAN RETRY -- the opposite of what readSector()
+            ' does one method up, and deliberately so. CMD17 can simply be
+            ' re-issued for the one sector that failed; a CMD18 stream cannot.
+            ' The card is mid-transfer and has no notion of "resend block N",
+            ' so recovering in place would mean stopping the stream and
+            ' restarting it, which is readSector()'s job and is done better
+            ' one sector at a time. Stopping here hands the caller a short
+            ' count and the choice of what to do with it.
+            last_cmd18_fail := 7                                                ' Path 7: data CRC mismatch inside the stream
+            DEBUG[CH_SECTOR]("  [readSectors] CRC MISMATCH sec ", udec_(start_sector + sectors_read), " recv=", uhex_(crc_recv), " calc=", uhex_(crc_calc), " - stopping transfer")
+            quit                                                                ' Leave sectors_read at the count actually validated
 
         sectors_read++
 
@@ -10341,15 +10374,23 @@ PRI probeDataCrc() | rxByte, idx, timeout, recv_crc, calc_crc, got_token
 #endif
     crc_recv := recv_crc                                                   ' publish for diagnostic getters
     crc_calc := calc_crc
-    sec_in_buf := 0                                                             ' buf holds valid sector 0 - leave cached so mount's MBR read is a cache hit
-
+    ' THE CACHE TAG IS COMMITTED PER ARM, NOT ABOVE THE BRANCH. Caching sector 0
+    ' is deliberate and worth keeping -- do_mount's MBR read becomes a cache hit
+    ' and the card is not read twice -- but until 2026-08-29 the tag was set
+    ' before the branch, so it was committed on the FAILING arm too. A genuine,
+    ' detected corruption was left in the cache labelled a valid sector 0, and
+    ' do_mount then read the MBR without touching the card: the one path in the
+    ' driver where corruption was both detected and then accepted.
     if recv_crc == calc_crc
+      sec_in_buf := 0                                                           ' validated - leave cached so mount's MBR read is a cache hit
       DEBUG[CH_INIT]("    [probeDataCrc] data CRC OK (", uhex_word_(recv_crc), ") - validation stays ON")
     elseif recv_crc == $0000 OR recv_crc == $FFFF
       card_warning_flags |= CW_NO_DATA_CRC
+      sec_in_buf := 0                                                           ' the 512 data bytes are good; only the card's CRC field is a placeholder
       DEBUG[CH_INIT]("    [probeDataCrc] card returns dummy data CRC (", uhex_word_(recv_crc), ", computed ", uhex_word_(calc_crc), ") - read-CRC validation DISABLED for this card")
     else
-      DEBUG[CH_INIT]("    [probeDataCrc] data CRC MISMATCH recv=", uhex_word_(recv_crc), " calc=", uhex_word_(calc_crc), " (not a dummy value) - validation stays ON")
+      sec_in_buf := -1                                                          ' NOT validated - force mount to re-read sector 0 through readSector's retry loop
+      DEBUG[CH_INIT]("    [probeDataCrc] data CRC MISMATCH recv=", uhex_word_(recv_crc), " calc=", uhex_word_(calc_crc), " (not a dummy value) - sector 0 NOT cached, validation stays ON")
 
 PRI probeSpiCeiling() | saved_target_hz, default_hp, hp, idx, status, truth_crc, cand_crc, freq_for_hp, rxByte, timeout, got_token, operating_hp, sample, hp_is_clean
 ' Empirically find the highest streamer-read SCK that this card can sustain.
@@ -10586,11 +10627,83 @@ PRI transfer(txData,bits) : rxData | _cs, _mosi, _miso, _sck, delay
   if bits < 32                                          '  mask to requested bit count
     rxData &= (1 << bits) - 1                           '  (skip for 32 bits - mask would wrap)
 
-PRI fetchDataRegister(cmd_num, arg, crc_byte, p_buf, byte_count) : status | timeout, idx, resp, recv_crc
-' Consolidated register read transaction - sends command, waits for R1 and $FE data token,
-' reads byte_count bytes into p_buf, consumes 2-byte CRC, deselects card.
+PRI fetchDataRegister(cmd_num, arg, crc_byte, p_buf, byte_count) : status | attempt
+' Register read WITH CRC validation - up to MAX_REG_CRC_ATTEMPTS transactions.
+'
+' WHAT A REGISTER CRC MISMATCH SHOULD DO, and why it is not simply fatal. Until
+' 2026-08-29 the two CRC bytes that follow every register block were read and
+' thrown away, so a corrupt CSD silently mis-parsed capacity, timeouts and
+' TRAN_SPEED, and a corrupt CMD6 status silently mis-decided high-speed support.
+' Three decisions make checking them safe to turn on:
+'
+'  1. RETRY FIRST. A register read is idempotent and costs microseconds at init,
+'     so a transient wire error must not be allowed to fail a mount. This is the
+'     same reasoning readSector() applies to sector data, at a smaller count
+'     because there is no streamer involved and no retry loop above us.
+'
+'  2. THEN REPORT, and let each caller apply the policy it already has. Those
+'     policies are already graded and none of them is a hard mount failure:
+'     identifyCard() falls back to safe defaults for CID/CSD, probeCmd23()
+'     assumes CMD23 is unsupported when SCR does not arrive, and the CMD6 path
+'     leaves the card at default speed. Proceeding on mis-decoded register bytes
+'     is the outcome worth avoiding; proceeding conservatively is not.
+'
+'  3. PLACEHOLDERS ARE TOLERATED, matching probeDataCrc's judgement about data
+'     blocks. A card that does not compute register CRCs sends $0000 or $FFFF,
+'     and treating that as corruption would fail exactly the card population
+'     probeDataCrc exists to accommodate. Note this runs BEFORE probeDataCrc in
+'     initCard(), so CW_NO_DATA_CRC is not yet set and cannot be relied on here.
+'
+' @param cmd_num - SD command number (e.g., CMD9, CMD10, CMD6)
+' @param arg - 32-bit command argument (0 for most register reads)
+' @param crc_byte - Pre-computed CRC-7 byte for this command
+' @param p_buf - Pointer to buffer to receive data
+' @param byte_count - Number of data bytes to read (8, 16, or 64)
+' @returns status - SUCCESS (0); E_TIMEOUT if no R1 or no data token arrived;
+'                   E_BAD_RESPONSE if the card answered R1 with an error;
+'                   E_CRC_ERROR if every attempt returned a bad CRC
+' @local attempt - Transaction attempt counter
+
+  repeat attempt from 1 TO MAX_REG_CRC_ATTEMPTS
+    status := fetchDataRegisterOnce(cmd_num, arg, crc_byte, p_buf, byte_count)
+    if status <> E_CRC_ERROR
+      quit                                                                      ' success, or a failure no retry can help
+    if attempt < MAX_REG_CRC_ATTEMPTS
+      DEBUG[CH_IDENT]("  [fetchDataRegister] CMD", udec_(cmd_num), " register CRC retry ", udec_(attempt), "/", udec_(MAX_REG_CRC_ATTEMPTS))
+
+PRI checkRegisterCRC(p_buf, byte_count, recv_crc, cmd_num) : status | calc_crc
+' Compare the CRC-16 a card sent after a register block against the computed one.
+'
+' calcCRC16() rather than calcDataCRC() is not a preference: calcDataCRC()'s
+' correction constant CRC_BASE_512 is specific to 512 bytes, and register blocks
+' are 8, 16 and 64. See calcCRC16().
+'
+' @param p_buf - Pointer to the register bytes just received
+' @param byte_count - Number of register bytes (8, 16 or 64)
+' @param recv_crc - The 16-bit CRC the card sent
+' @param cmd_num - SD command number, for the diagnostic line only
+' @returns status - SUCCESS, or E_CRC_ERROR on a genuine mismatch
+' @local calc_crc - CRC computed over the received bytes
+
+  status := SUCCESS
+  if (NOT diag_crc_enabled) OR (card_warning_flags & CW_NO_DATA_CRC)
+    return                                                                      ' honour the same skips the sector read path honours
+  calc_crc := calcCRC16(p_buf, byte_count)
+  if calc_crc == recv_crc
+    return
+  if recv_crc == $0000 OR recv_crc == $FFFF
+    DEBUG[CH_IDENT]("  [checkRegisterCRC] CMD", udec_(cmd_num), " placeholder register CRC (", uhex_word_(recv_crc), ", computed ", uhex_word_(calc_crc), ") - card does not compute one, not treated as corruption")
+    return
+  DEBUG[CH_IDENT]("  [checkRegisterCRC] CMD", udec_(cmd_num), " register CRC MISMATCH recv=", uhex_word_(recv_crc), " calc=", uhex_word_(calc_crc))
+  status := E_CRC_ERROR
+
+PRI fetchDataRegisterOnce(cmd_num, arg, crc_byte, p_buf, byte_count) : status | timeout, idx, resp, recv_crc
+' ONE register read transaction - sends command, waits for R1 and $FE data token,
+' reads byte_count bytes into p_buf, validates the 2-byte CRC, deselects card.
 ' Used by: fetchCSD (CMD9, 16 bytes), fetchCID (CMD10, 16 bytes), issueCMD6 (CMD6, 64 bytes),
 ' fetchSCR (ACMD51, 8 bytes), fetchSDStatus (ACMD13, 64 bytes).
+'
+' Called only by fetchDataRegister(), which owns the retry policy above.
 '
 ' RENAMED from readDataRegister when it stopped returning a boolean. That rename was the
 ' point: SUCCESS is 0 and 0 is FALSE in Spin2, so changing the return type in place would
@@ -10608,7 +10721,8 @@ PRI fetchDataRegister(cmd_num, arg, crc_byte, p_buf, byte_count) : status | time
 ' @param p_buf - Pointer to buffer to receive data
 ' @param byte_count - Number of data bytes to read (8, 16, or 64)
 ' @returns status - SUCCESS (0); E_TIMEOUT if no R1 or no data token arrived;
-'                   E_BAD_RESPONSE if the card answered R1 with an error
+'                   E_BAD_RESPONSE if the card answered R1 with an error;
+'                   E_CRC_ERROR if the register block's CRC did not validate
 ' @local timeout - Timeout deadline
 ' @local idx - Loop counter
 ' @local resp - SPI response byte
@@ -10666,7 +10780,7 @@ PRI fetchDataRegister(cmd_num, arg, crc_byte, p_buf, byte_count) : status | time
         test_error_count++
 #endif
 
-      status := SUCCESS
+      status := checkRegisterCRC(p_buf, byte_count, recv_crc, cmd_num)
 
   pinh(cs)                                              '  CS HIGH = deselected
 
