@@ -632,7 +632,7 @@ CON ' SPI R1 response bit masks (SD Physical Layer Spec section 7.3.2.1)
   R1_IN_IDLE     = $01
   R1_CRC_ERROR   = $08                                                        ' Bit 3: the card rejected this frame's CRC-7. Spec 7.2.2: reported "regardless of command index"
   R1_FATAL_MASK  = $64                                                        ' Illegal + Address + Parameter
-  R1_STALE_MASK  = $1B                                                        ' Idle + Erase reset + CRC + Erase seq. READ THIS AS "not fatal", NEVER AS "safe to proceed": bit 3 in here is a REFUSAL of the frame the card did not execute. The only site allowed to treat it as a merely-noted bit is the CMD16-at-init log, which is observability-only by stated policy
+  R1_STALE_MASK  = $1B                                                        ' Idle + Erase reset + CRC + Erase seq
   R1_CTRL_REJECT_MASK = R1_FATAL_MASK | R1_CRC_ERROR                          ' $6C: what makes a KNOWN-GOOD frame a refusal. Bit 3 belongs here and not in R1_FATAL_MASK -- a CRC refusal is not a fatal card condition, it is a rejection of the frame, and a probe asking "did you take this?" must count it as no
 
 CON ' Data response token mask
@@ -1131,7 +1131,6 @@ DAT  ' ---- Singleton Control ----
 #ifdef SD_INCLUDE_INSTRUMENT
         busy_poll_limit                         LONG    0                        ' >0 = abandon busy wait after N polls
         cmd13_check_override                    LONG    0                        ' 0 = follow probe, +1 = force check, -1 = force skip
-        cmd23_support_override                  LONG    0                        ' 0 = follow probe, +1 = force the CMD23 path on, -1 = force it off. The CMD23 branch is unreachable on a card whose SCR does not advertise it
 #endif
         card_erase_block_sectors                LONG    128                      ' Erase block size in sectors (from CSD SECTOR_SIZE+1; default 128 = SDHC)
 
@@ -1210,7 +1209,6 @@ DAT  ' ---- Singleton Control ----
 
         ' REACHABILITY HOOKS: paths that no post-mount arming can reach
         test_force_probe_crc_mismatch           BYTE    0                        ' Flag: force probeDataCrc()'s genuine-mismatch arm on the next init (one-shot)
-        test_force_spi_ceiling_fail             BYTE    0                        ' Flag: make probeSpiCeiling RUN on any card and reject every sample, so the exhausted-ladder exit is reachable (one-shot)
         test_force_register_crc_error           BYTE    0                        ' Counter: corrupt N received register CRCs (CSD/CID/SCR/CMD6/SD Status)
         test_force_cmd_crc_r1                   LONG    -1                       ' Substitute R1 for probeCommandCrc()'s wrong-CRC frame, so every arm of the verdict is reachable from one card (-1 = use what the card actually said)
         test_force_ctrl_r1                      LONG    -1                       ' Substitute R1 for ONE of probeCommandCrc()'s CONTROL frames, so CRCP_BROKE and CRCP_NO_RESTORE are reachable (-1 = use what the card actually said)
@@ -1219,7 +1217,6 @@ DAT  ' ---- Singleton Control ----
         test_force_r1_cmd                       LONG    -1                       ' Command index whose R1 is substituted on an ORDINARY command -- the only way to put bit 3 on a CMD17 or CMD24 (-1 = disarmed)
         test_force_r1_value                     LONG    0                        ' The R1 byte to substitute
         test_force_r1_count                     LONG    0                        ' How many more of that command to substitute on: 1 exercises the retry, MAX exercises exhaustion
-        test_force_dresp                        LONG    -1                       ' Substitute the write data-response token, so the CRC-reject, write-error and unknown arms are reachable from a healthy card (-1 = report what the card sent)
 #endif
 
         ' BUFFERS (must be in DAT for worker cog access)
@@ -3531,22 +3528,6 @@ PUB setForceCmd13(enabled)
 
   cmd13_check_override := (enabled <> 0) ? 1 : 0
 
-PUB setCmd23SupportOverride(mode)
-'' Force the CMD23 (SET_BLOCK_COUNT) path on or off for multi-block reads.
-''
-'' WHY IT EXISTS. probeCmd23() sets cmd23_supported from the card's SCR, so on a card
-'' that does not advertise CMD23 the whole CMD23 branch of readSectors -- including its
-'' post-transfer auto-stop verification, and everything that branch concludes about the
-'' card -- is unreachable. That branch can permanently demote a capability on one
-'' transient wire error, so it has to be reachable from whatever card is in the rig.
-''
-'' Forcing it ON does not make a card honour CMD23; the card simply keeps streaming
-'' until CMD12, which is exactly the condition the branch has to handle correctly.
-''
-'' @param mode - 0 to follow the probe, positive to force the path on, negative to force it off
-
-  cmd23_support_override := mode
-
 PUB debugSetSampleMode(mode)
 '' DIAGNOSTIC ONLY: select MISO sample mode for the smart-pin direct (Path A)
 '' read path. This affects every sp_transfer_8 call and any byte-by-byte MISO
@@ -3934,50 +3915,6 @@ PUB setTestForceCmdCrcR1(r1Value)
   test_force_cmd_crc_r1 := (r1Value >= 0) ? (r1Value & $FF) : -1
 
 
-PUB setTestForceDataResponse(token)
-'' Substitute the data-response token writeSector sees after it has sent a block.
-''
-'' The card's real token is still read off the wire; only what the driver is told
-'' changes. A healthy card answers $05 (accepted) every time, so the CRC-reject
-'' ($0B), write-error ($0D) and unknown arms of the write path -- and everything
-'' those arms do or fail to do about the card's busy period -- cannot be reached from
-'' the rig without this.
-''
-'' *** WHAT IT CANNOT REPRODUCE, AND IT MATTERS FOR READING A RESULT. *** The card
-'' really did accept the block, so it is NOT programming, and the busy period a real
-'' rejection would leave behind does not exist here. This proves the driver takes the
-'' arm; it cannot prove what the arm does to a card that is genuinely busy.
-''
-'' One-shot: the next data response only.
-''
-'' @param token - Data-response token to report ($0B, $0D, ...), or -1 to disarm
-
-  test_force_dresp := (token >= 0) ? (token & DATA_RESPONSE_MASK) : -1
-
-PUB setTestForceSpiCeilingFail(enabled)
-'' Make probeSpiCeiling() run on ANY card and reject every sample, so its
-'' exhausted-ladder exit is reachable from the card in the socket.
-''
-'' WHY IT NEEDS A HOOK AT ALL. The probe runs only on CW_NO_DATA_CRC cards, and on
-'' those cards readSector's CRC check is permanently skipped -- so every sample
-'' "succeeds" and tags the buffer valid, and the only thing that rejects a sample is
-'' the probe's own comparison against ground truth. A healthy card never reaches
-'' that arm, and a card that does is one we would rather not keep in the rig.
-''
-'' The hook zeroes the sample buffer as well as failing the comparison, because the
-'' defect being tested is not "did the comparison fail" but "what is left cached
-'' afterwards". probeSpiCeiling runs inside initCard(), and do_mount invalidates the
-'' cache tags BEFORE initCard() and reads the MBR AFTER it -- so a tag this probe
-'' leaves behind is served to the MBR read.
-''
-'' ARM THIS BEFORE mount(), and expect that mount to be slow: the ladder walks every
-'' half-period to 32 and the driver is left at the bottom of it. One-shot.
-''
-'' @param enabled - Non-zero to arm for the next init
-
-  test_force_spi_ceiling_fail := (enabled <> 0) ? 1 : 0
-
-
 PUB setTestForceCtrlR1(r1Value, callIndex)
 '' Substitute the R1 that probeCommandCrc() sees from ONE of its CONTROL frames.
 ''
@@ -4151,8 +4088,6 @@ PUB clearTestErrors()
   test_fail_read_after := 0
   test_read_call_count := 0
   test_force_probe_crc_mismatch := 0
-  test_force_spi_ceiling_fail := 0
-  test_force_dresp := -1
   test_force_register_crc_error := 0
   test_force_cmd_crc_r1 := -1
   test_force_ctrl_r1 := -1
@@ -9203,7 +9138,7 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
           cmd16_msg_ptr := @msg_cmd16_no_resp
         elseif resp & R1_FATAL_MASK                                             ' Fatal bits: illegal cmd ($04), address err ($20), param err ($40)
           cmd16_msg_ptr := @msg_cmd16_fatal
-        elseif resp & R1_STALE_MASK                                             ' Stale bits: idle ($01), erase reset ($02), CRC ($08), erase seq ($10). Bit 3 here IS a refusal of this CMD16, and it is logged rather than acted on ONLY because of the observability-only policy stated above -- init continues regardless either way. Every other site treats bit 3 as the rejection it is
+        elseif resp & R1_STALE_MASK                                             ' Stale bits: idle ($01), erase reset ($02), CRC ($08), erase seq ($10)
           cmd16_msg_ptr := @msg_cmd16_stale
         else
           cmd16_msg_ptr := @msg_cmd16_accepted
@@ -9385,7 +9320,7 @@ PRI testFailArmedFor(sector, direction) : armed
       test_fail_mode := TF_OFF
 #endif
 
-PRI readSector(sector, buf_type) : status | _sck, _miso, rxByte, loop_ctr, timeout, stream_mode, clk_count, xfrq, init_phase, p_buf, align_delay, p_cache, attempt, inject_fail, resp
+PRI readSector(sector, buf_type) : status | _sck, _miso, rxByte, loop_ctr, timeout, stream_mode, clk_count, xfrq, init_phase, p_buf, align_delay, p_cache, attempt, inject_fail
 ' Read a sector into buffer using P2 streamer - hardware DMA for bulk 512-byte transfer.
 ' Reference: flash_loader.spin2 pattern for SPI reads
 '
@@ -9464,7 +9399,7 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, rxByte, loop_ctr, timeo
     repeat attempt from 1 TO MAX_READ_CRC_RETRIES
 
       ' Send CMD17 (READ_SINGLE_BLOCK)
-      resp := cmd(CMD17, sector << hcs)
+      cmd(CMD17, sector << hcs)
       ' Detect cmd() R1 timeout (returns 0, byte-identical to a clean R1=$00).
       ' Without this check, a card that fails to acknowledge CMD17 leaves the
       ' driver spinning on the data-start-token wait, mis-classifying the
@@ -9476,32 +9411,6 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, rxByte, loop_ctr, timeo
         pinh(cs)
         status := E_TIMEOUT
         quit                                                                  ' break retry loop
-
-      ' *** THE R1 ITSELF WAS DISCARDED ENTIRELY. *** This path asked only whether an
-      ' R1 arrived, never what it said, on the driver's most-used read -- so an
-      ' illegal command, an address error and a parameter error were all invisible
-      ' here, and the read went on to wait for a start token no refused command will
-      ' ever produce. readSectors() has checked its CMD18 R1 strictly all along.
-      if resp & R1_FATAL_MASK                                                   ' Fatal bits: illegal cmd ($04), address err ($20), param err ($40)
-        DEBUG[CH_SECTOR]("  [readSector] CMD17 FATAL R1=", uhex_byte_(resp), " attempt ", udec_(attempt))
-        pinh(cs)
-        status := E_IO_ERROR
-        quit                                                                  ' deterministic -- no retry can help
-
-      if resp & R1_CRC_ERROR                                                    ' Bit 3: the card refused this frame's CRC-7 and did not execute it
-        ' A command-CRC refusal is a WIRE event, so it is retried on the same terms
-        ' as a data-CRC mismatch: deselect, give the card its recovery clocks, and
-        ' send the command again. Exhaustion is reported rather than retried
-        ' forever, and E_CRC_ERROR is what this loop already returns when the CRC is
-        ' what failed.
-        pinh(cs)
-        sp_transfer_8($FF)                                                      ' 8 NCS recovery clocks (CS HIGH, SD spec)
-        if attempt < MAX_READ_CRC_RETRIES
-          DEBUG[CH_SECTOR]("  [readSector] CMD17 REFUSED on command CRC attempt ", udec_(attempt), "/", udec_(MAX_READ_CRC_RETRIES), " - retrying")
-          next
-        DEBUG[CH_SECTOR]("  [readSector] CMD17 REFUSED on command CRC after ", udec_(MAX_READ_CRC_RETRIES), " attempts")
-        status := E_CRC_ERROR
-        quit
 
       ' Wait for start token ($FE) - use sp_transfer_8 for token polling
       ' v1.5.3: GETMS-based deadline (was GETCT-based, overflowed at low sysclk).
@@ -9671,7 +9580,7 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, rxByte, loop_ctr, timeo
       LONG[p_cache] := sector
   ' else: cache hit - status stays 0 (success)
 
-PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_buf, stream_mode, clk_count, xfrq, init_phase, align_delay, resp, inject_fail, bUseCmd23
+PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_buf, stream_mode, clk_count, xfrq, init_phase, align_delay, resp, inject_fail
 ' Read multiple consecutive sectors using CMD18 (READ_MULTIPLE_BLOCK).
 ' More efficient than individual readSector() calls because:
 ' - Only one CMD18 command instead of N CMD17 commands
@@ -9712,12 +9621,7 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
     last_cmd23_used := FALSE
     last_cmd23_r1 := $FF                                                        ' Default: not sent
     last_cmd23_verify := $FF                                                    ' Default: idle
-    bUseCmd23 := cmd23_supported
-#ifdef SD_INCLUDE_INSTRUMENT
-    if cmd23_support_override <> 0
-      bUseCmd23 := cmd23_support_override > 0
-#endif
-    if bUseCmd23
+    if cmd23_supported
       resp := cmd(CMD23, count)
       last_cmd23_r1 := resp
       last_cmd23_used := TRUE
@@ -9832,45 +9736,24 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
       last_cmd18_sread := sectors_read
 
       if last_cmd23_used
-        if sectors_read <> count
-          ' *** AN EARLY ABORT IS OUR DOING, NOT THE CARD'S. *** The loop above stopped
-          ' short, so the card is still streaming BY CONSTRUCTION and there is nothing
-          ' here to verify: the auto-stop test below asks whether the card stopped after
-          ' the count it was given, and it never reached that count. Reading a byte here
-          ' and calling it evidence produced two failures, one on each value it can take.
-          ' A data byte was read as "this card does not honour CMD23", demoting a probed
-          ' capability for the whole mount over one transient wire error. And $FF -- the
-          ' likely value, since an abort after a block's CRC leaves the bus in the
-          ' inter-block gap -- meant no CMD12 ran at all, CS dropped on a streaming card,
-          ' and CMD13 went into live data where a data byte is latched as R1.
-          ' So: infer nothing, stop the stream deliberately, and leave the failure path
-          ' the loop already recorded untouched -- the CMD13 check below would overwrite
-          ' the reason for the abort with its own.
-          if sendStopTransmission() < 0
-            recoverToIdle()
-          else
-            pinh(cs)
-          DEBUG[CH_SECTOR]("  [readSectors] CMD23 path: ABORTED at ", udec_(sectors_read), " of ", udec_(count), " - stream stopped deliberately, nothing inferred about CMD23")
-        else
-          ' CMD23 path: card should have auto-stopped after N sectors
-          ' Verify: clock one byte - if card stopped, MISO should be $FF (idle)
-          resp := sp_transfer_8($FF)
-          last_cmd23_verify := resp
-          if resp <> $FF
-            DEBUG[CH_SECTOR]("  [readSectors] CMD23 WARNING: card still outputting after count reached (", uhex_byte_(resp), ")")
-            ' Card didn't honor CMD23 auto-stop - fall back to CMD12 for this and future reads
-            cmd23_supported := FALSE
-            card_warning_flags &= !CC_CMD23_SUPPORTED                           ' the published bit follows the flag, or it advertises what we no longer do
-            last_cmd23_used := FALSE
-            sendStopTransmission()
-          pinh(cs)                                                              ' Deselect card
-          DEBUG[CH_SECTOR]("  [readSectors] CMD23 path: ", udec_(sectors_read), " sectors, no CMD12 needed")
+        ' CMD23 path: card should have auto-stopped after N sectors
+        ' Verify: clock one byte - if card stopped, MISO should be $FF (idle)
+        resp := sp_transfer_8($FF)
+        last_cmd23_verify := resp
+        if resp <> $FF
+          DEBUG[CH_SECTOR]("  [readSectors] CMD23 WARNING: card still outputting after count reached (", uhex_byte_(resp), ")")
+          ' Card didn't honor CMD23 auto-stop - fall back to CMD12 for this and future reads
+          cmd23_supported := FALSE
+          last_cmd23_used := FALSE
+          sendStopTransmission()
+        pinh(cs)                                                                ' Deselect card
+        DEBUG[CH_SECTOR]("  [readSectors] CMD23 path: ", udec_(sectors_read), " sectors, no CMD12 needed")
 
-          ' CMD13: Verify card internal state after multi-block read
-          if checkCardStatus(@"readSectors") < 0
-            last_cmd18_fail := 4                                                ' Path 4: CMD13 fail
-            DEBUG[CH_SECTOR]("  [readSectors] CMD13 status check FAILED")
-            sectors_read := 0                                                   ' Card reports error - data can't be trusted
+        ' CMD13: Verify card internal state after multi-block read
+        if checkCardStatus(@"readSectors") < 0
+          last_cmd18_fail := 4                                                  ' Path 4: CMD13 fail
+          DEBUG[CH_SECTOR]("  [readSectors] CMD13 status check FAILED")
+          sectors_read := 0                                                     ' Card reports error - data can't be trusted
       else
         ' CMD12 path: send CMD12 to stop transmission
         if sendStopTransmission() < 0
@@ -9923,7 +9806,7 @@ PRI invalidateCacheRange(first_sector, last_sector) | idx
     if h_buf_sector[idx] >= first_sector AND h_buf_sector[idx] <= last_sector AND NOT (h_flags[idx] & HF_DIRTY)
       h_buf_sector[idx] := -1
 
-PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, clk_count, xfrq, resp, p_cache, inject_fail, tx_pad, post_status
+PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, clk_count, xfrq, resp, p_cache, inject_fail, tx_pad
 ' Write buffer into a sector using P2 streamer - hardware DMA for bulk 512-byte transfer.
 ' Reference: flash_loader.spin2 pattern for SPI writes
 '
@@ -9949,7 +9832,6 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 ' @local p_cache - Pointer to cache variable
 ' @local inject_fail - Targeted fault injection armed for this write (test hooks only)
 ' @local tx_pad - WAITX phase pad between SCK reset and XINIT (from tx_align_delay)
-' @local post_status - CMD13 result after a rejected block (recorded, never returned)
 
 ' Select buffer and cache based on type
 
@@ -10048,23 +9930,8 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 #endif
     pinh(cs)
     status := E_IO_ERROR
-  elseif resp & R1_CRC_ERROR                                                    ' Bit 3: the card REFUSED this CMD24 on its CRC-7 and did not execute it
-    ' *** A REFUSED COMMAND MEANS THE CARD IS NOT LISTENING. *** This used to fall
-    ' through to the stale-bit log below and then send a start token and 512 bytes to
-    ' a card that never entered receive-data state, and report SUCCESS afterwards.
-    ' Spec 7.2.2: the card always responds and the response indicates acceptance or
-    ' rejection, with a failed command CRC among the rejections; 7.3.2.1: the bit
-    ' reports the CRC check of the LAST command, so it is this frame and not a
-    ' leftover. E_WRITE_REJECTED because that is exactly what happened -- the card
-    ' rejected the write -- and callers already handle it.
-    DEBUG[CH_SECTOR]("  [writeSector] CMD24 REFUSED on command CRC, R1=", uhex_byte_(resp), " - no data sent")
-#ifdef SD_INCLUDE_DEBUG
-    diag_write_result := 9                                                      ' 9 = CMD24 refused on its command CRC (card never entered receive-data state)
-#endif
-    pinh(cs)
-    status := E_WRITE_REJECTED
   else
-    if resp & R1_STALE_MASK                                                     ' Stale R1 bits: idle ($01), erase reset ($02), erase seq ($10). Bit 3 cannot reach here -- it is a refusal, and is taken above
+    if resp & R1_STALE_MASK                                                     ' Stale R1 bits: idle ($01), erase reset ($02), CRC ($08), erase seq ($10)
       DEBUG[CH_SECTOR]("  [writeSector] CMD24 warning: R1=", uhex_byte_(resp), " (stale bits, proceeding)")
     sp_transfer_8($FE)                                                          ' Data start token
 
@@ -10251,23 +10118,7 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
           diag_write_result := 5                                                ' 5 = unknown reject
 #endif
           status := E_IO_ERROR
-
-        ' *** A REJECTED BLOCK DOES NOT MEAN AN IDLE CARD. *** This used to drop CS and
-        ' return. Spec 7.2.4: "While the card is busy, resetting the CS signal will not
-        ' terminate the programming process... If the card is reselected before the
-        ' programming is finished... all commands will be rejected." So the cost of
-        ' skipping the busy wait is not paid here -- it is paid by the NEXT operation,
-        ' which fails for a reason that has nothing to do with itself.
-        if waitBusyComplete() < 0
-          DEBUG[CH_SECTOR]("  [writeSector] card STILL BUSY after a rejected block - next command may be refused")
         pinh(cs)
-
-        ' $0D is the token for which the spec names CMD13 as the way to learn the cause
-        ' (7.3.3.1). Observability only: the write is already rejected and this does not
-        ' change what the caller is told.
-        if resp == DATA_WRITE_ERROR
-          post_status := checkCardStatus(@"writeSector rejected")
-          DEBUG[CH_SECTOR]("  [writeSector] post-rejection CMD13 status ", sdec_(post_status))
 
     if status == SUCCESS
       ' Wait for card to finish programming (busy period)
@@ -10531,17 +10382,6 @@ PRI waitDataResponse() : response | timeout, resp
     if GETMS() - timeout > 0
       DEBUG[CH_RECOVER]("  [waitDataResponse] TIMEOUT")
       quit
-
-#ifdef SD_INCLUDE_TEST_HOOKS
-  ' TEST HOOK: report a different token than the card sent. Placed AFTER the poll,
-  ' never instead of it -- the card's real token has to come off the wire either way
-  ' or everything downstream reads one byte late. The three rejection arms are
-  ' otherwise unreachable from a healthy card, which is why nothing tested them.
-  if test_force_dresp >= 0
-    response := test_force_dresp & DATA_RESPONSE_MASK
-    test_force_dresp := -1                                                      '  one-shot
-    test_error_count++
-#endif
 
 PRI waitBusyComplete() : status | timeout, resp, started, polls
 ' Wait for card to finish programming - polls until MISO returns $FF (not busy).
@@ -10970,12 +10810,6 @@ PRI probeCommandCrc() | resp, msg_ptr
       if NOT cmdCrcControlAccepted()
         cmd_crc_probe := CRCP_NO_RESTORE
         card_warning_flags |= CW_NO_CMD_CRC
-        ' WITHDRAW WHAT THE VERDICT STEP EARNED. The card may well have proved it
-        ' enforces at step 4, but this step then refused the driver the use of it --
-        ' CW_NO_CMD_CRC makes setCommandCRCChecking() decline this card. A capability
-        ' bit that outlives the state it mirrors tells a caller the opposite of what
-        ' the driver will do.
-        card_warning_flags &= !CC_CRC_SUPPORTED
         msg_ptr := @msg_crcp_no_restore
 
   ' *** REPORT WHAT THE CARD CONFIRMED, NOT WHAT WE ASKED FOR. *** Every arm but one
@@ -11090,7 +10924,7 @@ PRI probeDataCrc() | rxByte, idx, timeout, recv_crc, calc_crc, got_token
       sec_in_buf := -1                                                          ' NOT validated - force mount to re-read sector 0 through readSector's retry loop
       DEBUG[CH_INIT]("    [probeDataCrc] data CRC MISMATCH recv=", uhex_word_(recv_crc), " calc=", uhex_word_(calc_crc), " (not a dummy value) - sector 0 NOT cached, validation stays ON")
 
-PRI probeSpiCeiling() | saved_target_hz, default_hp, hp, idx, status, truth_crc, cand_crc, freq_for_hp, rxByte, timeout, got_token, operating_hp, sample, hp_is_clean, bForceCeilingFail
+PRI probeSpiCeiling() | saved_target_hz, default_hp, hp, idx, status, truth_crc, cand_crc, freq_for_hp, rxByte, timeout, got_token, operating_hp, sample, hp_is_clean
 ' Empirically find the highest streamer-read SCK that this card can sustain.
 '
 ' Runs ONLY on cards flagged CW_NO_DATA_CRC by probeDataCrc. Real-CRC cards
@@ -11122,11 +10956,9 @@ PRI probeSpiCeiling() | saved_target_hz, default_hp, hp, idx, status, truth_crc,
 '      breaks the inner loop and derates -- no point burning the remaining
 '      samples once we already know this rate is unsafe.
 '
-' On exit: applySPISpeed has set the operating rate. If an operating point was
-' found, sec_in_buf holds sector 0 from the final CLEAN read and mount's MBR read
-' becomes a cache hit -- that is deliberate. If the ladder exhausted, the last read
-' was one this probe REJECTED, so the tag is dropped and mount reads the card.
-' fat_buf was used as scratch and is invalidated either way.
+' On exit: applySPISpeed has set the operating rate; sec_in_buf holds
+' sector 0 from the final clean read (mount's MBR read becomes a cache hit).
+' fat_buf was used as scratch and is invalidated.
 '
 ' @local saved_target_hz - Original setOptimalSpeed target (for fallback if probe fails)
 ' @local default_hp - Half-period chosen by setOptimalSpeed
@@ -11140,18 +10972,9 @@ PRI probeSpiCeiling() | saved_target_hz, default_hp, hp, idx, status, truth_crc,
 ' @local timeout - Token-wait deadline
 ' @local got_token - TRUE once $FE start token is seen
 ' @local operating_hp - The hp at which reads were clean (or -1 if exhausted)
-' @local bForceCeilingFail - Test builds only: this probe must run and reject every sample
 
-  bForceCeilingFail := FALSE
-#ifdef SD_INCLUDE_TEST_HOOKS
-  ' Latched and disarmed HERE, not at the exit: it is one-shot per mount but has to
-  ' hold for the whole ladder, and the ground-truth failure above returns early.
-  bForceCeilingFail := test_force_spi_ceiling_fail <> 0
-  test_force_spi_ceiling_fail := 0
-#endif
-
-  ' Only relevant for dummy-CRC cards -- or a test that needs the ladder to exhaust
-  if NOT (card_warning_flags & CW_NO_DATA_CRC) AND NOT bForceCeilingFail
+  ' Only relevant for dummy-CRC cards
+  if NOT (card_warning_flags & CW_NO_DATA_CRC)
     return
 
   saved_target_hz := current_spi_target_hz
@@ -11225,16 +11048,6 @@ PRI probeSpiCeiling() | saved_target_hz, default_hp, hp, idx, status, truth_crc,
         quit
 
       cand_crc := calcDataCRC(@buf, SECTOR_SIZE)
-#ifdef SD_INCLUDE_TEST_HOOKS
-      ' TEST HOOK: reject this sample, and leave behind what a rejected sample
-      ' actually leaves -- bytes this probe has declared unusable. Zeroing them is
-      ' what makes the test an OUTCOME test: if the tag survives, the MBR read that
-      ' follows initCard() is served these bytes and the mount fails.
-      if bForceCeilingFail
-        bytefill(@buf, 0, SECTOR_SIZE)
-        cand_crc := truth_crc ^ $FFFF                                           '  guaranteed mismatch on any card, at every hp
-        test_error_count++
-#endif
       if cand_crc <> truth_crc
         DEBUG[CH_INIT]("    [probeSpiCeiling] hp=", udec_(hp), " SCK=", udec_(spi_freq / 1_000_000), " MHz: sample ", udec_(sample), "/", udec_(PROBE_SCK_SAMPLES), " CRC=", uhex_word_(cand_crc), " != truth ", uhex_word_(truth_crc), " - too fast, stepping down")
         hp_is_clean := FALSE
@@ -11251,8 +11064,7 @@ PRI probeSpiCeiling() | saved_target_hz, default_hp, hp, idx, status, truth_crc,
   if operating_hp > 0
     DEBUG[CH_INIT]("    [probeSpiCeiling] DONE: operating SPI = ", udec_(spi_freq / 1_000_000), " MHz, hp = ", udec_(operating_hp), " (default was ", udec_(default_hp), ", backoff ", udec_(operating_hp - default_hp), " steps)")
   else
-    sec_in_buf := -1                                                            ' buf holds the bytes this probe REJECTED -- must not stay cached as valid
-    DEBUG[CH_INIT]("    [probeSpiCeiling] WARNING: exhausted hp ladder, no clean rate found; operating at hp=32 (sector 0 cache dropped)")
+    DEBUG[CH_INIT]("    [probeSpiCeiling] WARNING: exhausted hp ladder, no clean rate found; operating at hp=32")
 
 PRI checkCardStatus(caller) : status | r1, cmd_status, cmd13_do_check
 ' Send CMD13 to verify card status after operation - checks R2 response for errors.
