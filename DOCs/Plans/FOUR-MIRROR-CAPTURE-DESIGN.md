@@ -1299,10 +1299,25 @@ alike:
 | reader | reads **its own** pin | reads a **neighbour** via the `AAAA`/`BBBB` selector |
 |---|---|---|
 | **`pinread()` / `TESTP`** | ⚠ the pin's **level** — **but the smart pin's `IN` FLAG instead, if a smart pin is live on it** (logged `FINDABLE-1`; this project has paid for it once) | n/a |
-| ⭐ **Smart pin** (counter, timer, ADC…) | yes | ⭐⭐ **YES — the neighbour's physical READ STATE, and it works even when the neighbour runs a live smart pin.** ±1, ±2, ±3 |
+| ⭐ **Smart pin** (counter, timer, ADC…) | yes | **YES for the neighbour's physical READ STATE** — ±1, ±2, ±3. ⛔ **Whether that still holds when the neighbour runs a LIVE smart pin is UNPROVEN** — see the correction below |
 | ⛔ **Streamer** | the **physical pad** — ⛔ **corrupted if that pin has a live smart pin** | ⛔ **NO. Measured INERT, session 71. The streamer ignores the mux entirely** |
 
-**Proven in service, not inferred** — `SD_bus_capture.spin2` runs all three of these today:
+⚠⚠ **CORRECTION (2026-08-29): the snippet below is STALE AND THE CLAIM ABOVE IT WAS OVERSTATED.**
+The three `startCounter()` calls quoted here **are not in `SD_bus_capture.spin2` any more** — they were
+replaced by the G9 machinery (`G9_OBSERVER`/`G9_CONTROL` at rel −3, and `P62_OBSERVER`/`P62_CTL_OBS` at
+rel −1, `SD_bus_capture.spin2:859-881`). ⛔ **And the live-smart-pin half has never been measured.**
+The current source labels P62 rel −1 → P61 SCK **"THE PIN ON TRIAL"** (`:874`), and the gate table at
+`DOCs/Research/SD-BUS-INSTRUMENT-GUIDE.md:265` marks G9 **"Not yet run."** `ROUND-16-RUN-SHEET.md:3037`
+says it plainly: *"No log carries a G9 verdict, so it has never run on silicon."*
+
+⭐ **Why this correction matters more than its size.** This paragraph was read on 2026-08-29 as evidence
+that GAP-2 in `P2KB-GAPS-RUNNING-LOG.md` could be closed, and that log is **hand-delivered to the P2KB
+maintainers**. Acting on it would have published a measurement we have only ever *built the experiment
+for*. The experiment is a good one — matched control on the same route, two distinct primes so a
+cross-wired route cannot read as a pass, and not one `debug()` in the measurement path — but a designed
+control is not a result. **Keep this row UNPROVEN until G9 returns a verdict.**
+
+The superseded snippet, kept only so the stale form is recognisable if it resurfaces elsewhere:
 
 ```
     startCounter(62, $7000_0000)   ' rel-1 -> P61 SCK    a smart pin reading a LIVE P_TRANSITION pin
