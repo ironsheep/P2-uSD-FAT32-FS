@@ -1210,6 +1210,9 @@ DAT  ' ---- Singleton Control ----
         test_force_probe_crc_mismatch           BYTE    0                        ' Flag: force probeDataCrc()'s genuine-mismatch arm on the next init (one-shot)
         test_force_register_crc_error           BYTE    0                        ' Counter: corrupt N received register CRCs (CSD/CID/SCR/CMD6/SD Status)
         test_force_cmd_crc_r1                   LONG    -1                       ' Substitute R1 for probeCommandCrc()'s wrong-CRC frame, so every arm of the verdict is reachable from one card (-1 = use what the card actually said)
+        test_force_ctrl_r1                      LONG    -1                       ' Substitute R1 for ONE of probeCommandCrc()'s CONTROL frames, so CRCP_BROKE and CRCP_NO_RESTORE are reachable (-1 = use what the card actually said)
+        test_force_ctrl_r1_call                 LONG    0                        ' Which control frame the substitution lands on: 1 = baseline, 2 = under checking, 3 = after the restore
+        test_ctrl_call_count                    LONG    0                        ' Control frames sent by the probe so far, counted so the hook can name one
 #endif
 
         ' BUFFERS (must be in DAT for worker cog access)
@@ -3908,6 +3911,33 @@ PUB setTestForceCmdCrcR1(r1Value)
   test_force_cmd_crc_r1 := (r1Value >= 0) ? (r1Value & $FF) : -1
 
 
+PUB setTestForceCtrlR1(r1Value, callIndex)
+'' Substitute the R1 that probeCommandCrc() sees from ONE of its CONTROL frames.
+''
+'' WHY IT EXISTS. The probe's four verdict arms are reachable through
+'' setTestForceCmdCrcR1(), but two of its outcomes are not decided at the verdict step
+'' at all: CRCP_BROKE (the card stopped taking a known-good frame once checking was on)
+'' and CRCP_NO_RESTORE (it would not come back after CMD59(0)). Both are decided by the
+'' probe's CONTROL frame, and a healthy card walks neither -- so without this hook the
+'' two most alarming things the probe can report are the two nothing can test.
+''
+'' The probe sends three control frames through one call, so the substitution names
+'' WHICH one it lands on rather than firing on the first:
+''   1 - the baseline, checking still off      -> forces CRCP_NO_BASELINE
+''   2 - the same frame under checking          -> forces CRCP_BROKE
+''   3 - the frame after CMD59(0) restores it   -> forces CRCP_NO_RESTORE
+''
+'' ARM THIS BEFORE mount(). probeCommandCrc() runs inside initCard(), inside mount(),
+'' so nothing armed afterwards can be seen by it. The arming is consumed by the frame it
+'' names, so exactly one mount is affected.
+''
+'' @param r1Value - R1 byte to substitute (0..255), or -1 to disarm and use the card's own
+'' @param callIndex - which control frame to substitute on (1, 2 or 3)
+
+  test_force_ctrl_r1 := (r1Value >= 0) ? (r1Value & $FF) : -1
+  test_force_ctrl_r1_call := callIndex
+
+
 PUB setTestForceRegisterCrcError(count)
 '' Corrupt the CRC received with the next `count` register reads - CSD (CMD9),
 '' CID (CMD10), the CMD6 switch-function status, SCR (ACMD51) and SD Status.
@@ -4029,6 +4059,9 @@ PUB clearTestErrors()
   test_force_probe_crc_mismatch := 0
   test_force_register_crc_error := 0
   test_force_cmd_crc_r1 := -1
+  test_force_ctrl_r1 := -1
+  test_force_ctrl_r1_call := 0
+  test_ctrl_call_count := 0
 
 #endif                                                  ' SD_INCLUDE_TEST_HOOKS (fault injection)
 
@@ -10598,6 +10631,20 @@ PRI cmdCrcControlAccepted() : bAccepted | resp
 ' @local resp - R1 response byte
 
   resp := cmd(CMD16, SECTOR_SIZE)
+#ifdef SD_INCLUDE_TEST_HOOKS
+  ' TEST HOOK: substitute the R1 on ONE NAMED control frame. The probe sends three of
+  ' them -- baseline, under checking, after the restore -- through this one call, so the
+  ' hook names WHICH rather than firing on the first it meets. It exists because
+  ' CRCP_BROKE and CRCP_NO_RESTORE are the two outcomes a healthy card can never
+  ' produce, and they are decided HERE rather than at the verdict step. Armed before
+  ' mount(), like setTestForceCmdCrcR1(), because the probe runs inside initCard().
+  test_ctrl_call_count++
+  if test_force_ctrl_r1 >= 0 AND test_ctrl_call_count == test_force_ctrl_r1_call
+    resp := test_force_ctrl_r1
+    cmd_r1_ms := 0                                                              '  a substituted R1 is an R1 that arrived
+    test_force_ctrl_r1 := -1                                                    '  one-shot: only the frame it named
+    test_error_count++
+#endif
   bAccepted := (cmd_r1_ms >= 0) AND ((resp & R1_FATAL_MASK) == 0)
 
 PRI probeCommandCrc() | resp, msg_ptr
@@ -10656,6 +10703,9 @@ PRI probeCommandCrc() | resp, msg_ptr
 
   cmd_crc_probe := CRCP_NOT_RUN
   msg_ptr := @msg_crcp_no_baseline
+#ifdef SD_INCLUDE_TEST_HOOKS
+  test_ctrl_call_count := 0                                                     ' the hook names a frame within THIS probe, not since boot
+#endif
 
   if NOT cmdCrcControlAccepted()                                                ' STEP 1: control, with checking still OFF
     cmd_crc_probe := CRCP_NO_BASELINE

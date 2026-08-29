@@ -495,7 +495,7 @@ PUB go() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, retryA
     sd.unmount()
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     probeCode := sd.getCommandCRCProbe()
-    probeCodeUnforced := probeCode                                              ' what THIS card does, for the one-shot check in test 18
+    probeCodeUnforced := probeCode                                              ' what THIS card does, for the one-shot check in test 20
     debug("  [card] command-CRC probe=", udec_(probeCode), " capabilities=", uhex_byte_(sd.cardCapabilities()), " warnings=", uhex_byte_(sd.cardWarnings()))
     utils.startTest(@"Probe reaches a verdict and leaves a usable card")
     utils.setCheckCountPerTest(2)
@@ -556,15 +556,56 @@ PUB go() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, retryA
     utils.evaluateSubValue(sd.cardCapabilities() & sd.CC_CRC_SUPPORTED, @"CC_CRC_SUPPORTED withheld", 0)
     utils.showSubTestResults()
 
-    ' Test 18: the hook is one-shot, so the mount after it reports the card
-    ' again rather than the last forced value. Without this, tests 15-17 could
+    ' Test 18: THE CONTROL FRAME'S OWN LIMB, which is a different question from
+    ' the verdict's. Steps 3 and 5 of the probe ask "does this card still take a
+    ' frame we KNOW is good?", and a card that answers no once checking is on is
+    ' CRCP_BROKE -- the outcome that raises CW_NO_CMD_CRC and stops the driver
+    ' ever asking that card for checking again.
+    '
+    ' *** BIT 3 IS FORCED HERE BECAUSE IT IS THE BIT THE PREDICATE IS LIKELIEST
+    ' TO BE BLIND TO. *** It is the rejection a card that enforces would actually
+    ' send, and it is absent from R1_FATAL_MASK while the driver's own
+    ' R1_STALE_MASK calls it a stale bit worth proceeding past. A control
+    ' predicate that ignores bit 3 reads this frame as ACCEPTED, walks on to the
+    ' verdict, and files a card that broke under CMD59 as one that enforces.
+    utils.startTest(@"A control frame rejected under checking is CRCP_BROKE")
+    utils.setCheckCountPerTest(3)
+    sd.unmount()
+    sd.setTestForceCtrlR1($08, 2)                                               ' CRC-error R1 on the frame sent under checking
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(sd.getCommandCRCProbe(), @"probe says BROKE", sd.CRCP_BROKE)
+    utils.evaluateSubValue(sd.cardWarnings() & sd.CW_NO_CMD_CRC, @"CW_NO_CMD_CRC raised", sd.CW_NO_CMD_CRC)
+    utils.evaluateSubValue(status, @"mount still succeeds", 0)
+    utils.showSubTestResults()
+
+    ' Test 19: the other control limb, and the one with a user-visible tail. The
+    ' probe's last act is CMD59(0) followed by one more known-good frame; if THAT
+    ' is refused the card did not come back, and the probe must report
+    ' CRCP_NO_RESTORE rather than whatever verdict step 4 reached.
+    '
+    ' *** AND THE DRIVER MUST NOT THEN CLAIM THE CARD IS NOT CHECKING. *** A frame
+    ' refused after CMD59(0) is evidence the card is STILL checking. So
+    ' commandCRCChecking(), a public getter, has to report ON -- recording OFF
+    ' publishes the one thing this step just failed to establish.
+    utils.startTest(@"A control frame refused after the restore is CRCP_NO_RESTORE")
+    utils.setCheckCountPerTest(3)
+    sd.unmount()
+    sd.setTestForceCtrlR1($08, 3)                                               ' CRC-error R1 on the frame sent after CMD59(0)
+    sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(sd.getCommandCRCProbe(), @"probe says NO_RESTORE", sd.CRCP_NO_RESTORE)
+    utils.evaluateSubValue(sd.cardWarnings() & sd.CW_NO_CMD_CRC, @"CW_NO_CMD_CRC raised", sd.CW_NO_CMD_CRC)
+    utils.evaluateSubBool(sd.commandCRCChecking(), @"checking reported ON -- the restore was never confirmed", true)
+    utils.showSubTestResults()
+
+    ' Test 20: the hook is one-shot, so the mount after it reports the card
+    ' again rather than the last forced value. Without this, tests 15-19 could
     ' leave a forged capability standing for everything downstream.
     utils.startTest(@"Forced probe outcome does not survive the next mount")
     sd.unmount()
     sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     utils.evaluateSingleValue(sd.getCommandCRCProbe(), @"probe re-ran unforced", probeCodeUnforced)
 
-    ' Test 19: the public enable, default OFF, and its per-card refusal.
+    ' Test 21: the public enable, default OFF, and its per-card refusal.
     ' The driver must not be asking for command-CRC checking after a mount --
     ' CRC OFF is the shipping default and the control the whole regression run
     ' is measured against. Enabling is then either accepted or refused with
@@ -587,7 +628,7 @@ PUB go() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, retryA
     utils.evaluateSubBool(sd.commandCRCChecking(), @"checking is OFF again", false)
     utils.showSubTestResults()
 
-    ' Test 20: the card is still usable after the enable/disable round trip.
+    ' Test 22: the card is still usable after the enable/disable round trip.
     ' A card that survives CMD59 in the probe but not in the API would leave
     ' the filesystem broken with nothing pointing at the cause.
     utils.startTest(@"Card still reads after the CMD59 round trip")
