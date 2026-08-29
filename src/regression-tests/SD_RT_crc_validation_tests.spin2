@@ -16,6 +16,7 @@
 ''   - setTestFailSector(lba, TF_READ) - Fail one named LBA, single- OR multi-block
 ''   - setTestForceRegisterCrcError(count) - Corrupt N received register CRCs
 ''   - setTestForceProbeCrcMismatch(on) - Force the init-time probe's mismatch arm
+''   - setTestForceCmdCrcR1(r1) - Force each arm of the command-CRC probe's verdict
 ''   - debugCalcCommandCRC(op, arg) - The command CRC-7 every frame builder uses
 ''   - getTestErrorCount() - Count of injected errors triggered
 ''   - clearTestErrors() - Reset all injection state
@@ -28,6 +29,7 @@
 ''   - Register CRC (CSD/CID/SCR/CMD6/SD Status validation and its retry)
 ''   - Init-Time Probe CRC (a failed probe must not leave sector 0 cached)
 ''   - Command CRC-7 (the byte cmd() appends is this frame's, not CMD8's)
+''   - Command CRC Enable (CMD59 probe, INCLUDING its negative limb, and the public enable)
 ''
 '' =================================================================================================
 
@@ -87,7 +89,7 @@ mbBuffer_guard  BYTE    0[utils.GUARD_SIZE]
 vecBuffer       BYTE    0[BUFFER_SIZE]
 cidBuffer       BYTE    0[16]
 
-PUB go() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, retryAfter, mismatchBefore, mismatchAfter, errCount, bDummyCrcCard, bPatternOk, readCt, failPath
+PUB go() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, retryAfter, mismatchBefore, mismatchAfter, errCount, bDummyCrcCard, bPatternOk, readCt, failPath, probeCode, probeCodeUnforced, bNoCmdCrcCard
 '' Main entry point for CRC validation regression tests
 
     debug(" ")
@@ -471,6 +473,125 @@ PUB go() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, retryA
     utils.evaluateSubValueHex(sd.debugCalcCommandCRC(55, 0), @"CMD55 arg 0 -> 65", $65)
     utils.evaluateSubValueHex(sd.debugCalcCommandCRC(51, 0), @"ACMD51 arg 0 -> C7", $C7)
     utils.showSubTestResults()
+
+
+    ' ======================================================================
+    ' TEST GROUP: Command CRC Enable (CMD59)
+    ' ======================================================================
+    utils.startTestGroup(@"Command CRC Enable (CMD59)")
+
+    ' Test 14: what THIS card did, unforced. No hook armed -- this is the
+    ' catalog data point, and the only assertion that can be made without
+    ' knowing the card is that the probe reached a verdict and left a card
+    ' the driver can still use.
+    '
+    ' PRE-REGISTERED: the two "asdfg" counterfeits -- Lerdisk 1GB $0000_01F4
+    ' and Cloudisk 2GB $0000_1680 -- are predicted to come back NO_ENFORCE or
+    ' BROKE rather than ENFORCES. They fabricate the CRC-16 they SEND (both
+    ' are confirmed CW_NO_DATA_CRC carriers), and a controller that does not
+    ' compute the CRC it transmits is a fair bet to mishandle the one it
+    ' receives. Written down here so the catalog survey TESTS the prediction
+    ' instead of discovering the result.
+    sd.unmount()
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    probeCode := sd.getCommandCRCProbe()
+    probeCodeUnforced := probeCode                                              ' what THIS card does, for the one-shot check in test 18
+    debug("  [card] command-CRC probe=", udec_(probeCode), " capabilities=", uhex_byte_(sd.cardCapabilities()), " warnings=", uhex_byte_(sd.cardWarnings()))
+    utils.startTest(@"Probe reaches a verdict and leaves a usable card")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubBool(probeCode <> sd.CRCP_NOT_RUN, @"probe ran during init", true)
+    utils.evaluateSubValue(status, @"card still mounts after the probe", 0)
+    utils.showSubTestResults()
+
+    ' Test 15: THE NEGATIVE LIMB, AND IT IS THE WHOLE VALUE OF THE PROBE.
+    '
+    ' A card that takes CMD59 and keeps working has proven only that it
+    ' TOLERATED the command. The probe sends one frame whose CRC-7 is
+    ' deliberately wrong; a card that answers that frame CLEANLY is ignoring
+    ' what it was just told to check, and that is a DIFFERENT finding from
+    ' enforcement. This test forces exactly that R1 and requires the probe to
+    ' say CRCP_NO_ENFORCE and to withhold CC_CRC_SUPPORTED.
+    '
+    ' *** THIS TEST FAILS IF THE PROBE EVER COLLAPSES "accepted but does not
+    ' enforce" INTO "enforces". *** That collapse is invisible to every other
+    ' test here, because a healthy card never walks this arm -- which is why
+    ' the arm is reachable only through setTestForceCmdCrcR1(), armed before
+    ' mount() because the probe runs inside initCard().
+    utils.startTest(@"Wrong CRC ACCEPTED is recorded as NO_ENFORCE, not as enforcement")
+    utils.setCheckCountPerTest(3)
+    sd.unmount()
+    sd.setTestForceCmdCrcR1($00)                                                ' card answers the corrupt frame cleanly
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    probeCode := sd.getCommandCRCProbe()
+    utils.evaluateSubValue(probeCode, @"probe says NO_ENFORCE", sd.CRCP_NO_ENFORCE)
+    utils.evaluateSubValue(sd.cardCapabilities() & sd.CC_CRC_SUPPORTED, @"CC_CRC_SUPPORTED withheld", 0)
+    utils.evaluateSubValue(status, @"mount still succeeds", 0)
+    utils.showSubTestResults()
+
+    ' Test 16: the POSITIVE limb of the same discriminator. R1 bit 3 is the
+    ' bit the spec names for a rejected command CRC (7.2.2: "If CRC error is
+    ' detected, card returns CRC error in R1 response regardless of command
+    ' index"). Forced here so both limbs are measured on one card -- a
+    ' discriminator with only one limb exercised has been shipped inverted in
+    ' this project before.
+    utils.startTest(@"Wrong CRC REJECTED with R1 bit 3 is recorded as ENFORCES")
+    utils.setCheckCountPerTest(2)
+    sd.unmount()
+    sd.setTestForceCmdCrcR1($08)                                                ' R1 CRC-error bit
+    sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(sd.getCommandCRCProbe(), @"probe says ENFORCES", sd.CRCP_ENFORCES)
+    utils.evaluateSubValue(sd.cardCapabilities() & sd.CC_CRC_SUPPORTED, @"CC_CRC_SUPPORTED earned", sd.CC_CRC_SUPPORTED)
+    utils.showSubTestResults()
+
+    ' Test 17: a refusal that is NOT a CRC refusal. The card rejected the
+    ' corrupt frame with illegal-command instead of the CRC bit, so something
+    ' was refused but CRC checking cannot be claimed. Third distinct outcome,
+    ' and it must not be read as either of the two above.
+    utils.startTest(@"Wrong CRC refused without the CRC bit is ODD_REJECT")
+    utils.setCheckCountPerTest(2)
+    sd.unmount()
+    sd.setTestForceCmdCrcR1($04)                                                ' illegal command, not a CRC error
+    sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(sd.getCommandCRCProbe(), @"probe says ODD_REJECT", sd.CRCP_ODD_REJECT)
+    utils.evaluateSubValue(sd.cardCapabilities() & sd.CC_CRC_SUPPORTED, @"CC_CRC_SUPPORTED withheld", 0)
+    utils.showSubTestResults()
+
+    ' Test 18: the hook is one-shot, so the mount after it reports the card
+    ' again rather than the last forced value. Without this, tests 15-17 could
+    ' leave a forged capability standing for everything downstream.
+    utils.startTest(@"Forced probe outcome does not survive the next mount")
+    sd.unmount()
+    sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSingleValue(sd.getCommandCRCProbe(), @"probe re-ran unforced", probeCodeUnforced)
+
+    ' Test 19: the public enable, default OFF, and its per-card refusal.
+    ' The driver must not be asking for command-CRC checking after a mount --
+    ' CRC OFF is the shipping default and the control the whole regression run
+    ' is measured against. Enabling is then either accepted or refused with
+    ' E_NOT_SUPPORTED, and which one depends on what the probe found: a card
+    ' flagged CW_NO_CMD_CRC already broke once under CMD59 and must not be
+    ' asked again.
+    bNoCmdCrcCard := (sd.cardWarnings() & sd.CW_NO_CMD_CRC) <> 0
+    utils.startTest(@"setCommandCRCChecking honours the default and the per-card refusal")
+    utils.setCheckCountPerTest(4)
+    utils.evaluateSubBool(sd.commandCRCChecking(), @"checking is OFF after mount", false)
+    status := sd.setCommandCRCChecking(true)
+    if bNoCmdCrcCard
+        utils.evaluateSubValue(status, @"enable refused on a CW_NO_CMD_CRC card", sd.E_NOT_SUPPORTED)
+        utils.evaluateSubBool(sd.commandCRCChecking(), @"and checking stayed OFF", false)
+    else
+        utils.evaluateSubValue(status, @"enable accepted", 0)
+        utils.evaluateSubBool(sd.commandCRCChecking(), @"and checking reports ON", true)
+    status := sd.setCommandCRCChecking(false)
+    utils.evaluateSubValue(status, @"disable accepted", 0)
+    utils.evaluateSubBool(sd.commandCRCChecking(), @"checking is OFF again", false)
+    utils.showSubTestResults()
+
+    ' Test 20: the card is still usable after the enable/disable round trip.
+    ' A card that survives CMD59 in the probe but not in the API would leave
+    ' the filesystem broken with nothing pointing at the cause.
+    utils.startTest(@"Card still reads after the CMD59 round trip")
+    utils.evaluateSingleValue(sd.readSectorRaw(0, @readBuffer), @"sector 0 reads back after CMD59 on and off", 0)
 
     ' ======================================================================
     ' Cleanup and Summary

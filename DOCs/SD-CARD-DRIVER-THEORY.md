@@ -452,8 +452,14 @@ a driver defect — each is a documented property of the card in the socket.
 | Flag | Meaning | Driver response |
 |------|---------|-----------------|
 | `CW_CMD13_UNRELIABLE` ($01) | CMD13 probe failed at init | Runtime status checks disabled for this card |
-| `CW_CMD23_SUPPORTED` ($02) | CMD23 (SET_BLOCK_COUNT) confirmed working in SPI mode | Used for multi-block transfers |
+| `CC_CMD23_SUPPORTED` ($02) | CMD23 (SET_BLOCK_COUNT) confirmed working in SPI mode | Used for multi-block transfers |
 | `CW_NO_DATA_CRC` ($04) | Card returns a placeholder data-block CRC | Read-side CRC validation disabled **for this card only** |
+| `CC_CRC_SUPPORTED` ($08) | Card rejected a deliberately wrong command CRC-7 | `setCommandCRCChecking()` will buy real protection on this card |
+| `CW_NO_CMD_CRC` ($10) | Card took CMD59 and then failed a known-good frame | `setCommandCRCChecking(TRUE)` refused for this card |
+
+The `CC_*` half is read with `cardCapabilities()` and the `CW_*` half with
+`cardWarnings()`; the two share one internal store and one bit assignment, so no
+value collides and a flag cannot be misread as the other kind.
 
 **Dummy data CRCs.** Some counterfeit and marginal SDSC units return a constant
 placeholder instead of a real data-block CRC. Under strict validation every
@@ -759,13 +765,14 @@ That seam is not hypothetical. Until 2026-08-29 the driver sent `CRC_CMD8 = $87`
 CRC byte of every command except CMD0, while a correct-but-unreferenced
 `CRC_CMD55` sat beside it in the same `CON` block.
 
-**This is legal, and it changes nothing a card can observe today.** In SPI mode
-the command CRC is a don't-care unless the host enables checking with CMD59,
-which this driver does not send; the two frames the spec makes mandatory (CMD0
-and CMD8) were both already correct. What changes is that the field now carries
-information: a bus capture decoded with `tools/cap_decode.py` verifies CRC-7
-independently, so `crc7_ok=False` on a command frame is now evidence rather than
-the expected reading.
+**Sending the wrong byte was legal, and no card could observe it.** In SPI mode
+the command CRC is a don't-care unless the host enables checking with CMD59, and
+before v1.8.0 the driver never sent CMD59; the two frames the spec makes mandatory
+(CMD0 and CMD8) were both already correct. What changed first is that the field
+now carries information: a bus capture decoded with `tools/cap_decode.py` verifies
+CRC-7 independently, so `crc7_ok=False` on a command frame is now evidence rather
+than the expected reading. What changed next is that the byte can now be checked
+by the card — see below.
 
 The routine costs 8 ALU instructions per bit at 2 clocks each plus a 4-clock
 taken branch — 20 clocks a bit, 800 clocks for the frame, 2.3 µs at 350 MHz —
@@ -775,6 +782,51 @@ against roughly 164 µs of payload for a 512-byte transfer at 25 MHz SCK.
 independently written CRC-7 in Python over every command the driver can issue;
 `debugCalcCommandCRC()` (under `SD_INCLUDE_DEBUG`) is what pins the same vectors
 on real silicon in `SD_RT_crc_validation_tests`.
+
+### Asking the card to check it — CMD59
+
+Computing a correct CRC-7 protects nothing by itself. Physical Layer 7.2.2 makes
+CMD59 (`CRC_ON_OFF`) the only switch for command-CRC checking in SPI mode, states
+that the interface powers up with checking **off**, and says a CRC error is
+reported in R1 "regardless of command index". `setCommandCRCChecking(enabled)`
+sends it. **The default is off** — v1.8.0 changes nothing on the wire for an
+application that does not ask.
+
+What it is worth: a command frame carries the opcode and a 32-bit argument, and on
+a read or a write that argument is the LBA. With checking off, a bit flipped in it
+on the wire is a valid command addressing the wrong sector, and nothing anywhere
+notices. This is the mechanism the spec provides to separate "the host computed a
+bad address" from "the address was corrupted in transit" — the two hypotheses left
+standing by the coherent FAT sector once found written to LBA 0 on a live card.
+
+**A card that tolerates CMD59 is not a card that checks.** `probeCommandCrc()` runs
+in every init, beside the CMD13 and CMD23 probes, and it does not stop at "the card
+accepted the enable and kept working". It sends a known-good control frame with
+checking off, turns checking on, repeats the control frame, and then sends the same
+frame with **one CRC bit deliberately flipped** — the end bit left set, so the only
+thing wrong with it is the thing the card was just told to check. A card that
+rejects it with R1 bit 3 earns `CC_CRC_SUPPORTED`. A card that answers it cleanly
+is recorded as `CRCP_NO_ENFORCE`, which is a different finding and is never folded
+into the first: without that step, a card that ignores CMD59 is indistinguishable
+from one that enforces, and a fallback would end up built for the wrong card.
+`getCommandCRCProbe()` (`SD_INCLUDE_DEBUG`) reports which of the outcomes was
+reached.
+
+**The fallback.** A card that accepts CMD59 and then fails the known-good frame is
+flagged `CW_NO_CMD_CRC`, and `setCommandCRCChecking(TRUE)` is refused on it with
+`E_NOT_SUPPORTED` rather than repeating what broke it — the same shape as
+`CW_NO_DATA_CRC`, which disables read-CRC validation on cards that do not compute
+one.
+
+**The probe also establishes a known state.** 7.2.2 says checking follows the CMD59
+setting "after the card is put into SPI mode ... including CMD0", and says nothing
+about a soft CMD0 clearing it, so a card left enabled by a bootloader or by a
+previous run arrives in a state a host would otherwise inherit blind. The probe's
+closing `CMD59(0)` is that normalization. A second, earlier one before ACMD41 — the
+mirror of the spec's own advice — was considered and deliberately not added: every
+frame the driver sends now carries its own correct CRC, so an inherited enabled
+state is benign rather than fatal, and a card that mishandles CMD59 would be broken
+in a window where the failure is indistinguishable from a dead card.
 
 ## Cluster Allocation
 
@@ -1077,6 +1129,10 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | `fileSize() : size` | File size from last directory read |
 | `attributes() : attr` | Attributes from last directory read |
 | `setDate(y,m,d,h,mi,s)` | Set date/time for new files |
+| `cardWarnings() : flags` | `CW_*` bitmask -- what this card cannot do properly |
+| `cardCapabilities() : flags` | `CC_*` bitmask -- what this card was proved to do |
+| `setCommandCRCChecking(enabled) : status` | CMD59. Ask the card to verify the CRC-7 on our command frames. **Default off** |
+| `commandCRCChecking() : bool` | Whether CMD59(1) is in force right now |
 | `getDate() : y, m, d, h, mi, s` | Get current clock (auto-increments from last `setDate()`) |
 | `getSPIFrequency() : hz` | Current SPI clock frequency |
 | `getCardMaxSpeed() : hz` | Card's reported max speed from CSD |
@@ -1154,7 +1210,8 @@ diagnosing the wrong thing.
 | `getCRCMatchCount() : count` | CRC match count |
 | `getCRCMismatchCount() : count` | CRC mismatch count |
 | `getCRCRetryCount() : count` | CRC retry count |
-| `setCRCValidation(enabled)` | Enable/disable CRC checking |
+| `setCRCValidation(enabled)` | Enable/disable HOST-side checking of the CRC-16 the card sends with read data. **Not** `setCommandCRCChecking()`, which is the card checking the CRC-7 we send with a command |
+| `getCommandCRCProbe() : code` | `CRCP_*` -- what the init probe established about command-CRC checking on this card, including `CRCP_NO_ENFORCE` |
 | `getWriteDiag() : result_code, r1_resp, data_resp, sector_num` | Last write diagnostic data |
 | `debugGetRootSec() : sector` | Root directory sector |
 | `debugGetDirSec() : sector` | Calling cog's directory sector |
@@ -1183,6 +1240,7 @@ genuine one: same error code, same cache invalidation, same diagnostic counters.
 | `getTestWriteCallCount() : count` | `writeSector()` calls counted since arming |
 | `setTestForceReadError(count)` | Inject N forced CRC mismatches on reads of any sector |
 | `setTestForceWriteError(enabled)` | Inject one-shot write CRC corruption on any sector |
+| `setTestForceCmdCrcR1(r1)` | Substitute the R1 the command-CRC probe sees from its deliberately-wrong frame, so every arm of the verdict is reachable from any card. Arm before `mount()` |
 | `setTestMaxClusters(max)` | Set artificial cluster limit (disk-full testing) |
 | `getTestErrorCount() : count` | Count of injected test errors triggered |
 | `clearTestErrors()` | Reset all injection state, leaving no residue |

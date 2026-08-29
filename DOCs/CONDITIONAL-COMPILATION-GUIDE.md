@@ -153,6 +153,8 @@ With no feature flags, the driver provides all standard filesystem operations:
 - `deleteFile()` / `renameFile()` / `moveFile()`
 - `makeDirectory()` / `changeDirectory()` / `readDirectory()`
 - `fileSize()` / `freeSpace()` / `sectorsPerCluster()` / `error()`
+- `cardWarnings()` / `cardCapabilities()` — what the init-time probes found out about this card
+- `setCommandCRCChecking()` / `commandCRCChecking()` — CMD59, the card-side check of the CRC-7 we send. Core rather than gated because the thing it controls is core: `cmd()` builds every command frame in every build, and the capability probe that decides whether the card can be asked runs in every init beside the CMD13 and CMD23 probes
 - `driverVersion()` / `driverVersionString()` — present in every build, including this one, so a core-only driver can still identify itself
 
 This is sufficient for the vast majority of applications. The example programs (`src/EXAMPLES/`) use no feature flags at all.
@@ -489,8 +491,8 @@ marker text itself rather than by an invented number:
 | `Raw Sector Access [SD_INCLUDE_RAW]` | `SD_INCLUDE_RAW` | `initCardOnly()`, `readSectors()`, `writeSectors()`, `cardSizeSectors()` |
 | `Card Registers [SD_INCLUDE_REGISTERS]` | `SD_INCLUDE_REGISTERS` | `readCIDRaw()`, `readCSDRaw()`, `readSCRRaw()`, `readSDStatusRaw()`, `getReadTimeout()`, `getWriteTimeout()`, `getCardMaxSpeed()` |
 | `Speed Control [SD_INCLUDE_SPEED] + Card Info` | `SD_INCLUDE_SPEED` | `attemptHighSpeed()`, `checkHighSpeedCapability()`, `setSPISpeed()`, `isHighSpeedActive()` |
-| `Debug / Diagnostics [SD_INCLUDE_DEBUG]` | `SD_INCLUDE_DEBUG` | `getReadDiag()`, `getWriteDiag()`, `getCRCDiag()`, `debugReadSectorSlow()` |
-| `Fault injection [SD_INCLUDE_TEST_HOOKS]` | `SD_INCLUDE_TEST_HOOKS` | `setTestFailSector()`, `setTestForceReadError()`, `setTestForceWriteError()`, `clearTestErrors()` |
+| `Debug / Diagnostics [SD_INCLUDE_DEBUG]` | `SD_INCLUDE_DEBUG` | `getReadDiag()`, `getWriteDiag()`, `getCommandCRCProbe()`, `debugReadSectorSlow()` |
+| `Fault injection [SD_INCLUDE_TEST_HOOKS]` | `SD_INCLUDE_TEST_HOOKS` | `setTestFailSector()`, `setTestForceReadError()`, `setTestForceWriteError()`, `setTestForceCmdCrcR1()`, `clearTestErrors()` |
 | `Destructive card operations [SD_INCLUDE_TEST_HOOKS]` | `SD_INCLUDE_TEST_HOOKS` | `debugZeroRootSector()`, `debugEraseBlock()` |
 
 If a flag is not defined, calling any of its methods causes a **linker error** at compile time. There is no silent failure -- you get a clear "method not found" message pointing you to the missing feature flag.

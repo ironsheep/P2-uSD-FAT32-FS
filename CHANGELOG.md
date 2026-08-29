@@ -117,7 +117,8 @@ behave alike, and high-speed mode can be left without stranding the card.
 - **Every command now carries its own CRC.** The driver sent one particular
   command's CRC byte — CMD8's — on every command it issued except CMD0. Cards
   ignore that field in SPI mode unless the host turns checking on with CMD59,
-  which this driver does not do, so no card has rejected a command because of it.
+  which no release before this one did, so no card has rejected a command because
+  of it.
   It matters in one situation: a card left with command CRC checking enabled by
   whatever ran before this driver — a bootloader, or another driver sharing the
   board — rejects every command whose CRC is wrong, and it reports the rejection
@@ -146,6 +147,27 @@ behave alike, and high-speed mode can be left without stranding the card.
   as a proxy for "is the clock fast" should read `getSPIFrequency()` instead.
 
 ### New Features
+
+- **The card can now be asked to check the CRC on every command it receives.**
+  A command frame carries the opcode and a 32-bit argument, and on a read or a
+  write that argument is the sector address. Until now nothing verified it: a bit
+  disturbed on the wire produced a valid command addressing the wrong sector, and
+  no part of the system noticed. `setCommandCRCChecking(TRUE)` turns on the card's
+  own verification of that CRC. **It is off by default**, which is the state the
+  card powers up in, so nothing changes for an application that does not ask.
+
+  Mounting now establishes whether asking is worth anything on the card in the
+  socket. Accepting the request and actually checking are different behaviours,
+  and a card doing the first while not doing the second looks identical from
+  outside — so the driver sends one command whose CRC is deliberately wrong and
+  sees whether the card objects. `cardCapabilities()` reports `CC_CRC_SUPPORTED`
+  only for a card that objected. A card that accepts the request and then stops
+  working is flagged, and the request is refused on that card afterwards rather
+  than repeated.
+
+  `commandCRCChecking()` reports the current state. The setting is per-card:
+  mounting a card leaves checking off, so a choice made for one card never
+  carries into the next.
 
 - **The driver can now report its own version.** `driverVersion()` returns the
   major, minor and patch numbers; `driverVersionString()` returns them as

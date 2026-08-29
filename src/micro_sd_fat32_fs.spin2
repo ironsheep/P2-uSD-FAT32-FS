@@ -277,6 +277,8 @@ CON ' command codes for worker cog
   CMD_DEBUG_ERASE_BLOCK    = 42                                               ' TEST: Erase one erase-block region: param0=start_sector
 #endif
 
+  CMD_SET_CMD_CRC          = 52                                               ' Send CMD59 (CRC_ON_OFF): param0=1 turns card-side command-CRC checking on, 0 turns it off
+
   CMD_READ_SECTOR_RAW      = 20                                               ' Raw single sector read: param0=sector, param1=buffer ptr (infrastructure - used across multiple feature flags)
 
 #ifdef SD_INCLUDE_RAW
@@ -346,6 +348,7 @@ CON ' error codes
   E_NO_CARD                = -8                                               ' No card detected in slot (MISO idle during CMD0 probe)
   E_CARD_WEDGED            = -9                                               ' RESERVED, NOT CURRENTLY PRODUCED. Means: card PRESENT but no longer answering; only a power cycle clears it, and any volume on it may be inconsistent. The v1.8.0 detection for this state was measured INVERTED at the bench and withdrawn -- see initCard() and PUNCH-LIST. The code and its meaning stand; nothing returns it until presence can be detected soundly
   E_BAD_PIN_CONFIG         = -9                                               ' SPI pins too far apart (SCK must be within +/-3 of MOSI and MISO)
+  E_NOT_SUPPORTED          = -10                                              ' The card was ASKED and would not do it -- it refused the command, or took it and then misbehaved. Distinct from E_BAD_RESPONSE, which means the card answered WRONGLY rather than declined
   E_NOT_MOUNTED            = -20                                              ' Filesystem not mounted
   E_INIT_FAILED            = -21                                              ' Card initialization failed
   E_NOT_FAT32              = -22                                              ' Card not formatted as FAT32
@@ -396,6 +399,7 @@ CON ' card WARNING flags -- things that are WRONG or DEGRADED about this card
   CW_NONE              = $00                                                  ' No warnings
   CW_CMD13_UNRELIABLE  = $01                                                  ' CMD13 probe failed at init; status checks disabled for this card
   CW_NO_DATA_CRC       = $04                                                  ' Card returns a dummy data-block CRC; read-CRC validation disabled for this card
+  CW_NO_CMD_CRC        = $10                                                  ' Card took CMD59 and then failed a known-good frame; command-CRC checking is refused for this card
 
 CON ' high-speed negotiation policy [SD_INCLUDE_SPEED]
   {Spin2_Doc_CON}
@@ -415,12 +419,37 @@ CON ' card CAPABILITY flags -- things this card CAN do
   ' collides and a flag can never be misread as the other kind.
   CC_NONE              = $00                                                  ' No capabilities detected
   CC_CMD23_SUPPORTED   = $02                                                  ' CMD23 (SET_BLOCK_COUNT) confirmed working in SPI mode
+  CC_CRC_SUPPORTED     = $08                                                  ' Card PROVED it checks command CRC-7 by rejecting a deliberately wrong one. Tolerating CMD59 does not earn this bit
 
   ' Masks that split the internal store. Kept adjacent to the flags so adding a flag
   ' and forgetting to classify it is a visible omission rather than a silent one:
   ' an unclassified bit would be returned by NEITHER accessor.
-  CW_WARNING_MASK      = CW_CMD13_UNRELIABLE | CW_NO_DATA_CRC
-  CC_CAPABILITY_MASK   = CC_CMD23_SUPPORTED
+  CW_WARNING_MASK      = CW_CMD13_UNRELIABLE | CW_NO_DATA_CRC | CW_NO_CMD_CRC
+  CC_CAPABILITY_MASK   = CC_CMD23_SUPPORTED | CC_CRC_SUPPORTED
+
+CON ' command-CRC probe outcomes -- WHAT probeCommandCrc() ACTUALLY ESTABLISHED
+  {Spin2_Doc_CON}
+  ' Read with getCommandCRCProbe() [SD_INCLUDE_DEBUG]. cardCapabilities() answers the
+  ' one question an application asks -- does this card check the CRC-7 on our commands
+  ' -- and these codes say WHY the answer came out that way. Two channels on purpose:
+  ' CC_CRC_SUPPORTED is earned by CRCP_ENFORCES and by nothing else, and every other
+  ' code here is a different reason that bit is clear.
+  '
+  ' *** CRCP_NO_ENFORCE IS THE WHOLE VALUE OF THE PROBE. *** A card that takes CMD59(1)
+  ' and keeps working has proved only that it TOLERATED the command. Without the
+  ' deliberately-wrong-CRC step, a card that ignores what it was just told to check is
+  ' indistinguishable from one that enforces -- we would record it as working and then
+  ' build a fallback for the wrong card. This project has shipped an inverted
+  ' discriminator once already for exactly that reason; see the MISO presence note in
+  ' initCard().
+  CRCP_NOT_RUN         = 0                                                    ' The probe has not run since power-up (no successful initCard())
+  CRCP_ENFORCES        = 1                                                    ' CMD59(1) taken, known-good frame OK, WRONG CRC-7 REJECTED with R1 bit 3 -- the card checks. The only code that sets CC_CRC_SUPPORTED
+  CRCP_NO_ENFORCE      = 2                                                    ' CMD59(1) taken, known-good frame OK, wrong CRC-7 ACCEPTED -- the card ignores what it was told to check
+  CRCP_ODD_REJECT      = 3                                                    ' Wrong CRC-7 rejected, but with a fatal R1 bit other than CRC -- something was refused, checking cannot be claimed
+  CRCP_CMD59_REJECT    = 4                                                    ' CMD59(1) itself was refused or never answered -- the card will not turn checking on
+  CRCP_BROKE           = 5                                                    ' CMD59(1) taken, then a KNOWN-GOOD frame failed. This is the CW_NO_CMD_CRC carrier
+  CRCP_NO_BASELINE     = 6                                                    ' The control frame failed with checking still OFF -- CMD59 was never sent and NOTHING was concluded about this card
+  CRCP_NO_RESTORE      = 7                                                    ' The probe reached a verdict but CMD59(0) did not give back a working card. Overrides the verdict because it is the fact you need first
 
 #ifdef SD_INCLUDE_TEST_HOOKS
 CON ' targeted fault-injection modes [SD_INCLUDE_TEST_HOOKS]
@@ -597,9 +626,11 @@ CON ' SD SPI command numbers (SD Physical Layer Spec)
   ACMD51  = 51                                                                ' SEND_SCR (requires CMD55 prefix)
   CMD55   = 55                                                                ' APP_CMD prefix
   CMD58   = 58                                                                ' READ_OCR
+  CMD59   = 59                                                                ' CRC_ON_OFF - the ONLY switch for command-CRC checking in SPI mode (spec 7.2.2)
 
 CON ' SPI R1 response bit masks (SD Physical Layer Spec section 7.3.2.1)
   R1_IN_IDLE     = $01
+  R1_CRC_ERROR   = $08                                                        ' Bit 3: the card rejected this frame's CRC-7. Spec 7.2.2: reported "regardless of command index"
   R1_FATAL_MASK  = $64                                                        ' Illegal + Address + Parameter
   R1_STALE_MASK  = $1B                                                        ' Idle + Erase reset + CRC + Erase seq
 
@@ -619,12 +650,15 @@ CON ' Command CRC-7
   ' builder, has no seam for that to happen in again.
   CRC7_POLY_MSB  = $09                                                        ' x^7 + x^3 + 1, MSB-first, the x^7 term implicit
   CRC7_FRAME_BITS = 40                                                        ' 5 frame bytes: $40|op, then the 32-bit argument
+  CRC7_ONE_BIT_ERROR  = $02                                                   ' XOR mask that makes a command CRC DELIBERATELY wrong. One bit, and not bit 0: the frame's end bit stays 1 so the card sees a correctly framed command with a bad CRC, which is the only thing probeCommandCrc() wants it to notice
 
 CON ' CMD8 / ACMD41 / OCR constants
   CMD8_CHECK_PATTERN  = $000001AA                                             ' VHS=1, pattern=$AA
   CMD8_ECHO_MASK      = $FFF
   CMD8_ECHO_EXPECTED  = $1AA
   ACMD41_HCS_BIT      = $40000000                                             ' Host Capacity Support
+  CMD59_CRC_ON        = 1                                                     ' CMD59 argument bit [0] = 1 turns command-CRC checking ON; bits [31:1] are stuff bits
+  CMD59_CRC_OFF       = 0                                                     ' ... and 0 turns it off. This is the state the SPI interface powers up in
   OCR_CCS_SHIFT       = 30                                                    ' Card Capacity Status bit position
 
 CON ' Card initialization timing
@@ -842,6 +876,8 @@ DAT  ' ---- Singleton Control ----
         cmd13_reliable                          BYTE    TRUE                     ' FALSE if CMD13 probe failed at init (default: enabled)
         cmd23_supported                         BYTE    FALSE                    ' TRUE if card advertises CMD23 in SCR CMD_SUPPORT
         card_warning_flags                      BYTE    CW_NONE                  ' Advisory bitmask (queried via cardWarnings())
+        cmd_crc_on                              BYTE    FALSE                    ' TRUE while CMD59(1) is in force -- the card is checking the CRC-7 on every frame we send
+        cmd_crc_probe                           BYTE    CRCP_NOT_RUN             ' What probeCommandCrc() established about THIS card (CRCP_* codes)
         cmd13_pre_capture                       BYTE    0[7]                     ' MISO bytes received DURING CMD13 command transmission (full-duplex)
         cmd13_capture                           BYTE    0[8]                     ' Raw bytes post-command: NCR gap $FFs, R1, STATUS, extra bytes
         cmd13_capture_len                       BYTE    0                        ' Position of first non-$FF byte in cmd13_capture (NCR gap length)
@@ -1173,6 +1209,7 @@ DAT  ' ---- Singleton Control ----
         ' REACHABILITY HOOKS: paths that no post-mount arming can reach
         test_force_probe_crc_mismatch           BYTE    0                        ' Flag: force probeDataCrc()'s genuine-mismatch arm on the next init (one-shot)
         test_force_register_crc_error           BYTE    0                        ' Counter: corrupt N received register CRCs (CSD/CID/SCR/CMD6/SD Status)
+        test_force_cmd_crc_r1                   LONG    -1                       ' Substitute R1 for probeCommandCrc()'s wrong-CRC frame, so every arm of the verdict is reachable from one card (-1 = use what the card actually said)
 #endif
 
         ' BUFFERS (must be in DAT for worker cog access)
@@ -1228,6 +1265,15 @@ DAT  ' ---- Singleton Control ----
         msg_cmd16_fatal         BYTE "CMD16 REJECTED (fatal R1 bits) - block length NOT pinned", 0
         msg_cmd16_stale         BYTE "CMD16 (stale R1 bits, no fatal error) - block length probably set", 0
         msg_cmd16_accepted      BYTE "CMD16 ACCEPTED - SDSC block length pinned to 512", 0
+
+        ' probeCommandCrc outcomes (initCard step 10.5)
+        msg_crcp_enforces       BYTE "CMD59 taken and ENFORCED - card rejected a deliberately wrong CRC-7", 0
+        msg_crcp_no_enforce     BYTE "CMD59 taken but NOT enforced - card ACCEPTED a deliberately wrong CRC-7", 0
+        msg_crcp_odd_reject     BYTE "wrong CRC-7 refused, but not with the CRC bit - checking cannot be claimed", 0
+        msg_crcp_cmd59_reject   BYTE "CMD59 refused - card will not turn command-CRC checking on", 0
+        msg_crcp_broke          BYTE "CMD59 taken, then a KNOWN-GOOD frame failed - flagged CW_NO_CMD_CRC", 0
+        msg_crcp_no_baseline    BYTE "control frame failed with checking still OFF - CMD59 not sent, nothing concluded", 0
+        msg_crcp_no_restore     BYTE "CMD59(0) did not give back a working card - flagged CW_NO_CMD_CRC", 0
 
 #ifdef SD_INCLUDE_TEST_HOOKS
         ' do_erase_block CMD outcome labels (consolidated end-of-method emit).
@@ -2329,6 +2375,9 @@ PUB cardWarnings() : warning_flags
 ''   CW_NO_DATA_CRC      ($04) - card sends a dummy data-block CRC; read-CRC validation
 ''                               is skipped, so a zero CRC-mismatch count on this card is
 ''                               zero BY CONSTRUCTION, not by health
+''   CW_NO_CMD_CRC       ($10) - card accepted CMD59 at init and then failed a known-good
+''                               command frame. setCommandCRCChecking(TRUE) is refused on
+''                               this card rather than repeating what broke it
 ''
 '' *** CHANGED IN v1.8.0: this no longer reports CMD23 support. *** It used to return one
 '' bitmask of warnings AND capabilities, so CW_CMD23_SUPPORTED -- which is GOOD news --
@@ -2350,10 +2399,70 @@ PUB cardCapabilities() : capability_flags
 ''                              Cards that support it can be given a block count up
 ''                              front on multi-block transfers instead of an explicit
 ''                              CMD12 stop
+''   CC_CRC_SUPPORTED   ($08) - the card PROVED it checks the CRC-7 on command frames:
+''                              it was sent one that was deliberately wrong and rejected
+''                              it. *** A CARD THAT MERELY TOLERATES CMD59 DOES NOT GET
+''                              THIS BIT *** -- see getCommandCRCProbe() for the codes
+''                              that separate "checks" from "was asked to and does not"
 ''
 '' @returns capability_flags - Bitmask of CC_* constants (CC_NONE if none detected)
 
   capability_flags := card_warning_flags & CC_CAPABILITY_MASK
+
+PUB setCommandCRCChecking(enabled) : status | crc_arg
+'' Ask the CARD to verify the CRC-7 this driver sends with every command frame.
+''
+'' DEFAULT IS OFF, and off is where the SPI interface powers up -- Physical Layer 7.2.2:
+'' "The SPI interface is initialized in the CRC OFF mode in default". CMD59 (CRC_ON_OFF)
+'' is the only switch the spec provides in SPI mode, and this is the only thing outside
+'' the init-time probe that sends it.
+''
+'' *** THIS IS NOT setCRCValidation(), AND THE TWO CONTROL OPPOSITE DIRECTIONS. *** That
+'' one is a characterization knob [SD_INCLUDE_INSTRUMENT]: it controls the HOST checking
+'' the CRC-16 the CARD sends with READ DATA. This one controls the CARD checking the
+'' CRC-7 the HOST sends with a COMMAND. Different direction, different CRC, different
+'' checker. Neither implies the other and turning one off does not touch the other.
+''
+'' WHAT IT BUYS. A command frame carries the opcode and a 32-bit argument -- which on
+'' a read or a write is the LBA. With checking off, a bit flipped in that argument on
+'' the wire is a valid command to the wrong sector and nothing anywhere notices. This
+'' is the mechanism the spec provides to tell "the host computed a bad address" apart
+'' from "the address was corrupted in transit", and the metadata-region floor in
+'' writeSector() exists because a coherent FAT sector was once found written to LBA 0
+'' on a live card with no code path that computes 0.
+''
+'' PER-CARD REFUSAL. A card the init probe found to accept CMD59 and then fail a
+'' known-good frame carries CW_NO_CMD_CRC, and enabling is refused on it with
+'' E_NOT_SUPPORTED rather than repeating the thing that broke it. Before relying on the
+'' protection, check cardCapabilities() & CC_CRC_SUPPORTED: a card can take CMD59 and
+'' check nothing, which is reported by getCommandCRCProbe() as CRCP_NO_ENFORCE and is a
+'' successful call to this method that buys you nothing.
+''
+'' PER-CARD LIFETIME. mount() and initCardOnly() re-run the probe and leave checking
+'' OFF, so a setting chosen for one card never survives into the next.
+''
+'' @param enabled - Non-zero turns card-side command-CRC checking ON, zero turns it OFF
+'' @returns status - SUCCESS (0), or E_NOT_MOUNTED, E_NOT_SUPPORTED or E_TIMEOUT
+'' @local crc_arg - CMD59 argument bit, normalized from the caller's flag
+
+  crc_arg := (enabled <> 0) ? CMD59_CRC_ON : CMD59_CRC_OFF
+  if (crc_arg == CMD59_CRC_ON) AND (card_warning_flags & CW_NO_CMD_CRC)
+    status := set_error(E_NOT_SUPPORTED)                ' the probe already watched this card break; do not do it again
+  else
+    status := send_command(CMD_SET_CMD_CRC, crc_arg, 0, 0, 0)
+
+PUB commandCRCChecking() : bEnabled
+'' Report whether the card is checking the CRC-7 on our command frames right now.
+''
+'' Bare-noun name, matching highSpeedNegotiation() and cardWarnings(): it reports a
+'' property of the link as it stands, not a register read. It says what was ASKED FOR
+'' and granted -- whether the card then does anything with it is cardCapabilities() &
+'' CC_CRC_SUPPORTED.
+''
+'' @returns bEnabled - TRUE if CMD59(1) is in force, FALSE otherwise (the default)
+
+  bEnabled := cmd_crc_on ? TRUE : FALSE
+
 
 PUB checkStackGuard() : bIntact | idx
 '' Verify worker cog stack guard is intact.
@@ -2987,6 +3096,24 @@ PUB getCmdR1Diag() : r1_ms, polls, op
   r1_ms := cmd_r1_ms
   polls := diag_cmd_r1_polls
   op    := diag_cmd_last_op
+
+PUB getCommandCRCProbe() : code
+'' DIAG: WHY cardCapabilities() answered as it did about command-CRC checking.
+''
+'' cardCapabilities() & CC_CRC_SUPPORTED is one bit and it is the right thing for an
+'' application to read. It cannot distinguish the four different ways that bit ends up
+'' clear, and one of those ways is the finding this probe exists to make:
+'' CRCP_NO_ENFORCE -- the card took CMD59, kept working, and then accepted a command
+'' whose CRC-7 was deliberately wrong. A survey that could not separate that from
+'' CRCP_CMD59_REJECT would record two very different cards as the same card.
+''
+'' Codes and their meanings are in the CRCP_* CON block; probeCommandCrc() carries the
+'' ladder that produces them.
+''
+'' @returns code - One of the CRCP_* constants (CRCP_NOT_RUN until an init succeeds)
+
+  code := cmd_crc_probe
+
 
 PUB getLastInitProbe() : probeBits
 '' DIAG: what the last initCard() OBSERVED while deciding E_CARD_WEDGED vs E_NO_CARD.
@@ -3758,6 +3885,29 @@ PUB setTestForceProbeCrcMismatch(enabled)
 
   test_force_probe_crc_mismatch := (enabled <> 0) ? 1 : 0
 
+PUB setTestForceCmdCrcR1(r1Value)
+'' Substitute the R1 that probeCommandCrc() sees from its DELIBERATELY-WRONG-CRC frame.
+''
+'' WHY IT EXISTS. The probe's verdict has four arms and a real card can only ever walk
+'' one of them: a card that enforces always rejects the corrupt frame, so CRCP_NO_ENFORCE
+'' is unreachable on it, and a card that does not enforce can never produce CRCP_ENFORCES.
+'' *** CRCP_NO_ENFORCE IS THE ARM A COLLAPSED DECISION WOULD HIDE *** -- if the probe ever
+'' folded "accepted but does not enforce" into "enforces", no test against a healthy card
+'' could tell. This hook makes every arm reachable from whatever card is in the socket.
+''
+'' ARM THIS BEFORE mount(), for the same reason as setTestForceProbeCrcMismatch():
+'' probeCommandCrc() runs inside initCard(), inside mount(), so nothing armed afterwards
+'' can be seen by it. It writes driver state directly and needs no worker cog. The arming
+'' is consumed by the next probe, so exactly one mount is affected.
+''
+'' Useful values: $00 forces CRCP_NO_ENFORCE (card accepted a corrupt frame), R1_CRC_ERROR
+'' ($08) forces CRCP_ENFORCES, and a fatal bit such as $04 forces CRCP_ODD_REJECT.
+''
+'' @param r1Value - R1 byte to substitute (0..255), or -1 to disarm and use the card's own
+
+  test_force_cmd_crc_r1 := (r1Value >= 0) ? (r1Value & $FF) : -1
+
+
 PUB setTestForceRegisterCrcError(count)
 '' Corrupt the CRC received with the next `count` register reads - CSD (CMD9),
 '' CID (CMD10), the CMD6 switch-function status, SCR (ACMD51) and SD Status.
@@ -3878,6 +4028,7 @@ PUB clearTestErrors()
   test_read_call_count := 0
   test_force_probe_crc_mismatch := 0
   test_force_register_crc_error := 0
+  test_force_cmd_crc_r1 := -1
 
 #endif                                                  ' SD_INCLUDE_TEST_HOOKS (fault injection)
 
@@ -4291,6 +4442,9 @@ PRI fs_worker() | cur_cmd
 
       CMD_READDIR:
         pb_status := do_readdir(pb_param0)
+
+      CMD_SET_CMD_CRC:
+        pb_status := do_set_cmd_crc(pb_param0)
 
 #ifdef SD_INCLUDE_DEBUG
       CMD_DEBUG_SLOW_READ:
@@ -8547,6 +8701,8 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
   fat_sec_in_buf := -1
   card_warning_flags := CW_NONE
   cmd23_supported := FALSE
+  cmd_crc_on := FALSE                                                           ' the SPI interface powers up in CRC OFF mode (spec 7.2.2); a new card is not asked for more
+  cmd_crc_probe := CRCP_NOT_RUN
   hcs := 0
   ocr_value := 0
 
@@ -8951,6 +9107,13 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
     ' STEP 10: Check CMD23 support from SCR CMD_SUPPORT field
     probeCmd23()
 
+    ' STEP 10.5: Probe whether the card CHECKS the CRC-7 we send on every command.
+    ' Grouped with the CMD13/CMD23 probes above because all three ask a command a
+    ' question and read R1; the data-block probes below start moving sectors. It ends
+    ' by turning checking back off, which is also the only place this driver
+    ' establishes a KNOWN command-CRC state on a card that may have inherited one.
+    probeCommandCrc()
+
     ' STEP 11: Probe data-block CRC behavior. Some cards (older SDSC and
     ' counterfeit media) return a dummy $0000/$FFFF data CRC instead of a real
     ' one; detect this now so readSector does not treat the mismatch as fatal.
@@ -8967,10 +9130,35 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
 
     DEBUG[CH_INIT]("    [initCard] === INIT SUCCESS ===")
 
-PRI cmd(op,parm) : response | timeout, timed_out, r1_start_ms
+PRI cmd(op, parm) : response
+' Send a SPI command frame carrying THIS frame's own CRC-7.
+'
+' Every ordinary command path in the driver comes through here. The one thing that
+' does not is probeCommandCrc(), which needs to send a frame whose CRC is WRONG on
+' purpose -- so the frame builder itself takes the byte as a parameter and this
+' wrapper supplies the correct one. *** THERE IS DELIBERATELY ONE FRAME BUILDER. ***
+' The $87-for-every-command defect fixed in C2 lived in exactly the seam that a
+' second one would recreate: a correct CRC computed in one place and a frame
+' assembled in another, with nothing forcing them to meet.
+'
+' Cost of the extra call, stated because cmd() is on every command path: one Spin2
+' method call and return against a 48-bit frame that takes ~2 us at 25 MHz SCK and
+' ~120 us at the 400 kHz init clock, plus the R1 poll that follows it.
+'
+' @param op - Command number (0-63)
+' @param parm - 32-bit command argument
+' @returns response - See cmdWithCRC(); the caller contract is identical
 
-' Send a SPI command using smart pins - sends command byte, argument, and CRC.
-' Handles R1, R3, and R7 response formats based on command type.
+  response := cmdWithCRC(op, parm, calcCommandCRC(op, parm))
+
+PRI cmdWithCRC(op, parm, crc_byte) : response | timeout, timed_out, r1_start_ms
+
+' Send a SPI command using smart pins - sends command byte, argument, and the CRC
+' byte it is GIVEN. Handles R1, R3, and R7 response formats based on command type.
+'
+' *** CALLERS OTHER THAN cmd() ARE SENDING A CHOSEN CRC, NOT A COMPUTED ONE. *** The
+' only one today is probeCommandCrc(), which sends a deliberately wrong byte to find
+' out whether the card actually checks. Use cmd() for everything else.
 '
 ' CALLER CONTRACT - R1 TIMEOUT DISAMBIGUATION:
 '   On R1 timeout this PRI returns 0 (false), which is byte-identical to a clean
@@ -8987,6 +9175,7 @@ PRI cmd(op,parm) : response | timeout, timed_out, r1_start_ms
 '
 ' @param op - Command number (0-63)
 ' @param parm - 32-bit command argument
+' @param crc_byte - Trailing CRC byte to transmit, end bit included
 ' @returns response - R1 response, or R3/R7 32-bit value for CMD8/CMD58.
 '                     Returns 0 (false) on R1 timeout; check cmd_r1_ms < 0
 '                     to disambiguate from a clean R1=$00 result.
@@ -9007,7 +9196,7 @@ PRI cmd(op,parm) : response | timeout, timed_out, r1_start_ms
   sp_transfer(-1,8)                                                                 '  required for certain cards (my 512MB and 32GB cards fail if not present)
   sp_transfer($40 | op,8)
   sp_transfer(parm,32)
-  sp_transfer(calcCommandCRC(op, parm),8)                                            '  CRC-7 of THIS frame, not a stand-in for another command's
+  sp_transfer(crc_byte,8)                                                           '  the CRC-7 this frame is to carry -- cmd() computes it, probeCommandCrc() chooses it
   if op == CMD0
     DEBUG[CH_INIT]("      [cmd] After CMD0 sent, MISO=", udec_(pinr(miso)))
   ' v1.5.3: GETMS-based deadline (was GETCT-based, overflowed at low sysclk)
@@ -10395,6 +10584,148 @@ PRI probeCmd23() | scr[2], cmd_support, resp
       DEBUG[CH_STATUS]("    [probeCmd23] CMD23 not advertised (CMD_SUPPORT=", uhex_byte_(cmd_support), ")")
   else
     DEBUG[CH_STATUS]("    [probeCmd23] SCR read failed - assuming CMD23 not supported")
+
+PRI cmdCrcControlAccepted() : bAccepted | resp
+' Send the command-CRC probe's CONTROL frame and report whether the card took it.
+'
+' CMD16 SET_BLOCKLEN to SECTOR_SIZE, which is the length the driver already uses, so
+' the frame changes nothing whether the card honours it (SDSC) or hardwires 512 and
+' ignores it (SDHC/SDXC, spec 7.2.3). It is R1-only -- no data phase, no second
+' response byte -- which is why it and not CMD13 (R2) or CMD58 (R3) is the control:
+' a rejected CMD13 or CMD58 would leave bytes on the wire that nothing reads.
+'
+' @returns bAccepted - TRUE if an R1 arrived with no fatal bit set
+' @local resp - R1 response byte
+
+  resp := cmd(CMD16, SECTOR_SIZE)
+  bAccepted := (cmd_r1_ms >= 0) AND ((resp & R1_FATAL_MASK) == 0)
+
+PRI probeCommandCrc() | resp, msg_ptr
+' Find out whether this card actually CHECKS the CRC-7 on the commands we send it.
+'
+' Spec 7.2.2 makes CMD59 (CRC_ON_OFF) the only CRC enable in SPI mode, 7.2.7 makes it
+' one of four commands valid in the idle state, and the command table marks it
+' Mandatory. None of that says a given card IMPLEMENTS it correctly, and this driver
+' has a catalog of cards that answer the spec's mandatory questions wrongly.
+'
+' *** THE WRONG-CRC STEP IS THE WHOLE POINT, NOT A REFINEMENT. *** "The card took
+' CMD59 and kept working" proves only that it TOLERATED the command. A card that
+' accepts CMD59 and then checks nothing behaves identically to one that enforces --
+' right up until we trust the protection and it is not there. So the probe sends a
+' frame whose CRC-7 is deliberately wrong and asks the card to notice; a card that
+' answers cleanly is recorded as CRCP_NO_ENFORCE, which is a DIFFERENT finding from
+' CRCP_ENFORCES and must never be collapsed into it.
+'
+' The ladder, and every rung is a distinct recorded outcome:
+'   1. CONTROL, checking still OFF -- a known-good frame. If it fails, CMD59 is never
+'      sent and nothing is concluded (CRCP_NO_BASELINE). This limb exists so that a
+'      card which simply dislikes the control frame cannot be misread as a card that
+'      broke under CMD59.
+'   2. CMD59(1). Refused or unanswered -> CRCP_CMD59_REJECT.
+'   3. The same known-good frame, now under checking. Fails -> CRCP_BROKE, and the
+'      card is flagged CW_NO_CMD_CRC so setCommandCRCChecking() will refuse to repeat
+'      what just broke it.
+'   4. THE NEGATIVE LIMB: the same frame with one CRC bit flipped. R1 bit 3 ->
+'      CRCP_ENFORCES and CC_CRC_SUPPORTED. A different fatal bit -> CRCP_ODD_REJECT.
+'      A clean R1 -> CRCP_NO_ENFORCE.
+'   5. CMD59(0). If the card will not work afterwards -> CRCP_NO_RESTORE.
+'
+' *** STEP 5 IS ALSO THE DEFENSIVE NORMALIZATION, AND IT IS WHY THERE IS NOT A SECOND
+' ONE EARLIER. *** Spec 7.2.2 says checking follows the CMD59 setting "after the card
+' is put into SPI mode ... including CMD0", and says nothing about a soft CMD0
+' clearing it -- so a card left ON by a bootloader or by a previous run of this driver
+' arrives in a state we would otherwise inherit blind. Sending CMD59(0) before ACMD41,
+' as the mirror of the spec's own advice, was considered and rejected: since C2 every
+' frame we send carries its own correct CRC, so an inherited ON state is benign rather
+' than fatal, and a card that mishandles CMD59 would be broken in a window where the
+' failure is indistinguishable from a dead card. Here the same normalization costs
+' nothing extra -- the probe has to restore anyway -- and any failure of it lands as
+' an attributable probe code instead of a mystery mount failure.
+'
+' *** PRE-REGISTERED PREDICTION, WRITTEN BEFORE THE CATALOG SURVEY RUNS. *** The two
+' "asdfg" counterfeits are expected to break first: Lerdisk 1GB $0000_01F4 and
+' Cloudisk 2GB $0000_1680. Both are confirmed CW_NO_DATA_CRC carriers -- they
+' fabricate the CRC they SEND -- and a controller that does not compute a CRC-16 for
+' data it transmits is a fair bet to mishandle the CRC-7 it receives. Expected codes
+' on those two: CRCP_NO_ENFORCE or CRCP_BROKE, not CRCP_ENFORCES. The control is
+' Gigastone 32GB $0000_01C9, recorded clean. See DOCs/Analysis/
+' COUNTERFEIT-ASDFG-SDSC-INVESTIGATION.md and the catalog audit on the punch list.
+'
+' @local resp - R1 response byte
+' @local msg_ptr - Chosen outcome string for the single consolidated debug record
+
+  cmd_crc_probe := CRCP_NOT_RUN
+  msg_ptr := @msg_crcp_no_baseline
+
+  if NOT cmdCrcControlAccepted()                                                ' STEP 1: control, with checking still OFF
+    cmd_crc_probe := CRCP_NO_BASELINE
+  else
+    resp := cmd(CMD59, CMD59_CRC_ON)                                            ' STEP 2: ask the card to start checking
+    if cmd_r1_ms < 0 OR (resp & R1_FATAL_MASK)                             ' cmd() returns 0 on R1 timeout, byte-identical to a valid R1=$00 clean
+      cmd_crc_probe := CRCP_CMD59_REJECT
+      msg_ptr := @msg_crcp_cmd59_reject
+    elseif NOT cmdCrcControlAccepted()                                          ' STEP 3: the same good frame, now under checking
+      cmd_crc_probe := CRCP_BROKE
+      card_warning_flags |= CW_NO_CMD_CRC
+      msg_ptr := @msg_crcp_broke
+    else
+      ' STEP 4: THE NEGATIVE LIMB. One flipped CRC bit, end bit left set, so the only
+      ' thing wrong with this frame is the thing the card was just told to check.
+      resp := cmdWithCRC(CMD16, SECTOR_SIZE, calcCommandCRC(CMD16, SECTOR_SIZE) ^ CRC7_ONE_BIT_ERROR)
+#ifdef SD_INCLUDE_TEST_HOOKS
+      ' TEST HOOK: substitute the R1 this step observed. Every arm of the verdict
+      ' below then becomes reachable from ANY card -- including CRCP_NO_ENFORCE,
+      ' which a card that enforces can never produce and which is precisely the arm
+      ' a collapsed decision would hide. Armed before mount(), like
+      ' setTestForceProbeCrcMismatch(), because this runs inside initCard().
+      if test_force_cmd_crc_r1 >= 0
+        resp := test_force_cmd_crc_r1
+        cmd_r1_ms := 0                                                          '  a substituted R1 is an R1 that arrived
+        test_force_cmd_crc_r1 := -1                                             '  one-shot: only the mount under test
+        test_error_count++
+#endif
+      if cmd_r1_ms < 0                                                     ' cmd() returns 0 on R1 timeout, byte-identical to a valid R1=$00 clean
+        cmd_crc_probe := CRCP_BROKE
+        card_warning_flags |= CW_NO_CMD_CRC
+        msg_ptr := @msg_crcp_broke
+      elseif resp & R1_CRC_ERROR                                                ' the card noticed, and said so in the bit the spec names
+        cmd_crc_probe := CRCP_ENFORCES
+        card_warning_flags |= CC_CRC_SUPPORTED
+        msg_ptr := @msg_crcp_enforces
+      elseif resp & R1_FATAL_MASK                                               ' refused for some other reason -- not evidence of CRC checking
+        cmd_crc_probe := CRCP_ODD_REJECT
+        msg_ptr := @msg_crcp_odd_reject
+      else                                                                      ' took a knowingly corrupt frame: tolerating CMD59, checking nothing
+        cmd_crc_probe := CRCP_NO_ENFORCE
+        msg_ptr := @msg_crcp_no_enforce
+
+    if cmd_crc_probe <> CRCP_CMD59_REJECT                                       ' STEP 5: restore, and confirm the card came back
+      cmd(CMD59, CMD59_CRC_OFF)
+      if NOT cmdCrcControlAccepted()
+        cmd_crc_probe := CRCP_NO_RESTORE
+        card_warning_flags |= CW_NO_CMD_CRC
+        msg_ptr := @msg_crcp_no_restore
+
+  cmd_crc_on := FALSE                                                           ' whatever happened above, we are not asking for checking now
+  DEBUG[CH_STATUS]("    [probeCommandCrc] ", zstr_(msg_ptr))
+
+PRI do_set_cmd_crc(bEnable) : status | resp
+' Worker-side CMD59. The whole contract, including why a card can refuse, is on
+' setCommandCRCChecking().
+'
+' @param bEnable - Non-zero to turn card-side command-CRC checking on
+' @returns status - SUCCESS, E_TIMEOUT or E_NOT_SUPPORTED
+' @local resp - R1 response byte
+
+  resp := cmd(CMD59, bEnable ? CMD59_CRC_ON : CMD59_CRC_OFF)
+  if cmd_r1_ms < 0                                                         ' cmd() returns 0 on R1 timeout, byte-identical to a valid R1=$00 clean
+    status := E_TIMEOUT
+  elseif resp & R1_FATAL_MASK
+    status := E_NOT_SUPPORTED
+  else
+    cmd_crc_on := bEnable ? TRUE : FALSE
+    status := SUCCESS
+  DEBUG[CH_STATUS]("    [do_set_cmd_crc] enable=", udec_(bEnable), " R1=", uhex_byte_(resp), " status=", sdec_(status))
 
 PRI probeDataCrc() | rxByte, idx, timeout, recv_crc, calc_crc, got_token
 ' Probe the card's data-block CRC behavior at init time.

@@ -415,8 +415,8 @@ def main():
     issued = sorted({name for name, _, _, _, _ in inventory})
     expected_issued = ["ACMD41", "ACMD51", "CMD0", "CMD10", "CMD12", "CMD13",
                        "CMD16", "CMD17", "CMD18", "CMD23", "CMD24", "CMD25",
-                       "CMD32", "CMD33", "CMD38", "CMD55", "CMD58", "CMD6",
-                       "CMD8", "CMD9"]
+                       "CMD32", "CMD33", "CMD38", "CMD55", "CMD58", "CMD59",
+                       "CMD6", "CMD8", "CMD9"]
     check("every command the driver issues is accounted for",
           issued == sorted(expected_issued),
           "issued %s" % issued)
@@ -430,10 +430,15 @@ def main():
     check("every fixed-argument frame the driver issues matches the decoder",
           not mismatched, "%s" % mismatched)
 
+    # CMD59 joins this list for a different reason from the rest. Its argument IS
+    # fixed -- one bit, on or off -- but do_set_cmd_crc() picks between the two with
+    # a runtime ternary, so the extractor cannot fold it to a literal. That costs
+    # nothing: the loop below checks every variable-argument command against the
+    # decoder across the whole argument sweep, which is stronger than one vector.
     variable = sorted({name for name, _, _, value, _ in inventory if value is None})
     check("the variable-argument commands are the ones a table could not cover",
           variable == ["ACMD41", "CMD17", "CMD18", "CMD23", "CMD24", "CMD25",
-                       "CMD32", "CMD33", "CMD6"],
+                       "CMD32", "CMD33", "CMD59", "CMD6"],
           "variable: %s" % variable)
 
     for name in variable:
@@ -452,24 +457,102 @@ def main():
     # The driver shifts a command's CRC byte out in exactly four places. Each is
     # named here, so adding a fifth without routing it through calcCommandCRC
     # fails this rather than passing unnoticed.
+    #
+    # THE FIRST ONE CHANGED SHAPE ON 2026-08-29 AND THE REASON MATTERS. The general
+    # frame builder now TAKES the byte instead of computing it, because
+    # probeCommandCrc() has to send a frame whose CRC is wrong on purpose to find
+    # out whether the card checks. cmd() is the wrapper that supplies the correct
+    # byte for every other caller, and it is checked on its own below -- so the
+    # property this file guards is unchanged: there is one place a command frame is
+    # assembled, and the byte it carries comes from calcCommandCRC.
     frame_builders = [
-        "sp_transfer(calcCommandCRC(op, parm),8)",
+        "sp_transfer(crc_byte,8)",
         "cmd12_pre_capture[5] := sp_transfer_8(calcCommandCRC(CMD12, 0))",
         "cmd13_pre_capture[5] := sp_transfer_8(calcCommandCRC(CMD13, 0))",
         "sp_transfer_8(calcCommandCRC(cmd_num, arg))"]
     for builder in frame_builders:
-        check("frame builder computes its own CRC: %s" % builder.split("(")[0],
+        check("frame builder shifts out a routed CRC: %s" % builder.split("(")[0],
               builder in source, builder)
-    calls = [line for line in strip_comments(source).splitlines()
-             if re.search(r"(?<![A-Za-z_])calcCommandCRC\(", line)
-             and not line.startswith("PRI ")]
-    check("exactly the four frame builders and the diagnostic getter call it",
-          len(calls) == 5, "found %d calls: %s" % (len(calls), calls))
-    check("cmd() sends the CRC of the frame it is building",
-          "sp_transfer(calcCommandCRC(op, parm),8)" in source)
+    calls = sorted(line.strip() for line in strip_comments(source).splitlines()
+                   if re.search(r"(?<![A-Za-z_])calcCommandCRC\(", line)
+                   and not line.startswith("PRI "))
+    expected_calls = sorted([
+        "crcByte := calcCommandCRC(op, arg)",
+        "response := cmdWithCRC(op, parm, calcCommandCRC(op, parm))",
+        "cmd12_pre_capture[5] := sp_transfer_8(calcCommandCRC(CMD12, 0))",
+        "cmd13_pre_capture[5] := sp_transfer_8(calcCommandCRC(CMD13, 0))",
+        "resp := cmdWithCRC(CMD16, SECTOR_SIZE, calcCommandCRC(CMD16, SECTOR_SIZE) ^ CRC7_ONE_BIT_ERROR)",
+        "sp_transfer_8(calcCommandCRC(cmd_num, arg))"])
+    check("exactly the known call sites compute a command CRC",
+          calls == expected_calls, "found %d calls: %s" % (len(calls), calls))
+    check("cmd() supplies the CRC of the frame it is building",
+          "response := cmdWithCRC(op, parm, calcCommandCRC(op, parm))" in source)
+    check("there is exactly ONE general frame builder",
+          len(re.findall(r"^PRI cmdWithCRC\(", source, re.M)) == 1 and
+          strip_comments(source).count("sp_transfer(crc_byte,8)") == 1)
+    crc_byte_sites = sorted(line.strip() for line in strip_comments(source).splitlines()
+                            if re.search(r"(?<![A-Za-z_])crc_byte(?![A-Za-z0-9_])", line))
+    check("crc_byte exists only as the one frame builder's parameter",
+          crc_byte_sites == sorted([
+              "PRI cmdWithCRC(op, parm, crc_byte) : response | timeout, timed_out, r1_start_ms",
+              "sp_transfer(crc_byte,8)"]),
+          "crc_byte at: %s" % crc_byte_sites)
     check("the register path computes its own CRC rather than taking one",
-          "crc_byte" not in source and
+          "PRI fetchDataRegisterOnce(cmd_num, arg, p_buf, byte_count)" in source and
           "sp_transfer_8(calcCommandCRC(cmd_num, arg))" in source)
+
+    # --- the byte the capability probe sends WRONG ON PURPOSE ---------------
+    # probeCommandCrc()'s negative limb is worth nothing if the byte it sends is
+    # accidentally correct, and it measures the wrong thing if the corruption
+    # lands on bit 0 -- that is the frame's end bit, so the card would be
+    # rejecting a malformed command rather than a bad CRC, and R1 would say so
+    # with the wrong bit.
+    corrupt = symbols.get("CRC7_ONE_BIT_ERROR")
+    probe_crc = driver_crc(16, 512)
+    check("the probe's corruption mask flips exactly one bit, and not bit 0",
+          corrupt is not None and bin(corrupt).count("1") == 1 and (corrupt & 1) == 0,
+          "CRC7_ONE_BIT_ERROR=%r" % corrupt)
+    check("the probe's control frame CRC-7 carries the end bit",
+          (probe_crc & 1) == 1, "CMD16/512 -> %02X" % probe_crc)
+    check("so the probe sends a correctly framed command with a wrong CRC",
+          corrupt is not None and (probe_crc ^ corrupt) != probe_crc
+          and ((probe_crc ^ corrupt) & 1) == 1,
+          "correct %02X, sent %02X" % (probe_crc, probe_crc ^ (corrupt or 0)))
+    # --- THE ARM A COLLAPSED DECISION WOULD HIDE ---------------------------
+    # "The card took CMD59 and kept working" proves only that it TOLERATED the
+    # command. If probeCommandCrc() ever folded that into "it enforces", no test
+    # against a healthy card could tell -- a card that enforces never walks the
+    # NO_ENFORCE arm. So the separation is asserted here, structurally, where it
+    # costs no silicon: two distinct verdicts must exist, and the capability bit
+    # must be reachable from ONE of them only.
+    probe_body = []
+    in_probe = False
+    for line in strip_comments(source).splitlines():
+        if line.startswith("PRI probeCommandCrc("):
+            in_probe = True
+            continue
+        if in_probe and re.match(r"^(PRI|PUB) ", line):
+            break
+        if in_probe:
+            probe_body.append(line.rstrip())
+    check("the probe records ACCEPTED-BUT-NOT-ENFORCING as its own verdict",
+          any(l.strip() == "cmd_crc_probe := CRCP_NO_ENFORCE" for l in probe_body)
+          and any(l.strip() == "cmd_crc_probe := CRCP_ENFORCES" for l in probe_body),
+          "verdicts set: %s" % sorted({l.strip() for l in probe_body
+                                       if "cmd_crc_probe :=" in l}))
+    grants = [i for i, l in enumerate(probe_body)
+              if l.strip() == "card_warning_flags |= CC_CRC_SUPPORTED"]
+    check("the capability bit is granted in exactly one place",
+          len(grants) == 1 and
+          strip_comments(source).count("CC_CRC_SUPPORTED") ==
+          strip_comments(source).count("card_warning_flags |= CC_CRC_SUPPORTED") + 2,
+          "granted at %s" % grants)
+    check("and only the ENFORCES arm grants it",
+          len(grants) == 1
+          and probe_body[grants[0] - 1].strip() == "cmd_crc_probe := CRCP_ENFORCES",
+          "line above the grant: %r" % (probe_body[grants[0] - 1].strip()
+                                        if grants else None))
+
     check("the hardware limb exists and calls the same routine",
           "PUB debugCalcCommandCRC(op, arg) : crcByte" in source and
           "crcByte := calcCommandCRC(op, arg)" in source)

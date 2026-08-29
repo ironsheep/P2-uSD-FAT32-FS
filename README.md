@@ -18,6 +18,7 @@ This project provides a robust, high-performance SD card driver for the P2 micro
 - **Cross-OS Compatibility**: Works with cards formatted on Windows, macOS, and Linux
 - **SDHC/SDXC Support**: Block-addressed cards tested up to 128GB (reformatted as FAT32)
 - **CRC Validation**: CRC-16 computed and checked on every sector read and every card-register read. Single-block reads retry, then report `E_CRC_ERROR`; multi-block reads stop and return a short count; register reads retry once, then report. Write CRCs are computed and sent, but only the card can verify them. Cards that return a placeholder CRC instead of computing one are detected at mount and have read-CRC checking disabled for that card.
+- **Command CRC**: every command frame carries its own CRC-7. Whether the card *checks* it is off by default -- the state the SPI interface powers up in -- and `setCommandCRCChecking()` turns it on. Mount probes each card with a deliberately wrong CRC and reports through `cardCapabilities()` whether it actually enforces; a card that takes the enable and then misbehaves is flagged and the enable is refused on it.
 - **Directory Operations**: Create, navigate, and enumerate directories (index-based and handle-based)
 - **File Operations**: Create, open, read, write, seek, rename, delete
 - **Live Timestamps**: `setDate()`/`getDate()` with 2-second auto-advance for file creation and modification stamps
@@ -28,7 +29,7 @@ This project provides a robust, high-performance SD card driver for the P2 micro
 - **Filesystem Repair**: Two tools sharing one four-pass engine — `audit` (read-only) and `fsck` (repairs)
 - **Multi-Cog Safe**: Dedicated worker cog with hardware lock serialization
 - **Per-Cog Working Directory**: Each cog maintains its own CWD for safe concurrent navigation
-- **Regression Tested**: 597 automated tests across 29 test suites, certified on two cluster geometries
+- **Regression Tested**: 604 automated tests across 29 test suites, certified on two cluster geometries
 
 ## Documentation
 
@@ -46,7 +47,7 @@ This project provides a robust, high-performance SD card driver for the P2 micro
 | **[FAT32 API Concepts](DOCs/Reference/FAT32-API-CONCEPTS-REFERENCE.md)** | FAT32 background for embedded developers |
 | **[Utilities Guide](DOCs/SD-CARD-UTILITIES.md)** | Standalone utility programs (format, audit, fsck, benchmark) |
 | **[Utility Internals](DOCs/Utils/)** | Theory of operations for each utility |
-| **[Regression Testing](src/regression-tests/README.md)** | Test infrastructure, 597 tests across 29 suites (as of v1.8.0) |
+| **[Regression Testing](src/regression-tests/README.md)** | Test infrastructure, 604 tests across 29 suites (as of v1.8.0) |
 | **[Example Programs](src/EXAMPLES/README.md)** | Compilable examples: read/write, data logger, directory walk, multi-cog |
 | **[Demo Shell](src/DEMO/README.md)** | Full-featured terminal shell with card formatting, filesystem repair, file management, and benchmarking |
 
@@ -149,7 +150,7 @@ P2-uSD-FAT32-FS/
 │   ├── DEMO/                       # Interactive demo application
 │   │   ├── SD_demo_shell.spin2        # Terminal shell (dir, cd, type, etc.)
 │   │   └── isp_serial_singleton.spin2 # Serial terminal driver
-│   └── regression-tests/          # Regression test suite (597 tests as of v1.8.0)
+│   └── regression-tests/          # Regression test suite (604 tests as of v1.8.0)
 │       ├── SD_RT_*_tests.spin2        # 29 test files (mount, file ops, seek, fatchain, write integrity, async, defrag, etc.)
 │       ├── isp_rt_utilities.spin2     # Shared test framework
 │       └── TestCard/                  # Test card setup and validation
