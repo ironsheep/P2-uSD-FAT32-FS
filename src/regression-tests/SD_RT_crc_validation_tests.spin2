@@ -60,6 +60,12 @@ CON
      MB_COUNT    = 4
      MB_FAIL_OFF = 2                                                            ' Which sector of the run is made to fail
 
+     ' Scratch LBA for the command-rejection group, which must prove a REFUSED
+     ' write left the card untouched and therefore has to write somewhere real.
+     ' Same scratch region SD_RT_raw_sector_tests uses (100_000..100_004), clear
+     ' of it, and guarded by a capacity check rather than assumed.
+     CRC_SCRATCH_SEC = 100_010
+
 ' Enable all features including debug/test hooks
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_ALL
@@ -89,7 +95,7 @@ mbBuffer_guard  BYTE    0[utils.GUARD_SIZE]
 vecBuffer       BYTE    0[BUFFER_SIZE]
 cidBuffer       BYTE    0[16]
 
-PUB go() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, retryAfter, mismatchBefore, mismatchAfter, errCount, bDummyCrcCard, bPatternOk, readCt, failPath, probeCode, probeCodeUnforced, bNoCmdCrcCard
+PUB go() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, retryAfter, mismatchBefore, mismatchAfter, errCount, bDummyCrcCard, bPatternOk, readCt, failPath, probeCode, probeCodeUnforced, bNoCmdCrcCard, cardSectors
 '' Main entry point for CRC validation regression tests
 
     debug(" ")
@@ -633,6 +639,90 @@ PUB go() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, retryA
     ' the filesystem broken with nothing pointing at the cause.
     utils.startTest(@"Card still reads after the CMD59 round trip")
     utils.evaluateSingleValue(sd.readSectorRaw(0, @readBuffer), @"sector 0 reads back after CMD59 on and off", 0)
+
+    ' ======================================================================
+    ' TEST GROUP: Command Rejection (R1 bit 3)
+    '
+    ' A DIFFERENT AXIS FROM EVERYTHING ABOVE. Every other test in this file is
+    ' about a CRC WE computed and what the driver did with the result. These are
+    ' about the CARD telling US it refused our command: one bit, R1 bit 3, which
+    ' spec 7.3.2.1 defines as "the CRC check of the last command failed" and
+    ' 7.2.2 lists among the responses that indicate REJECTION. Rejected means not
+    ' executed, so anything the driver does afterwards is addressed to a card
+    ' that is not listening.
+    '
+    ' These are reachable only through setTestForceR1(), which did not exist
+    ' before this group: the two older R1 hooks reach inside probeCommandCrc(),
+    ' the one place bit 3 was already handled correctly. Nothing could put a
+    ' rejection on an ordinary CMD17 or CMD24, which is why these paths were
+    ' never tested.
+    ' ======================================================================
+    utils.startTestGroup(@"Command Rejection (R1 bit 3)")
+
+    ' Test 23: THE OUTCOME, NOT THE INJECTION. A CMD24 the card refused on its
+    ' CRC-7 means the card never entered receive-data state, so the sector must
+    ' come back holding what it held before. This writes a known pattern, forces
+    ' the refusal on the next CMD24, and then re-reads THROUGH A REMOUNT -- the
+    ' remount both clears any state the aborted command left on the card and
+    ' guarantees the read is not answering out of a cache.
+    '
+    ' A driver that logs the refusal and sends the data anyway passes no part of
+    ' this: the write reports success and the sector comes back changed.
+    cardSectors := sd.cardSizeSectors()
+    if cardSectors > CRC_SCRATCH_SEC
+        utils.startTest(@"A CMD24 refused on its CRC leaves the sector unchanged")
+        utils.setCheckCountPerTest(3)
+        sd.clearTestErrors()
+        utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $A5)
+        utils.evaluateSubValue(sd.writeSectorRaw(CRC_SCRATCH_SEC, @writeBuffer), @"seed pattern written", 0)
+        utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $5A)
+        sd.setTestForceR1(24, $08, 1)                                           ' CRC-error R1 on the next CMD24
+        status := sd.writeSectorRaw(CRC_SCRATCH_SEC, @writeBuffer)
+        sd.unmount()
+        sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        bytefill(@readBuffer, 0, BUFFER_SIZE)
+        sd.readSectorRaw(CRC_SCRATCH_SEC, @readBuffer)
+        bPatternOk := utils.verifyBufferPattern(@readBuffer, BUFFER_SIZE, $A5)
+        utils.evaluateSubValue(status, @"write refused, not reported as done", sd.E_WRITE_REJECTED)
+        utils.evaluateSubBool(bPatternOk, @"the card still holds the seed pattern", true)
+        utils.showSubTestResults()
+    else
+        debug("  [skip] card has ", udec_(cardSectors), " sectors; the CMD24-refusal test needs > ", udec_(CRC_SCRATCH_SEC), " -- NOT RUN, and that is UNKNOWN rather than a pass")
+
+    ' Test 24: the same discarded-R1 defect, wider than CRC. readSector sent
+    ' CMD17 and looked only at whether an R1 arrived, never at what it said, so
+    ' illegal-command, address-error and parameter-error were all invisible on
+    ' the driver's most-used read path. Forced here as illegal-command, which no
+    ' retry can help, so the read must fail immediately rather than wait for a
+    ' start token that is never coming.
+    utils.startTest(@"A CMD17 refused with a fatal R1 fails the read")
+    utils.setCheckCountPerTest(2)
+    sd.clearTestErrors()
+    sd.setTestForceR1(17, $04, 1)                                               ' illegal command, not a CRC error
+    status := sd.readSectorRaw(0, @readBuffer)
+    utils.evaluateSubValue(status, @"read reports E_IO_ERROR", sd.E_IO_ERROR)
+    sd.unmount()
+    sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(sd.readSectorRaw(0, @readBuffer), @"and the card still reads afterwards", 0)
+    utils.showSubTestResults()
+
+    ' Test 25: BOTH LIMBS OF THE RETRY. A command-CRC rejection is a wire event,
+    ' so one refusal must be retried and recovered, and a card refusing every
+    ' attempt must be reported rather than retried forever. The first arm passes
+    ' whether or not the R1 is read -- it is the control. The second is the one
+    ' that separates a driver that acts on bit 3 from one that ignores it.
+    utils.startTest(@"A CMD17 refused on its CRC is retried, and exhaustion is reported")
+    utils.setCheckCountPerTest(2)
+    sd.clearTestErrors()
+    sd.setTestForceR1(17, $08, 1)                                               ' one refusal, the retry should carry it
+    utils.evaluateSubValue(sd.readSectorRaw(0, @readBuffer), @"one refusal is retried and recovered", 0)
+    sd.clearTestErrors()
+    sd.setTestForceR1(17, $08, sd.MAX_READ_CRC_RETRIES)                         ' every attempt refused
+    utils.evaluateSubValue(sd.readSectorRaw(0, @readBuffer), @"every attempt refused reports E_CRC_ERROR", sd.E_CRC_ERROR)
+    utils.showSubTestResults()
+    sd.clearTestErrors()
+    sd.unmount()
+    sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
 
     ' ======================================================================
     ' Cleanup and Summary

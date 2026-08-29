@@ -1214,6 +1214,9 @@ DAT  ' ---- Singleton Control ----
         test_force_ctrl_r1                      LONG    -1                       ' Substitute R1 for ONE of probeCommandCrc()'s CONTROL frames, so CRCP_BROKE and CRCP_NO_RESTORE are reachable (-1 = use what the card actually said)
         test_force_ctrl_r1_call                 LONG    0                        ' Which control frame the substitution lands on: 1 = baseline, 2 = under checking, 3 = after the restore
         test_ctrl_call_count                    LONG    0                        ' Control frames sent by the probe so far, counted so the hook can name one
+        test_force_r1_cmd                       LONG    -1                       ' Command index whose R1 is substituted on an ORDINARY command -- the only way to put bit 3 on a CMD17 or CMD24 (-1 = disarmed)
+        test_force_r1_value                     LONG    0                        ' The R1 byte to substitute
+        test_force_r1_count                     LONG    0                        ' How many more of that command to substitute on: 1 exercises the retry, MAX exercises exhaustion
 #endif
 
         ' BUFFERS (must be in DAT for worker cog access)
@@ -3939,6 +3942,33 @@ PUB setTestForceCtrlR1(r1Value, callIndex)
   test_force_ctrl_r1_call := callIndex
 
 
+PUB setTestForceR1(cmdIndex, r1Value, count)
+'' Substitute the R1 the driver sees from an ORDINARY command -- CMD17, CMD24, CMD18,
+'' CMD25, CMD13, CMD16 -- for the next `count` times that command is sent.
+''
+'' WHY IT EXISTS, AND WHY THIS IS THE HOOK THAT WAS MISSING. Every other R1 hook in
+'' this driver reaches inside probeCommandCrc(), which is the one place R1 bit 3 was
+'' already read correctly. Nothing could put a rejection on the commands that carry the
+'' traffic, so the paths that walked past one could not be tested and were not caught.
+'' A card that rejects a command sets bit 3 and DOES NOT EXECUTE IT (spec 7.2.2, and
+'' 7.3.2.1: the bit means the CRC check of the LAST command failed) -- so a driver that
+'' proceeds is talking to a card that is not listening.
+''
+'' The count is what selects the behaviour under test: 1 leaves a retry able to
+'' succeed, MAX_READ_CRC_RETRIES makes every attempt fail so exhaustion is reached.
+''
+'' Not meaningful for CMD8 or CMD58: their response is a 32-bit R7/R3 read after the
+'' R1, and that read overwrites the substitution.
+''
+'' @param cmdIndex - command index to substitute on (17, 24, ...), or -1 to disarm
+'' @param r1Value - R1 byte to substitute (0..255)
+'' @param count - how many of that command to substitute on
+
+  test_force_r1_cmd := (cmdIndex >= 0) ? cmdIndex : -1
+  test_force_r1_value := r1Value & $FF
+  test_force_r1_count := (cmdIndex >= 0) ? count : 0
+
+
 PUB setTestForceRegisterCrcError(count)
 '' Corrupt the CRC received with the next `count` register reads - CSD (CMD9),
 '' CID (CMD10), the CMD6 switch-function status, SCR (ACMD51) and SD Status.
@@ -4063,6 +4093,9 @@ PUB clearTestErrors()
   test_force_ctrl_r1 := -1
   test_force_ctrl_r1_call := 0
   test_ctrl_call_count := 0
+  test_force_r1_cmd := -1
+  test_force_r1_value := 0
+  test_force_r1_count := 0
 
 #endif                                                  ' SD_INCLUDE_TEST_HOOKS (fault injection)
 
@@ -9252,6 +9285,19 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | timeout, timed_out, r1_start_ms
       cmd_r1_ms := -1                                                          '  marker for timeout
       quit
   if NOT timed_out
+#ifdef SD_INCLUDE_TEST_HOOKS
+    ' TEST HOOK: substitute the R1 of a NAMED command. This is the general one --
+    ' setTestForceCmdCrcR1() and setTestForceCtrlR1() reach only inside
+    ' probeCommandCrc(), which is the one place bit 3 was ALREADY handled correctly,
+    ' so neither could put a rejection on an ordinary CMD17 or CMD24. That is why the
+    ' R1 bit-3 defects were never caught: nothing could produce the input.
+    ' It substitutes the R1 only, so it is not meaningful for CMD8 or CMD58, whose
+    ' response is the 32-bit R7/R3 read immediately below.
+    if test_force_r1_count > 0 AND op == test_force_r1_cmd
+      response := test_force_r1_value
+      test_force_r1_count--
+      test_error_count++
+#endif
     if op == CMD8 OR op == CMD58                                                    '  read 32-bit reply for cmd8 and cmd58
       response := sp_transfer(-1,32)                                                '  (memory card interface condition and operation conditions register
     if op <> CMD17 AND op <> CMD24 AND op <> CMD18 AND op <> CMD25 AND op <> CMD55  '  keep cs asserted for sector read/write and application commands
