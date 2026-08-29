@@ -16,12 +16,21 @@
 #      building, and the run sheet's first gate quotes the buildable SHA. Central
 #      prints one SHA; this crossing needs four, split by scope.
 #
-#   2. THE dubious-ownership SHIM. This container hits an INTERMITTENT git failure
-#      -- the repo is a virtiofs bind mount whose ownership git distrusts. It struck
-#      three times on 2026-08-27, twice blanking the banner and once aborting the
-#      flip outright. The mount IS the authorization, so declaring it safe is a
-#      statement of fact. Scoped to this invocation via the environment rather than
-#      written into any user's ~/.gitconfig.
+#   2. THE BLANK-SHA REFUSAL below. It is not tied to any one cause of git failure
+#      and outlives all of them -- see the paragraph after this list.
+#
+# THE dubious-ownership SHIM WAS REMOVED 2026-08-29, AND DO NOT PUT IT BACK.
+# This script used to export GIT_CONFIG_COUNT/safe.directory for its own invocation,
+# because the repo is a virtiofs bind mount whose ownership git distrusted; it struck
+# three times on 2026-08-27, twice blanking the banner and once aborting the flip.
+# That cause is now fixed AT THE IMAGE, not per-invocation: .devcontainer/Dockerfile
+# runs `git config --system --add safe.directory '/workspaces/*'`, so /etc/gitconfig
+# carries it in every container built from that image, and ~/.gitconfig (bind-mounted
+# from the Mac) carries the same entry independently. Two sources, both durable, and
+# the bench side never needed either. A per-invocation export on top of that is dead
+# weight that hides which fix is actually load-bearing. If ownership ever breaks
+# again the refusal below turns it into a loud stop rather than a blank banner --
+# which is the outcome we want, and is why removing the shim costs nothing.
 #
 # A BLANK SHA IS WORSE THAN AN ERROR. A failed $(...) inside an echo argument is
 # invisible to `set -e`, so the banner once printed "driver    :" with nothing after
@@ -38,9 +47,6 @@ HOLDER="${2:?}"
 DOING="${3:?}"
 
 GIT_TOPLEVEL="$(cd "$(dirname "$0")/.." && pwd)"
-export GIT_CONFIG_COUNT=1
-export GIT_CONFIG_KEY_0=safe.directory
-export GIT_CONFIG_VALUE_0="$GIT_TOPLEVEL"
 
 SCOPE="src/ diagnostic-tests/"
 CENTRAL="$HOME/.claude/skills/dual-agent-handoff/references/baton-flip.sh"
@@ -63,8 +69,13 @@ for __pair in "buildable:$sha_buildable" "repo HEAD:$sha_head" "driver:$sha_driv
     if [ -z "${__pair#*:}" ]; then
         echo "REFUSING TO FLIP -- could not read the ${__pair%%:*} SHA from git." >&2
         echo "" >&2
-        echo "This is usually the intermittent 'dubious ownership' failure. Re-run, or export:" >&2
-        echo "  GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=$GIT_TOPLEVEL" >&2
+        echo "Check that git can read this tree at all:" >&2
+        echo "  git -C $GIT_TOPLEVEL log -1 --format=%h" >&2
+        echo "" >&2
+        echo "If that reports 'dubious ownership', the image-level safe.directory entry is" >&2
+        echo "missing -- see .devcontainer/Dockerfile. Repair it there, not here: a" >&2
+        echo "per-invocation export would fix this one script and leave every other gate" >&2
+        echo "in the tree reading nothing." >&2
         echo "" >&2
         echo "A handoff banner with a blank SHA is worse than no banner: the receiver" >&2
         echo "verifies against it before building." >&2
