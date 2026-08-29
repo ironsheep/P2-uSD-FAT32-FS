@@ -1209,6 +1209,7 @@ DAT  ' ---- Singleton Control ----
 
         ' REACHABILITY HOOKS: paths that no post-mount arming can reach
         test_force_probe_crc_mismatch           BYTE    0                        ' Flag: force probeDataCrc()'s genuine-mismatch arm on the next init (one-shot)
+        test_force_spi_ceiling_fail             BYTE    0                        ' Flag: make probeSpiCeiling RUN on any card and reject every sample, so the exhausted-ladder exit is reachable (one-shot)
         test_force_register_crc_error           BYTE    0                        ' Counter: corrupt N received register CRCs (CSD/CID/SCR/CMD6/SD Status)
         test_force_cmd_crc_r1                   LONG    -1                       ' Substitute R1 for probeCommandCrc()'s wrong-CRC frame, so every arm of the verdict is reachable from one card (-1 = use what the card actually said)
         test_force_ctrl_r1                      LONG    -1                       ' Substitute R1 for ONE of probeCommandCrc()'s CONTROL frames, so CRCP_BROKE and CRCP_NO_RESTORE are reachable (-1 = use what the card actually said)
@@ -3915,6 +3916,30 @@ PUB setTestForceCmdCrcR1(r1Value)
   test_force_cmd_crc_r1 := (r1Value >= 0) ? (r1Value & $FF) : -1
 
 
+PUB setTestForceSpiCeilingFail(enabled)
+'' Make probeSpiCeiling() run on ANY card and reject every sample, so its
+'' exhausted-ladder exit is reachable from the card in the socket.
+''
+'' WHY IT NEEDS A HOOK AT ALL. The probe runs only on CW_NO_DATA_CRC cards, and on
+'' those cards readSector's CRC check is permanently skipped -- so every sample
+'' "succeeds" and tags the buffer valid, and the only thing that rejects a sample is
+'' the probe's own comparison against ground truth. A healthy card never reaches
+'' that arm, and a card that does is one we would rather not keep in the rig.
+''
+'' The hook zeroes the sample buffer as well as failing the comparison, because the
+'' defect being tested is not "did the comparison fail" but "what is left cached
+'' afterwards". probeSpiCeiling runs inside initCard(), and do_mount invalidates the
+'' cache tags BEFORE initCard() and reads the MBR AFTER it -- so a tag this probe
+'' leaves behind is served to the MBR read.
+''
+'' ARM THIS BEFORE mount(), and expect that mount to be slow: the ladder walks every
+'' half-period to 32 and the driver is left at the bottom of it. One-shot.
+''
+'' @param enabled - Non-zero to arm for the next init
+
+  test_force_spi_ceiling_fail := (enabled <> 0) ? 1 : 0
+
+
 PUB setTestForceCtrlR1(r1Value, callIndex)
 '' Substitute the R1 that probeCommandCrc() sees from ONE of its CONTROL frames.
 ''
@@ -4088,6 +4113,7 @@ PUB clearTestErrors()
   test_fail_read_after := 0
   test_read_call_count := 0
   test_force_probe_crc_mismatch := 0
+  test_force_spi_ceiling_fail := 0
   test_force_register_crc_error := 0
   test_force_cmd_crc_r1 := -1
   test_force_ctrl_r1 := -1
@@ -10965,7 +10991,7 @@ PRI probeDataCrc() | rxByte, idx, timeout, recv_crc, calc_crc, got_token
       sec_in_buf := -1                                                          ' NOT validated - force mount to re-read sector 0 through readSector's retry loop
       DEBUG[CH_INIT]("    [probeDataCrc] data CRC MISMATCH recv=", uhex_word_(recv_crc), " calc=", uhex_word_(calc_crc), " (not a dummy value) - sector 0 NOT cached, validation stays ON")
 
-PRI probeSpiCeiling() | saved_target_hz, default_hp, hp, idx, status, truth_crc, cand_crc, freq_for_hp, rxByte, timeout, got_token, operating_hp, sample, hp_is_clean
+PRI probeSpiCeiling() | saved_target_hz, default_hp, hp, idx, status, truth_crc, cand_crc, freq_for_hp, rxByte, timeout, got_token, operating_hp, sample, hp_is_clean, bForceCeilingFail
 ' Empirically find the highest streamer-read SCK that this card can sustain.
 '
 ' Runs ONLY on cards flagged CW_NO_DATA_CRC by probeDataCrc. Real-CRC cards
@@ -11013,9 +11039,18 @@ PRI probeSpiCeiling() | saved_target_hz, default_hp, hp, idx, status, truth_crc,
 ' @local timeout - Token-wait deadline
 ' @local got_token - TRUE once $FE start token is seen
 ' @local operating_hp - The hp at which reads were clean (or -1 if exhausted)
+' @local bForceCeilingFail - Test builds only: this probe must run and reject every sample
 
-  ' Only relevant for dummy-CRC cards
-  if NOT (card_warning_flags & CW_NO_DATA_CRC)
+  bForceCeilingFail := FALSE
+#ifdef SD_INCLUDE_TEST_HOOKS
+  ' Latched and disarmed HERE, not at the exit: it is one-shot per mount but has to
+  ' hold for the whole ladder, and the ground-truth failure above returns early.
+  bForceCeilingFail := test_force_spi_ceiling_fail <> 0
+  test_force_spi_ceiling_fail := 0
+#endif
+
+  ' Only relevant for dummy-CRC cards -- or a test that needs the ladder to exhaust
+  if NOT (card_warning_flags & CW_NO_DATA_CRC) AND NOT bForceCeilingFail
     return
 
   saved_target_hz := current_spi_target_hz
@@ -11089,6 +11124,16 @@ PRI probeSpiCeiling() | saved_target_hz, default_hp, hp, idx, status, truth_crc,
         quit
 
       cand_crc := calcDataCRC(@buf, SECTOR_SIZE)
+#ifdef SD_INCLUDE_TEST_HOOKS
+      ' TEST HOOK: reject this sample, and leave behind what a rejected sample
+      ' actually leaves -- bytes this probe has declared unusable. Zeroing them is
+      ' what makes the test an OUTCOME test: if the tag survives, the MBR read that
+      ' follows initCard() is served these bytes and the mount fails.
+      if bForceCeilingFail
+        bytefill(@buf, 0, SECTOR_SIZE)
+        cand_crc := truth_crc ^ $FFFF                                           '  guaranteed mismatch on any card, at every hp
+        test_error_count++
+#endif
       if cand_crc <> truth_crc
         DEBUG[CH_INIT]("    [probeSpiCeiling] hp=", udec_(hp), " SCK=", udec_(spi_freq / 1_000_000), " MHz: sample ", udec_(sample), "/", udec_(PROBE_SCK_SAMPLES), " CRC=", uhex_word_(cand_crc), " != truth ", uhex_word_(truth_crc), " - too fast, stepping down")
         hp_is_clean := FALSE
