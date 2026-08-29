@@ -9832,24 +9832,45 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
       last_cmd18_sread := sectors_read
 
       if last_cmd23_used
-        ' CMD23 path: card should have auto-stopped after N sectors
-        ' Verify: clock one byte - if card stopped, MISO should be $FF (idle)
-        resp := sp_transfer_8($FF)
-        last_cmd23_verify := resp
-        if resp <> $FF
-          DEBUG[CH_SECTOR]("  [readSectors] CMD23 WARNING: card still outputting after count reached (", uhex_byte_(resp), ")")
-          ' Card didn't honor CMD23 auto-stop - fall back to CMD12 for this and future reads
-          cmd23_supported := FALSE
-          last_cmd23_used := FALSE
-          sendStopTransmission()
-        pinh(cs)                                                                ' Deselect card
-        DEBUG[CH_SECTOR]("  [readSectors] CMD23 path: ", udec_(sectors_read), " sectors, no CMD12 needed")
+        if sectors_read <> count
+          ' *** AN EARLY ABORT IS OUR DOING, NOT THE CARD'S. *** The loop above stopped
+          ' short, so the card is still streaming BY CONSTRUCTION and there is nothing
+          ' here to verify: the auto-stop test below asks whether the card stopped after
+          ' the count it was given, and it never reached that count. Reading a byte here
+          ' and calling it evidence produced two failures, one on each value it can take.
+          ' A data byte was read as "this card does not honour CMD23", demoting a probed
+          ' capability for the whole mount over one transient wire error. And $FF -- the
+          ' likely value, since an abort after a block's CRC leaves the bus in the
+          ' inter-block gap -- meant no CMD12 ran at all, CS dropped on a streaming card,
+          ' and CMD13 went into live data where a data byte is latched as R1.
+          ' So: infer nothing, stop the stream deliberately, and leave the failure path
+          ' the loop already recorded untouched -- the CMD13 check below would overwrite
+          ' the reason for the abort with its own.
+          if sendStopTransmission() < 0
+            recoverToIdle()
+          else
+            pinh(cs)
+          DEBUG[CH_SECTOR]("  [readSectors] CMD23 path: ABORTED at ", udec_(sectors_read), " of ", udec_(count), " - stream stopped deliberately, nothing inferred about CMD23")
+        else
+          ' CMD23 path: card should have auto-stopped after N sectors
+          ' Verify: clock one byte - if card stopped, MISO should be $FF (idle)
+          resp := sp_transfer_8($FF)
+          last_cmd23_verify := resp
+          if resp <> $FF
+            DEBUG[CH_SECTOR]("  [readSectors] CMD23 WARNING: card still outputting after count reached (", uhex_byte_(resp), ")")
+            ' Card didn't honor CMD23 auto-stop - fall back to CMD12 for this and future reads
+            cmd23_supported := FALSE
+            card_warning_flags &= !CC_CMD23_SUPPORTED                           ' the published bit follows the flag, or it advertises what we no longer do
+            last_cmd23_used := FALSE
+            sendStopTransmission()
+          pinh(cs)                                                              ' Deselect card
+          DEBUG[CH_SECTOR]("  [readSectors] CMD23 path: ", udec_(sectors_read), " sectors, no CMD12 needed")
 
-        ' CMD13: Verify card internal state after multi-block read
-        if checkCardStatus(@"readSectors") < 0
-          last_cmd18_fail := 4                                                  ' Path 4: CMD13 fail
-          DEBUG[CH_SECTOR]("  [readSectors] CMD13 status check FAILED")
-          sectors_read := 0                                                     ' Card reports error - data can't be trusted
+          ' CMD13: Verify card internal state after multi-block read
+          if checkCardStatus(@"readSectors") < 0
+            last_cmd18_fail := 4                                                ' Path 4: CMD13 fail
+            DEBUG[CH_SECTOR]("  [readSectors] CMD13 status check FAILED")
+            sectors_read := 0                                                   ' Card reports error - data can't be trusted
       else
         ' CMD12 path: send CMD12 to stop transmission
         if sendStopTransmission() < 0
@@ -9902,7 +9923,7 @@ PRI invalidateCacheRange(first_sector, last_sector) | idx
     if h_buf_sector[idx] >= first_sector AND h_buf_sector[idx] <= last_sector AND NOT (h_flags[idx] & HF_DIRTY)
       h_buf_sector[idx] := -1
 
-PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, clk_count, xfrq, resp, p_cache, inject_fail, tx_pad
+PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, clk_count, xfrq, resp, p_cache, inject_fail, tx_pad, post_status
 ' Write buffer into a sector using P2 streamer - hardware DMA for bulk 512-byte transfer.
 ' Reference: flash_loader.spin2 pattern for SPI writes
 '
@@ -9928,6 +9949,7 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 ' @local p_cache - Pointer to cache variable
 ' @local inject_fail - Targeted fault injection armed for this write (test hooks only)
 ' @local tx_pad - WAITX phase pad between SCK reset and XINIT (from tx_align_delay)
+' @local post_status - CMD13 result after a rejected block (recorded, never returned)
 
 ' Select buffer and cache based on type
 
@@ -10229,7 +10251,23 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
           diag_write_result := 5                                                ' 5 = unknown reject
 #endif
           status := E_IO_ERROR
+
+        ' *** A REJECTED BLOCK DOES NOT MEAN AN IDLE CARD. *** This used to drop CS and
+        ' return. Spec 7.2.4: "While the card is busy, resetting the CS signal will not
+        ' terminate the programming process... If the card is reselected before the
+        ' programming is finished... all commands will be rejected." So the cost of
+        ' skipping the busy wait is not paid here -- it is paid by the NEXT operation,
+        ' which fails for a reason that has nothing to do with itself.
+        if waitBusyComplete() < 0
+          DEBUG[CH_SECTOR]("  [writeSector] card STILL BUSY after a rejected block - next command may be refused")
         pinh(cs)
+
+        ' $0D is the token for which the spec names CMD13 as the way to learn the cause
+        ' (7.3.3.1). Observability only: the write is already rejected and this does not
+        ' change what the caller is told.
+        if resp == DATA_WRITE_ERROR
+          post_status := checkCardStatus(@"writeSector rejected")
+          DEBUG[CH_SECTOR]("  [writeSector] post-rejection CMD13 status ", sdec_(post_status))
 
     if status == SUCCESS
       ' Wait for card to finish programming (busy period)
@@ -10932,6 +10970,12 @@ PRI probeCommandCrc() | resp, msg_ptr
       if NOT cmdCrcControlAccepted()
         cmd_crc_probe := CRCP_NO_RESTORE
         card_warning_flags |= CW_NO_CMD_CRC
+        ' WITHDRAW WHAT THE VERDICT STEP EARNED. The card may well have proved it
+        ' enforces at step 4, but this step then refused the driver the use of it --
+        ' CW_NO_CMD_CRC makes setCommandCRCChecking() decline this card. A capability
+        ' bit that outlives the state it mirrors tells a caller the opposite of what
+        ' the driver will do.
+        card_warning_flags &= !CC_CRC_SUPPORTED
         msg_ptr := @msg_crcp_no_restore
 
   ' *** REPORT WHAT THE CARD CONFIRMED, NOT WHAT WE ASKED FOR. *** Every arm but one
