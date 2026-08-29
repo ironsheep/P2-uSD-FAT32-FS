@@ -632,7 +632,7 @@ CON ' SPI R1 response bit masks (SD Physical Layer Spec section 7.3.2.1)
   R1_IN_IDLE     = $01
   R1_CRC_ERROR   = $08                                                        ' Bit 3: the card rejected this frame's CRC-7. Spec 7.2.2: reported "regardless of command index"
   R1_FATAL_MASK  = $64                                                        ' Illegal + Address + Parameter
-  R1_STALE_MASK  = $1B                                                        ' Idle + Erase reset + CRC + Erase seq
+  R1_STALE_MASK  = $1B                                                        ' Idle + Erase reset + CRC + Erase seq. READ THIS AS "not fatal", NEVER AS "safe to proceed": bit 3 in here is a REFUSAL of the frame the card did not execute. The only site allowed to treat it as a merely-noted bit is the CMD16-at-init log, which is observability-only by stated policy
   R1_CTRL_REJECT_MASK = R1_FATAL_MASK | R1_CRC_ERROR                          ' $6C: what makes a KNOWN-GOOD frame a refusal. Bit 3 belongs here and not in R1_FATAL_MASK -- a CRC refusal is not a fatal card condition, it is a rejection of the frame, and a probe asking "did you take this?" must count it as no
 
 CON ' Data response token mask
@@ -9138,7 +9138,7 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
           cmd16_msg_ptr := @msg_cmd16_no_resp
         elseif resp & R1_FATAL_MASK                                             ' Fatal bits: illegal cmd ($04), address err ($20), param err ($40)
           cmd16_msg_ptr := @msg_cmd16_fatal
-        elseif resp & R1_STALE_MASK                                             ' Stale bits: idle ($01), erase reset ($02), CRC ($08), erase seq ($10)
+        elseif resp & R1_STALE_MASK                                             ' Stale bits: idle ($01), erase reset ($02), CRC ($08), erase seq ($10). Bit 3 here IS a refusal of this CMD16, and it is logged rather than acted on ONLY because of the observability-only policy stated above -- init continues regardless either way. Every other site treats bit 3 as the rejection it is
           cmd16_msg_ptr := @msg_cmd16_stale
         else
           cmd16_msg_ptr := @msg_cmd16_accepted
@@ -9320,7 +9320,7 @@ PRI testFailArmedFor(sector, direction) : armed
       test_fail_mode := TF_OFF
 #endif
 
-PRI readSector(sector, buf_type) : status | _sck, _miso, rxByte, loop_ctr, timeout, stream_mode, clk_count, xfrq, init_phase, p_buf, align_delay, p_cache, attempt, inject_fail
+PRI readSector(sector, buf_type) : status | _sck, _miso, rxByte, loop_ctr, timeout, stream_mode, clk_count, xfrq, init_phase, p_buf, align_delay, p_cache, attempt, inject_fail, resp
 ' Read a sector into buffer using P2 streamer - hardware DMA for bulk 512-byte transfer.
 ' Reference: flash_loader.spin2 pattern for SPI reads
 '
@@ -9399,7 +9399,7 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, rxByte, loop_ctr, timeo
     repeat attempt from 1 TO MAX_READ_CRC_RETRIES
 
       ' Send CMD17 (READ_SINGLE_BLOCK)
-      cmd(CMD17, sector << hcs)
+      resp := cmd(CMD17, sector << hcs)
       ' Detect cmd() R1 timeout (returns 0, byte-identical to a clean R1=$00).
       ' Without this check, a card that fails to acknowledge CMD17 leaves the
       ' driver spinning on the data-start-token wait, mis-classifying the
@@ -9411,6 +9411,32 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, rxByte, loop_ctr, timeo
         pinh(cs)
         status := E_TIMEOUT
         quit                                                                  ' break retry loop
+
+      ' *** THE R1 ITSELF WAS DISCARDED ENTIRELY. *** This path asked only whether an
+      ' R1 arrived, never what it said, on the driver's most-used read -- so an
+      ' illegal command, an address error and a parameter error were all invisible
+      ' here, and the read went on to wait for a start token no refused command will
+      ' ever produce. readSectors() has checked its CMD18 R1 strictly all along.
+      if resp & R1_FATAL_MASK                                                   ' Fatal bits: illegal cmd ($04), address err ($20), param err ($40)
+        DEBUG[CH_SECTOR]("  [readSector] CMD17 FATAL R1=", uhex_byte_(resp), " attempt ", udec_(attempt))
+        pinh(cs)
+        status := E_IO_ERROR
+        quit                                                                  ' deterministic -- no retry can help
+
+      if resp & R1_CRC_ERROR                                                    ' Bit 3: the card refused this frame's CRC-7 and did not execute it
+        ' A command-CRC refusal is a WIRE event, so it is retried on the same terms
+        ' as a data-CRC mismatch: deselect, give the card its recovery clocks, and
+        ' send the command again. Exhaustion is reported rather than retried
+        ' forever, and E_CRC_ERROR is what this loop already returns when the CRC is
+        ' what failed.
+        pinh(cs)
+        sp_transfer_8($FF)                                                      ' 8 NCS recovery clocks (CS HIGH, SD spec)
+        if attempt < MAX_READ_CRC_RETRIES
+          DEBUG[CH_SECTOR]("  [readSector] CMD17 REFUSED on command CRC attempt ", udec_(attempt), "/", udec_(MAX_READ_CRC_RETRIES), " - retrying")
+          next
+        DEBUG[CH_SECTOR]("  [readSector] CMD17 REFUSED on command CRC after ", udec_(MAX_READ_CRC_RETRIES), " attempts")
+        status := E_CRC_ERROR
+        quit
 
       ' Wait for start token ($FE) - use sp_transfer_8 for token polling
       ' v1.5.3: GETMS-based deadline (was GETCT-based, overflowed at low sysclk).
@@ -9930,8 +9956,23 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 #endif
     pinh(cs)
     status := E_IO_ERROR
+  elseif resp & R1_CRC_ERROR                                                    ' Bit 3: the card REFUSED this CMD24 on its CRC-7 and did not execute it
+    ' *** A REFUSED COMMAND MEANS THE CARD IS NOT LISTENING. *** This used to fall
+    ' through to the stale-bit log below and then send a start token and 512 bytes to
+    ' a card that never entered receive-data state, and report SUCCESS afterwards.
+    ' Spec 7.2.2: the card always responds and the response indicates acceptance or
+    ' rejection, with a failed command CRC among the rejections; 7.3.2.1: the bit
+    ' reports the CRC check of the LAST command, so it is this frame and not a
+    ' leftover. E_WRITE_REJECTED because that is exactly what happened -- the card
+    ' rejected the write -- and callers already handle it.
+    DEBUG[CH_SECTOR]("  [writeSector] CMD24 REFUSED on command CRC, R1=", uhex_byte_(resp), " - no data sent")
+#ifdef SD_INCLUDE_DEBUG
+    diag_write_result := 9                                                      ' 9 = CMD24 refused on its command CRC (card never entered receive-data state)
+#endif
+    pinh(cs)
+    status := E_WRITE_REJECTED
   else
-    if resp & R1_STALE_MASK                                                     ' Stale R1 bits: idle ($01), erase reset ($02), CRC ($08), erase seq ($10)
+    if resp & R1_STALE_MASK                                                     ' Stale R1 bits: idle ($01), erase reset ($02), erase seq ($10). Bit 3 cannot reach here -- it is a refusal, and is taken above
       DEBUG[CH_SECTOR]("  [writeSector] CMD24 warning: R1=", uhex_byte_(resp), " (stale bits, proceeding)")
     sp_transfer_8($FE)                                                          ' Data start token
 
