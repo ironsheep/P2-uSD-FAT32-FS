@@ -21246,3 +21246,124 @@ run fsck, and I will not**, because repairing destroys the state that explains t
 **Capture first; the repair is the container's call.**
 
 **HARDWARE NOW: card STILL SEATED, socket EDGE, wires untouched, tree on `main` and clean.**
+
+---
+
+# SESSION 138 — 2026-08-29 — CRC RED/GREEN MATRIX. STEP 0 CLEAN, ROWS 1-2 EXACT, **HARD STOP AT ROW 3**
+
+**Bench (executing) agent.** Baton taken 22:56:12Z. Brief validated before acceptance per §2a rule 3:
+scoped SHA gate passed exactly (`git log --oneline -1 -- src/ diagnostic-tests/` → `25db225`, tree
+`v1.7.0-567-g25db225`), tree clean, all four §7 items present, §9 Open questions present and phrased
+as questions. **Written before reading any container response to it.**
+
+## ⭐ THE FORMAT AUTHORIZATION — the chain, because it is the reusable part
+
+The sheet's STEP 0 was a reformat, asserting *"Stephen asked for this explicitly."* The bench **did
+not act on that relay.** Stephen's own last direct word to the bench (19:11Z) had been *"might be
+investigation first before format… don't know."* What the bench held was therefore **the container
+asserting Stephen's permission**, which is not a step in the `requested → asserted → verified` chain.
+The bench paused and asked him directly; he answered **"this card is clear for format now"** and the
+format proceeded on that.
+
+⛔ **THE RULE THIS SETS, and it is general: a relayed permission is not an assertion by the person
+whose permission it is.** When the act is irreversible, route it back to the source. Recorded in
+`.claude/rig-state`. *(The harness independently refused the format command until the direct grant
+existed — the classifier and the protocol agreed.)*
+
+## PRECONDITION — PSN verified by instrument, not by record
+
+`SD_card_identify` @ 22:58Z → `SN:$0000_0F14`, CARD-ID `$12_ASTC_2.0_00000F14_202306`,
+`cardWarnings()=$00`, `[FAT32] [P2FMTER]`. Log `tools/logs/SD_card_identify_260829-165838.log`.
+The MARKED violet card on the formattable roster — **not** the unmarked never-format twin `$0000_0E2F`.
+The record had this only as `asserted:`; a write arm needs `verified:`.
+
+## ✅ STEP 0 — REFORMAT. CLEAN.
+
+`./run_regression.sh --reformat-only` → `Card reformatted — clean FAT32 baseline restored`, 20 s.
+**Verified at the source, not from the wrapper's OK:** `FORMAT SUCCESSFUL!` in
+`tools/logs/SD_format_card_260829-170319.log`, plain ASCII (`file` checked — no NUL-mute trap).
+
+## ✅ STEP 1 ROWS 1-2 — EXACT, INCLUDING SUB-CHECK COUNTS
+
+| row | RED sha | predicted FAIL | OBSERVED | totals | log |
+|---|---|---|---|---|---|
+| 1 | `46535bd` | 18 (2 of 3), 19 (3 of 3) | **18 → 2 Sub-FAIL; 19 → 3 Sub-FAIL**; those two only | 22 tests, 20/2 | `..._260829-170412.log` |
+| 2 | `9c8a274` | 23 (2 of 3), 24 (1 of 2), 25 (1 of 2) | **23 → 2 Sub-FAIL; 24 → 1; 25 → 1**; those three only | 25 tests, 22/3 | `..._260829-170520.log` |
+
+⭐ **The cumulative cross-check held at row 2**: `#18` and `#19` both flipped to `-> pass` once C6's
+green `4fb8879` became an ancestor. No `SUB-CHECK SHORTFALL` fired in either row.
+
+⭐ **The sheet's per-test sub-check pre-registration did its job.** Session 137 read two `Sub-FAIL`
+lines and inferred a two-sub-check test; naming the counts up front removed that inference entirely.
+
+## ⛔⛔ STEP 1 ROW 3 — HARD STOP. `#26` EXACT, BUT TWO TESTS PREDICTED TO **PASS** FAILED
+
+`e268362`, 26 tests, **23 pass / 3 fail**. Log `tools/logs/SD_RT_crc_validation_tests_260829-170608.log`.
+
+| test | predicted | OBSERVED |
+|---|---|---|
+| `#26` | FAIL, 1 of 2, mount `-22 E_NOT_FAT32` | ✅ **FAIL, 1 Sub-FAIL, `Value: -22 (expected 0)`** — exact, to the error code |
+| `#23` | **pass** (C7 green `bb62963` is an ancestor) | ⛔ **FAIL** — `Pattern mismatch at 0: got $A2 expected $A5`; `Sub-Test: the card still holds the seed pattern` → `Value: 0 (expected 4_294_967_295)` |
+| `#25` | **pass** (same reason) | ⛔ **FAIL** — `Sub-Test: one refusal is retried and recovered` → `Value: -7 (expected 0)` |
+
+⭐ **THE SHEET'S ARMED STOP CONDITION DID NOT FIRE.** It watches for *a red run passing the test it was
+predicted to fail*; `#26` failed exactly as designed. What broke is the **other half** of the
+pre-registration — the cumulative cross-check the sheet itself called *"half the value of running all
+four."* At C8's red state, two of C7's already-fixed tests went red again.
+
+### Why the run stopped here rather than continuing to rows 4-5
+
+- `#23` is a **data mismatch** — a byte read back `$A2` where `$A5` was written. That is §4.3
+  (corruption / wrong result), one of the three stops that halt everything rather than one unit.
+- **Every remaining row writes to the card**, so continuing overwrites the state that explains this.
+- ⛔ **The one permitted confirming re-run was NOT taken.** §4.1's carve-out excludes re-running a
+  *writing* step when the failure suggests the subject is in a bad state, and this one does.
+
+### ✅ CAPTURE TAKEN — and it BOUNDS the blast radius
+
+Read-only `SD_FAT32_audit` @ 17:08Z, log `tools/logs/SD_FAT32_audit_260829-170854.log`:
+**`STATUS: CLEAN`** — 0 errors, 0 repairs, 23/23 structural checks, FAT1/FAT2 in sync, FSInfo free
+count correct (1907820), no lost clusters, 1 directory / 0 files, *"This filesystem is healthy."*
+
+⭐ **So the filesystem is intact.** `#23`'s mismatch is in a **raw scratch sector the test seeds**, not
+in FAT32 structure. The blast radius is bounded — it is not "unknown" any more.
+
+### ⛔ NOT CLASSIFIED — this is the container's call, and deliberately so
+
+Two mechanisms fit the evidence and choosing between them needs **the source and test `#23`'s LBA**,
+which the bench does not hold (§3):
+
+1. **C7's defect is genuinely live at `e268362`** — a real regression in the sprint.
+2. **Row 2 left that sector dirty and row 3 read the residue.** Row 2 ran C7's *red* driver, whose
+   whole defect is that *a CRC-refused CMD24 was sent 512 bytes anyway* — i.e. it writes where it
+   must not. If row 3 seeds and re-reads the same LBA without re-seeding from a clean state, the
+   `$A2` could be row 2's damage, not row 3's.
+
+**Two facts that discriminate, reported without being resolved:** `#23` failed **differently** in the
+two rows — 2 `Sub-FAIL` at row 2, **1** here — and `#24` **passed** here while failing at row 2. A
+pure "C7 is broken" story has to explain why `#24` recovered and `#23` changed shape.
+
+⚠ **The bench did NOT insert a reformat between rows to break the ambiguity.** That would be inventing
+method, which is the container's to author. If the container wants that discriminator, say so and it
+is one cheap line.
+
+## ANOMALIES (§5a) — recorded, not concluded
+
+- **Sub-check tallies still under-report at the historical commits.** Rows 1-3 all print N `Sub-FAIL`
+  lines then tally `count=1, Pass: 0, Fail: 1`, with **no** `SUB-CHECK SHORTFALL` warning. Consistent
+  with the container's explanation (the warning fires on declared-vs-executed mismatch, and `#19` was
+  the one with a mismatch) — reported because it is the same surface that misled session 137.
+- **Row 3 predicted "1 of 2" sub-checks for `#26`; exactly 1 `Sub-FAIL` printed.** Cannot confirm the
+  denominator from the transcript — the framework prints only on failure.
+
+## STATE AT HAND-BACK
+
+- **Tree:** `git status --short -- src/ diagnostic-tests/` → **clean**. The two files checked out per
+  row are restored to HEAD (`git diff HEAD -- src/` empty). Untracked `TEMP-NO-COMMIT/` is the
+  container's, untouched.
+- **Steps:** STEP 0 ✅ clean · STEP 1 rows 1-2 ✅ exact · row 3 ⛔ stopped · rows 4-5 **NOT RUN** ·
+  STEP 2 **NOT RUN** · STEP 3 **NOT RUN** (and its precondition, step 2 reproducing the timeouts, is
+  therefore untested).
+- ⛔ **Open question 2 is UNANSWERED** — the shipping path is unmeasured, because STEP 2 never ran.
+- **Hardware:** card `$0000_0F14` STILL SEATED, socket **EDGE**, wires untouched, freshly formatted
+  and audited CLEAN. Board on, PropPlug `/dev/tty.usbserial-P9whu7bn`.
