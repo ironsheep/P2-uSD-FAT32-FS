@@ -21367,3 +21367,78 @@ is one cheap line.
 - ⛔ **Open question 2 is UNANSWERED** — the shipping path is unmeasured, because STEP 2 never ran.
 - **Hardware:** card `$0000_0F14` STILL SEATED, socket **EDGE**, wires untouched, freshly formatted
   and audited CLEAN. Board on, PropPlug `/dev/tty.usbserial-P9whu7bn`.
+
+---
+
+## ⛔⛔⛔ CORRECTION TO THE SESSION 138 HAND-BACK — FOUND AFTER THE FLIP, AND IT SUPERSEDES BOTH MECHANISMS ABOVE
+
+**Found by the flip banner**, which printed a driver SHA the bench had never run against:
+`buildable/driver/roster = 001584c`, not the sheet's declared `25db225`. Chased immediately.
+
+### THE FACT, and it is mechanical and certain
+
+**`001584c` is the current tip of `src/`, and its versions of BOTH matrix files are BYTE-IDENTICAL
+to `9c8a274` — the C7 RED commit.**
+
+```
+git diff --numstat 9c8a274 001584c -- src/micro_sd_fat32_fs.spin2                     -> identical
+git diff --numstat 9c8a274 001584c -- src/regression-tests/SD_RT_crc_validation_tests.spin2 -> identical
+```
+
+**So C7's, C8's and C9's fixes are ALL ABSENT at HEAD.** C8's is demonstrably gone — `sec_in_buf := -1`
+and its entire comment block do not appear in the working tree.
+
+### THE MECHANISM — a commit-time race, and §2a rule 2 is written about exactly this
+
+| time (UTC) | event |
+|---|---|
+| 22:56:12 | baton flipped to bench; sheet declares scoped SHA `25db225` |
+| 23:05:20 | bench row 2 runs. Its `git checkout 9c8a274 -- <both files>` has those files **STAGED IN THE INDEX** |
+| **23:05:21** | **container commits `001584c` — ONE SECOND LATER — sweeping the bench's staged rollback into it** |
+| 23:06:08 | bench row 3 runs |
+
+`git checkout <sha> -- <paths>` **stages**. A concurrent `git commit` therefore captures it. The
+container's commit message describes only comment fixes, spec-divergence rulings and a citation
+correction — **it does not mention reverting three driver fixes, and there is no sign it knew.**
+
+⭐ **This is precisely the failure §2a rule 2 exists to prevent, arriving from the other direction.**
+Central's text warns about a flip certifying work that was never published; this is a commit
+certifying a rollback that was never intended. Same root: two writers, one index.
+
+⛔ **AND THE CONTAINER CHANGED `src/` WHILE THE BENCH HELD THE BATON**, against its own hand-over
+note — verbatim: *"Container is working C10 in the scratchpad and will NOT touch src/ while you hold
+the baton -- step 1 checks out historical commits of exactly those files."* The second half of that
+sentence names the exact hazard that then occurred.
+
+### WHAT THIS DOES TO ROW 3 — honestly, not conveniently
+
+⚠ **It does NOT cleanly explain row 3, and I will not pretend it does.** Row 3's two files were
+checked out at `e268362` by the bench at ~23:05:45, after the container's commit, so nominally row 3
+built the right content and `bb62963` (C7 green) is an ancestor of `e268362`.
+
+⛔ **But row 3's provenance can no longer be ESTABLISHED**, and that is the finding that matters:
+two writers touched those exact paths within the same ~45 seconds, so "the build was what I checked
+out" is no longer something the bench can attest to. **A measurement whose build cannot be named is
+one you take again** (§2).
+
+⭐ **THIS SUPERSEDES BOTH MECHANISMS OFFERED IN THE HAND-BACK ABOVE.** Neither "C7 is live at
+`e268362`" nor "row 2 left the sector dirty" should be pursued until rows 1-3 are re-run on a tree
+with a single writer. The earlier two-mechanism framing is left in place above rather than edited
+out, because it is what the bench actually concluded at the time and the record is append-only.
+
+### ⛔ WHAT THE BENCH DID **NOT** DO
+
+**It did not repair `src/`.** Restoring C7/C8/C9 is a source change and the bench never edits source
+(`CUSTODY_MAP`), no matter how mechanical the fix looks. The tree is left exactly as found so the
+container can see the same evidence.
+
+**It did not re-run anything.** Every row would write to the card and the tree is in a state nobody
+has ruled on yet.
+
+### STATE, RESTATED AND CORRECTED
+
+- ⛔ `git log --oneline -1 -- src/ diagnostic-tests/` → **`001584c`**, NOT the sheet's `25db225`.
+  **Any build from this tree today is a C7-RED driver.**
+- The earlier hand-back line *"both files restored to HEAD"* is true but now misleading: HEAD had
+  moved, so that restore returned them to `001584c` (= `9c8a274`), not to `25db225`.
+- Card `$0000_0F14` seated, socket EDGE, freshly formatted, audit `STATUS: CLEAN`. Untouched since.
