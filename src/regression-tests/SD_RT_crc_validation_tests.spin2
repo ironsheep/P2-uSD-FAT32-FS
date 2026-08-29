@@ -13,6 +13,9 @@
 '' Tests the CRC error injection test hooks:
 ''   - setTestForceReadError(count) - Force N read CRC mismatches
 ''   - setTestForceWriteError(enabled) - Corrupt next write CRC (one-shot)
+''   - setTestFailSector(lba, TF_READ) - Fail one named LBA, single- OR multi-block
+''   - setTestForceRegisterCrcError(count) - Corrupt N received register CRCs
+''   - setTestForceProbeCrcMismatch(on) - Force the init-time probe's mismatch arm
 ''   - getTestErrorCount() - Count of injected errors triggered
 ''   - clearTestErrors() - Reset all injection state
 ''
@@ -20,6 +23,9 @@
 ''   - Forced Read CRC Errors (retry behavior, exhaustive failure, recovery)
 ''   - Forced Write CRC Errors (card rejection, recovery)
 ''   - Test Hook State Management (clearTestErrors reset)
+''   - Multi-Block Read CRC (CMD18 mismatch is reported, not counted as read)
+''   - Register CRC (CSD/CID/SCR/CMD6/SD Status validation and its retry)
+''   - Init-Time Probe CRC (a failed probe must not leave sector 0 cached)
 ''
 '' =================================================================================================
 
@@ -42,6 +48,13 @@ CON
      SD_SCK  = 61
 #endif
      BUFFER_SIZE = 512
+
+     ' Multi-block CRC test range. Sector 0 upward is used deliberately: the
+     ' test forces the mismatch, so the CONTENT is irrelevant, and reading the
+     ' first few sectors needs no capacity precondition and writes nothing.
+     MB_START    = 0
+     MB_COUNT    = 4
+     MB_FAIL_OFF = 2                                                            ' Which sector of the run is made to fail
 
 ' Enable all features including debug/test hooks
 #ifdef __SPINTOOLS__
@@ -67,8 +80,12 @@ crcFile2        BYTE    "CRCVAL2.BIN", 0
 writeBuffer     BYTE    0[BUFFER_SIZE]
 readBuffer      BYTE    0[BUFFER_SIZE]
 readBuffer_guard BYTE   0[utils.GUARD_SIZE]
+mbBuffer        BYTE    0[MB_COUNT * BUFFER_SIZE]
+mbBuffer_guard  BYTE    0[utils.GUARD_SIZE]
+vecBuffer       BYTE    0[BUFFER_SIZE]
+cidBuffer       BYTE    0[16]
 
-PUB go() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, retryAfter, mismatchBefore, mismatchAfter, errCount, bDummyCrcCard, bPatternOk
+PUB go() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, retryAfter, mismatchBefore, mismatchAfter, errCount, bDummyCrcCard, bPatternOk, readCt, failPath
 '' Main entry point for CRC validation regression tests
 
     debug(" ")
@@ -291,6 +308,134 @@ PUB go() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, retryA
     bPatternOk := utils.verifyBufferPattern(@readBuffer, BUFFER_SIZE, $42)
     utils.evaluateSubBool(bPatternOk, @"data correct after clear", true)
     utils.showSubTestResults()
+
+    ' ======================================================================
+    ' TEST GROUP: Multi-Block Read CRC (CMD18)
+    ' ======================================================================
+    utils.startTestGroup(@"Multi-Block Read CRC")
+
+    ' Test 7: a CRC mismatch inside a CMD18 stream must not be counted as a read
+    '
+    ' WHY THIS TEST DID NOT EXIST BEFORE. Every CRC test in this suite was
+    ' written against readSector/writeSector, because those were the only two
+    ' paths carrying an injection hook -- the instrumentation decided where the
+    ' tests could point. readSectors computed the CRC, compared it, emitted a
+    ' DEBUG line and counted the sector as read anyway, and no test could reach
+    ' it. TF_READ now covers the multi-block path, naming the absolute LBA.
+    '
+    ' The assertion is the comparison readSectorsRaw's own docstring tells a
+    ' caller to make: compare the return against count, never against zero.
+    utils.startTest(@"Multi-block CRC mismatch reports a short count")
+    utils.setCheckCountPerTest(3)
+    sd.clearTestErrors()
+    bytefill(@mbBuffer, $00, MB_COUNT * BUFFER_SIZE)
+    sd.setTestFailSector(MB_START + MB_FAIL_OFF, sd.TF_READ)
+    utils.initGuard(@mbBuffer_guard)
+    readCt := sd.readSectorsRaw(MB_START, MB_COUNT, @mbBuffer)
+    utils.checkGuard(@mbBuffer_guard, @"mbBuffer guard")
+    errCount := sd.getTestErrorCount()
+    failPath := sd.getLastCMD18FailPath()
+    debug("  readCt=", udec_(readCt), " errCount=", udec_(errCount), " failPath=", udec_(failPath))
+    utils.evaluateSubValue(errCount, @"injection fired inside the CMD18 stream", 1)
+    utils.evaluateSubBool(readCt <> MB_COUNT, @"short count reported to the caller", true)
+    utils.evaluateSubValue(failPath, @"CMD18 fail path 7 (data CRC mismatch)", 7)
+    utils.showSubTestResults()
+
+    ' Test 8: the stream recovers -- the same range reads clean once disarmed
+    utils.startTest(@"Multi-block read recovers after an injected mismatch")
+    sd.clearTestErrors()
+    bytefill(@mbBuffer, $00, MB_COUNT * BUFFER_SIZE)
+    utils.initGuard(@mbBuffer_guard)
+    readCt := sd.readSectorsRaw(MB_START, MB_COUNT, @mbBuffer)
+    utils.checkGuard(@mbBuffer_guard, @"mbBuffer guard")
+    debug("  readCt=", udec_(readCt))
+    utils.evaluateSingleValue(readCt, @"all sectors read after disarming", MB_COUNT)
+
+    ' ======================================================================
+    ' TEST GROUP: Register CRC
+    ' ======================================================================
+    utils.startTestGroup(@"Register CRC")
+
+    ' Test 9: pin the general-length CRC routine to a vector whose answer is
+    ' known independently of any card. A register-CRC check is only as
+    ' trustworthy as the CRC it computes, and the sector path's hardware form
+    ' cannot be reused here -- its correction constant is specific to 512 bytes.
+    ' 512 bytes of FF producing 7FA1 is the SD spec's own reference value.
+    utils.startTest(@"calcCRC16 matches the SD spec reference vector")
+    utils.setCheckCountPerTest(2)
+    utils.fillBufferWithValue(@vecBuffer, BUFFER_SIZE, $FF)
+    utils.evaluateSubValueHex(sd.debugCalcCRC16(@vecBuffer, BUFFER_SIZE), @"512 bytes of FF -> 7FA1", $7FA1)
+    bytefill(@vecBuffer, $00, BUFFER_SIZE)
+    utils.evaluateSubValueHex(sd.debugCalcCRC16(@vecBuffer, BUFFER_SIZE), @"512 zero bytes -> 0000", $0000)
+    utils.showSubTestResults()
+
+    ' Test 10: one corrupt register CRC is recovered by the retry
+    utils.startTest(@"Register read recovers from a single CRC mismatch")
+    utils.setCheckCountPerTest(2)
+    sd.clearTestErrors()
+    bytefill(@cidBuffer, $00, 16)
+    sd.setTestForceRegisterCrcError(1)
+    status := sd.readCIDRaw(@cidBuffer)
+    errCount := sd.getTestErrorCount()
+    debug("  status=", sdec_(status), " errCount=", udec_(errCount))
+    utils.evaluateSubValue(status, @"read succeeds on the retry", sd.SUCCESS)
+    utils.evaluateSubValue(errCount, @"exactly one attempt was corrupted", 1)
+    utils.showSubTestResults()
+
+    ' Test 11: every attempt corrupt -- the caller is told, rather than handed
+    ' register bytes that silently mis-parse capacity, timeouts and TRAN_SPEED
+    utils.startTest(@"Register read reports E_CRC_ERROR when every attempt is corrupt")
+    utils.setCheckCountPerTest(2)
+    sd.clearTestErrors()
+    bytefill(@cidBuffer, $00, 16)
+    sd.setTestForceRegisterCrcError(sd.MAX_REG_CRC_ATTEMPTS)
+    status := sd.readCIDRaw(@cidBuffer)
+    errCount := sd.getTestErrorCount()
+    debug("  status=", sdec_(status), " errCount=", udec_(errCount))
+    utils.evaluateSubValue(status, @"reports E_CRC_ERROR", sd.E_CRC_ERROR)
+    utils.evaluateSubValue(errCount, @"every attempt was corrupted", sd.MAX_REG_CRC_ATTEMPTS)
+    utils.showSubTestResults()
+
+    sd.clearTestErrors()
+
+    ' ======================================================================
+    ' TEST GROUP: Init-Time Probe CRC
+    ' ======================================================================
+    utils.startTestGroup(@"Init-Time Probe CRC")
+
+    ' Test 12: probeDataCrc's genuine-mismatch arm must not leave its buffer
+    ' cached as a valid sector 0.
+    '
+    ' WHY THE ARMING HAPPENS BEFORE mount(). The probe runs inside initCard(),
+    ' which runs inside mount(), so this branch is not merely unexercised -- it
+    ' is unreachable from any hook armed the ordinary way. The hook destroys the
+    ' probe's own sector-0 image as well as its CRC, so a copy wrongly left in
+    ' the cache shows up as do_mount reading zeros where the MBR should be and
+    ' rejecting the card as not FAT32. That specific code is the discriminator,
+    ' and it holds on both card classes.
+    utils.startTest(@"Probe CRC mismatch does not leave sector 0 cached")
+    if bDummyCrcCard
+        utils.setCheckCountPerTest(1)
+    else
+        utils.setCheckCountPerTest(2)
+    sd.unmount()
+    sd.setTestForceProbeCrcMismatch(true)
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    debug("  remount status=", sdec_(status))
+    utils.evaluateSubBool(status <> sd.E_NOT_FAT32, @"the probe's zeroed buffer was not served as the MBR", true)
+    ifnot bDummyCrcCard
+        ' On a CW_NO_DATA_CRC card the forced non-placeholder mismatch also
+        ' suppresses the arm that would have set that flag, so the re-read is
+        ' then validated against a CRC the card does not compute and fails for a
+        ' second, unrelated reason. Only the check above is meaningful there,
+        ' and it is the one that names the defect.
+        utils.evaluateSubValue(status, @"mount succeeds -- sector 0 was re-read from the card", 0)
+    utils.showSubTestResults()
+
+    ' Restore a mounted filesystem for the cleanup below
+    if status <> 0
+        sd.unmount()
+        sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
 
     ' ======================================================================
     ' Cleanup and Summary

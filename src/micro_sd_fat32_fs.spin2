@@ -565,9 +565,15 @@ CON ' CRC-16-CCITT configuration (using P2 GETCRC instruction)
   ' Formula: crc := ((GETCRC(@data, CRC_POLY, 512) ^ CRC_BASE_512) REV 31) >> 16
   CRC_POLY_REFLECTED  = $8408                                                 ' CRC-16-CCITT in LSB-first (reflected) form
   CRC_BASE_512        = $2C68                                                 ' GETCRC of 512 zero bytes with poly $8408
+  ' The GETCRC formula above is LENGTH-SPECIFIC: CRC_BASE_512 is the base for
+  ' 512 bytes and for nothing else. Register blocks are 8, 16 and 64 bytes, so
+  ' they are computed by calcCRC16() -- the plain MSB-first form below, which
+  ' takes any length and carries no precomputed constant to get wrong.
+  CRC16_POLY_MSB      = $1021                                                 ' CRC-16-CCITT in MSB-first form (calcCRC16)
 
 CON ' CRC retry configuration
   MAX_READ_CRC_RETRIES  = 3                                                   ' Number of read retries on CRC mismatch (industry standard)
+  MAX_REG_CRC_ATTEMPTS  = 2                                                   ' fetchDataRegister() attempts before a register CRC mismatch is reported
   PROBE_SCK_SAMPLES     = 8                                                   ' probeSpiCeiling: clean reads required at each candidate hp; first mismatch derates
 
 CON ' SD SPI command numbers (SD Physical Layer Spec)
@@ -1156,6 +1162,10 @@ DAT  ' ---- Singleton Control ----
         test_write_call_count                   LONG    0                        ' writeSector() calls counted since arming
         test_fail_read_after                    LONG    0                        ' Fail the nth subsequent card read (cache misses only; 0 = disarmed)
         test_read_call_count                    LONG    0                        ' readSector() cache-miss transfers counted since arming
+
+        ' REACHABILITY HOOKS: paths that no post-mount arming can reach
+        test_force_probe_crc_mismatch           BYTE    0                        ' Flag: force probeDataCrc()'s genuine-mismatch arm on the next init (one-shot)
+        test_force_register_crc_error           BYTE    0                        ' Counter: corrupt N received register CRCs (CSD/CID/SCR/CMD6/SD Status)
 #endif
 
         ' BUFFERS (must be in DAT for worker cog access)
@@ -3192,6 +3202,24 @@ PUB getCRCRetryCount() : count
 
   count := diag_crc_retries
 
+PUB debugCalcCRC16(pData, len) : crc
+'' DIAGNOSTIC ONLY: compute CRC-16-CCITT over `len` bytes at pData using the
+'' same general-length routine the register reads validate with.
+''
+'' Exposed so the routine can be pinned to a known vector on real hardware
+'' rather than trusted: 512 bytes of $FF must produce $7FA1, which is the SD
+'' spec's own reference value. A register-CRC check is only as trustworthy as
+'' the CRC it computes, and nothing else in the driver can be pointed at a
+'' vector whose answer is known independently of the card.
+''
+'' Pure computation on hub memory - no card access, no worker cog needed.
+''
+'' @param pData - Pointer to the bytes to process
+'' @param len - Number of bytes
+'' @returns crc - 16-bit CRC-16-CCITT
+
+  crc := calcCRC16(pData, len)
+
 PUB debugGetEffectiveSampleMode() : mode
 '' DIAGNOSTIC ONLY: return the actual MISO WXPIN value currently in use (the X
 '' register value applied to the MISO smart pin). %1_00111 means on-edge,
@@ -3657,8 +3685,10 @@ PUB setTestFailSector(sector, mode)
 '' Two properties are worth knowing before writing a test against this:
 ''  - A read failure fires only on a cache MISS. That is faithful: a genuine
 ''    read failure cannot happen for a sector the driver never reads.
-''  - Only the single-block paths are injected. Raw multi-block transfers
-''    (readSectorsRaw/writeSectorsRaw, CMD18/CMD25) are not affected.
+''  - TF_READ covers BOTH single-block (CMD17, readSector) and multi-block
+''    (CMD18, readSectors) reads. Inside a CMD18 stream the named LBA is the
+''    absolute sector, not an offset into the request. The multi-block write
+''    path (CMD25, writeSectors) still has NO hook.
 ''
 '' @param sector - LBA to fail (-1 disarms)
 '' @param mode - TF_READ, TF_WRITE or TF_BOTH, optionally OR'd with TF_STICKY
@@ -3669,6 +3699,48 @@ PUB setTestFailSector(sector, mode)
   else
     test_fail_sector := sector
     test_fail_mode := mode
+
+PUB setTestForceProbeCrcMismatch(enabled)
+'' Arm a one-shot forced data-CRC mismatch inside probeDataCrc(), the sector-0
+'' probe that runs during initCard().
+''
+'' WHY THIS HOOK IS SHAPED DIFFERENTLY FROM THE OTHERS. Every other injection
+'' point is armed after mount(); this one cannot be. probeDataCrc() runs inside
+'' initCard(), which runs inside mount(), so by the time a test could call
+'' anything the probe has already happened. Its third arm -- a real CRC
+'' mismatch that is NOT a placeholder value -- was therefore unreachable from
+'' a test, which is why the sector-0 caching defect on that arm went unnoticed.
+''
+'' ARM THIS BEFORE mount(). It writes driver state directly and needs no worker
+'' cog, so it is legal while unmounted. The arming is consumed by the next
+'' probe, so exactly one mount is affected.
+''
+'' What it forces: the probe's own sector-0 image is destroyed and the received
+'' CRC is replaced by a value that is neither the computed CRC nor one of the
+'' $0000/$FFFF placeholders. That lands on the genuine-mismatch arm on any
+'' card, and makes a wrongly-cached copy of that sector detectable by the
+'' caller instead of merely wrong.
+''
+'' @param enabled - Non-zero arms the next probe, zero disarms
+
+  test_force_probe_crc_mismatch := (enabled <> 0) ? 1 : 0
+
+PUB setTestForceRegisterCrcError(count)
+'' Corrupt the CRC received with the next `count` register reads - CSD (CMD9),
+'' CID (CMD10), the CMD6 switch-function status, SCR (ACMD51) and SD Status.
+''
+'' fetchDataRegister() makes up to MAX_REG_CRC_ATTEMPTS attempts, so the count
+'' selects which limb is exercised: 1 corrupts the first attempt only and the
+'' retry recovers, MAX_REG_CRC_ATTEMPTS corrupts every attempt and the read
+'' reports E_CRC_ERROR.
+''
+'' The corruption is applied to the CRC bytes the card sent, not to the data,
+'' and the substituted value is never a $0000/$FFFF placeholder - so it is not
+'' swallowed by the non-computing-card tolerance.
+''
+'' @param count - Number of register CRCs to corrupt (0 disarms)
+
+  test_force_register_crc_error := (count > 0) ? count : 0
 
 PUB setTestFailWriteAfter(writeIndex)
 '' Arm a failure on the nth subsequent writeSector() call, counting from the
@@ -3771,6 +3843,8 @@ PUB clearTestErrors()
   test_write_call_count := 0
   test_fail_read_after := 0
   test_read_call_count := 0
+  test_force_probe_crc_mismatch := 0
+  test_force_register_crc_error := 0
 
 #endif                                                  ' SD_INCLUDE_TEST_HOOKS (fault injection)
 
@@ -8200,6 +8274,42 @@ PRI calcDataCRC(pData, len) : crc | raw
   raw := GETCRC(pData, CRC_POLY_REFLECTED, len)
   crc := ((raw ^ CRC_BASE_512) REV 31) >> 16
 
+PRI calcCRC16(pData, len) : crc | idx, byteVal
+' Calculate CRC-16-CCITT (poly $1021, initial value 0, MSB-first, no final XOR)
+' over an arbitrary number of bytes - the form the SD spec defines for data and
+' register blocks.
+'
+' WHY THIS EXISTS ALONGSIDE calcDataCRC(). calcDataCRC() is faster - it uses the
+' P2 GETCRC instruction - but its correction constant CRC_BASE_512 is the base
+' for 512 bytes and no other length, so calling it with len 8, 16 or 64 returns
+' a confident wrong number. Register blocks are those three lengths. This form
+' carries no precomputed constant, so there is nothing about it that can be
+' right at one length and wrong at another.
+'
+' Speed is not a consideration here: the only callers read at most 64 bytes,
+' once each, during card initialization. The sector data path is untouched and
+' still uses the hardware instruction.
+'
+' Reference value, from the SD spec and already cited at the write path: 512
+' bytes of $FF produce $7FA1.
+'
+' @param pData - Pointer to the bytes to process
+' @param len - Number of bytes (0 returns 0)
+' @returns crc - 16-bit CRC-16-CCITT
+' @local idx - Byte loop counter
+' @local byteVal - Current byte
+
+  crc := 0
+  if len > 0
+    repeat idx from 0 TO len - 1
+      byteVal := BYTE[pData + idx]
+      crc ^= byteVal << 8
+      repeat 8
+        if crc & $8000
+          crc := ((crc << 1) ^ CRC16_POLY_MSB) & $FFFF
+        else
+          crc := (crc << 1) & $FFFF
+
 PRI sp_transfer(txData, bits) : rxData
 ' Smart pin SPI transfer (variable bits) - dispatches to 8-bit or 32-bit transfer.
 ' For now, only support 8-bit and 32-bit transfers.
@@ -9097,7 +9207,7 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, rxByte, loop_ctr, timeo
       LONG[p_cache] := sector
   ' else: cache hit - status stays 0 (success)
 
-PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_buf, stream_mode, clk_count, xfrq, init_phase, align_delay, resp
+PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_buf, stream_mode, clk_count, xfrq, init_phase, align_delay, resp, inject_fail
 ' Read multiple consecutive sectors using CMD18 (READ_MULTIPLE_BLOCK).
 ' More efficient than individual readSector() calls because:
 ' - Only one CMD18 command instead of N CMD17 commands
@@ -9119,6 +9229,7 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
 ' @local init_phase - Streamer initial phase
 ' @local align_delay - Alignment delay before streamer
 ' @local resp - Command response
+' @local inject_fail - Targeted fault injection armed for this sector (test hooks only)
 
   if count > 0
     ' Setup variables for streamer
@@ -9200,8 +9311,23 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
         crc_recv := sp_transfer_8($FF) << 8
         crc_recv |= sp_transfer_8($FF)
 
-        if diag_crc_enabled AND NOT (card_warning_flags & CW_NO_DATA_CRC)
+        inject_fail := FALSE
+#ifdef SD_INCLUDE_TEST_HOOKS
+        ' TEST HOOK: targeted per-sector failure inside the CMD18 stream, naming
+        ' the ABSOLUTE LBA. Until 2026-08-29 the multi-block path had no hook at
+        ' all, and that absence is why the mismatch handling below was never
+        ' exercised by any test -- see setTestFailSector() for the arming
+        ' contract. As on the single-block path, an armed injection overrides
+        ' the validation skip: an instrument that silently does nothing on one
+        ' class of card is worse than no instrument.
+        inject_fail := testFailArmedFor(start_sector + sectors_read, TF_READ)
+#endif
+        if (diag_crc_enabled AND NOT (card_warning_flags & CW_NO_DATA_CRC)) OR inject_fail
           crc_calc := calcDataCRC(p_buf, SECTOR_SIZE)
+#ifdef SD_INCLUDE_TEST_HOOKS
+          if inject_fail
+            crc_calc := crc_recv ^ $FFFF                                        '  guaranteed mismatch on any card
+#endif
 #ifdef SD_INCLUDE_DEBUG
           ' Counters split out of the reporting branch below. Gating the match arm
           ' in place would leave `if crc_calc == crc_recv` with an empty body in a
@@ -10197,6 +10323,22 @@ PRI probeDataCrc() | rxByte, idx, timeout, recv_crc, calc_crc, got_token
     sp_transfer_8($FF)                                                          ' 8 NCS recovery clocks (CS HIGH, SD spec)
 
     calc_crc := calcDataCRC(@buf, SECTOR_SIZE)
+#ifdef SD_INCLUDE_TEST_HOOKS
+    ' TEST HOOK: force the genuine-mismatch arm below. That arm is not merely
+    ' unexercised, it is unreachable from a test: this probe runs inside
+    ' initCard(), so no arming performed after mount() returns can ever be seen
+    ' by it. setTestForceProbeCrcMismatch() is armed BEFORE mount() for exactly
+    ' that reason. The sector-0 image is destroyed as well as the CRC, so a
+    ' copy of it wrongly left in the cache is visible to the caller as a mount
+    ' that fails rather than as bytes that are quietly wrong.
+    if test_force_probe_crc_mismatch <> 0
+      test_force_probe_crc_mismatch := 0                                        '  one-shot: only the mount under test
+      bytefill(@buf, $00, SECTOR_SIZE)                                          '  destroy the probe's sector-0 image
+      recv_crc := calc_crc ^ $5A5A                                              '  differs from calc, and is not a placeholder ...
+      if recv_crc == $0000 OR recv_crc == $FFFF
+        recv_crc := $1234                                                       '  ... unless the XOR landed on one; then pick another
+      test_error_count++
+#endif
     crc_recv := recv_crc                                                   ' publish for diagnostic getters
     crc_calc := calc_crc
     sec_in_buf := 0                                                             ' buf holds valid sector 0 - leave cached so mount's MBR read is a cache hit
@@ -10444,7 +10586,7 @@ PRI transfer(txData,bits) : rxData | _cs, _mosi, _miso, _sck, delay
   if bits < 32                                          '  mask to requested bit count
     rxData &= (1 << bits) - 1                           '  (skip for 32 bits - mask would wrap)
 
-PRI fetchDataRegister(cmd_num, arg, crc_byte, p_buf, byte_count) : status | timeout, idx, resp
+PRI fetchDataRegister(cmd_num, arg, crc_byte, p_buf, byte_count) : status | timeout, idx, resp, recv_crc
 ' Consolidated register read transaction - sends command, waits for R1 and $FE data token,
 ' reads byte_count bytes into p_buf, consumes 2-byte CRC, deselects card.
 ' Used by: fetchCSD (CMD9, 16 bytes), fetchCID (CMD10, 16 bytes), issueCMD6 (CMD6, 64 bytes),
@@ -10470,6 +10612,7 @@ PRI fetchDataRegister(cmd_num, arg, crc_byte, p_buf, byte_count) : status | time
 ' @local timeout - Timeout deadline
 ' @local idx - Loop counter
 ' @local resp - SPI response byte
+' @local recv_crc - 16-bit CRC the card sent after the register bytes
 
   sp_transfer_8($FF)                                    '  pre-command dummy clock
   pinl(cs)                                              '  CS LOW = selected
@@ -10508,9 +10651,20 @@ PRI fetchDataRegister(cmd_num, arg, crc_byte, p_buf, byte_count) : status | time
       repeat idx from 0 TO byte_count - 1
         BYTE[p_buf + idx] := sp_transfer_8($FF)
 
-      ' Read and discard 2-byte CRC
-      sp_transfer_8($FF)
-      sp_transfer_8($FF)
+      ' Read the 2-byte CRC that follows the register data (high byte first)
+      recv_crc := sp_transfer_8($FF) << 8
+      recv_crc |= sp_transfer_8($FF)
+#ifdef SD_INCLUDE_TEST_HOOKS
+      ' TEST HOOK: corrupt the CRC the card sent. Substituted value is never a
+      ' $0000/$FFFF placeholder, so it is not absorbed by the tolerance that
+      ' exists for cards which do not compute register CRCs.
+      if test_force_register_crc_error > 0
+        recv_crc ^= $5A5A
+        if recv_crc == $0000 OR recv_crc == $FFFF
+          recv_crc := $1234
+        test_force_register_crc_error--
+        test_error_count++
+#endif
 
       status := SUCCESS
 
