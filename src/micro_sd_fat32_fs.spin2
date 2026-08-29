@@ -4017,11 +4017,17 @@ PUB setTestForceR1(cmdIndex, r1Value, count)
 '' 7.3.2.1: the bit means the CRC check of the LAST command failed) -- so a driver that
 '' proceeds is talking to a card that is not listening.
 ''
+'' *** THE COMMAND IS NOT SENT. *** That is not a shortcut, it is what makes the
+'' simulation faithful: "rejected" means "not executed", so the card must not receive
+'' the frame at all. An earlier version sent it and forged only the answer, which left
+'' the card mid-command and let it consume the next traffic on the bus as its data
+'' block -- measured as a corrupted scratch sector on 2026-08-29.
+''
 '' The count is what selects the behaviour under test: 1 leaves a retry able to
 '' succeed, MAX_READ_CRC_RETRIES makes every attempt fail so exhaustion is reached.
 ''
-'' Not meaningful for CMD8 or CMD58: their response is a 32-bit R7/R3 read after the
-'' R1, and that read overwrites the substitution.
+'' Not meaningful for CMD8 or CMD58: their response is a 32-bit R7/R3, and a suppressed
+'' frame returns the substituted R1 in its place.
 ''
 '' @param cmdIndex - command index to substitute on (17, 24, ...), or -1 to disarm
 '' @param r1Value - R1 byte to substitute (0..255)
@@ -9326,6 +9332,34 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | timeout, timed_out, r1_start_ms
   if op == CMD0
     DEBUG[CH_INIT]("      [cmd] CS after pinl: ", udec_(pinr(cs)), " MISO=", udec_(pinr(miso)))
   sp_transfer(-1,8)                                                                 '  required for certain cards (my 512MB and 32GB cards fail if not present)
+#ifdef SD_INCLUDE_TEST_HOOKS
+  ' TEST HOOK: forge a refusal of a NAMED command -- AND DO NOT SEND IT.
+  '
+  ' *** THE SUPPRESSION IS THE WHOLE POINT, AND IT WAS LEARNED ON SILICON. *** A
+  ' refused command is one the card DID NOT EXECUTE, so a hook that sends the frame and
+  ' then lies about the answer simulates a state the real defect never produces: the
+  ' card accepts CMD24, enters receive-data state, and waits. The driver -- doing
+  ' exactly the right thing -- declines to send data and drops CS, and the card then
+  ' takes whatever the next traffic happens to be as its data block. Bench session 138,
+  ' 2026-08-29: a scratch sector read back $A2 where the test had written $A5, and a
+  ' forged CMD17 refusal left the card streaming, so the retry's "R1" was a data byte
+  ' with a fatal bit in it. Two tests failed at the commit that FIXED what they test,
+  ' and both failures were the forgery's, not the driver's.
+  '
+  ' Suppressing the frame reproduces the real thing: the card never received the
+  ' command, which is precisely what "the card rejected it" means.
+  '
+  ' CS follows the same rule as the normal tail below -- held for the commands whose
+  ' callers expect to keep talking, released for the rest.
+  if test_force_r1_count > 0 AND op == test_force_r1_cmd
+    response := test_force_r1_value
+    cmd_r1_ms := 0                                                                  '  a substituted R1 is an R1 that arrived
+    test_force_r1_count--
+    test_error_count++
+    if op <> CMD17 AND op <> CMD24 AND op <> CMD18 AND op <> CMD25 AND op <> CMD55
+      pinh(cs)
+    return
+#endif
   sp_transfer($40 | op,8)
   sp_transfer(parm,32)
   sp_transfer(crc_byte,8)                                                           '  the CRC-7 this frame is to carry -- cmd() computes it, probeCommandCrc() chooses it
@@ -9350,19 +9384,6 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | timeout, timed_out, r1_start_ms
       cmd_r1_ms := -1                                                          '  marker for timeout
       quit
   if NOT timed_out
-#ifdef SD_INCLUDE_TEST_HOOKS
-    ' TEST HOOK: substitute the R1 of a NAMED command. This is the general one --
-    ' setTestForceCmdCrcR1() and setTestForceCtrlR1() reach only inside
-    ' probeCommandCrc(), which is the one place bit 3 was ALREADY handled correctly,
-    ' so neither could put a rejection on an ordinary CMD17 or CMD24. That is why the
-    ' R1 bit-3 defects were never caught: nothing could produce the input.
-    ' It substitutes the R1 only, so it is not meaningful for CMD8 or CMD58, whose
-    ' response is the 32-bit R7/R3 read immediately below.
-    if test_force_r1_count > 0 AND op == test_force_r1_cmd
-      response := test_force_r1_value
-      test_force_r1_count--
-      test_error_count++
-#endif
     if op == CMD8 OR op == CMD58                                                    '  read 32-bit reply for cmd8 and cmd58
       response := sp_transfer(-1,32)                                                '  (memory card interface condition and operation conditions register
     if op <> CMD17 AND op <> CMD24 AND op <> CMD18 AND op <> CMD25 AND op <> CMD55  '  keep cs asserted for sector read/write and application commands

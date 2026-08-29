@@ -662,12 +662,22 @@ PUB go() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, retryA
     ' Test 23: THE OUTCOME, NOT THE INJECTION. A CMD24 the card refused on its
     ' CRC-7 means the card never entered receive-data state, so the sector must
     ' come back holding what it held before. This writes a known pattern, forces
-    ' the refusal on the next CMD24, and then re-reads THROUGH A REMOUNT -- the
-    ' remount both clears any state the aborted command left on the card and
-    ' guarantees the read is not answering out of a cache.
+    ' the refusal on the next CMD24, and re-reads through a remount so the read
+    ' cannot be answered out of a cache.
     '
-    ' A driver that logs the refusal and sends the data anyway passes no part of
-    ' this: the write reports success and the sector comes back changed.
+    ' *** THE HOOK SUPPRESSES THE FRAME, AND THE FIRST VERSION OF THIS TEST DID
+    ' NOT. *** It sent CMD24 and forged only the answer, which left the card in
+    ' receive-data state waiting for a block that the (correctly fixed) driver
+    ' declined to send -- so the card took the next traffic on the bus as its data
+    ' and the sector came back $A2. The test failed AT THE COMMIT THAT FIXED WHAT
+    ' IT TESTS. Suppressing the frame is what makes "the card never received it"
+    ' true, which is what a rejection means.
+    '
+    ' RED, at a driver that ignores R1 bit 3: it sends a start token and 512 bytes
+    ' to a card holding no write command, gets no data response, and returns
+    ' E_TIMEOUT -- so sub-check 2 fails. Sub-check 3 PASSES in red, because the
+    ' card ignored the orphaned block; the sector is safe either way, which is the
+    ' point of suppressing.
     cardSectors := sd.cardSizeSectors()
     if cardSectors > CRC_SCRATCH_SEC
         utils.startTest(@"A CMD24 refused on its CRC leaves the sector unchanged")
@@ -708,9 +718,14 @@ PUB go() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, retryA
 
     ' Test 25: BOTH LIMBS OF THE RETRY. A command-CRC rejection is a wire event,
     ' so one refusal must be retried and recovered, and a card refusing every
-    ' attempt must be reported rather than retried forever. The first arm passes
-    ' whether or not the R1 is read -- it is the control. The second is the one
-    ' that separates a driver that acts on bit 3 from one that ignores it.
+    ' attempt must be reported rather than retried forever.
+    '
+    ' Both arms now fail in red rather than one. With the frame suppressed, a
+    ' driver that ignores bit 3 waits for a start token no unsent CMD17 will ever
+    ' produce and times out, so arm 1 returns E_TIMEOUT instead of the 0 it used
+    ' to return by accident. Arm 1 was called a control when the frame was still
+    ' being sent; it is not one any more, and saying so matters more than keeping
+    ' the label.
     utils.startTest(@"A CMD17 refused on its CRC is retried, and exhaustion is reported")
     utils.setCheckCountPerTest(2)
     sd.clearTestErrors()
