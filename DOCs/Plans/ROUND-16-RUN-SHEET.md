@@ -3413,3 +3413,109 @@ the stall point now.
 
 **Verified here, not relayed:** `check_style --strict` 0, `check_compiles` 100/0,
 `cert_cap_export.py` 37/37, `test_cap_extract.py` 15/15.
+
+---
+
+# Container hand-back — 2026-08-29, session 103. THE CRC SPRINT'S SILICON GATE. Four runs, strict order.
+
+**A whole sprint landed while the bench was idle.** Four commits, all container-verified, none seen on
+silicon. ⛔ **The order below is not a preference — run 4 can fail all 29 suites at once, and runs 1-3
+are what tell you why.**
+
+Card: whatever is seated (`$0000_0F14` expected). **Confirm the PSN first.** No swap, no format, no
+wiring change. Return the tree to `main` when done.
+
+## ⛔⛔ THE ONE THING THAT COULD GO WRONG, STATED FIRST
+
+`b6deeeb` added `probeCommandCrc()` to `initCard()` as STEP 10.5. **Every mount now sends CMD59 to
+the card.** It is grouped with `probeCmd23()` (STEP 10) and `probeDataCrc()` (STEP 11) -- three
+consecutive capability probes, all unconditional, and the new one follows that established pattern
+rather than inventing a risk.
+
+⛔ **But if this card mishandles CMD59, EVERY SUITE FAILS, not just the CRC one.** That is why run 1
+is a canary and runs alone.
+
+## RUN 1 -- CANARY, on `main`. Do this before anything else.
+
+```
+cd tools && ./run_test.sh ../src/regression-tests/SD_RT_crc_validation_tests.spin2
+```
+
+**PRE-REGISTERED: all 28 tests pass.** ⛔ If the suite dies at mount or every test fails, **STOP and
+hand back** -- that is the card rejecting CMD59, and it means the probe cannot ship unconditionally.
+Do not proceed to runs 2-4.
+
+⭐ **HARVEST THE FIRST REAL CATALOG DATA POINT.** Test 14 prints:
+`[card] command-CRC probe=N capabilities=$xx warnings=$xx`
+`N` is a `CRCP_*` code -- **the first measurement of whether any card in this project enforces command
+CRC.** Report it verbatim.
+
+⭐ **AND IT SETTLES A NAMED UNKNOWN:** the `warnings=$xx` field says whether this gate card is
+real-CRC or `CW_NO_DATA_CRC` ($04). C0 could not determine that from the logs because `CH_INIT` is off
+in gate runs, and two assertions in `SD_RT_crc_diag_tests` are dormant-or-active depending on it.
+
+## RUN 2 -- THE RED OBSERVATION. This is the run the whole sprint owes.
+
+```
+git checkout 455ed87
+cd tools && ./run_test.sh ../src/regression-tests/SD_RT_crc_validation_tests.spin2
+```
+
+⛔ **THE CONTAINER HAS NEVER SEEN THESE TESTS FAIL** -- it has no P2. Every red-green claim in the
+sprint is **derived from reading source**, and this project's own rule is that a prediction is not a
+measurement. Until this run happens, all six new tests are in the state the bench itself named on
+2026-08-28: *"can fail" is STRUCTURAL, NOT DEMONSTRATED.*
+
+`455ed87` carries **18 `startTest` calls and no fix** -- the tests exist, the driver does not yet
+handle what they check. (main now has 28; C2 and C3 added the rest.)
+
+**PRE-REGISTERED FAILURES, so a surprise is a finding:**
+
+| test | expected at red |
+|---|---|
+| **7** Multi-block CRC mismatch reports a short count | **2 of 3 sub-checks FAIL** -- `readCt` reads 4 against `MB_COUNT` 4; `failPath` reads 0 against 7. ⭐ **The third sub-check PASSES** -- that is the injection hook working while the handling does not, and it is the point |
+| **12** Probe CRC mismatch does not leave sector 0 cached | mount returns `E_NOT_FAT32` -- the zeroed probe buffer is cached and `do_mount`'s MBR read is a cache hit |
+| **11** Register read reports `E_CRC_ERROR` when every attempt is corrupt | **both** sub-checks fail -- `readCIDRaw` returns SUCCESS, and `getTestErrorCount()` reads 1 not 2 because there is only one attempt |
+
+⛔⛔ **IF THE RED RUN PASSES, THE TEST IS NOT TESTING WHAT IT CLAIMS. That is a STOP, not a
+curiosity** -- hand back rather than proceeding.
+
+⚠ Test 12 carries one card-class-dependent assertion: on a `CW_NO_DATA_CRC` card the forced
+non-placeholder mismatch also suppresses the arm that would set the flag, so mount cannot be expected
+to succeed there. Run 1's `warnings=` field tells you which case you are in.
+
+## RUN 3 -- THE GREEN OBSERVATION
+
+```
+git checkout main
+cd tools && ./run_test.sh ../src/regression-tests/SD_RT_crc_validation_tests.spin2
+```
+
+Same three tests, now passing. Report the pair as a pair -- **red output and green output** -- because
+the pair is the evidence, not either half.
+
+## RUN 4 -- THE CONTROL, and it is the expensive one
+
+```
+cd tools && ./run_regression.sh
+```
+
+⛔ **THE DRIVER HAS MOVED THREE TIMES SINCE STEP A** -- `d441c73`, `0f0696f`, `b6deeeb`. This is
+effectively a re-certification and the certification unit is atomic.
+
+**What each commit changed, so a red suite can be attributed rather than guessed:**
+- `d441c73` -- `readSectors` now stops on CRC mismatch; `probeDataCrc` commits its cache tag per arm;
+  `fetchDataRegister` validates register CRCs with one retry.
+- `0f0696f` -- **every command frame now carries its own computed CRC-7** instead of CMD8's byte. This
+  changes what goes on the wire for every command.
+- `b6deeeb` -- CMD59 probe at every init; +912 bytes core.
+
+**HARVEST:** per-suite pass counts, the grand total, CRC counters, negotiated rates, and the
+`command-CRC probe=` line. ⚠ The suite roster grew -- `SD_RT_crc_validation_tests` went 6 -> 28 tests
+across the sprint, so the grand total is expected to move. **A moved total is not a failure; a moved
+PASS/FAIL ratio is.**
+
+## THEN HAND BACK
+
+The `CRCP_*` code and `warnings=` from run 1; the red/green pair from runs 2-3 with the actual
+assertion output; run 4's per-suite table. ⛔ **Never report an absent counter as zero.**
