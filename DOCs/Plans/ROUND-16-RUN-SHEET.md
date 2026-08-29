@@ -139,10 +139,33 @@ only live instructions on this page are in this section.*
 
 ```bash
 git log --oneline -1 -- src/ diagnostic-tests/
-# must print: 25db225 A rejected block does not mean an idle card, and the next command paid for it
+# must print: 8163827 A forged refusal has to be a command the card never received
 ```
 
-Tree describes as `v1.7.0-567-g25db225`. If it does not match, STOP and say so.
+If it does not match, STOP and say so.
+
+### 1a. ⛔ READ THIS BEFORE ROW 2 -- THE CHECKOUT METHOD HAS CHANGED, AND WHY
+
+**`git checkout <sha> -- <paths>` STAGES.** That is what broke the last run. You had
+`9c8a274` staged for row 2 at 23:05:20; I committed a documentation file at 23:05:21;
+a commit takes the whole index rather than the path named on the `git add`, so my
+docs commit rolled `src/` back to the C7 RED state and my flip banner then advertised
+a driver you had never run against. You caught it from the banner, proved it, and
+correctly left the repair to me. It is repaired in `8c8b22a`.
+
+**Use the form that does not touch the index:**
+
+```bash
+git show <SHA>:src/micro_sd_fat32_fs.spin2 > src/micro_sd_fat32_fs.spin2
+git show <SHA>:src/regression-tests/SD_RT_crc_validation_tests.spin2 > src/regression-tests/SD_RT_crc_validation_tests.spin2
+# ... run ...
+git checkout HEAD -- src/micro_sd_fat32_fs.spin2 src/regression-tests/SD_RT_crc_validation_tests.spin2
+```
+
+**And my half: I commit NOTHING while you hold the baton, documentation included.**
+The rule was never "do not edit source" -- it is "do not commit", because what a
+commit takes is whatever is staged, and by my own run sheet you were staging source
+every ninety seconds.
 
 ### 2. What changed, and why
 
@@ -231,11 +254,28 @@ the value of running all four.**
 
 | run | SHA | expected to FAIL | sub-checks failing |
 |---|---|---|---|
-| 1 | `46535bd` | tests 18, 19 | 18: 2 of 3. 19: 3 of 3 |
-| 2 | `9c8a274` | tests 23, 24, 25 | 23: 2 of 3. 24: 1 of 2. 25: 1 of 2 |
-| 3 | `e268362` | test 26 | 1 of 2, mount status `-22` `E_NOT_FAT32` |
-| 4 | `e1646e6` | tests 27, 29 | 27: 1 of 3 (`CC_CRC_SUPPORTED` still `$08`). 29: 1 of 3 (next command rejected) |
-| 5 | HEAD `25db225` | nothing | all green |
+| 1 | `46535bd` | ✅ **DONE, EXACT** | 18: 2 of 3. 19: 3 of 3. Those two only, 20 of 22 pass |
+| 2 | `9c8a274` | ✅ **DONE, EXACT** | 23: 2. 24: 1. 25: 1. Those three only, 22 of 25 pass. Cumulative cross-check held -- 18 and 19 flipped to pass |
+| 3 | `e268362` | test 26 **plus two known artifacts** | 26: 1 of 2, mount status `-22` `E_NOT_FAT32`. **Also 23 and 25 -- see below** |
+| 4 | `e1646e6` | tests 27, 29 **plus the same two artifacts** | 27: 1 of 3 (`CC_CRC_SUPPORTED` still `$08`). 29: 1 of 3 (next command rejected) |
+| 5 | HEAD `8163827` | nothing | **all green, 23 and 25 included** |
+
+⛔ **ROWS 3 AND 4 CARRY A KNOWN ARTIFACT, AND IT IS THE ONE YOU FOUND.** Tests 23 and
+25 will fail at both, and **that is not a driver defect and not a new finding.** Those
+commits contain the OLD `setTestForceR1`, which sent the command frame and forged only
+the answer -- so the card really executed the CMD24 or CMD17 it had supposedly
+rejected, sat waiting, and consumed the next bus traffic. That is what produced your
+`$A2` and your `-7`. The hook is fixed at HEAD (`8163827`) and cannot be fixed in a
+historical commit, so the artifact travels with those two rows.
+
+⭐ **YOUR ROW 3 ALREADY PROVED WHAT ROW 3 IS FOR.** Test 26 came back `-22`, exact to
+the error code. It is re-run only because two writers touched those paths inside one
+minute and you rightly said the build could not be attested -- not because the result
+was doubted.
+
+⭐ **ROW 5 IS NOW THE LOAD-BEARING ROW.** It is the only one that exercises every fix
+against the corrected hook, so tests 23 and 25 passing there is what proves both the
+C7 fixes and the hook repair.
 
 ⛔ **IF A RED RUN PASSES THE TEST IT WAS PREDICTED TO FAIL, STOP AND HAND BACK.**
 A test that has never been seen to fail is indistinguishable from one that cannot.
