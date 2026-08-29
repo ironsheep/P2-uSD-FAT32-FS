@@ -1131,6 +1131,7 @@ DAT  ' ---- Singleton Control ----
 #ifdef SD_INCLUDE_INSTRUMENT
         busy_poll_limit                         LONG    0                        ' >0 = abandon busy wait after N polls
         cmd13_check_override                    LONG    0                        ' 0 = follow probe, +1 = force check, -1 = force skip
+        cmd23_support_override                  LONG    0                        ' 0 = follow probe, +1 = force the CMD23 path on, -1 = force it off. The CMD23 branch is unreachable on a card whose SCR does not advertise it
 #endif
         card_erase_block_sectors                LONG    128                      ' Erase block size in sectors (from CSD SECTOR_SIZE+1; default 128 = SDHC)
 
@@ -1218,6 +1219,7 @@ DAT  ' ---- Singleton Control ----
         test_force_r1_cmd                       LONG    -1                       ' Command index whose R1 is substituted on an ORDINARY command -- the only way to put bit 3 on a CMD17 or CMD24 (-1 = disarmed)
         test_force_r1_value                     LONG    0                        ' The R1 byte to substitute
         test_force_r1_count                     LONG    0                        ' How many more of that command to substitute on: 1 exercises the retry, MAX exercises exhaustion
+        test_force_dresp                        LONG    -1                       ' Substitute the write data-response token, so the CRC-reject, write-error and unknown arms are reachable from a healthy card (-1 = report what the card sent)
 #endif
 
         ' BUFFERS (must be in DAT for worker cog access)
@@ -3529,6 +3531,22 @@ PUB setForceCmd13(enabled)
 
   cmd13_check_override := (enabled <> 0) ? 1 : 0
 
+PUB setCmd23SupportOverride(mode)
+'' Force the CMD23 (SET_BLOCK_COUNT) path on or off for multi-block reads.
+''
+'' WHY IT EXISTS. probeCmd23() sets cmd23_supported from the card's SCR, so on a card
+'' that does not advertise CMD23 the whole CMD23 branch of readSectors -- including its
+'' post-transfer auto-stop verification, and everything that branch concludes about the
+'' card -- is unreachable. That branch can permanently demote a capability on one
+'' transient wire error, so it has to be reachable from whatever card is in the rig.
+''
+'' Forcing it ON does not make a card honour CMD23; the card simply keeps streaming
+'' until CMD12, which is exactly the condition the branch has to handle correctly.
+''
+'' @param mode - 0 to follow the probe, positive to force the path on, negative to force it off
+
+  cmd23_support_override := mode
+
 PUB debugSetSampleMode(mode)
 '' DIAGNOSTIC ONLY: select MISO sample mode for the smart-pin direct (Path A)
 '' read path. This affects every sp_transfer_8 call and any byte-by-byte MISO
@@ -3916,6 +3934,26 @@ PUB setTestForceCmdCrcR1(r1Value)
   test_force_cmd_crc_r1 := (r1Value >= 0) ? (r1Value & $FF) : -1
 
 
+PUB setTestForceDataResponse(token)
+'' Substitute the data-response token writeSector sees after it has sent a block.
+''
+'' The card's real token is still read off the wire; only what the driver is told
+'' changes. A healthy card answers $05 (accepted) every time, so the CRC-reject
+'' ($0B), write-error ($0D) and unknown arms of the write path -- and everything
+'' those arms do or fail to do about the card's busy period -- cannot be reached from
+'' the rig without this.
+''
+'' *** WHAT IT CANNOT REPRODUCE, AND IT MATTERS FOR READING A RESULT. *** The card
+'' really did accept the block, so it is NOT programming, and the busy period a real
+'' rejection would leave behind does not exist here. This proves the driver takes the
+'' arm; it cannot prove what the arm does to a card that is genuinely busy.
+''
+'' One-shot: the next data response only.
+''
+'' @param token - Data-response token to report ($0B, $0D, ...), or -1 to disarm
+
+  test_force_dresp := (token >= 0) ? (token & DATA_RESPONSE_MASK) : -1
+
 PUB setTestForceSpiCeilingFail(enabled)
 '' Make probeSpiCeiling() run on ANY card and reject every sample, so its
 '' exhausted-ladder exit is reachable from the card in the socket.
@@ -4114,6 +4152,7 @@ PUB clearTestErrors()
   test_read_call_count := 0
   test_force_probe_crc_mismatch := 0
   test_force_spi_ceiling_fail := 0
+  test_force_dresp := -1
   test_force_register_crc_error := 0
   test_force_cmd_crc_r1 := -1
   test_force_ctrl_r1 := -1
@@ -9632,7 +9671,7 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, rxByte, loop_ctr, timeo
       LONG[p_cache] := sector
   ' else: cache hit - status stays 0 (success)
 
-PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_buf, stream_mode, clk_count, xfrq, init_phase, align_delay, resp, inject_fail
+PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_buf, stream_mode, clk_count, xfrq, init_phase, align_delay, resp, inject_fail, bUseCmd23
 ' Read multiple consecutive sectors using CMD18 (READ_MULTIPLE_BLOCK).
 ' More efficient than individual readSector() calls because:
 ' - Only one CMD18 command instead of N CMD17 commands
@@ -9673,7 +9712,12 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
     last_cmd23_used := FALSE
     last_cmd23_r1 := $FF                                                        ' Default: not sent
     last_cmd23_verify := $FF                                                    ' Default: idle
-    if cmd23_supported
+    bUseCmd23 := cmd23_supported
+#ifdef SD_INCLUDE_INSTRUMENT
+    if cmd23_support_override <> 0
+      bUseCmd23 := cmd23_support_override > 0
+#endif
+    if bUseCmd23
       resp := cmd(CMD23, count)
       last_cmd23_r1 := resp
       last_cmd23_used := TRUE
@@ -10449,6 +10493,17 @@ PRI waitDataResponse() : response | timeout, resp
     if GETMS() - timeout > 0
       DEBUG[CH_RECOVER]("  [waitDataResponse] TIMEOUT")
       quit
+
+#ifdef SD_INCLUDE_TEST_HOOKS
+  ' TEST HOOK: report a different token than the card sent. Placed AFTER the poll,
+  ' never instead of it -- the card's real token has to come off the wire either way
+  ' or everything downstream reads one byte late. The three rejection arms are
+  ' otherwise unreachable from a healthy card, which is why nothing tested them.
+  if test_force_dresp >= 0
+    response := test_force_dresp & DATA_RESPONSE_MASK
+    test_force_dresp := -1                                                      '  one-shot
+    test_error_count++
+#endif
 
 PRI waitBusyComplete() : status | timeout, resp, started, polls
 ' Wait for card to finish programming - polls until MISO returns $FF (not busy).
