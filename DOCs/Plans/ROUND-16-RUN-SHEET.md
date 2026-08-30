@@ -201,119 +201,79 @@ NOTHING while the bench holds the baton, documentation included.** A future shee
 historical files uses `git show <sha>:path > path`, which does not touch the index.
 
 
-## ▶ WHAT TO RUN — THE ISOLATION PASS. Symptoms first, fixes never.
+## ▶ WHAT TO RUN — BISECT. One question, four runs, ~10 minutes.
 
-**Steps 0-3 of the previous sheet are COMPLETE.** Results in notes `aabc07f`; the
-headline is that STEP 3 gave us the before-limb and **exonerated the CRC sprint for the
-three known hangs** — `455ed87` and HEAD behave identically. STEP 2 is the open wound:
-17 failed suites, 13 scoring `0 pass 0 fail`.
+**The isolation pass is COMPLETE and its results stand** (notes `4e206f8`): control passed,
+8 fail standalone / 9 clean, 17 failures to 4 signatures, `cogcwd` proven hung not slow,
+6 suites damage the card. Nothing below re-runs any of it.
 
-### The method, and why it is not the sweep again
+### The one question
 
-A sweep is an ACCEPTANCE instrument. It answers *whether* the tree ships, and it is the
-only thing that catches one suite breaking the next through card state. It cannot answer
-*where*, because every result after the first failure is contaminated by everything
-before it. We were asking it the second question. `dirhandle_tests` is the proof: it hung
-in run 4, passed 25/0 in the STEP 2 sweep, and passed standalone in STEP 3. Same suite,
-three contexts, two answers.
+`SD_RT_error_injection_tests` **passed 36/0 in run 4** on driver `b6deeeb`, and **fails
+standalone now** on HEAD. It is the cheapest bisector we have for the largest open
+question: **is STEP 2's regression the nine commits, or not ours at all?**
 
-**Per suite, in this order, every time:**
+Its failure is on-demand and at a named line, which is what makes it worth using: test 27,
+`Sub-Test Results: count=` followed by unbounded `0_000_` groups, then silence to the cap.
 
-```bash
+⭐ **What we already know it is NOT.** The value is fine — `mount` proves that, printing
+`freeSpace` correctly in isolation and having returned the same correct value in the sweep.
+The label prints fine and the FIRST FORMATTED VALUE runs away, with a stray non-digit in
+it (`j` in volume, `X` in mount). That is the debug ISR losing record framing and emitting
+memory, not arithmetic.
+
+### Method — no staging, no swaps, card untouched between runs except the format
+
+```
+git show <SHA>:src/micro_sd_fat32_fs.spin2 > src/micro_sd_fat32_fs.spin2
 cd tools
-./run_regression.sh --reformat-only          # known-clean start, ~12 s
-./run_test.sh ../src/regression-tests/<SUITE>.spin2 -t <CAP>
-./run_test.sh ../src/UTILS/SD_FAT32_audit.spin2 -t 120    # what did THIS suite leave? ~58 s
+./run_regression.sh --reformat-only
+./run_test.sh ../src/regression-tests/SD_RT_error_injection_tests.spin2 -t 90
+cd .. && git checkout HEAD -- src/micro_sd_fat32_fs.spin2
 ```
 
-**Format BEFORE, audit AFTER.** The audit is not overhead — it is the deliverable. A
-suite that passes its own assertions while leaving the card damaged is exactly what
-breaks the NEXT suite in a sweep, and format-before makes the audit unambiguously
-attributable to the one suite that just ran.
+**Only the DRIVER moves.** The test file stays at HEAD for every run, so the only variable
+is the driver. Record: pass/fail counts, whether test 27 emits the runaway, and whether
+`END_SESSION` is reached.
 
-⛔ **FIX NOTHING DURING THIS PASS.** Not a test, not the driver, not a timeout. The
-product is a table of symptoms. Causes are chased afterwards, by group, once we can see
-which suites share a signature.
+### The runs, in order — stop as soon as the answer is unambiguous
 
-⛔ **A PASS IN ISOLATION IS NOT A PASS.** It is evidence the suite needs CONTEXT to fail.
-Record it as `clean standalone, unresolved in sweep` — never as fixed. `dirhandle` would
-otherwise be marked healthy while run 4 says otherwise.
-
-⛔ **READ THE WHOLE TRANSCRIPT. NEVER GREP FOR THE MARKER.** At least one "hang" is a
-display defect: `mount_tests` ran, test 14 PASSED, and then the Card Info line emitted
-`Free Space: 0_000_000_..._00X_...` for four minutes and never reached `END_SESSION`. A
-grep for the end marker confirms "absent" and teaches nothing. Dispatch the read if it is
-long — verdict, expected, observed with line cites, and anomalies.
-
-### Per-suite timeout caps — derived, not guessed
-
-Each cap is **twice the measured clean duration from run 4**, floor 30 s. A cap below a
-suite's real runtime manufactures the very timeouts we are hunting.
-
-| # | suite | clean | cap | why |
+| run | driver SHA | what it is | if it PASSES 36/0 | if it FAILS at test 27 |
 |---|---|---|---|---|
-| 1 | mount | 56 s | **120** | longest known-good suite in the set |
-| 3 | multiblock | 3 s | **30** | |
-| 5 | speed | 14 s | **30** | |
-| 9 | error_injection | 40 s | **90** | |
-| 10 | crc_validation | 4 s | **60** | new test 26 walks the SPI ladder to hp=32 by design |
-| 13 | read_write | 47 s | **105** | |
-| 14 | write_integrity | 6 s | **30** | |
-| 17 | seek | 13 s | **30** | |
-| 18 | volume | 47 s | **105** | |
-| 19 | subdir_ops | 3 s | **30** | |
-| 20 | directory | none | **120** | never seen clean; emits nothing, so a real hang |
-| 23 | multicog | none | **120** | never seen clean; emits nothing |
-| 24 | cogcwd | none | **300** | ⭐ **DELIBERATELY GENEROUS — see below** |
-| 25 | timestamp | 13 s | **30** | |
-| 26 | stress | 14 s | **30** | |
-| 27 | async | 3 s | **30** | |
-| 28 | defrag | 38 s | **90** | |
+| 1 | `b6deeeb` | run 4's driver, known 36/0 | the regression IS in our nine commits — continue to run 2 | **STOP. The driver is exonerated and the cause predates the CRC sprint.** Hand back; this becomes an environment/framework hunt and the bisect is pointless |
+| 2 | `bb62963` | C7 green | cause is in C8 or C9 — go to run 3 | cause is C6 or C7 — go to run 4 |
+| 3 | `38f68f5` | C8 green | cause is C9 (`25db225`) | cause is C8 (`38f68f5`) |
+| 4 | `4fb8879` | C6 green | cause is C7 (`bb62963`) | cause is C6 (`4fb8879`) |
 
-⭐ **`cogcwd` GETS 300 s BECAUSE IT MAY NEVER HAVE BEEN HUNG AT ALL.** In run 4 it
-produced **511 passes and 3 fails** and was then cut off at 121 s. A suite that emits 511
-results is SLOW, not hung, and we may have been scoring a false timeout for its entire
-life. If it completes inside 300 s that is a finding in its own right and it removes one
-suite from the hang list.
+⛔ **RUN 1 IS THE ONE THAT MATTERS AND IT MAY END THE WHOLE THING.** If `b6deeeb` fails
+the same way, every commit since is innocent, the bisect stops at one run, and we have
+saved an evening of chasing our own changes. Do not skip to run 2 on the assumption that
+it will pass.
 
-### Run order — cheapest and most informative first
+⚠ **`error_injection` is one of the six suites that DAMAGES THE CARD** (3 lost clusters in
+the isolation pass). The reformat before each run is not optional — without it run N reads
+run N-1's damage.
 
-Not 1-to-28. Knock out classes early so the list shrinks.
+⚠ **A pass here is a pass of ONE suite, not of the driver.** It says where the regression
+entered, nothing more.
 
-1. **`crc_validation`** — its 2 failures were tests 28 and 29, repaired in `c8d740f`.
-   Expect **0 fail**. This is the control: if it does not come back clean, the repair is
-   wrong and everything after it is suspect. **If it fails, stop and hand back.**
-2. **`mount`, then `read_write`** — the known display-signature pair. Confirming both
-   share one cause retires two suites at once.
-3. **The four real-count failures**: `multiblock` (6/1), `error_injection` (32/4),
-   `cogcwd` (3/2). These have actual assertions to read; they are the richest evidence.
-4. **The remaining timeouts**: speed, write_integrity, seek, volume, subdir_ops,
-   directory, multicog, timestamp, stress, async, defrag.
+### If run 1 exonerates the driver — the fallback, same seating, ~2 minutes
 
-### What to record per suite
-
-Suite, cap, wall time, pass/fail counts, whether `END_SESSION` was reached, the last
-line before it stopped, and **the audit verdict afterwards** — repairs, lost clusters,
-FSInfo delta. That last column is what turns this from 17 failures into a small number of
-causes.
+Run `SD_RT_volume_tests` at `b6deeeb` the same way. It failed 37/1 in run 4 and times out
+now, so if it ALSO fails identically on the old driver, two independent suites agree the
+cause is not ours and the hunt moves to the framework and the harness.
 
 ---
 
-## ❓ Open questions this pass is trying to settle
+## ❓ Open questions
 
-1. Which of the 13 `0/0` suites are genuine hangs, and which are display or termination
-   defects wearing a hang's costume? Two are known not to be hangs; 11 have no anchor.
-2. Do the failures survive isolation at all, or are they interaction effects? Any suite
-   that passes clean answers this for itself — and is a different problem from one that
-   fails alone.
-3. Which suites leave the card damaged even when they pass?
-4. Is `cogcwd` slow rather than hung?
-5. ⛔ **STILL OPEN AND NOT ADDRESSED BY THIS PASS:** is STEP 2's regression from the
-   nine commits between `b6deeeb` and HEAD, or from the harness? `mount_tests` is
-   untouched since run 4 where it passed 45/0, so something changed what its `udec_`
-   emits — but the log also carries a stray `[SYSTEM] Download completed` mid-stream,
-   which keeps a harness artifact live. The isolation pass will narrow it; it will not
-   settle it.
+1. **Is STEP 2's regression in our nine commits?** Run 1 answers it.
+2. If it is, which commit? Runs 2-4.
+3. Still unexplained by anything so far: `multicog` line 78, `Cog0 INIT $FFF0_1BB6
+   $0000_0000 load` — a cog re-init at an implausible address immediately before 1,387
+   control bytes. Nothing in the emission-path story accounts for a cog restarting.
+4. Framework defect, punch-listed, NOT part of this bisect: `stress` test 1 reports FAIL
+   from zero executed sub-checks, and `setCheckCountPerTest()` takes its divisor unguarded.
 
 ---
 
