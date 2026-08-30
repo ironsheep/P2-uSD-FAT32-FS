@@ -1139,7 +1139,7 @@ declare -a RESULT_FAIL=()
 declare -a RESULT_TIME=()
 declare -a RESULT_STATE=()   # ok | fail | infra
 declare -a RESULT_REASON=()  # "" | no-summary | count-mismatch
-declare -a RESULT_STACK=()   # --stack-report only: "<used>/<size>" | "n/a" | "-"
+declare -a RESULT_STACK=()   # "<used>/<size>" | "n/a" | "-" -- collected on EVERY sweep
 STACK_MAX=0                  # highest watermark seen across the sweep
 STACK_MAX_SUITE=""
 STACK_MAX_SIZE=0
@@ -1339,12 +1339,19 @@ for i in "${!SUITES[@]}"; do
         fi
     fi
 
-    # Measurement builds: capture the per-suite worker-stack watermark line
-    # (emitted by isp_rt_utilities beside the totals). Absence is NOT a failure
-    # here — a suite that died before its totals is already scored by the
-    # no-summary rule; "-" just marks the missing datum.
+    # Capture the per-suite worker-stack watermark line (emitted by isp_rt_utilities
+    # beside the totals). Absence is NOT a failure here — a suite that died before its
+    # totals is already scored by the no-summary rule; "-" just marks the missing datum.
+    #
+    # *** COLLECTED ON EVERY SWEEP AS OF 2026-08-30, NOT JUST --stack-report. *** All 28
+    # driver-driving suites now name SD_INCLUDE_STACK_CHECK, so an ordinary sweep emits a
+    # watermark and this used to throw it away. The two builds answer different questions
+    # and both are worth having: --stack-report enlarges the worker stack and measures
+    # PEAK DEMAND (the sizing input), while an ordinary sweep measures CLOSEST APPROACH TO
+    # THE SHIPPING LIMIT -- which is the number that says whether what we ship has room.
+    # Capturing it costs one grep of a log already in memory.
     SUITE_STACK="-"
-    if [[ "$STACK_REPORT" == true && -n "$LATEST_LOG" ]]; then
+    if [[ -n "$LATEST_LOG" ]]; then
         # Single contract point for BOTH line forms the framework emits (numeric and
         # n/a) -- see reportStackWatermark in isp_rt_utilities.spin2.
         WM_LINE=$(echo "$CLEAN_LOG" | grep -aE "STACK WATERMARK: (n/a|[0-9]+) of [0-9]+" | tail -1)
@@ -1516,23 +1523,43 @@ if [[ $REFORMAT_COUNT -gt 0 ]]; then
 fi
 echo ""
 
-# --- Stack watermarks (--stack-report measurement sweeps only) -----------------
-# The max across a FULL green sweep is the release-sizing input. The sizing
-# formula and its application rules live at the STACK_SIZE CON in the driver --
-# the arithmetic below implements it; change them together.
-if [[ "$STACK_REPORT" == true ]]; then
-    echo -e "${BOLD}  Worker-stack watermarks (measurement build)${NC}"
+# --- Stack watermarks -----------------------------------------------------------
+# Printed on every sweep. What the numbers MEAN depends on the build, and the two
+# readings must not be confused:
+#
+#   --stack-report   the worker stack is ENLARGED, so the watermark is PEAK DEMAND.
+#                    This is the release-sizing input, and only this one is. The
+#                    sizing formula and its application rules live at the STACK_SIZE
+#                    CON in the driver -- the arithmetic below implements it; change
+#                    them together.
+#
+#   ordinary sweep   the worker stack is the SHIPPING size, so the watermark is the
+#                    CLOSEST APPROACH TO THE SHIPPING LIMIT. It is bounded above by
+#                    STACK_SIZE by construction -- a suite that wanted more would trip
+#                    the guard rather than report a larger number -- so it is a safety
+#                    margin, NOT a sizing input, and the suggestion is withheld.
+if [[ ${#RESULT_NAMES[@]} -gt 0 ]]; then
+    if [[ "$STACK_REPORT" == true ]]; then
+        echo -e "${BOLD}  Worker-stack watermarks (measurement build -- enlarged stack)${NC}"
+    else
+        echo -e "${BOLD}  Worker-stack watermarks (shipping stack)${NC}"
+    fi
     printf "  %-4s %-38s %s\n" "#" "Suite" "Stack used/size (longs)"
     for j in "${!RESULT_NAMES[@]}"; do
         IDX=$((START_INDEX + j + 1))
         printf "  %2d  %-38s %s\n" "$IDX" "${RESULT_NAMES[$j]}" "${RESULT_STACK[$j]}"
     done
     if [[ $STACK_MAX -gt 0 ]]; then
-        SUGGESTED=$(( ((STACK_MAX + 32 + 15) / 16) * 16 ))
         echo ""
-        echo -e "  Max watermark: ${BOLD}${STACK_MAX}${NC} of ${STACK_MAX_SIZE} longs (${STACK_MAX_SUITE})"
-        echo -e "  Suggested release STACK_SIZE: ${BOLD}${SUGGESTED}${NC} (max + 32, rounded up to multiple of 16)"
-        echo -e "  ${YELLOW}Apply ONLY after a FULL green sweep; annotate with sweep date + card serial.${NC}"
+        if [[ "$STACK_REPORT" == true ]]; then
+            SUGGESTED=$(( ((STACK_MAX + 32 + 15) / 16) * 16 ))
+            echo -e "  Max watermark: ${BOLD}${STACK_MAX}${NC} of ${STACK_MAX_SIZE} longs (${STACK_MAX_SUITE})"
+            echo -e "  Suggested release STACK_SIZE: ${BOLD}${SUGGESTED}${NC} (max + 32, rounded up to multiple of 16)"
+            echo -e "  ${YELLOW}Apply ONLY after a FULL green sweep; annotate with sweep date + card serial.${NC}"
+        else
+            echo -e "  Deepest approach: ${BOLD}${STACK_MAX}${NC} of ${STACK_MAX_SIZE} longs (${STACK_MAX_SUITE}), ${BOLD}$((STACK_MAX_SIZE - STACK_MAX))${NC} longs spare"
+            echo -e "  ${YELLOW}Shipping-stack reading -- a safety margin, not a sizing input. Re-run with --stack-report to size.${NC}"
+        fi
     else
         echo ""
         echo -e "  ${YELLOW}No watermark lines captured — no suite reached its totals line.${NC}"
