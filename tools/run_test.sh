@@ -62,10 +62,11 @@ usage() {
     echo "               Default (no flag): P2 Edge onboard SD slot."
     echo "  -D <sym>   - Pass -D <sym> through to pnut-ts (repeatable)"
     echo "  --cache-verify - Compile twice, cached and uncached, and FAIL if they differ."
-    echo "                   *** ON BY DEFAULT *** while pnut-ts v1.55.4 has a live cache"
-    echo "                   defect (reported 2026-08-30). Costs a few seconds per test and"
-    echo "                   guarantees no unreproducible image reaches the card."
-    echo "                   Opt out for one run with: CACHE_VERIFY=0 ./run_test.sh ..."
+    echo "                   AUTOMATIC below pnut-ts v1.55.5, which is where the cache"
+    echo "                   defect we reported on 2026-08-30 was fixed. At or above that"
+    echo "                   version the guard is off and a plain --cache build is used."
+    echo "                   This flag forces it on regardless of version."
+    echo "                   Force off for one run with: CACHE_VERIFY=0 ./run_test.sh ..."
     echo "                   See the note at the CACHE_FLAGS block below."
     echo "  --stack-report - Compile with -D SD_INCLUDE_STACK_REPORT (measurement build:"
     echo "               enlarged worker stack + per-suite watermark line; see the"
@@ -91,9 +92,10 @@ shift
 
 TIMEOUT_SECS="60"
 PIN_DEFINE_FLAG=""
-# DEFAULT ON as of 2026-08-30 -- see the note at the CACHE_FLAGS block below.
-# Set CACHE_VERIFY=0 in the environment to opt out for a single run.
-CACHE_VERIFY=${CACHE_VERIFY:-1}
+# DEFAULT "auto" as of 2026-08-30 -- the decision is derived from the installed
+# compiler's version, not hard-coded here. See the CACHE_FLAGS block below.
+# CACHE_VERIFY=0 forces it off for one run; CACHE_VERIFY=1 forces it on.
+CACHE_VERIFY=${CACHE_VERIFY:-auto}
 STACK_DEFINE_FLAG=""
 EXTRA_DEFINE_FLAGS=""
 
@@ -239,21 +241,61 @@ CACHE_DIR="$PROJECT_ROOT/.pnut-cache"
 # TEMP-NO-COMMIT/pnut-ts-cache-defect-2026-08-30.zip before deciding to turn this off, and
 # note that the second signature has IDENTICAL sizes -- only a byte compare sees it, which
 # is precisely what --cache-verify does and what a size check does not.
-if [[ "$CACHE_VERIFY" == "1" ]]; then
-    CACHE_FLAGS="--cache-verify --cache-dir $CACHE_DIR"
-elif [[ "$USE_CACHE" == "0" ]]; then
-    CACHE_FLAGS=""
-else
-    CACHE_FLAGS="--cache --cache-dir $CACHE_DIR"
-fi
+#
+# *** THE GUARD NOW RETIRES ITSELF, PER MACHINE. ***
+# The defect above is fixed in pnut-ts v1.55.5. Two machines build this tree -- the
+# container and the bench -- and they upgrade independently, so "is the guard still
+# needed?" has two answers at once and a hand-flipped default can only ever hold one
+# of them. Whichever it held, the other machine would be wrong: still paying for a
+# guard it does not need, or silently going without one it does. So ASK THE COMPILER
+# THAT IS ABOUT TO RUN. Below v1.55.5 the guard is on; at or above it, a plain cached
+# build. Nobody edits this line on upgrade day, and neither machine waits for the other.
+
 # *** RECORD THE COMPILER VERSION ON EVERY RUN. ***
 # The container and the bench are two machines with two separately-installed pnut-ts
 # binaries, and NOTHING here ever recorded which one produced a given result. A compile
 # that is clean in one and fails -- or differs -- in the other was an invisible confound:
 # the logs captured pnut-term-ts's version but never the compiler's. Print it, so any
-# result can be attributed to the toolchain that actually produced it.
+# result can be attributed to the toolchain that actually produced it. It is now load
+# bearing as well as informative: the cache decision below is made from it.
 PNUT_VERSION="$(pnut-ts --version 2>&1 | head -1)"
 echo "  Compiler: ${PNUT_VERSION:-UNKNOWN -- pnut-ts did not report a version}"
+
+# Reported as "PNut-TS: v1.55.5". Reduce to a comparable integer; an unparseable or
+# absent version yields the empty string, which fails SAFE below (guard ON). Erring
+# toward the guard costs seconds; erring away from it can put an image on the card
+# that the compiler cannot reproduce.
+CACHE_VERIFY_FLOOR=1055005          # v1.55.5, the release that fixed the defect
+PNUT_VERSION_NUM=""
+if [[ "$PNUT_VERSION" =~ v?([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+    PNUT_VERSION_NUM=$(( BASH_REMATCH[1] * 1000000 + BASH_REMATCH[2] * 1000 + BASH_REMATCH[3] ))
+fi
+
+if [[ "$CACHE_VERIFY" == "auto" ]]; then
+    if [[ -n "$PNUT_VERSION_NUM" && "$PNUT_VERSION_NUM" -ge "$CACHE_VERIFY_FLOOR" ]]; then
+        CACHE_VERIFY=0
+        CACHE_VERIFY_WHY="compiler is at or above v1.55.5, cache defect fixed"
+    elif [[ -z "$PNUT_VERSION_NUM" ]]; then
+        CACHE_VERIFY=1
+        CACHE_VERIFY_WHY="compiler version UNREADABLE -- verifying rather than assuming"
+    else
+        CACHE_VERIFY=1
+        CACHE_VERIFY_WHY="compiler is below v1.55.5, cache defect live"
+    fi
+else
+    CACHE_VERIFY_WHY="set explicitly to $CACHE_VERIFY, version not consulted"
+fi
+
+if [[ "$CACHE_VERIFY" == "1" ]]; then
+    CACHE_FLAGS="--cache-verify --cache-dir $CACHE_DIR"
+    echo "  Cache:    VERIFY ($CACHE_VERIFY_WHY)"
+elif [[ "$USE_CACHE" == "0" ]]; then
+    CACHE_FLAGS=""
+    echo "  Cache:    DISABLED (USE_CACHE=0)"
+else
+    CACHE_FLAGS="--cache --cache-dir $CACHE_DIR"
+    echo "  Cache:    on, unverified ($CACHE_VERIFY_WHY)"
+fi
 COMPILE_CMD="pnut-ts -d $CACHE_FLAGS $PIN_DEFINE_FLAG $STACK_DEFINE_FLAG $EXTRA_DEFINE_FLAGS -I $SRC_PATH -I $UTILS_PATH -I $DEMO_PATH -I $REGTEST_PATH $BASENAME.spin2"
 echo "  Command: $COMPILE_CMD"
 
