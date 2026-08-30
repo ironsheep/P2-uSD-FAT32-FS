@@ -129,216 +129,191 @@ dispatch shape and the §5b carve-out below.
 
 ---
 
-## RUN SHEET — CONTAINER HAND-BACK, 2026-08-29, session 104
+## RUN SHEET — CONTAINER HAND-BACK, 2026-08-30, session 104
 
-*Everything below the "ENTRY BASELINE" heading further down is the four-wire
-campaign's own history and reference material. It is not a live instruction. The
-only live instructions on this page are in this section.*
+*Everything below the "ENTRY BASELINE" heading further down is the four-wire campaign's
+history and reference material, not a live instruction. The live instructions are here.*
 
 ### 1. The SHA to run — verify this BEFORE anything else
 
-```bash
+```
 git log --oneline -1 -- src/ diagnostic-tests/
-# must print: 8163827 A forged refusal has to be a command the card never received
+# must print: c8d740f An injection with no named target, and a guard left armed across its own control
 ```
 
 If it does not match, STOP and say so.
 
-### 1a. ⛔ READ THIS BEFORE ROW 2 -- THE CHECKOUT METHOD HAS CHANGED, AND WHY
+### 2. What changed since your hand-back
 
-**`git checkout <sha> -- <paths>` STAGES.** That is what broke the last run. You had
-`9c8a274` staged for row 2 at 23:05:20; I committed a documentation file at 23:05:21;
-a commit takes the whole index rather than the path named on the `git add`, so my
-docs commit rolled `src/` back to the C7 RED state and my flip banner then advertised
-a driver you had never run against. You caught it from the banner, proved it, and
-correctly left the repair to me. It is repaired in `8c8b22a`.
+`c8d740f` — **tests only, plus one documentation ruling. No driver change**, deliberately,
+while STEP 2's regression is unexplained.
 
-**Use the form that does not touch the index:**
-
-```bash
-git show <SHA>:src/micro_sd_fat32_fs.spin2 > src/micro_sd_fat32_fs.spin2
-git show <SHA>:src/regression-tests/SD_RT_crc_validation_tests.spin2 > src/regression-tests/SD_RT_crc_validation_tests.spin2
-# ... run ...
-git checkout HEAD -- src/micro_sd_fat32_fs.spin2 src/regression-tests/SD_RT_crc_validation_tests.spin2
-```
-
-**And my half: I commit NOTHING while you hold the baton, documentation included.**
-The rule was never "do not edit source" -- it is "do not commit", because what a
-commit takes is whatever is staged, and by my own run sheet you were staging source
-every ninety seconds.
-
-### 2. What changed, and why
-
-**Nine commits since you handed back. Four defect fixes, each committed as a named
-red state and then a green one, because you are the only side that can watch a
-test fail.**
-
-| step | RED commit | GREEN commit | what it fixes |
-|---|---|---|---|
-| — | — | `633849e` | a test that declared 4 sub-checks and ran 5 (your deterministic `#19`) |
-| C6 | `46535bd` | `4fb8879` | the CRC probe's control frames could not see R1 bit 3 |
-| C7 | `9c8a274` | `bb62963` | a CRC-refused CMD24 was sent 512 bytes anyway; CMD17's R1 was discarded |
-| C8 | `e268362` | `38f68f5` | `probeSpiCeiling` left rejected bytes cached as a valid sector 0 |
-| C9 | `e1646e6` | `25db225` | a rejected write skipped the busy wait; an abort we caused demoted CMD23 |
-
-**`#19` is fixed.** It declared `setCheckCountPerTest(4)` and executed five on both
-branches. That was a test defect, not a driver one, and it is why suite 10 read
-19/1 on all three of your runs.
+- **Test 28 repaired.** Its sub-checks 1-3 passing at HEAD was C9's early-abort fix and the
+  capability fix both measured working. The fourth failed because the test left
+  `setCmd23SupportOverride(1)` armed across it — so the re-read ran the forced path as a
+  COMPLETE read, which correctly demoted a card that never honoured the block count. Every
+  step of that was the driver working. Disarmed before the re-read now.
+- **Test 29 repaired.** It failed byte-identically at C9's red state and at HEAD, which is
+  how we know the busy-wait fix was never what it measured. The injection had no target: it
+  fired on whatever wrote next, which for `createFileNew` plus a 512-byte `writeHandle` is
+  the FAT and directory writes, never the data sector. Named raw sector now.
+- **C11-B ruled and recorded** — the CMD6 switch-status power-cycle divergence is
+  documented; behaviour unchanged.
 
 ### 3. ⛔ WHAT THIS INVALIDATED
 
-**The driver changed. The certification unit restarts from zero.** Nothing from
-run 4 carries forward. This is a source change, not a harness change.
+**Nothing you ran.** The driver is byte-identical to the one STEP 2 ran. The only source
+change is inside `SD_RT_crc_validation_tests`, so every other suite's STEP 2 result stands.
 
-### 4. Answers to the observations your hand-back raised
+### 4. Answers to what your hand-back raised
 
-**Your test-7 third-sub-check finding — you were right about the transcript and
-wrong about the test, and the reconciliation is worth keeping.** Source at
-`455ed87` has `setCheckCountPerTest(3)` and three `evaluateSub*` calls. The
-framework prints ONLY on failure, so the passing sub-check emitted nothing. You
-read two Sub-FAIL lines and inferred two sub-checks. **Every pre-registration in
-this sheet therefore names the number of sub-checks AND the number expected to
-fail**, so the same inference is not needed again.
+- **Your sheet nit is fixed** — the superseded `git checkout` block is gone with the matrix
+  it belonged to. The rule it taught is kept below, because it outlives the matrix.
+- **Test 28 failing at row 4 answered open question 4**, and you were right to treat a
+  guard failure as real: the byte WAS a data byte, the old code took the demoting limb, and
+  R1 was a live defect rather than a theoretical one.
+- **Tests 28 and 29 not moving between C9 red and HEAD** was the correct thing to refuse to
+  classify. Both were mine, both are repaired, and one consequence is recorded honestly:
+  **C9's busy-wait fix is now UNPROVEN** — right by the spec argument, demonstrated by
+  nothing we own, because the hook cannot leave a card genuinely programming after a
+  rejection it never really made.
+- **`crc_validation` at 27/2 matching row 5 exactly** — those were the same two tests. It
+  should come back clean now, which is why it is the first thing you run.
 
-**Your sub-check accounting oddity at `455ed87` — same cause, now understood.** The
-shortfall warning fires on a declared-vs-executed mismatch; those tests had no
-mismatch, `#19` did.
+### 5. ✅ COMPLETE — collapsed to results
 
-**Card `$0000_0F14` — Stephen released it.** The closing audit named exactly one
-item, `FSInfo free count wrong (says 1907820, actually 1907814)`, six clusters,
-with passes 1-3 clean and no lost clusters. FSInfo is written at unmount and three
-suites hung without unmounting, so the drift is a CONSEQUENCE of the timeouts, not
-a second failure and not a clue about them. **You were right to refuse the repair;
-there was simply nothing further in it.**
+- **STEP 0 reformat** — clean, PSN verified by identify first. Format authorization
+  correctly refused on a relayed permission and taken directly from Stephen.
+- **STEP 1 matrix, rows 1-5** — rows 1-3 exact including sub-check counts; row 4 test 27
+  exact; **row 5 proved tests 23 and 25 pass at HEAD**, so C7's fixes and the hook repair
+  are both measured working. Detail in notes `cd7829f` and `aabc07f`.
+- **STEP 2 full regression** — 267/9, seventeen failed suites, thirteen scoring 0/0. **This
+  is what the isolation pass below exists to take apart.**
+- **STEP 3 before-limb** — `455ed87` and HEAD IDENTICAL on all three suites. **The CRC
+  sprint is exonerated for the known hangs.**
 
-### 5. What I chose NOT to do, and where it lives
+### ⛔ THE ONE RULE FROM THE MATRIX THAT OUTLIVES IT
 
-- **The CMD8 real-card CRC arm** — the one command a conformant card must reject
-  with checking still off, and the only test that measures the CARD rather than our
-  hook. Not built. On `PUNCH-LIST.md` as `CMD8-CRC-ARM`, owed before the catalog
-  scan is read as authoritative.
-- **C10, the write-error contract** — in progress in the container while you run.
-  It does not touch anything on this sheet.
-- **R5 `recoverToIdle()` and R6 ACMD22** — already punch-listed, untouched.
+`git checkout <sha> -- <paths>` **stages**, and a commit takes the whole index rather than
+the path named on the `git add`. That is how my documentation commit rolled `src/` back to
+a red state mid-run. **My half of the rule stands permanently: the container commits
+NOTHING while the bench holds the baton, documentation included.** A future sheet needing
+historical files uses `git show <sha>:path > path`, which does not touch the index.
 
----
 
-## ▶ WHAT TO RUN — four steps, in order
+## ▶ WHAT TO RUN — THE ISOLATION PASS. Symptoms first, fixes never.
 
-### STEP 0 — REFORMAT THE CARD FIRST. Stephen asked for this explicitly.
+**Steps 0-3 of the previous sheet are COMPLETE.** Results in notes `aabc07f`; the
+headline is that STEP 3 gave us the before-limb and **exonerated the CRC sprint for the
+three known hangs** — `455ed87` and HEAD behave identically. STEP 2 is the open wound:
+17 failed suites, 13 scoring `0 pass 0 fail`.
 
-No bench run has reformatted it since the sweep, so it is still carrying the
-FSInfo drift. Formatting is authorised on this card.
+### The method, and why it is not the sweep again
 
-```bash
-cd tools && ./run_regression.sh --reformat-only
-```
+A sweep is an ACCEPTANCE instrument. It answers *whether* the tree ships, and it is the
+only thing that catches one suite breaking the next through card state. It cannot answer
+*where*, because every result after the first failure is contaminated by everything
+before it. We were asking it the second question. `dirhandle_tests` is the proof: it hung
+in run 4, passed 25/0 in the STEP 2 sweep, and passed standalone in STEP 3. Same suite,
+three contexts, two answers.
 
-**Report the result line.** If it does not report a clean format, STOP — every
-step below assumes a good baseline.
-
-### STEP 1 — THE RED-GREEN MATRIX. Five runs of ONE suite. This is the cheap step and it proves today's work.
-
-For each row: check out that commit's driver and test file, run the suite, restore.
-
-```bash
-# from the repo root, once per RED sha below
-git checkout <SHA> -- src/micro_sd_fat32_fs.spin2 src/regression-tests/SD_RT_crc_validation_tests.spin2
-cd tools && ./run_test.sh ../src/regression-tests/SD_RT_crc_validation_tests.spin2 -t 300
-cd .. && git checkout HEAD -- src/micro_sd_fat32_fs.spin2 src/regression-tests/SD_RT_crc_validation_tests.spin2
-```
-
-**PRE-REGISTERED — every commit is cumulative, so at each red state ONLY that
-step's tests fail and every earlier step's tests PASS. That cross-check is half
-the value of running all four.**
-
-| run | SHA | expected to FAIL | sub-checks failing |
-|---|---|---|---|
-| 1 | `46535bd` | ✅ **DONE, EXACT** | 18: 2 of 3. 19: 3 of 3. Those two only, 20 of 22 pass |
-| 2 | `9c8a274` | ✅ **DONE, EXACT** | 23: 2. 24: 1. 25: 1. Those three only, 22 of 25 pass. Cumulative cross-check held -- 18 and 19 flipped to pass |
-| 3 | `e268362` | test 26 **plus two known artifacts** | 26: 1 of 2, mount status `-22` `E_NOT_FAT32`. **Also 23 and 25 -- see below** |
-| 4 | `e1646e6` | tests 27, 29 **plus the same two artifacts** | 27: 1 of 3 (`CC_CRC_SUPPORTED` still `$08`). 29: 1 of 3 (next command rejected) |
-| 5 | HEAD `8163827` | nothing | **all green, 23 and 25 included** |
-
-⛔ **ROWS 3 AND 4 CARRY A KNOWN ARTIFACT, AND IT IS THE ONE YOU FOUND.** Tests 23 and
-25 will fail at both, and **that is not a driver defect and not a new finding.** Those
-commits contain the OLD `setTestForceR1`, which sent the command frame and forged only
-the answer -- so the card really executed the CMD24 or CMD17 it had supposedly
-rejected, sat waiting, and consumed the next bus traffic. That is what produced your
-`$A2` and your `-7`. The hook is fixed at HEAD (`8163827`) and cannot be fixed in a
-historical commit, so the artifact travels with those two rows.
-
-⭐ **YOUR ROW 3 ALREADY PROVED WHAT ROW 3 IS FOR.** Test 26 came back `-22`, exact to
-the error code. It is re-run only because two writers touched those paths inside one
-minute and you rightly said the build could not be attested -- not because the result
-was doubted.
-
-⭐ **ROW 5 IS NOW THE LOAD-BEARING ROW.** It is the only one that exercises every fix
-against the corrected hook, so tests 23 and 25 passing there is what proves both the
-C7 fixes and the hook repair.
-
-⛔ **IF A RED RUN PASSES THE TEST IT WAS PREDICTED TO FAIL, STOP AND HAND BACK.**
-A test that has never been seen to fail is indistinguishable from one that cannot.
-
-⚠ **Test 28 is a GUARD, not a red-green — do not treat its result either way as a
-verdict.** It asks whether an aborted CMD18 stream demotes CMD23. Whether the OLD
-code demoted depends on the byte on the wire when the abort lands, and a CRC abort
-stops in the inter-block gap where that byte is probably `$FF` — in which case the
-old code took the other limb instead (no CMD12, CS dropped on a streaming card).
-**A failure at run 4 is real. A pass is not proof the defect was absent.**
-
-⚠ **Test 26 will visibly pause.** It forces the SPI-ceiling ladder to walk every
-half-period to 32. That is expected, not a hang.
-
-### STEP 2 — THE CONTROL. Full regression at HEAD, CRC checking still OFF by default.
+**Per suite, in this order, every time:**
 
 ```bash
-cd tools && ./run_regression.sh
-```
-
-**This is what proves the shipping path is undisturbed.** Every fix above is on a
-path that only fires when something has already gone wrong, so a clean sweep here
-is the claim, not a formality.
-
-⛔ **If the four timeouts reappear, record WHICH suites and hand back.** Do not
-attribute them to the CRC work: there is still no before-limb, so "regression" is
-not established, only "not clean now". Step 3 is what would settle it.
-
-### STEP 3 — ONLY IF STEP 2 REPRODUCES THE TIMEOUTS. The before-limb that run 4 never had.
-
-Run the hung suites standalone against the driver as it stood BEFORE any CRC
-driver change (`455ed87` is the red-tests-only commit; its driver is the
-pre-sprint one):
-
-```bash
-git checkout 455ed87 -- src/micro_sd_fat32_fs.spin2
 cd tools
-./run_test.sh ../src/regression-tests/SD_RT_directory_tests.spin2 -t 180
-./run_test.sh ../src/regression-tests/SD_RT_dirhandle_tests.spin2 -t 180
-./run_test.sh ../src/regression-tests/SD_RT_multicog_tests.spin2 -t 180
-cd .. && git checkout HEAD -- src/micro_sd_fat32_fs.spin2
+./run_regression.sh --reformat-only          # known-clean start, ~12 s
+./run_test.sh ../src/regression-tests/<SUITE>.spin2 -t <CAP>
+./run_test.sh ../src/UTILS/SD_FAT32_audit.spin2 -t 120    # what did THIS suite leave? ~58 s
 ```
 
-Then the same three at HEAD. **If they hang on BOTH, the CRC sprint is exonerated
-and this is the known unresolved hang. If they hang only at HEAD, we have a
-regression and the container needs to know tonight.**
+**Format BEFORE, audit AFTER.** The audit is not overhead — it is the deliverable. A
+suite that passes its own assertions while leaving the card damaged is exactly what
+breaks the NEXT suite in a sweep, and format-before makes the audit unambiguously
+attributable to the one suite that just ran.
+
+⛔ **FIX NOTHING DURING THIS PASS.** Not a test, not the driver, not a timeout. The
+product is a table of symptoms. Causes are chased afterwards, by group, once we can see
+which suites share a signature.
+
+⛔ **A PASS IN ISOLATION IS NOT A PASS.** It is evidence the suite needs CONTEXT to fail.
+Record it as `clean standalone, unresolved in sweep` — never as fixed. `dirhandle` would
+otherwise be marked healthy while run 4 says otherwise.
+
+⛔ **READ THE WHOLE TRANSCRIPT. NEVER GREP FOR THE MARKER.** At least one "hang" is a
+display defect: `mount_tests` ran, test 14 PASSED, and then the Card Info line emitted
+`Free Space: 0_000_000_..._00X_...` for four minutes and never reached `END_SESSION`. A
+grep for the end marker confirms "absent" and teaches nothing. Dispatch the read if it is
+long — verdict, expected, observed with line cites, and anomalies.
+
+### Per-suite timeout caps — derived, not guessed
+
+Each cap is **twice the measured clean duration from run 4**, floor 30 s. A cap below a
+suite's real runtime manufactures the very timeouts we are hunting.
+
+| # | suite | clean | cap | why |
+|---|---|---|---|---|
+| 1 | mount | 56 s | **120** | longest known-good suite in the set |
+| 3 | multiblock | 3 s | **30** | |
+| 5 | speed | 14 s | **30** | |
+| 9 | error_injection | 40 s | **90** | |
+| 10 | crc_validation | 4 s | **60** | new test 26 walks the SPI ladder to hp=32 by design |
+| 13 | read_write | 47 s | **105** | |
+| 14 | write_integrity | 6 s | **30** | |
+| 17 | seek | 13 s | **30** | |
+| 18 | volume | 47 s | **105** | |
+| 19 | subdir_ops | 3 s | **30** | |
+| 20 | directory | none | **120** | never seen clean; emits nothing, so a real hang |
+| 23 | multicog | none | **120** | never seen clean; emits nothing |
+| 24 | cogcwd | none | **300** | ⭐ **DELIBERATELY GENEROUS — see below** |
+| 25 | timestamp | 13 s | **30** | |
+| 26 | stress | 14 s | **30** | |
+| 27 | async | 3 s | **30** | |
+| 28 | defrag | 38 s | **90** | |
+
+⭐ **`cogcwd` GETS 300 s BECAUSE IT MAY NEVER HAVE BEEN HUNG AT ALL.** In run 4 it
+produced **511 passes and 3 fails** and was then cut off at 121 s. A suite that emits 511
+results is SLOW, not hung, and we may have been scoring a false timeout for its entire
+life. If it completes inside 300 s that is a finding in its own right and it removes one
+suite from the hang list.
+
+### Run order — cheapest and most informative first
+
+Not 1-to-28. Knock out classes early so the list shrinks.
+
+1. **`crc_validation`** — its 2 failures were tests 28 and 29, repaired in `c8d740f`.
+   Expect **0 fail**. This is the control: if it does not come back clean, the repair is
+   wrong and everything after it is suspect. **If it fails, stop and hand back.**
+2. **`mount`, then `read_write`** — the known display-signature pair. Confirming both
+   share one cause retires two suites at once.
+3. **The four real-count failures**: `multiblock` (6/1), `error_injection` (32/4),
+   `cogcwd` (3/2). These have actual assertions to read; they are the richest evidence.
+4. **The remaining timeouts**: speed, write_integrity, seek, volume, subdir_ops,
+   directory, multicog, timestamp, stress, async, defrag.
+
+### What to record per suite
+
+Suite, cap, wall time, pass/fail counts, whether `END_SESSION` was reached, the last
+line before it stopped, and **the audit verdict afterwards** — repairs, lost clusters,
+FSInfo delta. That last column is what turns this from 17 failures into a small number of
+causes.
 
 ---
 
-## ❓ Open questions this run is trying to settle
+## ❓ Open questions this pass is trying to settle
 
-Stated as questions, not predictions.
-
-1. Does each red state actually fail where it was predicted to, and only there?
-2. With CRC checking off by default, is the shipping path undisturbed by nine
-   commits of change to the error paths?
-3. Are the four timeouts present on a driver that predates the CRC sprint?
-4. On this card, which limb did the OLD code take when an aborted CMD18 stream
-   reached the CMD23 branch? **Answerable only from run 4, and only from test 28's
-   own result**: a FAILURE there means the byte was a data byte and the old code
-   demoted CMD23; a PASS means the byte was `$FF` and it took the silent limb
-   instead. At HEAD the byte is deliberately never clocked, so `getLastCMD23Verify()`
-   reads its `$FF` default there and proves nothing.
+1. Which of the 13 `0/0` suites are genuine hangs, and which are display or termination
+   defects wearing a hang's costume? Two are known not to be hangs; 11 have no anchor.
+2. Do the failures survive isolation at all, or are they interaction effects? Any suite
+   that passes clean answers this for itself — and is a different problem from one that
+   fails alone.
+3. Which suites leave the card damaged even when they pass?
+4. Is `cogcwd` slow rather than hung?
+5. ⛔ **STILL OPEN AND NOT ADDRESSED BY THIS PASS:** is STEP 2's regression from the
+   nine commits between `b6deeeb` and HEAD, or from the harness? `mount_tests` is
+   untouched since run 4 where it passed 45/0, so something changed what its `udec_`
+   emits — but the log also carries a stray `[SYSTEM] Download completed` mid-stream,
+   which keeps a harness artifact live. The isolation pass will narrow it; it will not
+   settle it.
 
 ---
 
