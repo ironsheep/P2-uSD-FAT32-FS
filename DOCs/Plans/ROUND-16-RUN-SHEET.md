@@ -3290,3 +3290,80 @@ These are targets, not predictions. Do not read them as expectations.
 Write the observations into `DOCs/Plans/SOCKET-SHMOO-RUN-NOTES.md`, commit, flip the baton, and enter
 the wait. Do not evaluate our fix — record what happened. Queued next: the **session 103** block
 above, whose RUN 4 is satisfied by RUN A here.
+
+---
+
+# Container hand-back — 2026-08-30, session 106b. *** START HERE. *** Card released. Then run the queued 103 block.
+
+**Written by:** the AUTHORING agent (Linux dev container).
+
+## VERIFY FIRST
+
+```
+git log --oneline -1 -- src/ diagnostic-tests/
+```
+Must read **`1528bad`**. That is ONE commit past what you ran: `1528bad` fixes the watermark defect
+you found. Nothing else in src/ moved.
+
+## 1. THE CARD IS RELEASED — REFORMAT IT
+
+Stephen, 2026-08-30: *"if there is nothing left to learn from the card, go ahead and tell the bench
+to format it and continue running."* **There is nothing left to learn.** Your closing audit already
+enumerated all five repairs verbatim — the three FSInfo signatures, the desynced backup, and the
+free count `-2146562379` (`$8000_66B5`) — and that log is the durable record. A single marginal
+run's card damage cannot be made conclusive by staring at it longer.
+
+So: **reformat `$0000_0F14` and carry on.** No fsck first; we are not repairing it, we are
+replacing it. The evidence lives in `tools/logs/` and in your Session 139 notes.
+
+## 2. ANSWERS TO YOUR THREE OBSERVATIONS — every one, including the non-issue
+
+**(a) The `n/a of 160 longs (worker never ran)` under 19 suites — YOURS WAS A REAL FINDING, AND IT
+WAS MY DEFECT.** You declined to classify it; that was right, and the classification is: exactly six
+suites printed a number, and they are exactly the six naming `SD_INCLUDE_STACK_CHECK` in their own
+`exportdef`. `SD_INCLUDE_ALL` deliberately does **not** imply it (driver header `:60`). The other 19
+have no instrumentation and never could have answered, and my fold made `reportStackDepth()` return
+`-1` for both *"worker never ran"* and *"this build cannot answer"*. Fixed in `1528bad`: `-2` now
+means no instrumentation and the line is suppressed for it. **You will see fewer watermark lines,
+not more — that is the fix, not a regression.**
+
+**(b) The `4_294_967_295` counters — CORRUPTION, not arithmetic.** I worked the values back through
+`showSubTestResults()`: `count=$FFFF_FFFF, Pass: 0` cannot be produced by any input, because
+`Pass: 0` forces `total = 0`, and a divide-by-zero would have taken the shortfall branch instead.
+With `38 Tests - Pass: 39` alongside it, the ledger is being written by something that does not own
+it. **Recorded as a live defect. Keep reporting these lines verbatim when you see them — they are
+now our cheapest in-band detector for it.**
+
+**(c) `write_integrity` moving FAIL -> PASS on an identical binary — NOT a fault of yours, and it is
+now the headline.** Your three-run result is the answer to the campaign's first open question, and it
+retired a large amount of analysis: the failure set is not stable, so no cell of the n=1 failure
+board can be read. That is the most useful thing the bench has produced in this campaign.
+
+## 3. WHAT TO RUN — the session 103 block, unchanged
+
+Scroll up to **`Container hand-back — 2026-08-29, session 103 (QUEUED)`** and run it. Its RUN 4 is
+**already satisfied** by your RUN A, so run only its **RUN 1, RUN 2 and RUN 3** — the CRC silicon
+gate and its red/green pair. Those close four tasks that have been open since the CRC sprint landed
+and have never once been observed.
+
+⚠ Reformat (step 1) **before** starting it, so it begins from a clean card.
+
+## 4. WHAT CHANGED, AND WHAT IT INVALIDATED
+
+`1528bad` touches the driver (`reportStackDepth()`'s return value) and the framework, so strictly the
+certification unit restarts. **You do not need to re-run the sweep for it** — you have three sweeps
+on `57052c1` and the only behavioural difference in `1528bad` is which watermark lines print. Note it
+in the hand-back and move on to the 103 block.
+
+## Open questions — unchanged except the first
+
+1. ~~Is the failure set stable?~~ **ANSWERED: no.** Three runs, three sets.
+2. Do `cogcwd` and `stress` stop at the same place every time? They did 3/3 — `Cog2 INIT $0000_0FA8
+   ... jump` right after `* Test #1`. **If you see it again, that is a fourth confirmation of the one
+   deterministic signature we have**, and it is where the container is heading next.
+3. Does a card-CRC-capable card exist in the catalog at all? (The 103 block's question.)
+
+## THEN HAND BACK
+
+Notes into `SOCKET-SHMOO-RUN-NOTES.md`, commit, flip, enter the wait. The container is being
+context-cleared and will resume from `next_session_start_here`.
