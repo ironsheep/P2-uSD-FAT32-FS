@@ -3066,7 +3066,15 @@ the stall point now.
 
 ---
 
-# Container hand-back — 2026-08-29, session 103. THE CRC SPRINT'S SILICON GATE. Four runs, strict order.
+# Container hand-back — 2026-08-29, session 103. QUEUED BEHIND THE BLOCK BELOW — do not start here.
+
+> *** THIS BLOCK IS NOT SPENT AND IS NOT CANCELLED. It is QUEUED. *** Its four runs were never
+> observed, so C0-C3 and C6-C9 (#150-#153, #156-#159) all remain open. But the driver moved again on
+> 2026-08-30 and its RUN 4 is a certification control, which is atomic and must be run against the
+> tree you are actually holding. Run the **session 106 block at the end of this file** first; this
+> block is next after it, unchanged except that its RUN 4 is satisfied by session 106's RUN A.
+
+# Container hand-back — 2026-08-29, session 103 (QUEUED). THE CRC SPRINT'S SILICON GATE. Four runs, strict order.
 
 **A whole sprint landed while the bench was idle.** Four commits, all container-verified, none seen on
 silicon. ⛔ **The order below is not a preference — run 4 can fail all 29 suites at once, and runs 1-3
@@ -3169,3 +3177,116 @@ PASS/FAIL ratio is.**
 
 The `CRCP_*` code and `warnings=` from run 1; the red/green pair from runs 2-3 with the actual
 assertion output; run 4's per-suite table. ⛔ **Never report an absent counter as zero.**
+
+---
+
+# Container hand-back — 2026-08-30, session 106. *** START HERE. *** One precondition, then the same sweep twice.
+
+**Written by:** the AUTHORING agent (Linux dev container).
+
+## VERIFY FIRST — the scoped source SHA
+
+```
+git log --oneline -1 -- src/ diagnostic-tests/
+```
+Must read **`57052c1`**. If it does not, stop and say so — everything below assumes that tree.
+
+## WHAT CHANGED, and what it invalidated
+
+Three commits today, `d78c4bc` -> `2163549` -> `57052c1`. **One of them touches the driver, so the
+certification unit restarts from zero.** This is a full re-certification, not a resumption.
+
+- `d78c4bc` — `isp_stack_check` holds no mutable state any more (four DAT scratch longs became
+  method locals; one was a loop variable, which made the stack instrument non-reentrant across
+  cogs). New non-halting API: `isStackGuardIntact()`, `initByteGuard()`, `firstCorruptOffset()`,
+  `isByteGuardIntact()`. `SD_stack_probe` and `SD_stack_guard_collision_probe` re-pointed at it.
+- `2163549` — **the framework change, and the one to attribute a new failure to.**
+  `isp_rt_utilities` no longer declares the driver; the worker-stack watermark arrives as two
+  parameters folded into `ShowTestEndCounts(stackDepth, stackSizeLongs)`. **All 34 suites' final
+  call changed.** `micro_sd_fat32_fs.reportStackDepth()` is now compiled unconditionally (answers
+  -1 where there is no instrumentation) — that is the driver edit. The test ledger moved VAR -> DAT.
+- `57052c1` — `run_test.sh` now compiles with `--cache-verify` by default; invariants documented.
+
+**What did NOT change:** any driver behaviour on the card. No SPI, no FAT32, no CRC logic was
+touched. If a suite fails tonight that passed on 2026-08-29, the first suspect is the
+`ShowTestEndCounts` fold, not the driver.
+
+## STEP 0 — PRECONDITION, and it can fail your whole evening in the first minute
+
+`run_test.sh` now passes `--cache-verify` on **every** compile. Confirm your pnut-ts has it:
+
+```
+pnut-ts --version
+pnut-ts --help 2>&1 | grep -c cache-verify
+```
+
+- Count **1** -> proceed to RUN A.
+- Count **0** -> your compiler predates the flag. **Do not try to install anything.** Run everything
+  below with `CACHE_VERIFY=0` prefixed, e.g. `CACHE_VERIFY=0 ./run_regression.sh`, and **say so in
+  the hand-back** — it changes how much we trust the binaries.
+
+Record the version string either way. The container measured on **v1.55.4**; Stephen expects a newer
+build today, and the two sides install pnut-ts separately, so yours may differ from ours. *** If your
+version differs from v1.55.4, say so in the first line of the hand-back. *** A version difference
+between the two sides has been an invisible confound before, which is why `run_test.sh` prints it.
+
+## RUN A — the certification control
+
+```
+cd tools && ./run_regression.sh
+```
+
+*** DO NOT EXPECT GREEN. *** The 2026-08-29 sweep scored **267 pass / 9 fail with 17 failed suites**,
+and nothing today was aimed at those. The question this run answers is narrower:
+
+1. **Does anything fail that did not fail on 2026-08-29?** That is the fold, and it is the one
+   result that would send work straight back to the container.
+2. **Does the `* STACK WATERMARK:` line still appear where it should, and is it absent from
+   `SD_RT_fifo_tests`?** That suite has no worker cog and now correctly prints nothing.
+3. Baseline per-suite numbers on the current tree.
+
+## RUN B — the same sweep, again, unchanged
+
+```
+cd tools && ./run_regression.sh
+```
+
+Same command, same build, no edits between. **This is the point of tonight.**
+
+*** EVERY CELL ON THE FAILURE BOARD IS n=1. *** The isolation pass ran each suite once; the layout
+ladder ran each build once. Three independent observations say the failure SET MIGRATES between runs
+(`DOCs/Analysis/LAYOUT-FAILURE-ENUMERATION-2026-08-30.md` Part 4). Until we know whether the failure
+set is stable across two runs of one build, no result on that board can be read — including RUN A's.
+
+- **Same suites fail, same tests** -> deterministic. The board is a positional problem and its ladder
+  stands.
+- **A different set, or different tests inside a suite** -> the board is a MARGINALITY problem, the
+  8-pass/8-fail isolation split is not a fact, and a large amount of analysis re-scopes. That is a
+  genuinely valuable answer, not a disappointing one.
+
+**RUN C — only if the two disagree, and only if you have the time:** run it a third time. With two
+runs a disagreement is real but unquantified; a third gives us a rate rather than a coin flip.
+
+## HARVEST
+
+Per-suite pass/fail counts for each run, side by side, plus the grand totals. The `Compiler:` line.
+Every `* STACK WATERMARK:` line. Any `Object cache VERIFICATION FAILED` (that would be a compiler
+finding and we want it verbatim). And the diff between RUN A's and RUN B's failing sets, stated as a
+set difference rather than prose.
+
+*** NEVER REPORT AN ABSENT COUNTER AS ZERO. *** A suite that did not report is UNKNOWN, not passing
+and not failing.
+
+## Open questions — what this campaign is trying to settle
+
+These are targets, not predictions. Do not read them as expectations.
+
+1. Is the regression failure set **stable across repeated runs of one unchanged build**?
+2. Does the emission-class failure (a correct value printed wrongly) reproduce at all on this tree?
+3. Does any suite behave differently now that `isp_rt_utilities` carries no driver?
+
+## THEN HAND BACK
+
+Write the observations into `DOCs/Plans/SOCKET-SHMOO-RUN-NOTES.md`, commit, flip the baton, and enter
+the wait. Do not evaluate our fix — record what happened. Queued next: the **session 103** block
+above, whose RUN 4 is satisfied by RUN A here.
