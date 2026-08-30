@@ -822,15 +822,61 @@ DEMO_PATH="$(_relpath "$PROJECT_ROOT/src/DEMO" "$REGTEST_DIR")"
 CACHE_DIR="$PROJECT_ROOT/.pnut-cache"
 
 # --- Phase 1: Compile tests (from START_INDEX onward) ---
-DRIVER_SRC="$PROJECT_ROOT/src/micro_sd_fat32_fs.spin2"
 
-# Determine if a .bin needs recompiling: missing, or older than source or driver
+# THE STALENESS SCOPE IS COMPUTED, NOT LISTED.
+#
+# This used to read DRIVER_SRC="$PROJECT_ROOT/src/micro_sd_fat32_fs.spin2" and compare
+# each .bin against that ONE file. A suite pulls in far more than the driver, and the
+# omission had teeth: `isp_rt_utilities.spin2` is the test FRAMEWORK, included by every
+# suite, and it was invisible here -- so `--run-only` after a framework edit would
+# happily re-run 29 stale binaries and report them as a result. A hand-maintained scope
+# certifies only the history that built it; the moment a second shared file appeared,
+# the check was wrong and nothing said so.
+#
+# So derive the scope from the include path itself. A suite can `OBJ` anything reachable
+# on the four directories run_test.sh compiles with -- src/, src/UTILS/, src/DEMO/ and
+# the regression-test directory -- and the ONLY files there that are never a dependency
+# of another suite are the suites themselves, which the project's own naming convention
+# already identifies (SD_RT_<feature>_tests.spin2, per CLAUDE.md > Conventions > Naming).
+# A suite's own source is already covered by the -nt test below. Everything else on that
+# path is shared, so it goes in.
+#
+# Deliberately CONSERVATIVE in one direction only. Touching src/DEMO/SD_demo_shell.spin2
+# invalidates every binary even though no suite includes it -- that costs a rebuild.
+# The opposite error costs a RUN: a green sweep of code that is not the code on disk,
+# which is indistinguishable from a real pass. Over-compiling is visible and cheap;
+# under-compiling is silent and expensive.
+_SHARED_SRCS=()
+while IFS= read -r _f; do
+    _SHARED_SRCS+=("$_f")
+done < <(find "$PROJECT_ROOT/src" "$PROJECT_ROOT/src/UTILS" "$PROJECT_ROOT/src/DEMO" \
+              "$REGTEST_DIR" -maxdepth 1 -name '*.spin2' ! -name 'SD_RT_*_tests.spin2' \
+         2>/dev/null | sort)
+
+NEWEST_SHARED_SRC=""
+for _f in "${_SHARED_SRCS[@]}"; do
+    if [[ -z "$NEWEST_SHARED_SRC" || "$_f" -nt "$NEWEST_SHARED_SRC" ]]; then
+        NEWEST_SHARED_SRC="$_f"
+    fi
+done
+
+# A scope that silently computes to nothing would make every .bin look fresh forever --
+# the exact failure this rewrite exists to remove, reintroduced as an empty set. Refuse.
+if [[ -z "$NEWEST_SHARED_SRC" ]]; then
+    echo -e "${RED}REFUSING TO RUN -- shared-source scope resolved to zero files.${NC}" >&2
+    echo "  Searched: $PROJECT_ROOT/src, /src/UTILS, /src/DEMO, $REGTEST_DIR" >&2
+    echo "  Staleness cannot be judged, so every stale .bin would be re-run as fresh." >&2
+    exit 1
+fi
+
+# Determine if a .bin needs recompiling: missing, older than its own source, or older
+# than the newest shared source on the include path.
 _needs_compile() {
     local spin_file="$1"
     local bin_file="${spin_file%.spin2}.bin"
     [[ ! -f "$bin_file" ]] && return 0
     [[ "$spin_file" -nt "$bin_file" ]] && return 0
-    [[ "$DRIVER_SRC" -nt "$bin_file" ]] && return 0
+    [[ "$NEWEST_SHARED_SRC" -nt "$bin_file" ]] && return 0
     return 1
 }
 
