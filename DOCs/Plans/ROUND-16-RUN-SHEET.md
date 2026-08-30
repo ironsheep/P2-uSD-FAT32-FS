@@ -201,79 +201,70 @@ NOTHING while the bench holds the baton, documentation included.** A future shee
 historical files uses `git show <sha>:path > path`, which does not touch the index.
 
 
-## ▶ WHAT TO RUN — BISECT. One question, four runs, ~10 minutes.
+## ▶ WHAT TO RUN — THE LAYOUT CONTROL. Two runs, ~5 minutes, no swaps.
 
-**The isolation pass is COMPLETE and its results stand** (notes `4e206f8`): control passed,
-8 fail standalone / 9 clean, 17 failures to 4 signatures, `cogcwd` proven hung not slow,
-6 suites damage the card. Nothing below re-runs any of it.
+**Your bisect was exact and it landed on `8163827`. Then it stopped being about that
+commit.** Three measurements, container-side, since you handed back:
 
-### The one question
+1. **`error_injection` NEVER CALLS `setTestForceR1`.** Only `crc_validation` does. So
+   `test_force_r1_count` is 0 for that entire suite and **the block `8163827` added cannot
+   execute.** Its logic is excluded by construction, not by argument.
+2. **The DEBUG data is byte-identical across the step** — 5,157 bytes both sides. The
+   string cap is not involved.
+3. **The image grew by exactly 36 bytes**, 56,928 to 56,964. That is the whole delta.
 
-`SD_RT_error_injection_tests` **passed 36/0 in run 4** on driver `b6deeeb`, and **fails
-standalone now** on HEAD. It is the cheapest bisector we have for the largest open
-question: **is STEP 2's regression the nine commits, or not ours at all?**
+Dead code, identical debug data, 36 bytes. The only mechanism left is **LAYOUT** — a
+latent defect whose blast radius moves with the position of everything after it. That
+would also explain what nothing else has: why the emission runs away as if reading memory,
+why `multicog` shows a cog re-initialising at an implausible address, and why the sweep
+got dramatically worse rather than a little worse.
 
-Its failure is on-demand and at a named line, which is what makes it worth using: test 27,
-`Sub-Test Results: count=` followed by unbounded `0_000_` groups, then silence to the cap.
+### Run A — THE CONTROL, and it is the whole point
 
-⭐ **What we already know it is NOT.** The value is fine — `mount` proves that, printing
-`freeSpace` correctly in isolation and having returned the same correct value in the sweep.
-The label prints fine and the FIRST FORMATTED VALUE runs away, with a stray non-digit in
-it (`j` in volume, `X` in mount). That is the debug ISR losing record framing and emitting
-memory, not arithmetic.
-
-### Method — no staging, no swaps, card untouched between runs except the format
+`tools/make_layout_probe.sh` writes a driver from any SHA with N inert padding bytes added
+to the `buf` DAT array. Those bytes are never read or written; every access is bounded by
+`SECTOR_SIZE`. **Padding clean `25db225` by 36 produces an image of 56,964 bytes — the
+exact size of HEAD**, differing from clean by nothing but position.
 
 ```
-git show <SHA>:src/micro_sd_fat32_fs.spin2 > src/micro_sd_fat32_fs.spin2
+tools/make_layout_probe.sh 25db225 36
 cd tools
 ./run_regression.sh --reformat-only
 ./run_test.sh ../src/regression-tests/SD_RT_error_injection_tests.spin2 -t 90
 cd .. && git checkout HEAD -- src/micro_sd_fat32_fs.spin2
 ```
 
-**Only the DRIVER moves.** The test file stays at HEAD for every run, so the only variable
-is the driver. Record: pass/fail counts, whether test 27 emits the runaway, and whether
-`END_SESSION` is reached.
+| outcome | what it means |
+|---|---|
+| **FAILS like HEAD** (runaway at test 27, timeout) | ⭐ **LAYOUT IS PROVEN.** An inert pad broke a driver that passes clean. `8163827` is exonerated in substance — it perturbed position, it did not introduce a defect. We are hunting a pre-existing memory defect and no amount of reading that block will ever explain anything. **STOP AND HAND BACK — the next question is a different hunt.** |
+| **PASSES 36/0** | Size alone is not it; WHERE the bytes went matters. Go to run B. |
 
-### The runs, in order — stop as soon as the answer is unambiguous
+### Run B — only if A passes
 
-| run | driver SHA | what it is | if it PASSES 36/0 | if it FAILS at test 27 |
-|---|---|---|---|---|
-| 1 | `b6deeeb` | run 4's driver, known 36/0 | the regression IS in our nine commits — continue to run 2 | **STOP. The driver is exonerated and the cause predates the CRC sprint.** Hand back; this becomes an environment/framework hunt and the bisect is pointless |
-| 2 | `bb62963` | C7 green | cause is in C8 or C9 — go to run 3 | cause is C6 or C7 — go to run 4 |
-| 3 | `38f68f5` | C8 green | cause is C9 (`25db225`) | cause is C8 (`38f68f5`) |
-| 4 | `4fb8879` | C6 green | cause is C7 (`bb62963`) | cause is C6 (`4fb8879`) |
+Same, but pad HEAD instead: `tools/make_layout_probe.sh 8163827 36` (image 57,000).
 
-⛔ **RUN 1 IS THE ONE THAT MATTERS AND IT MAY END THE WHOLE THING.** If `b6deeeb` fails
-the same way, every commit since is innocent, the bisect stops at one run, and we have
-saved an evening of chasing our own changes. Do not skip to run 2 on the assumption that
-it will pass.
+- **PASSES** — shifting again cures it. Still layout sensitivity, different landing spot.
+  Equally decisive, and hand back.
+- **FAILS** — then the block matters despite being unreachable, which would be
+  extraordinary. Report it exactly and do not try to explain it.
 
-⚠ **`error_injection` is one of the six suites that DAMAGES THE CARD** (3 lost clusters in
-the isolation pass). The reformat before each run is not optional — without it run N reads
-run N-1's damage.
+⛔ **REFORMAT BEFORE EVERY RUN.** `error_injection` is one of the six suites your pass
+proved damages the card.
 
-⚠ **A pass here is a pass of ONE suite, not of the driver.** It says where the regression
-entered, nothing more.
-
-### If run 1 exonerates the driver — the fallback, same seating, ~2 minutes
-
-Run `SD_RT_volume_tests` at `b6deeeb` the same way. It failed 37/1 in run 4 and times out
-now, so if it ALSO fails identically on the old driver, two independent suites agree the
-cause is not ours and the hunt moves to the framework and the harness.
+⚠ **Do not read a pass as "fixed".** Nothing here fixes anything; padding is a probe, not
+a remedy, and the probe file is restored to HEAD after every run.
 
 ---
 
 ## ❓ Open questions
 
-1. **Is STEP 2's regression in our nine commits?** Run 1 answers it.
-2. If it is, which commit? Runs 2-4.
-3. Still unexplained by anything so far: `multicog` line 78, `Cog0 INIT $FFF0_1BB6
-   $0000_0000 load` — a cog re-init at an implausible address immediately before 1,387
-   control bytes. Nothing in the emission-path story accounts for a cog restarting.
-4. Framework defect, punch-listed, NOT part of this bisect: `stress` test 1 reports FAIL
-   from zero executed sub-checks, and `setCheckCountPerTest()` takes its divisor unguarded.
+1. **Is this layout sensitivity or logic?** Run A answers it, and A failing is the more
+   consequential answer.
+2. If layout: what is the latent defect? New hunt, not tonight's.
+3. Still unexplained by anything: `multicog` line 78, `Cog0 INIT $FFF0_1BB6 $0000_0000
+   load`. If layout is proven, this becomes the best single clue we have.
+4. At least two populations exist regardless — STEP 3 proved `directory` and `multicog`
+   hang identically on `455ed87`, which predates the sprint.
 
 ---
 
