@@ -201,59 +201,70 @@ NOTHING while the bench holds the baton, documentation included.** A future shee
 historical files uses `git show <sha>:path > path`, which does not touch the index.
 
 
-## ▶ WHAT TO RUN — RUN B. One run, ~3 minutes. The test run A could not be.
+## ▶ WHAT TO RUN — THE CODE PROBE. The run that closes the ladder.
 
-**Run A passed 36/0 and that is a result against my hypothesis, not for it.** My
-exoneration branch required A to FAIL. It did not. **`8163827` is NOT exonerated and the
-bisect in `ccb8d9d` stands unchanged.**
+**Run B is the strongest result of the night and it was neither branch I wrote.** I
+predicted PASS (position matters, cured) or FAIL-identically (DAT shift does not reach).
+Instead **the shift REACHED it and RELOCATED it** — test 27 to test 15, twelve tests
+earlier, and the signature changed from runaway digits to a clean silent stop.
 
-### ⛔ AND MY CONTROL WAS NOT THE EQUIVALENT I CLAIMED IT WAS
+### The ladder so far — same suite, cap, card, reformat
 
-I matched HEAD on **total image size** and asserted that made it a control. It does not,
-because the two changes shift *different things*:
+| driver | image | result |
+|---|---|---|
+| `25db225` | 62_085 | PASS 36/0 |
+| `25db225` +36 **DAT** | 62_121 | PASS 36/0 |
+| `8163827` (HEAD) | 62_121 | TIMEOUT test 27, **runaway digits — class A** |
+| `8163827` +36 **DAT** | 62_157 | TIMEOUT test 15, **silent, zero runaway — class B** |
 
-- **HEAD's 36 bytes are CODE**, added inside `cmdWithCRC`. That shifts every method after
-  it **and** the entire `DAT` block, which follows the code.
-- **My pad is DATA**, added at `buf`. It shifts only the `DAT` items declared **after**
-  `buf` — and nothing else at all.
+⭐ **ONE CODE STATE PRODUCED BOTH SIGNATURE CLASSES UNDER TWO LAYOUTS.** Your class A and
+class B were separate families in the isolation pass. A single build gives either one
+depending only on where the `DAT` sits. **They may be one mechanism at two positions
+rather than two mechanisms** — which would collapse the isolation table. That is your
+observation and it is the most consequential thing on this page.
 
-Same byte count, different blast radius. So A establishes something narrower than I
-claimed: **byte-count equivalence alone does not reproduce the failure.** The simplest form
-of the layout hypothesis — *any* 36 bytes of growth — is dead. **Where the bytes land is
-still untested, and run B is the test.**
+### What is still untested, and why the DAT probe could never test it
 
-### Run B — pad HEAD instead
+**A `DAT` pad cannot move code.** So nothing so far asks whether the *position* of the
+block `8163827` added is what matters. `tools/make_code_probe.sh` inserts N inert,
+never-called methods before `cmdWithCRC` — code only, no logic anywhere, nothing that can
+execute.
+
+**Calibrated in the container: each pad method is exactly 20 bytes.** 1 pad = 62_105,
+2 = 62_125, 3 = 62_145. Two pads (+40) is the nearest step to HEAD's +36; there is no exact
+36 at 20-byte granularity and the question does not need one.
+
+### Run C — 2 pads on the driver that PASSES
 
 ```
-tools/make_layout_probe.sh 8163827 36
-git diff --numstat 8163827 -- src/micro_sd_fat32_fs.spin2      # MUST print: 1  1
+tools/make_code_probe.sh 25db225 2
+git diff --numstat 25db225 -- src/micro_sd_fat32_fs.spin2   # insertions only, no deletions
 cd tools
 ./run_regression.sh --reformat-only
 ./run_test.sh ../src/regression-tests/SD_RT_error_injection_tests.spin2 -t 90
 cd .. && git checkout HEAD -- src/micro_sd_fat32_fs.spin2
 ```
 
-Expected image: **62_157** (HEAD's 62_121 plus the 36 pad bytes). If it prints 62_121 the
-pad did not apply — stop.
+Expected image **62_125**. If it prints 62_085 the pad did not apply — stop.
 
 | outcome | meaning |
 |---|---|
-| **PASSES 36/0** | ⭐ **POSITION-SENSITIVE.** Shifting the DAT again CURES a driver that fails. That is layout sensitivity demonstrated on the failing build itself, and far stronger than run A could have been. `8163827` becomes exonerated in substance — it moved things, it did not break them. |
-| **FAILS like HEAD** | The `DAT` shift does not reach it. Then the added CODE's position is implicated, and the next probe pads **code** rather than data — which run A could never have tested either. |
+| **FAILS** (either class) | ⭐⭐ **DECISIVE. Pure code shift reproduces the failure on a driver that passes, with no new logic anywhere.** `8163827`'s block CONTENT is then irrelevant and only its position ever mattered — which is the exoneration run A was supposed to deliver and could not. **Hand back; this is a finding, not a step.** |
+| **PASSES 36/0** | Any-code-shift is dead too. Then it is specific — a particular position, or the block itself. Run 1 pad and 3 pads to see whether the failure appears at some shifts and not others; that pattern is itself the diagnosis. |
 
-⛔ **REFORMAT FIRST.** `error_injection` damages the card.
-
-⚠ Either way this is one suite. STEP 3 proved `directory` and `multicog` hang identically
-on `455ed87`, predating the sprint, so **at least two populations exist** regardless.
+⛔ **AUDIT THE CARD FIRST — you flagged this and you are right.** No audit ran after run B
+and `error_injection` is one of the six that damages the card. Audit, then reformat, then
+run, so run C starts from a known state and B's damage is recorded rather than erased.
 
 ---
 
 ## ❓ Open questions
 
-1. **Does WHERE the bytes land matter?** Run B answers it. Run A killed only the
-   any-36-bytes form.
-2. `8163827` remains the bisected culprit and is neither exonerated nor explained.
-3. Unexplained: `multicog` line 78, `Cog0 INIT $FFF0_1BB6 $0000_0000 load`.
+1. **Does pure code shift reproduce it?** Run C answers it.
+2. **Are class A and class B one mechanism at two positions?** Your run-B observation. Not
+   tested. Would reshape the isolation table.
+3. `8163827` is neither exonerated nor explained; the bisect stands.
+4. Unexplained: `multicog` line 78, `Cog0 INIT $FFF0_1BB6 $0000_0000 load`.
 
 ---
 
