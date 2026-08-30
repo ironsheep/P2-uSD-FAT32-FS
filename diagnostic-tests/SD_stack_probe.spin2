@@ -1,0 +1,155 @@
+'' =================================================================================================
+''
+''   File....... SD_stack_probe.spin2
+''   Purpose.... Run a regression suite in a LAUNCHED cog whose stack we own, size and guard,
+''               while cog 0 watches it from outside and reports the high-water mark.
+''   Authors.... Stephen M Moraco + Claude
+''   Started.... 30 AUG 2026
+''
+'' -------------------------------------------------------------------------------------------------
+''
+''  WHY THIS EXISTS
+''
+''  Cog 0's Spin2 stack CANNOT BE SIZED, BOUNDED OR GUARDED. Its base is DBASE, immediately
+''  after VAR space; it grows UPWARD; a call frame is 6 longs plus the method's locals; and
+''  THERE IS NO COMPARISON OF PTRA AGAINST ANY LIMIT ANYWHERE IN THE INTERPRETER. P1's _STACK
+''  and _FREE are gone -- in Spin2 they are inert user constants that compile byte-identically
+''  whether present or not, so a P1 migrant reaching for them is silently ignored.
+''  (P2KB agent research, 2026-08-30; recorded in DOCs/Agent-Reports/.)
+''
+''  So every regression suite to date has run its entire depth on an unmeasurable stack. This
+''  vehicle moves the suite into a cog whose stack is a DAT array we allocate, sentinel-fill and
+''  watch -- the same discipline the driver already applies to its own worker cog, which is
+''  sized at 160 longs against a measured peak of 122.
+''
+''  *** THE EVIDENCE IS THE WATERMARK, NOT WHETHER THE SUITE PASSES. *** Moving the suite off
+''  cog 0 also changes hub layout, and layout alone has been measured to relocate failures
+''  (2026-08-30: 40 bytes of never-called code moved a suite's failure point and changed its
+''  signature class). So a pass here would prove nothing on its own. The watermark is a direct
+''  measurement and is not layout-contaminated. A clean negative -- ample headroom, guard intact
+''  -- EXCLUDES stack overflow for this cog, and an exclusion is worth as much as a hit.
+''
+''  WHAT COG 0 DOES, AND WHY IT IS NOT AN IDLE LOOP
+''
+''  The obvious design is to park cog 0 in inline PASM `jmp $` -- zero hub fetch, because inline
+''  ORG..END is copied to cog RAM and runs cog-exec. That was the first plan and it is wrong for
+''  THIS job: our failing suites HANG, so they never reach any end-of-run report. A watermark
+''  printed at the end is a watermark we never see.
+''
+''  So cog 0 MONITORS instead, emitting one short line per second. That yields a third thing
+''  neither design gives on its own:
+''
+''    *** IF THE SUITE'S OUTPUT DIES WHILE THE HEARTBEAT KEEPS PRINTING CLEANLY, THE DEBUG
+''        CHANNEL IS ALIVE AND THE SUITE COG IS STUCK. If both die together, the failure is
+''        below both of them. ***
+''
+''  That is the hang-versus-emission question that four signature classes have not settled.
+''
+''  ⚠ THE COST, STATED: two cogs emitting debug are NOT serialized by anything. The heartbeat is
+''  deliberately slow and short to keep that interference small, but it is not zero, and a
+''  corrupted heartbeat line is itself a datum rather than a malfunction.
+''
+'' =================================================================================================
+
+CON
+    _CLKFREQ = 350_000_000
+
+    ' MEASUREMENT BUILD SIZING. Deliberately generous so the WATERMARK is the datum rather than
+    ' an overflow. The driver used exactly this method on its worker cog -- measure first at 512,
+    ' then size to the peak. Do NOT copy cogspin.yaml's "minimum 32 longs / typical 64-128": that
+    ' figure is unsourced in P2KB and P2AN006 cites it back as authority, so it rests on nothing.
+    STACK_LONGS   = 1024                                                        ' 4 KB, measurement build
+
+    HEARTBEAT_MS  = 1000                                                        ' slow on purpose -- see the interference note above
+
+    ' isp_stack_check's own sentinels, duplicated here because we read the guard OURSELVES.
+    ' checkStack() HALTS the calling cog when the guard is broken, which would kill the monitor
+    ' at exactly the moment it becomes interesting.
+    NOT_WRITTEN   = $DEAD_BEEF
+    DO_NOT_WRITE  = $FEED_F00D
+
+' The suite under test enables the whole driver feature set; the exportdef must be in the
+' TOP-LEVEL file, so it lives here rather than in the suite.
+#pragma exportdef SD_INCLUDE_ALL
+
+OBJ
+    ' SUITE UNDER TEST -- selected at BUILD TIME so one vehicle serves every suite and the
+    ' bench never edits source between runs. Default is the control, deliberately: an
+    ' instrument whose default arm is a KNOWN-PASSING suite tells you it is working before
+    ' you point it at something that is not.
+#ifdef PROBE_ERROR_INJECTION
+    suite : "SD_RT_error_injection_tests"
+#elseifdef PROBE_VOLUME
+    suite : "SD_RT_volume_tests"
+#elseifdef PROBE_MULTICOG
+    suite : "SD_RT_multicog_tests"
+#elseifdef PROBE_COGCWD
+    suite : "SD_RT_cogcwd_tests"
+#elseifdef PROBE_WRITE_INTEGRITY
+    suite : "SD_RT_write_integrity_tests"
+#elseifdef PROBE_TIMESTAMP
+    suite : "SD_RT_timestamp_tests"
+#elseifdef PROBE_DIRECTORY
+    suite : "SD_RT_directory_tests"
+#elseifdef PROBE_STRESS
+    suite : "SD_RT_stress_tests"
+#else
+    suite : "SD_RT_crc_validation_tests"
+#endif
+    stk   : "isp_stack_check"
+
+DAT
+' The stack we own. Guard long sits one PAST the end, which is where prepStackForCheck puts it.
+    suite_stack     LONG    0[STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+PUB main() | cid, depth, peak, guardOk, ticks
+
+    debug(" ")
+    debug("=== SD_stack_probe: suite in a launched cog, stack owned and watched ===")
+    debug("  stack longs: ", udec_(STACK_LONGS), "  (", udec_(STACK_LONGS * 4), " bytes)")
+
+    ' Sentinel-fill and lay the guard. Everything the watermark means depends on this.
+    stk.prepStackForCheck(@suite_stack, STACK_LONGS)
+
+    cid := cogspin(NEWCOG, runSuite(), @suite_stack)
+    if cid < 0
+        debug("  FATAL: no cog available for the suite")
+        debug("END_SESSION")
+        return
+
+    debug("  suite launched on cog ", udec_(cid))
+    debug(" ")
+
+    ' *** COG 0 IS NOW A MONITOR, NOT A PARTICIPANT. *** It touches no SD hardware, allocates
+    ' nothing further, and calls nothing deep -- so its own stack stays shallow and cannot be
+    ' the thing that fails.
+    peak := 0
+    ticks := 0
+    repeat
+        waitms(HEARTBEAT_MS)
+        ticks++
+        depth := stk.getStackDepth(@suite_stack, STACK_LONGS)
+        peak := peak #> depth
+        guardOk := (suite_guard == DO_NOT_WRITE) ? 1 : 0
+
+        ' ONE SHORT LINE. Long formatted lines are what burn the debug byte budget, and a
+        ' monitor that costs more than what it measures is not a monitor.
+        debug("  [stk] t=", udec_(ticks), " depth=", udec_(depth), " peak=", udec_(peak), " guard=", udec_(guardOk), " done=", udec_(suite_done))
+
+        if guardOk == 0
+            debug("  [stk] *** GUARD BROKEN -- the suite cog exceeded ", udec_(STACK_LONGS), " longs ***")
+
+        if suite_done <> 0
+            quit
+
+    debug(" ")
+    debug("  [stk] FINAL peak ", udec_(peak), " of ", udec_(STACK_LONGS), " longs, headroom ", udec_(STACK_LONGS - peak))
+    debug("END_SESSION")
+
+PRI runSuite()
+' Runs the suite under test in the launched cog. Nothing else belongs here -- every long this
+' method uses is a long the measurement attributes to the suite.
+    suite.go()
+    suite_done := 1

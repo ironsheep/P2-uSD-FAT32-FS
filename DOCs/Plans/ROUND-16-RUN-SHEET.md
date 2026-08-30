@@ -201,70 +201,86 @@ NOTHING while the bench holds the baton, documentation included.** A future shee
 historical files uses `git show <sha>:path > path`, which does not touch the index.
 
 
-## ▶ WHAT TO RUN — THE CODE PROBE. The run that closes the ladder.
+## ▶ WHAT TO RUN — SANITY CHECK THE NEW INSTRUMENT, THEN USE IT. Two runs, ~5 min.
 
-**Run B is the strongest result of the night and it was neither branch I wrote.** I
-predicted PASS (position matters, cured) or FAIL-identically (DAT shift does not reach).
-Instead **the shift REACHED it and RELOCATED it** — test 27 to test 15, twelve tests
-earlier, and the signature changed from runaway digits to a clean silent stop.
+**New vehicle: `diagnostic-tests/SD_stack_probe.spin2`.** It runs a regression suite in a
+**launched cog whose stack we own** — 1024 longs, sentinel-filled, guard long past the end —
+while **cog 0 watches from outside** and reports the high-water mark once per second.
 
-### The ladder so far — same suite, cap, card, reformat
+### Why this exists
 
-| driver | image | result |
-|---|---|---|
-| `25db225` | 62_085 | PASS 36/0 |
-| `25db225` +36 **DAT** | 62_121 | PASS 36/0 |
-| `8163827` (HEAD) | 62_121 | TIMEOUT test 27, **runaway digits — class A** |
-| `8163827` +36 **DAT** | 62_157 | TIMEOUT test 15, **silent, zero runaway — class B** |
+Cog 0's Spin2 stack **cannot be sized, bounded or guarded.** Base is `DBASE` just after VAR,
+it grows upward, a call frame is 6 longs plus locals, and **there is no comparison of `PTRA`
+against any limit anywhere in the interpreter.** P1's `_STACK`/`_FREE` are inert in Spin2 —
+proven by byte-identical compiles. So every suite to date has run its whole depth on an
+unmeasurable stack, and moving it to a cog we launch is the *only* way to measure it.
 
-⭐ **ONE CODE STATE PRODUCED BOTH SIGNATURE CLASSES UNDER TWO LAYOUTS.** Your class A and
-class B were separate families in the isolation pass. A single build gives either one
-depending only on where the `DAT` sits. **They may be one mechanism at two positions
-rather than two mechanisms** — which would collapse the isolation table. That is your
-observation and it is the most consequential thing on this page.
+⭐ **THE EVIDENCE IS THE WATERMARK, NOT PASS/FAIL.** Moving a suite off cog 0 also changes
+hub layout, and layout alone relocates failures — you measured that yourself. So a pass here
+proves nothing on its own. The watermark is a direct measurement and is not
+layout-contaminated. **A clean negative — ample headroom, guard intact — EXCLUDES stack
+overflow for that cog,** and an exclusion is worth as much as a hit.
 
-### What is still untested, and why the DAT probe could never test it
+⭐ **AND IT ANSWERS THE HANG-VERSUS-EMISSION QUESTION.** Cog 0 monitors rather than idling,
+precisely because our failures HANG and never reach an end-of-run report. So: **if the
+suite's output dies while the heartbeat keeps printing cleanly, the debug channel is ALIVE
+and the suite cog is stuck. If both die together, the failure is below both.** Four
+signature classes have not settled that.
 
-**A `DAT` pad cannot move code.** So nothing so far asks whether the *position* of the
-block `8163827` added is what matters. `tools/make_code_probe.sh` inserts N inert,
-never-called methods before `cmdWithCRC` — code only, no logic anywhere, nothing that can
-execute.
-
-**Calibrated in the container: each pad method is exactly 20 bytes.** 1 pad = 62_105,
-2 = 62_125, 3 = 62_145. Two pads (+40) is the nearest step to HEAD's +36; there is no exact
-36 at 20-byte granularity and the question does not need one.
-
-### Run C — 2 pads on the driver that PASSES
+### RUN 1 — SANITY CHECK. Default arm, which is deliberately the CONTROL.
 
 ```
-tools/make_code_probe.sh 25db225 2
-git diff --numstat 25db225 -- src/micro_sd_fat32_fs.spin2   # insertions only, no deletions
 cd tools
 ./run_regression.sh --reformat-only
-./run_test.sh ../src/regression-tests/SD_RT_error_injection_tests.spin2 -t 90
-cd .. && git checkout HEAD -- src/micro_sd_fat32_fs.spin2
+./run_test.sh ../diagnostic-tests/SD_stack_probe.spin2 -t 120
 ```
 
-Expected image **62_125**. If it prints 62_085 the pad did not apply — stop.
+Default build selects **`SD_RT_crc_validation_tests`** — known-passing, 29/0 in your
+isolation pass. **An instrument whose default arm is a known-good suite tells you it works
+before you point it at something that is not.**
 
-| outcome | meaning |
-|---|---|
-| **FAILS** (either class) | ⭐⭐ **DECISIVE. Pure code shift reproduces the failure on a driver that passes, with no new logic anywhere.** `8163827`'s block CONTENT is then irrelevant and only its position ever mattered — which is the exoneration run A was supposed to deliver and could not. **Hand back; this is a finding, not a step.** |
-| **PASSES 36/0** | Any-code-shift is dead too. Then it is specific — a particular position, or the block itself. Run 1 pad and 3 pads to see whether the failure appears at some shifts and not others; that pattern is itself the diagnosis. |
+**What "the instrument works" looks like:** the launch line names a cog; `[stk]` heartbeats
+appear roughly once per second with a plausible non-zero `depth`; `guard=1` throughout; the
+suite's own output interleaves; the suite reaches its own `END_SESSION`.
 
-⛔ **AUDIT THE CARD FIRST — you flagged this and you are right.** No audit ran after run B
-and `error_injection` is one of the six that damages the card. Audit, then reformat, then
-run, so run C starts from a known state and B's damage is recorded rather than erased.
+⛔ **If the heartbeats do not appear, or `depth` reads 0 forever, or `guard=0` from the
+start — STOP.** The instrument is wrong and nothing measured with it counts. Hand back;
+that is a container defect and it is mine.
+
+⚠ Expect the suite's own `END_SESSION` to end capture before cog 0 prints its FINAL line.
+That is fine and expected on a passing suite — the per-second heartbeats already carry the
+peak. On a HANGING suite the heartbeats simply continue to the cap, which is the case this
+was built for.
+
+### RUN 2 — the reproducer, once run 1 is clean
+
+```
+./run_regression.sh --reformat-only
+./run_test.sh ../diagnostic-tests/SD_stack_probe.spin2 -D PROBE_ERROR_INJECTION -t 120
+```
+
+`error_injection` fails standalone on demand at test 27. Report: the watermark trail, the
+guard, whether heartbeats survive the suite going quiet, and where it stops.
+
+**Other arms exist and need no source edit** — `-D PROBE_VOLUME`, `PROBE_MULTICOG`,
+`PROBE_COGCWD`, `PROBE_WRITE_INTEGRITY`, `PROBE_TIMESTAMP`, `PROBE_DIRECTORY`,
+`PROBE_STRESS`. That is the breadth pass, ready when we want it.
+
+⛔ **REFORMAT BEFORE EACH RUN.** Both suites here are card-writing.
+
+### Pre-flight already done container-side
+
+Both DEBUG caps measured on the vehicle: **5,843 of 13,332 bytes, 12 of 255 records.**
+Crossing the byte cap mutes the board silently, so this was not optional.
 
 ---
 
 ## ❓ Open questions
 
-1. **Does pure code shift reproduce it?** Run C answers it.
-2. **Are class A and class B one mechanism at two positions?** Your run-B observation. Not
-   tested. Would reshape the isolation table.
-3. `8163827` is neither exonerated nor explained; the bisect stands.
-4. Unexplained: `multicog` line 78, `Cog0 INIT $FFF0_1BB6 $0000_0000 load`.
+1. Does the instrument behave on a known-good suite? Run 1.
+2. What is a suite's real stack watermark — and is the guard ever broken?
+3. **Do the heartbeats survive a suite going silent?** The hang-vs-emission discriminator.
+4. Still unexplained: `multicog` line 78, `Cog0 INIT $FFF0_1BB6 $0000_0000 load`.
 
 ---
 
