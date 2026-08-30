@@ -59,12 +59,12 @@
 #   2. After a failing suite that is listed in REFORMAT_AFTER, the card is returned
 #      to a clean FAT32 baseline before the next suite.
 #
-#      NOTE THE LIMIT: that list holds only fatchain and format. Every OTHER suite
-#      starts on whatever the previous one left behind, so cascade IS possible and
-#      debris from an earlier suite can read as a defect in a later one. Use
-#      --clean-each for certification sweeps to reformat before EVERY suite and make
-#      each result an independent measurement. (This note replaces an earlier claim
-#      here that one failure "cannot cascade" -- the code never did that.)
+#      THAT LIST HOLDS ONLY fatchain AND format, AND IT IS NO LONGER THE WHOLE STORY.
+#      As of 2026-08-30 --clean-each is ON BY DEFAULT, so every suite starts from a clean
+#      card and the list above only matters under --no-clean-each. Under that flag every
+#      OTHER suite starts on whatever the previous one left, cascade IS possible, and
+#      debris from an earlier suite reads as a defect in a later one. (This note replaces
+#      an earlier claim here that one failure "cannot cascade" -- the code never did that.)
 #
 # Use --stop-on-failure for DETECT-style forensic runs, where the on-card damage
 # left by the failing suite IS the evidence and must not be reformatted away.
@@ -144,7 +144,20 @@ RUN_ONLY=false
 FROM_SUITE=""
 EXTERNAL_PINS=false
 REFORMAT=true
-CLEAN_EACH=false
+# *** REFORMAT BEFORE EVERY SUITE, BY DEFAULT AS OF 2026-08-30. ***
+# This was opt-in, and the sweep therefore let each suite inherit whatever the previous
+# one left on the card. Stephen, 2026-08-30: we still have suites that damage the card
+# and leave it damaged, and those repairs are NOT done. Formatting between suites makes
+# every result trustworthy WITHOUT first having to know which suite did the damage --
+# it decouples "can I trust this result" from "have I fixed the damaging tests", which
+# is the cheaper order and the reason the damaging-test repairs are correctly not next.
+#
+# It costs about 29 s per suite, roughly 14 minutes on a full sweep. That is cheap against
+# re-running a sweep whose failures cannot be told apart from inherited debris -- which is
+# the state the 2026-08-30 board is in.
+#
+# --no-clean-each restores the old behaviour for a deliberately fast, non-certifying run.
+CLEAN_EACH=true
 REFORMAT_ONLY=false
 STOP_ON_FAILURE=false
 PREFLIGHT=true
@@ -175,6 +188,7 @@ while [[ $# -gt 0 ]]; do
         --external)        EXTERNAL_PINS=true; shift ;;
         --no-reformat)     REFORMAT=false; shift ;;
         --clean-each)      CLEAN_EACH=true; shift ;;
+        --no-clean-each)   CLEAN_EACH=false; shift ;;
         --reformat-only)   REFORMAT_ONLY=true; shift ;;
         --stop-on-failure) STOP_ON_FAILURE=true; shift ;;
         --no-preflight)    PREFLIGHT=false; shift ;;
@@ -183,6 +197,7 @@ while [[ $# -gt 0 ]]; do
             echo "Usage: $0 [--from <name>] [--include-format] [--compile-only] [--run-only]"
             echo "          [--external] [--no-reformat] [--reformat-only]"
             echo "          [--stop-on-failure] [--no-preflight] [--log <file>] [--stack-report]"
+            echo "          [--no-clean-each]"
             echo ""
             echo "Options:"
             echo "  --from <name>      Resume from suite matching <name> (substring match)"
@@ -193,9 +208,12 @@ while [[ $# -gt 0 ]]; do
             echo "                     Default (no flag): P2 Edge onboard SD slot."
             echo "  --no-reformat      Do not reformat the card during the run"
             echo "  --clean-each       Reformat before EVERY suite, so each one starts from a"
-            echo "                     known-clean card. Use for certification sweeps: without"
-            echo "                     it a suite inherits whatever the previous one left, and"
+            echo "                     known-clean card. *** ON BY DEFAULT. *** Without it a"
+            echo "                     suite inherits whatever the previous one left, and"
             echo "                     debris is indistinguishable from a real defect."
+            echo "  --no-clean-each    Do NOT reformat between suites. Faster, and NOT"
+            echo "                     certifying: a failure may be the previous suite's"
+            echo "                     debris rather than a defect."
             echo "  --reformat-only    Reformat the card and exit (recovery after a failed run)"
             echo "  --stop-on-failure  Halt at the first failing suite, preserving on-card"
             echo "                     evidence. Default: record it and CONTINUE to the end."
@@ -708,6 +726,18 @@ fi
 # session 17; the bench re-raised it 2026-08-24 having had to state by hand which form
 # it used, which is exactly the ambiguity this removes.
 echo "  Invocation:  ./$(basename "$0")${REGRESSION_ARGV:+ }${REGRESSION_ARGV}"
+
+# CARD-ISOLATION MODE -- stated OUTRIGHT, not left to be inferred from the invocation.
+# The invocation line above answers "was this run bare or with --clean-each?" only while
+# the default holds still. It flipped on 2026-08-30, so a bare command means the OPPOSITE
+# of what it meant in every earlier transcript, and comparing an old log to a new one on
+# argv alone now gives the wrong answer silently. Print the EFFECTIVE setting: a reader a
+# year from now needs no knowledge of when the default moved.
+if [[ "$CLEAN_EACH" == true ]]; then
+    echo "  Card state:  reformatted before EVERY suite -- each result independent"
+else
+    echo "  Card state:  carried across suites (--no-clean-each) -- NOT certifying"
+fi
 
 # TREE PROVENANCE -- stamp what was actually built, not just how.
 #
