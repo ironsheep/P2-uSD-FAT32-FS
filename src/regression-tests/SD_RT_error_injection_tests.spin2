@@ -129,6 +129,8 @@ dirGood         BYTE    "TIER1GD", 0
 dirBad          BYTE    "TIER1BD", 0
 dirFull         BYTE    "TIER1FL", 0
 dirMoveDest     BYTE    "TIER1MV", 0
+stickyFile      BYTE    "STICKY.BIN", 0         ' Sticky-latch group: the handle whose failure is ignored
+stickyFileB     BYTE    "STICKYB.BIN", 0        ' Sticky-latch group: the clean file that must NOT inherit it
 rootPath        BYTE    "/", 0
 extDirName      BYTE    "EXTDIR", 0              ' Test 36: subdirectory driven to a cluster boundary
 extWitName      BYTE    "EXTWIT.TMP", 0          ' Test 36: boundary-witness create (all three attempts)
@@ -152,7 +154,7 @@ spanBuffer_guard BYTE   0[utils.GUARD_SIZE]
 diagLastSector  LONG    0
 diagScratch     LONG    0[7]
 
-PUB go() | status, handle, bytesRead, bytesWritten, errCount, testSector, mismatchBefore, mismatchAfter, retryBefore, retryAfter, diagResult, diagR1, diagResp, diagSector, writeCalls, freeBefore, freeAfter, nameMatches, handleB, dataSector, secPerClus, entriesPerClstr
+PUB go() | status, handle, bytesRead, bytesWritten, errCount, testSector, mismatchBefore, mismatchAfter, retryBefore, retryAfter, diagResult, diagR1, diagResp, diagSector, writeCalls, freeBefore, freeAfter, nameMatches, handleB, dataSector, secPerClus, entriesPerClstr, firstErr, closeStatus
 '' Main entry point for fault-injection facility regression tests
 
     debug(" ")
@@ -1280,6 +1282,88 @@ PUB go() | status, handle, bytesRead, bytesWritten, errCount, testSector, mismat
         sd.deleteFile(@extDirName)
 
     ' ======================================================================
+    ' TEST GROUP: A Failure The Caller Walked Past Still Reaches Close
+    ' ======================================================================
+    utils.startTestGroup(@"Sticky First Failure Reaches Close")
+
+    ' writeHandle() returns a PARTIAL COUNT on a mid-file failure, never a negative
+    ' code, so a caller who does not compare the count against what it asked for sees
+    ' nothing at that moment. The DATA is not lost -- flushHandleBuffer clears HF_DIRTY
+    ' only on success, so the sector stays pending and close retries it. What WAS
+    ' perishable is the REASON: h_error is assigned SUCCESS on entry to every operation,
+    ' so one clean write after the failure erased the only record that anything went
+    ' wrong, and close then reported SUCCESS over a file that had lost a sector.
+    '
+    ' *** THE INJECTION BELOW IS ONE-SHOT AND THAT IS THE WHOLE DESIGN OF THE TEST. ***
+    ' It must be spent by the time close retries the flush, so that the retry SUCCEEDS
+    ' and close has nothing of its own to complain about. Only then is the sticky latch
+    ' the single thing that can make close report a failure. A STICKY injection would
+    ' make close fail on its own account, and the test would pass just as well against a
+    ' driver that has no latch at all -- a test that cannot fail for the right reason.
+
+    ' A mid-file write failure the caller ignores must still reach closeFileHandle().
+    utils.startTest(@"Ignored write failure is reported by closeFileHandle")
+    utils.setCheckCountPerTest(4)
+    sd.changeDirectory(@rootPath)
+    sd.deleteFile(@stickyFile)
+    sd.clearTestErrors()
+    utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $5C)
+    handle := sd.createFileNew(@stickyFile)
+    sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)
+    sd.sync()                                           ' Barrier: no idle flush may consume the arming
+    sd.setTestFailWriteAfter(1)
+    bytesWritten := sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)
+    firstErr := sd.handleError(handle)                  ' Reading it must NOT consume it
+    errCount := sd.getTestErrorCount()
+    closeStatus := sd.closeFileHandle(handle)
+    sd.clearTestErrors()
+    debug("  [sticky] wrote=", sdec_(bytesWritten), " handleError=", sdec_(firstErr), " close=", sdec_(closeStatus))
+    utils.evaluateSubBool(errCount > 0, @"write injection actually fired", true)
+    utils.evaluateSubValue(firstErr, @"the failure reached THIS handle", sd.E_IO_ERROR)
+    utils.evaluateSubBool(closeStatus <> 0, @"close does NOT report success", true)
+    utils.evaluateSubValue(closeStatus, @"close reports the first failure", sd.E_IO_ERROR)
+    utils.showSubTestResults()
+    sd.deleteFile(@stickyFile)
+
+    ' The latch keeps the FIRST failure. A later clean write reassigns h_error to
+    ' SUCCESS, which is correct for h_error -- it answers "how did the last call go?" --
+    ' and must not be allowed to answer for the handle as a whole.
+    utils.startTest(@"A later clean write does not erase the report")
+    utils.setCheckCountPerTest(3)
+    sd.clearTestErrors()
+    handle := sd.createFileNew(@stickyFile)
+    sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)
+    sd.sync()
+    sd.setTestFailWriteAfter(1)
+    sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)   ' Fails; the count is deliberately ignored
+    errCount := sd.getTestErrorCount()
+    sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)   ' Succeeds -- the injection is spent
+    firstErr := sd.handleError(handle)                  ' Now SUCCESS: the LAST call was clean
+    closeStatus := sd.closeFileHandle(handle)
+    sd.clearTestErrors()
+    debug("  [sticky] after clean write handleError=", sdec_(firstErr), " close=", sdec_(closeStatus))
+    utils.evaluateSubBool(errCount > 0, @"write injection actually fired", true)
+    utils.evaluateSubValue(firstErr, @"handleError reports the LAST call, which was clean", 0)
+    utils.evaluateSubValue(closeStatus, @"close still reports the FIRST failure", sd.E_IO_ERROR)
+    utils.showSubTestResults()
+    sd.deleteFile(@stickyFile)
+
+    ' The latch is per handle and dies with it. Handles are handed out lowest-free-first,
+    ' so the next open almost certainly reuses the slot just released -- if the latch
+    ' outlived freeHandle a clean file would inherit a previous file's failure, and every
+    ' later close would report an error that never happened.
+    utils.startTest(@"A reused handle slot does not inherit the failure")
+    utils.setCheckCountPerTest(2)
+    sd.clearTestErrors()
+    handle := sd.createFileNew(@stickyFileB)
+    bytesWritten := sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)
+    closeStatus := sd.closeFileHandle(handle)
+    utils.evaluateSubValue(bytesWritten, @"clean write accepted every byte", BUFFER_SIZE)
+    utils.evaluateSubValue(closeStatus, @"clean close reports SUCCESS", 0)
+    utils.showSubTestResults()
+    sd.deleteFile(@stickyFileB)
+
+    ' ======================================================================
     ' Cleanup and Summary
     ' ======================================================================
     sd.clearFlushError()
@@ -1362,6 +1446,8 @@ PRI cleanupTestItems()
 
   sd.changeDirectory(@rootPath)
   sd.deleteFile(@injFile)
+  sd.deleteFile(@stickyFile)
+  sd.deleteFile(@stickyFileB)
   sd.deleteFile(@crossA)
   sd.deleteFile(@crossB)
   sd.deleteFile(@renFile)
