@@ -18,37 +18,59 @@ CON
   GUARD_BYTE    = $CC         ' Sentinel value (distinct from $00, $FF, $AA, $55)
 
 
-VAR { test stats vars }
+DAT { test stats -- CLASS state, deliberately DAT and not VAR }
 
-  LONG    numberTests       ' Total test count for the current test suite
-  LONG    subTestPer        ' Number of sub-checks expected per test
-  LONG    passCount         ' Running count of passed tests
-  LONG    failCount         ' Running count of failed tests
-  LONG    passCountSub      ' Running count of passed sub-checks within a test
-  LONG    failCountSub      ' Running count of failed sub-checks within a test
+' THE LEDGER IS ONE PER PROGRAM, NOT ONE PER INSTANCE. There is exactly one test run in
+' flight in any binary, so these counters are class state and they live in DAT. Object
+' images de-duplicate, so however many times this object is declared in one program, every
+' declaration addresses the SAME ledger and the totals line adds up.
+'
+' They were VAR until 2026-08-30, which made "declared exactly once" a rule nobody could
+' see and a gate could not check: VAR always forks per instance, so a second declaration
+' anywhere in the tree would have silently split the ledger in two and the harness parses
+' only ONE totals line. In DAT that failure is not merely detected, it is unconstructable.
+'
+' *** Anything added here must be genuinely program-global. Per-instance working state
+' belongs in VAR -- see isp_format_utility / isp_fsck_utility, which correctly keep cog
+' handshake state in DAT and their own buffers and geometry in VAR.
 
-  LONG    varSignature      ' Sentinel value for detecting uninitialized state
+  numberTests       LONG    0            ' Total test count for the current test suite
+  subTestPer        LONG    0            ' Number of sub-checks expected per test
+  passCount         LONG    0            ' Running count of passed tests
+  failCount         LONG    0            ' Running count of failed tests
+  passCountSub      LONG    0            ' Running count of passed sub-checks within a test
+  failCountSub      LONG    0            ' Running count of failed sub-checks within a test
 
-  LONG    nonceCaptured     ' 0 = per-run nonce not yet captured
-  LONG    nonceValue        ' Per-run nonce byte (see perRunNonce())
+  varSignature      LONG    0            ' Sentinel value for detecting uninitialized state
 
-VAR { card profile cache - populated by cacheCardProfile() }
+  nonceCaptured     LONG    0            ' 0 = per-run nonce not yet captured
+  nonceValue        LONG    0            ' Per-run nonce byte (see perRunNonce())
 
-  LONG    profileCachedFlag             ' 0 = not yet cached
-  LONG    profileEraseBlockSectors      ' Card-reported erase block size in sectors
-  LONG    profileCapacitySectors        ' Total card capacity in sectors
-  LONG    profileReadTimeoutMs          ' Card-reported read timeout (ms)
-  LONG    profileWriteTimeoutMs         ' Card-reported write timeout (ms)
-  LONG    profileMaxSpiHz               ' Card-reported max SPI speed (Hz)
-  LONG    profileMfrId                  ' Card manufacturer ID byte
-  LONG    profileCardClass              ' 0=SDSC, 1=SDHC/SDXC (from OCR.CCS)
+DAT { card profile cache - populated by cacheCardProfile() }
 
-#ifdef SD_INCLUDE_STACK_REPORT
-OBJ ' measurement builds only (-D SD_INCLUDE_STACK_REPORT): reach the driver for the
-    ' worker-stack watermark. The driver keeps all state in DAT (singleton), so this
-    ' instance shares the mailbox, lock, and worker with the suite's own instance.
-    sd : "micro_sd_fat32_fs"
-#endif
+' Also class state: one card is under test at a time, and the profile describes THAT card.
+
+  profileCachedFlag         LONG    0    ' 0 = not yet cached
+  profileEraseBlockSectors  LONG    0    ' Card-reported erase block size in sectors
+  profileCapacitySectors    LONG    0    ' Total card capacity in sectors
+  profileReadTimeoutMs      LONG    0    ' Card-reported read timeout (ms)
+  profileWriteTimeoutMs     LONG    0    ' Card-reported write timeout (ms)
+  profileMaxSpiHz           LONG    0    ' Card-reported max SPI speed (Hz)
+  profileMfrId              LONG    0    ' Card manufacturer ID byte
+  profileCardClass          LONG    0    ' 0=SDSC, 1=SDHC/SDXC (from OCR.CCS)
+
+' *** THIS OBJECT DECLARES NO DRIVER, AND MUST NOT.
+'
+' Until 2026-08-30 a measurement build (-D SD_INCLUDE_STACK_REPORT) declared
+' micro_sd_fat32_fs here so it could read the worker-stack watermark itself. That single OBJ
+' line put a second path to the driver into all 28 driver-bearing suites -- a diamond -- and
+' put a driver into SD_RT_fifo_tests, which has no worker cog and wants none. It also
+' exposed a pnut-ts object-cache defect that emitted a grandchild object's CODE while
+' dropping its DEBUG data, producing a binary a clean compile never produces.
+'
+' The watermark now arrives as VALUES, passed in by the suite -- which already has the
+' driver -- exactly as cacheCardProfile() has always taken its readings. See
+' ShowTestEndCounts().
 
 PUB null()
 '' This is not an application
@@ -109,16 +131,30 @@ PUB showSubTestResults() | passScaled, failScaled, total, executed
     failCountSub := 0
 
 
-PUB ShowTestEndCounts() | pMsg
+PUB ShowTestEndCounts(stackDepth, stackSizeLongs) | pMsg
 '' Display final summary of all tests with pass/fail counts
+''
+'' @param stackDepth - worker-stack high-water mark in longs, from sd.reportStackDepth();
+''                     -1 when the worker never ran. Pass 0 from a suite with no driver.
+'' @param stackSizeLongs - the driver's compiled sd.STACK_SIZE. Pass 0 from a suite with
+''                     no driver, which suppresses the watermark line entirely.
+''
+'' WHY THE CALLER SUPPLIES THESE. This object used to declare its own micro_sd_fat32_fs and
+'' read them itself, which put a second path to the driver into every driver-bearing suite
+'' and a whole driver into SD_RT_fifo_tests, which has no worker cog. The suite already holds
+'' the driver, so it reads the two values and hands them over -- the same shape
+'' cacheCardProfile() has always used.
+''
+'' THEY ARE PARAMETERS OF THIS METHOD RATHER THAN A SEPARATE CALL ON PURPOSE. A separate
+'' "report the watermark" call would be one a suite could forget, and a forgotten measurement
+'' looks exactly like a measurement that found nothing. Folded in here, a missed site is a
+'' COMPILE ERROR.
 
     showSubTestResults()  ' flush any pending sub-tests
 
-#ifdef SD_INCLUDE_STACK_REPORT
     ' Measurement builds: watermark line lands beside the totals, and fires BEFORE
     ' the totals are computed so a full/overflowed stack still scores as a failure.
-    reportStackWatermark()
-#endif
+    reportStackWatermark(stackDepth, stackSizeLongs)
 
     debug(" ")  ' blank line
     debug(" ============================================================")
@@ -696,24 +732,31 @@ PUB assertFreeSpace(freeClusters, needClusters) : bOk
 
 CON ' ---- Private helpers ----
 
-#ifdef SD_INCLUDE_STACK_REPORT
-PRI reportStackWatermark() | depth
-' Measurement builds only: print the worker-cog stack high-water mark (retained
-' across worker sessions by the driver) as a standard line parsed by
-' run_regression.sh --stack-report -- keep the format and that parser in lockstep.
-' A watermark that reaches STACK_SIZE is a saturated measurement (possible
-' overflow) and scores as a named failing test rather than a quiet number.
+PRI reportStackWatermark(depth, stackSizeLongs)
+' Print the worker-cog stack high-water mark (retained across worker sessions by the
+' driver) as a standard line parsed by run_regression.sh --stack-report -- keep the
+' format and that parser in lockstep. A watermark that reaches STACK_SIZE is a saturated
+' measurement (possible overflow) and scores as a named failing test rather than a quiet
+' number.
+'
+' A stackSizeLongs of 0 means the caller has no driver to measure -- emit nothing at all.
+' Silence is right here: a suite with no worker cog has no watermark, and printing "n/a"
+' for it would put a line in the transcript that the parser would then take as the run's
+' last watermark reading.
+'
+' No #ifdef: the values arrive as parameters now, so this costs nothing in a build that
+' has nothing to report, and a measurement build needs no special compilation to reach it.
 
-    depth := sd.reportStackDepth()
+    if stackSizeLongs == 0
+        return
     if depth < 0
-        debug("* STACK WATERMARK: n/a of ", udec_(sd.STACK_SIZE), " longs (worker never ran)")
+        debug("* STACK WATERMARK: n/a of ", udec_(stackSizeLongs), " longs (worker never ran)")
     else
-        debug("* STACK WATERMARK: ", udec_(depth), " of ", udec_(sd.STACK_SIZE), " longs")
-        if depth >= sd.STACK_SIZE
+        debug("* STACK WATERMARK: ", udec_(depth), " of ", udec_(stackSizeLongs), " longs")
+        if depth >= stackSizeLongs
             startTest(@"worker stack watermark within bounds")
             debug("  STACK FULL/OVERFLOW: watermark reached configured STACK_SIZE")
             recordFail()
-#endif
 
 PRI initIfNotAlready()
 ' Initialize test counters if not already done
