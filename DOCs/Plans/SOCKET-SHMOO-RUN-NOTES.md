@@ -22178,3 +22178,157 @@ is now the one that can, and it did not run.
 Tree clean, nothing edited, index clean. Card `$0000_0F14`, socket EDGE, reformatted 23:02Z before
 the run; suite passed and reached `END_SESSION`, so no audit taken — card state unmeasured.
 **Seven breadth arms still unrun.**
+
+---
+
+# Session 139 — bench — 2026-08-30. THE REPEAT COUNT: THREE RUNS OF ONE UNCHANGED BUILD.
+
+**Written by:** the EXECUTING agent (macOS host, P2 Edge). Brief: session 106 block, run sheet.
+**Written before reading any container response** — nothing was pending to read.
+
+⭐ **FIRST LINE, AS THE BRIEF ASKED: our pnut-ts is `v1.55.5`. The container measured on `v1.55.4`.**
+The two sides differ. `--cache-verify` IS supported here (help-flag count 1), so every compile ran
+with it and `CACHE_VERIFY=0` was never needed. **No `Object cache VERIFICATION FAILED` in any run.**
+
+## PRECONDITIONS
+
+- Scoped SHA `git log --oneline -1 -- src/ diagnostic-tests/` = **`57052c1`** — matches the brief.
+- Tree at run time: scoped paths CLEAN. HEAD `15a3b3f`. Untracked only `TEMP-NO-COMMIT/` —
+  documentation dirt, not a stop. Every sweep banner printed `Source: 57052c1`.
+- Card identity **VERIFIED before the first destructive sweep**, not assumed: `SD_card_identify`
+  read `SN:$0000_0F14`, CARD-ID `$12_ASTC_2.0_00000F14_202306`, `cardWarnings()=$00`, SPI 25 MHz,
+  `[FAT32] [P2FMTER]`. Log `tools/logs/SD_card_identify_260830-143248.log`. Socket EDGE (no
+  `--external` flag). 28 suites; `format_tests` excluded as always.
+
+## THE RESULT — THE FAILURE SET IS **NOT** STABLE. THREE RUNS, THREE DIFFERENT SETS.
+
+Same command, same binaries, no edits between. `cd tools && ./run_regression.sh`, three times.
+
+| | RUN A | RUN B | RUN C |
+|---|---|---|---|
+| started (local) | 14:33:05 | 14:55:30 | 15:19:15 |
+| total | **571 pass / 5 fail** | **561 pass / 0 fail** | **419 pass / 79 fail** |
+| failed suites | **4** | **3** | **12** |
+| wall | 902 s | 1008 s | 1749 s |
+| reformats | 2 | 2 | 3 |
+| closing audit | REPAIRS NEEDED (1) | REPAIRS NEEDED (1) | **REPAIRS NEEDED (5)** |
+
+**Set difference, stated as sets rather than prose:**
+
+```
+A = { write_integrity, multicog, cogcwd, stress }
+B = { multicog, cogcwd, stress }
+C = { register, speed, crc_diag, crc_validation, recovery, file_ops,
+      fatchain, volume, multicog, cogcwd, stress, defrag }
+
+A ∩ B ∩ C = { multicog, cogcwd, stress }          <- fail in all three
+A \ B     = { write_integrity }
+C \ (A∪B) = { register, speed, crc_diag, crc_validation, recovery,
+              file_ops, fatchain, volume, defrag }   <- NINE suites that
+                                                        passed twice, then failed
+```
+
+⛔ **AND `multicog` IS ONLY NOMINALLY COMMON — it failed in a DIFFERENT CLASS each time:**
+
+- **RUN A** — ran to completion, clean `END_SESSION`, **11 pass / 4 fail** at tests #9, #11, #13,
+  #14, cascading from #9. Sub-check values `-3` (E_BAD_RESPONSE) where `0` and `-91` were expected.
+  ⭐ **No runaway. No giant line. No `Cog0 INIT $FFF0_1BB6` re-INIT.**
+- **RUN B** — **0 / 0**, hung. Last line printed is `* Test #13`, then silence to the 129 s timeout.
+- **RUN C** — **0 / 0**, hung at 128 s.
+
+⭐ **`write_integrity` MOVED FAIL -> PASS ON AN IDENTICAL BINARY.** RUN A: Test #11 *Write/verify at
+cluster boundary*, sub-check `content verdict`, `Value: 3 (expected 0)`, `-> FAIL`, suite 12/1.
+RUN B and RUN C: the same Test #11 prints `Sub-Test Results: count=1, Pass: 1, Fail: 0`, `-> pass`,
+suite 13/0. **Nothing changed between those runs.**
+
+**`cogcwd` and `stress` are the only two that behaved identically all three times:** 0/0, ~130 s
+timeout, and both stop at the SAME point — the last line of each log is a cog launch,
+`Cog2 INIT $0000_0FA8 $0000_xxxx jump`, immediately after `* Test #1`. Silent stop, class B.
+
+⛔ **`0 fail` IN RUN B IS NOT A GREEN, AND MUST NOT BE READ AS ONE.** Three suites scored `0 / 0`
+because they never reported. **An absent counter is UNKNOWN, not passing and not failing.**
+
+## RUN C's `volume_tests` — THE EMISSION CLASS, CAUGHT WITH THE LEDGER VISIBLE
+
+`SD_RT_volume_tests` reported **39 pass / 78 fail (count-mismatch)** — and its log contains
+**ZERO `-> FAIL` lines** and **zero giant lines** (238 lines, no line over 500 chars). What it does
+contain, at the end:
+
+```
+Sub-Test Results: count=4_294_967_295, Pass: 0, Fail: 4_294_967_295
+ -> pass
+* STACK WATERMARK: n/a of 160 longs (worker never ran)
+*  BAD TEST COUNTS: 39 <> 45_871 ( 39 tests)
+* 38 Tests - Pass: 39, Fail: 78
+```
+
+Recorded, not classified: `4_294_967_295` is `$FFFF_FFFF`. **The same value appears in RUN A's
+`multicog` as an EXPECTED value** — `Value: 0 (expected 4_294_967_295)`. The verdict logic printed
+`-> pass` off a garbage counter, and the suite total `38 Tests` disagrees with both its own
+pass count and the `45_871` it compared against.
+
+## THE `* STACK WATERMARK:` LINE — THE BRIEF'S QUESTION 2, ANSWERED, PLUS AN ANOMALY
+
+✅ **Absent from `SD_RT_fifo_tests` in all three runs, exactly as designed.**
+✅ The line appears wherever a suite reached its end.
+⚠ **BUT THE VALUE IS `n/a` IN MOST SUITES THAT DEMONSTRABLY RAN THE WORKER.**
+
+| | numeric | `n/a of 160 longs (worker never ran)` | no line at all |
+|---|---|---|---|
+| RUN A | 6 | 19 | 3 (`fifo`, `cogcwd`, `stress`) |
+| RUN B | 6 | 18 | 4 |
+| RUN C | 5 | 12 | 11 (the hung suites) |
+
+**The counter-example that makes this an anomaly rather than a reading:** `SD_RT_volume_tests` prints
+`Free Space: sd.freeSpace() = 122_134_336 sectors`, mounts, unmounts and remounts — then reports
+`worker never ran`. Every distinct numeric value seen across all 51 watermark lines in three runs is
+one of exactly two: **`122 of 160`** (3 occurrences) and **`133 of 160`** (14 occurrences).
+
+⭐ **`133 of 160 longs` is 83 % of the shipping `STACK_SIZE = 160`.** Recording the number, not a
+recommendation.
+
+## CLOSING AUDITS — AND RUN C's IS A DIFFERENT ANIMAL
+
+All three ended `STATUS: REPAIRS NEEDED`, `Structural checks: 23 pass, 0 fail`, `Errors: 0`.
+
+- **RUN A** — 1 repair: `FSInfo free count wrong (says 1907818, actually 1907813)`.
+- **RUN B** — 1 repair: `FSInfo free count wrong (says 1907820, actually 1907813)`.
+- **RUN C** — **5 repairs**: FSInfo **lead** signature wrong, **structure** signature wrong,
+  **trailing** signature wrong, **backup FSInfo out of sync with the primary**, and
+  `FSInfo free count wrong (says -2146562379, actually 1907811)`.
+
+⭐ A and B differ from each other in the wrong value while agreeing on the true one. **RUN C's
+`-2146562379` is not a drifted count — it is `$8000_66B5`, and three FSInfo signatures were wrong
+alongside it.** `[OK] No lost clusters` in all three.
+
+## STATE AT HAND-BACK
+
+- Tree: scoped `src/ diagnostic-tests/` **CLEAN**, nothing staged, no source edited by this side.
+- Card `$0000_0F14`, socket EDGE, **left in RUN C's post-sweep state — FSInfo damaged, 5 repairs
+  outstanding, NOT repaired.** No fsck was run. The evidence is preserved as it stands.
+- Every artifact: `tools/logs/sweep_260830-143305.txt` (A), `sweep_260830-145530.txt` (B),
+  `sweep_260830-151915.txt` (C), plus per-suite logs and three audit logs named above.
+
+## ONE PROCESS NOTE, BECAUSE AN 11-SECOND SWEEP COULD BE MISREAD AS A RESULT
+
+My first RUN C launch died instantly: `/bin/bash: ./run_regression.sh: No such file or directory`.
+The shell cwd had been reset to the repo root by an earlier command, so the relative path missed.
+**No hardware was touched, nothing was consumed, no card state changed.** Relaunched from `tools/`
+with an absolute `cd`. Recorded because a sweep that exits in eleven seconds with exit code 0 is
+exactly the shape that gets pasted into a table as a real run.
+
+## OPEN QUESTIONS — WHAT THIS RUN DID AND DID NOT SETTLE
+
+1. ✅ **ANSWERED, AND IT IS THE MARGINALITY LIMB.** The failure set is **not** stable across repeated
+   runs of one unchanged build. Three runs gave three different sets, one suite moved fail -> pass,
+   and one suite changed failure CLASS twice. By the brief's own pre-registration: the board is a
+   marginality problem, the 8-pass/8-fail isolation split is not a fact, and **no cell on the n=1
+   board can be read** — RUN A's included.
+2. ✅ **REPRODUCED.** The emission-class failure does occur on this tree — RUN C's `volume_tests`,
+   with the corrupted ledger visible and no giant line to obscure it.
+3. ⛔ **NOT ANSWERED — and I am not equipped to answer it.** Whether any suite behaves differently
+   because `isp_rt_utilities` no longer declares the driver. The watermark `n/a` anomaly and the
+   corrupted `4_294_967_295` ledger counters both sit in that framework's blast radius, but
+   attributing them is the authoring side's call, not mine. Recorded, not classified.
+4. ⛔ **STILL OPEN, UNTOUCHED TONIGHT.** Reading A vs B for the runaway; `multicog` line 78's
+   `Cog0 INIT $FFF0_1BB6` (which did NOT appear in any of tonight's three runs).
