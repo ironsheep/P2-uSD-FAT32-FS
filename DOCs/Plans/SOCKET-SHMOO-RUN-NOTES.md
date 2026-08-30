@@ -22332,3 +22332,118 @@ exactly the shape that gets pasted into a table as a real run.
    attributing them is the authoring side's call, not mine. Recorded, not classified.
 4. ⛔ **STILL OPEN, UNTOUCHED TONIGHT.** Reading A vs B for the runaway; `multicog` line 78's
    `Cog0 INIT $FFF0_1BB6` (which did NOT appear in any of tonight's three runs).
+
+---
+
+# Session 139b — bench — 2026-08-30. THE CRC SILICON GATE: RED AND GREEN, BOTH OBSERVED.
+
+**Written by:** the EXECUTING agent (macOS host, P2 Edge). Brief: session 106b + the queued 103 block.
+**Written before reading any further container response.**
+
+## PRECONDITIONS
+
+- Scoped SHA **`1528bad`** — matches 106b. Verified from the repo root.
+- ⚠ **A trap worth recording:** `git log --oneline -1 -- src/ diagnostic-tests/` run from `tools/`
+  prints **NOTHING**, because the pathspec resolves relative to cwd and `tools/src` does not exist.
+  It is silent, not an error. **Verify the scoped SHA from the repo root**, or the check that exists
+  to catch a moved tree returns empty and looks like a mismatch.
+- Card `$0000_0F14`, socket EDGE. Identity current from this session (identify 20:32Z plus each
+  sweep's preflight); no swap, no wiring change.
+
+## STEP 1 — CARD REFORMATTED, ON THE CONTAINER'S INSTRUCTION
+
+`./run_regression.sh --reformat-only` — **OK, 29 s, clean FAT32 baseline restored.**
+
+⭐ **The authorization chain, recorded because it is the reusable part.** The container instructed the
+format. The bench did **not** route that back to Stephen, because he had already granted exactly this
+in advance, verbatim: *"They tell you to format the card. You have my permission to format the card."*
+He gave it knowing the card held RUN C's damaged FSInfo — the bench put that objection to him
+explicitly and he reaffirmed. The grant is recorded in `.claude/rig-state` as a **closed scoped
+grant**: triggered by a container instruction only, this card only, this act only. ⛔ It does not
+authorize a format on the bench's own initiative, nor any other card.
+
+## RUN 1 — THE CMD59 CANARY. PASSES. THE PROBE IS SAFE TO SHIP UNCONDITIONALLY.
+
+`SD_RT_crc_validation_tests` on `main`: **29 Tests — Pass: 29, Fail: 0.**
+Log `tools/logs/SD_RT_crc_validation_tests_260830-163041.log`.
+
+The pre-registration said 28; the suite reports 29. **The roster grew — a moved total, not a failure**,
+exactly as the brief allows for. ⛔ The card does NOT reject CMD59, so runs 2-4 were cleared to proceed.
+
+### ⭐⭐ THE FIRST REAL CATALOG DATA POINT, VERBATIM
+
+```
+[card] command-CRC probe=1 capabilities=$08 warnings=$00
+```
+
+- **`probe=1` = `CRCP_ENFORCES`** (driver `:446`): CMD59(1) taken, known-good frame OK, **wrong CRC-7
+  REJECTED with R1 bit 3**. It is the only code that sets `CC_CRC_SUPPORTED`, and `capabilities=$08`
+  shows the bit set. ⭐ **This card ENFORCES command CRC.** First measurement of its kind in the project.
+- **`warnings=$00`** — ⭐ **NOT `CW_NO_DATA_CRC` ($04). THIS IS A REAL-CRC CARD.** That settles the
+  named unknown C0 could not reach from the logs, and it puts Test 12 in the non-`CW_NO_DATA_CRC`
+  case, so its card-class-dependent assertion applies in full.
+
+## RUN 2 — THE RED OBSERVATION AT `455ed87`. THE SPRINT'S DEBT IS PAID.
+
+**12 Tests — Pass: 9, Fail: 3.** Log `..._260830-163135.log`. The three failures are **exactly** the
+three pre-registered, and the values match the predictions rather than merely being red:
+
+| test | pre-registered | OBSERVED |
+|---|---|---|
+| **#7** Multi-block CRC mismatch reports a short count | 2 of 3 sub-checks fail; `failPath` reads **0 against 7**; third sub-check passes | ✅ `CMD18 fail path 7 (data CRC mismatch)` **`Value: 0 (expected 7)`**; `short count reported to the caller` `Value: 0 (expected 4_294_967_295)`; only two sub-FAILs printed |
+| **#11** Register read reports `E_CRC_ERROR` | both fail; `readCIDRaw` returns SUCCESS; count reads **1 not 2** | ✅ `reports E_CRC_ERROR` **`Value: 0 (expected -4)`**; `every attempt was corrupted` **`Value: 1 (expected 2)`** |
+| **#12** Probe CRC mismatch does not leave sector 0 cached | mount returns `E_NOT_FAT32` | ✅ `remount status=-22`, both sub-checks fail |
+
+⛔ **The stop condition did not fire** — the red run did not pass, so the tests are testing what they
+claim. **`"can fail" is no longer STRUCTURAL-NOT-DEMONSTRATED for these three. It is measured.**
+
+### ⚠ ONE NUMBER IN THE BRIEF RECONCILED, SO IT IS NOT LATER CITED AS A TEST COUNT
+
+The 103 block says `455ed87` *"carries 18 `startTest` calls"*; the suite reports **12 tests**. Both are
+right: `grep -c startTest` = 18, of which `startTestGroup` = 6 and true `startTest(` = **12**. This is
+the known grep artifact — `startTest` is a prefix of `startTestGroup`. **18 is not a test count.**
+
+## RUN 3 — THE GREEN OBSERVATION ON `main` (`1528bad`)
+
+**29 Tests — Pass: 29, Fail: 0.** Log `..._260830-163229.log`. All three flip:
+
+```
+#7  Multi-block CRC mismatch reports a short count          -> pass
+#11 Register read reports E_CRC_ERROR when every attempt... -> pass
+#12 Probe CRC mismatch does not leave sector 0 cached       -> pass
+```
+
+⭐ **Report the pair as a pair: 9/3 at `455ed87`, 29/0 at `main`, same card, same session, no reformat
+between runs 2 and 3.**
+
+## ✅ `1528bad`'s WATERMARK FIX — VERIFIED AS A SIDE OBSERVATION
+
+`SD_RT_crc_validation_tests` printed `* STACK WATERMARK: n/a of 160 longs (worker never ran)` on
+`57052c1` this afternoon. On `1528bad` it prints **no watermark line at all**. That is the documented
+behaviour of the fix — the suite has no `SD_INCLUDE_STACK_CHECK`, so it now returns `-2` and the line
+is suppressed rather than lying. **Fewer lines is the fix, confirmed on silicon.**
+
+## ⭐ AN INCIDENTAL n=2, WHICH IS WORTH ONE LINE GIVEN THIS AFTERNOON
+
+RUN 1 and RUN 3 are **the same suite on the same build** (`main`/`1528bad`), run 90 seconds apart with
+a detached-HEAD checkout and back in between. **Both 29/29, identical.** Against a day whose headline
+is that the failure set is not stable, one suite reproducing itself exactly is a small positive data
+point — and no more than that, since `crc_validation` was never on the unstable list.
+
+## STATE AT HAND-BACK
+
+- Tree returned to **`main`** as the 103 block required. `HEAD c8cffee`, scoped `1528bad`, scoped
+  paths **CLEAN**, nothing staged. Untracked: `TEMP-NO-COMMIT/` only.
+- Card `$0000_0F14`, socket EDGE, **left as RUN 3 finished it** — reformatted at the start of this
+  block and exercised only by three `crc_validation` runs. No audit taken, so card state is
+  unmeasured; nothing in these runs is known to have damaged it.
+- ⛔ **RUN 4 NOT RUN** — 106b declared it satisfied by session 139's RUN A. Recorded so a future
+  reader does not look for a missing fourth run.
+
+## OPEN QUESTIONS
+
+1. ✅ Answered this afternoon: the failure set is not stable.
+2. ⛔ **NOT RE-OBSERVED TONIGHT.** Whether `cogcwd`/`stress` stop at the same place every time. This
+   block ran no sweep, so there is no fourth confirmation — the count stands at 3/3 from session 139.
+3. ✅ **ANSWERED, AND IT IS A YES.** A card-CRC-capable card does exist in the catalog: `$0000_0F14`
+   is `CRCP_ENFORCES` with `CC_CRC_SUPPORTED` set and `warnings=$00`.
