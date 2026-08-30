@@ -22306,7 +22306,7 @@ alongside it.** `[OK] No lost clusters` in all three.
 - Tree: scoped `src/ diagnostic-tests/` **CLEAN**, nothing staged, no source edited by this side.
 - Card `$0000_0F14`, socket EDGE, **left in RUN C's post-sweep state — FSInfo damaged, 5 repairs
   outstanding, NOT repaired.** No fsck was run. The evidence is preserved as it stands.
-- Every artifact: `tools/logs/sweep_260830-143305.txt` (A), `sweep_260830-145530.txt` (B),
+- Every artifact: `tools/logs/sweep_260830-143305.txt` (A), `sweep_260830-145509.txt` (B),
   `sweep_260830-151915.txt` (C), plus per-suite logs and three audit logs named above.
 
 ## ONE PROCESS NOTE, BECAUSE AN 11-SECOND SWEEP COULD BE MISREAD AS A RESULT
