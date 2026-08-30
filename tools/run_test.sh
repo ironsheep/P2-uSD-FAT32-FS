@@ -62,8 +62,11 @@ usage() {
     echo "               Default (no flag): P2 Edge onboard SD slot."
     echo "  -D <sym>   - Pass -D <sym> through to pnut-ts (repeatable)"
     echo "  --cache-verify - Compile twice, cached and uncached, and FAIL if they differ."
-    echo "                   Slower. Use it on any target that reaches the driver by"
-    echo "                   two paths -- see the note at CACHE_VERIFY below."
+    echo "                   *** ON BY DEFAULT *** while pnut-ts v1.55.4 has a live cache"
+    echo "                   defect (reported 2026-08-30). Costs a few seconds per test and"
+    echo "                   guarantees no unreproducible image reaches the card."
+    echo "                   Opt out for one run with: CACHE_VERIFY=0 ./run_test.sh ..."
+    echo "                   See the note at the CACHE_FLAGS block below."
     echo "  --stack-report - Compile with -D SD_INCLUDE_STACK_REPORT (measurement build:"
     echo "               enlarged worker stack + per-suite watermark line; see the"
     echo "               STACK_SIZE CON in the driver)"
@@ -88,7 +91,9 @@ shift
 
 TIMEOUT_SECS="60"
 PIN_DEFINE_FLAG=""
-CACHE_VERIFY=0
+# DEFAULT ON as of 2026-08-30 -- see the note at the CACHE_FLAGS block below.
+# Set CACHE_VERIFY=0 in the environment to opt out for a single run.
+CACHE_VERIFY=${CACHE_VERIFY:-1}
 STACK_DEFINE_FLAG=""
 EXTRA_DEFINE_FLAGS=""
 
@@ -194,27 +199,46 @@ DEMO_PATH="$(_relpath "$PROJECT_ROOT/src/DEMO" "$TEST_DIR")/"
 REGTEST_PATH="$(_relpath "$PROJECT_ROOT/src/regression-tests" "$TEST_DIR")/"
 CACHE_DIR="$PROJECT_ROOT/.pnut-cache"
 # Cache toggle: set USE_CACHE=0 to disable pnut-ts object cache. Default: enabled.
-# *** WHY --cache-verify EXISTS AND WHEN TO REACH FOR IT. ***
-# pnut-ts v1.55.4 fixed a cache bug that was SILENT and whose exposure pattern is
-# exactly this project's. Under --cache, an edit two or more levels down left the
-# levels above it cached; a driver reached BOTH directly AND through another object
-# could have one copy rebuilt and the other left stale. Because identical objects
-# are merged by comparing COMPILED contents, the two copies then failed to merge --
-# and micro_sd_fat32_fs is a DAT singleton, so that means SEPARATE LOCK, SEPARATE
-# STATE, SEPARATE COG HANDLE, with nothing reporting it.
 #
-# The targets that reach the driver by two paths:
-#     src/regression-tests/SD_RT_format_tests.spin2   (via isp_format_utility)
-#     diagnostic-tests/SD_diag_fsck_window_test.spin2 (via isp_fsck_utility)
-#     diagnostic-tests/SD_fsck_pass4_verify.spin2     (via isp_fsck_utility)
-#     src/DEMO/SD_demo_shell.spin2                    (via both)
-#     ANY suite built with --stack-report -- isp_rt_utilities declares the driver
-#     under SD_INCLUDE_STACK_REPORT, and its own comment asserts the singleton is
-#     shared. That assertion is what the bug broke.
+# *** --cache-verify IS ON BY DEFAULT HERE, AND THAT IS DELIBERATE (2026-08-30). ***
 #
-# v1.55.4 fixes it and discards any older cache on upgrade, so this is a GUARD, not
-# a workaround. Use it when a cached result looks wrong, and on the list above after
-# a driver edit.
+# It compiles twice -- once served by the cache, once clean -- and FAILS if the two
+# differ, so a binary that the cache alone would have produced can never be downloaded.
+# On failure pnut-ts exits 1 and leaves NO .bin on disk, which is the behaviour we want:
+# fail before the card, not on it.
+#
+# WHY IT IS ON. An earlier version of this comment asserted that v1.55.4 "fixes it and
+# discards any older cache on upgrade, so this is a GUARD, not a workaround." *** THAT
+# ASSERTION IS FALSE. *** On 2026-08-30 we reproduced a live cache defect in v1.55.4
+# itself: a cache hit emitted a child object's CODE while dropping its DEBUG data, and
+# renumbered the debug table of OTHER, UNRELATED objects in the same image. Reported
+# upstream with a two-file reproducer; a fix is expected in the next release. Until we
+# are running that release, every binary that reaches hardware is verified.
+#
+# WHY IT IS NOT SCOPED TO A LIST OF KNOWN-BAD TARGETS. The comment this replaces carried
+# exactly such a list -- five hand-curated paths "that reach the driver by two paths."
+# Two things were wrong with it. First, the shapes it named have since been designed away
+# (isp_rt_utilities no longer declares the driver), while the defect did NOT go away: it
+# merely stopped changing the binary's SIZE, so a list built from yesterday's shapes would
+# now be pointing at the wrong files. Second, and more important, it is the same failure
+# mode as tools/check_single_driver.sh -- a gate whose scope is hand-maintained certifies
+# only history, goes green forever as the tree moves underneath it, and READS as protection
+# while covering less and less. The thing being compiled is the target. There is no list.
+#
+# WHAT IT COSTS. Measured 2026-08-30 over six suites, cold: cache 29s, no-cache 48s,
+# cache-verify 78s -- about +8s per file over a cached build, +5s over an uncached one.
+# run_test.sh compiles one file per launch, so this is a few seconds per test and roughly
+# four minutes on a full 28-suite sweep. That is a fair price for never downloading an
+# image the compiler cannot reproduce.
+#
+# TO OPT OUT for one run: CACHE_VERIFY=0 ./run_test.sh ...   (or USE_CACHE=0 for no cache
+# at all, which is also safe -- an uncached build has nothing to reuse and so cannot be
+# poisoned; it simply does not tell you whether the cache is still broken).
+#
+# *** WHEN THE NEW COMPILER LANDS: *** re-run the reproducer in
+# TEMP-NO-COMMIT/pnut-ts-cache-defect-2026-08-30.zip before deciding to turn this off, and
+# note that the second signature has IDENTICAL sizes -- only a byte compare sees it, which
+# is precisely what --cache-verify does and what a size check does not.
 if [[ "$CACHE_VERIFY" == "1" ]]; then
     CACHE_FLAGS="--cache-verify --cache-dir $CACHE_DIR"
 elif [[ "$USE_CACHE" == "0" ]]; then
