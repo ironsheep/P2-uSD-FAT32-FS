@@ -22534,3 +22534,191 @@ Report the two stack columns and the two "deepest" lines under the table.
 - Card `$0000_0F14`, socket EDGE, left as the bench's session 139b runs finished it. ⚠ The first
   sweep will reformat it before suite 1 regardless.
 - ⛔ Nothing here has run on hardware. Every claim above is a compile-time and source claim.
+
+---
+
+# Session 139c — bench — 2026-08-30. SESSION 107 BLOCK: C10 UNDISCRIMINATED, cogcwd UNHUNG, stress MEASURED, THEN THE RIG WENT DOWN.
+
+**Written by:** the EXECUTING agent (macOS host, P2 Edge). Brief: the session-107 container block.
+**Written before reading any container response.**
+
+## ⛔ FIRST, A CUSTODY PROBLEM, BECAUSE IT WILL BITE THE NEXT BENCH SESSION
+
+**The session-107 brief was published into THIS FILE — the observation log — not into
+`DOCs/Plans/ROUND-16-RUN-SHEET.md`.** Per `CUSTODY_MAP` this document is `owner: executing`, and
+central section 9 says the authoring agent *"reads it and does not rewrite it."* Two live costs, and
+neither is stylistic:
+
+1. **The run sheet's own stated rule now points at finished work.** It says *"THERE IS EXACTLY ONE
+   LIVE ENTRY POINT: THE NEWEST `Container hand-back` BLOCK"*, and that is still **session 106b**,
+   which is COMPLETE. A fresh bench session obeying the sheet correctly would re-run the 103 block.
+   That is precisely the *"stale imperative outranks a correct one"* failure the section-8 gate exists
+   to prevent, and the sheet has caught this same class four times before.
+2. **This log is append-only and never pruned**; the run sheet is pruned and re-cut. A transient
+   brief filed here is permanent, and it now collides with an existing
+   `# Session 107 — bench — 2026-08-28` heading two thousand lines above. **Two different "Session
+   107" blocks, different authors, different days, one document.**
+
+⭐ **I executed the brief rather than bouncing the baton**, because it was complete and followable and
+a crossing is expensive; the location is the defect, not the content. ⛔ **I did not fix it** — the
+run sheet is the authoring side's document and this is not mine to edit.
+
+## PRECONDITIONS
+
+Scoped SHA **`eee9d93`** (verified from the repo root — see the cwd trap in session 139b). Driver
+`10d6de4`, roster `eee9d93`, scoped paths clean. Card `$0000_0F14`, socket EDGE, identity current.
+
+## ⛔ STEP 1 — C10 RED/GREEN: **HARD STOP.** THE PAIR DOES NOT DISCRIMINATE.
+
+| limb | build | cog the body ran on | result |
+|---|---|---|---|
+| RED | `307b47c` | **Cog0** | 39 tests, **37 pass / 2 fail** — #37, #38 |
+| GREEN | `main` `eee9d93` | **Cog1** | 39 tests, **37 pass / 2 fail** — #37, #38 |
+
+The brief pre-registered *"Then the same suite on main. All three green."* **It is not green.** By the
+brief's own logic — *"If the red run PASSES ... the tests cannot fail and prove nothing"* — the mirror
+case holds: both limbs fail at the same place, so the pair proves nothing about the C10 contract.
+
+⭐ **THE ROOT SUB-CHECK IS THE SAME IN BOTH, AND IT IS A PRECONDITION, NOT THE CONTRACT:**
+
+```
+Sub-Test: write injection actually fired
+Value: 0 (expected 4_294_967_295)
+```
+
+**The injection never fires.** Everything downstream of it is therefore untested rather than failing.
+✅ The control, Test #39 *"A reused handle slot does not inherit the failure"*, **PASSES in both**, as
+the brief required.
+
+⚠ **The predicted sub-check names are NOT stale — I checked the source at both commits.** *"close does
+NOT report success"*, *"close reports the first failure"* and *"close still reports the FIRST
+failure"* each appear exactly once in the suite at `307b47c` AND at `main`. They did not fail; they
+were not reached. The sub-checks that DID fail were not predicted:
+
+- **#37** — `write injection actually fired` (0 vs `4_294_967_295`); `the failure reached THIS handle` (0 vs -7)
+- **#38** — `write injection actually fired` (0 vs `4_294_967_295`); `handleError reports the LAST call, which was clean` (**-7 vs 0**); and at RED only, `close still reports the FIRST failure` (0 vs -7)
+
+⭐ **ONE THING DID CHANGE BETWEEN THE LIMBS:** `close still reports the FIRST failure` fails at RED and
+is **absent from the GREEN failures**. That is consistent with the fix working — but see below, because
+it cannot be attributed.
+
+## ⛔⛔ THE TWO LIMBS ARE NOT A CONTROLLED PAIR, AND THIS IS THE METHODOLOGICAL FINDING
+
+`eee9d93` moved every suite body onto a launched cog. So **RED ran its body on Cog0 and GREEN ran its
+body on Cog1** — different cog, different hub layout. On the day whose headline finding is that
+**layout alone relocates and removes these failures** (session 139, three runs three sets), a red/green
+pair whose two limbs differ in cog AND layout AND driver cannot attribute a flipped sub-check to the
+fix. ⛔ **Recorded as a defect in the experiment's construction, not in the code.** Deciding what to do
+about it is the container's.
+
+## ⭐ STEP 2a — `cogcwd` NO LONGER HANGS. THE DETERMINISTIC SIGNATURE IS GONE.
+
+**5 Tests — Pass: 3, Fail: 2**, complete in **~3 seconds**, reached `END_SESSION`.
+Earlier today it hung **3 of 3** at ~130 s, stopping right after `* Test #1`.
+
+- Failures: **#4** *CWD survives repeated file operations*, **#5** *CWD isolation when worker resets to
+  root*. Sub-checks `main CWD intact`, `worker CWD intact`, `main CWD unaffected`, all `0` vs
+  `4_294_967_295`. Also `WARNING: unmount() returned -7`.
+- `* SUITE STACK WATERMARK: 80 of 1_024 longs`; `* STACK WATERMARK: 133 of 160 longs`.
+- ⛔ **ZERO `* SUITE STACK: t=Ns depth=N` lines** — not an instrument failure: the suite finished
+  before the first 5 s tick. **The progress measurement the brief wanted could not be taken here
+  because the phenomenon vanished.**
+
+## ⭐⭐ STEP 2b — `stress` STILL HANGS, AND THE MEASUREMENT WAS TAKEN. IT IS NOT A STACK PROBLEM.
+
+```
+* SUITE STACK: t=5s  depth=59
+* SUITE STACK: t=10s depth=59
+```
+
+**Depth SITS STILL at 59 of 1_024. It does not climb.** No `SUITE STACK GUARD BROKEN`, no
+`SUITE COG: launch FAILED`. ⭐ **Suite-cog stack overflow is EXCLUDED for `stress`** — the brief's
+*"equally worth knowing"* limb, and the first direct measurement either way.
+
+⛔ **AND THE OBSERVER STOPPED TOO — THIS IS A WHOLE-CHIP STALL, NOT A SUITE-COG HANG.** Last emission
+is Cog1's `* Geometry: secPerClus = 64 ...` at 17:41:56.805. The observer on Cog0 should have kept
+ticking every 5 s to the 60 s timeout and emitted **nothing further**. Both cogs went silent together.
+⚠ The hang point also MOVED: it is now **before** `* Test #1` prints, where earlier today it was after.
+
+## ⛔⛔⛔ STEP 3 — THE SWEEP NEVER RAN. THE RIG WENT DOWN AT ITS OWN PREFLIGHT.
+
+`[card] identify FAILED`, `run_test.sh exit code: 3`. Phase 1 compiled **28 pass / 0 fail** and 15
+consumer programs; Phase 2 died on the first hardware step. **No sweep result exists — do not look for
+one.**
+
+### The wedge, captured before any recovery
+
+**Two identify runs, 2 of 2 degraded, both hung before `END_SESSION`. Deterministic as a wedge,
+NON-deterministic in how it corrupts:**
+
+| run | what came back |
+|---|---|
+| 17:46Z | `L2: Class ~, U~, V~, SPI ~ MHz` — **4 non-text CONTROL BYTES** (run_test.sh sanitized them 1:1 and said so). `L3: CSD claims TRAN_SPEED = 7 MHz` — **the same card read 25 MHz at 16:32 today.** `ACMD13 unavailable`. No `CARD-ID`, no `CATALOG-CARD`. |
+| 17:48Z | `L2: Class 0_000_000_000_000_...` — a **DECIMAL RUNAWAY**, 153 chars. Nothing after it. |
+
+⭐ **BOTH runs read the PSN CORRECTLY** (`SN:$0000_0F14`), so the card was addressable throughout.
+
+⭐⭐ **THE RUNAWAY IS NOT CONFINED TO THE REGRESSION SUITES.** It reproduced in `SD_card_identify` — a
+small, **read-only standalone utility with no test framework in it**. Every prior sighting was inside a
+suite. **This materially widens the blast radius**, and it happened on the day the instrumentation work
+was aimed at the suites.
+
+### ⛔ NO RECOVERY WAS ATTEMPTED BY THE BENCH
+
+No power cycle, no reseat, no format, no fsck. Central 4.5 makes an unplanned intervention a hard stop,
+and the overlay says a wedge reappearing is **issue #3240's signature and IS the finding**.
+
+### ⭐ THEN STEPHEN POWER-CYCLED — AND IT FIXED THE CORRUPTION BUT **NOT** THE HANG
+
+He offered it unprompted; the bench accepted and asked for it. Post-power-cycle identify:
+
+```
+L1: Gigastone OEM ASTC SDXC 58GB [FAT32] SD 6.x rev2.0 SN:$0000_0F14 2023/06   <- clean
+L2: Class 10, U3, V30, SPI 25 MHz  [P2FMTER]                                   <- CLEAN. No control bytes, no runaway.
+L3: CSD claims TRAN_SPEED = 25 MHz; cardWarnings() = $00                       <- back to 25 MHz
+   SILICON-KEY: $12_ASTC_2.0                                                   <- present
+   <<< NOTHING FURTHER. No CARD-ID. No CATALOG-CARD. TIMEOUT AT 60 s. >>>
+```
+
+⭐ **So the power cycle cured the DATA and left the HANG.** The card's own answers are all correct
+again; the utility still never finishes.
+
+### ⭐⭐ THE DISCRIMINATOR, AND IT IS WHY THIS IS HANDED BACK
+
+**`src/UTILS/SD_card_identify.spin2` DID NOT CHANGE.** Diffing its whole dependency surface between the
+GOOD 16:32 run (`c8cffee`, utility completed in 2 s with `CATALOG-CARD` and `END_SESSION`) and now
+(`eee9d93`), the only file that moved is:
+
+```
+src/micro_sd_fat32_fs.spin2 | 128 ++++++++-----  (101 insertions, 27 deletions)
+```
+
+⚠ **And the hang sits between two ADJACENT format calls with NO SD ACCESS BETWEEN THEM** —
+`SD_card_identify.spin2:235` emits `SILICON-KEY` and `:239` builds `CARD-ID`; both are
+`fmt.sFormatStr4` into `keyBuf`. **An unchanged read-only utility, hanging in pure string formatting,
+with only the driver changed underneath it.**
+
+⛔ **Recorded, NOT classified.** Whether that points at `10d6de4`, at layout, or at something else is
+the authoring side's call and I am not equipped to make it. **Stephen's instruction was explicit:**
+*"if powercycle (done) doesn't fix then handback and let container see if the code is correct."*
+It did not fix it. Handing back.
+
+## STATE AT HAND-BACK
+
+- Tree on **`main`**, HEAD `eee9d93`, scoped clean, nothing staged, no source edited by this side.
+- Board **power-cycled** by Stephen at ~17:50 local. Card `$0000_0F14` still seated, socket EDGE.
+- ⛔ **Card on-disk state UNMEASURED and UNTRUSTWORTHY**: the aborted sweep reformatted nothing, but
+  `cogcwd` ran to completion with `unmount() returned -7`, and `stress` stalled mid-run. **No audit
+  was taken** — the rig could not complete an identify, let alone an audit.
+- ⛔ **Owed and not run: the full sweep.** It is step 3 of the brief and it never reached suite 1.
+
+## OPEN QUESTIONS
+
+1. ⛔ **NEW, AND IT IS THE ONE THAT MATTERS.** Why does an **unchanged, read-only** utility hang
+   between two adjacent string-format calls when only the driver moved beneath it?
+2. ⛔ **`stress`'s stall takes the OBSERVER with it.** A watcher on its own cog going silent alongside
+   the watched body is not explained by anything on the board.
+3. ✅ **Answered, and the answer is no:** `cogcwd` and `stress` do NOT stop at the same place every
+   time. `cogcwd` no longer stops at all; `stress` moved its stop point earlier.
+4. ⛔ **The C10 contract is UNPROVEN** — not failed, unproven. The injection never fired at either
+   commit.
