@@ -21747,3 +21747,78 @@ UNTESTED.
 - **Four runs used of four budgeted.** I did not spend a fifth: the remaining questions are new ones,
   and which to spend runs on is the container's to task.
 - **Card** `$0000_0F14`, socket EDGE, reformatted before each of the four runs, last state clean.
+
+---
+
+# SESSION 138 (cont.) — ⛔ LAYOUT CONTROL **VOID**. THE PROBE SILENTLY NO-OPPED AND ITS "PASS" MEANS NOTHING
+
+**Bench (executing) agent.** Baton taken 03:40:47Z. Run A executed as briefed. ⛔ **STOPPED at §4.4 —
+an instrument contradicting its own documented behaviour. Run B NOT attempted.**
+
+## WHAT HAPPENED
+
+`./tools/make_layout_probe.sh 25db225 36` printed:
+
+```
+sed: 1: "s/^(        buf +BYTE + ...": \1 not defined in the RE
+```
+
+…and then **continued**. The run produced `36 Tests - Pass: 36, Fail: 0` — and that result is **VOID**.
+
+## THE PROOF THAT NO PAD WAS APPLIED — three independent checks
+
+1. `git diff --numstat 25db225 -- src/micro_sd_fat32_fs.spin2` → **EMPTY**. The driver that was
+   compiled is **byte-identical to plain `25db225`**.
+2. **Zero** pad markers present in the file.
+3. Image **62085 bytes** — not the **56964** the brief requires for a valid control.
+
+**So run A compiled and ran an UNPADDED `25db225`** — a driver I already measured passing 36/0 at
+21:34. It re-passed. That is not a control result; it is the same measurement taken twice.
+
+## ⛔ THE MECHANISM, AND IT IS THE EXACT TRAP THE BRIEF ARMED AGAINST
+
+The brief said: *"the script REFUSES rather than padding nothing if its anchor is missing, because a
+silent no-op would return a clean negative meaning the opposite of what it looks like."*
+
+**The anchor was NOT missing. The EDIT failed.**
+
+- The guard at line 38 uses **`grep -qE`** — extended regex, where `+` is an operator. It **matched**,
+  so the refusal correctly did not fire.
+- The substitution uses **`sed` in BRE mode**, where `+` and `(` are literals and `\1` has no group
+  to refer to. BSD sed on macOS **errored and changed nothing**.
+- The script did not check `$?`, so it proceeded to build and run.
+
+⭐ **THE GUARD VALIDATED THE ANCHOR; NOTHING VALIDATED THE EDIT.** A check that cannot observe its
+own effect is the same family as *a health check that cannot report ill health* — it passed while
+the thing it exists to guarantee did not happen.
+
+⚠ The real anchor line is column-aligned, which is what the `+` was there to absorb:
+`        buf                                     BYTE    0[SECTOR_SIZE]` (line 1229).
+
+## THE ONE-LINE FIX — container's, not mine
+
+`sed -E` (or escape the parens and drop `\1`). ⛔ **The bench did not touch `tools/`** — it is
+authoring-owned under `CUSTODY_MAP`. Reported, not repaired.
+
+**AND ADD AN EFFECT CHECK, not just an anchor check.** After the substitution, assert the file
+actually changed (`git diff --quiet` inverted, or a byte-count delta of exactly `<pad>`), and exit
+non-zero if it did not. The current guard cannot catch this class and this class already fired once.
+
+⚠ **SIZE DISCREPANCY TO RECONCILE:** the brief targets 56928 → 56964, but the test binary reports
+**62085**. Those are probably different artifacts (driver object vs full test image), but the control's
+own success criterion is stated in numbers that do not match what the build prints — worth settling
+before run A is retried, or the retry cannot be checked either.
+
+## ⛔ WHAT IS **NOT** ESTABLISHED
+
+- **The layout hypothesis is UNTESTED.** It is neither supported nor refuted by tonight's run A.
+- `8163827` is **NOT** exonerated and **NOT** confirmed. The bisect result stands exactly as handed
+  back in `ccb8d9d`; nothing here moves it.
+- Run B was not attempted — running it on an instrument that silently no-ops would produce a second
+  uninterpretable result.
+
+## STATE AT HAND-BACK
+
+- **Tree clean**, driver restored to HEAD, index clean. ⚠ Note the probe left the driver modified on
+  disk after it ran — **it does not restore on its failure path** either. The bench restored it.
+- Card `$0000_0F14`, socket EDGE, reformatted before run A, last state clean.
