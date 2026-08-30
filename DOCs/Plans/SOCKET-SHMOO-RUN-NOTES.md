@@ -21567,3 +21567,115 @@ would have been inventing method, and it is the container's to author.
   17 failed suites and a closing audit needing repairs.
 - **Hardware:** card `$0000_0F14` seated, socket **EDGE**, wires untouched. ⛔ **Card is UNHEALTHY** —
   4 repairs outstanding, deliberately not repaired.
+
+---
+
+# SESSION 138 (cont.) — THE ISOLATION PASS. 17 SUITES, AND 17 FAILURES RESOLVE TO **FOUR SIGNATURES**
+
+**Bench (executing) agent.** Baton taken 02:30:56Z. Gate verified `c8d740f`. **The container's
+"tests only, no driver change" claim was re-verified, not relayed:** `git diff --numstat 8163827 HEAD
+-- src/micro_sd_fat32_fs.spin2` is EMPTY, so nothing from STEP 2 or STEP 3 is invalidated.
+
+Method as briefed: **format → run → audit, per suite, 17 times, fixing nothing.** Per-suite derived
+caps used exactly as specified.
+
+## ✅ THE CONTROL PASSED FIRST
+
+`crc_validation` **29 pass / 0 fail** in 6 s, audit CLEAN. Tests 28 and 29 — the two the container
+repaired in `c8d740f` — are green. The repair is validated, so everything after it stands.
+
+## THE TABLE — 8 fail standalone, 9 clean
+
+| # | suite | standalone | wall | audit after |
+|---|---|---|---|---|
+| 1 | `crc_validation` | ✅ 29/0 **control** | 6 s | CLEAN |
+| 2 | `mount` | ⚠ 45/0 clean standalone, **unresolved in sweep** | 56 s | CLEAN |
+| 3 | `read_write` | ⚠ 49/0 clean standalone, **unresolved in sweep** | 45 s | CLEAN |
+| 4 | `multiblock` | ⚠ 7/0 clean standalone, **unresolved in sweep** | 2 s | CLEAN |
+| 5 | `error_injection` | ⛔ TIMEOUT | 90 s | ⛔ 3 lost clusters |
+| 6 | `cogcwd` | ⛔ TIMEOUT | **300 s** | ⛔ 3 lost + FSInfo |
+| 7 | `speed` | ⚠ 21/0 clean standalone | 13 s | CLEAN |
+| 8 | `write_integrity` | ⛔ TIMEOUT | 30 s | CLEAN |
+| 9 | `seek` | ⚠ 38/0 clean standalone | 12 s | CLEAN |
+| 10 | `volume` | ⛔ TIMEOUT | 105 s | ⛔ 1 repair |
+| 11 | `subdir_ops` | ⚠ 18/0 clean standalone | 2 s | CLEAN |
+| 12 | `directory` | ⛔ TIMEOUT | 120 s | ⛔ FSInfo |
+| 13 | `multicog` | ⛔ TIMEOUT | 120 s | ⛔ 1 repair |
+| 14 | `timestamp` | ⛔ TIMEOUT | 30 s | ⛔ FSInfo |
+| 15 | `stress` | ⛔ TIMEOUT | 30 s | CLEAN |
+| 16 | `async` | ⚠ 13/0 clean standalone | 3 s | CLEAN |
+| 17 | `defrag` | ⚠ 14/0 clean standalone | 39 s | CLEAN |
+
+⛔ **Every pass is recorded `clean standalone, unresolved in sweep`. None is recorded as fixed.**
+
+## ⭐⭐ FOUR SIGNATURES — the point of the pass
+
+Classified by a **dispatched evaluator** reading all eight transcripts in full, blind to the source.
+**Its key citations were re-verified by hand before being repeated here** (§5a verify-don't-relay).
+
+### A-decimal — runaway numeric emission. ALIVE and emitting, never stops
+- `error_injection` **:188**, test #27 *"A write failure mid-request returns a partial count"* →
+  `Sub-Test Results: count=0_000_000_..._0`
+- `volume` **:81**, test #11 *"volumeLabel() unchanged across group"* →
+  `label still the 11-char test value: 1_000_000_000_000_005_00j_000_000_..._0`
+  ⭐ **VERIFIED: the stray non-digit is a `j`.** Same shape as `mount`'s `00X` in the sweep.
+
+### A-binary — raw bytes to the debug port. Same "printing as it dies" family, different payload
+- `multicog` **:79**, test #8 *"Launch workers for concurrent file reads"* — a **1450-character**
+  line of `~` (harness-substituted control bytes); footer at **:85** says **1387 non-text control
+  bytes** replaced, offsets preserved.
+- ⭐ **VERIFIED AND IT IS THE STANDOUT: `multicog:78` is `Cog0  INIT $FFF0_1BB6 $0000_0000 load`** —
+  a **Cog0 re-INIT at an implausible address**, immediately before the garbage. The evaluator
+  correctly refused to force this into A-decimal and flagged that the payload is high-entropy binary,
+  not digit groups. ⛔ Recorded as an observation. Not diagnosed.
+
+### B — clean silent stop. Last line is complete and ordinary; nothing follows
+- `cogcwd` **:54**, test #4 *"CWD survives repeated file operations"*, last line a `Cog2 INIT`
+- `write_integrity` **:69**, test #11 *"Write/verify at cluster boundary"* (announcement only)
+- `timestamp` **:43**, test #4 *"Timestamp fields are valid ranges"* (announcement only)
+
+### C — ⭐ A THIRD SIGNATURE NOBODY POSITED: frozen mid-verdict, "dangling arrow"
+- `directory` **:36**, test #1 — `newDirectory(): 0` then `Cog0     -> ` and **nothing**. 98 s of
+  silence to the cap.
+- `stress` **:56**, test #2 — `Value: 0 (expected 4_294_967_295)` then `Cog0     -> ` and nothing.
+- ⭐ **VERIFIED with `cat -e`: both lines truly end `-> $`.** The arrow is emitted; the verdict word
+  never is. **The suite froze mid-print, not between prints** — which is a different mechanism from
+  B, and the two instances are identical in shape. This category did not exist before this pass.
+
+## ⭐ WHAT THE PASS SETTLED
+
+1. **OQ4 — `cogcwd` is NOT slow, it is HUNG.** 300 s, two and a half times its old cut-off,
+   exhausted. The "511 passes means slow" hypothesis is **DEAD**. It stops at test #4 after a Cog2
+   INIT and emits nothing further.
+2. **OQ3 — six suites damage the card**: `error_injection` (3 lost clusters), `cogcwd` (3 lost +
+   FSInfo), `volume`, `directory` (FSInfo), `multicog`, `timestamp`. ⭐ **`write_integrity` and
+   `stress` time out but leave the card CLEAN** — a different combination.
+3. **OQ1 — the runaway class is real and now has a STANDALONE REPRODUCER.** `mount` and `read_write`
+   showed it only in the sweep and came back clean alone; `error_injection` and `volume` reproduce it
+   on demand at a named test. ⭐ **`mount` standalone printed `Free Space: 122_134_336 sectors
+   (59_635 MB)` correctly, and `freeSpace()` returned the identical correct value in the sweep too —
+   so the VALUE was never wrong, only its emission.**
+4. **OQ2 — several failures do NOT survive isolation.** 9 of 17 pass alone. Interaction effects are
+   now the leading shape for those, and `dirhandle` already showed the same thing three ways.
+
+## ANOMALIES (§5a) — recorded, not chased
+
+- ⭐ **`stress` test #1 prints `Sub-Test Results: count=0, Pass: 0, Fail: 0` and still reports
+  `-> FAIL`** (:46-47). A verdict rendered from **zero** executed sub-checks. This is the
+  *check that cannot fail* family and is worth a ruling on its own.
+- `stress` **:36** — `ERROR: Could not open STRESS_R.TXT for read: -26`, immediately before the
+  concurrent-write test.
+- ⛔ **`[SYSTEM] Download completed` appears MID-STREAM in 3 of 8** (`error_injection`:23,
+  `cogcwd`:55, `write_integrity`:57) — after tests had already printed. **This keeps OQ5's harness
+  hypothesis live**; it is exactly the artifact the container flagged.
+- `4_294_967_295` (`$FFFF_FFFF`) is the framework's boolean TRUE, not an error value. Named because
+  it reads like an overflow at a glance.
+- `volume`:26 — `freeSpace()` took ~10 s of real hardware time. Slow, not hung.
+
+## STATE AT HAND-BACK
+
+- **Tree clean**, index clean, driver untouched all pass (verified identical to `8163827`).
+- **Sheet: all 17 suites run. Nothing left unrun. FIXED NOTHING**, as instructed.
+- **Hardware:** card `$0000_0F14`, socket EDGE, wires untouched. ⛔ Card left as `defrag` left it —
+  audit CLEAN, but **the card was reformatted 17 times this pass**, so its history is not the
+  sweep's any more.
