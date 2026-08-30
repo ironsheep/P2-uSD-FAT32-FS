@@ -21679,3 +21679,71 @@ Classified by a **dispatched evaluator** reading all eight transcripts in full, 
 - **Hardware:** card `$0000_0F14`, socket EDGE, wires untouched. ⛔ Card left as `defrag` left it —
   audit CLEAN, but **the card was reformatted 17 times this pass**, so its history is not the
   sweep's any more.
+
+---
+
+# SESSION 138 (cont.) — THE BISECT. **CULPRIT PINNED TO ONE COMMIT IN FOUR RUNS: `8163827`**
+
+**Bench (executing) agent.** Baton taken 03:28:04Z. Method exactly as briefed: **only the driver
+moves** (`git show <sha>:src/micro_sd_fat32_fs.spin2 >` the file), **test file PINNED AT HEAD every
+run**, `git show` never `git checkout`, and **reformat before every run** — mandatory here because
+the isolation pass proved `error_injection` leaves 3 lost clusters, so without it run N reads run
+N-1's damage.
+
+## THE LADDER
+
+| run | driver | position | result | wall | runaway? |
+|---|---|---|---|---|---|
+| 1 | `b6deeeb` | run 4's own | ✅ **36 / 0** | 39 s | no |
+| 2 | `e268362` | 5 of 9 | ✅ **36 / 0** | 40 s | no |
+| 3 | `e1646e6` | 7 of 9 — **C9 RED** | ⚠ **34 / 2, COMPLETES** | 28 s | **no** |
+| 4 | `25db225` | 8 of 9 — **C9 GREEN** | ✅ **36 / 0** | 39 s | no |
+| — | `8163827` | 9 of 9 = HEAD driver | ⛔ **TIMEOUT + runaway at test #27** | 90 s cap | **yes** |
+
+## ⭐⭐ THE RESULT — ONE COMMIT, AND IT IS THE MOST RECENT ONE
+
+**`8163827` is the only driver delta between a clean 36/0 and the timeout.** `001584c` and `8c8b22a`
+cancel (bad rollback, then restore to `25db225` content), so `25db225 → 8163827` is a single step.
+
+### RUN 1 ANSWERED THE CONTAINER'S ACTUAL QUESTION, AND IN THE EXPENSIVE DIRECTION
+
+`b6deeeb` — run 4's own driver — **passes 36/0 with the HEAD test file**. Same tests, same card,
+same everything but the driver. ⛔ **So the test file is NOT the cause and the nine commits are NOT
+innocent.** The pre-registered "this may end in one run" outcome did not fire, and I did not skip
+run 2 assuming it would.
+
+### THE SECOND TRANSITION IS NOT A REGRESSION — it explains itself
+
+`e1646e6` fails 34/2 **but completes, with zero runaway digits**. Its two failures are ordinary
+assertions — `fileFragments reports the error` and `failed scan returns 0 AND reports why`, both
+`Value: 0 (expected 4_294_967_295)`. **`e1646e6` is C9's RED commit and `25db225`, C9's GREEN, takes
+it back to 36/0.** That is the intended red/green pair doing exactly what it should, visible in a
+second suite. ⭐ **Two transitions existed and only ONE is a regression** — a single-culprit search
+would have conflated them.
+
+### WHAT `8163827` CHANGED — factual pointer, NOT a diagnosis
+
+36 insertions / 15 deletions in the driver. It adds a **`#ifdef SD_INCLUDE_TEST_HOOKS` block inside
+`cmdWithCRC` that SUPPRESSES the command frame**, plus doc comments on `setTestForceR1`. Its own
+comment states the intent: *"a refused command is one the card DID NOT EXECUTE"*.
+
+⭐ **AND THE PROVENANCE IS WORTH NAMING: `8163827` is the fix the container made in response to this
+bench's row-3 finding tonight.** It correctly removed the forgery that corrupted a scratch sector —
+and the commit that fixed that is the one this bisect lands on. Both things are true.
+
+## ⛔ SCOPE OF THIS RESULT — do not over-extend it
+
+This bisect used **`error_injection` only**, as briefed. It pins `error_injection`'s timeout to
+`8163827`. ⛔ **It does NOT explain the whole timeout class, and STEP 3 already proves it cannot:**
+`directory` and `multicog` hang identically on `455ed87`, a driver that predates the entire CRC
+sprint. **At least two distinct populations exist** — hangs that predate the sprint, and at least
+one that `8163827` introduced. Which of the other six standalone failures belong to which is
+UNTESTED.
+
+## STATE AT HAND-BACK
+
+- **Tree clean**, driver restored to HEAD, index clean (`git diff --cached` empty) — the index was
+  never touched all pass, `git show` throughout.
+- **Four runs used of four budgeted.** I did not spend a fifth: the remaining questions are new ones,
+  and which to spend runs on is the container's to task.
+- **Card** `$0000_0F14`, socket EDGE, reformatted before each of the four runs, last state clean.
