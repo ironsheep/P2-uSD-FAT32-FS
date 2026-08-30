@@ -201,70 +201,79 @@ NOTHING while the bench holds the baton, documentation included.** A future shee
 historical files uses `git show <sha>:path > path`, which does not touch the index.
 
 
-## ▶ WHAT TO RUN — SANITY CHECK, REPAIRED. One run, ~3 min.
+## ✅ COMPLETE — stack probe sanity check, 2026-08-30. Collapsed to a result.
 
-**You were right to stop, and both defects were mine.**
+**Ran:** `./run_regression.sh --reformat-only` then `./run_test.sh ../diagnostic-tests/SD_stack_probe.spin2 -t 120`,
+default arm (`crc_validation`). Notes commit `776a705`.
 
-**Defect 1, certain:** I hardcoded `$DEAD_BEEF`/`$FEED_F00D` as the stack sentinels.
-`isp_stack_check` writes `$a5a50df0`/`$addee5e5`. The guard was compared against a constant
-the object never writes and could only ever read broken. It now reads
-`stk.DO_NOT_WRITE_MARK` — the object's own value — so it cannot drift.
+⭐ **RESULT — the instrument works and the measurement is an EXCLUSION.** The pre-launch `[stk]`
+line fired after prep and before the launch, proving the monitor alive before anything was measured
+with it. Five samples, once per second, `guard=1` at every one. **Peak depth 76 longs of 1024 —
+7.4 %, 13x headroom. Stack overflow is EXCLUDED for `crc_validation` on a launched cog.**
 
-**Defect 2, the one your arithmetic found:** no `[stk]` line ever appeared. The probe now
-emits a **baseline heartbeat AFTER prep and BEFORE the suite is launched**, when nothing
-else exists to emit. On a healthy instrument that reads `depth=0 guard=1`.
+⛔ **A FOURTH OUTCOME, not one of the three I pre-registered.** `guard=1` **and the runaway did not
+recur** — 13 141 bytes against 23 455 907, zero giant lines, suite 29/0. **The bench is right that
+this cannot exonerate anything:** the vehicle's own source changed between the two runs (sentinels,
+heartbeat placement), which changes its layout, and run C proved that layout alone relocates and
+removes these failures. **Not read as fixed.** Reading A vs B for the runaway is UNSETTLED — the
+phenomenon was absent and could not be discriminated.
 
-### What I proved from your log — and what I did NOT
+⚠ **Scope of the exclusion, stated so it is not over-read:** one suite, one launched cog. It is NOT
+an exclusion for cog 0, nor for the seven other standalone failures. Seven breadth arms remain unrun.
 
-The runaway starts **on Cog1, mid-`startTest()`**, at the "Register CRC" group:
+⛔ **AND A DEFECT FOUND SINCE, WHICH CHANGES HOW THREE OF THOSE ARMS MUST BE RUN.** `SD_stack_probe`
+sets `#pragma exportdef SD_INCLUDE_ALL` at the top level, and a child suite's own exportdefs stop
+taking effect once it is a child. `volume`, `directory` and `multicog` declare something *other* than
+`SD_INCLUDE_ALL`, so for those three **the probe compiles a different driver than the one that fails
+standalone** — ~3 KB apart, in a system where 40 bytes of dead code flips a suite. ✅ The run above is
+unaffected (`crc_validation` declares `SD_INCLUDE_ALL` itself). ⛔ **Do not run those three arms until
+this is fixed.** See `DOCs/Analysis/COMPILATION-STRUCTURE-AUDIT-2026-08-30.md` and punch
+`COMPILE-STRUCTURE`.
 
-```
-Cog1  * Test Group: Register CRC
-Cog1  * Test #4_094_447_620 0 0 0 0 0 ...
-```
+---
 
-The statement is `debug("* Test #", udec_(numberTests), ": ", zstr_(pTestDescription))`.
-**Both the `": "` separator and the description are missing**, not just the number.
-`$F40C5004` is not a hub pointer (beyond 512 KB), not either sentinel, not ASCII.
+## ⛔ NO BENCH RUN IS BRIEFED. Container work is in flight.
 
-**Two readings, and I am not choosing between them:**
+**Stephen closed bench work for 2026-08-29 evening after the run above.** The next brief is not
+written yet, and writing one before the container work below lands would brief a run we could not
+attribute.
 
-- **A — the counter was really corrupted.** `numberTests` is a DAT long; the suite's stack
-  is a 1024-long buffer adjacent to other objects' DAT, so an overflow is the candidate.
-- **B — an emission defect, not corruption.** The record is malformed and the number is a
-  mis-parse. ⭐ **The missing `": "` favours B** — corruption of the counter alone would
-  still print the separator and the string.
+**What is being done container-side first, and why it gates the bench:**
 
-### THIS RUN IS THE DISCRIMINATOR. Three outcomes, no guessing.
+1. **Build restructure** — all compiles before any runs; `_needs_compile()` (`run_regression.sh:828`)
+   promoted from `--run-only`-only to default policy, and its missing `isp_rt_utilities` dependency
+   fixed. ⭐ Today a sweep compiles every suite **twice** (Phase 1, then again inside `run_test.sh`
+   at each launch, `:967` says so outright), so a sweep's 28 binaries are produced across a ~33-minute
+   window and "the sweep ran driver X" is an assumption rather than a fact.
+2. **Inline `--map` audit in `run_test.sh`** — fail before download if any DAT-state object appears in
+   more than one `MEMORY LAYOUT` row. `tools/check_single_driver.sh` already does this correctly but
+   against a **five-entry list frozen 2026-08-26** (the tree has 49) and **nothing invokes it**.
+   Inline, the thing being compiled *is* the target, so there is no roster to decay.
+3. **Then** detect -> observe -> correct on the mixed overrides, with `volume`/`directory`/`multicog`
+   as the red observation that proves the detector works.
 
-```
-cd tools
-./run_regression.sh --reformat-only
-./run_test.sh ../diagnostic-tests/SD_stack_probe.spin2 -t 120
-```
-
-| what you see | what it means |
-|---|---|
-| `[stk] ... guard=0` | something wrote past the stack → **reading A**, and the probe found what it was built to find |
-| `[stk] ... guard=1` and the runaway recurs | nothing overflowed → **reading B**, a formatting defect in the emission path |
-| **no `[stk]` line at all, not even the pre-launch one** | the monitor itself never worked; both readings are premature and this is my defect again |
-
-⛔ **Report the pre-launch `[stk]` line specifically** — present or absent. It is the whole
-point of the repair and it is the first line after `stack longs:`.
-
-⚠ If the 23 MB runaway recurs, that is expected and not a new finding. Let the cap end it.
-
-⛔ **REFORMAT FIRST.**
+⭐⭐ **THE FIRST BENCH RUN AFTER THAT IS A REPEAT COUNT, AND HERE IS WHY IT COMES FIRST.** Every cell
+on the 17-failure board is **n=1** — the isolation pass ran each suite once, the layout ladder ran each
+build once. Three independent observations say the failure *set* migrates between runs (08-06 vs
+08-07; run 4 vs STEP 2, where only `volume` is common to both timeout sets). **If the failure is
+intermittent, "40 bytes of dead code breaks a passing driver" rests on one run of each of five builds
+and the ladder is not a proof.** Full enumeration and the derived queue:
+`DOCs/Analysis/LAYOUT-FAILURE-ENUMERATION-2026-08-30.md`.
 
 ---
 
 ## ❓ Open questions
 
-1. Guard intact or broken? Reading A or B. **This run answers it.**
-2. Does the monitor emit at all?
-3. Still unexplained: `multicog` line 78, `Cog0 INIT $FFF0_1BB6 $0000_0000 load`.
-
----
+1. ✅ **ANSWERED** — guard intact (`guard=1`), peak 76/1024. Stack overflow excluded for this suite
+   on a launched cog.
+2. ✅ **ANSWERED** — the monitor emits; the pre-launch `[stk]` line is present.
+3. ⛔ **STILL OPEN** — reading A vs B for the *runaway*. Undiscriminated: the phenomenon was absent.
+   `-D PROBE_ERROR_INJECTION` is the arm that can decide it and did not run.
+4. ⛔ **STILL OPEN** — `multicog` line 78, `Cog0 INIT $FFF0_1BB6 $0000_0000 load`: a cog 0 re-INIT at
+   an implausible address immediately before the garbage. Undiagnosed, and it is one of only two
+   observations that could explain all four signature classes at once.
+5. ⛔ **NEW, AND IT GATES THE LADDER** — is the failure deterministic? No cell on the board has a
+   repeat count.
 
 
 ## ⭐ ENTRY BASELINE — the "before" limb of the four-wire sprint
