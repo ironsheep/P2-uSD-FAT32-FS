@@ -22447,3 +22447,90 @@ point — and no more than that, since `crc_validation` was never on the unstabl
    block ran no sweep, so there is no fourth confirmation — the count stands at 3/3 from session 139.
 3. ✅ **ANSWERED, AND IT IS A YES.** A card-CRC-capable card does exist in the catalog: `$0000_0F14`
    is `CRCP_ENFORCES` with `CC_CRC_SUPPORTED` set and `warnings=$00`.
+
+---
+
+# Session 107 — container — 2026-08-30. THE INSTRUMENT GETS EYES: EVERY SUITE ON A WATCHED COG.
+
+**Written by:** the AUTHORING agent (container). **Written BEFORE the flip**, per the hand-off rule.
+
+## WHY THIS BLOCK EXISTS, IN STEPHEN'S WORDS
+
+> *"We are strengthening process from here on out... our end goal, which is the driver certified,
+> the test instrument certified, and then looking for issues using the test instrument. We're not
+> there yet because all of this stuff is interfering."*
+
+Stability of tools, process and test technique comes **first**. Everything below removes a class of
+explanation so that what is left is the driver talking. ⛔ **The suite will get louder, and that is
+the intent, not a regression.** Do not report a rising failure count as damage from these commits.
+
+## WHAT CHANGED (8 commits, all on main)
+
+| commit | what |
+|---|---|
+| `69d47f1` | `_needs_compile()` scope COMPUTED from the include path (15 files), not one hand-named driver. `--run-only` could reuse binaries built from a framework that no longer existed. |
+| `085c874` | `--cache-verify` decision derived from `pnut-ts --version`. Below v1.55.5 it verifies; at or above, plain `--cache`. Each machine now answers for itself. |
+| `2881b1f` | `reportStackDepth()` docstring said uninstrumented builds answer `-1`. They answer `-2`. |
+| `dca961a` | **All 28 driver-driving suites now name `SD_INCLUDE_STACK_CHECK`** (was 7). Harness collects the watermark on EVERY sweep, not only `--stack-report`. |
+| `8652f94` | **`--clean-each` IS NOW THE DEFAULT.** Card reformatted before every suite. `--no-clean-each` restores the old behaviour and says so in the transcript. |
+| `307b47c` | RED: three tests for a report `closeFileHandle()` could not yet make. |
+| `dfedebe` | `check_compiles.sh` skips `*__pre.spin2`; `check_debug_cap.sh` cleans its intermediates from a trap. A stray one reported FAIL with no source defect. |
+| `10d6de4` | GREEN: sticky first-failure slot per handle (C10 / «#160»). |
+| *(this block)* | **Every suite now runs on a launched, guarded cog. Cog 0 is an observer.** |
+
+## THE NEW SHAPE, AND WHAT TO LOOK FOR IN A LOG
+
+Every suite's `PUB go()` now preps a sentinel-filled stack, `cogspin`s `runSuiteBody()`, and watches.
+`END_SESSION` is emitted by the OBSERVER, never from the body — from the body it would end the
+capture before the stack was read.
+
+Three NEW line forms. ⚠ Two of them are watermarks and one is a substring of the other, which is why
+the harness regex is now anchored on the leading `* `:
+
+```
+* SUITE STACK: t=5s depth=118              <- every 5 s, so a HUNG suite still reports
+* SUITE STACK WATERMARK: 143 of 1024 longs <- the suite cog (test body)
+* STACK WATERMARK: 122 of 160 longs        <- the worker cog (driver), unchanged
+```
+
+The sweep summary now prints **two stack columns**, worker and suite.
+
+## ⭐ WHAT TO RUN, IN THIS ORDER
+
+**1. C10 red-green — the pair the write-error contract owes.**
+- `./run_test.sh ../src/regression-tests/SD_RT_error_injection_tests.spin2 -t 180` at **`307b47c`**.
+  ⛔ EXPECT RED, and expect it in exactly three named sub-checks: *"close does NOT report success"*
+  and *"close reports the first failure"* in test one, *"close still reports the FIRST failure"* in
+  test two. The third test (*"A reused handle slot does not inherit the failure"*) is the CONTROL and
+  must PASS in both runs — it catches a latch that outlives `freeHandle`.
+- Then the same suite on **`main`**. All three green.
+- ⛔ If the red run PASSES, stop and say so: the tests cannot fail and prove nothing.
+
+**2. `cogcwd` and `stress` — the two deterministic signatures, now instrumented.**
+`./run_test.sh ../src/regression-tests/SD_RT_cogcwd_tests.spin2` and the same for `stress`.
+⭐ **THE POINT IS THE PROGRESS LINES.** Both stop at `Cog2 INIT $0000_0FA8 ... jump` right after
+`* Test #1` and time out at ~130 s. Capture every `* SUITE STACK: t=Ns depth=N` line. If depth climbs
+toward 1024, or the guard breaks, the hang is a stack problem and we have it. If depth sits still,
+it is not, and that is equally worth knowing — it is the first measurement either way.
+⚠ Note these suites launch their own cogs; with the observer and the driver worker, `multicog` sits
+at six of eight. A `* SUITE COG: launch FAILED` line means we ran out.
+
+**3. A full sweep on main.** `./run_regression.sh`
+⚠ It is now ~14 minutes longer: the card is reformatted before every suite. That is deliberate.
+Report the two stack columns and the two "deepest" lines under the table.
+
+## WHAT WOULD MAKE ME WRONG
+
+- A suite that used to pass and now reports `SUITE STACK GUARD BROKEN` was **always** overflowing;
+  nothing could see it before. It is a finding, not a regression.
+- `SUITE_STACK_LONGS = 1024` is deliberately generous. If watermarks come back at 100-200 it should
+  be sized DOWN from the measurement — never up from a guess.
+- If `END_SESSION` stops appearing for some suite, the observer never returned; the progress lines
+  are the trace of where it stopped.
+
+## STATE AT FLIP
+
+- `check_compiles` **101 pass / 0 fail** on pnut-ts v1.55.5; `check_style --strict` conformant.
+- Card `$0000_0F14`, socket EDGE, left as the bench's session 139b runs finished it. ⚠ The first
+  sweep will reformat it before suite 1 regardless.
+- ⛔ Nothing here has run on hardware. Every claim above is a compile-time and source claim.

@@ -17,9 +17,40 @@ CON
   GUARD_SIZE    = 16          ' Guard bytes after each buffer
   GUARD_BYTE    = $CC         ' Sentinel value (distinct from $00, $FF, $AA, $55)
 
+  ' Suite-cog observation. POLL_MS is short DELIBERATELY: waitms() silently returns
+  ' instantly past about 6.1 s at 350 MHz, so one long wait would spin instead of waiting
+  ' and the timeout below would be whatever the loop happened to cost. Short waits plus
+  ' getms() arithmetic is the only shape that measures what it claims to measure.
+  POLL_MS            = 50
+  PROGRESS_MS        = 5_000      ' How often the observer says what the suite cog's stack is doing
+
+  ' *** DELIBERATELY LONGER THAN ANY HARNESS BUDGET (they run 90 s to 300 s). ***
+  ' This timeout must never be the thing that ends a legitimate run: pre-empting the
+  ' harness would abort a slow-but-healthy suite and report it as hung. The harness
+  ' timeout stays the guard.
+  '
+  ' Which raises the obvious question -- how do we see the stack of a suite that HANGS, if
+  ' the harness kills the run before this fires? Not by tuning this number against a table
+  ' of per-suite budgets kept in another file, which would be one more scope maintained by
+  ' hand and wrong the first time a budget moved. The observer emits a progress line every
+  ' PROGRESS_MS instead, so the last one before the harness gives up is already in the log.
+  ' A hung suite reports its stack without anyone having predicted how long it would hang.
+  SUITE_TIMEOUT_MS   = 600_000
+
   ' Mirrors micro_sd_fat32_fs.reportStackDepth()'s "this build cannot answer" return.
   ' Kept as a named constant rather than a bare -2 so the two files can be grepped together.
   NO_STACK_INSTRUMENTATION = -2
+
+
+OBJ ' suite-cog stack measurement
+
+  ' Safe to declare here, and that is a recent property rather than an obvious one.
+  ' isp_stack_check held four scratch DAT longs until 2026-08-30 -- one of them the loop
+  ' variable of getStackDepth() -- so two cogs measuring two stacks concurrently clobbered
+  ' each other's index and both came away with a wrong depth, silently. They are method
+  ' locals now and its DAT is read-only literals, so any number of declarations anywhere in
+  ' the tree are equivalent and any cog may call any method at any time.
+  stk   : "isp_stack_check"
 
 
 DAT { test stats -- CLASS state, deliberately DAT and not VAR }
@@ -733,6 +764,101 @@ PUB assertFreeSpace(freeClusters, needClusters) : bOk
 '' @returns bOk - TRUE if freeClusters >= needClusters
 
     bOk := freeClusters >= needClusters
+
+PUB prepWatchedStack(pStack, nStackLongs)
+'' Fill a suite cog's stack with the measurement sentinel and lay its guard.
+''
+'' CALL THIS IMMEDIATELY BEFORE cogspin AND NOWHERE ELSE. Everything the watermark means
+'' depends on the stack being sentinel-filled first: getStackDepth() reports the deepest
+'' long that no longer holds the sentinel, so an unprepped stack reports whatever its last
+'' occupant left behind and the number is fiction rather than a measurement.
+''
+'' *** THE CALLER MUST DECLARE ONE SPARE LONG IMMEDIATELY AFTER THE STACK. *** That long is
+'' isp_stack_check's memory and prepStackForCheck writes its sentinel into it. Declaring the
+'' stack without it means the guard lands on whatever variable follows, and the overflow
+'' detector becomes a detector of its own corruption.
+''
+'' @param pStack - Base of the suite cog's stack
+'' @param nStackLongs - Its length in longs, NOT counting the guard long
+
+  stk.prepStackForCheck(pStack, nStackLongs)
+
+PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak | elapsed, started, nextTick
+'' Watch a launched suite cog until it finishes, then report what its stack did.
+''
+'' *** COG 0 IS A MONITOR HERE, NOT A PARTICIPANT. *** It touches no SD hardware, allocates
+'' nothing further and calls nothing deep, so its own stack stays shallow and cannot itself
+'' be the thing that fails. That separation is the point of the shape: the suite runs on a
+'' stack we own, sized by us, watched by someone who is not using it.
+''
+'' WHY THIS IS A SECOND WATERMARK AND NOT A DUPLICATE OF THE DRIVER'S.
+'' reportStackDepth() measures the WORKER cog's stack, which is the driver's business.
+'' This measures the stack the TEST BODY runs on, which nothing has ever measured: every
+'' suite ran on cog 0, whose stack belongs to the interpreter and carries no guard, so a
+'' test that ran off the end of it corrupted whatever lay beyond and produced no signal at
+'' all. P2KB states the stake plainly -- "Stack overflow is not detected." The only way to
+'' see one is to own the stack and look.
+''
+'' The two report lines are deliberately DIFFERENT TEXT, not a shared prefix.
+'' run_regression.sh parses both and takes the last match, so a prefix one line shares with
+'' the other is a line that can be read as the other.
+''
+'' A TIMEOUT IS A REPORT, NOT A HANG. A suite that never sets its done flag used to reach
+'' the harness timeout having said nothing at all, so a hung suite and a dead board looked
+'' identical. Here the observer gives up on its own terms and still reports depth and
+'' guard, which is what says whether the suite died OF its stack or merely near it.
+''
+'' @param suiteCog - Cog the suite was launched on, negative if the launch failed. The
+''                   obvious name for it is rejected: Spin2 is case-insensitive and COGID
+''                   is a builtin, so that spelling is a duplicate rather than a shadow.
+'' @param pStack - Base of the suite cog's stack
+'' @param nStackLongs - Its length in longs
+'' @param pDoneFlag - Pointer to the LONG the suite sets non-zero when it finishes
+'' @param timeoutMs - Give up after this many ms and report anyway
+'' @returns peak - Deepest longs used, or -1 if the cog never launched
+
+  if suiteCog < 0
+    debug("* SUITE COG: launch FAILED -- no cog available")
+    startTest(@"suite cog launched")
+    recordFail()
+    return -1
+
+  started := getms()
+  nextTick := PROGRESS_MS
+  repeat
+    waitms(POLL_MS)
+    elapsed := getms() - started
+    ' One short line per tick. The suite that HANGS is the one whose stack we most want,
+    ' and it is exactly the one that never reaches the summary below -- so the reading has
+    ' to already be in the log by the time the harness gives up on it.
+    if elapsed >= nextTick
+      nextTick += PROGRESS_MS
+      debug("* SUITE STACK: t=", udec_(elapsed / 1000), "s depth=", udec_(stk.getStackDepth(pStack, nStackLongs)))
+  while LONG[pDoneFlag] == 0 AND elapsed < timeoutMs
+
+  peak := stk.getStackDepth(pStack, nStackLongs)
+
+  if LONG[pDoneFlag] == 0
+    cogstop(suiteCog)
+    debug("* SUITE COG: TIMED OUT after ", udec_(elapsed), " ms -- reporting anyway")
+    startTest(@"suite cog finished within its budget")
+    recordFail()
+
+  debug("* SUITE STACK WATERMARK: ", udec_(peak), " of ", udec_(nStackLongs), " longs")
+
+  ' A broken guard means the suite wrote past the end of its own stack. Everything it
+  ' reported after that point was produced by a cog writing memory it does not own, so it
+  ' is a failing test in its own right rather than a footnote under a green run. This is
+  ' the shape of the RUN C ledger corruption -- counters no input to showSubTestResults()
+  ' can produce -- and until now nothing in a sweep could have seen it.
+  if NOT stk.isStackGuardIntact(pStack, nStackLongs)
+    debug("  SUITE STACK GUARD BROKEN -- the suite cog wrote past the end of its stack")
+    startTest(@"suite cog stayed inside its stack")
+    recordFail()
+  elseif peak >= nStackLongs
+    debug("  SUITE STACK FULL: watermark reached the configured size, so it is a floor not a peak")
+    startTest(@"suite stack watermark within bounds")
+    recordFail()
 
 CON ' ---- Private helpers ----
 

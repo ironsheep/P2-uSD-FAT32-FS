@@ -1169,7 +1169,11 @@ declare -a RESULT_FAIL=()
 declare -a RESULT_TIME=()
 declare -a RESULT_STATE=()   # ok | fail | infra
 declare -a RESULT_REASON=()  # "" | no-summary | count-mismatch
-declare -a RESULT_STACK=()   # "<used>/<size>" | "n/a" | "-" -- collected on EVERY sweep
+declare -a RESULT_STACK=()   # worker cog: "<used>/<size>" | "n/a" | "-" -- EVERY sweep
+declare -a RESULT_SUITE_STACK=()  # suite cog: "<used>/<size>" | "-" -- EVERY sweep
+SUITE_STACK_MAX=0
+SUITE_STACK_MAX_SUITE=""
+SUITE_STACK_MAX_SIZE=0
 STACK_MAX=0                  # highest watermark seen across the sweep
 STACK_MAX_SUITE=""
 STACK_MAX_SIZE=0
@@ -1384,8 +1388,13 @@ for i in "${!SUITES[@]}"; do
     if [[ -n "$LATEST_LOG" ]]; then
         # Single contract point for BOTH line forms the framework emits (numeric and
         # n/a) -- see reportStackWatermark in isp_rt_utilities.spin2.
-        WM_LINE=$(echo "$CLEAN_LOG" | grep -aE "STACK WATERMARK: (n/a|[0-9]+) of [0-9]+" | tail -1)
-        if [[ "$WM_LINE" =~ STACK\ WATERMARK:\ (n/a|[0-9]+)\ of\ ([0-9]+) ]]; then
+        # *** ANCHOR ON THE LEADING "* ". *** Two watermark lines now exist and one is a
+        # SUBSTRING of the other: "* STACK WATERMARK: ..." (worker cog) and
+        # "* SUITE STACK WATERMARK: ..." (the cog the test body runs on). An unanchored
+        # match finds both, tail -1 takes whichever came last, and the sweep would report
+        # a suite-cog depth against the driver's stack size without any sign of the swap.
+        WM_LINE=$(echo "$CLEAN_LOG" | grep -aE "\* STACK WATERMARK: (n/a|[0-9]+) of [0-9]+" | tail -1)
+        if [[ "$WM_LINE" =~ \*\ STACK\ WATERMARK:\ (n/a|[0-9]+)\ of\ ([0-9]+) ]]; then
             WM_USED="${BASH_REMATCH[1]}"
             WM_SIZE="${BASH_REMATCH[2]}"
             SUITE_STACK="${WM_USED}/${WM_SIZE}"
@@ -1397,6 +1406,26 @@ for i in "${!SUITES[@]}"; do
         fi
     fi
     RESULT_STACK+=("$SUITE_STACK")
+
+    # The suite cog's own stack -- the one the TEST BODY runs on. Nothing measured this
+    # before 2026-08-30, because every suite ran on cog 0, whose stack belongs to the
+    # interpreter and carries no guard: a test that ran off the end of it corrupted
+    # whatever lay beyond and produced no signal at all.
+    SUITE_COG_STACK="-"
+    if [[ -n "$LATEST_LOG" ]]; then
+        SWM_LINE=$(echo "$CLEAN_LOG" | grep -aE "SUITE STACK WATERMARK: [0-9]+ of [0-9]+" | tail -1)
+        if [[ "$SWM_LINE" =~ SUITE\ STACK\ WATERMARK:\ ([0-9]+)\ of\ ([0-9]+) ]]; then
+            SWM_USED="${BASH_REMATCH[1]}"
+            SWM_SIZE="${BASH_REMATCH[2]}"
+            SUITE_COG_STACK="${SWM_USED}/${SWM_SIZE}"
+            if (( SWM_USED > SUITE_STACK_MAX )); then
+                SUITE_STACK_MAX=$SWM_USED
+                SUITE_STACK_MAX_SUITE="$BASENAME"
+                SUITE_STACK_MAX_SIZE=$SWM_SIZE
+            fi
+        fi
+    fi
+    RESULT_SUITE_STACK+=("$SUITE_COG_STACK")
 
     # Classify the outcome:
     #   infra — the suite never executed (download/serial died twice)
@@ -1574,10 +1603,10 @@ if [[ ${#RESULT_NAMES[@]} -gt 0 ]]; then
     else
         echo -e "${BOLD}  Worker-stack watermarks (shipping stack)${NC}"
     fi
-    printf "  %-4s %-38s %s\n" "#" "Suite" "Stack used/size (longs)"
+    printf "  %-4s %-38s %-22s %s\n" "#" "Suite" "Worker cog (longs)" "Suite cog (longs)"
     for j in "${!RESULT_NAMES[@]}"; do
         IDX=$((START_INDEX + j + 1))
-        printf "  %2d  %-38s %s\n" "$IDX" "${RESULT_NAMES[$j]}" "${RESULT_STACK[$j]}"
+        printf "  %2d  %-38s %-22s %s\n" "$IDX" "${RESULT_NAMES[$j]}" "${RESULT_STACK[$j]}" "${RESULT_SUITE_STACK[$j]:--}"
     done
     if [[ $STACK_MAX -gt 0 ]]; then
         echo ""
@@ -1590,6 +1619,10 @@ if [[ ${#RESULT_NAMES[@]} -gt 0 ]]; then
             echo -e "  Deepest approach: ${BOLD}${STACK_MAX}${NC} of ${STACK_MAX_SIZE} longs (${STACK_MAX_SUITE}), ${BOLD}$((STACK_MAX_SIZE - STACK_MAX))${NC} longs spare"
             echo -e "  ${YELLOW}Shipping-stack reading -- a safety margin, not a sizing input. Re-run with --stack-report to size.${NC}"
         fi
+    fi
+    if [[ $SUITE_STACK_MAX -gt 0 ]]; then
+        echo -e "  Deepest suite cog: ${BOLD}${SUITE_STACK_MAX}${NC} of ${SUITE_STACK_MAX_SIZE} longs (${SUITE_STACK_MAX_SUITE}), ${BOLD}$((SUITE_STACK_MAX_SIZE - SUITE_STACK_MAX))${NC} longs spare"
+        echo -e "  ${YELLOW}SUITE_STACK_LONGS starts generous on purpose. Size it DOWN from these numbers once a full sweep has reported them -- never up from a guess.${NC}"
     else
         echo ""
         echo -e "  ${YELLOW}No watermark lines captured — no suite reached its totals line.${NC}"

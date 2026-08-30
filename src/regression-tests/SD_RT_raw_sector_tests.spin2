@@ -97,7 +97,53 @@ VAR
     BYTE    read_buf_guard[16]
     BYTE    cmd13_pre[7]                                                        ' Buffer for getLastCMD13PreCapture (MISO bytes captured during CMD13 transmission)
 
-PUB go() | status, idx, sector, cardSectors, wroteA, wroteB, wroteC, wroteD, wroteE
+CON { suite cog }
+
+  ' Stack for the launched suite cog. Deliberately GENEROUS to begin with: the watermark
+  ' is the measurement, and a stack sized before anyone has measured one would report
+  ' saturation (a floor) rather than a peak. Size this DOWN from real watermarks once a
+  ' full sweep has reported them -- never up from a guess.
+  SUITE_STACK_LONGS = 1024
+
+DAT { suite cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack. *** It is isp_stack_check's
+' memory, not ours: prepStackForCheck() writes its sentinel one long past the end of the
+' stack, and that is how an overflow is detected at all. Put anything between them and the
+' guard lands on that variable instead, turning the overflow detector into a detector of
+' its own corruption.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+PUB go() | suiteCog
+'' Suite entry point. Cog 0 does NOT run the tests -- it launches them and watches.
+''
+'' The tests run on a cog whose stack we allocated, sentinel-filled and guarded, so the
+'' depth they reach is measurable and running off the end is a reported failure rather
+'' than silent corruption of whatever lay beyond. Cog 0 stays shallow and touches no SD
+'' hardware, so the observer cannot be the thing that fails.
+''
+'' END_SESSION is emitted HERE, after the observer has reported, and never from the body.
+'' Emitted from the body it would end the harness capture before the stack was read.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    suiteCog := cogspin(NEWCOG, runSuiteBody(), @suite_stack)
+    utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS)
+
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody()
+' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
+' so that an early return inside the body -- a failed mount, a missing fixture -- still
+' tells the observer the suite finished instead of leaving it to time out.
+
+    runTests()
+    suite_done := 1
+
+PRI runTests() | status, idx, sector, cardSectors, wroteA, wroteB, wroteC, wroteD, wroteE
 '' Main entry point for raw sector round-trip tests
 ''
 '' Tests readSectorRaw/writeSectorRaw operations with various patterns
@@ -113,8 +159,6 @@ PUB go() | status, idx, sector, cardSectors, wroteA, wroteB, wroteC, wroteD, wro
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     ifnot utils.requireSetup(status == 0, @"SETUP: initialize SD card")
         debug("ERROR: Card init failed!")
-        utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
-        debug("END_SESSION")
         return
 
     debug("Card initialized successfully")
@@ -129,8 +173,6 @@ PUB go() | status, idx, sector, cardSectors, wroteA, wroteB, wroteC, wroteD, wro
     ' must not read as a green 0-fail run.
     ifnot utils.requireSetup(cardSectors > TEST_SECTOR_MAX, @"SETUP: card large enough for scratch range")
         debug("  *** SETUP NOT MET: card has ", udec_(cardSectors), " sectors, scratch range needs > ", udec_(TEST_SECTOR_MAX), " -- raw sector tests NOT run ***")
-        utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
-        debug("END_SESSION")
         return
     debug(" ")
 
@@ -392,10 +434,8 @@ PUB go() | status, idx, sector, cardSectors, wroteA, wroteB, wroteC, wroteD, wro
 #endif
 
     ' Framework totals, BAD TEST COUNTS cross-check, and (on measurement builds) the stack watermark
-    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
 
     debug(" ")
-    debug("END_SESSION")
 
 PRI addBoundaryMarkers(sector, patternId) | secLow, nonce
 ' Add head and tail boundary markers to write_buf

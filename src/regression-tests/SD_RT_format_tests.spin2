@@ -79,7 +79,53 @@ VAR
     LONG    totalSectors
     LONG    partitionStart
 
-PUB go() | result, dataStart, fat1Start, fat2Start, idx, mismatch, cardSectors
+CON { suite cog }
+
+  ' Stack for the launched suite cog. Deliberately GENEROUS to begin with: the watermark
+  ' is the measurement, and a stack sized before anyone has measured one would report
+  ' saturation (a floor) rather than a peak. Size this DOWN from real watermarks once a
+  ' full sweep has reported them -- never up from a guess.
+  SUITE_STACK_LONGS = 1024
+
+DAT { suite cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack. *** It is isp_stack_check's
+' memory, not ours: prepStackForCheck() writes its sentinel one long past the end of the
+' stack, and that is how an overflow is detected at all. Put anything between them and the
+' guard lands on that variable instead, turning the overflow detector into a detector of
+' its own corruption.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+PUB go() | suiteCog
+'' Suite entry point. Cog 0 does NOT run the tests -- it launches them and watches.
+''
+'' The tests run on a cog whose stack we allocated, sentinel-filled and guarded, so the
+'' depth they reach is measurable and running off the end is a reported failure rather
+'' than silent corruption of whatever lay beyond. Cog 0 stays shallow and touches no SD
+'' hardware, so the observer cannot be the thing that fails.
+''
+'' END_SESSION is emitted HERE, after the observer has reported, and never from the body.
+'' Emitted from the body it would end the harness capture before the stack was read.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    suiteCog := cogspin(NEWCOG, runSuiteBody(), @suite_stack)
+    utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS)
+
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody()
+' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
+' so that an early return inside the body -- a failed mount, a missing fixture -- still
+' tells the observer the suite finished instead of leaving it to time out.
+
+    runTests()
+    suite_done := 1
+
+PRI runTests() | result, dataStart, fat1Start, fat2Start, idx, mismatch, cardSectors
 '' Main entry point for FAT32 format regression tests
 ''
 '' WARNING: This test ERASES ALL DATA on the card!
@@ -105,8 +151,6 @@ PUB go() | result, dataStart, fat1Start, fat2Start, idx, mismatch, cardSectors
     result := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     ifnot utils.requireSetup(result == 0, @"SETUP: initialize SD card for size pre-flight")
         debug("ERROR: Cannot initialize card! Nothing was erased.")
-        utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
-        debug("END_SESSION")
         return
 
     cardSectors := sd.cardSizeSectors()
@@ -117,8 +161,6 @@ PUB go() | result, dataStart, fat1Start, fat2Start, idx, mismatch, cardSectors
     if cardSectors < MIN_CARD_SECTORS
         debug("  *** SETUP NOT MET: card has ", udec_(cardSectors), " sectors, FAT32 needs >= ", udec_(MIN_CARD_SECTORS), " -- NOTHING WAS ERASED, format checks NOT run ***")
         sd.stop()
-        utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
-        debug("END_SESSION")
         return
 
     ' Release the raw-access worker so the format utility can own the pins
@@ -140,8 +182,6 @@ PUB go() | result, dataStart, fat1Start, fat2Start, idx, mismatch, cardSectors
     result := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     ifnot utils.requireSetup(result == 0, @"SETUP: re-initialize SD card for verification")
         debug("ERROR: Cannot initialize card for verification!")
-        utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
-        debug("END_SESSION")
         return
 
     ' ========================================
@@ -177,8 +217,6 @@ PUB go() | result, dataStart, fat1Start, fat2Start, idx, mismatch, cardSectors
         debug("  *** partitionStart = ", udec_(partitionStart), " is not a sector on this card")
         debug("  *** VBR / FSInfo / FAT / root-directory checks SKIPPED (all derive from it)")
         sd.stop()
-        utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
-        debug("END_SESSION")
         return
 
     utils.startTest(@"Partition 1 size")
@@ -265,8 +303,6 @@ PUB go() | result, dataStart, fat1Start, fat2Start, idx, mismatch, cardSectors
         debug("  *** sectorsPerFat = ", udec_(sectorsPerFat), " puts the data region off the end of the card")
         debug("  *** FAT-table and root-directory checks SKIPPED (both derive from it)")
         sd.stop()
-        utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
-        debug("END_SESSION")
         return
 
     utils.startTest(@"Root cluster number")
@@ -482,10 +518,8 @@ PUB go() | result, dataStart, fat1Start, fat2Start, idx, mismatch, cardSectors
     ' ----------------------------------------
     ' Summary
     ' ----------------------------------------
-    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
 
     debug(" ")
-    debug("END_SESSION")
 
 PRI readVerifySector(lba, pBuf, pGuard) : bOk
 ' Read one sector for structural verification, poisoning the buffer first.
