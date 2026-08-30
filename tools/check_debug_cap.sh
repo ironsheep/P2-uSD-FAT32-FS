@@ -40,6 +40,18 @@
 set -u
 cd "$(dirname "$0")/.." || exit 1
 
+# *** CLEAN UP THE INTERMEDIATES EVEN WHEN KILLED. ***
+# count_records() runs `pnut-ts -i`, which writes <name>__pre.spin2 beside the source, and
+# removes it again on the normal path. Interrupt this script -- Ctrl-C, a timeout, a pkill --
+# and those files stay on disk. They are gitignored, so nothing shows them, and the next
+# check_compiles.sh globs them as sources and reports FAIL for a file that is not one.
+# That happened on 2026-08-30 and cost a false failure in an unrelated gate.
+#
+# A dropped intermediate must not be able to poison a different tool, so clean on every exit
+# path rather than only the happy one.
+cleanup_pre() { find . -name '*__pre.spin2' -not -path './.git/*' -delete 2>/dev/null || true; }
+trap cleanup_pre EXIT INT TERM
+
 # ⛔⛔ 16_384 IS THE DOCUMENTED CAP AND IT IS NOT THE USABLE ONE. Measured on hardware
 # 2026-08-28, a perfect dose-response by headroom:
 #

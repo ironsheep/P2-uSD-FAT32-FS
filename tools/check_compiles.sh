@@ -40,6 +40,17 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
          "$ROOT"/src/UTILS/*.spin2 \
          "$ROOT"/src/DEMO/*.spin2; do
     [[ -f "$f" ]] || continue
+    # *** SKIP pnut-ts's OWN PREPROCESSED INTERMEDIATES. ***
+    # `pnut-ts -i` writes <name>__pre.spin2 beside the source and normally removes it, but
+    # a run that is interrupted or killed leaves it on disk -- check_debug_cap.sh generates
+    # one per vehicle it measures. These globs then pick it up as if it were a source, and
+    # it does not compile standalone: on 2026-08-30 a stray SD_bus_capture__pre.spin2
+    # reported FAIL from this gate with no source defect anywhere.
+    #
+    # A gate that invents a failure is worse than one that misses a real one, because the
+    # false one costs an investigation. They are gitignored, so `git status` shows nothing
+    # and there is no other sign they exist.
+    [[ "$f" == *__pre.spin2 ]] && continue
     d="$(dirname "$f")"; b="$(basename "$f")"
     rel() { python3 -c "import os;print(os.path.relpath('$1','$d'))"; }
     out="$(cd "$d" && timeout 300 pnut-ts -d $CACHE \
