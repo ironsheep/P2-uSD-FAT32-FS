@@ -1252,6 +1252,7 @@ DAT  ' ---- Singleton Control ----
         ' as well as failure -- so handleError() after a call describes THAT call, matching
         ' ERROR()'s write-on-exit rule. Read via the handleError() pure accessor.
         h_error                                 LONG    0[MAX_OPEN_FILES]        ' Outcome of last readHandle/writeHandle on this handle
+        h_first_error                           LONG    0[MAX_OPEN_FILES]        ' FIRST failure on this handle since it was opened -- sticky, never cleared by a later success
 
         ' PER-HANDLE DATA BUFFERS - 512 bytes per handle
         ' Each handle has its own buffer to eliminate thrashing when switching files
@@ -1587,8 +1588,19 @@ PUB closeFileHandle(handle) : status
 '' For write handles, updates directory with final file size.
 '' After close, handle is invalid and slot is available for reuse.
 ''
+'' *** IT ALSO REPORTS A FAILURE YOU MAY HAVE WALKED PAST. *** A mid-file write failure
+'' returns a PARTIAL COUNT rather than a negative code, so a caller who does not check the
+'' count against what they asked for never sees it. If the close itself succeeds and an
+'' earlier operation on this handle failed, that FIRST failure is returned here instead of
+'' SUCCESS. A failure during the close supersedes it, because that one describes the state
+'' the file is actually left in.
+''
+'' So a SUCCESS from this method means what a caller would assume it means: every byte
+'' handed to this handle reached the card, and the directory entry describes it.
+''
 '' @param handle - File handle to close
-'' @returns status - SUCCESS (0) on success, negative error code on failure
+'' @returns status - SUCCESS (0) only if nothing failed on this handle at any point;
+''                   otherwise the close's own error, or the first earlier failure
 
   status := send_command(CMD_CLOSE_H, handle, 0, 0, 0)
   if status == SUCCESS
@@ -1639,6 +1651,14 @@ PUB writeHandle(handle, p_buffer, count) : bytes_written
 '' failure returns the PARTIAL COUNT instead, so the caller still knows how much of the
 '' file is valid -- call handleError(handle) after any count short of count to learn
 '' whether the shortfall was a card failure, a full disk, or a bad cluster chain.
+''
+'' *** A SHORT COUNT IS NEVER BENIGN. *** It is not the routine short write of POSIX
+'' write(2), where a shortfall signals nothing and the caller simply resumes; it is the
+'' ISO C fwrite property, where a short return happens ONLY on error. Every path that
+'' stops early here has a reason waiting in handleError(). So the count alone is a
+'' reliable trigger: if it is less than what you asked for, something failed, and you can
+'' find out what without guessing. A caller who ignores it still learns of the failure
+'' from closeFileHandle(), which reports the first one this handle saw.
 ''
 '' @param handle - Valid write handle
 '' @param p_buffer - Pointer to source data buffer
@@ -4969,6 +4989,42 @@ PRI freeHandle(handle)
   h_cluster[handle] := 0
   h_buf_sector[handle] := -1                            ' Mark buffer as invalid
   h_error[handle] := SUCCESS                            ' Slot is reusable -- never hand a new file a stale error
+  h_first_error[handle] := SUCCESS                      ' Ditto for the sticky latch -- do_close_h has already read it by now
+
+PRI setHandleError(handle, code)
+' Record the reason for a handle operation's outcome in BOTH slots that need it.
+'
+' TWO SLOTS, TWO JOBS, and neither can do the other's.
+'   h_error       -- the reason for the LAST operation. Assigned SUCCESS on entry to every
+'                    read and write, so it answers "what happened to the call I just made?"
+'                    That is a coherent and useful thing to be, and it is why it cannot also
+'                    be the durable record: the next clean call overwrites it.
+'   h_first_error -- the FIRST failure since the handle was opened. Never overwritten by a
+'                    later failure, and never cleared by a later success. do_close_h reports
+'                    it when the close itself has nothing worse to say, so a caller who
+'                    ignored a short count still learns that the file is not what they asked
+'                    for. Cleared only by freeHandle, when the slot goes back to the pool.
+'
+' This is the same shape as lastFlushError(), for the same stated reason -- it keeps the
+' FIRST failure "because a later clean one could otherwise erase the report before you ever
+' looked" -- applied per handle instead of per driver.
+'
+' *** NOT CLEARED ON READ, AND STRICTLY PER HANDLE, NEVER PER COG. *** A single shared flag that
+' its first reader consumes turns a detectable failure into an affirmatively reported success
+' for every other reader. That is the pre-4.13 Linux writeback bug and the cause of
+' PostgreSQL's fsyncgate; two cogs, or a library layer calling error() for its own reasons,
+' is all it takes.
+'
+' EVERY reason goes through here rather than assigning h_error directly, so latching is
+' structural rather than remembered. A stopping point added later cannot forget to latch,
+' because there is nowhere else to record.
+'
+' @param handle - Valid handle index; caller has already validated it
+' @param code - The reason: SUCCESS, or a negative error code
+
+  h_error[handle] := code
+  if code < 0 AND h_first_error[handle] == SUCCESS
+    h_first_error[handle] := code                       ' First one wins -- a later failure does not displace it
 
 PRI validateHandle(handle) : bValid
 ' Check if handle is valid and in use - fast guard function for handle operations.
@@ -5739,6 +5795,21 @@ PRI do_close_h(handle) : status
     ' do_sync_h's -- one copy means close can never drift from sync.
     status := do_sync_h(handle)
 
+    ' *** THE LAST CHANCE TO REPORT A FAILURE THE CALLER WALKED PAST. ***
+    ' A mid-file write failure returns the PARTIAL COUNT, not a negative code, so a caller
+    ' who does not compare the count against what they asked for never learns of it. The
+    ' data itself is not lost -- flushHandleBuffer clears HF_DIRTY only on success, so the
+    ' sector stays pending and do_sync_h above retries it and refuses to publish a size for
+    ' bytes that never landed. What WAS perishable is the reason code, and this is where it
+    ' surfaces.
+    '
+    ' A newer failure supersedes: if the close itself failed, that status stands, because it
+    ' describes the state the file is actually being left in. The latch only fills a silence.
+    ' Read BEFORE freeHandle, which clears both slots.
+    if status == SUCCESS AND h_first_error[handle] < 0
+      status := h_first_error[handle]
+      DEBUG[CH_FILE]("  [do_close_h] Close succeeded, but reporting first failure on this handle: ", sdec_(status))
+
 #ifdef SD_INCLUDE_DEFRAG
     ' Clear pre-allocation tracking
     h_prealloc_end[handle] := 0
@@ -5780,14 +5851,14 @@ PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset,
     bytes_read := E_INVALID_HANDLE
   elseif h_flags[handle] & HF_DIR
     bytes_read := E_NOT_A_DIR_HANDLE
-    h_error[handle] := E_NOT_A_DIR_HANDLE
+    setHandleError(handle, E_NOT_A_DIR_HANDLE)
   elseif h_size[handle] - h_position[handle] <= 0
     ' Calculate how many bytes we can actually read
     DEBUG[CH_FILE]("  [do_read_h] EOF reached")
     bytes_read := 0                                     ' EOF
-    h_error[handle] := SUCCESS                          ' A genuine EOF is a clean stop, and must read as one
+    setHandleError(handle, SUCCESS)                          ' A genuine EOF is a clean stop, and must read as one
   else
-    h_error[handle] := SUCCESS                          ' Write-on-exit: overwritten below if we stop early
+    setHandleError(handle, SUCCESS)                          ' Write-on-exit: overwritten below if we stop early
     available := h_size[handle] - h_position[handle]
     count := count <# available                         ' Cap at available bytes
     DEBUG[CH_FILE]("  [do_read_h] handle=", udec_(handle), " pos=", udec_(h_position[handle]), " count=", udec_(count))
@@ -5803,7 +5874,7 @@ PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset,
       ' legal). On a failed flush the advance is refused and the handle state
       ' stays intact so a later flush can retry.
       if flushHandleBuffer(handle) < 0
-        h_error[handle] := E_IO_ERROR                   ' Zero bytes read, and it is NOT end of file
+        setHandleError(handle, E_IO_ERROR)                   ' Zero bytes read, and it is NOT end of file
         count := 0                                      ' Skip advance and main loop
       else
         h_buf_sector[handle] := -1
@@ -5813,14 +5884,14 @@ PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset,
           cluster := h_cluster[handle]
           if readSector(cluster >> 7 + fat_sec, BUF_FAT) < 0
             DEBUG[CH_FILE]("  [do_read_h] FAT chain follow FAILED at boundary advance")
-            h_error[handle] := E_IO_ERROR               ' Zero bytes read, and it is NOT end of file
+            setHandleError(handle, E_IO_ERROR)               ' Zero bytes read, and it is NOT end of file
             count := 0                                  ' Skip main loop
           else
             fat_addr := @fat_buf + ((cluster << 2) & SECTOR_OFFSET_MASK)
             next_cluster := LONG[fat_addr] & FAT32_ENTRY_MASK  ' top 4 bits reserved -- 28-bit cluster number
             if next_cluster +>= FAT32_EOC_MIN
               DEBUG[CH_FILE]("  [do_read_h] End of chain at boundary advance")
-              h_error[handle] := E_BAD_CHAIN            ' Bytes remain per h_size, but the chain ended -- entry and chain disagree
+              setHandleError(handle, E_BAD_CHAIN)            ' Bytes remain per h_size, but the chain ended -- entry and chain disagree
               count := 0                                ' Skip main loop
             else
               h_cluster[handle] := next_cluster
@@ -5833,12 +5904,12 @@ PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset,
         ' Flush a dirty buffer before evicting it -- a read landing outside the
         ' buffered sector must not destroy unwritten write data.
         if flushHandleBuffer(handle) < 0
-          h_error[handle] := E_IO_ERROR                 ' Short count follows -- say why, or it reads as EOF
+          setHandleError(handle, E_IO_ERROR)                 ' Short count follows -- say why, or it reads as EOF
           quit                                          ' Return partial read count; dirty buffer intact for retry
         ' Load sector into shared buffer, then copy to handle's buffer
         if readSector(h_sector[handle], BUF_DATA) < 0
           DEBUG[CH_FILE]("  [do_read_h] Sector read FAILED for sector ", udec_(h_sector[handle]))
-          h_error[handle] := E_IO_ERROR                 ' Short count follows -- say why, or it reads as EOF
+          setHandleError(handle, E_IO_ERROR)                 ' Short count follows -- say why, or it reads as EOF
           quit                                          ' Return partial read count
         bytemove(p_hbuf, @buf, SECTOR_SIZE)
         h_buf_sector[handle] := h_sector[handle]
@@ -5865,14 +5936,14 @@ PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset,
           cluster := h_cluster[handle]
           if readSector(cluster >> 7 + fat_sec, BUF_FAT) < 0
             DEBUG[CH_FILE]("  [do_read_h] FAT read FAILED for cluster ", udec_(cluster))
-            h_error[handle] := E_IO_ERROR               ' Short count follows -- say why, or it reads as EOF
+            setHandleError(handle, E_IO_ERROR)               ' Short count follows -- say why, or it reads as EOF
             quit                                        ' Return partial read count
           fat_addr := @fat_buf + ((cluster << 2) & SECTOR_OFFSET_MASK)
           next_cluster := LONG[fat_addr] & FAT32_ENTRY_MASK  ' top 4 bits reserved -- 28-bit cluster number
           if next_cluster +>= FAT32_EOC_MIN
             ' End of chain - shouldn't happen if h_size is correct
             DEBUG[CH_FILE]("  [do_read_h] Unexpected end of FAT chain")
-            h_error[handle] := E_BAD_CHAIN              ' Chain ran out before h_size did -- entry and chain disagree
+            setHandleError(handle, E_BAD_CHAIN)              ' Chain ran out before h_size did -- entry and chain disagree
             quit
           h_cluster[handle] := next_cluster
           h_sector[handle] := clus2sec(next_cluster)
@@ -5962,17 +6033,17 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
     bytes_written := E_INVALID_HANDLE
   elseif h_flags[handle] & HF_DIR
     bytes_written := E_NOT_A_DIR_HANDLE
-    h_error[handle] := E_NOT_A_DIR_HANDLE
+    setHandleError(handle, E_NOT_A_DIR_HANDLE)
   elseif NOT (h_flags[handle] & HF_WRITE)
     ' Verify handle is open for writing
     DEBUG[CH_FILE]("  [do_write_h] Handle not open for write")
     bytes_written := E_INVALID_HANDLE
-    h_error[handle] := E_INVALID_HANDLE
+    setHandleError(handle, E_INVALID_HANDLE)
   elseif count <= 0
     bytes_written := 0
-    h_error[handle] := SUCCESS                          ' Nothing asked for, nothing wrong
+    setHandleError(handle, SUCCESS)                          ' Nothing asked for, nothing wrong
   else
-    h_error[handle] := SUCCESS                          ' Write-on-exit: overwritten below if we stop early
+    setHandleError(handle, SUCCESS)                          ' Write-on-exit: overwritten below if we stop early
     DEBUG[CH_FILE]("  [do_write_h] handle=", udec_(handle), " pos=", udec_(h_position[handle]), " count=", udec_(count))
 
     ' LAZY FIRST-CLUSTER ALLOCATION (S5): a PC-written empty file carries
@@ -5990,7 +6061,7 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
       if new_cluster < 0
         DEBUG[CH_FILE]("  [do_write_h] Lazy first-cluster allocation FAILED: ", sdec_(new_cluster))
         bytes_written := new_cluster                    ' nothing accepted -- surface the allocator's code
-        h_error[handle] := new_cluster
+        setHandleError(handle, new_cluster)
         return
       h_start_clus[handle] := new_cluster
       h_cluster[handle] := new_cluster
@@ -6008,7 +6079,7 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
     if (h_position[handle] & SECTOR_OFFSET_MASK) == 0 AND h_position[handle] > 0 AND h_buf_sector[handle] == h_sector[handle]
       if flushHandleBuffer(handle) < 0
         bytes_written := E_IO_ERROR                    ' Surface I/O failure (sector still dirty -- next sync retries)
-        h_error[handle] := E_IO_ERROR
+        setHandleError(handle, E_IO_ERROR)
         return
       h_buf_sector[handle] := -1
       h_sector[handle]++
@@ -6021,7 +6092,7 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
             ' that reads as "wrote nothing, all well" -- the else-arm below already
             ' returns its status, and these two must not disagree.
             DEBUG[CH_FILE]("  [do_write_h] Pre-allocated space exhausted")
-            h_error[handle] := E_NO_CONTIGUOUS_SPACE     ' The contiguous reservation ran out -- not a card fault
+            setHandleError(handle, E_NO_CONTIGUOUS_SPACE)     ' The contiguous reservation ran out -- not a card fault
             bytes_written := E_NO_CONTIGUOUS_SPACE
             return
           else
@@ -6035,7 +6106,7 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
             ' a silent zero -- same rule as the stale-sector flush failure above.
             DEBUG[CH_FILE]("  [do_write_h] Cluster advance FAILED: ", sdec_(advance_cluster_error))
             bytes_written := advance_cluster_error
-            h_error[handle] := advance_cluster_error
+            setHandleError(handle, advance_cluster_error)
             return
 
     bytes_written := 0
@@ -6046,7 +6117,7 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
       ' in a passing run.
       if h_sector[handle] < root_sec
         DEBUG[CH_FILE]("  [do_write_h] REFUSING metadata-region write at sector ", udec_(h_sector[handle]))
-        h_error[handle] := E_BAD_CHAIN                  ' Distinct from an I/O failure: the card is fine, the chain walk is not
+        setHandleError(handle, E_BAD_CHAIN)                  ' Distinct from an I/O failure: the card is fine, the chain walk is not
         if bytes_written == 0
           bytes_written := E_BAD_CHAIN                  ' Nothing accepted -- a zero here would read as "wrote nothing, all well"
         quit                                            ' Otherwise return bytes_written so far (partial), never metadata corruption
@@ -6054,7 +6125,7 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
       if h_buf_sector[handle] <> h_sector[handle]
         ' Flush dirty buffer first if needed
         if flushHandleBuffer(handle) < 0
-          h_error[handle] := E_IO_ERROR
+          setHandleError(handle, E_IO_ERROR)
           if bytes_written == 0
             bytes_written := E_IO_ERROR                ' No data accepted yet -- surface failure
           quit                                         ' Otherwise return partial write count to caller
@@ -6068,7 +6139,7 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
           ' Within existing file - load sector
           if readSector(h_sector[handle], BUF_DATA) < 0
             DEBUG[CH_FILE]("  [do_write_h] Sector read FAILED for sector ", udec_(h_sector[handle]))
-            h_error[handle] := E_IO_ERROR               ' Read-modify-write could not read -- the bytes never merged
+            setHandleError(handle, E_IO_ERROR)               ' Read-modify-write could not read -- the bytes never merged
             if bytes_written == 0
               bytes_written := E_IO_ERROR              ' Nothing accepted -- surface the failure, not a zero
             quit                                        ' Otherwise return partial write count
@@ -6101,7 +6172,7 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
         ' Flush current (full) sector -- h_buf_sector == h_sector here: the
         ' load/zero-fill above set them equal and HF_DIRTY is set by the copy
         if flushHandleBuffer(handle) < 0
-          h_error[handle] := E_IO_ERROR                ' The counted bytes did NOT reach the card -- the count alone would lie
+          setHandleError(handle, E_IO_ERROR)                ' The counted bytes did NOT reach the card -- the count alone would lie
           quit                                         ' Return partial write count -- this sector's bytes were already counted but did not reach disk
         h_buf_sector[handle] := -1
 
@@ -6114,7 +6185,7 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
             new_cluster := h_cluster[handle] + 1
             if new_cluster > h_prealloc_end[handle]
               DEBUG[CH_FILE]("  [do_write_h] Pre-allocated space exhausted")
-              h_error[handle] := E_NO_CONTIGUOUS_SPACE   ' The contiguous reservation ran out -- not a card fault
+              setHandleError(handle, E_NO_CONTIGUOUS_SPACE)   ' The contiguous reservation ran out -- not a card fault
               quit                                      '  Return what we've written so far
             h_cluster[handle] := new_cluster
             h_sector[handle] := clus2sec(new_cluster)
@@ -6125,7 +6196,7 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
               ' Bytes were already accepted, so the count must be returned rather than
               ' an error; advance_cluster_error holds why the file could not grow further.
               DEBUG[CH_FILE]("  [do_write_h] Cluster advance FAILED mid-write: ", sdec_(advance_cluster_error))
-              h_error[handle] := advance_cluster_error  ' E_IO_ERROR or E_DISK_FULL -- the caller cannot tell from a short count
+              setHandleError(handle, advance_cluster_error)  ' E_IO_ERROR or E_DISK_FULL -- the caller cannot tell from a short count
               quit                                      ' Return what we've written so far (partial)
 
     DEBUG[CH_FILE]("  [do_write_h] Wrote ", udec_(bytes_written), " bytes, size now ", udec_(h_size[handle]))
