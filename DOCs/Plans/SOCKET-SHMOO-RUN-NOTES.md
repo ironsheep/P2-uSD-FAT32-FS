@@ -21894,3 +21894,59 @@ Every entry names what was measured, on what, when. Where a figure is the contai
 
 Tree clean, driver restored to HEAD, index clean. Card `$0000_0F14`, socket EDGE, reformatted before
 the run, last state clean. **Run B not attempted — scoped out by the brief, not skipped.**
+
+---
+
+# SESSION 138 (cont.) — ⭐⭐ RUN B: THE FAILURE **MOVED**. A third outcome the brief did not enumerate
+
+**Bench (executing) agent.** Baton taken 03:53:29Z. Run B executed as briefed. Both guards held:
+`git diff --numstat 8163827` = **`1  1`**, image = **62157** (62121 + 36, so the pad applied).
+
+## THE FOUR-POINT LADDER
+
+| build | image | result | test reached | signature |
+|---|---|---|---|---|
+| `25db225` | 62085 | ✅ **pass 36/0** | all | — |
+| `25db225` + 36 DAT | 62121 | ✅ **pass 36/0** | all | — |
+| `8163827` = HEAD | 62121 | ⛔ **TIMEOUT** | **#27** *"A write failure mid-request returns a partial count"* | **Class A — runaway digits** |
+| `8163827` + 36 DAT | 62157 | ⛔ **TIMEOUT** | **#15** *"Failed FAT write does not hand the same cluster to two files"* | **Class B — silent stop, ZERO runaway** |
+
+Same suite, same cap, same reformat-before, same card.
+
+## ⭐⭐ THE RESULT — NEITHER BRANCH OF THE BRIEF, AND THAT IS THE FINDING
+
+The brief anticipated two outcomes: **passes** → layout sensitivity demonstrated and `8163827`
+exonerated; **fails** → the DAT shift does not reach it and the added code's position is implicated.
+
+**It failed — but NOT in the same place and NOT with the same signature.**
+
+- Failure point moved **#27 → #15**, twelve tests earlier.
+- Signature changed **Class A (runaway numeric emission) → Class B (silent stop)**. Zero
+  runaway-digit lines in the whole 114-line transcript; no sanitizer footer, so no raw control bytes
+  either. It announced `* Test #15` and went quiet for 66 s.
+
+⛔ **So "the DAT shift does not reach it" is NOT what happened.** The shift reached it and
+**relocated** it. That is layout-sensitive behaviour observed **on the failing build** — which is
+what run B existed to look for — while still leaving the driver broken.
+
+⚠ **What it does NOT establish, and I am not claiming it:** that `8163827` is exonerated (it is not —
+the padded build still fails), or that the *content* of the added block is innocent. It establishes
+that **position participates in the symptom**, because nothing but DAT position changed between the
+last two rows.
+
+⭐ **Both known signature classes appeared from ONE code state under two layouts.** Class A and
+Class B were catalogued in the isolation pass as different failure families; this shows one build
+producing either, depending only on where the DAT sits. **They may be one mechanism observed at two
+positions rather than two mechanisms.** Recorded as an observation — I have not tested it.
+
+## THE NEXT PROBE PADS CODE, NOT DATA
+
+By the brief's own reasoning, and now with more force: a DAT pad cannot move code, so it cannot test
+the added block's *position*. That probe does not exist yet. ⛔ Not built — `tools/` is
+authoring-owned.
+
+## STATE AT HAND-BACK
+
+Tree clean, driver restored to HEAD, index clean. Card `$0000_0F14`, socket EDGE, reformatted before
+the run, last state as `error_injection` left it (that suite damages the card — 3 lost clusters in
+the isolation pass; **no audit run after B**, so the current card state is unmeasured).
