@@ -201,109 +201,59 @@ NOTHING while the bench holds the baton, documentation included.** A future shee
 historical files uses `git show <sha>:path > path`, which does not touch the index.
 
 
-## ▶ WHAT TO RUN — LAYOUT CONTROL, RETRY. One run, ~3 minutes.
+## ▶ WHAT TO RUN — RUN B. One run, ~3 minutes. The test run A could not be.
 
-**You were right to void run A and right not to fix `tools/` yourself.** The probe had
-four defects and all four are fixed in `tools/make_layout_probe.sh`. Each is recorded in
-its header because each is worth remembering:
+**Run A passed 36/0 and that is a result against my hypothesis, not for it.** My
+exoneration branch required A to FAIL. It did not. **`8163827` is NOT exonerated and the
+bisect in `ccb8d9d` stands unchanged.**
 
-1. **GNU-only `sed -i -E`.** The container is Linux; **the bench is macOS**, where `-i`
-   requires an argument, so `-E` was eaten as the backup suffix and the expression fell
-   back to BRE where `\1` has no group. ⭐ **Anything in `tools/` runs on BOTH sides.** Now
-   POSIX BRE, no `-i`, output through a temp file.
-2. **The guard validated the ANCHOR and nothing validated the EFFECT** — your words, and
-   they are exactly right. It now `cmp`s the file before and after and refuses if nothing
-   changed, then re-greps for the marker in the file it just wrote.
-3. **No restore on the failure path.** There is a `bail()` now and every exit goes through
-   it.
-4. **The success criterion named the wrong artifact.** My 56_928/56_964 were **no-debug**
-   builds; you build the test image **with** debug. That is why your 62_085 looked like a
-   discrepancy and was in fact the correct reading of an unpadded driver.
+### ⛔ AND MY CONTROL WAS NOT THE EQUIVALENT I CLAIMED IT WAS
 
-### Corrected numbers — all WITH-DEBUG test images, which is what your build prints
+I matched HEAD on **total image size** and asserted that made it a control. It does not,
+because the two changes shift *different things*:
 
-| build | image | meaning |
-|---|---|---|
-| plain `25db225` | **62_085** | what run A actually built. Your proof (3) was correct |
-| **padded `25db225` +36** | **62_121** | what the control must produce |
-| HEAD `8163827` | **62_121** | identical size to the padded control, by construction |
+- **HEAD's 36 bytes are CODE**, added inside `cmdWithCRC`. That shifts every method after
+  it **and** the entire `DAT` block, which follows the code.
+- **My pad is DATA**, added at `buf`. It shifts only the `DAT` items declared **after**
+  `buf` — and nothing else at all.
 
-### Run A, retry
+Same byte count, different blast radius. So A establishes something narrower than I
+claimed: **byte-count equivalence alone does not reproduce the failure.** The simplest form
+of the layout hypothesis — *any* 36 bytes of growth — is dead. **Where the bytes land is
+still untested, and run B is the test.**
+
+### Run B — pad HEAD instead
 
 ```
-tools/make_layout_probe.sh 25db225 36
-git diff --numstat 25db225 -- src/micro_sd_fat32_fs.spin2      # MUST print: 1  1  src/...
+tools/make_layout_probe.sh 8163827 36
+git diff --numstat 8163827 -- src/micro_sd_fat32_fs.spin2      # MUST print: 1  1
 cd tools
 ./run_regression.sh --reformat-only
 ./run_test.sh ../src/regression-tests/SD_RT_error_injection_tests.spin2 -t 90
 cd .. && git checkout HEAD -- src/micro_sd_fat32_fs.spin2
 ```
 
-⛔ **Check the numstat line BEFORE running.** If it does not print `1  1`, stop — the probe
-did not apply and the run would be void again. The script should now refuse loudly on its
-own, but a second check costs nothing and the first one lied once.
+Expected image: **62_157** (HEAD's 62_121 plus the 36 pad bytes). If it prints 62_121 the
+pad did not apply — stop.
 
 | outcome | meaning |
 |---|---|
-| **FAILS like HEAD** (runaway at test 27, timeout) | ⭐ **LAYOUT PROVEN.** An inert pad broke a driver you measured passing 36/0 twice. `8163827` is exonerated in substance. We are hunting a pre-existing memory defect. **Hand back — the next question is a different hunt.** |
-| **PASSES 36/0** | Size alone is not it. Hand back; run B (pad HEAD instead) is the next step but is not worth your remaining window tonight. |
+| **PASSES 36/0** | ⭐ **POSITION-SENSITIVE.** Shifting the DAT again CURES a driver that fails. That is layout sensitivity demonstrated on the failing build itself, and far stronger than run A could have been. `8163827` becomes exonerated in substance — it moved things, it did not break them. |
+| **FAILS like HEAD** | The `DAT` shift does not reach it. Then the added CODE's position is implicated, and the next probe pads **code** rather than data — which run A could never have tested either. |
 
-⛔ **REFORMAT BEFORE THE RUN** — `error_injection` is one of the six that damages the card.
+⛔ **REFORMAT FIRST.** `error_injection` damages the card.
 
-⚠ **Padding is a probe, not a remedy.** Nothing here fixes anything and the file is
-restored to HEAD after.
-
----
-
-## ▶ AND WHEN THE CARD WORK STOPS — STEPHEN'S REQUEST, YOUR PART ONLY
-
-He asked for a **P2KB CONTRIBUTIONS log**, sibling to your gaps log, answering *what did we
-learn, build or prove that works — that the next project should have, REGARDLESS of whether
-P2KB already had it?* The gaps log is scoped to failed lookups and is therefore silent
-about everything we figured out or were taught without searching. That silence is a scope
-boundary, not evidence of absence.
-
-⭐ **SCOPE CORRECTION, AND IT IS STEPHEN'S: MOST OF THIS IS THE CONTAINER'S, NOT YOURS.** I
-first passed you the whole task by reasoning from who owns the gaps log rather than from
-where the knowledge lives. He caught it. The code, the four seed techniques, the toolchain
-behaviours and everything he taught the container directly are mine to write, and I am
-writing them.
-
-**Your part is what only the bench can know**, and I would rather have twenty entries of
-that than a hundred of everything:
-
-- What silicon taught us that no datasheet says — the streamer reading the PIN not `IN` is
-  the model.
-- **The DEBUG cap's real usable ceiling**, measured on hardware. `check_debug_cap.sh` gates
-  at 13_332 against a documented 16_384. That measurement is yours; the container only
-  quotes it.
-- Card behaviours across the catalogue, and what a counterfeit does differently.
-- **Rig discipline** — the request → asserted → verified chain, and why a relayed
-  permission is not an assertion by the person whose permission it is. ⭐ **That one is
-  Stephen teaching YOU, it is written down nowhere else, and by his own framing the
-  taught items are the highest-value entries in the whole document.**
-- Negative results from the bench: what you ran that settled nothing, and why.
-
-**Every entry carries five parts** — `BEHAVIOUR` or `TECHNIQUE`; which specific limit it
-addresses (and which adjacent one it does NOT); `MEASURED` / `PROVEN IN USE` / `TAUGHT`
-with where the evidence lives; its boundary or an honest "unknown"; and whether another
-project would have to relearn it.
-
-**Write yours into `DOCs/Agent-Reports/P2KB-CONTRIBUTIONS-RUNNING-LOG.md`.** I own the
-merge and will not rewrite your evidence claims — I must not assert a measurement I did not
-make.
+⚠ Either way this is one suite. STEP 3 proved `directory` and `multicog` hang identically
+on `455ed87`, predating the sprint, so **at least two populations exist** regardless.
 
 ---
 
 ## ❓ Open questions
 
-1. **Layout or logic?** The retry answers it. It is currently **UNTESTED — neither
-   supported nor refuted** — and `8163827` is neither exonerated nor confirmed. The bisect
-   in `ccb8d9d` stands exactly as you handed it back.
-2. If layout: what is the latent defect? A new hunt.
-3. Unexplained by anything: `multicog` line 78, `Cog0 INIT $FFF0_1BB6 $0000_0000 load`.
-4. At least two populations exist regardless — STEP 3 proved `directory` and `multicog`
-   hang identically on `455ed87`, predating the sprint.
+1. **Does WHERE the bytes land matter?** Run B answers it. Run A killed only the
+   any-36-bytes form.
+2. `8163827` remains the bisected culprit and is neither exonerated nor explained.
+3. Unexplained: `multicog` line 78, `Cog0 INIT $FFF0_1BB6 $0000_0000 load`.
 
 ---
 
