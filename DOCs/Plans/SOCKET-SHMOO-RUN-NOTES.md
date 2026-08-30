@@ -21442,3 +21442,128 @@ has ruled on yet.
 - The earlier hand-back line *"both files restored to HEAD"* is true but now misleading: HEAD had
   moved, so that restore returned them to `001584c` (= `9c8a274`), not to `25db225`.
 - Card `$0000_0F14` seated, socket EDGE, freshly formatted, audit `STATUS: CLEAN`. Untouched since.
+
+---
+
+# SESSION 138 (cont.) — SHEET COMPLETE. ROWS 3-5, STEP 2 HARD BLOCKER, STEP 3 EXONERATES THE SPRINT
+
+**Bench (executing) agent.** Baton re-taken 23:30:36Z after the container's repair (`8c8b22a`) and
+re-brief. Gate re-verified: scoped SHA `8163827`. **Repair re-verified independently rather than
+relayed** — `8c8b22a` is byte-identical to `25db225` for both matrix files, and C8's `sec_in_buf := -1`
+marker (the exact line proved missing) is back in the working tree.
+
+⭐ **§1a's index-safe method used for every row**: `git show <SHA>:path > path`, with
+`git diff --cached --name-only` checked empty before each run. The index was never touched again.
+
+⚠ **Sheet inconsistency, noted not bounced:** STEP 1's code block still shows the old
+`git checkout <SHA> -- …` form that §1a replaces. §1a governs (dated, explains the hazard). Worth
+collapsing at the next hand-back so a future reader does not reach the superseded one first.
+
+## ✅ STEP 1 COMPLETE — five rows
+
+| row | SHA | predicted | OBSERVED | verdict |
+|---|---|---|---|---|
+| 1 | `46535bd` | 18 (2/3), 19 (3/3) | exact, those two only, 20/22 | ✅ |
+| 2 | `9c8a274` | 23 (2), 24 (1), 25 (1) | exact, those three only, 22/25; 18+19 flipped to pass | ✅ |
+| 3 | `e268362` | 26 `-22` + artifacts 23/25 | **byte-identical to the pre-race run** — 26 `-22`, 23 `$A2`, 25 `-7`; 23/26 | ✅ |
+| 4 | `e1646e6` | 27, 29 + artifacts | 27 EXACT (`CC_CRC_SUPPORTED withdrawn`, `Value: 8`); **28 GUARD FAILED**; 29 failed with **2** sub-checks not 1; 24/29 | ⚠ |
+| 5 | HEAD `8163827` | **nothing** | **23 ✅ and 25 ✅** — but **28 and 29 FAIL**, values identical to row 4; 27/29 | ⛔ |
+
+### ⭐ WHAT ROW 5 PROVES, AND WHAT IT DOES NOT
+
+**PROVES:** tests 23 and 25 pass at HEAD. That is C7's fixes **and** the hook repair (`8163827`)
+both working — the load-bearing claim the row was built for.
+
+**DOES NOT:** tests 28 and 29 fail at HEAD with values **identical to `e1646e6`**, C9's own red state.
+⭐ **DETERMINISTIC — the one permitted confirming re-run was taken and is 2 of 2 identical.** The card
+was audited `STATUS: CLEAN` first, so §4.1's write carve-out did not apply.
+
+- `#28` `and the bus was left usable` → `Value: 0 (expected 4)` — at BOTH `e1646e6` and HEAD.
+- `#29` `the very next command is not rejected` → `-7`; `and a normal write succeeds afterwards` →
+  `Value: 0 (expected 512)` — at BOTH.
+
+⛔ **NOT CLASSIFIED.** C9's two tests do not move between its red state and HEAD. Whether that is a
+driver defect or a test that cannot distinguish the two states needs source. ⚠ The sheet itself flags
+that at HEAD `getLastCMD23Verify()` reads its `$FF` default and "proves nothing" — that is the
+container's own caution about `#28` and it may be the whole of it.
+
+### ⭐ ROW 4 ANSWERED OPEN QUESTION 4
+
+`#28` FAILED at row 4, and the sheet's rule is *"a failure at run 4 is real."* So the byte on the wire
+was a data byte and the OLD code took the demoting limb, not the silent `$FF` one.
+
+## ⛔⛔ STEP 2 — THE CONTROL. HARD BLOCKER, AND FAR WORSE THAN RUN 4
+
+Transcript `tools/logs/sweep_260829-173641.txt`. **267 pass / 9 fail, 1959 s, 17 FAILED SUITES.**
+Run 4 for comparison was 1006/6 with 7 failed suites.
+
+**13 suites returned `0 pass, 0 fail`** — never reported: 1 mount, 5 speed, 13 read_write,
+14 write_integrity, 17 seek, 18 volume, 19 subdir_ops, 20 directory, 23 multicog, 25 timestamp,
+26 stress, 27 async, 28 defrag. Non-zero failures: 3 multiblock 6/1, 9 error_injection 32/4,
+10 crc_validation 27/2 (**matches row 5 exactly**), 24 cogcwd 3/2 (retried).
+
+⭐ **THE SHAPE CHANGED, and that is the reportable part.** Run 4 was clean through suite 17 with damage
+confined to 18-25. This one **times out at suite 1, `mount_tests`** — the foundational suite. Only
+`volume` is common to both timeout sets, and there it failed 37/1 rather than hanging. `dirhandle`
+and `cogcwd`, which hung in run 4, did NOT hang here.
+
+⛔ **CLOSING AUDIT `STATUS: REPAIRS NEEDED`, 4 repairs** (`SD_FAT32_audit_260829-181507.log`):
+backup VBR out of sync with the primary (1); **2 lost clusters** (2); FSInfo free count wrong, says
+1907813 actually 1907803 (1). Structural checks 23 pass / 0 fail, errors 0. **Nothing was repaired —
+left exactly as the sweep ended it.** The harness's own words: *"Treat as a hard blocker."*
+
+### ⭐⭐ AT LEAST TWO OF THE "HANGS" ARE NOT HANGS — a display defect
+
+`mount_tests` **ran**. Test `#14` PASSED (`freeSpace(): 122_134_336`). Then the `Card Info:` block
+emitted a runaway number and the suite never reached its summary or `END_SESSION`:
+
+```
+Volume Label: P2-BENCH
+Free Space: 0_000_000_000_000_000_00X_000_000_000_000_000_000_000_000_..._0
+```
+
+Unbounded digit groups with a stray **`X`** in the stream. The harness then timed it out and scored it
+`0 pass, 0 fail` — which is why a **display** defect is wearing the costume of a hang.
+
+⚠ **IT DOES NOT EXPLAIN THE WHOLE CLASS, and I checked rather than assuming.**
+`grep -c "000_000_000_000"`: `read_write_tests` **1** (same signature); `seek`, `volume`, `stress`,
+`defrag` **0**. So it accounts for 2 of the 13, not 13 of 13.
+
+⚠ `volume_tests` carries the harness's sanitizer footer — **1 non-text control byte** replaced with
+`~`. The raw-byte emitter is still live. (Byte offsets preserved; the file is honest about it.)
+
+## ✅ STEP 3 — THE BEFORE-LIMB. RUN BECAUSE STEP 2 REPRODUCED THE TIMEOUTS
+
+| suite | limb A `455ed87` (pre-sprint driver) | limb B HEAD `8163827` |
+|---|---|---|
+| `directory` | ⛔ TIMEOUT 180 s | ⛔ TIMEOUT 180 s |
+| `dirhandle` | ✅ 25 pass / 0 fail, 13 s | ✅ 25 pass / 0 fail, 12 s |
+| `multicog` | ⛔ TIMEOUT 180 s | ⛔ TIMEOUT 180 s |
+
+⭐⭐ **IDENTICAL ON BOTH LIMBS.** By the sheet's own pre-registered reading — *"if they hang on BOTH,
+the CRC sprint is exonerated and this is the known unresolved hang"* — **the CRC sprint is exonerated
+for these three suites.** This is the before-limb run 4 never had.
+
+⚠ **THE CONFOUND, STATED RATHER THAN ENGINEERED AROUND:** both limbs ran on the card AFTER the sweep
+left it needing 4 repairs. The comparison is paired — same card state for both — so the A/B holds,
+but neither limb is a measurement on a healthy baseline. **I did not reformat between limbs**: that
+would have been inventing method, and it is the container's to author.
+
+## §5b — DERIVED QUEUE, OFFERED NOT RUN
+
+1. **`mount_tests` standalone at HEAD** — does the runaway `Free Space:` output reproduce outside the
+   sweep? Cheap, ~1 min, no physical change. Deepens STEP 2's own "record WHICH suites".
+2. **The other 11 timeouts** — no anchor yet for why they differ from the 2 with the digit signature.
+3. ⛔ **A reformat-then-repeat of STEP 2** would test whether the 13 timeouts shrink on a healthy
+   card. **This is an OFFER, not an action** — it is destructive and it changes the physical baseline.
+
+## STATE AT HAND-BACK
+
+- **Tree:** `git status --short -- src/ diagnostic-tests/` **clean**; driver restored to HEAD; index
+  clean (`git diff --cached` empty). Untracked `TEMP-NO-COMMIT/` is the container's.
+- **Sheet:** STEP 0 ✅ · STEP 1 ✅ all five rows · STEP 2 ✅ run, hard blocker recorded · STEP 3 ✅.
+  **Nothing on the sheet remains unrun.**
+- **Open question 2 is now ANSWERED, and the answer is no:** the shipping path is NOT undisturbed —
+  17 failed suites and a closing audit needing repairs.
+- **Hardware:** card `$0000_0F14` seated, socket **EDGE**, wires untouched. ⛔ **Card is UNHEALTHY** —
+  4 repairs outstanding, deliberately not repaired.
