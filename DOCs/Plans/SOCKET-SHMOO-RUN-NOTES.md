@@ -22019,3 +22019,80 @@ not yet localised.
 
 Tree clean, driver restored to HEAD, index clean. Card `$0000_0F14`, socket EDGE, reformatted at
 22:02Z then run C wrote to it; **no audit after C**, so current card state is unmeasured.
+
+---
+
+# SESSION 138 (cont.) — ⛔ STACK PROBE SANITY CHECK **FAILS ITS OWN CRITERION**. Arm 2 NOT run
+
+**Bench (executing) agent.** Baton taken 04:44:11Z. Run 1 (default arm = `crc_validation`) executed.
+⛔ **Stopped per the brief's own pre-registered criterion — heartbeats did not appear. Arm 2
+(`-D PROBE_ERROR_INJECTION`) NOT attempted:** nothing measured with a broken instrument counts.
+
+## ✅ WHAT WORKED — the vehicle launches correctly
+
+```
+Cog0  === SD_stack_probe: suite in a launched cog, stack owned and watched ===
+Cog0    stack longs: 1_024  (4_096 bytes)
+Cog1  INIT $0000_0FA8 $0000_18A4 jump
+Cog0    suite launched on cog 1            <- launch line names a cog ✅
+Cog1  * SD Card Driver - CRC Validation Tests
+Cog1     Dummy-CRC card: bDummyCrcCard = 0
+Cog1     Volume Label: P2-BENCH
+```
+
+Three cogs as designed — **0** monitor, **1** suite, **2** the driver's worker. The suite really ran:
+9 `Test #` lines appeared on cog 1.
+
+## ⛔ WHAT FAILED — the measurement itself never appears
+
+| token | occurrences in the whole log |
+|---|---|
+| `[stk]` | **0** |
+| `guard` | **0** |
+| `depth` | **0** |
+| `watermark` | **0** |
+
+**No heartbeat ever printed.** That is stop criterion #1, verbatim from the brief.
+
+## ⭐ WHAT PRINTED INSTEAD — and the numbers are the diagnosis
+
+**355 lines, each EXACTLY 65 622 characters, total 23 455 907 bytes (~23.4 MB) in 120 s.**
+Every one is a space-separated run of `0`:
+
+```
+[2026-08-29T22:45:03.085]  0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 ... 0
+```
+
+Distinct characters in such a line: `space - : . [ ] 0 2 3 4 5 6 8 9 T` — i.e. the timestamp prefix
+and then nothing but `0` and spaces.
+
+⭐ **THE ARITHMETIC IS THE USEFUL PART.** After the 26-character timestamp prefix, 65 596 chars at
+2 chars per value ≈ **32 798 values per line**. The stack is **1 024 longs**. So each line emits
+about **32× the size of the array it is meant to summarise** — this is not "the watermark printed as
+a list", it is an emission that over-runs its subject by more than an order of magnitude, repeatedly,
+and every line stops at the identical 65 622-char boundary.
+
+## TWO READINGS, AND I AM NOT CHOOSING BETWEEN THEM
+
+1. **Ordinary defect:** the watermark `debug()` has a wrong length or format argument and dumps
+   memory instead of a computed maximum. The identical per-line boundary favours this.
+2. ⭐ **Or it is the RUNAWAY-EMISSION CLASS AGAIN, in a third form.** C2-1 catalogued
+   `0_000_..._00X` (underscore-grouped digits, stray non-digit) and C2-2 catalogued raw control
+   bytes. This is space-separated zeros — same shape: *an emitter that starts and does not stop, at
+   a fixed cut-off.* ⚠ If so, the brand-new instrument reproduced the very class it was built to
+   help diagnose, on its first run, from **cog 0** — a different cog and a different vehicle from
+   every prior instance.
+
+⛔ Deciding between these needs the vehicle's source, which is the container's. Reported, not ruled.
+
+## ⚠ AND IT DID NOT MUTE THE BOARD
+
+Pre-flight measured 5 843 of 13 332 DEBUG bytes with the note that crossing the byte cap mutes the
+board silently. **It emitted 23.4 MB and the board kept talking** — so the compile-time string cap
+and runtime output volume are different budgets, and the 23 MB says nothing about the former.
+
+## STATE AT HAND-BACK
+
+Tree clean (the probe is a tracked vehicle; nothing was edited), index clean. Card `$0000_0F14`,
+socket EDGE, reformatted 22:44Z before the run; **no audit after**, so card state is unmeasured.
+⛔ **Arm 2 and the seven breadth arms remain unrun and should stay unrun until the heartbeat works.**
