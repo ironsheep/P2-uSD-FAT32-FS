@@ -201,70 +201,109 @@ NOTHING while the bench holds the baton, documentation included.** A future shee
 historical files uses `git show <sha>:path > path`, which does not touch the index.
 
 
-## ▶ WHAT TO RUN — THE LAYOUT CONTROL. Two runs, ~5 minutes, no swaps.
+## ▶ WHAT TO RUN — LAYOUT CONTROL, RETRY. One run, ~3 minutes.
 
-**Your bisect was exact and it landed on `8163827`. Then it stopped being about that
-commit.** Three measurements, container-side, since you handed back:
+**You were right to void run A and right not to fix `tools/` yourself.** The probe had
+four defects and all four are fixed in `tools/make_layout_probe.sh`. Each is recorded in
+its header because each is worth remembering:
 
-1. **`error_injection` NEVER CALLS `setTestForceR1`.** Only `crc_validation` does. So
-   `test_force_r1_count` is 0 for that entire suite and **the block `8163827` added cannot
-   execute.** Its logic is excluded by construction, not by argument.
-2. **The DEBUG data is byte-identical across the step** — 5,157 bytes both sides. The
-   string cap is not involved.
-3. **The image grew by exactly 36 bytes**, 56,928 to 56,964. That is the whole delta.
+1. **GNU-only `sed -i -E`.** The container is Linux; **the bench is macOS**, where `-i`
+   requires an argument, so `-E` was eaten as the backup suffix and the expression fell
+   back to BRE where `\1` has no group. ⭐ **Anything in `tools/` runs on BOTH sides.** Now
+   POSIX BRE, no `-i`, output through a temp file.
+2. **The guard validated the ANCHOR and nothing validated the EFFECT** — your words, and
+   they are exactly right. It now `cmp`s the file before and after and refuses if nothing
+   changed, then re-greps for the marker in the file it just wrote.
+3. **No restore on the failure path.** There is a `bail()` now and every exit goes through
+   it.
+4. **The success criterion named the wrong artifact.** My 56_928/56_964 were **no-debug**
+   builds; you build the test image **with** debug. That is why your 62_085 looked like a
+   discrepancy and was in fact the correct reading of an unpadded driver.
 
-Dead code, identical debug data, 36 bytes. The only mechanism left is **LAYOUT** — a
-latent defect whose blast radius moves with the position of everything after it. That
-would also explain what nothing else has: why the emission runs away as if reading memory,
-why `multicog` shows a cog re-initialising at an implausible address, and why the sweep
-got dramatically worse rather than a little worse.
+### Corrected numbers — all WITH-DEBUG test images, which is what your build prints
 
-### Run A — THE CONTROL, and it is the whole point
+| build | image | meaning |
+|---|---|---|
+| plain `25db225` | **62_085** | what run A actually built. Your proof (3) was correct |
+| **padded `25db225` +36** | **62_121** | what the control must produce |
+| HEAD `8163827` | **62_121** | identical size to the padded control, by construction |
 
-`tools/make_layout_probe.sh` writes a driver from any SHA with N inert padding bytes added
-to the `buf` DAT array. Those bytes are never read or written; every access is bounded by
-`SECTOR_SIZE`. **Padding clean `25db225` by 36 produces an image of 56,964 bytes — the
-exact size of HEAD**, differing from clean by nothing but position.
+### Run A, retry
 
 ```
 tools/make_layout_probe.sh 25db225 36
+git diff --numstat 25db225 -- src/micro_sd_fat32_fs.spin2      # MUST print: 1  1  src/...
 cd tools
 ./run_regression.sh --reformat-only
 ./run_test.sh ../src/regression-tests/SD_RT_error_injection_tests.spin2 -t 90
 cd .. && git checkout HEAD -- src/micro_sd_fat32_fs.spin2
 ```
 
-| outcome | what it means |
+⛔ **Check the numstat line BEFORE running.** If it does not print `1  1`, stop — the probe
+did not apply and the run would be void again. The script should now refuse loudly on its
+own, but a second check costs nothing and the first one lied once.
+
+| outcome | meaning |
 |---|---|
-| **FAILS like HEAD** (runaway at test 27, timeout) | ⭐ **LAYOUT IS PROVEN.** An inert pad broke a driver that passes clean. `8163827` is exonerated in substance — it perturbed position, it did not introduce a defect. We are hunting a pre-existing memory defect and no amount of reading that block will ever explain anything. **STOP AND HAND BACK — the next question is a different hunt.** |
-| **PASSES 36/0** | Size alone is not it; WHERE the bytes went matters. Go to run B. |
+| **FAILS like HEAD** (runaway at test 27, timeout) | ⭐ **LAYOUT PROVEN.** An inert pad broke a driver you measured passing 36/0 twice. `8163827` is exonerated in substance. We are hunting a pre-existing memory defect. **Hand back — the next question is a different hunt.** |
+| **PASSES 36/0** | Size alone is not it. Hand back; run B (pad HEAD instead) is the next step but is not worth your remaining window tonight. |
 
-### Run B — only if A passes
+⛔ **REFORMAT BEFORE THE RUN** — `error_injection` is one of the six that damages the card.
 
-Same, but pad HEAD instead: `tools/make_layout_probe.sh 8163827 36` (image 57,000).
+⚠ **Padding is a probe, not a remedy.** Nothing here fixes anything and the file is
+restored to HEAD after.
 
-- **PASSES** — shifting again cures it. Still layout sensitivity, different landing spot.
-  Equally decisive, and hand back.
-- **FAILS** — then the block matters despite being unreachable, which would be
-  extraordinary. Report it exactly and do not try to explain it.
+---
 
-⛔ **REFORMAT BEFORE EVERY RUN.** `error_injection` is one of the six suites your pass
-proved damages the card.
+## ▶ AND WHEN THE CARD WORK STOPS — STEPHEN'S REQUEST, YOUR PART ONLY
 
-⚠ **Do not read a pass as "fixed".** Nothing here fixes anything; padding is a probe, not
-a remedy, and the probe file is restored to HEAD after every run.
+He asked for a **P2KB CONTRIBUTIONS log**, sibling to your gaps log, answering *what did we
+learn, build or prove that works — that the next project should have, REGARDLESS of whether
+P2KB already had it?* The gaps log is scoped to failed lookups and is therefore silent
+about everything we figured out or were taught without searching. That silence is a scope
+boundary, not evidence of absence.
+
+⭐ **SCOPE CORRECTION, AND IT IS STEPHEN'S: MOST OF THIS IS THE CONTAINER'S, NOT YOURS.** I
+first passed you the whole task by reasoning from who owns the gaps log rather than from
+where the knowledge lives. He caught it. The code, the four seed techniques, the toolchain
+behaviours and everything he taught the container directly are mine to write, and I am
+writing them.
+
+**Your part is what only the bench can know**, and I would rather have twenty entries of
+that than a hundred of everything:
+
+- What silicon taught us that no datasheet says — the streamer reading the PIN not `IN` is
+  the model.
+- **The DEBUG cap's real usable ceiling**, measured on hardware. `check_debug_cap.sh` gates
+  at 13_332 against a documented 16_384. That measurement is yours; the container only
+  quotes it.
+- Card behaviours across the catalogue, and what a counterfeit does differently.
+- **Rig discipline** — the request → asserted → verified chain, and why a relayed
+  permission is not an assertion by the person whose permission it is. ⭐ **That one is
+  Stephen teaching YOU, it is written down nowhere else, and by his own framing the
+  taught items are the highest-value entries in the whole document.**
+- Negative results from the bench: what you ran that settled nothing, and why.
+
+**Every entry carries five parts** — `BEHAVIOUR` or `TECHNIQUE`; which specific limit it
+addresses (and which adjacent one it does NOT); `MEASURED` / `PROVEN IN USE` / `TAUGHT`
+with where the evidence lives; its boundary or an honest "unknown"; and whether another
+project would have to relearn it.
+
+**Write yours into `DOCs/Agent-Reports/P2KB-CONTRIBUTIONS-RUNNING-LOG.md`.** I own the
+merge and will not rewrite your evidence claims — I must not assert a measurement I did not
+make.
 
 ---
 
 ## ❓ Open questions
 
-1. **Is this layout sensitivity or logic?** Run A answers it, and A failing is the more
-   consequential answer.
-2. If layout: what is the latent defect? New hunt, not tonight's.
-3. Still unexplained by anything: `multicog` line 78, `Cog0 INIT $FFF0_1BB6 $0000_0000
-   load`. If layout is proven, this becomes the best single clue we have.
+1. **Layout or logic?** The retry answers it. It is currently **UNTESTED — neither
+   supported nor refuted** — and `8163827` is neither exonerated nor confirmed. The bisect
+   in `ccb8d9d` stands exactly as you handed it back.
+2. If layout: what is the latent defect? A new hunt.
+3. Unexplained by anything: `multicog` line 78, `Cog0 INIT $FFF0_1BB6 $0000_0000 load`.
 4. At least two populations exist regardless — STEP 3 proved `directory` and `multicog`
-   hang identically on `455ed87`, which predates the sprint.
+   hang identically on `455ed87`, predating the sprint.
 
 ---
 
