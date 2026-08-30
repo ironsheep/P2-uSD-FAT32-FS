@@ -743,6 +743,46 @@ PRI calcDataCRC(pData, len) : crc | raw
 
 Match/mismatch counters and the `setCRCValidation()` toggle are available via `SD_INCLUDE_DEBUG` (see Conditional Compilation).
 
+## CMD6 switch-status CRC — a divergence we take deliberately
+
+The specification carries exactly one instruction to a host about what to *do* after a
+CRC error, and it is not the one you would expect. §4.3.10, Switch Function Command:
+
+> If CRC error occurs on the status data, the host **should** issue a power cycle.
+
+§7.2.13 carries §4.3.10 into SPI mode with two named exceptions — the command is valid
+in the not-idle state, and the switching period is 8 clocks after the R1 end bit —
+**neither of which is the CRC rule**. So it applies to us.
+
+**What the driver does instead.** The CMD6 switch status is read through
+`fetchDataRegister()`, which retries `MAX_REG_CRC_ATTEMPTS` (2) times and then reports
+`E_CRC_ERROR`. No power cycle is attempted, because the driver has no control over card
+power and cannot attempt one.
+
+**Why this is a considered divergence and not a gap.** The power-cycle advice exists
+because a host that cannot trust the switch status has no other way to learn what mode
+the card is now in — a corrupt status leaves the host guessing whether the switch took
+effect, and guessing wrong means running the bus at a rate the card is not in.
+
+**We do not guess. We measure.** `do_attempt_high_speed()` never trusts the switch status
+as evidence that the card switched. It re-reads a real sector at the new rate and compares
+it long-by-long against a baseline captured at a safe rate. On any mismatch it drops back
+to 25 MHz, returns the card to default speed mode, reports `E_IO_ERROR` rather than the
+"card said no" that a mere absence of the feature would give, and invalidates the buffer
+holding the suspect-speed bytes. `hs_mode_active` is set at that one verified point and
+nowhere else.
+
+So the state the power cycle exists to recover from — a card in an unknown mode — is a
+state this driver does not enter. The obligation is also *should*, not *shall*.
+
+**What we are NOT claiming.** This is not a demonstration that a power cycle is
+unnecessary in general; it is that our recovery covers the case the advice is aimed at.
+A host without an empirical verification step should follow the specification.
+
+Ruled by Stephen, 2026-08-29, on the container's recommendation. Recorded here rather
+than left implicit, because a divergence nobody wrote down is indistinguishable from one
+nobody noticed.
+
 ## Command CRC-7
 
 Every command frame ends with a byte carrying a 7-bit CRC over the five bytes

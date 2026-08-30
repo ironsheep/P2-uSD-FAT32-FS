@@ -834,11 +834,20 @@ PUB go() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, retryA
     utils.evaluateSubBool(readCt <> MB_COUNT, @"the abort happened -- short count returned", true)
     utils.evaluateSubValue(sd.getCmd23Supported(), @"CMD23 support unchanged by our own abort", bCmd23Before)
     utils.evaluateSubBool(((sd.cardCapabilities() & sd.CC_CMD23_SUPPORTED) <> 0) == ((sd.getCmd23Supported()) <> 0), @"published capability agrees with the flag", true)
+    ' *** DISARM BEFORE THE RE-READ. *** This last check asks whether the BUS
+    ' recovered from the abort, and that has nothing to do with CMD23. Left armed,
+    ' the re-read runs the forced path again -- a COMPLETE read this time, which
+    ' correctly reaches the auto-stop verification, correctly finds a card that
+    ' never honoured the block count still streaming, correctly demotes it, and
+    ' zeroes the count on the CMD13 that follows. Every step of that is the driver
+    ' working; the test was simply asking the wrong question of a rigged
+    ' configuration. Measured as sub-check 4 failing at HEAD with 0 of 4 sectors,
+    ' bench session 138.
+    sd.setCmd23SupportOverride(0)
     sd.clearTestErrors()
     readCt := sd.readSectorsRaw(MB_START, MB_COUNT, @mbBuffer)
     utils.evaluateSubValue(readCt, @"and the bus was left usable", MB_COUNT)
     utils.showSubTestResults()
-    sd.setCmd23SupportOverride(0)
     sd.clearTestErrors()
 
     ' Test 29: a rejected data-response token must leave the card usable. The
@@ -847,32 +856,36 @@ PUB go() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, retryA
     ' programming: "If the card is reselected before the programming is finished
     ' ... all commands will be rejected." The damage lands on the NEXT operation.
     '
-    ' *** ALSO A GUARD. The hook substitutes the token the driver is told about; the
-    ' card really accepted the block and is not programming, so the busy period
-    ' this is meant to wait out does not exist here. It proves the arm is taken
-    ' and the card survives it. It cannot prove what the arm does to a card that
-    ' is genuinely busy -- that needs a card that produces a real $0D.
-    utils.startTest(@"A rejected data response leaves the card usable")
-    utils.setCheckCountPerTest(3)
-    sd.clearTestErrors()
-    utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $3C)
-    handle := sd.createFileNew(@crcFile2)
-    bytesWritten := 0
-    if handle >= 0
+    ' *** AN INJECTION WITHOUT A TARGET MEASURES NOTHING. *** The first version of
+    ' this test armed the hook around createFileNew() + writeHandle() on a new
+    ' file, where the first sector writes are the lazy first-cluster FAT update
+    ' and the directory entry -- and where a 512-byte writeHandle never flushes
+    ' the data sector at all, because do_write_h flushes only when the sector
+    ' fills AND bytes remain. So the forged $0D landed on a METADATA write, and
+    ' what followed was filesystem damage rather than the write path recovering.
+    ' It failed BYTE-IDENTICALLY with and without C9's fix, which is how we know
+    ' the fix was never what it was measuring. Raw write, one command, named
+    ' sector -- the same discipline tests 23 and 24 already use.
+    '
+    ' *** AND IT IS STILL A GUARD. *** The hook substitutes the token the driver
+    ' is TOLD about; the card really accepted the block. It proves the rejection
+    ' arm is taken and the card survives it. What it cannot prove is what that arm
+    ' does to a card genuinely left programming by a real $0D -- the case C9's
+    ' busy wait exists for. That remains untested by anything we own.
+    if cardSectors > CRC_SCRATCH_SEC
+        utils.startTest(@"A rejected data response leaves the card usable")
+        utils.setCheckCountPerTest(3)
+        sd.clearTestErrors()
+        utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $3C)
         sd.setTestForceDataResponse($0D)                                        ' write error, the token the spec names CMD13 for
-        bytesWritten := sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)
-        sd.closeFileHandle(handle)
-    utils.evaluateSubBool(bytesWritten <> BUFFER_SIZE, @"the rejection reached the caller", true)
-    sd.clearTestErrors()
-    utils.evaluateSubValue(sd.readSectorRaw(0, @readBuffer), @"the very next command is not rejected", 0)
-    sd.deleteFile(@crcFile2)
-    handle := sd.createFileNew(@crcFile2)
-    bytesWritten := 0
-    if handle >= 0
-        bytesWritten := sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)
-        sd.closeFileHandle(handle)
-    utils.evaluateSubValue(bytesWritten, @"and a normal write succeeds afterwards", BUFFER_SIZE)
-    utils.showSubTestResults()
+        status := sd.writeSectorRaw(CRC_SCRATCH_SEC, @writeBuffer)
+        utils.evaluateSubValue(status, @"the rejection reached the caller", sd.E_WRITE_REJECTED)
+        sd.clearTestErrors()
+        utils.evaluateSubValue(sd.readSectorRaw(0, @readBuffer), @"the very next command is not rejected", 0)
+        utils.evaluateSubValue(sd.writeSectorRaw(CRC_SCRATCH_SEC, @writeBuffer), @"and a normal write succeeds afterwards", 0)
+        utils.showSubTestResults()
+    else
+        debug("  [skip] the data-response rejection test needs > ", udec_(CRC_SCRATCH_SEC), " sectors -- NOT RUN, which is UNKNOWN and not a pass")
 
     ' ======================================================================
     ' Cleanup and Summary
