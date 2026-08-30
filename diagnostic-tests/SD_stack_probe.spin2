@@ -62,11 +62,11 @@ CON
 
     HEARTBEAT_MS  = 1000                                                        ' slow on purpose -- see the interference note above
 
-    ' isp_stack_check's own sentinels, duplicated here because we read the guard OURSELVES.
-    ' checkStack() HALTS the calling cog when the guard is broken, which would kill the monitor
-    ' at exactly the moment it becomes interesting.
-    NOT_WRITTEN   = $DEAD_BEEF
-    DO_NOT_WRITE  = $FEED_F00D
+    ' ⛔ THE SENTINELS ARE NOT DUPLICATED HERE, AND THE FIRST VERSION OF THIS FILE GOT IT WRONG.
+    ' It invented $DEAD_BEEF / $FEED_F00D instead of reading isp_stack_check's own values
+    ' ($a5a50df0 / $addee5e5), so the guard was compared against a constant the object never
+    ' writes and could only ever read BROKEN. A duplicated constant is a constant that drifts;
+    ' this reads the object's, so it cannot.
 
 ' The suite under test enables the whole driver feature set; the exportdef must be in the
 ' TOP-LEVEL file, so it lives here rather than in the suite.
@@ -113,6 +113,14 @@ PUB main() | cid, depth, peak, guardOk, ticks
     ' Sentinel-fill and lay the guard. Everything the watermark means depends on this.
     stk.prepStackForCheck(@suite_stack, STACK_LONGS)
 
+    ' *** PROVE THE MONITOR PATH BEFORE ANYTHING ELSE CAN DROWN IT. *** The first run of this
+    ' vehicle printed its three banner lines and then never emitted a single [stk] line, while
+    ' 23.4 MB of runaway output arrived from elsewhere. Emitted HERE -- after prep, BEFORE the
+    ' suite exists and can emit anything at all -- this line reads depth=0 guard=1 on a healthy
+    ' instrument, and its ABSENCE now distinguishes "the monitor never worked" from "the monitor
+    ' was drowned". Those needed telling apart and could not be.
+    emitStk(0, 0)
+
     cid := cogspin(NEWCOG, runSuite(), @suite_stack)
     if cid < 0
         debug("  FATAL: no cog available for the suite")
@@ -132,11 +140,9 @@ PUB main() | cid, depth, peak, guardOk, ticks
         ticks++
         depth := stk.getStackDepth(@suite_stack, STACK_LONGS)
         peak := peak #> depth
-        guardOk := (suite_guard == DO_NOT_WRITE) ? 1 : 0
+        guardOk := (suite_guard == stk.DO_NOT_WRITE_MARK) ? 1 : 0
 
-        ' ONE SHORT LINE. Long formatted lines are what burn the debug byte budget, and a
-        ' monitor that costs more than what it measures is not a monitor.
-        debug("  [stk] t=", udec_(ticks), " depth=", udec_(depth), " peak=", udec_(peak), " guard=", udec_(guardOk), " done=", udec_(suite_done))
+        emitStk(ticks, peak)
 
         if guardOk == 0
             debug("  [stk] *** GUARD BROKEN -- the suite cog exceeded ", udec_(STACK_LONGS), " longs ***")
@@ -147,6 +153,13 @@ PUB main() | cid, depth, peak, guardOk, ticks
     debug(" ")
     debug("  [stk] FINAL peak ", udec_(peak), " of ", udec_(STACK_LONGS), " longs, headroom ", udec_(STACK_LONGS - peak))
     debug("END_SESSION")
+
+PRI emitStk(tick, peak) | depth, guardOk
+' ONE SHORT LINE, emitted from exactly one place. Long formatted lines are what burn the debug
+' byte budget, and a monitor that costs more than what it measures is not a monitor.
+    depth := stk.getStackDepth(@suite_stack, STACK_LONGS)
+    guardOk := (suite_guard == stk.DO_NOT_WRITE_MARK) ? 1 : 0
+    debug("  [stk] t=", udec_(tick), " depth=", udec_(depth), " peak=", udec_(peak), " guard=", udec_(guardOk), " done=", udec_(suite_done))
 
 PRI runSuite()
 ' Runs the suite under test in the launched cog. Nothing else belongs here -- every long this

@@ -201,33 +201,41 @@ NOTHING while the bench holds the baton, documentation included.** A future shee
 historical files uses `git show <sha>:path > path`, which does not touch the index.
 
 
-## ▶ WHAT TO RUN — SANITY CHECK THE NEW INSTRUMENT, THEN USE IT. Two runs, ~5 min.
+## ▶ WHAT TO RUN — SANITY CHECK, REPAIRED. One run, ~3 min.
 
-**New vehicle: `diagnostic-tests/SD_stack_probe.spin2`.** It runs a regression suite in a
-**launched cog whose stack we own** — 1024 longs, sentinel-filled, guard long past the end —
-while **cog 0 watches from outside** and reports the high-water mark once per second.
+**You were right to stop, and both defects were mine.**
 
-### Why this exists
+**Defect 1, certain:** I hardcoded `$DEAD_BEEF`/`$FEED_F00D` as the stack sentinels.
+`isp_stack_check` writes `$a5a50df0`/`$addee5e5`. The guard was compared against a constant
+the object never writes and could only ever read broken. It now reads
+`stk.DO_NOT_WRITE_MARK` — the object's own value — so it cannot drift.
 
-Cog 0's Spin2 stack **cannot be sized, bounded or guarded.** Base is `DBASE` just after VAR,
-it grows upward, a call frame is 6 longs plus locals, and **there is no comparison of `PTRA`
-against any limit anywhere in the interpreter.** P1's `_STACK`/`_FREE` are inert in Spin2 —
-proven by byte-identical compiles. So every suite to date has run its whole depth on an
-unmeasurable stack, and moving it to a cog we launch is the *only* way to measure it.
+**Defect 2, the one your arithmetic found:** no `[stk]` line ever appeared. The probe now
+emits a **baseline heartbeat AFTER prep and BEFORE the suite is launched**, when nothing
+else exists to emit. On a healthy instrument that reads `depth=0 guard=1`.
 
-⭐ **THE EVIDENCE IS THE WATERMARK, NOT PASS/FAIL.** Moving a suite off cog 0 also changes
-hub layout, and layout alone relocates failures — you measured that yourself. So a pass here
-proves nothing on its own. The watermark is a direct measurement and is not
-layout-contaminated. **A clean negative — ample headroom, guard intact — EXCLUDES stack
-overflow for that cog,** and an exclusion is worth as much as a hit.
+### What I proved from your log — and what I did NOT
 
-⭐ **AND IT ANSWERS THE HANG-VERSUS-EMISSION QUESTION.** Cog 0 monitors rather than idling,
-precisely because our failures HANG and never reach an end-of-run report. So: **if the
-suite's output dies while the heartbeat keeps printing cleanly, the debug channel is ALIVE
-and the suite cog is stuck. If both die together, the failure is below both.** Four
-signature classes have not settled that.
+The runaway starts **on Cog1, mid-`startTest()`**, at the "Register CRC" group:
 
-### RUN 1 — SANITY CHECK. Default arm, which is deliberately the CONTROL.
+```
+Cog1  * Test Group: Register CRC
+Cog1  * Test #4_094_447_620 0 0 0 0 0 ...
+```
+
+The statement is `debug("* Test #", udec_(numberTests), ": ", zstr_(pTestDescription))`.
+**Both the `": "` separator and the description are missing**, not just the number.
+`$F40C5004` is not a hub pointer (beyond 512 KB), not either sentinel, not ASCII.
+
+**Two readings, and I am not choosing between them:**
+
+- **A — the counter was really corrupted.** `numberTests` is a DAT long; the suite's stack
+  is a 1024-long buffer adjacent to other objects' DAT, so an overflow is the candidate.
+- **B — an emission defect, not corruption.** The record is malformed and the number is a
+  mis-parse. ⭐ **The missing `": "` favours B** — corruption of the counter alone would
+  still print the separator and the string.
+
+### THIS RUN IS THE DISCRIMINATOR. Three outcomes, no guessing.
 
 ```
 cd tools
@@ -235,52 +243,26 @@ cd tools
 ./run_test.sh ../diagnostic-tests/SD_stack_probe.spin2 -t 120
 ```
 
-Default build selects **`SD_RT_crc_validation_tests`** — known-passing, 29/0 in your
-isolation pass. **An instrument whose default arm is a known-good suite tells you it works
-before you point it at something that is not.**
+| what you see | what it means |
+|---|---|
+| `[stk] ... guard=0` | something wrote past the stack → **reading A**, and the probe found what it was built to find |
+| `[stk] ... guard=1` and the runaway recurs | nothing overflowed → **reading B**, a formatting defect in the emission path |
+| **no `[stk]` line at all, not even the pre-launch one** | the monitor itself never worked; both readings are premature and this is my defect again |
 
-**What "the instrument works" looks like:** the launch line names a cog; `[stk]` heartbeats
-appear roughly once per second with a plausible non-zero `depth`; `guard=1` throughout; the
-suite's own output interleaves; the suite reaches its own `END_SESSION`.
+⛔ **Report the pre-launch `[stk]` line specifically** — present or absent. It is the whole
+point of the repair and it is the first line after `stack longs:`.
 
-⛔ **If the heartbeats do not appear, or `depth` reads 0 forever, or `guard=0` from the
-start — STOP.** The instrument is wrong and nothing measured with it counts. Hand back;
-that is a container defect and it is mine.
+⚠ If the 23 MB runaway recurs, that is expected and not a new finding. Let the cap end it.
 
-⚠ Expect the suite's own `END_SESSION` to end capture before cog 0 prints its FINAL line.
-That is fine and expected on a passing suite — the per-second heartbeats already carry the
-peak. On a HANGING suite the heartbeats simply continue to the cap, which is the case this
-was built for.
-
-### RUN 2 — the reproducer, once run 1 is clean
-
-```
-./run_regression.sh --reformat-only
-./run_test.sh ../diagnostic-tests/SD_stack_probe.spin2 -D PROBE_ERROR_INJECTION -t 120
-```
-
-`error_injection` fails standalone on demand at test 27. Report: the watermark trail, the
-guard, whether heartbeats survive the suite going quiet, and where it stops.
-
-**Other arms exist and need no source edit** — `-D PROBE_VOLUME`, `PROBE_MULTICOG`,
-`PROBE_COGCWD`, `PROBE_WRITE_INTEGRITY`, `PROBE_TIMESTAMP`, `PROBE_DIRECTORY`,
-`PROBE_STRESS`. That is the breadth pass, ready when we want it.
-
-⛔ **REFORMAT BEFORE EACH RUN.** Both suites here are card-writing.
-
-### Pre-flight already done container-side
-
-Both DEBUG caps measured on the vehicle: **5,843 of 13,332 bytes, 12 of 255 records.**
-Crossing the byte cap mutes the board silently, so this was not optional.
+⛔ **REFORMAT FIRST.**
 
 ---
 
 ## ❓ Open questions
 
-1. Does the instrument behave on a known-good suite? Run 1.
-2. What is a suite's real stack watermark — and is the guard ever broken?
-3. **Do the heartbeats survive a suite going silent?** The hang-vs-emission discriminator.
-4. Still unexplained: `multicog` line 78, `Cog0 INIT $FFF0_1BB6 $0000_0000 load`.
+1. Guard intact or broken? Reading A or B. **This run answers it.**
+2. Does the monitor emit at all?
+3. Still unexplained: `multicog` line 78, `Cog0 INIT $FFF0_1BB6 $0000_0000 load`.
 
 ---
 
