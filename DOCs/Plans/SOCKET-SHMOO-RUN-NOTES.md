@@ -21822,3 +21822,75 @@ before run A is retried, or the retry cannot be checked either.
 - **Tree clean**, driver restored to HEAD, index clean. ⚠ Note the probe left the driver modified on
   disk after it ran — **it does not restore on its failure path** either. The bench restored it.
 - Card `$0000_0F14`, socket EDGE, reformatted before run A, last state clean.
+
+---
+
+# SESSION 138 (cont.) — ✅ LAYOUT CONTROL RETRY IS **VALID** AND IT **PASSES**. Layout-by-size REFUTED
+
+**Bench (executing) agent.** Baton taken 03:47:06Z. The rebuilt probe works.
+
+## THE CONTROL IS VALID THIS TIME — all three checks hold
+
+| check | required | observed |
+|---|---|---|
+| probe applied the edit | non-silent | ✅ printed the padded line: `buf BYTE 0[SECTOR_SIZE + 36]` at :1229 |
+| `git diff --numstat 25db225` | `1 1` | ✅ **`1  1`** |
+| built image (with-debug) | **62121** = HEAD | ✅ **62121** |
+
+## ⭐ RESULT: **36 Tests — Pass: 36, Fail: 0**, 40 s, `END_SESSION` reached
+
+**A driver byte-for-byte the same SIZE as HEAD, differing only by 36 inert pad bytes at `buf`, runs
+CLEAN — while HEAD times out with runaway emission.**
+
+### What this establishes, stated narrowly
+
+⛔ **Byte-count equivalence alone does NOT reproduce the failure.** Growing a known-good driver to
+HEAD's exact image size does not make it fail.
+
+⛔ **`8163827` IS NOT EXONERATED.** The brief's exoneration branch was *"if A fails like HEAD"*. It
+did not fail. So the bisect result in `ccb8d9d` stands **unchanged and still points at `8163827`**.
+
+⚠ **The layout hypothesis is NOT refuted either — only its simplest form is.** "Any 36 bytes of
+growth" is dead. "*Where* the bytes land matters" is untested, and run B (padding HEAD) was the
+designed test for it. Per the brief I did **not** run B: it was explicitly scoped out of the
+remaining window.
+
+⭐ **Container's own correction, recorded because it vindicates the earlier void:** the 56928/56964
+figures were **no-debug** builds while the bench builds test images **with** debug. So the bench's
+62085 reading in the voided run A was **correct** and correctly identified as an unpadded driver —
+the "size discrepancy" was a wrong success criterion, not a wrong measurement.
+
+## FOUR PROBE DEFECTS FIXED (container's, recorded here because the bench found them)
+
+1. **`sed -i -E` is GNU-only** — on macOS `-i` takes a mandatory argument, so `-E` was eaten as the
+   backup suffix and the expression fell back to BRE. ⭐ **Anything in `tools/` runs on BOTH sides.**
+2. **The guard validated the ANCHOR, not the EFFECT** — now `cmp`s before/after and re-greps the
+   marker in the file it just wrote.
+3. **No restore on the failure path** — now a `bail()` on every exit.
+4. **The success criterion named the wrong artifact** (no-debug vs with-debug sizes).
+
+## ✅ ALSO DELIVERED THIS TURN — the bench half of the P2KB contributions log
+
+`DOCs/Agent-Reports/P2KB-CONTRIBUTIONS-RUNNING-LOG.md`, sibling to the gaps log. **Scoped per
+Stephen's correction: only what the bench can know.** Five parts —
+**C1** silicon behaviour no datasheet states (smart pin blocks the streamer's read; launch delay
+tracks ns not sysclks; the 350 MHz-only step; layout sensitivity certified 2026-08-12 incl. the
+never-executed 42 bytes; `P_HIGH_15K`; bilateral NCO; the debug ISR is event-triggered);
+**C2** the DEBUG channel measured on hardware (the runaway emitter and its stray non-digit, with the
+value always correct; 1387 raw control bytes; the drain; the marker false-greens **and** false-reds);
+**C3** card behaviour across the catalogue (the counterfeit class, dummy data CRC, formatter sysclk,
+⛔ the identical-label twins, TRAN_SPEED as a claim);
+**C4 — TAUGHT, and Stephen's framing puts it highest** (⭐ a relayed permission is not an assertion
+by the person whose permission it is; the `request→asserted→verified` chain; `defined:` ≠ `verified:`;
+the gap-not-resume-type wake test; measure the card / ask about wires; per-step socket; never
+substitute a card);
+**C5** how an instrument lies (⭐ the anchor-vs-effect guard from tonight; shared scripts run on both
+OSes; a pass in isolation is not a pass; read the whole artifact; uniform references hide one-bit
+shifts; and the honest counter-example where a generous cap killed **our own** hypothesis).
+
+Every entry names what was measured, on what, when. Where a figure is the container's it says so.
+
+## STATE AT HAND-BACK
+
+Tree clean, driver restored to HEAD, index clean. Card `$0000_0F14`, socket EDGE, reformatted before
+the run, last state clean. **Run B not attempted — scoped out by the brief, not skipped.**
