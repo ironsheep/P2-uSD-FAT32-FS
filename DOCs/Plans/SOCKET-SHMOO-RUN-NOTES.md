@@ -22096,3 +22096,85 @@ and runtime output volume are different budgets, and the 23 MB says nothing abou
 Tree clean (the probe is a tracked vehicle; nothing was edited), index clean. Card `$0000_0F14`,
 socket EDGE, reformatted 22:44Z before the run; **no audit after**, so card state is unmeasured.
 ⛔ **Arm 2 and the seven breadth arms remain unrun and should stay unrun until the heartbeat works.**
+
+---
+
+# SESSION 138 (cont.) — ✅ STACK PROBE **WORKS**. OVERFLOW **EXCLUDED**. And the runaway did NOT recur
+
+**Bench (executing) agent.** Baton taken 05:02:15Z. Repaired vehicle, default arm (`crc_validation`).
+
+## ✅ THE PRE-LAUNCH `[stk]` LINE IS PRESENT — the specific thing asked for
+
+```
+Cog0    stack longs: 1_024  (4_096 bytes)
+Cog0    [stk] t=0 depth=0 peak=0 guard=1 done=0      <- PRE-LAUNCH. Monitor proven alive.
+Cog1  INIT $0000_0FA8 $0000_18A8 jump
+Cog0    suite launched on cog 1
+```
+
+It fires **after prep, before the launch**, when nothing else exists to emit. The monitor works.
+
+## THE FULL HEARTBEAT TRAIL
+
+| t | depth | peak | guard | done |
+|---|---|---|---|---|
+| 0 | 0 | 0 | **1** | 0 |
+| 1 | 73 | 73 | **1** | 0 |
+| 2 | 73 | 73 | **1** | 0 |
+| 3 | 76 | 76 | **1** | 0 |
+| 4 | 76 | 76 | **1** | 0 |
+
+Once per second, plausible non-zero depth, `guard=1` throughout, suite output interleaving, and the
+suite reached its own `END_SESSION`. **Every criterion in the brief's "what good looks like" is met.**
+
+## ⭐ THE MEASUREMENT: **PEAK 76 LONGS OF 1 024 — 7.4 %**
+
+⭐ **STACK OVERFLOW IS EXCLUDED for this suite on this cog.** `guard=1` at every sample and a peak
+of 76 against a 1 024-long allocation is not a near miss — it is **13× headroom**. Per the brief's
+own framing, *an exclusion is worth as much as a hit*, and this is a clean one.
+
+## ⛔ BUT IT IS A FOURTH OUTCOME, NOT ONE OF THE THREE
+
+The brief enumerated: `guard=0` → overflow (reading A); `guard=1` **with the runaway recurring** →
+emission defect (reading B); no `[stk]` → monitor still broken.
+
+**What happened: `guard=1` AND THE RUNAWAY DID NOT RECUR AT ALL.**
+
+| | previous run | this run |
+|---|---|---|
+| log size | **23 455 907 bytes** | **13 141 bytes** |
+| lines | 454 | 216 |
+| giant lines (>500 ch) | 355 | **0** |
+| runaway-digit lines | — | **0** |
+| suite result | died mid-startTest | ✅ **29 Tests — Pass: 29, Fail: 0** |
+
+The brief predicted recurrence as *expected and not a new finding*. It did not recur.
+
+## ⛔ WHY THIS CANNOT EXONERATE ANYTHING — and it is the night's own lesson
+
+**The vehicle's SOURCE CHANGED between the two runs** (sentinel constants fixed, baseline heartbeat
+relocated). That changes its code size, and therefore its layout.
+
+⭐ **Run C proved TONIGHT that layout alone relocates and even removes these failures** — 40 bytes of
+never-called code turned a passing driver into a failing one. So a runaway that vanishes across a
+source edit to the vehicle is **exactly what layout sensitivity predicts**, and its disappearance is
+**not attributable** to the sentinel fix, to cog 1, or to anything else. ⛔ Do not read it as fixed.
+
+⚠ **Same caution on the suite result, and the brief said so first:** `29/0` here **includes tests 28
+and 29, which FAIL at HEAD on cog 0**. Moving the suite off cog 0 changes hub layout, so that pass
+proves nothing by itself. ⭐ **The watermark is the evidence; the pass is not.** That distinction is
+the container's and it held up exactly as written.
+
+## WHAT IS AND IS NOT SETTLED
+
+✅ **SETTLED:** the instrument functions. Stack overflow is **excluded** for `crc_validation` on a
+launched cog — `guard=1`, peak 76/1 024.
+⛔ **NOT SETTLED:** reading A vs reading B for the *runaway*. This run could not discriminate them
+because the phenomenon was absent. The `-D PROBE_ERROR_INJECTION` arm — the on-demand reproducer —
+is now the one that can, and it did not run.
+
+## STATE AT HAND-BACK
+
+Tree clean, nothing edited, index clean. Card `$0000_0F14`, socket EDGE, reformatted 23:02Z before
+the run; suite passed and reached `END_SESSION`, so no audit taken — card state unmeasured.
+**Seven breadth arms still unrun.**
