@@ -21950,3 +21950,72 @@ authoring-owned.
 Tree clean, driver restored to HEAD, index clean. Card `$0000_0F14`, socket EDGE, reformatted before
 the run, last state as `error_injection` left it (that suite damages the card — 3 lost clusters in
 the isolation pass; **no audit run after B**, so the current card state is unmeasured).
+
+---
+
+# SESSION 138 (cont.) — ⭐⭐⭐ RUN C IS DECISIVE. **FORTY BYTES OF NEVER-CALLED CODE BREAK A DRIVER THAT PASSES**
+
+**Bench (executing) agent.** Baton taken 03:59:59Z. Ordering honoured: **audit → reformat → probe →
+run**, so run B's damage was recorded before the reformat erased it.
+
+## ✅ RUN B's DAMAGE, RECORDED BEFORE ERASURE
+
+`SD_FAT32_audit` @ 22:01Z — **`STATUS: REPAIRS NEEDED`, 2 repairs, free clusters 1907818.** Then
+reformatted to a clean baseline.
+
+## THE RUN
+
+`./tools/make_code_probe.sh 25db225 2` inserted two inert never-called methods before `cmdWithCRC`:
+`PRI layoutProbePad0(seed)` at :9286 and `PRI layoutProbePad1(seed)` at :9293.
+
+| check | required | observed |
+|---|---|---|
+| numstat vs `25db225` | insertions only | ✅ **`14  0`** |
+| built image | 62125 (calibrated) | ✅ **62125** |
+| pads never called | 0 call sites | ✅ **`grep -c layoutProbePad` = 2** — the two declarations and nothing else |
+
+### ⛔ RESULT: **TIMEOUT at 90 s**, stopped at `* Test #20: Failed move never leaves the file in two directories`. 134 lines, **zero runaway digits, no control bytes — Class B, silent stop.**
+
+## ⭐⭐⭐ THE FINDING
+
+**Inserting 40 bytes of code that CANNOT EXECUTE into a driver that passes 36/0 makes it fail.**
+
+### The complete ladder
+
+| build | image | code moved | DAT moved | result | stopped | class |
+|---|---|---|---|---|---|---|
+| `25db225` | 62085 | — | — | ✅ **pass 36/0** | — | — |
+| `25db225` + 36 DAT | 62121 | no | yes | ✅ **pass 36/0** | — | — |
+| **`25db225` + 2 dead methods** | **62125** | **YES** | yes | ⛔ **FAIL** | **#20** | **B** |
+| `8163827` (HEAD) | 62121 | yes | no | ⛔ fail | #27 | **A** |
+| `8163827` + 36 DAT | 62157 | yes | yes | ⛔ fail | #15 | **B** |
+
+### What this establishes
+
+1. ⭐ **`8163827` IS EXONERATED IN SUBSTANCE.** Its block's *content* cannot be the cause: a driver
+   containing **no new logic at all** — only dead code occupying space — fails the same way. This is
+   the exoneration run A was designed to deliver and structurally could not.
+2. ⭐ **ONLY POSITION EVER MATTERED.** The container had already excluded the block's logic *by
+   construction* (`error_injection` never calls `setTestForceR1`, so `test_force_r1_count` is 0 and
+   the block is unreachable in that suite). Run C closes it from the other side: the same failure
+   appears with no such block present.
+3. ⭐ **CODE POSITION, NOT SIZE, AND NOT DATA POSITION.** 36 bytes of DAT on the same driver
+   **passes**; 40 bytes of code **fails**. Byte count is not the variable — what moves is.
+4. ⭐ **THE FAILURE POINT TRACKS LAYOUT.** Three layouts, three different stop points — **#15, #20,
+   #27** — and two signature classes across them. The defect is positional and its *symptom* is a
+   function of where things land.
+
+## ⭐ AND IT CONNECTS TO A CERTIFIED PRECEDENT
+
+This project has seen this shape before and certified it: **2026-08-12**, a write-path `RDFAST`
+inside the SCK phase window, fix `3fee3f0`, sawtooth phase model, `tx_align_delay = 4`, losing phase
+pad ≡ 1 mod hp — proven by seven layout perturbations, card 2b then 574/574 green. ⭐ **Its tell was
+identical: a never-executed 42-byte block flipped which suites passed.** Tonight is a
+**deliberately reproduced** instance of the same class rather than a mystery. ⚠ Recorded as the same
+*shape*, not asserted as the same *defect* — the earlier one was in the write path and this one is
+not yet localised.
+
+## STATE AT HAND-BACK
+
+Tree clean, driver restored to HEAD, index clean. Card `$0000_0F14`, socket EDGE, reformatted at
+22:02Z then run C wrote to it; **no audit after C**, so current card state is unmeasured.
