@@ -23546,3 +23546,120 @@ a longer tail would have hidden the same control one vehicle later.
    was that nothing reproduces. Either the instability is genuinely receding, or it is dormant and the
    failure board's cells remain unreadable. **Two samples cannot tell those apart**, and the difference
    decides whether the earlier n=1 analysis can be revisited or must stay retired.
+
+---
+
+# Session 139l — bench — 2026-08-31. ⭐⭐ THE TEST THAT "COULD NOT FAIL" FAILED ON ITS FIRST HARDWARE RUN.
+
+**Written by:** the EXECUTING agent (macOS host, P2 Edge). Brief: run sheet, session 107i.
+**Written before reading any container response.** Scoped SHA **`a619fb5`** — matches. Tree clean, `main`.
+
+## ⭐⭐ 1. `SD_RT_multiblock_tests` #8 IS **RED**, AND IT IS THE PRE-REGISTERED DEFECT SHAPE
+
+```
+* Test #8: Mid-stream rejection reports the blocks actually accepted
+  [mid-stream] written=0 errCount=1
+  Sub-Test: reports exactly the 2 blocks accepted
+  Value: 0 (expected 2)
+   -> Sub-FAIL
+```
+
+**The brief pre-registered all three readings:**
+
+> *"a driver that counted the rejected block reports **3 or 4**, one that **abandoned the transfer**
+> reports **0**, and only **2** is correct."*
+
+⛔ **The silicon returned `written=0`. That is the "abandoned the transfer" limb, verbatim.**
+`errCount=1` confirms the new `setTestForceDataResponseAfter(token, 3)` hook fired — the injection
+reached block 3 of 4 as designed.
+
+⭐⭐ **AND IT ANSWERS THE CONTAINER'S OWN DECLARED WORRY.** The brief said:
+
+> *"DECLARED: this test has never been seen RED, because `writeSectors` was already correct — there is
+> no defect for it to catch. By this project's own standard that makes it indistinguishable from a test
+> that cannot fail."*
+
+**It is now distinguishable. It failed on its first run on hardware, without a scratch build, in one of
+the three ways the brief itself enumerated.** The proposed "cheap red on a scratch build" is not needed
+to certify this test — the real driver supplied the red.
+
+⚠ **And the premise it rested on does not survive:** *"`writeSectors` was already correct"* is the
+assumption the test was built to be redundant against, and the measurement disagrees.
+
+⛔ **Recorded, NOT classified** — whether the fault is in `writeSectors`' accounting, in the new hook,
+or in the test's expectation is the authoring side's to rule on. What the bench can say is that the
+observation matches the brief's own defect limb exactly, and does not match either non-defect limb.
+
+⚠ **Flagging for the RELEASE GATE, since the classification is a project rule rather than my verdict:**
+on its face a caller whose multi-block write is rejected mid-stream is told **0 blocks were written when
+2 were accepted by the card**. That is a wrong result reaching a user of the shipped driver, which is
+the `CLAUDE.md` definition of user-affecting. **The container should classify it explicitly rather than
+let it sit.**
+
+## ⭐ 2. THE REST OF THE SWEEP IS A THIRD IDENTICAL SAMPLE
+
+`588 pass / 1 fail`, 431 s, 28 reformats (324 s), `[fsck] clean, nothing to reclaim`,
+`[audit] closing OK (23/23)`.
+
+**Diffed mechanically against the previous green (`571dc88`), all 28 suites:**
+
+```
+3c3
+< SD_RT_multiblock_tests 7 0
+> SD_RT_multiblock_tests 7 1
+```
+
+⭐ **That is the ONLY delta in the entire table.** Twenty-seven suites byte-identical for the **third**
+consecutive sweep, across **three** different drivers — and the single change is precisely the new test
+the container added. **Nothing else moved**, which is the cleanest attribution the campaign has
+produced: the failure is the new test, not the tree around it.
+
+## 3. THE DEBUG-vs-STREAMER PROBE — NULL, 3/3, CONTROL CLEAN
+
+| arm | run 1 | run 2 | run 3 |
+|---|---|---|---|
+| **A (CONTROL)** 200 reads, no concurrent debug | 200/200, 0 CRC | 200/200, 0 CRC | 200/200, 0 CRC |
+| **B** 200 reads while a cog emits debug flat out | 200/200, 0 CRC | 200/200, 0 CRC | 200/200, 0 CRC |
+| verdict | `NO EFFECT MEASURED` | `NO EFFECT MEASURED` | `NO EFFECT MEASURED` |
+
+No run aborted `INCONCLUSIVE`; the control was clean every time. ✅ The container's own observer is not
+implicated **at this rate**, and the simplest form of the P2KB `streamer_interaction` hypothesis for
+`file_ops` #34 gets no support here.
+
+⛔ **BUT THE PROBE HAS NO POSITIVE CONTROL, AND THIS IS THE SAME SHAPE AS THE LAST FOUR ROUNDS.** Arm A
+proves *reads work*. **Nothing demonstrates that arm B COULD have come back dirty** had a disturbance
+occurred. So `NO EFFECT MEASURED` and *"the detector is not sensitive enough to see it"* are currently
+indistinguishable — the project's own *a check that cannot fail has not been verified* trap, one level
+out from where it kept appearing in the lock thread. ⭐ **A known-bad limb** — a deliberately corrupted
+read, or a debug rate high enough to force a miss — **would establish the detector can report dirty.**
+⛔ Offered, not run: it needs a source change.
+
+⭐ The brief already said a null here is not a general exoneration. This is the mechanical reason why.
+
+## 4. `multicog` #13 AND `file_ops` #34 — REPORTED SEPARATELY, AS ALWAYS
+
+`multicog` **15/0 in 3 s**; `file_ops` **35/0 in 14 s**. Neither hung. **Now 0-for-3 across three
+sweeps.** ⛔ **Not exercised, therefore not explained** — three greens' worth of absence changes only
+how expensive they are to catch.
+
+## 5. `153 of 512` — FIVE FOR FIVE
+
+Fifth consecutive sweep, fifth driver, same suite, same figure. `Deepest suite cog: 128 of 1024,
+896 spare`.
+
+## STATE AT HAND-BACK
+
+- Tree `main`, HEAD/scoped `a619fb5`, scoped clean, nothing staged, no source edited by this side.
+- Card `$0000_0F14`, socket EDGE. Entered with nothing to reclaim, left `OK (23/23)`. **Three sweeps
+  running.** The mid-stream rejection test writes to the card and the closing audit is still clean.
+- All three briefed steps ran. Nothing owed.
+
+## OPEN QUESTIONS
+
+1. ⭐⭐ **NEW AND ACTIONABLE:** `writeSectors` reports **0** blocks written where **2** were accepted, on
+   a mid-stream CMD25 rejection. Pre-registered as the "abandoned the transfer" defect limb. Needs a
+   RELEASE-GATE classification.
+2. ⛔ **The debug/streamer probe needs a positive control** before its null can carry weight.
+3. ⛔ **`multicog` #13 — unexplained, 0-for-3.**
+4. ⛔ **`file_ops` #34 — unexplained, 0-for-3.** The probe was aimed at its class and found nothing.
+5. ⛔ **The identify wedge — unattributed.**
