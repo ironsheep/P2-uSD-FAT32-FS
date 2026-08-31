@@ -1247,6 +1247,7 @@ DAT  ' ---- Singleton Control ----
         test_force_r1_value                     LONG    0                        ' The R1 byte to substitute
         test_force_r1_count                     LONG    0                        ' How many more of that command to substitute on: 1 exercises the retry, MAX exercises exhaustion
         test_force_dresp                        LONG    -1                       ' Substitute the write data-response token, so the CRC-reject, write-error and unknown arms are reachable from a healthy card (-1 = report what the card sent)
+        test_force_dresp_skip                   LONG    0                        ' Let this many data responses through untouched first, so a MID-STREAM block of a CMD25 can be the one rejected
 #endif
 
         ' BUFFERS (must be in DAT for worker cog access)
@@ -4018,6 +4019,35 @@ PUB setTestForceDataResponse(token)
 '' @param token - Data-response token to report ($0B, $0D, ...), or -1 to disarm
 
   test_force_dresp := (token >= 0) ? (token & DATA_RESPONSE_MASK) : -1
+  test_force_dresp_skip := 0                                                    ' "the next data response" -- skip nothing
+
+PUB setTestForceDataResponseAfter(token, blockIndex)
+'' Substitute the data-response token for the Nth block of a multi-block write.
+''
+'' *** WHY THIS EXISTS, AND IT IS A COVERAGE GAP RATHER THAN A CONVENIENCE. ***
+'' setTestForceDataResponse() is one-shot on the NEXT response, so inside a CMD25 stream
+'' it can only ever reject the FIRST block. That leaves the interesting half of
+'' writeSectors() unreachable: the case where several blocks are accepted and then one is
+'' rejected, which is what decides whether the method reports a PARTIAL count or lies about
+'' the whole transfer.
+''
+'' The 2026-08-31 CRC coverage audit named exactly that state -- writeSectors had injection
+'' REACH, inherited from writeSector through the shared waitDataResponse(), and no
+'' assertion on the multi-block arm. Reach is not coverage. This is the facility that
+'' closes it, and it is modelled on setTestFailWriteAfter(), which names a write by its
+'' position in a sequence for the same reason.
+''
+'' *** The path being opened is the exact mirror of the readSectors defect ***: compute, compare,
+'' and then count the block anyway. writeSectors is correct today -- it quits before
+'' sectors_written++ -- but that correctness has only ever been read, never run.
+''
+'' One-shot: the arming is consumed by the block it rejects.
+''
+'' @param token - Data-response token to report ($0B CRC error, $0D write error, ...)
+'' @param blockIndex - 1-based block within the transfer to reject; 1 is the next response
+
+  test_force_dresp := (token >= 0) ? (token & DATA_RESPONSE_MASK) : -1
+  test_force_dresp_skip := (blockIndex > 1) ? (blockIndex - 1) : 0
 
 PUB setTestForceSpiCeilingFail(enabled)
 '' Make probeSpiCeiling() run on ANY card and reject every sample, so its
@@ -4224,6 +4254,7 @@ PUB clearTestErrors()
   test_force_probe_crc_mismatch := 0
   test_force_spi_ceiling_fail := 0
   test_force_dresp := -1
+  test_force_dresp_skip := 0
   test_force_register_crc_error := 0
   test_force_cmd_crc_r1 := -1
   test_force_ctrl_r1 := -1
@@ -10741,9 +10772,12 @@ PRI waitDataResponse() : response | timeout, resp
   ' or everything downstream reads one byte late. The three rejection arms are
   ' otherwise unreachable from a healthy card, which is why nothing tested them.
   if test_force_dresp >= 0
-    response := test_force_dresp & DATA_RESPONSE_MASK
-    test_force_dresp := -1                                                      '  one-shot
-    test_error_count++
+    if test_force_dresp_skip > 0
+      test_force_dresp_skip--                                                   '  let this block through; the arming is for a later one
+    else
+      response := test_force_dresp & DATA_RESPONSE_MASK
+      test_force_dresp := -1                                                    '  one-shot
+      test_error_count++
 #endif
 
 PRI waitBusyComplete() : status | timeout, resp, started, polls

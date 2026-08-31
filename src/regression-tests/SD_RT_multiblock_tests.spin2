@@ -235,6 +235,12 @@ PRI runTests() | result, cardSectors
     utils.startTestGroup(@"CMD25 Cache Coherence")
     testCmd25CacheCoherence()
 
+    ' ========================================
+    ' TEST 7: a mid-stream rejection reports a PARTIAL count
+    ' ========================================
+    utils.startTestGroup(@"CMD25 Mid-Stream Rejection")
+    testCmd25MidStreamRejection()
+
     ' Report stack depth while worker cog is still running
 #ifdef SD_INCLUDE_STACK_CHECK
     debug(" ")
@@ -569,6 +575,52 @@ PRI testLargeMultiBlock() | sector, idx, written, readCt, errors, nonce
         debug("  -> FAIL: ", udec_(errors), " byte mismatches in 32KB")
         utils.recordFail()
 
+
+PRI testCmd25MidStreamRejection() | written, errCount, sector, idx, nonce
+' A block rejected PART WAY THROUGH a CMD25 stream must report the blocks that were
+' actually accepted -- not the whole transfer, and not zero.
+'
+' *** THIS IS THE MIRROR OF THE readSectors DEFECT, AND IT WAS UNREACHABLE UNTIL NOW. ***
+' readSectors computed the CRC, compared it, and then counted the sector anyway, so
+' readSectorsRaw reported corrupt data as "successfully read" -- the exact comparison its
+' own docstring told a caller to make. writeSectors has always looked correct on the same
+' point: it quits before sectors_written++ on a rejected block. But the 2026-08-31 CRC
+' coverage audit found that correctness had only ever been READ, never RUN.
+'
+' The reason was a coverage gap of a specific shape the audit named: writeSectors had
+' injection REACH -- inherited free from writeSector through the shared waitDataResponse()
+' -- and no assertion. And the reach was narrower than it looked: the one-shot hook could
+' only ever reject the FIRST block, which is the one case that does NOT distinguish a
+' partial count from zero. setTestForceDataResponseAfter() exists to reach block N.
+'
+' @local written - Blocks writeSectorsRaw reports as written
+' @local errCount - Injection counter, the precondition
+' @local sector - Base sector for the transfer
+' @local idx - Buffer fill loop variable
+' @local nonce - Per-run byte mixed into the pattern
+
+    utils.startTest(@"Mid-stream rejection reports the blocks actually accepted")
+    utils.setCheckCountPerTest(3)
+
+    sector := TEST_SECTOR_BASE + 40
+    nonce := utils.perRunNonce()
+    repeat idx from 0 to (SMALL_COUNT * sd.SECTOR_SIZE) - 1
+        write_buf[idx] := ((idx / sd.SECTOR_SIZE) * 31 + (idx // sd.SECTOR_SIZE) + $50 + nonce) & $FF
+
+    ' Reject the THIRD block of four. Blocks 1 and 2 are accepted normally, so a driver
+    ' that counted the rejected block would report 3 or 4, and one that abandoned the
+    ' whole transfer would report 0. Only 2 is correct.
+    sd.clearTestErrors()
+    sd.setTestForceDataResponseAfter(sd.DATA_CRC_ERROR, 3)
+    written := sd.writeSectorsRaw(sector, 4, @write_buf)
+    errCount := sd.getTestErrorCount()
+    sd.clearTestErrors()
+
+    debug("  [mid-stream] written=", sdec_(written), " errCount=", udec_(errCount))
+    utils.evaluateSubBool(errCount > 0, @"the rejection injection actually fired", true)
+    utils.evaluateSubBool(written <> 4, @"does NOT report the whole transfer", true)
+    utils.evaluateSubValue(written, @"reports exactly the 2 blocks accepted", 2)
+    utils.showSubTestResults()
 
 PRI testCmd25CacheCoherence() | rootSec, secIdx, entryOfs, entrySec, written, hNew, hStale
 ' TEST 6: CMD25 (writeSectorsRaw) must invalidate the filesystem's cache tiers.
