@@ -9706,7 +9706,7 @@ PRI cmd(op, parm) : response
 
   response := cmdWithCRC(op, parm, calcCommandCRC(op, parm))
 
-PRI cmdWithCRC(op, parm, crc_byte) : response | timeout, timed_out, r1_start_ms
+PRI cmdWithCRC(op, parm, crc_byte) : response | timeout, timed_out, r1_start_ms, bForged
 
 ' Send a SPI command using smart pins - sends command byte, argument, and the CRC
 ' byte it is GIVEN. Handles R1, R3, and R7 response formats based on command type.
@@ -9768,49 +9768,50 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | timeout, timed_out, r1_start_ms
   '
   ' CS follows the same rule as the normal tail below -- held for the commands whose
   ' callers expect to keep talking, released for the rest.
+  ' *** THE HOOK SUPPLIES AN R1. IT MUST NOT ALSO DECIDE WHAT THE R1 MEANS. ***
+  '
+  ' This block used to end in `return`, which skipped the shared post-R1 section below --
+  ' the only place that decides whether a CMD8/CMD58 reply collapsed. So the decision was
+  ' DUPLICATED here, and the duplicate is what a forged command actually ran.
+  '
+  ' MEASURED 2026-08-31, and it is the reason this is now structured rather than patched:
+  ' a red commit that disabled the real collapse guard changed NOTHING for the forged
+  ' path, so the red arm passed and the test could not fail on the behaviour it is named
+  ' for. A hook that carries its own copy of the logic under test verifies the copy.
+  '
+  ' So the hook now does only what it is for -- suppress the frame and supply the R1 --
+  ' and everything downstream runs exactly once, in one place, for forged and real alike.
   if test_force_r1_count > 0 AND op == test_force_r1_cmd
+    bForged := true
     response := test_force_r1_value
     cmd_r1_ms := 0                                                                  '  a substituted R1 is an R1 that arrived
-    ' *** A SUBSTITUTED R1 MUST COLLAPSE THE REPLY THE WAY A REAL ONE DOES. ***
-    ' This early return skips the CMD8/CMD58 tail block below, where cmd_resp_r1_only is
-    ' normally decided -- so without these two lines the flag kept its PREVIOUS value and a
-    ' forged refusal was handed to the caller as though it were a real 32-bit payload.
-    ' Measured 2026-08-31: forcing R1 = $08 on CMD58 made initCard parse $08 as the OCR,
-    ' read CCS = 0, choose byte addressing, and fail the mount at the BPB with
-    ' E_BAD_SECTOR_SIZE -- so the test asserting E_BAD_RESPONSE was reporting the HOOK's
-    ' blind spot and not the driver's behaviour. The guard it meant to exercise was never
-    ' reached. A hook that cannot reproduce the thing it forges tests only itself.
-    if op == CMD8 OR op == CMD58
-      cmd_resp_r1_only := ((response & R1_COLLAPSE_MASK) <> 0) ? 1 : 0
     test_force_r1_count--
     test_error_count++
-    if op <> CMD17 AND op <> CMD24 AND op <> CMD18 AND op <> CMD25 AND op <> CMD55
-      pinh(cs)
-    return
 #endif
-  sp_transfer($40 | op,8)
-  sp_transfer(parm,32)
-  sp_transfer(crc_byte,8)                                                           '  the CRC-7 this frame is to carry -- cmd() computes it, probeCommandCrc() chooses it
-  if op == CMD0
-    DEBUG[CH_INIT]("      [cmd] After CMD0 sent, MISO=", udec_(pinr(miso)))
-  ' v1.5.3: GETMS-based deadline (was GETCT-based, overflowed at low sysclk)
-  timed_out := false
-  r1_start_ms := GETMS()
-  timeout := r1_start_ms + 1000                                                   '  1s timeout
-  repeat
-    response := sp_transfer(-1,8)                                                   '  read 1st byte of reply
+  timed_out := false                                                                '  a forged reply never times out; the shared tail below reads this either way
+  ifnot bForged
+    sp_transfer($40 | op,8)
+    sp_transfer(parm,32)
+    sp_transfer(crc_byte,8)                                                         '  the CRC-7 this frame is to carry -- cmd() computes it, probeCommandCrc() chooses it
+    if op == CMD0
+      DEBUG[CH_INIT]("      [cmd] After CMD0 sent, MISO=", udec_(pinr(miso)))
+    ' v1.5.3: GETMS-based deadline (was GETCT-based, overflowed at low sysclk)
+    r1_start_ms := GETMS()
+    timeout := r1_start_ms + 1000                                                 '  1s timeout
+    repeat
+      response := sp_transfer(-1,8)                                                 '  read 1st byte of reply
 #ifdef SD_INCLUDE_DEBUG
-    diag_cmd_r1_polls++
+      diag_cmd_r1_polls++
 #endif
-    if (response & $80) == 0                                                        '  valid R1 has bit 7 = 0 (SD spec 7.3.2.1)
-      cmd_r1_ms := GETMS() - r1_start_ms
-      quit
-    if GETMS() - timeout > 0                                                        '  check timeout
-      pinh(cs)                                                                      '  CS HIGH = deselected (standard active-LOW)
-      response := false
-      timed_out := true
-      cmd_r1_ms := -1                                                          '  marker for timeout
-      quit
+      if (response & $80) == 0                                                      '  valid R1 has bit 7 = 0 (SD spec 7.3.2.1)
+        cmd_r1_ms := GETMS() - r1_start_ms
+        quit
+      if GETMS() - timeout > 0                                                      '  check timeout
+        pinh(cs)                                                                    '  CS HIGH = deselected (standard active-LOW)
+        response := false
+        timed_out := true
+        cmd_r1_ms := -1                                                        '  marker for timeout
+        quit
   if NOT timed_out
     if op == CMD8 OR op == CMD58                                                    '  read 32-bit reply for cmd8 and cmd58
       ' *** DO NOT CLOCK A TAIL THE CARD NEVER SENT. *** Spec 7.3.2: "Multiple bytes
