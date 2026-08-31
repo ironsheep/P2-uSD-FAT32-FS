@@ -80,7 +80,7 @@ DAT
     noise_count     LONG    0           ' How many debug lines it managed
     sect_buf        BYTE    0[512]
 
-PUB main() | noiseCog, mmA, mmB, okA, okB
+PUB main() | noiseCog, mmA, mmB, okA, okB, mm0
 
     debug(" ")
     debug("=== SD_debug_streamer_probe: does concurrent DEBUG disturb streamer reads? ===")
@@ -93,7 +93,35 @@ PUB main() | noiseCog, mmA, mmB, okA, okB
     sd.setCRCValidation(true)                           ' The measurement depends on this
 
     ' ---------------------------------------------------------------------------------
-    ' ARM A -- CONTROL. No concurrent debug. Must come back clean.
+    ' ARM 0 -- POSITIVE CONTROL. Prove the measurement can SEE a disturbance.
+    '
+    ' *** WITHOUT THIS, "NO EFFECT MEASURED" AND "NOT SENSITIVE ENOUGH" ARE THE SAME
+    ' READING. *** The bench said exactly that of the first version of this probe: it had a
+    ' clean negative control and no positive one, so a null result was unfalsifiable. A
+    ' forced CRC mismatch is a disturbance of KNOWN size on the same counter the experiment
+    ' reads, so if the counter does not move here it will not move for anything.
+    ' ---------------------------------------------------------------------------------
+    debug(" ")
+    debug("--- ARM 0 (POSITIVE CONTROL): can this measurement see a disturbance at all? ---")
+    sd.clearTestErrors()
+    sd.setTestForceReadError(sd.MAX_READ_CRC_RETRIES)   ' every retry fails, so it must be counted
+    mm0 := sd.getCRCMismatchCount()
+    sd.readSectorRaw(PROBE_SECTOR, @sect_buf)
+    mm0 := sd.getCRCMismatchCount() - mm0
+    sd.clearTestErrors()
+    debug("  forced mismatches counted: ", udec_(mm0))
+
+    if mm0 == 0
+        debug("  *** THE INSTRUMENT IS BLIND. A forced CRC mismatch moved nothing. ***")
+        debug("  *** A null result from arms A/B would mean nothing. ***")
+        debug("  RESULT: INCONCLUSIVE")
+        debug(" ")
+        debug("END_SESSION")
+        return
+    debug("  the counter registers a disturbance -- a null below is meaningful")
+
+    ' ---------------------------------------------------------------------------------
+    ' ARM A -- NEGATIVE CONTROL. No concurrent debug. Must come back clean.
     ' ---------------------------------------------------------------------------------
     debug(" ")
     debug("--- ARM A (CONTROL): ", udec_(READ_COUNT), " reads, NO concurrent debug ---")
@@ -132,8 +160,9 @@ PUB main() | noiseCog, mmA, mmB, okA, okB
     ' ---------------------------------------------------------------------------------
     debug(" ")
     if mmB == 0 AND okB == READ_COUNT
-        debug("*** RESULT: NO EFFECT MEASURED. ***")
-        debug("    Concurrent debug did not disturb ", udec_(READ_COUNT), " streamer reads.")
+        debug("*** RESULT: NO EFFECT MEASURED, AND THE INSTRUMENT WAS SHOWN TO HAVE SIGHT. ***")
+        debug("    Concurrent debug did not disturb ", udec_(READ_COUNT), " streamer reads,")
+        debug("    on a run where a forced mismatch moved the same counter by ", udec_(mm0), ".")
         debug("    The documented hazard is real but did not reach this path at this rate;")
         debug("    it does NOT clear debug as a suspect for the whole-chip stall.")
     else
