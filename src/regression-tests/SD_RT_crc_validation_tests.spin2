@@ -602,6 +602,43 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     utils.evaluateSubValue(sd.cardCapabilities() & sd.CC_CRC_SUPPORTED, @"CC_CRC_SUPPORTED earned", sd.CC_CRC_SUPPORTED)
     utils.showSubTestResults()
 
+    ' Test 16.5: *** THE DATA-INTEGRITY LIMB. *** Spec 7.3.2 says a card that refuses a
+    ' frame on CRC-7 or illegal-command answers with R1 ALONE and sends no multi-byte
+    ' tail. cmd() used to clock the 32 bits anyway and hand the caller MISO idle --
+    ' $FFFFFFFF -- as if it were the register.
+    '
+    ' On CMD58 that is not a misread, it is CORRUPTION: all-ones puts the OCR CCS bit at
+    ' 1, initCard takes the SDHC arm, and hcs becomes 0 (block addressing) on a card that
+    ' may be byte-addressed. Every LBA afterwards is wrong by a factor of 512, and the log
+    ' says nothing. The only safe answer is to refuse the mount -- we do not know the
+    ' card's addressing mode and every read and write depends on it.
+    utils.startTest(@"A collapsed CMD58 refuses the mount rather than guessing addressing")
+    utils.setCheckCountPerTest(2)
+    sd.unmount()
+    sd.setTestForceR1(58, sd.R1_CRC_ERROR, sd.MAX_R7_ATTEMPTS)                  ' refuse every retry
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    sd.setTestForceR1(-1, 0, 0)                                                 ' disarm before anything else mounts
+    ' *** ASSERT THE MOUNT FAILED, NOT MERELY THAT SOMETHING HAPPENED. *** A mount that
+    ' SUCCEEDS here is the defect: it means the driver accepted filler as an OCR and has
+    ' already chosen an addressing mode it had no evidence for.
+    utils.evaluateSubBool(status <> 0, @"mount REFUSED -- addressing was never guessed", true)
+    utils.evaluateSubValue(status, @"and it reports E_BAD_RESPONSE", sd.E_BAD_RESPONSE)
+    utils.showSubTestResults()
+    sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)                                   ' restore for the tests below
+
+    ' Test 16.6: the same collapse on CMD8. Less severe than CMD58 -- addressing is not
+    ' decided here -- but a card whose CMD8 is refused was silently downgraded to Ver 1.x
+    ' legacy init, so an SDHC card came up as SDSC for no stated reason.
+    utils.startTest(@"A collapsed CMD8 refuses the mount rather than downgrading the card")
+    utils.setCheckCountPerTest(1)
+    sd.unmount()
+    sd.setTestForceR1(8, sd.R1_CRC_ERROR, sd.MAX_R7_ATTEMPTS)
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    sd.setTestForceR1(-1, 0, 0)
+    utils.evaluateSubBool(status <> 0, @"mount REFUSED -- card was never misclassified", true)
+    utils.showSubTestResults()
+    sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+
     ' Test 17: a refusal that is NOT a CRC refusal. The card rejected the
     ' corrupt frame with illegal-command instead of the CRC bit, so something
     ' was refused but CRC checking cannot be claimed. Third distinct outcome,

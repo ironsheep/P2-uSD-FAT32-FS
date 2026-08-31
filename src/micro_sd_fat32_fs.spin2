@@ -666,6 +666,9 @@ CON ' SD SPI command numbers (SD Physical Layer Spec)
 CON ' SPI R1 response bit masks (SD Physical Layer Spec section 7.3.2.1)
   R1_IN_IDLE     = $01
   R1_CRC_ERROR   = $08                                                        ' Bit 3: the card rejected this frame's CRC-7. Spec 7.2.2: reported "regardless of command index"
+  R1_ILLEGAL_CMD = $04                                                        ' Bit 2: the card does not implement this command. On CMD8 this is the LEGITIMATE Ver 1.x answer, not a fault
+  R1_COLLAPSE_MASK = $0C                                                      ' Illegal ($04) + CRC ($08). Spec 7.3.2: on EITHER of these the card sends R1 ALONE and no multi-byte tail follows
+  MAX_R7_ATTEMPTS = 3                                                         ' CMD8/CMD58 retries when the card refused the frame's CRC-7. Idempotent init reads, so retrying is free
   R1_FATAL_MASK  = $64                                                        ' Illegal + Address + Parameter
   R1_STALE_MASK  = $1B                                                        ' Idle + Erase reset + CRC + Erase seq. READ THIS AS "not fatal", NEVER AS "safe to proceed": bit 3 in here is a REFUSAL of the frame the card did not execute. The only site allowed to treat it as a merely-noted bit is the CMD16-at-init log, which is observability-only by stated policy
   R1_CTRL_REJECT_MASK = R1_FATAL_MASK | R1_CRC_ERROR                          ' $6C: what makes a KNOWN-GOOD frame a refusal. Bit 3 belongs here and not in R1_FATAL_MASK -- a CRC refusal is not a fatal card condition, it is a rejection of the frame, and a probe asking "did you take this?" must count it as no
@@ -1152,6 +1155,7 @@ DAT  ' ---- Singleton Control ----
         fsi_free_count                          LONG    0                        ' Cached free cluster count
         fsi_nxt_free                            LONG    0                        ' Cached next free cluster hint
         vbr_sec                                 LONG    0                        ' Volume Boot Record sector
+        cmd_resp_r1_only                        BYTE    0                        ' Set when a CMD8/CMD58 reply COLLAPSED to R1 with no 32-bit tail (spec 7.3.2). Without it, filler is parsed as an answer
         ocr_value                               LONG    0                        ' Cached OCR register (from CMD58)
 
         ' ADAPTIVE TIMING (Phase 2 - Card identification and speed adjustment)
@@ -4254,8 +4258,12 @@ PUB setTestForceR1(cmdIndex, r1Value, count)
 '' The count is what selects the behaviour under test: 1 leaves a retry able to
 '' succeed, MAX_READ_CRC_RETRIES makes every attempt fail so exhaustion is reached.
 ''
-'' Not meaningful for CMD8 or CMD58: their response is a 32-bit R7/R3, and a suppressed
-'' frame returns the substituted R1 in its place.
+'' *** NOW MEANINGFUL FOR CMD8 AND CMD58, and it is the only way to reach their collapsed-
+'' response arms. This note used to say the opposite -- that a suppressed frame merely
+'' returned the substituted R1 "in its place" -- which was true only while cmd() clocked the
+'' 32-bit tail unconditionally. It no longer does: substitute an R1 carrying R1_CRC_ERROR or
+'' R1_ILLEGAL_CMD and the reply collapses exactly as spec 7.3.2 describes, which is what
+'' exercises readR3R7()'s retry and initCard()'s refusal to guess.
 ''
 '' @param cmdIndex - command index to substitute on (17, 24, ...), or -1 to disarm
 '' @param r1Value - R1 byte to substitute (0..255)
@@ -9474,7 +9482,7 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
     ' Expected R7: R1 + 4 bytes echoing VHS and pattern
     ' ============================================
     DEBUG[CH_INIT]("    [initCard] Step 5: CMD8 (SEND_IF_COND, VHS=1, pattern=$AA)...")
-    resp := cmd(CMD8, CMD8_CHECK_PATTERN)                                       '  send CMD8, get 32-bit echo
+    resp := readR3R7(CMD8, CMD8_CHECK_PATTERN)                                  '  send CMD8, get 32-bit echo (retries a CRC-refused frame)
     DEBUG[CH_INIT]("    [initCard] CMD8 response (32-bit): ", uhex_long(resp))
 
     card_version := 1                                                           '  assume v1.x until proven otherwise
@@ -9484,10 +9492,22 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
       DEBUG[CH_INIT]("    [initCard] CMD8 R1 NEVER ARRIVED (cmd() timed out) -> treating as Ver 1.x")
       card_version := 1
       acmd41_arg := $00000000                                                   '  no HCS for v1.x
-    elseif resp == 0                                                            '  illegal-command response from v1.x (no echo bytes)
-      DEBUG[CH_INIT]("    [initCard] CMD8 no echo -> Ver 1.x SD card (SDSC only)")
-      card_version := 1
-      acmd41_arg := $00000000                                                   '  no HCS for v1.x
+    elseif cmd_resp_r1_only                                                     '  card sent R1 alone -- spec 7.3.2, no echo bytes exist to read
+      ' *** THIS ARM USED TO BE UNREACHABLE FOR ITS OWN STATED CASE. *** It tested
+      ' `resp == 0`, but a Ver 1.x card answers CMD8 with the ILLEGAL-COMMAND bit set
+      ' (R1 = $05: idle + illegal), never $00 -- and the old code then clocked 32 bits of
+      ' filler on top, so `resp` was $FFFFFFFF and control fell through to the fallback
+      ' below. The right answer was reached by accident, through the wrong branch, and a
+      ' CRC-refused frame reached it the same way -- which is what made an SDHC card
+      ' downgrade silently.
+      if resp & R1_CRC_ERROR                                                    '  still refused after MAX_R7_ATTEMPTS
+        DEBUG[CH_INIT]("    [initCard] CMD8 refused on CRC-7 after retries -> cannot classify card")
+        bSuccess := false
+        last_init_error := E_BAD_RESPONSE
+      else
+        DEBUG[CH_INIT]("    [initCard] CMD8 illegal-command -> Ver 1.x SD card (SDSC only)")
+        card_version := 1
+        acmd41_arg := $00000000                                                 '  no HCS for v1.x
     elseif (resp & CMD8_ECHO_MASK) == CMD8_ECHO_EXPECTED                        '  check VHS and pattern echo
       DEBUG[CH_INIT]("    [initCard] CMD8 echo valid ($1AA) -> Ver 2.0+ SD card")
       card_version := 2
@@ -9546,11 +9566,22 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
     ' Check bit 31 (busy), bit 30 (CCS)
     ' ============================================
     DEBUG[CH_INIT]("    [initCard] Step 7: CMD58 (READ_OCR)...")
-    resp := cmd(CMD58, 0)
+    resp := readR3R7(CMD58, 0)
     if cmd_r1_ms < 0                                                       ' cmd() returns 0 on R1 timeout, byte-identical to a valid R1=$00 clean
       DEBUG[CH_INIT]("    [initCard] CMD58 R1 NEVER ARRIVED (cmd() timed out)")
       bSuccess := false
       last_init_error := E_TIMEOUT
+    elseif cmd_resp_r1_only
+      ' *** A COLLAPSED CMD58 MUST NEVER BE PARSED AS AN OCR. *** This is the
+      ' data-integrity limb. The old code read 32 bits of MISO idle and treated
+      ' $FFFFFFFF as the register, which puts CCS at 1, takes the SDHC arm and sets
+      ' hcs := 0 -- block addressing. On a byte-addressed SDSC card every LBA from then
+      ' on is wrong by a factor of 512, and nothing in the log says why. Failing the
+      ' mount is the only safe answer: we do not know the card's addressing mode, and
+      ' every read and write depends on it.
+      DEBUG[CH_INIT]("    [initCard] CMD58 collapsed to R1=", uhex_byte_(resp), " -- OCR UNKNOWN, refusing to guess addressing")
+      bSuccess := false
+      last_init_error := E_BAD_RESPONSE
     else
       ocr_value := resp                                                         '  Cache OCR for later retrieval
       DEBUG[CH_INIT]("    [initCard] OCR: ", uhex_long(resp))
@@ -9767,7 +9798,21 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | timeout, timed_out, r1_start_ms
       quit
   if NOT timed_out
     if op == CMD8 OR op == CMD58                                                    '  read 32-bit reply for cmd8 and cmd58
-      response := sp_transfer(-1,32)                                                '  (memory card interface condition and operation conditions register
+      ' *** DO NOT CLOCK A TAIL THE CARD NEVER SENT. *** Spec 7.3.2: "Multiple bytes
+      ' responses are defined in SPI mode but the card outputs only first byte
+      ' (equivalent to R1) when Illegal Command Error or Command CRC Error is indicated
+      ' in it. In this case, host never reads as the multiple bytes of response."
+      '
+      ' This read used to be unconditional, so a refused frame returned 32 bits of MISO
+      ' idle -- $FFFFFFFF -- and every caller parsed filler as an answer. On CMD58 that
+      ' is a DATA-INTEGRITY defect and not merely a misread: all-ones puts the OCR CCS
+      ' bit at 1, initCard takes the SDHC arm, and hcs is set to 0 (block addressing) on
+      ' a card that may be byte-addressed. Every LBA afterwards is wrong by a factor of
+      ' 512. On CMD8 the same filler misses both the v1.x arm and the echo arm and lands
+      ' in the fallback, silently downgrading an SDHC card to legacy init.
+      cmd_resp_r1_only := ((response & R1_COLLAPSE_MASK) <> 0) ? 1 : 0
+      ifnot cmd_resp_r1_only
+        response := sp_transfer(-1,32)                                              '  (memory card interface condition and operation conditions register
     if op <> CMD17 AND op <> CMD24 AND op <> CMD18 AND op <> CMD25 AND op <> CMD55  '  keep cs asserted for sector read/write and application commands
       pinh(cs)                                                                      '  CS HIGH = deselected (standard active-LOW)
 
@@ -10965,6 +11010,40 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
     DEBUG[CH_SECTOR]("  [writeSectors] ", zstr_(failure_msg_ptr), " sector=", udec_(last_cmd25_sector), " R1=", uhex_byte_(last_cmd25_r1), " resp=", uhex_byte_(last_cmd25_dresp))
   if postloop_msg_ptr <> 0
     DEBUG[CH_SECTOR]("  [writeSectors] post-loop: ", zstr_(postloop_msg_ptr), " sectors_written=", udec_(last_cmd25_written))
+
+PRI readR3R7(op, arg) : value | attempt
+' Issue CMD8 or CMD58 and return the 32-bit R7/R3 payload, retrying a frame the card
+' refused on CRC-7.
+'
+' *** WHY A REFUSED FRAME IS RETRIED RATHER THAN REPORTED. *** Spec 7.2.2 makes CMD8's CRC
+' check ALWAYS enabled regardless of CMD59, so a corrupt CMD8 is the one frame a conformant
+' card must reject even with command-CRC checking off -- which makes it the frame most
+' likely to come back collapsed. Both commands are idempotent init-time reads with no side
+' effects, so re-asking costs microseconds and removes a transient wire error from the one
+' place where guessing wrong mis-sizes the whole card.
+'
+' ILLEGAL-COMMAND IS NOT RETRIED, and telling the two apart is the whole point. On CMD8 an
+' illegal-command bit is the LEGITIMATE Ver 1.x answer -- the card is telling us it does not
+' implement CMD8 -- and retrying it would just spend three frames to hear the same thing.
+' Only the CRC bit means "ask again".
+'
+' On return cmd_resp_r1_only tells the caller which happened: 0 = value is a real 32-bit
+' payload; 1 = the card answered R1 alone and `value` is that R1 byte.
+'
+' @param op - CMD8 or CMD58
+' @param arg - Command argument
+' @returns value - The 32-bit payload, or the R1 byte when the reply collapsed
+' @local attempt - Retry counter
+
+  repeat attempt from 1 to MAX_R7_ATTEMPTS
+    value := cmd(op, arg)
+    if cmd_r1_ms < 0                                                            ' never answered at all -- caller reads cmd_r1_ms, not us
+      quit
+    ifnot cmd_resp_r1_only                                                      ' a real 32-bit payload
+      quit
+    ifnot value & R1_CRC_ERROR                                                  ' collapsed, but not because of OUR CRC -- do not retry
+      quit
+    DEBUG[CH_INIT]("    [readR3R7] CMD", udec_(op), " refused on CRC-7, attempt ", udec_(attempt), " of ", udec_(MAX_R7_ATTEMPTS))
 
 PRI setPostLoopFail(code)
 ' Record a POST-LOOP failure without overwriting a reason the transfer already recorded.
