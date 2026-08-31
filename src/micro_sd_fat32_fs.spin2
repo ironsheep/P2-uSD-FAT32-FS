@@ -891,6 +891,7 @@ DAT  ' ---- Singleton Control ----
         last_cmd18_result                       BYTE    0                        ' Last waitDataToken() result: 0=ok, 1=timeout, 2=error token
         last_cmd18_fail                         BYTE    0                        ' Failure path: 0=none, 1=R1 reject, 2=data token, 3=CMD12 incomplete, 4=CMD13, 5=CMD12 tolerated, 6=R1 timeout, 7=data CRC mismatch
         last_cmd18_sread                        BYTE    0                        ' sectors_read at end of loop (before CMD12/CMD13)
+        last_cmd18_cmd13_err                    LONG    0                        ' checkCardStatus() return from the post-transfer CMD13 (0 = card OK)
 
         ' CMD25 MULTI-BLOCK WRITE STAGING -- the write-side twin of the last_cmd18_* set.
         ' *** THESE EXIST BECAUSE DEBUG WAS THE ONLY CONSUMER OF FOUR FACTS. *** Until
@@ -2772,9 +2773,16 @@ PUB readSectorsRaw(start_sector, count, p_buffer) : sectorCount | status
 '' Read multiple consecutive sectors - multi-block read using CMD18.
 '' More efficient than calling readSectorRaw() in a loop.
 ''
-'' A count short of what was asked for -- including 0 -- means the transfer failed;
-'' ERROR() carries the reason. Compare the return against count rather than testing it
-'' for zero, or a partial multi-block read reads as a complete one.
+'' *** THE COUNT AND THE REASON ARE TWO SEPARATE CHANNELS. CHECK BOTH. *** The count says
+'' how many sectors are in your buffer; ERROR() says whether anything went wrong. Compare
+'' the count against what you asked for rather than testing it for zero, and consult
+'' ERROR() even on a full count.
+''
+'' *** A FULL COUNT WITH AN ERROR IS POSSIBLE, AND IT IS NOT A CONTRADICTION. *** Every
+'' sector arrived and matched its own data CRC, and THEN the card reported a fault about
+'' itself in the CMD13 status check that follows the transfer. Your data is there and is
+'' validated; the card is telling you it is unwell. Before v1.8.0 that case returned 0,
+'' discarding a complete, verified transfer because a follow-up status byte went wrong.
 ''
 '' *** A SHORT COUNT NAMES THE SECTORS THAT VALIDATED. *** Those sectors are in your
 '' buffer and each one matched its own data CRC; the sectors from the short count onward
@@ -2784,7 +2792,7 @@ PUB readSectorsRaw(start_sector, count, p_buffer) : sectorCount | status
 '' @param start_sector - First sector to read (absolute LBA)
 '' @param count - Number of sectors to read
 '' @param p_buffer - Pointer to buffer (must be count * 512 bytes)
-'' @returns sectorCount - Sectors read and validated; short of count means failure, see ERROR()
+'' @returns sectorCount - Sectors read and validated; check ERROR() too, even on a full count
 '' @local status - Worker status for this transfer
 
   status := send_command(CMD_READ_SECTORS, start_sector, count, p_buffer, 0)
@@ -3342,6 +3350,14 @@ PUB getLastCMD18SectorsRead() : count
 '' @returns count - Number of sectors read
 
   count := last_cmd18_sread
+
+PUB getLastCMD18CMD13Error() : code
+'' Get the CMD13 outcome from the status check that follows a multi-block read.
+'' Meaningful when getLastCMD18FailPath() reports 4; 0 means the card reported itself OK.
+''
+'' @returns code - 0, or the negative code checkCardStatus() returned (E_TIMEOUT/E_IO_ERROR)
+
+  code := last_cmd18_cmd13_err
 
 PUB getLastCMD25FailPath() : failPathCode
 '' Get last CMD25 failure path - indicates where writeSectors() stopped.
@@ -4855,12 +4871,15 @@ PRI fs_worker() | cur_cmd
         ' unconditional SUCCESS here is what made a detected CRC mismatch
         ' indistinguishable from a clean read.
         pb_data0 := readSectors(pb_param0, pb_param1, pb_param2)
-        if pb_data0 == pb_param1
-          pb_status := SUCCESS
-        elseif last_cmd18_fail == 7
-          pb_status := E_CRC_ERROR
-        else
-          pb_status := E_IO_ERROR
+        ' *** THE STATUS COMES FROM THE FAILURE PATH, NOT FROM THE COUNT. *** It used to be
+        ' inferred from `pb_data0 == pb_param1`, which held only while EVERY failure also
+        ' shortened the count. The moment the CMD13 branches stopped zeroing (2026-08-31)
+        ' that inference would have answered SUCCESS for a card that had just reported a
+        ' fault -- the exact shape of the CMD_WRITE_SECTORS defect fixed one arm below.
+        ' The count and the reason are two channels now, so they are read from two places.
+        pb_status := cmd18FailStatus()
+        if pb_status == SUCCESS AND pb_data0 <> pb_param1
+          pb_status := E_IO_ERROR                                               ' short count with no recorded path -- still a failure
 
       CMD_WRITE_SECTORS:
         ' *** THIS ARM ANSWERED SUCCESS FOR EVERY FAILED MULTI-BLOCK WRITE. *** send_command
@@ -10226,10 +10245,18 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
           DEBUG[CH_SECTOR]("  [readSectors] CMD23 path: ", udec_(sectors_read), " sectors, no CMD12 needed")
 
           ' CMD13: Verify card internal state after multi-block read
-          if checkCardStatus(@"readSectors") < 0
+          last_cmd18_cmd13_err := checkCardStatus(@"readSectors")
+          if last_cmd18_cmd13_err < 0
             last_cmd18_fail := 4                                                ' Path 4: CMD13 fail
-            DEBUG[CH_SECTOR]("  [readSectors] CMD13 status check FAILED")
-            sectors_read := 0                                                   ' Card reports error - data can't be trusted
+            ' *** THE COUNT STANDS. *** Stephen, 2026-08-31: "keep the count so the user
+            ' knows that the read succeeded." Every sector counted here arrived and matched
+            ' its own data CRC, and this branch is reached ONLY when the whole stream
+            ' arrived. Zeroing turned a fully delivered, fully validated read into "0
+            ' sectors" because a FOLLOW-UP status transaction went wrong -- and two of
+            ' checkCardStatus()'s three failure limbs (E_TIMEOUT, and a non-zero R1) are
+            ' faults of that transaction, not statements about the data. The reason travels
+            ' in ERROR() instead, which is what the error guide tells a caller to consult.
+            DEBUG[CH_SECTOR]("  [readSectors] CMD13 FAILED, count stands at ", udec_(sectors_read))
       else
         ' CMD12 path: send CMD12 to stop transmission
         if sendStopTransmission() < 0
@@ -10254,10 +10281,20 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
           pinh(cs)                                                              ' Deselect card
 
           ' CMD13: Verify card internal state after multi-block read
-          if checkCardStatus(@"readSectors") < 0
-            last_cmd18_fail := 4                                                ' Path 4: CMD13 fail
-            DEBUG[CH_SECTOR]("  [readSectors] CMD13 status check FAILED")
-            sectors_read := 0                                                   ' Card reports error - data can't be trusted
+          last_cmd18_cmd13_err := checkCardStatus(@"readSectors")
+          if last_cmd18_cmd13_err < 0
+            ' *** THE COUNT STANDS -- same reasoning as the CMD23 arm above. ***
+            '
+            ' *** AND DO NOT OVERWRITE A REASON THE TRANSFER ALREADY RECORDED. *** The
+            ' CMD23 arm skips this check outright on a short count and says why: "the CMD13
+            ' check below would overwrite the reason for the abort with its own". This arm
+            ' does reach it, because a clean CMD12 leaves the card safe to interrogate, so
+            ' it guards instead. Without the guard a data CRC mismatch (path 7) followed by
+            ' a CMD13 hiccup was reported as E_IO_ERROR, and the caller lost the one fact
+            ' that distinguishes corrupt data from an unwell card.
+            if last_cmd18_fail == 0
+              last_cmd18_fail := 4                                              ' Path 4: CMD13 fail
+            DEBUG[CH_SECTOR]("  [readSectors] CMD13 FAILED, count stands at ", udec_(sectors_read))
 
 PRI invalidateCacheRange(first_sector, last_sector) | idx
 ' Cross-tier cache coherence for a written or erased LBA range: clear every
@@ -10871,6 +10908,33 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
     DEBUG[CH_SECTOR]("  [writeSectors] ", zstr_(failure_msg_ptr), " sector=", udec_(last_cmd25_sector), " R1=", uhex_byte_(last_cmd25_r1), " resp=", uhex_byte_(last_cmd25_dresp))
   if postloop_msg_ptr <> 0
     DEBUG[CH_SECTOR]("  [writeSectors] post-loop: ", zstr_(postloop_msg_ptr), " sectors_written=", udec_(last_cmd25_written))
+
+PRI cmd18FailStatus() : status
+' Translate the CMD18 failure path into the error code ERROR() will carry.
+' The read-side twin of cmd25FailStatus(), and it exists for the same reason: the worker
+' dispatch must name the fault, and a count cannot name it.
+'
+' *** THIS IS ALSO WHY IT IS CONSULTED ON EVERY TRANSFER, NOT ONLY A SHORT ONE. *** Path 4
+' (CMD13 reported a fault after the data arrived) and path 5 (CMD12's R1 came back garbled
+' on a card that delivered every sector) BOTH end with a complete count, and they mean
+' opposite things -- 4 is a failure worth telling the caller about, 5 is deliberately
+' tolerated. A count comparison collapses them together; the path keeps them apart.
+'
+' @returns status - SUCCESS, or the negative code describing where the multi-block read stopped
+
+  case last_cmd18_fail
+    0: status := SUCCESS                                                        ' nothing went wrong
+    1: status := E_IO_ERROR                                                     ' CMD18 answered and refused
+    2: if last_cmd18_result == 1
+         status := E_TIMEOUT                                                    ' no data token ever arrived
+       else
+         status := E_IO_ERROR                                                   ' card returned a data ERROR token
+    3: status := E_IO_ERROR                                                     ' CMD12 failed and the data was incomplete
+    4: status := last_cmd18_cmd13_err                                           ' the real CMD13 outcome: E_TIMEOUT or E_IO_ERROR
+    5: status := SUCCESS                                                        ' CMD12 R1 garbled, every sector validated -- tolerated on purpose
+    6: status := E_TIMEOUT                                                      ' CMD18 was never acknowledged
+    7: status := E_CRC_ERROR                                                    ' a received sector failed its own data CRC
+    other: status := E_IO_ERROR                                                 ' unrecorded path -- still a failure
 
 PRI cmd25FailStatus() : status
 ' Translate the CMD25 failure path into the error code ERROR() will carry.
