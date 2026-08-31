@@ -24326,3 +24326,95 @@ The brief asked for both re-confirmations because `dcb3f8b` touches `cmdWithCRC(
 2. ✅ **Round 20's open question 1 is CLOSED by measurement:** #17 now fails with the defect present
    and passes with it absent.
 3. ⛔ `#167`, the board trajectory — untouched, as directed.
+
+---
+
+# ROUND 22 — session 140, bench. ⛔ THE GREEN ARM FAILS, AND THE RED ARM CANNOT BE RUN AS BRIEFED
+
+**Bench (executing side).** Custody 2026-08-31T23:30:43Z; brief `93268b0`, scoped `deba6a7`.
+Card `$0000_0F14`, EDGE. **Tree never left `main`** — see §2 for why.
+
+## 1. ⛔⛔ TEST #18 FAILS ON `main`. DETERMINISTIC 2/2. EXPECTED 31/31, GOT 30/1.
+
+```
+* Test #18: A collapsed CMD8 refuses the mount rather than downgrading the card
+  [cmd8-collapse] mount status=-1
+  Sub-Test: and refused for THIS reason, not a later one
+  Value: -1 (expected -3)      -> Sub-FAIL
+```
+
+**The mount IS refused — but with `-1` (`E_TIMEOUT`), not `-3` (`E_BAD_RESPONSE`).**
+
+⛔ **THIS CONTRADICTS THE BRIEF'S STATED PREMISE**, which is why it is worth more than a red-arm
+result. The brief says of `E_BAD_RESPONSE`: *"that code is reachable ONLY through initCard's
+collapsed-CMD8 arm."* On `main`, **with the guard restored**, a forged collapsed CMD8 does not reach
+that arm — it fails later, on a timeout. ⭐ **The new assertion is doing exactly its job:** it was
+written to distinguish *refused for THIS reason* from *refused for a later one*, and it has caught the
+latter on the supposedly-fixed build.
+
+⭐ **AND THE TIMING SAYS THE CMD8 PATH NEVER CHANGED — FOUR MEASUREMENTS, THREE SHAs, GUARD ON AND OFF:**
+
+| round | SHA | guard | test #18 elapsed |
+|---|---|---|---|
+| 21 | `ae0587a` | **disabled** | 2.188 s |
+| 21 | `cbaed28` (main) | restored | 2.187 s |
+| 22 | `deba6a7` (main) | restored | 2.188 s |
+| 22 | `deba6a7` re-run | restored | 2.188 s |
+
+**Identical to the millisecond in every arm.** In Round 21 this bench recorded that timing as *"what a
+test insensitive to the change would look like"* and the container correctly read it as the diagnosis
+for the *test*. ⭐ **With the test now fixed, the same constant reappears — so it was never only about
+the test: the DRIVER walks the same long road on CMD8 whether the guard is on or off.** `#17`'s
+equivalent path takes 0.2 s.
+
+⭐ `#17` remains **green and stable** on both runs. The CMD58 half is unaffected; this is CMD8-specific.
+
+## 2. ⛔ THE RED ARM IS UNRUNNABLE AS BRIEFED — AND RUNNING IT WOULD HAVE PRODUCED A FALSE FINDING
+
+The brief says `git checkout ae0587a` and expect **29/2**. ⛔ **`ae0587a` PREDATES the test fix.**
+
+```
+git merge-base --is-ancestor deba6a7 ae0587a   ->  NO
+git show ae0587a:src/regression-tests/SD_RT_crc_validation_tests.spin2
+    utils.evaluateSubBool(status <> 0, @"mount REFUSED -- card was never misclassified", true)
+```
+
+**That is the OLD assertion** — the `status <> 0` one whose insensitivity this whole round exists to
+repair. Checking out `ae0587a` reverts `deba6a7` along with everything else.
+
+⚠ **THE TRAP, STATED PLAINLY, BECAUSE THE BRIEF'S OWN STOP RULE WOULD HAVE FIRED ON IT.** Running it as
+written gives *"test 18 passes at red"* — and the brief says *"IF TEST 18 STILL PASSES AT RED, HAND
+BACK … two insensitivity fixes on one test means the test design is wrong."* **That conclusion would
+have been an artifact of the checkout, not a property of the test**, and it would have condemned a test
+that had just been fixed. ⭐ **Same shape as Round 20's dead arm: the driver state and the test state on
+opposite sides of a boundary.** Caught by checking the SHA before running rather than after.
+
+⛔ **NOT IMPROVISED, AND THE REASONS ARE THREE.** The obvious local fix — `git checkout ae0587a` then
+`git checkout deba6a7 -- src/regression-tests/SD_RT_crc_validation_tests.spin2` — was **NOT** done:
+1. It is a source change by the executing side (§4.2, and `{{CUSTODY_MAP}}` says `src/**`
+   *executing-may-edit: never*).
+2. `git checkout <sha> -- <paths>` **stages into the SHARED index** — the project's own scar, which
+   once silently reverted three fixes when the other side committed concurrently.
+3. The resulting binary would correspond to **no commit**, so the run would be unattributable, which is
+   the whole point of §2's provenance rule.
+
+⭐ **WHAT IS NEEDED IS ONE CONTAINER-SIDE COMMIT:** the guard-disable re-cut **on top of `deba6a7`**,
+so the red arm carries the fixed test. Exactly the `c56052c → ae0587a` move that worked before.
+
+## STATE AT HAND-BACK
+
+- **Side: bench.** Tree on **`main`**, HEAD `93268b0`, scoped `deba6a7`, scoped status clean, nothing
+  staged, **no source edited by this side.** ⭐ The tree never left `main` this round.
+- Card `$0000_0F14`, EDGE, healthy; three runs, no anomalies, no hangs.
+- **Green arm ran (twice). Red arm NOT run, and deliberately so.**
+
+## OPEN QUESTIONS
+
+1. ⛔⛔ **On `main`, a collapsed CMD8 refuses the mount with `-1` after ~2.19 s, not `-3`.**
+   Deterministic 2/2. The brief's premise — that `E_BAD_RESPONSE` is reachable only through the
+   collapsed-CMD8 arm — does not hold on silicon, or that arm is not being reached.
+2. ⛔ **The CMD8 path's elapsed time is invariant across guard-on and guard-off, four measurements,
+   three SHAs.** `#17`'s path is 0.2 s. Whatever the guard does for CMD58, CMD8 does not appear to go
+   through it.
+3. ⛔ **The red arm needs re-cutting on top of `deba6a7`** before it can say anything.
+4. ⛔ `#167` — untouched, as directed. No sweep, no card swap.
