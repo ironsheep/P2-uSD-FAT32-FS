@@ -23663,3 +23663,164 @@ Fifth consecutive sweep, fifth driver, same suite, same figure. `Deepest suite c
 3. ⛔ **`multicog` #13 — unexplained, 0-for-3.**
 4. ⛔ **`file_ops` #34 — unexplained, 0-for-3.** The probe was aimed at its class and found nothing.
 5. ⛔ **The identify wedge — unattributed.**
+
+---
+
+# ROUND 17 — session 140, bench. The CMD13 red/green pair, and the first silicon run of two fixes
+
+**Bench (executing side).** Custody taken 2026-08-31T18:27:44Z; brief `5b54d22`, scoped SHA `5bef684`.
+Card **Gigastone "Camera Plus" 64GB VIOLET `$0000_0F14`**, socket **EDGE**, V2 mirror harness fitted.
+
+**Rig re-confirmed before anything ran.** The gap from the last bench-written record was **9 h 41 m**,
+which the rig-state rule says must be re-confirmed rather than trusted. Stephen, verbatim: *"yes,
+hardware state confirmed."* The PSN was then **measured** before the format-heavy sweep, because the
+standing format grant's roster is closed on this PSN and identity precedes permission —
+`SD_card_identify_260831-123301.log` reads `SN:$0000_0F14`, `cardWarnings()=$00`.
+
+⚠ Volume label now reads `[P2FMTER]` where 2026-08-30 read `CATALOG-CARD drv=1.8.0` — expected, last
+night's sweeps reformat 28 times. Recorded so it is not read later as a card swap.
+
+## 1. ⭐⭐ THE CMD13 RED/GREEN PAIR — BOTH LIMBS AS PRE-REGISTERED
+
+A **controlled pair**: same card, same session, consecutive runs minutes apart, **only the SHA differs.**
+
+| | RED `7dab832` | GREEN `main` / `5bef684` |
+|---|---|---|
+| suite total | **8 pass / 1 fail** | **9 pass / 0 fail** |
+| test 9 diagnostic | `readCt=0 ERROR()=-7 failPath=4 errCount=1` | `readCt=8 ERROR()=-7 failPath=4 errCount=1` |
+| test 9 verdict | `-> FAIL`, `Value: 0 (expected 8)` | `-> pass` |
+
+⭐⭐ **THE ONLY DELTA BETWEEN THE TWO DIAGNOSTIC LINES IS `readCt` 0 → 8.** `ERROR()=-7`, `failPath=4`
+and `errCount=1` are **byte-identical across both arms**. The fix changed exactly the one thing it
+claimed to change and nothing else — the cleanest isolation this campaign has produced.
+
+The brief's stop condition (*"if the RED run passes 4/4, STOP and hand back"*) **did not fire**: the red
+arm failed, on the exact value pre-registered.
+
+⚠ **ANOMALY — the brief's four-sub-check table does not match the suite's structure.** The brief
+pre-registers test 9 as having **four sub-checks**. The suite emits `Sub-Test Results: count=1` in
+**both** arms — it makes **one** assertion (`every sector is still reported as read`) and prints the
+other three facts as an unasserted diagnostic line. **All four pre-registered readings are observable
+and all four behaved as predicted**, so the measurement is sound and the finding stands; but three of
+them are *printed, not asserted*, and a future regression in `ERROR()` or `failPath` would **not** fail
+this test. Reported as an anomaly, not a verdict — whether to promote the other three to real
+sub-checks is the container's call.
+
+## 2. THE TWO SESSION-108 FIXES — FIRST SILICON RUN, BOTH HOLD
+
+- **`multiblock` test 8** (yesterday's RED, `written=0` against 2): now **`[mid-stream] written=2
+  ERROR()=-4 errCount=1`, pass.** ⭐ Also observed passing at `7dab832`, which already carries the fix —
+  so it is green on both of today's builds. **The 2026-08-30 defect is fixed on silicon.**
+- **`crc_validation` test 7**: **29 tests, 29 pass, 0 fail**; test 7 reads `readCt=2 errCount=1
+  failPath=7`. ⭐ Verified **positively**, per the standing rule — the named test's own
+  `Sub-Test Results: count=1, Pass: 1, Fail: 0` line, not the absence of a failure name. The old
+  assertion (`readCt <> MB_COUNT`) was satisfied by 0; the new one demands the real value and gets it.
+- Card probe line, unchanged: `[card] command-CRC probe=1 capabilities=$08 warnings=$00`.
+
+## 3. THE DEBUG/STREAMER PROBE, ARM-0 — 3/3 NULL, AND THE CONTROL NOW MOVES
+
+Three runs: **`reads OK: 200 of 200, CRC mismatches: 0`** in every arm A and B, with
+**`debug lines emitted concurrently: 2_166 / 2_167 / 2_168`** — the concurrent load is real and steady.
+
+⭐ **THE POSITIVE CONTROL EXISTS NOW AND IT FIRED IN ALL THREE RUNS: `forced mismatches counted: 3`,
+3/3.** The `INSTRUMENT IS BLIND → INCONCLUSIVE` branch was never taken. The objection this bench raised
+on 2026-08-30 — that `NO EFFECT MEASURED` and *"not sensitive enough"* were indistinguishable — **is
+answered for the counting path.**
+
+⚠ **What ARM-0 proves, stated precisely, because the distinction decides how far the null reaches.**
+It forces the error with `setTestForceReadError(MAX_READ_CRC_RETRIES)` — a driver-side injection at the
+CRC-validation decision point. So it demonstrates that **a CRC mismatch arising in the read path is
+counted and reported**. It does **not** demonstrate that a *wire-level* corruption the hook bypasses
+would be caught. That is a narrower claim than "the instrument has sight" in general, and the probe's
+own verdict text is already appropriately hedged: *"The documented hazard is real but did not reach
+this path at this rate; it does NOT clear debug as a suspect for the whole-chip stall."*
+⛔ Recorded as an observation. Whether it closes open question 2 is the container's to rule.
+
+## 4. THE SWEEP — ⭐⭐ 590 PASS / 0 FAIL, ALL 28 SUITES, FULLY GREEN
+
+`./run_regression.sh --stack-report`, 432 s of suites + 320 s of reformats.
+Transcript `tools/logs/sweep_260831-123314.txt`. Tree `v1.7.0-638-g5b54d229`, source `5bef684`.
+
+- **`Result: ALL 28 SUITES PASSED`**, no failed-suites section.
+- Preflight fsck: **`clean, nothing to reclaim`**. Closing audit: **`OK (23/23)`**. Fourth consecutive
+  sweep entering clean and leaving clean — the card remains in the best state of the campaign.
+- ⭐ **THE COUNT RECONCILES EXACTLY, which matters because unexplained total drift is a named trap
+  here.** The last fully-green baseline was **588/0** before the two new tests existed; multiblock has
+  since gained test 8 and test 9 and now reports **9 pass** where it reported 7. `588 + 2 = 590`. The
+  588/1 of 2026-08-30 was that same 589-record roster with test 8 red. **No record is unaccounted for.**
+- ⛔ **`multicog` #13 — 15/0. `file_ops` #34 — 35/0. Reported separately as always: both passed again,
+  now 0-for-4.** Four sweeps of absence still explains nothing; it only raises the cost of catching them.
+
+### Stack, and the caveat that governs how these numbers may be used
+
+**Max watermark 153 of 512 (`crc_validation`) — SIX FOR SIX**, sixth consecutive sweep, sixth driver,
+same suite, same figure. Deepest suite cog 128 of 1_024 (`fifo_tests`), 896 spare.
+
+⚠ **This is the MEASUREMENT build** — the transcript says so itself: `Build: STACK MEASUREMENT
+(-D SD_INCLUDE_STACK_REPORT, enlarged worker stack)`. The sweep's own advice line, *"Suggested release
+STACK_SIZE: 192"*, matches what already ships. ⛔ Per the standing rule, a shipping-build watermark is a
+**ceiling, never a sizing input**, and this green does not certify the release configuration — it
+certifies the measurement configuration. A release-config sweep is a separate run.
+
+## 5. C5 — ⛔ NOT RUN. NO INSTRUMENT EXISTS TO RUN IT WITH.
+
+**This is a §4.2 hand-back (proceeding would require editing source), not a refusal and not a stop.**
+
+The brief specifies a **read-only** per-card scan — `CMD59(1)` → known-good command → deliberately
+wrong-CRC command → `CMD59(0)` — recording three answers per card. **No vehicle in this tree performs
+it.** Searched `src/UTILS/`, `diagnostic-tests/` and `src/regression-tests/`: the only code outside the
+driver that drives that probe sequence is **`SD_RT_crc_validation_tests.spin2`**, a regression suite
+with **16 write/format call sites**. Using it would violate the brief's own read-only premise — and two
+of the named cards are the **asdfg counterfeits**, which are live evidence in `#3240`.
+
+⭐ **The gap is small and clearly container-side.** `probeCommandCrc()` already runs inside
+`initCardOnly()` — which needs no filesystem and writes nothing — and three public getters already
+expose the whole answer: `getCommandCRCProbe()` (the `CRCP_*` ladder, which is exactly the
+"did it reject the bad one" discriminator the brief insists on), `cardCapabilities()`, `cardWarnings()`.
+A ~30-line read-only utility over `initCardOnly()` + those three getters yields the full per-card row.
+
+⛔ **Stephen was NOT asked to swap cards.** With no instrument, seating seven cards would have spent his
+hands on nothing. The bench does not nominate cards and did not; this records why the seatings did not
+happen.
+
+⚠ **One brief/record discrepancy, immaterial to what ran but recorded so it is not inherited.** The
+brief says *"Never seat the Kingston 2GB. `$0000_0E2F` is read-only."* The Q3 set
+(`FOUR-WIRE-BUS-DECODER-SPRINT-PLAN.md` §Q3) and todo `#3348` both identify `$0000_0E2F` as the
+**Gigastone Camera Plus 64 GB unmarked twin**, not a Kingston 2 GB. The instruction is followable either
+way — neither card was seated — but the label and the PSN disagree.
+
+⭐ **The roster the brief referred to but did not enumerate is resolvable**, so this is not a blocker
+when the instrument lands: Q3, Option B, agreed 2026-08-26 — Gigastone Camera Plus 64 GB `$0000_0F14`
+(continuity control) · Lexar A1 V30 U3 64 GB red `$3354_9024` · Lexar Silver Plus 128 GB `$300E_D3B0`
+or `$300E_D10C` · SanDisk Extreme 64 GB · Gigastone Camera Plus 64 GB `$0000_0E2F` (read-only) — plus
+the brief's two additions, Lerdisk `$0000_01F4` and Cloudisk `$0000_1680`.
+
+## STATE AT HAND-BACK
+
+- **Side: bench (executing).** Tree `main`, HEAD `5b54d22`, scoped SHA `5bef684`.
+  `git status --short -- src/ diagnostic-tests/` is **empty**; nothing staged; **no source edited by
+  this side.** The only untracked path is `TEMP-NO-COMMIT/`, which is the container's.
+- ⭐ **The tree was returned to `main` after the red arm, as the brief required.** It did not stay on
+  `7dab832`.
+- Card `$0000_0F14`, socket **EDGE**, PSN **measured** this session before the format-heavy sweep.
+  Entered `nothing to reclaim`, left `OK (23/23)`.
+- **Steps 1, 2, 3 and 4 ran and are reported above. Step 5 did not run, for the reason in §5.**
+
+## OPEN QUESTIONS
+
+1. ⭐⭐ **RESOLVED THIS SESSION:** the CMD13 count defect — red/green pair, `readCt` 0 → 8, with the
+   three neighbouring values byte-identical across arms. And **multiblock #8's 2026-08-30 red is fixed
+   on silicon** (`written=2`). Both need only a release-gate classification now, not more measurement.
+2. ⚠ **NEW — the container's call:** test 9 asserts **one** sub-check while the brief pre-registers
+   **four**. The other three facts are printed but unasserted, so a future regression in `ERROR()` or
+   `failPath` would not fail the test. Promote them, or record why not.
+3. ⛔ **C5 needs a read-only instrument** before any card is seated for it. §5 above names the three
+   getters that make it a small job.
+4. ⚠ **The probe's positive control proves the COUNTING path has sight** (a forced CRC mismatch is
+   counted), not that a wire-level corruption bypassing the hook would be seen. Narrower than
+   "the instrument has sight"; the probe's own text is already hedged correctly.
+5. ⛔ **`multicog` #13 — unexplained, 0-for-4.**
+6. ⛔ **`file_ops` #34 — unexplained, 0-for-4.**
+7. ⛔ **The identify wedge — still unattributed.**
+8. ⚠ **This green is the MEASUREMENT build.** A release-config sweep at the shipping `STACK_SIZE`
+   remains un-run against this driver.
