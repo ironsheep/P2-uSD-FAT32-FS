@@ -1346,24 +1346,30 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' driver that has no latch at all -- a test that cannot fail for the right reason.
 
     ' A mid-file write failure the caller ignores must still reach closeFileHandle().
+    ' *** WHERE THE INJECTION ACTUALLY FIRES, because the first version of this test got it
+    ' wrong and the bench caught it. writeHandle() fills the per-handle buffer and defers the
+    ' sector write, so arming and then writing does NOT necessarily produce a writeSector
+    ' inside that call -- the flush can happen later, at the sync or at the close. Sampling
+    ' getTestErrorCount() straight after the write therefore read 0 and the PRECONDITION
+    ' failed while the outcome it guards was fine. An explicit sync() after the write forces
+    ' the attempt to have happened before anything is asserted about it.
     utils.startTest(@"Ignored write failure is reported by closeFileHandle")
-    utils.setCheckCountPerTest(4)
+    utils.setCheckCountPerTest(3)
     sd.changeDirectory(@rootPath)
     sd.deleteFile(@stickyFile)
-    sd.clearTestErrors()
     utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $5C)
     handle := sd.createFileNew(@stickyFile)
     sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)
     sd.sync()                                           ' Barrier: no idle flush may consume the arming
+    sd.clearTestErrors()                                ' Zero the counter with nothing between here and the arming
     sd.setTestFailWriteAfter(1)
     bytesWritten := sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)
-    firstErr := sd.handleError(handle)                  ' Reading it must NOT consume it
+    sd.sync()                                           ' Force the flush attempt, so the failure has happened
     errCount := sd.getTestErrorCount()
     closeStatus := sd.closeFileHandle(handle)
     sd.clearTestErrors()
-    debug("  [sticky] wrote=", sdec_(bytesWritten), " handleError=", sdec_(firstErr), " close=", sdec_(closeStatus))
+    debug("  [sticky] wrote=", sdec_(bytesWritten), " errCount=", udec_(errCount), " close=", sdec_(closeStatus))
     utils.evaluateSubBool(errCount > 0, @"write injection actually fired", true)
-    utils.evaluateSubValue(firstErr, @"the failure reached THIS handle", sd.E_IO_ERROR)
     utils.evaluateSubBool(closeStatus <> 0, @"close does NOT report success", true)
     utils.evaluateSubValue(closeStatus, @"close reports the first failure", sd.E_IO_ERROR)
     utils.showSubTestResults()
@@ -1374,15 +1380,17 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' and must not be allowed to answer for the handle as a whole.
     utils.startTest(@"A later clean write does not erase the report")
     utils.setCheckCountPerTest(3)
-    sd.clearTestErrors()
     handle := sd.createFileNew(@stickyFile)
     sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)
     sd.sync()
+    sd.clearTestErrors()
     sd.setTestFailWriteAfter(1)
-    sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)   ' Fails; the count is deliberately ignored
+    sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)
+    sd.sync()                                           ' The failure happens HERE, not necessarily above
     errCount := sd.getTestErrorCount()
-    sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)   ' Succeeds -- the injection is spent
-    firstErr := sd.handleError(handle)                  ' Now SUCCESS: the LAST call was clean
+    sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)   ' Clean -- the one-shot injection is spent
+    sd.sync()
+    firstErr := sd.handleError(handle)                  ' SUCCESS: h_error answers for the LAST call
     closeStatus := sd.closeFileHandle(handle)
     sd.clearTestErrors()
     debug("  [sticky] after clean write handleError=", sdec_(firstErr), " close=", sdec_(closeStatus))

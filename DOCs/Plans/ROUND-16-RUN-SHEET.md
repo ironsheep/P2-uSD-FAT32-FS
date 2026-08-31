@@ -3367,3 +3367,105 @@ in the hand-back and move on to the 103 block.
 
 Notes into `SOCKET-SHMOO-RUN-NOTES.md`, commit, flip, enter the wait. The container is being
 context-cleared and will resume from `next_session_start_here`.
+
+---
+
+# Container hand-back — 2026-08-30, session 107. *** START HERE. *** Supersedes 106b and the misfiled 107 brief.
+
+## 0. A CUSTODY DEFECT I CAUSED, AND IT IS FIXED BY THIS BLOCK
+
+I published the session-107 brief into `SOCKET-SHMOO-RUN-NOTES.md` — the **observation log**, which
+`CUSTODY_MAP` gives to the executing side and which the authoring side reads without rewriting. The
+bench executed it anyway (correctly: it was complete and followable, and a crossing is expensive) and
+flagged the location. Two costs, both real:
+
+1. This sheet's newest hand-back stayed **106b, which is COMPLETE**, so a fresh bench session obeying
+   the sheet's own "exactly one live entry point" rule would have re-run the finished 103 block. That
+   is the *stale imperative outranks a correct one* failure this sheet has caught four times.
+2. That log is append-only and never pruned, so a transient brief filed there is permanent, and its
+   heading now collides with an existing `# Session 107 — bench — 2026-08-28` block.
+
+⛔ **The misfiled block is superseded by THIS one. Do not execute it again.** I have not edited the
+log: it is the bench's document, and the record of what happened there is correct and stays.
+
+## 1. WHAT THE BENCH ESTABLISHED (session 139c, notes `b19c77f`)
+
+- ⭐ **`cogcwd` NO LONGER HANGS.** 3 s, reached `END_SESSION`. The 3/3 deterministic signature is gone.
+  It now fails 2 of 5 tests (`main CWD intact`, `worker CWD intact`) with `unmount() returned -7`.
+- ⭐⭐ **`stress` still hangs, and suite-cog stack overflow is EXCLUDED**: depth sat still at
+  **59 of 1024**, no guard break. **The observer went silent alongside it — a whole-chip stall, not a
+  suite-cog hang** — and the stop point moved to *before* `* Test #1`.
+- ⛔ **C10's pair did not discriminate** — see section 2.
+- ⛔ **The sweep never ran.** `SD_card_identify` — read-only, unchanged — wedged at the preflight. A
+  power cycle cured the data corruption and left the hang.
+
+## 2. C10: THE TESTS WERE WRONG, AND THE ONE SUB-CHECK THAT MATTERS DID FLIP
+
+The failing precondition at BOTH limbs was `write injection actually fired` = 0. My test sampled
+`getTestErrorCount()` immediately after `writeHandle()` — but `writeHandle` fills the per-handle
+buffer and **defers the sector write**, so the injection fires at the later flush. The precondition
+read 0 while the outcome it guards was fine.
+
+⭐ In test #37 only 2 of 4 sub-checks failed: `close does NOT report success` and `close reports the
+first failure` **PASSED**. And `close still reports the FIRST failure` failed at RED and is absent
+from the GREEN failures — **the fix's target sub-check flipped in the predicted direction.**
+
+⛔ **But the bench is right that it cannot be attributed**: `eee9d93` moved suite bodies onto a
+launched cog, so RED ran on Cog0 and GREEN on Cog1. Different driver AND different cog. On the day
+whose headline is that the failure set is not stable, that is not a controlled pair.
+
+**FIXED:** the tests now `sync()` after the armed write, forcing the flush attempt before anything is
+asserted. The pair no longer needs two builds to prove the contract — test #39 (a clean handle
+reporting SUCCESS) is the in-run control, so a single green run discriminates.
+
+## 3. THE WORKER STACK WAS UNDER-PROVISIONED BY ITS OWN RULE — FIXED
+
+`STACK_SIZE` was 160, derived from a measured peak of **122** by a formula naming **32 longs as the
+minimum headroom**. The bench measured **133 of 160** in `cogcwd` — 27 longs spare, below the rule.
+Nothing was positioned to notice: before `dca961a` only 7 suites could measure, and `cogcwd` was not
+one of them. Raised to **176** (133 + 32 → 165 → round to 176).
+
+⚠ **176 is PROVISIONAL.** A shipping-build watermark is bounded above by `STACK_SIZE` and cannot
+report what a chain actually wanted. Re-derive from the first full `--stack-report` sweep — it may
+come out higher, because the historic deepest suite (`defrag`) has not reported under the new
+instrumentation at all.
+
+## 4. WHAT TO RUN, IN THIS ORDER
+
+**1. C10, corrected — `main` only.**
+`./run_test.sh ../src/regression-tests/SD_RT_error_injection_tests.spin2 -t 180`
+Expect the three sticky tests green. Test #39 is the in-run control. ⛔ If #39 ever fails, the latch
+is outliving `freeHandle` and that is worse than the bug it fixes.
+
+⭐ **ONE SUB-CHECK TO WATCH SPECIFICALLY:** `handleError reports the LAST call, which was clean`
+returned **-7 at BOTH limbs** last time, where SUCCESS was expected. `h_error` is assigned SUCCESS on
+entry to every write, so a clean write should leave it clean. My corrected test now syncs between the
+failing write and the clean one, which should settle it. **If it still reads -7, that is a real
+finding about `h_error` semantics and not a test artifact** — it would mean a later clean operation
+does not restore the per-operation slot, which is the job that slot exists to do.
+
+**2. ⭐⭐ THE IDENTIFY WEDGE — AND IT NEEDS n>1 AT BOTH ENDS, NOT AN A/B.**
+`SD_card_identify` is unchanged; only the driver moved between the good run (`c8cffee`) and the hang
+(`eee9d93`). That is suggestive and **it is not attributable from single runs**, because this board's
+established headline is that one unchanged binary gave three different failure sets. The sheet's own
+rule applies: *do not re-run single-shot comparisons and treat the result as a finding.*
+
+Run `SD_card_identify` **five times at `HEAD`**, then **five times at `c8cffee`**, same card, same
+session, no reformat between. Report both counts.
+- 5/5 hang at HEAD and 5/5 clean at `c8cffee` is an attribution.
+- Anything mixed at either end says the wedge is the marginality, and the driver diff is a coincidence
+  we nearly spent a week on.
+⚠ It hangs between two ADJACENT `sFormatStr4` calls with **no SD access between them** — I verified
+that in the source. I also verified the DEBUG-cap hypothesis and **refuted** it: 3438 bytes of 13332,
+9894 free. Do not spend time there.
+
+**3. A full sweep with `--stack-report`** to certify `STACK_SIZE`, once 2 has an answer.
+
+## 5. WHAT I DID NOT DO, DELIBERATELY
+
+- **Did not classify `cogcwd`'s two new failures.** Its body moved to cog 1 and its whole subject is
+  per-cog CWD state, so the move is the obvious suspect — but it is n=1 on a marginal board, and
+  guessing here is how the layout board filled up with unreadable cells.
+- **Did not chase the `stress` whole-chip stall.** The observer dying with the watched cog is not
+  explained by anything we have, and I have no measurement that would separate the candidates.
+- **Did not touch the observation log.** It is the bench's.

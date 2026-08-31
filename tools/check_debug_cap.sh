@@ -155,7 +155,41 @@ check_file() {                     # check_file <file> [arms...]
     done
 }
 
-if [ $# -ge 1 ]; then
+if [ "${1:-}" = "--all" ]; then
+    # *** EVERY BUILDABLE TARGET, NOT A ROSTER. ***
+    # The roster below holds ONE vehicle. Every regression suite, every utility and every
+    # other diagnostic is measured by NOTHING -- about 1 target in 101 -- and the failure
+    # this gate exists to catch is a board that produces no output at all, which is
+    # indistinguishable from dead hardware. On 2026-08-30 a hang in SD_card_identify had
+    # to be checked by hand because nothing covered it. (It came back 3438 of 13332 with
+    # 9894 free, so the cap was not the cause -- but nothing in the tree could say so.)
+    #
+    # This mode is SLOW by construction: three compiles per target, so tens of minutes.
+    # It is a periodic gate and a hypothesis-killer, not a per-edit check, which is why it
+    # is opt-in rather than the default.
+    ROOT="$(pwd)"
+    for f in "$ROOT"/diagnostic-tests/*.spin2 \
+             "$ROOT"/src/regression-tests/SD_RT_*.spin2 \
+             "$ROOT"/src/EXAMPLES/*.spin2 \
+             "$ROOT"/src/UTILS/*.spin2 \
+             "$ROOT"/src/DEMO/*.spin2; do
+        [ -f "$f" ] || continue
+        case "$f" in *__pre.spin2) continue;; esac
+        # *** SKIP LIBRARY OBJECTS. A BARE OBJECT'S COUNTS ARE NOT A PROGRAM'S. ***
+        # The cap applies to a whole PROGRAM. Compiling an object standalone measures a
+        # thing nobody ever runs, and it over-reports: micro_sd_fat32_fs_v161.spin2 alone
+        # scores 343 records against a 255 cap, which is not a defect in any vehicle -- it
+        # is the whole driver with no consumer around it. Reporting that as FAIL would make
+        # this mode cry wolf on its first run, which is exactly the failure fixed in
+        # check_compiles.sh on the same day: a gate reporting a failure in a file that was
+        # not a source. Naming per CLAUDE.md > Conventions > Naming -- isp_* are libraries,
+        # micro_sd_fat32_fs* is the driver, everything else is a program.
+        case "$(basename "$f")" in
+            isp_*|micro_sd_fat32_fs*) continue;;
+        esac
+        check_file "${f#$ROOT/}" ""
+    done
+elif [ $# -ge 1 ]; then
     f="$1"; shift
     check_file "$f" "$@"
 else
