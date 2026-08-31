@@ -891,6 +891,24 @@ DAT  ' ---- Singleton Control ----
         last_cmd18_result                       BYTE    0                        ' Last waitDataToken() result: 0=ok, 1=timeout, 2=error token
         last_cmd18_fail                         BYTE    0                        ' Failure path: 0=none, 1=R1 reject, 2=data token, 3=CMD12 incomplete, 4=CMD13, 5=CMD12 tolerated, 6=R1 timeout, 7=data CRC mismatch
         last_cmd18_sread                        BYTE    0                        ' sectors_read at end of loop (before CMD12/CMD13)
+
+        ' CMD25 MULTI-BLOCK WRITE STAGING -- the write-side twin of the last_cmd18_* set.
+        ' *** THESE EXIST BECAUSE DEBUG WAS THE ONLY CONSUMER OF FOUR FACTS. *** Until
+        ' 2026-08-31 writeSectors() computed the sectors actually written, the failing
+        ' sector, the CMD25 R1 and the data-response token into METHOD LOCALS read by
+        ' nothing but a DEBUG[CH_SECTOR] line, on a driver that ships DEBUG_MASK = 0. The
+        ' facts were calculated and then discarded, reachable by nobody. debug() reports
+        ' state; it never owns it -- the same principle the shipped error guide already
+        ' states for pure accessors ("diagnosing an error would erase it").
+        ' last_cmd25_fail is CORE state, not diagnostic: the worker dispatch reads it to
+        ' choose the status ERROR() will carry. The getLastCMD25*() accessors are gated
+        ' with their CMD18 siblings under SD_INCLUDE_DEBUG.
+        last_cmd25_fail                         BYTE    0                        ' Failure path: 0=none, 1=R1 timeout, 2=R1 reject, 3=no dresp, 4=block rejected, 5=block-gap busy timeout, 6=final busy timeout, 7=CMD13 error
+        last_cmd25_r1                           BYTE    0                        ' R1 byte from CMD25 when it was rejected
+        last_cmd25_dresp                        BYTE    0                        ' Data-response token of a rejected block ($05=accepted, $0B=CRC, $0D=write error)
+        last_cmd25_written                      LONG    0                        ' Sectors the card ACCEPTED and PROGRAMMED -- survives every failure path
+        last_cmd25_sector                       LONG    -1                       ' Absolute sector that failed (-1 = no per-block failure)
+
         last_cmd12_r1                           BYTE    0                        ' Last R1 from CMD12 (sendStopTransmission)
         diag_write_refused_sector               LONG    -1                       ' Last sector the metadata-region floor refused (-1 = never fired)
         diag_write_refused_count                LONG    0                        ' How many times the floor fired -- MUST be 0 in a passing run
@@ -2768,7 +2786,7 @@ PUB readSectorsRaw(start_sector, count, p_buffer) : sectorCount | status
     set_error(status)                                                           ' ERROR() now carries the reason -- E_CRC_ERROR for a data CRC mismatch
     sectorCount := 0
 
-PUB writeSectorsRaw(start_sector, count, p_buffer) : sectorCount
+PUB writeSectorsRaw(start_sector, count, p_buffer) : sectorCount | status
 '' Write multiple consecutive sectors - multi-block write using CMD25.
 '' More efficient than calling writeSectorRaw() in a loop.
 ''
@@ -2776,15 +2794,27 @@ PUB writeSectorsRaw(start_sector, count, p_buffer) : sectorCount
 '' ERROR() carries the reason. Compare the return against count rather than testing it
 '' for zero, or a partial multi-block write reads as a complete one.
 ''
+'' *** A SHORT COUNT NAMES THE BLOCKS THAT REACHED THE CARD. *** It is not a placeholder
+'' for "the transfer failed" -- those sectors were acknowledged by the card and their
+'' programming completed, so the range is partly overwritten and the count tells you
+'' exactly where. Before v1.8.0 every failure reported 0, which told a caller doing
+'' recovery that an overwritten range was untouched.
+''
 '' @param start_sector - First sector to write (absolute LBA)
 '' @param count - Number of sectors to write
 '' @param p_buffer - Pointer to buffer with data (must be count * 512 bytes)
-'' @returns sectorCount - Number of sectors successfully written (0 on failure, see ERROR())
+'' @returns sectorCount - Sectors written; short of count means failure, see ERROR()
+'' @local status - Worker status for this transfer
 
-  if send_command(CMD_WRITE_SECTORS, start_sector, count, p_buffer, 0) == SUCCESS
+  status := send_command(CMD_WRITE_SECTORS, start_sector, count, p_buffer, 0)
+  if status == SUCCESS
     sectorCount := pb_data0
   else
-    sectorCount := 0
+    ' FLOOR AT ZERO ON PURPOSE. send_command has exits that never reach the worker
+    ' (E_NOT_MOUNTED, E_ASYNC_BUSY), and the E_NOT_MOUNTED one leaves its own code in
+    ' pb_data0 -- reading that as a count would return a NEGATIVE number of sectors.
+    sectorCount := pb_data0 #> 0                                                ' partial count when the worker ran; 0 when it never did
+    set_error(status)                                                           ' explicit, mirroring readSectorsRaw; send_command's write-on-exit already recorded it
 
 PUB readVBRRaw(p_buf) : status
 '' Read Volume Boot Record (512 bytes) into buffer.
@@ -3302,6 +3332,58 @@ PUB getLastCMD18SectorsRead() : count
 '' @returns count - Number of sectors read
 
   count := last_cmd18_sread
+
+PUB getLastCMD25FailPath() : failPathCode
+'' Get last CMD25 failure path - indicates where writeSectors() stopped.
+''   0 = no failure
+''   1 = CMD25 R1 never arrived (command not acknowledged)
+''   2 = CMD25 rejected (fatal R1 bits) - nothing was transferred
+''   3 = no data response for a block (card never acknowledged it)
+''   4 = block rejected by the card - see getLastCMD25DataResponse() for CRC vs write error
+''   5 = card stuck busy at a block gap
+''   6 = card still programming after the $FD stop token
+''   7 = CMD13 reported an error after the transfer completed
+''
+'' @returns failPathCode - Failure path code
+
+  failPathCode := last_cmd25_fail
+
+PUB getLastCMD25SectorsWritten() : count
+'' Get sectors the card ACCEPTED AND PROGRAMMED in the last CMD25 operation.
+''
+'' This is the same figure writeSectorsRaw() returns, kept reachable in its own right
+'' so a caller can ask after the fact. Before v1.8.0 it went to a debug line and nowhere
+'' else, on a driver shipping DEBUG_MASK = 0.
+''
+'' @returns count - Number of sectors written
+
+  count := last_cmd25_written
+
+PUB getLastCMD25Sector() : sector
+'' Get the absolute sector that failed in the last CMD25 operation.
+''
+'' @returns sector - Failing sector LBA, or -1 if no per-block failure occurred
+
+  sector := last_cmd25_sector
+
+PUB getLastCMD25R1() : r1
+'' Get the R1 byte from the last CMD25 that was rejected outright.
+''
+'' @returns r1 - R1 response byte (0 if CMD25 was accepted)
+
+  r1 := last_cmd25_r1
+
+PUB getLastCMD25DataResponse() : dresp
+'' Get the data-response token of the block the card rejected.
+'' $0B = rejected on data CRC, $0D = rejected with a write error, 0 = no rejection.
+''
+'' A $0D is the response for which the spec names CMD13 as the way to learn the cause,
+'' and the one for which ACMD22 - which this driver does not yet implement - is the
+'' spec's way to confirm how many blocks were well written.
+''
+'' @returns dresp - Data response token, masked as received
+
+  dresp := last_cmd25_dresp
 
 PUB getLastCMD12R1() : r1
 '' Get last CMD12 R1 response - returns the R1 byte from the most recent sendStopTransmission().
@@ -4749,8 +4831,19 @@ PRI fs_worker() | cur_cmd
           pb_status := E_IO_ERROR
 
       CMD_WRITE_SECTORS:
+        ' *** THIS ARM ANSWERED SUCCESS FOR EVERY FAILED MULTI-BLOCK WRITE. *** send_command
+        ' ends with write-on-exit set_error(status), so a hardcoded SUCCESS here did not merely
+        ' withhold the reason -- it AFFIRMATIVELY STORED SUCCESS in the caller's ERROR() slot
+        ' for a write that was rejected mid-stream. The shipped error guide tells a caller to
+        ' ask ERROR() on a count short of what was asked; ERROR() said the write was fine.
+        ' It is the exact twin of the CMD_READ_SECTORS defect fixed 2026-08-29, whose comment
+        ' four arms up names the mechanism, and it is the failure class the write-error
+        ' contract survey warned about: converting a detectable failure into a reported success.
         pb_data0 := writeSectors(pb_param0, pb_param1, pb_param2)
-        pb_status := SUCCESS
+        if pb_data0 == pb_param1
+          pb_status := SUCCESS
+        else
+          pb_status := cmd25FailStatus()
 
       CMD_WRITE_SECTOR_RAW:
         bytemove(@buf, pb_param1, SECTOR_SIZE)
@@ -10531,7 +10624,7 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
       if checkCardStatus(@"writeSector") < 0
         status := E_IO_ERROR
 
-PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi, p_buf, stream_mode, clk_count, xfrq, tx_pad, resp, failure_path, failure_msg_ptr, failure_sector, failure_r1, failure_resp, postloop_msg_ptr, postloop_sectors
+PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi, p_buf, stream_mode, clk_count, xfrq, tx_pad, resp, failure_path, failure_msg_ptr, postloop_msg_ptr
 ' Write multiple consecutive sectors using CMD25 (WRITE_MULTIPLE_BLOCK).
 ' More efficient than individual writeSector() calls because:
 ' - Only one CMD25 command instead of N CMD24 commands
@@ -10547,7 +10640,27 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
 ' @param start_sector - First sector to write
 ' @param count - Number of sectors to write (0 returns immediately)
 ' @param p_buffer - Pointer to source data (must be at least count * 512 bytes)
-' @returns sectors_written - Number of sectors successfully written (0 on error)
+' @returns sectors_written - Sectors the card ACCEPTED AND PROGRAMMED; short of count means the
+'                            transfer failed, and last_cmd25_fail names where
+'
+' *** A SHORT COUNT IS THE ANSWER, NOT A PLACEHOLDER FOR ONE. *** Until 2026-08-31 every
+' failure path here forced the return to 0, so a caller was told the range was untouched when
+' blocks of it had already been overwritten -- and the true figure went to a DEBUG line and
+' nowhere else. The driver-wide contract (DOCs/ERROR-HANDLING-GUIDE.md, "Read and write follow
+' the same rule", approved 2026-08-29) is: once any unit has transferred, return the count and
+' put the reason where the caller can reach it. Only "nothing transferred" returns zero.
+'
+' The count is exact by construction and by spec. sectors_written advances only after a block
+' has BOTH been acknowledged with DATA_ACCEPTED and had its programming busy period complete --
+' spec 7.3.3.1, "every data block written to the card will be acknowledged by a data response
+' token". And an aborted stream cannot retroactively unwrite them: spec 4.3.4 says a CRC failure
+' discards THAT block and ignores all FURTHER blocks, saying nothing about earlier ones.
+'
+' ONE LIMB IS AN INFERENCE RATHER THAN A READING, and it is recorded rather than hidden: on a
+' Write Error response ($0D) rather than a CRC rejection ($0B), spec 7.2.4 says the host "shall
+' use SEND_NUM_WR_BLOCKS (ACMD22) in order to get the number of well written write blocks",
+' because a pipelined card may have committed a different number than the host can infer. We do
+' not implement ACMD22 (punch-listed); on that path this count is our best host-side figure.
 ' @local _sck - Local copy of SCK pin
 ' @local _mosi - Local copy of MOSI pin
 ' @local p_buf - Current buffer position
@@ -10557,12 +10670,16 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
 ' @local resp - Response byte
 ' @local failure_path - Per-block exit reason: 0=ok, 1=no dresp, 2=rejected, 3=stuck busy
 ' @local failure_msg_ptr - DAT pointer to per-block / CMD25 failure label (0 = no failure)
-' @local failure_sector - Absolute sector that failed (for per-block paths)
-' @local failure_r1 - R1 byte captured on CMD25 fatal-R1 failure
-' @local failure_resp - dresp byte captured on per-block rejection failure
 ' @local postloop_msg_ptr - DAT pointer to post-loop ($FD/CMD13) failure label (0 = no failure)
-' @local postloop_sectors - sectors_written captured before recovery zero-out
 ' @local tx_pad - WAITX phase pad between SCK reset and XINIT (from tx_align_delay)
+
+  ' Clear the CMD25 staging BEFORE anything can fail, so a stale record from an earlier
+  ' transfer can never be read as this one's. Mirrors readSectors' last_cmd18_fail reset.
+  last_cmd25_fail := 0
+  last_cmd25_r1 := 0
+  last_cmd25_dresp := 0
+  last_cmd25_written := 0
+  last_cmd25_sector := -1
 
   if count > 0
     ' Every cache tag inside the written range -- all three DAT tiers and any
@@ -10587,10 +10704,12 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
     resp := cmd(CMD25, start_sector << hcs)
     if cmd_r1_ms < 0                                                       ' cmd() returns 0 on R1 timeout, byte-identical to a valid R1=$00 clean
       failure_msg_ptr := @msg_ws_cmd25_no_resp
+      last_cmd25_fail := 1                                                       ' CMD25 R1 never arrived; nothing was transferred
       pinh(cs)
     elseif resp <> $00
       failure_msg_ptr := @msg_ws_cmd25_fatal
-      failure_r1 := resp
+      last_cmd25_r1 := resp
+      last_cmd25_fail := 2                                                       ' CMD25 refused; nothing was transferred
       pinh(cs)
     else
       ' Write each sector
@@ -10644,20 +10763,23 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
         resp := waitDataResponse()
         if resp < 0
           failure_msg_ptr := @msg_ws_no_dresp
-          failure_sector := start_sector + sectors_written
+          last_cmd25_sector := start_sector + sectors_written
+          last_cmd25_fail := 3
           failure_path := 1                                                     ' card never sent dresp; state indeterminate
           quit
         if (resp & $0F) <> DATA_ACCEPTED
           failure_msg_ptr := @msg_ws_rejected
-          failure_sector := start_sector + sectors_written
-          failure_resp := resp
+          last_cmd25_sector := start_sector + sectors_written
+          last_cmd25_dresp := resp                                              ' $0B = CRC rejection, $0D = write error -- the dispatch reads this to pick the error code
+          last_cmd25_fail := 4
           failure_path := 2                                                     ' clean rejection; per spec, $FD is the required next move
           quit
 
         ' Wait for card to finish programming this block
         if waitBusyComplete() < 0
           failure_msg_ptr := @msg_ws_busy_perblock
-          failure_sector := start_sector + sectors_written
+          last_cmd25_sector := start_sector + sectors_written
+          last_cmd25_fail := 5
           failure_path := 3                                                     ' card stuck busy; $FD to busy card is undefined
           quit
 
@@ -10672,7 +10794,12 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
       ' section 7.3.3.1) require the $FD stop transmission token.
       if failure_path == 1 OR failure_path == 3
         recoverToIdle()                                                         ' Force card back to idle
-        sectors_written := 0                                                    ' Write integrity unknown
+        ' The BLOCK IN FLIGHT is indeterminate here, and it is not counted -- sectors_written
+        ' advances only after DATA_ACCEPTED and a completed busy period. The blocks before it
+        ' are committed and are reported, so a caller can tell an untouched range from a
+        ' partly-overwritten one. (This used to zero the count "write integrity unknown",
+        ' which overstated the doubt: it discarded blocks the card had already acknowledged
+        ' AND finished programming.)
       else
         ' Send stop token ($FD) to terminate multi-block write (NOT CMD12!)
         sp_transfer_8(TOKEN_STOP_TRAN)                                          ' $FD
@@ -10681,34 +10808,55 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
         ' Wait for card to finish any final programming - card is in PROGRAMMING state
         if waitBusyComplete() < 0
           postloop_msg_ptr := @msg_ws_busy_final
-          postloop_sectors := sectors_written
+          last_cmd25_fail := 6
           recoverToIdle()                                                       ' Force card back to idle
-          sectors_written := 0                                                  ' Write integrity unknown
         else
           pinh(cs)                                                              ' Deselect card
 
           ' CMD13: Verify card internal state after multi-block write
           if checkCardStatus(@"writeSectors") < 0
             postloop_msg_ptr := @msg_ws_cmd13_failed
-            postloop_sectors := sectors_written
-            sectors_written := 0                                                ' Card reports error - writes can't be trusted
+            last_cmd25_fail := 7                                                ' Card reports an error -- the dispatch turns this into E_IO_ERROR
 
-      ' Path 2: clean per-block rejection - $FD sent, card went idle, but nothing
-      ' counts as written from the rejected block on; 0 tells the caller the batch
-      ' failed. (This check previously sat AFTER the consolidated debug emit below,
-      ' where the emit block's outdent left it nested under `if postloop_msg_ptr <> 0`
-      ' -- unreachable for path 2, which sets failure_msg_ptr. A rejected CMD25
-      ' therefore returned a partial count that read as success.)
-      if failure_path == 2
-        sectors_written := 0                                                    ' caller treats 0 as failure
+      ' Path 2 (clean per-block rejection) needs NO count adjustment: the rejected block
+      ' and everything after it were never counted, and spec 4.3.4 says the card discards
+      ' the failed block and ignores all further ones -- it does not unwrite the blocks it
+      ' already acknowledged. The count IS the blocks that landed, which is what the caller
+      ' needs to know before it retries or recovers the range.
+
+  last_cmd25_written := sectors_written                                         ' The truth, published -- debug reports it below rather than owning it
 
   ' Consolidated debug emit: one record for per-block/CMD25 failure family,
   ' one for post-loop ($FD/CMD13) failure family. Silent on full success.
   ' Saves 6 compiled records vs the original 8 per-branch DEBUG calls.
   if failure_msg_ptr <> 0
-    DEBUG[CH_SECTOR]("  [writeSectors] ", zstr_(failure_msg_ptr), " sector=", udec_(failure_sector), " R1=", uhex_byte_(failure_r1), " resp=", uhex_byte_(failure_resp))
+    DEBUG[CH_SECTOR]("  [writeSectors] ", zstr_(failure_msg_ptr), " sector=", udec_(last_cmd25_sector), " R1=", uhex_byte_(last_cmd25_r1), " resp=", uhex_byte_(last_cmd25_dresp))
   if postloop_msg_ptr <> 0
-    DEBUG[CH_SECTOR]("  [writeSectors] post-loop: ", zstr_(postloop_msg_ptr), " sectors_written=", udec_(postloop_sectors))
+    DEBUG[CH_SECTOR]("  [writeSectors] post-loop: ", zstr_(postloop_msg_ptr), " sectors_written=", udec_(last_cmd25_written))
+
+PRI cmd25FailStatus() : status
+' Translate the CMD25 failure path into the error code ERROR() will carry.
+' Called only when writeSectors() returned short of the requested count.
+'
+' The rejection path splits on the DATA RESPONSE TOKEN rather than lumping both
+' rejections together, because they are different faults with different remedies: $0B is
+' a wire/CRC event worth retrying, $0D is the card reporting a write problem and is the
+' response for which spec 7.3.3.1 names CMD13 as the way to learn the cause.
+'
+' @returns status - Negative error code describing where the multi-block write stopped
+
+  case last_cmd25_fail
+    1: status := E_TIMEOUT                                                      ' CMD25 R1 never arrived
+    2: status := E_WRITE_REJECTED                                               ' CMD25 refused outright
+    3: status := E_TIMEOUT                                                      ' no data response for a block
+    4: if (last_cmd25_dresp & $0F) == DATA_CRC_ERROR
+         status := E_CRC_ERROR                                                  ' card rejected the block's data CRC
+       else
+         status := E_WRITE_REJECTED                                             ' $0D write error, or an unknown rejection
+    5: status := E_CARD_BUSY                                                    ' stuck busy at a block gap
+    6: status := E_CARD_BUSY                                                    ' still programming after the $FD stop token
+    7: status := E_IO_ERROR                                                     ' CMD13 reported an error after the transfer
+    other: status := E_IO_ERROR                                                 ' short count with no recorded path -- still a failure
 
 PRI waitDataToken() : status | timeout, resp
 ' Wait for data start token ($FE) - polls for data token before sector data.

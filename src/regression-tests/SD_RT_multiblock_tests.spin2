@@ -576,7 +576,7 @@ PRI testLargeMultiBlock() | sector, idx, written, readCt, errors, nonce
         utils.recordFail()
 
 
-PRI testCmd25MidStreamRejection() | written, errCount, sector, idx, nonce
+PRI testCmd25MidStreamRejection() | written, errCount, sector, idx, nonce, reportedErr
 ' A block rejected PART WAY THROUGH a CMD25 stream must report the blocks that were
 ' actually accepted -- not the whole transfer, and not zero.
 '
@@ -598,9 +598,10 @@ PRI testCmd25MidStreamRejection() | written, errCount, sector, idx, nonce
 ' @local sector - Base sector for the transfer
 ' @local idx - Buffer fill loop variable
 ' @local nonce - Per-run byte mixed into the pattern
+' @local reportedErr - ERROR() immediately after the failed write
 
     utils.startTest(@"Mid-stream rejection reports the blocks actually accepted")
-    utils.setCheckCountPerTest(3)
+    utils.setCheckCountPerTest(4)
 
     sector := TEST_SECTOR_BASE + 40
     nonce := utils.perRunNonce()
@@ -613,13 +614,21 @@ PRI testCmd25MidStreamRejection() | written, errCount, sector, idx, nonce
     sd.clearTestErrors()
     sd.setTestForceDataResponseAfter(sd.DATA_CRC_ERROR, 3)
     written := sd.writeSectorsRaw(sector, 4, @write_buf)
+    reportedErr := sd.ERROR()                                                   ' read BEFORE anything else touches the slot
     errCount := sd.getTestErrorCount()
     sd.clearTestErrors()
 
-    debug("  [mid-stream] written=", sdec_(written), " errCount=", udec_(errCount))
+    debug("  [mid-stream] written=", sdec_(written), " ERROR()=", sdec_(reportedErr), " errCount=", udec_(errCount))
     utils.evaluateSubBool(errCount > 0, @"the rejection injection actually fired", true)
     utils.evaluateSubBool(written <> 4, @"does NOT report the whole transfer", true)
     utils.evaluateSubValue(written, @"reports exactly the 2 blocks accepted", 2)
+    ' *** THE CHECK THAT CATCHES A DRIVER CALLING A FAILED WRITE A SUCCESS. *** The worker
+    ' dispatch used to answer SUCCESS for every multi-block write, and send_command's
+    ' write-on-exit stored that in the caller's ERROR() slot -- so the driver returned a
+    ' short count and then affirmatively reported the operation as fine, which is precisely
+    ' what the shipped error guide tells a caller to consult on a short count. Asserting the
+    ' count alone would not have found it.
+    utils.evaluateSubBool(reportedErr <> 0, @"ERROR() does NOT report success", true)
     utils.showSubTestResults()
 
 PRI testCmd25CacheCoherence() | rootSec, secIdx, entryOfs, entrySec, written, hNew, hStale

@@ -13,6 +13,16 @@ behave alike, and high-speed mode can be left without stranding the card.
 
 ### Bug Fixes
 
+- **A multi-block raw write that failed part-way reported success.** `writeSectorsRaw()`
+  writes a run of sectors in one operation. When the card rejected a sector partway
+  through the run, the driver returned a count of zero — and `ERROR()`, the method its
+  own documentation names for finding out why a write came up short, reported that the
+  operation had succeeded. Sectors earlier in the run had already been written to the
+  card, so a program recovering from the failure was told an overwritten range was
+  untouched, and told the write was fine. `ERROR()` now reports the reason the run
+  stopped, distinguishing a rejected data check from a card-reported write error, a
+  card that stopped responding, and a card left busy.
+
 - **Compacting a file no longer damages an unrelated file.** `compactFile()` looks
   for a run of free clusters to move a file into, and that search read the first
   512 entries of the allocation table from stale memory instead of from the card.
@@ -138,6 +148,13 @@ behave alike, and high-speed mode can be left without stranding the card.
   next user a card in a mode they never asked for.
 
 ### Breaking Changes
+
+- **`writeSectorsRaw()` reports how many sectors reached the card.** A run that stops
+  early now returns the number of sectors the card accepted and finished writing,
+  rather than zero. **If your program tests this return for zero to detect failure,
+  change it to compare against the count you asked for** — a partial write now returns
+  a positive number. This is what the method's documentation has always told callers
+  to expect, and what `readSectorsRaw()` already did.
 
 - **`isHighSpeedActive()` reports the card's mode, not a clock threshold.** It
   previously answered `TRUE` only at 50 MHz or above. The SPI clock is
