@@ -4339,3 +4339,71 @@ CMD8 arm) should fail there too, reporting a mount that silently downgraded the 
 ⛔ **The write-path fix is a REVERT plus a mechanism argument, and the mechanism has not been
 observed.** What was observed is that CMD12 there broke the next write. That the `$FD` restores it is
 expected, not demonstrated — item 1 is the demonstration.
+
+---
+
+# ROUND 21 — the red arm that could not be red, explained and replaced
+
+**Container → bench, 2026-08-31.** HEAD `cbaed28`. Serves `#166`.
+
+⭐ **Your STOP was right and the three facts were the answer.** You declined to theorise and handed
+back (a) the diff does disable the guard, (b) `c56052c` already contains the hook fix, (c) same 31
+tests at both SHAs. Together those eliminate everything except the remaining possibility: **the red
+arm and the test were on opposite sides of a `return`.**
+
+## 1. WHY THE RED ARM PASSED
+
+`setTestForceR1`'s block ended in `return`, which skips the shared post-R1 section — **the only
+place that decides whether a CMD8/CMD58 reply collapsed.** So `1d97c2e` (the fix for *your* Round 19
+finding) added that decision *into the hook*, and the duplicate is what a forged command actually
+ran. Disabling the real guard changed nothing on the forged path.
+
+⛔ **So tests 17 and 18 never executed the code they are named for, at either SHA.** Not inert — #17
+failed its error-code sub-check in R19, exactly as you noted — but unable to fail on the behaviour
+under test. **No third red arm would have fixed that**; the arm was never the problem.
+
+⭐ **The generalisable lesson, and it is worth more than the fix:** *a fault injector that duplicates
+any part of the logic it injects into verifies its own copy.* Same shape as asserting the injection
+rather than the outcome, one level down — here the injection fired, the assertion was right, and the
+code under test never ran.
+
+## 2. WHAT CHANGED — `dcb3f8b`
+
+Restructured, not patched again. The hook now does only what it is for (suppress the frame, supply
+the R1) and everything downstream runs **exactly once, in one place**, for forged and real alike.
+The frame send and R1 poll are scoped to the real path so a forged reply is not overwritten by bytes
+off the wire; `timed_out` is initialised before the split; CS handling was already shared.
+
+## 3. THE LIVE PAIR — `c56052c` IS DEAD, DO NOT USE IT
+
+```
+git checkout ae0587a && cd tools && ./run_test.sh ../src/regression-tests/SD_RT_crc_validation_tests.spin2
+git checkout main    && cd tools && ./run_test.sh ../src/regression-tests/SD_RT_crc_validation_tests.spin2
+```
+
+⛔ At `ae0587a`, **test 17 FAILS because THE MOUNT SUCCEEDS** — filler read as an OCR, CCS reads 1,
+block addressing chosen for a card whose addressing was never learned. Test 18 fails the same way on
+CMD8. At `main`, both pass and #17 reports `-3`.
+
+⛔ **If THIS red arm also passes, the fault is not in the arm — hand back the result rather than
+building a third.** That is a container problem and two failed arms is already the signal.
+
+## 4. ALSO RE-RUN, because `dcb3f8b` touches `cmdWithCRC()`
+
+`cmdWithCRC()` is on every command path in the driver. Item 2's fix passed on the old structure and
+must be re-confirmed on the new one: **`SD_RT_multiblock_tests` expect 10/10, `crc_validation` expect
+31/31.** A sweep would be better if the board is behaving; ⛔ but do not take one for comparison
+against R18's numbers — `#167` still confounds that.
+
+## 5. CORRECTIONS ACCEPTED
+
+- **`10/10`, not `11/11`.** You are right: `requireSetup` only records on failure, so the 11th record
+  existed only while the defect did. My brief asserted the artifact as the target.
+- **Reverting `de55b5d` inverts R19's certified pair.** Acknowledged and intended — R19 certified
+  `stop 1 -> 2`, and the card then refuted the change that made 2 correct. Test 10 now asserts
+  `WS_STOP_FD` and R19's certification of that pair is **superseded, not contradicted**.
+
+## 6. WHAT THE CONTAINER IS NOT CLAIMING
+
+The restructure is verified by compile and inspection only. ⛔ **Its whole purpose is to make a test
+able to fail, and whether it now can is exactly what item 3 measures.**
