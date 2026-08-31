@@ -23930,3 +23930,58 @@ MISO idling high produces. **First recorded example of this signature through th
 as a real card. `cardWarnings()=$01` was set, so the driver did flag something. ⛔ **Bench does not rule
 on whether the catalog line should be suppressed on an unanswering card** — flagged to the container.
 It is the *sentinel-through-a-formatter* family this campaign named on 2026-08-30, third instance.
+
+## 7. ⭐⭐ THE RELEASE-CONFIG SWEEP IS **NOT** GREEN — 561 pass / 1 fail, TWO SUITES DOWN
+
+`./run_regression.sh` (no `-D SD_INCLUDE_STACK_REPORT`), transcript `tools/logs/sweep_260831-132807.txt`,
+source `8eae661`, tree `v1.7.0-643-g13b6a311`. **537 s + 328 s of reformats.**
+
+**This is open question 8 from the Round-17 hand-back, and it has teeth.**
+
+| suite | measurement build (12:33) | release build (13:28) |
+|---|---|---|
+| `SD_RT_dirhandle_tests` | **25 pass, 0 fail** [13 s] | ⛔ **0 pass, 1 fail** [14 s] |
+| `SD_RT_stress_tests` | **4 pass, 0 fail** [14 s] | ⛔ **0 pass, 0 fail** [121 s] — **HUNG** |
+| every other suite | identical | identical |
+
+⭐ **THE COMPARISON IS CLEAN, AND I CHECKED RATHER THAN ASSUMED.** The two sweeps differ by
+`5bef684 → 8eae661`, and `git diff --stat` says `8eae661` touched **`src/UTILS/SD_card_identify.spin2`
+and nothing else** (+66 lines). **The driver is byte-identical. All 28 suites are byte-identical.**
+Per the overlay's own SHA table a `UTILS/` vehicle is not the subject under test. **So the only
+variable between 590/0 and 561/1 is the BUILD CONFIGURATION.**
+
+⭐ **The record count reconciles exactly:** `590 − 24 (dirhandle 25→1) − 4 (stress 4→0) = 562`, and the
+sweep reports `561 pass + 1 fail = 562`. Nothing vanished unaccounted for.
+
+### The two failures are DIFFERENT faults
+
+- **`dirhandle`** — SETUP failed. `Volume Label: P2-BENCH`, `freeSpace() = 122_134_336 sectors`, then
+  `Creating test directory structure...` → `Test structure INCOMPLETE -- dependent tests will be
+  skipped`, one record, `FAIL`. **Worker watermark reported normally: `133 of 192`.** It did not hang;
+  the directory creation did not complete.
+- **`stress`** — **HUNG.** Reached `Test #1: Reader integrity during concurrent write`, launched `Cog3`
+  at `13:43:38.139`, and produced **nothing further for 108 s** until the harness timed out. ⭐ **The
+  progress instrument separates the class: `SUITE STACK: t=…s depth=81` kept printing every 5 s
+  throughout, so the OBSERVER WAS ALIVE and the depth NEVER CLIMBED.** That is a **single-cog hang, not
+  a whole-chip stall and not a suite-cog overflow** — the same signature as `multicog` #13, not the
+  `file_ops` #34 whole-chip class.
+
+### ⛔ WHAT THIS BENCH IS **NOT** CLAIMING
+
+**n=1 per arm.** This campaign has already been burned by exactly this: session 139 opened with
+**three runs of ONE unchanged binary producing THREE different failure sets**, and `write_integrity`
+moving FAIL→PASS on an identical binary. **One release-config sweep with two failures does not
+establish that the release config fails.** A confirming re-run is under way.
+
+⭐ **A CANDIDATE MECHANISM THE NUMBERS PERMIT — offered, not asserted, and NOT to be treated as a
+finding.** The shipping build's own line reads **`Deepest approach: 153 of 192 longs … 39 longs
+spare`**; the measurement build has the same 153 against 512, i.e. **359 spare**. Both failing suites
+are the multi-cog ones. If any concurrent path reaches deeper than 192, the shipping build has 39
+longs of room where the measurement build has 359. ⚠ **Against it:** `dirhandle` reported a normal
+`133 of 192` watermark and **no guard fired in either suite**, so nothing has actually been observed
+overflowing. The mechanism is arithmetically available, not demonstrated.
+
+### ✅ CARD HEALTH IS CLEAN — no corruption stop
+
+Preflight fsck **`clean, nothing to reclaim`**; closing audit **`OK (23/23)`** *after* the hang. The
+hang did not damage the volume, which is why a confirming re-run is safe to take.
