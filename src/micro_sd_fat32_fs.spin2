@@ -502,19 +502,25 @@ CON ' worker cog stack size
   ' could measure at all. 160 - 133 = 27 longs of headroom, against a formula that names
   ' 32 as the MINIMUM. The shipping value was under-provisioned by its own stated rule and
   ' nothing was positioned to notice: one suite was measured, and it was not this one.
-  ' Formula applied to the new peak: 133 + 32 = 165, rounded up to a multiple of 16 = 176.
+  ' Formula applied to that peak: 133 + 32 = 165, rounded up to a multiple of 16 = 176.
   '
-  ' 133 IS NOT YET A CERTIFIED PEAK, so 176 is PROVISIONAL. The formula calls for the max
-  ' across a FULL sweep under -D SD_INCLUDE_STACK_REPORT, where the enlarged stack lets the
-  ' watermark be a peak rather than a ceiling -- a shipping-build reading is bounded above
-  ' by STACK_SIZE by construction and cannot report what a chain actually wanted. No such
-  ' sweep has run since every suite gained the instrument. Re-derive from the first one
-  ' that does. It may well come out higher: the historic deepest suite, defrag, has not
-  ' reported under the new instrumentation at all.
+  ' *** 176 WAS ALSO TOO SMALL, AND THE MEASUREMENT BUILD SAID SO WITHIN THE DAY. ***
+  ' A --stack-report sweep on 2026-08-30 read a peak of 153 of 512 in
+  ' SD_RT_crc_validation_tests. 176 would leave 23 longs against a rule that names 32.
+  ' Formula applied to the real peak: 153 + 32 = 185, rounded up to a multiple of 16 = 192.
+  '
+  ' *** THE TWO NUMBERS ARE THE SAME SUITE AND THEY DEMONSTRATE WHY THE MEASUREMENT BUILD
+  ' EXISTS: 133 of 160 in a shipping build, 153 of 512 in the measurement build. A
+  ' shipping-build watermark is bounded above by STACK_SIZE by construction, so it reports
+  ' a CEILING and can never report what a chain actually wanted. Never size from one.
+  '
+  ' The tool's own condition is still unmet -- "apply ONLY after a FULL green sweep", and
+  ' that sweep scored 406/3 with seven suites hung. 192 is therefore the best measurement
+  ' available and not yet a certification. Re-derive it from the first green sweep.
 #ifdef SD_INCLUDE_STACK_REPORT
   STACK_SIZE         = 512                                                    ' MEASUREMENT BUILD: generous headroom so the watermark, not an overflow, is the datum
 #else
-  STACK_SIZE         = 176                                                    ' 176 longs = 704 bytes (measured peak 133 longs, 2026-08-30 cogcwd -- see formula above)
+  STACK_SIZE         = 192                                                    ' 192 longs = 768 bytes (measured peak 153 longs, 2026-08-30 --stack-report sweep -- see formula above)
 #endif
   STACK_GUARD_LONGS  = 4                                                      ' 4 longs = 16 bytes guard zone after stack
   STACK_GUARD_BYTE   = $CC                                                    ' Sentinel value (matches isp_rt_utilities convention)
@@ -6312,6 +6318,24 @@ PRI flushHandleBuffer(handle) : status | p_buf
     if writeSector(h_buf_sector[handle], BUF_DATA) < 0
       DEBUG[CH_FILE]("  [flushHandleBuffer] Dirty buffer write FAILED for sector ", udec_(h_buf_sector[handle]))
       status := E_IO_ERROR
+      ' *** LATCH HERE, BECAUSE THIS IS THE ONLY POINT EVERY FLUSH PASSES THROUGH. ***
+      ' The sticky slot was originally filled only from do_read_h and do_write_h, which
+      ' left a hole big enough to drive the whole contract through: sync(), syncHandle(),
+      ' syncAll() and the background idle flush all reach the card via do_sync_h, and
+      ' do_sync_h touches neither error slot. A caller whose data failed during a sync got
+      ' SUCCESS from closeFileHandle() -- exactly the report the sticky slot exists to
+      ' prevent -- and the bench measured it red on 2026-08-30 with a sound precondition
+      ' and a passing control. This method's own header already says it is "shared by
+      ' EVERY path that evicts or invalidates a handle buffer", which is what makes it the
+      ' right choke point and the previous placement the wrong one.
+      '
+      ' ONLY THE STICKY SLOT, DELIBERATELY. h_error means "how did the last read/write API
+      ' call go?" and belongs to the paths that manage it; a background idle flush has no
+      ' caller and must not answer that question on someone's behalf. Written inline
+      ' rather than through setHandleError() for both reasons -- and because a call here
+      ' would deepen the worst-case chain in the one place we are already short of stack.
+      if h_first_error[handle] == SUCCESS
+        h_first_error[handle] := E_IO_ERROR
     else
       h_flags[handle] &= !HF_DIRTY
 

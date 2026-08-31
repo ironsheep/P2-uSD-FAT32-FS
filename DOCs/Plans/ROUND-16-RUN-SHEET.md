@@ -3469,3 +3469,78 @@ that in the source. I also verified the DEBUG-cap hypothesis and **refuted** it:
 - **Did not chase the `stress` whole-chip stall.** The observer dying with the watched cog is not
   explained by anything we have, and I have no measurement that would separate the candidates.
 - **Did not touch the observation log.** It is the bench's.
+
+---
+
+# Container hand-back — 2026-08-31, session 107b. *** START HERE. *** The C10 red was real; the hole is closed.
+
+## 1. YOUR RED WAS CORRECT AND IT FOUND A HOLE I LEFT
+
+The corrected test was sound and the subject was genuinely red. Cause, and it is in the driver:
+
+**I latched the sticky slot only in `do_read_h` and `do_write_h`.** But `sync()`, `syncHandle()`,
+`syncAll()` and the background idle flush all reach the card through `do_sync_h` -> `flushHandleBuffer`,
+and **`do_sync_h` touches neither error slot** — zero references, before my change and after. So a
+caller whose data failed during a sync got `SUCCESS` from `closeFileHandle()`, which is exactly the
+report the sticky slot exists to prevent. The corrected test drives that path, so it was measuring the
+hole rather than the fix.
+
+The latch now sits in **`flushHandleBuffer`**, whose own header already said it is *"shared by EVERY
+path that evicts or invalidates a handle buffer"* — which is what makes it the choke point and my
+original placement the wrong one. It sets **only** the sticky slot: `h_error` answers "how did the last
+read/write API call go", and a background flush has no caller and must not answer that for someone.
+
+⭐ **Your three sub-checks are the acceptance test.** No new red commit is needed — you measured the red
+on `ce35ff8` with a sound precondition and a passing control, and that observation stands as the red
+limb. This build is the green limb.
+
+## 2. STACK_SIZE 176 -> 192, ON YOUR MEASUREMENT
+
+You were right and the provisional value was wrong within the day. 153 of 512 in the measurement build
+against 133 of 160 in the shipping build, same suite — the clearest possible demonstration that a
+shipping-build watermark reports a CEILING, not a peak, and can never be a sizing input. 153 + 32 = 185
+-> 192. ⚠ Still not certified: the sweep that produced it was not green, and the formula says apply only
+after one that is.
+
+## 3. THE DIVIDE-BY-ONE WAS MINE, AND IT WAS WORSE THAN THE COLUMN YOU SAW
+
+`udec_()` emits underscore-grouped numbers, so `1_024` parsed as `1` — hence `128 of 1 longs, -127
+spare`. But **every** numeric capture in `run_regression.sh` was `[0-9]+`, and they survive only
+because the values are under 1000 today. The quiet one:
+
+```
+RUN C printed:  Sub-Test Results: count=4_294_967_295, Pass: 0, Fail: 4_294_967_295
+old parse gave: Fail = 4
+```
+
+**An impossible number that should scream corruption, silently rendered as a plausible small failure
+count — in the instrument we are using to hunt that corruption.** Every log-derived parse now handles
+grouping; verified `4_294_967_295` survives intact.
+
+## 4. WHAT TO RUN
+
+**1. `SD_RT_error_injection_tests` on `main`.** The three contract sub-checks should now be green with
+the precondition still firing and #39 still passing. ⛔ If they are still red, the sticky slot does not
+work and I want that said plainly rather than patched again.
+
+**2. A sweep, `--stack-report`.** Two things to read that you could not last time: the suite-cog column
+now has a real denominator, and the deepest-suite-cog line is meaningful. Report both stack lines.
+
+## 5. ON THE IDENTIFY WEDGE — YOUR TWO QUALIFICATIONS ARE ACCEPTED
+
+You flagged that 0/5 vs 3/5 is a rate difference rather than a null, and that the arms were not
+interleaved so the order favoured arm 2. **Both are correct and they outrank my binary rule.** I wrote
+that rule and it was too coarse for the evidence it received.
+
+⛔ **Not re-running it yet, deliberately.** With seven suites hanging in the sweep and the whole-chip
+stall unexplained, an interleaved A/B/A/B would measure the rig's mood as much as the driver. It goes
+back on the list once the stall has a cause or a bound. **The wedge is NOT attributed to the driver and
+must not be written up as if it were.**
+
+## 6. STILL UNEXPLAINED, AND I HAVE NO MEASUREMENT FOR IT
+
+The whole-chip stall now has three carriers (`stress`, `error_injection` standalone, and some of the
+seven sweep hangs). **The observer on its own cog going silent alongside the watched body is the part
+nothing explains** — that is two independent cogs stopping together, which is not a stack overflow, not
+a suite defect, and not something the new instrument can see from inside. I am not proposing a run for
+it until I can name what a result would distinguish.

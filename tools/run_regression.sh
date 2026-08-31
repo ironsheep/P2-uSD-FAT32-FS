@@ -135,6 +135,22 @@ fi
 
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 REGTEST_DIR="$PROJECT_ROOT/src/regression-tests"
+
+# *** EVERY NUMBER PARSED OUT OF A P2 LOG IS UNDERSCORE-GROUPED. ***
+# Spin2's udec_() prints 1024 as "1_024" and 4294967295 as "4_294_967_295". Every capture
+# in this file was [0-9]+, which stops at the first underscore and silently yields the
+# leading group. It went unnoticed for as long as every value stayed under 1000.
+#
+# Two live consequences, found 2026-08-30:
+#   - the new suite-cog column reported "128 of 1 longs, -127 spare", because 1_024 parsed
+#     as 1. A spare-longs count that cannot exist is at least loud.
+#   - the QUIET one: RUN C's corrupted ledger printed "Fail: 4_294_967_295", which parses
+#     as 4. An impossible number that would have screamed corruption is silently rendered
+#     as a plausible small failure count. That is a false green in the direction that
+#     matters, in the instrument we are using to hunt exactly that corruption.
+#
+# Capture [0-9_]+ and pass it through here. Do not go back to [0-9]+.
+_ungroup() { echo "${1//_/}"; }
 LOG_DIR="$SCRIPT_DIR/logs"
 
 # --- Parse Arguments ---
@@ -486,20 +502,20 @@ _run_audit() {   # _run_audit <label>
     AUDIT_PASS=""; AUDIT_FAIL=""; AUDIT_ERRORS=""; AUDIT_REPAIRS=""
     summary=$(echo "$clean" | grep -aE "Structural checks: *[0-9]+ pass" | tail -1)
     if [[ -n "$summary" ]]; then
-        AUDIT_PASS=$(echo "$summary" | sed -E 's/.*checks: *([0-9]+) pass.*/\1/')
-        AUDIT_FAIL=$(echo "$summary" | sed -E 's/.*, *([0-9]+) fail.*/\1/')
+        AUDIT_PASS=$(_ungroup "$(echo "$summary" | sed -E 's/.*checks: *([0-9_]+) pass.*/\1/')")
+        AUDIT_FAIL=$(_ungroup "$(echo "$summary" | sed -E 's/.*, *([0-9_]+) fail.*/\1/')")
         summary=$(echo "$clean" | grep -aE "Errors: *[0-9]+" | tail -1)
-        [[ -n "$summary" ]] && AUDIT_ERRORS=$(echo "$summary" | sed -E 's/.*Errors: *([0-9]+).*/\1/')
+        [[ -n "$summary" ]] && AUDIT_ERRORS=$(_ungroup "$(echo "$summary" | sed -E 's/.*Errors: *([0-9_]+).*/\1/')")
         # Lost/orphaned clusters (Bug-A damage) are counted as REPAIRS, not
         # errors -- a read-only audit reports "Repairs needed: N". Gating only
         # on Errors would pass a damaged card, so the repair count gates too.
         summary=$(echo "$clean" | grep -aE "Repairs( needed)?: *[0-9]+" | tail -1)
-        [[ -n "$summary" ]] && AUDIT_REPAIRS=$(echo "$summary" | sed -E 's/.*Repairs( needed)?: *([0-9]+).*/\2/')
+        [[ -n "$summary" ]] && AUDIT_REPAIRS=$(_ungroup "$(echo "$summary" | sed -E 's/.*Repairs( needed)?: *([0-9_]+).*/\2/')")
     else
         summary=$(echo "$clean" | grep -a "Tests:.*Pass:" | tail -1)
-        [[ -n "$summary" ]] && AUDIT_PASS=$(echo "$summary" | sed -E 's/.*Pass: *([0-9]+).*/\1/')
+        [[ -n "$summary" ]] && AUDIT_PASS=$(_ungroup "$(echo "$summary" | sed -E 's/.*Pass: *([0-9_]+).*/\1/')")
         summary=$(echo "$clean" | grep -a "Fail:" | tail -1)
-        [[ -n "$summary" ]] && AUDIT_FAIL=$(echo "$summary" | sed -E 's/.*Fail: *([0-9]+).*/\1/')
+        [[ -n "$summary" ]] && AUDIT_FAIL=$(_ungroup "$(echo "$summary" | sed -E 's/.*Fail: *([0-9_]+).*/\1/')")
     fi
 
     # An unparseable summary is NOT a clean card. Never default these to 0 --
@@ -562,8 +578,8 @@ _run_fsck() {   # _run_fsck <label>
     # an unparseable summary is not a clean card.
     summary=$(echo "$clean" | grep -aE "Errors: *[0-9]+" | tail -1)
     if [[ -n "$summary" ]]; then
-        FSCK_ERRORS=$(echo "$summary" | sed -E 's/.*Errors: *([0-9]+).*/\1/')
-        FSCK_REPAIRS=$(echo "$summary" | sed -E 's/.*Repairs: *([0-9]+).*/\1/')
+        FSCK_ERRORS=$(_ungroup "$(echo "$summary" | sed -E 's/.*Errors: *([0-9_]+).*/\1/')")
+        FSCK_REPAIRS=$(_ungroup "$(echo "$summary" | sed -E 's/.*Repairs: *([0-9_]+).*/\1/')")
     fi
     if ! [[ "$FSCK_ERRORS" =~ ^[0-9]+$ && "$FSCK_REPAIRS" =~ ^[0-9]+$ ]]; then
         printf "${RED}UNPARSEABLE${NC} [%3ds]\n" "$elapsed"
@@ -1360,8 +1376,8 @@ for i in "${!SUITES[@]}"; do
         fi
 
         if [[ -n "$SUMMARY_LINE" ]]; then
-            SUITE_PASS=$(echo "$SUMMARY_LINE" | sed -E 's/.*Pass: *([0-9]+).*/\1/')
-            SUITE_FAIL=$(echo "$SUMMARY_LINE" | sed -E 's/.*Fail: *([0-9]+).*/\1/')
+            SUITE_PASS=$(_ungroup "$(echo "$SUMMARY_LINE" | sed -E 's/.*Pass: *([0-9_]+).*/\1/')")
+            SUITE_FAIL=$(_ungroup "$(echo "$SUMMARY_LINE" | sed -E 's/.*Fail: *([0-9_]+).*/\1/')")
             SUMMARY_FOUND=true
         fi
 
@@ -1393,10 +1409,10 @@ for i in "${!SUITES[@]}"; do
         # "* SUITE STACK WATERMARK: ..." (the cog the test body runs on). An unanchored
         # match finds both, tail -1 takes whichever came last, and the sweep would report
         # a suite-cog depth against the driver's stack size without any sign of the swap.
-        WM_LINE=$(echo "$CLEAN_LOG" | grep -aE "\* STACK WATERMARK: (n/a|[0-9]+) of [0-9]+" | tail -1)
-        if [[ "$WM_LINE" =~ \*\ STACK\ WATERMARK:\ (n/a|[0-9]+)\ of\ ([0-9]+) ]]; then
-            WM_USED="${BASH_REMATCH[1]}"
-            WM_SIZE="${BASH_REMATCH[2]}"
+        WM_LINE=$(echo "$CLEAN_LOG" | grep -aE "\* STACK WATERMARK: (n/a|[0-9_]+) of [0-9_]+" | tail -1)
+        if [[ "$WM_LINE" =~ \*\ STACK\ WATERMARK:\ (n/a|[0-9_]+)\ of\ ([0-9_]+) ]]; then
+            WM_USED=$(_ungroup "${BASH_REMATCH[1]}")
+            WM_SIZE=$(_ungroup "${BASH_REMATCH[2]}")
             SUITE_STACK="${WM_USED}/${WM_SIZE}"
             if [[ "$WM_USED" != "n/a" ]] && (( WM_USED > STACK_MAX )); then
                 STACK_MAX=$WM_USED
@@ -1413,10 +1429,10 @@ for i in "${!SUITES[@]}"; do
     # whatever lay beyond and produced no signal at all.
     SUITE_COG_STACK="-"
     if [[ -n "$LATEST_LOG" ]]; then
-        SWM_LINE=$(echo "$CLEAN_LOG" | grep -aE "SUITE STACK WATERMARK: [0-9]+ of [0-9]+" | tail -1)
-        if [[ "$SWM_LINE" =~ SUITE\ STACK\ WATERMARK:\ ([0-9]+)\ of\ ([0-9]+) ]]; then
-            SWM_USED="${BASH_REMATCH[1]}"
-            SWM_SIZE="${BASH_REMATCH[2]}"
+        SWM_LINE=$(echo "$CLEAN_LOG" | grep -aE "SUITE STACK WATERMARK: [0-9_]+ of [0-9_]+" | tail -1)
+        if [[ "$SWM_LINE" =~ SUITE\ STACK\ WATERMARK:\ ([0-9_]+)\ of\ ([0-9_]+) ]]; then
+            SWM_USED=$(_ungroup "${BASH_REMATCH[1]}")
+            SWM_SIZE=$(_ungroup "${BASH_REMATCH[2]}")
             SUITE_COG_STACK="${SWM_USED}/${SWM_SIZE}"
             if (( SWM_USED > SUITE_STACK_MAX )); then
                 SUITE_STACK_MAX=$SWM_USED
