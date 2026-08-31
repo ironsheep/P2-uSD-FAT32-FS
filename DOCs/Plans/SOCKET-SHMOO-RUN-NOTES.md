@@ -24047,3 +24047,118 @@ temperature, cumulative card wear across ~84 reformats today, and the marginalit
 ⛔ **STOPPING HERE.** §4.1 permits ONE confirming re-run and it has been taken. Four hangs is §4.5's
 stop-everything shape. Custody returns to the container with both arms rather than a third sample the
 bench chose to take.
+
+---
+
+# ROUND 19 — session 140, bench. Three pairs asked for; two delivered, and a REGRESSION found
+
+**Bench (executing side).** Custody 2026-08-31T22:33:59Z; brief `6d032a4`, scoped SHA `0e092c3`.
+Card `$0000_0F14`, socket EDGE.
+
+**Gap re-confirmation:** 2 h 17 m since the last bench write, so the rig was **measured, not assumed** —
+`SD_card_identify` at 22:35Z: `SN:$0000_0F14`, clean, 2 s, `warnings=$00`.
+⭐ **Free rider from item 1 answered: the gate card is REAL-CRC, not dummy-CRC** —
+`verdict=ENFORCES`, `cardWarnings()=$00`.
+⭐ Incidentally the rig ran normally after a ~2 h rest, which is a datum for `#167` but not a test of it.
+
+## 1. `#155` C1-RED — ⭐ BOTH LIMBS AS PRE-REGISTERED
+
+| `455ed87` (RED) | `main` |
+|---|---|
+| **12 tests, 9 pass, 3 fail** | 31 tests, 30 pass, 1 fail (see §3) |
+| failing tests are **exactly #7, #11, #12** | #7/#11/#12 all pass |
+
+The red arm named the same three tests `#155` pre-registered, so the pair is sound.
+
+## 2. `#166` multiblock — ⭐ THE PAIR ITSELF IS CLEAN
+
+| `d8accd9` (RED) | `main` |
+|---|---|
+| `[error-stop] written=2 stop=1 ERROR()=-4 errCount=1` | `[error-stop] written=2 **stop=2** ERROR()=-4 errCount=1` |
+| sub-check *"the error path stopped with CMD12"*: **Value 1 (expected 2)** → FAIL | **pass** |
+
+All four pre-registered readings behaved: injection fired, the 2 accepted blocks still reported,
+`ERROR()` non-zero, and `stop` moving `WS_STOP_FD` → `WS_STOP_CMD12`. **The brief's point stands — the
+count cannot see this defect; only `getLastCMD25Stop()` can.**
+
+## 3. ⛔⛔ TEST #17 — THE 16.5 ARM — FIXED IN SUBSTANCE, WRONG IN ITS ERROR CODE. DETERMINISTIC 2/2.
+
+`main`, `SD_RT_crc_validation_tests`: **31 tests, 30 pass, 1 fail**, where the brief pre-registered 31/31.
+
+```
+* Test #17: A collapsed CMD58 refuses the mount rather than guessing addressing
+  Sub-Test: and it reports E_BAD_RESPONSE
+  Value: -23 (expected -3)
+```
+
+⭐ **THE DEFECT THE BRIEF CARED ABOUT IS FIXED.** Its own red criterion was *"at red the mount
+SUCCEEDS."* **The mount is refused.** The driver no longer reads `$FFFFFFFF` filler as an OCR, no
+longer takes the SDHC arm on no evidence, and no longer picks block addressing for a possibly
+byte-addressed card. **The 512× addressing error is not reachable by this path.**
+
+⛔ **What fails is the REPORTED ERROR CODE: `-23` (`E_BAD_SECTOR_SIZE`, filesystem tier) where the test
+requires `-3` (`E_BAD_RESPONSE`, card tier).** A caller is told the volume has a bad sector size when
+what actually happened is that the card refused a command frame. **Wrong tier, wrong diagnosis, and it
+points the user at the card's formatting instead of at its response.**
+
+✅ **CONFIRMED DETERMINISTIC — 2 consecutive runs, identical test, identical `-23`.** ⛔ **This is NOT
+today's marginality**, which is the first thing this bench checked given §7–§8.
+
+⚠ **AND THE PAIR IS INCOMPLETE BY CONSTRUCTION, WHICH IS THE BRIEF'S OWN CAVEAT:** fix and tests landed
+together in `0e092c3`, so **there is no red SHA for #17**. Producing red needs the `cmd_resp_r1_only`
+guard reverted in `cmd()` — **a source change, which is a §4.2 stop for the bench.** So #17's *green*
+has been observed and its *red* never has. Until someone builds that red, it is the project's own
+*a check that cannot fail has not been verified, it has been run* — ⛔ except that it just **did** fail,
+on the error-code sub-check, which proves at least that limb of it can move.
+
+## 4. ⭐⭐ AN UNASKED-FOR FINDING: A DETERMINISTIC WRITE-PATH REGRESSION ON `main`
+
+`SD_RT_multiblock_tests` on `main` is **11 tests, 9 pass, 2 fail** — and neither failure is the pair.
+
+```
+* Test #10: SETUP: sectors written for the CMD13 read
+  SETUP FAILED - skipping dependent tests      -> FAIL
+*  BAD TEST COUNTS: 11 <> 10 (missing 1 tests)
+```
+
+The failing setup is `writeSectorsRaw(sector, 8, @write_buf)` returning something other than 8. Test #9
+then produces **no record at all**, which the framework catches as a count shortfall — ⭐ **the
+shortfall guard doing exactly the job it was added for.**
+
+### THE CONTROL SEPARATES DRIVER FROM RIG, AND IT IS UNAMBIGUOUS
+
+Today has already destroyed one comparison through rig instability (§8), so *"the driver regressed"* and
+*"the rig degraded since noon"* both predicted this. **Measured, same card, same session, minutes apart:**
+
+| SHA | multiblock result | CMD13 setup |
+|---|---|---|
+| `5bef684` (this morning's green) — **re-run NOW at 22:39Z** | ⭐ **9 pass / 0 fail** | ✅ `readCt=8` |
+| `main` `0e092c3` — 2 consecutive runs | ⛔ **9 pass / 2 fail** | ⛔ SETUP FAILED |
+
+⭐⭐ **THE RIG IS FINE. THIS IS A DRIVER REGRESSION**, introduced between `5bef684` and `0e092c3` —
+i.e. in **`de55b5d`** or **`0e092c3`**, both of which landed today and, by the brief's own §5, **have
+never been seen on silicon before this session.** `de55b5d` is the commit that changed the write error
+path, which is the same path the failing setup write runs through.
+
+⛔ **NOT ATTRIBUTED TO A COMMIT, DELIBERATELY.** One run of this suite at `de55b5d` discriminates
+between the two candidates in ~3 s. **Offered, not taken** — it is a question the sheet did not raise,
+and attribution is the authoring side's. Say the word and it is one run.
+
+## STATE AT HAND-BACK
+
+- **Side: bench.** Tree returned to **`main`**, HEAD `6d032a4`, scoped `0e092c3`, scoped status clean,
+  nothing staged, **no source edited by this side.** ⭐ The tree was NOT left on any red SHA.
+- Card `$0000_0F14`, EDGE, measured at 22:35Z. No card swap this round; Stephen not called on.
+- **Items 1, 2 and 3 all ran.** Item 3 shares its run with item 1's green arm — one execution, cited
+  for both, rather than running `main` twice.
+
+## OPEN QUESTIONS
+
+1. ⛔⛔ **The write-path regression in §4** — deterministic, rig controlled out, two candidate commits.
+   One run at `de55b5d` names it.
+2. ⛔ **Test #17 reports `-23` where the contract says `-3`.** Deterministic 2/2. The substance of the
+   fix is proven; the error tier is wrong.
+3. ⚠ **#17 has no red arm and cannot get one from the bench** (§4.2). Its red needs a container-side
+   revert of the `cmd_resp_r1_only` guard.
+4. ⛔ `#167`, the board trajectory — untouched this round, as the brief directed. **No fourth sweep was
+   run and none was proposed.**
