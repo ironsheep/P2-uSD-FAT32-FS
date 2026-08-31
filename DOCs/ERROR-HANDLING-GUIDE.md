@@ -85,7 +85,7 @@ failure. Each has a designated second question:
 | `writeHandle()` | a positive count shorter than requested | `handleError(handle)` |
 | `readDirectoryHandle()` | `0` — end of directory *or* a failed read | `ERROR()` |
 | `readDirectory()` | `0` — no such entry *or* a failed read | `ERROR()` |
-| `readSectorsRaw()` | a count short of what was asked | `ERROR()` |
+| `readSectorsRaw()` | a count short of what was asked — **and see below, a FULL count can also carry an error** | `ERROR()` |
 | `writeSectorsRaw()` | a count short of what was asked | `ERROR()` |
 | `freeSpace()` | `0` — genuinely full *or* an incomplete scan | `ERROR()` |
 | `eofHandle()` | `TRUE` — at EOF *or* the query failed | `ERROR()` |
@@ -145,6 +145,30 @@ Once any byte has been transferred, both return the count rather than an error �
 the caller loses track of how much of the file is valid, and `handleError()` carries the
 reason. When *nothing* was transferred there is no count worth returning, so both return
 the error code.
+
+### ⚠ `readSectorsRaw()` can return a FULL count together with an error
+
+This is the one place where a complete count is not by itself an all-clear, and it is worth a
+sentence because it looks like a contradiction.
+
+Every sector arrived and matched its own data CRC, and **then** the card reported a fault about
+*itself* in the status check that follows the transfer. Your data is there and is validated; the card
+is telling you it is unwell. So:
+
+```spin2
+  n := sd.readSectorsRaw(lba, 8, @buf)
+  if n <> 8
+    ' short — the first n sectors are valid, ERROR() says where it stopped
+  elseif sd.ERROR() <> 0
+    ' ALL 8 sectors are valid and in your buffer, but the card reported a fault.
+    ' Use the data; treat the card as suspect.
+```
+
+Before v1.8.0 that case returned `0`, discarding a complete and verified transfer because a follow-up
+status byte went wrong. **Check the count for how much you got, and `ERROR()` for whether anything
+went wrong — they are two separate questions.** A garbled stop-command response on an otherwise
+perfect transfer is deliberately *not* reported as an error, so a non-zero `ERROR()` here means the
+card raised a genuine fault rather than merely stumbling on the way out.
 
 **This is why `0` is trustworthy.** A zero from `readHandle()` means a genuine end of file
 and nothing else; a zero from `writeHandle()` means you asked it to write nothing. Both
