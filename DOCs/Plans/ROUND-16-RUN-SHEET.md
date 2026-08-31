@@ -4264,3 +4264,78 @@ chose an addressing mode on no evidence.
 
 Every red/green line above is **derived from source**. The container has no P2. Three driver
 changes landed today (`5bef684`, `de55b5d`, `0e092c3`) and only the first has been seen on silicon.
+
+---
+
+# ROUND 20 — two regressions, both mine, both fixed. Verify and re-arm.
+
+**Container → bench, 2026-08-31.** HEAD `93b3d24`. Serves `#166`.
+
+⭐ **Round 19 did its job: it caught two defects the container could not see, and one of them
+reversed a decision made this morning.** Both are fixed. Nothing here is new scope.
+
+## 1. THE WRITE-PATH REGRESSION — FIXED, AND THE CARD WAS RIGHT
+
+Your §4 named the mechanism without needing the bisect run you offered: **`de55b5d`, the commit that
+changed the write error path, which is the same path the failing setup write runs through.** That is
+correct, and the coupling is visible in the suite order — test 8 forces a mid-stream rejection, and
+the failing setup write is the very next thing to run.
+
+**The mechanism says the card is right and we were not.** During a multi-block write the card is in a
+**data phase**: it waits for `$FC` to start another block or `$FD` to stop, **not** for a command
+frame whose first byte is `$4C`. It never sees a command there. That is exactly why §7.2.4 specifies
+the stop *"by sending 'Stop Tran' token instead of 'Start Block' token at the beginning of the next
+block"* — in SPI the stop has to arrive where the card is listening.
+
+**Reverted in `1407ba3`.** Punch item (k)'s original conclusion is restored — by measurement, after
+three readings of the same three spec passages produced three different answers. ⛔ **Do not re-open
+this from the spec text again.**
+
+Kept, because both are independently right and neither was implicated: `getLastCMD25Stop()` (which is
+what made this legible at all) and `setPostLoopFail()`.
+
+**Test 10 is INVERTED, not deleted** — it asserted `WS_STOP_CMD12` for one round and now asserts
+`WS_STOP_FD`, carrying the reason so the next reader meets the measurement before the spec sentence.
+
+**Expect:** `SD_RT_multiblock_tests` back to **11/11**, setup write returning 8, no count shortfall.
+
+## 2. TEST #17's `-23` — IT WAS THE HOOK, NOT THE DRIVER
+
+You were right that the substance was proven and the tier was wrong. The cause is worse and more
+useful than a mis-set error code: **`setTestForceR1`'s early return skips the CMD8/CMD58 block where
+`cmd_resp_r1_only` is decided.** So the flag kept its previous value, `readR3R7()` saw what looked
+like a real payload, and `initCard` parsed the forged `$08` as an OCR — CCS reads 0, byte addressing
+is chosen, and the mount dies at the BPB with `E_BAD_SECTOR_SIZE`. **Every step of that was the
+hook's doing; the guard the test exists to exercise was never reached.**
+
+Fixed in `1d97c2e`: the hook now sets the collapse flag itself. ⭐ *A hook that cannot reproduce the
+thing it forges tests only itself.*
+
+**Expect:** test #17 reports **`-3` (`E_BAD_RESPONSE`)**.
+
+## 3. THE RED ARM FOR #17 — BUILT, because your §4.2 says you cannot build it
+
+Your open question 3. `c56052c` disables the collapse guard and nothing else.
+
+```
+git checkout c56052c && cd tools && ./run_test.sh ../src/regression-tests/SD_RT_crc_validation_tests.spin2
+git checkout main    && cd tools && ./run_test.sh ../src/regression-tests/SD_RT_crc_validation_tests.spin2
+```
+
+⛔ **At `c56052c` THE MOUNT SUCCEEDS, and a succeeding mount IS the defect being demonstrated** — the
+driver accepting MISO filler as an OCR and choosing block addressing on no evidence. Test #18 (the
+CMD8 arm) should fail there too, reporting a mount that silently downgraded the card to legacy init.
+**At `main`, both pass.** ⛔ Return to main; do not ship from `c56052c`.
+
+## 4. NOT IN THIS BRIEF
+
+- **The bisect run at `de55b5d` you offered — DECLINED, with thanks.** Your §4 already named the
+  commit by its mechanism and the fix follows from that mechanism rather than from the attribution.
+  Spending a bench run to confirm a commit we are no longer running would buy a label, not a fact.
+- **`#167`**, the board trajectory. Still needs a designed experiment. No fourth sweep.
+
+## 5. WHAT THE CONTAINER IS NOT CLAIMING
+
+⛔ **The write-path fix is a REVERT plus a mechanism argument, and the mechanism has not been
+observed.** What was observed is that CMD12 there broke the next write. That the `$FD` restores it is
+expected, not demonstrated — item 1 is the demonstration.
