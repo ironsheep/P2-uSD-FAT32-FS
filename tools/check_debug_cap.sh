@@ -94,7 +94,7 @@ rel_inc() {                        # rel_inc <dir-of-vehicle>
     while [ "$d" != "." ] && [ -n "$d" ]; do up="../$up"; d="$(dirname "$d")"; done
     echo "-I ${up}src -I ${up}src/UTILS -I ${up}src/DEMO -I ${up}src/regression-tests"
 }
-fail=0; thin=0
+fail=0; thin=0; broke=0
 
 measure() {                        # measure <file> <arm-defines...>
     local f="$1"; shift
@@ -133,7 +133,7 @@ check_file() {                     # check_file <file> [arms...]
         local dbg; dbg=$(measure "$f" $a)
         local recs; recs=$(count_records "$f" $a)
         if [ "$dbg" = "COMPILE_FAIL" ]; then
-            printf "   %-34s COMPILE FAILED\n" "$label"; fail=1; continue
+            printf "   %-34s COMPILE FAILED\n" "$label"; fail=1; broke=1; continue
         fi
         if [ "$dbg" -gt "$CAP" ]; then
             printf "   %-34s %6s  OVER CAP by %s -- THIS BUILD WILL PRINT NOTHING\n" "$label" "$dbg" "$((dbg-CAP))"
@@ -205,6 +205,19 @@ else
 fi
 
 echo
+# *** A COMPILE FAILURE IS NOT A CAP EXCESS, AND SAYING SO SENDS THE READER SOMEWHERE ELSE. ***
+# Both used to print "at least one arm exceeds the DEBUG cap", so a mistyped path -- this
+# script cd's to the repo root, so it wants a REPO-RELATIVE path -- reported a debug-budget
+# problem in a file whose budget was fine. Found 2026-08-31 by walking into it. A gate that
+# names the wrong cause costs more than one that stays silent, because the reader believes it.
+if [ "$broke" -ne 0 ]; then
+    echo "RESULT: FAIL -- at least one target DID NOT COMPILE. This is NOT a cap finding."
+    echo "        Nothing is known about its DEBUG budget: the measurement needs two builds"
+    echo "        and neither happened. Check the path first -- this script runs from the"
+    echo "        repo root, so pass a repo-relative path (diagnostic-tests/x.spin2), not"
+    echo "        one relative to tools/."
+    exit 1
+fi
 if [ "$fail" -ne 0 ]; then
     echo "RESULT: FAIL -- at least one arm exceeds the ${CAP}-byte DEBUG cap."
     echo "        Such a build produces NO debug output at all, which on hardware"

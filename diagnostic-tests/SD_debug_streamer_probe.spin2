@@ -1,0 +1,177 @@
+'' =================================================================================================
+''
+''   File....... SD_debug_streamer_probe.spin2
+''   Purpose.... Measure whether concurrent DEBUG output from another cog disturbs the
+''               driver's streamer-based sector transfers.
+''   Author..... Iron Sheep Productions, LLC
+''
+'' =================================================================================================
+''
+''  WHY THIS EXISTS.
+''
+''  Silicon Doc v35, via P2KB `p2kbArchDebugInterrupt`, states two things that meet badly in
+''  this driver:
+''
+''    * the debug interrupt is the HIGHEST priority, above INT1/2/3, and interrupts "any
+''      code including other interrupt service routines";
+''    * under limitations -- "streamer_interaction: Debug can disrupt streamer operations.
+''      Workaround: Disable debug when using streamer."
+''
+''  This driver's core value IS the streamer: 512-byte sector transfers move by streamer DMA
+''  rather than byte loops. So the documented hazard sits directly on the hot path.
+''
+''  Two open findings look like they could live here, and NEITHER is claimed by this probe --
+''  it exists to make the interaction measurable, not to attribute anything:
+''
+''    * SD_RT_file_ops_tests #34 stalls with its OBSERVER DYING ALONGSIDE IT -- two
+''      independent cogs stopping together, which ordinary code does not explain but a
+''      chip-wide highest-priority interrupt might.
+''    * SD_card_identify wedged mid-output, and RUN C produced garbled DEBUG text with
+''      control bytes and a decimal runaway.
+''
+''  *** AND ONE HONEST DECLARATION OF INTEREST. The observer added to every suite on
+''  2026-08-31 emits debug() every 5 s from cog 0 WHILE the worker cog streams. That is the
+''  described interaction, introduced by the instrument. It did NOT create the file_ops
+''  stall -- file_ops failed at 57052c1, before the observer existed -- and two fully green
+''  sweeps have since run with it ticking, which bounds the effect. But "bounded by two
+''  sweeps" is not "measured", and this probe is how it gets measured.
+''
+''  THE EXPERIMENT: read the same sector many times with CRC validation ON, and count
+''  mismatches, while a second cog emits debug at a chosen rate.
+''
+''    ARM A (CONTROL)   no concurrent debug at all.
+''    ARM B             a second cog emitting debug as fast as it can.
+''
+''  *** THE CONTROL IS NOT OPTIONAL. If arm A shows mismatches, the card or the rig is
+''  unhealthy and arm B cannot be read. A difference between the arms is the finding; a
+''  count in both is a different problem entirely.
+''
+''  *** READ-ONLY. No writes, no format. Safe on any seated card.
+''
+'' =================================================================================================
+
+CON
+    _CLKFREQ = 350_000_000
+
+#ifdef SD_PINS_EXTERNAL
+    SD_CS   = 20
+    SD_MOSI = 19
+    SD_MISO = 18
+    SD_SCK  = 21
+#else
+    SD_CS   = 60
+    SD_MOSI = 59
+    SD_MISO = 58
+    SD_SCK  = 61
+#endif
+
+    STACK_LONGS  = 256
+    READ_COUNT   = 200                  ' Sector reads per arm; enough for a rate to show
+    PROBE_SECTOR = 0                    ' Sector 0 -- present on every card, and read-only here
+
+#pragma exportdef SD_INCLUDE_ALL
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+
+DAT
+    noise_stack     LONG    0[STACK_LONGS]
+    noise_run       LONG    0           ' Tell the noise cog to emit
+    noise_count     LONG    0           ' How many debug lines it managed
+    sect_buf        BYTE    0[512]
+
+PUB main() | noiseCog, mmA, mmB, okA, okB
+
+    debug(" ")
+    debug("=== SD_debug_streamer_probe: does concurrent DEBUG disturb streamer reads? ===")
+
+    if sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) <> 0
+        debug("  FATAL: mount failed -- nothing can be concluded")
+        debug("END_SESSION")
+        return
+
+    sd.setCRCValidation(true)                           ' The measurement depends on this
+
+    ' ---------------------------------------------------------------------------------
+    ' ARM A -- CONTROL. No concurrent debug. Must come back clean.
+    ' ---------------------------------------------------------------------------------
+    debug(" ")
+    debug("--- ARM A (CONTROL): ", udec_(READ_COUNT), " reads, NO concurrent debug ---")
+    mmA, okA := readBurst()
+    debug("  reads OK: ", udec_(okA), " of ", udec_(READ_COUNT), "   CRC mismatches: ", udec_(mmA))
+
+    if mmA <> 0 OR okA <> READ_COUNT
+        debug("  *** CONTROL IS DIRTY. The card or rig is unhealthy. ***")
+        debug("  *** Arm B cannot be read against a dirty control. ***")
+        debug("  RESULT: INCONCLUSIVE")
+        debug(" ")
+        debug("END_SESSION")
+        return
+
+    ' ---------------------------------------------------------------------------------
+    ' ARM B -- a second cog emitting debug throughout.
+    ' ---------------------------------------------------------------------------------
+    debug(" ")
+    debug("--- ARM B: ", udec_(READ_COUNT), " reads WHILE another cog emits debug ---")
+    noise_run := 1
+    noise_count := 0
+    noiseCog := cogspin(NEWCOG, noiseLoop(), @noise_stack)
+    if noiseCog < 0
+        debug("  FATAL: no cog available for the noise generator")
+        debug("END_SESSION")
+        return
+
+    mmB, okB := readBurst()
+    noise_run := 0
+    waitms(20)
+    cogstop(noiseCog)
+
+    debug("  reads OK: ", udec_(okB), " of ", udec_(READ_COUNT), "   CRC mismatches: ", udec_(mmB))
+    debug("  debug lines emitted concurrently: ", udec_(noise_count))
+
+    ' ---------------------------------------------------------------------------------
+    debug(" ")
+    if mmB == 0 AND okB == READ_COUNT
+        debug("*** RESULT: NO EFFECT MEASURED. ***")
+        debug("    Concurrent debug did not disturb ", udec_(READ_COUNT), " streamer reads.")
+        debug("    The documented hazard is real but did not reach this path at this rate;")
+        debug("    it does NOT clear debug as a suspect for the whole-chip stall.")
+    else
+        debug("*** RESULT: CONCURRENT DEBUG DISTURBS STREAMER READS. ***")
+        debug("    Clean control, dirty under debug. Mismatches ", udec_(mmA), " -> ", udec_(mmB))
+        debug("    OK reads ", udec_(okA), " -> ", udec_(okB), ". This is a driver-wide hazard,")
+        debug("    not a test artifact: any consumer emitting debug while the driver streams")
+        debug("    is exposed, and the suite observer does exactly that every 5 seconds.")
+
+    sd.unmount()
+    debug(" ")
+    debug("END_SESSION")
+
+PRI readBurst() : mismatches, okReads | idx, before, after, status
+' Read the probe sector READ_COUNT times and report what the driver's own counters saw.
+'
+' Counts are taken as a DIFFERENCE across the burst rather than absolutely, so anything the
+' mount itself did is excluded from the measurement.
+'
+' @returns mismatches - CRC mismatches the driver counted during the burst
+' @returns okReads - Reads that returned SUCCESS
+
+    before := sd.getCRCMismatchCount()
+    okReads := 0
+    repeat idx from 1 to READ_COUNT
+        status := sd.readSectorRaw(PROBE_SECTOR, @sect_buf)
+        if status == 0
+            okReads++
+    after := sd.getCRCMismatchCount()
+    mismatches := after - before
+
+PRI noiseLoop()
+' Emit debug as fast as this cog can while the other cog drives the streamer.
+'
+' Short line on purpose. The point is the INTERRUPT RATE, not the byte count -- it is the
+' debug ISR firing at highest priority that the Silicon Doc says can disturb the streamer,
+' and a long line would spend its time in the UART rather than in the ISR.
+
+    repeat while noise_run <> 0
+        debug("n")
+        noise_count++

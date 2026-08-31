@@ -3935,3 +3935,80 @@ stack columns are the record.
   lock question stand in for it.
 - ⛔ `file_ops` #34 — whole-chip stall, two cogs stopping together.
 - ⛔ The identify wedge — unattributed.
+
+---
+
+# Container hand-back — 2026-08-31, session 107i. *** START HERE. *** One regression gap closed, one experiment built.
+
+## 1. STEPHEN'S ORDER: CLOSE REGRESSION ISSUES BEFORE SWEEPING. HERE IS WHAT THAT COULD AND COULD NOT REACH
+
+⭐ **CLOSED — `writeSectors`' multi-block rejection arm.** The C0 audit found it had injection REACH and
+no assertion. Writing the test showed the gap was worse: `setTestForceDataResponse` is one-shot on the
+NEXT response, so inside a CMD25 stream it could only reject the **first** block — the one case that
+cannot tell a partial count from zero. **The one arm worth testing was the one arm out of reach.**
+
+New facility `setTestForceDataResponseAfter(token, blockIndex)`, modelled on `setTestFailWriteAfter`.
+New test rejects **block 3 of 4**: a driver that counted the rejected block reports 3 or 4, one that
+abandoned the transfer reports 0, and only **2** is correct.
+
+⚠ **DECLARED: this test has never been seen RED**, because `writeSectors` was already correct — there
+is no defect for it to catch. By this project's own standard that makes it indistinguishable from a
+test that cannot fail. **The cheap red is a scratch build** in which the driver counts the rejected
+block; I have not done it. Worth one run if you want the test certified rather than merely green.
+
+⛔ **NOT closable this way — `multicog` #13 and `file_ops` #34.** Both are 0-for-2 across the green
+sweeps. Re-running to catch them is fishing for a marginal event at ~430 s a throw. What has worked
+twice tonight is forcing the condition instead.
+
+## 2. ⭐⭐ THE `file_ops` LEAD — AND IT IMPLICATES MY OWN INSTRUMENT
+
+P2KB `p2kbArchDebugInterrupt` (Silicon Doc v35) states, under limitations:
+
+> *"streamer_interaction: Debug can disrupt streamer operations. Workaround: Disable debug when using
+> streamer."* — and the debug interrupt is the **HIGHEST priority**, above INT1/2/3.
+
+This driver's core value IS the streamer. `file_ops` #34 is disk-full during lazy allocation, so
+FAT-sector heavy, and its signature is **two independent cogs stopping together** — which ordinary
+code does not explain and a chip-wide highest-priority interrupt might.
+
+⚠ **DECLARATION OF INTEREST, WRITTEN INTO THE PROBE ITSELF.** The observer I added on 2026-08-31 emits
+`debug()` every 5 s from cog 0 **while the worker streams**. That is the documented interaction,
+introduced by the instrument. ✅ It did **not** create the stall — `file_ops` failed at `57052c1`,
+before the observer existed — and two green sweeps bound the effect. ⛔ But "bounded by two sweeps" is
+not "measured", and if this comes back positive my own observer is implicated with everything else.
+
+**`diagnostic-tests/SD_debug_streamer_probe.spin2`** — read-only, no writes, no format:
+
+| arm | what | required |
+|---|---|---|
+| **A (CONTROL)** | 200 sector reads, CRC on, **no** concurrent debug | **must be clean** |
+| **B** | the same 200 reads while a second cog emits debug flat out | the question |
+
+⛔ **A dirty control aborts the run as `INCONCLUSIVE`** rather than producing a comparison.
+⭐ **Both verdicts are written to be useful**, and the null one explicitly does NOT clear debug as a
+suspect: 200 reads at one rate is not a general exoneration.
+
+## 3. WHAT TO RUN
+
+1. **`./run_test.sh ../diagnostic-tests/SD_debug_streamer_probe.spin2 -t 90`**, three times.
+2. **`./run_regression.sh --stack-report`** — verifies the new multiblock test and the driver hook on
+   a build that touches `waitDataResponse`, and adds a third sample to the two identical greens.
+3. Report `multicog` #13 and `file_ops` #34 separately as always.
+
+## 4. A GATE THAT NAMED THE WRONG CAUSE — FIXED
+
+`check_debug_cap.sh` printed *"at least one arm exceeds the DEBUG cap"* when the target had simply
+**failed to compile** (I mistyped a path; the script runs from the repo root and wants a repo-relative
+one). It reported a debug-budget problem in a file whose budget was fine. Compile failure and cap
+excess are now separate verdicts. ⭐ **A gate that names the wrong cause costs more than one that stays
+silent, because the reader believes it.**
+
+⭐ Also worth recording: the `--all` mode added earlier today is what caught the new probe at all —
+the old roster covered one file in about a hundred.
+
+## 5. STILL OPEN
+
+- ⛔ `multicog` #13 — unexplained, not reproducing. The more repeatable of the two, the less explanatory.
+- ⛔ `file_ops` #34 — the probe above is aimed at its class, not at it.
+- ⛔ The identify wedge — unattributed. If arm B comes back positive it becomes a candidate again.
+- ⚠ C5, the CRC catalog scan across cards — needs card swaps, so it needs Stephen.
