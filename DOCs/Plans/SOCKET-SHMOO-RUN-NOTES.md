@@ -23367,3 +23367,91 @@ already emitted one sentinel-as-quantity tonight. Same family, worth one line.
 2. ⛔ **`multicog` #13 — unexplained.** Still the only repeating signature.
 3. ⛔ **`file_ops` #34 — whole-chip stall.** Untouched.
 4. ⛔ **The identify wedge — unattributed.**
+
+---
+
+# Session 139j — bench — 2026-08-31. ⭐⭐ SETTLED: **`COGSTOP` RELEASES A HELD LOCK ON P2 SILICON.** BOTH LIMBS, 3/3.
+
+**Written by:** the EXECUTING agent (macOS host, P2 Edge). Brief: run sheet, session 107g.
+**Written before reading any container response.** Scoped SHA **`cef76e5`** — matches. Tree clean, `main`.
+
+## ⭐⭐ 1. THE PAIR, VERBATIM. ALL THREE RUNS BYTE-IDENTICAL.
+
+```
+  CONTROL: probe COMPLETED (status=0) -- the probe works
+  api_lock WHILE the victim held it, before the stop: HELD by cog 2  (raw $8000_0002)
+  api_lock immediately after the stop:                FREE           (raw $0000_0002)
+  busy cog iterations before the stop: 20
+  PRECONDITION MET: the stop landed INSIDE the driver call
+  api_lock after the probe completed:                 FREE           (raw $0000_0002)
+*** RESULT: NOT ORPHANED. The mechanism is WRONG. ***
+```
+
+**Verified across all three logs mechanically, not by eye:** `CONTROL: probe COMPLETED` = 1/1/1,
+`HELD by cog 2 (raw $8000_0002)` = 1/1/1, after-stop `FREE` = 1/1/1, `INCONCLUSIVE` = **0/0/0**.
+
+The raw values decode exactly as `p2kbSpin2Lockchk` specifies: **`$8000_0002`** — bit 31 **SET** =
+captured, bits 3:0 = **2** = the victim cog; **`$0000_0002`** — bit 31 **CLEAR** = free.
+
+## ⭐⭐ 2. THIS IS ROW 1 OF THE BRIEF'S TABLE. HISTORY (b) IS EXCLUDED.
+
+My last hand-back said `FREE`-after fits two histories and the residue could not tell them apart. **It
+can now, because the before-limb was measured:** the lock was **observed HELD BY THE VICTIM** and read
+**FREE** immediately after that same cog was stopped.
+
+> **`cogstop` on a cog holding `api_lock` releases the lock. Measured, 3/3, with a green control and
+> both limbs read directly from the lock.**
+
+⭐ **So the orphaned-lock mechanism is dead at the root**, and on the brief's own terms the reap guard
+in four suites protects against nothing. ⛔ **That is the container's call to act on, not mine** — it
+committed to making the change on the measurement, and the measurement is now in.
+
+⚠ **The one honest residual, which the brief already stated and I am not rounding away:** a few
+instructions separate the `LOCKCHK` observation from the `cogstop`. It is not zero. It is now a
+handful of instructions rather than the unlocked slice of a whole driver call, and it would have to
+lose the race three times out of three.
+
+## ⭐ 3. WHAT THIS CONTRADICTS, AND WHY IT IS WORTH RECORDING BEYOND THIS HANG
+
+- The **Spin2 `COGSTOP` method page** says *"Locks owned by cog are NOT released"* / *"Locks must be
+  manually released before stopping."* **The silicon does the opposite.**
+- **`p2kbArchLocks` (Silicon Doc v35) is silent** on the question — verified last block.
+
+⭐ **This is a measured silicon behaviour that no document we hold states correctly**, arrived at with a
+control and a before/after pair. It is a candidate for the P2KB contributions log, and it is bigger
+than the hang that prompted it: any P2 code that manually releases locks before `cogstop` on the
+strength of that method page is guarding something the hardware already does.
+
+⛔ **Scope discipline: this says nothing about `multicog` #13.** The cause of that hang is still
+unknown; all that has been established is what it is **not**.
+
+## ⚠ 4. A HARNESS TRAP I HIT, WORTH RECORDING BECAUSE IT SILENTLY HIDES A CONTROL
+
+Reading the runs from `run_test.sh`'s **console output**, the `CONTROL:` line was absent from all three
+— and the control is precisely the line that makes this probe non-vacuous. **It was in the logs the
+whole time.** `run_test.sh` prints only a `Last 20 lines` tail, and the new before-limb output pushed
+the vehicle past twenty lines, so the control scrolled off the console while remaining in the file.
+
+⭐ **Nothing is wrong with the vehicle or the harness. The lesson is the project's own rule, in a new
+disguise:** *read the whole transcript, never the tail.* A truncating console will drop the earliest
+lines, which is exactly where preambles and controls live. **Had I reported from the console alone I
+would have reported a missing control that was never missing.**
+
+## ✅ 5. THE DOUBLED SIGIL IS FIXED
+
+`$8000_0002` and `$0000_0002` — single `$`. `uhex_long_` supplies its own.
+
+## STATE AT HAND-BACK
+
+- Tree `main`, HEAD/scoped `cef76e5`, scoped clean, nothing staged, no source edited by this side.
+- Card `$0000_0F14`, socket EDGE, **untouched** — the probe writes nothing and formats nothing. Still
+  as the 588/0 green sweep left it: `OK (23/23)`.
+- Briefed step ran 3× as asked. Nothing owed.
+
+## OPEN QUESTIONS
+
+1. ✅ **CLOSED, MEASURED:** `cogstop` releases a held lock. Both limbs, green control, 3/3.
+2. ⛔ **`multicog` #13 — unexplained.** Its only candidate cause is now refuted at the root. Observer
+   alive, depth flat at 73, stop point repeating at #13. Still the only repeating signature.
+3. ⛔ **`file_ops` #34 — whole-chip stall.** Untouched.
+4. ⛔ **The identify wedge — unattributed.**
