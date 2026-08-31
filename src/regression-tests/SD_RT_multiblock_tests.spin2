@@ -241,6 +241,12 @@ PRI runTests() | result, cardSectors
     utils.startTestGroup(@"CMD25 Mid-Stream Rejection")
     testCmd25MidStreamRejection()
 
+    ' ========================================
+    ' TEST 8: a post-transfer CMD13 fault keeps the count AND reports the reason
+    ' ========================================
+    utils.startTestGroup(@"CMD18 Post-Transfer Status")
+    testCmd18Cmd13Fault()
+
     ' Report stack depth while worker cog is still running
 #ifdef SD_INCLUDE_STACK_CHECK
     debug(" ")
@@ -629,6 +635,71 @@ PRI testCmd25MidStreamRejection() | written, errCount, sector, idx, nonce, repor
     ' what the shipped error guide tells a caller to consult on a short count. Asserting the
     ' count alone would not have found it.
     utils.evaluateSubBool(reportedErr <> 0, @"ERROR() does NOT report success", true)
+    utils.showSubTestResults()
+
+PRI testCmd18Cmd13Fault() | sector, idx, written, readCt, errCount, reportedErr, failPath, nonce
+' Every sector arrived and validated, and THEN the card reported a fault about itself.
+'
+' *** THE COUNT AND THE REASON ARE TWO CHANNELS, AND THIS IS THE ONE CASE THAT SEPARATES
+' THEM. *** Until 2026-08-31 readSectors zeroed sectors_read on its two CMD13-failure
+' branches, so a complete, fully CRC-validated transfer was reported as "0 sectors"
+' because a FOLLOW-UP status transaction went wrong. Stephen ruled the count stands:
+' "keep the count so the user knows that the read succeeded."
+'
+' *** AND THE FIX COULD NOT SHIP ALONE. *** The worker dispatch derived pb_status from
+' `pb_data0 == pb_param1`, which held only while every failure also shortened the count.
+' Stop zeroing without touching the dispatch and this path answers SUCCESS for a card
+' that just reported a fault -- the same shape as the CMD_WRITE_SECTORS defect fixed the
+' day before. Check 3 is the one that catches that, and it is why asserting the count
+' alone is not enough.
+'
+' UNREACHABLE UNTIL THE HOOK EXISTED: sendCmd13Transaction() hand-rolls its wire
+' transaction, so debugForceR1() -- which substitutes inside cmd() -- cannot touch CMD13.
+' debugForceCMD13Response() was built for this test.
+'
+' @local sector - Base sector for the transfer
+' @local idx - Buffer fill loop variable
+' @local written - Blocks the setup write reports
+' @local readCt - Sectors readSectorsRaw reports
+' @local errCount - Injection counter, the precondition
+' @local reportedErr - ERROR() immediately after the read
+' @local failPath - getLastCMD18FailPath(), naming WHICH failure this was
+' @local nonce - Per-run byte mixed into the pattern
+
+    utils.startTest(@"Post-transfer CMD13 fault keeps the count and reports the reason")
+    utils.setCheckCountPerTest(4)
+
+    sector := TEST_SECTOR_BASE + 48
+    nonce := utils.perRunNonce()
+    repeat idx from 0 to (SMALL_COUNT * sd.SECTOR_SIZE) - 1
+        write_buf[idx] := ((idx / sd.SECTOR_SIZE) * 17 + (idx // sd.SECTOR_SIZE) + $70 + nonce) & $FF
+
+    ' Lay down the whole block of good sectors with the injection DISARMED, so the read below is reading
+    ' data known to be intact and the only thing wrong is the status check that follows it.
+    written := sd.writeSectorsRaw(sector, SMALL_COUNT, @write_buf)
+    ifnot utils.requireSetup(written == SMALL_COUNT, @"SETUP: sectors written for the CMD13 read")
+        return
+
+    ' Force the status check to RUN even on a card whose CMD13 the probe distrusted --
+    ' otherwise checkCardStatus() skips it and there is no path 4 to reach.
+    sd.setForceCmd13(TRUE)
+    sd.clearTestErrors()
+    sd.setForceCmd13(TRUE)                                                      ' clearTestErrors() resets the override
+    sd.debugForceCMD13Response($04, $00, 1)                                     ' one CMD13: R1 with an error bit, card "unwell"
+    readCt := sd.readSectorsRaw(sector, SMALL_COUNT, @read_buf)
+    reportedErr := sd.ERROR()                                                   ' read BEFORE anything else touches the slot
+    failPath := sd.getLastCMD18FailPath()
+    errCount := sd.getTestErrorCount()
+    sd.clearTestErrors()
+    sd.setForceCmd13(FALSE)
+
+    debug("  [cmd13-fault] readCt=", sdec_(readCt), " ERROR()=", sdec_(reportedErr), " failPath=", udec_(failPath), " errCount=", udec_(errCount))
+    utils.evaluateSubBool(errCount > 0, @"the CMD13 injection actually fired", true)
+    ' *** ASSERT THE NUMBER, NOT A PROPERTY OF IT. *** "readCt <> 0" would be satisfied by any
+    ' short count as happily as by the full one, and the whole point is that every sector arrived.
+    utils.evaluateSubValue(readCt, @"every sector is still reported as read", SMALL_COUNT)
+    utils.evaluateSubBool(reportedErr <> 0, @"ERROR() does NOT report success", true)
+    utils.evaluateSubValue(failPath, @"the failure is named as the CMD13 path", 4)
     utils.showSubTestResults()
 
 PRI testCmd25CacheCoherence() | rootSec, secIdx, entryOfs, entrySec, written, hNew, hStale

@@ -1266,6 +1266,9 @@ DAT  ' ---- Singleton Control ----
         test_force_r1_count                     LONG    0                        ' How many more of that command to substitute on: 1 exercises the retry, MAX exercises exhaustion
         test_force_dresp                        LONG    -1                       ' Substitute the write data-response token, so the CRC-reject, write-error and unknown arms are reachable from a healthy card (-1 = report what the card sent)
         test_force_dresp_skip                   LONG    0                        ' Let this many data responses through untouched first, so a MID-STREAM block of a CMD25 can be the one rejected
+        test_force_cmd13_r1                     LONG    -1                       ' Substitute the R1 of the post-transfer CMD13 -- sendCmd13Transaction() hand-rolls its wire transaction, so the ordinary R1 hook cannot reach it (-1 = disarmed)
+        test_force_cmd13_status                 LONG    0                        ' The STATUS byte to substitute alongside it
+        test_force_cmd13_count                  LONG    0                        ' How many more CMD13 transactions to substitute on
 #endif
 
         ' BUFFERS (must be in DAT for worker cog access)
@@ -4221,6 +4224,25 @@ PUB setTestForceR1(cmdIndex, r1Value, count)
   test_force_r1_value := r1Value & $FF
   test_force_r1_count := (cmdIndex >= 0) ? count : 0
 
+PUB debugForceCMD13Response(r1Value, statusValue, count)
+'' Substitute the R1 and STATUS a CMD13 transaction reports, for the next `count` of them.
+''
+'' *** THIS IS THE ONLY WAY TO REACH readSectors() PATH 4 AND writeSectors() PATH 7. ***
+'' Those are the post-transfer status checks: every sector moved and validated, and THEN
+'' the card reported a fault about itself. debugForceR1() cannot produce it, because
+'' sendCmd13Transaction() hand-rolls its wire transaction and never passes through the
+'' substitution point that hook lives at.
+''
+'' The transaction still runs on the wire; only the values it reports are replaced.
+''
+'' @param r1Value - R1 byte to report (a non-zero value is what checkCardStatus calls an error)
+'' @param statusValue - STATUS byte to report alongside it
+'' @param count - how many CMD13 transactions to substitute on, or 0 to disarm
+
+  test_force_cmd13_r1 := r1Value
+  test_force_cmd13_status := statusValue & $FF
+  test_force_cmd13_count := count #> 0
+
 
 PUB setTestForceRegisterCrcError(count)
 '' Corrupt the CRC received with the next `count` register reads - CSD (CMD9),
@@ -4352,6 +4374,9 @@ PUB clearTestErrors()
   test_force_r1_cmd := -1
   test_force_r1_value := 0
   test_force_r1_count := 0
+  test_force_cmd13_r1 := -1
+  test_force_cmd13_status := 0
+  test_force_cmd13_count := 0
 
 #endif                                                  ' SD_INCLUDE_TEST_HOOKS (fault injection)
 
@@ -11146,6 +11171,26 @@ PRI sendCmd13Transaction() : r1, status | idx, resp, timeout
     status := cmd13_capture[cmd13_capture_len]
 
   pinh(cs)                                              '  deselect card
+
+#ifdef SD_INCLUDE_TEST_HOOKS
+  ' *** THE ONE WAY TO MAKE A CARD REPORT A FAULT ABOUT ITSELF. ***
+  '
+  ' This method hand-rolls its wire transaction rather than going through cmd(), so the
+  ' ordinary R1 substitution hook -- the one C7 built to put bit 3 on a CMD17 or CMD24 --
+  ' CANNOT REACH CMD13. That is why readSectors' path 4 had no test: nothing in the driver
+  ' could produce a failing post-transfer status check on a healthy card.
+  '
+  ' The RESULT is substituted, not the frame, and the difference is deliberate. The
+  ' ordinary hook SUPPRESSES its command because "the card rejected it" means the card
+  ' never executed it. Here the opposite is true: the card DID answer, and what we are
+  ' reproducing is an answer that carries an error. So the transaction runs for real and
+  ' only the values the caller sees are forged.
+  if test_force_cmd13_count > 0
+    r1 := test_force_cmd13_r1
+    status := test_force_cmd13_status
+    test_force_cmd13_count--
+    test_error_count++
+#endif
 
   ' Stage CMD13 results for diagnostic getters
   last_cmd13_r1 := r1
