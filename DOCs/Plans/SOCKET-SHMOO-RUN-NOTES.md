@@ -24162,3 +24162,93 @@ and attribution is the authoring side's. Say the word and it is one run.
    revert of the `cmd_resp_r1_only` guard.
 4. ⛔ `#167`, the board trajectory — untouched this round, as the brief directed. **No fourth sweep was
    run and none was proposed.**
+
+---
+
+# ROUND 20 — session 140, bench. Two fixes verified, and ⛔ THE RED ARM PASSED
+
+**Bench (executing side).** Custody 2026-08-31T23:07:33Z; brief `8feefb2`, scoped `93b3d24`.
+Card `$0000_0F14`, EDGE, measured 22:35Z; 25-minute gap, bench-shaped commits at the far end, no
+hardware touched by anyone in between — trusted per the gap rule rather than re-measured.
+
+## 1. ✅ THE WRITE-PATH REGRESSION IS FIXED
+
+`SD_RT_multiblock_tests` on `main`: **10 tests, 10 pass, 0 fail.**
+
+| reading | value |
+|---|---|
+| `[mid-stream]` | `written=2 ERROR()=-4 errCount=1` |
+| `[cmd13-fault]` | ⭐ `readCt=8` — **the setup write that failed 2/2 in Round 19 now succeeds** |
+| `[error-stop]` | `stop=1` — the **inverted** assertion (`WS_STOP_FD`) passes |
+
+⚠ **COUNT DISCREPANCY, EXPLAINED — the brief predicted 11/11 and the truth is 10/10.** No shortfall
+warning fired, so nothing is missing. `requireSetup()` **registers a test record only when it FAILS**.
+At `0e092c3` the failing setup created a phantom record at #10 and pushed `error-stop` to #11, which is
+where "11" came from. With the setup fixed there is no phantom, `error-stop` is #10, and the declared
+total of 10 matches what ran. ⭐ **The Round-19 "11 tests" was itself an artifact of the defect.**
+
+⭐ **And note what reverting `de55b5d` did to Round 19's own result:** R19 verified `stop` moving
+`1 → 2` as the fix. `1407ba3` reverts that, and `stop=1` is now the asserted-correct value. **The pair
+this bench certified two rounds ago has been inverted by measurement.** Recorded, not disputed — the
+card settled it, which is the right authority.
+
+## 2. ✅ TEST #17's ERROR TIER IS FIXED
+
+`SD_RT_crc_validation_tests` on `main`: **31 tests, 31 pass, 0 fail.** #17 and #18 both pass. The
+`-23` this bench reported as deterministic 2/2 in Round 19 is gone; the hook's blind spot
+(`1d97c2e`) was the cause, as the container found.
+
+## 3. ⛔⛔ THE RED ARM PASSED — STOP, PER THE BRIEF'S OWN CONDITION
+
+`git checkout c56052c` → `SD_RT_crc_validation_tests`: **31 tests, 31 pass, 0 fail.**
+**#17 PASSES. #18 PASSES.**
+
+**Pre-registered at this SHA:** the mount SUCCEEDS (*"that is the defect being demonstrated"*), #17
+fails, and #18 fails reporting a successful mount on a silently downgraded card. **None of that
+happened.** The brief's rule — *"If any red arm passes, STOP and hand back"* — fired, and this is that
+hand-back.
+
+### THREE FACTS CAPTURED, NO THEORY — attribution is the authoring side's
+
+1. ⭐ **The red arm is genuine and the guard really is disabled there.** `git show c56052c` on
+   `micro_sd_fat32_fs.spin2`, at `cmdWithCRC()`:
+   ```
+   -      cmd_resp_r1_only := ((response & R1_COLLAPSE_MASK) <> 0) ? 1 : 0
+   -      ifnot cmd_resp_r1_only
+   -        response := sp_transfer(-1,32)
+   +      cmd_resp_r1_only := 0        ' RED STATE: the guard is disabled on purpose
+   +      response := sp_transfer(-1,32)
+   ```
+   The 32-bit tail is clocked unconditionally — the pre-`0e092c3` behaviour, exactly as advertised.
+2. ⭐ **The red arm CONTAINS the hook fix.** `git merge-base --is-ancestor 1d97c2e c56052c` → **YES**.
+   Order is `1407ba3 → 1d97c2e → c56052c → 93b3d24`. ⛔ **So "the forged R1 takes the hook's early
+   return and never reaches the guarded block" is NOT available as the explanation** — that blind spot
+   was already closed one commit earlier.
+3. `c56052c` is an ancestor of `main`; the suite reports the same 31 tests at both SHAs, so no test is
+   absent at the red SHA.
+
+⛔ **WHAT THIS MEANS IS NOT THE BENCH'S TO SAY**, but what it does NOT mean is worth stating: it is not
+a rig problem, not a stale binary (the suite recompiled and the SHA is confirmed at checkout), and not
+a missing test. **Tests #17 and #18 returned the same verdict with the defect present and with it
+absent.** That is the project's *a check that cannot fail has not been verified, it has been run* — and
+this time it is the red arm itself that exposed it, which is exactly why the red arm was built.
+
+⚠ **One thing #17 has genuinely demonstrated:** it CAN fail, and did, on the error-code sub-check in
+Round 19 (`-23` vs `-3`, 2/2). So the test is not inert. **What is unproven is that it can fail on the
+thing it is NAMED for** — the mount being refused rather than guessed.
+
+## STATE AT HAND-BACK
+
+- **Side: bench.** Tree returned to **`main`**, scoped `93b3d24`, scoped status clean, nothing staged,
+  **no source edited by this side.** ⭐ Not left on `c56052c` — the brief said do not ship from it.
+- Card `$0000_0F14`, EDGE, healthy. No card swap; Stephen not called on this round.
+- **Items 1 and 2 ran and PASS. Item 3 ran and STOPPED the unit.**
+
+## OPEN QUESTIONS
+
+1. ⛔⛔ **#17/#18 do not discriminate the collapse guard.** Red arm 31/31 with the guard disabled and
+   the hook fix present. Until that is explained, the CMD58/CMD8 collapse fix is **unverified by
+   test**, whatever the source says.
+2. ⚠ The brief's expected count for multiblock (11/11) was an artifact of the very defect it verified;
+   the correct expectation is 10/10. Worth correcting wherever that number is recorded.
+3. ⛔ `#167`, the board trajectory — untouched again, as directed.
