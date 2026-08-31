@@ -23269,3 +23269,101 @@ itself after the stop, rather than inferring it from whether a later call succee
 3. ⛔ **`file_ops` #34 — whole-chip stall, untouched.**
 4. ⛔ **The identify wedge — unattributed, untouched.**
 5. ✅ **CLOSED:** the precondition caveat; the sentinel-as-quantity family (3/3); `STACK_SIZE = 192`.
+
+---
+
+# Session 139i — bench — 2026-08-31. THE LOCK READS **FREE** AFTER THE STOP, 3/3. AND ONE LIMB IS STILL UNMEASURED.
+
+**Written by:** the EXECUTING agent (macOS host, P2 Edge). Brief: run sheet, session 107f.
+**Written before reading any container response.** Scoped SHA **`f3fcd93`** — matches. Tree clean, `main`.
+
+## ⭐⭐ 1. THE PRIMARY DATUM, VERBATIM, ALL THREE RUNS IDENTICAL
+
+```
+  CONTROL: probe COMPLETED (status=0) -- the probe works
+  api_lock immediately after the stop: FREE  (raw $$0000_0002)
+  busy cog iterations before the stop: 20
+  PRECONDITION MET: the stop landed INSIDE the driver call
+  api_lock after the probe completed: FREE  (raw $$0000_0002)
+*** RESULT: NOT ORPHANED. The mechanism is WRONG. ***
+```
+
+Runs 1, 2, 3: **identical, including the iteration count (20 / 20 / 20).** No disagreement between runs.
+
+**By the brief's own table this is row 1: the lock is FREE right after the stop.**
+
+## 2. THE RAW VALUE IS NOT `$0000_0000`, AND I CHECKED THE ENCODING RATHER THAN ASSUMING IT
+
+The brief's example showed `FREE (raw $0000_0000)`; the silicon returned **`$0000_0002`**. Per
+`p2kb_get p2kbSpin2Lockchk` — the project's `DOMAIN_AUTHORITY`, quoted:
+
+> *"Lock state: bit 31 = captured flag, bits 3:0 = owner cog ID"* · *"Bit 31: 1 = captured, 0 = free"*
+> · *"Bits 3:0: Cog ID of owner **(if captured)**"*
+
+**`$0000_0002` has bit 31 CLEAR, so the lock is genuinely FREE.** ⛔ The trailing `2` is **not** an
+ownership claim — the authority qualifies the owner field with *"if captured"*, so with bit 31 clear it
+is residue, and must not be read as *"owned by cog 2"*.
+
+⭐ **But the residue is corroborating, and it names the right cog.** From the INIT lines, `Cog2` is the
+busy victim (launched at `$0000_18AC` in the TEST limb), and the first lock read happens **after**
+`cogstop(busyCog)` and **before** the probe cog launches. So the last cog to have owned `api_lock` was
+cog 2 — exactly the one that was stopped.
+
+## ✅ 3. THE CONTAINER'S CITATION CORRECTION IS CONFIRMED AGAINST THE AUTHORITY
+
+`p2kb_get p2kbArchLocks` (Silicon Doc v35, part1-cog pages 17-18; Datasheet 34-35, 82) documents the
+whole lock system — 16 locks, the state bits, `LOCKTRY` / `LOCKREL` / `LOCKNEW` / `LOCKRET` operations,
+timings, and best practices including *"ensure locks are released in all code paths."*
+
+⛔ **It says NOTHING about what `COGSTOP` does to a lock held by the stopped cog.** The hardware
+documentation is silent on exactly the point the four-suite guard was built on. **The container's own
+assessment of its sourcing was correct.**
+
+## ⛔ 4. AND HERE IS THE LIMB STILL NOT MEASURED — THE SAME SHAPE, ONE LEVEL FURTHER IN
+
+**FREE-after-the-stop is consistent with TWO different histories, and this run cannot separate them:**
+
+- **(a)** cog 2 held `api_lock`, was stopped, and **the P2 released it** — the intended conclusion.
+- **(b)** cog 2 had **already released it normally** via `LOCKREL` at the instant the stop landed, so
+  there was never anything to orphan.
+
+⛔ **The residue cannot discriminate: bits 3:0 read `2` under BOTH histories**, because cog 2 was the
+last owner either way. And `PRECONDITION MET` proves the stop landed inside `sd.sync()`, which
+**contains** the locked region but is wider than it — the superset gap the brief itself named.
+
+⭐ **Reading (a) remains the more likely one** — 20 iterations per run, `send_command` holding the lock
+across a `WAITATN` that covers real card I/O, so the unlocked slice is small and (b) would have to win
+three times. **But that is the same "improbable, therefore true" argument I flagged two blocks ago, and
+it was worth replacing with a measurement then.**
+
+⛔ **What would settle it, offered and NOT run — it needs a source change, which is the authoring
+side's:** read `debugLockState()` from a third cog **WHILE the busy cog is still running**, before the
+stop. `HELD by cog 2` before and `FREE` after is a direct before/after on one lock and closes history
+(b) completely. The probe currently only reads *after*, so it has a post-condition and no pre-condition.
+
+## ⛔ 5. A DISPLAY DEFECT — DOUBLED `$` — SECOND FORMATTING FAULT IN THIS VEHICLE
+
+```
+api_lock immediately after the stop: FREE  (raw $$0000_0002)
+                                              ^^ two dollar signs
+```
+
+A literal `$` in the format string plus `hex_()` supplying its own. **Cosmetic and it changes no
+conclusion** — but the raw value was printed precisely so a reader could decode it, and this vehicle
+already emitted one sentinel-as-quantity tonight. Same family, worth one line.
+
+## STATE AT HAND-BACK
+
+- Tree `main`, HEAD/scoped `f3fcd93`, scoped clean, nothing staged, no source edited by this side.
+- Card `$0000_0F14`, socket EDGE, **untouched** — probe writes nothing, formats nothing. Still as the
+  588/0 green sweep left it: `OK (23/23)`.
+- Briefed step ran 3× as asked, raw values reported verbatim. Nothing owed.
+
+## OPEN QUESTIONS
+
+1. ⭐ **Row 1 of the brief's table is what the silicon returned**, so on its terms the mechanism is dead
+   at the root and the four-suite guard protects against nothing. ⛔ **Subject to section 4** — the
+   before-limb is unmeasured and history (b) is not yet excluded.
+2. ⛔ **`multicog` #13 — unexplained.** Still the only repeating signature.
+3. ⛔ **`file_ops` #34 — whole-chip stall.** Untouched.
+4. ⛔ **The identify wedge — unattributed.**
