@@ -23824,3 +23824,109 @@ the brief's two additions, Lerdisk `$0000_01F4` and Cloudisk `$0000_1680`.
 7. ⛔ **The identify wedge — still unattributed.**
 8. ⚠ **This green is the MEASUREMENT build.** A release-config sweep at the shipping `STACK_SIZE`
    remains un-run against this driver.
+
+---
+
+# ROUND 18 — session 140, bench. C5: the CRC catalog scan, complete
+
+**Bench (executing side).** Custody taken 2026-08-31T19:02:54Z; brief `6c805cb`, scoped SHA `8eae661`.
+Socket **EDGE** throughout. Stephen seated every card; the bench nominated none.
+
+**The instrument had never run on hardware, so it was shaken out on the RETAINED seated card first**
+(the overlay's extra stop). It worked on its first run and its row agreed with `$0000_0F14`'s
+independently known prior value — so the shake-out is not self-confirming.
+
+## 1. ⭐⭐ THE SCAN — 8 CARDS, AND NOT ONE OF THEM BROKE
+
+| # | card | PSN | verdict | caps | warnings |
+|---|---|---|---|---|---|
+| 1 | Gigastone Camera Plus 64 GB (violet) | `$0000_0F14` | ENFORCES | `$08` | `$00` |
+| 2 | Lexar A1 V30 U3 64 GB red | `$3354_9024` | ENFORCES | `$08` | `$00` |
+| 3 | Lexar Silver Plus 128 GB | `$300E_D3B0` | ENFORCES | `$08` | `$00` |
+| 4 | SanDisk Extreme 64 GB | `$7E65_0771` | ENFORCES | ⭐ `$0A` | `$00` |
+| 5 | Gigastone twin (unmarked, read-only) | `$0000_0E2F` | ENFORCES | `$08` | `$00` |
+| 6 | Lerdisk asdfg counterfeit | `$0000_01F4` | ENFORCES | `$08` | `$00` |
+| 6b | Cloudisk asdfg (unmarked) — **bonus, not on the roster** | `$0001_9B39` | ENFORCES | `$08` | ⭐ `$04` |
+| 7 | Cloudisk asdfg (violet) | `$0000_1680` | ENFORCES | `$08` | `$00` |
+
+⭐ Row 4's PSN was **unknown to the roster** (`—`) and is now recorded: `$7E65_0771`.
+⭐ Row 6b was seated by Stephen while resolving a label ambiguity; recording what is in the socket is
+observing, not nominating. It turned out to be the most informative row of the parade.
+
+## 2. ⛔⛔ THE PRE-REGISTRATION DID NOT HOLD, AND ROW 6b SAYS EXACTLY WHY
+
+The brief pre-registered the two asdfg counterfeits **to break first** — *"they fabricate the data CRC
+they send and carry `CW_NO_DATA_CRC`."* **All three asdfg cards returned `ENFORCES`.**
+
+⭐⭐ **`$0001_9B39` CARRIES `CW_NO_DATA_CRC` (`warnings=$04`) AND ENFORCES COMMAND CRC, ON ONE CARD, IN
+ONE READING.** That is direct single-card evidence that the two mechanisms are **independent**:
+
+- **command CRC** — CRC-7 on the command frame, what `CMD59(1)` gates and what `probeCommandCrc()`
+  measures. This is what the scan reports.
+- **data CRC** — CRC-16 on the data block, what the asdfg class fabricates and what `CW_NO_DATA_CRC`
+  flags.
+
+**The prediction was aimed at the data-CRC property and the scan measures the command-CRC one.** Not a
+failed prediction about the cards — a prediction about the wrong mechanism. ⛔ **Bench observation, not
+a verdict:** whether C5's gate question was ever about the counterfeits is the container's to rule.
+
+## 3. ⚠ A DOCUMENTED CLASS PROPERTY REPRODUCED ON 1 OF 3
+
+`DOCs/Analysis/SDSC-DEEP-ANALYSIS-AND-ROADMAP-2026-05-26.md` line 20 describes the asdfg cards as a
+class: *"The cards are in the spec-defined dummy data-CRC class (`cardWarnings()=$04`,
+`CW_NO_DATA_CRC`)."* Today, after `initCardOnly()`:
+
+- `$0001_9B39` → `warnings=$04` ✅
+- `$0000_01F4` → `warnings=$00`
+- `$0000_1680` → `warnings=$00`
+
+⛔ **Recorded, not explained.** The flag may require a data path this tool never exercises, and the two
+`$00` cards also reported `[???]`/`[n/a]` filesystems where `9B39` reported `[FAT32]`, so they are not
+in identical states. **What is NOT safe is treating `warnings=$00` here as "this card does not
+fabricate data CRCs"** — that is the absent-result-as-negative trap the brief itself warns about one
+paragraph earlier. This bench is not asserting the analysis doc is wrong; it is asserting the class
+claim did not reproduce uniformly under this instrument.
+
+## 4. ⭐ `$0000_0E2F` — `initCardOnly()` SUCCEEDED, AGAINST `#3348`
+
+Todo `#3348` characterizes this card as failing `initCardOnly`/audit/fsck/formatter while mount and
+identify work — **reproduced 4×, including first-op-after-reseat**, sysclk refuted.
+
+**Verified in source before claiming anything:** `SD_card_identify.spin2:138` calls
+`sd.initCardOnly(...)` and line 140 is an explicit `initCardOnly() failed: error N` branch. **That
+branch did not fire.** The card identified cleanly in ~250 ms.
+
+⛔ **This is a NON-REPRODUCTION, n=1 — NOT a refutation.** One clean run against a 4× reproduction, on a
+card power-cycled minutes earlier. But `#3348`'s premise needs re-examination by its owner: either the
+failure is intermittent, or the failing step is further into the audit/fsck/formatter chain than
+`initCardOnly()` itself. The distinction changes what the issue is about.
+
+## 5. ⚠ CARD-RECORD CORRECTIONS OWED — CONTAINER'S FILES, NOT MINE
+
+`DOCs/cards/**` is the authoring side's under `{{CUSTODY_MAP}}`. Recorded here as requests:
+
+1. **`$0000_1680` has NO `Physical mark:` field.** `$0001_9B39` has `Physical mark: unmarked`.
+   `CARD-LABELS.md` explicitly separates *"this unit is unmarked"* from *"nobody recorded it"*, so the
+   gap could not be closed by inference. ⭐ **Now settled physically:** Stephen seated the unmarked one
+   and it read `$0001_9B39`; he then confirmed the other is the violet-marked unit and it read
+   `$0000_1680`. **`$0000_1680` = violet.** Please add the field.
+2. **`$7E65_0771`** — the SanDisk Extreme 64 GB PSN, absent from the Q3 roster, now measured.
+3. ⚠ **Size discrepancy, unresolved:** `L1` reports `$0001_9B39` and `$0000_1680` as **SDSC 1GB** while
+   `CARD-STATE.md` and `CARD-CATALOG.md` call both **2 GB**. Not investigated; recorded only.
+
+## 6. ⚠ AN INSTRUMENT OBSERVATION FROM THE FAILED SEATING
+
+Between rows 1 and 2 a card came up with **every field all-ones** — `mid=$FF`, `psn=$FFFF_FFFF`,
+`prv=15.15`, `mdt=2255/15`, garbage `pnm` — after an **8-second** init retry ladder (against 1–3 s
+healthy). A reseat plus power cycle fixed it, and the card then read `$3354_9024` normally, which
+**confirms it was a CONTACT failure**, not an empty socket and not a dead card.
+
+⭐ **This is distinguishable from the documented empty-socket signature** (`E_BAD_RESPONSE (-3)` with
+**no** `L1:`/`CARD-ID:` line at all). Here full lines appeared, built from all-`$FF` registers — what
+MISO idling high produces. **First recorded example of this signature through this tool.**
+
+⚠ **AND THE TOOL EMITTED A FULL `CATALOG-CARD:` ROW FROM IT** —
+`mid=$FF pnm=<garbage> prv=15.15 psn=$FFFFFFFF mdt=2255/15`. Pasted into the catalog that would enter
+as a real card. `cardWarnings()=$01` was set, so the driver did flag something. ⛔ **Bench does not rule
+on whether the catalog line should be suppressed on an unanswering card** — flagged to the container.
+It is the *sentinel-through-a-formatter* family this campaign named on 2026-08-30, third instance.

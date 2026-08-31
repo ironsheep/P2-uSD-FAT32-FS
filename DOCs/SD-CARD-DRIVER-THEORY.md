@@ -825,6 +825,19 @@ Ruled by Stephen, 2026-08-29, on the container's recommendation. Recorded here r
 than left implicit, because a divergence nobody wrote down is indistinguishable from one
 nobody noticed.
 
+⛔ **RE-OPENED 2026-08-31 AND RE-AFFIRMED UNCHANGED. DO NOT RE-OPEN A THIRD TIME.** A later
+session put this back to Stephen as an open ruling, having failed to read this section, and
+argued that a corrupt switch status leaves the card in a mode we cannot know. **That argument
+is answered three paragraphs above:** the driver never trusts the switch status — it re-reads
+a sector and compares. Empirical verification is stronger than the blind reset that was
+proposed. Stephen restored his 2026-08-29 answer.
+
+One fact from that re-reading is worth keeping, because it corrects a premise this section
+never stated: §4.3.10 says all functions return to default *"after a power cycle, CMD6 (Mode 1
+operation with Function 0…) **or CMD0**"*, so a host **can** honour the advice's intent
+without controlling card power. **We do not need to, because we measure instead** — but "the
+driver cannot perform a power cycle" is not the reason, and should not be offered as one.
+
 ## Command CRC-7
 
 Every command frame ends with a byte carrying a 7-bit CRC over the five bytes
