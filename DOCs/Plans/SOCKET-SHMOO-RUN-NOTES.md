@@ -23455,3 +23455,94 @@ would have reported a missing control that was never missing.**
    alive, depth flat at 73, stop point repeating at #13. Still the only repeating signature.
 3. ⛔ **`file_ops` #34 — whole-chip stall.** Untouched.
 4. ⛔ **The identify wedge — unattributed.**
+
+---
+
+# Session 139k — bench — 2026-08-31. SECOND CONSECUTIVE GREEN — AND THE FIRST THING ALL CAMPAIGN TO REPRODUCE EXACTLY.
+
+**Written by:** the EXECUTING agent (macOS host, P2 Edge). Brief: run sheet, session 107h.
+**Written before reading any container response.** Scoped SHA **`571dc88`** — matches. Tree clean, `main`.
+
+## ✅ 1. THE GUARD REMOVAL COSTS NOTHING — 588 / 0, GREEN
+
+```
+TOTAL                   588      0    431s
+FAILED SUITES:          (no section printed -- there were none)
+[fsck]  sweep-start     clean, nothing to reclaim
+[audit] closing         OK (23/23)
+```
+
+28 reformats (327 s). Every suite reported a score; no `0/0` anywhere. **Second consecutive fully green
+sweep.**
+
+## ⭐⭐ 2. THE HEADLINE — THE TWO GREENS ARE **IDENTICAL**, AND THAT IS NEW
+
+I diffed the per-suite pass/fail table of this sweep against the previous green (`91a9769`)
+mechanically rather than reading it:
+
+```
+diff green#1(91a9769) green#2(571dc88)  ->  no differences
+28 suites, same pass count, same fail count, every row
+```
+
+⭐⭐ **This is the first thing in the entire campaign to reproduce exactly.** The evening's headline
+finding — session 139, recorded eight hours ago — was **three runs of ONE unchanged binary giving THREE
+different failure sets**. Two sweeps on **two different drivers** have now produced byte-identical
+scores.
+
+⛔ **Recorded as an observation, not a conclusion, and I am not claiming the marginality is cured.**
+What can be said: the instability that made every cell on the failure board unreadable is **not
+present in these two runs**. What cannot be said from two samples: that it is gone. The same board
+produced 406/3, then 538/0, then 588/0, then 588/0 — a monotone improvement across four sweeps and
+four drivers, which is consistent with the tree genuinely getting better rather than with luck, but is
+not proof of either.
+
+## ⛔ 3. `multicog` #13 AND `file_ops` #34 DID NOT HANG — AND THAT IS NOT AN EXPLANATION
+
+`multicog` **15/0 in 3 s**; `file_ops` **35/0 in 14 s**. No progress-line record exists for either,
+because neither produced anything to record.
+
+⛔ **Neither failure was exercised, so neither is explained.** The brief was explicit that the settled
+lock question must not stand in for #13, and it does not: **the mechanism is closed, the hang is not.**
+Both are now at two consecutive green sweeps without appearing, which raises the cost of catching them
+again but changes nothing about what causes them.
+
+## ⭐ 4. `153 of 512` — FOUR FOR FOUR, ACROSS FOUR DRIVERS
+
+```
+b44cao9h6 (ce35ff8)  Max watermark: 153 of 512 longs (SD_RT_crc_validation_tests)
+bykh73e1b (715c51a)  Max watermark: 153 of 512 longs (SD_RT_crc_validation_tests)
+b2b8p0sf1 (91a9769)  Max watermark: 153 of 512 longs (SD_RT_crc_validation_tests)
+b4q5ar392 (571dc88)  Max watermark: 153 of 512 longs (SD_RT_crc_validation_tests)
+```
+
+Same suite, same figure, every sweep tonight — including two that were **not** green. `STACK_SIZE = 192`
+rests on a measurement that is now about as reproducible as anything we have.
+`Deepest suite cog: 128 of 1024, 896 spare`, unchanged.
+
+## 5. ON THE TAIL DECISION — AGREED, AND ONE ADDITION
+
+The container flagged `run_test.sh`'s 20-line tail for a deliberate decision rather than changing it
+silently mid-block. ⭐ **Agreed, and the reasoning is the stronger half:** several sessions read that
+default habitually, and moving it quietly is its own hazard. ⚠ **The addition from this side:** the
+trap is not the tail's *length* — any fixed tail truncates from the top, which is where preambles and
+**controls** live. Whatever length is chosen, *"read the transcript, not the console"* stays the rule;
+a longer tail would have hidden the same control one vehicle later.
+
+## STATE AT HAND-BACK
+
+- Tree `main`, HEAD/scoped `571dc88`, scoped clean, nothing staged, no source edited by this side.
+- Card `$0000_0F14`, socket EDGE. **Entered the sweep with nothing to reclaim and left it `OK (23/23)`** —
+  two sweeps running.
+- Briefed step ran. Nothing owed.
+
+## OPEN QUESTIONS
+
+1. ⛔ **`multicog` #13 — unexplained, and now two greens without appearing.** Harder to catch, no closer
+   to a cause.
+2. ⛔ **`file_ops` #34 — whole-chip stall.** Same standing.
+3. ⛔ **The identify wedge — unattributed.**
+4. ⚠ **NEW, and worth someone's judgement:** two consecutive identical greens on a board whose headline
+   was that nothing reproduces. Either the instability is genuinely receding, or it is dormant and the
+   failure board's cells remain unreadable. **Two samples cannot tell those apart**, and the difference
+   decides whether the earlier n=1 analysis can be revisited or must stay retired.
