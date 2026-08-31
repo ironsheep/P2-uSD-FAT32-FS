@@ -10944,15 +10944,30 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
       ' token -- spec 7.2.4, and Table 7-4 note 2 confirms $FD regardless of whether
       ' the ACMD23 pre-erase feature was used.
       '
-      ' *** PATH 2 IS AN ERROR, AND AN ERROR IS STOPPED WITH CMD12. *** Spec 7.3.3.1:
-      ' "In case of any error (CRC or Write Error) during Write Multiple Block
-      ' operation, the host SHALL stop the data transmission using CMD12." This site
-      ' used to send $FD and cite 7.3.3.1 while doing it -- the one section that says
-      ' the opposite. The apparent conflict with 7.2.4 comes from reading Table 7-4
-      ' note 2's "whether the pre-erase (ACMD23) feature is used or not" as
-      ' "regardless of error"; that clause qualifies PRE-ERASE, and the note sits on
-      ' the ACMD23 row. Normal termination and error termination are simply different.
-      ' Approved by Stephen 2026-08-31. See DOCs/SD-CARD-DRIVER-THEORY.md, CMD25.
+      ' *** PATH 2 ALSO TAKES $FD, AND A CARD SETTLED THIS AFTER THREE READINGS DID NOT. ***
+      '
+      ' 7.3.3.1 says "in case of any error (CRC or Write Error) during Write Multiple
+      ' Block operation, the host SHALL stop the data transmission using CMD12", and on
+      ' 2026-08-31 that sentence was acted on: path 2 was changed to send CMD12. THE VERY
+      ' NEXT BENCH RUN REGRESSED THE WRITE PATH. Test 8 forces a mid-stream rejection, and
+      ' the write that ran after it failed 2 of 2, deterministically, with a clean control
+      ' at the preceding commit. Reverted here.
+      '
+      ' *** AND THE MECHANISM SAYS THE CARD IS RIGHT. *** During a multi-block write the
+      ' card is in a DATA phase: it is waiting for a token -- $FC to start another block or
+      ' $FD to stop -- not for a command frame. CMD12's first byte is $4C, which is not a
+      ' valid data token, so the card does not see a command at all. That is exactly why
+      ' 7.2.4 specifies the stop "by sending 'Stop Tran' token INSTEAD OF 'Start Block'
+      ' token at the beginning of the next block": in SPI the stop has to arrive where the
+      ' card is listening. 7.3.3.1's sentence describes the transaction generically; 7.2.4
+      ' gives the SPI mechanism, and the mechanism wins.
+      '
+      ' *** SO THE $FD ON THIS PATH IS CORRECT AND WAS ALWAYS CORRECT. Punch item (k) said so
+      ' on 2026-08-31, was withdrawn the same day on a re-reading, and is restored by
+      ' measurement. *** DO NOT RE-OPEN THIS FROM THE SPEC TEXT AGAIN -- three readings of
+      ' those three passages produced three answers, and the only thing that ever settled it
+      ' was running it on a card. getLastCMD25Stop() exists so the next attempt is at least
+      ' observable.
       if failure_path == 1 OR failure_path == 3
         last_cmd25_stop := WS_STOP_NONE
         recoverToIdle()                                                         ' Force card back to idle
@@ -10962,22 +10977,8 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
         ' partly-overwritten one. (This used to zero the count "write integrity unknown",
         ' which overstated the doubt: it discarded blocks the card had already acknowledged
         ' AND finished programming.)
-      elseif failure_path == 2
-        ' ERROR TERMINATION -- CMD12 per 7.3.3.1. sendStopTransmission() sends the
-        ' frame, checks its R1 and waits out the busy period, so the $FD arm's
-        ' separate waitBusyComplete() is not repeated here.
-        last_cmd25_stop := WS_STOP_CMD12
-        if sendStopTransmission() < 0
-          postloop_msg_ptr := @msg_ws_cmd12_failed
-          setPostLoopFail(8)
-          recoverToIdle()                                                       ' Force card back to idle
-        else
-          pinh(cs)                                                              ' Deselect card
-          if checkCardStatus(@"writeSectors") < 0
-            postloop_msg_ptr := @msg_ws_cmd13_failed
-            setPostLoopFail(7)
       else
-        ' NORMAL TERMINATION -- $FD Stop Tran token (NOT CMD12; see above)
+        ' PATHS 0 AND 2 -- the $FD Stop Tran token. NOT CMD12; see above.
         last_cmd25_stop := WS_STOP_FD
         sp_transfer_8(TOKEN_STOP_TRAN)                                          ' $FD
         sp_transfer_8($FF)                                                      ' Stuff byte (NWR=1, required by spec)

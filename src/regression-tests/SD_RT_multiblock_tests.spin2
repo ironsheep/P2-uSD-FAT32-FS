@@ -646,12 +646,13 @@ PRI testCmd25MidStreamRejection() | written, errCount, sector, idx, nonce, repor
 PRI testCmd25ErrorStopUsesCmd12() | sector, idx, written, errCount, reportedErr, stopUsed, nonce
 ' A multi-block write that ENDED IN AN ERROR must be stopped with CMD12, not with $FD.
 '
-' *** THE SPEC SAYS THIS IN A PLACE THE DRIVER USED TO CITE WHILE DOING THE OPPOSITE. ***
-' Spec 7.3.3.1: "In case of any error (CRC or Write Error) during Write Multiple Block
-' operation, the host SHALL stop the data transmission using CMD12." The $FD Stop Tran
-' token belongs to NORMAL termination (7.2.4). The two were long read as contradicting
-' each other, because Table 7-4 note 2's "whether the pre-erase (ACMD23) feature is used
-' or not" was taken to mean "regardless of error" -- it qualifies pre-erase.
+' *** A CARD SETTLED THIS AFTER THREE READINGS OF THE SPEC DID NOT. ***
+' 7.3.3.1 says the host "shall stop the data transmission using CMD12" on an error, and
+' for exactly one bench round the driver did. The write path regressed 2 of 2,
+' deterministically, with a clean control at the preceding commit. In SPI the card is in a
+' DATA phase during a multi-block write -- waiting for $FC or $FD, not for a command frame
+' whose first byte is $4C -- which is why 7.2.4 specifies the stop "by sending 'Stop Tran'
+' token instead of 'Start Block' token at the beginning of the next block".
 '
 ' *** WHAT WOULD GO WRONG, AND WHY THE COUNT CANNOT DETECT IT. *** On a card implementing
 ' 7.3.3.1 literally the CMD25 state machine is never terminated, so the busy wait and CMD13
@@ -668,7 +669,7 @@ PRI testCmd25ErrorStopUsesCmd12() | sector, idx, written, errCount, reportedErr,
 ' @local stopUsed - getLastCMD25Stop(): which mechanism terminated the transfer
 ' @local nonce - Per-run byte mixed into the pattern
 
-    utils.startTest(@"An error stops the write with CMD12, not the $FD token")
+    utils.startTest(@"An error stops the write with the $FD token, not CMD12")
     utils.setCheckCountPerTest(4)
 
     sector := TEST_SECTOR_BASE + 56
@@ -690,9 +691,15 @@ PRI testCmd25ErrorStopUsesCmd12() | sector, idx, written, errCount, reportedErr,
     debug("  [error-stop] written=", sdec_(written), " stop=", udec_(stopUsed), " ERROR()=", sdec_(reportedErr), " errCount=", udec_(errCount))
     utils.evaluateSubBool(errCount > 0, @"the rejection injection actually fired", true)
     utils.evaluateSubValue(written, @"the accepted blocks are still reported", 2)
-    ' *** THE DISCRIMINATING CHECK. *** WS_STOP_FD here means the driver sent the NORMAL
-    ' stop token to terminate a transfer that ended in an error.
-    utils.evaluateSubValue(stopUsed, @"the error path stopped with CMD12", sd.WS_STOP_CMD12)
+    ' *** THE DISCRIMINATING CHECK, AND ITS EXPECTED VALUE WAS INVERTED BY A CARD. ***
+    ' This asserted WS_STOP_CMD12 for exactly one bench round, on the strength of 7.3.3.1's
+    ' "shall stop the data transmission using CMD12". The write path regressed immediately
+    ' and deterministically, and the mechanism explains why: during a multi-block write the
+    ' card is in a DATA phase waiting for a token, not a command frame, so CMD12's $4C is
+    ' not something it can receive. 7.2.4 gives the SPI mechanism -- stop "by sending 'Stop
+    ' Tran' token instead of 'Start Block' token" -- and the mechanism wins over the generic
+    ' sentence. This test now guards the correct behaviour instead of asserting the wrong one.
+    utils.evaluateSubValue(stopUsed, @"the error path stopped with the $FD token", sd.WS_STOP_FD)
     utils.evaluateSubBool(reportedErr <> 0, @"ERROR() does NOT report success", true)
     utils.showSubTestResults()
 
