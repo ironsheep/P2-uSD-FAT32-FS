@@ -22861,3 +22861,120 @@ acted on while the denominator is wrong.
 3. ⛔ **Is the identify wedge order-dependent?** The non-interleaved arms cannot say.
 4. ✅ **Answered, not a finding:** `handleError reports the LAST call` was a test artifact; it passes now.
 5. ✅ **Answered:** `cogcwd` has no stable signature — hung, clean, and hung again in one evening.
+
+---
+
+# Session 139e — bench — 2026-08-31. C10 GREEN, 538/0, AND THE INSTRUMENT SPLITS THE HANG INTO TWO CLASSES.
+
+**Written by:** the EXECUTING agent (macOS host, P2 Edge). Brief: run sheet, session 107b.
+**Written before reading any container response.** Scoped SHA **`715c51a`** — matches. Tree clean, `main`.
+
+## ✅ 1. C10 IS GREEN, AND THE PAIR IS NOW PROPERLY CONTROLLED
+
+`SD_RT_error_injection_tests` on `main`: **39 Tests — Pass: 39, Fail: 0.** Zero `Sub-FAIL` lines.
+
+⭐ **Verified POSITIVELY, not from the absence of failure names** — passing sub-checks are never printed
+individually, so "the names are gone" would have been the *a check that cannot fail has not been
+verified* trap. Tests **#37, #38 and #39** each print `Sub-Test Results: count=1, Pass: 1, Fail: 0` and
+`-> pass`, where the red run printed their failing sub-checks instead.
+
+| limb | build | cog | result |
+|---|---|---|---|
+| RED | `ce35ff8` | Cog1 | #37/#38 fail on the three contract sub-checks; precondition FIRES; #39 passes |
+| GREEN | `715c51a` | Cog1 | **39/39** |
+
+⭐ **Both limbs on Cog1, only the driver differing.** That is materially better controlled than the
+first attempt, which I had to refuse to attribute because RED ran on Cog0 and GREEN on Cog1.
+⚠ **One caveat that remains:** RED was measured **in-sweep** and GREEN **standalone**, so card state and
+preceding suites differ between them. Not the same confound, but not nothing.
+
+The container's cause stands as stated: the latch sat in `do_read_h`/`do_write_h` while
+`do_sync_h -> flushHandleBuffer` touched neither slot. `STACK_SIZE = 192` is live — `133 of 192 longs`.
+
+## ✅ 2. THE SWEEP — 538 PASS / 0 FAIL, TWO SUITES HUNG, AUDIT CLEAN AGAIN
+
+`./run_regression.sh --stack-report` on `715c51a`. **657 s** (previous 1189 s), 28 reformats (325 s).
+
+- `[fsck] sweep-start` — `clean after 4 repairs (reclaimed lost chains)` (was 10 last sweep).
+- ⭐ **`[audit] closing (read-only) — OK (23/23)`. Second clean closing audit in a row.**
+
+⛔ **`0 fail` IS NOT GREEN AND MUST NOT BE WRITTEN UP AS ONE.** Two suites scored `0 / 0` because they
+never reported: **`file_ops`** and **`multicog`**. An absent counter is UNKNOWN.
+
+⭐ **Five suites that hung in the previous sweep now PASS:**
+
+| suite | previous sweep | now |
+|---|---|---|
+| `read_write` | 0/0, 181 s hang | **49 / 0**, 46 s |
+| `volume` | 0/0, 121 s hang | **38 / 0**, 46 s |
+| `directory` | 0/0, 121 s hang | **33 / 0**, 27 s |
+| `cogcwd` | 0/0, 121 s hang | **5 / 0**, 3 s |
+| `stress` | 0/0, 121 s hang | **4 / 0**, 14 s — ⭐ **reached `END_SESSION`. Its first completion all session.** |
+
+⚠ `mount_tests` also went 44/1 -> **45/0**; `error_injection` 37/2 -> **39/0**.
+
+## ⭐⭐ 3. THE HEADLINE: THE TWO REMAINING HANGS ARE **NOT THE SAME FAULT**
+
+The new progress instrument has, for the first time, told them apart — and this is the contrast case
+the container said it had no measurement for.
+
+| | `file_ops` | `multicog` |
+|---|---|---|
+| stops at | **#34** *Disk-full during lazy allocation fails closed* | **#13** *One cog's failure does not disturb another cog's slot* |
+| progress ticks | **2** (t=5 s, t=10 s), then silence | **23** (t=5 s … **t=115 s**), still ticking at timeout |
+| depth | 78, flat | 73, flat |
+| **the observer** | ⛔ **DIED WITH THE BODY** | ✅ **STAYED ALIVE THROUGHOUT** |
+| class | **whole-chip stall** | **single-cog hang** |
+
+⭐ **`multicog` is a body that hung while its watcher kept running — an ordinary single-cog hang.**
+⛔ **`file_ops` is two independent cogs stopping together**, which is the thing nothing explains.
+
+**They should not be pursued as one problem.** Neither shows a climbing depth and neither broke its
+guard, so **suite-cog stack overflow is excluded for both.**
+
+⭐ **AND `multicog`'s STOP POINT HAS NOW REPEATED.** It stopped after printing `* Test #13` in session
+139's RUN B this afternoon, and stops at `* Test #13` here. **Two observations, same test** — the first
+stop point all session to repeat itself on a board whose headline is that nothing repeats.
+
+## ✅ 4. THE DIVIDE-BY-ONE IS FIXED — VERIFIED
+
+```
+   1  SD_RT_mount_tests    133/512    76/1024        <- real denominator
+  22  SD_RT_fifo_tests     -          128/1024
+  Deepest suite cog: 128 of 1024 longs (SD_RT_fifo_tests), 896 longs spare
+```
+
+**`896 longs spare` is a quantity that can exist.** The whole suite-cog column now reads `/1024`, and
+the "size it DOWN from these numbers" advice is actionable for the first time.
+
+## 5. STACK_SIZE — THE MEASUREMENT REPRODUCED EXACTLY
+
+```
+Max watermark: 153 of 512 longs (SD_RT_crc_validation_tests)
+Suggested release STACK_SIZE: 192
+```
+
+**Identical to the previous sweep's figure**, from a different sweep on a different driver — so 153 is
+reproducible, not a one-off. `crc_validation` is the deepest chain both times; every other reporting
+suite sits at 133 (or 122 for `raw_sector`).
+
+⚠ **The tool's own precondition is STILL unmet:** *"Apply ONLY after a FULL green sweep."* This sweep
+had two suites hang, so it is not green — **192 is already shipping, applied on a measurement that has
+not yet been taken under the condition the formula requires.** Recorded as an outstanding condition,
+not an objection.
+
+## STATE AT HAND-BACK
+
+- Tree `main`, HEAD/scoped `715c51a`, scoped clean, nothing staged, no source edited here.
+- Card `$0000_0F14`, socket EDGE. **Healthy — closing audit `OK (23/23)`, 28 reformats this sweep.**
+- Both briefed steps RAN. Nothing owed from this block.
+
+## OPEN QUESTIONS
+
+1. ⛔ **The whole-chip stall is now down to ONE carrier in a sweep — `file_ops` at #34.** `stress` and
+   `error_injection`, its two previous carriers, both completed cleanly here.
+2. ⛔ **`multicog` at #13 is a different animal** — single-cog hang, observer alive, and now the only
+   stop point that has repeated.
+3. ⚠ **`STACK_SIZE = 192` is applied but not certified** — no fully green sweep has produced it yet.
+4. ⛔ **Still not attributed, and must not be written up as if it were:** the identify wedge. Not
+   re-measured this block, by the container's deliberate decision.
