@@ -2773,18 +2773,25 @@ PUB readSectorsRaw(start_sector, count, p_buffer) : sectorCount | status
 '' ERROR() carries the reason. Compare the return against count rather than testing it
 '' for zero, or a partial multi-block read reads as a complete one.
 ''
+'' *** A SHORT COUNT NAMES THE SECTORS THAT VALIDATED. *** Those sectors are in your
+'' buffer and each one matched its own data CRC; the sectors from the short count onward
+'' were not delivered. Before v1.8.0 this returned 0 for every failure, which threw away
+'' a count readSectors() had deliberately preserved one level down.
+''
 '' @param start_sector - First sector to read (absolute LBA)
 '' @param count - Number of sectors to read
 '' @param p_buffer - Pointer to buffer (must be count * 512 bytes)
-'' @returns sectorCount - Number of sectors successfully read (0 on failure, see ERROR())
+'' @returns sectorCount - Sectors read and validated; short of count means failure, see ERROR()
 '' @local status - Worker status for this transfer
 
   status := send_command(CMD_READ_SECTORS, start_sector, count, p_buffer, 0)
   if status == SUCCESS
     sectorCount := pb_data0
   else
+    ' FLOOR AT ZERO ON PURPOSE -- see writeSectorsRaw(): send_command's pre-worker exits
+    ' leave their own error code in pb_data0, which read as a count would be negative.
+    sectorCount := pb_data0 #> 0                                                ' the sectors that validated, not a blanket 0
     set_error(status)                                                           ' ERROR() now carries the reason -- E_CRC_ERROR for a data CRC mismatch
-    sectorCount := 0
 
 PUB writeSectorsRaw(start_sector, count, p_buffer) : sectorCount | status
 '' Write multiple consecutive sectors - multi-block write using CMD25.
@@ -10210,8 +10217,14 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
             DEBUG[CH_SECTOR]("  [readSectors] CMD12 R1 error (tolerated, all ", udec_(count), " sectors received)")
           else
             last_cmd18_fail := 3                                                ' Path 3: CMD12 fail, data incomplete
-            DEBUG[CH_SECTOR]("  [readSectors] CMD12 failed - incomplete read, recovering")
-            sectors_read := 0                                                   ' Incomplete data can't be trusted
+            ' *** THE COUNT STANDS, and this branch used to be the one place in the method
+            ' that disagreed. *** The CMD23 arm ten lines up meets the identical situation --
+            ' the stream stopped short -- and says "Leave sectors_read at the count actually
+            ' validated". A failed CMD12 says the STOP command did not go cleanly; it says
+            ' nothing about the sectors already delivered, each of which matched its own data
+            ' CRC before the loop quit. Zeroing here discarded validated sectors and left the
+            ' two arms of one method reporting the same event differently.
+            DEBUG[CH_SECTOR]("  [readSectors] CMD12 failed - incomplete read at ", udec_(sectors_read), " of ", udec_(count), ", recovering")
         else
           pinh(cs)                                                              ' Deselect card
 

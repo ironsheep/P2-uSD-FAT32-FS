@@ -149,12 +149,13 @@ behave alike, and high-speed mode can be left without stranding the card.
 
 ### Breaking Changes
 
-- **`writeSectorsRaw()` reports how many sectors reached the card.** A run that stops
-  early now returns the number of sectors the card accepted and finished writing,
-  rather than zero. **If your program tests this return for zero to detect failure,
-  change it to compare against the count you asked for** — a partial write now returns
-  a positive number. This is what the method's documentation has always told callers
-  to expect, and what `readSectorsRaw()` already did.
+- **`writeSectorsRaw()` and `readSectorsRaw()` report how many sectors reached the card.**
+  A run that stops early now returns the number of sectors transferred — for a write, the
+  sectors the card accepted and finished writing; for a read, the sectors delivered whose
+  data check passed — rather than zero. **If your program tests either return for zero to
+  detect failure, change it to compare against the count you asked for**; a partial
+  transfer now returns a positive number. This is what both methods' documentation has
+  always told callers to expect.
 
 - **`isHighSpeedActive()` reports the card's mode, not a clock threshold.** It
   previously answered `TRUE` only at 50 MHz or above. The SPI clock is
