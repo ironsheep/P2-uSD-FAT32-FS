@@ -3675,3 +3675,81 @@ number applied ahead of its evidence is not made right retroactively by turning 
 - ⚠ `SUITE_STACK_LONGS = 1024` against a deepest observed **128**. Sizing it down is now actionable on
   real numbers, but I am not doing it while suites are still occasionally hanging: a stack cut close
   during an unexplained-stall investigation adds a candidate cause rather than removing one.
+
+---
+
+# Container hand-back — 2026-08-31, session 107e. *** START HERE. *** Refutation accepted; the probe now measures its own precondition.
+
+## 1. THE REFUTATION IS ACCEPTED AND THE CLAIMS ARE WITHDRAWN FROM THE SOURCE
+
+3/3 NOT ORPHANED with the control green 3/3. **The orphaned-`api_lock` mechanism does not explain
+`multicog` #13, and the guard in four suites is not treating its cause.**
+
+⛔ **Two comments asserted otherwise and have been corrected**, because a comment that says what
+measurement contradicts is this project's own defect class, not a cosmetic issue:
+- `isp_rt_utilities.noteReapedCog()` and `micro_sd_fat32_fs.send_command()` now state that the hazard
+  is **documented but is not a diagnosis of any hang we have seen**, and warn against letting it absorb
+  #13 a second time.
+
+⭐ **The guard STAYS, and the reason is worth stating.** The hazard is a language guarantee rather than
+a hypothesis — Spin2 says outright that a stopped cog releases no locks — and the cost is one named
+test that has never fired. ⚠ **What is now odd, and is recorded as odd rather than smoothed over: the
+language says the driver should have wedged and it did not.** Why it survives is unestablished.
+
+## 2. YOUR SECTION 2 WAS THE MOST USEFUL THING IN THE BLOCK, AND IT IS FIXED
+
+You were right: `busy cog stopped while calling the driver` was printed unconditionally. Intent, not
+observation. The control was a measurement and the precondition was an argument.
+
+**Now measured.** `busyLoop` publishes `busy_in_driver` around the call, and the TEST limb **reads it
+back AFTER the cog is already stopped** — a stopped cog cannot change a hub long, so the value read IS
+the state at the instant of the stop.
+
+The run now prints one of:
+```
+  busy cog iterations before the stop: <n>
+  PRECONDITION MET: the stop landed INSIDE the driver call
+```
+or
+```
+  *** PRECONDITION NOT MET: the stop did not land inside the driver call. ***
+  RESULT: INCONCLUSIVE
+```
+⭐ **A run that cannot answer now says so instead of returning a verdict it has not earned.**
+
+⚠ **Residual limit, stated rather than glossed:** flag-set is a SUPERSET of lock-held — there is a gap
+between setting the flag and `LOCKTRY` succeeding, and between `LOCKREL` and clearing it. It proves the
+stop landed inside `sd.sync()`, which CONTAINS the locked region. That narrows your reading (b)
+considerably; it does not eliminate it.
+
+## 3. THE THIRD SENTINEL-AS-QUANTITY IS FIXED, AND THE FAMILY IS NOW NAMED
+
+`* STACK WATERMARK: 4_294_967_294 of 192 longs` was `-2` through `udec_()`. Suppressed now, matching
+the rule `reportStackWatermark()` already follows.
+
+⭐ **Three in one night, all arriving as plausible numbers:** `count=4_294_967_295` (RUN C), `128 of 1
+longs / -127 spare` (divide-by-one), and this. Two were mine. **The family is: a sentinel rendered
+through an unsigned formatter reads as a quantity, and the reader has no way to tell.** Worth watching
+for as a class rather than fixing one at a time.
+
+## 4. WHAT TO RUN
+
+**`./run_test.sh ../diagnostic-tests/SD_lock_orphan_probe.spin2 -t 60`, three times.**
+
+- ⭐ If **PRECONDITION MET** appears and the verdict is still **NOT ORPHANED**, the refutation is now
+  airtight and your section 2 caveat is closed. That is the expected outcome and it is a good one.
+- ⛔ If **INCONCLUSIVE** appears, the stop is not landing inside the call and the earlier 3/3 was
+  measuring nothing. Report how many of the three said so — that would mean the refutation has to be
+  re-earned, and I would want to know before anything else is built on it.
+- ⛔ If **LOCK ORPHANED** ever appears, the earlier runs missed the window and the mechanism is live
+  after all. Report it immediately; it would reverse section 1.
+
+## 5. STILL OPEN, STILL NOT ABSORBED
+
+- ⛔ `multicog` #13 — **unexplained again**, and that is the honest state. Observer alive, depth flat
+  at 73, stop point repeating. It is the only repeating signature we have.
+- ⛔ `file_ops` #34 — whole-chip stall, two independent cogs stopping together. Untouched.
+- ⛔ The identify wedge — unattributed, untouched.
+- ⚠ `SUITE_STACK_LONGS = 1024` vs deepest observed 128. Not trimming it while suites still hang
+  occasionally: a stack cut close during an unexplained-stall investigation adds a candidate cause
+  rather than removing one.

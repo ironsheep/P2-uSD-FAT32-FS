@@ -80,7 +80,22 @@ DAT
     probe_done      LONG    0           ' Probe cog sets this after its driver call returns
     probe_status    LONG    0
 
-PUB main() | busyCog, probeCog, savedDepth, savedSize
+    ' *** THE PRECONDITION, MEASURED RATHER THAN ARGUED. ***
+    ' The first version of this vehicle stopped the victim wherever it happened to be and
+    ' printed "busy cog stopped while calling the driver" unconditionally -- a statement of
+    ' intent, not an observation. The bench caught it: NOT ORPHANED then had two readings,
+    ' the mechanism being wrong OR every stop having missed the locked window, and nothing
+    ' in the run could tell them apart. The control was a measurement; the precondition was
+    ' an argument.
+    '
+    ' busy_in_driver is set immediately before the driver call and cleared immediately
+    ' after, and the TEST limb reads it BACK AFTER THE COG IS ALREADY STOPPED -- at which
+    ' point the victim can no longer change it, so the value read IS the value at the
+    ' instant of the stop.
+    busy_in_driver  LONG    0
+    busy_iters      LONG    0
+
+PUB main() | busyCog, probeCog, savedDepth, savedSize, stoppedInDriver
 
     debug(" ")
     debug("=== SD_lock_orphan_probe: does cogstop inside send_command orphan api_lock? ===")
@@ -132,7 +147,15 @@ PUB main() | busyCog, probeCog, savedDepth, savedSize
     ' ---------------------------------------------------------------------------------
     debug(" ")
     debug("--- TEST: stop a cog INSIDE send_command, then probe ---")
-    debug("* STACK WATERMARK: ", udec_(savedDepth), " of ", udec_(savedSize), " longs")
+    ' Suppress rather than print a sentinel as a quantity. -1 means the worker never ran
+    ' and -2 means this build carries no instrumentation; udec_() renders the latter as
+    ' 4_294_967_294, which reads as a plausible enormous stack. That is the same family as
+    ' RUN C's count=4_294_967_295 and the 128-of-1 divide-by-one: a sentinel wearing a
+    ' quantity's clothes. reportStackWatermark() already suppresses these; so does this.
+    if savedDepth < 0
+        debug("  (no stack watermark: reportStackDepth returned ", sdec_(savedDepth), ")")
+    else
+        debug("* STACK WATERMARK: ", udec_(savedDepth), " of ", udec_(savedSize), " longs")
 
     busy_running := 0
     busy_stop    := 0
@@ -144,11 +167,28 @@ PUB main() | busyCog, probeCog, savedDepth, savedSize
         return
     waitUntil(@busy_running, PROBE_MS)
 
-    ' It is looping through send_command, so nearly all of its time is spent holding
-    ' api_lock. Stop it where it stands -- exactly what the four suites' reap does.
     waitms(BUSY_SPIN_MS)
-    cogstop(busyCog)
-    debug("  busy cog stopped while calling the driver")
+
+    ' Wait for the victim to be INSIDE the driver call, then stop it there. Bounded, so a
+    ' victim that never enters the window is reported rather than waited on forever.
+    stoppedInDriver := 0
+    if waitUntil(@busy_in_driver, PROBE_MS) <> 0
+        cogstop(busyCog)
+        ' Read it back AFTER the stop. A stopped cog cannot change a hub long, so this is
+        ' the state at the instant of the stop rather than a guess about it.
+        stoppedInDriver := busy_in_driver
+
+    debug("  busy cog iterations before the stop: ", udec_(busy_iters))
+    if stoppedInDriver <> 0
+        debug("  PRECONDITION MET: the stop landed INSIDE the driver call")
+    else
+        cogstop(busyCog)
+        debug("  *** PRECONDITION NOT MET: the stop did not land inside the driver call. ***")
+        debug("  *** This run cannot answer the question. Re-run. ***")
+        debug("  RESULT: INCONCLUSIVE")
+        debug(" ")
+        debug("END_SESSION")
+        return
 
     if runProbe() <> 0
         debug("  probe COMPLETED (status=", sdec_(probe_status), ")")
@@ -196,7 +236,10 @@ PRI busyLoop()
     repeat
         if busy_stop <> 0
             quit
+        busy_in_driver := 1                             ' Window opens BEFORE the call
         sd.sync()
+        busy_in_driver := 0                             ' and closes only after it returns
+        busy_iters++
     busy_idle := 1                                      ' Left the driver cleanly -- safe to stop
 
 PRI waitUntil(pFlag, timeoutMs) : bSet | elapsed, started
