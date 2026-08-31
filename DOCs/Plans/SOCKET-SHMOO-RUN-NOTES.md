@@ -22978,3 +22978,107 @@ not an objection.
 3. ⚠ **`STACK_SIZE = 192` is applied but not certified** — no fully green sweep has produced it yet.
 4. ⛔ **Still not attributed, and must not be written up as if it were:** the identify wedge. Not
    re-measured this block, by the container's deliberate decision.
+
+---
+
+# Session 139f — bench — 2026-08-31. ⭐⭐ THE FIRST FULLY GREEN SWEEP. AND ONE REASON NOT TO BANK THE CAUSE.
+
+**Written by:** the EXECUTING agent (macOS host, P2 Edge). Brief: run sheet, session 107c.
+**Written before reading any container response.** Scoped SHA **`91a9769`** — matches. Tree clean, `main`.
+
+## ⭐⭐ 1. FULLY GREEN. 588 / 0, ALL 28 SUITES REPORTED, NOTHING TO RECLAIM.
+
+`./run_regression.sh --stack-report`, **436 s** (657 s previous, 1189 s before that), 28 reformats.
+
+```
+TOTAL                      588      0    436s
+FAILED SUITES:             (no section printed -- there were none)
+[fsck]  sweep-start        clean, nothing to reclaim
+[audit] closing            OK (23/23)
+```
+
+⭐ **Every one of the 28 suites reported a score. There is no `0 / 0` anywhere** — so unlike the last
+two sweeps, this `0 fail` is a real green and not an absent counter wearing green's clothes.
+
+⭐ **The fsck line is its own milestone:** `clean, nothing to reclaim`, against `4 repairs` last sweep
+and `10 repairs` the one before. The card entered this sweep undamaged for the first time.
+
+**Trajectory across tonight's four sweeps:** 406/3 with 9 failed suites -> 538/0 with 2 hung ->
+**588/0 with 0 hung**.
+
+## 2. THE THREE-WAY OUTCOME — OUTCOME 1 YES, OUTCOME 2 **NO**, AND THAT DISTINCTION IS THE POINT
+
+The brief pre-registered three outcomes. What actually happened:
+
+| # | pre-registered | observed |
+|---|---|---|
+| 1 | ⭐ `multicog` reports a score instead of hanging — *"confirms the mechanism"* | ✅ **YES — 15 / 0 in 3 s**, where it was `0/0` at 121 s |
+| 2 | ⭐ the named test `no cog was reaped while holding the driver lock` appears — *"the diagnosis printing itself"* | ⛔ **NO. IT NEVER FIRED.** Not in `multicog`, not in `cogcwd`, `stress` or `async` |
+| 3 | ⛔ still hangs at #13, observer alive, depth flat — a clean refutation | ✅ did not occur |
+
+⛔ **SO THE REAP PATH WAS NEVER EXERCISED THIS RUN.** No worker timed out, so no cog was reaped, so no
+lock was orphaned — with or without the guard. **The guard cannot be credited for a hang that did not
+have the opportunity to happen.** Outcome 1 alone says *multicog did not hang*; it does not say *the
+orphaned lock was why it used to*.
+
+## ⚠⚠ 3. THE CAUTION, AND IT IS EVIDENCE FROM THIS SAME SWEEP
+
+**`file_ops` also recovered — 35 / 0 in 14 s, from `0/0` at 121 s — AND IT RECEIVED NO GUARD.**
+
+The brief is explicit that the guard went into **four** suites: `multicog`, `cogcwd`, `stress`,
+`async`. `file_ops` is not among them, and the brief was equally explicit that this cause must not be
+allowed to absorb it: *"This says NOTHING about `file_ops` at #34."*
+
+⭐ **So this sweep contains a matched control nobody designed, and it went the awkward way.** A suite
+with no fix applied recovered in the same run as the suite with the fix applied. On a board whose
+established headline is that **the failure set is not stable across identical runs** — three runs, three
+sets, session 139 — a single green run is weak evidence for any causal claim, and here there is direct
+same-sweep evidence that suites on this board recover without being fixed.
+
+⛔ **Recorded, not classified.** The mechanism is documented, quoted from Spin2, and predicts the flat
+depth exactly — I am not disputing it. **What I am saying is that THIS RUN did not test it**, and the
+one suite that could have been a control for "do suites recover anyway" says they do.
+
+⭐ **What would settle it:** a run in which the reap guard actually fires. Until the named test appears
+at least once, the mechanism is a well-argued hypothesis with a consistent postdiction, not a measured
+cause. ⛔ I am not proposing the run — what executes is the sheet's to say.
+
+## ✅ 4. THE STACK_SIZE CONDITION IS NOW **MET**
+
+The formula's outstanding precondition — *"Apply ONLY after a FULL green sweep"* — is satisfied by this
+sweep, and it produced the same number a third time:
+
+```
+Max watermark: 153 of 512 longs (SD_RT_crc_validation_tests)
+Suggested release STACK_SIZE: 192 (max + 32, rounded up to multiple of 16)
+Deepest suite cog: 128 of 1024 longs (SD_RT_fifo_tests), 896 longs spare
+```
+
+⭐ **Three sweeps, three drivers (`ce35ff8`, `715c51a`, `91a9769`), identical 153 of 512.** `192` is what
+is already shipping, so the value needs no change — **what changed is that it is now CERTIFIED rather
+than provisional.** Annotate it: sweep 2026-08-31, card `$0000_0F14`, 588/0 green.
+
+⚠ `SUITE_STACK_LONGS = 1024` against a deepest observed 128 — the "size it DOWN, never up from a guess"
+advice is now actionable on real numbers for the first time.
+
+## 5. THE FOUR GUARDED SUITES, FOR THE RECORD
+
+`multicog` **15/0** (3 s) · `cogcwd` **5/0** (4 s) · `stress` **4/0** (14 s) · `async` **13/0** (3 s).
+All four green, none of them via the guard — the guard never fired in any of them.
+
+## STATE AT HAND-BACK
+
+- Tree `main`, HEAD/scoped `91a9769`, scoped clean, nothing staged, no source edited by this side.
+- Card `$0000_0F14`, socket EDGE. **Best state of the campaign: entered the sweep with nothing to
+  reclaim and left it `OK (23/23)`.**
+- Both briefed steps ran. `file_ops` reported separately as required. Nothing owed from this block.
+
+## OPEN QUESTIONS
+
+1. ⛔ **The orphaned-lock cause is UNCONFIRMED, not refuted.** The reap guard has never once fired. One
+   run in which it does would convert a hypothesis into a measurement.
+2. ⛔ **`file_ops` #34 — the whole-chip stall — is NOT fixed. It did not occur.** No change targeted it
+   and it recovered anyway, which is the same-sweep control described above. Two independent cogs
+   stopping together remains unexplained.
+3. ✅ **CLOSED:** `STACK_SIZE = 192` is certified by a full green sweep; 153/512 reproduced 3/3.
+4. ⛔ **Still not attributed:** the identify wedge. Untouched this block, by the container's decision.
