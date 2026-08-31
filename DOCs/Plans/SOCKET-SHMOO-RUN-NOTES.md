@@ -23182,3 +23182,90 @@ corruption look like a small failure count.
    stopping together.
 4. ⛔ **The identify wedge — unattributed, untouched.**
 5. ✅ **CLOSED:** `STACK_SIZE = 192`, certified.
+
+---
+
+# Session 139h — bench — 2026-08-31. PRECONDITION MET 3/3. THE REFUTATION IS EARNED, AND IT LEAVES A SHARPER QUESTION.
+
+**Written by:** the EXECUTING agent (macOS host, P2 Edge). Brief: run sheet, session 107e.
+**Written before reading any container response.** Scoped SHA **`d20908d`** — matches. Tree clean, `main`.
+
+## ⭐ 1. THE EXPECTED-AND-GOOD OUTCOME, 3/3
+
+| run | CONTROL | precondition | iterations before the stop | verdict |
+|---|---|---|---|---|
+| 1 | ✅ COMPLETED (status=0) | ✅ **MET** | 20 | **NOT ORPHANED** |
+| 2 | ✅ COMPLETED (status=0) | ✅ **MET** | 20 | **NOT ORPHANED** |
+| 3 | ✅ COMPLETED (status=0) | ✅ **MET** | 21 | **NOT ORPHANED** |
+
+`PRECONDITION MET: the stop landed INSIDE the driver call` in all three. **No `INCONCLUSIVE`, no
+`LOCK ORPHANED`.** ⭐ **My section-2 caveat is closed: the refutation is now earned rather than
+argued.** The precondition has a measurement, exactly as the control does.
+
+⭐ The iteration counts (20, 20, 21) are consistent and non-trivial — the busy cog completed twenty
+full driver round-trips before being stopped, so the loop was genuinely hammering the driver and the
+stop had a large locked window to land in.
+
+## ✅ 2. THE THIRD SENTINEL IS PROPERLY FIXED — VERIFIED, NOT ASSUMED
+
+`grep -c 'STACK WATERMARK'` = **0**; `grep -c '4_294_967'` = **0**. In place of the old
+`* STACK WATERMARK: 4_294_967_294 of 192 longs` the run now prints:
+
+```
+  (no stack watermark: reportStackDepth returned -2)
+```
+
+⭐ **That is the better fix — it says what happened instead of suppressing silently**, so a reader
+learns the build is uninstrumented rather than just seeing an absent line. The sentinel-as-quantity
+family is named and all three instances are closed.
+
+## ⭐⭐ 3. THE ODDITY IS NOW SHARP, AND I CHECKED THE OBVIOUS BENIGN EXPLANATION — IT DOES NOT HOLD
+
+The container recorded, honestly, that *"the language says the driver should have wedged and it did not.
+Why it survives is unestablished."* **With the precondition measured, that is no longer explicable as
+"the stop probably missed."**
+
+The residual named in the brief is that flag-set is a **superset** of lock-held. The most obvious way
+that gap could swallow the whole result is if `sync()` sometimes returns without ever entering the
+locked region. **It cannot** — `micro_sd_fat32_fs.spin2:1795`:
+
+```spin2
+PUB sync() : status
+  status := send_command(CMD_SYNC, 0, 0, 0, 0)      ' unconditional -- no early return above it
+```
+
+**`sync()` has no short-circuit.** Every iteration enters `send_command`, which holds `api_lock` across
+`LOCKTRY` -> mailbox -> `WAITATN` -> `LOCKREL`, and the `WAITATN` covers real card I/O that dominates
+the loop body. So across 60+ measured iterations in three runs, the stop landing **outside** the
+locked region every single time is not a comfortable explanation.
+
+⛔ **So the standing facts are in tension and I cannot resolve them from here:**
+- Spin2 states a stopped cog releases no locks — a language guarantee, not a hypothesis.
+- A cog was stopped inside `send_command`, measured, 3/3.
+- The driver kept working, 3/3, and a later call from a third cog completed with `status=0`.
+
+**Candidate readings, offered rather than chosen** — this is the authoring side's to rule on:
+(a) the stop still lands in the narrow window between setting the flag and `LOCKTRY` succeeding, or
+between `LOCKREL` and clearing it — the brief's residual, now needing to hold 3/3 against a
+WAITATN-dominated loop; (b) the later probe call does not actually contend for `api_lock`; (c) the
+lock is released or recovered by something not yet identified; (d) `LOCKREL`/`LOCKTRY` semantics differ
+from the assumption. ⛔ **I have no measurement that separates these and am not proposing one — what
+runs is the sheet's to say.** ⭐ **What would separate (a) and (b) cheaply is reading the lock state
+itself after the stop, rather than inferring it from whether a later call succeeded.**
+
+## STATE AT HAND-BACK
+
+- Tree `main`, HEAD/scoped `d20908d`, scoped clean, nothing staged, no source edited by this side.
+- Card `$0000_0F14`, socket EDGE, **untouched by this block** — the probe writes nothing and formats
+  nothing. Card state remains as the 588/0 green sweep left it: `OK (23/23)`.
+- Briefed step ran 3× as asked. Nothing owed.
+
+## OPEN QUESTIONS
+
+1. ⭐ **NEW AND SHARP:** why does the driver survive a cog stopped inside `send_command` when the
+   language says the lock is never released? Section 3. This replaces the old "the stop probably
+   missed" answer, which the measurement has removed.
+2. ⛔ **`multicog` #13 — still unexplained**, and still the only repeating signature we have.
+3. ⛔ **`file_ops` #34 — whole-chip stall, untouched.**
+4. ⛔ **The identify wedge — unattributed, untouched.**
+5. ✅ **CLOSED:** the precondition caveat; the sentinel-as-quantity family (3/3); `STACK_SIZE = 192`.
