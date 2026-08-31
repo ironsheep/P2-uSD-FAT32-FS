@@ -723,6 +723,48 @@ If CID or CSD reads fail (rare but possible on marginal cards), the driver uses 
 
 Multi-sector operations are significantly faster than single-sector loops because they eliminate per-sector command overhead and allow the card's internal controller to optimize flash writes for sequential access.
 
+#### Stopping a multi-block write: `$FD` normally, CMD12 on an error
+
+Step 3 above is the **normal** termination. The error path is different, and the
+specification's wording around it has been misread twice, so the reasoning is recorded
+here rather than left in a code comment.
+
+Three passages appear to be in tension, and are not:
+
+| passage | what it actually governs |
+|---|---|
+| §7.2.4 — *"the stop transmission will be done by sending 'Stop Tran' token…"* | **normal** termination. Its *next* sentence handles the error case and names ACMD22 |
+| Table 7-4 note 2 — *"…whether the pre-erase (ACMD23) feature is used or not"* | the **pre-erase feature**. It is a note on the ACMD23 row and says nothing about errors |
+| §7.3.3.1 — *"In case of any error (CRC or Write Error)… the host **shall** stop the data transmission using CMD12"* | the **error** case |
+
+**The "whether…or not" clause is the trap.** Read as "regardless of error" it manufactures
+a contradiction between §7.2.4 and §7.3.3.1, and two separate readings duly concluded the
+specification contradicts itself and picked a side. It qualifies pre-erase. Once that is
+seen there is nothing to adjudicate: **Stop Tran terminates a normal multi-block write,
+CMD12 terminates one that failed.**
+
+`writeSectors()` classifies its exits into four paths, and three are already correct:
+path 0 (full success) and path 2 (a block cleanly rejected by its data-response token)
+send `$FD`; paths 1 (no data response) and 3 (card stuck busy) deliberately send no stop
+token at all, because the card's state is unknown or busy and `$FD` against either is
+undefined — they go straight to recovery.
+
+⚠ **Path 2 is the divergence, and it is scheduled rather than fixed.** A cleanly rejected
+block *is* an error, so §7.3.3.1 applies and CMD12 is owed; the driver sends `$FD`, and the
+comment at that site cites §7.3.3.1 as its authority for doing so. **Approved for change by
+Stephen, 2026-08-31; tracked as punch-list item (m).** Until it lands, this section
+describes `$FD` on path 2 because that is what the code does.
+
+**Why it matters, and how much.** On a card implementing §7.3.3.1 literally the CMD25 state
+machine is never terminated, so the busy wait and CMD13 that follow run against a card
+still in receive-data state — where a data byte can be latched as an R1. That is the same
+bus-desync class already fixed on the read side.
+
+⛔ **But no card of ours has ever been observed to do this.** It is a conformance argument
+from a document read, and the verdict flipped three times before settling. It is recorded
+at that weight deliberately: a reading that *explains* the apparent contradiction is worth
+more than one that declares a winner, but it is still a reading.
+
 ## CRC-16 Validation
 
 The driver validates data integrity using CRC-16-CCITT on every sector transfer:
