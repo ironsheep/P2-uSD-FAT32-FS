@@ -386,9 +386,21 @@ CMD13 in order to get the cause of the write problem"*) and `:27656` recommends 
 the next command meets a still-programming card and is rejected — surfacing as a spurious failure
 attributed to an unrelated later operation.**
 
-**R4 — the `$FD`-vs-CMD12 divergence on the error path.** See the retraction in §5 item 6. The spec
-contradicts itself inside section 7; the driver follows `:27662`/`:28811` and not `:29047`'s
-*"shall… CMD12"*. **A decision is owed.**
+**R4 — the `$FD`-vs-CMD12 divergence on the error path.** See the retraction in §5 item 6, **and then
+the correction below, which supersedes both.**
+
+⛔ **SUPERSEDED 2026-08-31 — THE "INCONSISTENCY" IS A MISREADING, AND THE SPEC IS CONSISTENT.**
+`:27662` (7.2.4) describes **normal** termination, and its next sentence handles the error case by
+naming **ACMD22**. `:28811` (Table 7-4 note 2) reads *"whether the pre-erase (ACMD23) feature is used
+or not"* — **that clause qualifies pre-erase**, not error state, and the note sits on the ACMD23 row.
+Neither citation speaks to the error path. `:29047` (7.3.3.1) does, and says **shall… CMD12**.
+
+So there is no contradiction to adjudicate: **Stop Tran for normal termination, CMD12 for the error
+case.** The driver diverges on one path only — `writeSectors()`'s `failure_path := 2`, whose comment
+cites 7.3.3.1 as its authority for doing the opposite of what 7.3.3.1 says.
+
+**Fix approved by Stephen 2026-08-31**, on the explicit understanding that this is a conformance
+argument with **no card behind it** and a verdict that has flipped three times on re-reading alone.
 
 **R5 — `recoverToIdle()`'s success criterion is unmeasurable** (`:10440`). It sends **no commands
 at all** — 80 to 240 clocks with CS high, then `pinr(miso)`. The code documents the flaw itself at
