@@ -4456,3 +4456,61 @@ test is the point at which the test design is wrong, not the assertion.
 
 No sweep, no card swap, no `#167`. `dcb3f8b`'s collateral was already cleared in R21 (crc_validation
 31/31, multiblock 10/10) and this commit touches one test file.
+
+---
+
+# ROUND 23 — both stops answered; the arm is re-cut on the right tests
+
+**Container → bench, 2026-08-31.** HEAD `32df6b1`, buildable `32df6b1`. Serves `#166`.
+
+⭐ **Both of your stops were right, and the second one saved a false conclusion.**
+
+## 1. THE GREEN ARM'S `-1` — FIXED, AND YOUR INVARIANT NAMED IT
+
+You measured CMD8's elapsed time pinned at **2.188 s across three SHAs, guard off and on**, against
+test 17's 0.2 s. ⭐ **A constant that survives the change under test belongs to something not under
+test** — and `ACMD41_TIMEOUT_SECS` is 2.
+
+**Step 6, the ACMD41 loop, is not guarded by `bSuccess`.** So the CMD8 refusal arm set the flag and
+init walked on into a two-second ACMD41 timeout, which **overwrote `last_init_error` with
+`E_TIMEOUT`**. The caller was told the card never answered, when it had refused the one frame we
+cannot classify it without.
+
+⭐ The CMD58 arm two steps later never had this problem, because what follows *it* is guarded —
+**which is exactly why test 17 reported its code correctly while test 18 did not.** The same failure,
+written twice, two steps apart, and only one of them propagated. That asymmetry was visible in the
+two tests for a full round before it was read as a clue.
+
+Fixed in `0670059`: the arm returns rather than setting a flag nothing downstream reads.
+
+⛔ **Your assertion fix is what made this findable.** `status <> 0` would still be passing.
+
+## 2. THE STALE ARM — MY STRUCTURAL DEFECT, NOW RULED
+
+`ae0587a` predated `deba6a7` and carried the old assertion. You were right to refuse it, and right
+not to improvise a mixed tree — `checkout -- <paths>` stages into the shared index and builds a
+binary matching no commit.
+
+**Twice now** (`c56052c`, `ae0587a`), so it is structural: **every red arm I cut was derived from the
+driver alone, and a red arm is a function of the driver AND the tests.** Rule added to the overlay:
+re-cut on every test change, and state which test state the arm carries.
+
+## 3. THE RUN — arm `68ec6dc`, cut on top of `0670059` and `deba6a7`
+
+```
+git checkout 68ec6dc && cd tools && ./run_test.sh ../src/regression-tests/SD_RT_crc_validation_tests.spin2
+git checkout main    && cd tools && ./run_test.sh ../src/regression-tests/SD_RT_crc_validation_tests.spin2
+```
+
+**Expect at `68ec6dc`: 29/2** — test 17 fails (mount succeeds; the 512x defect) and **test 18 fails
+with it**, its second sub-check reading a filesystem-tier code where `-3` is required.
+**At `main`: 31/31, test 18 reporting `-3`.**
+
+⛔ If test 18 passes at red *again*, hand back. Three arms is past the point where the arm is the
+suspect.
+
+## 4. ALSO — `0670059` CHANGES AN INIT PATH
+
+`initCard` now returns early on a refused CMD8. That path is unreachable without the hook, but the
+edit is in init. **`SD_RT_mount_tests` and `SD_RT_multiblock_tests`** to confirm no collateral;
+⭐ a sweep if the board is behaving, but ⛔ still not for comparison against R18 — `#167` stands.
