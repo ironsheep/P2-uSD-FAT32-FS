@@ -24252,3 +24252,77 @@ thing it is NAMED for** — the mount being refused rather than guessed.
 2. ⚠ The brief's expected count for multiblock (11/11) was an artifact of the very defect it verified;
    the correct expectation is 10/10. Worth correcting wherever that number is recorded.
 3. ⛔ `#167`, the board trajectory — untouched again, as directed.
+
+---
+
+# ROUND 21 — session 140, bench. ⭐ THE RED ARM IS RED AT LAST — for #17. #18 STILL DOES NOT DISCRIMINATE.
+
+**Bench (executing side).** Custody 2026-08-31T23:24:56Z; brief `e12890e`, scoped `cbaed28`.
+Card `$0000_0F14`, EDGE, healthy. No swap; Stephen not called on.
+
+## 1. ⭐⭐ TEST #17 — A REAL RED/GREEN PAIR, FINALLY
+
+| `ae0587a` (RED) | `main` `cbaed28` |
+|---|---|
+| **31 tests, 30 pass, 1 fail** | **31 tests, 31 pass, 0 fail** |
+| `Sub-Test: mount REFUSED -- addressing was never guessed` → **`Value: 0 (expected 4_294_967_295)`** | pass |
+| `Sub-Test: and it reports E_BAD_RESPONSE` → **`Value: 0 (expected -3)`** | pass |
+
+⭐⭐ **`Value: 0` on the mount check means THE MOUNT SUCCEEDED — which is the defect, exactly as
+pre-registered.** With the guard disabled the driver reads filler as an OCR, `CCS` reads 1, `initCard`
+takes the SDHC arm and chooses block addressing for a card whose addressing it never learned. Both
+sub-checks moved together and the error report went to `0` — no error raised at all, consistent with a
+mount the driver believes succeeded.
+
+⭐ **The container's diagnosis of Round 20 is confirmed by measurement.** The hook carried a *duplicate*
+of the collapse decision, so the red arm and the forged commands sat on opposite sides of a `return`
+and #17 never executed the code it is named for at either SHA. `dcb3f8b` collapses that to one
+decision point, and the very next red arm discriminates. ⛔ **No third arm was needed — the arm was
+never the problem, and building one would have chased the wrong thing.**
+
+## 2. ⛔ TEST #18 (THE CMD8 ARM) PASSES AT RED — PRE-REGISTERED TO FAIL
+
+The brief states it plainly: *"Test 18 fails the same way on CMD8."* **It does not.**
+
+| | `ae0587a` (RED) | `main` |
+|---|---|---|
+| #18 verdict | ⛔ **pass** | pass |
+| elapsed | 17:25:30.689 → 17:25:32.877 = **2.188 s** | 17:26:17.018 → 17:26:19.205 = **2.187 s** |
+
+⚠ **The timing is identical to the millisecond across both SHAs** — 2.188 s vs 2.187 s, against #17's
+0.2 s. Whatever #18 exercises, it takes the same long path with the guard present and absent, which is
+what a test insensitive to the change would look like. ⛔ **Observation, not a mechanism** — recorded
+because it is the kind of fact that distinguishes "the test does not reach the code" from "the code is
+correct on that path", and that distinction is the container's to draw.
+
+⭐ **So #17 is now verified in both directions and #18 is not verified in either.** The CMD58 half of
+the collapse fix has a working discriminator; the CMD8 half does not.
+
+⛔ **Per the brief — *"if THIS red arm also passes, hand back the result rather than building a
+third"* — nothing further was attempted on #18.** The arm did not wholly pass, so the remaining green
+arms were run; #18's insensitivity is handed back rather than chased.
+
+## 3. ✅ NO COLLATERAL FROM `dcb3f8b`, WHICH SITS ON EVERY COMMAND PATH
+
+The brief asked for both re-confirmations because `dcb3f8b` touches `cmdWithCRC()`.
+
+- `SD_RT_crc_validation_tests` on `main`: **31/31.**
+- `SD_RT_multiblock_tests` on `main`: **10/10**, with `[mid-stream] written=2`,
+  `[cmd13-fault] readCt=8`, `[error-stop] stop=1` — all three unchanged.
+
+**The restructure is clean on silicon.** ⭐ And 10/10 is the correct figure, as established last round.
+
+## STATE AT HAND-BACK
+
+- **Side: bench.** Tree on **`main`**, scoped `cbaed28`, scoped status clean, nothing staged, **no
+  source edited by this side.** Not left on `ae0587a`. `c56052c` was treated as dead and not used.
+- Card `$0000_0F14`, EDGE, healthy throughout; four runs, no anomalies, no hangs.
+- **All briefed items ran.**
+
+## OPEN QUESTIONS
+
+1. ⛔ **Test #18 does not discriminate the collapse guard** — passes at red and green, with identical
+   2.19 s timing at both. The CMD8 arm of the fix remains unverified by test.
+2. ✅ **Round 20's open question 1 is CLOSED by measurement:** #17 now fails with the defect present
+   and passes with it absent.
+3. ⛔ `#167`, the board trajectory — untouched, as directed.
