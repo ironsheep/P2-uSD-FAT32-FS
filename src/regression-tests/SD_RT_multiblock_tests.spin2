@@ -247,6 +247,12 @@ PRI runTests() | result, cardSectors
     utils.startTestGroup(@"CMD18 Post-Transfer Status")
     testCmd18Cmd13Fault()
 
+    ' ========================================
+    ' TEST 10: an ERROR stops a CMD25 with CMD12, not with the $FD token
+    ' ========================================
+    utils.startTestGroup(@"CMD25 Error-Path Stop")
+    testCmd25ErrorStopUsesCmd12()
+
     ' Report stack depth while worker cog is still running
 #ifdef SD_INCLUDE_STACK_CHECK
     debug(" ")
@@ -634,6 +640,59 @@ PRI testCmd25MidStreamRejection() | written, errCount, sector, idx, nonce, repor
     ' short count and then affirmatively reported the operation as fine, which is precisely
     ' what the shipped error guide tells a caller to consult on a short count. Asserting the
     ' count alone would not have found it.
+    utils.evaluateSubBool(reportedErr <> 0, @"ERROR() does NOT report success", true)
+    utils.showSubTestResults()
+
+PRI testCmd25ErrorStopUsesCmd12() | sector, idx, written, errCount, reportedErr, stopUsed, nonce
+' A multi-block write that ENDED IN AN ERROR must be stopped with CMD12, not with $FD.
+'
+' *** THE SPEC SAYS THIS IN A PLACE THE DRIVER USED TO CITE WHILE DOING THE OPPOSITE. ***
+' Spec 7.3.3.1: "In case of any error (CRC or Write Error) during Write Multiple Block
+' operation, the host SHALL stop the data transmission using CMD12." The $FD Stop Tran
+' token belongs to NORMAL termination (7.2.4). The two were long read as contradicting
+' each other, because Table 7-4 note 2's "whether the pre-erase (ACMD23) feature is used
+' or not" was taken to mean "regardless of error" -- it qualifies pre-erase.
+'
+' *** WHAT WOULD GO WRONG, AND WHY THE COUNT CANNOT DETECT IT. *** On a card implementing
+' 7.3.3.1 literally the CMD25 state machine is never terminated, so the busy wait and CMD13
+' that follow run against a card still in receive-data state, where a data byte can be
+' latched as an R1. The blocks already accepted are unaffected -- so `written` is IDENTICAL
+' whichever stop was sent, and asserting the count could never see this. The mechanism had
+' to become observable before it could be tested; getLastCMD25Stop() exists for that.
+'
+' @local sector - Base sector for the transfer
+' @local idx - Buffer fill loop variable
+' @local written - Blocks writeSectorsRaw reports as written
+' @local errCount - Injection counter, the precondition
+' @local reportedErr - ERROR() immediately after the failed write
+' @local stopUsed - getLastCMD25Stop(): which mechanism terminated the transfer
+' @local nonce - Per-run byte mixed into the pattern
+
+    utils.startTest(@"An error stops the write with CMD12, not the $FD token")
+    utils.setCheckCountPerTest(4)
+
+    sector := TEST_SECTOR_BASE + 56
+    nonce := utils.perRunNonce()
+    repeat idx from 0 to (SMALL_COUNT * sd.SECTOR_SIZE) - 1
+        write_buf[idx] := ((idx / sd.SECTOR_SIZE) * 23 + (idx // sd.SECTOR_SIZE) + $90 + nonce) & $FF
+
+    ' Reject the THIRD block of four, exactly as the mid-stream rejection test does: blocks
+    ' 1 and 2 are accepted normally, so the transfer ends in a REJECTION rather than at its
+    ' natural end, which is the condition 7.3.3.1 governs.
+    sd.clearTestErrors()
+    sd.setTestForceDataResponseAfter(sd.DATA_CRC_ERROR, 3)
+    written := sd.writeSectorsRaw(sector, 4, @write_buf)
+    reportedErr := sd.ERROR()                                                   ' read BEFORE anything else touches the slot
+    stopUsed := sd.getLastCMD25Stop()
+    errCount := sd.getTestErrorCount()
+    sd.clearTestErrors()
+
+    debug("  [error-stop] written=", sdec_(written), " stop=", udec_(stopUsed), " ERROR()=", sdec_(reportedErr), " errCount=", udec_(errCount))
+    utils.evaluateSubBool(errCount > 0, @"the rejection injection actually fired", true)
+    utils.evaluateSubValue(written, @"the accepted blocks are still reported", 2)
+    ' *** THE DISCRIMINATING CHECK. *** WS_STOP_FD here means the driver sent the NORMAL
+    ' stop token to terminate a transfer that ended in an error.
+    utils.evaluateSubValue(stopUsed, @"the error path stopped with CMD12", sd.WS_STOP_CMD12)
     utils.evaluateSubBool(reportedErr <> 0, @"ERROR() does NOT report success", true)
     utils.showSubTestResults()
 

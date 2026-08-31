@@ -442,6 +442,14 @@ CON ' command-CRC probe outcomes -- WHAT probeCommandCrc() ACTUALLY ESTABLISHED
   ' build a fallback for the wrong card. This project has shipped an inverted
   ' discriminator once already for exactly that reason; see the MISO presence note in
   ' initCard().
+' HOW THE LAST MULTI-BLOCK WRITE WAS STOPPED. The mechanism is chosen by WHY the
+' transfer ended (see writeSectors), so it is the one fact that distinguishes a
+' spec-correct error termination from a normal one. Without it the two are
+' indistinguishable from outside the driver, and the choice cannot be tested.
+  WS_STOP_NONE         = 0                                                    ' No stop sent -- card state was unknown or busy, went straight to recovery
+  WS_STOP_FD           = 1                                                    ' $FD Stop Tran token -- NORMAL termination (spec 7.2.4)
+  WS_STOP_CMD12        = 2                                                    ' CMD12 -- ERROR termination (spec 7.3.3.1)
+
   CRCP_NOT_RUN         = 0                                                    ' The probe has not run since power-up (no successful initCard())
   CRCP_ENFORCES        = 1                                                    ' CMD59(1) taken, known-good frame OK, WRONG CRC-7 REJECTED with R1 bit 3 -- the card checks. The only code that sets CC_CRC_SUPPORTED
   CRCP_NO_ENFORCE      = 2                                                    ' CMD59(1) taken, known-good frame OK, wrong CRC-7 ACCEPTED -- the card ignores what it was told to check
@@ -908,6 +916,7 @@ DAT  ' ---- Singleton Control ----
         last_cmd25_r1                           BYTE    0                        ' R1 byte from CMD25 when it was rejected
         last_cmd25_dresp                        BYTE    0                        ' Data-response token of a rejected block ($05=accepted, $0B=CRC, $0D=write error)
         last_cmd25_written                      LONG    0                        ' Sectors the card ACCEPTED and PROGRAMMED -- survives every failure path
+        last_cmd25_stop                         BYTE    WS_STOP_NONE             ' WHICH stop terminated the last CMD25 -- the only way to observe that an error took CMD12 and a normal end took $FD
         last_cmd25_sector                       LONG    -1                       ' Absolute sector that failed (-1 = no per-block failure)
 
         last_cmd12_r1                           BYTE    0                        ' Last R1 from CMD12 (sendStopTransmission)
@@ -1354,6 +1363,7 @@ DAT  ' ---- Singleton Control ----
         msg_ws_busy_perblock    BYTE "Per-block busy timeout", 0
         msg_ws_busy_final       BYTE "Final busy timeout - card still programming", 0
         msg_ws_cmd13_failed     BYTE "CMD13 status check FAILED", 0
+        msg_ws_cmd12_failed     BYTE "CMD12 stop FAILED on the error path", 0
 
         ' Printable form of DRIVER_VERSION_MAJOR.MINOR.PATCH, for tools that stamp
         ' the driver version into a transcript banner. Held as text rather than
@@ -3373,6 +3383,21 @@ PUB getLastCMD25FailPath() : failPathCode
 '' @returns failPathCode - Failure path code
 
   failPathCode := last_cmd25_fail
+
+PUB getLastCMD25Stop() : mechanism
+'' Get which stop terminated the last multi-block write.
+'' WS_STOP_NONE (0) -- no stop was sent; the card's state was unknown or busy, so the
+''   driver went straight to recovery rather than issue a stop against it.
+'' WS_STOP_FD (1) -- the $FD Stop Tran token: NORMAL termination, spec 7.2.4.
+'' WS_STOP_CMD12 (2) -- CMD12: ERROR termination, spec 7.3.3.1 ("in case of any error...
+''   the host shall stop the data transmission using CMD12").
+''
+'' The mechanism is chosen by WHY the transfer ended, so this is the one fact that
+'' distinguishes a spec-correct error termination from a normal one from outside the driver.
+''
+'' @returns mechanism - One of WS_STOP_NONE, WS_STOP_FD, WS_STOP_CMD12
+
+  mechanism := last_cmd25_stop
 
 PUB getLastCMD25SectorsWritten() : count
 '' Get sectors the card ACCEPTED AND PROGRAMMED in the last CMD25 operation.
@@ -10750,6 +10775,7 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
 
   ' Clear the CMD25 staging BEFORE anything can fail, so a stale record from an earlier
   ' transfer can never be read as this one's. Mirrors readSectors' last_cmd18_fail reset.
+  last_cmd25_stop := WS_STOP_NONE
   last_cmd25_fail := 0
   last_cmd25_r1 := 0
   last_cmd25_dresp := 0
@@ -10860,14 +10886,30 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
 
         sectors_written++
 
+      ' HOW A MULTI-BLOCK WRITE IS STOPPED DEPENDS ON WHY IT STOPPED, and the spec
+      ' says so in two places that were long read as contradicting each other.
+      '
       ' Path 1 (no dresp) and Path 3 (stuck busy) leave the card in an
-      ' indeterminate or wedged state. Sending $FD now would either be
+      ' indeterminate or wedged state. Sending any stop now would either be
       ' interpreted against unknown card state (path 1 may still be in
       ' data-reception) or against a busy card (path 3, undefined per spec).
-      ' Skip the stop token and go straight to recovery.
-      ' Path 0 (full success) and Path 2 (clean rejection per SD spec
-      ' section 7.3.3.1) require the $FD stop transmission token.
+      ' Skip the stop entirely and go straight to recovery.
+      '
+      ' Path 0 (full success) is NORMAL termination and takes the $FD Stop Tran
+      ' token -- spec 7.2.4, and Table 7-4 note 2 confirms $FD regardless of whether
+      ' the ACMD23 pre-erase feature was used.
+      '
+      ' *** PATH 2 IS AN ERROR, AND AN ERROR IS STOPPED WITH CMD12. *** Spec 7.3.3.1:
+      ' "In case of any error (CRC or Write Error) during Write Multiple Block
+      ' operation, the host SHALL stop the data transmission using CMD12." This site
+      ' used to send $FD and cite 7.3.3.1 while doing it -- the one section that says
+      ' the opposite. The apparent conflict with 7.2.4 comes from reading Table 7-4
+      ' note 2's "whether the pre-erase (ACMD23) feature is used or not" as
+      ' "regardless of error"; that clause qualifies PRE-ERASE, and the note sits on
+      ' the ACMD23 row. Normal termination and error termination are simply different.
+      ' Approved by Stephen 2026-08-31. See DOCs/SD-CARD-DRIVER-THEORY.md, CMD25.
       if failure_path == 1 OR failure_path == 3
+        last_cmd25_stop := WS_STOP_NONE
         recoverToIdle()                                                         ' Force card back to idle
         ' The BLOCK IN FLIGHT is indeterminate here, and it is not counted -- sectors_written
         ' advances only after DATA_ACCEPTED and a completed busy period. The blocks before it
@@ -10876,14 +10918,15 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
         ' which overstated the doubt: it discarded blocks the card had already acknowledged
         ' AND finished programming.)
       else
-        ' Send stop token ($FD) to terminate multi-block write (NOT CMD12!)
+        ' NORMAL TERMINATION -- $FD Stop Tran token (NOT CMD12; see above)
+        last_cmd25_stop := WS_STOP_FD
         sp_transfer_8(TOKEN_STOP_TRAN)                                          ' $FD
         sp_transfer_8($FF)                                                      ' Stuff byte (NWR=1, required by spec)
 
         ' Wait for card to finish any final programming - card is in PROGRAMMING state
         if waitBusyComplete() < 0
           postloop_msg_ptr := @msg_ws_busy_final
-          last_cmd25_fail := 6
+          setPostLoopFail(6)
           recoverToIdle()                                                       ' Force card back to idle
         else
           pinh(cs)                                                              ' Deselect card
@@ -10891,7 +10934,7 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
           ' CMD13: Verify card internal state after multi-block write
           if checkCardStatus(@"writeSectors") < 0
             postloop_msg_ptr := @msg_ws_cmd13_failed
-            last_cmd25_fail := 7                                                ' Card reports an error -- the dispatch turns this into E_IO_ERROR
+            setPostLoopFail(7)                                                  ' Card reports an error -- the dispatch turns this into E_IO_ERROR
 
       ' Path 2 (clean per-block rejection) needs NO count adjustment: the rejected block
       ' and everything after it were never counted, and spec 4.3.4 says the card discards
@@ -10908,6 +10951,25 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
     DEBUG[CH_SECTOR]("  [writeSectors] ", zstr_(failure_msg_ptr), " sector=", udec_(last_cmd25_sector), " R1=", uhex_byte_(last_cmd25_r1), " resp=", uhex_byte_(last_cmd25_dresp))
   if postloop_msg_ptr <> 0
     DEBUG[CH_SECTOR]("  [writeSectors] post-loop: ", zstr_(postloop_msg_ptr), " sectors_written=", udec_(last_cmd25_written))
+
+PRI setPostLoopFail(code)
+' Record a POST-LOOP failure without overwriting a reason the transfer already recorded.
+'
+' *** THIS IS THE WRITE-SIDE TWIN OF A DEFECT FIXED IN readSectors ON 2026-08-31. *** There,
+' a failing CMD13 overwrote a data-CRC mismatch, so the caller lost the one fact that says
+' the DATA was corrupt rather than the card unwell. The same shape is here: a per-block
+' rejection sets path 4, which cmd25FailStatus() then splits on the data-response token to
+' tell E_CRC_ERROR from E_WRITE_REJECTED -- and a post-loop stop or CMD13 problem would
+' flatten both to E_IO_ERROR.
+'
+' The block rejection is the PRIMARY fact: it is why the transfer stopped, and it is what a
+' caller decides its retry on. A stop-command or status problem afterwards is secondary and
+' is still visible through postloop_msg_ptr and the getLastCMD25* family.
+'
+' @param code - The post-loop path code to record if nothing is recorded yet
+
+  if last_cmd25_fail == 0
+    last_cmd25_fail := code
 
 PRI cmd18FailStatus() : status
 ' Translate the CMD18 failure path into the error code ERROR() will carry.
@@ -10958,6 +11020,7 @@ PRI cmd25FailStatus() : status
     5: status := E_CARD_BUSY                                                    ' stuck busy at a block gap
     6: status := E_CARD_BUSY                                                    ' still programming after the $FD stop token
     7: status := E_IO_ERROR                                                     ' CMD13 reported an error after the transfer
+    8: status := E_IO_ERROR                                                     ' CMD12 did not cleanly stop the stream after a rejection
     other: status := E_IO_ERROR                                                 ' short count with no recorded path -- still a failure
 
 PRI waitDataToken() : status | timeout, resp
