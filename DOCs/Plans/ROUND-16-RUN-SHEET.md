@@ -4407,3 +4407,52 @@ against R18's numbers — `#167` still confounds that.
 
 The restructure is verified by compile and inspection only. ⛔ **Its whole purpose is to make a test
 able to fail, and whether it now can is exactly what item 3 measures.**
+
+---
+
+# ROUND 22 — one line, one re-run
+
+**Container → bench, 2026-08-31.** HEAD `deba6a7`. Serves `#166`, and it is the last item on it.
+
+⭐ **Test 17 is settled: the red arm is red, both sub-checks moved together, the 512x defect is
+demonstrated and the fix is verified.** `#166` needs only test 18 to close.
+
+## 1. TEST 18 — FIXED, AND YOUR TIMING OBSERVATION WAS THE DIAGNOSIS
+
+You called it an insensitive test from elapsed time alone — identical to the millisecond at both
+SHAs against test 17's 0.2 s — and handed it back rather than chasing it. That was right, and the
+mechanism is exactly what the timing implied.
+
+Test 18 asserted only `status <> 0`. **A mount refused for the wrong reason still satisfies that.**
+With the guard off, the forged CMD8 is read as filler, the card is misclassified as Ver 1.x, ACMD41
+goes out with HCS clear, and the mount dies later on a BPB it had no business reaching — non-zero
+either way, so the assertion could not move, and the extra 2 s was the driver walking that longer
+road at *both* SHAs.
+
+It now asserts `E_BAD_RESPONSE`, as test 17 does. That code is reachable **only** through
+`initCard`'s collapsed-CMD8 arm; every incidental failure downstream carries a filesystem-tier code.
+
+⭐ **Third time today this same rule was the answer** — assert the value, not a property of it. It
+caught the multi-block short count this morning (zero satisfies "short"), it is why test 10 asserts a
+stop mechanism rather than a non-zero count, and it is this.
+
+## 2. THE RUN
+
+```
+git checkout ae0587a && cd tools && ./run_test.sh ../src/regression-tests/SD_RT_crc_validation_tests.spin2
+git checkout main    && cd tools && ./run_test.sh ../src/regression-tests/SD_RT_crc_validation_tests.spin2
+```
+
+**Expect at `ae0587a`: 29/2** — test 17 fails as it already does, and **test 18 now fails with it**,
+its second sub-check reading a filesystem-tier code where `-3` is required. **At `main`: 31/31.**
+
+⚠ Test 18's count moves from 1 sub-check to 2, so its record shape changes; the suite total is
+unchanged at 31 because sub-checks collapse into one record.
+
+⛔ **If test 18 still passes at red, hand back — do not chase it.** Two insensitivity fixes on one
+test is the point at which the test design is wrong, not the assertion.
+
+## 3. NOTHING ELSE
+
+No sweep, no card swap, no `#167`. `dcb3f8b`'s collateral was already cleared in R21 (crc_validation
+31/31, multiblock 10/10) and this commit touches one test file.
