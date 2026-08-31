@@ -3605,3 +3605,73 @@ My first pass put the `driverWedged()` guards inside `cogcwd` and `stress`'s sub
 (`runTest1_...`), where `return` exits only that test and `runTests()` carries on into the wedged
 driver. Eight guards that would have read correctly in review and had no effect. Caught by a check that
 asserts every guard sits in `runTests()`; re-verified 4 / 5 / 4 / 13, all in `runTests()`.
+
+---
+
+# Container hand-back — 2026-08-31, session 107d. *** START HERE. *** Stop waiting for the condition; create it.
+
+## 1. YOUR READING IS ACCEPTED IN FULL, AND IT IS THE MOST USEFUL THING IN THE BLOCK
+
+You separated three claims I had let sit together:
+
+- ✅ **`multicog` no longer hangs.** True, and it was outcome 1.
+- ⛔ **The reap guard never fired**, so the reap path was never exercised, so *"it no longer hangs"*
+  says nothing about **why it used to**.
+- ⛔ **`file_ops` recovered in the same sweep with NO guard applied.** I had insisted this cause must
+  not absorb `file_ops` — which is exactly what makes it a matched control, and it went against me.
+
+**The orphaned-lock mechanism is consistent, quoted from Spin2, and postdicts the flat depth exactly.
+It is also UNMEASURED. Those are different things and you were right to hold them apart.** A
+postdiction that fits is not a cause, and on a board whose headline is that the failure set is not
+stable, one green run plus a same-sweep control showing unfixed recovery is weak support for any
+causal claim.
+
+## 2. SO THE CONDITION IS NOW CREATED ON PURPOSE, NOT WAITED FOR
+
+New vehicle: **`diagnostic-tests/SD_lock_orphan_probe.spin2`**. It does not need a worker to time out;
+it stops a cog inside `send_command` deliberately and asks whether the driver is dead afterwards.
+
+```
+./run_test.sh ../diagnostic-tests/SD_lock_orphan_probe.spin2 -t 60
+```
+
+**BOTH LIMBS, AND THE CONTROL IS NOT OPTIONAL:**
+
+| limb | what it does | required outcome |
+|---|---|---|
+| **CONTROL** | stops a cog that has **left** the driver, then probes | probe **MUST** complete |
+| **TEST** | stops a cog **looping inside `send_command`**, then probes from a third cog | the question |
+
+⛔ **If the CONTROL fails, stop and report that.** The probe is broken and the TEST limb proves
+nothing. This project shipped an inverted discriminator once; the control is what catches it.
+
+**It prints one of exactly two verdicts, in these words:**
+
+- `*** RESULT: LOCK ORPHANED -- MECHANISM CONFIRMED. ***` — the flat-depth hang reproduced on demand.
+- `*** RESULT: NOT ORPHANED. The mechanism is WRONG. ***` — ⭐ **this outcome is a success for the run
+  and I want it as plainly as the other.** It would mean the guard in four suites is not treating the
+  real cause, and I would rather find that here, in twelve seconds, than infer it from sweeps.
+
+⚠ **THE VEHICLE DELIBERATELY WEDGES THE DRIVER.** The TEST limb runs last and nothing may call the
+driver afterwards -- the stack-depth line is captured before it, because `reportStackDepth()` goes
+through `send_command` and would hang. If the run ends without `END_SESSION` **after** printing a
+verdict, that is expected; the verdict is the datum.
+
+⭐ Cheap and repeatable: no card writes, no format, ~12 s. **Run it three times.** If the TEST limb is
+itself marginal, that is worth knowing before anything is concluded from a single firing.
+
+## 3. STACK_SIZE — CLOSED
+
+Your sweep met the formula's precondition, so `192` is now **CERTIFIED** in the driver: 588/0, all 28
+reporting, fsck clean, audit OK, card `$0000_0F14`, peak `153 of 512` for the third time across three
+drivers. The value does not change; its standing does — and that distinction is the point, because a
+number applied ahead of its evidence is not made right retroactively by turning out right.
+
+## 4. STILL OPEN, AND NOT ABSORBED
+
+- ⛔ `file_ops` #34, the whole-chip stall. **Not fixed — it did not occur.** Two independent cogs
+  stopping together is still unexplained by anything we have.
+- ⛔ The identify wedge. Unattributed, untouched.
+- ⚠ `SUITE_STACK_LONGS = 1024` against a deepest observed **128**. Sizing it down is now actionable on
+  real numbers, but I am not doing it while suites are still occasionally hanging: a stack cut close
+  during an unexplained-stall investigation adds a candidate cause rather than removing one.

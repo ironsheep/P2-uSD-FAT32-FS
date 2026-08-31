@@ -1,0 +1,215 @@
+'' =================================================================================================
+''
+''   File....... SD_lock_orphan_probe.spin2
+''   Purpose.... Decide, by measurement, whether cogstop-ing a cog inside send_command
+''               orphans api_lock permanently.
+''   Author..... Iron Sheep Productions, LLC
+''
+'' =================================================================================================
+''
+''  WHY THIS EXISTS.
+''
+''  On 2026-08-31 the container proposed a cause for SD_RT_multicog_tests hanging at test #13:
+''  send_command() holds api_lock across its whole body -- LOCKTRY, mailbox write, WAITATN,
+''  LOCKREL -- and four suites cogstop() a worker that timed out. Spin2 is explicit that a
+''  stopped cog releases no locks and runs no cleanup, so the lock would be orphaned for the
+''  life of the program and the next driver call from any cog would spin forever at
+''  `repeat until LOCKTRY(api_lock)`. That predicts a hang with FLAT stack depth, which is
+''  exactly what the bench measured: depth 73, unchanging, observer still alive.
+''
+''  *** THE ARGUMENT IS CONSISTENT AND IT HAS NEVER BEEN MEASURED. *** The guard added to those
+''  four suites has never once fired, and the sweep that went green did so without exercising
+''  the reap path at all -- so "multicog no longer hangs" says nothing about WHY it used to.
+''  Worse, file_ops recovered in that same sweep with NO guard applied, which is direct
+''  same-run evidence that suites on this board recover unfixed. A postdiction that fits is
+''  not a cause.
+''
+''  So stop waiting for the condition to occur by accident and CREATE it.
+''
+''  *** BOTH LIMBS ARE MEASURED, AND THE CONTROL IS NOT OPTIONAL. ***
+''
+''    CONTROL  stop a cog that is IDLE (it has finished its driver work), then probe.
+''             The probe MUST complete. If it does not, the probe itself is broken and the
+''             experiment can prove nothing -- this is the limb that catches an inverted test.
+''
+''    TEST     stop a cog that is BUSY (looping through send_command), then probe.
+''             If the probe never completes, the lock is orphaned and the cause is MEASURED.
+''             If the probe completes, the mechanism is WRONG and the container needs to know.
+''
+''  The probe is bounded from a cog that is not making the call, because a spin inside
+''  `repeat until LOCKTRY` cannot be bounded from inside itself.
+''
+''  *** THIS VEHICLE DELIBERATELY WEDGES THE DRIVER. The TEST limb runs LAST and nothing may
+''  call the driver afterwards -- including the stack-depth report, which goes through
+''  send_command and would hang. Its value is captured before the wedge.
+''
+'' =================================================================================================
+
+CON
+    _CLKFREQ = 350_000_000
+
+#ifdef SD_PINS_EXTERNAL
+    SD_CS   = 20
+    SD_MOSI = 19
+    SD_MISO = 18
+    SD_SCK  = 21
+#else
+    SD_CS   = 60
+    SD_MOSI = 59
+    SD_MISO = 58
+    SD_SCK  = 61
+#endif
+
+    STACK_LONGS  = 256                  ' Per launched cog; generous, nothing here goes deep
+    PROBE_MS     = 3_000                ' A healthy probe answers in microseconds
+    POLL_MS      = 20
+    BUSY_SPIN_MS = 40                   ' Let the busy cog get well inside send_command first
+
+#pragma exportdef SD_INCLUDE_ALL
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+
+DAT
+    busy_stack      LONG    0[STACK_LONGS]
+    probe_stack     LONG    0[STACK_LONGS]
+
+    busy_running    LONG    0           ' Busy cog sets this once it is inside its call loop
+    busy_stop       LONG    0           ' Ask the busy cog to leave the loop (CONTROL limb only)
+    busy_idle       LONG    0           ' Busy cog sets this when it has LEFT the driver for good
+    probe_done      LONG    0           ' Probe cog sets this after its driver call returns
+    probe_status    LONG    0
+
+PUB main() | busyCog, probeCog, savedDepth, savedSize
+
+    debug(" ")
+    debug("=== SD_lock_orphan_probe: does cogstop inside send_command orphan api_lock? ===")
+
+    if sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) <> 0
+        debug("  FATAL: mount failed -- nothing can be concluded")
+        debug("END_SESSION")
+        return
+
+    ' Captured BEFORE anything can wedge the driver: reportStackDepth() goes through
+    ' send_command, so asking for it after the TEST limb would hang the vehicle.
+    savedDepth := sd.reportStackDepth()
+    savedSize  := sd.STACK_SIZE
+
+    ' ---------------------------------------------------------------------------------
+    ' CONTROL -- stop an IDLE cog. The probe must still work.
+    ' ---------------------------------------------------------------------------------
+    debug(" ")
+    debug("--- CONTROL: stop a cog that has LEFT the driver, then probe ---")
+
+    busy_running := 0
+    busy_stop    := 0
+    busy_idle    := 0
+    busyCog := cogspin(NEWCOG, busyLoop(), @busy_stack)
+    if busyCog < 0
+        debug("  FATAL: no cog for the busy loop")
+        debug("END_SESSION")
+        return
+    waitUntil(@busy_running, PROBE_MS)
+
+    busy_stop := 1                                      ' Ask it to leave the driver
+    if waitUntil(@busy_idle, PROBE_MS) == 0
+        debug("  FATAL: busy cog never went idle -- control cannot be run")
+        debug("END_SESSION")
+        return
+    cogstop(busyCog)                                    ' Stopping it now cannot hold a lock
+
+    if runProbe() <> 0
+        debug("  CONTROL: probe COMPLETED (status=", sdec_(probe_status), ") -- the probe works")
+    else
+        debug("  *** CONTROL FAILED: the probe did not complete on a healthy driver. ***")
+        debug("  *** The instrument is broken; the TEST limb below would prove nothing. ***")
+        debug("  RESULT: INCONCLUSIVE")
+        debug("END_SESSION")
+        return
+
+    ' ---------------------------------------------------------------------------------
+    ' TEST -- stop a BUSY cog, mid send_command. This is the whole experiment.
+    ' ---------------------------------------------------------------------------------
+    debug(" ")
+    debug("--- TEST: stop a cog INSIDE send_command, then probe ---")
+    debug("* STACK WATERMARK: ", udec_(savedDepth), " of ", udec_(savedSize), " longs")
+
+    busy_running := 0
+    busy_stop    := 0
+    busy_idle    := 0
+    busyCog := cogspin(NEWCOG, busyLoop(), @busy_stack)
+    if busyCog < 0
+        debug("  FATAL: no cog for the busy loop")
+        debug("END_SESSION")
+        return
+    waitUntil(@busy_running, PROBE_MS)
+
+    ' It is looping through send_command, so nearly all of its time is spent holding
+    ' api_lock. Stop it where it stands -- exactly what the four suites' reap does.
+    waitms(BUSY_SPIN_MS)
+    cogstop(busyCog)
+    debug("  busy cog stopped while calling the driver")
+
+    if runProbe() <> 0
+        debug("  probe COMPLETED (status=", sdec_(probe_status), ")")
+        debug(" ")
+        debug("*** RESULT: NOT ORPHANED. The mechanism is WRONG. ***")
+        debug("    A cog stopped inside send_command did NOT wedge the driver, so the")
+        debug("    orphaned-lock explanation for multicog #13 does not hold and the")
+        debug("    guard added to four suites is not treating the real cause.")
+    else
+        debug(" ")
+        debug("*** RESULT: LOCK ORPHANED -- MECHANISM CONFIRMED. ***")
+        debug("    A cog stopped inside send_command left api_lock held forever; a later")
+        debug("    call from a different cog never returned. That is the flat-depth hang")
+        debug("    measured in multicog #13, reproduced deliberately.")
+
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runProbe() : bCompleted | probeCog
+' Launch a cog to make ONE ordinary driver call and wait, bounded, for it to come back.
+' Bounded from OUT HERE on purpose: a spin inside `repeat until LOCKTRY(api_lock)` cannot
+' time itself out, so the only way to observe it is from a cog that is not making the call.
+'
+' @returns bCompleted - non-zero if the driver call returned, 0 if it never did
+
+    probe_done := 0
+    probe_status := 0
+    probeCog := cogspin(NEWCOG, probeOnce(), @probe_stack)
+    if probeCog < 0
+        debug("  FATAL: no cog available for the probe")
+        return 0
+    bCompleted := waitUntil(@probe_done, PROBE_MS)
+    if bCompleted == 0
+        cogstop(probeCog)                               ' It is spinning on the lock; reclaim the cog
+
+PRI probeOnce()
+' One ordinary driver call, from a cog that holds nothing.
+    probe_status := sd.sync()
+    probe_done := 1
+
+PRI busyLoop()
+' Hammer the driver so that at any instant this cog is almost certainly inside
+' send_command, holding api_lock and waiting on the worker.
+    busy_running := 1
+    repeat
+        if busy_stop <> 0
+            quit
+        sd.sync()
+    busy_idle := 1                                      ' Left the driver cleanly -- safe to stop
+
+PRI waitUntil(pFlag, timeoutMs) : bSet | elapsed, started
+' Bounded wait on a hub flag. Short polls and getms() arithmetic: waitms() silently returns
+' instantly past about 6.1 s at 350 MHz, so one long wait would spin rather than wait.
+'
+' @returns bSet - non-zero if the flag went non-zero within the budget
+
+    started := getms()
+    repeat
+        if LONG[pFlag] <> 0
+            return 1
+        waitms(POLL_MS)
+        elapsed := getms() - started
+    while elapsed < timeoutMs
+    bSet := 0
