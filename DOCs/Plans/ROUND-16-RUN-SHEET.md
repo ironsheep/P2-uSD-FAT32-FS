@@ -4191,3 +4191,76 @@ Recorded on `PUNCH-LIST.md` items (h), (i) and (l). Nothing is left open on that
 
 The new scan has **never run on a card**. It compiles, it is read-only by construction, and its one
 verdict line is derived from a getter that was already populated — but no row has been observed.
+
+---
+
+# ROUND 19 — three red/green pairs, and the one that shows a 512x addressing error
+
+**Container → bench, 2026-08-31.** HEAD `0e092c3`.
+
+⭐ **THIS BRIEF IS DERIVED FROM THE TASK LIST, NOT FROM ROUND 18'S OPEN QUESTIONS.** Every item
+names the task it serves. That is a new rule
+(`.claude/skills/dual-agent-handoff/project-overlay.md`, *THE HAND-BACK DOES NOT SET THE AGENDA*),
+added because three consecutive briefs were built from the previous hand-back instead of the plan.
+
+**Everything below is one task's worth of work in one class:** *fixes that have never been observed
+failing.* Seq-next is `#155`, and `#166` is the same class, so they ride one session.
+
+## 1. `#155` — C1-RED, the original debt
+
+```
+git checkout 455ed87 && cd tools && ./run_test.sh ../src/regression-tests/SD_RT_crc_validation_tests.spin2
+git checkout main    && cd tools && ./run_test.sh ../src/regression-tests/SD_RT_crc_validation_tests.spin2
+```
+
+Pre-registered in `#155`; unchanged. ⛔ If the red run passes, that is a **STOP**, not a curiosity.
+⭐ Free rider: record `cardWarnings()` — it settles the C0 unknown of whether the gate card is
+real-CRC or dummy-CRC.
+
+## 2. `#166` — multiblock test 10, the CMD25 error-path stop
+
+```
+git checkout d8accd9 && cd tools && ./run_test.sh ../src/regression-tests/SD_RT_multiblock_tests.spin2
+git checkout main    && cd tools && ./run_test.sh ../src/regression-tests/SD_RT_multiblock_tests.spin2
+```
+
+| at `d8accd9` (RED) | at `main` |
+|---|---|
+| ✅ the rejection injection fired | ✅ |
+| ✅ the 2 accepted blocks are still reported | ✅ |
+| ⛔ **stop reads 1 (`WS_STOP_FD`), expected 2 (`WS_STOP_CMD12`)** | ✅ 2 |
+| ✅ `ERROR()` non-zero | ✅ |
+
+⭐ **The count cannot see this defect at all.** Blocks the card already accepted are unaffected by
+which stop is sent, so `written` is identical either way — `getLastCMD25Stop()` was added *before*
+the behaviour change precisely because the choice was otherwise unobservable from outside.
+
+## 3. `#166` — crc_validation 16.5 and 16.6, the collapsed-response arms
+
+⛔⛔ **16.5 IS THE MOST IMPORTANT OBSERVATION OWED IN THIS BRIEF.**
+
+Spec 7.3.2: a card refusing a frame on CRC-7 or illegal-command answers with **R1 alone** and sends
+no multi-byte tail. `cmd()` clocked the 32 bits anyway and handed callers MISO idle. On **CMD58**
+that is not a misread — `$FFFFFFFF` puts the OCR CCS bit at 1, `initCard` takes the SDHC arm, and
+`hcs` becomes 0 (**block addressing**) on a card that may be byte-addressed. **Every LBA after that
+is wrong by a factor of 512.**
+
+`./run_test.sh ../src/regression-tests/SD_RT_crc_validation_tests.spin2` on `main` — expect 31/31.
+
+⚠ **No separate red SHA**: fix and tests landed together in `0e092c3`. To see red, revert just the
+`cmd_resp_r1_only` guard in `cmd()`. **At red the mount SUCCEEDS — and a succeeding mount IS the
+defect being demonstrated**, not a broken test: it means the driver accepted filler as an OCR and
+chose an addressing mode on no evidence.
+
+## 4. NOT IN THIS BRIEF, AND DELIBERATELY
+
+- **The board trajectory** is now `#167`. It needs a designed experiment with a pre-registered
+  prediction for both limbs, not a fourth sweep. ⛔ A third sweep bought nothing; a fourth will not
+  either. Design happens container-side first.
+- **A release-config sweep.** `#167` confounds it. Do not re-run it for comparison until the
+  trajectory has an explanation — the numbers cannot be read.
+
+## 5. WHAT THE CONTAINER IS NOT CLAIMING
+
+Every red/green line above is **derived from source**. The container has no P2. Three driver
+changes landed today (`5bef684`, `de55b5d`, `0e092c3`) and only the first has been seen on silicon.
