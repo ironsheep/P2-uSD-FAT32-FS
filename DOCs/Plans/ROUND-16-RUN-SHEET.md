@@ -4012,3 +4012,96 @@ the old roster covered one file in about a hundred.
 - ⛔ `file_ops` #34 — the probe above is aimed at its class, not at it.
 - ⛔ The identify wedge — unattributed. If arm B comes back positive it becomes a candidate again.
 - ⚠ C5, the CRC catalog scan across cards — needs card swaps, so it needs Stephen.
+
+---
+
+# ROUND 17 — the CMD13 red/green pair, plus everything session 108 left unobserved
+
+**Container → bench, 2026-08-31.** HEAD `5bef684`. Nothing in this brief needs a card swap
+except section 5, which does and is the reason to do it while you are sitting there.
+
+## 1. ⭐⭐ THE RED/GREEN PAIR — RUN THIS FIRST
+
+Stephen ruled this morning that a multi-block read whose **post-transfer CMD13 fails** must keep
+its count: *"keep the count so the user knows that the read succeeded."* Every sector had arrived
+and matched its own data CRC; the driver reported **0** because a follow-up status byte went wrong.
+
+The defect had no test because **it had no hook** — `sendCmd13Transaction()` hand-rolls its wire
+transaction, so `debugForceR1()` cannot reach CMD13. `debugForceCMD13Response()` was built for it.
+
+```
+git checkout 7dab832 && cd tools && ./run_test.sh ../src/regression-tests/SD_RT_multiblock_tests.spin2
+git checkout main    && cd tools && ./run_test.sh ../src/regression-tests/SD_RT_multiblock_tests.spin2
+```
+
+**PRE-REGISTERED, so a surprise is a finding and not a shrug.** Test 9, *"Post-transfer CMD13 fault
+keeps the count and reports the reason"*, has four sub-checks.
+
+| at `7dab832` (RED) | at `main` (GREEN) |
+|---|---|
+| ✅ the CMD13 injection actually fired | ✅ |
+| ⛔ **every sector is still reported as read** — reads **0**, expected **8** | ✅ 8 |
+| ✅ `ERROR()` does NOT report success | ✅ |
+| ✅ the failure is named as the CMD13 path (4) | ✅ |
+
+**⛔ THREE OF FOUR PASS AT RED ON PURPOSE.** That is what proves the hook fires while the handling
+is wrong. **If the RED run passes 4/4, STOP and hand back** — the test is not testing what it
+claims, and that is a finding, not a curiosity.
+
+⚠ **One card-class caveat.** The test forces the status check on with `setForceCmd13(TRUE)`, so it
+runs even on a card the probe flagged `CW_CMD13_UNRELIABLE`. If the setup write fails the test
+reports SETUP and skips — that is a card problem, not a defect.
+
+⛔ **Return to `main` when done. Do not leave the tree on the red SHA.**
+
+## 2. THE FIRST HARDWARE RUN OF YESTERDAY'S TWO FIXES
+
+Both were written and gated in the container and **have never executed on silicon.**
+
+- `SD_RT_multiblock_tests` **test 8** (mid-stream rejection). You saw this **RED** on 2026-08-30 with
+  `written=0` against 2 — the "abandoned the transfer" limb. `e765da7` fixed the dispatch that
+  caused it. **Expect 4/4 now.**
+- `SD_RT_crc_validation_tests` **test 7**. It used to assert `readCt <> MB_COUNT` — and **zero
+  satisfies "short"**, so it stayed green while the value was being thrown away. It now asserts
+  `readCt == MB_FAIL_OFF` (2). **Expect it to hold.**
+
+## 3. THE DEBUG/STREAMER PROBE, ARM 0
+
+`./run_test.sh ../diagnostic-tests/SD_debug_streamer_probe.spin2 -t 90`, **three times.**
+
+⛔ You ran the **pre-ARM-0** build, where "no effect" and "instrument blind" read identically. This
+is the version with the control. **A dirty control aborts the run as INCONCLUSIVE** rather than
+producing a comparison.
+
+## 4. A SWEEP
+
+`./run_regression.sh --stack-report`. The 588/1 baseline should now be **fully green**, and this
+build touches `readSectors`, the worker dispatch and `sendCmd13Transaction` — so it is the first
+sweep that exercises the new failure-path translator on real cards.
+
+Report `multicog` #13 and `file_ops` #34 separately as always. Both remain unexplained.
+
+## 5. ⚡ C5 — THE CRC CATALOG SCAN. **THIS IS THE ONE THAT NEEDS STEPHEN AT THE BENCH.**
+
+Task `#154`, and it is a **release gate**, not a survey. Read-only, microseconds per card, no
+format and no writes — it rides along on a seating that happens for any other reason.
+
+Per card: `CMD59(1)` → one known-good command → one **deliberately wrong-CRC** command → `CMD59(0)`.
+Record three answers: does the card accept CMD59; does it execute a correctly-CRC'd command after;
+and ⛔ **does it reject the bad one.** Without that third answer "CRC works" means only "the card
+did not complain about CMD59", and a card that accepts CMD59 and ignores it records as enforcing.
+
+⛔ **NEVER RECORD AN ABSENT RESULT AS A NEGATIVE.** An unscanned card is UNKNOWN, not "CRC
+unsupported." Only `$0000_0F14` is scanned so far (CRCP_ENFORCES, capabilities `$08`, warnings `$00`).
+
+**Cards:** the agreed five-card set **plus both asdfg counterfeits** (Lerdisk `$0000_01F4`,
+Cloudisk `$0000_1680`), which the five-card set does not contain. They are **pre-registered to break
+first** — they fabricate the data CRC they send, and they are the known `CW_NO_DATA_CRC` carriers.
+If they break and nothing else does, the driver change is bounded and was predicted.
+
+⛔ **Never seat the Kingston 2GB.** `$0000_0E2F` is read-only; this scan is read-only, so it qualifies.
+
+## 6. WHAT THE CONTAINER IS NOT CLAIMING
+
+Every red/green line in section 1 is **derived from source**. The container has no P2. That is the
+entire reason this brief exists.
