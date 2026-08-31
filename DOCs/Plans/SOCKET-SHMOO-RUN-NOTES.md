@@ -23985,3 +23985,65 @@ overflowing. The mechanism is arithmetically available, not demonstrated.
 
 Preflight fsck **`clean, nothing to reclaim`**; closing audit **`OK (23/23)`** *after* the hang. The
 hang did not damage the volume, which is why a confirming re-run is safe to take.
+
+## 8. ⛔⛔ THE CONFIRMING RE-RUN DEMOLISHES THE COMPARISON — SAME BINARY, 2 FAILURES THEN 7
+
+`./run_regression.sh` again, identical configuration, identical source `8eae661`, same card, **20 minutes
+after arm 1.** Transcript `tools/logs/sweep_260831-134931.txt`. **TOTAL 411 pass / 4 fail / 964 s.**
+
+| suite | measurement 12:33 | release arm 1 · 13:28 | release arm 2 · 13:49 |
+|---|---|---|---|
+| `mount` | 45/0 [57 s] | 45/0 [57 s] | ⛔ **0/0 [240 s] HUNG** |
+| `crc_diag` | 19/0 | 19/0 | ⛔ **0/0 [121 s] HUNG** |
+| `file_ops` | 35/0 | 35/0 | ⛔ **0/0 [121 s] HUNG** |
+| `read_write` | 49/0 | 49/0 | ⛔ **0/0 [181 s] HUNG** |
+| `write_integrity` | 13/0 | 13/0 | ⛔ **11 pass, 2 fail** |
+| `dirhandle` | 25/0 | ⛔ 0/1 | ⛔ 0/1 |
+| `stress` | 4/0 | ⛔ 0/0 [121 s] HUNG | ⛔ 0/1 [14 s] — **failed fast, did NOT hang** |
+
+### ⛔ WHAT THIS RETIRES — INCLUDING MY OWN FRAMING ONE SECTION ABOVE
+
+§7 said *"the only variable between 590/0 and 561/1 is the BUILD CONFIGURATION."* **That statement about
+the BUILDS is still true and still verified — but the INFERENCE it invites is dead.** The same
+configuration, same binary, same card, twenty minutes apart, produced **2 failures and then 7**, with
+only `dirhandle` common to both — and even `stress` changed *class* between the arms (a 121 s hang,
+then a 14 s clean fail).
+
+⛔ **A release-config sweep has NOT been shown to fail because it is the release config.** The
+measurement-vs-release comparison is confounded by a failure set that is not stable enough to compare
+across. **This is the session-139 opener reproducing exactly** — three runs of one unchanged binary
+giving three different failure sets — and it is why that n=1 failure board was retired in the first
+place. ⭐ **The pattern that has paid five times paid again here, against my own claim: it rested on a
+single measurement and the second measurement changed the picture.**
+
+### ⭐ THE HANGS IN ARM 2 ARE A DIFFERENT CLASS FROM ARM 1'S
+
+The progress instrument separates them, and this is the useful part of the run:
+
+| run | hang | observer ticks | class |
+|---|---|---|---|
+| arm 1 | `stress`, 121 s | ~21, **alive to timeout** | **single-cog hang** (`multicog` #13's class) |
+| arm 2 | `mount`, 240 s | **6**, died at ~30 s | **whole-chip stall** (`file_ops` #34's class) |
+| arm 2 | `crc_diag`, 121 s | **2** | whole-chip stall |
+| arm 2 | `file_ops`, 121 s | **2** | whole-chip stall |
+| arm 2 | `read_write`, 181 s | **4** | whole-chip stall |
+
+⭐⭐ **FOUR WHOLE-CHIP STALLS IN ONE SWEEP, IN SUITES THAT HAVE NEVER HUNG BEFORE** — `mount`,
+`crc_diag` and `read_write` are not on any hang list. `file_ops` #34 finally reproduced, but in company
+that makes it look like a symptom rather than a suite-specific defect.
+
+### THE TRAJECTORY, WHICH IS THE THING TO EXPLAIN
+
+`12:33 → 590/0` · `13:28 → 561/1 (2 suites)` · `13:49 → 411/4 (7 suites, 4 stalls)`.
+**Monotonically worse across ~75 minutes on one card and one board.** ⛔ The bench does not diagnose
+this; candidate axes it can name without asserting any: elapsed powered-on time, board or card
+temperature, cumulative card wear across ~84 reformats today, and the marginality's own cycle.
+
+### ✅ THE CARD IS NOT THE VICTIM
+
+**Both** release sweeps entered `clean, nothing to reclaim` and left `closing audit OK (23/23)` —
+*including the arm with four whole-chip stalls.* Whatever is failing is not corrupting the volume.
+
+⛔ **STOPPING HERE.** §4.1 permits ONE confirming re-run and it has been taken. Four hangs is §4.5's
+stop-everything shape. Custody returns to the container with both arms rather than a third sample the
+bench chose to take.
