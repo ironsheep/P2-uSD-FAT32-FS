@@ -22722,3 +22722,142 @@ It did not fix it. Handing back.
    time. `cogcwd` no longer stops at all; `stress` moved its stop point earlier.
 4. ⛔ **The C10 contract is UNPROVEN** — not failed, unproven. The injection never fired at either
    commit.
+
+---
+
+# Session 139d — bench — 2026-08-30/31. C10 IS A REAL RED, STACK_SIZE 176 IS TOO SMALL, AND THE STACK REPORT DIVIDES BY ONE.
+
+**Written by:** the EXECUTING agent (macOS host, P2 Edge). Brief: `ROUND-16-RUN-SHEET.md`, session 107
+corrections block — **published in the run sheet this time; the custody flag was heard and fixed.**
+**Written before reading any container response.**
+
+Scoped SHA **`ce35ff8`** — matches. Tree clean, on `main`, returned to `main` after the arm-2 checkout.
+
+## ⭐⭐ 1. C10 — THE CORRECTED TEST WORKS, AND IT SAYS THE FIX DOES NOT
+
+**Standalone, the suite would not complete: 2 of 2 HUNG, at DIFFERENT points** (after `* Test #15`
+with four `depth=81` ticks; then at `* Test #7/#8` within 4 s with zero ticks and a line truncated
+mid-string as `* Test #`). Same whole-chip signature as `stress` — depth flat, guard intact, and the
+**observer on its own cog going silent alongside the body.**
+
+⭐ **But inside the sweep it RAN: 37 pass / 2 fail — and that run is interpretable.**
+
+| what | before (session 139c) | NOW |
+|---|---|---|
+| `write injection actually fired` | ⛔ **FAILED** at both limbs — the precondition | ✅ **GONE from the failures — the `sync()` fix WORKS** |
+| `handleError reports the LAST call, which was clean` | ⛔ **-7 vs 0** at both limbs | ✅ **GONE from the failures — it now PASSES** |
+| control #39 | ✅ passed | ✅ **passes** |
+
+⛔ **AND THE THREE SUB-CHECKS THAT NOW FAIL ARE EXACTLY THE THREE THE ORIGINAL BRIEF PREDICTED:**
+
+```
+Test #37  Sub-Test: close does NOT report success        Value: 0 (expected 4_294_967_295)
+Test #37  Sub-Test: close reports the first failure      Value: 0 (expected -7)
+Test #38  Sub-Test: close still reports the FIRST failure Value: 0 (expected -7)
+```
+
+**So the instrument is now sound and the subject is red.** The precondition fires, the control passes,
+and the named contract sub-checks fail — **on `main`, the build that carries the C10 fix (`10d6de4`).**
+⛔ Recorded, not classified: whether that means the sticky-slot fix does not work, or something else
+intervenes, is the authoring side's call. But this is the **first C10 measurement that is not confounded
+by its own precondition**, and it is not green.
+
+⭐ **The brief's watch item is ANSWERED and it is NOT a finding.** *"If `handleError reports the LAST
+call` still reads -7, that is a real finding about `h_error` semantics."* **It no longer reads -7. The
+sync between the failing and clean write settled it.** Test artifact, as the container suspected.
+
+## 2. THE IDENTIFY WEDGE — n=5 BOTH ENDS. BY THE BRIEF'S OWN RULE THIS IS MARGINALITY, NOT ATTRIBUTION.
+
+| arm | result |
+|---|---|
+| **HEAD `ce35ff8`** | **3 HANG / 2 CLEAN** — runs 1,2,3 hung; runs 4,5 clean |
+| **`c8cffee`** | **5 CLEAN / 0 HANG** |
+
+The brief: *"5/5 hang at HEAD and 5/5 clean at c8cffee is an attribution. Anything mixed at either end
+says the wedge is the marginality."* **HEAD is mixed. The attribution does not hold.**
+
+⚠ **Two qualifications the bare verdict loses, and I am not resolving either:**
+
+1. **0/5 versus 3/5 is a rate difference, not a null.** These arms do not separate *no effect* from *an
+   effect needing more n*. The rule is binary; the evidence is not.
+2. ⛔ **THE ARMS WERE NOT INTERLEAVED, AND THE ORDER FAVOURS ARM 2.** I ran HEAD-then-`c8cffee` **as
+   the sheet specified**. But the HEAD arm ran FIRST, immediately after the rig had been wedging — and
+   within that arm the failures are front-loaded (1,2,3 hang; 4,5 clean). `c8cffee` ran LAST, after
+   things had settled. **If the rig recovers with time or warm-up, arm 2 collected its 5/5 from the
+   favourable position.** An interleaved A/B/A/B would remove the confound. ⛔ I am not proposing that
+   as the remedy — what re-runs and how is the sheet's to say.
+
+⭐ The HEAD failures were not one shape: runs 1 and 3 died in the **decimal runaway**
+(`L2: Class 0_000_000_...`); run 2 got further and hung **after** `CARD-ID`. Three outcomes, five runs,
+one binary.
+
+## 3. THE SWEEP — 406 / 3, NINE FAILED SUITES, AND THE FIRST CLEAN CLOSING AUDIT TONIGHT
+
+`./run_regression.sh --stack-report`, 1189 s, **28 card reformats (325 s)** — `--clean-each` is default now.
+
+- **`[fsck] sweep-start` — `clean after 10 repairs (reclaimed lost chains)`.** It cleaned up the wreckage
+  the earlier aborted work left.
+- ⭐ **`[audit] closing (read-only) — OK (23/23)`.** **The first clean closing audit of the entire
+  session.** Every prior sweep tonight ended `REPAIRS NEEDED`.
+
+**Scored failures: 2.** `mount_tests` 44/1 (**#33 Double mount preserves working directory**);
+`error_injection` 37/2 (section 1).
+
+⛔ **Seven suites scored `0 / 0` — they HUNG and never reported. NOT zero, UNKNOWN:**
+`file_ops`, `read_write`, `volume`, `directory`, `multicog`, `cogcwd`, `stress`.
+
+⭐ **`cogcwd` IS ITSELF UNSTABLE.** Hung 3/3 this afternoon → **ran clean in 3 s at 17:41** → **hung
+again here.** The suite that looked like our one deterministic signature has now been all three ways in
+one evening.
+
+## ⭐⭐ 4. STACK_SIZE — THE MEASUREMENT REFUTES THE PROVISIONAL 176
+
+```
+Max watermark: 153 of 512 longs (SD_RT_crc_validation_tests)
+Suggested release STACK_SIZE: 192 (max + 32, rounded up to multiple of 16)
+```
+
+⛔ **The container raised `STACK_SIZE` 160 → 176 from a measured peak of 133. The measurement build
+says the deepest chain actually wants 153, so 176 leaves 23 longs of headroom against a rule that
+demands 32. 176 IS TOO SMALL BY THE PROJECT'S OWN FORMULA; the tool says 192.**
+
+⭐ This is exactly the caveat the container wrote into the brief — *"a shipping-build watermark is
+bounded above by `STACK_SIZE` and cannot report what a chain actually wanted"* — now demonstrated: the
+same suite reads **133/160** in a shipping build and **153/512** in the measurement build.
+
+⚠ The tool's own condition is unmet: *"Apply ONLY after a FULL green sweep."* **This sweep was not
+green.** 192 is a measurement, not yet an authorisation.
+
+## ⛔ 5. AN INSTRUMENT DEFECT IN THE NEW STACK REPORT — IT DIVIDES BY ONE
+
+The summary's **suite-cog column denominator is `1`, not `1024`:**
+
+```
+   1  SD_RT_mount_tests      133/512     76/1
+  22  SD_RT_fifo_tests       -           128/1
+  Deepest suite cog: 128 of 1 longs (SD_RT_fifo_tests), -127 longs spare
+```
+
+**`-127 longs spare` is not a quantity that can exist.** ⭐ **The per-run lines are CORRECT** — a
+standalone run prints `* SUITE STACK WATERMARK: 97 of 1_024 longs` — **so the defect is in the sweep
+summary's parse of `SUITE_STACK_LONGS`, not in the suite-side emitter.** Central section 4.4: an
+instrument that cannot reconcile its own count. ⛔ **Every suite-cog number in that column should be
+read as `N of 1024` until this is fixed**, and the "size it DOWN from these numbers" advice cannot be
+acted on while the denominator is wrong.
+
+## STATE AT HAND-BACK
+
+- Tree `main`, HEAD/scoped `ce35ff8`, scoped paths clean, nothing staged, no source edited here.
+- Card `$0000_0F14`, socket EDGE. **Card healthy: closing audit `OK (23/23)`**, reformatted 28× in the
+  sweep. This is the best-known card state of the session.
+- All three briefed steps RAN. Nothing is owed from this block.
+
+## OPEN QUESTIONS
+
+1. ⛔ **NEW AND SHARP:** C10's three contract sub-checks fail on the build carrying the fix, with a
+   sound precondition and a passing control. Does the sticky slot work at all?
+2. ⛔ **The whole-chip stall now has three carriers** — `stress`, `error_injection` standalone, and
+   whichever of the seven sweep hangs share it. The observer dying with the body is still unexplained.
+3. ⛔ **Is the identify wedge order-dependent?** The non-interleaved arms cannot say.
+4. ✅ **Answered, not a finding:** `handleError reports the LAST call` was a test artifact; it passes now.
+5. ✅ **Answered:** `cogcwd` has no stable signature — hung, clean, and hung again in one evening.
