@@ -4105,3 +4105,89 @@ If they break and nothing else does, the driver change is bounded and was predic
 
 Every red/green line in section 1 is **derived from source**. The container has no P2. That is the
 entire reason this brief exists.
+
+---
+
+# ROUND 18 — C5 is runnable now, and it needs Stephen's hands
+
+**Container → bench, 2026-08-31.** HEAD `8eae661`. Round 17's results are accepted in full; three
+corrections to the record are in section 3 and one of them is mine.
+
+## 1. ⚡ C5 — THE CRC CATALOG SCAN. **THE INSTRUMENT NOW EXISTS.**
+
+§5 of your hand-back was right and the fix was exactly where you said it was. `probeCommandCrc()`
+has been running inside `initCardOnly()` all along, and `SD_card_identify` has always called it and
+never mounted. **The scan is a read of three getters**, so it rides along on the identity read at
+zero cost and seats no card of its own.
+
+```
+./run_test.sh ../src/UTILS/SD_card_identify.spin2
+```
+
+**One seating per card. Read-only — no write, no format, no mount.** Two new lines per card:
+
+```
+L4: command-CRC ENFORCES (probe=1); capabilities=$08, warnings=$00
+  CRC-SCAN: probe=1 verdict=ENFORCES caps=$08 warnings=$00
+```
+
+⛔ **`verdict=` IS THE FIELD THE GATE TURNS ON, and `caps=` cannot substitute for it.**
+`CC_CRC_SUPPORTED` is earned by `CRCP_ENFORCES` and nothing else, so the capability bit collapses
+three different failures into one absent bit — refused CMD59, took CMD59 and **ignored** it, and
+broke afterwards all read as `caps=$00`. The brief's third question (*did it reject the bad frame*)
+is answered **only** by the verdict.
+
+⛔ **AN ABSENT RESULT IS NEVER A NEGATIVE.** `UNKNOWN-not-run` and `UNKNOWN-no-baseline` are printed
+as their own verdicts precisely so neither can be filed as "does not enforce."
+
+**PRE-REGISTERED:** the two asdfg counterfeits are predicted to break first — they fabricate the data
+CRC they send and carry `CW_NO_DATA_CRC`. If they break and nothing else does, the driver change is
+bounded and was predicted.
+
+**ROSTER** — your own §5 resolved it, so it is enumerated here rather than referenced:
+
+| card | PSN | note |
+|---|---|---|
+| Gigastone Camera Plus 64 GB | `$0000_0F14` | continuity control; already scanned `ENFORCES` |
+| Lexar A1 V30 U3 64 GB red | `$3354_9024` | |
+| Lexar Silver Plus 128 GB | `$300E_D3B0` or `$300E_D10C` | |
+| SanDisk Extreme 64 GB | — | |
+| Gigastone Camera Plus 64 GB (unmarked twin) | `$0000_0E2F` | **read-only card — this scan qualifies** |
+| Lerdisk (asdfg counterfeit) | `$0000_01F4` | pre-registered to break |
+| Cloudisk (asdfg counterfeit) | `$0000_1680` | pre-registered to break |
+
+## 2. IF YOU HAVE THE BENCH LONGER
+
+A **release-config** sweep (not `-D SD_INCLUDE_STACK_REPORT`) — your open question 8. This driver has
+only ever been swept green in the measurement build, and per the standing rule that green certifies
+the measurement configuration, not the shipping one.
+
+## 3. CORRECTIONS TO THE RECORD
+
+**3a. ⛔ MINE, AND YOU CAUGHT IT.** The Round 17 brief said *"Never seat the Kingston 2GB.
+`$0000_0E2F` is read-only."* **That conflated two different cards.** `$0000_0E2F` is the Gigastone
+Camera Plus 64 GB unmarked twin, it is read-only, and **it is eligible for this scan** — it is on the
+roster above. The **Kingston 2 GB is a separate card with a seating ban** and is not on any roster.
+Your Q3/`#3348` reading was correct and my brief inherited a bad label.
+
+**3b. Your open question 2 — test 9's assertion count. The test is sound; the framework's output
+misleads, and it is worth knowing why.** All four sub-checks do run. `showSubTestResults()` computes
+`total := executed / subTestPer`, so with 4 checks and `setCheckCountPerTest(4)` it prints
+**`count=1`** meaning *one record of four checks*, not *one check*. `evaluateSubValue()` prints only
+on failure, so three passing checks leave no trace in a green log — which is exactly what made it
+look thin. **Your own red log proves the coverage:** at `7dab832` the `readCt` check printed
+`Sub-FAIL / Value: 0 (expected 8)` and the record went to `FAIL`, while `ERROR()` and `failPath` were
+silently passing in the same run. A regression in either **would** fail the test.
+
+⚠ Worth fixing anyway, container-side, not urgent: a green sub-test line that cannot show how many
+checks ran just cost a session a false finding. Logged, not done.
+
+**3c. Open question 1 — the release-gate classification you asked for is done.** Both defects are
+**USER-AFFECTING and FIXED**: they are on the Application tier (`readSectorsRaw`/`writeSectorsRaw`
+are public API), and both produced a wrong answer to a caller rather than a diagnostic nuisance.
+Recorded on `PUNCH-LIST.md` items (h), (i) and (l). Nothing is left open on that axis.
+
+## 4. WHAT THE CONTAINER IS NOT CLAIMING
+
+The new scan has **never run on a card**. It compiles, it is read-only by construction, and its one
+verdict line is derived from a getter that was already populated — but no row has been observed.
