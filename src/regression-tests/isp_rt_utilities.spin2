@@ -81,6 +81,13 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
   nonceCaptured     LONG    0            ' 0 = per-run nonce not yet captured
   nonceValue        LONG    0            ' Per-run nonce byte (see perRunNonce())
 
+DAT { reaped-cog state -- CLASS state: there is one driver per program }
+
+' Set by noteReapedCog(). Program-global on purpose: the lock it describes is the
+' driver's single api_lock, so "is the driver wedged" has exactly one answer per binary.
+    reaped_cog      LONG    0
+
+
 DAT { card profile cache - populated by cacheCardProfile() }
 
 ' Also class state: one card is under test at a time, and the profile describes THAT card.
@@ -764,6 +771,44 @@ PUB assertFreeSpace(freeClusters, needClusters) : bOk
 '' @returns bOk - TRUE if freeClusters >= needClusters
 
     bOk := freeClusters >= needClusters
+
+PUB noteReapedCog()
+'' Record that a cog was stopped while it might have been inside the driver, which makes
+'' the driver unusable for the rest of the run. Says so ONCE, by name.
+''
+'' *** WHY STOPPING A COG CAN POISON THE WHOLE DRIVER. ***
+'' micro_sd_fat32_fs.send_command() holds api_lock across its entire body -- LOCKTRY,
+'' mailbox write, WAITATN, LOCKREL. A cog stopped anywhere in that window never reaches
+'' its LOCKREL, and P2 hardware locks are NOT released when a cog stops. The Spin2
+'' documentation is explicit: "Locks owned by cog are NOT released", "Locks must be
+'' manually released before stopping", "No cleanup code runs in stopped cog". The lock is
+'' orphaned for the life of the program, so the NEXT driver call from ANY cog spins
+'' forever at `repeat until LOCKTRY(api_lock)`.
+''
+'' It presents as a hang with a FLAT stack depth -- a tight spin, not a deep call -- which
+'' is why no watermark rises and no guard breaks. Measured 2026-08-31: multicog stopped at
+'' test #13 with its observer still ticking and depth flat at 73.
+''
+'' *** AND THE REAP USED TO DEFEAT THE VERY THING IT WAS BUILT FOR. *** Every bounded wait
+'' in these suites exists so a hung worker cannot cost the run its totals line -- then the
+'' reap orphaned the lock and cost the run its totals line anyway. Four suites carry that
+'' shape (multicog, cogcwd, stress, async), which is why this lives here and not in one of
+'' them. A suite that sees driverWedged() must stop calling the driver and go to its
+'' summary: a partial score that REACHES the log beats a full one that never does.
+
+  if reaped_cog == 0
+    reaped_cog := 1
+    startTest(@"no cog was reaped while holding the driver lock")
+    debug("  A reaped cog may hold api_lock forever -- the driver is unusable from here")
+    recordFail()
+
+PUB driverWedged() : bWedged
+'' Report whether a cog has been reaped that may hold the driver lock. A suite must check
+'' this after every bounded wait that can reap, and return if it is true.
+''
+'' @returns bWedged - TRUE if the driver must not be called again this run
+
+  bWedged := reaped_cog <> 0
 
 PUB prepWatchedStack(pStack, nStackLongs)
 '' Fill a suite cog's stack with the measurement sentinel and lay its guard.

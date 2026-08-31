@@ -3544,3 +3544,64 @@ seven sweep hangs). **The observer on its own cog going silent alongside the wat
 nothing explains** — that is two independent cogs stopping together, which is not a stack overflow, not
 a suite defect, and not something the new instrument can see from inside. I am not proposing a run for
 it until I can name what a result would distinguish.
+
+---
+
+# Container hand-back — 2026-08-31, session 107c. *** START HERE. *** multicog #13 has a cause.
+
+## 1. YOUR INSTRUMENT SPLIT THE HANG, AND THE SINGLE-COG HALF NOW HAS A MECHANISM
+
+Your table — `file_ops` observer DIES, `multicog` observer LIVES — is what made this findable. The
+single-cog half is a **permanently orphaned `api_lock`**, and it is a suite defect, not a driver one.
+
+`send_command()` holds `api_lock` across its ENTIRE body: `LOCKTRY`, mailbox write, `WAITATN`,
+`LOCKREL`. Every one of these suites has a bounded wait that, on timeout, `cogstop()`s a still-running
+worker. Spin2 documentation, quoted verbatim: **"Locks owned by cog are NOT released"**, **"Locks must
+be manually released before stopping"**, **"No cleanup code runs in stopped cog."** So the lock is
+orphaned for the life of the program and the NEXT driver call from ANY cog spins forever at
+`repeat until LOCKTRY(api_lock)`.
+
+⭐ **That predicts your measurement exactly: a hang with FLAT stack depth.** A tight spin, not a deep
+call — which is why no watermark rises and no guard breaks. You measured depth 73, flat, observer alive.
+
+⛔ **AND THE REAP DEFEATED THE VERY THING IT WAS BUILT FOR.** `waitForWorkers()` is bounded so a hung
+worker cannot cost the run its totals line — then the reap orphaned the lock and cost the run its
+totals line anyway.
+
+**FOUR suites carry it**, which is why the guard lives in `isp_rt_utilities` and not in one of them:
+`multicog`, `cogcwd`, `stress`, `async`. (`async`'s own comment already said *"the caller's
+unconditional cogstop reaps the cog."*) `utils.noteReapedCog()` records it once as a named failing
+test; `utils.driverWedged()` makes the suite stop calling the driver and go to its summary.
+
+⚠ **This says NOTHING about `file_ops` at #34.** That one is two independent cogs stopping together and
+is still unexplained. Do not let this cause absorb it.
+
+## 2. WHAT TO RUN
+
+**1. A sweep.** `./run_regression.sh --stack-report`
+
+What to look for, and it is a THREE-WAY outcome, not pass/fail:
+
+- ⭐ **`multicog` now reports a score instead of hanging** — even a failing one. That confirms the
+  mechanism: the lock was the reason the totals line never arrived.
+- ⭐ **If the named test `no cog was reaped while holding the driver lock` appears**, a worker really did
+  time out, and the reap really was the wedge. That line is the diagnosis printing itself.
+- ⛔ **If `multicog` still hangs at #13 with the observer alive and depth flat**, the orphaned lock is
+  NOT the mechanism and I am wrong. Say so plainly — that is a clean refutation and I would rather have
+  it than a patch that papers over it.
+
+**2. Report `file_ops` #34 separately** whatever happens. It is the other class.
+
+## 3. ON STACK_SIZE — YOUR OUTSTANDING CONDITION IS ACCEPTED AND STILL OPEN
+
+192 is shipping on a measurement (153 of 512, reproduced exactly across two sweeps on two drivers) that
+has not been taken under the condition the formula requires — a FULL GREEN sweep. Correct, recorded,
+and it stays open until a green sweep produces it. ⚠ `0 fail` with two suites at `0/0` is not green,
+and I have not written it up as though it were.
+
+## 4. WHAT I FIXED IN MY OWN WORK, BECAUSE IT WOULD HAVE LOOKED RIGHT AND DONE NOTHING
+
+My first pass put the `driverWedged()` guards inside `cogcwd` and `stress`'s sub-methods
+(`runTest1_...`), where `return` exits only that test and `runTests()` carries on into the wedged
+driver. Eight guards that would have read correctly in review and had no effect. Caught by a check that
+asserts every guard sits in `runTests()`; re-verified 4 / 5 / 4 / 13, all in `runTests()`.

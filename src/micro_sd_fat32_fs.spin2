@@ -4921,6 +4921,25 @@ PRI send_command(op_cmd, p0, p1, p2, p3) : status
 ' out -- SUCCESS as well as failure -- so ERROR() describes the most recent operation
 ' rather than the last failure since boot. See the note on ERROR() itself.
 
+' *** DO NOT cogstop A COG THAT MIGHT BE INSIDE THIS METHOD. ***
+' api_lock is held across the WHOLE body below -- LOCKTRY, mailbox write, WAITATN,
+' LOCKREL. A cog stopped anywhere in that window never reaches its LOCKREL, and P2
+' hardware locks are NOT released when a cog stops. The Spin2 documentation is explicit:
+' "Locks owned by cog are NOT released", "Locks must be manually released before
+' stopping", "No cleanup code runs in stopped cog".
+'
+' The lock is then orphaned for the life of the program, and the NEXT call from ANY cog
+' spins forever at `repeat until LOCKTRY(api_lock)`. It presents as a hang with a FLAT
+' stack depth -- a tight spin, not a deep call -- which is why a stack watermark cannot
+' see it and a guard does not break.
+'
+' Measured 2026-08-31: SD_RT_multicog_tests reaped a timed-out worker with cogstop() and
+' hung at test #13 with its observer still ticking and depth flat at 73. The suite's own
+' bounded wait existed so a hung worker could not cost the run its totals line, and the
+' reap cost it the totals line anyway. A consumer that must stop a cog which uses this
+' driver has to get that cog to leave send_command first -- there is no way to recover
+' the lock from outside.
+
 ' Verify worker cog is running
 
   if cog_id == -1
