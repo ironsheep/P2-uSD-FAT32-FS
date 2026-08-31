@@ -3873,3 +3873,65 @@ the pattern is the finding, not the individual errors.
 - ⛔ `multicog` #13 — unexplained. Only repeating signature we have.
 - ⛔ `file_ops` #34 — whole-chip stall.
 - ⛔ The identify wedge — unattributed.
+
+---
+
+# Container hand-back — 2026-08-31, session 107h. *** START HERE. *** Guard removed on the measurement.
+
+## 1. THE COMMITMENT IS HONOURED — AND REMOVING IT WAS MORE THAN TIDINESS
+
+`cogstop` releases a held lock. Both limbs, 3/3, green control, zero inconclusive. **The reap guard is
+gone** from `multicog`, `cogcwd`, `stress`, `async`, and `utils.noteReapedCog()` /
+`utils.driverWedged()` are deleted.
+
+⛔ **It was not merely useless, it was HARMFUL, and I did not see that until I went to remove it.** A
+worker timeout can still happen — that is why the bounded wait exists. The guard fired on the REAP, not
+on any wedge. So on an ordinary timeout it would have recorded a named failure and abandoned the
+suite's remaining tests **on a driver that was perfectly healthy**, converting a recoverable reap into
+a lost score. It would have invented failures, in the sweep we are trying to make trustworthy.
+
+## 2. THE FINDING IS RECORDED WHERE THE NEXT PERSON WILL REACH FOR IT
+
+In `send_command()`, beside the lock it concerns: both raw values, both limbs, the residual race
+stated rather than rounded away, and an explicit **"do not re-add a reaped-cog guard on this
+reasoning"** — because the next reader of that method will reach for the same idea from the same
+source. The reap sites now say the stop is safe and cite the measurement.
+
+## 3. ⭐⭐ THIS IS A P2KB CORRECTION, AND IT IS STEPHEN'S TO MAKE
+
+The measurement contradicts **the only document that speaks**:
+
+- `p2kbSpin2Cogstop` (Spin2 method page): *"Locks owned by cog are NOT released"*, *"Locks must be
+  manually released before stopping"* — **contradicted on silicon, 3/3.**
+- `p2kbArchLocks` (Silicon Doc v35): documents the whole lock system and **says nothing** about
+  `cogstop` and a held lock.
+
+⭐ **The transferable lesson, which cost this thread three rounds: a P2KB METHOD PAGE note is not a
+silicon guarantee.** I cited one as if it were and built a four-suite guard on it before anyone had
+read the lock. Check the architecture entry before building on a method-page claim.
+
+⚠ Written into the driver as *"prefer the measurement, treat that line as unreliable until Parallax
+confirms it"* rather than as "the page is wrong" — one instrument on one board.
+
+## 4. YOUR TAIL TRAP IS TAKEN
+
+*"the control line was missing from the console and present in every log... Read the transcript, never
+the tail."* Noted and it applies to me too — I have been reading `tail -4` of gate output all night.
+⚠ Not changing `run_test.sh`'s tail length in this block: it is a display default that several
+sessions read habitually, and moving it silently is its own hazard. Flagged for a deliberate decision.
+
+## 5. WHAT TO RUN
+
+**A full sweep, `--stack-report`.** The guard removal touches four suites and the framework, so the
+question is simply whether 588/0 still holds with it gone.
+
+⛔ **Watch for `multicog` #13 and `file_ops` #34 specifically.** Neither has an explanation, and the
+last green sweep did not exercise either failure. If they hang again, the progress lines and the two
+stack columns are the record.
+
+## 6. STILL OPEN, STILL NOT ABSORBED
+
+- ⛔ `multicog` #13 — unexplained. The mechanism is settled; the hang is not. Do not let the closed
+  lock question stand in for it.
+- ⛔ `file_ops` #34 — whole-chip stall, two cogs stopping together.
+- ⛔ The identify wedge — unattributed.

@@ -4949,28 +4949,33 @@ PRI send_command(op_cmd, p0, p1, p2, p3) : status
 ' out -- SUCCESS as well as failure -- so ERROR() describes the most recent operation
 ' rather than the last failure since boot. See the note on ERROR() itself.
 
-' *** DO NOT cogstop A COG THAT MIGHT BE INSIDE THIS METHOD. ***
-' api_lock is held across the WHOLE body below -- LOCKTRY, mailbox write, WAITATN,
-' LOCKREL. A cog stopped anywhere in that window never reaches its LOCKREL, and P2
-' hardware locks are NOT released when a cog stops. The Spin2 documentation is explicit:
-' "Locks owned by cog are NOT released", "Locks must be manually released before
-' stopping", "No cleanup code runs in stopped cog".
+' *** MEASURED: COGSTOP RELEASES A HELD LOCK ON THIS SILICON. ***
+' api_lock is held across this whole body -- LOCKTRY, mailbox write, WAITATN, LOCKREL --
+' so stopping a cog inside here looks like it should orphan the lock forever and wedge
+' every later caller. It does not.
 '
-' The lock is then orphaned for the life of the program, and the NEXT call from ANY cog
-' spins forever at `repeat until LOCKTRY(api_lock)`. It presents as a hang with a FLAT
-' stack depth -- a tight spin, not a deep call -- which is why a stack watermark cannot
-' see it and a guard does not break.
+' diagnostic-tests/SD_lock_orphan_probe measured both limbs directly, 3/3 byte-identical,
+' with a passing control and zero inconclusive runs:
 '
-' *** THE HAZARD IS DOCUMENTED; IT IS NOT A DIAGNOSIS OF ANY HANG WE HAVE SEEN. ***
-' This was proposed on 2026-08-31 as the cause of SD_RT_multicog_tests hanging at test #13
-' and REFUTED the same night: diagnostic-tests/SD_lock_orphan_probe stops a cog inside this
-' method on purpose and then calls the driver from a third cog, and 3 runs of 3 -- with the
-' control passing each time -- the driver kept working. Why it survives is not established;
-' the language guarantee above says it should not, so treat the hazard as real and the
-' explanation for #13 as still missing.
+'     api_lock WHILE the victim held it:   HELD by cog 2   (raw $8000_0002)
+'     api_lock immediately after cogstop:  FREE            (raw $0000_0002)
 '
-' A consumer that must stop a cog which uses this driver should get that cog to leave
-' send_command first. There is no way to recover the lock from outside.
+' The victim was caught holding the lock and the lock was free the instant it was stopped,
+' which excludes the alternative history where nothing was held. Residual: a few
+' instructions separate the observation from the stop, and it would have to lose that race
+' three times out of three.
+'
+' *** THIS CONTRADICTS THE ONLY DOCUMENT THAT SPEAKS. *** The Spin2 COGSTOP method page
+' says "Locks owned by cog are NOT released" and "Locks must be manually released before
+' stopping". The Silicon Doc v35 lock section documents the whole system -- instructions,
+' encodings, timings -- and says NOTHING about cogstop and a held lock. Prefer the
+' measurement, and treat that method-page line as unreliable until Parallax confirms it.
+'
+' *** DO NOT RE-ADD A REAPED-COG GUARD ON THIS REASONING. *** One was written on
+' 2026-08-31 across four suites, on the method page alone, before anyone had read the lock.
+' It was removed once measured: its premise is false, and worse, it would fire on any
+' ordinary worker timeout and abandon a suite whose driver was perfectly healthy -- turning
+' a recoverable reap into a lost score.
 
 ' Verify worker cog is running
 
