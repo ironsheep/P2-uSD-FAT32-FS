@@ -95,7 +95,7 @@ DAT
     busy_in_driver  LONG    0
     busy_iters      LONG    0
 
-PUB main() | busyCog, probeCog, savedDepth, savedSize, stoppedInDriver, lockState
+PUB main() | busyCog, probeCog, savedDepth, savedSize, stoppedInDriver, lockState, lockBefore, started
 
     debug(" ")
     debug("=== SD_lock_orphan_probe: does cogstop inside send_command orphan api_lock? ===")
@@ -169,19 +169,45 @@ PUB main() | busyCog, probeCog, savedDepth, savedSize, stoppedInDriver, lockStat
 
     waitms(BUSY_SPIN_MS)
 
-    ' Wait for the victim to be INSIDE the driver call, then stop it there. Bounded, so a
-    ' victim that never enters the window is reported rather than waited on forever.
+    ' *** STOP THE VICTIM AT A MOMENT WE HAVE JUST SEEN IT OWN THE LOCK. ***
+    ' The previous version waited on busy_in_driver -- a proxy for "inside sd.sync()",
+    ' which CONTAINS the locked region but is wider than it. FREE-after was then consistent
+    ' with two histories the run could not separate: cogstop released the lock, or the
+    ' victim had already released it normally and there was nothing to orphan. The residue
+    ' in bits 3:0 cannot discriminate either, since the victim is the last owner under both.
+    '
+    ' So gate the stop on the lock itself. Spin until LOCKCHK reports it HELD BY THE VICTIM,
+    ' then stop it immediately. debugLockState() takes no lock and sends no command, so
+    ' sampling it does not contend with the thing it observes.
+    '
+    ' The residual gap is now a few instructions between the observation and the cogstop,
+    ' instead of the whole unlocked slice of a driver call. It is not zero, and is not
+    ' claimed to be.
     stoppedInDriver := 0
-    if waitUntil(@busy_in_driver, PROBE_MS) <> 0
-        cogstop(busyCog)
-        ' Read it back AFTER the stop. A stopped cog cannot change a hub long, so this is
-        ' the state at the instant of the stop rather than a guess about it.
-        stoppedInDriver := busy_in_driver
+    lockBefore := 0
+    started := getms()
+    repeat
+        lockBefore := sd.debugLockState()
+        if lockBefore < 0 AND (lockBefore & $F) == busyCog
+            quit
+    while (getms() - started) < PROBE_MS
 
-    ' *** READ THE LOCK ITSELF. *** Everything before this argued about api_lock from the
-    ' outside; nothing had looked at it. LOCKCHK is non-destructive and readable by a cog
-    ' that does not own the lock, so this cannot perturb what it measures.
+    if NOT (lockBefore < 0 AND (lockBefore & $F) == busyCog)
+        cogstop(busyCog)
+        debug("  *** NEVER OBSERVED THE VICTIM HOLDING api_lock. ***")
+        reportLock(@"last sample while the victim ran", lockBefore)
+        debug("  RESULT: INCONCLUSIVE -- the before-limb was not established")
+        debug(" ")
+        debug("END_SESSION")
+        return
+
+    cogstop(busyCog)
+    ' Read back AFTER the stop: a stopped cog cannot change a hub long, so this is the
+    ' state at the instant of the stop rather than a guess about it.
+    stoppedInDriver := busy_in_driver
     lockState := sd.debugLockState()
+
+    reportLock(@"WHILE the victim held it, before the stop", lockBefore)
     reportLock(@"immediately after the stop", lockState)
 
     debug("  busy cog iterations before the stop: ", udec_(busy_iters))
@@ -201,6 +227,8 @@ PUB main() | busyCog, probeCog, savedDepth, savedSize, stoppedInDriver, lockStat
         reportLock(@"after the probe completed", sd.debugLockState())
         debug(" ")
         debug("*** RESULT: NOT ORPHANED. The mechanism is WRONG. ***")
+        debug("    The lock was OBSERVED HELD BY THE VICTIM and read FREE after the stop,")
+        debug("    so cogstop released it. This is not a case of nothing having been held.")
         debug("    A cog stopped inside send_command did NOT wedge the driver, so the")
         debug("    orphaned-lock explanation for multicog #13 does not hold and the")
         debug("    guard added to four suites is not treating the real cause.")
@@ -227,9 +255,9 @@ PRI reportLock(pWhen, state)
     if state == sd.E_NOT_MOUNTED
         debug("  api_lock ", zstr_(pWhen), ": NO LOCK ALLOCATED")
     elseif state < 0
-        debug("  api_lock ", zstr_(pWhen), ": HELD by cog ", udec_(state & $F), "  (raw $", uhex_long_(state), ")")
+        debug("  api_lock ", zstr_(pWhen), ": HELD by cog ", udec_(state & $F), "  (raw ", uhex_long_(state), ")")
     else
-        debug("  api_lock ", zstr_(pWhen), ": FREE  (raw $", uhex_long_(state), ")")
+        debug("  api_lock ", zstr_(pWhen), ": FREE  (raw ", uhex_long_(state), ")")
 
 PRI runProbe() : bCompleted | probeCog
 ' Launch a cog to make ONE ordinary driver call and wait, bounded, for it to come back.

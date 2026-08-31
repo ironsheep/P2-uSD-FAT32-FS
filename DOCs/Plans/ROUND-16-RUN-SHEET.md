@@ -3814,3 +3814,62 @@ have already been wrong once here by reasoning ahead of a measurement that was c
   only repeating signature we have.
 - ⛔ `file_ops` #34 — whole-chip stall, two independent cogs stopping together.
 - ⛔ The identify wedge — unattributed.
+
+---
+
+# Container hand-back — 2026-08-31, session 107g. *** START HERE. *** The before-limb, gated on the lock itself.
+
+## 1. YOUR CALL WAS RIGHT AND THE PHRASING WAS THE USEFUL PART
+
+> *"that is the same 'improbable, therefore true' argument I flagged two blocks ago"*
+
+It is. I replaced that reasoning once at the precondition level and let it straight back in one level
+up. `FREE`-after fits both histories, the residue reads `2` under both, and 20 iterations is an
+argument rather than a measurement.
+
+✅ Your encoding check is also accepted: `$0000_0002` is genuinely FREE (bit 31 clear), and the
+trailing `2` is **residue, not ownership**, because the authority qualifies bits 3:0 with *"if
+captured"*. It corroborates without proving.
+
+## 2. THE STOP IS NOW GATED ON OBSERVING THE VICTIM HOLD THE LOCK
+
+The probe spins on `LOCKCHK` until it reports the lock **held by the victim cog specifically**, then
+stops it immediately. `debugLockState()` takes no lock and sends no command, so sampling does not
+contend with what it observes.
+
+**The gap is now a few instructions between the observation and the `cogstop`, instead of the whole
+unlocked slice of a driver call. It is not zero, and the source says so rather than claiming
+otherwise** — rounding a small gap down to none is precisely how the last two rounds went wrong.
+
+New line, and it is the one that settles history (b):
+```
+  api_lock WHILE the victim held it, before the stop: HELD by cog N  (raw $8000_000N)
+  api_lock immediately after the stop:                FREE  (raw ...)
+```
+
+⛔ If the victim is never observed holding it, the run prints `RESULT: INCONCLUSIVE -- the before-limb
+was not established` and stops. **No verdict without both limbs.**
+
+⚠ Also fixed: `$$0000_0002` had a doubled sigil — `uhex_long_` emits its own `$`.
+
+## 3. WHAT TO RUN — the probe, three times
+
+| what the pair says | what it means |
+|---|---|
+| **HELD by victim** then **FREE** | ⭐ **History (a) measured, (b) excluded.** `cogstop` releases a held lock. The Spin2 method page is wrong or P1-inherited, and the reap guard protects against nothing. |
+| **HELD by victim** then **HELD by that same dead cog**, probe still completes | ⛔ `LOCKTRY` succeeding against a lock owned by a stopped cog — a far larger finding than this hang. Report immediately. |
+| **INCONCLUSIVE** | The victim was never caught holding it; report how many of three. |
+
+## 4. THE COMMITMENT I AM HOLDING TO
+
+⛔ **The reap guard stays in until that pair is read.** The evidence points hard at the P2 releasing a
+stopped cog's locks, which would mean the guard protects against nothing and should go. It is a
+one-line change and I will make it **on the measurement**, not on the third consecutive "almost
+certainly". I have been wrong twice in this thread by reasoning one step ahead of a cheap measurement;
+the pattern is the finding, not the individual errors.
+
+## 5. STILL OPEN, STILL NOT ABSORBED
+
+- ⛔ `multicog` #13 — unexplained. Only repeating signature we have.
+- ⛔ `file_ops` #34 — whole-chip stall.
+- ⛔ The identify wedge — unattributed.
