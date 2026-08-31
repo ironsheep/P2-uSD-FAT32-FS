@@ -4258,12 +4258,16 @@ PUB setTestForceR1(cmdIndex, r1Value, count)
 '' The count is what selects the behaviour under test: 1 leaves a retry able to
 '' succeed, MAX_READ_CRC_RETRIES makes every attempt fail so exhaustion is reached.
 ''
-'' *** NOW MEANINGFUL FOR CMD8 AND CMD58, and it is the only way to reach their collapsed-
-'' response arms. This note used to say the opposite -- that a suppressed frame merely
-'' returned the substituted R1 "in its place" -- which was true only while cmd() clocked the
-'' 32-bit tail unconditionally. It no longer does: substitute an R1 carrying R1_CRC_ERROR or
-'' R1_ILLEGAL_CMD and the reply collapses exactly as spec 7.3.2 describes, which is what
-'' exercises readR3R7()'s retry and initCard()'s refusal to guess.
+'' *** MEANINGFUL FOR CMD8 AND CMD58, and it is the only way to reach their collapsed-
+'' response arms.*** Substitute an R1 carrying R1_CRC_ERROR or R1_ILLEGAL_CMD and the reply
+'' collapses exactly as spec 7.3.2 describes, which exercises readR3R7()'s retry and
+'' initCard()'s refusal to guess an addressing mode.
+''
+'' This note twice said the opposite -- that a suppressed frame merely returned the
+'' substituted R1 "in its place". That was true while cmd() clocked the 32-bit tail
+'' unconditionally, and it stayed true for one further commit AFTER the tail became
+'' conditional, because this hook's early return skips the block where the collapse is
+'' decided. Both halves had to change before the claim was real.
 ''
 '' @param cmdIndex - command index to substitute on (17, 24, ...), or -1 to disarm
 '' @param r1Value - R1 byte to substitute (0..255)
@@ -9767,6 +9771,17 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | timeout, timed_out, r1_start_ms
   if test_force_r1_count > 0 AND op == test_force_r1_cmd
     response := test_force_r1_value
     cmd_r1_ms := 0                                                                  '  a substituted R1 is an R1 that arrived
+    ' *** A SUBSTITUTED R1 MUST COLLAPSE THE REPLY THE WAY A REAL ONE DOES. ***
+    ' This early return skips the CMD8/CMD58 tail block below, where cmd_resp_r1_only is
+    ' normally decided -- so without these two lines the flag kept its PREVIOUS value and a
+    ' forged refusal was handed to the caller as though it were a real 32-bit payload.
+    ' Measured 2026-08-31: forcing R1 = $08 on CMD58 made initCard parse $08 as the OCR,
+    ' read CCS = 0, choose byte addressing, and fail the mount at the BPB with
+    ' E_BAD_SECTOR_SIZE -- so the test asserting E_BAD_RESPONSE was reporting the HOOK's
+    ' blind spot and not the driver's behaviour. The guard it meant to exercise was never
+    ' reached. A hook that cannot reproduce the thing it forges tests only itself.
+    if op == CMD8 OR op == CMD58
+      cmd_resp_r1_only := ((response & R1_COLLAPSE_MASK) <> 0) ? 1 : 0
     test_force_r1_count--
     test_error_count++
     if op <> CMD17 AND op <> CMD24 AND op <> CMD18 AND op <> CMD25 AND op <> CMD55
