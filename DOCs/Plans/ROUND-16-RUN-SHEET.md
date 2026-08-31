@@ -3753,3 +3753,64 @@ for as a class rather than fixing one at a time.
 - ⚠ `SUITE_STACK_LONGS = 1024` vs deepest observed 128. Not trimming it while suites still hang
   occasionally: a stack cut close during an unexplained-stall investigation adds a candidate cause
   rather than removing one.
+
+---
+
+# Container hand-back — 2026-08-31, session 107f. *** START HERE. *** Stop arguing about the lock and read it.
+
+## 1. YOUR QUESTION IS THE RIGHT ONE, AND IT EXPOSED A GAP IN HOW I SOURCED THIS
+
+`sync()` is unconditional, the stop landed inside the call 3/3 across 60+ iterations, and the driver
+lived. So the language guarantee and the silicon disagree.
+
+⛔ **And my citation was weaker than I presented it.** I quoted *"Locks owned by cog are NOT released"*
+from the Spin2 **COGSTOP method page** and treated it as a silicon guarantee. The **hardware** doc
+(`p2kbArchLocks`, Silicon Doc v35) describes the lock state — bit 31 captured, bits 3:0 owner — and
+**says nothing about what `cogstop` does to it**. A method-page note and a silicon guarantee are not
+the same class of source, and I built a four-suite guard on the weaker one.
+
+⭐⭐ **AND EVERY STEP SO FAR INFERRED THE LOCK'S STATE FROM THE DRIVER'S BEHAVIOUR. NOTHING HAD READ
+THE LOCK.** That is the same mistake you caught in the precondition, one level up.
+
+## 2. THE PROBE NOW READS `api_lock` DIRECTLY
+
+New observe-only getter `sd.debugLockState()` (gated `SD_INCLUDE_DEBUG`, beside the other debug
+getters) returns `LOCKCHK(api_lock)` — **non-destructive, and readable by a cog that does not own the
+lock, so it cannot perturb what it measures.**
+
+The probe reports it in words at two named moments:
+
+```
+  api_lock immediately after the stop: HELD by cog 3  (raw $8000_0003)
+  api_lock after the probe completed:  FREE  (raw $0000_0000)
+```
+
+Raw value AND reading, deliberately: this vehicle already produced one sentinel that read as a
+quantity tonight, and a bare `$8000_0003` is one more number a reader has to decode correctly.
+
+## 3. WHAT TO RUN — `./run_test.sh ../diagnostic-tests/SD_lock_orphan_probe.spin2 -t 60`, three times
+
+**The lock lines are now the primary datum. The verdict line is secondary.** Three outcomes, each
+meaning something different:
+
+| what the first lock line says | what it means |
+|---|---|
+| **FREE** right after the stop | ⭐ The P2 releases a stopped cog's locks. The Spin2 method page is wrong or P1-inherited, **the mechanism is dead at the root, and the guard in four suites protects against nothing.** |
+| **HELD by cog N** and the probe still completed | ⛔ Extraordinary — `LOCKTRY` would be succeeding against a lock owned by a stopped cog. That makes the driver's mutual exclusion weaker than it looks, **well beyond this hang**. Report immediately. |
+| **NO LOCK ALLOCATED** | Something else entirely; the driver was not in the state assumed. |
+
+⚠ Report the raw values verbatim. If the three runs disagree with each other, that is itself the
+finding.
+
+## 4. WHAT I AM NOT DOING UNTIL THAT COMES BACK
+
+⛔ **Not removing the reap guard**, even though it now looks likely to be unnecessary. If the lock
+reads FREE, removing it is a one-line change I will make on evidence rather than on a second guess. I
+have already been wrong once here by reasoning ahead of a measurement that was cheap to take.
+
+## 5. STILL OPEN, STILL NOT ABSORBED
+
+- ⛔ `multicog` #13 — unexplained. Observer alive, depth flat at 73, stop point repeating. Still the
+  only repeating signature we have.
+- ⛔ `file_ops` #34 — whole-chip stall, two independent cogs stopping together.
+- ⛔ The identify wedge — unattributed.

@@ -95,7 +95,7 @@ DAT
     busy_in_driver  LONG    0
     busy_iters      LONG    0
 
-PUB main() | busyCog, probeCog, savedDepth, savedSize, stoppedInDriver
+PUB main() | busyCog, probeCog, savedDepth, savedSize, stoppedInDriver, lockState
 
     debug(" ")
     debug("=== SD_lock_orphan_probe: does cogstop inside send_command orphan api_lock? ===")
@@ -178,6 +178,12 @@ PUB main() | busyCog, probeCog, savedDepth, savedSize, stoppedInDriver
         ' the state at the instant of the stop rather than a guess about it.
         stoppedInDriver := busy_in_driver
 
+    ' *** READ THE LOCK ITSELF. *** Everything before this argued about api_lock from the
+    ' outside; nothing had looked at it. LOCKCHK is non-destructive and readable by a cog
+    ' that does not own the lock, so this cannot perturb what it measures.
+    lockState := sd.debugLockState()
+    reportLock(@"immediately after the stop", lockState)
+
     debug("  busy cog iterations before the stop: ", udec_(busy_iters))
     if stoppedInDriver <> 0
         debug("  PRECONDITION MET: the stop landed INSIDE the driver call")
@@ -192,6 +198,7 @@ PUB main() | busyCog, probeCog, savedDepth, savedSize, stoppedInDriver
 
     if runProbe() <> 0
         debug("  probe COMPLETED (status=", sdec_(probe_status), ")")
+        reportLock(@"after the probe completed", sd.debugLockState())
         debug(" ")
         debug("*** RESULT: NOT ORPHANED. The mechanism is WRONG. ***")
         debug("    A cog stopped inside send_command did NOT wedge the driver, so the")
@@ -206,6 +213,23 @@ PUB main() | busyCog, probeCog, savedDepth, savedSize, stoppedInDriver
 
     debug(" ")
     debug("END_SESSION")
+
+PRI reportLock(pWhen, state)
+' Say what the driver lock actually is, in words, at a named moment.
+'
+' LOCKCHK returns bit 31 = captured and bits 3:0 = owning cog. Printed as BOTH the raw
+' value and its reading, because a raw hex here would be one more number a reader has to
+' decode -- and this vehicle has already produced one sentinel that read as a quantity.
+'
+' @param pWhen - Label for the moment being reported
+' @param state - LOCKCHK result, or E_NOT_MOUNTED if no lock is allocated
+
+    if state == sd.E_NOT_MOUNTED
+        debug("  api_lock ", zstr_(pWhen), ": NO LOCK ALLOCATED")
+    elseif state < 0
+        debug("  api_lock ", zstr_(pWhen), ": HELD by cog ", udec_(state & $F), "  (raw $", uhex_long_(state), ")")
+    else
+        debug("  api_lock ", zstr_(pWhen), ": FREE  (raw $", uhex_long_(state), ")")
 
 PRI runProbe() : bCompleted | probeCog
 ' Launch a cog to make ONE ordinary driver call and wait, bounded, for it to come back.
