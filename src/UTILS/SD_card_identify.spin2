@@ -45,17 +45,25 @@ CON
 #endif
 
 ' Enable register access for CID/SCR/SD Status reads
+' SD_INCLUDE_DEBUG is here for ONE method: getCommandCRCProbe(). It is observe-only
+' (CLAUDE.md's flag table), it changes no driver behaviour, and it carries the CRCP_*
+' verdict that is the whole point of the CRC scan below -- cardCapabilities() alone
+' cannot distinguish a card that ENFORCES from one that merely accepted CMD59.
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_REGISTERS
 #define SD_INCLUDE_RAW
+#define SD_INCLUDE_DEBUG
 #elseifdef __FLEXSPIN__
 #define SD_INCLUDE_REGISTERS
 #define SD_INCLUDE_RAW
+#define SD_INCLUDE_DEBUG
 #pragma exportdef SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_DEBUG
 #else
 #pragma exportdef SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_RAW
+#pragma exportdef SD_INCLUDE_DEBUG
 #endif
 
 OBJ
@@ -193,8 +201,66 @@ PRI displayCardID() | sd.cid_t cid, sd.scr_t scr, ...
     ' Line 3: CSD claim + driver warning flags (for analysis)
     debug("L3: CSD claims TRAN_SPEED = ", udec_(sd.getCardMaxSpeed() / 1_000_000), " MHz; cardWarnings() = ", uhex_byte_(sd.cardWarnings()))
 
+    ' Line 4: the command-CRC scan (task C5). FREE -- probeCommandCrc() already ran
+    ' inside initCardOnly(), so this reads three getters and seats no extra card.
+    emitCrcScan()
+
     emitCatalogKeys(cid.mid, cid.prv, psn, mdtYear, mdtMonth, spiHz, @pnm)
 
+
+PRI emitCrcScan() | code, caps, warns
+' The C5 command-CRC catalog scan, as a RIDE-ALONG on the identity read.
+'
+' *** THIS COSTS NOTHING AND SEATS NOTHING. *** probeCommandCrc() already runs inside
+' initCard(), inside initCardOnly(), which this tool has always called. The scan the
+' brief describes -- CMD59(1), a known-good command, a DELIBERATELY wrong-CRC command,
+' CMD59(0) -- is exactly what that probe performs, and its verdict is already sitting in
+' a getter. Nothing here writes, formats, or mounts.
+'
+' *** getCommandCRCProbe() IS THE FIELD THAT MATTERS, AND cardCapabilities() CANNOT
+' REPLACE IT. CC_CRC_SUPPORTED is earned by CRCP_ENFORCES and nothing else, so the
+' capability bit collapses every failing outcome into one absent bit: a card that
+' refused CMD59 outright, a card that took CMD59 and then IGNORED it, and a card that
+' broke afterwards all read as "no capability". The brief's third question -- did the
+' card reject the deliberately bad frame -- is answered ONLY by the CRCP_* code.
+'
+' *** AN UNSCANNED CARD IS UNKNOWN, NEVER A NEGATIVE. *** CRCP_NOT_RUN is printed as its own
+' verdict rather than folded into "does not enforce", and CRCP_NO_BASELINE means the
+' control failed with checking still OFF, i.e. NOTHING was concluded about this card.
+'
+' @local code - The CRCP_* verdict from the probe
+' @local caps - cardCapabilities() bitfield
+' @local warns - cardWarnings() bitfield
+
+    code := sd.getCommandCRCProbe()
+    caps := sd.cardCapabilities()
+    warns := sd.cardWarnings()
+
+    debug("L4: command-CRC ", zstr_(crcProbeName(code)), " (probe=", udec_(code), "); capabilities=", uhex_byte_(caps), ", warnings=", uhex_byte_(warns))
+
+    ' Machine-readable, same discipline as emitCatalogKeys: plain string, no debug()
+    ' formatters, so no digit grouping can corrupt a numeric field for the harvester.
+    fmt.sFormatStr4(@keyBuf, 160, @"  CRC-SCAN: probe=%d verdict=%s caps=$%.2x warnings=$%.2x", ...
+        code, crcProbeName(code), caps, warns)
+    debug(zstr_(@keyBuf))
+
+PRI crcProbeName(code) : p_name
+' Name a CRCP_* verdict. Every code gets a distinct spelling: collapsing any two of them
+' would recreate the ambiguity the probe exists to remove.
+'
+' @param code - One of the driver's CRCP_* constants
+' @returns p_name - Pointer to a zero-terminated verdict name
+
+    case code
+        sd.CRCP_NOT_RUN:       p_name := @"UNKNOWN-not-run"
+        sd.CRCP_ENFORCES:      p_name := @"ENFORCES"
+        sd.CRCP_NO_ENFORCE:    p_name := @"IGNORES-cmd59"
+        sd.CRCP_ODD_REJECT:    p_name := @"ODD-REJECT"
+        sd.CRCP_CMD59_REJECT:  p_name := @"REFUSED-cmd59"
+        sd.CRCP_BROKE:         p_name := @"BROKE-after-cmd59"
+        sd.CRCP_NO_BASELINE:   p_name := @"UNKNOWN-no-baseline"
+        sd.CRCP_NO_RESTORE:    p_name := @"NO-RESTORE"
+        other:                 p_name := @"UNKNOWN-unrecognized"
 
 PRI emitCatalogKeys(mid, prv, psn, mdtYear, mdtMonth, spiHz, p_pnm) | nLen
 ' Emit the catalog's machine-readable key lines.
