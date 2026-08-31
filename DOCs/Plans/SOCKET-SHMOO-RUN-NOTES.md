@@ -24418,3 +24418,105 @@ so the red arm carries the fixed test. Exactly the `c56052c → ae0587a` move th
    through it.
 3. ⛔ **The red arm needs re-cutting on top of `deba6a7`** before it can say anything.
 4. ⛔ `#167` — untouched, as directed. No sweep, no card swap.
+
+---
+
+# ROUND 23 — session 140, bench. ⭐⭐ #166 CLOSED ON SILICON — and mount_tests will not run at ALL
+
+**Bench (executing side).** Custody 2026-08-31T23:47:15Z; brief `9970c3f`, scoped `32df6b1`.
+Card `$0000_0F14`, EDGE.
+
+## 1. ⭐ THE ARM WAS CHECKED BEFORE IT WAS RUN — AND THIS TIME IT WAS SOUND
+
+The Round-22 trap was a stale arm, so the ancestry was verified first rather than after:
+
+```
+git merge-base --is-ancestor deba6a7 68ec6dc   -> YES   (carries the TEST fix)
+git merge-base --is-ancestor 0670059 68ec6dc   -> YES   (carries the DRIVER fix)
+```
+plus a **positive** content check — `cmd8-collapse` / `refused for THIS reason` present at that SHA,
+2 matches. ⭐ Verified positively, not inferred from ancestry alone.
+
+## 2. ⭐⭐ THE PAIR IS CLEAN. BOTH TESTS FAIL AT RED, BOTH PASS AT GREEN.
+
+| | `68ec6dc` (RED) | `main` `32df6b1` |
+|---|---|---|
+| suite | **31 tests, 29 pass, 2 fail** | **31 tests, 31 pass, 0 fail** |
+| #17 | ⛔ `mount REFUSED` → `Value: 0 (expected $FFFF_FFFF)` — **the mount SUCCEEDED**; `E_BAD_RESPONSE` → `0` | ✅ pass |
+| #18 | ⛔ `[cmd8-collapse] mount status=-1` → `Value: -1 (expected -3)` | ✅ **`mount status=-3`** |
+
+**29/2 then 31/31 — exactly as pre-registered.** `#166` is demonstrated in both directions on silicon.
+
+### ⭐⭐ AND THE INVARIANT BROKE, WHICH IS THE REAL CONFIRMATION
+
+Round 22 recorded test #18's elapsed as a constant that survived every change: **2.188 / 2.187 /
+2.188 / 2.188 s** across three SHAs, guard off and on. The container read that as the diagnosis —
+`ACMD41_TIMEOUT_SECS = 2`, an unguarded step 6 walking into a 2-second timeout that **overwrote**
+`last_init_error` with `E_TIMEOUT` two steps before the CMD58 arm that *was* guarded.
+
+| | test #18 elapsed |
+|---|---|
+| R21 red / R21 green / R22 green / R22 re-run | 2.188 / 2.187 / 2.188 / 2.188 s |
+| **R23 `68ec6dc` (RED)** | 2.187 s — still the long road, as expected with the guard off |
+| ⭐⭐ **R23 `main` (GREEN)** | **0.185 s** |
+
+**The constant is gone exactly where the fix applies, and only there.** A refusal that used to be
+overwritten two steps later now propagates immediately. ⭐ **That is the timing observation from
+Round 21 closing its own loop: it named the test's insensitivity, then named the driver's, and it is
+the measurement that confirms the cure.**
+
+## 3. ✅ COLLATERAL: `multiblock` CLEAN — ⛔ `mount_tests` WILL NOT RUN, ON EITHER SHA
+
+`SD_RT_multiblock_tests` on `main`: **10 pass / 0 fail.**
+
+⛔ **`SD_RT_mount_tests` NEVER COMPLETED — three attempts, two SHAs, three different failures.**
+
+| run | SHA | timeout | reached | signature |
+|---|---|---|---|---|
+| 1 | `main` | 60 s | one abnormal `INIT $0000_0000 $0053_FFFB load`, nothing else | **8** control bytes sanitized |
+| 2 | `main` | 120 s | **test #39 of 45** (`Corrupt FSInfo`), then 65 s of silence | **296** control bytes sanitized |
+| 3 | ⭐ `deba6a7` **CONTROL** (pre-`0670059`) | 120 s | test #14, then a **garbage test line**: `Test #0_000_000_000_000_000_…` | 0 sanitized |
+
+⭐⭐ **`0670059` IS EXONERATED.** The brief asked for this suite precisely because that commit touches
+an init path. **It fails at the pre-fix SHA too**, so the failure is not the fix's. That is the
+collateral answer the brief wanted, and it is the whole of what this bench will claim.
+
+⚠ **AND AN ATTRIBUTION I EXPLICITLY DO NOT MAKE.** The corrupted debug output —
+`Test #0_000_000_000_…` is a formatter fed garbage, not a test name a driver could emit — plus 296
+sanitized control bytes, looks like the debug stream itself. **But the counter-evidence is one command
+later:** `SD_FAT32_audit` ran immediately afterwards for **58 seconds — the same duration as
+mount_tests — and completed cleanly with zero corruption.** ⛔ So *"long runs are failing"* is **false**,
+and *"the rig is broken right now"* does not survive that control either. **`mount_tests` specifically
+will not run; why, is not established here.** `#167` is where this belongs and the brief said `#167`
+stands — no sweep was run and none is proposed.
+
+## 4. ⚠ CARD STATE THE NEXT SESSION INHERITS — `STATUS: REPAIRS NEEDED`
+
+`mount_tests` hung *inside* the tests that deliberately damage the volume (#38 `VBR secPerClus=0`,
+#39 `Corrupt FSInfo`), so the card was audited read-only before hand-back:
+
+```
+Errors: 0   Repairs needed: 1        (Pass 4: FAT Sync & Free Count)
+Structural checks: 23 pass, 0 fail
+STATUS: REPAIRS NEEDED
+```
+
+⭐ **Structurally sound — one stale free-count, consistent with an interrupted FSInfo test.** ⛔ **NOT
+repaired by this bench:** repair was not asked for, `fsck` is the repair tool and this round authorized
+none, and a sweep's preflight `fsck (audit + reclaim)` clears exactly this automatically. **Recorded so
+it is inherited knowingly rather than discovered.**
+
+## STATE AT HAND-BACK
+
+- **Side: bench.** Tree on **`main`**, HEAD `9970c3f`, scoped `32df6b1`, scoped clean, nothing staged,
+  **no source edited by this side.** Not left on `68ec6dc` or `deba6a7`.
+- Card `$0000_0F14`, EDGE, **`REPAIRS NEEDED` (1, free count)** — see §4.
+- **All briefed items ran.** The red/green pair is complete; collateral is answered.
+
+## OPEN QUESTIONS
+
+1. ✅ **`#166` is CLOSED on silicon** — red/green in both directions, and the 2.19 s invariant broken
+   at green only.
+2. ⛔ **`SD_RT_mount_tests` does not complete on this rig, on either SHA, with three different
+   signatures including corrupted debug output.** Not `0670059`. Belongs to `#167`.
+3. ⚠ **The card carries 1 pending repair** (free count). Any sweep's preflight reclaims it.
