@@ -23082,3 +23082,103 @@ All four green, none of them via the guard — the guard never fired in any of t
    stopping together remains unexplained.
 3. ✅ **CLOSED:** `STACK_SIZE = 192` is certified by a full green sweep; 153/512 reproduced 3/3.
 4. ⛔ **Still not attributed:** the identify wedge. Untouched this block, by the container's decision.
+
+---
+
+# Session 139g — bench — 2026-08-31. THE ORPHANED-LOCK MECHANISM IS REFUTED, 3/3, CONTROL GREEN 3/3.
+
+**Written by:** the EXECUTING agent (macOS host, P2 Edge). Brief: run sheet, session 107d.
+**Written before reading any container response.** Scoped SHA **`7db1e16`** — matches. Tree clean, `main`.
+
+## ⭐ 1. THE VERDICT — IDENTICAL ALL THREE RUNS
+
+```
+CONTROL: probe COMPLETED (status=0) -- the probe works
+  busy cog stopped while calling the driver
+  probe COMPLETED (status=0)
+*** RESULT: NOT ORPHANED. The mechanism is WRONG. ***
+```
+
+| run | CONTROL | TEST verdict |
+|---|---|---|
+| 1 | ✅ COMPLETED (status=0) | **NOT ORPHANED** |
+| 2 | ✅ COMPLETED (status=0) | **NOT ORPHANED** |
+| 3 | ✅ COMPLETED (status=0) | **NOT ORPHANED** |
+
+**The control passed every time, so the probe is not a check that cannot fail** — it demonstrably
+completes when it should. **A cog stopped while hammering the driver did NOT wedge it.** Every run
+reached `END_SESSION` in ~2 s, which is itself consistent with the verdict: the brief predicted a
+missing `END_SESSION` if the driver wedged, and it never did.
+
+⭐ **Stated as plainly as the brief asked for:** the orphaned-`api_lock` explanation for `multicog` #13
+**does not hold**, and the guard added to four suites is not treating the cause of that hang.
+
+## ⚠ 2. BUT THE TEST LIMB'S PRECONDITION IS PROBABILISTIC BY DESIGN, AND IT IS NEVER MEASURED
+
+This does not overturn the verdict. It bounds how much weight the verdict can carry, and the vehicle's
+own comments say so:
+
+```spin2
+' Hammer the driver so that at any instant this cog is ALMOST CERTAINLY inside
+' send_command, holding api_lock and waiting on the worker.       (busyLoop, :193)
+
+' It is looping through send_command, so NEARLY ALL of its time is spent holding
+' api_lock. Stop it where it stands.                              (TEST limb, :148)
+```
+
+`cogstop(busyCog)` lands wherever the victim happens to be. **Nothing in the run reports whether the
+stop actually landed inside the lock-held window** — `busy cog stopped while calling the driver` is a
+statement of intent printed unconditionally, not a measurement. So `NOT ORPHANED` has two readings:
+
+- **(a)** the mechanism is wrong — the intended conclusion; or
+- **(b)** all three stops missed the lock-held window, and the driver survived for an uninteresting reason.
+
+⭐ **Reading (a) is the more likely one, and here is why, so this is not left as bare doubt:** `sync()`
+enters `send_command`, which holds `api_lock` across `LOCKTRY` -> mailbox -> **`WAITATN`** -> `LOCKREL`,
+and the `WAITATN` covers real SD I/O — milliseconds, dominating the loop body. The unlocked fraction is
+tiny, so missing it three times running is improbable. **But "improbable" is an argument, and the
+control is a measurement.** The precondition has one and not the other.
+
+⛔ **What would close it, stated because the gap is cheap to fill and NOT as a proposal — what runs is
+the sheet's to say:** have `busyLoop` publish a flag around the locked region, or read the lock state,
+so the TEST limb can report *"the stop landed with the lock HELD"* and turn "almost certainly" into an
+observation. The control already proves the probe completes; nothing yet proves the experiment happened.
+
+## ⛔ 3. AN INSTRUMENT DEFECT IN THE NEW VEHICLE — A SENTINEL PRINTED AS A QUANTITY
+
+```
+* STACK WATERMARK: 4_294_967_294 of 192 longs
+```
+
+**`4_294_967_294` is `$FFFF_FFFE` — that is `-2`, the "this build has no instrumentation" sentinel**,
+emitted through `udec_()` at `SD_lock_orphan_probe.spin2:135` instead of being suppressed. Commit
+`1528bad` established that `-2` means *no instrumentation* and the line is **suppressed** for it; the
+new probe vehicle re-emits it raw.
+
+⚠ **This is the third member of one family tonight**, and they keep arriving as plausible numbers:
+`count=4_294_967_295` in RUN C's `volume`, the `128 of 1 longs / -127 spare` divide-by-one, and now a
+`-2` reported as four billion. **Nothing here is wrong with the driver** — the vehicle is a diagnostic
+and the line is cosmetic — but a sentinel that renders as a quantity is exactly what made the RUN C
+corruption look like a small failure count.
+
+## 4. STACK_SIZE — ACKNOWLEDGED CLOSED
+
+`192` certified on the 588/0 green sweep, `153 of 512` for the third time across three drivers, card
+`$0000_0F14`. Nothing further owed from this side.
+
+## STATE AT HAND-BACK
+
+- Tree `main`, HEAD/scoped `7db1e16`, scoped clean, nothing staged, no source edited by this side.
+- Card `$0000_0F14`, socket EDGE, **untouched by this block** — the probe performs no writes and no
+  format. Card state is as the 588/0 green sweep left it: `OK (23/23)`.
+- Both briefed steps ran; the probe ran 3× as asked. Nothing owed.
+
+## OPEN QUESTIONS
+
+1. ⛔ **`multicog` #13 has NO explanation again.** The orphaned lock is refuted, so the single-cog hang
+   — observer alive, depth flat at 73, stop point repeating at #13 — is back to unexplained.
+2. ⚠ **The refutation rests on an unmeasured precondition** (section 2). Strong, not airtight.
+3. ⛔ **`file_ops` #34, the whole-chip stall — untouched and unexplained.** Two independent cogs
+   stopping together.
+4. ⛔ **The identify wedge — unattributed, untouched.**
+5. ✅ **CLOSED:** `STACK_SIZE = 192`, certified.
