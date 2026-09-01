@@ -254,6 +254,36 @@ measured those windows **with all thirteen statements compiled in and executing.
   *never place instrumentation in the critical path for timing-sensitive areas* — **not even
   gated default-off.** If removing it changes the measurement, the measurement was shaped wrong.
 
+### The confound reduces to one call, and that is what makes it fixable
+
+Measured in the container on 2026-09-01, by building the capture vehicle three ways and running
+`check_compiles.sh` on each:
+
+| build | result |
+|---|---|
+| `exportdef SD_INCLUDE_INSTRUMENT` (as shipped) | 104/0 |
+| `exportdef SD_INCLUDE_DEBUG` instead | **104/0 — `SD_INCLUDE_INSTRUMENT` is not needed at all** |
+| neither | **103/1** — `SD_bus_capture.spin2:1683: Expected an object constant, structure, or method` |
+
+Line 1683 is `halfPeriod := sd.debugGetCurrentHp()`. It is the **only** thing standing between the
+capture vehicle and a build with no driver diagnostics in it. Of the ten driver methods the capture
+calls, the others need `SD_INCLUDE_RAW`, `SD_INCLUDE_REGISTERS`, `SD_INCLUDE_SPEED` or no gate at all
+— none needs `SD_INCLUDE_DEBUG`.
+
+⭐ **So the whole confound is one dependency: the capture must read `hp`, and the only getter for
+`hp` lives behind the same flag that injects thirteen statements into the window being measured.**
+
+That is the *"if removing it breaks the measurement, it was shaped wrong"* clause of the rule biting
+exactly. Two fixes are available and they are not equivalent — **the choice is recorded in task #168
+and is Stephen's**, because one of them is a gate move in the driver:
+
+- **Finish A0.2 properly** — relocate the thirteen statements out of the windows, so the gate stops
+  mattering. This is what the rule actually demands and it is owed whether or not the campaign wants
+  it. It does not, by itself, let anyone *measure* the improvement.
+- **Give `hp` a getter outside `SD_INCLUDE_DEBUG`** — `hp` is bus-rate configuration, and its natural
+  neighbour `getSPIFrequency()` is ungated. This is what makes the clean build *measurable*, and the
+  delta between the two builds is the eradication's real timing price, which has never been taken.
+
 ⚠ **And the capture cannot tell you any of this.** The `[[CAP-H]]` header records the capture arm,
 the card, `sysclk`, `hp`, `spihz` and every gate verdict — but **not the driver's compiled feature
 set**. A reader holding only the `.cap` file cannot determine which build produced it. For a
