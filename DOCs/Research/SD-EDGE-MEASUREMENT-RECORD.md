@@ -328,6 +328,43 @@ with the number than without it. Once the vehicle stops pulling `SD_INCLUDE_DEBU
 capture **both** builds, and **the R6/R12 delta between them is the answer**: the eradication's real
 timing price, which has never been measured and is exactly what A0.2 was supposed to deliver.
 
+#### ⛔⛔ It is not just this campaign. EVERY timing and throughput instrument builds the same way.
+
+Surveyed 2026-09-01 across `diagnostic-tests/`:
+
+| instrument | exports | what it produces |
+|---|---|---|
+| `SD_bus_capture` | `SD_INCLUDE_INSTRUMENT` | this campaign's captures |
+| `SD_speed_characterize` | `SD_INCLUDE_DEBUG` + `SD_INCLUDE_INSTRUMENT` | **the card catalog's throughput numbers** |
+| `SD_streamer_speed_test` | `SD_INCLUDE_ALL` | streamer throughput |
+| `SD_frequency_characterize` | `SD_INCLUDE_ALL` | rate characterization |
+| `SD_tx_phase_shmoo` | `SD_INCLUDE_ALL` | **the write-side pad sweeps** |
+| `SD_hs_align_sweep` | `SD_INCLUDE_ALL` | **`align_delay` sweeps** |
+| `SD_phase_sweep_test` | `SD_INCLUDE_ALL` | **phase sweeps** |
+
+`SD_INCLUDE_ALL` implies `SD_INCLUDE_DEBUG`. **So every number this project has ever measured about
+timing or throughput was measured with those thirteen statements executing.** Two consequences, and
+they are not of equal weight:
+
+**The lighter one — throughput.** The card catalog's KB/s figures are the instrumented driver's, not
+the shipped driver's. That is H3's own subject and is now recorded there.
+
+**⛔ The heavier one — the phase pad tables, which ship.** `FOUR-WIRE-BUS-DECODER-SPRINT-PLAN.md:171`
+describes the five S3 statements as *"sitting **inside the phase window that sets the burst's
+alignment**."* The pad and `align_delay` values baked into the driver were chosen from sweeps run on
+a build that contains them — and **production ships without them**.
+
+⚠ **There is a good reason to expect this is harmless, and it is not good enough on its own.** The
+statements execute *before* the burst starts, and the burst's alignment is a `WAITX` measured from
+the SCK start — so delaying the whole burst should shift SCK and streamer together and leave the
+*relative* phase untouched. That is a mechanism argument, not a measurement, and this project has
+had three confident mechanism arguments invert on measurement.
+
+⭐ **The clean-build capture already owed settles this for free, and it is the more important half of
+that run.** The phase cells R2, R3 and R10 are measured in every capture. Take them on both builds:
+**identical means phase is unaffected and the pad tables stand; a shift means the shipped pads were
+chosen on a build no user runs.** Nothing extra needs building — the rows are already there.
+
 ⚠ **And the capture cannot tell you any of this.** The `[[CAP-H]]` header records the capture arm,
 the card, `sysclk`, `hp`, `spihz` and every gate verdict — but **not the driver's compiled feature
 set**. A reader holding only the `.cap` file cannot determine which build produced it. For a
