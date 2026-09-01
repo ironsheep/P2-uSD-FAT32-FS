@@ -342,7 +342,8 @@ because whoever settles the archive question (§3) should know it exists before 
 | Retire the archived M1 prior, or keep it and explain our number | **Stephen's decision** — reserved at ROUND-16-RUN-SHEET.md:2438 |
 | R6/R12 — measure the windows on a build without `SD_INCLUDE_DEBUG` | a capture vehicle that can take a capture without compiling driver diagnostics into the path |
 | R6/R12 — a registered disposition for a reading 3× *over* the band | pre-registration, before the next run |
-| W4 — is the expectation wrong, or is idle-high itself the finding | re-examine the row against the driver's MOSI idle state |
+| W4 — is the early LOW the streamer pre-loading bit 0, or the teardown driving low late | **a fixture whose first payload byte has its MSB set** — task #169. Both stamps we hold begin `$00`, so neither can separate them |
+| W4's registered expectation and departure text | both are wrong as written; **re-registration**, task #140 — not a quiet edit |
 | `[[CAP-H]]` records no compiled feature set | a header field, per `DOCs/Research/SD-CAP-FORMAT.md` |
 | R8 needs a marker channel; R7 needs an analogue pass | B-campaign scope |
 
