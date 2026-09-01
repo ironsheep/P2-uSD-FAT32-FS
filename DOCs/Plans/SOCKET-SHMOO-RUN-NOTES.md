@@ -25813,3 +25813,95 @@ This is the project's own family: **plausible-looking structure fitted to degene
 3. ⛔ **`SD_tx_phase_shmoo` recommends a failing pad when all pads fail.** Systematic, seen twice.
 4. ⚠ **Item 3's capture views need a `TX_WYPIN_EARLY` arm in `SD_bus_capture`**, which does not exist.
 5. ✅ **Control constant: hp=7 shipped = teeth at 8/15/22/29, period 7, residue 1, safe centre 11.**
+
+---
+
+# ROUND 38 — session 141, bench. RUN 1 of the BENCH RUN ORDER. ⭐ 31/31, AND GUARD 3 HAS ITS NUMBER
+
+**Bench (executing side).** Custody `2026-09-01T23:14:32Z`; brief = `ROUND-16-RUN-SHEET.md:5558`
+"BENCH RUN ORDER", scoped SHA `79501a3` **verified before building**, scope clean.
+Card `$0000_0F14`, EDGE — **identity verified by instrument at 23:16:29Z**, not carried on assertion.
+Power cycle by Stephen at ~23:17Z on the bench's request; **RUN 1 is the first run after it.**
+
+## 0. Brief validation (§2a rule 3) — ACCEPTED, with one gap recovered rather than bounced
+
+All four §7 items present, including *what it invalidated*. Every R37 observation answered.
+Targets exist, `run_regression.sh --log` is real, glob finds **30 suites** as claimed.
+
+⚠ **RUNS 3 and 4 carry no invocation line** — only "same arms as the v2 pair". Recovered from this
+log's own R35/R36 entries (read arm `-D PATTERN_LBA` then `-D PROBE_STAMPED -D EXPORT_CAP`; write arm
+`-D WRITE_CAPTURE -D PATTERN_LBA -D EXPORT_CAP`). Reading the bench's own record is not inventing, so
+the baton was not bounced — but the container may want to write the two lines into the sheet.
+
+## 1. ⭐ RESULT: 31 tests, 31 pass, 0 fail. Suite stack watermark 81 of 1_024 longs.
+
+`SD_RT_guard_limb_tests_260901-171811.log`, 176 lines, `exit 0`, END_SESSION reached.
+Verified by reading the whole log, not the tail: zero `FAIL` tokens (the single `grep` hit on
+line 101 is a **test name** containing `E_BAD_CHAIN`, not a verdict).
+
+**This is the first silicon observation of all three guards firing**, each against a paired disarmed
+control in the same session. Five groups, all green.
+
+## 2. ⭐⭐ THE DELIVERABLE — GUARD 3's CYCLIC ARM, TIMED FOR THE FIRST TIME
+
+The 100 001-iteration cap walk sits between test #28's pass and test #29's assertion:
+
+```
+17:18:09.927  #28 Create fixture file          -> pass
+17:18:10.889  #29 Delete of a cyclic chain is refused   status: -25   -> pass
+```
+
+| measure | value |
+|---|---|
+| **#28-pass → #29-report, wall** | **962 ms** |
+| less this suite's own control deletes (#27 = 6 ms, #31 = 15 ms) | **≈ 946 ms is the cap walk itself** |
+| per iteration | **≈ 9.5 µs**, i.e. **≈ 3 300 sysclks** at 350 MHz |
+| whole suite, first test heading → final tally | **1.19 s** |
+| `run_test.sh` reported elapsed / total wall incl. compile | **4 s** / 14 s |
+
+⭐ **The all-cache-hit reasoning from source was right.** Open question 1 is answered: guard 3 costs
+about **one second**, not the minutes that would have looked like a hang inside a sweep. `-t 300` was
+generous by a factor of ~75. **The suite adds ~1 s to the full regression and needs no special
+handling there** — which is a genuinely useful negative result for RUN 2's predictability.
+
+## 3. The two error codes the brief pre-warned about — BOTH observed exactly as predicted
+
+Punch (w) is confirmed on silicon, in both directions:
+
+| test | tier | returned | code |
+|---|---|---|---|
+| #8 | Guard 1, **filesystem tier** | `status: -7` | `E_IO_ERROR` — the brief said this, not `E_BAD_CHAIN` |
+| #17 | Guard 1b | `handle error: -25` | `E_BAD_CHAIN` |
+| #29 | Guard 3 | `status: -25` | `E_BAD_CHAIN` |
+
+Both constants re-read from `micro_sd_fat32_fs.spin2:347,357` rather than assumed.
+
+## 4. ANOMALIES
+
+1. ⚠ **`evaluateBool()` renders TRUE as `4_294_967_295`.** Tests #18/#19 print
+   `restore+delete: 4_294_967_295` and `fixture fabricated: 4_294_967_295` — that is `-1` shown
+   unsigned. Purely cosmetic and consistent (the same suite's `evaluateSingleValue` prints
+   `handle valid: -1` correctly), and it is **test-framework display, not driver behaviour**. Flagged
+   only because a reader scanning for counts could take 4.29 billion for a quantity.
+   **Not classified further — that is the container's call**, and it is `isp_rt_utilities`, not this suite.
+2. ⚠ **Guard 1b leaks one cluster per run by construction** (the brief says so; reclaimed by fsck).
+   Recorded so the count is known: **one leaked cluster now exists on `$0000_0F14`.**
+3. ⭐ **The board did not slow.** Cold board, clean 4 s run. Board state only; **#167 stays parked**
+   and is not reopened by one short run — a 4 s suite does not probe a collapse that has struck
+   3 s into an export.
+
+## 5. ⛔ MY OWN ERROR THIS ROUND — timestamps written by arithmetic, not by clock
+
+Three stamps in `.claude/rig-state` (`23:22Z` requested, `23:25Z` cycle, `23:26Z` launch) were
+**extrapolated rather than read off `date -u`**, and ran 5–8 minutes ahead of the true clock
+(custody 23:14:32Z, identify 23:16:29Z, RUN 1 start 23:17:57Z). Corrected in place with the
+correction left visible. Nothing downstream depended on them — but rig-state is a record the
+container acts on, and a plausible timestamp nobody generated is the same class of fault the overlay
+names for hand-editing the baton. **Standing correction: every timestamp comes from `date -u` or from
+an artifact's own stamp.**
+
+## 6. Status against the order
+
+**RUN 1 ✅ complete — #149's measurement is in hand.** RUNS 2–5 outstanding; each wants its own power
+cycle per the brief's constraint 1, i.e. Stephen's hands. Nothing on this order has been reordered,
+skipped or substituted.
