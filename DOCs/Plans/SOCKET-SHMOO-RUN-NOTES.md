@@ -25049,3 +25049,99 @@ hands, so it is an offer under §5b and not a bench action.**
    in R29 nothing followed `unmount()` at all. Same fault at different stages, or two faults — unresolved.
 4. ⭐ **The accumulation pattern is now five data points and monotonic.** One power cycle plus one probe
    run tests it.
+
+---
+
+# ROUND 30 — session 140, bench. ⭐⭐⭐ THE POWER CYCLE RESTORES IT, AND THE COLLAPSE IS CHIP-WIDE
+
+**Bench (executing side).** Custody 2026-09-01T02:09:20Z; brief `eebc15b`, scoped `856757b`
+(**driver unchanged at `16c1fa0`** — only the heartbeat cog was added). Card `$0000_0F14`, EDGE.
+**Board power-cycled by Stephen at 02:11Z**, at the container's request, taking the bench's R29 offer.
+
+## 1. ⭐⭐⭐ THE ACCUMULATION MODEL IS CONFIRMED
+
+**Immediately after the power cycle, the probe completed everything:**
+`A=12 B=12 C=12 D=8 E=8 F=8` — **60/60 cycles, 0 failures, 72 heartbeats, 144 s.**
+
+Three consecutive stalls at cycle 1 immediately before (R29), same driver, same card, same probe.
+**The only variable was the power cycle.** ⭐ The model the bench offered in R29 is confirmed, and the
+alternative — a code defect — cannot explain a restoration that no code change accompanied.
+
+## 2. ⭐⭐⭐ AND THEN THE HEARTBEAT ANSWERED THE QUESTION THE STAMPS COULD NOT
+
+Degradation run 1, verbatim and in order:
+
+```
+20:56:02.014  Cog1    HB 17 p2ms=32_069              <- heartbeat exactly on schedule
+20:56:02.159  Cog0  [32_136ms] A4 mount...           <- main cog enters mount()
+20:56:04.067  Cog1    HB                             <- HB 18 BEGINS ON TIME (+2.053 s) ... and stops mid-line
+20:57:42.240  0                                      <- +98.173 s
+20:59:20.415  0_                                     <- +98.175 s
+21:00:58.587  0                                      <- +98.172 s
+```
+
+⭐⭐⭐ **THE HEARTBEAT COG TOUCHES NO SD DRIVER STATE — `grep` confirms zero `sd.` calls in it — AND IT
+COLLAPSED TOO.** It was keeping perfect time (host 2.001 s against P2 delta 2000 ms, seventeen
+intervals) and began emitting HB 18 **on schedule**, then fell to one character per 98 s **mid-line**.
+
+**This settles the brief's discriminator by structure rather than by arithmetic:**
+- ⛔ **NOT "the chip is fine and the main cog is blocked."** An SD-independent cog would have kept
+  printing. It did not.
+- ⛔ **NOT "the whole chip stopped."** It never stops — it emits, at 98 s per character.
+- ⭐ **The collapse is CHIP-WIDE and it is a slowdown**, hitting a cog that has nothing to do with the
+  driver, at the same instant.
+
+⭐⭐ **AND THE CONSTANT IS NOW MEASURED FROM TWO DIFFERENT COGS IN TWO DIFFERENT ROUNDS:**
+
+| source | intervals |
+|---|---|
+| R28, **main cog** mid-line | 98.158 / 98.172 / 98.175 s |
+| R30 deg-1, **heartbeat cog** mid-line | 98.173 / 98.175 / 98.172 s |
+| R30 deg-2, heartbeat | 98.174 / 98.173 s |
+| R30 deg-3, heartbeat | 98.172 / 98.173 / 98.173 s |
+
+**Eleven intervals, two independent cogs, spread 98.158–98.175 s — a range of 17 ms.** ⛔ This is not a
+code path; a code path does not produce the same constant from two unrelated cogs.
+
+## 3. THE FOUR RUNS, IN ORDER, SINCE THE 02:11Z CYCLE
+
+| run | phases | heartbeats | last healthy P2 clock | dribble |
+|---|---|---|---|---|
+| **post-cycle** | ✅ **all six, 60/60** | **72** | 142_077 ms (ran to completion) | none |
+| degradation 1 | A=3 | 17 | 32_069 ms | 3 chars @ 98.17 s |
+| degradation 2 | A=7 | 40 | 78_072 ms | 3 chars @ 98.17 s |
+| degradation 3 | A=0 | 2 | 2_067 ms | 4 chars @ 98.17 s |
+
+⭐ **One good run per power cycle.** ⚠ **But the decay is NOT monotonic** — run 2 survived *longer*
+than run 1 (78 s vs 32 s) before collapsing. ⛔ **Recorded as measured; the bench does not smooth it
+into a trend it does not show.**
+
+## 4. ⚠ AN INSTRUMENT CAVEAT ON THE HEARTBEAT ITSELF
+
+In the healthy post-cycle run, one heartbeat line of 72 was garbled — `HB 9 → HB 7 (p2ms=0) → HB 11`,
+with beat 10 lost — from the two cogs interleaving on the debug port. **The other 70 intervals were
+exactly 2000 ms.** ⭐ It matters less than it looks: once the main cog stalls it stops competing for
+the port, so the post-collapse data is single-emitter and clean. Recorded so a single odd heartbeat
+line is never read as a clock event.
+
+## STATE AT HAND-BACK
+
+- **Side: bench.** Tree on **`main`**, scoped `856757b`, scoped clean, nothing staged, **no source
+  edited by this side.**
+- Board **power-cycled 02:11Z** by Stephen; last seen collapsed after degradation run 3. Next download
+  resets it. Nothing in flight.
+- Card `$0000_0F14`, EDGE, **untouched — the probe writes nothing**; last known `STATUS: CLEAN`.
+- **All four briefed runs completed as runs; none harness-killed.**
+
+## OPEN QUESTIONS
+
+1. ⭐⭐⭐ **CONFIRMED: a power cycle restores the board to 60/60, and the first run after each cycle is
+   the only one that completes.** No code change is involved.
+2. ⭐⭐⭐ **The collapse is chip-wide, not driver-blocked** — a cog making zero `sd.` calls slowed
+   identically, mid-line, at the same instant.
+3. ⭐⭐ **98.17 s per character, ±17 ms, from two independent cogs across two rounds.** What physical
+   quantity that is, is the container's to reason about; the driver never calls `clkset`/`hubset`.
+4. ⚠ **Time-to-collapse is not monotonic** (32 s, 78 s, 2 s) — the accumulation gates *whether*, not
+   simply *when*.
+5. ⛔ Every prior "whole-chip stall" verdict remains suspect: nothing has yet demonstrated a chip that
+   truly stopped rather than slowed past visibility.
