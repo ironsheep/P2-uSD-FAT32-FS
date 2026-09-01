@@ -600,7 +600,12 @@ def _frame_read(transaction, cursor):
     want = crc16_ccitt_zero(payload)
     transaction.phases.append(Phase(
         "payload", "card", cursor, cursor + SECTOR_SIZE - 1,
-        {"length": SECTOR_SIZE, "sha_hex": payload[:8].hex()}))
+        # NOT a digest -- the first eight bytes only. Named "sha_hex" until 2026-09-01, while
+        # the write path called the identical value "head_hex". Read as a hash it invites the
+        # conclusion that two payloads AGREE when only eight bytes were compared, and the bench
+        # caught itself about to make exactly that claim. Whole-payload agreement is the DATA
+        # CRC, which covers all 512 bytes and is reported separately.
+        {"length": SECTOR_SIZE, "head_hex": payload[:8].hex()}))
     transaction.phases.append(Phase(
         "data-crc", "card", cursor + SECTOR_SIZE, cursor + SECTOR_SIZE + 1,
         {"crc_seen": seen, "crc_expected": want, "crc_ok": seen == want}))

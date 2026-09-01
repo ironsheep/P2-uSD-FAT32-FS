@@ -1227,6 +1227,14 @@ CON ' ---- The probe transaction ----
 
 #ifdef PROBE_STAMPED
     G1_ARM_RISES = 4_528                        ' measured n=2, R33, full decode, CRCs valid
+#elseifdef WRITE_CAPTURE
+    ' *** MEASURED 4_704 (588 bytes) IN R34, n=1, WITH ALL TEN PRE-REGISTERED ELEMENTS DECODED. ***
+    ' Recorded here so the next run has something to compare against -- but G1_ANSWER_KNOWN stays 0
+    ' for this arm until a SECOND run confirms it. The read arm's constant was accepted at n=2, and
+    ' the token poll is card-latency dependent, which is the whole reason the read arm's number
+    ' differed from the default arm's. Promoting a single sample to a gate constant is how a gate
+    ' starts failing runs that are fine.
+    G1_ARM_RISES = 4_704
 #else
     G1_ARM_RISES = G1_EXPECTED_RISES
 #endif
@@ -2909,7 +2917,7 @@ PRI censusWalk(halfPeriod) | evtIdx, ev, state, prev, idx, chIdx, changed, prevR
     burstRises := bestRun
 
 
-PRI seamCensus(halfPeriod) : risesInCs | cellGap, csFallAt, csRiseAt, firstRise, sckRises, bestRun, bestLo, bestHi, entryGap, exitGap, seamGaps, seamSum, byteRegime
+PRI seamCensus(halfPeriod) : risesInCs | cellGap, csFallAt, csRiseAt, firstRise, sckRises, bestRun, bestLo, bestHi, entryGap, exitGap, seamGaps, seamSum, byteRegime, g1Res
 ' *** RANK 1 OF DESIGN 14.4, DELIVERED: THE RUNNING SCK COUNT FROM THE CS FALL. ***
 '
 ' SD Physical Layer 7.2 is spec, not inference: "Every command or data block is built of
@@ -2984,7 +2992,7 @@ PRI seamCensus(halfPeriod) : risesInCs | cellGap, csFallAt, csRiseAt, firstRise,
 #endif
 #ifdef RPT_CENSUS
     debug("    SCK rises between CS fall and rise : ", udec_(risesInCs), ...
-          "   <<< GATE G1, expected ", udec_(G1_EXPECTED_RISES))
+          "   <<< GATE G1, expected ", udec_(G1_ARM_RISES))
 #endif
     ' G1 is DECIDED here, so it is RECORDED here. go() still prints its own G1 line at the
     ' end; the ledger takes its value from the site that computes the number.
@@ -2995,13 +3003,11 @@ PRI seamCensus(halfPeriod) : risesInCs | cellGap, csFallAt, csRiseAt, firstRise,
     ' rise-count FAIL is how 144-versus-4_736 got carried as a driver finding for three
     ' sessions. NOT-TESTED is the honest verdict and the ledger already distinguishes it
     ' from a pass -- that distinction is the whole reason the ledger exists.
+    ' Split rather than nested: pnut-ts rejects the method call in the argument list here.
+    g1Res := g1Verdict(risesInCs, capDepthShort)
+    gateSet(GATE_G1, g1Res)
     if capDepthShort
-        gateSet(GATE_G1, G_NOT_TESTED)
         debug(zstr_(@pz184))
-    elseif risesInCs == G1_EXPECTED_RISES
-        gateSet(GATE_G1, G_PASS)
-    else
-        gateSet(GATE_G1, G_FAIL)
 #ifdef RPT_CENSUS
     debug("    byte frame from CS: ", udec_(risesInCs), " rises = ", udec_(risesInCs / 8), ...
           " bytes + ", udec_(risesInCs // 8), " clocks")
@@ -4829,6 +4835,30 @@ PRI gateInit()
     gateResult[GATE_G4] := G_NA
 #endif
 
+
+PRI g1Verdict(rises, bDepthShort) : verdict
+' The G1 verdict, decided ONCE and consumed by every site that reports it.
+'
+' *** IT LIVED IN TWO PLACES AND THEY DRIFTED APART, WHICH IS THE WHOLE POINT OF THIS METHOD. ***
+' On 2026-09-01 the run summary correctly said NOT-TESTED for the write arm while the gate LEDGER
+' and the machine-readable CAP-H gates= field still said FAIL, because a fix applied to the summary
+' never reached the ledger. The bench named the cost exactly: THE FIELD A DOWNSTREAM CONSUMER PARSES
+' WAS THE WRONG ONE. A transcript a human reads and a token a tool reads must not be able to
+' disagree, and the only structural way to guarantee that is one decision with one caller-visible
+' answer.
+'
+' @param rises - SCK rises counted between CS fall and CS rise
+' @param bDepthShort - TRUE when the capture is short of its declared depth
+' @returns verdict - G_NOT_TESTED, G_PASS or G_FAIL
+
+  if bDepthShort
+    verdict := G_NOT_TESTED                     ' a partial window cannot answer the question either way
+  elseif not G1_ANSWER_KNOWN
+    verdict := G_NOT_TESTED                     ' no established count for this arm yet
+  elseif rises == G1_ARM_RISES
+    verdict := G_PASS
+  else
+    verdict := G_FAIL
 
 PRI gateSet(gateIdx, verdict)
 ' Record one gate's verdict at the site that DECIDED it. The detailed prose stays where it is
