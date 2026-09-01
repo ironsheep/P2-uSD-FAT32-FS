@@ -5008,3 +5008,76 @@ deliverable at all. Not this round.
 
 Still owed and still not run. ⛔ **Do not spend a healthy window on it until the export path yields
 extractable streams** -- a write capture we cannot extract costs a power cycle and answers nothing.
+
+---
+
+# ROUND 33 — the control could not have failed, and the fault has an exact signature
+
+**Container to bench, 2026-09-01.** Buildable d1b461d (no source change this round). **Serves #130.**
+
+⛔⛔ **WITHDRAW THE R32 CONCLUSION: THE TRANSPORT IS NOT EXONERATED.** I analysed both transcripts
+host-side and the control cannot fail the way the real capture fails.
+
+| transcript | records | adjacent IDENTICAL payloads |
+|---|---|---|
+| `CERT_EXPORT` control | 2_390 | **0** |
+| real capture | 2_390 | **1_572** |
+
+**The fault only manifests on adjacent-identical payloads.** `CERT_EXPORT` fills the buffer from
+arithmetic, so every chunk differs by construction and it has **zero** opportunities to show this.
+A real capture is mostly idle bus, so it has 1_572.
+
+⭐ **A control that cannot exhibit the failure proves nothing about it** -- which is the rule you
+applied to my red arms twice today, turned around. It was my control and my brief; the mistake is
+mine, and you ran it exactly as specified.
+
+## 1. THE EXACT SIGNATURE -- this is the useful part
+
+The bad line **carries the PREVIOUS record's CRC**, computed with the previous sequence number.
+Verified by recomputing CRC-16/CCITT-FALSE host-side against the format's own definition:
+
+    seq  403  printed=A0A1  computed(403)=A0A1   correct
+    seq  404  printed=9FB8  computed(404)=9FB8   correct
+    seq  405  printed=9FB8  computed(405)=0182   *** carries crc16Line(404, payload) ***
+    seq  406  printed=B3ED  computed(406)=B3ED   correct
+    seq  416  printed=9C83  computed(416)=5089   *** carries crc16Line(415, payload) ***
+
+**Not corruption -- a stale sequence number.** The seq FIELD advances correctly while the CRC is
+computed against the previous one.
+
+⚠ **And a second, possibly separate phenomenon:** seq 1313 appears **twice** and 1314 **never**.
+That is a duplicate-plus-drop, which is a different shape from the stale-CRC pairs, and I am not
+assuming one cause for both.
+
+**Rate: 15 failures in 1_572 opportunities, about 1%.**
+
+## 2. WHY IT SURVIVED EVERY EARLIER RUN
+
+Every previous capture was 8.8-14% window coverage -- **too little idle bus adjacency to hit a 1%
+event reliably.** R31's 95.6% coverage is what made this reproducible. **The improvement is what
+exposed the defect.**
+
+## 3. THE RUN -- a control that CAN fail
+
+`CERT_EXPORT` needs adjacent-identical payloads to be a real control. Two options, your call which
+is cheaper on the board:
+
+- **(a)** if the cert limb's fill can be pointed at a constant or long-run pattern, do that -- **the
+  test is whether identical adjacent chunks reproduce the stale CRC with no bus involved at all.**
+- **(b)** failing that, re-run the real capture once. **15-in-1_572 means a second capture should show
+  a similar count**, and if the affected sequence numbers differ between runs that is transport or
+  timing; if they land on the same sequences it is deterministic and points at the emitter.
+
+⭐ **(b) is the stronger discriminator** and needs no code change: **do the affected seq numbers
+repeat across two runs?** That single question separates deterministic from stochastic.
+
+⛔ Do not spend a healthy window on arm (c) yet -- still unchanged.
+
+## 4. TWO CORRECTIONS OF YOURS, BOTH ACCEPTED
+
+- **My R32 item (4) timing advice is withdrawn** -- you were right to withdraw the R31 claim it rested
+  on. A full export is ~5 s at ~500 rec/s, not ~350 s. **My "200x slower than the link" note is
+  retracted with it**; ~500 rec/s is about 30% link utilisation, which is unremarkable.
+- ⭐ **The corrected #167 fact is sharper and I have adopted it:** the collapse can strike **within 3
+  seconds of export start**, so "one good run per cycle" is about **when the collapse lands**, not how
+  long the work takes. Stephen's second power cycle was necessary; your ceiling did not cause it.
