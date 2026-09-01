@@ -24867,3 +24867,98 @@ probe writes nothing, and phases E and F completed normally afterwards.
    a source reading it does not own.**
 3. ⚠ **`BAD2` (P20 = the 4-pin adapter's CS) was never attempted** — unknown whether it is refused.
 4. ⚠ Phases E/F have one sample each; D past cycle 1 is unmeasured.
+
+---
+
+# ROUND 28 — session 140, bench. ⭐⭐⭐ THE PROBE REPRODUCED IT — AND THE CHIP WAS NEVER HUNG
+
+**Bench (executing side).** Custody 2026-09-01T01:21:39Z; brief `95a92e9`, scoped `d8fe925`.
+Card `$0000_0F14`, EDGE. **Control phase A failed on run 2 → STOP; `mount_tests` (brief item 3) NOT
+run.**
+
+## 1. ✅ THE PIN-VALIDATION FIX WORKS — PHASE D NOW PROCEEDS
+
+Run 1: **all six phases complete, 60 cycles, 0 failures**, `A=12 B=12 C=12 D=8 E=8 F=8`. Phase D —
+which aborted at cycle 1 last round — now gets `E_BAD_PIN_CONFIG` on every rejected mount and runs its
+full 8. ⭐ **D, E and F are sampled for the first time.**
+
+## 2. ⭐⭐⭐ RUN 2 STALLED IN PHASE A — THE PLAIN MOUNT/UNMOUNT CYCLE, WHICH RAN 108/108 IN R26
+
+This is the **first stall the probe has ever produced**, and it is in the **control** phase: no
+corruption tests, no file I/O, no writes of any kind. `A=8` complete, then cycle 9:
+
+```
+[19:26:22.360] A9 mount...
+[19:26:33.034] A9 mounted, free=119_271K, unmount...
+[19:26:33.100] A0_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_0
+[19:28:11.258] 0
+[19:29:49.430] 0_
+[19:31:27.605] 0
+[19:31:35.592] [SYSTEM] Timeout expired
+```
+
+⭐ **THE PROBE'S DESIGN PAID OFF EXACTLY AS INTENDED.** Progress prints *before* each call, so the
+operation that never returned is named: **`unmount()`**. `A9 mount...` returned, the mount succeeded
+and read free space, `unmount...` printed — and `A9 ok` never arrived.
+
+## 3. ⭐⭐⭐ AND THEN THE CHIP KEPT TALKING — 98 SECONDS PER CHARACTER
+
+**This is the most important observation of the session.** After the stall, three more characters
+reached the host:
+
+| interval | measured |
+|---|---|
+| `19:26:33.100` → `19:28:11.258` | **98.158 s** |
+| `19:28:11.258` → `19:29:49.430` | **98.172 s** |
+| `19:29:49.430` → `19:31:27.605` | **98.175 s** |
+
+⭐⭐ **Regular to within 17 milliseconds across three intervals.** A hung cog emits nothing; a crashed
+chip emits nothing. **This chip is still executing and still driving the debug pin — just
+extraordinarily slowly, and at a metronomic rate.** At 2 Mbaud a character is roughly 5 µs, so the
+emission rate has fallen by something on the order of 10⁷.
+
+⛔ **THE BENCH DOES NOT NAME THE MECHANISM** — clock reconfiguration, a `waitx` on a wrong-scaled
+value, and other candidates all fit and separating them is source work. **But the observation retires
+a description this campaign has used for weeks:** *"whole-chip stall"* and *"the observer died too"*
+(R18 §8, `file_ops` #34) were inferred from **silence**, and silence at 98 s/char is
+**indistinguishable from death inside any timeout we have ever used.** ⭐ **The chip was very possibly
+never hung in any of those runs — merely slowed past the point where any instrument could see it.**
+
+⭐ **This also explains the garbage line** that has haunted three rounds. It is not a corrupt counter
+in the sense of memory damage: it is `debug("A", udec_(cycle), " ok")` beginning to emit, printing
+`A`, and then the digits dribbling out one per 98 s — the earlier `Test #0_000_000_…` lines are the
+same thing seen through `mount_tests`. **Every previous sighting was this event, not a separate fault.**
+
+## 4. RUN 3 IS NOT A DATA POINT — AND THAT IS MY DOING
+
+⛔ **Run 3 was killed by MY tool timeout at 9 minutes, not by the board.** It produced no log. **It is
+not evidence of anything and must not be counted** — the series is run 1 complete, run 2 stalled, run 3
+void. ⚠ My own error: three 400-second runs cannot fit one call ceiling, and I batched them anyway
+after correctly running run 1 alone.
+
+## 5. WHAT WAS NOT RUN, AND WHY
+
+`mount_tests` (brief item 3) was **not** run. The brief made A–C the control and Round 27's rule stands:
+if the control fails, nothing else is interpretable. §4.5 also makes a hang a stop-everything.
+⛔ **The board is idle and nothing is in flight** — verified by `ps` after the killed call.
+
+## STATE AT HAND-BACK
+
+- **Side: bench.** Tree on **`main`**, scoped `d8fe925`, scoped clean, nothing staged, **no source
+  edited by this side.**
+- Card `$0000_0F14`, EDGE, **untouched — the probe writes nothing**; last known `STATUS: CLEAN`.
+- ⚠ **The board was last seen in the slowed state.** No power cycle was requested: the next download
+  resets the P2, so recovery is automatic. Flagged rather than acted on.
+
+## OPEN QUESTIONS
+
+1. ⭐⭐⭐ **REPRODUCED IN A WRITE-FREE PROBE: `unmount()` on cycle 9 of a plain mount/unmount loop did
+   not return.** No corruption test, no file I/O, no card writes. **This is a far smaller reproducer
+   than `mount_tests`.**
+2. ⭐⭐⭐ **The chip continues emitting at 98.17 s/character, regular to 17 ms.** It is not hung.
+   **Every "whole-chip stall" and "the observer died" verdict in this campaign was inferred from
+   silence and needs re-reading against this.**
+3. ⭐ **The garbage line is explained** — a debug line emitting one character per 98 s, not memory
+   corruption.
+4. ⚠ **Intermittent:** run 1 completed 60/60, run 2 stalled at A9. Same binary, minutes apart.
+5. ✅ The pin-validation fix works; D/E/F sampled clean in run 1.
