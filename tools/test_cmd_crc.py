@@ -293,6 +293,12 @@ CALL_PATTERNS = [
     (re.compile(r"(?<![A-Za-z_])cmd\(\s*(A?CMD\d+)\s*,\s*([^)]*)\)"), 1, 2, "cmd()"),
     (re.compile(r"calcCommandCRC\(\s*(A?CMD\d+)\s*,\s*([^)]*)\)"), 1, 2, "hand-built frame"),
     (re.compile(r"fetchDataRegister\(\s*(A?CMD\d+)\s*,\s*([^,]*),"), 1, 2, "fetchDataRegister()"),
+    # readR3R7() landed 2026-08-31 with the CMD8/CMD58 collapse guard. It is not a
+    # frame builder of its own -- it calls cmd(op, arg) with a VARIABLE opcode and
+    # so gets its CRC from calcCommandCRC() like everything else -- but it is the
+    # only place CMD8 and CMD58 are now named. Without this pattern the inventory
+    # loses both, and the roster below is the only thing that notices.
+    (re.compile(r"(?<![A-Za-z_])readR3R7\(\s*(A?CMD\d+)\s*,\s*([^)]*)\)"), 1, 2, "readR3R7()"),
 ]
 
 
@@ -492,10 +498,14 @@ def main():
           strip_comments(source).count("sp_transfer(crc_byte,8)") == 1)
     crc_byte_sites = sorted(line.strip() for line in strip_comments(source).splitlines()
                             if re.search(r"(?<![A-Za-z_])crc_byte(?![A-Za-z0-9_])", line))
+    # The INTENT is that crc_byte cannot leak: it is the frame builder's parameter
+    # and the byte that goes on the wire, and nothing else. Pinning the builder's
+    # whole signature also pinned its LOCALS, so adding `bForged` broke this check
+    # without weakening anything it guards. Assert the two roles instead.
     check("crc_byte exists only as the one frame builder's parameter",
-          crc_byte_sites == sorted([
-              "PRI cmdWithCRC(op, parm, crc_byte) : response | timeout, timed_out, r1_start_ms",
-              "sp_transfer(crc_byte,8)"]),
+          len(crc_byte_sites) == 2
+          and re.match(r"^PRI cmdWithCRC\(op, parm, crc_byte\)\s*:", crc_byte_sites[0])
+          and crc_byte_sites[1] == "sp_transfer(crc_byte,8)",
           "crc_byte at: %s" % crc_byte_sites)
     check("the register path computes its own CRC rather than taking one",
           "PRI fetchDataRegisterOnce(cmd_num, arg, p_buf, byte_count)" in source and
@@ -542,11 +552,44 @@ def main():
                                        if "cmd_crc_probe :=" in l}))
     grants = [i for i, l in enumerate(probe_body)
               if l.strip() == "card_warning_flags |= CC_CRC_SUPPORTED"]
+    # Every non-comment mention of the bit, ACCOUNTED FOR BY ROLE. This used to be
+    # arithmetic -- "total == grants + 2", the 2 being the CON definition and the
+    # capability mask -- and a hand-counted total certifies only the tree that was
+    # standing when it was typed. The withdrawal arm landed 2026-09-01 and the sum
+    # went wrong while every role in it was correct. Naming the roles says what the
+    # check means, and an unaccounted site now reports itself instead of a number.
+    bit_lines = [l.strip() for l in strip_comments(source).splitlines()
+                 if re.search(r"(?<![A-Za-z_])CC_CRC_SUPPORTED(?![A-Za-z0-9_])", l)]
+    by_role = {
+        "definition":  [l for l in bit_lines if l.startswith("CC_CRC_SUPPORTED")],
+        "mask":        [l for l in bit_lines if l.startswith("CC_CAPABILITY_MASK")],
+        "grant":       [l for l in bit_lines if l == "card_warning_flags |= CC_CRC_SUPPORTED"],
+        "withdrawal":  [l for l in bit_lines if l == "card_warning_flags &= !CC_CRC_SUPPORTED"],
+    }
+    accounted = [l for sites in by_role.values() for l in sites]
+    unaccounted = [l for l in bit_lines if l not in accounted]
     check("the capability bit is granted in exactly one place",
-          len(grants) == 1 and
-          strip_comments(source).count("CC_CRC_SUPPORTED") ==
-          strip_comments(source).count("card_warning_flags |= CC_CRC_SUPPORTED") + 2,
-          "granted at %s" % grants)
+          len(grants) == 1 and len(by_role["grant"]) == 1 and not unaccounted,
+          "granted at %s; unaccounted sites: %s" % (grants, unaccounted))
+
+    # THE BIT MUST BE WITHDRAWABLE, AND THIS ARM HAD NO CHECK AT ALL UNTIL NOW.
+    # probeCommandCrc() step 5 can earn CRCP_ENFORCES at step 4 and then be refused
+    # the use of it -- CW_NO_CMD_CRC makes setCommandCRCChecking() decline the card.
+    # A capability bit that outlives the state it mirrors tells a caller the exact
+    # opposite of what the driver will do, which is a user-affecting lie about a
+    # card's CRC protection. Pin the withdrawal, and pin that it sits in the arm
+    # that revokes rather than in one of the arms that never granted.
+    withdrawals = [i for i, l in enumerate(probe_body)
+                   if l.strip() == "card_warning_flags &= !CC_CRC_SUPPORTED"]
+    # Anchor on the nearest verdict ABOVE the withdrawal, not on a line window --
+    # strip_comments() leaves comment-only lines as blanks, and the driver explains
+    # this arm at length, so a fixed lookback counts prose rather than code.
+    verdict_above = next((l.strip() for l in reversed(probe_body[:withdrawals[0]])
+                          if l.strip().startswith("cmd_crc_probe :=")), None) \
+                    if withdrawals else None
+    check("the capability bit is withdrawn when the restore step refuses it",
+          len(withdrawals) == 1 and verdict_above == "cmd_crc_probe := CRCP_NO_RESTORE",
+          "withdrawn at %s, nearest verdict above: %r" % (withdrawals, verdict_above))
     check("and only the ENFORCES arm grants it",
           len(grants) == 1
           and probe_body[grants[0] - 1].strip() == "cmd_crc_probe := CRCP_ENFORCES",
