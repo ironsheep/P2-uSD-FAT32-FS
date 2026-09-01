@@ -27,18 +27,31 @@ import sys
 import cap_decode as decode
 
 SECTOR = 512
-STAMP = bytes(i & 0xFF for i in range(SECTOR))
+
+# *** TWO STAMPS, BECAUSE CHANGING THE FIXTURE DOES NOT CHANGE THE CAPTURES ALREADY TAKEN. ***
+# STAMP_V2 is slip-complete: no rotation of 1..511 reproduces it, verified exhaustively.
+# STAMP_V1 (idx & $FF) has PERIOD 256, so a half-sector slip is invisible under it -- the $AA
+# critique one level up. Captures taken before 2026-09-01 carry V1 and are still readable here,
+# but a V1 result carries that blind spot and the report says so rather than implying otherwise.
+STAMP_V2 = bytes((i + (i >> 8)) & 0xFF for i in range(SECTOR))
+STAMP_V1 = bytes(i & 0xFF for i in range(SECTOR))
 
 
 def stamp_offset(payload):
-    """Return (verdict, detail) for a payload against the known-by-construction stamp."""
-    if payload == STAMP:
-        return "EXACT", "byte[i] == i & $FF for all %d bytes" % SECTOR
-    for k in range(1, SECTOR):
-        if payload == STAMP[k:] + STAMP[:k]:
-            return "SLIPPED", "payload is the stamp rotated by %d byte(s)" % k
-    diffs = sum(1 for a, b in zip(payload, STAMP) if a != b)
-    return "MISMATCH", "%d of %d bytes differ, not a pure rotation" % (diffs, SECTOR)
+    """Return (verdict, detail) for a payload against a known-by-construction stamp.
+
+    Tries the slip-complete V2 fixture first, then the legacy V1, so captures taken before
+    2026-09-01 still verify -- with their blind spot named in the detail rather than hidden.
+    """
+    for stamp, label, caveat in ((STAMP_V2, "v2", ""),
+                                 (STAMP_V1, "v1", " [v1 fixture: BLIND to a 256-byte slip]")):
+        if payload == stamp:
+            return "EXACT", "matches the %s stamp for all %d bytes%s" % (label, SECTOR, caveat)
+        for k in range(1, SECTOR):
+            if payload == stamp[k:] + stamp[:k]:
+                return "SLIPPED", "payload is the %s stamp rotated by %d byte(s)" % (label, k)
+    diffs = sum(1 for a, b in zip(payload, STAMP_V2) if a != b)
+    return "MISMATCH", "%d of %d bytes differ from v2, not a pure rotation of either" % (diffs, SECTOR)
 
 
 def check(results, name, ok, detail=""):

@@ -20,7 +20,7 @@ def check(name, ok, detail=""):
 
 
 def main():
-    stamp = sh.STAMP
+    stamp = sh.STAMP_V2
 
     verdict, detail = sh.stamp_offset(stamp)
     check("the exact stamp is EXACT", verdict == "EXACT", detail)
@@ -47,12 +47,27 @@ def main():
     #
     # Recorded as a test so the limitation is a KNOWN, ASSERTED property rather than something
     # a future session rediscovers from a confusing result.
-    verdict, _ = sh.stamp_offset(stamp[256:] + stamp[:256])
-    check("KNOWN BLIND SPOT: a 256-byte slip reads as EXACT", verdict == "EXACT",
-          "period of byte[i] := i & $FF is 256; half-sector slips are invisible")
+    # *** THE BLIND SPOT IS CLOSED, AND THIS IS WHERE THAT IS PROVEN. ***
+    # It was found here on 2026-09-01 and the fixture was changed the same day. These two
+    # cases were the failures; they are now the proof.
+    verdict, detail = sh.stamp_offset(stamp[256:] + stamp[:256])
+    check("a 256-byte slip -- the old blind spot -- is now detected and sized",
+          verdict == "SLIPPED" and "by 256 byte" in detail, detail)
     verdict, detail = sh.stamp_offset(stamp[511:] + stamp[:511])
-    check("KNOWN BLIND SPOT: a 511-byte slip aliases onto 255",
-          verdict == "SLIPPED" and "by 255 byte" in detail, detail)
+    check("a 511-byte slip is sized correctly, not aliased onto 255",
+          verdict == "SLIPPED" and "by 511 byte" in detail, detail)
+
+    # Exhaustive, because "no rotation aliases" is a claim about all 511 of them.
+    aliases = [k for k in range(1, sh.SECTOR)
+               if sh.stamp_offset(stamp[k:] + stamp[:k])[0] != "SLIPPED"]
+    check("NO rotation of 1..511 escapes detection", not aliases,
+          "aliasing offsets: %s" % aliases)
+
+    # The legacy fixture still reads, and still says what it cannot see.
+    v1 = sh.STAMP_V1
+    verdict, detail = sh.stamp_offset(v1)
+    check("a legacy v1 capture still verifies, with its blind spot named",
+          verdict == "EXACT" and "BLIND" in detail, detail)
 
     # A single corrupted byte is not a rotation and must not be reported as one.
     broken = bytearray(stamp)
