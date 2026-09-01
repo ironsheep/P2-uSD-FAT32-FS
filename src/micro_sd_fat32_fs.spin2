@@ -8338,7 +8338,7 @@ PRI freeClusterChain(first_cluster) : status | clus, next_clus, last_clus, fat_s
 ' Used by do_delete() and compactFile().
 '
 ' @param first_cluster - First cluster of the chain to free
-' @returns status - SUCCESS or E_IO_ERROR on safety limit
+' @returns status - SUCCESS, or E_BAD_CHAIN on a link below ROOT_CLUSTER or the loop cap, or E_IO_ERROR on a FAT read/write failure
 
   status := SUCCESS
   clus := first_cluster
@@ -8362,12 +8362,6 @@ PRI freeClusterChain(first_cluster) : status | clus, next_clus, last_clus, fat_s
         DEBUG[CH_FILE]("  [freeClusterChain] REFUSING link below ROOT_CLUSTER: ", udec_(next_clus))
         status := E_BAD_CHAIN
         quit
-      ' The safety cap is tested AFTER the zeroing below, so a cyclic chain would zero
-      ' 100_001 cells before stopping. Test it here, before anything is destroyed.
-      if loop_count > FREE_CHAIN_LOOP_LIMIT
-        DEBUG[CH_FILE]("  [freeClusterChain] safety limit at cluster ", udec_(clus))
-        status := E_BAD_CHAIN
-        quit
       LONG[@fat_buf + ((clus << 2) & SECTOR_OFFSET_MASK)] := 0                  '  zero the FAT entry
       if fsi_free_count <> $FFFF_FFFF                                           '  track free count incrementally
         fsi_free_count++
@@ -8384,8 +8378,19 @@ PRI freeClusterChain(first_cluster) : status | clus, next_clus, last_clus, fat_s
           quit
       clus := next_clus
       loop_count++
-      if loop_count > 100000                                                    '  safety limit
-        status := E_IO_ERROR
+      ' A CYCLIC CHAIN IS A BAD CHAIN, NOT AN I/O FAILURE -- the card is fine and the
+      ' FAT is not. E_BAD_CHAIN is what every other refusal in this method returns.
+      '
+      ' *** THIS IS THE ONLY LOOP CAP, AND IT IS DELIBERATELY THE ONE AT THE BOTTOM. ***
+      ' A second copy was added above the zeroing on the reasoning that testing there
+      ' would stop "before anything is destroyed". It could never fire -- loop_count is
+      ' incremented only here, so this test always caught the value first -- and the
+      ' reasoning did not hold either: moving a COUNTER check to the top of the same loop
+      ' still permits 100_001 cells to be zeroed, it only forbids the 100_002nd. A loop
+      ' cap bounds the damage; it is not a cycle detector and must not be read as one.
+      if loop_count > FREE_CHAIN_LOOP_LIMIT
+        DEBUG[CH_FILE]("  [freeClusterChain] safety limit at cluster ", udec_(clus))
+        status := E_BAD_CHAIN
         quit
     until next_clus +>= FAT32_EOC_MIN
     ' Always write the FAT sector containing the last freed cluster
