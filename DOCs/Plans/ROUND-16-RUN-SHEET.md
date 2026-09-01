@@ -5246,3 +5246,55 @@ the losing arm dies after this.
 ## 4. BOUNDARIES
 
 Scratch LBAs only, formattable card. Never `$0000_0E2F`, never the Kingston 2GB.
+
+---
+
+## ⚡ ADDENDUM -- STEPHEN HAS ONE POWER CYCLE AVAILABLE. SPEND IT LIKE THIS.
+
+He offered exactly one, and `#167` gives roughly **one trustworthy run per cycle**. So the ordering
+below is by value-per-invocation, not by convenience. **Ask for the cycle, then go in this order and
+stop the moment the board starts collapsing.**
+
+### FIRST -- and this one invocation does three jobs at once
+
+```
+-D WRITE_CAPTURE -D PATTERN_LBA -D EXPORT_CAP      (-t 400)
+```
+
+⭐⭐ **It stamps the v2 fixture, captures the write transaction, AND exports it.** So a single run
+both **proves the fixture change on silicon** and **produces `#132`'s write-arm capture on the new
+fixture.** It is also the exact invocation that completed in **13 s** in R34, so the shape is
+known-good rather than hopeful.
+
+Then host-side: `python3 tools/cap_shakeout.py <cap> <cap>`.
+
+**PASS is** `EXACT -- matches the v2 stamp for all 512 bytes`, **with no `[v1 fixture: BLIND...]`
+caveat.** ⛔ If it says v1, the stamp write did not take.
+
+### SECOND, only if the board is still healthy
+
+```
+-D PROBE_STAMPED -D EXPORT_CAP                     (-t 400)
+```
+
+Reads the sector back. Gives the **read/write data-CRC cross-check on the v2 fixture** -- the same
+check that passed at 16602 on v1, now on a stamp that cannot hide a 256-byte slip. ⭐ **This is the
+first slip-complete round trip this campaign will have taken.**
+
+### THIRD, only if still healthy -- and it is the cheap half of B1.1
+
+```
+hp=7, tx_align_delay pad 4, on the seated Gigastone $0000_0F14
+```
+
+⛔ **This is B1.1's CONTROL, which MUST pass**, and without it the hp=5 losing-phase arm cannot tell
+a losing phase from a broken fixture. **Banking the control now means the expensive arm is ready to
+run the moment a cycle is available**, instead of spending that cycle on the control.
+
+### ⛔ STOP RULES
+
+- **One attempt per item.** No retries, no grinding.
+- **If a run collapses, STOP and hand back.** A collapse is board state, not a finding, and `#167` is
+  parked -- do not reopen it.
+- **Anything not reached is simply not reached.** ⚠ Do not trade a later item's cycle for an earlier
+  item's retry.
