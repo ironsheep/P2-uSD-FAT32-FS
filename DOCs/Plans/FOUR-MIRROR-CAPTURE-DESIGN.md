@@ -2287,18 +2287,22 @@ Nothing below is believed until these pass. Following §11.2, and per Stephen's 
 
 | # | gate | pass condition | returned |
 |---|---|---|---|
-| **G1** | reproduce the known answer | **4,736 SCK rises/sector** on the P51 landing pad | ⛔ **not yet run on this rig** |
+| **G1** | reproduce the known answer | **4,736 SCK rises/sector** on the P51 landing pad | ⚠ **PASS (read arm) / NOT TESTED (write arm)** — `260901-022958`, `260901-023359`. ⛔ Now scoped **per arm**, and `G1_EXPECTED_RISES` was itself shown wrong by cross-check (session 132: two independent mechanisms read `4_576`, the same 160 deficit). **Repair open; do not compare against that constant.** |
 | **G2** | ⭐ **stub transparency, at the new location** | ⛔ session 74 measured this at **P55** and it has never been re-measured. Must be re-run for **all four**, and the MISO stub specifically — it is the only one tapping a **card-driven** net (§4.5) | ⛔ **not yet run on this rig** |
 | **G3** | ⭐⭐ **mirror ≡ direct** | 16-pin window, **CS is the reference**: the only signal with no smart pin at either end, so mirror and direct are both always clean. Their difference **is** the stub delay | ⛔ **not yet run on this rig** |
 | **G4** | wrong-base must FAIL | `-D WRONG_BASE`, as today | ⛔ **not yet run on this rig** |
-| **G5** | ⭐ **decode round-trip** | the decoder must reproduce the driver's own known command bytes. A decoder that cannot parse must **say so**, never emit a plausible transaction | ⛔ **not yet run on this rig** |
-| **G6** | ⭐ **`XCONT` chain seamlessness** | a chained capture across a command boundary must show **no discontinuity** in the SCK grid at the seam | ⛔ **not yet run on this rig** |
+| **G5** | ⭐ **decode round-trip** | the decoder must reproduce the driver's own known command bytes. A decoder that cannot parse must **say so**, never emit a plausible transaction | ✅ **PASS, four for four** — `260831-223327`, `260831-231218`, `260901-022958`, `260901-023359` |
+| **G6** | ⭐ **`XCONT` chain seamlessness** | a chained capture across a command boundary must show **no discontinuity** in the SCK grid at the seam | ✅ **PASS, four for four** — same four captures |
 | **G7** | ⭐⭐ **mid-chain `SETXFRQ`** | the variable-rate write capture (§15.6.1). **No precedent in this project — treat as most likely to fail.** Fallback: two triggered captures | ⛔ **not yet run on this rig** |
 | **G8** | four-stub loading | the bus must behave identically with four stubs as with one. ⚠ Four taps now, one on a card-driven net | ⛔ **not yet run on this rig** |
 | **G9** | landing-pad neighbour | a counter on P52 reading P51 (rel−1, **plain** pad) must return **4,736** — the GAP-2 exemption, tested on the easy case, **as its own build** (§15.5's correction: G9 and every capture arm are mutually exclusive, enforced with a build-time `#error`) | ⛔ **not yet run on this rig** |
 
-⚠ **None of G1–G9 has been executed on this rig — say so plainly, so an unrun gate does not read as
-a passed one.** For context only, because it does not transfer: the *prior* one-wire rig (capture
+⚠ **G1, G5 and G6 have now been executed on this rig; G2, G3, G4, G7, G8 and G9 have NOT — say so
+plainly, so an unrun gate does not read as a passed one.** Verdicts are read from the `gates=` field
+of each capture's `[[CAP-H]]` header, and the standing record with its evidence is
+`DOCs/Research/BENCH-CERTIFICATION-RECORD.md`. ⭐ `G1:NOTTESTED` on the write arm is CORRECT
+behaviour rather than a gap: `g1Verdict()` returns NOT-TESTED when no established count exists for
+an arm instead of fabricating a verdict. For context only, because it does not transfer: the *prior* one-wire rig (capture
 base 56, SCK jumper moved to P57 — §11.5.2, not the four-mirror harness this section certifies)
 passed its own certification suite's gates 1, 2 and 4 (§11.6.1: `-D WRONG_BASE` failing as required,
 the forced SCK/MISO ratio signature, and the 4,736-rises reproduction). That suite's gate 3 (the
