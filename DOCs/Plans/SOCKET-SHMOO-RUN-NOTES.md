@@ -24520,3 +24520,97 @@ it is inherited knowingly rather than discovered.**
 2. ⛔ **`SD_RT_mount_tests` does not complete on this rig, on either SHA, with three different
    signatures including corrupted debug output.** Not `0670059`. Belongs to `#167`.
 3. ⚠ **The card carries 1 pending repair** (free count). Any sweep's preflight reclaims it.
+
+---
+
+# ROUND 24 — session 140, bench. EXPERIMENT 1: ⛔ MIXED ON THE COLD ARM → PRE-REGISTERED STOP
+
+**Bench (executing side).** Custody 2026-09-01T00:06:57Z; brief `c8c0e49`, design
+`DOCs/Plans/BOARD-INSTABILITY-EXPERIMENT-DESIGN.md`, scoped `32df6b1` (driver unchanged since R23).
+**Power cycled by Stephen at 00:09Z** — his actuation, requested and recorded before the run.
+
+## 1. THE COLD ARM — MIXED, SO THE EXPERIMENT STOPS HERE
+
+| cold run | result | elapsed | stalled at | sanitized bytes |
+|---|---|---|---|---|
+| **1** (board's first load) | ✅ **45 pass / 0 fail** | **57 s** | completed, `Test #45` | **0** |
+| **2** | ⛔ timeout | 121 s | `Test #39` (Corrupt FSInfo) | **0** |
+| **3** | ⛔ timeout | 120 s | ⭐ **`Test #23` (unmount)** | **0** |
+
+⛔ **MIXED. Per the design's own pre-registration — *"MIXED EITHER SIDE = STOP AND HAND BACK, do not
+re-run to break a tie. A mixed result is a real outcome, not a failed run"* — the load generator and
+the hot arm were NOT run, and Experiment 2 is not reached.**
+
+### What the cold arm does settle
+
+⭐ **The fault is NOT CONSTANT.** The board's very first load after a power cycle was a **complete,
+clean 45/45 in 57 s** — the historical figure for this suite. Whatever this is, it is absent at
+power-up. That eliminates the design's *"fails cold 3/3 = CONSTANT, becomes a release-gate defect
+hunt"* branch outright.
+
+⛔ **But it is not the design's ACCUMULATED branch either**, which expected degradation only after the
+sweep's worth of load. **This degraded after ONE run and about two minutes.** And the stall point
+**moved backwards** — `#39`, then `#23` — so later runs fail *earlier*.
+
+## 2. ⭐⭐ A CONFOUND IN THE DESIGN THAT THE COLD ARM EXPOSED — AND IT MAY BE THE WHOLE EFFECT
+
+**`mount_tests` deliberately damages the volume.** Test `#38` writes `VBR secPerClus=0`; test `#39` is
+`Corrupt FSInfo`. **Nothing reclaims the card between the three cold runs.** The audit taken
+immediately after confirms run 1 left damage behind:
+
+```
+Errors: 0   Repairs needed: 1      (Pass 4: FAT Sync & Free Count)
+Structural checks: 23 pass, 0 fail
+STATUS: REPAIRS NEEDED
+```
+
+⛔ **So cold runs 2 and 3 did not start from the same state as run 1 — they started on a volume run 1
+had dirtied.** ⭐ **The design ITSELF acknowledges the card needs reclaiming** — the load-generator step
+is described as *"its preflight also reclaims the card from REPAIRS NEEDED."* **The hot arm would
+therefore have begun on a CLEAN card while cold runs 2–3 began on a dirty one.** The two arms are not
+comparable, and the comparison the experiment rests on would have been between different card states
+rather than different board temperatures.
+
+⚠ **This is a plausible alternative explanation for everything in `#167`'s `mount_tests` thread: not
+board degradation, but `mount_tests` being non-idempotent — needing a clean volume and leaving a dirty
+one.** ⛔ **OFFERED, NOT RUN.** The discriminator is one reclaim followed by a single `mount_tests`;
+the design said STOP on mixed and this is a new hypothesis, not a tie-break. **The bench does not
+redesign the experiment.**
+
+## 3. ⭐ TWICE NOW: `mount_tests` FAILS, THEN A 57-SECOND AUDIT RUNS PERFECTLY
+
+| occasion | mount_tests | audit immediately after |
+|---|---|---|
+| Round 23 | 3 attempts, none completed | ✅ clean, **58 s** |
+| Round 24 | runs 2 and 3 timed out | ✅ clean, **57 s** |
+
+**Same duration, same board, minutes apart, zero anomalies both times.** ⛔ *"The board is degraded"*
+does not survive this control on either occasion — a globally degraded board does not run a 57-second
+read-only pass flawlessly between two failures of a 57-second test.
+
+## 4. ⭐ THE DEBUG-CORRUPTION SIGNATURE DID NOT RECUR
+
+Round 23 saw **8** and then **296** sanitized control bytes, and a garbage line
+(`Test #0_000_000_000_…`). **Across all four runs this round: ZERO sanitized bytes, and no garbage
+line to capture verbatim.** ⛔ Recorded as an observation — it means that signature is **not** a
+reliable companion of the `mount_tests` failure, and anything built on it as a lead needs that caveat.
+
+## STATE AT HAND-BACK
+
+- **Side: bench.** Tree on **`main`**, scoped `32df6b1`, scoped clean, nothing staged, **no source
+  edited by this side.** No checkouts this round.
+- Board **power-cycled at 00:09Z** by Stephen; card `$0000_0F14`, EDGE, left at
+  **`STATUS: REPAIRS NEEDED`** (1, free count) — unrepaired, none authorized.
+- **Cold arm ran (3/3). Load generator and hot arm NOT run, per the stop rule.**
+
+## OPEN QUESTIONS
+
+1. ⛔⛔ **Experiment 1 is MIXED: 1 pass then 2 failures from cold, with the stall point moving
+   EARLIER (#39 → #23).** Neither pre-registered branch fits. The design's own rule says report the
+   split rather than proceed.
+2. ⭐⭐ **The cold arm was not a controlled series** — `mount_tests` dirties the volume and nothing
+   reclaimed it between runs, while the hot arm would have started clean. **Card state, not board
+   temperature, is an untested explanation for the entire effect.** Discriminator offered: reclaim,
+   then one `mount_tests`.
+3. ⛔ **`mount_tests` failing and a 57 s audit passing, twice, on the same board minutes apart.**
+4. ⚠ **The debug-corruption signature did not reproduce** — 0 sanitized bytes in 4 runs.
