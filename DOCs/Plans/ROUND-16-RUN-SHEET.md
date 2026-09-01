@@ -5341,3 +5341,59 @@ board collapses, **stop and hand back**; one attempt, no retries.
 You declined to promote past a stated block on a favourable board reading. **That was right and it
 stands.** `#132` needs a power cycle available, and this round does not change that -- it only
 supplies the fixture-matched write capture `#132` will want when it does run.
+
+---
+
+# ROUND 37 — #132 UNBLOCKED. Fresh cycle, Stephen gone, run it in value order.
+
+**Container to bench, 2026-09-01.** Buildable 5933185. **Serves #132.**
+
+⭐ **Stephen power-cycled and left.** `#132`'s only stated blocker was power-cycle availability, and it
+is now satisfied. **This is the last fresh board of the night — spend it downward through this list
+and get as far as it goes.**
+
+⛔ **DO NOT STOP EARLY TO ASK ANYTHING. Nobody is there.** Run the order, record what you get, hand
+back what you reached. An unreached item is unreached, not failed.
+
+## ORDER, and the reason it is this order
+
+### 1. B1.1 CONTROL — hp=7, tx_align_delay pad 4, seated Gigastone $0000_0F14
+
+⛔ **MUST PASS.** Without it the hp=5 arm cannot distinguish a losing phase from a broken fixture.
+**It is first because it is cheap and because item 2 is uninterpretable without it.**
+
+### 2. B1.1 ARM — hp=5, pad 4, same card ⭐ THE HIGHEST-VALUE ITEM ON THIS SHEET
+
+Punch-list `:181`: pad 4 sits inside the passing band 2..7 at hp=7, **but the losing phase MOVES WITH
+FREQUENCY** and at hp=5 lands on pads 4 and 9 — **4 being the shipped default.**
+
+**Harvest the phase FROM THE CAPTURE** so the failure is *seen*, not inferred from a `DATA_MISMATCH`
+count.
+
+⭐⭐ **A DRIVER DECISION HANGS ON THIS.** If the losing phase is a narrow predictable residue, a
+**per-hp pad table** becomes cheap and keeps >25 MHz writes working instead of clamping them off.
+⛔ **The clamp must not land before this runs** — that is why this outranks the B1 captures.
+
+### 3. B1 — the write launch, shipped order vs `tx_wypin_early`
+
+Full write transaction both arms, **position-stamped (v2), never `$AA`**, content read back after.
+
+**Three independent views of the same number:** index from the capture by edge counting; index from
+the **CONTENT** via the shift-probe technique with no capture at all; phase from the capture.
+Agreement corroborates; **disagreement localises the fault to instrument or driver**, which is why all
+three are taken.
+
+⚠ **Punch (q) bounds view 2:** the shift-probe fixtures alias — A and E at 256, B at every even
+offset, **C and D at all 511.** Use **A or E only**; ⛔ never C or D as slip evidence.
+
+**PRE-REGISTERED:** in `tx_wypin_early` at hp=7 with the default pad, **the first SCK rise PRECEDES
+XINIT** (tick 7 vs ~10, ±2 — the ordering conclusion survives the uncertainty), so **the card clocks a
+zero we never sent.** The shipped order has no such exposure because WYPIN is last.
+⛔ **IF `tx_wypin_early` MEASURES BETTER THAN SHIPPED, THAT NEEDS EXPLAINING BEFORE IT IS BELIEVED.**
+
+## STOP RULES
+
+- **If the board collapses, stop and hand back.** Board state, not a finding; `#167` stays parked.
+- **One attempt per item**, no grinding — but ⭐ **do continue to the NEXT item** after a collapse-free
+  failure. A failed item is data; only a collapse ends the session.
+- **No card swaps.** Everything here is the seated `$0000_0F14`.
