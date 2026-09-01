@@ -594,12 +594,27 @@
 ' SD_INCLUDE_ALL drags in SD_INCLUDE_TEST_HOOKS -- fault injection AND the destructive card
 ' operations debugZeroRootSector() / debugEraseBlock() -- into a build that gets pointed at
 ' real cards, including one-shot ones. That capability has no business being PRESENT when it
-' is not wanted. SD_INCLUDE_INSTRUMENT implies SD_INCLUDE_DEBUG, so the read-only getters
-' this file uses (debugGetCurrentHp) come with it.
+' is not wanted.
+'
+' *** AND NO DEBUG GATE EITHER, WHICH IS THE WHOLE POINT OF THIS INSTRUMENT. ***
+' This file used to export SD_INCLUDE_INSTRUMENT, which implies SD_INCLUDE_DEBUG, purely so it
+' could call debugGetCurrentHp(). SD_INCLUDE_DEBUG COMPILES THIRTEEN DIAGNOSTIC SPIN2
+' STATEMENTS INTO readSector's S3 AND S5 WINDOWS -- five between the start-token wait and the
+' burst, eight after it -- which are EXACTLY the windows measurements R6 and R12 report. So the
+' capture was measuring a driver no user ships, and could not have told you: every reading of
+' the gap was the instrumented driver's, and the shipped driver's has never been taken.
+'
+' hp is derived instead, from getSPIFrequency(), which is UNGATED. The driver sets
+' `spi_freq := clkfreq / (half_period * 2)`, so hp = clkfreq / (2 * f_spi) recovers it exactly
+' -- verified over 9_970 combinations across ten clock frequencies and hp 4..1000, zero
+' mismatches. See go(), and DOCs/Research/SD-EDGE-MEASUREMENT-RECORD.md section 4.
+'
+' *** DO NOT RE-ADD A DEBUG GATE TO THIS FILE TO GET AT A GETTER. If a future arm needs a value
+' that only a gated getter exposes, derive it or measure it -- an instrument that changes the
+' thing it measures is not an instrument.
 #pragma exportdef SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_SPEED
-#pragma exportdef SD_INCLUDE_INSTRUMENT
 
 
 '   ------------------------------------------------------------------------------------
@@ -1681,7 +1696,15 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
         if spiHz == 0
             debug(zstr_(@pz006))
 
-    halfPeriod := sd.debugGetCurrentHp()
+    ' *** hp IS DERIVED, NEVER ASKED FOR. *** debugGetCurrentHp() lives behind SD_INCLUDE_DEBUG,
+    ' and that gate puts thirteen statements inside the very windows this capture measures. The
+    ' driver computes spi_freq FROM half_period, so the inverse recovers it exactly. Assigned to
+    ' a local first: pnut-ts rejects a method call nested in another call's argument list.
+    spiHz := sd.getSPIFrequency()
+    if spiHz > 0
+        halfPeriod := clkfreq / (spiHz * 2)
+    else
+        halfPeriod := 0
     debug("  card up. hp=", udec_(halfPeriod), "  spi=", udec_(sd.getSPIFrequency() / 1000), " kHz")
     debug("  predicted SCK period = 2*hp = ", udec_(halfPeriod * 2), " sysclks")
     debug("  oversampling ratio   = 2*hp = ", udec_(halfPeriod * 2), " samples per bit cell")
