@@ -5429,8 +5429,21 @@ exports **RAW, REGISTERS, SPEED only** — no DEBUG, no INSTRUMENT, zero `sd.deb
 
 ## 2. ⭐⭐ THE RUN THAT MATTERS MOST — re-capture the pair on the clean vehicle
 
-Same card (`$0000_0F14`), same `hp`, same sector, same arms as the v2 pair. Then run
-`tools/cap_measure.py` on the new pair and compare against the contaminated one.
+Same card (`$0000_0F14`), same `hp`, same sector, same arms as the v2 pair. Then compare the pairs
+**with the tool rather than by eye** (`91ebd9f`):
+
+```bash
+python3 tools/cap_measure.py --compare <instrumented.cap> <clean.cap> --reference v2 --debug-removed
+```
+
+⛔ **`--debug-removed` is required and is an assertion you are making**, not a formality: it says the
+baseline is the instrumented build and the comparison has the thirteen statements removed. **Without
+it the R6/R12 drop band draws no verdict at all** — deliberately, because the band is registered for
+that one comparison and would otherwise announce a headline from any two captures. Nothing in a `.cap`
+identifies its build, so the tool cannot know; you assert it. Pass it only when it is true.
+
+The comparison refuses outright if `sysclk`, `hp`, `spihz`, `psn`, `sector` or `arm` differ, so a
+mismatched pair cannot quietly produce a delta. Exit 1 means at least one row raised an alarm.
 
 ⚠ **The driver moved today but not in a way that affects this comparison**, and it is worth knowing
 why rather than assuming: the changes are `freeClusterChain`'s loop cap (not in the sector read/write
