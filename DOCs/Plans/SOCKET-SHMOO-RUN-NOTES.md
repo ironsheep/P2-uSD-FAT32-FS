@@ -25145,3 +25145,109 @@ line is never read as a clock event.
    simply *when*.
 5. ⛔ Every prior "whole-chip stall" verdict remains suspect: nothing has yet demonstrated a chip that
    truly stopped rather than slowed past visibility.
+
+---
+
+# ROUND 31 — session 140, bench. THE FIRST COMPLETE EXPORT — AND IT DOES NOT EXTRACT
+
+**Bench (executing side).** Custody 2026-09-01T03:48:50Z; brief `b4dca77`, scoped `2bcbadd`.
+Serves **#130**. Card `$0000_0F14`, EDGE. **Two power cycles by Stephen (03:51Z, 04:13Z.)**
+
+## 1. ARM (a) — FIXTURE STAMPED ✅, AND A GATE DEFECT THE BRIEF BELIEVED FIXED ⛔
+
+`-D PATTERN_LBA`: **`*** POSITION-STAMPED SECTOR WRITTEN to LBA 100_000 ***`.** The arm's actual job
+succeeded and the fixture is in place.
+
+⛔ **But G1 reported `*** FAIL ***` on this WRITE arm, judging it against the READ known answer** —
+`G1 measured 906 SCK rises …; expected 4_736`. The brief states the fix makes G1 report **NOT-TESTED**
+on the write arm. **It does not reach the `PATTERN_LBA` arm.** ⚠ The arm also printed
+`*** REFUSING TO MEASURE: no burst of usable length was located. ***`
+
+## 2. ARM (b) — THE CAPTURE IS GOOD, AND THE WINDOW IS TRANSFORMED
+
+- ⭐ **`fixture ON THE WIRE: about half the bits differ -- position stamp or random`**, with
+  `fixnz=510 fixtrans=2047`. **The fixture is confirmed on the wire and the session-122 `$AA` trap
+  stays clear** — the read is not aliased.
+- ⭐⭐ **G1: 4_528 of 4_736 SCK rises = 95.6 % window coverage.** Still a FAIL, and on a read arm G1 is
+  legitimately applicable — but this campaign has been stuck at **8.8–14 %**. ⚠ Per the carried rule,
+  the missing 208 rises are **a claim about the WINDOW until proven otherwise**.
+- ⭐ **THE EXPORT COMPLETED:** `[[CAP-END]] lines=2390 bytes=229376 crc32=CBBBA3DA`, all 2_390
+  `CAP-D` records, `END_SESSION` reached.
+
+## 3. ⛔⛔ AND THE EXTRACTION FAILS — A REAL DEFECT IN THE EXPORT PATH
+
+```
+python3 tools/cap_extract.py tools/logs/SD_bus_capture_260831-221628.log
+  FAILED -- no .cap written: capture 0 at sequence 000195: CRC-16 mismatch:
+  line says 9FB8, payload computes 0182
+```
+
+**Per the brief's own framing — the tool passed 157 host self-tests, 0 failures — this is a finding
+about the capture, not the tool.** Characterised host-side over the transcript:
+
+| measurement | value |
+|---|---|
+| records parsed | **2_390** (matches `CAP-END`) |
+| adjacent pairs sharing a CRC | **15** |
+| …of those, pairs with **identical payloads too** | **10** |
+| sequence duplicated | **`000521` emitted TWICE** |
+| sequence missing | **`000522` never emitted** |
+| sanitized control bytes | **0** |
+
+⭐⭐ **The 10 identical-payload/identical-CRC pairs are an IMPOSSIBILITY BY THE FORMAT'S OWN DESIGN.**
+`SD-CAP-FORMAT.md` binds the sequence number into the CRC-16 precisely so *"a line that is intact but
+out of place still fails"*. Two records with the same payload at different sequences **must** produce
+different CRCs. **They did not — so the CRC being emitted does not correspond to the record it is
+printed on.**
+
+The duplicate is unambiguous in the raw transcript:
+```
+1493  [[CAP-D]] 000521 z8vr6+…
+1494  [[CAP-D]] 000521 z8vr6+…     <- duplicate sequence AND payload
+1495  [[CAP-D]] 000523 z8/Pz8…     <- 000522 absent
+```
+
+⭐ **Zero sanitized control bytes**, so this is **not** byte-level serial garbage — the corruption is at
+**line granularity**: a whole line repeated, the next one lost. ⛔ **Emitter or transport is not
+determined here** and the bench does not guess; a byte-level serial glitch would corrupt characters,
+not cleanly duplicate a line and drop its successor.
+
+⭐ **Both of the format's integrity mechanisms fired exactly as designed** — the sequence numbering
+caught the drop, the CRC caught the corruption. **The format is doing its job; the stream is not.**
+
+## 4. ⚠ MY OWN ERROR, QUANTIFIED — I SPENT A GOOD RUN ON A SHORT CEILING
+
+Round 30 established **one good run per power cycle**. The first arm-(b) attempt ran on a healthy
+board, reached **1_594 of 2_390 records at ~6.8 rec/s**, and was cut off by **my 240 s ceiling** —
+~350 s would have finished it. The retry landed on a degraded board and **collapsed mid-export at
+record `0x24B` (587), then emitted nothing for 592 s** — the `#167` signature. **That cost one power
+cycle and required Stephen to cycle the board a second time.** The completing run used 600 s.
+
+⛔ **#167 is parked as non-blocking for v1.8.0 — correctly — but it IS gating #130's deliverable:**
+a complete export needs ~350–400 s of healthy board, and the board yields one such run per cycle.
+
+## 5. ARM (c) — NOT RUN
+
+The write capture (`-D WRITE_CAPTURE -D PATTERN_LBA -D EXPORT_CAP`) was **not run.** It needs another
+power cycle to have a healthy window, and the export path has just been shown to produce a stream that
+does not extract — a second capture would very likely produce a second unextractable file.
+⛔ **What runs next is the container's to say; this records only that it did not run and why.**
+
+## STATE AT HAND-BACK
+
+- **Side: bench.** Tree on **`main`**, scoped `2bcbadd`, scoped clean, nothing staged, **no source
+  edited by this side.**
+- Card `$0000_0F14`, EDGE. **LBA 100_000 now holds a fresh position stamp** (arm (a), 03:51Z),
+  confirmed on the wire by arm (b).
+- Board cycled twice by Stephen; last run ended cleanly at `END_SESSION`.
+- **Arms (a) and (b) ran. Arm (c) did not.**
+
+## OPEN QUESTIONS
+
+1. ⛔⛔ **The export stream corrupts: 15 CRC-duplicate pairs, one duplicated sequence, one dropped —
+   in 2_390 records (~0.6 %).** No `.cap` can be written until that is fixed. Line-granular, not byte.
+2. ⛔ **G1 judges the `PATTERN_LBA` write arm against the read's known answer** — the documented fix
+   does not reach that arm.
+3. ⚠ **G1 on the read arm: 4_528/4_736.** A window claim until proven otherwise — but 95.6 % against a
+   historical 8.8–14 %.
+4. ⛔ **#167 gates this deliverable** even though it does not gate the release.
