@@ -5162,7 +5162,40 @@ exhaustively: no rotation of 1..511 reproduces it.**
 ⭐ `cap_shakeout.py` reads **both** stamps, so captures taken before today still verify and say
 `[v1 fixture: BLIND to a 256-byte slip]` in their report. **Anything stamped from now on is v2.**
 
+## 0.5 ⭐ RUN THIS FIRST -- IT IS SHORT AND IT GATES EVERYTHING BELOW
+
+⛔ **The v2 stamp has never been written to a card.** I changed it today from source and verified it
+only in Python. **Running "the most consequential run in the sprint" on an untested fixture change
+would be careless**, so prove the fixture before trusting anything measured with it.
+
+```
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -t 400     # -D PATTERN_LBA      (stamps v2)
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -t 400     # -D PROBE_STAMPED -D EXPORT_CAP
+python3 tools/cap_shakeout.py <read.cap> <read.cap>               # same file twice is fine here
+```
+
+**PASS looks like:** `payload reconstructs the position stamp exactly -- EXACT -- matches the v2
+stamp for all 512 bytes`, with **no `[v1 fixture: BLIND...]` caveat.**
+
+⛔ **If it reports v1**, the stamp write did not take and `#132` must not run -- its slip detection
+would be back on the period-256 fixture without saying so.
+
+## 0.6 ⚠ BOARD STATE, STATED SO A COLLAPSE IS NOT MISREAD
+
+The last power cycle was **05:12Z** and this brief is written at **~08:30Z**, so the board has been up
+**over three hours** with one good run already spent (R34). **Per `#167` a collapse is LIKELY**, and
+Stephen is away so there is no power cycle available.
+
+⭐ **That is fine and the attempt is still worth making.** A collapse is safe -- it damages nothing,
+the card is untouched, and both previous collapses left the volume clean. ⛔ **But do NOT burn effort
+retrying**: one attempt per item, and if the board is collapsing, **stop and hand back** rather than
+grinding. A collapsed run is not a finding about the fixture or the driver, and `#167` is parked --
+do not reopen it.
+
 ## 1. THE RUN -- two arms, every reachable hp rung
+
+⚠ **`#132` needs a power cycle to be trustworthy, so it is BLOCKED until Stephen returns.** Do 0.5
+first; attempt `#132` only if 0.5 completed cleanly, and expect it not to.
 
 Power-cycle first and trust the first run (`#167`). Position-stamped sector, **never `$AA`**.
 
