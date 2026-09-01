@@ -91,6 +91,52 @@ capture and therefore immune to run-to-run drift.
 
 ---
 
+## 2a. Repeatability — the same measurements over an independent pair
+
+The v1 pair (`260831-223327` read, `260831-231218` write) was taken on a **different day, in a
+different session, against a different position-stamp fixture** (v1, data CRC `16602`). Same
+card, same `hp`, same `f_spi`. Running the identical twenty-six over it is a free control the
+instrument had never been given.
+
+| id | v1 pair | v2 pair | delta |
+|---|---|---|---|
+| R1 | 1 193 | 1 177 | 16 (1.3 %) |
+| R2 | 6.000 | 6.000 | **0** |
+| R3 | 12.000 | 12 | **0** |
+| R4 | 18.500 | 18.500 | **0** |
+| R5 | 1 805 | 1 800 | 5 |
+| R6 | 1 790 | 1 785 | 5 (0.3 %) |
+| **R10** | **12** (11/12/13, n 2 048) | **12** (11/12/13, n 2 049) | **0** |
+| R11 | 3 | 1 | 2 |
+| R12 | 2 030 | 2 044 | 14 (0.7 %) |
+| R13 | 0 | 0 | **0** |
+| R14 | 16 | 16 | **0** |
+| R15 | 4 328 | 4 344 | 16 |
+| W1 | 1 172 | 1 165 | 7 |
+| W2 | 12.000 | 12.000 | **0** |
+| W3 | 6.000 | 6.000 | **0** |
+| W4 | False | False | same |
+| W5 | 0 | 0 | **0** |
+| W6 | 10 (zero spread) | 10 (zero spread) | **0** |
+| W7 | 4 | 4 | **0** |
+| W8 | 9 184 | 9 191 | 7 |
+| W9 | 5 | 5 | **0** |
+| W12 | 504 | 504 | **0** |
+
+⭐⭐ **Every phase cell is identical across the two runs, and every statement-cost window agrees
+to better than 1.5 %.** R11 is the only row that moves by more than noise (3 → 1); it registers
+*at least 1* and both readings pass.
+
+Two things follow, and they are the most load-bearing results in this document:
+
+- **The instrument is reproducible.** Not asserted — measured, across days, sessions and two
+  different fixtures. Nothing downstream has to treat a single capture as a single anecdote.
+- **The departures are stable properties, not noise.** R6 at 1 785/1 790 and R12 at 2 030/2 044
+  are not a bad run. Whatever puts those windows three times over their band does it every time,
+  which is what makes §4 worth chasing rather than shrugging at.
+
+---
+
 ## 3. The departures, disposed of one at a time
 
 ### R10 — EXPLAINED. It is not a continuity failure, and reading it as one would discard a good run.
@@ -107,11 +153,13 @@ THE FIXTURE (2026-08-28, sessions 121-122)"* — records this:
 | | raw mean | bins | samples |
 |---|---|---|---|
 | archived M1 (`$AA`) | 10.000 | ONE, zero spread | 2 340 |
-| position stamp, 2026-08-28 | **12.031** | **three (11, 12, 13)** | **2 047** |
-| **position stamp, this run** | **12** (median 12) | **three (11, 12, 13)** | **2 049** |
+| position stamp, 2026-08-28 (sessions 121-122) | **12.031** | **three (11, 12, 13)** | **2 047** |
+| position stamp, v1 pair, 2026-08-31 | **12** | **three (11, 12, 13)** | **2 048** |
+| **position stamp, v2 pair, 2026-09-01** | **12** | **three (11, 12, 13)** | **2 049** |
 
-This run reproduces the current rig's own position-stamp figure to **two samples of `n` and
-identical bins**. So R10 is not evidence that anything moved — **it is the continuity result the
+**Three independent captures spanning four days, three sessions and two fixtures, all
+identical.** This run reproduces the current rig's own position-stamp figure to **two samples of
+`n` and identical bins**, and the run before it did too. So R10 is not evidence that anything moved — **it is the continuity result the
 gate was asking for.** What it actually shows is that `cap_measure.py` registers against the
 **archive** prior when the project holds **two** priors and has already established that the
 archive one does not reproduce on this rig.
