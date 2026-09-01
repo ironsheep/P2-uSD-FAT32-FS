@@ -154,6 +154,51 @@ worthless. That is why the gate verdicts are header fields rather than transcrip
 file must also carry whether the capture qualified. A chunking defect once delivered one seventh of
 the instrument's declared depth for weeks, and every byte of it was uncorrupted.
 
+### ⛔ RESERVED — the compiled feature set, and the three traps that make it hard to record honestly
+
+**The gap.** The header records the capture arm, the card, `sysclk`, `hp`, `spihz` and every gate
+verdict — but **not which driver build produced the capture.** On 2026-09-01 that turned out to matter
+more than anything else in the file: the thirteen diagnostic statements `SD_INCLUDE_DEBUG` compiles
+into `readSector`'s S3 and S5 windows are *inside the intervals R6 and R12 measure*, so two captures
+with byte-identical headers can differ by three-fold in those rows and nothing in the file says why.
+(See `SD-EDGE-MEASUREMENT-RECORD.md` §4 and punch item (u).)
+
+**This field is NOT YET SPECIFIED, deliberately.** A header field that misreports a build is worse
+than no field at all — the format's own rule is that *integrity is not validity*, and a flawlessly
+transferred record of a mis-described build is flawless and worthless. Three interacting pnut-ts
+behaviours were measured while scoping it, and any design that ignores one of them will lie:
+
+1. **`#pragma exportdef X` is NOT visible to `#ifdef X` in the file that declares it.** Measured on
+   v1.55.5 by placing `#ifndef X / #error / #endif` immediately after the `exportdef` and watching the
+   build fail there. `exportdef` pushes the symbol *down* to children only. **So a vehicle cannot test
+   its own exports** — for those, only a hand-written literal is available, and a literal is an
+   assertion the code does not verify.
+2. **`-D X` on the compile line IS visible to `#ifdef X` in the top file.** Proven by working code
+   rather than a new experiment: `SD_bus_capture.spin2` selects its arms with `-D CAPTURE`,
+   `-D WRITE_CAPTURE`, `-D P62_PROBE`, `-D EXPORT_CAP` and tests them with `#ifdef` in that same file.
+   **So for a symbol the vehicle does NOT export, `#ifdef` is authoritative** — the only other route
+   in is `-D`, and that is visible.
+3. **⛔ The driver resolves its own implication rules with plain `#define`s INSIDE ITSELF, and a plain
+   `#define` is file-local.** `micro_sd_fat32_fs.spin2:90-94` turns `SD_INCLUDE_INSTRUMENT` into
+   `SD_INCLUDE_DEBUG`, and the `SD_INCLUDE_ALL` block above it defines all six. **Those definitions are
+   invisible to the consumer.** So a vehicle that exports `INSTRUMENT` and then asks
+   `#ifdef SD_INCLUDE_DEBUG` gets **"absent"** while the driver is compiling `DEBUG` in — the exact
+   case that produced this whole finding, reported backwards.
+
+**Consequences any specification must satisfy:**
+
+- The trustworthy half is the **negative** one: for symbols the vehicle does not export, `#ifdef`
+  proves absence, and absence is what a reader needs to know to trust a timing row.
+- The positive half cannot be derived in the vehicle at all. It needs either a hand-maintained literal
+  **paired with `#ifdef`/`#error` guards proving no `-D` added anything behind its back**, or the
+  **driver** reporting its own compiled set through an **ungated** getter.
+- Whichever is chosen, **implications must be resolved the way the driver resolves them**, not
+  restated in the consumer — a second copy of the implication rules is a second thing to go stale.
+
+⚠ Until this is specified and implemented, a `.cap` file does not identify its build, and any row that
+depends on build configuration (`R1`, `R6`, `R12`, `W1`, `W8`, and possibly the phase cells) must be
+read with that caveat attached. Tracked at task #168.
+
 ## What the extractor must do
 
 1. Locate `[[CAP-BEGIN]]`, read `[[CAP-H]]` lines, then data lines to `[[CAP-END]]`.
