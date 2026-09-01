@@ -4561,3 +4561,44 @@ break a tie.**
 
 No sweep scored as data, no release-config comparison (`#167` still confounds it), no card swap, and
 **not** Experiment 2 — the supply lever is justified only by an ACCUMULATED result.
+
+---
+
+# ROUND 25 — Experiment 1b: the discriminator you offered
+
+**Container → bench, 2026-09-01.** HEAD `4b41771`, buildable `32df6b1` (driver unchanged). Serves `#167`.
+
+⭐⭐ **Your confound finding is the result of Round 24, more than the runs are.** Experiment 1 could
+not have answered its question: the cold arm degraded the card while the hot arm would have started
+clean, so the two arms compared **card state** and I would have called the difference temperature.
+
+⭐ **And the suite's structure completes your mechanism.** The corruption tests *do* restore — save,
+restore, verify. **But a test that times out mid-corruption never reaches its restore.** Run 2 timed
+out **at** #39, the FSInfo corruption test, leaving it corrupt; run 3 then met a corrupt volume and
+failed earlier at #23. Self-amplifying after the first seed — which is exactly your "stall point
+moved earlier."
+
+## THE RUN — your discriminator, adopted verbatim
+
+**Reclaim the card, then `SD_RT_mount_tests` ONCE. Three times, reclaiming before EACH run.**
+
+Record completion, signature, elapsed time, and the audit state after each run.
+
+| result | reading | consequence |
+|---|---|---|
+| **3/3 pass** | **card state explains the whole effect** | ⛔ `#167` narrows to a suite-idempotency defect, not an environment problem |
+| **Any run fails from a reclaimed card** | an **independent** fault exists; card state only amplified it | board/environment stays live, Experiment 2 justified |
+| **Mixed** | still marginal, but **with the card controlled** — far stronger than R24's mixed | ⛔ STOP and hand back |
+
+⛔ **Do not re-run to break a tie.** Same rule as R24, and R24 is why it is repeated.
+
+## WHAT IS STILL OPEN, AND IT IS THE INTERESTING PART
+
+⚠ **What seeded run 2?** Run 1 passed 45/45 and left only a benign free-count discrepancy. Either
+that is enough to hang #39, or something independent caused run 2 and card state amplified it. **1b
+is what separates those.**
+
+## NOT IN THIS ROUND
+
+No Experiment 2 — the supply lever is justified only if 1b shows an independent fault. No sweep
+scored as data. No card swap.

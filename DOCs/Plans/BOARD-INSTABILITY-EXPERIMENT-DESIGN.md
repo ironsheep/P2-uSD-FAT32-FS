@@ -90,3 +90,68 @@ accumulation is real. ⛔ It is an argument, not a measurement, and it is not ev
 (1 free-count repair, errors 0, structural 23/23). A sweep preflight reclaims it, so nothing is at
 risk — but **a suite that can strand the card mid-corruption-test is a test-design question in its
 own right**, independent of why it hangs. Worth a punch-list line once the cause is known.
+
+---
+
+# REVISION 2 — 2026-09-01, after Experiment 1 stopped on MIXED
+
+⛔ **Experiment 1 as designed could not have answered the question, and the bench found why.**
+
+## What Experiment 1 established, and it is not nothing
+
+| run | result |
+|---|---|
+| COLD 1 | **45/45 clean, 57 s** — first load after the power-cycle |
+| COLD 2 | timeout at test **#39** |
+| COLD 3 | timeout at test **#23** — ⭐ **the stall point moved EARLIER** |
+
+- ⭐ **NOT CONSTANT.** The first cold load was flawless, so this is not a fault present from power-up.
+  That branch of Revision 1 is closed.
+- ⭐ **NOT the ACCUMULATED branch either**, as that branch was written. It degraded after **one run and
+  about two minutes**, not after a sweep's worth of load.
+
+## ⛔ THE CONFOUND — the two arms compared CARD STATE, not the board
+
+`mount_tests` **corrupts the volume by design** (#38 VBR `secPerClus=0`, #39 Corrupt FSInfo).
+**Nothing reclaimed the card between the three cold runs**, and the audit confirms run 1 left
+`REPAIRS NEEDED`. Meanwhile the hot arm **would have started clean**, because Revision 1 specified the
+load generator whose preflight reclaims.
+
+**So the design compared a degrading card against a freshly reclaimed one and would have called the
+difference "temperature."**
+
+## ⭐⭐ AND THE SUITE'S OWN STRUCTURE COMPLETES THE MECHANISM
+
+The corruption tests **do** restore — they save the original sector, restore it, and verify the
+restore. **But a test that times out mid-corruption never reaches its restore.** So:
+
+> run 2 timed out **at** #39, the FSInfo corruption test → FSInfo left corrupt → run 3 met a corrupt
+> volume and failed **earlier**, at #23.
+
+**Self-amplifying after the first seed**, which is exactly the "stall point moves earlier" signature.
+⚠ **What seeded run 2 is still open** — run 1 left only a benign free-count discrepancy. Either that
+is enough, or something independent caused run 2's timeout and card state amplified it. **Those are
+two different worlds and Experiment 1b separates them.**
+
+## EXPERIMENT 1b — the bench's discriminator, adopted verbatim
+
+**Reclaim the card, then run `mount_tests` ONCE. Repeat three times, reclaiming before EACH run.**
+
+| result | reading | consequence |
+|---|---|---|
+| **3/3 pass** | **CARD STATE explains the whole effect.** No board fault in evidence | ⛔ `#167` narrows to a **suite-idempotency defect**, not an environment problem |
+| **Any run fails from a reclaimed card** | An **independent** fault exists; card state only amplified it | Board/environment stays live; Experiment 2 becomes justified |
+| **Mixed across the three** | Still marginal, but now **with the card controlled** — a much stronger result than Experiment 1's mixed | ⛔ STOP and hand back |
+
+⭐ **The control that keeps surviving:** twice now `mount_tests` has failed and a 57–58 s
+`SD_FAT32_audit` has run **clean** minutes later. *"The board is degraded"* does not survive that,
+and Experiment 1b is aimed squarely at what does.
+
+⚠ Also recorded: **the debug-corruption signature did NOT recur** — 0 sanitized bytes across all four
+runs. The garbage line remains a one-off and is not part of this mechanism.
+
+## What Revision 1 got wrong, kept here on purpose
+
+It reached for a board-level hypothesis and never asked what the *measurement instrument* does to the
+thing being measured. **`mount_tests` was chosen as the reproducer precisely because it fails
+reliably — and the reason it fails reliably is that it damages its own fixture.**
