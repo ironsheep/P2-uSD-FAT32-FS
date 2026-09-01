@@ -207,7 +207,34 @@ MOSI is **high for 91 % of the window with exactly one transition**. That is a l
 sustained level, which is what an idle-high SPI line looks like. A handover glitch is a brief
 excursion from a line otherwise at rest — few samples, not 3 036 of 3 339. **So the row is
 departing because its expectation about idle polarity looks wrong, not because a glitch was
-seen.** W4 should be re-examined before anyone cites it as support for the B4 hypothesis.
+seen.**
+
+**Resolving the window into runs settles the shape, and reproduces across both pairs:**
+
+| | MOSI HIGH | then MOSI LOW | LOW begins, before the first burst clock |
+|---|---|---|---|
+| v2 write | 3 036 samples (216.9 bit cells) | **303 samples (21.6 bit cells)** | 21.6 bit cells early |
+| v1 write | 3 031 samples (216.5 bit cells) | **303 samples (21.6 bit cells)** | 21.6 bit cells early |
+
+So MOSI is **high across almost the whole teardown and goes low late** — the exact inverse of the
+registered premise, *"the driver drives MOSI low across the teardown"*, which the pre-registration
+itself admits was never looked at (*"whether it stays low has never been looked at"*). **It is not
+low across the teardown at all.** With no SCK edges anywhere in this window the card samples
+nothing, so a high MOSI here is harmless — but the row as written cannot say so.
+
+⛔ **And the question W4 SHOULD be asking cannot be answered by either capture we hold.** The
+pre-registration anticipates the streamer driving bit 0 *about half a cell* early; the measurement
+shows LOW starting **21.6 bit cells** early, some forty times that. Two explanations fit — the
+streamer pre-loads bit 0 very early, or the teardown simply drives MOSI low late — and they are
+**not separable here, because both the v1 and the v2 position stamps begin `$00`**, so the first
+transmitted bit is `0` in both and *both* explanations predict LOW either way.
+
+⭐ **The discriminator is cheap and should be built before W4 is cited for anything: a fixture whose
+first payload byte has its MSB set.** If the early LOW is the streamer pre-loading bit 0, that
+fixture drives the window HIGH instead; if it is the teardown, the window still goes LOW. One
+capture settles it. Until then W4 must not be read as support for the B4 handover hypothesis, and
+its registered expectation and departure text both need re-writing — which belongs with the
+re-registration in task #140, not to a quiet edit here.
 
 ---
 
