@@ -19,6 +19,22 @@
 ''               writeSector() unchanged -- no injection needed; the guard's own
 ''               parameter IS the path.
 ''
+''               GUARD 1, FILESYSTEM TIER -- the same floor, but reached through a
+''               genuine filesystem-tier write whose sector is COMPUTED by a chain walk,
+''               which is the defect shape the floor actually exists to catch (the RAW-
+''               tier case above pins CURRENT behaviour of a caller-supplied sector, an
+''               open question recorded as punch item (v) -- it is NOT this). Reached by
+''               substituting freeClusterChain()'s `fat_sector := clus >> 7` -- the FAT1/
+''               FAT2 sector a real, already-validated chain-walked cluster resolves to --
+''               right where that computation lands, before writeSector()'s own floor
+''               ever sees it. Because every filesystem-tier caller of writeSector()
+''               collapses its return code to E_IO_ERROR (verified across every call
+''               site in the driver; only the raw dispatch preserves the exact code),
+''               the top-level delete reports E_IO_ERROR, not E_BAD_CHAIN -- the guard's
+''               own E_BAD_CHAIN and the diagnostic counters it set are what this group
+''               asserts instead, which is the only channel at this tier that still
+''               names which guard fired.
+''
 ''               GUARD 1b -- do_write_h()'s twin (h_sector[handle] < root_sec). Reached
 ''               by fabricating a PC-written cluster-0 empty file (established idiom,
 ''               see SD_RT_file_ops_tests' makeClusterZeroFile) and substituting the
@@ -76,6 +92,10 @@ DAT
     chainFileA      BYTE    "GLCHAINA.BIN", 0
     chainFileB      BYTE    "GLCHAINB.BIN", 0
     chainFileC      BYTE    "GLCHAINC.BIN", 0
+
+    ' Guard 1, filesystem-tier fixtures
+    fsChainFileA    BYTE    "GLFS1A.BIN", 0
+    fsChainFileB    BYTE    "GLFS1B.BIN", 0
 
 VAR
     BYTE    sectorBuffer[sd.SECTOR_SIZE]
@@ -135,6 +155,7 @@ PRI runTests()
     sd.clearTestErrors()                                                        ' start from a known-disarmed state
 
     guard1Group()
+    guard1fsGroup()
     guard1bGroup()
     guard2Group()
     guard3Group()
@@ -195,6 +216,88 @@ PRI guard1Group() | status, refusedBefore, sectorBefore
 
     utils.startTest(@"CONTROL: refused counter unchanged by the safe write")
     utils.evaluateSingleValue(sd.debugGetWriteRefusedCount(), @"refused count", refusedBefore)
+
+
+'' -------------------------------------------------------------------------------------
+'' Guard 1, FILESYSTEM TIER -- writeSector()'s metadata-region floor, reached this time
+'' through a genuine filesystem-tier write whose sector is COMPUTED by a chain walk
+'' (freeClusterChain()'s mid-walk FAT1/FAT2 sector write), which is the shape of defect
+'' the floor actually exists to catch. THIS is the group that proves the guard's real
+'' purpose -- guard1Group() above proves only that the RAW tier's caller-supplied
+'' sector 0 is refused, which pins CURRENT behaviour on an open question (punch (v)),
+'' not the chain-walk defect the floor's own header comment describes.
+'' -------------------------------------------------------------------------------------
+PRI guard1fsGroup() | handle, status, refusedBefore
+
+    utils.startTestGroup(@"Guard 1, filesystem tier -- writeSector() floor via a computed chain-walk sector")
+
+    ' Provoked case: a real file with a real one-cluster chain, deleted with
+    ' freeClusterChain()'s own computed FAT-sector-write target substituted to LBA 0 --
+    ' the same value guard1Group() uses at the RAW tier, but here it arrives at
+    ' writeSector() by the real computation (`fat_sector := clus >> 7`) from a real,
+    ' already-validated chain-walked cluster, not as a caller-supplied parameter.
+    refusedBefore := sd.debugGetWriteRefusedCount()
+    handle := sd.createFileNew(@fsChainFileA)
+    utils.startTest(@"Create fixture file")
+    utils.evaluateSingleValue(handle >= 0, @"handle valid", true)
+
+    if handle >= 0
+        utils.fillBufferWithPattern(@wrBuf, 64, 9)
+        sd.writeHandle(handle, @wrBuf, 64)
+        sd.closeFileHandle(handle)
+
+        sd.setTestForceFreeChainFatSector(0)                                    ' one-shot: next mid-walk FAT sector write targets LBA 0
+        status := sd.deleteFile(@fsChainFileA)
+
+        ' *** WHY THIS ASSERTS E_IO_ERROR, NOT E_BAD_CHAIN. *** Every filesystem-tier
+        ' caller of writeSector() in this driver -- verified across every call site --
+        ' collapses a negative return to E_IO_ERROR before it reaches its own caller;
+        ' only the raw-sector dispatch (CMD_WRITE_SECTOR_RAW, guard1Group() above)
+        ' preserves the exact code. freeClusterChain() is no exception (see its own
+        ' "if writeSector(...) < 0 ... status := E_IO_ERROR" immediately below the write
+        ' this test provokes). The guard still fires for real internally -- it returned
+        ' E_BAD_CHAIN and set the diagnostic counters below -- but at THIS tier that
+        ' fact survives only in the diagnostics, not in the top-level status code. That
+        ' is why both are asserted: the status proves the operation failed closed, the
+        ' diagnostics prove WHICH guard is the reason.
+        utils.startTest(@"Delete with computed sector forced to LBA 0 is refused")
+        utils.evaluateSingleValue(status, @"status", sd.E_IO_ERROR)
+
+        utils.startTest(@"Refused counter incremented")
+        utils.evaluateSingleValue(sd.debugGetWriteRefusedCount(), @"refused count after", refusedBefore + 1)
+
+        utils.startTest(@"Refused sector names the exact forced sector")
+        utils.evaluateSingleValue(sd.debugGetWriteRefusedSector(), @"refused sector", 0)
+
+        ' ORDER MATTERS (do_delete's own contract, same shape as guards 2/3): the entry
+        ' is already marked deleted on disk before freeClusterChain runs, so the refusal
+        ' leaves an orphaned chain rather than a live entry over freed clusters -- not a
+        ' defect this test is exercising. ADDITIONALLY here: freeClusterChain() zeroes
+        ' the cluster's entry in the in-memory fat_buf BEFORE attempting the write the
+        ' floor refuses, so that cache slot is left holding a value never committed to
+        ' the real FAT sector on disk. setTestInvalidateCaches() forces every cache
+        ' fresh before the paired control runs, so that leftover in-memory state cannot
+        ' contaminate it (or any test that follows in this suite).
+        sd.setTestInvalidateCaches()
+
+    ' Paired control: identical fixture and operation, injection left disarmed
+    ' (one-shot already consumed above), must succeed.
+    handle := sd.createFileNew(@fsChainFileB)
+    utils.startTest(@"CONTROL: create fixture file")
+    utils.evaluateSingleValue(handle >= 0, @"handle valid", true)
+
+    if handle >= 0
+        utils.fillBufferWithPattern(@wrBuf, 64, 10)
+        sd.writeHandle(handle, @wrBuf, 64)
+        sd.closeFileHandle(handle)
+
+        refusedBefore := sd.debugGetWriteRefusedCount()
+        status := sd.deleteFile(@fsChainFileB)
+        utils.startTest(@"CONTROL: delete with NO injection succeeds")
+        utils.evaluateSingleValue(status, @"status", sd.SUCCESS)
+
+        utils.startTest(@"CONTROL: refused counter unchanged by the healthy delete")
+        utils.evaluateSingleValue(sd.debugGetWriteRefusedCount(), @"refused count", refusedBefore)
 
 
 '' -------------------------------------------------------------------------------------

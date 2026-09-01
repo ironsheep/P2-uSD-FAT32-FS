@@ -1290,6 +1290,7 @@ DAT  ' ---- Singleton Control ----
         test_force_write_sector                 LONG    -1                       ' Force h_sector[handle] below root_sec on the NEXT lazy first-cluster allocation in do_write_h (one-shot; -1 = disarmed)
         test_force_bad_fat_link                 LONG    -1                       ' Substitute the next FAT link freeClusterChain() reads with this value once (one-shot; -1 = disarmed)
         test_force_cyclic_chain                 BYTE    0                        ' Flag: make freeClusterChain() read back the SAME cluster it just followed, every time -- builds a real self-referential cycle (sticky; caller disarms)
+        test_force_fc_fat_sector                LONG    -1                       ' Force the ABSOLUTE LBA freeClusterChain()'s next mid-walk FAT1/FAT2 sector write targets, substituted right where the write's own sector is computed from the chain-walked cluster (one-shot; -1 = disarmed) -- guard 1, filesystem tier
 #endif
 
         ' BUFFERS (must be in DAT for worker cog access)
@@ -4510,6 +4511,35 @@ PUB setTestForceCyclicChain(enabled)
 
   test_force_cyclic_chain := (enabled <> 0) ? 1 : 0
 
+PUB setTestForceFreeChainFatSector(sector)
+'' Arm a one-shot fault: the NEXT time freeClusterChain()'s walk crosses a FAT-sector
+'' boundary, the FAT1/FAT2 sector it is about to write -- computed as `clus >> 7`
+'' from the cluster the walk just freed, then offset by fat_sec/fat2_sec -- is
+'' substituted so the write lands at this ABSOLUTE sector instead.
+''
+'' WHY THIS SITE. writeSector()'s own metadata-region floor (guard 1) exists for
+'' exactly this shape: a filesystem-tier write whose sector was COMPUTED from a
+'' chain-walk value rather than supplied by a raw caller. freeClusterChain()'s
+'' `fat_sector := clus >> 7` line IS that computation -- `clus` is a real,
+'' already-validated (>= ROOT_CLUSTER) cluster the walk is genuinely following, so
+'' a wrong `clus` anywhere upstream would arrive here and produce exactly this
+'' kind of bad sector, the same way a wrong h_sector arrives at do_write_h's floor.
+'' This substitutes the RESULT of that computation, one line after it runs, and
+'' lets writeSector()'s own guard condition and return execute untouched -- the
+'' hook supplies a value, it does not re-test vbr_sec or driver_mode.
+''
+'' The value supplied is the ABSOLUTE LBA the write should land at (typically 0);
+'' the driver converts it to the fat_sector-relative form the real call site adds
+'' fat_sec to, so the caller need not know fat_sec's runtime value.
+''
+'' One-shot: consumed by the next FAT-sector-boundary write the walk performs,
+'' whichever chain it lands on. Only reachable while a chain walk is actually
+'' crossing a sector boundary -- see the caller-side note on fixture shape.
+''
+'' @param sector - Absolute LBA to substitute (-1 disarms; typically 0 to provoke the floor)
+
+  test_force_fc_fat_sector := sector
+
 PUB clearTestErrors()
 '' Reset all test error injection state. Disarms every read/write hook, zeroes the
 '' triggered error counter and the read/write call counters, drops the artificial
@@ -4553,6 +4583,7 @@ PUB clearTestErrors()
   test_force_write_sector := -1
   test_force_bad_fat_link := -1
   test_force_cyclic_chain := 0
+  test_force_fc_fat_sector := -1
 
 #endif                                                  ' SD_INCLUDE_TEST_HOOKS (fault injection)
 
@@ -8472,6 +8503,15 @@ PRI freeClusterChain(first_cluster) : status | clus, next_clus, last_clus, fat_s
       last_clus := clus
       if (next_clus >> 7) - (clus >> 7) <> 0                                    '  different FAT sector? (explicit precedence)
         fat_sector := clus >> 7
+#ifdef SD_INCLUDE_TEST_HOOKS
+        ' GUARD-LIMB HOOK (task #149, guard 1, filesystem tier): substitute the sector
+        ' this mid-walk FAT write just computed from a real, already-validated cluster --
+        ' the same shape a chain-walk defect would have produced -- one-shot, right where
+        ' the real computation landed, before writeSector()'s own floor ever sees it.
+        if test_force_fc_fat_sector >= 0
+          fat_sector := test_force_fc_fat_sector - fat_sec
+          test_force_fc_fat_sector := -1           ' one-shot
+#endif
         if writeSector(fat_sector + fat_sec, BUF_FAT) < 0
           DEBUG[CH_FILE]("  [freeClusterChain] FAT1 write FAILED at sector ", udec_(fat_sector))
           status := E_IO_ERROR
