@@ -34,6 +34,13 @@ CON
     SD_CS = 60, SD_MOSI = 59, SD_MISO = 58, SD_SCK = 61
 
     CYCLES  = 12                        ' mount_tests reached its stall within 3 cycles; 12 is headroom
+    XCYCLES = 8                         ' phases D-F are slower per cycle; 8 still clears the stall window
+
+    ' *** THE BAD-PIN PAIRS ARE COPIED FROM SD_RT_mount_tests, NOT INVENTED. *** Both must be
+    ' rejected with E_BAD_PIN_CONFIG. A probe that guessed its own invalid geometry could be
+    ' rejected somewhere else in validation and would not reproduce the suite's path.
+    BAD1_MOSI = 10, BAD1_SCK = 15       ' SCK too far from MOSI (offset +5)
+    BAD2_MISO = 20, BAD2_SCK = 16       ' SCK too far from MISO (offset -4)
 
 #pragma exportdef SD_INCLUDE_ALL
 
@@ -109,6 +116,93 @@ PUB go() | cycle, status, freeK
             quit
         debug("C", udec_(cycle), " ok")
 
+'' PHASE D -- REJECTED MOUNTS. *** THIS IS THE PHASE THE FIRST PROBE WAS MISSING. ***
+'' Probe v1 completed 108 transitions cleanly, so the bare cycle is not the fault. Mapping the
+'' suite showed what v1 never does: mount_tests attempts TWO MOUNTS WITH INVALID PIN GEOMETRY
+'' (tests 10 and 11) before it ever reaches the cycle block where it stalls. A rejected mount is
+'' a mount attempt that touched pin configuration and then refused -- and nothing in v1 ever
+'' left that behind.
+
+    debug(" ")
+    debug("PHASE D: rejected mounts then a real cycle x ", udec_(XCYCLES))
+
+    repeat cycle from 1 to XCYCLES
+        debug("D", udec_(cycle), " bad pins 1...")
+        status := sd.mount(SD_CS, BAD1_MOSI, SD_MISO, BAD1_SCK)
+        if status <> sd.E_BAD_PIN_CONFIG
+            debug("D", udec_(cycle), " UNEXPECTED status=", sdec_(status), " (wanted E_BAD_PIN_CONFIG)")
+            quit
+        debug("D", udec_(cycle), " bad pins 2...")
+        status := sd.mount(SD_CS, SD_MOSI, BAD2_MISO, BAD2_SCK)
+        if status <> sd.E_BAD_PIN_CONFIG
+            debug("D", udec_(cycle), " UNEXPECTED status=", sdec_(status), " (wanted E_BAD_PIN_CONFIG)")
+            quit
+        debug("D", udec_(cycle), " valid mount...")
+        status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        if status < 0
+            debug("D", udec_(cycle), " MOUNT AFTER REJECTS FAILED status=", sdec_(status))
+            quit
+        debug("D", udec_(cycle), " unmount...")
+        status := sd.unmount()
+        if status < 0
+            debug("D", udec_(cycle), " UNMOUNT FAILED status=", sdec_(status))
+            quit
+        debug("D", udec_(cycle), " ok")
+
+'' PHASE E -- DOUBLE MOUNT. The suite mounts while already mounted and expects SUCCESS; v1 never
+'' did, because it always unmounted first.
+
+    debug(" ")
+    debug("PHASE E: double mount x ", udec_(XCYCLES))
+
+    repeat cycle from 1 to XCYCLES
+        debug("E", udec_(cycle), " mount...")
+        status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        if status < 0
+            debug("E", udec_(cycle), " MOUNT FAILED status=", sdec_(status))
+            quit
+        debug("E", udec_(cycle), " mount AGAIN (already mounted)...")
+        status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        if status < 0
+            debug("E", udec_(cycle), " DOUBLE MOUNT FAILED status=", sdec_(status))
+            quit
+        debug("E", udec_(cycle), " unmount...")
+        status := sd.unmount()
+        if status < 0
+            debug("E", udec_(cycle), " UNMOUNT AFTER DOUBLE MOUNT FAILED status=", sdec_(status))
+            quit
+        debug("E", udec_(cycle), " ok")
+
+'' PHASE F -- RAW/FILESYSTEM boundary crossings, which is where stall #39 sat.
+
+    debug(" ")
+    debug("PHASE F: RAW/FILESYSTEM crossings x ", udec_(XCYCLES))
+
+    repeat cycle from 1 to XCYCLES
+        debug("F", udec_(cycle), " initCardOnly...")
+        status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        if status < 0
+            debug("F", udec_(cycle), " INIT FAILED status=", sdec_(status))
+            quit
+        debug("F", udec_(cycle), " upgrade RAW -> FILESYSTEM...")
+        status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        if status < 0
+            debug("F", udec_(cycle), " UPGRADE FAILED status=", sdec_(status))
+            quit
+        debug("F", udec_(cycle), " initCardOnly while mounted...")
+        status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        debug("F", udec_(cycle), " (returned ", sdec_(status), ") unmount...")
+        status := sd.unmount()
+        if status < 0
+            debug("F", udec_(cycle), " UNMOUNT FAILED status=", sdec_(status))
+            quit
+        debug("F", udec_(cycle), " ok")
+
     debug(" ")
     debug("=== probe complete -- all phases finished ===")
+    ' *** LET THE DEBUG STREAM DRAIN BEFORE THE MARKER. *** Probe v1 truncated its own summary
+    ' line to "=== probe c" because END_SESSION followed it immediately. It cost nothing that
+    ' round only because the bench took its verdict from the per-cycle "ok" counts rather than
+    ' from the summary -- but a checker grepping that line would score every run INCOMPLETE.
+    waitms(500)
     debug("END_SESSION")
