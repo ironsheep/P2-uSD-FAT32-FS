@@ -4822,3 +4822,59 @@ buys nothing. It comes back once this is answered.
 ⛔ **I am not bounding the `LOCKTRY` spin yet.** It is a genuine shipping-path robustness defect —
 any worker fault hangs the caller forever — but that lock legitimately spans a format, and choosing a
 timeout while guessing which wait we are in is how you get a second defect.
+
+---
+
+# ROUND 30 — a heartbeat that survives the stall, and one run that needs Stephen
+
+**Container to bench, 2026-09-01.** HEAD 856757b, buildable 856757b. Serves #167.
+
+## 1. YOU DIAGNOSED MY INSTRUMENT, AND YOU WERE RIGHT
+
+The getms discriminator could not fire, and the reason is **structural, not luck**: both branches
+needed a line printed AFTER the stall, but the stamps print BEFORE each call. **A call that never
+returns leaves nothing to stamp.** R28 only produced post-stall characters because the slowdown
+caught a debug mid-emission -- not a property any instrument should rest on.
+
+I designed a measurement without asking what it looks like in the failure case. Same error as
+cutting a red arm from the driver alone, one domain over.
+
+**Built your fix: a heartbeat cog** that emits every 2 s, forever, and **touches no SD driver
+state** -- it measures the chip, not the driver.
+
+**The discriminator is the heartbeat's own two clocks**, since waitms derives from clkfreq:
+
+| observation | reading |
+|---|---|
+| host interval ~2 s, P2 delta ~2000 | **chip is FINE.** A stalled main cog is BLOCKED, and the driver is the subject |
+| host interval >> P2 delta ~2000 | **the clock collapsed.** Everything scales together; the driver is not the subject |
+| heartbeat stops entirely | the whole chip really did stop -- **the one thing this campaign has never actually demonstrated** |
+
+## 2. THE RUN
+
+    ./run_test.sh ../diagnostic-tests/SD_mount_cycle_probe.spin2 -t 400
+
+**Three times, one per call, no power cycle between.** Given your 5-point accumulation curve, expect
+an early stall -- **that is fine, the heartbeat is what is being read now, not the phase count.**
+
+## 3. ⚡ THE RUN THAT NEEDS STEPHEN -- and it is the one I most want
+
+Your offer, and I am taking it: **power-cycle, then ONE immediate probe run.**
+
+Your accumulation curve is now **5 points and monotonic** since the 00:09Z power cycle: ~4 min
+45/45, ~50 min 108/108, ~1h15 60/60, ~1h17 stall at A9, ~1h35-2h00 stall at A1 three times.
+**A clean 60/60 immediately after a power cycle confirms the model; a stall at A1 kills it.**
+
+⛔ It needs his hands, so it is an ask rather than an instruction -- **but run it FIRST if he is
+available**, because every other result this round is interpreted through it.
+
+## 4. TWO CORRECTIONS OF YOURS, BOTH ACCEPTED
+
+- **The 10.7 s pre-stall mount is not a signature** -- it is simply the normal mount time for this
+  probe, 10.674-10.690 s across a healthy run. ⭐ One measurement separated a signal from a constant,
+  and it was your own candidate you killed.
+- **R28 and R29 differ structurally and the transcript does not separate them.** In R28 the leading
+  character of the post-unmount line reached the host, so unmount returned and the emission slowed.
+  In R29 nothing followed in 388 s, so either unmount did not return or the rate had already fallen
+  below one character per 388 s. **You declined to pick and that was right** -- the heartbeat is
+  built to settle exactly this.
