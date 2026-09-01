@@ -1206,7 +1206,28 @@ CON ' ---- The probe transaction ----
 
     ' The known answer, from six sector reads counted in silicon: 512*8 = 4_096 data,
     ' +16 CRC16 = 4_112, remaining 624 = CMD17 + R1 + token poll + trailing clocks.
+    '
+    ' *** THIS NUMBER IS A CMD17 READ'S ANSWER AND IT IS NOT THE WRITE ARM'S. *** It is defined
+    ' outside every #ifdef, so a -D WRITE_CAPTURE build was scoring a CMD24 transaction against the
+    ' read's known answer and rendering a PASS/FAIL verdict from it. The 4_096 data rises are common
+    ' to both arms; the 624 remainder is the command-and-response tail -- CMD17 + R1 + token poll
+    ' versus CMD24 + R1 + start token + data response + busy poll -- and those are not the same.
+    '
+    ' *** THE WRITE ARM'S CONSTANT IS NOT DERIVED HERE, BECAUSE IT IS A MEASUREMENT. *** Producing
+    ' the first qualified whole-transaction write capture is what this instrument is FOR, and that
+    ' capture is what establishes the number. Guessing one now would hand the run a known answer
+    ' invented by the same person reading its result.
     G1_EXPECTED_RISES = 4_736
+
+    ' Does a known answer exist for the arm THIS build captures? Read: yes. Write: not yet.
+    ' A gate with no known answer must report NOT-TESTED, never a verdict -- same rule the
+    ' capDepthShort branch already applies, and for the same reason: a transcript grepped for FAIL
+    ' would misreport a coverage gap as a finding.
+#ifdef WRITE_CAPTURE
+    G1_ANSWER_KNOWN = 0
+#else
+    G1_ANSWER_KNOWN = 1
+#endif
     BURST_DATA_RISES  = 4_096
 
     ' Synthetic self-test geometry. Small enough to reason about by hand, large enough that
@@ -1733,10 +1754,20 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     ' its own.
     if capDepthShort
         debug("    ", zstr_(@nmG1), ": NOT-TESTED -- capture short of its declared depth")
-    else
+    elseif G1_ANSWER_KNOWN
         reportGate(@nmG1, sckRises == G1_EXPECTED_RISES)
-    debug("      G1 measured ", udec_(sckRises), " SCK rises between CS fall and CS rise;", ...
-          " expected ", udec_(G1_EXPECTED_RISES))
+    else
+        debug("    ", zstr_(@nmG1), ": NOT-TESTED -- WRITE arm, no known answer exists yet")
+    if G1_ANSWER_KNOWN
+        debug("      G1 measured ", udec_(sckRises), " SCK rises between CS fall and CS rise;", ...
+              " expected ", udec_(G1_EXPECTED_RISES))
+    else
+        ' *** THE MEASURED COUNT IS THE DELIVERABLE ON THIS ARM, NOT A COMPARISON. *** Report it
+        ' with the read's constant alongside for scale, clearly labelled as the OTHER arm's answer
+        ' so nobody reads the difference as an error.
+        debug("      G1 measured ", udec_(sckRises), " SCK rises between CS fall and CS rise;", ...
+              " no write-arm expectation yet (the READ arm's answer is ", udec_(G1_EXPECTED_RISES), ")")
+        debug("      >>> RECORD THIS COUNT: the first qualified write capture is what establishes it.")
 #ifdef WRONG_BASE
     ' Gate G4 inverts the whole report. State the dependency instead of claiming a pass the
     ' run cannot support: a broken instrument fails at every base, so a failure here proves

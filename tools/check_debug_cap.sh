@@ -198,10 +198,26 @@ else
     # themselves (sprint plan section 11, rulings 1 and 2). They are not merely unused
     # here: -D on a symbol nothing tests builds the DEFAULT arm silently, so a retired
     # arm left in a roster measures the plain build twice and reports it as coverage.
+    # *** THE WRITE ARM WAS ABSENT FROM THIS ROSTER AND HAD THEREFORE NEVER BEEN COMPILED BY ANY
+    # GATE. *** That is how G1_EXPECTED_RISES -- a CMD17 READ's known answer, defined outside every
+    # ifdef -- survived being applied to a CMD24 write transaction: no gate ever built the arm that
+    # would have exercised it.
+    #
+    # WRITE_CAPTURE requires a PATTERN_* arm (the header's own exclusion list: "WRITE_CAPTURE with
+    # no PATTERN -- there is no write transaction to capture"), so it is paired here rather than
+    # listed bare. A bare -D on a symbol whose arm cannot build alone would compile the DEFAULT arm
+    # and report it as coverage, which is the failure the comment above this block already warns of.
+    #
+    # NOTE: THIS ROSTER IS STILL HAND-MAINTAINED AND STILL INCOMPLETE. The source branches on 34
+    # symbols; this covers eleven. A hand-maintained scope certifies only the history that built it
+    # -- the same defect fixed in run_regression.sh's staleness check on 2026-08-30, unfixed here.
+    # Deriving it from the source's own #ifdef symbols is the real repair, and it needs the header's
+    # mutual-exclusion rules to avoid building combinations the file rejects by design.
     check_file diagnostic-tests/SD_bus_capture.spin2 \
         "" "-D HARNESS_CONTINUITY" "-D WRONG_BASE" "-D G9_COUNTER" \
         "-D ARM_AT_BURST" "-D PATTERN_LBA" "-D MINIMAL" \
-        "-D P62_PROBE" "-D EXPORT_CAP" "-D CERT_EXPORT"
+        "-D P62_PROBE" "-D EXPORT_CAP" "-D CERT_EXPORT" \
+        "-D WRITE_CAPTURE -D PATTERN_LBA"
 fi
 
 echo
