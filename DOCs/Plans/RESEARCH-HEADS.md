@@ -449,12 +449,33 @@ the per-byte gap that the current `total = payload + residual` model only counts
 - [x] Six cards have data that never reached the summary, including **the Blue Lexar — our fastest card at 1,196 KB/s**, absent entirely
 - [x] Three table dialects across eras for the same measurement
 - [x] **No provenance anywhere** — no driver version constant, no version stamped in benchmark output, most measurements predate v1.6.0 and v1.7.0
+- [x] **And provenance needs a field nobody had thought of: the compiled feature set.** A driver version constant does not identify a build — `SD_INCLUDE_DEBUG` changes what executes inside the measured window without changing the version. See the consequence below
 
 ### Consequence to carry into every write-up
 
 Comparing a new benchmark number against a catalog row can show a large **fake**
 gain that is purely an instrument change. Always compare same-instrument; a
 same-session standard-speed arm is the only safe comparator.
+
+#### ⭐⭐ "Same instrument" must include "same BUILD", and that is not a refinement — it is the same defect one level down (2026-09-01)
+
+The edge-measurement run found the rule's own blind spot. `readSector`'s S3 and S5 windows still
+contain thirteen diagnostic Spin2 statements — **gated behind `SD_INCLUDE_DEBUG`, not relocated** —
+and the capture vehicle exports `SD_INCLUDE_INSTRUMENT`, which implies that gate. So **every capture
+this project has taken measured a driver no user ships**, and nothing in the `.cap` file records
+which build produced it.
+
+That is not a different mistake from the one above; it is the same mistake with a finer grain. A
+catalog row and a new benchmark can share an instrument *by name* and still differ by which
+statements were compiled into the timing window. **So the comparator rule is: same instrument, same
+session, and same compiled feature set — and if the feature set is not recorded, the comparison is
+not safe to make.**
+
+⚠ The practical test is cheap and worth applying to any number this head publishes: *would this
+figure change if `SD_INCLUDE_DEBUG` were off?* If nobody can answer, the figure is not yet a
+measurement of the shipped driver.
+
+Detail and evidence: `DOCs/Research/SD-EDGE-MEASUREMENT-RECORD.md` §4; repair tracked as task #168.
 
 ### Container work — DONE 2026-08-19
 
