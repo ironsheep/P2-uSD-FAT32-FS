@@ -1424,15 +1424,18 @@ PUB start(_cs, _mosi, _miso, _sck) : workerCogId
     workerCogId := cog_id
     set_error(SUCCESS)                                  ' write-on-exit: start() never reaches send_command()
   else
-    ' Store pin configuration
-    longmove(@cs, @_cs, 4)
-
-    ' Validate pin offsets: smart pin B-input selector supports +/-3 pins max
-    if ABS(_sck - _mosi) > 3 OR ABS(_sck - _miso) > 3
+    ' *** VALIDATE BEFORE STORING, NOT AFTER. *** The longmove used to run first, so a REJECTED
+    ' configuration was written into cs/mosi/miso/sck and left there. Nothing downstream is
+    ' supposed to read those without a successful start, but leaving a refused configuration in
+    ' the driver's live pin registers is a state nobody should have to reason about.
+    if pinGeometryBad(_mosi, _miso, _sck)
       DEBUG[CH_API]("  [start] FAIL: SPI pins too far apart (SCK must be within +/-3 of MOSI and MISO)")
       DEBUG[CH_API]("  [start]   SCK=P", udec_(_sck), " MOSI=P", udec_(_mosi), " (offset=", sdec_(_sck - _mosi), ") MISO=P", udec_(_miso), " (offset=", sdec_(_sck - _miso), ")")
       workerCogId := set_error(E_BAD_PIN_CONFIG)
       return
+
+    ' Store pin configuration
+    longmove(@cs, @_cs, 4)
 
     ' Allocate hardware lock for API serialization
     api_lock := LOCKNEW()
@@ -1541,6 +1544,37 @@ PUB mount(_cs, _mosi, _miso, _sck) : status
 ''                   (E_NO_CARD, E_NOT_FAT32, E_BAD_SECTOR_SIZE, ...)
 
 ' Check if already mounted
+
+  ' *** THE PIN ARGUMENTS ARE CHECKED HERE, NOT ONLY WHERE THEY ARE CONSUMED. ***
+  '
+  ' They used to be validated inside start(), which mount() calls ONLY when cog_id == -1. And
+  ' unmount() does not stop the worker cog. So after the very first successful mount, EVERY later
+  ' mount() skipped validation entirely and discarded its pin arguments -- returning SUCCESS.
+  '
+  ' MEASURED 2026-09-01: mount(60, 10, 58, 15) -- a geometry the suite proves is refused, byte for
+  ' byte -- returned SUCCESS after 108 mount-state transitions. SD_RT_mount_tests passes the same
+  ' call only because it runs it BEFORE any mount, while cog_id is still -1.
+  '
+  ' TWO USER-VISIBLE FAULTS, and the second is the worse one:
+  '   1. An invalid geometry is accepted instead of reported.
+  '   2. A DIFFERENT BUT VALID pin set is silently ignored, and the caller is told it mounted.
+  '      This project has three uSD sockets. A caller switching sockets stayed on the first one
+  '      and was told it succeeded.
+  '
+  ' *** THE PINS WERE NEVER DRIVEN, and that is worth stating plainly because the bench stopped
+  ' the run over exactly this uncertainty: start() is the only consumer of these arguments, and it
+  ' was not called. Nothing touched the pins named in a rejected call. ***
+  if pinGeometryBad(_mosi, _miso, _sck)
+    DEBUG[CH_API]("  [mount] FAIL: SPI pins too far apart -- SCK=P", udec_(_sck), " MOSI=P", udec_(_mosi), " MISO=P", udec_(_miso))
+    return set_error(E_BAD_PIN_CONFIG)
+
+  if cog_id <> -1 AND pinsDifferFromRunning(_cs, _mosi, _miso, _sck)
+    ' A valid geometry, but not the one the worker is driving. Reported rather than ignored: the
+    ' caller asked for a socket this driver is not on, and answering SUCCESS would put it on the
+    ' wrong card. E_BAD_PIN_CONFIG is reused deliberately -- the condition is "these pins cannot be
+    ' provided" -- rather than minting a symbol for a collection of one.
+    DEBUG[CH_API]("  [mount] FAIL: worker already running on different pins (CS=P", udec_(cs), " vs requested P", udec_(_cs), ")")
+    return set_error(E_BAD_PIN_CONFIG)
 
   if driver_mode == MODE_FILESYSTEM
     DEBUG[CH_API]("  [mount] Already mounted")
@@ -2639,6 +2673,18 @@ PUB initCardOnly(_cs, _mosi, _miso, _sck) : status
 ''                   (E_NO_CARD, E_INIT_FAILED, ...)
 
   DEBUG[CH_INIT]("  [initCardOnly] Pins: CS=P", udec_(_cs), " MOSI=P", udec_(_mosi), " MISO=P", udec_(_miso), " SCK=P", udec_(_sck))
+
+  ' Same unconditional pin check as mount(), and for the same reason: these arguments are consumed
+  ' only by start(), which runs only while the worker cog is stopped. Without this, every call
+  ' after the first silently discarded its pins and answered SUCCESS. See mount() for the
+  ' measurement that found it.
+  if pinGeometryBad(_mosi, _miso, _sck)
+    DEBUG[CH_INIT]("  [initCardOnly] FAIL: SPI pins too far apart -- SCK=P", udec_(_sck), " MOSI=P", udec_(_mosi), " MISO=P", udec_(_miso))
+    return set_error(E_BAD_PIN_CONFIG)
+
+  if cog_id <> -1 AND pinsDifferFromRunning(_cs, _mosi, _miso, _sck)
+    DEBUG[CH_INIT]("  [initCardOnly] FAIL: worker already running on different pins (CS=P", udec_(cs), " vs requested P", udec_(_cs), ")")
+    return set_error(E_BAD_PIN_CONFIG)
 
   ' Check if already in filesystem mode - reject (must unmount first)
   ' *** THESE TWO PATHS RETURN WITHOUT ISSUING A COMMAND, SO THEY MUST RECORD THE
@@ -11095,6 +11141,35 @@ PRI setPostLoopFail(code)
 
   if last_cmd25_fail == 0
     last_cmd25_fail := code
+
+PRI pinGeometryBad(_mosi, _miso, _sck) : bBad
+' Is this SPI pin set outside what the smart pin B-input selector can reach?
+'
+' The selector reaches +/-3 pins, so SCK must be within 3 of BOTH MOSI and MISO. Extracted from
+' start() on 2026-09-01 because start() was the ONLY caller and start() is reached only when the
+' worker cog is not already running -- which meant the check was skipped on every mount after the
+' first. See mount() for what that cost.
+'
+' @param _mosi - MOSI pin
+' @param _miso - MISO pin
+' @param _sck - SCK pin
+' @returns bBad - TRUE if the geometry cannot work
+
+  bBad := ABS(_sck - _mosi) > 3 OR ABS(_sck - _miso) > 3
+
+PRI pinsDifferFromRunning(_cs, _mosi, _miso, _sck) : bDiffer
+' Does this pin set differ from the one the running worker is already driving?
+'
+' Only meaningful while the worker is running. A caller that names different pins is asking for a
+' different socket, and this driver owns exactly one set at a time.
+'
+' @param _cs - requested CS pin
+' @param _mosi - requested MOSI pin
+' @param _miso - requested MISO pin
+' @param _sck - requested SCK pin
+' @returns bDiffer - TRUE if any of the four differs from the live configuration
+
+  bDiffer := _cs <> cs OR _mosi <> mosi OR _miso <> miso OR _sck <> sck
 
 PRI cmd18FailStatus() : status
 ' Translate the CMD18 failure path into the error code ERROR() will carry.
