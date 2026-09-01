@@ -47,6 +47,9 @@ CON
 OBJ
     sd : "micro_sd_fat32_fs"
 
+DAT
+    hb_stack    LONG    0[64]                   ' heartbeat cog stack -- debug loop only, nothing deep
+
 PUB go() | cycle, status, freeK, t0
 
 '' *** EVERY LINE CARRIES THE P2'S OWN CLOCK, AND THAT IS THE WHOLE POINT OF THIS REVISION. ***
@@ -69,6 +72,27 @@ PUB go() | cycle, status, freeK, t0
 '' change would have to come from outside the driver, which is itself worth knowing.
 
   t0 := getms()
+
+  ' *** LAUNCH THE HEARTBEAT BEFORE ANYTHING ELSE. ***
+  '
+  ' R29 proved the previous instrument could not answer its own question, and the reason was
+  ' structural rather than bad luck: the per-line stamps print BEFORE a call, so a call that never
+  ' returns leaves nothing to stamp. R28 only produced post-stall characters because the slowdown
+  ' happened to catch a debug MID-EMISSION.
+  '
+  ' So something must emit CONTINUOUSLY across the stall window. This cog does, and it touches NO
+  ' SD driver state -- it measures the CHIP, not the driver, which is the whole point.
+  '
+  ' *** THE DISCRIMINATOR IS THE HEARTBEAT'S OWN TWO CLOCKS. *** Each line carries the P2's getms();
+  ' the harness stamps host wall time. waitms(2000) is derived from clkfreq, so:
+  '   host interval ~2 s, P2 delta ~2000  -> chip is FINE. A stalled main cog is BLOCKED (LOCKTRY
+  '                                          spin or WAITATN), and the driver is the subject.
+  '   host interval >> P2 delta ~2000     -> THE CLOCK COLLAPSED. Everything scales together and
+  '                                          the driver is not the subject.
+  '   heartbeat stops entirely            -> the whole chip really did stop, which is the one thing
+  '                                          this campaign has never actually demonstrated.
+  cogspin(NEWCOG, heartbeat(), @hb_stack)
+  waitms(50)                                    ' let the first heartbeat land before phase A starts
 
 '' PHASE A -- mount/unmount cycles. Tests #19 and #23 both stalled on unmount().
 
@@ -227,3 +251,18 @@ PUB go() | cycle, status, freeK, t0
     ' from the summary -- but a checker grepping that line would score every run INCOMPLETE.
     waitms(500)
     debug("END_SESSION")
+
+PRI heartbeat() | beat
+' Emit a line every 2 seconds, forever, from a cog that never touches the SD driver.
+'
+' Deliberately the simplest thing that can run: a counter, a clock read, and a wait. If THIS
+' stops or slows, the finding is about the chip. If it keeps perfect time while the main cog is
+' stuck, the finding is about what the main cog is stuck ON.
+'
+' @local beat - heartbeat sequence number
+
+  beat := 0
+  repeat
+    beat++
+    debug("  HB ", udec_(beat), " p2ms=", udec_(getms()))
+    waitms(2000)
