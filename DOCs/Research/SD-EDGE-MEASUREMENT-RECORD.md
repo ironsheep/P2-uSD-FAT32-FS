@@ -1,0 +1,252 @@
+# SD bus edge measurements — run 01
+
+**Run 01, 2026-09-01. Host-side, container. No hardware was used to produce this record:**
+every number below is taken from `.cap` files already on disk, by `tools/cap_measure.py`.
+
+This is the artifact sprint plan §11 ruling 6 asks for. It records what the twenty-six
+measurements returned, each against the expectation registered **before** the run, and what
+each departure does and does not license anyone to conclude.
+
+---
+
+## 1. What was measured, and why these two captures
+
+| | read | write |
+|---|---|---|
+| capture | `SD_bus_capture_260901-022958.0.cap` | `SD_bus_capture_260901-023359.0.cap` |
+| arm | `EXPORT_CAP+PROBE_STAMPED` | `EXPORT_CAP+WRITE_CAPTURE+PATTERN_LBA` |
+| card | `$0000_0F14` | `$0000_0F14` |
+| sysclk / hp / f_spi | 350 MHz / 7 / 25 MHz | 350 MHz / 7 / 25 MHz |
+| sector | 100 000 | 100 000 |
+| driver | 1.8.0 | 1.8.0 |
+| samples | 229 376 | 229 376 |
+
+They are the **v2 slip-complete pair** — the same block, both directions, on a position stamp
+that cannot hide a half-sector slip. That is why they were chosen over the v1 pair: a
+measurement is only worth taking on a capture whose payload is known by construction.
+
+### The certification gate ran first, and it passed
+
+`tools/cap_shakeout.py` over the pair: **19 passed, 0 failed.** Both captures frame their
+command, validate CRC-7, frame the data token, **reconstruct the v2 position stamp exactly for
+all 512 bytes**, and validate CRC-16 over the block — read `62678`, write `62678`, the same
+value from opposite directions.
+
+⭐ **This is what makes the rest of the document readable.** The decoder demonstrably frames a
+transaction whose content is known by construction, so a later disagreement between decoder and
+driver is a **driver finding until shown otherwise** rather than a suspected instrument bug.
+That discrimination rule is stated here, before the first disagreement, rather than after it.
+
+---
+
+## 2. The twenty-six, as returned
+
+`R7`, `R8` and `W13` are not failures. `R7` is an impedance question a digital capture cannot
+answer and `R8` needs a marker channel this capture does not declare; both return a reasoned
+**NOT MEASURABLE**, which is a result. `W10` and `W11` are excluded by design and belong to the
+driver-side `GETCT` counter (task #148), not to the capture instrument.
+
+### Read arm — 3 departures, 5 as registered, 5 first readings
+
+| id | value | registered | verdict |
+|---|---|---|---|
+| R1 | 1 177 samples | UNKNOWN | first reading |
+| R2 | 6.000 samples | UNKNOWN (cell 1 never measured) | first reading |
+| R3 | 12 samples | UNKNOWN (cell 2 never measured) | first reading |
+| R4 | 18.500 ratio | between 8.65 and 34.6 | as registered |
+| R5 | 1 800 samples | UNKNOWN | first reading |
+| **R6** | **1 785 samples** | between 200 and 600 | **DEPARTURE** |
+| R9 | 0 bits | exactly 0 | as registered |
+| **R10** | **12 samples** (min 11, max 13, spread 2, n 2 049) | exactly 10, zero spread | **DEPARTURE** |
+| R11 | 1 sample | at least 1 | as registered |
+| **R12** | **2 044 samples** | between 320 and 960 | **DEPARTURE** |
+| R13 | 0 clocks | exactly 0 | as registered |
+| R14 | 16 clocks | at least 8 | as registered |
+| R15 | 4 344 samples | UNKNOWN | first reading |
+
+### Write arm — 1 departure, 3 as registered, 6 first readings
+
+| id | value | registered | verdict |
+|---|---|---|---|
+| W1 | 1 165 samples | UNKNOWN | first reading |
+| W2 | 12.000 samples | UNKNOWN (no published bound exists) | first reading |
+| W3 | 6.000 samples | UNKNOWN (cell 1 never measured) | first reading |
+| **W4** | **False** | exactly true | **DEPARTURE** |
+| W5 | 0 bits of slip | at least 1 | as registered |
+| W6 | 10 samples (min 10, max 10, **zero spread**, n 2 048) | UNKNOWN (cell 4 never measured directly) | first reading |
+| W7 | 4 samples | UNKNOWN — the sign IS the question | first reading |
+| W8 | 9 191 samples | UNKNOWN | first reading |
+| W9 | token 5 | exactly 5 | as registered |
+| W12 | 504 clocks | at least 8 | as registered |
+
+⭐ **W12 answers a question that had never been asked of this driver.** The spec's eight trailing
+clocks after the CRC status token have never been verified to be provided. They are: **504**.
+
+### The one within-capture relation that could be checked
+
+`R3 vs R10 — as registered, delta 0, tolerance 1.` The smart-pin cell and the streamer cell on
+the read path agree **exactly**. That is the B4 pre-registration — *no difference between
+streamer and smart pin other than timing* — holding on the read side, measured within a single
+capture and therefore immune to run-to-run drift.
+
+---
+
+## 3. The departures, disposed of one at a time
+
+### R10 — EXPLAINED. It is not a continuity failure, and reading it as one would discard a good run.
+
+R10's registered prior is `exactly 10, zero spread`, sourced from *"the only loop delay this
+project has measured: 10.000 sysclks, one bin, 2340 edges, zero spread, on one card at hp=7."*
+Its departure text says a departure means *"something in the rig or the driver moved, and no
+other reading in the run is trustworthy until it is explained."*
+
+**It is explained, and the explanation is already in this repo.**
+`DOCs/Plans/ROUND-16-RUN-SHEET.md:2357` — *"M1 DOES NOT REPRODUCE, AND 78 % OF THE GAP IS NOT
+THE FIXTURE (2026-08-28, sessions 121-122)"* — records this:
+
+| | raw mean | bins | samples |
+|---|---|---|---|
+| archived M1 (`$AA`) | 10.000 | ONE, zero spread | 2 340 |
+| position stamp, 2026-08-28 | **12.031** | **three (11, 12, 13)** | **2 047** |
+| **position stamp, this run** | **12** (median 12) | **three (11, 12, 13)** | **2 049** |
+
+This run reproduces the current rig's own position-stamp figure to **two samples of `n` and
+identical bins**. So R10 is not evidence that anything moved — **it is the continuity result the
+gate was asking for.** What it actually shows is that `cap_measure.py` registers against the
+**archive** prior when the project holds **two** priors and has already established that the
+archive one does not reproduce on this rig.
+
+⛔ **Whether to retire the archive is not settled here, and must not be.** The run sheet reserves
+it explicitly (`:2435-2438`, *Decisions waiting for Stephen*, item 2): *"That may mean the ARCHIVE
+needs retiring rather than our number needing explaining — **not called here**."* The archived
+figure is measurement-conditioned in ways never written down — a 32 768-sample window placed
+58.5 % into the read, sampling the one part of the burst that does not drift. **Stephen's call.**
+
+### R6 and R12 — CONFOUNDED. They cannot be read as findings of any kind yet.
+
+R6 registers `200-600` because *"five statements sit in this window"*; R12 registers `320-960`
+as that prior scaled by `8/5` for eight statements. They measured **1 785** and **2 044**.
+
+Before either can be read, one thing has to be true: that the statements the priors price are
+the statements the capture actually executed. **They are not the shipped ones.** See §4.
+
+Two things are worth recording even so, and neither depends on the confound:
+
+- **The per-statement model does not survive its own ratio.** Eight statements against five
+  predicts `1.6`. Observed is `2044 / 1785 = 1.145`. R12's pre-registration named this outcome in
+  advance — *"a reading outside the band impeaches the scaling before it impeaches the driver"* —
+  and that is what happened. Whatever dominates these windows, **it is not proportional to
+  statement count.**
+- **Both are ~3× the top of their band, not under it.** The only revision condition registered
+  for R6 was the *downward* one (*"a reading under 50 would mean the interpreter is far faster
+  than assumed"*). Nothing was pre-registered for a reading three times too slow, so this
+  direction has no agreed disposition and needs one.
+
+### W4 — the departure is real, but its stated meaning does not fit the data.
+
+W4 asks whether MOSI is low for the whole window and registers `exactly true`. It returned
+`False`, and the departure text says *"any MOSI activity in this window is a handover glitch."*
+
+The detail does not support that reading:
+
+```
+mosi_transitions_in_window   1
+samples_mosi_high         3036
+window_samples            3339
+```
+
+MOSI is **high for 91 % of the window with exactly one transition**. That is a line sitting at a
+sustained level, which is what an idle-high SPI line looks like. A handover glitch is a brief
+excursion from a line otherwise at rest — few samples, not 3 036 of 3 339. **So the row is
+departing because its expectation about idle polarity looks wrong, not because a glitch was
+seen.** W4 should be re-examined before anyone cites it as support for the B4 hypothesis.
+
+---
+
+## 4. ⛔ The finding of this run, and it is about the vehicle rather than the card
+
+**The thirteen diagnostic statements A0.2 was to remove from `readSector`'s S3 and S5 windows
+are still in those windows. They were gated, not relocated — and the capture vehicle turns the
+gate on.**
+
+Five statements, immediately after the start-token wait and before the burst — exactly R6's
+window (`src/micro_sd_fat32_fs.spin2:10070-10076`):
+
+```
+#ifdef SD_INCLUDE_DEBUG
+      diag_before_b0 := BYTE[p_buf]
+      diag_before_b1 := BYTE[p_buf+1]
+      diag_before_b2 := BYTE[p_buf+2]
+      diag_before_b3 := BYTE[p_buf+3]
+      diag_spi_period := spi_period
+#endif
+```
+
+Eight statements after the burst — exactly R12's window (`:10127-10136`): `diag_last_sector`,
+`diag_last_buftype`, `diag_last_token`, `diag_p_buf`, `diag_buf_byte0..3`, four of them hub byte
+reads, behind the same `#ifdef`.
+
+And the capture vehicle (`diagnostic-tests/SD_bus_capture.spin2:602`):
+
+```
+#pragma exportdef SD_INCLUDE_INSTRUMENT
+```
+
+`SD_INCLUDE_INSTRUMENT` **implies** `SD_INCLUDE_DEBUG`. So every capture this campaign has taken
+measured those windows **with all thirteen statements compiled in and executing.**
+
+**What this licenses and what it does not:**
+
+- Every statement-cost reading in this record — R1, R6, R12, W1, W8 — is a reading of the
+  **instrumented** driver. The **shipped** driver's windows have never been measured.
+- It does **not** by itself invalidate the 5.5 % bus-efficiency headline, which was derived from
+  `t_gap` on the post-burst stretch at 200 MHz from the archive. But that figure now has a named
+  reason to be re-derived on a build a user would actually ship.
+- It is the project's own absolute rule arriving on the project's own measurement rig:
+  *never place instrumentation in the critical path for timing-sensitive areas* — **not even
+  gated default-off.** If removing it changes the measurement, the measurement was shaped wrong.
+
+⚠ **And the capture cannot tell you any of this.** The `[[CAP-H]]` header records the capture arm,
+the card, `sysclk`, `hp`, `spihz` and every gate verdict — but **not the driver's compiled feature
+set**. A reader holding only the `.cap` file cannot determine which build produced it. For a
+campaign whose measurements are dominated by which statements were compiled in, that is a
+missing header field, and the missing axis is **build configuration**: every number here sits at
+one undrawn point on it.
+
+⚠ Related, and visible in the header: `host_tree_clean=no`. Both captures were taken against a
+dirty tree, so neither can be attributed to an exact source state.
+
+---
+
+## 5. One coincidence, recorded as a coincidence
+
+Phase cell 4 — the write path's streamer TX — measured **10 samples, zero spread, n 2 048**.
+The archived M1 figure that R10 fails against is **10.000 sysclks, zero spread**. The read
+path's cell 3 measures 12 with spread 2.
+
+The match is exact and this document does **not** offer a theory about it. It is written down
+because it is the kind of coincidence that is either meaningless or the whole answer, and
+because whoever settles the archive question (§3) should know it exists before they start.
+
+---
+
+## 6. What this run leaves open
+
+| | needs |
+|---|---|
+| Retire the archived M1 prior, or keep it and explain our number | **Stephen's decision** — reserved at ROUND-16-RUN-SHEET.md:2438 |
+| R6/R12 — measure the windows on a build without `SD_INCLUDE_DEBUG` | a capture vehicle that can take a capture without compiling driver diagnostics into the path |
+| R6/R12 — a registered disposition for a reading 3× *over* the band | pre-registration, before the next run |
+| W4 — is the expectation wrong, or is idle-high itself the finding | re-examine the row against the driver's MOSI idle state |
+| `[[CAP-H]]` records no compiled feature set | a header field, per `DOCs/Research/SD-CAP-FORMAT.md` |
+| R8 needs a marker channel; R7 needs an analogue pass | B-campaign scope |
+
+**Reproduce this record:**
+
+```bash
+python3 tools/cap_shakeout.py <read.cap> <write.cap>
+python3 tools/cap_measure.py <capture.cap> --reference v2 --verbose
+```
+
+⚠ The `.cap` files are untracked, so identify a capture by its `[[CAP-H]]` fields — card PSN,
+arm, `sysclk`, `hp`, gate verdicts — never by filename.
