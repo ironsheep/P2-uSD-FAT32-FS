@@ -24962,3 +24962,90 @@ if the control fails, nothing else is interpretable. §4.5 also makes a hang a s
    corruption.
 4. ⚠ **Intermittent:** run 1 completed 60/60, run 2 stalled at A9. Same binary, minutes apart.
 5. ✅ The pin-validation fix works; D/E/F sampled clean in run 1.
+
+---
+
+# ROUND 29 — session 140, bench. 3/3 STALL AT CYCLE 1 — AND THE DISCRIMINATOR COULD NOT FIRE
+
+**Bench (executing side).** Custody 2026-09-01T01:42:21Z; brief `594ad24`, scoped `3903688`
+(**driver unchanged from R28 at `16c1fa0`** — only the probe's `getms()` stamping was added).
+Card `$0000_0F14`, EDGE. **Runs taken ONE PER CALL this time**; none was killed by the harness.
+
+## 1. THE RESULT — WORSE, AND NOW NEAR-DETERMINISTIC
+
+| run | outcome | P2 clock at last line | post-stall output |
+|---|---|---|---|
+| 1 | ⛔ stall at **A1** | `10_703ms` | **none**, 388 s |
+| 2 | ⛔ stall at **A1** | `10_702ms` | **none**, 388 s |
+| 3 | ⛔ stall at **A1** | `10_702ms` | **none**, 388 s |
+
+**All three died on the FIRST cycle, at `unmount()`.** Compare the same probe on the same driver
+40 minutes earlier: **R28 run 1 completed 60/60**; R28 run 2 reached **A9**. ⭐ **R26: 108/108 clean.**
+The trend across the evening is monotonic and it is now failing immediately.
+
+## 2. ⚠ A NUMBER I ALMOST REPORTED AS A SIGNAL, AND MEASURED INSTEAD
+
+The last line before each stall reads `10_70x ms`, and the pre-stall mount in R28 took **10.674 s** —
+so a ~10.7-second mount looked like a striking pre-stall signature. **It is not.** Measured across the
+healthy R28 run: phase-A mount durations are **10.674, 10.676, 10.674, 10.675, 10.676, 10.674, 10.675,
+10.676, 10.675, 10.674, 10.690, 10.674 s** — min 10.674, max 10.690. ⭐ **10.7 s IS THE NORMAL MOUNT
+TIME for this probe** (it computes free space, which walks the FAT). ⛔ The pre-stall mount is
+perfectly ordinary; one command separated a real signal from a constant, and asserting it would have
+cost a round.
+
+## 3. ⛔ THE `getms()` DISCRIMINATOR DID NOT FIRE — AND THE REASON IS STRUCTURAL, NOT BAD LUCK
+
+The brief's two branches both require **a line printed after the stall**. There was none in any run.
+**Why is visible in the logs, and it is the difference between R28's stall and these:**
+
+| | last line before silence | next thing emitted |
+|---|---|---|
+| **R28 run 2** | `A9 mounted, free=…, unmount...` | ⭐ `A0_000_000_…` **66 ms later** — the *next* debug line, `debug("A", udec_(cycle), " ok")`, beginning to emit — then digits at 98 s each |
+| **R29 runs 1–3** | `[10_70xms] A1 mounted, free=…, unmount...` | ⛔ **nothing at all, 388 s** |
+
+⭐⭐ **In R28 the slowdown caught a debug call MID-EMISSION, which is the only reason any post-stall
+characters existed to time.** The stamped line the discriminator needs is printed *before* a call, so
+when a call never returns there is nothing left to stamp. **The discriminator can only fire when the
+event interrupts an in-progress emission — which is luck, not design.**
+
+**What the two signatures do say, stated carefully:**
+- **R28:** at least the leading `A` of the post-`unmount()` line reached the host, so **`unmount()`
+  returned** in that run and the fault appeared in the *emission* that followed.
+- **R29:** not one character of any subsequent line arrived in 388 s. **Either `unmount()` did not
+  return, or the emission rate had already fallen below one character per 388 s.** ⛔ **These are not
+  separable from the transcript**, and the bench does not pick one.
+
+## 4. THE ACCUMULATION PATTERN, WHICH IS NOW HARD TO IGNORE
+
+| when | since last power cycle | result |
+|---|---|---|
+| R24 cold run 1 | **~4 min** | ✅ 45/45 `mount_tests` — the only pass in 9 that day |
+| R26 probe ×3 | ~50 min | ✅ 108/108 |
+| R28 run 1 | ~1 h 15 | ✅ 60/60 |
+| R28 run 2 | ~1 h 17 | ⛔ stall at A9 |
+| **R29 ×3** | **~1 h 35 – 2 h 00** | ⛔ **stall at A1, three times** |
+
+**The board has not been power-cycled since Stephen's cycle at 00:09Z.** ⭐ **OFFERED, NOT RUN:** a
+power cycle followed by one immediate probe run would test this directly — if it returns to 60/60 the
+accumulation model is confirmed, and if it still stalls at A1 the model is dead. **It needs Stephen's
+hands, so it is an offer under §5b and not a bench action.**
+
+## STATE AT HAND-BACK
+
+- **Side: bench.** Tree on **`main`**, scoped `3903688`, scoped clean, nothing staged, **no source
+  edited by this side.**
+- Card `$0000_0F14`, EDGE, **untouched — the probe writes nothing**; last known `STATUS: CLEAN`.
+- ⚠ Board last seen in the stalled state; the next download resets it. Nothing in flight.
+- **All three briefed runs completed as runs. None was harness-killed** (the R28 error is not repeated).
+
+## OPEN QUESTIONS
+
+1. ⛔⛔ **3/3 stalls at cycle 1 on an unchanged driver**, where the same probe was 60/60 forty minutes
+   before and 108/108 three hours before.
+2. ⛔ **The `getms()` discriminator cannot fire on a stall that does not interrupt an emission.**
+   To force it, something must be emitting *continuously* across the stall window — a second cog
+   printing a heartbeat, for instance. **Design note offered; not the bench's to build.**
+3. ⚠ **R28 and R29 stalls differ structurally:** in R28 `unmount()` returned and the emission slowed;
+   in R29 nothing followed `unmount()` at all. Same fault at different stages, or two faults — unresolved.
+4. ⭐ **The accumulation pattern is now five data points and monotonic.** One power cycle plus one probe
+   run tests it.
