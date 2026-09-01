@@ -24614,3 +24614,92 @@ reliable companion of the `mount_tests` failure, and anything built on it as a l
    then one `mount_tests`.
 3. ⛔ **`mount_tests` failing and a 57 s audit passing, twice, on the same board minutes apart.**
 4. ⚠ **The debug-corruption signature did not reproduce** — 0 sanitized bytes in 4 runs.
+
+---
+
+# ROUND 25 — session 140, bench. EXPERIMENT 1b: ⛔ 0/3 FROM A CLEAN CARD — MY OWN HYPOTHESIS IS REFUTED
+
+**Bench (executing side).** Custody 2026-09-01T00:22:51Z; brief `1043300`, scoped `32df6b1` (driver
+unchanged). Card `$0000_0F14`, EDGE. Reclaim vehicle = **`SD_FAT32_fsck`**, the project's own
+preflight method (`run_regression.sh:321`), not an improvised one.
+
+## 1. THE RESULT — THREE CYCLES, THREE FAILURES, EVERY ONE FROM A VERIFIED-CLEAN CARD
+
+| cycle | reclaim outcome (**precondition, verified**) | `mount_tests` | stalled at | audit after |
+|---|---|---|---|---|
+| 1 | `Errors: 0  Repairs: 1` → **`STATUS: REPAIRED`** | ⛔ timeout 120 s | `#39` | `REPAIRS NEEDED` (2) |
+| 2 | `Errors: 0  Repairs: 2` → **`STATUS: REPAIRED`** | ⛔ timeout 120 s | ⭐ **garbage line at `#19`** | **`STATUS: CLEAN`** |
+| 3 | `Errors: 0  Repairs: 0` → **`STATUS: CLEAN`** | ⛔ timeout 120 s | `#23` | **`STATUS: CLEAN`** |
+
+⭐ **The precondition was verified every cycle, not assumed** — each reclaim's own `STATUS:` line was
+read before the suite ran. Cycle 3's card was already `CLEAN` going in and it still failed.
+
+## 2. ⛔⛔ THE VERDICT IS THE PRE-REGISTERED "INDEPENDENT FAULT" BRANCH — AND IT KILLS MY HYPOTHESIS
+
+The design: *"Any run fails from a reclaimed card = an independent fault exists; card state only
+amplified it."* **0/3 passed. Not mixed — unanimous.**
+
+⭐⭐ **THE CARD-STATE EXPLANATION WAS MINE, OFFERED IN ROUND 24, AND IT IS NOW REFUTED BY THE
+MEASUREMENT I ASKED FOR.** It was a good hypothesis — the suite really does corrupt the volume, really
+does skip its restore on a timeout, and really did leave damage. **All true, and all beside the point:
+control the card completely and the failure is unchanged.** ⛔ Recorded plainly because a refuted
+bench hypothesis is worth exactly as much as a confirmed one, and this one cost three cycles to kill.
+
+⭐ **Two further facts make it worse for the card-state story than 0/3 alone:**
+- **Cycles 2 and 3 left the card `CLEAN`.** The suite failed *without* leaving damage, so the
+  damage is not even a reliable *consequence*, let alone the cause.
+- **Cycle 3's card needed no repair at all** going in (`Repairs: 0`) and failed anyway.
+
+## 3. ⭐ THE DAY'S FULL TALLY — 1 PASS IN 9, AND THE PASS IS WHERE YOU WOULD NOT WANT IT
+
+| `mount_tests` attempt | result | stalled at |
+|---|---|---|
+| R23 ×3 | FAIL, FAIL, FAIL | `#39`, `#39`, garbage after `#14` |
+| R24 cold 1 | ⭐ **PASS 45/45** | — |
+| R24 cold 2, 3 | FAIL, FAIL | `#39`, `#23` |
+| R25 ×3 | FAIL, FAIL, FAIL | `#39`, garbage at `#19`, `#23` |
+
+⭐⭐ **THE ONE PASS IN NINE WAS THE FIRST LOAD AFTER THE POWER CYCLE.** Nothing else has passed today.
+⛔ **Observation, not a mechanism, and explicitly NOT a redesign proposal** — Experiment 2 is the
+container's to justify and scope.
+
+**Stall points are not stable:** `#39` ×4, `#23` ×2, garbage ×2, complete ×1.
+
+## 4. THE GARBAGE LINE, VERBATIM AS REQUESTED
+
+Recurred in cycle 2, immediately after `Test #18`, then 97 s of silence to timeout:
+
+```
+[2026-08-31T18:29:36.317] Cog1  * Test #0_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_0
+```
+
+⭐ **It is the test NUMBER that is corrupt, not the text** — `startTest()` for `#19` printing its
+counter as endless grouped zeros. The suite's own numbering is intact either side of it. Sanitized
+control bytes this round: **0, 0, 1** — so the byte-level corruption of R23 (8, then 296) is **not** a
+consistent companion.
+
+## 5. ⚠ A CAVEAT ON MY OWN CONTROL, BECAUSE I HAVE LEANED ON IT TWICE
+
+Every `audit`/`fsck` run today completed — **7 for 7**, 57–58 s each — while `mount_tests` failed 8 of
+9 at the same wall-clock duration. I have cited that as evidence the board is not globally degraded,
+and I still think it is the strongest such evidence available. ⛔ **But equal duration is not equal
+stress.** `audit` is a read-only 4-pass scan; `mount_tests` performs 45 tests with repeated
+mounts, unmounts, writes and deliberate corruption. **The workloads differ enormously**, so the
+control bounds "the board cannot complete a 58-second job" — which is refuted — and does **not** bound
+"the board cannot complete a write-heavy job." Stated so the control is not over-read later.
+
+## STATE AT HAND-BACK
+
+- **Side: bench.** Tree on **`main`**, scoped `32df6b1`, scoped clean, nothing staged, **no source
+  edited by this side.** No checkouts this round.
+- Card `$0000_0F14`, EDGE, left **`STATUS: CLEAN`** — better than it was found.
+- **All three cycles ran. No tie-break re-run was taken.**
+
+## OPEN QUESTIONS
+
+1. ⛔⛔ **An INDEPENDENT fault is established: `mount_tests` fails 3/3 from a verified-clean card.**
+   Card state is refuted as the explanation. Per the design, Experiment 2 is justified.
+2. ⭐ **The only pass in nine attempts today was the first load after a power cycle.**
+3. ⚠ **The garbage line is a corrupt test COUNTER**, captured verbatim above; byte-level corruption is
+   intermittent (0, 0, 1 this round vs 8 and 296 in R23).
+4. ⚠ **My duration-equivalence control bounds less than I have been implying** — see §5.
