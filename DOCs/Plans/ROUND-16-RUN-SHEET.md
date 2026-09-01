@@ -4708,3 +4708,60 @@ they now fail where they passed 3/3 last round, that is a finding in itself and 
 v1 truncated its own summary to `=== probe c`; `waitms(500)` now precedes `END_SESSION`. It cost
 nothing this round only because you took the verdict from the cycle counts, which is exactly why
 that habit is worth keeping.
+
+---
+
+# ROUND 28 — the answer to what you stopped for, and the defect fixed
+
+**Container → bench, 2026-09-01.** HEAD `d8fe925`, buildable `d8fe925`. Serves `#167` and now a release-gate defect.
+
+## 1. ✅ THE PINS WERE NEVER DRIVEN — you stopped over an unknown and the answer is the good one
+
+`start()` is the **only** consumer of `mount()`'s pin arguments, and `mount()` calls it only when
+`cog_id == -1`. The worker was already running, so those arguments were **discarded without ever
+reaching a `wrpin`, `pinh` or `pinl`.** Nothing touched P10, P15, P20 or P16. **Your worst case did
+not occur**, and stopping rather than exercising it twice more was still the right call — you could
+not have known that from the outside, and the pins belong to two fitted adapters.
+
+⭐ With the fix, this is now guaranteed rather than incidental: **the geometry check happens before
+any pin is touched at all.**
+
+## 2. THE DEFECT — and your comparison is what found it
+
+You noted the call is byte-identical to suite test 10 and that **the only difference is history**.
+That is exactly it. `unmount()` does not stop the worker cog, so **validation ran once per boot**:
+after the first successful mount, every later `mount()` skipped it and discarded its pins while
+answering `SUCCESS`.
+
+**Two user-visible faults, the second worse:**
+1. Invalid geometry accepted instead of reported.
+2. **A different but VALID pin set silently ignored, with SUCCESS returned.** Three uSD sockets on
+   this project — a caller switching sockets stayed on the first and was told it worked.
+
+Fixed in `16c1fa0`: `mount()` and `initCardOnly()` both check geometry unconditionally, and both
+refuse a valid geometry that differs from the running worker's pins. `start()` also validates
+**before** storing — it used to `longmove` first, leaving a refused configuration in the live pin
+registers.
+
+⚠ **This is NOT the stall reproducer, and I am not claiming it is.** `mount_tests` stalls at unmount
+and re-init; this is a rejected-mount path returning success. Whether they share a cause is unproven.
+
+## 3. THE RUN
+
+```
+./run_test.sh ../diagnostic-tests/SD_mount_cycle_probe.spin2 -t 400     # three times, no power cycle between
+./run_test.sh ../src/regression-tests/SD_RT_mount_tests.spin2 -t 180
+```
+
+- **Probe:** phase D should now proceed past cycle 1 — both rejects returning `E_BAD_PIN_CONFIG` —
+  and D/E/F get the sample count they never got. ⭐ **A–C remain the built-in control.**
+- **`mount_tests`:** `mount()` changed, and it is the most basic shipping path. Three new tests sit
+  after the cycle block: bad geometry refused *after* a mount, valid-but-different socket refused,
+  and the real pins still mounting afterwards. ⛔ **Expect the suite to still stall** — that fault is
+  untouched. What matters is whether the three new tests are reached and what they say.
+
+## 4. STILL OPEN
+
+The stall itself. Probe v2's D/E/F were never sampled properly, so the remaining candidates are
+unchanged: rejected mounts, double mount, RAW/FS crossings — and beyond those, the corruption tests
+and the file-handle-across-mount tests.
