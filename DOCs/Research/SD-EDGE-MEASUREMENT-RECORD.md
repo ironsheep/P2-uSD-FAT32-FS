@@ -300,16 +300,33 @@ calls, the others need `SD_INCLUDE_RAW`, `SD_INCLUDE_REGISTERS`, `SD_INCLUDE_SPE
 ⭐ **So the whole confound is one dependency: the capture must read `hp`, and the only getter for
 `hp` lives behind the same flag that injects thirteen statements into the window being measured.**
 
-That is the *"if removing it breaks the measurement, it was shaped wrong"* clause of the rule biting
-exactly. Two fixes are available and they are not equivalent — **the choice is recorded in task #168
-and is Stephen's**, because one of them is a gate move in the driver:
+That looked like the *"if removing it breaks the measurement, it was shaped wrong"* clause of the rule
+biting. **It was not — the dependency is not real.**
 
-- **Finish A0.2 properly** — relocate the thirteen statements out of the windows, so the gate stops
-  mattering. This is what the rule actually demands and it is owed whether or not the campaign wants
-  it. It does not, by itself, let anyone *measure* the improvement.
-- **Give `hp` a getter outside `SD_INCLUDE_DEBUG`** — `hp` is bus-rate configuration, and its natural
-  neighbour `getSPIFrequency()` is ungated. This is what makes the clean build *measurable*, and the
-  delta between the two builds is the eradication's real timing price, which has never been taken.
+#### ⭐⭐ `hp` is already derivable from the public API, so no driver change is needed
+
+`debugGetCurrentHp()` is **diagnostic-only by its own doc comment** (*"Production applications must
+NOT call this"*), and every caller in the tree is a diagnostic or a regression test. But the driver
+sets both values at the same two sites, one computed **from** the other (`:4870`, `:9146`):
+
+```spin2
+spi_period := half_period                        ' hp
+spi_freq   := clkfreq / (half_period * 2)        ' what getSPIFrequency() returns
+```
+
+So **`hp = clkfreq / (2 * getSPIFrequency())`**, and `getSPIFrequency()` (`:3140`) is **ungated**.
+Integer division could have destroyed the recovery, so it was checked rather than assumed: **9 970
+combinations across ten clock frequencies and hp 4–1000, zero mismatches** — it recovers exactly
+everywhere the driver can run.
+
+**The capture vehicle can therefore compute `hp` itself and build with no `SD_INCLUDE_DEBUG` at all.**
+The confound is removable *in the vehicle*: no driver change, no gate move, nothing to authorise.
+
+⛔ **What that leaves is the driver-hygiene half, and it should NOT be ruled on yet.** Whether A0.2
+should be finished — the thirteen statements relocated rather than gated in place — is better answered
+with the number than without it. Once the vehicle stops pulling `SD_INCLUDE_DEBUG` in, the bench can
+capture **both** builds, and **the R6/R12 delta between them is the answer**: the eradication's real
+timing price, which has never been measured and is exactly what A0.2 was supposed to deliver.
 
 ⚠ **And the capture cannot tell you any of this.** The `[[CAP-H]]` header records the capture arm,
 the card, `sysclk`, `hp`, `spihz` and every gate verdict — but **not the driver's compiled feature
