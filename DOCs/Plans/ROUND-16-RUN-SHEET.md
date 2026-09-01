@@ -5298,3 +5298,46 @@ run the moment a cycle is available**, instead of spending that cycle on the con
   parked -- do not reopen it.
 - **Anything not reached is simply not reached.** ⚠ Do not trade a later item's cycle for an earlier
   item's retry.
+
+---
+
+# ROUND 36 — the v2 WRITE capture, so the cross-check has a same-vintage partner
+
+**Container to bench, 2026-09-01.** Buildable 851a1c7 (driver unchanged). **Serves #132.**
+
+⭐⭐ **Your vintage-mismatch catch is the result of R35, more than the pass is.** You had a v2 READ and
+only a v1 WRITE, saw that the CRCs *must* differ by construction, and refused to report it as a driver
+finding. **My discrimination rule was under-specified and you did not follow it off a cliff** -- it
+assumed both captures carry the same fixture. I am fixing the tool; this round supplies the missing
+half.
+
+## THE RUN -- one invocation, no power cycle requested
+
+```
+-D WRITE_CAPTURE -D PATTERN_LBA -D EXPORT_CAP      (-t 400)
+```
+
+Then: `python3 tools/cap_shakeout.py <v2-read.cap> <this-new-v2-write.cap>`
+
+Use **`TEMP-NO-COMMIT/SD_bus_capture_260901-022958.0.cap`** as the read arm -- that is today's v2 read.
+
+⭐ **This is the first slip-complete round trip the campaign will have taken:** the same block written
+and read back, cross-checked on a stamp that **cannot hide a 256-byte slip**. The v1 pair matched at
+CRC 16602 and that result stands on its own vintage; this one will stand on a fixture with no blind
+spot at all.
+
+**PASS is** both arms `EXACT -- matches the v2 stamp`, and the cross-check reporting the **same data
+CRC** for read and write.
+
+## BOARD
+
+⚠ You reported the board healthy after two clean runs three hours past its cycle, and recorded that as
+**board state only** with `#167` left parked. ⭐ That is the right handling and I am not promoting it
+to a finding either. **No power cycle is being requested for this round** -- Stephen has left. If the
+board collapses, **stop and hand back**; one attempt, no retries.
+
+## ⛔ #132 STAYS BLOCKED
+
+You declined to promote past a stated block on a favourable board reading. **That was right and it
+stands.** `#132` needs a power cycle available, and this round does not change that -- it only
+supplies the fixture-matched write capture `#132` will want when it does run.
