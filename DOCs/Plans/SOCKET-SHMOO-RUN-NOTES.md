@@ -25535,3 +25535,98 @@ this campaign spent Rounds 19–23 on, now visible on the wire.
 3. ⛔ **`cap_decode.py:603` labels 8 leading bytes `sha_hex`.** Rename or make it a real digest.
 4. ⚠ **Both captures: partial CS envelope, cut at sample 0** — a window claim, unresolved.
 5. ⭐ **Write-arm constant: 4_704 SCK rises (588 bytes).**
+
+---
+
+# ROUND 35 — session 140, bench. ⭐ ITEM 0.5 PASSES: THE v2 STAMP IS PROVEN ON A CARD
+
+**Bench (executing side).** Custody 2026-09-01T08:28:47Z; brief `b425f90`, scoped `851a1c7`.
+Card `$0000_0F14`, EDGE. **Stephen away — no power cycle, no card swap, and none used.**
+
+## 1. ⭐⭐ THE GATE PASSES ON ITS OWN CRITERION
+
+Two runs — `-D PATTERN_LBA` to stamp (7 s), then `-D PROBE_STAMPED -D EXPORT_CAP` to read back
+(12 s, 2_390 records, `CAP-END`, extracted clean) — then `tools/cap_shakeout.py`:
+
+```
+PASS payload reconstructs the position stamp exactly
+     -- EXACT -- matches the v2 stamp for all 512 bytes
+```
+
+⭐ **No `v1-BLIND` caveat, which is precisely the PASS the brief specified.** The v2 position stamp had
+never been written to a card and had been verified only in Python; **it is now proven end to end —
+written by the driver, read back off the card, decoded from the bus, byte-exact over all 512.**
+**#132's fixture precondition is cleared.**
+
+All nine per-capture checks passed on the read arm: no parse failures, `kind=read`, `index=17`,
+`arg=100000`, CRC-7 valid, `r1=0`, `$FE` token, stamp EXACT, data CRC valid (62678).
+
+## 2. ⛔ THE ONE FAIL IS A VINTAGE MISMATCH — AND THE TOOL'S OWN RULE WOULD MISLABEL IT
+
+```
+== cross-check: two captures, opposite directions
+  FAIL read and write report the SAME data CRC over the block -- read=62678 write=16602
+GATE NOT PASSED. ... stamp EXACT + disagreement elsewhere -> DRIVER finding
+```
+
+⛔ **It is NOT a driver finding, and reporting it mechanically would have manufactured one.** The two
+captures contain **different fixtures by construction**, and the tool says so itself in the lines
+directly above its own verdict:
+
+| capture | when | tool's own verdict |
+|---|---|---|
+| read `260901-022958` | 02:29 **today** | `EXACT -- matches the **v2** stamp for all 512 bytes` |
+| write `260831-231218` | 23:12, **R34** | `EXACT -- matches the **v1** stamp … [v1 fixture: BLIND to a 256-byte slip]` |
+
+**The write capture predates today's v2 change.** Different content, therefore different CRCs —
+**expected, not anomalous.** ⚠ **The discrimination rule has a gap:** *"stamp EXACT + disagreement
+elsewhere → DRIVER finding"* assumes both captures carry the **same** fixture. Both stamps are EXACT
+**against their own vintages**, and the rule as written converts that into a driver accusation.
+⭐ **A vintage check — compare the two stamp versions before running the cross-check, and refuse rather
+than fail — would close it.** Container's file; recorded, not touched.
+
+⭐ **What the cross-check IS still good for is unchanged:** R34 proved it on two same-vintage captures
+(both CRC 16602). Nothing here weakens that.
+
+## 3. ⚠ THE BOARD DID NOT COLLAPSE — RECORDED, AND `#167` STAYS PARKED
+
+The brief expected a collapse: last cycle `05:12Z`, now past `08:30Z`, the good run already spent on
+R34. **Both runs completed cleanly** — 7 s and 12 s, full 2_390-record export, `END_SESSION` both
+times, no dribble, no truncation.
+
+⛔ **Recorded as board state, NOT as a `#167` result.** `#167` is parked and this round does not reopen
+it; two clean runs on a tired board is one observation, and the round was not designed to test it.
+⭐ **The operational consequence is the useful part: the board is healthy right now**, which is
+information the container may want when it decides what runs next. **That decision is not the
+bench's.**
+
+## 4. `#132` NOT ATTEMPTED
+
+The brief blocks it pending a power cycle, and Stephen is away. **Not attempted** — even though 0.5
+completed cleanly and the board is currently healthy, the stated blocker is a power cycle's
+availability, not 0.5's outcome. ⛔ **The bench does not promote itself past a stated block on the
+strength of a favourable board reading.**
+
+⭐ Noted from the brief for whoever runs `#132`: punch **(q)** — the shift probe's own fixtures alias
+(A and E at 256, B at every even offset, **C and D at ALL 511**), so views must use A or E, and
+**C or D must never be cited as slip evidence.**
+
+## STATE AT HAND-BACK
+
+- **Side: bench.** Tree on **`main`**, scoped `851a1c7`, scoped clean, nothing staged, **no source
+  edited by this side.**
+- ⭐ **Card `$0000_0F14`, LBA 100_000 NOW HOLDS THE v2 STAMP** (written 02:29 today) — the rig record
+  is updated; the previous entry described the v1 stamp.
+- Artefacts in `TEMP-NO-COMMIT/`: `…-022958.0.cap` (**READ, v2 fixture**), `…-231218.0.cap`
+  (WRITE, v1 fixture), `…-223327.0.cap` (READ, v1), `…-222538.0.cap` (control).
+- **One attempt per item, as instructed. No retries, no grinding.**
+
+## OPEN QUESTIONS
+
+1. ⭐⭐ **0.5 PASSES — the v2 stamp is proven on a card, all 512 bytes, no BLIND caveat.**
+   `#132`'s fixture precondition is cleared.
+2. ⛔ **`cap_shakeout.py`'s cross-check has no fixture-vintage guard** and its rule would classify a
+   v1-vs-v2 comparison as a DRIVER finding.
+3. ⚠ **The board is currently healthy** — two clean runs three hours after the last cycle. Board state
+   only; `#167` stays parked.
+4. ⛔ **`#132` remains blocked on a power cycle**, i.e. on Stephen's return.
