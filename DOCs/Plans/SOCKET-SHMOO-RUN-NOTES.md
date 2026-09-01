@@ -25905,3 +25905,134 @@ an artifact's own stamp.**
 **RUN 1 ✅ complete — #149's measurement is in hand.** RUNS 2–5 outstanding; each wants its own power
 cycle per the brief's constraint 1, i.e. Stephen's hands. Nothing on this order has been reordered,
 skipped or substituted.
+
+---
+
+# ROUND 39 — session 141, bench. RUN 2 IS **RED**. ⛔ §4.1 HARD STOP; CAPTURES NOT ATTEMPTED
+
+**Bench (executing side).** Custody `2026-09-01T23:14:32Z`; brief `ROUND-16-RUN-SHEET.md:5558`,
+scoped `79501a3`. Card `$0000_0F14`, EDGE. Power cycle by Stephen ~23:23Z; **RUN 2 is the first run
+after it**, launched `23:23:46Z`, ended `23:45:15Z` (21 min 29 s).
+Transcript `tools/logs/regression_260901.log`.
+
+⛔ **Per the brief's own instruction — "if it is red, stop and diagnose, do not proceed to
+captures" — RUNS 3, 4 and 5 were NOT attempted.** Nothing was reordered or substituted.
+
+## 1. THE RESULT
+
+```
+TOTAL                        577     0   658s      card reformats (28)   330s
+FAILED SUITES (2):
+  - SD_RT_multicog_tests     0 pass  0 fail  121s
+  - SD_RT_stress_tests       0 pass  0 fail  120s
+```
+
+**26 of 28 suites green, 577 tests passed, 0 test-level failures in them.** The two failing suites
+report `0 / 0` because **neither reached its tally** — both were killed by the 120 s harness timeout,
+so their pass/fail counts are absent, not zero.
+
+⭐ **The card is HEALTHY.** Preflight identify re-read `SN:$0000_0F14`; **closing read-only audit
+`OK (23/23)`**. Whatever these two failures are, they did not damage the volume.
+
+## 2. ⛔⛔ THE ROSTER SILENTLY OMITTED THE NEW SUITE — the brief's mechanism does not exist
+
+The brief states: *"Suites are discovered by glob, so the new suite is picked up automatically
+(**30 suites, 635 tests**)."*
+
+**There is no glob.** `tools/run_regression.sh:625-694` builds `SUITES` as a **hand-maintained array**
+in dependency layers, and `SD_RT_guard_limb_tests.spin2` **is not in it**. `SD_RT_format_tests` is
+appended only under `--include-format`.
+
+| | suites | tests |
+|---|---|---|
+| brief expected | 30 | 635 |
+| **actually ran** | **28** | **577** |
+
+⛔ **So RUN 2 did not certify the suite RUN 1 had just proven**, and nothing in the sweep said so — it
+reported a clean-looking total for a roster two suites short. This is central §4.4's shape: an
+instrument's documented behaviour contradicted by the instrument. **Not fixed here** — `tools/` is the
+authoring side's custody. It needs one array entry.
+
+⚠ Note this also means the count in the brief cannot be reconciled by adding guard_limb alone
+(577 + 31 = 608, not 635), so the expected total appears to have counted `format_tests` too, which
+the default sweep never runs.
+
+## 3. THE TWO FAILURES — observations, deliberately NOT classified
+
+### `SD_RT_multicog_tests` (log `..._260901-174018.log`)
+
+Tests #1–#5 pass (singleton ×3, mount, worker launch). Then:
+
+```
+17:38:19.455  #5 Launch worker cogs ... Cog3/Cog4/Cog5 INIT      -> pass
+17:38:24.210  Cog0 * SUITE STACK: t=5s  depth=73
+   ... ticks every 5 s ...
+17:38:49.218  Cog0 * SUITE STACK: t=30s depth=73        <-- LAST TICK EVER
+17:38:49.446  Cog1 *** waitForWorkers TIMEOUT (30s): reaping hung worker cog(s) ***
+17:38:49.447  #6 Worker 0 got cog ID -1 (expected 2)              -> FAIL
+17:38:49.448  #7 Worker 0 status: -1 · Worker failures: 1         -> FAIL
+17:38:49.449  #8 Launch workers for concurrent file reads  Cog3/Cog4/Cog5 INIT
+17:40:17.938  [SYSTEM] Timeout expired                  <-- 88 s of TOTAL SILENCE
+```
+
+⭐⭐ **THE OBSERVATION THAT MATTERS: `Cog0`'s independent 5-second heartbeat stops too.** `Cog0` is the
+stack monitor; it had ticked at t=5,10,15,20,25,30 and then emitted **nothing** for the remaining
+88 s. **Silence begins at the instant Test #8 launches three worker cogs.**
+
+⚠ **88 s is SHORTER than the 98.16 s inter-character interval measured in R30/R33.** So this
+transcript is equally consistent with *"the chip slowed and the next character had not arrived yet"*
+as with *"it stopped"*, and **I cannot tell which from this artifact.** Recorded that way on purpose:
+this campaign has already established that every "whole-chip stall" verdict was inferred from silence.
+
+### `SD_RT_stress_tests` (log `..._260901-174310.log`)
+
+```
+17:41:22.691  #1 Reader integrity during concurrent write   Cog3 INIT
+17:41:22.692  #2 file size      Value: 20 (expected 3_200)  -> Sub-FAIL
+17:41:22.694     Short read at chunk 0: 20
+17:41:22.694     data pattern OK  Value: 0 (expected -1)    -> Sub-FAIL
+17:41:22.695  #2                                            -> FAIL
+17:41:22.712  #3 Both cogs read same file simultaneously    Cog4 INIT
+17:41:22.788  ~                                   <-- ONE non-text control byte
+17:43:10.678  [SYSTEM] Timeout expired            <-- 108 s of silence
+```
+
+⚠ **Test #2 is a DATA observation and I am flagging it as such without classifying it:** the writer
+cog produced **20 bytes where 3 200 were expected**, and the pattern check failed. **Two readings are
+open and this artifact does not separate them** — (a) a genuine concurrent-write defect, or (b) the
+writer cog hung/slowed exactly as multicog's workers did, in which case a short file is the
+*symptom* and not an independent defect. ⛔ **The container should decide which**, and if it is (a)
+the project's data-integrity rule makes it a fix-now, not a queue item.
+
+⚠ Same shape as multicog: **silence begins the instant an additional cog is launched** (`Cog4`, #3).
+
+⚠ **The NUL-class emitter is back.** `run_test.sh` sanitized **1 non-text control byte** at
+`17:41:22.788`. Same class as `lesson_nul_byte_mutes_bsd_grep`; one byte, position preserved.
+
+### What the two have in common — stated as a pattern, not a mechanism
+
+**Both suites go silent at the exact moment a further worker cog is launched into concurrent SD
+access**, and in multicog a cog that makes **no** `sd.` calls goes silent with them.
+⛔ **I am not proposing a mechanism.** A debug-path interaction, a lock/`WAITATN` wait, and a #167
+slowdown all fit this artifact, and I have no evidence that separates them.
+
+## 4. ⚠ Preflight reclaim was larger than I predicted
+
+I predicted a reclaim of **1** (RUN 1's guard-1b limb leaks one cluster by construction). The sweep's
+preflight fsck reported **`clean after 5 repairs (reclaimed lost chains)`**. ⛔ I do **not** know
+whether the other four are older residue or whether guard 1b leaks more than one — **my prediction was
+simply not confirmed**, and I am recording that rather than explaining it away.
+
+## 5. Stack watermarks (shipping stack) — no concern
+
+Deepest worker approach **154 / 192 longs** (`crc_validation`), 38 spare. Deepest suite cog
+**128 / 1024** (`fifo`). Both failing suites report `-` for both — they never got far enough.
+
+## 6. ⛔ WHAT I HAVE **NOT** DONE, AND WHY
+
+- **No confirming re-run yet.** §4.1 permits exactly **one**, and it is worth spending on the
+  condition that discriminates: **a fresh board.** The board had been running ~22 min when these
+  failed, so a warm-board repeat could not separate a real defect from #167 — and constraint 1 says a
+  non-first run is not trustworthy anyway. **That needs a power cycle, i.e. Stephen's hands.**
+- **No source edited**, including the one-line `SUITES` array fix. `tools/` is authoring custody.
+- **RUNS 3/4/5 not started**, per the brief's own stop instruction.
