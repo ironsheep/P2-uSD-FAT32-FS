@@ -5496,14 +5496,33 @@ reasoning is from source, not observation — allow generous time and watch for 
 ⚠ Guard 1b's provoked case leaks one cluster per run by construction; same bounded leak already
 accepted in `SD_RT_file_ops_tests`, reclaimed by an fsck sweep.
 
-## 4. Full regression, because three driver commits landed unverified
+## 4. Sysclk-resolution busy time — W10/W11, the last two inventory rows (`1a4ea4d`)
 
-`260fe38` (loop-cap fix), `dd1f8f6` and `e131872` (the fault-injection hooks). All are compile-verified
-only — **105/0, style/instrumentation/error-handling/single-driver/END_SESSION all clean** — but
-nothing has run on silicon. ⭐ `260fe38` is the interesting one: `freeClusterChain` carried **two** loop
-caps on one counter with one threshold, and the newer one **could never fire**. Punch (t).
+`debugGetLastBusyTicks()` and `debugGetLastBusyTicksMs()`, behind `SD_INCLUDE_DEBUG` beside the
+existing `last_busy_ms` / `last_busy_polls`. **This completes the measurement inventory at 28** —
+`cap_measure.py` registers W10/W11 as `"EXCLUDED"` waiting for exactly this.
 
-## 5. Still needs Stephen, not the bench
+Exercise a write path with `SD_INCLUDE_DEBUG` and confirm the new readings are sane against
+`debugGetLastBusyMs()`/`Polls()` **on the same write**, agreeing within the 1 ms `GETMS` floor, with no
+change to write success or timeout behaviour.
+
+⭐ **One thing worth testing on purpose**, because it is the interesting half: raise the ceiling with
+`setWriteTimeout()` past ~6 s and confirm `debugGetLastBusyTicks()` returns **−1** rather than a
+plausible-looking wrapped number, if you can find a card that stays busy that long. `GETCT` wraps every
+2^32 sysclks and the difference is stored signed, so ~6.1 s at 350 MHz is the honest ceiling — and
+`setWriteTimeout()`'s own doc tells an operator to retry at *"1 s, 5 s, 30 s"*, which is exactly the
+case that would have lied. The reading now declines instead. ⚠ After a multi-block write it reflects
+only the **last** block's busy period — same pre-existing behaviour as `last_busy_ms`.
+
+## 5. Full regression, because FOUR driver commits landed unverified
+
+`260fe38` (loop-cap fix), `dd1f8f6` and `e131872` (fault-injection hooks), `1a4ea4d` (the busy
+bracket). All compile-verified only — **105/0, style/instrumentation/error-handling/single-driver/
+END_SESSION all clean, instrumentation finding count unchanged at 2** — but nothing has run on
+silicon. ⭐ `260fe38` is the interesting one: `freeClusterChain` carried **two** loop caps on one
+counter with one threshold, and the newer one **could never fire**. Punch (t).
+
+## 6. Still needs Stephen, not the bench
 
 - **Punch (s)** — the >25 MHz write clamp, unchanged: needs a card that negotiates above 25 MHz.
 - **Punch (v) + (w) together** — the mounted raw-write refusal and the flattened error code. ⛔ They
