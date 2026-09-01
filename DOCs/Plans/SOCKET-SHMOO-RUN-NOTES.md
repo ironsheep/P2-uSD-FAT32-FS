@@ -25630,3 +25630,75 @@ strength of a favourable board reading.**
 3. ⚠ **The board is currently healthy** — two clean runs three hours after the last cycle. Board state
    only; `#167` stays parked.
 4. ⛔ **`#132` remains blocked on a power cycle**, i.e. on Stephen's return.
+
+---
+
+# ROUND 36 — session 140, bench. ⭐⭐⭐ THE FIRST SLIP-COMPLETE ROUND TRIP — 19/19, ZERO FAILURES
+
+**Bench (executing side).** Custody 2026-09-01T08:33:24Z; brief `f12cb2a`, scoped `851a1c7`
+(driver unchanged). Card `$0000_0F14`, EDGE. **Stephen away — no power cycle requested or used.
+One invocation, one attempt, no retries.**
+
+## 1. ⭐⭐⭐ THE GATE PASSES OUTRIGHT
+
+`-D WRITE_CAPTURE -D PATTERN_LBA -D EXPORT_CAP`, 11 s, **2_390 records,
+`[[CAP-END]] lines=2390 bytes=229376 crc32=6A0198D5`**, extracted first try.
+
+```
+== read  (…022958)  PASS x9   stamp: EXACT -- matches the v2 stamp for all 512 bytes   CRC 62678
+== write (…023359)  PASS x9   stamp: EXACT -- matches the v2 stamp for all 512 bytes   CRC 62678
+== cross-check      PASS      read=62678 write=62678 (both v2)
+19 passed, 0 failed
+```
+
+⭐⭐⭐ **THIS IS THE CAMPAIGN'S FIRST SLIP-COMPLETE ROUND TRIP.** The same 512-byte block was written
+and read back, captured independently from opposite directions, and cross-checked **on a fixture that
+cannot hide a 256-byte slip** — which is precisely what the v1 stamp was blind to. **Both arms EXACT,
+both CRCs equal, nothing outstanding.**
+
+## 2. ⭐ THE VINTAGE GUARD I ASKED FOR IS ALREADY IN AND VISIBLE
+
+Round 35's cross-check failed only because a v2 read was compared against a v1 write, and the tool's
+rule would have called that a DRIVER finding. **The output now annotates the comparison itself —
+`(both v2)`.** ⭐ **The guard is not merely present, it is legible in the result**, so a future reader
+can see *which* fixture each side carried rather than having to reconstruct it from run dates. The
+under-specified rule and its fix are closed.
+
+## 3. ⭐ THE WRITE ENVELOPE CONSTANT REPRODUCES
+
+`G1 measured 4_704 SCK rises … no write-arm expectation yet` — **identical to R34's 4_704** on a
+different run, a different day and a different stamp vintage. ⭐ **The write-arm constant (588 bytes)
+is now measured twice and reproduces exactly**, the same way the read arm's 4_528 did. Both are
+sound candidates for the per-arm gate.
+
+## 4. ⚠ THE BOARD STILL HAS NOT COLLAPSED — BOARD STATE ONLY
+
+Three clean runs now since the `05:12Z` cycle (R35's two, plus this one), each a full 2_390-record
+export reaching `END_SESSION`. ⛔ **`#167` remains PARKED and this round does not reopen it** — the
+container explicitly declined to promote it on this evidence and the bench does not either. Recorded
+so the next session knows the board's disposition, not as a result about `#167`.
+
+## 5. `#132` STILL BLOCKED, DELIBERATELY
+
+Unchanged: its blocker is the availability of a power cycle, not any result here. **This round only
+supplies the fixture-matched write capture `#132` will want when a cycle exists.** ⭐ That artefact now
+exists and is verified.
+
+## STATE AT HAND-BACK
+
+- **Side: bench.** Tree on **`main`**, scoped `851a1c7`, scoped clean, nothing staged, **no source
+  edited by this side.**
+- Card `$0000_0F14`, EDGE; LBA 100_000 re-stamped v2 by this arm and cross-verified against the v2
+  read.
+- Artefacts in `TEMP-NO-COMMIT/` — **v2 pair: `…-022958.0.cap` (READ) + `…-023359.0.cap` (WRITE)**;
+  v1 pair `…-223327.0.cap` / `…-231218.0.cap`; control `…-222538.0.cap`.
+  ⚠ **Do not cross-check across vintages** — the tool now says which is which.
+
+## OPEN QUESTIONS
+
+1. ⭐⭐⭐ **19/19. First slip-complete round trip: same block, both directions, v2 fixture, identical
+   CRC 62678.** Nothing owed on it.
+2. ⭐ **Write-arm constant 4_704 reproduced** across two days and two stamp vintages.
+3. ⚠ **Board healthy for three consecutive runs** — board state only; `#167` stays parked.
+4. ⛔ **`#132` remains blocked on a power cycle**, i.e. on Stephen's return. Its fixture-matched write
+   capture is now in hand.
