@@ -9,12 +9,21 @@ background on a step.**
 
 **Re-planned 2026-08-22.** The campaign runs as phases. **Phase 1 is COMPLETE (2026-08-22)** and **Phase 3 / P3.2 is COMPLETE (2026-08-24)**.
 
-> ⭐ *** THERE IS EXACTLY ONE LIVE ENTRY POINT: THE NEWEST `Container hand-back` BLOCK. ***
+> ⭐ *** THERE IS EXACTLY ONE LIVE ENTRY POINT: THE LAST SECTION OF THIS FILE —
+> `⭐⭐ BENCH RUN ORDER`. Jump to the bottom. ***
 > **This opening paragraph will never name your next step again.** It named a finished
 > P1.4-R until session 21 caught it, then named a finished P3.2 until session 25 caught the
 > same class twice more — four instances of one defect, because several places in this
-> sheet claimed to say "what is next" and only one of them ever got updated. Now only the
-> hand-back does. Everything above it is background or status.
+> sheet claimed to say "what is next" and only one of them ever got updated.
+>
+> ⛔ **Corrected 2026-09-01 (session 111).** The rule used to read *"the newest
+> `Container hand-back` block"*, and by then **twelve** blocks carried a heading-level
+> `*** START HERE ***` — so the rule that was supposed to leave one live entry point had
+> produced twelve, and picking the right one meant scrolling 5 500 lines and comparing
+> dates. All twelve are now marked `*** SPENT — superseded, kept for status only. ***`;
+> the live section is the **last** one in the file and says `THIS IS THE ORDER`.
+> Everything before it is background or status. A full collapse of the spent blocks
+> (`dual-agent-handoff` §9) is owed at the next crossing.
 
 None of Phase 1 touches the driver. Step 6 became Phase 4 and does not run next. Steps 2, 3 and 5 below are closed
 or deferred and are kept for status only.
@@ -3180,7 +3189,7 @@ assertion output; run 4's per-suite table. ⛔ **Never report an absent counter 
 
 ---
 
-# Container hand-back — 2026-08-30, session 106. *** START HERE. *** One precondition, then the same sweep twice.
+# Container hand-back — 2026-08-30, session 106. *** SPENT -- superseded, kept for status only. *** One precondition, then the same sweep twice.
 
 **Written by:** the AUTHORING agent (Linux dev container).
 
@@ -3293,7 +3302,7 @@ above, whose RUN 4 is satisfied by RUN A here.
 
 ---
 
-# Container hand-back — 2026-08-30, session 106b. *** START HERE. *** Card released. Then run the queued 103 block.
+# Container hand-back — 2026-08-30, session 106b. *** SPENT -- superseded, kept for status only. *** Card released. Then run the queued 103 block.
 
 **Written by:** the AUTHORING agent (Linux dev container).
 
@@ -3370,7 +3379,7 @@ context-cleared and will resume from `next_session_start_here`.
 
 ---
 
-# Container hand-back — 2026-08-30, session 107. *** START HERE. *** Supersedes 106b and the misfiled 107 brief.
+# Container hand-back — 2026-08-30, session 107. *** SPENT -- superseded, kept for status only. *** Supersedes 106b and the misfiled 107 brief.
 
 ## 0. A CUSTODY DEFECT I CAUSED, AND IT IS FIXED BY THIS BLOCK
 
@@ -3472,7 +3481,7 @@ that in the source. I also verified the DEBUG-cap hypothesis and **refuted** it:
 
 ---
 
-# Container hand-back — 2026-08-31, session 107b. *** START HERE. *** The C10 red was real; the hole is closed.
+# Container hand-back — 2026-08-31, session 107b. *** SPENT -- superseded, kept for status only. *** The C10 red was real; the hole is closed.
 
 ## 1. YOUR RED WAS CORRECT AND IT FOUND A HOLE I LEFT
 
@@ -3547,7 +3556,7 @@ it until I can name what a result would distinguish.
 
 ---
 
-# Container hand-back — 2026-08-31, session 107c. *** START HERE. *** multicog #13 has a cause.
+# Container hand-back — 2026-08-31, session 107c. *** SPENT -- superseded, kept for status only. *** multicog #13 has a cause.
 
 ## 1. YOUR INSTRUMENT SPLIT THE HANG, AND THE SINGLE-COG HALF NOW HAS A MECHANISM
 
@@ -3608,7 +3617,7 @@ asserts every guard sits in `runTests()`; re-verified 4 / 5 / 4 / 13, all in `ru
 
 ---
 
-# Container hand-back — 2026-08-31, session 107d. *** START HERE. *** Stop waiting for the condition; create it.
+# Container hand-back — 2026-08-31, session 107d. *** SPENT -- superseded, kept for status only. *** Stop waiting for the condition; create it.
 
 ## 1. YOUR READING IS ACCEPTED IN FULL, AND IT IS THE MOST USEFUL THING IN THE BLOCK
 
@@ -3678,7 +3687,7 @@ number applied ahead of its evidence is not made right retroactively by turning 
 
 ---
 
-# Container hand-back — 2026-08-31, session 107e. *** START HERE. *** Refutation accepted; the probe now measures its own precondition.
+# Container hand-back — 2026-08-31, session 107e. *** SPENT -- superseded, kept for status only. *** Refutation accepted; the probe now measures its own precondition.
 
 ## 1. THE REFUTATION IS ACCEPTED AND THE CLAIMS ARE WITHDRAWN FROM THE SOURCE
 
@@ -3756,7 +3765,7 @@ for as a class rather than fixing one at a time.
 
 ---
 
-# Container hand-back — 2026-08-31, session 107f. *** START HERE. *** Stop arguing about the lock and read it.
+# Container hand-back — 2026-08-31, session 107f. *** SPENT -- superseded, kept for status only. *** Stop arguing about the lock and read it.
 
 ## 1. YOUR QUESTION IS THE RIGHT ONE, AND IT EXPOSED A GAP IN HOW I SOURCED THIS
 
@@ -3817,7 +3826,7 @@ have already been wrong once here by reasoning ahead of a measurement that was c
 
 ---
 
-# Container hand-back — 2026-08-31, session 107g. *** START HERE. *** The before-limb, gated on the lock itself.
+# Container hand-back — 2026-08-31, session 107g. *** SPENT -- superseded, kept for status only. *** The before-limb, gated on the lock itself.
 
 ## 1. YOUR CALL WAS RIGHT AND THE PHRASING WAS THE USEFUL PART
 
@@ -3876,7 +3885,7 @@ the pattern is the finding, not the individual errors.
 
 ---
 
-# Container hand-back — 2026-08-31, session 107h. *** START HERE. *** Guard removed on the measurement.
+# Container hand-back — 2026-08-31, session 107h. *** SPENT -- superseded, kept for status only. *** Guard removed on the measurement.
 
 ## 1. THE COMMITMENT IS HONOURED — AND REMOVING IT WAS MORE THAN TIDINESS
 
@@ -3938,7 +3947,7 @@ stack columns are the record.
 
 ---
 
-# Container hand-back — 2026-08-31, session 107i. *** START HERE. *** One regression gap closed, one experiment built.
+# Container hand-back — 2026-08-31, session 107i. *** SPENT -- superseded, kept for status only. *** One regression gap closed, one experiment built.
 
 ## 1. STEPHEN'S ORDER: CLOSE REGRESSION ISSUES BEFORE SWEEPING. HERE IS WHAT THAT COULD AND COULD NOT REACH
 
@@ -5400,7 +5409,7 @@ zero we never sent.** The shipped order has no such exposure because WYPIN is la
 
 ---
 
-# Container hand-off — 2026-09-01, session 110. *** START HERE. *** The instrument was inside the window it measures. It no longer is.
+# Container hand-off — 2026-09-01, session 110. *** SPENT -- superseded, kept for status only. *** The instrument was inside the window it measures. It no longer is.
 
 **No bench session ran today.** Stephen said the bench was away "for a while" and asked for work that
 needs no hardware. This is the queue that built up, and **three of the four items are ready to run the
@@ -5563,6 +5572,65 @@ this priority:
 
 ---
 
+## ⭐ THE RESUME — verify this before you build anything (`dual-agent-handoff` §7)
+
+**Flipped to you 2026-09-01, session 111.** The container has been holding the baton since
+session 110 published; it was not flipped then because no bench session was awake.
+
+**1. The SHA to run.** Confirm before the first build:
+
+```bash
+git log --oneline -1 -- src/ diagnostic-tests/
+# must print: 79501a3 The busy profiler now reads the GETCT bracket, so one existing diagnostic closes W10/W11
+```
+
+`HEAD` is `ba60349`; the extra commits between are documents and host-side tooling and do
+not change any binary. Scoped tree is **clean**. `TEMP-NO-COMMIT/` is untracked at the repo
+root, outside the scope, and is not yours to touch.
+
+**2. What changed since your last build (`5933185`, round 37).** Nine source commits:
+
+| commit | what it does | who verifies it |
+|---|---|---|
+| `a96149a` | all-fail sweep no longer fitted as a sawtooth — reports **ALL PADS FAIL, NO BAND EXISTS** | your R37 finding; no run owed |
+| `cb611b9` | P62 header wording | none |
+| `260fe38` | `freeClusterChain`'s second loop cap could **never fire**; removed | **RUN 2** |
+| `dd1f8f6`, `e131872` | four fault-injection hooks under `SD_INCLUDE_TEST_HOOKS` | **RUN 1** + **RUN 2** |
+| `84184d9` | capture vehicle de-gated — no `DEBUG`, no `INSTRUMENT`, `hp` derived from `getSPIFrequency()` | **RUNS 3 + 4** |
+| `1a4ea4d` | busy period measured in sysclks; self-invalidates to `-1` past the `GETCT` ceiling | **RUN 5** + **RUN 2** |
+| `d049d2f` | documented counts + `release.yml` suite list | none |
+| `79501a3` | busy profiler prints `GETCT` beside `GETMS` | **RUN 5** |
+
+**3. Answers to everything your R37 hand-back raised** — none of it was dropped:
+
+- **Item 3 / `tx_wypin_early` fails all 29 pads as SHIFTED-LATE.** Accepted exactly as you
+  read it. Recorded as punch **(r)**; the losing arm is dead and needs no further runs.
+  ⭐ Your reading of the mechanism was the pre-registered one and it stands.
+- **Item 2 / all 29 pads write-fail at hp=5 on a 25 MHz card.** Accepted as **not an
+  answer** to its question, for the reason you gave — 35 MHz asked of a card whose CSD
+  declares 25 is out of envelope, and `WRITE-FAIL` is a different classification from
+  `SHIFTED-LATE`. Punch **(s)**; **needs Stephen and a card swap**, listed at the bottom of
+  this section. Not on this order.
+- **The instrument defect you saw twice.** Fixed in `a96149a` before you asked.
+- **Item 3's two capture views not taken — `SD_bus_capture` has no `TX_WYPIN_EARLY` arm.**
+  Correct call, and it is **not** being added now: #144 and #169 both want to edit that file
+  and are **held** until runs 3/4 are taken, because a source change to the capture vehicle
+  would invalidate the clean-build pair this order exists to produce. It would add mechanism
+  detail and would not change the (r) verdict.
+- **#167, one trustworthy run per power cycle.** Still in force and it is what orders this
+  sheet.
+
+**4. ⛔ What the change invalidated.** Four driver commits (`260fe38`, `dd1f8f6`, `e131872`,
+`1a4ea4d`) touch `src/micro_sd_fat32_fs.spin2`, so the **certification unit restarts from
+zero** — that is RUN 2, and it is why nothing downstream of it is trustworthy until it is
+green. `84184d9` touches only `diagnostic-tests/SD_bus_capture.spin2`, a support vehicle: it
+does **not** restart certification, but it **does** invalidate every capture taken before it
+as a measurement of the shipped driver.
+
+**5. Where to resume.** RUN 1, below. Nothing above this section is live.
+
+---
+
 ## RUN 1 — `SD_RT_guard_limb_tests.spin2` ALONE, long timeout → closes **#149**
 
 ```bash
@@ -5677,3 +5745,39 @@ rather than closure.
 - **Punch (v) + (w) together** — the mounted raw-write refusal and the flattened error code. They
   interact: fixing (v) alone makes guard 1's `E_BAD_CHAIN` unobservable by anybody.
 - **The archived M1 prior** — three captures over four days read 12 in three bins against its lone 10.
+
+---
+
+## ❓ Open questions — CURRENT as of 2026-09-01, session 111
+
+⛔ **These supersede every earlier `Open questions` section in this file; the newest before
+this one dates from 2026-08-30 and sits inside a spent block.** They are stated as
+*questions*, deliberately — `dual-agent-handoff` §9. Aim §5b exploration here.
+
+1. **How long does guard 3's cyclic arm actually take?** 100 001 iterations, wall-clock never
+   observed. RUN 1 answers it and the number is an input to every later estimate.
+2. **What do the five and eight diagnostic Spin2 statements in `readSector`'s S3/S5 windows
+   actually cost?** RUNS 3/4 plus `cap_measure.py --compare` answer it. ⭐ A drop under
+   ~100 samples **refutes** the per-statement model and is the bigger finding.
+3. **Do the phase cells move when the diagnostics are gone?** R2/R3/R10/W3/W6 are
+   pre-registered **IDENTICAL**. If they shift, the **shipped pad values** are in question.
+4. **Do `GETMS` and `GETCT` agree on the same busy bracket, on every sample?** RUN 5. A
+   disagreement beyond the 1 ms floor is a finding, not noise.
+5. **How fast does a `[[CAP-BEGIN]]`→`[[CAP-END]]` export actually emit?** Never measured; the
+   whole no-compression ruling rests on it. Rides along free with RUNS 3/4.
+6. **Does a card-CRC-capable card exist in the catalog at all?** Still open, still unowned.
+
+## THEN HAND BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+⭐ **Write the hand-back before reading anything the container wrote in reply** (§6) — the
+observation record is the one thing that cannot be reconstructed later.
+
+⭐ **Propose, do not run, anything not on this order** (§5b). Complete the five runs first;
+collect anomalies as you go; then offer the derived queue in one message and let Stephen rule.
