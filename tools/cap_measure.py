@@ -687,6 +687,15 @@ def _bit_string(data):
                    for byte in data for shift in range(7, -1, -1))
 
 
+# The position-stamped fixtures, known by construction, so a reference never has to be a file.
+# v1 (idx & $FF) has PERIOD 256 and is BLIND to a half-sector slip; v2 is slip-complete -- no
+# rotation of 1..511 reproduces it. See DOCs/Plans/PUNCH-LIST.md items (p) and (q).
+STAMPS = {
+    "v1": bytes(i & 0xFF for i in range(SECTOR_SIZE)),
+    "v2": bytes((i + (i >> 8)) & 0xFF for i in range(SECTOR_SIZE)),
+}
+
+
 def whole_bit_rotation(wire, reference):
     """How many whole bits `wire` is rotated left relative to `reference`.
 
@@ -1195,7 +1204,17 @@ def m_W5(ctx):
                       "no transition on bit 0 and no reference block: neither "
                       "limb of this measurement could answer")
     if intact:
-        return Result("W5", value, PREREG_BY_ID["W5"].units, AS_REGISTERED,
+        # *** REPORT THE LIMB THAT DECIDED, NOT THE ONE THAT WAS SILENT. ***
+        # `value` is the edge limb's number and the edge limb just said it cannot speak: with
+        # bit 0 undriven it measures a LATER bit's launch against bit 0's clock, so it comes
+        # out negative on a transfer that is provably intact. Printing -206 in the headline
+        # beside "as registered" invites a reader to treat the silent limb's arithmetic as the
+        # finding -- the same mislabelling #147 exists to stop being carried across. The
+        # deciding fact is the payload slip, so that is what the headline carries; the edge
+        # number stays in the detail where its caveat travels with it.
+        detail["edge_limb_value_samples"] = value
+        return Result("W5", detail.get("payload_bit_slip"),
+                      "bits of payload slip (payload limb; edge limb silent)", AS_REGISTERED,
                       detail,
                       "the edge limb was silent on bit 0, but the block arrived "
                       "exactly as intended, so nothing slipped")
@@ -1409,8 +1428,17 @@ def main(argv=None):
 
     reference = None
     if args.reference:
-        with open(args.reference, "rb") as handle:
-            reference = handle.read()
+        # *** THE FIXTURE IS KNOWN BY CONSTRUCTION, SO NAMING IT BEATS SUPPLYING A FILE. ***
+        # W5's and R9's payload limb compares the wire against what the sector SHOULD hold.
+        # Supply the wrong vintage and the comparison manufactures a slip out of a fixture
+        # change -- which is exactly the mistake the shakeout's cross-check hit on 2026-09-01,
+        # one tool over. A file argument invites it; a named stamp cannot be mistyped into a
+        # plausible-but-wrong 512 bytes.
+        if args.reference in STAMPS:
+            reference = STAMPS[args.reference]
+        else:
+            with open(args.reference, "rb") as handle:
+                reference = handle.read()
         if len(reference) != SECTOR_SIZE:
             print("  REFUSED: reference block is %d bytes, expected %d"
                   % (len(reference), SECTOR_SIZE), file=sys.stderr)
