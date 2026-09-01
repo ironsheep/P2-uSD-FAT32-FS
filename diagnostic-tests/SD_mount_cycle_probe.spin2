@@ -1,0 +1,114 @@
+{Spin2_v49}
+'' =================================================================================================
+''
+''   File....... SD_mount_cycle_probe.spin2
+''   Purpose.... Minimal reproducer for the mount-state-transition stall
+''   Author..... Iron Sheep Productions, LLC
+''
+'' =================================================================================================
+''
+''   WHY THIS EXISTS. On 2026-08-31/09-01 SD_RT_mount_tests failed 8 of 9 runs across two power
+''   cycles, and experiment 1b proved it is NOT card state: three cycles from a VERIFIED-CLEAN card
+''   failed 3 for 3, and two of them left the card clean afterwards.
+''
+''   *** EVERY OBSERVED STALL POINT IS A MOUNT-STATE TRANSITION. *** Mapping the stall test numbers
+''   to the suite: #19 and #23 are both unmount() inside the repeated mount/unmount cycle block, and
+''   #39 sits in the RAW-mode block immediately after initCardOnly(). Eight of eight failures are at
+''   unmount or re-init. NOT ONE is in a data-path test -- and in the same sessions multiblock ran
+''   10/10 and fsck/audit ran 7-for-7, both of which mount ONCE.
+''
+''   The one pass in nine was the FIRST LOAD AFTER A POWER CYCLE, twice over. So the first
+''   initialisation from a true power-on state works and later ones do not.
+''
+''   This probe strips everything else away: no corruption, no file I/O, no fixtures. Just mount
+''   state transitions, counted, with progress printed BEFORE each call so a hang is attributable to
+''   the operation that never returned rather than to the one after it.
+''
+''   Usage: ./run_test.sh ../diagnostic-tests/SD_mount_cycle_probe.spin2 -t 180
+''
+'' =================================================================================================
+
+CON
+    _CLKFREQ = 350_000_000
+
+    SD_CS = 60, SD_MOSI = 59, SD_MISO = 58, SD_SCK = 61
+
+    CYCLES  = 12                        ' mount_tests reached its stall within 3 cycles; 12 is headroom
+
+#pragma exportdef SD_INCLUDE_ALL
+
+OBJ
+    sd : "micro_sd_fat32_fs"
+
+PUB go() | cycle, status, freeK
+
+'' PHASE A -- mount/unmount cycles. Tests #19 and #23 both stalled on unmount().
+
+    debug(" ")
+    debug("=== SD mount-cycle probe ===")
+    debug("PHASE A: mount/unmount x ", udec_(CYCLES))
+
+    repeat cycle from 1 to CYCLES
+        debug("A", udec_(cycle), " mount...")
+        status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        if status < 0
+            debug("A", udec_(cycle), " MOUNT FAILED status=", sdec_(status))
+            quit
+        ' Touch the volume so the mount is real work and not just a state flag.
+        freeK := sd.freeSpace() / 1024
+        debug("A", udec_(cycle), " mounted, free=", udec_(freeK), "K, unmount...")
+        status := sd.unmount()
+        if status < 0
+            debug("A", udec_(cycle), " UNMOUNT FAILED status=", sdec_(status))
+            quit
+        debug("A", udec_(cycle), " ok")
+
+'' PHASE B -- initCardOnly/unmount cycles. Test #39 sits in the RAW block just after initCardOnly().
+
+    debug(" ")
+    debug("PHASE B: initCardOnly/unmount x ", udec_(CYCLES))
+
+    repeat cycle from 1 to CYCLES
+        debug("B", udec_(cycle), " initCardOnly...")
+        status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        if status < 0
+            debug("B", udec_(cycle), " INIT FAILED status=", sdec_(status))
+            quit
+        debug("B", udec_(cycle), " raw ok, unmount...")
+        status := sd.unmount()
+        if status < 0
+            debug("B", udec_(cycle), " UNMOUNT FAILED status=", sdec_(status))
+            quit
+        debug("B", udec_(cycle), " ok")
+
+'' PHASE C -- alternating, because the suite alternates and neither phase alone may reproduce it.
+
+    debug(" ")
+    debug("PHASE C: alternating mount / initCardOnly x ", udec_(CYCLES))
+
+    repeat cycle from 1 to CYCLES
+        debug("C", udec_(cycle), " mount...")
+        status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        if status < 0
+            debug("C", udec_(cycle), " MOUNT FAILED status=", sdec_(status))
+            quit
+        debug("C", udec_(cycle), " unmount...")
+        status := sd.unmount()
+        if status < 0
+            debug("C", udec_(cycle), " UNMOUNT FAILED status=", sdec_(status))
+            quit
+        debug("C", udec_(cycle), " initCardOnly...")
+        status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+        if status < 0
+            debug("C", udec_(cycle), " INIT FAILED status=", sdec_(status))
+            quit
+        debug("C", udec_(cycle), " unmount...")
+        status := sd.unmount()
+        if status < 0
+            debug("C", udec_(cycle), " UNMOUNT FAILED status=", sdec_(status))
+            quit
+        debug("C", udec_(cycle), " ok")
+
+    debug(" ")
+    debug("=== probe complete -- all phases finished ===")
+    debug("END_SESSION")
