@@ -66,6 +66,8 @@ number that quietly means something else.
 Run:  python3 tools/cap_measure.py capture.cap
       python3 tools/cap_measure.py capture.cap --reference sector.bin
       python3 tools/cap_measure.py --preregistration        # the table alone
+      python3 tools/cap_measure.py --compare A.cap B.cap [--reference v2]
+                                                            # baseline vs comparison
 """
 
 import argparse
@@ -1343,6 +1345,299 @@ def check_relations(results):
 
 
 # ---------------------------------------------------------------------------
+# Two-capture comparison ("--compare")
+#
+# WHY THIS EXISTS: a bench run captures the SAME transaction on TWO driver
+# builds and the finding is the DELTA, not either report read alone. This
+# section encodes the pre-registration written into
+# DOCs/Plans/ROUND-16-RUN-SHEET.md, "Container hand-off -- 2026-09-01, session
+# 110", VERBATIM and BEFORE any such run happened. It is layered ON TOP OF the
+# 26-row PREREGISTRATION above, never folded into it: editing a registered
+# PreReg entry after its data has been seen is the one thing this project's
+# discipline exists to prevent, and this comparison's own expectations did not
+# exist when the 26 single-capture rows were written.
+# ---------------------------------------------------------------------------
+
+# Header fields that make two captures THE SAME TRANSACTION on the wire. A
+# mismatch on any of these means the delta between the two runs would be
+# confounded by something other than the driver build under test, so the
+# comparison is REFUSED outright rather than footnoted:
+#   sysclk, hp, spihz -- change every sample-to-time conversion and every
+#     phase-cell expectation; a delta measured at two different clock rates is
+#     not a delta at all.
+#   psn               -- a different physical card is different silicon with
+#     different timing; this is the exact confound the run sheet names as
+#     having already happened once ("one cross-check confounded by comparing
+#     two captures that carried different fixtures").
+#   sector            -- a different LBA can land on a different alignment.
+#   arm               -- stands in for "transaction kind": PROBE_STAMPED
+#     (read) and WRITE_CAPTURE (write) are different protocol shapes end to
+#     end, not a parameter of one shape, so it belongs with the others.
+REQUIRED_HEADER_FIELDS = ("sysclk", "hp", "spihz", "psn", "sector", "arm")
+
+# Fields worth SURFACING when they differ -- they describe provenance and
+# environment rather than the transaction on the wire -- but a mismatch here
+# does not block the comparison. `host_tree` is listed first on purpose: of
+# every field in the captures this tool has actually seen, it is the one that
+# distinguishes a "clean vehicle" build from an "instrumented vehicle" build,
+# which is exactly the axis this comparison exists to report on.
+INFORMATIONAL_HEADER_FIELDS = ("host_tree", "host_tree_clean", "driver",
+                               "gates", "fixture", "extracted_utc", "stage",
+                               "guard", "capseq", "capver")
+
+# ⛔ Phase cells the run sheet pre-registers as IDENTICAL between the two
+# builds: the diagnostic statements execute BEFORE the burst, and alignment is
+# a WAITX measured from the SCK start, so the whole burst is predicted to
+# shift together and RELATIVE phase should not move. A non-zero delta on any
+# of these is the loudest line this report can print -- it puts the driver's
+# shipped phase pad values in question.
+PHASE_IDENTICAL_IDS = ("R2", "R3", "R10", "W3", "W6")
+
+# R6 and R12: the statement-cost rows. Each entry states the predicted DROP
+# (baseline minus comparison, i.e. samples removed by the clean build) as a
+# band, and the threshold under which the drop is not a near-miss but the
+# REFUTING outcome -- meaning the diagnostic statements are not what dominates
+# that window and the 3x-over-band reading has a different cause entirely.
+# ⛔ THE DROP BAND IS OPT-IN, AND THAT IS NOT TIMIDITY -- IT IS THE ONLY HONEST
+# DEFAULT. This band is registered for ONE specific comparison: an instrumented
+# baseline against a build with the thirteen diagnostic statements removed.
+# Applied to any OTHER pair it manufactures a headline. Two same-build captures
+# have a drop of ~0, which is under refute_below, so the tool would announce
+# "the statements are NOT what dominates this window" -- a major finding -- from
+# a comparison that cannot speak to it at all.
+#
+# Nothing in a .cap can auto-detect which comparison this is: the header records
+# no compiled feature set (SD-CAP-FORMAT.md reserves that field and says why it
+# is hard). So the CALLER must assert it, with --debug-removed. Without that
+# flag R6 and R12 are compared as ordinary numeric rows and no verdict is drawn.
+#
+# This project has already shipped one instrument that fitted a shape to data
+# that could not carry it and nominated a pad that had failed. Same class.
+COMPARE_DROP_PREREG = {
+    "R6": {"drop_lo": 200, "drop_hi": 600, "refute_below": 100,
+           "why": "five diagnostic statements sit in R6's window "
+                  "(readSector S3, micro_sd_fat32_fs.spin2:10070-10076)"},
+    "R12": {"drop_lo": 320, "drop_hi": 960, "refute_below": 100,
+            "why": "eight diagnostic statements sit in R12's window "
+                   "(readSector S5, micro_sd_fat32_fs.spin2:10127-10136)"},
+}
+
+CMP_NOT_AVAILABLE = "not available -- missing or unmeasurable on one side"
+CMP_NO_CHANGE = "no change"
+CMP_CHANGED = "changed"
+CMP_PHASE_IDENTICAL = "phase identical, as predicted"
+CMP_PHASE_ALARM = "⛔ PHASE ALARM -- moved, was pre-registered IDENTICAL"
+CMP_DROP_AS_PREDICTED = "drop as predicted"
+CMP_DROP_REFUTING = "⛔⛔ REFUTING -- drop far smaller than predicted"
+CMP_DROP_SMALL = "drop smaller than predicted band (not the refuting outcome)"
+CMP_DROP_LARGE = "drop larger than predicted band"
+CMP_DROP_GREW = "⛔⛔ REFUTING -- comparison GREW instead of dropping"
+
+
+class CompareResult(object):
+    """One row's comparison: both readings, the delta if one is meaningful,
+    and the comparison verdict -- which is a DIFFERENT axis from either
+    single-capture verdict (AS_REGISTERED/DEPARTURE/etc, held separately as
+    verdict_a/verdict_b)."""
+
+    def __init__(self, ident, units, value_a, value_b, verdict_a, verdict_b,
+                 kind, available, delta=None, note="", alarm=False):
+        self.id = ident
+        self.units = units
+        self.value_a = value_a
+        self.value_b = value_b
+        self.verdict_a = verdict_a
+        self.verdict_b = verdict_b
+        self.kind = kind
+        self.available = available
+        self.delta = delta
+        self.note = note
+        self.alarm = alarm
+        self.verdict = CMP_NOT_AVAILABLE if not available else None
+
+    def as_dict(self):
+        return {"id": self.id, "units": self.units,
+                "baseline_value": self.value_a,
+                "comparison_value": self.value_b,
+                "baseline_verdict": self.verdict_a,
+                "comparison_verdict": self.verdict_b,
+                "kind": self.kind, "available": self.available,
+                "delta": self.delta, "note": self.note, "alarm": self.alarm,
+                "verdict": self.verdict}
+
+
+def _value_kind(value, units):
+    """Classify a Result's value so the delta is honest rather than forced.
+
+    bool first (bool IS an int in Python, and a subtraction of two booleans is
+    nonsense, not a delta); rows whose units name a token are categorical even
+    though the underlying value is an int (W9's 0x05/0x0B/0x0D is a code, not
+    a magnitude); everything else numeric falls through to arithmetic.
+    """
+    if isinstance(value, bool):
+        return "bool"
+    if units and "token" in units.lower():
+        return "categorical"
+    if isinstance(value, (int, float)):
+        return "numeric"
+    return "categorical"
+
+
+def compare_headers(cap_a, cap_b):
+    """Required fields must match exactly or the comparison is refused.
+
+    Returns (ok, mismatches, informational). `mismatches` covers
+    REQUIRED_HEADER_FIELDS -- any entry means REFUSE. `informational` covers
+    INFORMATIONAL_HEADER_FIELDS -- reported, never blocking.
+    """
+    mismatches = []
+    for field in REQUIRED_HEADER_FIELDS:
+        va, vb = cap_a.header.get(field), cap_b.header.get(field)
+        if va != vb:
+            mismatches.append("%s: baseline=%r comparison=%r" % (field, va, vb))
+    informational = []
+    for field in INFORMATIONAL_HEADER_FIELDS:
+        va, vb = cap_a.header.get(field), cap_b.header.get(field)
+        if va != vb:
+            informational.append("%s: baseline=%r comparison=%r" % (field, va, vb))
+    return (len(mismatches) == 0, mismatches, informational)
+
+
+def compare_results(results_a, results_b, drop_band_applies=False):
+    """Pair every measured row by id and classify baseline vs comparison.
+
+    ⛔ A row that is NO_DATA / NOT_MEASURABLE / EXCLUDED (value is None) on
+    EITHER side is reported as not available for comparison -- never as a
+    zero delta and never by carrying the other side's number across.
+    """
+    by_a = dict((r.id, r) for r in results_a)
+    by_b = dict((r.id, r) for r in results_b)
+    out = []
+    order = [row.id for row in PREREGISTRATION if not row.excluded]
+    for ident in order:
+        a, b = by_a.get(ident), by_b.get(ident)
+        units = (a.units if a and a.units else None) \
+            or (b.units if b and b.units else None) or PREREG_BY_ID[ident].units
+
+        if a is None or b is None or a.value is None or b.value is None:
+            out.append(CompareResult(
+                ident, units, a.value if a else None, b.value if b else None,
+                a.verdict if a else NO_DATA, b.verdict if b else NO_DATA,
+                kind="n/a", available=False,
+                note="one side has no measurable value for this row"))
+            continue
+
+        kind = _value_kind(a.value, units)
+        if kind == "numeric":
+            delta = b.value - a.value          # comparison - baseline
+            verdict = CMP_NO_CHANGE if delta == 0 else CMP_CHANGED
+        else:
+            delta = None
+            verdict = CMP_NO_CHANGE if a.value == b.value else CMP_CHANGED
+        note = ""
+        alarm = False
+
+        if ident in PHASE_IDENTICAL_IDS:
+            if kind != "numeric":
+                verdict = INCONCLUSIVE
+                note = ("phase cell is not numeric in this capture; identity "
+                        "cannot be judged")
+            elif delta == 0:
+                verdict = CMP_PHASE_IDENTICAL
+            else:
+                verdict = CMP_PHASE_ALARM
+                alarm = True
+                note = ("pre-registered IDENTICAL (run sheet 2b) -- this "
+                        "delta puts the shipped phase pad values in question")
+
+        elif drop_band_applies and ident in COMPARE_DROP_PREREG and kind == "numeric":
+            band = COMPARE_DROP_PREREG[ident]
+            drop = a.value - b.value            # baseline - comparison
+            if drop < 0:
+                verdict = CMP_DROP_GREW
+                alarm = True
+                note = ("comparison grew by %s samples instead of dropping "
+                        "-- %s is NOT what dominates this window"
+                        % (-drop, band["why"]))
+            elif drop < band["refute_below"]:
+                verdict = CMP_DROP_REFUTING
+                alarm = True
+                note = ("drop of %s samples is under the %s-sample refute "
+                        "threshold (run sheet 2a) -- %s is NOT what dominates "
+                        "this window" % (drop, band["refute_below"], band["why"]))
+            elif drop < band["drop_lo"]:
+                verdict = CMP_DROP_SMALL
+                note = ("drop of %s is under the predicted band %s-%s"
+                        % (drop, band["drop_lo"], band["drop_hi"]))
+            elif drop <= band["drop_hi"]:
+                verdict = CMP_DROP_AS_PREDICTED
+            else:
+                verdict = CMP_DROP_LARGE
+                note = ("drop of %s exceeds the predicted band %s-%s"
+                        % (drop, band["drop_lo"], band["drop_hi"]))
+
+        result = CompareResult(ident, units, a.value, b.value, a.verdict,
+                               b.verdict, kind, True, delta, note, alarm)
+        result.verdict = verdict
+        out.append(result)
+    return out
+
+
+def report_compare(cap_a, cap_b, header_ok, mismatches, informational, rows,
+                   stream=sys.stdout):
+    print("comparison -- baseline vs comparison", file=stream)
+    print("  baseline:   %s" % cap_a.path, file=stream)
+    print("  comparison: %s" % cap_b.path, file=stream)
+    print("", file=stream)
+
+    if not header_ok:
+        print("  ⛔ REFUSED -- these captures are not comparable:", file=stream)
+        for m in mismatches:
+            print("      %s" % m, file=stream)
+        print("", file=stream)
+        return
+
+    print("  required header fields match: %s" % ", ".join(REQUIRED_HEADER_FIELDS),
+          file=stream)
+    if informational:
+        print("  other header differences (informational, not blocking):",
+              file=stream)
+        for m in informational:
+            print("      %s" % m, file=stream)
+    else:
+        print("  no other header differences noted", file=stream)
+    print("", file=stream)
+    print("  delta = comparison - baseline, numeric rows only", file=stream)
+    print("", file=stream)
+
+    alarms = [r for r in rows if r.alarm]
+    if alarms:
+        print("  " + "⛔" * 3 + " %d row(s) departed from the comparison "
+              "pre-registration " % len(alarms) + "⛔" * 3, file=stream)
+        for r in alarms:
+            print("    %-4s  %s" % (r.id, r.verdict), file=stream)
+            if r.note:
+                print("          %s" % r.note, file=stream)
+        print("", file=stream)
+
+    for r in rows:
+        va = "--" if r.value_a is None else r.value_a
+        vb = "--" if r.value_b is None else r.value_b
+        delta = "--" if r.delta is None else r.delta
+        print("  %-4s baseline=%-14s comparison=%-14s delta=%-10s %s"
+              % (r.id, va, vb, delta, r.verdict), file=stream)
+        if r.note and r not in alarms:
+            print("       %s" % r.note, file=stream)
+        print("", file=stream)
+
+    tally = {}
+    for r in rows:
+        tally[r.verdict] = tally.get(r.verdict, 0) + 1
+    print("  " + ", ".join("%d %s" % (n, v) for v, n in sorted(tally.items())),
+          file=stream)
+
+
+# ---------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------
 def print_preregistration(stream=sys.stdout):
@@ -1405,11 +1700,38 @@ def report(results, ctx, relations, stream=sys.stdout, verbose=False):
           file=stream)
 
 
+def _load_reference(name):
+    """*** THE FIXTURE IS KNOWN BY CONSTRUCTION, SO NAMING IT BEATS SUPPLYING A FILE. ***
+
+    W5's and R9's payload limb compares the wire against what the sector SHOULD hold.
+    Supply the wrong vintage and the comparison manufactures a slip out of a fixture
+    change -- which is exactly the mistake the shakeout's cross-check hit on 2026-09-01,
+    one tool over. A file argument invites it; a named stamp cannot be mistyped into a
+    plausible-but-wrong 512 bytes.
+    """
+    if name in STAMPS:
+        return STAMPS[name]
+    with open(name, "rb") as handle:
+        return handle.read()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Take the twenty-six edge measurements over a .cap capture. "
                     "Every one carries its pre-registration.")
     parser.add_argument("capture", nargs="?", help="a verified .cap file")
+    parser.add_argument("--debug-removed", action="store_true",
+                        help="assert that BASELINE is an instrumented build and "
+                             "COMPARISON has the thirteen diagnostic statements "
+                             "removed. ONLY with this does the R6/R12 drop band "
+                             "apply -- without it those rows are compared as "
+                             "ordinary numbers and no verdict is drawn. Nothing "
+                             "in a .cap identifies its build, so this cannot be "
+                             "detected and must be asserted.")
+    parser.add_argument("--compare", nargs=2, metavar=("BASELINE", "COMPARISON"),
+                        help="run the 26 measurements over two captures and "
+                             "report per-row baseline value, comparison "
+                             "value, delta, and verdict")
     parser.add_argument("--reference", help="the 512-byte block the transfer "
                                             "should have carried, for the "
                                             "payload limb of R9 and W5")
@@ -1423,22 +1745,61 @@ def main(argv=None):
     if args.preregistration:
         print_preregistration()
         return 0
+
+    if args.compare:
+        if args.capture:
+            parser.error("--compare takes its own two captures; do not also "
+                         "pass a positional capture")
+        reference = None
+        if args.reference:
+            reference = _load_reference(args.reference)
+            if len(reference) != SECTOR_SIZE:
+                print("  REFUSED: reference block is %d bytes, expected %d"
+                      % (len(reference), SECTOR_SIZE), file=sys.stderr)
+                return 2
+
+        baseline_path, comparison_path = args.compare
+        try:
+            cap_a = cap_decode.decode_file(baseline_path)
+            cap_b = cap_decode.decode_file(comparison_path)
+        except cap_decode.DecodeError as exc:
+            print("  REFUSED: %s" % exc, file=sys.stderr)
+            return 2
+
+        header_ok, mismatches, informational = compare_headers(
+            cap_a.capture, cap_b.capture)
+        rows = []
+        if header_ok:
+            results_a, _ = measure(cap_a, reference)
+            results_b, _ = measure(cap_b, reference)
+            rows = compare_results(results_a, results_b, args.debug_removed)
+
+        if args.json:
+            print(json.dumps({
+                "baseline": baseline_path,
+                "comparison": comparison_path,
+                "header_ok": header_ok,
+                "header_mismatches": mismatches,
+                "header_informational": informational,
+                "rows": [r.as_dict() for r in rows],
+            }, indent=2, default=str))
+        else:
+            report_compare(cap_a.capture, cap_b.capture, header_ok, mismatches,
+                           informational, rows)
+
+        if not header_ok:
+            # ⛔ Not comparable at all -- same REFUSED convention as a bad
+            # reference or an undecodable capture, above.
+            return 2
+        return 1 if any(r.alarm for r in rows) else 0
+
     if not args.capture:
-        parser.error("a capture is required unless --preregistration is given")
+        parser.error("a capture is required unless --preregistration or "
+                     "--compare is given")
 
     reference = None
     if args.reference:
-        # *** THE FIXTURE IS KNOWN BY CONSTRUCTION, SO NAMING IT BEATS SUPPLYING A FILE. ***
-        # W5's and R9's payload limb compares the wire against what the sector SHOULD hold.
-        # Supply the wrong vintage and the comparison manufactures a slip out of a fixture
-        # change -- which is exactly the mistake the shakeout's cross-check hit on 2026-09-01,
-        # one tool over. A file argument invites it; a named stamp cannot be mistyped into a
-        # plausible-but-wrong 512 bytes.
-        if args.reference in STAMPS:
-            reference = STAMPS[args.reference]
-        else:
-            with open(args.reference, "rb") as handle:
-                reference = handle.read()
+        reference = _load_reference(args.reference)
         if len(reference) != SECTOR_SIZE:
             print("  REFUSED: reference block is %d bytes, expected %d"
                   % (len(reference), SECTOR_SIZE), file=sys.stderr)

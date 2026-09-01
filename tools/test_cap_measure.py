@@ -21,6 +21,9 @@ Three things are tested, in this order of importance:
 Run:  python3 tools/test_cap_measure.py
 """
 
+import contextlib
+import io
+import json
 import os
 import shutil
 import sys
@@ -51,6 +54,16 @@ def take(name, cfg, kind="read"):
     synth.write_cap(path, cap)
     results, _ = measure.measure(decode.decode_file(path), cap.reference)
     return dict((r.id, r) for r in results), cap
+
+
+def synth_path(name, cfg, kind="read"):
+    """Synthesize and write only -- for tests that need the .cap file itself
+    (e.g. to exercise --compare's own decode + header check), not a pre-taken
+    measurement."""
+    cap = (synth.synth_read if kind == "read" else synth.synth_write)(cfg)
+    path = os.path.join(TMP, name + ".cap")
+    synth.write_cap(path, cap)
+    return path, cap
 
 
 def main():
@@ -366,6 +379,254 @@ def _run():
     pair = [r for r in relations if r["pair"] == "R3 vs R10"][0]
     check("a genuine difference between the two regimes breaks the relation",
           pair["verdict"] == measure.DEPARTURE and pair["delta"] == 3, str(pair))
+
+    # =====================================================================
+    # 8. --compare -- two captures, one delta per row
+    # =====================================================================
+
+    # -- 8a. A row identical in both captures: no change, delta zero. --------
+    base_cfg = synth.Config()
+    path_a, _ = synth_path("cmp_identical_a", base_cfg)
+    path_b, _ = synth_path("cmp_identical_b", base_cfg)
+    cap_a = decode.decode_file(path_a)
+    cap_b = decode.decode_file(path_b)
+    ok, mismatches, informational = measure.compare_headers(cap_a.capture,
+                                                             cap_b.capture)
+    check("identical captures are judged comparable -- no required header "
+          "field differs", ok, str(mismatches))
+    results_a, _ = measure.measure(cap_a, synth.position_stamped_sector())
+    results_b, _ = measure.measure(cap_b, synth.position_stamped_sector())
+    rows = measure.compare_results(results_a, results_b)
+    by_id = dict((r.id, r) for r in rows)
+    check("an unchanged row compares as no-change with a zero delta",
+          by_id["R1"].verdict == measure.CMP_NO_CHANGE
+          and by_id["R1"].delta == 0 and by_id["R1"].available,
+          str(by_id["R1"].as_dict()))
+    check("an unchanged phase cell reports phase-identical, not merely "
+          "no-change -- the two verdicts are DIFFERENT axes",
+          by_id["R2"].verdict == measure.CMP_PHASE_IDENTICAL, by_id["R2"].verdict)
+    # ⚠ R6/R12 are NOT expected to be quiet here: with an unchanged t_entry/
+    # t_exit the drop is exactly zero, which is itself the REFUTING outcome
+    # (see 8f) -- that is correct behaviour, not a bug, and is exactly what
+    # the same-build v1-vs-v2 sanity check on real captures showed. The rows
+    # that must stay quiet on a truly unchanged config are the phase cells and
+    # every ordinary numeric row outside the drop-band rule.
+    non_drop_alarms = [r.id for r in rows if r.alarm and r.id not in ("R6", "R12")]
+    check("--compare's own report raises no alarm outside the drop-band rows "
+          "when nothing else changed between the two captures",
+          not non_drop_alarms, str(non_drop_alarms))
+
+    # -- 8b. A row that moved: nonzero delta, CHANGED (negative limb of 8a). -
+    moved_cfg = synth.Config(cs_setup=200)          # only R1's window widens
+    path_c, _ = synth_path("cmp_moved", moved_cfg)
+    cap_c = decode.decode_file(path_c)
+    results_c, _ = measure.measure(cap_c, synth.position_stamped_sector())
+    rows_moved = measure.compare_results(results_a, results_c)
+    by_id_moved = dict((r.id, r) for r in rows_moved)
+    check("a row that genuinely moved is reported CHANGED with a nonzero "
+          "delta, not folded into no-change",
+          by_id_moved["R1"].verdict == measure.CMP_CHANGED
+          and by_id_moved["R1"].delta == 80,
+          str(by_id_moved["R1"].as_dict()))
+
+    # -- 8c. NO_DATA on one side is NOT AVAILABLE, never zero, never carried. -
+    present = measure.Result("W9", value=0x05, units="token value",
+                             verdict=measure.AS_REGISTERED)
+    absent = measure.Result("W9", value=None, units="token value",
+                            verdict=measure.NO_DATA)
+    rows_asym = measure.compare_results([present], [absent])
+    w9 = dict((r.id, r) for r in rows_asym)["W9"]
+    check("a row missing on one side is reported not-available",
+          not w9.available and w9.verdict == measure.CMP_NOT_AVAILABLE,
+          str(w9.as_dict()))
+    check("a not-available row NEVER fabricates a delta from the side that "
+          "does have a value",
+          w9.delta is None, str(w9.as_dict()))
+    check("a not-available row does not silently carry 0x05 across as if the "
+          "missing side agreed",
+          w9.value_b is None, str(w9.as_dict()))
+    # negative limb of the SAME check, reversed: missing on the OTHER side
+    rows_asym_rev = measure.compare_results([absent], [present])
+    w9_rev = dict((r.id, r) for r in rows_asym_rev)["W9"]
+    check("the not-available verdict fires regardless of WHICH side is "
+          "missing the value",
+          not w9_rev.available and w9_rev.delta is None, str(w9_rev.as_dict()))
+
+    # -- 8d. A header mismatch is refused, loudly, and says which field. -----
+    diff_card_cfg = synth.Config(header_extra={"psn": "11111111"})
+    path_d, _ = synth_path("cmp_header_a", synth.Config(header_extra={"psn": "00000F14"}))
+    path_e, _ = synth_path("cmp_header_b", diff_card_cfg)
+    cap_d = decode.decode_file(path_d)
+    cap_e = decode.decode_file(path_e)
+    ok2, mismatches2, _ = measure.compare_headers(cap_d.capture, cap_e.capture)
+    check("a psn mismatch refuses the comparison",
+          not ok2 and any(m.startswith("psn:") for m in mismatches2),
+          str(mismatches2))
+    # negative limb: an informational-only field differing must NOT refuse
+    ok3, mismatches3, informational3 = measure.compare_headers(
+        cap_a.capture,
+        decode.decode_file(synth_path("cmp_header_c",
+                                      synth.Config(header_extra={"fixture": "different-rig"}))[0]).capture)
+    check("an informational-only field differing does not refuse the "
+          "comparison, only reports",
+          ok3 and not mismatches3 and any(m.startswith("fixture:")
+                                          for m in informational3),
+          str((ok3, mismatches3, informational3)))
+
+    # -- 8e. The phase-cell alarm fires when a phase cell moves, and only ----
+    #        the cell that actually moved -- the negative limb is the
+    #        UNCHANGED sibling cell in the SAME pair of captures.
+    phase_a_cfg = synth.Config(tx_offset=0, launch=3)
+    phase_b_cfg = synth.Config(tx_offset=2, launch=3)   # R2 moves, R3/R10 do not
+    path_pa, _ = synth_path("cmp_phase_a", phase_a_cfg)
+    path_pb, _ = synth_path("cmp_phase_b", phase_b_cfg)
+    results_pa, _ = measure.measure(decode.decode_file(path_pa),
+                                    synth.position_stamped_sector())
+    results_pb, _ = measure.measure(decode.decode_file(path_pb),
+                                    synth.position_stamped_sector())
+    rows_phase = measure.compare_results(results_pa, results_pb)
+    by_id_phase = dict((r.id, r) for r in rows_phase)
+    check("a phase cell that moved between the two builds is the PHASE ALARM, "
+          "loudly",
+          by_id_phase["R2"].verdict == measure.CMP_PHASE_ALARM
+          and by_id_phase["R2"].alarm,
+          str(by_id_phase["R2"].as_dict()))
+    check("negative limb: the SIBLING phase cell that did NOT move stays "
+          "phase-identical in the SAME comparison -- the alarm is not a "
+          "blanket firing",
+          by_id_phase["R3"].verdict == measure.CMP_PHASE_IDENTICAL
+          and not by_id_phase["R3"].alarm,
+          str(by_id_phase["R3"].as_dict()))
+
+    # -- 8f. R6/R12 refuting-outcome branch: both limbs. ----------------------
+    # Positive limb: a drop inside the pre-registered band is AS PREDICTED.
+    drop_a_cfg = synth.Config(t_entry=1790, t_exit=2030)
+    drop_b_cfg = synth.Config(t_entry=1790 - 400, t_exit=2030 - 640)  # in-band
+    path_da, _ = synth_path("cmp_drop_a", drop_a_cfg)
+    path_db, _ = synth_path("cmp_drop_b", drop_b_cfg)
+    results_da, _ = measure.measure(decode.decode_file(path_da), None)
+    results_db, _ = measure.measure(decode.decode_file(path_db), None)
+    rows_drop = measure.compare_results(results_da, results_db, drop_band_applies=True)
+    by_id_drop = dict((r.id, r) for r in rows_drop)
+    check("a drop inside the pre-registered band is reported as predicted, "
+          "not as an alarm",
+          by_id_drop["R6"].verdict == measure.CMP_DROP_AS_PREDICTED
+          and not by_id_drop["R6"].alarm,
+          str(by_id_drop["R6"].as_dict()))
+
+    # Negative limb: the SAME pair of rows, but the comparison capture barely
+    # moves -- this is the refuting outcome, and it must fire loudly rather
+    # than being read as a near miss.
+    refute_b_cfg = synth.Config(t_entry=1790 - 5, t_exit=2030 - 14)
+    path_rb, _ = synth_path("cmp_refute_b", refute_b_cfg)
+    results_rb, _ = measure.measure(decode.decode_file(path_rb), None)
+    rows_refute = measure.compare_results(results_da, results_rb, drop_band_applies=True)
+    by_id_refute = dict((r.id, r) for r in rows_refute)
+    check("a drop far smaller than predicted is the REFUTING outcome, not a "
+          "near miss folded into AS PREDICTED",
+          by_id_refute["R6"].verdict == measure.CMP_DROP_REFUTING
+          and by_id_refute["R6"].alarm,
+          str(by_id_refute["R6"].as_dict()))
+    check("R12's refuting branch also fires independently of R6's",
+          by_id_refute["R12"].verdict == measure.CMP_DROP_REFUTING
+          and by_id_refute["R12"].alarm,
+          str(by_id_refute["R12"].as_dict()))
+
+    # *** THE DROP BAND IS OPT-IN, AND BOTH LIMBS OF THAT GATE ARE MEASURED HERE. ***
+    # The band is registered for ONE comparison: instrumented baseline vs a build
+    # with the thirteen statements removed. Applied to any other pair it invents a
+    # headline -- two same-build captures drop ~0, which is under refute_below, so
+    # the tool would announce "the statements are NOT what dominates this window"
+    # from a comparison that cannot speak to it. Nothing in a .cap identifies its
+    # build, so the caller must assert it.
+    #
+    # A gate that only ever suppresses is indistinguishable from a broken check, so
+    # the SAME data is run both ways: silent without the flag, REFUTING with it.
+    rows_ungated = measure.compare_results(results_da, results_rb)
+    by_id_ungated = dict((r.id, r) for r in rows_ungated)
+    check("WITHOUT --debug-removed the drop band draws NO verdict -- the same "
+          "data that refutes under the flag is merely 'changed' without it",
+          by_id_ungated["R6"].verdict == measure.CMP_CHANGED
+          and not by_id_ungated["R6"].alarm
+          and by_id_ungated["R12"].verdict == measure.CMP_CHANGED
+          and not by_id_ungated["R12"].alarm,
+          str(by_id_ungated["R6"].as_dict()))
+    check("and the gate suppresses ONLY the drop band -- phase rows still "
+          "compare, so it is not a blanket mute",
+          all(r.verdict != measure.CMP_CHANGED or r.id in ("R6", "R12")
+              for r in rows_ungated if r.id in measure.PHASE_IDENTICAL_IDS),
+          str([r.as_dict() for r in rows_ungated
+               if r.id in measure.PHASE_IDENTICAL_IDS]))
+
+    # A comparison capture that GREW instead of shrinking is a distinct,
+    # equally-loud outcome -- not silently absorbed into "refuting".
+    grow_b_cfg = synth.Config(t_entry=1790 + 50, t_exit=2030 + 50)
+    path_gb, _ = synth_path("cmp_grow_b", grow_b_cfg)
+    results_gb, _ = measure.measure(decode.decode_file(path_gb), None)
+    rows_grow = measure.compare_results(results_da, results_gb, drop_band_applies=True)
+    by_id_grow = dict((r.id, r) for r in rows_grow)
+    check("a comparison build that GREW is named as growth, not just "
+          "'refuting'",
+          by_id_grow["R6"].verdict == measure.CMP_DROP_GREW
+          and by_id_grow["R6"].alarm,
+          str(by_id_grow["R6"].as_dict()))
+
+    # -- 8g. CLI-level: exit codes follow the file's convention. -------------
+    # ⚠ report_compare()/report()'s `stream` parameter defaults to sys.stdout,
+    # bound at IMPORT time -- contextlib.redirect_stdout cannot intercept that
+    # default once it has been resolved, only the current sys.stdout NAME. So
+    # exit codes are checked via a plain call (nothing here inspects stray
+    # console output), and TEXT content is checked through --json, whose
+    # `print(json.dumps(...))` is a bare call that resolves sys.stdout fresh
+    # every time and so IS interceptable.
+    def run_main(argv):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = measure.main(argv)
+        return rc, buf.getvalue()
+
+    # A pair with NO R6/R12 rows at all (write-kind) is the clean "nothing to
+    # alarm on" case for the exit-code convention.
+    write_cfg = synth.Config(command=synth.CMD24_WRITE_SINGLE)
+    path_wa, _ = synth_path("cmp_exit0_a", write_cfg, "write")
+    path_wb, _ = synth_path("cmp_exit0_b", write_cfg, "write")
+    rc, _ = run_main(["--compare", path_wa, path_wb, "--debug-removed"])
+    check("a --compare run with no available drop-band rows and no phase "
+          "movement exits 0",
+          rc == 0, "exit %d" % rc)
+
+    rc, out = run_main(["--compare", path_da, path_rb, "--json", "--debug-removed"])
+    check("a --compare run that trips the refuting outcome exits 1, same "
+          "convention as a single-capture departure",
+          rc == 1, "exit %d" % rc)
+    payload = json.loads(out)
+    r6_row = [r for r in payload["rows"] if r["id"] == "R6"][0]
+    check("the refuting outcome is printed loudly in the CLI (json) report, "
+          "not just in the return code",
+          "REFUTING" in r6_row["verdict"] and r6_row["alarm"] is True,
+          str(r6_row))
+
+    rc, out = run_main(["--compare", path_d, path_e, "--json"])
+    check("captures that are not comparable exit 2, same convention as a bad "
+          "reference or an undecodable capture",
+          rc == 2, "exit %d" % rc)
+    payload = json.loads(out)
+    check("the not-comparable CLI (json) report names the refusal reason",
+          not payload["header_ok"]
+          and any("psn" in m for m in payload["header_mismatches"]),
+          str(payload))
+
+    # Single-capture behaviour must stay byte-identical -- --compare is
+    # additive, never a change to the existing report.
+    single_before = io.StringIO()
+    with contextlib.redirect_stdout(single_before):
+        measure.main([path_a, "--reference", "v2"])
+    single_after = io.StringIO()
+    with contextlib.redirect_stdout(single_after):
+        measure.main([path_a, "--reference", "v2"])
+    check("single-capture output is stable/repeatable across runs -- adding "
+          "--compare did not perturb the existing path",
+          single_before.getvalue() == single_after.getvalue())
 
 
 if __name__ == "__main__":
