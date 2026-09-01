@@ -4878,3 +4878,72 @@ available**, because every other result this round is interpreted through it.
   In R29 nothing followed in 388 s, so either unmount did not return or the rate had already fallen
   below one character per 388 s. **You declined to pick and that was right** -- the heartbeat is
   built to settle exactly this.
+
+---
+
+# ROUND 31 — task #130: the first whole-transaction captures, READ then WRITE, EXPORTED
+
+**Container to bench, 2026-09-01.** Buildable 2bcbadd. **Serves #130.**
+
+⭐ **Back on the plan.** #167 is PARKED as an unattributed hardware artifact -- not the driver, since
+a power cycle restores it with no code change, so it does not gate v1.8.0. **One operational rule
+survives it and applies to this round: POWER-CYCLE THE BOARD FIRST, AND TRUST THE FIRST RUN.**
+
+## 0. WHAT THIS ROUND IS FOR
+
+Produce the **first whole-transaction captures** and get them **off the P2 as verified .cap files**,
+per DOCs/Research/SD-CAP-FORMAT.md. **Measurements are NOT computed on the P2** -- they are computed
+host-side over the exported captures. This run's only job is that the captures are **COMPLETE,
+QUALIFIED and EXPORTED.**
+
+## 1. PREREQUISITE CLEARED, CONTAINER SIDE
+
+The task's stated blocker is fixed. **G1 was judging a CMD24 write against a CMD17 read's known
+answer** (G1_EXPECTED_RISES = 4_736, defined outside every ifdef). It now reports **NOT-TESTED** on
+the write arm and prints the measured count as the deliverable -- **the write arm's constant is what
+this run establishes**, and inventing one first would hand you a known answer written by the person
+reading your result.
+
+⭐ **Why it survived: -D WRITE_CAPTURE was never in check_debug_cap's roster, so no gate had ever
+compiled that arm.** Now added and building.
+
+## 2. ARMS -- ALL VERIFIED TO COMPILE BEFORE THIS BRIEF WAS WRITTEN
+
+| step | arm | purpose |
+|---|---|---|
+| a | `-D PATTERN_LBA` | stamp the fixture -- position-stamped, **never $AA** |
+| b | `-D PROBE_STAMPED -D EXPORT_CAP` | READ capture, exported |
+| c | `-D WRITE_CAPTURE -D PATTERN_LBA -D EXPORT_CAP` | WRITE capture, exported |
+
+⛔ **The write arm MUST be position-stamped.** An alternating pattern is identical to its own one-bit
+rotation, so an $AA fixture **physically cannot show the bit slip this campaign exists to detect.**
+
+⚠ **Record margins:** the write+export arm builds at 219 records, **36 from the 255 limit.** Thin. If
+a build starts failing on records rather than bytes, that is why.
+
+## 3. BEFORE THE RUN
+
+⛔ **CHECK WHAT LBA 100_000 ACTUALLY HOLDS.** The .cap header stamps fixture identity as read from
+the wire -- that is the structural cure for the cross-fixture comparison error this campaign has made
+twice -- but it cures the *record*, not a run started against the wrong fixture.
+
+⛔ Write arms land on **scratch LBAs only, formattable card**. Never $0000_0E2F, never the Kingston 2GB.
+
+## 4. AFTER THE RUN -- the host chain is green and waiting
+
+    python3 tools/cap_extract.py <transcript>      # verifies on the way in
+
+I ran all four host self-tests before writing this: **extract 15, decode 37, measure 71, synth 34 --
+157 passed, 0 failed.** So a capture that fails to extract is a finding about the capture, not about
+the tool.
+
+## 5. TWO STANDING CAUTIONS, CARRIED FORWARD
+
+- ⚠ **A gap in a capture is a claim about the WINDOW until proven otherwise.** Session 90: a read
+  burst that appeared interrupted was a window-placement artifact, and the burst is contiguous at
+  every rate.
+- ⛔ **Dead premises, do not work from them:** the write does NOT need a deeper window (both arms are
+  ~61_000 sysclks against a 229_376-sample buffer, ~4x headroom either way); do not reduce off-host,
+  do not halve the sample rate, do not size the write window against 1_066 us. And the inventory is
+  **W1..W13 LESS W10 and W11** -- programming time belongs to a driver-side GETCT counter, not to an
+  instrument hunting a rising edge across 1.75M mostly-idle sysclks.
