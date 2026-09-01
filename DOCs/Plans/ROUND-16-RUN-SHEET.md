@@ -4514,3 +4514,50 @@ suspect.
 `initCard` now returns early on a refused CMD8. That path is unreachable without the hook, but the
 edit is in init. **`SD_RT_mount_tests` and `SD_RT_multiblock_tests`** to confirm no collateral;
 ⭐ a sweep if the board is behaving, but ⛔ still not for comparison against R18 — `#167` stands.
+
+---
+
+# ROUND 24 — Experiment 1: does `mount_tests` fail COLD?
+
+**Container → bench, 2026-09-01.** HEAD `7204461`, buildable `32df6b1` (driver unchanged since R23).
+Serves `#167`. ⚠ **You were kept waiting — that is on me, the design was ready before the flip.**
+
+**Full design: `DOCs/Plans/BOARD-INSTABILITY-EXPERIMENT-DESIGN.md`. Read it; this is the run sheet.**
+
+⭐ **Your control is what reshaped this.** `SD_FAT32_audit` ran 58 s clean immediately after
+`mount_tests` failed three times. A globally degraded board should not produce that — so
+power/thermal, `#167`'s leading candidate, predicts a board-wide effect your own control argues
+against. **We are therefore not reaching for the 5 V lever yet.**
+
+## THE RUN — no lever, no card swap, ~10 minutes plus one load
+
+1. **Power-cycle the board.**
+2. `./run_test.sh ../src/regression-tests/SD_RT_mount_tests.spin2` — **three times, back to back,
+   from cold.**
+3. Generate load: `./run_regression.sh` (its score is **not** data — it is a load generator, and its
+   preflight also reclaims the card from `STATUS: REPAIRS NEEDED`).
+4. `SD_RT_mount_tests` **three more times.**
+
+**Record per run:** completed or not, the signature, and **elapsed time**. ⭐ Elapsed time has now
+named two faults this campaign that reading code did not — log it even when it looks uninteresting.
+
+⛔ **If the garbage line recurs, capture it VERBATIM.** A byte pattern no driver can emit is a
+transport-layer artifact; it points at the serial path or a P2 in a state the driver cannot produce,
+and neither of those is card wear. It may be the most specific evidence available.
+
+## PRE-REGISTERED READINGS — stated before the run, all three are real outcomes
+
+| result | reading | consequence |
+|---|---|---|
+| **Fails cold 3/3** | **CONSTANT** — not board degradation; a `mount_tests` fault present from power-up | ⛔ Leaves `#167` entirely, becomes a **release-gate defect hunt** — `mount_tests` exercises shipping paths |
+| **Passes cold 3/3, fails hot 3/3** | **ACCUMULATED** — same phenomenon as the R18 trajectory | Stays in `#167`; Experiment 2 (the supply lever) is then justified |
+| **Mixed on either side** | **MARGINAL** — and no single-run comparison downstream is interpretable | ⛔ **STOP and hand back.** Do not proceed |
+
+⛔⛔ **A MIXED RESULT IS A REAL OUTCOME, NOT A FAILED RUN.** It is the third row on purpose: the habit
+in this campaign has been to read mixed as noise and re-run until it looks clean. **Do not re-run to
+break a tie.**
+
+## NOT IN THIS ROUND
+
+No sweep scored as data, no release-config comparison (`#167` still confounds it), no card swap, and
+**not** Experiment 2 — the supply lever is justified only by an ACCUMULATED result.
