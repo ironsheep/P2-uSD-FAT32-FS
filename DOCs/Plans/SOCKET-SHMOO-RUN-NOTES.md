@@ -25702,3 +25702,114 @@ exists and is verified.
 3. ⚠ **Board healthy for three consecutive runs** — board state only; `#167` stays parked.
 4. ⛔ **`#132` remains blocked on a power cycle**, i.e. on Stephen's return. Its fixture-matched write
    capture is now in hand.
+
+---
+
+# ROUND 37 — session 140, bench. #132: CONTROL PASSES, SHIPPED ORDER VINDICATED, hp=5 ARM OUT OF ENVELOPE
+
+**Bench (executing side).** Custody 2026-09-01T08:52:59Z; brief `8775cdf`, scoped `5933185`
+(driver unchanged). Card `$0000_0F14`, EDGE — **the instrument self-verifies it: `SERIAL
+PSN=$0000_0F14 PNM='ASTC'` on every arm.** Board fresh from Stephen's 08:50Z cycle. **No card swap,
+no power cycle, no stop to ask.**
+
+## 1. ✅ ITEM 1 — B1.1 CONTROL, hp=7, SHIPPED ORDER: PASSES
+
+```
+* pad=4: A=CORRECT  B=CORRECT
+>>> PERIODIC TOOTH -- period 7, residue 1 mod 7, 4 recurrences, NO EXCEPTIONS
+   failing pads: 8 15 22 29
+   hp=7 -- period EQUALS hp -- classic sawtooth
+   SAFE CENTRE = pad 11
+   production pad 4 is clear of the teeth
+```
+
+⭐ **A textbook sawtooth, exactly the campaign's model**, with `rule OFF` as the instrument requires
+for a raw sweep. **The fixture is sound, so items 2 and 3 are interpretable.**
+
+## 2. ⛔⛔ ITEM 2 — hp=5 ARM: EVERY PAD FAILS — AND THE ARM IS OUT OF THE CARD'S ENVELOPE
+
+```
+hp=5 ARM: requested 35_000 kHz, got 35_000 kHz, hp=5
+* pad=2 .. pad=30 : A=WRITE-FAIL  B=WRITE-FAIL      (all 29 pads)
+```
+
+**Not a losing phase — a total write failure at every pad.** The brief pre-registered *"at hp=5 lands
+on pads 4 and 9, with 4 the shipped default"*, i.e. a narrow residue. **That is not what happened.**
+
+⛔⛔ **AND THE REASON MATTERS MORE THAN THE RESULT: THIS CARD DECLARES 25 MHz.** Measured today:
+`L3: CSD claims TRAN_SPEED = 25 MHz`. The hp=5 arm ran it at **35 MHz — 40 % above its declared
+limit.** ⭐ **So the universal write failure is a card driven out of spec, not a phase residue**, and
+`WRITE-FAIL` (the write itself failing) is a different classification from the control's
+`SHIFTED-LATE` (data arriving shifted).
+
+⛔ **THEREFORE THIS ARM CANNOT ANSWER THE QUESTION THE BRIEF ASKED IT.** The brief's driver decision was
+*"if the losing phase is a narrow predictable residue, a per-hp pad table becomes cheap and keeps
+>25 MHz writes working instead of clamping them off — and the clamp must not land before this runs."*
+**A 25 MHz card cannot tell us whether a pad table rescues >25 MHz writes on a card RATED for them.**
+⭐ **What it does establish, narrowly and usefully: on a card declaring 25 MHz, no pad value makes
+35 MHz writes work.** ⛔ **The clamp decision still needs a NEGOTIATING card** — the instrument's own
+header says the high-speed arm *"requires a card that NEGOTIATES"*, and `$0000_0F14` declines.
+
+## 3. ⭐⭐⭐ ITEM 3 — `tx_wypin_early` IS REFUTED ON SILICON; THE SHIPPED ORDER IS VINDICATED
+
+Same card, same hp=7, minutes apart — **only the launch order differs:**
+
+| arm | result |
+|---|---|
+| **shipped** (WYPIN last) | clean sawtooth, **4 teeth**, `pad=4 CORRECT` |
+| **`tx_wypin_early`** | ⛔ **all 29 pads `SHIFTED-LATE`** |
+
+⭐⭐ **SHIFTED-LATE AT EVERY PAD IS EXACTLY THE PRE-REGISTERED MECHANISM:** *"the first SCK rise
+PRECEDES XINIT … the card clocks a zero we never sent."* An extra leading clock shifts every byte
+late regardless of pad — which is what a phase pad cannot fix, and what the data shows.
+
+⭐ **The brief's trap did not spring:** *"if `tx_wypin_early` measures BETTER than shipped, that needs
+explaining before it is believed."* It measures **catastrophically worse**, as predicted. **The shipped
+order's WYPIN-last is correct and now has silicon behind it.**
+
+⚠ **VIEWS 1 AND 3 NOT TAKEN — the instrument does not exist.** Item 3 asked for three independent
+views of the index: content (done, above), edge-count from a capture, and phase from a capture.
+**`SD_bus_capture` has no `TX_WYPIN_EARLY` arm** (`grep` confirms), so the two capture views need a
+source change — a §4.2 stop for the bench. ⛔ **Not attempted, not improvised.** The content view is
+decisive on its own; corroboration remains available when the arm exists.
+
+## 4. ⛔⛔ AN INSTRUMENT DEFECT, SEEN TWICE, THAT COULD SEND A READER TO A FAILING PAD
+
+Both all-fail runs (items 2 and 3) produced the same degenerate verdict block:
+
+```
+>>> PERIODIC TOOTH -- period 1, residue 0 mod 1, 29 recurrences, NO EXCEPTIONS
+   SAFE CENTRE = midway between consecutive teeth = pad 2
+   production pad 4 is ON A TOOTH -- production is on a losing phase
+```
+
+⛔ **When EVERY pad fails, the shape analysis fits a period-1 sawtooth and recommends `SAFE CENTRE =
+pad 2` — a pad that FAILED IN THAT SAME RUN.** A reader acting on that line would move production onto
+a failing pad. **`production pad 4 is ON A TOOTH` is also misleading** — pad 4 is not on a tooth in a
+sawtooth; there is no band at all.
+
+⭐ **The correct output for an all-fail sweep is "ALL PADS FAIL — NO BAND EXISTS", not a fitted
+period-1 tooth.** Seen twice in one round on two different arms, so it is systematic, not a one-off.
+This is the project's own family: **plausible-looking structure fitted to degenerate data.**
+
+## STATE AT HAND-BACK
+
+- **Side: bench.** Tree on **`main`**, scoped `5933185`, scoped clean, nothing staged, **no source
+  edited by this side.**
+- Card `$0000_0F14`, EDGE, self-verified by the instrument on all three arms. Writes went to the
+  instrument's sanctioned scratch sectors only.
+- ⚠ **The board did not collapse** — four clean runs since the 08:50Z cycle. **Board state only;
+  `#167` stays parked.**
+- **Items 1, 2 and 3 all ran. No item was skipped; nothing was left unattempted except the two
+  capture views, which have no instrument.**
+
+## OPEN QUESTIONS
+
+1. ⭐⭐⭐ **`tx_wypin_early` is refuted; shipped WYPIN-last is confirmed on silicon.** Pre-registered
+   mechanism observed exactly.
+2. ⛔⛔ **The clamp decision is NOT settled by item 2.** hp=5 on a 25 MHz card is out of envelope;
+   **it needs a negotiating card rated above 25 MHz.** ⚠ Do not read "all pads fail at hp=5" as
+   "no pad table can work" — the two are different claims.
+3. ⛔ **`SD_tx_phase_shmoo` recommends a failing pad when all pads fail.** Systematic, seen twice.
+4. ⚠ **Item 3's capture views need a `TX_WYPIN_EARLY` arm in `SD_bus_capture`**, which does not exist.
+5. ✅ **Control constant: hp=7 shipped = teeth at 8/15/22/29, period 7, residue 1, safe centre 11.**
