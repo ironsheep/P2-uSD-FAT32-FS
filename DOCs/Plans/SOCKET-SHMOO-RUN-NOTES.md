@@ -25431,3 +25431,107 @@ finding** — but it is a cheap and specific one, and it argues the export corru
    degraded. Argues against a shared cause with `#167`. n=2.
 4. ⭐ **G1 = 4_528 in both runs** — the capture is reproducible; only the transport is not.
 5. ⛔ Option (a) and arm (c) both still available and both deliberately unspent.
+
+---
+
+# ROUND 34 — session 140, bench. ⭐⭐⭐ THE WRITE CAPTURE, AND THE CROSS-CHECK PASSES ON THE FULL BLOCK
+
+**Bench (executing side).** Custody 2026-09-01T05:10:36Z; brief `d29d1f8`, scoped `52b204f`.
+Serves **#130 — the last arm it needed.** Card `$0000_0F14`, EDGE.
+**Board power-cycled by Stephen at 05:12Z; the write capture was the first post-cycle run.**
+
+## 1. ⭐ THE ARM RAN CLEAN AND EXTRACTED FIRST TIME
+
+`-D WRITE_CAPTURE -D PATTERN_LBA -D EXPORT_CAP`, 13 s, **2_390 records,
+`[[CAP-END]] lines=2390 bytes=229376 crc32=176BF152`**, extracted on the **first** attempt —
+`SD_bus_capture_260831-231218.0.cap`, 229_376 bytes. **No re-run needed;** the intermittent stale-CRC
+fault did not appear.
+
+## 2. ⭐⭐ EVERY PRE-REGISTERED ELEMENT DECODED, IN ORDER
+
+| pre-registered | observed |
+|---|---|
+| `kind=write` | ✅ `kind=write` |
+| CMD24, index 24 | ✅ `index=24 ($18)`, `frame=58000186a005` |
+| CRC-7 valid | ✅ `crc7_ok=yes`, expected 5, seen 5 |
+| `arg=100000` | ✅ |
+| `R1=0` | ✅ `r1=0`, `ncr_bytes=1` |
+| `$FE` start-block token | ✅ `token=254 ($FE)` |
+| 512-byte payload | ✅ `length=512`, `head_hex=0001020304050607` |
+| data CRC | ✅ `crc_ok=yes`, expected 16602, seen 16602 |
+| data-response 05 accepted | ✅ `accepted=yes, meaning=accepted, raw=229 ($E5), status=5` |
+| busy period | ✅ `whole_busy_bytes=63 ($3F)` |
+
+**Ten of ten. No surprise, therefore no finding — which is itself the result.**
+
+## 3. ⭐⭐⭐ THE CROSS-CHECK — AND IT IS STRONGER THAN THE BRIEF ASKED FOR
+
+The brief asked that the write payload match R33's read payload on the leading bytes. It does. **But
+the two captures also agree on the DATA CRC:**
+
+| | READ (R33, `223327`) | WRITE (R34, `231218`) |
+|---|---|---|
+| payload length | 512 | 512 |
+| leading bytes | `0001020304050607` | `0001020304050607` |
+| **data CRC** | **`crc_expected=16602, crc_ok=yes`** | **`crc_expected=16602, crc_ok=yes`** |
+
+⭐⭐⭐ **The CRC-16 covers all 512 bytes, and it is identical across two INDEPENDENT bus captures taken
+from opposite directions — one of the write, one of the read.** Leading bytes agree on 8 of 512; the
+CRC agrees on all 512. **What the driver wrote is what the card returned, verified on the wire in both
+directions.** ⛔ **Disagreement here would have been the campaign's most valuable result; agreement is
+the next most valuable, and it is what happened.**
+
+⚠ **A NAMING DEFECT THAT NEARLY LET ME OVERSTATE THIS.** The read decode prints **`sha_hex`** where the
+write decode prints `head_hex` — and `cap_decode.py:603` is `{"length": SECTOR_SIZE, "sha_hex":
+payload[:8].hex()}` against `:646`'s `head_hex`. ⛔ **`sha_hex` is the first EIGHT BYTES wearing the
+name of a digest.** Had I read it as a hash I would have claimed whole-payload agreement from 8 bytes.
+**The real whole-payload evidence is the CRC, not that field.** This project's named family again — a
+value that reads as stronger than it is.
+
+## 4. ⛔ G1: THE FIX LANDED IN THE SUMMARY AND NOT IN THE LEDGER — ONE RUN CONTRADICTS ITSELF
+
+```
+G1 known answer, 4_736 SCK rises per sector read: NOT-TESTED -- WRITE arm, no known answer exists yet
+G1 measured 4_704 SCK rises between CS fall and CS rise; no write-arm expectation yet
+...
+GATE LEDGER:  G1 known answer       : *** FAIL ***
+CAP-H:        gates=G1:FAIL,G2:NA,...
+```
+
+⭐ **The summary is now correct** — NOT-TESTED, with the measured count offered as the deliverable,
+exactly as briefed. ⛔ **The ledger and the machine-readable `CAP-H gates=` field still say FAIL**, and
+a stale line still prints `<<< GATE G1, expected 4_736`. **The field a downstream consumer parses is
+the wrong one.** Fourth scoping miss on this gate in two days, and the first where the run disagrees
+with itself inside one transcript.
+
+⭐ **THE DELIVERABLE THE BRIEF ASKED FOR: the write envelope is 4_704 SCK rises = 588 bytes**
+(read arm: 4_528 = 566 bytes). Recorded so it becomes this arm's constant.
+
+## 5. ⚠ BOTH CAPTURES REPORT A PARTIAL ENVELOPE — A WINDOW CLAIM, PER THE STANDING RULE
+
+Both decodes print `PARSE FAILURE: CS envelope is partial -- the capture window cut it off at
+sample 0`, yet **every field inside decoded correctly in both.** Per the carried-forward rule this is
+**a claim about the WINDOW until proven otherwise**, not about the transaction.
+
+⭐ **BONUS, UNASKED FOR:** the read capture contains a **second envelope** —
+`kind=other, index=13 ($0D)`, `arg=0`, `crc7_ok=yes`, 112 clocks. **That is the post-transfer CMD13**
+this campaign spent Rounds 19–23 on, now visible on the wire.
+
+## STATE AT HAND-BACK
+
+- **Side: bench.** Tree on **`main`**, scoped `52b204f`, scoped clean, nothing staged, **no source
+  edited by this side.**
+- Card `$0000_0F14`, EDGE; LBA 100_000 re-stamped by this arm and read back identical.
+- Artefacts in `TEMP-NO-COMMIT/`: **`…-231218.0.cap` (WRITE, real)**, `…-223327.0.cap` (READ, real),
+  `…-222538.0.cap` (control — arithmetic, not a bus capture).
+- **Arm (c) is done. #130 now has both real captures.**
+
+## OPEN QUESTIONS
+
+1. ⭐⭐⭐ **Write and read agree on the FULL 512-byte block** (identical data CRC 16602) across two
+   independent captures. The fixture round-trip is verified on the wire.
+2. ⛔ **G1's ledger and `CAP-H gates=` still report FAIL on the write arm while the summary says
+   NOT-TESTED** — same run, contradictory outputs, and the machine-readable one is wrong.
+3. ⛔ **`cap_decode.py:603` labels 8 leading bytes `sha_hex`.** Rename or make it a real digest.
+4. ⚠ **Both captures: partial CS envelope, cut at sample 0** — a window claim, unresolved.
+5. ⭐ **Write-arm constant: 4_704 SCK rises (588 bytes).**
