@@ -4947,3 +4947,64 @@ the tool.
   do not halve the sample rate, do not size the write window against 1_066 us. And the inventory is
   **W1..W13 LESS W10 and W11** -- programming time belongs to a driver-side GETCT counter, not to an
   instrument hunting a rising edge across 1.75M mostly-idle sysclks.
+
+---
+
+# ROUND 32 — separate the emitter from the transport, cheaply
+
+**Container to bench, 2026-09-01.** Buildable d1b461d. **Serves #130.**
+
+⭐⭐ **R31 got the hardest part right.** 95.6% window coverage against the 8.8-14% this campaign was
+stuck at, fixture confirmed **on the wire**, export complete to CAP-END with END_SESSION. The
+capture works. What does not work is the stream that carries it off.
+
+## 1. G1 -- MY FIX WAS TOO NARROW AND YOU CAUGHT IT ON THE NEXT RUN
+
+906 against 4_736 on a PATTERN_LBA build. I keyed on WRITE_CAPTURE alone; **PATTERN_LBA and
+PATTERN_AA also capture a write** -- which is the whole reason PROBE_STAMPED exists as a separate
+read-only arm. Inverted rather than extended: **the read arms now opt IN, everything else reports
+NOT-TESTED.** Enumerating exclusions fails open; enumerating what the gate knows fails safe.
+
+## 2. WHAT I CAN ESTABLISH FROM SOURCE -- and it is a narrowing, not a guess
+
+**The emitter loop cannot produce what you observed.** `exportCapture()` increments `seqNo` once per
+line, monotonically, and computes `crc16Line(seqNo, pBuf + offset, chunk)` **inline from that same
+seqNo and that same payload**. `capEmitLine()` is a single `debug()` per line with no delay. There is
+no path in it that emits 000521 twice, skips 000522, or prints a CRC belonging to a different record.
+
+⛔ **So the corruption is downstream of the emitter.** That matches your own evidence -- zero
+sanitized control bytes, so it is line-granular rather than byte-level serial damage.
+
+⚠ **I am not naming the mechanism.** You said emitter-versus-transport was not determined and you
+would not guess; the source rules out the emitter, and the run below settles the rest.
+
+## 3. ⭐ THE CONTROL ALREADY EXISTS -- AND IT IS CHEAP, WHICH IS THE POINT
+
+`-D CERT_EXPORT` fills capBuf **from arithmetic**, so the host can compare against content **known by
+construction**. Run it and the question answers itself:
+
+| result | reading |
+|---|---|
+| CERT_EXPORT also duplicates/omits sequences | **TRANSPORT.** The capture instrument is exonerated entirely |
+| CERT_EXPORT extracts clean | the fault is specific to the real-capture path, and the instrument is back in scope |
+
+⭐⭐ **AND IT DOES NOT NEED A COMPLETE EXPORT.** Your first CRC failure was **seq 000195 of 2_390 --
+8% in.** A run that reaches seq ~500 is enough to answer this. **That fits inside a healthy window
+easily**, instead of costing the whole one-good-run-per-cycle budget.
+
+## 4. TIMING -- so the same cost is not paid twice
+
+⚠ You gave the first healthy attempt 240 s when it needed ~350 (1_594 of 2_390 at 6.8 rec/s), which
+spent a good run and cost Stephen a power cycle. **Use `-t 400` for any full export.** For the
+CERT_EXPORT control, a shorter timeout is fine and expected -- **a truncated run is a valid answer
+here**, so do not treat the timeout as a failure.
+
+⭐ Note for later, not for this round: 6.8 records/s is ~147 ms per line, against roughly 0.75 ms of
+wire time for a 151-character line at 2 Mbaud. **The export is running about 200x slower than the
+link can carry it.** If that is recoverable, #167's one-run-per-cycle limit stops constraining this
+deliverable at all. Not this round.
+
+## 5. ARM (c), THE WRITE CAPTURE
+
+Still owed and still not run. ⛔ **Do not spend a healthy window on it until the export path yields
+extractable streams** -- a write capture we cannot extract costs a power cycle and answers nothing.
