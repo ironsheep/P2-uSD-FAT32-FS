@@ -25345,3 +25345,89 @@ for validating the host pipeline and **nothing else**. The real read capture sti
 3. ✅ **G1's opt-in inversion verified** on a live arm.
 4. ⛔ **The real read capture still does not extract**, and arm (c) remains owed.
 5. ⭐ **`#167` can hit within 3 s of export start** — a sharper constraint than "one run per cycle".
+
+---
+
+# ROUND 33 — session 140, bench. ⭐⭐⭐ THE FIRST REAL `.cap` EXISTS — AND THE FAULT IS INTERMITTENT
+
+**Bench (executing side).** Custody 2026-09-01T04:32:44Z; brief `d8e8115`, scoped `d1b461d`
+(**no source change**). Serves **#130**. Card `$0000_0F14`, EDGE. **No power cycle used.**
+
+## 0. ⛔ THE CONTAINER'S WITHDRAWAL OF MY R32 CONCLUSION IS CORRECT AND I ACCEPT IT
+
+The `CERT_EXPORT` control has **zero adjacent-identical payloads** (arithmetic fill — every chunk
+differs by construction); the real capture has **1_572 of 2_389** (idle bus). The fault manifests
+*only* on adjacent-identical payloads, so **the control had zero opportunities to exhibit it**.
+
+⚠ **I did check a confound before reporting — and I checked the wrong one.** I verified that records,
+duration and rate matched (2_390 in 4.8 s at ~500 rec/s) and declared the comparison valid. **Matching
+throughput is not matching opportunity.** This is the project's own *a check that cannot fail has not
+been verified* rule, and I applied it to two red arms today before missing it in my own control.
+
+## 1. ⭐⭐⭐ THE DISCRIMINATOR ANSWERS — AND IT IS STRONGER THAN "DIFFERENT SEQS"
+
+The pre-registration: *same seqs → deterministic → emitter; different seqs → transport or timing.*
+
+| run | records | stale-CRC seqs | all CRC-dup seqs | sequence anomalies |
+|---|---|---|---|---|
+| **R31** `221628` | 2_390 | 405, 416, 508, 906, 1313, 1708, 1949, 2224, 2288, 2314 | 15 | `1313` twice, `1314` absent |
+| **R33** `223327` | 2_390 | ⭐ **none** | ⭐ **none** | ⭐ **none** |
+
+**Intersection: empty. The second run is completely clean.** ⛔ **Not deterministic, and not merely
+"different sequences" — the fault did not occur at all.** By the brief's own reading that points away
+from a systematic emitter defect and toward transport or timing.
+
+## 2. ⭐⭐⭐ AND THE DELIVERABLE EXISTS
+
+```
+python3 tools/cap_extract.py tools/logs/SD_bus_capture_260831-223327.log
+  wrote SD_bus_capture_260831-223327.0.cap  (229376 bytes, crc32=12B03B24)
+```
+
+**`[[CAP-END]] lines=2390 bytes=229376 crc32=12B03B24`**, header
+`arm=EXPORT_CAP+PROBE_STAMPED driver=1.8.0 sector=100000 psn=00000F14`.
+**This is the first whole-transaction bus capture to reach a verified `.cap` file.** Staged in
+`TEMP-NO-COMMIT/` (untracked) alongside the R32 control.
+
+⚠ **COMPLETE and EXPORTED and EXTRACTED — but not QUALIFIED:** G1 still reads **4_528 of 4_736**.
+And ⭐ **it read 4_528 in BOTH runs** — the capture itself is bit-reproducible even while the export
+stream is not.
+
+## 3. ⚠ THE BOARD-STATE CORRELATION RUNS BACKWARDS — n=2, RECORDED NOT CONCLUDED
+
+| when | which run since the 04:13Z cycle | anomalies |
+|---|---|---|
+| 22:16 | **run 1 — the freshest board** | ⛔ **15** |
+| 22:33 | **run 3 — the most degraded** | ⭐ **0** |
+
+**The corrupted export came from the fresh board and the clean one from the tired board.** ⛔ That is
+the opposite of what a `#167`-driven explanation predicts. **n=2, so this is an observation and not a
+finding** — but it is a cheap and specific one, and it argues the export corruption and `#167` are
+*different* phenomena rather than one.
+
+## 4. WHAT WAS NOT RUN
+
+- **Option (a)** — cert fill pointed at a constant/long-run pattern. **Not run:** (b) answered the
+  question outright, and (a) was offered as optional. ⭐ It remains the right test of *whether identical
+  adjacency alone is sufficient*, with no bus involved — the container's call.
+- **Arm (c)**, the write capture — **not run**, per the brief's standing instruction.
+
+## STATE AT HAND-BACK
+
+- **Side: bench.** Tree on **`main`**, scoped `d1b461d`, scoped clean, nothing staged, **no source
+  edited by this side.**
+- Card `$0000_0F14`, EDGE, untouched; LBA 100_000 still holds the R31 position stamp.
+- **No power cycle used this round.** Both briefed runs completed without collapse.
+- Artefacts: `TEMP-NO-COMMIT/SD_bus_capture_260831-223327.0.cap` (**real capture**) and
+  `…-222538.0.cap` (**control — arithmetic, not a bus capture**).
+
+## OPEN QUESTIONS
+
+1. ⭐⭐⭐ **#130 has its first verified `.cap`.** Complete, exported, extracted; **G1 unqualified at
+   4_528/4_736.**
+2. ⛔ **The export fault is INTERMITTENT — 15 anomalies then 0, same build, same card, 17 minutes
+   apart.** Emitter determinism is refuted by measurement.
+3. ⚠ **The corruption did NOT track board degradation** — it hit the freshest run and spared the most
+   degraded. Argues against a shared cause with `#167`. n=2.
+4. ⭐ **G1 = 4_528 in both runs** — the capture is reproducible; only the transport is not.
+5. ⛔ Option (a) and arm (c) both still available and both deliberately unspent.
