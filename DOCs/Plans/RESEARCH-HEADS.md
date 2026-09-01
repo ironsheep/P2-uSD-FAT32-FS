@@ -471,9 +471,23 @@ statements were compiled into the timing window. **So the comparator rule is: sa
 session, and same compiled feature set — and if the feature set is not recorded, the comparison is
 not safe to make.**
 
+⛔ **And the instrument this head cares most about is named.** `SD_speed_characterize` — the source of
+the catalog's throughput rows — exports **both** `SD_INCLUDE_DEBUG` and `SD_INCLUDE_INSTRUMENT`
+(`:97`, `:99`). `SD_streamer_speed_test` and `SD_frequency_characterize` export `SD_INCLUDE_ALL`, which
+implies `DEBUG`. **So every KB/s figure in the catalog was measured with those thirteen statements
+executing in the read path.** That is not a small correction to chase later: it means the catalog's
+numbers and a shipped driver's numbers are not the same measurement, and the gap has never been sized.
+
 ⚠ The practical test is cheap and worth applying to any number this head publishes: *would this
 figure change if `SD_INCLUDE_DEBUG` were off?* If nobody can answer, the figure is not yet a
 measurement of the shipped driver.
+
+⭐ **The same sweep found something outside this head's scope but worth the cross-reference, because it
+touches shipped configuration rather than a catalog row:** `SD_tx_phase_shmoo`, `SD_hs_align_sweep` and
+`SD_phase_sweep_test` — the sweeps the driver's **phase pad and `align_delay` values come from** — all
+export `SD_INCLUDE_ALL` too, and the sprint plan describes the five S3 statements as sitting *"inside
+the phase window that sets the burst's alignment"*. Tracked at task #168 and punch (u), settled by
+comparing phase cells R2/R3/R10 across the two builds.
 
 Detail and evidence: `DOCs/Research/SD-EDGE-MEASUREMENT-RECORD.md` §4; repair tracked as task #168.
 
