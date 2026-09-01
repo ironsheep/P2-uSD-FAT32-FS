@@ -392,6 +392,11 @@ CON ' card WARNING flags -- things that are WRONG or DEGRADED about this card
   ' Write busy ceiling, one value for every card class. See parseTimeouts() for why
   ' 1000 and not 250, 500 or 30_000; measured against a real card in session 79.
   WRITE_TIMEOUT_MS     = 1_000
+  ' The largest sysclk count a signed LONG can carry. GETCT()'s counter wraps every
+  ' 2^32 sysclks, but the difference is STORED signed, so 2^31 is the honest ceiling.
+  ' Divided by (clkfreq / 1000) it gives the longest interval GETCT can report in ms
+  ' at the current clock -- about 6_135 ms at 350MHz. See waitBusyComplete().
+  GETCT_SAFE_SYSCLKS   = $7FFF_FFFF
   PRE_EDGE_HP_THRESH   = 5
   ALIGN_OFFSET_DEFAULT = 5
   TX_PAD_DEFAULT       = 4
@@ -1173,6 +1178,13 @@ DAT  ' ---- Singleton Control ----
         last_busy_ms                            LONG    0                        ' ms the last write busy period lasted (or the timeout)
         last_busy_polls                         LONG    0                        ' MISO poll count across that period
         last_busy_timed_out                     LONG    0                        ' 1 = the period ended at the ceiling, not by release
+        ' BUSY-DURATION HIGH-RESOLUTION (2026-09-01, task #148). One LONG, ZERO bus
+        ' time -- a GETCT bracket around the SAME poll loop last_busy_ms already
+        ' watches, at sysclk resolution instead of last_busy_ms's 1ms GETMS floor.
+        ' This is W10 (busy onset)/W11 (busy release) from the capture inventory,
+        ' supplied driver-side per tools/cap_measure.py's EXCLUDED note: the driver
+        ' already polls busy, so it can time its own poll and needs no capture.
+        last_busy_ticks                         LONG    0                        ' sysclks the last write busy period lasted (or the timeout)
         ' SKIPPED STATUS CHECKS (2026-08-26). checkCardStatus() is the only
         ' spec-designated check for programming errors (Physical Layer 7.2.4), and it
         ' is SKIPPED on a card flagged CW_CMD13_UNRELIABLE -- after which writeSector()
@@ -3752,6 +3764,42 @@ PUB debugGetLastBusyTimedOut() : timedOut
 '' @returns timedOut - 1 if the period hit the timeout, 0 if the card released
 
   timedOut := last_busy_timed_out
+
+PUB debugGetLastBusyTicks() : ticks
+'' DIAGNOSTIC ONLY: sysclks the most recent write busy period lasted.
+''
+'' Same bracket as debugGetLastBusyMs(), read with GETCT instead of GETMS --
+'' sysclk resolution instead of a 1ms floor, for comparing programming times
+'' across cards at the resolution the campaign needs (task #148, W10/W11).
+''
+'' *** READ debugGetLastBusyTimedOut() BEFORE INTERPRETING THIS. *** Same
+'' caveat as debugGetLastBusyMs(): on timeout this is the CEILING, not the
+'' card's busy time.
+''
+'' *** RETURNS -1 WHEN THE INTERVAL WAS TOO LONG FOR GETCT TO REPRESENT. ***
+'' The counter wraps every 2^32 sysclks and this is a signed LONG, so anything
+'' past ~6.1s at 350MHz cannot be reported honestly. setWriteTimeout() invites
+'' exactly that case ("1 s, 5 s, 30 s"), so the reading declines rather than
+'' returning a wrapped value that would look plausible. Use debugGetLastBusyMs()
+'' there -- GETMS is good for 49.7 days.
+''
+'' @returns ticks - duration in sysclks (GETCT units), or -1 if not representable
+
+  ticks := last_busy_ticks
+
+PUB debugGetLastBusyTicksMs() : ms
+'' DIAGNOSTIC ONLY: milliseconds the most recent write busy period lasted,
+'' computed from debugGetLastBusyTicks() via clkfreq -- correct at any system
+'' clock, unlike debugGetLastBusyMs() which is a direct GETMS reading (and
+'' therefore floored to 1ms). Same underlying bracket, reported in the other
+'' unit the campaign wants (task #148).
+''
+'' @returns ms - duration in milliseconds derived from sysclk ticks, or -1 if not representable
+
+  if last_busy_ticks < 0                                                        ' the bracket declined to measure -- propagate, never divide it
+    ms := -1
+  else
+    ms := last_busy_ticks / (clkfreq / 1000)
 
 PUB debugGetEffectiveTxAlignDelay() : pad
 '' DIAGNOSTIC ONLY: return the pad the next write-path streamer burst will
@@ -11442,7 +11490,7 @@ PRI waitDataResponse() : response | timeout, resp
       test_error_count++
 #endif
 
-PRI waitBusyComplete() : status | timeout, resp, started, polls
+PRI waitBusyComplete() : status | timeout, resp, started, polls, started_ct
 ' Wait for card to finish programming - polls until MISO returns $FF (not busy).
 ' Timeout: card_write_timeout_ms, WRITE_TIMEOUT_MS (1000) for every card class.
 ' See getWriteTimeout() and parseTimeouts().
@@ -11451,6 +11499,7 @@ PRI waitBusyComplete() : status | timeout, resp, started, polls
 ' @returns status - 0 on success, negative error code on timeout
 ' @local timeout - Timeout deadline
 ' @local resp - Received byte
+' @local started_ct - GETCT() bracket onset (task #148, W10) -- see last_busy_ticks below
 
   ' v1.5.3: GETMS-based deadline (was GETCT-based, overflowed at low sysclk
   ' for SDSC's spec'd long write timeouts up to 30s)
@@ -11463,6 +11512,32 @@ PRI waitBusyComplete() : status | timeout, resp, started, polls
 #endif
   polls := 0
   last_busy_timed_out := 0
+  ' task #148 (W10/W11): sysclk-resolution bracket around the SAME poll loop
+  ' last_busy_ms already watches. GETCT() is read here, OUTSIDE the loop, and
+  ' again after it -- never inside -- so this adds zero bus time to the busy
+  ' wait. GETCT is the free-running 32-bit system counter; it wraps every
+  ' 2^32 sysclks (~12.3s at 350MHz, longer at any lower clkfreq). A plain
+  ' unsigned subtraction (GETCT() - started_ct) is correct across that wrap
+  ' by two's-complement modular arithmetic, PROVIDED the true elapsed time is
+  ' inside the counter's window.
+  '
+  ' *** AND THAT PROVISO IS NOT FREE HERE, WHICH IS WHY THE READING BELOW
+  ' SELF-INVALIDATES. *** At the shipped 1000ms ceiling it holds with room to
+  ' spare. But card_write_timeout_ms is overridable, and setWriteTimeout()'s own
+  ' doc comment tells an operator to raise it and retry at "1 s, 5 s, 30 s" --
+  ' that is what the knob EXISTS for. At 350MHz the signed LONG this is stored
+  ' in turns negative past 2^31 sysclks (~6.1s) and the count wraps outright past
+  ' 2^32 (~12.3s), where it would return a small POSITIVE number that looks
+  ' entirely plausible. A wrong busy time is worse than none in exactly the
+  ' investigation this knob serves.
+  '
+  ' So the ticks reading is discarded when last_busy_ms -- GETMS-based, good for
+  ' 49.7 days -- says the interval was longer than GETCT can represent. This is
+  ' the same failure the v1.5.3 note above records, arriving on the diagnostic
+  ' rather than on the deadline: that bug PRE-COMPUTED a GETCT deadline for a 30s
+  ' ceiling. Subtracting after the fact avoids forming the oversized quantity,
+  ' but it does not make an oversized INTERVAL measurable.
+  started_ct := GETCT()
   repeat
     resp := sp_transfer_8($FF)
     polls++
@@ -11490,6 +11565,10 @@ PRI waitBusyComplete() : status | timeout, resp, started, polls
   ' widen that ceiling and find out.
   last_busy_ms    := GETMS() - started
   last_busy_polls := polls
+  if last_busy_ms > (GETCT_SAFE_SYSCLKS / (clkfreq / 1000))                     ' longer than GETCT can represent -- see the note above
+    last_busy_ticks := -1                                                       '   say so, rather than report a wrapped value that looks plausible
+  else
+    last_busy_ticks := GETCT() - started_ct                                     ' W10/W11: sysclk-resolution bracket, read outside the loop above and here
 
 PRI sendStopTransmission() : status | resp, idx, timeout
 ' Send CMD12 to stop multi-block operation - terminates multi-block read/write.
