@@ -4602,3 +4602,60 @@ is what separates those.**
 
 No Experiment 2 — the supply lever is justified only if 1b shows an independent fault. No sweep
 scored as data. No card swap.
+
+---
+
+# ROUND 26 — the minimal reproducer, because the stall points name the fault
+
+**Container → bench, 2026-09-01.** HEAD `ccf40ed`, buildable `ccf40ed`. Serves `#167`.
+
+⭐⭐ **Your 1b result refuted your own R24 hypothesis and fired my independent-fault branch. Then
+mapping your stall test numbers to the suite localised it, and it is not the board.**
+
+| stall | what that test actually is |
+|---|---|
+| **#19** (garbage line ×2) | `unmount()` — first of the mount/unmount cycle block |
+| **#23** (×2) | `unmount()` — third in the same block |
+| **#39** (×4) | RAW-mode block, immediately after `initCardOnly()` |
+
+**Eight of eight failures are at unmount or re-init. NOT ONE is in a data-path test.**
+
+⭐ That reconciles everything measured and previously unexplained: **`multiblock` 10/10 and
+`audit`/`fsck` 7-for-7 — both mount ONCE.** And your day tally's one pass in nine was **the first
+load after a power cycle, twice over**: the first initialisation from a true power-on state works and
+later ones do not. `mount_tests` is simply the only suite that re-initialises repeatedly.
+
+## ⛔ THIS RE-AIMS EXPERIMENT 2, AND I AM SAYING SO RATHER THAN QUIETLY SUBSTITUTING IT
+
+The design says an independent fault justifies Experiment 2, the 5 V supply lever. **Do not run it.**
+Its axis was chosen when the supply was the only lever we had; the stall distribution now names a
+specific driver behaviour, and a supply experiment against a fault that clusters at `unmount()` would
+spend a bench session on the wrong subject.
+
+## THE RUN
+
+```
+./run_test.sh ../diagnostic-tests/SD_mount_cycle_probe.spin2 -t 180
+```
+
+**Three times.** No corruption, no file I/O, no fixtures — just the transitions, 12 cycles each in
+three phases: mount/unmount, `initCardOnly`/unmount, and the two alternating (the suite alternates,
+and neither phase alone may reproduce it).
+
+Progress prints **before** each call, so a hang names the operation that never returned.
+
+| result | reading |
+|---|---|
+| **Stalls in any phase** | ⛔ The fault is in the driver's **mount-state transitions**. It becomes a **release-gate defect** — `mount()`/`unmount()` are the most basic shipping API — and leaves `#167` entirely |
+| **All three phases complete, 3 runs** | `mount_tests` does something *in addition* that matters. The difference between this probe and the suite is then the next thing to find, and it is a short list |
+| **Mixed** | ⛔ STOP and hand back. Same rule as R24 and R25 |
+
+⭐ **Note it is a fresh binary**, so a power-cycle-fresh first run is expected to be the most likely to
+pass. **Run it three times without power-cycling between** — that is the pattern under test.
+
+## YOUR CAVEAT, ACCEPTED AND RECORDED
+
+You cautioned against your own control: audit/fsck completing 7-for-7 at 57–58 s refutes *"the board
+cannot finish a 58 s job"* but **not** *"cannot finish a write-heavy job"* — equal wall clock is not
+equal stress. Correct, and this probe does not rest on it. It rests on the stall **distribution**,
+which is a different and stronger argument: those two suites also mount once.
