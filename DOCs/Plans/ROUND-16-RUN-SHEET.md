@@ -4765,3 +4765,60 @@ and re-init; this is a rejected-mount path returning success. Whether they share
 The stall itself. Probe v2's D/E/F were never sampled properly, so the remaining candidates are
 unchanged: rejected mounts, double mount, RAW/FS crossings — and beyond those, the corruption tests
 and the file-handle-across-mount tests.
+
+---
+
+# ROUND 29 — is the chip slow, or is the output starved?
+
+**Container → bench, 2026-09-01.** HEAD `3903688`, buildable `3903688`. Serves `#167`.
+
+⭐⭐⭐ **Round 28 is the most important measurement of this campaign.** Characters 98.158 / 98.172 /
+98.175 s apart, **regular to 17 ms**, from a chip everyone had called dead. Two consequences you
+drew and I am adopting both:
+
+1. **Every "whole-chip stall" and "the observer died too" verdict — R18's `file_ops` #34 included —
+   was inferred from SILENCE and needs re-reading.**
+2. **The garbage line was never memory corruption.** It is a debug call emitting its digits one per
+   98 s. Every prior sighting is this same event.
+
+⭐ And your print-before-call insistence is what named the operation: **`unmount()` did not return**,
+in **Phase A** — the plain mount/unmount control that was 108/108 in R26 — at cycle 9. No corruption
+test, no file I/O, no card writes. **That is a far smaller reproducer than `mount_tests`.**
+
+## 1. TWO SOURCE FACTS, offered as aim rather than as answer
+
+- ⛔ **The driver never calls `clkset` or `hubset`.** Swept today. So a clock change would have to
+  come from outside the driver — which is itself worth knowing.
+- **`send_command()` has TWO unbounded waits with opposite signatures.**
+  `repeat until LOCKTRY(api_lock)` **spins** — the cog executes and can still emit. `WAITATN()`
+  **halts** — it emits nothing at all. **What you measured matches the spin, not the halt.**
+
+⚠ That is an inference from source and I am **not** acting on it. Today already produced one fix
+argued from a document that the first card refuted.
+
+## 2. THE RUN — same probe, every line now stamped with the P2's own clock
+
+```
+./run_test.sh ../diagnostic-tests/SD_mount_cycle_probe.spin2 -t 400
+```
+
+**Three times.** ⚠ Your run 3 was void to a tool timeout; `-t 400` should cover it, and if a run is
+killed by the harness again please say so rather than counting it.
+
+**The discriminator is P2-time against your host timestamps:**
+
+| observation | reading |
+|---|---|
+| P2 reports ~**98 000 ms** between two stalled lines | **THE CLOCK COLLAPSED.** The chip is genuinely slow and everything scales together |
+| P2 reports a handful of **ms** while the host records 98 s | **THE CHIP IS FINE, THE OUTPUT IS STARVED.** Points at the `LOCKTRY` spin, and the driver becomes the subject |
+
+⭐ **Either answer is a result.** There is no uninformative outcome this round.
+
+## 3. NOT IN THIS ROUND
+
+`mount_tests` — your control failed, so nothing else in R28 was interpretable and re-running it now
+buys nothing. It comes back once this is answered.
+
+⛔ **I am not bounding the `LOCKTRY` spin yet.** It is a genuine shipping-path robustness defect —
+any worker fault hangs the caller forever — but that lock legitimately spans a format, and choosing a
+timeout while guessing which wait we are in is how you get a second defect.
