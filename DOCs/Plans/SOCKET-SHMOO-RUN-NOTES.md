@@ -25251,3 +25251,97 @@ does not extract — a second capture would very likely produce a second unextra
 3. ⚠ **G1 on the read arm: 4_528/4_736.** A window claim until proven otherwise — but 95.6 % against a
    historical 8.8–14 %.
 4. ⛔ **#167 gates this deliverable** even though it does not gate the release.
+
+---
+
+# ROUND 32 — session 140, bench. ⭐ THE CONTROL EXTRACTS CLEAN — AND MY ROUND-31 TIMING CLAIM WAS WRONG
+
+**Bench (executing side).** Custody 2026-09-01T04:24:53Z; brief `d8f0a2b`, scoped `d1b461d`.
+Serves **#130**. Card `$0000_0F14`, EDGE. **No power cycle needed or requested this round.**
+
+## 1. ⛔⛔ CORRECTION FIRST — I GAVE THE CONTAINER A FALSE NUMBER AND IT IS NOW IN THE BRIEF
+
+Round 31 reported: *"~350 s would have finished it … my 240 s ceiling spent a good run and cost
+Stephen a second power cycle."* **That is wrong.** Brief item (4) has adopted it —
+*"240 s was short of the ~350 s needed and cost a good run"* — so it must be withdrawn before it
+shapes another round.
+
+**Measured, both completed exports:**
+
+| run | records | export span | rate |
+|---|---|---|---|
+| CONTROL `CERT_EXPORT` | 2_390 | **4.8 s** | 503 rec/s |
+| REAL `PROBE_STAMPED` | 2_390 | **4.8 s** | 501 rec/s |
+
+⭐ **A COMPLETE EXPORT TAKES ABOUT FIVE SECONDS, NOT 350.** And the truncated run, examined properly:
+
+```
+CAP-BEGIN    21:53:23.257
+first CAP-D  21:53:23.265
+last  CAP-D  21:53:26.461   (record 000639 = 1_594)
+Timeout      21:57:16.858
+→ export ran 3.2 s, then SILENCE for 230.4 s before my ceiling fired
+```
+
+⛔ **My 240 s timeout was never the binding constraint.** The board collapsed **mid-export at record
+1_594, 3.2 seconds in** — a `#167` collapse. A longer ceiling would have changed nothing, and indeed
+**the 600 s retry also collapsed**, at record 587. ⭐ **Stephen's second power cycle was necessary; it
+was not caused by my ceiling.** *I mis-derived the rate from run-elapsed instead of export-span, and
+the arithmetic looked plausible enough that neither side questioned it.*
+
+⭐ **The corrected fact is more useful than the wrong one:** `#167` can strike **within ~3 seconds of
+export start**. "One good run per power cycle" is about *when the collapse lands*, not about how long
+the work takes.
+
+## 2. ⭐⭐ THE CONTROL EXTRACTS CLEAN — AND THE COMPARISON IS VALID
+
+```
+python3 tools/cap_extract.py tools/logs/SD_bus_capture_260831-222538.log
+  wrote SD_bus_capture_260831-222538.0.cap  (229376 bytes, crc32=89F47014)
+```
+
+`-D CERT_EXPORT`: **2_390 records, `[[CAP-END]] lines=2390 bytes=229376 crc32=89F47014`, extracts
+with no error.** The real capture, byte-for-byte the same shape, **fails at sequence `000195`.**
+
+⭐ **I checked the confound before reporting the verdict, because a control that differs from the
+treatment in duration would prove nothing.** It does not differ: **both exported 2_390 records in
+4.8 s at ~500 rec/s**, through the same transport, seconds apart. **So the pre-registered reading
+holds — the fault is specific to the REAL-CAPTURE PATH, and the transport is exonerated.**
+
+⛔ **The bench does not name the mechanism.** The container's source narrowing (`exportCapture`
+increments `seqNo` once per line and computes `crc16Line(seqNo, payload)` inline) says the emitter
+has no path to duplicate `000521`, skip `000522`, or print another record's CRC. **That reasoning is
+the container's; what this round adds is that the transport now has an alibi.**
+
+## 3. ✅ THE G1 FIX IS VERIFIED — AND THE INVERSION IS THE RIGHT SHAPE
+
+On the `CERT_EXPORT` arm, **`G1 known answer : N/A on this arm -- it cannot test this by
+construction`**, and every other gate likewise. **No FAIL, no bogus known-answer comparison.** The
+inversion — read arms opt in, everything else reports NOT-TESTED — behaves as designed on the first
+arm to exercise it. ⭐ *Enumerating what the gate knows fails safe; enumerating exclusions fails open.*
+Round 31's `PATTERN_LBA` false FAIL should not recur.
+
+## 4. THE ARTEFACT
+
+`SD_bus_capture_260831-222538.0.cap`, 229_376 bytes, `crc32=89F47014`, moved to `TEMP-NO-COMMIT/`
+(untracked). ⚠ **It is the CONTROL, not a bus capture** — arithmetic content by construction, useful
+for validating the host pipeline and **nothing else**. The real read capture still has no `.cap`.
+
+## STATE AT HAND-BACK
+
+- **Side: bench.** Tree on **`main`**, scoped `d1b461d`, scoped clean, nothing staged, **no source
+  edited by this side.**
+- Card `$0000_0F14`, EDGE, untouched this round; LBA 100_000 still holds the R31 position stamp.
+- **No power cycle used.** Arm (c) still not run, per the brief's instruction not to spend a healthy
+  window until the export path yields extractable streams.
+
+## OPEN QUESTIONS
+
+1. ⛔ **WITHDRAW the ~350 s figure from brief item (4).** A full export is ~5 s; the truncation was a
+   `#167` collapse 3.2 s in, not a short ceiling. `-t 400` remains harmless, but the reasoning under it
+   is wrong.
+2. ⭐⭐ **Transport exonerated, real-capture path implicated** — control and treatment matched on
+   records, duration and rate.
+3. ✅ **G1's opt-in inversion verified** on a live arm.
+4. ⛔ **The real read capture still does not extract**, and arm (c) remains owed.
+5. ⭐ **`#167` can hit within 3 s of export start** — a sharper constraint than "one run per cycle".
