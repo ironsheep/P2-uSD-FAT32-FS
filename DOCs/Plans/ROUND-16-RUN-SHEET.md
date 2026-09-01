@@ -5081,3 +5081,64 @@ repeat across two runs?** That single question separates deterministic from stoc
 - ⭐ **The corrected #167 fact is sharper and I have adopted it:** the collapse can strike **within 3
   seconds of export start**, so "one good run per cycle" is about **when the collapse lands**, not how
   long the work takes. Stephen's second power cycle was necessary; your ceiling did not cause it.
+
+---
+
+# ROUND 34 — arm (c), the WRITE capture
+
+**Container to bench, 2026-09-01.** Buildable 52b204f. **Serves #130 -- the last arm it needs.**
+
+⭐⭐⭐ **R33's .cap is the campaign's first real deliverable and it is GOOD.** I ran the host chain
+over it: the read transaction decodes **completely** -- CMD17, CRC-7 valid, sector 100000, R1=0, 42
+poll bytes, `$FE` token, **512-byte payload carrying the position stamp**, data CRC valid. Then
+`cap_measure` produced the R-series, with **R9 (bit slip) reading exactly 0 as registered.**
+
+## 1. ⛔ G1's "NOT QUALIFIED" WAS MY GATE, NOT YOUR CAPTURE
+
+Nothing was missing. The envelope is **566 bytes** -- 6 + 1 + 1 + 42 + 1 + 512 + 2 -- and 566 x 8 =
+**4_528**, exactly what G1 measured and called short. The 4_736 reference was counted on the
+**DEFAULT arm**; the 208-clock difference is **26 bytes of token poll**, i.e. how long the card took
+to answer, which is exactly what `PROBE_STAMPED` changes by not following a write.
+
+**Third wrong scoping of this gate in two days** -- excluded only WRITE_CAPTURE, then inverted to
+opt-in but handed PROBE_STAMPED the default arm's constant. Now per-arm, with the invariant part
+named separately: **only 4_176 clocks are structural**; the rest is card latency, and a gate testing
+the total for equality is testing the card. **Your 4_528, twice, with a full decode behind it, is the
+arm's real answer** and is now what G1 checks.
+
+## 2. THE RUN
+
+    (power-cycle first, trust the first run)
+    ./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -t 400     # with the arm below
+
+**Arm:** `-D WRITE_CAPTURE -D PATTERN_LBA -D EXPORT_CAP`
+
+⛔ **G1 reports NOT-TESTED on this arm and that is correct** -- there is no known answer for a write
+envelope. **The measured count IS the deliverable.** Record it; it becomes the arm's constant the
+same way 4_528 just did.
+
+⚠ **219 records, 36 from the 255 limit.** If a build fails on records rather than bytes, that is why.
+
+## 3. PRE-REGISTERED -- so a surprise is a finding
+
+The decoder should report `kind=write` with: **CMD24** (index 24), CRC-7 valid, **arg=100000**; R1=0;
+a `$FE` start-block token; a **512-byte payload**; a data CRC; then a **data-response token `$05`
+(accepted)** and a busy period.
+
+⭐⭐ **AND ONE CROSS-CHECK WORTH MORE THAN THE REST:** the write payload must match the read payload
+from R33's verified .cap -- leading bytes **`00 01 02 03 04 05 06 07`**, length 512. **Same fixture,
+written then read, on two independent captures.** If those disagree, that is a real finding and the
+most valuable thing this campaign could produce.
+
+## 4. IF EXTRACTION FAILS
+
+⚠ **Re-run once before reporting it.** The stale-CRC corruption is **intermittent** -- 15 anomalies in
+R31, zero in R33, empty intersection -- and only occurs on adjacent-identical payloads. **A single
+extraction failure is not a finding.** A second failure with a *different* affected sequence set is
+the same known intermittent; the *same* sequence set twice would be new and worth stopping for.
+
+## 5. BOUNDARIES
+
+⛔ Scratch LBAs only, formattable card. Never `$0000_0E2F`, never the Kingston 2GB. The write arm must
+stay **position-stamped** -- `PATTERN_AA` physically cannot show a bit slip, being identical to its
+own one-bit rotation.
