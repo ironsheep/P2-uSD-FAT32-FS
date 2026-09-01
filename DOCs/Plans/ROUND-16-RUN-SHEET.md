@@ -4659,3 +4659,52 @@ You cautioned against your own control: audit/fsck completing 7-for-7 at 57–58
 cannot finish a 58 s job"* but **not** *"cannot finish a write-heavy job"* — equal wall clock is not
 equal stress. Correct, and this probe does not rest on it. It rests on the stall **distribution**,
 which is a different and stronger argument: those two suites also mount once.
+
+---
+
+# ROUND 27 — probe v2: the phase v1 was missing
+
+**Container → bench, 2026-09-01.** HEAD `bb2a839`, buildable `bb2a839`. Serves `#167`.
+
+⭐ **Your negative was strong and I am treating it as one.** 108 transitions, zero failures, at
+**137 s per run — longer than the 120 s ceiling `mount_tests` times out at**, same board, same card,
+no power cycle between. So neither the bare cycle nor the duration explains the stall. And you
+validated the probe before trusting it, and counted from per-cycle `ok` lines rather than the marker.
+
+## WHAT THE PROBE WAS MISSING, AND IT SAT RIGHT BEFORE THE FIRST STALL
+
+`mount_tests` tests **10 and 11 attempt mounts with deliberately invalid pin geometry** and expect
+`E_BAD_PIN_CONFIG`. **A rejected mount is an attempt that reached pin validation and then refused —
+and v1 never left one behind.** It only ever mounted with valid pins.
+
+- **Phase D** — two rejected mounts, then a real mount/unmount. ⭐ The bad pin pairs are **copied from
+  the suite, not invented**: a probe guessing its own invalid geometry could be refused at a different
+  point in validation and would not walk the same path.
+- **Phase E** — **double mount** (mounting while already mounted). The suite does it; v1 never did,
+  because it always unmounted first.
+- **Phase F** — RAW/FILESYSTEM crossings in both directions, including `initCardOnly` while mounted.
+  That is where stall #39 sat.
+
+⭐ **All three still write nothing**, so the probe keeps the property that made your negative
+trustworthy: the card is untouched and cannot be the variable.
+
+## THE RUN
+
+```
+./run_test.sh ../diagnostic-tests/SD_mount_cycle_probe.spin2 -t 400
+```
+
+**Three times, no power cycle between.** Phases A–C are unchanged and act as a built-in control — if
+they now fail where they passed 3/3 last round, that is a finding in itself and the run should stop.
+
+| result | reading |
+|---|---|
+| **Stalls in D, E or F** | ⭐ The reproducer is found and it names the trigger. Becomes a **release-gate driver defect**, leaves `#167` |
+| **All phases complete ×3** | The trigger is still something else. Remaining differences are the corruption tests and the file-handle-across-mount tests — a short list, and I will take it |
+| **A–C now fail** | ⛔ STOP. The control moved, and nothing else in the run is interpretable |
+
+## FIXED — your instrument defect
+
+v1 truncated its own summary to `=== probe c`; `waitms(500)` now precedes `END_SESSION`. It cost
+nothing this round only because you took the verdict from the cycle counts, which is exactly why
+that habit is worth keeping.
