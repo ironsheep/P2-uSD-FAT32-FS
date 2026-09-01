@@ -443,12 +443,29 @@ class ParseFailure(object):
                 "at_sample": self.at_sample}
 
 
+def _envelope_intact_despite_open_start(transaction):
+    """Did this transaction lose data, or only its opening CS edge?
+
+    Intact means the block itself is verifiable: a payload of exactly 512 bytes whose data
+    CRC validates. That check is indifferent to where the window opened, which is precisely
+    why it can answer a question the envelope bounds cannot.
+    """
+    payload = transaction.phase("payload")
+    crc = transaction.phase("data-crc")
+    if payload is None or crc is None:
+        return False
+    if payload.detail.get("length") != SECTOR_SIZE:
+        return False
+    return bool(crc.detail.get("crc_ok"))
+
+
 class Transaction(object):
     def __init__(self, envelope, byte_list, leftover):
         self.envelope = envelope
         self.bytes = byte_list
         self.leftover_clocks = leftover
         self.phases = []
+        self.notes = []
         self.failures = []
         self.command = None             # command index, once framed
         self.kind = "unknown"           # "read" | "write" | "other"
@@ -725,11 +742,28 @@ def decode(capture):
     for envelope in envelopes:
         byte_list, leftover = clocked_bytes(capture, envelope)
         transaction = Transaction(envelope, byte_list, leftover)
-        if not envelope.complete:
-            transaction.failures.append(
-                ParseFailure("CS envelope is partial -- the capture window cut "
-                             "it off", at_sample=envelope.cs_fall))
+        # *** FRAME FIRST, THEN JUDGE. ***
+        #
+        # "The envelope opened before sample 0" and "the window cut data off" were the same
+        # verdict until 2026-09-01, and they are not the same condition. Arming on the CS FALL
+        # puts that edge a few sysclks ahead of sample 0 BY CONSTRUCTION -- the instrument's own
+        # arming comment says so -- and every capture taken that way is born "partial" while
+        # losing nothing at all.
+        #
+        # The discriminator is objective and already in the data: a data CRC that validates over
+        # exactly 512 bytes. A window that truncated the block cannot produce one. So this is a
+        # STRONGER test than the edge check it replaces, not a weaker one -- it interrogates the
+        # payload instead of the frame around it, and a genuinely truncated capture still fails.
         frame_protocol(capture, transaction)
+        if not envelope.complete:
+            if _envelope_intact_despite_open_start(transaction):
+                transaction.notes.append(
+                    "CS envelope opened before sample 0 (arming on the CS fall); every field "
+                    "decoded and the data CRC validates over 512 bytes, so no data was lost")
+            else:
+                transaction.failures.append(
+                    ParseFailure("CS envelope is partial -- the capture window cut "
+                                 "it off", at_sample=envelope.cs_fall))
         result.transactions.append(transaction)
     return result
 
@@ -763,6 +797,8 @@ def report(result, show_bytes=False, stream=sys.stdout):
                  len(txn.bytes) * 8 + txn.leftover_clocks, txn.kind), file=stream)
         for failure in txn.failures:
             print("    PARSE FAILURE: %s" % failure, file=stream)
+        for note in getattr(txn, "notes", []):
+            print("    note: %s" % note, file=stream)
         for phase in txn.phases:
             detail = ", ".join("%s=%s" % (k, _fmt(v))
                                for k, v in sorted(phase.detail.items()))

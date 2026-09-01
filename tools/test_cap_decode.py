@@ -295,6 +295,24 @@ def _run():
               for f in t.failures),
           str([str(f) for t in result.transactions for f in t.failures]))
 
+    # *** AND THE OTHER LIMB, WHICH IS THE ONE THAT COST A DELIVERABLE. ***
+    # Arming on the CS fall puts that edge a few sysclks ahead of sample 0 BY
+    # CONSTRUCTION, so every capture taken that way opens "partial" while losing
+    # nothing. Until 2026-09-01 that was reported identically to a window that had
+    # truncated the block, and both of #130's real captures were held unqualified
+    # for it. The discriminator is a data CRC that validates over 512 bytes -- a
+    # truncated block cannot produce one -- so cutting exactly AT the fall must
+    # yield a note and NO failure, while the test above must keep failing.
+    at_fall = read_cap.samples[read_cap.ledger["cs_fall"]:]
+    result = decode.decode_file(write("atfall.cap", read_cap, at_fall))
+    check("an envelope open at sample 0 with intact data is a note, not a failure",
+          any("no data was lost" in n for t in result.transactions
+              for n in getattr(t, "notes", []))
+          and not any("partial" in f.reason for t in result.transactions
+                      for f in t.failures),
+          str([str(f) for t in result.transactions for f in t.failures]
+              + [n for t in result.transactions for n in getattr(t, "notes", [])]))
+
     # --- the digest check is the standard, not something of ours -----------
     check("the loader's digest is CRC-32/ISO-HDLC",
           binascii.crc32(b"123456789") & 0xFFFFFFFF == 0xCBF43926)
