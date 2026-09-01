@@ -5142,3 +5142,74 @@ the same known intermittent; the *same* sequence set twice would be new and wort
 ⛔ Scratch LBAs only, formattable card. Never `$0000_0E2F`, never the Kingston 2GB. The write arm must
 stay **position-stamped** -- `PATTERN_AA` physically cannot show a bit slip, being identical to its
 own one-bit rotation.
+
+---
+
+# ROUND 35 — #132 / B1 + B1.1, the write launch. READY TO RUN, NOT YET FLIPPED.
+
+**Container, 2026-09-01.** Buildable 851a1c7. **Serves #132 -- "the most consequential run in the
+sprint".** ⚠ **This brief is written and waiting.** It was owed hours earlier; the container held the
+baton doing its own work while the bench was available. Flip and run it the moment a bench session
+exists.
+
+## 0. FIXTURE CHANGED SINCE THE LAST RUN -- READ THIS FIRST
+
+⛔ **`writePositionStamp()` now fills `(idx + (idx >> 8)) & $FF`, not `idx & $FF`.** The old fill had
+**period 256**, so a rotation by exactly half a sector reproduced the sector and read clean -- and
+**this is the run whose whole purpose is detecting a slip.** The new fill is **slip-complete, verified
+exhaustively: no rotation of 1..511 reproduces it.**
+
+⭐ `cap_shakeout.py` reads **both** stamps, so captures taken before today still verify and say
+`[v1 fixture: BLIND to a 256-byte slip]` in their report. **Anything stamped from now on is v2.**
+
+## 1. THE RUN -- two arms, every reachable hp rung
+
+Power-cycle first and trust the first run (`#167`). Position-stamped sector, **never `$AA`**.
+
+- **Arm 1: the shipped instruction order.**
+- **Arm 2: `tx_wypin_early`.**
+
+Full write transaction on both arms, **content read back afterwards on a known-good build.**
+
+⭐⭐ **HARVEST THREE INDEPENDENT VIEWS OF THE SAME NUMBER**, which is why all three are taken rather
+than the cheapest one:
+1. **index from the capture**, by edge counting;
+2. **index from the CONTENT**, via the `SD_stored_shift_probe` technique, **with no capture at all**;
+3. **phase from the capture.**
+
+Agreement is corroboration. **Disagreement localises the fault to the instrument or the driver** --
+and that localisation is the point.
+
+⚠ **View 2 carries punch item (q):** the shift probe's own fixtures alias -- A and E at 256, B at
+every even offset, C and D at **all 511**. Use pattern A or E and read a clean result as "no slip
+except possibly 256"; ⛔ **do not use C or D as slip evidence, they cannot detect any slip.**
+
+## 2. PRE-REGISTERED, so a surprise is a finding
+
+In `tx_wypin_early` at hp=7 with the default pad, **the first SCK rise PRECEDES XINIT** (tick 7 vs
+~10, ±2 -- the ordering conclusion survives the uncertainty), **so the card clocks a zero we never
+sent.** The shipped order has no such exposure because WYPIN is last.
+
+⛔ **IF `tx_wypin_early` MEASURES BETTER THAN SHIPPED, THAT NEEDS EXPLAINING BEFORE IT IS BELIEVED.**
+
+## 3. B1.1 -- the losing-phase reproduction
+
+Punch-list `:181`: `tx_align_delay = 4` sits inside the passing band 2..7 at 25 MHz (hp=7), **but the
+losing phase MOVES WITH FREQUENCY** and at hp=5 lands on pads 4 and 9 -- **4 being the shipped
+default.**
+
+- **Arm:** hp=5, pad 4, on **Gigastone Camera Plus 64 GB `$0000_0F14`** (in the agreed set, and one of
+  the three cards that failed).
+- ⛔ **CONTROL: the same card at hp=7, pad 4, which MUST pass.** Without it this arm cannot tell a
+  losing phase from a broken fixture.
+- **Harvest the phase from the capture** so the failure is **seen**, not inferred from a
+  `DATA_MISMATCH` count.
+
+⭐ **This can still change which fix is right.** If the losing phase is a narrow predictable residue,
+a per-hp pad table becomes cheap and keeps >25 MHz writes working instead of clamping them off.
+⛔ **The clamp must NOT land before this runs.** The outcome feeds the `tx_wypin_early` disposition:
+the losing arm dies after this.
+
+## 4. BOUNDARIES
+
+Scratch LBAs only, formattable card. Never `$0000_0E2F`, never the Kingston 2GB.
