@@ -5543,3 +5543,137 @@ counter with one threshold, and the newer one **could never fire**. Punch (t).
   fixing (v) alone makes the code unobservable by anybody.
 - **The archived M1 prior** — reserved 2026-08-28 as *"not called here"*. Three independent captures
   over four days now read 12 in three bins; the archive is the lone outlier.
+
+---
+
+# ⭐⭐ BENCH RUN ORDER — 2026-09-01, prepared for the next session. *** THIS IS THE ORDER. ***
+
+Written when the bench was known to be coming back. Everything here is **ready now**; the container
+side is done and committed. The ordering is not arbitrary — it is built around three constraints, in
+this priority:
+
+1. ⛔ **ONE TRUSTWORTHY RUN PER POWER CYCLE** (task #167). Power-cycle before each run and treat the
+   **first** run after the cycle as the only trustworthy one. **Every run below costs a power cycle.**
+   That is why the order is by *closure yield*, not by convenience.
+2. ⛔ **Certify the tree before measuring with it.** Four driver commits landed compile-only. A
+   capture taken against a broken driver is worthless *and* misleading.
+3. Card seating is expensive; group by card, and don't seat a card twice.
+
+**Runs 1–4 close four tasks and answer the biggest open question. Do them in order.**
+
+---
+
+## RUN 1 — `SD_RT_guard_limb_tests.spin2` ALONE, long timeout → closes **#149**
+
+```bash
+cd tools && ./run_test.sh ../src/regression-tests/SD_RT_guard_limb_tests.spin2 -t 300
+```
+
+⛔ **Formattable card only — never `$0000_0E2F`, never the Kingston 2GB.**
+
+⚠ **It runs FIRST and ALONE for a reason that is not caution.** Guard 3's cyclic arm executes
+**100 001 loop iterations** and its **wall-clock has never been measured** — the all-cache-hit
+reasoning is from source, not observation. Inside a full sweep an over-long run would look like a
+hang or a timeout failure and would poison the sweep's result. Run it alone, learn the number, then
+the sweep is predictable. `-t 300` is generous on purpose.
+
+**This is the first time any of these three guards has been observed to fire.** Five groups, each
+provoking a guard through its real path with a **paired disarmed control in the same session**.
+
+⚠ The filesystem-tier group asserts **`E_IO_ERROR`**, not `E_BAD_CHAIN` — that is what the driver
+actually returns (punch (w)), and the counters name which guard fired.
+⚠ Guard 1b leaks one cluster per run by construction; reclaimed by an fsck sweep.
+
+**Record the wall-clock.** It is an input to every later estimate.
+
+---
+
+## RUN 2 — full regression → certifies four unverified driver commits
+
+```bash
+cd tools && ./run_regression.sh --log ../tools/logs/regression_$(date +%y%m%d).log
+```
+
+Suites are discovered by glob, so the new suite is picked up automatically (**30 suites, 635 tests**).
+
+Certifies `260fe38` (loop-cap fix), `dd1f8f6` + `e131872` (fault-injection hooks), `1a4ea4d` (busy
+bracket) — all compile-verified only. ⭐ `260fe38` is the interesting one: `freeClusterChain` carried
+**two** loop caps on one counter with one threshold and the newer one **could never fire**.
+
+⛔ **Nothing downstream is trustworthy until this is green.** If it is red, stop and diagnose — do
+not proceed to captures.
+
+---
+
+## RUN 3 — clean-build READ capture → the campaign's biggest open question
+
+## RUN 4 — clean-build WRITE capture
+
+Same card (`$0000_0F14`), same `hp`, same sector, same arms as the v2 pair. The vehicle is already
+de-gated (`84184d9`) — exports RAW/REGISTERS/SPEED only, **no DEBUG, no INSTRUMENT**.
+
+Then, **host-side, no bench needed**:
+
+```bash
+python3 tools/cap_measure.py --compare <instrumented.cap> <clean.cap> --reference v2 --debug-removed
+```
+
+⛔ `--debug-removed` is **an assertion you are making**: baseline instrumented, comparison
+statements-removed. Without it the R6/R12 band draws no verdict, deliberately. Pass it only when true.
+
+### The pre-registrations, already written above and NOT to be adjusted after the fact
+
+| | expected |
+|---|---|
+| R6 | **1 185 – 1 585** (from 1 785/1 790) |
+| R12 | **1 084 – 1 724** (from 2 044/2 030) |
+| ⛔ **R2, R3, R10, W3, W6** | **IDENTICAL** |
+
+⭐ **A drop under ~100 samples is the REFUTING outcome and is a BIGGER finding than confirmation** —
+it would mean the statements are not what dominates those windows.
+⛔ **A phase-cell shift puts the shipped pad values in question**, and the remedy is asymmetric: the
+sweeps that produced those pads **cannot be de-contaminated** (they call `debugSetTxAlignDelay()` and
+friends behind `SD_INCLUDE_INSTRUMENT`; a sweep must set the pad it sweeps), so the pads would have to
+be re-derived from captures.
+
+⭐ **FREE CLOSE, RIDES ALONG AT NO EXTRA COST — closes #145(c).** These captures are full
+`[[CAP-BEGIN]]`→`[[CAP-END]]` exports. **Time one**, divide by the line count, and record the
+lines/sec in `SD_bus_capture.spin2`'s header, replacing the "unmeasured assumption" paragraph at
+`:368-372`. The whole no-compression ruling rests on that number and it has never been taken.
+
+---
+
+## RUN 5 — `SD_diag_busy_profile.spin2` → closes **#148**
+
+```bash
+cd tools && ./run_test.sh ../diagnostic-tests/SD_diag_busy_profile.spin2 -t 180
+```
+
+Prepared for this in `79501a3`: the profiler already wrote N samples and read
+`debugGetLastBusyMs()`/`Polls()`; it now reads `debugGetLastBusyTicks()` beside them and prints both.
+
+⭐ **It is a cross-check by construction** — two independent clocks on the **same bracket, same
+write**: `GETMS` floored at 1 ms, `GETCT` at sysclk resolution. **They must agree within that floor on
+every sample.** A disagreement is a finding, not noise.
+
+⭐ **Optional and worth it if a slow card is to hand:** raise the ceiling with `setWriteTimeout()` past
+~6 s and confirm `debugGetLastBusyTicks()` returns **−1** rather than a plausible wrapped number.
+`GETCT` wraps at 2^32 sysclks and the difference is stored signed, so ~6.1 s at 350 MHz is the honest
+ceiling — and `setWriteTimeout()`'s own doc tells an operator to retry at *"1 s, 5 s, 30 s"*, which is
+exactly the case that would have lied before it was guarded.
+
+---
+
+## AFTER RUNS 1–5: four tasks closed, and the (u) decision has its number
+
+**#149, #148, #145, #168** — plus punch (u) becomes decidable, and punch (t)/(w) get their first
+silicon observation. **Then** move to the B-campaign (#133–#139), which is genuinely new measurement
+rather than closure.
+
+## ⛔ NEEDS STEPHEN BEFORE ITS RUN — do not spend a power cycle on it blind
+
+- **#132 / punch (s)** — the >25 MHz write clamp needs a card that **negotiates above 25 MHz**
+  (`$0000_0F14` declines; the Lexar A1 V30 `$3354_9024` does at 43.75 MHz). Card swap **and** his call.
+- **Punch (v) + (w) together** — the mounted raw-write refusal and the flattened error code. They
+  interact: fixing (v) alone makes guard 1's `E_BAD_CHAIN` unobservable by anybody.
+- **The archived M1 prior** — three captures over four days read 12 in three bins against its lone 10.
