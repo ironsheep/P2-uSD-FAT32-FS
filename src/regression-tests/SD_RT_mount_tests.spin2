@@ -312,6 +312,38 @@ PRI runTests() | result, pLabel, freeSpace, handle, bytesRead, vbrSec, fsiSec, v
     utils.evaluateRange(freeSpace, @"freeSpace()", 1, $7FFF_FFFF)
 
     ' ----------------------------------
+    ' TEST GROUP: Pin validation AFTER a mount has happened
+    ' ----------------------------------
+    ' *** THE PIN-OFFSET GROUP ABOVE RUNS BEFORE ANY MOUNT, AND THAT IS WHY IT PASSED WHILE
+    ' THE DRIVER WAS BROKEN. *** mount() consumed its pin arguments only through start(), and
+    ' called start() only when cog_id == -1; unmount() does not stop the worker. So validation
+    ' ran exactly once per boot, and every mount() after the first discarded its pins and
+    ' returned SUCCESS. Measured 2026-09-01 by SD_mount_cycle_probe: the SAME call this suite
+    ' proves is refused at :205 came back SUCCESS after 108 mount-state transitions.
+    '
+    ' These two tests are the identical assertions, moved to where the driver has already
+    ' mounted. A guard that only ever runs from a cold driver cannot see this class of defect.
+    utils.startTestGroup(@"Pin validation after a prior mount")
+
+    sd.unmount()
+
+    utils.startTest(@"Bad pin geometry is STILL refused once the worker is running")
+    result := sd.mount(SD_CS, 10, SD_MISO, 15)
+    utils.evaluateSingleValue(result, @"mount(bad pins) after a mount", sd.E_BAD_PIN_CONFIG)
+
+    ' *** AND THE MORE DANGEROUS HALF: valid geometry, WRONG SOCKET. *** This project has three
+    ' uSD sockets. Silently ignoring the request and answering SUCCESS puts the caller on a card
+    ' it did not ask for and tells it everything is fine. CS is shifted by one and the SPI trio
+    ' left alone, so the geometry is legal and only the socket differs.
+    utils.startTest(@"Valid pins for a DIFFERENT socket are refused, not ignored")
+    result := sd.mount(SD_CS - 1, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSingleValue(result, @"mount(different CS) after a mount", sd.E_BAD_PIN_CONFIG)
+
+    utils.startTest(@"The real pins still mount after both refusals")
+    result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSingleValue(result, @"mount()", sd.SUCCESS)
+
+    ' ----------------------------------
     ' TEST GROUP: Post-Unmount State
     ' ----------------------------------
     utils.startTestGroup(@"Post-Unmount State")
