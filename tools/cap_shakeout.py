@@ -46,12 +46,14 @@ def stamp_offset(payload):
     for stamp, label, caveat in ((STAMP_V2, "v2", ""),
                                  (STAMP_V1, "v1", " [v1 fixture: BLIND to a 256-byte slip]")):
         if payload == stamp:
-            return "EXACT", "matches the %s stamp for all %d bytes%s" % (label, SECTOR, caveat)
+            return "EXACT", "matches the %s stamp for all %d bytes%s" % (label, SECTOR, caveat), label
         for k in range(1, SECTOR):
             if payload == stamp[k:] + stamp[:k]:
-                return "SLIPPED", "payload is the %s stamp rotated by %d byte(s)" % (label, k)
+                return "SLIPPED", "payload is the %s stamp rotated by %d byte(s)" % (label, k), label
     diffs = sum(1 for a, b in zip(payload, STAMP_V2) if a != b)
-    return "MISMATCH", "%d of %d bytes differ from v2, not a pure rotation of either" % (diffs, SECTOR)
+    return ("MISMATCH",
+            "%d of %d bytes differ from v2, not a pure rotation of either" % (diffs, SECTOR),
+            None)
 
 
 def check(results, name, ok, detail=""):
@@ -99,7 +101,7 @@ def shake(path, expect_kind, expect_index, expect_arg, results):
     check(results, "a data/start token was framed", tok is not None,
           ("token=%s" % tok.detail.get("token")) if tok else "absent")
 
-    verdict, detail = stamp_offset(bytes(txn.payload))
+    verdict, detail, vintage = stamp_offset(bytes(txn.payload))
     check(results, "payload reconstructs the position stamp exactly",
           verdict == "EXACT", "%s -- %s" % (verdict, detail))
 
@@ -108,7 +110,7 @@ def shake(path, expect_kind, expect_index, expect_arg, results):
           crc is not None and bool(crc.detail.get("crc_ok")),
           "seen=%s expected=%s" % (crc.detail.get("crc_seen") if crc else None,
                                    crc.detail.get("crc_expected") if crc else None))
-    return crc.detail.get("crc_seen") if crc else None
+    return (crc.detail.get("crc_seen") if crc else None), vintage
 
 
 def main(argv):
@@ -122,13 +124,31 @@ def main(argv):
     print("disagrees with the driver => DRIVER finding until shown otherwise.")
 
     results = []
-    read_crc = shake(argv[1], "read", 17, sector, results)
-    write_crc = shake(argv[2], "write", 24, sector, results)
+    read_crc, read_vintage = shake(argv[1], "read", 17, sector, results)
+    write_crc, write_vintage = shake(argv[2], "write", 24, sector, results)
 
     print("\n== cross-check: two captures, opposite directions")
-    check(results, "read and write report the SAME data CRC over the block",
-          read_crc is not None and read_crc == write_crc,
-          "read=%s write=%s" % (read_crc, write_crc))
+    # *** VINTAGE FIRST, AND REFUSE RATHER THAN FAIL. ***
+    #
+    # The cross-check asks whether the same BLOCK survived a round trip. That question is only
+    # meaningful if both captures carry the same FIXTURE. Compare a v2 read against a v1 write
+    # and the CRCs differ BY CONSTRUCTION -- different content, not a transport fault -- and a
+    # tool that reports FAIL there manufactures a driver finding out of its own bookkeeping.
+    #
+    # The bench hit exactly this on 2026-09-01 and declined to report it, which is the judgement
+    # the gate exists for. It should not have needed the judgement: the rule said "stamp EXACT +
+    # disagreement elsewhere -> DRIVER finding" and silently assumed matched vintages.
+    #
+    # REFUSED is not PASS and not FAIL. It says the comparison was not performed and why.
+    if read_vintage != write_vintage:
+        print("  REFUSED  cross-check not performed -- fixture vintages differ "
+              "(read=%s, write=%s)" % (read_vintage, write_vintage))
+        print("           Different fixtures hold different content, so a CRC difference here")
+        print("           would be arithmetic, not evidence. Re-capture the older arm.")
+    else:
+        check(results, "read and write report the SAME data CRC over the block",
+              read_crc is not None and read_crc == write_crc,
+              "read=%s write=%s (both %s)" % (read_crc, write_crc, read_vintage))
 
     failed = [r for r in results if not r[0]]
     print("\n%d passed, %d failed" % (len(results) - len(failed), len(failed)))

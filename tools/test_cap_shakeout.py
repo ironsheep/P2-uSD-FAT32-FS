@@ -22,7 +22,7 @@ def check(name, ok, detail=""):
 def main():
     stamp = sh.STAMP_V2
 
-    verdict, detail = sh.stamp_offset(stamp)
+    verdict, detail, _v = sh.stamp_offset(stamp)
     check("the exact stamp is EXACT", verdict == "EXACT", detail)
 
     # *** THE FAULT THIS CAMPAIGN EXISTS TO DETECT. *** A whole-sector index slip must be
@@ -30,7 +30,7 @@ def main():
     # an alternating pattern, which is identical to its own one-bit rotation.
     for k in (1, 7, 128, 255):
         rotated = stamp[k:] + stamp[:k]
-        verdict, detail = sh.stamp_offset(rotated)
+        verdict, detail, _v = sh.stamp_offset(rotated)
         check("a slip of %d byte(s) is detected and sized" % k,
               verdict == "SLIPPED" and ("by %d byte" % k) in detail, detail)
 
@@ -50,10 +50,10 @@ def main():
     # *** THE BLIND SPOT IS CLOSED, AND THIS IS WHERE THAT IS PROVEN. ***
     # It was found here on 2026-09-01 and the fixture was changed the same day. These two
     # cases were the failures; they are now the proof.
-    verdict, detail = sh.stamp_offset(stamp[256:] + stamp[:256])
+    verdict, detail, _v = sh.stamp_offset(stamp[256:] + stamp[:256])
     check("a 256-byte slip -- the old blind spot -- is now detected and sized",
           verdict == "SLIPPED" and "by 256 byte" in detail, detail)
-    verdict, detail = sh.stamp_offset(stamp[511:] + stamp[:511])
+    verdict, detail, _v = sh.stamp_offset(stamp[511:] + stamp[:511])
     check("a 511-byte slip is sized correctly, not aliased onto 255",
           verdict == "SLIPPED" and "by 511 byte" in detail, detail)
 
@@ -65,24 +65,32 @@ def main():
 
     # The legacy fixture still reads, and still says what it cannot see.
     v1 = sh.STAMP_V1
-    verdict, detail = sh.stamp_offset(v1)
+    verdict, detail, _v = sh.stamp_offset(v1)
     check("a legacy v1 capture still verifies, with its blind spot named",
           verdict == "EXACT" and "BLIND" in detail, detail)
 
     # A single corrupted byte is not a rotation and must not be reported as one.
     broken = bytearray(stamp)
     broken[100] ^= 0xFF
-    verdict, detail = sh.stamp_offset(bytes(broken))
+    verdict, detail, _v = sh.stamp_offset(bytes(broken))
     check("a one-byte corruption is MISMATCH, not SLIPPED",
           verdict == "MISMATCH" and "1 of 512" in detail, detail)
 
     # All-zeros is the shape a dead or unread buffer takes; it must not pass.
-    verdict, _ = sh.stamp_offset(bytes(512))
+    verdict, _d, _v = sh.stamp_offset(bytes(512))
     check("an all-zero payload does not pass", verdict == "MISMATCH")
 
     # An alternating pattern is exactly what the fixture replaced. It must not read as EXACT.
-    verdict, _ = sh.stamp_offset(bytes([0xAA] * 512))
+    verdict, _d, _v = sh.stamp_offset(bytes([0xAA] * 512))
     check("an $AA payload does not pass", verdict == "MISMATCH")
+
+    # *** THE VINTAGE GAP THE BENCH FOUND, ASSERTED BOTH WAYS. ***
+    # A v2 payload must report vintage "v2" and a v1 payload "v1", because the cross-check
+    # refuses on a mismatch and that refusal is only as good as the label it rests on.
+    check("a v2 payload reports vintage v2", sh.stamp_offset(sh.STAMP_V2)[2] == "v2")
+    check("a v1 payload reports vintage v1", sh.stamp_offset(sh.STAMP_V1)[2] == "v1")
+    check("an unrecognisable payload reports no vintage",
+          sh.stamp_offset(bytes(512))[2] is None)
 
     ok = all(PASSED)
     print("\n%d passed, %d failed" % (sum(PASSED), len(PASSED) - sum(PASSED)))
