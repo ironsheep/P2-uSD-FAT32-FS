@@ -24773,3 +24773,97 @@ incomplete. Flagged; the file is the container's to change.
 2. ⚠ **`SD_mount_cycle_probe` truncates its own summary line** (drain delay).
 3. ⛔ Still unexplained overall: `mount_tests` at 1 pass in 9 today, stalls clustered at unmount and
    re-init, and the only pass being the first load after a power cycle.
+
+---
+
+# ROUND 27 — session 140, bench. ⛔ STOP: A MOUNT WITH INVALID PIN GEOMETRY **SUCCEEDED**
+
+**Bench (executing side).** Custody 2026-09-01T00:57:00Z; brief `66c3663`, scoped `bb2a839` (driver
+unchanged at `32df6b1`). Card `$0000_0F14`, EDGE. **Run 1 of 3 only — see §3 for why the series
+stopped.**
+
+## 1. PROBE v2 VALIDATED, AND MY INSTRUMENT DEFECT IS FIXED
+
+Driver-only (`micro_sd_fat32_fs` in `OBJ`), **zero** direct pin calls, and `waitms(500)` now precedes
+`END_SESSION` at line 207. ⭐ **Confirmed on hardware:** all three v1 runs truncated to `=== probe c`;
+this run ends `=== probe complete -- all phases finished ===`. **The drain fix works.**
+
+## 2. THE CONTROL HELD — AND THEN PHASE D RETURNED A WRONG ANSWER
+
+Run 1: **COMPLETED**, 141 s, 0 sanitized bytes.
+
+| phase | result |
+|---|---|
+| A / B / C (**built-in control**) | ✅ 12 / 12 / 12 — unchanged from R26, so the run is interpretable |
+| **D** | ⛔ **aborted at cycle 1** |
+| E (double mount) | ✅ 8 |
+| F (RAW/FILESYSTEM crossings) | ✅ 8 |
+
+```
+D1 bad pins 1...
+D1 UNEXPECTED status=0 (wanted E_BAD_PIN_CONFIG)
+```
+
+⛔ **No stall. A WRONG RESULT** — the pre-registered branches were *stall in D/E/F* or *all complete*,
+and this is neither.
+
+### ⭐⭐ THE CALL IS BYTE-IDENTICAL TO THE SUITE'S, AND THE ANSWERS DIFFER
+
+| | call | result |
+|---|---|---|
+| `SD_RT_mount_tests` test 10 (`:205`) | `sd.mount(SD_CS, 10, SD_MISO, 15)` | `E_BAD_PIN_CONFIG` — **the test passes** |
+| probe phase D1 (`:131`, `BAD1_MOSI=10, BAD1_SCK=15`) | `sd.mount(SD_CS, 10, SD_MISO, 15)` | ⛔ **`status=0`, SUCCESS** |
+
+**`mount(60, 10, 58, 15)` both times.** ⭐ The brief was right to insist the geometry be **copied, not
+invented** — that is precisely what makes this comparable instead of arguable.
+
+**The one difference is the preceding state.** The suite reaches tests 10/11 **before any successful
+mount** — the *Mount SD card* group begins at `:215`, after them. The probe reaches phase D **after
+108 mount/unmount/initCardOnly transitions**. ⛔ **Same call, different history, different answer.
+Naming the mechanism is analysis and is the container's.**
+
+## 3. ⛔ WHY THE SERIES STOPPED AT RUN 1 — §4.3, AND IT REACHES THE HARDWARE
+
+§4.3 makes *a wrong result whose blast radius is unknown* a stop-everything, not a stop-this-unit. Here
+the blast radius is not confined to software, and the rig record is what says so:
+
+| geometry | pins | what those pins are, per `.claude/rig-state` |
+|---|---|---|
+| `BAD1` — **attempted, accepted** | MOSI **P10**, SCK **P15** | inside the **EXTERNAL 6-pin adapter's** group (base 8) — **FITTED** |
+| `BAD2` — **never reached** | MISO **P20**, SCK **P16** | ⛔ **P20 is the EXTERNAL 4-pin adapter's CS** (base 16: MISO 18 / MOSI 19 / CS 20 / SCK 21) — **FITTED** |
+
+**If the driver truly accepted that configuration it may be driving pins that belong to two other
+fitted sockets.** The alternative — that it silently reused the pin configuration left by phase C and
+never touched P10/P15 — is equally consistent with `status=0` and would be harmless. ⛔ **The bench
+cannot distinguish those without analysis it does not own, and repeating the run twice more would
+exercise the unknown case twice more.** So run 1 stands alone, and `BAD2` was never attempted.
+
+⭐ **Nothing is known to be damaged.** No card is seated in either external socket (`rig-state`), the
+probe writes nothing, and phases E and F completed normally afterwards.
+
+## 4. WHAT THIS DOES AND DOES NOT SETTLE
+
+- ✅ **The v2 additions were the right place to look** — v1's 108 clean transitions plus this shows the
+  difference is not the bare cycle.
+- ⛔ **It is NOT the stall reproducer the brief was hunting.** `mount_tests` stalls at unmount and
+  re-init; this is a rejected-mount path returning success. **They may be the same defect or two; the
+  bench is not ruling.**
+- ⚠ **Phases E and F are only 1 sample each**, and D beyond cycle 1 is **unmeasured**.
+
+## STATE AT HAND-BACK
+
+- **Side: bench.** Tree on **`main`**, scoped `bb2a839`, scoped clean, nothing staged, **no source
+  edited by this side.** No checkouts.
+- Card `$0000_0F14`, EDGE, untouched (probe writes nothing); last known `STATUS: CLEAN`.
+- **Run 1 of 3 completed. Runs 2 and 3 NOT taken, deliberately, per §4.3.**
+
+## OPEN QUESTIONS
+
+1. ⛔⛔ **`mount()` accepted an invalid pin geometry that the regression suite proves it rejects from a
+   clean start.** Identical arguments, different preceding state. **Release-gate shaped: a public API
+   accepting a configuration it documents as invalid.**
+2. ⛔ **Does the accepted mount actually drive P10/P15?** That decides whether this is a software-only
+   wrong answer or one that reaches two fitted external sockets. **The bench cannot answer it without
+   a source reading it does not own.**
+3. ⚠ **`BAD2` (P20 = the 4-pin adapter's CS) was never attempted** — unknown whether it is refused.
+4. ⚠ Phases E/F have one sample each; D past cycle 1 is unmeasured.
