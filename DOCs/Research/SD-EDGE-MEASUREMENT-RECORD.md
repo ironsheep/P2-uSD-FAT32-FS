@@ -365,6 +365,20 @@ that run.** The phase cells R2, R3 and R10 are measured in every capture. Take t
 **identical means phase is unaffected and the pad tables stand; a shift means the shipped pads were
 chosen on a build no user runs.** Nothing extra needs building — the rows are already there.
 
+⛔⛔ **And the sweeps cannot be fixed the way this capture vehicle was — they are irreducibly
+instrumented.** `SD_bus_capture` needed the gate for one read-only getter, so deriving `hp` removed
+it. The sweeps call `debugSetTxAlignDelay()`, `debugSetAlignDelayOffset()`, `debugSetSampleMode()`,
+`debugSetTxWypinEarly()`, `debugSetTxPadRuleEnabled()` and `debugSetAlignFloorRuleEnabled()` — the
+behaviour-changing knobs, all behind `#ifdef SD_INCLUDE_INSTRUMENT` (`:3771`), which the driver's
+header (`:30`) states **implies `SD_INCLUDE_DEBUG`**. **A sweep must set the pad it sweeps, so it can
+never run without the gate that brings the thirteen statements.**
+
+⛔ **So the two outcomes of the R2/R3/R10 comparison are not equally cheap.** Unaffected, and the
+sweeps' results are valid for production despite being taken instrumented — nothing more is owed.
+Affected, and *"re-run the sweeps clean"* **is not an available remedy**; the pads would have to be
+re-derived from captures, which is a larger piece of work than the sweep infrastructure that produced
+them. That asymmetry is worth knowing before the run, not after.
+
 ⚠ **And the capture cannot tell you any of this.** The `[[CAP-H]]` header records the capture arm,
 the card, `sysclk`, `hp`, `spihz` and every gate verdict — but **not the driver's compiled feature
 set**. A reader holding only the `.cap` file cannot determine which build produced it. For a
