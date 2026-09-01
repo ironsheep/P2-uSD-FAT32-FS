@@ -24703,3 +24703,73 @@ control bounds "the board cannot complete a 58-second job" — which is refuted 
 3. ⚠ **The garbage line is a corrupt test COUNTER**, captured verbatim above; byte-level corruption is
    intermittent (0, 0, 1 this round vs 8 and 296 in R23).
 4. ⚠ **My duration-equivalence control bounds less than I have been implying** — see §5.
+
+---
+
+# ROUND 26 — session 140, bench. THE BARE MOUNT CYCLE DOES NOT REPRODUCE IT — 108/108 CLEAN
+
+**Bench (executing side).** Custody 2026-09-01T00:44:16Z; brief `8166b67`, scoped `ccf40ed` (driver
+unchanged at `32df6b1`; `ccf40ed` adds the probe only). Card `$0000_0F14`, EDGE, **no power cycle
+between runs — that is the pattern under test.**
+
+## 1. THE PROBE WAS VALIDATED BEFORE IT WAS TRUSTED
+
+The project's standing rule is that a diagnostic asks the driver and never the pins — *the tell is a
+diagnostic with no `OBJ` block naming `micro_sd_fat32_fs`*. Checked:
+
+- `OBJ sd : "micro_sd_fat32_fs"` — present (line 41).
+- **Zero** occurrences of `pinh(`/`pinl(`/`wrpin`/`sp_transfer`/`drvh`/`drvl`.
+- Progress prints **before** each call, so a hang names the operation that never returned.
+
+## 2. ⭐⭐ ALL THREE RUNS COMPLETE. 36 CYCLES EACH. NOT ONE FAILURE.
+
+| run | result | elapsed | phase A | phase B | phase C | FAILED | sanitized |
+|---|---|---|---|---|---|---|---|
+| 1 | ✅ COMPLETED | 137 s | 12 ok | 12 ok | 12 ok | 0 | 0 |
+| 2 | ✅ COMPLETED | 137 s | 12 ok | 12 ok | 12 ok | 0 | 0 |
+| 3 | ✅ COMPLETED | 137 s | 12 ok | 12 ok | 12 ok | 0 | 0 |
+
+⭐ **VERIFIED POSITIVELY, NOT FROM `RUN COMPLETED`.** The per-cycle `ok` lines were counted in every
+log — `A=12 B=12 C=12` three times over — because this project has been bitten by a dead run scoring
+green on the end marker alone. **108 mount-state transitions, 0 failures.**
+
+**This is the design's `ALL COMPLETE` branch:** the bare mount/unmount, initCardOnly/unmount and
+alternating cycles **do not reproduce the fault**, so `mount_tests` does something the probe does not,
+and that difference is what is next. ⛔ **Naming that difference is analysis and is the container's** —
+the bench records the negative.
+
+⭐ **And it is a strong negative, not a weak one:** each probe run was **137 s**, *longer* than the
+120 s ceiling at which `mount_tests` has been timing out all evening, on the same board and the same
+card, with no power cycle between the three. Whatever is wrong, it is not "this board cannot sustain
+137 seconds of mount-state work."
+
+## 3. ⚠ AN INSTRUMENT DEFECT — THE PROBE'S OWN SUMMARY LINE NEVER ARRIVES
+
+All three logs end the same way:
+
+```
+=== probe c
+[SYSTEM] End marker "END_SESSION" detected - initiating shutdown
+```
+
+**The final summary line is truncated mid-word in every run** — this project's known `END_SESSION`
+drain-delay, which a `waitms(500)` before the marker fixes. ⛔ **It cost nothing here because the
+verdict was taken from the counted cycle lines rather than the summary** — but a future reader who
+trusts that line will find it absent, and a checker that greps for it would score every run as
+incomplete. Flagged; the file is the container's to change.
+
+## STATE AT HAND-BACK
+
+- **Side: bench.** Tree on **`main`**, scoped `ccf40ed`, scoped clean, nothing staged, **no source
+  edited by this side.** No checkouts.
+- Card `$0000_0F14`, EDGE, untouched by this round's work (the probe writes nothing) — last known
+  `STATUS: CLEAN` from R25.
+- **All three briefed runs completed.** No stop fired.
+
+## OPEN QUESTIONS
+
+1. ⭐⭐ **The bare mount cycle is CLEAN, 108/108.** The fault needs whatever `mount_tests` does beyond
+   mount/unmount/initCardOnly. Per the design, that difference is next — container-side to name.
+2. ⚠ **`SD_mount_cycle_probe` truncates its own summary line** (drain delay).
+3. ⛔ Still unexplained overall: `mount_tests` at 1 pass in 9 today, stalls clustered at unmount and
+   re-init, and the only pass being the first load after a power cycle.
