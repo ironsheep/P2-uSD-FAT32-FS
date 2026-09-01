@@ -5397,3 +5397,117 @@ zero we never sent.** The shipped order has no such exposure because WYPIN is la
 - **One attempt per item**, no grinding — but ⭐ **do continue to the NEXT item** after a collapse-free
   failure. A failed item is data; only a collapse ends the session.
 - **No card swaps.** Everything here is the seated `$0000_0F14`.
+
+---
+
+# Container hand-off — 2026-09-01, session 110. *** START HERE. *** The instrument was inside the window it measures. It no longer is.
+
+**No bench session ran today.** Stephen said the bench was away "for a while" and asked for work that
+needs no hardware. This is the queue that built up, and **three of the four items are ready to run the
+moment a card is seated.**
+
+⛔ **Read §1 before running anything else — it changes how every timing number this project holds
+should be read.**
+
+## 1. ⛔⛔ EVERY CAPTURE EVER TAKEN MEASURED A DRIVER NO USER SHIPS
+
+The thirteen diagnostic Spin2 statements A0.2 was supposed to remove from `readSector`'s S3 and S5
+windows **are still in those windows.** They were **gated, not relocated** — five at
+`micro_sd_fat32_fs.spin2:10070-10076` (four of them hub byte reads), eight at `:10127-10136`, all
+behind `#ifdef SD_INCLUDE_DEBUG`. Those are **exactly** the intervals R6 and R12 report.
+
+And `SD_bus_capture.spin2` exported `SD_INCLUDE_INSTRUMENT`, which implies `SD_INCLUDE_DEBUG`. **So the
+instrument compiled the statements into the very window it was measuring, and the file could not have
+told you.** Punch item (u); task #168.
+
+⭐ **FIXED IN THE VEHICLE, `84184d9`.** It needed the gate for exactly one call, `debugGetCurrentHp()`.
+`hp` is now derived from `getSPIFrequency()`, which is ungated — the driver sets
+`spi_freq := clkfreq / (half_period * 2)`, so `hp = clkfreq / (2 * f_spi)` recovers it exactly
+(verified over 9 970 combinations, ten clock frequencies, hp 4–1000, zero mismatches). The vehicle now
+exports **RAW, REGISTERS, SPEED only** — no DEBUG, no INSTRUMENT, zero `sd.debug*` calls — and builds
+105/0. **No driver change was needed; the constraint that seemed to force one did not exist.**
+
+## 2. ⭐⭐ THE RUN THAT MATTERS MOST — re-capture the pair on the clean vehicle
+
+Same card (`$0000_0F14`), same `hp`, same sector, same arms as the v2 pair. Then run
+`tools/cap_measure.py` on the new pair and compare against the contaminated one.
+
+⚠ **The driver moved today but not in a way that affects this comparison**, and it is worth knowing
+why rather than assuming: the changes are `freeClusterChain`'s loop cap (not in the sector read/write
+path) and four fault-injection hooks gated on `SD_INCLUDE_TEST_HOOKS`, **which this vehicle does not
+export**, so they are not compiled in. The pairs are comparable.
+
+### ⛔ PRE-REGISTERED HERE, BEFORE THE RUN. Do not adjust these afterwards.
+
+**Two deltas, and the second is more important than the first.**
+
+**(a) The timing price — R6 and R12.** The clean build removes 5 statements from R6's window and 8
+from R12's. On the project's standing prior of 200–600 sysclks per five interpreted statements:
+
+| | now (instrumented) | predicted clean |
+|---|---|---|
+| R6 | 1 785 / 1 790 | **1 185 – 1 585** (a 200–600 drop) |
+| R12 | 2 044 / 2 030 | **1 084 – 1 724** (a 320–960 drop) |
+
+⭐ **The sharp outcome is the one that refutes, so state it plainly: if the drop is MUCH SMALLER than
+that — say under 100 samples — then the statements are NOT what dominates these windows**, the 3x-over-band
+reading has a different cause entirely, and that is a larger finding than the one this run set out to
+confirm. The per-statement model is *already* impeached by its own ratio (eight statements against
+five predicts 1.6; the measurement gives 2044/1785 = 1.145), so treat a small drop as the **expected
+surprise**, not as a failed run.
+
+**(b) ⛔ The one that touches shipped configuration — the phase cells R2, R3, R10, W3, W6.**
+
+**PRE-REGISTERED: these are IDENTICAL between the two builds.** The statements execute *before* the
+burst and alignment is a `WAITX` from the SCK start, so the whole burst should shift together and
+*relative* phase should not move.
+
+⛔ **If they move, the shipped phase pads are in question.** `SD_tx_phase_shmoo`, `SD_hs_align_sweep`
+and `SD_phase_sweep_test` — where the driver's `align_delay` and pad values come from — all export
+`SD_INCLUDE_ALL`, and the sprint plan (`:171`) describes the S3 statements as sitting *"inside the
+phase window that sets the burst's alignment."*
+
+⛔⛔ **And the remedy is asymmetric, which is why this is pre-registered rather than discovered.** The
+sweeps **cannot** be de-contaminated the way the capture vehicle was: they call
+`debugSetTxAlignDelay()`, `debugSetSampleMode()`, `debugSetTxWypinEarly()` and friends — all behind
+`SD_INCLUDE_INSTRUMENT`, which implies `DEBUG`. **A sweep must set the pad it sweeps.** So if phase
+moves, *"re-run the sweeps clean"* is not available; the pads would have to be re-derived from
+captures, which is much larger than the sweep infrastructure that produced them.
+
+## 3. First observation of the three safety guards — `SD_RT_guard_limb_tests.spin2` (NEW)
+
+```
+cd tools && ./run_test.sh ../src/regression-tests/SD_RT_guard_limb_tests.spin2 -t 120
+```
+
+⛔ **Formattable card only — never `$0000_0E2F`, never the Kingston 2GB.**
+
+Five groups. Each provokes a guard through its **real path** with a **paired disarmed control in the
+same session** — an injected arm without its control proves nothing. **No guard in this family has ever
+been observed to fire**; that is what this closes.
+
+⚠ **The filesystem-tier group asserts `E_IO_ERROR`, not `E_BAD_CHAIN`, and that is deliberate** — see
+punch (w). All 23 filesystem-tier `writeSector()` call sites flatten the return code, so
+`E_BAD_CHAIN` cannot escape; the test uses `debugGetWriteRefusedCount()`/`Sector()` as the channel
+naming which guard fired.
+
+⚠ Guard 3's cyclic arm runs 100 001 iterations. **Wall-clock is unmeasured** and the all-cache-hit
+reasoning is from source, not observation — allow generous time and watch for an unexpected card write.
+⚠ Guard 1b's provoked case leaks one cluster per run by construction; same bounded leak already
+accepted in `SD_RT_file_ops_tests`, reclaimed by an fsck sweep.
+
+## 4. Full regression, because three driver commits landed unverified
+
+`260fe38` (loop-cap fix), `dd1f8f6` and `e131872` (the fault-injection hooks). All are compile-verified
+only — **105/0, style/instrumentation/error-handling/single-driver/END_SESSION all clean** — but
+nothing has run on silicon. ⭐ `260fe38` is the interesting one: `freeClusterChain` carried **two** loop
+caps on one counter with one threshold, and the newer one **could never fire**. Punch (t).
+
+## 5. Still needs Stephen, not the bench
+
+- **Punch (s)** — the >25 MHz write clamp, unchanged: needs a card that negotiates above 25 MHz.
+- **Punch (v) + (w) together** — the mounted raw-write refusal and the flattened error code. ⛔ They
+  interact: the only path that surfaces `E_BAD_CHAIN` from guard 1 is the raw one (v) questions, so
+  fixing (v) alone makes the code unobservable by anybody.
+- **The archived M1 prior** — reserved 2026-08-28 as *"not called here"*. Three independent captures
+  over four days now read 12 in three bins; the archive is the lone outlier.
