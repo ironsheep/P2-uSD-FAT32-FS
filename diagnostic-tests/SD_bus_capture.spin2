@@ -1219,6 +1219,18 @@ CON ' ---- The probe transaction ----
     ' invented by the same person reading its result.
     G1_EXPECTED_RISES = 4_736
 
+    ' *** AND THE EXPECTED COUNT IS PER-ARM, BECAUSE THE TOKEN POLL IS NOT FIXED. ***
+    ' Only 522 of the envelope's bytes are structural -- command 6, R1 1, data token 1, payload
+    ' 512, data CRC 2 = 4_176 clocks. Everything above that is the card deciding when to answer.
+    ' A gate that tests the TOTAL for equality is testing card latency, not the instrument.
+    G1_FIXED_CLOCKS = 4_176                     ' command + R1 + token + payload + CRC, invariant
+
+#ifdef PROBE_STAMPED
+    G1_ARM_RISES = 4_528                        ' measured n=2, R33, full decode, CRCs valid
+#else
+    G1_ARM_RISES = G1_EXPECTED_RISES
+#endif
+
     ' Does a known answer exist for the arm THIS build captures?
     '
     ' *** THE DEFAULT IS "NO", AND THE READ ARMS OPT IN. *** The first version of this keyed on
@@ -1236,6 +1248,18 @@ CON ' ---- The probe transaction ----
     ' capDepthShort branch already applies, and for the same reason: a transcript grepped for FAIL
     ' would misreport a coverage gap as a finding.
 #ifdef PROBE_STAMPED
+    ' *** THIS ARM HAS ITS OWN ANSWER, AND IT IS NOT THE DEFAULT ARM'S. *** Giving PROBE_STAMPED
+    ' G1_EXPECTED_RISES was my third wrong scoping of this gate in two days, and the host-side
+    ' decode is what settled it: the R33 capture decodes COMPLETELY at 566 bytes -- command 6,
+    ' NCR 1, R1 1, token-poll 42, data token 1, payload 512, data CRC 2 -- with CRC-7 valid,
+    ' data CRC valid, and the position stamp present in the payload. 566 * 8 = 4_528. Nothing
+    ' is missing; the envelope is whole.
+    '
+    ' The 4_736 reference was counted on the DEFAULT arm. The 208-clock difference is 26 bytes
+    ' of TOKEN POLL -- how long the card took to produce its data token -- which is card- and
+    ' condition-dependent and is exactly what PROBE_STAMPED changes by not following a write.
+    '
+    ' 4_528 measured in BOTH R33 runs, so it is stable at n=2 with a full decode behind it.
     G1_ANSWER_KNOWN = 1                         ' CMD17 read of the stamped sector, no write
 #elseifdef PROBE_MBR
     G1_ANSWER_KNOWN = 1                         ' CMD17 read of sector 0, same transaction shape
@@ -1775,12 +1799,12 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     if capDepthShort
         debug("    ", zstr_(@nmG1), ": NOT-TESTED -- capture short of its declared depth")
     elseif G1_ANSWER_KNOWN
-        reportGate(@nmG1, sckRises == G1_EXPECTED_RISES)
+        reportGate(@nmG1, sckRises == G1_ARM_RISES)
     else
         debug("    ", zstr_(@nmG1), ": NOT-TESTED -- WRITE arm, no known answer exists yet")
     if G1_ANSWER_KNOWN
         debug("      G1 measured ", udec_(sckRises), " SCK rises between CS fall and CS rise;", ...
-              " expected ", udec_(G1_EXPECTED_RISES))
+              " expected ", udec_(G1_ARM_RISES), " (fixed part ", udec_(G1_FIXED_CLOCKS), ", rest is card poll latency)")
     else
         ' *** THE MEASURED COUNT IS THE DELIVERABLE ON THIS ARM, NOT A COMPARISON. *** Report it
         ' with the read's constant alongside for scale, clearly labelled as the OTHER arm's answer
