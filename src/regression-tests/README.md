@@ -45,8 +45,9 @@ Automated regression test suite for the P2 SD Card Driver. All tests execute on 
 | **FAT Chain Tests** | Cross-boundary overwrite follows the FAT chain; mid-sector append preserves leading bytes | 2 |
 | **Write Integrity Tests** | Content written is content stored: byte-level verification against an independently generated pattern across sector boundaries (511/512/513, 1023/1024/1025), cluster boundaries derived from `clusterBytes()` at run time, three files written interleaved, and a raw multi-block round-trip that bypasses the file layer. Classifies a mismatch as SHIFTED-LATE / SHIFTED-EARLY / OTHER so a write-phase fault is named on sight | 13 |
 | **v1.8.0 Contract Tests** | API contract surface introduced in v1.8.0 | 17 |
-| | **Additional Total** | **270** |
-| | **Grand Total (29 suites)** | **604** |
+| **Guard Limb Tests** | The FAILING limb of three safety guards added in 410e20e, each provoked through its real path with a paired disarmed control: writeSector()'s metadata-region floor (raw tier and filesystem tier), do_write_h()'s ROOT_CLUSTER floor, freeClusterChain()'s below-ROOT_CLUSTER link and its loop cap | 31 |
+| | **Additional Total** | **301** |
+| | **Grand Total (30 suites)** | **635** |
 
 > ⚠ **590 IS STALE AND KNOWINGLY SO.** It predates `SD_RT_v180_contract_tests` (17) and the
 > `TX Phase-Cliff Rule` group added to the speed suite (4). It is left as a **parseable number**
