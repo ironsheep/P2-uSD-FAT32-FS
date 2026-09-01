@@ -1,0 +1,459 @@
+'' =================================================================================================
+''
+''   File....... SD_RT_guard_limb_tests.spin2
+''   Purpose.... Provoke the FAILING limb of each of the three safety guards added in
+''               410e20e/260fe38, through the guard's own real code path, and prove the
+''               driver reports it correctly. Pairs every provoked case with a control
+''               that runs the identical operation with the injection disarmed.
+''
+''               WHY THIS SUITE EXISTS. All three guards existed and looked correct, but
+''               nothing in the tree could provoke any of them -- "it can fail" was
+''               structural, never demonstrated. This project's standing rule: a
+''               discriminator is not verified until its NEGATIVE case is measured. The
+''               v1.8.0 card-presence discriminator shipped INVERTED because only its
+''               positive limb was ever seen (task #149).
+''
+''               GUARD 1 -- writeSector()'s metadata-region floor (~:10533). Refuses any
+''               filesystem-tier write below vbr_sec. Reached here through the REAL raw
+''               write path (writeSectorRaw), which hands its caller-supplied sector to
+''               writeSector() unchanged -- no injection needed; the guard's own
+''               parameter IS the path.
+''
+''               GUARD 1b -- do_write_h()'s twin (h_sector[handle] < root_sec). Reached
+''               by fabricating a PC-written cluster-0 empty file (established idiom,
+''               see SD_RT_file_ops_tests' makeClusterZeroFile) and substituting the
+''               freshly-allocated first cluster's sector, right where the real
+''               allocator's answer is assigned and before the write loop's floor check
+''               ever sees it -- the same shape as an upstream chain-walk defect would
+''               have produced.
+''
+''               GUARD 2 -- freeClusterChain()'s below-ROOT_CLUSTER floor. Reached by
+''               substituting the value the FAT link read really returned, at the exact
+''               line the real read landed, modeling the 2026-08-28 finding (FAT[0][0]
+''               read 0 where FAT32 requires an end-of-chain marker).
+''
+''               GUARD 3 -- freeClusterChain()'s loop cap. Reached by making the
+''               substituted link read back the SAME cluster every time, building a real
+''               self-referential cycle the walk actually runs around
+''               FREE_CHAIN_LOOP_LIMIT + 1 times before the cap's own comparison fires --
+''               not by asserting loop_count.
+''
+''               Every injection substitutes a VALUE at the point a real defect would
+''               have produced it; none of the hooks re-implements a guard's own
+''               comparison (see setTestForceWriteSector/setTestForceBadFatLink/
+''               setTestForceCyclicChain doc comments in the driver for the full case).
+''
+''   Author..... Iron Sheep Productions, LLC
+''   Updated.... 01 SEP 2026
+''
+'' =================================================================================================
+
+CON
+    _CLKFREQ = 350_000_000
+    DEBUG_BAUD = 2_000_000
+
+    SD_CS = 60, SD_MOSI = 59, SD_MISO = 58, SD_SCK = 61
+
+    ' Sanctioned scratch LBA -- same convention as SD_RT_raw_sector_tests /
+    ' SD_RT_write_integrity_tests: past all FAT32 metadata, safe to overwrite and restore.
+    RAW_LBA    = 100_000
+
+#pragma exportdef SD_INCLUDE_ALL
+
+OBJ
+    sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
+
+DAT
+    ' Guard 1b fixtures (cluster-zero idiom, one per test so the paired control is
+    ' independent of the provoked case)
+    czFileA         BYTE    "GLZEROA.TXT", 0
+    sfnZeroA        BYTE    "GLZEROA TXT"
+    czFileB         BYTE    "GLZEROB.TXT", 0
+    sfnZeroB        BYTE    "GLZEROB TXT"
+
+    ' Guard 2/3 fixtures
+    chainFileA      BYTE    "GLCHAINA.BIN", 0
+    chainFileB      BYTE    "GLCHAINB.BIN", 0
+    chainFileC      BYTE    "GLCHAINC.BIN", 0
+
+VAR
+    BYTE    sectorBuffer[sd.SECTOR_SIZE]
+    BYTE    sectorBuffer_guard[16]
+    BYTE    wrBuf[64]
+    BYTE    wrBuf_guard[16]
+
+    LONG    czSec
+    LONG    czOfs
+    WORD    czOrigHi
+    WORD    czOrigLo
+
+CON { suite cog }
+
+  ' Stack for the launched suite cog. Deliberately GENEROUS to begin with: the watermark
+  ' is the measurement, and a stack sized before anyone has measured one would report
+  ' saturation (a floor) rather than a peak. Size this DOWN from real watermarks once a
+  ' full sweep has reported them -- never up from a guess.
+  SUITE_STACK_LONGS = 1024
+
+DAT { suite cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack. *** It is isp_stack_check's
+' memory, not ours: prepStackForCheck() writes its sentinel one long past the end of the
+' stack, and that is how an overflow is detected at all. Put anything between them and the
+' guard lands on that variable instead, turning the overflow detector into a detector of
+' its own corruption.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+PUB go() | suiteCog
+'' Suite entry point. Cog 0 does NOT run the tests -- it launches them and watches.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    suiteCog := cogspin(NEWCOG, runSuiteBody(), @suite_stack)
+    utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS)
+
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI runSuiteBody()
+' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
+' so that an early return inside the body -- a failed mount, a missing fixture -- still
+' tells the observer the suite finished instead of leaving it to time out.
+
+    runTests()
+    suite_done := 1
+
+PRI runTests()
+
+    if sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK) < 0
+        debug("MOUNT FAILED: ", sdec_(sd.error()))
+        return
+
+    sd.clearTestErrors()                                                        ' start from a known-disarmed state
+
+    guard1Group()
+    guard1bGroup()
+    guard2Group()
+    guard3Group()
+
+    sd.clearTestErrors()                                                        ' leave no hook armed behind us
+    sd.unmount()
+
+
+'' -------------------------------------------------------------------------------------
+'' Guard 1 -- writeSector()'s metadata-region floor, reached through the real raw-write
+'' path (writeSectorRaw hands its caller's sector to writeSector() unchanged -- no
+'' injection needed, the parameter IS the path)
+'' -------------------------------------------------------------------------------------
+PRI guard1Group() | status, refusedBefore, sectorBefore
+
+    utils.startTestGroup(@"Guard 1 -- writeSector() metadata-region floor")
+
+    ' Baseline: the floor must not have fired yet in this session
+    utils.startTest(@"Precondition: floor has not fired yet")
+    utils.evaluateSingleValue(sd.debugGetWriteRefusedCount(), @"refused count before test", 0)
+
+    ' Provoked case: a genuine raw write to LBA 0 while mounted in filesystem mode.
+    ' vbr_sec > 0 always holds once mounted, so sector 0 is always below it.
+    '
+    ' *** WHAT THIS TEST PINS, AND WHY THAT IS NOT THE SAME AS ENDORSING IT. ***
+    ' This asserts the driver's CURRENT behaviour, and that behaviour is an OPEN
+    ' QUESTION -- punch item (v). writeSectorRaw()'s own doc comment says "Bypasses
+    ' filesystem. Requires initCardOnly() or mount() first", which promises the call
+    ' works after mount(); the floor then refuses it for every sector below vbr_sec,
+    ' and does so with E_BAD_CHAIN, whose documented meaning is "cluster chain
+    ' disagrees with the directory entry" -- a description of something else entirely.
+    ' If Stephen rules the refusal wrong, or rules the code should differ, THIS TEST
+    ' IS EXPECTED TO GO RED and must be updated with the fix rather than worked around.
+    '
+    ' *** NOTE ALSO WHAT IS *NOT* COVERED HERE. This provokes the floor through the RAW
+    ' tier, where the caller supplies sector 0 itself. The defect the floor exists to
+    ' catch is a FILESYSTEM-tier write whose sector was computed wrongly by a chain
+    ' walk, and that limb has no injection and remains unexercised -- the guard's real
+    ' path is still unproven even after this suite passes.
+    utils.fillBufferWithPattern(@sectorBuffer, sd.SECTOR_SIZE, 1)
+    status := sd.writeSectorRaw(0, @sectorBuffer)
+    utils.startTest(@"writeSectorRaw(0, ...) while mounted is refused")
+    utils.evaluateSingleValue(status, @"status", sd.E_BAD_CHAIN)
+
+    utils.startTest(@"Refused counter incremented")
+    utils.evaluateSingleValue(sd.debugGetWriteRefusedCount(), @"refused count after", 1)
+
+    utils.startTest(@"Refused sector names the right sector")
+    utils.evaluateSingleValue(sd.debugGetWriteRefusedSector(), @"refused sector", 0)
+
+    ' Paired control: the identical call at a sector at/above vbr_sec must succeed --
+    ' proving the floor is discriminating on sector, not refusing every raw write.
+    refusedBefore := sd.debugGetWriteRefusedCount()
+    utils.fillBufferWithPattern(@sectorBuffer, sd.SECTOR_SIZE, 2)
+    status := sd.writeSectorRaw(RAW_LBA, @sectorBuffer)
+    utils.startTest(@"CONTROL: writeSectorRaw() at a safe sector succeeds")
+    utils.evaluateSingleValue(status, @"status", sd.SUCCESS)
+
+    utils.startTest(@"CONTROL: refused counter unchanged by the safe write")
+    utils.evaluateSingleValue(sd.debugGetWriteRefusedCount(), @"refused count", refusedBefore)
+
+
+'' -------------------------------------------------------------------------------------
+'' Guard 1b -- do_write_h()'s twin (h_sector[handle] < root_sec), reached by
+'' substituting the freshly-allocated first cluster's sector on a fabricated
+'' PC-written cluster-zero file, right where the allocator's real answer is assigned
+'' -------------------------------------------------------------------------------------
+PRI guard1bGroup() | handle, bytesWritten, result, status
+
+    utils.startTestGroup(@"Guard 1b -- do_write_h() metadata-region floor")
+
+    ' Provoked case
+    utils.startTest(@"Fabricate cluster-0 empty file (raw patch)")
+    result := makeClusterZeroFile(@czFileA, @sfnZeroA)
+    utils.evaluateBool(result, @"fixture fabricated", true)
+
+    if result
+        sd.setTestForceWriteSector(0)                                           ' one-shot: corrupt the lazy alloc's sector to LBA 0
+        handle := sd.openFileWrite(@czFileA)
+        utils.startTest(@"openFileWrite on cluster-0 file")
+        utils.evaluateSingleValue(handle >= 0, @"handle valid", true)
+
+        if handle >= 0
+            utils.fillBufferWithPattern(@wrBuf, 32, 3)
+            bytesWritten := sd.writeHandle(handle, @wrBuf, 32)
+            utils.startTest(@"Lazy-allocated write with corrupted sector is refused")
+            utils.evaluateSingleValue(bytesWritten, @"bytes written", sd.E_BAD_CHAIN)
+
+            utils.startTest(@"handleError() reports E_BAD_CHAIN")
+            utils.evaluateSingleValue(sd.handleError(handle), @"handle error", sd.E_BAD_CHAIN)
+
+            sd.closeFileHandle(handle)                                          ' release the slot; see KNOWN BOUNDED LEAK note below
+
+        ' KNOWN BOUNDED LEAK, same pattern as SD_RT_file_ops_tests' cluster-zero fixture:
+        ' the aborted lazy allocation still consumed a real cluster from the FAT (the
+        ' allocator ran before the injected sector corrupted the write loop's target).
+        ' The on-disk directory entry was never republished (the failure happened before
+        ' any HF_DIRSTALE flush), so restoring the raw patch and deleting through the
+        ' front door cleans up the fixture; the one orphaned cluster is reclaimed by the
+        ' next fsck sweep, exactly like the accepted precedent.
+        utils.startTest(@"Fixture cleanup (restore + delete)")
+        utils.evaluateBool(restoreClusterZeroFile(@czFileA), @"restore+delete", true)
+
+    ' Paired control: identical fixture, injection left disarmed (setTestForceWriteSector
+    ' is one-shot and was already consumed above), must succeed.
+    utils.startTest(@"CONTROL: Fabricate second cluster-0 empty file")
+    result := makeClusterZeroFile(@czFileB, @sfnZeroB)
+    utils.evaluateBool(result, @"fixture fabricated", true)
+
+    if result
+        handle := sd.openFileWrite(@czFileB)
+        utils.startTest(@"CONTROL: openFileWrite on cluster-0 file")
+        utils.evaluateSingleValue(handle >= 0, @"handle valid", true)
+
+        if handle >= 0
+            utils.fillBufferWithPattern(@wrBuf, 32, 4)
+            bytesWritten := sd.writeHandle(handle, @wrBuf, 32)
+            utils.startTest(@"CONTROL: lazy-allocated write with NO injection succeeds")
+            utils.evaluateSingleValue(bytesWritten, @"bytes written", 32)
+
+            status := sd.closeFileHandle(handle)
+            utils.startTest(@"CONTROL: close succeeds")
+            utils.evaluateSingleValue(status, @"status", sd.SUCCESS)
+
+        utils.startTest(@"CONTROL: delete succeeds")
+        utils.evaluateSingleValue(sd.deleteFile(@czFileB), @"status", sd.SUCCESS)
+        czSec := -1                                                             ' no raw patch pending -- deleted through the front door
+
+
+'' -------------------------------------------------------------------------------------
+'' Guard 2 -- freeClusterChain()'s below-ROOT_CLUSTER floor, reached by substituting the
+'' value the real FAT-link read returned, right at the read
+'' -------------------------------------------------------------------------------------
+PRI guard2Group() | handle, status
+
+    utils.startTestGroup(@"Guard 2 -- freeClusterChain() below-ROOT_CLUSTER floor")
+
+    ' Provoked case: a real file with a real chain, deleted with its first link
+    ' substituted to a value below ROOT_CLUSTER -- the 2026-08-28 shape (FAT[0][0] == 0).
+    handle := sd.createFileNew(@chainFileA)
+    utils.startTest(@"Create fixture file")
+    utils.evaluateSingleValue(handle >= 0, @"handle valid", true)
+
+    if handle >= 0
+        utils.fillBufferWithPattern(@wrBuf, 64, 5)
+        sd.writeHandle(handle, @wrBuf, 64)
+        sd.closeFileHandle(handle)
+
+        sd.setTestForceBadFatLink(0)                                            ' one-shot: next FAT link read comes back 0
+        status := sd.deleteFile(@chainFileA)
+        utils.startTest(@"Delete with corrupted first link is refused")
+        utils.evaluateSingleValue(status, @"status", sd.E_BAD_CHAIN)
+
+        ' ORDER MATTERS (do_delete's own contract): the entry is already marked deleted
+        ' on disk before the chain is freed, so the refusal leaves an orphaned chain
+        ' rather than a live entry over freed clusters -- the safer of the two failure
+        ' shapes, and not a defect this test is exercising.
+
+    ' Paired control: identical setup, injection left disarmed (one-shot already
+    ' consumed above), must succeed.
+    handle := sd.createFileNew(@chainFileB)
+    utils.startTest(@"CONTROL: create fixture file")
+    utils.evaluateSingleValue(handle >= 0, @"handle valid", true)
+
+    if handle >= 0
+        utils.fillBufferWithPattern(@wrBuf, 64, 6)
+        sd.writeHandle(handle, @wrBuf, 64)
+        sd.closeFileHandle(handle)
+
+        status := sd.deleteFile(@chainFileB)
+        utils.startTest(@"CONTROL: delete with NO injection succeeds")
+        utils.evaluateSingleValue(status, @"status", sd.SUCCESS)
+
+
+'' -------------------------------------------------------------------------------------
+'' Guard 3 -- freeClusterChain()'s loop cap, reached by making the substituted link read
+'' back the SAME cluster every time -- a real self-referential cycle the walk actually
+'' runs around FREE_CHAIN_LOOP_LIMIT + 1 times
+'' -------------------------------------------------------------------------------------
+PRI guard3Group() | handle, status
+
+    utils.startTestGroup(@"Guard 3 -- freeClusterChain() loop cap")
+
+    ' Provoked case
+    handle := sd.createFileNew(@chainFileC)
+    utils.startTest(@"Create fixture file")
+    utils.evaluateSingleValue(handle >= 0, @"handle valid", true)
+
+    if handle >= 0
+        utils.fillBufferWithPattern(@wrBuf, 64, 7)
+        sd.writeHandle(handle, @wrBuf, 64)
+        sd.closeFileHandle(handle)
+
+        sd.setTestForceCyclicChain(true)                                        ' sticky -- every link read loops on itself
+        status := sd.deleteFile(@chainFileC)
+        sd.setTestForceCyclicChain(false)                                       ' MUST disarm immediately -- sticky hook, not one-shot
+
+        utils.startTest(@"Delete of a cyclic chain is refused")
+        utils.evaluateSingleValue(status, @"status", sd.E_BAD_CHAIN)
+
+        ' Same ORDER MATTERS shape as guard 2: entry already marked deleted, chain left
+        ' unfree (safer than freeing a live entry's clusters out from under it).
+
+    ' Paired control: hook is disarmed (cleared above); an ordinary chain must delete
+    ' cleanly, proving the loop cap does not fire on a healthy chain.
+    utils.startTest(@"CONTROL: cyclic-chain hook is disarmed")
+    handle := sd.createFileNew(@"GLCTRL.BIN")
+    utils.evaluateSingleValue(handle >= 0, @"handle valid", true)
+
+    if handle >= 0
+        utils.fillBufferWithPattern(@wrBuf, 64, 8)
+        sd.writeHandle(handle, @wrBuf, 64)
+        sd.closeFileHandle(handle)
+
+        status := sd.deleteFile(@"GLCTRL.BIN")
+        utils.startTest(@"CONTROL: delete with NO injection succeeds")
+        utils.evaluateSingleValue(status, @"status", sd.SUCCESS)
+
+
+'' -------------------------------------------------------------------------------------
+'' Cluster-zero fixture helpers -- copy of the reference implementation in
+'' SD_RT_file_ops_tests/SD_RT_directory_tests, parameterized for this suite's two
+'' fixtures (idiom decided 2026-08-10; it cannot live in isp_rt_utilities -- that object
+'' deliberately holds no sd reference).
+'' -------------------------------------------------------------------------------------
+PRI makeClusterZeroFile(pName, pSfn) : bOk | rootSec, secIdx, entryOfs, pEntry, bDone
+' Fabricate what a PC writes for an empty file: a directory entry whose first-cluster
+' words are 0. createFileNew() allocates a real cluster, so the entry is patched RAW --
+' readSectorRaw, zero DE_CLUS_HI/LO, writeSectorRaw -- behind the filesystem's back, then
+' setTestInvalidateCaches() forces the driver to re-read the patched entry from the card.
+
+    bOk := false
+    czSec := -1
+    bDone := false
+    secIdx := sd.createFileNew(pName)
+    if secIdx < 0
+        return
+    sd.closeFileHandle(secIdx)
+
+    rootSec := sd.debugGetRootSec()
+    repeat secIdx from 0 to sd.sectorsPerCluster() - 1
+        if sd.readSectorRaw(rootSec + secIdx, @sectorBuffer) < 0
+            quit
+        repeat entryOfs from 0 to sd.LAST_DIR_ENTRY_OFFSET step sd.DIR_ENTRY_SIZE
+            pEntry := @sectorBuffer + entryOfs
+            if BYTE[pEntry] == 0
+                bDone := true
+                quit
+            if BYTE[pEntry] <> sd.DIR_ENTRY_DELETED AND sfnMatches(pEntry, pSfn)
+                czSec := rootSec + secIdx
+                czOfs := entryOfs
+                quit
+        if czSec >= 0 OR bDone
+            quit
+    if czSec < 0
+        return
+
+    czOrigHi := WORD[@sectorBuffer + czOfs + sd.DE_CLUS_HI_OFFSET]
+    czOrigLo := WORD[@sectorBuffer + czOfs + sd.DE_CLUS_LO_OFFSET]
+    WORD[@sectorBuffer + czOfs + sd.DE_CLUS_HI_OFFSET] := 0
+    WORD[@sectorBuffer + czOfs + sd.DE_CLUS_LO_OFFSET] := 0
+    if sd.writeSectorRaw(czSec, @sectorBuffer) < 0
+        czSec := -1
+        return
+    sd.setTestInvalidateCaches()
+    bOk := true
+
+PRI restoreClusterZeroFile(pName) : bOk
+' Undo the raw cluster-0 patch, then delete the fixture through the normal API.
+
+    bOk := true
+    if czSec >= 0
+        if sd.readSectorRaw(czSec, @sectorBuffer) == sd.SUCCESS
+            WORD[@sectorBuffer + czOfs + sd.DE_CLUS_HI_OFFSET] := czOrigHi
+            WORD[@sectorBuffer + czOfs + sd.DE_CLUS_LO_OFFSET] := czOrigLo
+            if sd.writeSectorRaw(czSec, @sectorBuffer) < 0
+                bOk := false
+            sd.setTestInvalidateCaches()
+        else
+            bOk := false
+        czSec := -1
+    if sd.deleteFile(pName) < 0
+        bOk := false
+
+PRI sfnMatches(pEntry, pSfn) : bMatch | idx
+' Compare a directory entry's 11-byte on-disk SFN field against an expected name
+
+    bMatch := true
+    repeat idx from 0 to 10
+        if BYTE[pEntry][idx] <> BYTE[pSfn][idx]
+            bMatch := false
+            quit
+
+
+CON { license }
+
+{{
+  =================================================================================================
+
+  Terms of Use: MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  software and associated documentation files (the "Software"), to deal in the Software
+  without restriction, including without limitation the rights to use, copy, modify,
+  merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies
+  or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NON-INFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
+  OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  =================================================================================================
+}}

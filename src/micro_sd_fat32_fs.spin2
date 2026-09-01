@@ -1283,6 +1283,13 @@ DAT  ' ---- Singleton Control ----
         test_force_cmd13_r1                     LONG    -1                       ' Substitute the R1 of the post-transfer CMD13 -- sendCmd13Transaction() hand-rolls its wire transaction, so the ordinary R1 hook cannot reach it (-1 = disarmed)
         test_force_cmd13_status                 LONG    0                        ' The STATUS byte to substitute alongside it
         test_force_cmd13_count                  LONG    0                        ' How many more CMD13 transactions to substitute on
+
+        ' GUARD-LIMB HOOKS (task #149): substitute a value at the exact point a real
+        ' chain-walk defect would have introduced it, so each safety guard's FAILING
+        ' limb is reachable from its own real code path instead of asserted directly.
+        test_force_write_sector                 LONG    -1                       ' Force h_sector[handle] below root_sec on the NEXT lazy first-cluster allocation in do_write_h (one-shot; -1 = disarmed)
+        test_force_bad_fat_link                 LONG    -1                       ' Substitute the next FAT link freeClusterChain() reads with this value once (one-shot; -1 = disarmed)
+        test_force_cyclic_chain                 BYTE    0                        ' Flag: make freeClusterChain() read back the SAME cluster it just followed, every time -- builds a real self-referential cycle (sticky; caller disarms)
 #endif
 
         ' BUFFERS (must be in DAT for worker cog access)
@@ -4436,6 +4443,73 @@ PUB setTestInvalidateCaches() : status
 
   status := send_command(CMD_TEST_INVAL_CACHES, 0, 0, 0, 0)
 
+PUB setTestForceWriteSector(sector)
+'' Arm a one-shot fault: the NEXT lazy first-cluster allocation inside do_write_h
+'' (a brand-new empty file's first write) gets its real, correctly-computed sector
+'' overwritten with this value before the metadata-region floor sees it.
+''
+'' WHY THIS SITE. The floor in do_write_h refuses h_sector[handle] < root_sec; a
+'' healthy driver can never present it a value below root_sec, so there is no
+'' legitimate argument that reaches the guard. This substitutes the value at the
+'' one place a real chain-walk defect would have introduced it -- immediately
+'' after the allocator's own answer is assigned, before anything is written -- and
+'' lets the guard's own comparison and return run untouched. Because it fires
+'' before the write loop ever executes, the caller gets a clean E_BAD_CHAIN with
+'' zero bytes written, not a partial count.
+''
+'' Use a value below root_sec (e.g. 0) to provoke the refusal, or leave disarmed
+'' and the same write must succeed -- the paired control.
+''
+'' One-shot: consumed by the next lazy-allocation write, whichever handle it lands on.
+''
+'' @param sector - Sector value to substitute (-1 disarms; typically 0 to provoke the floor)
+
+  test_force_write_sector := sector
+
+PUB setTestForceBadFatLink(clusterValue)
+'' Arm a one-shot fault: the NEXT FAT link freeClusterChain() reads is substituted
+'' with this value, modeling the 2026-08-28 finding (FAT[0][0] read 0 where FAT32
+'' requires an end-of-chain marker).
+''
+'' The real FAT read still happens -- readFat() runs and a genuine I/O failure
+'' still aborts first via fat_io_status -- only the VALUE the walk sees afterward
+'' is substituted, at the same point a corrupted card image would have produced
+'' it. The below-ROOT_CLUSTER guard then runs its own real comparison and return.
+''
+'' Use a value below ROOT_CLUSTER (e.g. 0) to provoke the refusal. Mutually
+'' exclusive with setTestForceCyclicChain() -- the cyclic flag is checked first,
+'' so disarm it (0) before arming this one if both were ever set.
+''
+'' One-shot: consumed by the next cluster freeClusterChain() visits.
+''
+'' @param clusterValue - Cluster value to substitute (-1 disarms; typically 0)
+
+  test_force_bad_fat_link := clusterValue
+
+PUB setTestForceCyclicChain(enabled)
+'' Arm/disarm a sticky fault: every FAT link freeClusterChain() reads is
+'' substituted with the CLUSTER IT WAS JUST FOLLOWING, so the walk loops on
+'' itself forever -- a real self-referential cycle -- instead of ever reaching
+'' end-of-chain. This is what makes the loop-cap guard (FREE_CHAIN_LOOP_LIMIT)
+'' reachable from an actual chain walk: nothing about the value is out of range
+'' (it is always >= ROOT_CLUSTER), so the below-ROOT_CLUSTER guard does not fire
+'' first and the walk genuinely runs FREE_CHAIN_LOOP_LIMIT + 1 iterations before
+'' the cap's own comparison and return trigger.
+''
+'' Sticky by necessity, not by convention (see the header rule): a one-shot
+'' substitution corrupts exactly one link and then the walk resumes following
+'' real links, which never builds a cycle at all. The caller must disarm it
+'' (enabled = 0) once the guard has fired -- clearTestErrors() also clears it.
+''
+'' The cycle stays entirely in the cached FAT sector: the substituted cluster
+'' never changes, so the sector-boundary write inside the loop never triggers
+'' and the final "always write" block is skipped because status is E_BAD_CHAIN,
+'' not SUCCESS -- no corrupted FAT sector is ever committed to the card.
+''
+'' @param enabled - Non-zero arms (every cluster visited becomes a self-loop), zero disarms
+
+  test_force_cyclic_chain := (enabled <> 0) ? 1 : 0
+
 PUB clearTestErrors()
 '' Reset all test error injection state. Disarms every read/write hook, zeroes the
 '' triggered error counter and the read/write call counters, drops the artificial
@@ -4476,6 +4550,9 @@ PUB clearTestErrors()
   test_force_cmd13_r1 := -1
   test_force_cmd13_status := 0
   test_force_cmd13_count := 0
+  test_force_write_sector := -1
+  test_force_bad_fat_link := -1
+  test_force_cyclic_chain := 0
 
 #endif                                                  ' SD_INCLUDE_TEST_HOOKS (fault injection)
 
@@ -6399,6 +6476,16 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
       h_start_clus[handle] := new_cluster
       h_cluster[handle] := new_cluster
       h_sector[handle] := clus2sec(new_cluster)
+#ifdef SD_INCLUDE_TEST_HOOKS
+      ' GUARD-LIMB HOOK (task #149, guard 1b): substitute the sector this fresh chain's
+      ' first link resolved to, right where a genuine chain-walk defect would have -- the
+      ' allocator's own real answer, one-shot corrupted before the write loop's floor
+      ' check ever sees it. Reaches the check with bytes_written still 0, so the guard's
+      ' own E_BAD_CHAIN return is what the caller gets, not a partial count.
+      if test_force_write_sector >= 0
+        h_sector[handle] := test_force_write_sector
+        test_force_write_sector := -1                   ' one-shot
+#endif
       h_buf_sector[handle] := -1                        ' defensive; provably already -1 on this path
       ' The on-disk entry still says cluster 0 -- owe the directory update so
       ' the idle flush publishes it even without an explicit sync
@@ -8347,6 +8434,23 @@ PRI freeClusterChain(first_cluster) : status | clus, next_clus, last_clus, fat_s
   if clus >= ROOT_CLUSTER
     repeat
       next_clus := LONG[readFat(clus)] & FAT32_ENTRY_MASK                       '  top 4 bits reserved -- 28-bit cluster number
+#ifdef SD_INCLUDE_TEST_HOOKS
+      ' GUARD-LIMB HOOKS (task #149, guards 2 and 3): substitute the value that WAS just
+      ' read from the FAT, at the exact point a corrupt card image would have produced
+      ' it -- the real read above already ran, so a genuine I/O failure still aborts
+      ' first via fat_io_status below. Two shapes, one site:
+      '  - test_force_cyclic_chain: read back the SAME cluster forever -- a real
+      '    self-referential cycle, so the loop-cap guard (3) is reached by actually
+      '    looping, not by asserting loop_count.
+      '  - test_force_bad_fat_link: one-shot substitute an out-of-range link (e.g. 0),
+      '    so the below-ROOT_CLUSTER guard (2) sees a value shaped exactly like the
+      '    2026-08-28 finding (FAT[0][0] == 0).
+      if test_force_cyclic_chain
+        next_clus := clus
+      elseif test_force_bad_fat_link >= 0
+        next_clus := test_force_bad_fat_link
+        test_force_bad_fat_link := -1                   ' one-shot
+#endif
       if fat_io_status < 0                                                      '  stale link -- abort BEFORE zeroing anything.
         DEBUG[CH_FILE]("  [freeClusterChain] FAT read FAILED at cluster ", udec_(clus))
         status := E_IO_ERROR                                                    '   Following a garbage link would free clusters
