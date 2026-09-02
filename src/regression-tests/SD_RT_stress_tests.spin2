@@ -59,6 +59,13 @@ CON
 #pragma exportdef SD_INCLUDE_ALL
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 
+' Mailbox handshake self-check. This suite is one of the two that reap a caller asleep in
+' WAITATN, which is the only sequence known to leave the mailbox writable while the worker
+' is still finishing somebody else's command. SD_INCLUDE_ALL does NOT imply this, for the
+' same reason it does not imply STACK_CHECK: the stamp is a hub write inside the timed
+' path, and the characterization instruments must not be measuring it.
+#pragma exportdef SD_INCLUDE_MAILBOX_CHECK
+
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
@@ -86,6 +93,12 @@ worker_buf_guard BYTE   0[16]
 
 ' Worker status and results
 worker_status   LONG    0[NUM_WORKER_COGS]
+
+' First-desync detail, filled only when the mailbox assertion fails
+mb_expect       LONG    0
+mb_echo         LONG    0
+mb_caller       LONG    0
+mb_cmd          LONG    0
 worker_result   LONG    0[NUM_WORKER_COGS]
 worker_errors   LONG    0[NUM_WORKER_COGS]
 
@@ -132,6 +145,7 @@ PUB go() | suiteCog
 '' Emitted from the body it would end the harness capture before the stack was read.
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    utils.registerMailboxWatch(sd.mailboxWatchPtr())
     suiteCog := cogspin(NEWCOG, runSuiteBody(), @suite_stack)
     utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS)
 
@@ -218,6 +232,17 @@ PRI runTests() | status, secPerClus, cBytes, freeSec, freeClus, needClus
     ' ----------------------------------
     cleanupStressFiles()
 
+    ' The outcome assertion, not the injection -- see the same test in the multicog suite.
+    ' This suite reaps a hung writer for its own reasons; this asks whether the mailbox
+    ' survived that, and a zero here is a real negative only because the reap path says
+    ' whether it was exercised.
+    utils.startTest(@"mailbox handshake stayed synchronised")
+    status := sd.mailboxDesyncCount()
+    if status <> 0
+        sd.mailboxFirstDesync(@mb_expect, @mb_echo, @mb_caller, @mb_cmd)
+        debug("  FIRST DESYNC: sent seq ", udec_(mb_expect), " got echo ", udec_(mb_echo), " pb_caller ", udec_(mb_caller), " on cmd ", udec_(mb_cmd))
+    utils.evaluateSingleValue(status, @"mailbox desyncs", 0)
+
     status := sd.unmount()
     if status < 0
         debug("WARNING: unmount() returned ", sdec_(status))
@@ -301,9 +326,21 @@ PRI runTest7_WriterIntegrity() | handle, fileSize, expectedSize, bytesRead, chun
 
     expectedSize := STRESS_ITERATIONS * WRITE_SIZE
 
+    ' *** THE DISCRIMINATOR FOR THE 2026-09-01 SHORT-FILE FINDING. ***
+    ' That run saw 20 bytes where 3_200 were expected, and on repeat could not open a file
+    ' it had created 2 ms earlier -- E_IO_ERROR (-7), which from openFileRead means
+    ' search_io_status: "could not look", NOT "not there". A stale dir_buf is therefore
+    ' REFUTED as the explanation, because a stale cache yields E_FILE_NOT_FOUND (-40).
+    ' What separates a concurrent-write defect from a symptom of the wedge is whether the
+    ' writer was still running when we looked, and no artifact from that run records it.
+    ' It costs two reads and it is the question the next run has to answer.
+    debug("  WRITER STATE AT READBACK: status ", sdec_(worker_status[0]), " cog ", sdec_(launched_cogs[0]), " ", zstr_(writerAliveText()))
+    debug("  MAILBOX AT READBACK: in-flight cog ", sdec_(sd.mailboxInflightCog()), " desyncs ", udec_(sd.mailboxDesyncCount()))
+
     handle := sd.openFileRead(@stressWriteFile)
     if handle < 0
         debug("  ERROR: Could not open STRESS_W.TXT for read: ", sdec_(handle))
+        debug("  WRITER STATE AT FAILED OPEN: status ", sdec_(worker_status[0]), " cog ", sdec_(launched_cogs[0]), " ", zstr_(writerAliveText()))
         utils.evaluateSubBool(false, @"file size", true)
         utils.evaluateSubBool(false, @"data pattern", true)
         utils.showSubTestResults()
@@ -574,6 +611,20 @@ PRI launchWorker0()
     if launched_cogs[0] == -1
         debug("  FAIL: Could not launch worker cog")
         worker_status[0] := STATUS_FAIL
+
+PRI writerAliveText() : pText
+' Whether the writer cog is still running, as a word rather than a Spin2 -1.
+'
+' Reported and not asserted, deliberately. Whether the writer SHOULD still be alive at
+' readback is the open question, so a test that scores it would be asserting the answer
+' it was built to find out.
+
+    if launched_cogs[0] == -1
+        pText := @"(no writer cog)"
+    elseif cogchk(launched_cogs[0])
+        pText := @"writer STILL RUNNING"
+    else
+        pText := @"writer stopped"
 
 PRI waitForWorkers()
     ' Wait for worker cog to complete.

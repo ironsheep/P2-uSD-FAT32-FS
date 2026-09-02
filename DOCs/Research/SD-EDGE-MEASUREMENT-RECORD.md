@@ -170,13 +170,40 @@ needs retiring rather than our number needing explaining — **not called here**
 figure is measurement-conditioned in ways never written down — a 32 768-sample window placed
 58.5 % into the read, sampling the one part of the burst that does not drift. **Stephen's call.**
 
-### R6 and R12 — CONFOUNDED. They cannot be read as findings of any kind yet.
+### R6 and R12 — the confound is RESOLVED. The de-gated measurement is in.
 
 R6 registers `200-600` because *"five statements sit in this window"*; R12 registers `320-960`
-as that prior scaled by `8/5` for eight statements. They measured **1 785** and **2 044**.
+as that prior scaled by `8/5` for eight statements. On the instrumented vehicle they measured
+**1 785** and **2 044**, and could not be read as findings of any kind: the priors price the
+shipped statements, and the capture was not executing the shipped ones. See §4.
 
-Before either can be read, one thing has to be true: that the statements the priors price are
-the statements the capture actually executed. **They are not the shipped ones.** See §4.
+**A de-gated capture vehicle was built (`84184d9`) and the pair re-taken 2026-09-02.** The arm
+was verified rather than assumed — `git merge-base --is-ancestor 84184d9 <capture SHA>` answers
+*yes* for the de-gated pair and *no* for the instrumented one.
+
+| row | band | instrumented | de-gated | delta |
+|---|---|---|---|---|
+| **R6** | 200–600 | 1 785 | **1 051** | **−734** |
+| **R12** | 320–960 | 2 044 | **1 092** | **−952** |
+
+⛔ **The refuting outcome was pre-registered and did not occur.** A drop under ~100 would have
+meant the statements are not what dominates these windows. The drops are 734 and 952, so the
+per-statement model is **confirmed in direction and under-estimated in magnitude**. The bands
+were written before the run and are not adjusted here. Other read rows that moved: R1 −16,
+R4 −0.125, R5 −734, R15 −112.
+
+⚠ **Both readings are still over their bands after de-gating** — R6 by ~1.75×, R12 by ~1.14× —
+so the disposition open item below survives this run. And the ratio argument survives with it:
+on the de-gated pair `1092 / 1051 = 1.04` against a predicted `1.6`.
+
+⭐ The same pair answered the question that carried the expensive remedy: **all five
+pre-registered phase cells (R2, R3, R10, W3, W6) came back exactly identical, every delta zero.**
+The shipped phase pads are not in question. ⛔ One measured thing is unexplained and is not to be
+smoothed over: the two arms moved in **opposite** directions — read down 8 SCK rises, write up 72,
+with W12 carrying exactly that 72. The mechanism offered (a de-gated host polls faster and so
+issues more poll bytes across the card's fixed busy time) predicts the write rise exactly and
+predicts the read should rise too. It fell. Full sheet: `DOCs/Plans/SOCKET-SHMOO-RUN-NOTES.md`
+§§1–3 of the R43 entry.
 
 Two things are worth recording even so, and neither depends on the confound:
 
@@ -408,8 +435,8 @@ because whoever settles the archive question (§3) should know it exists before 
 | | needs |
 |---|---|
 | Retire the archived M1 prior, or keep it and explain our number | **Stephen's decision** — reserved at ROUND-16-RUN-SHEET.md:2438 |
-| R6/R12 — measure the windows on a build without `SD_INCLUDE_DEBUG` | a capture vehicle that can take a capture without compiling driver diagnostics into the path |
-| R6/R12 — a registered disposition for a reading 3× *over* the band | pre-registration, before the next run |
+| R6/R12 — a registered disposition for a reading *over* the band | pre-registration, before the next run. ⚠ De-gating shrank the excess (R6 ~1.75×, R12 ~1.14×) but did not remove it |
+| The two arms moved in **opposite** directions on the de-gated pair | an explanation covering **both**; the offered mechanism covers only the write. n=1 |
 | W4 — is the early LOW the streamer pre-loading bit 0, or the teardown driving low late | **a fixture whose first payload byte has its MSB set** — task #169. Both stamps we hold begin `$00`, so neither can separate them |
 | W4's registered expectation and departure text | both are wrong as written; **re-registration**, task #140 — not a quiet edit |
 | `[[CAP-H]]` records no compiled feature set | a header field, per `DOCs/Research/SD-CAP-FORMAT.md` |

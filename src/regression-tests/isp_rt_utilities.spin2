@@ -81,6 +81,17 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
   nonceCaptured     LONG    0            ' 0 = per-run nonce not yet captured
   nonceValue        LONG    0            ' Per-run nonce byte (see perRunNonce())
 
+  ' THE WATCHED STACK, REMEMBERED SO THE SUITE COG CAN READ ITS OWN DEPTH.
+  ' The observer on cog 0 samples every PROGRESS_MS, and its FIRST sample lands 5 s in --
+  ' which for the 2026-09-01 multicog wedge was already after the event, so the run holds
+  ' no reading from before the stack saturated and nothing names WHICH group did it.
+  ' Group boundaries are known only to the suite cog, so the reading has to be taken
+  ' there; that cog does not know its own stack, and this is where it finds out.
+  ' Program-global by the same argument as the ledger: one suite in flight per binary.
+  watchedStack      LONG    0            ' Base of the launched suite cog's stack, 0 = none registered
+  watchedLongs      LONG    0            ' Its length in longs
+  watchedMailbox    LONG    0            ' Driver's in-flight triple (cog, cmd, seq), 0 = not registered
+
 DAT { card profile cache - populated by cacheCardProfile() }
 
 ' Also class state: one card is under test at a time, and the profile describes THAT card.
@@ -124,6 +135,7 @@ PUB startTestGroup(pGroupDescription)
     debug(" ")  ' blank line
     debug(" ------------------------------------------------------------")
     debug("* Test Group: ", zstr_(pGroupDescription))
+    reportGroupStackDepth()
 
 PUB startTest(pTestDescription)
 '' Start a new test with description
@@ -294,10 +306,10 @@ PUB evaluateBool(actualBool, pMessage, expectedBool) | bPassed, pPassFail
     bPassed := (actualBool <> 0) == (expectedBool <> 0)
     pPassFail := !bPassed ? @"FAIL" : @"pass"
     ifnot bPassed
-        debug("  ", zstr_(pMessage), ": ", udec_(actualBool <> 0), " (expected ", udec_(expectedBool <> 0), ")")
+        debug("  ", zstr_(pMessage), ": ", zstr_(boolText(actualBool)), " (expected ", zstr_(boolText(expectedBool)), ")")
         failCount++
     else
-        debug("  ", zstr_(pMessage), ": ", udec_(actualBool <> 0))
+        debug("  ", zstr_(pMessage), ": ", zstr_(boolText(actualBool)))
         passCount++
     debug("   -> ", zstr_(pPassFail))
 
@@ -783,6 +795,29 @@ PUB prepWatchedStack(pStack, nStackLongs)
 
   stk.prepStackForCheck(pStack, nStackLongs)
 
+  ' Registered HERE and not in a separate call the suites would each have to make: this
+  ' method already has both values, already runs exactly once, and already runs
+  ' immediately before the launch. A second entry point would be one more thing that can
+  ' be omitted from one suite and then read as "that suite never went deep".
+  watchedStack := pStack
+  watchedLongs := nStackLongs
+
+PUB registerMailboxWatch(pState)
+'' Register the driver's in-flight mailbox triple so the progress line can report it.
+''
+'' *** WHAT THIS BUYS: A WEDGE THAT SPEAKS. *** A caller stranded in WAITATN cannot report
+'' its own strandedness -- it is asleep -- and the suite summary that would have reported
+'' it is exactly the code a wedged suite never reaches. The observer on cog 0 is still
+'' running, and with this it can name the cog, the command and the handshake that stopped.
+''
+'' An ADDRESS and not an object: this file declares no driver and must not. The suite,
+'' which already has one, passes sd.mailboxWatchPtr() here. Builds without
+'' SD_INCLUDE_MAILBOX_CHECK simply never call this and the line stays silent.
+''
+'' @param pState - From the driver's mailboxWatchPtr(); three contiguous longs
+
+    watchedMailbox := pState
+
 PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak | elapsed, started, nextTick
 '' Watch a launched suite cog until it finishes, then report what its stack did.
 ''
@@ -825,6 +860,13 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak 
 
   started := getms()
   nextTick := PROGRESS_MS
+
+  ' A reading BEFORE the first tick. Without it the earliest sample is PROGRESS_MS in,
+  ' and for a suite that saturates its stack early -- which is what 2026-09-01 did -- the
+  ' whole run holds no reading from before the event. A baseline that is only taken after
+  ' the thing you are looking for is not a baseline.
+  reportStackTick(0, pStack, nStackLongs)
+
   repeat
     waitms(POLL_MS)
     elapsed := getms() - started
@@ -833,7 +875,7 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak 
     ' to already be in the log by the time the harness gives up on it.
     if elapsed >= nextTick
       nextTick += PROGRESS_MS
-      debug("* SUITE STACK: t=", udec_(elapsed / 1000), "s depth=", udec_(stk.getStackDepth(pStack, nStackLongs)))
+      reportStackTick(elapsed, pStack, nStackLongs)
   while LONG[pDoneFlag] == 0 AND elapsed < timeoutMs
 
   peak := stk.getStackDepth(pStack, nStackLongs)
@@ -898,6 +940,84 @@ PRI reportStackWatermark(depth, stackSizeLongs)
             startTest(@"worker stack watermark within bounds")
             debug("  STACK FULL/OVERFLOW: watermark reached configured STACK_SIZE")
             recordFail()
+
+PRI boolText(value) : pText
+' Render a Spin2 boolean as a WORD, not as a number.
+'
+' Spin2's TRUE is -1 and udec_() prints it unsigned, so every passing boolean check read
+' "4_294_967_295" in the transcript -- a number that looks like corruption and had to be
+' recognised rather than read. The comparison itself was always correct; only its report
+' was unreadable.
+
+    pText := (value <> 0) ? @"TRUE" : @"FALSE"
+
+PRI reportStackTick(elapsedMs, pStack, nStackLongs) | depth
+' One progress line for a suite cog that is still running.
+'
+' *** THIS IS THE ONLY LINE A HUNG SUITE EVER PRINTS. *** The summary below the poll loop
+' is unreachable for a suite that never sets its done flag, so everything the reader needs
+' in order to tell "died OF its stack" from "died near it" has to be on THIS line. It
+' carried the depth alone until 2026-09-02, which is why both wedged runs of that week
+' recorded a saturated number and no guard reading at all -- and a saturated number was
+' printed as though it were a depth, when a watermark equal to the stack size is a FLOOR
+' and the true depth is unknown and larger.
+'
+' @param elapsedMs - Milliseconds since the suite cog was launched
+' @param pStack - Base of the suite cog's stack
+' @param nStackLongs - Its length in longs
+
+    depth := stk.getStackDepth(pStack, nStackLongs)
+
+    if depth >= nStackLongs
+        debug("* SUITE STACK: t=", udec_(elapsedMs / 1000), "s depth=SATURATED at ", udec_(nStackLongs), " (a floor, not a peak) guard=", zstr_(guardText(pStack, nStackLongs)))
+    else
+        debug("* SUITE STACK: t=", udec_(elapsedMs / 1000), "s depth=", udec_(depth), " of ", udec_(nStackLongs), " guard=", zstr_(guardText(pStack, nStackLongs)))
+
+    reportMailboxTick()
+
+PRI reportMailboxTick()
+' What the driver's mailbox is doing right now, for a suite that may never speak again.
+'
+' A cog id that stays PINNED across successive ticks, on the same command and the same
+' sequence, IS the stranded-caller limb: the worker woke somebody else and this caller
+' will sleep in WAITATN forever. A -1 says no caller is waiting, which for a suite making
+' no progress points away from the mailbox and back at the suite cog itself. Those are
+' the two mechanisms under test, and this line separates them without stopping anything.
+
+    if watchedMailbox == 0
+        return
+
+    if LONG[watchedMailbox][0] < 0
+        debug("  MAILBOX: idle (no caller waiting)")
+    else
+        debug("  MAILBOX: cog ", udec_(LONG[watchedMailbox][0]), " waiting on cmd ", udec_(LONG[watchedMailbox][1]), " seq ", udec_(LONG[watchedMailbox][2]))
+
+PRI guardText(pStack, nStackLongs) : pText
+' Whether the suite cog's stack guard is still intact, as a word for the tick line.
+
+    pText := stk.isStackGuardIntact(pStack, nStackLongs) ? @"intact" : @"BROKEN"
+
+PRI reportGroupStackDepth() | depth
+' Depth of the watched suite stack at a test-group boundary, from the suite cog itself.
+'
+' WHY THE BOUNDARY IS THE RIGHT PLACE. The observer samples on a timer, so its readings
+' fall between groups at arbitrary points and a jump it sees names no group. A reading
+' taken here is attributable by construction: the group named on the line above it is the
+' one that ran before this depth existed.
+'
+' Silent when no stack has been registered -- a suite that runs on cog 0 has no watched
+' stack, and printing a placeholder would put a line in the transcript that the reader
+' would take as a measurement. Same rule as reportStackWatermark().
+
+    if watchedStack == 0
+        return
+
+    depth := stk.getStackDepth(watchedStack, watchedLongs)
+
+    if depth >= watchedLongs
+        debug("  GROUP STACK: SATURATED at ", udec_(watchedLongs), " longs (a floor, not a peak) guard=", zstr_(guardText(watchedStack, watchedLongs)))
+    else
+        debug("  GROUP STACK: ", udec_(depth), " of ", udec_(watchedLongs), " longs guard=", zstr_(guardText(watchedStack, watchedLongs)))
 
 PRI initIfNotAlready()
 ' Initialize test counters if not already done

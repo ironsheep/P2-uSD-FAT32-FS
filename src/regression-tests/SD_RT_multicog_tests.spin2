@@ -49,6 +49,13 @@ CON
 ' than a watermark. Every suite that drives the worker names it.
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 
+' Mailbox handshake self-check. This suite is one of the two that reap a caller asleep in
+' WAITATN, which is the only sequence known to leave the mailbox writable while the worker
+' is still finishing somebody else's command. SD_INCLUDE_ALL does NOT imply this, for the
+' same reason it does not imply STACK_CHECK: the stamp is a hub write inside the timed
+' path, and the characterization instruments must not be measuring it.
+#pragma exportdef SD_INCLUDE_MAILBOX_CHECK
+
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
@@ -100,6 +107,12 @@ DAT { suite cog }
     suite_guard     LONG    0
     suite_done      LONG    0
 
+    ' First-desync detail, filled only when the assertion below fails
+    mb_expect       LONG    0
+    mb_echo         LONG    0
+    mb_caller       LONG    0
+    mb_cmd          LONG    0
+
 PUB go() | suiteCog
 '' Suite entry point. Cog 0 does NOT run the tests -- it launches them and watches.
 ''
@@ -112,6 +125,7 @@ PUB go() | suiteCog
 '' Emitted from the body it would end the harness capture before the stack was read.
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    utils.registerMailboxWatch(sd.mailboxWatchPtr())
     suiteCog := cogspin(NEWCOG, runSuiteBody(), @suite_stack)
     utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS)
 
@@ -391,6 +405,17 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors
     ' Clean up test files
     cleanupTestFiles()
 
+    ' *** THE OUTCOME ASSERTION, NOT THE INJECTION. *** Nothing here provokes a desync;
+    ' this suite reaps cogs because that is what it has always done, and this asks whether
+    ' the mailbox survived it. A count of zero is a real negative only because the reap
+    ' path above proved it was exercised -- see the MAILBOX BEFORE REAP line.
+    utils.startTest(@"mailbox handshake stayed synchronised")
+    result := sd.mailboxDesyncCount()
+    if result <> 0
+        sd.mailboxFirstDesync(@mb_expect, @mb_echo, @mb_caller, @mb_cmd)
+        debug("  FIRST DESYNC: sent seq ", udec_(mb_expect), " got echo ", udec_(mb_echo), " pb_caller ", udec_(mb_caller), " on cmd ", udec_(mb_cmd))
+    utils.evaluateSingleValue(result, @"mailbox desyncs", 0)
+
     utils.startTest(@"unmount() succeeds")
     result := sd.unmount()
     utils.evaluateSingleValue(result, @"unmount()", sd.SUCCESS)
@@ -544,13 +569,23 @@ PRI waitForWorkers() | idx, allDone
         waitms(10)
 
     debug("  *** waitForWorkers TIMEOUT (30s): reaping hung worker cog(s) ***")
+
+    ' *** THE REAP IS THE SUSPECT EVENT, SO SAY WHAT THE MAILBOX LOOKED LIKE BEFORE IT. ***
+    ' A caller reaped while asleep in WAITATN leaves the mailbox unowned: COGSTOP releases
+    ' the LOCK, which is measured, but nothing binds the parameter block to the caller that
+    ' filled it, which was never measured and is a different claim. The released lock does
+    ' not make the reap safe -- it makes the mailbox reachable.
+    debug("  MAILBOX BEFORE REAP: in-flight cog ", sdec_(sd.mailboxInflightCog()), " cmd ", udec_(sd.mailboxInflightCmd()), " seq ", udec_(sd.mailboxInflightSeq()), " desyncs so far ", udec_(sd.mailboxDesyncCount()))
+
     repeat idx from 0 to NUM_WORKER_COGS - 1
         if worker_status[idx] == STATUS_RUNNING
             worker_status[idx] := STATUS_FAIL
             if launched_cogs[idx] <> -1
-                ' Safe to stop even mid-driver-call: COGSTOP releases a held lock on this
-                ' silicon. Measured 2026-08-31, both limbs, 3/3 -- see the note at
-                ' micro_sd_fat32_fs.send_command().
+                ' COGSTOP releases a held lock on this silicon -- measured 2026-08-31, both
+                ' limbs, 3/3, see the note at micro_sd_fat32_fs.send_command(). That covers
+                ' the LOCK ONLY. It says nothing about the MAILBOX, and this comment used to
+                ' be read as though it did.
+                debug("  REAPING cog ", udec_(launched_cogs[idx]), " (worker ", udec_(idx), ")")
                 cogstop(launched_cogs[idx])
                 launched_cogs[idx] := -1
 
