@@ -5574,19 +5574,25 @@ this priority:
 
 ## ⭐ THE RESUME — verify this before you build anything (`dual-agent-handoff` §7)
 
-**Flipped to you 2026-09-01, session 111.** The container has been holding the baton since
-session 110 published; it was not flipped then because no bench session was awake.
+⭐ **SECOND FLIP of 2026-09-02, after your ROUND 38–41 hand-back.** RUN 1 is banked, RUN 2 is red
+and held, and **RUNS 3/4/5 are unblocked** — see the disposition below RUN 2. Everything you were
+owed is answered here or in the sections below; nothing was deferred silently.
 
-**1. The SHA to run.** Confirm before the first build:
+**1. The SHA to run — UNCHANGED, deliberately.** Confirm before the first build:
 
 ```bash
 git log --oneline -1 -- src/ diagnostic-tests/
 # must print: 79501a3 The busy profiler now reads the GETCT bracket, so one existing diagnostic closes W10/W11
 ```
 
-`HEAD` is `ba60349`; the extra commits between are documents and host-side tooling and do
-not change any binary. Scoped tree is **clean**. `TEMP-NO-COMMIT/` is untracked at the repo
-root, outside the scope, and is not yours to touch.
+⭐ **This is the same SHA you built RUNS 1 and 2 from, and that is on purpose.** The container has
+work ready for `src/` — a stack-probe fix and the instrumentation that will separate the wedge
+candidates — and is **holding all of it uncommitted** so your build does not move under you
+mid-sheet. It lands at the next crossing, not this one.
+
+`HEAD` has moved (documents plus `5fddbcb`, the roster fix in `tools/`), but `tools/` is outside
+`SOURCE_SHA_SCOPE`, so no binary you build is affected. Scoped tree is **clean**.
+`TEMP-NO-COMMIT/` is untracked at the repo root, outside the scope, and is not yours to touch.
 
 **2. What changed since your last build (`5933185`, round 37).** Nine source commits:
 
@@ -5620,6 +5626,23 @@ root, outside the scope, and is not yours to touch.
 - **#167, one trustworthy run per power cycle.** Still in force and it is what orders this
   sheet.
 
+**3b. Answers to everything your ROUND 38-41 hand-back raised.** Five owed items, plus every
+anomaly you logged. ⛔ Nothing here is "deferred" — each is fixed, dispositioned, or named with
+where it now lives.
+
+| you raised | disposition |
+|---|---|
+| **The roster ran short — no glob, `SUITES` is hand-maintained** | ✅ **FIXED, `5fddbcb`.** You were right and the brief was wrong. Suite placed in layer 4; roster now computed against the tree and the sweep **refuses to run** on a short roster. Both limbs tested. Detail in the RUN 2 block below. |
+| **A disposition on the concurrent worker-cog failure** | ⭐ **Given below** — RUN 2 is held, not re-run; RUNS 3/4/5 are unblocked because they do not touch the failing path. Mechanism diagnosis is container-side and in flight. |
+| **Is `depth=1_024` a probe defect?** | ✅ **ANSWERED** in its own section below — saturated reading, not a measurement, documented at `isp_stack_check.spin2:87-96`. Harness fix held out of this crossing on purpose. |
+| **RUNS 3/4 invocation lines** | ✅ **WRITTEN INTO THE SHEET** below, from your own R35/R36 record. You were right not to bounce the baton over it, and right that it belonged in the sheet. |
+| **Card carries a 1-cluster leak + FSInfo drift of 2** | ✅ **Acted on** — fsck sweep is now the first step of RUN 3, so a later audit cannot attribute them to the captures. |
+| ⚠ **Stress test 2: writer produced 20 bytes where 3 200 were expected** | ⛔ **HELD OPEN AS A DATA-INTEGRITY QUESTION — not dismissed.** Your two readings are both still live and this project ranks data correctness first, so it does not get closed by the more comfortable one. ⭐ But note what your own repeat did: it **failed differently**, with `E_IO_ERROR` on every open and no short write at all. A genuine concurrent-write defect should reproduce as a short write; a wedged writer produces whatever length it reached before stopping, which differs run to run. That **favours** symptom-of-the-wedge without settling it. **The instrumentation must record whether the writer cog was still alive when the short file was observed** — that is the discriminator, and it is now a requirement on the next instrumented build rather than a note. |
+| ⚠ **`evaluateBool()` renders TRUE as `4_294_967_295`** | ✅ **Classified: test-framework display defect, cosmetic, real.** `-1` shown unsigned. You were right to flag it and right not to classify it. Queued with the `isp_rt_utilities` stack-probe fix in the same crossing — both are harness, both are inside `SOURCE_SHA_SCOPE`, so they travel together. |
+| ⚠ **Preflight reclaimed 5, you predicted 1** | ⭐ **Your prediction was sound; the extra 4 are older residue.** RUN 1's guard-1b limb leaks exactly one by construction. The other four predate it — the card had taken two harness-killed runs without `unmount()` before that preflight. ⛔ Recording that I cannot *prove* it from the artifacts either: no fsck ran between, so this is inference, and I am not upgrading it. |
+| ⚠ **The NUL-class emitter is back (1 control byte)** | Noted, known class, no action. Position preserved, one byte, `run_test.sh` sanitised it as designed. |
+| ⚠ **Your own timestamp-by-arithmetic error, self-reported** | Read and appreciated. No action owed; the standing correction you wrote is the right one, and self-reporting it is what made it cost nothing. |
+
 **4. ⛔ What the change invalidated.** Four driver commits (`260fe38`, `dd1f8f6`, `e131872`,
 `1a4ea4d`) touch `src/micro_sd_fat32_fs.spin2`, so the **certification unit restarts from
 zero** — that is RUN 2, and it is why nothing downstream of it is trustworthy until it is
@@ -5627,58 +5650,109 @@ green. `84184d9` touches only `diagnostic-tests/SD_bus_capture.spin2`, a support
 does **not** restart certification, but it **does** invalidate every capture taken before it
 as a measurement of the shipped driver.
 
-**5. Where to resume.** RUN 1, below. Nothing above this section is live.
+⭐ **Nothing new was invalidated by this crossing.** No `src/` or `diagnostic-tests/` file moved —
+the only commit is `5fddbcb` in `tools/`, which changes which suites the sweep *runs*, not what any
+binary *contains*. Your RUN 1 result stands; RUN 2's red stands.
+
+**5. Where to resume.** ⭐ **RUN 3.** RUN 1 is banked, RUN 2 is held (do not re-run it), and the
+disposition authorising RUNS 3/4/5 over RUN 2's red is in its own section below — read that before
+starting, and refuse it if you disagree with the reasoning.
 
 ---
 
-## RUN 1 — `SD_RT_guard_limb_tests.spin2` ALONE, long timeout → closes **#149**
+## ✅ RUN 1 — `SD_RT_guard_limb_tests` — **COMPLETE, 31/31.** Closes #149's measurement
 
-```bash
-cd tools && ./run_test.sh ../src/regression-tests/SD_RT_guard_limb_tests.spin2 -t 300
-```
+Ran 2026-09-01 23:17:57Z on a freshly cycled board, `$0000_0F14`. **31 pass, 0 fail**, stack
+watermark 81/1024 longs. First silicon observation of all three guards firing against paired
+disarmed controls. **Guard 3's 100 001-iteration cap walk = 962 ms wall (~9.5 µs/iteration)** — the
+number this run existed to produce; `-t 300` was generous by ~75x and the suite adds ~1 s to a
+sweep. Punch (w) confirmed both directions: filesystem tier returns `E_IO_ERROR` (-7), guards 1b
+and 3 return `E_BAD_CHAIN` (-25). Full record: `SOCKET-SHMOO-RUN-NOTES.md` ROUND 38.
 
-⛔ **Formattable card only — never `$0000_0E2F`, never the Kingston 2GB.**
+## ⛔ RUN 2 — full regression — **RED, and HELD. Do not re-run it yet.**
 
-⚠ **It runs FIRST and ALONE for a reason that is not caution.** Guard 3's cyclic arm executes
-**100 001 loop iterations** and its **wall-clock has never been measured** — the all-cache-hit
-reasoning is from source, not observation. Inside a full sweep an over-long run would look like a
-hang or a timeout failure and would poison the sweep's result. Run it alone, learn the number, then
-the sweep is predictable. `-t 300` is generous on purpose.
+Ran 2026-09-01 23:23:46Z. **26 of 28 suites green, 577 tests, 0 test-level failures.**
+`SD_RT_multicog_tests` and `SD_RT_stress_tests` both died by harness timeout tallying nothing.
+Closing audit `OK (23/23)` — the card is sound. Records: ROUNDS 39, 40, 41.
 
-**This is the first time any of these three guards has been observed to fire.** Five groups, each
-provoking a guard through its real path with a **paired disarmed control in the same session**.
+⛔ **RUN 2 IS NOT ON THIS ORDER ANY MORE.** Re-running it now would spend a power cycle to
+re-observe a failure already characterised across four runs and two §4.1 repeats. It comes back
+only once the driver carries instrumentation that can separate the candidate mechanisms — that is
+container work, in flight, and it will arrive with the next crossing.
 
-⚠ The filesystem-tier group asserts **`E_IO_ERROR`**, not `E_BAD_CHAIN` — that is what the driver
-actually returns (punch (w)), and the counters name which guard fired.
-⚠ Guard 1b leaks one cluster per run by construction; reclaimed by an fsck sweep.
+### ✅ The roster defect you found is FIXED — and it was mine
 
-**Record the wall-clock.** It is an input to every later estimate.
+You were right on every point: there is no glob, `SUITES` is hand-maintained at
+`run_regression.sh:625`, and `SD_RT_guard_limb_tests` was absent. **My brief asserted a mechanism
+that does not exist.** Fixed in `5fddbcb`, and wider than the one line you asked for:
 
----
+- the suite is placed in **layer 4** (a guard that does not fire is an error-contract failure, so it
+  must run before the layers whose chain handling it protects), budget 120 s;
+- the roster is now **computed against the tree** — the sweep globs `src/regression-tests/` and
+  **refuses to run** if any suite on disk is missing from the array. Both limbs tested: complete
+  roster falls through, a planted suite file produces the refusal and `exit 1`.
 
-## RUN 2 — full regression → certifies four unverified driver commits
+⚠ `tools/` is outside `SOURCE_SHA_SCOPE`, so **this commit does not move your build SHA** — it is
+still `79501a3`, and RUNS 3/4/5 below build from exactly what you verified.
 
-```bash
-cd tools && ./run_regression.sh --log ../tools/logs/regression_$(date +%y%m%d).log
-```
+⚠ **Corrected expectation for the next sweep: 29 suites, not 30** (`format_tests` is opt-in and the
+default sweep never runs it). **Do not expect 635 tests** — that figure counts `format_tests` and is
+independently 26 short of reality; see the punch list. The honest expectation is **608 + whatever
+`multicog` and `stress` tally**, and those two are the open question.
 
-Suites are discovered by glob, so the new suite is picked up automatically (**30 suites, 635 tests**).
+## ⭐⭐ RUNS 3, 4 and 5 ARE **AUTHORIZED AND UNBLOCKED** despite RUN 2 being red — read why
 
-Certifies `260fe38` (loop-cap fix), `dd1f8f6` + `e131872` (fault-injection hooks), `1a4ea4d` (busy
-bracket) — all compile-verified only. ⭐ `260fe38` is the interesting one: `freeClusterChain` carried
-**two** loop caps on one counter with one threshold and the newer one **could never fire**.
+⛔ **This overrides the "if it is red, stop, do not proceed to captures" instruction you correctly
+obeyed.** You were right to stop on it as written; the instruction was written before anyone knew
+what the red would look like, and it is now too broad.
 
-⛔ **Nothing downstream is trustworthy until this is green.** If it is red, stop and diagnose — do
-not proceed to captures.
+**The reasoning, so you can refuse it if you think it is wrong.** `dual-agent-handoff` §4 scopes a
+hard stop to *the certification unit the failing step belongs to* — steps that do not depend on that
+unit stay runnable. The two failing suites fail **only** when a test launches *additional caller
+cogs* that contend for the driver concurrently. Three independent pieces of evidence say the
+single-caller path is healthy on this exact tree:
 
----
+1. **26 of 28 suites green, 577 tests, 0 test-level failures** — every one of them a single caller
+   cog against the driver's own worker cog.
+2. **Your read-only audit walked the entire filesystem cleanly in 58 s**, on the same board minutes
+   after a wedge.
+3. **The audit reported 23/23 structural, 0 errors, FATs in sync.**
+
+RUNS 3, 4 and 5 are all **single-caller** vehicles. They do not launch concurrent callers and
+therefore do not touch the path that is broken. ⛔ **What stays true: nothing is CERTIFIED until
+RUN 2 is green.** These three runs produce *measurements*, not a certification, and I will not quote
+them as one.
+
+⚠ **If any of the three shows the wedge signature** — silence beginning at a `CogN INIT`, or an
+unexplained `E_IO_ERROR` on something that just worked — **stop and hand back immediately.** That
+would mean the failure is *not* confined to the concurrent path and this whole disposition is wrong,
+which is a bigger finding than any capture.
 
 ## RUN 3 — clean-build READ capture → the campaign's biggest open question
 
+**Two invocations, in this order** — recovered from your own R35 record and now written here so no
+future round has to reconstruct them:
+
+```bash
+cd tools
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D PATTERN_LBA -t 180
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D PROBE_STAMPED -D EXPORT_CAP -t 180
+```
+
 ## RUN 4 — clean-build WRITE capture
+
+```bash
+cd tools
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D WRITE_CAPTURE -D PATTERN_LBA -D EXPORT_CAP -t 180
+```
 
 Same card (`$0000_0F14`), same `hp`, same sector, same arms as the v2 pair. The vehicle is already
 de-gated (`84184d9`) — exports RAW/REGISTERS/SPEED only, **no DEBUG, no INSTRUMENT**.
+
+⚠ **Card hygiene first, and it is owed from RUN 1.** The card carries a **1-cluster leak** (guard
+1b's provoked limb, by construction) and an **FSInfo free-count drift of 2** (two runs killed
+without `unmount()`). Neither is damage; both should be swept before these captures so a later
+audit does not attribute them to the capture runs. An fsck repair pass clears both.
 
 Then, **host-side, no bench needed**:
 
@@ -5732,9 +5806,10 @@ exactly the case that would have lied before it was guarded.
 
 ---
 
-## AFTER RUNS 1–5: four tasks closed, and the (u) decision has its number
+## AFTER RUNS 3–5: three tasks closed, and the (u) decision has its number
 
-**#149, #148, #145, #168** — plus punch (u) becomes decidable, and punch (t)/(w) get their first
+**#148, #145, #168** — plus punch (u) becomes decidable (#149 already has its
+measurement from RUN 1, and closes once RUN 2 certifies the suite), and punch (t)/(w) get their first
 silicon observation. **Then** move to the B-campaign (#133–#139), which is genuinely new measurement
 rather than closure.
 
@@ -5747,6 +5822,92 @@ rather than closure.
 - **The archived M1 prior** — three captures over four days read 12 in three bins against its lone 10.
 
 ---
+
+## ⛔⛔ CORRECTION TO YOUR ROUND 40 — the suite did **not** wedge in `cleanupTestFiles()`
+
+**Your logs are what found this, and it changes the diagnosis. Please re-read this one carefully.**
+
+Round 40 §3 records the last `Cog1` output as `* Test Group: Cleanup` at `17:53:59.862`, and
+concludes the cog wedged inside `cleanupTestFiles()` before `unmount()` was ever called.
+`tools/logs/SD_RT_multicog_tests_260901-175857.log:120-137` shows the opposite — `Cog1` ran for a
+further 20 ms and **finished the suite**:
+
+```
+17:53:59.862  Cog1  * Test Group: Cleanup
+17:53:59.862  Cog1    Test files cleaned up          <- cleanupTestFiles() COMPLETED
+17:53:59.865  Cog1  * Test #14: unmount() succeeds        unmount(): 0    -> pass
+17:53:59.866  Cog1  * Test #15: stop() releases resources stop(): completed -> pass
+17:53:59.866  Cog1  * Multi-Cog Safety Tests Complete
+17:53:59.867  Cog1  * Test #16: stop() releases resources stop(): completed -> pass   <-- AGAIN
+17:53:59.882  Cog1  * Multi-Cog Safety Tests Complete                                 <-- AGAIN
+```
+
+**Three things follow, and none of them is a wedge in cleanup:**
+
+1. ⭐ **The suite passed every test it has, including `unmount()` and `stop()`.** Through the whole
+   run the driver did its job. Whatever failed, failed *after* the last assertion.
+2. ⛔⛔ **The tail of `runTests()` executed TWICE.** `startTest()` advanced to **#16**, so this is
+   real re-execution and not duplicated serial output. The repeated span is exactly
+   `SD_RT_multicog_tests.spin2:397-408`. **A Spin2 call frame returned to the wrong address** —
+   and `sd.stop()` was therefore called a second time, on an already-stopped driver.
+3. ⛔ **`suite_done := 1` never ran** (`:126`), so `observeSuiteCog()` polled until the harness
+   killed it. That is why the run "hung" with the suite already complete.
+
+**And the `1_024` is not an instrument defect — it is the corroborating half of the same event.**
+Across every `260901` suite log the `t=5s` depth is **59–81**. `1_024` appears in **exactly one
+log: the one that re-ran its tail.** So `Cog1`'s 4 KB stack was wholly de-sentinelled *and* its
+return linkage was wrong, in the same run, on the same cog.
+
+⚠ **One precision your account and my first draft of this section both got wrong:** the guard long
+was **never checked**. `observeSuiteCog()` tests it only in its summary, and the summary never ran
+(see the next item). So the guard is **UNKNOWN**, not intact — do not record it as intact.
+
+### ✅ Your question 3, answered properly
+
+`isp_stack_check.spin2:87-96` says a return of `nStackLongCt` is **a saturated reading, not a
+measurement** — either the stack overflowed or `prepStackForCheck()` was never called. Here it is
+neither of the comfortable readings: the stack *was* prepped (`:114`, immediately before `cogspin`),
+and 59–81 in twelve other runs proves the probe works. **The saturation is real signal.**
+
+Two harness defects fall out, both mine to fix, both **held out of this crossing** because
+`isp_rt_utilities` is inside `SOURCE_SHA_SCOPE` and committing it would move your build SHA:
+
+- **The per-tick line prints a saturated value as if it were a depth.** `isp_rt_utilities.spin2:836`
+  emits `getStackDepth()` raw; the *summary* line carries the guard the tick line lacks.
+- ⛔⛔ **`SUITE_TIMEOUT_MS = 600_000` exceeds every harness ceiling in use** (120 s in the sweep,
+  300 s for your repeats), so `observeSuiteCog()`'s *"a timeout is a report, not a hang"* path
+  **can never fire**. Its own comment says it exists so a hung suite does not "reach the harness
+  timeout having said nothing at all" — and that is precisely what both your wedged runs did.
+  **The instrument has never once done the thing it was built for.**
+
+## ⭐ THE DISPOSITION on the concurrent worker-cog failure — what is decided, what is not
+
+**Decided, and it is why RUNS 3/4/5 are unblocked:** the failure is confined to suites that put
+**multiple caller cogs** against the driver at once. 26 green suites, your 58 s single-cog audit
+walk, and now Round 40 showing the driver serving a full suite through `unmount()` and `stop()` all
+say the single-caller path is healthy on this tree.
+
+**Not decided, deliberately:** the mechanism. Two candidates survive container-side analysis and
+**nothing in the four artifacts separates them** —
+
+- **Return-address / stack corruption on the suite cog** (fits signature 2 completely; explains the
+  double tail and the saturation; explains none of the others).
+- **Reap-induced mailbox desynchronisation** — `COGSTOP` on a caller asleep in `WAITATN` releases
+  `api_lock` (measured, `571dc88`) but leaves the **mailbox** unowned, so the next caller's command
+  can be overwritten by the worker finishing the previous one. Fits signature 1 exactly; would leave
+  the mailbox one command out of phase thereafter. ⭐ Note this is the *inverse* of the 2026-08-31
+  conclusion: the lock being released does not make the reap safe, it makes the mailbox reachable.
+
+⛔ **Your `lesson_worker_result_before_halt` recommendation was checked and does not apply here** —
+the publish-then-halt gap it names (`micro_sd_fat32_fs.spin2:4998-5010`) prints
+`^^^ STACK Overflow!` and `---- FAIL - stopping here` before spinning, and **neither string appears
+in either log**. Good hypothesis, cleanly falsified by your own artifacts. It cost nothing to check
+and it is now off the list.
+
+**What lands next crossing:** instrumentation that separates the two — a caller/sequence stamp on
+the mailbox checked after `WAITATN`, and a suite-stack depth sample at every test-group boundary
+instead of every 5 s (the current first tick lands *after* multicog has already finished, which is
+why we have no reading from before the event).
 
 ## ❓ Open questions — CURRENT as of 2026-09-01, session 111
 
@@ -5766,6 +5927,13 @@ this one dates from 2026-08-30 and sits inside a spent block.** They are stated 
 5. **How fast does a `[[CAP-BEGIN]]`→`[[CAP-END]]` export actually emit?** Never measured; the
    whole no-compression ruling rests on it. Rides along free with RUNS 3/4.
 6. **Does a card-CRC-capable card exist in the catalog at all?** Still open, still unowned.
+7. ⭐ **NEW — what breaks the LAUNCHING cog in the instant after a worker cog starts?** Four failing
+   runs, three signatures, chip provably alive, card provably sound, not cured by a cold board.
+   Container-side diagnosis in flight. ⛔ **Do not explore toward this at the bench** — it needs
+   source instrumentation to separate the candidates, and an un-instrumented repeat spends a power
+   cycle to re-observe what four runs already show.
+8. ⭐ **NEW — why did the suite-stack sentinel scan saturate in one run and read 73 in another?**
+   See the answered section above. Same caveat: instrumentation first.
 
 ## THEN HAND BACK
 
