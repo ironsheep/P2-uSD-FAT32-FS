@@ -26138,3 +26138,123 @@ Board still powered, ~5 min since the 23:49Z cycle, one wedged run on it.
 - **`SD_RT_stress_tests` has had NO confirming re-run** — its own §4.1 repeat is unspent, and it is
   the one carrying the open **data-integrity** question (20 bytes written where 3 200 were expected).
 - **RUNS 3/4/5** not attempted, per the brief's stop instruction.
+
+---
+
+# ROUND 41 — session 141, bench. THE STRESS REPEAT + THE AUDIT THAT CLOSES THE CONFOUND
+
+**Bench (executing side).** Power cycle by Stephen `~00:00Z` (his offer accepted); stress re-run is
+the first run after it. `./run_test.sh ../src/regression-tests/SD_RT_stress_tests.spin2 -t 300`,
+`00:02:13Z → 00:07:14Z`, log `SD_RT_stress_tests_260901-180714.log`.
+Then a read-only audit, `00:08:00Z → 00:08:58Z`, log `SD_FAT32_audit_260901-180858.log`.
+
+## 1. ⭐⭐ STRESS FAILED AGAIN — AND FOR THE THIRD TIME IT IS A DIFFERENT FAILURE
+
+⛔ **The data-integrity observation did NOT reproduce.** No short write, no 20-vs-3 200. Something
+harder happened instead:
+
+```
+18:02:26.917  Created STRESS_R.TXT (5_120 bytes)          <-- creation SUCCEEDS
+18:02:26.918  #1 Reader integrity ...   Cog3 INIT
+18:02:26.919  ERROR: Could not open STRESS_R.TXT for read: -7      <-- 2 ms later
+18:02:26.922  ERROR: Could not open STRESS_W.TXT for read: -7
+18:02:26.924  ERROR: main could not open for read: -7
+18:02:26.943  #4 Rapid open/close cycles ...  Cog3 INIT   <-- then 287 s of silence
+```
+
+**It could not open a file it had created two milliseconds earlier.** `-7` is `E_IO_ERROR`.
+
+⭐ Monitor cog again perfect for the full 300 s — and at **`depth=80`**, a healthy value. ⭐ **That
+narrows Round 40's instrument question: the `1_024` reading is specific to multicog, not a general
+defect of the depth probe.**
+
+⚠ The 10.6 s from cog start to the `Geometry:` line matches the healthy runs exactly
+(17:41:12→17:41:22 in the sweep). **A constant is not a signal** — not flagged.
+
+## 2. ⛔ A CONFOUND I INTRODUCED, NAMED BEFORE IT WAS RESOLVED
+
+Round 40's multicog wedge **never reached `unmount()`** and was killed by the harness. I then ran
+stress on that card **without auditing it first**. So the `-7`s had two possible sources — a driver
+fault, or residue from the wedge — and **this run alone could not separate them.** That is the same
+error shape as my R32 control (matching one property is not matching the property that matters), so
+it is named here rather than left for the container to find.
+
+## 3. ⭐⭐ THE READ-ONLY AUDIT CLOSES IT — THE CARD IS SOUND
+
+§4 sanctions a read-only audit as capture-at-point-of-failure, and it needs no power cycle because a
+cycle does not change what is on the card.
+
+```
+=== AUDIT COMPLETE ===
+Errors: 0   Repairs needed: 1   Warnings: 0
+Structural checks: 23 pass, 0 fail
+Directories: 1   Files: 2
+[OK] FAT1 and FAT2 in sync
+needs repair: FSInfo free count wrong (says 1907820, actually 1907818)
+STATUS: REPAIRS NEEDED
+```
+
+⭐⭐ **23/23 structural checks pass, zero errors, FATs in sync.** The single repair is the **FSInfo
+free count off by 2** — exactly the residue expected from two runs killed without `unmount()`, and it
+is metadata drift, **not** structural damage.
+
+⭐⭐⭐ **THEREFORE THE `-7` OPENS ARE NOT EXPLAINED BY A DAMAGED CARD.** The confound is closed against
+the card. ⭐ And note what the audit itself proves: **a single cog mounted the volume, walked all four
+passes and read the whole filesystem cleanly, 58 s, on the same board minutes after the wedge.** The
+read path is healthy. **What fails is specific to the concurrent worker-cog path.**
+
+⚠ Both stress fixtures are still on the card (`Files: 2`), so the file that could not be opened
+**exists and the audit read its directory entry without trouble.**
+
+## 4. ⭐⭐⭐ THE PATTERN ACROSS ALL FOUR FAILING RUNS — stated as observation, not mechanism
+
+| run | board | last good thing | what broke | monitor cog |
+|---|---|---|---|---|
+| multicog, in-sweep | warm ~22 min | #5 launch | workers hung, reaped at 30 s; then silence at #8 | **went silent 88 s** |
+| multicog, repeat | cold | #13 | wedged in `cleanupTestFiles()` | **perfect 300 s** |
+| stress, in-sweep | warm | #1 launch | writer produced 20 B of 3 200; silence at #3 | (not observable) |
+| stress, repeat | cold | fixture creation | **`E_IO_ERROR` on every open**; silence at #4 | **perfect 300 s, depth=80** |
+
+⭐ **The one invariant: every failure begins in the instant after a worker cog is launched
+(`CogN INIT`), and it is the LAUNCHING cog that then breaks** — by wedging, or by getting `-7` on
+operations that worked moments before. The monitor cog, which launches nothing and calls no `sd.`
+method, is untouched wherever it is observable.
+
+⛔ **I am not naming a mechanism.** The candidates I can see are a caller stranded in `WAITATN`
+(`lesson_worker_result_before_halt`), lock acquisition, and worker-cog stack placement — and
+**nothing in these four artifacts separates them.** Separating them needs source instrumentation,
+which is authoring custody.
+
+⭐ **What IS established and is new:** the failure is **intermittent**, presents **at least three
+distinct signatures**, is **not** a whole-chip stall or slowdown (the monitor proves the chip is on
+time), is **not** card damage (the audit proves the volume is sound), and is **not** cured by a cold
+board.
+
+## 5. TREE STATE AT HAND-BACK (§6 item 1)
+
+```
+git status --short -- src/ diagnostic-tests/      -> clean
+git status --short                                 -> ?? TEMP-NO-COMMIT/   (untracked, not mine)
+```
+**No source dirt. No documentation in flight from this side.** Scoped SHA unchanged at `79501a3`
+throughout; every run built from it.
+
+## 6. STEPS COMPLETED, AND WHAT IS OWED
+
+| step | status |
+|---|---|
+| RUN 1 guard-limb | ✅ **PASS 31/31**, guard 3 timed at 962 ms |
+| RUN 2 full regression | ⛔ **RED** — 26/28 green, 577 tests; roster ran 2 suites short |
+| §4.1 repeat, multicog | ⛔ spent — fails differently on a cold board |
+| §4.1 repeat, stress | ⛔ spent — fails differently again |
+| point-of-failure audit | ✅ card sound, 23/23, one FSInfo drift |
+| RUNS 3, 4, 5 | ⛔ **NOT ATTEMPTED** — the brief's own stop instruction |
+
+**Owed to the bench from the authoring side:**
+1. A disposition on the concurrent-worker-cog failure — it is the thing blocking RUN 2 and therefore
+   everything after it.
+2. The one-line `SUITES` array entry so `SD_RT_guard_limb_tests` is actually certified.
+3. Whether the multicog `depth=1_024` reading is a probe defect or means something.
+4. RUNS 3/4 invocation lines written into the sheet (recovered from these notes this round).
+5. ⚠ The card carries a **1-cluster leak** from RUN 1's guard-1b limb by construction, plus the
+   FSInfo drift of 2. Neither is damage; both want an fsck sweep before the next certifying run.
