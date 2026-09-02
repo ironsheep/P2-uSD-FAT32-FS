@@ -651,6 +651,13 @@ SUITES+=(
     "SD_RT_error_injection_tests.spin2:180"
     "SD_RT_crc_validation_tests.spin2:120"
     "SD_RT_recovery_tests.spin2:120"
+    # Fault injection against the three chain-safety guards, each provoked through its
+    # real code path with a paired disarmed control. Layer 4 because a guard that does
+    # not fire is an error-contract failure, and every suite below would then be running
+    # against chain handling that is not actually protected.
+    # Budget: the whole suite is 1.19 s of test time on silicon (bench, 2026-09-01),
+    # of which guard 3's 100_001-iteration cap walk is 962 ms. 120 s is ~100x headroom.
+    "SD_RT_guard_limb_tests.spin2:120"
 )
 
 # Layer 5: Basic file I/O
@@ -692,6 +699,66 @@ if [[ "$INCLUDE_FORMAT" == true ]]; then
 fi
 
 TOTAL_SUITES=${#SUITES[@]}
+
+# --- ROSTER COMPLETENESS -- the array above must cover every suite on disk ---
+#
+# WHY THIS EXISTS, AND WHY IT IS A HARD STOP RATHER THAN A WARNING.
+#
+# On 2026-09-01 the bench ran this sweep expecting 30 suites and got 28. The brief it
+# was working from said "suites are discovered by glob, so the new suite is picked up
+# automatically". THERE IS NO GLOB -- SUITES is the hand-maintained array above, and
+# SD_RT_guard_limb_tests.spin2 had been written, committed and proven green on silicon
+# an hour earlier without ever being added to it.
+#
+# The damage is not that a suite was skipped. It is that THE SWEEP REPORTED A CLEAN
+# TOTAL FOR A ROSTER TWO SUITES SHORT, and nothing anywhere said so. A regression sweep
+# is the project's certification mechanism; one that silently certifies less than it
+# claims is worse than one that fails, because the green is believed.
+#
+# So the check is COMPUTED FROM THE TARGET rather than maintained beside it: the sweep
+# asks the filesystem what suites exist and refuses to run if the roster does not cover
+# them. A hand-maintained roster can only ever certify the history of its own edits.
+# Adding a suite file is now sufficient to make the sweep demand it be placed -- the
+# author is told exactly once, at the only moment they can act on it.
+#
+# It refuses rather than auto-appending on purpose. Placement is a real decision: the
+# layers are ordered foundational-first so a lower-layer failure is caught before every
+# suite above it is run against a broken surface, and a suite silently appended to the
+# end would run last regardless of what it actually tests. The script cannot make that
+# call; the person adding the suite can.
+#
+# format_tests is exempt from the RUN roster (it is destructive and opt-in via
+# --include-format) but NOT from the existence check -- it must still be accounted for.
+ROSTER_MISSING=()
+for suite_path in "$REGTEST_DIR"/SD_RT_*_tests.spin2; do
+    [[ -e "$suite_path" ]] || continue
+    suite_file="$(basename "$suite_path")"
+    # format_tests is legitimately absent from the array unless --include-format
+    [[ "$suite_file" == "SD_RT_format_tests.spin2" ]] && continue
+    found=false
+    for entry in "${SUITES[@]}"; do
+        [[ "${entry%%:*}" == "$suite_file" ]] && { found=true; break; }
+    done
+    [[ "$found" == false ]] && ROSTER_MISSING+=("$suite_file")
+done
+
+if [[ ${#ROSTER_MISSING[@]} -gt 0 ]]; then
+    echo ""
+    echo -e "${RED}${BOLD}REFUSING TO RUN -- the suite roster does not cover the tree.${NC}"
+    echo ""
+    echo "These suites exist in src/regression-tests/ but are not in the SUITES array:"
+    for missing in "${ROSTER_MISSING[@]}"; do
+        echo -e "  ${RED}${missing}${NC}"
+    done
+    echo ""
+    echo "A sweep that runs a short roster reports a clean total for tests that never"
+    echo "ran, and nothing downstream can tell the difference. Add each file to the"
+    echo "correct dependency layer in the SUITES array above (the layers are ordered"
+    echo "foundational-first -- placement matters, which is why this is not automatic),"
+    echo "then re-run."
+    echo ""
+    exit 1
+fi
 
 # --- Resolve --from to a starting index ---
 START_INDEX=0
