@@ -5906,11 +5906,21 @@ Two harness defects fall out, both mine to fix, both **held out of this crossing
 
 - **The per-tick line prints a saturated value as if it were a depth.** `isp_rt_utilities.spin2:836`
   emits `getStackDepth()` raw; the *summary* line carries the guard the tick line lacks.
-- ⛔⛔ **`SUITE_TIMEOUT_MS = 600_000` exceeds every harness ceiling in use** (120 s in the sweep,
-  300 s for your repeats), so `observeSuiteCog()`'s *"a timeout is a report, not a hang"* path
-  **can never fire**. Its own comment says it exists so a hung suite does not "reach the harness
-  timeout having said nothing at all" — and that is precisely what both your wedged runs did.
-  **The instrument has never once done the thing it was built for.**
+- ⛔ **The tick line reports depth but NOT the guard**, and for a hung suite the tick line is the
+  *only* thing that ever prints. `observeSuiteCog()` evaluates the stack guard solely in its
+  summary (`isStackGuardIntact`), which a hung suite never reaches — so for both your wedged runs
+  the guard was **never evaluated at all**. That is why "no `GUARD BROKEN` message" told us
+  nothing. **Fix: carry guard state and a saturation label on every tick**, not just in the summary.
+
+  ⚠ **CORRECTION — I got this wrong first time and am fixing it before you act on it.** I wrote
+  that `SUITE_TIMEOUT_MS = 600_000` was a defect because it exceeds every harness ceiling. **It is
+  not a defect; it is deliberate, and the reasoning is written at `isp_rt_utilities.spin2:27-38`:**
+  the observer must never pre-empt the harness, because doing so would abort a slow-but-healthy
+  suite and report it as hung. That comment also names the intended mitigation for a hung suite —
+  *"the observer emits a progress line every `PROGRESS_MS` instead, so the last one before the
+  harness gives up is already in the log"* — and **that worked exactly as designed**: your 300 s of
+  depth ticks are the only reason we know about the `1_024` at all. ⛔ **Do not change
+  `SUITE_TIMEOUT_MS`.** The gap is what the tick line omits, not when the timeout fires.
 
 ## ⭐ THE DISPOSITION on the concurrent worker-cog failure — what is decided, what is not
 
