@@ -26455,3 +26455,90 @@ cycle — Stephen's ruling covered the capture sequence only).
 Card `$0000_0F14`, clean going in (fsck `STATUS: REPAIRED`, 23/23, zero lost chains).
 ⚠ LBA 100 000 re-stamped **v2** by both `PATTERN_LBA` arms; today's pair and the 02:29/02:33 pair are
 **both v2**, which is why they are cross-comparable at all.
+
+---
+
+# ROUND 44 — session 141, bench. ⭐ RUN 5 COMPLETE. **THE TWO CLOCKS AGREE ON ALL 100 SAMPLES.**
+
+**Bench (executing side).** Power cycle by Stephen `02:44Z` (a separate cycle — his earlier ruling was
+scoped to the capture sequence). RUN 5 is the first run after it. `03:44:22Z → 02:44:35Z`, **3 s**,
+`END_SESSION`, log `SD_diag_busy_profile_260901-204435.log`. Card up in RAW mode, `hp=7`,
+`spi=25_000 kHz`, write ceiling as configured 1_000 ms. Abort signature did not appear.
+
+## 1. ⭐⭐ OPEN QUESTION 4 ANSWERED: **YES, THEY AGREE — ON EVERY SAMPLE**
+
+Checked by computation over the parsed log, **not by reading the lines** — 100 samples parsed, and
+every claim below is a count rather than an impression:
+
+| check | result |
+|---|---|
+| samples parsed | **100** |
+| `GETCT` ms field vs `ticks / 350_000` recomputed | **0 disagreements** — the printed field is internally honest |
+| `GETMS − GETCT_ms` distribution | **`{0: 16, 1: 84}`** |
+| **samples exceeding the documented 1 ms floor** | ⭐ **ZERO** |
+| negative / `-1` readings (the wrap guard firing) | **0** |
+
+⭐ **A disagreement would have been a finding; there is none.** The `+1` in 84 of 100 is not bias —
+with a median busy period near 0.8 ms, a period that crosses one millisecond boundary reads 1 by
+`GETMS` and 0 by `GETCT`. That is the floor behaving exactly as documented. **The difference is never
+negative and never exceeds 1**, which is what "agree within the floor" means.
+
+⭐ **Independent corroboration that both clocks bracket the SAME window:** ticks-per-poll is
+**2 240.0 – 2 242.3, median 2 242.1** across all 100 samples — i.e. ~6.4 µs per poll, essentially
+constant. Two instruments and a third derived quantity all track together.
+
+**Distribution (the profiler's own summary):** `min=0 median=1 p90=1 max=37 mean=1 timeouts=0`.
+⚠ The tool's own caveat is worth carrying: *the maximum is a tail sample, not a bound* — session 77
+drew 42 ms once and nothing above 4 ms the next run. **Quote the median and percentiles.**
+
+## 2. ⛔ THE `-1` WRAP GUARD IS UNEXERCISED — a check not yet proven able to fail
+
+`GETCT` wraps at 2^31 ticks = **6.136 s** at 350 MHz. The largest busy period drawn here was
+**12 927 312 ticks = 36.9 ms** — about **166× below the ceiling**. So the `-1` guard that `79501a3`
+exists to expose **never fired, and could not have.**
+
+⭐ **This is `lesson_health_check_cannot_fail` on a fresh instrument**: *a check that cannot fail has
+not been verified, it has been run.* The brief called this limb optional and said it needs a slow card
+— it is right, and the reason is sharper than "optional": **raising `setWriteTimeout()` does not make
+the card slower**, so no timeout setting can reach the wrap on `$0000_0F14`. ⛔ **It needs a card whose
+busy period exceeds ~6.1 s — a card swap, therefore an OFFER, not an action.**
+
+## 3. ⚠ COVERAGE GAP — PHASE 2 CARRIES NO `ticks=` FIELD
+
+```
+--- PHASE 2: one 8-sector write ---
+  8 sectors: 0 ms over 83 polls  (single-sector max was 37 ms)
+```
+
+**No `ticks=` and no `by GETCT` on this line**, so the cross-check proven in §1 covers the
+**single-sector** path only. The multi-sector write path is unmeasured by `GETCT`.
+⚠ Recorded as a gap, not a defect — and **NOT-MEASURED is not agreement.**
+
+*(Incidental, offered without a claim: 83 polls for 8 sectors against ~125 for one sector means the
+multi-block path is markedly cheaper per sector. ~83 × 2 242 ≈ 0.53 ms, consistent with its `0 ms`.)*
+
+**PHASE 3 skipped by design** — `-D WEDGE_PROVOKE` is opt-in because it may wedge the card. Not built,
+not run; that is the vehicle working as intended, not a gap.
+
+## 4. ⛔ THE ORDER IS NOW COMPLETE — and the §5b derived queue is EMPTY OF RUNNABLE ITEMS
+
+| step | result |
+|---|---|
+| RUN 1 | ✅ 31/31; guard 3 = 962 ms |
+| RUN 2 | ⛔ RED — **held by the container**, not a bench gap |
+| RUN 3 | ✅ phase cells identical; R6 −734, R12 −952 |
+| RUN 4 | ✅ write arm captured; W12 +72 |
+| RUN 5 | ✅ clocks agree 100/100 |
+
+Queue computed from the four §5b sources rather than chosen:
+
+1. **Sheet steps with no result** — none. RUN 2 is held by container decision.
+2. **`inconclusive` verdicts** — none.
+3. **Anomalies nothing on the sheet explains** — the `-1` wrap guard (needs a slow card → **offer**);
+   PHASE 2's missing `ticks=` (needs a **source** change → authoring); G1's write-arm expectation is
+   `NOT-TESTED` with no constant to test against (**authoring** — 4 776 is now its first de-gated
+   measurement).
+4. **Declared sweeps with missing values** — none outstanding on this order.
+
+⭐ **Every item routes to a card swap or to source. Nothing is runnable on the current setup, so idle
+is correct and the baton goes back.** No exploration was run; none passed the citation test.
