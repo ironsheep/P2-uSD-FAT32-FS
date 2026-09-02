@@ -26336,3 +26336,122 @@ asked — the roster is now computed against the tree with a refusal limb, both 
 
 ⚠ The 20-vs-3 200 short write is **HELD OPEN as a data-integrity question**, not closed. Agreed and
 recorded — it is the one observation from RUN 2 that has never reproduced and never been explained.
+
+---
+
+# ROUND 43 — session 141, bench. ⭐⭐⭐ RUNS 3 + 4 COMPLETE. **THE PHASE CELLS DID NOT MOVE.**
+
+**Bench (executing side).** Power cycle by Stephen ~`01:22Z`; his ruling: **one cycle covers the whole
+RUN 3 + RUN 4 sequence** (recorded in `rig-state`, scoped to this sequence, not a general relaxation
+of constraint 1). Scoped SHA `79501a3`, scope clean throughout.
+
+| | invocation | log | export |
+|---|---|---|---|
+| RUN 3a | `-D PATTERN_LBA` | `..._260901-192225` | stamp only |
+| RUN 3b | `-D PROBE_STAMPED -D EXPORT_CAP` | `..._260901-192245` | `lines=2390 bytes=229376 crc32=719AEE57` |
+| RUN 4 | `-D WRITE_CAPTURE -D PATTERN_LBA -D EXPORT_CAP` | `..._260901-192419` | `lines=2390 bytes=229376 crc32=766C1792` |
+
+⭐ **All three reached `END_SESSION` through the vehicle's own `[finish]` sequence** (unmount →
+waitms → marker), which is the check this vehicle class needs — a bare `END_SESSION` match can
+false-green.
+
+⭐ **The brief's abort signature did NOT appear** in any of the three: no `E_IO_ERROR`, no silence
+beginning at a `CogN INIT`. **The container's disposition stands** — the single-caller path is
+healthy on this tree, and RUNS 3/4/5 were correctly unblocked over RUN 2's red.
+
+## 1. ⭐⭐⭐ THE ANSWER TO OPEN QUESTION 3: **NO. THE PHASE CELLS DID NOT MOVE.**
+
+All five cells pre-registered as IDENTICAL came back **exactly identical**, across both arms:
+
+| cell | baseline (instrumented) | comparison (clean) | delta |
+|---|---|---|---|
+| R2 | 6.0 | 6.0 | **0.0** |
+| R3 | 12 | 12 | **0** |
+| R10 | 12 | 12 | **0** |
+| W3 | 6.0 | 6.0 | **0.0** |
+| W6 | 10 | 10 | **0** |
+
+⭐⭐⭐ **THE SHIPPED PAD VALUES ARE NOT IN QUESTION.** That was the outcome with the expensive,
+asymmetric remedy — the sweeps that produced the pads cannot be de-contaminated, so a shift would
+have forced re-deriving them from captures. **It did not happen.**
+
+## 2. ⭐⭐ OPEN QUESTION 2: the statements cost MORE than modelled — and are NOT refuted
+
+`--debug-removed` asserted, and **the assertion was verified before it was made**, not assumed:
+`git merge-base --is-ancestor 84184d9 79501a3` → **yes** (today = de-gated);
+`… 84184d9 851a1c7` → **no** (the v2 pair = instrumented). The arm is what the sheet says it is.
+
+| row | pre-registered | baseline | comparison | delta | verdict |
+|---|---|---|---|---|---|
+| **R6** | 1 185 – 1 585 | 1 785 | **1 051** | **−734** | ⭐ **drop LARGER than the predicted band** (band 200–600) |
+| **R12** | 1 084 – 1 724 | 2 044 | **1 092** | **−952** | ✅ **drop as predicted** |
+
+⛔ **The refuting outcome did NOT occur.** The brief pre-registered *"a drop under ~100 samples
+refutes the per-statement model and is the bigger finding"* — the drops are **734 and 952**. So the
+model is **confirmed in direction and under-estimated in magnitude.** ⚠ Recorded exactly as measured;
+the band was written before the run and is **not** being adjusted after it.
+
+Other read rows that moved: R1 −16, R4 −0.125, R5 −734, R15 −112.
+
+## 3. ⭐⭐ THE TWO ARMS MOVED IN **OPPOSITE** DIRECTIONS — and W12 explains it
+
+The envelopes, against constants **re-read from these notes rather than from memory** (`:25432`,
+`:25507`, `:25669` — both had reproduced *exactly* across two days and two stamp vintages):
+
+| arm | instrumented | clean | delta |
+|---|---|---|---|
+| READ (G1) | 4 528 | **4 520** | **−8** (one byte) |
+| WRITE (G1) | 4 704 | **4 776** | **+72** (nine bytes) |
+
+⭐ **And `W12` carries exactly that +72: 504 → 576.** The write arm's growth is entirely in that one
+row.
+
+**Offered as a mechanism, NOT a verdict** (§3): the card's busy time is fixed in wall-clock, so a
+host with the debug statements removed runs its poll loop faster and issues **more** poll bytes in
+the same interval — while the read path, which is host-bound, simply gets **shorter**. One cause,
+opposite signs. ⛔ **The container decides**; W12's identity is what would confirm or kill it.
+
+## 4. ⛔ G1's READ-ARM `FAIL` IS **REAL SIGNAL**, NOT AN INSTRUMENT DEFECT
+
+```
+G1 measured 4_520 SCK rises between CS fall and CS rise; expected 4_528
+gates=G1:FAIL,G2:NA,G3:NA,G4:NA,G5:PASS,G6:PASS,G7:NA,G8:NA,G9:NA
+```
+
+`cap_measure` surfaces it in the header diff: baseline `G1:PASS`, comparison `G1:FAIL`. The gate's
+expected value was measured **on the instrumented build**; de-gating moved the envelope by one byte;
+the gate reports the mismatch correctly. **The instrument's own self-tests are all green** — G5
+decode round-trip PASS, G6 XCONT seams PASS, CRC-16 and CRC-32 known-answer both PASS.
+
+⚠ **I am deliberately NOT calling this a probe defect.** One round ago I guessed exactly that about
+`depth=1_024` and was wrong — it was the corroborating half of a real event. Same shape here, and the
+R6/R12/W12 deltas corroborate it independently. ⛔ **G1's constant needs re-basing for the de-gated
+vehicle** — authoring custody, not mine.
+
+⚠ The **write** arm's G1 is `NOT-TESTED — no write-arm expectation exists yet`, so it produced a
+number but no verdict. **NOT-TESTED is not a pass**; it is a coverage gap, and 4 776 is now the
+de-gated write arm's first measurement.
+
+## 5. ⭐ OPEN QUESTION 5 CLOSED — the export rate, free, as predicted
+
+Measured off **the span of the export itself**, not run-elapsed — the R31 error, not repeated:
+
+```
+[[CAP-BEGIN]]  19:22:40.444
+[[CAP-END]]    19:22:45.212      → 4.768 s   for 2 390 lines / 229 376 bytes
+```
+
+⭐ **≈ 501 lines/sec, ≈ 48 kB/sec.** The whole no-compression ruling rests on this and it had never
+been taken.
+
+⛔ **I did NOT record it in `SD_bus_capture.spin2`'s header as #145(c) asks.** `diagnostic-tests/` is
+inside `SOURCE_SHA_SCOPE` and the bench never edits source — that is a §4.2 hand-back, not a licence.
+**The number is above; the edit at `:368-372` is the container's.**
+
+## 6. STATUS
+
+RUN 1 ✅ · RUN 2 ⛔ red, held · RUN 3 ✅ · RUN 4 ✅ · **RUN 5 outstanding** (needs its own power
+cycle — Stephen's ruling covered the capture sequence only).
+Card `$0000_0F14`, clean going in (fsck `STATUS: REPAIRED`, 23/23, zero lost chains).
+⚠ LBA 100 000 re-stamped **v2** by both `PATTERN_LBA` arms; today's pair and the 02:29/02:33 pair are
+**both v2**, which is why they are cross-comparable at all.
