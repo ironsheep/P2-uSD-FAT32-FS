@@ -2049,7 +2049,13 @@ PUB deleteFile(name_ptr) : status
 '' @param name_ptr - Pointer to null-terminated filename string
 '' @returns status - SUCCESS (0) on success, negative error code on failure
 ''                   (E_FILE_NOT_FOUND, E_FILE_PROTECTED, E_FILE_OPEN, E_DIR_NOT_EMPTY,
-''                   E_IO_ERROR)
+''                   E_IO_ERROR, E_BAD_CHAIN)
+''
+'' *** E_BAD_CHAIN (-25) MEANS THE CARD IS FINE AND YOUR VOLUME IS NOT. *** The entry is
+'' marked deleted BEFORE the cluster chain is walked, so a chain fault discovered during
+'' the walk leaves the entry gone and its clusters unfreed -- an orphaned chain. Do not
+'' retry and do not replace the card: run fsck. Retrying cannot help, because the entry
+'' is already gone, and the condition is in the on-disk structure rather than the media.
 
   status := send_command(CMD_DELETE, name_ptr, 0, 0, 0)
 
@@ -2201,7 +2207,9 @@ PUB compactFile(p_path) : status
 '' Read-back verification is performed after every copy (Decision #5).
 ''
 '' @param p_path - Pointer to null-terminated path string
-'' @returns status - SUCCESS, E_FILE_NOT_FOUND, E_FILE_OPEN_FOR_COMPACT, E_NO_CONTIGUOUS_SPACE, E_VERIFY_FAILED, E_IO_ERROR
+'' @returns status - SUCCESS, E_FILE_NOT_FOUND, E_FILE_OPEN_FOR_COMPACT, E_NO_CONTIGUOUS_SPACE,
+''                   E_VERIFY_FAILED, E_IO_ERROR, E_BAD_CHAIN (the old chain could not be
+''                   walked or freed -- a structural fault, not a media one; run fsck)
 
   status := send_command(CMD_COMPACT_FILE, p_path, 0, 0, 0)
 
@@ -5070,7 +5078,8 @@ PUB debugZeroRootSector() : status
 '' is the way back to a genuinely clean one. To delete everything, format -- there
 '' is no delete-all in this driver.
 ''
-'' @returns status - SUCCESS (0), or E_IO_ERROR if the sector write failed
+'' @returns status - SUCCESS (0), or the write's own error code if it failed
+''                   (E_TIMEOUT / E_WRITE_REJECTED / E_CARD_BUSY / E_IO_ERROR)
 
   status := send_command(CMD_DEBUG_ZERO_ROOT_SEC, 0, 0, 0, 0)
 
@@ -5156,7 +5165,7 @@ PRI set_error(error_code) : code_out
   LONG[@last_error][COGID()] := error_code
   code_out := error_code
 
-PRI fs_worker() | cur_cmd
+PRI fs_worker() | cur_cmd, wr_status
 ' Worker cog main loop - runs in the dedicated worker cog.
 ' Owns the SPI pins and handles all filesystem operations.
 '
@@ -5297,11 +5306,10 @@ PRI fs_worker() | cur_cmd
         ' untouched and the erased entries' cluster chains are NOT freed -- see
         ' debugZeroRootSector() for the full contract.
         bytefill(@buf, 0, SECTOR_SIZE)                                          ' Zero the buffer
-        if writeSector(root_sec, BUF_DATA) == SUCCESS                           ' Write to root directory
+        wr_status := writeSector(root_sec, BUF_DATA)                            ' Write to root directory
+        if wr_status == SUCCESS
           dir_sec_in_buf := -1                                                  ' Invalidate cache
-          pb_status := SUCCESS
-        else
-          pb_status := E_IO_ERROR
+        pb_status := wr_status                                                  ' the real code, not a flattened one
 
       CMD_DEBUG_ERASE_BLOCK:
         ' TEST: Erase one erase-block-sized region starting at param0
@@ -6280,7 +6288,7 @@ PRI do_open(name_ptr) : status | search_result
   else
     status := E_FILE_NOT_FOUND
 
-PRI do_close() : status
+PRI do_close() : status | wr_status
 ' Internal close operation - flush pending directory entry to disk.
 ' Used internally by do_movefile, do_delete, do_chdir, and do_unmount.
 '
@@ -6295,9 +6303,9 @@ PRI do_close() : status
       status := E_IO_ERROR
     else
       bytemove(@dir_buf + (entry_address & SECTOR_OFFSET_MASK), @entry_buffer, DIR_ENTRY_SIZE)
-      if writeSector(entry_address >> SECTOR_SHIFT, BUF_DIR) < 0
+      if (wr_status := writeSector(entry_address >> SECTOR_SHIFT, BUF_DIR)) < 0
         DEBUG[CH_FILE]("  [do_close] Directory write FAILED for sector ", udec_(entry_address >> SECTOR_SHIFT))
-        status := E_IO_ERROR
+        status := wr_status
 
   abandonPendingEntry()
 
@@ -6433,7 +6441,7 @@ PRI do_open_write(p_path) : handle | start_cluster, current_cluster, fat_addr, f
     h_flags[handle] := HF_WRITE
     DEBUG[CH_FILE]("  [do_open_write] Success: handle=", udec_(handle), " size=", udec_(file_size), " pos=", udec_(h_position[handle]))
 
-PRI do_create(p_path) : handle | temp, first_cluster
+PRI do_create(p_path) : handle | temp, first_cluster, wr_status
 ' Create new file - creates empty file and opens for writing.
 ' If file already exists, returns error.
 ' Allocation failures propagate the allocator's true code (E_DISK_FULL or
@@ -6484,10 +6492,10 @@ PRI do_create(p_path) : handle | temp, first_cluster
           DEBUG[CH_FILE]("  [do_create] Failed to allocate dir cluster")
           freeHandle(handle)
           handle := temp                                ' allocator's true code -- E_DISK_FULL or E_IO_ERROR
-        elseif clearCluster(temp) < 0
+        elseif (wr_status := clearCluster(temp)) < 0
           DEBUG[CH_FILE]("  [do_create] Failed to clear new dir cluster")
           freeHandle(handle)
-          handle := E_IO_ERROR
+          handle := wr_status
 
     ' Allocate first cluster for the new file (if no error yet)
     if handle >= 0
@@ -6512,10 +6520,10 @@ PRI do_create(p_path) : handle | temp, first_cluster
         handle := E_IO_ERROR
       else
         bytemove(@dir_buf + (entry_address & SECTOR_OFFSET_MASK), @entry_buffer, DIR_ENTRY_SIZE)
-        if writeSector(entry_address >> SECTOR_SHIFT, BUF_DIR) < 0
+        if (wr_status := writeSector(entry_address >> SECTOR_SHIFT, BUF_DIR)) < 0
           DEBUG[CH_FILE]("  [do_create] Directory write FAILED for sector ", udec_(entry_address >> SECTOR_SHIFT))
           freeHandle(handle)
-          handle := E_IO_ERROR
+          handle := wr_status
         else
           ' Populate handle state
           h_start_clus[handle] := first_cluster
@@ -6573,7 +6581,7 @@ PRI do_close_h(handle) : status
     ' Free the handle
     freeHandle(handle)
 
-PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset, to_read, cluster, fat_addr, next_cluster
+PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset, to_read, cluster, fat_addr, next_cluster, wr_status
 ' Handle-based read - reads data from file handle into user buffer.
 ' Uses per-handle buffer to avoid cache thrashing. Independent position per handle.
 '
@@ -6629,8 +6637,8 @@ PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset,
       ' card before its identity is discarded (reads on write handles are
       ' legal). On a failed flush the advance is refused and the handle state
       ' stays intact so a later flush can retry.
-      if flushHandleBuffer(handle) < 0
-        setHandleError(handle, E_IO_ERROR)                   ' Zero bytes read, and it is NOT end of file
+      if (wr_status := flushHandleBuffer(handle)) < 0
+        setHandleError(handle, wr_status)                    ' Zero bytes read, and it is NOT end of file
         count := 0                                      ' Skip advance and main loop
       else
         h_buf_sector[handle] := -1
@@ -6659,8 +6667,8 @@ PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset,
       if h_buf_sector[handle] <> h_sector[handle]
         ' Flush a dirty buffer before evicting it -- a read landing outside the
         ' buffered sector must not destroy unwritten write data.
-        if flushHandleBuffer(handle) < 0
-          setHandleError(handle, E_IO_ERROR)                 ' Short count follows -- say why, or it reads as EOF
+        if (wr_status := flushHandleBuffer(handle)) < 0
+          setHandleError(handle, wr_status)                  ' Short count follows -- say why, or it reads as EOF
           quit                                          ' Return partial read count; dirty buffer intact for retry
         ' Load sector into shared buffer, then copy to handle's buffer
         if readSector(h_sector[handle], BUF_DATA) < 0
@@ -6760,7 +6768,7 @@ PRI writeAdvanceCluster(handle) : ok | cluster, fat_addr, next_cluster, new_clus
     h_sector[handle] := clus2sec(next_cluster)
   return true
 
-PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_write, new_cluster
+PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_write, new_cluster, wr_status
 ' Handle-based write - writes data from user buffer to file handle.
 ' Uses per-handle buffer with dirty tracking. File grows as needed.
 ' Clusters allocated when extending past current allocation.
@@ -6843,8 +6851,8 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
     ' Advance past sector boundary left by previous write that ended exactly at 512-byte boundary.
     ' Without this, the next write overwrites the unflushed handle buffer before it reaches disk.
     if (h_position[handle] & SECTOR_OFFSET_MASK) == 0 AND h_position[handle] > 0 AND h_buf_sector[handle] == h_sector[handle]
-      if flushHandleBuffer(handle) < 0
-        bytes_written := E_IO_ERROR                    ' Surface I/O failure (sector still dirty -- next sync retries)
+      if (wr_status := flushHandleBuffer(handle)) < 0
+        bytes_written := wr_status                     ' Surface I/O failure (sector still dirty -- next sync retries)
         setHandleError(handle, E_IO_ERROR)
         return
       h_buf_sector[handle] := -1
@@ -6890,10 +6898,10 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
       ' Ensure current sector is in handle's buffer
       if h_buf_sector[handle] <> h_sector[handle]
         ' Flush dirty buffer first if needed
-        if flushHandleBuffer(handle) < 0
-          setHandleError(handle, E_IO_ERROR)
+        if (wr_status := flushHandleBuffer(handle)) < 0
+          setHandleError(handle, wr_status)
           if bytes_written == 0
-            bytes_written := E_IO_ERROR                ' No data accepted yet -- surface failure
+            bytes_written := wr_status                 ' No data accepted yet -- surface failure
           quit                                         ' Otherwise return partial write count to caller
 
         ' Load sector (or zero-fill if writing past end).
@@ -6937,8 +6945,8 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
       if (h_position[handle] & SECTOR_OFFSET_MASK) == 0 AND count > 0
         ' Flush current (full) sector -- h_buf_sector == h_sector here: the
         ' load/zero-fill above set them equal and HF_DIRTY is set by the copy
-        if flushHandleBuffer(handle) < 0
-          setHandleError(handle, E_IO_ERROR)                ' The counted bytes did NOT reach the card -- the count alone would lie
+        if (wr_status := flushHandleBuffer(handle)) < 0
+          setHandleError(handle, wr_status)                 ' The counted bytes did NOT reach the card -- the count alone would lie
           quit                                         ' Return partial write count -- this sector's bytes were already counted but did not reach disk
         h_buf_sector[handle] := -1
 
@@ -7043,7 +7051,7 @@ PRI do_seek_h(handle, position) : status | target_cluster_idx, cluster, idx, fat
             h_buf_sector[handle] := -1                  ' Invalidate only when the buffer holds a different sector
           DEBUG[CH_FILE]("  [do_seek_h] Seek complete: cluster=", udec_(cluster), " sector=", udec_(h_sector[handle]))
 
-PRI flushHandleBuffer(handle) : status | p_buf
+PRI flushHandleBuffer(handle) : status | p_buf, wr_status
 ' Flush the handle's dirty sector buffer to the card, if dirty.
 ' Clears HF_DIRTY only on a successful write -- on failure the data stays
 ' pending in the handle buffer (identity intact) so a later flush can retry.
@@ -7062,9 +7070,9 @@ PRI flushHandleBuffer(handle) : status | p_buf
     DEBUG[CH_FILE]("  [flushHandleBuffer] Flushing dirty buffer for sector ", udec_(h_buf_sector[handle]))
     p_buf := getHandleBuffer(handle)
     bytemove(@buf, p_buf, SECTOR_SIZE)
-    if writeSector(h_buf_sector[handle], BUF_DATA) < 0
+    if (wr_status := writeSector(h_buf_sector[handle], BUF_DATA)) < 0
       DEBUG[CH_FILE]("  [flushHandleBuffer] Dirty buffer write FAILED for sector ", udec_(h_buf_sector[handle]))
-      status := E_IO_ERROR
+      status := wr_status
       ' *** LATCH HERE, BECAUSE THIS IS THE ONLY POINT EVERY FLUSH PASSES THROUGH. ***
       ' The sticky slot was originally filled only from do_read_h and do_write_h, which
       ' left a hole big enough to drive the whole contract through: sync(), syncHandle(),
@@ -7086,7 +7094,7 @@ PRI flushHandleBuffer(handle) : status | p_buf
     else
       h_flags[handle] &= !HF_DIRTY
 
-PRI do_sync_h(handle) : status
+PRI do_sync_h(handle) : status | wr_status
 ' Sync handle buffer to disk - flushes pending writes and updates directory.
 ' Does NOT close handle - file remains open for further operations.
 '
@@ -7126,9 +7134,9 @@ PRI do_sync_h(handle) : status
         ' safe: this entry update only runs after flushHandleBuffer succeeded,
         ' so the cluster named here always has its data on the card.
         dirEntSetStartClus(@dir_buf + h_dir_offset[handle], h_start_clus[handle])
-        if writeSector(h_dir_sector[handle], BUF_DIR) < 0
+        if (wr_status := writeSector(h_dir_sector[handle], BUF_DIR)) < 0
           DEBUG[CH_FILE]("  [do_sync_h] Directory write FAILED for sector ", udec_(h_dir_sector[handle]))
-          status := E_IO_ERROR
+          status := wr_status
       ' Track the directory entry's staleness in its OWN flag: re-arming
       ' HF_DIRTY here would be cancelled by any intervening buffer-evicting
       ' flush (seek, read), silently dropping the background retry.
@@ -7372,7 +7380,7 @@ PRI do_close_dir_h(handle) : status
     freeHandle(handle)
     status := SUCCESS
 
-PRI do_newfile(name_ptr) : status | temp
+PRI do_newfile(name_ptr) : status | temp, wr_status
 ' Internal new file operation - creates a new file in current directory.
 '
 ' @param name_ptr - Pointer to null-terminated filename string
@@ -7406,9 +7414,9 @@ PRI do_newfile(name_ptr) : status | temp
         if temp < 0                                       '  E_DISK_FULL/E_IO_ERROR into clus2sec() would
           DEBUG[CH_DIR]("  [do_newfile] Failed to allocate dir cluster: ", sdec_(temp))
           status := temp                                  '   write sectors at a wild negative-derived address
-        elseif clearCluster(temp) < 0
+        elseif (wr_status := clearCluster(temp)) < 0
           DEBUG[CH_DIR]("  [do_newfile] Failed to clear new dir cluster")
-          status := E_IO_ERROR
+          status := wr_status
 
     if status == SUCCESS
       dirEntSetAttr(@entry_buffer, ATTR_ARCHIVE)
@@ -7418,7 +7426,7 @@ PRI do_newfile(name_ptr) : status | temp
       dirEntSetFileSize(@entry_buffer, 0)
       flags |= F_NEWDIR
 
-PRI do_newdir(name_ptr) : status | temp, dir_clus, parent_clus
+PRI do_newdir(name_ptr) : status | temp, dir_clus, parent_clus, wr_status
 ' Internal new directory operation - creates a new directory in current directory.
 '
 ' The ./.. entries are written into the new cluster BEFORE the parent directory
@@ -7457,17 +7465,17 @@ PRI do_newdir(name_ptr) : status | temp, dir_clus, parent_clus
         if temp < 0                                     '  E_DISK_FULL/E_IO_ERROR into clus2sec() would write
           DEBUG[CH_DIR]("  [do_newdir] Failed to allocate extended dir cluster: ", sdec_(temp))
           return temp                                   '   sectors at a wild negative-derived address
-        if clearCluster(temp) < 0                       '  return before the entry is built: a directory whose
+        if (wr_status := clearCluster(temp)) < 0         '  return before the entry is built: a directory whose
           DEBUG[CH_DIR]("  [do_newdir] Failed to clear extended dir cluster")
-          return E_IO_ERROR                             '   cluster still holds old data reads back as garbage entries
+          return wr_status                              '   cluster still holds old data reads back as garbage entries
 
     dir_clus := allocateCluster(0)                      ' The new directory's own cluster
     if dir_clus < 0
       DEBUG[CH_DIR]("  [do_newdir] Failed to allocate directory cluster: ", sdec_(dir_clus))
       return dir_clus
-    if clearCluster(dir_clus) < 0                       '  zero all sectors in new directory cluster
+    if (wr_status := clearCluster(dir_clus)) < 0         '  zero all sectors in new directory cluster
       DEBUG[CH_DIR]("  [do_newdir] Failed to clear new directory cluster")
-      return E_IO_ERROR
+      return wr_status
     dirEntSetAttr(@entry_buffer, ATTR_DIRECTORY)        ' Directory attribute
     dirEntSetCreateStamp(@entry_buffer, date_stamp)
     dirEntSetStartClus(@entry_buffer, dir_clus)
@@ -7498,9 +7506,9 @@ PRI do_newdir(name_ptr) : status | temp, dir_clus, parent_clus
 
     n_sec := clus2sec(dir_clus)
     DEBUG[CH_DIR]("  [do_newdir] Writing ./.. to sector ", udec_(n_sec), ": dir_buf[0]=[", lstr_(@dir_buf, 11), "] dir_buf[32]=[", lstr_(@dir_buf + 32, 11), "]")
-    if writeSector(n_sec, BUF_DIR) < 0
+    if (wr_status := writeSector(n_sec, BUF_DIR)) < 0
       DEBUG[CH_DIR]("  [do_newdir] ./.. write FAILED for sector ", udec_(n_sec))
-      return E_IO_ERROR
+      return wr_status
     dir_sec_in_buf := n_sec
 
     ' Read the ./.. entries back and check them. This verification already existed
@@ -7524,9 +7532,9 @@ PRI do_newdir(name_ptr) : status | temp, dir_clus, parent_clus
       bytemove(@dir_buf + (entry_address & SECTOR_OFFSET_MASK), @entry_buffer, DIR_ENTRY_SIZE)
       DEBUG[CH_DIR]("  [do_newdir] After copy: dir_buf[", udec_(entry_address & SECTOR_OFFSET_MASK), "]=[", lstr_(@dir_buf + (entry_address & SECTOR_OFFSET_MASK), 11), "]")
       DEBUG[CH_DIR]("  [do_newdir] entry_buffer=[", lstr_(@entry_buffer, 11), "]")
-      if writeSector(entry_address >> SECTOR_SHIFT, BUF_DIR) < 0
+      if (wr_status := writeSector(entry_address >> SECTOR_SHIFT, BUF_DIR)) < 0
         DEBUG[CH_DIR]("  [do_newdir] Parent entry write FAILED for sector ", udec_(entry_address >> SECTOR_SHIFT))
-        status := E_IO_ERROR
+        status := wr_status
       ' Verify the parent entry by reading it back and comparing against the bytes
       ' we wrote -- entry_buffer still holds them. This read-back already existed
       ' but only ever reached DEBUG; it now fails the operation.
@@ -7558,7 +7566,7 @@ PRI entryMatches(p_actual, p_expected) : bMatch | idx
       bMatch := false
       quit
 
-PRI do_delete(name_ptr) : status
+PRI do_delete(name_ptr) : status | wr_status
 ' Internal delete operation - deletes a file and frees its clusters.
 '
 ' ORDER MATTERS. The entry must be marked deleted on the card BEFORE the chain is
@@ -7607,9 +7615,9 @@ PRI do_delete(name_ptr) : status
         status := E_IO_ERROR
       else
         dir_buf[entry_address & SECTOR_OFFSET_MASK] := DIR_ENTRY_DELETED        ' Mark entry as deleted in dir buffer
-        if writeSector(entry_address >> SECTOR_SHIFT, BUF_DIR) < 0
+        if (wr_status := writeSector(entry_address >> SECTOR_SHIFT, BUF_DIR)) < 0
           DEBUG[CH_FILE]("  [do_delete] Entry-deleted write FAILED for sector ", udec_(entry_address >> SECTOR_SHIFT))
-          status := E_IO_ERROR                                                  ' Leave the chain intact -- see above
+          status := wr_status                                                  ' Leave the chain intact -- see above
         else
           ' Only deallocate clusters if file has data (cluster >= 2)
           status := freeClusterChain(firstCluster())
@@ -7752,7 +7760,7 @@ PRI do_sync() : status
   if fsinfo_error < 0 AND status == SUCCESS
     status := fsinfo_error
 
-PRI do_rename(old_name, new_name) : status | bookmark, temp_sec, idx, saved_entry[8], p_buf, name_83[4]
+PRI do_rename(old_name, new_name) : status | bookmark, temp_sec, idx, saved_entry[8], p_buf, name_83[4], wr_status
 ' Internal rename operation - renames file/directory by updating directory entry.
 ' Finds old file, saves entry, parses new_name into 8.3 format, writes back.
 '
@@ -7832,9 +7840,9 @@ PRI do_rename(old_name, new_name) : status | bookmark, temp_sec, idx, saved_entr
         ' not land the file simply keeps its old name, so reporting success would be
         ' telling the caller the rename happened when nothing changed on the card.
         bytemove(@entry_buffer, p_buf, DIR_ENTRY_SIZE)                          ' Capture what we are about to write
-        if writeSector(bookmark >> SECTOR_SHIFT, BUF_DIR) < 0
+        if (wr_status := writeSector(bookmark >> SECTOR_SHIFT, BUF_DIR)) < 0
           DEBUG[CH_DIR]("  [do_rename] Entry write FAILED for sector ", udec_(bookmark >> SECTOR_SHIFT))
-          status := E_IO_ERROR
+          status := wr_status
         else
           dir_sec_in_buf := -1                                                  ' Force re-read for verification
           if readSector(bookmark >> SECTOR_SHIFT, BUF_DIR) < 0
@@ -7851,7 +7859,7 @@ PRI do_rename(old_name, new_name) : status | bookmark, temp_sec, idx, saved_entr
     ' redirected on an error path silently moves the caller's CWD.
     cog_dir_sec[pb_caller] := temp_sec
 
-PRI do_set_vol_label(p_label) : status | idx, ch, p_entry, label_83[3], pVBR
+PRI do_set_vol_label(p_label) : status | idx, ch, p_entry, label_83[3], pVBR, wr_status
 ' Internal set volume label - updates BPB and root directory volume label entry.
 '
 ' @param p_label - Pointer to new volume label string (max 11 chars)
@@ -7882,9 +7890,9 @@ PRI do_set_vol_label(p_label) : status | idx, ch, p_entry, label_83[3], pVBR
   else
     pVBR := @buf
     bytemove(vbrVolLabelAddr(pVBR), @label_83, SFN_TOTAL_LEN)
-    if writeSector(vbr_sec, BUF_DATA) < 0
+    if (wr_status := writeSector(vbr_sec, BUF_DATA)) < 0
       DEBUG[CH_MOUNT]("  [do_set_vol_label] FAIL: write VBR")
-      status := E_IO_ERROR
+      status := wr_status
 
   ' Step 2: Find and update volume label entry in root directory
   if status == 0
@@ -7900,9 +7908,9 @@ PRI do_set_vol_label(p_label) : status | idx, ch, p_entry, label_83[3], pVBR
           quit
         if BYTE[p_entry] <> DIR_ENTRY_DELETED AND dirEntAttr(p_entry) == ATTR_VOLUME_ID  ' Volume label entry found
           bytemove(p_entry, @label_83, SFN_TOTAL_LEN)
-          if writeSector(n_sec, BUF_DIR) < 0
+          if (wr_status := writeSector(n_sec, BUF_DIR)) < 0
             DEBUG[CH_MOUNT]("  [do_set_vol_label] FAIL: write root dir entry")
-            status := E_IO_ERROR
+            status := wr_status
           else
             DEBUG[CH_MOUNT]("  [do_set_vol_label] Updated root dir entry")
           quit
@@ -7921,7 +7929,7 @@ PRI do_set_vol_label(p_label) : status | idx, ch, p_entry, label_83[3], pVBR
         vol_label[11] := 0
         DEBUG[CH_MOUNT]("  [do_set_vol_label] SUCCESS")
 
-PRI do_movefile(name_ptr, dest_folder) : status | bookmark, p_name_83, temp_sec
+PRI do_movefile(name_ptr, dest_folder) : status | bookmark, p_name_83, temp_sec, wr_status
 ' Internal move file operation - moves file from current directory to destination.
 '
 ' @param name_ptr - Pointer to null-terminated filename to move
@@ -7964,14 +7972,14 @@ PRI do_movefile(name_ptr, dest_folder) : status | bookmark, p_name_83, temp_sec
           DEBUG[CH_DIR]("  [do_movefile] Copied entry: [", lstr_(@entry_buffer, 11), "]")
           BYTE[@dir_buf + (bookmark & SECTOR_OFFSET_MASK)] := DIR_ENTRY_DELETED
           DEBUG[CH_DIR]("  [do_movefile] After $E5: dir_buf[128]=[", lstr_(@dir_buf + 128, 11), "]")
-          if writeSector(bookmark >> SECTOR_SHIFT, BUF_DIR) < 0
+          if (wr_status := writeSector(bookmark >> SECTOR_SHIFT, BUF_DIR)) < 0
             ' Source still live and the destination not yet written -- abandon the
             ' move rather than let do_close() add the second entry. F_NEWDIR must be
             ' cleared explicitly or the NEXT do_close() from any operation would
             ' write that destination entry and produce the duplicate anyway.
             DEBUG[CH_DIR]("  [do_movefile] Source-entry delete write FAILED for sector ", udec_(bookmark >> SECTOR_SHIFT))
             abandonPendingEntry()
-            status := E_IO_ERROR
+            status := wr_status
           else
             DEBUG[CH_DIR]("  [do_movefile] Calling do_close, flags=", uhex_(flags))
             ' do_close() writes the destination entry. If THAT fails the source is
@@ -8473,7 +8481,7 @@ PRI readFat(cluster) : pFatEntry
   else
     pFatEntry := @fat_buf + ((cluster << 2) & SECTOR_OFFSET_MASK)
 
-PRI allocateCluster(cluster) : clstrNum | fat_idx, buf_idx, high_bits, start_fat_idx, fat_limit, wrapped
+PRI allocateCluster(cluster) : clstrNum | fat_idx, buf_idx, high_bits, start_fat_idx, fat_limit, wrapped, wr_status
 ' Search FAT for an empty cluster, allocate it, and return cluster number.
 ' If cluster parameter is non-zero, links the new cluster to that chain.
 ' Uses next-fit scanning: starts after previous cluster (or fsi_nxt_free hint)
@@ -8569,13 +8577,13 @@ PRI allocateCluster(cluster) : clstrNum | fat_idx, buf_idx, high_bits, start_fat
         high_bits := clstrNum & FAT32_RESERVED_MASK                                '  preserve high 4 bits
         LONG[@fat_buf + buf_idx] := high_bits | FAT32_EOC_MARK                   '  mark as end-of-chain, preserve high bits
         clstrNum := fat_idx >> 2                                                   '  store cluster number in clstrNum
-        if writeSector(fat_sec + clstrNum >> 7, BUF_FAT) < 0                       '  write FAT1 sector
+        if (wr_status := writeSector(fat_sec + clstrNum >> 7, BUF_FAT)) < 0                       '  write FAT1 sector
           DEBUG[CH_SECTOR]("  [allocateCluster] FAT1 write FAILED for cluster ", udec_(clstrNum))
-          clstrNum := E_IO_ERROR                                                   '   nothing landed: the card still shows this
+          clstrNum := wr_status                                                   '   nothing landed: the card still shows this
           quit                                                                   '   cluster free, so it must NOT be handed out
-        if writeSector(fat2_sec + clstrNum >> 7, BUF_FAT) < 0                      '  write FAT2 sector (MIRROR)
+        if (wr_status := writeSector(fat2_sec + clstrNum >> 7, BUF_FAT)) < 0                      '  write FAT2 sector (MIRROR)
           DEBUG[CH_SECTOR]("  [allocateCluster] FAT2 mirror write FAILED for cluster ", udec_(clstrNum))
-          clstrNum := E_IO_ERROR                                                   '   see HALF-WRITTEN STATE above: cluster leaks
+          clstrNum := wr_status                                                   '   see HALF-WRITTEN STATE above: cluster leaks
           quit
         if cluster <> 0                                                          '  if allocateCluster was called with a non-zero cluster parameter
           if readSector(fat_sec + cluster >> 7, BUF_FAT) < 0                     '   read FAT sector containing cluster cell
@@ -8585,12 +8593,12 @@ PRI allocateCluster(cluster) : clstrNum | fat_idx, buf_idx, high_bits, start_fat
             buf_idx := (cluster << 2) & SECTOR_OFFSET_MASK
             high_bits := LONG[@fat_buf + buf_idx] & FAT32_RESERVED_MASK          '  preserve high 4 bits
             LONG[@fat_buf + buf_idx] := high_bits | (clstrNum & FAT32_ENTRY_MASK)  '  link to new cluster, preserve high bits
-            if writeSector(fat_sec + cluster >> 7, BUF_FAT) < 0                  '  write FAT1 sector
+            if (wr_status := writeSector(fat_sec + cluster >> 7, BUF_FAT)) < 0                  '  write FAT1 sector
               DEBUG[CH_SECTOR]("  [allocateCluster] chain-link FAT1 write FAILED - cluster orphaned")
-              clstrNum := E_IO_ERROR                                               '   new cluster is allocated but unreachable
-            elseif writeSector(fat2_sec + cluster >> 7, BUF_FAT) < 0             '  write FAT2 sector (MIRROR)
+              clstrNum := wr_status                                               '   new cluster is allocated but unreachable
+            elseif (wr_status := writeSector(fat2_sec + cluster >> 7, BUF_FAT)) < 0             '  write FAT2 sector (MIRROR)
               DEBUG[CH_SECTOR]("  [allocateCluster] chain-link FAT2 mirror write FAILED")
-              clstrNum := E_IO_ERROR
+              clstrNum := wr_status
         if clstrNum >= 0                                                           '  bookkeeping only when the allocation truly landed
           if fsi_free_count <> $FFFF_FFFF                                        '   track free count incrementally
             fsi_free_count--                                                     '   (avoids slow FAT scan on unmount)
@@ -8608,7 +8616,7 @@ PRI allocateCluster(cluster) : clstrNum | fat_idx, buf_idx, high_bits, start_fat
         clstrNum := E_DISK_FULL
         quit
 
-PRI clearCluster(cluster) : status
+PRI clearCluster(cluster) : status | wr_status
 ' Initialize entire contents of cluster to 0 - used for new directories.
 '
 ' Every sector must land. A caller that ignores the status can report a new
@@ -8622,9 +8630,9 @@ PRI clearCluster(cluster) : status
   n_sec := clus2sec(cluster)                            '  set n_sec to 1st sector of specified cluster
   bytefill(@dir_buf, 0, SECTOR_SIZE)                    '  clear directory buffer
   repeat sec_per_clus                                   '  repeat for all sectors in the cluster
-    if writeSector(n_sec++, BUF_DIR) < 0                '   overwrite sector
+    if (wr_status := writeSector(n_sec++, BUF_DIR)) < 0                '   overwrite sector
       DEBUG[CH_SECTOR]("  [clearCluster] Write FAILED for sector ", udec_(n_sec - 1))
-      status := E_IO_ERROR
+      status := wr_status
       quit
   if status == SUCCESS
     dir_sec_in_buf := n_sec - 1                         '  dir_buf holds this sector's (zeroed) contents
@@ -8685,7 +8693,7 @@ PRI readNextSector(buf_type) : status | cluster, address, contents
       DEBUG[CH_SECTOR]("  [readNextSector] Sector read FAILED for sector ", udec_(n_sec))
       status := E_IO_ERROR
 
-PRI updateFSInfo() : bSuccess | pFSI
+PRI updateFSInfo() : bSuccess | pFSI, wr_status
 ' Update FSInfo sector with current free cluster count.
 ' Uses cached fsi_free_count (tracked incrementally during alloc/delete).
 ' Called by unmount() to ensure other OSes see correct free space.
@@ -8720,12 +8728,12 @@ PRI updateFSInfo() : bSuccess | pFSI
       ' success only when BOTH writes land; a successful primary with a failed
       ' backup is still a partial failure -- the backup exists precisely so
       ' other OSes can recover from a torn primary.
-      if writeSector(vbr_sec + fsinfo_sec, BUF_DATA) < 0
+      if (wr_status := writeSector(vbr_sec + fsinfo_sec, BUF_DATA)) < 0
         DEBUG[CH_MOUNT]("  [updateFSInfo] Primary FSInfo write FAILED")
-        fsinfo_error := E_IO_ERROR
-      elseif writeSector(vbr_sec + 7, BUF_DATA) < 0      '  backup FSInfo at sector 7
+        fsinfo_error := wr_status
+      elseif (wr_status := writeSector(vbr_sec + 7, BUF_DATA)) < 0      '  backup FSInfo at sector 7
         DEBUG[CH_MOUNT]("  [updateFSInfo] Backup FSInfo write FAILED")
-        fsinfo_error := E_IO_ERROR
+        fsinfo_error := wr_status
       else
         DEBUG[CH_MOUNT]("  [updateFSInfo] Updated primary+backup: free_count=", udec(fsi_free_count))
         bSuccess := true
@@ -8765,7 +8773,7 @@ PRI countFreeClusters() : count | fat_idx, entry
     fat_idx += 4
   fat_sec_in_buf := -1                                                          '  invalidate FAT buffer
 
-PRI freeClusterChain(first_cluster) : status | clus, next_clus, last_clus, fat_sector, loop_count
+PRI freeClusterChain(first_cluster) : status | clus, next_clus, last_clus, fat_sector, loop_count, wr_status
 ' Walk a FAT chain and mark every cluster as free (zero entry).
 ' Writes both FAT1 and FAT2 (mirror) at sector boundaries and at end.
 ' Used by do_delete() and compactFile().
@@ -8827,13 +8835,13 @@ PRI freeClusterChain(first_cluster) : status | clus, next_clus, last_clus, fat_s
           fat_sector := test_force_fc_fat_sector - fat_sec
           test_force_fc_fat_sector := -1           ' one-shot
 #endif
-        if writeSector(fat_sector + fat_sec, BUF_FAT) < 0
+        if (wr_status := writeSector(fat_sector + fat_sec, BUF_FAT)) < 0
           DEBUG[CH_FILE]("  [freeClusterChain] FAT1 write FAILED at sector ", udec_(fat_sector))
-          status := E_IO_ERROR
+          status := wr_status
           quit
-        if writeSector(fat_sector + fat2_sec, BUF_FAT) < 0
+        if (wr_status := writeSector(fat_sector + fat2_sec, BUF_FAT)) < 0
           DEBUG[CH_FILE]("  [freeClusterChain] FAT2 write FAILED at sector ", udec_(fat_sector))
-          status := E_IO_ERROR
+          status := wr_status
           quit
       clus := next_clus
       loop_count++
@@ -8855,16 +8863,16 @@ PRI freeClusterChain(first_cluster) : status | clus, next_clus, last_clus, fat_s
     ' Always write the FAT sector containing the last freed cluster
     if status == SUCCESS
       fat_sector := last_clus >> 7
-      if writeSector(fat_sector + fat_sec, BUF_FAT) < 0
+      if (wr_status := writeSector(fat_sector + fat_sec, BUF_FAT)) < 0
         DEBUG[CH_FILE]("  [freeClusterChain] final FAT1 write FAILED at sector ", udec_(fat_sector))
-        status := E_IO_ERROR
-      elseif writeSector(fat_sector + fat2_sec, BUF_FAT) < 0
+        status := wr_status
+      elseif (wr_status := writeSector(fat_sector + fat2_sec, BUF_FAT)) < 0
         DEBUG[CH_FILE]("  [freeClusterChain] final FAT2 write FAILED at sector ", udec_(fat_sector))
-        status := E_IO_ERROR
+        status := wr_status
 
 #ifdef SD_INCLUDE_DEFRAG
 
-PRI do_create_contiguous(p_path, file_size) : handle | cluster_count, new_first, temp, first_cluster
+PRI do_create_contiguous(p_path, file_size) : handle | cluster_count, new_first, temp, first_cluster, wr_status
 ' Worker-side handler for CMD_CREATE_CONTIGUOUS.
 ' Creates a new file with a pre-allocated contiguous cluster chain.
 ' Reuses do_create() directory entry logic with pre-allocated first cluster.
@@ -8919,10 +8927,10 @@ PRI do_create_contiguous(p_path, file_size) : handle | cluster_count, new_first,
           DEBUG[CH_FILE]("  [do_create_contiguous] Failed to allocate dir cluster")
           freeHandle(handle)
           handle := temp                                ' allocator's true code -- E_DISK_FULL or E_IO_ERROR
-        elseif clearCluster(temp) < 0
+        elseif (wr_status := clearCluster(temp)) < 0
           DEBUG[CH_FILE]("  [do_create_contiguous] Failed to clear new dir cluster")
           freeHandle(handle)
-          handle := E_IO_ERROR
+          handle := wr_status
 
     ' Reserve the contiguous chain -- only now that the name is known free
     if handle >= 0
@@ -8952,10 +8960,10 @@ PRI do_create_contiguous(p_path, file_size) : handle | cluster_count, new_first,
         handle := E_IO_ERROR
       else
         bytemove(@dir_buf + (entry_address & SECTOR_OFFSET_MASK), @entry_buffer, DIR_ENTRY_SIZE)
-        if writeSector(entry_address >> SECTOR_SHIFT, BUF_DIR) < 0
+        if (wr_status := writeSector(entry_address >> SECTOR_SHIFT, BUF_DIR)) < 0
           DEBUG[CH_FILE]("  [do_create_contiguous] Directory write FAILED")
           freeHandle(handle)
-          handle := E_IO_ERROR
+          handle := wr_status
         else
           ' Populate handle state
           h_start_clus[handle] := first_cluster
@@ -8971,7 +8979,7 @@ PRI do_create_contiguous(p_path, file_size) : handle | cluster_count, new_first,
           h_prealloc_end[handle] := new_first + cluster_count - 1
           DEBUG[CH_FILE]("  [do_create_contiguous] Success: handle=", udec_(handle), " clusters=", udec_(new_first), "..", udec_(new_first + cluster_count - 1))
 
-PRI do_compact_file(p_path) : status | dir_sec, dir_off, start_cluster, file_size, cluster_count, new_first, clus, next_clus, idx, frag_count
+PRI do_compact_file(p_path) : status | dir_sec, dir_off, start_cluster, file_size, cluster_count, new_first, clus, next_clus, idx, frag_count, wr_status
 ' Worker-side handler for CMD_COMPACT_FILE.
 ' Relocates a file's clusters into a contiguous chain using copy-then-free.
 ' 12-step process with mandatory read-back verification (Decision #5).
@@ -9074,9 +9082,9 @@ PRI do_compact_file(p_path) : status | dir_sec, dir_off, start_cluster, file_siz
             bytemove(@entry_buffer, @dir_buf + dir_off, DIR_ENTRY_SIZE)
             dirEntSetStartClus(@entry_buffer, new_first)
             bytemove(@dir_buf + dir_off, @entry_buffer, DIR_ENTRY_SIZE)
-            if writeSector(dir_sec, BUF_DIR) < 0
+            if (wr_status := writeSector(dir_sec, BUF_DIR)) < 0
               DEBUG[CH_FILE]("  [do_compact_file] dir entry write FAILED for sector ", udec_(dir_sec))
-              status := E_IO_ERROR
+              status := wr_status
 
         ' Step 10: Free old clusters. Propagate failure so caller knows the
         ' FAT may be in an inconsistent state (clusters leaked).
@@ -9192,7 +9200,7 @@ PRI findContiguousRun(cluster_count) : first_cluster | fat_idx, entry, run_start
     first_cluster := E_NO_CONTIGUOUS_SPACE                                      '  no run found
   fat_sec_in_buf := -1
 
-PRI allocateContiguousChain(first_cluster, count) : status | clus, fat_idx, buf_idx, high_bits, prev_fat_sector
+PRI allocateContiguousChain(first_cluster, count) : status | clus, fat_idx, buf_idx, high_bits, prev_fat_sector, wr_status
 ' Mark N consecutive clusters as a linked sequential chain in the FAT.
 ' Writes both FAT1 and FAT2 (mirror). Preserves high 4 reserved bits.
 '
@@ -9208,13 +9216,13 @@ PRI allocateContiguousChain(first_cluster, count) : status | clus, fat_idx, buf_
     ' Load FAT sector if needed
     if (fat_idx >> SECTOR_SHIFT) <> prev_fat_sector
       if prev_fat_sector >= 0                                                   '  write previous sector before loading new one
-        if writeSector(fat_sec + prev_fat_sector, BUF_FAT) < 0
+        if (wr_status := writeSector(fat_sec + prev_fat_sector, BUF_FAT)) < 0
           DEBUG[CH_SECTOR]("  [allocateContiguousChain] FAT1 write FAILED at sector ", udec_(prev_fat_sector))
-          status := E_IO_ERROR
+          status := wr_status
           quit
-        if writeSector(fat2_sec + prev_fat_sector, BUF_FAT) < 0
+        if (wr_status := writeSector(fat2_sec + prev_fat_sector, BUF_FAT)) < 0
           DEBUG[CH_SECTOR]("  [allocateContiguousChain] FAT2 write FAILED at sector ", udec_(prev_fat_sector))
-          status := E_IO_ERROR
+          status := wr_status
           quit
       prev_fat_sector := fat_idx >> SECTOR_SHIFT
       if readSector(fat_sec + prev_fat_sector, BUF_FAT) < 0
@@ -9229,19 +9237,19 @@ PRI allocateContiguousChain(first_cluster, count) : status | clus, fat_idx, buf_
       LONG[@fat_buf + buf_idx] := high_bits | FAT32_EOC_MARK                    '  end of chain
   ' Write final FAT sector
   if prev_fat_sector >= 0 AND status == SUCCESS
-    if writeSector(fat_sec + prev_fat_sector, BUF_FAT) < 0
+    if (wr_status := writeSector(fat_sec + prev_fat_sector, BUF_FAT)) < 0
       DEBUG[CH_SECTOR]("  [allocateContiguousChain] final FAT1 write FAILED at sector ", udec_(prev_fat_sector))
-      status := E_IO_ERROR
-    elseif writeSector(fat2_sec + prev_fat_sector, BUF_FAT) < 0
+      status := wr_status
+    elseif (wr_status := writeSector(fat2_sec + prev_fat_sector, BUF_FAT)) < 0
       DEBUG[CH_SECTOR]("  [allocateContiguousChain] final FAT2 write FAILED at sector ", udec_(prev_fat_sector))
-      status := E_IO_ERROR
+      status := wr_status
   ' Update free cluster tracking
   if status == SUCCESS
     if fsi_free_count <> $FFFF_FFFF
       fsi_free_count -= count
     fsi_nxt_free := first_cluster + count                                       '  update next-free hint
 
-PRI copyClusterData(src_cluster, dst_cluster) : status | idx
+PRI copyClusterData(src_cluster, dst_cluster) : status | idx, wr_status
 ' Copy all sectors of one cluster from source to destination.
 '
 ' @param src_cluster - Source cluster number
@@ -9254,9 +9262,9 @@ PRI copyClusterData(src_cluster, dst_cluster) : status | idx
       DEBUG[CH_SECTOR]("  [copyClusterData] Read FAILED at sector ", udec_(clus2sec(src_cluster) + idx))
       status := E_IO_ERROR
       quit
-    if writeSector(clus2sec(dst_cluster) + idx, BUF_DATA) < 0
+    if (wr_status := writeSector(clus2sec(dst_cluster) + idx, BUF_DATA)) < 0
       DEBUG[CH_SECTOR]("  [copyClusterData] Write FAILED at sector ", udec_(clus2sec(dst_cluster) + idx))
-      status := E_IO_ERROR
+      status := wr_status
       quit
 
 PRI verifyClusterCopy(src_cluster, dst_cluster) : status | idx, byte_idx

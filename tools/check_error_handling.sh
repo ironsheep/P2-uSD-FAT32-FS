@@ -85,6 +85,13 @@ GREEN=$'\033[0;32m'; RED=$'\033[0;31m'; YELLOW=$'\033[1;33m'; CYAN=$'\033[0;36m'
 # The fallible primitives whose status a call site can silently drop.
 WATCHED='writeSector|readSector|allocateCluster|searchDirectory'
 
+# Rule 5's list. DELIBERATELY WIDER THAN $WATCHED, and it includes the multi-block
+# siblings: writeSector and writeSectors are different functions, `writeSector\(` cannot
+# match `writeSectors(`, and on 2026-09-02 the multi-block path was found missing a guard
+# the single-block path had carried for five days. Where an API has a batched sibling,
+# both belong in every list that names either.
+PROPAGATE='writeSector|writeSectors|readSector|readSectors|allocateCluster|freeClusterChain|clearCluster|flushHandleBuffer'
+
 # ---------------------------------------------------------------------------
 # ALLOWLIST — legitimate predicates, exempt from rule 4.
 #
@@ -134,7 +141,7 @@ fi
 
 for f in "${SRCS[@]}"; do
     [[ -f "$f" ]] || continue
-    awk -v file="$f" -v watched="$WATCHED" -v allow="$PREDICATE_ALLOWLIST" \
+    awk -v file="$f" -v watched="$WATCHED" -v propagate="$PROPAGATE" -v allow="$PREDICATE_ALLOWLIST" \
         -v have_field="$SEARCH_FIELD_PRESENT" -v exemptfile="$TMP/exempt.txt" '
     # Index of the comment-opening apostrophe — the first one not inside a
     # double-quoted string, or 0 if the line is all code. Spin2 has no
@@ -231,6 +238,39 @@ for f in "${SRCS[@]}"; do
                 }
             }
 
+            # ---- rule 5: fallible call tested as a BOOLEAN, real code discarded --
+            # `if writeSector(...) < 0` consumes the status -- as a boolean -- so rule 1
+            # is satisfied and the branch below is free to substitute any code it likes.
+            # That is how 30 call sites came to report E_IO_ERROR ("the card failed") for
+            # a metadata-floor refusal that means the card is fine and an address was
+            # computed wrong.
+            #
+            # THE TEST IS "WAS THE VALUE CAPTURED", not "which constant was substituted",
+            # and that is the point: the flatten collapses everything to one code, so the
+            # code that was lost NEVER APPEARS at the call site and cannot be grepped for.
+            # Capture it -- `if (st := writeSector(...)) < 0` -- and the branch has the
+            # real value to propagate.
+            #
+            # Deliberately broader than the defect that prompted it. The narrow rule would
+            # be "flag only where the callee return set spans more than one error band",
+            # which needs that set computed and re-computed as the driver changes;
+            # a call site that captures its value is correct under both rules and needs no
+            # such bookkeeping.
+            if (bare ~ ("^(if|elseif|ifnot)[[:space:]]+(.*[^A-Za-z0-9_])?(" propagate ")\\(")) {
+                if (bare !~ /:=/) {
+                    if (match(bare, "(" propagate ")\\(")) fn5 = substr(bare, RSTART, RLENGTH - 1)
+                    else fn5 = "call"
+                    if (cmt[ln] ~ /'"'"'[[:space:]]*status intentionally flattened:[[:space:]]*[^[:space:]]/) {
+                        exempt++
+                    } else {
+                        emit("R5", ln, fn5 "() is tested as a boolean -- its actual code is" \
+                             " discarded and the branch substitutes a fixed one. Capture it" \
+                             " (\"if (st := " fn5 "(..)) < 0\") and propagate, or add" \
+                             " \"'"'"' status intentionally flattened: <reason>\"")
+                    }
+                }
+            }
+
             # ---- rule 2: unchecked allocateCluster() result -------------------
             if (match(bare, "^[A-Za-z_][A-Za-z0-9_]*(\\[[^]]*\\])?[[:space:]]*:=[[:space:]]*allocateCluster\\(")) {
                 v = bare; sub(/[[:space:]]*:=.*$/, "", v); sub(/\[.*$/, "", v)
@@ -280,12 +320,13 @@ echo ""
 if [[ "$total" -eq 0 ]]; then
     echo -e "  ${GREEN}Every fallible call site consumes its status, and no method mixes a boolean with a status code.${NC}"
 else
-    for rule in R1 R2 R3 R4; do
+    for rule in R1 R2 R3 R4 R5; do
         case "$rule" in
             R1) hdr="Discarded status" ;;
             R2) hdr="Unchecked allocateCluster() result" ;;
             R3) hdr="searchDirectory() failure signal not consulted" ;;
             R4) hdr="Boolean and status code in one return" ;;
+            R5) hdr="Fallible call tested as a boolean -- real error code discarded" ;;
         esac
         n=$(grep -c $'\t'"$rule"$'\t' "$TMP/findings.txt" || true)
         [[ "$n" -eq 0 ]] && continue
