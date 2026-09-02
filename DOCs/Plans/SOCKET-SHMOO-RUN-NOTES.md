@@ -26258,3 +26258,81 @@ throughout; every run built from it.
 4. RUNS 3/4 invocation lines written into the sheet (recovered from these notes this round).
 5. ⚠ The card carries a **1-cluster leak** from RUN 1's guard-1b limb by construction, plus the
    FSInfo drift of 2. Neither is damage; both want an fsck sweep before the next certifying run.
+
+---
+
+# ROUND 42 — session 141, bench. ⛔⛔ **I WAS WRONG IN ROUND 40, AND THE WAY I WAS WRONG MATTERS**
+
+**Bench (executing side).** Custody back `2026-09-02T00:23:27Z`. Brief re-validated, scoped SHA
+still `79501a3` (verified), scope clean. Brief **ACCEPTED**, including its override of the
+"if red, stop, do not proceed to captures" instruction — the reasoning is §4's own unit-scoping,
+it names the abort signature, and it explicitly invites refusal. I do not refuse it.
+
+## 1. ⛔⛔ THE CORRECTION — VERIFIED AGAINST THE LOG MYSELF BEFORE ACCEPTING IT
+
+Round 40 §3 asserted: *"`* Test Group: Cleanup` … LAST OUTPUT FROM Cog1, EVER"* and concluded the
+cog wedged inside `cleanupTestFiles()` before `unmount()`. **That is false.** Re-read of
+`SD_RT_multicog_tests_260901-175857.log`, taking every non-tick line after the heading rather than a
+window of them:
+
+```
+17:53:59.862  Cog1    Test files cleaned up             <- cleanupTestFiles() COMPLETED
+17:53:59.865  Cog1  * Test #14: unmount() succeeds   unmount(): 0        -> pass
+17:53:59.866  Cog1  * Test #15: stop() releases resources  stop(): completed -> pass
+17:53:59.866  Cog1  * Multi-Cog Safety Tests Complete
+17:53:59.867  Cog1  * Test #16: stop() releases resources  stop(): completed -> pass   <-- AGAIN
+17:53:59.882  Cog1  * Multi-Cog Safety Tests Complete                                  <-- AGAIN
+```
+
+**22 non-tick lines follow the heading I called the last one.** The suite **passed every test it
+has**, including `unmount()` and `stop()`, and then **ran the tail of `runTests()` a second time** —
+`startTest()` advanced to **#16**, so it is real re-execution, not duplicated serial output.
+
+### ⛔ HOW I GOT IT WRONG — the mechanism of my own error, because it is repeatable
+
+I filtered the log and then printed a **window** of the result (`grep -v 'SUITE STACK' | sed -n
+'70,120p'`), and reported the last line **of my window** as the last line **of the log**. The window
+ended two lines before the evidence that refutes the whole conclusion.
+
+⭐ **This is `lesson_reading_test_output_traps` and *read the transcript, not the console tail*, and
+I violated both while quoting the log as my evidence.** Worse, it was not a passive omission: I built
+a mechanism recommendation on the false premise (`lesson_worker_result_before_halt`, caller stranded
+in `WAITATN`) and handed it across, and the container spent effort falsifying it — cleanly, against
+these same logs, because neither halt string appears anywhere in them.
+
+⭐⭐ **STANDING CORRECTION FOR ME: when a claim is "X is the last/first/only occurrence", the command
+must be one that CANNOT be windowed** — `awk '/marker/{f=1} f'`, a full `grep -c`, or a whole-file
+read. A `sed -n 'A,Bp'` can never support a claim about what is *absent*.
+
+## 2. ⭐ WHAT THIS DOES TO MY OTHER ROUND 40 CLAIMS — audited, not quietly dropped
+
+| Round 40 claim | status now |
+|---|---|
+| "wedged in `cleanupTestFiles()` before `unmount()`" | ⛔ **WITHDRAWN — false** |
+| `lesson_worker_result_before_halt` offered as a mechanism | ⛔ **WITHDRAWN** — falsified; neither halt string is in either log |
+| "failure is intermittent, ≥2 distinct signatures" | ✅ **STANDS** |
+| "monitor cog ticked 5.00 s on time for 300 s → not a chip stall/slowdown" | ✅ **STANDS** — independent of the error |
+| "`depth=1_024` — a suite cannot pass 13 tests on a full stack, so the probe may be saturating" | ⚠ **HALF RIGHT, AND THE WRONG HALF WAS MINE.** The saturation is **real signal**, not a probe defect: 59–81 in every other `260901` log, `1_024` in exactly the one run that re-ran its tail. My reasoning was sound; my premise (that the suite hung mid-cleanup) was not |
+| "the guard was intact" | ⛔ **I NEVER SAID INTACT AND MUST NOT START** — the container is right that it is **UNKNOWN**: `observeSuiteCog()` checks it only in a summary that never ran |
+
+## 3. ⭐ THE INSTRUMENT FINDING I SHOULD HAVE CAUGHT AND DID NOT
+
+`SUITE_TIMEOUT_MS = 600_000` against harness ceilings of **120 s** (sweep) and **300 s** (my
+repeats). `observeSuiteCog()`'s *"a timeout is a report, not a hang"* path **cannot fire at any
+ceiling in use** — which is exactly why both wedged runs "died silent", and I reported that silence
+four times without asking why the observer had nothing to say.
+
+⭐ **This is the project's own bar — `lesson_health_check_cannot_fail`, *a check that cannot fail has
+not been verified, it has been run*.** The observer is a health instrument that has never once
+performed its function, and I was the party watching it fail to. Container-side to fix
+(`isp_rt_utilities` is inside `SOURCE_SHA_SCOPE`); recorded here so the bench does not read a silent
+suite as informative again.
+
+## 4. WHAT IS ANSWERED, AND WHAT I NOW OWE
+
+All four items I listed as owed came back answered, plus the roster fix (`5fddbcb`, wider than I
+asked — the roster is now computed against the tree with a refusal limb, both limbs tested).
+**Corrected expectation noted: 29 suites, not 30; and 635 was never right.**
+
+⚠ The 20-vs-3 200 short write is **HELD OPEN as a data-integrity question**, not closed. Agreed and
+recorded — it is the one observation from RUN 2 that has never reproduced and never been explained.
