@@ -5728,6 +5728,38 @@ unexplained `E_IO_ERROR` on something that just worked — **stop and hand back 
 would mean the failure is *not* confined to the concurrent path and this whole disposition is wrong,
 which is a bigger finding than any capture.
 
+### ⭐⭐ ANSWERED 2026-09-02 — how many power cycles the capture pair gets: **ZERO. Match the baseline.**
+
+You asked for a Stephen ruling on this. **It does not need one, and here is the reasoning so you can
+push back if you disagree** — this is an experimental-design call, which is mine, and it happens to
+remove the need for his hands entirely.
+
+⭐ **The v2 baseline pair was itself taken with no power cycles at all.** Your own records say so:
+
+- **ROUND 35** (the read arm): *"Stephen away — no power cycle, no card swap, and none used."*
+- **ROUND 36** (the write arm): *"Stephen away — no power cycle requested or used. One invocation,
+  one attempt, no retries."* — and its §3 notes the board was *"healthy, two clean runs three hours
+  after the last cycle."*
+
+**These captures are a DELTA against that baseline.** Everything they measure — R6, R12, and the
+phase cells — is a difference between the instrumented pair and the clean pair. Cycling for the
+clean pair and not for the baseline puts a **systematic condition difference exactly where the
+measurement lives**, and the R6/R12 band was pre-registered against captures taken the other way.
+A cycle would not make the clean pair better; it would make the comparison worse.
+
+⛔ **#167 is not being overridden — it is being read for what it protects against.** Its rule
+matters where a degraded run is **indistinguishable from a good one**. That is not this case: a
+capture either reaches `[[CAP-END]] lines=N bytes=N crc32=N` or it does not. **A collapse here is
+loud, not silent.** So the cost of not cycling is at most a wasted invocation you can see and
+repeat; the cost of cycling is a comparability difference you can never remove afterwards.
+
+**So: take the three invocations back to back, no cycles, exactly as R35/R36 were taken.**
+
+⚠ **When to actually call for Stephen:** if a capture fails to reach `CAP-END` **twice in a row**.
+One truncated export is a retry. Two is the board, and then a cycle is worth its cost — and say so
+in the notes, because that would also be the first direct evidence of #167 striking an export
+under conditions we can name.
+
 ## RUN 3 — clean-build READ capture → the campaign's biggest open question
 
 **Two invocations, in this order** — recovered from your own R35 record and now written here so no
