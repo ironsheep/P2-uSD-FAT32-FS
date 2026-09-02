@@ -27,13 +27,14 @@
 ''               substituting freeClusterChain()'s `fat_sector := clus >> 7` -- the FAT1/
 ''               FAT2 sector a real, already-validated chain-walked cluster resolves to --
 ''               right where that computation lands, before writeSector()'s own floor
-''               ever sees it. Because every filesystem-tier caller of writeSector()
-''               collapses its return code to E_IO_ERROR (verified across every call
-''               site in the driver; only the raw dispatch preserves the exact code),
-''               the top-level delete reports E_IO_ERROR, not E_BAD_CHAIN -- the guard's
-''               own E_BAD_CHAIN and the diagnostic counters it set are what this group
-''               asserts instead, which is the only channel at this tier that still
-''               names which guard fired.
+''               ever sees it. The top-level delete reports E_BAD_CHAIN: as of punch (w)'s
+''               fix (Stephen, 2026-09-02) every filesystem-tier caller of writeSector()
+''               captures the return and propagates it, where all thirty used to test it
+''               as a boolean and substitute E_IO_ERROR. That makes this group the
+''               end-to-end proof of the fix -- the code has to survive five frames to
+''               arrive here. The diagnostic counters are still asserted alongside it,
+''               because they name WHICH guard fired regardless of what any caller does
+''               with the code.
 ''
 ''               GUARD 1b -- do_write_h()'s twin (h_sector[handle] < root_sec). Reached
 ''               by fabricating a PC-written cluster-0 empty file (established idiom,
@@ -210,7 +211,7 @@ PRI guard1Group() | status, refusedBefore, sectorBefore, written
     ' The RAW tier named this sector itself and the call is permitted -- what refuses it is
     ' the mount holding derived geometry, which is a different condition from a chain walk
     ' producing an address it cannot legitimately produce. The filesystem-tier arm below
-    ' still asserts the flattened E_IO_ERROR, because punch (w) is a separate open question.
+    ' asserts E_BAD_CHAIN, which is a different condition and not a different tier.
     utils.evaluateSingleValue(status, @"status", sd.E_METADATA_PROTECTED)
 
     utils.startTest(@"Refused counter incremented")
@@ -279,19 +280,23 @@ PRI guard1fsGroup() | handle, status, refusedBefore
         sd.setTestForceFreeChainFatSector(0)                                    ' one-shot: next mid-walk FAT sector write targets LBA 0
         status := sd.deleteFile(@fsChainFileA)
 
-        ' *** WHY THIS ASSERTS E_IO_ERROR, NOT E_BAD_CHAIN. *** Every filesystem-tier
-        ' caller of writeSector() in this driver -- verified across every call site --
-        ' collapses a negative return to E_IO_ERROR before it reaches its own caller;
-        ' only the raw-sector dispatch (CMD_WRITE_SECTOR_RAW, guard1Group() above)
-        ' preserves the exact code. freeClusterChain() is no exception (see its own
-        ' "if writeSector(...) < 0 ... status := E_IO_ERROR" immediately below the write
-        ' this test provokes). The guard still fires for real internally -- it returned
-        ' E_BAD_CHAIN and set the diagnostic counters below -- but at THIS tier that
-        ' fact survives only in the diagnostics, not in the top-level status code. That
-        ' is why both are asserted: the status proves the operation failed closed, the
-        ' diagnostics prove WHICH guard is the reason.
+        ' *** THIS ASSERTED E_IO_ERROR UNTIL 2026-09-02, AND THAT WAS THE DEFECT. ***
+        ' Every filesystem-tier caller of writeSector() used to test the return as a
+        ' boolean and substitute E_IO_ERROR, so the floor's own E_BAD_CHAIN could not
+        ' reach any caller. This test pinned that behaviour and said so, naming punch (w).
+        '
+        ' Stephen ruled (w) fixed: the call sites capture the value and propagate it. So
+        ' the assertion moves with the driver -- and this is the END-TO-END PROOF of that
+        ' fix, because the code has to survive writeSector -> freeClusterChain -> do_delete
+        ' -> the worker dispatch -> send_command -> deleteFile() to arrive here.
+        '
+        ' *** E_IO_ERROR HERE IS NOW A REGRESSION, NOT A PASS. *** If this ever reads -7
+        ' again, a call site somewhere on that path went back to flattening, and
+        ' check_error_handling.sh rule 5 is the thing that should have caught it first.
+        ' The refused-count/sector assertions below stay: they prove WHICH guard fired,
+        ' independently of what any caller does with the code.
         utils.startTest(@"Delete with computed sector forced to LBA 0 is refused")
-        utils.evaluateSingleValue(status, @"status", sd.E_IO_ERROR)
+        utils.evaluateSingleValue(status, @"status", sd.E_BAD_CHAIN)
 
         utils.startTest(@"Refused counter incremented")
         utils.evaluateSingleValue(sd.debugGetWriteRefusedCount(), @"refused count after", refusedBefore + 1)
