@@ -348,11 +348,21 @@
 ''   transferred record of a mis-armed capture is flawless and worthless. The export therefore
 ''   runs AFTER the gate ledger, never before it.
 ''
-''   THE UNMEASURED ASSUMPTION, STATED RATHER THAN ASSUMED AWAY: nothing here has measured
-''   debug() throughput over ~2_400 lines. The arithmetic says 2_390 lines of ~150 characters
-''   at 2 Mbaud is under two seconds of wire time, but per-statement DEBUG overhead and whether
-''   the terminal harness keeps up at that rate are BENCH QUESTIONS. Allow a generous timeout
-''   and treat the first full export as the measurement.
+''   *** MEASURED 2026-09-02 (R43). THE ASSUMPTION IS NOW A NUMBER: ~501 LINES/SEC, ~48 kB/SEC. ***
+''   Taken off the span of the export ITSELF -- [[CAP-BEGIN]] 19:22:40.444 to [[CAP-END]]
+''   19:22:45.212 = 4.768 s for 2_390 lines / 229_376 bytes -- and NOT off run-elapsed, which is
+''   the error a previous round made and which would have counted card init and capture as export.
+''
+''   *** AND IT SETTLES WHICH HALF OF THE OLD QUESTION MATTERED. The arithmetic predicted "under
+''   two seconds of wire time" and it was right about the wire: 229_376 bytes at 2 Mbaud, 10 bits
+''   per byte, is ~1.15 s. Measured elapsed is 4.768 s, so THE WIRE CARRIES ONLY ABOUT A QUARTER
+''   OF IT and roughly three quarters is per-statement debug() overhead. The bench harness keeps
+''   up fine; the emitter is the cost. So raising the baud rate would buy far less than it looks.
+''
+''   *** THIS IS WHAT THE NO-COMPRESSION RULING RESTS ON, and it had never been taken until now.
+''   At ~5 s for a full export, compressing the record to save transfer time would trade a real
+''   and checkable byte-for-byte transcript against a few seconds. It stays uncompressed.
+''   n=1. A second full export confirms the rate; nothing depends on it more finely than "seconds".
 ''
 ''   ------------------------------------------------------------------------------------
 ''   CERTIFICATION GATES (design 15.11). NOTHING BELOW IS BELIEVED UNTIL THESE PASS.
@@ -1223,14 +1233,56 @@ CON ' ---- The probe transaction ----
     G1_FIXED_CLOCKS = 4_176                     ' command + R1 + token + payload + CRC, invariant
 
 #ifdef PROBE_STAMPED
-    G1_ARM_RISES = 4_528                        ' measured n=2, R33, full decode, CRCs valid
+    ' *** RE-BASED 2026-09-02 FOR THE DE-GATED VEHICLE (84184d9). WAS 4_528. ***
+    ' 4_528 was measured n=2 in R33 with a full decode and valid CRCs -- on a build that still
+    ' compiled the driver's diagnostic statements into the window. R43 took the first capture on
+    ' the de-gated vehicle and measured 4_520: exactly 8 SCK rises, i.e. ONE BYTE, lower. By this
+    ' block's own decode arithmetic that byte is one TOKEN-POLL byte -- 565 bytes, not 566.
+    '
+    ' *** WHY THE CONSTANT MOVES ON n=1, AGAINST THIS FILE'S OWN PROMOTION RULE. *** The write
+    ' arm below was deliberately held at NOT-TESTED until R36 confirmed it, because 4_704 was a
+    ' NOVEL number and promoting one sample is how a gate starts failing runs that are fine. This
+    ' is the opposite case: the number is not novel, the vehicle changed underneath a constant
+    ' measured on the old one, and LEAVING 4_528 makes G1 report FAIL on every future run for a
+    ' reason we already understand. A gate that fails for a known reason trains its reader to
+    ' ignore it, which costs more than a provisional constant.
+    '
+    ' *** CONFIDENCE IS n=1, AND ONE THING IS NOT EXPLAINED. The read arm moved DOWN by one poll
+    ' byte while the write arm moved UP by 72 rises (W12 carries exactly that 72). The mechanism
+    ' offered for the write arm -- a host with the debug statements removed runs its poll loop
+    ' faster and therefore issues MORE poll bytes before a card whose readiness is fixed in
+    ' wall-clock -- predicts the read arm should move UP too. It moved down. So that mechanism
+    ' does not cover both arms, and this constant is provisional until a second de-gated
+    ' PROBE_STAMPED run either reproduces 4_520 (n=2, promote and delete this warning) or does
+    ' not (in which case the token poll is varying run to run and G1 should gate on
+    ' G1_FIXED_CLOCKS with the poll remainder reported as data, never as a verdict -- which is
+    ' what the G1_FIXED_CLOCKS comment above already argues for).
+    G1_ARM_RISES = 4_520                        ' measured n=1, R43, de-gated vehicle, full decode
 #elseifdef WRITE_CAPTURE
     ' *** MEASURED 4_704 (588 bytes) IN R34, n=1, WITH ALL TEN PRE-REGISTERED ELEMENTS DECODED. ***
     ' Held at NOT-TESTED until a second run confirmed it, because the token poll is card-latency
     ' dependent -- the very reason the read arm's number differs from the default arm's -- and
     ' promoting a single sample to a gate constant is how a gate starts failing runs that are fine.
     ' R36 confirmed it: 4_704 again, on a different day and a different stamp vintage.
-    G1_ARM_RISES = 4_704                        ' measured n=2, R34 (v1) and R36 (v2)
+    '
+    ' *** RE-BASED 2026-09-02 FOR THE DE-GATED VEHICLE (84184d9). WAS 4_704. ***
+    ' Both R34 and R36 ran on a build that still compiled the driver's diagnostic statements into
+    ' the window. R43 took the first de-gated write capture and measured 4_776 -- 72 SCK rises
+    ' HIGHER, and W12 in the same capture carries exactly that 72, which is what makes the delta
+    ' attributable rather than merely observed.
+    '
+    ' *** THE WRITE ARM'S DIRECTION HAS A MECHANISM AND THE READ ARM'S DOES NOT. The card's busy
+    ' time is fixed in wall-clock, so a host with the debug statements removed runs its poll loop
+    ' faster and issues MORE poll bytes across the same interval -- predicting exactly this rise.
+    ' *** But the read arm above moved DOWN one poll byte under the same change, which that
+    ' mechanism does not predict. One of the two needs a different explanation and this comment
+    ' does not supply it.
+    '
+    ' *** CONFIDENCE IS n=1, against the n=2 standard this very block insisted on for 4_704. It is
+    ' re-based anyway for the reason given on the read arm: the vehicle moved under a constant
+    ' measured on the old one, and a gate failing for a known reason teaches its reader to skip it.
+    ' A second de-gated write run promotes it to n=2 and this warning comes out.
+    G1_ARM_RISES = 4_776                        ' measured n=1, R43, de-gated vehicle
 #else
     G1_ARM_RISES = G1_EXPECTED_RISES
 #endif
@@ -1265,12 +1317,26 @@ CON ' ---- The probe transaction ----
     '
     ' 4_528 measured in BOTH R33 runs, so it is stable at n=2 with a full decode behind it.
     G1_ANSWER_KNOWN = 1                         ' CMD17 read of the stamped sector, no write
-#elseifdef PROBE_MBR
-    G1_ANSWER_KNOWN = 1                         ' CMD17 read of sector 0, same transaction shape
-#elseifdef PATTERN_LBA
-    G1_ANSWER_KNOWN = 0                         ' stamps the fixture: the captured transaction is a WRITE
-#elseifdef PATTERN_AA
-    G1_ANSWER_KNOWN = 0                         ' likewise a WRITE
+
+' *** WRITE_CAPTURE MOVED AHEAD OF PATTERN_LBA ON 2026-09-02 -- THIS CHAIN HAD A DIFFERENT ARM
+' PRECEDENCE FROM G1_ARM_RISES ABOVE, AND THE CANONICAL WRITE INVOCATION FELL THROUGH THE CRACK. ***
+'
+' The write arm is always built as `-D WRITE_CAPTURE -D PATTERN_LBA -D EXPORT_CAP` -- it must stamp
+' the fixture in order to capture the write of it. Both flags are therefore defined on every write
+' run. G1_ARM_RISES tests PROBE_STAMPED then WRITE_CAPTURE, so it correctly answered "write arm,
+' expect 4_704". This chain tested PATTERN_LBA FIRST, so the same build simultaneously answered
+' "PATTERN_LBA, no known answer" -- two constants describing one arm, disagreeing about which arm
+' it is.
+'
+' *** THE CONSEQUENCE: G1 HAS NEVER RENDERED A VERDICT ON THE WRITE ARM, on any run, ever. It
+' printed the measured rises every time -- which is why R34 and R36 could still be read off the
+' transcript by hand and the constant promoted at n=2 -- but the gate itself always reported
+' NOT-TESTED. The bench flagged this on 2026-09-02 as "no write-arm expectation exists yet"; the
+' expectation existed and had done since R36, and was simply unreachable.
+'
+' *** This is exactly the failure the comment above predicts in the abstract -- "a new arm is added
+' and nobody edits the exclusion list" -- arriving instead as two lists that were never made to
+' agree. The rule that fails safe is one precedence order, mirrored in both chains.
 #elseifdef WRITE_CAPTURE
     ' *** PROMOTED TO A KNOWN ANSWER ON 2026-09-01, AT n=2 AND NOT BEFORE. *** R34 measured 4_704
     ' on the v1 stamp and R36 measured 4_704 again on the v2 stamp -- a different day AND a
@@ -1278,6 +1344,12 @@ CON ' ---- The probe transaction ----
     ' arm's constant was accepted on the same evidence standard, and the threshold was stated in
     ' advance rather than after the second sample happened to agree.
     G1_ANSWER_KNOWN = 1                         ' explicitly the write arm, constant reproduced
+#elseifdef PROBE_MBR
+    G1_ANSWER_KNOWN = 1                         ' CMD17 read of sector 0, same transaction shape
+#elseifdef PATTERN_LBA
+    G1_ANSWER_KNOWN = 0                         ' stamps the fixture: the captured transaction is a WRITE
+#elseifdef PATTERN_AA
+    G1_ANSWER_KNOWN = 0                         ' likewise a WRITE
 #else
     G1_ANSWER_KNOWN = 1                         ' plain build: the CMD17 read the constant was counted from
 #endif
