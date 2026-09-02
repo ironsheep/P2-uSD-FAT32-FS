@@ -1138,6 +1138,7 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | `E_BAD_FSINFO` | -24 | FSInfo sector signatures invalid (free-space hint cannot be updated) |
 | `E_BAD_CHAIN` | -25 | Cluster chain disagrees with the directory entry (chain walk went wrong) |
 | `E_STACK_OVERFLOW` | -26 | Worker cog wrote past its stack -- nothing it reports can be trusted |
+| `E_METADATA_PROTECTED` | -27 | Raw write below the mounted volume's boot sector refused -- the mount holds geometry derived from that region |
 | `E_FILE_NOT_FOUND` | -40 | File doesn't exist |
 | `E_FILE_EXISTS` | -41 | File already exists |
 | `E_NOT_A_FILE` | -42 | Expected file, found directory |

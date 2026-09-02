@@ -316,9 +316,24 @@ Codes are grouped in tiers so a range test tells you what kind of problem you ha
 | -24 | `E_BAD_FSINFO` | FSInfo signatures invalid; the free-space hint cannot be updated |
 | -25 | `E_BAD_CHAIN` | Cluster chain disagrees with the directory entry |
 | -26 | `E_STACK_OVERFLOW` | Worker cog wrote past its stack — nothing it reports can be trusted |
+| -27 | `E_METADATA_PROTECTED` | A raw write below the mounted volume's boot sector was refused |
 
 `E_BAD_CHAIN` and `E_STACK_OVERFLOW` both mean *the driver's own state is wrong*, not that
 the card failed. Treat them as reasons to stop and investigate, not to retry.
+
+`E_METADATA_PROTECTED` is different from both: **nothing is wrong.** The card is fine, the
+driver is fine, and the call you made is a supported one. It means only that a filesystem is
+currently mounted, and you asked to overwrite the region the driver read its geometry from.
+`vbr_sec`, `fat_sec`, `root_sec` and `sec_per_clus` are derived once at `mount()` and cached;
+if that region changed underneath them the mount would go on describing a volume that is no
+longer there.
+
+**It is not a retry case and not a card fault — it is a mode question.** If you meant to write
+there, you wanted the raw tier without a mount: use `initCardOnly()` instead of `mount()`, or
+`unmount()` first. That is what `isp_format_utility` does, which is why formatting a card is
+unaffected by this. Both `writeSectorRaw()` and `writeSectorsRaw()` enforce it; on the
+multi-sector call the whole transfer is refused before the card is addressed, so the returned
+count is 0 and nothing was written.
 
 ### File level (-40 … -65)
 

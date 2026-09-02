@@ -1165,6 +1165,7 @@ Returns the error code from the most recent operation. Thread-safe (each cog has
 | -24 | `E_BAD_FSINFO` | FSInfo sector signatures invalid (free-space hint cannot be updated) |
 | -25 | `E_BAD_CHAIN` | Cluster chain disagrees with the directory entry (chain walk went wrong) |
 | -26 | `E_STACK_OVERFLOW` | Worker cog wrote past its stack -- nothing it reports can be trusted |
+| -27 | `E_METADATA_PROTECTED` | Raw write below the mounted volume's boot sector refused -- not a fault; use `initCardOnly()` or `unmount()` first |
 | -40 | `E_FILE_NOT_FOUND` | File doesn't exist |
 | -41 | `E_FILE_EXISTS` | File already exists |
 | -42 | `E_NOT_A_FILE` | Expected file, found directory |

@@ -367,6 +367,7 @@ CON ' error codes
   E_BAD_FSINFO             = -24                                              ' FSInfo sector signatures invalid (free-space hint cannot be updated)
   E_BAD_CHAIN              = -25                                              ' Cluster chain disagrees with the directory entry (chain walk went wrong)
   E_STACK_OVERFLOW         = -26                                              ' Worker cog wrote past its stack -- nothing it reports can be trusted
+  E_METADATA_PROTECTED     = -27                                              ' A RAW write below the mounted volume's boot sector was refused. The call is permitted and the card is fine -- while a filesystem is mounted the driver holds geometry derived from that region, so overwriting it would leave the mount describing a volume that no longer exists. Unmount (or use initCardOnly()) and the same write is allowed. Distinct from E_BAD_CHAIN, which means a chain walk produced a bad address
   E_FILE_NOT_FOUND         = -40                                              ' File doesn't exist
   E_FILE_EXISTS            = -41                                              ' File already exists
   E_NOT_A_FILE             = -42                                              ' Expected file, found directory
@@ -465,6 +466,12 @@ CON ' command-CRC probe outcomes -- WHAT probeCommandCrc() ACTUALLY ESTABLISHED
   WS_STOP_NONE         = 0                                                    ' No stop sent -- card state was unknown or busy, went straight to recovery
   WS_STOP_FD           = 1                                                    ' $FD Stop Tran token -- NORMAL termination (spec 7.2.4)
   WS_STOP_CMD12        = 2                                                    ' CMD12 -- ERROR termination (spec 7.3.3.1)
+
+' WHERE A MULTI-BLOCK WRITE STOPPED, as staged in last_cmd25_fail for cmd25FailStatus().
+' Paths 1-8 are card-side and are written as bare integers at their sites; this one is
+' named because it is the only path that refuses BEFORE the card is addressed at all, so
+' nothing was sent and no card state is implied by it.
+  WS_FAIL_METADATA_FLOOR = 9                                                  ' Refused by the metadata-region floor -- see writeSectors()
 
   CRCP_NOT_RUN         = 0                                                    ' The probe has not run since power-up (no successful initCard())
   CRCP_ENFORCES        = 1                                                    ' CMD59(1) taken, known-good frame OK, WRONG CRC-7 REJECTED with R1 bit 3 -- the card checks. The only code that sets CC_CRC_SUPPORTED
@@ -939,6 +946,7 @@ DAT  ' ---- Singleton Control ----
         last_cmd25_sector                       LONG    -1                       ' Absolute sector that failed (-1 = no per-block failure)
 
         last_cmd12_r1                           BYTE    0                        ' Last R1 from CMD12 (sendStopTransmission)
+        raw_write_tier                          BYTE    0                        ' TRUE only while the raw dispatch is inside writeSector() -- selects which code the metadata floor returns
         diag_write_refused_sector               LONG    -1                       ' Last sector the metadata-region floor refused (-1 = never fired)
         diag_write_refused_count                LONG    0                        ' How many times the floor fired -- MUST be 0 in a passing run
         last_cmd12_busy                         BYTE    0                        ' CMD12 busy result: 0=ok, 1=timeout, 2=R1 error, 3=busy timeout
@@ -2973,9 +2981,23 @@ PUB writeSectorRaw(sector, p_buffer) : status
 '' Write a sector at absolute LBA address - low-level for formatting/partitioning.
 '' Bypasses filesystem. Requires initCardOnly() or mount() first.
 ''
+'' *** ONE REGION IS OFF LIMITS WHILE A FILESYSTEM IS MOUNTED. *** Any sector below the
+'' mounted volume's boot sector -- the MBR and anything between it and vbr_sec -- is
+'' refused with E_METADATA_PROTECTED. Nothing is wrong with the card and the call itself
+'' is permitted; the driver derives vbr_sec, fat_sec, root_sec and sec_per_clus ONCE at
+'' mount and caches them, so overwriting the region they were read from would leave this
+'' driver operating on geometry for a volume that no longer exists.
+''
+'' A FORMATTER IS NOT BLOCKED BY THIS, and should not work around it: use initCardOnly()
+'' rather than mount(), which is what isp_format_utility does, and the whole card is
+'' writable. unmount() lifts the restriction the same way. The refusal exists only while
+'' the driver is holding geometry it cannot re-derive on its own.
+''
 '' @param sector - Absolute LBA sector number
 '' @param p_buffer - Pointer to 512 bytes of data to write
-'' @returns status - SUCCESS (0) on success, negative error code on failure
+'' @returns status - SUCCESS (0) on success, negative error code on failure;
+''                   E_METADATA_PROTECTED if a filesystem is mounted and sector is below
+''                   its boot sector
 
 ' Require worker cog to be running (no direct access allowed)
 
@@ -3037,6 +3059,11 @@ PUB writeSectorsRaw(start_sector, count, p_buffer) : sectorCount | status
 '' programming completed, so the range is partly overwritten and the count tells you
 '' exactly where. Before v1.8.0 every failure reported 0, which told a caller doing
 '' recovery that an overwritten range was untouched.
+''
+'' *** THE SAME MOUNTED-VOLUME RESTRICTION AS writeSectorRaw() APPLIES. *** If a
+'' filesystem is mounted and start_sector is below its boot sector, the whole transfer is
+'' refused before the card is addressed: nothing is written, the return is 0, and ERROR()
+'' carries E_METADATA_PROTECTED. Use initCardOnly() instead of mount() to write there.
 ''
 '' @param start_sector - First sector to write (absolute LBA)
 '' @param count - Number of sectors to write
@@ -5322,7 +5349,13 @@ PRI fs_worker() | cur_cmd
       CMD_WRITE_SECTOR_RAW:
         bytemove(@buf, pb_param1, SECTOR_SIZE)
         DEBUG[CH_SECTOR]("  [WRITE_RAW] after bytemove: buf[0..3]=", uhex_byte_(buf[0]), " ", uhex_byte_(buf[1]), " ", uhex_byte_(buf[2]), " ", uhex_byte_(buf[3]), " sig=", uhex_word_(WORD[@buf + BOOT_SIG_OFFSET]))
-        pb_status := writeSector(pb_param0, BUF_DATA)                           ' pass through actual error code (E_TIMEOUT/E_WRITE_REJECTED/E_CARD_BUSY/E_IO_ERROR), mirrors CMD_READ_SECTOR_RAW
+        ' Set and cleared around the ONE call, never left standing: writeSector() cannot
+        ' exit any other way, and a flag that outlives its call would mislabel the next
+        ' filesystem-tier refusal as a raw one. Safe as a plain flag because every
+        ' writeSector() caller in the driver runs on this single worker cog.
+        raw_write_tier := true
+        pb_status := writeSector(pb_param0, BUF_DATA)                           ' pass through actual error code (E_TIMEOUT/E_WRITE_REJECTED/E_CARD_BUSY/E_IO_ERROR/E_METADATA_PROTECTED), mirrors CMD_READ_SECTOR_RAW
+        raw_write_tier := false
 
       CMD_INIT_CARD_ONLY:
         pb_status := do_init_card_only()
@@ -10961,10 +10994,31 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
   ' Deliberately gated on MODE_FILESYSTEM only. Raw-tier callers own the whole card by
   ' contract -- writeSectorsRaw(0, ..) is a legitimate thing for a formatter to do -- so
   ' this must not become a rule that raw access cannot reach sector 0.
+  '
+  ' *** TWO DIFFERENT CONDITIONS FIRE THIS ONE GUARD, AND THEY GET DIFFERENT CODES. ***
+  ' Ruling by Stephen, 2026-09-02, punch item (v).
+  '
+  '  - RAW TIER: the caller named the sector himself and the call is permitted. Nothing
+  '    is wrong with the card and nothing is wrong with any chain. What makes it refusable
+  '    is that a mount is in force: vbr_sec, fat_sec, root_sec and sec_per_clus are derived
+  '    ONCE at mount and cached, so overwriting the region they describe would leave this
+  '    driver operating on geometry for a volume that no longer exists. The sector caches
+  '    below would be invalidated correctly; the derived geometry would not, and nothing
+  '    re-derives it. That is E_METADATA_PROTECTED, and unmounting lifts it.
+  '  - FILESYSTEM TIER: nobody named this sector, it was COMPUTED -- so arriving here means
+  '    a chain walk produced an address it cannot have produced legitimately. That is
+  '    E_BAD_CHAIN, unchanged. (Whether that code survives to the caller is punch item (w),
+  '    which is separate and not settled here -- every filesystem-tier call site still
+  '    flattens it to E_IO_ERROR today.)
+  '
+  ' *** THE TIER IS NOT INFERABLE FROM buf_type: filesystem-tier writes use BUF_DATA too
+  ' (flushHandleBuffer, updateFSInfo, copyClusterData). *** The raw dispatch marks itself.
   if driver_mode == MODE_FILESYSTEM AND vbr_sec > 0 AND sector +< vbr_sec
     DEBUG[CH_SECTOR]("  [writeSector] REFUSING metadata-region write at sector ", udec_(sector), " (vbr_sec=", udec_(vbr_sec), ", buf_type=", udec_(buf_type), ")")
     diag_write_refused_sector := sector
     diag_write_refused_count++
+    if raw_write_tier
+      return E_METADATA_PROTECTED
     return E_BAD_CHAIN
 
   _sck := sck
@@ -11335,6 +11389,34 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
   last_cmd25_written := 0
   last_cmd25_sector := -1
 
+  ' *** THE SAME METADATA-REGION FLOOR AS writeSector(), AND IT WAS MISSING HERE. ***
+  ' Added 2026-09-02 while implementing punch (v)'s ruling. This method has exactly one
+  ' caller -- the CMD_WRITE_SECTORS raw dispatch -- so arriving here is always the raw
+  ' tier and the code is always E_METADATA_PROTECTED; there is no filesystem-tier limb to
+  ' discriminate, which is why no tier flag is consulted.
+  '
+  ' WHY IT MATTERS RATHER THAN BEING TIDINESS: without it, writeSectorRaw(0, ..) was
+  ' refused while mounted and writeSectorsRaw(0, 1, ..) -- the same write, one API call
+  ' along -- went straight through to LBA 0. The guard exists BECAUSE a coherent FAT
+  ' sector was found written to LBA 0 on a live card on 2026-08-28, so a second raw path
+  ' into that exact sector is the one hole it could least afford. It also makes the
+  ' restriction documented on both methods TRUE, which the ruling requires: documenting a
+  ' rule that one of the two siblings does not follow is the defect class being fixed.
+  '
+  ' Testing start_sector alone is sufficient and exact: the range is consecutive and
+  ' ascending, so start_sector >= vbr_sec puts the whole of it above the floor.
+  if driver_mode == MODE_FILESYSTEM AND vbr_sec > 0 AND start_sector +< vbr_sec
+    DEBUG[CH_SECTOR]("  [writeSectors] REFUSING metadata-region write at sector ", udec_(start_sector), " (vbr_sec=", udec_(vbr_sec), ", count=", udec_(count), ")")
+    diag_write_refused_sector := start_sector
+    diag_write_refused_count++
+    ' The return here is a COUNT and cannot carry a code, so the reason goes through the
+    ' same staging every other CMD25 failure uses and cmd25FailStatus() translates it.
+    ' set_error() would have been wrong: it runs on the WORKER cog, writing the worker's
+    ' error slot, and send_command's write-on-exit then overwrites the caller's with the
+    ' dispatch status anyway.
+    last_cmd25_fail := WS_FAIL_METADATA_FLOOR
+    return 0                                                                    ' nothing transferred, so zero is the true count
+
   if count > 0
     ' Every cache tag inside the written range -- all three DAT tiers and any
     ' clean per-handle buffer -- is stale once blocks start landing. Invalidated
@@ -11652,6 +11734,8 @@ PRI cmd25FailStatus() : status
     6: status := E_CARD_BUSY                                                    ' still programming after the $FD stop token
     7: status := E_IO_ERROR                                                     ' CMD13 reported an error after the transfer
     8: status := E_IO_ERROR                                                     ' CMD12 did not cleanly stop the stream after a rejection
+    WS_FAIL_METADATA_FLOOR:
+       status := E_METADATA_PROTECTED                                           ' refused before the card was addressed at all -- nothing was sent
     other: status := E_IO_ERROR                                                 ' short count with no recorded path -- still a failure
 
 PRI waitDataToken() : status | timeout, resp

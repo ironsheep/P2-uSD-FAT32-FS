@@ -177,7 +177,7 @@ PRI runTests()
 '' path (writeSectorRaw hands its caller's sector to writeSector() unchanged -- no
 '' injection needed, the parameter IS the path)
 '' -------------------------------------------------------------------------------------
-PRI guard1Group() | status, refusedBefore, sectorBefore
+PRI guard1Group() | status, refusedBefore, sectorBefore, written
 
     utils.startTestGroup(@"Guard 1 -- writeSector() metadata-region floor")
 
@@ -206,13 +206,35 @@ PRI guard1Group() | status, refusedBefore, sectorBefore
     utils.fillBufferWithPattern(@sectorBuffer, sd.SECTOR_SIZE, 1)
     status := sd.writeSectorRaw(0, @sectorBuffer)
     utils.startTest(@"writeSectorRaw(0, ...) while mounted is refused")
-    utils.evaluateSingleValue(status, @"status", sd.E_BAD_CHAIN)
+    ' E_METADATA_PROTECTED, not E_BAD_CHAIN, since punch (v)'s ruling (Stephen 2026-09-02).
+    ' The RAW tier named this sector itself and the call is permitted -- what refuses it is
+    ' the mount holding derived geometry, which is a different condition from a chain walk
+    ' producing an address it cannot legitimately produce. The filesystem-tier arm below
+    ' still asserts the flattened E_IO_ERROR, because punch (w) is a separate open question.
+    utils.evaluateSingleValue(status, @"status", sd.E_METADATA_PROTECTED)
 
     utils.startTest(@"Refused counter incremented")
     utils.evaluateSingleValue(sd.debugGetWriteRefusedCount(), @"refused count after", 1)
 
     utils.startTest(@"Refused sector names the right sector")
     utils.evaluateSingleValue(sd.debugGetWriteRefusedSector(), @"refused sector", 0)
+
+    ' *** THE MULTI-BLOCK SIBLING, WHICH HAD NO FLOOR AT ALL UNTIL 2026-09-02. ***
+    ' writeSectors() -- the CMD25 path behind writeSectorsRaw() -- is a different method
+    ' from writeSector() and never carried the guard, so writeSectorRaw(0, ..) was refused
+    ' while writeSectorsRaw(0, 1, ..) wrote LBA 0 straight through. Found while
+    ' implementing punch (v)'s ruling; the guard exists BECAUSE a coherent FAT sector was
+    ' found at LBA 0 on a live card, so a second raw route into that sector is the one
+    ' hole it could least afford. A count return cannot carry a code, so the refusal is
+    ' staged through last_cmd25_fail and read back with error().
+    refusedBefore := sd.debugGetWriteRefusedCount()
+    written := sd.writeSectorsRaw(0, 1, @sectorBuffer)
+    utils.startTest(@"writeSectorsRaw(0, 1, ...) while mounted is refused")
+    utils.setCheckCountPerTest(3)
+    utils.evaluateSubValue(written, @"sectors written", 0)
+    utils.evaluateSubValue(sd.error(), @"error() reports the refusal", sd.E_METADATA_PROTECTED)
+    utils.evaluateSubValue(sd.debugGetWriteRefusedCount(), @"refused count", refusedBefore + 1)
+    utils.showSubTestResults()
 
     ' Paired control: the identical call at a sector at/above vbr_sec must succeed --
     ' proving the floor is discriminating on sector, not refusing every raw write.
