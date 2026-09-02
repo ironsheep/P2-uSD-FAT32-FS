@@ -26036,3 +26036,105 @@ Deepest worker approach **154 / 192 longs** (`crc_validation`), 38 spare. Deepes
   non-first run is not trustworthy anyway. **That needs a power cycle, i.e. Stephen's hands.**
 - **No source edited**, including the one-line `SUITES` array fix. `tools/` is authoring custody.
 - **RUNS 3/4/5 not started**, per the brief's own stop instruction.
+
+---
+
+# ROUND 40 — session 141, bench. THE §4.1 CONFIRMING RE-RUN. ⭐⭐ **INTERMITTENT, AND TWO DIFFERENT FAILURES**
+
+**Bench (executing side).** The one repeat §4.1 permits, spent on the condition that discriminates.
+Power cycle by Stephen `~23:49Z`; **this is the first run after it**. Started `23:53:56Z`,
+timed out `23:58:57Z`. `./run_test.sh ../src/regression-tests/SD_RT_multicog_tests.spin2 -t 300`.
+Log `tools/logs/SD_RT_multicog_tests_260901-175857.log`, 200 lines.
+
+⚠ **Ceiling deliberately 300 s, not the sweep's registered 120 s.** A longer ceiling can only reveal
+more, never mask a failure. Stated here so it is not read as a substitution.
+
+## 1. ⭐⭐ IT FAILED AGAIN — BUT IT IS NOT THE SAME FAILURE
+
+| | **RUN 2, in-sweep (warm ~22 min, 120 s)** | **RUN 40, cold board (300 s)** |
+|---|---|---|
+| tests #1–#5 | pass | pass |
+| **#6 workers see same cog ID** | **FAIL** — `Worker 0 got cog ID -1` | **PASS** |
+| **#7 workers report success** | **FAIL** — `Worker failures: 1` | **PASS** |
+| `waitForWorkers` | **TIMEOUT (30 s), reaped hung worker** | never fired |
+| #8–#11 concurrent reads + stress | never completed | **ALL PASS** — 3 workers × 28 bytes, 3 × 10 iterations, 0 errors |
+| #12–#13 per-cog error storage | never reached | **PASS** |
+| **where it died** | hung at **#8**, launching workers | hung in **Cleanup**, after #13 |
+| **`Cog0` monitor heartbeat** | **WENT SILENT** for 88 s | ⭐ **PERFECT for the full 300 s** |
+| reported stack depth | `depth=73` | ⛔ `depth=1_024` **from the first tick** |
+
+⭐⭐⭐ **§4.1's question is answered: the failure is INTERMITTENT, and it presents with TWO DISTINCT
+SIGNATURES.** A cold board did **not** fix it — but it changed the failure completely, and it moved
+the suite from dying at test #6 to passing 13 tests.
+
+## 2. ⭐⭐ THE MONITOR COG RAN PERFECTLY FOR 300 SECONDS — this refutes the stall reading FOR THIS RUN
+
+`Cog0` emitted `* SUITE STACK: t=Ns` **every 5.00 s, on time, for all 300 s** — t=5 through t=295,
+intervals `17:57:38.469 → 17:57:43.464 → 17:57:48.475 …`, no drift.
+
+⛔ **So for THIS failure the chip is neither hung nor slowed. It is alive, on time, and one cog is
+stuck.** That is direct evidence against a whole-chip explanation here — and it is exactly the
+discriminator the campaign has lacked, because every prior stall verdict was inferred from silence.
+
+⚠ **It does NOT retro-explain RUN 2**, where the monitor *did* go silent. Those remain two different
+observations, and I am not collapsing them into one story.
+
+## 3. ⭐⭐ WHERE IT HUNG — precise, from the log plus a source reading
+
+```
+17:53:59.852  #13 One cog's failure does not disturb another cog's slot   -> pass
+17:53:59.862  * Test Group: Cleanup            <-- LAST OUTPUT FROM Cog1, EVER
+              (298 s of Cog0 ticks, no further Cog1 line)
+```
+
+`SD_RT_multicog_tests.spin2:389-394`:
+
+```spin2
+utils.startTestGroup(@"Cleanup")
+cleanupTestFiles()                          ' <-- next statement
+utils.startTest(@"unmount() succeeds")      ' <-- heading NEVER PRINTED
+```
+
+⭐ **The group heading printed and the `unmount()` heading did not, so it is wedged inside
+`cleanupTestFiles()` — before `unmount()` is ever called.** Not a mount/unmount wedge.
+
+**Offered as a mechanism to check, NOT as a verdict** (§3 lets me recommend; the call is the
+container's): the caller stranded in `WAITATN` is a shape this project has already been bitten by —
+see `lesson_worker_result_before_halt`, *"`cog_id := -1` + `COGATN` must come first or every caller
+hangs in `WAITATN`"*. A wedged `Cog1` with a healthy `Cog0` fits it. **I have not proven it and did
+not try to** — proving it needs source instrumentation, which is authoring custody.
+
+## 4. ⛔ THE DEPTH PROBE DISAGREES WITH ITSELF — an instrument question, §4.4 shape
+
+`depth=1_024` — the **entire** `SUITE_STACK_LONGS` — is reported at the **very first tick, t=5 s**,
+while the suite was still passing tests #1–#13 normally.
+
+Against the other two readings taken today on the same instrument:
+
+| run | reported | state |
+|---|---|---|
+| RUN 1 guard-limb | `81 / 1_024` | healthy, suite completed |
+| RUN 2 in-sweep multicog | `depth=73` | healthy-looking, then died |
+| **RUN 40 multicog** | **`1_024 / 1_024` from t=5 s** | **passed 13 tests afterwards** |
+
+⛔ **A suite cannot pass thirteen tests on a stack that is genuinely full at t=5 s.** So either the
+depth is real and the model of what it means is wrong, or **the probe saturates once worker cogs are
+launched and reports a value that is not a measurement.** ⚠ Note RUN 2's sweep table printed `-` for
+this suite, so the saturated value never reached the summary either. **Not diagnosed here — flagged,
+because a reading that cannot be wrong has not been checked.**
+
+## 5. CARD AND BOARD STATE AFTER THIS RUN
+
+⛔ **The suite never reached `unmount()` or `stop()`.** The volume was left mounted by a wedged cog and
+the run was killed by the harness. **No audit has been taken since.** The card was `OK (23/23)` at
+RUN 2's close; whether it still is has **not been measured**, and I am not asserting it either way.
+Board still powered, ~5 min since the 23:49Z cycle, one wedged run on it.
+
+## 6. STATUS
+
+- **RUN 1** ✅ complete (#149 measured).
+- **RUN 2** ⛔ **RED** — 26/28, and it certified a roster two suites short.
+- **§4.1 repeat** ⛔ **SPENT** on multicog. Result: intermittent, two signatures, monitor alive.
+- **`SD_RT_stress_tests` has had NO confirming re-run** — its own §4.1 repeat is unspent, and it is
+  the one carrying the open **data-integrity** question (20 bytes written where 3 200 were expected).
+- **RUNS 3/4/5** not attempted, per the brief's stop instruction.
