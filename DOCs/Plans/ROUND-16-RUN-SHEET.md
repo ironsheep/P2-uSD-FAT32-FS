@@ -5576,174 +5576,155 @@ cogs** against the driver at once. Both are in ROUND 42 and in the collapsed tex
 
 ---
 
-# ⭐⭐ BENCH RUN ORDER — 2026-09-03, session 113. *** THIS IS THE ORDER. ***
+# ✅ RUN ORDER of 2026-09-03 session 113 — **A DONE, B RED AND DIAGNOSED. Collapsed.**
 
-## ⭐ THE RESUME — verify this before you build anything (`dual-agent-handoff` §7)
+| run | result | record |
+|---|---|---|
+| A `guard_limb` | ✅ **36/36**, all four contract proofs; first silicon observation of `SD_INCLUDE_MAILBOX_CHECK` with **both limbs** | ROUND 45 |
+| B `error_injection` | ⛔ **RED 35/39, then 34/39** — five sub-checks `-5` vs `-7`, **2/2 deterministic**; §4.4 fired on the sub-check accounting | ROUNDS 46, 47 |
+| C `async` · D `crc_validation` | held by the bench pending this ruling — correctly |
+| E `multicog` · F `stress` | not started |
 
-**1. The SHA to run — IT HAS MOVED, and this is the first crossing in three sessions where it has.**
-
-```bash
-git log --oneline -1 -- src/ diagnostic-tests/
-# must print: 3058585 Three tests asserted the code the driver used to substitute
-```
-
-⛔ **Refuse the sheet and bounce the baton if it prints anything else.** Sessions 112 and 113 both
-landed driver commits, and **nothing from either has run on hardware.** `tools/` has also moved but
-is outside `SOURCE_SHA_SCOPE`, so it does not affect any binary you build. Scoped tree is clean;
-`TEMP-NO-COMMIT/` is untracked at the repo root, outside the scope, and is not yours to touch.
-
-**2. What changed since your last build (`79501a3`).** Two sessions of source work, in two groups.
-
-*Session 112 — instrumentation, all of it gated, none of it ever observed:*
-
-| commit | what it does |
-|---|---|
-| `548cf0e` | `SD_INCLUDE_MAILBOX_CHECK`: `send_command` stamps a monotonic sequence, the worker echoes the one it **latched**, the caller compares against a **local** copy. ⭐ The caller-identity test alone would NOT catch the modelled fault, because `pb_caller` is already overwritten by then. Adds `mailboxWatchPtr()` so a moving cog can name a stalled handshake, and `setTestForceMailboxSkew` with a red/green pair in `guard_limb` |
-| `548cf0e` | Suite-stack ticks now carry the **guard** and a `t=0` baseline; per-test-group depth lines; writer-cog liveness recorded at readback in `stress` |
-| `cec651a`, `5461051` | `E_METADATA_PROTECTED` (-27) minted. The write floor picks its code **by tier**. ⭐ And the multi-block sibling had **no floor at all** — `writeSectorRaw(0)` was refused while `writeSectorsRaw(0,1)` wrote LBA 0 straight through |
-| `140cb3d`, `f8905f1` | Punch (w): all 30 filesystem-tier `writeSector` sites capture and propagate. `guard_limb`'s fs-tier arm re-pinned to `E_BAD_CHAIN` |
-
-*Session 113 — error propagation, and it changes codes you will see:*
-
-| commit | what it does |
-|---|---|
-| `8ab6d2a` | ⭐⭐ **51 `readSector()` call sites stopped flattening.** 46 propagate the read's real code; 5 are exempted with stated reasons. `readNextSector`'s two call sites likewise. `findContiguousRun`'s two `<> E_IO_ERROR` sentinels became negativity tests |
-| `3058585` | ⛔ **THE ONE THAT AFFECTS WHAT YOU WILL SEE.** Both read-injection routes return **`E_CRC_ERROR`**, and so does an exhausted `MAX_READ_CRC_RETRIES`. Every filesystem call site used to convert all three to `E_IO_ERROR`. Three assertions were written against that conversion and are re-pinned to `E_CRC_ERROR`: `SD_RT_async_tests` (getResult), `SD_RT_crc_validation_tests` (readHandle), `SD_RT_error_injection_tests` (two) |
-| `48c0651` | Documentation only in `src/`: `debugSetAlignFloorRuleEnabled()`'s docstring no longer claims the hp=4 band was never measured. **No code change** |
-
-**2a. Answers to everything your last hand-back raised.** All of it was answered at the previous
-crossing and you acknowledged it in ROUND 42; nothing new is owed. Two things I got wrong then are
-recorded there rather than repeated here: the `SUITE_TIMEOUT_MS` "defect" that was not one, and my
-first draft's claim that the stack guard was intact when it was never evaluated.
-
-**2b. What I chose NOT to do, and where it lives.**
-
-- ⛔ **The two harness defects in `isp_rt_utilities` are FIXED and shipped** in `548cf0e` — they are
-  no longer deferred.
-- **`countFreeClusters()` has no caller and returns a degraded count on a read failure.** Not fixed,
-  not deferred silently: both facts are now written into its own doc comment, and the trigger is
-  named — the moment it gains a caller it needs a companion error field or deletion.
-- **`check_single_driver.sh` still hard-codes five targets** ("derived by inspection 2026-08-26")
-  against a tree of 49 roots. Punch item (c), classified not user-affecting. This is the same
-  hand-maintained-scope defect I fixed in `check_punch_list.sh` today; it is container work and it
-  is next on my list while you run.
-
-**3. Where to resume.** ⭐ **RUN A below.**
-
-**4. ⛔⛔ WHAT THE CHANGE INVALIDATED — read this one, it is the item that gets dropped.**
-
-The **driver** changed, not just the harness. The certification unit is one full sequential pass
-on real hardware across both cluster geometries, and it is **atomic**, so:
-
-- ⛔ **RUN 2's red is still a valid CHARACTERISATION of the multicog/stress failure, and is NOT a
-  certification of anything.** No certification exists for this tree. Do not quote 577/0 forward.
-- ⛔ **Every green suite result from ROUND 39 is void as certification.** They were measured on
-  `79501a3`; error codes on read-failure paths are different now.
-- ⭐ This is *not* a reason to run the full sweep first. The three re-pinned suites are where the
-  change is observable, and they are cheap. The sweep comes after them.
+⭐ **Worker guard answered: 138 of 192 longs, every `guard=` reading `intact`** — *lower* than the
+153 the last sheet carried, despite two more longs in each of `do_read_h`/`do_write_h`.
 
 ---
 
-## ⛔ ONE TRUSTWORTHY RUN PER POWER CYCLE (task #167) still governs
+# ⭐⭐ BENCH RUN ORDER — 2026-09-03, session 113 CROSSING 2. *** THIS IS THE ORDER. ***
 
-Power-cycle before each run; treat the **first** run after the cycle as the only trustworthy one.
-Every run below costs a cycle. The order is by **closure yield with the cheap runs first** — the
-rule Stephen set on 2026-09-03: *shorter runs first, longer runs later, and things that close more
-open issues before things that close fewer.*
+## ⭐ THE RESUME (`dual-agent-handoff` §7)
 
-## RUN A — `SD_RT_guard_limb_tests` -t 120 ⭐ HIGHEST YIELD, AND IT IS A SHORT RUN
+**1. The SHA to run — IT HAS MOVED.**
 
 ```bash
-cd tools && ./run_test.sh ../src/regression-tests/SD_RT_guard_limb_tests.spin2 -t 120
+git log --oneline -1 -- src/ diagnostic-tests/
+# must print: 96345a7 Two surfaces reported the same failed write with two different codes
 ```
 
-⛔ **FORMATTABLE CARD REQUIRED.** Never `$0000_0E2F`, never the Kingston 2GB. `$0000_0F14` is the
-card RUN 1 used and is correct here.
+⛔ **Bounce the baton if it prints anything else.**
 
-Was 31 tests; it is **~39 now**. What this run exists to show, and each line is a punch item's
-end-to-end proof rather than a regression check:
+**2. What changed, and RUN B's red is the reason for all of it.**
 
-1. **The mailbox sequence skew is DETECTED, with its paired disarmed control passing.** First
-   observation of `SD_INCLUDE_MAILBOX_CHECK` on silicon.
-2. **`writeSectorRaw(0)` returns `E_METADATA_PROTECTED` (-27)** — punch (v)'s ruling, implemented.
-3. **`writeSectorsRaw(0, 1)` returns 0 sectors written AND `error()` reports `E_METADATA_PROTECTED`**
-   — the multi-block sibling that had no floor at all. ⭐ This is the hole that mattered most: a
-   coherent FAT sector was found at LBA 0 on a live card on 2026-08-28.
-4. **The filesystem-tier arm returns `E_BAD_CHAIN` (-25), not `E_IO_ERROR`.** ⭐ It asserted
-   `E_IO_ERROR` until session 112, and that re-pin **is** the proof of punch (w).
+| change | why |
+|---|---|
+| `micro_sd_fat32_fs.spin2:6869` | `setHandleError(handle, E_IO_ERROR)` -> `wr_status`. **A driver defect your run found.** |
+| `micro_sd_fat32_fs.spin2:7106` | `h_first_error[handle] := E_IO_ERROR` -> `wr_status`. **The second one.** |
+| `SD_RT_error_injection_tests` | **ten** assertions re-pinned `E_IO_ERROR` -> `E_WRITE_REJECTED` |
+| `isp_rt_utilities.spin2` | every sub-check record now prints `[exec=N decl=M]`, not only on a shortfall |
+| `SD_RT_guard_limb_tests` | the multi-block floor test prints `written=`, `error=`, `refusedBefore=` |
 
-⚠ `do_read_h` and `do_write_h` each carry **two** more stack longs than when you last measured
-(one from session 112, one `rd_status` from 113). Worker peak was 153 of `STACK_SIZE` 192, so
-headroom is ample — but report what the guard says rather than assuming.
+**2a. YOUR THREE QUESTIONS, ANSWERED.**
 
-## RUN B — `SD_RT_error_injection_tests` ⭐ proves the readSector propagation end-to-end
+⭐ **Q2 first, because it has a clean answer and YOUR REFUSAL TO TAKE THE EASY READING IS WHAT
+PRODUCED IT.** Had the hand-back said *"the write side needs re-pinning"* this would have been ten
+edited assertions and two live defects still shipping. You wrote instead: *"The write path is
+therefore NOT uniform, and this artifact cannot say why… do not close this with the comfortable
+reading."* That sent this side to the source. **Both defects are real, both are fixed.**
+
+- A write injection returns `E_WRITE_REJECTED` (-5), always. `writeSectorRaw` never flattened, which
+  is why **test 7 has always expected -5** — it was the tier that was already right.
+- The 30 filesystem-tier call sites propagate since session 112, so **tests 26/27/30/36 were stale
+  assertions**. Re-pinned.
+- ⛔ **Tests 37/38 were NOT stale. They were the driver lying.** `:7106` latched a literal
+  `E_IO_ERROR` while `wr_status` held the real code two lines above, so `lastFlushError()` said -5
+  and `closeFileHandle()` said -7 **about one flush**. And `:6869` did the same one line below
+  `bytes_written := wr_status`, which is why **test 26's own two sub-checks disagreed with each
+  other** — the half you did not flag, and the cleanest evidence of the two.
+- **Why punch (w) missed both:** (w) swept *call sites*, and rule 5 tests that shape. These are
+  plain **assignments**. Punch-listed with a named trigger; the gate rule is not written yet.
+
+**Q1 — the `SUB-CHECK SHORTFALL`: I could not reconcile it either, and I am not going to pretend
+otherwise.** Every writer of `passCountSub`/`failCountSub` was enumerated: only
+`evaluateSubValue`/`Hex`/`Bool` increment, `recordPass`/`recordFail` touch the top-level counters
+only, `initIfNotAlready` is signature-guarded and one-shot, `observeSuiteCog` and `reportStackTick`
+record nothing, and the suite launches no cog but its own. **Test 39's source contains exactly two
+sub-checks and no loop.** None of that explains 31.
+
+⭐ **So the answer is instrumentation, not a verdict.** The defect I *can* name is that a PASSING
+record printed a quotient and threw both operands away: a healthy 2-of-2 and an unhealthy 4-of-2
+both render `count=2` and both score pass, and the shortfall detector only ever caught a
+**non-multiple**. `[exec=N decl=M]` is on every record now. If it recurs you will have the operands
+in the artifact rather than a re-run that may not reproduce it.
+
+**Q3 — yes, and specifically.** Any result resting on `count=N, Pass: N` with no raw values is
+weakened, **RUN A test 5 included**. Not retracted: A's other three proofs printed raw values and
+stand on those, and 5's `count=1` is *consistent* with the three checks its source declares. It now
+prints `written=`, `error=` and `refusedBefore=` too, so the re-run settles it from the artifact.
+⭐ **Your framing was right — a dependency, not a retraction.**
+
+**2b. What I did NOT do.**
+
+- **The rule-5 blind spot** (a literal `E_*` assigned where a captured status is in scope) is a punch
+  item with a trigger, not a deferral. Two live defects came from it; a third would be the argument
+  for writing the rule rather than the trigger.
+- **Test 31's cosmetic name mismatch** (ROUND 45 §5) — recorded, not chased. Agreed.
+- ⚠ **The "~39" and the 894/895/920 numbers in my last brief were mine and they were wrong.** I
+  quoted *source line numbers* as if they were test numbers. Your ROUND 46 §5 caught it. Tests are
+  `#1..#39` and I will quote those.
+
+**3. Where to resume.** ⭐ **RUN B-2 below.**
+
+**4. WHAT THE CHANGE INVALIDATED.** The driver changed again, so the certification unit restarts
+from zero — no certification exists for this tree. ⛔ **RUN A's 36/36 is now STALE as a result**:
+`guard_limb` links the driver and two of its methods moved. It is back on the order, late and cheap.
+
+---
+
+## RUN B-2 — `SD_RT_error_injection` -t 180 ⭐ FIRST, because it is the one that was red
 
 ```bash
-cd tools && ./run_test.sh ../src/regression-tests/SD_RT_error_injection_tests.spin2 -t 120
+cd tools && ./run_test.sh ../src/regression-tests/SD_RT_error_injection_tests.spin2 -t 180
 ```
 
-The largest error-contract suite, and two of the three re-pinned assertions live in it. Expect
-**green**. A red here on tests 894/895/920 means the propagation did not reach the caller and is a
-§4.1 stop — capture and hand back, that is the finding.
+**Expect 39/39.** What to check beyond the verdict:
 
-## RUN C — `SD_RT_async_tests`, then RUN D — `SD_RT_crc_validation_tests`
+1. ⭐ **Test 26's two sub-checks now AGREE**, both `-5`. That is the `:6869` fix.
+2. ⭐ **Tests 30 and 37 now agree** — `lastFlushError()` and `closeFileHandle()` both `-5`. That is
+   the `:7106` fix, and the end-to-end proof of this crossing.
+3. **Test 7 still `-5`** — it was never wrong and must not move.
+4. **The read side stays `-4`** at test 3, occurring exactly once as before.
+5. ⛔ **Every `Sub-Test Results` line now carries `[exec=N decl=M]`.** A record where `exec` is not
+   `decl` times the printed `count` is the §4.4 condition recurring **with its operands visible** —
+   capture it; that is what the change was for.
+
+⚠ **A `-7` still appearing on any write path is a THIRD site of the same shape. I want the line, not
+a re-pin.**
+
+## RUN C — `async`, then RUN D — `crc_validation`
 
 ```bash
 cd tools && ./run_test.sh ../src/regression-tests/SD_RT_async_tests.spin2 -t 120
 cd tools && ./run_test.sh ../src/regression-tests/SD_RT_crc_validation_tests.spin2 -t 120
 ```
 
-The other two re-pins. The async one is the interesting half: it carries the code through **five
-frames** (worker read, `setHandleError`, `h_error`, `bytes_read`, `pb_data0`, `getResult`), so a
-green there says the real code survives the whole async path.
+The READ-side re-pins, untouched by this crossing. ⭐ **You were right to hold these** — two suites
+reported through an accounting layer under question would have come back with an asterisk only the
+source could remove. The layer prints its operands now, so they are worth taking.
 
-## RUN E — `SD_RT_multicog_tests` -t 300, then RUN F — `SD_RT_stress_tests` -t 300
+## RUN A-2 — `guard_limb` -t 120, FORMATTABLE card
 
 ```bash
-cd tools && ./run_test.sh ../src/regression-tests/SD_RT_multicog_tests.spin2 -t 300
-cd tools && ./run_test.sh ../src/regression-tests/SD_RT_stress_tests.spin2 -t 300
+cd tools && ./run_test.sh ../src/regression-tests/SD_RT_guard_limb_tests.spin2 -t 120
 ```
 
-⭐⭐ **EXPECTED TO STAY RED, AND THAT IS NOT THE RESULT.** The result is **what the new
-instrumentation lines say.** These are last because they are the long runs and they close nothing
-by themselves — they feed a mechanism question.
+Re-establishes the four proofs on the current driver. ⭐ **Test 5 prints `written=`, `error=`,
+`refusedBefore=` now** — the raw pair you asked for. Late in the order because A was green and the
+red-producing suites come first.
 
-**The pre-registered A/B discrimination, written before the run and not to be adjusted after:**
+## RUN E — `multicog` -t 300, RUN F — `stress` -t 300
 
-- **B true (reap-induced mailbox desynchronisation):** the first command after any
-  `waitForWorkers TIMEOUT` reports a **sequence or caller mismatch**, and the wedge follows it.
-- **B false:** the stamps stay matched right up to the wedge.
-- **A true (return-address / stack corruption on the suite cog):** a **specific test-group
-  boundary** is where the depth jumps from ~73 to `1_024`, naming the launch that did it.
-- **A false:** depth stays ~73 and only the tail duplication appears.
-
-⛔ **Also still open, and NOT to be closed by the comfortable reading:** `stress`'s writer produced
-**20 bytes where 3_200 were expected**, and then on repeat could not open a file it had created 2 ms
-earlier (`E_IO_ERROR`, -7). ⭐ `-7` from `openFileRead` means `search_io_status` —
-`micro_sd_fat32_fs.spin2:891`, *"could not look"*, not *"not there"* — so a stale `dir_buf` is
-**refuted**, because a stale cache yields `E_FILE_NOT_FOUND` (-40). **The writer-cog liveness line at
-readback is the discriminator** between a concurrent-write defect and a symptom of the wedge, and
-data correctness leads this project's queue.
-
-⚠ Note these two suites now report `E_CRC_ERROR` where they used to report `E_IO_ERROR` on any
-read-failure path, same as everywhere else. If that shows up in a failure line, it is the new
-propagation working, not a new fault.
-
-## ⛔ NOT ON THIS ORDER
-
-- **The full regression sweep.** It comes after A–F, because `multicog` and `stress` are expected
-  red and a sweep would spend a long run to re-observe that. Ask for it when A–D are green.
-- **Anything needing a card swap.** RUN A's formattable card covers A–F.
+Unchanged, still last, still **expected red**, still measured by what the instrument lines say
+rather than by the verdict. The pre-registered A/B discrimination and the `stress` short-write
+discriminator are in the collapsed block above and have not changed.
 
 ## STOP RULES
 
-`dual-agent-handoff` §4 as written. Two worth restating for this sheet:
+`dual-agent-handoff` §4. For this sheet specifically:
 
-- **A failure in RUN B, C or D is a §4.1 stop for that unit** — it means today's propagation change
-  did not reach the caller, which is exactly what these runs exist to test. Capture, one confirming
-  re-run, hand back. Do not "fix" the assertion; the assertion is the instrument.
-- **RUNS E and F failing is NOT a stop** — it is the expected outcome and the reason they are on the
-  sheet. Run both, harvest both, hand back with both.
+- **A `-7` on any write-reporting surface in RUN B-2 is a §4.1 stop** — a third site of the same
+  shape exists and the fix is incomplete.
+- **An `[exec=N decl=M]` line that does not reconcile is a §4.4 stop**, and now a diagnosable one.
+- **RUNS E/F failing is NOT a stop.**
 
 
 ## ❓ Open questions — CURRENT as of 2026-09-03, session 113
@@ -5779,9 +5760,16 @@ last order actually bought. They are stated as
    **test-group boundary** rather than every 5 s -- the old first tick landed after multicog had
    already finished, which is why no reading exists from before the event.
 
-9. ⭐ **NEW 2026-09-03 — does the read path's real error code reach the caller on every tier?** RUNS
-   B, C and D answer it. Three assertions that passed only because of a flatten now assert the code
-   the card produced.
+9. ⭐ **Does the real error code reach the caller on every tier, read AND write?** ⭐ **PARTLY
+   ANSWERED, and the answer was NO on the write side.** RUN B found two driver sites substituting a
+   literal `E_IO_ERROR` where the real code was already in scope, so two surfaces disagreed about
+   one failure. Both fixed; RUN B-2 is the confirmation. The READ half is still open — RUNS C and D.
+
+11. ⭐ **NEW 2026-09-03 — is the sub-check accounting sound, and what made one run count 31 where
+    the source declares 2?** Not answerable from the artifact or from source today; every writer of
+    the counters was enumerated and none explains it. `[exec=N decl=M]` on every record is the
+    instrument that makes the next occurrence diagnosable. ⛔ Until it recurs WITH operands, treat a
+    bare `count=N, Pass: N` from an earlier round as weakened evidence rather than proof.
 
 10. ⭐ **NEW 2026-09-03 — was `stress`'s 20-bytes-of-3_200 a concurrent-write defect, or a symptom of
     the wedge?** The writer-cog liveness line at readback is the discriminator, and it is the one
