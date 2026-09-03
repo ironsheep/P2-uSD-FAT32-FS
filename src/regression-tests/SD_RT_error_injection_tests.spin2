@@ -926,6 +926,15 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' Test 26: the write path's existing contract must not change. When NOTHING has
     ' been accepted, writeHandle() still returns the negative code, and handleError()
     ' agrees with it rather than contradicting it.
+    ' *** WRITE-SIDE ASSERTIONS RE-PINNED 2026-09-03, E_IO_ERROR -> E_WRITE_REJECTED. ***
+    ' A write injection returns E_WRITE_REJECTED (-5). Test 7 has always expected -5 from
+    ' the RAW path, which never flattened; the filesystem tier now agrees with it. Two of
+    ' these were not stale assertions but a DRIVER defect the bench's RUN B exposed --
+    ' micro_sd_fat32_fs.spin2:6869 and :7106 each assigned a literal E_IO_ERROR while the
+    ' real code sat in wr_status one line above, so writeHandle() and handleError()
+    ' disagreed inside a single call, and lastFlushError() and closeFileHandle() disagreed
+    ' about one flush. Punch (w) could not see either: both are plain ASSIGNMENTS, and (w)
+    ' swept call sites. Measured 2/2 deterministic before any of this was changed.
     utils.startTest(@"A write that accepts nothing still returns the error code")
     utils.setCheckCountPerTest(3)
     sd.clearTestErrors()
@@ -942,8 +951,8 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     sd.closeFileHandle(handle)
 
     utils.evaluateSubBool(errCount > 0, @"flush injection actually fired", true)
-    utils.evaluateSubValue(bytesWritten, @"zero accepted, so the return stays negative", sd.E_IO_ERROR)
-    utils.evaluateSubValue(status, @"handleError agrees with the return value", sd.E_IO_ERROR)
+    utils.evaluateSubValue(bytesWritten, @"zero accepted, so the return stays negative", sd.E_WRITE_REJECTED)
+    utils.evaluateSubValue(status, @"handleError agrees with the return value", sd.E_WRITE_REJECTED)
     utils.showSubTestResults()
 
     ' Test 27: bytes accepted, then a failure. The count must be returned rather than
@@ -965,7 +974,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     utils.evaluateSubBool(errCount > 0, @"write injection actually fired", true)
     utils.evaluateSubValue(bytesWritten, @"first sector counted, second never started", BUFFER_SIZE)
     utils.evaluateSubBool(bytesWritten > 0, @"the short count is POSITIVE -- unreadable as an error", true)
-    utils.evaluateSubValue(status, @"handleError reports the I/O failure", sd.E_IO_ERROR)
+    utils.evaluateSubValue(status, @"handleError reports the write rejection, not a generic I/O error", sd.E_WRITE_REJECTED)
     utils.showSubTestResults()
 
     ' Test 28: attribution. The whole reason this is per-handle rather than per-cog is
@@ -991,7 +1000,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     bytesWritten := sd.writeHandle(handleB, @writeBuffer, BUFFER_SIZE)
 
     utils.evaluateSubBool(errCount > 0, @"injection fired on the first handle", true)
-    utils.evaluateSubValue(sd.handleError(handle), @"failing handle still reports its error", sd.E_IO_ERROR)
+    utils.evaluateSubValue(sd.handleError(handle), @"failing handle still reports its error, with its real code", sd.E_WRITE_REJECTED)
     utils.evaluateSubValue(sd.handleError(handleB), @"healthy handle reports clean", 0)
     utils.showSubTestResults()
 
@@ -1052,10 +1061,10 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     sd.clearTestErrors()                                ' Also zeroes the write counter
 
     utils.evaluateSubBool(errCount > 0, @"flush injection actually fired", true)
-    utils.evaluateSubValue(status, @"lastFlushError reports the I/O failure", sd.E_IO_ERROR)
+    utils.evaluateSubValue(status, @"lastFlushError reports the write rejection", sd.E_WRITE_REJECTED)
 
     ' Reading must not clear it -- the whole point is that it survives until polled.
-    utils.evaluateSubValue(sd.lastFlushError(), @"reading the report does not clear it", sd.E_IO_ERROR)
+    utils.evaluateSubValue(sd.lastFlushError(), @"reading the report does not clear it", sd.E_WRITE_REJECTED)
 
     ' The handle is still dirty, so the data is recoverable. A sync that actually
     ' writes proves it; a sync of a clean handle would make no card write at all.
@@ -1299,7 +1308,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
             ' the sweep-preflight fsck, same as the S3/S5 bounded leaks.)
             sd.setTestFailSector(testSector, sd.TF_WRITE)
             status := sd.createFileNew(@extWitName)
-            utils.evaluateSubValue(status, @"armed extend returns E_IO_ERROR", sd.E_IO_ERROR)
+            utils.evaluateSubValue(status, @"armed extend returns the allocator's true code", sd.E_WRITE_REJECTED)
             if status >= 0
                 sd.closeFileHandle(status)
 
@@ -1312,7 +1321,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
         else
             utils.evaluateSubBool(false, @"filled to last-slot boundary", true)
             utils.evaluateSubBool(false, @"genuine disk-full extend reports E_DISK_FULL", true)
-            utils.evaluateSubBool(false, @"armed extend returns E_IO_ERROR", true)
+            utils.evaluateSubBool(false, @"armed extend returns the allocator's true code", true)
             utils.evaluateSubBool(false, @"disarmed retry succeeds", true)
         utils.showSubTestResults()
 
@@ -1374,7 +1383,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     debug("  [sticky] wrote=", sdec_(bytesWritten), " errCount=", udec_(errCount), " close=", sdec_(closeStatus))
     utils.evaluateSubBool(errCount > 0, @"write injection actually fired", true)
     utils.evaluateSubBool(closeStatus <> 0, @"close does NOT report success", true)
-    utils.evaluateSubValue(closeStatus, @"close reports the first failure", sd.E_IO_ERROR)
+    utils.evaluateSubValue(closeStatus, @"close reports the first failure, with its real code", sd.E_WRITE_REJECTED)
     utils.showSubTestResults()
     sd.deleteFile(@stickyFile)
 
@@ -1399,7 +1408,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     debug("  [sticky] after clean write handleError=", sdec_(firstErr), " close=", sdec_(closeStatus))
     utils.evaluateSubBool(errCount > 0, @"write injection actually fired", true)
     utils.evaluateSubValue(firstErr, @"handleError reports the LAST call, which was clean", 0)
-    utils.evaluateSubValue(closeStatus, @"close still reports the FIRST failure", sd.E_IO_ERROR)
+    utils.evaluateSubValue(closeStatus, @"close still reports the FIRST failure, with its real code", sd.E_WRITE_REJECTED)
     utils.showSubTestResults()
     sd.deleteFile(@stickyFile)
 

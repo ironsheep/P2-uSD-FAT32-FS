@@ -6866,7 +6866,12 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
     if (h_position[handle] & SECTOR_OFFSET_MASK) == 0 AND h_position[handle] > 0 AND h_buf_sector[handle] == h_sector[handle]
       if (wr_status := flushHandleBuffer(handle)) < 0
         bytes_written := wr_status                     ' Surface I/O failure (sector still dirty -- next sync retries)
-        setHandleError(handle, E_IO_ERROR)
+        ' wr_status, not E_IO_ERROR: the line above already surfaces the real code, and this
+        ' one substituted a different one for the SAME failure -- so writeHandle() returned
+        ' -5 while handleError() said -7, in one call. Measured as exactly that split in
+        ' SD_RT_error_injection test 26 (bench ROUND 46). The two flush sites below this one
+        ' already pass wr_status; this was the straggler from the punch (w) pass.
+        setHandleError(handle, wr_status)
         return
       h_buf_sector[handle] := -1
       h_sector[handle]++
@@ -7102,8 +7107,17 @@ PRI flushHandleBuffer(handle) : status | p_buf, wr_status
       ' caller and must not answer that question on someone's behalf. Written inline
       ' rather than through setHandleError() for both reasons -- and because a call here
       ' would deepen the worst-case chain in the one place we are already short of stack.
+      ' *** THE CODE, NOT A SUBSTITUTE. *** This latched a literal E_IO_ERROR until
+      ' 2026-09-03 while `wr_status` sat two lines above holding what the card actually
+      ' said. So closeFileHandle() reported "the card failed" for a rejection
+      ' (E_WRITE_REJECTED), a busy timeout (E_CARD_BUSY), a metadata refusal
+      ' (E_METADATA_PROTECTED) and a genuine I/O error alike -- the same defect as punch
+      ' (w), surviving it because this is a plain ASSIGNMENT and (w) swept call sites.
+      ' MEASURED, not reasoned: SD_RT_error_injection tests #30 and #37 report the SAME
+      ' failed flush, #30 through lastFlushError() as -5 and #37 through closeFileHandle()
+      ' as -7, in one run on one card (bench ROUND 46, 2/2 deterministic).
       if h_first_error[handle] == SUCCESS
-        h_first_error[handle] := E_IO_ERROR
+        h_first_error[handle] := wr_status
     else
       h_flags[handle] &= !HF_DIRTY
 
