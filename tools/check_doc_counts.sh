@@ -19,6 +19,31 @@
 # they are captured artifacts, stamped with the card and date they came from, so
 # their contents cannot go stale. Re-capture them when a utility's output format
 # changes, not on a schedule.
+#
+# ⭐⭐ CONSISTENCY IS NOT TRUTH (2026-09-03). Until this date the test total was taken
+# FROM the suite README's Grand Total row -- called "the project's authority" -- and every
+# other copy was compared against it. So a number that was uniformly wrong in all five
+# places passed cleanly, which is precisely the failure mode a five-copy count has. The
+# bench measured it on silicon on 2026-09-01: six suites had grown without their row
+# moving, +26 tests, and this script reported green on that same tree.
+#
+# Two checks close that, and both compare the document against something that is not
+# another copy of the document:
+#
+#   * ROWS vs SUBTOTALS. The comment above the total's extraction claimed the grand total
+#     was "verified against the sum of the per-suite rows in the same table". NO CODE DID
+#     THAT. The rows sum to 658; the table says 635. A stated check that does not exist is
+#     worse than an absent one, because it is read as coverage.
+#   * ROWS vs SOURCE. `derive_test_counts.py` counts `startTest` call sites through each
+#     suite's call graph. Exact where no startTest is reached inside a `repeat`, and
+#     reported as a LOWER BOUND where one is -- the bound is printed rather than smoothed
+#     away, because a bound presented as a total is how this whole class of drift starts.
+#
+# ⛔ NEITHER CHECK EDITS A NUMBER, and the punch-list item that owns them says why: the
+# counts move ONCE, at closeout, from a fully green certification transcript. Two suites
+# are red today, so 19 documented tests are unverified and correcting the visible rows now
+# would manufacture a NEW wrong total with more confidence behind it. These checks exist to
+# make that closeout mechanical, not to pre-empt it.
 
 set -uo pipefail
 
@@ -100,6 +125,59 @@ while IFS=: read -r file line _; do
     sed -n "${line}p" "$file" | grep -q 'doc-count: historical' && continue
     report "suite count" "$SUITES_ON_DISK" "$n" "$file:$line"
 done < <(grep -rnE '[0-9]{1,3} test (suites|files)' "${DOC_SET[@]}" 2>/dev/null)
+
+# ---- rows vs subtotals: the check the comment above claimed and did not perform -----
+SUITE_README="src/regression-tests/README.md"
+# NO `bc`: the bench runs these on macOS and the container has no bc either. awk sums it.
+# ⛔ AND A DISCOVERY FAILURE IS NOT A ZERO. If the table shape changes under this pattern
+# the sum would silently become 0 and report as drift against 635 -- a real-looking finding
+# with no measurement behind it. The awk exits non-zero on an empty match instead, and the
+# section says outright that it did not run.
+ROW_STATS=$(grep -oE '^\| \*\*[^|]+\*\* \|[^|]*\| *[0-9]+ *\|$' "$SUITE_README" 2>/dev/null \
+    | grep -vi 'Total' | grep -oE '[0-9]+ *\|$' | tr -d ' |' \
+    | awk '{ s += $1; n++ } END { if (n == 0) exit 3; printf "%d %d", s, n }')
+if [[ -z "$ROW_STATS" ]]; then
+    ROW_SUM=""
+    echo -e "  ${RED}NOT RUN${NC} table rows vs grand total -- no per-suite rows matched in $SUITE_README."
+    echo    "         The table's shape changed under this pattern. This is NOT agreement."
+    drift=$((drift + 1))
+else
+    ROW_SUM=${ROW_STATS% *}; ROW_N=${ROW_STATS#* }
+    report "table rows vs grand total" "$ROW_SUM" "$README_TOTAL" \
+           "$SUITE_README ($ROW_N per-suite rows summed)"
+fi
+
+# ---- rows vs source: derived from the suites themselves -----------------------------
+echo ""
+echo -e "${CYAN}Documented per-suite rows vs the count derived from source${NC}"
+echo ""
+DERIVED_OUT=$("$SCRIPT_DIR/derive_test_counts.py" 2>/dev/null)
+if [[ -z "$DERIVED_OUT" ]]; then
+    echo -e "  ${RED}derive_test_counts.py produced nothing -- the derivation did not run,${NC}"
+    echo    "  which is NOT the same as agreeing. Treat this section as unchecked."
+    drift=$((drift + 1))
+else
+    DERIVED_TOTAL=$(echo "$DERIVED_OUT" | awk -F'\t' '$1 == "TOTAL" { print $2 }')
+    DERIVED_KIND=$(echo "$DERIVED_OUT" | awk -F'\t' '$1 == "TOTAL" { print $3 }')
+    if [[ -z "$ROW_SUM" ]]; then
+        printf "  ${YELLOW}SKIP${NC}   %-26s derived %-6s (no row sum to compare against)\n" \
+               "rows vs source" "$DERIVED_TOTAL"
+    elif [[ "$DERIVED_TOTAL" == "$ROW_SUM" ]]; then
+        printf "  ${GREEN}OK${NC}     %-26s %-6s %s\n" "rows vs source" "$DERIVED_TOTAL" \
+               "$SUITE_README (derived total, $DERIVED_KIND)"
+    else
+        printf "  ${RED}DRIFT${NC}  %-26s derived %-6s rows %-6s %s\n" \
+               "rows vs source" "$DERIVED_TOTAL" "$ROW_SUM" "$SUITE_README ($DERIVED_KIND)"
+        drift=$((drift + 1))
+    fi
+    if [[ "$DERIVED_KIND" == "bound" ]]; then
+        echo    "         The derived figure is a LOWER BOUND: at least one suite reaches a"
+        echo    "         startTest inside a repeat, so its contribution cannot be derived"
+        echo    "         statically. A card tally may legitimately exceed it; it must never"
+        echo    "         fall below it."
+    fi
+fi
+echo ""
 
 report "structural checks" "$AUDIT_CHECKS" \
     "$(grep -oE 'Structural checks: [0-9]+ pass' DOCs/SD-CARD-UTILITIES.md 2>/dev/null | grep -oE '[0-9]+' | head -1)" \
