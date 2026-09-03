@@ -1168,6 +1168,42 @@ if [[ ${#VEHICLES[@]} -gt 0 ]]; then
     echo ""
 fi
 
+# --- Phase 1b2: singleton-diamond check ------------------------------------------
+#
+# ⛔ A BINARY WITH TWO DRIVERS MUST NOT REACH HARDWARE. micro_sd_fat32_fs is a DAT
+# singleton -- one mailbox, one lock, one worker cog, one set of SPI pins -- and several
+# top-level files declare it twice. That only works because the compiler MERGES
+# byte-identical objects, which is a compiler BEHAVIOUR and not a language guarantee. The
+# sibling dual-uSD project tripped over exactly this when a cache defect left one copy
+# stale, and the failure presents as an intermittent HARDWARE fault, so the hunt goes to
+# the bench and the card catalogue rather than to the build.
+#
+# ⭐ WHY IT IS HERE AND NOT MERELY AVAILABLE. check_single_driver.sh was written
+# 2026-08-26, was correct, and was invoked by NOTHING -- not this script, not run_test.sh,
+# not any workflow. It went green whenever a human remembered to type it, which over eight
+# days was never. A gate nobody calls is a gate that does not exist; that is the same
+# lesson as its curated scope, arriving through the other door.
+#
+# Cost: five compiles, because the roster is computed and only roots with two or more
+# routes to the driver can exhibit the defect. Against a multi-minute hardware sweep that
+# is not a price worth optimising.
+if [[ -x "$SCRIPT_DIR/check_single_driver.sh" ]]; then
+    echo "Phase 1b2: singleton-diamond check (every exposed target links exactly one driver)"
+    if "$SCRIPT_DIR/check_single_driver.sh"; then
+        echo ""
+    else
+        echo ""
+        echo -e "${RED}A target links MORE THAN ONE micro_sd_fat32_fs, or the check refused to run.${NC}"
+        echo -e "${RED}Two mailboxes, two locks, two worker cogs, one set of pins.${NC}"
+        echo -e "${RED}REFUSING to download anything to hardware. See the output above.${NC}"
+        exit 1
+    fi
+else
+    echo -e "${YELLOW}check_single_driver.sh not executable -- singleton-diamond check SKIPPED.${NC}"
+    echo -e "${YELLOW}This is not a pass. Restore it before trusting a sweep.${NC}"
+    echo ""
+fi
+
 # --- Phase 1c: Consumer-compatibility compile sweep -----------------------------
 #
 # The regression suites and the three support vehicles above are OUR code. They are

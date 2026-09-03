@@ -19,20 +19,45 @@
 # copies collapse to one MEMORY LAYOUT row whose Instance cell reads NAME+N. So the
 # assumption is now CHECKABLE, and this script checks it instead of trusting it.
 #
+# ⭐⭐ THE SCOPE IS COMPUTED, NOT CURATED (2026-09-03). Until this date the targets were a
+# five-entry array carrying its own expiry notice -- "derived by inspection 2026-08-26;
+# re-derive if OBJ blocks change" -- and by the time anyone looked it was wrong in BOTH
+# directions. It had missed `SD_stack_probe.spin2`, created three days later and never
+# added; and it still listed `SD_RT_mount_tests.spin2`, whose second declaration existed
+# only under `-D SD_INCLUDE_STACK_REPORT` and was designed away when `isp_rt_utilities`
+# stopped declaring the driver. One miss and one stale entry in eight days, on a gate whose
+# whole job is to notice a shape changing.
+#
+# `find_singleton_diamonds.py` now derives the roster from the tree's own OBJ graph, and
+# `run_test.sh` already states the principle for its own map audit: *the thing being
+# compiled is the target; there is no list.* Nothing here needs re-deriving by hand again.
+#
+# It maps only roots with TWO OR MORE routes to the driver, because a root reaching it by
+# one route cannot produce two copies however deep that route is. That keeps the cost at
+# five compiles rather than ninety-two while covering every shape that can exhibit the
+# defect. ⛔ An empty roster is a REFUSAL, not a pass -- a gate that discovers nothing has
+# not run.
+#
 # Usage:  tools/check_single_driver.sh
 set -u
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 DRIVER="micro_sd_fat32_fs"
 
-# Every top-level file that reaches the driver by two paths, plus the flag build
-# that adds one. Derived by inspection 2026-08-26; re-derive if OBJ blocks change.
-TARGETS=(
-    "src/regression-tests/SD_RT_format_tests.spin2|"
-    "diagnostic-tests/SD_diag_fsck_window_test.spin2|"
-    "diagnostic-tests/SD_fsck_pass4_verify.spin2|"
-    "src/DEMO/SD_demo_shell.spin2|"
-    "src/regression-tests/SD_RT_mount_tests.spin2|-D SD_INCLUDE_STACK_REPORT"
-)
+# Computed from the tree, every run. See the header for what replaced the old array.
+TARGETS=()
+while IFS= read -r __t; do
+    [[ -n "$__t" ]] && TARGETS+=("${__t}|")
+done < <("$SCRIPT_DIR/find_singleton_diamonds.py" 2>/dev/null)
+
+if [[ ${#TARGETS[@]} -eq 0 ]]; then
+    echo "REFUSING -- find_singleton_diamonds.py returned no targets."
+    echo "  Either the discovery broke or the tree's shape changed fundamentally."
+    echo "  An empty roster is NOT a pass: a gate that discovers nothing has not run."
+    exit 2
+fi
+echo "scope: ${#TARGETS[@]} root(s) with two or more routes to $DRIVER (computed from the tree)"
+echo ""
 
 fail=0
 for entry in "${TARGETS[@]}"; do
