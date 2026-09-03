@@ -27605,3 +27605,138 @@ two runs deep. **FOUR power cycles this session, all asserted by Stephen.** Fixt
    condition cannot be met by re-running the current suite.
 3. **Does `fatchain` joining the collapse population change its priority?** It collapsed at position 2
    on a board cycled 90 seconds earlier, which is the same class as RUN J's six.
+
+---
+
+# ROUND 55 — session 143, bench. ⭐⭐ **PLAN ITEM #133 ANSWERED**, and `fatchain` STOPPED FAILING AND STARTED HANGING.
+
+Card `$0000_0F14` EDGE, **re-verified by instrument this round** (see §1). SHA `e7746f6`, driver
+unmoved `96345a7`, roster `aff3810`. Board on the 21:58:18Z cycle.
+
+## 1. ⚠ FIRST, AN INSTRUMENT FACT THAT CHANGES HOW EVERY OTHER RESULT MUST BE READ
+
+The GAP since the last bench record was 1 h 37 m, so the card was re-identified before touching
+anything. **The first attempt returned NO card output at all** — `Prop_Ver G`, three cog `INIT`
+lines, and nothing else. ⛔ **`END_SESSION` WAS DETECTED**, so the program ran to completion and
+**every one of its output lines was dropped**. The `* Hi! from FLASH *` banner was also absent.
+**The confirming re-run 45 s later printed perfectly**: `SN:$0000_0F14`, `SILICON-KEY $12_ASTC_2.0`,
+card unchanged.
+
+⭐⭐ **This is the smallest vehicle the output-loss phenomenon has ever been seen on** — a 3-second,
+single-cog, read-only identify that touches the card once. Everything prior involved worker cogs,
+file I/O, or long sweeps.
+
+⛔ **THE TRAP THIS CREATES, AND IT GOVERNS THE REST OF THIS ROUND:** a suite that "passes" with a
+diagnostic line missing is indistinguishable from output loss. **Absence of a line is not evidence
+on this rig right now.** Every check below was therefore made on the line's PRESENCE, not on the
+verdict.
+
+## 2. ⛔⛔ RUN 1 — `fatchain` ×3: NEITHER PRE-REGISTERED OUTCOME. **ALL THREE HUNG.**
+
+The sheet pre-registered two outcomes: SETUP fails at least once (the emission was the perturbation)
+or SETUP passes 3 for 3 (it was not). **Neither happened.**
+
+| run | log | outcome | `SETUP:` line |
+|---|---|---|---|
+| 1 | `...174510` | **HANG** → timeout | **absent** |
+| 2 | `...174711` | **HANG** → timeout | **absent** |
+| 3 | `...174912` | **HANG** → timeout | **absent** |
+
+⭐ **AND THIS IS A HANG, NOT A DEAD BOARD — the monitor cog proves it.** In runs 1 and 3 the suite
+cog printed through its group header and stopped; **`Cog0` went on ticking every 5 s for the full
+105 s**:
+
+```
+Cog1    GROUP STACK: 78 of 1_024 longs guard=intact     <- last thing the suite cog ever said
+Cog0  * SUITE STACK: t=0s   depth=2   of 1_024 guard=intact
+Cog0  * SUITE STACK: t=5s   depth=78  of 1_024 guard=intact
+Cog0  * SUITE STACK: t=15s  depth=225 of 1_024 guard=intact
+      ... depth=225, guard=intact, 21 consecutive ticks, then the harness ceiling ...
+```
+
+**Facts, not mechanism:**
+- **The suite cog wedges inside Test #1's SETUP** — after the group header, before the `Test #1`
+  header ever prints.
+- **Depth climbs 2 → 78 → 225 and then never moves again**, for 105 s. It is stuck 147 longs deeper
+  than the group boundary, i.e. deep in a call chain.
+- ⭐ **`guard=intact` on all 25 readings. This is NOT stack overflow.**
+- **The driver worker cog (`Cog2`) launched in all three runs.**
+- Run 2 differs: the **monitor stopped too** after 3 ticks (depth never reached 225) and that log
+  carries 1 high-bit garbage line. So 2 of 3 keep a healthy reporter through the hang; 1 of 3 loses
+  it as well.
+
+⭐⭐ **THIS IS THE FIRST LIVE DEPTH READING TAKEN DURING A HANG**, which is what open question 8 has
+been asking for — and it reads a stable 225, not a saturated 1_024.
+
+### ⛔⛔ AND THE BEHAVIOUR CHANGED WITH THE DIAGNOSTIC, FOR THE THIRD TIME
+
+| SHA | what the SETUP diagnostic does | what SETUP does |
+|---|---|---|
+| `8c8b30d` | none | **FAILS**, returns `setupOk=false`, 3 of 3 |
+| `1c9aab8` | prints **inside** the write loops | **SUCCEEDS**, 2 of 2 |
+| `aff3810` | **records into locals**, prints once after | ⛔ **HANGS**, 3 of 3 |
+
+⚠ **Three different diagnostic arrangements, three different behaviours, on one unchanged driver.**
+The bench proposes no mechanism and notes only that this is the third time this campaign that
+changing an emission on a path changed what that path does. ⭐ **The classification `firstFailureCode`
+was meant to settle is now further away than when it was asked**: the step no longer returns at all.
+
+## 3. ⭐⭐ RUN 2 — **PLAN ITEM #133 IS ANSWERED. ALL THREE PRE-REGISTERED CONDITIONS MET.**
+
+`SD_phase_sweep_test -D SYSCLK_350 -D SPI_25M`, hp=7 production cell, 2 modes × 25 offsets, 2 s.
+
+**1. The index claim CERTIFIES — verbatim:**
+
+```
+index claim: sector 0 changes in 10 of 512 bytes under a 1-bit rotation, 13 under an 8-bit rotation
+```
+
+**N = 10 > 0**, so the reference sector genuinely changes under rotation and **Path B results ARE
+evidence about the burst index**. It did not print `INDEX CLAIM NOT CERTIFIED`.
+
+**2. Offsets −8, −7, −6, −5 report IDENTICALLY** — all four `path_b=FAIL`, in **both** modes, exactly
+as the floor predicts (`hp+offset` clamped to 2 at hp=7). ⭐ **No difference, so no finding there** —
+which is the outcome the sheet said to expect.
+
+**3. A single contiguous band, and +5 is inside it:**
+
+| mode | Path A | Path B band (offset) | width | centre |
+|---|---|---|---|---|
+| 0 — pre-edge | **PASS** | **[1..12]** | 12 | **6** |
+| 1 — on-edge | **PASS** | **[1..12]** | 12 | **6** |
+
+**Both modes identical.** ⛔ **No falsification condition fired**: one plateau, not several; a band
+exists; and it does **not** exclude +5.
+
+⭐ **CENTRE AND MARGIN, as required — not a bare band.** The shipped production offset is **+5**;
+the measured centre is **+6**. **+5 sits one tick low of centre with margin 4 to the lower edge (+1)
+and 7 to the upper (+12).** Every failing cell is outside [1..12] at both ends, so the band is
+bounded on both sides and the shipped value is not near either edge.
+
+## 4. RUN 3 — NOT RUN. **BLOCKED ON A FIXTURE, WHICH IS THE ONE THING THE BENCH MAY NOT MEASURE.**
+
+`SD_bus_capture -D ARM_AT_BUSY_RELEASE` reads the four **100 Ω mirror wires**
+(`P58→P50 P59→P51 P60→P52 P61→P53`) — confirmed from the instrument's own header, so the dependency
+is established rather than assumed. The record has that harness **`asserted:` Stephen 2026-08-31**
+and ⛔ **`verified:` NEVER** — no continuity arm has ever driven it.
+
+⛔ **It is a ONE-ATTEMPT arm that WRITES to the card.** Spending it on an unconfirmed fixture is
+exactly what the *always ask for fixtures* rule exists to prevent, so Stephen has been asked to
+confirm the harness before it runs. **Not deferred — waiting on an actuation-owner.**
+
+## 5. RIG AND CARD
+
+Card `$0000_0F14`, identity **verified by instrument this round**. Board POWERED on the 21:58:18Z
+cycle. Fixtures untouched by the bench; every `unknown:` stays `unknown:`. The cosmetic FSInfo
+free-count repair remains outstanding and untaken. **No format performed all session.**
+
+## 6. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. ⭐⭐ **`fatchain`'s SETUP now HANGS rather than returning.** A hang in a fixture-build write path,
+   with the worker cog launched and the caller wedged at a stable depth, is a different and probably
+   more serious item than the short-write question that was being classified. **Does it re-enter the
+   ranked list differently now?**
+2. ⭐ **Is the depth-225 plateau enough to name the call?** The bench has the number and the guard
+   state but cannot map 225 longs to a call site from outside; that is a source reading.
+3. ⚠ **Output loss now reaches a 3-second read-only identify.** Any artifact from this rig whose
+   conclusion rests on a line being *absent* is unsafe, including past ones.
