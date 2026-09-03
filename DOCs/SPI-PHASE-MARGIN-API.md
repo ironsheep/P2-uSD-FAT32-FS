@@ -71,7 +71,7 @@ Returns the current SPI half-period in sysclks (the value the SCK `P_TRANSITION`
 
 Set the signed integer offset added to `spi_period` (= hp) when computing the streamer's `align_delay` (the `WAITX` count before `XINIT`).
 
-- **Default +5** (changed from 0 in v1.7.1). Chosen from measurement, not prediction: five independent passing-band sweeps — two card families, both sockets, three frequencies — **all centred on +5**. The narrowest measured band was `[+1..+9]` at 35 MHz. The old default of 0 sat on or outside the lower edge at elevated frequencies.
+- **Default +5** (changed from 0 in v1.8.0). Chosen from measurement, not prediction: five independent passing-band sweeps — two card families, both sockets, three frequencies — **all centred on +5**. The narrowest measured band was `[+1..+9]` at 35 MHz. The old default of 0 sat on or outside the lower edge at elevated frequencies.
 - **Corroborated by `p2kbArchIoPinTiming`:** the host-side I/O ring round trip is 5-6 sysclks (smart-pin output 1.5-3 + registered input 3-4), predicting an optimum at +5 to +7. The measurement landed inside the prediction.
 - **The hp=4 floor cell is exempt** — positive offsets are withheld there and the historical `align_delay = hp` applies instead. See `debugGetEffectiveAlignDelay` below for why.
 - **Floor:** `align_delay` is clamped to ≥ 2 (cog needs 2 sysclks to execute `WAITX` before `XINIT`).
@@ -83,7 +83,7 @@ Affects ONLY streamer-driven 512-byte sector transfers (Path B). Does NOT affect
 
 Returns the streamer-DMA `align_delay` value that will be used on the next streamer-driven sector transfer — the shared computation, including the floor-cell rule and the `WAITX` minimum of 2.
 
-**The hp=4 floor-cell rule.** At `spi_period = 4`, positive offsets are *not* applied; that cell keeps the historical `align_delay = hp`. The passing bands were measured at hp 5..7 only, and at hp=4 the default +5 exceeds the whole bit period (`2*hp` = 8 sysclks) — it was measured breaking the CMD6 high-speed verify read. Negative (diagnostic) offsets still apply. hp=4 arises at the 50 MHz high-speed request and at low-sysclk 25 MHz configurations (e.g. 200 MHz sysclk); both keep their long-certified alignment until that cell is characterized.
+**The hp=4 floor-cell rule.** At `spi_period = 4`, positive offsets are *not* applied; that cell keeps the historical `align_delay = hp`. The passing bands were measured at hp 5..7 only, and at hp=4 the default +5 exceeds the whole bit period (`2*hp` = 8 sysclks) — it was measured breaking the CMD6 high-speed verify read. Negative (diagnostic) offsets still apply. hp=4 arises at the 50 MHz high-speed request and at low-sysclk 25 MHz configurations (e.g. 200 MHz sysclk); both keep their long-certified alignment, and round 12d has since characterized that cell in the state it actually ships in -- see immediately below.
 
 > **The floor-cell rule is load-bearing, and measurement proved it (2026-08-19).**
 > An earlier sweep found a band of `[+2..+8]` centred +5 at hp=4 and was read as
@@ -120,7 +120,7 @@ Returns the configured `tx_align_delay` value (before the use-site floor clamp).
 
 ---
 
-## Guard-lifting APIs (v1.7.1)
+## Guard-lifting APIs (v1.8.0)
 
 Two production guards exist because measurement found real hazards behind them.
 Both can be lifted — but only by a characterization tool that knows what it is
@@ -153,7 +153,7 @@ effective `align_delay`, so a sweep there returns a flat, meaningless grid. Pass
 zero to lift the rule and actually measure the band.
 
 Disabling it re-enables the configuration that broke the CMD6 high-speed verify
-read during v1.7.1 certification. That is the intent — a sweep is looking for
+read during v1.8.0 certification. That is the intent — a sweep is looking for
 where the edges are — but nothing outside a characterization run belongs here.
 
 ---
@@ -214,7 +214,7 @@ At default settings (consumer does NOT export `SD_INCLUDE_DEBUG`, or does export
 - Path B reads: `align_delay = spi_period + 5` (offset=+5, the measured band centre) — **except at hp=4**, where the floor-cell rule keeps `align_delay = spi_period`
 - Path B writes: `tx_align_delay = 4` — **characterized, not a floor value.** See below.
 
-These defaults are validated against the regression suite (530/530 at 350 MHz sysclk on the certification card, and 532/532 on a second 119GB / 64-sectors-per-cluster geometry). Note that the read offset default changed in v1.7.1 from 0 to +5, so byte-on-the-wire output is **no longer identical** to pre-Phase-2/3 behaviour — that equivalence was a v1.7.0 property, deliberately given up in exchange for centring the read alignment on its measured band. The production driver does not expose any tunable surface for these — the right values are hardcoded internally.
+These defaults are validated against the regression suite (530/530 at 350 MHz sysclk on the certification card, and 532/532 on a second 119GB / 64-sectors-per-cluster geometry). <!-- doc-count: historical --> Those two figures are the rosters AS THEY STOOD AT THAT CERTIFICATION and are deliberately not renumbered as the suite grows: they record what validated these defaults, not the current inventory. Re-running a larger suite does not change what the smaller one proved, and rewriting the number would claim a validation that never happened. Note that the read offset default changed in v1.8.0 from 0 to +5, so byte-on-the-wire output is **no longer identical** to pre-Phase-2/3 behaviour — that equivalence was a v1.7.0 property, deliberately given up in exchange for centring the read alignment on its measured band. The production driver does not expose any tunable surface for these — the right values are hardcoded internally.
 
 ### The write-path pad was characterized on the bench (v1.7.0, 2026-08-11)
 
@@ -241,7 +241,7 @@ five cards revised it in three ways that matter:
   another.
 
 **Why that is not a shipped defect:** hp=5 is above the SD SPI-mode ceiling, and
-since v1.7.1 the production speed bound makes it unreachable — a user cannot
+since v1.8.0 the production speed bound makes it unreachable — a user cannot
 arrive there without `debugSetOverspeedAllowed()`. Any future change that raises
 production SPI speed **must re-derive this pad for its hp** before shipping.
 

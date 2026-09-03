@@ -549,7 +549,7 @@ reset, and appeared most readily on marginal or counterfeit silicon. Mainstream
 cards were not observed to wedge — but the exposure is a property of the board's
 pin sharing, not of any particular card.
 
-**The production speed bound (v1.7.1).** User `setSPISpeed()` requests are clamped
+**The production speed bound (v1.8.0).** User `setSPISpeed()` requests are clamped
 at the card's declared `TRAN_SPEED`, itself capped at the SD SPI-mode 25 MHz — and
 lifted to 50 MHz only while verified CMD6 high-speed mode is active. Internal speed
 changes (the 400 kHz init, `setOptimalSpeed()`, the high-speed path) are unaffected.
@@ -637,7 +637,7 @@ Invariance is not merely argued — it was **measured on 2026-08-13**: sweeping 
 
 ### Receive Alignment and Socket Timing
 
-The read path's `align_delay` (the `WAITX` phase pad in the streamer read block above, computed as `hp` plus an offset that defaults to **+5** since v1.7.1) has the same character as `tx_align_delay`: it selects where, within the bit cell, the streamer samples MISO. A 2026-08-17 bench characterization campaign measured its passing band directly and produced three facts a reader of this driver should know.
+The read path's `align_delay` (the `WAITX` phase pad in the streamer read block above, computed as `hp` plus an offset that defaults to **+5** since v1.8.0) has the same character as `tx_align_delay`: it selects where, within the bit cell, the streamer samples MISO. A 2026-08-17 bench characterization campaign measured its passing band directly and produced three facts a reader of this driver should know.
 
 **The requirement rises with SPI frequency and with wiring delay.** The passing band's lower edge follows `align_delay ≥ hp + k`, where k grows as the SPI clock rises, because the card's clock-to-output delay (t_ODLY) plus the round-trip wire time consumes a growing fraction of the shrinking bit cell. When `align_delay` falls below the band, the streamer captures each bit one position early and the entire 512-byte payload arrives as a **one-bit right shift** — confirmed byte-for-byte on the bench (`$C1` stored, `$E0` received, uniformly across a whole sector). Slow-launching silicon (measured on a counterfeit-class SDSC card) exits the band at lower frequencies than mainstream cards; every card measured to date is inside the band at the production 25 MHz default.
 
@@ -646,7 +646,7 @@ The read path's `align_delay` (the `WAITX` phase pad in the streamer read block 
 sweeps — two card families, both sockets, three frequencies — all centred on **+5**,
 and a later survey across four further controller families (SanDisk, Samsung,
 Longsys, Phison) found every one of them centred there too. The offset default moved
-to +5 in v1.7.1. One exception is carried: at hp=4 the positive offset is withheld,
+to +5 in v1.8.0. One exception is carried: at hp=4 the positive offset is withheld,
 because +5 exceeds the whole bit period there and that cell's band has not been
 characterized in the card state where it actually occurs.
 
