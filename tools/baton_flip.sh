@@ -49,6 +49,8 @@ DOING="${3:?}"
 GIT_TOPLEVEL="$(cd "$(dirname "$0")/.." && pwd)"
 
 SCOPE="src/ diagnostic-tests/"
+# The live run sheet, for the plan-item precondition below.
+SHEET_FOR_PLAN="$(cd "$(dirname "$0")/.." && pwd)/DOCs/Plans/ROUND-16-RUN-SHEET.md"
 CENTRAL="$HOME/.claude/skills/dual-agent-handoff/references/baton-flip.sh"
 
 [ -x "$CENTRAL" ] || {
@@ -88,6 +90,42 @@ echo "  buildable : $sha_buildable"
 echo "  repo HEAD : $sha_head"
 echo "  driver    : $sha_driver"
 echo "  roster    : $sha_roster"
+
+# --- THIRD LOCAL PRECONDITION: the sheet must say what plan item this crossing carries ---
+#
+# ⭐ THE FLIP IS THE ONLY MOMENT THE QUESTION CAN STILL CHANGE THE ANSWER. After it, the
+# bench's next hours are allocated and the plan either got some of them or did not.
+#
+# WHY IT IS HERE AND NOT IN A COMMENT SOMEWHERE. On 2026-09-03 five consecutive crossings
+# carried ~25 hardware runs and advanced ZERO of the four-wire campaign tasks; not one
+# crossing named a plan item, and nobody noticed until Stephen asked why the plan was not
+# closing. Every standing rule in this project pushes work TOWARD findings -- three
+# dispositions at discovery, you-touched-it-you-own-it, no defect ships silently, and a WIP
+# cap whose verdict literally says "the session opens with burn-down, NOT new work". Nothing
+# pushed back. This is the push-back.
+#
+# ⛔ IT REFUSES ON SILENCE, NEVER ON THE ANSWER. A crossing that legitimately carries no plan
+# work says so and flips: `PLAN ITEM: none -- the sweep is blocked on a gate I broke`. What
+# it may not do is not answer. That is the same shape as the punch list refusing an item with
+# no STATUS line, and for the same reason -- an unanswered question is how five of them went
+# by. Blocking a flip outright would be worse than the disease: an idle bench costs more than
+# an off-plan sheet.
+if [ -f "$SHEET_FOR_PLAN" ]; then
+    if ! grep -qE '^\*?\*?PLAN ITEM:' "$SHEET_FOR_PLAN"; then
+        echo "" >&2
+        echo "REFUSING TO FLIP -- the run sheet names no PLAN ITEM for this crossing." >&2
+        echo "" >&2
+        echo "  Add one line to the live run-order block:" >&2
+        echo "    PLAN ITEM: #133 -- the align sweep the four-wire campaign is waiting on" >&2
+        echo "  or, if this crossing genuinely carries none:" >&2
+        echo "    PLAN ITEM: none -- <why>" >&2
+        echo "" >&2
+        echo "  The reason on a 'none' is mandatory. Five crossings went by without this" >&2
+        echo "  question being asked, and the plan did not move in any of them." >&2
+        exit 1
+    fi
+    printf 'plan item  : %s\n' "$(grep -hE '^\*?\*?PLAN ITEM:' "$SHEET_FOR_PLAN" | head -1 | sed 's/^\**PLAN ITEM:[[:space:]]*//')"
+fi
 
 # Central owns the decision. It re-checks clean+staged and execs `baton.sh hold`;
 # if it refuses, the banner above is informational and the exit code is central's.
