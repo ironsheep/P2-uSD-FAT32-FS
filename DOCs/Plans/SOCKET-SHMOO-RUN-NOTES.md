@@ -26842,3 +26842,147 @@ activity. Card `$0000_0F14` remains seated, EDGE socket, identity verified 01:48
    *supposed* to carry the card's code and which the general one?
 3. Does the answer to 1 put any earlier `count=N, Pass: N` result in this campaign in question —
    RUN A's Test #5 in particular?
+
+---
+
+# ROUND 48 — session 143, bench. ⭐⭐ CROSSING 2 COMPLETE: **ALL SIX RUNS GREEN, INCLUDING THE TWO THAT WERE PRE-REGISTERED RED.**
+
+**Card** Gigastone Camera Plus 64GB VIOLET, PSN `$0000_0F14`, **EDGE** socket.
+**Identity verified by instrument this session** — `SD_card_identify` @ 2026-09-03T19:04:11Z,
+log `tools/logs/SD_card_identify_260903-130343.log`. Matches the record exactly; it is the PSN the
+standing format grant is roster-closed on, so RUN A-2's formattable-card precondition rests on a
+measurement taken this session rather than on last night's record.
+
+**Scoped SHA `96345a7` throughout — the gate printed exactly the line the sheet demanded.** Driver
+and roster also `96345a7`; repo HEAD `8919a5a` is `tools/check_error_handling.sh` only, outside the
+scope. Scoped tree clean all session; only `TEMP-NO-COMMIT/` untracked. **No source was edited at
+any point.**
+
+**Board** ONE power cycle, asserted by Stephen 2026-09-03T19:06:41Z, verbatim "cycled". All six runs
+ran on that single cycle. **#167 did not strike** — six consecutive runs, every one reaching its own
+summary and `END_SESSION`, no truncation, no silence, no sanitized bytes.
+
+## 1. THE ORDER AS RUN
+
+| run | suite | verdict | elapsed |
+|---|---|---|---|
+| B-2 | `error_injection` -t 180 | ✅ **39/39** | 39 s |
+| C | `async` -t 120 | ✅ **13/13** | ~4 s |
+| D | `crc_validation` -t 120 | ✅ **31/31** | ~4 s |
+| A-2 | `guard_limb` -t 120 | ✅ **36/36** | ~4 s |
+| E | `multicog` -t 300 | ⭐ **16/16** — *pre-registered RED* | **2.2 s** |
+| F | `stress` -t 300 | ⭐ **5/5** — *pre-registered RED* | ~3 s |
+
+## 2. RUN B-2 — THE CROSSING'S OWN TARGET. ALL FIVE CHECKS PASS, MECHANICALLY VERIFIED.
+
+⛔ **`-7` DOES NOT APPEAR ANYWHERE IN THE LOG.** `grep -c -- '-7'` over the whole artifact returns
+**0**. The sheet's §4.1 stop ("a `-7` on any write-reporting surface is a third site of the same
+shape") **does not fire**. There is no third site.
+
+1. **Test 26 — the `:6869` fix.** Passes, `[exec=3 decl=3]`. Source declares three sub-checks, two of
+   which pin `E_WRITE_REJECTED`: `bytesWritten` and `handleError`. Both pass, so the two surfaces
+   that disagreed inside one call now agree. ⚠ Test 26 prints no raw diagnostic line, so this rests
+   on assertions against a named constant plus visible operands — not on a printed pair.
+2. **Tests 30 and 37 — the `:7106` fix.** Both pass. **37 prints its raw values**:
+   `[sticky] wrote=512 errCount=1 close=-5`. `lastFlushError()` and `closeFileHandle()` now agree.
+3. **Test 7 still `-5`** and printed raw: `result=-5 diagResult=3 diagSector=61_069_312`. Unmoved,
+   as required.
+4. **Read side `-4` at test 3, exactly once in the whole log** — `result=-4 mismatches 0->3
+   retries 0->2`. Verified by whole-file grep, not by a window.
+5. ⭐ **Accounting reconciles completely.** 38 sub-check records, **0 lacking `[exec= decl=]`**, and
+   **0 mismatches** against `exec == decl × count`. The §4.4 condition does not recur. The `31 vs 2`
+   shortfall of ROUND 47 **did not reproduce**, and the instrument that would have made it
+   diagnosable was armed and silent.
+
+⚠ **One test carries no sub-record at all: #5, "Injected read failure left the sector content
+untouched."** It uses single-value evaluation, not sub-checks — normal, and noted only so a future
+reader does not read its absence as the vacuous-pass trap.
+
+## 3. RUN A-2 — Q3'S DEPENDENCY IS DISCHARGED FROM THE ARTIFACT.
+
+Test 5 now prints the raw triple the bench asked for:
+
+```
+* Test #5: writeSectorsRaw(0, 1, ...) while mounted is refused
+  [multiblock floor] written=0 error=-27 refusedBefore=1
+```
+
+`-27` is **`E_METADATA_PROTECTED`** (`micro_sd_fat32_fs.spin2:370`) — the refusal of a RAW write
+below a mounted volume's boot sector. `written=0` and `refusedBefore=1` say the refusal happened
+**before anything reached the card**. The result no longer rests on a bare `count=N, Pass: N`.
+**Q3 answered: a dependency, and it is now paid.**
+
+## 4. ⭐⭐ RUNS E AND F — THE PRE-REGISTERED RED DID NOT HAPPEN. READ THIS CAREFULLY.
+
+**`multicog` on 2026-09-01 (`SD_RT_multicog_tests_260901-175857.log`):** every test completed within
+**2.7 s**, then printed `Multi-Cog Safety Tests Complete` **TWICE** — the ROUND 40/42 tail
+re-execution — and the suite cog never emitted `END_SESSION`. The monitor ticked
+`SUITE STACK: depth=1_024` from **t=5 s** through t=295 s until the harness timed out.
+
+⛔ **AND THE OLD INSTRUMENT NEVER SAW THE EVENT.** The only depth value appearing anywhere in that
+log is `1_024` — `grep -o 'depth=[0-9_]*' | sort -u` returns exactly one value. **There is no
+pre-event reading in the record at all**, which is precisely what open question 8 said. So the
+"jump from ~73 to 1_024" has never been observed; the first tick always landed after the fact.
+
+**`multicog` today:** `t=0s depth=2 guard=intact`, then `GROUP STACK` at every test-group boundary
+reading **51, 74, 74, 74, 74, 74 — every one `guard=intact`** — final watermark **74 of 1_024**.
+`Multi-Cog Safety Tests Complete` appears **once**. No duplicate test-number headers. New test #14
+`mailbox handshake stayed synchronised` reports **`mailbox desyncs: 0`**. 16/16 in 2.2 s.
+
+**`stress` on 2026-09-01:** test 2 failed `ERROR: Could not open STRESS_W.TXT for read: -7`, three
+`-> FAIL` records, harness timeout. **Today:** test 2 passes and the liveness discriminator prints:
+
+```
+WRITER STATE AT READBACK: status 2 cog -1 (no writer cog)
+MAILBOX AT READBACK: in-flight cog -1 desyncs 0
+```
+
+### ⛔⛔ WHAT THIS DOES **NOT** ESTABLISH — three limits, stated before anyone reads a fix into it
+
+1. ⛔ **OPEN QUESTIONS 7, 8 AND 10 ARE NOT CLOSED. Every one of their discriminators requires the
+   failure to OCCUR.** Candidate A's signature is *a depth jump at a named group boundary*;
+   candidate B's is *a sequence/caller mismatch on the first command after a `waitForWorkers`
+   TIMEOUT*. **No TIMEOUT occurred and no jump occurred, so neither candidate was discriminated.**
+   This is *"the event did not happen"*, **not** *"A false, B false"*. The sheet's own rule — *do not
+   decide between them from a single signature* — applies with more force when there is no signature.
+2. ⛔ **THE GREEN CANNOT BE ATTRIBUTED TO THE DRIVER FROM THIS ARTIFACT.** `548cf0e` ("The mailbox
+   has no owner, so a reaped caller leaves it writable") changed **the driver (+234 lines) AND
+   `multicog` AND `stress` AND `guard_limb` AND `isp_rt_utilities` in one commit.** Both suites moved
+   with the driver they test. This is exactly the overlay's *A RED ARM IS A FUNCTION OF THE DRIVER
+   **AND** THE TESTS* — the bench cannot separate them from the outside, and does not guess.
+   `548cf0e` is the obvious candidate on its subject matter alone; that is a reading of its title,
+   not a measurement.
+3. ⚠ **`stress` test 2's data-correctness item is UNTESTED, not cleared.** The 20-bytes-of-3_200
+   short write did not recur, so the writer-cog liveness line — the discriminator open question 10
+   was built for — **has one clean observation and zero failing ones**. `cog -1` at readback says the
+   writer had already finished; it says nothing about a run where it has not.
+
+⭐ **The honest one-line summary: the instruments open questions 7, 8 and 10 were waiting for are now
+in the tree, armed, and reported nothing, because the failure they were built to catch did not
+occur on this SHA.**
+
+## 5. RIG AND CARD
+
+**Card healthy and unchanged.** All six runs reached their own summary and `END_SESSION`; `stop()`
+unmounted cleanly every time; no wedge, no hang, no retry storm. Nothing written outside ordinary
+test activity. ⭐ **No format was performed — the standing format grant went UNUSED again.**
+Worker stack watermarks across the block: **135, 135, 135, 138, 156 of 192** — `crc_validation`'s
+**156** is the session high and the highest this campaign has recorded (the sheet last carried 138,
+and 153 before that). Guard `intact` on every reading in every suite. Not a stop; recorded because
+it is 36 longs of headroom and it moved.
+
+**Fixtures untouched all session.** Every `unknown:` field stays unknown. No wiring was requested,
+asserted or verified. The 100 Ω P61→P57 jumper stays `unknown:` — no step on this sheet needed SCK
+observability.
+
+## 6. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. `548cf0e` changed the driver and three suites together. **Is there a way to separate them that
+   does not require the bench to reconstruct a mixed tree?** (The bench will not do that — it stages
+   into the shared index and produces a binary matching no commit.) A driver-only or suite-only arm
+   would have to be authored as a real commit.
+2. Given E and F now pass, **is the full regression sweep the next thing?** The sheet itself says it
+   comes after A–F and to *"ask for it when A–D are green"* — A–D are green and so are E and F.
+   ⭐ The bench is naming what the sheet already sequenced, not nominating work.
+3. `crc_validation` peaked the worker stack at **156 of 192**. **Is that inside the intended margin**,
+   or does the guard want re-sizing before a certification run?
