@@ -27514,3 +27514,94 @@ runs deep. Fixtures untouched; every `unknown:` stays `unknown:`. No format perf
 3. **Should the FSInfo free-count repair be taken?** It is one cosmetic count, it predates this round
    (the sweep's own closing audit was 23/23 with the sweep's reformats), and the bench will not run
    `fsck` unasked.
+
+---
+
+# ROUND 54 — session 143, bench. ⛔⛔ RUN K: **THE SETUP FAILURE DID NOT REPRODUCE — AND A `debug()` WAS ADDED TO THE FAILING PATH. WE HAVE SEEN THIS EXACT SHAPE ONCE ALREADY TODAY.**
+
+**Power cycle #4 asserted by Stephen 2026-09-03T21:58:18Z, verbatim "cycled".** RUN K at **+27 s**,
+position 1. Card `$0000_0F14` EDGE, SHA `1c9aab8`, `-t 120`, sheet's command verbatim.
+
+## 1. THE RESULT — AND THERE IS NOTHING TO CLASSIFY
+
+**Position 1: `fatchain` PASSED 2 of 2.** The line the sheet asked for verbatim:
+
+```
+SETUP: ok=-1 firstFailureCode=0 secPerClus=64
+```
+
+`ok=-1` is **TRUE** — the setup **succeeded**. `firstFailureCode=0` because **nothing failed**.
+
+⛔ **So RUN K cannot answer the question it was built for.** The classification was to hang on
+`firstFailureCode`: 0-511 means a short write and preempts the ranked list; negative means a
+create/open failure and does not. **Neither happened. The failure is simply not there.**
+⭐ **`fatchain`'s data-correctness classification remains OPEN and is now harder to obtain than
+before**, because the failing condition no longer occurs.
+
+**Confirming re-run (§4.1, one repeat), position 2: COLLAPSE at Test #2** — hung, timed out, zero
+high-bit bytes. ⭐ **But Test #1 passed again first, with the identical `SETUP: ok=-1
+firstFailureCode=0`.** So the SETUP step is **2 for 2 GOOD** on this SHA.
+
+## 2. ⛔⛔ I MUST QUALIFY MY OWN ROUND 52 FINDING
+
+ROUND 52 reported *"`fatchain` — REAL DEFECT, 3 for 3"*. That stands **only for `8c8b30d`'s
+`fatchain`**. The suite moved in `1c9aab8`, and on the new suite the SETUP failure is **0 for 2**.
+
+| SHA | suite state | SETUP result |
+|---|---|---|
+| `8c8b30d` | before diagnostics | **FAILED 3 of 3** — sweep, warm standalone, cold standalone |
+| `1c9aab8` | **SETUP diagnostics added** | **SUCCEEDED 2 of 2** — position 1 and position 2 |
+
+⚠ **This is the overlay's own rule biting a third time: a red arm is a function of the driver AND
+the tests.** I labelled a reproducible failure a "real defect" in ROUND 52 and the container had
+already corrected the same over-labelling on `recovery`. **Reproducible on one binary is not a
+defect in the driver**, and I have now made that error once and had it corrected once.
+
+## 3. ⭐⭐ THE PATTERN THIS CAMPAIGN HAS ALREADY BEEN BURNED BY, HAPPENING AGAIN
+
+**Crossing 4 established:** `548cf0e` added a `debug()` and a failing suite went green; the container
+withdrew the attribution because *the experiment could not distinguish a fixed driver from a
+perturbed race.* ROUND 49 then showed that particular line never executed, so it could not have
+perturbed anything.
+
+⛔⛔ **This one is not like that, and it is worse.** `1c9aab8` added a `debug()` **to the SETUP path
+itself** — and **it executes**, because we are reading its output. At 2 Mbaud a `debug()` with three
+formatted values is a **real delay placed inside the exact step that was failing**, and the step
+stopped failing on the first SHA that carried it.
+
+⭐ **Stated precisely, and NOT as a mechanism:** the bench cannot distinguish (a) `fatchain`'s SETUP
+failure being intermittent all along and absent in these two runs, from (b) the diagnostic's own
+emission changing the timing of the step it measures. **Those are exactly the two readings the
+container itself refused to choose between last crossing**, and the same refusal applies here.
+
+⚠ **What would separate them is not the bench's to author.** It needs the SETUP failure observed
+*with* the diagnostic present — i.e. more runs, or the values recorded without emitting inside the
+step.
+
+## 4. AND `fatchain` IS NOW ALSO IN THE COLLAPSE POPULATION
+
+Position 2 collapsed at Test #2. Across the session `fatchain` has produced: 1p/1f ×3 (old SHA),
+2p/0f (new SHA, position 1), collapse (new SHA, position 2). ⛔ **The sheet's RUN K stop rule was
+"a collapse in RUN K is a stop for that unit — re-cycle and take position 1 once more."** The
+collapse occurred on the **confirming re-run at position 2**, not on RUN K's position-1 run, which
+completed and gave its answer. ⭐ **So the stop is not triggered as written**, and the bench did not
+spend another of Stephen's cycles on it. Recorded rather than assumed.
+
+## 5. RIG AND CARD
+
+Card `$0000_0F14` EDGE, audited sound at 21:56Z (23/23), unchanged since; the cosmetic FSInfo
+free-count repair is **still outstanding and still not taken**. Board POWERED on the 21:58:18Z cycle,
+two runs deep. **FOUR power cycles this session, all asserted by Stephen.** Fixtures untouched; every
+`unknown:` stays `unknown:`. No format performed all session — the standing grant went **UNUSED**.
+
+## 6. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. ⭐⭐ **Is the SETUP diagnostic itself now a suspect?** It executes, it sits in the failing step, and
+   the failure vanished on the SHA that introduced it. The bench is not claiming it caused anything —
+   but this is the second time in one day that adding an emission to a failing path preceded the
+   failure disappearing, and the first time the added line actually runs.
+2. ⭐ **How should `fatchain`'s data-correctness classification be carried now?** It was provisionally
+   data-correctness *pending `firstFailureCode`*. The artifact now says `ok`, so the pending
+   condition cannot be met by re-running the current suite.
+3. **Does `fatchain` joining the collapse population change its priority?** It collapsed at position 2
+   on a board cycled 90 seconds earlier, which is the same class as RUN J's six.
