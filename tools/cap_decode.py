@@ -61,6 +61,7 @@ Run:  python3 tools/cap_decode.py capture.cap
 
 import argparse
 import binascii
+import bisect
 import json
 import os
 import sys
@@ -343,18 +344,30 @@ class ClockedByte(object):
                 "regime": self.regime, "marginal": self.marginal}
 
 
-def clocked_bytes(capture, envelope):
+def clocked_bytes(capture, envelope, rises=None):
     """Sample MOSI and MISO on every SCK rise inside `envelope`, group by eight.
 
     Returns (bytes, leftover_clocks). `leftover_clocks` is the clock count that
     did not complete a byte -- a non-zero value means the envelope's clock total
     is not a multiple of 8, which is the framing residue that convicts an index
     error.
+
+    `rises` is the whole capture's SCK rise list, and the caller passes it in so it is
+    computed ONCE. Finding it here meant re-walking all 229_376 samples for every envelope,
+    which is invisible on a real capture -- a handful of envelopes -- and quadratic on a
+    buffer that is not a bus capture at all. See deselected_clock_runs for the same fix and
+    the capture that exposed both.
     """
     samples = capture.samples
     chan = capture.chan
-    rises, _ = signal_edges(samples, chan.sck)
-    inside = [r for r in rises if envelope.contains(r)]
+    if rises is None:
+        rises, _ = signal_edges(samples, chan.sck)
+    lo = bisect.bisect_left(rises, envelope.cs_fall)
+    if envelope.cs_rise is None:
+        hi = len(rises)
+    else:
+        hi = bisect.bisect_left(rises, envelope.cs_rise)
+    inside = rises[lo:hi]
 
     hp = capture.hp or 0
     out = []
@@ -379,7 +392,7 @@ def clocked_bytes(capture, envelope):
     return out, len(inside) % 8
 
 
-def deselected_clock_runs(capture, envelopes):
+def deselected_clock_runs(capture, envelopes, rises=None):
     """SCK rises that happened while CS was HIGH.
 
     These are real and this driver issues them deliberately -- a priming byte
@@ -387,8 +400,22 @@ def deselected_clock_runs(capture, envelopes):
     them into a transaction would mis-frame every byte after them, so they are
     counted separately and named.
     """
-    rises, _ = signal_edges(capture.samples, capture.chan.sck)
-    outside = [r for r in rises if not any(e.contains(r) for e in envelopes)]
+    if rises is None:
+        rises, _ = signal_edges(capture.samples, capture.chan.sck)
+    # LINEAR, NOT QUADRATIC. This was `any(e.contains(r) for e in envelopes)` per rise,
+    # which is fine on a real capture -- a handful of CS windows -- and pathological on a
+    # buffer that is not a bus capture at all. The CERT_EXPORT arm exports a synthetic LCG
+    # buffer, so every bit looks like noise: tens of thousands of "SCK rises" against tens
+    # of thousands of "CS windows", and the product ran past 90 s. That is what made
+    # SD_bus_capture_260831-222538 read as UNMEASURABLE. CS windows are non-overlapping and
+    # already in sample order, so the enclosing one can be found by bisection instead.
+    ordered = sorted(envelopes, key=lambda e: e.cs_fall)
+    falls = [e.cs_fall for e in ordered]
+    outside = []
+    for rise in rises:
+        pos = bisect.bisect_right(falls, rise) - 1
+        if pos < 0 or not ordered[pos].contains(rise):
+            outside.append(rise)
     runs = []
     for rise in outside:
         if runs and rise - runs[-1][-1] <= 4 * (capture.hp or 1):
@@ -736,11 +763,12 @@ class DecodeResult(object):
 def decode(capture):
     envelopes = cs_envelopes(capture)
     result = DecodeResult(capture)
-    result.deselected_runs = deselected_clock_runs(capture, envelopes)
+    sck_rises, _ = signal_edges(capture.samples, capture.chan.sck)
+    result.deselected_runs = deselected_clock_runs(capture, envelopes, sck_rises)
     if not envelopes:
         result.notes.append("CS never asserted anywhere in this capture")
     for envelope in envelopes:
-        byte_list, leftover = clocked_bytes(capture, envelope)
+        byte_list, leftover = clocked_bytes(capture, envelope, sck_rises)
         transaction = Transaction(envelope, byte_list, leftover)
         # *** FRAME FIRST, THEN JUDGE. ***
         #
