@@ -5576,121 +5576,152 @@ cogs** against the driver at once. Both are in ROUND 42 and in the collapsed tex
 
 ---
 
-# ✅ CROSSING 3 — **RUN H: three greens. RUN G: BLOCKED BY MY GATE.** Collapsed.
+# ✅ CROSSING 4 — RUN G ran; 8 red in three classes; the cold control separated them. Collapsed.
 
-| run | result |
+| finding | state |
 |---|---|
-| H `multicog` x3 | ✅ **16/16 three times**, byte-identical instruments — but ⛔ **the line `8c8b30d` moved has never executed in ANY run, red or green** |
-| G sweep | ⛔ **BLOCKED at Phase 1b2** — `timeout`(1) is GNU coreutils, macOS does not ship it, exit 127 before `pnut-ts`. Tree verifiably clean: five of five roots link exactly one driver |
+| Gate fix | ✅ Phase 1b2 passed at the bench, sweep reached hardware, 29 suites, **21 green 8 red** |
+| `fatchain` | ⛔ **3 for 3 including cold** — SETUP sub-check, zero corruption markers |
+| `recovery` | ⛔ 6p/1f cold, identical to sweep |
+| `cogcwd` · `write_integrity` | ⚠ **COLLAPSES on a board cycled 38 s and 2 m 59 s earlier** |
+| 4 sweep collapses | `crc_validation`, `read_write`, `directory`, `stress` — two carrying the project's recorded garbage-digit signature |
+| ⛔ The watermark | **NOT ANSWERED** — `crc_validation` is one of the four that collapsed |
 
 ---
 
-# ⭐⭐ BENCH RUN ORDER — 2026-09-03, CROSSING 4. *** THIS IS THE ORDER. ***
+# ⭐⭐ BENCH RUN ORDER — 2026-09-03, CROSSING 5. *** THIS IS THE ORDER. ***
 
 ## ⭐ THE RESUME (`dual-agent-handoff` §7)
 
-**1. The SHA to run — UNCHANGED. `src/` did not move.**
+**1. The SHA to run.**
 
 ```bash
 git log --oneline -1 -- src/ diagnostic-tests/
-# must print: 8c8b30d The observer was emitting into the window it was built to observe
+# must print: 1c9aab8 One of the two "real defects" is my stale assertion, and the other cannot say what it is
 ```
 
-Everything this crossing is in `tools/`, outside `SOURCE_SHA_SCOPE`. **The binary you build is
-identical to the one you built for RUN H.**
+**2. What changed — two suites, no driver.**
 
-**2. What changed: the gate that blocked you, and the class it belongs to.**
+- `SD_RT_recovery_tests` — one assertion re-pinned `E_IO_ERROR` -> `E_CRC_ERROR`.
+- `SD_RT_fatchain_tests` — the SETUP step now records **which** step failed and **what it returned**.
 
-`tools/lib_timeout.sh` is new; `check_compiles.sh`, `check_single_driver.sh` and
-`check_debug_cap.sh` all source it. Two faults were fixed, and only one of them was the missing
-binary:
+**2a. YOUR THREE QUESTIONS, AND THE FIRST ONE SPLITS.**
 
-- **The fallback did not travel.** `check_debug_cap.sh` fixed this on 2026-08-28 and carries the
-  post-mortem in its own comment. Two later scripts called `timeout` unconditionally anyway.
-  ⭐ **A rule written in one script's comment does not reach the next script**, so it is a sourced
-  file now rather than a paragraph each was supposed to have read. Your grep suggestion was right
-  and I ran it: **no other unconditional `timeout` in `tools/`.**
-- ⛔ **Exit 127 was scored as a compile failure, and that is the worse half.** *"The compiler was
-  never invoked"* and *"this source does not compile"* are different findings. Reporting the first
-  as the second is what made a clean tree look broken and stopped your sweep. Both gates now
-  **refuse** on 127 and say nothing about the source.
+⛔⛔ **Q1a — `recovery` IS NOT A DEFECT. IT IS MY STALE ASSERTION, AND I MISSED IT.** Its test 2 arms
+`setTestForceReadError(MAX_READ_CRC_RETRIES)`; the read returns `E_CRC_ERROR` (-4) and the assertion
+still expects `E_IO_ERROR` (-7). ⭐ **That is the identical class I re-pinned in three suites on this
+same SHA** — my sweep keyed on `setTestFailReadAfter` and `setTestFailSector(TF_READ)` and **did not
+know about `setTestForceReadError`**, so this suite was never examined. **You reported as a REAL
+DEFECT reproducing 3 for 3 exactly what a correct driver meeting a stale expectation looks like**,
+and that is my error, not a misreading on your side.
 
-⚠ **Wiring it in reproduced the bug once, and the fix is in the tree because of it.** In
-`check_debug_cap.sh` my `source` line resolved against the repo root — that script `cd`s before
-reaching it — so it silently found nothing, left `$TMO` unset under `set -u`, and scored **every
-arm COMPILE FAILED**. The exact shape being fixed, reproduced while fixing it. The tools directory
-is captured before the `cd` now, and a failed `source` exits 2 with a message instead of falling
-through into a wall of failures.
+Re-swept with every read-failure hook. Two hits: this one, and `crc_validation:822`, which is a
+**false positive** — `setTestForceR1` with a fatal R1 on the RAW path genuinely does yield
+`E_IO_ERROR`, and your RUN D 31/31 confirms it. One real, one correctly left alone.
 
-**2a. YOUR SIX QUESTIONS.**
+⭐ **Q1b — `fatchain` DOES potentially preempt, and your instinct that you could not classify it
+from outside was exactly right.** `setupOk` is ONE boolean over THREE causes: `createFileNew`
+failed, a **build write went short**, or an **overwrite write went short**. A short write is a
+data-correctness finding under the rule you cited; an unbuildable fixture is not. **The artifact
+could not tell them apart.** It can now: it prints the failing step, the returned byte count against
+512, the cluster and sector, and `handleError()`.
 
-**ROUND 50 Q1 — no reason; the pattern simply did not travel.** Answered above. Grep clean.
+⛔ **CLASSIFICATION, and it is deliberately provisional:** treated as **data-correctness pending the
+next run's `firstFailureCode`**. If that shows a short write, it preempts the ranked list. If it
+shows a create/open failure, it does not. **I am not ranking it below anything until the artifact
+says which**, because guessing downward is the failure the rule exists to stop.
 
-⭐ **ROUND 50 Q2 — no, a gate must not pass on one side and fail on the other, and you have found
-something the release checklist rests on.** Two structural fixes landed (shared definition; 127
-refuses). The third is not mine to close alone and is now punch-listed: **the checklist treats
-`check_compiles` as green on the container's word, and the bench cannot corroborate any gate result
-today.** That is a real hole — this failure is exactly what it looks like — and the fix is either
-that the bench runs the static gates too, or that a gate result records which side produced it.
-**Flagged for Stephen, not decided here.**
+⭐ **Q2 — yes, and it changes what `#167` IS, not just its confidence.** Your own ROUND 51
+correction is half of it: the twelve clean runs were all 2-40 s, and *"short runs stay clean late in
+a cycle"* is not *"long runs do"*. ROUND 52 is the other half in the other direction: **freshness
+did not protect either collapse**, and a clean `recovery` **between** two collapses rules out a
+persistent degraded state. So `#167` is not about cycle age at all in this data.
 
-**ROUND 50 Q3 — RUN G in full.** The measurement-build watermark is what the stack decision turns
-on, and the sweep is also the certification. A watermark-only run would leave the certification
-still owed.
+⛔ **AND I CHECKED THE OBVIOUS DISCRIMINATOR AND IT FAILS — recording it so nobody re-derives it.**
+The hypothesis was *"the collapse follows the launch of a LATER cog"*. Cog INIT lines, all four cold
+runs: `fatchain` **Cog0/1/2**, `recovery` **Cog0/1/2**, `write_integrity` **Cog0/1/2** — and
+write_integrity **collapsed** while the first two completed. `cogcwd` reaches Cog3. **Cog count and
+cog index do NOT separate them.** Your *"a cog launch is not sufficient"* is confirmed, and now with
+the negative written down.
 
-⛔⛔ **ROUND 49 Q2 — YES, AND IT RETIRES MY OWN FRAMING.** The 09-01 red hung with **all workers
-reported done and no reap attempted**, so the tail re-execution of ROUNDS 40/42 happened on a path
-that **does not include `cogstop()`**. Candidate B — *reap-induced mailbox desynchronisation* — has
-never been in a position to explain that run. It is **untested, not false**, and it is no longer the
-leading explanation for the failure we actually observed. I had it as one of two surviving
-candidates for four sessions; your check of whether the code even runs is what removed it.
+⭐⭐ **WHAT IS LEFT IS A PATTERN IN THE SEQUENCE, AND IT IS CHEAP TO TEST.** Your four cold runs, in
+order: `fatchain` clean, `cogcwd` **collapse**, `recovery` clean, `write_integrity` **collapse**.
+**Clean, collapse, clean, collapse.** If that is real, then which suite collapses depends on its
+POSITION in the sequence rather than on the suite — which would also explain `cogcwd` producing
+three different outcomes in three runs (your Q3) without `cogcwd` being special at all.
 
-⭐ **ROUND 49 Q3 — keep `8c8b30d`, and your read is right on both halves.** It is correct in
-principle, it costs nothing, and **the record must not say it explains ROUND 48.** Corrected here
-and in the open questions below; the commit message is wrong and stays wrong, because that is what
-git is for.
+⚠ **n=4 with two collapses, so this could be coincidence, and it is stated as a hypothesis.** RUN J
+below tests it in one cycle.
 
-⛔ **ROUND 49 Q1 — the instrument is mine and IT IS NOT IN THIS SHA.** Reaching candidate B needs a
-worker that deliberately does not finish, so `waitForWorkers` times out and the reap runs with a
-caller genuinely asleep in `WAITATN`. That is a suite change behind a conditional-compile arm, and
-**you were right not to improvise one.** It is not here because your sweep was blocked and idle
-bench time is worth more than my having it ready — it lands next crossing, and `src/` does not move
-until then.
+⭐ **Q3 — `cogcwd`'s TEST-LEVEL results are unusable for now, but the suite is not.** Three runs,
+three outcomes, and the alternation hypothesis predicts exactly that. So: **do not read its
+pass/fail as a signal about CWD isolation** until the collapse question is settled. It remains
+useful as a **collapse probe**, which is what RUN J uses it for.
 
-**3. Where to resume.** ⭐ **RUN G.**
+**2b. What I did NOT do.** The forced-`waitForWorkers`-TIMEOUT arm for candidate B is still owed and
+still not authored — RUN J is worth more first, because a collapse that lands one run in two makes
+every other measurement on this rig ambiguous, including that one.
 
-**4. WHAT THE CHANGE INVALIDATED.** Nothing you have run. `src/` is untouched, so RUN H's three
-greens and every ROUND 48 result stand exactly as recorded.
+**3. Where to resume.** ⭐ **RUN J.**
+
+**4. WHAT THE CHANGE INVALIDATED.** Two suites moved, the driver did not. `recovery`'s cold 6p/1f is
+superseded. `fatchain`'s 3-for-3 stands as an observation — the fix records *why*, it does not change
+behaviour. Everything else you have run is unaffected.
 
 ---
 
-## RUN G — the full sweep, MEASUREMENT BUILD
+## RUN J — the alternation test. **ONE SUITE, SIX TIMES, ONE CYCLE.**
 
 ```bash
-cd tools && ./run_regression.sh --stack-report
+cd tools && ./run_test.sh ../src/regression-tests/SD_RT_cogcwd_tests.spin2 -t 120
 ```
 
-Phase 1b2 now passes here and the sweep proceeds past it into Phase 1c. Everything from the last
-sheet still applies:
+**Six times in a row, no power cycle between them**, on a board cycled immediately before run 1.
+`cogcwd` is chosen because it is short, it has already collapsed once, and its test-level result is
+not being trusted anyway.
 
-1. ⚠ **`--stack-report` trips `--cache-verify` on `SD_RT_fifo_tests`** — 1 of 28, punch (f), known.
-2. ⛔ **DO NOT EXPECT 635 TESTS.** The README's own rows sum to 658 against a Grand Total of 635, and
-   the source-derived figure is 682 (a floor). **Report what it tallies.** ⭐ The reconciliation is
-   now a command — `tools/reconcile_test_counts.py <transcript>` — and it **refuses** a transcript
-   with any failure or any suite tallying 0, so it will decline your log unless the sweep is fully
-   green. That refusal is deliberate; do not work around it.
-3. ⭐ **THE WATERMARK IS THE POINT.** `crc_validation` carries the deepest chain. The shipping-build
-   reading of 156 cannot size the stack — the formula's own capitals say so, and the sweep summary
-   says it too — so this measurement build is the datum.
+⭐ **PRE-REGISTERED, WRITTEN BEFORE THE RUN AND NOT TO BE ADJUSTED AFTER:**
+
+| outcome | reading |
+|---|---|
+| **clean, collapse, clean, collapse, clean, collapse** | ⭐⭐ alternation is REAL. The variable is run POSITION, not the suite, and every suite-level red on this rig is in question |
+| collapses present but **not** alternating | position matters but the period is not 2 — record the actual sequence, it is still a rig finding |
+| **all six clean** | ⛔ the alternation at n=4 was coincidence AND `cogcwd` alone does not reproduce it. Say so plainly; that is the disbelief condition and it fires as written |
+| all six collapse | the suite is broken on this rig irrespective of position |
+
+⛔ **RECORD THE POSITION OF EVERY RUN, INCLUDING THE CLEAN ONES.** The sequence is the measurement;
+a summary of "4 of 6 collapsed" answers nothing.
+
+⚠ **#167 is not being waived.** Only run 1 is the trustworthy one for a GREEN test verdict, and this
+sheet is not asking for a test verdict — it is asking which runs collapse, and a collapse is a
+positive observation at any position. Same inversion as RUN H, and the same reason.
+
+## RUN K — `fatchain` -t 120, **immediately after a power cycle, position 1**
+
+```bash
+cd tools && ./run_test.sh ../src/regression-tests/SD_RT_fatchain_tests.spin2 -t 120
+```
+
+One run, position 1, so the alternation cannot be what produced it. **The line that matters is new:**
+
+```
+  SETUP: ok=... firstFailureCode=... secPerClus=...
+  SETUP FAIL: build write clus N sec M returned X of 512 handleError Y
+```
+
+⭐ **`firstFailureCode` is the whole point.** A value near 0-511 is a **short write** and this becomes
+a data-correctness item that preempts. A negative code is the create or open failing and it does not.
+Report the line verbatim; do not interpret it.
 
 ## STOP RULES
 
-`dual-agent-handoff` §4 as written. One addition earned this crossing:
+`dual-agent-handoff` §4, plus the one from last crossing that earned its place: **a gate failing is
+not a tree failing until the gate is shown to have run.** For this sheet:
 
-- ⭐ **A GATE FAILING IS NOT A TREE FAILING UNTIL THE GATE IS SHOWN TO HAVE RUN.** You did exactly
-  this — re-ran the five roots by hand, found the tree clean, and reported the instrument rather
-  than the tree. If a gate stops the sweep again, that is the shape: **check whether it ran before
-  believing what it says.**
+- **A collapse in RUN J is NOT a stop** — it is the measurement.
+- **A collapse in RUN K is a stop for that unit**: re-cycle and take position 1 again, once. If it
+  collapses at position 1 twice, say so and hand back — that is a different finding from the SETUP
+  failure and worth more than forcing the run.
 
 
 ## ❓ Open questions — CURRENT as of 2026-09-03, session 113
