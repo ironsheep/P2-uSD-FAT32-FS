@@ -27095,3 +27095,111 @@ zero collapses**, further evidence against one-good-run-per-cycle. Fixtures unto
    re-execution of ROUND 40/42 happened on a path that does not include `cogstop()`.
 3. **Is `8c8b30d` worth keeping?** The bench's read is yes — it is correct in principle and costs
    nothing — but the record should not say it explains ROUND 48, because it cannot.
+
+---
+
+# ROUND 50 — session 143, bench. ⛔⛔ RUN G BLOCKED: **TWO GATES CALL `timeout`(1), WHICH macOS DOES NOT SHIP. THE TREE IS CLEAN; THE INSTRUMENTS ARE NOT.**
+
+**Card** `$0000_0F14` EDGE. **Scoped SHA `8c8b30d`.** ⛔ **NOTHING REACHED HARDWARE THIS ROUND** —
+the sweep refused to download, correctly, on a gate that could not run.
+
+## 1. WHAT HAPPENED
+
+`./run_regression.sh --stack-report` compiled Phase 1 clean — **29 pass, 0 fail**, plus all four
+support vehicles — then **exited 1 at Phase 1b2**, the new singleton-diamond check, with all five
+roots failing identically:
+
+```
+FAIL  SD_diag_fsck_window_test.spin2  -- no .map produced (build failed?)
+FAIL  SD_fsck_pass4_verify.spin2      -- no .map produced (build failed?)
+FAIL  SD_stack_probe.spin2            -- no .map produced (build failed?)
+FAIL  SD_demo_shell.spin2             -- no .map produced (build failed?)
+FAIL  SD_RT_format_tests.spin2        -- no .map produced (build failed?)
+```
+
+⭐ **The script's own wording carries the disjunction that matters:** *"A target links MORE THAN ONE
+micro_sd_fat32_fs, **or the check refused to run**."* It is the second limb.
+
+## 2. THE CAUSE — `timeout`(1) IS GNU COREUTILS AND IS NOT ON macOS
+
+`check_single_driver.sh:68` invokes the compiler as `timeout 300 pnut-ts -d --map …`. Reproducing
+that invocation by hand, with output no longer discarded to `/dev/null`:
+
+```
+/bin/bash: line 8: timeout: command not found      exit 127
+```
+
+**pnut-ts is never reached, so no `.map` is ever written, so every root "fails".** `gtimeout` **is**
+present here (`/opt/local/bin/gtimeout`, MacPorts) — the fallback exists, the script does not use it.
+
+## 3. ⭐ THE TREE IS CLEAN — THERE IS NO DIAMOND
+
+Re-running each of the five with the missing binary dropped and **the checker's own MEMORY-LAYOUT row
+count applied unchanged**:
+
+| root | .map | driver rows |
+|---|---|---|
+| `SD_diag_fsck_window_test.spin2` | OK | **1** |
+| `SD_fsck_pass4_verify.spin2` | OK | **1** |
+| `SD_stack_probe.spin2` | OK | **1** |
+| `SD_demo_shell.spin2` | OK | **1** |
+| `SD_RT_format_tests.spin2` | OK | **1** |
+
+**Five of five link exactly one `micro_sd_fat32_fs`.** The condition the hard stop exists to catch is
+**verifiably absent**. *(The `.map` files were deleted afterwards, as the checker itself does; the
+scoped tree is clean.)*
+
+## 4. ⛔⛔ AND THE SAME CALL BREAKS A RELEASE GATE — `check_compiles.sh`
+
+`check_compiles.sh:56` has the identical unconditional `timeout 300 pnut-ts`. Run at the bench:
+
+```
+FAIL  <every file>   (exit 127)
+… 105 FAIL, 0 pass
+```
+
+⭐⭐ **The container's own commit message for `8c8b30d` reports "check_compiles 105/0" — 105 PASS.
+At the bench the same gate is 0 pass, 105 fail, and not one invocation reached the compiler.** Same
+tree, same SHA, opposite verdict, because one side has `timeout` and the other does not.
+
+⚠ **This is the bench-portability rule striking a third time, and the project already knows it.**
+`check_debug_cap.sh:71` carries the fix **and the post-mortem**, verbatim: *"⛔ macOS has no
+`timeout`(1). Calling it unconditionally made EVERY compile score…"* — followed by a
+`command -v timeout … elif command -v gtimeout` fallback. **The pattern was written, in this
+directory, before either of these two scripts called `timeout` unconditionally.**
+
+⛔ **Neither script was edited by the bench.** Both are source-side; this is a report, not a change
+request fulfilled.
+
+## 5. WHY RUN G CANNOT BE COMPLETED FROM THIS SIDE
+
+- ⛔ **`--no-preflight` does not reach it.** Phase 1b2 sits **outside** the preflight guard
+  (`run_regression.sh:1171`, after the `fi` at 1169); the flag only governs card-identify and
+  sweep-start fsck.
+- ⛔ **The other route is worse and was not taken.** Making `check_single_driver.sh` non-executable
+  makes the phase print *"SKIPPED … This is not a pass"* and continue — laundering a gate into a
+  warning to get a sweep to run. That is precisely what the phase's own comment says a gate nobody
+  calls amounts to.
+- ⛔ **The bench does not edit source, including a one-line portability fix.**
+
+**So RUN G is blocked pending a container-side change, and Q2 and Q3 stay open** — no sweep verdict
+and, more importantly, **no measurement-build watermark**, which is the number the stack-sizing
+decision turns on.
+
+## 6. RIG AND CARD
+
+⭐ **Nothing was downloaded and no test ran on hardware this round** — the gate stopped the sweep
+before Phase 2. Card `$0000_0F14` untouched since RUN H; still healthy, no format performed. Board
+still on the 19:06:41Z cycle. Fixtures untouched; every `unknown:` stays `unknown:`.
+
+## 7. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. ⭐⭐ **Both scripts need the `check_debug_cap.sh` fallback.** Is there a reason it was not used, or
+   is this simply the pattern not having been carried across? A grep for unconditional `timeout` over
+   `tools/` would say whether more than these two are affected.
+2. ⭐ **Should a gate be able to pass on one side and fail on the other at all?** The overlay's rule
+   is *a gate that cannot run in the environment that needs it is not a gate* — and the release
+   checklist treats `check_compiles` as green on the container's word. The bench cannot corroborate
+   any gate result today.
+3. **Does RUN G re-run in full once fixed**, or does the container want the watermark specifically?
+   The bench will run whatever the sheet says; it is not proposing an order.
