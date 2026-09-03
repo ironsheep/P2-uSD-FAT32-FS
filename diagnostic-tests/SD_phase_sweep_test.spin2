@@ -9,14 +9,24 @@
 ''   byte-for-byte. This is card-agnostic: no filesystem or boot signature
 ''   is required, so unformattable / marginal cards can be swept.
 ''
-''   Sweep grid: 2 sample modes x 20 align_delay offsets = 40 cells.
+''   Sweep grid: 2 sample modes x 25 align_delay offsets = 50 cells.
 ''   Sample modes: 0 = pre-edge, 1 = on-edge.
-''   Align-delay offsets: -3 to +16 (the low end justified by p2kbArchIoPinTiming
-''   host-side I/O ring round trip of 5-6 sysclks plus card-side margin; the top
-''   was widened on 2026-08-17 to the driver clamp so the passing band's upper
-''   edge is reachable rather than clipped by the sweep).
+''   Align-delay offsets: -8 to +16 -- the driver's own accepted range, both ends
+''   (see debugSetAlignDelayOffset). The top was widened on 2026-08-17; the bottom
+''   was widened from -3 on 2026-09-03, because the old low end expressed where the
+''   OPTIMUM was expected to be rather than what a caller can set. See the CON block
+''   for why the four lowest offsets are expected to report identically.
 ''
 ''   The test is READ-ONLY. No writes are issued to the card during sweep.
+''
+''   IT ALSO ANSWERS THE BURST-INDEX QUESTION (row R9) ACROSS THE WHOLE CLAMP.
+''   A whole-bit index slip rotates the streamer payload, and a rotated payload
+''   cannot match the slow-path reference byte-for-byte -- so PATH_B_PASS at an
+''   offset is the statement that the index is 0 at that offset. That inference
+''   needs the reference sector to actually change under a rotation, which is
+''   PROVED on this card before the sweep runs (see certifyIndexClaim), not
+''   assumed. R9 had been answered at ONE offset, off the 2026-09-01 capture;
+''   this is what answers it across the range.
 ''
 ''   Default _CLKFREQ is 250_000_000 to match @macca's failing case.
 ''   Recompile with a different _CLKFREQ to test other sysclks.
@@ -79,10 +89,23 @@ CON
 #endif
     DEBUG_BAUD      = 2_000_000
 
-    OFFSET_MIN      = -3                        ' Sweep range low
-    OFFSET_MAX      = 16                        ' Sweep range high (widened 2026-08-17 with the
-                                                ' driver clamp, to reach the passing band's top)
-    OFFSET_COUNT    = 20                        ' OFFSET_MAX - OFFSET_MIN + 1
+    ' The sweep range is now the DRIVER'S OWN CLAMP, both ends. debugSetAlignDelayOffset()
+    ' accepts [-8, +16] and silently ignores anything outside it, so any offset a caller can
+    ' actually set is now a cell here. The top was widened 2026-08-17 to reach the passing
+    ' band's upper edge; the bottom was -3 until 2026-09-03, justified by the I/O ring round
+    ' trip being positive, which is a reason the OPTIMUM is not down there -- not a reason the
+    ' range is unreachable. Plan item #133 asks the index question across the shipped clamp,
+    ' and a sweep that stops at -3 answers it across four fifths of one.
+    '
+    ' *** EXPECT REPEATED CELLS AT THE BOTTOM, AND DO NOT READ THEM AS AN INSTRUMENT FAULT. ***
+    ' effectiveAlignDelay() computes hp + offset and then floors the result at 2 (the cog needs
+    ' 2 sysclks to execute WAITX before XINIT). At the production hp=7 that makes offsets -8,
+    ' -7, -6 and -5 all land on align_delay = 2 -- ONE cell measured four times -- and -4 the
+    ' only genuinely new value below the old floor. Identical results across those four are the
+    ' clamp working, and a DIFFERENCE across them would be the finding.
+    OFFSET_MIN      = -8                        ' Sweep range low  = the driver clamp's lower limit
+    OFFSET_MAX      = 16                        ' Sweep range high = the driver clamp's upper limit
+    OFFSET_COUNT    = 25                        ' OFFSET_MAX - OFFSET_MIN + 1
     MODE_COUNT      = 2                         ' pre-edge + on-edge
 
     PHASE_TEST_SECTOR = 0                       ' Sector swept on Path B (any readable sector)
@@ -196,6 +219,26 @@ PUB go() | mode, offset, status
         debug("  SPI override: requested ", udec_(SPI_TARGET_HZ / 1_000), " kHz, got ", ...
             udec_(sd.setSPISpeed(SPI_TARGET_HZ) / 1_000), " kHz (hp = ", udec_(sd.debugGetCurrentHp()), ")")
     debug(" ")
+
+    ' *** CERTIFY THE INDEX CLAIM BEFORE MAKING IT. ***
+    ' Row R9 of the capture pre-registration asks for the burst index in whole bits, and it
+    ' has been answered ONCE -- 0, at the shipped offset, off the clean 2026-09-01 capture.
+    ' Plan item #133 asks it across the whole clamp instead, and this sweep is what answers
+    ' it there: a whole-bit index slip rotates the streamer payload, and a rotated payload
+    ' cannot match debugReadSectorSlow() byte-for-byte, so PATH_B_PASS at an offset IS the
+    ' statement that the index is 0 at that offset.
+    '
+    ' *** THAT INFERENCE HAS A PRECONDITION AND IT IS NOT FREE. *** It holds only if THIS
+    ' sector's content would actually CHANGE under a rotation. A sector of uniform bytes
+    ' rotates to itself, and every cell would then report PASS while saying nothing at all
+    ' about the index -- the quietest possible way for a sweep to answer a question it never
+    ' asked. So the precondition is proved constructively, on the reference bytes read from
+    ' THIS card, rather than assumed from what a boot sector usually looks like.
+    if not certifyIndexClaim()
+        debug("  *** INDEX CLAIM NOT CERTIFIED on this card/sector. ***")
+        debug("  The per-cell PASS/FAIL below still reports Path B correctness, but it is")
+        debug("  NOT evidence about the burst index at any offset. Do not read it as R9.")
+    debug(" ")
     debug("============================================================")
     debug("  Per-cell sweep")
     debug("============================================================")
@@ -240,6 +283,48 @@ PRI test_path_a() : status | read_status, csd_struct
     if csd_buf[0] == $EE                                                        '  buffer untouched -> read silently failed
         return PATH_A_FAIL
     return PATH_A_PASS
+
+
+PRI certifyIndexClaim() : ok | slow_status, idx, nextIdx, rotated, diff1, diff8
+' Prove that a whole-bit rotation of THIS reference sector is detectable, so that a
+' PATH_B_PASS below can be read as "the burst index is 0 at this offset".
+'
+' The check is constructive, not a heuristic about entropy: read the reference through the
+' slow path, rotate the 512-byte stream left by one bit, and count the bytes that changed.
+' If NOTHING changes, a one-bit index slip on this sector is invisible to the byte-for-byte
+' comparison and the index claim is unsupported here -- which is a fact about the sector, not
+' a fault in the card or the driver. An 8-bit rotation is reported alongside as the coarse
+' case; it is the one a whole-BYTE slip would produce.
+'
+' Uses slow_buf (the reference) and sec_buf (scratch for the rotated copy). Both are
+' overwritten by the first sweep cell, so running here costs nothing later.
+'
+' @returns ok - TRUE when a one-bit rotation of the reference is detectable
+
+    bytefill(@slow_buf, $CC, 512)
+    slow_status := sd.debugReadSectorSlow(PHASE_TEST_SECTOR, @slow_buf)
+    if slow_status < 0
+        debug("  index claim: reference read FAILED (", sdec_(slow_status), ") -- claim NOT certified")
+        return false
+
+    ' Rotate the whole 512-byte stream left by one bit; the last byte wraps to the first.
+    diff1 := 0
+    repeat idx from 0 to 511
+        nextIdx := (idx + 1) // 512
+        rotated := ((slow_buf[idx] << 1) | (slow_buf[nextIdx] >> 7)) & $FF
+        if rotated <> slow_buf[idx]
+            diff1++
+
+    ' Rotate by a whole byte -- the coarse slip.
+    diff8 := 0
+    repeat idx from 0 to 511
+        nextIdx := (idx + 1) // 512
+        if slow_buf[nextIdx] <> slow_buf[idx]
+            diff8++
+
+    debug("  index claim: sector ", udec_(PHASE_TEST_SECTOR), " changes in ", udec_(diff1), ...
+          " of 512 bytes under a 1-bit rotation, ", udec_(diff8), " under an 8-bit rotation")
+    ok := diff1 > 0
 
 
 PRI test_path_b() : status | streamer_status, slow_status, idx, mismatches
