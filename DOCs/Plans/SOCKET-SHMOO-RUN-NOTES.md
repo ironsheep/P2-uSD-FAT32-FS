@@ -26638,3 +26638,100 @@ fixture-creation step rather than an assertion about hook state. Cosmetic; recor
 
 Run reached its own natural completion (summary block then `END_SESSION`, :200–:205) — not a
 marker-only green.
+
+---
+
+# ROUND 46 — session 142, bench. ⛔ RUN B RED 35/39. **THE WRITE PATH REPORTS `-5` ON FOUR SURFACES AND `-7` ON A FIFTH, IN ONE RUN.**
+
+Written 2026-09-03T08:28:07Z, before reading anything the container wrote in reply (§6).
+
+**Provenance.** Scoped SHA `3058585`, unchanged and re-verified. Card `$0000_0F14`, identity
+verified by instrument 01:48:23Z, unchanged since. Board power-cycled by Stephen at 08:23:20Z
+(cycle #2); RUN B is the **first** run of that cycle, so task #167 is intact. Log:
+`tools/logs/SD_RT_error_injection_tests_260903-022416.log`, 285 lines, read in full by an
+evaluator blind to the source, every cited line re-verified by me. 41 s elapsed.
+
+## 1. ⛔ THE RESULT: `39 Tests - Pass: 35, Fail: 4` — five failing sub-checks, ONE failure shape
+
+Every failing sub-check in the file reads `Value: -5 (expected -7)`. `-5` is `E_WRITE_REJECTED`
+("Card rejected write operation", `micro_sd_fat32_fs.spin2:356`); `-7` is `E_IO_ERROR`.
+
+| test | title | line |
+|---|---|---|
+| #26 | A write that accepts nothing still returns the error code | :182 |
+| #27 | A write failure mid-request returns a partial count and says why (`handleError`) | :189 |
+| #30 | A failed background flush is reported (`lastFlushError`, **two** sub-checks) | :209, :212 |
+| #36 | Directory extend reports the allocator's true code | :252 |
+
+## 2. ⭐⭐ THE REAL FINDING — IT IS NOT "THE WRITE SIDE WAS NOT RE-PINNED"
+
+That was my first reading from a targeted grep, and **the full read refuted it.** Here is every
+`-5`/`-7` occurrence in the whole file, enumerated rather than sampled (`grep -n` over 285 lines):
+
+| line | test | value | scored |
+|---|---|---|---|
+| :74 | **#7 — "Write injection returns E_WRITE_REJECTED with a reject diagnostic"** | `result=-5 diagResult=3 diagSector=61_069_312` | ✅ **PASS — this test EXPECTS -5** |
+| :182 :189 :209 :212 :252 | #26 #27 #30 #36 | `-5` | ⛔ FAIL — expect -7 |
+| :263 | **#37 — "Ignored write failure is reported by closeFileHandle"** | `[sticky] wrote=512 errCount=1 close=-7` | ✅ PASS |
+| :268 | **#38 — "A later clean write does not erase the report"** | `[sticky] after clean write handleError=0 close=-7` | ✅ PASS |
+
+⭐ **So, in ONE run, on the WRITE path: a direct injected write rejection yields `-5` and the suite
+expects `-5` (#7). `closeFileHandle`'s sticky report yields `-7` (#37, #38). And four other write-side
+reporting surfaces yield `-5` where the suite still expects `-7`.**
+
+⛔ **The write path is therefore NOT uniform, and this artifact cannot say why.** The surfaces that
+still produce `-7` and the surfaces that now produce `-5` sit in the same suite, in the same run, on
+the same card. Stated as an observed contrast, **not a diagnosis** — I am not ruling whether the four
+assertions are stale or the propagation is incomplete, and per the sheet the assertion is the
+instrument, not something the bench adjusts. ⛔ **Do not close this with the comfortable reading**
+that the tests simply need re-pinning: #7 proves the suite already knows `-5` is a legitimate expected
+value for an injected write rejection, and #37 proves `-7` still reaches a caller on this path.
+
+⭐ The READ side is clean and re-pinned correctly: #3 asserts `-4` `E_CRC_ERROR` via the real retry
+path and passes (:51); #24 and #25 (read failure at first sector / mid-request) both pass. `-4` occurs
+exactly once in the file, at :51, and it passes.
+
+## 3. ⭐ THE WORKER STACK GUARD — ANSWERED, by the suite that emits it
+
+```
+:276  * SUITE STACK WATERMARK: 97 of 1_024 longs     <- suite cog
+:277  * STACK WATERMARK: 138 of 192 longs            <- WORKER cog
+```
+
+⭐ **138 of 192**, against the sheet's stated prior peak of **153** — *lower*, despite `do_read_h` and
+`do_write_h` each carrying two more longs. Ample headroom, and it is a measurement rather than the
+assumption the sheet warned against. **Every `guard=` reading in all 22 stack lines is `intact`.**
+This closes the gap ROUND 45 §3 recorded: `guard_limb` does not emit the worker figure;
+`error_injection` does.
+
+## 4. ⭐ CARD AND RUN HEALTH — NOT a wedge, and the distinction matters
+
+Four failing assertions are not a bad subject. The run reached its own summary block and
+`END_SESSION` (:280–:285); #37, #38 and #39 all **passed after** the failures; `stop()` returned its
+final unmount outcome cleanly (#35, :240–:243). The only `timeout` strings in the file are the
+harness's own two configuration lines. **No wedge, no hang, no unmount failure, no retry storm.** So
+§4.1's carve-out against re-running a writing step does **not** apply — a confirming re-run is safe.
+
+## 5. ⚠ SMALLER OBSERVATIONS
+
+- **No vacuous pass anywhere.** Every `Sub-Test Results` line in the file shows `count=1`; none is
+  `count=0 -> pass`. (Punch item #3351's shape was specifically looked for and is absent here.)
+- **Non-monotonic line ordering at :176** — a `SUITE STACK t=25s` heartbeat from Cog0 is timestamped
+  `02:24:02.752`, earlier than the Cog1 line that follows it in file position (`02:24:03.072`). Two
+  cogs interleaving into one stream. Cosmetic; recorded so a future reader does not mistake it for a
+  clock fault.
+- **The sheet's test numbering does not match the suite's.** It named "tests 894/895/920" as the reds
+  to watch for; the suite numbers its tests #1–#39 and the failures are #26/#27/#30/#36. Not a defect
+  in either — recorded so the container can reconcile which identifiers its brief was quoting.
+- The sheet says this suite "carries two of three re-pinned assertions". Four tests failed. **Which
+  of them were the re-pinned ones is not determinable from the log** and is ABSENT from what this
+  artifact can settle.
+
+## 6. STATUS
+
+| run | state |
+|---|---|
+| A `guard_limb` | ✅ 36/36, all four proofs (ROUND 45) |
+| **B `error_injection`** | ⛔ **RED 35/39** — §4.1 stop for this unit. Confirming re-run owed |
+| C `async` · D `crc_validation` | runnable — independent units, and they exercise the READ-side re-pins the B failures do not touch |
+| E `multicog` · F `stress` | not started, expected red by design |
