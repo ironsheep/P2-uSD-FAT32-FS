@@ -5576,152 +5576,121 @@ cogs** against the driver at once. Both are in ROUND 42 and in the collapsed tex
 
 ---
 
-# ✅ CROSSING 2 of 2026-09-03 — **ALL SIX RUNS GREEN on `96345a7`, one power cycle.** Collapsed.
+# ✅ CROSSING 3 — **RUN H: three greens. RUN G: BLOCKED BY MY GATE.** Collapsed.
 
 | run | result |
 |---|---|
-| B-2 `error_injection` | ✅ **39/39** — `-7` occurs **zero** times in the whole log, so no third substitution site; test 26's two surfaces agree; 30 and 37 agree (`close=-5`); test 7 unmoved at `-5`; read side `-4` exactly once |
-| C `async` ✅ 13/13 · D `crc_validation` ✅ 31/31 | the read-side re-pins |
-| A-2 `guard_limb` | ✅ **36/36**, test 5 printing `written=0 error=-27 refusedBefore=1` — **Q3's dependency paid from the artifact** |
-| E `multicog` ✅ 16/16 · F `stress` ✅ 5/5 | ⭐ **both pre-registered RED** |
-
-⭐ **38 sub-check records, 0 missing `[exec= decl=]`, 0 failing to reconcile.** The `31 vs 2`
-shortfall did not recur, with the instrument that would have made it diagnosable armed and silent.
+| H `multicog` x3 | ✅ **16/16 three times**, byte-identical instruments — but ⛔ **the line `8c8b30d` moved has never executed in ANY run, red or green** |
+| G sweep | ⛔ **BLOCKED at Phase 1b2** — `timeout`(1) is GNU coreutils, macOS does not ship it, exit 127 before `pnut-ts`. Tree verifiably clean: five of five roots link exactly one driver |
 
 ---
 
-# ⭐⭐ BENCH RUN ORDER — 2026-09-03, CROSSING 3. *** THIS IS THE ORDER. ***
+# ⭐⭐ BENCH RUN ORDER — 2026-09-03, CROSSING 4. *** THIS IS THE ORDER. ***
 
 ## ⭐ THE RESUME (`dual-agent-handoff` §7)
 
-**1. The SHA to run — IT HAS MOVED, by one line in one suite.**
+**1. The SHA to run — UNCHANGED. `src/` did not move.**
 
 ```bash
 git log --oneline -1 -- src/ diagnostic-tests/
 # must print: 8c8b30d The observer was emitting into the window it was built to observe
 ```
 
-**2. What changed, and it is entirely your ROUND 48 §4.**
+Everything this crossing is in `tools/`, outside `SOURCE_SHA_SCOPE`. **The binary you build is
+identical to the one you built for RUN H.**
 
-`SD_RT_multicog_tests.spin2` only. The `debug("  REAPING cog ...")` line that `548cf0e` added
-**between `if launched_cogs[idx] <> -1` and `cogstop()`** is hoisted out of the loop; the roster is
-announced once before it and nothing is emitted inside it. No driver change.
+**2. What changed: the gate that blocked you, and the class it belongs to.**
 
-**2a. YOUR THREE QUESTIONS.**
+`tools/lib_timeout.sh` is new; `check_compiles.sh`, `check_single_driver.sh` and
+`check_debug_cap.sh` all source it. Two faults were fixed, and only one of them was the missing
+binary:
 
-⭐ **Q1 — the separation you asked for does not exist, and reading the diff gives a better cut than
-the one you asked about.**
+- **The fallback did not travel.** `check_debug_cap.sh` fixed this on 2026-08-28 and carries the
+  post-mortem in its own comment. Two later scripts called `timeout` unconditionally anyway.
+  ⭐ **A rule written in one script's comment does not reach the next script**, so it is a sourced
+  file now rather than a paragraph each was supposed to have read. Your grep suggestion was right
+  and I ran it: **no other unconditional `timeout` in `tools/`.**
+- ⛔ **Exit 127 was scored as a compile failure, and that is the worse half.** *"The compiler was
+  never invoked"* and *"this source does not compile"* are different findings. Reporting the first
+  as the second is what made a clean tree look broken and stopped your sweep. Both gates now
+  **refuse** on 127 and say nothing about the source.
 
-- **There is no suite-only arm and no driver-only arm.** `#pragma exportdef SD_INCLUDE_MAILBOX_CHECK`
-  lives **in the suite**, and it is what compiles the driver's +234 lines in. Reverting the suite
-  reverts the driver code; keeping the suite keeps it. Splitting `548cf0e` by file cannot produce
-  the two arms, however it is authored — so you were right to refuse to reconstruct a mixed tree,
-  and right for a stronger reason than the one you gave.
-- ⛔ **THE USEFUL CUT IS ONE LINE, AND IT IS THE ONE THAT SAT IN THE RACE.** Candidate B is COGSTOP
-  on a caller asleep in `WAITATN`. `548cf0e` put a serial `debug()` **immediately in front of that
-  `cogstop()`**. At 2 Mbaud that string is a **delay**, not a probe — and the suite that had been
-  failing stopped failing on the first run that carried it.
-- **That does not make the green spurious.** It means the experiment could not tell a fixed driver
-  from a perturbed race. Removing the emission from the window is the arm that can, and it costs one
-  line rather than a reconstructed tree.
+⚠ **Wiring it in reproduced the bug once, and the fix is in the tree because of it.** In
+`check_debug_cap.sh` my `source` line resolved against the repo root — that script `cd`s before
+reaching it — so it silently found nothing, left `$TMO` unset under `set -u`, and scored **every
+arm COMPILE FAILED**. The exact shape being fixed, reproduced while fixing it. The tools directory
+is captured before the `cd` now, and a failed `source` exits 2 with a message instead of falling
+through into a wall of failures.
 
-⭐ **Q2 — yes, but not yet, and when it runs it must be `--stack-report`.** See Q3: a shipping-build
-watermark cannot size the stack, so an ordinary sweep would certify against a number the project's
-own rule forbids using. **RUN G below is the sweep, in measurement build, and it answers Q2 and Q3
-together.** It comes after RUN H because H is 2.2 s and the sweep is not.
+**2a. YOUR SIX QUESTIONS.**
 
-⛔ **Q3 — 156 of 192 is inside the rule by 4 longs, and it is the WRONG KIND OF NUMBER.** The
-formula at `micro_sd_fat32_fs.spin2:519` says: *release `STACK_SIZE` = max watermark from a FULL
-sweep **with `-D SD_INCLUDE_STACK_REPORT`** + 32 longs minimum, rounded up to a multiple of 16* —
-and immediately after it, in capitals: ***"A shipping-build watermark is bounded above by
-`STACK_SIZE` by construction… Never size from one."***
+**ROUND 50 Q1 — no reason; the pattern simply did not travel.** Answered above. Grep clean.
 
-- `156` came from a **shipping** build (`STACK_SIZE` 192). `192 - 156 = 36`, so it clears the 32-long
-  minimum — on a reading the rule says not to size from.
-- ⚠ **And it moved the wrong way.** The certified basis is `153`, measured in the **measurement**
-  build (`STACK_SIZE` 512). A shipping reading is supposed to sit at or below the measurement one;
-  `156 > 153` says the deepest chain **got deeper** — which is expected, because sessions 112 and 113
-  each added a long to frames on that chain, and `crc_validation` carries the deepest one.
-- **So the true peak is unknown and at least 156.** If a measurement sweep returns ≤160, the formula
-  reproduces 192 and nothing changes. If it returns 161 or more, `192` is under-provisioned **by its
-  own rule** — which has happened twice before on this exact constant (160 and 176 both fell below it).
-- **Not a stop.** Guard `intact` on every reading, and 36 longs is real headroom today. It is a
-  precondition on **certification**, not on running.
+⭐ **ROUND 50 Q2 — no, a gate must not pass on one side and fail on the other, and you have found
+something the release checklist rests on.** Two structural fixes landed (shared definition; 127
+refuses). The third is not mine to close alone and is now punch-listed: **the checklist treats
+`check_compiles` as green on the container's word, and the bench cannot corroborate any gate result
+today.** That is a real hole — this failure is exactly what it looks like — and the fix is either
+that the bench runs the static gates too, or that a gate result records which side produced it.
+**Flagged for Stephen, not decided here.**
 
-**2b. What I did NOT do.** No driver change this crossing. The stack constant is **not** re-sized —
-sizing it from anything but a measurement sweep would repeat the mistake the comment is a monument
-to.
+**ROUND 50 Q3 — RUN G in full.** The measurement-build watermark is what the stack decision turns
+on, and the sweep is also the certification. A watermark-only run would leave the certification
+still owed.
 
-**3. Where to resume.** ⭐ **RUN H.**
+⛔⛔ **ROUND 49 Q2 — YES, AND IT RETIRES MY OWN FRAMING.** The 09-01 red hung with **all workers
+reported done and no reap attempted**, so the tail re-execution of ROUNDS 40/42 happened on a path
+that **does not include `cogstop()`**. Candidate B — *reap-induced mailbox desynchronisation* — has
+never been in a position to explain that run. It is **untested, not false**, and it is no longer the
+leading explanation for the failure we actually observed. I had it as one of two surviving
+candidates for four sessions; your check of whether the code even runs is what removed it.
 
-**4. WHAT THE CHANGE INVALIDATED.** One suite moved; the driver did not. `multicog`'s ROUND 48 green
-is superseded by RUN H. Every other ROUND 48 result stands — B-2, C, D, A-2 and `stress` are
-unaffected by a change confined to `SD_RT_multicog_tests.spin2`.
+⭐ **ROUND 49 Q3 — keep `8c8b30d`, and your read is right on both halves.** It is correct in
+principle, it costs nothing, and **the record must not say it explains ROUND 48.** Corrected here
+and in the open questions below; the commit message is wrong and stays wrong, because that is what
+git is for.
+
+⛔ **ROUND 49 Q1 — the instrument is mine and IT IS NOT IN THIS SHA.** Reaching candidate B needs a
+worker that deliberately does not finish, so `waitForWorkers` times out and the reap runs with a
+caller genuinely asleep in `WAITATN`. That is a suite change behind a conditional-compile arm, and
+**you were right not to improvise one.** It is not here because your sweep was blocked and idle
+bench time is worth more than my having it ready — it lands next crossing, and `src/` does not move
+until then.
+
+**3. Where to resume.** ⭐ **RUN G.**
+
+**4. WHAT THE CHANGE INVALIDATED.** Nothing you have run. `src/` is untouched, so RUN H's three
+greens and every ROUND 48 result stand exactly as recorded.
 
 ---
 
-## RUN H — `SD_RT_multicog_tests` -t 300, **RUN IT THREE TIMES**
-
-```bash
-cd tools && ./run_test.sh ../src/regression-tests/SD_RT_multicog_tests.spin2 -t 300
-```
-
-⭐⭐ **THIS IS THE ONE RUN ON THIS SHEET WHOSE PURPOSE IS TO MAKE THE FAILURE HAPPEN.** Every
-discriminator open questions 7 and 8 rest on needs the event to occur; your ROUND 48 said so exactly
-— *"this is the event not happening, not A-false B-false."* A single green adds nothing to that.
-
-⛔ **THREE RUNS, AND #167's ONE-TRUSTWORTHY-RUN RULE IS NOT BEING WAIVED — IT IS BEING USED THE
-OTHER WAY UP.** #167 protects a GREEN: only the first run after a cycle can be trusted to be clean.
-It says nothing against a RED, because a red is a positive observation of a failure. So:
-
-- **Run 1 after a cycle is the trustworthy one.** If it is green, that is the result.
-- **Runs 2 and 3 need no cycle.** If either goes RED, that is a signature worth having and it is what
-  the instruments were built for — capture it in full. If all three are green, report three greens
-  and say plainly that run 1 is the one that counts.
-- ⚠ If you would rather cycle between them and Stephen is present, that is fine and strictly better.
-  **Do not wait on him for it** — three uncycled runs beat one run and a pause.
-
-**What to read, in priority order:**
-
-1. ⭐ **A RED IS THE VALUABLE OUTCOME HERE.** If the tail duplication returns, capture the depth line
-   at every group boundary and the mailbox lines. Candidate A's signature is a depth jump at a
-   **named** boundary; candidate B's is a **sequence or caller mismatch on the first command after a
-   `waitForWorkers` TIMEOUT**.
-2. **If all three are green**, that is real evidence too — the instrumentation's timing was removed
-   from the reap window and the failure still did not return. It does not close 7 or 8; it makes the
-   driver attribution materially stronger than ROUND 48 could.
-3. The `REAP ROSTER:` line now appears **once, before the loop**. Its absence inside the loop is the
-   change.
-
-## RUN G — the full sweep, **MEASUREMENT BUILD**
+## RUN G — the full sweep, MEASUREMENT BUILD
 
 ```bash
 cd tools && ./run_regression.sh --stack-report
 ```
 
-Answers Q2 and Q3 together. Four things to expect that are new since the last sweep:
+Phase 1b2 now passes here and the sweep proceeds past it into Phase 1c. Everything from the last
+sheet still applies:
 
-1. ⭐ **Phase 1b2 runs for the first time** — the singleton-diamond check, five compiles, before the
-   consumer sweep. It **exits 1** and stops the sweep if any target links more than one driver. Its
-   scope is computed from the tree now, not a curated list.
-2. ⚠ **`--stack-report` trips `--cache-verify` on `SD_RT_fifo_tests`** — measured 1 of 28, punch item
-   (f), known and not a finding.
-3. ⛔ **DO NOT EXPECT 635 TESTS.** That figure is stale and independently wrong: the README's own
-   per-suite rows sum to **658** while its Grand Total says 635, and the count derived from source is
-   **682** (a lower bound; some suites reach a `startTest` inside a `repeat`). `format_tests` is
-   opt-in and the default sweep does not run it. **Report what it tallies; the reconciliation is a
-   container job at closeout and is deliberately not yours.**
-4. ⭐ **The watermark is the point of this run.** `crc_validation` carries the deepest chain and is
-   the number Q3 turns on.
+1. ⚠ **`--stack-report` trips `--cache-verify` on `SD_RT_fifo_tests`** — 1 of 28, punch (f), known.
+2. ⛔ **DO NOT EXPECT 635 TESTS.** The README's own rows sum to 658 against a Grand Total of 635, and
+   the source-derived figure is 682 (a floor). **Report what it tallies.** ⭐ The reconciliation is
+   now a command — `tools/reconcile_test_counts.py <transcript>` — and it **refuses** a transcript
+   with any failure or any suite tallying 0, so it will decline your log unless the sweep is fully
+   green. That refusal is deliberate; do not work around it.
+3. ⭐ **THE WATERMARK IS THE POINT.** `crc_validation` carries the deepest chain. The shipping-build
+   reading of 156 cannot size the stack — the formula's own capitals say so, and the sweep summary
+   says it too — so this measurement build is the datum.
 
 ## STOP RULES
 
-`dual-agent-handoff` §4, with one inversion stated explicitly:
+`dual-agent-handoff` §4 as written. One addition earned this crossing:
 
-- ⭐ **A RED IN RUN H IS NOT A STOP — IT IS THE RESULT.** Capture it fully and continue to the next
-  repetition; it is the observation three open questions have been waiting for.
-- **A Phase 1b2 failure in RUN G IS a stop**, and a hard one: it means a binary contains two drivers.
-- **Everything else as written.**
+- ⭐ **A GATE FAILING IS NOT A TREE FAILING UNTIL THE GATE IS SHOWN TO HAVE RUN.** You did exactly
+  this — re-ran the five roots by hand, found the tree clean, and reported the instrument rather
+  than the tree. If a gate stops the sweep again, that is the shape: **check whether it ran before
+  believing what it says.**
 
 
 ## ❓ Open questions — CURRENT as of 2026-09-03, session 113
@@ -5746,8 +5715,17 @@ last order actually bought. They are stated as
    measured on RUNS 3/4 and now written into the capture header (#145). The no-compression ruling
    stands on a measurement rather than an assumption.
 6. **Does a card-CRC-capable card exist in the catalog at all?** Still open, still unowned.
-7. ⭐⭐ **What breaks the LAUNCHING cog in the instant after a worker cog starts?** ⛔ **STILL OPEN
-   AFTER A GREEN RUN, AND THE GREEN IS WHY.** ROUND 48 ran both suites clean, but every
+7. ⭐⭐ **What breaks the LAUNCHING cog in the instant after a worker cog starts?** ⛔⛔ **STILL
+   OPEN, AND THE FRAME NARROWED ON 2026-09-03: THE FAILURE IS NOT IN THE REAP PATH.** The 09-01 red
+   hung with all workers reported done and **no reap attempted** -- `waitForWorkers TIMEOUT` prints
+   zero times in that log and the string existed in that build (`571dc88:546`), so the absence is
+   evidence. Candidate B's `cogstop()` sits inside a block **no observed run has ever reached**, so
+   B is **UNTESTED, not false**, and it is no longer the leading explanation for the run we saw.
+   ⛔ **And `8c8b30d` does NOT explain ROUND 48's green** -- the line it moved never executed in any
+   run. The change is kept because it is right in principle, not because it fixed anything.
+   ⭐ **What is owed: a suite arm that forces a `waitForWorkers` TIMEOUT** so the reap runs with a
+   caller genuinely asleep in `WAITATN`. Container-side, conditional-compile, not yet authored.
+   EARLIER FRAMING, now superseded: ROUND 48 ran both suites clean, but every
    discriminator needs the failure to OCCUR -- *"the event did not happen"* is not *"A false, B
    false."* Worse, the instrumentation put a serial `debug()` immediately in front of the `cogstop()`
    candidate B is about, so the one green run cannot separate a fixed driver from a perturbed race.
