@@ -58,6 +58,18 @@ CON
      B_LEAD    = $5A                                    ' Group B leading 100 bytes
      B_APPEND  = $A5                                    ' Group B appended 50 bytes
 
+     ' Which SETUP step recorded the FIRST failure. Named codes rather than one boolean:
+     ' a short write is a DATA-CORRECTNESS finding and an unbuildable fixture is not, and
+     ' the artifact has to tell them apart or the classification cannot be made from
+     ' outside. The code is also the "have I recorded one yet" flag -- SS_NONE is 0 and no
+     ' real step is -- which the return value cannot be, because a write that returns 0 is
+     ' itself a failure.
+     SS_NONE      = 0                                   ' no failure recorded
+     SS_CREATE    = 1                                   ' createFileNew() refused the file
+     SS_BUILD     = 2                                   ' a fixture-build write went short
+     SS_OPEN      = 3                                   ' openFileWrite() refused the file
+     SS_OVERWRITE = 4                                   ' an in-place overwrite write went short
+
 ' Raw sector access enables geometry helpers used by the precondition gate.
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_RAW
@@ -81,6 +93,14 @@ DAT
 ' Test filenames
 fcFileA         BYTE    "FCHAINA.BIN", 0                ' Group A: 3-cluster chain file
 fcFileB         BYTE    "FCHAINB.BIN", 0                ' Group B: mid-sector append file
+
+' SETUP step names, selected by the SS_* codes above. DAT strings rather than debug()
+' format literals, so naming the step costs nothing against the 16 KB DEBUG data cap.
+ssNameNone      BYTE    "(none)", 0
+ssNameCreate    BYTE    "createFileNew", 0
+ssNameBuild     BYTE    "build write", 0
+ssNameOpen      BYTE    "openFileWrite", 0
+ssNameOverwrite BYTE    "overwrite write", 0
 
 ' Buffers (one sector each is sufficient; we loop sector-by-sector)
 wBuf            BYTE    0[sd.SECTOR_SIZE]
@@ -132,7 +152,7 @@ PRI runSuiteBody()
     runTests()
     suite_done := 1
 
-PRI runTests() | status, handle, secPerClus, clusterBytes, freeSec, freeClus, needClus, totalSec, secIdx, clusIdx, bytesRead, bytesTotal, expectVal, fullReadOk, headOk, tailOk, leadingOk, appendOk, setupOk, setupWhy, written
+PRI runTests() | status, handle, secPerClus, clusterBytes, freeSec, freeClus, needClus, totalSec, secIdx, clusIdx, bytesRead, bytesTotal, expectVal, fullReadOk, headOk, tailOk, leadingOk, appendOk, setupOk, setupWhy, setupStep, setupClus, setupSec, setupHErr, written
 '' Main entry point for the write-path FAT-chain regression tests
 ''
 '' Group A proves a cross-boundary in-place overwrite follows the FAT chain;
@@ -188,12 +208,25 @@ PRI runTests() | status, handle, secPerClus, clusterBytes, freeSec, freeClus, ne
         ' failing 3 for 3 on a cold board with no way to tell which. A short write here is a
         ' DATA-CORRECTNESS finding and an unbuildable fixture is not, so the artifact has to
         ' distinguish them or the classification cannot be made from outside.
+        ' *** NOTHING IN THIS BLOCK MAY EMIT. *** The first cut of this instrumentation put
+        ' debug() calls inside the write loops, and the SETUP failure the bench was chasing
+        ' then stopped reproducing -- 2 for 2 green where the un-instrumented SHA was 0 for
+        ' 3. A diagnostic that is itself a suspect cannot classify anything. So the step
+        ' RECORDS into locals here and the whole account is EMITTED ONCE, after the fixture
+        ' is built and closed, at the SETUP summary below. handleError() is the one call
+        ' made in-window: it is a pure accessor that reads a DAT slot and issues no worker
+        ' command, and it has to be read here because a later write overwrites the slot and
+        ' a closed handle has no outcome to report at all.
         setupOk := false
-        setupWhy := 0                                   ' 0 = no failure recorded yet
+        setupWhy  := 0
+        setupStep := SS_NONE                            ' SS_NONE = no failure recorded yet
+        setupClus := -1
+        setupSec  := -1
+        setupHErr := 0
         handle := sd.createFileNew(@fcFileA)
         if handle < 0
-            setupWhy := handle                          ' the create's own code
-            debug("  SETUP FAIL: createFileNew returned ", sdec_(handle))
+            setupWhy  := handle                         ' the create's own code
+            setupStep := SS_CREATE
         if handle >= 0
             setupOk := true
             repeat clusIdx from 0 to 2
@@ -203,9 +236,12 @@ PRI runTests() | status, handle, secPerClus, clusterBytes, freeSec, freeClus, ne
                     written := sd.writeHandle(handle, @wBuf, sd.SECTOR_SIZE)
                     if written <> sd.SECTOR_SIZE
                         setupOk := false
-                        if setupWhy == 0
-                            setupWhy := written
-                            debug("  SETUP FAIL: build write clus ", udec_(clusIdx), " sec ", udec_(secIdx), " returned ", sdec_(written), " of ", udec_(sd.SECTOR_SIZE), " handleError ", sdec_(sd.handleError(handle)))
+                        if setupStep == SS_NONE
+                            setupWhy  := written
+                            setupStep := SS_BUILD
+                            setupClus := clusIdx
+                            setupSec  := secIdx
+                            setupHErr := sd.handleError(handle)
             sd.closeFileHandle(handle)
 
         ' Overwrite ONLY the first two clusters IN PLACE (crosses the c0->c1 boundary).
@@ -220,15 +256,18 @@ PRI runTests() | status, handle, secPerClus, clusterBytes, freeSec, freeClus, ne
                     written := sd.writeHandle(handle, @wBuf, sd.SECTOR_SIZE)
                     if written <> sd.SECTOR_SIZE
                         setupOk := false
-                        if setupWhy == 0
-                            setupWhy := written
-                            debug("  SETUP FAIL: overwrite write clus ", udec_(clusIdx), " sec ", udec_(secIdx), " returned ", sdec_(written), " of ", udec_(sd.SECTOR_SIZE), " handleError ", sdec_(sd.handleError(handle)))
+                        if setupStep == SS_NONE
+                            setupWhy  := written
+                            setupStep := SS_OVERWRITE
+                            setupClus := clusIdx
+                            setupSec  := secIdx
+                            setupHErr := sd.handleError(handle)
             sd.closeFileHandle(handle)
         else
             setupOk := false
-            if setupWhy == 0
-                setupWhy := handle
-                debug("  SETUP FAIL: openFileWrite returned ", sdec_(handle))
+            if setupStep == SS_NONE
+                setupWhy  := handle
+                setupStep := SS_OPEN
 
         ' Read the whole file back and verify.  The decisive check is that the untouched
         ' 3rd cluster still holds A_ORIG_C2 and the read reaches the full 3*clusterBytes (no
@@ -238,7 +277,12 @@ PRI runTests() | status, handle, secPerClus, clusterBytes, freeSec, freeClus, ne
         ' Setup is scored FIRST and separately. Without it a fixture that was never
         ' built correctly produced tail/head mismatches indistinguishable from the
         ' FAT-chain defect this test exists to detect.
+        ' THE emission point -- every fact the in-loop debug() calls used to carry, printed
+        ' once, after the step it describes has completed. clus/sec read -1 when the failing
+        ' step is not one of the write loops.
         debug("  SETUP: ok=", sdec_(setupOk), " firstFailureCode=", sdec_(setupWhy), " secPerClus=", udec_(secPerClus))
+        if setupStep <> SS_NONE
+            debug("  SETUP FAIL: step ", zstr_(setupStepName(setupStep)), " returned ", sdec_(setupWhy), " of ", udec_(sd.SECTOR_SIZE), " at clus ", sdec_(setupClus), " sec ", sdec_(setupSec), " handleError ", sdec_(setupHErr))
         utils.evaluateSubBool(setupOk, @"SETUP: 3-cluster fixture built and overwritten", true)
         totalSec   := 3 * secPerClus
         bytesTotal := 0
@@ -318,6 +362,22 @@ PRI runTests() | status, handle, secPerClus, clusterBytes, freeSec, freeClus, ne
     ' ------------------------------------------------------------------
     sd.unmount()
     debug(" ")
+
+PRI setupStepName(stepCode) : pName
+' Name the SETUP step that recorded the first failure.
+'
+' NOT named `step` -- that is the Spin2 keyword in `repeat x from a to b step c`, and
+' pnut-ts rejects it as a parameter name ("Expected a unique parameter name").
+'
+' @param stepCode - One of the SS_* step codes
+' @returns pName - Pointer to a zero-terminated name for that step
+
+    case stepCode
+        SS_CREATE : pName := @ssNameCreate
+        SS_BUILD : pName := @ssNameBuild
+        SS_OPEN : pName := @ssNameOpen
+        SS_OVERWRITE : pName := @ssNameOverwrite
+        other : pName := @ssNameNone
 
 PRI clusterValue(clusIdx, fillC0, fillC1, fillC2) : fillValue
 ' Select a per-cluster fill value by cluster index (0, 1, or 2+).
