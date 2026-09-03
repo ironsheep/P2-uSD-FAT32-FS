@@ -26735,3 +26735,110 @@ harness's own two configuration lines. **No wedge, no hang, no unmount failure, 
 | **B `error_injection`** | ⛔ **RED 35/39** — §4.1 stop for this unit. Confirming re-run owed |
 | C `async` · D `crc_validation` | runnable — independent units, and they exercise the READ-side re-pins the B failures do not touch |
 | E `multicog` · F `stress` | not started, expected red by design |
+
+---
+
+# ROUND 47 — session 142, bench. ⛔⛔ RUN B CONFIRMING RE-RUN. **THE `-5` IS DETERMINISTIC. THE HARNESS IS NOT.**
+
+Written 2026-09-03T08:32:18Z, before reading anything the container wrote in reply (§6).
+
+**Provenance.** Same scoped SHA `3058585`, same card `$0000_0F14`, same binary. Board
+power-cycled by Stephen at 08:29:12Z (cycle #3); this was the **first** run of that cycle. This is
+the ONE confirming re-run §4.1 permits and bounds. Repeating is not advancing.
+New log `tools/logs/SD_RT_error_injection_tests_260903-022959.log`;
+first log `..._260903-022416.log`. Both 285 lines.
+
+## 1. ⭐⭐ THE ANSWER §4.1 ASKS FOR: **2/2 DETERMINISTIC on the `-5`, 1-of-2 INTERMITTENT on #39**
+
+Run 1: `39 Tests - Pass: 35, Fail: 4`. Run 2: `39 Tests - Pass: 34, Fail: 5`.
+
+⭐ **A full diff of the two logs with timestamps stripped shows they differ in EXACTLY ONE TEST.**
+Not a sampled comparison — `diff` over all 285 lines of each:
+
+```
+17a18 / 27d27   [SYSTEM] Download completed successfully   <- harness line, position only
+273,274c273,274
+<   Sub-Test Results: count=1, Pass: 1, Fail: 0        <- run 1, Test #39
+<    -> pass
+---
+>   SUB-CHECK SHORTFALL: 31 executed, 2 declared per record   <- run 2, Test #39
+>    -> FAIL
+280c280   39 Tests - Pass: 35, Fail: 4  ->  Pass: 34, Fail: 5
+```
+
+**Everything else is identical, line for line.** The five `Value: -5 (expected -7)` sub-checks land at
+the *same line numbers* (:182 :189 :209 :212 :252) in both runs, on the same tests (#26, #27, #30×2,
+#36). `result=-5` at :74 (#7, passing) and `close=-7` at :263/:268 (#37/#38, passing) are identical in
+both. Worker guard identical in both: `STACK WATERMARK: 138 of 192 longs`.
+
+⭐ **So the `-5` finding of ROUND 46 is CONFIRMED DETERMINISTIC, 2 of 2**, and the write-path
+non-uniformity it records is not a one-run artifact.
+
+## 2. ⛔⛔ §4.4 HAS FIRED — A COUNT THAT CANNOT BE RECONCILED, ON THE SHARED HARNESS
+
+Test #39, *"A reused handle slot does not inherit the failure"*, same binary, same card, back-to-back
+runs an hour apart:
+
+- run 1 → `Sub-Test Results: count=1, Pass: 1, Fail: 0` → **pass**
+- run 2 → `SUB-CHECK SHORTFALL: 31 executed, 2 declared per record` → **FAIL**
+
+⛔ **This is central §4.4 verbatim: *an instrument contradicting its own documented behaviour — a
+count that cannot be reconciled.*** Either the test genuinely executed 31 sub-checks in one run and
+about 2 in the other — real nondeterminism in a test about *error-state inheritance across a reused
+handle*, which would be a substantive finding — or the sub-check accounting is unreliable. **The
+bench cannot distinguish those two without source, and does not try.**
+
+⭐ **The detector is NOT new and this is not a fresh-instrument artefact.** `SUB-CHECK SHORTFALL`
+lives at `src/regression-tests/isp_rt_utilities.spin2:166` and was introduced by `027903b7` ("The
+v1.7.0 container phase lands"), long before this campaign's work. A long-standing check fired.
+
+### ⛔ AND IT REACHES BACKWARDS INTO ROUND 45
+
+`isp_rt_utilities` is shared by **every** suite. ROUND 45 §2 recorded that RUN A's **Test #5** — the
+multi-block floor, the item the sheet itself called *"the hole that mattered most"*, where a coherent
+FAT sector was found at LBA 0 on a live card — printed **no raw values** and was verified *only* by
+trusting `Sub-Test Results: count=1, Pass: 1, Fail: 0`.
+
+⛔ **That is precisely the accounting now shown to differ between two identical runs.** This does not
+prove Test #5 wrong; RUN A's other three proofs printed raw values and stand on those. It means the
+one proof that rested on the harness's word now rests on a harness whose word has been contradicted
+once. **Recorded as a dependency, not a retraction.**
+
+## 3. WHY CUSTODY CROSSES HERE RATHER THAN CONTINUING TO C AND D
+
+C and D are runnable and their unit is independent of B's — §4's scoping is respected, and I am not
+skipping them because an unrelated step failed. **They are not being run because §4.4 fired on the
+instrument they would be measured with**, and *"a lying instrument invalidates everything measured
+after it."* Two more suites reported through an accounting layer under question would come back with
+an asterisk that only the source can remove.
+
+⛔ **This is a hand-back, not a judgement about what should run next.** Whether the harness is sound,
+whether the shortfall is signal or defect, and whether C/D should proceed regardless are all the
+container's to rule — it holds the source and can see what `subTestPer` is doing. If it rules the
+harness sound, **C, D, E and F are ready and need only a power cycle each.**
+
+Also weighed: every run costs one of Stephen's power cycles, and spending two on results that may
+have to be re-taken is the wrong use of the scarcest thing on this bench.
+
+## 4. STATUS
+
+| run | state |
+|---|---|
+| A `guard_limb` | ✅ 36/36 — three proofs on raw values; **Test #5's proof depends on §2 above** |
+| B `error_injection` | ⛔ **RED, 2 of 2.** `-5` vs `-7` deterministic on five sub-checks |
+| B re-run | ⛔ **§4.4 fired** — `SUB-CHECK SHORTFALL`, intermittent 1 of 2 |
+| C `async` · D `crc_validation` | ready; held pending the container's ruling on the harness |
+| E `multicog` · F `stress` | not started |
+
+**Card is healthy and unchanged.** Both runs reached their own summary and `END_SESSION`; `stop()`
+unmounted cleanly in both; no wedge, hang, or retry storm. Nothing was written outside ordinary test
+activity. Card `$0000_0F14` remains seated, EDGE socket, identity verified 01:48:23Z.
+
+## 5. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. Is `SUB-CHECK SHORTFALL: 31 executed, 2 declared per record` the harness catching a real
+   nondeterminism in Test #39, or an accounting defect in `subTestPer`?
+2. Given #7 expects and receives `-5` while #37/#38 receive `-7`, which write-side surfaces are
+   *supposed* to carry the card's code and which the general one?
+3. Does the answer to 1 put any earlier `count=N, Pass: N` result in this campaign in question —
+   RUN A's Test #5 in particular?
