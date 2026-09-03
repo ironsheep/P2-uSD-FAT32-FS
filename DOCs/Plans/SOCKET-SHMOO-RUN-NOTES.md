@@ -26986,3 +26986,112 @@ observability.
    ⭐ The bench is naming what the sheet already sequenced, not nominating work.
 3. `crc_validation` peaked the worker stack at **156 of 192**. **Is that inside the intended margin**,
    or does the guard want re-sizing before a certification run?
+
+---
+
+# ROUND 49 — session 143, bench. ⛔⛔ RUN H: THREE GREENS, AND **THE LINE 8c8b30d MOVED NEVER EXECUTED IN ANY RUN — RED OR GREEN.**
+
+**Card** `$0000_0F14` EDGE, identity verified by instrument this session 19:04:11Z. **Scoped SHA
+`8c8b30d`**, gate printed exactly as the sheet demanded; driver unmoved at `96345a7`. Three runs,
+no power cycle between them (the sheet's own instruction), board carrying the 19:06:41Z cycle.
+
+## 1. THE RUNS — three greens, byte-identical on every instrument
+
+| rep | log | verdict |
+|---|---|---|
+| 1 | `SD_RT_multicog_tests_260903-132347.log` | **16/16** |
+| 2 | `SD_RT_multicog_tests_260903-132354.log` | **16/16** |
+| 3 | `SD_RT_multicog_tests_260903-132400.log` | **16/16** |
+
+All three identical: `depth=2` at `t=0`, `GROUP STACK` **51, 74, 74, 74, 74, 74** at every group
+boundary, **7 × `guard=intact`**, `mailbox desyncs: 0`, `Multi-Cog Safety Tests Complete` **once**,
+zero duplicate test headers, zero `-> FAIL`. The tail duplication does not return.
+
+## 2. ⛔⛔ THE PRE-REGISTERED OBSERVABLE DID NOT APPEAR, AND CHASING THAT IS THE ROUND
+
+The brief states: *"The `REAP ROSTER:` line now appears **once, before the loop**. Its absence inside
+the loop is the change."* **`REAP ROSTER:` appears ZERO times in all three runs.** So does the line
+immediately above it in the source, `MAILBOX BEFORE REAP:`. So does
+`*** waitForWorkers TIMEOUT (30s) ***`.
+
+**Reading `waitForWorkers()` explains it exactly.** The whole block — the TIMEOUT debug, the mailbox
+line, the roster line, the reap loop and its `cogstop()` — sits **after** a polling loop that exits
+early:
+
+```
+    repeat WORKER_TIMEOUT_POLLS
+        ...
+        if allDone
+            return          <-- healthy runs leave HERE
+        waitms(10)
+
+    debug("  *** waitForWorkers TIMEOUT (30s): reaping hung worker cog(s) ***")
+    ... MAILBOX BEFORE REAP ... REAP ROSTER ... cogstop(launched_cogs[idx])
+```
+
+⭐ **The reap path is reached ONLY on a 30 s worker timeout. Workers complete in well under a second,
+so it is never reached.**
+
+## 3. ⛔⛔ THEREFORE THE PREMISE OF `8c8b30d` IS REFUTED BY THE ARTIFACTS
+
+`8c8b30d` moved `debug("  REAPING cog ...")` out from between `if launched_cogs[idx] <> -1` and
+`cogstop()`, on the reasoning that *"at 2 Mbaud that string is a real delay placed immediately in
+front of the race… and both suites came back GREEN on the first run that carried it."*
+
+**That emission sits inside the reap block, and the reap block has never executed.** Verified across
+all three vintages:
+
+| log | `waitForWorkers TIMEOUT` | `REAPING cog` | `MAILBOX BEFORE REAP` | `REAP ROSTER` |
+|---|---|---|---|---|
+| `260901-175857` — **the RED** | **0** | 0 | 0 | 0 |
+| `260903-131128` — ROUND 48 green | **0** | 0 | 0 | 0 |
+| `260903-132347` — RUN H rep 1 | **0** | 0 | 0 | 0 |
+
+⭐ **AND THE ABSENCE IN THE RED RUN IS EVIDENCE, NOT A GAP — the string existed in that build.** The
+09-01 red ran on `571dc88` (`SD_RT_multicog_tests.spin2` as of 2026-09-01T17:53), and
+`git show 571dc88:…` carries `debug("  *** waitForWorkers TIMEOUT (30s)…")` at line **546**, with
+`cogstop(launched_cogs[idx])` at **554** and **563**. The line could have printed and did not.
+*(`REAPING cog` itself is NOT evidence for that run — `548cf0e` created that string on 2026-09-02,
+after the red. The TIMEOUT line is the one that carries the proof.)*
+
+**So the `debug()` never ran in the failing run, never ran in ROUND 48's green, and never ran in
+RUN H.** It cannot have perturbed anything, because it was never executed.
+
+### What this does and does not mean
+
+- ⛔ **RUN H's three greens do NOT carry the attribution the brief assigned them.** Reading 2 said a
+  green would show *"the instrumentation's timing was removed from the reap window and the failure
+  still did not return."* **The timing was never in the reap window during execution**, so removing
+  it changed nothing that ran. The greens are three more greens, no stronger than ROUND 48's.
+- ⭐ **The change is harmless and its reasoning is sound in the abstract** — a serial emission in
+  front of a race *is* a delay, and hoisting it is right. It simply is not what happened here.
+- ⛔⛔ **CANDIDATE B HAS NEVER BEEN EXERCISED.** Candidate B is *COGSTOP on a caller asleep in
+  `WAITATN`*. That `cogstop()` is inside the reap block. **No observed run has ever reached it** —
+  not the red one. So B is not "false"; it is **untested**, and no number of green `multicog` runs
+  can test it while workers keep finishing on time.
+- ⚠ **This also re-frames the 09-01 RED.** Whatever hung that run, it hung with all workers reported
+  done and no reap attempted. The failure is **not** in the reap path.
+
+## 4. WHAT THE BENCH DID NOT DO
+
+Did not re-run beyond the three the sheet ordered. Did not modify the suite to force a timeout — that
+is an instrument change and a §4.2 stop; it is offered below, not taken. Did not touch the driver.
+
+## 5. RIG AND CARD
+
+Card healthy: all three runs reached their own summary and `END_SESSION`, `stop()` unmounted cleanly,
+no wedge, hang or retry storm. Nothing written outside ordinary test activity; **no format performed**.
+Worker stack **135 of 192** in all three. Board still on the 19:06:41Z cycle — **nine runs since,
+zero collapses**, further evidence against one-good-run-per-cycle. Fixtures untouched; every
+`unknown:` stays `unknown:`.
+
+## 6. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. ⭐⭐ **Given the reap path has never executed, what is the instrument that reaches candidate B?**
+   Forcing a `waitForWorkers` TIMEOUT — a worker that deliberately does not finish — would enter the
+   reap with a caller genuinely asleep in `WAITATN`. That is a **suite change and therefore yours**;
+   the bench will not improvise one.
+2. **Does the 09-01 RED need re-reading now?** It hung with no reap attempted, so the tail
+   re-execution of ROUND 40/42 happened on a path that does not include `cogstop()`.
+3. **Is `8c8b30d` worth keeping?** The bench's read is yes — it is correct in principle and costs
+   nothing — but the record should not say it explains ROUND 48, because it cannot.
