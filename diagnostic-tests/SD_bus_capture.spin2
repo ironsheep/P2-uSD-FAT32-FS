@@ -216,6 +216,15 @@
 ''                      SHORT window lands ON the data burst (samples 104_418..161_748) instead
 ''                      of at the head of the transaction. The placement knob the archive
 ''                      comparisons have always needed.
+''   -D ARM_AT_BUSY_RELEASE
+''                      open the window ON THE CARD'S BUSY RELEASE instead of on the arming CS
+''                      fall. The ONLY way this instrument can reach row W13 -- the trailing
+''                      clocks and the CS rise at the END of a write. A 229_376-sample window
+''                      is 655 us at 350 MHz and a write's programming busy runs into the
+''                      MILLISECONDS, so a window opened on the CS fall ENDS WHILE CS IS STILL
+''                      LOW: the 2026-09-01 write capture carries one envelope with cs_rise =
+''                      None, which is exactly why W13 has never been measured. Requires
+''                      -D WRITE_CAPTURE; there is no busy to wait out on a read.
 ''   -D PROBE_STAMPED   read LBA 100_000 WITHOUT writing it first. Read-only. *** THE NAME
 ''                      NAMES THE LBA, NOT THE CONTENT: it does not write and does not verify,
 ''                      so run a PATTERN_LBA arm first if you mean the stamp. The arm PRINTS
@@ -589,6 +598,34 @@
 #endif
 #ifdef CERT_EXPORT
 #error "EXPORT_CAP and CERT_EXPORT are mutually exclusive: the certification limb ALREADY exports, from a buffer it generated itself. Asking for both says nothing about which buffer was meant, and a capture the reader cannot attribute is worse than no capture."
+#endif
+#endif
+
+' *** -D ARM_AT_BUSY_RELEASE IS A WRITE-ONLY ARM AND CARRIES ONE PLACEMENT RULE. *** It waits
+' out a programming busy and opens the window on its release. A read has no programming busy to
+' wait out, so on a read arm the detector would spin its bound and report STAGE_NO_BUSY -- a
+' wasted run that looks like a fault. And two placement rules cannot both hold: ARM_AT_BURST
+' opens the window a measured 96_217 sysclks after the arming fall, this one opens it on an
+' EVENT whose time is not known in advance, and a build asking for both has not said where it
+' wants the window. Each of these is reachable from a real build command.
+#ifdef ARM_AT_BUSY_RELEASE
+#ifndef WRITE_CAPTURE
+#error "ARM_AT_BUSY_RELEASE needs WRITE_CAPTURE: it opens the window on the card's PROGRAMMING BUSY RELEASE, and a read issues no programming busy to wait out. On a read the detector spins its bound and reports STAGE_NO_BUSY -- a wasted run that reads as a fault."
+#endif
+#ifdef ARM_AT_BURST
+#error "ARM_AT_BUSY_RELEASE and ARM_AT_BURST are mutually exclusive: both place the window, and they place it by different rules -- a measured 96_217-sysclk delay after the arming fall, versus an event whose time is not known in advance. Asked for together, the build has not said where the window goes. Build them as separate runs."
+#endif
+#ifdef HARNESS_CONTINUITY
+#error "ARM_AT_BUSY_RELEASE and HARNESS_CONTINUITY are mutually exclusive: the continuity arm runs with NO CARD SEATED and takes no capture, so there is no card to go busy and no window to place."
+#endif
+#ifdef G9_COUNTER
+#error "ARM_AT_BUSY_RELEASE and G9_COUNTER are mutually exclusive: the G9 counter arm takes no capture, so there is no window for a busy release to open."
+#endif
+#ifdef P62_PROBE
+#error "ARM_AT_BUSY_RELEASE and P62_PROBE are mutually exclusive: the P62 probe takes no capture and performs no card operation, so there is no busy to release."
+#endif
+#ifdef CERT_EXPORT
+#error "ARM_AT_BUSY_RELEASE and CERT_EXPORT are mutually exclusive: the certification limb performs no card operation of any kind and takes no capture."
 #endif
 #endif
 
@@ -1155,6 +1192,25 @@ CON ' ---- Capture control block, shared with the capture cog ----
     STAGE_CS_LOW    = 3                         ' armed on the Nth CS fall
     STAGE_STREAMED  = 4                         ' WAITXFI returned
     STAGE_REDUCED   = 5                         ' event reduction complete
+    STAGE_NO_BUSY   = 6                         ' -D ARM_AT_BUSY_RELEASE: no busy hold was ever seen
+
+    ' *** THE BUSY DETECTOR'S TWO CONSTANTS, AND THE SEPARATION THAT JUSTIFIES THEM. ***
+    ' The card signals programming busy by HOLDING MISO LOW, and the arm has to tell that hold
+    ' apart from an ordinary run of zero bits in traffic. The two are not close together:
+    '
+    '   longest plausible NON-busy MISO low run -- an R1 of $00 is eight zero bits, which at
+    '     the production hp=7 is 8 * 2 * 7 = 112 sysclks. The data-response token $E5 carries
+    '     no long zero run at all, and during the host-to-card data burst the card is not
+    '     driving MISO down.
+    '   shortest plausible BUSY hold -- hundreds of microseconds, i.e. TENS OF THOUSANDS of
+    '     sysclks, and the specification permits up to 250 ms.
+    '
+    ' BUSY_LOW_POLLS sits between them with roughly an order of magnitude either side. It is
+    ' counted in POLL ITERATIONS, not sysclks, and it says so: the poll is TESTP + DJNZ, about
+    ' 4 sysclks, so 1_024 polls is on the order of 4_096 sysclks -- ~36x the longest run above
+    ' and a small fraction of the shortest hold below.
+    BUSY_LOW_POLLS  = 1_024                     ' consecutive MISO-low polls that mean "busy"
+    BUSY_ARM_SPIN   = 100_000_000               ' bounded overall wait, ~0.6 s at 350 MHz
     ' There is no STAGE_NO_REDUCE. It was 6, and it meant "16-pin packing, so the BYTE
     ' reducer was deliberately skipped". With one packing there is no arm that skips, and a
     ' marker no path can write is a stage a stalled cog can never be reported as reaching.
@@ -1969,6 +2025,11 @@ PRI declareBuild()
 #ifdef WRITE_CAPTURE
     debug(zstr_(@pz016))
 #endif
+#ifdef ARM_AT_BUSY_RELEASE
+    debug("  *** WINDOW OPENS ON THE BUSY RELEASE, not on the arming CS fall -- row W13. ***")
+    debug("  busy = MISO held low for ", udec_(BUSY_LOW_POLLS), " consecutive polls; both waits bounded at ", ...
+          udec_(BUSY_ARM_SPIN), " polls")
+#endif
 #ifdef PATTERN_LBA
     debug("  *** THIS ARM WRITES: position-stamped sector (byte[idx] := idx) to LBA ", ...
           udec_(PROBE_SECTOR), " ***")
@@ -2453,7 +2514,7 @@ PRI triggerCapture()
     capCtl[CTL_TRIGGER] := 1
 
 
-PRI captureCog(pBuf, nSamples, pEvents, pCtl) | mode, chunkCnt, remaining, tmp, addrTmp, prevState, evtCount, evtPtr, sampleIdx, csWait, csIdx
+PRI captureCog(pBuf, nSamples, pEvents, pCtl) | mode, chunkCnt, remaining, tmp, addrTmp, prevState, evtCount, evtPtr, sampleIdx, csWait, csIdx, busyRun
 ' Runs in its own cog. Everything after ORG is cogexec, so the FIFO is ours.
 '
 ' Sequence, and the ORDER IS CERTIFIED -- do not reorder it:
@@ -2525,6 +2586,41 @@ PRI captureCog(pBuf, nSamples, pEvents, pCtl) | mode, chunkCnt, remaining, tmp, 
               JMP       #.finish
 
 .gotcs
+#ifdef ARM_AT_BUSY_RELEASE
+              '  *** OPEN THE WINDOW ON THE BUSY RELEASE, NOT ON THE ARMING FALL. ***
+              '  Row W13 -- the trailing clocks and the CS rise at the end of a write -- is
+              '  unreachable from a fall-armed window: 229_376 samples is 655 us at 350 MHz and
+              '  the programming busy runs into the milliseconds, so the window closes with CS
+              '  still asserted. The 2026-09-01 write capture is exactly that: one envelope,
+              '  cs_rise = None. Waiting the busy out here puts the window on the ONLY part of
+              '  the transaction that carries the edges W13 asks for.
+              '
+              '  This poll costs the bus NOTHING -- it is a separate cog reading a landing pad
+              '  with TESTP, which returns the pin LEVEL because the pads carry no smart pin.
+              '
+              '  FIRST find a LOW RUN long enough to be the busy hold (short runs of zero bits
+              '  in ordinary traffic are rejected by BUSY_LOW_POLLS), THEN hold until it lifts.
+              '  Both waits are bounded, and a bound that expires reports STAGE_NO_BUSY rather
+              '  than hanging the run.
+              MOV       csWait, ##BUSY_ARM_SPIN
+.brnext       MOV       busyRun, ##BUSY_LOW_POLLS
+.brpoll       TESTP     #PAD_MISO                wc  '  C = pin level; busy is held LOW
+      if_c    JMP       #.brhigh
+              DJNZ      busyRun, #.brpoll        '  still low: keep counting this run
+              JMP       #.brhold                 '  low long enough -- this IS the busy hold
+.brhigh       DJNZ      csWait, #.brnext         '  high: abandon the run, keep looking
+              JMP       #.nobusy
+.brhold       MOV       csIdx, ##BUSY_ARM_SPIN   '  csIdx is free -- the CS arm finished with it
+.brrel        TESTP     #PAD_MISO                wc
+      if_c    JMP       #.brgo                   '  released: open the window HERE
+              DJNZ      csIdx, #.brrel
+.nobusy       MOV       addrTmp, pCtl
+              ADD       addrTmp, #CTLB_STAGE
+              MOV       tmp, #STAGE_NO_BUSY
+              WRLONG    tmp, addrTmp
+              JMP       #.finish
+.brgo
+#endif
 #ifdef ARM_AT_BURST
               '  *** DELIBERATE DELAY BETWEEN THE ARMING FALL AND THE WINDOW OPENING. ***
               '  Compiled in only under ARM_AT_BURST so every other arm is byte-identical and
@@ -2692,6 +2788,10 @@ PRI reportStageStall()
         STAGE_STREAMED:
 #ifndef NO_CAPTURE
             debug(zstr_(@pz059))
+#endif
+        STAGE_NO_BUSY:
+#ifndef NO_CAPTURE
+            debug(zstr_(@pz201))
 #endif
         other:
 #ifndef NO_CAPTURE
@@ -5277,6 +5377,9 @@ PRI exportArmTokens()
 #ifdef ARM_AT_BURST
     capArmToken(@bsymAtBurst)
 #endif
+#ifdef ARM_AT_BUSY_RELEASE
+    capArmToken(@bsymAtBusyRelease)
+#endif
 #ifdef ARM_CS2
     capArmToken(@bsymCs2)
 #endif
@@ -6013,6 +6116,7 @@ DAT ' ---- report strings ----
     bsymProbeStamped BYTE    "PROBE_STAMPED", 0
     bsymProbeMbr     BYTE    "PROBE_MBR", 0
     bsymAtBurst      BYTE    "ARM_AT_BURST", 0
+    bsymAtBusyRelease BYTE   "ARM_AT_BUSY_RELEASE", 0
     bsymCs2          BYTE    "ARM_CS2", 0
     bsymCs3          BYTE    "ARM_CS3", 0
     bsymNoWarmup     BYTE    "NO_WARMUP", 0
@@ -6318,3 +6422,9 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
              BYTE    "  *** never launched. capBuf is filled BY ARITHMETIC and exported, so this run", 13, 10
              BYTE    "  *** can disturb nothing at all -- socket empty or occupied, it does not care.", 13, 10
              BYTE    "  *** Any PATTERN_* / PROBE_* / FSPI_* flag given alongside it is INERT here.", 0
+
+    pz201    BYTE    "    6 = NO BUSY HOLD WAS EVER SEEN. -D ARM_AT_BUSY_RELEASE waits for MISO to be", 13, 10
+             BYTE    "    held low long enough to be a programming busy, then opens the window when it", 13, 10
+             BYTE    "    lifts. Neither wait completed inside its bound. Either the write never", 13, 10
+             BYTE    "    reached the card, or the card returned from it without ever going busy --", 13, 10
+             BYTE    "    both are findings about the transaction, NOT about the capture.", 0
