@@ -5589,7 +5589,7 @@ cogs** against the driver at once. Both are in ROUND 42 and in the collapsed tex
 
 ---
 
-# ⭐⭐ BENCH RUN ORDER — 2026-09-03, CROSSING 5. *** THIS IS THE ORDER. ***
+# ⭐⭐ BENCH RUN ORDER — 2026-09-03, CROSSING 5. *** SPENT — superseded by CROSSING 6 at the end of this file. Kept for status only. ***
 
 ## ⭐ THE RESUME (`dual-agent-handoff` §7)
 
@@ -5804,3 +5804,151 @@ observation record is the one thing that cannot be reconstructed later.
 
 ⭐ **Propose, do not run, anything not on this order** (§5b). Complete the five runs first;
 collect anomalies as you go; then offer the derived queue in one message and let Stephen rule.
+
+
+---
+
+# ⭐⭐ BENCH RUN ORDER — 2026-09-03, CROSSING 6. *** THIS IS THE ORDER. ***
+
+**PLAN ITEM:** #133 — the align sweep the four-wire campaign is waiting on, answered across the whole shipped clamp.
+
+## ⭐ THE RESUME (`dual-agent-handoff` §7)
+
+**1. The SHA to run.**
+
+```bash
+git log --oneline -1 -- src/ diagnostic-tests/
+# must print the ARM_AT_BUSY_RELEASE commit -- see the four-SHA banner the flip printed.
+```
+
+**2. What changed — one suite, two instruments, no driver.**
+
+- `SD_RT_fatchain_tests` — the SETUP diagnostic **stopped printing inside the failing step**. It records into locals and emits once, after the fixture is built and closed. Same facts, named step instead of an inferred one.
+- `SD_phase_sweep_test` — sweep widened from `[-3,+16]` to the driver's own clamp `[-8,+16]`, and it now **certifies the index claim before making it**.
+- `SD_bus_capture` — **new arm `-D ARM_AT_BUSY_RELEASE`**, which has NEVER RUN. It opens the window on the card's programming-busy release instead of on the arming CS fall. It is the only way this instrument can reach row **W13**.
+- Container-side, no bench effect: `cap_decode` went from 90+ s to 0.21 s on the capture that read as UNMEASURABLE; `baton_flip.sh`'s own PLAN ITEM check was scoped to the live block.
+
+## ⭐⭐ WHAT I DID **NOT** DO, AND WHY — read before you plan anything
+
+**#133 did not need a new capture arm, and I did not build one.** The queue said `SD_bus_capture`
+has no align-sweep arm and one had to be authored. It does not need one:
+
+- **`SD_phase_sweep_test` IS the align sweep**, and has been since May. It ran `[-3,+16]`; the driver
+  clamp is `[-8,+16]`. Both ends are now the clamp.
+- **R9 is already answered at the shipped offset** — `0`, as registered, off the clean 2026-09-01
+  capture, on the de-gated vehicle. Nothing needed to be re-run for that.
+- ⛔ **Reaching a non-shipped offset from `SD_bus_capture` requires `debugSetAlignDelayOffset()`,
+  which lives behind `SD_INCLUDE_INSTRUMENT`, which implies `SD_INCLUDE_DEBUG`** — the gate that
+  file spent a whole task REMOVING (`84184d9`), and whose measured cost is 734 sysclks in R6's
+  window and 952 in R12's. The file carries an explicit standing prohibition against re-adding it.
+  An align capture arm would re-contaminate the one clean vehicle we have, to corroborate a row
+  that is already answered.
+
+**So the plan item is satisfied by the sweep, not by a capture.** If Stephen wants wire-level
+corroboration at non-shipped offsets anyway, that is a decision to overturn a written prohibition
+and it is his to make, not mine to route around.
+
+---
+
+## RUN 1 — `fatchain`, and it answers your ROUND 54 question 1
+
+```
+./run_test.sh ../src/regression-tests/SD_RT_fatchain_tests.spin2 -t 120
+```
+
+**Your question was: is the SETUP diagnostic itself now a suspect?** ⭐ **Yes, and that is why the
+emission moved.** On `1c9aab8` the SETUP failure went 2 for 2 GOOD where the un-instrumented SHA had
+been 0 for 3, and the only added code that runs on the passing path was inside the write loops. It
+is now outside them.
+
+⛔ **RUN IT THREE TIMES.** Two passes is what created this problem; two more would not settle it.
+
+**PRE-REGISTERED, and written before the run:**
+
+| Outcome | What it means |
+|---|---|
+| SETUP **FAILS** on at least one of three | The in-step emission WAS the perturbation. ⭐ And you now get the classification for free: `firstFailureCode` plus the named step. **A short write preempts the ranked list; a create/open failure does not.** |
+| SETUP **passes 3 for 3** | The emission was NOT the perturbation, and the 0-for-3 vs 2-for-2 difference needs another explanation. ⚠ Note you already qualified this: three-for-three was `8c8b30d`'s fatchain and the suite moved between SHAs. |
+
+**Report verbatim:** the `SETUP: ok= firstFailureCode= secPerClus=` line from every run, and the
+`SETUP FAIL: step ...` line if one appears.
+
+---
+
+## RUN 2 — the align sweep across the whole clamp. **THIS IS THE PLAN ITEM.**
+
+```
+./run_test.sh ../diagnostic-tests/SD_phase_sweep_test.spin2 -D SYSCLK_350 -D SPI_25M -t 180
+```
+
+That puts it at 350 MHz and 25 MHz, i.e. **hp=7, the production cell**. 2 modes x 25 offsets = 50
+cells, read-only, no writes.
+
+**PRE-REGISTERED:**
+
+1. ⭐ **The index claim certifies first, or the sweep says nothing about the index.** Expect a line
+   `index claim: sector 0 changes in N of 512 bytes under a 1-bit rotation`. **N > 0 certifies it.**
+   ⛔ If it prints `INDEX CLAIM NOT CERTIFIED`, the per-cell PASS/FAIL is still Path B correctness
+   but is **NOT** evidence about the burst index — do not report it as R9.
+2. ⭐ **Offsets -8, -7, -6 and -5 must report IDENTICALLY.** `effectiveAlignDelay()` floors
+   `hp+offset` at 2, so at hp=7 all four land on `align_delay = 2` — one cell measured four times.
+   **A DIFFERENCE across those four is the finding**, not the sameness.
+3. A **single contiguous** passing band, with the production offset **+5 inside it**.
+   ⛔ **Falsification, stated in advance:** multiple plateaus, no band at all, or a band that
+   **excludes +5**. Any of those is a real finding about the shipped default and must not be
+   softened into "mostly passes".
+
+**Report:** the certification line, the full per-cell grid, and the margin summary's band and centre
+for both modes — **centre AND margin, never a bare band**.
+
+---
+
+## RUN 3 — W13, a row nothing has ever answered. **NEW ARM, NEVER RUN.**
+
+```
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D WRITE_CAPTURE -D PATTERN_LBA -D ARM_AT_BUSY_RELEASE -D EXPORT_CAP -t 400
+```
+
+⚠ **THIS ARM WRITES TO THE CARD** (position-stamped sector to the probe LBA), which is the same
+thing every `PATTERN_LBA` arm has always done.
+
+**Why it exists.** W13 asks for the samples from the last SCK rise to the CS rise, and from that CS
+rise to the next CS fall. A fall-armed window **cannot** contain them: 229_376 samples is 655 us at
+350 MHz and a write's programming busy runs into the **milliseconds**, so the window closes with CS
+still asserted. The 2026-09-01 write capture is exactly that — **one envelope, `cs_rise = None`** —
+which is why W13 has never been measured. This arm waits the busy out and opens the window on its
+release.
+
+**PRE-REGISTERED:**
+
+- The header must carry `arm=...ARM_AT_BUSY_RELEASE...`. **If that token is missing, the flag did
+  not take and nothing else in the run is about this arm.**
+- ⛔ **`stage reached = 6` (`STAGE_NO_BUSY`) means the detector never saw a busy hold.** That is a
+  finding about the transaction — the write never reached the card, or the card returned without
+  going busy — **not** about the capture. Report the stage and stop; do not retry blind.
+- On success, `python3 tools/cap_measure.py <the .cap>` should report **W13 as a first reading**
+  rather than `no data in this capture`. That is the whole objective.
+
+⚠ **One attempt.** This arm has never run on silicon; if it does not produce a window, hand back
+with the stage number rather than sweeping build flags at the bench.
+
+---
+
+## ⭐ IF THE BOARD IS DOWN
+
+You asked Stephen for a power cycle and the flip does not change that. If the board is not up, hand
+straight back saying so — **RUN 1 is 30 seconds of board time and it is the one that unblocks the
+fatchain classification**, so it is worth asking again for that alone.
+
+## THEN HAND BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+⛔ **Your flip will REFUSE unless the live run-order block names a PLAN ITEM** — and as of this
+crossing the check reads the **live** block only, so a line in a spent one will not satisfy it.
+`PLAN ITEM: none -- <why>` flips fine; silence does not.
