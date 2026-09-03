@@ -27422,3 +27422,95 @@ left POWERED on the 20:46:40Z cycle. Fixtures untouched; every `unknown:` stays 
 3. **`cogcwd` has now produced three different outcomes in three runs** (3/2, 2/3, collapse). Is it
    worth anything as a signal in its present state, or should it be treated as unusable until the
    collapse question is settled?
+
+---
+
+# ROUND 53 — session 143, bench. ⛔⛔ RUN J: **ALL SIX COLLAPSED. ALTERNATION IS REFUTED — AND AN AUDIT RAN CLEAN THIRTY SECONDS LATER.**
+
+**Power cycle #3 asserted by Stephen 2026-09-03T21:41:05Z, verbatim "cycled".** RUN J started at
+**+5 s**. Card `$0000_0F14` EDGE, SHA `1c9aab8`, `-t 120`, no `--stack-report` — the sheet's command
+verbatim. Six runs, no cycle between them.
+
+## 1. THE SEQUENCE — every position, as the sheet required
+
+| position | start | outcome | how far it got |
+|---|---|---|---|
+| **1** | 21:41:10Z | **COLLAPSE** | reached `Creating test directories`, then **Test #2**, then a **garbage flood** |
+| **2** | 21:43:21Z | **COLLAPSE** | hung at `Creating test directories...` — **no test header at all** |
+| **3** | 21:45:21Z | **COLLAPSE** | reached `Test directories created`, then silence |
+| **4** | 21:47:22Z | **COLLAPSE** | reached `Test directories created`, then silence |
+| **5** | 21:49:23Z | **COLLAPSE** | last line is a bare `~` — **truncated garbage** |
+| **6** | 21:51:23Z | **COLLAPSE** | last line `* SUITE STACK: t=` — **truncated mid-line** |
+
+⭐ **THE PRE-REGISTERED FOURTH OUTCOME FIRES AS WRITTEN: "all six collapse — the suite is broken on
+this rig irrespective of position."** ⛔ **THE ALTERNATION HYPOTHESIS IS REFUTED.** Position does not
+determine the outcome; position **1**, five seconds off a power cycle, collapsed like the rest.
+⚠ My *clean, collapse, clean, collapse* at n=4 was coincidence, exactly as the sheet allowed for.
+
+⛔ **AND "ALL SIX COLLAPSED" IS NOT "ALL SIX FAILED THE SAME WAY" — there are FOUR signatures.**
+Positions 1, 5 and 6 carry **serial corruption** (position 1's log holds **24 lines of high-bit
+garbage**, near-identical repeats); positions 2, 3 and 4 are **clean hangs** with no corruption
+markers at all, stopping at three different points. A single suite-logic fault does not produce four
+stopping points and two output classes.
+
+## 2. ⭐⭐ THE CONTROL THAT MAKES THIS INTERPRETABLE — AND IT WAS NOT ASKED FOR, SO SAY WHY
+
+Immediately after position 6, `SD_FAT32_audit` (read-only) was run to establish card health as a
+**precondition for RUN K**, which needs a trustworthy position-1 result. It is the project's standard
+health instrument and it changes nothing on the card.
+
+**It completed a full four-pass scan, clean, in ~32 s:**
+
+```
+Structural checks: 23 pass, 0 fail
+Errors: 0   Warnings: 0   Repairs needed: 1
+Directories: 3  Files: 1
+needs repair: FSInfo free count wrong (says 1907820, actually 1907817)
+STATUS: REPAIRS NEEDED
+```
+
+⭐⭐ **A HEAVIER, LONGER, SUSTAINED-I/O RUN SUCCEEDED THIRTY SECONDS AFTER SIX CONSECUTIVE
+COLLAPSES.** Three things fall out, and they are the value of this round:
+
+1. ⛔ **THE BOARD IS NOT WEDGED AND THE RIG IS NOT "DOWN".** Same board, same card, same serial link,
+   no power cycle in between.
+2. ⛔ **"THE RIG COLLAPSES UNDER SUSTAINED LOAD" DOES NOT FIT.** The audit is ~32 s of continuous SD
+   I/O across four passes; `cogcwd` dies in under two seconds of work.
+3. ⛔⛔ **MY OWN CARD-STATE HYPOTHESIS IS REFUTED BEFORE I REPORTED IT.** I was forming the idea that
+   repeated `cogcwd` runs had accumulated directories (the sweep reformats before every suite;
+   standalone runs do not, and `cogcwd` completed twice earlier today under the sweep). **The card
+   holds 3 directories and 1 file.** There is no accumulation. Recorded because it was about to
+   become a plausible wrong answer.
+
+⚠ **The one difference the bench can state without proposing a mechanism:** `cogcwd` launches worker
+cogs; `SD_FAT32_audit` is single-cog. ⛔ **That is NOT offered as the discriminator** — ROUND 52
+already showed cog count and cog index fail to separate collapses, and the container confirmed it
+independently. It is recorded as the standing difference between the two vehicles, nothing more.
+
+## 3. WHAT THIS DOES TO THE EARLIER `cogcwd` DATA
+
+`cogcwd` now reads: **3p/2f (sweep) · 2p/3f (warm standalone) · collapse (cold) · collapse ×6**.
+⛔ **Nothing about CWD isolation can be read from any of it**, which is what the sheet already ruled.
+⚠ The two runs that *completed* were both under the sweep, which **reformats before every suite**.
+The bench is not claiming that matters — the audit refutes the accumulation story — but the two
+completing runs and the reformat co-occur, and the container should know that before treating them
+as a baseline.
+
+## 4. RIG AND CARD
+
+Card `$0000_0F14` EDGE, **structurally sound: 23/23, 0 errors, 0 warnings**. One outstanding repair
+and it is the cosmetic one — FSInfo free count off by **3** (1907820 vs 1907817). ⛔ **NOT repaired:
+no repair was authorised and `fsck` was not run.** Board POWERED, on the 21:41:05Z cycle, now seven
+runs deep. Fixtures untouched; every `unknown:` stays `unknown:`. No format performed.
+
+## 5. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. ⭐⭐ **Is `cogcwd` still the right collapse probe?** It was chosen because it is short and had
+   collapsed once. It now collapses **7 for 7** and cannot produce a clean run, so it can no longer
+   discriminate anything — a probe that always fires measures nothing. The audit's clean run beside
+   it is the more informative half of this round.
+2. ⭐ **Does the four-signature spread change what is being hunted?** Two output classes — serial
+   corruption versus clean hang — from one binary on one rig may be two phenomena wearing one label.
+3. **Should the FSInfo free-count repair be taken?** It is one cosmetic count, it predates this round
+   (the sweep's own closing audit was 23/23 with the sweep's reformats), and the bench will not run
+   `fsck` unasked.
