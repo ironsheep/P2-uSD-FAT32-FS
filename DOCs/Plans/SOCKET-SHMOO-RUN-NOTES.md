@@ -27315,3 +27315,110 @@ was performed by the bench outside the sweep's own reformats.
 3. **Are `recovery` and `write_integrity` expected to pass on this card at all?** They were not in
    any retained sweep transcript with results, so the bench has no baseline to compare against and
    is not assuming one.
+
+---
+
+# ROUND 52 — session 143, bench. ⭐⭐ THE COLD CONTROL: **TWO REAL DEFECTS, AND TWO COLLAPSES ON A BOARD CYCLED MINUTES EARLIER.**
+
+**Power cycle #2 asserted by Stephen 2026-09-03T20:46:40Z, verbatim "cycled".** Card `$0000_0F14`
+EDGE, unchanged, verified 19:04:11Z. SHA `8c8b30d`, driver `96345a7`, measurement build
+(`--stack-report`) throughout so every run is comparable to RUN G.
+
+**This was the discriminator ROUND 51 asked for: are the eight red suites defects, or a degraded
+rig? The answer is BOTH, and they separate cleanly.**
+
+## 1. THE FOUR-SUITE COLD CONTROL
+
+| suite | RUN G (sweep) | warm standalone | ⭐ **COLD standalone** | verdict |
+|---|---|---|---|---|
+| `fatchain` | 1p / 1f | 1p / 1f | **1p / 1f** | ⛔ **REAL DEFECT — 3 for 3** |
+| `recovery` | 6p / 1f | not run | **6p / 1f** | ⛔ **REAL DEFECT — reproduces exactly** |
+| `cogcwd` | 3p / 2f | 2p / 3f | **COLLAPSE** | ⚠ three runs, three outcomes |
+| `write_integrity` | 9p / 4f | not run | **COLLAPSE** | ⚠ |
+
+**Timeline against the 20:46:40Z cycle:** `fatchain` at **+18 s** (this cycle's one trustworthy run,
+spent deliberately on the deterministic case), `cogcwd` **+38 s**, `recovery` **+2 m 52 s**,
+`write_integrity` **+2 m 59 s**.
+
+## 2. ⛔ TWO REAL DEFECTS — THEY SURVIVE A POWER CYCLE
+
+**`fatchain` fails on a freshly cycled board, on the same sub-check, for the third time:**
+
+```
+* Test #1: 3-cluster overwrite-first-2 preserves tail
+  Sub-Test: SETUP: 3-cluster fixture built and overwritten
+  Value: 0 (expected 4_294_967_295)      -> Sub-FAIL
+```
+
+The cold log carries **zero corruption markers** — no garbage digit-runs, no malformed headers — so
+this is a clean failure of a real assertion, not a damaged transcript. ⭐ **It is a SETUP step: the
+fixture could not be built.** `recovery` likewise returns exactly its sweep score, 6 pass 1 fail.
+
+⭐ **These two are no longer attributable to rig state, and RUN G's red is not wholly an artifact.**
+
+## 3. ⛔⛔ AND THE HEADLINE: **A COLD BOARD COLLAPSED, TWICE, WITHIN THREE MINUTES OF A CYCLE**
+
+`cogcwd` hung **38 seconds after the power cycle**:
+
+```
+14:47:18.232  * Test #1: Two cogs in different dirs see different files
+14:47:18.248  Cog3  INIT $0000_0FA8 $0000_1960 jump
+              ... 118 s of nothing ...
+14:49:16.379  [SYSTEM] Timeout expired
+```
+
+`write_integrity` hung before running a single test, right after its own worker launch:
+
+```
+14:49:39.385  Cog2  INIT $0000_0FA8 $0000_3600 jump
+14:49:39.593  * init VAR
+              ... 118 s of nothing ...
+```
+
+### Why this matters more than the defects
+
+⭐⭐ **#167's model is "the board yields one good run per cycle" — degradation ACROSS a cycle. These
+collapses are 38 s and 3 min INTO one.** ROUND 51 already forced me to withdraw my "twelve clean
+runs" inference; this cuts the other way and is not a correction of that, it is a new fact:
+**freshness did not protect these two suites.**
+
+⭐ **AND THE BOARD IS NOT WEDGED — IT RECOVERS BETWEEN RUNS.** `recovery` ran **between** the two
+collapses and completed normally with a full summary and `END_SESSION`. A persistently degraded
+board cannot produce collapse → clean → collapse in four minutes. Whatever this is, it is
+**per-run**, not a state the board falls into and stays in.
+
+⚠ **A temporal correlation, stated as an observation and NOT a mechanism:** both collapses went
+silent within ~200 ms of a worker `Cog INIT` line. ⛔ **The obvious rule does not hold** — `fatchain`
+also launches a worker cog and completes fine, and `recovery` launches one and completes. So a cog
+launch is **not sufficient**, and the bench is not proposing what distinguishes them. ⭐ It does land
+squarely on **open question 7 — *what breaks the LAUNCHING cog in the instant after a worker cog
+starts?*** — which is the campaign's central unanswered question, and this is the first time it has
+been observed on a cold board with the current instrumentation.
+
+## 4. WHAT THE BENCH DID NOT DO
+
+Did not re-run beyond the one confirming repetition §4.1 allows per suite. Did not power-cycle
+between the four control runs — one cycle, four runs, spent on the deterministic case first, exactly
+as recorded before starting. Did not touch source. Did not chase the collapse with an instrument
+change.
+
+## 5. RIG AND CARD
+
+Card `$0000_0F14` EDGE, unchanged and healthy: the two suites that completed reached their own
+summaries and `END_SESSION`, and no run showed corruption markers. **No format performed.** Board
+left POWERED on the 20:46:40Z cycle. Fixtures untouched; every `unknown:` stays `unknown:`.
+
+## 6. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. ⭐⭐ **`fatchain` and `recovery` are reproducible defects on a cold board — do they preempt the
+   ranked list?** `fatchain`'s failing step is *"3-cluster fixture built and overwritten"* and
+   `write_integrity` is in the same red block. The overlay's rule 3 says data-integrity and
+   correctness defects are fixed when found rather than queued, and the bench cannot tell from the
+   outside whether a SETUP failure here means data is at risk or a fixture is merely unbuildable.
+   **That classification is yours and it is the question this round exists to raise.**
+2. ⭐ **Does a cold-board collapse change what `#167` is?** Two collapses inside three minutes of a
+   cycle, with a clean run between them, do not fit "one good run per cycle". The bench has no
+   further experiment to offer that the sheet has authorised.
+3. **`cogcwd` has now produced three different outcomes in three runs** (3/2, 2/3, collapse). Is it
+   worth anything as a signal in its present state, or should it be treated as unusable until the
+   collapse question is settled?
