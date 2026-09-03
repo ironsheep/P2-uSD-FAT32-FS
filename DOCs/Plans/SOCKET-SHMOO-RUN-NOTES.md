@@ -27203,3 +27203,115 @@ still on the 19:06:41Z cycle. Fixtures untouched; every `unknown:` stays `unknow
    any gate result today.
 3. **Does RUN G re-run in full once fixed**, or does the container want the watermark specifically?
    The bench will run whatever the sheet says; it is not proposing an order.
+
+---
+
+# ROUND 51 — session 143, bench. ⛔⛔ RUN G RAN. **8 SUITES RED IN THREE DIFFERENT CLASSES, AND THE ONE NUMBER THE SWEEP WAS FOR IS MISSING.**
+
+**Card** `$0000_0F14` EDGE, verified by instrument 19:04:11Z. **Scoped SHA `8c8b30d`**, driver
+`96345a7`. Board still on the **19:06:41Z** cycle. Transcript `tools/logs/sweep_260903-140711.txt`.
+
+⭐ **THE GATE FIX WORKS.** Phase 1b2 passed at the bench — five roots, one driver copy each,
+matching by hand the count I took in ROUND 50. Phase 1c passed. The sweep reached hardware and ran
+all 29 suites. **21 green, 8 red.**
+
+## 1. ⛔ FOUR COLLAPSES — `0 pass, 0 fail`, RUN TO THE TIMEOUT CEILING, THREE DISTINCT SIGNATURES
+
+These did not fail tests. They **stopped emitting** and sat until the harness ceiling.
+
+| suite | budget | last thing seen |
+|---|---|---|
+| `crc_validation` | 121 s | passed **#1–#23**, then silent from 14:18:15.619 — **116 s of nothing** |
+| `read_write` | 181 s | reached **#34**, silent from 14:21:44 — ~158 s |
+| `directory` | 121 s | **`* Test #`** — a header with **no number**, then silence |
+| `stress` | 121 s | **`MAILBOX: cog 0_000_000_000_000_…_0`** — a garbage digit-run |
+
+⭐⭐ **THE LAST TWO ARE THE PROJECT'S OWN RECORDED SIGNATURE.** ROUND 23 logged
+*"garbage line `Test #0_000_000_...` at test #14"* on `mount_tests`. Same shape, same rig, two
+suites, tonight. This is debug-output corruption, not a test result.
+
+⛔ **AND `crc_validation` PASSED 31/31 STANDALONE 70 MINUTES EARLIER** (13:09, ~4 s). `stress` passed
+5/5 at 13:13. **The same binaries collapsed inside the sweep.**
+
+## 2. ⛔⛔ I MUST CORRECT MY OWN LAST TWO HAND-BACKS ON `#167`
+
+ROUNDS 48/50 reported *"twelve runs on one cycle, zero collapses"* as evidence against the
+one-good-run-per-cycle model, and ROUND 50 called it *"a third independent piece of evidence."*
+**That reading does not survive tonight.** Four collapses landed in a single sweep on that same
+cycle, at roughly 70–95 minutes past it.
+
+⚠ **What was actually wrong with my inference: every one of those twelve runs was SHORT** — 2 to
+40 seconds. **This sweep is the first LONG continuous load this session**, and it is where the
+collapses appeared. *"Short runs stay clean late in a cycle"* and *"long runs stay clean late in a
+cycle"* are different claims, and I generalised the first into the second. #167's own history is
+long-run collapses (the ~300 s export). **Recorded as a correction rather than left standing.**
+
+## 3. FOUR TEST-LEVEL FAILURES — CLEAN LOGS, AND THEY SPLIT IN TWO
+
+No corruption markers, no truncation; each reached its own summary line.
+
+| suite | sweep | **confirming re-run, standalone, same measurement build** | verdict |
+|---|---|---|---|
+| `fatchain` | 1 pass, 1 fail | **1 pass, 1 fail — IDENTICAL** | ⭐ **DETERMINISTIC** |
+| `cogcwd` | 3 pass, 2 fail | **2 pass, 3 fail — DIFFERENT** | ⛔ **NONDETERMINISTIC** |
+| `recovery` | 6 pass, 1 fail | not re-run | unknown |
+| `write_integrity` | 9 pass, 4 fail | not re-run | unknown |
+
+⭐ **`fatchain` is the solid one.** Both runs fail the same sub-check, and it is a **SETUP** step:
+
+```
+Sub-Test: SETUP: 3-cluster fixture built and overwritten
+Value: 0 (expected 4_294_967_295)
+```
+
+⛔ **`cogcwd` moved between runs on the same board and same build** — 3/2 then 2/3 — so it is not a
+stable signal and must not be read as one. Its failing sub-checks were *"main CWD intact"* and
+*"worker CWD intact"* under repeated file operations.
+
+⚠ **Every one of these is `expected true, got 0`** — a boolean/SETUP failure, not a value mismatch.
+The bench is NOT attributing them; separating *real defect* from *degraded rig* needs a fresh board,
+which is section 6.
+
+## 4. ⛔⛔ THE WATERMARK — THE SWEEP'S WHOLE PURPOSE — IS NOT ANSWERED, AND ITS SUGGESTION IS A TRAP
+
+```
+Max watermark: 138 of 512 longs (SD_RT_error_injection_tests)
+Suggested release STACK_SIZE: 176 (max + 32, rounded up to multiple of 16)
+Apply ONLY after a FULL green sweep; annotate with sweep date + card serial.
+```
+
+⛔ **`crc_validation` reported NO watermark — it is one of the four that collapsed.** That is
+precisely the suite the brief named as *"carries the deepest chain"* and *"the number Q3 turns on."*
+Four suites show `-`: `crc_validation`, `read_write`, `directory`, `stress`.
+
+⛔⛔ **AND THE SUGGESTED 176 IS LOWER THAN WHAT IS ALREADY KNOWN TO BE NEEDED.** ROUND 48 measured
+`crc_validation` at **156** in the *shipping* build. By the formula's own arithmetic that is
+156 + 32 = 188 → **192**. The sweep suggests **176**. ⭐ **Applying it would SHRINK the stack below a
+figure this campaign has already measured**, and 192 is the value in the tree today. The guard rail
+held — *"Apply ONLY after a FULL green sweep"*, and this is not one — but the number is printed
+without that arithmetic beside it, and it is the kind of number that gets adopted.
+
+**Q2 and Q3 both remain OPEN.** No certification (8 red) and no usable measurement-build watermark.
+⚠ `reconcile_test_counts.py` was not run: it refuses a transcript with any failure, as briefed.
+
+## 5. RIG AND CARD
+
+Sweep-start fsck: **"clean after 20 repairs (reclaimed lost chains)"** — the card carried 20 lost
+chains into the sweep, from the session's earlier standalone runs. ⭐ **Closing audit OK, 23/23** —
+the card is structurally sound *after* all of this, which is what makes the collapses look like the
+board rather than the card. Reformat ran clean before every suite (29 of 29, ~12 s each). No format
+was performed by the bench outside the sweep's own reformats.
+
+## 6. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. ⭐⭐ **The discriminator I cannot run without Stephen: the four test-level failures on a FRESH
+   board.** If `fatchain` still fails cold, it is a defect and the 8-red sweep has a real finding in
+   it. If it passes cold, the whole red block is rig state. **A power cycle is being requested of
+   Stephen now**; the bench will re-run `fatchain`, `cogcwd`, `recovery` and `write_integrity` cold
+   and report, since that is the same question the sheet already asked.
+2. ⛔ **Does the sweep's `Suggested release STACK_SIZE` line need the guard the formula has?** It can
+   print a value below a known-needed one whenever a deep suite fails to report. Printing
+   *"N suites reported no watermark — suggestion withheld"* would have refused rather than suggested.
+3. **Are `recovery` and `write_integrity` expected to pass on this card at all?** They were not in
+   any retained sweep transcript with results, so the bench has no baseline to compare against and
+   is not assuming one.
