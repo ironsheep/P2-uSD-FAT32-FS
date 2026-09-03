@@ -132,7 +132,7 @@ PRI runSuiteBody()
     runTests()
     suite_done := 1
 
-PRI runTests() | status, handle, secPerClus, clusterBytes, freeSec, freeClus, needClus, totalSec, secIdx, clusIdx, bytesRead, bytesTotal, expectVal, fullReadOk, headOk, tailOk, leadingOk, appendOk, setupOk
+PRI runTests() | status, handle, secPerClus, clusterBytes, freeSec, freeClus, needClus, totalSec, secIdx, clusIdx, bytesRead, bytesTotal, expectVal, fullReadOk, headOk, tailOk, leadingOk, appendOk, setupOk, setupWhy, written
 '' Main entry point for the write-path FAT-chain regression tests
 ''
 '' Group A proves a cross-boundary in-place overwrite follows the FAT chain;
@@ -182,16 +182,30 @@ PRI runTests() | status, handle, secPerClus, clusterBytes, freeSec, freeClus, ne
         ' produced a file that was simply not the 3-cluster shape the test describes,
         ' and the verification below then reported it as the FAT-chain bug under
         ' investigation. Setup failures must be attributed to setup.
+        ' *** SAY WHICH STEP FAILED AND WHAT IT RETURNED. *** setupOk is one boolean over
+        ' three distinct causes -- the create failed, a build write went short, or an
+        ' overwrite write went short -- and on 2026-09-03 the bench reported this SETUP
+        ' failing 3 for 3 on a cold board with no way to tell which. A short write here is a
+        ' DATA-CORRECTNESS finding and an unbuildable fixture is not, so the artifact has to
+        ' distinguish them or the classification cannot be made from outside.
         setupOk := false
+        setupWhy := 0                                   ' 0 = no failure recorded yet
         handle := sd.createFileNew(@fcFileA)
+        if handle < 0
+            setupWhy := handle                          ' the create's own code
+            debug("  SETUP FAIL: createFileNew returned ", sdec_(handle))
         if handle >= 0
             setupOk := true
             repeat clusIdx from 0 to 2
                 expectVal := clusterValue(clusIdx, A_ORIG_C0, A_ORIG_C1, A_ORIG_C2)
                 repeat secIdx from 0 to secPerClus - 1
                     utils.fillBufferWithValue(@wBuf, sd.SECTOR_SIZE, expectVal)
-                    if sd.writeHandle(handle, @wBuf, sd.SECTOR_SIZE) <> sd.SECTOR_SIZE
+                    written := sd.writeHandle(handle, @wBuf, sd.SECTOR_SIZE)
+                    if written <> sd.SECTOR_SIZE
                         setupOk := false
+                        if setupWhy == 0
+                            setupWhy := written
+                            debug("  SETUP FAIL: build write clus ", udec_(clusIdx), " sec ", udec_(secIdx), " returned ", sdec_(written), " of ", udec_(sd.SECTOR_SIZE), " handleError ", sdec_(sd.handleError(handle)))
             sd.closeFileHandle(handle)
 
         ' Overwrite ONLY the first two clusters IN PLACE (crosses the c0->c1 boundary).
@@ -203,11 +217,18 @@ PRI runTests() | status, handle, secPerClus, clusterBytes, freeSec, freeClus, ne
                 expectVal := clusterValue(clusIdx, A_NEW_C0, A_NEW_C1, A_NEW_C1)
                 repeat secIdx from 0 to secPerClus - 1
                     utils.fillBufferWithValue(@wBuf, sd.SECTOR_SIZE, expectVal)
-                    if sd.writeHandle(handle, @wBuf, sd.SECTOR_SIZE) <> sd.SECTOR_SIZE
+                    written := sd.writeHandle(handle, @wBuf, sd.SECTOR_SIZE)
+                    if written <> sd.SECTOR_SIZE
                         setupOk := false
+                        if setupWhy == 0
+                            setupWhy := written
+                            debug("  SETUP FAIL: overwrite write clus ", udec_(clusIdx), " sec ", udec_(secIdx), " returned ", sdec_(written), " of ", udec_(sd.SECTOR_SIZE), " handleError ", sdec_(sd.handleError(handle)))
             sd.closeFileHandle(handle)
         else
             setupOk := false
+            if setupWhy == 0
+                setupWhy := handle
+                debug("  SETUP FAIL: openFileWrite returned ", sdec_(handle))
 
         ' Read the whole file back and verify.  The decisive check is that the untouched
         ' 3rd cluster still holds A_ORIG_C2 and the read reaches the full 3*clusterBytes (no
@@ -217,6 +238,7 @@ PRI runTests() | status, handle, secPerClus, clusterBytes, freeSec, freeClus, ne
         ' Setup is scored FIRST and separately. Without it a fixture that was never
         ' built correctly produced tail/head mismatches indistinguishable from the
         ' FAT-chain defect this test exists to detect.
+        debug("  SETUP: ok=", sdec_(setupOk), " firstFailureCode=", sdec_(setupWhy), " secPerClus=", udec_(secPerClus))
         utils.evaluateSubBool(setupOk, @"SETUP: 3-cluster fixture built and overwritten", true)
         totalSec   := 3 * secPerClus
         bytesTotal := 0
