@@ -49,6 +49,33 @@
 #      then there is no signal to consult and flagging every call site would be noise.
 #      Once the field lands, every method calling searchDirectory() must read it.
 #
+#   6. A LITERAL CODE SUBSTITUTED WHERE THE REAL ONE IS ALREADY IN HAND -- rules 1 and 5
+#      both watch CALL SITES, and that is where they stop. Once a branch has captured a
+#      status (`if (wr_status := writeSector(..)) < 0`), the code is IN A VARIABLE, and
+#      nothing was watching what the branch then reported. On 2026-09-03 the bench found
+#      two live defects of exactly that shape, in a driver that had passed rules 1-5 clean:
+#
+#          if (wr_status := flushHandleBuffer(handle)) < 0
+#              bytes_written := wr_status          ' the real code, correctly surfaced
+#              setHandleError(handle, E_IO_ERROR)  ' ...and a DIFFERENT one, one line later
+#
+#      That shipped `writeHandle()` returning -5 while `handleError()` said -7 for the SAME
+#      call, and `lastFlushError()` disagreeing with `closeFileHandle()` about one flush.
+#      Punch (w) could not see them: they are plain ASSIGNMENTS, not call sites, and one of
+#      them carried a long comment correctly defending its inline placement while assigning
+#      the wrong constant.
+#
+#      So: inside a branch whose condition captured a status, a literal `E_*` constant is a
+#      finding. The captured variable holds what actually happened; a constant there is a
+#      second, unsourced opinion about the same failure. Exempt with
+#      `' code intentionally substituted: <reason>` where the branch genuinely reports a
+#      DIFFERENT condition from the one the call reported.
+#
+#      MEASURED BEFORE BEING ADOPTED: 2 findings on the pre-fix tree -- exactly the two real
+#      defects -- and 0 on the fixed one, across 13_578 lines. Precision 2 of 2, no false
+#      positives. A rule that fires only where the defect is is worth more than a broader
+#      one nobody trusts.
+#
 #   4. BOOLEAN XOR STATUS CODE — the governing convention for the driver (plan §14.4)
 #      is that a method returns EITHER a boolean OR a status code, never both, with
 #      failure detail in a companion field. The hybrid is not a style preference: in
@@ -275,6 +302,33 @@ for f in "${SRCS[@]}"; do
                 }
             }
 
+            # ---- rule 6: a literal code substituted inside a capture branch ---
+            # The branch below a capture already HOLDS what happened. A literal E_* there is
+            # a second opinion about the same failure, and the two shipped as -5 and -7 for
+            # one call. See the header for the measurement that justified this rule.
+            if (match(bare, "^(if|elseif|ifnot)[[:space:]]*\\([[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*:=[[:space:]]*[A-Za-z_][A-Za-z0-9_]*\\(")) {
+                capvar = bare
+                sub(/^(if|elseif|ifnot)[[:space:]]*\([[:space:]]*/, "", capvar)
+                sub(/[[:space:]]*:=.*$/, "", capvar)
+                capind = match(c, /[^ ]/) - 1
+                for (k = ln + 1; k <= NR; k++) {
+                    kb = trim(code[k])
+                    if (kb == "") continue
+                    kind = match(code[k], /[^ ]/) - 1
+                    if (kind <= capind) break
+                    if (kb !~ /:=/ && kb !~ /setHandleError|recordFlushError/) continue
+                    if (match(kb, /(^|[^A-Za-z0-9_])E_[A-Z0-9_]+([^A-Za-z0-9_]|$)/)) {
+                        konst = substr(kb, RSTART, RLENGTH)
+                        gsub(/[^A-Za-z0-9_]/, "", konst)
+                        if (cmt[k] ~ /'"'"'[[:space:]]*code intentionally substituted:[[:space:]]*[^[:space:]]/) {
+                            exempt++
+                        } else {
+                            emit("R6", k, konst " substituted inside a branch that already captured `" capvar "` at :" ln " -- that variable holds what actually happened, and two codes for one failure is how writeHandle() returned -5 while handleError() said -7. Use `" capvar "`, or add \"'"'"' code intentionally substituted: <reason>\"")
+                        }
+                    }
+                }
+            }
+
             # ---- rule 2: unchecked allocateCluster() result -------------------
             if (match(bare, "^[A-Za-z_][A-Za-z0-9_]*(\\[[^]]*\\])?[[:space:]]*:=[[:space:]]*allocateCluster\\(")) {
                 v = bare; sub(/[[:space:]]*:=.*$/, "", v); sub(/\[.*$/, "", v)
@@ -349,7 +403,7 @@ if [[ "$SEARCH_FIELD_PRESENT" -eq 0 ]]; then
     echo -e "  It arms itself automatically once that field lands (plan §14.3 / OQ-4)."
 fi
 [[ "$exempt_total" -gt 0 ]] && \
-    echo -e "  ${CYAN}${exempt_total} call site(s) exempted${NC} by an explicit \"status intentionally ignored:\" (rule 1) or \"status intentionally flattened:\" (rule 5) comment."
+    echo -e "  ${CYAN}${exempt_total} call site(s) exempted${NC} by an explicit \"status intentionally ignored:\" (rule 1), \"status intentionally flattened:\" (rule 5) or \"code intentionally substituted:\" (rule 6) comment."
 
 echo ""
 if [[ "$total" -eq 0 ]]; then
