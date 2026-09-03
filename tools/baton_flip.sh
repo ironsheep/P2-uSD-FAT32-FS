@@ -110,10 +110,40 @@ echo "  roster    : $sha_roster"
 # no STATUS line, and for the same reason -- an unanswered question is how five of them went
 # by. Blocking a flip outright would be worse than the disease: an idle bench costs more than
 # an off-plan sheet.
+# ⛔ THE LINE IS READ FROM THE LIVE BLOCK, NOT FROM THE FILE. This check first shipped as
+# `grep ... | head -1` over the whole sheet, which would have gone green FOREVER after its
+# first use: the sheet is append-only and 5_800 lines long, so the FIRST PLAN ITEM line ever
+# written would have satisfied every later crossing and the banner would have printed that
+# same stale item every time. A gate whose scope is history certifies history -- the defect
+# this project already fixed in run_regression.sh's staleness check and in check_debug_cap's
+# hand-maintained roster. Found 2026-09-03, before the first crossing could bake it in.
+#
+# The sheet's own invariant supplies the scope: "there is exactly one live entry point, and
+# it is the LAST section in the file". So the region searched is the last THIS IS THE ORDER
+# heading to EOF, and a PLAN ITEM line in a spent block is invisible to it.
+SHEET_LIVE_MARK='THIS IS THE ORDER'
 if [ -f "$SHEET_FOR_PLAN" ]; then
-    if ! grep -qE '^\*?\*?PLAN ITEM:' "$SHEET_FOR_PLAN"; then
+    LIVE_FROM="$(grep -n "$SHEET_LIVE_MARK" "$SHEET_FOR_PLAN" | tail -1 | cut -d: -f1)" || true
+    if [ -z "$LIVE_FROM" ]; then
         echo "" >&2
-        echo "REFUSING TO FLIP -- the run sheet names no PLAN ITEM for this crossing." >&2
+        echo "REFUSING TO FLIP -- the run sheet has no live run-order block." >&2
+        echo "" >&2
+        echo "  Nothing in it matches: $SHEET_LIVE_MARK" >&2
+        echo "  That marker is what scopes the PLAN ITEM search to the CURRENT crossing" >&2
+        echo "  rather than to every crossing that ever ran. Without it the check would" >&2
+        echo "  read a spent block and pass on a plan item nobody is working." >&2
+        echo "" >&2
+        echo "  Head the live block with it, as the sheet's own rule already requires." >&2
+        exit 1
+    fi
+    PLAN_LINE="$(sed -n "${LIVE_FROM},\$p" "$SHEET_FOR_PLAN" | grep -E '^\*?\*?PLAN ITEM:' | tail -1)" || true
+    if [ -z "$PLAN_LINE" ]; then
+        echo "" >&2
+        echo "REFUSING TO FLIP -- the LIVE run-order block names no PLAN ITEM." >&2
+        echo "" >&2
+        echo "  Searched from line $LIVE_FROM ($SHEET_LIVE_MARK) to the end of the sheet." >&2
+        echo "  A PLAN ITEM line in an earlier, spent block does NOT count -- that is the" >&2
+        echo "  whole point of scoping the search to the live one." >&2
         echo "" >&2
         echo "  Add one line to the live run-order block:" >&2
         echo "    PLAN ITEM: #133 -- the align sweep the four-wire campaign is waiting on" >&2
@@ -124,7 +154,7 @@ if [ -f "$SHEET_FOR_PLAN" ]; then
         echo "  question being asked, and the plan did not move in any of them." >&2
         exit 1
     fi
-    printf 'plan item  : %s\n' "$(grep -hE '^\*?\*?PLAN ITEM:' "$SHEET_FOR_PLAN" | head -1 | sed 's/^\**PLAN ITEM:[[:space:]]*//')"
+    printf 'plan item  : %s\n' "$(printf '%s' "$PLAN_LINE" | sed 's/^\**PLAN ITEM:\**[[:space:]]*//')"
 fi
 
 # Central owns the decision. It re-checks clean+staged and execs `baton.sh hold`;
