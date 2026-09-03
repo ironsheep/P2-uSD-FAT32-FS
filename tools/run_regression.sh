@@ -1732,8 +1732,46 @@ if [[ ${#RESULT_NAMES[@]} -gt 0 ]]; then
         if [[ "$STACK_REPORT" == true ]]; then
             SUGGESTED=$(( ((STACK_MAX + 32 + 15) / 16) * 16 ))
             echo -e "  Max watermark: ${BOLD}${STACK_MAX}${NC} of ${STACK_MAX_SIZE} longs (${STACK_MAX_SUITE})"
-            echo -e "  Suggested release STACK_SIZE: ${BOLD}${SUGGESTED}${NC} (max + 32, rounded up to multiple of 16)"
-            echo -e "  ${YELLOW}Apply ONLY after a FULL green sweep; annotate with sweep date + card serial.${NC}"
+
+            # ⛔⛔ THE SUGGESTION IS WITHHELD RATHER THAN QUALIFIED, AND HERE IS WHY.
+            # On 2026-09-03 this line printed "Suggested release STACK_SIZE: 176" from a
+            # sweep in which FOUR suites collapsed and reported no watermark at all -- one
+            # of them SD_RT_crc_validation_tests, which carries the deepest chain and is the
+            # only suite that has ever set this number. 176 is BELOW the 192 already in the
+            # tree, and below a figure this campaign had already measured. The "apply only
+            # after a full green sweep" caveat was printed underneath it and held, but a
+            # number is adopted far more readily than a caveat is obeyed, and a suggestion
+            # that can be lower than what is known to be needed is a trap rather than an
+            # instrument. A max over an incomplete set is a FLOOR, not a maximum.
+            MISSING_WM=0
+            for j in "${!RESULT_STACK[@]}"; do
+                [[ "${RESULT_STACK[$j]}" == "-" ]] && MISSING_WM=$((MISSING_WM + 1))
+            done
+            # ⚠ STRIP THE TRAILING COMMENT BEFORE READING THE NUMBER. The shipping line is
+            # `STACK_SIZE = 192   ' 192 longs = 768 bytes (CERTIFIED: ...)` -- a naive number
+            # grab returns "192 768" and every later arithmetic test then dies with a syntax
+            # error, which in a `[[ ]]` is silent enough to be missed. Caught in a bench-shaped
+            # rehearsal of this exact branch.
+            CURRENT_SS=$(grep -A2 '^#else' "$SCRIPT_DIR/../src/micro_sd_fat32_fs.spin2" 2>/dev/null \
+                         | grep -m1 'STACK_SIZE' | sed "s/'.*//" \
+                         | grep -oE '=[[:space:]]*[0-9_]+' | tr -d '=[:space:]_')
+
+            if [[ $MISSING_WM -gt 0 ]]; then
+                echo -e "  ${RED}Suggested release STACK_SIZE: WITHHELD -- ${MISSING_WM} suite(s) reported no watermark.${NC}"
+                echo -e "  ${RED}A maximum over an incomplete set is a FLOOR. Suites that did not report:${NC}"
+                for j in "${!RESULT_STACK[@]}"; do
+                    [[ "${RESULT_STACK[$j]}" == "-" ]] && echo "        ${RESULT_NAMES[$j]}"
+                done
+                echo    "        The deepest chain has historically been SD_RT_crc_validation_tests."
+            elif [[ -n "$CURRENT_SS" && $SUGGESTED -lt $CURRENT_SS ]]; then
+                echo -e "  ${RED}Suggested release STACK_SIZE: WITHHELD -- the formula yields ${SUGGESTED},${NC}"
+                echo -e "  ${RED}which is BELOW the ${CURRENT_SS} currently in the driver. Shrinking a stack needs${NC}"
+                echo -e "  ${RED}a deliberate decision against the history at the STACK_SIZE CON, not a sweep${NC}"
+                echo -e "  ${RED}that happened to go shallower. That constant has fallen below its own rule twice.${NC}"
+            else
+                echo -e "  Suggested release STACK_SIZE: ${BOLD}${SUGGESTED}${NC} (max + 32, rounded up to multiple of 16)"
+                echo -e "  ${YELLOW}Apply ONLY after a FULL green sweep; annotate with sweep date + card serial.${NC}"
+            fi
         else
             echo -e "  Deepest approach: ${BOLD}${STACK_MAX}${NC} of ${STACK_MAX_SIZE} longs (${STACK_MAX_SUITE}), ${BOLD}$((STACK_MAX_SIZE - STACK_MAX))${NC} longs spare"
             echo -e "  ${YELLOW}Shipping-stack reading -- a safety margin, not a sizing input. Re-run with --stack-report to size.${NC}"
