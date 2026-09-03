@@ -19,6 +19,7 @@
 # Usage:  tools/check_compiles.sh [--no-cache]
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$(cd "$(dirname "$0")" && pwd)/lib_timeout.sh" || { echo "FATAL: cannot source lib_timeout.sh -- refusing rather than scoring every target as failed" >&2; exit 2; }
 CACHE="--cache --cache-dir $ROOT/.pnut-cache"
 [[ "${1:-}" == "--no-cache" ]] && CACHE=""
 
@@ -53,11 +54,14 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
     [[ "$f" == *__pre.spin2 ]] && continue
     d="$(dirname "$f")"; b="$(basename "$f")"
     rel() { python3 -c "import os;print(os.path.relpath('$1','$d'))"; }
-    out="$(cd "$d" && timeout 300 pnut-ts -d $CACHE \
+    out="$(cd "$d" && $TMO pnut-ts -d $CACHE \
             -I "$(rel "$ROOT/src")/" -I "$(rel "$ROOT/src/UTILS")/" \
             -I "$(rel "$ROOT/src/DEMO")/" -I "$(rel "$ROOT/src/regression-tests")/" \
             "$b" 2>&1)"
     rc=$?
+    # ⛔ 127 is NOT a compile failure -- see lib_timeout.sh. Counting it as one is how this
+    # gate reported 105 FAIL at the bench while reporting 105 pass in the container.
+    if tmo_refuse_if_uninvokable "$rc" "$out" "pnut-ts"; then exit 2; fi
     if [[ $rc -ne 0 ]] || ! grep -q "Wrote " <<<"$out"; then
         fail=$((fail+1)); failed+="  $b"$'\n'
         printf 'FAIL  %s\n' "$b"

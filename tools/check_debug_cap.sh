@@ -38,6 +38,11 @@
 # Exit 0 = every arm under the cap.  Exit 1 = at least one arm over.
 
 set -u
+# Capture the tools/ directory BEFORE the cd, or a later source resolves against the repo
+# root and silently finds nothing. That mistake, made here on 2026-09-03, left $TMO unset
+# under `set -u` and scored EVERY arm COMPILE FAILED -- the exact shape lib_timeout.sh
+# exists to stop, reproduced while wiring lib_timeout.sh in.
+TOOLS_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$(dirname "$0")/.." || exit 1
 
 # *** CLEAN UP THE INTERMEDIATES EVEN WHEN KILLED. ***
@@ -72,10 +77,10 @@ CAP=13332
 # COMPILE_FAIL on the bench, so this gate failed 100% of the time and reported nothing
 # about the cap -- a gate that always fails teaches people to ignore it, which is the
 # same harm as one that always passes. Use it when present, run bare when not.
-if command -v timeout >/dev/null 2>&1; then   TMO="timeout 300"
-elif command -v gtimeout >/dev/null 2>&1; then TMO="gtimeout 300"
-else                                           TMO=""
-fi
+# The fallback this script pioneered now lives in lib_timeout.sh, so the next gate that
+# needs it inherits it instead of re-deriving it -- which is exactly what two of them
+# failed to do. The post-mortem above is kept: it is why the shared file exists.
+. "$TOOLS_DIR/lib_timeout.sh" || { echo "FATAL: cannot source lib_timeout.sh -- refusing rather than scoring every target as failed" >&2; exit 2; }
 WARN_MARGIN=1500          # THIN band widened: the ceiling itself is uncertain to ~2_000
 # ⛔ THERE ARE TWO CEILINGS AND THIS SCRIPT USED TO SEE ONLY ONE.
 # Besides the byte budget, pnut-ts enforces a hard RECORD count -- measured 2026-08-28:

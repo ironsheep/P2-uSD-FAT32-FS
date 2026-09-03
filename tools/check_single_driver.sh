@@ -42,6 +42,7 @@
 set -u
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+. "$SCRIPT_DIR/lib_timeout.sh" || { echo "FATAL: cannot source lib_timeout.sh -- refusing rather than scoring every target as failed" >&2; exit 2; }
 DRIVER="micro_sd_fat32_fs"
 
 # Computed from the tree, every run. See the header for what replaced the old array.
@@ -65,12 +66,20 @@ for entry in "${TARGETS[@]}"; do
     [[ -f "$ROOT/$f" ]] || { echo "SKIP  $f (not found)"; continue; }
     d="$ROOT/$(dirname "$f")"; b="$(basename "$f")"
     rel() { python3 -c "import os;print(os.path.relpath('$1','$d'))"; }
-    ( cd "$d" && timeout 300 pnut-ts -d --map $flags \
+    ( cd "$d" && $TMO pnut-ts -d --map $flags \
         -I "$(rel "$ROOT/src")/" -I "$(rel "$ROOT/src/UTILS")/" \
         -I "$(rel "$ROOT/src/DEMO")/" -I "$(rel "$ROOT/src/regression-tests")/" \
         "$b" >/dev/null 2>&1 )
     map="$d/${b%.spin2}.map"
     if [[ ! -f "$map" ]]; then
+        # ⛔ DISTINGUISH "the compiler was never reached" FROM "this root is broken".
+        # On 2026-09-03 this branch reported all five roots as unbuildable and blocked a
+        # regression sweep, when the real cause was `timeout`(1) missing on macOS and the
+        # tree was verifiably clean. A gate must not describe its own inability to run as a
+        # property of what it was inspecting.
+        probe="$( ( cd "$d" && $TMO pnut-ts -d --map $flags "$b" ) 2>&1 )"
+        prc=$?
+        if tmo_refuse_if_uninvokable "$prc" "$probe" "pnut-ts"; then exit 2; fi
         echo "FAIL  $b ${flags} -- no .map produced (build failed?)"; fail=1; continue
     fi
 
