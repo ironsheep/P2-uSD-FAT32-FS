@@ -11,7 +11,7 @@
 # already has the rule that catches that shape: a hand-maintained scope certifies only
 # history. The punch list was a hand-maintained scope.
 #
-# THE CONTRACT. Every `## ` item heading is followed by exactly one status line:
+# THE CONTRACT. Every item heading is followed by exactly one status line:
 #
 #     `STATUS: OPEN | user-affecting: yes | strand: error-reporting`
 #
@@ -22,6 +22,31 @@
 #
 # ⛔ AN ITEM WITHOUT ONE IS A FINDING NOBODY CAN COUNT, which is how the pile grew
 # invisible in the first place. That is the one thing this script fails on.
+#
+# ⭐⭐ WHAT AN ITEM HEADING IS, AND WHY THIS PARAGRAPH EXISTS (2026-09-03). The first
+# version of this script scanned `^## ` and nothing else, and its header said so -- so it
+# reported "116 items" and was RIGHT ABOUT WHAT IT LOOKED AT and wrong about the document.
+# The list also carries a lettered appendix, `### (a)` .. `### (w)`, 23 items at the time
+# of writing, several of them OPEN and user-affecting -- (w), the metadata-floor
+# misdiagnosis, among them. NONE of those was counted, so the cap verdict was computed
+# over 84 percent of the backlog and read as though it were all of it.
+#
+# THIS IS THE PROJECT'S OWN RULE BITING THE GATE THAT WAS WRITTEN TO ENFORCE IT: a
+# hand-maintained scope certifies only history. The scope is now COMPUTED from the
+# document's own shape -- every `^## ` heading, plus every `^### (x)` lettered heading --
+# so an appendix that grows a new letter is counted the day it appears rather than the day
+# somebody remembers to widen a regex.
+#
+# HTML detail blocks are skipped. The list archives an item's original text inside one
+# (item (v) keeps its as-filed entry that way), and an archived copy of an item is not a
+# second item. It carries the same letter, and counting it would double-count the item and
+# then demand a status line on a historical record.
+#
+# ⛔ THE OPEN/CLOSE TAGS ARE ANCHORED TO COLUMN 1, and that is load-bearing rather than
+# tidy. The unanchored first draft matched the tag NAMED IN PROSE -- in the very punch-list
+# entry that records this script's scope fix -- and the census silently fell from 139 items
+# to 2, reporting "VERDICT: clear" with a straight face. A detector that reads a document
+# must not be steerable by that document's own description of the detector.
 #
 # THE CAP. Stephen set a work-in-progress cap of 10 open user-affecting findings
 # (2026-09-02). Above it, the next session opens with burn-down before new work. The cap
@@ -52,7 +77,10 @@ CAP=10
 # list contains prose that legitimately quotes `STATUS: CLEAN` from a tool transcript,
 # and a looser pattern counts that as an item and reports a number that is wrong.
 awk '
-    /^## / { items++; want = 1; next }
+    /^<details>/  { det = 1 }
+    /^<\/details>/ { det = 0; next }
+    det == 1 { next }
+    /^## / || /^### \([a-z]\)/ { items++; want = 1; next }
     want == 1 {
         if ($0 ~ /^`STATUS: (OPEN|DONE|PARKED|DECLINED) \|/) {
             have++

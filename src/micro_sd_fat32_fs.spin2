@@ -6057,7 +6057,7 @@ PRI dirEntSetModifyStamp(^dir_entry_t pEntry, stamp)
 
 CON ' ---- SD Worker Operations ----
 
-PRI do_mount() : status | reserved, pPart, pVBR, pFSI, idx, p_entry, cluster, sector, sec_idx, next_cluster, found
+PRI do_mount() : status | reserved, pPart, pVBR, pFSI, idx, p_entry, cluster, sector, sec_idx, next_cluster, found, rd_status
 ' Internal mount operation - initializes card and reads filesystem structures.
 '
 ' @returns status - SUCCESS on success, error code on failure
@@ -6093,18 +6093,18 @@ PRI do_mount() : status | reserved, pPart, pVBR, pFSI, idx, p_entry, cluster, se
   ' Card is initialized (either fresh or from RAW mode)
   if status == 0
     DEBUG[CH_MOUNT]("  [do_mount] Reading MBR sector 0...")
-    if readSector(0, BUF_DATA) < 0                                                               '  read master boot record
+    if (rd_status := readSector(0, BUF_DATA)) < 0                                                               '  read master boot record
       DEBUG[CH_MOUNT]("  [do_mount] FAIL: MBR read error")
-      status := E_IO_ERROR
+      status := rd_status
     else
       pPart := @buf + MBR_PARTITION_OFFSET                                                       '  overlay partition entry 1
       DEBUG[CH_MOUNT]("  [do_mount] MBR type code: ", uhex_(partType(pPart)))
       if partType(pPart) == PART_TYPE_FAT32_LBA28 OR partType(pPart) == PART_TYPE_FAT32_LBA      '  FAT32 partition types
         vbr_sec := partLbaStart(pPart)                                                           '  volume boot record sector number
         DEBUG[CH_MOUNT]("  [do_mount] FAT32 detected, VBR at sector ", udec(vbr_sec))
-        if readSector(vbr_sec, BUF_DATA) < 0                                                     '  read volume boot record
+        if (rd_status := readSector(vbr_sec, BUF_DATA)) < 0                                                     '  read volume boot record
           DEBUG[CH_MOUNT]("  [do_mount] FAIL: VBR read error")
-          status := E_IO_ERROR
+          status := rd_status
       else
         DEBUG[CH_MOUNT]("  [do_mount] FAIL: Not FAT32 (type=", uhex_(partType(pPart)), ")")
         status := E_NOT_FAT32
@@ -6154,7 +6154,7 @@ PRI do_mount() : status | reserved, pPart, pVBR, pFSI, idx, p_entry, cluster, se
           repeat while cluster >= ROOT_CLUSTER AND cluster +< FAT32_EOC_MIN AND NOT found
             sector := clus2sec(cluster)
             repeat sec_idx from 0 TO sec_per_clus - 1
-              if readSector(sector + sec_idx, BUF_DIR) < 0
+              if readSector(sector + sec_idx, BUF_DIR) < 0                          ' status intentionally flattened: the scan is a best-effort volume-label lookup; any read failure ends it and the VBR label is used
                 DEBUG[CH_MOUNT]("  [do_mount] Root dir read failed, using VBR label")
                 found := true
                 quit
@@ -6173,7 +6173,7 @@ PRI do_mount() : status | reserved, pPart, pVBR, pFSI, idx, p_entry, cluster, se
                 quit
             ' Follow FAT chain to next cluster
             if NOT found
-              if readSector(cluster >> 7 + fat_sec, BUF_FAT) < 0
+              if readSector(cluster >> 7 + fat_sec, BUF_FAT) < 0                          ' status intentionally flattened: the scan is a best-effort volume-label lookup; any read failure ends it and the VBR label is used
                 quit
               ' FAT32: top 4 bits reserved -- mask to the 28-bit cluster number
               next_cluster := LONG[@fat_buf + ((cluster << 2) & SECTOR_OFFSET_MASK)] & FAT32_ENTRY_MASK
@@ -6181,7 +6181,7 @@ PRI do_mount() : status | reserved, pPart, pVBR, pFSI, idx, p_entry, cluster, se
 
           ' Read FSInfo sector for free cluster count and next-free hint
           if fsinfo_sec > 0 AND fsinfo_sec < reserved
-            if readSector(vbr_sec + fsinfo_sec, BUF_DATA) < 0
+            if readSector(vbr_sec + fsinfo_sec, BUF_DATA) < 0                          ' status intentionally flattened: FSInfo is optional; an unreadable one degrades to no cached free count, it does not fail the mount
               DEBUG[CH_MOUNT]("  [do_mount] FSInfo read failed, continuing without free count")
               fsi_free_count := $FFFF_FFFF
               fsi_nxt_free := $FFFF_FFFF
@@ -6219,7 +6219,7 @@ PRI do_unmount() : status | sync_status, close_status
 '
 ' @returns status - SUCCESS on clean unmount; first non-SUCCESS encountered
 '                   among (do_sync_all, do_close, updateFSInfo) otherwise.
-'                   An FSInfo failure reports its own reason (E_IO_ERROR or
+'                   An FSInfo failure reports its own reason (a card-level code or
 '                   E_BAD_FSINFO); a card with no FSInfo is not a failure.
 
 ' Sync all open handles before unmount
@@ -6288,19 +6288,19 @@ PRI do_open(name_ptr) : status | search_result
   else
     status := E_FILE_NOT_FOUND
 
-PRI do_close() : status | wr_status
+PRI do_close() : status | wr_status, rd_status
 ' Internal close operation - flush pending directory entry to disk.
 ' Used internally by do_movefile, do_delete, do_chdir, and do_unmount.
 '
-' @returns status - SUCCESS (0) on success, E_IO_ERROR on write failure
+' @returns status - SUCCESS (0) on success, else the failing read's or write's own code
 
   status := SUCCESS
 
   ' Update directory entry on disk if modified
   if flags & F_NEWDIR
-    if readSector(entry_address >> SECTOR_SHIFT, BUF_DIR) < 0
+    if (rd_status := readSector(entry_address >> SECTOR_SHIFT, BUF_DIR)) < 0
       DEBUG[CH_FILE]("  [do_close] Directory read FAILED for sector ", udec_(entry_address >> SECTOR_SHIFT))
-      status := E_IO_ERROR
+      status := rd_status
     else
       bytemove(@dir_buf + (entry_address & SECTOR_OFFSET_MASK), @entry_buffer, DIR_ENTRY_SIZE)
       if (wr_status := writeSector(entry_address >> SECTOR_SHIFT, BUF_DIR)) < 0
@@ -6441,17 +6441,17 @@ PRI do_open_write(p_path) : handle | start_cluster, current_cluster, fat_addr, f
     h_flags[handle] := HF_WRITE
     DEBUG[CH_FILE]("  [do_open_write] Success: handle=", udec_(handle), " size=", udec_(file_size), " pos=", udec_(h_position[handle]))
 
-PRI do_create(p_path) : handle | temp, first_cluster, wr_status
+PRI do_create(p_path) : handle | temp, first_cluster, wr_status, rd_status
 ' Create new file - creates empty file and opens for writing.
 ' If file already exists, returns error.
 ' Allocation failures propagate the allocator's true code (E_DISK_FULL or
-' E_IO_ERROR), matching do_newdir/do_newfile -- a failed FAT write must not
+' a card-level code), matching do_newdir/do_newfile -- a failed FAT write must not
 ' masquerade as a full disk.
 '
 ' @param p_path - Pointer to null-terminated path string
 ' @returns handle - Handle (0 to MAX_OPEN_FILES-1) on success, E_FILE_EXISTS if the name
 '                  is taken, E_TOO_MANY_FILES if the handle pool is exhausted,
-'                  E_DISK_FULL or E_IO_ERROR on failure
+'                  E_DISK_FULL, or a card-level code (E_TIMEOUT..E_IO_ERROR) on failure
 ' @local temp - Temporary calculation variable
 ' @local first_cluster - First cluster allocated for the new file
 
@@ -6514,10 +6514,10 @@ PRI do_create(p_path) : handle | temp, first_cluster, wr_status
       dirEntSetFileSize(@entry_buffer, 0)
 
       ' Write directory entry to disk
-      if readSector(entry_address >> SECTOR_SHIFT, BUF_DIR) < 0
+      if (rd_status := readSector(entry_address >> SECTOR_SHIFT, BUF_DIR)) < 0
         DEBUG[CH_FILE]("  [do_create] Directory read FAILED for sector ", udec_(entry_address >> SECTOR_SHIFT))
         freeHandle(handle)
-        handle := E_IO_ERROR
+        handle := rd_status
       else
         bytemove(@dir_buf + (entry_address & SECTOR_OFFSET_MASK), @entry_buffer, DIR_ENTRY_SIZE)
         if (wr_status := writeSector(entry_address >> SECTOR_SHIFT, BUF_DIR)) < 0
@@ -6581,7 +6581,7 @@ PRI do_close_h(handle) : status
     ' Free the handle
     freeHandle(handle)
 
-PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset, to_read, cluster, fat_addr, next_cluster, wr_status
+PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset, to_read, cluster, fat_addr, next_cluster, wr_status, rd_status
 ' Handle-based read - reads data from file handle into user buffer.
 ' Uses per-handle buffer to avoid cache thrashing. Independent position per handle.
 '
@@ -6646,9 +6646,9 @@ PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset,
         if ((h_sector[handle] - cluster_offset) & (sec_per_clus - 1)) == 0
           ' Follow FAT chain to next cluster
           cluster := h_cluster[handle]
-          if readSector(cluster >> 7 + fat_sec, BUF_FAT) < 0
+          if (rd_status := readSector(cluster >> 7 + fat_sec, BUF_FAT)) < 0
             DEBUG[CH_FILE]("  [do_read_h] FAT chain follow FAILED at boundary advance")
-            setHandleError(handle, E_IO_ERROR)               ' Zero bytes read, and it is NOT end of file
+            setHandleError(handle, rd_status)               ' Zero bytes read, and it is NOT end of file
             count := 0                                  ' Skip main loop
           else
             fat_addr := @fat_buf + ((cluster << 2) & SECTOR_OFFSET_MASK)
@@ -6671,9 +6671,9 @@ PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset,
           setHandleError(handle, wr_status)                  ' Short count follows -- say why, or it reads as EOF
           quit                                          ' Return partial read count; dirty buffer intact for retry
         ' Load sector into shared buffer, then copy to handle's buffer
-        if readSector(h_sector[handle], BUF_DATA) < 0
+        if (rd_status := readSector(h_sector[handle], BUF_DATA)) < 0
           DEBUG[CH_FILE]("  [do_read_h] Sector read FAILED for sector ", udec_(h_sector[handle]))
-          setHandleError(handle, E_IO_ERROR)                 ' Short count follows -- say why, or it reads as EOF
+          setHandleError(handle, rd_status)                 ' Short count follows -- say why, or it reads as EOF
           quit                                          ' Return partial read count
         bytemove(p_hbuf, @buf, SECTOR_SIZE)
         h_buf_sector[handle] := h_sector[handle]
@@ -6698,9 +6698,9 @@ PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset,
         if ((h_sector[handle] - cluster_offset) & (sec_per_clus - 1)) == 0
           ' Follow FAT chain to next cluster
           cluster := h_cluster[handle]
-          if readSector(cluster >> 7 + fat_sec, BUF_FAT) < 0
+          if (rd_status := readSector(cluster >> 7 + fat_sec, BUF_FAT)) < 0
             DEBUG[CH_FILE]("  [do_read_h] FAT read FAILED for cluster ", udec_(cluster))
-            setHandleError(handle, E_IO_ERROR)               ' Short count follows -- say why, or it reads as EOF
+            setHandleError(handle, rd_status)               ' Short count follows -- say why, or it reads as EOF
             quit                                        ' Return partial read count
           fat_addr := @fat_buf + ((cluster << 2) & SECTOR_OFFSET_MASK)
           next_cluster := LONG[fat_addr] & FAT32_ENTRY_MASK  ' top 4 bits reserved -- 28-bit cluster number
@@ -6723,7 +6723,7 @@ PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset,
 
     DEBUG[CH_FILE]("  [do_read_h] Read ", udec_(bytes_read), " bytes, pos now ", udec_(h_position[handle]))
 
-PRI writeAdvanceCluster(handle) : ok | cluster, fat_addr, next_cluster, new_cluster
+PRI writeAdvanceCluster(handle) : ok | cluster, fat_addr, next_cluster, new_cluster, rd_status
 ' Advance a write handle across a cluster boundary: FOLLOW the existing FAT link
 ' when the current cluster already links forward (in-place overwrite), and only
 ' allocate a fresh cluster when the current cluster is truly end-of-chain (growth).
@@ -6738,7 +6738,7 @@ PRI writeAdvanceCluster(handle) : ok | cluster, fat_addr, next_cluster, new_clus
 '
 ' @param handle - Valid write handle, positioned at a cluster boundary
 ' @returns ok - TRUE on success (h_cluster/h_sector advanced), FALSE on I/O or alloc failure
-'               (see advance_cluster_error for E_IO_ERROR vs E_DISK_FULL)
+'               (see advance_cluster_error for a card-level code vs E_DISK_FULL)
 ' @local cluster - Current cluster whose FAT entry we read
 ' @local fat_addr - Address of the current cluster's FAT entry in fat_buf
 ' @local next_cluster - The FAT link out of the current cluster
@@ -6746,9 +6746,9 @@ PRI writeAdvanceCluster(handle) : ok | cluster, fat_addr, next_cluster, new_clus
 
   advance_cluster_error := SUCCESS
   cluster := h_cluster[handle]
-  if readSector(cluster >> 7 + fat_sec, BUF_FAT) < 0
+  if (rd_status := readSector(cluster >> 7 + fat_sec, BUF_FAT)) < 0
     DEBUG[CH_FILE]("  [writeAdvanceCluster] FAT read FAILED for cluster ", udec_(cluster))
-    advance_cluster_error := E_IO_ERROR
+    advance_cluster_error := rd_status
     return false
   fat_addr := @fat_buf + ((cluster << 2) & SECTOR_OFFSET_MASK)
   next_cluster := LONG[fat_addr] & FAT32_ENTRY_MASK     ' top 4 bits reserved -- 28-bit cluster number
@@ -6768,7 +6768,7 @@ PRI writeAdvanceCluster(handle) : ok | cluster, fat_addr, next_cluster, new_clus
     h_sector[handle] := clus2sec(next_cluster)
   return true
 
-PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_write, new_cluster, wr_status
+PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_write, new_cluster, wr_status, rd_status
 ' Handle-based write - writes data from user buffer to file handle.
 ' Uses per-handle buffer with dirty tracking. File grows as needed.
 ' Clusters allocated when extending past current allocation.
@@ -6911,11 +6911,11 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
         ' bitwise-negated to sector-align the position.
         if (h_position[handle] & !SECTOR_OFFSET_MASK) < h_size[handle]
           ' Within existing file - load sector
-          if readSector(h_sector[handle], BUF_DATA) < 0
+          if (rd_status := readSector(h_sector[handle], BUF_DATA)) < 0
             DEBUG[CH_FILE]("  [do_write_h] Sector read FAILED for sector ", udec_(h_sector[handle]))
-            setHandleError(handle, E_IO_ERROR)               ' Read-modify-write could not read -- the bytes never merged
+            setHandleError(handle, rd_status)               ' Read-modify-write could not read -- the bytes never merged
             if bytes_written == 0
-              bytes_written := E_IO_ERROR              ' Nothing accepted -- surface the failure, not a zero
+              bytes_written := rd_status              ' Nothing accepted -- surface the failure, not a zero
             quit                                        ' Otherwise return partial write count
           bytemove(p_hbuf, @buf, SECTOR_SIZE)
         else
@@ -6975,7 +6975,7 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
 
     DEBUG[CH_FILE]("  [do_write_h] Wrote ", udec_(bytes_written), " bytes, size now ", udec_(h_size[handle]))
 
-PRI do_seek_h(handle, position) : status | target_cluster_idx, cluster, idx, fat_addr, sector_in_cluster
+PRI do_seek_h(handle, position) : status | target_cluster_idx, cluster, idx, fat_addr, sector_in_cluster, rd_status
 ' Handle-based seek - seeks to absolute position in file.
 ' Position must be <= file size (no seeking past EOF).
 '
@@ -7027,9 +7027,9 @@ PRI do_seek_h(handle, position) : status | target_cluster_idx, cluster, idx, fat
         if target_cluster_idx > 0
           repeat idx from 0 TO target_cluster_idx - 1
             ' Read FAT entry for current cluster
-            if readSector(cluster >> 7 + fat_sec, BUF_FAT) < 0
+            if (rd_status := readSector(cluster >> 7 + fat_sec, BUF_FAT)) < 0
               DEBUG[CH_FILE]("  [do_seek_h] FAT read FAILED for cluster ", udec_(cluster))
-              status := E_IO_ERROR
+              status := rd_status
               quit
             fat_addr := @fat_buf + ((cluster << 2) & SECTOR_OFFSET_MASK)
             cluster := LONG[fat_addr] & FAT32_ENTRY_MASK  ' top 4 bits reserved -- 28-bit cluster number
@@ -7062,7 +7062,7 @@ PRI flushHandleBuffer(handle) : status | p_buf, wr_status
 ' ordering -- writeSector is called while HF_DIRTY is still set).
 '
 ' @param handle - Valid file handle
-' @returns status - SUCCESS (0), or E_IO_ERROR if the write failed
+' @returns status - SUCCESS (0), or the write's own card-level code if it failed
 ' @local p_buf - Pointer to handle's buffer
 
   status := SUCCESS
@@ -7094,14 +7094,14 @@ PRI flushHandleBuffer(handle) : status | p_buf, wr_status
     else
       h_flags[handle] &= !HF_DIRTY
 
-PRI do_sync_h(handle) : status | wr_status
+PRI do_sync_h(handle) : status | wr_status, rd_status
 ' Sync handle buffer to disk - flushes pending writes and updates directory.
 ' Does NOT close handle - file remains open for further operations.
 '
 ' @param handle - Valid file handle
 ' @returns status - SUCCESS (0), E_INVALID_HANDLE for a bad or closed handle,
 '                   E_NOT_A_DIR_HANDLE if the handle is a directory handle,
-'                   E_IO_ERROR if a buffer or directory-entry write failed
+'                   the failing write's or read's own card-level code
 
 ' Validate handle
 
@@ -7122,9 +7122,9 @@ PRI do_sync_h(handle) : status | wr_status
     ' a size whose backing data didn't reach disk would corrupt the filesystem.
     if status == SUCCESS AND (h_flags[handle] & HF_WRITE)
       DEBUG[CH_FILE]("  [do_sync_h] Updating directory: size=", udec_(h_size[handle]))
-      if readSector(h_dir_sector[handle], BUF_DIR) < 0
+      if (rd_status := readSector(h_dir_sector[handle], BUF_DIR)) < 0
         DEBUG[CH_FILE]("  [do_sync_h] Directory read FAILED for sector ", udec_(h_dir_sector[handle]))
-        status := E_IO_ERROR
+        status := rd_status
       else
         LONG[@dir_buf + h_dir_offset[handle] + DE_FILESIZE_OFFSET] := h_size[handle]
         LONG[@dir_buf + h_dir_offset[handle] + DE_WRT_TIME_OFFSET] := date_stamp  ' Update modification timestamp
@@ -7281,14 +7281,14 @@ PRI do_open_dir(p_path) : handle | start_cluster
       h_buf_sector[handle] := -1                        ' No sector cached yet
       DEBUG[CH_DIR]("  [do_open_dir] Success: handle=", udec_(handle), " cluster=", udec_(start_cluster))
 
-PRI do_read_dir_h(handle) : status | p_hbuf, offset, char, attrib, cluster, fat_addr, next_cluster
+PRI do_read_dir_h(handle) : status | p_hbuf, offset, char, attrib, cluster, fat_addr, next_cluster, rd_status
 ' Read next directory entry from handle - skips deleted, LFN, and hidden/system/
 ' volume-label entries.
 ' Copies valid entry into entry_buffer for caller to inspect via fileName()/attributes().
 '
 ' @param handle - Valid directory handle (must have HF_DIR flag)
 ' @returns status - SUCCESS on a valid entry, E_FILE_NOT_FOUND at end of directory,
-'                   E_INVALID_HANDLE for a bad or non-directory handle, E_IO_ERROR if
+'                   E_INVALID_HANDLE for a bad or non-directory handle, the read's own code if
 '                   a FAT or data sector read failed part-way through the enumeration
 ' @local p_hbuf - Pointer to handle's buffer
 ' @local offset - Byte offset within current sector
@@ -7316,9 +7316,9 @@ PRI do_read_dir_h(handle) : status | p_hbuf, offset, char, attrib, cluster, fat_
         if ((h_sector[handle] - cluster_offset) & (sec_per_clus - 1)) == 0
           ' Follow FAT chain to next cluster
           cluster := h_cluster[handle]
-          if readSector(cluster >> 7 + fat_sec, BUF_FAT) < 0
+          if (rd_status := readSector(cluster >> 7 + fat_sec, BUF_FAT)) < 0
             DEBUG[CH_DIR]("  [do_read_dir_h] FAT read FAILED for cluster ", udec_(cluster))
-            status := E_IO_ERROR
+            status := rd_status
             quit
           fat_addr := @fat_buf + ((cluster << 2) & SECTOR_OFFSET_MASK)
           next_cluster := LONG[fat_addr] & FAT32_ENTRY_MASK  ' top 4 bits reserved -- 28-bit cluster number
@@ -7330,9 +7330,9 @@ PRI do_read_dir_h(handle) : status | p_hbuf, offset, char, attrib, cluster, fat_
 
       ' Load current sector into handle's buffer if not cached
       if h_buf_sector[handle] <> h_sector[handle]
-        if readSector(h_sector[handle], BUF_DATA) < 0
+        if (rd_status := readSector(h_sector[handle], BUF_DATA)) < 0
           DEBUG[CH_DIR]("  [do_read_dir_h] Sector read FAILED for sector ", udec_(h_sector[handle]))
-          status := E_IO_ERROR
+          status := rd_status
           quit
         bytemove(p_hbuf, @buf, SECTOR_SIZE)
         h_buf_sector[handle] := h_sector[handle]
@@ -7385,7 +7385,7 @@ PRI do_newfile(name_ptr) : status | temp, wr_status
 '
 ' @param name_ptr - Pointer to null-terminated filename string
 ' @returns status - SUCCESS, E_FILE_EXISTS if the name is taken, E_DISK_FULL or
-'                   E_IO_ERROR if extending the directory failed
+'                   a card-level code if extending the directory failed
 ' @local temp - Temporary calculation variable
 
   do_close()
@@ -7426,7 +7426,7 @@ PRI do_newfile(name_ptr) : status | temp, wr_status
       dirEntSetFileSize(@entry_buffer, 0)
       flags |= F_NEWDIR
 
-PRI do_newdir(name_ptr) : status | temp, dir_clus, parent_clus, wr_status
+PRI do_newdir(name_ptr) : status | temp, dir_clus, parent_clus, wr_status, rd_status
 ' Internal new directory operation - creates a new directory in current directory.
 '
 ' The ./.. entries are written into the new cluster BEFORE the parent directory
@@ -7436,7 +7436,7 @@ PRI do_newdir(name_ptr) : status | temp, dir_clus, parent_clus, wr_status
 '
 ' @param name_ptr - Pointer to null-terminated directory name string
 ' @returns status - SUCCESS on success, E_FILE_EXISTS if directory exists,
-'                   E_DISK_FULL or E_IO_ERROR if a cluster or write failed
+'                   E_DISK_FULL, or a card-level code if a cluster or write failed
 ' @local temp - Temporary calculation variable for cluster allocation
 ' @local dir_clus - Cluster allocated for the new directory itself
 ' @local parent_clus - Cluster the new directory's ".." entry points at (0 for root)
@@ -7515,18 +7515,18 @@ PRI do_newdir(name_ptr) : status | temp, dir_clus, parent_clus, wr_status
     ' but only ever reached DEBUG; it now fails the operation, which is the whole
     ' point of doing the extra read.
     dir_sec_in_buf := -1                                ' Force re-read
-    if readSector(n_sec, BUF_DIR) < 0
+    if (rd_status := readSector(n_sec, BUF_DIR)) < 0
       DEBUG[CH_DIR]("  [do_newdir] Verify ./.. read FAILED for sector ", udec_(n_sec))
-      return E_IO_ERROR
+      return rd_status
     if BYTE[@dir_buf] <> "." OR WORD[@dir_buf + DE_CLUS_LO_OFFSET] <> (dir_clus & $FFFF)
       DEBUG[CH_DIR]("  [do_newdir] Verify ./.. MISMATCH at sector ", udec_(n_sec))
       return E_IO_ERROR
     DEBUG[CH_DIR]("  [do_newdir] After ./.. verify: dir_buf[0]=[", lstr_(@dir_buf, 11), "] dir_buf[32]=[", lstr_(@dir_buf + 32, 11), "]")
 
     ' Step 2: only now link the initialized cluster from the parent directory.
-    if readSector(entry_address >> SECTOR_SHIFT, BUF_DIR) < 0
+    if (rd_status := readSector(entry_address >> SECTOR_SHIFT, BUF_DIR)) < 0
       DEBUG[CH_DIR]("  [do_newdir] Directory read FAILED for sector ", udec_(entry_address >> SECTOR_SHIFT))
-      status := E_IO_ERROR
+      status := rd_status
     else
       DEBUG[CH_DIR]("  [do_newdir] Before write: dir_buf[", udec_(entry_address & SECTOR_OFFSET_MASK), "]=[", lstr_(@dir_buf + (entry_address & SECTOR_OFFSET_MASK), 11), "]")
       bytemove(@dir_buf + (entry_address & SECTOR_OFFSET_MASK), @entry_buffer, DIR_ENTRY_SIZE)
@@ -7538,9 +7538,9 @@ PRI do_newdir(name_ptr) : status | temp, dir_clus, parent_clus, wr_status
       ' Verify the parent entry by reading it back and comparing against the bytes
       ' we wrote -- entry_buffer still holds them. This read-back already existed
       ' but only ever reached DEBUG; it now fails the operation.
-      elseif readSector(entry_address >> SECTOR_SHIFT, BUF_DIR) < 0
+      elseif (rd_status := readSector(entry_address >> SECTOR_SHIFT, BUF_DIR)) < 0
         DEBUG[CH_DIR]("  [do_newdir] Verify read FAILED for sector ", udec_(entry_address >> SECTOR_SHIFT))
-        status := E_IO_ERROR
+        status := rd_status
       elseif NOT entryMatches(@dir_buf + (entry_address & SECTOR_OFFSET_MASK), @entry_buffer)
         DEBUG[CH_DIR]("  [do_newdir] Verify MISMATCH at sector ", udec_(entry_address >> SECTOR_SHIFT))
         status := E_IO_ERROR
@@ -7566,7 +7566,7 @@ PRI entryMatches(p_actual, p_expected) : bMatch | idx
       bMatch := false
       quit
 
-PRI do_delete(name_ptr) : status | wr_status
+PRI do_delete(name_ptr) : status | wr_status, rd_status
 ' Internal delete operation - deletes a file and frees its clusters.
 '
 ' ORDER MATTERS. The entry must be marked deleted on the card BEFORE the chain is
@@ -7589,7 +7589,7 @@ PRI do_delete(name_ptr) : status | wr_status
 '                   E_FILE_PROTECTED if it exists but is read-only/hidden/system/volume,
 '                   E_FILE_OPEN if a handle still references the file,
 '                   E_DIR_NOT_EMPTY if a directory still has entries,
-'                   E_IO_ERROR if the entry could not be marked deleted
+'                   a card-level code if the entry could not be marked deleted
 
   do_close()
   if searchDirectory(name_ptr) == 0
@@ -7610,9 +7610,9 @@ PRI do_delete(name_ptr) : status | wr_status
     if status == SUCCESS
       ' Re-read the entry's sector: the emptiness walk above (or any interim
       ' caching) may have replaced dir_buf since searchDirectory loaded it.
-      if readSector(entry_address >> SECTOR_SHIFT, BUF_DIR) < 0
+      if (rd_status := readSector(entry_address >> SECTOR_SHIFT, BUF_DIR)) < 0
         DEBUG[CH_FILE]("  [do_delete] Entry sector re-read FAILED for sector ", udec_(entry_address >> SECTOR_SHIFT))
-        status := E_IO_ERROR
+        status := rd_status
       else
         dir_buf[entry_address & SECTOR_OFFSET_MASK] := DIR_ENTRY_DELETED        ' Mark entry as deleted in dir buffer
         if (wr_status := writeSector(entry_address >> SECTOR_SHIFT, BUF_DIR)) < 0
@@ -7622,15 +7622,15 @@ PRI do_delete(name_ptr) : status | wr_status
           ' Only deallocate clusters if file has data (cluster >= 2)
           status := freeClusterChain(firstCluster())
 
-PRI checkDirectoryEmpty() : status | idx, ch, adv
+PRI checkDirectoryEmpty() : status | idx, ch, adv, rd_status
 ' Walk the directory whose entry sits in entry_buffer and report whether it
 ' holds any live child. '.', '..' (both start with '.'), and deleted ($E5)
 ' entries do not count. The walk cannot prove emptiness if a read fails, and
-' "unknown" must not delete a directory -- it fails closed as E_IO_ERROR.
+' "unknown" must not delete a directory -- it fails closed with the read's own code.
 ' Clobbers n_sec and dir_buf.
 '
 ' @returns status - SUCCESS when empty, E_DIR_NOT_EMPTY when a live child
-'                   exists, E_IO_ERROR when the walk could not complete
+'                   exists, the read's own card-level code when the walk could not complete
 ' @local idx - Byte offset of the current entry within the directory
 ' @local ch - First byte of the current entry
 ' @local adv - readNextSector() status at sector boundaries
@@ -7639,8 +7639,8 @@ PRI checkDirectoryEmpty() : status | idx, ch, adv
   if firstCluster() < 2
     return                                              ' No chain -- nothing can be inside
   n_sec := clus2sec(firstCluster())
-  if readSector(n_sec, BUF_DIR) < 0
-    return E_IO_ERROR
+  if (rd_status := readSector(n_sec, BUF_DIR)) < 0
+    return rd_status
   idx := 0
   repeat
     ch := dir_buf[idx & SECTOR_OFFSET_MASK]
@@ -7697,7 +7697,7 @@ PRI do_chdir(name_ptr) : status
     DEBUG[CH_DIR]("  [do_chdir] searchDirectory FAILED for: ", zstr(name_ptr), " dir_sec=", udec_(cog_dir_sec[pb_caller]))
     status := E_FILE_NOT_FOUND
 
-PRI do_freespace() : sectorCount | cluster
+PRI do_freespace() : sectorCount | cluster, rd_status
 ' Internal free space calculation - returns free sectors on card.
 '
 ' AN INCOMPLETE SCAN MUST NOT BE REPORTED AS A COUNT. Stopping early leaves every
@@ -7717,9 +7717,9 @@ PRI do_freespace() : sectorCount | cluster
   else
     n_sec := fat_sec
     repeat sec_per_fat
-      if readSector(n_sec++, BUF_FAT) < 0
+      if (rd_status := readSector(n_sec++, BUF_FAT)) < 0
         DEBUG[CH_MOUNT]("  [do_freespace] FAT read FAILED, scan is incomplete")
-        freespace_error := E_IO_ERROR
+        freespace_error := rd_status
         quit
       repeat cluster from 0 TO FAT_ENTRIES_PER_SECTOR - 1
         ' FAT32: top 4 bits reserved -- a free cluster is free regardless of them
@@ -7760,7 +7760,7 @@ PRI do_sync() : status
   if fsinfo_error < 0 AND status == SUCCESS
     status := fsinfo_error
 
-PRI do_rename(old_name, new_name) : status | bookmark, temp_sec, idx, saved_entry[8], p_buf, name_83[4], wr_status
+PRI do_rename(old_name, new_name) : status | bookmark, temp_sec, idx, saved_entry[8], p_buf, name_83[4], wr_status, rd_status
 ' Internal rename operation - renames file/directory by updating directory entry.
 ' Finds old file, saves entry, parses new_name into 8.3 format, writes back.
 '
@@ -7768,7 +7768,7 @@ PRI do_rename(old_name, new_name) : status | bookmark, temp_sec, idx, saved_entr
 ' @param new_name - Pointer to new filename string
 ' @returns status - SUCCESS, E_FILE_NOT_FOUND if the source name has no entry,
 '                   E_FILE_EXISTS if the destination name is taken,
-'                   E_IO_ERROR if a directory sector read or write failed
+'                   a card-level code if a directory sector read or write failed
 ' @local bookmark - Saved entry address
 ' @local temp_sec - Saved directory sector
 ' @local idx - Loop counter
@@ -7810,9 +7810,9 @@ PRI do_rename(old_name, new_name) : status | bookmark, temp_sec, idx, saved_entr
     else
       DEBUG[CH_DIR]("  [do_rename] New name doesn't exist, proceeding")
       bytemove(@entry_buffer, @saved_entry, DIR_ENTRY_SIZE)                     ' Restore complete entry
-      if readSector(bookmark >> SECTOR_SHIFT, BUF_DIR) < 0
+      if (rd_status := readSector(bookmark >> SECTOR_SHIFT, BUF_DIR)) < 0
         DEBUG[CH_DIR]("  [do_rename] Directory read FAILED for sector ", udec_(bookmark >> SECTOR_SHIFT))
-        status := E_IO_ERROR
+        status := rd_status
       else
         ' Parse new_name into 8.3 format in a ZEROED SCRATCH, then copy exactly
         ' the 11-byte SFN field onto the live entry. Converting in place on the
@@ -7845,9 +7845,9 @@ PRI do_rename(old_name, new_name) : status | bookmark, temp_sec, idx, saved_entr
           status := wr_status
         else
           dir_sec_in_buf := -1                                                  ' Force re-read for verification
-          if readSector(bookmark >> SECTOR_SHIFT, BUF_DIR) < 0
+          if (rd_status := readSector(bookmark >> SECTOR_SHIFT, BUF_DIR)) < 0
             DEBUG[CH_DIR]("  [do_rename] Verify read FAILED for sector ", udec_(bookmark >> SECTOR_SHIFT))
-            status := E_IO_ERROR
+            status := rd_status
           elseif NOT entryMatches(@dir_buf + (bookmark & SECTOR_OFFSET_MASK), @entry_buffer)
             DEBUG[CH_DIR]("  [do_rename] Verify MISMATCH at sector ", udec_(bookmark >> SECTOR_SHIFT))
             status := E_IO_ERROR
@@ -7859,11 +7859,11 @@ PRI do_rename(old_name, new_name) : status | bookmark, temp_sec, idx, saved_entr
     ' redirected on an error path silently moves the caller's CWD.
     cog_dir_sec[pb_caller] := temp_sec
 
-PRI do_set_vol_label(p_label) : status | idx, ch, p_entry, label_83[3], pVBR, wr_status
+PRI do_set_vol_label(p_label) : status | idx, ch, p_entry, label_83[3], pVBR, wr_status, rd_status
 ' Internal set volume label - updates BPB and root directory volume label entry.
 '
 ' @param p_label - Pointer to new volume label string (max 11 chars)
-' @returns status - SUCCESS on success, E_IO_ERROR on failure
+' @returns status - SUCCESS on success, or the failing read's or write's own code
 ' @local idx - Character index
 ' @local ch - Current character being processed
 ' @local p_entry - Pointer to directory entry
@@ -7884,9 +7884,9 @@ PRI do_set_vol_label(p_label) : status | idx, ch, p_entry, label_83[3], pVBR, wr
   DEBUG[CH_MOUNT]("  [do_set_vol_label] new label=[", lstr_(@label_83, SFN_TOTAL_LEN), "]")
 
   ' Step 1: Update BPB volume label (VBR sector)
-  if readSector(vbr_sec, BUF_DATA) < 0
+  if (rd_status := readSector(vbr_sec, BUF_DATA)) < 0
     DEBUG[CH_MOUNT]("  [do_set_vol_label] FAIL: read VBR")
-    status := E_IO_ERROR
+    status := rd_status
   else
     pVBR := @buf
     bytemove(vbrVolLabelAddr(pVBR), @label_83, SFN_TOTAL_LEN)
@@ -7897,9 +7897,9 @@ PRI do_set_vol_label(p_label) : status | idx, ch, p_entry, label_83[3], pVBR, wr
   ' Step 2: Find and update volume label entry in root directory
   if status == 0
     n_sec := root_sec
-    if readSector(n_sec, BUF_DIR) < 0
+    if (rd_status := readSector(n_sec, BUF_DIR)) < 0
       DEBUG[CH_MOUNT]("  [do_set_vol_label] FAIL: read root dir")
-      status := E_IO_ERROR
+      status := rd_status
     else
       idx := 0
       repeat
@@ -7916,9 +7916,9 @@ PRI do_set_vol_label(p_label) : status | idx, ch, p_entry, label_83[3], pVBR, wr
           quit
         idx += DIR_ENTRY_SIZE
         if idx & SECTOR_OFFSET_MASK == 0
-          if readNextSector(BUF_DIR) < 0                                                '  cannot scan further -- do not read stale entries
+          if (rd_status := readNextSector(BUF_DIR)) < 0                                                '  cannot scan further -- do not read stale entries
             DEBUG[CH_MOUNT]("  [do_set_vol_label] FAIL: advance to next dir sector")
-            status := E_IO_ERROR
+            status := rd_status
             quit
 
       ' Step 3: Update in-memory copy -- only when the on-disk entry actually
@@ -7929,14 +7929,14 @@ PRI do_set_vol_label(p_label) : status | idx, ch, p_entry, label_83[3], pVBR, wr
         vol_label[11] := 0
         DEBUG[CH_MOUNT]("  [do_set_vol_label] SUCCESS")
 
-PRI do_movefile(name_ptr, dest_folder) : status | bookmark, p_name_83, temp_sec, wr_status
+PRI do_movefile(name_ptr, dest_folder) : status | bookmark, p_name_83, temp_sec, wr_status, rd_status
 ' Internal move file operation - moves file from current directory to destination.
 '
 ' @param name_ptr - Pointer to null-terminated filename to move
 ' @param dest_folder - Pointer to null-terminated destination folder name
 ' @returns status - SUCCESS, E_FILE_NOT_FOUND if the source or the destination folder is
 '                   not there, E_FILE_EXISTS if the file is already in the destination
-'                   folder, E_IO_ERROR if a directory sector read or write failed
+'                   folder, a card-level code if a directory sector read or write failed
 ' @local bookmark - Saved entry address
 ' @local p_name_83 - Pointer to temporary filename buffer
 ' @local temp_sec - Saved directory sector
@@ -7957,7 +7957,7 @@ PRI do_movefile(name_ptr, dest_folder) : status | bookmark, p_name_83, temp_sec,
         ' of the moveFile sequence) -- a caching change that renumbers moveFile's
         ' reads silently retargets that test; update its arming comment together
         ' with any change to what hits the card here.
-        if readSector(bookmark >> SECTOR_SHIFT, BUF_DIR) < 0
+        if (rd_status := readSector(bookmark >> SECTOR_SHIFT, BUF_DIR)) < 0
           ' Source unreadable, so the source entry cannot be deleted -- abandon
           ' the move exactly as the source-delete WRITE failure below does.
           ' Before v1.7.0 this path returned with F_NEWDIR still set and the
@@ -7965,7 +7965,7 @@ PRI do_movefile(name_ptr, dest_folder) : status | bookmark, p_name_83, temp_sec,
           ' from any operation wrote it: one file live in two directories.
           DEBUG[CH_DIR]("  [do_movefile] Directory read FAILED for sector ", udec_(bookmark >> SECTOR_SHIFT))
           abandonPendingEntry()
-          status := E_IO_ERROR
+          status := rd_status
         else
           DEBUG[CH_DIR]("  [do_movefile] After read: dir_buf[128]=[", lstr_(@dir_buf + 128, 11), "] dir_buf[", udec_(bookmark & SECTOR_OFFSET_MASK), "]=[", lstr_(@dir_buf + (bookmark & SECTOR_OFFSET_MASK), 11), "]")
           bytemove(@entry_buffer, @dir_buf + (bookmark & SECTOR_OFFSET_MASK), 32)
@@ -7997,12 +7997,12 @@ PRI do_movefile(name_ptr, dest_folder) : status | bookmark, p_name_83, temp_sec,
       DEBUG[CH_DIR]("  [do_movefile] do_chdir FAILED for: ", zstr(dest_folder))
     cog_dir_sec[pb_caller] := temp_sec
 
-PRI do_readdir(entry_num) : status | idx, char, attrib
+PRI do_readdir(entry_num) : status | idx, char, attrib, rd_status
 ' Internal read directory operation - reads directory entry at specified index.
 '
 ' @param entry_num - Entry index to read (0-based)
 ' @returns status - SUCCESS, E_FILE_NOT_FOUND if the entry does not exist,
-'                   E_IO_ERROR if the directory sector could not be read
+'                   the read's own card-level code if the directory sector could not be read
 ' @local idx - Current byte offset in directory
 ' @local char - First character of entry
 ' @local attrib - Entry attributes
@@ -8010,9 +8010,9 @@ PRI do_readdir(entry_num) : status | idx, char, attrib
   status := E_FILE_NOT_FOUND
   idx := 0
   n_sec := cog_dir_sec[pb_caller]
-  if readSector(n_sec, BUF_DIR) < 0
+  if (rd_status := readSector(n_sec, BUF_DIR)) < 0
     DEBUG[CH_DIR]("  [do_readdir] Directory read FAILED for sector ", udec_(n_sec))
-    status := E_IO_ERROR
+    status := rd_status
   else
     repeat until entry_num == -1
       char := BYTE[@dir_buf + (idx & SECTOR_OFFSET_MASK)]
@@ -8028,9 +8028,9 @@ PRI do_readdir(entry_num) : status | idx, char, attrib
             status := SUCCESS
       idx += DIR_ENTRY_SIZE
       if entry_num <> -1 AND idx & SECTOR_OFFSET_MASK == 0  '  entry_num == -1 means the entry was found; do not advance
-        if readNextSector(BUF_DIR) < 0                      '  cannot advance -- report the I/O error rather than
+        if (rd_status := readNextSector(BUF_DIR)) < 0                      '  cannot advance -- report the I/O error rather than
           DEBUG[CH_DIR]("  [do_readdir] Advance to next dir sector FAILED")
-          status := E_IO_ERROR                              '   letting stale buffer content look like directory entries
+          status := rd_status                              '   letting stale buffer content look like directory entries
           quit
 
 #ifdef SD_INCLUDE_RAW
@@ -8201,7 +8201,7 @@ PRI clampUserSpeed(freq) : hz
   else
     hz := hz <# 25_000_000                              ' Card not identified yet: SPI-mode ceiling
 
-PRI do_attempt_high_speed() : hs_ok | idx, mismatch
+PRI do_attempt_high_speed() : hs_ok | idx, mismatch, rd_status
 ' Internal attempt high-speed mode - queries, switches, and verifies at 50 MHz.
 ' Runs on worker cog where smart pins are configured.
 ' Uses existing DAT buffers (@buf and @dir_buf) instead of stack locals
@@ -8230,11 +8230,11 @@ PRI do_attempt_high_speed() : hs_ok | idx, mismatch
   elseif NOT hs_supported
     ' Asked and answered: this card does not offer high speed
     DEBUG[CH_HSPEED]("  [do_attempt_high_speed] Card does not support high-speed")
-  elseif readSector(root_sec, BUF_DATA) < 0
+  elseif (rd_status := readSector(root_sec, BUF_DATA)) < 0
     ' Baseline capture at the current known-good speed. Without a trusted
     ' baseline the 50 MHz verify proves nothing, so no switch is attempted.
     DEBUG[CH_HSPEED]("  [do_attempt_high_speed] Baseline read FAILED at current speed")
-    hs_query_error := E_IO_ERROR
+    hs_query_error := rd_status
   else
     bytemove(@dir_buf, @buf, SECTOR_SIZE)               ' Known-good baseline into dir_buf
 
@@ -8250,9 +8250,9 @@ PRI do_attempt_high_speed() : hs_ok | idx, mismatch
 
       bytefill(@buf, $AA, SECTOR_SIZE)                  ' Poison so a failed transfer cannot alias the baseline
       sec_in_buf := -1                                  ' Force a REAL 50 MHz read -- a cache hit would verify nothing
-      if readSector(root_sec, BUF_DATA) < 0             ' Re-read the baseline sector at 50 MHz
+      if (rd_status := readSector(root_sec, BUF_DATA)) < 0             ' Re-read the baseline sector at 50 MHz
         DEBUG[CH_HSPEED]("  [do_attempt_high_speed] Verify read FAILED at 50 MHz - falling back to 25 MHz")
-        hs_query_error := E_IO_ERROR
+        hs_query_error := rd_status
         applySPISpeed(25_000_000)                       ' An unverified 50 MHz link must not stay active
         applyDefaultSpeedMode()                         ' ...and neither may the CARD stay in high-speed mode
       else
@@ -8311,7 +8311,7 @@ PRI do_check_hs_capability() : capable | status[16]
 
 CON ' ---- SD Directory / FAT Operations ----
 
-PRI searchDirectory(name_ptr) : bFound | p_name_83, p_entry, idx, search_sec, jdx, adv
+PRI searchDirectory(name_ptr) : bFound | p_name_83, p_entry, idx, search_sec, jdx, adv, rd_status
 ' Search directory for a file/directory by name.
 '
 ' FALSE HAS TWO MEANINGS AND THE COMPANION FIELD IS WHAT SEPARATES THEM: "the name is
@@ -8393,9 +8393,9 @@ PRI searchDirectory(name_ptr) : bFound | p_name_83, p_entry, idx, search_sec, jd
     idx := 0
     search_parent_sec := n_sec                                                                    '  first sector of the directory this component is scanned in (do_rename's duplicate check starts here)
     DEBUG[CH_DIR]("  [searchDir] Starting search at n_sec=", udec_(n_sec), " for [", lstr_(@entry_buffer, 11), "]")
-    if readSector(n_sec, BUF_DIR) < 0                                                             '  read 1st sector of directory
+    if (rd_status := readSector(n_sec, BUF_DIR)) < 0                                                             '  read 1st sector of directory
       DEBUG[CH_DIR]("  [searchDir] Directory read FAILED for sector ", udec_(n_sec))
-      search_io_status := E_IO_ERROR                                                              '   FALSE here means "could not look", not "not there"
+      search_io_status := rd_status                                                              '   FALSE here means "could not look", not "not there"
       bFound := false
       quit
     DEBUG[CH_DIR]("  [searchDir] After read: dir_buf[0]=[", lstr_(@dir_buf, 11), "] dir_buf[32]=[", lstr_(@dir_buf + 32, 11), "]")
@@ -8461,7 +8461,7 @@ PRI firstCluster() : cluster
 
   cluster := dirEntStartClus(@entry_buffer)
 
-PRI readFat(cluster) : pFatEntry
+PRI readFat(cluster) : pFatEntry | rd_status
 ' Read a FAT location and return a pointer to the location of that entry.
 '
 ' The return is a pointer, so it cannot carry a failure code: on a read failure
@@ -8474,14 +8474,14 @@ PRI readFat(cluster) : pFatEntry
 ' @returns pFatEntry - Pointer to FAT entry in fat_buf (contents valid only when fat_io_status == SUCCESS)
 
   fat_io_status := SUCCESS
-  if readSector((cluster >> 7 + fat_sec), BUF_FAT) < 0  '  128 entries in each FAT sector
+  if (rd_status := readSector((cluster >> 7 + fat_sec), BUF_FAT)) < 0  '  128 entries in each FAT sector
     DEBUG[CH_SECTOR]("  [readFat] FAT read FAILED for cluster ", udec_(cluster))
-    fat_io_status := E_IO_ERROR
+    fat_io_status := rd_status
     pFatEntry := @fat_buf                               '  Valid pointer but caller gets stale data
   else
     pFatEntry := @fat_buf + ((cluster << 2) & SECTOR_OFFSET_MASK)
 
-PRI allocateCluster(cluster) : clstrNum | fat_idx, buf_idx, high_bits, start_fat_idx, fat_limit, wrapped, wr_status
+PRI allocateCluster(cluster) : clstrNum | fat_idx, buf_idx, high_bits, start_fat_idx, fat_limit, wrapped, wr_status, rd_status
 ' Search FAT for an empty cluster, allocate it, and return cluster number.
 ' If cluster parameter is non-zero, links the new cluster to that chain.
 ' Uses next-fit scanning: starts after previous cluster (or fsi_nxt_free hint)
@@ -8490,7 +8490,7 @@ PRI allocateCluster(cluster) : clstrNum | fat_idx, buf_idx, high_bits, start_fat
 ' HALF-WRITTEN STATE. Allocation is four writes (new cluster FAT1 + FAT2 mirror,
 ' then chain-link FAT1 + FAT2 mirror) and any of them can fail with the earlier
 ' ones already on the card. The rule is the same at every one of those points:
-' return E_IO_ERROR and never report the cluster as allocated. The consequence is
+' return the failing operation's own code and never report the cluster as allocated. The consequence is
 ' deliberate -- a cluster whose FAT1 entry landed becomes a LEAKED cluster, marked
 ' in use and owned by no file, recoverable by fsck. The alternative, handing the
 ' number back after a partial write, is a cross-link: the same cluster given to a
@@ -8500,7 +8500,7 @@ PRI allocateCluster(cluster) : clstrNum | fat_idx, buf_idx, high_bits, start_fat
 '
 ' @param cluster - Previous cluster to link (0 for new chain)
 ' @returns clstrNum - Cluster number on success, E_DISK_FULL when the whole FAT has been
-'                     scanned with no free cell, E_IO_ERROR on a FAT read or write failure
+'                     scanned with no free cell, a card-level code on a FAT read or write failure
 ' @local fat_idx - Current FAT byte index
 ' @local buf_idx - Index within FAT buffer
 ' @local high_bits - Preserved high 4 bits of FAT entry
@@ -8531,9 +8531,9 @@ PRI allocateCluster(cluster) : clstrNum | fat_idx, buf_idx, high_bits, start_fat
   start_fat_idx := fat_idx                                                       ' Remember where we started (for wrap detection)
   wrapped := false
 
-  if readSector(fat_sec + (fat_idx >> SECTOR_SHIFT), BUF_FAT) < 0                ' Pre-load FAT sector at starting position
+  if (rd_status := readSector(fat_sec + (fat_idx >> SECTOR_SHIFT), BUF_FAT)) < 0                ' Pre-load FAT sector at starting position
     DEBUG[CH_SECTOR]("  [allocateCluster] FAT pre-load FAILED")
-    clstrNum := E_IO_ERROR
+    clstrNum := rd_status
   else
     '   if cluster parameter <> 0, writes newly allocated cluster number in parameter cell
     repeat
@@ -8547,9 +8547,9 @@ PRI allocateCluster(cluster) : clstrNum | fat_idx, buf_idx, high_bits, start_fat
         if wrapped AND fat_idx >= start_fat_idx                                  '   wrapped and reached starting point?
           clstrNum := E_DISK_FULL
           quit
-        if readSector(fat_sec + fat_idx >> SECTOR_SHIFT, BUF_FAT) < 0            '   load next sector of FAT
+        if (rd_status := readSector(fat_sec + fat_idx >> SECTOR_SHIFT, BUF_FAT)) < 0            '   load next sector of FAT
           DEBUG[CH_SECTOR]("  [allocateCluster] FAT scan read FAILED")
-          clstrNum := E_IO_ERROR
+          clstrNum := rd_status
           quit
       buf_idx := fat_idx & SECTOR_OFFSET_MASK
 #ifdef SD_INCLUDE_TEST_HOOKS
@@ -8567,9 +8567,9 @@ PRI allocateCluster(cluster) : clstrNum | fat_idx, buf_idx, high_bits, start_fat
         ' moves the index back to cluster 2 but the sector holding it is not the one
         ' in fat_buf, so the cell below would be read from the wrong sector. The
         ' non-test wrap at the end of this loop already reloads; this one did not.
-        if readSector(fat_sec, BUF_FAT) < 0
+        if (rd_status := readSector(fat_sec, BUF_FAT)) < 0
           DEBUG[CH_SECTOR]("  [allocateCluster] test-hook wrap pre-load FAILED")
-          clstrNum := E_IO_ERROR
+          clstrNum := rd_status
           quit
 #endif
       clstrNum := LONG[@fat_buf + buf_idx]                                         '  read a cluster cell
@@ -8586,9 +8586,9 @@ PRI allocateCluster(cluster) : clstrNum | fat_idx, buf_idx, high_bits, start_fat
           clstrNum := wr_status                                                   '   see HALF-WRITTEN STATE above: cluster leaks
           quit
         if cluster <> 0                                                          '  if allocateCluster was called with a non-zero cluster parameter
-          if readSector(fat_sec + cluster >> 7, BUF_FAT) < 0                     '   read FAT sector containing cluster cell
+          if (rd_status := readSector(fat_sec + cluster >> 7, BUF_FAT)) < 0                     '   read FAT sector containing cluster cell
             DEBUG[CH_SECTOR]("  [allocateCluster] FAT chain-link read FAILED - cluster orphaned")
-            clstrNum := E_IO_ERROR
+            clstrNum := rd_status
           else
             buf_idx := (cluster << 2) & SECTOR_OFFSET_MASK
             high_bits := LONG[@fat_buf + buf_idx] & FAT32_RESERVED_MASK          '  preserve high 4 bits
@@ -8608,9 +8608,9 @@ PRI allocateCluster(cluster) : clstrNum | fat_idx, buf_idx, high_bits, start_fat
       if fat_idx >= fat_limit AND NOT wrapped                                    '  past end of FAT? wrap around
         fat_idx := 8
         wrapped := true
-        if readSector(fat_sec, BUF_FAT) < 0                                      '   pre-load first FAT sector after wrap
+        if (rd_status := readSector(fat_sec, BUF_FAT)) < 0                                      '   pre-load first FAT sector after wrap
           DEBUG[CH_SECTOR]("  [allocateCluster] FAT wrap pre-load FAILED")
-          clstrNum := E_IO_ERROR
+          clstrNum := rd_status
           quit
       elseif wrapped AND fat_idx >= start_fat_idx                                '  wrapped and back to start?
         clstrNum := E_DISK_FULL
@@ -8624,7 +8624,7 @@ PRI clearCluster(cluster) : status | wr_status
 ' which then reads back as a directory full of garbage entries.
 '
 ' @param cluster - Cluster number to clear
-' @returns status - SUCCESS when every sector was written, E_IO_ERROR otherwise
+' @returns status - SUCCESS when every sector was written, else the write's own code
 
   status := SUCCESS
   n_sec := clus2sec(cluster)                            '  set n_sec to 1st sector of specified cluster
@@ -8639,7 +8639,7 @@ PRI clearCluster(cluster) : status | wr_status
   else
     dir_sec_in_buf := -1                                '  the write did not land, so the buffer describes nothing on disk
 
-PRI readNextSector(buf_type) : status | cluster, address, contents
+PRI readNextSector(buf_type) : status | cluster, address, contents, rd_status
 ' Load the next sector into buffer - follows FAT chain at cluster boundaries.
 '
 ' A caller that ignores the status interprets whatever the buffer happens to
@@ -8649,7 +8649,7 @@ PRI readNextSector(buf_type) : status | cluster, address, contents
 ' @param buf_type - Buffer type: BUF_DIR, BUF_FAT, or BUF_DATA
 ' @returns status - SUCCESS on success, END_OF_CHAIN (positive, so `< 0` error
 '                   checks are unaffected) when the chain ended and zeros were
-'                   served, E_IO_ERROR if a FAT or data read failed
+'                   served, the read's own card-level code if a FAT or data read failed
 ' @local cluster - Current cluster number
 ' @local address - FAT entry address
 ' @local contents - FAT entry contents
@@ -8658,9 +8658,9 @@ PRI readNextSector(buf_type) : status | cluster, address, contents
   n_sec++
   if ((n_sec - cluster_offset) & (sec_per_clus - 1)) == 0                       '  if next sector is in a different cluster
     cluster := sec2clus(n_sec-1)                                                '   find current cluster number
-    if readSector(cluster >> 7 + fat_sec, BUF_FAT) < 0                          '   read sector of FAT containing cluster number (128 cluster entries in each FAT sector)
+    if (rd_status := readSector(cluster >> 7 + fat_sec, BUF_FAT)) < 0                          '   read sector of FAT containing cluster number (128 cluster entries in each FAT sector)
       DEBUG[CH_SECTOR]("  [readNextSector] FAT read FAILED for cluster ", udec_(cluster))
-      status := E_IO_ERROR
+      status := rd_status
     else
       address := @fat_buf + ((cluster << 2) & SECTOR_OFFSET_MASK)               '   find long within FAT buffer for current cluster
       contents := LONG[address] & FAT32_ENTRY_MASK                              '   next cluster number (top 4 bits reserved -- masked)
@@ -8685,15 +8685,15 @@ PRI readNextSector(buf_type) : status | cluster, address, contents
         status := END_OF_CHAIN
       else
         n_sec := clus2sec(contents)                                             '   convert next cluster number into sector number
-        if readSector(n_sec, buf_type) < 0
+        if (rd_status := readSector(n_sec, buf_type)) < 0
           DEBUG[CH_SECTOR]("  [readNextSector] Sector read FAILED for sector ", udec_(n_sec))
-          status := E_IO_ERROR
+          status := rd_status
   else
-    if readSector(n_sec, buf_type) < 0
+    if (rd_status := readSector(n_sec, buf_type)) < 0
       DEBUG[CH_SECTOR]("  [readNextSector] Sector read FAILED for sector ", udec_(n_sec))
-      status := E_IO_ERROR
+      status := rd_status
 
-PRI updateFSInfo() : bSuccess | pFSI, wr_status
+PRI updateFSInfo() : bSuccess | pFSI, wr_status, rd_status
 ' Update FSInfo sector with current free cluster count.
 ' Uses cached fsi_free_count (tracked incrementally during alloc/delete).
 ' Called by unmount() to ensure other OSes see correct free space.
@@ -8709,9 +8709,9 @@ PRI updateFSInfo() : bSuccess | pFSI, wr_status
   fsinfo_error := SUCCESS
   if fsinfo_sec == 0 OR fsi_free_count == $FFFF_FFFF
     DEBUG[CH_MOUNT]("  [updateFSInfo] No valid FSInfo to update")  '  not a failure -- fsinfo_error stays SUCCESS
-  elseif readSector(vbr_sec + fsinfo_sec, BUF_DATA) < 0
+  elseif (rd_status := readSector(vbr_sec + fsinfo_sec, BUF_DATA)) < 0
     DEBUG[CH_MOUNT]("  [updateFSInfo] FSInfo read FAILED")
-    fsinfo_error := E_IO_ERROR
+    fsinfo_error := rd_status
   else
     pFSI := @buf                                        '  overlay FSInfo
 
@@ -8740,9 +8740,15 @@ PRI updateFSInfo() : bSuccess | pFSI, wr_status
 
 PRI countFreeClusters() : count | fat_idx, entry
 ' Count free clusters in FAT - scans entire FAT for zero entries.
-' This is slow on large cards but only called on unmount().
+' This is slow on large cards. It has NO CALLER today -- updateFSInfo() publishes the
+' incrementally-tracked fsi_free_count instead -- so the doc below describes a
+' contract nothing currently depends on.
 '
-' @returns count - Number of free clusters
+' @returns count - Number of free clusters, DEGRADED (0, or a partial tally) when a
+'                  FAT sector could not be read -- the count-typed return cannot carry
+'                  a status code, so a caller that needs to tell the two apart must be
+'                  given a companion field first (do_freespace/freespace_error is the
+'                  model). There is no such caller today.
 ' @local fat_idx - Current FAT byte index
 ' @local entry - Current FAT entry value
 
@@ -8756,7 +8762,7 @@ PRI countFreeClusters() : count | fat_idx, entry
   ' FSInfo on unmount rather than a corrupted chain, which is why it never
   ' announced itself -- but the two routines are the same bug and are fixed
   ' together so neither is left as the surviving example of the pattern.
-  if readSector(fat_sec, BUF_FAT) < 0
+  if readSector(fat_sec, BUF_FAT) < 0                          ' status intentionally flattened: the return is a free-cluster COUNT, not a status; an unreadable FAT yields the degraded count
     DEBUG[CH_SECTOR]("  [countFreeClusters] FAT pre-load FAILED, count is 0")
     return 0
 
@@ -8764,7 +8770,7 @@ PRI countFreeClusters() : count | fat_idx, entry
     if fat_idx & SECTOR_OFFSET_MASK == 0                                        '  if at sector boundary
       if fat_idx >> SECTOR_SHIFT >= sec_per_fat                                 '  if past end of FAT
         quit
-      if readSector(fat_sec + fat_idx >> SECTOR_SHIFT, BUF_FAT) < 0             '  read next FAT sector
+      if readSector(fat_sec + fat_idx >> SECTOR_SHIFT, BUF_FAT) < 0                          ' status intentionally flattened: the return is a free-cluster COUNT, not a status; an unreadable FAT yields the degraded count (this reads the next FAT sector)
         DEBUG[CH_SECTOR]("  [countFreeClusters] FAT read FAILED, returning partial count")
         quit
     entry := LONG[@fat_buf + (fat_idx & SECTOR_OFFSET_MASK)]
@@ -8779,7 +8785,7 @@ PRI freeClusterChain(first_cluster) : status | clus, next_clus, last_clus, fat_s
 ' Used by do_delete() and compactFile().
 '
 ' @param first_cluster - First cluster of the chain to free
-' @returns status - SUCCESS, or E_BAD_CHAIN on a link below ROOT_CLUSTER or the loop cap, or E_IO_ERROR on a FAT read/write failure
+' @returns status - SUCCESS, or E_BAD_CHAIN on a link below ROOT_CLUSTER or the loop cap, or a card-level code on a FAT read/write failure
 
   status := SUCCESS
   clus := first_cluster
@@ -8872,7 +8878,7 @@ PRI freeClusterChain(first_cluster) : status | clus, next_clus, last_clus, fat_s
 
 #ifdef SD_INCLUDE_DEFRAG
 
-PRI do_create_contiguous(p_path, file_size) : handle | cluster_count, new_first, temp, first_cluster, wr_status
+PRI do_create_contiguous(p_path, file_size) : handle | cluster_count, new_first, temp, first_cluster, wr_status, rd_status
 ' Worker-side handler for CMD_CREATE_CONTIGUOUS.
 ' Creates a new file with a pre-allocated contiguous cluster chain.
 ' Reuses do_create() directory entry logic with pre-allocated first cluster.
@@ -8954,10 +8960,10 @@ PRI do_create_contiguous(p_path, file_size) : handle | cluster_count, new_first,
       dirEntSetFileSize(@entry_buffer, 0)
 
       ' Write directory entry to disk
-      if readSector(entry_address >> SECTOR_SHIFT, BUF_DIR) < 0
+      if (rd_status := readSector(entry_address >> SECTOR_SHIFT, BUF_DIR)) < 0
         DEBUG[CH_FILE]("  [do_create_contiguous] Directory read FAILED")
         freeHandle(handle)
-        handle := E_IO_ERROR
+        handle := rd_status
       else
         bytemove(@dir_buf + (entry_address & SECTOR_OFFSET_MASK), @entry_buffer, DIR_ENTRY_SIZE)
         if (wr_status := writeSector(entry_address >> SECTOR_SHIFT, BUF_DIR)) < 0
@@ -8979,7 +8985,7 @@ PRI do_create_contiguous(p_path, file_size) : handle | cluster_count, new_first,
           h_prealloc_end[handle] := new_first + cluster_count - 1
           DEBUG[CH_FILE]("  [do_create_contiguous] Success: handle=", udec_(handle), " clusters=", udec_(new_first), "..", udec_(new_first + cluster_count - 1))
 
-PRI do_compact_file(p_path) : status | dir_sec, dir_off, start_cluster, file_size, cluster_count, new_first, clus, next_clus, idx, frag_count, wr_status
+PRI do_compact_file(p_path) : status | dir_sec, dir_off, start_cluster, file_size, cluster_count, new_first, clus, next_clus, idx, frag_count, wr_status, rd_status
 ' Worker-side handler for CMD_COMPACT_FILE.
 ' Relocates a file's clusters into a contiguous chain using copy-then-free.
 ' 12-step process with mandatory read-back verification (Decision #5).
@@ -9076,8 +9082,8 @@ PRI do_compact_file(p_path) : status | dir_sec, dir_off, start_cluster, file_siz
 
         ' Step 9: Update directory entry to point to new first cluster
         if status >= 0
-          if readSector(dir_sec, BUF_DIR) < 0
-            status := E_IO_ERROR
+          if (rd_status := readSector(dir_sec, BUF_DIR)) < 0
+            status := rd_status
           else
             bytemove(@entry_buffer, @dir_buf + dir_off, DIR_ENTRY_SIZE)
             dirEntSetStartClus(@entry_buffer, new_first)
@@ -9117,7 +9123,7 @@ PRI countFileFragments(first_cluster) : count | clus, next_clus, loop_count
 ' A contiguous file has fragment count 1; each gap increments the count.
 '
 ' @param first_cluster - First cluster of the file's chain
-' @returns count - Fragment count (1 = contiguous), 0 if empty chain, E_IO_ERROR on FAT read failure
+' @returns count - Fragment count (1 = contiguous), 0 if empty chain, a card-level code on FAT read failure
 
   if first_cluster < ROOT_CLUSTER
     count := 0                                          '  empty or invalid chain
@@ -9141,13 +9147,13 @@ PRI countFileFragments(first_cluster) : count | clus, next_clus, loop_count
       if loop_count > 100000                            '  safety limit
         quit
 
-PRI findContiguousRun(cluster_count) : first_cluster | fat_idx, entry, run_start, run_length
+PRI findContiguousRun(cluster_count) : first_cluster | fat_idx, entry, run_start, run_length, rd_status
 ' Scan FAT for a contiguous run of N free clusters.
 ' Performs a linear scan from cluster 2 through end of FAT.
 '
 ' @param cluster_count - Number of consecutive free clusters needed
 ' @returns first_cluster - First cluster of the run, E_NO_CONTIGUOUS_SPACE if no run
-'                          that long exists, or E_IO_ERROR if a FAT sector read failed
+'                          that long exists, or the read's own card-level code if a FAT sector read failed
 
   run_start := ROOT_CLUSTER
   run_length := 0
@@ -9168,19 +9174,19 @@ PRI findContiguousRun(cluster_count) : first_cluster | fat_idx, entry, run_start
   ' reproduced on two silicon vendors, and gated on small-cluster geometry only
   ' because do_compact_file() returns early at frag_count == 1 -- with 64-sector
   ' clusters the test files are single-cluster and this code never runs.
-  if readSector(fat_sec, BUF_FAT) < 0
+  if (rd_status := readSector(fat_sec, BUF_FAT)) < 0
     DEBUG[CH_SECTOR]("  [findContiguousRun] FAT pre-load FAILED")
-    return E_IO_ERROR
+    return rd_status
 
   repeat
     if fat_idx & SECTOR_OFFSET_MASK == 0                                        '  at sector boundary?
       if fat_idx >> SECTOR_SHIFT >= sec_per_fat                                 '   past end of FAT?
         quit
-      if readSector(fat_sec + fat_idx >> SECTOR_SHIFT, BUF_FAT) < 0             '   load next FAT sector
+      if (rd_status := readSector(fat_sec + fat_idx >> SECTOR_SHIFT, BUF_FAT)) < 0             '   load next FAT sector
         DEBUG[CH_SECTOR]("  [findContiguousRun] FAT read FAILED")
-        first_cluster := E_IO_ERROR
+        first_cluster := rd_status
         quit
-    if first_cluster <> E_IO_ERROR
+    if first_cluster >= 0                                                        '  no read failure yet (the failing branch above quits, so this is belt-and-braces)
 #ifdef SD_INCLUDE_TEST_HOOKS
       if test_max_clusters > 0 AND (fat_idx >> 2) >= test_max_clusters          '  test hook: artificial cluster limit
         quit
@@ -9196,17 +9202,17 @@ PRI findContiguousRun(cluster_count) : first_cluster | fat_idx, entry, run_start
       else
         run_length := 0                                                         '  reset run
       fat_idx += 4
-  if first_cluster <> E_IO_ERROR AND run_length < cluster_count
+  if first_cluster >= 0 AND run_length < cluster_count                           '  >= 0, not <> E_IO_ERROR: the FAT read now propagates E_TIMEOUT/E_CRC_ERROR too
     first_cluster := E_NO_CONTIGUOUS_SPACE                                      '  no run found
   fat_sec_in_buf := -1
 
-PRI allocateContiguousChain(first_cluster, count) : status | clus, fat_idx, buf_idx, high_bits, prev_fat_sector, wr_status
+PRI allocateContiguousChain(first_cluster, count) : status | clus, fat_idx, buf_idx, high_bits, prev_fat_sector, wr_status, rd_status
 ' Mark N consecutive clusters as a linked sequential chain in the FAT.
 ' Writes both FAT1 and FAT2 (mirror). Preserves high 4 reserved bits.
 '
 ' @param first_cluster - First cluster of the contiguous run
 ' @param count - Number of clusters to link
-' @returns status - SUCCESS or E_IO_ERROR
+' @returns status - SUCCESS, or the failing read's or write's own card-level code
 
   status := SUCCESS
   prev_fat_sector := -1
@@ -9225,9 +9231,9 @@ PRI allocateContiguousChain(first_cluster, count) : status | clus, fat_idx, buf_
           status := wr_status
           quit
       prev_fat_sector := fat_idx >> SECTOR_SHIFT
-      if readSector(fat_sec + prev_fat_sector, BUF_FAT) < 0
+      if (rd_status := readSector(fat_sec + prev_fat_sector, BUF_FAT)) < 0
         DEBUG[CH_SECTOR]("  [allocateContiguousChain] FAT read FAILED at cluster ", udec_(clus))
-        status := E_IO_ERROR
+        status := rd_status
         quit
     ' Write chain link or EOC
     high_bits := LONG[@fat_buf + buf_idx] & FAT32_RESERVED_MASK                 '  preserve high 4 bits
@@ -9249,25 +9255,25 @@ PRI allocateContiguousChain(first_cluster, count) : status | clus, fat_idx, buf_
       fsi_free_count -= count
     fsi_nxt_free := first_cluster + count                                       '  update next-free hint
 
-PRI copyClusterData(src_cluster, dst_cluster) : status | idx, wr_status
+PRI copyClusterData(src_cluster, dst_cluster) : status | idx, wr_status, rd_status
 ' Copy all sectors of one cluster from source to destination.
 '
 ' @param src_cluster - Source cluster number
 ' @param dst_cluster - Destination cluster number
-' @returns status - SUCCESS or E_IO_ERROR
+' @returns status - SUCCESS, or the failing read's or write's own card-level code
 
   status := SUCCESS
   repeat idx from 0 TO sec_per_clus - 1
-    if readSector(clus2sec(src_cluster) + idx, BUF_DATA) < 0
+    if (rd_status := readSector(clus2sec(src_cluster) + idx, BUF_DATA)) < 0
       DEBUG[CH_SECTOR]("  [copyClusterData] Read FAILED at sector ", udec_(clus2sec(src_cluster) + idx))
-      status := E_IO_ERROR
+      status := rd_status
       quit
     if (wr_status := writeSector(clus2sec(dst_cluster) + idx, BUF_DATA)) < 0
       DEBUG[CH_SECTOR]("  [copyClusterData] Write FAILED at sector ", udec_(clus2sec(dst_cluster) + idx))
       status := wr_status
       quit
 
-PRI verifyClusterCopy(src_cluster, dst_cluster) : status | idx, byte_idx
+PRI verifyClusterCopy(src_cluster, dst_cluster) : status | idx, byte_idx, rd_status
 ' Verify that all sectors in a cluster were copied correctly by reading
 ' both source and destination and comparing byte-by-byte.
 ' Repurposes dir_buf for destination reads (safe when file is closed).
@@ -9275,16 +9281,16 @@ PRI verifyClusterCopy(src_cluster, dst_cluster) : status | idx, byte_idx
 '
 ' @param src_cluster - Source cluster number (original data)
 ' @param dst_cluster - Destination cluster number (copied data)
-' @returns status - SUCCESS, E_VERIFY_FAILED if the copies differ, or E_IO_ERROR if
+' @returns status - SUCCESS, E_VERIFY_FAILED if the copies differ, or the read's own code if
 '                   either sector could not be read back
 
   status := SUCCESS
   repeat idx from 0 TO sec_per_clus - 1
-    if readSector(clus2sec(src_cluster) + idx, BUF_DATA) < 0
-      status := E_IO_ERROR
+    if (rd_status := readSector(clus2sec(src_cluster) + idx, BUF_DATA)) < 0
+      status := rd_status
       quit
-    if readSector(clus2sec(dst_cluster) + idx, BUF_DIR) < 0
-      status := E_IO_ERROR
+    if (rd_status := readSector(clus2sec(dst_cluster) + idx, BUF_DIR)) < 0
+      status := rd_status
       quit
     repeat byte_idx from 0 TO SECTOR_SIZE - 1
       if BYTE[@buf][byte_idx] <> BYTE[@dir_buf][byte_idx]

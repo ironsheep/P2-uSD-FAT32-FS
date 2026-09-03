@@ -60,10 +60,14 @@
 #      and an error code (or tests that same variable for negativity, which proves it
 #      can hold one).
 #
-# WHAT IT DOES NOT CHECK, and why: `clearCluster()` and `readNextSector()` have no
-# return value at all today — there is nothing to drop, so there is nothing to grep.
-# They are C3 in the audit and are fixed by giving them a status; once they have one,
-# add them to WATCHED below and this script starts guarding them too.
+# WHAT IT DOES NOT CHECK, and why. This paragraph used to say `clearCluster()` and
+# `readNextSector()` have no return value at all, so there was nothing to grep -- they
+# were C3 in the audit -- and it ended "once they have one, add them to WATCHED below".
+# BOTH HAVE ONE NOW, and only clearCluster was ever added. readNextSector carried a
+# status for weeks while no list named it, so its two call sites flattened it
+# unobserved; they were found by hand on 2026-09-03, not by this gate. It is in
+# PROPAGATE from that date. THE LESSON IS THE LIST, NOT THE FUNCTION: a note that says
+# "add it later" is not a mechanism, and this file is where the omission hides.
 #
 # Advisory exit code (always 0), matching check_doc_counts.sh and check_doc_claims.sh,
 # so it can sit in a release checklist without failing the build. It never edits
@@ -90,7 +94,7 @@ WATCHED='writeSector|readSector|allocateCluster|searchDirectory'
 # match `writeSectors(`, and on 2026-09-02 the multi-block path was found missing a guard
 # the single-block path had carried for five days. Where an API has a batched sibling,
 # both belong in every list that names either.
-PROPAGATE='writeSector|writeSectors|readSector|readSectors|allocateCluster|freeClusterChain|clearCluster|flushHandleBuffer'
+PROPAGATE='writeSector|writeSectors|readSector|readSectors|allocateCluster|freeClusterChain|clearCluster|flushHandleBuffer|readNextSector'
 
 # ---------------------------------------------------------------------------
 # ALLOWLIST — legitimate predicates, exempt from rule 4.
@@ -345,7 +349,7 @@ if [[ "$SEARCH_FIELD_PRESENT" -eq 0 ]]; then
     echo -e "  It arms itself automatically once that field lands (plan §14.3 / OQ-4)."
 fi
 [[ "$exempt_total" -gt 0 ]] && \
-    echo -e "  ${CYAN}${exempt_total} call site(s) exempted${NC} by an explicit \"status intentionally ignored:\" comment."
+    echo -e "  ${CYAN}${exempt_total} call site(s) exempted${NC} by an explicit \"status intentionally ignored:\" (rule 1) or \"status intentionally flattened:\" (rule 5) comment."
 
 echo ""
 if [[ "$total" -eq 0 ]]; then
