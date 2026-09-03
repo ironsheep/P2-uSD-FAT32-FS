@@ -41,9 +41,38 @@ STREAK_LIMIT=2          # crossings without a plan item before the verdict turns
 LOOKBACK=40             # crossings to consider
 
 # Newest first. A crossing is a commit whose SUBJECT starts "Crossing N:".
+#
+# ⛔ THE BODY IS FETCHED PER COMMIT, AND IT HAS TO BE. This listing used to carry the
+# body inline -- '%h%x1f%s%x1f%b%x1e' piped through `tr -d '\n'` to make each commit one
+# line -- and then grep the result for '^Plan-Item:'. Deleting every newline is what made
+# the record one line, and it is also what made the anchor unmatchable: after the tr there
+# is exactly ONE line start per commit, at the sha. *** SO THE TRAILER COULD NEVER BE
+# FOUND, ON ANY COMMIT, EVER, AND THE GATE WAS UNCONDITIONALLY RED. *** It reported five
+# crossings off plan while the newest one carried the trailer it was asking for.
+#
+# That is worse than a gate that is merely wrong: it is a counterweight nobody could ever
+# satisfy, so the first thing it would have taught is that satisfying it is pointless.
+# Found 2026-09-03 on the first crossing that actually wrote the trailer.
+#
+# Subjects cannot contain newlines, so the one-line listing is still right for sha+subject.
+# The body is asked for separately, unmangled, where the anchor means what it says.
 mapfile_compat() { while IFS= read -r __l; do printf '%s\n' "$__l"; done; }
-CROSSINGS=$(git -C "$ROOT" log --format='%h%x1f%s%x1f%b%x1e' | tr -d '\n' | tr '\036' '\n' \
+CROSSINGS=$(git -C "$ROOT" log --format='%h%x1f%s' \
             | grep -iE '^[0-9a-f]+'$'\x1f''Crossing [0-9]' | head -n "$LOOKBACK")
+
+# *** AND THE EXTRACTOR PROVES ITSELF BEFORE IT IS BELIEVED. *** The failure above was
+# silent precisely because "no trailer found" and "the search cannot find a trailer" print
+# the same thing. They are separated here: the same extraction runs against a body known
+# to carry one, and a miss REFUSES rather than reporting everything off plan.
+plan_item_of() { printf '%s' "$1" | grep -iE '^Plan-Item:' | head -1 | sed 's/^[Pp]lan-[Ii]tem:[[:space:]]*//'; }
+SELFTEST_BODY=$'some prose\n\nPlan-Item: #0 -- self test\n\nCo-Authored-By: nobody\n'
+if [[ "$(plan_item_of "$SELFTEST_BODY")" != "#0 -- self test" ]]; then
+    echo ""
+    echo -e "${RED}REFUSING -- the Plan-Item extractor cannot find a trailer it was handed.${NC}"
+    echo "  Every crossing would read as carrying none, which is what happened before"
+    echo "  2026-09-03: an empty match is NOT the same finding as nothing to match."
+    exit 2
+fi
 
 if [[ -z "$CROSSINGS" ]]; then
     echo ""
@@ -58,10 +87,11 @@ echo -e "${CYAN}Plan progress -- crossings since a plan item advanced${NC}"
 echo ""
 
 streak=0; total=0; withitem=0; newest_missing=0; first=1
-while IFS=$'\x1f' read -r sha subject body; do
+while IFS=$'\x1f' read -r sha subject; do
     [[ -z "$sha" ]] && continue
     total=$((total + 1))
-    item=$(printf '%s' "$body" | grep -iE '^Plan-Item:' | head -1 | sed 's/^[Pp]lan-[Ii]tem:[[:space:]]*//')
+    body=$(git -C "$ROOT" log -1 --format='%b' "$sha")
+    item=$(plan_item_of "$body")
     if [[ -z "$item" ]]; then
         [[ $first -eq 1 ]] && newest_missing=1
         printf "  ${RED}%-9s %-52s no Plan-Item trailer${NC}\n" "$sha" "$(printf '%.52s' "$subject")"
