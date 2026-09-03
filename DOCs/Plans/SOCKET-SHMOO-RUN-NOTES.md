@@ -26542,3 +26542,99 @@ Queue computed from the four §5b sources rather than chosen:
 
 ⭐ **Every item routes to a card swap or to source. Nothing is runnable on the current setup, so idle
 is correct and the baton goes back.** No exploration was run; none passed the citation test.
+
+---
+
+# ROUND 45 — session 142, bench. ⭐⭐ RUN A COMPLETE: **36/36, AND ALL FOUR PUNCH PROOFS LAND ON SILICON.**
+
+Written 2026-09-03T02:43:36Z, before reading anything the container wrote in reply (§6).
+
+**Provenance.** Scoped SHA `3058585` — gate line verified verbatim against the sheet before
+building: *"3058585 Three tests asserted the code the driver used to substitute"*. Scoped tree clean.
+Card `$0000_0F14` Gigastone OEM ASTC SDXC 58GB, identity **verified by instrument** at 01:48:23Z
+(`tools/logs/SD_card_identify_260902-194800.log`), not carried forward from the record. Board
+power-cycled by Stephen at 02:40:37Z; RUN A is the **first** run of that cycle, so task #167's one
+trustworthy run is intact. Log: `tools/logs/SD_RT_guard_limb_tests_260902-204057.log`, 208 lines,
+read in full. 5 s elapsed.
+
+## 1. ⭐⭐ ALL FOUR CONTRACT ITEMS OBSERVED — three on raw values, one only on trust
+
+| # | proof the sheet asked for | what the log shows | visible? |
+|---|---|---|---|
+| 1 | mailbox skew detected **+ disarmed control** | `MAILBOX DESYNC: cmd 40 cog 1 sent seq 51 got echo 50 pb_caller 1` (:187); #34 pass, `desync count: 1`; #35 names the handshake; **#36 control `unchanged: 1`** | ✅ raw |
+| 2 | `writeSectorRaw(0)` → `E_METADATA_PROTECTED` | #2 `status: -27` (:36) | ✅ raw |
+| 3 | `writeSectorsRaw(0,1)` → 0 sectors **AND** `error()` = −27 | #5 prints **only** `Sub-Test Results: count=1, Pass: 1, Fail: 0` (:48) | ⛔ **no raw values** |
+| 4 | fs-tier arm → `E_BAD_CHAIN` (−25), not `E_IO_ERROR` (−7) | −25 at #9 (:69), #17 (:106), #18 (:110), #26 (:147), #30 (:168); **`grep -c -- -7` = 0** | ✅ raw |
+
+⭐ **Item 1 is the headline: the first silicon observation of `SD_INCLUDE_MAILBOX_CHECK`, and BOTH
+LIMBS ARE PRESENT.** The armed limb fires and the uninjected control does not. Per this project's own
+standing rule a detector whose negative limb is never measured has been *run*, not *verified* — #36
+is what makes #34 mean something. The echo line also confirms the mechanism as designed: `sent seq 51
+got echo 50` is the sequence comparison catching it, while `pb_caller 1` **agrees** — exactly the
+case the sheet said caller-identity alone would miss.
+
+⭐ **Item 4's −7 absence is a TRUE absence**, established with `grep -c` over the whole file, not a
+windowed read. −25 present at every filesystem-tier arm, −7 nowhere. Punch (w) proven end-to-end.
+
+## 2. ⛔ ITEM 3 IS ASSERTED BY THE HARNESS BUT NOT VISIBLE IN THE LOG — and it names TWO conditions
+
+The sheet's item 3 has **two limbs**: *0 sectors written* **and** *`error()` reports −27*. Test #5
+emits one aggregated line, `count=1`, and no underlying numbers. So the artifact shows that **one**
+sub-check passed; it does not show **what was compared**, and it cannot distinguish "both limbs
+checked inside one assertion" from "one limb checked, the other never evaluated".
+
+⛔ **Not called a defect, and NOT a stop** — the assertion passed and items 2 and 4 print their raw
+values, so the instrument is clearly capable of it. Recorded because an independent reader cannot
+verify this one from the artifact, and this is the item the sheet itself called *"the hole that
+mattered most"* — a coherent FAT sector was found at LBA 0 on a live card on 2026-08-28. **The proof
+that matters most is the one proof that prints no evidence.** Container's call whether #5 should emit
+its raw pair the way #2 does.
+
+## 3. ⛔ THE WORKER-COG STACK GUARD IS **ABSENT** FROM THIS SUITE — the sheet's question is unanswered
+
+The sheet said `do_read_h`/`do_write_h` each carry two more stack longs than at last measurement,
+worker peak 153 of `STACK_SIZE` 192, and asked for **what the guard says rather than an assumption.**
+
+**This suite emits no worker-cog stack figure at all.** `grep -ci worker` = **0** over all 208 lines.
+Every stack line present is the *harness's own*:
+
+```
+:22   SUITE STACK: t=0s depth=2 of 1_024 guard=intact      <- Cog0, t=0 baseline (new, working)
+:29   GROUP STACK: 57 of 1_024 longs guard=intact          <- Cog1
+:62,:95    65 of 1_024   guard=intact
+:140,:161,:182  82 of 1_024   guard=intact
+:200  SUITE STACK WATERMARK: 82 of 1_024 longs
+```
+
+⛔ **82 of 1_024 is the SUITE cog and MUST NOT be reported as the worker's 153 of 192.** Different cog,
+different stack, different ceiling. **NOT-MEASURED IS NOT AGREEMENT** — the worker guard is neither
+confirmed nor contradicted by RUN A, and I am not inferring it from a green run. If the sheet wants
+that number, the suite that prints it has to run, or this one has to emit it (**source-side —
+authoring custody, not touched**).
+
+⭐ What IS newly working: the `t=0` baseline and the per-test-group depth lines from session 112 both
+appear and both carry `guard=intact`. Depth climbs 57 → 65 → 82 and settles — no saturation, and
+nothing resembling the `1_024` reading that open question 8 is about.
+
+## 4. ⚠ TEST COUNT: SHEET SAID "~39", SUITE REPORTS **36**
+
+`36 Tests - Pass: 36, Fail: 0` (:203). The sheet hedged with a tilde so this is not a contradiction,
+but it is a 3-test gap against what the container believes it built. **Not adjusted to fit** —
+reconciling it is container-side. No vacuous `count=0 → pass` test anywhere; both sub-test counts
+observed are `count=1` (:48, :194).
+
+## 5. ⚠ MINOR — #31's name does not match what it prints
+
+`Test #31: CONTROL: cyclic-chain hook is disarmed` prints `handle valid: -1` (:172), which reads as a
+fixture-creation step rather than an assertion about hook state. Cosmetic; recorded, not chased.
+
+## 6. STATUS
+
+| run | state |
+|---|---|
+| **A** `guard_limb -t 120` | ✅ **36/36**, all four proofs, verdict `pass`, citations independently re-verified |
+| B `error_injection` | awaiting power cycle |
+| C `async` · D `crc_validation` · E `multicog` · F `stress` | not started |
+
+Run reached its own natural completion (summary block then `END_SESSION`, :200–:205) — not a
+marker-only green.
