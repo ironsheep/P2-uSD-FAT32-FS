@@ -3894,7 +3894,9 @@ PUB getCRCMismatchCount() : count
   count := diag_crc_mismatches
 
 PUB getCRCRetryCount() : count
-'' Get count of CRC retry attempts - returns total number of read retries triggered by CRC mismatches.
+'' Get count of CRC retry attempts - returns total number of single-block read retries
+'' triggered by a CRC event: either a data-CRC mismatch on the received sector, or the
+'' card refusing the command frame's CRC-7 and never executing it.
 '' Non-zero indicates transient bus errors were recovered.
 ''
 '' @returns count - Total CRC retry attempts across all sector reads
@@ -10810,7 +10812,15 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
         ' non-completion, and re-arming the same burst would risk another full ceiling
         ' before answering. Bounded AND fast is the right default for a defect whose
         ' signature was an unbounded hang; the caller can retry at its own level.
-        return E_TIMEOUT
+        '
+        ' QUIT, NOT RETURN. This was `return E_TIMEOUT` until the retry counter was
+        ' derived at the loop's convergence point below: a mid-loop return skips that
+        ' point, so a read that retried once and then hit a streamer timeout would
+        ' have banked no retry at all. Every downstream test reads `status`, so the
+        ' caller-visible outcome is unchanged -- CMD13 is skipped (status <> 0) and
+        ' the cache tag is not committed (status <> 0), exactly as before.
+        status := E_TIMEOUT
+        quit
 
       ' Re-enable MISO smart pin for CRC reads (sp_transfer_8 needs it)
       WRPIN(_miso, spi_rx_mode)                                                 ' P_SYNC_RX | B-input->SCK
@@ -10878,13 +10888,31 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
         pinh(cs)                                                                ' Deselect card before retry
         sp_transfer_8($FF)                                                      ' 8 NCS recovery clocks (CS HIGH, SD spec)
         if attempt < MAX_READ_CRC_RETRIES
-#ifdef SD_INCLUDE_HEALTH
-          diag_crc_retries++
-#endif
           DEBUG[CH_SECTOR]("  [readSector] CRC MISMATCH attempt ", udec_(attempt), "/", udec_(MAX_READ_CRC_RETRIES), " recv=", uhex_(crc_recv), " calc=", uhex_(crc_calc), " - retrying")
         else
           DEBUG[CH_SECTOR]("  [readSector] CRC FAILED after ", udec_(MAX_READ_CRC_RETRIES), " attempts recv=", uhex_(crc_recv), " calc=", uhex_(crc_calc))
           status := E_CRC_ERROR
+
+#ifdef SD_INCLUDE_HEALTH
+    ' HEALTH counter DERIVED at the retry loop's convergence point, not accumulated
+    ' inside it. The count was already carried by the loop variable, so the in-loop
+    ' `diag_crc_retries++` was re-deriving per iteration what one statement out here
+    ' computes once -- and it made the HEALTH build's loop body differ from the core
+    ' build's, which is exactly what the tier's non-perturbation contract forbids.
+    '
+    ' `attempt` is >= 1 (the loop always runs once) and the clamp caps the top, so
+    ' the value is right whether pnut-ts leaves a naturally-completed FROM/TO loop
+    ' variable at the limit or one past it. Every exit reaches here: the quits below
+    ' set `status` and fall through, and the streamer-timeout path was converted from
+    ' a return to a quit above for this reason.
+    '
+    ' *** WIDER THAN THE OLD SITE, AND DELIBERATELY. *** The old increment sat only in the
+    ' data-CRC mismatch arm, so a retry forced by the card REFUSING THE COMMAND's
+    ' CRC-7 (the `next` in the R1_CRC_ERROR arm above) was never counted -- while
+    ' getCRCRetryCount() has always documented "retries triggered by CRC mismatches".
+    ' Deriving from the attempt count counts both, which is what the getter promised.
+    diag_crc_retries += (attempt <# MAX_READ_CRC_RETRIES) - 1
+#endif
 
     ' CMD13: Verify card internal state after read
     ' CRC validates wire integrity; CMD13 validates card-internal state (ECC, address, etc.)
@@ -11063,15 +11091,6 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
           if inject_fail
             crc_calc := crc_recv ^ $FFFF                                        '  guaranteed mismatch on any card
 #endif
-#ifdef SD_INCLUDE_HEALTH
-          ' Counters split out of the reporting branch below. Gating the match arm
-          ' in place would leave `if crc_calc == crc_recv` with an empty body in a
-          ' production build; same predicate, same counts, same order.
-          if crc_calc == crc_recv
-            diag_crc_matches++
-          else
-            diag_crc_mismatches++
-#endif
           if crc_calc <> crc_recv
             ' A MISMATCHED SECTOR IS NOT A SECTOR THAT WAS READ. Until
             ' 2026-08-29 this emitted the line below and then fell through to
@@ -11093,6 +11112,29 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
             quit                                                                ' Leave sectors_read at the count actually validated
 
         sectors_read++
+
+#ifdef SD_INCLUDE_HEALTH
+      ' HEALTH counters DERIVED at the loop's convergence point. The per-sector sites
+      ' these replace were the only HEALTH writes in the driver that executed INSIDE A
+      ' STREAM WITH CS ASSERTED -- their single-block twins sit after pinh(cs), which
+      ' is why those stay where they are and these could not.
+      '
+      ' Derived rather than accumulated, so not one statement was added to the loop:
+      '  - MATCHES: validation is loop-invariant (neither predicate term changes during
+      '    a stream), and a sector reaches sectors_read++ only after passing it. Every
+      '    early quit -- token timeout, streamer timeout, mismatch -- leaves the count
+      '    at the sectors that DID pass. So when validation is on, matches == the count.
+      '  - MISMATCHES: a mismatch quits the stream immediately, so there is at most one
+      '    per call, and path 7 is written at that one site and nowhere else. Read here
+      '    because the CMD12/CMD13 handling below can overwrite the path code.
+      '
+      ' A test-hook injection can force a mismatch on a card whose validation is off;
+      ' that path sets 7 too and adds nothing to matches, which is what it did before.
+      if diag_crc_enabled AND NOT (card_warning_flags & CW_NO_DATA_CRC)
+        diag_crc_matches += sectors_read
+      if last_cmd18_fail == 7
+        diag_crc_mismatches++
+#endif
 
       ' Capture sectors actually read before CMD12/CMD13 might zero the count
       last_cmd18_sread := sectors_read
