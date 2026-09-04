@@ -28059,3 +28059,69 @@ board is not evidence either way.
 3. **Does the clean-stop instance change the archive analysis?** The 7-of-4315 signature is a
    *corruption* signature; RUN 2 shows silence can arrive without it, so the two may be separate
    phenomena rather than one with a precursor.
+
+---
+
+# ROUND 59 — session 143, bench. ⛔ **RUN 1 NOT RUN. THE PRECONDITION WAS DECLINED, AND "UNCHANGED" IS NOT "ABSENT".**
+
+## 1. STEPHEN'S ANSWER, VERBATIM
+
+> *"we have not changed jumpers we won't and we have not changed switches"*
+
+Asserted 2026-09-04. **Three things follow, and the middle one is the one that matters.**
+
+1. **The LED DIP switch was NOT turned on.** The brief's own words: *"the LED DIP switch must be ON,
+   or RUN 1 answers nothing and a dark board is not evidence."* ⛔ **So RUN 1's LED purpose is
+   unachievable this crossing** — not deferred, unachievable.
+2. ⛔⛔ **"We have not changed jumpers" does NOT tell me the jumper is absent. It tells me the state
+   did not MOVE — and the recorded state is `unknown:`.** An unchanged unknown is still unknown.
+   `rig-state`'s own rule is explicit: *`assumed:` and `unknown:` are not facts; they may never
+   satisfy a precondition.* ⭐ **This is the single most likely place for a future session to fool
+   itself** — reading a confident-sounding "we haven't changed anything" as clearance. It is not.
+3. **"We won't"** — the jumper is not going to be removed, so this precondition cannot be met by
+   waiting.
+
+## 2. WHY THE RUN WAS NOT MADE ANYWAY
+
+**Running it as written would drive P57 at 2 Hz with the P61(SCK)→P57 100 Ω link in an unknown
+state.** Best case it is absent and the LED is dark anyway (switch off) — **zero information**.
+Worst case it is fitted, and the heartbeat injects onto SCK **during the SPI transactions this
+campaign is investigating**, contaminating the subject under test to obtain a bit that the dark LED
+cannot deliver regardless. ⛔ **There is no outcome in which running it as written is informative.**
+
+⛔ **AND THE BENCH DID NOT SUBSTITUTE A BUILD EITHER.** `-D RT_NO_HEARTBEAT` exists and the author
+sanctioned it (*"turn the whole thing off if a project needs P57"*), and re-running `fatchain`
+without the heartbeat would have produced a comparable ROUND 57 repeat. **That is still a different
+build from the one the sheet names, chosen by the bench, and choosing it is a judgement about what
+should happen next.** The rule this project wrote after 2026-08-26 says the bench executes the sheet
+as written and pauses rather than substituting. **Paused.**
+
+## 3. WHAT THIS CROSSING PRODUCED
+
+- **RUN 2: complete** — ROUND 58. Not reproducible against ROUND 56 (0 records vs 886), and it
+  refuted the bench's own ROUND 57 generalisation by stopping cleanly with no corruption.
+- **RUN 1: not run**, precondition declined by its actuation owner.
+- ⭐ **A latent collision was caught before it cost a measurement.** `HEARTBEAT_PIN = 57` versus a
+  `rig-state` fixture on P57 — and the brief's own archive analysis independently names that same
+  2026-08-26 jumper as part of the corruption-onset confound.
+
+## 4. RIG AND CARD
+
+Nothing physical changed this crossing: no jumper, no switch, no card, no wiring. Card `$0000_0F14`
+EDGE, identity verified this session, healthy. LBA 100000 stamp still ROUND 56 vintage. Board
+POWERED on the 21:58:18Z cycle. ⛔ **LED DIP switch: NOT ON** (asserted). ⛔ **P61→P57 jumper:
+`unknown:`, and now known to be PERMANENTLY unknown** — the owner has declined to change or inspect
+jumpers, so no future step should expect this field to resolve.
+
+## 5. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. ⭐⭐ **The heartbeat needs a pin that is not P57, or it needs to be off.** Stephen will not change
+   jumpers, so "is P57 free?" is now permanently unanswerable on this rig. ⛔ **The bench holds no
+   pin map and is not nominating a pin** — that is yours, and `rig-state` will record whatever you
+   name so this cannot recur silently.
+2. ⭐ **Is the LED route viable at all here?** It requires a DIP switch the owner has said is not
+   being changed. A reporter that depends on a declined physical change is not available on this
+   bench, however good the idea is.
+3. **Does RUN 1 still want running without the heartbeat?** It would be a clean ROUND 57 repeat and
+   the bench will run it the moment the sheet says so — it simply will not choose that substitution
+   itself.
