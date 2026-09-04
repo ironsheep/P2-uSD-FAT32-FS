@@ -6497,6 +6497,8 @@ the live marker.
 
 **PLAN ITEM:** #168 / the v1.8.0 release gate — two user-affecting driver defects are fixed and UNPROVEN. This crossing certifies them or removes them.
 
+⭐ **AMENDED 2026-09-04, BEFORE ANY OF IT RAN.** The container completed the gate-tier reshape while this sheet sat unread, and part of it landed *inside the same two methods* Run 1 certifies. **Run 3 was added below and it is not optional** — it is the only measurement of a claim currently carried as an argument. Driver at flip: `f0b5665`.
+
 ## ⭐⭐⭐ THE DRIVER MOVED. FIRST TIME IN FIVE SESSIONS.
 
 `micro_sd_fat32_fs.spin2` was `96345a7` for four sessions. It is not any more. **Two
@@ -6566,6 +6568,54 @@ say so; report it rather than working around it.
 methods — `readSector`, `readSectors`, `writeSector`, `writeSectors` — so these two suites
 exercise every one of them on the ordinary path. ⛔ **Any new failure here is the fix's fault
 and the fix comes out.** They passed before the change; they must pass after it.
+
+## ⛔⛔ RUN 3 — ADDED 2026-09-04. THE DRIVER MOVED AGAIN, INSIDE THE SAME METHODS.
+
+**The gate-tier reshape completed while this sheet sat unread** (`a02f081`, `604d727`,
+`f0b5665`). It is certified by the compile gates only — **nothing in it has touched a card** —
+and one of its moves rewrote counters *inside `readSector` and `readSectors`*, the same two
+methods Run 1 and Run 2 above are certifying. So this is not a separate errand; it is the rest
+of the same question.
+
+```
+./run_test.sh ../src/regression-tests/SD_RT_crc_diag_tests.spin2 -t 300
+./run_test.sh ../src/regression-tests/SD_RT_crc_validation_tests.spin2 -t 300
+./run_test.sh ../src/regression-tests/SD_RT_error_injection_tests.spin2 -t 300
+./run_test.sh ../src/regression-tests/SD_RT_multiblock_tests.spin2 -t 300
+```
+
+**These four are the ones that ASSERT ON THE COUNTERS THAT WERE REWRITTEN.** Every other suite
+would pass whether the derivation is right or wrong, which is why the list is four and not
+twenty-nine.
+
+### What changed, stated as the claim you are testing
+
+`diag_crc_retries`, `diag_crc_matches` and `diag_crc_mismatches` used to be incremented inside
+the loops they were counting. They are now **derived once at each loop's convergence point** —
+`readSector` computes its retry count from the attempt variable; `readSectors` computes matches
+from `sectors_read` and mismatches from failure path 7. ⭐ **The claim is VALUE-IDENTITY, and it
+is argued, not measured.** These runs are the measurement.
+
+| what you see | what it means |
+|---|---|
+| all four green | ⭐ the derivations hold on silicon |
+| a **counter** assertion fails (match/mismatch/retry count, or a before/after delta) | ⛔ the derivation is wrong. Report the exact expected-vs-actual; do not adjust the test. |
+| anything else fails | a different problem — report it as its own thing |
+
+⛔ **ONE EXPECTED-CHANGE WARNING, so you do not read a correct result as a defect.**
+`getCRCRetryCount()` is now **deliberately wider**: it counts a retry forced by the card
+refusing a command frame's CRC-7, which the old code silently omitted while its own docstring
+promised to include it. On a clean card this changes nothing (that path does not fire). On a
+card that refuses command CRCs it will read **higher** than before, and that is correct.
+
+### ⚠ AND THE SHIPPED UTILITIES WERE RE-DECLARED — `SD_format_card` IS IN YOUR PREFLIGHT
+
+`604d727` cut seven shipped programs from `SD_INCLUDE_ALL` down to the flags they actually
+call. `SD_format_card` went 53_543 → 47_859 bytes, `SD_FAT32_fsck` 58_561 → 52_337,
+`SD_FAT32_audit` 58_563 → 52_339, `SD_card_identify` 43_885 → 42_293. **Your preflight and
+reformat vehicles are all four of those.** They compile and the singleton-diamond check is
+clean, but no re-declared build has been RUN. If a preflight tool behaves differently than you
+remember, that is the reason, and it is a finding — report it, do not work around it.
 
 ⚠ **Do not run the full sweep.** Three suites is enough to certify or refute, and a full
 parade before the fixes are certified spends the morning on an unproven driver.
