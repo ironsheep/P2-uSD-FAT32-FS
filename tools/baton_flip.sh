@@ -121,14 +121,23 @@ echo "  roster    : $sha_roster"
 # The sheet's own invariant supplies the scope: "there is exactly one live entry point, and
 # it is the LAST section in the file". So the region searched is the last THIS IS THE ORDER
 # heading to EOF, and a PLAN ITEM line in a spent block is invisible to it.
+#
+# ⛔ AND THE MARKER IS ONLY A MARKER ON A HEADING LINE. It was any line containing the
+# phrase, and that made the detector STEERABLE BY ITS OWN TARGET: the crossing-7 block
+# explained this very rule in prose, that sentence contained the phrase, it sat BELOW the
+# PLAN ITEM line, and so the search region began after the line it was searching for. The
+# flip refused a sheet that was correctly filled in. Documenting the rule inside the
+# document the rule parses is not a mistake anyone will stop making, so the anchor is
+# narrowed instead: a Markdown heading (a line starting with #) carries it, prose cannot.
 SHEET_LIVE_MARK='THIS IS THE ORDER'
 if [ -f "$SHEET_FOR_PLAN" ]; then
-    LIVE_FROM="$(grep -n "$SHEET_LIVE_MARK" "$SHEET_FOR_PLAN" | tail -1 | cut -d: -f1)" || true
+    LIVE_FROM="$(grep -n "^#.*$SHEET_LIVE_MARK" "$SHEET_FOR_PLAN" | tail -1 | cut -d: -f1)" || true
     if [ -z "$LIVE_FROM" ]; then
         echo "" >&2
         echo "REFUSING TO FLIP -- the run sheet has no live run-order block." >&2
         echo "" >&2
-        echo "  Nothing in it matches: $SHEET_LIVE_MARK" >&2
+        echo "  No HEADING line (starting with #) matches: $SHEET_LIVE_MARK" >&2
+        echo "  Prose mentioning the phrase does not count, and deliberately so." >&2
         echo "  That marker is what scopes the PLAN ITEM search to the CURRENT crossing" >&2
         echo "  rather than to every crossing that ever ran. Without it the check would" >&2
         echo "  read a spent block and pass on a plan item nobody is working." >&2
@@ -141,7 +150,7 @@ if [ -f "$SHEET_FOR_PLAN" ]; then
         echo "" >&2
         echo "REFUSING TO FLIP -- the LIVE run-order block names no PLAN ITEM." >&2
         echo "" >&2
-        echo "  Searched from line $LIVE_FROM ($SHEET_LIVE_MARK) to the end of the sheet." >&2
+        echo "  Searched from line $LIVE_FROM (the last such HEADING) to the end of the sheet." >&2
         echo "  A PLAN ITEM line in an earlier, spent block does NOT count -- that is the" >&2
         echo "  whole point of scoping the search to the live one." >&2
         echo "" >&2
