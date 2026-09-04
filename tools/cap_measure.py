@@ -1294,13 +1294,60 @@ def m_W12(ctx):
             detail["busy_release_sample"] = release
             detail["clocks_after_busy_release"] = sum(
                 1 for b in txn.bytes for r in b.rises if r > release)
+
+    # *** A COUNT THE CAPTURE CUT OFF IS A FLOOR, AND MUST NOT BE PRINTED AS A VALUE. ***
+    #
+    # W12 counts clocks from the data-response token to the CS rise. When the capture
+    # ends with CS still asserted -- which is the normal shape of a write capture, since
+    # the busy period outruns the sample depth -- that CS rise is not in the artifact and
+    # the count stops at the capture boundary instead.
+    #
+    # The verdict is still sound, but ONLY because W12 registers a LOWER bound: a
+    # truncated count can only be smaller than the true one, so clearing `at least 8`
+    # with a floor clears it for real. Against an at-most bound the same number would
+    # prove nothing. Say which of the two this is, in the row, rather than leaving a
+    # reader to work it out -- DOCs/Research/SD-EDGE-MEASUREMENT-RECORD.md published
+    # "they are: 504" from exactly this row and the true figure is "at least 504".
+    if txn.envelope.cs_rise is None:
+        detail["truncated_by_capture_end"] = True
+        return _judge("W12", clocks, detail,
+                      note="A FLOOR, NOT A COUNT -- the capture ended with CS still "
+                           "asserted, so the CS rise this interval runs to is not in "
+                           "the artifact. The true count is at least this. The verdict "
+                           "holds only because W12 registers a lower bound")
     return _judge("W12", clocks, detail)
 
 
 def m_W13(ctx):
+    """*** W13'S INTERVAL STRADDLES THE BUSY PERIOD FROM BOTH SIDES. ***
+
+    This row is silent on every capture the campaign has taken, and until 2026-09-04 it was
+    silent without saying why -- which read as an oversight rather than as the structural
+    result it is. The two silences have different causes and both are dead ends for a re-run:
+
+      * a WRITE-armed capture runs out of sample depth before the CS rise, because the card's
+        busy period outruns the budget. Every write capture we hold decodes `CS 0..(open)`.
+      * a BUSY-RELEASE-armed capture opens AFTER that CS rise, so it holds a poll fragment and
+        a CMD13 and no write transaction at all.
+
+    That is the same trap that moved W10 and W11 to a driver-side counter. Saying so in the row
+    is what stops the next reader asking the bench for a run that cannot produce it.
+    """
     txn = ctx.write
-    if txn is None or txn.envelope.cs_rise is None or not txn.bytes:
-        return Result("W13", verdict=NO_DATA)
+    if txn is None:
+        return Result("W13", verdict=NO_DATA,
+                      note="no write transaction in this capture; if the arm is "
+                           "ARM_AT_BUSY_RELEASE the window opened AFTER the write's CS rise, "
+                           "which is the edge this row measures to")
+    if txn.envelope.cs_rise is None:
+        return Result("W13", verdict=NO_DATA,
+                      note="the capture ends with CS still asserted, so the CS rise this row "
+                           "measures to is not in the artifact. NOT fixable by re-running the "
+                           "same arm -- the busy period outruns the sample depth, the same "
+                           "reason W10 and W11 became driver-side counters")
+    if not txn.bytes:
+        return Result("W13", verdict=NO_DATA,
+                      note="the write envelope carries no clocked bytes")
     trailing_to_cs = txn.envelope.cs_rise - txn.bytes[-1].last_rise
     detail = {"last_clock_to_cs_rise": trailing_to_cs,
               "ns": ctx.capture.ns(trailing_to_cs)}
@@ -1659,11 +1706,55 @@ def print_preregistration(stream=sys.stdout):
         print("  %s = %s  (+/- %s)  -- %s" % (left, right, tol, why), file=stream)
 
 
+def capture_inventory(ctx):
+    """*** A CAPTURE THAT ANCHORS NOTHING MUST SAY SO ONCE, NOT 'no data' TWENTY-SIX TIMES. ***
+
+    Every row in this inventory anchors on a FRAMED read or write transaction. A capture
+    holding neither returns NO_DATA on all twenty-six, which is correct behaviour and
+    reads exactly like a broken tool.
+
+    It was taken for one. On 2026-09-03 the bench reported cap_measure as saying "no data"
+    on all 26 rows "while cap_decode reads the file fine" -- and both statements were true.
+    cap_decode's job is to frame what is there; this tool's job is to measure a read or a
+    write, and that capture (armed at busy release, so it opened inside a transaction)
+    contained one unframeable fragment and one CMD13. There was nothing to measure. The
+    silence, not the measurement layer, was the defect.
+    """
+    lines = []
+    transactions = ctx.decode.transactions
+    kinds = {}
+    for item in transactions:
+        kinds[item.kind] = kinds.get(item.kind, 0) + 1
+    partial = sum(1 for item in transactions if not item.envelope.complete)
+    lines.append("  capture holds %d CS envelope(s): %s%s"
+                 % (len(transactions),
+                    ", ".join("%d %s" % (count, kind)
+                              for kind, count in sorted(kinds.items())) or "none",
+                    "" if not partial else "; %d opened before sample 0" % partial))
+    if ctx.read is None and ctx.write is None:
+        lines.append("  NO READ AND NO WRITE TRANSACTION IN THIS CAPTURE -- every row "
+                     "below is 'no data in this capture' BY CONSTRUCTION, not by tool "
+                     "failure. Every measurement anchors on a framed read or write.")
+        if "ARM_AT_BUSY_RELEASE" in (ctx.arm or ""):
+            lines.append("  THE ARM EXPLAINS IT: ARM_AT_BUSY_RELEASE opens the window "
+                         "INSIDE a transaction, so the opening envelope is a fragment by "
+                         "construction and carries no command frame to be framed from.")
+    elif ctx.read is None:
+        lines.append("  no READ transaction -- the fifteen R rows are 'no data' by "
+                     "construction")
+    elif ctx.write is None:
+        lines.append("  no WRITE transaction -- the eleven W rows are 'no data' by "
+                     "construction")
+    return lines
+
+
 def report(results, ctx, relations, stream=sys.stdout, verbose=False):
     cap = ctx.capture
     print("measurements over %s" % cap.path, file=stream)
     print("  sysclk %s, hp %s, arm %s" % (cap.sysclk or "?", cap.hp or "?",
                                           ctx.arm or "(none stated)"), file=stream)
+    for line in capture_inventory(ctx):
+        print(line, file=stream)
     if ctx.reference is None:
         print("  NO REFERENCE BLOCK SUPPLIED -- the payload limb of R9 and W5 "
               "is UNKNOWN, not zero", file=stream)

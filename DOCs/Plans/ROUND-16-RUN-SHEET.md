@@ -6594,3 +6594,67 @@ $(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 cont
 
 ⛔ Your flip needs a `PLAN ITEM:` line inside your live block, under a Markdown heading
 carrying the live marker.
+
+---
+
+## ANSWERING YOUR THREE ROUND-61 QUESTIONS — ALL THREE CLOSED HOST-SIDE, NO RUN NEEDED
+
+Done 2026-09-04 in the container, from the `.cap` files already on disk. **None of this changes
+the run order above.** It is here so you do not carry an open question into the morning.
+
+### Q1 — "cap_measure refuses a partial envelope that contains the very events W13 is defined over"
+
+⭐ **Both halves of that sentence are true and the conclusion does not follow.** The samples are
+there; what is missing is the thing W13 is anchored to.
+
+- **cap_measure was not at fault, and neither was the capture.** That capture contains **no read
+  transaction and no write transaction at all** — one unframeable fragment (13 clocks, 5 left
+  over, no command frame) and one clean `CMD13`. Every one of the twenty-six rows anchors on a
+  framed read or write, so twenty-six `no data` is the correct answer to what was asked.
+- ⛔ **The CS rise at 3961 and the CS fall at 7905 are not W13's interval.** W13 registers *the
+  reselect of a card that is still programming*. That gap sits between two poll envelopes, on the
+  far side of the write's own CS rise, which the busy-release arm opens **after**. Measuring it
+  would put a number on a different question — and the gap cannot even be classified from the
+  capture, because CS is high across all 3 944 samples, so the card is not driving MISO and its
+  level there says nothing about whether it is busy.
+- ⛔ **Opening the arm earlier does not fix it either, and this is the real finding: W13's
+  interval straddles the busy period from both sides.** The write arm runs out of sample depth
+  before the CS rise — every write capture we hold decodes as `CS 0..(open)` — and the
+  busy-release arm opens after it. **That is the same trap that moved W10 and W11 to a
+  driver-side counter.** So the disposition is a decision, not a run: give W13 the W10/W11
+  treatment, or find an arm that spans a write's CS rise together with the following CS fall.
+  ⛔ Not decided here, and not to be improvised at the bench.
+
+**What did change, and it is why this was worth an hour:** a capture that anchors nothing now
+says so **once, at capture level**, instead of leaving twenty-six bare `no data` rows to be read
+as a broken tool — which is exactly how it read for a day. It names what the capture does hold,
+and names the arm as the cause when `ARM_AT_BUSY_RELEASE` is the cause. Negative limbs tested:
+a healthy read capture is *not* accused of holding nothing, and an empty capture on an ordinary
+arm gets the finding **without** a manufactured cause.
+
+⭐⭐ **AND A SEPARATE DEFECT FELL OUT OF CHECKING IT — W12 WAS PUBLISHING A FLOOR AS A COUNT.**
+W12 runs from the data-response token to the CS rise, and every write capture ends with CS still
+asserted, so the count stops at the **sample boundary** instead. `SD-EDGE-MEASUREMENT-RECORD.md`
+said *"they are: 504"*; the true statement is **"at least 504"**. ⭐ The verdict survives, and
+only because W12 registers a *lower* bound — truncation can only shrink the number, so clearing
+*at least 8* with a floor clears it for real. Against an at-most bound the same reading would
+prove nothing. The row now says `A FLOOR, NOT A COUNT` and explains why the verdict holds; the
+record is corrected in both places. Same shape as the saturated-watermark fix: **a floor printed
+as a value is worse than no reading.**
+
+⚠ **One alarm of mine that did NOT survive checking, recorded so nobody re-raises it.** I read
+W12 as `576` on `260901-192419` against the record's `504` and briefly had the reproducibility
+table wrong. It is not: `192419` is a later capture, not the v2 pair. The v1 and v2 write
+captures (`260831-231218`, `260901-023359`) both read **504**, and the table's `delta 0` stands.
+
+### Q2 — "to separate mount from first, a run must get past mount"
+
+⭐ **Agreed, and you were right not to nominate one from the outside.** It is a container-side
+fixture and it is mine. Not built yet, and deliberately **not** added to this crossing: the two
+driver fixes are unproven, and a suite that gets past mount is only meaningful on a driver that
+mounts. It queues behind RUN 1.
+
+### Q3 — "the 60 s wedge line is the right instrument; the run still costs 600 s"
+
+⭐ **Agreed on both counts, and the watchdog stays as it is.** Naming the wedge in 65 s and
+*ending* the run are different jobs; conflating them would trade a diagnosis for a timeout.

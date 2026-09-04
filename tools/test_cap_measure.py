@@ -66,6 +66,61 @@ def synth_path(name, cfg, kind="read"):
     return path, cap
 
 
+def synth_cmd13_only(arm):
+    """A capture holding ONE CMD13 envelope and nothing else -- no read, no write.
+
+    This is the SHAPE of the 2026-09-03 busy-release capture that read as a broken
+    tool: cap_decode frames it perfectly well, and there is simply no transaction of
+    a kind any of the twenty-six rows anchors on. Built here so the reporting can be
+    tested against a capture that legitimately measures nothing.
+    """
+    cfg = synth.Config()
+    cfg.arm = arm
+    b = synth._Builder(cfg)
+    cs_fall = cfg.pre_idle
+    b.wf.set(cs_fall, "CS", 0)
+    tail = synth._append_cmd13(b, cfg, cs_fall)
+    b.wf.set(tail, "CS", 1)
+    length = tail + cfg.trailer_idle
+    return synth.SynthCapture("other", synth._header(cfg, "other", length),
+                              b.wf.render(length), {}, {}, None)
+
+
+def truncate_before_cs_rise(cap):
+    """Cut a synthetic write's samples so the window closes with CS still asserted.
+
+    ⭐ THIS IS THE ORDINARY SHAPE OF A REAL WRITE CAPTURE, not an exotic one. The card's
+    busy period outruns the sample budget, so both write captures this project holds end
+    mid-envelope -- and neither could demonstrate whether W12 says its count is a floor,
+    because a synthetic write always closes its CS.
+    """
+    bit = synth.CH_CS
+    first_fall = min(i for i, s in enumerate(cap.samples) if not ((s >> bit) & 1))
+    keep = min(i for i in range(first_fall, len(cap.samples))
+               if (cap.samples[i] >> bit) & 1)
+    samples = cap.samples[:keep]
+    header = dict(cap.header)
+    header["samples"] = str(len(samples))
+    return synth.SynthCapture(cap.kind, header, samples, cap.ledger, cap.expect,
+                              cap.reference)
+
+
+def rows_of(name, cap):
+    """Write, decode and measure a SynthCapture; return its results by id."""
+    path = os.path.join(TMP, name + ".cap")
+    synth.write_cap(path, cap)
+    results, _ = measure.measure(decode.decode_file(path), cap.reference)
+    return dict((r.id, r) for r in results)
+
+
+def inventory_of(name, cap):
+    """Write, decode and measure a SynthCapture; return its capture-level lines."""
+    path = os.path.join(TMP, name + ".cap")
+    synth.write_cap(path, cap)
+    _, ctx = measure.measure(decode.decode_file(path), cap.reference)
+    return "\n".join(measure.capture_inventory(ctx))
+
+
 def main():
     global TMP
     TMP = tempfile.mkdtemp(prefix="capmeas-")
@@ -615,6 +670,95 @@ def _run():
           not payload["header_ok"]
           and any("psn" in m for m in payload["header_mismatches"]),
           str(payload))
+
+    # =====================================================================
+    # THE CAPTURE-LEVEL INVENTORY -- a capture that measures nothing says why
+    #
+    # ⛔ The negative limbs are the point. "No read and no write" printed over a
+    # healthy capture would be worse than the silence it replaces, so a capture
+    # that DOES anchor its rows must not be accused of holding nothing.
+    # =====================================================================
+    empty = inventory_of("inv-empty", synth_cmd13_only(
+        "EXPORT_CAP+WRITE_CAPTURE+PATTERN_LBA+ARM_AT_BUSY_RELEASE"))
+    check("a capture with neither a read nor a write says so ONCE, at capture "
+          "level, instead of leaving 26 bare 'no data' rows to be read as a "
+          "tool failure",
+          "NO READ AND NO WRITE TRANSACTION" in empty
+          and "BY CONSTRUCTION, not by tool failure" in empty, empty)
+    check("and it names the arm as the cause when the arm is the cause",
+          "ARM_AT_BUSY_RELEASE opens the window INSIDE a transaction" in empty,
+          empty)
+    check("the envelope tally names what the capture DOES hold, so 'nothing to "
+          "measure' is checkable rather than asserted",
+          "1 other" in empty, empty)
+
+    quiet_arm = inventory_of("inv-empty-plain", synth_cmd13_only("EXPORT_CAP+CAPTURE"))
+    check("negative limb: the arm explanation is NOT offered when the arm does "
+          "not explain it -- an unarmed empty capture gets the finding without "
+          "a manufactured cause",
+          "NO READ AND NO WRITE TRANSACTION" in quiet_arm
+          and "ARM_AT_BUSY_RELEASE" not in quiet_arm, quiet_arm)
+
+    read_only = inventory_of("inv-read", synth.synth_read(synth.Config()))
+    check("negative limb: a HEALTHY read capture is not accused of holding "
+          "nothing -- it names only the half that is absent",
+          "NO READ AND NO WRITE" not in read_only
+          and "no WRITE transaction" in read_only, read_only)
+    check("and that read capture's own read transaction is counted",
+          "1 read" in read_only, read_only)
+
+    write_only = inventory_of("inv-write", synth.synth_write(synth.Config()))
+    check("negative limb: a HEALTHY write capture names only the missing read "
+          "half, in the mirror-image wording",
+          "NO READ AND NO WRITE" not in write_only
+          and "no READ transaction" in write_only, write_only)
+
+    # =====================================================================
+    # W12 OVER A CAPTURE THAT NEVER CLOSES ITS ENVELOPE -- a floor, not a count
+    # =====================================================================
+    whole = synth.synth_write(synth.Config())
+    cut = truncate_before_cs_rise(whole)
+    whole_rows = rows_of("w12-whole", whole)
+    cut_rows = rows_of("w12-cut", cut)
+    check("a write capture that ends with CS still asserted still CLEARS W12's "
+          "lower bound -- truncation can only shrink the count, so the verdict "
+          "is sound",
+          cut_rows["W12"].verdict == measure.AS_REGISTERED,
+          cut_rows["W12"].verdict)
+    check("but it is labelled A FLOOR, NOT A COUNT, and says why the verdict "
+          "survives -- W12 registers a lower bound",
+          "A FLOOR, NOT A COUNT" in cut_rows["W12"].note
+          and "lower bound" in cut_rows["W12"].note, cut_rows["W12"].note)
+    check("and the truncation is carried in the detail, so a machine reader "
+          "sees it too, not only a human reading the note",
+          cut_rows["W12"].detail.get("truncated_by_capture_end") is True,
+          str(cut_rows["W12"].detail))
+    check("negative limb: the SAME capture untruncated carries NO floor label "
+          "-- the warning is not printed over every write",
+          "A FLOOR" not in whole_rows["W12"].note
+          and not whole_rows["W12"].detail.get("truncated_by_capture_end"),
+          whole_rows["W12"].note)
+    check("truncation shrinks the count, which is the direction that makes a "
+          "floor safe against a lower bound",
+          cut_rows["W12"].value <= whole_rows["W12"].value,
+          "cut %s vs whole %s" % (cut_rows["W12"].value, whole_rows["W12"].value))
+    check("W13 is NO DATA on the truncated capture -- the CS rise it measures "
+          "to is not in the artifact, and it does not substitute the capture "
+          "end the way W12's busy-search window does",
+          cut_rows["W13"].verdict == measure.NO_DATA, cut_rows["W13"].verdict)
+    check("and W13's silence NAMES ITS CAUSE and says a re-run cannot fix it -- "
+          "an unexplained silence reads as an oversight, and this one is "
+          "structural",
+          "CS still asserted" in cut_rows["W13"].note
+          and "NOT fixable by re-running" in cut_rows["W13"].note,
+          cut_rows["W13"].note)
+    check("the OTHER W13 silence -- no write transaction at all -- names its "
+          "own, different cause rather than reusing one wording for two "
+          "conditions",
+          "ARM_AT_BUSY_RELEASE" in rows_of(
+              "w13-nowrite",
+              synth_cmd13_only("EXPORT_CAP+WRITE_CAPTURE+ARM_AT_BUSY_RELEASE")
+          )["W13"].note)
 
     # Single-capture behaviour must stay byte-identical -- --compare is
     # additive, never a change to the existing report.

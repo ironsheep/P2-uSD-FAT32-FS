@@ -43,7 +43,19 @@ That discrimination rule is stated here, before the first disagreement, rather t
 
 `R7`, `R8` and `W13` are not failures. `R7` is an impedance question a digital capture cannot
 answer and `R8` needs a marker channel this capture does not declare; both return a reasoned
-**NOT MEASURABLE**, which is a result. `W10` and `W11` are excluded by design and belong to the
+**NOT MEASURABLE**, which is a result.
+
+⭐ **`W13`'s reason was left blank here and is now established** (2026-09-04, host-side, no
+hardware). It is not an instrument limit and not a discarded fragment — **the CS rise `W13`
+measures to is not in the artifact.** Every write capture this project holds ends with CS still
+asserted, because the card's busy period outruns the sample budget; `cap_decode` reports the
+envelope as `CS 0..(open)`. `W13` therefore returns `NO DATA`, correctly, on all three write
+captures. The busy-release-armed capture does not rescue it either: that arm opens *after* the
+write's CS rise has already happened, so it holds a poll fragment and a `CMD13`, and no write
+transaction at all. **`W13`'s interval straddles the busy period from both sides, which is the
+same trap that moved `W10` and `W11` to a driver-side counter.** Closing it needs either a
+capture that spans a write's CS rise together with the following CS fall, or the `W10`/`W11`
+treatment — a decision, not a re-run. `W10` and `W11` are excluded by design and belong to the
 driver-side `GETCT` counter (task #148), not to the capture instrument.
 
 ### Read arm — 3 departures, 5 as registered, 5 first readings
@@ -77,10 +89,19 @@ driver-side `GETCT` counter (task #148), not to the capture instrument.
 | W7 | 4 samples | UNKNOWN — the sign IS the question | first reading |
 | W8 | 9 191 samples | UNKNOWN | first reading |
 | W9 | token 5 | exactly 5 | as registered |
-| W12 | 504 clocks | at least 8 | as registered |
+| W12 | **at least 504** clocks (a floor) | at least 8 | as registered |
 
 ⭐ **W12 answers a question that had never been asked of this driver.** The spec's eight trailing
-clocks after the CRC status token have never been verified to be provided. They are: **504**.
+clocks after the CRC status token have never been verified to be provided. **They are: at least
+504.**
+
+⚠ **`504` is a floor, not a count, and this document published it as a count until 2026-09-04.**
+W12 runs from the data-response token to the CS rise, and this capture ends with CS still
+asserted — so the count stops at the sample boundary instead. **The verdict is unaffected, and
+only because W12 registers a *lower* bound:** truncation can only shrink the number, so clearing
+*at least 8* with a floor clears it for real. Against an at-most bound the same reading would
+prove nothing. `cap_measure` now labels the row `A FLOOR, NOT A COUNT` whenever the envelope did
+not close, and carries `truncated_by_capture_end` in the detail for machine readers.
 
 ### The one within-capture relation that could be checked
 
@@ -121,7 +142,7 @@ instrument had never been given.
 | W7 | 4 | 4 | **0** |
 | W8 | 9 184 | 9 191 | 7 |
 | W9 | 5 | 5 | **0** |
-| W12 | 504 | 504 | **0** |
+| W12 | 504 (a floor) | 504 (a floor) | **0** |
 
 ⭐⭐ **Every phase cell is identical across the two runs, and every statement-cost window agrees
 to better than 1.5 %.** R11 is the only row that moves by more than noise (3 → 1); it registers
