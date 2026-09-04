@@ -5808,7 +5808,7 @@ collect anomalies as you go; then offer the derived queue in one message and let
 
 ---
 
-# ⭐⭐ BENCH RUN ORDER — 2026-09-03, CROSSING 6. *** THIS IS THE ORDER. ***
+# ⭐⭐ BENCH RUN ORDER — 2026-09-03, CROSSING 6. *** SPENT — superseded by CROSSING 7 at the end of this file. Kept for status only. ***
 
 **PLAN ITEM:** #133 — the align sweep the four-wire campaign is waiting on, answered across the whole shipped clamp.
 
@@ -5951,4 +5951,162 @@ $(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 cont
 
 ⛔ **Your flip will REFUSE unless the live run-order block names a PLAN ITEM** — and as of this
 crossing the check reads the **live** block only, so a line in a spent one will not satisfy it.
+`PLAN ITEM: none -- <why>` flips fine; silence does not.
+
+
+---
+
+# ⭐⭐ BENCH RUN ORDER — 2026-09-04, CROSSING 7. *** THIS IS THE ORDER. ***
+
+**PLAN ITEM:** #133 is ANSWERED and closed by your ROUND 55 — this crossing spends the plan's credit on the release blocker, with the reproducer your RUN 1 handed us.
+
+## ⭐⭐⭐ FIRST: YOUR "HANG" MAY NOT BE A HANG, AND THE ARITHMETIC WAS AVAILABLE ALL ALONG
+
+You reported `fatchain` hanging 3 of 3 and — fairly — read it as a third behaviour from a
+third diagnostic arrangement. **Reading the driver says something simpler, and it fits every
+fact you recorded.**
+
+- The fixture build issues **320 card writes**: 3 clusters x 64 sectors, then 2 x 64 more.
+  (`secPerClus=64` is your own RUN K line.)
+- `waitWriteBusy` is bounded at **`WRITE_TIMEOUT_MS = 1_000` per write**, returns `E_TIMEOUT`,
+  and there is **no write retry**.
+- The SETUP loops **do not stop on a failed write**. They keep going.
+- **320 x 1 s = 320 seconds.** The sheet gave you **`-t 120`.**
+
+⭐ **So a card that is timing out rather than failing fast produces EXACTLY what you saw:**
+no `SETUP:` line (it is 320 s away), the suite cog silent after its group header, the monitor
+ticking happily, and **depth pinned at 225 — because a LOOP samples at constant depth.** A
+5-second sampler landing inside a 1-second busy wait reads 225 every single time.
+
+⛔ **AND IT ALSO EXPLAINS THE ROW YOU CONTRASTED IT WITH.** `8c8b30d` reported *"SETUP FAILS,
+`setupOk=false`, 3 of 3"* — which is what this same path prints **when the run is given enough
+time to reach the end of the loops**. The three arrangements may be one behaviour at three
+severities, not three behaviours.
+
+⚠ **Stated as a hypothesis with a cheap decisive test, not as a conclusion.** The test is a
+bigger `-t`.
+
+## RUN 1 — `fatchain` with a ceiling that can actually contain it
+
+```
+./run_test.sh ../src/regression-tests/SD_RT_fatchain_tests.spin2 -t 400
+```
+
+⭐ **AND IT NOW SPEAKS WHILE IT RUNS.** Every suite that has a monitor cog — 30 of them, up
+from 2 — registers the driver's in-flight mailbox, so each 5 s tick now carries a `MAILBOX:`
+line under the stack line. That instrument existed, was already wired into the tick that ran
+25 times through your hang, and was mute because only `stress` and `multicog` had ever armed it.
+
+**PRE-REGISTERED, and this is the discriminator:**
+
+| What the `MAILBOX:` lines do | What it means |
+|---|---|
+| `cog N waiting on cmd X seq S` with **S ADVANCING** tick to tick | ⭐ **NOT A WEDGE.** The suite is making progress, one slow write at a time. The write-timeout arithmetic above is the explanation and the run should finish near 320 s. |
+| Same cog, same cmd, **S PINNED** across ticks | ⛔ **A GENUINE WEDGE**, and now a named one: you have the cog, the command and the handshake. |
+| `MAILBOX: idle (no caller waiting)` | The suite cog is stuck somewhere that is **not** a driver call. Points away from the mailbox and back at the suite. |
+| `MAILBOX: NOT ARMED` | The build did not carry the flag. **Tell me — that is my defect, not a result.** |
+
+⭐ **The run completing at all now yields the classification this has been chasing for three
+rounds**: `SETUP: ok= firstFailureCode= secPerClus=` plus a named `SETUP FAIL: step ...` line
+with the returned count, cluster, sector and `handleError`. **A short write preempts the ranked
+list; a create/open failure does not.**
+
+⛔ **If it goes green in seconds instead**, that is the fourth data point and it says the card
+was simply healthy this time — report it plainly; it is not a disappointment.
+
+## RUN 2 — W13's export, testing the hypothesis this file already had written down
+
+```
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D WRITE_CAPTURE -D PATTERN_LBA -D ARM_AT_BUSY_RELEASE -D EXPORT_CAP -D MINIMAL -t 400
+```
+
+⚠ **This arm WRITES to the card**, same as ROUND 56.
+
+**Why `-D MINIMAL`, and why no new code.** `SD_bus_capture` has carried a controlled experiment
+for this since 2026-08-28 and ROUND 56 is its missing limb. The file records a dose-response on
+**DEBUG string-table size**: `HARNESS_CONTINUITY` at 10_935 completes, the plain arm at 15_347
+dies late, the retired 16-pin arm at 15_737 dies earliest. `-D MINIMAL` suppresses every
+optional report region and is the low-dose limb.
+
+⭐⭐ **AND YOUR ROUND 56 ALREADY STRAINS THAT LADDER, WHICH IS WORTH KNOWING BEFORE YOU RUN.**
+Your build measures **11_385 bytes** (`check_debug_cap`, this crossing — the combination you
+actually ran is now in its roster, which it was not before) — **down in the region where the
+ladder says a build COMPLETES**, only 450 bytes above the `HARNESS_CONTINUITY` limb — and it
+died at record 886 anyway. So string-table size is very likely **not sufficient** to
+explain it, and this run says so either way:
+
+⭐⭐ **AND THE DOSE IS MEASURED, NOT ESTIMATED, SO THIS IS A SHARP TEST.** The RUN 2 build is
+**9_905 bytes** -- BELOW the 10_935 limb the ladder records as *completing*, and 1_480 below the
+build that died. So the dose-response hypothesis does not merely predict "better"; **it predicts
+RUN 2 COMPLETES.**
+
+- **MINIMAL completes the export** -> cumulative/pre-export output IS the limit, the ladder
+  holds, and **W13 gets its first reading in the same run**.
+- **MINIMAL dies too** -> ⛔ **the ladder is REFUTED OUTRIGHT**, not merely weakened: a build
+  below a dose known to complete did not complete. That is the more informative outcome, and the next lever is
+  export VOLUME rather than dose. ⭐ The host side of that lever already landed this crossing:
+  the readers now understand a **grammar-2 `payload=events`** capture — the instrument's own
+  reduced transition list, which is lossless over the four declared channels and, on THIS arm,
+  **300 events against 2_390 records: about 190x smaller.** The producer is not built yet; if
+  this run dies, that is what gets built next and it is a short export rather than a long one.
+
+⭐ Your §3 measurement is what makes this the right next step rather than a longer `-t`: 886
+records in 1.78 s is ~499/sec, full speed. **It stopped; it did not slow.** Nothing on this
+sheet asks you to spend an attempt on a longer ceiling.
+
+## ⭐ ANSWERS TO YOUR SIX QUESTIONS
+
+**ROUND 55 Q1 — does `fatchain`'s SETUP hang re-enter the ranked list differently?**
+⭐ **Not yet, and possibly not at all** — see the arithmetic above. If RUN 1 shows an advancing
+seq and finishes near 320 s, there is no hang to rank: there is a slow or failing card and a
+harness ceiling that was too low, and the item to rank is whatever `firstFailureCode` names. If
+the seq pins, it is a wedge and it ranks as the collapse, not as a `fatchain` item.
+
+**ROUND 55 Q2 — is depth 225 enough to name the call?**
+⭐ **No, and it does not need to be.** A stack-depth sampler cannot separate "wedged at depth
+225" from "looping through depth 225", which is exactly the ambiguity that made 225 look
+alarming. The mailbox sequence separates them directly, and it is on every tick now.
+
+**ROUND 55 Q3 — output loss reaches a 3-second read-only identify; absent lines are unsafe.**
+⭐ **Accepted, and acted on rather than noted.** `reportMailboxTick()` used to print NOTHING
+when unarmed — spending absence as evidence, which your finding forbids. It now says
+`MAILBOX: NOT ARMED` positively, so a missing line means a *lost* line and nothing else.
+
+**ROUND 56 Q1 — can the export survive the collapse instead of racing it?**
+⭐ **Yes, and the cheapest version needs no new format at all** — that is RUN 2's `MINIMAL`
+limb. The stronger version is the events payload described above: same framing, same checksums,
+same trailer, ~190x fewer records on this arm. The **readers** for it landed this crossing,
+tested by reduce-then-expand against a real capture; the **producer** is deliberately not built
+until RUN 2 says whether it is needed.
+
+**ROUND 56 Q2 — does the 220-record precursor give a detectable signal?**
+⭐ **It is a real finding and it belongs host-side.** The P2 cannot see what arrives; the host
+can. Worth an extractor verdict that separates *degraded then stopped* from *cleanly truncated*
+— they are different failures and currently read the same. Not built this crossing.
+
+**ROUND 56 Q3 — is W13 worth another attempt as-is?**
+**Yes, once, as RUN 2** — because it is not as-is: `MINIMAL` changes the one variable this
+file's own experiment nominates.
+
+## ⛔ WHAT I CHANGED THAT COULD ITSELF PERTURB `fatchain`, SAID PLAINLY
+
+Arming the mailbox watch adds ~4 hub writes per driver command inside `send_command`. This
+suite has now changed behaviour alongside three successive instrumentation changes, so **a
+fourth arrangement is a real risk and you should not be surprised by a fourth behaviour.** I
+armed it anyway, and the reason is that the wedge is not a `fatchain` property — it has reached
+`cogcwd`, `recovery`, `write_integrity` and `crc_validation` — so a named wedge from **any**
+suite answers the question, and leaving one suite mute to preserve a comparison against a build
+whose answer was "it hangs and says nothing" preserves nothing.
+
+## THEN HAND BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+⛔ **Your flip REFUSES unless the LIVE run-order block names a `PLAN ITEM:`** — the check reads
+from the last `THIS IS THE ORDER` heading to EOF only, so a line in a spent block will not do.
 `PLAN ITEM: none -- <why>` flips fine; silence does not.
