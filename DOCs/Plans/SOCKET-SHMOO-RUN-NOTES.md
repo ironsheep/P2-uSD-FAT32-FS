@@ -27740,3 +27740,105 @@ free-count repair remains outstanding and untaken. **No format performed all ses
    state but cannot map 225 longs to a call site from outside; that is a source reading.
 3. ⚠ **Output loss now reaches a 3-second read-only identify.** Any artifact from this rig whose
    conclusion rests on a line being *absent* is unsafe, including past ones.
+
+---
+
+# ROUND 56 — session 143, bench. ⭐⭐ RUN 3: **THE ARM WORKS AND W13 IS REACHABLE. THE EXPORT COLLAPSED — AND IT WARNED FIRST.**
+
+Card `$0000_0F14` EDGE, SHA `e7746f6`. **Mirror harness confirmed by Stephen at 2026-09-03T23:59:38Z**,
+verbatim *"we aren't changing the harness yes it's in place"* — recorded as `asserted:`, and
+⛔ **still `verified:` NEVER**, because his word confirms intent and no continuity arm has ever
+driven those wires. ONE attempt, as the sheet required.
+
+## 1. ⭐ BOTH PRE-REGISTERED CHECKS PASS — THE ARM DID WHAT IT WAS BUILT TO DO
+
+**The flag took.** Header, verbatim:
+
+```
+[[CAP-H]] arm=EXPORT_CAP+WRITE_CAPTURE+PATTERN_LBA+ARM_AT_BUSY_RELEASE driver=1.8.0
+          sector=100000 psn=00000F14 endptr=229376 stage=5 events=300 depthshort=0 guard=intact
+```
+
+- ⭐ **`ARM_AT_BUSY_RELEASE` is present**, so this run *is* about this arm.
+- ⭐⭐ **`stage=5`, NOT 6.** The sheet pre-registered `stage=6` (`STAGE_NO_BUSY`) as "the detector
+  never saw a busy hold — a finding about the transaction". **It is not stage 6.** The busy detector
+  **saw the busy**, the write reached the card, and the window opened on the release as designed.
+- **`endptr=229376`** — the full window was captured. `events=300`, `depthshort=0`, `guard=intact`.
+
+⭐⭐ **SO THE GEOMETRY ARGUMENT IS SETTLED: W13 IS REACHABLE.** It was never answerable from a
+fall-armed window (655 us against a millisecond busy); this arm opens the window in the right place
+and the capture exists on-chip. **What blocks W13 now is not the instrument's design.**
+
+## 2. ⛔ BUT W13 IS STILL UNMEASURED — THE EXPORT DID NOT FINISH
+
+**886 of 2390 records exported. No `[[CAP-END]]`. No `.cap` file was written** (the newest on disk
+is still `SD_bus_capture_260901-192419.0.cap`). `cap_measure.py` therefore cannot be run and **W13
+has no first reading.**
+
+## 3. ⛔⛔ I FORMED A HYPOTHESIS IN FLIGHT AND THE MEASUREMENT KILLED IT — RECORDED BECAUSE IT WAS PLAUSIBLE
+
+Seeing 886 records against a 400 s ceiling, the obvious reading was *"the export has slowed and needs
+a longer ceiling."* **Measured from the log's own timestamps, that is false:**
+
+```
+first [[CAP-D]] 18:00:00.915      last [[CAP-D]] 18:00:02.692
+886 records in 1.78 s  =  ~499 records/sec
+```
+
+⭐ **That is FULL SPEED** — it matches the **501 lines/sec** already measured and written into the
+capture header (open question 5). **The export did not slow down. It STOPPED**, 1.8 seconds in, and
+the chip emitted **nothing for the remaining ~398 seconds** until the harness ceiling.
+
+⛔ **A longer `-t` would have bought nothing**, and proposing one would have spent another attempt on
+a refuted premise.
+
+## 4. ⭐⭐ THE NEW FINDING — **THE COLLAPSE HAS A PRECURSOR. IT DEGRADES BEFORE IT STOPS.**
+
+ROUND 31 recorded this same shape as *"export stopped dead at record 0x24B and the chip emitted
+NOTHING for the remaining 592 s"* — an instantaneous stop. **It is not instantaneous.** Counting
+every exported record by whether its payload is clean base64 or carries non-printable bytes:
+
+| span | records | state |
+|---|---|---|
+| `0x000000` – `0x000299` | **666** | **CLEAN** |
+| `0x00029A` – `0x000376` | **220** | ⛔ **CORRUPTED, every one** |
+| after `0x000376` | — | **SILENCE for ~398 s** |
+
+⭐⭐ **ZERO clean records after the first corrupted one.** The transition is **one-way and
+monotonic**: clean → corrupted → silent, with no recovery and no interleaving.
+
+**Why this matters:** the phenomenon has been treated all campaign as an event — a run "collapses".
+**It is a progression with 220 records of visible warning**, and that warning is in an artifact we
+already had. ⚠ It also matches ROUND 55's identify, where the run completed and emitted
+`END_SESSION` while its output was lost — output degrading independently of the program's control
+flow.
+
+⛔ **Stated as an observation, not a mechanism.** The bench is not claiming what corrupts, nor
+whether the silence and the corruption share a cause.
+
+## 5. NOT RETRIED, AND WHY
+
+The sheet said **one attempt**, and *"if it does not produce a window, hand back with the stage number
+rather than sweeping build flags at the bench."* ⭐ **It DID produce a window** — so the arm is not in
+question, and the failure is downstream of it. Re-running would spend a second attempt against a
+cause that §3 shows a longer ceiling does not address. **Handed back instead.**
+
+## 6. RIG AND CARD
+
+⚠ **This arm WRITES**, and it did: a position-stamped sector to probe LBA **100000**. The on-disk
+stamp is therefore **refreshed to this run's vintage** — anything cross-checking captures by stamp
+vintage must account for it. Card `$0000_0F14`, identity verified this session. Board POWERED on the
+21:58:18Z cycle. Harness `asserted` today, `verified` never. Cosmetic FSInfo free-count repair still
+outstanding and untaken.
+
+## 7. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. ⭐⭐ **Can the export survive the collapse instead of racing it?** The capture is complete on-chip
+   at `endptr=229376` and only the transport fails. 666 clean records arrive in ~1.3 s; the failure
+   is not throughput. **Whether a resumable or chunked export is possible is a design question and
+   it is yours** — the bench is not proposing a mechanism, only reporting that the data exists and
+   the pipe does not deliver it.
+2. ⭐ **Does the 220-record precursor give a detectable signal?** If corruption always precedes
+   silence, an exporter could notice it. That is a stronger position than any retry policy.
+3. **Is W13 worth another attempt as-is?** One in one produced a valid window; the bench will run
+   whatever the sheet says and is not nominating a retry.
