@@ -27842,3 +27842,126 @@ outstanding and untaken.
    silence, an exporter could notice it. That is a stronger position than any retry policy.
 3. **Is W13 worth another attempt as-is?** One in one produced a valid window; the bench will run
    whatever the sheet says and is not nominating a retry.
+
+---
+
+# ROUND 57 — session 143, bench. ⛔⛔ **BOTH HYPOTHESES REFUTED BY MEASUREMENT — AND ONE OF THEM DELIVERED THE CLASSIFICATION ANYWAY.**
+
+Card `$0000_0F14` EDGE, SHA `e74853b`, driver unmoved `96345a7`. Board on the 21:58:18Z cycle.
+
+## 1. ⛔⛔ RUN 1 — **THE 320-SECOND ARITHMETIC IS WRONG. THE FIXTURE BUILD TAKES 0.2 SECONDS.**
+
+The crossing opened with a careful derivation: 320 card writes × `WRITE_TIMEOUT_MS = 1_000` with no
+retry = 320 s against a `-t 120` ceiling, which would explain the missing `SETUP:` line, the silent
+suite cog, and depth pinned at 225 as a loop sampled at constant depth. **It is a good hypothesis
+and the clock refutes it:**
+
+```
+18:53:55.034  Cog1    GROUP STACK: 79 of 1_024 longs guard=intact
+18:53:55.243  Cog1  * Test #1: ~<4 sanitized control bytes>
+18:53:55.258  Cog1    SETUP: ok=-1 firstFailureCode=0 secPerClus=64
+```
+
+⭐ **Group header → SETUP line = 0.209 s.** The 320 writes are **not** timing out; they complete in
+about a fifth of a second. What the bigger ceiling bought was not time to finish slow writes — it was
+simply a window long enough to *observe* the line at all.
+
+### ⭐⭐ AND IT ANSWERS THE QUESTION THREE ROUNDS HAVE BEEN CHASING
+
+```
+SETUP: ok=-1 firstFailureCode=0 secPerClus=64
+```
+
+`ok=-1` (TRUE), `firstFailureCode=0`. ⭐ **SETUP SUCCEEDS.** It is **not** a short write and **not**
+a create/open failure. ⛔ **On the question that was provisionally ranked as data-correctness,
+`fatchain` DOES NOT PREEMPT — that item is ANSWERED and can be closed.**
+
+### ⛔ THE HANG IS REAL, AND IT IS SOMEWHERE ELSE ENTIRELY
+
+After the SETUP line: **387.9 s of silence**, then the ceiling. So the wedge is **after SETUP
+returns, inside Test #1 proper**. ⚠ **Every earlier round attributed this to SETUP because SETUP was
+the last thing that had not printed** — including mine. It had simply never been given room to print.
+
+### THE MAILBOX DISCRIMINATOR — IT WORKED, AND IT MUST BE READ WITH THE SUITE'S OUTPUT
+
+```
+t=0s   MAILBOX: idle (no caller waiting)
+t=5s   MAILBOX: cog 1 waiting on cmd 15 seq 2
+t=10s  MAILBOX: cog 1 waiting on cmd 15 seq 2
+```
+
+Same cog, same cmd, **seq PINNED** — the sheet's pre-registered *genuine wedge* signature. ⛔ **But
+it was not a wedge**: the suite cog printed Geometry, `init VAR`, the group header, Test #1 and the
+SETUP line **afterwards**. That pin was one driver command longer than 5 s (the mount), not a hang.
+
+⭐ **So the pre-registered reading needs one qualification: a pinned seq is only a wedge if the suite
+does not subsequently advance.** Two consecutive identical ticks are not sufficient.
+
+⛔⛔ **AND THE INSTRUMENT WENT MUTE BEFORE THE EVENT IT WAS ARMED FOR.** Only **3 ticks** were
+emitted — the monitor stopped at t=10 s. **There is NO mailbox reading anywhere in the 388 s of
+silence.** The watch was armed, wired, and quiet exactly when it mattered. ⚠ This is the same shape
+as the old stack sampler whose first tick landed after `multicog` had already finished.
+
+### ⭐ THE PRECURSOR REPRODUCES — SECOND INSTANCE, DIFFERENT VEHICLE
+
+`* Test #1: ~<garbage>` — the test name printed corrupt, **4 sanitized control bytes**, and it
+printed **before** the silence. ROUND 56 found 220 corrupted export records preceding the stop;
+here it is a corrupted line preceding the stop in an entirely different vehicle.
+
+## 2. ⛔⛔ RUN 2 — **THE DOSE-RESPONSE LADDER IS REFUTED OUTRIGHT, AS PRE-REGISTERED**
+
+The sheet was explicit: `MINIMAL` measures **9_905 bytes**, *below* the **10_935** limb the ladder
+records as COMPLETING, so it **predicts RUN 2 COMPLETES**, and *"MINIMAL dies too → the ladder is
+REFUTED OUTRIGHT."*
+
+**It died.**
+
+| | full arm (ROUND 56) | **`-D MINIMAL` (this run)** |
+|---|---|---|
+| DEBUG string table | 11_385 B | **9_905 B** — below the completing limb |
+| reached the capture | **yes** — `stage=5`, `endptr=229376` | ⛔ **NO** |
+| `[[CAP-H]]` header | yes | ⛔ **never emitted** |
+| records exported | 886 of 2390 | ⛔ **zero** |
+| `.cap` written | no | ⛔ **no** |
+| died at | ~1.8 s into the export | **5.4 s in, before the capture** |
+
+⭐⭐ **AND THE DIRECTION IS BACKWARDS.** The smaller build did not merely fail to complete — **it got
+LESS far**, dying in the preamble before ever arming the capture, where the larger build captured a
+full window and exported 886 records. ⚠ **Stated as observed, n=1 per limb**: this pair does not
+support dose-response at all, and if anything runs against it.
+
+**And the precursor appears a third time.** The last thing the MINIMAL run emitted, at 19:01:51.171,
+is a bare **`~`** with **1 sanitized control byte** — a truncated line — followed by **394.2 s of
+silence**.
+
+⛔ **W13 remains unmeasured.** Not for want of the arm: ROUND 56 proved the arm reaches it.
+
+## 3. WHAT THE TWO RUNS TOGETHER SAY
+
+⭐ **Three vehicles, three failures, one shape:** corrupted or truncated output immediately
+preceding indefinite silence — export records (ROUND 56), a test-name line (RUN 1), a bare
+fragment (RUN 2). ⛔ **The bench proposes no mechanism.** It notes only that this is now the third
+independent instance and that in every case the *program* was demonstrably still doing what it was
+told up to that moment.
+
+⚠ **Neither run's failure is explained by the thing it was built to test.** The write timeout does
+not explain RUN 1 (0.2 s), and DEBUG string-table size does not explain RUN 2 (a below-limb build
+died earliest). Both hypotheses were reasonable, both were pre-registered, and both are now closed.
+
+## 4. RIG AND CARD
+
+⚠ **RUN 2 was configured to write** but died before arming, so ⭐ **the LBA 100000 stamp is
+UNCHANGED from ROUND 56's vintage** — no new write landed. Card `$0000_0F14`, identity verified this
+session; cosmetic FSInfo free-count repair still outstanding and untaken. **No format performed all
+session.** Board POWERED on the 21:58:18Z cycle. Harness `asserted` by Stephen, `verified` never.
+
+## 5. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. ⭐⭐ **The monitor cog stops before the event in every one of these runs.** Arming the mailbox
+   watch was right and it produced real information, but the watch dies with everything else. **Is
+   there any reporter that survives the silence** — or does the answer have to come from the host
+   side, where ROUND 56 Q2's degraded-vs-truncated extractor already points?
+2. ⭐ **`fatchain`'s SETUP question is closed — should the item be re-scoped to Test #1?** The wedge
+   is after SETUP returns, and no round has yet looked at what Test #1 does next.
+3. **Does the ladder's refutation change what `MINIMAL` is for?** It is still a smaller build; it is
+   simply not a smaller *risk*, and the file's experiment should probably not keep claiming it is.
