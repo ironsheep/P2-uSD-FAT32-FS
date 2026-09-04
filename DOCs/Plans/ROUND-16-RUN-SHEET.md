@@ -6375,7 +6375,7 @@ live marker.
 
 ---
 
-# ⭐⭐ BENCH RUN ORDER — 2026-09-04, CROSSING 10. *** THIS IS THE ORDER. ***
+# ⭐⭐ BENCH RUN ORDER — 2026-09-04, CROSSING 10. *** SPENT — superseded by CROSSING 11 at the end of this file. Kept for status only. ***
 
 **PLAN ITEM:** #135 (B4) — and behind it #136, #137 and #138. All four need a capture, captures have stopped three times running without saying where, and RUN 1 makes the next failure attributable. This is the plan's critical path, not a detour from it.
 
@@ -6489,3 +6489,108 @@ $(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 cont
 
 ⛔ Your flip needs a `PLAN ITEM:` line inside your live block, under a Markdown heading carrying
 the live marker.
+
+
+---
+
+# ⭐⭐ BENCH RUN ORDER — 2026-09-05, CROSSING 11. *** THIS IS THE ORDER. ***
+
+**PLAN ITEM:** #168 / the v1.8.0 release gate — two user-affecting driver defects are fixed and UNPROVEN. This crossing certifies them or removes them.
+
+## ⭐⭐⭐ THE DRIVER MOVED. FIRST TIME IN FIVE SESSIONS.
+
+`micro_sd_fat32_fs.spin2` was `96345a7` for four sessions. It is not any more. **Two
+user-affecting defects are fixed, and both are UNPROVEN until this crossing runs.**
+
+⛔ **STEPHEN'S RULE, AND IT GOVERNS THIS SHEET: if a fix does not prove out, it does not
+stay in.** These are not to be argued into place. Run the tests; if a limb fails, say so and
+the change is reverted.
+
+## RUN 1 — THE ONLY RUN. **CERTIFY BOTH FIXES.**
+
+```
+./run_test.sh ../src/regression-tests/SD_RT_recovery_tests.spin2 -t 300
+```
+
+Nine tests, up from seven. The two new ones are at the end, in their own group:
+**"Bounded WAITXFI and CMD0 presence (2026-09-04 fixes)"**.
+
+### ⛔⛔ READ THIS BEFORE YOU INTERPRET A TIMEOUT
+
+**On the UNFIXED driver the first new test does not FAIL — IT HANGS.** That is the whole
+point: it arms the cause, and the cause used to be an unbounded wait. So on this SHA:
+
+| what you see | what it means |
+|---|---|
+| the suite **reports 9 test results** | ⭐ the bound engaged. The old driver could not have got here. |
+| the suite **hangs and hits `-t 300`** | ⛔ the bound did NOT engage. **The fix is wrong and comes out.** |
+
+### Test 1 — `streamer that cannot finish times out instead of hanging` (3 sub-checks)
+
+`setTestForceShortClock(8)` withholds 8 SCK edges from the next burst, so the streamer is
+armed for 512 bytes and given fewer clocks than that needs. It can never raise its finished
+flag. **It reproduces the CAUSE and touches nothing in the timeout path**, so a bound that
+is inverted, dead, or never read by the Spin2 still fails.
+
+| limb | expected | what a failure means |
+|---|---|---|
+| control: normal raw read | `0` | ⛔ the bound fires on a HEALTHY burst — worse than the defect |
+| armed: short clock | **`E_TIMEOUT` (-1)** | the bound did not engage, or engaged with the wrong code |
+| recovery: read again | `0` | ⛔ `XSTOP`/`DIRL` did not leave a usable bus — the teardown is wrong |
+
+⭐ **The third limb is the one I would watch.** A fix that escapes the hang but bricks the
+bus for every later transfer is not a fix, and only that limb can tell.
+
+### Test 2 — `CMD0 answering $00 is a present card, not an empty socket` (2 sub-checks)
+
+Uses the **existing** `setTestForceR1` hook, which substitutes the R1 *and* sets
+`cmd_r1_ms := 0` — its own comment reads *"a substituted R1 is an R1 that arrived"*. The
+forged card is therefore present by construction and the driver has to agree.
+
+| limb | expected | on the UNFIXED driver |
+|---|---|---|
+| forged `$00` R1 | **`E_BAD_RESPONSE` (-3)** | `E_NO_CARD` (-8) — the defect |
+| control: disarmed mount | `0` | — |
+
+⚠ This test **unmounts and remounts**. If it leaves the suite unmounted, later teardown will
+say so; report it rather than working around it.
+
+## ⭐ AFTER RUN 1, IF AND ONLY IF IT IS GREEN
+
+```
+./run_test.sh ../src/regression-tests/SD_RT_read_write_tests.spin2 -t 300
+./run_test.sh ../src/regression-tests/SD_RT_raw_sector_tests.spin2 -t 300
+```
+
+**Regression check on the changed paths.** The bounded wait now sits in all four bulk-transfer
+methods — `readSector`, `readSectors`, `writeSector`, `writeSectors` — so these two suites
+exercise every one of them on the ordinary path. ⛔ **Any new failure here is the fix's fault
+and the fix comes out.** They passed before the change; they must pass after it.
+
+⚠ **Do not run the full sweep.** Three suites is enough to certify or refute, and a full
+parade before the fixes are certified spends the morning on an unproven driver.
+
+## ⭐ WHAT CHANGED, SO YOU CAN JUDGE A SURPRISE
+
+- **`WAITXFI` -> bounded `POLLXFI` + `XSTOP` + `DIRL`**, six sites, four methods. It was the
+  only unbounded wait in the driver; every software wait on that path already returned a code.
+- **`initCard` presence** now tests `cmd_r1_ms >= 0` instead of `resp <> 0`. One line.
+- **New hook** `setTestForceShortClock(n)`, `SD_INCLUDE_TEST_HOOKS` only, one-shot.
+- Two constants: `XFI_POLL_LIMIT` (a DJNZ iteration bound, ~0.27 s at 350 MHz).
+
+⛔ **Two mistakes of mine were caught and fixed BEFORE this SHA, and they are why the sheet
+asks you to read results rather than trust them:** a `return` landed at the wrong indent and
+was briefly unconditional on every read (valid Spin2, silently catastrophic), and the first
+bound would not compile because inline PASM reaches only a method's first 16 longs.
+
+## THEN HAND BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+⛔ Your flip needs a `PLAN ITEM:` line inside your live block, under a Markdown heading
+carrying the live marker.
