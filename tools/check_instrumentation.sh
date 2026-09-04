@@ -85,11 +85,27 @@ BEGIN { depth = 0; method = "(file-scope)" }
 END {
     if (depth != 0) print "0|UNBALANCED|(file-scope)|" depth " unclosed #ifdef at EOF"
 }
+# *** THE EFFECTIVE GATE IS THE POSITIVE SYMBOLS ONLY, AND THAT IS NOT A
+# SIMPLIFICATION -- IT IS THE FIX FOR A FALSE ANSWER IN EVERY RULE BELOW. ***
+# A production build defines no SD_INCLUDE_*, so a NEGATED element (`!SYM`, from
+# an #ifndef or from the #else arm of an #ifdef) does NOT gate code away: that
+# arm is exactly the one production compiles. Reporting such a line as "gated"
+# made a production-visible read look invisible, and a production-visible
+# diagnostic write look covered. Both directions were wrong and both were live:
+# the driver has ~40 such regions, including the streamer's !INSTRUMENT twin and
+# the miso_wxpin sampling-mode selection.
+#
+# So: drop the negated elements. What remains is the conjunction of symbols that
+# must be DEFINED for the line to exist; if nothing remains, the line is in the
+# production build and reports as NONE. Nesting still works -- [B, !A] is gated
+# on B, because B undefined removes the line whatever A does.
 function join(   i, out) {
-    if (depth == 0) return "NONE"
-    out = stack[1]
-    for (i = 2; i <= depth; i++) out = out "," stack[i]
-    return out
+    out = ""
+    for (i = 1; i <= depth; i++) {
+        if (substr(stack[i], 1, 1) == "!") continue
+        out = (out == "") ? stack[i] : out "," stack[i]
+    }
+    return (out == "") ? "NONE" : out
 }
 AWKEOF
 
@@ -187,6 +203,55 @@ echo -e "  ${GREEN}(discriminates: $clean_gated characterization variable(s) ful
 echo ""
 
 # ---------------------------------------------------------------------------
+# CHECK 2b -- the INVERSE half-gate: variable WRITTEN ungated, READ only under
+# a gate. Check 2 tests one direction only (gated setter, ungated use) and is
+# blind to this one.
+#
+# *** WHY IT IS A DEFECT AND NOT MERELY UNTIDY. *** Production pays for the
+# write on every call and can never see the value; only an instrumented build
+# can read it. That is instrumentation in the production path wearing a
+# production name -- exactly what check 1 catches for diag_-prefixed variables,
+# and exactly what check 1 CANNOT catch for anything else. The last_busy_*
+# family was a live instance of this shape until 57f4b14.
+#
+# The candidate set is every DAT declaration, not a list, and the test is a
+# COUNT COMPARISON, so a variable that is read anywhere ungated is silent.
+# Reported as a finding: at least one ungated write, at least one gated read,
+# and ZERO ungated non-DEBUG reads.
+# ---------------------------------------------------------------------------
+echo -e "${CYAN}2b. Inverse half-gate: written in every build, readable only in a gated one${NC}"
+
+: > "$TMP/inverse.txt"
+for v in $(awk -F'|' '$4 ~ /^[[:space:]]+[a-z_][a-z_0-9]*[[:space:]]+(BYTE|WORD|LONG)[[:space:]]/ {
+        x=$4; sub(/^[[:space:]]*/,"",x); sub(/[[:space:]].*$/,"",x); print x
+    }' "$TMP/annot.txt" | sort -u); do
+    read -r uw gr ur <<<"$(awk -F'|' -v v="$v" '
+        {
+            src = $4
+            sub(/'"'"'.*$/, "", src)                      # strip Spin2 comment
+            if (src !~ ("(^|[^a-z_0-9])" v "([^a-z_0-9]|$)")) next
+            if (src ~ ("^[[:space:]]*" v "[[:space:]]+(BYTE|WORD|LONG)[[:space:]]")) next
+            iswrite = (src ~ ("^[[:space:]]*" v "[[:space:]]*(:=|\\+\\+|--)"))
+            if ($2 == "NONE") { if (iswrite) uw++; else if (src !~ /DEBUG\[/) ur++ }
+            else if (!iswrite) gr++
+        }
+        END { print uw+0, gr+0, ur+0 }' "$TMP/annot.txt")"
+    [[ "$uw" -gt 0 && "$gr" -gt 0 && "$ur" -eq 0 ]] && printf '%s|%s|%s\n' "$v" "$uw" "$gr" >> "$TMP/inverse.txt"
+done
+
+inverse=$(wc -l < "$TMP/inverse.txt" | tr -d ' ')
+if [[ "$inverse" -eq 0 ]]; then
+    echo -e "  ${GREEN}None -- no variable is written in production and read only under a gate.${NC}"
+else
+    echo -e "  ${RED}$inverse variable(s) in the inverse half-gated class:${NC}"
+    while IFS='|' read -r v uw gr; do
+        printf "    ${RED}%-26s${NC} %d ungated write(s), read ONLY at %d gated site(s)\n" "$v" "$uw" "$gr"
+    done < "$TMP/inverse.txt"
+    findings=$((findings + inverse))
+fi
+echo ""
+
+# ---------------------------------------------------------------------------
 # CHECK 3 -- runtime branches on characterization variables, ungated.
 # A branch is a BEHAVIOURAL FORK: the driver does one of two different things.
 # That is distinct from a knob, which tunes one thing. Forks are A0.3's list.
@@ -237,12 +302,26 @@ echo ""
 # The test is mechanical, not a list: a diagnostic-only variable is READ only by
 # gated getters and by DEBUG[] statements. An ungated non-DEBUG[] read means the
 # production build depends on the value, so the repair is RENAME, never GATE.
+#
+# *** FALSE NEGATIVE FIXED 2026-09-04, AND IT WAS HIDING A LIVE INSTANCE. *** The
+# candidate set used to be "diag_/test_-named variables that have an UNGATED
+# WRITE". That is the wrong precondition: WHERE A VARIABLE IS WRITTEN SAYS
+# NOTHING ABOUT WHETHER PRODUCTION READS IT. diag_crc_enabled is written at
+# exactly one site, inside #ifdef SD_INCLUDE_INSTRUMENT (setCRCValidation), so it
+# never entered the candidate set -- while readSector's CRC-skip predicate reads
+# it UNGATED on every sector read. The check reported "None -- every diag_-named
+# variable is genuinely diagnostic-only" on a driver where that was false.
+#
+# The candidate set is now the DAT DECLARATIONS, which is where a variable
+# actually exists. A gated write is not an exemption; it is the more dangerous
+# shape, because production then runs on the DAT initialiser and only an
+# instrumented build can change it.
 # ---------------------------------------------------------------------------
 echo -e "${CYAN}5. Load-bearing variables wearing a diagnostic name${NC}"
 
 loadbearing=0
-for v in $(awk -F'|' '$2=="NONE" && $4 ~ /^[[:space:]]*(diag_|test_)[a-z_0-9]+[[:space:]]*(:=|\+\+|--)/ {
-        x=$4; sub(/^[[:space:]]*/,"",x); sub(/[[:space:]]*(:=|\+\+|--).*$/,"",x); print x
+for v in $(awk -F'|' '$4 ~ /^[[:space:]]*(diag_|test_)[a-z_0-9]+[[:space:]]+(BYTE|WORD|LONG)[[:space:]]/ {
+        x=$4; sub(/^[[:space:]]*/,"",x); sub(/[[:space:]].*$/,"",x); print x
     }' "$TMP/annot.txt" | sort -u); do
     n=$(awk -F'|' -v v="$v" '$2=="NONE" {
         src=$4; sub(/'"'"'.*$/, "", src)

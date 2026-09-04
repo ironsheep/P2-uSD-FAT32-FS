@@ -1367,7 +1367,14 @@ DAT  ' ---- Singleton Control ----
         diag_init_got_response                  LONG    0                        ' 1 = at least one CMD0 attempt drew a non-timeout response
         diag_crc_retries                        LONG    0                        ' Count of CRC retry attempts
 #endif
-        diag_crc_enabled                        BYTE    1                        ' CRC validation enabled (1=on, 0=off)
+        ' PRODUCTION STATE, NOT A DIAGNOSTIC. It was diag_crc_enabled until 2026-09-04,
+        ' and the name was the whole hazard: readSector's CRC-skip predicate reads it
+        ' UNGATED on every sector read, so gating it -- the obvious repair for anything
+        ' wearing the diag_ prefix -- would have silently disabled CRC validation in
+        ' production. Same repair as crc_sent, crc_calc, crc_recv and cmd_r1_ms: drop
+        ' the prefix that made it look safe to gate. Its one WRITE is still behind
+        ' SD_INCLUDE_INSTRUMENT (setCRCValidation); production runs on this initialiser.
+        crc_enabled                             BYTE    1                        ' CRC validation enabled (1=on, 0=off)
 
         ' WRITE DIAGNOSTICS (set by writeSector, readable from any cog)
         ' Codes: 0=not called, 1=CMD24 fatal-R1, 2=data-response timeout,
@@ -4114,7 +4121,7 @@ PUB setCRCValidation(enabled)
 ''
 '' @param enabled - TRUE (non-zero) enables CRC checking, FALSE (0) disables
 
-  diag_crc_enabled := (enabled <> 0) ? 1 : 0
+  crc_enabled := (enabled <> 0) ? 1 : 0
 
 PUB setForceCmd13(enabled)
 '' Force CMD13 status checks even on cards flagged as unreliable.
@@ -10862,7 +10869,7 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
       ' returns a dummy data CRC (CW_NO_DATA_CRC, set by probeDataCrc at init).
       ' A targeted injection overrides the skip - an instrument that silently
       ' does nothing on one class of card is worse than no instrument.
-      if ((NOT diag_crc_enabled) OR (card_warning_flags & CW_NO_DATA_CRC)) AND NOT inject_fail
+      if ((NOT crc_enabled) OR (card_warning_flags & CW_NO_DATA_CRC)) AND NOT inject_fail
         pinh(cs)                                                                ' Deselect card - skip CRC check
         quit                                                                    ' Exit retry loop (assume success)
       crc_calc := calcDataCRC(p_buf, SECTOR_SIZE)
@@ -11085,7 +11092,7 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
         ' class of card is worse than no instrument.
         inject_fail := testFailArmedFor(start_sector + sectors_read, TF_READ)
 #endif
-        if (diag_crc_enabled AND NOT (card_warning_flags & CW_NO_DATA_CRC)) OR inject_fail
+        if (crc_enabled AND NOT (card_warning_flags & CW_NO_DATA_CRC)) OR inject_fail
           crc_calc := calcDataCRC(p_buf, SECTOR_SIZE)
 #ifdef SD_INCLUDE_TEST_HOOKS
           if inject_fail
@@ -11130,7 +11137,7 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
       '
       ' A test-hook injection can force a mismatch on a card whose validation is off;
       ' that path sets 7 too and adds nothing to matches, which is what it did before.
-      if diag_crc_enabled AND NOT (card_warning_flags & CW_NO_DATA_CRC)
+      if crc_enabled AND NOT (card_warning_flags & CW_NO_DATA_CRC)
         diag_crc_matches += sectors_read
       if last_cmd18_fail == 7
         diag_crc_mismatches++
@@ -13155,7 +13162,7 @@ PRI checkRegisterCRC(p_buf, byte_count, recv_crc, cmd_num) : status | calc_crc
 ' @local calc_crc - CRC computed over the received bytes
 
   status := SUCCESS
-  if (NOT diag_crc_enabled) OR (card_warning_flags & CW_NO_DATA_CRC)
+  if (NOT crc_enabled) OR (card_warning_flags & CW_NO_DATA_CRC)
     return                                                                      ' honour the same skips the sector read path honours
   calc_crc := calcCRC16(p_buf, byte_count)
   if calc_crc == recv_crc
@@ -13779,7 +13786,7 @@ PRI readSectorSlow(sector, p_buffer) : status | rxByte, idx, timeout
     crc_recv |= sp_transfer_8($FF)
 
     ' CRC-16 validation: calculate CRC of received data and compare with card's CRC
-    if diag_crc_enabled
+    if crc_enabled
       crc_calc := calcDataCRC(p_buffer, SECTOR_SIZE)
       if crc_calc == crc_recv
         diag_crc_matches++

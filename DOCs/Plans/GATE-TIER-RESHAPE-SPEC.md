@@ -1,6 +1,11 @@
 # Conditional-compile tier reshape — specification
 
-**Status: IN EXECUTION, 2026-09-04. FIVE OF SIX MOVES LANDED.**
+**Status: COMPLETE, 2026-09-04. ALL SIX MOVES LANDED.**
+
+⛔ **What is NOT yet true: none of it is verified on hardware.** Every move below is
+certified by the compile gates only. Section 6 item 5 -- the regression suite on a card --
+and section 6 item 4 -- the HEALTH-only capture pair against R43's DEBUG deltas -- are both
+still owed, and four suites assert directly on the counters section 4.2 rewrote.
 
 | move | state | commit |
 |---|---|---|
@@ -9,7 +14,39 @@
 | §5 storage follows its tier (32 declarations) | ✅ done | `57f4b14` |
 | §4.2 the two derivations | ✅ done | `a02f081` |
 | §4.5 the over-declared shipped utilities, ONE coupled edit | ✅ done | see below |
-| §6.3 `check_instrumentation` rule 2b, and rule 5's false negative | ⬜ **NEXT -- the last move** | |
+| §6.3 `check_instrumentation` rule 2b, and rule 5's false negative | ✅ done | see below |
+
+⭐⭐ **§6.3 FOUND MORE THAN IT WENT LOOKING FOR, IN BOTH DIRECTIONS.**
+
+**Rule 5's false negative was real and it was hiding a live instance.** The candidate set was
+"`diag_`/`test_`-named variables that have an UNGATED WRITE" -- and where a variable is WRITTEN
+says nothing about whether production READS it. `diag_crc_enabled` is written at exactly one site,
+inside `#ifdef SD_INCLUDE_INSTRUMENT`, so it never entered the set, while `readSector`'s CRC-skip
+predicate read it ungated on every sector read. The rule reported *"every diag_-named variable is
+genuinely diagnostic-only"* on a driver where that was false. The candidate set is now the **DAT
+declarations**. Both limbs measured: the fixed rule names `diag_crc_enabled` before the repair and
+reports clean after it. The repair is rule 5's own prescription -- **RENAME, never gate**: it is
+now `crc_enabled`, joining `crc_sent`, `crc_calc`, `crc_recv` and `cmd_r1_ms`.
+
+**And rule 2b exposed a flaw in the GATE MODEL ITSELF, which every rule was reading.** Its first
+run flagged `cmd13_reliable`, whose only read is in the `#else` arm of `#ifdef
+SD_INCLUDE_INSTRUMENT`. That arm is **exactly what production compiles**, so a negated stack
+element was being reported as a gate. Both directions were wrong -- a production-visible read
+looked invisible, and a production-visible diagnostic write looked covered -- and the driver has
+~40 such regions, including the streamer's `!INSTRUMENT` twin block and the `miso_wxpin`
+sampling-mode selection. The annotator now drops negated elements: what remains is the conjunction
+of symbols that must be **defined** for the line to exist, and an all-negated stack reports NONE.
+That fix lands in rules 1, 2, 2b, 3 and 5 at once.
+
+**Rule 2b's own negative limb is measured**, which is what separates it from a rule that merely
+agrees with today's tree: run against `d2d8d4b` it reports 18 and names all three `last_busy_*`
+variables plus `status_checks_skipped`; against HEAD it reports 14 and those four are gone.
+
+⛔ **The 14 it does report are real and are NOT repaired here.** Mixed tiers (DEBUG, HEALTH,
+REGISTERS) interleaved through `readSectors` and `writeSectors` at exactly the granularity §4.2
+just removed from those methods; several want **deriving at a convergence point** rather than
+gating in place. Punch-listed with both limbs recorded, classified not-user-affecting, triggered
+on the next A0 shaping pass.
 
 ⛔⛔ **§4.5 CORRECTED ITSELF ON CONTACT WITH THE COMPILER, AND THE CORRECTION IS THE FINDING.**
 The table below said `SD_demo_shell` should export `ASYNC RAW REGISTERS DEFRAG`, and the mirror
