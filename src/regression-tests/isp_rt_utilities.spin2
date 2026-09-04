@@ -41,14 +41,34 @@ CON
   '   frozen during the silence    -> the monitor cog itself stopped
   ' The pin is floated when the observer completes normally, so a finished run is dark.
   '
-  ' P57 is a BUFFERED LED on the standard P2-EC (P2KB p2kbHwEdgeModule: "Buffered LED,
-  ' high-impedance buffer, visible both sides of the PCB"), which is the fitted board --
-  ' the module question was closed twice in FOUR-MIRROR-CAPTURE-DESIGN 10.5.2. It is free:
-  ' the only other claim on it is SD_bus_capture's -D P62_PROBE arm, a separate program
-  ' that never runs a suite. *** The module's LED DIP switch must be ON or the LED cannot
-  ' light -- a dark board is then not evidence of anything.
-  ' Turn the whole thing off with -D RT_NO_HEARTBEAT if a project needs P57.
-  HEARTBEAT_PIN      = 57         ' Buffered LED on the standard P2-EC; see above
+  ' *** DISABLED BY DEFAULT, AND THE DEFAULT IS THE FINDING. ***
+  ' This shipped as HEARTBEAT_PIN = 57, DEFAULT ON, on 2026-09-04. That was wrong twice over,
+  ' and the bench caught it before a single suite ran with it.
+  '
+  ' 1. P57 IS SPOKEN FOR. `.claude/rig-state` has carried [fixture: 100 ohm jumper P61 -> P57]
+  '    since 2026-08-26 -- SCK, in series, to this pin. Driving it at 2 Hz would inject onto
+  '    SCK DURING THE SPI TRANSACTIONS THIS CAMPAIGN IS INVESTIGATING. The pin was chosen by
+  '    reading the SOURCE -- where a comment calls P57 "free, not an SPI pin", a true claim
+  '    about SPI pin ASSIGNMENT and a silent one about FIXTURES -- and P2KB, which correctly
+  '    says P57 is an LED. Neither of them knows what is wired to the bench.
+  '    *** THE FIXTURE MAP IS A SEPARATE SOURCE OF TRUTH AND IT IS BENCH-OWNED. Read
+  '    .claude/rig-state before naming any pin. ***
+  '    That fixture reads `unknown:` and is now PERMANENTLY unknown -- Stephen, 2026-09-04:
+  '    "we have not changed jumpers we won't and we have not changed switches".
+  '    *** "UNCHANGED" IS NOT "ABSENT". *** It says the state did not MOVE; the recorded state
+  '    is still unknown, and an unchanged unknown may never satisfy a precondition.
+  '
+  ' 2. THE LED ROUTE IS NOT AVAILABLE ON THIS BENCH AT ALL, whatever pin is chosen. Both LEDs
+  '    -- P56 and P57 on the standard P2-EC -- are gated by the module's LED DIP switch, and
+  '    the same answer declines to change switches. A reporter that depends on a physical
+  '    change its owner has declined is not a reporter here, however good the idea.
+  '
+  ' The MECHANISM is kept, compiled and off. It costs one comparison, it is correct for any rig
+  ' whose owner can name a free observable pin, and deleting it would lose this reasoning too.
+  '
+  ' TO ENABLE: set HEARTBEAT_PIN to a pin confirmed free IN .claude/rig-state, and record the
+  ' choice there so the conflict cannot recur silently. -1 drives nothing.
+  HEARTBEAT_PIN      = -1         ' *** DISABLED. Read the note above. NEVER 57 on this rig. ***
   HEARTBEAT_POLLS    = 5          ' Toggle every 5 polls = 250 ms = a 2 Hz blink
 
   ' *** DELIBERATELY LONGER THAN ANY HARNESS BUDGET (they run 90 s to 300 s). ***
@@ -907,9 +927,11 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak 
   started := getms()
   nextTick := PROGRESS_MS
   beat := 0
-#ifndef RT_NO_HEARTBEAT
-  pinlow(HEARTBEAT_PIN)                                 ' drive it before the first blink
-#endif
+  ' A pin is driven ONLY when one has been named. A runtime test on a compile-time constant
+  ' keeps the disabled build on the SAME compile path as an enabled one, which is what stops
+  ' it rotting unnoticed.
+  if HEARTBEAT_PIN >= 0
+    pinlow(HEARTBEAT_PIN)                               ' drive it before the first blink
 
   ' A reading BEFORE the first tick. Without it the earliest sample is PROGRESS_MS in,
   ' and for a suite that saturates its stack early -- which is what 2026-09-01 did -- the
@@ -919,13 +941,12 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak 
 
   repeat
     waitms(POLL_MS)
-#ifndef RT_NO_HEARTBEAT
     ' In the POLL loop, not the tick: at one blink per 5 s a reader cannot tell a slow
     ' heartbeat from a frozen pin, and telling those apart is the entire point.
-    if ++beat >= HEARTBEAT_POLLS
-      beat := 0
-      pintoggle(HEARTBEAT_PIN)
-#endif
+    if HEARTBEAT_PIN >= 0
+      if ++beat >= HEARTBEAT_POLLS
+        beat := 0
+        pintoggle(HEARTBEAT_PIN)
     elapsed := getms() - started
     ' One short line per tick. The suite that HANGS is the one whose stack we most want,
     ' and it is exactly the one that never reaches the summary below -- so the reading has
@@ -935,11 +956,10 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak 
       reportStackTick(elapsed, pStack, nStackLongs)
   while LONG[pDoneFlag] == 0 AND elapsed < timeoutMs
 
-#ifndef RT_NO_HEARTBEAT
   ' Dark means the observer got here. It is only ambiguous at the end of a NORMAL run,
   ' which is never the case under investigation.
-  pinfloat(HEARTBEAT_PIN)
-#endif
+  if HEARTBEAT_PIN >= 0
+    pinfloat(HEARTBEAT_PIN)
 
   peak := stk.getStackDepth(pStack, nStackLongs)
 
