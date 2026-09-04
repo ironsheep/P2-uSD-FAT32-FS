@@ -23,7 +23,8 @@ Feature flags are declared in your **top-level application file** (the file that
 | `SD_INCLUDE_RAW` | Raw sector read/write, `initCardOnly()`, multi-block CMD18/CMD25 | Utility | ~2 KB |
 | `SD_INCLUDE_SPEED` | High-speed mode switch via CMD6 (up to 50 MHz SPI) | Utility | ~2 KB |
 | `SD_INCLUDE_REGISTERS` | Card register access: CID, CSD, SCR, SD Status | Utility | ~3 KB |
-| `SD_INCLUDE_DEBUG` | Debug/diagnostic methods and CRC error getters — **observation only** | Diagnostic | ~8 KB |
+| `SD_INCLUDE_HEALTH` | Card- and transfer-health readings a SHIPPED program may report: CRC match/mismatch/retry counts, the command-CRC probe verdict, last-command diagnostics, busy timings — **observation only, and shippable** | Utility | ~2 KB |
+| `SD_INCLUDE_DEBUG` | Debug/diagnostic methods and CRC error getters — **observation only**. Implies `SD_INCLUDE_HEALTH` | Diagnostic | ~8 KB |
 | `SD_INCLUDE_INSTRUMENT` | Characterization knobs: sample edge, streamer phase, busy limits, CMD13 policy, speed ceiling — **these change what the driver does** | Diagnostic | ~0.6 KB |
 | `SD_INCLUDE_TEST_HOOKS` | Fault injection (make a named sector's read or write fail on purpose) **and the destructive card operations**: `debugZeroRootSector()`, `debugEraseBlock()` | Test | ~1 KB |
 | `SD_INCLUDE_STACK_CHECK` | Worker cog stack depth measurement | Diagnostic | ~1 KB |
@@ -43,7 +44,8 @@ axis, and the axis is *what a build carrying this flag is safe to do*:
 
 | flag | the method... | is a build carrying it shippable? |
 |---|---|---|
-| `SD_INCLUDE_DEBUG` | **observes** — reports state the driver already computes | **Yes.** This is how field data comes back from a card misbehaving in the wild |
+| `SD_INCLUDE_HEALTH` | **observes, and a product may want it** — the readings a shipped program reports about the card in front of it | **Yes.** This is the tier a product ships |
+| `SD_INCLUDE_DEBUG` | **observes** — reports state the driver already computes, at a detail only we want | **Yes.** This is how field data comes back from a card misbehaving in the wild |
 | `SD_INCLUDE_INSTRUMENT` | **alters** — changes what the driver does, or reconfigures hardware | **No.** Characterization only |
 | `SD_INCLUDE_TEST_HOOKS` | **breaks** — makes a named operation fail on purpose, *or* destroys card contents on request | **Never.** Regression suites and destructive probes only |
 
