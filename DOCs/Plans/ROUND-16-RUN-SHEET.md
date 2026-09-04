@@ -6263,7 +6263,7 @@ prose about that rule moved the marker and the gate refused a correctly-filled s
 
 ---
 
-# ⭐⭐ BENCH RUN ORDER — 2026-09-04, CROSSING 9. *** THIS IS THE ORDER. ***
+# ⭐⭐ BENCH RUN ORDER — 2026-09-04, CROSSING 9. *** SPENT — superseded by CROSSING 10 at the end of this file. Kept for status only. ***
 
 **PLAN ITEM:** none -- the campaign is blocked behind an unexplained silence, and this crossing spends its single run establishing whether that silence is a STOP or a very long STALL, which no run in the archive has ever been able to distinguish.
 
@@ -6371,3 +6371,121 @@ $(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 cont
 
 ⛔ Your flip needs a `PLAN ITEM:` line inside your live block, under a Markdown heading carrying the
 live marker.
+
+
+---
+
+# ⭐⭐ BENCH RUN ORDER — 2026-09-04, CROSSING 10. *** THIS IS THE ORDER. ***
+
+**PLAN ITEM:** #135 (B4) — and behind it #136, #137 and #138. All four need a capture, captures have stopped three times running without saying where, and RUN 1 makes the next failure attributable. This is the plan's critical path, not a detour from it.
+
+## ⭐⭐⭐ YOUR ROUND 60 IS THE BIGGEST RESULT OF THE CAMPAIGN, AND Q1 HAS AN ANSWER
+
+`cmd 1 seq 1` for 600 s with a healthy reporter localised the failure to one command. Reading
+the source narrows it further.
+
+**`do_mount()` -> `initCard()` -> `readSector(0)`. Every wait on that path, checked:**
+
+| wait | bound |
+|---|---|
+| `cmd()` R1 | bounded, reports through `cmd_r1_ms < 0` |
+| ACMD41 init loop | `ACMD41_TIMEOUT_SECS` = 2 s, sets `E_TIMEOUT` |
+| start-token wait | `card_read_timeout_ms`, from the CSD |
+| CRC retry loop | `MAX_READ_CRC_RETRIES` |
+| `waitWriteBusy` | `WRITE_TIMEOUT_MS` = 1 s, returns `E_TIMEOUT` |
+| bit-banged `sp_transfer` | `REP` with a fixed count |
+| ⛔ **`WAITXFI`** — `micro_sd_fat32_fs.spin2:10615` (read) and `:10801` (write) | ⛔ **NONE** |
+
+⭐⭐ **EVERY SOFTWARE WAIT IN THIS DRIVER IS BOUNDED AND RETURNS AN ERROR CODE. THE ONE
+HARDWARE WAIT IS NEITHER.** If the SCK smart pin does not deliver every transition `WYPIN` was
+told to produce — or the streamer's count and the pin's disagree by one — the cog parks in
+`WAITXFI` forever, never writes `pb_status`, and never issues `COGATN`. **The caller stays in
+`WAITATN` permanently. That is exactly your signature, and no other wait on the path can
+produce it**, because every bounded one would have returned a code that was not returned.
+
+⚠ **Stated as the only candidate that FITS, not as a proven cause.** What is proven is
+structural. What is not proven is *why* the streamer would come up short. Punch-listed as
+user-affecting; `POLLXFI` can bound it, but `WAITXFI` sits **inside** the timing window
+(`TIMING WINDOW CLOSES HERE` is three lines below it) so a fix perturbs **R12** and restarts
+certification. **That is Stephen's release-gate call and I have not made it.**
+
+## RUN 1 — THE PLAN ITEM. **THE CAPTURE VEHICLE CAN NOW SAY WHERE IT STOPS.**
+
+```
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D WRITE_CAPTURE -D PATTERN_LBA -D ARM_AT_BUSY_RELEASE -D EXPORT_CAP -t 400
+```
+
+⚠ **This arm WRITES to the card**, as in ROUND 56 and 58.
+
+**WHY IT COULD NOT BE DIAGNOSED BEFORE, AND IT IS NOT ABOUT THE FAILURE.** `cogcwd` has a
+monitor cog, so its transcript named the wedged caller. **`SD_bus_capture` is a single cog
+doing the work** — when it stops the transcript simply ends, and every phase before the last
+printed line is equally suspect. ROUND 58 stopped after `[[CAP-BEGIN]]` with no `[[CAP-H]]`
+and the eight things between those two lines were all candidates.
+
+⭐ **Nine numbered milestones now bracket them**, printed as `[mark] N`:
+
+| mark | reached |
+|---|---|
+| 10 | reducer + launch-delay self-tests passed |
+| 11 | `initCardOnly` returned |
+| 12 | the discarded warm-up read returned |
+| 13 | `preparePattern` returned |
+| 14 | capture cog launched |
+| 15 | capture cog released |
+| **16** | ⭐ **the captured read/write call RETURNED** |
+| 17 | `waitCapture` returned |
+| 18 | about to emit `[[CAP-BEGIN]]` |
+
+⛔ **ONE DEBUG RECORD FOR ALL NINE** — measured 222 -> 223 against the 255 limit. The budget is
+why they are numbers and not names.
+
+**PRE-REGISTERED — the last `[mark]` in the log is the finding:**
+
+| last mark | what it means |
+|---|---|
+| **12 or 16 missing** | ⭐⭐ the phase that did not return **performs a sector read**, and `WAITXFI` is the only unbounded wait in it. **That would tie this vehicle's silence to ROUND 60's wedge — one mechanism, not two.** |
+| **11 missing** | the card never came up; the failure is in init, which is fully bounded, so something else is wrong |
+| **18 reached, export still dies** | the transaction and capture completed and the failure IS in the export — the ROUND 56/58 reading — and the marks exonerate everything upstream |
+| all 9 present, run completes | ⭐ the capture works and **W13 gets its first reading**; measure it and the plan moves |
+
+⭐ **Report the last `[mark]` number even on a successful run.** A marker nobody reads on a good
+run cannot be trusted on a bad one — the same point you made about the heartbeat.
+
+## RUN 2 — IS `seq 1` SIGNIFICANT, OR MERELY FIRST? (your Q2)
+
+```
+./run_test.sh ../src/regression-tests/SD_RT_cogcwd_tests.spin2 -t 1500
+```
+
+Same command as crossing 9, so it is directly comparable, and `n` is currently **1**.
+
+⭐ **AND IT WILL SAY SO SOONER.** The observer now compares cog, command, sequence **and stack
+depth** against the previous tick and, after **12 unchanged readings — 60 s**, prints one line
+naming the wedge instead of leaving it in 120 identical ones.
+
+⛔ **The 600 s watchdog is deliberately NOT shortened, which answers your Q3 differently from
+how you asked it.** A suite that legitimately spends minutes inside one command — `format` — 
+would be killed by an early-out keyed on this, and a watchdog that ends a healthy run is worse
+than a long wait. **It was the diagnosis that wanted shortening, not the timeout.**
+
+**PRE-REGISTERED:**
+
+- **Wedges again on `cmd 1 seq 1`** -> mount is implicated specifically, and `seq 1` is not
+  incidental. n=2.
+- **Wedges on a DIFFERENT cmd or seq** -> ⭐ mount was merely FIRST, the wedge belongs to
+  whatever command happens to run, and `WAITXFI` — which every sector read reaches — becomes
+  the stronger reading.
+- **Completes normally** -> `cogcwd` collapses in a minority of its runs; report it, n stays 1.
+
+## THEN HAND BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+⛔ Your flip needs a `PLAN ITEM:` line inside your live block, under a Markdown heading carrying
+the live marker.
