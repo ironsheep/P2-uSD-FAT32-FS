@@ -28125,3 +28125,93 @@ jumpers, so no future step should expect this field to resolve.
 3. **Does RUN 1 still want running without the heartbeat?** It would be a clean ROUND 57 repeat and
    the bench will run it the moment the sheet says so — it simply will not choose that substitution
    itself.
+
+---
+
+# ROUND 60 — session 143, bench. ⭐⭐⭐ **THE WEDGE IS NAMED: `cog 1 waiting on CMD_MOUNT seq 1`, FOR 600 SECONDS, WITH A PERFECTLY HEALTHY REPORTER.**
+
+Card `$0000_0F14` EDGE, SHA `62871fe`, driver unmoved `96345a7`. Heartbeat verified **disabled**
+(`HEARTBEAT_PIN = -1`) before the run, so P57 was never driven. `-t 1500`, the sheet's command.
+
+## 1. ⛔⛔ THE FRAMING WAS WRONG, AND THIS RUN OVERTURNS IT
+
+**This campaign has been treating the failure as an OUTPUT problem** — "the silence", the shared
+`debug()` channel, corruption precursors, a reporter that cannot survive. ⭐⭐ **For 600 seconds this
+run's reporter was flawless**: **121 stack ticks**, 5.0 s apart, largest internal gap **5.0 s**,
+**zero sanitized bytes, zero non-ASCII bytes anywhere in the log.** The debug channel was never in
+trouble. **The suite cog was.**
+
+## 2. ⭐⭐⭐ THE NAMED WEDGE
+
+```
+21:50:11  MAILBOX: idle (no caller waiting)          <- t=0, before the call
+21:50:16  MAILBOX: cog 1 waiting on cmd 1 seq 1
+   ... IDENTICAL, 120 consecutive ticks, 600 seconds ...
+22:00:11  * SUITE COG: TIMED OUT after 600_014 ms -- reporting anyway
+22:00:12  * Test #1: suite cog finished within its budget   -> FAIL
+22:00:12  * SUITE STACK WATERMARK: 50 of 1_024 longs
+```
+
+| fact | value |
+|---|---|
+| **`cmd 1`** | ⭐ **`CMD_MOUNT`** (`micro_sd_fat32_fs.spin2:268`) |
+| **`seq 1`** | the **FIRST** command the suite ever issues |
+| distinct mailbox states in 121 ticks | **2** — one `idle` at t=0, then **120 identical** |
+| suite-cog depth | **50**, constant, every tick |
+| guard | **`intact`, all 121 readings** — not stack overflow |
+| worker cog | ⭐ **`Cog2 INIT` DID launch** |
+| corruption | **none, anywhere** |
+
+⭐⭐ **The suite cog called `mount()`, the worker cog started, and the response never came.** The
+caller sat in `WAITATN` for ten minutes. **It never ran a single one of its own tests** — `cogcwd`'s
+first test never began, which is why every earlier round saw this suite "die before Test #1".
+
+⭐ **THIS IS OPEN QUESTION 7's SUBJECT, MEASURED.** *"What breaks the LAUNCHING cog in the instant
+after a worker cog starts?"* — here the worker starts, the very first command is issued, and it
+never completes. ⛔ **Mechanism NOT proposed.** The bench has the cog, the command, the sequence
+number and the duration; naming *why* the worker never answers is a source reading.
+
+## 3. THE PRE-REGISTERED QUESTION, ANSWERED — WITH A CORRECTION TO ITS PREMISE
+
+| pre-registered outcome | result |
+|---|---|
+| Output RESUMES after the silence | ⛔ **NO.** After the watchdog report, nothing — ever. |
+| Silent for the full window | ⭐ **PARTIALLY, AND NOW MEASURED: 898.6 s of terminal silence** with no resumption, after the last line at 22:00:12. The word *"indefinite"* now has a floor of **~15 minutes** on evidence instead of inference. |
+| Suite completes normally | no |
+
+⛔⛔ **BUT THE PREMISE NEEDED CORRECTING: THIS RUN WAS NOT MOSTLY SILENT.** It printed continuously
+for its first 600 seconds. The silence is **not** the event — it is what follows the event. Two
+distinct things happened in one run:
+
+- **(a) a 600 s suite-cog wedge**, fully instrumented, named, with a healthy reporter throughout;
+- **(b) a 898.6 s terminal output loss** afterwards — the watchdog printed its verdict and the
+  watermark, then never printed the totals line or `END_SESSION`.
+
+⚠ **And (b) still has no corruption**, consistent with ROUND 58: silence can arrive clean.
+
+## 4. ⛔ WHAT THIS DOES **NOT** EXPLAIN
+
+**It does not explain the runs where the MONITOR cog died too.** ROUND 57's `fatchain` lost its
+monitor after 3 ticks; ROUND 53's `cogcwd` positions lost theirs at various points. Here the monitor
+survived 600 s. ⭐ **So there are at least two failure modes wearing one label**, and this run
+isolates the one that is *not* an output failure. The container's archive split — 247 silences with
+no corruption versus 24 with it — is the same shape arriving from the other direction.
+
+## 5. RIG AND CARD
+
+⭐ **The board was NOT freshly cycled** — this ran ~5.9 h into the 21:58:18Z cycle, and it still
+produced 121 clean ticks and 600 s of healthy reporting. Card `$0000_0F14` EDGE, verified this
+session. **No format performed all session.** Nothing physical changed: no jumper, no switch, no
+card. LED DIP switch remains OFF; P61→P57 remains `unknown:` and permanently so.
+
+## 6. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. ⭐⭐⭐ **The worker cog launched and `CMD_MOUNT` never completed. What in `do_mount` can block
+   forever?** The mailbox says the caller published the command and slept; the worker never answered.
+   The bench has the command and the sequence; the rest is source.
+2. ⭐ **Is `seq 1` significant, or incidental?** It is the first command after the worker starts, and
+   open question 7 has always been about that instant. This run cannot tell whether mount is special
+   or merely first.
+3. ⭐ **The 600 s watchdog worked and is the most valuable instrument added this campaign** — it
+   converted an untimed hang into a bounded, named observation. **Should it be shorter?** Ten minutes
+   of bench time bought one data point; the pin was stable from the second tick onward.
