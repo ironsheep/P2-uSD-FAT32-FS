@@ -24,6 +24,33 @@ CON
   POLL_MS            = 50
   PROGRESS_MS        = 5_000      ' How often the observer says what the suite cog's stack is doing
 
+  ' *** THE ONE REPORTER THAT DOES NOT USE DEBUG. ***
+  ' 2026-09-04, answering the bench's ROUND 57 question 1: "is there any reporter that
+  ' survives the silence?" Every reporter this framework had was a debug() call, and on
+  ' 2026-09-03 BOTH cogs stopped emitting within the same five-second window as a corrupted
+  ' output line -- the suite cog mid-test and the monitor cog that was watching it. Two
+  ' independent cogs going quiet together points at the thing they share, and what they
+  ' share is the DEBUG channel. A reporter built on debug() therefore cannot answer the
+  ' question, however well it is armed: it dies with the thing it is reporting on.
+  '
+  ' A PIN CANNOT BE SILENCED BY THE SERIAL LINK. PINTOGGLE is DRVNOT -- two clocks, no
+  ' buffer, no ISR, no hub -- driven by the MONITOR cog, which touches no SD hardware.
+  '
+  ' READ IT LIKE THIS, and it is one bit that nothing else in the campaign can supply:
+  '   blinking through the silence -> the cog is ALIVE and only the OUTPUT died
+  '   frozen during the silence    -> the monitor cog itself stopped
+  ' The pin is floated when the observer completes normally, so a finished run is dark.
+  '
+  ' P57 is a BUFFERED LED on the standard P2-EC (P2KB p2kbHwEdgeModule: "Buffered LED,
+  ' high-impedance buffer, visible both sides of the PCB"), which is the fitted board --
+  ' the module question was closed twice in FOUR-MIRROR-CAPTURE-DESIGN 10.5.2. It is free:
+  ' the only other claim on it is SD_bus_capture's -D P62_PROBE arm, a separate program
+  ' that never runs a suite. *** The module's LED DIP switch must be ON or the LED cannot
+  ' light -- a dark board is then not evidence of anything.
+  ' Turn the whole thing off with -D RT_NO_HEARTBEAT if a project needs P57.
+  HEARTBEAT_PIN      = 57         ' Buffered LED on the standard P2-EC; see above
+  HEARTBEAT_POLLS    = 5          ' Toggle every 5 polls = 250 ms = a 2 Hz blink
+
   ' *** DELIBERATELY LONGER THAN ANY HARNESS BUDGET (they run 90 s to 300 s). ***
   ' This timeout must never be the thing that ends a legitimate run: pre-empting the
   ' harness would abort a slow-but-healthy suite and report it as hung. The harness
@@ -837,7 +864,7 @@ PUB registerMailboxWatch(pState)
 
     watchedMailbox := pState
 
-PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak | elapsed, started, nextTick
+PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak | elapsed, started, nextTick, beat
 '' Watch a launched suite cog until it finishes, then report what its stack did.
 ''
 '' *** COG 0 IS A MONITOR HERE, NOT A PARTICIPANT. *** It touches no SD hardware, allocates
@@ -879,6 +906,10 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak 
 
   started := getms()
   nextTick := PROGRESS_MS
+  beat := 0
+#ifndef RT_NO_HEARTBEAT
+  pinlow(HEARTBEAT_PIN)                                 ' drive it before the first blink
+#endif
 
   ' A reading BEFORE the first tick. Without it the earliest sample is PROGRESS_MS in,
   ' and for a suite that saturates its stack early -- which is what 2026-09-01 did -- the
@@ -888,6 +919,13 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak 
 
   repeat
     waitms(POLL_MS)
+#ifndef RT_NO_HEARTBEAT
+    ' In the POLL loop, not the tick: at one blink per 5 s a reader cannot tell a slow
+    ' heartbeat from a frozen pin, and telling those apart is the entire point.
+    if ++beat >= HEARTBEAT_POLLS
+      beat := 0
+      pintoggle(HEARTBEAT_PIN)
+#endif
     elapsed := getms() - started
     ' One short line per tick. The suite that HANGS is the one whose stack we most want,
     ' and it is exactly the one that never reaches the summary below -- so the reading has
@@ -896,6 +934,12 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak 
       nextTick += PROGRESS_MS
       reportStackTick(elapsed, pStack, nStackLongs)
   while LONG[pDoneFlag] == 0 AND elapsed < timeoutMs
+
+#ifndef RT_NO_HEARTBEAT
+  ' Dark means the observer got here. It is only ambiguous at the end of a NORMAL run,
+  ' which is never the case under investigation.
+  pinfloat(HEARTBEAT_PIN)
+#endif
 
   peak := stk.getStackDepth(pStack, nStackLongs)
 

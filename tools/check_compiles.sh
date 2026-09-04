@@ -26,7 +26,7 @@ CACHE="--cache --cache-dir $ROOT/.pnut-cache"
 echo "compiler: $(pnut-ts --version 2>&1 | head -1)"
 echo ""
 
-pass=0; fail=0; failed=""
+pass=0; fail=0; failed=""; stale_retries=0
 # COVERAGE NOTE, 2026-08-27 (task #124's Tier 2 audit). This glob used to stop at
 # EXAMPLES, so the six SHIPPING top-level programs in src/UTILS -- SD_card_identify,
 # SD_card_characterize, SD_performance_benchmark, SD_format_card, SD_FAT32_audit,
@@ -62,6 +62,30 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
     # ⛔ 127 is NOT a compile failure -- see lib_timeout.sh. Counting it as one is how this
     # gate reported 105 FAIL at the bench while reporting 105 pass in the container.
     if tmo_refuse_if_uninvokable "$rc" "$out" "pnut-ts"; then exit 2; fi
+
+    # *** A STALE CACHE IS NOT A COMPILE FAILURE, AND IT COSTS TWENTY MINUTES TO SAY SO. ***
+    # pnut-ts reports `Invalid object image found for file: <obj>.spin2` when its cached image
+    # for a shared object no longer matches. It does NOT rebuild; it fails the target. It has
+    # struck twice on SD_RT_format_tests.spin2, which is the tree's singleton DIAMOND -- it
+    # declares micro_sd_fat32_fs directly AND through isp_format_utility -- so any edit to a
+    # shared object can invalidate it. Both times the sources were fine and a full cache clear
+    # (a ~20 minute rebuild of all 105 targets) proved it.
+    #
+    # So the gate retries THAT ONE TARGET with the cache off rather than reporting a defect
+    # that is not there. It is not a silent workaround: the retry is announced, and if the
+    # cacheless build ALSO fails the failure is reported normally. The signature is specific
+    # enough to be safe -- it names an object image, which no source error does.
+    if [[ -n "$CACHE" ]] && grep -q "Invalid object image found" <<<"$out"; then
+        printf 'CACHE %s -- stale object image, retrying without the cache\n' "$b"
+        out="$(cd "$d" && $TMO pnut-ts -d \
+                -I "$(rel "$ROOT/src")/" -I "$(rel "$ROOT/src/UTILS")/" \
+                -I "$(rel "$ROOT/src/DEMO")/" -I "$(rel "$ROOT/src/regression-tests")/" \
+                "$b" 2>&1)"
+        rc=$?
+        if tmo_refuse_if_uninvokable "$rc" "$out" "pnut-ts"; then exit 2; fi
+        stale_retries=$((stale_retries+1))
+    fi
+
     if [[ $rc -ne 0 ]] || ! grep -q "Wrote " <<<"$out"; then
         fail=$((fail+1)); failed+="  $b"$'\n'
         printf 'FAIL  %s\n' "$b"
@@ -74,6 +98,9 @@ done
 
 echo ""
 echo "TOTAL pass=$pass fail=$fail"
+# Reported, never hidden: a cache that goes stale often enough to notice is a fact about the
+# toolchain worth seeing accumulate, even when the retry rescues the build.
+[[ $stale_retries -gt 0 ]] && echo "      ($stale_retries stale-cache retry/retries -- see the CACHE lines above)"
 if [[ $fail -gt 0 ]]; then
     echo ""
     echo "Files that do not compile:"
