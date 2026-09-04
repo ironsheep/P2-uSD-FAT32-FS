@@ -1194,6 +1194,18 @@ CON ' ---- Capture control block, shared with the capture cog ----
     STAGE_REDUCED   = 5                         ' event reduction complete
     STAGE_NO_BUSY   = 6                         ' -D ARM_AT_BUSY_RELEASE: no busy hold was ever seen
 
+    ' Milestones for mark(). Ascending in execution order, so the last one in a truncated
+    ' transcript is the phase that did not return. See mark() for why they are numbers.
+    MK_SELFTEST_OK  = 10                        ' reducer + launch-delay self-tests passed
+    MK_CARD_UP      = 11                        ' initCardOnly returned
+    MK_WARMUP_DONE  = 12                        ' the discarded first read returned
+    MK_PATTERN_OK   = 13                        ' preparePattern returned
+    MK_ARMED        = 14                        ' capture cog launched
+    MK_TRIGGERED    = 15                        ' capture cog released
+    MK_TXN_DONE     = 16                        ' the captured read/write call RETURNED
+    MK_CAP_DONE     = 17                        ' waitCapture returned
+    MK_EXPORT_OPEN  = 18                        ' about to emit [[CAP-BEGIN]]
+
     ' *** THE BUSY DETECTOR'S TWO CONSTANTS, AND THE SEPARATION THAT JUSTIFIES THEM. ***
     ' The card signals programming busy by HOLDING MISO LOW, and the arm has to tell that hold
     ' apart from an ordinary run of zero bits in traffic. The two are not close together:
@@ -1797,6 +1809,7 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
         debug(zstr_(@pz188))
         finish()
         return
+    mark(MK_SELFTEST_OK)
 
     ' *** THE HARNESS IS NO LONGER CHECKED HERE, AND THAT IS THE POINT. ***
     ' A DC continuity test needs to drive the wires, and driving them properly -- P58
@@ -1817,6 +1830,7 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     ' *** RECORD THAT THE CARD IS OPEN, AND ONLY HERE. *** finish() unmounts only if this is
     ' set, so the no-card arms end without touching a card API. See cardOpened's DAT comment.
     cardOpened := TRUE
+    mark(MK_CARD_UP)
 
     if FSPI_TARGET <> FSPI_UNCHANGED
         spiHz := sd.setSPISpeed(FSPI_TARGET)
@@ -1845,10 +1859,12 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     ' 754 us moments later, ~26x its own next read -- and a window anchored on it lands in
     ' dead air. One discarded read removes the asymmetry.
     warmUpRead()
+    mark(MK_WARMUP_DONE)
 
     if not preparePattern()
         finish()
         return
+    mark(MK_PATTERN_OK)
 
     ' ---- capture around one ordinary driver transaction ---------------------------------
     bytefill(@capBuf, CAP_SENTINEL, CAP_BUF_BYTES)
@@ -1858,7 +1874,9 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     if capCog == 0
         finish()
         return
+    mark(MK_ARMED)
     triggerCapture()
+    mark(MK_TRIGGERED)
 
     rdT0 := GETCT()
 #ifdef WRITE_CAPTURE
@@ -1867,8 +1885,10 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     status := sd.readSectorRaw(PROBE_SECTOR, @secBuf)
 #endif
     rdT1 := GETCT()
+    mark(MK_TXN_DONE)
 
     capOk := waitCapture(CAP_WAIT_MS)
+    mark(MK_CAP_DONE)
     if not capOk
         reportStageStall()
 
@@ -1997,9 +2017,35 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     ' optional report region and reaches the export having printed far less. If the export then
     ' runs further, the limit is cumulative; if it stalls at line 13 again, it is not, and the
     ' pre-export output is exonerated.
+    mark(MK_EXPORT_OPEN)
     exportCapture(@capBuf, capSamples(), halfPeriod, sd.getSPIFrequency())
 #endif
     finish()
+
+
+PRI mark(stage)
+' One numbered milestone. ONE DEBUG RECORD FOR ALL OF THEM, and that is the whole design.
+'
+' *** WHY THIS EXISTS. *** ROUND 58 and ROUND 60 both ended in silence, and the two silences
+' are not the same thing. cogcwd's was DIAGNOSED -- it has a monitor cog, so the transcript
+' named the wedged caller, its command and its sequence. This vehicle has NO monitor: it is a
+' single cog doing the work, so when it stops the transcript simply ends and every phase
+' before the last printed line is equally suspect. ROUND 58 stopped after [[CAP-BEGIN]] with
+' no [[CAP-H]]; the ~8 things between those two lines were all candidates and nothing could
+' separate them.
+'
+' A marker per milestone separates them. The LAST MARK IN A TRUNCATED LOG NAMES THE PHASE
+' THAT DID NOT RETURN -- which, given WAITXFI is the only unbounded wait in the driver, is
+' the difference between "the card never came up" and "the streamer never finished".
+'
+' *** THE DEBUG BUDGET IS WHY IT IS A NUMBER AND NOT A NAME. *** The write+export arm sits at
+' 11_385 bytes with 33 records of headroom against the 255 limit; a named marker per phase
+' would spend a dozen of them. One record with a number spends ONE, whatever the count.
+' The numbers are named in the MK_* constants, which cost nothing at run time.
+'
+' @param stage - one of the MK_* constants
+
+    debug("  [mark] ", udec_(stage))
 
 
 PRI declareBuild()

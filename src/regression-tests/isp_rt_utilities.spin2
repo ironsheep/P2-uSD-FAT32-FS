@@ -84,6 +84,12 @@ CON
   ' A hung suite reports its stack without anyone having predicted how long it would hang.
   SUITE_TIMEOUT_MS   = 600_000
 
+  ' Consecutive UNCHANGED observer ticks before the wedge is declared. At PROGRESS_MS = 5_000
+  ' that is 60 s of a completely motionless mailbox AND stack depth. Deliberately well past
+  ' any single driver command: the write busy ceiling is 1 s, the read token wait is the
+  ' CSD-derived read timeout, and ACMD41 is 2 s -- so no ONE command can hold this pinned.
+  WEDGE_TICKS        = 12
+
   ' Mirrors micro_sd_fat32_fs.reportStackDepth()'s "this build cannot answer" return.
   ' Kept as a named constant rather than a bare -2 so the two files can be grepped together.
   NO_STACK_INSTRUMENTATION = -2
@@ -138,6 +144,18 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
   watchedStack      LONG    0            ' Base of the launched suite cog's stack, 0 = none registered
   watchedLongs      LONG    0            ' Its length in longs
   watchedMailbox    LONG    0            ' Driver's in-flight triple (cog, cmd, seq), 0 = not registered
+
+  ' *** WEDGE DECLARATION -- state for saying it ONCE. ***
+  ' ROUND 60 produced 120 IDENTICAL mailbox lines across 600 s. The diagnosis was in the
+  ' second tick; the other 119 lines were the same sentence repeated, and a reader has to
+  ' scroll all of them to be sure nothing changed. These carry the previous reading so the
+  ' observer can say "this has not moved for N ticks" once, in one line, and then stay quiet.
+  wedgeCog          LONG    -1           ' cog id from the previous tick, -1 = none seen yet
+  wedgeCmd          LONG    -1           ' command from the previous tick
+  wedgeSeq          LONG    -1           ' sequence from the previous tick
+  wedgeDepth        LONG    -1           ' suite-cog stack depth from the previous tick
+  wedgeTicks        LONG    0            ' consecutive ticks with ALL FOUR unchanged
+  wedgeSaid         LONG    0            ' non-zero once the declaration has been printed
 
 DAT { card profile cache - populated by cacheCardProfile() }
 
@@ -1080,10 +1098,55 @@ PRI reportMailboxTick()
         debug("  MAILBOX: NOT ARMED -- no SD_INCLUDE_MAILBOX_CHECK, or this suite never registered")
         return
 
+    declareWedgeIfPinned()
+
     if LONG[watchedMailbox][0] < 0
         debug("  MAILBOX: idle (no caller waiting)")
     else
         debug("  MAILBOX: cog ", udec_(LONG[watchedMailbox][0]), " waiting on cmd ", udec_(LONG[watchedMailbox][1]), " seq ", udec_(LONG[watchedMailbox][2]))
+
+PRI declareWedgeIfPinned() | cogNow, cmdNow, seqNow, depthNow
+' Say ONCE, out loud, that nothing has moved -- rather than leaving it to be inferred from
+' a hundred identical lines.
+'
+' *** WHY A COUNT AND NOT A CLOCK. *** ROUND 57 saw the sequence PINNED across two ticks and
+' it was NOT a wedge: one driver command (the mount) simply took longer than the 5 s tick,
+' and the suite advanced afterwards. So two identical readings prove nothing, and the
+' pre-registered "pinned = wedge" rule needed exactly that qualification. WEDGE_TICKS is set
+' well past any single command's plausible duration.
+'
+' *** AND WHY IT DOES NOT STOP THE RUN. *** A suite that legitimately spends minutes inside
+' one command -- format is the obvious one -- would be killed by an early-out keyed on this,
+' and a watchdog that ends a healthy run is worse than a long wait. This DECLARES and keeps
+' going; SUITE_TIMEOUT_MS still owns the ending. Answering the bench's ROUND 60 question 3:
+' the watchdog is not what should be shortened, the DIAGNOSIS is.
+'
+' All four fields have to be unchanged. The sequence alone is not enough: a caller can sit on
+' one command while the suite cog moves through its own work, and depth is what sees that.
+
+    cogNow   := LONG[watchedMailbox][0]
+    cmdNow   := LONG[watchedMailbox][1]
+    seqNow   := LONG[watchedMailbox][2]
+    depthNow := (watchedStack <> 0) ? stk.getStackDepth(watchedStack, watchedLongs) : -1
+
+    if cogNow == wedgeCog and cmdNow == wedgeCmd and seqNow == wedgeSeq and depthNow == wedgeDepth
+        wedgeTicks++
+    else
+        wedgeTicks := 0
+        wedgeSaid  := 0                                 ' it moved -- a later pin is a NEW finding
+    wedgeCog   := cogNow
+    wedgeCmd   := cmdNow
+    wedgeSeq   := seqNow
+    wedgeDepth := depthNow
+
+    ' A caller id of -1 means nobody is waiting, which is the idle state and not a wedge
+    ' however long it persists.
+    if cogNow >= 0 and wedgeTicks >= WEDGE_TICKS and wedgeSaid == 0
+        wedgeSaid := 1
+        debug("  *** WEDGE: cog ", udec_(cogNow), " has been on cmd ", udec_(cmdNow), ...
+              " seq ", udec_(seqNow), " with stack depth ", sdec_(depthNow), ...
+              " for ", udec_(wedgeTicks * PROGRESS_MS / 1000), " s and nothing has moved. ***")
+        debug("  *** The caller published that command and slept. The worker never answered.")
 
 PRI guardText(pStack, nStackLongs) : pText
 ' Whether the suite cog's stack guard is still intact, as a word for the tick line.
