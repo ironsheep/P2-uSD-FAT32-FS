@@ -1,15 +1,32 @@
 # Conditional-compile tier reshape — specification
 
-**Status: IN EXECUTION, 2026-09-04. THREE OF SIX MOVES LANDED.**
+**Status: IN EXECUTION, 2026-09-04. FIVE OF SIX MOVES LANDED.**
 
 | move | state | commit |
 |---|---|---|
 | §3 `ALL` stops implying `TEST_HOOKS`; `SD_INCLUDE_HEALTH` minted | ✅ done | `f51d415` |
 | §4.1 21 getters DEBUG->HEALTH, `debugOnClockChange`->INSTRUMENT, write sites follow | ✅ done | `d2d8d4b` |
 | §5 storage follows its tier (32 declarations) | ✅ done | `57f4b14` |
-| §4.2 the two derivations | ⬜ **NEXT -- the contract's teeth** | |
-| §4.5 four over-declared shipped utilities, ONE coupled edit | ⬜ | |
-| §6.3 `check_instrumentation` rule 2b, and rule 5's false negative | ⬜ | |
+| §4.2 the two derivations | ✅ done | `a02f081` |
+| §4.5 the over-declared shipped utilities, ONE coupled edit | ✅ done | see below |
+| §6.3 `check_instrumentation` rule 2b, and rule 5's false negative | ⬜ **NEXT -- the last move** | |
+
+⛔⛔ **§4.5 CORRECTED ITSELF ON CONTACT WITH THE COMPILER, AND THE CORRECTION IS THE FINDING.**
+The table below said `SD_demo_shell` should export `ASYNC RAW REGISTERS DEFRAG`, and the mirror
+rule said sibling declarations must resolve to the same override set. Built, that shell failed at
+`isp_format_utility:862` on `sd.getWriteDiag()` -- a HEALTH getter, called from a child that
+exports HEALTH **itself**. So the real rule is not symmetry between siblings:
+
+> **A child object's own `#pragma exportdef` does NOT reach the shared driver image. Only the
+> TOP-LEVEL file's set is built, so the top-level must export the UNION of everything its whole
+> subtree calls -- not merely what that file calls itself.**
+
+Measured 2026-09-04 on pnut-ts v1.55.5. It follows from [[reference_pnut_ts_preprocessor_gotchas]]
+item 5 -- `exportdef` pushes symbols *down* only -- but the consequence for a diamond had never
+been stated. `SD_demo_shell` therefore ships `ASYNC RAW REGISTERS DEFRAG HEALTH`; the union is
+recorded in a comment at the declaration site so the next reader does not re-derive it from a
+build failure. ⭐ The gate is false-negative-free here: the compiler cannot miss an under-declared
+top-level, because the call it cannot resolve is a hard error.
 
 ⭐ **A design addition not in the original spec, made during §4.1 and load-bearing:**
 **`SD_INCLUDE_DEBUG` now implies `SD_INCLUDE_HEALTH`.** The tiers nest -- HEALTH is what a
