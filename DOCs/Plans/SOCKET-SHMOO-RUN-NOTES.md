@@ -28215,3 +28215,113 @@ card. LED DIP switch remains OFF; P61→P57 remains `unknown:` and permanently s
 3. ⭐ **The 600 s watchdog worked and is the most valuable instrument added this campaign** — it
    converted an untimed hang into a bounded, named observation. **Should it be shorter?** Ten minutes
    of bench time bought one data point; the pin was stable from the second tick onward.
+
+---
+
+# ROUND 61 — session 143, bench. ⭐⭐⭐ **THE FIRST COMPLETE CAPTURE THIS CAMPAIGN HAS EVER EXPORTED — AND THE WEDGE REPRODUCES BYTE FOR BYTE.**
+
+Card `$0000_0F14` EDGE, SHA `1e7b78e`, driver unmoved `96345a7`.
+
+## 1. ⭐⭐⭐ RUN 1 — THE CAPTURE COMPLETED. **ALL NINE MARKS.**
+
+`[mark] 10 11 12 13 14 15 16 17 18` — **every one present**, `exit 0`, and:
+
+| | value |
+|---|---|
+| `[[CAP-D]]` records | ⭐ **2390 of 2390** |
+| `[[CAP-END]]` | **present** |
+| sanitized / non-ASCII | **0 / 0** |
+| extracted `.cap` | ⭐ **229 376 bytes, crc32 `B98C9429`** |
+
+⭐ **Last mark reported even though the run succeeded**, per the sheet — `[mark] 18`. Three previous
+attempts died at record 886, at `CAP-BEGIN`, and before arming; **this one exported the whole
+window.** The marks were not needed to find a stopping point, which is itself the answer to "where
+does it stop": **nowhere, this time.**
+
+## 2. ⛔ BUT W13 STILL HAS NO READING — AND THE CAPTURE IS NOT WHY
+
+`cap_measure` reports **`no data in this capture` on all 26 rows**, W13 included. ⛔ **That is not a
+capture failure.** `cap_decode` reads the same file without complaint:
+
+```
+229376 samples, sysclk 350000000, hp 7, channels MISO=b2 MOSI=b3 CS=b4 SCK=b5
+
+envelope CS 0..3961      13 clocks   kind=unknown
+    PARSE FAILURE: CS envelope is partial -- the capture window cut it off at sample 0
+envelope CS 7905..30225  112 clocks  kind=other
+    command   CMD13  crc7_ok=yes  crc7_seen=13  frame=4d000000000d
+    response  r1=0
+```
+
+⭐⭐ **W13's events are IN the artifact.** W13 is defined over *last SCK rise → CS rise* and *that CS
+rise → next CS fall*. **The CS rise is at sample 3961 and the next CS fall is at 7905** — 3944
+samples apart, ≈11.3 µs at 350 MHz. What blocks the row is that **`cap_measure` discards envelope 1
+as unparseable**, and it is unparseable *by construction*: opening on the busy release necessarily
+starts **inside** a transaction rather than at its CS fall, so the envelope has no beginning and its
+clock count is not a multiple of 8.
+
+**The geometry argument is now demonstrated from both sides on silicon:**
+
+| capture | envelopes | shape |
+|---|---|---|
+| 2026-09-01, fall-armed | **1** | `CS 0..(open)`, 4776 clocks, `kind=write` — **never closes**, so no CS rise: W13 unreachable |
+| **this run, busy-release-armed** | **2** | a **partial** tail with the CS rise at 3961, then a complete CMD13 envelope |
+
+⛔ **The bench is not proposing the fix.** The measurement layer wants whole transactions and this arm
+produces a deliberate fragment; reconciling those is a tool decision.
+
+## 3. ⭐⭐ RUN 2 — THE WEDGE REPRODUCES, IDENTICALLY, AND THE NEW OBSERVER NAMED IT IN 60 SECONDS
+
+```
+*** WEDGE: cog 1 has been on cmd 1 seq 1 with stack depth 50 for 60 s and nothing has moved. ***
+```
+
+Printed at **65 s in**, against the 600 s it took to say the same thing last crossing.
+
+| | crossing 9 (ROUND 60) | **RUN 2** |
+|---|---|---|
+| mailbox ticks | 120 × `cog 1 waiting on cmd 1 seq 1` + 1 idle | ⭐ **identical** |
+| depth values seen | `2`, `50` | ⭐ **identical** |
+| largest internal gap | 5.0 s | ⭐ **5.0 s** |
+| worker cog `Cog2` | launched | ⭐ **launched** |
+| corruption | none | ⭐ **none** |
+| watchdog | 600 014 ms | 600 021 ms |
+| silence after last line | 898.6 s | **898.6 s** |
+
+**n is now 2, and the two runs are indistinguishable.**
+
+### ⚠ BUT THE PRE-REGISTERED INFERENCE IS WEAKER THAN IT READS, AND I HAVE TO SAY SO
+
+The sheet pre-registered: *"wedges again on cmd 1 seq 1 ⇒ mount is implicated specifically; a
+different cmd/seq ⇒ mount was merely FIRST."* ⛔ **Those two outcomes are not separable by this
+experiment.** `mount()` **is** the first driver command this suite issues, so `seq 1` and "mount"
+are the same event — a run that wedges before doing anything else can only ever report `seq 1`.
+**Two observations of "wedged at the first command" cannot distinguish "mount is special" from
+"first is special."**
+
+⭐ **What would separate them:** a run that gets *past* mount and wedges on a later command. Until
+one exists, the honest statement is **"the wedge lands on the first driver command, 2 for 2"** — not
+"mount is implicated specifically."
+
+⚠ **And one qualification to my own ROUND 60 wording:** the 898.6 s silence is **identical in both
+runs because it is the ceiling remainder** (1500 s minus the 600 s watchdog and startup), not a
+measured property of the failure. The measured facts are that output **never resumed** and that the
+floor on "indefinite" is ~15 minutes. The *number* is set by the ceiling.
+
+## 4. RIG AND CARD
+
+⚠ **RUN 1 wrote** — position-stamped sector to LBA 100000 — and it **completed**, so ⭐ **the on-disk
+stamp is NOW THIS RUN'S VINTAGE (2026-09-03/04), superseding ROUND 56's.** Anything cross-checking
+captures by stamp vintage must use this. Card `$0000_0F14` EDGE, healthy. Board POWERED, ~7 h into
+the 21:58:18Z cycle and still producing clean 121-tick runs. **No format performed all session.**
+Nothing physical changed; LED switch OFF, P61→P57 `unknown:`, heartbeat disabled.
+
+## 5. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. ⭐⭐ **`cap_measure` refuses a partial envelope that contains the very events W13 is defined over.**
+   The samples are there (CS rise 3961, next CS fall 7905). Whether the measurement layer should
+   accept a fragment, or the arm should open earlier, is yours.
+2. ⭐⭐ **To separate "mount" from "first", a run must get past mount.** The bench has no way to
+   arrange that from the outside and is not nominating one.
+3. ⭐ **The 60 s wedge line is the right instrument** — it said in 65 s what took 600 s before. The run
+   still costs 600 s because the watchdog is deliberately unchanged, which the bench agrees with.
