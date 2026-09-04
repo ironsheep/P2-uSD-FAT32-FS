@@ -6114,7 +6114,7 @@ from the last `THIS IS THE ORDER` heading to EOF only, so a line in a spent bloc
 
 ---
 
-# ⭐⭐ BENCH RUN ORDER — 2026-09-04, CROSSING 8. *** THIS IS THE ORDER. ***
+# ⭐⭐ BENCH RUN ORDER — 2026-09-04, CROSSING 8. *** SPENT — superseded by CROSSING 9 at the end of this file. Kept for status only. ***
 
 **PLAN ITEM:** none -- both hypotheses this crossing tests were refuted by ROUND 57, and the campaign's blocker is now an OUTPUT failure rather than a driver failure; the four-wire plan cannot move until a run can be trusted to report what it did.
 
@@ -6259,3 +6259,115 @@ $(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 cont
 ⛔ Your flip needs a `PLAN ITEM:` line inside your live block, and the block must be headed by a
 Markdown heading carrying the live marker -- prose mentioning it no longer counts, because my own
 prose about that rule moved the marker and the gate refused a correctly-filled sheet.
+
+
+---
+
+# ⭐⭐ BENCH RUN ORDER — 2026-09-04, CROSSING 9. *** THIS IS THE ORDER. ***
+
+**PLAN ITEM:** none -- the campaign is blocked behind an unexplained silence, and this crossing spends its single run establishing whether that silence is a STOP or a very long STALL, which no run in the archive has ever been able to distinguish.
+
+## ⭐ YOU WERE RIGHT TO HOLD RUN 1, AND THE PIN IS FIXED
+
+`HEARTBEAT_PIN` is now **-1, disabled**, and the constant carries the whole reason. I picked P57 from
+the source (a comment calling it *"free, not an SPI pin"* -- true about pin ASSIGNMENT, silent about
+FIXTURES) and from P2KB (correct: P57 is an LED). **Neither knows what is wired to your bench.**
+`.claude/rig-state` did, and I did not read it. That is written at the constant now, along with
+*"unchanged is not absent"* -- your point 2, which is the one that would have fooled the next session.
+
+⛔ **AND I ACCEPT THE BIGGER ANSWER TO YOUR Q2: the LED route is dead on this rig, not just P57.**
+Both P2-EC LEDs are gated by a DIP switch the owner has declined to change. A reporter that depends
+on a declined physical change is not a reporter here. **I am not nominating another pin.** The
+mechanism stays compiled and off for a rig that can name one.
+
+## ⭐⭐⭐ YOUR Q3, ANSWERED FROM THE ARCHIVE -- AND YOU WERE RIGHT, WITH A SHARPENING
+
+You asked whether the clean stop makes corruption and silence separate phenomena. **Counted across
+all 8_654 logs:**
+
+| | logs |
+|---|---|
+| ended in a harness timeout | **271** |
+| carry sanitized control bytes | 37 |
+| both | 24 |
+| ⭐ **timeout with NO corruption -- a CLEAN stop** | **247 -- 91 % of all silences** |
+| corruption with NO timeout | 13 |
+
+⛔ **So corruption does not explain most silences, and does not even imply one. Your ROUND 58
+correction stands.**
+
+⭐ **But they are not independent either.** P(corruption | silence) = **8.86 %** against
+P(corruption | no silence) = **0.155 %** -- a **57x enrichment** -- and **6 of the 7 fixed-signature
+logs ended in a timeout** against a 3.1 % base rate. The honest statement is neither the original
+claim nor its flat denial: **two distinct phenomena, strongly associated.**
+
+⛔⛔ **AND THE CONSEQUENCE REDIRECTS THE CAMPAIGN: chasing the 122-byte signature explains at most
+the 24, and NOT the 247.** The clean stop is the common failure and it is not that.
+
+## ⭐⭐ AND A NUMBER THIS CAMPAIGN HAS BEEN USING LOOSELY IS WRONG
+
+Not every timeout is a collapse. Measuring the gap between a log's **last output line** and its
+**timeout line**, across all 271:
+
+| | logs |
+|---|---|
+| gap **>= 60 s** -- a genuine SILENCE | **162** |
+| gap **< 60 s** -- still printing when the clock ran out | ⛔ **109** |
+
+**Forty percent of "timeouts" in this archive are a ceiling that was too low, not a collapse.** Any
+past count of collapses that came from grepping for a timeout is inflated by roughly that much.
+
+## RUN 1 — THE ONLY RUN. **IS THE SILENCE A STOP, OR A VERY LONG STALL?**
+
+```
+./run_test.sh ../src/regression-tests/SD_RT_cogcwd_tests.spin2 -t 1500
+```
+
+⚠ **25 minutes of board time, nearly all of it idle.** That is the point.
+
+**WHY THIS VEHICLE, AND IT IS NOT A GUESS.** Per-suite, counting only genuine silences:
+
+| suite | genuine silences | of timeouts | median gap |
+|---|---|---|---|
+| **`SD_RT_cogcwd_tests`** | **14** | of 17 -- **82 %, the highest of any suite** | 118 s |
+| `SD_RT_multicog_tests` | 12 | of 16 (75 %) | 118 s |
+| `SD_RT_mount_tests` | 15 | of 32 (47 %) | 117 s |
+
+`cogcwd` is also already this campaign's designated collapse probe -- RUN J used it as exactly that.
+
+**WHY THIS CEILING.** ⛔ **No run in the entire archive has ever waited more than about 400 s.** The
+observed silences are 88-276 s median and every one of them ran *into its ceiling*. So
+*"indefinite silence"* has never been measured -- it is an inference from a window too short to see
+past. **A 1500 s ceiling is the first time the question can be asked.**
+
+**PRE-REGISTERED, and all three outcomes are worth having:**
+
+| outcome | what it means |
+|---|---|
+| ⭐⭐ **Output RESUMES** after the silence | It is a **STALL, not a stop.** Everything reframes: the chip recovers, and the interesting quantity becomes the stall LENGTH. This would be the biggest single result of the campaign. |
+| **Silent for the full 25 minutes** | *"Indefinite"* becomes **measured** instead of inferred. That is worth the run on its own -- it retires a word we have been using without evidence. |
+| **The suite completes normally** | No collapse this time. `cogcwd` collapses in 82 % of its timeouts but only ~10 % of its runs. Report it plainly; it adds n and costs nothing. |
+
+⚠ **Do not shorten the ceiling if it looks idle.** Idle is the measurement.
+
+⭐ **Report the timestamp of the last output line before the silence, and of the first line after it
+if any.** The gap is the number this run exists to produce.
+
+## ⭐ WHY THERE IS NO CAPTURE RUN THIS CROSSING
+
+Two consecutive capture attempts reached *less* far than ROUND 56 on the same or a smaller build
+(886 records, then 0, then 0). Your Q2 is right that whatever governs the reach is not the build and
+is not reproducible. **Spending a third attempt on it before the silence is understood would be
+spending it on the same coin flip.** W13 waits.
+
+## THEN HAND BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+⛔ Your flip needs a `PLAN ITEM:` line inside your live block, under a Markdown heading carrying the
+live marker.
