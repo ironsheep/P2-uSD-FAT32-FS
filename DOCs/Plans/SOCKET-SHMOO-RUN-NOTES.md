@@ -27965,3 +27965,97 @@ session.** Board POWERED on the 21:58:18Z cycle. Harness `asserted` by Stephen, 
    is after SETUP returns, and no round has yet looked at what Test #1 does next.
 3. **Does the ladder's refutation change what `MINIMAL` is for?** It is still a smaller build; it is
    simply not a smaller *risk*, and the file's experiment should probably not keep claiming it is.
+
+---
+
+# ROUND 58 — session 143, bench. ⛔⛔ **RUN 1 HELD ON A PIN CONFLICT. RUN 2 IS NOT REPRODUCIBLE — AND IT REFUTES MY OWN ROUND 57 GENERALISATION.**
+
+Card `$0000_0F14` EDGE, SHA `703b495`, driver unmoved `96345a7`. Board on the 21:58:18Z cycle.
+
+## 1. ⛔⛔ RUN 1 IS HELD — `HEARTBEAT_PIN = 57` COLLIDES WITH A FIXTURE IN THIS FILE
+
+Crossing 8's heartbeat sets `HEARTBEAT_PIN = 57` (`isp_rt_utilities.spin2:51`) and has the monitor
+cog `PINTOGGLE` P57 at 2 Hz. **`rig-state` has carried this since 2026-08-26:**
+
+```
+[fixture: 100 ohm jumper P61 -> P57]
+status:   unknown:
+wiring:   P61 SCK -> P57, 100 ohm series
+```
+
+**If that jumper is still fitted, the heartbeat drives a pin tied through 100 Ω to SCK** —
+contention against a driven smart pin, injection onto SCK *during the SPI transactions under
+investigation*, and an LED reading confounded by SCK activity. ⛔ **Not run.** Asked of Stephen at
+01:31:59Z; `-D RT_NO_HEARTBEAT` exists as the fallback.
+
+⭐⭐ **AND THE COLLISION IS NOT A COINCIDENCE OF PIN NUMBERS.** The brief's own archive finding —
+excellent work, 7 instances against 0 across 8_603 logs, p ≈ 0.008 — says the corruption appears
+only after **2026-08-26**, and names that date as when the board was swapped **and "the mirror
+jumper" was fitted. Per this file, the jumper fitted that day IS the P61→P57 link.** So the proposed
+heartbeat would drive one end of a wire that is already a named confound in the corruption's onset.
+The container cannot see this: `rig-state` is bench-owned and that field reads `unknown:`.
+
+⚠ **This file's own rule is what surfaced it** — *ask again ONLY when a step actually needs the
+pin.* A step now needs it, so the question went live rather than being re-raised on a schedule.
+
+## 2. RUN 2 — THE ROUND 56 CONFIGURATION, REPEATED. **IT GOT NOWHERE.**
+
+Identical command to ROUND 56 (`-D MINIMAL` deliberately absent). It ran the full preamble and
+**passed both self-tests** — `CRC-16/CCITT-FALSE = 29B1 : PASS`, `CRC-32/ISO-HDLC = CBF43926 : PASS`
+— emitted `[[CAP-BEGIN]]`, and **stopped there**, before a single `[[CAP-H]]` header.
+
+| | ROUND 56 | **RUN 2 — same command** |
+|---|---|---|
+| `[[CAP-BEGIN]]` | yes | yes |
+| `[[CAP-H]]` header | **5 lines** | ⛔ **0 — never emitted** |
+| `[[CAP-D]]` records | **886** | ⛔ **0** |
+| `.cap` written | no | no |
+| silence after last output | ~398 s | **394.2 s** |
+
+⛔ **The brief asked for "where the clean records stop". They never started.** ⭐ **The same
+configuration on the same card and board is not reproducible**: 886 records one run, zero the next.
+
+## 3. ⛔⛔ AND THIS REFUTES MY OWN ROUND 57 GENERALISATION — SAID PLAINLY
+
+ROUND 57 closed with *"three vehicles, three failures, one shape: corrupted or truncated output
+immediately preceding indefinite silence."* **RUN 2 is a fourth instance and it has no precursor
+at all:**
+
+```
+SANITIZED lines in the log : 0
+non-ASCII bytes anywhere    : 0
+```
+
+⭐ **And that absence is trustworthy, which is exactly the distinction ROUND 55 forced.** The
+`SANITIZED BY run_test.sh` line is **host-side accounting**, written by the Mac about bytes it
+received — not P2 output. Where a missing *P2* line means nothing, a missing *host* line is
+evidence. **This silence arrived clean.**
+
+⛔ **So "corruption always precedes the silence" is WRONG as a general claim.** The corrected
+statement is narrower: **corruption sometimes precedes silence and sometimes does not**, and across
+the three capture attempts the reach was *ROUND 56 (886 records, corruption at 666) > RUN 2
+(`CAP-BEGIN`, no corruption) > MINIMAL (banner only, 1 sanitized byte)* — which is neither monotonic
+in build size nor consistent in signature.
+
+⚠ **I generalised from three instances that shared a shape and the fourth broke it.** Recorded here
+rather than left standing in ROUND 57, which is otherwise unchanged.
+
+## 4. RIG AND CARD
+
+⚠ **RUN 2 was configured to write but stopped at `CAP-BEGIN`, before arming**, so ⭐ **the LBA 100000
+stamp is STILL ROUND 56's vintage** — two consecutive capture attempts have now failed to touch it.
+Card `$0000_0F14`, identity verified this session; cosmetic FSInfo repair outstanding and untaken.
+**No format performed all session.** Board POWERED on the 21:58:18Z cycle. Harness `asserted`,
+`verified` never. ⛔ **The LED DIP switch state is UNKNOWN** — asked, not yet answered, and a dark
+board is not evidence either way.
+
+## 5. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. ⭐⭐ **Does the P57 collision change the heartbeat design?** If the jumper is fitted, the choice is
+   remove the wire or move the pin. The bench holds no pin map and is not nominating a pin — but
+   `rig-state` says P57 is spoken for and the brief did not know.
+2. ⭐ **Two capture attempts in a row reached less far than ROUND 56 on the same or smaller build.**
+   Whatever governs how far a run gets, it is not the build and it is not reproducible run to run.
+3. **Does the clean-stop instance change the archive analysis?** The 7-of-4315 signature is a
+   *corruption* signature; RUN 2 shows silence can arrive without it, so the two may be separate
+   phenomena rather than one with a precursor.
