@@ -35,7 +35,7 @@ Automated regression test suite for the P2 SD Card Driver. All tests execute on 
 | **Error Handling Tests** | Error conditions, invalid handles, dir handle type mismatch, rename edge cases | 19 |
 | **Error Injection Tests** | Targeted fault injection: named-LBA read/write failure, nth-write failure, one-shot vs sticky, clean disarm; failure paths turned back on the driver (primitive reporting, Tier-1 corruption, search failure, short counts); background flush reporting (slow: waits out idle windows); sync/freeSpace/stop status propagation; directory-extend true error codes | 36 |
 | **CRC Validation Tests** | CRC error injection hooks, forced read/write CRC errors, hook state management, multi-block CRC mismatch reporting, register CRC validation and retry, init-time probe CRC, command CRC-7 published vectors, CMD59 command-CRC probe (both limbs) and the public enable | 20 |
-| **Recovery Tests** | Recovery after read/write errors, CRC counter verification, remount recovery, handle isolation | 7 |
+| **Recovery Tests** | Recovery after read/write errors, CRC counter verification, remount recovery, handle isolation, bounded-WAITXFI timeout, CMD0 $00 presence | 9 |
 | **FIFO Tests** | String FIFO (isp_string_fifo) inter-cog communication | 21 |
 | **Cog CWD Tests** | Per-cog working directory isolation, multi-cog CWD independence | 5 |
 | **Stress Tests** | Concurrent reader/writer integrity, rapid open/close under contention | 4 |

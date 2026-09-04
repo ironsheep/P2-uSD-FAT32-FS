@@ -404,6 +404,26 @@ CON ' card WARNING flags -- things that are WRONG or DEGRADED about this card
   ' Write busy ceiling, one value for every card class. See parseTimeouts() for why
   ' 1000 and not 250, 500 or 30_000; measured against a real card in session 79.
   WRITE_TIMEOUT_MS     = 1_000
+
+  ' Ceiling on ONE streamer burst for the bounded WAITXFI replacement, counted in POLL
+  ' ITERATIONS rather than sysclks -- and the unit is the design, not a detail.
+  '
+  ' A time-based bound needs GETCT plus a second scratch register and a signed comparison
+  ' that can wrap. *** INLINE PASM CAN ONLY REACH A METHOD'S FIRST 16 LONGS *** -- params,
+  ' result and locals, copied to $1E0..$1EF (Spin2 v51) -- and these four methods were
+  ' already at that ceiling; the first cut of this fix failed to compile for exactly that
+  ' reason. A DJNZ bound needs ONE register, cannot wrap, and takes no shared CT event
+  ' resource away from whatever else the cog is doing. The local lists below are ordered
+  ' so every name the PASM touches sits inside those 16.
+  '
+  ' The loop is POLLXFI + a not-taken branch + DJNZ, about 6 sysclks a pass, so this is
+  ' roughly 96 million sysclks -- about 0.27 s at 350 MHz. A 512-byte burst is 8_192 SCK
+  ' transitions costing 8_192 * hp sysclks: about 57_000 at the production hp=7, and about
+  ' 8.2 million even at an absurd hp of 1_000. The bound is over ten times the slowest
+  ' burst this driver can legitimately issue.
+  '
+  ' It is a LAST RESORT, not a performance knob: reaching it means the streamer stopped.
+  XFI_POLL_LIMIT       = 16_000_000
   ' The largest sysclk count a signed LONG can carry. GETCT()'s counter wraps every
   ' 2^32 sysclks, but the difference is STORED signed, so 2^31 is the honest ceiling.
   ' Divided by (clkfreq / 1000) it gives the longest interval GETCT can report in ms
@@ -1358,7 +1378,14 @@ DAT  ' ---- Singleton Control ----
 #ifdef SD_INCLUDE_MAILBOX_CHECK
         test_force_mailbox_skew                 BYTE    0                        ' Flag: make the worker echo a sequence that is not the one it latched, ONCE (one-shot; self-disarming)
 #endif
-        test_force_fc_fat_sector                LONG    -1                       ' Force the ABSOLUTE LBA freeClusterChain()'s next mid-walk FAT1/FAT2 sector write targets, substituted right where the write's own sector is computed from the chain-walked cluster (one-shot; -1 = disarmed) -- guard 1, filesystem tier
+        test_force_fc_fat_sector                LONG    -1
+        ' *** THE DISCRIMINATOR FOR THE BOUNDED WAITXFI. ***
+        ' SCK transitions WITHHELD from the next streamer burst. The streamer is armed to
+        ' move 512 bytes and the clock pin is then told to produce fewer edges than that
+        ' needs, so the streamer can NEVER finish. It reproduces the CAUSE rather than
+        ' simulating the symptom, and it touches nothing in the timeout path -- so a bound
+        ' that is inverted, dead, or never read still fails the test. One-shot.
+        test_force_short_clock                  LONG    0                        ' 0 = disarmed                       ' Force the ABSOLUTE LBA freeClusterChain()'s next mid-walk FAT1/FAT2 sector write targets, substituted right where the write's own sector is computed from the chain-walked cluster (one-shot; -1 = disarmed) -- guard 1, filesystem tier
 #endif
 
         ' BUFFERS (must be in DAT for worker cog access)
@@ -4587,6 +4614,31 @@ PUB debugForceCMD13Response(r1Value, statusValue, count)
   test_force_cmd13_count := count #> 0
 
 
+PUB setTestForceShortClock(transitions)
+'' TEST HOOK: withhold `transitions` SCK edges from the next streamer burst.
+''
+'' *** THIS PROVES THE BOUNDED WAITXFI BY REPRODUCING ITS CAUSE. ***
+'' The streamer is armed to move 512 bytes; the SCK smart pin is then told to produce
+'' FEWER edges than that needs, so the streamer runs out of clocks and never raises its
+'' finished flag. That is the real mechanism behind the wedge measured on 2026-09-04 --
+'' a caller asleep in WAITATN on CMD_MOUNT for 600 s, on two separate runs -- rather than
+'' a simulation of its symptom.
+''
+'' Nothing in this hook touches the timeout logic itself, so a bound that is inverted,
+'' dead, or never read by the Spin2 above still fails the test.
+''
+'' BEFORE the fix this call would HANG THE WORKER COG FOREVER, and with it every caller.
+'' AFTER it, the burst is abandoned inside XFI_POLL_LIMIT, the streamer is XSTOPped, the
+'' clock pin is reset with DIRL, and the caller is told E_TIMEOUT.
+''
+'' One-shot: it disarms itself as it fires, so a suite can arm it, observe the timeout,
+'' and then immediately prove the bus still works -- which is the limb that shows the
+'' teardown left something usable behind.
+''
+'' @param transitions - edges to withhold; any value >= 1 starves the burst. 0 disarms.
+
+  test_force_short_clock := (transitions > 0) ? transitions : 0
+
 PUB setTestForceRegisterCrcError(count)
 '' Corrupt the CRC received with the next `count` register reads - CSD (CMD9),
 '' CID (CMD10), the CMD6 switch-function status, SCR (ACMD51) and SD Status.
@@ -4855,6 +4907,7 @@ PUB clearTestErrors()
   test_force_mailbox_skew := 0
 #endif
   test_force_fc_fat_sector := -1
+  test_force_short_clock := 0
 
 #endif                                                  ' SD_INCLUDE_TEST_HOOKS (fault injection)
 
@@ -9969,7 +10022,21 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
   repeat CMD0_MAX_RETRIES                                                       '  try up to 5 times
     resp := cmd(CMD0, 0)
     DEBUG[CH_INIT]("    [initCard] CMD0 response: ", uhex_(resp))
-    if resp <> 0                                                                '  cmd() returns 0 on timeout
+    ' *** PRESENCE IS DECIDED ON WHETHER AN R1 ARRIVED, NOT ON WHAT IT SAID. ***
+    ' This tested `resp <> 0` until 2026-09-04, and cmd() returns 0 in TWO different
+    ' situations: it timed out with nothing on the wire, or a card answered R1 = $00.
+    ' Per the SD Physical Layer spec $00 is a perfectly legal R1 -- "no errors, not in
+    ' idle state" -- so a present, responding card was scored as an empty socket and the
+    ' caller was sent to check a socket that was fine. The retry loop could not rescue it:
+    ' got_response is only set here, and the loop quits on R1_IN_IDLE, so five $00 replies
+    ' left it false and fell into the no-card branch.
+    '
+    ' cmd_r1_ms is the discriminator the driver ALREADY HAS for exactly this. Its own DAT
+    ' comment calls it "LOAD-BEARING, not diagnostic ... the timeout-vs-R1-$00
+    ' discriminator", it is set to -1 ONLY on timeout, and readSector/readSectors/
+    ' writeSector/writeSectors/probeCmd23/fetchSCR/fetchSDStatus all consult it for this
+    ' same reason. initCard was the one place that did not.
+    if cmd_r1_ms >= 0                                                           '  an R1 ARRIVED (-1 means it never did)
       got_response := true
     if resp == R1_IN_IDLE
       quit
@@ -10415,7 +10482,7 @@ PRI testFailArmedFor(sector, direction) : armed
       test_fail_mode := TF_OFF
 #endif
 
-PRI readSector(sector, buf_type) : status | _sck, _miso, rxByte, loop_ctr, timeout, stream_mode, clk_count, xfrq, init_phase, p_buf, align_delay, p_cache, attempt, inject_fail, resp
+PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count, xfrq, init_phase, p_buf, align_delay, xfi_wait, xfi_late, rxByte, loop_ctr, timeout, p_cache, attempt, inject_fail, resp
 ' Read a sector into buffer using P2 streamer - hardware DMA for bulk 512-byte transfer.
 ' Reference: flash_loader.spin2 pattern for SPI reads
 '
@@ -10483,6 +10550,11 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, rxByte, loop_ctr, timeo
     _miso := miso
     stream_mode := STREAM_RX_BASE | (_miso << 17) | (SECTOR_SIZE * 8)           ' RX mode + MISO pin + bit count
     clk_count := SECTOR_SIZE * 8 * 2                                            ' 8192 clock transitions
+#ifdef SD_INCLUDE_TEST_HOOKS
+    if test_force_short_clock > 0
+      clk_count -= test_force_short_clock                                       '  starve the streamer: it can never finish
+      test_force_short_clock := 0                                               '  one-shot
+#endif
     xfrq := $4000_0000 / spi_period                                             ' One sample per full clock period
     if ($4000_0000 // spi_period) == 0                                          ' Exact division (power-of-2 hp)?
       xfrq -= 1                                                                 ' Match write-path NCO fix: ensure 1-cycle late rollover
@@ -10604,6 +10676,10 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, rxByte, loop_ctr, timeo
       ' DIRL+DRVL pair; WYPIN immediately follows DIRH with no instructions
       ' between, so Y is written 2 sysclks after DIR-rise (always less than
       ' hp=4 minimum) and the first SCK transition lands at tick hp.
+      ' The bounded-WAITXFI pair: cleared before every burst so a timeout can never be
+      ' inherited from an earlier one, and the limit is passed in as a register because
+      ' inline PASM cannot reach a CON directly.
+      xfi_late := 0
       ORG
               WRFAST    #0, p_buf                       ' Setup WRFAST to hub buffer (before DIR-rise)
               SETXFRQ   xfrq                            ' Set streamer NCO rate (before DIR-rise)
@@ -10612,8 +10688,43 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, rxByte, loop_ctr, timeo
               WYPIN     clk_count, _sck                 ' Y written 2 sysclks after DIRH (within first hp)
               WAITX     align_delay                     ' Wait to align streamer with first SCK rising edge
               XINIT     stream_mode, init_phase         ' Start streamer with phase offset
-              WAITXFI                                   ' Wait for streamer to complete
+              '  *** BOUNDED. WAITXFI HAS NO TIMEOUT AND THIS IS THE ONLY UNBOUNDED WAIT IN THE DRIVER. ***
+              '  Measured 2026-09-04 (bench ROUND 60/61, n=2): a caller sat in WAITATN on CMD_MOUNT for
+              '  600 s, twice, byte-for-byte the same -- worker cog launched, stack guard intact, zero
+              '  corruption, a healthy reporter throughout. Every SOFTWARE wait on that path is bounded
+              '  and returns a code (cmd() R1, ACMD41, the start-token wait, the CRC retries,
+              '  waitWriteBusy, the bit-banged REP). WAITXFI was neither, so if the SCK smart pin does
+              '  not deliver every transition WYPIN was told to produce -- or the streamer's count and
+              '  the pin's disagree by one -- the cog parks here forever, never writes pb_status and
+              '  never issues COGATN. A public mount() then halts its caller permanently.
+              '
+              '  POLLXFI is 2 clocks and clears the flag it reports, so a poll loop loses nothing a
+              '  WAITXFI would have seen. THE TEARDOWN MATTERS AS MUCH AS THE BOUND: a half-run
+              '  streamer left in place would corrupt the NEXT transfer, so XSTOP aborts it and DIRL
+              '  stops and resets the clock pin before the caller is told.
+              MOV       xfi_wait, ##XFI_POLL_LIMIT
+      .xfiwA  POLLXFI                         wc  '  C = streamer finished
+        if_c    JMP       #.xfidA
+              DJNZ      xfi_wait, #.xfiwA                '  bounded by COUNT: no GETCT, no wrap, no CT resource
+              XSTOP                                         '  abort the streamer -- never leave it half-run
+              DIRL      _sck                                '  stop and RESET the clock smart pin
+              MOV       xfi_late, #1                        '  read by Spin2 below
+      .xfidA
       END
+
+      ' *** A BOUNDED WAIT THAT NOBODY READS IS STILL A HANG, JUST A QUIETER ONE. ***
+      ' The streamer did not finish inside XFI_TIMEOUT_CLKS. XSTOP and DIRL have already
+      ' torn it down inside the PASM block, so the bus is safe to abandon; what is left is
+      ' to make sure the caller is TOLD rather than handed a buffer that was never filled.
+      if xfi_late
+        DEBUG[CH_RECOVER]("  [readSector] STREAMER TIMEOUT -- burst did not complete, torn down")
+        pinh(cs)                                              '  deselect: the transfer is abandoned
+        ' NOT retried. The CRC retry loop exists for a DATA error, where a re-read can
+        ' plausibly succeed. A streamer that never finished is a hardware-level
+        ' non-completion, and re-arming the same burst would risk another full ceiling
+        ' before answering. Bounded AND fast is the right default for a defect whose
+        ' signature was an unbounded hang; the caller can retry at its own level.
+        return E_TIMEOUT
 
       ' Re-enable MISO smart pin for CRC reads (sp_transfer_8 needs it)
       WRPIN(_miso, spi_rx_mode)                                                 ' P_SYNC_RX | B-input->SCK
@@ -10701,7 +10812,7 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, rxByte, loop_ctr, timeo
       LONG[p_cache] := sector
   ' else: cache hit - status stays 0 (success)
 
-PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_buf, stream_mode, clk_count, xfrq, init_phase, align_delay, resp, inject_fail, bUseCmd23
+PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_buf, stream_mode, clk_count, xfrq, init_phase, align_delay, xfi_wait, xfi_late, resp, inject_fail, bUseCmd23
 ' Read multiple consecutive sectors using CMD18 (READ_MULTIPLE_BLOCK).
 ' More efficient than individual readSector() calls because:
 ' - Only one CMD18 command instead of N CMD17 commands
@@ -10731,6 +10842,11 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
     _miso := miso
     stream_mode := STREAM_RX_BASE | (_miso << 17) | (SECTOR_SIZE * 8)           ' RX mode + MISO pin + 4096 bits
     clk_count := SECTOR_SIZE * 8 * 2                                            ' 8192 clock transitions
+#ifdef SD_INCLUDE_TEST_HOOKS
+    if test_force_short_clock > 0
+      clk_count -= test_force_short_clock                                       '  starve the streamer: it can never finish
+      test_force_short_clock := 0                                               '  one-shot
+#endif
     xfrq := $4000_0000 / spi_period                                             ' One sample per full clock period
     if ($4000_0000 // spi_period) == 0                                          ' Exact division (power-of-2 hp)?
       xfrq -= 1                                                                 ' Match write-path NCO fix: ensure 1-cycle late rollover
@@ -10790,6 +10906,10 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
         ' DRVL onward is fixed-2-clock and the capture phase is a compile-time
         ' constant. (WRFAST is near-fixed latency per p2kbArchFifo, unlike the
         ' write path's RDFAST -- hoisted anyway for one uniform discipline.)
+        ' The bounded-WAITXFI pair: cleared before every burst so a timeout can never be
+        ' inherited from an earlier one, and the limit is passed in as a register because
+        ' inline PASM cannot reach a CON directly.
+        xfi_late := 0
         ORG
               SETXFRQ   xfrq                            ' Set streamer NCO rate (before SCK reset)
               WRFAST    #0, p_buf                       ' Setup WRFAST to hub buffer (before SCK reset)
@@ -10798,8 +10918,38 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
               WYPIN     clk_count, _sck                 ' Y written 2 sysclks after DIR-rise (within first hp)
               WAITX     align_delay                     ' Align streamer with first SCK rising edge
               XINIT     stream_mode, init_phase         ' Start streamer with phase offset -- fixed offset from DRVL
-              WAITXFI
+              '  *** BOUNDED. WAITXFI HAS NO TIMEOUT AND THIS IS THE ONLY UNBOUNDED WAIT IN THE DRIVER. ***
+              '  Measured 2026-09-04 (bench ROUND 60/61, n=2): a caller sat in WAITATN on CMD_MOUNT for
+              '  600 s, twice, byte-for-byte the same -- worker cog launched, stack guard intact, zero
+              '  corruption, a healthy reporter throughout. Every SOFTWARE wait on that path is bounded
+              '  and returns a code (cmd() R1, ACMD41, the start-token wait, the CRC retries,
+              '  waitWriteBusy, the bit-banged REP). WAITXFI was neither, so if the SCK smart pin does
+              '  not deliver every transition WYPIN was told to produce -- or the streamer's count and
+              '  the pin's disagree by one -- the cog parks here forever, never writes pb_status and
+              '  never issues COGATN. A public mount() then halts its caller permanently.
+              '
+              '  POLLXFI is 2 clocks and clears the flag it reports, so a poll loop loses nothing a
+              '  WAITXFI would have seen. THE TEARDOWN MATTERS AS MUCH AS THE BOUND: a half-run
+              '  streamer left in place would corrupt the NEXT transfer, so XSTOP aborts it and DIRL
+              '  stops and resets the clock pin before the caller is told.
+              MOV       xfi_wait, ##XFI_POLL_LIMIT
+      .xfiwB  POLLXFI                         wc  '  C = streamer finished
+        if_c    JMP       #.xfidB
+              DJNZ      xfi_wait, #.xfiwB                '  bounded by COUNT: no GETCT, no wrap, no CT resource
+              XSTOP                                         '  abort the streamer -- never leave it half-run
+              DIRL      _sck                                '  stop and RESET the clock smart pin
+              MOV       xfi_late, #1                        '  read by Spin2 below
+      .xfidB
         END
+
+        ' *** A BOUNDED WAIT THAT NOBODY READS IS STILL A HANG, JUST A QUIETER ONE. ***
+        ' The streamer did not finish inside XFI_TIMEOUT_CLKS. XSTOP and DIRL have already
+        ' torn it down inside the PASM block, so the bus is safe to abandon; what is left is
+        ' to make sure the caller is TOLD rather than handed a buffer that was never filled.
+        if xfi_late
+          DEBUG[CH_RECOVER]("  [readSectors] STREAMER TIMEOUT -- burst did not complete, torn down")
+          pinh(cs)                                              '  deselect: the transfer is abandoned
+          quit                                                '  stop the run; the caller sees a SHORT COUNT
 
         ' Re-enable MISO smart pin for CRC reads
         WRPIN(_miso, spi_rx_mode)
@@ -10977,7 +11127,7 @@ PRI invalidateCacheRange(first_sector, last_sector) | idx
     if h_buf_sector[idx] >= first_sector AND h_buf_sector[idx] <= last_sector AND NOT (h_flags[idx] & HF_DIRTY)
       h_buf_sector[idx] := -1
 
-PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, clk_count, xfrq, resp, p_cache, inject_fail, tx_pad, post_status
+PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, clk_count, xfrq, tx_pad, xfi_wait, xfi_late, resp, p_cache, inject_fail, post_status
 ' Write buffer into a sector using P2 streamer - hardware DMA for bulk 512-byte transfer.
 ' Reference: flash_loader.spin2 pattern for SPI writes
 '
@@ -11149,6 +11299,11 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
     ' For 512 bytes: 512 * 8 = 4096 bits = $1000
     stream_mode := STREAM_TX_BASE | (_mosi << 17) | (SECTOR_SIZE * 8)           ' TX mode + MOSI pin + bit count
     clk_count := SECTOR_SIZE * 8 * 2                                            ' 8192 clock transitions
+#ifdef SD_INCLUDE_TEST_HOOKS
+    if test_force_short_clock > 0
+      clk_count -= test_force_short_clock                                       '  starve the streamer: it can never finish
+      test_force_short_clock := 0                                               '  one-shot
+#endif
     tx_pad := effectiveTxAlignDelay()                                           '  hp-aware; floor 2 applied inside
 
     ' Calculate streamer NCO frequency to match SPI clock
@@ -11215,6 +11370,10 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
     '
     ' Order B is the A/B test. Default is 0 -- SHIPPED BEHAVIOUR IS UNCHANGED.
 #ifdef SD_INCLUDE_INSTRUMENT
+      ' The bounded-WAITXFI pair: cleared before every burst so a timeout can never be
+      ' inherited from an earlier one, and the limit is passed in as a register because
+      ' inline PASM cannot reach a CON directly.
+      xfi_late := 0
     if tx_wypin_early
       ORG
               SETXFRQ   xfrq                            ' Before DIR-rise
@@ -11224,7 +11383,28 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
               WYPIN     clk_count, _sck                 ' Y written 2 sysclks after DIR-rise -- WITHIN first hp
               WAITX     tx_pad                          ' Phase pad now AFTER the clock is armed
               XINIT     stream_mode, #0                 ' Start streamer
-              WAITXFI                                   ' Wait for streamer to complete
+              '  *** BOUNDED. WAITXFI HAS NO TIMEOUT AND THIS IS THE ONLY UNBOUNDED WAIT IN THE DRIVER. ***
+              '  Measured 2026-09-04 (bench ROUND 60/61, n=2): a caller sat in WAITATN on CMD_MOUNT for
+              '  600 s, twice, byte-for-byte the same -- worker cog launched, stack guard intact, zero
+              '  corruption, a healthy reporter throughout. Every SOFTWARE wait on that path is bounded
+              '  and returns a code (cmd() R1, ACMD41, the start-token wait, the CRC retries,
+              '  waitWriteBusy, the bit-banged REP). WAITXFI was neither, so if the SCK smart pin does
+              '  not deliver every transition WYPIN was told to produce -- or the streamer's count and
+              '  the pin's disagree by one -- the cog parks here forever, never writes pb_status and
+              '  never issues COGATN. A public mount() then halts its caller permanently.
+              '
+              '  POLLXFI is 2 clocks and clears the flag it reports, so a poll loop loses nothing a
+              '  WAITXFI would have seen. THE TEARDOWN MATTERS AS MUCH AS THE BOUND: a half-run
+              '  streamer left in place would corrupt the NEXT transfer, so XSTOP aborts it and DIRL
+              '  stops and resets the clock pin before the caller is told.
+              MOV       xfi_wait, ##XFI_POLL_LIMIT
+      .xfiwC  POLLXFI                         wc  '  C = streamer finished
+        if_c    JMP       #.xfidC
+              DJNZ      xfi_wait, #.xfiwC                '  bounded by COUNT: no GETCT, no wrap, no CT resource
+              XSTOP                                         '  abort the streamer -- never leave it half-run
+              DIRL      _sck                                '  stop and RESET the clock smart pin
+              MOV       xfi_late, #1                        '  read by Spin2 below
+      .xfidC
       END
     else
       ' *** TWIN COPY -- KEEP IDENTICAL TO THE #else BLOCK BELOW. ***
@@ -11243,7 +11423,28 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
               WAITX     tx_pad                          ' Engineered phase pad (tx_align_delay, floor 2)
               XINIT     stream_mode, #0                 ' Start streamer; NCO ramps from zero -- fixed offset from DRVL
               WYPIN     clk_count, _sck                 ' Start clock -- fixed offset from DRVL
-              WAITXFI                                   ' Wait for streamer to complete
+              '  *** BOUNDED. WAITXFI HAS NO TIMEOUT AND THIS IS THE ONLY UNBOUNDED WAIT IN THE DRIVER. ***
+              '  Measured 2026-09-04 (bench ROUND 60/61, n=2): a caller sat in WAITATN on CMD_MOUNT for
+              '  600 s, twice, byte-for-byte the same -- worker cog launched, stack guard intact, zero
+              '  corruption, a healthy reporter throughout. Every SOFTWARE wait on that path is bounded
+              '  and returns a code (cmd() R1, ACMD41, the start-token wait, the CRC retries,
+              '  waitWriteBusy, the bit-banged REP). WAITXFI was neither, so if the SCK smart pin does
+              '  not deliver every transition WYPIN was told to produce -- or the streamer's count and
+              '  the pin's disagree by one -- the cog parks here forever, never writes pb_status and
+              '  never issues COGATN. A public mount() then halts its caller permanently.
+              '
+              '  POLLXFI is 2 clocks and clears the flag it reports, so a poll loop loses nothing a
+              '  WAITXFI would have seen. THE TEARDOWN MATTERS AS MUCH AS THE BOUND: a half-run
+              '  streamer left in place would corrupt the NEXT transfer, so XSTOP aborts it and DIRL
+              '  stops and resets the clock pin before the caller is told.
+              MOV       xfi_wait, ##XFI_POLL_LIMIT
+      .xfiwD  POLLXFI                         wc  '  C = streamer finished
+        if_c    JMP       #.xfidD
+              DJNZ      xfi_wait, #.xfiwD                '  bounded by COUNT: no GETCT, no wrap, no CT resource
+              XSTOP                                         '  abort the streamer -- never leave it half-run
+              DIRL      _sck                                '  stop and RESET the clock smart pin
+              MOV       xfi_late, #1                        '  read by Spin2 below
+      .xfidD
       END
 #else
     ' *** TWIN COPY -- KEEP IDENTICAL TO THE `else` BLOCK ABOVE. *** See the note there.
@@ -11255,9 +11456,26 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
               WAITX     tx_pad                          ' Engineered phase pad (tx_align_delay, floor 2)
               XINIT     stream_mode, #0                 ' Start streamer; NCO ramps from zero -- fixed offset from DRVL
               WYPIN     clk_count, _sck                 ' Start clock -- fixed offset from DRVL
-              WAITXFI                                   ' Wait for streamer to complete
+              '  *** BOUNDED -- see the twin block above; WAITXFI has no timeout. ***
+              MOV       xfi_wait, ##XFI_POLL_LIMIT
+      .xfiwE  POLLXFI                         wc  '  C = streamer finished
+        if_c    JMP       #.xfidE
+              DJNZ      xfi_wait, #.xfiwE                '  bounded by COUNT: no GETCT, no wrap, no CT resource
+              XSTOP                                         '  abort the streamer -- never leave it half-run
+              DIRL      _sck                                '  stop and RESET the clock smart pin
+              MOV       xfi_late, #1                        '  read by Spin2 below
+      .xfidE
     END
 #endif
+
+    ' *** A BOUNDED WAIT THAT NOBODY READS IS STILL A HANG, JUST A QUIETER ONE. ***
+    ' The streamer did not finish inside XFI_TIMEOUT_CLKS. XSTOP and DIRL have already
+    ' torn it down inside the PASM block, so the bus is safe to abandon; what is left is
+    ' to make sure the caller is TOLD rather than handed a buffer that was never filled.
+    if xfi_late
+      DEBUG[CH_RECOVER]("  [writeSector] STREAMER TIMEOUT -- burst did not complete, torn down")
+      pinh(cs)                                              '  deselect: the transfer is abandoned
+      return E_TIMEOUT
 
     ' Rebuild MOSI smart pin for CRC and response byte transfers
     WRPIN(_mosi, spi_tx_mode)                                                   ' P_SYNC_TX | P_OE | B-input->SCK
@@ -11372,7 +11590,7 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
       if checkCardStatus(@"writeSector") < 0
         status := E_IO_ERROR
 
-PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi, p_buf, stream_mode, clk_count, xfrq, tx_pad, resp, failure_path, failure_msg_ptr, postloop_msg_ptr
+PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi, p_buf, stream_mode, clk_count, xfrq, tx_pad, xfi_wait, xfi_late, resp, failure_path, failure_msg_ptr, postloop_msg_ptr
 ' Write multiple consecutive sectors using CMD25 (WRITE_MULTIPLE_BLOCK).
 ' More efficient than individual writeSector() calls because:
 ' - Only one CMD25 command instead of N CMD24 commands
@@ -11476,6 +11694,11 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
     stream_mode := STREAM_TX_BASE | (_mosi << 17) | (SECTOR_SIZE * 8)           ' TX mode + MOSI pin + 4096 bits
     tx_pad := effectiveTxAlignDelay()                                           '  hp-aware; floor 2 applied inside
     clk_count := SECTOR_SIZE * 8 * 2                                            ' 8192 clock transitions
+#ifdef SD_INCLUDE_TEST_HOOKS
+    if test_force_short_clock > 0
+      clk_count -= test_force_short_clock                                       '  starve the streamer: it can never finish
+      test_force_short_clock := 0                                               '  one-shot
+#endif
     xfrq := $4000_0000 / spi_period                                             ' One output per full clock period
     if ($4000_0000 // spi_period) == 0                                          ' Exact division (power-of-2 hp)?
       xfrq -= 1                                                                 ' Ensure 1-cycle late rollover like truncated values
@@ -11505,6 +11728,11 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
         pinclear(_mosi)                                                         ' Clear smart pin mode
         pinl(_mosi)                                                             ' Drive pin low (output mode)
 
+        ' The bounded-WAITXFI pair: cleared before every burst so a timeout can never be
+        ' inherited from an earlier one, and the limit is passed in as a register because
+        ' inline PASM cannot reach a CON directly.
+        xfi_late := 0
+
         ' Streamer TX with LAYOUT-INVARIANT clock alignment (2026-08-12; see
         ' writeSector for the full rationale, including why the cause of
         ' RDFAST's variable latency is NOT attributed here). RDFAST executes
@@ -11519,8 +11747,25 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
               WAITX     tx_pad                          ' Engineered phase pad (tx_align_delay, floor 2)
               XINIT     stream_mode, #0                 ' Start streamer; NCO ramps from zero -- fixed offset from DRVL
               WYPIN     clk_count, _sck                 ' Start clock -- fixed offset from DRVL
-              WAITXFI
+              '  *** BOUNDED -- see the twin block above; WAITXFI has no timeout. ***
+              MOV       xfi_wait, ##XFI_POLL_LIMIT
+      .xfiwF  POLLXFI                         wc  '  C = streamer finished
+        if_c    JMP       #.xfidF
+              DJNZ      xfi_wait, #.xfiwF                '  bounded by COUNT: no GETCT, no wrap, no CT resource
+              XSTOP                                         '  abort the streamer -- never leave it half-run
+              DIRL      _sck                                '  stop and RESET the clock smart pin
+              MOV       xfi_late, #1                        '  read by Spin2 below
+      .xfidF
         END
+
+        ' *** A BOUNDED WAIT THAT NOBODY READS IS STILL A HANG, JUST A QUIETER ONE. ***
+        ' The streamer did not finish inside XFI_TIMEOUT_CLKS. XSTOP and DIRL have already
+        ' torn it down inside the PASM block, so the bus is safe to abandon; what is left is
+        ' to make sure the caller is TOLD rather than handed a buffer that was never filled.
+        if xfi_late
+          DEBUG[CH_RECOVER]("  [writeSectors] STREAMER TIMEOUT -- burst did not complete, torn down")
+          pinh(cs)                                              '  deselect: the transfer is abandoned
+          quit                                                '  stop the run; the caller sees a SHORT COUNT
 
         ' Rebuild MOSI smart pin for CRC and response
         WRPIN(_mosi, spi_tx_mode)

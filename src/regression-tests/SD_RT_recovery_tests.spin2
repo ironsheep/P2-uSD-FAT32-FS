@@ -43,6 +43,11 @@ CON
 #endif
      BUFFER_SIZE = 512
 
+     ' Sector for the raw-read limbs of the bounded-WAITXFI test. Sector 0 is the MBR:
+     ' present on every card this suite can run against, readable without a filesystem,
+     ' and never written here -- so the test cannot depend on a fixture it also creates.
+     RAW_PROBE_SECTOR = 0
+
      MAX_READ_CRC_RETRIES = 3  ' Must match driver constant
 
 ' Enable all features including debug/test hooks
@@ -429,6 +434,74 @@ PRI runTests() | result, handle, handle0, handle1, handle2, bytesRead, bytesRead
         sd.closeFileHandle(handle)
     result := utils.verifyBufferPattern(@readBuffer, BUFFER_SIZE, $42)
     utils.evaluateBool(result, @"reused handle reads OK", true)
+
+    ' ======================================================================
+    ' GROUP: the two 2026-09-04 driver fixes, each proved by its own cause
+    ' ======================================================================
+    ' *** THESE TWO TESTS EXIST TO FAIL ON THE UNFIXED DRIVER. ***
+    ' Both arm the CAUSE rather than the symptom, and both carry a disarmed control,
+    ' because a discriminator whose negative case has never been measured is a
+    ' discriminator that could be inverted and nobody would know.
+    utils.startTestGroup(@"Bounded WAITXFI and CMD0 presence (2026-09-04 fixes)")
+
+    ' ------------------------------------------------------------------
+    ' Test: a streamer that cannot finish returns E_TIMEOUT instead of hanging
+    ' ------------------------------------------------------------------
+    ' MECHANISM, not simulation: setTestForceShortClock withholds SCK edges from the
+    ' next burst, so the streamer is asked for 512 bytes and given fewer clocks than
+    ' that needs. It can never raise its finished flag.
+    '
+    ' ON THE UNFIXED DRIVER THIS TEST DOES NOT FAIL -- IT HANGS THE WORKER COG FOREVER,
+    ' and the suite dies exactly as the bench measured on 2026-09-04: a caller asleep in
+    ' WAITATN, 600 s, twice. A harness timeout is therefore the OLD driver's signature
+    ' and a reported result is the NEW one.
+    utils.startTest(@"streamer that cannot finish times out instead of hanging")
+    utils.setCheckCountPerTest(3)
+
+    ' LIMB 1 -- the disarmed control. If this does not pass, the two limbs below say
+    ' nothing: a bound that fires on a healthy burst would also "pass" limb 2.
+    result := sd.readSectorRaw(RAW_PROBE_SECTOR, @readBuffer)
+    utils.evaluateSubValue(result, @"control: normal raw read succeeds", 0)
+
+    ' LIMB 2 -- armed. The burst cannot complete, so the bound must engage.
+    sd.setTestForceShortClock(8)
+    result := sd.readSectorRaw(RAW_PROBE_SECTOR, @readBuffer)
+    utils.evaluateSubValue(result, @"armed: short clock yields E_TIMEOUT", sd.E_TIMEOUT)
+
+    ' LIMB 3 -- recovery. XSTOP and DIRL tore the streamer and clock pin down inside the
+    ' PASM block; this is what shows they left something USABLE behind. A fix that
+    ' escapes the hang but bricks the bus for every later transfer is not a fix.
+    result := sd.readSectorRaw(RAW_PROBE_SECTOR, @readBuffer)
+    utils.evaluateSubValue(result, @"recovery: bus still works after the timeout", 0)
+    utils.showSubTestResults()
+
+    ' ------------------------------------------------------------------
+    ' Test: a card answering CMD0 with $00 is not reported as an empty socket
+    ' ------------------------------------------------------------------
+    ' R1 = $00 is a legal reply per the SD Physical Layer -- "no errors, not in idle" --
+    ' and cmd() also returns 0 when it TIMED OUT, so initCard could not tell a present,
+    ' responding card from an empty socket and answered E_NO_CARD for both.
+    '
+    ' The hook makes the two states distinguishable on purpose: it substitutes the R1 AND
+    ' sets cmd_r1_ms := 0, whose own comment reads "a substituted R1 is an R1 that
+    ' arrived". So the forged card is present by construction, and the driver has to
+    ' agree. E_BAD_RESPONSE is the right answer -- something replied, just not with idle.
+    utils.startTest(@"CMD0 answering $00 is a present card, not an empty socket")
+    utils.setCheckCountPerTest(2)
+
+    sd.unmount()
+    sd.setTestForceR1(sd.CMD0, $00, sd.CMD0_MAX_RETRIES)
+    result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ' *** THE WHOLE TEST IS THIS ONE COMPARISON. *** Unfixed: E_NO_CARD (-8). Fixed:
+    ' E_BAD_RESPONSE (-3). Any other value is a third behaviour and worth stopping for.
+    utils.evaluateSubValue(result, @"forged $00 R1 is NOT reported as E_NO_CARD", sd.E_BAD_RESPONSE)
+
+    ' Remount for the teardown below -- and the remount is itself the control: it proves
+    ' the injected failure left the driver able to mount normally.
+    sd.clearTestErrors()
+    result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    utils.evaluateSubValue(result, @"control: mount succeeds once disarmed", 0)
+    utils.showSubTestResults()
 
     ' ======================================================================
     ' Cleanup and Summary
