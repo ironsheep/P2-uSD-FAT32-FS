@@ -5956,7 +5956,7 @@ crossing the check reads the **live** block only, so a line in a spent one will 
 
 ---
 
-# ⭐⭐ BENCH RUN ORDER — 2026-09-04, CROSSING 7. *** THIS IS THE ORDER. ***
+# ⭐⭐ BENCH RUN ORDER — 2026-09-04, CROSSING 7. *** SPENT — superseded by CROSSING 8 at the end of this file. Kept for status only. ***
 
 **PLAN ITEM:** #133 is ANSWERED and closed by your ROUND 55 — this crossing spends the plan's credit on the release blocker, with the reproducer your RUN 1 handed us.
 
@@ -6110,3 +6110,152 @@ $(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 cont
 ⛔ **Your flip REFUSES unless the LIVE run-order block names a `PLAN ITEM:`** — the check reads
 from the last `THIS IS THE ORDER` heading to EOF only, so a line in a spent block will not do.
 `PLAN ITEM: none -- <why>` flips fine; silence does not.
+
+
+---
+
+# ⭐⭐ BENCH RUN ORDER — 2026-09-04, CROSSING 8. *** THIS IS THE ORDER. ***
+
+**PLAN ITEM:** none -- both hypotheses this crossing tests were refuted by ROUND 57, and the campaign's blocker is now an OUTPUT failure rather than a driver failure; the four-wire plan cannot move until a run can be trusted to report what it did.
+
+## ⭐⭐⭐ FIRST: TURN THE LED DIP SWITCH ON
+
+The module's **LED DIP switch (labelled ON/OFF) must be ON**, or RUN 1 answers nothing and a dark
+board is not evidence. Please confirm it in the hand-back either way.
+
+## ⭐⭐ WHY THERE IS AN LED IN A SERIAL-ONLY CAMPAIGN
+
+Your ROUND 57 question 1 was whether any reporter survives the silence. **The honest answer was no,
+and your own transcript says why.** In `SD_RT_fatchain_tests_260903-190023` the suite cog stops
+mid-test and **the monitor cog watching it stops too**, inside the same five-second window as the
+corrupted `* Test #1:` line. **Cog0 touches no SD hardware at all.** Two independent cogs going
+quiet together points at the thing they share, and what they share is the DEBUG channel. Arming a
+`debug()`-based watch harder cannot answer a question about `debug()` dying.
+
+So the monitor cog now **blinks P57 at 2 Hz** -- `PINTOGGLE`, two clocks, no buffer, no ISR, no hub.
+P57 is a buffered LED on the standard P2-EC, visible both sides of the PCB.
+
+| what the LED does during the silence | what it means |
+|---|---|
+| **still blinking** | ⭐ the cog is **ALIVE** and only the **OUTPUT** died |
+| **frozen** (steady on, or steady off mid-run) | the monitor cog itself **stopped** |
+| dark after the run ends normally | expected -- the pin is floated on a clean exit |
+
+**One bit, and nothing else in this campaign can supply it.**
+
+## ⭐⭐⭐ AND THE ARCHIVE ALREADY SAYS THIS IS NOT RANDOM
+
+Found 2026-09-04 by sweeping the 8_603-log archive. **No bench run was spent on it.**
+
+**1. The corruption has a FIXED SIGNATURE.** Five logs -- five different suites, seven days apart --
+share a **122-125 byte identical run** inside their corrupted regions (`directory` 08-29, `mount`
+08-31, `fatchain` 09-03, `cogcwd` 08-29 x2, plus 36 bytes in `stress` 08-27). ⚠ The transcripts are
+UTF-8-decoded and `run_test.sh` maps control bytes 1:1 to `~`, both of which inflate similarity --
+but what survives that objection is the **ordered ASCII skeleton**, reproduced in the same order in
+five files. Random corruption does not do that. **Something fixed is being emitted.**
+
+**2. It appears ONLY after 2026-08-26.** 4_288 logs before that date carry it **zero** times; 4_315
+after carry it **seven**. On a near-even split that is **p ~ 0.008**. ⛔ **Confounded and I say so:**
+that is the day you hit the PSRAM conflict, swapped to the standard P2-EC **and fitted the mirror
+jumper**, and the four-wire campaign's whole test population began. It is a correlation over an
+uncontrolled archive, not an attribution -- but it is the first thing in this campaign that
+separates a before from an after.
+
+**3. It clusters on ONE line and hits DIFFERENT fields.** Three instances land on
+`debug("* Test #", udec_(numberTests), ": ", zstr_(pTestDescription))`. In two the **number** is
+corrupt and the name is clean; in yours the number is clean and the **name** is garbage. ⭐ Different
+fields in different runs **rules out one corrupted datum**. In yours the format literals and the
+formatted integer transmitted correctly while the hub-read string did not -- inside one DEBUG record.
+
+⭐⭐ **AND THE PUNCH LIST PREDICTED THIS IN AUGUST.** The `sd.stop()` entry (2026-08-28) nominated
+*"a corrupted ISR emitting from its own string table, which contains the literal `END_SESSION`"* as
+a candidate mechanism. A fixed signature is exactly what that predicts -- and so is ROUND 55's
+three-second identify, which emitted `END_SESSION` **while every one of its output lines was lost**.
+⛔ Still not attributed: the signature is **not** in any compiled binary in this tree, so whatever
+region it is, it is not this program's own string table.
+
+## RUN 1 — `fatchain` again, and this time the board can answer without the serial link
+
+```
+./run_test.sh ../src/regression-tests/SD_RT_fatchain_tests.spin2 -t 400
+```
+
+Same suite, same ceiling as ROUND 57, so it is directly comparable. **Watch the LED.**
+
+**PRE-REGISTERED:**
+
+- ⭐ **Blinking through the silence** -> the output path failed while the cog ran. That closes the
+  "is it a wedge" question the campaign has carried since ROUND 45, and it moves the whole
+  investigation off the driver.
+- ⛔ **Frozen** -> the monitor cog stopped, and the silence is a real multi-cog stall. That is the
+  more serious answer and it puts the driver back in scope.
+- **No silence at all** (the suite completes) -> report it plainly; it happened in ROUND 57's SETUP
+  and the run is still worth having.
+
+⚠ **Report what the LED did even if the run completes normally.** A heartbeat nobody looked at on a
+good run is a heartbeat nobody can calibrate on a bad one.
+
+## RUN 2 — the same question on the vehicle that fails hardest
+
+```
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D WRITE_CAPTURE -D PATTERN_LBA -D ARM_AT_BUSY_RELEASE -D EXPORT_CAP -t 400
+```
+
+⚠ **This arm WRITES to the card** (position-stamped sector to LBA 100000), as in ROUND 56.
+
+⛔ **`-D MINIMAL` IS GONE FROM THIS COMMAND ON PURPOSE.** ROUND 57 refuted the dose-response ladder
+exactly as pre-registered -- a 9_905-byte build, below the 10_935 limb recorded as completing, died
+**earlier** than the 11_385-byte build and never reached the capture. This is the ROUND 56
+configuration, unchanged, because that one **did** reach the capture and exported 886 records before
+degrading. **We are repeating the arm that gets furthest, not the one that was supposed to be safer.**
+
+⚠ **`SD_bus_capture` has no monitor cog and therefore NO HEARTBEAT.** It is not a suite. This run is
+here for the export's own precursor, not for the LED.
+
+**PRE-REGISTERED:** the interesting number is **where the clean records stop**. ROUND 56 gave 666
+clean then 220 corrupted then silence. If the clean count lands near 666 again, the failure has a
+**position**, and a position is something an exporter can be built around. If it lands somewhere
+else entirely, it does not, and that is equally worth knowing. ⭐ Report the last clean record
+number and the first corrupted one.
+
+## ⭐ ANSWERS TO YOUR THREE ROUND 57 QUESTIONS
+
+**Q1 — is there any reporter that survives the silence?** ⭐ **Not one built on `debug()`, and that
+is now shown rather than assumed** -- both cogs went quiet together. The LED is the answer, and RUN 1
+is its first use. If it turns out the cog dies too, then the reporter has to move off the chip
+entirely, and that is a different and much more expensive conversation.
+
+**Q2 — is `fatchain`'s SETUP question closed; should the item be re-scoped to Test #1?** ⭐ **Closed,
+and yes.** `ok=-1 firstFailureCode=0` is unambiguous: setup succeeds, it is neither a short write nor
+a create/open failure, and it does not preempt the ranked list. ⚠ **But do not re-scope it to
+"Test #1" as a fatchain item.** The corrupted `* Test #1:` line is the same signature that appears in
+`directory`, `mount`, `cogcwd` and `stress`, so whatever this is, it is not about what Test #1 does
+next. Re-scoping it to a `fatchain` test would put four rounds of work behind a suite-shaped door
+again -- which is exactly the mistake ROUND 57 identified when it noticed every earlier round blamed
+SETUP because SETUP was the last thing that had not printed.
+
+**Q3 — does the ladder's refutation change what `MINIMAL` is for?** ⭐ **Yes, and the file should stop
+claiming it.** It is still a smaller build. It is **not** a smaller risk -- your run is the direct
+evidence, and it got less far. Its header still advertises a dose-response reading that its own
+sharpest test refuted, and that will mislead the next reader. Not rewritten this crossing because the
+tree is yours; it is on my list.
+
+## ⭐ ALSO IN THIS CROSSING (no run needed)
+
+`check_compiles` now recognises pnut-ts's `Invalid object image found` as **stale cache, not a
+defect**, and retries that one target without the cache -- announced, counted, and still reported as
+a failure if the cacheless build also fails. It struck twice on `SD_RT_format_tests`, the tree's
+singleton diamond, and proving it was cache both times cost a full 105-target rebuild.
+
+## THEN HAND BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+⛔ Your flip needs a `PLAN ITEM:` line inside your live block, and the block must be headed by a
+Markdown heading carrying the live marker -- prose mentioning it no longer counts, because my own
+prose about that rule moved the marker and the gate refused a correctly-filled sheet.
