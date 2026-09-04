@@ -26,6 +26,16 @@ import subprocess
 import sys
 
 CAP_GRAMMAR_VERSION = 1
+# Grammar 2 adds ONE field, `payload=`, and it changes what the bytes MEAN: `samples` is
+# the raw sample stream every capture has carried, `events` is the instrument's own reduced
+# transition list, which is a lossless run-length encoding of the four declared channels and
+# is ~180x smaller on a short window. A grammar-1 reader must NOT accept a grammar-2 events
+# file -- it would decode transition longs as samples and report confident nonsense -- which
+# is exactly what the version gate is for. A grammar-1 file has no `payload` field and means
+# `samples`; a grammar-2 file must say which it is.
+CAP_GRAMMAR_VERSIONS = (1, 2)
+CAP_PAYLOAD_SAMPLES = "samples"
+CAP_PAYLOAD_EVENTS = "events"
 
 # Structure markers. Base64 spends only [A-Za-z0-9+/=], so a line carrying '[['
 # is unambiguously structure and never payload. We anchor on the token wherever
@@ -127,11 +137,25 @@ def verify_block(block):
         capver_n = int(capver)
     except ValueError:
         raise CapError("capver %r is not an integer" % capver)
-    if capver_n != CAP_GRAMMAR_VERSION:
+    if capver_n not in CAP_GRAMMAR_VERSIONS:
         raise CapError(
-            "capver %d is not grammar version %d; refusing rather than guessing"
-            % (capver_n, CAP_GRAMMAR_VERSION)
+            "capver %d is not a grammar version this reader knows %r; refusing "
+            "rather than guessing" % (capver_n, list(CAP_GRAMMAR_VERSIONS))
         )
+    payload_kind = header.get("payload")
+    if capver_n == 1:
+        # Grammar 1 predates the field and is samples by definition. A grammar-1 file that
+        # carries the field anyway is a producer disagreeing with its own version stamp.
+        if payload_kind not in (None, CAP_PAYLOAD_SAMPLES):
+            raise CapError(
+                "capver 1 declares payload=%s, but grammar 1 has no payload field and "
+                "means samples; the producer contradicts its own version stamp"
+                % payload_kind)
+    elif payload_kind not in (CAP_PAYLOAD_SAMPLES, CAP_PAYLOAD_EVENTS):
+        raise CapError(
+            "capver 2 carries payload=%r; it must say %r or %r, because the two are "
+            "read differently and guessing wrong yields confident nonsense"
+            % (payload_kind, CAP_PAYLOAD_SAMPLES, CAP_PAYLOAD_EVENTS))
 
     payload = bytearray()
     expected_seq = 0

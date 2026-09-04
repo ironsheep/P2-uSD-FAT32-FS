@@ -62,6 +62,7 @@ Run:  python3 tools/cap_decode.py capture.cap
 import argparse
 import binascii
 import bisect
+import struct
 import json
 import os
 import sys
@@ -182,6 +183,54 @@ class Capture(object):
                     "NOT sysclks and every interval below is in samples only"
                     % (xfrq, XFRQ_FULL_RATE))
 
+    @staticmethod
+    def expand_events(payload, n_samples):
+        """Rebuild the sample stream from the instrument's reduced transition list.
+
+        The P2's reducer emits one long per transition, packed
+        (sampleIdx << EVENT_IDX_SHIFT) | maskedState, walking the buffer once. It primes
+        its comparison with an IMPOSSIBLE nibble, so event 0 is always at sample index 0
+        and the initial state is carried rather than assumed -- which is what makes this
+        expansion exact rather than a reconstruction with a guess at the front.
+
+        LOSSLESS FOR EVERY DECLARED CHANNEL, AND ONLY THOSE. The reducer masks to CH_MASK
+        before comparing, so the undriven pins outside the channel map expand as 0 instead
+        of whatever they read. Nothing in this decoder looks at a bit outside the chanmap,
+        and a reader that wants those bits must ask for a samples payload.
+        """
+        if len(payload) % 4:
+            raise DecodeError("events payload is %d bytes, not a whole number of longs"
+                              % len(payload))
+        count = len(payload) // 4
+        if count == 0:
+            raise DecodeError("events payload carries no events; an events capture always "
+                              "has at least the one at sample 0")
+        events = struct.unpack("<%dI" % count, bytes(payload))
+        first_index = events[0] >> EVENT_IDX_SHIFT
+        if first_index != 0:
+            # Without an event at 0 the state before it is unknown, and filling it with
+            # anything at all invents bus activity that was never observed.
+            raise DecodeError("first event is at sample %d, not 0; the initial state is "
+                              "not carried and cannot be invented" % first_index)
+        samples = bytearray(n_samples)
+        prev_index = 0
+        prev_state = events[0] & EVENT_STATE_MASK
+        for packed in events[1:]:
+            index = packed >> EVENT_IDX_SHIFT
+            if index <= prev_index:
+                raise DecodeError("events are not strictly ascending (%d after %d); this "
+                                  "is not a transition list" % (index, prev_index))
+            if index > n_samples:
+                raise DecodeError("event at sample %d is past the declared window of %d"
+                                  % (index, n_samples))
+            for i in range(prev_index, index):
+                samples[i] = prev_state
+            prev_index = index
+            prev_state = packed & EVENT_STATE_MASK
+        for i in range(prev_index, n_samples):
+            samples[i] = prev_state
+        return bytes(samples)
+
     @classmethod
     def load(cls, path):
         with open(path, "rb") as handle:
@@ -217,6 +266,23 @@ class Capture(object):
         if want_bytes and int(want_bytes) != len(samples):
             raise DecodeError("%s says %s payload bytes, carries %d"
                               % (path, want_bytes, len(samples)))
+
+        # *** INTEGRITY FIRST, THEN MEANING. *** The digest and the byte count are over the
+        # bytes AS DELIVERED, so they are checked above, against the payload the instrument
+        # actually sent. Only then is that payload interpreted. An events capture is expanded
+        # here so every measurement below sees one shape and no measurement has to know which
+        # payload it came from.
+        payload_kind = header.get("payload", "samples")
+        if payload_kind == "events":
+            declared = header.get("samples")
+            if declared is None:
+                raise DecodeError("%s carries an events payload but no samples= field; the "
+                                  "window length is not recoverable from a transition list"
+                                  % path)
+            samples = cls.expand_events(samples, int(declared))
+        elif payload_kind != "samples":
+            raise DecodeError("%s declares payload=%s, which this reader does not know"
+                              % (path, payload_kind))
         return cls(path, header, samples)
 
     def ns(self, samples):
@@ -246,6 +312,14 @@ def transitions(samples, mask):
             out.append((i, cur))
             prev = cur
     return out
+
+
+# The instrument's event packing, mirrored from SD_bus_capture's EVENT_IDX_SHIFT and
+# EVENT_STATE_MASK. Duplicated deliberately and named so, because the file cannot carry a
+# reader for its own packing: a .cap is bytes, and a decoder that guessed this would be
+# guessing the one thing an events payload cannot survive being wrong about.
+EVENT_IDX_SHIFT = 8
+EVENT_STATE_MASK = 0xFF
 
 
 def signal_edges(samples, bit):

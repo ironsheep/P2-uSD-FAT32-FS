@@ -15,6 +15,7 @@ Run:  python3 tools/test_cap_decode.py
 """
 
 import binascii
+import struct
 import os
 import shutil
 import sys
@@ -312,6 +313,39 @@ def _run():
                       for f in t.failures),
           str([str(f) for t in result.transactions for f in t.failures]
               + [n for t in result.transactions for n in getattr(t, "notes", [])]))
+
+    # --- the events payload expands to exactly the samples it came from ----
+    # *** THE ONE PROPERTY THE WHOLE PAYLOAD RESTS ON. *** An events capture is the
+    # instrument's reduced transition list rather than the sample stream, and every
+    # measurement downstream reads it as though it were samples. If the expansion is
+    # not EXACT over the declared channels then every reading taken from an events
+    # capture is wrong in a way no checksum can see -- the bytes delivered are
+    # perfect, and their meaning is not. So it is checked by reduce-then-expand
+    # against a real capture rather than against a fixture built to pass.
+    CH_MASK = 0x3C
+    packed, prev = [], 0x1FF
+    for i, byte in enumerate(read_cap.samples):
+        masked = byte & CH_MASK
+        if masked != prev:
+            packed.append((i << decode.EVENT_IDX_SHIFT) | masked)
+            prev = masked
+    blob = struct.pack("<%dI" % len(packed), *packed)
+    rebuilt = decode.Capture.expand_events(blob, len(read_cap.samples))
+    check("an events payload expands to the samples it was reduced from",
+          rebuilt == bytes(b & CH_MASK for b in read_cap.samples),
+          "%d events over %d samples" % (len(packed), len(read_cap.samples)))
+
+    # An events payload with no event at sample 0 has no initial state, and filling
+    # it with anything at all invents bus activity that was never observed. It must
+    # refuse rather than produce a plausible stream.
+    shifted = struct.pack("<%dI" % len(packed[1:]), *packed[1:])
+    try:
+        decode.Capture.expand_events(shifted, len(read_cap.samples))
+        refused = False
+    except decode.DecodeError:
+        refused = True
+    check("an events payload whose first event is not at sample 0 is refused",
+          refused, "expansion accepted a payload with no initial state")
 
     # --- the digest check is the standard, not something of ours -----------
     check("the loader's digest is CRC-32/ISO-HDLC",
