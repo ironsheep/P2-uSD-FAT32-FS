@@ -1,5 +1,23 @@
 # Conditional-compile tier reshape — specification
 
+**Status: IN EXECUTION, 2026-09-04. THREE OF SIX MOVES LANDED.**
+
+| move | state | commit |
+|---|---|---|
+| §3 `ALL` stops implying `TEST_HOOKS`; `SD_INCLUDE_HEALTH` minted | ✅ done | `f51d415` |
+| §4.1 21 getters DEBUG->HEALTH, `debugOnClockChange`->INSTRUMENT, write sites follow | ✅ done | `d2d8d4b` |
+| §5 storage follows its tier (32 declarations) | ✅ done | `57f4b14` |
+| §4.2 the two derivations | ⬜ **NEXT -- the contract's teeth** | |
+| §4.5 four over-declared shipped utilities, ONE coupled edit | ⬜ | |
+| §6.3 `check_instrumentation` rule 2b, and rule 5's false negative | ⬜ | |
+
+⭐ **A design addition not in the original spec, made during §4.1 and load-bearing:**
+**`SD_INCLUDE_DEBUG` now implies `SD_INCLUDE_HEALTH`.** The tiers nest -- HEALTH is what a
+product may ship, DEBUG is that plus what only we want, INSTRUMENT is that plus the knobs that
+ALTER. Forced by `readSectorSlow`, a DEBUG-only method that writes HEALTH-tier counters; without
+the implication a DEBUG-without-HEALTH build references storage that is not there. It kills the
+class rather than patching instances, and §5 could not have been done safely without it.
+
 **Status: SPECIFICATION, 2026-09-04.** Step 1 of the four-step job Stephen set: *audit → specify
 the new locations → move everything → test the builds → move forward.* The audit is done; this is
 the specification the moves execute against.
