@@ -2,8 +2,9 @@
 '' =================================================================================================
 ''
 ''   File....... SD_init_tier_bisect.spin2
-''   Purpose.... SEPARATE THE TWO CONFOUNDED AXES OF THE 21/21 MOUNT FAILURE:
-''               feature-flag TIER versus ENTRY POINT.
+''   Purpose.... SEPARATE THE THREE CONFOUNDED AXES OF THE 23/23 MOUNT FAILURE:
+''               feature-flag TIER, ENTRY POINT, and CALLER COG -- the last of these
+''               measured by TWO LIMBS INSIDE ONE BINARY, in ONE invocation.
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
@@ -27,7 +28,7 @@
 ''   No amount of re-running them will, because the two axes move together in all three.
 ''
 ''   This probe is the instrument that separates them. It is a 3 x 2 grid, one cell per
-''   build, one entry-point call per run:
+''   build -- and, since round 73, each cell is run on BOTH caller cogs by the one binary:
 ''
 ''                        initCardOnly()          mount()
 ''       TIER_LEAN        CONTROL (expect PASS)   cell
@@ -56,7 +57,56 @@
 ''   mount() fails at every tier, the entry point carries it. If only the corner fails,
 ''   it is an interaction and neither axis alone explains anything.
 ''
-''   HOW TO BUILD EACH CELL (from tools/):
+''   WHAT ROUNDS 71 AND 72 SETTLED, AND THE ONE CAVEAT THEY COULD NOT REMOVE.
+''
+''   Round 71 ran all six cells with the probe body on COG 0: ALL SIX SUCCEEDED.
+''   Round 72 ran all six cells with the probe body on a LAUNCHED COG: ALL SIX FAILED,
+''   each carrying the recovery suite's exact signature -- error=-3 rxTimeouts=4
+''   stallOps=$BFBF_BFBF stallSeq=$0403_0201 stall1SckIn=1.
+''
+''   *** SO THE TIER AND ENTRY-POINT AXES ARE FLAT. *** Neither of them moves the outcome
+''   in either shape. The only variable that has ever moved it is WHICH COG CALLS THE
+''   DRIVER. Card state is separately eliminated: the card was reformatted empty and the
+''   suite failed identically twenty seconds later.
+''
+''   THE CAVEAT. Rounds 71 and 72 were two different BUILDS of this file, not one build
+''   run two ways, so "the cog shape flipped it" could not be fully separated from
+''   "something else in the rebuild flipped it". The byte-identical stall registers argue
+''   hard against the rebuild -- the cog-0 build never once produced them in six cells --
+''   but an argument is not a control.
+''
+''   *** THIS FILE IS NOW THAT CONTROL: ONE BINARY, ONE INVOCATION, BOTH LIMBS. ***
+''   Each run calls the selected entry point twice at the selected tier -- once from a
+''   launched cog and once from cog 0 -- and emits ONE TIERBISECT line PER LIMB, each
+''   carrying callerCog=launched or callerCog=cog0. There is no build difference left to
+''   argue about: the two lines come out of the same image, the same load, the same minute,
+''   the same card. If they disagree, the caller cog is the cause, full stop.
+''
+''   *** THE COG-0 LIMB IS AN INSTRUMENT MEASURING THE VARIABLE. IT IS NOT A RETURN TO
+''   COG-0 TESTING, AND MUST NEVER BE READ AS ONE. ***
+''   This project's agreed shape is that cog 0 observes only, stays shallow, touches no SD
+''   hardware, and every TESTING vehicle runs its body on a launched cog (see
+''   src/regression-tests/SD_RT_recovery_tests.spin2:127). THAT RULE STANDS UNCHANGED and
+''   nothing in this file relaxes it. The cog-0 limb exists solely as the COMPARISON LIMB
+''   of an experiment whose SUBJECT IS THE COG SHAPE ITSELF -- a variable cannot be
+''   measured without being set to both of its values. Round one of this file ran on cog 0
+''   by ACCIDENT and the difference was misread as a finding; this limb is the opposite,
+''   deliberate and labelled in every line it emits. When the caller-cog axis is answered
+''   the limb goes away with the question. Do not copy it into a test vehicle.
+''
+''   ORDER IS A SEPARATE CONTROL, AND A SEPARATE FLAG. The limbs run LAUNCHED FIRST by
+''   default, because a wedged launched limb is one the observer can time out and REPORT,
+''   costing only the second reading. -D COG0_FIRST swaps them, which is the control for
+''   "the first call after boot behaves differently from the second". A wedge in a
+''   first-running cog-0 limb has no observer and ends the run silently -- that is the
+''   price of the order control, and it is why it is not the default.
+''
+''   A WEDGED LAUNCHED LIMB SKIPS THE COG-0 LIMB, AND SAYS SO. The observer cogstops a
+''   timed-out probe cog mid-command, which leaves the worker cog part-way through a
+''   transaction. A second limb run against that state would be a reading about the wreck,
+''   not about cog 0, so it is refused rather than printed.
+''
+''   HOW TO BUILD EACH CELL (from tools/). Each of these now yields TWO TIERBISECT lines:
 ''
 ''     ./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_LEAN
 ''     ./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_LEAN  -D ENTRY_MOUNT
@@ -64,6 +114,8 @@
 ''     ./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_ALL   -D ENTRY_MOUNT
 ''     ./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_SUITE
 ''     ./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_SUITE -D ENTRY_MOUNT
+''
+''   Add -D COG0_FIRST to any of them to run the same two limbs in the opposite order.
 ''
 ''   GIVE run_test.sh A TIMEOUT LONGER THAN THE CELL NEEDS TO WEDGE. The probe cog is
 ''   watched by an observer whose own limit is isp_rt_utilities.SUITE_TIMEOUT_MS, and the
@@ -75,32 +127,46 @@
 ''   #ifdef in the file that declares it. That is why the tier is selected by -D and the
 ''   exportdefs are emitted inside the selected arm.
 ''
-''   ONE CALL PER INVOCATION. No loop, no retry, no recovery attempt. A retry would blur
-''   the exact signal this probe exists to capture, and a second call would report the
-''   state left by the first.
+''   ONE CALL PER LIMB. No loop, no retry, no recovery attempt inside a limb. A retry would
+''   blur the exact signal this probe exists to capture. The two limbs are not a retry of
+''   each other: each ends with sd.stop(), which returns the driver to MODE_NONE with
+''   cog_id = -1 and the lock released, and initCard() zeroes diag_rx_calls,
+''   diag_rx_timeouts, diag_rx_stall_ops, diag_rx_stall_seq and the three stall1 pin
+''   readings on entry. *** THAT IS WHY THE SECOND LIMB'S NUMBERS ARE ITS OWN AND NOT
+''   CUMULATIVE, and it is the fact the two-limb shape rests on. *** If it ever stops being
+''   true in the driver, this file's second limb stops being evidence -- check those resets
+''   before trusting a two-limb transcript.
 ''
-''   HOW IT RUNS -- THE SAME SHAPE AS THE REGRESSION SUITES, DELIBERATELY.
+''   HOW IT RUNS -- THE LAUNCHED LIMB IS THE SAME SHAPE AS THE REGRESSION SUITES.
 ''
-''   Cog 0 launches the probe on a second cog with a prepared, guarded stack and then only
-''   watches it; the card work is unreachable from go(). This is not decoration. Round one
-''   of this file ran everything on cog 0 as a bare PUB go(), and because SD_RT_recovery_tests
-''   -- the vehicle whose failure the grid exists to attribute -- runs on a launched cog, the
-''   bench had to weigh "cog 0 versus launched cog" as a possible cause. That axis was ours,
-''   not the card's. An instrument shaped differently from its comparand does not give a
-''   weaker answer; it gives a misleading one.
+''   For the LAUNCHED limb, cog 0 launches the probe body on a second cog with a prepared,
+''   guarded stack and then only watches it. That is the shape of SD_RT_recovery_tests --
+''   the vehicle whose failure the grid exists to attribute -- and an instrument shaped
+''   differently from its comparand does not give a weaker answer, it gives a misleading
+''   one.
 ''
-''   ONE PART OF THAT SHAPE CANNOT BE APPLIED AT EVERY TIER, AND IT IS DECLARED RATHER THAN
-''   FAKED: the mailbox handshake watch needs sd.mailboxWatchPtr(), which exists only behind
-''   SD_INCLUDE_MAILBOX_CHECK, and only TIER_SUITE exports it. LEAN and ALL run without it,
-''   and the report line says mailboxWatch=no so a reader knows the cell had no wedge-naming
-''   instrument. Everything else -- guarded stack, launched cog, observer, END_SESSION from
-''   cog 0 after the observer reports -- holds at every tier.
+''   For the COG-0 limb, cog 0 calls the identical probe body inline, with no cogspin. It
+''   therefore has NO observer, NO stack watermark and NO guard: cog 0's stack belongs to
+''   the interpreter, and the P2 does not detect stack overflow. A wedge in this limb is
+''   reported by nothing and reaches the harness as a bare timeout. Both of those are
+''   PROPERTIES OF THE SHAPE UNDER MEASUREMENT, not omissions in the instrument -- see the
+''   caller-cog section above for why this limb exists and why it is not a licence to move
+''   any test back onto cog 0.
 ''
-''   WHAT IT PRINTS. One machine-greppable line beginning "TIERBISECT ", on every run,
-''   whatever happened, followed by readable prose. The line always carries the tier and
-''   entry point it was BUILT with: a transcript that cannot say what it was is not
-''   evidence. Where the tier does not compile the stall registers in, the line says
-''   "n/a" for them -- never 0, because a zero would read as a measurement.
+''   ONE PART OF THE LAUNCHED SHAPE CANNOT BE APPLIED AT EVERY TIER, AND IT IS DECLARED
+''   RATHER THAN FAKED: the mailbox handshake watch needs sd.mailboxWatchPtr(), which exists
+''   only behind SD_INCLUDE_MAILBOX_CHECK, and only TIER_SUITE exports it. LEAN and ALL run
+''   without it, and the report line says mailboxWatch=no so a reader knows the cell had no
+''   wedge-naming instrument. Everything else -- guarded stack, launched cog, observer,
+''   END_SESSION from cog 0 once both limbs are done -- holds at every tier.
+''
+''   WHAT IT PRINTS. One machine-greppable line beginning "TIERBISECT " PER LIMB, on every
+''   run, whatever happened, each followed by readable prose. Every line carries the tier
+''   and entry point it was BUILT with AND the callerCog it RAN on: a transcript that cannot
+''   say what produced it is not evidence, and with two limbs in one log an unlabelled line
+''   would be worse than none. Where the tier does not compile the stall registers in, the
+''   line says "n/a" for them -- never 0, because a zero would read as a measurement, and
+''   never the raw -1 sentinel, which round 71 printed as 4294967295.
 ''
 '' =================================================================================================
 
@@ -211,6 +277,11 @@ DAT
     mwYes         BYTE    "yes", 0
     mwNo          BYTE    "no", 0
 
+    ' *** THE CALLER-COG LABEL. *** The one axis this binary varies at RUNTIME, so it is
+    ' the one field a reader cannot recover from the build command. Both limbs write it.
+    ccLaunched    BYTE    "launched", 0
+    ccCog0        BYTE    "cog0", 0
+
 
 CON { probe cog }
 
@@ -233,22 +304,30 @@ DAT { probe cog }
     suite_done      LONG    0
 
 
-PUB go() | probeCog
-'' Probe entry point. Cog 0 does NOT run the probe -- it launches it and watches.
+PUB go() | bLaunchedFinished
+'' Probe entry point. Runs the SAME probe body TWICE from the SAME binary -- once on a
+'' launched cog, once inline on cog 0 -- and labels each run in its report line.
 ''
-'' THE SHAPE IS THE AGREED ONE AND IT IS LOAD-BEARING HERE, NOT CEREMONIAL. This file
-'' shipped its first round as a bare PUB go() doing the card work on cog 0, all six cells
-'' returned success, and the bench then had to weigh "cog 0 versus a launched cog" as a
-'' possible CAUSE of the very failure the grid exists to attribute. That difference was
-'' ours, not the card's. An instrument built to a different shape than the thing it is
-'' compared against does not give a weaker answer -- it gives a misleading one.
+'' *** WHY BOTH LIMBS ARE IN ONE BINARY. *** Round 71 ran this file's six cells with the
+'' body on cog 0 and all six SUCCEEDED; round 72 ran the same six cells with the body on a
+'' launched cog and all six FAILED with the recovery suite's exact signature. But those
+'' were two BUILDS, so "the cog shape flipped it" still shared the stage with "something
+'' else in the rebuild flipped it". Selecting the caller cog at RUNTIME retires that
+'' objection completely: same image, same load, same card, two lines.
 ''
-'' So the probe runs on a cog whose stack we allocated, sentinel-filled and guarded, and
-'' cog 0 stays shallow and touches no SD hardware. The observer cannot be the thing that
-'' fails, and the depth the probe reaches is a measurement rather than a hope.
+'' *** THE COG-0 LIMB IS NOT A RELAXATION OF THE AGREED SHAPE. *** Cog 0 observes only and
+'' all TESTING runs on a launched cog -- that rule is unchanged and this file does not
+'' license an exception to it. This limb is a measuring instrument set to the other value
+'' of the variable it is measuring. It is deliberate, it is labelled callerCog=cog0 in
+'' every line it produces, and it retires with the question. Do not copy it into a test.
 ''
-'' END_SESSION is emitted HERE, after the observer has reported, and never from the body.
-'' Emitted from the body it would end the harness capture before the stack was read.
+'' ORDER. Launched first by default. A launched limb that wedges is one the observer can
+'' time out, cogstop and REPORT, so putting it first costs at most the second reading;
+'' a cog-0 limb has no observer and a wedge there is silent. -D COG0_FIRST swaps them and
+'' accepts that cost, because "first call after boot versus second" is its own control.
+''
+'' END_SESSION is emitted HERE, after both limbs, and never from a limb. Emitted from a
+'' limb it would end the harness capture before the other limb ran.
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
 
@@ -263,11 +342,63 @@ PUB go() | probeCog
     utils.registerMailboxWatch(sd.mailboxWatchPtr())
 #endif
 
-    probeCog := cogspin(NEWCOG, runProbeBody(), @suite_stack)
-    utils.observeSuiteCog(probeCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS)
+#ifdef COG0_FIRST
+    debug("  [tier-bisect] LIMB ORDER: cog0 first, then launched (-D COG0_FIRST)")
+    runCog0Limb()
+    ' Captured but not acted on: the launched limb runs LAST under this flag, so there is
+    ' no second limb left to refuse. The refusal guard below is what the default order
+    ' buys, and giving it up is part of the price of the order control.
+    bLaunchedFinished := runLaunchedLimb()
+#else
+    debug("  [tier-bisect] LIMB ORDER: launched first, then cog0 (default)")
+    bLaunchedFinished := runLaunchedLimb()
+    if bLaunchedFinished
+        runCog0Limb()
+    else
+        ' REFUSED, not skipped quietly. The observer cogstopped the probe cog mid-command,
+        ' so the worker cog is part-way through a transaction and the driver's mailbox is
+        ' whatever that left. A cog-0 limb run against that state would measure the wreck
+        ' and print it in a line labelled callerCog=cog0 -- a false reading about the axis
+        ' this file exists to measure.
+        debug("  [tier-bisect] COG0 LIMB REFUSED: the launched limb never finished, so the")
+        debug("  [tier-bisect] driver state is a wreck and a second reading would describe it,")
+        debug("  [tier-bisect] not cog 0. This run carries the launched limb ONLY.")
+#endif
 
     debug(" ")
     debug("END_SESSION")
+
+
+PRI runLaunchedLimb() : bFinished | probeCog
+' LIMB ONE -- the agreed shape, and the same one SD_RT_recovery_tests uses.
+'
+' The body runs on a cog whose stack we allocated, sentinel-filled and guarded, and cog 0
+' stays shallow and touches no SD hardware. The observer cannot be the thing that fails,
+' and the depth the probe reaches is a measurement rather than a hope.
+'
+' @returns bFinished - TRUE if the probe cog set its done flag; FALSE means the observer
+'                      timed it out and cogstopped it, which the caller must not ignore.
+
+    suite_done := 0
+    probeCog := cogspin(NEWCOG, runProbeBody(), @suite_stack)
+    utils.observeSuiteCog(probeCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS)
+    bFinished := suite_done <> 0
+
+
+PRI runCog0Limb()
+' LIMB TWO -- THE COMPARISON LIMB. The identical body, called inline on cog 0, no cogspin.
+'
+' *** READ THIS BEFORE COPYING IT ANYWHERE. *** Running a driver call on cog 0 is exactly
+' what this project's testing shape forbids, and that prohibition is NOT being softened
+' here. This limb is the other setting of the variable under measurement: the whole
+' question is whether the caller's cog changes the outcome, and a question about a
+' variable cannot be answered from one of its values. It runs with no observer, no stack
+' watermark and no guard, because cog 0's stack belongs to the interpreter -- those are
+' properties of the shape being measured, not gaps to be filled in.
+
+    debug("  [tier-bisect] COG0 LIMB: comparison limb only -- the caller-cog axis IS the")
+    debug("  [tier-bisect] subject here. This is NOT a return to cog-0 testing.")
+    runProbe(@ccCog0)
 
 
 PRI runProbeBody()
@@ -275,13 +406,16 @@ PRI runProbeBody()
 ' so that an early return inside the probe still tells the observer the run finished
 ' instead of leaving it to time out.
 
-    runProbe()
+    runProbe(@ccLaunched)
     suite_done := 1
 
 
-PRI runProbe() | status, tierName, entryName, rxTimeouts, warnings, spiHz
-' Build one grid cell: call ONE entry point ONCE at ONE flag tier, and report it.
-' Every line of this method runs on the launched cog -- no SD call is reachable from go().
+PRI runProbe(callerName) | status, tierName, entryName, rxTimeouts, warnings, spiHz
+' Build one grid cell LIMB: call ONE entry point ONCE at ONE flag tier, and report it.
+' Identical code on both limbs -- the ONLY difference between them is the cog executing it,
+' which is the entire point, and which callerName records in the line.
+'
+' @param callerName - @ccLaunched or @ccCog0; goes into the report line as callerCog=
 
 #ifdef TIER_SUITE
     tierName := @tnSuite
@@ -308,15 +442,22 @@ PRI runProbe() | status, tierName, entryName, rxTimeouts, warnings, spiHz
     warnings   := sd.cardWarnings()             ' ungated
     spiHz      := sd.getSPIFrequency()          ' ungated -- puts the achieved clock on the record
 
-    reportLine(status, tierName, entryName, rxTimeouts, warnings, spiHz)
-    reportProse(status)
+    reportLine(status, tierName, entryName, callerName, rxTimeouts, warnings, spiHz)
+    reportProse(status, callerName)
 
     sd.stop()
     waitms(300)
 
 
-PRI reportLine(status, tierName, entryName, rxTimeouts, warnings, spiHz) | stallOps, stallSeq, sckIn, sckZ, misoZ, mbWatch
-' Emit the single machine-greppable line. Grep key: "TIERBISECT ".
+PRI reportLine(status, tierName, entryName, callerName, rxTimeouts, warnings, spiHz) | stallOps, stallSeq, sckIn, sckZ, misoZ, mbWatch
+' Emit one machine-greppable line for THIS LIMB. Grep key: "TIERBISECT ".
+'
+' *** callerCog IS THE FIELD THAT MAKES A TWO-LIMB LOG READABLE. *** tier and entry come
+' from the build command and could in principle be recovered from it; callerCog cannot,
+' because both limbs come out of ONE build. A TIERBISECT line without it is ambiguous
+' about the only axis this binary varies at runtime, which would be worse than no line.
+' It sits immediately after entry= so the three axes read together, and AFTER the
+' "TIERBISECT tier=" prefix that every archived transcript already starts with.
 '
 ' Three variants, one grep target. The stall registers are DEBUG-tier, so a LEAN build
 ' cannot read them -- and it prints "n/a" rather than 0. A floor printed as a value is
@@ -343,6 +484,7 @@ PRI reportLine(status, tierName, entryName, rxTimeouts, warnings, spiHz) | stall
     sckIn, sckZ, misoZ := sd.getRxStall1Pins()
     if sckIn == -1
         debug("TIERBISECT tier=", zstr_(tierName), " entry=", zstr_(entryName), ...
+              " callerCog=", zstr_(callerName), ...
               " clk=", udec_(clkfreq), " status=", sdec_(status), ...
               " rxTimeouts=", udec_(rxTimeouts), " warnings=", uhex_long_(warnings), ...
               " spiHz=", udec_(spiHz), " mailboxWatch=", zstr_(mbWatch), ...
@@ -351,6 +493,7 @@ PRI reportLine(status, tierName, entryName, rxTimeouts, warnings, spiHz) | stall
               " stall1SckIn=n/a stall1SckZ=n/a stall1MisoZ=n/a")
     else
         debug("TIERBISECT tier=", zstr_(tierName), " entry=", zstr_(entryName), ...
+              " callerCog=", zstr_(callerName), ...
               " clk=", udec_(clkfreq), " status=", sdec_(status), ...
               " rxTimeouts=", udec_(rxTimeouts), " warnings=", uhex_long_(warnings), ...
               " spiHz=", udec_(spiHz), " mailboxWatch=", zstr_(mbWatch), ...
@@ -359,6 +502,7 @@ PRI reportLine(status, tierName, entryName, rxTimeouts, warnings, spiHz) | stall
               " stall1SckZ=", uhex_long_(sckZ), " stall1MisoZ=", uhex_long_(misoZ))
 #else
     debug("TIERBISECT tier=", zstr_(tierName), " entry=", zstr_(entryName), ...
+          " callerCog=", zstr_(callerName), ...
           " clk=", udec_(clkfreq), " status=", sdec_(status), ...
           " rxTimeouts=", udec_(rxTimeouts), " warnings=", uhex_long_(warnings), ...
           " spiHz=", udec_(spiHz), " mailboxWatch=", zstr_(mbWatch), ...
@@ -367,13 +511,15 @@ PRI reportLine(status, tierName, entryName, rxTimeouts, warnings, spiHz) | stall
 #endif
 
 
-PRI reportProse(status)
-' Human-readable verdict beside the greppable line, including which control this cell is.
+PRI reportProse(status, callerName)
+' Human-readable verdict beside the greppable line, including which control this cell is
+' and which limb produced it. The limb is named in the prose as well as in the machine
+' line because a reader scanning a two-limb log reads the prose first.
 
     if status < 0
-        debug("  [tier-bisect] entry point FAILED, status ", sdec_(status))
+        debug("  [tier-bisect] callerCog=", zstr_(callerName), " entry point FAILED, status ", sdec_(status))
     else
-        debug("  [tier-bisect] entry point SUCCEEDED, status ", sdec_(status))
+        debug("  [tier-bisect] callerCog=", zstr_(callerName), " entry point SUCCEEDED, status ", sdec_(status))
 
 #ifndef SD_INCLUDE_MAILBOX_CHECK
     debug("  [tier-bisect] mailbox watch NOT armed at this tier -- a WAITATN wedge would be")
