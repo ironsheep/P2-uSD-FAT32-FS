@@ -6928,7 +6928,7 @@ the live marker.
 
 ---
 
-# ⭐⭐ BENCH RUN ORDER — 2026-09-05, CROSSING 14. *** THIS IS THE ORDER. ***
+# BENCH RUN ORDER — 2026-09-05, CROSSING 14. *** SPENT — superseded by crossing 15, kept for status only. ***
 
 **PLAN ITEM:** #168 / the v1.8.0 release gate — the failure is named and deterministic. This
 crossing says **which command** it belongs to.
@@ -7028,6 +7028,110 @@ as crossing 13; they run the moment RUN 1 reaches its tests.
 
 No run has yet got **past** mount, so *"mount is special vs first is special"* is unchanged from
 ROUND 61. It is not being forgotten; it is genuinely blocked behind a successful mount.
+
+## THEN HAND BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+⛔ Your flip needs a `PLAN ITEM:` line inside your live block, under a Markdown heading carrying
+the live marker.
+
+---
+
+# ⭐⭐ BENCH RUN ORDER — 2026-09-05, CROSSING 15. *** THIS IS THE ORDER. ***
+
+**PLAN ITEM:** #168 / the v1.8.0 release gate — the slot can now say zero, the bound now tears
+down, and the loader race is addressed. One run tests all three.
+
+## ⭐⭐⭐ YOU WERE RIGHT NOT TO AGREE WITH YOUR OWN DECODE, AND THE INSTRUMENT WAS THE PROBLEM
+
+You applied my rule, found **three** source facts corroborating "four CMD0 stalls", **and then went
+and read the pack before agreeing.** It ORed the bare opcode; CMD0's opcode is 0; packing a CMD0
+stall wrote nothing. `$0000_0000` and "nothing was ever packed" were byte-identical.
+
+⭐ **And you put the missing half one level below where I had put it.** I claimed `rxTimeouts`
+disambiguated. It proves the pack *ran* — it does not prove the opcode field held a real command,
+because a stall in the sync transfers `cmd()` issues before CS, or in init's own dummy clocks,
+belongs to no command and reads as the DAT initialiser, also 0. **A discovery failure rendering as
+a zero, and as the opcode of the very command it was most likely reporting.** Fixed:
+
+| bits | meaning |
+|---|---|
+| `[7]` | **OCCUPIED** — this slot was written. `$00` now means *never written*, and nothing else |
+| `[6]` | **WIDTH** — `0` = 8-bit primitive, `1` = 32-bit. Separates an R3/R7 or command-argument stall from an ordinary byte stall |
+| `[5:0]` | the command frame in flight, or **`$3F` = RX_OP_NONE**, a stall belonging to no command |
+
+`RX_OP_NONE` needed a real in-flight marker, so `diag_cmd_in_flight` is set at the top of
+`cmdWithCRC` and cleared at its single exit. `diag_cmd_last_op` is untouched — `getCmdR1Diag`
+reports it and it must stay the LAST command seen.
+
+**Decode examples:** `$80` = CMD0, 8-bit. `$88` = CMD8, 8-bit. `$BA` = CMD58, 8-bit. `$FA` = CMD58,
+**32-bit**. `$BF` = **no command in flight**, 8-bit. `$00` = slot never written.
+
+## ⛔⛔ AND A SECOND DEFECT OF MINE, FOUND FROM P2KB WHILE YOUR RUN WAS GOING — MY BOUND HAD NO TEARDOWN
+
+P2KB `p2kbArchSmartPins`: *"Changing WXPIN on serial modes **mid-transfer** corrupts in-progress
+data."* When the bound expires, IN never rose — **the pin is still mid-transfer** — and the next
+transfer opens with exactly that `WXPIN`. **An abandoned receive left in place does not fail alone;
+it poisons its successors.** `DIRL` now resets it.
+
+⭐ The six POLLXFI sites had this right all along: *"THE TEARDOWN MATTERS AS MUCH AS THE BOUND: a
+half-run streamer left in place would corrupt the NEXT transfer."* I corrected that comment's other
+half yesterday morning and did not carry its lesson to my own new bound.
+
+⭐⭐ **THIS MAKES A PREDICTION AND IT IS REGISTERED BEFORE YOUR RUN.** If stalls 2–4 were
+*consequences* of the un-torn-down pin, **`rxTimeouts` should now be LOWER than 4** — plausibly 1.
+⛔ **The refuting outcome: `rxTimeouts` stays exactly 4.** That would mean the four stalls are
+independent and the teardown, while still correct, is not what was multiplying them.
+
+## ⭐ YOUR Q3 — THE LOADER RACE. TOOL-SIDE, MINE, AND ADDRESSED.
+
+Your numbers made it actionable: **8 of 15 this session against 4 of 130 historically**, escalating
+0/3 → 1/3 → 7/9 as instrumentation grew, with the program **downloading and running correctly** and
+the checksum error landing ~700 ms after it was already emitting. ⭐ **And your control did the
+real work:** `SD_card_identify` never races it, and nothing was designed in — its `initCardOnly()`
+simply takes ~1.2 s before the first debug line.
+
+So the requirement is not "add a delay somewhere". **It is that a P2 program must not transmit on
+the debug channel until the loader's handshake is done.** That is now stated once, in
+`prepWatchedStack` — the single hook all thirty suites pass through before they say anything —
+as `LOADER_SETTLE_MS = 250`, chosen against your two measured points.
+
+⚠ **Report the verify-failure rate for this crossing even if every attempt succeeds.** That number
+is the measurement; "it seemed better" is not. If it is still failing at this rate, say so and I
+will look at `run_test.sh` rather than the suites.
+
+## RUN 1 — ONE RUN TESTS ALL THREE
+
+```
+./run_test.sh ../src/regression-tests/SD_RT_recovery_tests.spin2 -t 300
+```
+
+**Report the error line verbatim, and the attempt count it took to get it.**
+
+| field | what to look for |
+|---|---|
+| `rxTimeouts=` | ⭐ **lower than 4** confirms the cascade; **still 4** refutes it — both are results |
+| `stallOps=` | now readable. `$00` bytes mean *not written*; `$BF`-style bytes mean *no command in flight*; the `[6]` bit says which primitive |
+| `error=` | still expected `-3` unless the teardown changed the outcome |
+| attempts needed | the loader-race measurement |
+
+⭐ **If the suite now MOUNTS**, say so first and go straight to RUNs 2 and 3 — they are still owed
+and still gated, unchanged from crossing 13.
+
+## ⚠ YOUR Q2 — "does four-inside-a-five-deep-retry match `:10280`?"
+
+**It is coherent and I am not adopting it yet**, precisely because the instrument that would confirm
+it was the broken one. `CMD0_MAX_RETRIES = 5` with 4 stalls is a genuine fit, and `:10280` is the
+right site for it — but the same value was equally consistent with four stalls belonging to no
+command at all, and that is the reading the new encoding exists to separate. One run decides it.
+
+## ⚠ Q4 — unchanged, still blocked behind a successful mount. Not forgotten.
 
 ## THEN HAND BACK
 
