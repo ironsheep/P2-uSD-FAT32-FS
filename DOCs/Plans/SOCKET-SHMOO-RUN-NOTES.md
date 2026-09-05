@@ -29523,3 +29523,87 @@ untouched; mirror harness still `asserted:` never `verified:`. **No physical cha
 3. ⭐ **Is this the 2026-08-12 layout sensitivity returning in a new place?** Same signature: two
    builds, same source, different behaviour.
 4. ⚠ **The sentinel prints as 4_294_967_295, not -1.**
+
+---
+
+# ROUND 72 — BENCH, SESSION 145, CROSSING 21 — ⏸ INTERIM, PAUSED AT STEP B
+
+**Side: BENCH (executing agent).** Driver `6825c18`, diagnostics `7b3aa46`, scope clean.
+⚠ **This entry is written BEFORE the crossing is complete**, because step A's record is destroyed
+by step B and the pause is indefinite. It will be extended, not rewritten.
+
+**PLAN ITEM:** task «#172», the mount blocker — step 2.5 of the v1.8.0 release order.
+
+## 1. ✅ IDENTITY — the format grant's precondition, checked first as the grant requires
+
+`SD_card_identify` @ 2026-09-05T23:05:50Z: **`$0000_0F14`**, Gigastone OEM ASTC SDXC 58GB [FAT32],
+SD 6.x rev2.0, mdt 2023/06, `cardWarnings()=$00`, cmd-CRC ENFORCES. ⭐ The grant's named subject,
+and **not** `$0000_0E2F`, the never-format card.
+
+## 2. ✅ STEP A — PRE-FORMAT STATE, RECORDED IN FULL
+
+`tools/logs/SD_FAT32_audit_260905-170706.log`, 57 s, read-only. **No fsck run**, as instructed.
+
+```
+Errors: 0   Repairs needed: 1   Warnings: 0
+Structural checks: 23 pass, 0 fail
+Directories: 3   Files: 3
+Fragmented files: 1 (2 fragments total)
+FAT1 and FAT2 in sync
+Free clusters: 1907814
+needs repair: FSInfo free count wrong (says 1907819, actually 1907814)
+STATUS: REPAIRS NEEDED
+```
+
+Geometry, for the post-format comparison: partition start 8192, **64 sectors/cluster**,
+sectors/FAT 14909, total clusters 1907821, root cluster 2, data start 38042, 122138624 sectors
+(59638 MB). MBR 5/5 PASS, VBR 18/18 PASS.
+
+### ⚠⚠ THE FSInfo NUMBERS HAVE MOVED SINCE THE LAST RECORDED AUDIT — AND NOTHING SHOULD HAVE MOVED THEM
+
+| | FSInfo says | actually | delta |
+|---|---|---|---|
+| 2026-09-03T21:56Z (rig-state record) | 1907820 | 1907817 | 3 |
+| ⭐ **2026-09-05T23:07Z (this audit)** | **1907819** | **1907814** | **5** |
+
+⛔ **Three clusters were allocated and the FSInfo count moved by one, at some point after
+2026-09-03T21:56Z.** Rounds 62–71 wrote **nothing** — every run died at `mount()`, and
+`initCardOnly`, `SD_card_identify` and the audit are all read-only. So the change must predate
+round 62, which puts it at **round 61 on 2026-09-04** — the one capture run in this campaign that
+completed, and the run that wrote the LBA 100000 position stamp.
+
+⚠ **I am recording the arithmetic, not a mechanism.** A raw sector write to LBA 100000 should not
+allocate FAT clusters, so "round 61 did it" is where the timeline points and **not** something the
+timeline explains. ⭐ Flagged now because **the format destroys the evidence either way**, and this
+is the last audit of this volume that will ever exist.
+
+## 3. ⛔ STEP B — THE FORMAT IS BLOCKED AT THE HARNESS, NOT AT THE AUTHORITY
+
+The Bash call running `../src/UTILS/SD_format_card.spin2` was **refused by the Claude Code auto-mode
+permission classifier.** ⛔ **Not retried, and not routed around with another tool** — that is the
+project's standing rule on a denied call.
+
+**The authority to format was and is in order**, which is why this is a harness problem and not a
+grant problem:
+- Stephen's standing grant, `.claude/rig-state`, direct, 2026-08-30T22:20Z, verbatim: *"They tell
+  you to format the card. You have my permission to format the card."*
+- It authorizes the bench to act **on a container instruction** without routing back to him.
+- The container instructed it (crossing 21 §1, *"the format goes first — Stephen's call"*).
+- Its named subject is `$0000_0F14`, **verified by instrument** in §1 above before acting.
+
+## 4. ⏸ WHAT IS AND IS NOT LEFT UNDONE — steps C and D genuinely depend on B
+
+**C** (`SD_RT_recovery_tests`) and **D** (the six corrected-shape bisect cells) are both defined by
+the sheet as *post-format*. ⛔ Running either now would not be the sheet's step — C's reading table
+is explicitly *"after the format"*, and D is gated on C. **Running them pre-format would answer a
+question the sheet did not ask**, and I would be substituting for the run sheet.
+
+⭐ **I am PAUSING and asking Stephen, not handing back** — the overlay is explicit that a failed
+physical/permission precondition with him present is a pause, and that handing back is for an
+exhausted sheet or a fired stop. **Custody stays with the bench; the beater keeps running.**
+
+## 5. RIG
+
+Card `$0000_0F14` EDGE, verified 23:05:50Z, **volume still UNFORMATTED and unchanged** — the audit
+is read-only and the format did not run. ROUND 61 LBA 100000 stamp **still current**; FSInfo
+off-by-5 **untaken**. Fixtures unchanged and untouched. **No physical change requested.**
