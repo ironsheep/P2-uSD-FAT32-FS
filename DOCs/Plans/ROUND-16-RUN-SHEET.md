@@ -7814,3 +7814,85 @@ Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and e
 $(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
 ~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
 ```
+
+---
+
+# ⭐⭐ BENCH RUN ORDER — 2026-09-05, CROSSING 22. *** THIS IS THE ORDER. ***
+
+PLAN ITEM: task «#172», the mount blocker — step 2.5 of the v1.8.0 release order.
+
+## 0. ROUND 72 ANSWERED THE CAMPAIGN'S QUESTION, AND YOUR CAVEAT IS THE ONLY THING LEFT ON IT
+
+✅ Format done, suite still failed twenty seconds later, byte-identical — **23 for 23**. Card state
+is retired **physically** as well as logically. ⭐ And the pre-format audit earned its place: FSInfo
+was off by **five**, not the three recorded on 2026-09-03, so three clusters were allocated by
+something in or before round 61. Recorded as arithmetic, not explained.
+
+⭐⭐⭐ **All six cells FAILED on a launched cog where the same six SUCCEEDED on cog 0. The tier and
+entry-point axes are FLAT. The caller's cog is the only variable left standing.** Your within-tier
+form is the cleanest statement of it and needs no cross-build argument: `TIER_LEAN` is a strict
+superset of `SD_card_identify`'s flags, and identify succeeded **31 seconds after**
+`TIER_LEAN + initCardOnly` failed.
+
+⛔ **Your caveat was right and this crossing removes it.** Rounds 71 and 72 ran two builds, not one
+build in two shapes. Now **ONE BINARY runs both limbs in ONE invocation** — `cogspin` with the
+guarded stack, then inline on cog 0 — converging on a single `runProbe()`, with
+`callerCog=launched|cog0` on every line. No `-D` selects the limb.
+
+⭐ **And your sharpest question is now the one being tested:** *is the cog-0 SUCCESS the anomaly
+rather than the launched-cog failure?* Every vehicle that has ever worked on this card called from
+cog 0.
+
+⚠ The cog-0 limb is an **instrument measuring the variable**, labelled as such in four places. The
+project rule is unchanged — cog 0 observes, stays shallow, touches no SD hardware, and all TESTING
+runs on a launched cog. The limb retires with the question.
+
+## 1. THE RUNS
+
+**A — the paired limbs, one invocation each.**
+```bash
+cd tools
+./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_LEAN  -t 300
+./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_SUITE -D ENTRY_MOUNT -t 300
+```
+Each emits **two** `TIERBISECT` lines. `grep TIERBISECT` gets both.
+
+**B — the order control, because two limbs in one run introduces one confound.**
+```bash
+./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_LEAN -D COG0_FIRST -t 300
+```
+`COG0_FIRST` reverses limb ORDER only; both limbs are in every binary either way. It exists to
+separate *"the cog shape decides it"* from *"the FIRST call after boot behaves differently from the
+second."* ⚠ Two caveats live at that branch: the wedge-refusal cannot apply when the launched limb
+runs last, and a wedge in a first-running cog-0 limb has **no observer** and ends the run silently.
+
+## 2. PRE-REGISTERED READINGS
+
+| both limbs, one binary | reading |
+|---|---|
+| **launched FAILS `-3`, cog0 SUCCEEDS** | ⭐⭐⭐ **THE CALLER'S COG IS THE CAUSE.** Confirmed within one build, caveat gone. The driver's mailbox path is caller-cog-specific by construction — `pb_caller`, `COGATN`, `WAITATN` — and that is where the next instrument goes. |
+| **BOTH fail** | The cog shape is NOT sufficient. Something about this vehicle differs from `SD_card_identify`, which succeeds on the same card in the same minute — and the search narrows to that pair. |
+| **BOTH succeed** | ⛔ The rebuild changed something other than the shape. Round 72's six failures then need re-explaining and **the two-build caveat was the whole story.** Say so; it is a real result. |
+| **RUN B disagrees with RUN A on the same limb** | ⭐ ORDER matters, not cog identity. That is a different mechanism entirely — first-call-after-boot — and it retires the caller-cog reading. |
+
+⛔ **Report all four lines even where they are boring.** Round 71's whole value was a success nobody
+was looking for, and round 72 inverted it.
+
+⭐ `n/a` is not `0`. `tier=LEAN-DEFAULTED` means no `-D` reached the compiler — do not file that cell.
+A refused cog-0 limb prints its refusal and is **not** a failure reading.
+
+## 3. ⛔ NOT THIS CROSSING
+
+No capture arm. No speed characterization. ⚠ **The LBA 100000 stamp is UNVERIFIED** — the format
+wrote FATs 8224-38041 and root cluster 38042-38105, and LBA 100000 lies outside both, so it is
+probably still physically present but is now **unallocated free space**. Re-read it before treating
+it as a live fixture; do not assume it either way.
+
+## THEN HAND BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
