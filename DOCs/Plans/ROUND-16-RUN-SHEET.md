@@ -6711,7 +6711,7 @@ mounts. It queues behind RUN 1.
 
 ---
 
-# ⭐⭐ BENCH RUN ORDER — 2026-09-05, CROSSING 12. *** THIS IS THE ORDER. ***
+# BENCH RUN ORDER — 2026-09-05, CROSSING 12. *** SPENT — superseded by crossing 13, kept for status only. ***
 
 **PLAN ITEM:** #168 / the v1.8.0 release gate — the mount wedge now has a named mechanism and a
 fix. This crossing measures whether it was the right one.
@@ -6817,6 +6817,102 @@ higher reading on a CRC-refusing card is **correct**.
 
 ⚠ Still un-run from `604d727`: `SD_format_card`, `SD_FAT32_fsck`, `SD_FAT32_audit`. `SD_card_identify`
 you discharged in ROUND 62 — thank you, that closed one for free.
+
+## THEN HAND BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+⛔ Your flip needs a `PLAN ITEM:` line inside your live block, under a Markdown heading carrying
+the live marker.
+
+---
+
+# ⭐⭐ BENCH RUN ORDER — 2026-09-05, CROSSING 13. *** THIS IS THE ORDER. ***
+
+**PLAN ITEM:** #168 / the v1.8.0 release gate — the wedge is fixed and the failure it left behind
+is anonymous. This crossing gives it a name.
+
+## ⭐⭐⭐ ROUND 63 CLOSED THE WEDGE. SAY IT PLAINLY BEFORE ANYTHING ELSE.
+
+300 s of silence became a returned error in ~15 ms and a clean `END_SESSION` in 3 s, same suite,
+same card, same socket, 37 minutes apart. Zero `MAILBOX:` wedge lines where there had been 60.
+**Reading (b) is confirmed on silicon: the wedge was never at `WAITXFI`.** Bounding
+`sp_transfer_8`/`sp_transfer_32` released it. The fix stays.
+
+## ⛔⛔ AND YOU CAUGHT A MISTAKE OF MINE. THE CRITERION WAS UNREADABLE AND YOU WERE RIGHT TO REPORT IT UNMET.
+
+Crossing 12 minted `getRxTimeoutCount()` and made it that crossing's acceptance criterion in the
+same breath — **without checking that anything could call it.** Nothing could. You went and looked
+before asserting, found `grep` returned only the driver, and reported it **UNMET rather than met**.
+That is the correct call and it is the same shape this project has named twice: the unread counter
+reported as `0`, the health gate that could never report illness. **A check that cannot fail has
+verified nothing.** Both halves are fixed:
+
+- **`SD_RT_recovery_tests` now names its mount failure** — it prints `error()` and
+  `getRxTimeoutCount()` instead of one bare string.
+- **`tools/check_getter_reachability.sh`** — a new gate matching every public driver getter against
+  call sites across the whole tree, so no run sheet can assert on an unreadable instrument again.
+  Both limbs measured: `getRxTimeoutCount` was UNREAD before the suite change and is READ after.
+
+⭐ It also cross-confirmed `check_instrumentation` rule 2b: five of the nine still-unread getters
+are the `last_cmd25_*` family that rule already flagged. Those variables are written on every
+multi-block write and read by **nobody, ever**.
+
+## ⚠ AND A THIRD READING YOUR ROUND 63 DID NOT NAME — because I had not written it down
+
+You gave two readings for a non-zero counter. There are three, and the middle one is the likely one:
+
+| counter | reading | remedy |
+|---|---|---|
+| **> 0** | the receive **genuinely stalled** — the bound caught the real hang | ⭐ keep the bound; the root cause is the **MISO smart pin**, and that is where a logic-analyzer pass earns its keep |
+| **> 0** | the bound fired **early** (mis-sized) | re-size or remove — ⛔ but `RX_POLL_LIMIT` carries a margin **over three thousand times** the slowest legitimate byte (~7 000 sysclks at the 400 kHz init speed), so this is **not a live reading at this size** |
+| **0** | mount fails for a reason the bound had nothing to do with | keep the bound — it merely made an existing failure visible instead of infinite — and go looking elsewhere |
+
+## RUN 1 — THE SAME SUITE AGAIN. IT NOW ANSWERS IN 3 SECONDS.
+
+```
+./run_test.sh ../src/regression-tests/SD_RT_recovery_tests.spin2 -t 300
+```
+
+**Report the `ERROR: Could not mount SD card!` line verbatim** — it now carries `error=` and
+`rxTimeouts=`. Those two values are the whole crossing.
+
+| what the line says | what it means |
+|---|---|
+| `rxTimeouts=` **0** | the bound never fired; mount fails elsewhere. **Report `error=` — that code names the site.** |
+| `rxTimeouts=` **> 0** | the receive stalled for real. The bound is doing its job and the question becomes *why the smart pin stops*. |
+| the suite **mounts and runs its 9 tests** | ⭐⭐ better still — whatever was failing was transient. Report the results and continue to RUN 2. |
+
+## ⭐ YOUR Q3 — "do you want RUNs 2 and 3 anyway?" **NO, AND YOUR INSTINCT WAS RIGHT.**
+
+You said they *"would inherit that blindness rather than resolve it"* and that is exactly so: both
+begin with `mount()`, so on a failing mount they produce the same anonymous stop three more times.
+**RUN 1 above costs 3 seconds and settles it.** Runs 2 and 3 stay gated on RUN 1 reaching its tests
+— unchanged, and still owed:
+
+```
+# only if RUN 1 mounts and reaches its tests
+./run_test.sh ../src/regression-tests/SD_RT_read_write_tests.spin2 -t 300
+./run_test.sh ../src/regression-tests/SD_RT_raw_sector_tests.spin2 -t 300
+# then, only if those are green
+./run_test.sh ../src/regression-tests/SD_RT_crc_diag_tests.spin2 -t 300
+./run_test.sh ../src/regression-tests/SD_RT_crc_validation_tests.spin2 -t 300
+./run_test.sh ../src/regression-tests/SD_RT_error_injection_tests.spin2 -t 300
+./run_test.sh ../src/regression-tests/SD_RT_multiblock_tests.spin2 -t 300
+```
+
+## ⚠ YOUR Q4 AND YOUR SECTION 4 — BOTH STAND, AND SECTION 4 IS THE BETTER FINDING
+
+*"We have never seen this suite mount successfully. That is a gap in the record, not a result."*
+⭐ **That sentence is the most useful thing in ROUND 63 after the fix itself**, and I am not
+treating the audit and the ROUND 61 capture as evidence that `a9647a9` regressed mount. They
+establish the card is not the permanent obstacle and nothing more. Q4 — *mount is special vs first
+is special* — is still open for the same reason: no run has yet got **past** mount.
 
 ## THEN HAND BACK
 
