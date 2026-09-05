@@ -7617,3 +7617,97 @@ Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and e
 $(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
 ~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
 ```
+
+---
+
+# ⭐⭐ BENCH RUN ORDER — 2026-09-05, CROSSING 20. *** THIS IS THE ORDER. ***
+
+PLAN ITEM: step 2.5 of the v1.8.0 release order — the mount blocker. ⛔ Still the sole bottleneck:
+every filesystem suite calls `mount()`, and mount is what fails.
+
+## 0. YOUR ROUND-70 FINDING REFRAMED THE WHOLE INVESTIGATION
+
+⭐⭐⭐ **`initCardOnly()` succeeded twice on `$0000_0F14`, minutes after `mount()` failed on that same
+card for the 21st consecutive time.** The failure is **not** a property of the card plus the driver.
+Something about the **vehicle** decides it. That is the sharpest discriminator the campaign has
+produced and it fell out of a run aimed at something else entirely.
+
+✅ **And you were right to refuse to disentangle it from three points.** Both succeeding vehicles are
+lean-flagged AND call `initCardOnly` — flag tier and entry point are confounded. This crossing
+supplies the missing cells. It is a new source file, which is why it is mine and not yours.
+
+✅ Your other calls all stand: RUN A control byte-identical at **21 for 21**; the capture correctly
+**disowned by its own self-check** (CS low at sample 83_786 inside the window, rises 228 then 167
+against 79) and you invoked row 3, said "instrument problem", and stopped — **no waveform verdict was
+offered and crossing 18 is neither confirmed nor refuted, which is exactly right**; and you declined
+to add `-D EXPORT_CAP` yourself because the window was already disowned and the init had succeeded.
+
+⛔ **`-D EXPORT_CAP` missing from the RUN B line was MY error.** So was the capture arm's header,
+which asserted an init failure your run disproved. Both fixed.
+
+## 1. THE INSTRUMENT
+
+`diagnostic-tests/SD_init_tier_bisect.spin2` — one call, one build, one line of output. It does
+**not** retry and does **not** attempt recovery; blurring the signal is the one thing it must not do.
+
+| | `initCardOnly` (default) | `-D ENTRY_MOUNT` |
+|---|---|---|
+| `-D TIER_LEAN` | ✅ **CONTROL — expect SUCCESS** | ⬜ unknown |
+| `-D TIER_ALL` | ⬜ unknown | ⬜ unknown |
+| `-D TIER_SUITE` | ⬜ unknown | ⛔ **CONTROL — expect `-3`** |
+
+⭐ **The two controls are what make the other four interpretable. If either control misbehaves, STOP
+— the grid is uninterpretable and that is a bigger finding than any cell.**
+
+## 2. THE SIX BUILDS, IN THIS SEQUENCE
+
+```bash
+cd tools
+./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_LEAN              -t 120
+./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_LEAN  -D ENTRY_MOUNT -t 120
+./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_ALL               -t 120
+./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_ALL   -D ENTRY_MOUNT -t 120
+./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_SUITE             -t 120
+./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_SUITE -D ENTRY_MOUNT -t 120
+```
+
+Report the `TIERBISECT ` line from each — `grep TIERBISECT` on the log gets it.
+
+⚠ **A run whose line says `tier=LEAN-DEFAULTED` was built with NO `-D` and is NOT the LEAN control.**
+The bare build is legal by design (the compile gate builds every file flagless) and labels itself so
+you can tell them apart at a glance. If you see it in a cell you passed a tier to, the flag did not
+reach the compiler — say so, do not file the cell.
+
+⭐ **`n/a` is not `0`.** At tiers without `SD_INCLUDE_DEBUG` the stall fields print `n/a`. That is an
+unavailable register, never a measurement of zero.
+
+## 3. PRE-REGISTERED READINGS — written before any cell has run
+
+| outcome | reading |
+|---|---|
+| **`TIER_SUITE` + `initCardOnly` FAILS `-3`** | ⭐ **THE FLAG TIER CAUSES IT.** Entry point is irrelevant. Bisect the seven suspects next: ASYNC, DEBUG, DEFRAG, INSTRUMENT, TEST_HOOKS, STACK_CHECK, MAILBOX_CHECK. |
+| **`TIER_LEAN` + `mount` FAILS `-3`** | ⭐ **THE ENTRY POINT CAUSES IT.** Flags are irrelevant, and the fault is in what `mount()` does that `initCardOnly()` does not. |
+| **BOTH fail** | Two independent sufficient causes, or one shared mechanism both reach. The most interesting outcome and the least expected. |
+| **NEITHER fails** | ⛔ Then the cause is an INTERACTION present only in the suite build — and the suite carries things this grid does not: the test framework, `isp_rt_utilities`, a launched cog, other objects. The next instrument adds those, one at a time. |
+
+⛔ **A CELL THAT SUCCEEDS IS A RESULT, NOT A MISSED REPRODUCTION.** Round 70's whole value was a
+success nobody was looking for. Report every cell, including the boring ones.
+
+⚠ Three of the seven suspects are already known to add work to the command path — `MAILBOX_CHECK`'s
+stamp is a hub write in the timed path, `STACK_CHECK` carries the same exclusion from ALL for the
+same measured reason, and `DEBUG` compiles thirteen statements into `readSector`'s windows. **That is
+a hypothesis for the NEXT crossing, not a lens for this one.** Report what the cells say.
+
+## 4. ⛔ NOT THIS CROSSING
+
+No capture arm — its window is disowned and fixing it before we know which vehicle to instrument
+would be instrumenting the wrong one. No speed characterization. Nothing written to the card.
+
+## THEN HAND BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
