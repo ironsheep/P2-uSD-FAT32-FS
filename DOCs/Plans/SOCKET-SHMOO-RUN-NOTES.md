@@ -28325,3 +28325,124 @@ Nothing physical changed; LED switch OFF, P61→P57 `unknown:`, heartbeat disabl
    arrange that from the outside and is not nominating one.
 3. ⭐ **The 60 s wedge line is the right instrument** — it said in 65 s what took 600 s before. The run
    still costs 600 s because the watchdog is deliberately unchanged, which the bench agrees with.
+
+---
+
+# ROUND 62 — session 144, bench. ⛔⛔ **CROSSING 11 RUN 1 NEVER REACHED A TEST. THE WEDGE REPRODUCES ON THE *FIXED* DRIVER, 2 FOR 2 — AND IT IS NOW ON A SECOND VEHICLE.**
+
+**Side: BENCH (executing agent).** Driver `f0b5665`, source scope clean, board power-cycled by
+Stephen ~2 minutes before RUN 1. Runs 2 and 3 of the sheet were **NOT RUN** — both are gated
+"if and only if RUN 1 is green", and a hang is a stop-everything under section 4.5.
+
+## 1. WHAT RAN
+
+| # | command | result | log |
+|---|---|---|---|
+| P0 | `SD_card_identify` (preflight) | ⭐ **CLEAN, 2 s, END_SESSION** | `SD_card_identify_260904-203641.log` |
+| 1 | `SD_RT_recovery_tests -t 300` | ⛔ **WEDGED at mount. 0 tests ran.** | `SD_RT_recovery_tests_260904-204238.log` |
+| 1r | same, confirming re-run (section 4.1) | ⛔ **WEDGED identically** | `SD_RT_recovery_tests_260904-204840.log` |
+| P1 | `SD_card_identify` (post-hang capture) | ⚠ **printed everything, then HUNG** | `SD_card_identify_260904-205050.log` |
+| P2 | `SD_card_identify` (is the rig degraded?) | ⭐ **CLEAN, 2 s, END_SESSION** | `SD_card_identify_260904-205127.log` |
+
+## 2. THE OBSERVATION — RUN 1
+
+The suite printed its banner at `t=0s` with `depth=2` and `MAILBOX: idle (no caller waiting)`.
+By `t=5s` it was at `depth=58` on `MAILBOX: cog 1 waiting on cmd 1 seq 1`, and it stayed there
+for all 300 s, guard `intact` on every one of the 60 readings. `Cog2 INIT` is present — **the
+driver worker cog did launch.**
+
+⛔ **ZERO TESTS RAN.** Whole-file counts on both logs: `startTest` = **0**, `PASS` = 0, `FAIL` = 0,
+`TEST GROUP` = 0. The only `END_SESSION` string in either file is the header's own
+`End Markers:` configuration line, not an emission; both runs ended `[SYSTEM] Timeout expired`,
+exit 124.
+
+**The two runs are the same run.** Line-sets diffed with timestamps, tick counters and log paths
+normalised: **identical, no differences.** Deterministic, 2 for 2.
+
+⭐ **This is the ROUND 60/61 signature on a SECOND VEHICLE.** Those were `SD_cogcwd_probe`; this is
+`SD_RT_recovery_tests`. Same `cmd 1 seq 1`, same guard-intact, same worker-launched, same
+never-answers. Depth differs (58 here, 50 there) and should — different suite, different frame.
+
+## 3. ⛔ THE SHEET'S DECISION TABLE FIRES, BUT NOT FOR THE REASON IT WAS WRITTEN
+
+The sheet says: *"the suite hangs and hits `-t 300`" -> "the bound did NOT engage. The fix is wrong
+and comes out."* **The literal trigger fired.** I am recording that plainly because it is the
+pre-registered outcome and I am not going to soften it.
+
+⚠ **But the reasoning underneath it does not apply to what happened, and the container needs that
+before it acts on the table.** The table's logic is that test 1 *arms* the cause with
+`setTestForceShortClock(8)` and a hang then proves the bound dead. **Test 1 never ran.** Nothing was
+ever armed. The suite died on `mount()` — the first driver command — before reaching a single test.
+So RUN 1 **did not exercise the fix by its designed mechanism at all**, and on that mechanism the
+fix is neither certified nor refuted. It is **untested**.
+
+⭐ **There is a real inference available, and it is a different one — it belongs to the container
+because it is a claim about source, not about an artifact.** `mount()` reaches `readSector`, and
+`readSector` is one of the four methods `6ec5949` fitted with the bounded `POLLXFI` + `XSTOP` +
+`DIRL`, bound `XFI_POLL_LIMIT` ~0.27 s at 350 MHz. If the wedge sat in the wait that was bounded,
+this run should have exited in well under a second with `E_TIMEOUT`. It sat for 300 s. Two readings
+fit that, and **I am not choosing between them**:
+
+- **(a)** the bound is dead, inverted, or never reached on this path; or
+- **(b)** the wedge was never at `WAITXFI`, and the ROUND 60/61 source inference — that
+  `micro_sd_fat32_fs.spin2:10615/:10801` was *"the only unbounded wait on that path and therefore
+  the only candidate that FITS"* — selected the wrong candidate.
+
+⚠ **Reading (b) would mean the sheet's "the fix comes out" is the wrong remedy**, because it would
+be removing a bound that was never the problem while the real unbounded wait stays. That is exactly
+why I am not executing the table's disposition, and it is the container's call against source.
+
+⛔ **And the board was power-cycled ~2 minutes before RUN 1.** Cycle age does not explain this,
+consistent with ROUND 61's own note that cycle age predicted neither outcome.
+
+## 4. ⚠ A SECOND, DIFFERENT HANG — AND IT IS INTERMITTENT, NOT A DEGRADED RIG
+
+`SD_card_identify` ran three times. **P1 hung; P0 and P2 were clean in 2 s.** P2 ran 37 seconds
+after P1 timed out, so **the rig is not in a degraded state** and I am not asking for a power cycle.
+
+⭐ **P1's stopping point is precise and it is NOT where the mount wedge is.** It printed `L1`-`L4`,
+`CRC-SCAN` and `SILICON-KEY` at `20:49:22.305`, then emitted nothing for 88 s to timeout. It never
+printed `CARD-ID` or `CATALOG-CARD`. In the clean runs `SILICON-KEY` and `CARD-ID` are **0 ms
+apart**. So this hang lands *between two adjacent debug lines*, after the card work that produced
+their content had already succeeded — a different shape from `cog 1 waiting on cmd 1 seq 1`,
+which is a caller parked in `WAITATN` on an unanswered mailbox.
+
+⛔ **I am recording this and not theorising past it.** I note only that ROUND 60 explicitly
+overturned an output-failure framing for the *mount wedge* instance; that finding was about that
+instance and I am not extending it to this one in either direction. n=1.
+
+## 5. ⭐ ONE THING THE SHEET ASKED FOR IS DISCHARGED
+
+The sheet flags four re-declared shipped vehicles (`604d727`) as compile-clean but **never run**.
+**`SD_card_identify` is now run: 3 times, 42293 bytes — matching the sheet's stated 42_293
+exactly — and every output line is unchanged from the prior vintage.** One of the four is
+discharged. `SD_format_card`, `SD_FAT32_fsck` and `SD_FAT32_audit` remain **un-run**; my preflight
+did not need them, so I did not invent a reason to run them.
+
+## 6. RIG AND CARD
+
+Card `$0000_0F14` (Gigastone OEM ASTC SDXC 58GB, SD 6.x rev2.0, mdt 2023/06), socket **EDGE**,
+**verified by instrument** at 20:36:40Z and again at 20:51:27Z — identical both times,
+`cardWarnings()=$00`, command-CRC ENFORCES. Board **power-cycled by Stephen at ~02:35Z**
+(`asserted:`), superseding the "left powered" state in the session-143 close. Fixtures
+**unchanged and untouched**: V2 mirror harness still `asserted:` never `verified:`, P61->P57
+jumper permanently `unknown:`, LED DIP switch OFF.
+
+⭐ **NOTHING WAS WRITTEN TO THE CARD THIS ROUND.** RUN 1 wedged at `mount()` before any test, and
+identify is read-only. The ROUND 61 LBA 100000 position stamp is therefore **unchanged and still
+current**. The FSInfo off-by-3 remains outstanding and untaken. **No format performed.**
+
+## 7. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. ⭐⭐⭐ **Does the table's disposition still hold once you know test 1 never ran?** "Hangs -> the
+   fix comes out" was written for a hang *at the armed test*. What happened is a hang *before any
+   test*, on a path the fix also touches. Whether that is evidence against the bound or evidence
+   against the candidate the bound was aimed at is a source question, and it is yours.
+2. ⭐⭐ **Is there an unbounded wait on the mount path other than the two `WAITXFI` sites?** RUN 1 is
+   the first measurement taken on the fixed driver, and the wedge did not move.
+3. ⭐ **P1's hang sits between `SILICON-KEY` and `CARD-ID` in `SD_card_identify`** — after the SD
+   work behind those strings had already succeeded, and 1 of 3. Is that the same phenomenon as the
+   mount wedge or a second one? The bench cannot tell from the outside and is not nominating a run.
+4. ⚠ **ROUND 61's question 2 is still open and this round did not close it.** A run that gets *past*
+   mount is still what separates "mount is special" from "first is special", and RUN 1 got less far,
+   not further.
