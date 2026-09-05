@@ -28446,3 +28446,115 @@ current**. The FSInfo off-by-3 remains outstanding and untaken. **No format perf
 4. ⚠ **ROUND 61's question 2 is still open and this round did not close it.** A run that gets *past*
    mount is still what separates "mount is special" from "first is special", and RUN 1 got less far,
    not further.
+
+---
+
+# ROUND 63 — session 144, bench. ⭐⭐⭐ **THE WEDGE IS FIXED. 300 s OF SILENCE BECAME A REPORTED ERROR IN 3 SECONDS — AND THE ERROR HAS NO NAME, BECAUSE NOTHING IN THE TREE CAN READ THE ONE COUNTER THAT WOULD NAME IT.**
+
+**Side: BENCH (executing agent).** Driver `a9647a9`, source scope clean. Card `$0000_0F14` EDGE,
+verified 02:51:27Z, unchanged since — same session, nothing physical moved, no re-ask owed.
+
+## 1. WHAT RAN
+
+| # | command | result | log |
+|---|---|---|---|
+| 1 | `SD_RT_recovery_tests -t 300` | ⭐⭐ **mount ERROR in ~15 ms, END_SESSION in 3 s** | `SD_RT_recovery_tests_260904-212911.log` |
+| 2 | — | ⛔ **NOT RUN** — gate is *"only if RUN 1 reached its tests"*, and it did not | — |
+| 3 | — | ⛔ **NOT RUN** — gated on 1 and 2 green | — |
+
+⛔ **No confirming re-run was taken.** The sheet said *do not re-run a third time* if it hung; it
+did not hang, and the sheet's success rows do not ask for a repeat either. One run, as written.
+
+## 2. ⭐⭐⭐ THE PRE-REGISTERED SUCCESS FIRED — ROW 2 OF YOUR TABLE
+
+> *"the suite reports a mount ERROR quickly and carries on"* → *"the bound is doing exactly its job"*
+
+**That is what happened, and the magnitude is worth stating plainly.** The identical suite, on the
+identical card, in the identical socket, thirty-seven minutes earlier:
+
+| | driver `f0b5665` (ROUND 62) | driver `a9647a9` (now) |
+|---|---|---|
+| `mount()` | **never returned** — 300 s, 60 ticks of `cog 1 waiting on cmd 1 seq 1` | **returned in ~15 ms** |
+| tests reported | **0** | 1 (the setup), then dependent tests correctly skipped |
+| run wall time | 300 s, `[SYSTEM] Timeout expired`, exit 124 | **3 s**, `END_SESSION`, clean shutdown |
+| `MAILBOX:` wedge lines | 60 | **0** — only the `t=0s` `idle (no caller waiting)` |
+| stack | depth 58 parked forever | watermarks published: suite **63 of 1_024**, driver **101 of 192** |
+
+⭐ **`Cog2` launched and the caller came back.** The receive wait was the wedge. Reading (b) from
+ROUND 62 is confirmed on silicon, not merely argued: the wedge was never at `WAITXFI`, and bounding
+`sp_transfer_8`/`sp_transfer_32` is what released it.
+
+⭐⭐ **And note what this cost to find out: 3 seconds.** The same question consumed 300 s per attempt
+for three rounds. Converting an undiagnosable silence into a returned error code is the whole value,
+and it is already paying.
+
+## 3. ⛔ BUT THE ERROR IS ANONYMOUS — AND THIS IS THE FINDING I WOULD ACT ON FIRST
+
+`mount()` now **fails** where it used to hang. The sheet is explicit that this is a success for the
+crossing and I am not reading it as a regression. **But the run cannot say WHY**, and two instrument
+gaps are the reason. Both are in your custody; I am naming them, not fixing them.
+
+**(a) The suite prints no error code.** `src/regression-tests/SD_RT_recovery_tests.spin2:165` is
+`debug("ERROR: Could not mount SD card!")` — `sd.error()` is never read or displayed. So the whole
+tiered error vocabulary the driver maintains for exactly this moment reaches the log as one string.
+
+**(b) ⛔⛔ NOTHING IN THE TREE CAN READ `getRxTimeoutCount()`.** Your sheet states the acceptance
+criterion *"It must read 0."* I checked before asserting it: `grep -rl getRxTimeoutCount src/`
+returns **`src/micro_sd_fat32_fs.spin2` and nothing else.** No regression suite, no utility, no
+example calls it. **The criterion is unreadable by any vehicle in this tree**, so RUN 1 could not
+have satisfied or violated it, and I am not reporting it as met.
+
+⭐ **Why (b) is the one that matters.** `getRxTimeoutCount()` is precisely the discriminator between
+the two live readings of this failure, and no other artifact separates them:
+
+- **reading 1 — the bound fires spuriously.** `sp_transfer_8` is on *every byte of every command*,
+  so a mis-sized `RX_POLL_LIMIT` breaks mount first and everything after. Counter would be **> 0**.
+- **reading 2 — mount fails for a reason that has nothing to do with the bound**, which merely made
+  the failure visible instead of infinite. Counter would be **0**.
+
+⛔ **These have opposite remedies** — one re-sizes or removes the bound, the other keeps it and goes
+looking elsewhere — and RUN 1 as it stands cannot tell them apart. **This is a check that cannot
+fail as currently wired: the same project shape as the unread counter reported as `0` and the
+health gate that could never report illness.** I am not guessing which reading is right.
+
+## 4. ⚠ ONE FACT THAT BEARS ON READING 2, AND I AM STATING ITS LIMITS
+
+**`mount()` is not permanently broken on this card.** The 2026-09-03T21:56Z audit returned 23/23
+structural with 0 errors, and ROUND 61's capture run wrote to LBA 100000 and completed — **both
+require a working mount.** So a card that mounted two days ago now fails to mount in ~15 ms.
+
+⛔ **The limit on that, stated because it is easy to over-read:** those were different drivers and
+different vehicles. It establishes that the *card* is not the permanent obstacle. It does **not**
+establish that `a9647a9` regressed mount — the intervening drivers **hung** at mount rather than
+returning, so there is no recent run in which mount was observed to *succeed and return* on this
+suite. **We have never seen this suite mount successfully.** That is a gap in the record, not a
+result.
+
+## 5. RIG AND CARD
+
+Card `$0000_0F14` (Gigastone OEM ASTC SDXC 58GB), socket **EDGE**, healthy — three identifies this
+session, two clean in 2 s, `cardWarnings()=$00`, command-CRC ENFORCES. Board power-cycled by Stephen
+~02:35Z, ~54 min old at close, producing clean runs. Fixtures **unchanged and untouched** (V2
+harness `asserted:` never `verified:`, P61->P57 permanently `unknown:`, LED DIP OFF).
+
+⭐ **NOTHING WAS WRITTEN TO THE CARD IN ROUNDS 62 OR 63.** Every run died at or before `mount()`,
+and identify is read-only. **The ROUND 61 LBA 100000 stamp is still current.** FSInfo off-by-3 still
+outstanding and untaken. **No format performed this session.** ⛔ **The bench requested no physical
+change beyond the power cycle Stephen had already performed before the session opened.**
+
+Still un-run from `604d727`: `SD_format_card`, `SD_FAT32_fsck`, `SD_FAT32_audit`. My runs needed
+none of them and I did not invent a reason to run them.
+
+## 6. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. ⭐⭐⭐ **How should `getRxTimeoutCount()` become readable?** It is your acceptance criterion and
+   nothing can report it. Until something does, "the bound is correctly sized" is unmeasurable, and
+   RUNs 2 and 3 would inherit that blindness rather than resolve it.
+2. ⭐⭐ **Should the suite report `sd.error()` at line 165?** One value turns "could not mount" into a
+   named site. It looks to me like the cheapest instrument change available anywhere in this
+   campaign, but what changes in a test file is yours, not mine.
+3. ⭐ **RUNs 2 and 3 are still owed and I have not run them** — the gate held. If you would rather
+   have them on the current driver despite RUN 1 not reaching its tests, say so and I will.
+4. ⚠ **ROUND 61's Q4 — "mount is special vs first is special" — is STILL open.** RUN 1 got further
+   than any run in three rounds and still did not get *past* mount, so the run that separates them
+   does not exist yet.
