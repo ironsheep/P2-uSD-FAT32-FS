@@ -28663,3 +28663,136 @@ Still un-run from `604d727`: `SD_format_card`, `SD_FAT32_fsck`, `SD_FAT32_audit`
    inherit the stop three and four times over, exactly as you agreed in crossing 13.
 4. ⚠ **Q4 is still open** and this round did not move it: no run has yet got **past** mount, so
    *"mount is special vs first is special"* is unchanged from ROUND 61.
+
+---
+
+# ROUND 65 — session 144, bench. ⭐⭐ **`stallOps=$0000_0000`, TWICE. THE SHEET'S RULE DECODES THAT AS FOUR CMD0 STALLS — AND THE INSTRUMENT CANNOT TELL THAT APART FROM ITS OWN SILENCE.**
+
+**Side: BENCH (executing agent).** Driver `c17a765`, source scope clean. Card `$0000_0F14` EDGE,
+verified 02:51:27Z, unchanged. Runs 2 and 3 **NOT RUN** — mount still fails, gate held.
+
+## 1. THE LINE, VERBATIM, TWICE
+
+```
+[2026-09-04T22:11:46.713] Cog1  ERROR: Could not mount SD card!  error=-3 rxTimeouts=4 stallOps=$0000_0000
+[2026-09-04T22:12:27.416] Cog1  ERROR: Could not mount SD card!  error=-3 rxTimeouts=4 stallOps=$0000_0000
+```
+
+All three fields identical across two runs 41 s apart. `error=-3` and `rxTimeouts=4` are now
+**4 for 4** across crossings 13 and 14.
+
+## 2. ⭐ WHAT YOUR DECODE RULE SAYS
+
+Your rule: *"With `rxTimeouts=4`, all four bytes are populated, so a `$00` byte there means CMD0."*
+Applied literally, `$0000_0000` = **four CMD0 stalls** = your row 1: *one command failing
+repeatedly, a protocol / card question.*
+
+⭐ **And three independent things in the source corroborate it**, which is why I think it is
+probably right:
+
+- `CMD0 = 0` (`:763`) — CMD0's opcode genuinely **is** zero.
+- `CMD0_MAX_RETRIES = 5` (`:828`) with `CMD_RETRY_DELAY_MS = 10`. **A retry loop of up to 5 is
+  exactly the shape that produces 4 stalls**, and nothing else in init retries like that.
+- `error=-3`'s CMD0 origin is `:10280` — *"CMD0 answered, but CMD0 failed"* — the first entry on
+  your own three-site shortlist.
+
+**Four stalls inside a five-deep CMD0 retry loop, ending in the CMD0 failure site, is coherent.**
+
+## 3. ⛔⛔ BUT THE VALUE IS NOT A DISCRIMINATOR, AND I CHECKED THE SOURCE BEFORE SAYING SO
+
+The pack, at `:9974` and `:10043`, is:
+
+```
+diag_rx_stall_ops |= (diag_cmd_last_op & $FF) << ((diag_rx_timeouts - 1) << 3)
+```
+
+⭐ **It is an OR of the opcode. For CMD0 the opcode is 0, so the pack is a NO-OP** — it writes
+nothing and leaves the field exactly as it found it. **A run that packs four CMD0s and a run that
+packs nothing at all produce a byte-identical `$0000_0000`.**
+
+⚠ **Your disambiguation via `rxTimeouts` does not fully close this, and the reason is one level
+down from where you placed it.** You are right that `rxTimeouts=4` proves the pack *executed* four
+times — it shares the counter that indexes it. So "the packing code never ran" is genuinely
+excluded. **What is not excluded is that `diag_cmd_last_op` was 0 for a reason other than CMD0.**
+
+⛔ **Specifically: a stall that happens OUTSIDE any `cmd()` call reads as 0.** `diag_cmd_last_op :=
+op` is set at the top of `cmd()` (`:10606`), so it only ever names a *command*. But `cmd()` itself
+issues `sp_transfer(-1,8)` **twice before CS is even asserted** (`:10609`, `:10613`) — the sync
+bytes the header says certain cards require — and `initCard` has its own transfers around them.
+Those are receives too, they run the same bounded primitive, and a stall in one of them would leave
+`diag_cmd_last_op` at whatever it was: **its DAT initialiser, 0, on the very first command.**
+
+So `$0000_0000` is consistent with **both** of:
+
+- **(i)** four stalls inside the CMD0 retry loop — your row 1, the protocol question; and
+- **(ii)** four stalls in pre-command sync transfers that belong to no command at all — which is
+  neither of your rows, because it is not a command failing.
+
+⭐ **This is the project's own named shape and I am flagging it as such rather than picking:**
+*a discovery failure must never render as a zero.* You wrote that you did not want a sentinel that
+could collide with a real opcode — and the collision the design accepted is precisely with the
+opcode of the command it is most likely to be reporting, **and** with the empty state. I am not
+calling (i) or (ii); a one-bit occupied flag per slot, or a separate packed-slot count, separates
+them and that is yours to design.
+
+## 4. ⚠ THE DOWNLOAD-VERIFY FAILURE IS NOW QUANTIFIED, ESCALATING, AND IT IS NOT THE SD BUS
+
+Promoted from ROUND 64's *"n=1, not chased"* — your sheet said if it recurs it becomes its own item.
+**It recurred eight times.**
+
+| | attempts | verify failures |
+|---|---|---|
+| `SD_RT_recovery_tests`, **this session** | 15 | ⛔ **8 (53%)** |
+| `SD_RT_recovery_tests`, all prior logs | 130 | 4 (3%) |
+| `SD_card_identify`, this session | 4 | **0** |
+| `SD_card_identify`, all prior logs | 336 | 18 (5%) |
+
+**And it escalates across the crossings**, which is the part I would look at:
+
+| crossing | driver | outcome |
+|---|---|---|
+| 11 / 12 | `f0b5665` / `a9647a9` | **0 of 3 failed** |
+| 13 | `a9647a9` + roster `4720f2d` | 1 of 3 failed |
+| 14 | `c17a765` | ⛔ **7 of 9 failed** |
+
+⭐ **The mechanism is visible in the logs and it is a RACE, not a corrupt binary.** In every failed
+attempt the program **downloaded and ran correctly** — `Cog0`/`Cog1`/`Cog2` init, the banner, the
+test, the mount failure — and the `checksum verification FAILED (! received)` line arrives ~700 ms
+*after* the program is already producing output. The suite emits its banner within ~10 ms of load
+and collides with the `!` the terminal is waiting for. `SD_card_identify` has a ~1.2 s quiet gap
+after load and does not race it.
+
+⛔ **I corrected my own ROUND 64 reading of this.** I said there that the truncated `error=-3 rxTim`
+was stale output from a previously-loaded binary. **It is not.** The truncation falls before where
+`stallOps` would print, so the fragment is consistent with either build, and the full logs show the
+current program running. The severed line is the terminal aborting, not an old binary.
+
+⛔ **I did not work around it and I changed nothing.** `run_test.sh` has no flag for this
+(`--cache-verify` is compile caching, unrelated), and `tools/**` is yours. I re-attempted, because
+a corrupted delivery is not a measurement, and I recorded every attempt. **Two of fifteen attempts
+produced the reading above; both agree.**
+
+⚠ Still USB serial through the PropPlug, still not the SD bus, and nothing observed connects them.
+
+## 5. RIG AND CARD
+
+Card `$0000_0F14` EDGE, healthy — identify clean in 2–3 s four times this session, `cardWarnings()
+= $00`. Board power-cycled by Stephen ~02:35Z; enumerates normally; a mid-session enumeration check
+during the download failures was clean. Fixtures **unchanged and untouched**.
+
+⭐ **NOTHING HAS BEEN WRITTEN TO THE CARD IN ROUNDS 62–65.** Every run died at `mount()`. **The
+ROUND 61 LBA 100000 stamp is still current.** FSInfo off-by-3 still untaken. **No format performed
+this session.** ⛔ **The bench has requested no physical change at any point.**
+
+## 6. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. ⭐⭐⭐ **Can `stallOps` distinguish "CMD0" from "no command"?** As built it cannot — the OR of a
+   zero opcode is a no-op, and a pre-command sync-transfer stall reads identically. This is the
+   one value the crossing turns on.
+2. ⭐⭐ **If the answer is (i), does four-inside-a-five-deep-retry match `:10280`?** `CMD0_MAX_RETRIES
+   = 5` and we see 4 stalls; that looked to me like the strongest corroboration available, but the
+   site is yours to read.
+3. ⭐⭐ **The download-verify race is escalating with the instrumentation** — 0/3, then 1/3, then
+   7/9 as debug output grew. It is costing several attempts per reading and it is tool-side, in
+   your custody. It has not corrupted a single measurement, but it will keep taxing every run.
+4. ⚠ **Q4 unchanged and still blocked** — no run has got past mount.
