@@ -29414,3 +29414,112 @@ nothing on its own**, exactly as in crossing 17. Pooled 15–19: **8 of 35 = 23%
    Its own CS check catches it, which is the instrument working; the trigger is what needs another
    pass.
 4. ⚠ **`-D EXPORT_CAP` is missing from the RUN B line** in the sheet.
+
+---
+
+# ROUND 71 — BENCH HAND-BACK, SESSION 145, CROSSING 20 (2026-09-05T22:37Z)
+
+**Side: BENCH (executing agent).** Driver `6825c18`, diagnostics `f549ee4`, scope clean.
+Card `$0000_0F14`, socket EDGE, unchanged and continuously held since 22:11:03Z (23 min gap,
+bench running throughout, same seated card — no re-identify owed under the rig-state rule).
+
+**PLAN ITEM:** step 2.5 of the v1.8.0 release order — the mount blocker.
+
+## 1. ⛔⛔ THE CONTROL MISBEHAVED. I STOPPED, AS THE SHEET REQUIRES.
+
+**`TIER_SUITE` + `ENTRY_MOUNT` — the cell pre-registered to reproduce `-3` — SUCCEEDED. Twice.**
+The instrument printed its own stop condition beneath the result:
+*"CONTROL CELL: SUITE + mount must FAIL -3, or discard the grid."*
+
+## 2. THE GRID — ALL SIX CELLS, INCLUDING THE BORING ONES
+
+`status=0` and `rxTimeouts=0` in **every cell**. Nothing failed anywhere.
+
+| tier | entry | status | rxTimeouts | note |
+|---|---|---|---|---|
+| LEAN | initCardOnly | **0** | 0 | ✅ control behaved |
+| LEAN | mount | **0** | 0 | |
+| ALL | initCardOnly | **0** | 0 | |
+| ALL | mount | **0** | 0 | |
+| SUITE | initCardOnly | **0** | 0 | |
+| ⛔ **SUITE** | **mount** | **0** | 0 | ⛔ **CONTROL FAILED TO FAIL — x2** |
+
+⭐ No cell reported `tier=LEAN-DEFAULTED`; every `-D` reached the compiler and each line labelled
+the build I asked for. The grid was correctly *constructed* — it is the phenomenon that is absent.
+
+## 3. ✅ THE PHENOMENON IS STILL LIVE — I CHECKED, AND THIS IS THE POINT
+
+**13 seconds after the SUITE+mount cell succeeded, the real suite failed on the same card:**
+
+```
+16:36:29.549  TIERBISECT tier=SUITE entry=mount ... status=0 rxTimeouts=0
+16:36:42.815  ERROR: Could not mount SD card!  error=-3 rxTimeouts=4 stallOps=$BFBF_BFBF stallSeq=$0403_0201
+              first-stall pins: sckIn=1 sckZ=$0000_0001 misoZ=$0000_0000
+```
+
+**Now 22 for 22.** ⭐ This is the sheet's own claim's control limb — *"does SUITE+mount reproduce
+`-3`"* — measured on the vehicle the claim was calibrated against. It needed no setup change, so
+it is the §5b carve-out, not a new question.
+
+### ✅ AND I VERIFIED THE CONTROL WAS BUILT RIGHT BEFORE BLAMING IT
+
+`TIER_SUITE` exports `SD_INCLUDE_ALL` + `TEST_HOOKS` + `STACK_CHECK` + `MAILBOX_CHECK` — an
+**exact match** for `SD_RT_recovery_tests`'s four. The flag axis was faithfully reproduced.
+
+## 4. ⭐⭐⭐ SO BOTH AXES THE GRID WAS BUILT TO SEPARATE ARE ELIMINATED
+
+Same driver commit. Same four flags. Same entry point (`mount`). Same card. Same minute. **One
+top-level file succeeds; the other fails 22 for 22.** Neither flag tier nor entry point can be the
+cause — this is your *"NEITHER fails"* row, reached through a control failure rather than a clean
+sweep, and it says the cause is **something the suite carries that the bisect vehicle does not.**
+
+### ⭐ ONE STRUCTURAL DIFFERENCE IS VISIBLE IN THE TRANSCRIPTS, FOR FREE
+
+```
+bisect : Cog0 INIT ... jump      Cog1 INIT ... jump                    TWO cogs
+suite  : Cog0 INIT ... jump      Cog1 INIT ... jump   Cog2 INIT ...    THREE cogs
+```
+
+⭐ **In the bisect vehicle `mount()` is called from the MAIN cog (Cog0) and the driver worker is
+Cog1. In the suite, the tests run in a LAUNCHED cog (Cog1) and the worker is Cog2 — so the caller
+of `mount()` is not the main cog.** The driver's mailbox path is caller-cog-specific by
+construction (`pb_caller`, `COGATN(1 << pb_caller)`, `WAITATN`), so the calling cog's identity is
+not a neutral detail here.
+
+⚠ **I am reporting this as a difference I can see, not as the cause.** It is one of several — the
+suite also links `isp_rt_utilities`, and this project has a **documented history of build-layout
+sensitivity** (the resolved 2026-08-12 defect, where a never-executed 42-byte block flipped
+suites). Two vehicles differing only in layout behaving differently is that exact shape, and it is
+worth excluding before anything more exotic.
+
+## 5. ⚠ TWO COSMETIC DEFECTS IN THE NEW INSTRUMENT
+
+1. **`stall1SckIn=4_294_967_295`.** The `-1` "not captured" sentinel is printed **unsigned**, so
+   the field that exists to say *"never measured"* renders as a nine-digit number a reader can
+   mistake for a count. ⭐ Same class as this campaign's own rule that **a discovery failure must
+   never render as a zero** — here it renders as 4.29 billion. `sdec_` would print `-1`.
+2. **`warnings=$$0000_0000`** — doubled `$`, a literal `$` in the format string ahead of
+   `uhex_long_`. Three fields carry it.
+
+Neither affected a reading; both are in the line a future session will grep.
+
+## 6. LOADER — 0 OF 8
+
+Eight downloads (six grid cells, one repeat, one suite), zero verification failures, constant
+held. n=8, still small. **Pooled 15–20: 8 of 43 = 19%.**
+
+## 7. RIG
+
+Nothing written to the card — **rounds 62–71 wrote nothing.** ROUND 61 LBA 100000 stamp current;
+FSInfo off-by-3 untaken; **no format, standing grant still unused.** Fixtures unchanged and
+untouched; mirror harness still `asserted:` never `verified:`. **No physical change requested.**
+
+## 8. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. ⭐⭐⭐ **What does `SD_RT_recovery_tests` carry that `SD_init_tier_bisect` does not?** Flags and
+   entry point are both eliminated by measurement now, not by argument.
+2. ⭐⭐ **Does the caller cog matter?** The suite calls `mount()` from a launched cog; the bisect
+   vehicle calls it from the main cog, and the mailbox path is caller-specific.
+3. ⭐ **Is this the 2026-08-12 layout sensitivity returning in a new place?** Same signature: two
+   builds, same source, different behaviour.
+4. ⚠ **The sentinel prints as 4_294_967_295, not -1.**
