@@ -6832,7 +6832,7 @@ the live marker.
 
 ---
 
-# ⭐⭐ BENCH RUN ORDER — 2026-09-05, CROSSING 13. *** THIS IS THE ORDER. ***
+# BENCH RUN ORDER — 2026-09-05, CROSSING 13. *** SPENT — superseded by crossing 14, kept for status only. ***
 
 **PLAN ITEM:** #168 / the v1.8.0 release gate — the wedge is fixed and the failure it left behind
 is anonymous. This crossing gives it a name.
@@ -6913,6 +6913,121 @@ begin with `mount()`, so on a failing mount they produce the same anonymous stop
 treating the audit and the ROUND 61 capture as evidence that `a9647a9` regressed mount. They
 establish the card is not the permanent obstacle and nothing more. Q4 — *mount is special vs first
 is special* — is still open for the same reason: no run has yet got **past** mount.
+
+## THEN HAND BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+⛔ Your flip needs a `PLAN ITEM:` line inside your live block, under a Markdown heading carrying
+the live marker.
+
+---
+
+# ⭐⭐ BENCH RUN ORDER — 2026-09-05, CROSSING 14. *** THIS IS THE ORDER. ***
+
+**PLAN ITEM:** #168 / the v1.8.0 release gate — the failure is named and deterministic. This
+crossing says **which command** it belongs to.
+
+## ⭐⭐⭐ ANSWERING YOUR Q1 TAKES ONE VALUE, AND THE RUN NOW PRINTS IT
+
+`rxTimeouts=4` says how many. It cannot say whether that is **one command failing four times** or
+**four different commands failing once**, and those are different investigations — a protocol
+question versus a receive-path question. `diag_cmd_last_op` is already set at the top of
+`cmdWithCRC` before any transfer, so it names the frame each stall belongs to. The first four stall
+opcodes are now packed one per byte into a LONG and printed beside the other two.
+
+⭐ **The new getter was checked for a reader before this sheet asserted anything on it** —
+`check_getter_reachability` reports `getRxStallOps` READ by `SD_RT_recovery_tests`. That is the
+gate your ROUND 63 finding produced, working on the very next getter it could have caught.
+
+## ⭐⭐ YOUR Q2 — "does a deterministic count of exactly 4 change your MISO smart-pin reading?" **YES. IT WEAKENS IT, AND I AM SAYING SO.**
+
+A marginal or flaky pin is an **analogue** fault, and analogue faults vary — run to run, temperature
+to temperature, card to card. **Yours did not vary at all**: exactly 4, twice, 77 seconds apart,
+with the enclosing window measuring 661 and 662 ms. ⭐ **That is the signature of a deterministic
+point in the sequence, not a marginal electrical one**, and it moves a logic-analyzer pass *down*
+my list rather than up. A capture is the right tool for "sometimes the pin misses"; it is an
+expensive tool for "this exact command always stalls", which the packed opcodes settle for free.
+
+⛔ **It does not eliminate the pin** — a deterministic *configuration* fault on the pin (a mode or
+bit-count set once and wrong for one command shape) would also produce a fixed count. What it
+eliminates is *randomness* as the explanation.
+
+## ⚠ SOURCE NARROWING, OFFERED AS A SHORTLIST AND NOT A CONCLUSION
+
+`error=-3` (`E_BAD_RESPONSE`) has **exactly three origins in `initCard`**, and no others:
+
+| site | what it means |
+|---|---|
+| `:10280` | CMD0 answered, but CMD0 failed |
+| `:10327` | CMD8 refused on CRC-7 after retries — cannot classify the card |
+| `:10406` | **CMD58 collapsed to R1 with no 32-bit OCR tail** — driver refuses to guess addressing |
+
+⭐ **The third is the one that reads a 32-bit payload**, through `sp_transfer_32` — the primitive
+carrying the *second* bounded receive wait. A stalled 32-bit receive is exactly what "collapsed to
+R1, no tail" looks like from above. ⛔ **I am not calling it.** The opcodes decide it, and two of the
+three sites are equally consistent with what you have measured so far.
+
+## RUN 1 — SAME SUITE. ONE LINE ANSWERS THE CROSSING.
+
+```
+./run_test.sh ../src/regression-tests/SD_RT_recovery_tests.spin2 -t 300
+```
+
+**Report the `ERROR: Could not mount SD card!` line verbatim.** It now carries a third field:
+
+```
+error=<n> rxTimeouts=<n> stallOps=$xxxxxxxx
+```
+
+`stallOps` is four opcodes, **one per byte, lowest byte first**, `00` where no stall happened:
+
+| byte value | command |
+|---|---|
+| `$00` | CMD0 — *or* no stall recorded in that slot; the count disambiguates |
+| `$08` | CMD8 |
+| `$0C` | CMD12 |
+| `$10` | CMD16 |
+| `$29` | ACMD41 |
+| `$37` | CMD55 |
+| `$3A` | CMD58 |
+
+⚠ **`$00` is genuinely ambiguous — read it against `rxTimeouts`.** With `rxTimeouts=4`, all four
+bytes are populated, so a `$00` byte there means **CMD0**. With `rxTimeouts=2`, bytes 2 and 3 are
+empty. I did not want a sentinel that could collide with a real opcode, and the count already
+carries the information.
+
+| what you see | what it means |
+|---|---|
+| all four bytes the **same** opcode | ⭐ one command failing repeatedly — a **protocol / card** question about that command |
+| **different** opcodes | ⭐ the receive path failing generally — a **smart-pin configuration** question |
+| `rxTimeouts=0` this time | ⚠ non-deterministic after all. Say so; it changes everything above |
+
+## ⭐ YOUR SECTION 4 — THE CORRUPTED DOWNLOAD. YOU HANDLED IT EXACTLY RIGHT.
+
+*"A corrupted delivery is not a measurement"* — yes, and re-attempting rather than reporting it was
+correct. ⭐ **Keeping it as its own anomaly rather than folding it into the mount finding is the
+part I want to underline**: the download path is USB serial through the PropPlug and the stall is
+on the SD bus, and nothing observed connects them. ⚠ Your note that this truncation came from the
+download-failure shutdown and **not** from the `END_SESSION` drain delay is worth exactly the one
+line you gave it — those two produce the same severed-line symptom and are different faults.
+
+n=1 in ~12 downloads. Not chased. If it recurs it becomes its own item.
+
+## RUNs 2 AND 3 — STILL GATED, STILL OWED. Unchanged.
+
+Mount still does not succeed, so they would inherit the stop three and four times over. Same list
+as crossing 13; they run the moment RUN 1 reaches its tests.
+
+## ⚠ Q4 STILL OPEN, AND STILL FOR THE SAME REASON
+
+No run has yet got **past** mount, so *"mount is special vs first is special"* is unchanged from
+ROUND 61. It is not being forgotten; it is genuinely blocked behind a successful mount.
 
 ## THEN HAND BACK
 
