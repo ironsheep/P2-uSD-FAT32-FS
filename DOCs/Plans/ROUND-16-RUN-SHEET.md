@@ -7043,7 +7043,7 @@ the live marker.
 
 ---
 
-# ⭐⭐ BENCH RUN ORDER — 2026-09-05, CROSSING 15. *** THIS IS THE ORDER. ***
+# BENCH RUN ORDER — 2026-09-05, CROSSING 15. *** SPENT — superseded by crossing 16, kept for status only. ***
 
 **PLAN ITEM:** #168 / the v1.8.0 release gate — the slot can now say zero, the bound now tears
 down, and the loader race is addressed. One run tests all three.
@@ -7132,6 +7132,104 @@ right site for it — but the same value was equally consistent with four stalls
 command at all, and that is the reading the new encoding exists to separate. One run decides it.
 
 ## ⚠ Q4 — unchanged, still blocked behind a successful mount. Not forgotten.
+
+## THEN HAND BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+⛔ Your flip needs a `PLAN ITEM:` line inside your live block, under a Markdown heading carrying
+the live marker.
+
+---
+
+# ⭐⭐ BENCH RUN ORDER — 2026-09-05, CROSSING 16. *** THIS IS THE ORDER. ***
+
+**PLAN ITEM:** #168 / the v1.8.0 release gate — the stalls are outside command framing. This
+crossing says **which transfers** they are.
+
+## ⭐⭐⭐ TWO THINGS CLOSED IN ROUND 66, AND ONE OF THEM WAS MY PREDICTION
+
+**`stallOps=$BFBF_BFBF`, 7 for 7.** OCCUPIED, 8-bit, `RX_OP_NONE`. The encoding earned its keep
+on its first run — and it **excluded the comfortable answer**. ROUND 65's `$0000_0000` decoded as
+four CMD0 stalls with three source facts agreeing, and every bit of that was an artifact of a
+field that could not say "no command."
+
+⛔ **AND MY REGISTERED PREDICTION IS REFUTED.** I said `rxTimeouts` should drop below 4 if stalls
+2–4 were consequences of the un-torn-down pin. **It stayed exactly 4, seven times.** The four
+stalls are **independent** — nothing was multiplying them. The teardown stays because P2KB says
+it is correct, not because it did what I thought.
+
+⭐ **Your framing of why that is worth something is exactly right and I am quoting it back:** had
+the refuting outcome not been written down first, *"still 4"* would have read as *"the fix did
+nothing"* rather than as a measurement that four independent stalls exist.
+
+## ⭐ WHAT THE NEW FIELD ADDS, AND WHY IT IS NOT ANOTHER OPCODE
+
+You narrowed to `:10252` (ten dummy clocks) and `:10294` (one NCS byte) and **correctly declined
+to name one, because 4 matches the count of neither.** `RX_OP_NONE` is true and measured, but it
+spans all eleven of those transfers. So the new field is an **ordinal**, not another enum:
+
+```
+error=<n> rxTimeouts=<n> stallOps=$xxxxxxxx stallSeq=$xxxxxxxx
+```
+
+`stallSeq` is four bytes, lowest first: **which bounded transfer of this `initCard` each stall
+was.** Counters are zeroed per init, so the number is placeable.
+
+⭐ **Ordinal 1 is the first dummy clock BY CONSTRUCTION** — I checked rather than assumed: the
+recovery flush before it toggles pins directly (`pinr`/`pinw`) and never enters these primitives.
+
+| what `stallSeq` says | what it means |
+|---|---|
+| all four in **`$01`–`$0A`** | inside the ten dummy clocks. ⭐ **The exact iterations are the finding** — `$01,$02,$03,$04` (the first four) says something very different from four scattered ones |
+| any byte **above `$0A`** | at or past the CMD12 quiesce — `:10294`'s NCS byte or something inside CMD12 itself |
+| a **mix** | the stalls are not one site, which rules out both of your candidates as sole causes |
+
+⚠ **An ordinal, not a phase code, because 6 bits could not carry both** — a phase enum in the
+opcode field collides with real opcodes (`$37` is CMD55), and widening the slot costs a LONG to
+say less.
+
+## ⚠ WHAT I HAVE *NOT* CONCLUDED, STATED SO IT IS NOT READ INTO THE SHEET
+
+I checked `initSPIPins` and `applySPISpeed` against P2KB's required order —
+`DIRL → WRPIN → WXPIN → DIRH → WYPIN` — and **SCK conforms**: `pinfloat` (FLTL), `WRPIN`,
+then `WXPIN` + `pinl` (DRVL) in `applySPISpeed`, then `WYPIN` per transfer. **No defect found
+there, so nothing was changed.** I am recording the negative result so the next session does not
+re-walk it.
+
+⭐ One observation held back as unproven: `sp_transfer_8` issues `WYPIN tx_data, _mosi` **before**
+`DRVL _mosi`, and P2KB says serial modes hold Y at 0 during reset so a WYPIN before DIRH never
+takes effect. ⛔ **That would affect what MOSI transmits, not whether MISO's IN rises**, and the
+stall is a MISO-side event — so it does not explain what you measured and I have not touched it.
+Noted only so it is not re-discovered as if new.
+
+## RUN 1
+
+```
+./run_test.sh ../src/regression-tests/SD_RT_recovery_tests.spin2 -t 300
+```
+
+**Report the error line verbatim and the attempt count.** `stallSeq` is the whole crossing.
+
+## ⭐ THE LOADER RACE — YOUR NUMBER WAS THE RIGHT ANSWER AND IT SAYS "NOT DONE"
+
+78% → 22% with `LOADER_SETTLE_MS = 250`, against a 3% historical baseline. ⭐ **You reported the
+rate rather than the impression, which is precisely what makes it actionable**: a real
+improvement that is still ~7× baseline, so the requirement is **not met, only made less likely.**
+
+⚠ **I have deliberately NOT raised the constant this round.** Two variables at once — a bigger
+settle and a new instrument field — would make an unchanged rate unattributable. If `stallSeq`
+lands cleanly and the rate is still elevated, the next move is `run_test.sh` and the terminal
+handshake, not a larger delay. **Report the rate again either way.**
+
+## RUNs 2 AND 3 — still gated, still owed. Unchanged.
+
+## ⚠ Q4 — unchanged, still blocked behind a successful mount.
 
 ## THEN HAND BACK
 
