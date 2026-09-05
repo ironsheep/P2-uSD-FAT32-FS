@@ -1475,6 +1475,21 @@ DAT  ' ---- Singleton Control ----
         diag_cmd_in_flight                      BYTE    RX_OP_NONE               ' Opcode of the command frame currently in flight, RX_OP_NONE between frames
         diag_rx_calls                           LONG    0                        ' Bounded-primitive calls since initCard began -- the ordinal a stall is stamped with
         diag_rx_stall_seq                       LONG    0                        ' That ordinal for each of the first FOUR stalls, one byte each, lowest byte first
+        ' WHAT THE PINS THEMSELVES SAID AT THE MOMENT THE FIRST RECEIVE STALL EXPIRED.
+        ' Timing is finished as an axis: a 400 ms pre-transfer settle removed three of the
+        ' four stalls and left the first one untouched, and a pure elapsed-time model is
+        ' refuted outright (the control's transfer 5 succeeds near t=366 ms, yet the probe
+        ' waited 400 ms and its transfer 1 still stalled). So we stop timing it and read
+        ' the smart pins. Captured on the EXPIRY PATH ONLY, before the DIRL teardown and
+        ' before the acknowledging RDPIN -- both of which destroy the state being read.
+        '
+        ' -1 means NOT CAPTURED, and it is -1 rather than 0 on purpose: 0 is a MEANINGFUL
+        ' reading here (sck_in=0 says the clock never finished), so a never-written field
+        ' left at 0 would read as a confident clock-side verdict. That is this project's
+        ' own recurring defect -- a discovery failure rendering as a plausible value.
+        diag_stall1_sck_in                      LONG    -1                       ' SCK IN flag at first stall: 1 = the 16 transitions completed, 0 = they did not, -1 = not captured
+        diag_stall1_sck_z                       LONG    -1                       ' SCK smart-pin Z result at first stall, read with RQPIN (no acknowledge)
+        diag_stall1_miso_z                      LONG    -1                       ' MISO smart-pin Z result at first stall, read with RQPIN (no acknowledge)
 #endif
 
 #ifdef SD_INCLUDE_TEST_HOOKS
@@ -4045,6 +4060,43 @@ PUB getRxStallSeq() : packed
 '' @returns packed - byte 0 = first stall's ordinal, byte 1 = second, and so on
 
   packed := diag_rx_stall_seq
+
+PUB getRxStall1Pins() : sckIn, sckZ, misoZ
+'' DIAG: what the SMART PINS said at the moment the FIRST receive stall expired --
+'' sampled on the expiry path, before the DIRL teardown and before the acknowledging
+'' RDPIN, because both of those destroy the state.
+''
+'' Timing is finished as an axis. A 400 ms pre-transfer settle removed three of the four
+'' mount-time stalls and left the first one exactly where it was, twice byte-identical;
+'' and a pure elapsed-time settle model is refuted outright, because the control's
+'' transfer 5 succeeds near t=366 ms while the probe waited 400 ms and still stalled on
+'' transfer 1. One stall remains to be explained, so we read the pins instead of the clock.
+''
+'' *** THE PRE-REGISTERED DISCRIMINATOR -- WRITTEN DOWN BEFORE THE RUN. ***
+''
+''   sckIn = 1  The 16 SCK transitions COMPLETED. P_TRANSITION raises IN when the Y
+''              transitions are done, so the clocks were generated and the receiver
+''              failed to count them. The fault is RECEIVER-SIDE.
+''   sckIn = 0  The transition generator never completed. The fault is CLOCK-SIDE:
+''              either the WYPIN did not trigger, or the pin was not ready to be
+''              triggered when it was asked.
+''   sckIn = -1 NOT CAPTURED -- no stall reached this primitive since the last initCard.
+''              It is -1 and not 0 precisely because 0 is a verdict.
+''
+''   UNINTERPRETABLE: if the same stall ordinal reports sckIn=1 on one run and 0 on
+''              another, the capture is racing something and the INSTRUMENT is wrong,
+''              not the driver. That reading retires the probe; it does not accuse the
+''              clock or the receiver.
+''
+'' Pair it with getRxStallSeq(), which says WHICH transfer that first stall was.
+''
+'' @returns sckIn - SCK IN flag at the first stall (1, 0, or -1 for not captured)
+'' @returns sckZ - SCK smart-pin Z result, read with RQPIN (no acknowledge)
+'' @returns misoZ - MISO smart-pin Z result, read with RQPIN (no acknowledge)
+
+  sckIn := diag_stall1_sck_in
+  sckZ := diag_stall1_sck_z
+  misoZ := diag_stall1_miso_z
 #endif
 #ifdef SD_INCLUDE_DEBUG
 
@@ -9960,7 +10012,11 @@ PRI sp_transfer(txData, bits) : rxData
     ' Fallback to bit-bang for unsupported sizes
     rxData := transfer(txData, bits)
 
+#ifdef SD_INCLUDE_DEBUG
+PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result, rx_wait, rx_late, pin_sck_in, pin_sck_z, pin_miso_z
+#else
 PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result, rx_wait, rx_late
+#endif
 ' 8-bit smart pin SPI transfer - full-duplex 8-bit SPI transfer using smart pins.
 ' Reference: ManAtWork SpiFlash.spin2 (OBEX 2872)
 ' TX: shl #24, rev, wypin data, 16 transitions
@@ -9973,6 +10029,9 @@ PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result, rx
 ' @local _miso - Local copy of MISO pin number
 ' @local tx_data - Prepared transmit data
 ' @local raw_result - Raw rdpin result before processing
+' @local pin_sck_in - SD_INCLUDE_DEBUG only: SCK IN flag sampled on the expiry path
+' @local pin_sck_z - SD_INCLUDE_DEBUG only: SCK smart-pin Z result sampled on the expiry path
+' @local pin_miso_z - SD_INCLUDE_DEBUG only: MISO smart-pin Z result sampled on the expiry path
 
   _sck := sck
   _mosi := mosi
@@ -10025,6 +10084,19 @@ PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result, rx
               '  screen away: "THE TEARDOWN MATTERS AS MUCH AS THE BOUND: a half-run streamer
               '  left in place would corrupt the NEXT transfer." The pattern was written
               '  next to the site and the first cut of this fix did not carry it across.
+#ifdef SD_INCLUDE_DEBUG
+              '  *** READ THE PINS BEFORE ANYTHING DESTROYS THEM. THIS PLACEMENT IS THE PROBE. ***
+              '  DIRL below resets the receiver and the RDPIN at .rxdone ACKNOWLEDGES it, so a
+              '  capture taken after either point reads state that has already been thrown away.
+              '  RQPIN is the read that does NOT acknowledge (2 clocks, fixed), which is why it
+              '  and not RDPIN. This whole block sits on the EXPIRY path: it executes ZERO times
+              '  on a successful transfer, so it adds nothing to the measured interval.
+              MOV       pin_sck_in, #0
+              TESTP     _sck    wc                      '  C = SCK IN flag: raised when the Y transitions complete
+              BITC      pin_sck_in, #0                  '  1 = the 16 transitions finished, 0 = the generator never did
+              RQPIN     pin_sck_z, _sck                 '  SCK Z result, no acknowledge
+              RQPIN     pin_miso_z, _miso               '  MISO Z result, no acknowledge
+#endif
               DIRL      _miso                               '  reset the half-run receiver before anyone reads it
               MOV       rx_late, #1                         '  fell out with IN still low -- read by Spin2 below
 .rxdone
@@ -10054,6 +10126,13 @@ PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result, rx
     if diag_rx_timeouts <= 4
       diag_rx_stall_seq |= (diag_rx_calls <# $FF) << ((diag_rx_timeouts - 1) << 3)
       diag_rx_stall_ops |= (RX_SLOT_OCCUPIED | (diag_cmd_in_flight & $3F)) << ((diag_rx_timeouts - 1) << 3)
+    ' THE FIRST STALL ONLY. Four stalls collapsed to one under a pre-transfer settle, and
+    ' the one that survived is the whole remaining question -- so the pins are recorded for
+    ' that event and nothing overwrites them afterwards.
+    if diag_rx_timeouts == 1
+      diag_stall1_sck_in := pin_sck_in
+      diag_stall1_sck_z := pin_sck_z
+      diag_stall1_miso_z := pin_miso_z
 #endif
 #endif
   ' Debug: show raw rdpin value and pin info occasionally
@@ -10160,6 +10239,12 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
   diag_rx_stall_seq := 0
   diag_rx_stall_ops := 0
   diag_rx_timeouts := 0
+  ' -1, NOT 0. Zero is a real reading on sck_in (it says the clock never finished), so
+  ' clearing these to zero would make "no stall happened" indistinguishable from a
+  ' confident clock-side verdict.
+  diag_stall1_sck_in := -1
+  diag_stall1_sck_z := -1
+  diag_stall1_miso_z := -1
 #endif
   DEBUG[CH_INIT]("    [initCard] Starting card init...")
   DEBUG[CH_INIT]("    [initCard] Reference: SPI_SD_Implementation_Reference.md")

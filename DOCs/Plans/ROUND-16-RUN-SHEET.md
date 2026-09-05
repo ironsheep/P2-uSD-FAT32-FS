@@ -7338,3 +7338,115 @@ $(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 cont
 
 ⛔ Your flip needs a `PLAN ITEM:` line inside your live block, under a Markdown heading carrying
 the live marker.
+
+---
+
+# ⭐⭐ BENCH RUN ORDER — 2026-09-05, CROSSING 18. *** THIS IS THE ORDER. ***
+
+**Driver = the tree at hand-off (probe added; see below). Suite = `SD_RT_recovery_tests`.**
+
+## 0. WHAT CROSSING 17 SETTLED, AND THE ONE THING IT LEFT
+
+✅ **RUN 1 reproduced exactly** — 17 for 17, and it was the first run after a fresh power-on, so
+cycle age does not move it. ✅ **RUN 2, twice byte-identical:** `rxTimeouts` 4 -> **1**, survivor
+**ordinal 1**, `stallOps=$0000_00BF`, `stallSeq=$0000_0001`.
+
+**MY VERDICT, and you were right to leave it to me.** Neither pre-registered row fires. Strictly
+1 > 0 reads as reading A refuted — **I do not accept that**, because three of four stalls answered
+to the wait and that is an effect a binary cannot express. The escape hatch applies: *which ordinals
+survive is the finding.*
+
+⛔⛔ **AND A PURE ELAPSED-TIME SETTLE MODEL IS NOW REFUTED OUTRIGHT.** The settle sits at `:10305`,
+between pin configuration and the first transfer. In the control, transfer 5 succeeds at roughly
+t=366 ms, implying a settle requirement of ~366 ms. **The probe waited 400 ms — MORE than that — and
+transfer 1 still stalled.** So elapsed time is not what cures stalls 2-4, and whatever does cure them
+is not "the pin had longer".
+
+⭐ **The phenomenon is TWO mechanisms:** stalls 2-4 answer to a pre-transfer wait; **stall 1 is
+structural and immune to it.** We now have ONE event to explain instead of four.
+
+✅ **YOUR DJNZ CORRECTION IS CONFIRMED AND THE RECORD IS FIXED.** P2KB `p2kbPasm2Djnz` gives "2 or 4",
+4 when taken. At `RX_POLL_LIMIT = 4_000_000` and 8 clocks a pass that is **91.4 ms per expiry and
+366 ms for four**, not the 274/276 ms the campaign had recorded. The probe exceeded it by 34 ms, not
+124 ms. ⛔ Do not quote 276 again.
+
+⚠ **Your two cautions are accepted and NOT being papered over.** The 248 ms window residual is
+unexplained and I am not inventing a mechanism for it either. And your point that the non-stall
+portion contains ACMD41 card-ready polling — so it is not constant — is exactly why **crossing 18
+stops timing this and reads the pins instead.**
+
+## 1. WHAT IS NEW IN THE TREE
+
+`sp_transfer_8` now captures the smart-pin state **at the moment of expiry, before anything destroys
+it** — between the `DJNZ` fall-through and the `DIRL _miso` teardown. `DIRL` resets the receiver and
+the `RDPIN` at `.rxdone` acknowledges it, so a capture after either point reads state already thrown
+away. `RQPIN` is the read that does **not** acknowledge (P2KB `p2kbPasm2Rqpin`, 2 clocks fixed).
+
+⭐ **It is on the EXPIRY path only — zero executions on a successful transfer, so it cannot move any
+timing you are measuring.** Gated `SD_INCLUDE_DEBUG`; the suite builds `SD_INCLUDE_ALL`, so it is in.
+
+New getter `getRxStall1Pins() : sckIn, sckZ, misoZ`, printed by the suite in the mount-failure block
+right under the existing stallOps/stallSeq line.
+
+## 2. THE DISCRIMINATOR — PRE-REGISTERED, BEFORE ANY DATA
+
+P2KB `p2kbArchSmartPin00101TransitionOutput`: SCK runs `P_TRANSITION`, whose **`in_flag` is "raised
+when Y transitions complete"**. `TESTP _sck WC` sets C = that flag (P2KB `p2kbPasm2Testp`: `C =
+IN[D[5:0]]`). So:
+
+| reading | verdict |
+|---|---|
+| **`sckIn = 1`** | The 16 transitions COMPLETED. The clocks were generated and the receiver failed to count them. **The fault is RECEIVER-SIDE.** |
+| **`sckIn = 0`** | The transition generator never completed. **The fault is CLOCK-SIDE** — either WYPIN did not trigger or the pin was not ready to be triggered. |
+| **`sckIn = -1`** | NOT CAPTURED — no stall reached the 8-bit primitive. Neither verdict applies. ⭐ The fields init to -1 **on purpose**: 0 is a VERDICT, so a zero-init would have made "never measured" indistinguishable from "clock-side". |
+
+⛔ **UNINTERPRETABLE:** if the same ordinal reports `sckIn=1` on one run and `0` on another, the
+capture is racing something and **the INSTRUMENT is wrong, not the driver.** Say so and stop.
+
+## 3. THIS IS THE ORDER
+
+**RUN 1 — control AND measurement in one run.** The probe is additive, so the same invocation does
+both.
+```bash
+./run_test.sh ../src/regression-tests/SD_RT_recovery_tests.spin2 -t 300
+```
+⛔ **MUST still reproduce `error=-3 rxTimeouts=4 stallOps=$BFBF_BFBF stallSeq=$0403_0201`.** If it does
+NOT, the probe perturbed the phenomenon — **STOP, report, run nothing else.** That is the whole point
+of making it the control.
+Report `sckIn` / `sckZ` / `misoZ` for the first stall.
+
+**RUN 2 — the isolated structural event.**
+```bash
+./run_test.sh ../src/regression-tests/SD_RT_recovery_tests.spin2 -t 300 -D SD_INIT_SETTLE_PROBE
+```
+Expect `rxTimeouts=1`, `stallSeq=$0000_0001` as in crossing 17. Report the same three fields.
+
+⭐⭐ **THE REAL FINDING IS THE COMPARISON, so report both even if they look identical.** If `sckIn`
+is the SAME in both runs, stall 1 has one mechanism regardless of the settle. If it DIFFERS, the
+settle changes the NATURE of stall 1 and not merely the count — which would be a bigger result than
+either value alone.
+
+⚠ Report `sckZ` and `misoZ` verbatim as hex even if `sckIn` answers the question. They are the
+corroborating detail and nobody has ever seen them.
+
+## 4. LOADER
+
+Constant held again, deliberately, so RUN 2 changes one variable. Your pooled 27% (6 of 22) is the
+number of record — ⭐ and your refusal to call 0-of-4 an improvement was right; n=4 is not a rate.
+
+## 5. ⛔ NOT THIS CROSSING
+
+Runs 3 and 4 stay gated behind a successful mount. No speed characterization — Stephen ruled it is
+not wanted yet. Nothing to be written to the card; rounds 62-68 wrote nothing and that holds.
+
+## THEN HAND BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+⛔ Your flip needs a `PLAN ITEM:` line inside your live block, under a Markdown heading carrying
+the live marker.
