@@ -1435,6 +1435,7 @@ DAT  ' ---- Singleton Control ----
 #ifdef SD_INCLUDE_DEBUG
         diag_cmd_r1_polls                       LONG    0                        ' Bytes polled in last cmd() before R1 arrived (or timeout)
         diag_cmd_last_op                        LONG    0                        ' Op code of last cmd() call (for context)
+        diag_rx_stall_ops                       LONG    0                        ' Opcodes of the first FOUR receive stalls, one per byte, lowest byte first
 #endif
 
 #ifdef SD_INCLUDE_TEST_HOOKS
@@ -3961,6 +3962,21 @@ PUB getRxTimeoutCount() : count
 '' @returns count - Number of transfers that hit RX_POLL_LIMIT
 
   count := diag_rx_timeouts
+#endif
+#ifdef SD_INCLUDE_DEBUG
+
+PUB getRxStallOps() : packed
+'' DIAG: the opcodes of the first FOUR smart-pin receive stalls, one per byte, lowest
+'' byte first. 0 in a byte means that stall did not happen.
+''
+'' Pair it with getRxTimeoutCount(): the count says HOW MANY, this says WHICH COMMANDS.
+'' Four stalls all naming one opcode is a single command failing repeatedly; four
+'' different opcodes is the receive path failing generally. Those are different
+'' investigations, and nothing else in the driver separates them.
+''
+'' @returns packed - byte 0 = first stall's opcode, byte 1 = second, and so on
+
+  packed := diag_rx_stall_ops
 #endif
 #ifdef SD_INCLUDE_DEBUG
 
@@ -9943,6 +9959,20 @@ PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result, rx
   ' something upstream timed out.
   if rx_late
     diag_rx_timeouts++
+#ifdef SD_INCLUDE_DEBUG
+    ' *** WHICH COMMAND WAS IN FLIGHT. *** rxTimeouts says HOW MANY stalls; on its own it
+    ' cannot say whether they are one command failing repeatedly or four different ones,
+    ' and those point at different investigations. diag_cmd_last_op is set at the top of
+    ' cmdWithCRC before any transfer, so it names the frame this stall belongs to.
+    '
+    ' Four opcodes packed one per byte into a single LONG rather than an array: opcodes are
+    ' 0..63, the observed failure is exactly four stalls, and one LONG needs no bounds check
+    ' in the hot path and no new getter convention. Later stalls are not recorded -- the
+    ' first four are what localise the site, and a counter that grows without bound is a
+    ' different instrument.
+    if diag_rx_timeouts <= 4
+      diag_rx_stall_ops |= (diag_cmd_last_op & $FF) << ((diag_rx_timeouts - 1) << 3)
+#endif
 #endif
   ' Debug: show raw rdpin value and pin info occasionally
   if sp_debug_ctr < 5
@@ -9998,6 +10028,20 @@ PRI sp_transfer_32(txLong) : rxLong | _sck, _mosi, _miso, tx_data, rx_wait, rx_l
 #ifdef SD_INCLUDE_HEALTH
   if rx_late
     diag_rx_timeouts++
+#ifdef SD_INCLUDE_DEBUG
+    ' *** WHICH COMMAND WAS IN FLIGHT. *** rxTimeouts says HOW MANY stalls; on its own it
+    ' cannot say whether they are one command failing repeatedly or four different ones,
+    ' and those point at different investigations. diag_cmd_last_op is set at the top of
+    ' cmdWithCRC before any transfer, so it names the frame this stall belongs to.
+    '
+    ' Four opcodes packed one per byte into a single LONG rather than an array: opcodes are
+    ' 0..63, the observed failure is exactly four stalls, and one LONG needs no bounds check
+    ' in the hot path and no new getter convention. Later stalls are not recorded -- the
+    ' first four are what localise the site, and a counter that grows without bound is a
+    ' different instrument.
+    if diag_rx_timeouts <= 4
+      diag_rx_stall_ops |= (diag_cmd_last_op & $FF) << ((diag_rx_timeouts - 1) << 3)
+#endif
 #endif
 
 PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_response, flush_extra, cmd16_msg_ptr, card_holds_miso
