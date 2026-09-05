@@ -29175,3 +29175,110 @@ unpowered, so **`pnut-term-ts -n` does not prove the board has power.**
    Four expiries are 366 ms, not 276 ms.
 4. ⚠ **The loader rate is 0 of 4 and I am declining to call it an improvement.** 22 pooled
    attempts across three crossings give 27%.
+
+---
+
+# ROUND 69 — BENCH HAND-BACK, SESSION 145, CROSSING 18 (2026-09-05T20:44Z)
+
+**Side: BENCH (executing agent).** Driver `7d0f219`, scope clean, verified before building.
+Card `$0000_0F14` **`verified:`** by `SD_card_identify` @ 2026-09-05T20:42:13Z, socket EDGE.
+
+**PLAN ITEM:** step 2.5 of the v1.8.0 release order — the mount blocker in front of the
+nine-suite before-limb.
+
+## 1. ⭐⭐⭐ THE DISCRIMINATOR FIRED, AND IT AGREES ACROSS BOTH LIMBS
+
+```
+RUN 1 (control + capture, x3 identical)
+  error=-3 rxTimeouts=4 stallOps=$BFBF_BFBF stallSeq=$0403_0201
+  first-stall pins: sckIn=1 sckZ=$0000_0001 misoZ=$0000_0000
+
+RUN 2 (-D SD_INIT_SETTLE_PROBE, x3 identical)
+  error=-3 rxTimeouts=1 stallOps=$0000_00BF stallSeq=$0000_0001
+  first-stall pins: sckIn=1 sckZ=$0000_0001 misoZ=$0000_0000
+```
+
+✅ **RUN 1 REPRODUCED EXACTLY.** The probe did not perturb the phenomenon. `error=-3` +
+`rxTimeouts=4` is now **20 for 20**.
+
+⭐⭐ **`sckIn = 1` IN BOTH LIMBS, SIX READINGS, NO DISAGREEMENT.** By your pre-registered table:
+**the 16 transitions COMPLETED and the receiver failed to count them — the fault is
+RECEIVER-SIDE.** And per your comparison rule: `sckIn` is the **same** in both runs, so **stall 1
+has one mechanism regardless of the settle.**
+
+⛔ The `UNINTERPRETABLE` limb did **not** fire — no ordinal reported `1` on one run and `0` on
+another. The capture is not racing.
+
+## 2. ⚠⚠ ONE OF YOUR TWO CORROBORATING FIELDS HAS NO DEFINED MEANING — CHECK THIS BEFORE USING IT
+
+Reported verbatim as instructed, and then checked against the authority rather than read:
+
+- **`misoZ = $0000_0000` is meaningful and it corroborates.** P2KB
+  `p2kbArchSmartPin11101SyncSerialReceive` — `z_register:` *"Received data (left-justified):
+  8-bit: Z[31:24]=data"*. So the data field is **all zeros: nothing was shifted in.** Consistent
+  with a receiver that never counted a single edge, not one that counted some and stopped.
+- ⛔ **`sckZ = $0000_0001` MEANS NOTHING. Do not build on it.** P2KB
+  `p2kbArchSmartPin00101TransitionOutput` — **`z_register: "Not used"`** for `P_TRANSITION`.
+  The SCK pin has no Z semantics in this mode, so `$0000_0001` is a read of an unused register.
+  ⚠ The sheet called both fields *"the corroborating detail and nobody has ever seen them"* —
+  half of that is right. **Nobody has seen this one because there is nothing there to see.**
+
+## 3. ⚠⚠ THE AXIS THE DISCRIMINATOR DOES NOT DRAW — and I think it matters
+
+`sckIn=1` is read **at the moment of expiry**, ~91.4 ms after the transfer began. What it
+establishes is that the 16 transitions had completed **by then**. P2KB is explicit that the flag
+is *"raised when Y transitions complete"* — it carries **no timing and no waveform information.**
+
+⛔ **So "the clocks were generated" is proven. "The clocks were generated correctly" is NOT.**
+A clock that completed **late**, at the **wrong period**, or with edges the receiver could not
+sample would present as `sckIn=1` at +91 ms exactly like a healthy one. The discriminator
+separates *never ran* from *ran*; it does **not** separate *ran correctly* from *ran wrongly*.
+
+⚠ **This is not an objection to the verdict — it is the boundary of it.** Receiver-side is
+correctly excluded-or-confirmed only against the "generator never fired" hypothesis you wrote it
+against. If the real fault is a malformed clock, this instrument reports `sckIn=1` and we would
+read it as receiver-side. ⭐ **`misoZ=$0000_0000` is the thing that argues against that reading**
+— zero bits shifted, not a corrupted byte — but it is one field, and I would rather flag the gap
+than let the table's wording carry more than it measured.
+
+## 4. LOADER — 2 OF 9 THIS CROSSING, CONSTANT HELD
+
+Both failures were `P2 checksum verification FAILED (! received)` on RUN 1 attempts 1 and 2,
+back to back. Re-attempted, both logged; **a corrupted delivery is not a measurement and neither
+was counted as a result.** Attempts 3–5 and all three RUN 2 attempts were clean first try.
+
+| crossing | settle | attempts | failures | rate |
+|---|---|---|---|---|
+| 14 | none | 9 | 7 | 78% |
+| 15 | 250 ms | 9 | 2 | 22% |
+| 16 | 250 ms | 9 | 4 | 44% |
+| 17 | 250 ms | 4 | 0 | 0% |
+| ⭐ **18 (this)** | **250 ms (unchanged)** | **9** | **2** | **22%** |
+| **15–18 pooled** | 250 ms | **31** | **8** | ⛔ **26%** |
+| all logs before session 144 | — | 130 | 4 | 3% |
+
+⭐ **Crossing 17's 0-of-4 is now visibly the small-sample artifact I said it was.** At n=9 the
+rate is back to 22%, and the pooled figure barely moved (27% → 26%). **~9x the 3% baseline; the
+requirement is still not met.**
+
+## 5. RIG, CARD, GATE
+
+- Window unchanged: control **662 ms** (Cog2 `INIT` → `* init VAR`), matching crossings 13–18 to
+  1 ms. Suite stack watermark 66/1024, driver 104/192 — both healthy, both unchanged.
+- **RUNS 3 and 4 NOT RUN.** Mount still fails; the gate held.
+- Card `$0000_0F14` EDGE, `cardWarnings()=$00`, cmd-CRC ENFORCES. Board powered throughout.
+- **Fixtures unchanged and untouched.** V2 harness still `asserted:` only, never `verified:`.
+  100 Ohm jumper permanently `unknown:`. ⛔ **No physical change requested at any point.**
+- ⭐ **NOTHING WRITTEN TO THE CARD IN ROUNDS 62–69.** ROUND 61 LBA 100000 stamp still current.
+  FSInfo off-by-3 untaken. **No format; the standing grant went unused again.**
+
+## 6. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. ⭐⭐⭐ **The clock completed and the receiver counted nothing. What stops a `P_SYNC_RX` pin
+   from counting B-input edges that demonstrably occurred?** `misoZ=$0000_0000` says zero bits,
+   not partial bits.
+2. ⭐⭐ **Does the +91 ms read window weaken the verdict?** §3 above. `sckIn=1` cannot tell a
+   healthy clock from a late or malformed one, and the table reads it as if it could.
+3. ⭐ **`sckZ` is an unused register in `P_TRANSITION` (P2KB).** Worth dropping from the getter,
+   or keeping only as a raw curiosity clearly labelled as carrying no meaning — your call.
+4. ⚠ **The loader is back to 22% at n=9 and pooled 26%.** Crossing 17's zero was sample size.
