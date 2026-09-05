@@ -77,10 +77,14 @@ CAP=10
 # list contains prose that legitimately quotes `STATUS: CLEAN` from a tool transcript,
 # and a looser pattern counts that as an item and reports a number that is wrong.
 awk '
+    function statusword(line,   m) {
+        if (match(line, /STATUS: [A-Z]+/)) return substr(line, RSTART + 8, RLENGTH - 8)
+        return "(none)"
+    }
     /^<details>/  { det = 1 }
     /^<\/details>/ { det = 0; next }
     det == 1 { next }
-    /^## / || /^### \([a-z]\)/ { items++; want = 1; next }
+    /^## / || /^### \([a-z]\)/ { items++; want = 1; head = $0; headline = NR; next }
     want == 1 {
         if ($0 ~ /^`STATUS: (OPEN|DONE|PARKED|DECLINED) \|/) {
             have++
@@ -92,7 +96,18 @@ awk '
                 ua++
                 if (match($0, /strand: [a-z-]+/))
                     s[substr($0, RSTART + 8, RLENGTH - 8)]++
+                # closes-by: what KIND of work closes this. Absent is reported as
+                # unclassified, never silently folded into a bucket -- a missing
+                # triage must not read as a triaged one.
+                if (match($0, /closes-by: [a-z]+/))
+                    cb[substr($0, RSTART + 11, RLENGTH - 11)]++
+                else
+                    cbnone[++ncb] = headline
             }
+            # STATUS-MIRROR marks in the heading must agree with the STATUS line.
+            # Emphasis marks are unconstrained and are not examined.
+            if (head ~ /✅/ && $0 !~ /STATUS: DONE/)     mism[++nmm] = headline "\t✅ over " statusword($0)
+            if (head ~ /⏸/  && $0 !~ /STATUS: PARKED/)  mism[++nmm] = headline "\t⏸ over " statusword($0)
         } else {
             missing[++nm] = NR - 1
         }
@@ -104,6 +119,9 @@ awk '
                items, have, open, done, parked, declined, ua
         for (k in s) printf "strand\t%s\t%d\n", k, s[k]
         for (i = 1; i <= nm; i++) printf "missing\t%d\n", missing[i]
+        for (k in cb) printf "closesby\t%s\t%d\n", k, cb[k]
+        for (i = 1; i <= ncb; i++) printf "cbnone\t%d\n", cbnone[i]
+        for (i = 1; i <= nmm; i++) printf "mism\t%s\n", mism[i]
     }
 ' "$LIST" > /tmp/punch_check.$$ 2>/dev/null
 
@@ -138,6 +156,34 @@ echo -e "  ${CYAN}Open and user-affecting: ${UA}   (cap ${CAP})${NC}"
 awk '$1 == "strand" { printf "    %-18s %s\n", $2, $3 }' /tmp/punch_check.$$
 echo ""
 
+# ---- what KIND of work closes them. The cap mixes three burn-down paths; this splits them. ----
+CB_FIX=$(awk '$1=="closesby" && $2=="fix" { print $3 }' /tmp/punch_check.$$); : "${CB_FIX:=0}"
+CB_MEAS=$(awk '$1=="closesby" && $2=="measurement" { print $3 }' /tmp/punch_check.$$); : "${CB_MEAS:=0}"
+CB_RULE=$(awk '$1=="closesby" && $2=="ruling" { print $3 }' /tmp/punch_check.$$); : "${CB_RULE:=0}"
+CB_UNK=$(awk '$1=="closesby" && $2=="unknown" { print $3 }' /tmp/punch_check.$$); : "${CB_UNK:=0}"
+CB_NONE=$(awk '$1=="cbnone"' /tmp/punch_check.$$ | wc -l | tr -d ' ')
+echo -e "  ${CYAN}Closes by:${NC}"
+printf "    %-18s %s   <- the container can close these NOW\n" "fix" "$CB_FIX"
+printf "    %-18s %s   <- blocked on the bench\n" "measurement" "$CB_MEAS"
+printf "    %-18s %s   <- blocked on Stephen\n" "ruling" "$CB_RULE"
+printf "    %-18s %s\n" "unknown" "$CB_UNK"
+if [[ "$CB_NONE" -gt 0 ]]; then
+    echo -e "    ${RED}unclassified       ${CB_NONE}   <- NO closes-by field; the split above is a floor${NC}"
+    awk '$1=="cbnone" { printf "      DOCs/Plans/PUNCH-LIST.md:%s\n", $2 }' /tmp/punch_check.$$
+    rc=1
+fi
+echo ""
+
+# ---- heading status-mirror marks vs the STATUS line ----
+MM=$(awk '$1=="mism"' /tmp/punch_check.$$ | wc -l | tr -d ' ')
+if [[ "$MM" -gt 0 ]]; then
+    echo -e "  ${RED}${MM} heading(s) carry a status-mirror mark that disagrees with the STATUS line${NC}"
+    echo    "    A reader believes the heading; the gate believes the STATUS line. Make them agree."
+    awk -F'\t' '$1=="mism" { printf "    DOCs/Plans/PUNCH-LIST.md:%s  %s\n", $2, $3 }' /tmp/punch_check.$$
+    echo ""
+    rc=1
+fi
+
 # ---- the verdict. Not the number: the verdict. ----
 if [[ "$UA" -eq 0 ]]; then
     echo -e "  ${GREEN}VERDICT: clear. No user-affecting finding is outstanding.${NC}"
@@ -146,6 +192,11 @@ elif [[ "$UA" -le "$CAP" ]]; then
 else
     over=$(( UA - CAP ))
     echo -e "  ${YELLOW}VERDICT: OVER CAP by ${over}. The next session opens with burn-down, not new work.${NC}"
+    if [[ "$CB_FIX" -gt 0 || "$CB_MEAS" -gt 0 || "$CB_RULE" -gt 0 ]]; then
+        echo -e "           ${YELLOW}Of the ${UA}: ${CB_FIX} closable HERE, ${CB_MEAS} need the bench, ${CB_RULE} need a ruling.${NC}"
+        echo    "           Burn down the 'fix' set -- the other two are not yours to close, and"
+        echo    "           counting them against the cap is what makes this number look immovable."
+    fi
     echo    "           This is the rule biting as designed, not a build failure. Pick from the"
     echo    "           strand with the most items -- they share context, so they close cheaper"
     echo    "           together than scattered."
