@@ -7345,6 +7345,14 @@ the live marker.
 
 **Driver = the tree at hand-off (probe added; see below). Suite = `SD_RT_recovery_tests`.**
 
+PLAN ITEM: step 2.5 of the v1.8.0 release order -- baseline re-establishment on the five suites
+whose last hardware result is red or missing (`write_integrity`, `fatchain`, `cogcwd`, `read_write`,
+`format_tests`), plus the four suites that are the ONLY assertions on the counters `a02f081`
+rewrote (`crc_diag`, `crc_validation`, `error_injection`, `multiblock`). ⛔ **Every one of them is
+gated behind a successful mount, and mount is what this failure blocks.** So this crossing is not a
+side investigation -- it is the single thing standing between us and the before-limb the whole
+release comparison rests on. See `DOCs/Plans/V1.8.0-RELEASE-ITEMISATION.md` §7.2 (step 2.5) and §7.6b.
+
 ## 0. WHAT CROSSING 17 SETTLED, AND THE ONE THING IT LEFT
 
 ✅ **RUN 1 reproduced exactly** — 17 for 17, and it was the first run after a fresh power-on, so
