@@ -1454,6 +1454,8 @@ DAT  ' ---- Singleton Control ----
         diag_cmd_last_op                        LONG    0                        ' Op code of last cmd() call (for context)
         diag_rx_stall_ops                       LONG    0                        ' First FOUR receive stalls, one packed byte each, lowest byte first
         diag_cmd_in_flight                      BYTE    RX_OP_NONE               ' Opcode of the command frame currently in flight, RX_OP_NONE between frames
+        diag_rx_calls                           LONG    0                        ' Bounded-primitive calls since initCard began -- the ordinal a stall is stamped with
+        diag_rx_stall_seq                       LONG    0                        ' That ordinal for each of the first FOUR stalls, one byte each, lowest byte first
 #endif
 
 #ifdef SD_INCLUDE_TEST_HOOKS
@@ -4006,6 +4008,24 @@ PUB getRxStallOps() : packed
 '' @returns packed - byte 0 = first stall, byte 1 = second, and so on
 
   packed := diag_rx_stall_ops
+
+PUB getRxStallSeq() : packed
+'' DIAG: for each of the first FOUR receive stalls, WHICH bounded transfer of this
+'' initCard it was -- one ordinal per byte, lowest byte first, clamped at $FF.
+''
+'' Ordinal 1 is the first of the INIT_DUMMY_BYTES dummy clocks BY CONSTRUCTION: the
+'' recovery flush before it toggles pins directly and never enters these primitives.
+'' So ordinals 1..INIT_DUMMY_BYTES land in the dummy-clock loop, and anything above it
+'' is at or past the CMD12 quiesce step.
+''
+'' *** THIS IS THE FIELD THAT SAYS *WHICH* TRANSFER, WHICH getRxStallOps CANNOT. *** That
+'' one reports RX_OP_NONE for every stall outside a command frame -- true, and measured
+'' 7 for 7 -- but "outside a command frame" spans a ten-iteration dummy loop and a lone
+'' recovery byte, and 4 stalls matches the count of neither.
+''
+'' @returns packed - byte 0 = first stall's ordinal, byte 1 = second, and so on
+
+  packed := diag_rx_stall_seq
 #endif
 #ifdef SD_INCLUDE_DEBUG
 
@@ -9995,6 +10015,9 @@ PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result, rx
               REV       rxByte                          ' Reverse for MSB-first
               ZEROX     rxByte, #7                      ' Limit to 8 bits
   END
+#ifdef SD_INCLUDE_DEBUG
+  diag_rx_calls++                                       ' every call, so a stall can be stamped with its ordinal
+#endif
 #ifdef SD_INCLUDE_HEALTH
   ' The BOUND is unconditional -- production must not hang. The COUNT is not: production
   ' needs no signal here, because every wait above this one already carries a deadline and
@@ -10010,6 +10033,7 @@ PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result, rx
     ' the whole repair: crossing 14 ORed the bare opcode, so a CMD0 stall wrote nothing and
     ' read back identical to no stall at all. $00 now means "never written" and nothing else.
     if diag_rx_timeouts <= 4
+      diag_rx_stall_seq |= (diag_rx_calls <# $FF) << ((diag_rx_timeouts - 1) << 3)
       diag_rx_stall_ops |= (RX_SLOT_OCCUPIED | (diag_cmd_in_flight & $3F)) << ((diag_rx_timeouts - 1) << 3)
 #endif
 #endif
@@ -10079,6 +10103,9 @@ PRI sp_transfer_32(txLong) : rxLong | _sck, _mosi, _miso, tx_data, rx_wait, rx_l
               RDPIN     rxLong, _miso
               REV       rxLong                          ' Reverse for MSB-first
   END
+#ifdef SD_INCLUDE_DEBUG
+  diag_rx_calls++                                       ' every call, so a stall can be stamped with its ordinal
+#endif
 #ifdef SD_INCLUDE_HEALTH
   if rx_late
     diag_rx_timeouts++
@@ -10089,6 +10116,7 @@ PRI sp_transfer_32(txLong) : rxLong | _sck, _mosi, _miso, tx_data, rx_wait, rx_l
     ' the whole repair: crossing 14 ORed the bare opcode, so a CMD0 stall wrote nothing and
     ' read back identical to no stall at all. $00 now means "never written" and nothing else.
     if diag_rx_timeouts <= 4
+      diag_rx_stall_seq |= (diag_rx_calls <# $FF) << ((diag_rx_timeouts - 1) << 3)
       diag_rx_stall_ops |= (RX_SLOT_OCCUPIED | RX_SLOT_IS32 | (diag_cmd_in_flight & $3F)) << ((diag_rx_timeouts - 1) << 3)
 #endif
 #endif
@@ -10104,6 +10132,16 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
 ' @local acmd41_arg - Argument for ACMD41 (HCS flag)
 ' @local got_response - TRUE if any CMD0 attempt got a non-timeout response
 
+#ifdef SD_INCLUDE_DEBUG
+  ' Zeroed per init, so a stall ordinal reads as "the Nth bounded transfer of THIS
+  ' initCard" rather than as a boot-cumulative number nobody can place. The recovery
+  ' flush above does not use the bounded primitives -- it toggles pins directly -- so
+  ' ordinal 1 is the first of the INIT_DUMMY_BYTES dummy clocks, by construction.
+  diag_rx_calls := 0
+  diag_rx_stall_seq := 0
+  diag_rx_stall_ops := 0
+  diag_rx_timeouts := 0
+#endif
   DEBUG[CH_INIT]("    [initCard] Starting card init...")
   DEBUG[CH_INIT]("    [initCard] Reference: SPI_SD_Implementation_Reference.md")
 
