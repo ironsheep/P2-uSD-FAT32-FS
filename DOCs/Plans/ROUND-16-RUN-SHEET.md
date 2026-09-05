@@ -7411,7 +7411,7 @@ IN[D[5:0]]`). So:
 ⛔ **UNINTERPRETABLE:** if the same ordinal reports `sckIn=1` on one run and `0` on another, the
 capture is racing something and **the INSTRUMENT is wrong, not the driver.** Say so and stop.
 
-## 3. THIS IS THE ORDER
+## 3. THE TWO RUNS, IN THIS ORDER
 
 **RUN 1 — control AND measurement in one run.** The probe is additive, so the same invocation does
 both.
