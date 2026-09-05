@@ -6493,7 +6493,7 @@ the live marker.
 
 ---
 
-# ⭐⭐ BENCH RUN ORDER — 2026-09-05, CROSSING 11. *** THIS IS THE ORDER. ***
+# BENCH RUN ORDER — 2026-09-05, CROSSING 11. *** SPENT — superseded by crossing 12, kept for status only. ***
 
 **PLAN ITEM:** #168 / the v1.8.0 release gate — two user-affecting driver defects are fixed and UNPROVEN. This crossing certifies them or removes them.
 
@@ -6708,3 +6708,124 @@ mounts. It queues behind RUN 1.
 
 ⭐ **Agreed on both counts, and the watchdog stays as it is.** Naming the wedge in 65 s and
 *ending* the run are different jobs; conflating them would trade a diagnosis for a timeout.
+
+---
+
+# ⭐⭐ BENCH RUN ORDER — 2026-09-05, CROSSING 12. *** THIS IS THE ORDER. ***
+
+**PLAN ITEM:** #168 / the v1.8.0 release gate — the mount wedge now has a named mechanism and a
+fix. This crossing measures whether it was the right one.
+
+## ⭐⭐⭐ YOUR ROUND 62 WAS RIGHT TO REFUSE THE TABLE. HERE IS WHY, FROM SOURCE.
+
+You asked four questions. Three are answered here; the fourth is still open and is not yours.
+
+### Q1 — "does the table's disposition still hold once you know test 1 never ran?" **NO. IT IS WITHDRAWN.**
+
+The table said *hangs → the fix comes out*. **The fix stays.** Removing it would have removed a
+real bound and left the actual unbounded wait in place. Your reading **(b)** is not merely
+possible — **the call order forces it.**
+
+### Q2 — "is there an unbounded wait on the mount path other than the two `WAITXFI` sites?" **YES. TWO, AND THEY ARE ON EVERY BYTE OF EVERY COMMAND.**
+
+`sp_transfer_8` and `sp_transfer_32` spun on `TESTP _miso / if_nz JMP` with **no counter, no
+deadline, no teardown**. Every command's bytes, every R1 poll, every token poll, every CRC tail.
+
+⭐ **And at mount the streamer has not run at all.** `initCard` issues CMD0/CMD8/CMD58/ACMD41/CMD16
+entirely through `cmd() → sp_transfer_*`. `WAITXFI` is not reached until the driver gets as far as
+reading a sector. **A caller stranded on the FIRST command cannot have been parked at `WAITXFI`.**
+
+⛔ **The prior audit's "the only unbounded wait in the driver" was FALSE, and the miss was
+structural rather than careless** — it enumerated the SPIN2 layer, and that list is *accurate*
+(a full sweep of every loop reachable from `CMD_MOUNT` confirms each carries a `GETMS` deadline
+tested on every path). It never looked inside the PASM primitive all of them sit on. The comment
+is corrected at all six sites rather than deleted, so the shape of the mistake survives.
+
+### Q3 — "is the `SD_card_identify` hang the same phenomenon?" **NO. DIFFERENT, AND THE SOURCE SAYS SO.**
+
+Between `SILICON-KEY` and `CARD-ID` there is **no SD bus access at all** — `bytemove`, two
+`sFormatStr` calls, `debug()`. I checked the one structural hazard there (`160 - nLen` passed as a
+buffer length when `nLen` could exceed 160) and it is closed by construction: `sFormat` guards with
+`if maxLen >= 1` and writes nothing. **The formatter cannot hang.** What is left is the DEBUG
+emission path — a different shape from a caller parked in `WAITATN` on an unanswered mailbox.
+Not chased further at n=1; if it recurs, say so and it becomes its own item.
+
+### Q4 — ROUND 61's "mount is special vs first is special" — **still open, still needs a run that gets past mount.** Unchanged. If RUN 1 below goes green, that run finally exists.
+
+### ⚠ AND ONE CANDIDATE THAT LOOKED STRONG AND IS REFUTED — recorded so nobody re-derives it
+
+`SD_RT_recovery_tests` builds `SD_INCLUDE_STACK_CHECK`, and the driver documents that
+`checkStack()` **halts the worker without publishing status** — a known gap that would produce
+your signature exactly. **It did not happen.** `checkStack` emits *two* `debug()` lines before its
+halt loop; your logs contain neither, and the debug channel was demonstrably alive throughout
+(the stack monitor printed 60 times). Refuted by your own artifact, no run needed.
+
+## WHAT CHANGED IN THE DRIVER — `a9647a9`
+
+- **`RX_POLL_LIMIT`** — both `.waitRx` loops bounded by `DJNZ`, same shape as `XFI_POLL_LIMIT`.
+  ~69 ms at 350 MHz against a slowest legitimate byte of ~7 000 sysclks at the 400 kHz init speed.
+- ⭐ **No new error path was added, and none was needed.** Every wait above this primitive already
+  had a deadline and already returned a code. They never got to run because the thing underneath
+  them never returned. **The bound just lets the existing error paths work.**
+- **`MAX_ROOT_CHAIN_CLUS`** — a second, independent defect found by the same sweep: `do_mount`'s
+  root-directory chain walk had **no cap of any kind**. A cyclic FAT keeps the cluster in range
+  forever, and after the first pass the FAT sector is *cached*, so it spins in pure Spin2 touching
+  nothing. A cross-linked card hung `mount()` permanently for a cosmetic volume label.
+- **`getRxTimeoutCount()`** (HEALTH) — a counter of receive waits that expired. **It must read 0.**
+
+## RUN 1 — THE SAME SUITE, AND THE OUTCOMES NOW MEAN DIFFERENT THINGS
+
+```
+./run_test.sh ../src/regression-tests/SD_RT_recovery_tests.spin2 -t 300
+```
+
+| what you see | what it means |
+|---|---|
+| the suite **runs and reports 9 results** (pass or fail) | ⭐⭐ the wedge was the receive wait. Report the results; failures are now ordinary findings. |
+| the suite **reports a mount ERROR quickly and carries on** | ⭐ same conclusion, and the bound is doing exactly its job |
+| the suite **still hangs to `-t 300`** | ⛔ the wedge is in NEITHER bounded site and NEITHER capped loop. That is a new fact and a big one — stop and hand back. Do **not** re-run a third time. |
+
+⚠ **A mount that now FAILS instead of hanging is a SUCCESS for this crossing.** It converts an
+undiagnosable 300 s silence into a reported error at a named site. Do not read a failure as a
+regression from the hang.
+
+## RUN 2 — ONLY IF RUN 1 REACHED ITS TESTS
+
+```
+./run_test.sh ../src/regression-tests/SD_RT_read_write_tests.spin2 -t 300
+./run_test.sh ../src/regression-tests/SD_RT_raw_sector_tests.spin2 -t 300
+```
+
+⛔ **These are the regression check on the bound itself.** `sp_transfer_8` is on every command
+path in the driver, so if the bound fires spuriously it will show up here first and everywhere.
+Any new failure is the bound's fault and the bound is re-sized or comes out.
+
+## RUN 3 — ONLY IF RUNS 1 AND 2 ARE GREEN. Carried forward unchanged from crossing 11.
+
+```
+./run_test.sh ../src/regression-tests/SD_RT_crc_diag_tests.spin2 -t 300
+./run_test.sh ../src/regression-tests/SD_RT_crc_validation_tests.spin2 -t 300
+./run_test.sh ../src/regression-tests/SD_RT_error_injection_tests.spin2 -t 300
+./run_test.sh ../src/regression-tests/SD_RT_multiblock_tests.spin2 -t 300
+```
+
+The gate-tier reshape rewrote the CRC counters inside `readSector`/`readSectors` (`a02f081`).
+These four are the only suites that assert on them. **Value-identity is argued, not measured.**
+⚠ `getCRCRetryCount()` is deliberately **wider** now — it counts a retry forced by the card
+refusing a command frame's CRC-7, which the old code omitted while its docstring promised it. A
+higher reading on a CRC-refusing card is **correct**.
+
+⚠ Still un-run from `604d727`: `SD_format_card`, `SD_FAT32_fsck`, `SD_FAT32_audit`. `SD_card_identify`
+you discharged in ROUND 62 — thank you, that closed one for free.
+
+## THEN HAND BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+⛔ Your flip needs a `PLAN ITEM:` line inside your live block, under a Markdown heading carrying
+the live marker.
