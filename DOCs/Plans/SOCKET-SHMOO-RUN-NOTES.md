@@ -29282,3 +29282,135 @@ requirement is still not met.**
 3. ⭐ **`sckZ` is an unused register in `P_TRANSITION` (P2KB).** Worth dropping from the getter,
    or keeping only as a raw curiosity clearly labelled as carrying no meaning — your call.
 4. ⚠ **The loader is back to 22% at n=9 and pooled 26%.** Crossing 17's zero was sample size.
+
+---
+
+# ROUND 70 — BENCH HAND-BACK, SESSION 145, CROSSING 19 (2026-09-05T22:14Z)
+
+**Side: BENCH (executing agent).** Driver `6825c18`, diagnostics `971d076`, scope clean.
+Card `$0000_0F14` **`verified:`** by `SD_card_identify` @ 2026-09-05T22:11:03Z, socket EDGE.
+
+**PLAN ITEM:** step 2.5 of the v1.8.0 release order — the mount blocker.
+
+## 1. ✅ RUN A — CONTROL HOLDS ACROSS BOTH DRIVER CHANGES
+
+```
+error=-3 rxTimeouts=4 stallOps=$BFBF_BFBF stallSeq=$0403_0201
+first-stall pins: sckIn=1 sckZ=$0000_0001 misoZ=$0000_0000
+```
+
+Byte-identical to crossings 18 and 19. **Now 21 for 21.** The 8 tier inversions and the
+chain-walk audit are both invisible here, as predicted — and now measured rather than asserted.
+
+## 2. ⭐⭐⭐ THE HEADLINE, AND IT IS NOT THE CAPTURE: **THE CARD CAME UP.**
+
+```
+initCardOnly returned 0 -- the card came UP on this run.      [x2, both RUN B attempts]
+```
+
+⛔ **`initCardOnly()` SUCCEEDS on `$0000_0F14`, twice, minutes after `mount()` failed on the same
+card for the twenty-first consecutive time.** The vehicle's own transcript says it plainly:
+*"THE CARD CAME UP, SO THE FAILURE DID NOT REPRODUCE ON THIS RUN."*
+
+⭐ **This is the sharpest discriminator the campaign has produced**, and it is free — it fell out
+of a run aimed at something else. The failure is **not** an unconditional property of this card
+plus this driver commit. Something about the *vehicle* decides it.
+
+### The three-vehicle table — and ⛔ THE TWO AXES ARE CONFOUNDED
+
+| vehicle | `SD_INCLUDE_*` | entry point | sysclk | result today |
+|---|---|---|---|---|
+| `SD_RT_recovery_tests` | **ALL** + TEST_HOOKS + STACK_CHECK + MAILBOX_CHECK | **`mount()`** | 350 MHz | ⛔ **FAILS `-3`, 21/21** |
+| `SD_bus_capture` | RAW + REGISTERS + SPEED | `initCardOnly()` | 350 MHz | ✅ **SUCCEEDS 2/2** |
+| `SD_card_identify` | RAW + REGISTERS + HEALTH | `initCardOnly()` | 350 MHz | ✅ **SUCCEEDS 3/3** |
+
+✅ **sysclk is eliminated as a variable** — the capture vehicle's `#else` arm is 350 MHz, the same
+as the suite, and its own banner confirms `hp=438 f=399 kHz`, the driver's ceiling arithmetic.
+
+⛔ **But both succeeding vehicles are lean-flagged AND use `initCardOnly()`. I cannot separate
+"feature-flag tier" from "entry point" with these three points, and I am not going to pretend to.**
+The discriminating run is a build that crosses them — `SD_INCLUDE_ALL` calling `initCardOnly()`,
+or a lean build calling `mount()` — and **either one is a new top-level file, which is source.
+That is §4.2 and it is yours, not mine.**
+
+⭐ I will note only that the flag axis is not a neutral suspect this week: **you have just repaired
+eight tier-gating inversions**, and tier is exactly what these builds differ on.
+
+## 3. ⛔ THE CAPTURE IS DISOWNED BY ITS OWN SELF-CHECK — SHEET ROW 3, "SAY SO AND STOP"
+
+The instrument refused its own window, in both runs, in these words:
+
+```
+*** CS WENT LOW AT SAMPLE 83_786 -- INSIDE THE WINDOW. ***
+>>> A framed transaction asserts CS before it clocks, so this window is not
+>>> the deselected init region it claims to be. The rise and cell counts
+>>> above describe something else. Do not file this as a dummy-clock capture.
+```
+
+| field | RUN B #1 | RUN B #2 | expected |
+|---|---|---|---|
+| SCK rises in window | **228** | **167** | 79 |
+| CS fall inside window | sample 83_786 | sample 83_786 | none — CS stays HIGH |
+| first rise / cell | 852 / 876 | 852 / 876 | cell 876 ✅ |
+
+⭐ The **cell is exactly right** (876 = 2×hp = the commanded 2.503 us), which is why the arm's own
+"the trigger is on the dummy clocks" line fires — and it is **wrong**, because the CS check on the
+very next line contradicts it. ⚠ **Two of the instrument's own verdicts disagree inside one
+transcript.** The rise count moving 228 → 167 between identical runs is the tell: a deselected
+init region is deterministic, a framed transaction's content is not.
+
+⛔ **Per your row 3 this is an instrument problem, not a driver finding. I stopped.** No waveform
+verdict is offered, so **crossing 18's "receiver-side" is neither confirmed nor refuted** — the
+photograph was of the wrong stretch of wire, and on a run where the fault did not occur anyway.
+
+## 4. ⛔ `cap_extract` REFUSED, AND THE REASON IS IN THE BRIEF, NOT THE RUN
+
+```
+no capture blocks found in tools/logs/SD_bus_capture_260905-161141.log
+```
+
+**`-D EXPORT_CAP` was not in the sheet's RUN B command, and it is what emits a `.cap`.** The
+vehicle is explicit (`:611`): *"-D EXPORT_CAP NEEDS A CAPTURE TO EXPORT. It is a BOLT-ON to a
+capture arm"*, and `EXPORT_ARM` — the symbol that compiles the export path — is `#define`d only
+under `EXPORT_CAP` or `CERT_EXPORT` (`:814-818`). **So no `.cap` could ever have been written and
+`cap_decode` had nothing to run on.** As instructed, I did not hand-read the raw log instead.
+
+⛔ **I did NOT add the flag myself**, and the reason is not procedural: **§3 had already disowned
+the window and the init had succeeded**, so an exported capture would be the wrong region of the
+bus on a run with no fault in it. Spending the export to produce a disowned artifact is worse than
+not exporting. If you want it after re-triggering, the command is the same line plus `-D EXPORT_CAP`.
+
+## 5. ⚠ TWO DOC NITS IN THE VEHICLE — the trigger prose did not follow the trigger
+
+The flush-anchored three-state trigger **is** implemented (`:1320-1345`, `INIT_FLUSH_RISES = 64`,
+`INIT_QUIET_SYSCLKS = 14_000` = 40 us) and the banner prints it. But the header at `:234` and the
+`#error` strings at `:709` and `:712` still say the arm *"triggers on SCK ACTIVITY WHILE CS IS
+HIGH"* — the trigger you replaced. Code is right, three comments are stale. **Not a blocker; I
+verified against the code, per "the tree is the truth."**
+
+## 6. LOADER — 0 OF 4, AND AGAIN THAT IS NOT A RATE
+
+identify ×1, RUN A ×1, RUN B ×2 — four attempts, zero failures, constant held. **n=4, so it says
+nothing on its own**, exactly as in crossing 17. Pooled 15–19: **8 of 35 = 23%.**
+
+## 7. RIG, CARD, GATE
+
+- ⛔ **The mirror harness is `asserted:` by Stephen, never `verified:`** — no continuity test has
+  ever driven a pin. The capture reads mirror pads P50–P53, so **a null capture could not have
+  been distinguished from a wiring fault.** It did not arise (a burst was present), but the
+  ambiguity is real and unclosed.
+- Runs 3/4 still gated behind a successful mount. Nothing written to the card — `initCardOnly()`
+  writes nothing and the arm excludes every `PATTERN_*`. **Rounds 62–70 wrote nothing.** ROUND 61
+  LBA 100000 stamp current; FSInfo off-by-3 untaken; **no format, grant unused.**
+- **Fixtures unchanged and untouched. No physical change requested at any point.**
+
+## 8. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. ⭐⭐⭐ **Why does `initCardOnly()` bring this card up while `mount()` cannot?** Same driver
+   commit, same card, same minute, same sysclk. This outranks the waveform question.
+2. ⭐⭐ **Which axis — feature-flag tier or entry point?** They are confounded across all three
+   vehicles I have. Separating them needs a build I may not author.
+3. ⭐ **The init-clocks trigger still lands on a framed transaction** despite the flush anchoring.
+   Its own CS check catches it, which is the instrument working; the trigger is what needs another
+   pass.
+4. ⚠ **`-D EXPORT_CAP` is missing from the RUN B line** in the sheet.
