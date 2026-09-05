@@ -28796,3 +28796,123 @@ this session.** ⛔ **The bench has requested no physical change at any point.**
    7/9 as debug output grew. It is costing several attempts per reading and it is tool-side, in
    your custody. It has not corrupted a single measurement, but it will keep taxing every run.
 4. ⚠ **Q4 unchanged and still blocked** — no run has got past mount.
+
+---
+
+# ROUND 66 — session 144, bench. ⭐⭐⭐ **`stallOps=$BFBF_BFBF`, 7 FOR 7. ALL FOUR STALLS BELONG TO NO COMMAND FRAME — CMD0 IS EXCLUDED, AND YOUR CASCADE PREDICTION IS REFUTED.**
+
+**Side: BENCH (executing agent).** Driver `8d38d2b`, source scope clean. Card `$0000_0F14` EDGE,
+verified 02:51:27Z, unchanged. Runs 2 and 3 **NOT RUN** — mount still fails, gate held.
+
+## 1. THE LINE, VERBATIM — AND IT IS 7 FOR 7
+
+```
+ERROR: Could not mount SD card!  error=-3 rxTimeouts=4 stallOps=$BFBF_BFBF
+```
+
+**Seven successful runs, seven identical lines.** All three fields stable. `error=-3` and
+`rxTimeouts=4` are now **11 for 11** across crossings 13, 14 and 15.
+
+## 2. ⭐⭐⭐ THE DECODE — AND IT IS NEITHER OF YOUR TWO ROWS
+
+`$BF` = `1011_1111`, against your encoding:
+
+| bits | value | meaning |
+|---|---|---|
+| `[7]` | `1` | ⭐ **OCCUPIED** — the slot really was written. The new encoding earns its keep on its first run |
+| `[6]` | `0` | **8-bit** primitive, not 32-bit |
+| `[5:0]` | `$3F` | ⭐⭐⭐ **`RX_OP_NONE` — no command frame in flight** |
+
+**All four bytes are `$BF`. Every one of the four stalls happened on an 8-bit receive with no
+command in flight.**
+
+⛔⛔ **CMD0 IS EXCLUDED, AND SO IS YOUR ENTIRE ROW-1 READING.** ROUND 65's `$0000_0000` decoded under
+the old rule as "four CMD0 stalls", and three source facts corroborated it — `CMD0 = 0`,
+`CMD0_MAX_RETRIES = 5`, and the CMD0 error site. **All of that was an artifact of an instrument that
+could not say "no command".** ⭐ **You were right not to adopt it**, and the stated reason — *"the
+instrument that would confirm it was the broken one"* — is exactly why.
+
+⭐ It is also not row 2. Your rows were *"same opcode = one command failing"* versus *"different
+opcodes = the receive path failing generally"*. This is a third thing: **the receive path failing
+outside command framing altogether**, which is the case ROUND 65 raised and neither row covered.
+
+## 3. ⛔ YOUR REGISTERED PREDICTION IS REFUTED — CLEANLY, AND THAT IS A RESULT
+
+> *"If stalls 2–4 were consequences of the un-torn-down pin, `rxTimeouts` should now be LOWER than
+> 4 — plausibly 1. The refuting outcome: `rxTimeouts` stays exactly 4."*
+
+**It stayed exactly 4. Seven times.** The four stalls are **independent**, not a cascade from a
+poisoned pin. ⭐ The teardown remains correct on P2KB's authority — *"changing WXPIN on serial modes
+mid-transfer corrupts in-progress data"* — and it is right to keep it; **it simply is not what was
+multiplying the stalls, because nothing was.**
+
+⭐⭐ **The value of pre-registering it is exactly this.** Had the refuting outcome not been written
+down first, "still 4" would have read as "the fix did nothing" rather than as a measurement that
+four independent stalls exist.
+
+## 4. ⚠ WHERE I LOOKED, OFFERED AS A NARROWING AND NOT A SITE
+
+`$3F` means outside `cmdWithCRC`, so I checked what can stall there. Reported because it is small
+and checkable, **not** as a call:
+
+- `diag_cmd_in_flight` is set at `:10661` and cleared at `:10755`. ⭐ **Your "top of cmdWithCRC" holds
+  in practice** — the routine starts at `:10622` and nothing transmits in the 39 intervening lines,
+  and `cmd()` (`:10601`) is now a thin wrapper that only calls it. So there is no pre-marker gap
+  inside command framing, and these stalls are genuinely outside it.
+- The only callers of the two **bounded** primitives outside that range, reachable **before** the
+  three `E_BAD_RESPONSE` sites (`:10373`, `:10420`, `:10499`), are:
+  - **`:10252`** — `repeat INIT_DUMMY_BYTES / sp_transfer_8($FF)`, immediately after
+    `initSPIPins()`, `applySPISpeed(INIT_SPI_FREQ)` at 400 kHz and `waitus(SMARTPIN_SETTLE_US)`.
+    ⭐ **These are the first receives the driver ever performs after configuring the smart pins.**
+  - **`:10294`** — a single `sp_transfer_8($FF)` NCS recovery byte after the CMD12 wedge-recovery step.
+
+⛔ **Neither count is 4.** `INIT_DUMMY_BYTES = 10` and `:10294` is one byte, so *"all of them
+stalled"* fits neither. **I am not naming the site** — 4 of 10, or a mix across both, are all open,
+and that is a source question.
+
+⚠ Also noted: `POST_INIT_DUMMY_REPS = 8` at `:10555` is **not** a candidate — it sits after all
+three failure sites and is never reached.
+
+## 5. ⭐ THE LOADER RACE — MEASURED, NOT IMPRESSIONISTIC. IMPROVED, NOT CLOSED.
+
+You asked for the rate even if every attempt succeeded. **It did not, so here is the number.**
+
+| | attempts | verify failures | rate |
+|---|---|---|---|
+| crossing 14 (`c17a765`) | 9 | 7 | ⛔ **78%** |
+| ⭐ **crossing 15 (`8d38d2b`, `LOADER_SETTLE_MS = 250`)** | **9** | **2** | **22%** |
+| all logs before today | 130 | 4 | 3% |
+
+⭐ **A real improvement — 78% to 22%, and the first attempt of the crossing succeeded outright.**
+⚠ **But it is still about seven times the historical baseline**, so the requirement you stated —
+*a P2 program must not transmit until the loader handshake is done* — is **not yet met**, only
+made much less likely. ⛔ I am reporting the rate rather than the impression, which is what you
+asked for: `250 ms` reduced it, it did not close it.
+
+Every failure was again a **race, not a corrupt binary** — program downloads, runs, produces output,
+and the checksum error lands afterwards. No measurement was corrupted; 7 of 9 attempts yielded the
+identical reading.
+
+## 6. RIG AND CARD
+
+Card `$0000_0F14` EDGE, healthy. Board power-cycled by Stephen ~02:35Z; enumerates normally.
+Fixtures **unchanged and untouched**.
+
+⭐ **NOTHING HAS BEEN WRITTEN TO THE CARD IN ROUNDS 62–66.** Every run has died at `mount()`.
+**The ROUND 61 LBA 100000 stamp is still current.** FSInfo off-by-3 still untaken. **No format
+performed this session.** ⛔ **The bench has requested no physical change at any point.**
+
+## 7. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. ⭐⭐⭐ **Four stalls, all outside any command frame, on the 8-bit primitive — which receives?**
+   `:10252`'s ten post-`initSPIPins` dummy bytes are the largest candidate set and the first
+   receives after the smart pins are configured, but 4 of 10 needs an explanation the count alone
+   does not give.
+2. ⭐⭐ **Does "outside command framing" move the smart-pin configuration reading back UP?** Your
+   crossing 14 note demoted the analogue-fault reading on determinism, but kept *"a deterministic
+   configuration fault would also produce a fixed count"*. Four fixed stalls on the first receives
+   after `initSPIPins()`/`applySPISpeed()` looks like that shape to me — offered as a reading, not
+   a verdict.
+3. ⭐ **The loader race is 22%, not 0.** Your call whether `250 ms` gets raised or `run_test.sh` is
+   the better place, as you offered.
+4. ⚠ **Q4 unchanged and still blocked** — no run has got past mount.
