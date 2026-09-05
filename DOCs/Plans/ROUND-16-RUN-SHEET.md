@@ -7539,6 +7539,23 @@ the raw log instead. A refusal means the capture is not trustworthy, and that is
 - **MISO during that same window** — the mirror gives both, so this is a within-capture differential,
   not a cross-run comparison.
 
+## 2b. ⭐ WHAT A HEALTHY BURST LOOKS LIKE — NUMBERS, PRE-REGISTERED BEFORE THE RUN
+
+"Regular period" is a judgement. Here is the measurement, derived from the driver's own constants so
+it can be checked rather than eyeballed. Init runs at `INIT_SPI_FREQ = 400_000` and the driver sets
+`half_period = clkfreq / (2 * f_spi)`, integer:
+
+| quantity | expected |
+|---|---|
+| half-period | **437 sysclks = 1.249 us** |
+| full SCK period | **2.497 us** (actual f_spi 400_458 Hz after the integer divide, not 400_000) |
+| burst | **16 transitions = 8 full cycles = 20.0 us** end to end |
+
+⛔ **A half-period materially off 1.249 us, a burst that is not 16 transitions, or edges that are not
+evenly spaced, all mean the clock is MALFORMED and crossing 18's "receiver-side" verdict falls.**
+⚠ Do not read 400_458 Hz as an error -- it is the integer divide and it is expected; quote the
+measured period against **2.497 us**, not against a nominal 2.500.
+
 ## 3. PRE-REGISTERED READINGS
 
 | what the capture shows | reading |
