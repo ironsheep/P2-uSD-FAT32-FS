@@ -65,6 +65,12 @@
 ''     ./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_SUITE
 ''     ./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_SUITE -D ENTRY_MOUNT
 ''
+''   GIVE run_test.sh A TIMEOUT LONGER THAN THE CELL NEEDS TO WEDGE. The probe cog is
+''   watched by an observer whose own limit is isp_rt_utilities.SUITE_TIMEOUT_MS, and the
+''   observer's report -- stack depth, guard, and for TIER_SUITE the stalled mailbox -- is
+''   only captured if the harness is still listening when it prints. A healthy cell finishes
+''   in seconds; a wedged one says nothing useful if -t cuts the capture first.
+''
 ''   -D is visible to #ifdef in a top-level file; a #pragma exportdef is NOT visible to
 ''   #ifdef in the file that declares it. That is why the tier is selected by -D and the
 ''   exportdefs are emitted inside the selected arm.
@@ -72,6 +78,23 @@
 ''   ONE CALL PER INVOCATION. No loop, no retry, no recovery attempt. A retry would blur
 ''   the exact signal this probe exists to capture, and a second call would report the
 ''   state left by the first.
+''
+''   HOW IT RUNS -- THE SAME SHAPE AS THE REGRESSION SUITES, DELIBERATELY.
+''
+''   Cog 0 launches the probe on a second cog with a prepared, guarded stack and then only
+''   watches it; the card work is unreachable from go(). This is not decoration. Round one
+''   of this file ran everything on cog 0 as a bare PUB go(), and because SD_RT_recovery_tests
+''   -- the vehicle whose failure the grid exists to attribute -- runs on a launched cog, the
+''   bench had to weigh "cog 0 versus launched cog" as a possible cause. That axis was ours,
+''   not the card's. An instrument shaped differently from its comparand does not give a
+''   weaker answer; it gives a misleading one.
+''
+''   ONE PART OF THAT SHAPE CANNOT BE APPLIED AT EVERY TIER, AND IT IS DECLARED RATHER THAN
+''   FAKED: the mailbox handshake watch needs sd.mailboxWatchPtr(), which exists only behind
+''   SD_INCLUDE_MAILBOX_CHECK, and only TIER_SUITE exports it. LEAN and ALL run without it,
+''   and the report line says mailboxWatch=no so a reader knows the cell had no wedge-naming
+''   instrument. Everything else -- guarded stack, launched cog, observer, END_SESSION from
+''   cog 0 after the observer reports -- holds at every tier.
 ''
 ''   WHAT IT PRINTS. One machine-greppable line beginning "TIERBISECT ", on every run,
 ''   whatever happened, followed by readable prose. The line always carries the tier and
@@ -140,6 +163,10 @@ CON
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #pragma exportdef SD_INCLUDE_MAILBOX_CHECK
 #define SD_INCLUDE_ALL
+' MAILBOX_CHECK is #defined locally as well as exported, because an exportdef is not
+' visible to #ifdef in the file that declares it -- and this file must decide whether it
+' may call sd.mailboxWatchPtr() at all. It exists ONLY at this tier.
+#define SD_INCLUDE_MAILBOX_CHECK
 #elseifdef TIER_ALL
 #pragma exportdef SD_INCLUDE_ALL
 #define SD_INCLUDE_ALL
@@ -167,6 +194,7 @@ CON
 
 OBJ
     sd    : "micro_sd_fat32_fs"
+    utils : "isp_rt_utilities"
 
 DAT
 
@@ -179,9 +207,81 @@ DAT
     enInitOnly    BYTE    "initCardOnly", 0
     enMount       BYTE    "mount", 0
 
+    ' Whether the mailbox handshake watch could be armed for this cell. See go().
+    mwYes         BYTE    "yes", 0
+    mwNo          BYTE    "no", 0
 
-PUB go() | status, tierName, entryName, rxTimeouts, warnings, spiHz
-'' Build one grid cell: call ONE entry point ONCE at ONE flag tier, and report it.
+
+CON { probe cog }
+
+  ' Stack for the launched probe cog. Deliberately GENEROUS to begin with: the watermark
+  ' is the measurement, and a stack sized before anyone has measured one would report
+  ' saturation (a floor) rather than a peak. Size this DOWN from real watermarks once a
+  ' run has reported them -- never up from a guess. Same value the regression suites use,
+  ' so this vehicle's watermark is directly comparable with theirs.
+  SUITE_STACK_LONGS = 1024
+
+DAT { probe cog }
+
+' *** suite_guard MUST STAY IMMEDIATELY AFTER suite_stack. *** It is isp_stack_check's
+' memory, not ours: prepStackForCheck() writes its sentinel one long past the end of the
+' stack, and that is how an overflow is detected at all. Put anything between them and the
+' guard lands on that variable instead, turning the overflow detector into a detector of
+' its own corruption.
+    suite_stack     LONG    0[SUITE_STACK_LONGS]
+    suite_guard     LONG    0
+    suite_done      LONG    0
+
+
+PUB go() | probeCog
+'' Probe entry point. Cog 0 does NOT run the probe -- it launches it and watches.
+''
+'' THE SHAPE IS THE AGREED ONE AND IT IS LOAD-BEARING HERE, NOT CEREMONIAL. This file
+'' shipped its first round as a bare PUB go() doing the card work on cog 0, all six cells
+'' returned success, and the bench then had to weigh "cog 0 versus a launched cog" as a
+'' possible CAUSE of the very failure the grid exists to attribute. That difference was
+'' ours, not the card's. An instrument built to a different shape than the thing it is
+'' compared against does not give a weaker answer -- it gives a misleading one.
+''
+'' So the probe runs on a cog whose stack we allocated, sentinel-filled and guarded, and
+'' cog 0 stays shallow and touches no SD hardware. The observer cannot be the thing that
+'' fails, and the depth the probe reaches is a measurement rather than a hope.
+''
+'' END_SESSION is emitted HERE, after the observer has reported, and never from the body.
+'' Emitted from the body it would end the harness capture before the stack was read.
+
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+
+    ' *** THE ONE PART OF THE SHAPE A TIER CAN LACK, DECLARED RATHER THAN WORKED AROUND. ***
+    ' mailboxWatchPtr() exists only behind SD_INCLUDE_MAILBOX_CHECK, and only TIER_SUITE
+    ' exports it -- the stamp is a hub write inside the timed path, so a characterization
+    ' tier must not carry it. LEAN and ALL therefore run without the wedge-naming watch.
+    ' That is INFORMATION about the cell, so the report line states it as mailboxWatch=yes
+    ' or mailboxWatch=no. No substitute watcher is invented for the lean tiers: inventing a
+    ' shape is what cost this vehicle its first round.
+#ifdef SD_INCLUDE_MAILBOX_CHECK
+    utils.registerMailboxWatch(sd.mailboxWatchPtr())
+#endif
+
+    probeCog := cogspin(NEWCOG, runProbeBody(), @suite_stack)
+    utils.observeSuiteCog(probeCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS)
+
+    debug(" ")
+    debug("END_SESSION")
+
+
+PRI runProbeBody()
+' Runs on the launched cog. The done flag is set HERE rather than at the end of the probe,
+' so that an early return inside the probe still tells the observer the run finished
+' instead of leaving it to time out.
+
+    runProbe()
+    suite_done := 1
+
+
+PRI runProbe() | status, tierName, entryName, rxTimeouts, warnings, spiHz
+' Build one grid cell: call ONE entry point ONCE at ONE flag tier, and report it.
+' Every line of this method runs on the launched cog -- no SD call is reachable from go().
 
 #ifdef TIER_SUITE
     tierName := @tnSuite
@@ -213,31 +313,56 @@ PUB go() | status, tierName, entryName, rxTimeouts, warnings, spiHz
 
     sd.stop()
     waitms(300)
-    debug("END_SESSION")
 
 
-PRI reportLine(status, tierName, entryName, rxTimeouts, warnings, spiHz) | stallOps, stallSeq, sckIn, sckZ, misoZ
+PRI reportLine(status, tierName, entryName, rxTimeouts, warnings, spiHz) | stallOps, stallSeq, sckIn, sckZ, misoZ, mbWatch
 ' Emit the single machine-greppable line. Grep key: "TIERBISECT ".
 '
-' Two variants, one grep target. The stall registers are DEBUG-tier, so a LEAN build
+' Three variants, one grep target. The stall registers are DEBUG-tier, so a LEAN build
 ' cannot read them -- and it prints "n/a" rather than 0. A floor printed as a value is
 ' worse than no reading: 0 in that field would be indistinguishable from "no stalls".
+'
+' THE SAME RULE APPLIES TO THE NOT-CAPTURED SENTINEL, AND ROUND 71 CAUGHT US BREAKING IT.
+' getRxStall1Pins() returns -1 on all three fields when no stall reached the capture site.
+' Printed with udec_ that rendered as 4294967295 -- a nine-digit number in a field a reader
+' scans as a count. The sentinel now prints as "n/a" on all three, which is what it means,
+' and a captured reading prints sckIn signed with the two Z words in hex.
+'
+' The dollar signs are gone from the hex fields too: uhex_long_ emits its own "$", so
+' " warnings=$", uhex_long_(...) printed "warnings=$$0000_0000".
+
+#ifdef SD_INCLUDE_MAILBOX_CHECK
+    mbWatch := @mwYes
+#else
+    mbWatch := @mwNo
+#endif
 
 #ifdef SD_INCLUDE_DEBUG
     stallOps := sd.getRxStallOps()
     stallSeq := sd.getRxStallSeq()
     sckIn, sckZ, misoZ := sd.getRxStall1Pins()
-    debug("TIERBISECT tier=", zstr_(tierName), " entry=", zstr_(entryName), ...
-          " clk=", udec_(clkfreq), " status=", sdec_(status), ...
-          " rxTimeouts=", udec_(rxTimeouts), " warnings=$", uhex_long_(warnings), ...
-          " spiHz=", udec_(spiHz), " stallOps=$", uhex_long_(stallOps), ...
-          " stallSeq=$", uhex_long_(stallSeq), " stall1SckIn=", udec_(sckIn), ...
-          " stall1SckZ=", udec_(sckZ), " stall1MisoZ=", udec_(misoZ))
+    if sckIn == -1
+        debug("TIERBISECT tier=", zstr_(tierName), " entry=", zstr_(entryName), ...
+              " clk=", udec_(clkfreq), " status=", sdec_(status), ...
+              " rxTimeouts=", udec_(rxTimeouts), " warnings=", uhex_long_(warnings), ...
+              " spiHz=", udec_(spiHz), " mailboxWatch=", zstr_(mbWatch), ...
+              " stallOps=", uhex_long_(stallOps), ...
+              " stallSeq=", uhex_long_(stallSeq), ...
+              " stall1SckIn=n/a stall1SckZ=n/a stall1MisoZ=n/a")
+    else
+        debug("TIERBISECT tier=", zstr_(tierName), " entry=", zstr_(entryName), ...
+              " clk=", udec_(clkfreq), " status=", sdec_(status), ...
+              " rxTimeouts=", udec_(rxTimeouts), " warnings=", uhex_long_(warnings), ...
+              " spiHz=", udec_(spiHz), " mailboxWatch=", zstr_(mbWatch), ...
+              " stallOps=", uhex_long_(stallOps), ...
+              " stallSeq=", uhex_long_(stallSeq), " stall1SckIn=", sdec_(sckIn), ...
+              " stall1SckZ=", uhex_long_(sckZ), " stall1MisoZ=", uhex_long_(misoZ))
 #else
     debug("TIERBISECT tier=", zstr_(tierName), " entry=", zstr_(entryName), ...
           " clk=", udec_(clkfreq), " status=", sdec_(status), ...
-          " rxTimeouts=", udec_(rxTimeouts), " warnings=$", uhex_long_(warnings), ...
-          " spiHz=", udec_(spiHz), " stallOps=n/a stallSeq=n/a", ...
+          " rxTimeouts=", udec_(rxTimeouts), " warnings=", uhex_long_(warnings), ...
+          " spiHz=", udec_(spiHz), " mailboxWatch=", zstr_(mbWatch), ...
+          " stallOps=n/a stallSeq=n/a", ...
           " stall1SckIn=n/a stall1SckZ=n/a stall1MisoZ=n/a")
 #endif
 
@@ -250,6 +375,10 @@ PRI reportProse(status)
     else
         debug("  [tier-bisect] entry point SUCCEEDED, status ", sdec_(status))
 
+#ifndef SD_INCLUDE_MAILBOX_CHECK
+    debug("  [tier-bisect] mailbox watch NOT armed at this tier -- a WAITATN wedge would be")
+    debug("  [tier-bisect] reported as a probe-cog timeout without naming cog/command.")
+#endif
 #ifdef TIER_DEFAULTED
     debug("  [tier-bisect] NO TIER GIVEN -- built bare, defaulted to LEAN. NOT the LEAN control.")
 #endif
