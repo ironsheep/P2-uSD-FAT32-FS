@@ -7548,22 +7548,46 @@ the raw log instead. A refusal means the capture is not trustworthy, and that is
 - **MISO during that same window** — the mirror gives both, so this is a within-capture differential,
   not a cross-run comparison.
 
-## 2b. ⭐ WHAT A HEALTHY BURST LOOKS LIKE — NUMBERS, PRE-REGISTERED BEFORE THE RUN
+## 2b. ⭐ WHAT A HEALTHY BURST LOOKS LIKE — NUMBERS, AND A CORRECTION TO MY OWN FIRST DRAFT
 
-"Regular period" is a judgement. Here is the measurement, derived from the driver's own constants so
-it can be checked rather than eyeballed. Init runs at `INIT_SPI_FREQ = 400_000` and the driver sets
-`half_period = clkfreq / (2 * f_spi)`, integer:
+⛔⛔ **THE FIRST VERSION OF THIS SECTION WAS WRONG AND I AM FIXING IT BEFORE YOU RUN, NOT AFTER.**
+I derived the half-period as `clkfreq / (2 * f_spi)` = 437. **The driver CEILINGS**:
+`half_period := (clkfreq + (freq * 2) - 1) / (freq * 2)` (`:9931`), which is **438**. I warned you
+in the same breath not to compare against a nominal value — and then handed you one. Use these:
 
-| quantity | expected |
+| quantity | expected at 350 MHz |
 |---|---|
-| half-period | **437 sysclks = 1.249 us** |
-| full SCK period | **2.497 us** (actual f_spi 400_458 Hz after the integer divide, not 400_000) |
+| half-period | **438 sysclks = 1.251 us** |
+| full SCK period | **2.503 us** |
+| actual f_spi | **399_543 Hz** — NOT 400_000, and not the 400_458 my first draft claimed |
 | burst | **16 transitions = 8 full cycles = 20.0 us** end to end |
 
-⛔ **A half-period materially off 1.249 us, a burst that is not 16 transitions, or edges that are not
+⭐ The capture arm computes these from the driver's own formula rather than from a copied constant,
+so its cell arithmetic and this table cannot drift apart.
+
+⛔ **A half-period materially off 1.251 us, a burst that is not 16 transitions, or edges that are not
 evenly spaced, all mean the clock is MALFORMED and crossing 18's "receiver-side" verdict falls.**
-⚠ Do not read 400_458 Hz as an error -- it is the integer divide and it is expected; quote the
-measured period against **2.497 us**, not against a nominal 2.500.
+
+## 2c. ⚠ TWO THINGS ABOUT THE INSTRUMENT YOU MUST KNOW BEFORE READING ITS OUTPUT
+
+**1. THE TRIGGER IS FLUSH-ANCHORED, NOT "SCK WHILE CS IS HIGH".** I specified the latter and it was
+wrong: `initCard()` contains **TWO** CS-high clock bursts, and the wrong one comes first — step 3's
+recovery flush bit-bangs `RECOVERY_FLUSH_CLKS = 4096` cycles, CS high, for roughly 82 ms, well before
+the ten dummy bytes. A naive CS-high trigger photographs the flush. A quiet-then-first-rise trigger
+also fails, because the 100 ms `POWER_ON_DELAY_MS` silence BEFORE the flush is longer than the
+silence after it — and the after-silence is not even one value, since `SMARTPIN_SETTLE_US` is 100 us
+on a normal build and 400 ms under `-D SD_INIT_SETTLE_PROBE`. So the arm counts 64 SCK rises with CS
+high to positively identify the flush, waits for SCK low continuously for 40 us (3.3x the flush's
+10 us gap, and safely under BOTH settles), then opens on the next rise — the first dummy clock.
+
+**2. ⭐ THE EXPECTED RISE COUNT IS 79, NOT 80.** The arming rise itself lands about 20 sysclks before
+sample 0, so it is not a transition in the record — a documented 2.3 % of one cell. Sample 0 sits
+inside bit 1's high phase; bit 1's fall and cells 2..80 are complete. **Reporting 79 is CORRECT and
+is not a missing edge.** Fewer than 79 means the train did not fit the window.
+
+Depth, for reference: the window is **229_376 samples = 655.4 us = 261 whole cells**. One dummy byte
+is 8 cells = 20.0 us; all ten back to back are 200.2 us = **30.6 % of the window**, and the first
+transfer alone — the one that matters — needs **3.1 %**, so it is covered with 32x headroom.
 
 ## 3. PRE-REGISTERED READINGS
 

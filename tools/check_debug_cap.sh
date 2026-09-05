@@ -214,10 +214,17 @@ else
     # and report it as coverage, which is the failure the comment above this block already warns of.
     #
     # NOTE: THIS ROSTER IS STILL HAND-MAINTAINED AND STILL INCOMPLETE. The source branches on 34
-    # symbols; this covers eleven. A hand-maintained scope certifies only the history that built it
+    # symbols; this covers thirteen. A hand-maintained scope certifies only the history that built it
     # -- the same defect fixed in run_regression.sh's staleness check on 2026-08-30, unfixed here.
     # Deriving it from the source's own #ifdef symbols is the real repair, and it needs the header's
     # mutual-exclusion rules to avoid building combinations the file rejects by design.
+    #
+    # ARM_AT_INIT_CLOCKS added 2026-09-05, and its arrival is the argument for that repair: the arm
+    # was authored, measured and shipped by an agent whose scope did not include this file, so the
+    # roster went stale in the same session the arm was born. It measured 11_645 bytes / 223 records
+    # bare and 11_661 / 225 with EXPORT_CAP -- 30 records of headroom -- but only because it was
+    # passed in by hand. A roster that a new arm cannot join without a second person editing a second
+    # file will keep going stale exactly this way.
     check_file diagnostic-tests/SD_bus_capture.spin2 \
         "" "-D HARNESS_CONTINUITY" "-D WRONG_BASE" "-D G9_COUNTER" \
         "-D ARM_AT_BURST" "-D PATTERN_LBA" "-D MINIMAL" \
@@ -225,7 +232,8 @@ else
         "-D WRITE_CAPTURE -D PATTERN_LBA" \
         "-D WRITE_CAPTURE -D PATTERN_LBA -D ARM_AT_BUSY_RELEASE" \
         "-D EXPORT_CAP -D WRITE_CAPTURE -D PATTERN_LBA -D ARM_AT_BUSY_RELEASE" \
-        "-D EXPORT_CAP -D WRITE_CAPTURE -D PATTERN_LBA -D ARM_AT_BUSY_RELEASE -D MINIMAL"
+        "-D EXPORT_CAP -D WRITE_CAPTURE -D PATTERN_LBA -D ARM_AT_BUSY_RELEASE -D MINIMAL" \
+        "-D ARM_AT_INIT_CLOCKS" "-D ARM_AT_INIT_CLOCKS -D EXPORT_CAP"
 fi
 
 echo

@@ -225,6 +225,20 @@
 ''                      LOW: the 2026-09-01 write capture carries one envelope with cs_rise =
 ''                      None, which is exactly why W13 has never been measured. Requires
 ''                      -D WRITE_CAPTURE; there is no busy to wait out on a read.
+''   -D ARM_AT_INIT_CLOCKS
+''                      capture initCard's INIT_DUMMY_BYTES DUMMY CLOCKS -- the 80 clocks the
+''                      SD spec requires be sent with *** CS HIGH (DESELECTED) *** before CMD0.
+''                      *** NO OTHER ARM IN THIS FILE CAN SEE THAT WINDOW. *** Every one of
+''                      them arms on a CS FALL or on a delay measured from one, and init sends
+''                      the dummy clocks with CS never asserted, so the window they all wait
+''                      for does not occur. This arm triggers on SCK ACTIVITY WHILE CS IS
+''                      HIGH, which no framed transaction can produce -- a read or a write
+''                      pulls CS low first, always.
+''                      *** THE CAPTURED CALL IS initCardOnly() ITSELF, AND IT IS EXPECTED TO
+''                      FAIL. *** On the card this arm was built for, init returns -3 with
+''                      four RX timeouts, and photographing that failure is the whole point.
+''                      A negative return is the DESIGNED case here: the arm exports the
+''                      capture on the failing path exactly as it does on the passing one.
 ''   -D PROBE_STAMPED   read LBA 100_000 WITHOUT writing it first. Read-only. *** THE NAME
 ''                      NAMES THE LBA, NOT THE CONTENT: it does not write and does not verify,
 ''                      so run a PATTERN_LBA arm first if you mean the stamp. The arm PRINTS
@@ -329,6 +343,20 @@
 ''     EXPORT_CAP + any arm that      there is nothing in capBuf but sentinel bytes, and a
 ''     takes no capture               transcript of 2_390 perfectly-checksummed lines of $CC is
 ''                                    the most expensive way this instrument could lie.
+''     ARM_AT_INIT_CLOCKS + any       *** ITS CAPTURED CALL IS initCardOnly() ITSELF, so it
+''     no-capture arm, any placement  RETURNS BEFORE THE MAIN FLOW EXISTS. *** Nothing after
+''     arm, any PATTERN_*, any        its limb runs: no warm-up read, no pattern write, no
+''     WRITE_CAPTURE, WRONG_BASE,     sector transaction, no CS-fall arming and no G4
+''     ARM_CS2 or ARM_CS3             evaluation. So every one of those flags asks for work
+''                                    this arm silently never performs -- a pattern that is
+''                                    never written, a CS ordinal no trigger consults, a
+''                                    deliberately wrong base whose G4 verdict is never
+''                                    rendered. Each is a request discarded in silence, which
+''                                    is the same failure the rows above it stop.
+''                                    PROBE_*, FSPI_* and NO_WARMUP are INERT rather than
+''                                    excluded -- they select a sector, a post-init speed and
+''                                    a discarded read, and this arm reaches none of the
+''                                    three. declareBuild() says so on the transcript.
 ''
 ''   ------------------------------------------------------------------------------------
 ''   GETTING A CAPTURE OFF THE BOARD -- WHAT THE EXPORT DOES AND WHAT IT REFUSES TO DO
@@ -629,6 +657,62 @@
 #endif
 #endif
 
+' *** -D ARM_AT_INIT_CLOCKS OWNS THE WHOLE RUN, WHICH IS WHY ITS EXCLUSION LIST IS LONG. ***
+' Every other capture arm is a MODIFIER on one shape of run: bring the card up, then record one
+' sector transaction. This arm records the BRING-UP ITSELF, so its limb runs where that shape
+' has not started yet and it returns before any of it exists -- no warm-up read, no pattern
+' write, no sector transaction, no CS-fall arming, no G4 evaluation. A flag that asks for work
+' in that region is a request the build accepts and then silently discards, which is exactly
+' the failure every block above this one stops. Each of these twelve is reachable from a real
+' build command.
+'
+' PROBE_STAMPED, PROBE_MBR, FSPI_* and NO_WARMUP are deliberately NOT here. They name a probe
+' sector, a post-init speed and a discarded first read; this arm reaches none of the three, so
+' they are INERT rather than contradictory -- the same disposition CERT_EXPORT gives them, and
+' declareBuild() states it on the transcript rather than failing the build.
+#ifdef ARM_AT_INIT_CLOCKS
+#ifdef HARNESS_CONTINUITY
+#error "ARM_AT_INIT_CLOCKS and HARNESS_CONTINUITY are mutually exclusive: the continuity arm runs with NO CARD SEATED and calls no card API at all, and this arm's entire subject is initCardOnly() talking to a seated card. Build them as separate runs."
+#endif
+#ifdef P62_PROBE
+#error "ARM_AT_INIT_CLOCKS and P62_PROBE are mutually exclusive: the P62 probe takes no capture, performs no card operation and must reach its RDPIN before the first debug() call. This arm prints a banner, opens a card and takes a capture. Build them as separate runs."
+#endif
+#ifdef G9_COUNTER
+#error "ARM_AT_INIT_CLOCKS and G9_COUNTER are mutually exclusive: the G9 counter arm takes no capture, and the pins that could observe the SCK pad sit inside the capture window. Build them as separate runs."
+#endif
+#ifdef CERT_EXPORT
+#error "ARM_AT_INIT_CLOCKS and CERT_EXPORT are mutually exclusive: the certification limb fills capBuf from arithmetic and opens no card, and this arm fills it from the card's own init clocks. A build asking for both has not said which buffer the export describes."
+#endif
+' *** ARM_AT_BUSY_RELEASE IS TESTED BEFORE WRITE_CAPTURE ON PURPOSE. *** pnut-ts reports the
+' FIRST #error and stops, and ARM_AT_BUSY_RELEASE cannot be built without WRITE_CAPTURE (the
+' guard above this block enforces it). Ordered the other way its message could never be the one
+' a reader sees, which is the file's own test for whether a guard belongs here at all.
+#ifdef ARM_AT_BUSY_RELEASE
+#error "ARM_AT_INIT_CLOCKS and ARM_AT_BUSY_RELEASE are mutually exclusive: both place the window, and the busy-release arm places it on a programming busy that only a write produces. This arm captures initCardOnly(), which writes nothing."
+#endif
+#ifdef WRITE_CAPTURE
+#error "ARM_AT_INIT_CLOCKS and WRITE_CAPTURE are mutually exclusive: the captured call here is initCardOnly(), and this arm returns before any sector transaction exists. There is no write for WRITE_CAPTURE to capture."
+#endif
+#ifdef PATTERN_LBA
+#error "ARM_AT_INIT_CLOCKS and PATTERN_LBA are mutually exclusive: the pattern is written by preparePattern(), which runs AFTER the card is up and which this arm never reaches. The write would be silently discarded and the run would still claim the arm."
+#endif
+#ifdef PATTERN_AA
+#error "ARM_AT_INIT_CLOCKS and PATTERN_AA are mutually exclusive: the pattern is written by preparePattern(), which runs AFTER the card is up and which this arm never reaches. The write would be silently discarded and the run would still claim the arm."
+#endif
+#ifdef WRONG_BASE
+#error "ARM_AT_INIT_CLOCKS and WRONG_BASE are mutually exclusive: G4's verdict is rendered in the main flow after seamCensus(), which this arm returns before. The base would be wrong, nothing would evaluate it, and the ledger would print G4 as NOT-TESTED on a build whose only purpose was to test it."
+#endif
+#ifdef ARM_AT_BURST
+#error "ARM_AT_INIT_CLOCKS and ARM_AT_BURST are mutually exclusive: both place the window, and by different rules -- a measured 96_217-sysclk delay after a CS fall that init never performs, versus the first SCK rise after a long CS-high silence. Asked for together, the build has not said where the window goes."
+#endif
+#ifdef ARM_CS2
+#error "ARM_AT_INIT_CLOCKS and ARM_CS2 are mutually exclusive: CS_ARM_NTH counts CS FALLS, and this arm's trigger consults no CS fall at all -- it arms on SCK activity while CS is HIGH. The ordinal would be accepted and ignored."
+#endif
+#ifdef ARM_CS3
+#error "ARM_AT_INIT_CLOCKS and ARM_CS3 are mutually exclusive: CS_ARM_NTH counts CS FALLS, and this arm's trigger consults no CS fall at all -- it arms on SCK activity while CS is HIGH. The ordinal would be accepted and ignored."
+#endif
+#endif
+
 ' *** THE MATRIX LOST THREE GUARDS ON 2026-08-28 AND NOT ONE RULE. *** All three named
 ' CERTIFY_ROUTING -- against G9_COUNTER, against HARNESS_CONTINUITY, and against WRONG_BASE
 ' -- and that arm is retired; see the RETIRED BY RULING block in the header. A guard whose
@@ -770,6 +854,14 @@
 #elseifdef CERT_EXPORT
 #elseifdef WRONG_BASE
 #define RPT_CENSUS
+#elseifdef ARM_AT_INIT_CLOCKS
+' WINDOW and REDUCE, and deliberately NOT CENSUS or DECODE. The census is written around a CS
+' fall and a CS rise, and this window contains neither by construction -- CS is HIGH for all
+' of it. The decoder hunts a command frame, and the dummy clocks carry none: they are 80 clocks
+' with MOSI held high and no command at all. Compiling either in would spend DEBUG budget to
+' print two structural absences as if they were findings.
+#define RPT_WINDOW
+#define RPT_REDUCE
 #else
 #define RPT_CENSUS
 #define RPT_WINDOW
@@ -1193,6 +1285,7 @@ CON ' ---- Capture control block, shared with the capture cog ----
     STAGE_STREAMED  = 4                         ' WAITXFI returned
     STAGE_REDUCED   = 5                         ' event reduction complete
     STAGE_NO_BUSY   = 6                         ' -D ARM_AT_BUSY_RELEASE: no busy hold was ever seen
+    STAGE_NO_INIT_CLK = 7                       ' -D ARM_AT_INIT_CLOCKS: no CS-high clock burst was ever seen
 
     ' Milestones for mark(). Ascending in execution order, so the last one in a truncated
     ' transcript is the phase that did not return. See mark() for why they are numbers.
@@ -1223,6 +1316,71 @@ CON ' ---- Capture control block, shared with the capture cog ----
     ' and a small fraction of the shortest hold below.
     BUSY_LOW_POLLS  = 1_024                     ' consecutive MISO-low polls that mean "busy"
     BUSY_ARM_SPIN   = 100_000_000               ' bounded overall wait, ~0.6 s at 350 MHz
+
+    ' *** THE INIT-CLOCK TRIGGER'S CONSTANTS, AND THE SEPARATION THAT JUSTIFIES THEM. ***
+    ' -D ARM_AT_INIT_CLOCKS arms on SCK activity while CS is HIGH. "CS high" alone is not enough,
+    ' and the reason is a second CS-high clock source EARLIER IN THE SAME CALL: initCard()'s
+    ' step-3 recovery flush bit-bangs RECOVERY_FLUSH_CLKS = 4_096 cycles with pinh/pinl and
+    ' waitus(10) either side, CS held high throughout. A bare first-rise-with-CS-high trigger
+    ' fires on THAT, not on the dummy clocks, and the run would look successful while
+    ' photographing the wrong 80 microseconds.
+    '
+    ' *** A SILENCE THRESHOLD ALONE CANNOT SEPARATE THEM, AND THE OBVIOUS CHOICE IS BACKWARDS.
+    ' The three intervals, from the driver's own constants:
+    '
+    '   before the flush            POWER_ON_DELAY_MS = 100 ms, SCK not yet driven by us
+    '   inside the recovery flush   SCK low for waitus(10) = 10 us between edges
+    '   after the flush             initSPIPins() then waitus(SMARTPIN_SETTLE_US): *** 100 us in
+    '                               the shipping driver, 400 ms only under the driver's own
+    '                               -D SD_INIT_SETTLE_PROBE limb ***
+    '
+    ' The silence BEFORE the flush is a thousand times longer than the silence after it, so
+    ' "quiet for long enough" fires on the wrong one and lands the window on the flush. And the
+    ' after-flush interval is not one value: it moves by a factor of 4_000 with a driver build
+    ' flag this vehicle does not set and the bench can.
+    '
+    ' *** SO THE TRIGGER IS ANCHORED ON THE FLUSH, NOT AGAINST IT: count its rises first, then
+    ' take the next silence. *** See captureCog()'s three-state trigger. The threshold below only
+    ' has to sit between the flush's 10 us gap and the SHORTER of the two settles, which leaves
+    ' 40 us with 3.3x below it and 2.5x above -- and the arm then behaves identically whichever
+    ' way the driver was built.
+    '
+    ' *** IF THE SEPARATION EVER FAILS, THE RUN SAYS SO RATHER THAN LYING. *** reportInitClocks()
+    ' measures the captured bit cell against INIT_CELL, and the flush's cell is eight times
+    ' longer than the dummy clocks' at 350 MHz. A trigger that landed on the flush is visible in
+    ' the record it produced, which is the property a placement rule needs.
+    INIT_SPI_HZ        = 400_000                ' driver: INIT_SPI_FREQ, applied before the dummy clocks
+    ' hp the driver will compute for that speed. Same ceiling division as applySPISpeed():
+    ' half_period = (clkfreq + freq*2 - 1) / (freq*2). 438 at 350 MHz, so a 876-sample bit cell.
+    ' *** IT IS A PREDICTION, NOT A READING. *** The arm reports the MEASURED cell beside it.
+    INIT_HP            = (_CLKFREQ + (INIT_SPI_HZ * 2) - 1) / (INIT_SPI_HZ * 2)
+    INIT_CELL          = INIT_HP * 2            ' samples per dummy-clock bit cell, 1 sample/sysclk
+    ' What the driver ACHIEVES at that hp, not what it asked for -- 399_543 Hz at 350 MHz, not
+    ' 400_000. It is the .cap header's spi= field, and a header that carried the request instead
+    ' of the result would disagree with the cell the same file reports two lines above it.
+    INIT_SPI_ACTUAL_HZ = _CLKFREQ / (INIT_HP * 2)
+    ' Mirrors the driver's INIT_DUMMY_BYTES. A mirrored constant can drift, so it is used ONLY
+    ' to state an expectation in the report -- nothing arms, triggers or refuses on it.
+    INIT_DUMMY_BYTES   = 10
+    INIT_DUMMY_CLOCKS  = INIT_DUMMY_BYTES * 8   ' 80, the spec's pre-CMD0 minimum
+    ' The quiet run that says the recovery flush has ENDED. 40 us: 3.3x the flush's own
+    ' waitus(10) inter-edge gap, and comfortably under BOTH settle values the driver can be
+    ' built with -- 100 us shipping, 400 ms under -D SD_INIT_SETTLE_PROBE. Derived from
+    ' _CLKFREQ rather than counted in poll iterations, because iterations scale with sysclk
+    ' while waitus() does not: a hand-tuned poll count becomes a different DURATION on every
+    ' -D SYSCLK_* arm, and past 400 ms it would never fire at all.
+    INIT_QUIET_SYSCLKS = _CLKFREQ / 25_000      ' 40 us at every sysclk arm
+    ' Rises that make it a BURST rather than a floating pin. The flush supplies 4_096, so the
+    ' bar costs nothing; what it buys is that noise on an undriven pin cannot accumulate its
+    ' way to a false burst across the 100 ms power-on delay. Must stay <= 511: it is a MOV
+    ' immediate in the trigger.
+    INIT_FLUSH_RISES   = 64
+    INIT_ARM_SPAN      = _CLKFREQ * 3           ' bounded overall wait, 3 s, under CAP_WAIT_MS
+    ' Samples the measured cell may miss the commanded one by and still be the same clock. The
+    ' thing this check separates -- the recovery flush against the dummy clocks -- differs by a
+    ' FACTOR OF EIGHT, so the tolerance costs the discriminator nothing and buys back a false
+    ' alarm on a single quantised edge.
+    CELL_SLOP          = 2
     ' There is no STAGE_NO_REDUCE. It was 6, and it meant "16-pin packing, so the BYTE
     ' reducer was deliberately skipped". With one packing there is no arm that skips, and a
     ' marker no path can write is a stage a stalled cog can never be reported as reaching.
@@ -1705,7 +1863,11 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
 ' @local status - Outcome of the captured readSectorRaw() / writeSectorRaw() call
 ' @local halfPeriod - SPI half-period (hp) the driver negotiated, read back from it
 ' @local sckRises - SCK rises the seam census counted between the CS fall and the CS rise
-' @local capOk - TRUE when the capture cog reported completion inside its time limit
+' @local capOk - TRUE when the capture cog reported completion inside its time limit. On
+'                -D ARM_AT_INIT_CLOCKS it carries that arm's "is the buffer worth exporting"
+'                answer instead, REUSED RATHER THAN ADDED: a new local changes go()'s frame and
+'                therefore every other arm's binary, and this file holds arms byte-identical
+'                across changes they do not use so that no existing measurement can move.
 ' @local spiHz - Frequency setSPISpeed() landed on, on an -D FSPI_* arm
 
     waitms(50)
@@ -1821,6 +1983,40 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     ' nothing flags. That receipt is kept as a PASSIVE per-capture check -- seamCensus()
     ' reports, per channel, whether it transitioned at all inside the window -- which is
     ' derived from the already-captured event stream and drives nothing.
+
+#ifdef ARM_AT_INIT_CLOCKS
+    ' *** PROTECTED ARM -- DO NOT STRIP. ***
+    ' The ONLY arm whose captured call is initCardOnly() itself, so it must arm BEFORE the card
+    ' is brought up rather than after. It runs here, above the init below, and returns: nothing
+    ' further down this method applies to it -- the warm-up read, the pattern write, the sector
+    ' transaction and the CS-fall-armed window are all properties of a run that has a card
+    ' already up.
+    '
+    ' *** AND IT MUST NOT TAKE THE FATAL PATH BELOW. *** That path prints FATAL and calls
+    ' finish(), which exports nothing. On the card this arm was built for, initCardOnly()
+    ' RETURNS -3 -- that failure IS the subject -- so routing it through a fatal exit would
+    ' discard the very capture the crossing was spent on. The limb treats a negative return as
+    ' the expected case and exports either way.
+    capOk := runInitClockCapture()
+    reportGateSummary()
+#ifdef EXPORT_CAP
+    ' Same ordering rule as the main flow's export, and for the same reason: INTEGRITY IS NOT
+    ' VALIDITY, so the gate ledger is decided before a header field can claim it.
+    '
+    ' *** AND IT REFUSES ON A BUFFER THAT HOLDS NOTHING. *** A trigger that never fired leaves
+    ' capBuf full of CAP_SENTINEL, and the header's own rule is that 2_390 perfectly-checksummed
+    ' lines of $CC is the most expensive way this instrument could lie. The refusal is the point
+    ' of the flag: a failing INIT still exports, because the buffer is full; a failing TRIGGER
+    ' does not, because it is not.
+    if capOk
+        mark(MK_EXPORT_OPEN)
+        exportCapture(@capBuf, capSamples(), INIT_HP, INIT_SPI_ACTUAL_HZ)
+    else
+        debug(zstr_(@pz210))
+#endif
+    finish()
+    return
+#endif
 
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     if status < 0
@@ -2075,6 +2271,12 @@ PRI declareBuild()
     debug("  *** WINDOW OPENS ON THE BUSY RELEASE, not on the arming CS fall -- row W13. ***")
     debug("  busy = MISO held low for ", udec_(BUSY_LOW_POLLS), " consecutive polls; both waits bounded at ", ...
           udec_(BUSY_ARM_SPIN), " polls")
+#endif
+#ifdef ARM_AT_INIT_CLOCKS
+    debug(zstr_(@pz211))
+    debug("  init clock: predicted hp=", udec_(INIT_HP), "  cell=", udec_(INIT_CELL), ...
+          " samples  f=", udec_(INIT_SPI_ACTUAL_HZ / 1000), " kHz;  quiet threshold ", ...
+          udec_(INIT_QUIET_SYSCLKS), " sysclks after ", udec_(INIT_FLUSH_RISES), " flush rises")
 #endif
 #ifdef PATTERN_LBA
     debug("  *** THIS ARM WRITES: position-stamped sector (byte[idx] := idx) to LBA ", ...
@@ -2603,6 +2805,102 @@ PRI captureCog(pBuf, nSamples, pEvents, pCtl) | mode, chunkCnt, remaining, tmp, 
               WRFAST    #0, pBuf                '  block size 0 = max (1 MB): no wrap
               SETXFRQ   ##CAP_XFRQ              '  1 sample per sysclk
 
+#ifdef ARM_AT_INIT_CLOCKS
+              '  *** ARM ON SCK ACTIVITY WHILE CS IS HIGH. THAT SIGNATURE IS INIT'S ALONE. ***
+              '  The SD spec requires the 74+ pre-CMD0 clocks be sent DESELECTED, and the driver
+              '  sends INIT_DUMMY_BYTES of them that way. Every framed transaction on this bus
+              '  pulls CS LOW first, always -- so a clock burst with CS high cannot be one, and
+              '  no CS-fall-armed window can ever contain these edges. That is the gap this arm
+              '  closes, and it is why the trigger cannot be a variation on the CS census above.
+              '
+              '  *** THE HARD PART IS NOT FINDING CLOCKS WITH CS HIGH. IT IS FINDING THE RIGHT
+              '  *** ONES: THERE ARE TWO SUCH BURSTS IN ONE initCard(), AND THE WRONG ONE COMES
+              '  *** FIRST. *** Step 3's recovery flush bit-bangs RECOVERY_FLUSH_CLKS = 4_096
+              '  cycles with pinh/pinl and waitus(10) either side, CS high throughout, ~82 ms of
+              '  them, and up to RECOVERY_BUSY_TIMEOUT_CLKS more while MISO stays low. A naive
+              '  first-rise-with-CS-high trigger lands there and photographs a bit-banged flush
+              '  while the transcript claims the dummy clocks.
+              '
+              '  *** SO THE TRIGGER IS ANCHORED ON THE FLUSH RATHER THAN AGAINST IT. *** The
+              '  order is structural and cannot be reordered by any build flag: flush, then a
+              '  silence, then the dummy clocks. Three states:
+              '
+              '    A  count INIT_FLUSH_RISES SCK rises with CS high -- positively identify the
+              '       flush. The count RESTARTS if SCK goes quiet before it completes, so a
+              '       floating pin cannot accumulate its way to a false burst over 100 ms.
+              '    B  wait for SCK to stay LOW for INIT_QUIET_SYSCLKS with CS still high. Inside
+              '       the flush the gaps are waitus(10) = 10 us; the gap AFTER it is the smart-pin
+              '       settle, >= 100 us in the shipping driver and 400 ms under the driver's
+              '       -D SD_INIT_SETTLE_PROBE limb. *** THE THRESHOLD IS BELOW BOTH SETTLES AND
+              '       ABOVE THE FLUSH GAP ON PURPOSE, so this arm behaves identically whichever
+              '       way the driver was built. A threshold tuned to the 400 ms probe limb would
+              '       never fire on the shipping driver at all.
+              '    C  the NEXT rise is the first dummy clock. The window opens there.
+              '
+              '  *** WHAT SAMPLE 0 IS, EXACTLY, AND WHAT IS THEREFORE NOT IN THE RECORD. *** The
+              '  detect loop is four instructions and XINIT is six more, so the window opens
+              '  within ~20 sysclks AFTER the arming rise -- roughly 2 % of one INIT_CELL. The
+              '  FIRST RISING EDGE ITSELF LANDS JUST BEFORE SAMPLE 0 AND IS NOT IN THE RECORD.
+              '  Sample 0 sits inside bit 1's high phase; bit 1's FALL and every edge after it
+              '  are captured, so cells 2..80 are complete and the first cell contributes its low
+              '  phase only. That is stated here, in declareBuild() and in the report, because an
+              '  edge missing from a waveform is exactly the kind of absence a reader will
+              '  otherwise attribute to the card.
+              '
+              '  The state-C loop deliberately drops the CS test that states A and B carry: it
+              '  buys back arming latency, and a CS fall inside the window is not silently
+              '  tolerated -- reportInitClocks() looks for one in the captured stream and says so.
+              GETCT     csWait
+              ADD       csWait, ##INIT_ARM_SPAN
+.icrst        MOV       csIdx, #INIT_FLUSH_RISES        '  rises still needed to call it a burst
+              MOV       chunkCnt, #0                    '  last SCK level seen; chunk plan is unused here
+              GETCT     busyRun
+              ADD       busyRun, ##INIT_QUIET_SYSCLKS   '  deadline the quiet run must reach
+.icpoll       TESTP     #PAD_CS                  wc     '  C = pin level; CS must stay HIGH
+      if_nc   JMP       #.icover
+              TESTP     #PAD_SCK                 wc
+      if_nc   JMP       #.iclow
+              GETCT     busyRun                         '  SCK high: the burst is alive, push the
+              ADD       busyRun, ##INIT_QUIET_SYSCLKS   '  quiet deadline out again
+              TJNZ      chunkCnt, #.icnext              '  already high: not a NEW rise
+              MOV       chunkCnt, #1
+              TJZ       csIdx, #.icnext                 '  already have enough rises
+              SUB       csIdx, #1
+              JMP       #.icnext
+.iclow        MOV       chunkCnt, #0
+              '  *** EVERY DEADLINE TEST BELOW IS A SIGNED DIFFERENCE, AND THAT IS NOT A STYLE
+              '  *** CHOICE. *** GETCT free-runs and wraps every 12.3 s at 350 MHz. An UNSIGNED
+              '  compare against `now + span` reads as EXPIRED for the whole interval after the
+              '  deadline wraps and before the counter does -- and with a 3 s span that is about
+              '  a quarter of every 12.3 s cycle, so roughly one run in four would refuse to arm
+              '  and report STAGE_NO_INIT_CLK with nothing wrong. SUB then TJS tests the SIGN of
+              '  the difference, which is wrap-correct for any span under 2^31; INIT_ARM_SPAN is
+              '  1_050_000_000 at 350 MHz, half of it.
+              GETCT     prevState
+              SUB       prevState, busyRun
+              TJS       prevState, #.icnext             '  negative: not yet at the quiet deadline
+              TJZ       csIdx, #.icwatch                '  quiet AND a burst preceded it: ARM
+              JMP       #.icover                        '  quiet with no burst behind it: restart
+.icnext       GETCT     prevState
+              SUB       prevState, csWait
+              TJS       prevState, #.icpoll             '  negative: still inside the overall bound
+              JMP       #.noinit
+.icover       GETCT     prevState
+              SUB       prevState, csWait
+              TJS       prevState, #.icrst
+              JMP       #.noinit
+.icwatch      TESTP     #PAD_SCK                 wc     '  the first rise after the silence
+      if_c    JMP       #.icgo
+              GETCT     prevState
+              SUB       prevState, csWait
+              TJS       prevState, #.icwatch
+.noinit       MOV       addrTmp, pCtl
+              ADD       addrTmp, #CTLB_STAGE
+              MOV       tmp, #STAGE_NO_INIT_CLK
+              WRLONG    tmp, addrTmp
+              JMP       #.finish
+.icgo
+#else
               '  *** EVERY ARM NOW WAITS FOR CS. *** The certify arm used to jump straight to
               '  .gotcs and open on the software trigger, because G3 needed the CS EDGE ITSELF
               '  inside the window and arming ON the fall puts that edge a few sysclks ahead of
@@ -2632,6 +2930,7 @@ PRI captureCog(pBuf, nSamples, pEvents, pCtl) | mode, chunkCnt, remaining, tmp, 
               JMP       #.finish
 
 .gotcs
+#endif
 #ifdef ARM_AT_BUSY_RELEASE
               '  *** OPEN THE WINDOW ON THE BUSY RELEASE, NOT ON THE ARMING FALL. ***
               '  Row W13 -- the trailing clocks and the CS rise at the end of a write -- is
@@ -2838,6 +3137,14 @@ PRI reportStageStall()
         STAGE_NO_BUSY:
 #ifndef NO_CAPTURE
             debug(zstr_(@pz201))
+#endif
+' Stage 7 can only be WRITTEN by the -D ARM_AT_INIT_CLOCKS trigger, so on every other arm this
+' limb is unreachable code rather than a health gate -- and each case costs a DEBUG record from a
+' budget already inside 35 of its ceiling. Same rule the NO_CAPTURE arms apply to the whole
+' capture path.
+#ifdef ARM_AT_INIT_CLOCKS
+        STAGE_NO_INIT_CLK:
+            debug(zstr_(@pz205))
 #endif
         other:
 #ifndef NO_CAPTURE
@@ -4473,6 +4780,165 @@ PRI measureLaunchDelay(sckCh, misoCh, lo, hi, halfPeriod) | idx, prev, cur, edge
 ' header's RETIRED BY RULING block says what went and why the hang it hit is still open.
 ' -------------------------------------------------------------------------------------------
 
+#ifdef ARM_AT_INIT_CLOCKS
+PRI runInitClockCapture() : capUsable | status, capOk
+'' *** PROTECTED ARM -- DO NOT STRIP. The init dummy clocks, and nothing else can see them. ***
+''
+'' The SD spec requires the pre-CMD0 clocks be sent with CS HIGH, so initCard() sends
+'' INIT_DUMMY_BYTES of them DESELECTED. Every other arm in this file arms on a CS FALL or on a
+'' delay measured from one, and there is no CS fall in that window -- which is why the failing
+'' transfers have never been on a wire anybody could look at.
+''
+'' *** THE CAPTURED CALL IS initCardOnly() AND IT IS EXPECTED TO RETURN NEGATIVE. *** On the
+'' card this arm was built for it returns -3 with four RX timeouts, and that failure is the
+'' subject. go()'s ordinary init path prints FATAL and calls finish(), which exports nothing --
+'' it would throw away the capture the crossing was spent on. This limb does not use it.
+''
+'' @returns capUsable - TRUE when the buffer holds a real capture and is worth exporting
+
+    capUsable := FALSE
+    debug(zstr_(@pz202))
+    bytefill(@capBuf, CAP_SENTINEL, CAP_BUF_BYTES)
+    bytefill(@capGuard, CAP_SENTINEL, GUARD_SIZE)
+
+    armCapture(capSamples())
+    if capCog == 0
+        return
+    mark(MK_ARMED)
+    triggerCapture()
+    mark(MK_TRIGGERED)
+
+    rdT0 := GETCT()
+    status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    rdT1 := GETCT()
+    mark(MK_TXN_DONE)
+    ' *** cardOpened ONLY ON SUCCESS. *** finish() consults it before calling unmount(), and a
+    ' failed init leaves no card open to unmount. See cardOpened's DAT comment.
+    if status >= 0
+        cardOpened := TRUE
+    mark(MK_CARD_UP)
+
+    capOk := waitCapture(CAP_WAIT_MS)
+    mark(MK_CAP_DONE)
+    if not capOk
+        reportStageStall()
+
+    ' *** THE RETURN CODE IS REPORTED AS AN OUTCOME, NOT AS A FAILURE OF THE RUN. *** A bench
+    ' reader who sees FATAL above a good capture will distrust the capture, and on this arm the
+    ' negative return is the designed case rather than a broken run.
+    if status < 0
+        debug("  initCardOnly returned ", sdec_(status), "  ERROR()=", sdec_(sd.error()))
+        debug(zstr_(@pz203))
+    else
+        debug("  initCardOnly returned ", sdec_(status), " -- the card came UP on this run.")
+        debug(zstr_(@pz204))
+
+    if capCtl[CTL_STAGE] == STAGE_NO_INIT_CLK
+        debug(zstr_(@pz205))
+        return
+    if not guardIntact()
+        debug(zstr_(@pz007))
+        return
+    debug("  guard: intact (", udec_(GUARD_SIZE), " sentinel bytes after the DMA target)")
+
+    reportWindowPlacement()
+    if not captureLanded()
+        debug(zstr_(@pz009))
+        return
+    ' *** THE BUFFER HOLDS REAL SAMPLES FROM HERE, SO IT IS WORTH EXPORTING WHATEVER THE
+    ' *** ON-CHIP ANALYSIS MAKES OF THEM. *** The reduction and the report below can each
+    ' decline, and neither absence makes the recorded bytes less real -- the host-side decode
+    ' reads capBuf, not the event stream. Setting the flag here rather than at the end is what
+    ' keeps a capture whose ANALYSIS failed from being discarded with it.
+    capUsable := TRUE
+    if capCtl[CTL_EVENTS] < 2
+        debug("  *** THE REDUCER EMITTED ", udec_(capCtl[CTL_EVENTS]), " EVENT(S), STAGE=", ...
+              udec_(capCtl[CTL_STAGE]), " -- nothing below would be interpretable, but the")
+        debug("  *** captured bytes are real and the export still runs. ***")
+        return
+
+    reportReduction()
+    reportInitClocks()
+
+
+PRI reportInitClocks() | evtIdx, events, state, prev, sckRises, csLowAt, firstRise, secondRise, misoMoves, mosiMoves, cell
+' What the window actually holds, in the terms this arm was built to answer.
+'
+' *** IT REPORTS THE STRUCTURE AND REFUSES TO RULE ON THE WAVEFORM. *** The waveform leaves
+' through the .cap export; what is decided here is only whether the window is the one the arm
+' asked for -- a CS-high burst at the commanded rate -- because that is the question a reader
+' cannot answer from the exported bytes without first trusting the trigger.
+
+    events    := capCtl[CTL_EVENTS]
+    prev      := eventState(0)
+    sckRises  := 0
+    csLowAt   := -1
+    firstRise := -1
+    secondRise := -1
+    misoMoves := 0
+    mosiMoves := 0
+    if (prev & BIT_CS) == 0
+        csLowAt := 0
+    repeat evtIdx from 1 to events - 1
+        state := eventState(evtIdx)
+        if ((state & BIT_SCK) <> 0) and ((prev & BIT_SCK) == 0)
+            sckRises++
+            if firstRise < 0
+                firstRise := eventIndex(evtIdx)
+            elseif secondRise < 0
+                secondRise := eventIndex(evtIdx)
+        if ((state & BIT_CS) == 0) and (csLowAt < 0)
+            csLowAt := eventIndex(evtIdx)
+        if (state & BIT_MISO) <> (prev & BIT_MISO)
+            misoMoves++
+        if (state & BIT_MOSI) <> (prev & BIT_MOSI)
+            mosiMoves++
+        prev := state
+
+    debug(zstr_(@pz206))
+    ' *** 79 AND NOT 80, AND THE MISSING ONE IS OURS. *** The window opens ~20 sysclks after the
+    ' arming rise, so that rise is not a transition inside the record. Cells 2..80 are.
+    debug("    SCK rises in window : ", udec_(sckRises), "   expected ", udec_(INIT_DUMMY_CLOCKS - 1), ...
+          " (", udec_(INIT_DUMMY_BYTES), " dummy bytes x 8 = ", udec_(INIT_DUMMY_CLOCKS), ...
+          ", less the arming rise)")
+    debug("    MISO transitions ", udec_(misoMoves), "   MOSI transitions ", udec_(mosiMoves), ...
+          "   (MOSI is held high through $FF x ", udec_(INIT_DUMMY_BYTES), ")")
+
+    ' *** THE CELL IS THE TRIGGER'S OWN RECEIPT. *** The recovery flush clocks at waitus(10) a
+    ' side -- 7_000 samples a cell at 350 MHz against the dummy clocks' 876 -- so a window that
+    ' landed on the flush instead cannot render a cell anywhere near INIT_CELL. This is the one
+    ' check that can say the trigger fired on the wrong burst.
+    if secondRise < 0
+        debug(zstr_(@pz207))
+    else
+        cell := secondRise - firstRise
+        debug("    first rise at sample ", udec_(firstRise), ", second at ", udec_(secondRise), ...
+              " -> cell = ", udec_(cell), " samples; predicted 2*hp = ", udec_(INIT_CELL))
+        if cell == INIT_CELL
+            debug("    >>> the cell is EXACTLY the commanded 2*hp. The trigger is on the dummy clocks.")
+        elseif abs(cell - INIT_CELL) <= CELL_SLOP
+            ' *** A ONE-SAMPLE MISS IS NOT A CLOCK FINDING, AND CALLING IT ONE WOULD BE THE
+            ' *** SECOND KIND OF LYING THIS FILE GUARDS AGAINST. *** The alarm below names two
+            ' serious causes; the discriminating quantity is a FACTOR OF EIGHT, not a sample.
+            debug("    >>> within ", udec_(CELL_SLOP), " sample(s) of the commanded 2*hp -- the trigger is on the")
+            debug("    >>> dummy clocks, and the residual is edge quantisation, not a rate error.")
+        else
+            debug("    >>> *** THE CELL IS NOT THE COMMANDED 2*hp. *** Either the window landed on")
+            debug(zstr_(@pz208))
+
+    if csLowAt < 0
+        debug("    CS: HIGH for the whole window, which is what makes this the init region.")
+    else
+        debug("    *** CS WENT LOW AT SAMPLE ", udec_(csLowAt), " -- INSIDE THE WINDOW. ***")
+        debug(zstr_(@pz209))
+
+    ' Depth, stated as arithmetic rather than as a claim: the reader can check it against the
+    ' first rise above. INIT_CELL is derived from _CLKFREQ, so this line follows every clock arm.
+    debug("    depth: ", udec_(capSamples()), " samples / ", udec_(INIT_CELL), " per cell = ", ...
+          udec_(capSamples() / INIT_CELL), " cells; the train needs ", udec_(INIT_DUMMY_CLOCKS), ...
+          " plus per-byte gaps")
+#endif
+
 #ifdef G9_COUNTER
 PRI runG9Counter() | observerBefore, observerAfter, controlBefore, controlAfter, status
 ' *** PROTECTED ARM -- DO NOT STRIP. Gate G9. ***
@@ -5064,6 +5530,23 @@ PRI gateInit()
     gateResult[GATE_G5] := G_NA
     gateResult[GATE_G6] := G_NA
     gateResult[GATE_G9] := G_NA
+#elseifdef ARM_AT_INIT_CLOCKS
+    ' *** A CAPTURE ARM WITH FIVE N/As, AND EVERY ONE OF THEM IS STRUCTURAL. *** This arm
+    ' records initCard()'s dummy clocks, so:
+    '   G1 counts 4_736 SCK rises across a SECTOR READ. No sector is read here.
+    '   G2's only verdict form is the no-card continuity build, as on every other arm.
+    '   G5 round-trips a decoded CMD17/CMD24 frame. The dummy clocks carry no command at all --
+    '      that is what makes them dummy clocks.
+    '   G6 walks the XCONT chunk boundaries at 65_534 / 131_068 / 196_602 and asks whether the
+    '      SCK grid broke. The clock train ENDS around sample 70_080, so two of the three
+    '      boundaries fall in dead air and a verdict from them would be about the silence.
+    '   G9's observer sits inside the capture window, as on every other capture arm.
+    ' Reporting these as NOT-TESTED would read as an omission; they are refusals with reasons.
+    gateResult[GATE_G1] := G_NA
+    gateResult[GATE_G2] := G_NA
+    gateResult[GATE_G5] := G_NA
+    gateResult[GATE_G6] := G_NA
+    gateResult[GATE_G9] := G_NA
 #else
     ' The capture arm. G2's only verdict form is the no-card continuity build; G9 needs its
     ' own build because its observer pin sits inside the capture window.
@@ -5425,6 +5908,9 @@ PRI exportArmTokens()
 #endif
 #ifdef ARM_AT_BUSY_RELEASE
     capArmToken(@bsymAtBusyRelease)
+#endif
+#ifdef ARM_AT_INIT_CLOCKS
+    capArmToken(@bsymAtInitClocks)
 #endif
 #ifdef ARM_CS2
     capArmToken(@bsymCs2)
@@ -6163,6 +6649,9 @@ DAT ' ---- report strings ----
     bsymProbeMbr     BYTE    "PROBE_MBR", 0
     bsymAtBurst      BYTE    "ARM_AT_BURST", 0
     bsymAtBusyRelease BYTE   "ARM_AT_BUSY_RELEASE", 0
+#ifdef ARM_AT_INIT_CLOCKS
+    bsymAtInitClocks BYTE    "ARM_AT_INIT_CLOCKS", 0
+#endif
     bsymCs2          BYTE    "ARM_CS2", 0
     bsymCs3          BYTE    "ARM_CS3", 0
     bsymNoWarmup     BYTE    "NO_WARMUP", 0
@@ -6468,6 +6957,62 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
              BYTE    "  *** never launched. capBuf is filled BY ARITHMETIC and exported, so this run", 13, 10
              BYTE    "  *** can disturb nothing at all -- socket empty or occupied, it does not care.", 13, 10
              BYTE    "  *** Any PATTERN_* / PROBE_* / FSPI_* flag given alongside it is INERT here.", 0
+
+#ifdef ARM_AT_INIT_CLOCKS
+    ' Read ONLY by -D ARM_AT_INIT_CLOCKS, so compiled only into it. DAT strings cost no DEBUG
+    ' format-string budget, but they do cost hub, and this file already spends 224 KB of it on
+    ' capBuf and 80 KB on the event array.
+    pz202    BYTE    "  ---------------- INIT DUMMY CLOCKS: THE CS-HIGH WINDOW ----------------", 13, 10
+             BYTE    "  The SD spec requires the pre-CMD0 clocks be sent DESELECTED, so initCard()", 13, 10
+             BYTE    "  sends them with CS HIGH. Every other arm in this file waits for a CS FALL,", 13, 10
+             BYTE    "  which is why this window has never been on a wire anybody could look at.", 13, 10
+             BYTE    "  *** THE CAPTURED CALL IS initCardOnly() ITSELF, AND A NEGATIVE RETURN IS THE", 13, 10
+             BYTE    "  *** EXPECTED OUTCOME HERE. It is the thing this arm came to photograph.", 0
+
+    pz203    BYTE    "  *** THAT IS THE EXPECTED OUTCOME, NOT A BROKEN RUN. *** The failing init IS", 13, 10
+             BYTE    "  the subject of this arm. The capture below was taken DURING it, and it is", 13, 10
+             BYTE    "  exported on this path exactly as it would be on a passing one.", 0
+
+    pz204    BYTE    "  *** THE CARD CAME UP, SO THE FAILURE DID NOT REPRODUCE ON THIS RUN. *** The", 13, 10
+             BYTE    "  capture is still valid and still worth exporting -- it is a HEALTHY init on", 13, 10
+             BYTE    "  the same instrument, which is the control the failing capture needs. Say so", 13, 10
+             BYTE    "  when filing it; a healthy record labelled as the fault is worse than neither.", 0
+
+    pz205    BYTE    "    7 = NO CS-HIGH CLOCK BURST WAS EVER SEEN. -D ARM_AT_INIT_CLOCKS counts the", 13, 10
+             BYTE    "    recovery flush rises, waits for the silence after them, and opens on the next", 13, 10
+             BYTE    "    rise. Nothing completed inside the bound. Either init never reached its dummy", 13, 10
+             BYTE    "    clocks, or CS did not stay high, or the SCK landing pad P53 is not carrying", 13, 10
+             BYTE    "    the clock -- run -D HARNESS_CONTINUITY with the socket EMPTY to separate the", 13, 10
+             BYTE    "    last of those from the first two. THE BUFFER HOLDS NOTHING AND IS NOT EXPORTED.", 0
+
+    pz206    BYTE    "  ---------------- INIT CLOCK WINDOW: WHAT LANDED ----------------", 0
+
+    pz207    BYTE    "    *** FEWER THAN TWO SCK RISES IN THE WINDOW. *** No cell can be measured, so", 13, 10
+             BYTE    "    nothing here can say which burst the trigger fired on. Read the exported", 13, 10
+             BYTE    "    capture directly before drawing anything from this run.", 0
+
+    pz208    BYTE    "    >>> the recovery flush instead of the dummy clocks -- its cell is about", 13, 10
+             BYTE    "    >>> 7_000 samples at 350 MHz against 876 here -- or the clock is not running", 13, 10
+             BYTE    "    >>> at the rate the driver commanded. *** THOSE ARE DIFFERENT FINDINGS AND", 13, 10
+             BYTE    "    >>> THE CELL SIZE TELLS THEM APART. *** Report the measured cell verbatim.", 0
+
+    pz209    BYTE    "    >>> A framed transaction asserts CS before it clocks, so this window is not", 13, 10
+             BYTE    "    >>> the deselected init region it claims to be. The rise and cell counts", 13, 10
+             BYTE    "    >>> above describe something else. Do not file this as a dummy-clock capture.", 0
+
+    pz210    BYTE    "  *** EXPORT REFUSED: THE BUFFER HOLDS NO CAPTURE. *** -D EXPORT_CAP was asked", 13, 10
+             BYTE    "  for, but the trigger never fired or nothing landed, so capBuf is still", 13, 10
+             BYTE    "  CAP_SENTINEL. Thousands of perfectly-checksummed lines of $CC would extract,", 13, 10
+             BYTE    "  decode and be believed. Fix the run, not the refusal.", 0
+
+    pz211    BYTE    "  *** ARM_AT_INIT_CLOCKS: the captured call is initCardOnly(), armed on SCK", 13, 10
+             BYTE    "  *** activity while CS is HIGH. No sector is read and no pattern is written.", 13, 10
+             BYTE    "  *** PROBE_*, FSPI_* and NO_WARMUP are INERT on this arm: it returns before the", 13, 10
+             BYTE    "  *** probe sector, the speed change and the warm-up read all exist.", 13, 10
+             BYTE    "  *** THE FIRST RISING EDGE IS NOT IN THE RECORD -- the window opens ~20 sysclks", 13, 10
+             BYTE    "  *** after it. Sample 0 is inside bit 1 high phase; every later edge is captured.", 0
+
+#endif
 
     pz201    BYTE    "    6 = NO BUSY HOLD WAS EVER SEEN. -D ARM_AT_BUSY_RELEASE waits for MISO to be", 13, 10
              BYTE    "    held low long enough to be a programming busy, then opens the window when it", 13, 10
