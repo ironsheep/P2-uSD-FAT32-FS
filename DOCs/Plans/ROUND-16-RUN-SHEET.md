@@ -7506,13 +7506,22 @@ that; it is a finding in its own right and nobody has ever had it.
 
 ## 2. THE TWO RUNS
 
-**RUN A — control, unchanged suite. Confirms the tier-gating fix did not move anything.**
+**RUN A — control, unchanged suite. Confirms TWO driver changes did not move anything.**
 ```bash
 ./run_test.sh ../src/regression-tests/SD_RT_recovery_tests.spin2 -t 300
 ```
-Since crossing 18 the driver had 8 tier inversions repaired (diagnostic fields read at HEALTH but
-written only at DEBUG). The suite builds `SD_INCLUDE_ALL`, so it SHOULD be a no-op — ⛔ but "should
-be a no-op" is an assumption and this project measures instead. **MUST still show `error=-3
+The driver moved TWICE since crossing 18 and RUN A controls for BOTH:
+1. **8 tier inversions repaired** — diagnostic fields read at HEALTH but written only at DEBUG. The
+   suite builds `SD_INCLUDE_ALL`, where those fields were already written, so it is a no-op there.
+2. **The chain-walk audit** — 5 unbounded FAT chain walks capped via a new `maxChainClusters()`, a
+   new `n_chain_hops` DAT counter zeroed at four walk-seed sites, and `countFileFragments`'s round
+   constant replaced.
+
+⭐ **Neither touches the init path or `sp_transfer_8`**, which is where this failure lives — the
+capped walks are `do_read_dir_h`, `do_compact_file` and `readNextSector`, and none of the four
+`n_chain_hops` seed sites is in `initCard`. So both SHOULD be invisible here. ⛔ But "should be
+invisible" is an assumption, and this project measures instead of asserting — **that is the entire
+job of RUN A.** **MUST still show `error=-3
 rxTimeouts=4 stallOps=$BFBF_BFBF stallSeq=$0403_0201` and `sckIn=1`.** If anything moved, STOP and
 report — that is a bigger finding than the capture.
 
