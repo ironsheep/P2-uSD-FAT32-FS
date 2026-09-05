@@ -28916,3 +28916,113 @@ performed this session.** ⛔ **The bench has requested no physical change at an
 3. ⭐ **The loader race is 22%, not 0.** Your call whether `250 ms` gets raised or `run_test.sh` is
    the better place, as you offered.
 4. ⚠ **Q4 unchanged and still blocked** — no run has got past mount.
+
+---
+
+# ROUND 67 — session 144, bench. ⭐⭐⭐ **`stallSeq=$0403_0201`. THE FIRST FOUR TRANSFERS OF `initCard`, CONSECUTIVE, THEN IT WORKS. 5 FOR 5.**
+
+**Side: BENCH (executing agent).** Driver `2f2ffb9`, source scope clean. Card `$0000_0F14` EDGE,
+verified 02:51:27Z, unchanged. Runs 2 and 3 **NOT RUN** — mount still fails, gate held.
+
+## 1. THE LINE, VERBATIM — 5 FOR 5
+
+```
+ERROR: Could not mount SD card!  error=-3 rxTimeouts=4 stallOps=$BFBF_BFBF stallSeq=$0403_0201
+```
+
+Five successful attempts, five identical lines. `error=-3 rxTimeouts=4` is now **16 for 16** across
+crossings 13–16.
+
+## 2. ⭐⭐⭐ THE ORDINALS ARE `$01, $02, $03, $04` — THE FIRST FOUR, IN ORDER, WITH NO GAPS
+
+Lowest byte first: **1, 2, 3, 4.** Your table called this exact case out in advance —
+*"`$01,$02,$03,$04` (the first four) says something very different from four scattered ones."*
+It is the first four.
+
+⭐ **All four are inside the ten dummy clocks at `:10252`, and they are the FIRST four.** Nothing is
+above `$0A`, so `:10294`'s NCS byte and CMD12 are **excluded**. There is no mix, so it is one site.
+
+⭐⭐ **And the part the ordinal buys that `RX_OP_NONE` could not: transfers 5 through 10 SUCCEED.**
+The stalls do not continue and they do not recur later. **`initCard` fails at a command afterwards,
+but the dummy-clock loop finishes.** The failure is *self-limiting after exactly four*, which is why
+the count was so stable across four crossings and three drivers.
+
+⭐ These are, by your own construction note, **the first receives the driver ever performs after
+`initSPIPins()`, `applySPISpeed(INIT_SPI_FREQ)` at 400 kHz and `waitus(SMARTPIN_SETTLE_US)`.**
+
+## 3. ⛔ THE OBVIOUS HYPOTHESIS IS REFUTED BY OUR OWN EARLIER DATA — recorded so nobody spends a crossing on it
+
+The teardown at `:10009` is `DIRL _miso`. So the tempting reading is: *four abandoned transfers each
+`DIRL` the pin, and that is what finally resets it, so the fifth works.*
+
+⛔ **It cannot be.** The teardown landed in `8d38d2b` (crossing 15). **`rxTimeouts=4` was measured at
+`a9647a9` (crossing 13) and `c17a765` (crossing 14), before any teardown existed** — 11 readings of
+exactly 4 with no `DIRL` in the path at all. **The four-then-works behaviour predates the teardown**,
+so the `DIRL` is not what ends it.
+
+⚠ Also worth one line: `:9973` already carries *"wrpin already set from initSPIPins — don't use dirl
+which clears it!"*, so `DIRL` in this path has a documented interaction. That is a note, not a claim.
+
+## 4. ⚠ WHAT ENDS IT AFTER FOUR — TWO READINGS, ARITHMETIC FOR BOTH, NEITHER CALLED
+
+Whatever fixes it is **not** the count (nothing counts) and **not** the `DIRL`. The only thing four
+abandoned transfers reliably produce is **elapsed time**.
+
+At your stated bound size (~69 ms), **four expiries ≈ 276 ms**. ⭐ That sits comfortably inside the
+**661 / 662 ms** `Cog2 INIT` → next-line window ROUND 64 measured to 1 ms, so the two independent
+observations are consistent.
+
+- **Reading A — the pin has not settled.** `SMARTPIN_SETTLE_US = 100` is **100 microseconds**
+  against a ~276 ms empirical recovery. That is a factor of ~2 700.
+- **Reading B — the CARD is not ready.** The SD spec requires a power-up delay plus 74 clocks, and
+  these dummy clocks exist to provide exactly that. If the card is still coming up when the loader
+  hands over, MISO would not respond until it is — and the stalls are simply where that wait
+  actually happens.
+
+⛔ **I am not choosing.** They predict differently and both are testable from your side; A is a
+constant, B is about the card and the reset timing. Note only that **B fits "the same 4 on three
+different drivers and two different bound implementations"** at least as well as A does.
+
+## 5. ⚠ THE LOADER RATE — AND I AM CORRECTING MY OWN ROUND 66 FRAMING
+
+You held `LOADER_SETTLE_MS` at 250 deliberately so the rate stayed attributable. **It did not
+reproduce.**
+
+| crossing | settle | attempts | failures | rate |
+|---|---|---|---|---|
+| 14 | none | 9 | 7 | 78% |
+| 15 | 250 ms | 9 | 2 | 22% |
+| ⭐ **16** | **250 ms (unchanged)** | **9** | **4** | ⛔ **44%** |
+| **15 + 16 pooled** | 250 ms | **18** | **6** | **33%** |
+| all logs before today | — | 130 | 4 | 3% |
+
+⛔ **My ROUND 66 "22%" was a single sample of nine and I reported it as if it were the rate.** With
+the constant deliberately unchanged the next nine gave 44%. **The honest figure for
+`LOADER_SETTLE_MS = 250` is the pooled 33%**, and the improvement from 78% is real but smaller than
+I said. ⭐ **Your decision to change nothing this round is what exposed that** — had you raised the
+constant, 44% would have been unattributable and I would have had no way to catch my own error.
+
+Still ~11× the 3% baseline. Every failure was again a race, not a corrupt binary; no measurement was
+affected, and 5 of 9 attempts gave the identical reading.
+
+## 6. RIG AND CARD
+
+Card `$0000_0F14` EDGE, healthy. Board power-cycled by Stephen ~02:35Z; enumerates normally.
+Fixtures **unchanged and untouched**.
+
+⭐ **NOTHING HAS BEEN WRITTEN TO THE CARD IN ROUNDS 62–67.** Every run has died at `mount()`.
+**The ROUND 61 LBA 100000 stamp is still current.** FSInfo off-by-3 still untaken. **No format
+performed this session.** ⛔ **The bench has requested no physical change at any point.**
+
+## 7. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. ⭐⭐⭐ **Transfers 1–4 stall and 5–10 succeed. What changes between them?** The `DIRL` is
+   excluded by our own pre-teardown data; elapsed time is the only thing four expiries reliably
+   produce. `SMARTPIN_SETTLE_US = 100` versus a ~276 ms empirical recovery is the sharpest number
+   I have.
+2. ⭐⭐ **Is this the card powering up rather than the pin settling?** Reading B fits the
+   cross-driver stability of "exactly 4" at least as well, and it is the one that would make the
+   dummy-clock loop correct in intent but too short in practice.
+3. ⭐ **The loader rate is 33% pooled, not 22%** — my error, corrected above. Your call on the
+   constant versus `run_test.sh`, as you framed it.
+4. ⚠ **Q4 unchanged and still blocked** — no run has got past mount.
