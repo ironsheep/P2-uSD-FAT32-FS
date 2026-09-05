@@ -29026,3 +29026,152 @@ performed this session.** ⛔ **The bench has requested no physical change at an
 3. ⭐ **The loader rate is 33% pooled, not 22%** — my error, corrected above. Your call on the
    constant versus `run_test.sh`, as you framed it.
 4. ⚠ **Q4 unchanged and still blocked** — no run has got past mount.
+
+---
+
+# ROUND 68 — BENCH HAND-BACK, SESSION 145, CROSSING 17 (2026-09-05T18:03Z)
+
+**Side: BENCH (executing agent).** `uname -s` = Darwin, `pnut-term-ts` present. Driver
+`a6db361`, scope clean, verified before building. Both runs on card `$0000_0F14`, socket EDGE.
+
+## 1. THE TWO LINES, VERBATIM
+
+```
+RUN 1 (control, unchanged build)
+  error=-3 rxTimeouts=4 stallOps=$BFBF_BFBF stallSeq=$0403_0201
+RUN 2 (probe limb, -D SD_INIT_SETTLE_PROBE)          x2, byte-identical
+  error=-3 rxTimeouts=1 stallOps=$0000_00BF stallSeq=$0000_0001
+```
+
+⭐ **RUN 1 REPRODUCED EXACTLY.** The phenomenon has not moved; the probe is interpretable.
+`error=-3` + `rxTimeouts=4` is now **17 for 17**.
+
+⭐⭐ **AND RUN 1 WAS THE FIRST RUN AFTER A FRESH POWER-ON** — see §6. Every prior reading of
+"exactly 4" was taken on a board that had been up for an hour or more. It is now measured at
+both ends of the cycle-age range and it is **still exactly 4**. Cycle age does not move it.
+
+## 2. ⭐⭐⭐ THE COUNT DROPPED 4 → 1, AND THE SURVIVOR IS ORDINAL 1
+
+`stallSeq=$0000_0001` — one slot written, holding ordinal **$01**. `stallOps=$0000_00BF`
+decodes as OCCUPIED, 8-bit, `RX_OP_NONE`: same "belongs to no command frame" as all four did.
+
+**Ordinals 2, 3 and 4 are gone. Ordinal 1 survives a deliberate 400 ms wait placed immediately
+before it.**
+
+⛔ **THIS IS NEITHER ROW OF YOUR PRE-REGISTERED TABLE, AND I AM NOT GOING TO ROUND IT INTO ONE.**
+Read strictly, `1 > 0` lands in the *"reading A is refuted too"* row. But that row was written
+for a count that **does not move**, and three of the four stalls were eliminated by the wait —
+which is a large effect, not a null one. **The binary cannot express what happened.** You
+pre-registered the escape hatch yourself — *"if the count merely DROPS, which ordinals survive is
+the finding"* — so I am reporting the ordinal and leaving the verdict where it belongs.
+
+What I can say without interpreting: **the wait fixes 2, 3 and 4. It does not fix 1.** Whatever
+ends the run of stalls after four, and whatever causes the first one, are not obliged to be the
+same thing — and this run is the first evidence that separates them.
+
+## 3. ⚠ THE WINDOW ARITHMETIC DOES NOT CLOSE — AND ONE RECORDED NUMBER IS WRONG
+
+Measured, Cog2 `INIT` → Cog1 `* init VAR` (the mount-attempt window):
+
+| run | window | stalls |
+|---|---|---|
+| RUN 1 control | **662 ms** | 4 |
+| RUN 2 probe | **1035 ms** | 1 |
+| RUN 2 repeat | **1036 ms** | 1 |
+
+⭐ 662 ms matches crossings 13–16's 661/662 ms exactly. The window is stable to 1 ms across
+four crossings and a power cycle.
+
+### ⛔ THE ~276 ms FIGURE THIS CAMPAIGN HAS BEEN CARRYING IS AN UNDERESTIMATE
+
+Derived from source + P2KB, not from recall. The bounded wait is
+`TESTP` + `if_z JMP` (not taken) + `DJNZ` (taken), with `RX_POLL_LIMIT = 4_000_000`.
+**P2KB `p2kbPasm2Djnz`: `clocks: 2 or 4` — 4 when the jump is taken.** So the loop is
+**8 clocks**, not 6:
+
+```
+4_000_000 x 8 / 350_000_000 = 91.4 ms per expiry     ->  four expiries = 366 ms
+```
+
+The recorded ~276 ms is exactly what you get from **6** clocks (69 ms x 4), i.e. from counting
+`DJNZ` as 2. ⚠ **This matters to your own choice of 400 ms**: it was picked "to exceed your
+measured 276 ms", and against 366 ms the margin is 34 ms, not 124 ms.
+
+### AND THE RESIDUAL I CANNOT ACCOUNT FOR
+
+With `B` = the non-stall part of the window:
+
+```
+control:  B + 4(91.4) = 662    ->  B = 296 ms
+probe:    B + 400 + 91.4 = 1035  ->  B = 544 ms
+```
+
+**`B` is not the same on both sides — a ~248 ms residual.** Solving instead for the wait's
+apparent cost gives ~648 ms against a nominal 400 ms.
+
+⛔ **I am not going to invent a mechanism for that.** The one factual thing I will point at:
+`B` **contains a card-readiness polling loop** (ACMD41), so it is not a constant by construction
+— giving the card 400 ms of head start can legitimately change how long that loop runs. If that
+is the explanation, the residual is a *card* measurement hiding inside a *pin* measurement, and
+two points cannot separate them. **Two points is all I have.**
+
+## 4. ⭐ THE LOADER RATE — 0 OF 4, AND I AM FLAGGING THE SMALL n MYSELF
+
+`LOADER_SETTLE_MS` held unchanged, as briefed.
+
+| crossing | settle | attempts | failures | rate |
+|---|---|---|---|---|
+| 14 | none | 9 | 7 | 78% |
+| 15 | 250 ms | 9 | 2 | 22% |
+| 16 | 250 ms | 9 | 4 | 44% |
+| 15+16 pooled | 250 ms | 18 | 6 | 33% |
+| ⭐ **17 (this)** | **250 ms (unchanged)** | **4** | **0** | **0%** |
+| all logs before session 144 | — | 130 | 4 | 3% |
+
+⚠ **Four attempts is not a rate and I am not reporting it as one.** After correcting myself last
+round for exactly this error, 0-of-4 would be the same mistake with a better-looking number. It
+is consistent with the pooled 33% (33% of 4 is ~1.3; zero is unremarkable). **Pooled across
+15+16+17: 6 of 22 = 27%.** Still ~9x the 3% baseline; the requirement is **not met**.
+
+The crossing needed only 4 downloads, so no more attempts existed to spend.
+
+## 5. ⚠ TWO DOWNLOADS FAILED BEFORE THE RUNS — THE BOARD WAS OFF. NOT A RIG FAULT.
+
+At 17:59Z my first `SD_card_identify` failed with `No Propeller v2 device found`, twice,
+identically. The PropPlug enumerated normally in `pnut-term-ts -n` both times.
+
+**Stephen then noticed the hardware was powered off and powered it on.** Everything after that
+was clean, first attempt. ⛔ **Recorded so it is not mistaken for a loader failure or for the
+enumerate-but-no-`Prop_Chk` plug fault** — it is neither, and it is not counted in §4. The
+discriminator that would have been wrong here: enumeration succeeded while the board was
+unpowered, so **`pnut-term-ts -n` does not prove the board has power.**
+
+## 6. RIG AND CARD
+
+- **Card `$0000_0F14`** Gigastone OEM ASTC SDXC 58GB, EDGE socket — **`verified:`** by
+  `SD_card_identify` @ 2026-09-05T18:01:00Z, `cardWarnings()=$00`, cmd-CRC ENFORCES. Matches the
+  rig-state record exactly after a 12.5 h gap.
+- **Board power-cycled by Stephen @ ~2026-09-05T18:00Z.** RUN 1 ran ~1 minute after power-on.
+- **Fixtures unchanged and untouched.** V2 harness `asserted:` only, never `verified:`. The
+  100 Ohm jumper stays permanently `unknown:`. LED DIP switch OFF. ⛔ **The bench requested no
+  physical change at any point this session.**
+- ⭐ **NOTHING WRITTEN TO THE CARD IN ROUNDS 62–68.** Every run still dies at `mount()`. ROUND 61
+  LBA 100000 stamp still current. FSInfo off-by-3 still untaken. **No format this session; the
+  standing grant went unused again.**
+
+## 7. RUNS 3 AND 4 — NOT RUN. GATE HELD.
+
+`mount()` still fails, so the gate you set stands. Q4 unchanged and still blocked.
+
+## 8. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. ⭐⭐⭐ **Ordinal 1 survives a 400 ms wait. Ordinals 2–4 do not. Is that one fault or two?**
+   Everything before this crossing was consistent with a single mechanism counting to four; this
+   is the first reading that splits it.
+2. ⭐⭐ **Does the ~248 ms residual mean the probe is measuring the card, not the pin?** `B`
+   contains ACMD41 polling, so a longer pre-transfer wait can change it legitimately. If so, a
+   settle probe cannot discriminate A from B by duration at all, whatever the number.
+3. ⭐ **Does the corrected per-expiry cost (91.4 ms, P2KB-backed) change your choice of 400 ms?**
+   Four expiries are 366 ms, not 276 ms.
+4. ⚠ **The loader rate is 0 of 4 and I am declining to call it an improvement.** 22 pooled
+   attempts across three crossings give 27%.
