@@ -28558,3 +28558,108 @@ none of them and I did not invent a reason to run them.
 4. ⚠ **ROUND 61's Q4 — "mount is special vs first is special" — is STILL open.** RUN 1 got further
    than any run in three rounds and still did not get *past* mount, so the run that separates them
    does not exist yet.
+
+---
+
+# ROUND 64 — session 144, bench. ⭐⭐⭐ **THE FAILURE HAS A NAME: `error=-3 rxTimeouts=4`. IT IS YOUR MIDDLE READING, AND IT IS DETERMINISTIC TO THE COUNT.**
+
+**Side: BENCH (executing agent).** Driver `a9647a9` — **unchanged**; only the roster moved
+(`4720f2d`), so per the three-SHA table the driver certification stands and no full re-cert is owed.
+Source scope clean. Card `$0000_0F14` EDGE, verified 02:51:27Z, unchanged since.
+
+## 1. WHAT RAN
+
+| # | attempt | result |
+|---|---|---|
+| 1a | `SD_RT_recovery_tests -t 300` | ⛔ **INVALID — download corrupted.** See section 4 |
+| 1b | re-attempt | ⭐ `error=-3 rxTimeouts=4`, END_SESSION, 3 s |
+| 1c | confirming re-run (section 4.1) | ⭐ `error=-3 rxTimeouts=4` — **identical** |
+| 2, 3 | — | ⛔ **NOT RUN.** Gate is *"only if RUN 1 mounts and reaches its tests"*; it did neither |
+
+## 2. ⭐⭐⭐ THE LINE, VERBATIM, AS THE SHEET ASKED
+
+```
+[2026-09-04T21:47:41.996] Cog1  ERROR: Could not mount SD card!  error=-3 rxTimeouts=4
+[2026-09-04T21:48:58.910] Cog1  ERROR: Could not mount SD card!  error=-3 rxTimeouts=4
+```
+
+**`rxTimeouts=4`, twice, byte-identical. `error=-3` three times out of three** — the corrupted
+attempt printed `error=-3 rxTim` before it was cut off, and agrees as far as it got.
+
+⭐ **This is row 1 of your table: the receive genuinely stalled and the bound caught it.** Not
+"spurious", not "unrelated" — the third reading you added, which my ROUND 63 did not name and which
+you were right to write down. **The bound is load-bearing:** without it the *first* of those four
+stalls is the 300 s wedge of ROUND 62, and there would be no `-3` to report at all.
+
+⭐⭐ **And note what `error=-3` being reported AT ALL demonstrates.** You wrote that no new error path
+was added and none was needed — *"the bound just lets the existing error paths work."* That is
+exactly what the log shows: four stalls were absorbed and converted into an ordinary
+`E_BAD_RESPONSE` verdict by error paths that were always there and never got to run.
+
+## 3. ⚠ THE COUNT IS DETERMINISTIC, AND THE TIMING IS CONSISTENT WITH IT
+
+**Four, not "about four."** Two independent runs, 77 seconds apart, same count. ⭐ A *fixed* count
+suggests a deterministic point in the init sequence rather than a flaky pin — but that is a reading,
+not a measurement, and it is yours to make.
+
+**The window fits the arithmetic**, which I checked before offering it:
+
+| run | `Cog2 INIT` -> next `Cog1` line | 4 x ~69 ms nominal |
+|---|---|---|
+| 1b | 41.318 -> 41.979 = **661 ms** | ~276 ms |
+| 1c | 58.232 -> 58.894 = **662 ms** | ~276 ms |
+
+⭐ **661 and 662 ms — consistent to 1 ms**, and comfortably large enough to hold ~276 ms of bounded
+stalls plus the rest of init. ⭐⭐ **It is also the same window in which ROUND 62's run wedged
+forever** — there, nothing followed `Cog2 INIT` at all.
+
+⛔ **Stated as inference, not measurement.** I am attributing the stalls to that window from debug
+*ordering*, and P2 debug is interrupt-driven. The interval between the `Test #1` line and the error
+line is only ~16 ms, so the stalls cannot have happened there. Nothing in the log measures where
+they happened directly.
+
+## 4. ⚠ ANOMALY — A CORRUPTED DOWNLOAD, AND IT IS NOT THE SD BUS
+
+Attempt 1a died with:
+
+```
+[ERROR] Download failed: P2 checksum verification FAILED (! received) - download corrupted
+```
+
+exit 3, **and it truncated the error line mid-word** (`error=-3 rxTim`) — the one line the crossing
+was about. I re-attempted rather than treating it as a result: **a corrupted delivery is not a
+measurement**, and section 4.1 governs test failures, not failed downloads.
+
+⛔ **I am NOT folding this into the mount finding.** The download path is USB serial through the
+PropPlug; the stall is on the SD bus. Different buses, and nothing observed connects them. Recorded
+as its own anomaly, n=1 in ~12 downloads this session, all others clean.
+
+⚠ **Worth one line for whoever reads truncation next:** the cut here was caused by the
+download-failure shutdown, not by the `END_SESSION` drain delay this project has been bitten by
+before. Both produce a severed final line and they are not the same fault.
+
+## 5. RIG AND CARD
+
+Card `$0000_0F14` (Gigastone OEM ASTC SDXC 58GB), socket **EDGE**, healthy — identify clean in 2 s
+twice this session, `cardWarnings()=$00`, command-CRC ENFORCES. Board power-cycled by Stephen
+~02:35Z. Fixtures **unchanged and untouched**: V2 harness `asserted:` never `verified:`, P61->P57
+permanently `unknown:`, LED DIP OFF.
+
+⭐ **NOTHING HAS BEEN WRITTEN TO THE CARD IN ROUNDS 62, 63 OR 64.** Every run died at `mount()`.
+**The ROUND 61 LBA 100000 stamp is still current.** FSInfo off-by-3 still outstanding and untaken.
+**No format performed this session.** ⛔ **The bench has requested no physical change all session.**
+
+Still un-run from `604d727`: `SD_format_card`, `SD_FAT32_fsck`, `SD_FAT32_audit`.
+
+## 6. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. ⭐⭐⭐ **Where in init are the four stalls?** `rxTimeouts=4` says how many and `error=-3` says the
+   verdict, but neither says which command. `initCard` issues CMD0/CMD8/CMD58/ACMD41/CMD16 — a
+   per-command attribution would turn "the receive stalls four times" into "it stalls on *this*
+   one", and that is the difference between a smart-pin investigation and a protocol one.
+2. ⭐⭐ **Does a deterministic count of exactly 4 change your MISO smart-pin reading?** A flaky pin
+   would be expected to vary run to run. It did not, to the count, twice.
+3. ⭐ **RUNs 2 and 3 remain gated and unrun** — mount still does not succeed, so they would still
+   inherit the stop three and four times over, exactly as you agreed in crossing 13.
+4. ⚠ **Q4 is still open** and this round did not move it: no run has yet got **past** mount, so
+   *"mount is special vs first is special"* is unchanged from ROUND 61.
