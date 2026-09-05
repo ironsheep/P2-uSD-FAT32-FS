@@ -35,6 +35,47 @@
      reported as KB/s and mean latency. That measurement is the source for the
      catalog's "card capability (random access)" table.
 
+   *** TWO ARMS, AND THE DEFAULT IS THE ONE THE CATALOG USES (2026-09-05). ***
+
+     CATALOG ARM -- the default, no -D needed. Exports RAW / REGISTERS / SPEED /
+     HEALTH and NOTHING ELSE, so the driver it measures is the driver a user
+     runs. Requests above the card ceiling are CLAMPED by clampUserSpeed(); the
+     row still reports, and its landed_hz differs from its req_hz, which is how
+     a clamped level is told apart from a level that genuinely passed.
+
+     OVERSPEED ARM -- `-D OVERSPEED_ARM`. Adds SD_INCLUDE_INSTRUMENT so the tool
+     can call debugSetOverspeedAllowed() and drive the card above its declared
+     ceiling. Use it to find where a card actually breaks. ITS THROUGHPUT
+     NUMBERS ARE NOT THE CATALOG'S.
+
+   *** WHY THE SPLIT EXISTS -- do not collapse it back. ***
+     SD_INCLUDE_INSTRUMENT FORCE-DEFINES SD_INCLUDE_DEBUG (see the driver at the
+     #ifdef SD_INCLUDE_INSTRUMENT block), and SD_INCLUDE_DEBUG compiles thirteen
+     diagnostic Spin2 statements INTO readSector's S3 and S5 windows -- the very
+     windows this tool times. Measured 2026-09-02 (R43): removing them moved R6
+     by 734 sysclks and R12 by 952. So a build that can lift the speed bound is,
+     by construction, a build whose throughput is not the shipped driver's.
+     Before this split there was only the overspeed arm, which is why every
+     catalog throughput figure taken up to 2026-09-05 describes a slower driver
+     than we ship. Stephen ruled 2026-09-05 that the catalog is RE-DERIVED on
+     the clean arm rather than annotated.
+
+     The two arms cannot be merged by being cleverer about the knob. The knob is
+     behind INSTRUMENT and INSTRUMENT pulls DEBUG; the only other cure is moving
+     those thirteen statements out of the timed windows in the driver itself,
+     which is punch item (u) and is a driver change, not a change here.
+
+   CRC accounting:
+     Per-iteration CRC errors are counted from the driver's own HEALTH counter
+     (getCRCMismatchCount), NOT by comparing getLastReceivedCRC against
+     getLastCalculatedCRC -- those two live behind SD_INCLUDE_DEBUG and would
+     have dragged the contamination back in. The counter is strictly better
+     information anyway: it counts every mismatch including ones a retry then
+     fixed, which the last-value comparison could not see, because after a
+     successful retry the two values agree.
+     *** The counter is read AFTER elapsed_us has been computed, never between
+     getct() and getct(). Observability must not enter the measured interval.
+
 ================================================================================================= }}
 
 CON
@@ -77,16 +118,39 @@ CON
   ' CATALOG-ROW with every field at full width, including the three CRC fields added
   ' 2026-08-22. A truncated row is worse than none, because the harvester would parse
   ' the short line as a valid one. Buffer and every maxLen bound read this symbol.
-  KEYBUF_LEN         = 256
+  KEYBUF_LEN         = 288
 
-' Enable driver features needed for speed characterization
+  ' WHICH ARM PRODUCED THIS ROW, as a plain digit for the harvester (2026-09-05).
+  ' 0 = CATALOG arm (no DEBUG, no INSTRUMENT -- the driver a user runs).
+  ' 1 = OVERSPEED arm (-D OVERSPEED_ARM; SD_INCLUDE_INSTRUMENT pulls SD_INCLUDE_DEBUG,
+  '     which adds thirteen statements to readSector's timed windows).
+  ' *** THE BANNER IS NOT ENOUGH. A human reading a transcript can see which arm ran;
+  ' harvest_catalog.sh reads CATALOG-ROW lines and could not, so it would have merged
+  ' a clean row and a contaminated row for the same card at the same landed clock into
+  ' one kbps range with nothing looking wrong. The arm has to be IN THE ROW.
+  ' KEYBUF_LEN went 256 -> 288 to carry it; a truncated row is worse than none.
+#ifdef OVERSPEED_ARM
+  CATALOG_ARM        = 1
+#else
+  CATALOG_ARM        = 0
+#endif
+
+' Enable driver features needed for speed characterization.
+'
+' *** THE DEFAULT ARM DECLARES NO DEBUG AND NO INSTRUMENT, AND THAT IS THE POINT. ***
+' SD_INCLUDE_INSTRUMENT force-defines SD_INCLUDE_DEBUG in the driver, and DEBUG puts
+' thirteen diagnostic statements inside readSector's timed windows (R43, 2026-09-02:
+' R6 -734 sysclks, R12 -952). A catalog number taken on that build is not the shipped
+' driver's. -D OVERSPEED_ARM opts back in, deliberately and visibly, for the one job
+' that needs it: driving a card above its declared ceiling.
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_RAW
 #define SD_INCLUDE_REGISTERS
 #define SD_INCLUDE_SPEED
-#define SD_INCLUDE_DEBUG
 #define SD_INCLUDE_HEALTH
+#ifdef OVERSPEED_ARM
 #define SD_INCLUDE_INSTRUMENT
+#endif
 #elseifdef __FLEXSPIN__
 #define SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_RAW
@@ -94,19 +158,20 @@ CON
 #pragma exportdef SD_INCLUDE_REGISTERS
 #define SD_INCLUDE_SPEED
 #pragma exportdef SD_INCLUDE_SPEED
-#define SD_INCLUDE_DEBUG
 #define SD_INCLUDE_HEALTH
-#pragma exportdef SD_INCLUDE_DEBUG
 #pragma exportdef SD_INCLUDE_HEALTH
+#ifdef OVERSPEED_ARM
 #define SD_INCLUDE_INSTRUMENT
 #pragma exportdef SD_INCLUDE_INSTRUMENT
+#endif
 #else
 #pragma exportdef SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_SPEED
-#pragma exportdef SD_INCLUDE_DEBUG
 #pragma exportdef SD_INCLUDE_HEALTH
+#ifdef OVERSPEED_ARM
 #pragma exportdef SD_INCLUDE_INSTRUMENT
+#endif
 #endif
 
 OBJ
@@ -227,9 +292,29 @@ PUB main() | status, level, max_passed_level
   ' when the CMD12 quiesce arm's own marker was on a debug channel the suite
   ' compiled out. A run that alters the driver's guards states that in its own
   ' output or its numbers cannot be attributed.
+  '
+  ' BOTH ARMS ANNOUNCE THEMSELVES. The clean arm's banner matters as much as the
+  ' lifted one: a catalog transcript must be able to prove it came from a build
+  ' with no DEBUG in the timed windows, and the only evidence a log carries is
+  ' what the program printed.
+#ifdef OVERSPEED_ARM
   sd.debugSetOverspeedAllowed(true)
   debug(">>> PRODUCTION SPEED BOUND LIFTED (debugSetOverspeedAllowed) <<<")
   debug("    Requests above the card ceiling reach the hardware in this run.")
+  debug("    ARM: OVERSPEED_ARM -- SD_INCLUDE_INSTRUMENT and therefore")
+  debug("    SD_INCLUDE_DEBUG are compiled in. THROUGHPUT FROM THIS ARM IS NOT")
+  debug("    THE CATALOG'S: DEBUG adds thirteen statements to readSector's")
+  debug("    timed windows (R43: R6 +734 sysclks, R12 +952).")
+#else
+  debug(">>> CATALOG ARM -- production speed bound IN FORCE <<<")
+  debug("    No SD_INCLUDE_DEBUG, no SD_INCLUDE_INSTRUMENT. The driver timed")
+  debug("    here is the driver a user runs, which is what makes these numbers")
+  debug("    quotable as the card's capability.")
+  debug("    Requests above the card ceiling are CLAMPED by clampUserSpeed().")
+  debug("    A clamped level is NOT a pass at the requested rate -- read its")
+  debug("    landed_hz against its req_hz, both of which every CATALOG-ROW carries.")
+  debug("    To probe ABOVE the ceiling, rebuild with -D OVERSPEED_ARM.")
+#endif
   debug(" ")
 
   ' Display card information
@@ -540,7 +625,7 @@ PRI testSpeedLevel(level) : passed | target_hz, ok, crc_err, timeout, delta
 
   level_passed[level] := passed
 
-PRI runSingleSectorTest(iterations, p_ok, p_crc_err, p_timeout) | iter, sector, status, recv_crc, calc_crc, start_ct, elapsed_us
+PRI runSingleSectorTest(iterations, p_ok, p_crc_err, p_timeout) | iter, sector, status, crc_now, crc_prev, start_ct, elapsed_us
 ' Run single-sector read tests with CRC verification, timing each read.
 '
 ' TIMING SCOPE, and why it is drawn this tightly. Only the readSectorRaw() call
@@ -583,6 +668,9 @@ PRI runSingleSectorTest(iterations, p_ok, p_crc_err, p_timeout) | iter, sector, 
   ' by construction rather than by health. Recorded so the row can say "n/a", never "0".
   last_run_crc_valid := ((sd.cardWarnings() & sd.CW_NO_DATA_CRC) == 0) ? 1 : 0
 
+  ' Per-iteration baseline for the same counter the bracket above reads at run scope.
+  crc_prev := sd.getCRCMismatchCount()
+
   repeat iter from 1 to iterations
     ' Get random sector within test range
     sector := getRandomTestSector()
@@ -598,11 +686,17 @@ PRI runSingleSectorTest(iterations, p_ok, p_crc_err, p_timeout) | iter, sector, 
     if elapsed_us > last_run_max_us
       last_run_max_us := elapsed_us
 
+    ' CRC accounting comes from the driver's HEALTH counter, never from comparing
+    ' getLastReceivedCRC() against getLastCalculatedCRC(). Those two live behind
+    ' SD_INCLUDE_DEBUG, and DEBUG is exactly what this arm exists to keep out of
+    ' the windows timed three lines above. The counter is also the better
+    ' instrument: it counts every mismatch, including one a retry then fixed --
+    ' which the last-value comparison structurally could not see, because after a
+    ' successful retry the two values AGREE.
+    ' *** Read here, AFTER elapsed_us is computed. Never between the two getct()s.
+    crc_now := sd.getCRCMismatchCount()
     if status == sd.SUCCESS
-      ' Read succeeded - check CRC match
-      recv_crc := sd.getLastReceivedCRC()
-      calc_crc := sd.getLastCalculatedCRC()
-      if recv_crc == calc_crc
+      if crc_now == crc_prev
         long[p_ok]++
       else
         long[p_crc_err]++
@@ -610,6 +704,7 @@ PRI runSingleSectorTest(iterations, p_ok, p_crc_err, p_timeout) | iter, sector, 
     else
       ' Read failed - count as timeout
       long[p_timeout]++
+    crc_prev := crc_now
 
     ' Progress every 2500
     if (iter // 2500) == 0 and iter > 0
@@ -741,8 +836,8 @@ PRI reportRandomAccess(level, iterations) | total_ms, kbps, mean_us, hundredths,
       iterations, kbps, mean_us, last_run_min_us)
   nLen += fmt.sFormatStr3(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" max_us=%d req_hz=%d landed_hz=%d", ...
       last_run_max_us, speed_hz[level], landed_hz[level])
-  fmt.sFormatStr3(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" crc_val=%d crc_retries=%d crc_mismatch=%d", ...
-      last_run_crc_valid, last_run_crc_retries, last_run_crc_mismatch)
+  fmt.sFormatStr4(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" crc_val=%d crc_retries=%d crc_mismatch=%d arm=%d", ...
+      last_run_crc_valid, last_run_crc_retries, last_run_crc_mismatch, CATALOG_ARM)
   debug(zstr_(@keyBuf))
   debug(" ")
 

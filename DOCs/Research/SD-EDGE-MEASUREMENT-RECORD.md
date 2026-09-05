@@ -383,12 +383,34 @@ Surveyed 2026-09-01 across `diagnostic-tests/`:
 | instrument | exports | what it produces |
 |---|---|---|
 | `SD_bus_capture` | `SD_INCLUDE_INSTRUMENT` | this campaign's captures |
-| `SD_speed_characterize` | `SD_INCLUDE_DEBUG` + `SD_INCLUDE_INSTRUMENT` | **the card catalog's throughput numbers** |
+| `SD_speed_characterize` | ✅ **SPLIT 2026-09-05** — default arm exports RAW/REGISTERS/SPEED/HEALTH only; `-D OVERSPEED_ARM` adds `SD_INCLUDE_INSTRUMENT` | **the card catalog's throughput numbers** — now taken on the clean arm |
 | `SD_streamer_speed_test` | `SD_INCLUDE_ALL` | streamer throughput |
 | `SD_frequency_characterize` | `SD_INCLUDE_ALL` | rate characterization |
 | `SD_tx_phase_shmoo` | `SD_INCLUDE_ALL` | **the write-side pad sweeps** |
 | `SD_hs_align_sweep` | `SD_INCLUDE_ALL` | **`align_delay` sweeps** |
 | `SD_phase_sweep_test` | `SD_INCLUDE_ALL` | **phase sweeps** |
+
+⭐ **`SD_speed_characterize` was split into two arms on 2026-09-05**, because it was the one
+instrument on this list whose contamination reached a *published* artifact. The mechanism is worth
+stating plainly: it needs `debugSetOverspeedAllowed()` to drive a card past its declared ceiling,
+that knob is behind `SD_INCLUDE_INSTRUMENT`, and **INSTRUMENT force-defines `SD_INCLUDE_DEBUG`** —
+which is what puts thirteen diagnostic statements inside the very `readSector` windows the tool
+times. So the build that can probe overspeed is, by construction, a build whose throughput is not
+the shipped driver's. The default arm now drops both flags and accepts that requests above the
+ceiling are clamped; `-D OVERSPEED_ARM` opts back in for ceiling-hunting only.
+
+⛔ **Every catalog throughput figure taken before 2026-09-05 came from the contaminated build.**
+`CATALOG-ROW` now carries an `arm=` field and `tools/harvest_catalog.sh` keys on it, labelling a row
+with no `arm=` as **UNKNOWN** rather than CATALOG — a missing measurement must never render as a
+clean one. Stephen ruled 2026-09-05 that the catalog is **re-derived** on the clean arm rather than
+annotated: *"we have not yet gotten to accurate numbers since the last release. the reread pass is
+still upcoming so this was fixed just in time."*
+
+⚠ **The three `SD_INCLUDE_ALL` phase sweeps are deliberately NOT being de-contaminated.** R43
+measured all five pre-registered phase cells as **exactly identical** between the clean and
+contaminated arms, so the pads they produced are not in question — and a sweep must *set* the pad it
+sweeps via `debugSetTxAlignDelay`, which is behind INSTRUMENT, so it may not be de-contaminatable at
+all (`b04274b`).
 
 `SD_INCLUDE_ALL` implies `SD_INCLUDE_DEBUG`. **So every number this project has ever measured about
 timing or throughput was measured with those thirteen statements executing.** Two consequences, and

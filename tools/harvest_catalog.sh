@@ -257,9 +257,31 @@ function numfield(line, name,   raw) {
     instr = field($0, "instr")
 
     if (instr == "random_access") {
-        # Keyed by card AND landed clock: SD_speed_characterize walks a speed
+        # WHICH ARM PRODUCED THIS ROW (2026-09-05). SD_speed_characterize has two arms:
+        # arm=0 CATALOG (no DEBUG/INSTRUMENT -- the driver a user runs) and arm=1
+        # OVERSPEED (-D OVERSPEED_ARM, whose INSTRUMENT pulls DEBUG and adds thirteen
+        # statements to readSector timed windows; R43 measured R6 +734 sysclks and
+        # R12 +952). Those two throughputs are NOT the same measurement.
+        #
+        # ⛔ A MISSING arm= IS "UNKNOWN", NEVER 0. Every log taken before 2026-09-05
+        # predates the field, and every one of those was the contaminated build -- so
+        # defaulting a missing field to 0 would relabel the entire historical archive
+        # as clean. That is the discovery-failure-renders-as-a-zero trap this project
+        # has been bitten by before, and it is why the arm joins the KEY: a clean row
+        # and a contaminated row for the same card at the same landed clock must not
+        # merge into one kbps range.
+        arm = field($0, "arm")
+        if (arm == "")       arm_label = "UNKNOWN"
+        else if (arm == "0") arm_label = "CATALOG"
+        else if (arm == "1") arm_label = "OVERSPEED"
+        else                 arm_label = "BAD:" arm
+        if (arm_label != "CATALOG") nonclean_rows++
+        if (arm_label == "UNKNOWN") unknown_rows++
+
+        # Keyed by card AND landed clock AND ARM: SD_speed_characterize walks a speed
         # ladder, so one card legitimately produces several rows in one run.
-        key = card SUBSEP numfield($0, "landed_hz")
+        key = card SUBSEP numfield($0, "landed_hz") SUBSEP arm_label
+        cap_arm[key] = arm_label
         kbps = numfield($0, "kbps") + 0
         if (!(key in cap_seen)) {
             cap_seen[key] = 1
@@ -403,6 +425,24 @@ END {
         exit 1
     }
 
+    # ARM PROVENANCE. Not fatal -- an overspeed sweep is a legitimate thing to
+    # harvest, and the historical archive is worth reading. But a capability table
+    # that silently mixes arms is exactly the defect that put punch (u) on the list,
+    # so the mixture is named here and in the table itself.
+    if (nonclean_rows > 0) {
+        printf "WARNING: %d capability row(s) did NOT come from the CATALOG arm.\n", nonclean_rows > "/dev/stderr"
+        if (unknown_rows > 0) {
+            printf "         %d of those carry NO arm= field at all (logged before 2026-09-05).\n", unknown_rows > "/dev/stderr"
+            print  "         Those predate the two-arm split, so every one of them is a" > "/dev/stderr"
+            print  "         SD_INCLUDE_DEBUG build: its throughput describes a driver" > "/dev/stderr"
+            print  "         SLOWER than the one we ship. They are labelled UNKNOWN, never" > "/dev/stderr"
+            print  "         CATALOG, because a missing measurement must not read as a clean one." > "/dev/stderr"
+        }
+        print  "         Rows are keyed by arm, so nothing was merged across arms." > "/dev/stderr"
+        print  "         Do not quote a non-CATALOG row as a shipped card capability." > "/dev/stderr"
+        print  "" > "/dev/stderr"
+    }
+
     n_unknown = 0
     for (u in unknown_instr) {
         printf "WARNING: %d row(s) carried an unrecognised instr=%s and were NOT harvested\n", unknown_instr[u], u > "/dev/stderr"
@@ -509,12 +549,18 @@ END {
         print "every read pays the controller full internal seek latency, which is why"
         print "these figures spread widely across cards."
         print ""
-        print "| Card | Silicon key | Card ID | Reads | Landed clock | Throughput | Runs | Mean latency | Min | Max | CRC |"
-        print "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"
+        print "The **Arm** column says which build produced the row. Only `CATALOG` is the"
+        print "shipped driver throughput. `OVERSPEED` compiles SD_INCLUDE_DEBUG into"
+        print "readSector timed windows, and `UNKNOWN` means the log predates the split"
+        print "(2026-09-05) and is therefore also a DEBUG build. Do not quote a non-CATALOG"
+        print "row as a card capability."
+        print ""
+        print "| Card | Silicon key | Card ID | Arm | Reads | Landed clock | Throughput | Runs | Mean latency | Min | Max | CRC |"
+        print "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"
         for (i = 1; i <= cap_n; i++) {
             k = cap_order[i]
-            printf "| %s | `%s` | `%s` | %s | %.2f MHz | **%s** | %d | %s us | %s us | %s us | %s |\n", \
-                nameof(cap_psn[k]), cap_silicon[k], cap_card[k], cap_iters[k], cap_landed[k] / 1000000, \
+            printf "| %s | `%s` | `%s` | %s | %s | %.2f MHz | **%s** | %d | %s us | %s us | %s us | %s |\n", \
+                nameof(cap_psn[k]), cap_silicon[k], cap_card[k], cap_arm[k], cap_iters[k], cap_landed[k] / 1000000, \
                 rate(cap_lo[k], cap_hi[k]), cap_runs[k], cap_mean[k], cap_min[k], cap_max[k], \
                 crccell(cap_crcv[k], cap_crcr[k], cap_crcm[k])
         }
