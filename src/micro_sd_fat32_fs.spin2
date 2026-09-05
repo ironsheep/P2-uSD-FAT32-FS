@@ -462,6 +462,44 @@ CON ' card WARNING flags -- things that are WRONG or DEGRADED about this card
   '
   ' It is a LAST RESORT, not a performance knob: reaching it means the streamer stopped.
   XFI_POLL_LIMIT       = 16_000_000
+
+  ' Ceiling on ONE smart-pin byte/long receive, the twin of XFI_POLL_LIMIT above and
+  ' counted the same way, in POLL ITERATIONS.
+  '
+  ' *** THE COMMENT AT THE SIX POLLXFI SITES USED TO SAY WAITXFI WAS "THE ONLY UNBOUNDED
+  ' WAIT IN THE DRIVER". IT WAS NOT, AND THE MISS WAS STRUCTURAL. *** That audit enumerated
+  ' the SPIN2 layer -- cmd() R1, ACMD41, the start-token wait, the CRC retries,
+  ' waitWriteBusy, the bit-banged REP -- and every one of those is genuinely bounded. It
+  ' never looked INSIDE the PASM primitive they all sit on top of. sp_transfer_8 and
+  ' sp_transfer_32 spun on `TESTP _miso / if_nz JMP` with no counter at all, on EVERY BYTE
+  ' OF EVERY COMMAND.
+  '
+  ' *** AND THAT IS THE ONE THE MOUNT WEDGE CAN REACH. *** At mount the streamer has not run:
+  ' initCard issues CMD0/CMD8/CMD58/ACMD41/CMD16 entirely through cmd() -> sp_transfer_*.
+  ' A caller stranded on the FIRST command cannot have been waiting at WAITXFI, because
+  ' WAITXFI is not reached until the driver gets as far as reading a sector.
+  '
+  ' *** THE BOUND IS ALL THAT IS NEEDED, AND THAT IS THE POINT. *** every wait ABOVE this one
+  ' already carries a GETMS deadline and already returns a code. They never got to run
+  ' because the primitive underneath them never returned. Bounding it does not add an
+  ' error path -- it lets the error paths that already exist do their job.
+  '
+  ' Sizing: the loop is TESTP + a not-taken branch + DJNZ, about 6 sysclks a pass, so
+  ' 4_000_000 passes is roughly 24 million sysclks -- about 69 ms at 350 MHz. One byte is
+  ' 16 SCK transitions costing 16 * hp sysclks: about 112 at the production hp=7, and about
+  ' 7_000 at the 400 kHz init speed, which is the slowest this driver ever clocks. The
+  ' bound is over three thousand times the slowest legitimate byte.
+  '
+  ' It is a LAST RESORT, not a knob: reaching it means the MISO smart pin never raised IN.
+  RX_POLL_LIMIT        = 4_000_000
+
+  ' Ceiling on the root-directory cluster chain walked during mount's volume-label lookup.
+  ' A FAT32 root directory of 65_536 clusters is 32 MB of directory at the smallest cluster
+  ' size and larger at every other -- no legitimate volume reaches it. What DOES reach it is
+  ' a CYCLIC chain, and the walk at do_mount had no cap of any kind: once the FAT sector is
+  ' cached the loop stops touching the card entirely and spins in pure Spin2 forever, so a
+  ' cross-linked card hangs mount() permanently for a cosmetic volume label.
+  MAX_ROOT_CHAIN_CLUS  = 65_536
   ' The largest sysclk count a signed LONG can carry. GETCT()'s counter wraps every
   ' 2^32 sysclks, but the difference is STORED signed, so 2^31 is the honest ceiling.
   ' Divided by (clkfreq / 1000) it gives the longest interval GETCT can report in ms
@@ -1366,6 +1404,7 @@ DAT  ' ---- Singleton Control ----
         diag_init_flush_extra                   LONG    0                        ' Extra flush clocks spent waiting for MISO to release; == RECOVERY_BUSY_TIMEOUT_CLKS means it never did
         diag_init_got_response                  LONG    0                        ' 1 = at least one CMD0 attempt drew a non-timeout response
         diag_crc_retries                        LONG    0                        ' Count of CRC retry attempts
+        diag_rx_timeouts                        LONG    0                        ' Count of smart-pin receive waits that hit RX_POLL_LIMIT
 #endif
         ' PRODUCTION STATE, NOT A DIAGNOSTIC. It was diag_crc_enabled until 2026-09-04,
         ' and the name was the whole hazard: readSector's CRC-skip predicate reads it
@@ -3909,6 +3948,19 @@ PUB getCRCRetryCount() : count
 '' @returns count - Total CRC retry attempts across all sector reads
 
   count := diag_crc_retries
+
+PUB getRxTimeoutCount() : count
+'' Get count of smart-pin receive timeouts - how many byte or long transfers gave up
+'' waiting for the MISO smart pin to signal receive-complete.
+''
+'' MUST BE ZERO. This is not a retry counter and it has no benign reading: every wait
+'' above this primitive already carries its own deadline, so a non-zero value here means
+'' the SPI receive path stopped delivering and the driver had to abandon a transfer that,
+'' before v1.8.0, would simply have hung the worker cog forever.
+''
+'' @returns count - Number of transfers that hit RX_POLL_LIMIT
+
+  count := diag_rx_timeouts
 #endif
 #ifdef SD_INCLUDE_DEBUG
 
@@ -6216,7 +6268,7 @@ PRI dirEntSetModifyStamp(^dir_entry_t pEntry, stamp)
 
 CON ' ---- SD Worker Operations ----
 
-PRI do_mount() : status | reserved, pPart, pVBR, pFSI, idx, p_entry, cluster, sector, sec_idx, next_cluster, found, rd_status
+PRI do_mount() : status | reserved, pPart, pVBR, pFSI, idx, p_entry, cluster, sector, sec_idx, next_cluster, found, rd_status, chain_hops
 ' Internal mount operation - initializes card and reads filesystem structures.
 '
 ' @returns status - SUCCESS on success, error code on failure
@@ -6310,7 +6362,16 @@ PRI do_mount() : status | reserved, pPart, pVBR, pFSI, idx, p_entry, cluster, se
           ' Follow the root cluster chain so we find the label even if it's not in the first sector.
           cluster := ROOT_CLUSTER
           found := false
-          repeat while cluster >= ROOT_CLUSTER AND cluster +< FAT32_EOC_MIN AND NOT found
+          ' *** CAPPED. THE ONLY EXIT USED TO BE THE CARD'S OWN FAT CONTENT. *** A cyclic
+          ' or cross-linked root chain keeps `cluster` inside the range test forever, and
+          ' after the first pass the FAT sector is CACHED -- so the loop stops touching the
+          ' card altogether and spins in pure Spin2, never publishing pb_status and never
+          ' issuing COGATN. A caller in mount() then sleeps in WAITATN permanently, for a
+          ' cosmetic volume label. The cap is the volume's own impossibility: see
+          ' MAX_ROOT_CHAIN_CLUS.
+          chain_hops := 0
+          repeat while cluster >= ROOT_CLUSTER AND cluster +< FAT32_EOC_MIN AND NOT found AND chain_hops < MAX_ROOT_CHAIN_CLUS
+            chain_hops++
             sector := clus2sec(cluster)
             repeat sec_idx from 0 TO sec_per_clus - 1
               if readSector(sector + sec_idx, BUF_DIR) < 0                          ' status intentionally flattened: the scan is a best-effort volume-label lookup; any read failure ends it and the VBR label is used
@@ -9815,7 +9876,7 @@ PRI sp_transfer(txData, bits) : rxData
     ' Fallback to bit-bang for unsupported sizes
     rxData := transfer(txData, bits)
 
-PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result
+PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result, rx_wait, rx_late
 ' 8-bit smart pin SPI transfer - full-duplex 8-bit SPI transfer using smart pins.
 ' Reference: ManAtWork SpiFlash.spin2 (OBEX 2872)
 ' TX: shl #24, rev, wypin data, 16 transitions
@@ -9854,21 +9915,41 @@ PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result
               NOP
 
 ' Wait for MISO receive complete (not clock!)
-.waitRx       TESTP     _miso   wz                      ' IN=1 when receive complete
-        if_nz JMP       #.waitRx
-
+              '  *** BOUNDED. THIS WAS ONE OF THE TWO UNBOUNDED WAITS THE "ONLY UNBOUNDED
+              '  WAIT IN THE DRIVER" AUDIT MISSED -- see RX_POLL_LIMIT for why, and why
+              '  this is the one a mount-time wedge can actually reach.
+              '
+              '  rx_late is initialised HERE rather than in Spin2 before the ORG: a Spin2
+              '  assignment costs interpreter cycles on EVERY BYTE of every command, and
+              '  this primitive is on the command path. One PASM MOV is 2 sysclks.
+              MOV       rx_late, #0
+              MOV       rx_wait, ##RX_POLL_LIMIT
+.waitRx       TESTP     _miso   wz                      ' Z=IN, so Z=1 means receive complete
+        if_z  JMP       #.rxdone
+              DJNZ      rx_wait, #.waitRx                '  bounded by COUNT: no GETCT, no wrap, no CT resource
+              MOV       rx_late, #1                         '  fell out with IN still low -- read by Spin2 below
+.rxdone
               ' Read received data - keep raw value for debug
               RDPIN     raw_result, _miso
               MOV       rxByte, raw_result
               REV       rxByte                          ' Reverse for MSB-first
               ZEROX     rxByte, #7                      ' Limit to 8 bits
   END
+#ifdef SD_INCLUDE_HEALTH
+  ' The BOUND is unconditional -- production must not hang. The COUNT is not: production
+  ' needs no signal here, because every wait above this one already carries a deadline and
+  ' already returns a code, and those are what report the failure to the caller. This
+  ' counter exists so a bench run can say WHICH primitive expired rather than only that
+  ' something upstream timed out.
+  if rx_late
+    diag_rx_timeouts++
+#endif
   ' Debug: show raw rdpin value and pin info occasionally
   if sp_debug_ctr < 5
     DEBUG[CH_INIT]("    [sp_transfer_8] pins: miso=", udec_(_miso), " sck=", udec_(_sck), " raw=", uhex_long_(raw_result), " final=", uhex_byte_(rxByte))
     sp_debug_ctr++
 
-PRI sp_transfer_32(txLong) : rxLong | _sck, _mosi, _miso, tx_data
+PRI sp_transfer_32(txLong) : rxLong | _sck, _mosi, _miso, tx_data, rx_wait, rx_late
 ' 32-bit smart pin SPI transfer - full-duplex 32-bit SPI transfer using smart pins.
 '
 ' @param txLong - 32-bit data to transmit
@@ -9900,13 +9981,24 @@ PRI sp_transfer_32(txLong) : rxLong | _sck, _mosi, _miso, tx_data
               NOP
 
 ' Wait for MISO receive complete
-.waitRx       TESTP     _miso   wz                      ' IN=1 when receive complete
-        if_nz JMP       #.waitRx
-
+              '  *** BOUNDED -- the twin of the loop in sp_transfer_8; see RX_POLL_LIMIT. ***
+              '  Reached by every command's 32-bit argument and by every R3/R7 tail, so it
+              '  is on the mount path just as surely as its 8-bit twin.
+              MOV       rx_late, #0
+              MOV       rx_wait, ##RX_POLL_LIMIT
+.waitRx       TESTP     _miso   wz                      ' Z=IN, so Z=1 means receive complete
+        if_z  JMP       #.rxdone
+              DJNZ      rx_wait, #.waitRx                '  bounded by COUNT: no GETCT, no wrap, no CT resource
+              MOV       rx_late, #1                         '  fell out with IN still low -- read by Spin2 below
+.rxdone
               ' Read received data
               RDPIN     rxLong, _miso
               REV       rxLong                          ' Reverse for MSB-first
   END
+#ifdef SD_INCLUDE_HEALTH
+  if rx_late
+    diag_rx_timeouts++
+#endif
 
 PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_response, flush_extra, cmd16_msg_ptr, card_holds_miso
 ' Initialize SD card - performs complete card initialization sequence per SD spec.
@@ -10783,11 +10875,19 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
               WYPIN     clk_count, _sck                 ' Y written 2 sysclks after DIRH (within first hp)
               WAITX     align_delay                     ' Wait to align streamer with first SCK rising edge
               XINIT     stream_mode, init_phase         ' Start streamer with phase offset
-              '  *** BOUNDED. WAITXFI HAS NO TIMEOUT AND THIS IS THE ONLY UNBOUNDED WAIT IN THE DRIVER. ***
+              '  *** BOUNDED. WAITXFI HAS NO TIMEOUT. ***
+              '  CORRECTED 2026-09-05: this comment used to end its first line with "AND THIS IS THE
+              '  ONLY UNBOUNDED WAIT IN THE DRIVER". THAT WAS FALSE, and the error was structural
+              '  rather than careless. The list below is a list of SPIN2 waits, and it is accurate --
+              '  every one of them is bounded and returns a code. What it never examined was the PASM
+              '  PRIMITIVE THEY ALL SIT ON: sp_transfer_8 and sp_transfer_32 spun on `TESTP _miso /
+              '  if_nz JMP` with no counter, on every byte of every command. Both are bounded now
+              '  (RX_POLL_LIMIT), and crossing 11 measured why it mattered -- a mount wedged where
+              '  the streamer had not yet run, so WAITXFI could not have been the site.
               '  Measured 2026-09-04 (bench ROUND 60/61, n=2): a caller sat in WAITATN on CMD_MOUNT for
               '  600 s, twice, byte-for-byte the same -- worker cog launched, stack guard intact, zero
-              '  corruption, a healthy reporter throughout. Every SOFTWARE wait on that path is bounded
-              '  and returns a code (cmd() R1, ACMD41, the start-token wait, the CRC retries,
+              '  corruption, a healthy reporter throughout. The SOFTWARE waits on that path are bounded
+              '  and return a code (cmd() R1, ACMD41, the start-token wait, the CRC retries,
               '  waitWriteBusy, the bit-banged REP). WAITXFI was neither, so if the SCK smart pin does
               '  not deliver every transition WYPIN was told to produce -- or the streamer's count and
               '  the pin's disagree by one -- the cog parks here forever, never writes pb_status and
@@ -11039,11 +11139,19 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
               WYPIN     clk_count, _sck                 ' Y written 2 sysclks after DIR-rise (within first hp)
               WAITX     align_delay                     ' Align streamer with first SCK rising edge
               XINIT     stream_mode, init_phase         ' Start streamer with phase offset -- fixed offset from DRVL
-              '  *** BOUNDED. WAITXFI HAS NO TIMEOUT AND THIS IS THE ONLY UNBOUNDED WAIT IN THE DRIVER. ***
+              '  *** BOUNDED. WAITXFI HAS NO TIMEOUT. ***
+              '  CORRECTED 2026-09-05: this comment used to end its first line with "AND THIS IS THE
+              '  ONLY UNBOUNDED WAIT IN THE DRIVER". THAT WAS FALSE, and the error was structural
+              '  rather than careless. The list below is a list of SPIN2 waits, and it is accurate --
+              '  every one of them is bounded and returns a code. What it never examined was the PASM
+              '  PRIMITIVE THEY ALL SIT ON: sp_transfer_8 and sp_transfer_32 spun on `TESTP _miso /
+              '  if_nz JMP` with no counter, on every byte of every command. Both are bounded now
+              '  (RX_POLL_LIMIT), and crossing 11 measured why it mattered -- a mount wedged where
+              '  the streamer had not yet run, so WAITXFI could not have been the site.
               '  Measured 2026-09-04 (bench ROUND 60/61, n=2): a caller sat in WAITATN on CMD_MOUNT for
               '  600 s, twice, byte-for-byte the same -- worker cog launched, stack guard intact, zero
-              '  corruption, a healthy reporter throughout. Every SOFTWARE wait on that path is bounded
-              '  and returns a code (cmd() R1, ACMD41, the start-token wait, the CRC retries,
+              '  corruption, a healthy reporter throughout. The SOFTWARE waits on that path are bounded
+              '  and return a code (cmd() R1, ACMD41, the start-token wait, the CRC retries,
               '  waitWriteBusy, the bit-banged REP). WAITXFI was neither, so if the SCK smart pin does
               '  not deliver every transition WYPIN was told to produce -- or the streamer's count and
               '  the pin's disagree by one -- the cog parks here forever, never writes pb_status and
@@ -11522,11 +11630,19 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
               WYPIN     clk_count, _sck                 ' Y written 2 sysclks after DIR-rise -- WITHIN first hp
               WAITX     tx_pad                          ' Phase pad now AFTER the clock is armed
               XINIT     stream_mode, #0                 ' Start streamer
-              '  *** BOUNDED. WAITXFI HAS NO TIMEOUT AND THIS IS THE ONLY UNBOUNDED WAIT IN THE DRIVER. ***
+              '  *** BOUNDED. WAITXFI HAS NO TIMEOUT. ***
+              '  CORRECTED 2026-09-05: this comment used to end its first line with "AND THIS IS THE
+              '  ONLY UNBOUNDED WAIT IN THE DRIVER". THAT WAS FALSE, and the error was structural
+              '  rather than careless. The list below is a list of SPIN2 waits, and it is accurate --
+              '  every one of them is bounded and returns a code. What it never examined was the PASM
+              '  PRIMITIVE THEY ALL SIT ON: sp_transfer_8 and sp_transfer_32 spun on `TESTP _miso /
+              '  if_nz JMP` with no counter, on every byte of every command. Both are bounded now
+              '  (RX_POLL_LIMIT), and crossing 11 measured why it mattered -- a mount wedged where
+              '  the streamer had not yet run, so WAITXFI could not have been the site.
               '  Measured 2026-09-04 (bench ROUND 60/61, n=2): a caller sat in WAITATN on CMD_MOUNT for
               '  600 s, twice, byte-for-byte the same -- worker cog launched, stack guard intact, zero
-              '  corruption, a healthy reporter throughout. Every SOFTWARE wait on that path is bounded
-              '  and returns a code (cmd() R1, ACMD41, the start-token wait, the CRC retries,
+              '  corruption, a healthy reporter throughout. The SOFTWARE waits on that path are bounded
+              '  and return a code (cmd() R1, ACMD41, the start-token wait, the CRC retries,
               '  waitWriteBusy, the bit-banged REP). WAITXFI was neither, so if the SCK smart pin does
               '  not deliver every transition WYPIN was told to produce -- or the streamer's count and
               '  the pin's disagree by one -- the cog parks here forever, never writes pb_status and
@@ -11562,11 +11678,19 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
               WAITX     tx_pad                          ' Engineered phase pad (tx_align_delay, floor 2)
               XINIT     stream_mode, #0                 ' Start streamer; NCO ramps from zero -- fixed offset from DRVL
               WYPIN     clk_count, _sck                 ' Start clock -- fixed offset from DRVL
-              '  *** BOUNDED. WAITXFI HAS NO TIMEOUT AND THIS IS THE ONLY UNBOUNDED WAIT IN THE DRIVER. ***
+              '  *** BOUNDED. WAITXFI HAS NO TIMEOUT. ***
+              '  CORRECTED 2026-09-05: this comment used to end its first line with "AND THIS IS THE
+              '  ONLY UNBOUNDED WAIT IN THE DRIVER". THAT WAS FALSE, and the error was structural
+              '  rather than careless. The list below is a list of SPIN2 waits, and it is accurate --
+              '  every one of them is bounded and returns a code. What it never examined was the PASM
+              '  PRIMITIVE THEY ALL SIT ON: sp_transfer_8 and sp_transfer_32 spun on `TESTP _miso /
+              '  if_nz JMP` with no counter, on every byte of every command. Both are bounded now
+              '  (RX_POLL_LIMIT), and crossing 11 measured why it mattered -- a mount wedged where
+              '  the streamer had not yet run, so WAITXFI could not have been the site.
               '  Measured 2026-09-04 (bench ROUND 60/61, n=2): a caller sat in WAITATN on CMD_MOUNT for
               '  600 s, twice, byte-for-byte the same -- worker cog launched, stack guard intact, zero
-              '  corruption, a healthy reporter throughout. Every SOFTWARE wait on that path is bounded
-              '  and returns a code (cmd() R1, ACMD41, the start-token wait, the CRC retries,
+              '  corruption, a healthy reporter throughout. The SOFTWARE waits on that path are bounded
+              '  and return a code (cmd() R1, ACMD41, the start-token wait, the CRC retries,
               '  waitWriteBusy, the bit-banged REP). WAITXFI was neither, so if the SCK smart pin does
               '  not deliver every transition WYPIN was told to produce -- or the streamer's count and
               '  the pin's disagree by one -- the cog parks here forever, never writes pb_status and
