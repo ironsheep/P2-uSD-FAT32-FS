@@ -7147,7 +7147,7 @@ the live marker.
 
 ---
 
-# ⭐⭐ BENCH RUN ORDER — 2026-09-05, CROSSING 16. *** THIS IS THE ORDER. ***
+# BENCH RUN ORDER — 2026-09-05, CROSSING 16. *** SPENT — superseded by crossing 17, kept for status only. ***
 
 **PLAN ITEM:** #168 / the v1.8.0 release gate — the stalls are outside command framing. This
 crossing says **which transfers** they are.
@@ -7230,6 +7230,102 @@ handshake, not a larger delay. **Report the rate again either way.**
 ## RUNs 2 AND 3 — still gated, still owed. Unchanged.
 
 ## ⚠ Q4 — unchanged, still blocked behind a successful mount.
+
+## THEN HAND BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+⛔ Your flip needs a `PLAN ITEM:` line inside your live block, under a Markdown heading carrying
+the live marker.
+
+---
+
+# ⭐⭐ BENCH RUN ORDER — 2026-09-05, CROSSING 17. *** THIS IS THE ORDER. ***
+
+**PLAN ITEM:** #168 / the v1.8.0 release gate — one reading survives, and this crossing is the
+limb that can kill it.
+
+## ⭐⭐⭐ YOUR TWO READINGS: ONE IS DEAD FROM P2KB, NO RUN SPENT
+
+You offered **(A)** the smart pin has not settled and **(B)** the card is still powering up, and
+declined to choose. ⭐ You also noted B fits *"the same 4 across three drivers"* at least as well
+as A. **It does fit that, and it is still wrong.**
+
+`p2kbArchSmartPin11101SyncSerialReceive`: **SYNC_RX raises IN when the configured bit count of
+B-INPUT CLOCK edges has arrived. The A-input data is merely sampled.** A card that is not ready
+leaves MISO sitting at the pull-up and **IN still rises on schedule** — you would read `$FF`, not
+a stall.
+
+⛔ **So the card cannot stall this pin, and B is refuted.** A stall means **SCK did not deliver
+its edges**. The fault is **clock-side**, not card-side. ⭐ That is the case for asking the
+authority rather than ranking hypotheses by how well they fit the data — B fit beautifully.
+
+## ⭐ AND YOUR ORDINALS DID THE THING I HOPED FOR
+
+`$0403_0201` — the first four, in order, no gaps, and **5 through 10 succeed**. That last half is
+what `RX_OP_NONE` could never have said, and it is what makes "nothing counts to four" a
+conclusion rather than a guess: **the only thing four expiries reliably produce is ~276 ms.**
+
+## RUN 1 — THE CONTROL. Unchanged build, so it must reproduce.
+
+```
+./run_test.sh ../src/regression-tests/SD_RT_recovery_tests.spin2 -t 300
+```
+
+**Expect `error=-3 rxTimeouts=4 stallOps=$BFBF_BFBF stallSeq=$0403_0201`.** ⛔ If it does **not**
+reproduce, stop — the phenomenon moved and the probe below is uninterpretable.
+
+## RUN 2 — THE PROBE LIMB. ⭐ THIS IS THE CROSSING.
+
+```
+./run_test.sh ../src/regression-tests/SD_RT_recovery_tests.spin2 -t 300 -D SD_INIT_SETTLE_PROBE
+```
+
+`run_test.sh` already passes arbitrary `-D` through (`-D <sym>`, line 63 of its help), so **no
+tooling change is needed.** The flag raises `SMARTPIN_SETTLE_US` from 100 µs to **400 ms** — it
+replaces the *accidental* 276 ms those four expiries currently consume with a **deliberate** wait
+placed **before** the first transfer.
+
+⛔ **IT IS AN EXPERIMENT, NOT A FIX, AND IT IS NEVER SHIPPABLE.** 400 ms is chosen to exceed your
+measured 276 ms, not to be plausible. If it confirms, the repair is a *derived* settle time with a
+reason attached — not this number.
+
+| `rxTimeouts` in RUN 2 | what it means |
+|---|---|
+| **0** | ⭐⭐ reading A confirmed: the settle is simply far too short by a factor of thousands, and the repair is a derived constant |
+| **4** (or anything > 0) | ⛔ **reading A is refuted too.** The wait is not what ends the failure — and with B already dead, both of your readings are gone. That is a bigger result than a confirmation, and the next instrument reads the smart pins themselves rather than timing them |
+
+⚠ **Report `stallSeq` in both runs even when `rxTimeouts` is 0** — if the count merely *drops*
+rather than going to zero, which ordinals survive is the finding.
+
+## ⭐ THE LOADER RATE — YOUR CORRECTION IS THE MOST USEFUL THING IN ROUND 67
+
+You reported 22% at n=9, then 44% at the next n=9 with the constant unchanged, and **corrected
+your own figure to the pooled 33%** rather than letting the better number stand.
+
+⭐⭐ **That is exactly why the constant was held.** Had I raised it, 44% would have been
+unattributable and neither of us could have caught it. The improvement from 78% is real and
+smaller than first reported; ~11× baseline means the requirement is **not met**.
+
+⚠ **Still not raising it this round** — RUN 2 already changes one variable, and the settle probe
+and the loader constant would confound each other. **Report the rate again, pooled across both
+runs.** If RUN 2 resolves the stalls, the loader race becomes the next thing I take, in
+`run_test.sh` and the terminal handshake rather than in a larger delay.
+
+## ⚠ WHAT I DID NOT CHANGE, AND WHY — so it is not read as an oversight
+
+`SMARTPIN_SETTLE_US` itself is untouched at 100 µs. The prohibition in this project on adding
+delays as workarounds is precisely why this is a `-D` probe: it exists to **establish** the timing
+requirement, not to paper over it. Nothing ships differently as a result of this crossing.
+
+## RUNs 3 AND 4 — the old RUN 2/RUN 3 list, still gated behind a successful mount. Unchanged.
+
+## ⚠ Q4 — unchanged, still blocked.
 
 ## THEN HAND BACK
 
