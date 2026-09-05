@@ -1337,6 +1337,7 @@ DAT  ' ---- Singleton Control ----
         fld_sec                                 LONG    0                        ' ^@date_stamp.[4..0]    Second/2 (5 bits)
         days_table                              BYTE    31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
         n_sec                                   LONG    0                        ' Current sector number
+        n_chain_hops                            LONG    0                        ' Cluster hops taken by readNextSector() since the current walk was started. Every walk that uses n_sec must zero this where it seeds n_sec -- readNextSector() refuses the hop that would exceed the volume's own cluster count, which is what stops a CYCLIC directory chain from spinning forever
         flags                                   LONG    0                        ' State flags (F_MOUNTED, F_NEWDIR)
         dir_sec_in_buf                          LONG    0                        ' Directory sector currently in dir_buf
         fat_sec_in_buf                          LONG    0                        ' FAT sector currently in fat_buf
@@ -7651,15 +7652,17 @@ PRI do_open_dir(p_path) : handle | start_cluster
       h_buf_sector[handle] := -1                        ' No sector cached yet
       DEBUG[CH_DIR]("  [do_open_dir] Success: handle=", udec_(handle), " cluster=", udec_(start_cluster))
 
-PRI do_read_dir_h(handle) : status | p_hbuf, offset, char, attrib, cluster, fat_addr, next_cluster, rd_status
+PRI do_read_dir_h(handle) : status | p_hbuf, offset, char, attrib, cluster, fat_addr, next_cluster, hops, rd_status
 ' Read next directory entry from handle - skips deleted, LFN, and hidden/system/
 ' volume-label entries.
 ' Copies valid entry into entry_buffer for caller to inspect via fileName()/attributes().
 '
 ' @param handle - Valid directory handle (must have HF_DIR flag)
 ' @returns status - SUCCESS on a valid entry, E_FILE_NOT_FOUND at end of directory,
-'                   E_INVALID_HANDLE for a bad or non-directory handle, the read's own code if
-'                   a FAT or data sector read failed part-way through the enumeration
+'                   E_INVALID_HANDLE for a bad or non-directory handle, E_BAD_CHAIN when the
+'                   directory's cluster chain is cyclic (the card is fine, the volume is not),
+'                   the read's own code if a FAT or data sector read failed part-way through
+'                   the enumeration
 ' @local p_hbuf - Pointer to handle's buffer
 ' @local offset - Byte offset within current sector
 ' @local char - First byte of entry
@@ -7667,6 +7670,7 @@ PRI do_read_dir_h(handle) : status | p_hbuf, offset, char, attrib, cluster, fat_
 ' @local cluster - Current cluster number
 ' @local fat_addr - Address of FAT entry
 ' @local next_cluster - Next cluster in chain
+' @local hops - Cluster hops taken by THIS call's scan (see the cap below)
 
 ' Validate handle
 
@@ -7677,6 +7681,15 @@ PRI do_read_dir_h(handle) : status | p_hbuf, offset, char, attrib, cluster, fat_
   else
     p_hbuf := getHandleBuffer(handle)
     status := E_FILE_NOT_FOUND                                                        ' Default: end of directory
+
+    ' *** THE SCAN BELOW IS AN UNBOUNDED `repeat` AND ITS CONTENT EXITS CAN ALL BE
+    ' WITHHELD BY THE CARD. *** It stops on a $00 terminator, on end-of-chain, or on a
+    ' visible entry -- and a CYCLIC directory chain whose entries are all deleted or LFN
+    ' offers none of the three. The clusters are then re-served forever from a cached FAT
+    ' sector, so the walk stops touching the card and spins in pure Spin2: no pb_status,
+    ' no COGATN, and a caller asleep in WAITATN for good. Count the hops and refuse the
+    ' one that exceeds what the volume can hold -- see maxChainClusters().
+    hops := 0
 
     repeat
       ' Check if we need to advance to next sector (16 entries per 512-byte sector)
@@ -7694,6 +7707,10 @@ PRI do_read_dir_h(handle) : status | p_hbuf, offset, char, attrib, cluster, fat_
           next_cluster := LONG[fat_addr] & FAT32_ENTRY_MASK  ' top 4 bits reserved -- 28-bit cluster number
           if next_cluster +>= FAT32_EOC_MIN
             quit                                                                      ' End of directory chain
+          if ++hops +> maxChainClusters()
+            DEBUG[CH_DIR]("  [do_read_dir_h] chain hop cap at cluster ", udec_(cluster))
+            status := E_BAD_CHAIN                                                     ' A cycle, not a long directory -- and it must not read as a clean end of directory
+            quit
           h_cluster[handle] := next_cluster
           h_sector[handle] := clus2sec(next_cluster)
         h_buf_sector[handle] := -1                                                    ' Force re-read
@@ -8009,6 +8026,7 @@ PRI checkDirectoryEmpty() : status | idx, ch, adv, rd_status
   if firstCluster() < 2
     return                                              ' No chain -- nothing can be inside
   n_sec := clus2sec(firstCluster())
+  n_chain_hops := 0                                     ' New walk -- readNextSector() bounds this scan against a cyclic chain
   if (rd_status := readSector(n_sec, BUF_DIR)) < 0
     return rd_status
   idx := 0
@@ -8267,6 +8285,7 @@ PRI do_set_vol_label(p_label) : status | idx, ch, p_entry, label_83[3], pVBR, wr
   ' Step 2: Find and update volume label entry in root directory
   if status == 0
     n_sec := root_sec
+    n_chain_hops := 0                                   ' New walk -- readNextSector() bounds this scan against a cyclic chain
     if (rd_status := readSector(n_sec, BUF_DIR)) < 0
       DEBUG[CH_MOUNT]("  [do_set_vol_label] FAIL: read root dir")
       status := rd_status
@@ -8380,6 +8399,7 @@ PRI do_readdir(entry_num) : status | idx, char, attrib, rd_status
   status := E_FILE_NOT_FOUND
   idx := 0
   n_sec := cog_dir_sec[pb_caller]
+  n_chain_hops := 0                                     ' New walk -- readNextSector() bounds this scan against a cyclic chain
   if (rd_status := readSector(n_sec, BUF_DIR)) < 0
     DEBUG[CH_DIR]("  [do_readdir] Directory read FAILED for sector ", udec_(n_sec))
     status := rd_status
@@ -8761,6 +8781,7 @@ PRI searchDirectory(name_ptr) : bFound | p_name_83, p_entry, idx, search_sec, jd
     BYTE[@entry_buffer][SFN_TOTAL_LEN] := $00                                                     '  append null
 
     idx := 0
+    n_chain_hops := 0                                                                             '  each path component is its own walk -- readNextSector() bounds it against a cyclic chain
     search_parent_sec := n_sec                                                                    '  first sector of the directory this component is scanned in (do_rename's duplicate check starts here)
     DEBUG[CH_DIR]("  [searchDir] Starting search at n_sec=", udec_(n_sec), " for [", lstr_(@entry_buffer, 11), "]")
     if (rd_status := readSector(n_sec, BUF_DIR)) < 0                                                             '  read 1st sector of directory
@@ -8850,6 +8871,23 @@ PRI readFat(cluster) : pFatEntry | rd_status
     pFatEntry := @fat_buf                               '  Valid pointer but caller gets stale data
   else
     pFatEntry := @fat_buf + ((cluster << 2) & SECTOR_OFFSET_MASK)
+
+PRI maxChainClusters() : limit
+' Ceiling on how many clusters ANY single FAT chain on this volume may visit.
+'
+' *** THE BOUND IS THE VOLUME'S OWN IMPOSSIBILITY, NOT A MAGIC NUMBER. *** This FAT holds
+' sec_per_fat * 128 entries, one per cluster, and a VALID chain visits each cluster at
+' most once -- so a walk that has already visited that many clusters is not walking a
+' long file, it is walking a CYCLE. A cap chosen as a round constant would instead be a
+' new way to truncate a legitimate large file; this one cannot fire on any chain a
+' correct FAT can express.
+'
+' Falls back to MAX_ROOT_CHAIN_CLUS when sec_per_fat is not yet known (no mount), so a
+' caller can never be handed a zero ceiling that refuses its very first hop.
+'
+' @returns limit - Maximum legitimate cluster count for one chain on the mounted volume
+
+  limit := (sec_per_fat > 0) ? sec_per_fat << 7 : MAX_ROOT_CHAIN_CLUS
 
 PRI allocateCluster(cluster) : clstrNum | fat_idx, buf_idx, high_bits, start_fat_idx, fat_limit, wrapped, wr_status, rd_status
 ' Search FAT for an empty cluster, allocate it, and return cluster number.
@@ -9016,8 +9054,21 @@ PRI readNextSector(buf_type) : status | cluster, address, contents, rd_status
 ' hold -- stale content from the previous sector, or the zeros written on the
 ' end-of-chain path -- as real directory entries.
 '
+' *** THE HOP CAP HERE IS THE BOUND FOR FOUR CALLER LOOPS AT ONCE. *** searchDirectory(),
+' checkDirectoryEmpty(), do_readdir() and do_set_vol_label() each scan a directory with an
+' unbounded `repeat` whose only content-based exit is a $00 terminator entry. Past a real
+' end of chain that exit always arrives, because the block below serves ZEROS. On a CYCLIC
+' directory chain it never arrives: the same clusters are re-served forever, and once their
+' FAT sector is cached the walk stops touching the card and spins in pure Spin2, so the
+' worker never publishes pb_status and the caller sleeps in WAITATN permanently. Bounding
+' the hop -- the one thing all four share -- fixes all four, and E_BAD_CHAIN is negative so
+' every one of them already has a path that stops on it. Every caller that seeds n_sec must
+' zero n_chain_hops at the same place; the counter is per-walk, exactly as n_sec is.
+'
 ' @param buf_type - Buffer type: BUF_DIR, BUF_FAT, or BUF_DATA
-' @returns status - SUCCESS on success, END_OF_CHAIN (positive, so `< 0` error
+' @returns status - SUCCESS on success, E_BAD_CHAIN when the walk has already hopped
+'                   through more clusters than the volume HAS (a cycle, not a long
+'                   directory -- see maxChainClusters()), END_OF_CHAIN (positive, so `< 0` error
 '                   checks are unaffected) when the chain ended and zeros were
 '                   served, the read's own card-level code if a FAT or data read failed
 ' @local cluster - Current cluster number
@@ -9053,6 +9104,13 @@ PRI readNextSector(buf_type) : status | cluster, address, contents, rd_status
             bytefill(@buf, 0, SECTOR_SIZE)
             sec_in_buf := -1
         status := END_OF_CHAIN
+      elseif ++n_chain_hops +> maxChainClusters()
+        ' A CYCLE, NOT A LONG DIRECTORY. The chain has now visited more clusters than
+        ' this FAT can even name, which a chain that links each cluster once cannot do.
+        ' Refuse the hop and report it: n_sec is left on the last real sector, nothing is
+        ' served, and the caller's loop exits on the negative status it already tests.
+        DEBUG[CH_SECTOR]("  [readNextSector] chain hop cap at cluster ", udec_(cluster))
+        status := E_BAD_CHAIN
       else
         n_sec := clus2sec(contents)                                             '   convert next cluster number into sector number
         if (rd_status := readSector(n_sec, buf_type)) < 0
@@ -9231,6 +9289,16 @@ PRI freeClusterChain(first_cluster) : status | clus, next_clus, last_clus, fat_s
       ' reasoning did not hold either: moving a COUNTER check to the top of the same loop
       ' still permits 100_001 cells to be zeroed, it only forbids the 100_002nd. A loop
       ' cap bounds the damage; it is not a cycle detector and must not be read as one.
+      ' *** DO NOT RAISE THIS TO maxChainClusters() WITHOUT REWORKING A TEST (2026-09-05). ***
+      ' A REAL cycle never reaches this cap: the walk zeroes each entry as it visits it, so
+      ' the first revisit reads 0, trips the below-ROOT_CLUSTER floor above, and aborts after
+      ' N+1 hops. What DOES reach it is setTestForceCyclicChain(), which SUBSTITUTES the link
+      ' rather than letting the walk read the zeroed cell -- which is exactly why that hook
+      ' exists and why SD_RT_guard_limb_tests depends on the cap firing at 100_001 iterations.
+      ' So the round constant is reachable ONLY under injection and, in production, ONLY by a
+      ' legitimate chain longer than 100_000 clusters -- where refusing to delete an ordinary
+      ' large file is the wrong answer. Both halves are punch-listed; changing the bound means
+      ' reworking the guard test with it, which is not a change to make in passing.
       if loop_count > FREE_CHAIN_LOOP_LIMIT
         DEBUG[CH_FILE]("  [freeClusterChain] safety limit at cluster ", udec_(clus))
         status := E_BAD_CHAIN
@@ -9361,7 +9429,8 @@ PRI do_compact_file(p_path) : status | dir_sec, dir_off, start_cluster, file_siz
 ' 12-step process with mandatory read-back verification (Decision #5).
 '
 ' @param p_path - Pointer to null-terminated path string
-' @returns status - SUCCESS or negative error code
+' @returns status - SUCCESS or negative error code (E_BAD_CHAIN when the file's cluster chain
+'                   is cyclic or disagrees with itself between the count and copy passes)
 
 ' Step 1: Find the file
 
@@ -9389,8 +9458,16 @@ PRI do_compact_file(p_path) : status | dir_sec, dir_off, start_cluster, file_siz
       ' Count clusters by walking the chain
       cluster_count := 0
       clus := start_cluster
+      ' NOTHING ELSE BOUNDS THIS ONE. The two loops that follow are bounded by the count
+      ' it produces, but the count phase's only exits are the chain's own content -- so a
+      ' CYCLIC chain increments cluster_count forever off a cached FAT sector. Nothing has
+      ' been modified at this point, which is what makes E_BAD_CHAIN here a clean refusal:
+      ' the file is left exactly as it was and the caller is told why.
       repeat
         cluster_count++
+        if cluster_count +> maxChainClusters()
+          DEBUG[CH_FILE]("  [do_compact_file] count-phase chain cap at cluster ", udec_(clus))
+          return E_BAD_CHAIN
         next_clus := LONG[readFat(clus)] & FAT32_ENTRY_MASK
         if fat_io_status < 0                            '  stale link -- a wrong cluster_count would size
           DEBUG[CH_FILE]("  [do_compact_file] count-phase FAT read FAILED at cluster ", udec_(clus))
@@ -9424,6 +9501,15 @@ PRI do_compact_file(p_path) : status | dir_sec, dir_off, start_cluster, file_siz
             quit
           if next_clus < ROOT_CLUSTER
             quit
+          ' THE COUNT PHASE ALREADY SAID HOW LONG THIS CHAIN IS, so this loop needs no cap
+          ' of its own -- it needs the count honoured. A chain still running after
+          ' cluster_count clusters disagrees with itself between the two passes, and the
+          ' next copy would write PAST the contiguous run reserved for exactly that many,
+          ' into whatever else lives there. Stop at the boundary rather than beyond it.
+          if idx +>= cluster_count
+            DEBUG[CH_FILE]("  [do_compact_file] copy-phase chain outran cluster_count")
+            status := E_BAD_CHAIN
+            quit
           clus := next_clus
 
         ' Step 7: Verify phase (Decision #5) - read-back compare every cluster
@@ -9443,6 +9529,12 @@ PRI do_compact_file(p_path) : status | dir_sec, dir_off, start_cluster, file_siz
             if next_clus >= FAT32_EOC_MIN
               quit
             if next_clus < ROOT_CLUSTER
+              quit
+            ' Same boundary as the copy phase, for the same reason -- reading back past the
+            ' reserved run compares against clusters this file does not own.
+            if idx +>= cluster_count
+              DEBUG[CH_FILE]("  [do_compact_file] verify-phase chain outran cluster_count")
+              status := E_BAD_CHAIN
               quit
             clus := next_clus
 
@@ -9514,7 +9606,13 @@ PRI countFileFragments(first_cluster) : count | clus, next_clus, loop_count
         count++
       clus := next_clus
       loop_count++
-      if loop_count > 100000                            '  safety limit
+      ' Volume-derived, not a round constant -- see maxChainClusters(). The old 100000
+      ' truncated a legitimate large file's fragment count SILENTLY and returned it as a
+      ' plausible number; this bound cannot be reached by any chain a correct FAT can
+      ' express. *** The silent-truncation contract is unchanged and is punch-listed: a
+      ' count-typed return cannot carry a status, so saying WHY it stopped needs a
+      ' companion field, on the do_freespace/freespace_error model.
+      if loop_count +> maxChainClusters()               '  safety limit
         quit
 
 PRI findContiguousRun(cluster_count) : first_cluster | fat_idx, entry, run_start, run_length, rd_status
