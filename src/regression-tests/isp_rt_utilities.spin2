@@ -84,6 +84,14 @@ CON
   ' A hung suite reports its stack without anyone having predicted how long it would hang.
   SUITE_TIMEOUT_MS   = 600_000
 
+  ' Quiet period between program start and a suite's first debug byte, so the loader's
+  ' checksum acknowledgement is not raced. 250 ms is chosen against the two measured points
+  ' rather than picked: a suite emitting within ~10 ms races it in the majority of attempts,
+  ' and SD_card_identify's incidental ~1.2 s gap never has. It costs 250 ms once per run
+  ' against runs that currently need several attempts to land one reading.
+  ' See prepWatchedStack() for the mechanism and the bench measurements.
+  LOADER_SETTLE_MS   = 250
+
   ' Consecutive UNCHANGED observer ticks before the wedge is declared. At PROGRESS_MS = 5_000
   ' that is 60 s of a completely motionless mailbox AND stack depth. Deliberately well past
   ' any single driver command: the write busy ceiling is 1 s, the read token wait is the
@@ -876,6 +884,26 @@ PUB prepWatchedStack(pStack, nStackLongs)
 ''
 '' @param pStack - Base of the suite cog's stack
 '' @param nStackLongs - Its length in longs, NOT counting the guard long
+
+  ' *** SAY NOTHING UNTIL THE LOADER HAS FINISHED. *** This runs before any suite's first
+  ' debug output, which is why it is here and not in each of the thirty go() methods.
+  '
+  ' MEASURED BY THE BENCH 2026-09-05, and it escalates with instrumentation rather than
+  ' being a fixed hazard: SD_RT_recovery_tests failed the loader's checksum verification
+  ' 8 of 15 times in one session against 4 of 130 across every prior log, and the rate ran
+  ' 0 of 3, then 1 of 3, then 7 of 9 across three crossings as debug output grew.
+  '
+  ' IT IS A RACE, NOT A BAD BINARY. In every failed attempt the program downloaded and RAN
+  ' -- cogs init, banner, tests -- and the "checksum verification FAILED (! received)" line
+  ' arrived about 700 ms AFTER it was already emitting. A suite that speaks within ~10 ms of
+  ' load collides with the acknowledgement byte the host is still waiting to read.
+  ' SD_card_identify does not race it, and the control is instructive: nothing was designed
+  ' in, its initCardOnly() simply takes about 1.2 s before the first debug line.
+  '
+  ' So the requirement is not "add a delay somewhere" -- it is that a P2 program must not
+  ' transmit on the debug channel until the loader's handshake is done. This is that, stated
+  ' once, at the one point every suite passes through before it says anything.
+  waitms(LOADER_SETTLE_MS)
 
   stk.prepStackForCheck(pStack, nStackLongs)
 

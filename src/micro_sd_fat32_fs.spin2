@@ -493,6 +493,23 @@ CON ' card WARNING flags -- things that are WRONG or DEGRADED about this card
   ' It is a LAST RESORT, not a knob: reaching it means the MISO smart pin never raised IN.
   RX_POLL_LIMIT        = 4_000_000
 
+  ' *** THE STALL-SLOT ENCODING, AND IT EXISTS BECAUSE THE FIRST ONE COULD NOT SPEAK. ***
+  ' Crossing 14 packed the raw opcode with an OR. CMD0's opcode is 0, so packing a CMD0
+  ' stall wrote NOTHING -- and the bench read back $0000_0000, which is byte-identical to
+  ' "nothing was ever packed". The run sheet tried to disambiguate with the stall COUNT,
+  ' and the bench showed that closes only half of it: the count proves the pack RAN, but
+  ' not that diag_cmd_last_op held a real command. A stall in one of the sync transfers
+  ' cmd() issues BEFORE it asserts CS belongs to no command at all and reads as 0 too.
+  ' *** A DISCOVERY FAILURE MUST NEVER RENDER AS A ZERO, and this one rendered as the
+  ' opcode of the command it was most likely reporting. ***
+  '
+  ' Each slot is now one byte: [7] OCCUPIED, [6] WIDTH (0 = 8-bit, 1 = 32-bit),
+  ' [5:0] OPCODE, or RX_OP_NONE when the stall belongs to no command frame. $00 now means
+  ' one thing only -- this slot was never written.
+  RX_SLOT_OCCUPIED     = $80
+  RX_SLOT_IS32         = $40
+  RX_OP_NONE           = $3F                                                    ' no command in flight; opcodes are 0..58 so 63 cannot collide
+
   ' Ceiling on the root-directory cluster chain walked during mount's volume-label lookup.
   ' A FAT32 root directory of 65_536 clusters is 32 MB of directory at the smallest cluster
   ' size and larger at every other -- no legitimate volume reaches it. What DOES reach it is
@@ -1435,7 +1452,8 @@ DAT  ' ---- Singleton Control ----
 #ifdef SD_INCLUDE_DEBUG
         diag_cmd_r1_polls                       LONG    0                        ' Bytes polled in last cmd() before R1 arrived (or timeout)
         diag_cmd_last_op                        LONG    0                        ' Op code of last cmd() call (for context)
-        diag_rx_stall_ops                       LONG    0                        ' Opcodes of the first FOUR receive stalls, one per byte, lowest byte first
+        diag_rx_stall_ops                       LONG    0                        ' First FOUR receive stalls, one packed byte each, lowest byte first
+        diag_cmd_in_flight                      BYTE    RX_OP_NONE               ' Opcode of the command frame currently in flight, RX_OP_NONE between frames
 #endif
 
 #ifdef SD_INCLUDE_TEST_HOOKS
@@ -3966,15 +3984,26 @@ PUB getRxTimeoutCount() : count
 #ifdef SD_INCLUDE_DEBUG
 
 PUB getRxStallOps() : packed
-'' DIAG: the opcodes of the first FOUR smart-pin receive stalls, one per byte, lowest
-'' byte first. 0 in a byte means that stall did not happen.
+'' DIAG: what the first FOUR smart-pin receive stalls were, one packed byte each,
+'' lowest byte first.
 ''
-'' Pair it with getRxTimeoutCount(): the count says HOW MANY, this says WHICH COMMANDS.
-'' Four stalls all naming one opcode is a single command failing repeatedly; four
-'' different opcodes is the receive path failing generally. Those are different
-'' investigations, and nothing else in the driver separates them.
+''   bit [7]    OCCUPIED -- this slot was written. $00 means NEVER WRITTEN, and that is
+''              now the only thing $00 means.
+''   bit [6]    WIDTH -- 0 = the 8-bit primitive, 1 = the 32-bit one. Separates an
+''              R3/R7 or command-argument stall from an ordinary byte stall.
+''   bits [5:0] the command frame in flight, or RX_OP_NONE ($3F) when the stall
+''              happened in a transfer belonging to NO command -- the sync bytes
+''              cmd() issues before it asserts CS, or init's own dummy clocks.
 ''
-'' @returns packed - byte 0 = first stall's opcode, byte 1 = second, and so on
+'' *** THE OCCUPIED BIT EXISTS BECAUSE THE FIRST VERSION COULD NOT SPEAK. *** It ORed the
+'' bare opcode, so a CMD0 stall (opcode 0) wrote nothing and read back identical to no
+'' stall at all -- a discovery failure rendering as a zero, and as the opcode of the very
+'' command it was most likely reporting. RX_OP_NONE closes the other half: a stall outside
+'' any frame used to inherit whatever command ran before it.
+''
+'' Pair it with getRxTimeoutCount(): the count says HOW MANY, this says WHICH.
+''
+'' @returns packed - byte 0 = first stall, byte 1 = second, and so on
 
   packed := diag_rx_stall_ops
 #endif
@@ -9943,6 +9972,21 @@ PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result, rx
 .waitRx       TESTP     _miso   wz                      ' Z=IN, so Z=1 means receive complete
         if_z  JMP       #.rxdone
               DJNZ      rx_wait, #.waitRx                '  bounded by COUNT: no GETCT, no wrap, no CT resource
+              '  *** TEARDOWN. THE BOUND ALONE WAS NOT ENOUGH AND THAT WAS MY MISTAKE. ***
+              '  IN never rose, so this smart pin is STILL MID-TRANSFER, waiting on bits it
+              '  will never be given. P2KB p2kbArchSmartPins is explicit: "Changing WXPIN on
+              '  serial modes MID-TRANSFER corrupts in-progress data. Change between
+              '  transactions AFTER IN signals completion." The very next transfer opens with
+              '  exactly that WXPIN, so an abandoned receive left in place does not fail
+              '  alone -- it poisons its successors, and a single genuine stall becomes a run
+              '  of them.
+              '
+              '  DIRL resets the smart pin, which is the documented way to put it back in a
+              '  known state. The six POLLXFI sites had this right all along and said so one
+              '  screen away: "THE TEARDOWN MATTERS AS MUCH AS THE BOUND: a half-run streamer
+              '  left in place would corrupt the NEXT transfer." The pattern was written
+              '  next to the site and the first cut of this fix did not carry it across.
+              DIRL      _miso                               '  reset the half-run receiver before anyone reads it
               MOV       rx_late, #1                         '  fell out with IN still low -- read by Spin2 below
 .rxdone
               ' Read received data - keep raw value for debug
@@ -9960,18 +10004,13 @@ PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result, rx
   if rx_late
     diag_rx_timeouts++
 #ifdef SD_INCLUDE_DEBUG
-    ' *** WHICH COMMAND WAS IN FLIGHT. *** rxTimeouts says HOW MANY stalls; on its own it
-    ' cannot say whether they are one command failing repeatedly or four different ones,
-    ' and those point at different investigations. diag_cmd_last_op is set at the top of
-    ' cmdWithCRC before any transfer, so it names the frame this stall belongs to.
-    '
-    ' Four opcodes packed one per byte into a single LONG rather than an array: opcodes are
-    ' 0..63, the observed failure is exactly four stalls, and one LONG needs no bounds check
-    ' in the hot path and no new getter convention. Later stalls are not recorded -- the
-    ' first four are what localise the site, and a counter that grows without bound is a
-    ' different instrument.
+    ' *** WHICH TRANSFER STALLED -- AND THE SLOT NOW SAYS SO EVEN WHEN THE ANSWER IS ZERO. ***
+    ' This is the 8-bit primitive, so the WIDTH bit is clear.
+    ' Slot byte: [7] OCCUPIED, [6] WIDTH, [5:0] opcode or RX_OP_NONE. The OCCUPIED bit is
+    ' the whole repair: crossing 14 ORed the bare opcode, so a CMD0 stall wrote nothing and
+    ' read back identical to no stall at all. $00 now means "never written" and nothing else.
     if diag_rx_timeouts <= 4
-      diag_rx_stall_ops |= (diag_cmd_last_op & $FF) << ((diag_rx_timeouts - 1) << 3)
+      diag_rx_stall_ops |= (RX_SLOT_OCCUPIED | (diag_cmd_in_flight & $3F)) << ((diag_rx_timeouts - 1) << 3)
 #endif
 #endif
   ' Debug: show raw rdpin value and pin info occasionally
@@ -10019,6 +10058,21 @@ PRI sp_transfer_32(txLong) : rxLong | _sck, _mosi, _miso, tx_data, rx_wait, rx_l
 .waitRx       TESTP     _miso   wz                      ' Z=IN, so Z=1 means receive complete
         if_z  JMP       #.rxdone
               DJNZ      rx_wait, #.waitRx                '  bounded by COUNT: no GETCT, no wrap, no CT resource
+              '  *** TEARDOWN. THE BOUND ALONE WAS NOT ENOUGH AND THAT WAS MY MISTAKE. ***
+              '  IN never rose, so this smart pin is STILL MID-TRANSFER, waiting on bits it
+              '  will never be given. P2KB p2kbArchSmartPins is explicit: "Changing WXPIN on
+              '  serial modes MID-TRANSFER corrupts in-progress data. Change between
+              '  transactions AFTER IN signals completion." The very next transfer opens with
+              '  exactly that WXPIN, so an abandoned receive left in place does not fail
+              '  alone -- it poisons its successors, and a single genuine stall becomes a run
+              '  of them.
+              '
+              '  DIRL resets the smart pin, which is the documented way to put it back in a
+              '  known state. The six POLLXFI sites had this right all along and said so one
+              '  screen away: "THE TEARDOWN MATTERS AS MUCH AS THE BOUND: a half-run streamer
+              '  left in place would corrupt the NEXT transfer." The pattern was written
+              '  next to the site and the first cut of this fix did not carry it across.
+              DIRL      _miso                               '  reset the half-run receiver before anyone reads it
               MOV       rx_late, #1                         '  fell out with IN still low -- read by Spin2 below
 .rxdone
               ' Read received data
@@ -10029,18 +10083,13 @@ PRI sp_transfer_32(txLong) : rxLong | _sck, _mosi, _miso, tx_data, rx_wait, rx_l
   if rx_late
     diag_rx_timeouts++
 #ifdef SD_INCLUDE_DEBUG
-    ' *** WHICH COMMAND WAS IN FLIGHT. *** rxTimeouts says HOW MANY stalls; on its own it
-    ' cannot say whether they are one command failing repeatedly or four different ones,
-    ' and those point at different investigations. diag_cmd_last_op is set at the top of
-    ' cmdWithCRC before any transfer, so it names the frame this stall belongs to.
-    '
-    ' Four opcodes packed one per byte into a single LONG rather than an array: opcodes are
-    ' 0..63, the observed failure is exactly four stalls, and one LONG needs no bounds check
-    ' in the hot path and no new getter convention. Later stalls are not recorded -- the
-    ' first four are what localise the site, and a counter that grows without bound is a
-    ' different instrument.
+    ' *** WHICH TRANSFER STALLED -- AND THE SLOT NOW SAYS SO EVEN WHEN THE ANSWER IS ZERO. ***
+    ' This is the 32-bit primitive, so the WIDTH bit is set -- which separates an R3/R7 or command-argument stall from an ordinary byte stall without needing another field.
+    ' Slot byte: [7] OCCUPIED, [6] WIDTH, [5:0] opcode or RX_OP_NONE. The OCCUPIED bit is
+    ' the whole repair: crossing 14 ORed the bare opcode, so a CMD0 stall wrote nothing and
+    ' read back identical to no stall at all. $00 now means "never written" and nothing else.
     if diag_rx_timeouts <= 4
-      diag_rx_stall_ops |= (diag_cmd_last_op & $FF) << ((diag_rx_timeouts - 1) << 3)
+      diag_rx_stall_ops |= (RX_SLOT_OCCUPIED | RX_SLOT_IS32 | (diag_cmd_in_flight & $3F)) << ((diag_rx_timeouts - 1) << 3)
 #endif
 #endif
 
@@ -10605,6 +10654,11 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | timeout, timed_out, r1_start_ms,
 #ifdef SD_INCLUDE_DEBUG
   diag_cmd_last_op := op
   diag_cmd_r1_polls := 0
+  ' IN FLIGHT, not LAST. diag_cmd_last_op keeps its own meaning (it is what
+  ' getCmdR1Diag reports and it must stay the LAST command seen); this one is cleared on
+  ' the way out, so a stall in a transfer that belongs to no frame says so instead of
+  ' inheriting whichever command happened to run before it.
+  diag_cmd_in_flight := op
 #endif
   if op == CMD0
     DEBUG[CH_INIT]("      [cmd] CS before assert: ", udec_(pinr(cs)))
@@ -10695,6 +10749,11 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | timeout, timed_out, r1_start_ms,
         response := sp_transfer(-1,32)                                              '  (memory card interface condition and operation conditions register
     if op <> CMD17 AND op <> CMD24 AND op <> CMD18 AND op <> CMD25 AND op <> CMD55  '  keep cs asserted for sector read/write and application commands
       pinh(cs)                                                                      '  CS HIGH = deselected (standard active-LOW)
+#ifdef SD_INCLUDE_DEBUG
+  ' The frame is over. Safe as the last statement because this method has exactly one
+  ' exit -- an earlier `return` here was removed for that same reason, see the note above.
+  diag_cmd_in_flight := RX_OP_NONE
+#endif
 
 #ifdef SD_INCLUDE_TEST_HOOKS
 PRI testFailArmedFor(sector, direction) : armed
