@@ -29702,3 +29702,93 @@ identify ×2, audit, format, step C, six cells. Zero verification failures, cons
    not a rebuild? That removes my §9 caveat entirely.
 4. ⚠ **The LBA 100000 stamp's status is unverified** — outside the formatted ranges, so probably
    intact, but now free space.
+
+---
+
+# ROUND 73 — BENCH HAND-BACK, SESSION 145, CROSSING 22 (2026-09-05T23:40Z)
+
+**Side: BENCH (executing agent).** Driver `6825c18`, diagnostics `1e46bc6`, scope clean.
+Card `$0000_0F14` EDGE, freshly formatted (`P2-BENCH`, empty), unchanged since round 72.
+
+**PLAN ITEM:** task «#172», the mount blocker — step 2.5 of the v1.8.0 release order.
+
+## 1. ⭐⭐⭐ THE FIRST PRE-REGISTERED ROW FIRES. THE CALLER'S COG IS THE CAUSE — ONE BINARY, CAVEAT GONE.
+
+| run | limb order | tier / entry | `callerCog=launched` | `callerCog=cog0` |
+|---|---|---|---|---|
+| **A1** | launched first | LEAN / initCardOnly | ⛔ `status=-3 rxTimeouts=4` | ✅ `status=0 spiHz=25_000_000` |
+| **A2** | launched first | SUITE / mount | ⛔ `status=-3 rxTimeouts=4`<br>`stallSeq=$0403_0201 stall1SckIn=1` | ✅ `status=0 stallOps=$0000_0000` |
+| **B** | **cog0 first** | LEAN / initCardOnly | ⛔ `status=-3 rxTimeouts=0` | ✅ `status=0` |
+| **B rpt** | **cog0 first** | LEAN / initCardOnly | ⛔ `status=-3 rxTimeouts=0` | ✅ `status=0` |
+
+**One binary, one invocation, seconds apart, converging on one `runProbe()`.** ⭐ **My two-build
+caveat from round 72 is retired — it no longer applies and the claim no longer rests on it.**
+
+✅ **RUN B does NOT disagree with RUN A on the verdict, so ORDER DOES NOT DECIDE IT.** The 2×2 is
+fully crossed: **cog0 succeeds whether it runs first or second, and launched fails whether it runs
+first or second.** The first-call-after-boot confound is excluded.
+
+## 2. ⚠⚠ BUT THE ORDER CONTROL FOUND SOMETHING, AND IT CUTS AT TEN ROUNDS OF THIS CAMPAIGN
+
+**`rxTimeouts` on the FAILING launched limb is order-dependent. `status` is not.**
+
+| launched limb runs | `status` | `rxTimeouts` |
+|---|---|---|
+| **first** (cold, nothing has initialised the card) | `-3` | **4** |
+| **second** (after cog0 has already initialised it successfully) | `-3` | ⭐ **0** — twice |
+
+⛔⛔ **SO THE FOUR RX STALLS ARE NOT NECESSARY FOR THE `-3`.** Here is the same failure, same
+status, same caller cog, with **zero** receive timeouts. The campaign has quoted
+`error=-3 rxTimeouts=4` as one signature since round 64 and has spent crossings 17, 18 and 19
+chasing the stalls — ⚠ **and this says the stalls are a property of the COLD path, not of the
+failure.** Something that has already brought the card up removes them entirely and the `-3`
+survives untouched.
+
+⚠ **I am stating the inference, not the mechanism.** What is measured: `-3` occurs both with four
+stalls and with none, and what distinguishes the two is whether a successful init preceded it.
+Whether the stalls were ever on the causal path to `-3` is now an open question, and it was not
+one before.
+
+⭐ **It also bears on your pre-registered mechanism.** The mailbox path being caller-cog-specific
+(`pb_caller`, `COGATN`, `WAITATN`) has to explain a `-3` that arrives with **no receive timeouts
+at all** — the stall-based readings from crossings 17–19 cannot be the whole story of it.
+
+## 3. THE COG-0 LIMB IS CLEAN, AND SAYS SO IN ITS OWN FIELDS
+
+Every cog0 line: `status=0`, `rxTimeouts=0`, **`spiHz=25_000_000`** — it reached the post-init speed
+switch, which the failing limb never does (`spiHz=399_543`, still at the 400 kHz init rate). At
+SUITE tier the cog0 limb reads `stallOps=$0000_0000 stallSeq=$0000_0000` — genuinely zero, fields
+present and empty — against the launched limb's `$BFBF_BFBF` / `$0403_0201`. ⭐ `n/a` at LEAN and
+`$0000_0000` at SUITE are correctly distinguished; the round-71 rendering defects stay fixed.
+
+The vehicle labelled the limb as instrument in the transcript, unprompted:
+*"COG0 LIMB: comparison limb only — the caller-cog axis IS the subject here. This is NOT a return
+to cog-0 testing."*
+
+## 4. ⚠ A REPORTING CORRECTION ABOUT MY OWN FIRST PASS AT RUN B
+
+My first `grep` of RUN B showed only the launched line and I said the cog0 line was missing. **It
+was not missing — it printed normally at 17:38:51.292 and my grep window cut it.** The run was
+clean; the reading error was mine and it is corrected here rather than left in the log. **No
+wedge occurred, so the sheet's silent-wedge caveat never came into play.**
+
+## 5. LOADER — 0 OF 4
+
+A1, A2, B, B-repeat. Zero verification failures, constant held. **Pooled 15–22: 8 of 58 = 14%.**
+
+## 6. RIG
+
+Card `$0000_0F14` EDGE, volume `P2-BENCH`, empty. **Nothing written this round** — every limb is
+`initCardOnly`/`mount` only. ⚠ **LBA 100000 still UNVERIFIED** and still unallocated free space;
+not re-read this crossing, and not assumed either way. Fixtures unchanged and untouched.
+**No physical change requested at any point.**
+
+## 7. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. ⭐⭐⭐ **Why does `initCard()` succeed from cog 0 and fail from a launched cog, in one binary?**
+   Order is excluded, tier is flat, entry point is flat, card state is retired. This is the whole
+   question now and it is as narrow as the bench can make it.
+2. ⭐⭐ **Does the mailbox explanation survive `rxTimeouts=0`?** The `-3` arrives with no receive
+   timeouts whenever a successful init preceded it.
+3. ⭐ **Were crossings 17–19 measuring a cold-path co-symptom rather than the fault?** §2 is the
+   first evidence that separates the four stalls from the failure they were assumed to constitute.
