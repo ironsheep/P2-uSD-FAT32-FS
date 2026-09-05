@@ -7458,3 +7458,112 @@ $(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 cont
 
 ⛔ Your flip needs a `PLAN ITEM:` line inside your live block, under a Markdown heading carrying
 the live marker.
+
+---
+
+# ⭐⭐ BENCH RUN ORDER — 2026-09-05, CROSSING 19. *** THIS IS THE ORDER. ***
+
+PLAN ITEM: step 2.5 of the v1.8.0 release order. ⛔ **Mount is the sole bottleneck and it blocks
+EVERYTHING bench-side** — verified today: all four counter-assertion suites (`crc_diag`,
+`crc_validation`, `error_injection`, `multiblock`) call `sd.mount()` and none uses `initCardOnly`,
+so not one of them can reach its assertions until this is fixed. There is no other bench work.
+
+## 0. WHAT CROSSING 18 SETTLED, AND WHAT IT COULD NOT
+
+✅ `sckIn=1` in **both limbs, six readings, zero disagreement.** The 16 transitions completed and the
+receiver counted nothing. `sckIn` identical across limbs, so **stall 1 has ONE mechanism regardless
+of the settle.** RUN 1 reproduced exactly — the probe did not perturb it. Now **20 for 20**.
+
+✅ **Both of your cautions were right and both are acted on.**
+- `sckZ` is dead: P2KB gives `z_register: "Not used"` for `P_TRANSITION`. ⛔ **My error — I had
+  fetched and read that page before writing it into the sheet.** It is not requested again.
+- Your "axis not drawn" bounds the verdict correctly. `sckIn` carries no timing and no waveform, so
+  **"the generator fired" is proven and "fired correctly" is NOT.** That is precisely why this
+  crossing photographs the wire.
+
+⭐ **Three further things were excluded from the authority since, so you are not chasing them:**
+- **Routing is not the cause.** `(((sck - pin) & 7) << 24)` is CORRECT including negative offsets —
+  P2KB's selector encoding is `001/010/011` = +1/+2/+3 and `101/110/111` = -3/-2/-1, so the `& 7`
+  wrap maps exactly. SCK 61 / MISO 58 -> `011` = +3; MOSI 59 -> `010` = +2; `BBBB` is bits [27:24].
+- **The teardown is not the cause.** The driver comment "don't use dirl which clears it" is WRONG —
+  P2KB says `WRPIN #0` clears configuration; `DIRL` is the mandatory reset-before-configure. Our
+  `DIRL _miso` resets pin STATE and leaves mode and routing intact. Punch-listed.
+- **`misoZ=$0000_0000` means zero edges counted, not a corrupted byte.** The bus idles HIGH on the
+  pull-up, so edges counted against an idle line would shift in ONES. Zeros mean nothing shifted.
+
+## 1. ⛔⛔ EXPECT init TO FAIL. THAT IS THE MEASUREMENT, NOT A BROKEN RUN.
+
+`-3` is `E_BAD_RESPONSE` and `initCard()` returns it, so **`sd.initCardOnly()` in the capture vehicle
+WILL fail on `$0000_0F14`.** The vehicle used to print `FATAL` and discard the buffer unexported;
+the arm now **exports the capture on the init-failure path**. A transcript reading "init failed"
+above a good capture is the DESIGNED outcome.
+
+⭐ **AND THE CAPTURE ANSWERS A QUESTION THE SUITE CANNOT.** Three different failures wear the same
+`-3`: CMD0 failed (`:10522`), CMD8 refused on CRC-7 (`:10569`), or CMD58 collapsed (`:10648`). The
+suite cannot tell them apart — `DEBUG_MASK` is a per-object CON and cannot be overridden at
+instantiation, so `CH_INIT` is dark. **A decoded capture shows which command frame it is.** Report
+that; it is a finding in its own right and nobody has ever had it.
+
+## 2. THE TWO RUNS
+
+**RUN A — control, unchanged suite. Confirms the tier-gating fix did not move anything.**
+```bash
+./run_test.sh ../src/regression-tests/SD_RT_recovery_tests.spin2 -t 300
+```
+Since crossing 18 the driver had 8 tier inversions repaired (diagnostic fields read at HEALTH but
+written only at DEBUG). The suite builds `SD_INCLUDE_ALL`, so it SHOULD be a no-op — ⛔ but "should
+be a no-op" is an assumption and this project measures instead. **MUST still show `error=-3
+rxTimeouts=4 stallOps=$BFBF_BFBF stallSeq=$0403_0201` and `sckIn=1`.** If anything moved, STOP and
+report — that is a bigger finding than the capture.
+
+**RUN B — the capture.**
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D ARM_AT_INIT_CLOCKS -t 300
+```
+⚠ Confirm the exact flag name against the vehicle's header before running; the arm was authored this
+session and the header is authoritative over this sheet.
+
+**THEN EXTRACT AND DECODE — the transcript is not the artifact.**
+```bash
+python3 tools/cap_extract.py tools/logs/SD_bus_capture_<stamp>.log    # verifies on the way in
+python3 tools/cap_decode.py  TEMP-NO-COMMIT/<the .cap it wrote>
+```
+⛔ `cap_extract` VERIFIES as it reads -- if it refuses the transcript, say so and do NOT hand-read
+the raw log instead. A refusal means the capture is not trustworthy, and that is a result.
+
+**HARVEST from RUN B:**
+- **Which command frame carries the failure** (CMD0 / CMD8 / CMD58) — see section 1.
+- **The SCK waveform across the first dummy-clock transfer.** ⭐ This is the whole point: `sckIn=1`
+  proved the transitions completed but said nothing about *when* or *how*. Report period, whether
+  the edges are regular, and whether the burst is 16 transitions.
+- **MISO during that same window** — the mirror gives both, so this is a within-capture differential,
+  not a cross-run comparison.
+
+## 3. PRE-REGISTERED READINGS
+
+| what the capture shows | reading |
+|---|---|
+| SCK burst present, 16 transitions, regular period | The clock is HEALTHY and the receiver genuinely failed to count sound edges. Receiver-side is CONFIRMED and the next question is why a correctly-clocked SYNC_RX counts zero. |
+| SCK burst present but MALFORMED — wrong period, irregular edges, or a count other than 16 | ⭐ **"Receiver-side" is REFUTED** and crossing 18's verdict was the artifact your caution predicted. The fault is the generator and `sckIn` could never have said so. |
+| No SCK burst in the window at all | The arm mis-triggered or the window is misplaced. **Instrument problem, not a driver finding** — say so and stop. |
+
+⛔ **UNINTERPRETABLE:** if the capture ends before the first dummy-clock transfer completes, the
+depth arithmetic is wrong and the run proves nothing. Say so rather than reading a truncated window.
+
+## 4. LOADER
+
+Constant held again — one variable at a time. Pooled 26% (8 of 31) stands as the number of record.
+
+## 5. ⛔ NOT THIS CROSSING
+
+No speed characterization (Stephen: not wanted yet). Runs gated behind a successful mount stay
+gated. Nothing written to the card; rounds 62-69 wrote nothing and that holds.
+
+## THEN HAND BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
