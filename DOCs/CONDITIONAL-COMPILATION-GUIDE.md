@@ -138,6 +138,23 @@ SD_INCLUDE_SPEED_REQUIRES_SD_INCLUDE_REGISTERS
 instrument build is a superset of a diagnostic one: the knobs are only useful next to the
 getters that read back what they did. It **is** included by `SD_INCLUDE_ALL`.
 
+⛔ **Because the implications run one way only, a field's WRITE sites must be gated at or
+below the tier of its lowest-tier READER.** `SD_INCLUDE_DEBUG` implies `SD_INCLUDE_HEALTH`
+and not the reverse, so a getter gated at HEALTH whose backing field is written only under
+DEBUG still compiles in a HEALTH-only build — with every writer gone. It then returns the
+zero-initialised DAT value, and for a diagnostic that zero is a *plausible reading*, not an
+obvious null. HEALTH-only is a shipping configuration, so this reaches users. Run
+`tools/check_gate_tiers.sh` to detect it; the check derives the implication graph from the
+driver's own preprocessor block and cross-checks it against this document.
+
+The rule has one carve-out, and it is about the CODE PATH rather than the flag: a write whose
+**enclosing method is itself gated** above the reader is fine, because in the reader's build
+that method does not exist and there is nothing for it to record. `diag_crc_matches` is the
+example — incremented at HEALTH in the normal read paths, and again inside `readSectorSlow`,
+a `PRI` that lives entirely behind `#ifdef SD_INCLUDE_DEBUG`. A HEALTH build has no slow-read
+path, so the HEALTH getter still returns a complete count. Contrast `getWriteDiag`, whose
+DEBUG-gated writes sit inside `writeSector` — an ungated method every build runs.
+
 `SD_INCLUDE_ASYNC` is independent — it can be enabled alongside any other flags or alone. It **is** included by `SD_INCLUDE_ALL`.
 
 `SD_INCLUDE_DEFRAG` is independent — it can be enabled alongside any other flags or alone. It **is** included by `SD_INCLUDE_ALL`.
