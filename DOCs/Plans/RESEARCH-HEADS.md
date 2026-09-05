@@ -16,6 +16,9 @@ the run sheet's step 4.
 ⚠ **H1 status corrected 2026-08-27, per `FOUR-WIRE-BUS-DECODER-SPRINT-PLAN.md` §4/§0 Q2 (Stephen,
 2026-08-26): the startup wedge is CLOSED, not "remaining: step 4."** See the H1 section below.
 
+⚠ **H3 update 2026-09-05:** the `SD_speed_characterize` build-provenance defect this head names as
+its worst-case example (task #168) has landed a fix — CATALOG/OVERSPEED arm split. See H3.
+
 **Round 11 run sheet:** `DOCs/Plans/SOCKET-SHMOO-RUN-BRIEF.md`, section ROUND 11.
 Card selection is coordinated there — 11b and 11c are meaningless on a card that
 cannot negotiate high speed, so they run only on the Lexar Red, Samsung EVO and
@@ -490,6 +493,23 @@ the phase window that sets the burst's alignment"*. Tracked at task #168 and pun
 comparing phase cells R2/R3/R10 across the two builds.
 
 Detail and evidence: `DOCs/Research/SD-EDGE-MEASUREMENT-RECORD.md` §4; repair tracked as task #168.
+
+#### 🔑 RESOLVED 2026-09-05: `SD_speed_characterize` split into CATALOG and OVERSPEED arms (task #168)
+
+The instrument this head names above as the worst offender now ships two arms instead of one.
+The CATALOG arm exports neither `SD_INCLUDE_DEBUG` nor `SD_INCLUDE_INSTRUMENT`; the OVERSPEED arm
+still needs the guard-lift (`debugSetOverspeedAllowed()`) and so still carries the thirteen
+statements in its timed window. Measured build-size difference: **46,049 bytes (CATALOG) vs 48,299
+bytes (OVERSPEED)** — the cost the ⭐⭐ finding above only asserted is now a measured number.
+`CATALOG-ROW` output carries a new `arm=` field, and `harvest_catalog.sh` labels a row with no
+`arm=` as **UNKNOWN**, never CATALOG, so a future capture cannot drift back into the mixed-build
+state without being caught by the harvester itself.
+
+This answers "would this figure change if `SD_INCLUDE_DEBUG` were off?" for `SD_speed_characterize`
+specifically: run 16c through the CATALOG arm and the answer is no, by construction. ⚠ **The
+parallel exposure is unchanged by this fix and remains open** — `SD_tx_phase_shmoo`,
+`SD_hs_align_sweep` and `SD_phase_sweep_test` (the phase-pad/`align_delay` sweeps, tracked at punch
+(u)) still export `SD_INCLUDE_ALL` and still measure inside the same gated window.
 
 ### Container work — DONE 2026-08-19
 
