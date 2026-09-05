@@ -7711,3 +7711,106 @@ Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and e
 $(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
 ~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
 ```
+
+---
+
+# ⭐⭐ BENCH RUN ORDER — 2026-09-05, CROSSING 21. *** THIS IS THE ORDER. ***
+
+PLAN ITEM: task «#172», the mount blocker — step 2.5 of the v1.8.0 release order. Every filesystem
+suite calls `mount()`; nine are gated behind it.
+
+## 0. ⛔ TWO OF MY CONCLUSIONS FROM ROUND 71 ARE WITHDRAWN, AND ONE OF YOUR OBSERVATIONS WITH THEM
+
+**The bisect vehicle ran everything on Cog 0.** That violates an agreed project shape — Cog 0 is the
+observer, it stays shallow, it touches no SD hardware, and all testing runs on a launched cog.
+`SD_RT_recovery_tests.spin2:127` states it outright.
+
+⛔ So: **"flag tier and entry point are eliminated by measurement" is NOT ESTABLISHED.** Six
+`status=0` cells from a wrong-shaped vehicle may mean nothing more than *"Cog 0 does not fail."*
+
+⛔ And **the cog0-vs-launched-cog difference you spotted is not a lead** — it is a deviation I
+introduced and you correctly reported back. You did the right thing with it; the fault is upstream.
+
+✅ **What survives, because it does not depend on the vehicle's shape:** the CARD and its FILESYSTEM
+are eliminated. The bisect vehicle mounted that card **fourteen seconds** before the suite failed, so
+a corrupt volume would have failed both. Verified from the log timestamps, not relayed.
+
+The vehicle is rebuilt in the agreed shape: guarded stack, guard long immediately after it,
+`cogspin(NEWCOG, ...)`, `observeSuiteCog`, `END_SESSION` from the observer only. Round 71's two
+reporting defects are fixed — the `-1` sentinel no longer prints as `4_294_967_295`.
+
+⚠ `mailboxWatchPtr()` is gated behind `SD_INCLUDE_MAILBOX_CHECK`, which only `TIER_SUITE` exports.
+The line reports `mailboxWatch=yes|no`; **at the lean tiers a WAITATN wedge surfaces as a probe-cog
+timeout without naming cog or command.** No substitute was invented.
+
+## 1. ⭐ THE FORMAT GOES FIRST — Stephen's call, and it is the cheapest thing on the list
+
+*"Is there any reason your next run shouldn't include a format? Just to get the symptoms out of our
+path?"* **No reason. It goes first.** The card has not been formatted since 2026-09-03, ten rounds
+ago, and that format's own audit reported **`Errors: 0, Repairs needed: 1`** — FSInfo free count
+wrong by 3 — followed by *"Nothing was repaired."* That discrepancy has been riding along ever since.
+
+⭐ Round 71 already eliminated card state by measurement, so this is very unlikely to change the
+outcome — **which is exactly why it is worth doing.** A variable that is logically excluded still
+costs attention every time someone asks about it. Clearing it physically retires the question.
+
+⛔ **Audit BEFORE the format, and it is not optional.** If the format *does* change the outcome, the
+pre-format state is the only thing that could explain why — and after the format it is gone forever.
+
+## 2. THE SEQUENCE
+
+**A — record the pre-format state.**
+```bash
+cd tools
+./run_test.sh ../src/UTILS/SD_FAT32_audit.spin2 -t 300
+```
+Report `Errors:` / `Repairs needed:` / `Dirs:` / `Files:` and anything it names. ⚠ Audit only — do
+**not** run fsck; repairing changes the state we are recording.
+
+**B — format.**
+```bash
+./run_test.sh ../src/UTILS/SD_format_card.spin2 -t 300
+```
+⭐ `$0000_0F14` is formattable. The never-format card is `$0000_0E2F` and is not in this socket.
+
+**C — the discriminator, and it may end the whole investigation.**
+```bash
+./run_test.sh ../src/regression-tests/SD_RT_recovery_tests.spin2 -t 300
+```
+| result | reading |
+|---|---|
+| **Still fails `-3 rxTimeouts=4 stallSeq=$0403_0201`** | Card state is retired for good. Proceed to D. **This is what I expect.** |
+| ⭐⭐ **PASSES** | The blocker was card state after all, round 71's elimination was wrong, and **STOP — do not run D.** Report it; that is the finding and the campaign changes shape. |
+
+**D — only if C still fails: the six cells, in the corrected shape.**
+```bash
+./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_LEAN               -t 180
+./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_LEAN  -D ENTRY_MOUNT -t 180
+./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_ALL                -t 180
+./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_ALL   -D ENTRY_MOUNT -t 180
+./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_SUITE              -t 180
+./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_SUITE -D ENTRY_MOUNT -t 180
+```
+⚠ `-t 180`, not the default: the observer's own limit is `SUITE_TIMEOUT_MS = 600_000`, so a wedged
+cell at a short timeout loses the observer's report — the very thing the shape exists to produce.
+
+`grep TIERBISECT` each log. ⭐ **`TIER_SUITE + ENTRY_MOUNT` is the control and it must reproduce
+`-3`.** In round 71 it did not, which is why that grid was unreadable. If it still refuses to fail
+in the corrected shape, **STOP again** — and that is a real finding, because it would mean two
+top-level files with identical flags, identical entry point and identical cog shape still disagree.
+
+⭐ `n/a` is not `0`, and `tier=LEAN-DEFAULTED` means no `-D` reached the compiler — do not file such
+a cell.
+
+## 3. ⛔ NOT THIS CROSSING
+
+No capture arm. No speed characterization. No fsck (it would repair what step A records).
+
+## THEN HAND BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
