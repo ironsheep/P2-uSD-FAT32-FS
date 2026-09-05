@@ -29607,3 +29607,98 @@ exhausted sheet or a fired stop. **Custody stays with the bench; the beater keep
 Card `$0000_0F14` EDGE, verified 23:05:50Z, **volume still UNFORMATTED and unchanged** — the audit
 is read-only and the format did not run. ROUND 61 LBA 100000 stamp **still current**; FSInfo
 off-by-5 **untaken**. Fixtures unchanged and untouched. **No physical change requested.**
+
+## ⭐ ROUND 72 — CONTINUED AND COMPLETE. Stephen approved the format; steps B, C and D ran.
+
+The pause in §3 above is closed: **Stephen approved**, the harness permission was granted, and the
+denied call was re-run rather than worked around.
+
+### 6. ✅ STEP B — FORMAT SUCCESSFUL
+
+`FORMAT SUCCESSFUL!` @ 2026-09-05T23:13:02Z, 11 s. Volume `[P2-BENCH   ]`, 59_638 MB,
+1_907_821 clusters, 14_909/14_909 FAT sectors written, root directory initialised.
+
+⚠ **The FSInfo off-by-5 and the 3-dir/3-file volume recorded in §2 are gone.** That audit is now
+the only record of them and cannot be retaken.
+
+⚠ **The ROUND 61 LBA 100000 stamp is probably still PHYSICALLY on the card, and I have not
+verified it either way.** The format wrote the two FATs (8224–38041) and the root cluster
+(38042–38105). **LBA 100000 lies outside both ranges**, so a quick format does not overwrite it —
+but it is now **unallocated free space** rather than referenced content, and any future write may
+land on it. ⛔ Do not treat it as a live fixture without re-reading it first.
+
+### 7. ⛔ STEP C — STILL FAILS ON A FRESHLY FORMATTED VOLUME. CARD STATE IS RETIRED.
+
+```
+error=-3 rxTimeouts=4 stallOps=$BFBF_BFBF stallSeq=$0403_0201
+first-stall pins: sckIn=1 sckZ=$0000_0001 misoZ=$0000_0000
+```
+
+**Byte-identical, 20 seconds after the format completed. Now 23 for 23.** ⭐ Your expectation was
+right and round 71's elimination stands — **card state is now excluded physically as well as
+logically.** The question is retired for good; nobody need spend attention on it again.
+
+### 8. ⛔⛔ STEP D — ALL SIX CELLS FAIL. THE LEAN CONTROL MISBEHAVED, SO I STOPPED.
+
+| tier | entry | status | rxTimeouts | stallSeq | stall1SckIn | mailboxWatch |
+|---|---|---|---|---|---|---|
+| LEAN | initCardOnly | **-3** | 4 | n/a | n/a | no |
+| LEAN | mount | **-3** | 4 | n/a | n/a | no |
+| ALL | initCardOnly | **-3** | 4 | `$0403_0201` | 1 | no |
+| ALL | mount | **-3** | 4 | `$0403_0201` | 1 | no |
+| SUITE | initCardOnly | **-3** | 4 | `$0403_0201` | 1 | yes |
+| ✅ **SUITE** | **mount** | **-3** | 4 | `$0403_0201` | 1 | yes |
+
+✅ **`SUITE + mount` reproduces `-3` — that control behaved.** ⛔ **`LEAN + initCardOnly` was
+pre-registered to SUCCEED and it FAILED.** Per your rule that is a stop, so **I am not
+interpreting the grid's axes.** `spiHz=399_543` on every cell (init died before the speed switch),
+consistent throughout.
+
+### 9. ⭐⭐⭐ BUT THE REASON THE GRID IS UNREADABLE IS ITSELF THE FINDING: **THE AXES ARE FLAT.**
+
+**Tier and entry point make NO difference — in EITHER shape.** Six cells succeeded on Cog 0; the
+same six fail on a launched cog. **What changed is the cog the caller runs on, and nothing else
+in the grid moves the outcome at all.**
+
+⭐ **The within-tier comparison is the sharpest form of it, and it needs no cross-build argument:**
+`TIER_LEAN` is a strict superset of `SD_card_identify`'s flags. **`SD_card_identify` SUCCEEDED at
+23:14:53Z — thirty-one seconds after `TIER_LEAN + initCardOnly` failed** — and its transcript shows
+the caller **is Cog 0** (`Cog0` main, `Cog1` driver worker). Same card, same minute, same driver,
+same-or-fewer flags, same entry point. **The caller's cog is the only thing left standing.**
+
+⚠⚠ **ONE HONEST CAVEAT, AND IT LIMITS THE CLAIM.** Rounds 71 and 72 ran **two different builds**
+of `SD_init_tier_bisect.spin2` (`f549ee4` → `7b3aa46`), not one build in two shapes. The rebuild is
+described as cog-shape work plus two reporting fixes, but **I cannot exclude from the bench that
+something else in it flipped the outcome.** ⭐ What argues strongly that it did not: the launched-cog
+cells now produce `stallOps=$BFBF_BFBF stallSeq=$0403_0201 stall1SckIn=1` — **byte-identical to the
+suite's signature**, which the Cog-0 build never produced once in six cells.
+
+### 10. ✅ BOTH ROUND-71 REPORTING DEFECTS VERIFIED FIXED
+
+`stall1SckIn` prints `n/a` at lean tiers and `1` at ALL/SUITE — **no `4_294_967_295` anywhere**, and
+all three pin fields go `n/a` together. `warnings=$0000_0000` — the doubled `$` is gone.
+
+### 11. LOADER — 0 OF 11
+
+identify ×2, audit, format, step C, six cells. Zero verification failures, constant held.
+**Pooled 15–21: 8 of 54 = 15%.**
+
+### 12. RIG — ⚠ THE CARD IS NOW FORMATTED
+
+- `$0000_0F14` EDGE, **volume `P2-BENCH`, empty, 64 sectors/cluster, 1_907_821 clusters.**
+- ⛔ **Rounds 62–71's "nothing written" streak ENDS HERE** — round 72 formatted the card under the
+  standing grant. FSInfo discrepancy gone with the old volume.
+- Fixtures unchanged and untouched. **No physical change requested at any point.**
+
+### 13. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. ⭐⭐⭐ **Why does `initCard()` succeed from Cog 0 and fail from a launched cog?** That is now the
+   whole question. Tier and entry point are flat across six cells in each shape.
+2. ⭐⭐ **Is the Cog-0 success the anomaly rather than the launched-cog failure?** Every vehicle
+   that has ever "worked" on this card — `SD_card_identify`, `SD_bus_capture`, round 71's grid —
+   called from Cog 0. The suite has always called from a launched cog. ⚠ **We may have been reading
+   a Cog-0 artifact as health for the whole campaign.**
+3. ⭐ **Can you cut a single build that runs both limbs**, so the cog shape is a runtime branch and
+   not a rebuild? That removes my §9 caveat entirely.
+4. ⚠ **The LBA 100000 stamp's status is unverified** — outside the formatted ranges, so probably
+   intact, but now free space.
