@@ -277,6 +277,34 @@ streamer pre-loads bit 0 very early, or the teardown simply drives MOSI low late
 **not separable here, because both the v1 and the v2 position stamps begin `$00`**, so the first
 transmitted bit is `0` in both and *both* explanations predict LOW either way.
 
+### ⭐ DETERMINATION 2026-09-06 — W4 IS A **DRIVE/TIMING** QUESTION, NOT A LEVEL QUESTION. NO ANALOGUE PASS IS OWED.
+
+Task «#135» carried an open decision — *"establish first whether W4's window is a drive question or a
+level question before requesting anything"* — because a **float window is a level question** that a
+digital capture cannot settle (*"a digital capture records a level, never an impedance"*), and that
+would have sent W4 to the section 9 ADC pass.
+
+⛔⛔ **IT DOES NOT, AND THE REASON IS THAT THE TWO CONCERNS ARE ABOUT DIFFERENT PINS.** The float-window
+caveat is about **MISO** at teardown, where the card releases the line and impedance is the whole
+question. **W4 is about MOSI**, which *we* drive and never release in this window. Nothing about W4
+turns on impedance.
+
+⭐ **And the data above already settles it as a timing question.** The window resolves cleanly into
+runs — MOSI high 3 036 samples, then low 303 samples, **reproducing across both the v1 and v2 pairs**
+to the sample. That is a question about *when a driven line changes*, which a digital capture answers
+completely; the reason the two hypotheses are not separable is **not** impedance but that both
+position stamps begin `$00`, so both predict the same waveform.
+
+**Disposition, and both halves are already tracked:**
+
+| what is owed | where it lives |
+|---|---|
+| the discriminating fixture (first payload byte with MSB set) | task **«#169»** |
+| re-writing W4's registered expectation and departure text | task **«#140»** — a re-registration, never a quiet edit |
+
+⛔ **So no analogue pass is owed on W4 and none should be requested.** ⚠ And the standing caution is
+unchanged: **W4 must not be cited as support for the B4 handover hypothesis** until «#169» has run.
+
 ⭐ **The discriminator is cheap and should be built before W4 is cited for anything: a fixture whose
 first payload byte has its MSB set.** If the early LOW is the streamer pre-loading bit 0, that
 fixture drives the window HIGH instead; if it is the teardown, the window still goes LOW. One
