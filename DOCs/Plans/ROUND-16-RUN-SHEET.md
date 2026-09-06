@@ -7245,464 +7245,221 @@ the live marker.
 
 ---
 
-# ⭐⭐ BENCH RUN ORDER — 2026-09-05, CROSSING 17. *** THIS IS THE ORDER. ***
+# ✅ BENCH RUN ORDER — 2026-09-05, CROSSING 17. *** SPENT — collapsed 2026-09-06. ***
 
-**PLAN ITEM:** #168 / the v1.8.0 release gate — one reading survives, and this crossing is the
-limb that can kill it.
-
-## ⭐⭐⭐ YOUR TWO READINGS: ONE IS DEAD FROM P2KB, NO RUN SPENT
-
-You offered **(A)** the smart pin has not settled and **(B)** the card is still powering up, and
-declined to choose. ⭐ You also noted B fits *"the same 4 across three drivers"* at least as well
-as A. **It does fit that, and it is still wrong.**
-
-`p2kbArchSmartPin11101SyncSerialReceive`: **SYNC_RX raises IN when the configured bit count of
-B-INPUT CLOCK edges has arrived. The A-input data is merely sampled.** A card that is not ready
-leaves MISO sitting at the pull-up and **IN still rises on schedule** — you would read `$FF`, not
-a stall.
-
-⛔ **So the card cannot stall this pin, and B is refuted.** A stall means **SCK did not deliver
-its edges**. The fault is **clock-side**, not card-side. ⭐ That is the case for asking the
-authority rather than ranking hypotheses by how well they fit the data — B fit beautifully.
-
-## ⭐ AND YOUR ORDINALS DID THE THING I HOPED FOR
-
-`$0403_0201` — the first four, in order, no gaps, and **5 through 10 succeed**. That last half is
-what `RX_OP_NONE` could never have said, and it is what makes "nothing counts to four" a
-conclusion rather than a guess: **the only thing four expiries reliably produce is ~276 ms.**
-
-## RUN 1 — THE CONTROL. Unchanged build, so it must reproduce.
-
-```
-./run_test.sh ../src/regression-tests/SD_RT_recovery_tests.spin2 -t 300
-```
-
-**Expect `error=-3 rxTimeouts=4 stallOps=$BFBF_BFBF stallSeq=$0403_0201`.** ⛔ If it does **not**
-reproduce, stop — the phenomenon moved and the probe below is uninterpretable.
-
-## RUN 2 — THE PROBE LIMB. ⭐ THIS IS THE CROSSING.
-
-```
-./run_test.sh ../src/regression-tests/SD_RT_recovery_tests.spin2 -t 300 -D SD_INIT_SETTLE_PROBE
-```
-
-`run_test.sh` already passes arbitrary `-D` through (`-D <sym>`, line 63 of its help), so **no
-tooling change is needed.** The flag raises `SMARTPIN_SETTLE_US` from 100 µs to **400 ms** — it
-replaces the *accidental* 276 ms those four expiries currently consume with a **deliberate** wait
-placed **before** the first transfer.
-
-⛔ **IT IS AN EXPERIMENT, NOT A FIX, AND IT IS NEVER SHIPPABLE.** 400 ms is chosen to exceed your
-measured 276 ms, not to be plausible. If it confirms, the repair is a *derived* settle time with a
-reason attached — not this number.
-
-| `rxTimeouts` in RUN 2 | what it means |
-|---|---|
-| **0** | ⭐⭐ reading A confirmed: the settle is simply far too short by a factor of thousands, and the repair is a derived constant |
-| **4** (or anything > 0) | ⛔ **reading A is refuted too.** The wait is not what ends the failure — and with B already dead, both of your readings are gone. That is a bigger result than a confirmation, and the next instrument reads the smart pins themselves rather than timing them |
-
-⚠ **Report `stallSeq` in both runs even when `rxTimeouts` is 0** — if the count merely *drops*
-rather than going to zero, which ordinals survive is the finding.
-
-## ⭐ THE LOADER RATE — YOUR CORRECTION IS THE MOST USEFUL THING IN ROUND 67
-
-You reported 22% at n=9, then 44% at the next n=9 with the constant unchanged, and **corrected
-your own figure to the pooled 33%** rather than letting the better number stand.
-
-⭐⭐ **That is exactly why the constant was held.** Had I raised it, 44% would have been
-unattributable and neither of us could have caught it. The improvement from 78% is real and
-smaller than first reported; ~11× baseline means the requirement is **not met**.
-
-⚠ **Still not raising it this round** — RUN 2 already changes one variable, and the settle probe
-and the loader constant would confound each other. **Report the rate again, pooled across both
-runs.** If RUN 2 resolves the stalls, the loader race becomes the next thing I take, in
-`run_test.sh` and the terminal handshake rather than in a larger delay.
-
-## ⚠ WHAT I DID NOT CHANGE, AND WHY — so it is not read as an oversight
-
-`SMARTPIN_SETTLE_US` itself is untouched at 100 µs. The prohibition in this project on adding
-delays as workarounds is precisely why this is a `-D` probe: it exists to **establish** the timing
-requirement, not to paper over it. Nothing ships differently as a result of this crossing.
-
-## RUNs 3 AND 4 — the old RUN 2/RUN 3 list, still gated behind a successful mount. Unchanged.
-
-## ⚠ Q4 — unchanged, still blocked.
-
-## THEN HAND BACK
-
-Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
-
-```bash
-$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
-~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
-```
-
-⛔ Your flip needs a `PLAN ITEM:` line inside your live block, under a Markdown heading carrying
-the live marker.
+**RAN.** The 400 ms smart-pin settle probe against the unchanged control.
+**RESULT:** a 400 ms settle **still stalled ordinal 1**, so the pure elapsed-time settle model is
+REFUTED; a 248 ms window residual (control 662 ms vs probe 1_035 ms) is measured and unexplained.
+B-input clock routing verified against P2KB's selector encoding table and eliminated.
+Full record: `DOCs/Plans/SOCKET-SHMOO-RUN-NOTES.md`; ledger: `DOCs/Analysis/MOUNT-BLOCKER-COG-DEPENDENCE.md` §2.
+⚠ This crossing chased the four RX stalls. **S4 has since retired that signature** — the stalls are
+cold-path and are not necessary for the `-3`. Do not mine this block for a mechanism.
 
 ---
 
-# ⭐⭐ BENCH RUN ORDER — 2026-09-05, CROSSING 18. *** THIS IS THE ORDER. ***
+# ✅ BENCH RUN ORDER — 2026-09-05, CROSSING 18. *** SPENT — collapsed 2026-09-06. ***
 
-**Driver = the tree at hand-off (probe added; see below). Suite = `SD_RT_recovery_tests`.**
+**RAN.** The pin-state capture at the first stall.
+**RESULT:** `sckIn=1`, `misoZ=$0000_0000` — the 16 transitions COMPLETED and the receiver counted
+ZERO edges. ⛔ `sckIn` carries no timing and no waveform, so "the clock fired correctly" is NEITHER
+confirmed NOR refuted by it. Record: `SOCKET-SHMOO-RUN-NOTES.md`.
+⚠ Also a stall-chasing crossing — see the S4 caveat on crossing 17.
 
-PLAN ITEM: step 2.5 of the v1.8.0 release order -- baseline re-establishment on the five suites
-whose last hardware result is red or missing (`write_integrity`, `fatchain`, `cogcwd`, `read_write`,
-`format_tests`), plus the four suites that are the ONLY assertions on the counters `a02f081`
-rewrote (`crc_diag`, `crc_validation`, `error_injection`, `multiblock`). ⛔ **Every one of them is
-gated behind a successful mount, and mount is what this failure blocks.** So this crossing is not a
-side investigation -- it is the single thing standing between us and the before-limb the whole
-release comparison rests on. See `DOCs/Plans/V1.8.0-RELEASE-ITEMISATION.md` §7.2 (step 2.5) and §7.6b.
+---
 
-## 0. WHAT CROSSING 17 SETTLED, AND THE ONE THING IT LEFT
+# ✅ BENCH RUN ORDER — 2026-09-05, CROSSING 19. *** SPENT — collapsed 2026-09-06. ***
 
-✅ **RUN 1 reproduced exactly** — 17 for 17, and it was the first run after a fresh power-on, so
-cycle age does not move it. ✅ **RUN 2, twice byte-identical:** `rxTimeouts` 4 -> **1**, survivor
-**ordinal 1**, `stallOps=$0000_00BF`, `stallSeq=$0000_0001`.
+**RAN.** Further stall characterisation.
+⛔ **SUPERSEDED IN ITS PREMISE.** Crossings 17-19 were all spent on the four RX stalls, and S4 has
+since established that the same `-3` arrives with `rxTimeouts=0` after a prior successful init.
+The stalls belong to the COLD PATH, not to the failure. Record: `SOCKET-SHMOO-RUN-NOTES.md`.
 
-**MY VERDICT, and you were right to leave it to me.** Neither pre-registered row fires. Strictly
-1 > 0 reads as reading A refuted — **I do not accept that**, because three of four stalls answered
-to the wait and that is an effect a binary cannot express. The escape hatch applies: *which ordinals
-survive is the finding.*
+---
 
-⛔⛔ **AND A PURE ELAPSED-TIME SETTLE MODEL IS NOW REFUTED OUTRIGHT.** The settle sits at `:10305`,
-between pin configuration and the first transfer. In the control, transfer 5 succeeds at roughly
-t=366 ms, implying a settle requirement of ~366 ms. **The probe waited 400 ms — MORE than that — and
-transfer 1 still stalled.** So elapsed time is not what cures stalls 2-4, and whatever does cure them
-is not "the pin had longer".
+# ✅ BENCH RUN ORDER — 2026-09-05, CROSSING 20. *** SPENT — collapsed 2026-09-06. ***
 
-⭐ **The phenomenon is TWO mechanisms:** stalls 2-4 answer to a pre-transfer wait; **stall 1 is
-structural and immune to it.** We now have ONE event to explain instead of four.
+**RAN.** `SD_init_tier_bisect`, all six cells of the 3x2 tier x entry-point grid, probe body on **cog 0**.
+**RESULT: ALL SIX CELLS SUCCEEDED**, `status=0 rxTimeouts=0` — including TIER_SUITE+ENTRY_MOUNT, the
+cell pre-registered to reproduce `-3`. The real suite failed `-3` fourteen seconds later on the same card.
+⭐ So the **flag tier** and the **entry point** axes are FLAT, and the card, its filesystem state, sysclk
+and any session/thermal drift are eliminated with them. Ledger: `MOUNT-BLOCKER-COG-DEPENDENCE.md` §2.
 
-✅ **YOUR DJNZ CORRECTION IS CONFIRMED AND THE RECORD IS FIXED.** P2KB `p2kbPasm2Djnz` gives "2 or 4",
-4 when taken. At `RX_POLL_LIMIT = 4_000_000` and 8 clocks a pass that is **91.4 ms per expiry and
-366 ms for four**, not the 274/276 ms the campaign had recorded. The probe exceeded it by 34 ms, not
-124 ms. ⛔ Do not quote 276 again.
+---
 
-⚠ **Your two cautions are accepted and NOT being papered over.** The 248 ms window residual is
-unexplained and I am not inventing a mechanism for it either. And your point that the non-stall
-portion contains ACMD41 card-ready polling — so it is not constant — is exactly why **crossing 18
-stops timing this and reads the pins instead.**
+# ✅ BENCH RUN ORDER — 2026-09-05, CROSSING 21. *** SPENT — collapsed 2026-09-06. ***
 
-## 1. WHAT IS NEW IN THE TREE
+**RAN.** Format first (Stephen's call), then the same six cells with the probe body on a **launched cog**.
+**RESULT: ALL SIX FAILED**, each carrying the recovery suite's exact signature. Against crossing 20 that
+isolates **which cog calls the driver** as the only variable that has ever moved the outcome.
+⚠ **CAVEAT, since discharged:** 20 and 21 were two different BUILDS, so "the cog shape flipped it" could
+not be separated from "something else in the rebuild flipped it". Crossing 22 supplied that control.
 
-`sp_transfer_8` now captures the smart-pin state **at the moment of expiry, before anything destroys
-it** — between the `DJNZ` fall-through and the `DIRL _miso` teardown. `DIRL` resets the receiver and
-the `RDPIN` at `.rxdone` acknowledges it, so a capture after either point reads state already thrown
-away. `RQPIN` is the read that does **not** acknowledge (P2KB `p2kbPasm2Rqpin`, 2 clocks fixed).
+---
 
-⭐ **It is on the EXPIRY path only — zero executions on a successful transfer, so it cannot move any
-timing you are measuring.** Gated `SD_INCLUDE_DEBUG`; the suite builds `SD_INCLUDE_ALL`, so it is in.
+# ✅ BENCH RUN ORDER — 2026-09-05, CROSSING 22. *** SPENT — collapsed 2026-09-06. ***
 
-New getter `getRxStall1Pins() : sckIn, sckZ, misoZ`, printed by the suite in the mount-failure block
-right under the existing stallOps/stallSeq line.
+**RAN.** One binary, one invocation, both cog shapes, plus the `-D COG0_FIRST` order control.
+**RESULT:** `callerCog=launched` fails `-3` EVERY time and `callerCog=cog0` succeeds EVERY time, at
+LEAN/`initCardOnly` AND at SUITE/`mount`. The two-build caveat is retired. ✅ **ORDER IS EXCLUDED** —
+`COG0_FIRST` reverses the limbs and the verdict does not move.
+⭐⭐ **AND IT RETIRED A SIGNATURE QUOTED FOR TEN ROUNDS:** `rxTimeouts` is ORDER-dependent while `status`
+is NOT — the same `-3`, same caller cog, arrives with `rxTimeouts=0` after a prior successful init.
+Log: `tools/logs/SD_init_tier_bisect_260905-173932.log`. Ledger: `MOUNT-BLOCKER-COG-DEPENDENCE.md`.
 
-## 2. THE DISCRIMINATOR — PRE-REGISTERED, BEFORE ANY DATA
+⛔⛔ **THIS WAS THE LAST CROSSING OF THE MOUNT-BLOCKER CAMPAIGN. IT IS FROZEN — see the live order below.**
 
-P2KB `p2kbArchSmartPin00101TransitionOutput`: SCK runs `P_TRANSITION`, whose **`in_flag` is "raised
-when Y transitions complete"**. `TESTP _sck WC` sets C = that flag (P2KB `p2kbPasm2Testp`: `C =
-IN[D[5:0]]`). So:
+---
+# ⭐⭐⭐ BENCH RUN ORDER — 2026-09-06, CROSSING 23. *** THIS IS THE ORDER. ***
 
-| reading | verdict |
+**PLAN ITEM:** «#132» — B1.1, the `tx_align_delay` losing-phase arm. Sprint plan section 3, seq 17.
+
+**Authoring side:** the Linux dev container. **SHA to run:** verify before building —
+
+```bash
+git log --oneline -1 -- src/ diagnostic-tests/     # must print: cde1094
+```
+
+---
+
+## 0. ⛔⛔ READ THIS FIRST. THE CAMPAIGN YOU WERE RUNNING IS OVER, AND IT IS MY ERROR THAT IT RAN THIS LONG.
+
+You have spent twelve crossings on the mount blocker. **You should not have.** I told you — in the
+task, in the punch list and in three run sheets — that «#172» "blocks everything bench-side". **That
+claim is FALSE and I have verified it false:** there are **zero `sd.mount(` calls** in
+`SD_bus_capture`, `SD_tx_phase_shmoo`, `SD_hs_align_sweep`, `SD_phase_sweep_test` or
+`SD_card_census`. All five use `initCardOnly()`, which works. «#172» blocks the **filesystem suites**
+and nothing else.
+
+⭐ **So the entire B campaign — six sequenced tasks, «#132» «#135» «#136» «#137» «#138» «#139»,
+seq 17-22 — has been runnable the whole time.** The problem was misrouting, not throughput. Stephen,
+2026-09-06: *"We are currently on a trajectory for a plan that should have taken a week to take a
+month or longer. We can't work this way."*
+
+### What changes, agreed with Stephen 2026-09-06
+
+1. **The bench works the plan, not the investigation.** seq-next, ONE task at a time, and those
+   tasks CLOSE. «#172» does not close today whatever anyone does to it.
+2. **«#172» has moved to the container and costs you NO bench time.** It rejoins you only to
+   CONFIRM a stated cause. It is not on this sheet and must not be worked from a spent block.
+3. **The metric is tasks closed per day, not crossings.** 2026-09-05: 40 commits, 12 crossings,
+   **zero** tasks closed.
+
+⚠ **Six blocks in this sheet said `THIS IS THE ORDER` at once** — crossings 17 through 22, every one
+of them live by its own heading, while your documented wake rule is *"read the last such block"*.
+That worked only by accident of file order. All six are now collapsed to result lines. If you ever
+find two live blocks again, **bounce the baton back** (§2a rule 3) rather than guessing which is
+current.
+
+---
+
+## 1. WHAT «#132» STILL OWES, AND WHAT IT DOES NOT
+
+Two of the three items are **CLOSED. Do not re-run them.**
+
+| item | status |
 |---|---|
-| **`sckIn = 1`** | The 16 transitions COMPLETED. The clocks were generated and the receiver failed to count them. **The fault is RECEIVER-SIDE.** |
-| **`sckIn = 0`** | The transition generator never completed. **The fault is CLOCK-SIDE** — either WYPIN did not trigger or the pin was not ready to be triggered. |
-| **`sckIn = -1`** | NOT CAPTURED — no stall reached the 8-bit primitive. Neither verdict applies. ⭐ The fields init to -1 **on purpose**: 0 is a VERDICT, so a zero-init would have made "never measured" indistinguishable from "clock-side". |
+| 1 — `hp=7` shipped-order control | ✅ **PASSED** 2026-09-01. Textbook sawtooth, teeth 8/15/22/29, period 7 residue 1, safe centre 11, production pad 4 clear of the teeth. The fixture is sound. |
+| 3 — `tx_wypin_early` launch order | ✅ **CLOSED, DECISIVE.** With only the launch order changed, it failed **all 29 pads** as SHIFTED-LATE — the pre-registered mechanism exactly. The disbelief condition was stated in advance and did not spring: it measured catastrophically **worse**, not better. **Shipped wypin-last is vindicated on silicon.** Punch item (r). The losing arm is dead; it needs no further runs. |
+| 2 — B1.1, the losing-phase arm | ⛔ **DID NOT ANSWER ITS QUESTION. This is the whole of this crossing.** |
 
-⛔ **UNINTERPRETABLE:** if the same ordinal reports `sckIn=1` on one run and `0` on another, the
-capture is racing something and **the INSTRUMENT is wrong, not the driver.** Say so and stop.
+### Why item 2 failed, and it was not the card's fault
 
-## 3. THE TWO RUNS, IN THIS ORDER
+All 29 pads write-failed at `hp=5` — **but the arm requested 35 MHz of a card whose CSD declares 25.**
+That is 40 % out of envelope. A card driven out of spec is not a losing phase, and WRITE-FAIL is a
+different classification from the control's SHIFTED-LATE.
 
-**RUN 1 — control AND measurement in one run.** The probe is additive, so the same invocation does
-both.
-```bash
-./run_test.sh ../src/regression-tests/SD_RT_recovery_tests.spin2 -t 300
-```
-⛔ **MUST still reproduce `error=-3 rxTimeouts=4 stallOps=$BFBF_BFBF stallSeq=$0403_0201`.** If it does
-NOT, the probe perturbed the phenomenon — **STOP, report, run nothing else.** That is the whole point
-of making it the control.
-Report `sckIn` / `sckZ` / `misoZ` for the first stall.
+⛔ **"All pads fail at `hp=5`" and "no pad table can work" are DIFFERENT CLAIMS.** The run established
+only the first. Punch item (s). **The clamp must not land until this runs on a card that can be asked
+the question.**
 
-**RUN 2 — the isolated structural event.**
-```bash
-./run_test.sh ../src/regression-tests/SD_RT_recovery_tests.spin2 -t 300 -D SD_INIT_SETTLE_PROBE
-```
-Expect `rxTimeouts=1`, `stallSeq=$0000_0001` as in crossing 17. Report the same three fields.
+---
 
-⭐⭐ **THE REAL FINDING IS THE COMPARISON, so report both even if they look identical.** If `sckIn`
-is the SAME in both runs, stall 1 has one mechanism regardless of the settle. If it DIFFERS, the
-settle changes the NATURE of stall 1 and not merely the count — which would be a bigger result than
-either value alone.
+## 2. THE PRECONDITION — CONFIRMED FROM AN ARTIFACT, NOT FROM THE TASK TEXT
 
-⚠ Report `sckZ` and `misoZ` verbatim as hex even if `sckIn` answers the question. They are the
-corroborating detail and nobody has ever seen them.
+**You need a card that negotiates above 25 MHz. `$0000_0F14` declines, and it is what is seated.**
 
-## 4. LOADER
+✅ **The card exists, it is proven, and it has run on this rig.**
 
-Constant held again, deliberately, so RUN 2 changes one variable. Your pooled 27% (6 of 22) is the
-number of record — ⭐ and your refusal to call 0-of-4 an improvement was right; n=4 is not a rate.
+- **Lexar A1 V30 U3 64 GB, RED body, PSN `$3354_9024`** (Longsys/Lexar MSSD0 SDXC 58 GB, `$AD_MSSD0_6.1`, rev 6.1, 2024/11).
+- **Measured negotiating 43 750 kHz** — `DOCs/Plans/SOCKET-SHMOO-RUN-NOTES.md` §5.4, high-speed arm,
+  45 rows in 31 s, against 25 000 kHz on the standard arm. 35 MHz is comfortably **inside** its envelope.
+- Seated and identified on this rig as recently as **2026-08-31T19:17Z** (`.claude/rig-state`).
+
+⛔ **IT IS NOT CURRENTLY SEATED — `$0000_0F14` is. This crossing needs a CARD SWAP, which is
+Stephen's physical action, not yours.**
+
+⚠ **Two things about this specific unit, both on the record and both load-bearing:**
+
+1. **It failed to make contact on first insertion.** 2026-08-31T19:13Z the identify read back
+   **all-ones in every field** — `mid=$FF`, `psn=$FFFF_FFFF`, `mdt=2255/15`, `cardWarnings()=$01`,
+   after an 8-second init retry ladder. A reseat + power cycle fixed it. ⛔ **That is NOT the
+   empty-socket signature** (which is `E_BAD_RESPONSE -3` with no `CARD-ID:` line) — it is what MISO
+   idling high looks like. **If you see it, ask for a reseat. Never record it as a row, and never read
+   it as an absent card.**
+2. **`SOCKET-SHMOO-RUN-NOTES.md` §5.4 records that two of the three Lexars are one-shot units.** This
+   is Lexar red **#1**, the catalogued unit, and it was retained. **Confirm with Stephen that #1 is
+   the one going in the socket** before anything runs — §4 stop 7, a one-shot subject.
+
+**Identity precedes permission, every time.** Run the identify and confirm `$3354_9024` before the
+sweep. The format grant's roster is **closed on `$0000_0F14`** and this card does **not** inherit it:
+if any step wants a format on `$3354_9024`, that is a §4 stop 8 — hand back, do not format.
+
+---
+
+## 3. THE RUN
+
+**Ask Stephen for the swap first.** Nothing below starts until the identify names `$3354_9024`.
+
+1. **Identify.** `SD_card_identify`. Must read `$3354_9024`. Anything else, or an all-$FF row →
+   request a reseat, record nothing, stop.
+2. **The B1.1 arm** — the `tx_align_delay` sweep at the speed the card actually negotiates, on the
+   card that can negotiate it. This is the same instrument as item 1's control, which passed.
+
+⭐ **`a96149a` fixed an instrument defect that would have bitten exactly this run.** On an all-fail
+sweep the shape analysis used to fit a period-1 sawtooth and nominate a safe centre that had itself
+failed, plus a production-pad verdict — a reader acting on it would have moved production onto a
+failing pad. It now reports **ALL PADS FAIL, NO BAND EXISTS**, with no centre and no production
+assessment. **If you see that output, it is the instrument working, not the instrument broken.**
+
+---
+
+## 4. PRE-REGISTERED READINGS — written before the run, and not to be adjusted after it
+
+| outcome | what it means |
+|---|---|
+| A **band exists** with a defined centre and margin | ⭐ The losing-phase question is ANSWERED. Punch item (s) becomes decidable and the clamp can be specified. Report **centre AND margin, never a bare band.** |
+| **ALL PADS FAIL**, on a card that negotiated above 25 MHz | The claim escalates from "no pad works out of envelope" to "no pad works in envelope either" — a much stronger result, and the one that would justify the clamp. ⛔ Only readable if the identify confirmed the card AND the negotiated clock is reported. |
+| The card **declines** to negotiate above 25 MHz | ⛔ Then it is not the negotiator §5.4 measured, and the run is **inconclusive, not negative**. Report the negotiated figure and hand back. Do not substitute another card. |
+
+⭐ **REPORT THE NEGOTIATED CLOCK ON EVERY ROW.** The previous arm's whole failure was that nobody
+could tell an out-of-envelope request from a losing phase, and the negotiated figure is what separates
+them.
+
+---
 
 ## 5. ⛔ NOT THIS CROSSING
 
-Runs 3 and 4 stay gated behind a successful mount. No speed characterization — Stephen ruled it is
-not wanted yet. Nothing to be written to the card; rounds 62-68 wrote nothing and that holds.
-
-## THEN HAND BACK
-
-Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
-
-```bash
-$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
-~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
-```
-
-⛔ Your flip needs a `PLAN ITEM:` line inside your live block, under a Markdown heading carrying
-the live marker.
+- **The mount blocker.** Frozen. No root cause has been stated, so nothing about it is runnable here.
+- **Item 3's two CAPTURE views.** `SD_bus_capture` has **no `TX_WYPIN_EARLY` arm**. That is a
+  container source change — correctly not improvised by you — and it would add mechanism detail,
+  **not** change the (r) verdict. Placed, not deferred: it is recorded here as the container's next
+  «#132» item.
+- **Any other B-campaign task.** «#135» «#136» «#137» «#138» «#139» come after this one, in seq order,
+  one at a time.
 
 ---
 
-# ⭐⭐ BENCH RUN ORDER — 2026-09-05, CROSSING 19. *** THIS IS THE ORDER. ***
+## 6. OPEN QUESTIONS — what this campaign is trying to settle
 
-PLAN ITEM: step 2.5 of the v1.8.0 release order. ⛔ **Mount is the sole bottleneck and it blocks
-EVERYTHING bench-side** — verified today: all four counter-assertion suites (`crc_diag`,
-`crc_validation`, `error_injection`, `multiblock`) call `sd.mount()` and none uses `initCardOnly`,
-so not one of them can reach its assertions until this is fixed. There is no other bench work.
+Stated as questions, deliberately, so exploration aims at them without being told the answer.
 
-## 0. WHAT CROSSING 18 SETTLED, AND WHAT IT COULD NOT
-
-✅ `sckIn=1` in **both limbs, six readings, zero disagreement.** The 16 transitions completed and the
-receiver counted nothing. `sckIn` identical across limbs, so **stall 1 has ONE mechanism regardless
-of the settle.** RUN 1 reproduced exactly — the probe did not perturb it. Now **20 for 20**.
-
-✅ **Both of your cautions were right and both are acted on.**
-- `sckZ` is dead: P2KB gives `z_register: "Not used"` for `P_TRANSITION`. ⛔ **My error — I had
-  fetched and read that page before writing it into the sheet.** It is not requested again.
-- Your "axis not drawn" bounds the verdict correctly. `sckIn` carries no timing and no waveform, so
-  **"the generator fired" is proven and "fired correctly" is NOT.** That is precisely why this
-  crossing photographs the wire.
-
-⭐ **Three further things were excluded from the authority since, so you are not chasing them:**
-- **Routing is not the cause.** `(((sck - pin) & 7) << 24)` is CORRECT including negative offsets —
-  P2KB's selector encoding is `001/010/011` = +1/+2/+3 and `101/110/111` = -3/-2/-1, so the `& 7`
-  wrap maps exactly. SCK 61 / MISO 58 -> `011` = +3; MOSI 59 -> `010` = +2; `BBBB` is bits [27:24].
-- **The teardown is not the cause.** The driver comment "don't use dirl which clears it" is WRONG —
-  P2KB says `WRPIN #0` clears configuration; `DIRL` is the mandatory reset-before-configure. Our
-  `DIRL _miso` resets pin STATE and leaves mode and routing intact. Punch-listed.
-- **`misoZ=$0000_0000` means zero edges counted, not a corrupted byte.** The bus idles HIGH on the
-  pull-up, so edges counted against an idle line would shift in ONES. Zeros mean nothing shifted.
-
-## 1. ⛔⛔ EXPECT init TO FAIL. THAT IS THE MEASUREMENT, NOT A BROKEN RUN.
-
-`-3` is `E_BAD_RESPONSE` and `initCard()` returns it, so **`sd.initCardOnly()` in the capture vehicle
-WILL fail on `$0000_0F14`.** The vehicle used to print `FATAL` and discard the buffer unexported;
-the arm now **exports the capture on the init-failure path**. A transcript reading "init failed"
-above a good capture is the DESIGNED outcome.
-
-⭐ **AND THE CAPTURE ANSWERS A QUESTION THE SUITE CANNOT.** Three different failures wear the same
-`-3`: CMD0 failed (`:10522`), CMD8 refused on CRC-7 (`:10569`), or CMD58 collapsed (`:10648`). The
-suite cannot tell them apart — `DEBUG_MASK` is a per-object CON and cannot be overridden at
-instantiation, so `CH_INIT` is dark. **A decoded capture shows which command frame it is.** Report
-that; it is a finding in its own right and nobody has ever had it.
-
-## 2. THE TWO RUNS
-
-**RUN A — control, unchanged suite. Confirms TWO driver changes did not move anything.**
-```bash
-./run_test.sh ../src/regression-tests/SD_RT_recovery_tests.spin2 -t 300
-```
-The driver moved TWICE since crossing 18 and RUN A controls for BOTH:
-1. **8 tier inversions repaired** — diagnostic fields read at HEALTH but written only at DEBUG. The
-   suite builds `SD_INCLUDE_ALL`, where those fields were already written, so it is a no-op there.
-2. **The chain-walk audit** — 5 unbounded FAT chain walks capped via a new `maxChainClusters()`, a
-   new `n_chain_hops` DAT counter zeroed at four walk-seed sites, and `countFileFragments`'s round
-   constant replaced.
-
-⭐ **Neither touches the init path or `sp_transfer_8`**, which is where this failure lives — the
-capped walks are `do_read_dir_h`, `do_compact_file` and `readNextSector`, and none of the four
-`n_chain_hops` seed sites is in `initCard`. So both SHOULD be invisible here. ⛔ But "should be
-invisible" is an assumption, and this project measures instead of asserting — **that is the entire
-job of RUN A.** **MUST still show `error=-3
-rxTimeouts=4 stallOps=$BFBF_BFBF stallSeq=$0403_0201` and `sckIn=1`.** If anything moved, STOP and
-report — that is a bigger finding than the capture.
-
-**RUN B — the capture.**
-```bash
-./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D ARM_AT_INIT_CLOCKS -t 300
-```
-⚠ Confirm the exact flag name against the vehicle's header before running; the arm was authored this
-session and the header is authoritative over this sheet.
-
-**THEN EXTRACT AND DECODE — the transcript is not the artifact.**
-```bash
-python3 tools/cap_extract.py tools/logs/SD_bus_capture_<stamp>.log    # verifies on the way in
-python3 tools/cap_decode.py  TEMP-NO-COMMIT/<the .cap it wrote>
-```
-⛔ `cap_extract` VERIFIES as it reads -- if it refuses the transcript, say so and do NOT hand-read
-the raw log instead. A refusal means the capture is not trustworthy, and that is a result.
-
-**HARVEST from RUN B:**
-- **Which command frame carries the failure** (CMD0 / CMD8 / CMD58) — see section 1.
-- **The SCK waveform across the first dummy-clock transfer.** ⭐ This is the whole point: `sckIn=1`
-  proved the transitions completed but said nothing about *when* or *how*. Report period, whether
-  the edges are regular, and whether the burst is 16 transitions.
-- **MISO during that same window** — the mirror gives both, so this is a within-capture differential,
-  not a cross-run comparison.
-
-## 2b. ⭐ WHAT A HEALTHY BURST LOOKS LIKE — NUMBERS, AND A CORRECTION TO MY OWN FIRST DRAFT
-
-⛔⛔ **THE FIRST VERSION OF THIS SECTION WAS WRONG AND I AM FIXING IT BEFORE YOU RUN, NOT AFTER.**
-I derived the half-period as `clkfreq / (2 * f_spi)` = 437. **The driver CEILINGS**:
-`half_period := (clkfreq + (freq * 2) - 1) / (freq * 2)` (`:9931`), which is **438**. I warned you
-in the same breath not to compare against a nominal value — and then handed you one. Use these:
-
-| quantity | expected at 350 MHz |
-|---|---|
-| half-period | **438 sysclks = 1.251 us** |
-| full SCK period | **2.503 us** |
-| actual f_spi | **399_543 Hz** — NOT 400_000, and not the 400_458 my first draft claimed |
-| burst | **16 transitions = 8 full cycles = 20.0 us** end to end |
-
-⭐ The capture arm computes these from the driver's own formula rather than from a copied constant,
-so its cell arithmetic and this table cannot drift apart.
-
-⛔ **A half-period materially off 1.251 us, a burst that is not 16 transitions, or edges that are not
-evenly spaced, all mean the clock is MALFORMED and crossing 18's "receiver-side" verdict falls.**
-
-## 2c. ⚠ TWO THINGS ABOUT THE INSTRUMENT YOU MUST KNOW BEFORE READING ITS OUTPUT
-
-**1. THE TRIGGER IS FLUSH-ANCHORED, NOT "SCK WHILE CS IS HIGH".** I specified the latter and it was
-wrong: `initCard()` contains **TWO** CS-high clock bursts, and the wrong one comes first — step 3's
-recovery flush bit-bangs `RECOVERY_FLUSH_CLKS = 4096` cycles, CS high, for roughly 82 ms, well before
-the ten dummy bytes. A naive CS-high trigger photographs the flush. A quiet-then-first-rise trigger
-also fails, because the 100 ms `POWER_ON_DELAY_MS` silence BEFORE the flush is longer than the
-silence after it — and the after-silence is not even one value, since `SMARTPIN_SETTLE_US` is 100 us
-on a normal build and 400 ms under `-D SD_INIT_SETTLE_PROBE`. So the arm counts 64 SCK rises with CS
-high to positively identify the flush, waits for SCK low continuously for 40 us (3.3x the flush's
-10 us gap, and safely under BOTH settles), then opens on the next rise — the first dummy clock.
-
-**2. ⭐ THE EXPECTED RISE COUNT IS 79, NOT 80.** The arming rise itself lands about 20 sysclks before
-sample 0, so it is not a transition in the record — a documented 2.3 % of one cell. Sample 0 sits
-inside bit 1's high phase; bit 1's fall and cells 2..80 are complete. **Reporting 79 is CORRECT and
-is not a missing edge.** Fewer than 79 means the train did not fit the window.
-
-Depth, for reference: the window is **229_376 samples = 655.4 us = 261 whole cells**. One dummy byte
-is 8 cells = 20.0 us; all ten back to back are 200.2 us = **30.6 % of the window**, and the first
-transfer alone — the one that matters — needs **3.1 %**, so it is covered with 32x headroom.
-
-## 3. PRE-REGISTERED READINGS
-
-| what the capture shows | reading |
-|---|---|
-| SCK burst present, 16 transitions, regular period | The clock is HEALTHY and the receiver genuinely failed to count sound edges. Receiver-side is CONFIRMED and the next question is why a correctly-clocked SYNC_RX counts zero. |
-| SCK burst present but MALFORMED — wrong period, irregular edges, or a count other than 16 | ⭐ **"Receiver-side" is REFUTED** and crossing 18's verdict was the artifact your caution predicted. The fault is the generator and `sckIn` could never have said so. |
-| No SCK burst in the window at all | The arm mis-triggered or the window is misplaced. **Instrument problem, not a driver finding** — say so and stop. |
-
-⛔ **UNINTERPRETABLE:** if the capture ends before the first dummy-clock transfer completes, the
-depth arithmetic is wrong and the run proves nothing. Say so rather than reading a truncated window.
-
-## 4. LOADER
-
-Constant held again — one variable at a time. Pooled 26% (8 of 31) stands as the number of record.
-
-## 5. ⛔ NOT THIS CROSSING
-
-No speed characterization (Stephen: not wanted yet). Runs gated behind a successful mount stay
-gated. Nothing written to the card; rounds 62-69 wrote nothing and that holds.
-
-## THEN HAND BACK
-
-Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
-
-```bash
-$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
-~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
-```
+1. Does a usable `tx_align_delay` band exist at all on a card operating **inside** its declared
+   speed envelope — and if so, where is its centre and how wide is its margin?
+2. Is the production pad inside or outside that band?
+3. Does the band's position move with the negotiated clock, or is it fixed in sysclks?
 
 ---
 
-# ⭐⭐ BENCH RUN ORDER — 2026-09-05, CROSSING 20. *** THIS IS THE ORDER. ***
-
-PLAN ITEM: step 2.5 of the v1.8.0 release order — the mount blocker. ⛔ Still the sole bottleneck:
-every filesystem suite calls `mount()`, and mount is what fails.
-
-## 0. YOUR ROUND-70 FINDING REFRAMED THE WHOLE INVESTIGATION
-
-⭐⭐⭐ **`initCardOnly()` succeeded twice on `$0000_0F14`, minutes after `mount()` failed on that same
-card for the 21st consecutive time.** The failure is **not** a property of the card plus the driver.
-Something about the **vehicle** decides it. That is the sharpest discriminator the campaign has
-produced and it fell out of a run aimed at something else entirely.
-
-✅ **And you were right to refuse to disentangle it from three points.** Both succeeding vehicles are
-lean-flagged AND call `initCardOnly` — flag tier and entry point are confounded. This crossing
-supplies the missing cells. It is a new source file, which is why it is mine and not yours.
-
-✅ Your other calls all stand: RUN A control byte-identical at **21 for 21**; the capture correctly
-**disowned by its own self-check** (CS low at sample 83_786 inside the window, rises 228 then 167
-against 79) and you invoked row 3, said "instrument problem", and stopped — **no waveform verdict was
-offered and crossing 18 is neither confirmed nor refuted, which is exactly right**; and you declined
-to add `-D EXPORT_CAP` yourself because the window was already disowned and the init had succeeded.
-
-⛔ **`-D EXPORT_CAP` missing from the RUN B line was MY error.** So was the capture arm's header,
-which asserted an init failure your run disproved. Both fixed.
-
-## 1. THE INSTRUMENT
-
-`diagnostic-tests/SD_init_tier_bisect.spin2` — one call, one build, one line of output. It does
-**not** retry and does **not** attempt recovery; blurring the signal is the one thing it must not do.
-
-| | `initCardOnly` (default) | `-D ENTRY_MOUNT` |
-|---|---|---|
-| `-D TIER_LEAN` | ✅ **CONTROL — expect SUCCESS** | ⬜ unknown |
-| `-D TIER_ALL` | ⬜ unknown | ⬜ unknown |
-| `-D TIER_SUITE` | ⬜ unknown | ⛔ **CONTROL — expect `-3`** |
-
-⭐ **The two controls are what make the other four interpretable. If either control misbehaves, STOP
-— the grid is uninterpretable and that is a bigger finding than any cell.**
-
-## 2. THE SIX BUILDS, IN THIS SEQUENCE
-
-```bash
-cd tools
-./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_LEAN              -t 120
-./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_LEAN  -D ENTRY_MOUNT -t 120
-./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_ALL               -t 120
-./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_ALL   -D ENTRY_MOUNT -t 120
-./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_SUITE             -t 120
-./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_SUITE -D ENTRY_MOUNT -t 120
-```
-
-Report the `TIERBISECT ` line from each — `grep TIERBISECT` on the log gets it.
-
-⚠ **A run whose line says `tier=LEAN-DEFAULTED` was built with NO `-D` and is NOT the LEAN control.**
-The bare build is legal by design (the compile gate builds every file flagless) and labels itself so
-you can tell them apart at a glance. If you see it in a cell you passed a tier to, the flag did not
-reach the compiler — say so, do not file the cell.
-
-⭐ **`n/a` is not `0`.** At tiers without `SD_INCLUDE_DEBUG` the stall fields print `n/a`. That is an
-unavailable register, never a measurement of zero.
-
-## 3. PRE-REGISTERED READINGS — written before any cell has run
-
-| outcome | reading |
-|---|---|
-| **`TIER_SUITE` + `initCardOnly` FAILS `-3`** | ⭐ **THE FLAG TIER CAUSES IT.** Entry point is irrelevant. Bisect the seven suspects next: ASYNC, DEBUG, DEFRAG, INSTRUMENT, TEST_HOOKS, STACK_CHECK, MAILBOX_CHECK. |
-| **`TIER_LEAN` + `mount` FAILS `-3`** | ⭐ **THE ENTRY POINT CAUSES IT.** Flags are irrelevant, and the fault is in what `mount()` does that `initCardOnly()` does not. |
-| **BOTH fail** | Two independent sufficient causes, or one shared mechanism both reach. The most interesting outcome and the least expected. |
-| **NEITHER fails** | ⛔ Then the cause is an INTERACTION present only in the suite build — and the suite carries things this grid does not: the test framework, `isp_rt_utilities`, a launched cog, other objects. The next instrument adds those, one at a time. |
-
-⛔ **A CELL THAT SUCCEEDS IS A RESULT, NOT A MISSED REPRODUCTION.** Round 70's whole value was a
-success nobody was looking for. Report every cell, including the boring ones.
-
-⚠ Three of the seven suspects are already known to add work to the command path — `MAILBOX_CHECK`'s
-stamp is a hub write in the timed path, `STACK_CHECK` carries the same exclusion from ALL for the
-same measured reason, and `DEBUG` compiles thirteen statements into `readSector`'s windows. **That is
-a hypothesis for the NEXT crossing, not a lens for this one.** Report what the cells say.
-
-## 4. ⛔ NOT THIS CROSSING
-
-No capture arm — its window is disowned and fixing it before we know which vehicle to instrument
-would be instrumenting the wrong one. No speed characterization. Nothing written to the card.
-
 ## THEN HAND BACK
 
 Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
@@ -7712,187 +7469,7 @@ $(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 cont
 ~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
 ```
 
----
-
-# ⭐⭐ BENCH RUN ORDER — 2026-09-05, CROSSING 21. *** THIS IS THE ORDER. ***
-
-PLAN ITEM: task «#172», the mount blocker — step 2.5 of the v1.8.0 release order. Every filesystem
-suite calls `mount()`; nine are gated behind it.
-
-## 0. ⛔ TWO OF MY CONCLUSIONS FROM ROUND 71 ARE WITHDRAWN, AND ONE OF YOUR OBSERVATIONS WITH THEM
-
-**The bisect vehicle ran everything on Cog 0.** That violates an agreed project shape — Cog 0 is the
-observer, it stays shallow, it touches no SD hardware, and all testing runs on a launched cog.
-`SD_RT_recovery_tests.spin2:127` states it outright.
-
-⛔ So: **"flag tier and entry point are eliminated by measurement" is NOT ESTABLISHED.** Six
-`status=0` cells from a wrong-shaped vehicle may mean nothing more than *"Cog 0 does not fail."*
-
-⛔ And **the cog0-vs-launched-cog difference you spotted is not a lead** — it is a deviation I
-introduced and you correctly reported back. You did the right thing with it; the fault is upstream.
-
-✅ **What survives, because it does not depend on the vehicle's shape:** the CARD and its FILESYSTEM
-are eliminated. The bisect vehicle mounted that card **fourteen seconds** before the suite failed, so
-a corrupt volume would have failed both. Verified from the log timestamps, not relayed.
-
-The vehicle is rebuilt in the agreed shape: guarded stack, guard long immediately after it,
-`cogspin(NEWCOG, ...)`, `observeSuiteCog`, `END_SESSION` from the observer only. Round 71's two
-reporting defects are fixed — the `-1` sentinel no longer prints as `4_294_967_295`.
-
-⚠ `mailboxWatchPtr()` is gated behind `SD_INCLUDE_MAILBOX_CHECK`, which only `TIER_SUITE` exports.
-The line reports `mailboxWatch=yes|no`; **at the lean tiers a WAITATN wedge surfaces as a probe-cog
-timeout without naming cog or command.** No substitute was invented.
-
-## 1. ⭐ THE FORMAT GOES FIRST — Stephen's call, and it is the cheapest thing on the list
-
-*"Is there any reason your next run shouldn't include a format? Just to get the symptoms out of our
-path?"* **No reason. It goes first.** The card has not been formatted since 2026-09-03, ten rounds
-ago, and that format's own audit reported **`Errors: 0, Repairs needed: 1`** — FSInfo free count
-wrong by 3 — followed by *"Nothing was repaired."* That discrepancy has been riding along ever since.
-
-⭐ Round 71 already eliminated card state by measurement, so this is very unlikely to change the
-outcome — **which is exactly why it is worth doing.** A variable that is logically excluded still
-costs attention every time someone asks about it. Clearing it physically retires the question.
-
-⛔ **Audit BEFORE the format, and it is not optional.** If the format *does* change the outcome, the
-pre-format state is the only thing that could explain why — and after the format it is gone forever.
-
-## 2. THE SEQUENCE
-
-**A — record the pre-format state.**
-```bash
-cd tools
-./run_test.sh ../src/UTILS/SD_FAT32_audit.spin2 -t 300
-```
-Report `Errors:` / `Repairs needed:` / `Dirs:` / `Files:` and anything it names. ⚠ Audit only — do
-**not** run fsck; repairing changes the state we are recording.
-
-**B — format.**
-```bash
-./run_test.sh ../src/UTILS/SD_format_card.spin2 -t 300
-```
-⭐ `$0000_0F14` is formattable. The never-format card is `$0000_0E2F` and is not in this socket.
-
-**C — the discriminator, and it may end the whole investigation.**
-```bash
-./run_test.sh ../src/regression-tests/SD_RT_recovery_tests.spin2 -t 300
-```
-| result | reading |
-|---|---|
-| **Still fails `-3 rxTimeouts=4 stallSeq=$0403_0201`** | Card state is retired for good. Proceed to D. **This is what I expect.** |
-| ⭐⭐ **PASSES** | The blocker was card state after all, round 71's elimination was wrong, and **STOP — do not run D.** Report it; that is the finding and the campaign changes shape. |
-
-**D — only if C still fails: the six cells, in the corrected shape.**
-```bash
-./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_LEAN               -t 180
-./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_LEAN  -D ENTRY_MOUNT -t 180
-./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_ALL                -t 180
-./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_ALL   -D ENTRY_MOUNT -t 180
-./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_SUITE              -t 180
-./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_SUITE -D ENTRY_MOUNT -t 180
-```
-⚠ `-t 180`, not the default: the observer's own limit is `SUITE_TIMEOUT_MS = 600_000`, so a wedged
-cell at a short timeout loses the observer's report — the very thing the shape exists to produce.
-
-`grep TIERBISECT` each log. ⭐ **`TIER_SUITE + ENTRY_MOUNT` is the control and it must reproduce
-`-3`.** In round 71 it did not, which is why that grid was unreadable. If it still refuses to fail
-in the corrected shape, **STOP again** — and that is a real finding, because it would mean two
-top-level files with identical flags, identical entry point and identical cog shape still disagree.
-
-⭐ `n/a` is not `0`, and `tier=LEAN-DEFAULTED` means no `-D` reached the compiler — do not file such
-a cell.
-
-## 3. ⛔ NOT THIS CROSSING
-
-No capture arm. No speed characterization. No fsck (it would repair what step A records).
-
-## THEN HAND BACK
-
-Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
-
-```bash
-$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
-~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
-```
-
----
-
-# ⭐⭐ BENCH RUN ORDER — 2026-09-05, CROSSING 22. *** THIS IS THE ORDER. ***
-
-PLAN ITEM: task «#172», the mount blocker — step 2.5 of the v1.8.0 release order.
-
-## 0. ROUND 72 ANSWERED THE CAMPAIGN'S QUESTION, AND YOUR CAVEAT IS THE ONLY THING LEFT ON IT
-
-✅ Format done, suite still failed twenty seconds later, byte-identical — **23 for 23**. Card state
-is retired **physically** as well as logically. ⭐ And the pre-format audit earned its place: FSInfo
-was off by **five**, not the three recorded on 2026-09-03, so three clusters were allocated by
-something in or before round 61. Recorded as arithmetic, not explained.
-
-⭐⭐⭐ **All six cells FAILED on a launched cog where the same six SUCCEEDED on cog 0. The tier and
-entry-point axes are FLAT. The caller's cog is the only variable left standing.** Your within-tier
-form is the cleanest statement of it and needs no cross-build argument: `TIER_LEAN` is a strict
-superset of `SD_card_identify`'s flags, and identify succeeded **31 seconds after**
-`TIER_LEAN + initCardOnly` failed.
-
-⛔ **Your caveat was right and this crossing removes it.** Rounds 71 and 72 ran two builds, not one
-build in two shapes. Now **ONE BINARY runs both limbs in ONE invocation** — `cogspin` with the
-guarded stack, then inline on cog 0 — converging on a single `runProbe()`, with
-`callerCog=launched|cog0` on every line. No `-D` selects the limb.
-
-⭐ **And your sharpest question is now the one being tested:** *is the cog-0 SUCCESS the anomaly
-rather than the launched-cog failure?* Every vehicle that has ever worked on this card called from
-cog 0.
-
-⚠ The cog-0 limb is an **instrument measuring the variable**, labelled as such in four places. The
-project rule is unchanged — cog 0 observes, stays shallow, touches no SD hardware, and all TESTING
-runs on a launched cog. The limb retires with the question.
-
-## 1. THE RUNS
-
-**A — the paired limbs, one invocation each.**
-```bash
-cd tools
-./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_LEAN  -t 300
-./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_SUITE -D ENTRY_MOUNT -t 300
-```
-Each emits **two** `TIERBISECT` lines. `grep TIERBISECT` gets both.
-
-**B — the order control, because two limbs in one run introduces one confound.**
-```bash
-./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_LEAN -D COG0_FIRST -t 300
-```
-`COG0_FIRST` reverses limb ORDER only; both limbs are in every binary either way. It exists to
-separate *"the cog shape decides it"* from *"the FIRST call after boot behaves differently from the
-second."* ⚠ Two caveats live at that branch: the wedge-refusal cannot apply when the launched limb
-runs last, and a wedge in a first-running cog-0 limb has **no observer** and ends the run silently.
-
-## 2. PRE-REGISTERED READINGS
-
-| both limbs, one binary | reading |
-|---|---|
-| **launched FAILS `-3`, cog0 SUCCEEDS** | ⭐⭐⭐ **THE CALLER'S COG IS THE CAUSE.** Confirmed within one build, caveat gone. The driver's mailbox path is caller-cog-specific by construction — `pb_caller`, `COGATN`, `WAITATN` — and that is where the next instrument goes. |
-| **BOTH fail** | The cog shape is NOT sufficient. Something about this vehicle differs from `SD_card_identify`, which succeeds on the same card in the same minute — and the search narrows to that pair. |
-| **BOTH succeed** | ⛔ The rebuild changed something other than the shape. Round 72's six failures then need re-explaining and **the two-build caveat was the whole story.** Say so; it is a real result. |
-| **RUN B disagrees with RUN A on the same limb** | ⭐ ORDER matters, not cog identity. That is a different mechanism entirely — first-call-after-boot — and it retires the caller-cog reading. |
-
-⛔ **Report all four lines even where they are boring.** Round 71's whole value was a success nobody
-was looking for, and round 72 inverted it.
-
-⭐ `n/a` is not `0`. `tier=LEAN-DEFAULTED` means no `-D` reached the compiler — do not file that cell.
-A refused cog-0 limb prints its refusal and is **not** a failure reading.
-
-## 3. ⛔ NOT THIS CROSSING
-
-No capture arm. No speed characterization. ⚠ **The LBA 100000 stamp is UNVERIFIED** — the format
-wrote FATs 8224-38041 and root cluster 38042-38105, and LBA 100000 lies outside both, so it is
-probably still physically present but is now **unallocated free space**. Re-read it before treating
-it as a live fixture; do not assume it either way.
-
-## THEN HAND BACK
-
-Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
-
-```bash
-$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
-~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
-```
+⛔ **Findings get PLACED and you RETURN.** Anything you find that is not this task goes to the punch
+list or comes back as a proposal — then you go back to the sheet. **A hand-back does not set the
+agenda.** That is `.claude/skills/task-execution/project-overlay.md`, and ignoring it all day is what
+cost the campaign a week.
