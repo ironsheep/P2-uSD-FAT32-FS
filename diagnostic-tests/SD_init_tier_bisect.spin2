@@ -255,6 +255,14 @@ CON
 #ifndef SD_INCLUDE_DEBUG
 #define SD_INCLUDE_DEBUG
 #endif
+' SD_INCLUDE_ALL implies HEALTH in the driver too, and the mirror omitted it. Nothing here
+' broke, because the HEALTH readings this file already takes are called unconditionally --
+' every tier arm exports HEALTH. But the omission is a trap of exactly the kind this file
+' documents elsewhere: the first HEALTH reading written behind #ifdef SD_INCLUDE_HEALTH
+' would have vanished at TIER_ALL and TIER_SUITE and reported nothing, silently.
+#ifndef SD_INCLUDE_HEALTH
+#define SD_INCLUDE_HEALTH
+#endif
 #endif
 
 
@@ -443,6 +451,7 @@ PRI runProbe(callerName) | status, tierName, entryName, rxTimeouts, warnings, sp
     spiHz      := sd.getSPIFrequency()          ' ungated -- puts the achieved clock on the record
 
     reportLine(status, tierName, entryName, callerName, rxTimeouts, warnings, spiHz)
+    reportInitSite(callerName)
     reportProse(status, callerName)
 
     sd.stop()
@@ -508,6 +517,63 @@ PRI reportLine(status, tierName, entryName, callerName, rxTimeouts, warnings, sp
           " spiHz=", udec_(spiHz), " mailboxWatch=", zstr_(mbWatch), ...
           " stallOps=n/a stallSeq=n/a", ...
           " stall1SckIn=n/a stall1SckZ=n/a stall1MisoZ=n/a")
+#endif
+
+
+PRI reportInitSite(callerName) | probeBits, misoHeld, gotResp, flushExtra, r1ms, polls, lastOp
+' Say WHERE inside initCard() the -3 was produced. Grep key: "TIERSITE ".
+'
+' *** WHY THIS LINE EXISTS: -3 IS NOT ONE SYMPTOM, IT IS THREE. *** E_BAD_RESPONSE has
+' three distinct producers inside initCard(), and this campaign has quoted it as a single
+' signature for 23 runs without ever separating them:
+'
+'   micro_sd_fat32_fs.spin2:10620  CMD0 answered, but not with R1_IN_IDLE
+'   micro_sd_fat32_fs.spin2:10667  CMD8 still refused on CRC-7 after MAX_R7_ATTEMPTS
+'   micro_sd_fat32_fs.spin2:10746  CMD58 collapsed to R1 -- OCR unknown, addressing refused
+'
+' They are not variants of one fault. The first says the card never reached idle; the
+' third says CMD0, CMD8 and the whole ACMD41 loop SUCCEEDED and the card then mis-framed a
+' 40-bit reply. Those demand different investigations, and until this line existed the
+' transcript could not tell them apart.
+'
+' *** THE DRIVER HAS CARRIED THE DISCRIMINATOR THE WHOLE TIME. *** Nothing new is measured
+' here and no probe is added to the card path: getLastInitProbe() and getCmdR1Diag() are
+' shipped getters reading state initCard() already latches on every attempt. This method
+' only prints what was always there.
+'
+' TIER AVAILABILITY, and it decides the shape of this line. getLastInitProbe() is HEALTH
+' tier and every arm of this file exports HEALTH, so the probe fields print at LEAN too.
+' getCmdR1Diag() is DEBUG tier -- absent at LEAN -- so the last-opcode fields print "n/a"
+' there rather than 0. An opcode of 0 is CMD0, a real and meaningful reading, so a zero in
+' that field would be indistinguishable from the answer the line exists to give.
+'
+' flushExtra IS A REAL ZERO, NOT A SENTINEL. Zero means MISO released immediately after the
+' baseline flush, which is the healthy card-present reading; RECOVERY_BUSY_TIMEOUT_CLKS
+' (65_536) means it never released at all. Both are answers, so this field is never "n/a".
+'
+' @param callerName - @ccLaunched or @ccCog0; repeated here so a site reading can never be
+'                     paired with the wrong limb when both limbs are in one transcript
+
+    probeBits  := sd.getLastInitProbe()
+    misoHeld   := probeBits & 1
+    gotResp    := (probeBits >> 1) & 1
+    flushExtra := probeBits >> 8
+
+#ifdef SD_INCLUDE_DEBUG
+    ' Return order is (r1_ms, polls, op) -- see getCmdR1Diag()'s own declaration. Taken as
+    ' three values, never as one, because reading it positionally wrong would mislabel the
+    ' opcode field as a millisecond count and vice versa.
+    r1ms, polls, lastOp := sd.getCmdR1Diag()
+    debug("TIERSITE callerCog=", zstr_(callerName), ...
+          " initMisoHeld=", udec_(misoHeld), " initGotResponse=", udec_(gotResp), ...
+          " flushExtra=", udec_(flushExtra), ...
+          " lastCmdOp=", udec_(lastOp), ...
+          " lastCmdR1ms=", sdec_(r1ms), " lastCmdPolls=", udec_(polls))
+#else
+    debug("TIERSITE callerCog=", zstr_(callerName), ...
+          " initMisoHeld=", udec_(misoHeld), " initGotResponse=", udec_(gotResp), ...
+          " flushExtra=", udec_(flushExtra), ...
+          " lastCmdOp=n/a lastCmdR1ms=n/a lastCmdPolls=n/a")
 #endif
 
 
