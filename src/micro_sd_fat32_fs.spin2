@@ -173,6 +173,111 @@ CON ' ---- Driver Version ----
   DRIVER_VERSION_MINOR = 8
   DRIVER_VERSION_PATCH = 0
 
+CON ' ---- Compiled feature set ----
+  ' WHICH BUILD of this driver produced a measurement, answered by the driver itself.
+  '
+  ' *** WHY THIS IS THE DRIVER'S JOB AND NOT THE CONSUMER'S. *** A capture or a transcript
+  ' records the arm, the card, sysclk, hp and every gate verdict -- but not which driver build
+  ' produced it. On 2026-09-01 that turned out to matter more than anything else in the file:
+  ' the diagnostic statements SD_INCLUDE_DEBUG compiles into readSector's timed windows sit
+  ' INSIDE the intervals R6 and R12 measure, so two records with byte-identical headers can
+  ' differ threefold in those rows with nothing saying why.
+  '
+  ' *** A CONSUMER CANNOT WORK THIS OUT, AND THE THREE REASONS ARE MEASURED, NOT ASSUMED. ***
+  ' (DOCs/Research/SD-CAP-FORMAT.md records them in full.)
+  '   1. `#pragma exportdef X` is NOT visible to `#ifdef X` in the file that declares it, so a
+  '      vehicle cannot test its own exports. Only a hand-written literal is available there,
+  '      and a literal is an assertion the code never checks.
+  '   2. `-D X` on the compile line IS visible to `#ifdef X` in the top file -- confirmed by
+  '      compiling on 2026-09-06, watching ARM_AT_BUSY_RELEASE's #error guard fire.
+  '   3. *** THE DECIDING ONE: this driver resolves its own implication rules with plain
+  '      `#define`s INSIDE ITSELF (see the block above -- ALL implies six, INSTRUMENT implies
+  '      DEBUG, DEBUG implies HEALTH), and a plain `#define` is FILE-LOCAL. A vehicle that
+  '      exports INSTRUMENT and then asks `#ifdef SD_INCLUDE_DEBUG` is told "absent" while
+  '      this file is compiling DEBUG in -- the exact case that produced the finding, reported
+  '      backwards.
+  '
+  ' So the mask is built HERE, after the implication block, where the implications have already
+  ' been resolved. SD-CAP-FORMAT.md's own closing rule requires it: "implications must be
+  ' resolved the way the driver resolves them, not restated in the consumer -- a second copy of
+  ' the implication rules is a second thing to go stale."
+  '
+  ' CORE, deliberately, and for the same reason DRIVER_VERSION_* is: a core-only build must
+  ' still be able to identify itself, and the builds whose identity matters most are exactly the
+  ' ones a gated getter would be absent from. Cost is one compile-time constant and one method.
+  SD_FEAT_ASYNC         = 1 << 0
+  SD_FEAT_DEFRAG        = 1 << 1
+  SD_FEAT_RAW           = 1 << 2
+  SD_FEAT_REGISTERS     = 1 << 3
+  SD_FEAT_SPEED         = 1 << 4
+  SD_FEAT_HEALTH        = 1 << 5
+  SD_FEAT_DEBUG         = 1 << 6
+  SD_FEAT_INSTRUMENT    = 1 << 7
+  SD_FEAT_TEST_HOOKS    = 1 << 8
+  SD_FEAT_STACK_CHECK   = 1 << 9
+  SD_FEAT_MAILBOX_CHECK = 1 << 10
+
+#ifdef SD_INCLUDE_ASYNC
+  FEAT_IN_ASYNC         = SD_FEAT_ASYNC
+#else
+  FEAT_IN_ASYNC         = 0
+#endif
+#ifdef SD_INCLUDE_DEFRAG
+  FEAT_IN_DEFRAG        = SD_FEAT_DEFRAG
+#else
+  FEAT_IN_DEFRAG        = 0
+#endif
+#ifdef SD_INCLUDE_RAW
+  FEAT_IN_RAW           = SD_FEAT_RAW
+#else
+  FEAT_IN_RAW           = 0
+#endif
+#ifdef SD_INCLUDE_REGISTERS
+  FEAT_IN_REGISTERS     = SD_FEAT_REGISTERS
+#else
+  FEAT_IN_REGISTERS     = 0
+#endif
+#ifdef SD_INCLUDE_SPEED
+  FEAT_IN_SPEED         = SD_FEAT_SPEED
+#else
+  FEAT_IN_SPEED         = 0
+#endif
+#ifdef SD_INCLUDE_HEALTH
+  FEAT_IN_HEALTH        = SD_FEAT_HEALTH
+#else
+  FEAT_IN_HEALTH        = 0
+#endif
+#ifdef SD_INCLUDE_DEBUG
+  FEAT_IN_DEBUG         = SD_FEAT_DEBUG
+#else
+  FEAT_IN_DEBUG         = 0
+#endif
+#ifdef SD_INCLUDE_INSTRUMENT
+  FEAT_IN_INSTRUMENT    = SD_FEAT_INSTRUMENT
+#else
+  FEAT_IN_INSTRUMENT    = 0
+#endif
+#ifdef SD_INCLUDE_TEST_HOOKS
+  FEAT_IN_TEST_HOOKS    = SD_FEAT_TEST_HOOKS
+#else
+  FEAT_IN_TEST_HOOKS    = 0
+#endif
+#ifdef SD_INCLUDE_STACK_CHECK
+  FEAT_IN_STACK_CHECK   = SD_FEAT_STACK_CHECK
+#else
+  FEAT_IN_STACK_CHECK   = 0
+#endif
+#ifdef SD_INCLUDE_MAILBOX_CHECK
+  FEAT_IN_MAILBOX_CHECK = SD_FEAT_MAILBOX_CHECK
+#else
+  FEAT_IN_MAILBOX_CHECK = 0
+#endif
+
+  ' One line on purpose: "..." continuation is used in this file only inside debug() calls,
+  ' and there is no precedent for it in a CON expression. An unverified syntax risk in the one
+  ' constant that identifies the build is not worth the tidier formatting.
+  SD_COMPILED_FEATURES = FEAT_IN_ASYNC | FEAT_IN_DEFRAG | FEAT_IN_RAW | FEAT_IN_REGISTERS | FEAT_IN_SPEED | FEAT_IN_HEALTH | FEAT_IN_DEBUG | FEAT_IN_INSTRUMENT | FEAT_IN_TEST_HOOKS | FEAT_IN_STACK_CHECK | FEAT_IN_MAILBOX_CHECK
+
 CON ' flags
   F_NEWDIR   = decod 1
   F_MOUNTED  = decod 3
@@ -1658,6 +1763,33 @@ PUB driverVersion() : major, minor, patch
   major := DRIVER_VERSION_MAJOR
   minor := DRIVER_VERSION_MINOR
   patch := DRIVER_VERSION_PATCH
+
+PUB compiledFeatures() : featureMask
+'' Report WHICH BUILD of this driver is linked, as a bitmask of SD_FEAT_* constants.
+''
+'' The companion to driverVersion(), and it exists for the same reason: a throughput or
+'' timing figure is a measurement of the driver as much as of the card, and the version
+'' alone does not identify the build. Two builds at one version can differ threefold in a
+'' timed window, because SD_INCLUDE_DEBUG compiles diagnostic statements INSIDE the
+'' intervals that window measures.
+''
+'' *** THE CONSUMER CANNOT COMPUTE THIS AND MUST NOT TRY. *** This driver resolves its own
+'' feature implications with plain #defines inside itself -- ALL implies six, INSTRUMENT
+'' implies DEBUG, DEBUG implies HEALTH -- and a plain #define is FILE-LOCAL. A vehicle that
+'' exports INSTRUMENT and then asks `#ifdef SD_INCLUDE_DEBUG` is told "absent" while this
+'' file is compiling DEBUG in. The mask is built after the implication block, so it reports
+'' what was ACTUALLY compiled rather than what was requested.
+''
+'' Present in EVERY build, including core-only. A gated getter would be absent from exactly
+'' the builds whose identity a reader most needs, and a missing answer here is
+'' indistinguishable from "no features", which is itself a valid mask.
+''
+'' Characterization tools stamp this into their transcripts and captures so a table or a
+'' .cap file can state which build produced it. See DOCs/Research/SD-CAP-FORMAT.md.
+''
+'' @returns featureMask - OR of the SD_FEAT_* bits actually compiled into this build
+
+  featureMask := SD_COMPILED_FEATURES
 
 PUB driverVersionString() : p_version
 '' Report this driver's version as printable text, e.g. "1.8.0".
