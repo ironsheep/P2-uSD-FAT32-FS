@@ -1488,7 +1488,25 @@ CON ' ---- The probe transaction ----
     ' A gate that tests the TOTAL for equality is testing card latency, not the instrument.
     G1_FIXED_CLOCKS = 4_176                     ' command + R1 + token + payload + CRC, invariant
 
-#ifdef PROBE_STAMPED
+' *** AN ARMING FLAG RELOCATES THE WINDOW, SO IT INVALIDATES EVERY CONSTANT BELOW -- AND
+' UNTIL 2026-09-06 NEITHER CHAIN KNEW THAT. THE ARMING TEST THEREFORE GOES FIRST IN BOTH. ***
+'
+' Every G1 constant counts the SCK rises of a DATA PHASE in a window armed on the CS fall.
+' ARM_AT_BUSY_RELEASE opens the window on the card's BUSY RELEASE instead -- long after the
+' data phase is over -- so what it captures is a TEARDOWN of a few clocks.
+'
+' *** WHAT IT COST, ROUND 78: "G1 measured 8 SCK rises ... expected 4_776". *** The bench had
+' to spend part of its hand-back explaining that 8-against-4_776 was not a gate failure but an
+' inapplicable gate reported anyway, and warned that a reader taking the line at face value
+' would file a defect that is not there.
+'
+' *** AND THE CHAIN BELOW PREDICTED THIS EXACT ARRIVAL IN THE ABSTRACT -- "a new arm is added
+' and nobody edits the exclusion list." *** ARM_AT_BUSY_RELEASE is that new arm, and the rule
+' that fails safe is the one this file already learned the hard way: ONE precedence order,
+' mirrored in both chains, with the arming test ahead of every content flag.
+#ifdef ARM_AT_BUSY_RELEASE
+    G1_ARM_RISES = G1_EXPECTED_RISES            ' unused -- G1_ANSWER_KNOWN is 0 on this arm; kept so the CON always binds
+#elseifdef PROBE_STAMPED
     ' *** RE-BASED 2026-09-02 FOR THE DE-GATED VEHICLE (84184d9). WAS 4_528. ***
     ' 4_528 was measured n=2 in R33 with a full decode and valid CRCs -- on a build that still
     ' compiled the driver's diagnostic statements into the window. R43 took the first capture on
@@ -1559,7 +1577,25 @@ CON ' ---- The probe transaction ----
     ' A gate with no known answer reports NOT-TESTED and never a verdict -- the same rule the
     ' capDepthShort branch already applies, and for the same reason: a transcript grepped for FAIL
     ' would misreport a coverage gap as a finding.
-#ifdef PROBE_STAMPED
+' *** AN ARMING FLAG RELOCATES THE WINDOW, SO IT INVALIDATES EVERY CONSTANT BELOW -- AND
+' UNTIL 2026-09-06 NEITHER CHAIN KNEW THAT. THE ARMING TEST THEREFORE GOES FIRST IN BOTH. ***
+'
+' Every G1 constant counts the SCK rises of a DATA PHASE in a window armed on the CS fall.
+' ARM_AT_BUSY_RELEASE opens the window on the card's BUSY RELEASE instead -- long after the
+' data phase is over -- so what it captures is a TEARDOWN of a few clocks.
+'
+' *** WHAT IT COST, ROUND 78: "G1 measured 8 SCK rises ... expected 4_776". *** The bench had
+' to spend part of its hand-back explaining that 8-against-4_776 was not a gate failure but an
+' inapplicable gate reported anyway, and warned that a reader taking the line at face value
+' would file a defect that is not there.
+'
+' *** AND THE CHAIN BELOW PREDICTED THIS EXACT ARRIVAL IN THE ABSTRACT -- "a new arm is added
+' and nobody edits the exclusion list." *** ARM_AT_BUSY_RELEASE is that new arm, and the rule
+' that fails safe is the one this file already learned the hard way: ONE precedence order,
+' mirrored in both chains, with the arming test ahead of every content flag.
+#ifdef ARM_AT_BUSY_RELEASE
+    G1_ANSWER_KNOWN = 0                         ' window relocated to the teardown: no data phase to count
+#elseifdef PROBE_STAMPED
     ' *** THIS ARM HAS ITS OWN ANSWER, AND IT IS NOT THE DEFAULT ARM'S. *** Giving PROBE_STAMPED
     ' G1_EXPECTED_RISES was my third wrong scoping of this gate in two days, and the host-side
     ' decode is what settled it: the R33 capture decodes COMPLETELY at 566 bytes -- command 6,
@@ -4134,6 +4170,34 @@ PRI decodeTransaction() | nBytes, foundAt, opcode
 #endif
     buildExpectedCommand(opcode)
     foundAt := findCommandFrame(nBytes)
+
+' *** ON A RELOCATED WINDOW THE COMMAND FRAME IS ABSENT BY CONSTRUCTION, AND G5 USED TO CALL
+' THAT A FAILURE. ***
+'
+' G5 asks whether the driver's own command frame decodes inside the window. That is a real
+' question when the window is armed on the CS FALL, because the command is the first thing
+' after it. ARM_AT_BUSY_RELEASE opens the window on the card's PROGRAMMING BUSY RELEASE --
+' long after the command was sent -- so the frame cannot be there, however healthy the
+' decoder is.
+'
+' *** ROUND 78 PRINTED "G5 FAIL ... Either the channel map is wrong or the framing origin is
+' not CS", AND BOTH OFFERED EXPLANATIONS WERE WRONG. *** The decode was demonstrably sound in
+' the same transcript -- it framed CMD13 and its R2 correctly -- so the channel map was fine
+' and the origin was fine. The bench had to say so in its hand-back to stop a reader filing a
+' defect that is not there.
+'
+' N/A is not a softened FAIL. It is the honest verdict: the gate was not applicable, which is
+' a coverage fact, where FAIL is a claim about the instrument. Same rule the gate ledger
+' already applies elsewhere, and the same class as the RULE_ON all-pass fixed in SD_tx_phase_
+' shmoo on the same day.
+#ifdef ARM_AT_BUSY_RELEASE
+    gateResult[GATE_G5] := G_NA
+#ifndef NO_CAPTURE
+    debug("    G5 N/A on this arm: the window opens on the BUSY RELEASE, so the command frame")
+    debug("    is outside it by construction. This is NOT a decode failure -- CMD13 and its R2")
+    debug("    decode correctly in the same window.")
+#endif
+#else
     if foundAt < 0
         gateSet(GATE_G5, G_FAIL)
         ' The frame is printed as an ARRAY, not as five spelled-out formatters. expCmd[0] IS
@@ -4151,6 +4215,7 @@ PRI decodeTransaction() | nBytes, foundAt, opcode
         gateSet(GATE_G5, G_PASS)
 #ifdef RPT_DECODE
         debug("    G5 PASS: the command frame decodes at byte ", udec_(foundAt), " from CS.")
+#endif
 #endif
     dumpDecoded(nBytes)
 
