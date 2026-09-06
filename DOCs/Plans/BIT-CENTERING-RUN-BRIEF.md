@@ -112,7 +112,7 @@ Read the two axes out of it:
 
 **One run answers Q2 outright.** No prior measurement could, because no prior measurement held either variable still.
 
-**Arm E also fills a real hole:** `hp=6` has never been measured at all, and it is the standard-speed rung for every sysclk from 251–300 MHz.
+**Arm E also fills a real hole — and the hole is narrower than it was.** `hp=6` is the standard-speed rung for every sysclk from 251–300 MHz, and **its PAD MAP has never been measured.** ⚠ It is no longer true that `hp=6` has never been measured *at all*: round 77 (crossing 26) ran `SYSCLK_300` / `hp=6` clean and measured its **interval cell** — `R1`, `t_entry`, `t_exit` — landing exactly on the trend its neighbours set. That is a **different measurand**, banked in [`../Research/SD-SEAM-SCALING-LAWS.md`](../Research/SD-SEAM-SCALING-LAWS.md) §4. ⛔ **Arm E is still needed for the pad map**; do not read round 77 as having collected it.
 
 ### 3.0 ⛔ PIN THE SAMPLE MODE — the driver changes it inside our own row
 
@@ -333,6 +333,40 @@ sysclks, a launch-delay direction), not a rig wiring detail, so nothing below ne
 | Capture shows stage-4 cards launching MISO measurably later | Q1 solved physically — a card output-delay property, and `+3` is the right *class* of fix |
 
 **A second run is expected.** If run 1 or 2 identifies a mechanism, the follow-up characterises the *correction* rather than the workaround, and the driver change waits for it. Nothing here is a commitment to ship `+3`.
+
+---
+
+### ✅ THE CONSTANT-`hp` ROW IS ANSWERED IN PART — 2026-09-06, crossing 25. **PHASE IS INDEXED BY `hp`, NOT BY CLOCK RATE.**
+
+**Measured on the P2 Edge socket, full 29-row pad maps, `PERIODIC TOOTH ... NO EXCEPTIONS` on every row:**
+
+| arm | `hp` | rate | failing pads | centre |
+|---|---|---|---|---|
+| **F** `SYSCLK_200` | 4 | 25.00 MHz | `2 6 10 14 18 22 26 30` | 4 |
+| **A** `TX_HS` | 4 | **43.75 MHz** | ⭐ `2 6 10 14 18 22 26 30` | 4 |
+| **D** `SYSCLK_250` | 5 | 25.00 MHz | `4 9 14 19 24 29` | 6 |
+
+⭐ **At `hp=4` the tooth set is IDENTICAL at 25.00 MHz and 43.75 MHz** — same residue, same eight
+pads, same centre — while `hp=5` gives a different residue, as it must. The band is a function of
+`hp`. **A per-`hp` table is the correct shape.**
+
+⛔ **TWO OF THREE CELLS, NOT THREE.** The constant-`hp` row registers F (25.00), **B (31.25)** and
+A (43.75). **B was never run.** The conclusion rests on the F/A pair; ⛔ do not upgrade it to a
+three-point result. On the sister limb the collection is **two of four**: F and D were mapped and do
+differ, but **E and C were never run at 25.000 MHz**, so "F, D, E, C bands differ" is supported at F
+and D only.
+
+⚠ **One real difference survives the identical tooth set, and it is the failure MODE, not the
+position:** the same pads report `WRITE-FAIL` at 25 MHz and `OTHER` at 43.75 MHz. Whether that
+distinguishes two failure paths at one phase is open.
+
+⛔ **A round-75 "weak signal" that contradicted this is REFUTED and must not be revived:** it
+reported `pad=2` passing at `hp=4`/43.75 and failing at `hp=4`/25. With the full 29-row map `pad=2`
+is a tooth at 43.75 MHz too. The earlier reading came from two `n=1` rows that were themselves
+unstable.
+
+Full hand-back: [`SOCKET-SHMOO-RUN-NOTES.md`](SOCKET-SHMOO-RUN-NOTES.md) ROUND 76 and its round-75
+addendum; run order [`ROUND-16-RUN-SHEET.md`](ROUND-16-RUN-SHEET.md) crossing 25.
 
 ---
 

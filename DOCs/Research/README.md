@@ -19,3 +19,4 @@ the rest of this folder does not.
 | [CRC-INDUSTRY-PRACTICE.md](CRC-INDUSTRY-PRACTICE.md) | CRC error handling industry practice and host policy |
 | [P2-SMARTPIN-LIVE-UPDATE-REFERENCE.md](P2-SMARTPIN-LIVE-UPDATE-REFERENCE.md) | P2 smart pin live update rules reference |
 | [PNY-MICROSD-SPI-ISSUES.md](PNY-MICROSD-SPI-ISSUES.md) | PNY microSD SPI mode compatibility research |
+| [SD-SEAM-SCALING-LAWS.md](SD-SEAM-SCALING-LAWS.md) | Which parts of an SD transaction's cost are the driver's and which are the interface's, measured on two scaling axes |
