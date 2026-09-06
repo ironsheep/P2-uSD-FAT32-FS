@@ -86,6 +86,12 @@ CON
 OBJ
     sd : "micro_sd_fat32_fs"
 
+DAT
+    ' Pattern labels for the progress markers. DAT, not literals at the call sites, so the
+    ' marker and the verdict line can never drift apart into naming the same pattern two ways.
+    patAName    BYTE    "A", 0
+    patBName    BYTE    "B", 0
+
 VAR
     BYTE    tx_buf[512]
     BYTE    rx_buf[512]
@@ -254,10 +260,28 @@ PUB go() | status, pad, bandLo, bandHi, inBand, center, prodPad, nFail, period, 
           udec_(sd.debugGetEffectiveTxAlignDelay()), " with the rule in its current state")
     debug(" ")
 
+    ' *** THE PROGRESS MARKERS EXIST BECAUSE ROUND 74 SPENT 299 SECONDS SAYING NOTHING. ***
+    ' The per-pad line below prints AFTER both patterns have completed, so a run that stops
+    ' INSIDE a pad emits no line for it at all -- and the transcript then cannot say which of
+    ' the four operations it stopped in, nor even which pattern. Round 74 hung at pad=3 on two
+    ' consecutive runs and the log's last line was pad=2's verdict: the failing pad left no
+    ' trace whatsoever. *** With these markers the LAST LINE OF THE TRANSCRIPT NAMES THE SITE,
+    ' which is the whole difference between a reproducible hang and an unlocated one.
+    '
+    ' *** THEY ARE NOT IN A TIMED PATH AND MUST NOT MOVE INTO ONE. What this instrument measures
+    ' is byte-correctness of a burst the DRIVER times internally; these lines sit between API
+    ' calls, never inside a burst. Round 74's pad=2 completed all four operations in 17-33 ms,
+    ' and four short lines at 2 Mbaud add well under a millisecond -- but the reason they are
+    ' safe is their POSITION, not their cost.
+    '
+    ' *** AND THIS IS WHY THE MAILBOX WATCH IS *NOT* THE ANSWER HERE, THOUGH IT WOULD NAME A
+    ' STRANDED CALLER: SD_INCLUDE_MAILBOX_CHECK puts a hub write INSIDE the driver's timed
+    ' command path, and this instrument's entire subject is phase. Exporting it would change
+    ' what is being measured -- the de-gating lesson from task #168, arrived at again.
     repeat pad from PAD_MIN to PAD_MAX
         sd.debugSetTxAlignDelay(pad)
-        verdictA[pad] := onePoint(SECTOR_A, 0)
-        verdictB[pad] := onePoint(SECTOR_B, 1)
+        verdictA[pad] := onePoint(SECTOR_A, 0, pad, @patAName)
+        verdictB[pad] := onePoint(SECTOR_B, 1, pad, @patBName)
         debug("* pad=", udec_(pad), ": A=", zstr_(verdictName(verdictA[pad])), "  B=", zstr_(verdictName(verdictB[pad])))
 
     ' ==================================================================================
@@ -482,15 +506,25 @@ PRI buildCidStrings(p_cid) | idx
     BYTE[@cidPnm][5] := 0
 
 
-PRI onePoint(sector, patSel) : verdict | idx, status, corr, prev, nxt, late, early, nCorr, nLate, nEarly
+PRI onePoint(sector, patSel, padNum, p_patName) : verdict | idx, status, corr, prev, nxt, late, early, nCorr, nLate, nEarly
 ' Write the selected pattern to sector, read it back, classify.
+'
+' padNum and p_patName are carried ONLY so the read marker can name where a stall sits. They
+' take no part in the measurement and nothing branches on them.
 
     repeat idx from 0 to 511
         tx_buf[idx] := patByte(patSel, idx)
 
+    debug(". pad=", udec_(padNum), " ", zstr_(p_patName), " write")
+
     status := sd.writeSectorRaw(sector, @tx_buf)
     if status < 0
         return V_WRFAIL
+
+    ' Printed BETWEEN the write and the read, so the two halves of a pad are distinguishable
+    ' in a transcript that stops. A write that never returns leaves the "<pat> write" marker
+    ' standing as the last line; a read that never returns leaves this one.
+    debug(". pad=", udec_(padNum), " ", zstr_(p_patName), " read")
 
     bytefill(@rx_buf, $5A, 512)
     status := sd.readSectorRaw(sector, @rx_buf)
