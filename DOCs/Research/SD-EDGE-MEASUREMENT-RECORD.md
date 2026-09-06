@@ -58,6 +58,52 @@ capture that spans a write's CS rise together with the following CS fall, or the
 treatment — a decision, not a re-run. `W10` and `W11` are excluded by design and belong to the
 driver-side `GETCT` counter (task #148), not to the capture instrument.
 
+### ⛔ ROUND 78 (2026-09-06) RAN THE BUSY-RELEASE ARM FOR W12 AND W13. IT ADVANCED NEITHER, AND THIS PAGE SAID SO TWO DAYS EARLIER.
+
+**What was commissioned:** crossing 27 sent the bench to `-D WRITE_CAPTURE -D ARM_AT_BUSY_RELEASE`
+to settle *"W12 — the spec's eight trailing clocks after the CRC status token, which this driver has
+never been verified to provide."*
+
+⛔ **BOTH HALVES OF THAT SENTENCE WERE WRONG, AND BOTH WERE ALREADY ANSWERED ON THIS PAGE.**
+
+1. **W12 had been verified since 2026-09-04** — the row above reads *at least 504 clocks (a floor)*
+   against a registered *at least 8*, **as registered**. Round 78 re-measured it as **8**, which is a
+   weaker lower bound than the 504 already recorded. ⭐ It confirms rather than advances.
+2. **W13 cannot be reached by this arm, and the paragraph at the top of this section says why:**
+   *"The busy-release-armed capture does not rescue it either: that arm opens after the write's CS
+   rise has already happened, so it holds a poll fragment and a `CMD13`, and no write transaction at
+   all."*
+
+⭐⭐ **THAT PREDICTION IS EXACTLY WHAT ROUND 78 CAPTURED**, which is worth stating because it is a
+clean confirmation of a host-side deduction: the decode reads `$FF` trailing byte → **CS rise** →
+`$4D` (CMD13 `SEND_STATUS`) → args + CRC → `R2 = $00 $00`. **A poll fragment and a CMD13, and no
+write transaction — as predicted, two days in advance, with no hardware.**
+
+⚠ **So the "8 SCK rises between CS fall and rise" are the teardown of the BUSY-POLL envelope, not
+the clocks after the CRC status token.** The status token precedes the busy period; this window
+opens at its release. The bench flagged the gap itself and derived the only claim the window
+supports — *at least 8 somewhere after the token* — which is correct and which the existing 504
+already covers.
+
+### ⭐ WHAT ROUND 78 DID CONTRIBUTE, AND IT IS NOT NOTHING
+
+**The complete write teardown, decoded end to end, which no capture had shown:** trailing clocks with
+CS still asserted → deselect → `CMD13 SEND_STATUS` → `R2 = $00 $00`, no error. **A well-behaved
+teardown, measured rather than assumed.** That is new evidence about what the driver does after a
+write, even though it is neither W12 nor W13.
+
+⛔ **W13's disposition is UNCHANGED and still needs a decision, not a re-run:** either a capture
+spanning a write's CS rise *together with the following CS fall*, or the `W10`/`W11` treatment of
+moving it to a driver-side counter.
+
+### ⛔ THE PROCESS FAILURE, RECORDED BECAUSE IT IS THE SECOND OF ITS KIND IN ONE SESSION
+
+The container commissioned a bench run for two rows **this page had already settled**, by taking the
+task text's *"never been verified"* at face value instead of reading the artifact. The project's own
+standing rule is *check the artifact before requesting a run*, and it exists because it has already
+closed three planned tasks for free. ⭐ **A stale task text is an assertion about the tree; this page
+is closer to the tree than the task text is, and it should have been read first.**
+
 ### Read arm — 3 departures, 5 as registered, 5 first readings
 
 | id | value | registered | verdict |
