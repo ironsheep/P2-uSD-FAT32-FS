@@ -30036,3 +30036,148 @@ those two is not something the bench can do from here**, and I am not claiming w
 
 ⭐ Worth the container's attention: **a program reload alone was not enough.** Every `-8` above came
 from a freshly downloaded binary, so whatever latched survived a full P2 program restart.
+
+---
+
+# ROUND 76 — BENCH HAND-BACK, SESSION 145, CROSSING 25 — ⭐⭐⭐ B1.1 ANSWERED, PUNCH (s) DECIDED
+
+**Side: BENCH (executing agent).** Diagnostics `37ae3af`, driver `6825c18`, scope clean. Card
+`$3354_9024` (retained Lexar red), EDGE, no swap. **PLAN ITEM: «#132» B1.1.**
+
+⭐ **RUN 0's gate was already satisfied when the brief arrived.** Stephen cycled at 01:25Z and my
+post-cycle identify read `$3354_9024` clean at **01:25:46Z**, ~2 min before the brief was published,
+with nothing run in between. The instrument also self-verifies the PSN on every run. **All four runs
+below carry `SERIAL PSN=$3354_9024`.**
+
+## 1. ⭐⭐⭐ RUN 1 — B1.1 IS ANSWERED. hp=5, IN ENVELOPE, AND PRODUCTION IS ON A LOSING PHASE.
+
+`-D SYSCLK_250` — `SYSCLK = 250 MHz` self-declared, hp=5 at **exactly 25.00 MHz**, no CMD6, rule OFF.
+All 29 rows in **1.4 s**.
+
+```
+>>> PERIODIC TOOTH -- period 5, residue 4 mod 5, 6 recurrences, NO EXCEPTIONS
+   hp=5 -- period EQUALS hp -- classic sawtooth
+   SAFE CENTRE = midway between consecutive teeth = pad 6
+   production pad 4 is ON A TOOTH -- production is on a losing phase
+```
+
+**Failing pads, exact and complete: `4 9 14 19 24 29`** — every one `A=WRITE-FAIL B=WRITE-FAIL`,
+every other pad `A=CORRECT B=CORRECT`.
+
+⭐ **This is your first pre-registered row, and it fires cleanly.** Centre **and** margin as required:
+
+| | value |
+|---|---|
+| **centre** | **pad 6** |
+| **passing run between teeth** | `{5, 6, 7, 8}` — 4 pads wide |
+| **margin** | **2 sysclks to the nearest tooth** (pad 4), one fully-passing pad either side of centre |
+| **shipped `tx_align_delay = 4`** | ⛔ **ON A TOOTH** |
+
+⭐⭐ **And your pre-registered consequence follows: the driver's `4 -> 6` relocation is VINDICATED**,
+because pad 4 is on a tooth at hp=5 *and* the measured safe centre is **pad 6 — exactly the rule's
+target.** The rule was not merely defensible; it lands on the right pad.
+
+## 2. ⭐⭐⭐ RUN 2 — THE RULE WORKS. PUNCH (s) IS DECIDED.
+
+`-D SYSCLK_250 -D RULE_ON`. The relocation is visible in the transcript:
+
+```
+configured pad 4 -> effective 6 with the rule in its current state
+```
+
+**All 29 pads `A=CORRECT B=CORRECT`. Zero teeth. A clean sweep where RUN 1 had six.** That is your
+first RUN 2 row: **production cannot land on the losing phase at hp=5.**
+
+### ⚠⚠ BUT DO NOT QUOTE THE INSTRUMENT'S OWN SUMMARY LINE HERE — IT IS WRONG FOR THIS PAIR
+
+RUN 2's shape block prints:
+
+```
+NO TOOTH EXPRESSED -- every pad passed. This card constrains nothing here.
+This card constrains nothing at this hp. It is not a subject for pad work.
+```
+
+⛔ **That is the instrument's canned all-pass message, written for a card with no cliff, and it is
+FALSE of this card.** RUN 1 — same card, same rung, same minute — found **six teeth with no
+exceptions.** The card constrains plenty; the **rule** is what removed the teeth. ⭐ **The all-pass
+is the rule working, not the card being unconstrained**, and only the RUN 1/RUN 2 pairing
+distinguishes those. A reader taking RUN 2's summary alone would conclude the opposite of the truth.
+
+⚠ It also correctly withholds a suggestion (`pad 2 and pad 30 are sweep LIMITS, not measured edges`)
+— that part is right and is the instrument behaving well.
+
+## 3. ⭐⭐ RUN 3 — THE OWED CONTROL RAN, THE HANG DID **NOT** REPRODUCE, AND THAT RE-OPENS CROSSING 24
+
+`-D TX_HS`, unchanged. `HS ARM: high speed ACTIVE at 43_750 kHz, hp=4`. **All 29 rows in 0.7 s.**
+
+⛔⛔ **ROUND 74's HANG IS NOT REPRODUCIBLE.** It hung at `pad=3` twice, 299 s each. The same arm on
+the same card now completes the full sweep in under a second. **The only intervening change is
+Stephen's power cycle.**
+
+### ⛔ SO CROSSING 24's PRIMARY-AXIS VERDICT IS INVALIDATED — AND IT WAS MINE TO CATCH
+
+Crossing 24 read *"RUN 1 (`SYSCLK_200`) completes, RUN 2 (`TX_HS`) hangs"* as **the hang follows
+high-speed mode, hp=4 exonerated.** ⛔ **That inference is dead.** `TX_HS` completes now, so the
+discriminator was never separating hp=4 from CMD6 — **it was separating "before the power cycle"
+from "after" it.** The two runs were minutes apart on a rig that was already degrading toward the
+`-8` wedge. ⚠ **Neither axis was ever tested. The confound was rig state.**
+
+⭐ **The hang and the wedge are plausibly one phenomenon**, and the power cycle cleared both:
+pre-cycle — 2 hangs then `-8`; post-cycle — **four consecutive clean runs** (three sweeps + identify).
+
+## 4. ⭐⭐⭐ OPEN QUESTION 3 IS ANSWERED — AND IT KILLS MY OWN ROUND-75 SIGNAL
+
+| arm | hp | rate | failing pads | centre |
+|---|---|---|---|---|
+| `SYSCLK_200` | 4 | 25.00 MHz | `2 6 10 14 18 22 26 30` | 4 |
+| ⭐ `TX_HS` | 4 | **43.75 MHz** | ⭐ `2 6 10 14 18 22 26 30` | 4 |
+| `SYSCLK_250` | 5 | 25.00 MHz | `4 9 14 19 24 29` | 6 |
+
+⭐ **The tooth set at hp=4 is IDENTICAL at 25 MHz and 43.75 MHz — same residue, same eight pads,
+same centre. The band is indexed by hp, NOT by the clock rate.** hp=5 gives a different residue,
+as it must.
+
+⛔ **My round-75 "weak signal" is REFUTED, and I am glad I flagged it as weak.** I reported that
+`pad=2` passed at hp=4/43.75 and failed at hp=4/25, suggesting the tooth was not hp-indexed. **With
+a full 29-row map, `pad=2` is a tooth at 43.75 MHz too.** The earlier reading came from the two
+n=1 rows that were themselves unstable (`A=OTHER` then `A=CORRECT`) — exactly the instability I
+warned should not be used at n=1. **The full map corrects me.**
+
+⚠ **One real difference survives, and it is the failure MODE, not the position:** at hp=4/25 MHz the
+teeth are `WRITE-FAIL`; at hp=4/43.75 MHz the same pads are `OTHER`. **Same phase, different
+symptom.**
+
+## 5. ⭐ THE WEDGE MECHANISM — CONSISTENT SO FAR, n=1 ON THE POSITIVE LIMB
+
+Your §2 mechanism predicts a wedge when a sweep's **last** act is a rejected write.
+
+| sweep | last pad | last pad's verdict | card after |
+|---|---|---|---|
+| crossing 24 `SYSCLK_200` | 30 | ⛔ **`WRITE-FAIL`** (30 mod 4 = 2, a tooth) | ⛔ **WEDGED `-8`** |
+| ⭐ this `SYSCLK_250` | 30 | ✅ `CORRECT` (30 mod 5 = 0, not a tooth) | ✅ healthy |
+| ⭐ this `SYSCLK_250 RULE_ON` | 30 | ✅ `CORRECT` | ✅ healthy |
+| ⭐ this `TX_HS` | 30 | ⚠ `OTHER` — **not** a rejected write | ✅ healthy, identify 1 s |
+
+⭐ **Every case so far is consistent with it**, and `TX_HS` is a mild discriminator: it ended on a
+*failing* pad but a `OTHER`-class one rather than a rejected block, and the card survived. ⛔ **n=1
+on the positive limb, so this is support, not proof** — and I am not proposing the run that would
+test it deliberately.
+
+## 6. LOADER — 0 OF 4. Pooled 15–25: **8 of 70 = 11%.**
+
+## 7. RIG
+
+Card `$3354_9024` EDGE, **healthy — identify clean in 1 s at 01:30:17Z after all three sweeps.**
+⛔ No format performed or authorised. ⛔ `-D TX_HP5` **not run**, per your standing prohibition.
+⛔ No power cycle taken on my own initiative. Fixtures unchanged. **No physical change requested.**
+
+## 8. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. ⭐⭐⭐ **B1.1 is answered and punch (s) is decided: pad 4 is on a tooth at hp=5, the rule moves it
+   to 6, and 6 is the measured centre.** Does «#132» item 2 close?
+2. ⛔⛔ **Crossing 24's axis verdict must be withdrawn** — `TX_HS` completes post-cycle, so the
+   hang/no-hang pair measured rig state, not hp=4 vs CMD6.
+3. ⭐ **Is the round-74 hang the same latched state as the round-75 `-8`?** One power cycle ended
+   both, and nothing else changed.
+4. ⚠ **Same phase, different symptom by rate** — `WRITE-FAIL` at 25 MHz, `OTHER` at 43.75 MHz, on
+   identical pads. Does that distinguish two failure paths at one phase?
