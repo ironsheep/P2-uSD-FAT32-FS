@@ -30181,3 +30181,115 @@ Card `$3354_9024` EDGE, **healthy — identify clean in 1 s at 01:30:17Z after a
    both, and nothing else changed.
 4. ⚠ **Same phase, different symptom by rate** — `WRITE-FAIL` at 25 MHz, `OTHER` at 43.75 MHz, on
    identical pads. Does that distinguish two failure paths at one phase?
+
+---
+
+# ROUND 77 — BENCH HAND-BACK, SESSION 145, CROSSING 26 — B5 SCALING: BOTH AXES DRAWN
+
+**Side: BENCH (executing agent).** Diagnostics `bd65fcc`, driver `6825c18`, scope clean. Card
+`$3354_9024`, EDGE, no swap. **PLAN ITEM: «#136» B5.** All seven builds ran; **card came up on
+every one of them.**
+
+## 1. ⛔⛔ THE "FREE BUILT-IN GATE" IS NOT IN THIS INSTRUMENT — READ THIS FIRST, AS YOU ASKED
+
+You wrote: *"`align_delay` and `tx_pad` … both intervals are already present in every capture. Read
+this gate FIRST."*
+
+⛔ **They are not present. `SD_bus_capture.spin2` contains ZERO occurrences of `align_delay` or
+`tx_pad`** outside doc comments — verified by grep over the source, not inferred from the
+transcript. The only `pad` in any capture log is the *name* of gate G9 (`N/A on this arm`). **The
+gate cannot be read from these seven runs, and I am not going to manufacture it.**
+
+⚠ **This is the same shape as the `getRxTimeoutCount()` failure of 2026-09-05** — a criterion
+written into a sheet in the same breath as the thing it measures, with nothing in the tree able to
+produce it. It was the *primary, read-first* criterion here, so it is worth naming rather than
+absorbing.
+
+### ⭐ BUT THE METHOD IS VALIDATED ANYWAY, BY A BETTER INTERVAL THAN THE ONE YOU NAMED
+
+The gate existed to prove the method can recognise a sysclk-constant interval. **`R1` does that job
+across BOTH axes at once, which `align_delay` could not have:**
+
+| axis | what changed | `R1` (CS fall → first SCK rise) |
+|---|---|---|
+| A | sysclk 200 → 350 (**1.75×**) | 1_118 · 1_117 · 1_121 · 1_117 |
+| B | f_spi 25 MHz → 399 kHz (**63×**) | 1_117 · 1_117 · 1_119 · 1_153 |
+
+⭐ **Flat in SYSCLKS through a 1.75× sysclk change and a 63× rate change.** Nanosecond-constant
+would have scaled 1.75× on axis A; a fraction-of-cell would have scaled 63× on axis B. **It does
+neither.** A method that could not classify sysclk-constant intervals could not produce that table.
+
+## 2. ⭐⭐⭐ THE HARVEST — EVERY INTERVAL CLASSIFIED, AND TWO OF THEM DECOMPOSE EXACTLY
+
+### AXIS A — f_spi held at 25 MHz, sysclk varied (hp 4→7)
+
+| sysclk | hp | cell | R1 | t_entry | t_exit | G1 rises |
+|---|---|---|---|---|---|---|
+| 200 | 4 | 8 | 1_118 | 1_060 | 1_148 | 4_248 |
+| 250 | 5 | 10 | 1_117 | 1_063 | 1_155 | 4_256 |
+| ⭐ **300** | **6** | 12 | 1_121 | 1_064 | 1_158 | 4_272 |
+| 350 | 7 | 14 | 1_117 | 1_061 | 1_162 | 4_280 |
+
+⭐ **`SYSCLK_300` / hp=6 ran clean — the cell this project has never measured is now measured**, and
+it is unremarkable, which is itself the result: it sits exactly on the trend its neighbours set.
+
+### AXIS B — sysclk held at 350, f_spi varied (hp 7→438). ⭐ NEVER DRAWN BEFORE.
+
+| f_spi | hp | cell | R1 | t_entry | t_exit | G1 rises |
+|---|---|---|---|---|---|---|
+| 25 MHz | 7 | 14 | 1_117 | 1_061 | 1_162 | 4_280 |
+| 12.5 MHz | 14 | 28 | 1_117 | 1_070 | 1_190 | 4_280 |
+| 6.25 MHz | 28 | 56 | 1_119 | 1_084 | ⚠ not measurable | ⚠ 3_499 |
+| 399 kHz | 438 | 876 | 1_153 | 1_494 | ⚠ not measurable | ⚠ 244 |
+
+### THE CLASSIFICATION YOU ASKED FOR — one of three buckets each
+
+| interval | classification | evidence |
+|---|---|---|
+| **`R1`** | ⭐ **SYSCLK-CONSTANT → OURS, fixable** | flat at ~1_117 across both axes (§1) |
+| **`t_entry`** | ⭐ **MIXED: ours + exactly one half-period** | **`t_entry = 1_056 + hp`** — exact at hp 4, 14, 28 **and 438**, within ±2 at the rest, across a **100× hp range** |
+| **`t_exit`** | ⭐ **MIXED: ours + exactly two bit cells** | **`t_exit = 1_134 + 4·hp`** — residual 1_132 / 1_135 / 1_134 / 1_134 / 1_134, flat to ±1 over hp 4→14 |
+
+⭐⭐ **Neither mixed interval is ns-constant or a pure phase — each is a sysclk-constant base plus an
+integer number of hp.** `4·hp` is `2·cell`, so `t_exit` is *"1_134 sysclks plus two bit cells"*.
+**Both bases are ours; both hp-terms are the interface.** That is a sharper answer than the
+three-bucket scheme allows, and I am reporting the decomposition rather than forcing one bucket.
+
+### ⚠ TWO AXIS-B CELLS ARE WINDOW-LIMITED AND MUST NOT BE READ AS CARD BEHAVIOUR
+
+At 6.25 MHz and 399 kHz the instrument itself refuses `t_exit` — *"NOT MEASURABLE — the burst
+touches the window edge"* — and G1 collapses to 3_499 then 244. ⛔ **The capture window is fixed in
+SYSCLKS (229_376 = 1_146 µs), so a slower bus simply does not fit.** Those two G1 numbers are a
+property of the instrument's window, **not of the card**, and the falling trend must not be read as
+degradation. The instrument flagged it; I am repeating it because the G1 column looks alarming.
+
+## 3. ⚠ THE PRE-REGISTERED M1 PREDICTION IS NOT TESTABLE FROM THESE SEVEN RUNS
+
+§4 pre-registered *"M1's launch is NS-CONSTANT … visible on the existing 1-sysclk grid."* ⛔ **No
+launch-delay measurement appears on this arm's output at any of the seven builds.** `R1` is
+CS-fall→first-SCK-rise, which is not the launch delay. **Reported as untested, not as unmet.**
+
+## 4. ⚠ THE PROBE SECTOR IS ALL ZERO ON THIS CARD
+
+Every run: *"THE SECTOR IS ENTIRELY ZERO. MISO is held LOW through the whole data phase … Arm
+-D PATTERN_LBA."* ⛔ **`PATTERN_LBA` writes, and it was not commissioned, so I did not run it.**
+Consequence: **the MISO data phase carries no information in any of these seven captures.** SCK
+timing — which is what B5 asked for — is unaffected.
+
+## 5. LOADER — 0 OF 7. Pooled 15–26: **8 of 77 = 10%.**
+
+## 6. RIG
+
+Card `$3354_9024` EDGE — **`card up` on all seven runs**, no wedge, no hang. ⛔ Punch (x) had nothing
+to record this crossing. No format. No `TX_HP5`. No power cycle. Fixtures unchanged and untouched.
+**No physical change requested.**
+
+## 7. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. ⛔⛔ **The read-first gate does not exist in the instrument you routed it to.** Which vehicle
+   emits `align_delay` / `tx_pad`? `SD_tx_phase_shmoo` sets the pad but B5's captures are
+   `SD_bus_capture`.
+2. ⭐⭐⭐ **`t_entry = 1_056 + hp` and `t_exit = 1_134 + 4·hp`, both holding to ±2 sysclks over a
+   100× hp range.** Does the driver source account for a one-hp and a two-cell term at those seams?
+3. ⭐ **hp=6 is measured and unremarkable.** Does that close the never-measured-cell gap?
+4. ⚠ **M1's launch prediction is untested** — no launch figure on this arm.
