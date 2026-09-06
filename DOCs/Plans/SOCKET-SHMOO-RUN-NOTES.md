@@ -29792,3 +29792,111 @@ not re-read this crossing, and not assumed either way. Fixtures unchanged and un
    timeouts whenever a successful init preceded it.
 3. ⭐ **Were crossings 17–19 measuring a cold-path co-symptom rather than the fault?** §2 is the
    first evidence that separates the four stalls from the failure they were assumed to constitute.
+
+---
+
+# ROUND 74 — BENCH HAND-BACK, SESSION 145, CROSSING 23 — ⛔ HARD STOP: THE SWEEP HANGS
+
+**Side: BENCH (executing agent).** Driver `6825c18`, diagnostics/scope `cde1094` — verified before
+building. **PLAN ITEM: «#132» B1.1**, the `tx_align_delay` losing-phase arm.
+
+## 1. ✅ THE PRECONDITION IS FULLY MET — RIGHT CARD, RIGHT SPEED, CONFIRMED TWO WAYS
+
+**Stephen swapped the card** (asked 00:42Z, `rdy` 00:54Z). Identify @ 00:54:54Z:
+
+```
+Longsys/Lexar MSSD0 SDXC 58GB [FAT32] SD 6.x rev6.1 SN:$3354_9024 2024/11
+CARD-ID: $AD_MSSD0_6.1_33549024_202411   cardWarnings() = $00
+```
+
+⭐ **`$3354_9024` — the RETAINED, CATALOGUED Lexar red**, not either deploy-bound one-shot unit.
+✅ **No all-$FF row** — the 2026-08-31 first-insertion failure did not recur, so no reseat was needed.
+
+✅ **And the instrument self-verified both card and speed on every run:**
+```
+>>> SERIAL PSN=$3354_9024  PNM='MSSD0' <<<
+HS ARM: high speed ACTIVE at 43_750 kHz, hp=4
+```
+⭐ **43_750 kHz is exactly §5.4's measured figure.** The card negotiated, the arm engaged, and
+**the out-of-envelope confound that voided the previous attempt is gone.** The card can be asked
+the question.
+
+### ⚠ THE SHEET NAMED THE INSTRUMENT BUT NOT THE ARM — I DERIVED IT, AND IT WAS RIGHT
+
+`SD_tx_phase_shmoo` has three arms and the choice was load-bearing:
+
+- ⛔ **`-D TX_HP5`** (35 MHz, DEFAULT mode) would have **repeated the exact confound**. I measured
+  this Lexar's `CSD claims TRAN_SPEED = 25 MHz` — **the same declaration `$0000_0F14` makes.** Its
+  43_750 kHz comes from CMD6 high-speed, not from default mode, so 35 MHz in default mode is
+  ~40 % out of envelope on this card too.
+- ✅ **`-D TX_HS`** (hp=4 inside *verified* high-speed mode) is the arm whose header requires a
+  negotiating card and refuses otherwise — matching the sheet's "declines" row — and at 350 MHz
+  sysclk it lands on **43.75 MHz**, the sheet's own cited figure.
+
+The sheet's wording selected it: *"at the speed the card actually negotiates"*, *"inside its
+declared speed envelope"*. **The instrument's `HS ARM ... ACTIVE` banner confirms the choice.**
+⚠ Recording it because the next session should not have to re-derive it: **the arm is `-D TX_HS`.**
+
+## 2. ⛔⛔ THE HARD STOP — THE SWEEP HANGS AT `pad=3`, DETERMINISTICALLY
+
+| run | rows emitted | last row | outcome |
+|---|---|---|---|
+| B1.1 #1 | **1** of 29 | `pad=2: A=OTHER  B=CORRECT` | ⛔ timeout 300 s, exit 124 |
+| B1.1 #2 | **1** of 29 | `pad=2: A=CORRECT B=CORRECT` | ⛔ timeout 300 s, exit 124 |
+
+**Both runs die in `pad=3`, having emitted exactly one row.** ⭐ For scale: the same instrument's
+hp=7 control emitted the full **29 rows** (`logs/SD_tx_phase_shmoo_260901-*.log`, three runs) and
+item 1 completed 45 rows in 31 s. **One row in 300 s is a hang, not slowness.**
+
+⛔ **This is central §4.5 — a hang — so it stops everything on the spot.** Bounded at §4.1's one
+confirming repeat, which is what established determinism. **No third attempt.**
+
+### ⚠ AND `pad=2` IS NOT STABLE BETWEEN RUNS
+
+`A=OTHER` on run 1, `A=CORRECT` on run 2; `B=CORRECT` both. **Same pad, same card, same binary,
+minutes apart, different classification.** ⚠ So even the one row we get is not a reliable single
+reading, and **no pad verdict from this arm should be taken at n=1.**
+
+## 3. ✅ THE CARD IS UNHARMED — CHECKED AFTER EACH HANG, READ-ONLY
+
+Identify @ 01:02:11Z and @ 01:07:51Z: both clean in **1 second**, `$3354_9024`,
+`cardWarnings() = $00`. ⭐ **The card is not wedged and not damaged — the hang is in the RUN, not
+in the card.** Checks were read-only by design; nothing was written to diagnose.
+
+⚠ **WRITES DID OCCUR.** The sweep writes patterns A and B to its scratch sectors per pad, so
+`pad=2` completed writes on both runs and `pad=3` was interrupted mid-operation. **The Lexar's
+scratch sectors have been written twice.** No format was performed and none is authorised — the
+format grant's roster is closed on `$0000_0F14` and does **not** reach this card.
+
+## 4. ⛔ THE QUESTION IS UNANSWERED, AND NONE OF THE THREE PRE-REGISTERED ROWS FIRES
+
+No band, no centre, no margin — **and I am not reporting a band from one unstable row.** The three
+pre-registered outcomes were *band exists*, *all pads fail*, and *card declines*. **The card did
+NOT decline** (it negotiated 43_750 kHz), and the sweep never ran far enough to say anything about
+pads. ⭐ *"The instrument hangs"* is off-table, so I am handing it back rather than forcing the
+result into a row that does not fit.
+
+⭐ `a96149a`'s ALL-PADS-FAIL guard never came into play — the run never reached shape analysis.
+
+## 5. LOADER — 0 OF 5
+
+Two sweeps, three identifies. Zero verification failures. **Pooled 15–23: 8 of 63 = 13%.**
+
+## 6. RIG
+
+**Card `$3354_9024` (retained Lexar red 64 GB) now seated on EDGE**, `asserted:` by Stephen
+00:54Z, **`verified:`** by instrument three times since. `$0000_0F14` (Gigastone, volume
+`P2-BENCH`) is **out of the socket** — its LBA 100000 question travels with it, still unverified.
+Fixtures unchanged and untouched. **No further physical change requested.**
+
+## 7. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. ⭐⭐⭐ **Why does the sweep hang at `pad=3` at hp=4 / 43.75 MHz when it completes all 29 pads at
+   hp=7 / 25 MHz?** The card is healthy either side of the hang.
+2. ⭐⭐ **Is this the same unbounded-wait class as «#172», or a different one?** ⚠ I am flagging the
+   resemblance and **not** claiming it: this is a hang in the WRITE path at high speed, whereas
+   «#172» is a receive-side bound at init. **«#172» is frozen and I have spent no bench time on it.**
+3. ⭐ **`pad=2` classified differently on two consecutive runs.** Does the arm need repeats per pad
+   to be readable at hp=4 at all?
+4. ⚠ **Confirm `-D TX_HS` was the intended arm** — the sheet named the instrument but not the flag,
+   and §1 records why the alternative would have re-run the voided experiment.
