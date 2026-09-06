@@ -29900,3 +29900,109 @@ Fixtures unchanged and untouched. **No further physical change requested.**
    to be readable at hp=4 at all?
 4. ⚠ **Confirm `-D TX_HS` was the intended arm** — the sheet named the instrument but not the flag,
    and §1 records why the alternative would have re-run the voided experiment.
+
+---
+
+# ROUND 75 — BENCH HAND-BACK, SESSION 145, CROSSING 24 — ⭐ RUN 1 ANSWERS B1.1; ⛔ THE CARD THEN WEDGED
+
+**Side: BENCH (executing agent).** Diagnostics `37ae3af` verified before building; driver unchanged
+at `6825c18`. Card `$3354_9024` (retained Lexar red), EDGE, no swap.
+
+**PLAN ITEM:** «#132» B1.1.
+
+## 1. ⭐⭐⭐ RUN 1 COMPLETED ALL 29 ROWS — AND IT ANSWERS THE CAMPAIGN'S FIRST TWO OPEN QUESTIONS
+
+`-D SYSCLK_200` — hp=4 in STANDARD mode at 25 MHz, no CMD6, **in envelope**. Self-declared
+`SYSCLK = 200 MHz`, self-verified `SERIAL PSN=$3354_9024 PNM='MSSD0'`, `rule OFF`.
+
+**The whole sweep took 1.33 s** (19:20:00.911 → 19:20:02.241). ⭐ Against 299 s for one pad under
+`TX_HS`, that is the "hang, not slowness" call settled beyond argument.
+
+```
+>>> PERIODIC TOOTH -- period 4, residue 2 mod 4, 8 recurrences, NO EXCEPTIONS
+   hp=4 -- period EQUALS hp -- classic sawtooth
+   SAFE CENTRE = midway between consecutive teeth = pad 4
+   production pad 4 is clear of the teeth
+```
+
+**Failing pads, complete and exact: `2 6 10 14 18 22 26 30`** — every one `A=WRITE-FAIL B=WRITE-FAIL`,
+every other pad `A=CORRECT B=CORRECT`. **Eight teeth, no exceptions, a textbook sawtooth.**
+
+### ⭐ THE ANSWERS, WITH CENTRE **AND** MARGIN AS THE SHEET REQUIRES
+
+| open question | answer |
+|---|---|
+| **1. Does a usable band exist at hp=4, and where is its centre and margin?** | ⭐ **YES. Centre = pad 4. Margin = ±1 pad** — the passing run between the teeth at 2 and 6 is exactly `{3, 4, 5}`, so the centre sits 2 pads from each tooth with one wholly-passing pad either side. |
+| **2. Is the production pad inside or outside that band?** | ⭐ **INSIDE — and it IS the centre.** Shipped `tx_align_delay = 4` lands exactly on the safe centre at hp=4. The instrument says so itself: *"production pad 4 is clear of the teeth."* |
+
+### ⚠ AND A WEAK SIGNAL ON QUESTION 3, FLAGGED AS WEAK
+
+Under `TX_HS` (hp=4, sysclk 350, **43.75 MHz**) `pad=2` **passed** both runs. Under `SYSCLK_200`
+(hp=4, sysclk 200, **25 MHz**) `pad=2` **fails**. ⚠ **Both are hp=4, so the tooth position may not be
+fixed by hp alone** — but the `TX_HS` reading is n=1 per run and was itself **unstable**
+(`A=OTHER` then `A=CORRECT`). ⛔ **Not a finding. Recorded as a question, not an answer.**
+
+## 2. ⛔ THE CONTROL DID NOT RUN — AND IT FAILED IN A THIRD WAY, NOT THE PRE-REGISTERED ONE
+
+RUN 2 (`-D TX_HS`, unchanged but for the markers) **did not hang and did not sweep.** It never
+reached pad 1:
+
+```
+[19:21:03.521] ERROR: initCardOnly failed: -8
+```
+
+`-8` is `E_NO_CARD`. **Six seconds, no banner beyond the header, zero pad rows, zero markers.**
+
+⚠⚠ **THIS IS NOT YOUR "Run 2 does not reproduce the hang" ROW, AND THE DIFFERENCE MATTERS.** That
+row contemplated the control **completing** — a contradiction that would invalidate RUN 1. What
+happened instead is that **the control could not start.** So:
+
+⭐ **RUN 1 is UNVALIDATED, not CONTRADICTED.** Nothing measured today disagrees with it: its 29 rows
+are internally consistent, its period-4 sawtooth has *no exceptions*, it self-verified the card, and
+it completed. ⛔ **But the paired control is owed and I am not claiming the primary axis is settled.**
+The pre-registered *"hp=4 is exonerated"* verdict needs a `TX_HS` run that actually reaches the sweep.
+
+## 3. ⛔⛔ THE CARD IS WEDGED — `-8`, TWICE INDEPENDENTLY, AND I HAVE NOT POWER-CYCLED IT
+
+| time | event | result |
+|---|---|---|
+| 01:07:51Z | identify (after round 74's two hangs) | ✅ clean, **1 s**, `warnings=$00` |
+| 01:19:49–01:20:02Z | **RUN 1**, writes at all 29 pads | ✅ completed, PSN verified |
+| 01:20:46–01:21:04Z | **RUN 2** `initCardOnly` | ⛔ **`-8`**, ~6 s |
+| 01:21:26–01:21:43Z | identify, **read-only** | ⛔ **`-8` — "the card is not readable"**, 8 s retry ladder |
+
+**The card was healthy after the hangs, survived RUN 1 in full, and was wedged by the time RUN 2
+initialised.** Two independent confirmations of `-8`; §4.1's one repeat is satisfied.
+
+⛔ **`-8` after a healthy run is «#3240»'s signature, and this project's overlay says its
+reappearance is a FINDING, not a nuisance — "say so in the hand-back rather than power-cycling and
+moving on." So I have not power-cycled, and the rig is being handed back in the wedged state on
+purpose.** The remedy is Stephen's physical action and I have requested it.
+
+⚠ **What I can and cannot say about the cause.** RUN 1 completed cleanly and END_SESSIONed, so it
+did not obviously leave the card mid-operation — but it did write at all 29 pads including 8
+WRITE-FAIL pads, and it ran at **sysclk 200** where every other run this session ran at 350. ⛔ **I
+am not choosing between "RUN 1 wedged it", "the sysclk change wedged it" and "high-speed entry in
+RUN 2 wedged it." The timeline is what I have.**
+
+## 4. LOADER — 0 OF 3
+
+RUN 1, RUN 2, identify. Zero verification failures. **Pooled 15–24: 8 of 66 = 12%.**
+
+## 5. RIG — ⚠ HANDED BACK WEDGED, POWER CYCLE REQUESTED
+
+Card `$3354_9024` seated on EDGE, **currently not readable (`-8`)**. ⛔ No format performed or
+authorised — the grant's roster is closed on `$0000_0F14`. The sweep's scratch LBAs were written by
+RUN 1 by design. Fixtures unchanged and untouched.
+
+## 6. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. ⭐⭐⭐ **B1.1 has its band at hp=4: centre pad 4, margin ±1, production pad on the centre.** Does
+   that close «#132» item 2, or does it need the `TX_HS` control first?
+2. ⭐⭐ **The control is owed.** `TX_HS` failed to start rather than failing to hang, so the primary
+   axis (hp=4 vs high-speed entry) is **not** yet separated.
+3. ⛔ **The card wedged with `-8` between two runs, minutes apart.** «#3240» is supposed to be fixed.
+   ⚠ Its reappearance on a *different card* and a *different path* (`initCardOnly`, not
+   unmount→mount) may be a wider defect than «#3240» as written.
+4. ⚠ **`pad=2` passes at hp=4/43.75 MHz and fails at hp=4/25 MHz.** If real, the tooth is not indexed
+   by hp alone — but the high-speed reading is unstable and I am not claiming it.
