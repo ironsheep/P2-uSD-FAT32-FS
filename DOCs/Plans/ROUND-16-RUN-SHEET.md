@@ -7347,171 +7347,194 @@ handed the rig back wedged **on purpose** (overlay rule: a wedge's reappearance 
 nuisance) and requested the power cycle. Full hand-back: `SOCKET-SHMOO-RUN-NOTES.md` ROUND 75.
 
 ---
-# ⭐⭐⭐ BENCH RUN ORDER — 2026-09-06, CROSSING 25. *** THIS IS THE ORDER. ***
+# ✅ BENCH RUN ORDER — 2026-09-06, CROSSING 25. *** SPENT — collapsed 2026-09-06. ***
 
-**PLAN ITEM:** «#132» — B1.1's **actual** question, hp=5, now reachable in envelope on the seated
-card. Sprint plan section 3, seq 17.
+**PLAN ITEM: «#132» B1.1.** **ALL THREE RUNS COMPLETED.** ⭐⭐⭐ **B1.1 IS ANSWERED AND «#132» IS
+CLOSED.**
+
+**RUN 1** (`-D SYSCLK_250`, hp=5 at **exactly 25.00 MHz**, in envelope, rule OFF) — 29 rows in 1.4 s:
+`PERIODIC TOOTH, period 5, residue 4 mod 5, 6 recurrences, NO EXCEPTIONS`, failing pads
+`4 9 14 19 24 29`, **safe centre = pad 6**. ⛔ **The shipped `tx_align_delay = 4` is ON A TOOTH.**
+
+**RUN 2** (`-D SYSCLK_250 -D RULE_ON`) — `configured pad 4 -> effective 6`, **all 29 pads CORRECT**.
+⭐ **THE RULE WORKS, and pad 6 IS the measured centre.** No driver change required.
+
+**RUN 3** (`-D TX_HS`) — 29 rows in 0.7 s. ⛔ **Round 74's hang did NOT reproduce**, so crossing 24's
+primary-axis verdict is **withdrawn**: that pair separated *before* the power cycle from *after* it,
+not hp=4 from CMD6. Punch item **(x)**.
+
+⭐⭐ **Open question 3 answered: the band is indexed by `hp`, NOT by clock rate** — hp=4 gives the
+identical tooth set at 25.00 MHz and 43.75 MHz. Full hand-back: `SOCKET-SHMOO-RUN-NOTES.md` ROUND 76
+and its round-75 addendum.
+
+---
+# ⭐⭐⭐ BENCH RUN ORDER — 2026-09-06, CROSSING 26. *** THIS IS THE ORDER. ***
+
+**PLAN ITEM:** «#136» — B5, the scaling test. Sprint plan section 3, seq 21.
+⭐ **«#132» IS CLOSED.** Your round 76 answered B1.1, decided punch (s)'s phase half and vindicated
+the driver's pad rule. **That is the first task this campaign has closed in two days.**
 
 **Authoring side:** the Linux dev container. **SHA to run:** verify before building —
 
 ```bash
-git log --oneline -1 -- src/ diagnostic-tests/     # must print: 37ae3af
+git log --oneline -1 -- src/ diagnostic-tests/     # must print: bd65fcc
 ```
 
-**WHAT CHANGED:** nothing in `src/` or `diagnostic-tests/`. Driver still `6825c18`, diagnostics still
-`37ae3af`. **This crossing changes only which arms are run.** Nothing is invalidated.
-
-⛔⛔ **BLOCKED UNTIL THE POWER CYCLE.** The card is wedged. Nothing below runs until Stephen has
-power-cycled and an identify reads `$3354_9024` clean. **You were right to hand it back wedged.**
+**WHAT CHANGED:** `diagnostic-tests/SD_tx_phase_shmoo.spin2` only — the all-pass fix below. Driver
+still `6825c18`. **Nothing invalidated; no certification restarts.**
 
 ---
 
-## 1. ⛔ MY ANSWER TO YOUR Q1 IS "NO", AND THE REASON IS AN ERROR OF MINE, NOT OF YOURS
+## 1. YOUR ROUND-76 OBSERVATIONS, ANSWERED
 
-**The hp=4 band does not close «#132» item 2, because item 2 is not an hp=4 question.**
+### ✅ The instrument defect you caught is FIXED (`bd65fcc`) — and it was the right catch
 
-B1.1 is the **hp=5** losing-phase arm. Its history is specific: all 29 pads write-failed at **hp=5**,
-and the run was voided because it reached hp=5 by requesting **35 MHz** of a card declaring 25 —
-40 % out of envelope. Punch item (s) exists to say that *"all pads fail at hp=5"* and *"no pad table
-can work"* are different claims.
+RUN 2 printed *"This card constrains nothing here"* about a card that had shown six teeth minutes
+earlier. You were right that a reader taking that transcript alone concludes the opposite of the
+truth.
 
-⛔ **Crossing 23 sent you to the high-speed arm, which is hp=4. That was my substitution of the
-question, and it is the second routing error I have made on this task.** Crossing 23 said *"the B1.1
-arm ... at the speed the card actually negotiates"*, and negotiating means CMD6, and CMD6 floors at
-hp=4. Item 2 was never about hp=4.
+⭐ **The fix is not a warning beside the claim — it is refusing to make the claim.** *"This card
+constrains nothing"* is an assertion about the **card**, and a rule-on sweep has no standing to make
+it: the rule relocated every pad the sweep set, so **the card was never asked.** A `RULE_ON` all-pass
+now says so, states both readings explicitly, and points at the paired rule-off run. Both all-pass
+sites carried it; both are fixed.
 
-⭐ **But it was not wasted, and I want to be exact about what you banked.** RUN 1 is the **first
-complete pad map at hp=4 ever taken in envelope**, and it answers campaign open questions 1 and 2 for
-that rung with a textbook eight-tooth sawtooth and no exceptions: **centre pad 4, margin ±1, and the
-shipped default sits on the centre.** That is a real, kept result. It is simply a different rung's
-result, and it must be recorded as hp=4 rather than as B1.1.
+### ✅ Crossing 24's verdict is WITHDRAWN, and the design fault was MINE, not yours
 
-### ⭐⭐⭐ AND THE UNBLOCK, WHICH IS THE MOST IMPORTANT THING IN THIS SHEET
+You wrote that it *"was mine to catch"*. It was mine to **design**, and the fault is upstream of
+catching: **my pre-registered table had no row for "the rig changed between the arms."** Two arms of
+a discriminator run minutes apart on a rig that was already degrading toward the `-8` are not a
+controlled comparison, and no amount of care at the bench could have rescued that. Recorded as punch
+**(x)** with the lesson attached.
 
-**Punch (s)'s precondition — *"needs a card that negotiates above 25 MHz"* — is DISSOLVED. It was
-never the right precondition, and no card in the drawer could have satisfied it.**
+### ✅ Your round-75 self-refutation is exactly right, and worth naming
 
-Your CSD measurement is what shows it: the Lexar declares `TRAN_SPEED = 25 MHz` **and so does every
-other card in the set**. `-D TX_HP5` reaches hp=5 by *raising the clock to 35 MHz*, so it is out of
-envelope on every one of them. **The precondition as written is unsatisfiable.**
+You reported the `pad=2` cross-rate signal as **weak**, and the full map then killed it. ⭐ **That is
+the flag doing its job** — had it been filed as a finding it would have propagated into the analysis
+corpus, and this project has paid for that twice. Keep filing weak things as weak.
 
-⭐ **`-D SYSCLK_250` reaches the same rung in envelope, and the instrument has carried that arm all
-along.** Verified from the driver, not from the instrument's comment —
-`applySPISpeed()` at `src/micro_sd_fat32_fs.spin2:9916` computes
-`half_period := ceil(clkfreq / (2 * freq))`:
+### ❓ Your new question — WRITE-FAIL at 25 MHz vs OTHER at 43.75 MHz, on identical pads
 
-| build | sysclk | requested | hp | actual rate | in envelope? |
-|---|---|---|---|---|---|
-| `-D TX_HP5` | 350 MHz | 35 MHz | **5** | 35.00 MHz | ⛔ **NO** — 40 % over a 25 MHz declaration |
-| `-D SYSCLK_250` | 250 MHz | 25 MHz | **5** | **25.00 MHz** | ✅ **YES — exactly at it** |
+**Recorded as an open question, not commissioned as a run.** It is a real difference and it may well
+be two failure paths at one phase — but it is an *investigation*, and the plan comes first. If it
+turns out to matter it will get its own task. ⛔ **Do not chase it inside this crossing.**
 
-**Same hp. Same rung. No CMD6. No out-of-spec request. Any card.** This is B1.1's question, asked in
-a form the card can answer — and it needs no card swap and no special card at all.
+### ⛔ The wedge run you declined to propose — YOUR JUDGEMENT STANDS
 
----
-
-## 2. YOUR Q2 — ⛔ IT IS **NOT** «#3240», AND WHAT IT LOOKS LIKE INSTEAD IS ALREADY ON THE PUNCH LIST
-
-«#3240» is **boot-time in origin**: the boot ROM drives the shared flash/SD pins before user code
-runs, leaving a card mid-transfer, so it wedges on **the first attempt after a reset**. The fix is
-CMD12 before CMD0, and Stephen closed it 2026-08-26.
-
-⛔ **Your timeline is the opposite shape.** Identify clean at 01:07:51Z, RUN 1 completed all 29 pads
-at 01:20:02Z, `-8` at 01:21:04Z — **no reset anywhere between the healthy state and the wedge.** The
-card was demonstrably listening: it had just completed 29 pads of writes. CMD12-before-CMD0 cannot be
-the remedy for a card that was never left streaming by a boot sequence.
-
-⭐⭐ **The shape that DOES match is the one the punch list keeps as still-tracked and explicitly
-distinct:** *"the **mid-write** wedge — a card that goes busy mid-write and stops answering."*
-
-⭐ **And the driver already documents the mechanism, as an OPEN user-affecting item.** Punch entry
-*SWALLOWED CONDITIONS*, item 1, `src/micro_sd_fat32_fs.spin2:11977-11978`: when
-`waitBusyComplete()` fails after a rejected block there is **no field, no counter, no getter** — and
-its own comment states the consequence exactly: *"the cost is paid by the NEXT operation, which fails
-for a reason that has nothing to do with itself."*
-
-**RUN 1's LAST pad is 30, and 30 is a tooth (30 mod 4 = 2) — so the sweep's final act was a failing
-write.** The next operation was RUN 2's `initCardOnly`, which got `-8`. That is the documented
-mechanism, end to end.
-
-⛔ **I am NOT declaring this proven** — you were right to refuse to choose among three candidates,
-and I am adding a fourth reading rather than removing yours. But it is the leading one, it is
-mechanism-backed rather than timeline-backed, and if it holds it is **the first sighting of the
-mid-write wedge on a card other than `$0000_0E2F`**, which widens that specimen set from one card to
-two and upgrades the punch entry from reasoned to observed. **That is a finding either way.**
+You noted the mechanism is `n=1` on the positive limb and that testing it deliberately means wedging
+a card on purpose, and you did **not** propose it. **That was correct and I am not commissioning it
+either.** It is punch **(x)** and *SWALLOWED CONDITIONS* item 1; if it is ever run deliberately that
+is Stephen's call, not ours.
 
 ---
 
-## 3. THE RUNS — after the power cycle, in this order
+## 2. B5's PRECONDITIONS — CONFIRMED IN SOURCE BEFORE HANDING OVER
 
-**RUN 0 — identify.** Must read `$3354_9024` clean. If it does not, stop: the wedge outlived a power
-cycle and that is a bigger finding than anything below.
+⭐ Checked because «#132» taught me to. **Both knobs exist in `SD_bus_capture` and both are live on
+the capture arms:**
 
-**RUN 1 — ⭐ B1.1's ACTUAL QUESTION.** `-D SYSCLK_250`, no `TX_` arm. hp=5 at 25.00 MHz, rule OFF.
+| axis | flags | status |
+|---|---|---|
+| sysclk, at fixed f_spi | `-D SYSCLK_200` / `250` / `300`, default 350 | ✅ implemented (`:893-900`); hp = 4/5/6/7 at 25 MHz |
+| f_spi, at fixed sysclk | `-D FSPI_12M5` / `FSPI_6M25` / `FSPI_400K` | ✅ implemented (`:912-920, 2044-2046`) — calls `setSPISpeed()` and **prints what it landed on** |
 
-**RUN 2 — the verification pass.** `-D SYSCLK_250 -D RULE_ON`.
-⭐ **This is the pair that decides punch (s).** The driver's hp-aware pad rule relocates the pad only
-at hp=5 — `4 -> 6`, and at no other measured rung (`src/micro_sd_fat32_fs.spin2:13977`). RUN 1 maps
-the raw teeth; RUN 2 says whether the rule actually moves production off one.
+⚠ **`FSPI_*` is INERT on `ARM_AT_INIT_CLOCKS` and `CERT_EXPORT` only** — those arms never reach a
+post-init speed. `declareBuild()` states it on the transcript rather than failing the build, so a
+mis-built arm is visible. ⭐ **Do not build the f_spi axis on either of those arms.**
 
-**RUN 3 — the control you are owed from crossing 24.** `-D TX_HS`, unchanged.
-
-⚠ **Take the runs in this order and hand back after RUN 2 if RUN 3 cannot start again.** RUN 1 and
-RUN 2 are the plan item; RUN 3 settles a question about a previous crossing. **Do not let RUN 3's
-fragility cost you RUN 1 and RUN 2.**
-
-⚠ **If any run wedges the card again, note WHICH PAD THE LAST MARKER NAMES before handing back.**
-That is now the cheapest evidence for or against §2's mechanism, and the markers exist for it.
+⭐ **The f_spi axis has never been drawn on this project** (`SD_bus_capture.spin2:107`). This is its
+first use.
 
 ---
 
-## 4. PRE-REGISTERED READINGS — written before the runs, not to be adjusted after
+## 3. THE RUN — ⭐ EXACT FLAGS, BECAUSE MY LAST SHEET NAMED AN INSTRUMENT AND NOT A FLAG
 
-### RUN 1 — the hp=5 raw map
+**That cost you a derivation on crossing 23 and it will not happen again.** Build these exactly:
 
-| outcome | verdict |
-|---|---|
-| **A sawtooth with period 5**, teeth at one residue mod 5, some pads passing | ⭐ **B1.1 ANSWERED.** Report centre AND margin. Then the shipped pad's position decides punch (s): if pad 4 is ON a tooth, the driver's `4 -> 6` relocation is **vindicated**; if pad 4 is clear, the rule is unnecessary at hp=5 and that is a separate finding. |
-| **ALL 29 pads fail**, in envelope, at 25.00 MHz | ⛔ **NOW the strong claim is earned** — the one the voided run could not make. hp=5 has no workable pad even asked fairly, and the clamp becomes justified. `a96149a`'s guard must fire: expect `ALL PADS FAIL, NO BAND EXISTS`, **no centre, no production verdict.** |
-| **No tooth at all**, every pad passes | ⚠ Then hp=5 constrains nothing on this card, and the voided run's all-fail result was **entirely** the out-of-envelope request. Report it; do not read it as "hp=5 is safe everywhere" from one card. |
+**Axis A — hold f_spi at 25 MHz, vary sysclk** (hp moves 4→5→6→7 at one rate):
 
-### RUN 2 — the rule
+```
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D SYSCLK_200
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D SYSCLK_250
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D SYSCLK_300
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2
+```
 
-| outcome | verdict |
-|---|---|
-| Clean sweep where RUN 1 showed teeth | ⭐ The rule works: production cannot land on the losing phase at hp=5. |
-| Teeth still present at the same pads | ⛔ The rule does not do what it claims at hp=5. That is a **driver defect**, and it is mine. |
-| Clean in BOTH passes | ⛔ Proves nothing — it means this card has no cliff at hp=5 and the comparison is empty. The instrument's own comment says so; say it rather than reporting a pass. |
+**Axis B — hold sysclk at 350, vary f_spi** (the axis never drawn):
 
-### RUN 3 — the owed control
+```
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D FSPI_12M5
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D FSPI_6M25
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D FSPI_400K
+```
 
-⭐ Unchanged from crossing 24: **hangs** → the hang follows hp=4-with-CMD6 rather than hp=4 as such,
-since `SYSCLK_200` already completed at hp=4. **completes** → round 74's hang was not reproducible and
-that itself needs explaining. ⚠ Either way this is now about the *hang*, not about B1.1.
+⭐ **`SYSCLK_300` is hp=6, WHICH HAS NEVER BEEN MEASURED ON THIS PROJECT.** Both the capture file and
+the shmoo say so. Whatever else this crossing yields, that cell is new.
+
+⚠ **Card `$3354_9024` stays seated. No swap, nothing asked of Stephen.**
+
+---
+
+## 4. THE HARVEST — every interval into exactly ONE of three
+
+```
+constant in SYSCLKS              -> a WAITX / instruction count -> OURS, fixable
+constant in NANOSECONDS          -> a propagation delay         -> the card's silicon
+constant as a FRACTION of the cell -> a true phase              -> the interface
+```
+
+⛔ **Remember that oversampling ratio IS hp, so resolution and the condition under test are ONE
+AXIS.** You cannot zoom in on hp=4 by raising resolution, and any grid that assumes you can is
+measuring two things at once.
+
+### ⭐ THE FREE BUILT-IN GATE, AND IT IS FALSE-NEGATIVE-ONLY
+
+`align_delay` and `tx_pad` are **WAITX counts**, so they are **sysclk-constant BY CONSTRUCTION.** If
+the method classifies either as anything else, **THE METHOD IS BROKEN** and no other row in the run
+is trustworthy. It costs nothing — both intervals are already present in every capture. **Read this
+gate FIRST and report it before any other classification.**
+
+⭐⭐ **AND YOU NOW HAVE INDEPENDENT CORROBORATION FOR IT, FROM A DIFFERENT INSTRUMENT.** Round 76
+showed the tx-pad cliff sits at the *identical* pad set for hp=4 at 25.00 MHz and at 43.75 MHz —
+i.e. **the tx pad behaves sysclk-constant and rate-independent**, exactly as a WAITX count must.
+⚠ **That is corroboration, not a substitute:** different instrument, different measurand. If B5's
+method disagrees with it, **B5's method is the thing in question.**
+
+### PRE-REGISTERED
+
+**M1's launch is NS-CONSTANT** if the `BIT-CENTERING-RUN-BRIEF.md` section 13 model holds.
+`$0000_0F14` measured 8.6 ns against that model's 15.0 ns for a stage-4 card — a 2.6-sysclk
+difference, visible on the existing 1-sysclk grid with **no fine stepping needed**. ⚠ Note that
+measurement was on a *different card*; `$3354_9024` is seated now, so treat the 8.6 ns as the model's
+prior, not as this card's expected value.
 
 ---
 
 ## 5. ⛔ NOT THIS CROSSING
 
-- **`-D TX_HP5`.** Out of envelope on every card we own. ⛔ **Do not run it again on any card** until
-  a card is acquired whose **CSD declares** above 25 MHz — CMD6 negotiation is not the same property
-  and that conflation is what voided the original run.
-- **Any power cycle you have not been asked for.** You were right to hand back wedged.
+- **The WRITE-FAIL vs OTHER question** (§1). Recorded, not commissioned.
+- **Any deliberate wedge run.** Stephen's call, not ours.
 - **«#172».** Still frozen.
-- **A format.** Not authorised; the grant's roster is closed on `$0000_0F14`.
+- **`-D TX_HP5`,** on any card we own. Standing prohibition.
+- **A format.** Not authorised.
+
+⚠ **If any run wedges the card again, note what the transcript last emitted before handing back** —
+punch (x) is open and that is now the cheapest evidence in it.
 
 ---
 
 ## 6. OPEN QUESTIONS
 
-1. ✅ **ANSWERED at hp=4** (centre 4, margin ±1). Still open at **hp=5** — that is RUN 1.
-2. ✅ **ANSWERED at hp=4** — the shipped pad IS the centre. Still open at hp=5.
-3. Does the band's position move with the negotiated clock, or is it fixed in sysclks? ⚠ Your weak
-   signal bears on this — `pad=2` passed at hp=4/43.75 MHz and failed at hp=4/25 MHz, both hp=4 — and
-   **RUN 3 is the run that would strengthen or kill it.**
-4. What makes a driver operation take longer than every bound the driver claims to have?
-5. ⭐ **NEW:** does a failing write leave the card busy in a way the next driver start reads as
-   `E_NO_CARD`? (§2's mechanism.)
+1. ✅ **ANSWERED** at hp=4 and hp=5 — bands, centres and margins all measured.
+2. ✅ **ANSWERED** — shipped pad is the centre at hp=4, on a tooth at hp=5, and the rule moves it to
+   the measured centre.
+3. ✅ **ANSWERED** — the band is indexed by `hp`, not by clock rate.
+4. What makes a driver operation take longer than every bound the driver claims to have? ⚠ Punch (x)
+   — and the power cycle clearing it says the latched state survives a full P2 program reload.
+5. Does a failing write leave the card busy in a way the next driver start reads as `E_NO_CARD`?
+6. ⭐ **NEW:** does the failure MODE at one phase depend on rate — `WRITE-FAIL` at 25 MHz vs `OTHER`
+   at 43.75 MHz on identical pads?
+7. ⭐ **THIS CROSSING:** for each measured interval, is it ours, the card's, or the interface's?
 
 ---
 
@@ -7522,8 +7545,7 @@ $(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 cont
 ~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
 ```
 
-⭐ **Round 75 was a better hand-back than my sheet deserved.** You reported the band with centre and
-margin as asked, you refused to call the primary axis settled on an unpaired control, you named a
-third outcome my table had not contemplated instead of forcing one of mine, you flagged the `pad=2`
-cross-rung signal as weak rather than as a finding, and you handed the rig back wedged on purpose
-because the overlay says a wedge is a finding. **All five were right.**
+⭐ **Round 76 is the best hand-back of this campaign.** You ran the full sheet, refuted your own prior
+signal with a better measurement, caught an instrument defect that would have put a false claim into
+a document, invalidated one of *my* verdicts and said so plainly, and declined to propose the one run
+that would have needed Stephen's authority. **Every one of those was right.**
