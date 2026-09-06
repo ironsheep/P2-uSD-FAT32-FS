@@ -5796,7 +5796,12 @@ PRI exportCapture(pBuf, nBytes, halfPeriod, spiHz) | offset, chunk, seqNo, idx
     capLineOver := FALSE
 
     crcTablesInit()
-    if not capCrcSelfTest()
+    ' *** THE GATE COVERS ALL THREE TRANSFORMS, NOT JUST THE TWO CHECKSUMS. *** A corrupted
+    ' capB64Alpha entry changes only the characters capPutB64() emits; crc16Line() and
+    ' capCrcSelfTest() both read the RAW bytes and never see it. Without capB64SelfTest() in
+    ' this same "and", every line would checksum perfectly while spelling the wrong
+    ' characters, and the export would sign a file its own alphabet could not read back.
+    if (not capCrcSelfTest()) or (not capB64SelfTest())
         capPutStr(@capRefuse)
         capEmitLine()
         return
@@ -6449,6 +6454,72 @@ PRI capPutB64(pSrc, nBytes) | idx, trio, left
         idx += 3
 
 
+PRI b64OneCase(nSrc, pWant, pLabel) : ok | idx, mismatch, got[4]
+' One base64 self-test case, run through the REAL emit path (capPutB64/capB64Alpha), not a
+' reimplementation. A reimplementation would pass with the shared table corrupt, which is
+' exactly the defect class capB64SelfTest() exists to close -- see capCrcSelfTest()'s own
+' rule that the vector must certify the function the export actually uses.
+'
+' *** ENCODES A PREFIX OF b64CheckVector, LENGTH nSrc. *** "Man"/"Ma"/"M" are the RFC 4648
+' worked example, chosen because their three lengths land on all three nSrc mod 3 remainders
+' capPutB64() branches on -- 0, 1 and 2 -- so both '=' padding branches at capPutB64's
+' left > 1 / left > 2 tests are exercised, not just the no-padding case.
+'
+' @param nSrc - Prefix length to encode: 1, 2 or 3
+' @param pWant - Expected base64 text, exactly 4 characters, zero-terminated
+' @param pLabel - Which case this is, for the printed line
+' @returns ok - TRUE if the ACTUAL emitted characters matched
+' @local idx - Walks the four output characters
+' @local mismatch - Latched TRUE on any differing character
+' @local got - The four characters capPutB64() actually emitted, saved before the line
+'   buffer is reused to print the report
+
+    capLineLen := 0
+    capPutB64(@b64CheckVector, nSrc)
+    repeat idx from 0 to 3
+        got[idx] := capLine[idx]
+
+    mismatch := FALSE
+    repeat idx from 0 to 3
+        if got[idx] <> BYTE[pWant][idx]
+            mismatch := TRUE
+
+    capLineLen := 0
+    capPutStr(@ckB64)
+    capPutStr(pLabel)
+    capPutStr(@ckEquals)
+    repeat idx from 0 to 3
+        capPutChar(got[idx])
+    capPutStr(@ckWant)
+    capPutStr(pWant)
+    capPutStr(@ckSep)
+    capPutStr(verdictWord(not mismatch))
+    capEmitLine()
+
+    ok := not mismatch
+
+
+PRI capB64SelfTest() : ok
+' Measure the ACTUAL base64 emitter against its published check vectors before it is allowed
+' to sign a capture -- capCrcSelfTest()'s shape, applied to the third transform.
+'
+' *** THE CRC SELF-TEST CANNOT SEE THIS FAULT CLASS. *** capPutB64() encodes pBuf and
+' crc16Line() checksums the SAME raw pBuf, independently -- a corrupted capB64Alpha entry
+' changes only the characters capPutB64() emits, never the bytes the CRC reads. So a
+' corrupted alphabet is invisible to the per-line CRC by construction, and this is the only
+' check in the export path that can catch it.
+'
+' *** BOTH LIMBS ARE REPORTED, PASS OR FAIL, PER CASE. *** Same reason as the checksum
+' self-test: a self-test that prints only on failure is silent on the run where somebody
+' needs to know it ran.
+'
+' @returns ok - TRUE only if all three padding cases matched their published encoding
+
+    ok := b64OneCase(3, @b64Want0, @b64Lbl0)
+    ok := b64OneCase(1, @b64Want1, @b64Lbl1) and ok
+    ok := b64OneCase(2, @b64Want2, @b64Lbl2) and ok
+
+
 PRI capField(pKey, value)
 ' Append "key=<decimal> ". The key string carries its own "=", so no call site can spell the
 ' separator differently from another.
@@ -6570,6 +6641,27 @@ PRI finish()
     debug(zstr_(@pz175))
     waitms(200)
     debug(zstr_(@pz176))
+#ifdef EXPORT_ARM
+    ' *** THE PRODUCER'S OWN PROOF OF COMPLETION, OUTSIDE THE MEASURED INTERVAL. ***
+    ' [[CAP-END]] says a BLOCK finished; it says nothing once the transcript itself is cut,
+    ' because it is one debug() record like any other and a channel that drops the LAST
+    ' record looks identical, from the artifact alone, to a producer that crashed before
+    ' ever reaching it -- same visible symptom (an opened block with no closing trailer),
+    ' two different causes. capSeqNo is P2-SIDE STATE that only advances (exportCapture(),
+    ' just past the trailer print) once a block's [[CAP-END]] was fully HANDED TO THE
+    ' DEBUG LINK, so a marker read from it here -- after every capture this run makes,
+    ' and after the CARD has already been unmounted -- is evidence the producer itself
+    ' believes it finished, independent of whether that evidence also survives the wire.
+    ' A transcript carrying [[CAP-DONE]] with a truncated last block proves the loss was
+    ' the CHANNEL'S; a transcript with no [[CAP-DONE]] at all means the producer never got
+    ' this far, which is the producer's own fault to chase. This costs no new DEBUG
+    ' format-string record: it rides the export's one existing zstr_(@capLine) call site,
+    ' the same as every [[CAP-D]] line does.
+    capLineLen := 0
+    capPutStr(@capDone)
+    capPutDec(capSeqNo)
+    capEmitLine()
+#endif
     debug("END_SESSION")
 
 
@@ -6650,14 +6742,23 @@ DAT ' ---- report strings ----
     capEndBytes BYTE    " bytes=", 0
     capEndCrc   BYTE    " crc32=", 0
 
+    ' *** THE RUN-LEVEL COMPLETION MARKER. SD-CAP-FORMAT.md DOCUMENTS IT. *** Printed once,
+    ' from finish(), entirely outside any [[CAP-BEGIN]]/[[CAP-END]] block -- it is P2-side
+    ' bookkeeping (capSeqNo), not a re-statement of a block's own trailer. See finish() for
+    ' why this is the only place a producer-side proof of completion can live.
+    capDone     BYTE    "[[CAP-DONE]] captures=", 0
+
     ' *** A REFUSAL IS EMITTED WHERE A CAPTURE WOULD HAVE BEEN, and it opens no block. *** A
     ' [[CAP-BEGIN]] with nothing after it is a TRUNCATED run to the extractor, which is a
     ' different and weaker statement than "the producer refused".
-    capRefuse   BYTE    "  *** .cap EXPORT REFUSED: a checksum implementation missed its published", 13, 10
-                BYTE    "  *** check vector, so NOTHING was emitted. A producer's checksum is a CLAIM", 13, 10
-                BYTE    "  *** until something independent agrees, and 2_390 confidently-checksummed", 13, 10
-                BYTE    "  *** lines signed by a WRONG function would all pass at the host and be", 13, 10
-                BYTE    "  *** trusted. Refusing costs a run; emitting costs the format its meaning.", 0
+    capRefuse   BYTE    "  *** .cap EXPORT REFUSED: a checksum or base64 implementation missed its", 13, 10
+                BYTE    "  *** published check vector, so NOTHING was emitted. A producer's checksum", 13, 10
+                BYTE    "  *** or alphabet is a CLAIM until something independent agrees, and 2_390", 13, 10
+                BYTE    "  *** confidently-checksummed lines spelled with a WRONG alphabet would all", 13, 10
+                BYTE    "  *** pass at the host and be trusted -- a corrupt capB64Alpha changes only", 13, 10
+                BYTE    "  *** what capPutB64() emits, never the bytes crc16Line() reads, so the CRC", 13, 10
+                BYTE    "  *** cannot see it. Refusing costs a run; emitting costs the format its", 13, 10
+                BYTE    "  *** meaning.", 0
     capOverflow BYTE    "  *** .cap LINE BUFFER OVERFLOW: at least one line was assembled short and", 13, 10
                 BYTE    "  *** its CRC-16 will fail at the host, which will name the sequence number.", 13, 10
                 BYTE    "  *** THE CAUSE IS OURS, NOT THE WIRE. Raise CAP_LINE_MAX.", 0
@@ -6676,6 +6777,19 @@ DAT ' ---- report strings ----
     ckSep       BYTE    "  : ", 0
     ckPass      BYTE    "PASS", 0
     ckFail      BYTE    "*** FAIL ***", 0
+
+    ' The published check string for base64: RFC 4648's own worked example. Its three
+    ' prefixes "M"/"Ma"/"Man" land on all three nSrc mod 3 remainders capPutB64() branches
+    ' on, so both '=' padding arms get exercised and not just the no-padding case.
+    b64CheckVector BYTE "Man", 0
+    b64Want0    BYTE    "TWFu", 0                ' "Man" -> no padding
+    b64Want1    BYTE    "TQ==", 0                ' "M"   -> two '=' pads
+    b64Want2    BYTE    "TWE=", 0                ' "Ma"  -> one '=' pad
+    b64Lbl0     BYTE    "len%3=0 Man", 0
+    b64Lbl1     BYTE    "len%3=1 M", 0
+    b64Lbl2     BYTE    "len%3=2 Ma", 0
+    ckB64       BYTE    "  [cap] base64 of ", 0
+    ckEquals    BYTE    " = ", 0
 
     ' Header keys. Each carries its own "=", so no call site can spell the separator
     ' differently from another one.

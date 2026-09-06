@@ -27,7 +27,10 @@ serial device, so the honest thing is to say precisely what is being compared he
     (CRC-16/CCITT-FALSE of "123456789" = 0x29B1, CRC-32/ISO-HDLC = 0xCBF43926), and against
     cap_extract's own independent implementations over random data. The P2 runs the SAME two
     vectors at runtime, in capCrcSelfTest(), and REFUSES TO EXPORT if either misses -- so the
-    silicon limb of this proof is taken on the bench and is not owed to this file.
+    silicon limb of this proof is taken on the bench and is not owed to this file. capB64SelfTest()
+    extends the same gate to the base64 alphabet, which the checksums cannot see: capPutB64()
+    and crc16Line() both read the same raw pBuf independently, so a corrupted capB64Alpha
+    entry changes only the emitted characters, never the bytes the CRC checks.
 
   * The P2 emits its header as five [[CAP-H]] lines with keys in a fixed order, where
     build_transcript() emits one line with keys sorted. Both parse to a dict, which is what
@@ -525,6 +528,67 @@ def limb_negative(payload):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def b64_selftest_would_pass(alpha):
+    """Mirrors b64OneCase()/capB64SelfTest(): encode "M"/"Ma"/"Man" through the GIVEN
+    alphabet -- not necessarily the real one -- and compare against the published RFC 4648
+    vectors TQ==/TWE=/TWFu, which are independent constants and never derived from alpha.
+    Returns True only if all three match, exactly the "ok" capB64SelfTest() ORs into
+    exportCapture()'s refusal gate alongside capCrcSelfTest().
+    """
+    def enc(chunk):
+        out = []
+        idx = 0
+        while idx < len(chunk):
+            left = len(chunk) - idx
+            trio = chunk[idx] << 16
+            if left > 1:
+                trio |= chunk[idx + 1] << 8
+            if left > 2:
+                trio |= chunk[idx + 2]
+            out.append(alpha[(trio >> 18) & 0x3F])
+            out.append(alpha[(trio >> 12) & 0x3F])
+            out.append(alpha[(trio >> 6) & 0x3F] if left > 1 else "=")
+            out.append(alpha[trio & 0x3F] if left > 2 else "=")
+            idx += 3
+        return "".join(out)
+
+    vector = b"Man"
+    want = {1: "TQ==", 2: "TWE=", 3: "TWFu"}
+    return all(enc(vector[:n]) == want[n] for n in (1, 2, 3))
+
+
+def limb_b64_selftest():
+    """The MANDATORY NEGATIVE LIMB for capB64SelfTest(): a self-test shown only healthy
+    input has not been tested. This corrupts ONE entry of the alphabet this file already
+    parsed out of SD_bus_capture.spin2 -- an IN-MEMORY string, never the repo file -- and
+    confirms the comparison b64OneCase() performs would FAIL, which is what makes
+    exportCapture()'s refusal gate fire. It also confirms the real, uncorrupted alphabet
+    passes, so both limbs are measured and not just the one that always says yes.
+
+    *** THE CORRUPTED INDEX MUST BE ONE THE TEST VECTORS ACTUALLY EXERCISE. *** Index 0
+    ('A') is silently unreachable by "TQ==%TWE=%TWFu" -- corrupting it produces a
+    self-test that still reports PASS, which would make this negative limb worthless
+    without ever failing loudly. Indices 4, 5, 16, 19, 22 and 46 are the ones the three
+    vectors actually touch; this corrupts index 19 ('T').
+
+    *** NOT HARDWARE-VERIFIED. *** This proves the DESIGN refuses -- the same comparison
+    b64OneCase() performs, computed in Python against the alphabet parsed from the .spin2
+    source. It does not execute Spin2 and does not prove capB64SelfTest() refuses on P2
+    silicon; this file's own module docstring says why that limb is owed to the bench.
+    """
+    check("base64 self-test PASSES against the real, uncorrupted capB64Alpha",
+          b64_selftest_would_pass(B64_ALPHA),
+          "computed vectors did not match TQ==/TWE=/TWFu against %r" % B64_ALPHA)
+
+    corrupted = list(B64_ALPHA)
+    corrupted[19] = B64_ALPHA[20]              # 'T' -> 'U': collides with an entry the
+    corrupted = "".join(corrupted)             # vectors actually exercise (index 19)
+    check("base64 self-test FAILS against a corrupted capB64Alpha (negative limb)",
+          not b64_selftest_would_pass(corrupted),
+          "a corrupted alphabet still reproduced TQ==/TWE=/TWFu -- capB64SelfTest() cannot "
+          "see this fault class and would wrongly sign the export")
+
+
 def limb_source_invariants():
     """Facts about the .spin2 that this model depends on, checked mechanically."""
     check("the emitter has exactly ONE debug() call site",
@@ -534,9 +598,15 @@ def limb_source_invariants():
     others = re.findall(r"(?m)^\s*debug\(", export)
     check("no other debug() appears anywhere in the export path",
           len(others) == 1, "found %d debug( call sites in the export region" % len(others))
-    check("the export refuses when its checksum self-test misses",
-          re.search(r"if not capCrcSelfTest\(\)\s*\n\s*capPutStr\(@capRefuse\)", SRC)
+    check("the export refuses when its checksum or base64 self-test misses",
+          re.search(
+              r"if \(not capCrcSelfTest\(\)\) or \(not capB64SelfTest\(\)\)\s*\n\s*"
+              r"capPutStr\(@capRefuse\)",
+              SRC)
           is not None)
+    check("the base64 self-test measures the REAL emit path, not a reimplementation",
+          re.search(r"PRI b64OneCase\(nSrc, pWant, pLabel\).*?capPutB64\(@b64CheckVector, nSrc\)",
+                     SRC, re.DOTALL) is not None)
     check("no literal '$' precedes a uhex_/shex_ formatter anywhere in the file",
           not re.search(r"\$\s*\"?\s*,?\s*(u|s)hex_", SRC)
           and not re.search(r'\$",\s*\.\.\.', SRC))
@@ -578,6 +648,7 @@ def main():
     limb_end_to_end(payload, "")
     limb_end_to_end(payload, "[2026-08-28T14:21:35.084] Cog0  ")
     limb_negative(payload)
+    limb_b64_selftest()
 
     # A short final line is the case the full buffer happens to exercise -- 229_376 is
     # 2_389 full lines plus 32 bytes -- but say so rather than leave it to arithmetic.

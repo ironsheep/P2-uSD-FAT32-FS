@@ -91,6 +91,40 @@ whose meaning lives outside the file.
 `0xFFFFFFFF`, final XOR `0xFFFFFFFF`) over the entire reassembled sample buffer, with the line and
 byte counts.
 
+### ✅ SPECIFIED 2026-09-06 — `[[CAP-DONE]]`, the run-level completion marker
+
+`[[CAP-END]]` proves a **block** finished. It cannot prove that past the point where the
+transcript itself is lossy, because it is one debug record like any other — a channel that drops
+exactly that record leaves a transcript indistinguishable, from the artifact alone, from a
+producer that crashed before ever reaching it. Both look like an opened block with no closing
+trailer. **Truncation cannot be attributed to producer vs channel from `[[CAP-END]]` alone.**
+
+```
+[[CAP-DONE]] captures=<n>
+```
+
+Emitted **once, from outside every `[[CAP-BEGIN]]`/`[[CAP-END]]` block**, after the run's last
+capture and after any card the run opened has already been unmounted — never inside the interval
+either the bus capture or the export loop measures. `n` is the producer's own count of capture
+blocks whose `[[CAP-END]]` it fully handed to the debug link, which is P2-side bookkeeping
+independent of whether the bytes survive the wire.
+
+Reading it:
+
+- **`[[CAP-DONE]]` present, with a complete block matching its count** — ordinary success.
+- **`[[CAP-DONE]]` present, but the transcript's last block is truncated** — the producer's own
+  accounting says it got past that block's trailer, so the loss happened on the **channel**, after
+  the producer was done. Attributable, not a mystery.
+- **No `[[CAP-DONE]]` anywhere in the transcript** — the producer never reached the point where it
+  is emitted, so whatever went wrong is the **producer's own run** (crash, hang, an earlier
+  refusal) rather than the wire.
+
+The extractor does not verify this line and must not be broken by its presence: `[[CAP-DONE]]`
+carries no checksum and closes no block, so a reader that recognises only `[[CAP-BEGIN]]`,
+`[[CAP-H]]`, `[[CAP-D]]` and `[[CAP-END]]` skips it exactly as it already skips any other
+unrecognised line. It is a forensic marker for attributing a truncation, not a fifth grammar
+production the format's producer/consumer contract depends on.
+
 ### ⛔ THE FORMAT NAMES STANDARD ALGORITHMS, AND THAT IS A DELIBERATE CONSTRAINT ON THE PRODUCER
 
 An earlier draft of this document specified the checksums as *"whatever the P2's hardware CRC engine
