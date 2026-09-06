@@ -278,6 +278,36 @@ function numfield(line, name,   raw) {
         if (arm_label != "CATALOG") nonclean_rows++
         if (arm_label == "UNKNOWN") unknown_rows++
 
+        # *** CROSS-CHECK arm= AGAINST WHAT THE DRIVER SAYS IT COMPILED (2026-09-06). ***
+        # arm= is what the VEHICLE believes it built -- CATALOG_ARM is derived from its own
+        # `#ifdef OVERSPEED_ARM`, a restatement of how the driver was configured. features= is
+        # the driver reporting what it ACTUALLY compiled, resolved after its own implication
+        # block (sd.compiledFeatures(), core tier). Bit 6 is SD_INCLUDE_DEBUG, and DEBUG is
+        # what puts thirteen statements inside the timed windows of readSector.
+        #
+        # So a CATALOG row MUST have bit 6 clear. If it does not, the vehicle labelled a
+        # contaminated build clean -- which a -D SD_INCLUDE_DEBUG on the compile line or a
+        # change to the implication rules of the driver would both produce, and which arm= alone
+        # cannot see. The throughput on that row is not the shipped one however it is
+        # labelled, so this is FATAL rather than a warning: the same standing this file
+        # already gives CENSUS-TRUNCATED, and for the same reason.
+        #
+        # ⛔ A MISSING features= IS NOT A FAILURE. Every log before 2026-09-06 predates the
+        # field, and absence must not be read as "bit 6 clear" -- that is the
+        # discovery-failure-renders-as-a-zero trap the arm= block above is written against.
+        # Absent means unverified, and unverified is counted, not failed.
+        feat = field($0, "features")
+        if (feat == "") {
+            unverified_arm_rows++
+        } else {
+            feat_n = feat + 0
+            if (arm_label == "CATALOG" && int(feat_n / 64) % 2 == 1) {
+                arm_conflicts++
+                arm_conflict_card[arm_conflicts] = card
+                arm_conflict_feat[arm_conflicts] = feat_n
+            }
+        }
+
         # Keyed by card AND landed clock AND ARM: SD_speed_characterize walks a speed
         # ladder, so one card legitimately produces several rows in one run.
         key = card SUBSEP numfield($0, "landed_hz") SUBSEP arm_label
@@ -423,6 +453,33 @@ END {
         print "Those rows are incomplete, and a cut-off number reads as a smaller one." > "/dev/stderr"
         print "Re-run the census; do not harvest this transcript." > "/dev/stderr"
         exit 1
+    }
+
+    # *** A ROW THAT CALLS ITSELF CLEAN ON A DEBUG BUILD IS FATAL. ***
+    # arm= is what the vehicle believes; features= is the driver reporting what it actually
+    # compiled. When they disagree, the LABEL is wrong and the throughput belongs to a build
+    # with thirteen extra statements inside the timed windows of readSector (R43: R6 +734,
+    # R12 +952). Harvesting it would publish a contaminated number as the shipped figure --
+    # which is the defect that put punch (u) on the list, arriving through a route arm= alone
+    # cannot see. Same standing as CENSUS-TRUNCATED above, and for the same reason: a wrong
+    # number is worse than a missing one.
+    if (arm_conflicts > 0) {
+        printf "REFUSING: %d row(s) label themselves arm=0 (CATALOG) while features= says\n", arm_conflicts > "/dev/stderr"
+        print  "          SD_INCLUDE_DEBUG (bit 6) IS COMPILED IN." > "/dev/stderr"
+        for (ac = 1; ac <= arm_conflicts; ac++)
+            printf "            %s  features=%d\n", arm_conflict_card[ac], arm_conflict_feat[ac] > "/dev/stderr"
+        print  "The vehicle believes it built the clean arm and the driver disagrees. Either a" > "/dev/stderr"
+        print  "-D added SD_INCLUDE_DEBUG on the compile line, or the implication rules" > "/dev/stderr"
+        print  "rules changed under CATALOG_ARM. Fix the build; do not harvest this transcript." > "/dev/stderr"
+        exit 1
+    }
+
+    # UNVERIFIED ARM. Counted, never failed -- absence of features= means the log predates
+    # 2026-09-06, not that bit 6 is clear. Reading absence as "clean" is the
+    # discovery-failure-renders-as-a-zero trap, and it would relabel the whole archive.
+    if (unverified_arm_rows > 0) {
+        printf "note: %d row(s) carry no features= field, so arm= is UNVERIFIED there\n", unverified_arm_rows > "/dev/stderr"
+        print  "      (logged before 2026-09-06). Absent is not the same as clean.\n" > "/dev/stderr"
     }
 
     # ARM PROVENANCE. Not fatal -- an overspeed sweep is a legitimate thing to

@@ -118,7 +118,9 @@ CON
   ' CATALOG-ROW with every field at full width, including the three CRC fields added
   ' 2026-08-22. A truncated row is worse than none, because the harvester would parse
   ' the short line as a valid one. Buffer and every maxLen bound read this symbol.
-  KEYBUF_LEN         = 288
+  ' 288 -> 320 on 2026-09-06 for " features=NNNN". The block below already records why a
+  ' truncated row is worse than none, and the harvester treats truncation as FATAL.
+  KEYBUF_LEN         = 320
 
   ' WHICH ARM PRODUCED THIS ROW, as a plain digit for the harvester (2026-09-05).
   ' 0 = CATALOG arm (no DEBUG, no INSTRUMENT -- the driver a user runs).
@@ -836,8 +838,23 @@ PRI reportRandomAccess(level, iterations) | total_ms, kbps, mean_us, hundredths,
       iterations, kbps, mean_us, last_run_min_us)
   nLen += fmt.sFormatStr3(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" max_us=%d req_hz=%d landed_hz=%d", ...
       last_run_max_us, speed_hz[level], landed_hz[level])
-  fmt.sFormatStr4(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" crc_val=%d crc_retries=%d crc_mismatch=%d arm=%d", ...
-      last_run_crc_valid, last_run_crc_retries, last_run_crc_mismatch, CATALOG_ARM)
+  ' *** features= MAKES arm= CHECKABLE, WHICH IS THE POINT. ***
+  ' arm= is what THIS FILE BELIEVES it built -- CATALOG_ARM is derived from its own
+  ' `#ifdef OVERSPEED_ARM`, which is a restatement of what the DRIVER compiles. Two ways
+  ' that goes wrong and arm= cannot see either: a build that passes -D SD_INCLUDE_DEBUG
+  ' directly, and a change to the driver's own implication rules. Both would label a
+  ' contaminated row arm=0.
+  '
+  ' compiledFeatures() is the driver reporting what it ACTUALLY compiled, resolved after
+  ' its own implication block. So arm=0 must imply bit 6 (DEBUG) CLEAR, and a row where it
+  ' does not is a row whose throughput is not the shipped driver's however it is labelled.
+  ' harvest_catalog.sh cross-checks exactly that and treats a disagreement as fatal.
+  '
+  ' *** DECIMAL, NOT HEX. *** The .cap header writes this same mask as hex, but every field
+  ' on a CATALOG-ROW is read numerically by the harvester -- "plain digits only", as the
+  ' block above says -- and a hex value would parse as a wrong number rather than fail.
+  fmt.sFormatStr5(@BYTE[@keyBuf][nLen], KEYBUF_LEN - nLen, @" crc_val=%d crc_retries=%d crc_mismatch=%d arm=%d features=%d", ...
+      last_run_crc_valid, last_run_crc_retries, last_run_crc_mismatch, CATALOG_ARM, sd.compiledFeatures())
   debug(zstr_(@keyBuf))
   debug(" ")
 
