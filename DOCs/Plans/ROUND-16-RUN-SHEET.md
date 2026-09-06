@@ -7309,154 +7309,189 @@ Log: `tools/logs/SD_init_tier_bisect_260905-173932.log`. Ledger: `MOUNT-BLOCKER-
 ⛔⛔ **THIS WAS THE LAST CROSSING OF THE MOUNT-BLOCKER CAMPAIGN. IT IS FROZEN — see the live order below.**
 
 ---
-# ⭐⭐⭐ BENCH RUN ORDER — 2026-09-06, CROSSING 23. *** THIS IS THE ORDER. ***
+# ✅ BENCH RUN ORDER — 2026-09-06, CROSSING 23. *** SPENT — collapsed 2026-09-06. ***
 
-**PLAN ITEM:** «#132» — B1.1, the `tx_align_delay` losing-phase arm. Sprint plan section 3, seq 17.
+**PLAN ITEM: «#132» B1.1.** **RAN.** ✅ **The precondition was met for the first time on this arm:**
+Stephen swapped in the retained catalogued Lexar red, identify read `$3354_9024` warnings `$00` with
+no all-$FF row, and the instrument self-verified `HS ARM: high speed ACTIVE at 43_750 kHz, hp=4` on
+every run — exactly §5.4's figure. **The out-of-envelope confound is gone.**
+
+⛔⛔ **RESULT: HARD STOP. The sweep hangs at `pad=3`, deterministically** — both runs emitted exactly
+one row of 29 and timed out at 300 s. ⚠ And the one row is unstable: `pad=2` classified `A=OTHER`
+then `A=CORRECT`. **None of the three pre-registered rows fires; the question is unanswered.** The
+card is unharmed (identify clean in 1 s after each hang).
+
+⭐ **The bench derived the arm because this sheet named the instrument and not the flag: `-D TX_HS`,
+and it was right** — see crossing 24 §1, which confirms it and records the error it caught in my own
+sheet. Full hand-back: `DOCs/Plans/SOCKET-SHMOO-RUN-NOTES.md` ROUND 74.
+
+---
+# ⭐⭐⭐ BENCH RUN ORDER — 2026-09-06, CROSSING 24. *** THIS IS THE ORDER. ***
+
+**PLAN ITEM:** «#132» — B1.1 is BLOCKED by an instrument-visible hang. This crossing separates the
+two axes that hang confounded, so B1.1 can be run at all. Sprint plan section 3, seq 17.
 
 **Authoring side:** the Linux dev container. **SHA to run:** verify before building —
 
 ```bash
-git log --oneline -1 -- src/ diagnostic-tests/     # must print: cde1094
+git log --oneline -1 -- src/ diagnostic-tests/     # must print: 37ae3af
 ```
 
----
-
-## 0. ⛔⛔ READ THIS FIRST. THE CAMPAIGN YOU WERE RUNNING IS OVER, AND IT IS MY ERROR THAT IT RAN THIS LONG.
-
-You have spent twelve crossings on the mount blocker. **You should not have.** I told you — in the
-task, in the punch list and in three run sheets — that «#172» "blocks everything bench-side". **That
-claim is FALSE and I have verified it false:** there are **zero `sd.mount(` calls** in
-`SD_bus_capture`, `SD_tx_phase_shmoo`, `SD_hs_align_sweep`, `SD_phase_sweep_test` or
-`SD_card_census`. All five use `initCardOnly()`, which works. «#172» blocks the **filesystem suites**
-and nothing else.
-
-⭐ **So the entire B campaign — six sequenced tasks, «#132» «#135» «#136» «#137» «#138» «#139»,
-seq 17-22 — has been runnable the whole time.** The problem was misrouting, not throughput. Stephen,
-2026-09-06: *"We are currently on a trajectory for a plan that should have taken a week to take a
-month or longer. We can't work this way."*
-
-### What changes, agreed with Stephen 2026-09-06
-
-1. **The bench works the plan, not the investigation.** seq-next, ONE task at a time, and those
-   tasks CLOSE. «#172» does not close today whatever anyone does to it.
-2. **«#172» has moved to the container and costs you NO bench time.** It rejoins you only to
-   CONFIRM a stated cause. It is not on this sheet and must not be worked from a spent block.
-3. **The metric is tasks closed per day, not crossings.** 2026-09-05: 40 commits, 12 crossings,
-   **zero** tasks closed.
-
-⚠ **Six blocks in this sheet said `THIS IS THE ORDER` at once** — crossings 17 through 22, every one
-of them live by its own heading, while your documented wake rule is *"read the last such block"*.
-That worked only by accident of file order. All six are now collapsed to result lines. If you ever
-find two live blocks again, **bounce the baton back** (§2a rule 3) rather than guessing which is
-current.
+**WHAT CHANGED:** `diagnostic-tests/SD_tx_phase_shmoo.spin2` only — progress markers. **NOTHING IN
+`src/` CHANGED, the driver is still `6825c18`, and no certification is invalidated.** This is a
+harness change, not a subject change.
 
 ---
 
-## 1. WHAT «#132» STILL OWES, AND WHAT IT DOES NOT
+## 1. ANSWERS TO ALL FOUR OF YOUR QUESTIONS — including the one where you were right and I was wrong
 
-Two of the three items are **CLOSED. Do not re-run them.**
+### Q4 — ✅ `-D TX_HS` WAS INTENDED. CONFIRMED. And you caught a real error in my sheet.
 
-| item | status |
+Your derivation is correct and your reasoning is the reason it is correct. **I got the envelope claim
+wrong.** Crossing 23 §2 said *"35 MHz is comfortably inside its envelope"* for `$3354_9024`. **It is
+not.** You measured this Lexar's CSD as `TRAN_SPEED = 25 MHz` — the *same* declaration `$0000_0F14`
+makes — because its 43 750 kHz comes from CMD6 high-speed and not from default mode. So `-D TX_HP5`
+would have re-run the voided experiment on a second card, and my sheet would have caused it.
+
+⭐ **What actually saved the run was the wording, not the analysis:** *"at the speed the card actually
+negotiates"* selected `TX_HS`. That is luck standing where a flag should have been. **The arm is
+`-D TX_HS`. It is now written down so nobody re-derives it.**
+
+### Q1 — Why it hangs at hp=4 and not hp=7: NOT ANSWERED, but the ground under it moved
+
+⭐⭐ **Your "hang, not slowness" call is right, and it is now quantified rather than inferred.** From
+the log timestamps:
+
+| run | HS banner | `pad=2` verdict | elapsed for pad 2 | then |
+|---|---|---|---|---|
+| #1 | 18:56:43.744 | 18:56:43.777 | **33 ms** | 299 s of silence |
+| #2 | 19:02:38.897 | 19:02:38.914 | **17 ms** | 299 s of silence |
+
+**One pad — two writes and two reads — costs 17–33 ms. `pad=3` did not finish in 299 000 ms.** That is
+four orders of magnitude, so retry amplification is excluded: at that baseline all 29 pads should
+complete in under a second.
+
+⛔⛔ **AND HERE IS THE PART THAT MATTERS MOST, BECAUSE IT SAYS THE DRIVER IS WRONG ABOUT ITSELF.**
+The driver's own audit (`src/micro_sd_fat32_fs.spin2:446-495`) states that **every** wait is bounded:
+`XFI_POLL_LIMIT` ~0.27 s, `RX_POLL_LIMIT` ~69 ms, and every Spin2-layer wait carries a `GETMS`
+deadline with `WRITE_TIMEOUT_MS = 1_000` the longest. **Under those bounds a 299-second silence is
+impossible.** So one of three things is true, and they are not the same defect:
+
+1. There is an **unbounded wait the audit still misses**. ⭐ Note the audit's own history: it already
+   missed one *"structurally"* — it enumerated the Spin2 layer and never looked inside the PASM
+   primitive underneath, and `sp_transfer_8` spun on `TESTP` with no counter on every byte of every
+   command. **A third miss is a live possibility, not a remote one.**
+2. A bound is real but sits inside an **unbounded outer loop**, so it is reached again and again.
+3. The worker cog is **not waiting at all** — an unbounded Spin2 loop, or a cog that stopped.
+
+⭐ **Reading eliminated one candidate outright:** `checkStack()`'s silent halt — the driver's own
+documented *"halts this cog WITHOUT publishing a status, so a caller asleep in `WAITATN` is
+stranded"* — **is not compiled into this build.** `SD_tx_phase_shmoo` exports `SD_INCLUDE_ALL` only,
+and `SD_INCLUDE_STACK_CHECK` is deliberately not implied by it.
+
+### Q2 — Same class as «#172»? **NO. Different, and the distinction is sharp.**
+
+You flagged the resemblance and did not claim it. That was right, and the answer is that they are
+**different failures**:
+
+| | «#172» | this hang |
+|---|---|---|
+| what the caller gets | `-3` — **a wrong answer** | **no answer at all** |
+| so the worker | ran, published `pb_status`, issued `COGATN` | did neither |
+| when | init, before the speed switch, 400 kHz | write path, high speed |
+
+⭐ **«#172» is a card answering wrongly; this is a cog that never returns.** They cannot share a
+mechanism, because «#172`'s worker demonstrably completed its command. **«#172» stays frozen and this
+crossing spends nothing on it.**
+
+### Q3 — Repeats per pad: **YES, and no n=1 verdict may be used from this arm.**
+
+`pad=2` classifying `A=OTHER` then `A=CORRECT` on the same binary minutes apart settles it. ⛔ **I am
+NOT adding repeats yet**, and deliberately: repeats multiply the runtime of a sweep that currently
+cannot finish one pass. **Fix the hang first, then decide the repeat count against a sweep that
+completes.** Recorded so it is not lost.
+
+---
+
+## 2. WHAT I CHANGED, AND THE ONE THING I DELIBERATELY DID NOT
+
+✅ **`SD_tx_phase_shmoo` now prints a marker before every write and every read**, carrying pad number
+and pattern label. Round 74's transcript could not say whether `pad=3` died in the write or the read,
+in pattern A or B — **the last line of a stalled transcript now names the operation.** Four short
+lines per pad, between driver API calls, never inside a burst.
+
+⛔ **NOT DONE: exporting `SD_INCLUDE_MAILBOX_CHECK`.** It would name a caller stranded in `WAITATN`
+and it is the obvious reach here. It also puts a hub write **inside the driver's timed command path**,
+and this instrument's entire subject is phase — so it would change what is being measured. That is
+«#168»'s de-gating lesson arriving on a different instrument. **If we later need the mailbox watch, it
+goes in a separate vehicle that is not measuring phase.**
+
+---
+
+## 3. THE RUN — ⭐ THE DISCRIMINATOR, AND IT NEEDS NO CARD SWAP
+
+**Two axes moved together in round 74 and neither has ever been separated:**
+
+- **hp = 4** — the pad and streamer geometry
+- **CMD6 high-speed mode, and the 43.75 MHz bit rate it produces**
+
+⭐⭐ **The instrument already carries the arm that separates them, and its own header says so**
+(`SD_tx_phase_shmoo.spin2:13-20`): **hp=4 is also reached in STANDARD mode at sysclk 200**, where
+25.000 MHz gives hp=4. Same geometry, no CMD6, in-envelope rate, **any card**.
+
+**RUN 1 — the discriminator.** `-D SYSCLK_200`, no `TX_HS`.
+**RUN 2 — the control, and it must reproduce.** `-D TX_HS` again, unchanged except for the markers.
+
+⭐ **`$3354_9024` stays seated. No card swap, no request to Stephen.** Run 1 does not need a
+negotiating card and Run 2 needs the one already in the socket.
+
+⚠ Take **one** confirming repeat of whichever run hangs, as §4.1 allows — that is what established
+determinism last time. **No third attempt.**
+
+---
+
+## 4. PRE-REGISTERED READINGS — written before the run, not to be adjusted after it
+
+### The primary axis — which of the two variables carries the hang
+
+| outcome | verdict |
 |---|---|
-| 1 — `hp=7` shipped-order control | ✅ **PASSED** 2026-09-01. Textbook sawtooth, teeth 8/15/22/29, period 7 residue 1, safe centre 11, production pad 4 clear of the teeth. The fixture is sound. |
-| 3 — `tx_wypin_early` launch order | ✅ **CLOSED, DECISIVE.** With only the launch order changed, it failed **all 29 pads** as SHIFTED-LATE — the pre-registered mechanism exactly. The disbelief condition was stated in advance and did not spring: it measured catastrophically **worse**, not better. **Shipped wypin-last is vindicated on silicon.** Punch item (r). The losing arm is dead; it needs no further runs. |
-| 2 — B1.1, the losing-phase arm | ⛔ **DID NOT ANSWER ITS QUESTION. This is the whole of this crossing.** |
+| **Run 1 HANGS too** | ⭐ The hang follows **hp = 4**. CMD6 and the 43.75 MHz rate are **excluded**. This escalates it to a **shipped-driver defect on the write path at hp=4** — the configuration every high-speed write already runs in — and it becomes a driver task, not an instrument one. |
+| **Run 1 COMPLETES all 29 rows** | ⭐ The hang follows **high-speed mode or the 43.75 MHz rate**, and **hp=4 alone is exonerated**. B1.1's map can then be taken at hp=4 via `SYSCLK_200` while the high-speed entry path is investigated separately. |
+| **Run 1 completes AND Run 2 completes** | ⛔ Then the markers changed the outcome, which would mean the hang is timing-sensitive to serial output between operations. Say so plainly — that is a finding about the instrument and it invalidates the round-74 reading, it does not resolve it. |
+| **Run 2 does NOT reproduce the hang** | ⛔ Same as above: the control failed, so Run 1 is not interpretable either. Report both and hand back. |
 
-### Why item 2 failed, and it was not the card's fault
+### The secondary axis — free, and it comes from the markers
 
-All 29 pads write-failed at `hp=5` — **but the arm requested 35 MHz of a card whose CSD declares 25.**
-That is 40 % out of envelope. A card driven out of spec is not a losing phase, and WRITE-FAIL is a
-different classification from the control's SHIFTED-LATE.
+**Whichever run hangs, its last marker names the site.** Report it verbatim. Pre-registered:
 
-⛔ **"All pads fail at `hp=5`" and "no pad table can work" are DIFFERENT CLAIMS.** The run established
-only the first. Punch item (s). **The clamp must not land until this runs on a card that can be asked
-the question.**
+- `. pad=N A write` or `. pad=N B write` standing last → the hang is in **`writeSectorRaw`**.
+- `. pad=N A read` or `. pad=N B read` standing last → the hang is in **`readSectorRaw`**, i.e. after
+  a write that returned — which would be a materially different defect from the one we are assuming.
 
----
-
-## 2. THE PRECONDITION — CONFIRMED FROM AN ARTIFACT, NOT FROM THE TASK TEXT
-
-**You need a card that negotiates above 25 MHz. `$0000_0F14` declines, and it is what is seated.**
-
-✅ **The card exists, it is proven, and it has run on this rig.**
-
-- **Lexar A1 V30 U3 64 GB, RED body, PSN `$3354_9024`** (Longsys/Lexar MSSD0 SDXC 58 GB, `$AD_MSSD0_6.1`, rev 6.1, 2024/11).
-- **Measured negotiating 43 750 kHz** — `DOCs/Plans/SOCKET-SHMOO-RUN-NOTES.md` §5.4, high-speed arm,
-  45 rows in 31 s, against 25 000 kHz on the standard arm. 35 MHz is comfortably **inside** its envelope.
-- Seated and identified on this rig as recently as **2026-08-31T19:17Z** (`.claude/rig-state`).
-
-⛔ **IT IS NOT CURRENTLY SEATED — `$0000_0F14` is. This crossing needs a CARD SWAP, which is
-Stephen's physical action, not yours.**
-
-⚠ **Two things about this specific unit, both on the record and both load-bearing:**
-
-1. **It failed to make contact on first insertion.** 2026-08-31T19:13Z the identify read back
-   **all-ones in every field** — `mid=$FF`, `psn=$FFFF_FFFF`, `mdt=2255/15`, `cardWarnings()=$01`,
-   after an 8-second init retry ladder. A reseat + power cycle fixed it. ⛔ **That is NOT the
-   empty-socket signature** (which is `E_BAD_RESPONSE -3` with no `CARD-ID:` line) — it is what MISO
-   idling high looks like. **If you see it, ask for a reseat. Never record it as a row, and never read
-   it as an absent card.**
-2. **`SOCKET-SHMOO-RUN-NOTES.md` §5.4 records that two of the three Lexars are one-shot units.** This
-   is Lexar red **#1**, the catalogued unit, and it was retained. **Confirm with Stephen that #1 is
-   the one going in the socket** before anything runs — §4 stop 7, a one-shot subject.
-
-**Identity precedes permission, every time.** Run the identify and confirm `$3354_9024` before the
-sweep. The format grant's roster is **closed on `$0000_0F14`** and this card does **not** inherit it:
-if any step wants a format on `$3354_9024`, that is a §4 stop 8 — hand back, do not format.
-
----
-
-## 3. THE RUN
-
-**Ask Stephen for the swap first.** Nothing below starts until the identify names `$3354_9024`.
-
-1. **Identify.** `SD_card_identify`. Must read `$3354_9024`. Anything else, or an all-$FF row →
-   request a reseat, record nothing, stop.
-2. **The B1.1 arm** — the `tx_align_delay` sweep at the speed the card actually negotiates, on the
-   card that can negotiate it. This is the same instrument as item 1's control, which passed.
-
-⭐ **`a96149a` fixed an instrument defect that would have bitten exactly this run.** On an all-fail
-sweep the shape analysis used to fit a period-1 sawtooth and nominate a safe centre that had itself
-failed, plus a production-pad verdict — a reader acting on it would have moved production onto a
-failing pad. It now reports **ALL PADS FAIL, NO BAND EXISTS**, with no centre and no production
-assessment. **If you see that output, it is the instrument working, not the instrument broken.**
-
----
-
-## 4. PRE-REGISTERED READINGS — written before the run, and not to be adjusted after it
-
-| outcome | what it means |
-|---|---|
-| A **band exists** with a defined centre and margin | ⭐ The losing-phase question is ANSWERED. Punch item (s) becomes decidable and the clamp can be specified. Report **centre AND margin, never a bare band.** |
-| **ALL PADS FAIL**, on a card that negotiated above 25 MHz | The claim escalates from "no pad works out of envelope" to "no pad works in envelope either" — a much stronger result, and the one that would justify the clamp. ⛔ Only readable if the identify confirmed the card AND the negotiated clock is reported. |
-| The card **declines** to negotiate above 25 MHz | ⛔ Then it is not the negotiator §5.4 measured, and the run is **inconclusive, not negative**. Report the negotiated figure and hand back. Do not substitute another card. |
-
-⭐ **REPORT THE NEGOTIATED CLOCK ON EVERY ROW.** The previous arm's whole failure was that nobody
-could tell an out-of-envelope request from a losing phase, and the negotiated figure is what separates
-them.
+⚠ **Report the pad number the markers name, not the one inferred from the last verdict line.** Round
+74's `pad=3` was inferred from `pad=2` being the last verdict; the markers now measure it directly,
+and if the two disagree **the markers are right and the inference was wrong.**
 
 ---
 
 ## 5. ⛔ NOT THIS CROSSING
 
-- **The mount blocker.** Frozen. No root cause has been stated, so nothing about it is runnable here.
-- **Item 3's two CAPTURE views.** `SD_bus_capture` has **no `TX_WYPIN_EARLY` arm**. That is a
-  container source change — correctly not improvised by you — and it would add mechanism detail,
-  **not** change the (r) verdict. Placed, not deferred: it is recorded here as the container's next
-  «#132» item.
-- **Any other B-campaign task.** «#135» «#136» «#137» «#138» «#139» come after this one, in seq order,
-  one at a time.
+- **«#172».** Frozen. Different failure class — see §1 Q2. Spend nothing on it.
+- **Repeats per pad.** Real and needed (§1 Q3), but not until a sweep completes one pass.
+- **Any driver edit.** If Run 1 hangs, the driver defect is confirmed and it is **mine to fix**, in
+  the container, not yours to work around at the bench.
+- **Formatting `$3354_9024`.** The format grant's roster is closed on `$0000_0F14`. Not authorised,
+  not needed — the scratch LBAs are written by the sweep itself by design.
 
 ---
 
 ## 6. OPEN QUESTIONS — what this campaign is trying to settle
 
-Stated as questions, deliberately, so exploration aims at them without being told the answer.
-
-1. Does a usable `tx_align_delay` band exist at all on a card operating **inside** its declared
-   speed envelope — and if so, where is its centre and how wide is its margin?
+1. Does a usable `tx_align_delay` band exist at hp=4 at all, and where is its centre and margin?
 2. Is the production pad inside or outside that band?
 3. Does the band's position move with the negotiated clock, or is it fixed in sysclks?
+4. ⭐ **NEW:** what makes a driver operation take longer than every bound the driver claims to have?
 
 ---
 
@@ -7469,7 +7504,7 @@ $(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 cont
 ~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
 ```
 
-⛔ **Findings get PLACED and you RETURN.** Anything you find that is not this task goes to the punch
-list or comes back as a proposal — then you go back to the sheet. **A hand-back does not set the
-agenda.** That is `.claude/skills/task-execution/project-overlay.md`, and ignoring it all day is what
-cost the campaign a week.
+⭐ **Your round-74 hand-back was exactly the right shape** — you stopped on the hang, took the one
+confirming repeat and no more, checked the card read-only, refused to force the result into a
+pre-registered row that did not fit, and flagged the «#172» resemblance without claiming it. **Keep
+doing that.** The derivation you had to make is a gap in my sheet, not in your execution.
