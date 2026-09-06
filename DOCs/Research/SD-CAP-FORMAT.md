@@ -154,7 +154,7 @@ worthless. That is why the gate verdicts are header fields rather than transcrip
 file must also carry whether the capture qualified. A chunking defect once delivered one seventh of
 the instrument's declared depth for weeks, and every byte of it was uncorrupted.
 
-### ⛔ RESERVED — the compiled feature set, and the three traps that make it hard to record honestly
+### ✅ SPECIFIED 2026-09-06 — `features=`, the compiled feature set (was RESERVED; the three traps below are why it took this shape)
 
 **The gap.** The header records the capture arm, the card, `sysclk`, `hp`, `spihz` and every gate
 verdict — but **not which driver build produced the capture.** On 2026-09-01 that turned out to matter
@@ -195,9 +195,71 @@ behaviours were measured while scoping it, and any design that ignores one of th
 - Whichever is chosen, **implications must be resolved the way the driver resolves them**, not
   restated in the consumer — a second copy of the implication rules is a second thing to go stale.
 
-⚠ Until this is specified and implemented, a `.cap` file does not identify its build, and any row that
-depends on build configuration (`R1`, `R6`, `R12`, `W1`, `W8`, and possibly the phase cells) must be
-read with that caveat attached. Tracked at task #168.
+---
+
+## ✅ THE SPECIFICATION
+
+**Key:** `features=` on the third `[[CAP-H]]` line, immediately after `driver=`, because between them
+they answer one question — `driver=` gives the version, `features=` gives *which build of it*.
+
+**Value:** eight lowercase hex digits, a 32-bit mask, no `$` prefix — the encoding `psn=`, `xfrq=`
+and `mode=` already use. Bits, from the driver's own `SD_FEAT_*` constants:
+
+| bit | flag | bit | flag |
+|---|---|---|---|
+| 0 | `SD_INCLUDE_ASYNC` | 6 | `SD_INCLUDE_DEBUG` |
+| 1 | `SD_INCLUDE_DEFRAG` | 7 | `SD_INCLUDE_INSTRUMENT` |
+| 2 | `SD_INCLUDE_RAW` | 8 | `SD_INCLUDE_TEST_HOOKS` |
+| 3 | `SD_INCLUDE_REGISTERS` | 9 | `SD_INCLUDE_STACK_CHECK` |
+| 4 | `SD_INCLUDE_SPEED` | 10 | `SD_INCLUDE_MAILBOX_CHECK` |
+| 5 | `SD_INCLUDE_HEALTH` | 11+ | reserved, must read 0 |
+
+**Source of the value: `sd.compiledFeatures()`, an UNGATED getter in the driver.** The vehicle asks;
+it does not compute.
+
+### ⭐ WHY THE DRIVER ANSWERS AND NOT THE VEHICLE — this is the whole design
+
+The section above offers two routes, and **this document's own closing rule chooses between them:**
+*"implications must be resolved the way the driver resolves them, not restated in the consumer — a
+second copy of the implication rules is a second thing to go stale."* The hand-maintained-literal
+route requires exactly that restatement, so it fails the rule it was offered under.
+
+Each trap is then discharged rather than worked around:
+
+- **Trap 1** (`exportdef` invisible to its declarer) — **irrelevant.** The driver never reads its own
+  exports; it reads symbols it has *already resolved* into `#define`s.
+- **Trap 2** (`-D` visible in the top file) — **not needed, and that is a strength.** No `-D` guard is
+  required, because the answer is not assembled from what the vehicle believes it asked for.
+  Re-confirmed by compiling on 2026-09-06 anyway (`SD_bus_capture -D ARM_AT_BUSY_RELEASE` without
+  `WRITE_CAPTURE` fires its `#error` at `:671`), so the property stays available to other designs.
+- **Trap 3** (file-local `#define`s invisible to the consumer) — **discharged at the root.** The mask
+  is built *after* the driver's implication block, so `ALL`->six, `INSTRUMENT`->`DEBUG` and
+  `DEBUG`->`HEALTH` are already applied. It reports **what was compiled**, never what was requested.
+
+### ⛔ THE TIER IS CORE, AND A GATED FIELD WOULD HAVE BEEN WORSE THAN NONE
+
+`compiledFeatures()` sits at core tier beside `driverVersion()`, on that constant's own recorded
+argument: *a core-only build must still be able to identify itself.* A gated getter would be absent
+from precisely the lean builds whose identity a reader most needs — and **an absent answer is
+indistinguishable from a mask of zero, which is itself a valid reading.** That is this document's
+*integrity is not validity* rule applied to its own header.
+
+⭐ It is also safe on every arm, including those that never open a card: the value is a compile-time
+constant, so `HARNESS_CONTINUITY` and `CERT_EXPORT` emit it with no card present.
+
+### Reading it
+
+- `features=00000000` is a **core-only build** — a positive reading, not a missing one. The field's
+  *presence* is what distinguishes it from a capture that predates this spec.
+- **Bit 6 (`DEBUG`) is the one that moves timing rows.** `R1`, `R6`, `R12`, `W1`, `W8` and possibly
+  the phase cells are build-dependent, and a capture with bit 6 set was taken on a driver that
+  compiles diagnostic statements *inside* the intervals those rows measure.
+- A capture with **no** `features=` key predates 2026-09-06 and cannot identify its build. The caveat
+  that used to apply to every capture now applies only to those.
+
+⚠ `SD-EDGE-MEASUREMENT-RECORD.md` section 4 records the case this field exists for. Its
+`host_tree_clean=no` caveat is separate and still stands: a populated `features=` does not make a
+capture attributable to an exact source state.
 
 ## What the extractor must do
 
