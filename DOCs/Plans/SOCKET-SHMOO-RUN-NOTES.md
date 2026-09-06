@@ -2820,7 +2820,10 @@ fallback position rather than the expected one.
 
 ## 15b — 🔑 CMD12 QUIESCE WORKS. A shippable fix, proven twice with controls.
 
-`-D SD_INIT_QUIESCE` (default OFF in the driver), **switches left in the wedging
+`-D SD_INIT_QUIESCE` ⚠ **[Struck 2026-09-06, task «#174»: this flag no longer exists. The CMD12
+quiesce became UNCONDITIONAL on every driver start in `48fa6c1` (2026-08-19) —
+`src/micro_sd_fat32_fs.spin2` STEP 3.9. Historical record only; do NOT build with it.]**
+(default OFF in the driver), **switches left in the wedging
 config — SD boot ENABLED, flash banner present in every transcript**, so the boot
 sequence ran exactly as it does in the failing case.
 
@@ -13388,6 +13391,12 @@ certification.
 
 | run | slot 0 | slot 1 | differing idx |
 |---|---|---|---|
+⚠ **[Struck as a capability claim 2026-09-06, task «#174»: `-D DUP_CAND0` no longer exists — it was
+removed on 2026-08-27 in `42b0caa`, the four-wire rewrite of `SD_bus_capture.spin2`. The tables in
+this round are a RECORD OF RUNS TAKEN WHILE IT EXISTED and remain valid as such. ⛔ Do not build with
+it: `pnut-ts` accepts an unreferenced `-D` silently, so the arm would appear to run and would measure
+the unmodified default.]**
+
 | **1** — `NO_WARMUP` + `DUP_CAND0` | `$C0FB_0000` → **1** | `$C0FB_0000` → **30** | 242 / 241 |
 | **2** — warm-up + `DUP_CAND0` | `$C0FB_0000` → **1** | `$C0FB_0000` → **30** | **243 / 243** |
 | 3 — normal | SCK → 1 | MISO → 30 | 241 / 254 |
@@ -27988,6 +27997,14 @@ contention against a driven smart pin, injection onto SCK *during the SPI transa
 investigation*, and an LED reading confounded by SCK activity. ⛔ **Not run.** Asked of Stephen at
 01:31:59Z; `-D RT_NO_HEARTBEAT` exists as the fallback.
 
+> ⛔ **CORRECTED 2026-09-06 (task «#174», §2.3). `-D RT_NO_HEARTBEAT` DOES NOT EXIST and this
+> sentence is struck as an assertion; it is kept only as the record of what was believed at the
+> time.** `grep -rn RT_NO_HEARTBEAT --include=*.spin2` returns **nothing**. The real control is a
+> CON, not a `-D` flag: `HEARTBEAT_PIN` in `src/regression-tests/isp_rt_utilities.spin2:71`, set to
+> **−1 (disabled)** since `62871fe` (2026-09-04). ⚠ A bench asked to "substitute the build" could
+> not have done so — `pnut-ts` accepts an unreferenced `-D` silently, so the substituted build would
+> have been the **unmodified** one with the heartbeat behaving however the CON said.
+
 ⭐⭐ **AND THE COLLISION IS NOT A COINCIDENCE OF PIN NUMBERS.** The brief's own archive finding —
 excellent work, 7 instances against 0 across 8_603 logs, p ≈ 0.008 — says the corruption appears
 only after **2026-08-26**, and names that date as when the board was swapped **and "the mirror
@@ -28089,7 +28106,9 @@ Worst case it is fitted, and the heartbeat injects onto SCK **during the SPI tra
 campaign is investigating**, contaminating the subject under test to obtain a bit that the dark LED
 cannot deliver regardless. ⛔ **There is no outcome in which running it as written is informative.**
 
-⛔ **AND THE BENCH DID NOT SUBSTITUTE A BUILD EITHER.** `-D RT_NO_HEARTBEAT` exists and the author
+⛔ **AND THE BENCH DID NOT SUBSTITUTE A BUILD EITHER.** ⚠ **[Struck 2026-09-06, task «#174»: the
+flag named here does not exist — see the correction earlier in this round. The paragraph stands as
+the record of the reasoning; its premise does not.]** `-D RT_NO_HEARTBEAT` exists and the author
 sanctioned it (*"turn the whole thing off if a project needs P57"*), and re-running `fatchain`
 without the heartbeat would have produced a comparable ROUND 57 repeat. **That is still a different
 build from the one the sheet names, chosen by the bench, and choosing it is a judgement about what

@@ -24,6 +24,30 @@ background on a step.**
 > the live section is the **last** one in the file and says `THIS IS THE ORDER`.
 > Everything before it is background or status. A full collapse of the spent blocks
 > (`dual-agent-handoff` §9) is owed at the next crossing.
+>
+> ⛔⛔ **ADDED 2026-09-06 (task «#174», `INSTRUMENT-REPAIR-SPRINT-PLAN` §2.1) — THE MISSING
+> STEP IN THE RUN DISCIPLINE, AND IT IS WHY A SPENT ORDER STAYED LIVE:**
+>
+> **A BLOCK IS MARKED SPENT WHEN IT RUNS, NOT WHEN THE NEXT ONE IS AUTHORED.**
+>
+> Until now the only event that ever retired a block was the authoring of its successor, so a
+> crossing that RAN and produced **nothing** — or produced a result that needed no follow-on run
+> — left its order sitting at the bottom of the file still carrying the live marker. A cold
+> bench session would then execute a commission the campaign had already discharged. That is
+> exactly what happened to CROSSING 27: it ran as ROUND 78, advanced neither of its two rows, and
+> stayed live because nobody had yet written a CROSSING 28.
+>
+> So there are **two** retirement events, and either one is sufficient:
+> 1. **The block RUNS.** Strike the live marker from its heading the moment the hand-back
+>    lands, and carry the result in the heading's replacement text — including `RESULT NULL` when
+>    it advanced nothing. ⭐ *A null result is a result and must be written down as one.*
+> 2. **A successor is authored.** The existing rule; unchanged.
+>
+> ⭐ **A sheet with NO live block is a legal, correct state** — it means every commission has been
+> discharged and the next one is owed by the plan. ⚠ `baton_flip.sh` refuses to flip in that state
+> (it requires a live heading carrying a `PLAN ITEM:`), which is the desired behaviour: the bench
+> cannot be handed a sheet with nothing to do.
+> ⛔ **Never delete a block.** The sheet is the campaign's record; spent blocks are its history.
 
 None of Phase 1 touches the driver. Step 6 became Phase 4 and does not run next. Steps 2, 3 and 5 below are closed
 or deferred and are kept for status only.
@@ -7392,7 +7416,38 @@ it, fixed in `65ecb38`; and M1's launch prediction is **untested, not unmet** (n
 that arm). Full hand-back: `SOCKET-SHMOO-RUN-NOTES.md` ROUND 77.
 
 ---
-# ⭐⭐⭐ BENCH RUN ORDER — 2026-09-06, CROSSING 27. *** THIS IS THE ORDER. ***
+# ✅ BENCH RUN ORDER — 2026-09-06, CROSSING 27. *** SPENT — RAN 2026-09-06 (ROUND 78); RESULT NULL. Kept for status only. ***
+
+**RAN.** `-D WRITE_CAPTURE -D ARM_AT_BUSY_RELEASE -D PATTERN_LBA`, both builds.
+⛔ **RESULT: NULL — it ran and advanced NOTHING.** Neither W12 nor W13 moved.
+
+- **W12** came back *at least 8*, which is **weaker** than the *at least 504 (a floor)* already
+  recorded on 2026-09-04 and reproducible at delta 0 across the v1/v2 pair. It **confirms; it does
+  not advance.** And the 8 are the teardown of the **busy-poll envelope**, not the clocks after the
+  CRC status token.
+- **W13** is **not reachable by this arm at all** — the window opens *after* the write's CS rise,
+  so it holds a poll fragment and a `CMD13`, and no write transaction.
+
+⛔ **THE COMMISSION WAS WRONG WHEN IT WAS WRITTEN.** §4 below asserts W12 *"has NEVER been verified"*
+and pre-registers it closing *"for the first time"*. **Both halves were already false on this
+page's own evidence, recorded two days earlier** —
+`DOCs/Research/SD-EDGE-MEASUREMENT-RECORD.md:61`, which also *predicted* the exact CMD13 fragment
+round 78 captured. Read the block below as the campaign's record of that error, **never as an
+instruction.**
+
+⭐ **What it did contribute, and it is not nothing:** the complete write teardown decoded end to end
+— trailing clocks with CS asserted → deselect → `CMD13 SEND_STATUS` → `R2 = $00 $00`. New evidence
+about what the driver does after a write, though it is neither W12 nor W13.
+
+⭐ **W13 is now a DECISION, not a run** — see `SD-EDGE-MEASUREMENT-RECORD.md` §7. ⛔ Do not
+re-commission the busy-release arm for it.
+
+⚠ **Marked spent 2026-09-06 by INSTRUMENT-REPAIR-SPRINT-PLAN §2.1, task «#174» — on the strength of
+the run, NOT because a successor was authored.** There is deliberately **no live order** on this
+sheet right now; Sprint 2 authors the next one. A cold bench session that reaches this line has
+nothing to execute, and that is correct.
+
+---
 
 **PLAN ITEM:** «#137» — B6, CS framing, **scoped down to the half that is actually reachable.**
 Sprint plan section 3, seq 22.

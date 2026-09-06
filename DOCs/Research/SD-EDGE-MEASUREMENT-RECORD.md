@@ -237,6 +237,89 @@ needs retiring rather than our number needing explaining — **not called here**
 figure is measurement-conditioned in ways never written down — a 32 768-sample window placed
 58.5 % into the read, sampling the one part of the burst that does not drift. **Stephen's call.**
 
+### ⭐⭐⭐ RE-REGISTRATION 2026-09-06 — the continuity control is RE-BASED ON THIS RIG, with a stated tolerance
+
+**Authored under `DOCs/Plans/INSTRUMENT-REPAIR-SPRINT-PLAN.md` §2.2, task «#174». This is a
+RE-REGISTRATION, authored against the record — not an edit to a number in a task.** ⛔ Editing a
+registered expectation after seeing its data is the one thing this discipline exists to prevent;
+the same ruling was already made for W4.
+
+**Why the old control is falsified, and it is not about the card.** The archived M1 —
+`10.000 sysclks, ONE bin, zero spread, n = 2 340` — was taken on a **different rig topology**:
+SCK mirrored **through a jumper from P61 to P57** while MISO was read **directly off the card's own
+pin** (`DOCs/Analysis/M1-ARCHIVE-PRIMARY-EVIDENCE.md:32-46`). The current rig mirrors **both**
+signals through equal-length stubs (SCK at P53, MISO at P50, uniform offset −8). ⛔ **For a
+RELATIVE timing measurement — one signal's edge against another's — a mirrored-vs-direct pair and
+a mirrored-vs-mirrored pair are DIFFERENT INSTRUMENTS.** That difference was never controlled for
+in any archive comparison, and it has the right sign and a plausible magnitude for the whole gap.
+
+⚠ **And the failure mode of the old control is the one that matters:** it registers **zero
+spread**, so it **fails on a healthy rig**. Three bins is this instrument's normal, reproducible
+behaviour — three independent captures, four days, three sessions, two fixtures, all identical. A
+control that a healthy instrument cannot pass is not a control; it is a standing false alarm that
+trains its readers to ignore it.
+
+#### The re-registered control — `M1-RIG` (supersedes the archived M1 prior for CONTINUITY USE ONLY)
+
+**Base dataset:** the **2026-09-01 v2 pair**, `n = 2 049` — this rig's own reading, taken before
+this re-registration was written.
+
+| | registered |
+|---|---|
+| **measurand** | the position-stamp interval, (MISO change observed) − (SCK rise observed), reported by `cap_measure.py` as row `R10` |
+| **reference value** | **12 sysclks** (raw mean 12.031 at n = 2 047 on 2026-08-28; integer 12 at n = 2 048 and n = 2 049) |
+| **tolerance — central value** | mean within **11.5 … 12.5** |
+
+> ⚠ **UNRECONCILED, AND RECORDED HERE BECAUSE IT TOUCHES THIS TOLERANCE'S LOWER EDGE.**
+> Two live documents give different values for the **same** quantity — what this rig currently
+> reads for M1. `DOCs/Analysis/M1-ARCHIVE-PRIMARY-EVIDENCE.md:46` says *"Archive 10.000; current
+> **11.50**; difference +1.50 sysclks"*, while this record's own §3 table (`:214-222`) puts the
+> current rig at **12**, three bins, across three independent measurements over four days.
+>
+> ⭐ **11.50 is exactly the lower bound registered above**, so the discrepancy is not academic: a
+> reading of 11.50 passes this control at its edge under one document's number and sits below
+> centre under the other's. The tolerance is **not** being widened or narrowed to accommodate it —
+> that would be fitting the registration to the data, which is what re-registration exists to
+> prevent.
+>
+> **Not reconciled here, deliberately.** The likely explanation is that 11.50 came from a different
+> dataset or session than the 2026-09-01 v2 pair this control is based on (sessions 121–122 read
+> 12.031), but **that is a hypothesis and it has not been checked.** ⛔ It is UNKNOWN which figure
+> `M1-ARCHIVE-PRIMARY-EVIDENCE.md:46` was computed from. **What settles it:** identify that
+> figure's source dataset and either correct the sentence or state which topology and sample it
+> describes. Raised by task «#174»; belongs to the documentation pass, «#184».
+
+| **tolerance — spread** | occupied bins are a subset of **{11, 12, 13}**; **max − min ≤ 2** |
+| **sample floor** | `n ≥ 2 000` |
+| **scope** | ⛔ **THIS RIG ONLY — the four-mirror, equal-length-stub topology.** Any change to which signals are mirrored, or to stub length, INVALIDATES this control and requires a fresh re-registration. State the topology beside any reading offered against it. |
+
+#### Pre-registered outcomes — both limbs, written before the next run
+
+| outcome | verdict |
+|---|---|
+| mean in 11.5–12.5, bins ⊆ {11,12,13}, n ≥ 2 000 | ✅ **CONTINUITY HOLDS.** The rig and the driver are where they were. Downstream rows may be read. |
+| a **fourth bin** appears (any sample at ≤ 10 or ≥ 14) | ⛔ **DEPARTURE.** Something in the rig or the driver moved. No other reading in that run is trustworthy until it is explained. |
+| mean outside 11.5–12.5 with bins still ⊆ {11,12,13} | ⛔ **DEPARTURE** — a distribution shift inside the same bins is still a shift; report the bin populations, do not average it away. |
+| `n < 2 000` | ⚠ **INCONCLUSIVE, not a pass.** A short capture cannot exhibit a rare fourth bin. |
+
+⭐⭐ **THE NEGATIVE LIMB, AND IT IS THE POINT.** Handed the **archived** M1 dataset — 10.000,
+one bin, zero spread — this control **FAILS**: 10 is outside 11.5–12.5 *and* outside the bin set,
+so it trips the departure limb twice. **A control that cannot fail on the dataset it replaced would
+be an instrument shown only healthy input**, which is the defect being repaired here. ⚠ That
+failure is **expected and correct**; it is a statement about the topology, **not** a claim that the
+archived run was wrong on its own rig.
+
+⛔ **WHAT THIS DOES NOT DECIDE.** Whether to **retire** the archived M1 prior remains
+**Stephen's call**, reserved at `ROUND-16-RUN-SHEET.md:2438` and still open in §6 below. This
+re-registration changes only which prior the **continuity gate** measures against, and it changes
+it because the archive prior was measured on a different instrument. ⛔ It is **not** licence to
+edit the archived figure anywhere.
+
+⚠ **Not yet applied in code.** `cap_measure.py` still registers `R10` against the archive prior,
+which is why R10 reads as a departure on healthy runs. Changing that is a **tooling** change and
+belongs to a task of its own; **this document is the registration, and the tool must be made to
+cite it — never the other way round.**
+
 ### R6 and R12 — the confound is RESOLVED. The de-gated measurement is in.
 
 R6 registers `200-600` because *"five statements sit in this window"*; R12 registers `320-960`
@@ -556,6 +639,7 @@ because whoever settles the archive question (§3) should know it exists before 
 | The two arms moved in **opposite** directions on the de-gated pair | an explanation covering **both**; the offered mechanism covers only the write. n=1 |
 | W4 — is the early LOW the streamer pre-loading bit 0, or the teardown driving low late | **a fixture whose first payload byte has its MSB set** — task #169. Both stamps we hold begin `$00`, so neither can separate them |
 | W4's registered expectation and departure text | both are wrong as written; **re-registration**, task #140 — not a quiet edit |
+| **W13 — the trailing clocks and the CS rise at the end of a write** | ⛔ **A DECISION, NOT A RUN — taken in §7 below.** No existing arm can produce it; do not commission one |
 | `[[CAP-H]]` records no compiled feature set | a header field, per `DOCs/Research/SD-CAP-FORMAT.md` |
 | R8 needs a marker channel; R7 needs an analogue pass | B-campaign scope |
 
@@ -568,3 +652,65 @@ python3 tools/cap_measure.py <capture.cap> --reference v2 --verbose
 
 ⚠ The `.cap` files are untracked, so identify a capture by its `[[CAP-H]]` fields — card PSN,
 arm, `sysclk`, `hp`, gate verdicts — never by filename.
+
+---
+
+## 7. ⭐⭐⭐ W13 — RECORDED AS A DECISION, BECAUSE NO RUN CAN PRODUCE IT
+
+**Taken 2026-09-06 under `DOCs/Plans/INSTRUMENT-REPAIR-SPRINT-PLAN.md` §2.4, task «#174»,
+closing out B6.** ⛔ **This is a disposition, not a result.** W13 is still unmeasured; what changes
+is that it is no longer waiting on a bench run, because **no bench run in this project's inventory
+can deliver it.**
+
+### Why there is no instrument — established, then confirmed
+
+W13 asks for the trailing clocks **and the CS rise** at the end of a write. Its interval
+**straddles the card's busy period from both sides**, and that is precisely what defeats every arm
+we hold:
+
+| arm | what it does | why W13 is out of reach |
+|---|---|---|
+| write capture, armed on **CS fall** | opens at the start of the write | the card's busy period **outruns the sample budget**; every such capture this project holds ends with CS still asserted (`cap_decode` reports `CS 0..(open)`). `W13` returns `NO DATA`, **correctly**, on all three |
+| write capture, armed on **busy release** | opens when the card releases MISO | opens **after** the write's CS rise has already happened. It holds a poll fragment and a `CMD13`, and **no write transaction at all** |
+
+⭐⭐ **That second row was deduced on 2026-09-04 with no hardware, and ROUND 78 then captured
+exactly it** — `$FF` trailing byte → CS rise → `$4D` (`CMD13 SEND_STATUS`) → args + CRC →
+`R2 = $00 $00`. **The prediction was confirmed to the byte, two days in advance.** ⛔ Re-running
+that arm cannot change the answer, and it must not be commissioned again: crossing 27 already spent
+a bench crossing proving it.
+
+### ⛔ And the other half of B6 has no instrument either — nor may one be re-added
+
+B6 also asks for a capture spanning a **reselect during programming**, the sequence that produces
+`-3`. **No arm in the capture vehicle produces that sequence.** The `keep_cs_on_busy_timeout` fork
+that could once have produced one was **removed from the driver in the de-experiment task, because
+its premise had already been refuted.** ⛔ **There is no flag to toggle, and
+`keep_cs_on_busy_timeout` must NOT be re-added.** That half stays open and needs a vehicle that
+does not exist yet.
+
+### The decision
+
+⭐ **W13 moves to the `W10`/`W11` treatment: a driver-side counter at sysclk resolution.**
+
+`W10` and `W11` are the precedent and they are precedent for exactly this reason — they were
+excluded from the capture instrument **by design** and assigned to a driver-side `GETCT` counter
+(task `#148`). W13 fails for the same structural cause (an interval straddling the busy period,
+unbounded on both sides by the sample budget), so it gets the same remedy and rides the same
+mechanism. **Two failures with one cause get one fix, not two.**
+
+**The rejected alternative, and why.** The other admissible route is *a capture spanning a write's
+CS rise together with the following CS fall*. It is not chosen because it needs a **new arming
+mode** in the capture vehicle plus a sample budget large enough to span an entire card busy period
+— the very budget whose exhaustion created the problem. ⚠ It is **not refuted**, only more
+expensive than the counter for the same reading; if the counter route later proves impossible, this
+is where to go next.
+
+**Scope of the counter.** It must span **the last data clock of a write through the following CS
+rise**, at `GETCT` resolution, on the driver's own side of the bus — the same shape as `W10`/`W11`,
+so it is an extension of `#148`'s mechanism rather than a second one. ⛔ **Building it is a
+separate task**; this entry is the decision that it be built, and the record that no capture
+campaign is owed for W13.
+
+**B6 status after this decision:** five of six harvest cells measured **in duplicate**; the sixth
+(W13) **dispositioned to the driver-side counter**; the reselect/`-3` half **open, with no
+instrument and no sanctioned route to one.**

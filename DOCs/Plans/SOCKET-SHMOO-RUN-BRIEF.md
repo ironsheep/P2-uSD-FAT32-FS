@@ -1528,11 +1528,23 @@ will return to the Transfer State."*
 step is now in the driver — **default OFF**, so shipped behaviour is unchanged
 until this proves out.
 
-```bash
+⛔⛔ **DO NOT RUN THESE COMMANDS. STRUCK 2026-09-06 (task «#174»,
+`INSTRUMENT-REPAIR-SPRINT-PLAN` §2.3).** `-D SD_INIT_QUIESCE` **no longer exists** —
+`grep -rn QUIESCE --include=*.spin2` returns nothing. The gated step these lines were written to
+exercise became **UNCONDITIONAL on every driver start** in `48fa6c1` (2026-08-19); it is now
+`src/micro_sd_fat32_fs.spin2` STEP 3.9, with no `#ifdef` and no flag.
+
+⚠ **Why this was the dangerous one:** `pnut-ts` does **not** error on an unreferenced `-D`, so
+pasting these lines builds cleanly, the arm appears to run, **and it measures whatever the default
+is.** A plausible wrong reading is worse than a zero. ⭐ The question they asked has since been
+answered anyway — the quiesce shipped.
+
+```text
+### STRUCK -- kept as the record of what round 15b asked, NOT as a runnable arm.
 # POWER-CYCLE. Normal switch settings (SD boot ENABLED -- we want the ROM to run):
 cd tools
-./run_test.sh ../src/regression-tests/SD_RT_mount_tests.spin2 -t 120 -D SD_INIT_QUIESCE   # cold
-./run_test.sh ../src/regression-tests/SD_RT_mount_tests.spin2 -t 120 -D SD_INIT_QUIESCE   # warm -- THE QUESTION
+./run_test.sh ../src/regression-tests/SD_RT_mount_tests.spin2 -t 120     # cold  [flag removed; quiesce is now unconditional]
+./run_test.sh ../src/regression-tests/SD_RT_mount_tests.spin2 -t 120     # warm  [flag removed; quiesce is now unconditional]
 ```
 
 - **Warm run CLEAN** → the driver can quiesce the card itself, on any board, with
@@ -1564,7 +1576,9 @@ diagnose from hypotheses — send the transcript and say what surprised you.
 
 ### 16a — CMD12 quiesce (carried over from 15b, still unrun)
 
-Unchanged from the round 15 section: build with `-D SD_INIT_QUIESCE` at **normal**
+Unchanged from the round 15 section: ⛔ **[STRUCK 2026-09-06, task «#174» — `-D SD_INIT_QUIESCE`
+does not exist; the CMD12 quiesce is unconditional since `48fa6c1`. Build the plain suite.]**
+build at **normal**
 switch settings (boot-time SD access ENABLED — we want the wedge condition present)
 and run cold then warm. Also run the unmodified build warm in the same session, so
 a clean result cannot be a quiet day.
