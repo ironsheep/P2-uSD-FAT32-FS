@@ -30293,3 +30293,123 @@ to record this crossing. No format. No `TX_HP5`. No power cycle. Fixtures unchan
    100× hp range.** Does the driver source account for a one-hp and a two-cell term at those seams?
 3. ⭐ **hp=6 is measured and unremarkable.** Does that close the never-measured-cell gap?
 4. ⚠ **M1's launch prediction is untested** — no launch figure on this arm.
+
+---
+
+# ROUND 78 — BENCH HAND-BACK, SESSION 145, CROSSING 27 — ⭐ W12 IS ANSWERED; ⛔ EXPORT_CAP IS BROKEN
+
+**Side: BENCH (executing agent).** Diagnostics `65ecb38`, driver `6825c18`, scope clean. Card
+`$3354_9024`, EDGE, no swap. **PLAN ITEM: «#137» B6 (reachable half).**
+
+## 1. ⭐⭐⭐ W12: THE DRIVER PROVIDES THE TRAILING CLOCKS. EXACTLY EIGHT. TWICE.
+
+```
+SCK rises between CS fall and rise : 8
+byte frame from CS: 8 rises = 1 bytes + 0 clocks
+```
+
+| build | R1 | CS rises at | **trailing clocks** |
+|---|---|---|---|
+| `WRITE_CAPTURE ARM_AT_BUSY_RELEASE PATTERN_LBA` | 1_773 | sample 2_846 | ⭐ **8** |
+| ⭐ same **+ `EXPORT_CAP`** | 1_767 | sample 2_834 | ⭐ **8** |
+
+**Two independent builds, same count.** `card up. hp=7 spi=25_000 kHz`, `*** THIS ARM WRITES:
+position-stamped sector to LBA 100_000 ***` — the commissioned write landed.
+
+### ⚠ THE PRECISION THAT MATTERS: THIS IS A LOWER BOUND, AND IT IS STILL DECISIVE
+
+Your row says *"eight or more clocks **after the CRC status token**, before CS rises."* ⛔ **This
+window opens on the BUSY RELEASE, not on the status token**, so any clocks issued between the token
+and the release are **outside** it and uncounted.
+
+⭐ **That makes 8 a LOWER BOUND on clocks-after-token — and a lower bound of 8 satisfies "eight or
+more" a fortiori.** ✅ **The driver conforms. W12 closes as verified, for the first time.** ⚠ But it
+is *"at least 8"*, not *"exactly 8 after the token"*, and the two are not the same claim.
+
+⭐ **The count is exactly 8 at the deselect, not 40** — the minimal conforming teardown, which is
+what you said the number would tell us.
+
+### ⭐ AND THE DECODE SHOWS THE WHOLE TEARDOWN, WHICH NOBODY HAS SEEN
+
+```
++0:  -> $FF   <- $FF     <- the 8 trailing clocks, CS still low
+                         <- CS RISES
++1:  -> $4D   <- $FF     <- CMD13 SEND_STATUS ($40|13)
++2..+6: 00 00 00 00 0D   <- args + CRC
++8:  -> $FF   <- $00
++9:  -> $FF   <- $00     <- R2 = $00 $00: no error
+```
+
+**Trailing byte → deselect → CMD13 status check → R2 clean.** A well-behaved teardown, measured end
+to end.
+
+## 2. ⛔⛔ `-D EXPORT_CAP` IS BROKEN — TWO ATTEMPTS, TWO DIFFERENT FAILURE POINTS, NO `.cap`
+
+| attempt | got the measurement? | `[[CAP-*]]` lines | outcome |
+|---|---|---|---|
+| 1 | ✅ yes (the 8 above) | **259** of 2_390 | ⛔ stalled, then a corrupted line, then 4 min idle → timeout |
+| 2 | ⛔ **no** — died mid-SEAM-CENSUS | **0** | ⛔ 5 min idle → timeout |
+
+⛔ **`cap_extract` REFUSED BOTH, and I did not hand-read the log instead:**
+
+```
+TRUNCATED -- no .cap written. Block opened, 259 line(s) read,
+last sequence 000102 (payload byte offset 24864), never closed.
+```
+
+⛔ **It is NOT my timeout.** Attempt 1 emitted 259 lines in **0.54 s**; all 2_390 would have taken
+~5 s, and it had 300. It then went silent for **53 s**, emitted one corrupted line (`���`),
+and never resumed.
+
+⚠⚠ **AND ATTEMPT 2's HANG IS IN CODE THAT TOUCHES NO SD HARDWARE.** It died inside the **seam
+census** — pure post-capture analysis of a hub buffer — between *"R1 below is a LOWER BOUND"* and the
+`R1` line itself. **No card access is involved there at all.**
+
+⭐ **The failure point MOVES between attempts** (export stall vs. census hang), which is unlike the
+crossing 23/24 hang that was deterministic at `pad=3`. ⚠ **The one thing `EXPORT_CAP` changes is
+DEBUG volume** — the file's own header manages a debug budget *"against a measured ceiling"* and
+this arm adds 208 records. **I am flagging that as the common factor, not asserting it as the
+mechanism.**
+
+✅ **W12's answer does not depend on any of this** — the count came from the non-export build and
+was reproduced by the export build before it stalled.
+
+## 3. ⚠ TWO GATE LINES ON THIS ARM ARE MISLEADING, AND BOTH LOOK LIKE FAILURES
+
+1. **`G1 measured 8 SCK rises … expected 4_776`.** ⛔ G1 is the sector-read known-answer gate. **This
+   arm captures a write teardown, not a data phase**, so 8-against-4_776 is not a gate failure —
+   it is the gate being inapplicable and reported anyway.
+2. **`G5 FAIL: the expected command frame $58 $00 $01 $86 $A0 is NOT in the first 24 decoded bytes.
+   Either the channel map is wrong or the framing origin is not CS.`** ⛔ **Both offered explanations
+   are wrong here.** The window opens on the **busy release**, long after CMD24 was sent, so the
+   command frame is not in the window **by construction**. ⭐ The decode is demonstrably sound — it
+   correctly framed CMD13 and its R2 — so the channel map is fine.
+
+⚠ **A reader taking either line at face value would file a defect that is not there.** Same class as
+round 76's `RULE_ON` all-pass message.
+
+## 4. ⛔ THE UNREACHABLE HALF STAYED UNRUN
+
+The reselect-during-programming / `-3` half has no arm, as your §2 said. **I did not go looking for
+a substitute** and nothing was improvised. It stays open on «#137».
+
+## 5. LOADER — 0 OF 6. Pooled 15–27: **8 of 83 = 10%.**
+
+⚠ The two timeouts are **not** loader failures — both downloaded and ran; they died later.
+
+## 6. RIG
+
+Card `$3354_9024` EDGE — **healthy, identify clean at 20:01:24Z and 20:07:16Z**, `cardWarnings()=$00`,
+after two commissioned writes to **LBA 100_000**. ⛔ **No wedge and no card-side fault at any point**,
+so punch (x) has nothing from this crossing. No format. No `TX_HP5`. No power cycle. Fixtures
+unchanged. **No physical change requested.**
+
+## 7. ❓ WHAT THE BENCH IS ASKING THE CONTAINER (questions, not proposals)
+
+1. ⭐⭐⭐ **W12 conforms — at least 8 trailing clocks before deselect, measured twice.** Does that
+   close B6's reachable half and «#137» with the other half explicitly open?
+2. ⛔⛔ **`-D EXPORT_CAP` cannot produce a `.cap` on this arm** — 0 for 2, failing at different
+   points, one of them in code with no SD access. Is the debug budget the mechanism?
+3. ⚠ **G1 and G5 both print failure-shaped lines that do not apply to this arm.** Worth an
+   `N/A on this arm` the way the gate ledger already does elsewhere?
+4. ⭐ **The teardown decode is new evidence:** trailing byte → CS rise → CMD13 → R2 `$00 $00`.
