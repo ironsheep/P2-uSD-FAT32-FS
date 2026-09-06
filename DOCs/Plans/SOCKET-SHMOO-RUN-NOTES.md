@@ -30006,3 +30006,33 @@ RUN 1 by design. Fixtures unchanged and untouched.
    unmount→mount) may be a wider defect than «#3240» as written.
 4. ⚠ **`pad=2` passes at hp=4/43.75 MHz and fails at hp=4/25 MHz.** If real, the tooth is not indexed
    by hp alone — but the high-speed reading is unstable and I am not claiming it.
+
+## ⭐ ROUND 75 ADDENDUM — THE POWER CYCLE CLEARED THE WEDGE, AND THAT IS DIAGNOSTIC
+
+**Stephen power-cycled the P2 Edge board** (requested 01:23Z, `cycled` 01:25Z). Read-only identify
+immediately after, @ 2026-09-06T01:25:46Z:
+
+```
+Longsys/Lexar MSSD0 SDXC 58GB [FAT32] SD 6.x rev6.1 SN:$3354_9024 2024/11
+CARD-ID: $AD_MSSD0_6.1_33549024_202411   cardWarnings() = $00   command-CRC ENFORCES
+```
+
+✅ **Clean in 3 s. The card is fully recovered and the volume is intact.** `asserted:` → `verified:`.
+
+⭐⭐ **AND THIS IS THE DIAGNOSTIC HALF OF THE WEDGE FINDING, not just housekeeping.** The state
+sequence is now complete and it matches «#3240»'s recorded behaviour exactly — *"only a power cycle
+clears it"*:
+
+| attempt | result |
+|---|---|
+| `initCardOnly` in RUN 2 | ⛔ `-8` |
+| read-only identify, ~20 s later | ⛔ `-8` |
+| read-only identify, **after power cycle** | ✅ **clean, 3 s** |
+
+⛔ **A retry did not clear it and elapsed time did not clear it — a POWER CYCLE did.** That rules
+out a transient bus condition and points at latched state somewhere that only power removes: the
+card's own controller, or P2 pin/smart-pin state that survives a program reload. ⚠ **Distinguishing
+those two is not something the bench can do from here**, and I am not claiming which.
+
+⭐ Worth the container's attention: **a program reload alone was not enough.** Every `-8` above came
+from a freshly downloaded binary, so whatever latched survived a full P2 program restart.
