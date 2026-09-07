@@ -31688,3 +31688,205 @@ known shape rather than a mystery.
 
 **BEAT-DAEMON: confirmed stopped.** It exited on its own the moment custody left, which is its
 documented behaviour and is now observed rather than assumed. Nothing of mine is running.
+
+---
+
+# SESSION 147 / CROSSING 33 — ⭐⭐ **THE BYTE PATH IS SETTLED, AND THE 50 000-RECORD SOAK IS CLEAN**
+
+**BENCH side.** Baton taken 21:14:06Z. SHA gate verified before anything ran: `src/
+diagnostic-tests/` = **2b1ab0f**, exactly as the brief requires; driver **66bfde5** unchanged;
+scope clean. **No card seated for runs 1r–4.**
+
+⚠ **BOARD STATE WAS `unknown:` AT THIS CROSSING'S START, DELIBERATELY.** Stephen took the PropPlug
+for a process of his own from 21:15Z to 21:19Z ("starting a process that is going to take your
+propplug until i tell it not to"). I did **not** carry his 20:48Z `POWERED` assertion across a
+window in which someone else drove the board. ⛔ **So runs 1r–5 are NOT first-after-power-cycle
+runs.** The brief did not ask for a cycle and these vehicles have no card, driver or streamer, so I
+did not request one — recorded here so that a future anomaly is a known variable and not a mystery.
+
+## 1. ⭐⭐⭐ RUN 1r — `-D TX_NEG_ALPHA -D TX_RECORDS_SMALL -u -t 300`. **THE CENTRE.**
+
+Ran 15:20:24 → 15:20:28 local, 4 s, exit 0, clean `END_SESSION`.
+Transcript `tools/logs/SD_transport_soak_260907-152028.log` (325 959 B).
+⭐ **USB dump `diagnostic-tests/logs/usb-traffic_260907-152024.log` (1 857 373 B)** — the first
+sample of that format this campaign has ever held.
+
+### ⭐⭐ THE PRE-REGISTERED READING, ANSWERED
+
+| | **on the wire** (`-u` dump) | **in the log file on disk** |
+|---|---|---|
+| lone byte `$E9` | **681** | **0** |
+| 3-byte `EF BF BD` | **0** | **681** |
+| byte `$EF` anywhere | 0 | — |
+| byte `$BF` anywhere | 0 | — |
+| byte `$BD` anywhere | 0 | — |
+| any byte ≥ `$80` | **681 — every one an `$E9`, nothing else** | — |
+
+**681 on the wire ≡ 681 in the file, one-to-one.** First `$E9` at stream offset 110 467; the twelve
+bytes centred on it, verbatim: `74 37 75 2F 77 38 E9 4C 7A 39 50 58` = `t7u/w8\xE9Lz9PX`.
+
+⛔ **PER THE BRIEF'S TABLE: ONE BYTE `$E9` ON THE WIRE.** I am reporting the bytes and **naming no
+component** — that attribution is Stephen's, and neither side invents a reconciliation with his
+losslessness ruling.
+
+### ⭐ THE MEASUREMENT VALIDATES ITSELF, AND IT HAD TO — I GOT IT WRONG TWICE FIRST
+
+**263 418 bytes reconstructed from the hex columns == 263 418 bytes declared by the dump's own
+`Received N bytes` headers. Exact.** That check is the only reason the first two attempts were
+caught:
+
+1. **First parse read HALF the stream.** My regex allowed one optional space between byte tokens,
+   but the dump puts **two** spaces mid-row (`$49 $4E  $49 $54`), so it stopped at the 8th byte of
+   every 16-byte row. It reported 135 968 bytes and **351** `$E9` — a plausible-looking undercount
+   that would have gone into the record as fact.
+2. **Second parse over-read by 8 bytes.** `\$([0-9A-F]{2})` also matched `$0000`-style text in the
+   dump's **ASCII rendering column** (the P2's own `INIT $0000_0000` lines), inventing bytes that
+   were never received.
+3. **Third parse slices the hex column by fixed width** and lands exactly on the declared total.
+
+⚠ **The first two failed in the direction that looks like a finding, not like an error** — a lower
+`$E9` count and a byte total nobody had a reference for. **Both were caught by the dump's own
+accounting disagreeing, not by inspection.** ⭐ RULE FOR THIS FORMAT: never trust a reconstruction
+of a `-u` dump that does not reconcile to the sum of its `Received N bytes` headers.
+
+### Instrument re-certification, on fresh output
+
+`base64-corrupt` **542** · `hex-corrupt` **absent** · `missing-seq` **absent** · `duplicate-seq`
+**absent** · `records seen 2390`, matching the declared 2 390. **The repaired tool now reproduces
+the crossing-32 independent parse exactly.** Both crossing-32 defects are confirmed fixed on
+silicon. Stop condition satisfied, so I continued.
+
+## 2. RUN 2 — `-D TX_NEG_STALE -D TX_RECORDS_SMALL -u -t 300`. **BOTH LIMBS FIRE.**
+
+`tools/logs/SD_transport_soak_260907-152256.log`; dump `usb-traffic_260907-152252.log`.
+**`duplicate-seq` 1 — seq `0003E8` emitted more than once. `missing-seq` 1 — seq `0003E9` never
+arrived.** Exactly the injected stale-record shape: one record re-sent, its successor dropped. No
+stop.
+
+## 3. ⭐⭐ RUN 3 — THE PLAIN SOAK, 50 000 RECORDS. **VERIFIED CLEAN.**
+
+`./run_test.sh ../diagnostic-tests/SD_transport_soak.spin2 -u -t 900`, ran 15:23:32 → 15:24:32,
+**58.7 s of emission** (`ms=58666`), exit 0.
+Transcript `tools/logs/SD_transport_soak_260907-152432.log` (6 751 943 B).
+⭐ Dump `diagnostic-tests/logs/usb-traffic_260907-152332.log` (**38 763 216 B**).
+
+```
+producer trailer: records=50000 (the count it ACTUALLY emitted)
+records seen: 50000   seq range 000000..00C34F
+header declared: 50000   MATCHES
+VERIFIED: 50000 records, every one matching the rule in BOTH encodings.
+```
+
+**No truncation. No missing seq. No duplicate. No stale record. No corruption in either encoding.**
+Per the brief this is the **LARGE result, not a null**: with no card, no streamer, no driver cog and
+no capture buffer, the emit path carried 50 000 records intact. The fault needs something that was
+removed.
+
+## 4. RUN 4 — ⛔ **SKIPPED, AND SAYING SO AS INSTRUCTED**
+
+The brief gates it on run 3 showing a fault. Run 3 verified clean, so there is nothing to space
+out. `TX_GAP` was not run.
+
+## 5. ⭐ THE TRAILER — AND IT SPLITS THE SAME WAY, WHICH IS A SECOND INDEPENDENT INSTANCE
+
+`[[TX-END]] records=N` **arrived whole in every run.** `[[TX-INFO]]` did not:
+
+| run | **on the wire** | **in the log file** | bytes lost |
+|---|---|---|---|
+| **1r** | `arm=TX_NEG_ALPHA` + `END_SESSION` | `arm=TX_NEG_` | **5** |
+| **2** | `arm=TX_NEG_STALE` + `END_SESSION` | `arm=TX_NEG_STALE` | **0** |
+| **3** | `arm=plain` + `END_SESSION` | `arm=` | **5** |
+
+⭐ **All three trailers, including `END_SESSION`, arrived COMPLETE on the wire.** The wire delivered
+everything in every run.
+
+⭐⭐ **AND THE QUANTITY IS SUSPICIOUSLY EXACT: BOTH CUTS LOST 5 BYTES, NOT A FRACTION AND NOT A
+RANDOM AMOUNT.** `TX_NEG_ALPHA` (12) → `TX_NEG_` (7) is −5; `plain` (5) → `` (0) is −5. Run 2's
+12-character arm name lost nothing at all. ⛔ **So the loss is a FIXED-SIZE tail loss, it is
+INTERMITTENT, and it is not proportional to line length** — run 2 and run 1r had arm names of
+identical length and different outcomes.
+
+⛔ **Component still unnamed.** What is measured: the wire had it, the file does not, the deficit is
+5 bytes at the tail, twice out of three.
+
+## 6. ⚠ ONE PROCESS NOTE, MINE
+
+I wrote an `updated:` timestamp of `21:19:00Z` into `.claude/rig-state` while the clock read
+`21:15:42Z` — four minutes ahead. Corrected in the same pass to the real `date -u` reading. Same
+class as the session-146 asserted-timestamp error, so it is logged rather than quietly patched.
+
+## 7. RUN 5 — `SD_bus_capture -D EXPORT_CAP -D DEBUG_COGS_MAIN -u -t 300`. ⚠ **CARD RUN. COMPLETED — AND ONE STABLE VALUE MOVED.**
+
+Ran 15:26:07 → 15:26:13 local, **6 s**, exit 0.
+`tools/logs/SD_bus_capture_260907-152613.log` (453 399 B); dump `usb-traffic_260907-152540.log`.
+
+**⭐ CARD IDENTITY VERIFIED FROM THE ARTIFACT, NOT FROM THE RECORD:** `[[CAP-H]] … sector=23130
+psn=33549024` = **`$3354_9024`, the Lexar red** — the card the rig record `asserted:`. So the
+asserted card was the seated card, and this run upgrades that field to `verified:`.
+
+**COMPLETED, NOT TRUNCATED.** `[[CAP-D]]` lines **2 390 of 2 390**; **zero** U+FFFD in the whole
+transcript; `[[CAP-END]] lines=2390 bytes=229376` whole; **`[[CAP-DONE]] captures=1` present**;
+`END_SESSION` reached. DMA guard PASS, stack guard PASS, stack 22 of 64 longs, `capB64Alpha` runtime
+watch 38 reads PASS.
+
+**⭐ OBSERVER GATE HOLDS — THIS IS THE EIGHTH CONSECUTIVE PASSING CAPTURE.** G10 MISO PASS, G11 MOSI
+PASS, G12 CS PASS, and `srcmir=miso:3:3:1009:1009,mosi:18:18:601:601,cs:2:2:409:409,ctl:3:3:211:211`
+— **byte-identical to all seven before it.**
+
+### ⚠⚠ THE `crc32` MOVED, AND I AM REPORTING IT AS A CONFOUND RATHER THAN A FINDING
+
+```
+02:28 capture (one of the seven) : [[CAP-END]] lines=2390 bytes=229376 crc32=999FEC6D
+run 5                            : [[CAP-END]] lines=2390 bytes=229376 crc32=9C3B0555
+```
+
+**`diff` of the two `[[CAP-H]]` blocks is EMPTY — every header field is byte-identical**, including
+`psn`, `sector=23130`, `samples=229376`, `endptr=229376`, `events=8862`, `srcmir`, and `gates=`.
+
+⭐ **So the capture's own METRICS are unchanged while its PAYLOAD is not.** Record-level comparison:
+**695 of 2 390 records differ in content**, same seqs, **none missing and none extra**, first
+differing seq `00000B`, last `000923`.
+
+⛔ **AND IT IS CONFOUNDED FIVE WAYS, SO NO ATTRIBUTION IS POSSIBLE FROM THIS RUN.** Between the
+02:28 capture and run 5, **four commits touched `diagnostic-tests/SD_bus_capture.spin2`** —
+`91beadc` (18:17Z), `b119ef9` (20:15Z), `0bd4f7b` (20:35Z), `dd2d250` (20:59Z) — **and `-D
+DEBUG_COGS_MAIN` was added, which no prior capture carried.** Five uncontrolled changes, one
+observation. ⚠ *(Timezone check done deliberately: the transcript stamps are LOCAL (UTC−6), so
+`02:28:46` local is `08:28:46Z`. `3c52ae6` and `c58d3d4` predate that and were already in the old
+build; the four above do not.)*
+
+⛔ **I am not proposing a mechanism.** What is measured: identical metrics, 695 differing payload
+records, five uncontrolled changes.
+
+⭐ **THE DISCRIMINATING RUN IS OBVIOUS AND COSTS ONE RUN — OFFERED, NOT TAKEN:** `EXPORT_CAP` on the
+current build **without** `-D DEBUG_COGS_MAIN`. That separates the one flag from the four commits in
+a single run on the card already seated, no physical change. ⛔ I did not run it: the brief says one
+run only and hand back, and this is a **new** question the sheet never raised rather than the
+negative limb of one it did — so under §5b it is recorded, not chased.
+
+### ⛔ `G1:FAIL` IS PRE-EXISTING — DO NOT CHASE IT AS A RUN-5 FINDING
+
+`gates=G1:FAIL,G2:NA,…` appears **identically in the 02:28 header**. It is unchanged, not new, and
+this run says nothing about it.
+
+## 8. SUMMARY — FIVE RUNS, FOUR RAN, ONE CORRECTLY SKIPPED
+
+| run | arm | outcome |
+|---|---|---|
+| **1r** | `TX_NEG_ALPHA` + `-u` | ⭐ **wire = 681 lone `$E9`, zero `EF BF BD`; file = 681 `EF BF BD`, zero `$E9`.** `base64-corrupt` 542, no `hex-corrupt`/`missing-seq`/`duplicate-seq` |
+| **2** | `TX_NEG_STALE` + `-u` | **PASS both limbs** — `duplicate-seq` `0003E8`, `missing-seq` `0003E9` |
+| **3** | plain, 50 000, `-u` | ⭐⭐ **VERIFIED CLEAN, 50 000 of 50 000, both encodings** |
+| **4** | `TX_GAP` | ⛔ **SKIPPED** — gated on run 3 showing a fault; it did not |
+| **5** | `EXPORT_CAP` + `DEBUG_COGS_MAIN` + `-u` | **COMPLETED**, 2 390 lines, `CAP-DONE` present, gates 8-of-8, **`crc32` moved — confounded five ways** |
+
+**No stop condition fired.** ⭐ **No card was seated for runs 1r–4; run 5 used the seated Lexar red
+and verified its PSN from the artifact. Nothing was written, formatted or reseated at any point** —
+run 5 is a read of sector 23130, as every capture in this campaign has been.
+
+## 9. ⛔ WHAT I LEFT RUNNING
+
+**Nothing.** The baton **beat-daemon** exits by design when custody leaves and therefore stops at
+this flip. One bounded waiter I started (a 10 × 20 s loop on run 3's output artifact) I **stopped
+explicitly** by PID rather than letting it expire — ⛔ and note it waited on the **artifact**, never
+on a process name, because `pgrep -f <name>` matches the waiting shell's own command line and can
+never go false. Orphan check clean.
