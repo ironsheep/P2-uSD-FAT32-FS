@@ -155,6 +155,59 @@ truncation from corruption, so inheriting the candidates meant inheriting a symp
 
 ---
 
+## 6b. ⛔⛔ THE 35% FAILURE RATE IS WRONG, AND SO WAS MY DEFENCE OF IT
+
+**Raised by the bench at crossing 35 and adjudicated here, because it was mine to answer.** Their
+question: either something changed and 35% is stale, **or the historical baseline over-counted
+independent failures** — crossing 34 showed a truncating run *arms the state that breaks its
+successors*, so any run sitting downstream of a truncation was never an independent sample.
+
+⛔ **They also flagged that I had blocked that reading with an unverified claim** — that the 26
+baseline runs were each first-after-a-power-cycle. **I had not checked it, and it does not hold.**
+`rig-state:121` documents *fourteen power cycles* in **session 146 alone**; the baseline spans ten
+days across many sessions, and **no capture log records a power cycle at all**, so the collection
+regime is not recoverable from the artifacts. I asserted a fact that cannot be verified and used it
+to rule out a hypothesis. That is the same failure this document's §6 is about.
+
+### What the artifacts actually say — all 40 capture runs with a block
+
+| measure | value |
+|---|---|
+| all runs / failures | **40 / 10 = 25.0%**, not 35% — today's twelve clean runs moved it |
+| failures sitting **directly downstream of another failure** | **4 of 10** — `60828-173223`, `60831-215716`, `60831-220817`, `60906-231449` |
+| rate with those four treated as contaminated | **6 / 36 = 16.7%** |
+
+⭐ **So the honest range is 17–25%, not 35%**, and the upper end still contains samples we now know
+can be non-independent. ⚠ Whether a power cycle intervened in those four gaps (6.7, 11, 69 minutes)
+is unknown and unknowable from the logs — so this bounds the rate rather than settling it.
+
+### ⭐⭐ AND A PATTERN THAT MAY MATTER MORE THAN THE RATE
+
+Splitting every run by how long the rig sat idle before it:
+
+| | failures / runs | rate |
+|---|---|---|
+| after a gap **> 1 hour** | 5 / 12 | **42%** |
+| after a gap **< 1 hour** | 5 / 27 | **19%** |
+
+⭐ **Failures skew heavily toward the first run after the rig has been sitting.** That is consistent
+with crossing 35's twelve back-to-back completions and with crossing 33's four, and it is a
+completely different shape from "a memoryless per-line hazard".
+
+⛔ **NOT UPGRADED TO A FINDING.** n = 12 and 27, the runs are heterogeneous in arm and vehicle
+vintage, and idle time is confounded with everything a human does between sessions — including the
+power cycles we cannot see. ⭐ But it is directly testable and cheap: **the first run after a
+deliberate idle, against a back-to-back run, on the same build.**
+
+### What this costs the argument built on 35%
+
+⚠ The case that transport reliability is a **prerequisite** rested partly on a 35% tax making a
+20-capture suite unpriceable. At 17–25%, concentrated on first-run-after-idle, that suite may be
+far cheaper than argued — **and the mitigation may be procedural (warm the rig) rather than a fix.**
+⛔ The argument is not withdrawn: an unattributed fault in the offload path is still a defect, and
+`«#182»` still requires a named cause. But **the urgency arithmetic was overstated and it was
+overstated by me.**
+
 ## 7. The discriminating observations, pre-registered
 
 ⛔ None of these is *"run it until it fails."* Each names what it separates.
