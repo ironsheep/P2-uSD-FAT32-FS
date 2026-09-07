@@ -79,16 +79,47 @@ Two corrections apply, and together they mean **the grep is a hint, not the numb
 *Recorded 2026-08-26, after the grep disagreed with the per-suite table above and the table turned
 out to be right.*
 
-> ⚠ **THE TOTALS BELOW ARE STALE AND ARE DELIBERATELY NOT GUESSED.** The suite count is now **29**
+> ⚠ **THE TOTALS BELOW ARE STALE AND ARE DELIBERATELY NOT GUESSED.** The suite count is now **30**
 > (was 28 — `SD_RT_v180_contract_tests` was added and, until 2026-08-26, **was also missing from
-> `release.yml`, so it did not ship**). Per-suite rows that are statically determinable have been
-> corrected; the **grand totals need the next regression run**, because `mount` and
-> `write_integrity` cannot be resolved from source. Substituting one unverified number for another
-> would defeat the point of the check that caught this.
+> `release.yml`, so it did not ship**; `SD_RT_guard_limb_tests` followed). The **grand totals need
+> the next regression run**, because `mount` and `write_integrity` cannot be resolved from source.
+> Substituting one unverified number for another would defeat the point of the check that caught
+> this.
+>
+> ⛔ **AND "PER-SUITE ROWS THAT ARE STATICALLY DETERMINABLE HAVE BEEN CORRECTED" WAS TRUE WHEN
+> WRITTEN AND IS NOT TRUE NOW.** Nine rows disagree with `tools/derive_test_counts.py` as of
+> 2026-09-07. They are listed here so the next regression run has a checklist rather than a total
+> to reconcile from scratch — ⛔ **and they are NOT corrected in place, for the same reason the
+> totals are not: a static derivation is a hint, not the number.** Take every figure below from
+> that run's `ShowTestEndCounts()`.
+>
+> | suite | row says | derived | derivation |
+> |---|---|---|---|
+> | CRC Diagnostic Tests | 14 | 19 | exact |
+> | CRC Validation Tests | 20 | 31 | exact |
+> | Mount Tests | 45 | 48 | exact |
+> | Stress Tests | 4 | 5 | exact |
+> | v1.8.0 Contract Tests | 17 | 18 | exact |
+> | Error Injection Tests | 36 | 39 | **bound** |
+> | Guard Limb Tests | 31 | 36 | **bound** |
+> | Multiblock Tests | 7 | 10 | **bound** |
+> | Multicog Tests | 15 | 16 | **bound** |
+>
+> ⭐ **A `bound` row is one whose suite reaches a `startTest` inside a loop, so the derivation is a
+> FLOOR: the true figure may be higher, but it can never be lower.** All four are currently BELOW
+> their floor, so all four are certainly wrong. An `exact` row has no such loop and its derivation
+> follows the call graph (so a helper's repeated `startTest` is already counted) — but it still
+> assumes every site is reached, which a conditional branch can defeat. That is why even these five
+> wait for a run.
+>
+> ⚠ **`Write Integrity Tests` reads 13 against a derived 4 and is CORRECT** — see correction 2
+> above. A row sitting *above* a `bound` derivation is the expected shape, not a drift.
 
-`tools/check_doc_counts.sh` compares documents to each other and cannot see drift between
-a document and the suites on disk, so these counts are verified by the command above, not
-by that script.
+⚠ **That last sentence used to say `tools/check_doc_counts.sh` "compares documents to each other
+and cannot see drift between a document and the suites on disk". That is no longer true** — the
+script now runs `tools/derive_test_counts.py`, which walks each suite's call graph, and reports
+`rows vs source` against it. The table above is the output of that comparison. What remains true is
+that its derivation is a hint rather than the number, for the two reasons given above.
 
 ## Prerequisites
 
