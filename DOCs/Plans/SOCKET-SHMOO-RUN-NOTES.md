@@ -30845,3 +30845,27 @@ an independent measurement taken on a different arm, on a different day, with a 
 
 **No wedge, no hang, no unplanned intervention.** The board came back cleanly from run 5's hang on
 one power cycle.
+
+## RUN 2 — `-D OBS_WIT_CAL` repeated after a second power cycle. 04:41:00Z → 04:41:07Z (6 s).
+
+Board power-cycled first, asserted: Stephen @ 04:41Z ("rdy"); **run 2 is the first run after it.**
+No card. `tools/logs/SD_bus_capture_260906-224107.log`, ASCII, exit 0.
+
+⭐⭐ **THE SWEEP IS BYTE-FOR-BYTE IDENTICAL TO RUN 1.** Both sweeps extracted, timestamps stripped,
+`diff`ed as text rather than compared as tallies (the lesson this project already carries): **no
+difference at all** — all eight `n` values, both enable orderings, sixteen measurements per run.
+
+**So the delta is STABLE across a power cycle**, which is precisely the question run 2 was written
+to answer. **32 of 32 measurements over two independent cycles read `delta 1`.** This is not noise,
+not thermal, not cycle-position: it is a deterministic constant offset of exactly one count.
+
+Everything run 1 settled therefore stands on two cycles rather than one:
+
+- the enable **order** is not the cause (A ≡ B, again);
+- it reproduces **off-capture**, returning crossing 28's four capture-time witness values exactly;
+- the delta is **flat in n** — 1 at n=1, 1 at n=1009;
+- ⛔ and the **sign still disagrees with the arm's own registered rules** — measured `+1`
+  (counted > injected) against rules written `-1`. Unchanged from run 1, and still the container's
+  to rule on. I have not touched the gate or the primes.
+
+**No wedge, no hang, no unplanned intervention.** Two cycles, two clean runs.
