@@ -8371,7 +8371,7 @@ truncate at the observed rate, so a single run cannot settle one. ⛔ Do not rep
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-09-07, CROSSING 34. *** THIS IS THE ORDER ***
+# ✅ BENCH RUN ORDER — 2026-09-07, CROSSING 34. *** SPENT — stopped at 3 of 12 on a section 4 hard stop. Run 1 gave the first wire-level truncation attribution. See crossing 35. ***
 
 **PLAN ITEM:** «#182» — Sprint 1 §1.3. Measure whether the OTHER COGS' DEBUG CAPABILITY changes
 the live capture failure rate.
@@ -8471,4 +8471,100 @@ The historical baseline is **9 truncations in 26 runs, 35%**, all without the fl
 3. For any truncated run: what its `-u` dump says about where the stream stopped.
 4. ⛔ Anything left running, named, with how to stop it — and per your own correction, either stop
    the beat-daemon explicitly by PID or wait past one heartbeat and re-check.
+
+---
+
+# ⭐ BENCH RUN ORDER — 2026-09-07, CROSSING 35. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#182» — Sprint 1 §1.3. Recover the rig, then measure RUNS-TO-FAILURE so we know
+whether a power cycle is a preparation or a recovery.
+
+**ROOT CAUSE:** DOCs/Analysis/TRUNCATION-CONTROL-FLOW-2026-09-07.md — §2 shows the export loop did
+not exit, and §6 records that the twelve-cycles cost estimate was wrong and why.
+
+**SHA to run:**
+
+```bash
+git log --oneline -1 -- src/ diagnostic-tests/     # must print: 2b1ab0f
+```
+
+⚠ **CARD RUN, seated Lexar red. ⛔ READ ONLY — nothing written, formatted or reseated.**
+
+---
+
+## 0. ⭐ FIRST: THE POWER CYCLE YOU ARE OWED
+
+You asked at 22:24Z and it went unanswered while I worked. **Ask again and wait for it.** Runs 2
+and 3 died in card init with the card answering `FF`, and nothing measured on a wedged rig means
+anything. ⛔ **Do not run anything before the cycle.**
+
+⭐ **And your crossing-34 catch was right, with one correction that goes the other way.** The
+26-run baseline WAS collected one-cycle-per-run, so a back-to-back arm is not comparable to it —
+that half stands and it was my design error. ⛔ **But "every run needs a cycle" does not hold:**
+crossing 33 ran **four back-to-back with no cycles, all four completed**, and run 5's observer gate
+matched all seven earlier captures with byte-identical `srcmir`. `«#167»`'s one-good-run-per-cycle
+came from the **parked** 98-seconds-per-character artifact whose re-entry conditions are not met.
+**This crossing measures which it actually is, instead of either of us assuming.**
+
+---
+
+## 1. ⭐⭐ RUNS-TO-FAILURE, TWICE. THE WHOLE CROSSING.
+
+**Sample 1.** Power-cycle. Then run this **back to back, no cycles between**, until one fails or six
+complete:
+
+```bash
+cd tools
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D EXPORT_CAP -u -t 300
+```
+
+**Sample 2.** Power-cycle again. Repeat the same thing.
+
+**Record per run, and nothing else:** sample number, position in the sample (1st, 2nd, …),
+completed or failed, and if failed the `[[CAP-D]]` count reached and the failure shape (truncated,
+card-init failure, empty capture).
+
+⛔ **STOP a sample at its first failure.** The number we want is *how many good runs a cycle
+buys* — continuing past the failure measures contaminated runs, which is what crossing 34 did by
+accident.
+
+⛔ **STOP THE CROSSING ENTIRELY** if the **first run after a cycle** fails on **both** samples.
+That would mean the rig is not recovering, which is a different and more urgent problem than the
+export fault, and it is not one to keep spending runs on.
+
+---
+
+## 2. ⭐ WHAT THE OUTCOMES MEAN — pre-registered
+
+| result | verdict |
+|---|---|
+| **Both samples reach 6 with no failure** | ⭐ The cycle is a **recovery**, not a preparation — and the export fault did not fire in 12 runs, which is itself a rate datum against the 35% baseline |
+| **Both samples fail at run 1** | ⛔ **Rig not recovering.** Stop; this outstrips the export question |
+| **Failures at varying positions** | ⭐⭐ The number we came for: **a cycle buys N good runs**, and N is now measured rather than asserted from a parked task |
+| **First run always good, second always bad** | `«#167»`'s rule holds *here* after all — and it would then need re-parking as live rather than parked |
+
+⚠ **`-u` stays armed on every run** — a truncation is rare and cannot be attributed after the fact.
+⛔ **But do not audit a clean run's dump.** Audit only a run that failed, and keep only those.
+
+---
+
+## 3. ⛔ NOT THIS CROSSING
+
+- ⛔ No A/B, no `DEBUG_COGS_MAIN`. That comparison is **suspended** until we know what a cycle buys,
+  because its samples were not independent and I cannot design it correctly without this number.
+- ⛔ No `-t 18000`, no `-D MINIMAL`, no formatting, no reseating.
+- ⛔ Do not chase `G1:FAIL` or the run-5 `crc32` shift.
+- ⛔ Do not author crossing 36. Hand back and stop.
+- ⭐ I will be building the second-cog witness container-side, **not touching `diagnostic-tests/` or
+  `src/`** — the scoped SHA will not move under you this time.
+
+---
+
+## 4. THE HAND-BACK
+
+1. The two runs-to-failure numbers, plainly.
+2. The per-run table: sample, position, completed/failed, records reached, failure shape.
+3. For any failed run: what its `-u` dump says about where the stream stopped — at the wire, or
+   after it.
+4. ⛔ Anything left running, named, with how to stop it.
 
