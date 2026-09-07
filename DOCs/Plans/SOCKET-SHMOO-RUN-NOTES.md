@@ -31902,3 +31902,108 @@ report it stopped on the strength of the design. One bounded waiter I started (a
 explicitly** by PID rather than letting it expire — ⛔ and note it waited on the **artifact**, never
 on a process name, because `pgrep -f <name>` matches the waiting shell's own command line and can
 never go false. Orphan check clean.
+
+---
+
+# SESSION 147 / CROSSING 34 — ⛔ **A/B STOPPED AT 3 OF 12 ON A §4 HARD STOP. ⭐ AND RUN 1 IS THE FIRST WIRE-LEVEL ATTRIBUTION OF A REAL TRUNCATION.**
+
+**BENCH side.** Baton taken 22:05:01Z. SHA gate verified before anything ran: `src/
+diagnostic-tests/` = **2b1ab0f**, driver **66bfde5**, scope clean. Card: seated Lexar red, **PSN
+`33549024` verified from run 1's artifact**. ⛔ Read-only throughout — nothing written, nothing
+formatted, no reseating.
+
+## 1. THE THREE RUNS THAT RAN
+
+| run | arm | outcome | records | `CAP-DONE` | psn read | SCK rises |
+|---|---|---|---|---|---|---|
+| **1** | **A** (`DEBUG_COGS_MAIN`) | **TRUNCATED** | **351** of 2 390 | no | ✅ `33549024` | — |
+| **2** | **B** (control) | **FAILED IN CARD INIT** | **0** | no | ⛔ none | — |
+| **3** | **A** | **CAPTURE EMPTY** | **0** | no | ⛔ none | **293** |
+
+Healthy reference, same vehicle, crossing 33 run 5: **4 408 SCK rises**. Run 3 delivered **293** —
+about 15× short. Run 2's tail is `-> $5A <- $FF` repeating: the card answering `$FF` to commands.
+
+⛔ **RUNS 4–12 WERE NOT RUN.** I halted the loop and let run 3 finish its own accounting rather than
+killing it mid-flight.
+
+## 2. ⭐⭐⭐ RUN 1 — THE WIRE-LEVEL ATTRIBUTION THE BRIEF ASKED FOR
+
+`tools/logs/SD_bus_capture_260907-161105.log`; dump
+`diagnostic-tests/logs/usb-traffic_260907-160605.log`.
+
+| | records | last seq | `CAP-END` | `CAP-DONE` | `END_SESSION` |
+|---|---|---|---|---|---|
+| **on the wire** | **351** | `00015E` | **absent** | **absent** | **absent** |
+| **in the log file** | **351** | `00015E` | absent | absent | absent |
+
+**Reconstruction reconciles exactly: 65 337 == 65 337 declared.** The wire's final bytes are a
+**complete, well-formed** `00015E` record with its CRC `59F3` and terminating `\r\n` — ⭐ **the
+producer stopped cleanly BETWEEN records, not mid-record**, with 2 039 still to send.
+
+⭐⭐ **SO THIS TRUNCATION IS AT OR BEFORE THE WIRE. NOTHING WAS LOST AFTER IT.** The log holds
+exactly what arrived.
+
+⭐⭐ **AND THAT IS THE OPPOSITE SIDE OF THE BOUNDARY FROM BOTH OF CROSSING 33'S FINDINGS.** The
+`$E9`→`EF BF BD` expansion and the 5-byte trailer cut both landed **after** the wire; this
+truncation lands **at or before** it. ⛔ **They are different faults on opposite sides of the same
+boundary**, and conflating them would have been easy while every observation came from the decoded
+log alone. Component still unnamed — that attribution is Stephen's.
+
+## 3. ⛔⛔ WHY I STOPPED — AND THE ERROR UNDERNEATH IT IS MINE
+
+Three §4 triggers fired together: a **hang** (§4.5, run 1), a **card wedging** — the overlay's
+project-specific stop, and **#3240's signature**, which this project treats as a *finding* — and a
+**count that cannot be reconciled** (§4.4, 293 rises against 4 408).
+
+⛔⛔ **BUT THE REAL PROBLEM IS THAT THIS A/B COULD NOT HAVE MEASURED ITS VARIABLE, AND I SHOULD HAVE
+SAID SO BEFORE RUN 1 RATHER THAN AFTER RUN 3.**
+
+**The 26-run baseline was collected one-power-cycle-per-run.** Session 146: *"FOURTEEN power cycles
+this session, every one his, every run a first-after-cycle."* ⭐ **I wrote that into `.claude/rig-state`
+myself at 21:05Z today.** I then ran twelve **back-to-back with no cycles at all** and compared
+against a baseline gathered under a different regime.
+
+⭐ **And it breaks the A/B's own assumption, not just its comparability: run 1's hang appears to have
+armed the state that killed runs 2 and 3, so the samples are NOT INDEPENDENT.** Interleaving was the
+brief's guard against session drift, and it cannot reach a mechanism where **one sample changes the
+next one's subject**.
+
+⚠ **The brief did not specify cycling — but the collection regime is a HARDWARE fact and hardware is
+the bench's to own.** Raising it was mine and I did not. This is the P2 rule turned on my own
+process: a claim's negative case has to be measured, and "these 12 runs are comparable to those 26"
+was a claim I never checked.
+
+⛔ **I am NOT declaring runs 4–12 invalid and NOT proposing a redesign.** What runs next is tasking,
+and tasking is the container's. Recorded as an observation; the disposition is not mine.
+
+## 4. ⚠ A THIRD PARSE BUG IN MY `-u` READER — CAUGHT BY THE RECONCILIATION RULE, AGAIN
+
+The dump writes byte-offset labels in **lowercase above `0x9F`** (`00a0:`, `00b0:`). My
+uppercase-only pattern silently skipped those rows: **26 bytes × 2 blocks = exactly the 52-byte
+gap**, and it also under-counted records by one (350 instead of 351). Fixed to case-insensitive; it
+then reconciled exactly and the count matched the log.
+
+⭐⭐ **BECAUSE A BUG IN THE INSTRUMENT INVALIDATES EVERY CLAIM TAKEN WITH IT, I RE-DERIVED CROSSING
+33 RATHER THAN ASSUMING IT HELD:**
+
+| dump | old parse | fixed parse | verdict |
+|---|---|---|---|
+| run 1r (the byte-path measurement) | 263 418, reconciles | 263 418, reconciles; `$E9`=681, `EF BF BD`=0 | ⭐ **STANDS UNCHANGED** — its blocks never exceeded offset `0x9F` |
+| run 3 (the 50 k soak) | **SHORT by 736 bytes** | 5 500 514, reconciles | its trailer claim was genuinely at risk |
+| all three trailers | as reported | **identical** | ⭐ **all three survive; nothing retracted** |
+
+⛔ **THREE SILENT PARSE FAILURES IN TWO CROSSINGS, AND THE RECONCILIATION CHECK CAUGHT ALL THREE.
+Every one failed in the direction that LOOKS LIKE A FINDING** — a lower `$E9` count, a smaller byte
+total, a missing record. ⭐ The rule earns its place: **never trust a `-u` reconstruction that does
+not reconcile to the sum of its `Received N bytes` headers.**
+
+## 5. ⛔ WHAT I LEFT RUNNING, AND THE PHYSICAL STATE
+
+- **Left running: the beat-daemon only** (pid 97385), which I will stop **explicitly by PID** at the
+  flip rather than trusting it to notice custody left — per my own correction last crossing.
+- **The A/B runner is STOPPED** (scratchpad script, killed by PID; it was sequential and waited on
+  its results **artifact**, never on a process name).
+- ⛔ **A POWER CYCLE IS OWED AND UNPERFORMED.** Requested of Stephen at 22:24Z; the rig is left as
+  the runs left it. **The card is `unknown:` in behaviour and last `verified:` at 22:11Z by run 1's
+  own artifact** — it identified correctly then and has not identified since.
+- **Nothing written, nothing formatted, nothing reseated.** Every run was a read of sector 23130.
