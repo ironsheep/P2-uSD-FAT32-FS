@@ -873,6 +873,11 @@
 #ifdef CERT_EXPORT
 #define NO_CAPTURE
 #endif
+' OBS_WIT_CAL joins them for the same reason G9 and the P62 probe do: it brings up counters
+' and drives their own OUT bits, takes no capture, opens no card, and touches no bus pin.
+#ifdef OBS_WIT_CAL
+#define NO_CAPTURE
+#endif
 
 ' EXPORT_ARM: the arms that carry the .cap export path, derived for exactly the reason
 ' COUNTER_ARM below is derived. -D EXPORT_CAP bolts the export onto a real capture; -D
@@ -1125,6 +1130,13 @@ CON ' ---- The four-wire harness ----
     OBS_WIT_MOSI    =  601
     OBS_WIT_CS      =  409
     OBS_WIT_CTL     =  211
+
+#ifdef OBS_WIT_CAL
+    ' The witness calibration sweep (crossing 28 finding). Small values first because an
+    ' enable-boundary fault is visible at n=1 and n=2 and invisible at n=1009; the four
+    ' production primes last so the arm speaks to run 4's actual numbers.
+    WC_ROWS         = 8
+#endif
 
     ' Named ranges, all zero because both counters watch the SAME wire (design 3.2/4.1):
     ' exact agreement is the model, and any drift IS the finding.
@@ -1986,6 +1998,10 @@ DAT ' ---- capture target and the state shared with the capture cog ----
     obsCalModelled LONG TRUE                    ' FALSE when the P47 control is off-model (design 3.2)
 #endif
 
+#ifdef OBS_WIT_CAL
+    wcSweep     LONG    1, 2, 3, 10, 211, 409, 601, 1009
+#endif
+
     ' Per-channel raw-sample transition counts over the located burst, filled in ONE pass by
     ' launchDelayAuto(). Four counters off one XOR, not four walks over the same window.
     chanTrans   LONG    0[CH_WINDOW]          ' *** CH_WINDOW: subscripted by channel index, 2..5
@@ -2134,6 +2150,32 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     ' whole arm. Nothing below measures anything; it reports two longs out of hub and rules on
     ' them against verdicts registered in the header before the arm was written.
     reportP62Probe()
+    reportGateSummary()
+    finish()
+    return
+#endif
+
+#ifdef OBS_WIT_CAL
+    ' *** THE WITNESS CALIBRATION ARM -- crossing 28's finding, measured instead of guessed. ***
+    ' Run 4 read the witness ONE BELOW its prime on all four channels at once, at magnitudes
+    ' 211, 409, 601 and 1009, while src equalled mir exactly and the control was on-model.
+    ' Four counters that are genuinely dead do not track their primes to within one count, so
+    ' the VOID verdict was almost certainly RIGHT ABOUT THE READING and wrong about the cause.
+    '
+    ' *** WHAT THIS ARM MUST NOT DO IS CONFIRM THE OFF-BY-ONE. *** We already know it is one.
+    ' Changing OBS_WIT_* to nPrime-1 would make the gate agree, and it is exactly the move
+    ' this project has already been burned by: G1_EXPECTED_RISES was a constant fitted to an
+    ' observation, and session 132 proved it wrong by cross-check with two mechanisms reading
+    ' the same deficit. A constant that is fitted cannot later disagree with anything.
+    '
+    ' So this arm DISCRIMINATES. It sweeps nPrime and runs BOTH enable orderings side by side:
+    '   ordering A  DIRH then WYPIN  -- what witnessOne() does today
+    '   ordering B  WYPIN then DIRH  -- the order p2kbArchSmartPin01110's own example uses
+    ' The delta column is what settles it, and the three outcomes are separable BEFORE the run:
+    '   delta -1 on A and 0 on B      -> the ordering IS the cause; the fix is known and one line
+    '   delta -1 on BOTH, flat in n   -> one edge is lost in the loop, not in the enable
+    '   delta scaling with n          -> not an off-by-one at all; the model is wrong
+    runWitnessCal()
     reportGateSummary()
     finish()
     return
@@ -7225,6 +7267,65 @@ PRI certFill(pBuf, nBytes) | idx, state
 #endif
 
 
+#ifdef OBS_WIT_CAL
+PRI witnessCalOne(pin, nPrime, canonical) : got
+' Inject nPrime rises into one counter under ONE of the two enable orderings and return what
+' it counted. The ONLY difference between the limbs is where DIRH sits relative to WYPIN.
+'
+' @param pin - the observer pin to re-route and drive
+' @param nPrime - how many rises to inject
+' @param canonical - TRUE for WYPIN-then-DIRH, FALSE for the DIRH-then-WYPIN order shipped today
+' @returns got - what the counter actually read back
+' @local -- none beyond the parameters; the loop counter is the repeat itself
+
+    pinclear(pin)
+    WRPIN(pin, OBS_ROUTE_OUT | P_COUNT_RISES)
+    WXPIN(pin, 0)
+    if canonical
+        WYPIN(pin, 0)
+        pinh(pin)
+    else
+        pinh(pin)
+        WYPIN(pin, 0)
+    pinl(pin)
+    repeat nPrime
+        pinh(pin)
+        pinl(pin)
+    got := RDPIN(pin)
+
+
+PRI runWitnessCal() | idx, nPrime, gotA, gotB
+' Sweep nPrime across both enable orderings and print injected against counted.
+'
+' *** THE SWEEP IS THE POINT. *** A single n cannot tell a constant offset from a
+' proportional one, and those are different faults: a constant -1 is an enable or a loop
+' boundary, while anything that scales with n means the injection itself is lossy and the
+' whole witness mechanism is the wrong shape. The small values are in the sweep because a
+' fault at the boundary shows up at n=1 and n=2 and is invisible at n=1009.
+'
+' The four production primes are included so the arm speaks directly to run 4's numbers
+' rather than to a scaled-down model of them.
+'
+' @local idx - walks the sweep table
+' @local nPrime - the injected count for this row
+' @local gotA - counted under the shipped ordering (DIRH then WYPIN)
+' @local gotB - counted under the canonical ordering (WYPIN then DIRH)
+
+    debug(zstr_(@wcHead))
+    debug(zstr_(@wcRule))
+    repeat idx from 0 to WC_ROWS - 1
+        nPrime := wcSweep[idx]
+        gotA   := witnessCalOne(OBS_CTL_PIN, nPrime, FALSE)
+        gotB   := witnessCalOne(OBS_CTL_PIN, nPrime, TRUE)
+        debug("  n=", udec_(nPrime), "  A(DIRH,WYPIN)=", udec_(gotA), " delta ", ...
+              sdec_(gotA - nPrime), "   B(WYPIN,DIRH)=", udec_(gotB), " delta ", ...
+              sdec_(gotB - nPrime))
+
+    debug(zstr_(@wcRule))
+    debug(zstr_(@wcRead))
+#endif
+
+
 PRI finish()
 ' *** unmount() ONLY IF A CARD WAS EVER OPENED. ***
 ' finish() is reached from every arm, and the HARNESS_CONTINUITY arm is defined by performing
@@ -7248,6 +7349,18 @@ PRI finish()
     waitms(200)
     debug(zstr_(@pz176))
 #ifdef EXPORT_ARM
+    ' *** THE DRAIN HAS TO SIT BETWEEN THE MARKER AND END_SESSION, NOT BEFORE BOTH. ***
+    ' Measured at the bench, crossing 28: [[CAP-DONE]] was cut on 3 runs of 3, including
+    ' the arm that unmounts a card. The 200 ms above drains everything printed BEFORE it and
+    ' the marker is printed AFTER it, so the marker had no drain of its own and END_SESSION
+    ' -- which is what the harness stops on -- followed it immediately.
+    '
+    ' *** THE FAILURE IS WORTH NAMING PRECISELY, BECAUSE IT IS THE ONE THIS MARKER EXISTS TO
+    ' RULE OUT. *** [[CAP-DONE]] was added so a truncated transcript could be blamed on the
+    ' channel rather than the producer. Emitted where it was, it was ITSELF truncated every
+    ' time -- so the instrument built to make truncation attributable was producing exactly
+    ' the artifact it was meant to explain, and would have read as "the producer never got
+    ' this far" on runs where the producer got there every time.
     ' *** THE PRODUCER'S OWN PROOF OF COMPLETION, OUTSIDE THE MEASURED INTERVAL. ***
     ' [[CAP-END]] says a BLOCK finished; it says nothing once the transcript itself is cut,
     ' because it is one debug() record like any other and a channel that drops the LAST
@@ -7267,6 +7380,7 @@ PRI finish()
     capPutStr(@capDone)
     capPutDec(capSeqNo)
     capEmitLine()
+    waitms(200)
 #endif
     debug("END_SESSION")
 
@@ -7274,6 +7388,25 @@ PRI finish()
 DAT ' ---- report strings ----
 
     nmSck       BYTE    "SCK ", 0
+
+#ifdef OBS_WIT_CAL
+    wcHead      BYTE    "  [witcal] OUT-bit witness calibration. Injected vs counted, both enable orders.", 0
+    wcRule      BYTE    "  [witcal] ---------------------------------------------------------------", 0
+    wcRead      BYTE    "  [witcal] READ IT LIKE THIS, registered before the run:", 13, 10
+                BYTE    "  [witcal]   A delta -1 and B delta 0  -> the ENABLE ORDER is the cause.", 13, 10
+                BYTE    "  [witcal]        witnessOne() does DIRH before WYPIN; swap it and the", 13, 10
+                BYTE    "  [witcal]        gate's primes stand UNCHANGED. One line, no refitting.", 13, 10
+                BYTE    "  [witcal]   BOTH -1, flat in n        -> the enable is innocent; one edge", 13, 10
+                BYTE    "  [witcal]        is lost in the injection loop's own boundary.", 13, 10
+                BYTE    "  [witcal]   delta GROWS with n        -> not an off-by-one at all. The", 13, 10
+                BYTE    "  [witcal]        witness mechanism is the wrong shape and design 4 needs", 13, 10
+                BYTE    "  [witcal]        rework, not a patch.", 13, 10
+                BYTE    "  [witcal]   BOTH deltas 0             -> it does not reproduce off-capture,", 13, 10
+                BYTE    "  [witcal]        so the fault is contextual and the arm is the wrong probe.", 13, 10
+                BYTE    "  [witcal] *** DO NOT change OBS_WIT_* to match a measured value. A prime", 13, 10
+                BYTE    "  [witcal] fitted to an observation can never disagree with anything again,", 13, 10
+                BYTE    "  [witcal] which is how G1_EXPECTED_RISES became wrong and stayed wrong.", 0
+#endif
     nmMosi      BYTE    "MOSI", 0
     nmMiso      BYTE    "MISO", 0
     nmCs        BYTE    "CS  ", 0
@@ -7406,6 +7539,7 @@ DAT ' ---- report strings ----
     ckCrc32     BYTE    "  [cap] CRC-32/ISO-HDLC   of 123456789 = ", 0
     ckWant      BYTE    "  want ", 0
     ckSep       BYTE    "  : ", 0
+
     ckPass      BYTE    "PASS", 0
     ckFail      BYTE    "*** FAIL ***", 0
 

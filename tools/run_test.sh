@@ -394,7 +394,25 @@ fi
 # One pattern, one variable: the counting grep and the display grep read the same
 # string so they cannot drift apart. Kept bash 3.2 clean for the macOS bench --
 # no mapfile, no readarray, no ${var,,}, no declare -A.
-ERR_PATTERN='-> FAIL|WRITE_ERR|CONFIRMED WRITE CORRUPTION|FATAL|ERROR:|MISMATCH|Cannot initialize|BAD TEST COUNTS'
+#   CR-3  FOUND AT THE BENCH 2026-09-07 (crossing 28), AND IT IS THE SAME CLASS AS CR-2.
+#         The pattern matched the literal "-> FAIL" while isp_rt_utilities also emits
+#         "   -> GUARD FAIL" (:708) for a guard-byte breach. "-> GUARD FAIL" does not
+#         contain "-> FAIL", so A GUARD-ONLY FAILURE WAS REPORTED AS A CLEAN RUN. That
+#         marker had never appeared in tools/logs/ before that day, so the blindness was
+#         real and had simply never been exercised -- an instrument shown only healthy
+#         input, in the one instrument whose whole job is preventing false greens.
+#
+#         Sweeping the framework for its ACTUAL failure vocabulary rather than fixing the
+#         one reported site found TWO MORE the scanner was blind to: "Sub-FAIL" (:344,
+#         :362, :380 -- a failed sub-check) and "SETUP FAILED" (:440 -- the line that
+#         announces dependent tests are being SKIPPED, which is the most expensive one to
+#         miss, because skipped tests still count as not-failed).
+#
+#         The "-> " arm is written as a class rather than as two alternatives, so a future
+#         "-> XYZ FAIL" is caught the day it is added instead of the day someone notices.
+#         It still cannot match "Fail: 0" in the framework's own summary: that is mixed
+#         case and carries no arrow, and this grep is case-sensitive.
+ERR_PATTERN='-> ([A-Z]+ )*FAIL|Sub-FAIL|SETUP FAILED|WRITE_ERR|CONFIRMED WRITE CORRUPTION|FATAL|ERROR:|MISMATCH|Cannot initialize|BAD TEST COUNTS'
 
 ERR_COUNT=0
 ERR_SCANNED=0
