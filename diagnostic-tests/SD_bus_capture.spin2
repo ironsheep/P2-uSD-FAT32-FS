@@ -1359,6 +1359,16 @@ CON ' ---- Streamer capture configuration ----
     CAP_CHUNK_MAX  = 65_534                     ' $FFFE. NOT $FFFF: that is PERPETUAL.
     CAP_SENTINEL   = $CC                        ' project guard-byte convention
     GUARD_SIZE     = 64                         ' CAP_SENTINEL bytes after the DMA target
+    ' *** THE ONE GUARD THIS VEHICLE HAD WAS ON THE WRONG SIDE OF THE STACK. ***
+    ' capGuard sits BEFORE capStack and protects the END of capBuf against a streamer
+    ' overrun. A Spin2 cog stack grows FORWARD, so an overflowing capStack runs into capCtl
+    ' and capEvents and never touches capGuard. Every failing log in tools/logs/ reports
+    ' "guard=intact" -- and that only ever meant THE STREAMER STAYED IN BOUNDS. It has never
+    ' said anything at all about the stack. Found 2026-09-07 when Stephen asked whether the
+    ' stack check was the canary we were missing; the vehicle does not even declare
+    ' isp_stack_check.
+    STACK_GUARD_LONGS = 4                       ' driver convention: 16 bytes after a stack
+    CAP_STACK_FILL = $CCCC_CCCC                 ' longwise CAP_SENTINEL, for the watermark
     CAP_WAIT_MS    = 4_000                      ' longest wait for the capture cog to report done
 
     ' *** WINDOW PLACEMENT: how long to wait AFTER the arming CS fall before opening. ***
@@ -1971,6 +1981,12 @@ DAT ' ---- capture target and the state shared with the capture cog ----
     ' bounds check of any kind, and a wrong count is a wrong count in any packing.
     capGuard    BYTE    CAP_SENTINEL[GUARD_SIZE]
     capStack    LONG    0[64]
+    ' *** THE MISSING HALF. *** Sentinels AFTER the stack, because that is the direction it
+    ' grows. capStackHigh reports MARGIN rather than a yes/no: the stack is filled with
+    ' CAP_STACK_FILL before COGSPIN and scanned downward afterwards, so a run that came within
+    ' one long of the wall reads differently from one that used half of it. A guard alone
+    ' cannot tell those apart, and "it did not overflow this time" is not a margin.
+    capStackGuard LONG  CAP_STACK_FILL[STACK_GUARD_LONGS]
     capCtl      LONG    0[CTL_LONGS]
     capEvents   LONG    0[EVENT_MAX]
     capCog      LONG    0
@@ -3061,6 +3077,7 @@ PRI armCapture(nSamples)
         debug("  *** FATAL: computed sample count is ", udec_(nSamples), ". Refusing to arm. ***")
         return
 
+    fillCapStack()
     capCog := COGSPIN(NEWCOG, captureCog(@capBuf, nSamples, @capEvents, @capCtl), @capStack) + 1
     if capCog == 0
         debug(zstr_(@pz050))
@@ -3473,6 +3490,55 @@ PRI guardIntact() : ok | idx
         if capGuard[idx] <> CAP_SENTINEL
             ok := FALSE
             quit
+
+
+PRI stackGuardIntact() : ok | idx
+' Every sentinel past the capture cog's stack still CAP_STACK_FILL.
+'
+' *** THIS IS A DIFFERENT QUESTION FROM guardIntact() AND THE TWO MUST NOT BE CONFLATED. ***
+' guardIntact() asks whether the STREAMER stayed inside capBuf. This asks whether the capture
+' COG stayed inside its 64 longs. They fail in opposite directions in DAT and neither can see
+' the other's fault.
+'
+' @returns ok - TRUE if no sentinel past the stack has been disturbed
+
+    ok := TRUE
+    repeat idx from 0 to STACK_GUARD_LONGS - 1
+        if capStackGuard[idx] <> CAP_STACK_FILL
+            ok := FALSE
+            quit
+
+
+PRI stackHighWater() : used | idx
+' How many of capStack's 64 longs the capture cog actually touched.
+'
+' *** SCANNED DOWNWARD, AND THE DIRECTION IS THE WHOLE POINT. *** A stack is written from the
+' bottom up, so the first long from the TOP that is no longer CAP_STACK_FILL is the deepest
+' the cog ever reached. Scanning upward would stop at the first untouched long and report a
+' floor of whatever the current call happened to use.
+'
+' *** IT IS A FLOOR, NOT A PEAK, IN ONE CASE: if the cog wrote CAP_STACK_FILL as DATA, that long
+' reads as untouched. $CCCC_CCCC is not a value this capture cog computes, but the reading is
+' reported as "used" rather than "high water" so nobody promotes it to a guarantee.
+'
+' @returns used - Longs touched, 0..64
+
+    used := 0
+    repeat idx from 63 to 0
+        if capStack[idx] <> CAP_STACK_FILL
+            used := idx + 1
+            quit
+
+
+PRI fillCapStack() | idx
+' Lay the sentinel down before the cog is launched, so the watermark has a baseline.
+' *** MUST RUN BEFORE EVERY COGSPIN OF captureCog, NOT ONCE AT STARTUP: *** the second launch
+' would otherwise measure the first launch's marks and report a watermark nobody made.
+
+    repeat idx from 0 to 63
+        capStack[idx] := CAP_STACK_FILL
+    repeat idx from 0 to STACK_GUARD_LONGS - 1
+        capStackGuard[idx] := CAP_STACK_FILL
 
 
 PRI captureLanded() : landed | idx, nonSentinel
@@ -5904,6 +5970,7 @@ PRI reduceSynthetic(nSamples) : events
 
     longfill(@capCtl, 0, CTL_LONGS)
     capCtl[CTL_REDUCE] := 1
+    fillCapStack()
     capCog := COGSPIN(NEWCOG, captureCog(@capBuf, nSamples, @capEvents, @capCtl), @capStack) + 1
     if capCog == 0
         debug(zstr_(@pz167))
@@ -6502,6 +6569,29 @@ PRI exportCapture(pBuf, nBytes, halfPeriod, spiHz) | offset, chunk, seqNo, idx
     if capB64Bad
         capPutStr(@capB64WatchAt)
         capPutHex(capB64BadSeq, CAP_SEQ_DIGITS)
+    capEmitLine()
+
+    ' *** THE MEMORY GUARDS ARE RE-READ HERE, AFTER THE EXPORT, AND THAT IS THE POINT. ***
+    ' Both were previously sampled ONCE, before the first line went out, and the header's
+    ' guard=intact field is that sample. Every failing transcript in tools/logs/ carries it --
+    ' and it was taken before the window in which anything went wrong. A guard read only at
+    ' the start certifies the start.
+    '
+    ' *** THE TWO GUARDS ANSWER DIFFERENT QUESTIONS AND BOTH ARE REPORTED SEPARATELY. capGuard
+    ' sits at the END of capBuf and catches a STREAMER overrun. capStackGuard sits past
+    ' capStack and catches the capture COG outgrowing its 64 longs -- which grows the other
+    ' way, into capCtl and capEvents, where capGuard could never see it.
+    '
+    ' *** THE WATERMARK IS A SNAPSHOT, NOT A FINAL FIGURE, WHENEVER THE CAPTURE COG IS STILL
+    ' RUNNING. It is reported anyway: a reading taken while the cog lives is a FLOOR on what
+    ' it used, and a floor is a real measurement. What it must never be read as is a peak.
+    capPutStr(@capPostGuard)
+    capPutStr(verdictWord(guardIntact()))
+    capPutStr(@capPostStack)
+    capPutStr(verdictWord(stackGuardIntact()))
+    capPutStr(@capPostUsed)
+    capPutDec(stackHighWater())
+    capPutStr(@capPostOf)
     capEmitLine()
 
     capSeqNo++
@@ -7695,6 +7785,10 @@ DAT ' ---- report strings ----
     capB64BadWant BYTE  " want=", 0
     capB64BadHigh BYTE  " ascii=", 0
     capB64Watch BYTE    "  [cap] capB64Alpha runtime watch: ", 0
+    capPostGuard BYTE   "  [cap] AFTER export -- dma guard: ", 0
+    capPostStack BYTE   "  stack guard: ", 0
+    capPostUsed BYTE    "  stack used: ", 0
+    capPostOf   BYTE    " of 64 longs (a floor while the capture cog lives)", 0
     capB64WatchSep BYTE " reads : ", 0
     capB64WatchAt BYTE  "  first disagreed at seq=", 0
 
