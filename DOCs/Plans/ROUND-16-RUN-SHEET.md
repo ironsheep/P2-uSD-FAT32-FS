@@ -7999,7 +7999,7 @@ card or the board is unhappy, run 1 alone is a complete crossing.
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-09-07, CROSSING 31. *** THIS IS THE ORDER ***
+# ✅ BENCH RUN ORDER — 2026-09-07, CROSSING 31. *** SPENT — stopped on instruction; see crossing 32. ***
 
 **PLAN ITEM:** «#182» — separate a STOPPED producer from a SLOWED one. Sprint 1 section 1.3.
 
@@ -8099,3 +8099,140 @@ $(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 cont
 
 ⚠ **A five-hour hang ties up the board unattended.** If that is a problem tonight, say so and hand
 back — the run is worth doing but it is not worth blocking you.
+
+---
+
+# ⭐ BENCH RUN ORDER — 2026-09-07, CROSSING 32. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#182» — Sprint 1 §1.3. Certify the transport in isolation and bisect the emit path.
+
+**ROOT CAUSE:** DOCs/Analysis/EXPORT-SYMPTOM-SET-2026-09-07.md — the full symptom set, §2 names the
+hand-off boundary and §3b names the attribution gap this crossing closes.
+
+**SHA to run:**
+
+```bash
+git log --oneline -1 -- src/ diagnostic-tests/     # must print: 0bd4f7b
+git log --oneline -1 -- src/micro_sd_fat32_fs.spin2   # driver: 66bfde5, UNCHANGED
+```
+
+⛔ **NO CARD IS NEEDED FOR RUNS 1–4.** Do not seat one. Runs 1–4 use a new vehicle that opens no
+card, arms no streamer and declares no driver.
+
+---
+
+## 0. ⭐⭐ WHY THIS CROSSING EXISTS, IN ONE PARAGRAPH
+
+Every symptom we hold was observed through a vehicle that also runs a card, an SD transaction, the
+streamer and a worker cog — and three of `«#182»`'s seven candidates name exactly those. **A fault
+observed through an apparatus containing three of its own suspects cannot be attributed.**
+`diagnostic-tests/SD_transport_soak.spin2` removes all of it. And every observation so far compared
+the **decoded log** against what the producer should have emitted, which merges the P2's emit, the
+link, the decode and the sanitiser into one verdict; `-u` splits that chain in the middle.
+
+⛔ **THIS IS ONE CROSSING WITH FIVE NAMED RUNS AND A STOP CONDITION.** The hand-back goes into
+`«#182»`. It does not author crossing 33. If a result suggests something new, that is a finding to
+record, not a run to commission.
+
+---
+
+## 1. ⛔⛔ RUNS 1 AND 2 — CERTIFY THE INSTRUMENT. *** IF EITHER FAILS, STOP. ***
+
+Nothing after this counts if the instrument cannot demonstrate it sees the faults it claims to see.
+
+```bash
+cd tools
+./run_test.sh ../diagnostic-tests/SD_transport_soak.spin2 -D TX_NEG_ALPHA -D TX_RECORDS_SMALL -t 300
+python3 tx_verify.py logs/<that log>
+```
+**MUST report `base64-corrupt` and MUST NOT report `hex-corrupt`.** That asymmetry is the whole
+discriminator: a wire fault cannot tell one field from another. If both fire, the discriminator is
+broken and every later reading is uninterpretable.
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_transport_soak.spin2 -D TX_NEG_STALE -D TX_RECORDS_SMALL -t 300
+python3 tx_verify.py logs/<that log>
+```
+**MUST report BOTH `duplicate-seq` AND `missing-seq`.** This models the one observed instance where
+a record was emitted twice byte-identically and its successor never appeared — in a transcript whose
+every checksum passed.
+
+⛔ **STOP CONDITION: if either run fails to fire, hand back with that and run nothing else.**
+
+---
+
+## 2. ⭐⭐⭐ RUN 3 — THE PLAIN SOAK, WITH THE USB DUMP. THE CENTRE OF THE CROSSING.
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_transport_soak.spin2 -u -t 600
+python3 tx_verify.py logs/<that log>
+```
+
+50 000 records, no card, no streamer, no driver, no capture buffer.
+
+**WHAT EACH OUTCOME MEANS — pre-registered, do not re-interpret at the bench:**
+
+| result | verdict |
+|---|---|
+| **Verifies clean, all 50 000** | ⭐ The emit path is sound in isolation. The fault needs something we removed — card, streamer, driver cog, or the capture buffer. That is a large result and it **redirects** `«#182»` |
+| **Truncates** | The fault is in the emit path or host chain, with none of the suspects present. Report the record count and whether the USB dump stops too |
+| **`stale-record` / `duplicate-seq` / `missing-seq`** | The hand-off boundary reproduces without any of the apparatus |
+| **`base64-corrupt` only** | ⭐⭐ The alphabet fault reproduces — **and the swept payload settles the question no capture log can**: index-31 versus every-4th-byte |
+| **`base64-corrupt` AND `hex-corrupt` together** | Not the alphabet. Something damages the record as a whole |
+
+⭐ **AND SAVE THE `-u` DUMP WHATEVER HAPPENS.** Say in the hand-back where it landed and how large
+it is. Even on a clean run it is wanted: it is the first sample of that format we have, and the
+host-side comparison tool cannot be written until I have seen one.
+
+---
+
+## 3. RUN 4 — DOES SPACING CHANGE IT?
+
+⛔ **Only if run 3 showed a fault.** If run 3 verified clean there is nothing to space out; skip it
+and say so.
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_transport_soak.spin2 -D TX_GAP -u -t 900
+python3 tx_verify.py logs/<that log>
+```
+`TX_GAP` inserts 50 µs between records. If the fault vanishes, the hand-off race is confirmed and
+the fix is in the emit path. ⚠ It is the experimental variable, not a workaround — a result taken
+with it is a different arm and is reported as one.
+
+---
+
+## 4. RUN 5 — `DEBUG_COGS`, ON THE REAL CAPTURE VEHICLE. ⚠ **CARD NEEDED FOR THIS ONE ONLY.**
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D EXPORT_CAP -D DEBUG_COGS_MAIN -u -t 300
+```
+
+`DEBUG_COGS` is an 8-bit mask of which cogs may produce debug output; it defaults to all eight and
+**is set nowhere in this tree**, so every run we have ever taken gave all three of this vehicle's
+cogs debug capability while only one ever emits. `-D DEBUG_COGS_MAIN` sets `%0000_0001`.
+
+**One run only.** A single export is ~40% likely to truncate at the observed rate, so one run
+cannot settle a rate — it is a smoke test that the arm builds and behaves, and its value is the
+comparison against the thirteen exports already on disk. ⛔ **Do not repeat it hunting a hang.**
+
+---
+
+## 5. ⛔ NOT THIS CROSSING
+
+- ⛔ **No "repeat until it fails."** Every run above names what it separates.
+- ⛔ **No `-t 18000`.** Crossing 31's five-hour arm is why the flip gate now exists.
+- ⛔ **No `-D MINIMAL`** — refuted: the failure is memoryless at p≈0.00022/line, 8 of 13 complete.
+- ⛔ **No card for runs 1–4**, and no formatting of anything at any point.
+- ⛔ **Do not author crossing 33 from these results.** Hand back and stop.
+
+---
+
+## 6. WHAT TO PUT IN THE HAND-BACK
+
+1. Runs 1 and 2: did each fire, and did run 1 keep `hex-corrupt` silent?
+2. Run 3: record count reached, `tx_verify` finding classes, and **where the `-u` dump landed**.
+3. Run 4: ran or skipped, and why.
+4. Run 5: completed or truncated, and at which record.
+5. ⛔ **Anything you left running, named, with how to stop it.** And stop what you started before
+   reporting.
+
