@@ -31663,3 +31663,28 @@ Per the stop condition. Run 3 (the plain soak with `-u`) is the centre of the cr
   outlives this crossing.
 - **TREE:** `git status --short -- src/ diagnostic-tests/` empty. Only `TEMP-NO-COMMIT/` untracked.
 - My throwaway parse script is in the session scratchpad, deliberately **not** in the tree.
+
+## 7. ⚠ ADDENDUM — THE BUILDABLE SHA MOVED DURING THIS CROSSING, AND IT DOES **NOT** TOUCH RUN 1
+
+The flip banner shows the receiver `buildable : dd2d250`, not the **0bd4f7b** the brief's gate
+names. Reconciled here so nobody spends a cycle on it. Three commits landed after custody came to
+the bench at 20:54:53Z:
+
+| commit | time | touched | reaches run 1? |
+|---|---|---|---|
+| `bb8d779` | 20:54:42Z | `DOCs/Plans/ROUND-16-RUN-SHEET.md` — the crossing-32 brief itself | no, documentation |
+| `98ded15` | 20:57:09Z | `DOCs/Plans/V1.8.0-RELEASE-ITEMISATION.md` | no, documentation |
+| `dd2d250` | 20:59:02Z | **`diagnostic-tests/SD_bus_capture.spin2`** (+8 lines) | **no — that is the RUN 5 vehicle, and run 5 was never reached** |
+
+⭐ **`diagnostic-tests/SD_transport_soak.spin2` — the vehicle run 1 actually used — was untouched by
+all three.** So run 1's result stands against exactly the source I verified and built from, and the
+scoped-SHA move is real but lands entirely outside the paths that produced my artifact. **This is
+the case central §2 warns against crying wolf over, so it is recorded and not raised as a stop.**
+
+⚠ Two of the three landed **while run 1 was in flight** (run 1 ran 20:56:31–20:56:34Z). Noted
+without complaint — the concurrency is the intended shape and neither reached my scope. It is
+recorded only so that if a future crossing's artifact *is* reached by a mid-run commit, this is a
+known shape rather than a mystery.
+
+**BEAT-DAEMON: confirmed stopped.** It exited on its own the moment custody left, which is its
+documented behaviour and is now observed rather than assumed. Nothing of mine is running.
