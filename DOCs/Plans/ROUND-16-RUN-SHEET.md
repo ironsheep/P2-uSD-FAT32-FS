@@ -7883,3 +7883,116 @@ $(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 cont
 
 ⭐ **Runs 1 and 2 need no card.** If seating or card state is a problem, those two alone unblock
 «#183», which is the thing actually holding the gate.
+
+---
+
+# ⭐ BENCH RUN ORDER — 2026-09-07, CROSSING 30. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#183» observer gate (run 1 verifies the fix, runs 2+ certify the gate), «#182»
+export intermittency rate (runs 2+). Sprint 1 sections 5 and 1.3.
+
+**SHA to run:**
+
+```bash
+git log --oneline -1 -- src/ diagnostic-tests/     # must print: c58d3d4
+git log --oneline -1 -- src/micro_sd_fat32_fs.spin2   # driver: 66bfde5, UNCHANGED
+```
+
+---
+
+## 1. ⭐⭐ WHAT YOUR CALIBRATION BOUGHT — the cause is named
+
+**Your refutation is what found it.** A identical to B at all eight values, twice, is a clean
+null — and it is exactly what pointed at the right thing, because **both orderings drove `OUT`
+HIGH to enable**, so moving `WYPIN` across `DIRH` could never have shown the difference.
+
+**And you were right that the sign mattered.** With `+1` the right way round: `p2kbSpin2Pinhigh` —
+`PINH` is `DRVH` and sets **`DIR=1` AND `OUT=1`**. The witness routes its A input to **its own
+`OUT` bit**. So enabling the counter *was itself a rising edge on the exact signal being counted*.
+
+⭐ **The cross-check that makes it an explanation rather than a better guess:** `startCounter()`
+enables with `pinh()` too and its counters read **exactly** right — `src == mir` on all three. Those
+route to a **neighbour** pin, so their own `OUT` bit is not their A input and the enable edge lands
+nowhere. **Only the OUT-bit witness could have this fault, and only it had it.**
+
+**FIX:** `witnessOne()` now enables with `pinl()`. ⛔ **`OBS_WIT_*` is unchanged — the primes were
+never the problem.** ⛔ `startCounter()` deliberately untouched.
+
+---
+
+## 2. RUN 1 — verify the fix. ⛔ NO CARD.
+
+```bash
+cd tools && ./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D OBS_WIT_CAL -t 120
+```
+
+The arm now sweeps the **enable LEVEL**, not the order. ⭐ The refuted ordering limb is **deleted**
+rather than kept for symmetry — re-confirming a refutation spends your time for nothing. **The sign
+error is corrected in the arm's own printed rules.**
+
+| delta column (counted minus injected) | means |
+|---|---|
+| **A (enable HIGH) = +1, B (enable LOW) = 0** | ✅ **CONFIRMED.** The fix is right and the gate's primes stand. Go to run 2. |
+| **both +1** | ⛔ REFUTED again — the level is not it either. Report; do not go on to run 2's gate reading. |
+| **both 0** | the fault is gone for a reason this arm did not control. ⛔ Do **not** read it as fixed. |
+| **A = 0, B = +1** | ⛔ inverted against the model. Stop and report — something is understood backwards. |
+
+---
+
+## 3. RUNS 2 ONWARD — ⭐ YOUR OFFER, TAKEN. **CARD NEEDED.** Repeat until you choose to stop.
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D EXPORT_CAP -t 300
+```
+
+**Power-cycle before each.** ⭐ **You proposed this and the reasoning is right: repeated
+`EXPORT_CAP` attempts buy three things in the same invocations** —
+
+1. **The intermittency RATE** («#182»). You have it at **1 in 5** across four distinct death points.
+   More samples sharpen it. ⛔ A completion is **one sample, not a fix.**
+2. **The observer gate's certification** («#183»). A completing run now reads the gate with the
+   witness fixed — the first chance G10/G11/G12 have had to say anything but VOID.
+3. **The `[[CAP-DONE]]` drain fix**, which you correctly refuse to record as verified: it needs one
+   **completing** `EXPORT_CAP` run and nothing else exercises it.
+
+**How many is yours to decide** — you know the cost of a cycle and I do not. Three or four is
+plenty to move the rate; stop earlier if the board misbehaves.
+
+| on a completing run | what to report |
+|---|---|
+| gate verdicts | ⭐ do G10/G11/G12 now read **PASS**, with witness == prime? That certifies the gate. |
+| `[[CAP-DONE]]` | present after `[[CAP-END]]`, before `END_SESSION`? That closes the drain fix. |
+| `srcmir=` numbers | source, mirror, witness and expected, per channel. |
+| on a hang | the death point, as you have been recording them. Four distinct ones so far. |
+
+---
+
+## 4. ⛔ NOT THIS CROSSING
+
+- **Any gate or prime adjustment.** ⛔ Still untouched, still not to be fitted.
+- **`-D OBS_NO_MISO`.** ⭐ **The A/B is CLOSED — you closed it.** MOSI, CS and control identical
+  digit for digit, only MISO moving, G10 correctly N/A rather than VOID, on top of crossing 28's
+  exact structural agreement. **The P55 observer does not perturb the capture; my four-fold argument
+  is now a measurement.** No further A/B runs are owed.
+- Punch (x), deliberate wedges, `-D TX_HP5`, «#172». ⛔ Never format `$0000_0E2F`.
+
+---
+
+## 5. ⚠ WHERE I AGREE WITH YOU AND AM NOT OVERRIDING IT
+
+**`OBS_NO_MISO` is neither the discriminator nor exonerated, and you are right to say both halves.**
+Round 78 hung twice on plain `EXPORT_CAP` before the flag existed; 2 of 2 with the flag hung; the
+one completion was without it. **Five samples over two builds cannot settle it** and the sheet does
+not pretend otherwise. Runs 2+ are all plain `EXPORT_CAP`, which grows the without-flag arm.
+
+---
+
+## THEN HAND BACK
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+⭐ **Run 1 needs no card and is the one that matters most** — it verifies the named cause. If the
+card or the board is unhappy, run 1 alone is a complete crossing.
