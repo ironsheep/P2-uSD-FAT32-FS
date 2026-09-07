@@ -31512,3 +31512,154 @@ trailer, across fourteen power cycles and three builds.
 
 **Nothing new started.** Board `unknown:` (not cycled since attempt 4), card untouched and read-only,
 fixtures untouched, tree clean.
+
+---
+
+# SESSION 147 / CROSSING 32 — ⛔ **STOPPED ON THE BRIEF'S OWN STOP CONDITION AT RUN 1 OF 5**
+
+**BENCH side.** Baton taken 2026-09-07T20:54:53Z. SHA gate verified before anything ran:
+`src/ diagnostic-tests/` = **0bd4f7b** and driver = **66bfde5**, both exactly as the brief states.
+Tree clean in scope. Board freshly powered (Stephen, asserted 20:48Z — the owed cycle is
+discharged). **No card was seated and none was needed.**
+
+## ⭐ THE RESULT IN ONE LINE
+
+**RUN 1's SUBJECT PASSED PERFECTLY AND ITS VERIFIER REPORTED THE OPPOSITE.** The injected
+alphabet fault fired exactly where designed, damaged only the base64 field, and left the hex
+field perfect on all 2 390 records. `tx_verify.py` reported **none** of that — and every one of
+its four outputs on this run is wrong.
+
+## 1. RUN 1 — `-D TX_NEG_ALPHA -D TX_RECORDS_SMALL -t 300`, no card
+
+Ran 14:56:31 → 14:56:34 local, **4 s**, exit 0, `END_SESSION` reached, no error markers.
+Log: `tools/logs/SD_transport_soak_260907-145634.log` (325 665 bytes).
+
+### What `tx_verify.py` said
+
+```
+records seen: 1848   seq range 000000..000955
+header declared: 2390   *** MISMATCH ***
+  missing-seq   542   seq 0003E8, 0003E9, 0003EA, 0003EB, 0003EC never arrived
+  truncated       1   no [[TX-END]] -- the run stopped after 1848 records
+```
+
+⛔ **`base64-corrupt` did not fire. `hex-corrupt` did not fire. That is the brief's stop condition,
+so I stopped and ran nothing else.**
+
+### What is actually in the file — independent parse, not a grep
+
+I did not accept the verifier's reading, because the class it failed to report is the one the
+crossing turns on. Re-parsed the raw bytes independently (`LC_ALL=C`, byte-level, payload
+recomputed from `(seq+idx) & $FF` and re-encoded both ways):
+
+| measurement | independent parse | `tx_verify.py` |
+|---|---|---|
+| `[[TX-D]]` lines on disk | **2 390** | 1 848 |
+| distinct seqs / range | 2 390, `000000..000955` — the full declared range | same range, fewer records |
+| gaps in the seq sequence | **NONE** | 542 `missing-seq` |
+| duplicate seqs | 0 | 0 |
+| structurally malformed lines | 0 | — |
+| **HEX limb wrong** | **0 of 2 390** | not reported |
+| **B64 limb wrong** | **542** | **0** |
+| B64 wrong for any reason *other* than the substitution | **0** | — |
+| first damaged seq | **`0003E8` = 1 000 = `TX_NEG_AT` exactly** | — |
+| damage before seq 1 000 | **NONE** | — |
+| `[[TX-END]]` present | **YES**, line 2 414 | "no `[[TX-END]]`" |
+
+⭐ **So the discriminator's substance is a clean PASS in both limbs.** 542 records have a damaged
+base64 field; **all 542 of those same records carry a byte-perfect 48-hex-char field**, and the
+hex limb is perfect on every record in the file. That is exactly the asymmetry §1 of the brief
+calls "the whole discriminator" — *a wire fault cannot tell one field from another* — and it held
+542 times out of 542. `hex-corrupt` is correctly silent, for the right reason.
+
+⭐ **And the injection's own control passed inside the same run:** records 0–999 are clean, damage
+begins at seq 1 000 = `TX_NEG_AT`, and the source (`txB64Alpha[31] := $E9`, fired `if seqNo ==
+TX_NEG_AT`) says that is precisely the design. Nothing was damaged that should not have been.
+
+## 2. ⛔ TWO DEFECTS IN `tools/tx_verify.py` — BOTH AUTHORING-SIDE, NEITHER MINE TO FIX
+
+**DEFECT 1 — `base64-corrupt` is UNREACHABLE BY CONSTRUCTION, and `missing-seq` is MANUFACTURED.**
+A record whose base64 field carries the substitution does not match the parse, so it is dropped
+from `records seen` **and then re-reported as a record that "never arrived."** The corruption the
+class exists to name is the very thing that prevents it being named.
+⚠ This is `lesson_health_check_cannot_fail` exactly: a detector that cannot report its headline
+class has not been verified, it has been run. 542 real `base64-corrupt` records rendered as 542
+phantom `missing-seq` and a 542-record shortfall.
+
+**DEFECT 2 — the `TX-END` regex does not match what the vehicle emits.**
+`RE_END` (line 48) requires `[[TX-END]] records=<n> ms=<n> arm=<s>`. The vehicle emitted the bare
+word: `[[TX-END]] records`. So a **complete** run is reported `truncated`. Two halves, and the
+producer owns one of them — `SD_transport_soak.spin2` printed no `records=`, no `ms=`, no `arm=`,
+so a finished run cannot state its own count or elapsed time.
+
+⭐⭐ **AND THIS IS WHY STOPPING IS RIGHT ON THE MERITS, NOT MERELY ON THE LETTER OF THE
+INSTRUCTION.** Run 2's required classes are `duplicate-seq` **and `missing-seq`**. Defect 1
+manufactures `missing-seq` out of unparseable lines. **Run 2 could not have been interpreted even
+if I had run it** — a `missing-seq` there is indistinguishable between the injected stale-record
+fault and the parse defect. The stop condition protected a reading that was already poisoned.
+
+## 3. ⭐⭐ THE SUBSTITUTION IS REAL, IT IS ON DISK, AND THE HARNESS DID NOT DO IT
+
+This bears directly on the premise Stephen corrected at crossing 31, so it is reported as bytes
+and stages, with the inference left open.
+
+**MEASURED:**
+- The producer intends **ONE raw byte, `$E9`** — `txB64Alpha[31] := $E9`, and the source comment
+  says the bit-7 set is deliberate ("what made it non-ASCII on the wire").
+- The file on disk holds **THREE bytes, `EF BF BD`** (U+FFFD) at each such position — **681
+  occurrences across the 542 records**. The byte count changed; this is a substitution, not a
+  transfer of what was emitted.
+- Zero other non-ASCII bytes in the file. **Zero NUL bytes** (checked in Python, not with
+  `grep $'\x00'` — bash cannot hold a NUL in a pattern, so that grep silently degrades to an
+  empty pattern matching every line, which is a false measurement I made and corrected).
+  `file` types it `ASCII text`.
+
+**ELIMINATED, measured not assumed — `run_test.sh`'s sanitiser did NOT do this:**
+- its `CTRL_SET='\000-\010\013\014\016-\037\177'` is C0 controls plus DEL. **`$E9` is outside that
+  set** and `tr` could not have touched it.
+- it demonstrably **did not fire**: no `SANITIZED BY run_test.sh` banner in the log, no
+  `${LOG_FILE}.txt` sibling on disk, and its own trigger is a byte-count difference that did not
+  occur.
+
+**SURVIVING STAGES: the serial link, and `pnut-term-ts`'s rendering of the log file.** ⛔ **I am
+not attributing between them and this run cannot.** Run 1 was taken **without `-u`**, and `-u` is
+the flag that splits exactly this boundary.
+
+⚠ **THE TENSION I AM NOT RESOLVING, STATED PLAINLY.** Stephen's correction at crossing 31 was that
+`pnut-term-ts` transfers without loss. My measurement is that one emitted byte appears as three
+different bytes in the file that tool writes. Both can be true if "transfers without loss" is
+about the **transfer** and not about the **log rendering** — but that is a distinction I am
+inventing to reconcile them, not one anybody has stated, and inventing a reconciliation is the
+error I made last session in the other direction. **The bytes above are the finding. Which stage
+substitutes is unmeasured, and `-u` measures it.**
+
+## 4. RUNS 2, 3, 4, 5 — NOT RUN
+
+Per the stop condition. Run 3 (the plain soak with `-u`) is the centre of the crossing and is
+**unrun**; there is no `-u` dump to report because no run took one.
+
+## 5. WHAT I DID NOT DO, AND WHY
+
+- ⛔ **Did not fix either defect.** `tools/**` is authoring-owned; §4.2 makes "would require
+  editing source to proceed" a hand-back, not a bench repair.
+- ⛔ **Did not re-run run 1 with `-u`**, though it needs no card and no physical change and would
+  settle §3 outright. The stop condition says run nothing else, and whether a
+  substantively-passing-but-misreported limb satisfies the gate is a verdict, which is not the
+  bench's. **Offered, not taken.**
+- ⛔ **Did not author crossing 33** or name a remedy.
+- ⛔ **Did not seat a card at any point.** Nothing was written, formatted or reseated.
+
+## 6. HARDWARE AND HOUSEKEEPING
+
+- **CARD:** none seated for this crossing. The Lexar red `$3354_9024` remains in EDGE per
+  `.claude/rig-state`, `asserted:` unchanged by Stephen at 20:48Z, last `verified:` still the
+  08:28:46Z artifact read. Untouched this crossing. Volume still `unknown:`, still never audited.
+- **BOARD:** powered, freshly cycled, `asserted:` Stephen @ 20:48Z. One download since (run 1).
+- **FIXTURES:** untouched, unchanged, none requested. V2 harness still `verified: NEVER`.
+- **⛔ WHAT I LEFT RUNNING:** the baton **beat-daemon** (`baton.sh beat-daemon ... bench 60 400`),
+  which exits by design the moment custody leaves and therefore stops at this flip. **Nothing
+  else.** No poller, no background run, no `until` loop — and specifically no `pgrep -f` wait,
+  which cannot ever exit. Orphan check at session open was clean and I started nothing that
+  outlives this crossing.
+- **TREE:** `git status --short -- src/ diagnostic-tests/` empty. Only `TEMP-NO-COMMIT/` untracked.
+- My throwaway parse script is in the session scratchpad, deliberately **not** in the tree.
