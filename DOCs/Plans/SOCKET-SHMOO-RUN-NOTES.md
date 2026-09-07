@@ -31261,3 +31261,39 @@ known variable and a mystery. This is the first time the campaign has had one.
 
 **Attempt 1 is a completion, so the order's "repeat until one hangs" is not yet satisfied.** The
 sample that carries the answer is a hang, and this was not one.
+
+## ATTEMPT 2 (`-t 18000`) — **COMPLETED**. Run 08:23:46Z → 08:24:00Z, 12 s.
+
+Board cycled first, asserted: Stephen @ 08:23Z ("rdy"). `tools/logs/SD_bus_capture_260907-022400.log`.
+
+| metric | value |
+|---|---|
+| outcome | **completed**, 2 390 of 2 390 |
+| death point | — |
+| **U+FFFD count** | **0** |
+| trailer | `[[CAP-END]] lines=2390 bytes=229376 crc32=999FEC6D` |
+| `[[CAP-DONE]]` | present, whole |
+| G10/G11/G12 | **PASS / PASS / PASS** |
+
+⭐ **The 91-minute scheduling delay did NOT recur** — attempt 2 began executing within seconds of
+being launched. So that gap was a one-off, not a systematic property of backgrounded runs, and the
+variable recorded against attempt 1 is bounded to attempt 1. Good: it stays a footnote rather than
+becoming a confound on every long-timeout run.
+
+**Still no hang, so the crossing's question remains unanswered.** The sample that carries the answer
+is a hang and neither attempt was one.
+
+### Running tally, post-`pinl` build only — the one clean population
+
+| | attempts | completions | hangs |
+|---|---|---|---|
+| crossing 30 | 3 | 1 | 2 |
+| crossing 31 | 2 | 2 | 0 |
+| **total** | **5** | **3** | **2** |
+
+**3 of 5 = 60%**, sitting almost exactly on the 61.5% the memoryless model was fitted to across all
+thirteen historical attempts. ⚠ Five samples; consistent with the model, not a test of it.
+
+⭐ **`crc32=999FEC6D` for the fifth time**, and **G10/G11/G12 PASS for the fifth consecutive
+capture** with byte-identical `srcmir` every time. Whatever the export fault is, it is not touching
+the capture, the gate, or the content.
