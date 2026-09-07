@@ -75,6 +75,9 @@ def main():
           cap_attribute.dominant(cap_attribute.attribute(txn2, hp=7)).name == "poll")
 
     # --- against a real capture, because a fixture cannot show framing works ----
+    # How many checks the real-capture limb contributes. Named so the summary can report
+    # what was lost rather than just reporting a smaller number that still says "0 failed".
+    REAL_CHECKS = 3
     real = "TEMP-NO-COMMIT/SD_bus_capture_260901-192245.0.cap"
     if os.path.exists(real):
         d = cap_decode.decode_file(real)
@@ -92,10 +95,32 @@ def main():
                   payload.internal_gap == 0, "%d samples" % payload.internal_gap)
             check("the dominant driver cost on a read is the token poll",
                   cap_attribute.dominant(costs).name == "token-poll")
+            skipped = 0
+        else:
+            skipped = REAL_CHECKS
+            print("  NOT EXERCISED  real capture decoded but framed no read transaction")
     else:
-        print("  SKIP  real-capture checks (archive not present)")
+        skipped = REAL_CHECKS
+        print("  NOT EXERCISED  real-capture checks -- %s is not present" % real)
 
-    print("\n%d passed, %d failed" % (PASS, FAIL))
+    # *** THE SUMMARY MUST STATE THE SCOPE IT ACTUALLY COVERED. ***
+    # This block used to print "N passed, 0 failed" and exit 0 whether or not the real
+    # capture was there, and the only difference was a SKIP line further up that a reader
+    # scanning the last line never sees. Measured 2026-09-07: 9 passed with the archive, 6
+    # passed without it, "0 failed" and rc=0 both times -- three checks disappeared and the
+    # verdict did not change. That is the defect this project keeps finding: a gate whose
+    # exit code means less than its name promises.
+    #
+    # The archive is untracked on purpose (see the .cap retention ruling), so a fresh clone
+    # legitimately has none and MISSING IS NOT A FAILURE -- rc stays 0. What changes is that
+    # the verdict now says which claim it is entitled to make, so nobody reads a
+    # fixture-only run as proof that real framing works.
+    if skipped:
+        print("\n%d passed, %d failed, %d NOT EXERCISED"
+              % (PASS, FAIL, skipped))
+        print("  ^ fixtures only. Real-capture framing is UNPROVEN by this run.")
+    else:
+        print("\n%d passed, %d failed  (real capture included)" % (PASS, FAIL))
     return 1 if FAIL else 0
 
 
