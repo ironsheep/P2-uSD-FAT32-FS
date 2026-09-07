@@ -32050,3 +32050,106 @@ loop before it reached that point. ⭐ **Run 3's numbers in §1 came from DIRECT
 `tools/logs/SD_bus_capture_260907-162116.log`, not from that file.** A reader taking the artifact
 alone would see two rows and conclude run 3 never happened. It did; it is recorded; the artifact is
 simply incomplete relative to the table above.
+
+---
+
+# SESSION 147 / CROSSING 35 — ⭐⭐ **12 OF 12 CLEAN. A CYCLE IS A RECOVERY, NOT A PREPARATION.**
+
+**BENCH side.** Baton taken 22:57:35Z. SHA gate verified before anything ran: `src/
+diagnostic-tests/` = **2b1ab0f**, driver **66bfde5**, scope clean. Read-only throughout.
+
+## 1. ⭐⭐ THE DATASET — THE WHOLE PRODUCT OF THE CROSSING
+
+**Sample 1** — after Stephen's cycle at **22:36Z**. **Sample 2** — after his cycle at **23:02:29Z**
+(his reply time, not my ask time).
+
+| sample | pos | outcome | records | psn | SCK rises |
+|---|---|---|---|---|---|
+| 1 | 1–6 | **COMPLETED** ×6 | **2 390** every run | `33549024` every run | **4 408** every run |
+| 2 | 1–6 | **COMPLETED** ×6 | **2 390** every run | `33549024` every run | **4 408** every run |
+
+**Both samples: `REACHED_SIX_NO_FAILURE`. 12 of 12, zero failures, 13–14 s each.**
+⭐ **Not merely "completed" — byte-identical in every field I recorded**, and `4 408` rises matches
+the crossing-33 run-5 healthy reference exactly. Compare crossing 34's degraded **293**.
+
+## 2. ⭐ THE PRE-REGISTERED VERDICT, AND IT IS THE FIRST ROW OF §2
+
+*"Both samples reach 6 with no failure → the cycle is a **recovery**, not a preparation."* **That is
+what happened.**
+
+⭐ **AND "EVERY RUN NEEDS A CYCLE" IS REFUTED TWICE OVER**, six consecutive runs on one cycle, done
+twice. ⛔ **The container was right to correct me and I can now say exactly what I got wrong: I had
+merged two different claims.** That the **26-run baseline** was collected one-cycle-per-run stands,
+so a back-to-back arm is not comparable **to that baseline**. That every run **requires** a cycle
+does not follow, and my crossing-34 write-up read as though it did.
+
+## 3. ⭐⭐ THE RATE DATUM, WITH THE ARITHMETIC SHOWN AND NOT ROUNDED
+
+Historical baseline **9 truncations in 26 runs = 0.3462**. Under the null that today's rate is that
+same rate:
+
+- **P(6 consecutive completions) = 0.65385⁶ = 0.078** — suggestive, not decisive. *One sample alone
+  would not have carried this.*
+- **P(12 consecutive completions) = 0.65385¹² = 0.0061**
+
+⭐ **So 12-of-12 is p ≈ 0.006 against the historical rate — the current rate is NOT 35%.** That is
+why the brief asked for **two** samples and not one: the second sample is what moves this from
+suggestive to strong, and it is the entire reason the crossing needed a second interruption of
+Stephen.
+
+⛔⛔ **AND THERE IS A TENSION HERE I AM NOT RESOLVING, BECAUSE IT IS THE CONTAINER'S TO RESOLVE.**
+Two readings fit, and they have opposite consequences:
+
+1. **Something changed** between the historical runs and now, and the export fault is currently not
+   firing. Then 0/12 is a real change and the 35% figure is stale.
+2. ⭐ **The historical baseline over-counted independent failures.** Crossing 34 established that a
+   truncating run **arms a state that breaks the runs after it**. If any of those 26 runs sat
+   downstream of a truncation, its failure was **not an independent sample** — and 9/26 would then
+   be an inflated denominator-and-numerator mixture rather than a rate.
+
+⚠ **The container states the 26 were each first-after-cycle, which would block reading 2** — but
+that is exactly the kind of claim crossing 34 showed I should not assume without checking, and I
+have **not** checked it. ⛔ **I am not adjudicating it. Recorded as the open question the numbers
+raise.**
+
+## 4. ⛔ ONE DEVIATION FROM THE SHEET, RECORDED AS ONE
+
+Crossing 35 §0 says *"Ask again and wait for it"* — written from the container's belief that my
+22:24Z power-cycle request had gone unanswered. **It had been answered.** Stephen cycled at
+**22:36Z** ("rdy"), and the newest log on disk was **22:21Z**, so **nothing had run since** —
+verified two independent ways. ⭐ The precondition §0 exists to establish was **already met**, so I
+ran sample 1 without re-asking. Re-asking would have spent his attention on a duplicate physical
+act.
+
+⚠ **Recognising a satisfied precondition is not substituting a step — but it IS a departure from the
+sheet's literal text, so it is logged rather than glossed.** The container was working from stale
+information; `.claude/rig-state` carried the cycle from 22:36:14Z.
+
+## 5. DATASET SCOPE — HELD TO WHAT THE BRIEF ASKED
+
+The brief says record sample, position, outcome, and if failed the count and shape, **"and nothing
+else."** I added **psn** and **SCK rises** only because both are load-bearing for this crossing's
+own hard-stop question — *did the rig recover* — and without them "completed" would not distinguish
+a healthy capture from a lucky one. ⛔ **I did not collect `crc32`.** That serves the run-5 shift,
+which this brief explicitly excludes.
+
+⚠ **One thing I nearly reported as a finding and did not, because it is an artefact of my own
+instrument:** these runs show 13–14 s where crossing 33's run 5 showed 6 s. **Not comparable** — my
+runner measures wall time including compile and download; run 5's 6 s was the transcript's internal
+span. No finding.
+
+## 6. ⛔ WHAT I LEFT RUNNING, AND THE PHYSICAL STATE
+
+- **Enumerated with NO pattern filter, each survivor named** — the discipline from crossing 34's
+  §6 correction, on its first real use. Survivors: the **beat-daemon** (pid 12147) and its `sleep
+  60` child, which I stop **explicitly by PID** at the flip. Two processes that are **not mine**:
+  a **Parallels Desktop watchdog** (pid 13901, parented to `launchd`, 60 s cycle — it recurs and
+  *looks* exactly like a beater's signature, so it is named here so no future session chases it)
+  and a **`sleep 31536000`** at 9 days elapsed, predating this session.
+- **The runs-to-failure runner finished and exited on its own**; it was sequential and its waiter
+  was an `until`-loop on the results **artifact**, never on a process name.
+- ⭐ **CARD: wedge CLEARED and now MEASURED.** `psn=33549024` on all 12 artifacts, `4 408` rises on
+  all 12. The 22:46Z record's instruction — *do not mark the wedge cleared until an artifact says
+  so* — is discharged by twelve of them.
+- ⛔ **Nothing written, nothing formatted, nothing reseated.** All 12 runs reads of sector 23130.
+- **BOARD: powered, healthy, 12 clean downloads.** ⛔ Not cycled since 23:02:29Z.
