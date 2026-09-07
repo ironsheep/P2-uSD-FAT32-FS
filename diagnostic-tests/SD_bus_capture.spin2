@@ -659,6 +659,46 @@
 #endif
 #endif
 
+' *** THE OBSERVER GATE'S OWN NEGATIVE LIMBS (task #179, design section 7.2). ***
+' OBS_NEG_MISROUTE and OBS_NEG_DEAD are the pair that proves the discrimination: both make the
+' MISO source count read zero, by two different mechanisms, and must produce DIFFERENT
+' verdicts -- a real zero (FAIL) versus a dead counter (VOID). Asking for both at once says
+' nothing about which mechanism was meant. And the whole mechanism lives behind OBSERVER_ARM,
+' which every NO_CAPTURE arm derives away -- so on any of those four, the flag would compile
+' and bind to nothing, the exact silent discard this file's exclusion discipline exists to stop.
+#ifdef OBS_NEG_MISROUTE
+#ifdef OBS_NEG_DEAD
+#error "OBS_NEG_MISROUTE and OBS_NEG_DEAD are mutually exclusive: they are two different ways of making the MISO source count read zero -- a wrong route and a counter never brought up -- and the discrimination they exist to prove needs the source count and its witness to come from ONE cause at a time. Build them as separate runs."
+#endif
+#ifdef HARNESS_CONTINUITY
+#error "OBS_NEG_MISROUTE and HARNESS_CONTINUITY are mutually exclusive: the continuity arm takes no capture, so OBSERVER_ARM never compiles and the misroute this flag asks for would be silently discarded."
+#endif
+#ifdef G9_COUNTER
+#error "OBS_NEG_MISROUTE and G9_COUNTER are mutually exclusive: the G9 arm takes no capture, so OBSERVER_ARM never compiles and the misroute this flag asks for would be silently discarded."
+#endif
+#ifdef P62_PROBE
+#error "OBS_NEG_MISROUTE and P62_PROBE are mutually exclusive: the P62 probe takes no capture, so OBSERVER_ARM never compiles and the misroute this flag asks for would be silently discarded."
+#endif
+#ifdef CERT_EXPORT
+#error "OBS_NEG_MISROUTE and CERT_EXPORT are mutually exclusive: the certification limb takes no capture, so OBSERVER_ARM never compiles and the misroute this flag asks for would be silently discarded."
+#endif
+#endif
+
+#ifdef OBS_NEG_DEAD
+#ifdef HARNESS_CONTINUITY
+#error "OBS_NEG_DEAD and HARNESS_CONTINUITY are mutually exclusive: the continuity arm takes no capture, so OBSERVER_ARM never compiles and the withheld counter this flag asks for would be silently discarded."
+#endif
+#ifdef G9_COUNTER
+#error "OBS_NEG_DEAD and G9_COUNTER are mutually exclusive: the G9 arm takes no capture, so OBSERVER_ARM never compiles and the withheld counter this flag asks for would be silently discarded."
+#endif
+#ifdef P62_PROBE
+#error "OBS_NEG_DEAD and P62_PROBE are mutually exclusive: the P62 probe takes no capture, so OBSERVER_ARM never compiles and the withheld counter this flag asks for would be silently discarded."
+#endif
+#ifdef CERT_EXPORT
+#error "OBS_NEG_DEAD and CERT_EXPORT are mutually exclusive: the certification limb takes no capture, so OBSERVER_ARM never compiles and the withheld counter this flag asks for would be silently discarded."
+#endif
+#endif
+
 ' *** -D ARM_AT_BUSY_RELEASE IS A WRITE-ONLY ARM AND CARRIES ONE PLACEMENT RULE. *** It waits
 ' out a programming busy and opens the window on its release. A read has no programming busy to
 ' wait out, so on a read arm the detector would spin its bound and report STAGE_NO_BUSY -- a
@@ -861,6 +901,27 @@
 #define COUNTER_ARM
 #endif
 
+' OBSERVER_ARM: every arm that takes a capture carries the standing source-side observers
+' (task #179, DOCs/Analysis/OBSERVER-GATE-3CH-DESIGN.md section 6.1). Derived from the
+' ABSENCE of NO_CAPTURE rather than listed, so an arm added later is covered the day it is
+' written -- a hand-maintained arm list certifies only history.
+'
+' *** PLACEMENT MATTERS. *** pnut-ts's preprocessor is single-pass, so this must sit AFTER
+' the NO_CAPTURE derivations above. Putting it earlier would silently compile the observers
+' into HARNESS_CONTINUITY, where they would put live smart pins on P55/P56/P57 during that
+' arm's pinread(CH_BASE ADDPINS WIN_SPAN) -- and a pinread of a pin carrying a live smart pin
+' returns the SMART PIN'S IN FLAG, not the level, which would corrupt the one arm that can
+' certify the harness.
+#ifndef NO_CAPTURE
+#define OBSERVER_ARM
+#endif
+
+' The observers ARE counters, so the machinery gate follows rather than being duplicated.
+' This must sit after OBSERVER_ARM is defined, for the same single-pass reason above.
+#ifdef OBSERVER_ARM
+#define COUNTER_ARM
+#endif
+
 ' -D MINIMAL suppresses every optional region, whatever the arm. It exists as the B limb
 ' of a controlled experiment: on 2026-08-28 both capture arms died mid-report with NO
 ' END_SESSION and no [finish] marker at all, at DIFFERENT points -- the plain arm inside
@@ -1030,6 +1091,60 @@ CON ' ---- The four-wire harness ----
     CONTROL_EXPECT_MAX = 2
     G9_ROUTE_MINUS1 = $7000_0000                ' AAAA %0111 = relative -1
     G9_ROUTE_MINUS3 = $5000_0000                ' AAAA %0101 = relative -3
+
+    ' -------------------------------------------------------------------------------------
+    ' THE THREE-CHANNEL STANDING OBSERVER GATE. Task #179,
+    ' DOCs/Analysis/OBSERVER-GATE-3CH-DESIGN.md is the specification; this is its mechanism.
+    ' Silicon edge counters on MISO/MOSI/CS, cross-checked every capture against the
+    ' streamer-side mirror (chanRises[], see censusWalk() below), with a live control on the
+    ' MISO pad and an OUT-bit witness that discriminates a dead counter from a real zero.
+    ' *** ALL FOUR ARE rel +3 -- ONE ROUTE CONSTANT FOR ALL OF THEM (design section 1.2). ***
+    ' -------------------------------------------------------------------------------------
+    OBS_ROUTE_PLUS3 = $3000_0000                ' AAAA %0011 = relative +3 (p2kbPasm2Wrpin)
+    OBS_MISO_PIN    = SD_MISO - 3               ' 55 -- inside the capture window, see design 1.3
+    OBS_MOSI_PIN    = SD_MOSI - 3               ' 56
+    OBS_CS_PIN      = SD_CS   - 3               ' 57
+    OBS_CTL_PIN     = PAD_MISO - 3              ' 47 -- watches the MISO PAD, not a source
+
+    ' The MISO observer's route under the pre-registered negative limbs (design section 7.2).
+    ' OBS_NEG_MISROUTE lands it two pins over on P57 -- which carries nothing -- so the source
+    ' reads a REAL zero while the witness still proves the counter alive. OBS_NEG_DEAD instead
+    ' withholds the counter entirely (see startObservers()/witnessObservers()), so both the
+    ' source AND the witness read as never-configured -- the VOID case.
+#ifdef OBS_NEG_MISROUTE
+    OBS_MISO_ROUTE  = $2000_0000                ' AAAA %0010 = relative +2 -- deliberately WRONG
+#else
+    OBS_MISO_ROUTE  = OBS_ROUTE_PLUS3
+#endif
+
+    ' The OUT-bit witness (design section 4): %AAAA = x100 selects "this pin's OUT bit
+    ' (driven by cogs)", so the cog can inject a KNOWN edge count without touching a wire.
+    ' Four distinct primes -- a cross-wired RDPIN reads the WRONG prime, not a plausible one.
+    OBS_ROUTE_OUT   = $4000_0000                ' AAAA %0100 = this pin's OUT bit
+    OBS_WIT_MISO    = 1009
+    OBS_WIT_MOSI    =  601
+    OBS_WIT_CS      =  409
+    OBS_WIT_CTL     =  211
+
+    ' Named ranges, all zero because both counters watch the SAME wire (design 3.2/4.1):
+    ' exact agreement is the model, and any drift IS the finding.
+    OBS_CTL_TOL     = 0                         ' the interval-equivalence control: exact agreement required
+    OBS_DRIFT_MAX   = 0                         ' the quiescence probe: 0 rises expected once the window closes
+
+    ' The CS channel's plausibility range (design 3.3) -- a MODEL, not a precondition. An
+    ' out-of-range count prints CALIBRATION OFF-MODEL and does not change G12's verdict.
+    OBS_CS_RISES_MIN   = 1
+    OBS_CS_RISES_MODEL = 2
+    OBS_CS_RISES_MAX   = 3
+
+    ' Indices into the obsSrc[]/obsSrcAgain[]/obsWit[] arrays. Independent of the CH_* channel
+    ' indices: the control has no CH_* of its own, it watches the MISO pad from OUTSIDE the
+    ' capture window entirely.
+    OBS_IDX_MISO    = 0
+    OBS_IDX_MOSI    = 1
+    OBS_IDX_CS      = 2
+    OBS_IDX_CTL     = 3
+    OBS_IDX_COUNT   = 4
 
     ' *** THE P62 PROBE. -D P62_PROBE IS THE ONLY BUILD THAT CONFIGURES P62. ***
     ' P61/SCK cannot be observed from anywhere else in the part. The AAAA selector reaches
@@ -1665,6 +1780,18 @@ CON ' ---- The probe transaction ----
     SELFTEST_MOSI_BYTE = $51                    ' decodes to CMD17's opcode
     TOP_GAPS          = 8                       ' largest inter-SCK gaps retained
 
+    ' Closed-form per-channel rise counts for the moving synthetic capture, so chanRises[] --
+    ' design section 2.2's mirror extraction -- is checked against a known answer exactly as
+    ' census[CEN_SCK_RISES] already is. MISO idles high the whole limb and CS is held low the
+    ' whole limb, so neither ever RISES again after sample 0: both closed forms are zero.
+    ' MOSI's is data-dependent but the data is fixed at compile time -- SELFTEST_MOSI_BYTE
+    ' tiled MSB-first over SELFTEST_SAMPLES -- so it too has one answer. Verified independently
+    ' in Python against buildSyntheticCapture()'s own bit rule before being typed in here;
+    ' recompute if SELFTEST_SAMPLES, SELFTEST_HALFPER or SELFTEST_MOSI_BYTE ever change.
+    SELFTEST_MISO_RISES = 0
+    SELFTEST_CS_RISES   = 0
+    SELFTEST_MOSI_RISES = 110
+
 CON ' ---- The gate ledger: a gate that never RAN must not read as one that PASSED ----
 
     ' *** THE LEDGER EXISTS BECAUSE SILENCE IS NOT A VERDICT. ***
@@ -1683,7 +1810,13 @@ CON ' ---- The gate ledger: a gate that never RAN must not read as one that PASS
     GATE_G7        = 6
     GATE_G8        = 7
     GATE_G9        = 8
-    GATE_COUNT     = 9
+    ' G10/G11/G12: source-vs-mirror, one gate per channel that can fail independently.
+    ' DOCs/Analysis/OBSERVER-GATE-3CH-DESIGN.md section 5.1: "Three channels that can fail
+    ' independently get three verdicts," not one gate collapsed across all three.
+    GATE_G10       = 9                          ' source-vs-mirror, MISO
+    GATE_G11       = 10                         ' source-vs-mirror, MOSI
+    GATE_G12       = 11                         ' source-vs-mirror, CS
+    GATE_COUNT     = 12
 
     ' G_UNSET is 0 for exactly the reason V_UNSET is 0 above: DAT longs start at zero, so a
     ' gate nobody recorded reads as NOT-TESTED rather than silently as PASS.
@@ -1834,6 +1967,24 @@ DAT ' ---- capture target and the state shared with the capture cog ----
     ' those are 2..5. At CH_COUNT it was four longs indexed 0..3, so CS and SCK wrote off the
     ' end of it the moment the loops were corrected -- and before that were never counted.
     chanMoves   LONG    0[CH_WINDOW]
+
+    ' Per-channel RISE counts over the same walk, added for the source-vs-mirror observer
+    ' gate (task #179, design section 2.2). chanMoves counts every transition; this counts
+    ' only the rises, which is what the silicon counters count -- so the two sides of the
+    ' comparison are the same quantity. Sized and indexed identically to chanMoves, for the
+    ' same reason: it is subscripted BY CHANNEL INDEX (2..5 at this offset), never by CH_COUNT.
+    chanRises   LONG    0[CH_WINDOW]
+
+#ifdef OBSERVER_ARM
+    ' The standing observer gate's own state (task #179). Indexed by OBS_IDX_*, not by CH_*:
+    ' the control has no capture channel of its own. In hub rather than locals because
+    ' startObservers()/readObservers()/witnessObservers()/reportObserverGate() are separate
+    ' methods on purpose -- see witnessObservers()'s header for why.
+    obsSrc        LONG  0[OBS_IDX_COUNT]        ' silicon counter net count, taken once the window closes
+    obsSrcAgain   LONG  0[OBS_IDX_COUNT]        ' the quiescence re-read (design 4.1) -- drift = this minus obsSrc
+    obsWit        LONG  0[OBS_IDX_COUNT]        ' OUT-bit witness readback, taken AFTER obsSrcAgain
+    obsCalModelled LONG TRUE                    ' FALSE when the P47 control is off-model (design 3.2)
+#endif
 
     ' Per-channel raw-sample transition counts over the located burst, filled in ONE pass by
     ' launchDelayAuto(). Four counters off one XOR, not four walks over the same window.
@@ -2037,6 +2188,13 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
         debug(zstr_(@pz188))
         finish()
         return
+    ' *** AND SO DOES THE OBSERVER GATE'S VERDICT FUNCTION (task #179). *** Same discipline,
+    ' same placement: observerVerdict() decides G10/G11/G12, so a wrong answer here would
+    ' misreport the source-vs-mirror comparison rather than failing visibly.
+    if not observerVerdictSelfTest()
+        debug(zstr_(@pz217))
+        finish()
+        return
     mark(MK_SELFTEST_OK)
 
     ' *** THE HARNESS IS NO LONGER CHECKED HERE, AND THAT IS THE POINT. ***
@@ -2128,6 +2286,14 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
         return
     mark(MK_PATTERN_OK)
 
+#ifdef OBSERVER_ARM
+    ' *** THE STANDING OBSERVER GATE BRINGS UP HERE, BEFORE THE WINDOW IS ARMED. *** No bus
+    ' access happens in startObservers() -- every counter resets to zero at bring-up -- so
+    ' this is outside the measured interval on both ends, which is what P6 requires of any
+    ' instrumentation this file adds (design section 6.2).
+    startObservers()
+#endif
+
     ' ---- capture around one ordinary driver transaction ---------------------------------
     bytefill(@capBuf, CAP_SENTINEL, CAP_BUF_BYTES)
     bytefill(@capGuard, CAP_SENTINEL, GUARD_SIZE)
@@ -2151,6 +2317,12 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
 
     capOk := waitCapture(CAP_WAIT_MS)
     mark(MK_CAP_DONE)
+#ifdef OBSERVER_ARM
+    ' *** THE WINDOW IS CLOSED, SO THIS IS THE FIRST SAFE POINT TO READ THE COUNTERS. ***
+    ' Must precede WRITE_CAPTURE's post-window read-back sd.readSectorRaw() below, or that
+    ' read-back's own edges would land in these counters (design section 6.2).
+    readObservers()
+#endif
     if not capOk
         reportStageStall()
 
@@ -2251,6 +2423,12 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
         gateSet(GATE_G4, G_FAIL)
 #endif
 
+#ifdef OBSERVER_ARM
+    ' *** THE STANDING OBSERVER GATE'S REPORT -- BEFORE THE LEDGER SUMMARY, AS EVERY OTHER
+    ' *** GATE ABOVE IS DECIDED BEFORE IT. *** chanRises[] is populated by now (seamCensus()
+    ' above already called censusWalk()), so the mirror side of every comparison exists.
+    reportObserverGate()
+#endif
     reportGateSummary()
 #ifdef EXPORT_CAP
     ' *** THE EXPORT COMES AFTER THE LEDGER, AND THE ORDER IS LOAD-BEARING. ***
@@ -3430,6 +3608,7 @@ PRI censusWalk(halfPeriod) | evtIdx, ev, state, prev, idx, chIdx, changed, prevR
     longfill(@gapSize, 0, TOP_GAPS)
     longfill(@gapAt, -1, TOP_GAPS)
     longfill(@chanMoves, 0, CH_WINDOW)
+    longfill(@chanRises, 0, CH_WINDOW)
 
     prev := capEvents[0] & EVENT_STATE_MASK
     ' *** THE CS FALL IS AT SAMPLE 0, NOT AT AN EDGE IN THE STREAM. ***
@@ -3464,6 +3643,11 @@ PRI censusWalk(halfPeriod) | evtIdx, ev, state, prev, idx, chIdx, changed, prevR
         repeat chIdx from CH_FIRST to CH_LAST
             if ((changed >> chIdx) & 1) <> 0
                 chanMoves[chIdx]++
+                ' *** THE MIRROR EXTRACTION FOR THE OBSERVER GATE (task #179, design 2.2). ***
+                ' The silicon counters count RISES, not transitions, so the mirror must count
+                ' the same thing: a changed bit that landed HIGH is a rise.
+                if ((state >> chIdx) & 1) <> 0
+                    chanRises[chIdx]++
 
         if (state & BIT_CS) == 0 and (prev & BIT_CS) <> 0 and csFallAt < 0
             csFallAt := idx
@@ -5261,6 +5445,214 @@ PRI startCounter(pin, aRoute)
 
 
 ' -------------------------------------------------------------------------------------------
+' THE THREE-CHANNEL STANDING OBSERVER GATE (task #179).
+' DOCs/Analysis/OBSERVER-GATE-3CH-DESIGN.md is the specification. Compiled only into arms
+' that take a capture -- OBSERVER_ARM is derived from the ABSENCE of NO_CAPTURE above -- and
+' it is what grants COUNTER_ARM here, so startCounter() above is always in reach.
+' -------------------------------------------------------------------------------------------
+#ifdef OBSERVER_ARM
+
+PRI startObservers()
+' Bring up the four standing source-side counters. Called from go() right after
+' mark(MK_PATTERN_OK), BEFORE the capture is armed: no bus access happens here, and every
+' counter resets to zero at bring-up (X=0 makes it a continuous totaliser), so there is no
+' "before" reading to take -- the same argument startCounter()'s own callers already rest on.
+'
+' Honours the two pre-registered negative limbs and the P55-perturbation withdrawal:
+'   OBS_NEG_MISROUTE -- MISO_ROUTE (CON, above) is already the wrong constant; startCounter()
+'     is called exactly as usual, so the counter IS alive, just watching the wrong neighbour.
+'   OBS_NEG_DEAD / OBS_NO_MISO -- the MISO counter is never brought up at all. The pin's smart
+'     pin stays disabled from cog boot, so RDPIN reads zero for a reason distinguishable from
+'     a real zero only by the OUT-bit witness, which must ALSO skip this pin (witnessObservers()
+'     honours the same two flags) -- if the witness reconfigured it regardless, a "never brought
+'     up" counter would still read back its prime, and the VOID row this pair exists to prove
+'     would never fire.
+
+#ifndef OBS_NEG_DEAD
+#ifndef OBS_NO_MISO
+    startCounter(OBS_MISO_PIN, OBS_MISO_ROUTE)
+#endif
+#endif
+    startCounter(OBS_MOSI_PIN, OBS_ROUTE_PLUS3)
+    startCounter(OBS_CS_PIN, OBS_ROUTE_PLUS3)
+    startCounter(OBS_CTL_PIN, OBS_ROUTE_PLUS3)
+
+
+PRI readObservers()
+' Four RDPINs into hub. The window is closed by the time this runs (called from go() right
+' after mark(MK_CAP_DONE), before WRITE_CAPTURE's post-window read-back), so every reading
+' here is a measurement OF the window rather than a disturbance of it.
+'
+' RDPIN on a pin this run never configured (OBS_NEG_DEAD / OBS_NO_MISO) reads whatever the
+' silicon's disabled-counter state holds, which is the "never touched" answer the VOID row is
+' built to recognise -- so this method makes NO exception for those two flags.
+
+    obsSrc[OBS_IDX_MISO] := RDPIN(OBS_MISO_PIN)
+    obsSrc[OBS_IDX_MOSI] := RDPIN(OBS_MOSI_PIN)
+    obsSrc[OBS_IDX_CS]   := RDPIN(OBS_CS_PIN)
+    obsSrc[OBS_IDX_CTL]  := RDPIN(OBS_CTL_PIN)
+
+
+PRI witnessOne(pin, nPrime)
+' Re-route one counter to its own OUT bit and inject nPrime rises, leaving the result in the
+' pin's own Z register for the caller to RDPIN. TT=%00 throughout (p2kbArchSmartPins,
+' non_dac_smart_pin_modes: "x0 = disabled regardless of DIR"), so this drives nothing off-chip
+' -- DIRH enables the COUNTER, not an output pad.
+'
+' pinl() first so the first pinh() is a genuine rise and the count lands on the prime exactly,
+' the same reasoning the P62 arm's stimulus already carries.
+'
+' @param pin - The observer pin to re-route and drive
+' @param nPrime - How many rises to inject
+
+    pinclear(pin)
+    WRPIN(pin, OBS_ROUTE_OUT | P_COUNT_RISES)
+    WXPIN(pin, 0)
+    pinh(pin)
+    WYPIN(pin, 0)
+    pinl(pin)
+    repeat nPrime
+        pinh(pin)
+        pinl(pin)
+
+
+PRI witnessObservers()
+' Re-route each counter to its own OUT bit and read back the injected prime. MUST run
+' strictly AFTER readObservers(): re-routing %AAAA requires DIRL first (p2kbArchSmartPins,
+' what_needs_reset), which resets Z, so witnessing any earlier would erase the real reading
+' before it was ever taken.
+'
+' Honours OBS_NEG_DEAD / OBS_NO_MISO exactly as startObservers() does, and for the reason
+' given there: a pin this run never touched must never be touched here either, or the VOID
+' row could never be told apart from a live counter that happened to read the same zero.
+
+#ifndef OBS_NEG_DEAD
+#ifndef OBS_NO_MISO
+    witnessOne(OBS_MISO_PIN, OBS_WIT_MISO)
+    obsWit[OBS_IDX_MISO] := RDPIN(OBS_MISO_PIN)
+#endif
+#endif
+    witnessOne(OBS_MOSI_PIN, OBS_WIT_MOSI)
+    obsWit[OBS_IDX_MOSI] := RDPIN(OBS_MOSI_PIN)
+    witnessOne(OBS_CS_PIN, OBS_WIT_CS)
+    obsWit[OBS_IDX_CS] := RDPIN(OBS_CS_PIN)
+    witnessOne(OBS_CTL_PIN, OBS_WIT_CTL)
+    obsWit[OBS_IDX_CTL] := RDPIN(OBS_CTL_PIN)
+
+
+PRI reportObsChannel(pName, srcPin, mirPin, srcCount, mirCount, witCount, witExpect, verdict)
+' One channel's line in the observer report: source pin, mirror pin, both rise counts, the
+' witness against its expected prime, and the verdict. One debug() record for the whole line,
+' called once per channel -- the record COUNT this file is capped on is the number of debug()
+' STATEMENTS compiled in, not how many times this method runs.
+'
+' @param pName - Zero-terminated channel name
+' @param srcPin - The observer pin (silicon counter)
+' @param mirPin - The mirrored landing pad (streamer + reducer)
+' @param srcCount - Source (silicon) rise count
+' @param mirCount - Mirror (streamer) rise count
+' @param witCount - Witness readback after the OUT-bit injection
+' @param witExpect - The named prime the witness should have read
+' @param verdict - G_PASS / G_FAIL / G_NOT_TESTED / G_NA
+
+    debug("    ", zstr_(pName), ": P", udec_(srcPin), " src=", udec_(srcCount), ...
+          "  mir(P", udec_(mirPin), ")=", udec_(mirCount), "  wit=", udec_(witCount), ...
+          "/", udec_(witExpect), "  ", zstr_(gateVerdictName(verdict)))
+
+
+PRI reportObserverGate() | mirMiso, mirMosi, mirCs, ctlExpect, ctlOffModel, driftMiso, driftMosi, driftCs, driftCtl, vMiso, vMosi, vCs
+' The quiescence re-read, the witness, the three per-channel verdicts, and the ledger --
+' called from go() right before reportGateSummary(). RULES ONLY: every measurement it needs
+' was already taken by readObservers(), by censusWalk() (chanRises[]), or is taken here by
+' the drift re-read, which per design 4.1 must happen BEFORE witnessObservers() re-routes
+' anything.
+'
+' @local mirMiso/mirMosi/mirCs - The streamer-side mirror rise counts for the three channels
+' @local ctlExpect - OBS_CTL_EXPECT (design 3.2): a MEASURED number from this run, not a constant
+' @local ctlOffModel - TRUE when the P47 control disagrees with ctlExpect (tol = 0)
+' @local driftMiso/driftMosi/driftCs/driftCtl - The quiescence probe: obsSrcAgain minus obsSrc
+' @local vMiso/vMosi/vCs - The three per-channel verdicts before any control override
+
+    ' *** THE QUIESCENCE RE-READ, BEFORE ANYTHING RE-ROUTES (design 4.1). ***
+    obsSrcAgain[OBS_IDX_MISO] := RDPIN(OBS_MISO_PIN)
+    obsSrcAgain[OBS_IDX_MOSI] := RDPIN(OBS_MOSI_PIN)
+    obsSrcAgain[OBS_IDX_CS]   := RDPIN(OBS_CS_PIN)
+    obsSrcAgain[OBS_IDX_CTL]  := RDPIN(OBS_CTL_PIN)
+
+    witnessObservers()
+
+    mirMiso := chanRises[CH_MISO]
+    mirMosi := chanRises[CH_MOSI]
+    mirCs   := chanRises[CH_CS]
+    ' OBS_CTL_EXPECT (design 3.2): the control and the MISO mirror watch the SAME net --
+    ' the MISO pad -- over the SAME window, so they must agree exactly.
+    ctlExpect := mirMiso
+
+    driftMiso := obsSrcAgain[OBS_IDX_MISO] - obsSrc[OBS_IDX_MISO]
+    driftMosi := obsSrcAgain[OBS_IDX_MOSI] - obsSrc[OBS_IDX_MOSI]
+    driftCs   := obsSrcAgain[OBS_IDX_CS]   - obsSrc[OBS_IDX_CS]
+    driftCtl  := obsSrcAgain[OBS_IDX_CTL]  - obsSrc[OBS_IDX_CTL]
+
+#ifdef OBS_NO_MISO
+    ' *** THE P55-PERTURBATION A/B WITHDRAWAL (design 1.3). *** This build never brought the
+    ' MISO observer up at all, so G10 is not FAIL and not NOT-TESTED -- it cannot apply to
+    ' this arm BY CONSTRUCTION, which is exactly what G_NA means.
+    gateResult[GATE_G10] := G_NA
+    vMiso := G_NA
+#else
+    vMiso := observerVerdict(obsSrc[OBS_IDX_MISO], mirMiso, obsWit[OBS_IDX_MISO], OBS_WIT_MISO, driftMiso)
+    gateResult[GATE_G10] := vMiso
+#endif
+    vMosi := observerVerdict(obsSrc[OBS_IDX_MOSI], mirMosi, obsWit[OBS_IDX_MOSI], OBS_WIT_MOSI, driftMosi)
+    gateResult[GATE_G11] := vMosi
+    vCs := observerVerdict(obsSrc[OBS_IDX_CS], mirCs, obsWit[OBS_IDX_CS], OBS_WIT_CS, driftCs)
+    gateResult[GATE_G12] := vCs
+
+#ifdef WRONG_BASE
+    ' *** THE CONTROL IS MEANINGLESS HERE BY CONSTRUCTION (design 3.2), AND MUST NOT VETO THE
+    ' *** NEGATIVE LIMB. *** chanRises[CH_MISO] on this arm is bit 2 of a P40 window, which
+    ' carries nothing -- so ctlOffModel is true almost by definition, but the three channel
+    ' verdicts above are the negative limb G4/G10/G11/G12 are pre-registered to FAIL on (design
+    ' section 7.1), and they must be allowed to say so rather than being overridden to
+    ' NOT-TESTED.
+    obsCalModelled := FALSE
+    ctlOffModel := TRUE
+#else
+    ctlOffModel := (obsSrc[OBS_IDX_CTL] <> ctlExpect)
+    obsCalModelled := not ctlOffModel
+    if ctlOffModel
+        ' *** AN OFF-MODEL CONTROL DOES NOT FAIL THE GATE. *** It means the interval model
+        ' (design 3.2) is unmodelled on THIS run, so all three source-vs-mirror pairs become
+        ' NOT-TESTED -- the comparison IS the interval, so an off-model control removes the
+        ' ground the verdict stands on.
+#ifndef OBS_NO_MISO
+        gateResult[GATE_G10] := G_NOT_TESTED
+#endif
+        gateResult[GATE_G11] := G_NOT_TESTED
+        gateResult[GATE_G12] := G_NOT_TESTED
+        debug(zstr_(@pz212))
+#endif
+
+    debug(zstr_(@pz213))
+    debug("    control P", udec_(OBS_CTL_PIN), " -> P", udec_(PAD_MISO), " (MISO pad): ", ...
+          udec_(obsSrc[OBS_IDX_CTL]), "   expect ", udec_(ctlExpect), " (this run's MISO mirror)")
+#ifndef OBS_NO_MISO
+    reportObsChannel(@nmObsMiso, OBS_MISO_PIN, PAD_MISO, obsSrc[OBS_IDX_MISO], mirMiso, ...
+                      obsWit[OBS_IDX_MISO], OBS_WIT_MISO, gateResult[GATE_G10])
+#endif
+    reportObsChannel(@nmObsMosi, OBS_MOSI_PIN, PAD_MOSI, obsSrc[OBS_IDX_MOSI], mirMosi, ...
+                      obsWit[OBS_IDX_MOSI], OBS_WIT_MOSI, gateResult[GATE_G11])
+    reportObsChannel(@nmObsCs, OBS_CS_PIN, PAD_CS, obsSrc[OBS_IDX_CS], mirCs, ...
+                      obsWit[OBS_IDX_CS], OBS_WIT_CS, gateResult[GATE_G12])
+
+    if obsSrc[OBS_IDX_CS] < OBS_CS_RISES_MIN or obsSrc[OBS_IDX_CS] > OBS_CS_RISES_MAX
+        debug(zstr_(@pz214))
+    debug(" ")
+
+#endif
+
+
+' -------------------------------------------------------------------------------------------
 ' The analysis self-test -- PROTECTED. It runs before the card is touched.
 ' -------------------------------------------------------------------------------------------
 
@@ -5340,6 +5732,24 @@ PRI analysisSelfTest() : ok | events, spinEvents, wantEvents, wantRises, gotRise
         ok := FALSE
     if census[CEN_CS_FALL] <> 0 or census[CEN_RISES_IN_CS] <> census[CEN_SCK_RISES]
         debug(zstr_(@pz160))
+        ok := FALSE
+
+    ' *** THE MIRROR EXTRACTION IS CHECKED HERE OR IT IS CHECKED NOWHERE. ***
+    ' chanRises[] (design section 2.2) is one half of every source-vs-mirror verdict G10, G11
+    ' and G12 report. Its other half is a silicon counter, so on a real capture the two are
+    ' only ever compared against EACH OTHER -- if this producer miscounts, the gate does not
+    ' see a mirror fault, it sees a DISAGREEMENT and blames the wire. The synthetic capture is
+    ' the one place a known answer exists, which makes this the only limb that can tell those
+    ' apart. Exact equality, not the +/-1 the SCK count above allows: censusWalk() takes
+    ' capEvents[0] as its baseline and counts from event 1, so the origin sample cannot be
+    ' counted as a rise and there is no boundary to be off by.
+    debug("    limb 1 mirror     : MISO ", udec_(chanRises[CH_MISO]), " MOSI ", ...
+          udec_(chanRises[CH_MOSI]), " CS ", udec_(chanRises[CH_CS]), " rises;  closed form ", ...
+          udec_(SELFTEST_MISO_RISES), " / ", udec_(SELFTEST_MOSI_RISES), " / ", ...
+          udec_(SELFTEST_CS_RISES))
+    if chanRises[CH_MISO] <> SELFTEST_MISO_RISES or chanRises[CH_MOSI] <> SELFTEST_MOSI_RISES ...
+       or chanRises[CH_CS] <> SELFTEST_CS_RISES
+        debug(zstr_(@pz218))
         ok := FALSE
 #endif
 
@@ -5594,6 +6004,9 @@ PRI gateInit()
     gateResult[GATE_G5] := G_NA
     gateResult[GATE_G6] := G_NA
     gateResult[GATE_G9] := G_NA
+    gateResult[GATE_G10] := G_NA
+    gateResult[GATE_G11] := G_NA
+    gateResult[GATE_G12] := G_NA
 #elseifdef G9_COUNTER
     ' No capture: every gate derived from the event stream is out of reach here, which is the
     ' pin geometry stated at the top of the file, not a shortfall.
@@ -5601,6 +6014,9 @@ PRI gateInit()
     gateResult[GATE_G2] := G_NA
     gateResult[GATE_G5] := G_NA
     gateResult[GATE_G6] := G_NA
+    gateResult[GATE_G10] := G_NA
+    gateResult[GATE_G11] := G_NA
+    gateResult[GATE_G12] := G_NA
 #elseifdef P62_PROBE
     ' *** EVERY GATE IS N/A HERE, INCLUDING G9, AND THAT IS THE HONEST CODE. *** This arm
     ' takes no capture, performs no card operation and reads no landing pad: it asks whether
@@ -5613,6 +6029,9 @@ PRI gateInit()
     gateResult[GATE_G5] := G_NA
     gateResult[GATE_G6] := G_NA
     gateResult[GATE_G9] := G_NA
+    gateResult[GATE_G10] := G_NA
+    gateResult[GATE_G11] := G_NA
+    gateResult[GATE_G12] := G_NA
 #elseifdef CERT_EXPORT
     ' *** EVERY GATE IS N/A, AND THE LEDGER STILL PRINTS. *** This arm asks one question --
     ' does the export path deliver, byte for byte, what it was handed -- and that question is
@@ -5625,6 +6044,9 @@ PRI gateInit()
     gateResult[GATE_G5] := G_NA
     gateResult[GATE_G6] := G_NA
     gateResult[GATE_G9] := G_NA
+    gateResult[GATE_G10] := G_NA
+    gateResult[GATE_G11] := G_NA
+    gateResult[GATE_G12] := G_NA
 #elseifdef ARM_AT_INIT_CLOCKS
     ' *** A CAPTURE ARM WITH FIVE N/As, AND EVERY ONE OF THEM IS STRUCTURAL. *** This arm
     ' records initCard()'s dummy clocks, so:
@@ -5636,12 +6058,18 @@ PRI gateInit()
     '      SCK grid broke. The clock train ENDS around sample 70_080, so two of the three
     '      boundaries fall in dead air and a verdict from them would be about the silence.
     '   G9's observer sits inside the capture window, as on every other capture arm.
+    '   G10/G11/G12 compare the CS-fall-to-window mirror against a card TRANSACTION this arm
+    '      never runs -- the captured call is initCardOnly() itself, and startObservers()/
+    '      readObservers() are never reached because this arm returns before them.
     ' Reporting these as NOT-TESTED would read as an omission; they are refusals with reasons.
     gateResult[GATE_G1] := G_NA
     gateResult[GATE_G2] := G_NA
     gateResult[GATE_G5] := G_NA
     gateResult[GATE_G6] := G_NA
     gateResult[GATE_G9] := G_NA
+    gateResult[GATE_G10] := G_NA
+    gateResult[GATE_G11] := G_NA
+    gateResult[GATE_G12] := G_NA
 #else
     ' The capture arm. G2's only verdict form is the no-card continuity build; G9 needs its
     ' own build because its observer pin sits inside the capture window.
@@ -5679,6 +6107,93 @@ PRI g1Verdict(rises, bDepthShort) : verdict
   else
     verdict := G_FAIL
 
+
+PRI observerVerdict(src, mir, wit, witExp, drift) : verdict
+' The source-vs-mirror verdict for ONE channel (task #179, design section 4's discrimination
+' table). A PURE function over its five arguments -- it touches no pin and reads no capture --
+' so it is testable without hardware, and observerVerdictSelfTest() below does exactly that
+' over every row of the table, including the VOID row no bench build can reach without
+' -D OBS_NEG_DEAD.
+'
+' Priority order, and it is the priority that makes the discrimination work:
+'   1. the witness. A wrong witness means the counter is DEAD -- nothing was measured, and a
+'      real disagreement or a real zero underneath it is unknowable. NEVER PASS, NEVER FAIL.
+'   2. quiescence. If the net moved after the window closed, the interval-equivalence
+'      assumption (design 3.1) failed on this run, and the comparison cannot be trusted even
+'      if the counter is demonstrably alive.
+'   3. a REAL zero. Source silent, mirror not: the mirror cannot move without the source, so
+'      this is an instrument/route fault, not an exoneration.
+'   4. a genuinely quiet channel. Both silent: legitimate on some arms (CS on a write, for
+'      instance) and not a finding at all.
+'   5. otherwise, the two measurements of one run either agree or they do not.
+'
+' @param src - Source (silicon counter) rise count
+' @param mir - Mirror (streamer + reducer) rise count
+' @param wit - Witness readback after the OUT-bit injection
+' @param witExp - The named prime the witness should have read
+' @param drift - obsSrcAgain minus obsSrc for this channel (design 4.1)
+' @returns verdict - G_PASS / G_FAIL / G_NOT_TESTED
+
+  if wit <> witExp
+    verdict := G_NOT_TESTED                       ' VOID: the counter is dead, nothing was measured
+  elseif drift > OBS_DRIFT_MAX
+    verdict := G_NOT_TESTED                       ' NET NOT QUIESCENT: the interval assumption failed
+  elseif src == 0 and mir > 0
+    verdict := G_FAIL                              ' a REAL zero: instrument/route fault
+  elseif src == 0 and mir == 0
+    verdict := G_NOT_TESTED                       ' genuinely quiet channel this window
+  elseif src == mir
+    verdict := G_PASS
+  else
+    verdict := G_FAIL
+
+
+PRI observerVerdictSelfTest() : ok | verd
+' Six vectors over observerVerdict(), covering every row of design section 4's table --
+' PASS, a real disagreement, a real zero, a genuinely quiet channel, the VOID row, and a
+' quiescence failure -- run BEFORE any pin is touched. A verdict function that has only ever
+' been seen to agree has been RUN, not verified (this file's standing rule; see
+' launchDelayAutoSelfTest() and continuitySelfTest() for the same discipline applied
+' elsewhere). At least three distinct verdicts are expected, which is the vacuous-pass guard.
+
+    ok := TRUE
+    debug(zstr_(@pz215))
+
+    verd := observerVerdict(100, 100, OBS_WIT_MISO, OBS_WIT_MISO, 0)
+    if verd <> G_PASS
+        ok := FALSE
+        debug("    *** FAIL: agreement -> ", zstr_(gateVerdictName(verd)), ", expected PASS ***")
+
+    verd := observerVerdict(90, 100, OBS_WIT_MISO, OBS_WIT_MISO, 0)
+    if verd <> G_FAIL
+        ok := FALSE
+        debug("    *** FAIL: disagreement -> ", zstr_(gateVerdictName(verd)), ", expected FAIL ***")
+
+    verd := observerVerdict(0, 50, OBS_WIT_MISO, OBS_WIT_MISO, 0)
+    if verd <> G_FAIL
+        ok := FALSE
+        debug("    *** FAIL: real zero -> ", zstr_(gateVerdictName(verd)), ", expected FAIL ***")
+
+    verd := observerVerdict(0, 0, OBS_WIT_MISO, OBS_WIT_MISO, 0)
+    if verd <> G_NOT_TESTED
+        ok := FALSE
+        debug("    *** FAIL: quiet channel -> ", zstr_(gateVerdictName(verd)), ", expected NOT-TESTED ***")
+
+    verd := observerVerdict(100, 100, 999, OBS_WIT_MISO, 0)
+    if verd <> G_NOT_TESTED
+        ok := FALSE
+        debug("    *** FAIL: dead counter (VOID) -> ", zstr_(gateVerdictName(verd)), ", expected NOT-TESTED ***")
+
+    verd := observerVerdict(100, 100, OBS_WIT_MISO, OBS_WIT_MISO, 5)
+    if verd <> G_NOT_TESTED
+        ok := FALSE
+        debug("    *** FAIL: not quiescent -> ", zstr_(gateVerdictName(verd)), ", expected NOT-TESTED ***")
+
+    if ok
+        debug(zstr_(@pz216))
+    debug(" ")
+
+
 PRI gateSet(gateIdx, verdict)
 ' Record one gate's verdict at the site that DECIDED it. The detailed prose stays where it is
 ' -- a bench operator needs the sentence, not the code -- this only makes the verdict a value
@@ -5691,7 +6206,7 @@ PRI gateSet(gateIdx, verdict)
 
 
 PRI reportGateSummary() | gateIdx
-' All nine gates, every run, whatever happened to them.
+' All GATE_COUNT gates, every run, whatever happened to them.
 '
 ' *** THIS IS THE POINT OF THE LEDGER. *** Before it, a gate that was never reached printed
 ' nothing, and a transcript with nothing in it looks exactly like a transcript with a pass in
@@ -5720,6 +6235,9 @@ PRI gateName(gateIdx) : pName
         GATE_G7: pName := @gnG7
         GATE_G8: pName := @gnG8
         GATE_G9: pName := @gnG9
+        GATE_G10: pName := @gnG10
+        GATE_G11: pName := @gnG11
+        GATE_G12: pName := @gnG12
         other  : pName := @gnUnknown
 
 
@@ -5979,6 +6497,23 @@ PRI exportHeader(nBytes, halfPeriod, spiHz)
     exportGateTokens()
     capEmitLine()
 
+#ifdef OBSERVER_ARM
+#ifndef ARM_AT_INIT_CLOCKS
+    ' ---- the numbers behind G10/G11/G12 (task #179, design section 5.2) ----
+    ' Gated OBSERVER_ARM/EXPORT_ARM together, which on this file means exactly EXPORT_CAP:
+    ' CERT_EXPORT takes no capture, so there is nothing here for it to report.
+    '
+    ' *** AND EXCLUDED ON ARM_AT_INIT_CLOCKS, EVEN THOUGH OBSERVER_ARM IS TRUE THERE. ***
+    ' That arm's own captured call is initCardOnly(), and its early return in go() means
+    ' startObservers()/readObservers()/reportObserverGate() are never reached -- gateInit()
+    ' already marks G10/G11/G12 N/A for it. Emitting srcmir= from never-populated DAT would
+    ' print all-zero numbers under a default "cal:modelled" that this run never earned.
+    capPutStr(@capHdr)
+    exportSrcMir()
+    capEmitLine()
+#endif
+#endif
+
 
 PRI exportArmTokens()
 ' The arm= value: every build symbol that changes what was measured, '+'-joined, no spaces.
@@ -6077,7 +6612,7 @@ PRI capArmToken(pName)
 
 
 PRI exportGateTokens() | gateIdx
-' The gates= value: all nine verdicts, comma-joined, short codes, no spaces.
+' The gates= value: all GATE_COUNT verdicts, comma-joined, short codes, no spaces.
 '
 ' *** SILENCE IS NOT A VERDICT, AND IT IS NOT A VERDICT INSIDE A FILE EITHER. *** The ledger
 ' exists because a gate that never ran printed nothing, and a transcript with nothing in it is
@@ -6111,6 +6646,9 @@ PRI gateShortName(gateIdx) : pName
         GATE_G7: pName := @gsG7
         GATE_G8: pName := @gsG8
         GATE_G9: pName := @gsG9
+        GATE_G10: pName := @gsG10
+        GATE_G11: pName := @gsG11
+        GATE_G12: pName := @gsG12
         other  : pName := @gsUnknown
 
 
@@ -6130,6 +6668,74 @@ PRI gateShortVerdict(verdict) : pName
         G_NOT_TESTED: pName := @gsNotTested
         G_NA        : pName := @gsNotOnArm
         other       : pName := @gsUnset
+
+
+#ifdef OBSERVER_ARM
+PRI exportSrcMir()
+' The srcmir= / srcmirmodel= header fields (task #179, design section 5.2): the NUMBERS behind
+' G10/G11/G12, without which a .cap carries an unauditable opinion. Gated OBSERVER_ARM inside
+' EXPORT_ARM, which on this file means exactly EXPORT_CAP.
+'
+' srcmir= is one comma-joined tuple per channel, colon-separated, no spaces:
+'   <channel>:<source rises>:<mirror rises>:<witness readback>:<witness expected prime>
+' srcmirmodel= is the named constants the verdict was computed against, so a reader years
+' later can re-derive it without the tree.
+
+    capPutStr(@kvSrcmir)
+    capPutStr(@smMiso)
+    capPutDec(obsSrc[OBS_IDX_MISO])
+    capPutChar(":")
+    capPutDec(chanRises[CH_MISO])
+    capPutChar(":")
+    capPutDec(obsWit[OBS_IDX_MISO])
+    capPutChar(":")
+    capPutDec(OBS_WIT_MISO)
+    capPutStr(@smMosi)
+    capPutDec(obsSrc[OBS_IDX_MOSI])
+    capPutChar(":")
+    capPutDec(chanRises[CH_MOSI])
+    capPutChar(":")
+    capPutDec(obsWit[OBS_IDX_MOSI])
+    capPutChar(":")
+    capPutDec(OBS_WIT_MOSI)
+    capPutStr(@smCs)
+    capPutDec(obsSrc[OBS_IDX_CS])
+    capPutChar(":")
+    capPutDec(chanRises[CH_CS])
+    capPutChar(":")
+    capPutDec(obsWit[OBS_IDX_CS])
+    capPutChar(":")
+    capPutDec(OBS_WIT_CS)
+    capPutStr(@smCtl)
+    capPutDec(obsSrc[OBS_IDX_CTL])
+    capPutChar(":")
+    ' The control's "mirror" is the SAME measurement type as the MISO mirror: it watches the
+    ' MISO pad from OUTSIDE the window, so it is compared against the identical chanRises entry.
+    capPutDec(chanRises[CH_MISO])
+    capPutChar(":")
+    capPutDec(obsWit[OBS_IDX_CTL])
+    capPutChar(":")
+    capPutDec(OBS_WIT_CTL)
+    capPutChar(" ")
+
+    capPutStr(@kvSrcmirmodel)
+    capPutStr(@smRoute)
+    capPutDec(OBS_ROUTE_PLUS3 >> 28)
+    capPutStr(@smTol)
+    capPutDec(OBS_CTL_TOL)
+    capPutStr(@smDrift)
+    capPutDec(OBS_DRIFT_MAX)
+    capPutStr(@smCsmin)
+    capPutDec(OBS_CS_RISES_MIN)
+    capPutStr(@smCsmax)
+    capPutDec(OBS_CS_RISES_MAX)
+    capPutStr(@smCal)
+    if obsCalModelled
+        capPutStr(@smModelled)
+    else
+        capPutStr(@smUnmodelled)
+    capPutChar(" ")
+#endif
 
 
 PRI exportCardPsn() : psn | idx
@@ -6710,6 +7316,9 @@ DAT ' ---- report strings ----
     nmEntry     BYTE    "t_entry (last pre-burst rise -> first burst rise)", 0
     nmExit      BYTE    "t_exit  (last burst rise -> first post-burst rise)", 0
     nmG1        BYTE    "G1 known answer, 4_736 SCK rises per sector read", 0
+    nmObsMiso   BYTE    "MISO", 0
+    nmObsMosi   BYTE    "MOSI", 0
+    nmObsCs     BYTE    "CS  ", 0
 
     ' Gate ledger names and verdicts. Padded to a common width so the ledger reads as a
     ' column and a transcript can be scanned for FAIL without reading the prose above it.
@@ -6722,6 +7331,9 @@ DAT ' ---- report strings ----
     gnG7        BYTE    "G7 mid-chain SETXFRQ ", 0
     gnG8        BYTE    "G8 four-stub loading ", 0
     gnG9        BYTE    "G9 pad neighbour cnt ", 0
+    gnG10       BYTE    "G10 src-vs-mir MISO  ", 0
+    gnG11       BYTE    "G11 src-vs-mir MOSI  ", 0
+    gnG12       BYTE    "G12 src-vs-mir CS    ", 0
     gnUnknown   BYTE    "?? unknown gate index", 0
 
     gvUnset     BYTE    "NOT-TESTED -- never ran, and that is not a pass", 0
@@ -6836,6 +7448,25 @@ DAT ' ---- report strings ----
     kvLcgadd    BYTE    "lcgadd=", 0
     kvLcgshift  BYTE    "lcgshift=", 0
     kvGates     BYTE    "gates=", 0
+#ifdef OBSERVER_ARM
+    ' The source-vs-mirror observer gate's own header fields (task #179, design section 5.2).
+    ' Gated OBSERVER_ARM: they can only ever be populated on an EXPORT_CAP build -- CERT_EXPORT
+    ' takes no capture, so OBSERVER_ARM and EXPORT_ARM together mean exactly EXPORT_CAP.
+    kvSrcmir      BYTE  "srcmir=", 0
+    kvSrcmirmodel BYTE  "srcmirmodel=", 0
+    smMiso        BYTE  "miso:", 0
+    smMosi        BYTE  ",mosi:", 0
+    smCs          BYTE  ",cs:", 0
+    smCtl         BYTE  ",ctl:", 0
+    smRoute       BYTE  "route:", 0
+    smTol         BYTE  ",tol:", 0
+    smDrift       BYTE  ",drift:", 0
+    smCsmin       BYTE  ",csmin:", 0
+    smCsmax       BYTE  ",csmax:", 0
+    smCal         BYTE  ",cal:", 0
+    smModelled    BYTE  "modelled", 0
+    smUnmodelled  BYTE  "unmodelled", 0
+#endif
 
     ' What the sample bytes ARE. Named, so a reader never has to infer it from the arm.
     fxReadback  BYTE    "card-readback", 0
@@ -6854,6 +7485,9 @@ DAT ' ---- report strings ----
     gsG7        BYTE    "G7", 0
     gsG8        BYTE    "G8", 0
     gsG9        BYTE    "G9", 0
+    gsG10       BYTE    "G10", 0
+    gsG11       BYTE    "G11", 0
+    gsG12       BYTE    "G12", 0
     gsUnknown   BYTE    "G?", 0
     gsPass      BYTE    "PASS", 0
     gsFail      BYTE    "FAIL", 0
@@ -7162,6 +7796,11 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
              BYTE    "    *** producer is wrong, so no G1 verdict from this build can stand.  ***", 0
     pz160    BYTE    "    *** FAIL: CS is low for the whole synthetic capture, so censusWalk ***", 13, 10
              BYTE    "    *** must frame from sample 0 and count every rise inside CS.       ***", 0
+    pz218    BYTE    "    *** FAIL: chanRises[] misses the closed-form per-channel rise count.  ***", 13, 10
+             BYTE    "    *** That array is the MIRROR half of G10/G11/G12. A miscount here is  ***", 13, 10
+             BYTE    "    *** indistinguishable, on a real capture, from the wire dropping an   ***", 13, 10
+             BYTE    "    *** edge -- the gate would report a source-vs-mirror DISAGREEMENT and ***", 13, 10
+             BYTE    "    *** name the cable. No observer verdict from this build can stand.    ***", 0
     pz162    BYTE    "    *** FAIL: a constant capture produced motion. The reducer invents edges. ***", 0
     pz163    BYTE    "    >>> SELF-TEST PASSED. Both limbs measured; the negative case fired where", 13, 10
              BYTE    "    >>> it should and stayed silent where it should.", 0
@@ -7239,6 +7878,19 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
              BYTE    "  *** after it. Sample 0 is inside bit 1 high phase; every later edge is captured.", 0
 
 #endif
+
+    ' -- the three-channel standing observer gate (task #179) -----------------------------
+    pz212    BYTE    "    >>> CALIBRATION UNMODELLED: the P47 control disagrees with this run's MISO", 13, 10
+             BYTE    "    >>> mirror. G10/G11/G12 are NOT-TESTED -- the interval-equivalence assumption", 13, 10
+             BYTE    "    >>> failed on THIS run, which is a statement about the harness, not the bus.", 0
+    pz213    BYTE    "  ---------------- SOURCE-VS-MIRROR OBSERVER GATE (G10/G11/G12) ----------------", 0
+    pz214    BYTE    "    >>> CS CALIBRATION OFF-MODEL: outside the modelled 1..3 rises. Does not", 13, 10
+             BYTE    "    >>> change G12's verdict -- this is a plausibility model, not a precondition.", 0
+    pz215    BYTE    "  observerVerdict() self-test -- six vectors, every row of the discrimination table:", 0
+    pz216    BYTE    "  observerVerdict() self-test: all vectors correct, at least three verdicts seen", 0
+    pz217    BYTE    "  *** observerVerdict() SELF-TEST FAILED. *** The source-vs-mirror discrimination", 13, 10
+             BYTE    "  *** is not proven, so G10/G11/G12 cannot be trusted this run. Fix the function,", 13, 10
+             BYTE    "  *** not the vectors.", 0
 
     pz201    BYTE    "    6 = NO BUSY HOLD WAS EVER SEEN. -D ARM_AT_BUSY_RELEASE waits for MISO to be", 13, 10
              BYTE    "    held low long enough to be a programming busy, then opens the window when it", 13, 10

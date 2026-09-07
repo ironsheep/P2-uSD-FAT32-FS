@@ -1430,7 +1430,13 @@ REQUIRED_HEADER_FIELDS = ("sysclk", "hp", "spihz", "psn", "sector", "arm")
 # which is exactly the axis this comparison exists to report on.
 INFORMATIONAL_HEADER_FIELDS = ("host_tree", "host_tree_clean", "driver",
                                "gates", "fixture", "extracted_utc", "stage",
-                               "guard", "capseq", "capver")
+                               "guard", "capseq", "capver",
+                               # task #179: the source-vs-mirror observer gate's own numbers
+                               # (SD-CAP-FORMAT.md). Beside "gates" for the same reason: they
+                               # describe the INSTRUMENT that took the capture, not the
+                               # transaction being compared, so a difference is surfaced but
+                               # never blocks.
+                               "srcmir", "srcmirmodel")
 
 # ⛔ Phase cells the run sheet pre-registers as IDENTICAL between the two
 # builds: the diagnostic statements execute BEFORE the burst, and alignment is

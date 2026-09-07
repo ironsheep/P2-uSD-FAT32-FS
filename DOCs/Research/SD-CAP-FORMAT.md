@@ -295,6 +295,41 @@ constant, so `HARNESS_CONTINUITY` and `CERT_EXPORT` emit it with no card present
 `host_tree_clean=no` caveat is separate and still stands: a populated `features=` does not make a
 capture attributable to an exact source state.
 
+### ✅ SPECIFIED 2026-09-06 — `srcmir=` / `srcmirmodel=`, the source-vs-mirror observer gate (task #179)
+
+`gates=` grew from nine tokens to twelve with the three-channel standing observer gate
+(`DOCs/Analysis/OBSERVER-GATE-3CH-DESIGN.md`): `G10`/`G11`/`G12` are the source-vs-mirror
+verdicts for MISO, MOSI and CS. The verdicts alone are an opinion with no numbers behind them,
+which is the gap these two keys close.
+
+```
+srcmir=miso:1033:1033:1009:1009,mosi:15:15:601:601,cs:2:2:409:409,ctl:1033:1033:211:211
+srcmirmodel=route:3,tol:0,drift:0,csmin:1,csmax:3,cal:modelled
+```
+
+**`srcmir=`** — one comma-joined tuple per channel, colon-separated, no spaces, in the shape
+`gates=` and `chanmap=` already use:
+
+| field | meaning |
+|---|---|
+| 1 | channel token: `miso` / `mosi` / `cs` / `ctl` |
+| 2 | **source** rise count (silicon edge counter, `RDPIN`) — for `ctl`, the pad counter |
+| 3 | **mirror** rise count (streamer + reducer, `chanRises[]`) |
+| 4 | **witness** count read back after the OUT-bit injection |
+| 5 | **witness expected** — the named prime, so the file is self-checking |
+
+**`srcmirmodel=`** — the named constants the verdict was computed against: `route` (the `%AAAA`
+value in decimal), `tol` (exact-agreement tolerance for the interval control), `drift` (the
+quiescence-probe ceiling), `csmin`/`csmax` (the CS plausibility range), and `cal` — `modelled`
+or `unmodelled`, the latter whenever the P47 interval control disagreed with this run's MISO
+mirror, or on the `-D WRONG_BASE` negative limb where the comparison is meaningless by
+construction.
+
+Both keys are **informational**, never required: every `.cap` on disk before this date predates
+them, and a required field would retroactively invalidate captures already banked. A capture
+missing `srcmir=` simply predates the observer gate, exactly as one missing `features=` predates
+that field.
+
 ## What the extractor must do
 
 1. Locate `[[CAP-BEGIN]]`, read `[[CAP-H]]` lines, then data lines to `[[CAP-END]]`.
