@@ -5550,9 +5550,27 @@ PRI witnessOne(pin, nPrime)
     pinclear(pin)
     WRPIN(pin, OBS_ROUTE_OUT | P_COUNT_RISES)
     WXPIN(pin, 0)
-    pinh(pin)
-    WYPIN(pin, 0)
+    ' *** ENABLE WITH OUT ALREADY LOW. THIS LINE WAS pinh() AND THAT WAS THE +1. ***
+    ' MEASURED at the bench, crossing 29: the witness read exactly ONE MORE than injected on
+    ' all four channels, at every sweep value from n=1 to n=1009, identically under both
+    ' enable orderings, and it reproduced off-capture with no card. p2kbSpin2Pinhigh: PINH is
+    ' DRVH and sets DIR=1 AND OUT=1. This counter's A input IS ITS OWN OUT BIT, so the enable
+    ' was itself a 0->1 edge on the very signal being counted. pinl() is DRVL -- DIR=1, OUT=0
+    ' -- so the counter comes up enabled with its input already low and the first loop pinh()
+    ' is the first edge it ever sees.
+    '
+    ' *** WHY THE ORDERING SWEEP CAME BACK NULL, AND WHY THAT WAS INFORMATIVE. *** Moving
+    ' WYPIN across DIRH changed nothing, because the spurious edge is not about WHEN the
+    ' counter is told to count -- it is about what its input is DOING at the instant it goes
+    ' live. Both orderings drove OUT high to enable, so both gained the same edge.
+    '
+    ' *** THE CROSS-CHECK THAT MAKES THIS AN EXPLANATION RATHER THAN A GUESS. *** startCounter()
+    ' enables with pinh() too and its counters read EXACTLY right -- src equalled mir on all
+    ' three channels. Those are routed to a NEIGHBOUR pin, so their own OUT bit is not their A
+    ' input and the enable edge lands nowhere. Only the OUT-bit witness could have this fault,
+    ' and only the OUT-bit witness had it. startCounter() is therefore NOT changed here.
     pinl(pin)
+    WYPIN(pin, 0)
     repeat nPrime
         pinh(pin)
         pinl(pin)
@@ -7268,25 +7286,32 @@ PRI certFill(pBuf, nBytes) | idx, state
 
 
 #ifdef OBS_WIT_CAL
-PRI witnessCalOne(pin, nPrime, canonical) : got
+PRI witnessCalOne(pin, nPrime, enableLow) : got
 ' Inject nPrime rises into one counter under ONE of the two enable orderings and return what
 ' it counted. The ONLY difference between the limbs is where DIRH sits relative to WYPIN.
 '
 ' @param pin - the observer pin to re-route and drive
 ' @param nPrime - how many rises to inject
-' @param canonical - TRUE for WYPIN-then-DIRH, FALSE for the DIRH-then-WYPIN order shipped today
+' @param enableLow - TRUE enables with pinl() (OUT already low, the fix); FALSE enables with
+'   pinh() (OUT driven high, the shipped behaviour that gained an edge)
 ' @returns got - what the counter actually read back
 ' @local -- none beyond the parameters; the loop counter is the repeat itself
 
     pinclear(pin)
     WRPIN(pin, OBS_ROUTE_OUT | P_COUNT_RISES)
     WXPIN(pin, 0)
-    if canonical
-        WYPIN(pin, 0)
-        pinh(pin)
+    ' *** THE SWEPT VARIABLE IS NOW THE ENABLE LEVEL, NOT THE ENABLE ORDER. ***
+    ' Crossing 29 REFUTED the ordering: A was identical to B at all eight sweep values, twice,
+    ' across a power cycle. That refutation is what pointed at the level instead -- both
+    ' orderings drove OUT HIGH to enable, so both gained the same edge, and swapping WYPIN
+    ' across DIRH could never have shown it. The ordering limb is deliberately GONE rather
+    ' than kept for symmetry: a limb whose answer is already known spends bench time to
+    ' re-confirm a refutation.
+    if enableLow
+        pinl(pin)
     else
         pinh(pin)
-        WYPIN(pin, 0)
+    WYPIN(pin, 0)
     pinl(pin)
     repeat nPrime
         pinh(pin)
@@ -7317,8 +7342,8 @@ PRI runWitnessCal() | idx, nPrime, gotA, gotB
         nPrime := wcSweep[idx]
         gotA   := witnessCalOne(OBS_CTL_PIN, nPrime, FALSE)
         gotB   := witnessCalOne(OBS_CTL_PIN, nPrime, TRUE)
-        debug("  n=", udec_(nPrime), "  A(DIRH,WYPIN)=", udec_(gotA), " delta ", ...
-              sdec_(gotA - nPrime), "   B(WYPIN,DIRH)=", udec_(gotB), " delta ", ...
+        debug("  n=", udec_(nPrime), "  A(enable HIGH)=", udec_(gotA), " delta ", ...
+              sdec_(gotA - nPrime), "   B(enable LOW)=", udec_(gotB), " delta ", ...
               sdec_(gotB - nPrime))
 
     debug(zstr_(@wcRule))
@@ -7393,16 +7418,24 @@ DAT ' ---- report strings ----
     wcHead      BYTE    "  [witcal] OUT-bit witness calibration. Injected vs counted, both enable orders.", 0
     wcRule      BYTE    "  [witcal] ---------------------------------------------------------------", 0
     wcRead      BYTE    "  [witcal] READ IT LIKE THIS, registered before the run:", 13, 10
-                BYTE    "  [witcal]   A delta -1 and B delta 0  -> the ENABLE ORDER is the cause.", 13, 10
-                BYTE    "  [witcal]        witnessOne() does DIRH before WYPIN; swap it and the", 13, 10
-                BYTE    "  [witcal]        gate's primes stand UNCHANGED. One line, no refitting.", 13, 10
-                BYTE    "  [witcal]   BOTH -1, flat in n        -> the enable is innocent; one edge", 13, 10
-                BYTE    "  [witcal]        is lost in the injection loop's own boundary.", 13, 10
-                BYTE    "  [witcal]   delta GROWS with n        -> not an off-by-one at all. The", 13, 10
-                BYTE    "  [witcal]        witness mechanism is the wrong shape and design 4 needs", 13, 10
-                BYTE    "  [witcal]        rework, not a patch.", 13, 10
-                BYTE    "  [witcal]   BOTH deltas 0             -> it does not reproduce off-capture,", 13, 10
-                BYTE    "  [witcal]        so the fault is contextual and the arm is the wrong probe.", 13, 10
+                BYTE    "  [witcal] *** DELTA IS COUNTED MINUS INJECTED. A POSITIVE DELTA MEANS", 13, 10
+                BYTE    "  [witcal] THE COUNTER GAINED AN EDGE, NOT THAT IT LOST ONE. *** The", 13, 10
+                BYTE    "  [witcal] crossing-29 sheet wrote every row as minus one while the arm", 13, 10
+                BYTE    "  [witcal] printed plus one, so taken literally NO ROW FIRED. That is not", 13, 10
+                BYTE    "  [witcal] cosmetic: a LOST edge means hunt a missed count, a GAINED edge", 13, 10
+                BYTE    "  [witcal] means hunt whatever generates an edge at enable time. Opposite", 13, 10
+                BYTE    "  [witcal] searches, and the bench caught it.", 13, 10
+                BYTE    "  [witcal]", 13, 10
+                BYTE    "  [witcal]   A delta +1 and B delta 0  -> CONFIRMED. Enabling with pinh()", 13, 10
+                BYTE    "  [witcal]        drives OUT high, and this counter's A input IS its own", 13, 10
+                BYTE    "  [witcal]        OUT bit, so the enable was itself the extra edge.", 13, 10
+                BYTE    "  [witcal]        witnessOne() now enables with pinl(). Primes unchanged.", 13, 10
+                BYTE    "  [witcal]   BOTH +1                   -> REFUTED. The enable level is not", 13, 10
+                BYTE    "  [witcal]        it either, and the edge is generated somewhere else.", 13, 10
+                BYTE    "  [witcal]   BOTH 0                    -> the fault is gone for a reason", 13, 10
+                BYTE    "  [witcal]        this arm did not control. Do NOT read it as fixed.", 13, 10
+                BYTE    "  [witcal]   A 0 and B +1              -> inverted against the model. Stop", 13, 10
+                BYTE    "  [witcal]        and report; something is understood backwards.", 13, 10
                 BYTE    "  [witcal] *** DO NOT change OBS_WIT_* to match a measured value. A prime", 13, 10
                 BYTE    "  [witcal] fitted to an observation can never disagree with anything again,", 13, 10
                 BYTE    "  [witcal] which is how G1_EXPECTED_RISES became wrong and stayed wrong.", 0
