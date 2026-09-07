@@ -30570,3 +30570,80 @@ P55 perturbs the capture. The bench has requested a further power cycle before e
 are compared under matched board state rather than at different distances from a cycle — an
 asymmetry there is a confound in exactly the comparison the pair exists to make. Held at that
 request; nothing improvised, no arm substituted, no card swapped.
+
+## RUN 4 — `-D EXPORT_CAP`, card seated. 02:16:44Z → 02:17:06Z (13 s run).
+
+Board power-cycled immediately before, asserted by Stephen at 02:16Z ("rdy"); **run 4 is the first
+run after that cycle.** Card: Lexar red `$3354_9024`, EDGE socket — confirmed by the artifact, not
+by the record: `[[CAP-H]] … psn=33549024`. `tools/logs/SD_bus_capture_260906-201706.log`, 2 593
+lines, ASCII.
+
+**Header, for the container's ledger:**
+
+```
+:187  capver=1 capseq=0 chanmap=b2=MISO,b3=MOSI,b4=CS,b5=SCK base=48 chanbase=48 samples=229376 width=8
+:188  sysclk=350000000 hp=7 cellgap=14 spihz=25000000 xfrq=80000000 mode=E0E60000 chunkmax=65534 armdelay=0 csarm=1
+:189  arm=EXPORT_CAP driver=1.8.0 features=0000001C sector=23130 psn=33549024 endptr=229376 stage=5 events=8862 depthshort=0 guard=intact
+:190  fixture=card-readback fixnz=0 fixtrans=0 fixhead=4F4F4F4F4F4F4F4F
+:191  gates=G1:FAIL,G2:NA,G3:NA,G4:NA,G5:PASS,G6:PASS,G7:NA,G8:NA,G9:NA,G10:NOTTESTED,G11:NOTTESTED,G12:NOTTESTED
+:192  srcmir=miso:3:3:1010:1009,mosi:18:18:602:601,cs:2:2:410:409,ctl:3:3:212:211
+      srcmirmodel=route:3,tol:0,drift:0,csmin:1,csmax:3,cal:modelled
+```
+
+⭐ **The export COMPLETED on the `EXPORT_CAP` arm.** `[[CAP-END]] lines=2390 bytes=229376
+crc32=999FEC6D`, 2 390 of 2 390. Round 78 was **0 for 2** on this same arm — 259 lines then a stall,
+then no measurement at all. It is whole this time. ⚠ Recorded as an observation, not as a repair
+claim: nothing in this crossing was aimed at that failure, and one clean run does not retire a
+failure that moved between attempts.
+
+### ⛔⛔ THE OBSERVER GATE'S FIRST SILICON RUN LANDS ON THE PRE-REGISTERED **VOID** ROW — ALL THREE CHANNELS
+
+```
+:159  control P47 -> P50 (MISO pad): 3   expect 3 (this run's MISO mirror)
+:160  MISO: P55 src=3   mir(P50)=3   wit=1_010/1_009  NOT-TESTED this run -- a coverage gap, not a pass
+:161  MOSI: P56 src=18  mir(P51)=18  wit=602/601      NOT-TESTED this run -- a coverage gap, not a pass
+:162  CS  : P57 src=2   mir(P52)=2   wit=410/409      NOT-TESTED this run -- a coverage gap, not a pass
+```
+
+**The vocabulary reconciles — I checked the source rather than guessing.** `NOT-TESTED` in the
+ledger IS the sheet's `VOID` row: `SD_bus_capture.spin2:6138` reads
+`if wit <> witExp → verdict := G_NOT_TESTED   ' VOID: the counter is dead, nothing was measured`,
+and `:5559` prints `wit=<witCount>/<witExpect>`. So the row that fired is the sheet's
+*"a witness that does not read back its prime is VOID."* ⛔ Per the order I have **not** touched the
+gate, and I am not reporting this as a zero.
+
+**The gate itself is not in question.** `:63`–`:64`: `observerVerdict() self-test -- six vectors,
+every row of the discrimination table` … `all vectors correct, at least three verdicts seen`. The
+decision function was verified before any pin was touched, VOID row included. Two further self-tests
+also passed (`:49` analysis, `:59` channel-identification).
+
+⭐ **What the numbers say, offered as a candidate mechanism and explicitly NOT as a verdict.** The
+witness misses its prime by **exactly +1, on four independent channels at four different
+magnitudes**:
+
+| channel | witness | prime | delta |
+|---|---|---|---|
+| MISO | 1 010 | 1 009 | **+1** |
+| MOSI | 602 | 601 | **+1** |
+| CS | 410 | 409 | **+1** |
+| control | 212 | 211 | **+1** |
+
+A dead counter — the thing VOID exists to name — does not track its prime to within one count on
+four channels spanning 211 to 1 009. **These counters look alive and one edge over**, which points
+at the witness *expectation* rather than at four simultaneous dead counters. ⛔ That is a hypothesis
+for the container; it is not a finding I can settle from the bench, and I have changed nothing.
+
+**And the reason it matters this crossing:** had the witness agreed, all three channels would have
+scored **PASS** — `src == mir` exactly on every one (3/3, 18/18, 2/2) — with the control **on-model**
+(`3, expect 3`). So the pre-registered ✅ row's *substance* is present and only its gate is
+withheld. ⚠ I am not claiming the ✅ row; the gate says NOT-TESTED and NOT-TESTED is not a pass.
+
+**G1 FAIL is the known-open one, not a new finding.** `:156`–`:157` — measured 4 280 SCK rises,
+expected 4 736. `BENCH-CERTIFICATION-RECORD.md` section 5 already carries `G1_EXPECTED_RISES` as
+*"shown wrong by cross-check; repair open"*. G5 and G6 both PASS on this arm.
+
+**ANOMALY 2 reproduces a third time** — `[[CAP-D` truncated with `END_SESSION` in the same
+millisecond (`20:17:06.465`), now also on the arm that unmounts a real card. **3 of 3.**
+
+**No wedge, no hang, no unplanned intervention.** `[finish]` unmounted cleanly
+(`unmount returned`, 16 ms). Punch (x) has nothing from this run.
