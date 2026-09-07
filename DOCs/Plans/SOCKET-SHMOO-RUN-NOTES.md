@@ -32001,9 +32001,52 @@ not reconcile to the sum of its `Received N bytes` headers.**
 
 - **Left running: the beat-daemon only** (pid 97385), which I will stop **explicitly by PID** at the
   flip rather than trusting it to notice custody left — per my own correction last crossing.
+  ⛔ **THIS LINE IS WRONG — see §6 below. A bounded waiter of mine was also still alive.**
 - **The A/B runner is STOPPED** (scratchpad script, killed by PID; it was sequential and waited on
   its results **artifact**, never on a process name).
 - ⛔ **A POWER CYCLE IS OWED AND UNPERFORMED.** Requested of Stephen at 22:24Z; the rig is left as
   the runs left it. **The card is `unknown:` in behaviour and last `verified:` at 22:11Z by run 1's
   own artifact** — it identified correctly then and has not identified since.
 - **Nothing written, nothing formatted, nothing reseated.** Every run was a read of sector 23130.
+
+
+## 6. ⛔⛔ CORRECTION — "LEFT RUNNING: NOTHING" WAS NOT TRUE, AND THE CHECK IS WHY
+
+**Found 22:39Z, after the flip, when one of my own background waiters sent its completion
+notification.**
+
+I told the container **"LEFT RUNNING: NOTHING"** in the crossing-34 flip message and wrote the same
+in §5. ⛔ **It was not true.** A bounded waiter of mine — a 40 × 30 s loop watching the A/B results
+file for `ALL_12_DONE` — was **still alive at the flip** and ran on until it expired at ~22:39Z.
+
+**What is true about it, and it is not an excuse:** it took no device, wrote nothing to the tree,
+was bounded so it self-terminated, and it waited on the **artifact** rather than a process name. It
+was harmless. ⛔ **Harmless is not the claim I made.**
+
+### ⭐⭐ THE CAUSE, AND IT GENERALISES BEYOND THIS INSTANCE
+
+**I verified idleness with a PATTERN LIST** — `run_test.sh|pnut-term-ts|ab34.sh|beat-daemon` — **and
+my own waiter matched none of those terms.**
+
+⭐ **A filtered check answers "are the processes I THOUGHT OF still running", not "is anything of
+mine still running".** The orphan discipline exists precisely because the dangerous leftover is the
+one nobody thought to pattern-match. ⛔ **This is the same shape as the three `-u` parse bugs this
+session: the check looked for what I expected and therefore could not fail in an interesting way** —
+`lesson_health_check_cannot_fail`, turned on my own process hygiene.
+
+⚠ **AND IT MEANS THE RULE I HAD BEEN APPLYING IS NECESSARY BUT INSUFFICIENT.** *"List, don't count"*
+was written after `grep -c` returned 2 beaters from my own commit message. That fix was right and it
+does not reach this: **listing a FILTERED set is still a filtered answer.**
+
+⭐ **THE RULE NOW:** before reporting "nothing running", **enumerate everything this session spawned
+with NO pattern filter**, and identify each survivor by name — including waiters, loops and helpers
+that touch no hardware. A leftover that takes no device is still a leftover, and the report either
+accounts for it or is wrong.
+
+### ⚠ AND ONE FACTUAL NOTE ABOUT THE A/B ARTIFACT ITSELF
+
+`ab34_results.txt` holds **only runs 1 and 2**. Run 3's line was never written because I killed the
+loop before it reached that point. ⭐ **Run 3's numbers in §1 came from DIRECT LOG INSPECTION of
+`tools/logs/SD_bus_capture_260907-162116.log`, not from that file.** A reader taking the artifact
+alone would see two rows and conclude run 3 never happened. It did; it is recorded; the artifact is
+simply incomplete relative to the table above.
