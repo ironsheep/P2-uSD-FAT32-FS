@@ -8474,7 +8474,7 @@ The historical baseline is **9 truncations in 26 runs, 35%**, all without the fl
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-09-07, CROSSING 35. *** THIS IS THE ORDER ***
+# ✅ BENCH RUN ORDER — 2026-09-07, CROSSING 35. *** SPENT — 12 of 12 clean. A cycle is a RECOVERY, not a preparation. See crossing 36. ***
 
 **PLAN ITEM:** «#182» — Sprint 1 §1.3. Recover the rig, then measure RUNS-TO-FAILURE so we know
 whether a power cycle is a preparation or a recovery.
@@ -8567,4 +8567,106 @@ export fault, and it is not one to keep spending runs on.
 3. For any failed run: what its `-u` dump says about where the stream stopped — at the wire, or
    after it.
 4. ⛔ Anything left running, named, with how to stop it.
+
+---
+
+# ⭐ BENCH RUN ORDER — 2026-09-07, CROSSING 36. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#182» — Sprint 1 §1.3. **Isolate the four, one at a time.** Three crossings have
+tested all-four-removed against all-four-present and nothing in between.
+
+**ROOT CAUSE:** DOCs/Analysis/TRUNCATION-CONTROL-FLOW-2026-09-07.md — §2 proves the export loop did
+not exit, §4 names the live set, and the symptom set §6b corrects the rate to 17–25%.
+
+**SHA to run:**
+
+```bash
+git log --oneline -1 -- src/ diagnostic-tests/     # must print: f60bb94
+```
+
+⚠ **LEAVE THE CARD SEATED AND UNTOUCHED. ⛔ No arm here uses it — no physical step is needed and
+none should be taken.** ⭐ Stephen has corrected the record: every run in this campaign has been with
+the card in the socket, because the bench was never asked to remove it. So *"cardless"* was never
+true — only *"unused"* — and **candidate (a), the card, has never actually been eliminated.**
+
+---
+
+## 0. ⛔ THE ADMISSION THAT SETS THIS CROSSING UP
+
+The soak removed **four** things at once: the card, the streamer, the driver's worker cog, and the
+224 KB capture buffer. **Not one has ever been isolated.** Crossings 33, 34 and 35 all compared the
+two extremes — one bit of information, and we had it after 33. That is my error, and it is the same
+one as the original wander: designing each crossing from the previous hand-back instead of from the
+plan I had already stated.
+
+⭐⭐ **Why this vehicle is the right detector, and it is not just sensitivity.** The soak carries
+**50 000 records against an export's 2 390**. At the corrected 17–25% per export, a **per-record**
+hazard would fail 50 000 with near-certainty — and it does not. So **a clean 50 000 with a component
+added back genuinely exonerates that component**, and a failure is unmistakable rather than
+statistical. That is a much sharper instrument than another rate comparison.
+
+⭐ And each run is ~90 s, back to back. **No power cycle unless a run fails** — crossing 35 measured
+that a cycle is a recovery, not a preparation, and this crossing relies on your result.
+
+---
+
+## 1. THE FOUR ARMS, IN THIS ORDER
+
+```bash
+cd tools
+./run_test.sh ../diagnostic-tests/SD_transport_soak.spin2 -t 900                              # A control
+./run_test.sh ../diagnostic-tests/SD_transport_soak.spin2 -D BISECT_BUFFER -t 900             # B +224KB DAT
+./run_test.sh ../diagnostic-tests/SD_transport_soak.spin2 -D BISECT_WORKER -t 900             # C +worker cog
+./run_test.sh ../diagnostic-tests/SD_transport_soak.spin2 -D BISECT_WORKER -D BISECT_BUFFER -t 900   # D both
+python3 tx_verify.py logs/<each log>
+```
+
+**What each arm adds, and nothing else:**
+
+| arm | added | what it tests |
+|---|---|---|
+| **A** | nothing | the control — re-establishes the clean baseline in *this* session |
+| **B** | a 224 KB DAT array, declared and never touched | **hub layout and program footprint alone** |
+| **C** | `sd.start()` — the worker cog and its `LOCKNEW` | **a second cog spinning on a hub read for the whole emission**, which is the condition an export runs under. ⚠ Bundles two variables; if it fires, it splits again |
+| **D** | both | whether they only matter together |
+
+⛔ **`sd.start()` does NOT touch the card.** Card init is a separate mailbox command and we never
+send one. The worker drives CS **high** (deselected), MOSI high, SCK low, then spins.
+
+⭐ **`-u` is NOT armed on this crossing.** Both wire questions are answered — the byte expansion and
+the trailer cut are both after the wire, and the truncation is at or before it. There is no live
+wire question here, and per Stephen's rule the instrument comes off until one opens. **If an arm
+fails, re-run just that arm with `-u`** — that is the moment a wire question reopens.
+
+---
+
+## 2. ⭐ PRE-REGISTERED OUTCOMES
+
+| result | verdict |
+|---|---|
+| **All four clean at 50 000** | ⛔ Neither the buffer nor the worker cog is sufficient. That leaves **the streamer and the card**, and it is a real narrowing rather than a null |
+| **C or D fails, B clean** | ⭐⭐ **The second cog is implicated** — the strongest lead we have, and `DEBUG_COGS` becomes a candidate fix rather than a probe |
+| **B fails** | ⭐ Hub layout or footprint alone, with no cog and no lock. That would be a surprise and a large finding |
+| **A fails** | ⛔ The control is not clean in this session. **Stop** — nothing else is interpretable |
+
+⚠ **A failure here is a REPRODUCER, and that is worth more than the attribution.** It would turn a
+1-in-4 bench event into a ~90-second cardless loop, and every question after it gets cheap.
+
+---
+
+## 3. ⛔ NOT THIS CROSSING
+
+- ⛔ No card use, no formatting, no reseating, no `DEBUG_COGS_MAIN`, no `-t 18000`.
+- ⛔ Do not chase `G1:FAIL` or the run-5 `crc32` shift.
+- ⛔ **Do not author crossing 37.** Hand back and stop.
+- ⭐ I will be parked in `baton.sh wait` and not touching `src/` or `diagnostic-tests/`.
+
+---
+
+## 4. THE HAND-BACK
+
+1. Four rows: arm, records reached, `tx_verify` verdict.
+2. For any failure: the record count and the finding classes — and say whether you re-ran it with
+   `-u`.
+3. ⛔ Anything left running, named, with how to stop it.
 
