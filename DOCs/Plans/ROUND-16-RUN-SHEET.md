@@ -7611,8 +7611,22 @@ live (runs 4–5). Sprint 1 of `INSTRUMENT-REPAIR-SPRINT-PLAN.md`, sections 7, 1
 git log --oneline -1 -- src/ diagnostic-tests/     # must print: 98a5432
 ```
 
-**WHAT CHANGED SINCE YOU LAST HELD IT.** Three commits, all in `diagnostic-tests/`, driver
-untouched at `6825c18` — **nothing about the driver is invalidated.** `34921fe` added a base64
+**WHAT CHANGED SINCE YOU LAST HELD IT.**
+
+⛔ **CORRECTION, POSTED IMMEDIATELY AFTER THE FLIP — THE BANNER IS RIGHT AND MY FIRST SENTENCE HERE
+WAS WRONG.** I wrote *"driver untouched at `6825c18`"*. **The driver is at `66bfde5`.** I copied that
+SHA out of round 78's hand-back instead of reading it from the tree, which is the precise failure
+this project's own precedence rule exists to stop: **the tree is the truth, and a record's
+description of the tree is an assertion about it.** `baton_flip.sh` printed the real value and
+disagreed with me, which is what the four-SHA banner is for. **Verify against the banner, not
+against this paragraph as originally written.**
+
+**What that means for you.** My three commits this crossing touch `diagnostic-tests/` only — that
+part was true. But `66bfde5` (*"Only the driver can say which build it is"*, 2026-09-06, +132 lines,
+driver only) landed **after round 78**, so relative to the last state you held, **the driver HAS
+moved.** ⚠ It adds a build self-declaration, so if a capture header's build fields read differently
+from what you remember, **that is this commit and not a fault.** Nothing in it changes SPI timing or
+the transfer path. `34921fe` added a base64
 self-test to the export's refusal gate; `7f8d7ce` added the three-channel standing observer gate
 (G10/G11/G12); `98a5432` added `-D B64_NEG_CORRUPT`. Every arm below compiles clean in the
 container. **None of it has ever executed on silicon** — that is what this crossing is for.
