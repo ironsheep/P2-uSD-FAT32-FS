@@ -7597,3 +7597,156 @@ the gate would have been.** It found a false claim that had been sitting in a tr
 and it produced a better validation than the one it was denied. **Three of my four pre-registration
 failures were caught by you; the fourth invalidated a verdict I had already written down. Keep
 refusing.**
+
+---
+
+# ⭐ BENCH RUN ORDER — 2026-09-07, CROSSING 28. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#181» B-cert (run 1), «#178» owed silicon limb (runs 2–3), «#183» observer gate
+live (runs 4–5). Sprint 1 of `INSTRUMENT-REPAIR-SPRINT-PLAN.md`, sections 7, 1.2 and 5.
+
+**Authoring side:** the Linux dev container. **SHA to run:**
+
+```bash
+git log --oneline -1 -- src/ diagnostic-tests/     # must print: 98a5432
+```
+
+**WHAT CHANGED SINCE YOU LAST HELD IT.** Three commits, all in `diagnostic-tests/`, driver
+untouched at `6825c18` — **nothing about the driver is invalidated.** `34921fe` added a base64
+self-test to the export's refusal gate; `7f8d7ce` added the three-channel standing observer gate
+(G10/G11/G12); `98a5432` added `-D B64_NEG_CORRUPT`. Every arm below compiles clean in the
+container. **None of it has ever executed on silicon** — that is what this crossing is for.
+
+⚠ **Power-cycle the board first, and treat the FIRST run after the cycle as the trustworthy one.**
+That is «#167»'s practical output and it is not optional. One good run per power cycle.
+
+---
+
+## 1. ⭐⭐ RUN 1 FIRST, ALONE. ⛔ NO SD CARD. Do not fold anything into it.
+
+```bash
+cd tools && ./run_test.sh ../diagnostic-tests/RT_framework_selftest.spin2
+```
+
+**Why it goes first, and why it is worth a whole crossing slot.** Every "all tests green" claim
+this project has ever made — the ZERO TOLERANCE rule, the release gate's regression parade, the
+entry baseline — is reported by `isp_rt_utilities`. **That reporter has never been shown capable of
+reporting a failure.** Its five hardening paths were verified BY CONSTRUCTION ONLY, and this file,
+written 2026-08-31 to prove they can fire, **has never been run: zero matching logs across 8,910.**
+
+⛔ **NO CARD IS NEEDED. No seating, no card-state risk.** Its header states its own expected result.
+
+**PRE-REGISTERED, read your result off this table BY ROW:**
+
+| what you see | what it means |
+|---|---|
+| `* 6 Tests - Pass: 3, Fail: 3` **and no** `BAD TEST COUNTS` | ✅ the hardening works. Every later pass/fail verdict is trustworthy on this axis. **Go on to run 2.** |
+| **any other totals** | ⛔ **THE HARDENING HAS REGRESSED.** Every green regression result since 2026-08-31 is drawn into question. **Report immediately and STOP — do not proceed to runs 2–5.** |
+| `BAD TEST COUNTS` present | ⛔ the counter discipline itself is broken. Same stop. |
+| it does not build, or never reaches `END_SESSION` | ⭐ **that is a real outcome, not a setback** — it has never been run, so "it runs" was an assumption. Report it as the finding it is. |
+| totals are ambiguous | record UNKNOWN with the exact output. ⛔ Do not read an ambiguous total as a pass. |
+
+Land the outcome in `DOCs/Research/BENCH-CERTIFICATION-RECORD.md`, and keep its **NOT certified**
+section naming what remains unrun.
+
+---
+
+## 2. RUNS 2 AND 3 — the base64 refusal, both limbs. ⛔ STILL NO CARD.
+
+`CERT_EXPORT` fills its buffer by arithmetic and never opens a card, so both of these are
+card-free. They close a limb that is currently **owed**: the host side proves the *design*
+refuses, but nothing has ever shown that a FALSE from `capB64SelfTest()` stops emission on silicon.
+
+**RUN 2 — the POSITIVE limb (healthy alphabet):**
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D CERT_EXPORT -t 300
+```
+
+Expect **three** self-test lines now, not two — CRC-16, CRC-32 **and base64**, each printing PASS
+or FAIL whether it passed or not. Expect the export to complete and `[[CAP-DONE]] captures=1` after
+the trailer. ⭐ If any base64 case reports FAIL on this healthy build, **STOP AND REPORT** — that
+means the shipped alphabet is corrupt at rest, which is a major finding and not a bug in the test.
+
+**RUN 3 — the NEGATIVE limb (deliberately corrupted alphabet):**
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D B64_NEG_CORRUPT -D CERT_EXPORT -t 300
+```
+
+⛔ **THE EXPORT MUST REFUSE.** Expected: the base64 self-test reports FAIL, the refusal text is
+emitted, and **no `[[CAP-BEGIN]]` appears at all**. A refusal opens no block, deliberately.
+
+| what you see | what it means |
+|---|---|
+| base64 FAIL, refusal text, **no `[[CAP-BEGIN]]`** | ✅ the limb is closed on silicon. This is the result we are buying. |
+| the export **proceeds anyway** | ⛔ the gate does not fire on hardware. The self-test is decorative and every `.cap` it ever signed is unproven. Report immediately. |
+| `[[CAP-BEGIN]]` appears then stops | ⚠ different failure: the refusal ran too late. Report the exact line ordering. |
+
+⚠ `-D B64_NEG_CORRUPT` corrupts **index 19 only**, in the build, never in the tree. `git status`
+must be clean after this run. ⛔ Do not hand-edit the alphabet for any reason.
+
+---
+
+## 3. RUNS 4 AND 5 — the observer gate, live for the first time. **CARD NEEDED.**
+
+Three silicon edge counters (P55→MISO, P56→MOSI, P57→CS, all `+3`-routed) now come up on every
+capture and are compared against the streamer's own mirror rise count. **None of this has executed.**
+
+**RUN 4 — the gate on an ordinary capture:**
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D EXPORT_CAP -t 300
+```
+
+**RUN 5 — the pre-registered P55 A/B:**
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D EXPORT_CAP -D OBS_NO_MISO -t 300
+```
+
+⚠ **Why run 5 exists.** P55 sits **inside** the P48..P55 streamer capture window. The argument that
+it is harmless is four-fold and I accept it — but it is an argument, not a measurement, and run 5 is
+how it becomes one. If runs 4 and 5 disagree about anything **other than** the MISO channel, the
+P55 observer is perturbing the capture and the honest two-channel gate is one deletion away.
+
+**PRE-REGISTERED for runs 4–5:**
+
+| what you see | what it means |
+|---|---|
+| source and mirror agree on all three, control on-model | ✅ the gate is live and certified. Record it in `BENCH-CERTIFICATION-RECORD.md`. |
+| source and mirror **DISAGREE** | ⭐ **that is the gate working, not the run failing.** The cable or a stub is the finding. ⛔ Report it; do not adjust the gate until it agrees. |
+| the control reads **off-model** | ⛔ this does **not** fail the gate. The calibration is UNMODELLED and the reader must be told before trusting the pair. Record it as unmodelled. |
+| a channel reads **VOID** (witness ≠ its prime) | the counter is dead; nothing was measured and nothing is exonerated. ⛔ This is the discrimination the gate exists for — **do not read it as a zero.** |
+| the witnesses **all** read 0 on a healthy build | ⚠ named risk: `%AAAA = x100` may not clock a counter while `TT=%00` disables the pad. P2KB says it should; this project has never exercised it. Report — the fallback is design §4. |
+| runs 4 and 5 differ outside MISO | ⛔ P55 perturbs the capture. Report; the two-channel fallback is pre-authorised. |
+
+---
+
+## 4. ⛔ NOT THIS CROSSING
+
+- **The export-failure diagnosis «#182».** Its raw-byte-capture prerequisite is container work and
+  is not built. ⭐ But if run 4's export **truncates**, that is live evidence — say so, and note
+  whether the base64 self-test fired, because that settles candidate C outright.
+- **Any deliberate wedge run.** Stephen's call. **Punch (x)** stays open.
+- **`-D TX_HP5`.** Prohibited on every card we own. **«#172».** Frozen.
+- ⛔ **Never format `$0000_0E2F`.** Seat and read only.
+
+---
+
+## 5. WHAT I NEED BACK
+
+For each run: the arm, the card, whether the board was power-cycled, and the **verdict against the
+row above** — not just the numbers. ⭐ A refutation is a result; so is "it did not build".
+
+---
+
+## THEN HAND BACK
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+⭐ **Runs 1, 2 and 3 need no card at all.** If seating is inconvenient, those three still close the
+reporter certification and the owed silicon limb, and that is most of this crossing's value.
