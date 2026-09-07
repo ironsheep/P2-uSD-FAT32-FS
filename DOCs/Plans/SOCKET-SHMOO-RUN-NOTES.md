@@ -31142,3 +31142,66 @@ used `pgrep -f 'baton.sh wait'`, which is the pattern the new rule warns about �
 checking shell's own command line. Those particular checks were sound because I read the full
 command lines back with `pgrep -fl` and saw wrapper + script, but the habit is the risky one and
 `ps … | grep shell-snapshots` is the check that cannot fool itself that way.
+
+## ⛔ CROSSING 30, EXPORT_CAP ATTEMPT 3 of 3 — **HUNG**. 05:09:47Z → 05:14:49Z.
+
+Plain `-D EXPORT_CAP`. Board cycled first, asserted: Stephen @ 05:09Z ("rdy"); first run after it.
+`tools/logs/SD_bus_capture_260906-231449.log`, 1 162 lines, ASCII. Exit 3.
+
+```
+23:09:58.835  [[CAP-D]] 0003C5 a2tLS0tLS0tLa2tra2tra…   <- the 966th data line of 2 390
+              [SYSTEM] Timeout expired
+```
+
+**Silence: 4 min 50.6 s.** `[[CAP-END]]` 0, `[[CAP-DONE]]` 0. **A sixth distinct death point.**
+
+| where the export died, every attempt on record | CAP-D emitted |
+|---|---|
+| crossing 28 run 5 (`+OBS_NO_MISO`) — mid byte-pair list | 0 |
+| round 78 att. 2 — mid-SEAM-CENSUS | 0 |
+| crossing 29 run 3 (`+OBS_NO_MISO`) | 11 |
+| round 78 att. 1 | 259 |
+| **crossing 30 att. 3** | **966** |
+| crossing 30 att. 2 | 1 701 |
+| crossing 28 run 4 ⭐ / crossing 30 att. 1 ⭐ | 2 390 (completed) |
+
+**Six hangs, six different points, spread across the entire range.** No two alike, on three
+different builds, over three separate sessions.
+
+## ⭐⭐⭐ THE CROSSING'S REAL RESULT: THE MEASUREMENT IS REPRODUCIBLE, ONLY THE EMISSION IS NOT
+
+All three post-fix captures — one completing, two hanging, three separate power cycles — report
+**byte-identical** observer numbers:
+
+```
+miso:3:3:1009:1009, mosi:18:18:601:601, cs:2:2:409:409, ctl:3:3:211:211
+```
+
+Extracted from all three logs and `sort -u`'d: **one distinct line.** And `G10/G11/G12 : PASS` in
+every one.
+
+⭐ **This cleanly separates the two faults that have been tangled together all campaign.** The
+*capture and its gate* are reproducible to the digit across power cycles and across runs that later
+die. The *export emission* is intermittent. They are not the same problem, and the observer gate's
+certification does not depend on fixing the export.
+
+⭐ **Consequence worth acting on:** a hung `EXPORT_CAP` run still delivers a complete gate verdict,
+because the gate block runs before the export. **For «#183» a hang costs nothing; only «#182» pays.**
+
+### The rate, on the only clean population
+
+| population | attempts | completions |
+|---|---|---|
+| **this build** (post-`pinl`) | **3** | **1** |
+| plain `EXPORT_CAP`, all builds | 6 | 2 |
+| whole family | 8 | 2 |
+
+**This build: 1 in 3.** ⚠ Three samples. Consistent with the pooled 2-in-8 but not distinguishable
+from it, and I am not claiming a change in rate from three runs. ⛔ **A completion is one sample,
+not a fix** — attempt 1 completing did not fix anything, as attempts 2 and 3 then demonstrated.
+
+**My adaptive fourth-attempt clause does not trigger:** it was conditioned on *all three* hanging,
+and attempt 1 completed. Three attempts is what I said I would spend and it is what I spent.
+
+**No wedge, no unplanned intervention.** The board took four cycles this crossing and answered every
+one; every hang cleared on the next cycle.
