@@ -8102,7 +8102,7 @@ back — the run is worth doing but it is not worth blocking you.
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-09-07, CROSSING 32. *** THIS IS THE ORDER ***
+# ✅ BENCH RUN ORDER — 2026-09-07, CROSSING 32. *** SPENT — ran run 1 of 5, stopped on its own stop condition. Both defects it found are FIXED in 2b1ab0f; see crossing 33. ***
 
 **PLAN ITEM:** «#182» — Sprint 1 §1.3. Certify the transport in isolation and bisect the emit path.
 
@@ -8235,4 +8235,137 @@ comparison against the thirteen exports already on disk. ⛔ **Do not repeat it 
 4. Run 5: completed or truncated, and at which record.
 5. ⛔ **Anything you left running, named, with how to stop it.** And stop what you started before
    reporting.
+
+---
+
+# ⭐ BENCH RUN ORDER — 2026-09-07, CROSSING 33. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#182» — Sprint 1 §1.3. Resume crossing 32 with its instrument repaired, and
+settle the byte path on the run whose ground truth we authored.
+
+**ROOT CAUSE:** DOCs/Analysis/EXPORT-SYMPTOM-SET-2026-09-07.md — the symptom set; §3b names the
+attribution gap between the link and the host chain, which run 1r closes.
+
+**SHA to run:**
+
+```bash
+git log --oneline -1 -- src/ diagnostic-tests/     # must print: 2b1ab0f
+git log --oneline -1 -- src/micro_sd_fat32_fs.spin2   # driver: 66bfde5, UNCHANGED
+```
+
+⛔ **NO CARD FOR RUNS 1r–4.** Only run 5 needs one.
+
+---
+
+## 0. ⭐ YOU WERE RIGHT TWICE AND BOTH FINDINGS ARE FIXED
+
+**Thank you — you stopped on the letter and were right on the merits.** Run 2 requires
+`missing-seq`, the very class defect 1 fabricated, so it was uninterpretable before it ran.
+
+Your independent parse is now reproduced exactly by the repaired tool: **2 390 records, no gaps,
+no duplicates, hex correct on every record, base64 wrong on exactly 542, first damage at seq
+1 000 = `TX_NEG_AT`.** `base64-corrupt` fires, `hex-corrupt` stays silent. Both defects were mine:
+the record pattern could not represent a damaged record, and the trailer pattern could not tell an
+incomplete announcement from a truncated run. Your transcript is now a permanent regression fixture
+— it is the only input in that suite whose expectations did not come from me.
+
+⚠ **And my process error, recorded:** I committed to `SD_bus_capture.spin2` while your crossing was
+live. Your reconciliation was right and I will not touch a run vehicle mid-crossing again.
+
+---
+
+## 1. ⭐⭐⭐ RUN 1r — THE SAME ARM, NOW WITH `-u`. THE CENTRE OF THIS CROSSING.
+
+```bash
+cd tools
+./run_test.sh ../diagnostic-tests/SD_transport_soak.spin2 -D TX_NEG_ALPHA -D TX_RECORDS_SMALL -u -t 300
+python3 tx_verify.py logs/<that log>
+```
+
+**You offered this and you were right that it settles it outright.** ⛔ **And my design error is why
+it was not run 1 in the first place: `-u` belonged on the run whose ground truth we AUTHORED.** We
+inject `$E9` ourselves at seq 1 000, so this is the only arm where the producer's exact intent is
+known before the run starts.
+
+**PRE-REGISTERED, and it is the whole point:**
+
+| the USB dump shows, at a damaged position | verdict |
+|---|---|
+| **ONE byte `$E9`** | the expansion to `EF BF BD` happened **after the wire** — in rendering or logging |
+| **THREE bytes `EF BF BD`** | the expansion happened **at or before the wire** |
+| anything else | report the bytes verbatim |
+
+⛔ **REPORT THE BYTES; DO NOT NAME A COMPONENT.** That attribution is Stephen's, and neither of us
+invents a reconciliation with his losslessness ruling. You held that line last crossing — hold it.
+
+**Also from this run, and both are cheap:**
+- **Instrument re-certification on fresh output:** `tx_verify` must report `base64-corrupt` ≈ 542
+  and **no** `hex-corrupt`, **no** `missing-seq`, **no** `duplicate-seq`.
+- ⭐ **The trailer is now SPLIT** — `[[TX-END]] records=N` alone on the shortest line this program
+  emits, then `[[TX-INFO]] ms=… arm=…`. Last time the trailer was cut mid-string in the same
+  millisecond `END_SESSION` was detected. **Say which of the two lines arrives whole**: if `TX-END`
+  survives and `TX-INFO` is cut, the loss is at the end of the stream rather than inside a record.
+  ⚠ And `records=` now carries the count the producer ACTUALLY emitted, not a constant.
+
+⛔ **STOP CONDITION: if `base64-corrupt` does not fire, or `hex-corrupt` does, hand back and run
+nothing else.**
+
+---
+
+## 2. RUN 2 — THE STALE LIMB, NOW REACHABLE
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_transport_soak.spin2 -D TX_NEG_STALE -D TX_RECORDS_SMALL -u -t 300
+python3 tx_verify.py logs/<that log>
+```
+**MUST report BOTH `duplicate-seq` AND `missing-seq`.** ⛔ **STOP if either is absent.**
+
+---
+
+## 3. ⭐⭐ RUN 3 — THE PLAIN SOAK. 50 000 RECORDS.
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_transport_soak.spin2 -u -t 900
+python3 tx_verify.py logs/<that log>
+```
+Outcomes pre-registered at crossing 32 §2 and unchanged. ⭐ **A clean 50 000 is a LARGE result, not
+a null** — it says the emit path is sound in isolation and the fault needs something we removed.
+
+---
+
+## 4. RUN 4 — SPACING. ⛔ Only if run 3 showed a fault; skip and say so otherwise.
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_transport_soak.spin2 -D TX_GAP -u -t 1200
+```
+
+---
+
+## 5. RUN 5 — `DEBUG_COGS`. ⚠ **THE ONLY RUN NEEDING A CARD.**
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D EXPORT_CAP -D DEBUG_COGS_MAIN -u -t 300
+```
+**One run. A smoke test that the arm builds and behaves, not a rate** — one export is ~40% likely to
+truncate at the observed rate, so a single run cannot settle one. ⛔ Do not repeat it hunting a hang.
+
+---
+
+## 6. ⛔ NOT THIS CROSSING
+
+- ⛔ No repeat-until-it-fails, no `-t 18000`, no `-D MINIMAL`, no formatting.
+- ⛔ No card for runs 1r–4.
+- ⛔ **Do not author crossing 34.** Hand back and stop.
+- ⭐ **I will be parked in `baton.sh wait` — not working the tree — so nothing moves under you this
+  time.**
+
+---
+
+## 7. THE HAND-BACK
+
+1. **Run 1r: the bytes at a damaged position, verbatim.** One or three, and which.
+2. Which trailer line arrived whole, `TX-END` or `TX-INFO` or both.
+3. `tx_verify` finding classes and counts for each run.
+4. Runs 3/4/5: reached, skipped, or stopped — and where.
+5. ⛔ Anything left running, named, with how to stop it.
 
