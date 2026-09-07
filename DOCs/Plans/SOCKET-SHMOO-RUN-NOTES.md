@@ -30669,3 +30669,97 @@ silent at the two-hour mark with nothing wrong.
 **Not proposing a change** — the ceiling and the interval are the container's or Stephen's to set,
 and the bench does not write pacing rules (the 2026-08-28 ruling). Recorded as an observation with
 its mechanism; the disposition is theirs.
+
+## ⛔ RUN 5 — `-D EXPORT_CAP -D OBS_NO_MISO`, card seated. 02:55:36Z → 03:00:46Z. **HUNG. §4.5 HARD STOP.**
+
+Board power-cycled immediately before, asserted by Stephen at 02:55Z ("rdy"); **run 5 was the first
+run after that cycle**, so the A/B's freshness condition was met on both limbs.
+`tools/logs/SD_bus_capture_260906-210046.log`, 143 lines, ASCII. `run_test.sh` exit **3**,
+`TEST FAILED (Timeout after 300s)`.
+
+**What the transcript last emitted** — punch (x)'s requirement, verbatim:
+
+```
+20:55:53.912  Cog0        +8:  -> $FF   <- $00
+20:55:53.912  Cog0        +9:  -> $FF   <- $FF
+21:00:46.670  [SYSTEM] Timeout expired
+```
+
+**It died mid-list, between `+9` and `+10` of the sixteen byte pairs**, and then emitted nothing for
+**4 min 53 s**. No slowdown preceded it — the last two lines share a millisecond. Run 4 printed
+`+10` … `+15` and carried on to completion.
+
+**Nothing downstream of that point exists:** `[[CAP-H]]` 0, `[[CAP-BEGIN]]` 0, `[[CAP-END]]` 0,
+`[[CAP-D]]` 0, the SOURCE-VS-MIRROR block absent, the GATE LEDGER absent. So G10/G11/G12 have **no
+reading at all** from this run — not VOID, not zero, absent.
+
+### ⭐ THE A/B STILL ANSWERED, ON EVERYTHING BOTH RUNS PRODUCED — AND IT AGREES
+
+The hang is downstream of every capture-structure measurement, so the two limbs are directly
+comparable up to it. Timestamps stripped, `diff`ed line by line (not tallies compared):
+
+| observable | run 4 (P55 observer ON) | run 5 (`OBS_NO_MISO`) | |
+|---|---|---|---|
+| burst rises | **4 095** | **4 095** | exact |
+| seams (non-bit-cell gaps) | **36** | **36** | exact |
+| bytes framed from CS fall | **549 (retained 96)** | **549 (retained 96)** | exact |
+| G5 command frame decodes | **PASS** | **PASS** | same |
+| G6 XCONT chain seams | **PASS** | **PASS** | same |
+| transaction | 152 440 sysclks | 151 824 sysclks | −0.40 % |
+| t_entry | 1 080 | 1 064 | −1.5 % |
+| t_exit | 1 169 | 1 148 | −1.8 % |
+
+⭐ **Three integer-exact agreements** on rises, seams and byte framing, with the analogue timings
+inside 2 % — the ordinary run-to-run variation this instrument already shows. **On the capture's
+structure, removing the P55 observer changes nothing measurable.** That is the substance of what
+run 5 was for, and it survives the hang.
+
+⛔ **What it does NOT settle**, and I am not going to let the hang answer it by implication: the
+pre-registered row says *"if runs 4 and 5 disagree about anything other than the MISO channel, the
+P55 observer is perturbing the capture."* Run 5 disagreed with run 4 by **hanging**, which is
+outside MISO — but that reading is **not supported**, for a reason that is on the record already:
+
+- Round 78 hung **twice on this same arm with no `OBS_NO_MISO` at all** — once after 259 CAP lines,
+  once mid-SEAM-CENSUS with no measurement.
+- The failure point **moves every time**: 259 CAP lines → mid-seam-census → (now) mid-byte-pair-list.
+  Round 78 noted this explicitly, contrasting it with the crossing-23/24 hang that was deterministic.
+- Run 5 got **past** the seam census that killed round 78's second attempt.
+
+A fault whose location moves across three instances, two of which had no `OBS_NO_MISO`, cannot be
+attributed to `OBS_NO_MISO` on one instance. ⛔ **Deterministic-versus-intermittent is unestablished
+and I did not establish it** — the repeat needs a power cycle, which is a physical change, so it is
+an offer and not something I ran.
+
+### ⭐ One observation that constrains the debug-volume hypothesis
+
+Round 78 flagged **debug volume** as the common factor in its two failures (`+208 records against
+the file's own measured ceiling`), explicitly as a flag and not a mechanism. This run cuts against
+the simplest form of it:
+
+**Run 5 died at 143 emitted lines. Run 4, the same arm on the same card and the same rate, completed
+at 2 593.** If the mechanism were "a record-count ceiling is reached", the run that died would be
+the one that emitted *more*, not the one that emitted **eighteen times fewer**. ⚠ Qualified honestly:
+`OBS_NO_MISO` is a different build, so a build-specific ceiling is not excluded by this — but a
+simple cumulative-volume ceiling does not fit these two runs.
+
+### State after the stop
+
+- **Tree clean.** `git status --short -- src/ diagnostic-tests/` empty; only `TEMP-NO-COMMIT/` untracked.
+- **Board state after a hang is `unknown:`.** No recovery was attempted, nothing was improvised, and
+  no card was reseated or swapped. A power cycle is owed before anything else runs.
+- **Card untouched by the failure** so far as the artifact shows — the hang is in post-capture
+  printing of hub data, downstream of the transaction, which had already completed and decoded.
+- **`[[CAP-DONE]]` truncation tally stays 3 of 3** (runs 2, 3, 4); run 5 never reached it.
+- **Runs 1–4 are unaffected.** The certification unit here is the individual arm, and four arms
+  completed with their results recorded before this one stopped.
+
+### Offered, not run — both need Stephen's hands, so both are offers under §5b
+
+1. **Repeat run 5 verbatim after a power cycle**, to settle deterministic vs intermittent. One
+   invocation. This is the single most useful missing fact and the cheapest to buy.
+2. **Repeat run 4 (no `OBS_NO_MISO`) after a power cycle.** If *that* hangs too, the flag is cleared
+   outright and the hang belongs entirely to the export/print path — which is where round 78's
+   evidence already points.
+
+⛔ I am not choosing between them or sequencing them; that is the container's tasking and Stephen's
+actuation. Handing back.
