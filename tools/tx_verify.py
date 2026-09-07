@@ -41,11 +41,38 @@ import re
 import sys
 
 PAYLOAD_BYTES = 24
+# *** THE FIELD PATTERNS ARE PERMISSIVE ON PURPOSE, AND THIS IS A BUG FIX. ***
+#
+# They used to be strict -- b64 as [A-Za-z0-9+/=]+ and hex as [0-9A-Fa-f]+ -- and that made
+# this tool STRUCTURALLY INCAPABLE of reporting the thing it exists to report. A record whose
+# base64 field carries a corrupted character does not match a class that excludes it, so the
+# whole line failed the pattern, was never counted, and its sequence number was then reported
+# as MISSING. base64-corrupt was unreachable by construction and missing-seq was manufactured.
+#
+# Found at the bench on 2026-09-07, crossing 32 run 1: the P2 passed both limbs perfectly --
+# 2_390 of 2_390 records, hex correct on every one, base64 wrong on exactly 542 and every one
+# of those bearing the substitution -- and this tool reported neither class. It is the
+# discovery-failure-renders-as-something-else defect, built into the detector written to catch
+# it.
+#
+# So the fields match any run of non-space, and the CHARACTER SET IS CHECKED EXPLICITLY below
+# where a violation can be named. A parser must be able to represent malformed input in order
+# to report it.
 RE_D = re.compile(
-    r"\[\[TX-D\]\]\s+(?P<seq>[0-9A-Fa-f]{6})\s+(?P<b64>[A-Za-z0-9+/=]+)\s+"
-    r"(?P<hex>[0-9A-Fa-f]+)\s+(?P<crc>[0-9A-Fa-f]{4})\s*$"
+    r"\[\[TX-D\]\]\s+(?P<seq>\S+)\s+(?P<b64>\S+)\s+(?P<hex>\S+)\s+(?P<crc>\S+)\s*$"
 )
-RE_END = re.compile(r"\[\[TX-END\]\]\s+records=(?P<n>\d+)\s+ms=(?P<ms>\d+)\s+arm=(?P<arm>\S+)")
+B64_OK = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
+HEX_OK = set("0123456789ABCDEFabcdef")
+# *** TWO PATTERNS, BECAUSE "NO TRAILER" AND "A TRAILER THAT ARRIVED INCOMPLETE" ARE
+# *** DIFFERENT FINDINGS AND THE STRICT ONE COLLAPSED THEM. ***
+# The strict pattern below wants all three fields. When the bench's run 1 emitted a trailer
+# that was CUT MID-STRING -- "[[TX-END]] records" and nothing more -- it matched nothing, and
+# a run that had emitted every one of its 2_390 records was reported as TRUNCATED. That is a
+# false verdict on the single most important question this tool answers.
+RE_END = re.compile(r"\[\[TX-END\]\]\s+records=(?P<n>\d+)")
+RE_END_ANY = re.compile(r"\[\[TX-END\]\]")
+# The expendable half, on its own line so the count above survives without it.
+RE_INFO = re.compile(r"\[\[TX-INFO\]\]\s+ms=(?P<ms>\d+)\s+arm=(?P<arm>\S+)")
 RE_H = re.compile(r"\[\[TX-H\]\]\s+records=(?P<n>\d+)")
 
 
@@ -69,10 +96,38 @@ def bound(seq, payload):
     return seq.to_bytes(4, "big") + payload
 
 
+def bad_chars(text, allowed):
+    """Offsets in `text` whose character is outside `allowed`. The evidence for a corrupt
+    field, and the thing the old strict patterns threw away by refusing to match."""
+    return [i for i, ch in enumerate(text) if ch not in allowed]
+
+
 def classify(seq, b64_text, hex_text, crc_said):
-    """Return a list of findings for one record. Empty list = the record verified."""
+    """Return a list of findings for one record. Empty list = the record verified.
+
+    *** THE CHARACTER-SET CHECK COMES FIRST AND NEITHER FIELD SHORT-CIRCUITS THE OTHER. ***
+    A record whose base64 is damaged must still have its HEX limb read, because the two
+    encodings together ARE the discriminator: base64 damaged with hex intact indicts the
+    alphabet, both damaged indicts the wire or the builder. Returning early on the first bad
+    field would throw away exactly the half that names the fault.
+    """
     out = []
     want = expected_payload(seq)
+
+    b64_bad = bad_chars(b64_text, B64_OK)
+    hex_bad = bad_chars(hex_text, HEX_OK)
+    if b64_bad:
+        out.append(("base64-corrupt",
+                    "%d character(s) outside the base64 alphabet, first at offset %d (%r)"
+                    % (len(b64_bad), b64_bad[0], b64_text[b64_bad[0]])))
+    if hex_bad:
+        out.append(("hex-corrupt",
+                    "%d character(s) outside the hex alphabet, first at offset %d (%r)"
+                    % (len(hex_bad), hex_bad[0], hex_text[hex_bad[0]])))
+    if b64_bad or hex_bad:
+        # Both limbs reported. Whichever survived is still checked below only if it can be
+        # decoded; a field with illegal characters cannot, and saying so twice adds nothing.
+        return out
 
     try:
         got_b64 = base64.b64decode(b64_text, validate=True)
@@ -140,6 +195,7 @@ def verify(path):
     seen = []
     declared = received = None
     arm = "unknown"
+    trailer_seen = False
 
     with open(path, "r", errors="replace") as handle:
         for raw in handle:
@@ -147,20 +203,44 @@ def verify(path):
             if match:
                 declared = int(match.group("n"))
                 continue
+            if RE_END_ANY.search(raw):
+                trailer_seen = True
             match = RE_END.search(raw)
             if match:
                 received = int(match.group("n"))
+                print("  producer trailer: records=%s (the count it ACTUALLY emitted)"
+                      % match.group("n"))
+                continue
+            match = RE_INFO.search(raw)
+            if match:
                 arm = match.group("arm")
-                print("  producer trailer: records=%s ms=%s arm=%s"
-                      % (match.group("n"), match.group("ms"), arm))
+                print("  producer info:    ms=%s arm=%s" % (match.group("ms"), arm))
                 continue
             match = RE_D.search(raw)
             if not match:
                 continue
-            seq = int(match.group("seq"), 16)
+            # *** THE SEQ AND CRC FIELDS ARE PARSED DEFENSIVELY. *** They can be damaged
+            # too, and a record whose sequence number is unreadable is a FINDING rather than
+            # a crash or a silent skip -- silently skipping it is what produced the phantom
+            # missing-seq this tool was just corrected for.
+            try:
+                seq = int(match.group("seq"), 16)
+            except ValueError:
+                findings["seq-field-corrupt"] += 1
+                detail.setdefault("seq-field-corrupt",
+                                  "a record's sequence field is not hex: %r" % match.group("seq"))
+                continue
+            try:
+                crc_said = int(match.group("crc"), 16)
+            except ValueError:
+                findings["crc-field-corrupt"] += 1
+                detail.setdefault("crc-field-corrupt",
+                                  "seq %06X: CRC field is not hex: %r" % (seq, match.group("crc")))
+                seen.append(seq)
+                continue
             seen.append(seq)
             for kind, why in classify(seq, match.group("b64"), match.group("hex"),
-                                      int(match.group("crc"), 16)):
+                                      crc_said):
                 findings[kind] += 1
                 detail.setdefault(kind, "seq %06X: %s" % (seq, why))
 
@@ -175,6 +255,14 @@ def verify(path):
     if declared is not None:
         print("  header declared: %d   %s" % (declared,
               "MATCHES" if declared == len(set(seen)) else "*** MISMATCH ***"))
+    if received is not None and received != len(seen):
+        # *** THE PRODUCER'S OWN COUNT AGAINST WHAT ARRIVED. *** This is the comparison the
+        # old trailer could never make, because it printed the compile-time constant and so
+        # agreed with the plan no matter what the run did.
+        findings["count-disagreement"] += 1
+        detail.setdefault("count-disagreement",
+                          "the producer says it emitted %d records; %d arrived"
+                          % (received, len(seen)))
     if dups:
         findings["duplicate-seq"] += len(dups)
         detail.setdefault("duplicate-seq", "seq %s emitted more than once" % ", ".join("%06X" % d for d in dups[:5]))
@@ -182,8 +270,19 @@ def verify(path):
         findings["missing-seq"] += len(gaps)
         detail.setdefault("missing-seq", "seq %s never arrived" % ", ".join("%06X" % g for g in gaps[:5]))
     if received is None:
-        findings["truncated"] += 1
-        detail.setdefault("truncated", "no [[TX-END]] -- the run stopped after %d records" % len(seen))
+        if trailer_seen:
+            # *** A TRAILER THAT ARRIVED INCOMPLETE IS NOT A TRUNCATED RUN. *** The producer
+            # reached its end and began announcing it; what was lost is the announcement. That
+            # is a finding about the LAST LINE, not about the run, and calling it "truncated"
+            # is a false verdict on the question this tool exists to answer.
+            findings["trailer-incomplete"] += 1
+            detail.setdefault("trailer-incomplete",
+                              "[[TX-END]] is present but its fields did not arrive intact; "
+                              "%d records were emitted and accounted for" % len(seen))
+        else:
+            findings["truncated"] += 1
+            detail.setdefault("truncated",
+                              "no [[TX-END]] at all -- the run stopped after %d records" % len(seen))
 
     print()
     if not findings:

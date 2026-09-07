@@ -104,9 +104,67 @@ def source_parity():
                                                   tv.crc16_ccitt_false(b"123456789")))
 
 
+def real_bench_log():
+    """The regression limb, and it is the reason this section exists.
+
+    *** ON 2026-09-07 THIS TOOL REPORTED A CLEAN PASS ON A RUN THAT PROVED BOTH ITS LIMBS. ***
+    Crossing 32 run 1: the P2 emitted all 2_390 records, hex correct on every one, base64
+    wrong on exactly 542 and every one of those bearing the substitution, first damage at
+    seq 1_000 = TX_NEG_AT exactly. tx_verify reported neither base64-corrupt nor hex-corrupt,
+    and the bench stopped the crossing on that.
+
+    Two defects did it. The record pattern demanded a base64 field made only of base64
+    characters, so a DAMAGED record matched nothing, was never counted, and its sequence was
+    reported MISSING -- base64-corrupt unreachable by construction, missing-seq manufactured.
+    And the trailer pattern demanded three fields, so a trailer cut mid-string made a complete
+    run read as TRUNCATED.
+
+    Synthetic fixtures did not catch either, because I built them with the same assumptions I
+    built the parser with. The real transcript is kept and checked here so that cannot recur:
+    it is the only input in this suite whose expectations came from OUTSIDE my own head --
+    the bench measured them independently, byte by byte, and disagreed with me.
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    log = os.path.join(os.path.dirname(here), "diagnostic-tests", "fixtures",
+                       "crossing32-run1-TX_NEG_ALPHA.log")
+    if not os.path.exists(log):
+        check("the crossing-32 run-1 fixture is present", False, "missing: %s" % log)
+        return
+
+    import io as _io
+    import contextlib
+    buf = _io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = tv.verify(log)
+    out = buf.getvalue()
+
+    # *** THE CHECKS READ THE FINDINGS BLOCK, NOT THE WHOLE OUTPUT. *** A plain substring test
+    # over everything printed also matches the explanatory footer, which names every class this
+    # tool can report -- so "duplicate-seq is absent" failed against prose that merely explains
+    # what duplicate-seq would mean. A detector must not be steerable by the text it inspects,
+    # and that rule applies to a test reading its own subject's output.
+    block = out.split("FINDINGS, by class:", 1)[1] if "FINDINGS, by class:" in out else ""
+    block = block.split("Read the CLASS", 1)[0]
+
+    check("the real bench log is a FINDING, not a pass", rc == 1)
+    check("base64-corrupt is REPORTED (it was unreachable by construction)",
+          "base64-corrupt" in block)
+    check("base64-corrupt count is 542, as the bench measured independently",
+          "base64-corrupt" in block and "542" in block)
+    check("hex-corrupt stays SILENT -- the asymmetry IS the discriminator",
+          "hex-corrupt" not in block)
+    check("no phantom missing-seq is manufactured", "missing-seq" not in block)
+    check("no phantom duplicate-seq", "duplicate-seq" not in block)
+    check("all 2_390 records are counted", "records seen: 2390" in out)
+    check("a cut trailer reads as trailer-incomplete, NOT truncated",
+          "trailer-incomplete" in block and "\n    truncated" not in block)
+
+
 def main():
     print("Transport-soak verifier certification\n")
     source_parity()
+    print()
+    real_bench_log()
     print()
 
     # --- the control, and it comes first -------------------------------------
