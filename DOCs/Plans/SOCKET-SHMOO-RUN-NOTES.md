@@ -31885,8 +31885,20 @@ run 5 is a read of sector 23130, as every capture in this campaign has been.
 
 ## 9. ⛔ WHAT I LEFT RUNNING
 
-**Nothing.** The baton **beat-daemon** exits by design when custody leaves and therefore stops at
-this flip. One bounded waiter I started (a 10 × 20 s loop on run 3's output artifact) I **stopped
+**Nothing now — but the claim needed checking and did not hold on its own timescale.**
+
+⚠ **CORRECTION, and it matters because I asserted it before observing it.** I wrote here and in the
+flip message that the **beat-daemon** "stops at this flip", on the strength of its documented
+behaviour. **I checked 24 s after the flip and it was STILL RUNNING** (PIDs 91681/91687), because it
+sleeps 60 s between beats and had not yet reached the wake where it notices custody left. I stopped
+it **explicitly by PID** and confirmed none remains.
+
+⭐ **THE DAEMON IS NOT WRONG — MY CLAIM WAS.** "Exits when custody leaves" is true, but it is true
+*at its next wake*, not at the instant of the flip. So there is a window of up to the heartbeat
+interval in which a flipped-away holder still has a beater alive, and a hand-back that says
+"stopped" inside that window is asserting something it has not measured. ⛔ RULE: after a flip,
+either **stop the beater explicitly** or **wait past one heartbeat interval and re-check** — never
+report it stopped on the strength of the design. One bounded waiter I started (a 10 × 20 s loop on run 3's output artifact) I **stopped
 explicitly** by PID rather than letting it expire — ⛔ and note it waited on the **artifact**, never
 on a process name, because `pgrep -f <name>` matches the waiting shell's own command line and can
 never go false. Orphan check clean.
