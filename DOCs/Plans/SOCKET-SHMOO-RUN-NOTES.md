@@ -31075,3 +31075,70 @@ changed materially three times since. The only population that is clean is the f
 **one sample**. Two more attempts follow.
 
 **No wedge, no hang, no unplanned intervention.**
+
+## ⛔ CROSSING 30, EXPORT_CAP ATTEMPT 2 of 3 — **HUNG**. 05:03:05Z → 05:08:07Z.
+
+Plain `-D EXPORT_CAP`. Board cycled first, asserted: Stephen @ 05:02Z ("rdy"); first run after it.
+`tools/logs/SD_bus_capture_260906-230807.log`, 1 898 lines, ASCII. Exit 3, timeout at 300 s.
+
+**Last thing emitted**, punch (x)'s requirement:
+
+```
+23:03:18.343  [[CAP-D]] 0006A4 X19fX19fX19f…      <- the 1 701st data line of 2 390
+23:08:07.544  [SYSTEM] Timeout expired
+```
+
+**Silence: 4 min 49.2 s.** `[[CAP-H]]` present, **`[[CAP-END]]` 0, `[[CAP-DONE]]` 0** — it died
+during data emission, 71 % of the way through the export.
+
+### ⭐ A FIFTH DISTINCT DEATH POINT, AND THEY REMAIN ALL DIFFERENT
+
+| # | build | where it died | CAP-D emitted |
+|---|---|---|---|
+| round 78 att. 1 | plain | after 259 CAP lines, then one corrupted line | 259 |
+| round 78 att. 2 | plain | mid-SEAM-CENSUS | 0 |
+| crossing 28 run 5 | `+OBS_NO_MISO` | mid byte-pair list, between +9 and +10 | 0 |
+| crossing 29 run 3 | `+OBS_NO_MISO` | after the 11th CAP-D | 11 |
+| **crossing 30 att. 2** | plain, post-fix | **after the 1 701st CAP-D** | **1 701** |
+| crossing 28 run 4 | plain | ⭐ completed | 2 390 |
+| crossing 30 att. 1 | plain, post-fix | ⭐ completed | 2 390 |
+
+**Five hangs, five different points, spread from 0 to 1 701 lines. No two alike.** That is now a
+strong signature and it argues against any single deterministic cause. ⚠ It also rules nothing in:
+a moving death point is consistent with many mechanisms and identifies none of them.
+
+### ⭐⭐ THE GATE REPORTED ANYWAY — SO THE WITNESS FIX IS 2 FOR 2 ON CAPTURES
+
+```
+G10 src-vs-mir MISO   : PASS
+G11 src-vs-mir MOSI   : PASS
+G12 src-vs-mir CS     : PASS
+```
+
+The observer-gate block runs **before** the export, so a run that hangs during data emission still
+delivers a full gate verdict. **Both post-fix captures passed all three channels.** The witness
+repair therefore does not depend on the export completing, and its evidence is not hostage to the
+intermittent fault. ⭐ Worth stating plainly because it changes what future hangs cost: a hung
+`EXPORT_CAP` run is **not** a wasted power cycle for «#183» purposes, only for «#182».
+
+### The rate, updated, and still not pooled
+
+| population | attempts | completions |
+|---|---|---|
+| **this build** (post-`pinl`) | **2** | **1** |
+| plain `EXPORT_CAP`, all builds | 5 | 2 |
+| whole family | 7 | 2 |
+
+⚠ Still declining to quote the pooled figure as *the* rate — round 78 predates three material build
+changes. **This build: 1 of 2.** One attempt remains; my adaptive fourth-attempt clause does not
+trigger, since it was conditioned on all three hanging and one has completed.
+
+### Orphan check — CLAUDE.md P2, run because the doctrine landed mid-crossing
+
+`ps -eo pid,etime,args | grep shell-snapshots`: **one job, and it is declared** — the baton
+beat-daemon (pids 55346/55352, 13:50 elapsed), which is the beater this side is required to run
+while holding custody. **No orphans.** ⚠ Noting for my own discipline: my earlier liveness checks
+used `pgrep -f 'baton.sh wait'`, which is the pattern the new rule warns about — it can match the
+checking shell's own command line. Those particular checks were sound because I read the full
+command lines back with `pgrep -fl` and saw wrapper + script, but the habit is the risky one and
+`ps … | grep shell-snapshots` is the check that cannot fool itself that way.
