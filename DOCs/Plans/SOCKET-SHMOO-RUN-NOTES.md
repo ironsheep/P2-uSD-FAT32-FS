@@ -30763,3 +30763,85 @@ simple cumulative-volume ceiling does not fit these two runs.
 
 ⛔ I am not choosing between them or sequencing them; that is the container's tasking and Stephen's
 actuation. Handing back.
+
+---
+
+# SESSION 146 / CROSSING 29 — run 1, the witness calibration. BENCH (macOS host).
+
+**Side: the EXECUTING agent (bench).** Baton taken 2026-09-07T03:15:50Z. SHA `3c52ae6` verified
+against the tree before running; driver `66bfde5` unchanged; scoped status clean.
+
+Board power-cycled first — the one owed after run 5's hang. asserted: Stephen @ 04:02Z ("rdy").
+**Run 1 launched 30 s later and is the first run after that cycle.** No card; none needed.
+`tools/logs/SD_bus_capture_260906-220252.log`, 84 lines, ASCII. Completed in 6 s, exit 0.
+
+## ⭐⭐ THE SWEEP, ALL EIGHT VALUES, BOTH ORDERINGS — VERBATIM
+
+```
+n=1      A(DIRH,WYPIN)=2      delta 1    B(WYPIN,DIRH)=2      delta 1
+n=2      A(DIRH,WYPIN)=3      delta 1    B(WYPIN,DIRH)=3      delta 1
+n=3      A(DIRH,WYPIN)=4      delta 1    B(WYPIN,DIRH)=4      delta 1
+n=10     A(DIRH,WYPIN)=11     delta 1    B(WYPIN,DIRH)=11     delta 1
+n=211    A(DIRH,WYPIN)=212    delta 1    B(WYPIN,DIRH)=212    delta 1
+n=409    A(DIRH,WYPIN)=410    delta 1    B(WYPIN,DIRH)=410    delta 1
+n=601    A(DIRH,WYPIN)=602    delta 1    B(WYPIN,DIRH)=602    delta 1
+n=1_009  A(DIRH,WYPIN)=1_010  delta 1    B(WYPIN,DIRH)=1_010  delta 1
+```
+
+### What is settled, and it is a lot
+
+1. ⛔ **THE ENABLE ORDER IS NOT THE CAUSE.** A and B are **identical at every one of the eight
+   values**. That is the sheet's "most likely outcome and the cheapest" — the one-line swap in
+   `witnessOne()` — and it is **refuted**. Swapping `DIRH`/`WYPIN` would change nothing.
+2. ⭐ **IT REPRODUCES OFF-CAPTURE, EXACTLY.** The sweep values were chosen as crossing 28's four
+   witness primes, and the counts come back as the *same four numbers I reported from the capture*:
+   211→**212**, 409→**410**, 601→**602**, 1009→**1010**. The capture-time reading and the
+   card-free bench reading are the same phenomenon. **The arm is the right probe** — that is the
+   "both deltas 0" row refuted too.
+3. **The delta is FLAT, not growing** — 1 at n=1 and 1 at n=1009. A constant offset, so it is a
+   genuine off-by-one and *not* the "wrong shape, design §4 needs rework" row.
+4. **It is present at n=1** (count 2 for one injection), which is why the small values were put in
+   the sweep. An enable-boundary effect is exactly what shows up there.
+
+### ⛔⛔ BUT THE SIGN DOES NOT MATCH THE REGISTERED TABLE, AND I AM NOT QUIETLY RECONCILING IT
+
+The arm prints `delta 1` — **counted = injected + 1**, one edge too MANY. Every magnitude row in
+the arm's own registered rules is written **negative**:
+
+```
+  A delta -1 and B delta 0  -> the ENABLE ORDER is the cause.
+  BOTH -1, flat in n        -> the enable is innocent; one edge is LOST in the injection loop's
+                               own boundary.
+```
+
+**Taken literally, no row fires**: the observed delta is `+1`, and no row names a positive flat
+delta. Two readings and the choice is the container's, not mine:
+
+- **(a) sign-convention slip in the prose.** The rules were written as *injected − counted* (or as
+  "the witness reads one short") while the code prints *counted − injected*. Under (a) the result
+  is row 2 with its wording inverted: the enable is innocent and the injection loop's boundary
+  contributes one **extra** edge rather than losing one.
+- **(b) literal reading.** None of the four registered outcomes occurred, and the table needs a
+  fifth row before this run can be scored against it.
+
+⚠ **The distinction is not cosmetic and it changes what to go looking for.** "One edge is LOST"
+sends you hunting for a missed count; the measurement says one edge is **GAINED**, which sends you
+to whatever *generates* an edge at enable time. Those are opposite searches. ⛔ I have changed
+nothing, and per the order the observer gate stays untouched until the calibration says what to fix.
+
+⭐ Consistency check that supports (a) being a wording slip rather than a measurement problem: the
+arm's data is internally coherent across three orders of magnitude, and it agrees to the digit with
+an independent measurement taken on a different arm, on a different day, with a card in the socket.
+
+### Two things run 1 does NOT tell us, said so they are not read into it
+
+- **The `[[CAP-DONE]]` drain fix is UNEXERCISED here.** This arm emits no `[[CAP-DONE]]` (no
+  capture, `cardOpened=0`), so its final line is `END_SESSION` itself, displayed cut as `END_SES`
+  because the terminal matches the marker mid-line and shuts down. ⚠ That is ordinary terminal
+  behaviour and **not** the crossing-28 defect, which cut a *different* line that preceded
+  `END_SESSION`. **Run 3 is what tests the fix.**
+- **G5, G6, G10, G11 and G12 all read `NOT-TESTED -- never ran`** on this arm, correctly: it
+  captures nothing. Not a regression from run 4's `G5:PASS, G6:PASS`.
+
+**No wedge, no hang, no unplanned intervention.** The board came back cleanly from run 5's hang on
+one power cycle.
