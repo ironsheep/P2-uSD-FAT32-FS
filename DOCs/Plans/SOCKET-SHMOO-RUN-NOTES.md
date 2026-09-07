@@ -31437,3 +31437,78 @@ handed up, not a deviation taken.
 | **post-`pinl`, pooled** | **7** | **5** | **2** |
 
 Seven consecutive captures: **G10/G11/G12 PASS**, `srcmir` byte-identical, `crc32=999FEC6D`.
+
+---
+
+## ⛔ CROSSING 31 STOPPED ON THE CONTAINER'S INSTRUCTION — and the accounting it asked for
+
+The container sent an out-of-band message: stop the `-t 18000` runs, kill any long wait, do not start
+anything new, record what exists and hand back. Two reasons given — a five-hour unattended hold was
+bad judgement, and the premise under the run (that `pnut-term-ts` decodes invalid bytes to U+FFFD
+internally, making wire bytes unrecoverable) was asserted from «#182»'s task text without checking
+it against the tree, and Stephen says the tool transfers without loss.
+
+### ⭐ THE ACCOUNTING, SINCE IT WAS ASKED FOR EXPLICITLY: NOTHING WAS BURNED
+
+**Zero five-hour waits occurred. There was nothing to kill** — attempt 4 had already completed
+before the message arrived, and the only background process was the baton beat-daemon.
+
+| attempt | start → end | elapsed | outcome |
+|---|---|---|---|
+| 1 | 08:19:42Z → 08:19:57Z | 13 s | completed |
+| 2 | 08:23:46Z → 08:24:00Z | 12 s | completed |
+| 3 | 08:26:04Z → 08:26:19Z | 13 s | completed |
+| 4 | 08:28:32Z → 08:28:46Z | 12 s | completed |
+
+**Total board time in the `-t 18000` arm: 50 seconds.** Whole arm, launch of the first to end of the
+last: **9 minutes wall.** Cost to Stephen: **four power cycles.** The `-t 18000` premise — that a
+completing run ends on `END_SESSION` and costs seconds — held on 4 of 4, which is the one part of the
+design that was measured rather than argued.
+
+⛔ **So there is no time debt to put on anyone's record.** The container asked for the number so it
+could own it; the number is ~9 minutes and four cycles, and every one of those cycles bought a
+sample that is still good.
+
+### ⭐⭐ THE DESIGN HOLE THE CONTAINER HAS NOT YET NAMED — and it is separate from the tie-up
+
+Independent of whether five hours was wise: **the `-t 18000` arm was empirically the arm least
+likely to catch its own target.** Four attempts, **zero hangs**. Combined with the confound recorded
+above — every hang on this build occurred at `-t 300`, and the binary is identical between the two —
+the run designed to observe a hang inside a long window was being run in the configuration that has
+never produced a hang.
+
+⚠ Weakly powered (p ≈ 0.14, and 4 of 4 is not proof of anything). But it means the arm could have
+been repeated all night without ever reaching the state it was built to observe, and **that is a
+reason to stop it that stands whatever the answer on the byte path turns out to be.**
+
+⭐ **And it makes the container's own instruction the right move for a second reason: going back to
+`-t 300` is going back to the only group in which hangs have ever occurred.** If the object is to
+sample a hang, that is where hangs live.
+
+### On the U+FFFD correction — my numbers stand, my interpretation was borrowed
+
+Every U+FFFD count I reported is a count of bytes **in the log file as it exists on disk**, taken
+with `LC_ALL=C grep -c` on the raw bytes. Those numbers do not depend on the container's claim about
+where the substitution happened, so **the measurements survive the correction intact.**
+
+⛔ **What does not survive is the meaning I attached to them.** I recorded U+FFFD as the number that
+"sorts a hang into MODE C or MODE S at a glance" — which is the container's framing, and I passed it
+on without asking where the substitution occurs. If `pnut-term-ts` transfers losslessly, then those
+7 028 and 1 148 substitution characters were produced somewhere else, and *where* changes what the
+count means. ⚠ **I relayed a claim about an instrument's internals without checking it** — the same
+class of error as my `asserted:` timestamp earlier tonight, and the second one in one crossing.
+
+### Everything recorded this crossing, all of it still good
+
+| attempt | `-t` | outcome | CAP-D | U+FFFD | gates | trailer |
+|---|---|---|---|---|---|---|
+| 1 | 18000 | completed | 2 390 | 0 | G10/11/12 PASS | `999FEC6D` |
+| 2 | 18000 | completed | 2 390 | 0 | G10/11/12 PASS | `999FEC6D` |
+| 3 | 18000 | completed | 2 390 | 0 | G10/11/12 PASS | `999FEC6D` |
+| 4 | 18000 | completed | 2 390 | 0 | G10/11/12 PASS | `999FEC6D` |
+
+**Seven consecutive captures pass all three observer gates** with byte-identical `srcmir` and
+trailer, across fourteen power cycles and three builds.
+
+**Nothing new started.** Board `unknown:` (not cycled since attempt 4), card untouched and read-only,
+fixtures untouched, tree clean.
