@@ -31818,7 +31818,7 @@ class as the session-146 asserted-timestamp error, so it is logged rather than q
 ## 7. RUN 5 — `SD_bus_capture -D EXPORT_CAP -D DEBUG_COGS_MAIN -u -t 300`. ⚠ **CARD RUN. COMPLETED — AND ONE STABLE VALUE MOVED.**
 
 Ran 15:26:07 → 15:26:13 local, **6 s**, exit 0.
-`tools/logs/SD_bus_capture_260907-152613.log` (453 399 B); dump `usb-traffic_260907-152540.log`.
+`tools/logs/SD_bus_capture_260907-152613.log` (453 399 B); dump `diagnostic-tests/logs/usb-traffic_260907-152600.log` (⚠ corrected — I first wrote `152540`, a path I had not listed).
 
 **⭐ CARD IDENTITY VERIFIED FROM THE ARTIFACT, NOT FROM THE RECORD:** `[[CAP-H]] … sector=23130
 psn=33549024` = **`$3354_9024`, the Lexar red** — the card the rig record `asserted:`. So the
