@@ -129,6 +129,45 @@ echo "  roster    : $sha_roster"
 # flip refused a sheet that was correctly filled in. Documenting the rule inside the
 # document the rule parses is not a mistake anyone will stop making, so the anchor is
 # narrowed instead: a Markdown heading (a line starting with #) carries it, prose cannot.
+# Echo the first token of $1 that resolves to a file in the tree, or nothing.
+# Tokens are stripped of backticks and quotes and of trailing punctuation, then cut at
+# the first ':' or '#', so "path.md:12" and "path.md#sec" still resolve. Only tokens
+# containing '/' are considered -- a bare word is prose, not a citation.
+cited_file_of() {
+    for TOK in $1; do
+        CAND="$(printf '%s' "$TOK" | tr -d '`"'"'"'' | sed -e 's/[,;)]*$//' -e 's/[:#].*$//')"
+        case "$CAND" in
+            */*)
+                if [ -e "$GIT_TOPLEVEL/$CAND" ] || [ -e "$CAND" ]; then
+                    printf '%s' "$CAND"
+                    return 0
+                fi
+                ;;
+        esac
+    done
+}
+
+# *** AND THE CITATION FINDER PROVES ITSELF BEFORE IT IS BELIEVED -- BOTH WAYS. ***
+# check_plan_progress.sh's SELFTEST_BODY is the model, and the reason is the same: a
+# finder that can never find anything and a line that genuinely cites nothing PRINT THE
+# SAME REFUSAL. Positive limb alone is not enough either -- a finder that returned its
+# first token unconditionally would pass it and accept every prose line ever written.
+# So both are measured, on every flip, and a miss REFUSES rather than waving the
+# crossing through or blocking every crossing forever.
+_ST_POS="see $(basename "$0") in tools/baton_flip.sh sec 4"
+if [ -z "$(cited_file_of "$_ST_POS")" ]; then
+    echo "REFUSING TO FLIP -- the ROOT CAUSE citation finder cannot find a file it" >&2
+    echo "  was handed. Every crossing would read as citing nothing, and the flip" >&2
+    echo "  would be blocked for a reason that is ours, not the sheet's." >&2
+    exit 1
+fi
+if [ -n "$(cited_file_of "DOCs/Analysis/no-such-file-exists-here.md and some prose")" ]; then
+    echo "REFUSING TO FLIP -- the ROOT CAUSE citation finder accepted a path that" >&2
+    echo "  does NOT exist. The check would then certify prose as an artifact, which" >&2
+    echo "  is the entire thing it was built to stop." >&2
+    exit 1
+fi
+
 SHEET_LIVE_MARK='THIS IS THE ORDER'
 if [ -f "$SHEET_FOR_PLAN" ]; then
     LIVE_FROM="$(grep -n "^#.*$SHEET_LIVE_MARK" "$SHEET_FOR_PLAN" | tail -1 | cut -d: -f1)" || true
@@ -164,6 +203,101 @@ if [ -f "$SHEET_FOR_PLAN" ]; then
         exit 1
     fi
     printf 'plan item  : %s\n' "$(printf '%s' "$PLAN_LINE" | sed 's/^\**PLAN ITEM:\**[[:space:]]*//')"
+
+    # --- FOURTH LOCAL PRECONDITION: a symptom must reach a named root cause first ---
+    #
+    # ⛔ NAMING A PLAN ITEM IS NOT SERVING IT. The precondition above demands a label
+    # and certifies a label. On 2026-09-07 four consecutive crossings named a plan item,
+    # ALL FOUR PASSED, and all four drifted off the task's own stated method -- each
+    # designed from the PREVIOUS HAND-BACK rather than from the task. The last of them
+    # was a five-hour sampling arm. The root cause was then found from logs that had
+    # been sitting on disk since 09-03, with no bench time at all. Stephen, that night:
+    # "every decision should be based on plan or task at hand, symptoms should be taken
+    # to root cause before bench work is committed." Doctrine: CLAUDE.md P4. Full
+    # account: DOCs/Analysis/METHOD-DRIFT-EXPORT-DIAGNOSIS-2026-09-07.md.
+    #
+    # ⭐ THE DISTINCTION IS THE PRODUCT, NOT THE CONFIDENCE. A run that extracts a NAMED
+    # QUANTITY is measurement and always passes -- a calibration, a discriminating
+    # observation a candidate's own test calls for, a limb of the plan. A run that
+    # repeats hoping a fault appears has no product. That is why this blocks
+    # debugging-by-bench without touching a measurement campaign.
+    #
+    # ⭐⭐ AND THIS ONE IS SATISFIED BY AN ARTIFACT, NOT A SENTENCE -- which is the whole
+    # reason it can bite where the plan-item check could not. A prose field is steerable
+    # by whoever writes it; "I root-caused it" costs one line and proves nothing. So a
+    # ROOT CAUSE line that is not an explicit n/a MUST NAME A FILE THAT EXISTS IN THE
+    # TREE. You cannot cite an analysis you have not written.
+    #
+    # ⛔ IT REFUSES ON SILENCE, NEVER ON THE ANSWER -- same shape as PLAN ITEM above, and
+    # for the same reason: an idle bench costs more than an imperfect answer. A
+    # measurement run says so and flips:
+    #   ROOT CAUSE: n/a -- measurement run, product is the eight hp values of the sweep
+    # The reason after "n/a" is MANDATORY. An unanswered question is how four crossings
+    # went by.
+    #
+    # ⚠ WHAT THIS CHECK IS ENTITLED TO CLAIM, and it is deliberately narrower than its
+    # name (the defect class tools/check_plan_progress.sh was caught committing): it
+    # verifies that the live block ANSWERED the question, and that a cited analysis
+    # EXISTS. It cannot read that analysis and cannot judge whether the cause named in
+    # it is correct or whether this crossing actually tests it. It raises the floor from
+    # "a sentence" to "a committed, reviewable artifact". It does not close the hole.
+    ROOT_LINE="$(sed -n "${LIVE_FROM},\$p" "$SHEET_FOR_PLAN" | grep -E '^\*?\*?ROOT CAUSE:' | tail -1)" || true
+    if [ -z "$ROOT_LINE" ]; then
+        echo "" >&2
+        echo "REFUSING TO FLIP -- the LIVE run-order block names no ROOT CAUSE." >&2
+        echo "" >&2
+        echo "  Searched from line $LIVE_FROM (the last such HEADING) to the end of the sheet." >&2
+        echo "" >&2
+        echo "  If this crossing investigates a SYMPTOM, take it to a named root cause" >&2
+        echo "  FIRST and cite the analysis -- a committed file, written before the flip:" >&2
+        echo "    ROOT CAUSE: DOCs/Analysis/EXPORT-HANG-FAILURE-SHAPE-2026-09-07.md sec 5" >&2
+        echo "" >&2
+        echo "  If it is a MEASUREMENT run, say so and name what it produces:" >&2
+        echo "    ROOT CAUSE: n/a -- measurement run, product is <the named quantity>" >&2
+        echo "" >&2
+        echo "  A run whose product is 'maybe a failure' is SAMPLING, not measurement." >&2
+        echo "  Four crossings named a plan item, passed the check above, and sampled." >&2
+        exit 1
+    fi
+    ROOT_TEXT="$(printf '%s' "$ROOT_LINE" | sed 's/^\**ROOT CAUSE:\**[[:space:]]*//')"
+    case "$ROOT_TEXT" in
+        n/a*|N/A*|none*|None*)
+            # The escape is legitimate, but it is not a free pass: an n/a with no
+            # reason is the same unanswered question in a different costume.
+            REASON="$(printf '%s' "$ROOT_TEXT" | sed -e 's/^[nN]\/[aA]//' -e 's/^[nN]one//' -e 's/^[[:space:]]*--*[[:space:]]*//')"
+            if [ -z "$REASON" ]; then
+                echo "" >&2
+                echo "REFUSING TO FLIP -- ROOT CAUSE says n/a and gives no reason." >&2
+                echo "" >&2
+                echo "  Write what this run PRODUCES, so 'no root cause needed' is a claim" >&2
+                echo "  somebody can disagree with rather than a way past the question:" >&2
+                echo "    ROOT CAUSE: n/a -- measurement run, product is <the named quantity>" >&2
+                exit 1
+            fi
+            ;;
+        *)
+            # ⭐ THE ARTIFACT CHECK. Every whitespace-separated token is stripped of
+            # backticks, quotes and trailing punctuation, then cut at the first ':' or
+            # '#' so "path.md:12" and "path.md#sec" still resolve. If none of them is a
+            # file that exists, the citation is prose and the flip refuses.
+            FOUND="$(cited_file_of "$ROOT_TEXT")"
+            if [ -z "$FOUND" ]; then
+                echo "" >&2
+                echo "REFUSING TO FLIP -- ROOT CAUSE cites no analysis that EXISTS." >&2
+                echo "" >&2
+                echo "  It reads: $ROOT_TEXT" >&2
+                echo "" >&2
+                echo "  No token on that line resolves to a file in the tree. That is the" >&2
+                echo "  whole point of this check: a prose field is steerable by whoever" >&2
+                echo "  writes it, and 'I root-caused it' costs one line and proves nothing." >&2
+                echo "  Cite the committed analysis, or declare a measurement run:" >&2
+                echo "    ROOT CAUSE: DOCs/Analysis/<file>.md sec N" >&2
+                echo "    ROOT CAUSE: n/a -- measurement run, product is <the named quantity>" >&2
+                exit 1
+            fi
+            ;;
+    esac
+    printf 'root cause : %s\n' "$ROOT_TEXT"
 fi
 
 # Central owns the decision. It re-checks clean+staged and execs `baton.sh hold`;
