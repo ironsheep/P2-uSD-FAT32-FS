@@ -31366,3 +31366,74 @@ The observer gate and the export content are stable across thirteen power cycles
 The only unstable thing in this whole arm is whether the emission finishes.
 
 **The crossing's question still needs a hang** and three attempts have not produced one.
+
+## ATTEMPT 4 (`-t 18000`) — **COMPLETED**. Run 08:28:32Z → 08:28:46Z, 12 s.
+
+Board cycled first, asserted: Stephen @ ~08:28Z (his reply time). 2 390 of 2 390, **U+FFFD 0**,
+`crc32=999FEC6D`, `[[CAP-DONE]]` whole, **G10/G11/G12 PASS**.
+`tools/logs/SD_bus_capture_260907-022846.log`.
+
+---
+
+## ⭐⭐⭐ A CONFOUND IN THE POOLED RATE, FOUND BY TYPING THE COMMANDS
+
+Four completions in a row prompted me to ask what differs between the two groups being pooled as
+"the post-`pinl` build". It is not nothing:
+
+| group | command | attempts | completions | hangs |
+|---|---|---|---|---|
+| crossing 30 | `-D EXPORT_CAP **-t 300**` | 3 | **1** | **2** |
+| crossing 31 | `-D EXPORT_CAP **-t 18000**` | 4 | **4** | **0** |
+
+**Every hang on this build happened at `-t 300`. Every run at `-t 18000` has completed.**
+
+### ⛔ AND THE BINARY IS IDENTICAL BETWEEN THEM — VERIFIED IN THE SOURCE, NOT ASSUMED
+
+`tools/run_test.sh` uses `TIMEOUT_SECS` in exactly one functional place, line 337:
+
+```
+pnut-term-ts --headless -r "$BIN_FILE" --end-marker --timeout "$TIMEOUT_SECS"
+```
+
+It does **not** appear in `COMPILE_CMD` (line 299). **`-t` never reaches `pnut-ts`, so the P2 binary
+is byte-identical between the two groups.** The only difference is a number handed to the host-side
+reader.
+
+### Why that matters more than the split itself
+
+⭐ **`-t` is a host-side parameter that cannot reach the producer.** So if the completion rate
+genuinely depends on it, **the fault cannot be in the P2's emission** — it would have to be in
+`pnut-term-ts`'s read loop, its buffering, or its scheduling. That is a discriminator between
+"producer stalls" and "reader stops reading", and this campaign has been assuming the former.
+
+⚠⚠ **AND IT IS NOT EVIDENCE YET. Fisher's exact on 1/3 versus 4/4 gives p ≈ 0.14 one-sided** — the
+split is entirely consistent with chance at a ~60% base rate. ⛔ **I am not claiming the timeout
+matters.** I am claiming something narrower and, I think, more useful: **the two groups being pooled
+into one rate differ in an uncontrolled parameter, and nobody has checked whether it matters.**
+
+### The cheap test, and it costs no bench time at all
+
+The container's dataset is thirteen attempts already on disk. **Re-tabulate completion rate by the
+`-t` value each attempt used** — the value is in every transcript's `Timeout: Ns` line and in
+`run_test.sh`'s own banner. If the historical attempts are mostly `-t 300` and mostly hangs, this
+confound is doing real work in the 8-of-13 figure and the memoryless fit inherits it. If they are
+mixed and the rate is flat across `-t`, the confound dies for free and the pooled rate stands.
+
+⭐ **That is a container-side analysis of artifacts that already exist, exactly like the one that
+produced the memoryless model.** No power cycles, no board time, no seating. It should happen before
+more bench samples are spent, because if `-t` matters then every `-t 300` sample is measuring a
+different thing from every `-t 18000` sample and pooling them is what is hiding the answer.
+
+⛔ **I am not proposing to change what I run.** The order says plain `-D EXPORT_CAP -t 18000`,
+repeat until one hangs, and that is what I will keep doing until told otherwise. This is a finding
+handed up, not a deviation taken.
+
+### Running tally
+
+| population | attempts | completions | hangs |
+|---|---|---|---|
+| post-`pinl`, `-t 300` | 3 | 1 | 2 |
+| post-`pinl`, `-t 18000` | 4 | 4 | 0 |
+| **post-`pinl`, pooled** | **7** | **5** | **2** |
+
+Seven consecutive captures: **G10/G11/G12 PASS**, `srcmir` byte-identical, `crc32=999FEC6D`.
