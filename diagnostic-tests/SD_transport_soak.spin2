@@ -1,0 +1,425 @@
+'' =================================================================================================
+''   File....... SD_transport_soak.spin2
+''   Purpose.... Certify the DEBUG transport by itself, at velocity, with content known by
+''               construction -- no card, no streamer, no SD driver, no capture buffer.
+''   Authors.... Iron Sheep Productions, LLC
+''
+'' -------------------------------------------------------------------------------------------------
+''
+''   *** WHY THIS EXISTS AS ITS OWN PROGRAM. ***
+''
+''   DOCs/Analysis/EXPORT-SYMPTOM-SET-2026-09-07.md gathered every symptom the .cap export has
+''   ever shown: 26 runs with capture blocks, NINE truncations at nine distinct points, one
+''   payload corruption, one EMPTY record, one STALE record re-sent byte-identically while its
+''   successor never appeared, and 574 lone garbage records. Four of those five are the same
+''   hand-off boundary in different states -- stale, empty, garbage, stopped.
+''
+''   Every one of those observations came from a vehicle that ALSO runs a card, an SD
+''   transaction, the streamer and a worker cog. Three of the seven candidates in that
+''   investigation named exactly those. *** A FAULT OBSERVED THROUGH AN APPARATUS THAT CONTAINS
+''   THREE OF ITS OWN SUSPECTS CANNOT BE ATTRIBUTED. *** Stephen, 2026-09-07: "isolating the
+''   system you're chasing from the rest of the system as much as possible is the fastest way to
+''   audit and correct that system."
+''
+''   So this program removes all of it. If the symptoms persist here, they belong to the emit
+''   path or the host chain. If they vanish, they belong to what was removed. Either outcome is
+''   a result, and neither needs a card.
+''
+''   *** IT REPRODUCES THE MECHANISM, IT IS NOT A COPY OF THE EXPORTER. ***
+''   The mechanism under test is small and exact: assemble a record into a hub byte buffer, emit
+''   it with ONE zstr_() debug call, repeat at speed. That is what SD_bus_capture's capEmitLine()
+''   does and it is what txEmitLine() below does. This file deliberately does NOT include the
+''   exporter -- importing it would drag back the DAT, the buffers and the conditional stack that
+''   are the confound. What must stay in step is the MECHANISM, and the mechanism is nine lines.
+''
+''   *** WHAT EVERY RECORD CARRIES, AND WHY EACH FIELD EARNS ITS PLACE ***
+''
+''     [[TX-D]] <seq:6hex> <base64:32> <hex:48> <crc16:4>
+''
+''   * seq       -- ascending, no gaps. The ONLY thing that can see a dropped or duplicated
+''                  record. In 260831-221628 a record was emitted twice and its successor never
+''                  was; every checksum in that transcript passed.
+''   * payload   -- 24 bytes DERIVED FROM seq by a rule the host recomputes: byte i = (seq + i)
+''                  & $FF. *** STATELESS ON PURPOSE: *** the host needs no running LCG, and a
+''                  STALE record is caught even if its seq field were intact, because the content
+''                  belongs to a different seq.
+''   * base64    -- the same 24 bytes through the 64-entry alphabet.
+''   * hex       -- THE SAME 24 BYTES through the 16-entry table. *** THIS IS THE DISCRIMINATOR
+''                  AND IT IS THE POINT OF THE RECORD. *** A wire or receiver fault cannot tell
+''                  one field from another, so it damages both. An alphabet or encoder fault
+''                  damages ONE. The existing .cap format has this property by accident -- its
+''                  hex framing stayed clean through all 220 corrupted lines, which is what ruled
+''                  out the wire -- and here it is deliberate and per-record.
+''   * crc16     -- CCITT-FALSE over seq(4 bytes, big-endian) + the 24 payload bytes, exactly as
+''                  crc16Line() binds them in the .cap format.
+''
+''   *** AND THE PAYLOAD SWEEPS THE WHOLE ALPHABET, WHICH THE CAPTURE DATA NEVER DID. ***
+''   Section 4 of the symptom set records a question that CANNOT be answered from any capture
+''   log, present or future: the corrupted window is a constant $DF run whose base64 is "39/f"
+''   repeating, so "alphabet index 31 is corrupt" and "every 4th byte of the line is corrupt"
+''   predict IDENTICAL output. With byte i = (seq + i) & $FF, 256 consecutive records put every
+''   byte value at every position, so all 64 alphabet indices appear at all four quartet
+''   positions. One run separates the two readings. That is why velocity and swept content are
+''   not luxuries here -- they are the only way that question ever gets answered.
+''
+''   *** BUILD ARMS ***
+''     (no flag)        emit TX_RECORDS records back to back, as fast as the path allows
+''     -D TX_GAP        insert TX_GAP_US microseconds between records
+''     -D TX_NEG_ALPHA  corrupt one alphabet entry mid-run -- the NEGATIVE limb
+''     -D TX_NEG_STALE  re-emit one record and skip its successor -- models the observed S3
+''
+''   *** ON THE DELIBERATE DELAY, BECAUSE CLAUDE.md FORBIDS waitus AS A WORKAROUND. ***
+''   That prohibition is about masking a timing fault in the driver, and it stands. TX_GAP is
+''   the EXPERIMENTAL VARIABLE of this program: the whole question is whether spacing the
+''   records changes the failure rate, and you cannot ask it without varying the spacing. It is
+''   off by default, it is never in the driver, and a result taken WITH it is reported as a
+''   different arm rather than folded in.
+'' =================================================================================================
+
+CON
+    _CLKFREQ = 350_000_000
+
+    TX_PAYLOAD_BYTES = 24                       ' raw bytes per record -> 32 base64 + 48 hex
+    TX_B64_CHARS   = 32
+    TX_HEX_CHARS   = 48
+    TX_SEQ_DIGITS  = 6
+    TX_CRC_DIGITS  = 4
+    TX_LINE_MAX    = 256                        ' a record is ~103 chars; this is slack, not need
+
+#ifdef TX_RECORDS_SMALL
+    TX_RECORDS     = 2_390                      ' one .cap export's worth, for comparison
+#else
+    TX_RECORDS     = 50_000                     ' the soak: ~20x an export, minutes not crossings
+#endif
+
+    TX_GAP_US      = 50                         ' only consulted under -D TX_GAP
+
+    CRC16_POLY     = $1021                      ' CCITT-FALSE, not reflected
+    CRC16_INIT     = $FFFF
+    CRC16_VECTOR   = $29B1                      ' CRC-16/CCITT-FALSE of "123456789"
+
+    ' The record at which a negative limb fires. Far enough in that the healthy prefix is itself
+    ' a control, and a round number so the host expectation is stated rather than derived.
+    TX_NEG_AT      = 1_000
+
+
+PUB main() | idx
+
+'' Emit the soak, then say what was emitted so the host can check the count it received.
+''
+'' *** THE SELF-TEST RUNS FIRST AND REFUSES. *** Same rule the .cap exporter follows: a
+'' checksum is a CLAIM until something independent agrees with it, and 50_000 confidently
+'' checksummed records spelled by a broken CRC would all pass at the host and be trusted.
+''
+'' @local idx - Record counter
+
+    txLineLen := 0
+    txPutStr(@txBanner)
+    txEmitLine()
+
+    if not crcSelfTest()
+        txLineLen := 0
+        txPutStr(@txRefuse)
+        txEmitLine()
+        debug("END_SESSION")
+        return
+
+    txPutStr(@txBegin)
+    txPutDec(TX_RECORDS)
+    txPutStr(@txBeginTail)
+    txEmitLine()
+
+    txT0 := getms()
+    idx := 0
+    repeat while idx < TX_RECORDS
+        txEmitRecord(idx)
+#ifdef TX_NEG_STALE
+        ' *** MODELS SYMPTOM S3 EXACTLY: *** re-emit the SAME record and skip its successor, so
+        ' the host sees a duplicate seq and a missing one. It is here to prove the host verifier
+        ' can SEE that shape -- the observed instance passed every checksum in its transcript.
+        if idx == TX_NEG_AT
+            txEmitRecord(idx)
+            idx++
+#endif
+#ifdef TX_GAP
+        waitus(TX_GAP_US)
+#endif
+        idx++
+    txT1 := getms()
+
+    txLineLen := 0
+    txPutStr(@txEnd)
+    txPutDec(TX_RECORDS)
+    txPutStr(@txEndMs)
+    txPutDec(txT1 - txT0)
+    txPutStr(@txEndArm)
+    txPutStr(@txArmName)
+    txEmitLine()
+
+    debug("END_SESSION")
+
+
+PRI txEmitRecord(seqNo) | idx, val
+
+'' Assemble and emit one record: seq, the same 24 bytes in base64 AND hex, then the CRC-16.
+''
+'' *** THE PAYLOAD IS BUILT ONCE AND SPELLED TWICE. *** Both encodings must read the same
+'' bytes or the discriminator is worthless -- if each rebuilt its own copy, a fault in the
+'' BUILDER would corrupt both and be misread as a wire fault.
+''
+'' @param seqNo - This record's sequence number, and the seed its payload is derived from
+'' @local idx - Walks the payload
+'' @local val - The byte at idx
+
+    repeat idx from 0 to TX_PAYLOAD_BYTES - 1
+        txPayload[idx] := (seqNo + idx) & $FF
+
+#ifdef TX_NEG_ALPHA
+    ' *** THE NEGATIVE LIMB FOR THE ALPHABET, AND IT FIRES MID-RUN, NOT AT COMPILE TIME. ***
+    ' A compile-time corrupt table is caught before the first record and proves only the
+    ' start-up gate. The fault this program exists to characterise appeared at record 666 of a
+    ' run whose first 665 records were perfect. Index 31 is 'f' -- the entry the one observed
+    ' corruption destroyed -- and $E9 has bit 7 set, which is what made it non-ASCII on the wire.
+    if seqNo == TX_NEG_AT
+        txB64Alpha[31] := $E9
+#endif
+
+    txLineLen := 0
+    txPutStr(@txData)
+    txPutHex(seqNo, TX_SEQ_DIGITS)
+    txPutChar(" ")
+    txPutB64(@txPayload, TX_PAYLOAD_BYTES)
+    txPutChar(" ")
+    repeat idx from 0 to TX_PAYLOAD_BYTES - 1
+        val := txPayload[idx]
+        txPutChar(txHexDigits[(val >> 4) & $F])
+        txPutChar(txHexDigits[val & $F])
+    txPutChar(" ")
+    txPutHex(crc16Record(seqNo, @txPayload, TX_PAYLOAD_BYTES), TX_CRC_DIGITS)
+    txEmitLine()
+
+
+PRI txEmitLine()
+
+'' *** THE ONE debug() CALL SITE IN THIS PROGRAM, and that is the mechanism under test. ***
+'' The P2 caps DEBUG format-string data at 16 KB program-wide and a breach mutes the board with
+'' no compiler error. Assembling in hub and emitting through a single zstr_() keeps an
+'' arbitrarily long soak inside that budget -- and it is byte-for-byte the shape
+'' SD_bus_capture's capEmitLine() uses, which is the whole reason a result here transfers.
+
+    txLine[txLineLen] := 0
+    debug(zstr_(@txLine))
+    txLineLen := 0
+
+
+PRI txPutChar(chVal)
+
+'' Append one character, never past the end of the buffer.
+''
+'' @param chVal - The character
+
+    if txLineLen < TX_LINE_MAX - 1
+        txLine[txLineLen] := chVal
+        txLineLen++
+    else
+        txLineOver := TRUE
+
+
+PRI txPutStr(pStr) | idx
+
+'' Append a zero-terminated string.
+''
+'' @param pStr - Address of the string
+'' @local idx - Walks it
+
+    idx := 0
+    repeat while BYTE[pStr][idx] <> 0
+        txPutChar(BYTE[pStr][idx])
+        idx++
+
+
+PRI txPutHex(value, digits) | idx
+
+'' Append value as exactly `digits` uppercase hex characters, most significant first.
+''
+'' @param value - The value
+'' @param digits - How many characters to emit
+'' @local idx - Counts down the nibbles
+
+    repeat idx from digits - 1 to 0
+        txPutChar(txHexDigits[(value >> (idx * 4)) & $F])
+
+
+PRI txPutDec(value) | divisor
+
+'' Append value as unsigned decimal, no padding.
+''
+'' @param value - The value
+'' @local divisor - Walks down the powers of ten
+
+    if value == 0
+        txPutChar("0")
+    else
+        divisor := 1_000_000_000
+        repeat while divisor > value
+            divisor /= 10
+        repeat while divisor > 0
+            txPutChar("0" + (value / divisor))
+            value //= divisor
+            divisor /= 10
+
+
+PRI txPutB64(pBuf, nBytes) | idx, trio, left
+
+'' Append nBytes as base64, padding the final group.
+''
+'' *** IT READS txB64Alpha, DELIBERATELY. *** A computed alphabet would make this program
+'' immune to the one fault it is trying to reproduce. The table is the subject here.
+''
+'' @param pBuf - Source bytes
+'' @param nBytes - How many
+'' @local idx - Byte offset into pBuf
+'' @local trio - The three bytes packed into one long
+'' @local left - Bytes remaining at this group
+
+    idx := 0
+    repeat while idx < nBytes
+        left := nBytes - idx
+        trio := BYTE[pBuf][idx] << 16
+        if left > 1
+            trio |= BYTE[pBuf][idx + 1] << 8
+        if left > 2
+            trio |= BYTE[pBuf][idx + 2]
+        txPutChar(txB64Alpha[(trio >> 18) & $3F])
+        txPutChar(txB64Alpha[(trio >> 12) & $3F])
+        if left > 1
+            txPutChar(txB64Alpha[(trio >> 6) & $3F])
+        else
+            txPutChar("=")
+        if left > 2
+            txPutChar(txB64Alpha[trio & $3F])
+        else
+            txPutChar("=")
+        idx += 3
+
+
+PRI crc16Byte(crc, val) : nextCrc | bit
+
+'' One byte through CRC-16/CCITT-FALSE, MSB-first, not reflected.
+''
+'' @param crc - Register before the byte
+'' @param val - The byte
+'' @returns nextCrc - Register after it
+'' @local bit - Counts the eight shifts
+
+    nextCrc := crc ^ ((val & $FF) << 8)
+    repeat bit from 0 to 7
+        if nextCrc & $8000
+            nextCrc := ((nextCrc << 1) ^ CRC16_POLY) & $FFFF
+        else
+            nextCrc := (nextCrc << 1) & $FFFF
+
+
+PRI crc16Record(seqNo, pBuf, nBytes) : crc | idx
+
+'' CRC-16 over the sequence number (4 bytes, big-endian) followed by the payload.
+''
+'' *** THE SEQUENCE IS INSIDE THE CHECKSUM. *** A record whose payload is perfect but whose
+'' seq was altered in flight must not checksum clean, or the duplicate-record symptom hides
+'' behind a passing CRC -- which is exactly what it did in 260831-221628.
+''
+'' @param seqNo - This record's sequence number
+'' @param pBuf - Payload bytes
+'' @param nBytes - How many
+'' @returns crc - The checksum
+'' @local idx - Walks both
+
+    crc := CRC16_INIT
+    repeat idx from 3 to 0
+        crc := crc16Byte(crc, (seqNo >> (idx * 8)) & $FF)
+    repeat idx from 0 to nBytes - 1
+        crc := crc16Byte(crc, BYTE[pBuf][idx])
+
+
+PRI crcSelfTest() : ok | got
+
+'' Measure the CRC against its published check vector before it is allowed to sign 50_000
+'' records, and REPORT the reading either way.
+''
+'' *** A SELF-TEST THAT PRINTS ONLY ON FAILURE IS SILENT ON THE RUN WHERE SOMEBODY NEEDS TO
+'' KNOW IT RAN. *** Same rule the .cap exporter's checksum gate follows.
+''
+'' @returns ok - TRUE if the vector matched
+'' @local got - What this implementation computes for "123456789"
+
+    got := crc16Of(@crcCheckVector, 9)
+    txLineLen := 0
+    txPutStr(@ckCrc16)
+    txPutHex(got, 4)
+    txPutStr(@ckWant)
+    txPutHex(CRC16_VECTOR, 4)
+    txPutStr(@ckSep)
+    if got == CRC16_VECTOR
+        txPutStr(@ckPass)
+    else
+        txPutStr(@ckFail)
+    txEmitLine()
+    ok := (got == CRC16_VECTOR)
+
+
+PRI crc16Of(pBuf, nBytes) : crc | idx
+
+'' CRC-16 over a plain buffer, with no sequence binding -- for the check vector only.
+''
+'' @param pBuf - The bytes
+'' @param nBytes - How many
+'' @returns crc - The checksum
+'' @local idx - Walks the buffer
+
+    crc := CRC16_INIT
+    repeat idx from 0 to nBytes - 1
+        crc := crc16Byte(crc, BYTE[pBuf][idx])
+
+
+DAT ' ---- the line buffer and the record payload ----
+
+    txLine      BYTE    0[TX_LINE_MAX]
+    txLineLen   LONG    0
+    txLineOver  LONG    FALSE
+    txPayload   BYTE    0[TX_PAYLOAD_BYTES]
+    txT0        LONG    0
+    txT1        LONG    0
+
+DAT ' ---- tables and strings ----
+
+    txHexDigits BYTE    "0123456789ABCDEF", 0
+    txB64Alpha  BYTE    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", 0
+    crcCheckVector BYTE "123456789", 0
+
+    txBanner    BYTE    "[[TX-BEGIN]] transport soak -- no card, no streamer, no driver", 0
+    txBegin     BYTE    "[[TX-H]] records=", 0
+    txBeginTail BYTE    " payload=24 enc=b64+hex crc=ccitt-false bind=seq+payload", 0
+    txData      BYTE    "[[TX-D]] ", 0
+    txEnd       BYTE    "[[TX-END]] records=", 0
+    txEndMs     BYTE    " ms=", 0
+    txEndArm    BYTE    " arm=", 0
+
+    txRefuse    BYTE    "  *** TX SOAK REFUSED: the CRC missed its published check vector, so", 13, 10
+                BYTE    "  *** NOTHING was emitted. A producer's checksum is a CLAIM until", 13, 10
+                BYTE    "  *** something independent agrees with it.", 0
+
+    ckCrc16     BYTE    "  [tx] CRC-16/CCITT-FALSE of 123456789 = ", 0
+    ckWant      BYTE    "  want ", 0
+    ckSep       BYTE    "  : ", 0
+    ckPass      BYTE    "PASS", 0
+    ckFail      BYTE    "FAIL", 0
+
+#ifdef TX_NEG_ALPHA
+    txArmName   BYTE    "TX_NEG_ALPHA", 0
+#elseifdef TX_NEG_STALE
+    txArmName   BYTE    "TX_NEG_STALE", 0
+#elseifdef TX_GAP
+    txArmName   BYTE    "TX_GAP", 0
+#else
+    txArmName   BYTE    "plain", 0
+#endif
