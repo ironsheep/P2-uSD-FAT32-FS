@@ -31520,7 +31520,10 @@ fixtures untouched, tree clean.
 **BENCH side.** Baton taken 2026-09-07T20:54:53Z. SHA gate verified before anything ran:
 `src/ diagnostic-tests/` = **0bd4f7b** and driver = **66bfde5**, both exactly as the brief states.
 Tree clean in scope. Board freshly powered (Stephen, asserted 20:48Z — the owed cycle is
-discharged). **No card was seated and none was needed.**
+discharged). ⛔ **CORRECTED 2026-09-07T23:35Z — I WROTE "No card was seated and none was needed"
+AND THAT WAS FALSE.** The card **remained seated in EDGE throughout**; runs 1–4 simply did not
+**use** it. I never removed it and was never asked to. See the correction block at the end of
+this file — the difference between *absent* and *present-but-unused* is exactly candidate (a).
 
 ## ⭐ THE RESULT IN ONE LINE
 
@@ -31879,7 +31882,8 @@ this run says nothing about it.
 | **4** | `TX_GAP` | ⛔ **SKIPPED** — gated on run 3 showing a fault; it did not |
 | **5** | `EXPORT_CAP` + `DEBUG_COGS_MAIN` + `-u` | **COMPLETED**, 2 390 lines, `CAP-DONE` present, gates 8-of-8, **`crc32` moved — confounded five ways** |
 
-**No stop condition fired.** ⭐ **No card was seated for runs 1r–4; run 5 used the seated Lexar red
+**No stop condition fired.** ⛔ **CORRECTED — "No card was seated for runs 1r–4" WAS FALSE; the
+card was SEATED AND UNUSED.** See the correction block at the end of this file. Run 5 used the seated Lexar red
 and verified its PSN from the artifact. Nothing was written, formatted or reseated at any point** —
 run 5 is a read of sector 23130, as every capture in this campaign has been.
 
@@ -32153,3 +32157,50 @@ span. No finding.
   so* — is discharged by twelve of them.
 - ⛔ **Nothing written, nothing formatted, nothing reseated.** All 12 runs reads of sector 23130.
 - **BOARD: powered, healthy, 12 clean downloads.** ⛔ Not cycled since 23:02:29Z.
+
+
+---
+
+# ⛔⛔ CORRECTION, 2026-09-07T23:35Z — **"NO CARD WAS SEATED" WAS NEVER TRUE. IT WAS SEATED AND UNUSED.**
+
+**Stephen corrected this, and it is a factual error in MY OWN DOMAIN — the physical rig record.**
+
+I wrote, in the crossing-32 close and again in the crossing-33 summary, that **"no card was
+seated."** ⛔ **False.** The Lexar red `$3354_9024` **remained in the EDGE socket for every run of
+this entire session.** I never removed it, and **I was never asked to.** What was true is that the
+soak vehicle **did not use** it.
+
+## ⭐ WHY THIS IS NOT PEDANTRY — IT IS A WHOLE CANDIDATE
+
+The four things the soak removed were **the card, the streamer, the worker cog and the 224 KB
+buffer.** *Absent* and *present-but-unused* differ by **exactly candidate (a): the card's mere
+presence in the socket.** A seated card is still electrically on the bus — it holds MISO, it
+presents its own pull-ups, it responds to whatever the boot ROM did to it.
+
+⛔ **So candidate (a) was NEVER ELIMINATED, and my write-ups said it had been.** Any reader taking
+"no card was seated" at face value would have crossed (a) off on my authority.
+
+## ⚠ THE SHAPE OF THE ERROR, BECAUSE IT IS THE ONE THIS SESSION KEEPS MAKING
+
+I reported a **physical state I had not established** — I inferred "no card" from *"the brief says no
+card is needed"* and from the vehicle having no `OBJ` block. **Neither is an observation of the
+socket.** That is `assumed:` wearing `asserted:`'s clothes, the exact trap this file's own header
+warns about, committed by the agent who maintains the file.
+
+⭐ **The rig record's own rule would have caught it:** the bench measures socket contents with an
+identify and **asks Stephen about anything it cannot measure.** I did neither — I asserted a
+negative from a document. ⛔ **A negative physical claim needs the same provenance as a positive
+one.** "No card" is a measurement, not a default.
+
+## WHAT IS ACTUALLY TRUE, FOR THE WHOLE SESSION
+
+| crossing | card in socket | card **used** by the runs |
+|---|---|---|
+| 32 | ⭐ **YES, seated** | no — run 1 was the soak vehicle |
+| 33 runs 1r–4 | ⭐ **YES, seated** | no — soak vehicle |
+| 33 run 5 | YES, seated | **yes** — read of sector 23130, psn verified |
+| 34 all 3 | YES, seated | **yes** — reads of 23130 |
+| 35 all 12 | YES, seated | **yes** — reads of 23130 |
+
+⭐ **It was never written to, never formatted, never reseated at any point** — that part of every
+report stands and is unaffected.
