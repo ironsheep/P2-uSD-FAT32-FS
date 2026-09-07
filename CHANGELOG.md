@@ -166,6 +166,25 @@ behave alike, and high-speed mode can be left without stranding the card.
 
 ### New Features
 
+- **A program can now ask the driver which build of it is linked.**
+  `compiledFeatures()` returns a bitmask of `SD_FEAT_*` constants — one bit per
+  optional feature, reporting what was actually compiled in. It is the companion
+  to `driverVersion()`, and it exists because the version alone does not identify
+  the build: two drivers at the same version can behave very differently in a
+  timed operation, because a build with diagnostics compiles extra work inside
+  the intervals being timed.
+
+  It is present in every build, including a core-only one. Asking a build that
+  has no optional features returns zero, which is a real answer rather than a
+  missing one.
+
+  It also cannot be worked out from the calling program's own settings. The
+  driver resolves its own feature implications internally — asking for the
+  instrumented build brings in the diagnostic and health features with it — and
+  those implications are not visible to the program that requested them. The
+  mask is built after they are resolved, so it reports what the driver compiled
+  rather than what was asked for.
+
 - **The card can now be asked to check the CRC on every command it receives.**
   A command frame carries the opcode and a 32-bit argument, and on a read or a
   write that argument is the sector address. Until now nothing verified it: a bit
