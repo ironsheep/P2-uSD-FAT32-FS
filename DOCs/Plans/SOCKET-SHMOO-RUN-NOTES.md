@@ -31297,3 +31297,41 @@ thirteen historical attempts. ⚠ Five samples; consistent with the model, not a
 ⭐ **`crc32=999FEC6D` for the fifth time**, and **G10/G11/G12 PASS for the fifth consecutive
 capture** with byte-identical `srcmir` every time. Whatever the export fault is, it is not touching
 the capture, the gate, or the content.
+
+### ⛔⛔ CORRECTION — THE "SCHEDULING ARTIFACT" ABOVE IS VOID. THE 91 MINUTES WERE STEPHEN'S, NOT THE HARNESS'S.
+
+**Stephen, 2026-09-07:** *"i was away for the first request so i didn't see it right away."*
+
+**What actually happened.** I asked for the cycle at 06:47Z. He was away and answered at ~08:19Z.
+I launched the run the moment he answered, and it began executing at 08:19:42Z. **The board was
+cycled immediately before the run, exactly as on every other run this campaign.** There was no
+90-minute powered-idle window, no unusual gap between cycle and run, and no scheduling delay in the
+harness.
+
+⛔ **The error is mine and it is a provenance error, which is the kind this file exists to prevent.**
+I wrote `asserted: Stephen @ 2026-09-07T06:48Z` by timestamping his assertion **from the moment I
+asked** rather than from the moment he answered. I never had the second number, and I did not notice
+that I was inventing it. Everything downstream followed from that one bad field: a 91-minute gap
+that was real in my arithmetic and absent from the world, promoted into the durable record as a
+"new variable, first in this campaign."
+
+⭐ **THE RULE, and it belongs in `.claude/rig-state`'s header conduct, not just here: an `asserted:`
+timestamp is the time HE ANSWERS, never the time I ASK.** The gap between those two is his
+availability, which is exactly the quantity the record must not silently attribute to the rig. A
+field I compute from my own timeline is `assumed:` wearing `asserted:`'s clothes — the same class as
+the unread counter reported as `0`, and the same class as the `-1`/`+1` sign that no row fired on.
+
+**What is corrected:**
+
+- `.claude/rig-state` cycle 11: `asserted: Stephen @ 06:48Z` → `@ ~08:19Z`, with the reason.
+- The *"⚠ A SCHEDULING ARTIFACT"* section above attempt 1: **void.** Its factual content — that the
+  board sat powered and idle for 90 minutes between cycle and run — never happened.
+- Commit `673d749`'s message asserts the same wrong thing. It is not rewritten (the tree is shared
+  with the container and rewriting shared history is worse than a wrong message); this entry is the
+  correction of record, and `73ba672`'s claim that *"the delay did not recur"* is likewise void —
+  there was nothing to recur.
+
+⚠ **What survives unchanged:** every measurement. Attempt 1 completed in 13 s with 0 U+FFFD, a full
+2 390-line export and all three gates passing; attempt 2 the same in 12 s. Timing of the *ask* does
+not touch any of that. **The bad field was metadata about a human, not data about a rig** — which is
+precisely why it slipped through unchallenged for two attempts.
