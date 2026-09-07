@@ -8238,7 +8238,7 @@ comparison against the thirteen exports already on disk. ⛔ **Do not repeat it 
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-09-07, CROSSING 33. *** THIS IS THE ORDER ***
+# ✅ BENCH RUN ORDER — 2026-09-07, CROSSING 33. *** SPENT — complete, no stop fired. Byte path settled, 50k soak clean. See crossing 34. ***
 
 **PLAN ITEM:** «#182» — Sprint 1 §1.3. Resume crossing 32 with its instrument repaired, and
 settle the byte path on the run whose ground truth we authored.
@@ -8368,4 +8368,107 @@ truncate at the observed rate, so a single run cannot settle one. ⛔ Do not rep
 3. `tx_verify` finding classes and counts for each run.
 4. Runs 3/4/5: reached, skipped, or stopped — and where.
 5. ⛔ Anything left running, named, with how to stop it.
+
+---
+
+# ⭐ BENCH RUN ORDER — 2026-09-07, CROSSING 34. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#182» — Sprint 1 §1.3. Measure whether the OTHER COGS' DEBUG CAPABILITY changes
+the live capture failure rate.
+
+**ROOT CAUSE:** DOCs/Analysis/EXPORT-SYMPTOM-SET-2026-09-07.md — the symptom set; §2 names the
+hand-off boundary, and crossing 33 localised the fault to something the soak removed.
+
+**SHA to run:**
+
+```bash
+git log --oneline -1 -- src/ diagnostic-tests/     # must print: 2b1ab0f
+```
+
+⚠ **CARD RUN — the seated Lexar red (psn 33549024), verified from the artifact last crossing.**
+⛔ **READ ONLY. Nothing written, nothing formatted, no reseating.** Every run is a read of sector
+23130, as every capture in this campaign has been.
+
+---
+
+## 0. ⭐⭐ WHY THIS IS THE RUN, AND WHY IT IS AN A/B RATHER THAN A HUNT
+
+Crossing 33 settled two things and left one. The byte path is settled — one `$E9` on the wire, three
+bytes in the file, and the P2 exonerated for the expansion. And the 50 000-record soak came back
+**clean**, which localised the truncation fault to **something the soak removed**: the card, the
+streamer, the driver's worker cog, or the capture buffer.
+
+⭐ **The worker cog is the cheapest of those to test, because we already have the build.** During an
+export that cog is **not idle** — `micro_sd_fat32_fs.spin2:5677` is a tight `repeat until pb_cmd`
+hub-read spin for the whole ~5 s. Its two timers are dead on this vehicle (the clock is never
+activated; `initCardOnly()` leaves no dirty handles), so it contributes no SD traffic — but it does
+contribute **continuous hub access**, and P2KB states *"Debug ISR hub access affects timing."*
+
+⭐⭐ **And `DEBUG_COGS_MAIN` demonstrably reaches the ISR, not just application output.** In run 5
+the Cog1/Cog2 `INIT` lines — emitted by the debug ISR itself at cog start — **were gone**. That is
+the lever, and this crossing measures whether pulling it changes anything.
+
+⛔ **THIS IS A RATE COMPARISON, NOT A HUNT.** No run here is "repeat until it fails." Every run is a
+sample in a pre-declared A/B, and the arm is finished when the counts below are complete.
+
+---
+
+## 1. THE A/B — 12 RUNS, ALTERNATING, SAME CARD, SAME SESSION
+
+**Arm A (the lever): `-D EXPORT_CAP -D DEBUG_COGS_MAIN`** — 8 runs
+**Arm B (the control): `-D EXPORT_CAP`** — 4 runs
+
+```bash
+cd tools
+# alternate: A B A A B A A B A A B A   (or any interleaving -- do NOT run all of one arm first)
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D EXPORT_CAP -D DEBUG_COGS_MAIN -u -t 300
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D EXPORT_CAP -u -t 300
+```
+
+⭐ **INTERLEAVE THE ARMS.** All of one then all of the other confounds the comparison with anything
+that drifts over a session — board temperature, card state, your own timing.
+
+⚠ **`-u` IS ARMED ON EVERY RUN AND THIS IS DELIBERATE.** A truncation is rare, cannot be
+reproduced on demand, and cannot be attributed after the fact — so the instrument must be armed
+before it. ⛔ **But do NOT audit a dump from a run that completed cleanly.** Auditing is the
+expensive half; a clean run's dump is discarded unexamined. **Audit only a run that showed an
+effect**, and keep only those dumps.
+
+**Per run, record just these:** arm, completed or truncated, and if truncated the `[[CAP-D]]` count
+reached. That is the whole dataset.
+
+---
+
+## 2. ⭐ WHAT THE OUTCOMES MEAN — pre-registered
+
+The historical baseline is **9 truncations in 26 runs, 35%**, all without the flag.
+
+| result | verdict |
+|---|---|
+| **Arm A: 8 of 8 complete** | Under the null that the flag does nothing, that is p ≈ 0.03. ⭐ Strongly implicates the other cogs' debug capability, and `DEBUG_COGS` becomes a candidate FIX rather than a probe |
+| **Arm A truncates at roughly the arm-B rate** | ⛔ The flag is REFUTED as a lever. That removes a candidate rather than leaving it open, and points at the streamer, the buffer or the card |
+| **Arm B completes 4 of 4 too** | ⚠ Neither arm reproduced. Report it as a RATE, not a fix — 4 runs at 65% completion is a 18% chance of that by luck alone, so it settles nothing on its own |
+| **Any run truncates** | ⭐⭐ **Audit its `-u` dump.** Does the byte stream stop at the wire, or continue past the last logged line? That is the first wire-level attribution of a REAL truncation we would ever have |
+
+---
+
+## 3. ⛔ NOT THIS CROSSING
+
+- ⛔ No repeat-until-it-fails. The counts above are the arm; when they are met, stop.
+- ⛔ No `-t 18000`, no `-D MINIMAL`, no formatting, no reseating.
+- ⛔ **Do not chase `G1:FAIL`** — pre-existing and identical in the old headers.
+- ⛔ **Do not chase the run-5 `crc32` shift.** It is confounded five ways and its separating run is
+  NOT this crossing. Recorded, not hunted.
+- ⛔ **Do not author crossing 35.** Hand back and stop.
+- ⭐ **I will be parked in `baton.sh wait`, not working the tree.**
+
+---
+
+## 4. THE HAND-BACK
+
+1. **The 12-row table**: arm, completed/truncated, records reached.
+2. The two rates, stated as counts rather than percentages.
+3. For any truncated run: what its `-u` dump says about where the stream stopped.
+4. ⛔ Anything left running, named, with how to stop it — and per your own correction, either stop
+   the beat-daemon explicitly by PID or wait past one heartbeat and re-check.
 
