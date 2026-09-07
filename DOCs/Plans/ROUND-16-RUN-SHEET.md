@@ -7996,3 +7996,106 @@ $(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 cont
 
 ⭐ **Run 1 needs no card and is the one that matters most** — it verifies the named cause. If the
 card or the board is unhappy, run 1 alone is a complete crossing.
+
+---
+
+# ⭐ BENCH RUN ORDER — 2026-09-07, CROSSING 31. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#182» — separate a STOPPED producer from a SLOWED one. Sprint 1 section 1.3.
+
+**SHA to run:**
+
+```bash
+git log --oneline -1 -- src/ diagnostic-tests/     # must print: c58d3d4  (unchanged since crossing 30)
+```
+
+⛔ **NO SOURCE CHANGED THIS CROSSING.** The only difference is a **command-line timeout**. That is
+deliberate: the question below is answerable without touching the instrument, and an instrument
+change would decertify the gate you just certified.
+
+---
+
+## 1. ⭐⭐ WHAT CROSSING 30 BOUGHT, ANALYSED CONTAINER-SIDE AT ZERO BENCH COST
+
+Full write-up: `DOCs/Analysis/EXPORT-HANG-FAILURE-SHAPE-2026-09-07.md`. Three results change what
+is worth running:
+
+1. **The export is 8 of 13 — 61.5%, not "broken".** Thirteen attempts were already on disk and
+   nobody had counted them together.
+2. ⭐ **The failure is MEMORYLESS.** 22_943 lines emitted, 5 hangs → `p = 0.00022`/line, which
+   predicts **59.4%** completion against **61.5%** observed. A one-parameter model landing within
+   two points **refutes every cumulative story** — including the `-D MINIMAL` experiment the source
+   itself proposes, which is aimed at a threshold the data says is not there. ⛔ Not commissioned.
+3. ⭐⭐ **THE HANGS ARE TWO FAULTS.** All 8 completions are corruption-free, but only **2 of 5**
+   hangs carry corrupted bytes (7_028 and 1_148 U+FFFD) — **the other 3 carry none at all.**
+   Corruption is **sufficient but not necessary**, and lumping them hid it.
+   - **MODE C** — corrupting. `260903-180635`, `260905-200050`.
+   - **MODE S** — silent, zero corrupted bytes. All three from 2026-09-06.
+
+---
+
+## 2. ⛔ THE QUESTION THIS CROSSING ANSWERS, AND WHY IT IS THE RIGHT ONE
+
+Emission holds **full ~2 ms cadence to the last line** (4 ms max gap) and then stops. That
+distinguishes an abrupt stop from a gradual decay. ⛔ **It does NOT distinguish a producer that
+STOPPED from one that fell instantly into «#167»'s ~98 s-per-character state** — at that rate a
+140-character line takes **3.8 hours**, so inside our 300 s timeout that state emits ~3 characters,
+never completes a line, and **renders as silence in every log we hold.**
+
+⚠ **This is «#167»'s own warning, live:** *"EVERY whole-chip-stall verdict in this campaign was
+INFERRED FROM SILENCE and is unsafe."* Our MODE S verdicts are inferred from silence.
+
+⭐ **I considered building the raw-byte capture «#182» names as its prerequisite and am NOT doing
+it first.** `pnut-term-ts` decodes invalid bytes to U+FFFD *inside itself*, before `run_test.sh`
+ever sees them, so a raw capture needs a separate reader on a port that tool already owns — written
+blind, for a machine I cannot test on. **The test below answers the same binary question for the
+price of one flag.**
+
+---
+
+## 3. THE RUN — plain `EXPORT_CAP`, one flag different. **CARD NEEDED.**
+
+```bash
+cd tools && ./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D EXPORT_CAP -t 18000
+```
+
+⭐ **`-t 18000` IS NEARLY FREE AND THAT IS THE POINT.** `--end-marker` ends the session on
+`END_SESSION`, not on the timeout — so **a completing run still costs ~40 seconds.** The five hours
+are only ever spent on a run that actually hangs, which is the sample we need.
+
+**Power-cycle before each. Repeat until one HANGS** — that is the run that carries the answer.
+At 61.5% you may get one or two completions first; each costs under a minute.
+
+⚠ **18_000 s at 98.16 s/char = ~183 characters — more than one full 140-character `[[CAP-D]]`
+line.** So if the P2 is in the slow state, **at least one complete line must appear.**
+
+| what the hung run shows | what it means |
+|---|---|
+| ⭐ **one or more further lines appear**, hours apart | **THE PRODUCER IS ALIVE AND SLOWED.** MODE S is «#167»'s artifact, NOT an export defect — and «#167»'s re-entry condition *"a failure that cannot be explained by the one-good-run-per-cycle rule"* has fired, because every one of these was a first-after-cycle run. ⛔ Stop and report; this redirects the whole diagnosis. |
+| **nothing at all in 5 hours** | the producer is **genuinely STOPPED.** «#167» is refuted for MODE S and the fault is ours to find. Also a real result. |
+| partial/garbled text appears | record it **verbatim and byte-exact** — that is the raw-byte evidence we could not otherwise buy. |
+| it keeps completing and never hangs | ⚠ report the count. Completions are cheap samples and every one sharpens the rate; ⛔ do not read a streak as a fix. |
+
+**Also record per attempt, completing or not:** the death point in `[[CAP-D]]` lines, **and the
+U+FFFD count** — that single number sorts a hang into MODE C or MODE S at a glance and is now a
+first-class outcome.
+
+---
+
+## 4. ⛔ NOT THIS CROSSING
+
+- **`-D MINIMAL`** — refuted above, and I would rather not spend a seating on it.
+- **Any source change.** ⛔ The gate is certified against `c58d3d4` and an edit decertifies it.
+- Punch (x), deliberate wedges, `-D TX_HP5`, «#172». ⛔ Never format `$0000_0E2F`.
+
+---
+
+## THEN HAND BACK
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+⚠ **A five-hour hang ties up the board unattended.** If that is a problem tonight, say so and hand
+back — the run is worth doing but it is not worth blocking you.
