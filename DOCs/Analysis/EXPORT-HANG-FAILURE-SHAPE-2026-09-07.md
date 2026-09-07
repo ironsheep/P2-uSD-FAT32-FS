@@ -118,3 +118,99 @@ opens. It is recorded so the next run can test it rather than so anyone can assu
 4. **The raw-byte capture remains the blocking prerequisite** for distinguishing a stopped producer
    from an instantly-slowed one — and §2 now states exactly what it must resolve: sub-line
    granularity, because a line is the unit our tooling can see and the fault lives below it.
+
+---
+
+## 5. ⭐⭐⭐ ROOT CAUSE OF MODE C — IT IS THE EMITTER, NOT THE CHANNEL
+
+**Added after the section above was written, and it supersedes MODE C's framing there.** Everything
+below is measured from `260903-180635`, the 7_028-character run.
+
+### The corruption is confined to the base64 payload, and framing is untouched
+
+| | result |
+|---|---|
+| corrupted `[[CAP-D]]` lines | 220, **contiguous from line 666 to the end** |
+| 6-digit **sequence** field clean | **220 / 220** |
+| 4-digit **CRC** field clean | **220 / 220** |
+| sequence numbers | ascend `00029A, 00029B, 00029C…` with **no gaps** |
+
+⛔ **A wire, UART or receiver fault cannot tell a payload character from a framing character.** It
+would corrupt sequence numbers and CRC fields at the same rate. Over 2_200 framing characters it
+corrupted **none**. **Only the emitter knows which characters are payload.**
+
+### It lands on exactly one position in four
+
+Position histogram of every corrupted character, taken mod 4 across all 220 lines:
+
+```
+{3: 7020}        -- and nothing in buckets 0, 1 or 2
+```
+
+**7_020 of 7_020.** That is the **4th character of every base64 quartet**, which `capPutB64()`
+emits as:
+
+```spin2
+capPutChar(capB64Alpha[trio & $3F])
+```
+
+### Why only a corrupted TABLE can produce this
+
+`trio & $3F` is masked to **0..63**, so the index always resolves inside `capB64Alpha`, which holds
+64 ASCII characters. ⛔ **Corrupt source data cannot produce a non-ASCII byte here** — it would
+select a *different* valid base64 character, not an invalid one. The emitted byte can only be
+non-ASCII if **the table's contents are wrong at read time.**
+
+⭐ **And position 3 mod 4 in a byte array is the TOP BYTE OF EACH LONG.** The signature is
+therefore **long-strided writes with the high byte set**, landing on the emitter's DAT region —
+which is what a long-aligned overwrite looks like viewed through a byte array.
+
+⚠ **The buffer guard read `intact` on that run** (`guard=intact` in its own `[[CAP-H]]`), so this
+is **not** a simple DMA overrun past the capture buffer. That is a constraint on the search, not a
+refutation of it.
+
+### ⛔ The wire byte itself is NOT recoverable from these logs, and that is measured
+
+A clean payload is **128 raw bytes**. A corrupted payload is **192**. Each bad character is a
+3-byte `U+FFFD` where one byte should be — **one wire byte expanded to three by a decoder
+somewhere in the host chain.** ⛔ **This document does not name which component does it.** The
+original byte value is gone from the artifact either way, which is why «#182»'s raw-byte
+prerequisite is real. ⭐ **But the position evidence names the fault without it**, so that
+capability is no longer on the critical path for MODE C.
+
+### ⚠ What this does NOT explain
+
+**MODE S.** Those three hangs carry **zero** corrupted bytes. Nothing above touches them, and
+§3's rule stands: **a cause proposed for one mode need not explain the other.**
+
+### ⭐ And a claim that was WRONGLY refuted, restored
+
+«#182» carries a "signature claim that did not survive checking" — that in this log *"for 220
+consecutive lines exactly one character, base64 `f`, was destroyed."* **The refutation was the
+faulty half.** It compared 7_020 `U+FFFD` against 2_580 surviving `f` **anywhere in the payload**,
+but `f` legitimately occurs at the other three positions too. Restricted to the slot that actually
+corrupts, the clean lines read `f` **12_598** times — dominating that position. ⛔ **A
+position-specific claim was checked with a position-blind count.** The original observation was
+right, and 220 consecutive lines is exactly the run length measured here.
+
+---
+
+## 6. ⚠ An open axis, recorded because it is confounded and cannot be settled from this data
+
+Completion rate tabulated by the host-side `-t` value each run used:
+
+| `-t` | completed |
+|---|---|
+| 180 | 2 / 2 |
+| 300 | **3 / 7 (43%)** |
+| 400 | 3 / 4 |
+| 18000 | 4 / 4 |
+
+⭐ **`-t` is a host-side number that cannot reach the producer** — `run_test.sh` passes
+`TIMEOUT_SECS` only to the `pnut-term-ts` invocation, never into `COMPILE_CMD`, so the binary is
+identical across all of these. **If completion genuinely tracks `-t`, the fault is in the reader,
+and this campaign has assumed the producer throughout.** *(Raised by the bench, crossing 31.)*
+
+⛔ **CONFOUNDED AND NOT A FINDING.** Nearly all the `-t 300` runs are from the single day that
+produced every MODE S hang, so timeout and date cannot be separated here. `p` is about 0.14.
+Recorded as an axis to draw, not a result.
