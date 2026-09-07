@@ -46,6 +46,17 @@ RE_HDR = re.compile(r"\[\[CAP-H\]\]\s*(?P<kv>.*?)\s*$")
 RE_DATA = re.compile(
     r"\[\[CAP-D\]\]\s+(?P<seq>[0-9A-Fa-f]{6})\s+(?P<b64>[A-Za-z0-9+/=]+)\s+(?P<crc>[0-9A-Fa-f]{4})\s*$"
 )
+# *** THE PRODUCER'S RUNTIME ALPHABET WARNING, AND IT MUST REFUSE RATHER THAN BE SKIPPED. ***
+# scan() ignores any line it does not recognise, which is right for forward
+# compatibility and wrong for this one: an unrecognised warning is a discovery
+# failure that renders as a clean extraction. The producer only emits this when
+# capB64Alpha disagreed with the fingerprint taken at the moment the self-test
+# certified it -- so every [[CAP-D]] line after that sequence was spelled with a
+# table nothing vouches for, and the per-line CRC-16 cannot see it, because
+# crc16Line() checksums the RAW bytes the encoder read, never the characters it
+# emitted.
+RE_B64BAD = re.compile(r"\[\[CAP-B64BAD\]\]\s+seq=(?P<seq>[0-9A-Fa-f]{6})")
+
 RE_END = re.compile(
     r"\[\[CAP-END\]\]\s+lines=(?P<lines>\d+)\s+bytes=(?P<bytes>\d+)\s+crc32=(?P<crc32>[0-9A-Fa-f]{8})"
 )
@@ -157,6 +168,20 @@ def verify_block(block):
             "read differently and guessing wrong yields confident nonsense"
             % (payload_kind, CAP_PAYLOAD_SAMPLES, CAP_PAYLOAD_EVENTS))
 
+    # Checked BEFORE the payload is walked. The CRC-16 and CRC-32 below can both
+    # pass on a capture the producer already disowned -- they measure the bytes
+    # that were encoded, not the alphabet used to spell them -- so a later
+    # checksum success must never be allowed to look like a clean result.
+    if block.get("b64bad") is not None:
+        raise CapError(
+            "producer disowned its own alphabet: [[CAP-B64BAD]] at sequence %06X. "
+            "capB64Alpha changed during the export, after capB64SelfTest() had "
+            "certified it, so every line from there on was spelled with an "
+            "uncertified table. The per-line CRC-16 cannot see this and will pass."
+            % block["b64bad"],
+            seq=block["b64bad"],
+        )
+
     payload = bytearray()
     expected_seq = 0
     for seq, b64, want_crc in block["lines"]:
@@ -218,7 +243,7 @@ def scan(lines):
         if RE_BEGIN.search(raw):
             if current is not None:
                 truncated.append(current)
-            current = {"header": {}, "lines": [], "trailer": None}
+            current = {"header": {}, "lines": [], "trailer": None, "b64bad": None}
             continue
         if current is None:
             continue
@@ -237,6 +262,13 @@ def scan(lines):
                     int(match.group("crc"), 16),
                 )
             )
+            continue
+
+        match = RE_B64BAD.search(raw)
+        if match:
+            # First one wins, matching the producer's own latch.
+            if current["b64bad"] is None:
+                current["b64bad"] = int(match.group("seq"), 16)
             continue
 
         match = RE_END.search(raw)

@@ -1918,6 +1918,22 @@ CON ' ---- The .cap export: getting a capture OFF the board, verifiably ----
     CAP_CRC32_DIGITS = 8
     CAP_HEAD_BYTES  = 8                         ' sector bytes stamped into the header
 
+    ' *** THE ALPHABET IS RE-READ DURING THE EXPORT, NOT ONLY BEFORE IT. *** capB64SelfTest()
+    ' runs once, at the top of exportBlock(), and certifies the table as it stands THEN. The
+    ' MODE C failure shape says the table is wrong AT READ TIME: corruption confined to the
+    ' base64 payload while the sequence and CRC fields stay clean, landing exclusively at
+    ' payload position 3 mod 4, through an index masked to 0..63 that therefore ALWAYS
+    ' resolves inside a 64-entry ASCII table. Corrupt SOURCE data selects a different VALID
+    ' character; only a wrong TABLE can emit a non-ASCII byte. A once-at-the-top self-test is
+    ' blind to that by construction, which is the whole reason this exists.
+    CAP_B64_TABLE_LEN = 64                      ' alphabet bytes, not counting the terminator
+    ' Re-check cadence, in emitted data lines. *** IT IS OFF THE TIMING-CRITICAL PATH. *** The
+    ' export is a debug() emit at roughly 500 lines/sec, not a bus transaction, so the cost is
+    ' 64 byte-folds every CAP_B64_RECHECK lines -- about 1% of the whole-buffer digest this
+    ' loop already computes, and nothing in it touches the SD bus.
+    CAP_B64_RECHECK = 64
+    CAP_B64_FP_SEED = $0000_B640                ' arbitrary, fixed: only CHANGE is meaningful
+
     CRC16_POLY      = $1021                     ' CCITT-FALSE, NOT reflected
     CRC16_INIT      = $FFFF
     CRC16_VECTOR    = $29B1                     ' CRC-16/CCITT-FALSE of "123456789"
@@ -2059,6 +2075,17 @@ DAT ' ---- capture target and the state shared with the capture cog ----
     capSeqNo    LONG    0                       ' capseq: which capture this is in the transcript
     capCrc32    LONG    0                       ' running CRC-32 over the whole exported buffer
     capArmJoin  LONG    FALSE                   ' TRUE once arm= has emitted a token to join to
+
+    ' Runtime alphabet watch. capB64Fp is the fingerprint taken the moment the self-test
+    ' passed -- the baseline every later read is measured against. *** THE BASELINE IS
+    ' MEASURED, NEVER DECLARED: *** a hard-coded expected value would be a second copy of the
+    ' table to keep in step, and the negative limb below deliberately ships a DIFFERENT table,
+    ' so a literal would fail the healthy build and pass nothing useful.
+    capB64Fp    LONG    0                       ' fingerprint at the moment of certification
+    capB64Bad   LONG    FALSE                   ' latched TRUE on the first disagreeing read
+    capB64BadSeq LONG   0                       ' data-line sequence the first one was seen at
+    capB64High  LONG    FALSE                   ' latched TRUE if any table byte had bit 7 set
+    capB64Reads LONG    0                       ' how many times the table was re-read
 
     ' The head of the exported buffer, stamped into the header as fixhead. It is copied rather
     ' than read at format time so the field says what was EXPORTED even if something later
@@ -6384,6 +6411,14 @@ PRI exportCapture(pBuf, nBytes, halfPeriod, spiHz) | offset, chunk, seqNo, idx
         capEmitLine()
         return
 
+    ' *** THE BASELINE IS TAKEN HERE, ONE STATEMENT AFTER THE TABLE WAS CERTIFIED, *** so what
+    ' every later read is compared against is the table the self-test actually vouched for
+    ' rather than whatever was in DAT when the method was entered.
+    capB64Bad := FALSE
+    capB64High := FALSE
+    capB64Reads := 0
+    capB64Fp := capB64Fingerprint()
+
     capCrc32 := CRC32_INIT
     ' The head sample is copied for the header BEFORE anything is emitted, so fixhead names
     ' what was exported rather than what the buffer happens to hold once the export is over.
@@ -6413,6 +6448,35 @@ PRI exportCapture(pBuf, nBytes, halfPeriod, spiHz) | offset, chunk, seqNo, idx
             capCrc32 := crc32Byte(capCrc32, BYTE[pBuf][offset + idx])
         offset += chunk
         seqNo++
+#ifdef B64_NEG_RUNTIME
+        ' *** THE NEGATIVE LIMB OF THE RUNTIME WATCH, AND IT IS A DIFFERENT FAULT FROM
+        ' *** B64_NEG_CORRUPT. *** That flag ships a wrong table at COMPILE time, so
+        ' capB64SelfTest() catches it before a single line is emitted and the export refuses --
+        ' which proves the pre-export gate and says nothing at all about this one. The failure
+        ' shape under investigation is a table that was RIGHT when certified and wrong later,
+        ' and the only way to show this watch can see that is to make it happen.
+        '
+        ' *** IT IS INJECTED HERE, NOT INSIDE capB64ReCheck(), *** because a detector that
+        ' plants its own fault tests only that it can read what it just wrote. This scribble is
+        ' upstream of the check, on the same DAT the emitter reads, and capPutB64() goes on
+        ' spending the corrupted table for the rest of the run -- so the arm also produces a
+        ' genuinely bad payload the host must reject, rather than a warning attached to a
+        ' perfectly good capture.
+        '
+        ' Bit 7 is set deliberately: it models the measured signature -- a non-ASCII byte
+        ' reaching the wire through an index masked to 0..63 -- and so exercises the high-bit
+        ' latch as well as the fingerprint.
+        if seqNo == CAP_B64_RECHECK * 2
+            capB64Alpha[19] := $E9
+#endif
+        if (seqNo // CAP_B64_RECHECK) == 0
+            capB64ReCheck(seqNo)
+
+    ' *** THE FINAL READ IS UNCONDITIONAL, *** so a table that went wrong inside the last
+    ' partial cadence window is still caught. Without it the tail of every export -- up to
+    ' CAP_B64_RECHECK lines of it -- would be unwatched, and the cadence would silently define
+    ' a blind spot at exactly the end of the run.
+    capB64ReCheck(seqNo)
 
     ' *** THE TRAILER IS THE CHECK THAT MATTERS MOST, AND IT IS THE ONE A PER-LINE CHECKSUM
     ' *** CANNOT REPLACE. *** Corruption on a short local serial link is rare; TRUNCATION is
@@ -6425,6 +6489,19 @@ PRI exportCapture(pBuf, nBytes, halfPeriod, spiHz) | offset, chunk, seqNo, idx
     capPutDec(nBytes)
     capPutStr(@capEndCrc)
     capPutHex(capCrc32 ^ CRC32_INIT, CAP_CRC32_DIGITS)
+    capEmitLine()
+
+    ' *** REPORTED PASS OR FAIL, ALWAYS. *** This object's own rule, already stated on the two
+    ' checksum self-tests: a check that prints only when it fires is silent on the run where
+    ' somebody needs to know it ran, and every clean run is then indistinguishable from a run
+    ' where the check was never wired in at all.
+    capPutStr(@capB64Watch)
+    capPutDec(capB64Reads)
+    capPutStr(@capB64WatchSep)
+    capPutStr(verdictWord(not capB64Bad))
+    if capB64Bad
+        capPutStr(@capB64WatchAt)
+        capPutHex(capB64BadSeq, CAP_SEQ_DIGITS)
     capEmitLine()
 
     capSeqNo++
@@ -7186,6 +7263,75 @@ PRI capB64SelfTest() : ok
     ok := b64OneCase(2, @b64Want2, @b64Lbl2) and ok
 
 
+PRI capB64Fingerprint() : fp | idx, tblByte
+' Fold the 64 alphabet bytes into one order-sensitive value, and latch separately whether any
+' of them has bit 7 set.
+'
+' *** ORDER-SENSITIVE ON PURPOSE. *** A plain sum cannot tell 'T' at 19 and 'U' at 20 from 'U'
+' at 19 and 'T' at 20 -- and a transposition is exactly the corruption class the compile-time
+' negative limb already models at index 19. The index is mixed in with the byte so position
+' matters, and the multiply carries earlier bytes forward into later ones.
+'
+' *** IT DEPENDS ON NO TABLE. *** crc32Byte() would have been the obvious tool and is the
+' wrong one here: it reads crcTab32, which is generated at runtime into the SAME DAT region
+' the suspected scribble lands in. An instrument that shares a failure mode with its subject
+' cannot report on it, so this uses arithmetic only.
+'
+' @returns fp - The fingerprint. Only CHANGE in it is meaningful; the value itself is not
+'   published anywhere and no reader should expect a particular one
+' @local idx - Walks the alphabet
+' @local tblByte - The byte at idx
+
+    fp := CAP_B64_FP_SEED
+    repeat idx from 0 to CAP_B64_TABLE_LEN - 1
+        tblByte := capB64Alpha[idx]
+        ' *** THE HIGH-BIT TEST IS THE SHARP ONE AND IT IS SEPARATE FROM THE FINGERPRINT. ***
+        ' The fingerprint says the table CHANGED. This says it changed in the specific way the
+        ' failure shape names: a table byte that is not ASCII is the only thing that can put a
+        ' non-ASCII byte on the wire through an index masked to 0..63.
+        if tblByte & $80
+            capB64High := TRUE
+        fp := (fp * 33) ^ (tblByte + idx)
+
+
+PRI capB64ReCheck(seqNo) | fp
+' Re-read the alphabet mid-export and latch the first disagreement, naming the line it was
+' seen at. *** IT NEVER ABORTS THE EXPORT. *** The transcript is the only channel this
+' instrument has, and a run that stops on detection destroys the evidence it just found --
+' the same reason capLineOver reports after the block instead of bailing out of it.
+'
+' *** FIRST ONE WINS, AND THE SEQUENCE IS THE POINT. *** Where in the stream the table went
+' wrong is the measurement; a later re-detection of the same fault adds nothing and would
+' overwrite the only number worth having.
+'
+' @param seqNo - The data line about to be, or just, emitted -- where the fault is anchored
+' @local fp - The fingerprint read this time
+
+    capB64Reads++
+    fp := capB64Fingerprint()
+    if fp == capB64Fp
+        return
+
+    if not capB64Bad
+        capB64Bad := TRUE
+        capB64BadSeq := seqNo
+        ' Announced INSIDE the block, where its position among the data lines is itself
+        ' evidence. capPutB64 spends only A-Za-z0-9+/=, so a line opening "[[" can never be
+        ' payload -- and cap_extract.py is taught to refuse on this marker rather than skip it
+        ' as an unknown line, because a warning nothing reads is a discovery failure that
+        ' renders as a zero.
+        capLineLen := 0
+        capPutStr(@capB64BadMark)
+        capPutHex(seqNo, CAP_SEQ_DIGITS)
+        capPutStr(@capB64BadFp)
+        capPutHex(fp, CAP_CRC32_DIGITS)
+        capPutStr(@capB64BadWant)
+        capPutHex(capB64Fp, CAP_CRC32_DIGITS)
+        capPutStr(@capB64BadHigh)
+        capPutStr(verdictWord(not capB64High))
+        capEmitLine()
+
+
 PRI capField(pKey, value)
 ' Append "key=<decimal> ". The key string carries its own "=", so no call site can spell the
 ' separator differently from another.
@@ -7540,6 +7686,17 @@ DAT ' ---- report strings ----
     capOverflow BYTE    "  *** .cap LINE BUFFER OVERFLOW: at least one line was assembled short and", 13, 10
                 BYTE    "  *** its CRC-16 will fail at the host, which will name the sequence number.", 13, 10
                 BYTE    "  *** THE CAUSE IS OURS, NOT THE WIRE. Raise CAP_LINE_MAX.", 0
+
+    ' The runtime alphabet watch. The marker opens with "[[" so it is unambiguously structure,
+    ' and cap_extract.py REFUSES on it -- see capB64ReCheck() for why skipping it would be the
+    ' discovery-failure-renders-as-zero defect rather than tolerance.
+    capB64BadMark BYTE  "[[CAP-B64BAD]] seq=", 0
+    capB64BadFp BYTE    " fp=", 0
+    capB64BadWant BYTE  " want=", 0
+    capB64BadHigh BYTE  " ascii=", 0
+    capB64Watch BYTE    "  [cap] capB64Alpha runtime watch: ", 0
+    capB64WatchSep BYTE " reads : ", 0
+    capB64WatchAt BYTE  "  first disagreed at seq=", 0
 
     capHexDigits BYTE   "0123456789ABCDEF", 0
     ' Standard base64 alphabet. It spends only A-Za-z0-9+/=, which is exactly why a line

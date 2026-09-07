@@ -187,6 +187,32 @@ def main():
 
     complete = build_transcript(payload, capseq=0)
     partial = build_transcript(synthetic_samples(288), capseq=1)[:-1]
+    # --- the producer's runtime alphabet warning -------------------------
+    # *** BOTH LIMBS, AND THE CONTROL IS THE ONE THAT MATTERS. *** The warning
+    # is injected into a transcript that is otherwise PERFECT: every CRC-16
+    # matches, the sequence is unbroken, and the CRC-32 trailer agrees. So the
+    # control below proves the extraction genuinely succeeds without the marker,
+    # which is what makes the refusal attributable to the marker and nothing
+    # else. Without that pairing this would pass just as happily on a checker
+    # that refused every transcript it was shown.
+    lines = build_transcript(payload)
+    run("a clean transcript with no [[CAP-B64BAD]] still extracts (control)",
+        lines, 1, None, payload)
+
+    lines = build_transcript(payload)
+    lines.insert(4, "[[CAP-B64BAD]] seq=000002 fp=1234ABCD want=DEADBEEF ascii=FAIL")
+    run("the producer disowning its alphabet is REFUSED, naming its seq",
+        lines, 0, 2)
+
+    # The marker must survive the harness timestamp prefix for the same reason
+    # every other line does -- the bench captures through a prefixing terminal,
+    # and a warning that only works on unprefixed logs does not work on the runs
+    # that actually happen.
+    lines = build_transcript(payload, prefix="[2026-09-07T14:21:35.084] Cog0    ")
+    lines.insert(4, "[2026-09-07T14:21:35.084] Cog0    "
+                    "[[CAP-B64BAD]] seq=000002 fp=1234ABCD want=DEADBEEF ascii=FAIL")
+    run("the warning is honoured through a harness prefix too", lines, 0, 2)
+
     run("a truncated SECOND block does not cost the first",
         complete + partial, 1, None)
 
