@@ -7764,3 +7764,122 @@ $(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 cont
 
 ⭐ **Runs 1, 2 and 3 need no card at all.** If seating is inconvenient, those three still close the
 reporter certification and the owed silicon limb, and that is most of this crossing's value.
+
+---
+
+# ⭐ BENCH RUN ORDER — 2026-09-07, CROSSING 29. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#183» observer gate (runs 1–2, the calibration that unblocks it), «#182» export
+diagnosis (run 3). Sprint 1 sections 5 and 1.3.
+
+**Authoring side:** the Linux dev container. **SHA to run:**
+
+```bash
+git log --oneline -1 -- src/ diagnostic-tests/     # must print: 3c52ae6
+git log --oneline -1 -- src/micro_sd_fat32_fs.spin2   # driver: 66bfde5, UNCHANGED this crossing
+```
+
+⭐ **Crossing 28 was the most productive crossing this campaign has had, and three of its four
+findings were yours rather than mine.** The reporter is certified, the refusal is proven on
+silicon both limbs, and the export completed whole on the arm that was 0-for-2. Thank you.
+
+⚠ **Power-cycle the board FIRST — one is owed.** Run 5 hung and the board state after it is
+unknown. Treat the first run after the cycle as the trustworthy one.
+
+---
+
+## 1. ⭐⭐ RUNS 1 AND 2 — the witness calibration. ⛔ NO CARD. This is the crossing's centre.
+
+**You were right, and the reasoning is the reason this arm exists.** Four counters that are all
+genuinely dead do not track their primes to within one count at magnitudes from 211 to 1009, while
+source equals mirror exactly on all three and the control reads on-model. **The gate's refusal was
+correct; what is wrong is the calibration.**
+
+⛔ **I did NOT change `OBS_WIT_*` to `nPrime-1`.** That would make the gate agree and it is exactly
+how `G1_EXPECTED_RISES` became wrong and stayed wrong — a constant fitted to an observation can
+never disagree with anything again. **The primes are untouched.** Instead:
+
+```bash
+cd tools && ./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D OBS_WIT_CAL -t 120
+```
+
+**RUN 2 is the same command again after a second power cycle** — the arm is cheap and one
+repetition tells us whether the delta is stable.
+
+`-D OBS_WIT_CAL` sweeps the injected count over `1, 2, 3, 10, 211, 409, 601, 1009` and runs **both
+enable orderings side by side**: ordering A is `DIRH` then `WYPIN` as `witnessOne()` ships today,
+ordering B is `WYPIN` then `DIRH` as `p2kbArchSmartPin01110`'s own example writes it. It prints the
+delta for each. **The arm prints its own reading rules**, registered before it ran:
+
+| what the delta column shows | what it means |
+|---|---|
+| **A = −1, B = 0** | ⭐ the **enable ORDER** is the cause. One line in `witnessOne()`, and **the primes stand unchanged.** The most likely outcome and the cheapest. |
+| **both −1, flat in n** | the enable is innocent — one edge is lost at the injection loop's own boundary. |
+| **delta grows with n** | ⛔ not an off-by-one at all. The witness mechanism is the wrong shape and design §4 needs rework, not a patch. |
+| **both 0** | it does not reproduce off-capture, so the fault is contextual and this arm is the wrong probe. ⚠ Say so — that is a real result and it redirects the whole diagnosis. |
+
+⚠ **Small `n` values are in the sweep deliberately:** an enable-boundary fault is visible at `n=1`
+and `n=2` and invisible at `n=1009`.
+
+---
+
+## 2. RUN 3 — repeat run 5 VERBATIM. **CARD NEEDED.** ⛔ Power-cycle immediately before it.
+
+```bash
+./run_test.sh ../diagnostic-tests/SD_bus_capture.spin2 -D EXPORT_CAP -D OBS_NO_MISO -t 300
+```
+
+**This is your own offer and I am taking it.** Run 5 died between byte pair +9 and +10 at 143
+emitted lines, silent for 4 min 53 s. **The question it settles is deterministic vs intermittent,
+and nothing else can settle it.**
+
+⭐ **Your three observations on this are recorded and I am not overriding any of them:** run 5 died
+at 143 lines where run 4 completed at 2593, so a cumulative record ceiling does not fit; the failure
+point moves between attempts, unlike the crossing 23/24 hang which was deterministic at pad 3; and
+run 5 got **past** the seam census that killed round 78's attempt 2. **Build-specific is not
+excluded** and this run is what tests it.
+
+| what you see | what it means |
+|---|---|
+| hangs again at or near byte pair +9/+10 | ⭐ **DETERMINISTIC and build-specific.** That is a named, findable fault and the best outcome available. |
+| hangs at a **different** point | intermittent, consistent with round 78. Record the point; the moving failure point is itself the signature. |
+| **completes** | ⚠ ⛔ **NOT "fixed"** — an intermittent fault going quiet. Record it as one more sample; we need a rate, not a green run. |
+| never starts / board misbehaves | the power cycle owed after run 5's hang was not enough. Say so and stop. |
+
+⚠ **`-D OBS_NO_MISO` is kept deliberately** so this is a *verbatim* repeat and changes exactly one
+variable: board state.
+
+---
+
+## 3. ⛔ NOT THIS CROSSING
+
+- **Re-running run 4** (the `EXPORT_CAP` full gate). Tempting, but run 3 is the higher-information
+  run and I would rather spend the card time there. ⭐ Your offer is noted and stands for next time.
+- **Any gate adjustment.** ⛔ The observer gate is untouched this crossing and must stay untouched
+  until the calibration says what to fix.
+- **Punch (x)**, deliberate wedges, `-D TX_HP5`, «#172». ⛔ Never format `$0000_0E2F`.
+
+---
+
+## 4. WHAT I FIXED FROM YOUR HAND-BACK, so you can check I understood it
+
+- **`[[CAP-DONE]]` truncation, 3 of 3.** You had it exactly: the drain sat *before* the marker. A
+  drain now sits between the marker and `END_SESSION`. ⭐ The marker built to make truncation
+  attributable was producing the very artifact it existed to explain.
+- **`run_test.sh` blind to `-> GUARD FAIL`.** Fixed — and sweeping the framework for its actual
+  failure vocabulary found **two more** it was blind to: `Sub-FAIL`, and `SETUP FAILED`, which is
+  the line announcing that dependent tests were *skipped*. Both limbs measured.
+- **G1 failing against a known-wrong expectation.** Acknowledged, not fixed here — that is
+  «#182»/«#184» and it is on the list rather than lost.
+
+---
+
+## THEN HAND BACK
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+⭐ **Runs 1 and 2 need no card.** If seating or card state is a problem, those two alone unblock
+«#183», which is the thing actually holding the gate.
