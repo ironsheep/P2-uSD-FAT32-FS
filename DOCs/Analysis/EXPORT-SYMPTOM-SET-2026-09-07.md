@@ -46,20 +46,52 @@ except the sequence — which caught it. That is the sequence field earning its 
 
 ---
 
-## 3. P2KB, and it is not speculation
+## 3. ⛔ A CLAIM I MADE AND RETRACTED THE SAME DAY
 
-`p2kbArchDebugInterrupt` (Silicon Doc v35, part1-cog pages 26–28):
+I cited `p2kbArchDebugInterrupt`'s limitation — *"Debug can disrupt streamer operations.
+Workaround: disable debug when using streamer"* — as though it applied here. **It does not, and
+Stephen caught it.** The capture and the export are **strictly sequential, by design, for exactly
+this reason.** Verified across every export path:
 
-- Debug is the **highest-priority interrupt** — *"can interrupt any code including other interrupt
-  service routines."*
-- *"Debug ISR hub access **affects timing**."*
-- ⛔ Under `limitations`: **"streamer_interaction: Debug can disrupt streamer operations.
-  Workaround: disable debug when using streamer."**
+| path | capture cog stopped before the export? |
+|---|---|
+| `go()` main flow | `waitCapture()` at `:2403` COGSTOPs at `:3420`; export at `:2546` ✅ |
+| `ARM_AT_INIT_CLOCKS` | `runInitClockCapture()` calls `waitCapture()` at `:5235`, returns, then export at `:2322` ✅ |
+| `CERT_EXPORT` | `certFill()` fills `capBuf` **by arithmetic** — no capture cog is ever launched ✅ |
 
-This instrument uses **the streamer to capture and `debug()` to export**. The interaction is
-documented by the vendor, at the exact intersection this vehicle sits on.
+⭐ **The lesson is not "check P2KB" — I did check it.** It is that an authoritative quotation
+applied without verifying its **precondition** is still a borrowed claim. The design had already
+closed that door and I reopened it on paper.
 
----
+⭐⭐ **What IS true from the same source, and it is about debug rather than the streamer:**
+`DEBUG_COGS` (`p2kbSpin2SpecialConfigurationSymbols`) is an **8-bit mask, bit N = cog N, default
+`%1111_1111`** — *"if a cog's bit is clear, debug() statements running on that cog will NOT produce
+output, even if the code was compiled"*, and it is listed as *"useful for reducing debug overhead
+in multi-cog applications."* ⛔ **It is set NOWHERE in this tree**, so every run we have ever taken
+gave all eight cogs debug capability. This vehicle runs three cogs; only one ever emits. Added as
+`-D DEBUG_COGS_MAIN`.
+
+## 3b. ⛔⛔ THE ATTRIBUTION GAP IN EVERYTHING ABOVE
+
+**Every symptom in §1 was observed by comparing the DECODED LOG against what the producer was
+supposed to emit.** That comparison merges four segments into one verdict:
+
+> P2 emit → USB/serial link → `pnut-term-ts` decode → `run_test.sh` sanitiser → log file
+
+Stephen has ruled the decode lossless, and the sanitiser is measured (`CTRL_SET` is control bytes
+only). ⛔ **But nothing we own separates the P2's emit from the link.** So when §2 says *"the bytes
+handed to the transmitter were not what the cog had just assembled"*, that places S2 and S3 at the
+**producer** on evidence that cannot put them there. Read §2 as *"the bytes that reached the log
+were not the ones the rule predicts"* until D6 below says which segment.
+
+⭐ A HYPOTHESIS ALREADY IN THE SOURCE that I walked past, and it is measured rather than argued
+(`SD_bus_capture.spin2`, the comment above the main export call): *"ARM 1 moved 2 390 lines in
+4.762 s = 1.99 ms per line. The A limb ran ELEVEN LINES AT THE SAME ~2 ms CADENCE and then
+stalled... What differs between the arm that finished and the arm that did not is not the export at
+all — it is HOW MUCH WAS PRINTED BEFORE IT: `CERT_EXPORT` carries 93 DEBUG records, `EXPORT_CAP`
+carries 208."* **The export does not decelerate; it hits a wall.** ⚠ And its own counter-evidence:
+nine truncations at nine **distinct** points argues against a fixed cumulative ceiling, which would
+stop in the same place every time. Both halves are recorded.
 
 ## 4. ⛔ What is UNDECIDABLE from this evidence, and why more captures cannot fix it
 
@@ -134,5 +166,30 @@ truncation from corruption, so inheriting the candidates meant inheriting a symp
 | **D3** | Same transmitter, one arm waiting for transmit completion between records | If S1–S5 vanish → the `capLine` hand-off race is confirmed and the fix is in the emit path |
 | **D4** | Post-export stack guard and watermark (`b119ef9`, already built) | Whether the capture cog's 64 longs are anywhere near their wall |
 | **D5** | Records carrying the same bytes in **hex and base64** side by side | Table/encoder fault vs. wire fault, per record. The current format has this by accident — hex framing stayed clean through all 220 corrupted lines, which is what rules out the wire |
+| **D6** | ⭐⭐ `pnut-term-ts -u` — the **USB-level TX/RX byte dump**, wired through `run_test.sh` as `-u` | **THE ATTRIBUTION GAP IN §3b.** It splits the chain in the middle: *rule vs. USB bytes* = producer; *USB bytes vs. decoded log* = host chain. Available on every arm, costs a character |
+| **D7** | `-D DEBUG_COGS_MAIN` (`%0000_0001`) against the default `%1111_1111` | Whether the **other cogs' debug capability** is involved at all. One constant, one rebuild; a null result removes a candidate rather than leaving it open |
+
+### ⭐ What D6 settles, per symptom — pre-registered
+
+| symptom | USB dump shows | verdict |
+|---|---|---|
+| **S1** truncation | bytes continue past the last logged line | host chain stopped, not the P2 |
+| | byte stream stops too | the P2 stopped, or the link died — and *mid-record vs. at a record boundary* further splits those |
+| **S2** empty record | a bare CR/LF on the wire | the P2 emitted an empty string |
+| | the full record on the wire | the host chain lost the payload |
+| **S3** stale record | the same bytes twice | the producer sent it twice |
+| | once only | the host chain duplicated it |
+| **S4** corruption | a non-ASCII byte at that position | producer-side — **and it names the byte, which we do not currently have** |
+| | `f` on the wire | the corruption is host-side decode ⛔ which would contradict the losslessness ruling, so it is a large finding either way |
+| **S5** garbage | what those bytes actually are | — |
+
+⭐ **And the TX side makes a candidate visible that nothing else could:** flow control, a break, or
+host-side buffer behaviour during a continuous 2 Mbaud burst. Host-side overrun would fit truncation
+at varying points and a dropped record, and it is invisible in every observation taken so far.
+⚠ It would not obviously produce a **byte-identical duplicate**, so S3 still points elsewhere.
+
+⭐⭐ **Run the soak (§D1) WITH `-u` and there are three independent views of every record** — the
+rule, the wire, and the log. Two comparisons, and between them the fault is bracketed to one
+segment of the path. That is the complete triangulation, and none of it needs a card.
 
 ⭐ **D1, D2, D3 and D5 are one vehicle.** That is the next build, and none of it needs a card.

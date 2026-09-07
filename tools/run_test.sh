@@ -61,6 +61,7 @@ usage() {
     echo "  --external - Compile with -D SD_PINS_EXTERNAL (external SD header, base pin 16)"
     echo "               Default (no flag): P2 Edge onboard SD slot."
     echo "  -D <sym>   - Pass -D <sym> through to pnut-ts (repeatable)"
+    echo "  -u         - Pass -u to pnut-term-ts: dump USB-level TX/RX bytes for study"
     echo "  --cache-verify - Compile twice, cached and uncached, and FAIL if they differ."
     echo "                   AUTOMATIC below pnut-ts v1.55.5, which is where the cache"
     echo "                   defect we reported on 2026-08-30 was fixed. At or above that"
@@ -98,6 +99,7 @@ PIN_DEFINE_FLAG=""
 CACHE_VERIFY=${CACHE_VERIFY:-auto}
 STACK_DEFINE_FLAG=""
 EXTRA_DEFINE_FLAGS=""
+EXTRA_TERM_FLAGS=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -130,6 +132,28 @@ while [[ $# -gt 0 ]]; do
             fi
             EXTRA_DEFINE_FLAGS="${EXTRA_DEFINE_FLAGS} -D $2"
             shift 2
+            ;;
+        -u|--usb-dump)
+            # *** PASS -u THROUGH TO pnut-term-ts: THE USB-LEVEL TX/RX BYTE DUMP. ***
+            #
+            # WHY THIS EXISTS. Every symptom this project has gathered about the .cap export
+            # -- nine truncations, an empty record, a record re-sent byte-identically, 574
+            # lone garbage records -- was observed by comparing the DECODED LOG against what
+            # the producer was supposed to emit. That comparison merges FOUR segments into
+            # one verdict: the P2's emit, the USB/serial link, pnut-term-ts's decode, and this
+            # script's own sanitiser. So "the bytes that reached the log are wrong" has never
+            # been able to say WHICH of the four did it.
+            #
+            # -u dumps the bytes at the USB level, below the decode, which splits that chain
+            # in the middle: producer-vs-link on one side, terminal-vs-harness on the other.
+            # It is a flag on a tool the bench already runs, so it costs a character.
+            #
+            # *** IT IS NOT ON BY DEFAULT, DELIBERATELY. *** A byte-level dump of a 2_390-line
+            # export is large, and a run taken WITH it is a different arm from one taken
+            # without -- if the dumping itself ever changed a result, a default-on flag would
+            # have hidden that from us permanently.
+            EXTRA_TERM_FLAGS="${EXTRA_TERM_FLAGS} -u"
+            shift
             ;;
         -h|--help) usage ;;
         *) echo -e "${RED}Error: Unknown option: $1${NC}"; usage ;;
@@ -334,7 +358,14 @@ BEFORE_TIME=$(date +%s)
 # if it disagrees. The sources bake DEBUG_BAUD = 2_000_000, so the binary already
 # carries the right rate. (-b is only for attach-to-running-P2 with no download.)
 RUN_START=$(date +%s)
-pnut-term-ts --headless -r "$BIN_FILE" --end-marker --timeout "$TIMEOUT_SECS"
+# *** THE ARM IS RECORDED IN THE LOG, NOT ONLY ON THE COMMAND LINE. *** A dump taken with
+# -u and one taken without are different arms, and a transcript that cannot say which it is
+# gets compared against the wrong baseline weeks later. The same reason the .cap header
+# carries its own arm= field.
+if [[ -n "$EXTRA_TERM_FLAGS" ]]; then
+    echo "  Term flags: ${EXTRA_TERM_FLAGS# }"
+fi
+pnut-term-ts --headless -r "$BIN_FILE" --end-marker --timeout "$TIMEOUT_SECS" $EXTRA_TERM_FLAGS
 PNUT_EXIT_CODE=$?
 RUN_END=$(date +%s)
 RUN_ELAPSED=$((RUN_END - RUN_START))
