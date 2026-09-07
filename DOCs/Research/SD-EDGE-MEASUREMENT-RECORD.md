@@ -7,6 +7,28 @@ This is the artifact sprint plan §11 ruling 6 asks for. It records what the twe
 measurements returned, each against the expectation registered **before** the run, and what
 each departure does and does not license anyone to conclude.
 
+> ⚠⚠ **THE SUBSTRATE IS PRESENT BUT NOT TRACKED, AND THAT HAS AN EXPIRY NOBODY HAS DATED.**
+>
+> ✅ **Verified 2026-09-07:** both `.cap` files named below are on disk in `TEMP-NO-COMMIT/`
+> (230 041 and 230 070 bytes) and **still measurable** — `python3 tools/cap_measure.py
+> TEMP-NO-COMMIT/SD_bus_capture_260901-022958.0.cap --reference v2` reproduces the readings today.
+> So every row here can be re-derived and adjudicated **right now**.
+>
+> ⛔ **What is not true is that they are SAFE.** `TEMP-NO-COMMIT/` is **untracked** — not ignored
+> by a rule, simply never added — so there is exactly **one copy**, in a working tree the container
+> and the bench share over virtiofs. It survives no clean checkout, no fresh clone, and no tidy-up
+> of that directory. Stephen ruled on 2026-09-07 that `.cap` files are not worth keeping until a
+> certification run exists, because until then we cannot know which measurements provided
+> certification. **That ruling stands and this note is not an argument against it** — it records
+> the consequence so a future reader is not surprised by it.
+>
+> ⭐ **The practical instruction: if you need to re-verify a row against the substrate, do it while
+> the files are there.** After that, what survives is the METHOD rather than the evidence — the
+> commands at the end of this document are exact, `cap_measure.py` is certified 111/0 against
+> synthetic content, and every row records the expectation registered **before** the run, so a
+> fresh capture can be measured the same way against the same pre-registration. A later
+> disagreement with no substrate to adjudicate it is two observations, not one of them being wrong.
+
 ---
 
 ## 1. What was measured, and why these two captures
