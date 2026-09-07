@@ -31003,3 +31003,75 @@ chance comes from a completing `EXPORT_CAP` run — which is the thing that succ
 
 **No wedge, no hang.** The board came back cleanly from run 3's hang on one cycle, as it did after
 run 5's.
+
+## ⭐⭐⭐ CROSSING 30, EXPORT_CAP ATTEMPT 1 of 3 — **COMPLETED**. 04:57:58Z → 04:58:20Z (13 s).
+
+Plain `-D EXPORT_CAP`, no `OBS_NO_MISO`. Board cycled first, asserted: Stephen @ 04:57Z ("rdy");
+first run after it. Card `$3354_9024`, confirmed by artifact. Exit 0.
+`tools/logs/SD_bus_capture_260906-225820.log`, 2 593 lines, ASCII.
+
+### 1. ⭐⭐ THE OBSERVER GATE PASSES ALL THREE CHANNELS — ITS FIRST NON-VOID READING EVER
+
+```
+control P47 -> P50 (MISO pad): 3   expect 3 (this run's MISO mirror)
+MISO: P55 src=3   mir(P50)=3   wit=1_009/1_009  PASS
+MOSI: P56 src=18  mir(P51)=18  wit=601/601      PASS
+CS  : P57 src=2   mir(P52)=2   wit=409/409      PASS
+```
+`[[CAP-H]] gates=G1:FAIL,…,G10:PASS,G11:PASS,G12:PASS`
+
+**Every witness reads its prime exactly**, on a real capture with a card in the socket — not just
+in the card-free calibration arm. G10/G11/G12 have never returned anything but `NOTTESTED` before.
+
+### 2. ⭐⭐ THE BEFORE/AFTER SHOWS THE FIX TOUCHED EXACTLY ONE COLUMN AND NOTHING ELSE
+
+Same arm, same card, same sector, 41 minutes apart:
+
+```
+crossing 28 run 4 (broken enable):  miso:3:3:1010:1009  mosi:18:18:602:601  cs:2:2:410:409  ctl:3:3:212:211
+crossing 30 attempt 1 (pinl fix) :  miso:3:3:1009:1009  mosi:18:18:601:601  cs:2:2:409:409  ctl:3:3:211:211
+                                          ^^^^ ^^^^           ^^^^^ ^^^         ^^^ ^^^          ^^^ ^^^
+                                          src and mir IDENTICAL in every channel; only the WITNESS moved, by -1
+```
+
+⭐ **This is the shape a correct fix has.** `src` and `mir` — the two numbers the gate actually
+compares — are **unchanged in all four channels**. Only the witness self-check moved, by exactly the
+one count the calibration predicted. The fault was never in the measurement; it was in the
+instrument's proof that it was awake, and the repair left the measurement alone.
+
+### 3. ⭐⭐ THE `[[CAP-DONE]]` DRAIN FIX IS NOW EXERCISED AND WORKS
+
+```
+22:58:19.935  [[CAP-DONE]] captures=1        <- whole, untruncated
+22:58:20.127  END_SESSION detected           <- 192 ms later
+```
+
+Against crossing 28, where the marker came out as `[[CAP-D` with `END_SESSION` in **the same
+millisecond**, 3 runs of 3. The drain now sits between the marker and `END_SESSION` and the gap is
+**0.192 s**. ✅ The finding I reported and refused to call verified last crossing is verified now,
+by the only thing that could exercise it — a completing export.
+
+### 4. The export itself, and a reproducibility bonus
+
+`[[CAP-END]] lines=2390 bytes=229376 crc32=999FEC6D`, 2 390 `[[CAP-D]]` lines.
+
+⭐ **`crc32=999FEC6D` is byte-identical to crossing 28 run 4's trailer** — same card, same sector,
+different power cycle, 41 minutes apart, and a materially different build in between. The export is
+reproducible content-for-content, which is a stronger statement than "it ran twice".
+
+### ⛔ THE RATE — AND WHY I AM NOT POOLING IT NAIVELY
+
+**A completion is one sample, not a fix**, exactly as the order says. The honest tally:
+
+| population | attempts | completions |
+|---|---|---|
+| **this build** (post-`pinl` fix) | **1** | **1** |
+| plain `EXPORT_CAP`, all builds | 4 | 2 |
+| whole family incl. `OBS_NO_MISO` | 6 | 2 |
+
+⚠ **Pooling across builds is questionable and I say so rather than quoting the flattering number.**
+Round 78's two hangs predate the observer gate, the drain fix and the witness fix; the build has
+changed materially three times since. The only population that is clean is the first row, and it has
+**one sample**. Two more attempts follow.
+
+**No wedge, no hang, no unplanned intervention.**
