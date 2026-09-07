@@ -79,6 +79,7 @@
 CON
     _CLKFREQ = 350_000_000
 
+
     TX_PAYLOAD_BYTES = 24                       ' raw bytes per record -> 32 base64 + 48 hex
     TX_B64_CHARS   = 32
     TX_HEX_CHARS   = 48
@@ -94,6 +95,26 @@ CON
 
     TX_GAP_US      = 50                         ' only consulted under -D TX_GAP
 
+    ' *** THE BISECTION ARMS. ***
+    ' Crossing 33 proved this vehicle carries 50_000 records clean while the capture vehicle
+    ' loses 17-25% of its 2_390-record exports. The soak removed FOUR things at once -- the
+    ' card, the streamer, the driver's worker cog, and the 224 KB capture buffer -- so a
+    ' failure needs one of them and NONE has ever been isolated. Three crossings tested
+    ' all-four-removed against all-four-present, which is one bit we already had.
+    '
+    ' *** THIS VEHICLE IS A ~21x MORE SENSITIVE DETECTOR THAN AN EXPORT: *** 50_000 records
+    ' against 2_390. And that is the point rather than a bonus -- if the hazard were per
+    ' record, 50_000 would fail with near-certainty, and it does not. So a clean 50_000 with a
+    ' component added back genuinely EXONERATES that component, and a failure is unmistakable.
+    '
+    ' *** Neither arm touches the card. It stays seated and untouched -- no physical step is
+    ' needed, and none should be taken.
+    SD_MISO = 58                                ' the capture vehicle's own pins, a
+    SD_MOSI = 59                                ' configuration that has run dozens of times
+    SD_CS   = 60
+    SD_SCK  = 61
+    BISECT_BUF_BYTES = 229_376                  ' the same 224 KB the capture vehicle carries
+
     CRC16_POLY     = $1021                      ' CCITT-FALSE, not reflected
     CRC16_INIT     = $FFFF
     CRC16_VECTOR   = $29B1                      ' CRC-16/CCITT-FALSE of "123456789"
@@ -102,6 +123,18 @@ CON
     ' a control, and a round number so the host expectation is stated rather than derived.
     TX_NEG_AT      = 1_000
 
+
+#ifdef BISECT_WORKER
+OBJ
+    ' *** B1: THE DRIVER'S WORKER COG, AND NOTHING ELSE IT DOES. ***
+    ' start() allocates the API lock and launches the worker; it does NOT touch the card --
+    ' card init is a separate mailbox command we never send. The worker drives CS HIGH
+    ' (deselected), MOSI HIGH and SCK LOW, then spins on `repeat until pb_cmd <> CMD_NONE`
+    ' for the whole run. That spin is what an export runs alongside.
+    ' *** THIS ARM BUNDLES TWO VARIABLES -- the spinning cog AND the LOCKNEW it allocates. If it
+    ' fires, it splits again; saying so now is cheaper than discovering it later.
+    sd : "micro_sd_fat32_fs"
+#endif
 
 PUB main() | idx
 
@@ -112,6 +145,12 @@ PUB main() | idx
 '' checksummed records spelled by a broken CRC would all pass at the host and be trusted.
 ''
 '' @local idx - Record counter
+
+#ifdef BISECT_WORKER
+    ' Launched BEFORE the banner so the cog is spinning for the entire emission, which is the
+    ' condition an export actually runs under. No command is ever sent to it.
+    sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+#endif
 
     txLineLen := 0
     txPutStr(@txBanner)
@@ -408,6 +447,12 @@ DAT ' ---- the line buffer and the record payload ----
     txLineLen   LONG    0
     txLineOver  LONG    FALSE
     txPayload   BYTE    0[TX_PAYLOAD_BYTES]
+#ifdef BISECT_BUFFER
+' *** B2: THE 224 KB CAPTURE BUFFER, AND NOTHING ELSE. *** Declared and never read or written.
+' It tests hub layout and program footprint ALONE -- no cog, no lock, no streamer, no card.
+' A DAT array is not optimised away, so declaring it is the whole arm.
+    bisectBuf   BYTE    0[BISECT_BUF_BYTES]
+#endif
     txT0        LONG    0
     txT1        LONG    0
     txEmitted   LONG    0                       ' records actually emitted
@@ -436,7 +481,15 @@ DAT ' ---- tables and strings ----
     ckPass      BYTE    "PASS", 0
     ckFail      BYTE    "FAIL", 0
 
-#ifdef TX_NEG_ALPHA
+#ifdef BISECT_WORKER
+#ifdef BISECT_BUFFER
+    txArmName   BYTE    "BISECT_WORKER+BUFFER", 0
+#else
+    txArmName   BYTE    "BISECT_WORKER", 0
+#endif
+#elseifdef BISECT_BUFFER
+    txArmName   BYTE    "BISECT_BUFFER", 0
+#elseifdef TX_NEG_ALPHA
     txArmName   BYTE    "TX_NEG_ALPHA", 0
 #elseifdef TX_NEG_STALE
     txArmName   BYTE    "TX_NEG_STALE", 0
