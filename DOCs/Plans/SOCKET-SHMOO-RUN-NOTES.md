@@ -31205,3 +31205,59 @@ and attempt 1 completed. Three attempts is what I said I would spend and it is w
 
 **No wedge, no unplanned intervention.** The board took four cycles this crossing and answered every
 one; every hang cleared on the next cycle.
+
+---
+
+# SESSION 146 / CROSSING 31 — the five-hour timeout arm. BENCH (macOS host).
+
+**Side: the EXECUTING agent (bench).** Baton taken 06:45:27Z. ⭐ **No source changed this crossing** —
+buildable still `c58d3d4`, deliberately, so the gate certified in crossing 30 is not decertified by
+an edit. Driver `66bfde5`. Scoped status clean. The only difference is a command-line timeout.
+
+**I checked the container's analysis against my own logs before running.** All four of my hangs and
+both of my completions carry **zero** U+FFFD, matching the MODE S classification; and the doc's
+stated inclusion rule — *attempts that reached the export at all* — correctly excludes crossing 28
+run 5, which died before `[[CAP-H]]`. I went looking for an arithmetic discrepancy in the 8-of-13
+tally and did not find one.
+
+## ATTEMPT 1 (`-t 18000`) — **COMPLETED**. Run 08:19:42Z → 08:19:57Z, 13 s.
+
+Board cycled first, asserted: Stephen @ 06:48Z ("rdy"). `tools/logs/SD_bus_capture_260907-021957.log`.
+
+**Per-attempt metrics, now first-class per the order:**
+
+| metric | value |
+|---|---|
+| outcome | **completed** |
+| death point | — (2 390 of 2 390 `CAP-D` emitted) |
+| **U+FFFD count** | **0** |
+| trailer | `[[CAP-END]] lines=2390 bytes=229376 crc32=999FEC6D` |
+| `[[CAP-DONE]]` | present, whole |
+| G10/G11/G12 | **PASS / PASS / PASS** |
+| srcmir | `miso:3:3:1009:1009, mosi:18:18:601:601, cs:2:2:409:409, ctl:3:3:211:211` |
+
+⭐ **The completing run cost 13 s at a 18 000 s timeout**, exactly as the order predicted — the
+session ends on `END_SESSION`, not on the timeout, so the five hours are only ever spent on a run
+that actually hangs. That premise is now measured rather than assumed.
+
+⭐ **crc32 `999FEC6D` for the fourth time**, across four power cycles, three sessions and two builds.
+The export's content is reproducible; only its completion is not.
+
+⭐ **The gate passes on a fourth independent capture**, with the same byte-identical numbers. Four
+for four since the `pinl` fix.
+
+### ⚠ A SCHEDULING ARTIFACT, RECORDED SO NOBODY MIS-ATTRIBUTES IT LATER
+
+The backgrounded command was accepted at ~06:48Z but **did not begin executing until 08:19:42Z** —
+about **91 minutes later**. Nothing ran on the board in between, so this is still *the first run
+after the cycle* in the sense «#167» means. But the board sat **powered and idle for an hour and a
+half** between the power cycle and the run, which no previous run in this campaign did — every
+earlier one started within a minute of its cycle.
+
+⛔ **Stated as a fact about the run, not as a hypothesis about the result.** It completed, which is
+the common outcome, so nothing here needs explaining. It is recorded because a *future* run with a
+long cycle-to-run gap might not complete, and at that point this note is the difference between a
+known variable and a mystery. This is the first time the campaign has had one.
+
+**Attempt 1 is a completion, so the order's "repeat until one hangs" is not yet satisfied.** The
+sample that carries the answer is a hang, and this was not one.
