@@ -30951,3 +30951,55 @@ crossing exercised the fix**, and it must not be recorded as verified. It needs 
 - **Card never reseated, never written, never formatted.** Run 3 was a read; volume still unaudited.
 - **Fixtures untouched all session.** Six power cycles this session, every one asserted by Stephen
   on request, every one spent on the first run after it.
+
+---
+
+# SESSION 146 / CROSSING 30 — run 1, the enable-level sweep. BENCH (macOS host).
+
+**Side: the EXECUTING agent (bench).** Baton taken 04:54:16Z. SHA `c58d3d4` verified against the
+tree; driver `66bfde5` unchanged; scoped status clean. Before running I checked the two claims the
+explanation rests on: **`OBS_WIT_*` primes untouched** (1009/601/409/211, no such line in the diff —
+the constant was not fitted to my measurement) and **`startCounter()`'s body genuinely unchanged**
+(its only diff appearances are the comment lines saying why). Board cycled first,
+asserted: Stephen @ 04:56Z ("rdy"); run 1 is the first run after it. No card.
+`tools/logs/SD_bus_capture_260906-225637.log`, ASCII, 5 s, exit 0.
+
+## ⭐⭐⭐ CONFIRMED — THE PRE-REGISTERED ROW, BOTH LIMBS, ALL EIGHT VALUES
+
+```
+n=1      A(enable HIGH)=2      delta 1    B(enable LOW)=1      delta 0
+n=2      A(enable HIGH)=3      delta 1    B(enable LOW)=2      delta 0
+n=3      A(enable HIGH)=4      delta 1    B(enable LOW)=3      delta 0
+n=10     A(enable HIGH)=11     delta 1    B(enable LOW)=10     delta 0
+n=211    A(enable HIGH)=212    delta 1    B(enable LOW)=211    delta 0
+n=409    A(enable HIGH)=410    delta 1    B(enable LOW)=409    delta 0
+n=601    A(enable HIGH)=602    delta 1    B(enable LOW)=601    delta 0
+n=1_009  A(enable HIGH)=1_010  delta 1    B(enable LOW)=1_009  delta 0
+```
+
+**A = +1 at every value, B = 0 at every value.** The registered rule for that pattern:
+*CONFIRMED — enabling with `pinh()` drives OUT high, and this counter's A input IS its own OUT bit,
+so the enable was itself the extra edge.*
+
+⭐ **This is a confirmation with BOTH limbs measured, which is the bar this project sets.** The HIGH
+limb **reproduces** the fault at all eight magnitudes; the LOW limb **eliminates** it at all eight.
+A fix seen only to work has been run, not verified — this one was shown to fail on demand and then
+to stop failing, in the same invocation, with one variable between them.
+
+⭐⭐ **AND THE PRIMES NOW LAND EXACTLY, WITHOUT HAVING BEEN TOUCHED.** With `pinl()` enable the
+counter returns **211, 409, 601, 1009** — the shipped `OBS_WIT_*` constants, unmodified since before
+any of this was measured. That is the difference between a fixed instrument and a fitted one: the
+constant that was never changed is the constant that now agrees. Had `OBS_WIT_*` been set to
+`nPrime-1` in crossing 29, this run could never have distinguished a working enable from a
+mis-declared prime.
+
+**The sign error is corrected in the arm's own printed rules**, where it will actually be read —
+*"DELTA IS COUNTED MINUS INJECTED. A POSITIVE DELTA MEANS THE COUNTER GAINED AN EDGE, NOT THAT IT
+LOST ONE"* — and the refuted ordering limb was deleted rather than kept for symmetry.
+
+**What this does NOT yet establish:** that the observer gate can now return a verdict other than
+VOID *on a capture*. Run 1 exercises the witness in isolation, card-free. The gate's first real
+chance comes from a completing `EXPORT_CAP` run — which is the thing that succeeds about 1 time in 5.
+
+**No wedge, no hang.** The board came back cleanly from run 3's hang on one cycle, as it did after
+run 5's.
