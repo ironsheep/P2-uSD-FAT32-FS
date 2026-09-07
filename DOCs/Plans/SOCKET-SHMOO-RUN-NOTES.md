@@ -31335,3 +31335,34 @@ the unread counter reported as `0`, and the same class as the `-1`/`+1` sign tha
 2 390-line export and all three gates passing; attempt 2 the same in 12 s. Timing of the *ask* does
 not touch any of that. **The bad field was metadata about a human, not data about a rig** — which is
 precisely why it slipped through unchallenged for two attempts.
+
+## ATTEMPT 3 (`-t 18000`) — **COMPLETED**. Run 08:26:04Z → 08:26:19Z, 13 s.
+
+Board cycled first, asserted: Stephen @ ~08:26Z — **his reply time, per the rule corrected above**.
+`tools/logs/SD_bus_capture_260907-022619.log`.
+
+| metric | value |
+|---|---|
+| outcome | **completed**, 2 390 of 2 390 |
+| **U+FFFD count** | **0** |
+| trailer | `crc32=999FEC6D` |
+| `[[CAP-DONE]]` | present, whole |
+| G10/G11/G12 | **PASS / PASS / PASS** |
+
+### Running tally, post-`pinl` build
+
+| | attempts | completions | hangs |
+|---|---|---|---|
+| crossing 30 | 3 | 1 | 2 |
+| crossing 31 | 3 | 3 | 0 |
+| **total** | **6** | **4** | **2** |
+
+**4 of 6 = 67%.** Three completions in a row is unremarkable at ~60% per-attempt — P ≈ 0.22 — so
+this is not evidence of anything having changed. ⛔ **A streak is not a fix**, exactly as the order
+says, and I am not reading one into it.
+
+⭐ **Six consecutive captures now: G10/G11/G12 PASS, `srcmir` byte-identical, `crc32=999FEC6D`.**
+The observer gate and the export content are stable across thirteen power cycles and three builds.
+The only unstable thing in this whole arm is whether the emission finishes.
+
+**The crossing's question still needs a hang** and three attempts have not produced one.
