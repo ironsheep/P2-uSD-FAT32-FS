@@ -30869,3 +30869,85 @@ Everything run 1 settled therefore stands on two cycles rather than one:
   to rule on. I have not touched the gate or the primes.
 
 **No wedge, no hang, no unplanned intervention.** Two cycles, two clean runs.
+
+## ⛔ RUN 3 — `-D EXPORT_CAP -D OBS_NO_MISO`, verbatim repeat of run 5. 04:42:07Z → 04:47:09Z. **HUNG AGAIN.**
+
+Board power-cycled first, asserted: Stephen @ 04:42Z ("rdy"); **run 3 is the first run after it.**
+Card: Lexar red `$3354_9024`, confirmed by the artifact — `[[CAP-H]] … psn=33549024`.
+`tools/logs/SD_bus_capture_260906-224709.log`, 206 lines, ASCII. Exit **3**, timeout at 300 s.
+
+### ⭐⭐ THE ANSWER IS **INTERMITTENT** — IT HUNG AT A DIFFERENT POINT
+
+**Last thing emitted**, punch (x)'s requirement:
+
+```
+22:42:16.421  Cog0  [[CAP-D]] 00000A z8/Pz8/Pz8/P…   (the 11th CAP-D line)
+22:47:09.015  [SYSTEM] Timeout expired
+```
+
+**Silence: 4 min 52.594 s.** Run 3 got **much further than run 5** — it emitted the full five-line
+`[[CAP-H]]` header and **11 `[[CAP-D]]` data lines**; run 5 died before the header, mid byte-pair
+list, with no CAP lines at all. Per the sheet's own table this is the **"hangs at a different
+point"** row: *intermittent, consistent with round 78; the moving failure point is itself the
+signature.*
+
+**Four distinct failure points across the `EXPORT_CAP` family, no two alike:**
+
+| # | build | died | log lines | CAP-D emitted |
+|---|---|---|---|---|
+| round 78 att. 1 | plain `EXPORT_CAP` | after 259 CAP lines, then one corrupted line | — | 259 |
+| round 78 att. 2 | plain `EXPORT_CAP` | mid-SEAM-CENSUS | — | 0 |
+| crossing 28 run 5 | `+ OBS_NO_MISO` | mid byte-pair list, between +9 and +10 | 143 | 0 |
+| **crossing 29 run 3** | `+ OBS_NO_MISO` | **after the 11th CAP-D line** | **206** | **11** |
+| crossing 28 run 4 | plain `EXPORT_CAP` | ⭐ **completed**, 2 390 of 2 390 | 2 593 | 2 390 |
+
+⭐ **A RATE, WHICH IS WHAT THE SHEET ASKED FOR RATHER THAN A GREEN RUN: 1 completion in 5 attempts
+of the `EXPORT_CAP` family.** ⚠ Qualified: two builds are in that tally (two attempts plain, two
+with `OBS_NO_MISO`, one plain completion), so it is a family rate, not a per-build rate.
+
+⛔ **`OBS_NO_MISO` IS NOT THE DISCRIMINATOR, AND THIS RUN IS WHAT SHOWS IT.** Round 78's two hangs
+were on **plain `EXPORT_CAP`**, before `OBS_NO_MISO` existed at all (`7f8d7ce`, this crossing's
+predecessor, introduced it). Hangs occur with the flag and without it; the one completion was
+without it. On five samples the flag is not what separates hanging from completing. ⚠ It also is
+not *exonerated* — 2 of 2 with the flag hung — and five samples across two builds cannot settle
+that. The honest statement is that **the build-specific hypothesis is neither confirmed nor
+excluded, and the moving failure point argues against any single deterministic cause.**
+
+### ⭐⭐ AND THE A/B IS NOW COMPLETE AT HEADER LEVEL — THE ANSWER IS CLEAN
+
+Run 3 reached the header, which run 5 never did. So the pre-registered comparison can finally be
+made on the observer numbers themselves, not merely on capture structure:
+
+```
+run 4 (P55 observer ON):  srcmir=miso:3:3:1010:1009, mosi:18:18:602:601, cs:2:2:410:409, ctl:3:3:212:211
+run 3 (OBS_NO_MISO):      srcmir=miso:0:3:0:1009,    mosi:18:18:602:601, cs:2:2:410:409, ctl:3:3:212:211
+                                 ^^^^^^^^^^^^^^^^     ------------- identical, digit for digit -------------
+```
+
+**MOSI, CS and the control are identical digit for digit. Only MISO changes** — source 3→0 and
+witness 1010→0, with the **mirror unchanged at 3**, which is precisely and only what disabling the
+P55 observer should do. The gate line agrees: `G10:NOTTESTED` (VOID) in run 4 becomes `G10:NA`
+(inapplicable — the observer is off) in run 3, while `G11`/`G12` are `NOTTESTED` in both and
+`G1:FAIL, G5:PASS, G6:PASS` are identical.
+
+⭐ **Taken with crossing 28's structural comparison — 4 095 rises, 36 seams, 549 bytes framed with
+96 retained, all exact — nothing outside the MISO channel differs between the two limbs on any
+observable either run produced. The pre-registered ✅ condition is met: the P55 observer does not
+perturb the capture.** The four-fold argument the container said it accepted as an argument is now
+a measurement.
+
+### ⛔ WHAT THIS CROSSING DID **NOT** TEST — the `[[CAP-DONE]]` drain fix is STILL UNEXERCISED
+
+`grep -c` over run 3: **0** `CAP-DONE`, **0** `[[CAP-END]]` — it hung during data emission and never
+reached the trailer. Run 1 and run 2 emit no such marker at all. ⚠ **So none of the three runs this
+crossing exercised the fix**, and it must not be recorded as verified. It needs one completing
+`EXPORT_CAP` run, which is exactly the thing that succeeds 1 time in 5.
+
+### State at the hand-back
+
+- **Tree clean** on `src/ diagnostic-tests/`; only `TEMP-NO-COMMIT/` untracked.
+- **Board state after the hang is `unknown:`.** No recovery attempted, nothing improvised. A power
+  cycle is owed before anything runs.
+- **Card never reseated, never written, never formatted.** Run 3 was a read; volume still unaudited.
+- **Fixtures untouched all session.** Six power cycles this session, every one asserted by Stephen
+  on request, every one spent on the first run after it.
