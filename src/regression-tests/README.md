@@ -49,7 +49,9 @@ Automated regression test suite for the P2 SD Card Driver. All tests execute on 
 | | **Additional Total** | **301** |
 | | **Grand Total (30 suites)** | **635** |
 
-> ⚠ **590 IS STALE AND KNOWINGLY SO.** It predates `SD_RT_v180_contract_tests` (17) and the
+> ⚠ **635 IS STALE AND KNOWINGLY SO.** (It read 590 until the counts pass that raised it; the
+> warning survived the number it was written about, which is why it now names the current one.)
+> It predates `SD_RT_v180_contract_tests` (17) and the
 > `TX Phase-Cliff Rule` group added to the speed suite (4). It is left as a **parseable number**
 > rather than replaced with a guess, so `tools/check_doc_counts.sh` keeps reporting the drift
 > until a full regression run supplies the real figure — the totals cannot be derived from source
@@ -87,33 +89,17 @@ out to be right.*
 > this.
 >
 > ⛔ **AND "PER-SUITE ROWS THAT ARE STATICALLY DETERMINABLE HAVE BEEN CORRECTED" WAS TRUE WHEN
-> WRITTEN AND IS NOT TRUE NOW.** Nine rows disagree with `tools/derive_test_counts.py` as of
-> 2026-09-07. They are listed here so the next regression run has a checklist rather than a total
-> to reconcile from scratch — ⛔ **and they are NOT corrected in place, for the same reason the
-> totals are not: a static derivation is a hint, not the number.** Take every figure below from
-> that run's `ShowTestEndCounts()`.
+> WRITTEN AND IS NOT TRUE NOW.** As of 2026-09-07 nine rows disagree with
+> `tools/derive_test_counts.py`. ⛔ **They are deliberately NOT corrected in place, for the same
+> reason the totals are not: a static derivation is a hint, not the number.** Take every figure
+> from the next run's `ShowTestEndCounts()`.
 >
-> | suite | row says | derived | derivation |
-> |---|---|---|---|
-> | CRC Diagnostic Tests | 14 | 19 | exact |
-> | CRC Validation Tests | 20 | 31 | exact |
-> | Mount Tests | 45 | 48 | exact |
-> | Stress Tests | 4 | 5 | exact |
-> | v1.8.0 Contract Tests | 17 | 18 | exact |
-> | Error Injection Tests | 36 | 39 | **bound** |
-> | Guard Limb Tests | 31 | 36 | **bound** |
-> | Multiblock Tests | 7 | 10 | **bound** |
-> | Multicog Tests | 15 | 16 | **bound** |
->
-> ⭐ **A `bound` row is one whose suite reaches a `startTest` inside a loop, so the derivation is a
-> FLOOR: the true figure may be higher, but it can never be lower.** All four are currently BELOW
-> their floor, so all four are certainly wrong. An `exact` row has no such loop and its derivation
-> follows the call graph (so a helper's repeated `startTest` is already counted) — but it still
-> assumes every site is reached, which a conditional branch can defeat. That is why even these five
-> wait for a run.
->
-> ⚠ **`Write Integrity Tests` reads 13 against a derived 4 and is CORRECT** — see correction 2
-> above. A row sitting *above* a `bound` derivation is the expected shape, not a drift.
+> ⚠ **The per-suite reconciliation checklist is NOT duplicated here.** It lives with the punch-list
+> entry that owns this drift, and a second copy in a shipped document is a second thing to go stale
+> — which is the defect this project already names for the three README variants. One row is worth
+> repeating only because it is the one most likely to be "fixed" wrongly: **`Write Integrity Tests`
+> reads 13 against a derived 4 and is CORRECT** (see correction 2 above). A row sitting *above* a
+> loop-bounded derivation is the expected shape, not a drift. ⛔ Do not correct 13 down to 4.
 
 ⚠ **That last sentence used to say `tools/check_doc_counts.sh` "compares documents to each other
 and cannot see drift between a document and the suites on disk". That is no longer true** — the
