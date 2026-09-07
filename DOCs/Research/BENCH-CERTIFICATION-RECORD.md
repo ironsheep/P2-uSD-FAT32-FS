@@ -103,6 +103,41 @@ the circularity where a good capture would be needed to prove the exporter and a
 judge the capture. Control capture held: `260831-222538`, all gates `NA` — correct, there is no bus
 in it.
 
+### ⭐⭐ The export REFUSES on silicon when its own alphabet is wrong — both limbs, 2026-09-07
+
+Until this date the refusal gate was proven **at the host only**. The design refused; nothing had
+ever shown that a FALSE from `capB64SelfTest()` stops emission **on the P2**. Both limbs now measured
+on hardware, card-free, same build, back to back (bench crossing 28, session 146):
+
+| limb | arm | what the silicon did |
+|---|---|---|
+| **positive** | `-D CERT_EXPORT` | five self-test lines all PASS — CRC-16 `29B1`, CRC-32 `CBF43926`, and base64 `Man`/`M`/`Ma` covering all three `len%3` remainders. Export ran to completion: `[[CAP-END]] lines=2390 bytes=229376 crc32=89F47014`. Log `tools/logs/SD_bus_capture_260906-183833.log:49-53,54,2450` |
+| **negative** | `+ -D B64_NEG_CORRUPT` | all three base64 cases FAIL (`T`→`U`, index 19 and nothing else), **both CRCs still PASS**, refusal text emitted, and ⛔ **`[[CAP-BEGIN]]` count is 0 across the whole log** — the block never opened. Log `tools/logs/SD_bus_capture_260906-184002.log:49-53,54-61` |
+
+The negative limb is what makes this a certification rather than a run: the gate was shown able to
+**fail**, on the machine, with the corruption injected by a build flag and never by a hand edit
+(`git status` clean after). A gate only ever seen passing has not been verified.
+
+### ⭐⭐ The test reporter can report a failure — measured 2026-09-07, previously by construction only
+
+Every "all tests green" claim this project makes is reported by `isp_rt_utilities`, and its five
+false-green hardening paths had been verified **by construction only** — `RT_framework_selftest.spin2`
+was written 2026-08-31 to prove they can fire and had **never been run** (zero matching logs across
+8 910). It has now run, card-free, on a freshly cycled board:
+
+`* 6 Tests - Pass: 3, Fail: 3` and **no** `BAD TEST COUNTS`, the pre-registered result exactly
+(`tools/logs/RT_framework_selftest_260906-183649.log:53`). All three deliberate failure paths fired
+with **distinct** signatures — `SUB-CHECK SHORTFALL` `:31`, `GUARD VIOLATION` `:35`, `SETUP FAILED`
+`:40` — so three mechanisms were exercised, not one counted three times.
+
+⛔ **What this does NOT certify, and the run found it:** `run_test.sh`'s own failure-marker scan is
+**blind to a guard failure**. `run_test.sh:397` matches `-> FAIL`; `isp_rt_utilities.spin2:708` emits
+`-> GUARD FAIL`, which does not match it, and `GUARD VIOLATION:` matches nothing in the pattern. A
+suite whose only failure is a guard violation would score `Fail: 1` in the framework's own totals and
+be reported by the harness as `no error markers`. `GUARD FAIL` had never appeared in `tools/logs/`
+before this run, so the blindness is real in the code and has been unexercised. **The reporter is
+certified; the harness layer above it is not.**
+
 ### Host self-test suites — all green, 2026-09-01
 
 | suite | result |
@@ -142,7 +177,9 @@ Full record: `DOCs/Research/SD-EDGE-MEASUREMENT-RECORD.md`.
 | `G1_EXPECTED_RISES` | shown wrong by cross-check; repair open |
 | The rig against a **shippable driver build** | every capture ever taken compiled the driver's diagnostics into the measured window — task #168 |
 | Which build produced a given capture | `[[CAP-H]]` records no compiled feature set; both held pairs also carry `host_tree_clean=no` |
-| `debug()` emission throughput over ~2 400 lines | never measured; the no-compression ruling rests on it — task #145 |
+| `debug()` emission throughput over ~2 400 lines | ⭐ **first measurement taken 2026-09-07** — 2 390 lines in **4.758 s ≈ 502 lines/s**, host-side receive timestamps so end-to-end (P2 + 2 Mbaud link), `SD_bus_capture_260906-183833.log:54→:2450`. ⚠ One arm, one run, one line length — **not** a certification, and the no-compression ruling still rests on task #145 |
+| `[[CAP-DONE]] captures=N` as a truncation discriminator | ⛔ **the marker is itself truncated** — emitted as `[[CAP-D` with `END_SESSION` detected in the same millisecond, **2 of 2 runs**, on the export path and the refusal path alike. `[finish]`'s drain wait sits *before* the marker, not between it and `END_SESSION`. Bench crossing 28; container's call |
+| The observer gate G10/G11/G12 on silicon | runs 4–5 of crossing 28 not yet run — they need a card |
 | The archived M1 prior (`10.000`, zero spread) | does not reproduce here; three independent captures over four days all read 12 in three bins. **Retiring it is Stephen's open decision** — `ROUND-16-RUN-SHEET.md:2438` |
 
 ---

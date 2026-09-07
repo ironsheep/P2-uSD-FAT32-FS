@@ -30432,3 +30432,141 @@ unchanged. **No physical change requested.**
 3. ⚠ **G1 and G5 both print failure-shaped lines that do not apply to this arm.** Worth an
    `N/A on this arm` the way the gate ledger already does elsewhere?
 4. ⭐ **The teardown decode is new evidence:** trailing byte → CS rise → CMD13 → R2 `$00 $00`.
+
+---
+
+# SESSION 146 / CROSSING 28 — runs 1, 2, 3 (the card-free half). BENCH (macOS host).
+
+**Side: the EXECUTING agent (bench).** Baton taken 2026-09-07T00:30:32Z. Beat-daemon running.
+
+**Tree at the runs.** `git status --short -- src/ diagnostic-tests/` — **clean**. The only untracked
+path in the whole tree is `TEMP-NO-COMMIT/`, which is document dirt, not source. SHA to run
+`98a5432` verified against `git log --oneline -1 -- src/ diagnostic-tests/` before anything ran.
+Driver at `66bfde5`, per the container's own `74c23dc` correction — read and understood; it changes
+nothing about what runs here, and its build self-declaration is visible in the capture header below.
+
+**Board power-cycled first**, asserted by Stephen at 00:36Z ("rdy"), on the bench's request. Run 1
+launched 10 s later, so **run 1 IS the first run after the cycle**, as the order requires. Runs 2
+and 3 followed on the same cycle; both are card-free and neither opens a card.
+
+**Card: NONE seated-in-use for these three.** The Lexar red `$3354_9024` remains physically in the
+EDGE socket but no run below touches it — run 1 is the framework alone, runs 2–3 are `-D CERT_EXPORT`,
+which fills its buffer by arithmetic. `[[CAP-H]] psn=00000000` confirms no card was read.
+
+## RUN 1 — `RT_framework_selftest.spin2`, no card. 00:36:46Z → 00:36:49Z (3 s).
+
+`tools/logs/RT_framework_selftest_260906-183649.log`, 58 lines, `file` says ASCII text (checked
+before grepping — the NUL-mutes-grep trap).
+
+**Against the pre-registered table, row 1: MATCHED EXACTLY.**
+
+- `:53` — `* 6 Tests - Pass: 3, Fail: 3`
+- `BAD TEST COUNTS` — **0 occurrences across the whole file** (`grep -c`, not a window).
+
+All three deliberate failure paths fired, each with its own distinct signature — so the three
+failures are three different mechanisms, not one mechanism counted three times:
+
+| test | mechanism line | verdict line |
+|---|---|---|
+| #2 B: declared 4, executed 2 | `:31` `SUB-CHECK SHORTFALL: 2 executed, 4 declared per record` | `:32` `-> FAIL` |
+| #3 C: deliberate guard poke | `:35` `GUARD VIOLATION: deliberate poke at offset 3: $5A (expected $CC)` | `:36` `-> GUARD FAIL` |
+| #4 deliberate failing setup | `:40` `SETUP FAILED - skipping dependent tests` | `:41` `-> FAIL` |
+
+⭐ **ANOMALY 1 — `run_test.sh`'s own failure detector is blind to a guard failure.** Its banner read
+`RUN COMPLETED WITH ERRORS -- 2 marker line(s)` and `it did NOT pass`. Two things in that, and they
+are separate:
+
+1. The *verdict* is inverted **for this vehicle only** — a vehicle whose correct outcome includes
+   deliberate failures will always trip a failure-marker scan. That is expected and harmless here.
+2. ⛔ The *count* is not. It found **2** markers where the framework scored **3** failures.
+   `run_test.sh:397` sets `ERR_PATTERN='-> FAIL|WRITE_ERR|…|BAD TEST COUNTS'`, and
+   `isp_rt_utilities.spin2:708` emits `   -> GUARD FAIL`. **`-> GUARD FAIL` does not match `-> FAIL`.**
+   Neither does `GUARD VIOLATION:` match anything in the pattern.
+
+   **What that means, stated as the consequence and not as a verdict:** a suite whose *only* failure
+   is a guard violation would score `Fail: 1` in the framework's own totals and be reported by
+   `run_test.sh` as `RUN COMPLETED (END_SESSION, no error markers)`. The observation record does not
+   claim this has ever happened — **`GUARD FAIL` has never appeared in `tools/logs/` before today**
+   (`grep -rl`, whole directory, 1 file, and it is this run's). So the blindness is real in the code
+   and has been unexercised until now. ⛔ I have not touched `tools/`; this is the container's.
+
+## RUN 2 — `-D CERT_EXPORT`, healthy alphabet, no card. 00:38:13Z → 00:38:33Z (11 s run).
+
+`tools/logs/SD_bus_capture_260906-183833.log`, 2 474 lines, ASCII.
+
+**Against the pre-registered table: the positive limb is MET.** `run_test.sh` also read it clean —
+`RUN COMPLETED (END_SESSION, no error markers)`.
+
+**FIVE self-test lines, not three, and all PASS** (`:49`–`:53`). Three is the count of *kinds*; the
+base64 test emits one line per case, so the honest count is 2 + 3:
+
+```
+:49  CRC-16/CCITT-FALSE of 123456789 = 29B1      want 29B1      : PASS
+:50  CRC-32/ISO-HDLC   of 123456789 = CBF43926   want CBF43926  : PASS
+:51  base64 of len%3=0 Man = TWFu  want TWFu  : PASS
+:52  base64 of len%3=1 M   = TQ==  want TQ==  : PASS
+:53  base64 of len%3=2 Ma  = TWE=  want TWE=  : PASS
+```
+
+**The export completed.** `:54` `[[CAP-BEGIN]]` … `:2450` `[[CAP-END]] lines=2390 bytes=229376
+crc32=89F47014`.
+
+⭐ **The build self-declaration from `66bfde5` is live and readable** — `:57`
+`[[CAP-H]] arm=CERT_EXPORT driver=1.8.0 features=0000001C sector=23130 psn=00000000 …`. First
+sighting on silicon. `psn=00000000` is the card-free arm reading correctly, not a fault.
+
+⛔ **ANOMALY 2 — `[[CAP-DONE]]` IS ITSELF TRUNCATED, and it is the marker added this crossing to
+make truncation attributable.** The last emitted line is `:2470` `[[CAP-D` — cut mid-token — and
+`:2471` is `[SYSTEM] End marker "END_SESSION" detected` at **the same millisecond**, `18:38:33.739`.
+
+The ordering in `[finish]` is visible in the log and the drain gap is on the wrong side of the
+marker:
+
+```
+:2467  [finish] entered, cardOpened=0        18:38:33.523
+:2468  [finish] pre-waitms                   18:38:33.539
+:2469  [finish] post-waitms -- emitting marker  18:38:33.724   (~185 ms of wait, before the marker)
+:2470  [[CAP-D                               18:38:33.739
+:2471  END_SESSION detected                  18:38:33.739
+```
+
+The wait happens **before** the marker; nothing separates the marker from `END_SESSION`, and the
+headless terminal shuts down the moment it sees the latter. ⚠ Stated as mechanism, not as a fix —
+what to do about it is the container's call. It is the same class as the drain-delay lesson this
+project already carries, arriving on a new line.
+
+⭐ **A throughput number falls out of this run for free, and section 5 of the certification record
+names it as never measured (task #145).** `[[CAP-BEGIN]]` at `18:38:28.759` to `[[CAP-END]]` at
+`18:38:33.517` = **4.758 s for 2 390 lines = ~502 lines/s**, host-side receive timestamps, so it is
+end-to-end (P2 emission + 2 Mbaud link), which is the number that matters. ⚠ **One arm, one run, one
+line length** — recorded as a measurement, not offered as a certification.
+
+## RUN 3 — `-D B64_NEG_CORRUPT -D CERT_EXPORT`, no card. 00:39:47Z → 00:40:02Z (6 s run).
+
+`tools/logs/SD_bus_capture_260906-184002.log`, 85 lines, ASCII.
+
+⭐⭐ **THE PRE-REGISTERED ✅ ROW, ALL THREE CONDITIONS: the limb is closed on silicon.**
+
+1. **base64 self-test FAILs, all three cases** — `:51` `Man = UWFu want TWFu : *** FAIL ***`,
+   `:52` `M = UQ== want TQ== : *** FAIL ***`, `:53` `Ma = UWE= want TWE= : *** FAIL ***`.
+   Every corruption is `T` → `U`, which is index 19 of the alphabet — the one index the flag says it
+   corrupts, and nothing else.
+2. **Both CRCs still PASS** (`:49`, `:50`), so the corruption is confined to base64 and the two
+   checksums are not collateral. The negative limb is aimed at exactly one thing.
+3. ⛔ **`[[CAP-BEGIN]]` COUNT IS 0 ACROSS THE WHOLE FILE.** Not "appears late", not "opened then
+   stopped" — never opened. The refusal text is at `:54`–`:61`.
+
+**`git status` after the run: clean** (only `TEMP-NO-COMMIT/` untracked, as before). The corruption
+lived in the build and never in the tree, as the order said it would. Nothing was hand-edited.
+
+**ANOMALY 2 reproduces identically** — `:81` `[[CAP-D` truncated, `END_SESSION` at the same
+millisecond `18:40:02.707`. **2 of 2 runs, deterministic**, and it happens on the refusal path too,
+where no export ran at all. So it is a property of `[finish]`, not of the export.
+
+## What is NOT done, and why
+
+**Runs 4 and 5 have not run.** They need the card and they are the pre-registered A/B for whether
+P55 perturbs the capture. The bench has requested a further power cycle before each, so the two arms
+are compared under matched board state rather than at different distances from a cycle — an
+asymmetry there is a confound in exactly the comparison the pair exists to make. Held at that
+request; nothing improvised, no arm substituted, no card swapped.
