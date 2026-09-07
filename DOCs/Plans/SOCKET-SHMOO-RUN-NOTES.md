@@ -30647,3 +30647,25 @@ millisecond (`20:17:06.465`), now also on the arm that unmounts a real card. **3
 
 **No wedge, no hang, no unplanned intervention.** `[finish]` unmounted cleanly
 (`unmount returned`, 16 ms). Punch (x) has nothing from this run.
+
+### ⚠ MECHANISM OBSERVATION, not a run result — the beat-daemon's cap expires on a crossing that waits for a human
+
+At 2026-09-07T02:31Z the bench's `beat-daemon` exited **normally**: `cap reached (120 beats at 60s)`.
+It had run its full designed two hours, from 00:31Z, and custody had not left — `holder: bench`
+throughout, heartbeat fresh at `02:31:00Z`. Restarted immediately; verified running, pid 48338.
+
+⭐ **Worth recording because the cap's premise does not cover this case.** Central's rationale is
+that the cap makes *"a forgotten daemon die rather than outlive the campaign"* — it reads two hours
+of holding as evidence of a forgotten process. Here two hours of holding is evidence of something
+else entirely: **a crossing correctly parked on a request to Stephen.** Runs 4 and 5 are separated
+by a power cycle only he can perform, so the hold is legitimate and open-ended by design.
+
+**The failure it would produce if unnoticed** is precisely the one the heartbeat exists to prevent:
+the holder's heartbeat freezes at the cap while the holder is alive and simply blocked on a person,
+and the other side reads a stale token. It did not happen here only because the harness notified the
+session that the background command had exited. ⛔ A bench that had not been watching would have gone
+silent at the two-hour mark with nothing wrong.
+
+**Not proposing a change** — the ceiling and the interval are the container's or Stephen's to set,
+and the bench does not write pacing rules (the 2026-08-28 ruling). Recorded as an observation with
+its mechanism; the disposition is theirs.
