@@ -106,7 +106,39 @@ def spin_dat_string(text, label):
     return match.group(1)
 
 
-SRC = spin_source()
+def strip_negative_limb_branches(text):
+    """Drop every `#ifdef <FLAG>_NEG_<something>` branch, keeping the `#else` arm.
+
+    *** THIS FILE MODELS THE DEFAULT BUILD, AND A NEGATIVE-LIMB FLAG IS NOT IT. ***
+    The corrupted-alphabet limb (`-D B64_NEG_CORRUPT`) deliberately puts a SECOND
+    `capB64Alpha BYTE "..."` line in the source. `spin_dat_string()` takes the first
+    match, so without this the certifier would parse the DELIBERATELY BROKEN table and
+    then cheerfully certify the emitter against it -- a detector steered by the very
+    text it inspects, which is the failure this project already has a name for. Caught
+    on 2026-09-07 the moment the flag was added: 6 checks flipped to failed and the
+    reported alphabet had a 'U' at index 19.
+
+    Keeping the `#else` arm rather than dropping the whole block is what makes this a
+    fix instead of a workaround: the healthy definition survives no matter which order
+    the two arms are written in, so nobody can re-break it by tidying the branches.
+    """
+    out, depth = [], 0
+    for line in text.split("\n"):
+        bare = line.strip()
+        if re.match(r'^#ifdef\s+\w*_NEG_\w+', bare):
+            depth += 1
+            continue
+        if depth:
+            if bare.startswith("#else"):
+                depth -= 1
+            elif bare.startswith("#endif"):
+                depth -= 1
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+
+SRC = strip_negative_limb_branches(spin_source())
 
 CAP_GRAMMAR_VER = spin_con(SRC, "CAP_GRAMMAR_VER")
 CAP_LINE_BYTES = spin_con(SRC, "CAP_LINE_BYTES")
@@ -557,6 +589,20 @@ def b64_selftest_would_pass(alpha):
     return all(enc(vector[:n]) == want[n] for n in (1, 2, 3))
 
 
+def limb_alphabet_is_the_shipping_one():
+    """⛔ THE CERTIFIER MUST NOT BE STEERABLE BY THE SOURCE IT INSPECTS.
+
+    Everything below rests on B64_ALPHA being the alphabet the DEFAULT build ships.
+    A negative-limb flag adds a second definition on purpose, so this asserts the one
+    that was parsed is the standard RFC 4648 table -- by value, not by trusting that
+    the stripper above caught the branch.
+    """
+    check("the parsed alphabet is the standard RFC 4648 table, not a negative limb's",
+          B64_ALPHA == ("ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                        "abcdefghijklmnopqrstuvwxyz0123456789+/"),
+          "parsed %r -- a corrupted-alphabet branch has steered the certifier" % B64_ALPHA)
+
+
 def limb_b64_selftest():
     """The MANDATORY NEGATIVE LIMB for capB64SelfTest(): a self-test shown only healthy
     input has not been tested. This corrupts ONE entry of the alphabet this file already
@@ -648,6 +694,7 @@ def main():
     limb_end_to_end(payload, "")
     limb_end_to_end(payload, "[2026-08-28T14:21:35.084] Cog0  ")
     limb_negative(payload)
+    limb_alphabet_is_the_shipping_one()
     limb_b64_selftest()
 
     # A short final line is the case the full buffer happens to exercise -- 229_376 is
