@@ -1,0 +1,138 @@
+# Export failures — the whole symptom set, 2026-09-07
+
+**What this is.** The symptom collection that should have preceded every hypothesis in `«#182»`
+and never did. Gathered mechanically from all 180 `tools/logs/SD_bus_capture_*.log`, of which
+**26 carry a capture block**: 17 complete, 9 truncated.
+
+⛔ **It supersedes the causal reading in `EXPORT-HANG-FAILURE-SHAPE-2026-09-07.md` §5 and the
+candidate framing in `«#182»`.** Both are wrong in ways named in §5 below. The measurements in the
+older document stand; its interpretation does not.
+
+**Method.** `defect-fixing` §1 — *collect every symptom before forming any theory; the pattern
+across several side effects points more directly than any single symptom.* Stephen names the
+operation **triangulating from the system's symptoms**. It was written down and it was not run;
+see §6.
+
+---
+
+## 1. The set
+
+| # | symptom | runs | evidence |
+|---|---|---|---|
+| **S1** | **Export truncates** | **9 of 26** | stop points **11, 12, 148, 259, 588, 886, 966, 1594, 1701** — nine events, **nine distinct points**, no clustering |
+| **S2** | **Empty record emitted** | 1 (`260903-180635`) | seq `2D9`: a debug record carrying **only the harness prefix**, 32 bytes, nothing after it — same millisecond as the record before |
+| **S3** | **Stale record emitted** | 1 (`260831-221628`) | seq `521` emitted **twice, byte-identical** (payload and CRC); seq `522` never emitted; sequence resumes correctly at `523`. ⭐ **In a run that COMPLETED** |
+| **S4** | **Payload characters destroyed** | 1 (`260903-180635`) | onset line **666**, persists to the last line emitted; 7 020 of 7 040 characters at one quartet position |
+| **S5** | **Lone garbage records** | 1 (`260905-200050`) | **574 records** of 1–3 non-ASCII bytes each, ~95 ms apart, spanning 52 s — in a run that truncated at 259 |
+| **S6** | *(negative)* | 17 complete runs | **zero** payload corruption, ever |
+
+**Nine truncations to one corruption event.** Every hypothesis in `«#182»` addressed S4.
+
+---
+
+## 2. ⭐ What the collection says that no single symptom did
+
+**S2 and S3 are the same fault.** In both, the bytes handed to the transmitter were **not what the
+cog had just assembled** — once *stale* (the previous record re-sent), once *empty*. That is not
+memory corruption. It is a hand-off failure at the boundary where `capEmitLine()` gives `capLine`
+to the debug transmitter and the cog immediately begins overwriting it for the next record.
+
+**S1, S2, S3 and S5 are all that one boundary**, in four states: **stale, empty, garbage, stopped.**
+Truncation is the terminal case, not a separate disease.
+
+⛔ **S3 occurred in a run that completed and passed its own trailer CRC-32.** So the fault can occur
+with neither truncation nor corruption, and it is invisible to every integrity check the format has
+except the sequence — which caught it. That is the sequence field earning its place.
+
+---
+
+## 3. P2KB, and it is not speculation
+
+`p2kbArchDebugInterrupt` (Silicon Doc v35, part1-cog pages 26–28):
+
+- Debug is the **highest-priority interrupt** — *"can interrupt any code including other interrupt
+  service routines."*
+- *"Debug ISR hub access **affects timing**."*
+- ⛔ Under `limitations`: **"streamer_interaction: Debug can disrupt streamer operations.
+  Workaround: disable debug when using streamer."**
+
+This instrument uses **the streamer to capture and `debug()` to export**. The interaction is
+documented by the vendor, at the exact intersection this vehicle sits on.
+
+---
+
+## 4. ⛔ What is UNDECIDABLE from this evidence, and why more captures cannot fix it
+
+S4's destroyed characters sit at quartet position 3 mod 4 — 7 020 of 7 020 in one bucket. Two
+readings predict **identical output**:
+
+- **alphabet index 31 is corrupt** — `capB64Alpha[31]` is `'f'`, so every read of that slot emits a
+  bad byte; or
+- **every 4th byte of the emitted string is corrupt** — position 3 of the payload lands at line
+  offset 20, which is ≡ 0 mod 4.
+
+Every one of the 220 corrupted lines is the **constant `$DF` run**, whose base64 is `39/f`
+repeating. In that data, *"index 31"* and *"position 3"* are the same characters. **No line in any
+log distinguishes them**, and no further capture can, because the discriminator requires payload
+content that puts other values at that position.
+
+⭐ **This is the single strongest argument for a purpose-built transmitter**: content that sweeps
+all 64 alphabet indices separates the two readings in one run. Capture data never will.
+
+⚠ Supporting fact for either reading: **`capB64Alpha` sits in a block of string constants that
+nothing in the program ever writes.** A stray write there is not an overflow from a neighbour — it
+is something computing a wrong address.
+
+---
+
+## 5. ⛔ Corrections to the record
+
+1. **"A transient that heals itself" — FALSE, and it was mine.** The corruption runs from line 666
+   to line 886, which is simply where the transcript **stops**: no `[[CAP-END]]`, no
+   `[[CAP-DONE]]`, 886 of 2 390 lines. Nothing healed. I mistook the end of the log for the end of
+   the corruption, and built an argument about "losing both edges of a transient" on top of it.
+   ⭐ Stephen's objection — *nothing rewrites a table back, so a transient is not believable* — was
+   correct, and the data says there was no transient. His challenge **strengthened** the persistent
+   -damage reading rather than weakening it.
+2. **"Position 3 mod 4 = the top byte of each long = long-strided writes" — FALSE.** The
+   position-locking is a property of the constant `$DF` data, not a stride signature. It would have
+   sent us hunting a DMA overrun that is not there.
+3. **"Mode C and Mode S are two faults; a cause for one need not explain the other" — NOT
+   ESTABLISHED.** It was inferred from *corrupted vs. not corrupted* and overlooked that
+   **truncation is common to both**. Nine truncations; one of them also corrupted.
+4. **`«#182»`'s original `f` signature was RIGHT.** The refutation that struck it compared 7 020
+   U+FFFD against 2 580 surviving `f`s, which is not the test. ⚠ And my "restoration" reached the
+   right verdict by the wrong mechanism — see correction 2.
+5. **`guard=intact` in every header means only that the STREAMER stayed inside `capBuf`.** It is
+   sampled once, before the first line is emitted, and `capGuard` sits on the wrong side of
+   `capStack` to see a stack overflow at all. Closed in `b119ef9`.
+
+---
+
+## 6. ⭐ Why the collection was never gathered
+
+`«#182»` is a well-written task. It hands over seven candidates, A–G, with three already refuted
+and a named prerequisite. **A candidate list looks like the output of symptom collection. It is
+not.** Receiving hypotheses feels like being further along than you are, and it skips the step that
+would have shown the hypotheses were aimed at the 1-in-26 outlier while nothing watched the 9-in-26.
+
+All seven candidates address *"the export failure"* — **singular**. The plan never distinguished
+truncation from corruption, so inheriting the candidates meant inheriting a symptom set of one.
+
+⛔ A well-specified task record makes this **more** likely, not less. Recorded in CLAUDE.md P1.
+
+---
+
+## 7. The discriminating observations, pre-registered
+
+⛔ None of these is *"run it until it fails."* Each names what it separates.
+
+| # | observation | separates |
+|---|---|---|
+| **D1** | Standalone transmitter: no card, no streamer, no capture buffer, no SD driver | If S1/S2/S3/S5 **persist** → the fault is in the emit path or host chain. If they **vanish** → it is in what was removed |
+| **D2** | Same transmitter, content sweeping all 64 alphabet indices | **Settles §4** — index-31 vs. every-4th-byte, in one run |
+| **D3** | Same transmitter, one arm waiting for transmit completion between records | If S1–S5 vanish → the `capLine` hand-off race is confirmed and the fix is in the emit path |
+| **D4** | Post-export stack guard and watermark (`b119ef9`, already built) | Whether the capture cog's 64 longs are anywhere near their wall |
+| **D5** | Records carrying the same bytes in **hex and base64** side by side | Table/encoder fault vs. wire fault, per record. The current format has this by accident — hex framing stayed clean through all 220 corrupted lines, which is what rules out the wire |
+
+⭐ **D1, D2, D3 and D5 are one vehicle.** That is the next build, and none of it needs a card.

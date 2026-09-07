@@ -1,5 +1,21 @@
 # The export hang is memoryless, and it is not one fault
 
+> ⛔⛔ **THE CAUSAL READING IN SECTION 5 IS SUPERSEDED — see
+> `EXPORT-SYMPTOM-SET-2026-09-07.md`.** The MEASUREMENTS in this document stand and were
+> re-verified on 2026-09-07. Three of its INTERPRETATIONS do not:
+>
+> 1. **"A transient"** — false. The corruption runs to the last line the transcript contains;
+>    the run was TRUNCATED at 886 of 2 390 lines. Nothing healed.
+> 2. **"Position 3 mod 4 = top byte of each long = long-strided writes"** — false. The
+>    position-locking is a property of the constant `$DF` payload in that window, not a stride
+>    signature.
+> 3. **"Only the emitter can tell payload from framing"** — the inference is sound, but it was
+>    applied to a symptom set of ONE. Across all 26 runs with capture blocks there are NINE
+>    truncations and ONE corruption; truncation is common to both "modes".
+>
+> Read the symptom set first. This document is evidence, not conclusion.
+
+
 **2026-09-07, container. No hardware was used to produce this.** Every number below is measured
 from the thirteen export attempts already in `tools/logs/`, by re-reading their timestamps and
 their bytes. It is «#182» progress bought at zero bench cost, and it exists because the sprint's
