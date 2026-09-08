@@ -1220,7 +1220,9 @@ DAT  ' ---- Singleton Control ----
         '
         ' WHAT IT IS LOOKING FOR. The api_lock serializes callers, but nothing binds a
         ' mailbox to the caller that filled it. If a caller asleep in WAITATN is stopped,
-        ' COGSTOP releases its held lock (measured 2026-08-31, 3/3) -- so the NEXT caller
+        ' its held lock comes free at once -- the ownership condition stops holding the
+        ' moment that cog's enable drops (measured 2026-08-31, 3/3; mechanism in
+        ' DOCs/Reference/P2-LOCK-SEMANTICS.md) -- so the NEXT caller
         ' acquires the lock and writes pb_caller/params/pb_cmd while the worker is still
         ' finishing the STOPPED caller's command. The worker then writes pb_cmd := CMD_NONE
         ' over the new command and COGATNs the new caller, who wakes having never had its
@@ -5334,11 +5336,21 @@ PUB debugLockState() : state
 '' stop landed inside the driver call every time and the next caller was served anyway.
 '' Everything up to that point argued about the lock; nothing had ever LOOKED at it.
 ''
+'' *** READ THE OWNER FIELD ONLY WHEN BIT 31 IS SET. IT IS STALE WHEN THE LOCK IS FREE. ***
+'' The hardware clears a lock's held state as a standing condition -- the ownership term
+'' stops holding when the owner cog's enable drops -- and it does NOT rewrite lock_cog on
+'' the way. So a free lock keeps reporting whichever cog last owned it. Our own 2026-08-31
+'' raws show exactly this: $8000_0002 while held, $0000_0002 once free -- same owner id,
+'' both times, and only the top bit distinguishes them. Treating bits 3:0 as "who holds it"
+'' on a free lock reads a real-looking cog id for a lock nobody holds.
+'' See DOCs/Reference/P2-LOCK-SEMANTICS.md.
+''
 '' LOCKCHK is non-destructive and may be called by a cog that does not own the lock, so a
 '' probe can read the owner without perturbing what it is measuring. That is the whole
 '' reason this can exist as an observe-only getter rather than a test hook.
 ''
 '' @returns state - Bit 31 set = captured; bits 3:0 = owning cog id. Negative means held.
+''                  Bits 3:0 are MEANINGLESS unless bit 31 is set -- see the note above.
 ''                  E_NOT_MOUNTED if no lock is allocated (start() has not run).
 
   if api_lock == -1
@@ -6086,7 +6098,8 @@ PRI send_command(op_cmd, p0, p1, p2, p3) : status
 ' out -- SUCCESS as well as failure -- so ERROR() describes the most recent operation
 ' rather than the last failure since boot. See the note on ERROR() itself.
 
-' *** MEASURED: COGSTOP RELEASES A HELD LOCK ON THIS SILICON. ***
+' *** MEASURED: A STOPPED COG'S HELD LOCK COMES FREE ON THIS SILICON. ***
+' *** AND IT IS NOT COGSTOP THAT DOES IT -- SEE THE MECHANISM NOTE BELOW. ***
 ' api_lock is held across this whole body -- LOCKTRY, mailbox write, WAITATN, LOCKREL --
 ' so stopping a cog inside here looks like it should orphan the lock forever and wedge
 ' every later caller. It does not.
@@ -6102,11 +6115,33 @@ PRI send_command(op_cmd, p0, p1, p2, p3) : status
 ' instructions separate the observation from the stop, and it would have to lose that race
 ' three times out of three.
 '
-' *** THIS CONTRADICTS THE ONLY DOCUMENT THAT SPEAKS. *** The Spin2 COGSTOP method page
-' says "Locks owned by cog are NOT released" and "Locks must be manually released before
-' stopping". The Silicon Doc v35 lock section documents the whole system -- instructions,
-' encodings, timings -- and says NOTHING about cogstop and a held lock. Prefer the
-' measurement, and treat that method-page line as unreliable until Parallax confirms it.
+' *** THE MECHANISM, FROM THE HUB RTL (2026-09-08). NOTHING RELEASES THE LOCK. ***
+' The clear condition is a STANDING HARDWARE TERM, not an event at cogstop:
+'
+'     lock_clr[i] = (owner released it) || !lock_ena[i] || !lock_e[i]
+'     where lock_ena[i] = cog_ena[lock_cog[i]]     -- the enable of the OWNING cog
+'
+' So the ownership condition simply stops holding, continuously, the moment the owner
+' cog's enable drops -- for ANY cause, not just cogstop -- and it clears on the next
+' clock. Our measurement above is that behaviour observed through the one cause we
+' tested. See DOCs/Reference/P2-LOCK-SEMANTICS.md.
+'
+' *** AND THE LOCK NUMBER IS NOT FREED -- ONLY THE LOCK IS. *** Lock STATE and lock
+' ALLOCATION are different things. lock_e moves only on LOCKNEW and LOCKRET, so stopping
+' a cog LEAKS the allocation: nobody can be ISSUED that lock again, though anybody can
+' now take it. Sixteen leaks and LOCKNEW returns -1 forever.
+'
+' *** THEREFORE THE LOCKRET IN stop() IS LOAD-BEARING AND IS NOT REDUNDANT WITH THE
+' COGSTOP ABOVE IT. *** Do not delete it as dead code on the strength of the measurement in
+' this comment -- the cogstop frees the lock, the LOCKRET is the only thing that reclaims
+' the NUMBER, and removing it leaks one lock per start/stop cycle, silently.
+'
+' *** WHERE THE PUBLISHED PAGE STANDS. *** The Spin2 COGSTOP method page says "Locks
+' owned by cog are NOT released" -- that is wrong about lock STATE, per the measurement
+' and the RTL. It also says "Locks must be manually released before stopping" -- that
+' advice is RIGHT, but not for the reason the page implies: the manual LOCKRET is needed
+' to reclaim the ALLOCATION, which no stop ever reclaims. The Silicon Doc v35 lock
+' section documents instructions, encodings and timings and says nothing about either.
 '
 ' *** DO NOT RE-ADD A REAPED-COG GUARD ON THIS REASONING. *** One was written on
 ' 2026-08-31 across four suites, on the method page alone, before anyone had read the lock.
