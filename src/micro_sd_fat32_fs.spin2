@@ -2413,36 +2413,31 @@ PUB freeSpace() : sectorCount
 
 PUB sectorsPerCluster() : count
 '' Get the number of sectors per cluster for the mounted filesystem.
+'' Returns 0 if no card is mounted.
 ''
-'' *** THIS DOES NOT RETURN 0 AFTER AN UNMOUNT. IT RETURNS THE LAST MOUNT'S GEOMETRY. ***
-'' It is a direct DAT read of sec_per_clus with no mount check. sec_per_clus is written in
-'' exactly one place -- do_mount() -- and do_unmount() does NOT clear it, though it does
-'' clear the cache tags and F_MOUNTED. So it is 0 only before the FIRST mount of a session;
-'' after any mount/unmount it holds the geometry of the card that was there.
-'' *** DO NOT TEST THIS AGAINST 0 TO DETECT "NOTHING MOUNTED". *** The driver exposes no
-'' mount-state predicate; track it in the caller, or let a filesystem call answer with
-'' E_NOT_MOUNTED.
-'' This comment claimed "Returns 0 if no card is mounted" until 2026-09-08; the code never
-'' did that. Whether do_unmount SHOULD clear it is a behaviour question on the punch list.
+'' It is a direct DAT read of sec_per_clus with no mount check: do_mount() sets it and
+'' do_unmount() clears it, so 0 genuinely means "no volume". *** THAT WAS NOT TRUE UNTIL
+'' 2026-09-08. *** This comment always said it, but do_unmount cleared the cache tags and
+'' left the geometry, so the call returned the PREVIOUS card's cluster size after an
+'' unmount. do_unmount now clears the whole geometry family; see the note there.
 ''
 '' @returns count - Sectors per cluster (power of 2: 1, 2, 4, 8, 16, 32, 64, or 128),
-''                  or the PREVIOUS mount's value when not mounted
+''                  or 0 when no volume is mounted
 
   count := sec_per_clus
 
 PUB clusterBytes() : bytesPerCluster
 '' Get the number of bytes per cluster of the mounted volume.
-'' Direct DAT read (not worker-routed).
+'' Returns 0 if no card is mounted. Direct DAT read (not worker-routed).
 '' Test helper: lets a suite place a write exactly on a cluster boundary
 '' and size fixtures to cluster geometry at run time.
 ''
-'' *** IT DOES NOT RETURN 0 WHEN UNMOUNTED -- see sectorsPerCluster() for the whole story. ***
-'' It reads sec_per_clus, which do_mount() writes and do_unmount() does NOT clear, so after
-'' any mount/unmount it reports the previous card's cluster size. Sizing a buffer from this
-'' after an unmount sizes it to a filesystem that is no longer present.
+'' Reads sec_per_clus, which do_mount() sets and do_unmount() clears -- so 0 genuinely
+'' means "no volume". *** BEFORE 2026-09-08 IT REPORTED THE PREVIOUS CARD'S CLUSTER SIZE
+'' AFTER AN UNMOUNT *** and a caller sizing a buffer from it sized to a filesystem that was
+'' no longer present. See the geometry note in do_unmount().
 ''
-'' @returns bytesPerCluster - Bytes per cluster (sec_per_clus * 512); 0 only before the
-''                            first mount, NOT after an unmount
+'' @returns bytesPerCluster - Bytes per cluster (sec_per_clus * 512), or 0 when unmounted
 
   bytesPerCluster := sec_per_clus << SECTOR_SHIFT
 
@@ -6812,6 +6807,32 @@ PRI do_unmount() : status | sync_status, close_status
   fat_sec_in_buf := -1
   sec_in_buf := -1
   longfill(@h_buf_sector, -1, MAX_OPEN_FILES)
+
+  ' *** AND THE VOLUME GEOMETRY GOES WITH THEM, FOR THE SAME REASON. ***
+  ' The tags above stop a stale BUFFER describing the old card. These fields are the
+  ' stale DESCRIPTION of it: every one is written only by do_mount() from the departing
+  ' card's VBR, so leaving them set means the driver keeps reporting the geometry of a
+  ' card the user may already have pulled. All ten declare LONG 0, so this restores the
+  ' exact never-mounted state rather than inventing a sentinel.
+  '
+  ' *** cog_dir_sec IS THE ONE THAT MATTERS MOST. *** It is the per-cog CWD, seeded from
+  ' root_sec at mount, so a surviving value points every cog at the REMOVED card's root
+  ' directory. do_mount() re-seeds it, but nothing should be able to read the old card's
+  ' root between the unmount and that next mount.
+  '
+  ' This also makes sectorsPerCluster() and clusterBytes() honest: both are direct DAT
+  ' reads with no mount check, and both have always documented returning 0 when unmounted.
+  ' Until 2026-09-08 they returned the previous card's cluster size instead.
+  vbr_sec := 0
+  fat_sec := 0
+  fat2_sec := 0
+  root_sec := 0
+  sec_per_clus := 0
+  sec_per_fat := 0
+  fsinfo_sec := 0
+  fsi_free_count := 0
+  fsi_nxt_free := 0
+  longfill(@cog_dir_sec, 0, 8)
 
   flags := flags & !F_MOUNTED
   driver_mode := MODE_NONE

@@ -83,9 +83,16 @@ and no geometry.
 ⚠ `fat_sec_in_buf` is a CACHE TAG, not the geometry field `fat_sec`. One character apart, and it
 makes the unmount body read as though it clears geometry.
 
-⛔ **Whether `do_unmount()` should reset them is a BEHAVIOUR change to a shipped driver and is
-Stephen's call.** On the punch list with three options and a recommendation. The comments now
-describe the actual behaviour either way, so nothing misleading ships while it waits.
+⛔ **FIXED SAME DAY — and my write-up of it was wrong before the fix was.** I raised this as a
+three-option ruling for Stephen. He rejected the framing: stale state is not a design alternative,
+and the only real question was whether anything DEPENDED on the stale value — which is a thing to
+check, not to ask. Nothing does: every reader is inside a `MODE_FILESYSTEM`-gated worker handler or
+a getter.
+
+`do_unmount()` now clears all **ten** mount-derived fields, not the four I first reported —
+including ⭐ **`cog_dir_sec`, the per-cog CWD**, which had been left pointing every cog at the
+REMOVED card's root directory. All ten declare `LONG 0`, so the reset restores the exact
+never-mounted state. Both getters now do what they always claimed. 107/107 targets compile.
 
 ---
 
