@@ -533,10 +533,28 @@ board attached, but not *diagnosed* as that.
 Both entries here are **measured on silicon**, and the first contradicts published Spin2
 documentation. That is exactly why they are recorded: the documentation will not warn you.
 
-## 7.1 `COGSTOP` releases a lock the stopped cog held
+## 7.1 A stopped cog's lock comes free — but it is not `COGSTOP` that does it, and the lock NUMBER leaks
 
 **General P2 fact.** ⭐ P2KB-promotion candidate — and a **documented-contradiction** case,
 which is the strongest kind.
+
+⛔ **SUPERSEDED IN PART, 2026-09-08 — read `DOCs/Reference/P2-LOCK-SEMANTICS.md` first.** A
+silicon study of the hub RTL showed our *observation* was right and our *mechanism* was wrong,
+and that we had only ever been looking at half the behaviour. In brief:
+
+- Nothing "releases" the lock. `lock_clr` carries a standing term `!lock_ena[i]` where
+  `lock_ena[i] = cog_ena[lock_cog[i]]`, so the ownership condition **stops holding
+  continuously, in hardware, for ANY cause that drops the owner cog's enable** — `COGSTOP` is
+  just the one we tested. It clears on the next clock.
+- ⭐⭐ **The lock STATE falls away; the lock ALLOCATION does not.** `lock_e` changes only on
+  `LOCKNEW` and `LOCKRET`. So **`COGSTOP` frees the lock and leaks the lock number** — nobody
+  can be *issued* it again, though anybody can now *take* it. **Sixteen of those and `LOCKNEW`
+  returns nothing forever.**
+- ⭐ Our own measurement already contained the stale-owner half and we never read it: the
+  recorded raws are `$8000_0002` held and `$0000_0002` free — **owner field still 2 after the
+  state cleared**.
+
+The rest of this section is the original entry, kept because the measurement stands.
 
 **MEASURED on P2 silicon in this project: `COGSTOP` DOES release a lock the stopped cog held.**
 Recorded at `src/micro_sd_fat32_fs.spin2:1223` ("measured 2026-08-31, 3/3") and
@@ -558,6 +576,9 @@ published and it disagrees. Until that is reconciled upstream:
   survive, here, on this silicon.
 - **Do not design one that depends on the stop releasing it either** — write the explicit
   `lockrel` and be correct under both readings.
+- ⛔ **And always `LOCKRET`.** Per the 2026-09-08 study this is the *only* thing that reclaims
+  the number; a stopped cog reclaims nothing. The published page's *advice* is right even
+  though its stated reason is wrong.
 
 ⭐ The second bullet is the actual engineering answer. When measurement and documentation
 disagree, code that is correct under *both* costs one line.

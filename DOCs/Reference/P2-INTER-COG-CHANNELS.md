@@ -72,10 +72,14 @@ and cog assignment is not usually something a design controls.
 - **LUT write mirroring is EXCLUDED for this tree.** `SETLUTS` appears nowhere in any
   `.spin2` file (checked 2026-09-08), and the table makes it the receiver's required opt-in.
   Neither LUT row can be live here.
-- **`COGSTOP` releases a held lock** — measured on silicon 3/3
-  (`src/micro_sd_fat32_fs.spin2:1223`), and it **contradicts** the published `COGSTOP` page,
-  which states locks are NOT released. Read alongside the `lock_cog` staleness in the table,
-  the lock row carries two independent ways to be misled about ownership.
+- **The lock row now has its mechanism** — see `P2-LOCK-SEMANTICS.md` (2026-09-08). The clear
+  is a *standing hardware condition*, `!lock_ena[i]` where `lock_ena[i] = cog_ena[lock_cog[i]]`,
+  not an event at `COGSTOP`; that is exactly why `lock_cog` is **stale for a free lock**, as the
+  table says. ⭐⭐ And it adds a half the table does not cover: the lock **state** falls away but
+  the **allocation** does not, so stopping a cog **leaks the lock number** — sixteen and
+  `LOCKNEW` returns nothing forever. Our own 3/3 measurement
+  (`src/micro_sd_fat32_fs.spin2:1223`) recorded the observation with the wrong mechanism
+  attached.
 - **Pin `DIR`/`OUT` merging is a flat OR across all sixteen cog slots**, so the cog holding an
   offending bit need not be the cog you are watching. Recorded 2026-09-08; see also the
   standing note that a streamer-driven pin needs `DRVL` (not `OUTL`, not `FLTL`) before
