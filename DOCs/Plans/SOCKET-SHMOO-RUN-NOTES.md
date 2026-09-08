@@ -32294,3 +32294,102 @@ Arm C launched 17:39:16 local, emitted its 220 records by **17:39:25**, then hun
 ⭐ **A 1-in-4, card-bearing, five-second bench event is now a card-free reproducer that fires within
 ten seconds and inside the first half-percent of a run.** The brief called a failure here worth more
 than the attribution, and that is why.
+
+## 5. ⭐⭐ STEP 2 — THE SIGNATURE RUN. **ALL THREE COMPARISONS MATCH.**
+
+C re-run with `-u`, one run, from Stephen's 18:15 cycle. `-t 900` kept deliberately (below).
+Transcript `tools/logs/SD_transport_soak_260907-183006.log`; dump
+`diagnostic-tests/logs/usb-traffic_260907-181445.log`. **Reconstruction reconciles exactly, 2 004 ==
+2 004 declared.**
+
+| the container's three questions | crossing 34 run 1 (export, card) | step 2 (soak, no card op) |
+|---|---|---|
+| wire and log stop at the same record? | ✅ both **351**, `00015E` | ✅ both **14**, `00000D` |
+| last record on the wire complete, with CRC? | ✅ CRC `59F3` + `\r\n` | ✅ CRC `B5A3` + `\r\n` |
+| no trailer, no `END_SESSION` on the wire? | ✅ none | ✅ none |
+
+Final wire bytes, verbatim:
+`[[TX-D]] 00000D DQ4PEBESExQVFhcYGRobHB0eHyAhIiMk 0D0E...2324 B5A3\r\n`
+
+⭐ **The producer stopped cleanly BETWEEN records in both vehicles, and nothing was lost after the
+wire in either.** Per the container's gate: all three match, so the reproducer reproduces our fault.
+
+⛔⛔ **BUT I HOLD THAT ONE NOTCH BELOW SETTLED, AND THE NUMBERS DID NOT REMOVE THE REASON.**
+1. **The evidence is thin.** Crossing 34's match spanned **351 records / 65 337 bytes**; this one
+   spans **14 records / 2 004 bytes**. *"Wire stops where log stops"* has far fewer ways to fail
+   over 14 records than over 351.
+2. **They are DIFFERENT PROGRAMS** — capture-vehicle-driving-a-card versus soak-with-no-card-op. A
+   match across two vehicles is meaningful (the signature is not an artifact of either) but
+   **same-signature is not yet same-fault**, and these three questions cannot separate those.
+
+⭐ **Disposition: the gate IS satisfied and I proceeded — this is not a look-alike I would stop on.**
+What would settle it cheaply is a run that dies **late**, giving a several-hundred-record signature.
+
+## 6. ⭐⭐⭐ STEP 3 — THE RATE, AND THE STOP POINTS ARE **BIMODAL**, NOT SCATTERED
+
+Three runs, `-u` OFF per the container, `-t 900`.
+
+| sample | records | last seq | `-u` | regime | preceded by |
+|---|---|---|---|---|---|
+| arm C | **220** | — | off | **pre-cycle** | two CLEAN 50 k runs (A, B) |
+| arm D | **392** | — | off | **pre-cycle** | hung C |
+| step 2 | **13** | `00000D` | **on** | **post-cycle** | the 18:15 cycle |
+| run 2 | **11** | `00000A` | off | post-cycle | hung step 2 |
+| run 3 | **15** | `00000E` | off | post-cycle | hung run 2 |
+| run 4 | **26** | `000019` | off | post-cycle | hung run 3 |
+
+**⛔ RATE: 6 of 6 FAILED on the worker arm** — against **17–25%** for a real 2 390-record export. So
+the worker cog does not merely reproduce the fault, **it appears to make it far more likely.**
+
+⭐⭐ **THE STOP POINTS SPLIT ON THE POWER CYCLE, AND THAT IS NEITHER PRE-REGISTERED ANSWER.** The
+brief offered *consistent → deterministic trigger* or *scattered → stochastic*. This is a **third
+thing**: **post-cycle 11–26, pre-cycle 220–392, no overlap, ~8× gap.**
+
+⚠ **`-u` IS CLEANLY EXCLUDED as the cause** — runs 2/3/4 had it OFF and landed 11/15/26, straddling
+step 2's 13 with it ON.
+
+⛔⛔ **BUT THE CYCLE IS CONFOUNDED WITH WHAT RAN BEFORE IT, AND I CANNOT SEPARATE THEM.** Arms C and
+D were the 3rd and 4th runs of a sequence that opened with **two COMPLETED 50 000-record runs**;
+everything post-cycle followed only **hung** runs. *"The cycle changed it"* and *"a preceding
+completed 50 k run changed it"* fit all six samples equally. ⛔ **I assert neither.**
+
+## 7. ⚠ A PREDICTION OF MINE THAT RUN 4 FALSIFIED, CORRECTED HERE
+
+On three post-cycle samples I wrote *"a spread of four records around a mean of 13"* and said that if
+run 4 came back near 13 the regime effect would be hard to dismiss. **Run 4 came back at 26.**
+⛔ **"Tight" was overstated and is withdrawn: the post-cycle band is 11–26, a 2.4× spread.** ⭐ The
+**regime separation** survives — 11–26 against 220–392, no overlap — but it rests on **two**
+pre-cycle samples, so the second mode is weakly established and could be one wide regime rather
+than two clusters. ⚠ I called a 3-sample band tight and it was not; the correction is mine.
+
+## 8. ⭐ AN OFFER, NOT AN ACTION — THE ONE RUN THAT SPLITS THE CONFOUND
+
+⛔ **Not run.** §5b: it is a **new question the sheet never raised**, and the container's step 4 said
+*"nothing else."*
+
+**The run:** after a power cycle, run a **clean 50 000 arm first** (A or B), *then* the worker arm.
+- dies around **13** → **the cycle** owns the effect
+- dies in the **hundreds** → **the preceding completed run** owns it
+
+Cost: ~2 minutes plus one timeout, no card, no physical change beyond the cycle. **The container
+decides whether it earns a crossing 37.**
+
+## 9. WHY `-t 900` WAS KEPT — I WITHDREW MY OWN SUGGESTION
+
+I had recommended `-t 120` to save ~13 min per failing run, citing crossing 31's proof that `-t` is
+host-side and cannot reach the producer. **That reasoning is still true and still insufficient:**
+step 3's product is a **rate**, and crossing 31 *also* handed up an **unresolved** `-t`/rate
+correlation (p ≈ 0.14, *"an uncontrolled variable inside a pooled statistic"*). Arms C and D were
+both taken at `-t 900`. Changing it for the rate runs would inject the exact confound that was
+flagged and never settled. ⭐ **Consistency beat the hour; the six samples are all at one `-t`.**
+
+## 10. ⛔ WHAT I LEFT RUNNING, AND THE PHYSICAL STATE
+
+- ⭐ **CARD: SEATED AND UNUSED for every run of this crossing** — no arm touches it. ⛔ Never
+  written, never formatted, never reseated. Last identity `psn=33549024`, crossing 35's artifacts.
+- **BOARD:** powered; **one cycle this crossing**, Stephen @ **18:15** (his reply time), taken
+  because crossing 36's own brief says cycle if a run fails and both C and D hung.
+- **FIXTURES:** untouched, none requested.
+- **Left running: the beat-daemon only**, stopped **explicitly by PID** at the flip. Enumerated with
+  **no pattern filter**; the non-mine survivors (`watchdogd`, Parallels' 60 s watchdog, Docker, a
+  9-day `sleep`) are named in crossing 35 §6 so nobody chases them.
