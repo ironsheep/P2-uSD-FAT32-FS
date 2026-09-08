@@ -32204,3 +32204,93 @@ one.** "No card" is a measurement, not a default.
 
 ⭐ **It was never written to, never formatted, never reseated at any point** — that part of every
 report stands and is unaffected.
+
+---
+
+# SESSION 147 / CROSSING 36 — ⭐⭐⭐ **THE WORKER COG REPRODUCES IT, AND ARM D CORRUPTS ONE TABLE ENTRY**
+
+**BENCH side.** Baton taken 23:34:45Z. SHA gate verified before anything ran: `src/
+diagnostic-tests/` = **f60bb94**, exactly as required; scope clean.
+⚠ **CARD SEATED AND UNUSED throughout** — no arm touches it, no physical step taken. (See the
+card-state correction committed at `185e6b5`; *"cardless"* was never true in this campaign.)
+
+## 1. ⭐⭐ THE MATRIX — ALL FOUR ARMS, 50 000 RECORDS EACH
+
+| arm | added | records | verdict |
+|---|---|---|---|
+| **A** | nothing (control) | **50 000** | ⭐ CLEAN, 60 s, trailer whole |
+| **B** | 224 KB DAT declared, never touched | **50 000** | ⭐ CLEAN, 64 s, trailer whole |
+| **C** | `sd.start()` — worker cog + its `LOCKNEW` | **220** | ⛔ **TRUNCATED**, no `[[TX-END]]` at all — **and NO corruption of any kind** |
+| **D** | **both** | **392** | ⛔ **TRUNCATED *and* CORRUPTED** |
+
+⭐ **THE WORKER COG IS THE COMPONENT.** Neither the card nor the streamer was even present in arm C
+— `sd.start()` launches the worker and its lock and never sends a card command. **The fault fires
+with a second cog merely spinning on a hub read.**
+
+⭐ **AND THE BUFFER IS PROPERLY EXONERATED AS A CAUSE, not merely un-convicted.** At the corrected
+17–25% per 2 390-record export, a per-record hazard would fail 50 000 with near-certainty. A and B
+each carried 50 000 intact.
+
+## 2. ⭐⭐⭐ ARM D'S CORRUPTION IS A SINGLE TABLE ENTRY — `txHexDigits[13]`
+
+`tx_verify` reported `hex-corrupt` ×230, `crc-field-corrupt` ×78, `seq-field-corrupt` ×36. **I did
+not take that at face value** — my own instruments have been wrong four times today — and the raw
+log says something far sharper:
+
+- **Every one of 1 032 corrupted characters is the hex digit `D`.** 680 confirmed by recomputing the
+  expected payload from the sequence number: **`D` → `P` every time**, plus one `D` → `-` in a CRC
+  field.
+- **ZERO base64 fields malformed**, across all 428 records.
+
+⭐ **That asymmetry IS the finding.** The three damaged fields — **sequence, hex payload, CRC** — are
+exactly the three the vehicle renders through **`txHexDigits`**. The base64 field renders through a
+**different** table, `txB64Alpha`, and is untouched. So the damage is confined to **one entry of one
+table: `txHexDigits[13]`, the character `D`.**
+
+Worked example, consecutive records, base64 correct throughout:
+
+```
+000054  ...5F606162636465666768696A6B   CE2-      <- CRC: D -> -
+000055  ...595A5B5C5P5E5F6061...        C130      <- hex: D -> P
+00005P  ...                                       <- SEQ field itself: D -> P
+```
+
+⛔ **NO MECHANISM ASSERTED.** My source reading goes only as far as *which table renders which
+field*, verified in `SD_transport_soak.spin2`. A DAT byte changing value at runtime is the
+container's to explain.
+
+⭐⭐ **AND IT NEEDS BOTH COMPONENTS.** The buffer alone is clean; the worker alone truncates with
+**zero** corruption. Only together does the table entry change. **The brief's pre-registered
+question — *do they only matter together?* — answers YES for corruption and NO for truncation.**
+Two different faults with two different dependency structures.
+
+## 3. ⛔⛔ TWO ERRORS OF MINE THIS CROSSING, BOTH LOGGED AS MINE
+
+**(a) MY RUNNER DECLARED THE CONTROL FAILED WHEN IT PASSED.** Arm A came back
+`verdict=CLEAN recs=50000`, and my stop-check grepped for `arm=A verdict=CLEAN` while the actual row
+reads `arm=A flags='' verdict=CLEAN` — **`flags=''` sits between the two tokens, so it never
+matched** and the script aborted the crossing on a false negative.
+⭐ It failed in the **safe** direction — a false *stop*, not a false *green*, which is the opposite
+of this project's usual bite. **But it would have cost the whole crossing**, and the only reason it
+did not is that the row directly above the STOP line contradicted it. The bogus line is **voided in
+place, not deleted**, so the record shows the misfire. That is **four harness bugs of mine today**
+(three `-u` parse errors, this) against **zero** in the subject — and every one was caught by a
+cross-check adjacent to the claim, never by reading my own code.
+
+**(b) I RECOMMENDED KILLING ARM D, AND I WAS WRONG.** I argued its question was answered the moment
+C alone fired and told Stephen it was moot. ⛔ **Arm D produced the `txHexDigits` finding — the
+sharpest result of the crossing — and C produced no corruption at all.** Had it been killed on my
+advice we would have recorded the buffer as simply cleared. Stephen let it run; that was the right
+call and it was his, not mine.
+⚠ **One correction to the container's own framing of the same point:** it wrote that killing D
+*"saves 90 seconds."* It would have saved **~15 minutes** — a failing arm emits in the first
+seconds and then rides out its full `-t 900`. The container reached the right conclusion from an
+understated cost; the cost is worth having right for the next such decision.
+
+## 4. TIMING, AND WHY THE REPRODUCER IS CHEAP
+
+Arm C launched 17:39:16 local, emitted its 220 records by **17:39:25**, then hung out the remaining
+~15 minutes. Arm D the same shape: 392 records, then the cap.
+⭐ **A 1-in-4, card-bearing, five-second bench event is now a card-free reproducer that fires within
+ten seconds and inside the first half-percent of a run.** The brief called a failure here worth more
+than the attribution, and that is why.
