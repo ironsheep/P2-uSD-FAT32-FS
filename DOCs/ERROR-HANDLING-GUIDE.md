@@ -310,7 +310,7 @@ Codes are grouped in tiers so a range test tells you what kind of problem you ha
 | Code | Constant | Meaning |
 |---|---|---|
 | -20 | `E_NOT_MOUNTED` | Filesystem not mounted |
-| -21 | `E_INIT_FAILED` | Card initialization failed |
+| -21 | `E_INIT_FAILED` | **Reserved — never returned.** Was the generic init failure; `mount()` and `initCardOnly()` now return the specific cause instead (`E_NO_CARD`, `E_BAD_RESPONSE`, `E_TIMEOUT`). Testing for it will never match. |
 | -22 | `E_NOT_FAT32` | Card not formatted as FAT32 |
 | -23 | `E_BAD_SECTOR_SIZE` | Sector size not 512 bytes |
 | -24 | `E_BAD_FSINFO` | FSInfo signatures invalid; the free-space hint cannot be updated |

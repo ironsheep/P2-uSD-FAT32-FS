@@ -1132,7 +1132,7 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | `E_IO_ERROR` | -7 | General I/O error |
 | `E_NO_CARD` | -8 | No card detected in slot |
 | `E_NOT_MOUNTED` | -20 | Filesystem not mounted |
-| `E_INIT_FAILED` | -21 | Card initialization failed |
+| `E_INIT_FAILED` | -21 | **Reserved — never returned.** Superseded by specific init causes (`E_NO_CARD`, `E_BAD_RESPONSE`, `E_TIMEOUT`). |
 | `E_NOT_FAT32` | -22 | Card not formatted as FAT32 |
 | `E_BAD_SECTOR_SIZE` | -23 | Sector size not 512 bytes |
 | `E_BAD_FSINFO` | -24 | FSInfo sector signatures invalid (free-space hint cannot be updated) |

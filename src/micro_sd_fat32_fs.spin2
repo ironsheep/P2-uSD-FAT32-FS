@@ -504,7 +504,7 @@ CON ' error codes
   E_BAD_PIN_CONFIG         = -9                                               ' SPI pins too far apart (SCK must be within +/-3 of MOSI and MISO)
   E_NOT_SUPPORTED          = -10                                              ' The card was ASKED and would not do it -- it refused the command, or took it and then misbehaved. Distinct from E_BAD_RESPONSE, which means the card answered WRONGLY rather than declined
   E_NOT_MOUNTED            = -20                                              ' Filesystem not mounted
-  E_INIT_FAILED            = -21                                              ' Card initialization failed
+  E_INIT_FAILED            = -21                                              ' RESERVED, NOT CURRENTLY PRODUCED. Meant: card initialization failed, generically. Nothing returns it: initCard() records a SPECIFIC cause in last_init_error (E_NO_CARD, E_BAD_RESPONSE or E_TIMEOUT) and mount()/initCardOnly() return that instead. Superseded by the card-presence work -- see DOCs/Reference/CARD-PRESENCE-DETECTION.md and CHANGELOG "instead of generic E_INIT_FAILED". The code and its meaning stand; do not document it as a possible return
   E_NOT_FAT32              = -22                                              ' Card not formatted as FAT32
   E_BAD_SECTOR_SIZE        = -23                                              ' Sector size not 512 bytes
   E_BAD_FSINFO             = -24                                              ' FSInfo sector signatures invalid (free-space hint cannot be updated)
@@ -2413,19 +2413,36 @@ PUB freeSpace() : sectorCount
 
 PUB sectorsPerCluster() : count
 '' Get the number of sectors per cluster for the mounted filesystem.
-'' Returns 0 if no card is mounted.
 ''
-'' @returns count - Sectors per cluster (power of 2: 1, 2, 4, 8, 16, 32, 64, or 128)
+'' *** THIS DOES NOT RETURN 0 AFTER AN UNMOUNT. IT RETURNS THE LAST MOUNT'S GEOMETRY. ***
+'' It is a direct DAT read of sec_per_clus with no mount check. sec_per_clus is written in
+'' exactly one place -- do_mount() -- and do_unmount() does NOT clear it, though it does
+'' clear the cache tags and F_MOUNTED. So it is 0 only before the FIRST mount of a session;
+'' after any mount/unmount it holds the geometry of the card that was there.
+'' *** DO NOT TEST THIS AGAINST 0 TO DETECT "NOTHING MOUNTED". *** The driver exposes no
+'' mount-state predicate; track it in the caller, or let a filesystem call answer with
+'' E_NOT_MOUNTED.
+'' This comment claimed "Returns 0 if no card is mounted" until 2026-09-08; the code never
+'' did that. Whether do_unmount SHOULD clear it is a behaviour question on the punch list.
+''
+'' @returns count - Sectors per cluster (power of 2: 1, 2, 4, 8, 16, 32, 64, or 128),
+''                  or the PREVIOUS mount's value when not mounted
 
   count := sec_per_clus
 
 PUB clusterBytes() : bytesPerCluster
 '' Get the number of bytes per cluster of the mounted volume.
-'' Returns 0 if no card is mounted. Direct DAT read (not worker-routed).
+'' Direct DAT read (not worker-routed).
 '' Test helper: lets a suite place a write exactly on a cluster boundary
 '' and size fixtures to cluster geometry at run time.
 ''
-'' @returns bytesPerCluster - Bytes per cluster (sec_per_clus * 512), or 0 when unmounted
+'' *** IT DOES NOT RETURN 0 WHEN UNMOUNTED -- see sectorsPerCluster() for the whole story. ***
+'' It reads sec_per_clus, which do_mount() writes and do_unmount() does NOT clear, so after
+'' any mount/unmount it reports the previous card's cluster size. Sizing a buffer from this
+'' after an unmount sizes it to a filesystem that is no longer present.
+''
+'' @returns bytesPerCluster - Bytes per cluster (sec_per_clus * 512); 0 only before the
+''                            first mount, NOT after an unmount
 
   bytesPerCluster := sec_per_clus << SECTOR_SHIFT
 
@@ -3164,8 +3181,13 @@ PUB initCardOnly(_cs, _mosi, _miso, _sck) : status
 '' @param _mosi - Master Out Slave In pin number
 '' @param _miso - Master In Slave Out pin number
 '' @param _sck - Serial clock pin number
-'' @returns status - SUCCESS (0) on success, negative error code on failure
-''                   (E_NO_CARD, E_INIT_FAILED, ...)
+'' @returns status - SUCCESS (0) on success, negative error code on failure.
+''                   The failure codes actually produced are E_NO_CARD (-8),
+''                   E_BAD_RESPONSE (-3) and E_TIMEOUT (-1) -- initCard() records the
+''                   specific cause in last_init_error and this returns that.
+''                   *** E_INIT_FAILED (-21) IS NEVER RETURNED. *** It was the generic
+''                   pre-card-presence code and nothing produces it any more; testing
+''                   for it will never match. See the constant's own note.
 
   DEBUG[CH_INIT]("  [initCardOnly] Pins: CS=P", udec_(_cs), " MOSI=P", udec_(_mosi), " MISO=P", udec_(_miso), " SCK=P", udec_(_sck))
 
@@ -4396,7 +4418,7 @@ PUB debugGetLastBusyTicks() : ticks
 ''
 '' *** RETURNS -1 WHEN THE INTERVAL WAS TOO LONG FOR GETCT TO REPRESENT. ***
 '' The counter wraps every 2^32 sysclks and this is a signed LONG, so anything
-'' past ~6.1s at 350MHz cannot be reported honestly. setWriteTimeout() invites
+'' past ~6.1s at 350MHz cannot be reported honestly. debugSetWriteTimeout() invites
 '' exactly that case ("1 s, 5 s, 30 s"), so the reading declines rather than
 '' returning a wrapped value that would look plausible. Use debugGetLastBusyMs()
 '' there -- GETMS is good for 49.7 days.
@@ -5014,9 +5036,9 @@ PUB debugForceCMD13Response(r1Value, statusValue, count)
 ''
 '' *** THIS IS THE ONLY WAY TO REACH readSectors() PATH 4 AND writeSectors() PATH 7. ***
 '' Those are the post-transfer status checks: every sector moved and validated, and THEN
-'' the card reported a fault about itself. debugForceR1() cannot produce it, because
-'' sendCmd13Transaction() hand-rolls its wire transaction and never passes through the
-'' substitution point that hook lives at.
+'' the card reported a fault about itself. The general R1 substitution hooks cannot
+'' produce it, because sendCmd13Transaction() hand-rolls its wire transaction and never
+'' passes through the substitution point those hooks live at.
 ''
 '' The transaction still runs on the wire; only the values it reports are replaced.
 ''
@@ -7605,7 +7627,7 @@ PRI flushHandleBuffer(handle) : status | p_buf, wr_status
       ' *** LATCH HERE, BECAUSE THIS IS THE ONLY POINT EVERY FLUSH PASSES THROUGH. ***
       ' The sticky slot was originally filled only from do_read_h and do_write_h, which
       ' left a hole big enough to drive the whole contract through: sync(), syncHandle(),
-      ' syncAll() and the background idle flush all reach the card via do_sync_h, and
+      ' syncAllHandles() and the background idle flush all reach the card via do_sync_h, and
       ' do_sync_h touches neither error slot. A caller whose data failed during a sync got
       ' SUCCESS from closeFileHandle() -- exactly the report the sticky slot exists to
       ' prevent -- and the bench measured it red on 2026-08-30 with a sound precondition
@@ -8596,7 +8618,10 @@ PRI do_init_card_only() : status
 ' Internal card-only init (raw mode) - initialize card for raw sector access.
 ' Sets driver_mode to MODE_RAW without filesystem parsing.
 '
-' @returns status - SUCCESS on success, E_INIT_FAILED on failure
+' @returns status - SUCCESS on success, else last_init_error -- the SPECIFIC cause
+'                   recorded by initCard(): E_NO_CARD, E_BAD_RESPONSE or E_TIMEOUT.
+'                   *** NOT E_INIT_FAILED. *** That code is reserved and unproduced;
+'                   this line said otherwise until 2026-09-08.
 
   dir_sec_in_buf := -1
   fat_sec_in_buf := -1
@@ -11939,7 +11964,7 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
   ' leaves the address being corrupted in transit as the leading explanation -- and that
   ' cannot be told from a computation fault while the write goes through silently. This
   ' guard splits exactly that fork: if it FIRES, the driver computed the address and
-  ' getDiagWriteSector() names the caller; if it never fires and LBA 0 is damaged again,
+  ' getWriteDiag() names the caller; if it never fires and LBA 0 is damaged again,
   ' the corruption happened on the wire.
   '
   ' Deliberately gated on MODE_FILESYSTEM only. Raw-tier callers own the whole card by
@@ -12915,7 +12940,7 @@ PRI waitBusyComplete() : status | timeout, resp, started, polls, started_ct
   '
   ' *** AND THAT PROVISO IS NOT FREE HERE, WHICH IS WHY THE READING BELOW
   ' SELF-INVALIDATES. *** At the shipped 1000ms ceiling it holds with room to
-  ' spare. But card_write_timeout_ms is overridable, and setWriteTimeout()'s own
+  ' spare. But card_write_timeout_ms is overridable, and debugSetWriteTimeout()'s own
   ' doc comment tells an operator to raise it and retry at "1 s, 5 s, 30 s" --
   ' that is what the knob EXISTS for. At 350MHz the signed LONG this is stored
   ' in turns negative past 2^31 sysclks (~6.1s) and the count wraps outright past

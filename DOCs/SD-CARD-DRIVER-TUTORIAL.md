@@ -1159,7 +1159,7 @@ Returns the error code from the most recent operation. Thread-safe (each cog has
 | -5 | `E_WRITE_REJECTED` | Card rejected write operation |
 | -6 | `E_CARD_BUSY` | Card busy |
 | -20 | `E_NOT_MOUNTED` | Filesystem not mounted |
-| -21 | `E_INIT_FAILED` | Card initialization failed |
+| -21 | `E_INIT_FAILED` | **Reserved — never returned.** Superseded by specific init causes (`E_NO_CARD`, `E_BAD_RESPONSE`, `E_TIMEOUT`). |
 | -22 | `E_NOT_FAT32` | Card not formatted as FAT32 |
 | -23 | `E_BAD_SECTOR_SIZE` | Sector size not 512 bytes |
 | -24 | `E_BAD_FSINFO` | FSInfo sector signatures invalid (free-space hint cannot be updated) |
