@@ -142,6 +142,35 @@ Nine gate "mismatches" were all this. **Do not fix these.**
 
 ---
 
+## 3c · Round three — test hooks, streamer/PASM, raw tier, rename/move, readDirectory
+
+⭐ **All five groups traced CLEAN.** No misdescribing comment found. Recorded as a real result,
+with the traces named so it can be spot-checked rather than trusted: `TF_*` semantics against the
+`CON` values, `clearTestErrors()`'s reset list, the streamer read/write PASM blocks' WAITXFI and
+MSB-first CRC claims, `GETCRC`'s reflected `$8408` and `CRC_BASE_512`, the `E_METADATA_PROTECTED`
+raw-vs-filesystem split, `do_rename`/`do_movefile`, and `readDirectory`'s skip contract.
+
+**Three claims re-verified by hand rather than accepted:** the CRC polynomial and base constant,
+the `TF_*` bit values, and the metadata guard's actual condition. All three hold.
+
+⚠ **And the metadata guard was checked against THIS session's own change.** It reads
+`vbr_sec > 0`, which `do_unmount` now zeroes — but both of its sites pair that with
+`driver_mode == MODE_FILESYSTEM`, already `MODE_NONE` when unmounted, so the guard was inert then
+anyway and clearing the geometry weakened nothing.
+
+**Other shipped objects audited by hand this round:**
+
+- **`isp_string_fifo`** — CLEAN. The full/empty arithmetic matches its documented "one slot always
+  kept empty", `head` publishes after the copy, truncation matches `put()`'s claim, and
+  `getOutput()`'s doc states the real hazard correctly ("the string must be consumed before the
+  producer wraps around to it"). Its singleton/shared-queue note is accurate and names the one
+  program that shares the queue.
+- **`isp_stack_check.getStackDepth()`** — FIXED, see the punch list. It scanned upward and could
+  under-report the high-water mark by more than 3x across a hole; it now scans downward, which is
+  never worse. The saturation note was corrected with it, since it described the old direction.
+
+---
+
 ## 4 · Scope this audit did NOT cover
 
 Stated plainly so a silence is not read as a clearance:
@@ -152,7 +181,16 @@ Stated plainly so a silence is not read as a clearance:
   directory-enumeration group, the async group, the CRC/health `CW_*`/`CC_*` bit-flag blocks, the
   inline PASM/streamer blocks, format/fsck interactions, and the fault-injection gated methods.
 - **Classes A-C are complete** across all 14 shipped objects (and the suites for class C).
-- **No behaviour was executed.** Every finding is static; the compile was checked on three suites.
+- **No behaviour was executed.** Every finding is static. Compilation was checked with
+  `check_compiles.sh`: **107 of 107 buildable targets pass.**
+- **Round three named its own next steps, in priority order:**
+  `setTestForceProbeCrcMismatch`/`probeDataCrc`, `setTestForceSpiCeilingFail`/`probeSpiCeiling`,
+  `setTestForceRegisterCrcError`/`fetchDataRegister`, `setTestForceDataResponse(After)`,
+  `setTestForceShortClock`'s write-side twin, `setTestForceMailboxSkew` against `send_command`'s
+  real `mb_seq_echo` check, and the CMD18/CMD25 multi-block dispatcher bodies.
+- **Still unaudited for prose:** `isp_format_utility`, `isp_fsck_utility`, `isp_mem_strings`,
+  `SD_demo_shell`, `isp_serial_singleton`. Their mechanical classes are clean; their prose is not
+  yet traced.
 
 ---
 
