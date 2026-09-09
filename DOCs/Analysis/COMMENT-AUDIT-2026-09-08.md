@@ -96,6 +96,52 @@ never-mounted state. Both getters now do what they always claimed. 107/107 targe
 
 ---
 
+## 3b · Round two — directory, async, flags, gates (2026-09-08/09)
+
+| # | Site | Comment said | Code does |
+|---|---|---|---|
+| 10 | `do_create` :7019, `do_newfile` :7984, `do_newdir` :8035 | error list omitting `E_DIR_FULL` | All three produce `E_DIR_FULL` (-49) or `E_FILE_NOT_FOUND` from ONE shared branch |
+| 11 | `E_NO_RESPONSE` const :496 | "Card not responding" | **Never produced.** A card that does not answer reports `E_TIMEOUT` or `E_BAD_RESPONSE` |
+
+⭐ **`E_DIR_FULL` was invisible to BOTH my checker and the user.** Produced at **four** sites
+(`do_create`, `do_newfile`, `do_newdir`, `do_create_contiguous`), documented in **no** `@returns`,
+and **absent from all three user-facing error tables** — a code a caller can receive and cannot
+look up anywhere. It exists precisely to fix the v1.8.0 bug of telling a caller its path was wrong
+when the path was fine, which is the failure it would now be blamed for.
+
+⛔ **My class-B checker had two blind spots and this is why it missed it.**
+1. **Production through an expression.** The site is `status := search_dir_full ? E_DIR_FULL : ...`
+   — my pattern required the constant immediately after `:=`.
+2. **PRI docs use a single `'`, not `''`.** My "documented" scan only read `''` lines, so every
+   internal `@returns` was invisible to it.
+⭐ Both are fixed; the corrected check treats *any* non-comment occurrence as production and *any*
+comment occurrence as documentation. Re-run after the fix, `E_DIR_FULL` left the gap.
+
+⚠ **Five codes remain produced-but-not-named-in-any-comment** (`E_END_OF_FILE`,
+`E_FILE_ALREADY_OPEN`, `E_NOT_A_FILE`, `E_NO_COG`, `E_NO_LOCK`). **Not defects** — all five are in
+all three user-facing error tables, so a caller can look them up. Recorded so the next run does not
+re-raise them.
+
+**Checked clean, with negative controls:**
+
+- **`CW_*`/`CC_*` flag values and bit claims** — checker verified against two planted defects
+  (wrong value, wrong bit) while correctly NOT firing on two correct lines. Zero mismatches. The
+  block's prose is accurate too: the no-collision claim holds ($01/$04/$10 vs $02/$08), the
+  "reset to HS_AUTO on unmount" claim is true, and `GETCT_SAFE_SYSCLKS`'s "about 6_135 ms at
+  350MHz" checks out (2^31 / 350_000 = 6135.7).
+- **Gate markers** — every method carrying an authoritative `[SD_INCLUDE_*]` marker sits inside
+  that gate. ⚠ Only two methods use the convention, so this check has almost no scope; that is a
+  statement about the check, not a clearance.
+- **Directory-enumeration and async groups** — traced against their `do_*` handlers including the
+  async ownership/lock claims and the per-cog CWD semantics. One finding (#10), rest clean.
+
+⛔ **A third false-positive family, and it has now appeared twice:** a comment that DELIBERATELY
+discusses something nonexistent, or explicitly DENIES a property, reads to a checker as asserting
+it. `debugZeroRootSector` mentions `SD_INCLUDE_DEBUG` only to say it does **not** imply the gate.
+Nine gate "mismatches" were all this. **Do not fix these.**
+
+---
+
 ## 4 · Scope this audit did NOT cover
 
 Stated plainly so a silence is not read as a clearance:

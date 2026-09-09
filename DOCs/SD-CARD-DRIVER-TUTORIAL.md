@@ -1153,12 +1153,13 @@ Returns the error code from the most recent operation. Thread-safe (each cog has
 |------|----------|-------------|
 | 0 | `SUCCESS` | No error |
 | -1 | `E_TIMEOUT` | Card didn't respond in time |
-| -2 | `E_NO_RESPONSE` | Card not responding |
+| -2 | `E_NO_RESPONSE` | RESERVED -- never produced; a card that does not answer reports `E_TIMEOUT` or `E_BAD_RESPONSE` |
 | -3 | `E_BAD_RESPONSE` | Unexpected response from card |
 | -4 | `E_CRC_ERROR` | Data CRC mismatch |
 | -5 | `E_WRITE_REJECTED` | Card rejected write operation |
 | -6 | `E_CARD_BUSY` | Card busy |
 | -20 | `E_NOT_MOUNTED` | Filesystem not mounted |
+| -49 | `E_DIR_FULL` | Directory full — no free entry slot, chain ended. The path IS valid. |
 | -21 | `E_INIT_FAILED` | **Reserved — never returned.** Superseded by specific init causes (`E_NO_CARD`, `E_BAD_RESPONSE`, `E_TIMEOUT`). |
 | -22 | `E_NOT_FAT32` | Card not formatted as FAT32 |
 | -23 | `E_BAD_SECTOR_SIZE` | Sector size not 512 bytes |

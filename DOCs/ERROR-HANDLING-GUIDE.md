@@ -296,7 +296,7 @@ Codes are grouped in tiers so a range test tells you what kind of problem you ha
 | Code | Constant | Meaning |
 |---|---|---|
 | -1 | `E_TIMEOUT` | Card didn't respond in time |
-| -2 | `E_NO_RESPONSE` | Card not responding |
+| -2 | `E_NO_RESPONSE` | **Reserved** — never produced; a card that does not answer reports `E_TIMEOUT` (-1) or `E_BAD_RESPONSE` (-3) |
 | -3 | `E_BAD_RESPONSE` | Unexpected response from card |
 | -4 | `E_CRC_ERROR` | Data CRC mismatch |
 | -5 | `E_WRITE_REJECTED` | Card rejected write operation |
@@ -310,6 +310,7 @@ Codes are grouped in tiers so a range test tells you what kind of problem you ha
 | Code | Constant | Meaning |
 |---|---|---|
 | -20 | `E_NOT_MOUNTED` | Filesystem not mounted |
+| -49 | `E_DIR_FULL` | Directory has no free entry slot and its cluster chain has ended. **The path is valid** — there is simply nowhere to put the new entry. Distinct from `E_FILE_NOT_FOUND`, which means the path was not found. |
 | -21 | `E_INIT_FAILED` | **Reserved — never returned.** Was the generic init failure; `mount()` and `initCardOnly()` now return the specific cause instead (`E_NO_CARD`, `E_BAD_RESPONSE`, `E_TIMEOUT`). Testing for it will never match. |
 | -22 | `E_NOT_FAT32` | Card not formatted as FAT32 |
 | -23 | `E_BAD_SECTOR_SIZE` | Sector size not 512 bytes |

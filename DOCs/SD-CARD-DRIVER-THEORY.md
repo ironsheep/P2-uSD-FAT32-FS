@@ -1124,7 +1124,7 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | Error | Value | Meaning |
 |-------|-------|---------|
 | `E_TIMEOUT` | -1 | Card didn't respond in time |
-| `E_NO_RESPONSE` | -2 | Card not responding |
+| `E_NO_RESPONSE` | -2 | RESERVED -- never produced; a card that does not answer reports `E_TIMEOUT` or `E_BAD_RESPONSE` |
 | `E_BAD_RESPONSE` | -3 | Unexpected response from card |
 | `E_CRC_ERROR` | -4 | Data CRC mismatch |
 | `E_WRITE_REJECTED` | -5 | Card rejected write operation |
@@ -1132,6 +1132,7 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | `E_IO_ERROR` | -7 | General I/O error |
 | `E_NO_CARD` | -8 | No card detected in slot |
 | `E_NOT_MOUNTED` | -20 | Filesystem not mounted |
+| `E_DIR_FULL` | -49 | Directory full — no free entry slot, chain ended. The path IS valid. |
 | `E_INIT_FAILED` | -21 | **Reserved — never returned.** Superseded by specific init causes (`E_NO_CARD`, `E_BAD_RESPONSE`, `E_TIMEOUT`). |
 | `E_NOT_FAT32` | -22 | Card not formatted as FAT32 |
 | `E_BAD_SECTOR_SIZE` | -23 | Sector size not 512 bytes |
