@@ -63,6 +63,15 @@ behave alike, and high-speed mode can be left without stranding the card.
   cards. If you have seen a card work from a cold power-up and fail after
   re-downloading a program, this was why.
 
+- **A read that fails during a file operation now reports what actually went wrong.**
+  Reading a file, opening one for writing, deleting one, compacting one, and asking how
+  many fragments a file has all read from the card as they go. When one of those reads
+  failed, the operation reported a generic `E_IO_ERROR` whatever the cause, so a card
+  returning corrupt data looked the same as a card that had stopped responding or one
+  that never acknowledged the command. These operations now return the specific code —
+  `E_CRC_ERROR` for a failed data check, `E_TIMEOUT` for a card that went quiet — which
+  is the difference between a card worth retrying and a card worth replacing.
+
 ### Changes
 
 - **The characterization knobs moved to their own feature flag, `SD_INCLUDE_INSTRUMENT`.**
