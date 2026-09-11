@@ -8670,3 +8670,133 @@ fails, re-run just that arm with `-u`** — that is the moment a wire question r
    `-u`.
 3. ⛔ Anything left running, named, with how to stop it.
 
+
+---
+
+# ⭐ BENCH RUN ORDER — 2026-09-11, CROSSING 37. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#182» — Sprint 1 §1.3, section B below. Section A carries a release-gate
+verification owed by a driver change made 2026-09-11 and is not plan work; it is stated as such.
+
+**ROOT CAUSE:** DOCs/Plans/SOCKET-SHMOO-RUN-NOTES.md — session 147 / crossing 36 names the
+component (the worker cog reproduces truncation with no card and no streamer present) and
+localises arm D's corruption to one table entry, `txHexDigits[13]`. Section B's product is a named
+quantity: **which of two confounded factors owns the bimodal stop-point regime.**
+
+**SHA to run:**
+
+```bash
+git log --oneline -1 -- src/ diagnostic-tests/     # must print: 7b75380
+```
+
+⭐ **Two independent sections. B FIRST, and the order is load-bearing — see §0.**
+
+---
+
+## 0. ⛔ WHY B RUNS BEFORE A, AND WHY GETTING THIS BACKWARDS DESTROYS B
+
+Crossing 36 left one question it declined to answer on its own authority, and it is yours to
+commission: its six stop points were **bimodal, splitting on the power cycle** — post-cycle 11, 13,
+15, 26; pre-cycle 220 and 392. **The cycle is confounded with what ran before it.** Every pre-cycle
+arm followed two COMPLETED 50 000-record runs; everything post-cycle followed only HUNG runs. Both
+explanations fit all six samples equally, and crossing 36 asserted neither.
+
+⭐ **The separator is a completed run placed between a cycle and the worker arm.** That is section
+B, and it is the whole design:
+
+> power cycle → a CLEAN 50 000 arm that **completes** → the worker arm.
+>
+> - Worker arm dies **near 13** → the **cycle** owns the regime. A completed run preceded it and
+>   made no difference.
+> - Worker arm dies **in the hundreds** → the **preceding completed run** owns it. The cycle was
+>   never the variable.
+
+⛔ **Section A is a full regression run. It is a completed run, it formats the card, and it takes
+the better part of an hour.** Run it before B and B's "preceding completed run" variable is already
+set by something far larger than a soak — the discriminator is gone and the crossing produces
+nothing. **B first. Power-cycle, then B, then power-cycle again, then A.**
+
+⚠ **ONE TENSION, STATED RATHER THAN RESOLVED, AND YOU ARE BETTER PLACED TO JUDGE IT.** Task «#167»
+(parked) recorded *one good run per power cycle — treat the FIRST run after a cycle as the only
+trustworthy one*, measured 2026-09-01. Crossing 35 then measured *a cycle is a RECOVERY, not a
+preparation*, and crossing 36 ran four arms back to back on that basis. **Section B needs two runs
+on one cycle and therefore depends on crossing 35's finding holding.** If B's clean arm does not
+complete, that is not a B failure — it is «#167» reasserting itself, and it is a finding. Say so
+and stop; do not power-cycle and retry into a third regime.
+
+---
+
+## A. RELEASE-GATE VERIFICATION — a driver change is compile-verified only
+
+⛔ **This is owed and it is not optional.** `7b75380` changed error propagation at six sites in
+`src/micro_sd_fat32_fs.spin2`: `do_open_write`, `freeClusterChain`, `countFileFragments` and all
+three phases of `do_compact_file` now return `fat_io_status` — the specific read error — instead of
+substituting a literal `E_IO_ERROR`. It is **compile-verified 107/107 and has never run on
+silicon.**
+
+```bash
+cd tools
+./run_regression.sh                      # gate 1: 29 suites, format excluded
+```
+
+⚠ **This formats and destroys the regression card. That is standing authorization and needs no
+new permission.** Do not seat any other card; `$0000_0E2F` is read-only and must never be formatted,
+and the Kingston 2GB must never be seated at all.
+
+⭐ **The pre-registered expectation, and it is an ARGUMENT, not a measurement — which is exactly
+why this run exists.** No suite currently asserts `E_IO_ERROR` from a FAT-read path. The one
+surviving `E_IO_ERROR` assertion, `src/regression-tests/SD_RT_crc_validation_tests.spin2:840`, is a
+`readSectorRaw` forced-R1 case and is untouched by the change. **So nothing green is expected to
+turn red.** If something does, the change is wrong or a suite was pinned to the old behaviour —
+either way report the suite, the test title and both codes, and do not edit anything.
+
+---
+
+## B. THE CONFOUND SEPARATION — «#182», the arm crossing 36 offered and did not run
+
+**Power-cycle the board first.** Then, back to back, no cycle between them:
+
+```bash
+cd tools
+./run_test.sh ../diagnostic-tests/SD_transport_soak.spin2 -t 900                     # B1 clean, must COMPLETE
+./run_test.sh ../diagnostic-tests/SD_transport_soak.spin2 -D BISECT_WORKER -t 900    # B2 worker arm
+python3 tx_verify.py logs/<each log>
+```
+
+⛔ **`-u` is NOT armed.** No wire question is open. If B2 fails, re-run **only B2** with `-u`; that
+is the moment one reopens.
+
+⛔ **`sd.start()` does not touch the card.** No card step is needed in section B. Leave whatever is
+seated, seated.
+
+### Pre-registered outcomes
+
+| result | verdict |
+|---|---|
+| B1 completes 50 000 · **B2 dies at 11–26** | ⭐⭐ **The power cycle owns the regime.** A completed run between them changed nothing. The bimodal split is a property of the cycle, and "what ran before" is eliminated |
+| B1 completes 50 000 · **B2 dies in the hundreds** | ⭐⭐ **The preceding completed run owns it.** The cycle was never the variable, and crossing 36's post-cycle cluster was an artifact of following only hung runs |
+| B1 completes · **B2 completes 50 000** | ⛔ The worker arm did not reproduce this time. **That is a rate finding, not a null** — crossing 36 had it 6 of 6. Report it plainly; it would mean the reproducer is not deterministic and everything built on 6-of-6 needs re-reading |
+| **B1 does not complete** | ⛔ **STOP.** Nothing after it is interpretable, and per §0 this is «#167» reasserting itself rather than a B result. Report the stop point and stop |
+| B2 dies somewhere between ~30 and ~200 | ⚠ Neither reading. Report the number and claim nothing — three samples do not make a third regime |
+
+---
+
+## C. ⛔ NOT THIS CROSSING
+
+- ⛔ No `-D BISECT_BUFFER` arm. Crossing 36 settled that the buffer alone is clean at 50 000.
+- ⛔ No txHexDigits probe. The table-corruption attribution needs an instrument that does not
+  exist yet, and building it is container work, not bench work.
+- ⛔ No card reseating, no formatting outside section A's regression run, no `-t 18000`.
+- ⛔ **Do not author crossing 38.** Hand back and stop.
+- ⭐ I will be parked in `baton.sh wait`, touching neither `src/` nor `diagnostic-tests/`.
+
+---
+
+## D. THE HAND-BACK
+
+1. **Section A:** the gate-1 verdict — suites run, suites passed, and for any failure the suite,
+   the test title, the expected code and the actual one.
+2. **Section B:** two rows — arm, records reached, `tx_verify` verdict — and **which of the five
+   pre-registered outcomes fired**, named explicitly rather than left to be inferred.
+3. Whether B1 completed, stated on its own line, because §0 turns on it.
+4. ⛔ Anything left running, named, with how to stop it.
