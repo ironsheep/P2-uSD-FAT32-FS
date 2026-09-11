@@ -23,9 +23,15 @@
 #
 # What this script does NOT check is mostly T2, NOT "a human read". That distinction
 # was the old model's error -- "a shell script cannot check this" is not "a human
-# must". Roughly 24 of the guide's 53 rules are T2: naming correspondence (does the
-# name describe what is stored / returned), doc-comment SYNC (does it describe what
-# the code does today -- not "is it good"), CON grouping, magic-number judgement.
+# must". The T2 rules are naming correspondence (does the name describe what is
+# stored / returned), doc-comment SYNC (does it describe what the code does today --
+# not "is it good"), CON grouping, magic-number judgement.
+#
+# ⛔ NO RULE TALLY IS WRITTEN HERE, DELIBERATELY. This script DERIVES every count from
+# the guide's own tier tags at run time and prints them; a number copied into this
+# comment would be a second, unversioned answer that goes stale the first time the
+# guide moves -- which is precisely the defect that was found here on 2026-09-11.
+# Run it to see the counts. Do not transcribe them back.
 #
 # Exit codes: 0 = no FAIL findings (REVIEW items may still be listed), 1 = at least
 # one FAIL. Unlike the doc checks, this one CAN fail a release gate.
