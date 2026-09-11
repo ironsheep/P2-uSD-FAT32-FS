@@ -1115,7 +1115,7 @@ DAT  ' ---- Singleton Control ----
         api_lock                                LONG    -1                       ' Hardware lock ID (-1 = not allocated)
         driver_mode                             LONG    0                        ' Current mode: MODE_NONE, MODE_RAW, or MODE_FILESYSTEM
         last_init_error                         LONG    0                        ' Specific error from last initCard() failure
-        fat_io_status                           LONG    0                        ' Companion to readFat(): SUCCESS, or E_IO_ERROR when the returned pointer is stale
+        fat_io_status                           LONG    0                        ' Companion to readFat(): SUCCESS, or the SPECIFIC read error -- propagate it, never substitute
         fsinfo_error                            LONG    0                        ' Companion to updateFSInfo(): why FALSE was returned (0 = nothing to update, not a failure)
         freespace_error                         LONG    0                        ' Companion to do_freespace(): set when the FAT scan did not complete
         hs_supported                            LONG    0                        ' Companion to probeHighSpeed(): the ANSWER, once the status says it was obtained
@@ -1143,7 +1143,7 @@ DAT  ' ---- Singleton Control ----
         ' means the zero-initialised value is already the correct default.
         hs_negotiation_mode                     LONG    0                        ' HS_AUTO / HS_ALWAYS / HS_NEVER -- per-mount, reset on unmount
         advance_cluster_error                   LONG    0                        ' Companion to writeAdvanceCluster(): E_IO_ERROR vs E_DISK_FULL when it returns FALSE
-        search_io_status                        LONG    0                        ' Companion to searchDirectory(): SUCCESS, or E_IO_ERROR when FALSE means "could not look" not "not there"
+        search_io_status                        LONG    0                        ' Companion to searchDirectory(): SUCCESS, or the SPECIFIC read error when FALSE means "could not look"
         ' Second companion to searchDirectory(), and it exists because entry_address == 0
         ' has TWO causes that the create paths were reporting as one. TRUE means "the
         ' directory was read to the end of its chain and has no free slot"; FALSE means
@@ -6987,7 +6987,7 @@ PRI do_open_write(p_path) : handle | start_cluster, current_cluster, fat_addr, f
         if fat_io_status < 0                            ' Stale link -- appending at a position derived from
           DEBUG[CH_FILE]("  [do_open_write] FAT read FAILED at cluster ", udec_(current_cluster))
           freeHandle(handle)                            '  a garbage chain would write into another file
-          return E_IO_ERROR
+          return fat_io_status
         current_cluster := LONG[fat_addr] & FAT32_ENTRY_MASK  ' top 4 bits reserved -- 28-bit cluster number
         if current_cluster +>= FAT32_EOC_MIN            ' End of chain - shouldn't happen
           quit
@@ -9465,7 +9465,7 @@ PRI freeClusterChain(first_cluster) : status | clus, next_clus, last_clus, fat_s
 #endif
       if fat_io_status < 0                                                      '  stale link -- abort BEFORE zeroing anything.
         DEBUG[CH_FILE]("  [freeClusterChain] FAT read FAILED at cluster ", udec_(clus))
-        status := E_IO_ERROR                                                    '   Following a garbage link would free clusters
+        status := fat_io_status                                                 '   Following a garbage link would free clusters
         quit                                                                    '   belonging to other files.
       ' A link cell holding a value below ROOT_CLUSTER is not a chain link: 0 means FREE
       ' and 1 is reserved. The `until` test only stops on END-OF-CHAIN, so without this
@@ -9695,7 +9695,7 @@ PRI do_compact_file(p_path) : status | dir_sec, dir_off, start_cluster, file_siz
         next_clus := LONG[readFat(clus)] & FAT32_ENTRY_MASK
         if fat_io_status < 0                            '  stale link -- a wrong cluster_count would size
           DEBUG[CH_FILE]("  [do_compact_file] count-phase FAT read FAILED at cluster ", udec_(clus))
-          return E_IO_ERROR                             '   the destination run wrongly. Nothing has been
+          return fat_io_status                          '   the destination run wrongly. Nothing has been
         if next_clus >= FAT32_EOC_MIN                   '   modified yet, so returning here is clean.
           quit
         if next_clus < ROOT_CLUSTER
@@ -9719,7 +9719,7 @@ PRI do_compact_file(p_path) : status | dir_sec, dir_off, start_cluster, file_siz
           next_clus := LONG[readFat(clus)] & FAT32_ENTRY_MASK
           if fat_io_status < 0                          '  stale link -- stop before copying a cluster
             DEBUG[CH_FILE]("  [do_compact_file] copy-phase FAT read FAILED at cluster ", udec_(clus))
-            status := E_IO_ERROR                        '   that is not part of this file
+            status := fat_io_status                     '   that is not part of this file
             quit
           if next_clus >= FAT32_EOC_MIN
             quit
@@ -9748,7 +9748,7 @@ PRI do_compact_file(p_path) : status | dir_sec, dir_off, start_cluster, file_siz
             next_clus := LONG[readFat(clus)] & FAT32_ENTRY_MASK
             if fat_io_status < 0                        '  stale link -- an unverified copy must not be
               DEBUG[CH_FILE]("  [do_compact_file] verify-phase FAT read FAILED at cluster ", udec_(clus))
-              status := E_IO_ERROR                      '   promoted by pointing the entry at it
+              status := fat_io_status                   '   promoted by pointing the entry at it
               quit
             if next_clus >= FAT32_EOC_MIN
               quit
@@ -9821,7 +9821,7 @@ PRI countFileFragments(first_cluster) : count | clus, next_clus, loop_count
       next_clus := LONG[readFat(clus)] & FAT32_ENTRY_MASK
       if fat_io_status < 0                              '  stale link -- a fragment count off a garbage
         DEBUG[CH_FILE]("  [countFileFragments] FAT read FAILED at cluster ", udec_(clus))
-        return E_IO_ERROR                               '   chain is meaningless, do not report one
+        return fat_io_status                            '   chain is meaningless, do not report one
       if next_clus >= FAT32_EOC_MIN
         quit                                            '  end of chain
       if next_clus < ROOT_CLUSTER                       '  bad reference
