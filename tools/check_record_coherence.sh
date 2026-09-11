@@ -114,17 +114,55 @@ echo
 # CHECK 4 -- doctrine currency. The doctrine is the authority; if it is absent
 # or has outgrown its own size rule, say so.
 # ---------------------------------------------------------------------------
-echo "${CYA}4. Doctrine present and within its size rule${NC}"
-if grep -q "HOW STEPHEN WORKS" CLAUDE.md 2>/dev/null; then
-  n=$(grep -cE "^### P[0-9]+ " CLAUDE.md)
+echo "${CYA}4. Doctrine reachable, and CLAUDE.md points rather than copies${NC}"
+# REWRITTEN 2026-09-11 (skills v12 action (d)). Until then this check asked whether
+# CLAUDE.md CONTAINED the doctrine. That inverted at v12: the general principles
+# (D1-D10) moved to central and the project's own moved to .claude/doctrine-overlay.md,
+# so a COPY in CLAUDE.md is now the defect this check must find, not the state it
+# requires. A CLAUDE.md carries no version marker, so a local copy cannot be told
+# from a fork. Scope is DERIVED from the files themselves -- no rule list here.
+DOCTRINE_CENTRAL="$HOME/.claude/skills-docs/WORKING-DOCTRINE.md"
+DOCTRINE_OVERLAY=".claude/doctrine-overlay.md"
+
+if [ -r "$DOCTRINE_CENTRAL" ]; then
+  d=$(grep -cE "^## D[0-9]+ " "$DOCTRINE_CENTRAL")
+  echo "${GRN}  Central: $d principles (D1-D$d).${NC}"
+else
+  echo "${RED}  Central WORKING-DOCTRINE.md NOT READABLE -- judgement layer is missing.${NC}"
+  findings=$((findings + 1))
+fi
+
+if [ -r "$DOCTRINE_OVERLAY" ]; then
+  n=$(grep -cE "^## Instantiates D[0-9]+" "$DOCTRINE_OVERLAY")
   if [ "$n" -gt 10 ]; then
-    echo "${YEL}  $n principles -- over the ~10 rule. Compress rather than append.${NC}"
+    echo "${YEL}  Overlay: $n principles -- over the ~10 rule. An overlay past ten is${NC}"
+    echo "${YEL}  telling you a GENERAL principle is missing. Compress, do not append.${NC}"
     findings=$((findings + 1))
   else
-    echo "${GRN}  Present, $n principles -- within the ~10 rule.${NC}"
+    echo "${GRN}  Overlay: $n project principles -- within the ~10 rule.${NC}"
   fi
+  # Every overlay principle must name the central principle it instantiates, and
+  # that anchor must still EXIST -- a compression at central strands it silently.
+  for a in $(grep -oE "^## Instantiates D[0-9]+" "$DOCTRINE_OVERLAY" | grep -oE "D[0-9]+" | sort -u); do
+    grep -qE "^## $a " "$DOCTRINE_CENTRAL" 2>/dev/null || {
+      echo "${RED}  Overlay anchors $a -- NO SUCH PRINCIPLE at central. Re-anchor it.${NC}"
+      findings=$((findings + 1)); }
+  done
 else
-  echo "${RED}  ABSENT from CLAUDE.md -- the doctrine is the authority and it is missing.${NC}"
+  echo "${YEL}  No .claude/doctrine-overlay.md. Legitimate (project judgement fully${NC}"
+  echo "${YEL}  covered by the central ten) -- but say so deliberately, not by accident.${NC}"
+fi
+
+# The pointer must be present and the COPY must be gone.
+if grep -q "WORKING-DOCTRINE.md" CLAUDE.md 2>/dev/null; then
+  echo "${GRN}  CLAUDE.md carries the doctrine pointer.${NC}"
+else
+  echo "${RED}  CLAUDE.md has NO doctrine pointer -- this project is judgement-blind.${NC}"
+  findings=$((findings + 1))
+fi
+if grep -qE "^### P[0-9]+ . " CLAUDE.md 2>/dev/null; then
+  echo "${RED}  CLAUDE.md still holds a doctrine COPY (### P<n> headings). That is a${NC}"
+  echo "${RED}  FORK of his judgement with no version marker to detect drift. Split it.${NC}"
   findings=$((findings + 1))
 fi
 echo

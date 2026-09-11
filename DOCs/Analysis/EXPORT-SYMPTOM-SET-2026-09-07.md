@@ -151,7 +151,7 @@ would have shown the hypotheses were aimed at the 1-in-26 outlier while nothing 
 All seven candidates address *"the export failure"* — **singular**. The plan never distinguished
 truncation from corruption, so inheriting the candidates meant inheriting a symptom set of one.
 
-⛔ A well-specified task record makes this **more** likely, not less. Recorded in CLAUDE.md P1.
+⛔ A well-specified task record makes this **more** likely, not less. Recorded in `.claude/doctrine-overlay.md`, *Instantiates D1 — a candidate list is not a symptom set* (was CLAUDE.md P1 before the 2026-09-11 doctrine split).
 
 ---
 

@@ -213,7 +213,7 @@ if [ -f "$SHEET_FOR_PLAN" ]; then
     # was a five-hour sampling arm. The root cause was then found from logs that had
     # been sitting on disk since 09-03, with no bench time at all. Stephen, that night:
     # "every decision should be based on plan or task at hand, symptoms should be taken
-    # to root cause before bench work is committed." Doctrine: CLAUDE.md P4. Full
+    # to root cause before bench work is committed." Doctrine: .claude/doctrine-overlay.md, "Instantiates D4". Full
     # account: DOCs/Analysis/METHOD-DRIFT-EXPORT-DIAGNOSIS-2026-09-07.md.
     #
     # ⭐ THE DISTINCTION IS THE PRODUCT, NOT THE CONFIDENCE. A run that extracts a NAMED

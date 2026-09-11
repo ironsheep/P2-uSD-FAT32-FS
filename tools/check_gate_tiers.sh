@@ -33,7 +33,7 @@
 #
 #   1. THE IMPLICATION GRAPH comes from the DRIVER's own preprocessor block --
 #      the `#ifdef X / #ifndef Y / #define Y` shape near the top of the file. That
-#      is the tree, and the tree is the truth (CLAUDE.md P3: tree -> document).
+#      is the tree, and the tree is the truth (central WORKING-DOCTRINE.md D3: tree -> document).
 #   2. IT IS CROSS-CHECKED against DOCs/CONDITIONAL-COMPILATION-GUIDE.md, which
 #      states the same two implications in prose ("Implies `SD_INCLUDE_HEALTH`",
 #      "`SD_INCLUDE_INSTRUMENT` **implies** `SD_INCLUDE_DEBUG`"). Disagreement is
