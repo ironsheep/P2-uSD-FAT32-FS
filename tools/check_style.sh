@@ -394,12 +394,71 @@ else
     echo -e "${RED}${fails} FAIL finding(s)${NC}, ${YELLOW}${reviews} REVIEW item(s)${NC}."
 fi
 echo ""
-echo "  This is TIER 1 only. What it cannot check is mostly TIER 2 -- agent-auditable,"
-echo "  not \"a human read\": naming correspondence (2.2, 2.3), consistent base names"
-echo "  (2.1.3), same-name-same-description (2.5), CON grouping (3.5), doc-comment SYNC"
-echo "  (Part 4), magic-number judgement (5.7). Tier model and rule assignment:"
-echo "  DOCs/procedures/RELEASE-CHECKLIST.md section 2. Rules: the central Spin2"
-echo "  authoring guide (~/.claude/skills-docs/guides/spin2-authoring-guide.md)."
+
+# --- COVERAGE: what passed, what was not checked, what is ASSIGNED BUT UNWRITTEN ---
+#
+# Added 2026-09-11 (skills v12 action (g)). A gate command must report THREE things,
+# and the third is the one that hides: an unimplemented T1 rule looks exactly like a
+# rule with nothing to say, so the gate reads green over rules it never wrote.
+#
+# ⛔ EVERY NUMBER BELOW IS DERIVED AT RUN TIME -- from the guide's own tier tags and
+# from this script's own "# --- Rule N.N:" markers. Nothing is transcribed. A second
+# hand-maintained list would be the very defect "derive it, never restate it" names,
+# and the previous hard-coded wording ("53 rules, 24 of them T2") had already drifted
+# against a guide that now carries 55.
+GUIDE="$HOME/.claude/skills-docs/guides/spin2-authoring-guide.md"
+
+if [ -r "$GUIDE" ]; then
+    # Rule ids by tier, straight off the guide headings: "### 2.1.3 Title  ·  **T1**"
+    t1_ids=$(grep -E '^#{2,4} [0-9]+(\.[0-9]+)* .*\*\*T1' "$GUIDE" \
+             | sed -E 's/^#+ ([0-9]+(\.[0-9]+)*) .*/\1/' | sort -u)
+    t2_ids=$(grep -E '^#{2,4} [0-9]+(\.[0-9]+)* .*\*\*T2\*\*' "$GUIDE" \
+             | sed -E 's/^#+ ([0-9]+(\.[0-9]+)*) .*/\1/' | sort -u)
+    t3_ids=$(grep -E '^#{2,4} [0-9]+(\.[0-9]+)* .*\*\*T3' "$GUIDE" \
+             | sed -E 's/^#+ ([0-9]+(\.[0-9]+)*) .*/\1/' | sort -u)
+    # What THIS script actually implements, from its own section markers.
+    # ⛔ NOT "$0": this script cd's to $ROOT above, so a relative $0 no longer
+    # resolves and grep fails -- which rendered the count as a clean "0 of 32",
+    # a DISCOVERY FAILURE PRESENTED AS A ZERO. Caught on the first run, 2026-09-11.
+    SELF="$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")"
+    impl_ids=$(grep -oE '^[[:space:]]*# --- Rule [0-9]+(\.[0-9]+)*:' "$SELF" \
+             | sed -E 's/.*Rule ([0-9]+(\.[0-9]+)*):/\1/' | sort -u)
+    if [ ! -r "$SELF" ]; then
+        echo "  ${RED}CANNOT READ SELF ($SELF) -- coverage not computable. Refusing${NC}"
+        echo "  ${RED}to print a count, because an undiscovered rule and an${NC}"
+        echo "  ${RED}unimplemented one would be indistinguishable zeros.${NC}"
+        exit 2
+    fi
+
+    n_t1=$(printf '%s\n' "$t1_ids" | grep -c '[0-9]')
+    n_t2=$(printf '%s\n' "$t2_ids" | grep -c '[0-9]')
+    n_t3=$(printf '%s\n' "$t3_ids" | grep -c '[0-9]')
+    n_impl=$(printf '%s\n' "$impl_ids" | grep -c '[0-9]')
+    missing=$(comm -23 <(printf '%s\n' "$t1_ids" | grep '[0-9]') \
+                       <(printf '%s\n' "$impl_ids" | grep '[0-9]') | tr '\n' ' ')
+    n_missing=$(printf '%s\n' "$missing" | tr ' ' '\n' | grep -c '[0-9]')
+
+    echo "  ${CYAN}COVERAGE${NC} (derived from the guide, not transcribed):"
+    echo "    T1 implemented here ... $n_impl of $n_t1"
+    echo "    T2 not checked here .... $n_t2 rules -- agent-auditable, NOT \"a human read\"."
+    echo "                             Semantic judgement, performed repeatably and with"
+    echo "                             citations. Evidence goes to the audit_record named"
+    echo "                             in .claude/skill-conventions.md."
+    [ "$n_t3" -gt 0 ] && \
+    echo "    T3 ........................ $n_t3 rules -- Stephen's, architectural intent."
+    if [ "$n_missing" -gt 0 ]; then
+        echo "    ${YELLOW}T1 ASSIGNED BUT UNWRITTEN  $n_missing rules: $missing${NC}"
+        echo "    ${YELLOW}  ^ a tier is an ASSIGNMENT, not a state. These are script-checkable,${NC}"
+        echo "    ${YELLOW}    classified as such, and implemented by nothing -- so this gate is${NC}"
+        echo "    ${YELLOW}    silently green over them. Not a FAIL; a declared hole.${NC}"
+    else
+        echo "    ${GREEN}T1 assigned but unwritten  none -- every T1 rule has a checker.${NC}"
+    fi
+else
+    echo "  ${RED}COVERAGE UNKNOWN -- guide not readable at $GUIDE${NC}"
+    echo "  ${RED}A verdict whose scope cannot be computed does not get to claim one.${NC}"
+fi
+echo "  Rules: the central Spin2 authoring guide (tiers live on each rule's heading)."
 echo ""
 
 [[ $fails -gt 0 ]] && exit 1
