@@ -7600,7 +7600,7 @@ refusing.**
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-09-07, CROSSING 28. *** THIS IS THE ORDER ***
+# ✅ BENCH RUN ORDER — 2026-09-07, CROSSING 28. *** SPENT — ran runs 1, 2 and 3 — the card-free half; results at SOCKET-SHMOO-RUN-NOTES.md:30438. Superseded by crossing 29. Marked 2026-09-11; it had been left carrying the live marker.***
 
 **PLAN ITEM:** «#181» B-cert (run 1), «#178» owed silicon limb (runs 2–3), «#183» observer gate
 live (runs 4–5). Sprint 1 of `INSTRUMENT-REPAIR-SPRINT-PLAN.md`, sections 7, 1.2 and 5.
@@ -7767,7 +7767,7 @@ reporter certification and the owed silicon limb, and that is most of this cross
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-09-07, CROSSING 29. *** THIS IS THE ORDER ***
+# ✅ BENCH RUN ORDER — 2026-09-07, CROSSING 29. *** SPENT — ran run 1, the witness calibration; results at SOCKET-SHMOO-RUN-NOTES.md:30769. Superseded by crossing 30. Marked 2026-09-11; it had been left carrying the live marker.***
 
 **PLAN ITEM:** «#183» observer gate (runs 1–2, the calibration that unblocks it), «#182» export
 diagnosis (run 3). Sprint 1 sections 5 and 1.3.
@@ -7886,7 +7886,7 @@ $(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 cont
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-09-07, CROSSING 30. *** THIS IS THE ORDER ***
+# ✅ BENCH RUN ORDER — 2026-09-07, CROSSING 30. *** SPENT — ran run 1, the enable-level sweep — EXPORT_CAP attempt 1 of 3 COMPLETED, attempts 2 and 3 HUNG; results at SOCKET-SHMOO-RUN-NOTES.md:30957. Superseded by crossing 31. Marked 2026-09-11; it had been left carrying the live marker.***
 
 **PLAN ITEM:** «#183» observer gate (run 1 verifies the fix, runs 2+ certify the gate), «#182»
 export intermittency rate (runs 2+). Sprint 1 sections 5 and 1.3.
@@ -8570,7 +8570,7 @@ export fault, and it is not one to keep spending runs on.
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-09-07, CROSSING 36. *** THIS IS THE ORDER ***
+# ✅ BENCH RUN ORDER — 2026-09-07, CROSSING 36. *** SPENT — ran in full, 4 arms of 4. The WORKER COG is the component: arm C (+worker, no card, no streamer) truncated at 220 with NO corruption; arm D (+worker +224KB DAT) truncated at 392 AND corrupted, the damage localised to ONE table entry, txHexDigits[13]. Buffer exonerated. Marked spent 2026-09-11 per the run discipline above — A BLOCK IS MARKED SPENT WHEN IT RUNS — not because a crossing 37 exists; none is authored yet, and «#182» remains open. ***
 
 **PLAN ITEM:** «#182» — Sprint 1 §1.3. **Isolate the four, one at a time.** Three crossings have
 tested all-four-removed against all-four-present and nothing in between.
