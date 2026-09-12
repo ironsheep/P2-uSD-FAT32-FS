@@ -36,6 +36,35 @@ all 26 mount failures share a precondition that appears nowhere in the failure d
 > **the card had been completely rewritten seconds earlier, and the format itself succeeded
 > every time** — 29 of 29 OK, 11-13 s each, 356 s total.
 
+### Verified in the transcript, not inferred from the runner
+
+Stephen pushed on exactly the right seam: the runner's source says a format *should* happen,
+which is not the same as a log saying it *did*. Checked against
+`tools/logs/sweep_260911-233253.txt`:
+
+| | |
+|---|---|
+| `[reformat] baseline` | 1 |
+| `[reformat] before <suite>` | 27 |
+| `[reformat] after <suite>` | 1 (after `fatchain`) |
+| **total** | **29**, and **every one reported OK** |
+| suites executed | **29** |
+| suites with a reformat on the immediately preceding line | **29 of 29**, checked mechanically |
+
+⚠ **My first statement of this was right in substance and wrong in its accounting**, and the
+difference is not cosmetic. I said "29 reformats, one before each suite." It is
+**baseline + 27 before + 1 after**, and three suites have no `before` line at all:
+`SD_RT_format_tests` (excluded from gate 1, never ran), `SD_RT_multihandle_tests` (suite
+17, covered by the `after fatchain` reformat on the line immediately above it), and —
+⭐ **`SD_RT_mount_tests`, which is suite 1/29 and was covered by the BASELINE reformat.**
+
+⭐⭐ **That last one matters, because `SD_RT_mount_tests` is the ONLY suite that reached the
+diagnostic** — 25 pass / 23 fail in 14 s, failing at test 12. Every other suite died at its
+own test 1 in 3-4 s. So the single richest observation we have came from a card whose
+preparation was **fsck (57 s) then baseline format (11 s)**, while suites 2-29 each had a
+plain 12-13 s reformat. Both are "immediately after a format"; they are not the same
+preparation, and nothing yet says whether that difference matters.
+
 ⛔ **We have no observation of `mount()` failing on a settled card.** That is a hole in the
 evidence, not a property of the driver.
 
