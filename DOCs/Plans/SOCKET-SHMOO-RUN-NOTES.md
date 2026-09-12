@@ -32878,3 +32878,177 @@ and the CONTROL CELL line.
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh beat-daemon` until the flip, then stopped by PID. After the flip,
   `baton.sh wait` for the bench, at Stephen's standing instruction. Stop with `pkill -f "baton.sh wait"`.
+
+---
+
+# SESSION 150 — CROSSING 41. BOTH RUNS MADE, BOTH md5 MATCHED. B1: TWO ROWS FIRED, IDENTICAL IN BOTH PASSES. B2: RAN TO TOTALS, NO RUNAWAY PRINT
+
+**Bench (executing agent, macOS host).** Source under test `5a7c3e8` (`git log --oneline -1 -- src/ diagnostic-tests/`),
+verified before the first run; `src/` and `diagnostic-tests/` clean. Board: power cycle **asserted by Stephen**
+("cycled", ~21:21Z). Card: asserted by Stephen ("card correct but verify"), then **verified** by
+`SD_card_identify` at 21:22:05Z, after the cycle and before B1: `psn=$00000F14 mid=$12 pnm=ASTC prv=2.0
+mdt=2023/6`, warnings `$00`, caps `$08`, command-CRC ENFORCES, `[FAT32] [P2FMTER]`
+(`SD_card_identify_260912-152206.log`). That identify is the only operation between the cycle and B1. No cycle
+between runs, no format, no gate 1. Both logs were read whole with the Read tool, not windowed.
+
+## 1. The runs, as run
+
+| run | invocation (from `tools/`) | UTC start | md5 (expected = got) | result | log (`tools/logs/`) |
+|---|---|---|---|---|---|
+| (identify) | `run_test.sh ../src/UTILS/SD_card_identify.spin2` | 21:22:03 | not in brief | exit 0, `END_SESSION` | `SD_card_identify_260912-152206.log` |
+| **B1** | `run_test.sh ../diagnostic-tests/SD_init_cog_shape.spin2 -t 180` | 21:22:26 | `c087c60817e231bebe8d65a3b1e20520` ✅ | exit 0, `END_SESSION`, 13 s | `SD_init_cog_shape_260912-152239.log` |
+| **B2** | `run_test.sh ../src/regression-tests/SD_RT_mount_tests.spin2 -t 180` | 21:23:16 | `5f3c7050134da65568b57a97ad31b07c` ✅ | `END_SESSION`, **48 tests, Pass 25, Fail 23**, 13 s | `SD_RT_mount_tests_260912-152329.log` |
+
+## 2. B1 — every COGSHAPE line, verbatim (log lines 17-96)
+
+```
+Cog0  COGSHAPE-BEGIN clk=350_000_000 shapes=7 passes=2
+Cog1  COGSHAPE-CALL pass=1 shape=suite caller=1
+Cog0  COGSHAPE pass=1 shape=suite caller=1 worker=2 parked=-1 cogs=%00000111 cog0=observer prestart=no status=-3 spiHz=399_543
+Cog0  COGSITE pass=1 shape=suite caller=1 status=-3 rxTimeouts=4 stallSeq=$0403_0201 stallOps=$BFBF_BFBF stall1SckIn=1 initProbe=$000B_8902 lastCmdOp=0 lastCmdR1ms=0 lastCmdPolls=1 cmd12R1=0 cmd0Tries=5 cmd0R1s=$0000_0000 cmd0Last=0
+Cog0  COGSHAPE-CALL pass=1 shape=cog0 caller=0
+Cog0  COGSHAPE pass=1 shape=cog0 caller=0 worker=1 parked=-1 cogs=%00000011 cog0=caller prestart=no status=0 spiHz=25_000_000
+Cog0  COGSITE pass=1 shape=cog0 caller=0 status=0 rxTimeouts=0 stallSeq=$0000_0000 stallOps=$0000_0000 stall1SckIn=-1 initProbe=$0000_0002 lastCmdOp=17 lastCmdR1ms=0 lastCmdPolls=2 cmd12R1=255 cmd0Tries=1 cmd0R1s=$FFFF_FF01 cmd0Last=1
+Cog0  COGSHAPE-CALL pass=1 shape=cog0pre caller=0
+Cog0  COGSHAPE pass=1 shape=cog0pre caller=0 worker=1 parked=-1 cogs=%00000011 cog0=caller prestart=yes status=0 spiHz=25_000_000
+Cog0  COGSITE pass=1 shape=cog0pre caller=0 status=0 rxTimeouts=0 stallSeq=$0000_0000 stallOps=$0000_0000 stall1SckIn=-1 initProbe=$0000_0002 lastCmdOp=17 lastCmdR1ms=0 lastCmdPolls=2 cmd12R1=0 cmd0Tries=1 cmd0R1s=$FFFF_FF01 cmd0Last=1
+Cog0  COGSHAPE-CALL pass=1 shape=count3 caller=0
+Cog0  COGSHAPE pass=1 shape=count3 caller=0 worker=1 parked=2 cogs=%00000111 cog0=caller prestart=yes status=0 spiHz=25_000_000
+Cog0  COGSITE pass=1 shape=count3 caller=0 status=0 rxTimeouts=0 stallSeq=$0000_0000 stallOps=$0000_0000 stall1SckIn=-1 initProbe=$0000_0002 lastCmdOp=17 lastCmdR1ms=0 lastCmdPolls=2 cmd12R1=0 cmd0Tries=1 cmd0R1s=$FFFF_FF01 cmd0Last=1
+Cog0  COGSHAPE-CALL pass=1 shape=worker2 caller=0
+Cog0  COGSHAPE pass=1 shape=worker2 caller=0 worker=2 parked=1 cogs=%00000111 cog0=caller prestart=no status=0 spiHz=25_000_000
+Cog0  COGSITE pass=1 shape=worker2 caller=0 status=0 rxTimeouts=0 stallSeq=$0000_0000 stallOps=$0000_0000 stall1SckIn=-1 initProbe=$0000_0002 lastCmdOp=17 lastCmdR1ms=0 lastCmdPolls=2 cmd12R1=0 cmd0Tries=1 cmd0R1s=$FFFF_FF01 cmd0Last=1
+Cog2  COGSHAPE-CALL pass=1 shape=launchW1 caller=2
+Cog0  COGSHAPE pass=1 shape=launchW1 caller=2 worker=1 parked=-1 cogs=%00000111 cog0=observer prestart=yes status=-3 spiHz=399_543
+Cog0  COGSITE pass=1 shape=launchW1 caller=2 status=-3 rxTimeouts=0 stallSeq=$0000_0000 stallOps=$0000_0000 stall1SckIn=-1 initProbe=$000B_9202 lastCmdOp=0 lastCmdR1ms=0 lastCmdPolls=1 cmd12R1=0 cmd0Tries=5 cmd0R1s=$0000_0000 cmd0Last=0
+Cog1  COGSHAPE-CALL pass=1 shape=silent caller=1
+Cog0  COGSHAPE pass=1 shape=silent caller=1 worker=2 parked=-1 cogs=%00000111 cog0=waitatn prestart=no status=0 spiHz=25_000_000
+Cog0  COGSITE pass=1 shape=silent caller=1 status=0 rxTimeouts=0 stallSeq=$0000_0000 stallOps=$0000_0000 stall1SckIn=-1 initProbe=$0000_0002 lastCmdOp=17 lastCmdR1ms=0 lastCmdPolls=2 cmd12R1=5 cmd0Tries=1 cmd0R1s=$FFFF_FF01 cmd0Last=1
+Cog1  COGSHAPE-CALL pass=2 shape=silent caller=1
+Cog0  COGSHAPE pass=2 shape=silent caller=1 worker=2 parked=-1 cogs=%00000111 cog0=waitatn prestart=no status=0 spiHz=25_000_000
+Cog0  COGSITE pass=2 shape=silent caller=1 status=0 rxTimeouts=0 stallSeq=$0000_0000 stallOps=$0000_0000 stall1SckIn=-1 initProbe=$0000_0002 lastCmdOp=17 lastCmdR1ms=1 lastCmdPolls=2 cmd12R1=0 cmd0Tries=1 cmd0R1s=$FFFF_FF01 cmd0Last=1
+Cog2  COGSHAPE-CALL pass=2 shape=launchW1 caller=2
+Cog0  COGSHAPE pass=2 shape=launchW1 caller=2 worker=1 parked=-1 cogs=%00000111 cog0=observer prestart=yes status=-3 spiHz=399_543
+Cog0  COGSITE pass=2 shape=launchW1 caller=2 status=-3 rxTimeouts=0 stallSeq=$0000_0000 stallOps=$0000_0000 stall1SckIn=-1 initProbe=$000B_9202 lastCmdOp=0 lastCmdR1ms=0 lastCmdPolls=1 cmd12R1=0 cmd0Tries=5 cmd0R1s=$0000_0000 cmd0Last=0
+Cog0  COGSHAPE-CALL pass=2 shape=worker2 caller=0
+Cog0  COGSHAPE pass=2 shape=worker2 caller=0 worker=2 parked=1 cogs=%00000111 cog0=caller prestart=no status=0 spiHz=25_000_000
+Cog0  COGSITE pass=2 shape=worker2 caller=0 status=0 rxTimeouts=0 stallSeq=$0000_0000 stallOps=$0000_0000 stall1SckIn=-1 initProbe=$0000_0002 lastCmdOp=17 lastCmdR1ms=0 lastCmdPolls=2 cmd12R1=5 cmd0Tries=1 cmd0R1s=$FFFF_FF01 cmd0Last=1
+Cog0  COGSHAPE-CALL pass=2 shape=count3 caller=0
+Cog0  COGSHAPE pass=2 shape=count3 caller=0 worker=1 parked=2 cogs=%00000111 cog0=caller prestart=yes status=0 spiHz=25_000_000
+Cog0  COGSITE pass=2 shape=count3 caller=0 status=0 rxTimeouts=0 stallSeq=$0000_0000 stallOps=$0000_0000 stall1SckIn=-1 initProbe=$0000_0002 lastCmdOp=17 lastCmdR1ms=0 lastCmdPolls=2 cmd12R1=0 cmd0Tries=1 cmd0R1s=$FFFF_FF01 cmd0Last=1
+Cog0  COGSHAPE-CALL pass=2 shape=cog0pre caller=0
+Cog0  COGSHAPE pass=2 shape=cog0pre caller=0 worker=1 parked=-1 cogs=%00000011 cog0=caller prestart=yes status=0 spiHz=25_000_000
+Cog0  COGSITE pass=2 shape=cog0pre caller=0 status=0 rxTimeouts=0 stallSeq=$0000_0000 stallOps=$0000_0000 stall1SckIn=-1 initProbe=$0000_0002 lastCmdOp=17 lastCmdR1ms=0 lastCmdPolls=2 cmd12R1=0 cmd0Tries=1 cmd0R1s=$FFFF_FF01 cmd0Last=1
+Cog0  COGSHAPE-CALL pass=2 shape=cog0 caller=0
+Cog0  COGSHAPE pass=2 shape=cog0 caller=0 worker=1 parked=-1 cogs=%00000011 cog0=caller prestart=no status=0 spiHz=25_000_000
+Cog0  COGSITE pass=2 shape=cog0 caller=0 status=0 rxTimeouts=0 stallSeq=$0000_0000 stallOps=$0000_0000 stall1SckIn=-1 initProbe=$0000_0002 lastCmdOp=17 lastCmdR1ms=0 lastCmdPolls=2 cmd12R1=0 cmd0Tries=1 cmd0R1s=$FFFF_FF01 cmd0Last=1
+Cog1  COGSHAPE-CALL pass=2 shape=suite caller=1
+Cog0  COGSHAPE pass=2 shape=suite caller=1 worker=2 parked=-1 cogs=%00000111 cog0=observer prestart=no status=-3 spiHz=399_543
+Cog0  COGSITE pass=2 shape=suite caller=1 status=-3 rxTimeouts=0 stallSeq=$0000_0000 stallOps=$0000_0000 stall1SckIn=-1 initProbe=$000B_8902 lastCmdOp=0 lastCmdR1ms=0 lastCmdPolls=1 cmd12R1=0 cmd0Tries=5 cmd0R1s=$0000_0000 cmd0Last=0
+```
+
+⚠ **No `COGSHAPE-END` line and no `COGSHAPE-STOPPED` line anywhere in the log.** The brief names `COGSHAPE-END`
+as a line to read. The last COGSITE (log line 96, 15:22:39.324 local) is followed directly by
+`[SYSTEM] End marker "END_SESSION" detected` (line 97, 15:22:39.610). Pass 2 is complete: all seven shapes, in
+reverse order.
+
+## 3. B1 — the three gates, in the brief's order
+
+1. **Self-consistency — every pair agrees, both passes.** For all 14 shapes, `COGSHAPE` and `COGSITE` carry the
+   same `caller=` and `status=`, and `COGSHAPE-CALL`'s `caller=` matches too. The CALL line is emitted by the
+   cog it names (`Cog1` for caller=1, `Cog2` for caller=2, `Cog0` for caller=0). No shape is void.
+2. **Controls — hold in both passes.** `shape=suite` `status=-3` (pass 1 and pass 2); `shape=cog0` `status=0`
+   (pass 1 and pass 2). The other five are not discarded.
+3. **Identities — all 14 match the table** (caller · worker · parked · cog0 · prestart):
+   suite 1·2·-1·observer·no · cog0 0·1·-1·caller·no · cog0pre 0·1·-1·caller·yes · count3 0·1·2·caller·yes ·
+   worker2 0·2·1·caller·no · launchW1 2·1·-1·observer·yes · silent 1·2·-1·waitatn·no. No shape is void.
+
+## 4. B1 — which rows fired
+
+Status per shape, **identical in pass 1 and pass 2**:
+
+| shape | suite | cog0 | cog0pre | count3 | worker2 | launchW1 | silent |
+|---|---|---|---|---|---|---|---|
+| pass 1 | F | P | P | P | P | F | P |
+| pass 2 | F | P | P | P | P | F | P |
+
+| comparison | fired? |
+|---|---|
+| cog0 P · cog0pre F | **no** (cog0pre P) |
+| cog0pre P · count3 F | **no** (count3 P) |
+| count3 P · worker2 F | **no** (worker2 P) |
+| worker2 F · launchW1 P | **no** |
+| **worker2 P · launchW1 F** | ⭐ **FIRED, both passes** — the brief's verdict for this row is **CALLER COG** |
+| **suite F · silent P** | ⭐ **FIRED, both passes** — the brief's verdict for this row is **COG 0's ACTIVITY during init** |
+| every interior shape F | no |
+| a shape differs between pass 1 and pass 2 | **no** — status identical for all seven |
+| `COGSHAPE-STOPPED` | no |
+
+⚠ **Two rows fired, and the brief names them as different verdicts.** Reported as fired; not reconciled here.
+
+## 5. B1 — the card's bytes, as read (not decoded)
+
+- **Failing shapes (suite, launchW1), all four instances:** `cmd12R1=0 cmd0Tries=5 cmd0R1s=$0000_0000 cmd0Last=0`,
+  `lastCmdOp=0`, `spiHz=399_543`.
+- **Passing shapes, all ten instances:** `cmd0Tries=1 cmd0R1s=$FFFF_FF01 cmd0Last=1`, `lastCmdOp=17`, `spiHz=25_000_000`.
+  `cmd12R1` on passing shapes: **`255`** once (pass 1 cog0, the first shape after the pass-1 suite failure),
+  **`5`** twice (pass 1 silent; pass 2 worker2, the first shape after the pass-2 launchW1 failure), **`0`** in the other seven.
+- `initProbe`: suite `$000B_8902` (both passes) · launchW1 `$000B_9202` (both passes) · every passing shape `$0000_0002`.
+
+## 6. ANOMALIES — recorded, not acted on
+
+1. **No `COGSHAPE-END`** (§2).
+2. **The suite shape's stall fields differ between passes.** Pass 1: `rxTimeouts=4 stallSeq=$0403_0201 stallOps=$BFBF_BFBF
+   stall1SckIn=1`. Pass 2: `rxTimeouts=0 stallSeq=$0000_0000 stallOps=$0000_0000 stall1SckIn=-1`. Status `-3` both
+   times, and the CMD0 bytes are the same. launchW1 shows `rxTimeouts=0` with zero stall fields in **both** passes.
+   Pass 1 suite is the first init after the power cycle. Pass 2 suite is the last shape of the run.
+3. **`cmd12R1` is non-zero on exactly the three passing shapes that immediately follow a failing shape, and `0` on
+   the other seven.** Pass 1 suite F → cog0 `255` · pass 1 launchW1 F → silent `5` · pass 2 launchW1 F → worker2 `5`.
+   The fourth failure, pass 2 suite, is the last shape of the run and has no successor.
+
+## 7. B2 — the DIAG block, verbatim (Test #12, log lines 101-116)
+
+```
+mount(): -3 (expected 0)
+ -> FAIL
+DIAG: error()=-3
+DIAG: lastCMD13=$0 lastCMD13Error=$0
+DIAG: CRC match=0 mismatch=0 retry=0
+DIAG: recvCRC=$0 calcCRC=$0
+DIAG: rxTimeouts=4
+DIAG: stallSeq=$0403_0201 stallOps=$BFBF_BFBF
+DIAG: stall1 sckIn=1 sckZ=$0000_0001 misoZ=$0000_0000
+DIAG: initProbe=$0008_7E02
+DIAG: lastCmd op=0 r1_ms=0 polls=1
+DIAG: initReplies cmd12=0 cmd0Tries=5 cmd0R1s=$0000_0000 cmd0Last=0
+DIAG: readSectorRaw(0) FAILED
+DIAG: rxTimeouts after raw read=4
+DIAG: error() after raw read=-3
+```
+
+Test #17's `DIAG2` block: `error()=-3` · `lastCMD13=$0 lastCMD13Error=$0` · `CRC match=0 mismatch=0 retry=0`.
+
+**Totals (log line 414): `48 Tests - Pass: 25, Fail: 23`.**
+
+Against crossing 40 A1 (same DIAG fields): every field matches except `initProbe`, which is `$0008_7E02` here.
+The `initReplies` line is new this crossing. Worker INIT is `Cog2 INIT $0000_0FA8 $0000_4B8C jump` (line 100).
+`MAILBOX: idle (no caller waiting)` at t=0. The monitor's periodic lines read `cog 1 waiting on cmd 22 seq 41`
+(t=5 s, during #37) and `cog 1 waiting on cmd 1 seq 67` (t=10 s, during #47).
+
+**§11.2 / S8 check: no runaway print.** Every `Value:` line terminates. Test #25 printed `freeSpace(): 0 (expected 1 to 2_147_483_647)`.
+Test #42's last sub-test printed `Value: 0 (expected 4_294_967_295)`, and the suite continued through #48 to totals.
+Every "corruption landed on card" sub-test (#38-#41) and #42's "FSInfo sector located" read `Value: 0`, i.e. not landed.
+
+## 8. What I did NOT do
+
+- No decoding of `cmd12R1`, `cmd0R1s`, `initProbe` or the stall fields. No reconciliation of the two fired rows.
+- No repeat run, no extra arm, no tier-bisect, no gate 1, no source touched.
+
+## 9. ⛔ STATE LEFT BEHIND
+
+- **Board:** powered. Cycled once (Stephen, ~21:21Z), not since. Run order after the cycle: identify, B1, B2.
+- **Card:** violet Gigastone Camera Plus 64GB `$0000_0F14`, seated, verified 21:22:05Z. **No format.** One mount_tests
+  run on top of what crossing 40 left. #38-#42 wrote nothing.
+- **Fixtures:** untouched. Stephen's reply did not address them; this crossing arms no wire question.
+- **Left running:** `baton.sh beat-daemon` (PID 72612) until the flip, when it exits on custody leaving. After the flip,
+  `baton.sh wait` for the bench. Stop with `pkill -f "baton.sh wait"`.
