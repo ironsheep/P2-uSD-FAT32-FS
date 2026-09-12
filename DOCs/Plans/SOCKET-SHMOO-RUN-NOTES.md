@@ -32393,3 +32393,121 @@ flagged and never settled. ⭐ **Consistency beat the hour; the six samples are 
 - **Left running: the beat-daemon only**, stopped **explicitly by PID** at the flip. Enumerated with
   **no pattern filter**; the non-mine survivors (`watchdogd`, Parallels' 60 s watchdog, Docker, a
   9-day `sleep`) are named in crossing 35 §6 so nobody chases them.
+
+---
+
+# SESSION 148 — CROSSING 37, SECTION B. ⛔⛔ NO PRE-REGISTERED OUTCOME FIRED, AND THE SIGNATURE IS NEW
+
+**Bench (executing agent, macOS host).** Source under test `7b75380`, tree `3be04d3`, both verified
+before the first run. Card: **violet Gigastone Camera Plus 64GB `$0000_0F14`**, verified by
+`SD_card_identify` after seating (`CARD-ID $12_ASTC_2.0_00000F14_202306`) and before anything wrote.
+Board cycled at the card swap — Stephen powers the board down to change cards, so the swap he
+confirmed with `rdy` carried the cycle.
+
+## 1. The two arms, as run
+
+| arm | invocation | records | `tx_verify` | wall |
+|---|---|---|---|---|
+| **B1 clean** | `run_test.sh ../diagnostic-tests/SD_transport_soak.spin2 -t 900` | **50 000 / 50 000** | **VERIFIED** — every record matching in both encodings | `ms=58666`, `arm=plain` |
+| **B2 worker** | same `-D BISECT_WORKER -t 900` | **14 826 emitted**, no trailer | **MISMATCH** | stopped emitting 21:35:24, hung to the 900 s timeout at 21:50:05 |
+
+Back to back, **no power cycle between them** — the adjacency the design turns on.
+
+Logs: `tools/logs/SD_transport_soak_260911-213442.log` (B1),
+`tools/logs/SD_transport_soak_260911-215005.log` (B2).
+
+## 2. ⭐ B1 COMPLETED — the escape hatch in §0 did not open
+
+§0 said that if the clean arm did not complete, that is «#167»'s *one good run per power cycle*
+reasserting itself against crossing 35, and is a finding rather than a failed arm. **It completed,
+50 000 of 50 000, fully verified.** «#167» did not reassert; crossing 35's *a cycle is a RECOVERY,
+not a preparation* stands, and B2 is therefore interpretable.
+
+## 3. ⛔⛔ B2 DID NOT TRUNCATE. IT RESTARTED ITS OWN SEQUENCE, THEN DIED
+
+This is the part the brief has no row for, and it is not a stop point in the sense crossing 36 used.
+
+```
+21:35:21.384   [[TX-D]] 0030CB   ...          <- first pass reaches seq 12491
+21:35:21.386   [[TX-D]] 000001   AQIDBAUGBwgJ <- 2 ms later, seq restarts at 1
+21:35:21.387   [[TX-D]] 000002   ...          <- cadence completely unbroken
+   ...
+21:35:24.160   [[TX-D]] 000926   ...          <- second pass reaches seq 2342, then silence
+21:50:05.541   [SYSTEM] Timeout expired       <- 14 min 41 s of nothing, no [[TX-END]]
+```
+
+**Measured, and each of these is load-bearing:**
+
+- **One reset event only**, found by walking every `TX-D` seq: `0x30CB -> 0x1`.
+- ⛔ **The P2 did NOT reboot.** `Prop_Ver` / `INIT` appear only at lines 14-18, the initial
+  download. Nothing after. Checked because a reboot is the obvious explanation and it is wrong.
+- ⛔ **No timing discontinuity across the reset** — 2 ms, the same ~1-2 ms per record cadence held
+  on both sides of it. Whatever reset was not a stall and not a recovery.
+- **The PAYLOAD restarted too**, not just the counter: the second pass's seq `000001` carries
+  `0102030405...`, the same payload the first pass gave seq 1. Producer state reset as a whole.
+- **6 records were dropped in the first pass** — seq `001578`, `001A4B`, `001F21`, `00221A`,
+  `002A78` never arrived. `tx_verify` classes these `missing-seq`.
+- `duplicate-seq 2340` is the arithmetic of the second pass re-emitting seqs already seen, not a
+  separate fault. 12 491 - 6 + 2 342 reconciles with the 14 826 seen.
+
+## 4. ⛔ WHICH PRE-REGISTERED OUTCOME FIRED: **NONE OF THE FIVE**
+
+Named explicitly, as §D.2 requires, rather than left to be inferred.
+
+| pre-registered row | fired? |
+|---|---|
+| B1 completes · B2 dies **11–26** → the CYCLE owns the regime | ⛔ no |
+| B1 completes · B2 dies **in the hundreds** → the PRECEDING COMPLETED RUN owns it | ⛔ no |
+| B1 completes · B2 completes 50 000 → a rate finding | ⛔ no |
+| B1 does not complete → STOP, «#167» | ⛔ no — B1 completed |
+| B2 dies **~30 to ~200** → neither reading | ⛔ no |
+
+**B2's first pass reached 12 491.** That is off the top of every band in the table — roughly 500x
+the post-cycle cluster and 30-60x the pre-cycle one. The brief's instruction for an off-band
+result is *report the number and claim nothing*, and that is what this section does.
+
+### ⭐ The one thing this DOES settle, and it follows from the table rather than from me
+
+**The power cycle does not own the bimodal regime.** The table's own prediction for *cycle owns it*
+is a death at 11–26 records. This arm ran a cycle, then a completed 50 000 run, then reached
+**12 491** before anything went wrong. On this sample that limb is falsified.
+
+⛔ **It does NOT follow that the preceding completed run owns it.** That limb predicted *the
+hundreds* and got 12 491 plus a restart signature nobody predicted. Eliminating one explanation is
+not electing the other, and the verdict is the container's in any case.
+
+## 5. ⚠ WHAT I DID NOT DO, AND WHY
+
+- ⛔ **No re-run of B2.** §4.1 permits one confirming repeat of the *same* step, and
+  deterministic-versus-intermittent is exactly what a hand-back should carry. **But a bare re-run
+  is not the same step**: B2's precondition is *a cycle, then a completed B1 immediately before*.
+  Re-running now would put a **hung B2** in that slot instead. Repeating it faithfully needs
+  cycle -> B1 -> B2, and the cycle is a physical change — an **offer**, not an action. Offered in
+  the hand-back.
+- ⛔ **No `-u`.** The brief arms it only if B2 fails, and only for B2. It is a wire question and
+  re-running the whole sequence is the prior question; I did not reach for the instrument first.
+- ⛔ **No BISECT_BUFFER, no txHexDigits probe, no crossing 38.** §C.
+- ⛔ **Nothing edited.** `src/` and `diagnostic-tests/` untouched; I hold no source.
+
+## 6. ⚠ AN INSTRUMENT QUESTION THE CONTAINER OWNS
+
+A producer that silently restarts its own sequence **and payload** mid-run, with no reboot and no
+break in cadence, is the soak vehicle behaving outside anything documented. That is close to §4.4 —
+an instrument contradicting its own documented behaviour — and §4.4 exists because a lying
+instrument invalidates what is measured after it. I am **not** asserting the vehicle is at fault:
+the vehicle *is* the subject here, and a restart may be the defect rather than an artifact of
+measuring it. Stated so the container decides, because that judgement is made against source.
+
+⭐ **Worth noting against crossing 36:** arms C and D *truncated* at 220 and 392 and stopped. This
+arm reached 12 491, restarted, ran 2 342 more and hung. **Same vehicle, same define, different
+failure shape.** Whether these are one fault or two is a source question.
+
+## 7. ⛔ WHAT I LEFT RUNNING, AND THE PHYSICAL STATE
+
+- **CARD:** violet Gigastone Camera Plus 64GB `$0000_0F14`, seated, **verified by identify**.
+  ⛔ Not yet written or formatted — section A has not run.
+- **BOARD:** powered. One cycle this crossing, at the card swap, asserted by Stephen. ⛔ Not cycled
+  since; **section A's pre-A cycle is still owed.**
+- **FIXTURES:** untouched, none requested. No wire question armed.
+- **Left running: the beat-daemon only**, PID 12513 (60 s interval, 120 cap). Stop with `kill 12513`.
+- **Uncommitted:** none beyond this note. `src/` and `diagnostic-tests/` clean at `7b75380`.
