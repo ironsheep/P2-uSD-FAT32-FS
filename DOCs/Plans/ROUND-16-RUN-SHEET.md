@@ -9007,6 +9007,22 @@ before it starts.
 ⚠ **POWER-CYCLE THE BOARD FIRST and treat the first run after the cycle as the trustworthy one**
 («#167», parked but its practical output stands).
 
+⛔⛔ **IDENTIFY THE SEATED CARD BEFORE RUN A2, AND A2 IS THE ONLY STEP THIS GATES.**
+`./run_regression.sh --reformat-only` FORMATS. The format grant is **closed on the violet
+Gigastone `$0000_0F14`** and reaches no other card (`.claude/rig-state`). Two cards are live in
+this campaign and the last two sessions each used a different one:
+
+| card | A1 · settled | A2 · reformat | B1/B2 |
+|---|---|---|---|
+| Gigastone Camera Plus 64GB **VIOLET**, `$0000_0F14` | ✅ | ✅ **grant reaches it** | ✅ |
+| Lexar A1 V30 U3 64GB **RED**, `$3354_9024` | ✅ | ⛔ **STOP — hand back, do not format** | ✅ |
+| UNMARKED twin `$0000_0E2F` | ✅ read-only | ⛔⛔ **NEVER** | ✅ |
+
+⭐ **The violet mark is the safety discriminator, not a detail** — `$0000_0F14` and `$0000_0E2F`
+are a twin pair and the unmarked twin may be READ BUT NEVER FORMATTED. **Confirm by PSN**, never
+by body colour alone. If the seated card is not `$0000_0F14`: run A1, B1 and B2 — all three are
+non-destructive and all three still answer their questions — and hand A2 back.
+
 ---
 
 ## WHAT IS ALREADY ESTABLISHED — DO NOT SPEND A RUN RE-LEARNING IT
