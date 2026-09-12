@@ -32730,3 +32730,151 @@ that the arm is void for a run where it is not.
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh beat-daemon` until the flip (exits on custody leaving), then
   `baton.sh wait` for the bench, at Stephen's instruction. Stop with `pkill -f "baton.sh wait"`.
+
+---
+
+# SESSION 149 — CROSSING 40. ALL FOUR RUNS MADE, EVERY md5 MATCHED. ⚠ A1 AND A2 BOTH ENDED IN A WAY CROSSING 39 NEVER SAW
+
+**Bench (executing agent, macOS host).** Source under test `ee56df1` (`git log --oneline -1 -- src/ diagnostic-tests/`),
+verified before the first run. Card: **violet Gigastone Camera Plus 64GB `$0000_0F14`**, seated since
+crossing 39's `SD_card_identify` (19:14:55Z) and not touched since. Board: power cycle **asserted by
+Stephen's reply** ("rdy") to a request to cycle and say go. A1 was the first run after. No cycle between
+runs, no format, no gate 1.
+
+## 1. The four runs, as run
+
+| run | invocation (from `tools/`) | UTC start | md5 (expected = got) | result | log (`tools/logs/`) |
+|---|---|---|---|---|---|
+| **A1** | `run_test.sh ../src/regression-tests/SD_RT_mount_tests.spin2` | 20:19:57 | `30673f19285d32500fdbf3697372176a` ✅ | **exit 3, TIMEOUT at 60 s, no totals** | `SD_RT_mount_tests_260912-142058.log` |
+| **A2** | same `-D MT_NO_MAILBOX_CHECK` | 20:22:06 | `d57f516704845c317259c9941cdbc1a3` ✅ | **exit 3, TIMEOUT at 60 s, no totals** | `SD_RT_mount_tests_260912-142315.log` |
+| **A3** | `run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_LEAN -t 120` | 20:23:35 | `41fbe0495a6dc9a56b557e9c52c0007b` ✅ | exit 0, `END_SESSION` | `SD_init_tier_bisect_260912-142346.log` |
+| **A4** | same `-D TIER_SUITE -D ENTRY_MOUNT -t 120` | 20:24:02 | `27ee06400ba4fb7bfb1f0db3dc65aaec` ✅ | exit 0, `END_SESSION` | `SD_init_tier_bisect_260912-142416.log` |
+
+A1 and A2 ran with the brief's invocation exactly, so the `run_test.sh` default of 60 s applied. Crossing
+39's runs of the A1 binary carried `-t 180` and finished in ~13 s. The timeout did not cause either
+ending below: both endings began well inside 60 s.
+
+## 2. A1 and A2 — verbatim
+
+**Test #12, both runs:** `mount(): -3 (expected 0)`
+
+**A1 DIAG block** — identical in every field to crossing 39's A1/A2/B1:
+
+```
+DIAG: error()=-3
+DIAG: lastCMD13=$0 lastCMD13Error=$0
+DIAG: CRC match=0 mismatch=0 retry=0
+DIAG: recvCRC=$0 calcCRC=$0
+DIAG: rxTimeouts=4
+DIAG: stallSeq=$0403_0201 stallOps=$BFBF_BFBF
+DIAG: stall1 sckIn=1 sckZ=$0000_0001 misoZ=$0000_0000
+DIAG: initProbe=$0008_8402
+DIAG: lastCmd op=0 r1_ms=0 polls=1
+DIAG: readSectorRaw(0) FAILED
+DIAG: rxTimeouts after raw read=4
+DIAG: error() after raw read=-3
+```
+
+**A2 DIAG block** — identical to A1 **except** `DIAG: initProbe=$0008_5A02`.
+
+**A2's monitor line, the arm's own evidence:** `MAILBOX: NOT ARMED -- no SD_INCLUDE_MAILBOX_CHECK, or this suite never registered`
+(A1 printed `MAILBOX: idle (no caller waiting)`.)
+
+`initProbe` across both crossings, same card: `$0008_8402` ×4 (c39 A1/A2/B1, c40 A1) · `$0008_8D02` (c39 B2) ·
+`$0008_5A02` (c40 A2). Reported, not decoded.
+
+**Totals: NEITHER RUN PRINTED ONE.** Both timed out before `ShowTestEndCounts`.
+Partial tallies, counted from the log lines up to where each run stopped (`-> pass` / `-> FAIL` lines, not a suite total): **A1 22 pass / 19 FAIL**, **A2 17 pass / 7 FAIL**.
+
+## 3. ⚠ HOW A1 AND A2 ENDED — two new endings, neither in crossing 39
+
+**A1 — same binary as crossing 39 B1, different ending.** A timestamp-stripped diff against
+`SD_RT_mount_tests_260912-131629.log` (c39 B1, identical md5) matches line for line **through test #42's
+sub-test `remount green + volume label readable`**. There, c39 B1 printed `Value: 0 (expected 4_294_967_295)`
+and went on to test #43. **A1 printed `Value: 7 0 0 0 0 …` (14:20:09.600) and never stopped** — lines of
+~65_600 characters of numbers, a new one every ~330 ms, until the timeout at 14:20:58.589. The log is 519
+lines, 1.7 MB.
+
+**A2 — ended earlier, at test #25.** Tests #19-#24 ran (`mount()` -3 on each of three cycles, `unmount()` 0).
+Then:
+
+```
+14:22:19.632  * Test #25: Card still works after 3 mount/unmount cycles
+14:22:19.699    freeSpace(): 0_000_000_000_000_000_000_000_000_000_000_000_000_…
+14:23:15.425  [SYSTEM] Timeout expired
+```
+
+Also in A2: `run_test.sh` reports `SANITIZED: 367 non-text control byte(s)`, all on log line 13, which
+is before the download completed.
+
+⛔ No mechanism claimed for either ending. Both are a `debug()` value print that did not terminate, at
+two different tests, in two different binaries.
+
+## 4. A3 and A4 — every TIERBISECT and TIERSITE line, verbatim
+
+**A3 (`TIER_LEAN`, `initCardOnly`, mailbox watch absent)** — 2 TIERBISECT, 2 TIERSITE:
+
+```
+Cog1  TIERBISECT tier=LEAN entry=initCardOnly callerCog=launched clk=350_000_000 status=-3 rxTimeouts=4 warnings=$0000_0000 spiHz=399_543 mailboxWatch=no stallOps=n/a stallSeq=n/a stall1SckIn=n/a stall1SckZ=n/a stall1MisoZ=n/a
+Cog1  TIERSITE callerCog=launched initMisoHeld=0 initGotResponse=1 flushExtra=2_954 lastCmdOp=n/a lastCmdR1ms=n/a lastCmdPolls=n/a
+Cog0  TIERBISECT tier=LEAN entry=initCardOnly callerCog=cog0 clk=350_000_000 status=0 rxTimeouts=0 warnings=$0000_0000 spiHz=25_000_000 mailboxWatch=no stallOps=n/a stallSeq=n/a stall1SckIn=n/a stall1SckZ=n/a stall1MisoZ=n/a
+Cog0  TIERSITE callerCog=cog0 initMisoHeld=0 initGotResponse=1 flushExtra=0 lastCmdOp=n/a lastCmdR1ms=n/a lastCmdPolls=n/a
+```
+
+**A4 (`TIER_SUITE`, `mount`, mailbox watch present)** — 2 TIERBISECT, **1 TIERSITE**:
+
+```
+Cog1  TIERBISECT tier=SUITE entry=mount callerCog=launched clk=350_000_000 status=-3 rxTimeouts=4 warnings=$0000_0000 spiHz=399_543 mailboxWatch=yes stallOps=$BFBF_BFBF stallSeq=$0403_0201 stall1SckIn=1 stall1SckZ=$0000_0001 stall1MisoZ=$0000_0000
+Cog0  TIERBISECT tier=SUITE entry=mount callerCog=cog0 clk=350_000_000 status=0 rxTimeouts=0 warnings=$0000_0000 spiHz=25_000_000 mailboxWatch=yes stallOps=$0000_0000 stallSeq=$0000_0000 stall1SckIn=n/a stall1SckZ=n/a stall1MisoZ=n/a
+Cog0  TIERSITE callerCog=cog0 initMisoHeld=0 initGotResponse=1 flushExtra=0 lastCmdOp=17 lastCmdR1ms=0 lastCmdPolls=2
+```
+
+⚠ **A4's launched limb printed NO `TIERSITE` line.** The whole 37-line log was read, not windowed. After
+the launched TIERBISECT line it prints only `[tier-bisect] callerCog=launched entry point FAILED, status -3`
+and the CONTROL CELL line.
+
+## 5. Which pre-registered rows fired
+
+**A1 against A2 — does the flag participate?**
+- On the DIAG reading, **"fails, `rxTimeouts=4` · fails alike" fired**: same `rxTimeouts`, same `lastCmd op=0`,
+  same stall fields. The brief's verdict for that row is *`SD_INCLUDE_MAILBOX_CHECK` ELIMINATED*.
+- "passes 48/48" did not fire. "A1 passes" did not fire.
+- ⚠ **The row is keyed on the DIAG block. The pass/fail totals the brief also asked for do not exist for
+  either run** (§3), and the two runs ended at different tests. That goes to the container as a fact about
+  these runs, not as a reason the row did not fire.
+
+**A3 and A4 — does the cog-shape split still hold?**
+- **"in BOTH, `callerCog=launched` → `status=-3`, `callerCog=cog0` → `status=0`" fired.**
+- "A3 both limbs -3" and "A3 both limbs 0" did not fire. The cog-0 limb was not refused in either run.
+- "any `TIERSITE` on a failing limb shows `lastCmdOp=` other than `0`": **not fired in A3** (failing limb
+  `lastCmdOp=n/a`). **Cannot be evaluated in A4**: its failing limb printed no TIERSITE. The one non-`n/a`
+  opcode, `lastCmdOp=17`, is on A4's **passing** cog-0 limb.
+
+## 6. ⚠ THE VEHICLE'S OWN LINES THAT DISAGREE WITH THE BRIEF OR WITH EACH OTHER — for the container, not acted on
+
+1. **A3's CONTROL CELL says to discard the grid.** Both limbs print
+   `[tier-bisect] CONTROL CELL: LEAN + initCardOnly must SUCCEED, or discard the grid.`
+   The launched limb **failed -3**. The cog-0 limb succeeded. The line does not say which limb it
+   governs. The brief's table expects launched -3 in A3, so the vehicle's control rule and the brief's
+   pre-registration disagree.
+2. **A4's cog-0 summary line contradicts its own TIERBISECT line.** TIERBISECT says `status=0`. The next
+   line says `[tier-bisect] callerCog= entry point SUCCEEDED, status 7`: `callerCog=` is **empty** and the
+   status is **7**. In A3 the same line read `callerCog=cog0 entry point SUCCEEDED, status 0`.
+3. In A3, `[SYSTEM] Download completed successfully` is timestamped **after** the launched limb's output.
+   This is host-side log ordering, and is noted only so nobody reads it as a download that raced the run.
+
+## 7. What I did NOT do
+
+- No re-run of A1 or A2 with a longer `-t`, and no new arm. The brief says report and hand back.
+- No decoding of `initProbe`, `flushExtra=2_954`, or `lastCmdOp=17`.
+- No source touched.
+
+## 8. ⛔ STATE LEFT BEHIND
+
+- **Board:** powered. Not cycled since before A1.
+- **Card:** violet Gigastone `$0000_0F14`, seated. **No format this crossing.** Two mount_tests runs
+  and two probe runs on top of crossing 39's A2 reformat. Every "corruption landed on card" sub-test in
+  A1 (#38-#42) reported `Value: 0`, i.e. not landed. A2 never reached those tests.
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh beat-daemon` until the flip, then stopped by PID. After the flip,
+  `baton.sh wait` for the bench, at Stephen's standing instruction. Stop with `pkill -f "baton.sh wait"`.
