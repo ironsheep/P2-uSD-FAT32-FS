@@ -8992,9 +8992,15 @@ the pass/fail is what decides the verdict.
 cause of the mount problem. Focus only on the mount problem."* ⛔ «#182» section B is DEFERRED,
 not cancelled — crossing 38 §B stands as written and is picked up after this closes.
 
-**ROOT CAUSE ANALYSIS:** `DOCs/Analysis/MOUNT-ROOT-CAUSE-2026-09-12.md`. It supersedes
-`MOUNT-REGRESSION-BISECT-2026-09-12.md`, whose ranking rests on a premise the transcript
-refutes. Read the new one; do not act on the old one.
+**ROOT CAUSE:** DOCs/Analysis/MOUNT-ROOT-CAUSE-2026-09-12.md sec 3-6 -- the first four
+smart-pin transfers of `initCard()` never clock (clock-side by mechanism, sec 5), which closes
+the 662 ms against the driver's fixed delays (sec 4). ⚠ **Named to that level, not below it:**
+the mechanism that stops SCK is a CANDIDATE (sec 6, worker-cog debug participation), and §B is
+the run that decides it. §A is measurement — its product is the failing init step and the
+first-stall pin state.
+
+It supersedes `MOUNT-REGRESSION-BISECT-2026-09-12.md`, whose ranking rests on a premise the
+transcript refutes. Read the new one; do not act on the old one.
 
 **SHA to run:** `git log --oneline -1 -- src/` must print the crossing-39 commit.
 
