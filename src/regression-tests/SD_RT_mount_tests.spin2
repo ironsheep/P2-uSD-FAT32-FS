@@ -11,6 +11,28 @@
 '' =================================================================================================
 
 CON
+#ifdef MT_NO_WORKER_DEBUG
+' *** RUNTIME debug-cog mask. THE EXPERIMENTAL VARIABLE OF CROSSING 39 SECTION B. ***
+'
+' P2KB p2kbArchDebugInterrupt, authoritative on both halves:
+'   "A debug-enabled cog takes a debug interrupt on every (re)start from a COGINIT
+'    exercised upon it"
+'   "$1F8..$1FC -- saves $000..$00F to hub, loads the debugger, JMP #0"
+'   and under limitations: "Debug ISR hub access affects timing."
+'
+' *** THE DEFAULT IS DEBUG_COGS = $FF -- ALL EIGHT COGS DEBUG-ENABLED -- AND NOBODY CHOSE
+' IT. *** Measured in-tree 2026-09-12 on the soak vehicle: adding this one CON changes
+' exactly one byte in the whole image (offset 233, $FF -> $01).
+'
+' ⛔ THIS MASK KEEPS COGS 0 AND 1, NOT COG 0 ALONE. Cog 0 runs the suite monitor (SUITE
+' STACK / MAILBOX lines) and cog 1 runs the test body -- silencing either would destroy
+' the transcript this arm is read from. Cog 2 is the driver's worker, and it is the only
+' cog this removes from debug participation.
+' ⚠ THE COG-2 ASSUMPTION IS SELF-EVIDENCING, NOT ASSUMED BLIND: every transcript carries
+' the worker's own "CogN INIT" line, so a run in which the worker is not cog 2 says so in
+' its own log and the arm is void for that run. Check it before reading the result.
+    DEBUG_COGS      = %0000_0011
+#endif
 
      _CLKFREQ        = 350_000_000
 
@@ -135,7 +157,7 @@ PRI runSuiteBody()
     runTests()
     suite_done := 1
 
-PRI runTests() | result, pLabel, freeSpace, handle, bytesRead, vbrSec, fsiSec, vMajor, vMinor, vPatch
+PRI runTests() | result, pLabel, freeSpace, handle, bytesRead, vbrSec, fsiSec, vMajor, vMinor, vPatch, sckIn, sckZ, misoZ, r1ms, r1polls, r1op
 '' Main entry point for mount/unmount regression tests
 ''
 '' Tests SD card mount, unmount, and basic card operations
@@ -242,13 +264,46 @@ PRI runTests() | result, pLabel, freeSpace, handle, bytesRead, vbrSec, fsiSec, v
     debug("  DIAG: CRC match=", udec_(sd.getCRCMatchCount()), " mismatch=", udec_(sd.getCRCMismatchCount()), " retry=", udec_(sd.getCRCRetryCount()))
     debug("  DIAG: recvCRC=", uhex_(sd.getLastReceivedCRC()), " calcCRC=", uhex_(sd.getLastCalculatedCRC()))
     ' *** rxTimeouts MUST BE ZERO -- the driver's own doc says it has no benign reading. ***
-    ' It counts transfers that gave up waiting on the MISO smart pin (RX_POLL_LIMIT). It is
-    ' reported HERE, on the mount path, because a non-zero value changes what a mount failure
-    ' MEANS: sp_transfer_8's expiry path falls through to RDPIN and hands the caller an
-    ' unmarked byte, which readSector's token poll can only read as E_BAD_RESPONSE. So -3
-    ' with rxTimeouts>0 is a stalled receive wearing a bad-response costume, while -3 with
-    ' rxTimeouts=0 is a genuinely unexpected byte and a different fault entirely.
+    ' It counts transfers that gave up waiting on the MISO smart pin (RX_POLL_LIMIT), and
+    ' sp_transfer_8's expiry path falls through to RDPIN on the pin it has just DIRL'd, so it
+    ' hands its caller an unmarked byte no caller can tell from data.
+    '
+    ' *** THE COMMENT THAT STOOD HERE NAMED THE WRONG CALLER, AND THE ERROR MATTERED. ***
+    ' It said the unmarked byte reaches "readSector's token poll", which put the fault on the
+    ' first data-sector READ. The 2026-09-11 sweep refutes that from its own transcript:
+    ' initCardOnly() -- which reads no sector at all -- returns -3 as well (tests 37, 43, 48).
+    ' The -3 is born in initCard(), not in readSector(). Corrected 2026-09-12.
+    '
+    ' initCard() has THREE E_BAD_RESPONSE sites -- CMD0 answering something other than $01
+    ' after 5 retries, CMD8 still CRC-refused after MAX_R7_ATTEMPTS, and a CMD58 that
+    ' collapsed to R1-only -- and last_init_error records the same code for all three. The
+    ' stall trio below is what separates them, because it says WHICH transfer expired and
+    ' WHICH command frame owned it.
     debug("  DIAG: rxTimeouts=", udec_(sd.getRxTimeoutCount()))
+    ' *** WHICH TRANSFERS STALLED, AND WHOSE FRAME THEY BELONGED TO. ***
+    ' stallSeq packs up to four transfer ORDINALS, lowest byte = first stall. stallOps packs
+    ' the matching command opcodes with bit 7 set to mean OCCUPIED, so $BF = occupied|$3F =
+    ' RX_OP_NONE = "outside a command frame", which is where the dummy-clock loop lives.
+    ' A reading of seq=$0403_0201 ops=$BFBF_BFBF is the signature bench ROUND 64/67/68
+    ' reproduced 17 times: the FIRST FOUR transfers of initCard, consecutive, then recovery.
+    debug("  DIAG: stallSeq=", uhex_long_(sd.getRxStallSeq()), " stallOps=", uhex_long_(sd.getRxStallOps()))
+    ' *** THE CLOCK-SIDE vs CARD-SIDE DISCRIMINATOR, AND IT IS THE WHOLE QUESTION. ***
+    ' P2KB p2kbArchSmartPin11101SyncSerialReceive: SYNC_RX raises IN when the configured
+    ' count of B-input CLOCK edges has arrived -- the A-input data is merely sampled. A card
+    ' that is not ready leaves MISO at the pull-up and IN STILL RISES ON SCHEDULE. So a stall
+    ' can only mean SCK did not deliver its edges. sckIn=0 says the 16 transitions never
+    ' completed and names the clock generator; sckIn=1 says they did and moves the question
+    ' to the receiver.
+    sckIn, sckZ, misoZ := sd.getRxStall1Pins()
+    debug("  DIAG: stall1 sckIn=", udec_(sckIn), " sckZ=", uhex_long_(sckZ), " misoZ=", uhex_long_(misoZ))
+    ' What initCard OBSERVED while deciding presence: bit0 MISO held low after the recovery
+    ' flush, bit1 at least one CMD0 drew a non-timeout reply, bits 31..8 extra flush clocks.
+    ' bit1 SET with a -3 return is the case that matters here: the card ANSWERED and the
+    ' answer was not $01.
+    debug("  DIAG: initProbe=", uhex_long_(sd.getLastInitProbe()))
+    ' r1_ms, polls and op for the LAST command frame -- names which command initCard died on.
+    r1ms, r1polls, r1op := sd.getCmdR1Diag()
+    debug("  DIAG: lastCmd op=", udec_(r1op), " r1_ms=", sdec_(r1ms), " polls=", udec_(r1polls))
     ' Read sector 0 raw to inspect MBR partition table bytes
     utils.initGuard(@sectorBuffer_guard)
     if sd.readSectorRaw(0, @sectorBuffer) == sd.SUCCESS

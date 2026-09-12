@@ -8803,7 +8803,17 @@ seated, seated.
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-09-12, CROSSING 38. *** THIS IS THE ORDER ***
+# BENCH RUN ORDER — 2026-09-12, CROSSING 38. *** SPENT — superseded by crossing 39, kept for status only. ***
+
+> ⛔ **SECTION A WAS DESIGNED FROM A PREMISE THE TRANSCRIPT REFUTES** — that `initCardOnly()`
+> works and the fault is at the first data-sector read. It does not work; it returns `-3` too
+> (`SD_RT_mount_tests_260911-234009.log:281`, `:367`, `:395`). Crossing 39 §A absorbs §A's two
+> runs unchanged — the settled-vs-freshly-formatted 2x2 is still exactly right and still free —
+> and adds the diagnostics that were missing.
+>
+> ⚠ **SECTION B IS NOT SPENT AND NOT SUPERSEDED. IT IS DEFERRED, DELIBERATELY.** Stephen,
+> 2026-09-12: *"Focus only on the mount problem."* The six soak runs for «#182» stay exactly as
+> written and are picked up when the mount work closes. Do not fold them into crossing 39.
 
 **PLAN ITEM:** «#182» — Sprint 1 §1.3, section B. Section A is the mount regression, which
 outranks it: nothing about the driver is measurable while the driver cannot mount.
@@ -8973,3 +8983,135 @@ the pass/fail is what decides the verdict.
 3. **The B1 pass/fail count on its own line.** Every prior conclusion assumed the control
    fails reliably; if it does not, that is the most important sentence in the hand-back.
 4. ⛔ Anything left running, named, with how to stop it.
+
+---
+
+# ⭐ BENCH RUN ORDER — 2026-09-12, CROSSING 39. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** the mount regression. Stephen, 2026-09-12: *"figure out how to get to the root
+cause of the mount problem. Focus only on the mount problem."* ⛔ «#182» section B is DEFERRED,
+not cancelled — crossing 38 §B stands as written and is picked up after this closes.
+
+**ROOT CAUSE ANALYSIS:** `DOCs/Analysis/MOUNT-ROOT-CAUSE-2026-09-12.md`. It supersedes
+`MOUNT-REGRESSION-BISECT-2026-09-12.md`, whose ranking rests on a premise the transcript
+refutes. Read the new one; do not act on the old one.
+
+**SHA to run:** `git log --oneline -1 -- src/` must print the crossing-39 commit.
+
+⛔ **NO GATE-1 RE-RUN. NOT IN THIS CROSSING, NOT AS A CONFIRMATION.** 29 suites and 29 reformats
+to re-learn one fact we already have 26 times over. Every run below is ONE suite.
+
+⭐ **TOTAL BOARD TIME: FOUR RUNS, UNDER TEN MINUTES.** Each answers a question written down
+before it starts.
+
+⚠ **POWER-CYCLE THE BOARD FIRST and treat the first run after the cycle as the trustworthy one**
+(«#167», parked but its practical output stands).
+
+---
+
+## WHAT IS ALREADY ESTABLISHED — DO NOT SPEND A RUN RE-LEARNING IT
+
+1. `mount()` **and** `initCardOnly()` both return `-3`. The fault is in `initCard()`, not in
+   `readSector()`. Init reads no sector.
+2. The failure is **not new**: `error=-3 rxTimeouts=4 stallOps=$BFBF_BFBF stallSeq=$0403_0201`
+   was reproduced **17 for 17** at rounds 64/67/68 (2026-09-05), 21 minutes after `a9647a9`
+   landed. Only `SD_RT_recovery_tests` printed it, so it read as a property of that vehicle.
+3. **The first four transfers of `initCard` stall, consecutive, then transfers 5-10 succeed.**
+   Four expiries × ~69 ms = 276 ms, which closes the observed 662 ms against the driver's own
+   fixed delays. Healthy is 216 ms.
+4. A stall is **clock-side by mechanism**: SYNC_RX raises IN on B-input clock edges, so an
+   unready card still raises IN on schedule (`p2kbArchSmartPin11101SyncSerialReceive`).
+5. ⭐⭐ **The same driver initialises the same card in the same sweep**: `SD_card_identify` at
+   the **same 350 MHz**, plus `fsck`, `audit`, and 29 of 29 `SD_format_card` runs. Card, socket,
+   wiring, sysclk and SPI speed are all eliminated. **What differs is the binary.**
+
+---
+
+## A. NAME THE FAILING STEP — TWO RUNS
+
+The suite now prints what the driver has always recorded and no suite asked for: the stall
+ordinals, the command each stall belonged to, the SCK/MISO pin state at the first stall, the
+init presence probe, and the last command frame. `initCard()` has **three** `E_BAD_RESPONSE`
+sites and `last_init_error` gives all three the same code — this is what separates them.
+
+```bash
+cd tools
+# A1 — SETTLED CARD FIRST. run_test.sh does not format; whatever is on the card stays.
+./run_test.sh ../src/regression-tests/SD_RT_mount_tests.spin2
+
+# A2 — FRESHLY FORMATTED: the actual failing precondition, reproduced in two commands.
+./run_regression.sh --reformat-only
+./run_test.sh ../src/regression-tests/SD_RT_mount_tests.spin2
+```
+
+⛔ **Run A1 FIRST and do not format before it.** A format is the variable under test.
+
+**In BOTH logs read these lines, all new in this crossing:**
+
+```
+DIAG: rxTimeouts=          DIAG: stallSeq=  stallOps=
+DIAG: stall1 sckIn=  sckZ=  misoZ=          DIAG: initProbe=
+DIAG: lastCmd op=  r1_ms=  polls=
+```
+
+### Pre-registered readings
+
+| reading | means |
+|---|---|
+| `rxTimeouts=4`, `stallSeq=$0403_0201`, `stallOps=$BFBF_BFBF` | the round-64/67/68 signature reproduces on this card and build. **18 for 18.** Go to §B |
+| `rxTimeouts=0` | the bound never fired. The four-stall mechanism is **NOT** what is failing now, `a9647a9` is exonerated as proximate cause, and the `-3` comes from somewhere else. ⛔ STOP and re-read `lastCmd op=` — it names which command died |
+| `stall1 sckIn=0` | the 16 SCK transitions **never completed** — the clock generator did not run. Clock-side, confirmed at the pin |
+| `stall1 sckIn=1` | the transitions DID complete and MISO's IN still did not rise. The question moves to the receiver, and §B's candidate weakens sharply |
+| `initProbe` bit 1 SET | a CMD0 drew a non-timeout reply — **the card answered and the answer was not `$01`** |
+| A1 PASSES, A2 FAILS | ⭐ the fault needs a fresh format after all, and §B is the wrong next step. Report and stop |
+| both PASS | not reproducible standalone. ⛔ STOP, do not re-run gate 1, hand back |
+
+---
+
+## B. THE ONE-BYTE INSTRUMENT — TWO RUNS, ALTERNATED
+
+⭐ **The worker cog has been debug-enabled in every run this campaign has ever made, and nobody
+chose it.** `DEBUG_COGS` defaults to `$FF`; `run_test.sh:323` always passes `pnut-ts -d`.
+P2KB `p2kbArchDebugInterrupt`: *"A debug-enabled cog takes a debug interrupt on every (re)start
+from a COGINIT exercised upon it"*, the ISR *"saves `$000..$00F` to hub"*, and *"Debug ISR hub
+access affects timing."* `mount()` calls `start()` — a COGINIT — and `initCard()` runs on that
+cog immediately after. **The first transfers of `initCard` are the transfers nearest a
+guaranteed debug interrupt.**
+
+```bash
+# B1 — control, byte-identical to A's build
+./run_test.sh ../src/regression-tests/SD_RT_mount_tests.spin2
+# B2 — worker cog removed from debug participation, nothing else changed
+./run_test.sh ../src/regression-tests/SD_RT_mount_tests.spin2 -D MT_NO_WORKER_DEBUG
+```
+
+⛔ **VERIFY THE ARM ACTUALLY CHANGED THE BINARY** — three arms once gave a byte-identical image
+and all three said "Compilation successful". `md5sum` both `.bin` files; they must differ.
+
+⛔ **CHECK THE WORKER IS COG 2 IN BOTH LOGS.** `DEBUG_COGS = %0000_0011` keeps cogs 0 and 1 (the
+monitor and the test body — silencing either destroys the transcript) and drops cog 2. Every
+transcript carries the worker's own `CogN INIT` line. **If it is not cog 2, the arm is void for
+that run** — say so and claim nothing.
+
+### Pre-registered outcomes
+
+| B1 control | B2 no worker debug | verdict |
+|---|---|---|
+| `rxTimeouts=4`, mount fails | `rxTimeouts=0`, **mount PASSES** | ⭐⭐⭐ **the worker cog's debug participation owns the fault.** `DEBUG_COGS` is the fix and the mechanism is named |
+| `rxTimeouts=4`, fails | `rxTimeouts` drops but not to 0 | partial — same family as ROUND 68's 4→1. Report both numbers; the residue is the next question |
+| `rxTimeouts=4`, fails | `rxTimeouts=4`, fails alike | ⭐ debug participation **ELIMINATED**. The candidate dies here and the next instrument reads the SCK smart pin directly |
+| B1 passes | — | the prior does not hold this session. ⛔ STOP; nothing after it is interpretable |
+
+---
+
+## WHAT IS NOT IN THIS CROSSING, AND WHY
+
+⛔ **No fix is applied and no commit is reverted.** Three structural defects are named in
+`MOUNT-ROOT-CAUSE-2026-09-12.md` §7 — an expiry that returns an unmarked byte (D-a), a bound
+tighter than the deadline it serves (D-b), and a streamer teardown that disables SCK with no
+re-enable (D-c). All three get fixed regardless of this crossing's verdict, because each is a
+defect on its own terms. **What the crossing decides is which one is PROXIMATE**, and fixing
+three things at once would forfeit that.
+
+⛔ **`a9647a9` IS NOT REVERTED.** It fixed a real wedge — crossing 11's mount hang, 2 for 2.
+It converted a hang into a wrong answer; it did not create the underlying condition.
