@@ -9449,7 +9449,7 @@ and the state left behind (board, card, anything left running and how to stop it
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-09-12, CROSSING 43. *** THIS IS THE ORDER ***
+# BENCH RUN ORDER — 2026-09-12, CROSSING 43. *** SPENT — RAN as session 150 (8d83e9d): E1, the first program after the cycle, STALLED; E2 stalled too; 98.167 s per character. «#167» re-entry condition met. ***
 
 **PLAN ITEM:** «#188» the mount regression — the precondition for step (3). The mount fix is confirmed on
 silicon (crossing 42), but the two-card certification cannot pass while `SD_RT_mount_tests` hangs after test

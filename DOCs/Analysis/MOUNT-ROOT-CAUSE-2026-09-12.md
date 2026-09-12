@@ -499,6 +499,38 @@ is met, and it is this build's problem to name. Only the second hangs → it mat
 is not implicated. `-t 300` lets a stall emit two or three characters, whose spacing is the measurement.
 The D-a/D-b/D-c fixes are held container-side until it reports, so the comparison is exact.
 
+### 14.4 Crossing 43 — the hang survives a fresh cycle (run notes SESSION 150 CROSSING 43, `8d83e9d`)
+
+**E1, the first program downloaded after a power cycle, stalled** (after test #19); E2 stalled earlier (before
+#15, card mounted). Every arriving character came **98.167 s** after the last. So the one-good-run rule
+cannot explain it, «#167»'s re-entry condition is met, and this is a defect to name.
+
+**What the whole record now says, 2026-09-01 (rounds 28-30) and 2026-09-12 (crossings 42-43) together:**
+
+| | |
+|---|---|
+| **trigger** | every sighting follows a **long free-space FAT walk** — the probe's 10.7 s mount-with-free-space (R28-R30) and the suite's 10.4 s `freeSpace()` (C2, E1, E2) — then the next command or print |
+| **where it shows** | inside a debug record, at its first formatted value (`* Test #`, `A`, `HB`) |
+| **rate** | one character per **98.158-98.175 s**, fourteen intervals, three binaries, two independent cogs |
+| **characters** | `0`, `_`, `0` in every run long enough to show three — the same stream in 2026-09-01 and 2026-09-12 |
+| **reach** | every cog's **debug output** stops at the same moment |
+
+⛔ **"Chip-wide" is not established.** Round 30's heartbeat cog touched no SD state, but it reported through
+`debug()` — so what is measured is *every cog's debug output slows at once*. That cannot separate "the
+debug output path is slowed" from "the whole chip is slowed". ⚠ The `0` `_` `0` characters may likewise be the
+host's 2 Mbaud receiver decoding very long bit periods, not digits the P2 formatted.
+
+**Mechanisms checked and not established — recorded so they are not re-derived:**
+- **A `$CC` guard fill over the debugger's data** (10 × `$CCCC_CCCC` sysclks = 98.1707 s). No `$CC` fill in the
+  suite's objects runs at the moment of the stall — the driver's fills at `start()`, the suite's at test #12.
+- **A bit-timing wait that misses its target and waits for a counter wrap** (8 × 2³² = 2³⁵ sysclks). P2KB is
+  not decisive: `ADDCT1` says the event triggers *on* CT = target, `WAITCT1` that it is set once CT *has passed*.
+- **The worker's idle flush** firing at the stall. `IDLE_FLUSH_MS` is 200 ms, and it is disarmed after `unmount`.
+
+⭐ **What decides it is one measurement no debug line can make: the debug TX pin's bit width during a
+stall.** Normal is ~0.5 µs at 2 Mbaud; the debug-path readings predict seconds per bit; a chip-wide
+slowdown predicts every cog's pin activity slowing alike.
+
 ---
 
 ## Revision history
@@ -519,3 +551,7 @@ The D-a/D-b/D-c fixes are held container-side until it reports, so the compariso
   working, the suite hangs after test #15 with «#167»'s signature — not named — and crossing 43's design.
   §7 D-a corrected in place: returning `$FF` on an expired receive was recorded as safe; a survey of every
   call site showed it would report a stalled write as finished.
+- **2026-09-12, after crossing 43.** §14.4 added: the hang survives a fresh power cycle, so «#167»'s
+  re-entry condition is met. The 2026-09-01 and 2026-09-12 sightings are consolidated into one symptom
+  set, "chip-wide" is marked as not established, and three candidate mechanisms are recorded as checked
+  and not established.
