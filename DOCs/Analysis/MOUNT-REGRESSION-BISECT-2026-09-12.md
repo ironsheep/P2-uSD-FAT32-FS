@@ -145,6 +145,44 @@ and the unexpected byte came from somewhere else entirely.
 tier — `getRxTimeoutCount()`, whose own documentation says *"MUST BE ZERO… it has no benign
 reading."* One run reads it.
 
+## 4a · ⭐⭐⭐ THE INNER BOUND IS TIGHTER THAN THE OUTER DEADLINE IT SITS UNDER
+
+This is arithmetic, not a hypothesis, and it is the answer to *why now*.
+
+| | value | where |
+|---|---|---|
+| outer deadline on the data-start-token wait | **100 ms** | `card_read_timeout_ms`, fixed for SDHC/SDXC, `parseTimeouts` |
+| inner bound on a single byte inside that wait | **~69 ms** | `RX_POLL_LIMIT = 4_000_000` DJNZ at 350 MHz |
+| worst case measured on a *healthy* card | **40 ms** | session 79, quoted in `parseTimeouts`' own comment |
+
+⛔ **69 ms < 100 ms, so the primitive gives up BEFORE the deadline above it does.** The outer
+loop is written to keep polling for the full 100 ms the spec allows, and it is never given
+the chance. And because the expiry returns an unmarked byte rather than `$FF`, the outer loop
+does not merely stop early — **it stops early and misnames the reason**, reporting
+`E_BAD_RESPONSE` for a card that was still legitimately working.
+
+⭐ **The window is real and it is narrow: 69-100 ms.** A healthy card's measured worst was
+40 ms, so nothing fires in normal operation — which is exactly why this passed every bench
+run until a card got slower than usual. **An SDXC immediately after a full format is the
+canonical case of "slower than usual"**: it has just taken heavy writes and is doing internal
+housekeeping, and it is entitled to the full 100 ms.
+
+⭐⭐ **And it explains the shape of the whole history.** Before `a9647a9` this same slow card
+**hung** — that is crossing 11's mount wedge, 2 for 2, which `a9647a9` was written to fix.
+Bounding the wait was right. Bounding it *below the deadline it serves*, and returning data
+on expiry, traded a hang for a wrong answer. **The underlying condition is not new; only its
+face is.**
+
+⚠ **Still OPEN, and one number settles it:** whether the bound actually fired on the night.
+`rxTimeouts > 0` says it did. `rxTimeouts = 0` says the card was not slow and the bad byte
+came from somewhere else — in which case this structural defect is still real and still gets
+fixed, but is not the proximate cause.
+
+⭐ **The fix follows from the table and does not need the run:** a bound underneath a deadline
+must be LOOSER than every deadline above it, and its expiry must return something no caller
+can mistake for data — `$FF` (idle) lets the outer 100 ms timeout do exactly the job it was
+written to do, and report `E_TIMEOUT` honestly when it expires.
+
 ## 5 · Why we could not read it from tonight's logs
 
 `SD_RT_mount_tests` prints `error()`, `lastCMD13`, CRC counts and `recvCRC/calcCRC` on the
