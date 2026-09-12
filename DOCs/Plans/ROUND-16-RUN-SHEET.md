@@ -8800,3 +8800,164 @@ seated, seated.
    pre-registered outcomes fired**, named explicitly rather than left to be inferred.
 3. Whether B1 completed, stated on its own line, because §0 turns on it.
 4. ⛔ Anything left running, named, with how to stop it.
+
+---
+
+# ⭐ BENCH RUN ORDER — 2026-09-12, CROSSING 38. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#182» — Sprint 1 §1.3, section B. Section A is the mount regression, which
+outranks it: nothing about the driver is measurable while the driver cannot mount.
+
+**ROOT CAUSE:** DOCs/Analysis/MOUNT-REGRESSION-BISECT-2026-09-12.md names the section-A
+suspect and the exact code; DOCs/Analysis/DEBUG-COG-PARTICIPATION-2026-09-12.md names
+section B's. Both were written before this flip and neither asserts a mechanism it has not
+measured.
+
+**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print the crossing-38 commit.
+
+⭐ **TWO SECTIONS, EITHER ORDER, NEITHER DAMAGES THE OTHER.** Section A touches the card;
+section B never does (`sd.start()` alone, no mount, no card access), so the regression does
+not block «#182» and the two do not interact.
+
+⛔ **BOTH SECTIONS ARE SMALL ON PURPOSE.** Section A is one suite and one number. Section B is
+six 3-minute runs. Total board time under half an hour. The last crossing spent ~30 minutes
+to learn that 26 suites fail the same way; this one is built so that every run answers a
+question that was written down before it started.
+
+---
+
+## A. THE MOUNT REGRESSION — ONE SUITE, ONE NUMBER
+
+⛔ **DO NOT RE-RUN GATE 1.** We already know 26 of 29 suites fail and we know why they look
+alike. Re-running it costs ~6 minutes and 29 reformats to re-learn one fact. **This section
+runs ONE suite and reads ONE counter.**
+
+```bash
+cd tools
+./run_test.sh ../src/regression-tests/SD_RT_mount_tests.spin2
+```
+
+**Read the line `DIAG: rxTimeouts=` in the log.** It is new — this crossing added it to the
+mount-failure diagnostic path, because the suite was reporting `error()=-3` and
+`readSectorRaw(0) FAILED` while withholding the one number that says what `-3` MEANS.
+
+### Why this number decides it
+
+`a9647a9` bounded `sp_transfer_8`'s MISO wait with `RX_POLL_LIMIT` — the primitive under
+**every byte of every command**. It was an unbounded spin before, and bounding it was right.
+
+⛔ **But look at what the expiry path does** (`src/micro_sd_fat32_fs.spin2:10422-10428`):
+
+```
+DIRL      _miso          ' reset the half-run receiver
+MOV       rx_late, #1
+.rxdone
+RDPIN     raw_result, _miso     <-- reads the pin DIRL just disabled
+MOV       rxByte, raw_result
+```
+
+**On expiry it falls through and returns an unmarked byte.** `rx_late` is set and
+`diag_rx_timeouts` is counted, but *the value handed to the caller carries no marker*.
+`readSector`'s token poll (`:11390`) treats any byte that is neither `$FE` nor `$FF` as
+`E_BAD_RESPONSE`. So a stalled receive arrives at the caller **wearing a bad-response
+costume**, and before `a9647a9` the same stall would have hung the worker cog instead.
+
+⭐ **That is a reporting defect either way and it will be fixed.** What this run decides is
+whether it is also the PROXIMATE CAUSE of tonight's collapse.
+
+### Pre-registered outcomes
+
+| `rxTimeouts` | verdict |
+|---|---|
+| **> 0** | ⭐⭐ The bound FIRED. `-3` is a stalled receive mis-reported, not an unexpected card byte. `a9647a9` is the proximate cause of the *signature*; the real question becomes **what stalls a single byte for ~69 ms**, and `getRxStallOps()` says which command it was |
+| **= 0** | ⛔ The bound never fired. The bad byte is genuinely unexpected and came from somewhere else — `a9647a9` is EXONERATED as proximate cause and the bisect moves to its next suspect. **This is the more useful answer of the two**, because it eliminates the prime suspect rather than confirming a defect we already intend to fix |
+| line absent | ⛔ The build is not the one this crossing staged. Stop and say so |
+
+⚠ **Either way, report `getRxStallOps()` if the log carries it** — it packs which command each
+of the first four stalls belonged to, and that is the difference between "a byte stalled" and
+"CMD17's byte stalled".
+
+### ⭐ OPTIONAL SECOND ARM — only if Stephen is at the bench
+
+The bench offered this and it is his hands, not yours: **seat a different card and repeat the
+single run.** Same `-3` on different silicon ⇒ driver-wide. Clean mount ⇒ card-specific, and
+the violet Gigastone becomes evidence rather than a victim. ⛔ Do not swap cards unattended and
+do not format the substitute.
+
+---
+
+## B. THE ONE-BYTE DISCRIMINATOR — «#182»
+
+⛔ **THE CONTROL ARM'S FAILURE MODE IS NOT STABLE, AND THAT SETS THIS DESIGN.** Crossing 36's
+arm C and crossing 37's B2 ran the SAME binary (`-D BISECT_WORKER`). Arm C **truncated at
+220**. B2 **restarted its own sequence and payload from 1 at 12,491**, then reached 2,342 and
+hung. So crossing 36's "6 of 6" meant *failed* six of six — **not** *truncated at a consistent
+point* six of six. Any table keyed on "does it truncate" is keyed on the wrong thing.
+
+⭐ **So the question is binary and mode-agnostic: DID THE ARM REACH 50,000 WITH `tx_verify`
+VERIFIED, OR DID IT FAIL IN ANY MODE?** The known modes are truncation · sequence restart ·
+payload corruption · dropped records · hang with no trailer. Record which mode fired; score
+only pass/fail.
+
+**Power-cycle first.** Then, alternating, six runs:
+
+```bash
+cd tools
+# repeat this PAIR three times, alternating, no cycle between runs
+./run_test.sh ../diagnostic-tests/SD_transport_soak.spin2 -D BISECT_WORKER -t 180                          # B1 control
+./run_test.sh ../diagnostic-tests/SD_transport_soak.spin2 -D BISECT_WORKER -D TX_NO_WORKER_DEBUG -t 180    # B2 test
+python3 tx_verify.py logs/<each log>
+```
+
+⭐ **ALTERNATE rather than running three of one then three of the other.** If anything drifts
+across a session — and crossing 36's stop points say something does — alternating splits that
+drift evenly between the arms instead of loading it onto whichever ran second.
+
+⭐ **`-t 180`, and here is the reasoning, because changing `-t` was withdrawn once before.**
+B1 completed 50,000 in **58,666 ms**, so 180 s carries a 3x margin on a good run. The product
+of this crossing is **pass/fail, not a rate**, so crossing 31's unresolved `-t`/rate
+correlation does not bite. What it buys is real: a failing arm rides out its full `-t`, so at
+`-t 900` six runs could cost 90 minutes; at `-t 180` the worst case is 18.
+
+⛔ `-u` is NOT armed. No wire question is open.
+
+### Pre-registered outcomes — name which one fired
+
+| result | verdict |
+|---|---|
+| **B1 fails 3/3 · B2 reaches 50,000 VERIFIED 3/3** | ⭐⭐⭐ **The worker cog's DEBUG PARTICIPATION owns the fault and `DEBUG_COGS` is the fix.** One byte separates the arms; nothing else in the image can carry it |
+| **B1 fails 3/3 · B2 fails 3/3** | ⛔ Debug participation **ELIMINATED**. The worker's mere existence — its hub traffic or its `LOCKNEW` — owns it. A real narrowing |
+| **B1 fails 3/3 · B2 fails 1-2/3** | ⚠ A RATE change, not a fix. Report both counts and claim nothing more; a partial effect is the hardest thing to read and the easiest to overclaim |
+| **B1 passes any run** | ⚠ The control is not reliably failing this session. Report the count — this is the single most important number in the crossing, because every prior result assumed 6/6 |
+| **B1 passes 3/3** | ⛔ **STOP.** The fault is not present tonight and nothing here is interpretable |
+
+⚠ **Report the MODE for every failure** (truncate / restart / corrupt / drop / hang) and the
+record count it reached. The modes are how we learn whether one fault or several is in play;
+the pass/fail is what decides the verdict.
+
+---
+
+## C. ⛔ NOT THIS CROSSING
+
+- ⛔ **No gate-1 re-run.** We know it fails; §A explains why re-learning that costs 29
+  reformats and buys nothing.
+- ⛔ **No revert of `a9647a9`.** It fixed a real wedge. If §A implicates it, the repair is to
+  make its expiry return something a caller can distinguish — container work, not a revert,
+  and not bench work.
+- ⛔ **No `txHexDigits` probe.** It would add code and move the tables, and §B's whole value
+  is that its two arms differ by one byte.
+- ⛔ **No card formatting in §B**, no reseating, no second card without Stephen present.
+- ⛔ **Do not author crossing 39.** Hand back and stop.
+- ⭐ I will be parked in `baton.sh wait`, touching neither `src/` nor `diagnostic-tests/`.
+
+---
+
+## D. THE HAND-BACK
+
+1. **Section A:** the `DIAG: rxTimeouts=` value, quoted, and which of the three pre-registered
+   readings it selects. `getRxStallOps()` if present.
+2. **Section B:** six rows — arm, records reached, `tx_verify` verdict, and **the failure MODE**
+   (truncate / restart / corrupt / drop / hang) for every arm that did not reach 50,000.
+3. **The B1 pass/fail count on its own line.** Every prior conclusion assumed the control
+   fails reliably; if it does not, that is the most important sentence in the hand-back.
+4. ⛔ Anything left running, named, with how to stop it.
