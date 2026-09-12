@@ -163,8 +163,11 @@ disabled**, and returns it as `rxByte` with no marker. Every caller reads a byte
 
 **D-b · A bound tighter than the deadline it serves.** `RX_POLL_LIMIT` ≈ 69 ms sits underneath
 `card_read_timeout_ms` = 100 ms. The outer loop is written to poll the full 100 ms the spec allows
-and is never given the chance. ⚠ **Check `card_write_timeout_ms` too — it is larger.** A bound
-underneath a deadline must be looser than every deadline above it.
+and is never given the chance. The deadlines it can sit under, from the source: SDHC/SDXC read
+100 ms (`:14064`), write 1 000 ms (`:549`), and **SDSC read up to 5 000 ms** (`:14117`) — the largest,
+~72× the bound. ⭐ **D-a may dissolve D-b:** once an expiry returns `$FF`, each outer wait simply
+polls again until its own deadline, and the inner bound becomes a poll slice rather than a deadline.
+Whether every caller behaves that way is checked at fix time, not assumed.
 
 **D-c · ⭐ NEW — a teardown with no matching re-enable.** The streamer expiry paths (`:11479`,
 `:11743`, `:12234`, `:12282`, `:12302`, `:12595`) do `XSTOP` then `DIRL _sck`, *"stop and RESET the
