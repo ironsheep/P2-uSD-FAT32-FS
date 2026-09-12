@@ -8673,7 +8673,7 @@ fails, re-run just that arm with `-u`** — that is the moment a wire question r
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-09-11, CROSSING 37. *** THIS IS THE ORDER ***
+# ✅ BENCH RUN ORDER — 2026-09-11, CROSSING 37. *** SPENT — BOTH SECTIONS RAN, BOTH NEGATIVE ON THEIR PRE-REGISTERED EXPECTATIONS. Notes 475a246 + 1f15dbc. *** SECTION B: B1 completed 50,000/50,000 VERIFIED, so §0's escape hatch did not open — #167 did not reassert and crossing 35 stands. B2 DID NOT TRUNCATE: it RESTARTED its own sequence AND payload from 1 after reaching 12,491, 2 ms later, no reboot, no break in the 1-2 ms cadence, then reached 2,342 and hung to the 900 s timeout. 6 records dropped in pass 1. NONE of the five pre-registered outcomes fired — 12,491 is off the top of every band. What it DOES settle: the POWER CYCLE DOES NOT OWN the bimodal regime (that limb predicted death at 11-26). It does not elect the other limb. *** SECTION A: GATE 1 COLLAPSED — 26 of 29 suites failed, 49 pass / 48 fail against 508 pass at 8c8b30d. ONE failure repeated: mount() returns -3 E_BAD_RESPONSE and readSectorRaw(0) FAILS, while initCardOnly() works and all 29 reformats succeeded. ⛔ THE CARD IS NOT AT FAULT — identifies clean before and after, warnings=$00, CRC enforces, fsck clean. ⛔ AND IT DOES NOT TEST 7b75380 IN ISOLATION: 21 driver commits since the last silicon sweep, none run on hardware, and 7b75380's sites are file/FAT-level, NOT on the mount->readSectorRaw(0) path. Bisect is container work and is underway. ***
 
 **PLAN ITEM:** «#182» — Sprint 1 §1.3, section B below. Section A carries a release-gate
 verification owed by a driver change made 2026-09-11 and is not plan work; it is stated as such.
