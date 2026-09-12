@@ -33240,3 +33240,141 @@ value in decimal and in hex). Crossing 41's COGSITE printed the same field as `s
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh beat-daemon` until the flip, when it exits on custody leaving. After the flip,
   `baton.sh wait` for the bench. Stop with `pkill -f "baton.sh wait"`.
+
+---
+
+# SESSION 150 — CROSSING 43. BOTH md5 MATCHED. ⛔ E1, THE FIRST PROGRAM AFTER THE CYCLE, STALLED; E2 STALLED TOO. EVERY ARRIVING CHARACTER CAME 98.167 s AFTER THE LAST
+
+**Bench (executing agent, macOS host).** Source under test `8771442` (`git log --oneline -1 -- src/ diagnostic-tests/`),
+unchanged from crossing 42 and verified before E1; `src/` and `diagnostic-tests/` clean. Board: power cycle **asserted by
+Stephen** ("rdy" to the request to cycle and say go). **E1 was the first program downloaded after it** — nothing ran
+between his reply and E1. E2 followed with no cycle. Card: violet Gigastone Camera Plus 64GB `$0000_0F14`, last verified by
+identify at 22:45:31Z (crossing 42), not reseated since; **not re-identified this crossing** (see §6). No format. Both logs
+read whole with the Read tool (E1 183 lines, E2 143 lines).
+
+## 1. The runs, as run
+
+| run | invocation (from `tools/`) | UTC start | md5 (expected = got) | result | log (`tools/logs/`) |
+|---|---|---|---|---|---|
+| **E1** | `run_test.sh ../src/regression-tests/SD_RT_mount_tests.spin2 -t 300` | 23:05:24 | `023e6c88109f99dc13fc4394e9ef0596` ✅ | ⛔ **exit 3, TIMEOUT at 300 s, no totals** | `SD_RT_mount_tests_260912-171025.log` |
+| **E2** | same, immediately, no cycle | 23:10:50 | `023e6c88109f99dc13fc4394e9ef0596` ✅ | ⛔ **exit 3, TIMEOUT at 300 s, no totals** | `SD_RT_mount_tests_260912-171550.log` |
+
+Both binaries compiled with `Object cache: 2 hit(s), 0 miss(es)`.
+
+## 2. E1 — the 20 lines before the stall, and every line after it (log lines 157-180, local time)
+
+```
+17:05:38.402  Cog1    DIAG2: CRC match=14_917 mismatch=0 retry=0
+17:05:38.402  Cog1
+17:05:38.417  Cog1  * Test #18: Card still accessible after remount
+17:05:41.544  Cog0  * SUITE STACK: t=15s depth=74 of 1_024 guard=intact
+17:05:41.559  Cog0    MAILBOX: cog 1 waiting on cmd 15 seq 7
+17:05:46.546  Cog0  * SUITE STACK: t=20s depth=74 of 1_024 guard=intact
+17:05:46.562  Cog0    MAILBOX: cog 1 waiting on cmd 15 seq 7
+17:05:48.789  Cog1    freeSpace() after remount: 122_134_336
+17:05:48.790  Cog1     -> pass
+17:05:48.790  Cog1
+17:05:48.790  Cog1
+17:05:48.790  Cog1   ------------------------------------------------------------
+17:05:48.791  Cog1  * Test Group: Multiple mount/unmount cycles
+17:05:48.794  Cog1    GROUP STACK: 74 of 1_024 longs guard=intact
+17:05:48.794  Cog1
+17:05:48.794  Cog1  * Test #19: unmount()
+17:05:48.810  Cog1    unmount(): 0
+17:05:48.810  Cog1     -> pass
+17:05:48.810  Cog1
+17:05:48.862  Cog1  * Test #
+───────────── stall ─────────────
+17:07:27.029  0
+17:09:05.196  0_
+17:10:24.911  [SYSTEM] Timeout expired
+```
+
+- **Tests #1-#19 all `-> pass`**, 0 `-> FAIL`. `mount()` 0 at #12 and `mount() second time: 0` at #17.
+- **Stall line:** `* Test #` at 17:05:48.862 (line 176), the heading after #19. Test #20 is `mount() cycle 1`.
+- **Arrivals:** `0` at 17:07:27.029 → **98.167 s** after the stall line · `0_` at 17:09:05.196 → **98.167 s** after the `0`.
+  Nothing further in the 79.7 s left before the timeout.
+- **Observer's last line:** `SUITE STACK: t=20s depth=74 of 1_024 guard=intact` at 17:05:46.546 (then `MAILBOX: cog 1 waiting on
+  cmd 15 seq 7` at .562). No t=25s line, which was due ~17:05:51.5.
+
+## 3. E2 — the 20 lines before the stall, and every line after it (log lines 117-140, local time)
+
+```
+17:10:52.628  Cog1
+17:10:52.628  Cog1  * Test #14: Verify free space is reasonable
+17:10:53.110  [SYSTEM] Download completed successfully: SD_RT_mount_tests.bin
+17:10:57.379  Cog0  * SUITE STACK: t=5s depth=74 of 1_024 guard=intact
+17:10:57.394  Cog0    MAILBOX: cog 1 waiting on cmd 15 seq 3
+17:11:02.381  Cog0  * SUITE STACK: t=10s depth=74 of 1_024 guard=intact
+17:11:02.397  Cog0    MAILBOX: cog 1 waiting on cmd 15 seq 3
+17:11:03.003  Cog1    freeSpace(): 122_134_336
+17:11:03.003  Cog1     -> pass
+17:11:03.003  Cog1
+17:11:03.003  Cog1    Card Info:
+17:11:03.003  Cog1      Volume Label: P2-BENCH
+17:11:03.004  Cog1      Free Space: 122_134_336 sectors (59_635 MB)
+17:11:03.004  Cog1
+17:11:03.004  Cog1
+17:11:03.005  Cog1   ------------------------------------------------------------
+17:11:03.005  Cog1  * Test Group: Unmount SD card
+17:11:03.005  Cog1    GROUP STACK: 74 of 1_024 longs guard=intact
+17:11:03.005  Cog1
+17:11:03.072  Cog1  * Test #
+───────────── stall ─────────────
+17:12:41.239  0
+17:14:19.407  0_
+17:15:50.753  [SYSTEM] Timeout expired
+```
+
+- **Tests #1-#14 all `-> pass`**, 0 `-> FAIL`. `mount()` 0 at #12.
+- **Stall line:** `* Test #` at 17:11:03.072 (line 136), the heading after the "Unmount SD card" group line. Test #15 is
+  `unmount() card`. **E2 stalled earlier than E1**, and before the card was unmounted.
+- **Arrivals:** `0` at 17:12:41.239 → **98.167 s** after the stall line · `0_` at 17:14:19.407 → **98.168 s** after the `0`.
+  Nothing further in the 91.3 s left before the timeout.
+- **Observer's last line:** `SUITE STACK: t=10s depth=74 of 1_024 guard=intact` at 17:11:02.381 (then `MAILBOX: cog 1 waiting on
+  cmd 15 seq 3` at .397). No t=15s line, which was due ~17:11:07.4.
+
+## 4. Which rows fired
+
+| E1 | E2 | row | fired? |
+|---|---|---|---|
+| **stalls** | (run anyway) | the hang survives a fresh cycle | ⭐⭐ **FIRED.** E1, the first program after the cycle, stalled at the heading after test #19 |
+| 48/0 | stalls | matches «#167»'s one-good-run rule | **no** — E1 did not complete |
+| 48/48 | 48/48 | hang did not reproduce | **no** |
+| fails without stalling | — | report failing test + DIAG | **no** — no `-> FAIL` in either run |
+| **characters arrive during a stall** | | report the interval | ⭐ **FIRED, both runs**: E1 98.167 s, 98.167 s · E2 98.167 s, 98.168 s |
+
+## 5. Across the three stalls on this binary — as read, not decoded
+
+| run | position after cycle | last line before `* Test #` | stall line (local) | first arrival | second arrival | observer last `t=` |
+|---|---|---|---|---|---|---|
+| c42 C2 | third (after identify, C1) | `#15 unmount(): 0` / `-> pass` | 16:46:52.403 | `0` +98.169 s | — (timeout at 180 s) | t=10s |
+| **E1** | **first** | `#19 unmount(): 0` / `-> pass` | 17:05:48.862 | `0` +98.167 s | `0_` +98.167 s | t=20s |
+| **E2** | second | `Unmount SD card` group line | 17:11:03.072 | `0` +98.167 s | `0_` +98.168 s | t=10s |
+
+- In all three, the stall line is `* Test #` with the number missing, and the next arrival is a line holding `0`. In both runs
+  that had time for a second arrival, it is a line holding `0_`.
+- In all three, the stall line came **51-67 ms** after the line before it; every other heading in these logs follows its
+  predecessor in 16 ms or less (the slowest: E1's #17 heading, 16 ms).
+- In all three, the observer's 5 s lines stopped at the same moment as cog 1's output.
+- **Other differences, as read:** E1's `DIAG: initReplies` at #12 reads `cmd12=255`; E2's reads `cmd12=0` (C2's read `cmd12=0`).
+  E1's log opens with `Cog0 * Hi! from FLASH *` before the download; E2's does not. E1's #17 `DIAG2: CRC match=14_917`.
+- Each `freeSpace()` took ~10.4 s (E1 #14 and #18, E2 #14), with the observer showing `cog 1 waiting on cmd 15`.
+- `DIAG: stall1 sckIn=4_294_967_295` is present in both; the brief marks it as known, not a finding.
+
+## 6. What I did NOT do
+
+- **No re-identify.** The brief allows one only after E2, if the gap rule asks for it. It does not: the card was not reseated,
+  the bench was live throughout, and ~30 min passed since the 22:45:31Z identify. Neither run reached a writing test.
+- No third run, no cycle between E1 and E2, no decoding of `0` / `0_` or of the 98 s interval. No source touched.
+
+## 7. ⛔ STATE LEFT BEHIND
+
+- **Board:** powered. Cycled once (Stephen's "rdy", just before E1), not since. ⚠ **The P2 was left running E2's stalled
+  program** — the host closed serial at the timeout and nothing reset the board. The next download resets it.
+- **Card:** violet Gigastone `$0000_0F14`, seated. **No format, and no writing test reached in either run** (#38-#42 never ran).
+  E1 mounted and unmounted it twice. ⚠ **E2 stalled with the card MOUNTED** (after #12's mount, before #15's unmount), and it
+  is still in that state under the running program.
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh beat-daemon` until the flip, when it exits on custody leaving. After the flip,
+  `baton.sh wait` for the bench. Stop with `pkill -f "baton.sh wait"`.
