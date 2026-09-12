@@ -32511,3 +32511,116 @@ failure shape.** Whether these are one fault or two is a source question.
 - **FIXTURES:** untouched, none requested. No wire question armed.
 - **Left running: the beat-daemon only**, PID 12513 (60 s interval, 120 cap). Stop with `kill 12513`.
 - **Uncommitted:** none beyond this note. `src/` and `diagnostic-tests/` clean at `7b75380`.
+
+---
+
+# SESSION 148 — CROSSING 37, SECTION A. ⛔⛔ GATE 1 COLLAPSED: 26 OF 29 SUITES FAILED AT `mount()`
+
+**Bench (executing agent).** `./run_regression.sh`, gate 1, 29 suites, on the violet Gigastone
+`$0000_0F14` under standing authorization. Transcript `tools/logs/sweep_260911-233253.txt`.
+Tree `475a246`, source `7b75380`, board freshly cycled by Stephen immediately before.
+
+## 1. The result
+
+```
+TOTAL            49 pass    48 fail    118s
+FAILED SUITES (26)
+```
+
+⛔ **The pre-registered expectation was that NOTHING GREEN WOULD TURN RED. It is falsified, and not
+narrowly.** §A said this run converts an argument into a measurement. It did.
+
+## 2. This is ONE failure repeated, not 26 defects
+
+| | |
+|---|---|
+| suite 1, `SD_RT_mount_tests` | **25 pass, 23 fail**, 14 s — it got deep enough to fail properly |
+| suites 2–29 | **0 pass, 1 fail, 3–4 s each** — all at `Test #1: SETUP: initialize SD card` |
+
+Prior sweeps ran ~500 tests over ~900 s. This one ran **97 tests in 118 s**. The suites are not
+failing their assertions; they are not reaching them.
+
+## 3. The signature, from `SD_RT_mount_tests`
+
+Tests 1–11 — every pre-mount and pin-validation case — **pass**. Then:
+
+```
+* Test #12: mount() with valid pins
+   -> FAIL
+  DIAG: error()=-3
+  DIAG: readSectorRaw(0) FAILED
+* Test #17: mount() again      -> FAIL   DIAG2: error()=-3
+* Test #20: mount() cycle 1    -> FAIL
+```
+
+**`-3` is `E_BAD_RESPONSE`** — *"Unexpected response from card"*,
+`src/micro_sd_fat32_fs.spin2:497`. Card-level tier.
+
+## 4. ⭐⭐ THE CARD IS NOT THE PROBLEM, AND MUST NOT BE REPORTED AS ONE
+
+Per the overlay: *a card that will not mount is NOT a dead card.* Measured on both sides of the
+sweep, read-only:
+
+- **Preflight, before the sweep:** `identify OK`, `[FAT32]`, `[P2FMTER]`, `cardWarnings() = $00`,
+  and the sweep-start fsck came back **clean, nothing to reclaim**.
+- **After the sweep, 23:50:09:** identifies perfectly again — `Gigastone OEM ASTC SDXC 58GB
+  [FAT32] SD 6.x rev2.0 SN:$0000_0F14`, `warnings=$00`, `caps=$08`, command-CRC **ENFORCES**.
+- **All 29 reformats reported OK**, 11–13 s each, 356 s total.
+
+⭐ **So `initCardOnly()` works and `mount()` does not.** Tier 1 needs no volume and succeeds; the
+failure is at the first data-sector read. `readSectorRaw(0) FAILED` is the sharpest single fact in
+this section — the card answers register reads and refuses sector reads.
+
+## 5. ⛔⛔ THIS RUN DOES NOT TEST `7b75380`. IT TESTS 21 DRIVER COMMITS
+
+**This is the correction the hand-back exists to deliver, and it changes what the result means.**
+
+The brief says `7b75380` is *"compile-verified 107/107 and has never run on silicon."* True — and
+**so is everything behind it.** The last sweep that ran on hardware was `sweep_260903-140711.txt`,
+2026-09-03, at source **`8c8b30d`**:
+
+```
+git log --oneline 8c8b30d..7b75380 -- src/ diagnostic-tests/   ->  58 commits
+git log --oneline 8c8b30d..7b75380 -- src/micro_sd_fat32_fs.spin2  ->  21 commits
+```
+
+⛔ **Attributing this collapse to `7b75380` would be wrong.** Its six sites are `do_open_write`,
+`freeClusterChain`, `countFileFragments` and the three phases of `do_compact_file` — file- and
+FAT-level paths. **Nothing it touched is on the path from `mount()` to `readSectorRaw(0)`**, and
+the failure is that a raw sector-0 read returns `E_BAD_RESPONSE`.
+
+### Not pre-existing either
+
+| sweep | source | result |
+|---|---|---|
+| 2026-08-31 | `8eae661` | 411 pass, 4 fail, 7 suites |
+| 2026-09-03 | `8c8b30d` | **508 pass, 8 fail**, 8 suites |
+| **tonight** | `7b75380` | **49 pass, 48 fail, 26 suites** |
+
+Something in those 21 driver commits moved the sector-read path. **Which one is a source question
+and I am not equipped to answer it** — bisecting needs checkouts, and per this overlay the bench
+never reconstructs a mixed tree.
+
+⭐ **One candidate worth a look first, offered as a candidate and nothing more:**
+`0d0c446 Clear the volume geometry on unmount, and stop calling a defect a decision` — it is the
+only one of the eight most recent driver commits whose subject names mount/unmount state. **I have
+not read it and I am not claiming it.** Named because it is cheap to eliminate.
+
+## 6. What I did NOT do
+
+- ⛔ **Edited nothing.** §A said report the suite, the title and both codes and do not edit. Done.
+- ⛔ **No bisect, no checkout, no mixed tree.** Container work.
+- ⛔ **No second card.** Whether `mount()` fails the same way on different silicon would
+  discriminate card-specific from driver-wide in one run — but it needs a swap, so it is an
+  **offer**, not an action.
+- ⛔ **No fsck-repair.** The card audits clean; there is nothing to repair, and §4.8's standing
+  caution against routing cards through `isp_fsck_utility` applies regardless.
+
+## 7. ⛔ STATE LEFT BEHIND
+
+- **CARD:** violet Gigastone `$0000_0F14`, seated, **healthy and verified after the sweep**.
+  Reformatted 29 times under standing authorization; its prior contents are gone, as authorized.
+- **BOARD:** powered, cycled once before section A, not cycled since.
+- **FIXTURES:** untouched, none requested.
+- **Left running: nothing.** The beat-daemon exits on the custody flip by design; verified.
+- **Uncommitted:** none beyond this note.
