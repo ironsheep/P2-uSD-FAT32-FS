@@ -2,84 +2,60 @@
 '' =================================================================================================
 ''
 ''   File....... SD_init_cog_shape.spin2
-''   Purpose.... SEPARATE THE FOUR VARIABLES THAT MOVE TOGETHER WHEN initCard() PASSES FROM
-''               COG 0 AND FAILS FROM A LAUNCHED COG -- in ONE binary, at RUNTIME.
+''   Purpose.... CONFIRM THE MOUNT REGRESSION'S MECHANISM ON SILICON, BOTH WAYS, IN ONE BINARY:
+''               removing it restores init, and reproducing it without the thing that carried it
+''               breaks init again.
 ''   Author..... Stephen M Moraco
 ''               -- see below for terms of use
-''   E-mail..... stephen@ironsheep.biz
 ''   Started.... SEP 2026
 ''   Updated.... 12 SEP 2026
 ''
 '' =================================================================================================
 ''
-''   WHY THIS FILE EXISTS.
+''   WHAT CROSSING 41 FOUND.
 ''
-''   SD_init_tier_bisect (round 73) showed, inside one binary, that initCardOnly() succeeds when
-''   cog 0 calls it and fails with -3 when a launched cog calls it. But four things change
-''   between those two shapes, and that vehicle could not move any of them alone:
+''   initCardOnly() failed in exactly the two shapes where cog 0 ran isp_rt_utilities'
+''   observeSuiteCog() during init, and passed in the five where it did not -- identically in
+''   both passes. The caller's cog, the worker's cog and the cog count were each shown not to
+''   matter. The failing inits read MISO LOW: CMD12 and all five CMD0 attempts returned $00 on
+''   the first poll, and MISO stayed low for ~2 950 clocks after the recovery flush.
 ''
-''     CALLER   which cog calls the driver           cog 0            vs  a launched cog
-''     WORKER   which cog the driver's worker gets   cog 1            vs  cog 2
-''     COUNT    how many cogs are running            2                vs  3
-''     COG 0    what cog 0 does during init          asleep (caller)  vs  running the observer
+''   THE MECHANISM, FOUND BY READING THE BYTECODE. observeSuiteCog() carried a heartbeat guarded
+''   by `if HEARTBEAT_PIN >= 0` with HEARTBEAT_PIN = -1. pnut-ts v1.55.5 folds a constant `>=`
+''   as unsigned (DOCs/Analysis/PNUT-TS-CONSTANT-FOLD-GT-2026-09-12.md), so the guard compiled
+''   TRUE: cog 0 ran pinlow(-1) -- the pin field P32..P63 -- toggled it every 250 ms and floated
+''   it on exit. That makes MISO an output from cog 0. The heartbeat is now REMOVED.
 ''
-''   The worker lands wherever NEWCOG puts it, so a launched caller pushes it from cog 1 to
-''   cog 2 -- and in the launched shape cog 0 is not asleep but polling, with debug output.
-''   See DOCs/Analysis/MOUNT-ROOT-CAUSE-2026-09-12.md section 10.2.
+''   WHAT THIS BINARY CHECKS -- six shapes, each one initCardOnly() then sd.stop(), run forward
+''   and then in reverse:
 ''
-''   THE SEVEN SHAPES. Each is one initCardOnly() call, then sd.stop().
+''     shape       caller       worker  cog 0 during init                        expect
+''     --------    ----------   ------  ---------------------------------------  ------
+''     cog0        cog 0          1     caller (asleep in the driver)            PASS   control
+''     suite       launched 1     2     observeSuiteCog(), heartbeat removed     PASS   the fix
+''     launchW1    launched 2     1     observeSuiteCog(), worker pre-started    PASS   the fix
+''     silent      launched 1     2     asleep in WAITATN                        PASS
+''     mimicAll    launched 1     2     the old heartbeat, verbatim, on P32..P63  FAIL   control
+''     mimicMiso   launched 1     2     the old heartbeat, on MISO only           FAIL
 ''
-''     shape         caller      worker   cogs   cog 0 during init   worker started
-''     ----------    --------    ------   ----   -----------------   --------------
-''     suite         launched 1    2        3    observer            inside the call   CONTROL: must FAIL
-''     cog0          cog 0         1        2    caller              inside the call   CONTROL: must PASS
-''     cog0pre       cog 0         1        2    caller              BEFORE the call
-''     count3        cog 0         1        3    caller              BEFORE the call   (cog 2 parked)
-''     worker2       cog 0         2        3    caller              inside the call   (cog 1 parked)
-''     launchW1      launched 2    1        3    observer            BEFORE the call
-''     silent        launched 1    2        3    WAITATN (silent)    inside the call
+''   *** THE TWO CONTROLS ARE WHAT MAKE THE OTHER FOUR READABLE. *** cog0 must pass and mimicAll
+''   must fail, in BOTH passes. mimicAll is the NEGATIVE control: it re-creates the removed
+''   mechanism by hand, so if it passes, the mechanism is not what broke init and the passing
+''   shapes prove nothing about the fix.
 ''
-''   Reading it -- each comparison moves ONE variable:
-''     cog0 vs cog0pre      whether starting the worker ahead of the call matters
-''     cog0pre vs count3    COUNT alone
-''     count3 vs worker2    WORKER alone (and when the worker starts)
-''     suite vs launchW1    WORKER, with a launched caller
-''     worker2 vs suite     CALLER and COG 0 together, worker held at 2
-''     suite vs silent      COG 0's activity alone
+''   THE MIMIC USES A RUNTIME PIN FIELD, deliberately. `pf := -1` then pinlow(pf) is the same pin
+''   field the folded constant produced, without depending on the compiler defect -- so the
+''   shape reproduces the mechanism on purpose rather than by accident.
 ''
-''   *** THE TWO CONTROLS ARE WHAT MAKE THE OTHER FIVE READABLE. *** suite must fail and cog0
-''   must pass, in BOTH passes. If either does not, the run is evidence that something else
-''   moved -- discard the interior shapes rather than interpret them.
-''
-''   IDENTITIES ARE MEASURED, NOT ASSUMED. Every report line carries the caller's COGID(), the
-''   worker's cog (the cog that started during the call, or the id start() returned) and the
-''   running-cog mask taken just after the call. A shape whose measured ids differ from the
-''   table above is void for that pass, and its line says so without anyone deducing it.
-''
-''   TWO PASSES, THE SECOND IN REVERSE ORDER. Order was excluded as a verdict-mover in round 73
-''   for two limbs; seven limbs is a new shape, so the order control is built in rather than
-''   assumed. The cold path also changes the stall count (round 73), which the two passes show.
-''
-''   *** silent HAS NO OBSERVER. *** Cog 0 sleeps in WAITATN until the probe cog wakes it, so a
-''   probe that never finishes hangs the run with nothing reported. Init is bounded since
-''   a9647a9, so that is not expected -- but it is why silent runs LAST in the forward pass:
-''   a hang there costs only the second pass.
-''
-''   THE PROBE BODY IS THE SAME ON EVERY SHAPE. It prints one COGSHAPE-CALL line, calls
-''   initCardOnly() once, and records the running-cog mask. Nothing retries. Every reading is
-''   taken afterwards by cog 0, before sd.stop().
-''
-''   THE COG-0 CALLER SHAPES ARE AN INSTRUMENT, NOT A RETURN TO COG-0 TESTING. This project's
-''   testing shape -- tests run on a launched cog, cog 0 observes -- is unchanged. Here the
-''   caller's cog IS the variable under measurement, and a variable is measured by setting it
-''   to both values. When the question is answered this file retires with it.
+''   IDENTITIES ARE MEASURED, NOT ASSUMED, and every value a verdict depends on prints in two
+''   lines (crossing 40 caught this rig emitting a wrong value in one line).
 ''
 ''   HOW TO RUN (from tools/):
 ''
 ''     ./run_test.sh ../diagnostic-tests/SD_init_cog_shape.spin2 -t 180
 ''
-''   GREP KEYS: "COGSHAPE " (identities and verdict) and "COGSITE " (where init failed, and the
-''   reply bytes CMD12 and every CMD0 attempt drew). Both carry pass= and shape=.
+''   GREP KEYS: "COGSHAPE " (identities and verdict) and "COGSITE " (init site and the reply
+''   bytes CMD12 and every CMD0 attempt drew). Both carry pass= and shape=.
 ''
 '' =================================================================================================
 
@@ -93,7 +69,6 @@ CON
     SD_MISO = 58
     SD_SCK  = 61
 
-    ' The tier every failing vehicle shares, minus the two flags already measured flat:
     ' RAW for initCardOnly(), HEALTH for the counters and reply bytes, DEBUG for the stall
     ' registers and the last-command reading.
 #pragma exportdef SD_INCLUDE_RAW
@@ -101,16 +76,19 @@ CON
 #pragma exportdef SD_INCLUDE_DEBUG
 
     ' The shapes, in forward-pass order.
-    #0, SH_SUITE, SH_COG0, SH_COG0_PRE, SH_COUNT3, SH_WORKER2, SH_LAUNCH_W1, SH_SILENT
-    SHAPE_COUNT = 7
+    #0, SH_COG0, SH_SUITE, SH_LAUNCH_W1, SH_SILENT, SH_MIMIC_ALL, SH_MIMIC_MISO
+    SHAPE_COUNT = 6
 
     ' Same stack the regression suites give their body, so the watermark is comparable.
     SUITE_STACK_LONGS = 1024
-    ' A parked cog only runs WAITATN in a loop.
-    PARK_STACK_LONGS  = 64
 
     ' Settle between shapes, after sd.stop() -- the value SD_init_tier_bisect uses.
     BETWEEN_SHAPES_MS = 300
+
+    ' The removed heartbeat's own timing: a 50 ms poll, toggling every 5 polls.
+    MIMIC_POLL_MS   = 50
+    MIMIC_POLLS     = 5
+    MIMIC_TIMEOUT_MS = 30_000
 
 OBJ
     sd    : "micro_sd_fat32_fs"
@@ -118,17 +96,17 @@ OBJ
 
 DAT { labels }
 
-    snSuite     BYTE    "suite", 0
     snCog0      BYTE    "cog0", 0
-    snCog0Pre   BYTE    "cog0pre", 0
-    snCount3    BYTE    "count3", 0
-    snWorker2   BYTE    "worker2", 0
+    snSuite     BYTE    "suite", 0
     snLaunchW1  BYTE    "launchW1", 0
     snSilent    BYTE    "silent", 0
+    snMimicAll  BYTE    "mimicAll", 0
+    snMimicMiso BYTE    "mimicMiso", 0
 
     roCaller    BYTE    "caller", 0
     roObserver  BYTE    "observer", 0
     roWaitatn   BYTE    "waitatn", 0
+    roMimic     BYTE    "mimic", 0
 
     yes         BYTE    "yes", 0
     no          BYTE    "no", 0
@@ -141,8 +119,6 @@ DAT { probe state }
     suite_guard     LONG    0
     suite_done      LONG    0
 
-    park_stack      LONG    0[PARK_STACK_LONGS]
-
     ' Written by the probe body on whichever cog runs it; read by cog 0 afterwards.
     cur_pass        LONG    0
     cur_shape       LONG    0
@@ -154,7 +130,7 @@ DAT { probe state }
 
 
 PUB go() | pass, idx, shape, bContinue
-'' Run all seven shapes forward, then all seven in reverse, then end the session.
+'' Run all six shapes forward, then all six in reverse, then end the session.
 '' A shape whose probe never finished ends the run: the worker would be mid-transaction, and a
 '' further shape would be a reading about that wreck.
 
@@ -181,7 +157,7 @@ PUB go() | pass, idx, shape, bContinue
     debug("END_SESSION")
 
 
-PRI runShape(pass, shape) : bContinue | preWorker, parkCog
+PRI runShape(pass, shape) : bContinue | preWorker
 ' Build one shape, run the probe in it, report, and tear it all down.
 '
 ' @param pass - 1 (forward) or 2 (reverse)
@@ -195,38 +171,29 @@ PRI runShape(pass, shape) : bContinue | preWorker, parkCog
     lim_mask_before := 0
     lim_mask_after := 0
     preWorker := -1
-    parkCog := -1
     bContinue := true
 
     case shape
         SH_COG0:
             probe()
-        SH_COG0_PRE:
-            preWorker := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-            probe()
-        SH_COUNT3:
-            preWorker := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-            parkCog := cogspin(NEWCOG, park(), @park_stack)
-            probe()
-        SH_WORKER2:
-            parkCog := cogspin(NEWCOG, park(), @park_stack)
-            probe()
+        SH_SUITE:
+            bContinue := launchObserved()
         SH_LAUNCH_W1:
             preWorker := sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
             bContinue := launchObserved()
-        SH_SUITE:
-            bContinue := launchObserved()
         SH_SILENT:
             bContinue := launchSilent()
+        SH_MIMIC_ALL:
+            bContinue := launchMimic(-1)
+        SH_MIMIC_MISO:
+            bContinue := launchMimic(SD_MISO)
 
     if bContinue
-        report(pass, shape, preWorker, parkCog)
+        report(pass, shape, preWorker)
     else
         debug("COGSHAPE pass=", udec_(pass), " shape=", zstr_(shapeName(shape)), " PROBE DID NOT FINISH")
 
     sd.stop()
-    if parkCog >= 0
-        cogstop(parkCog)
     waitms(BETWEEN_SHAPES_MS)
 
 
@@ -261,9 +228,8 @@ PRI launchObserved() : bFinished | probeCog
 
 
 PRI launchSilent() : bFinished | probeCog, staleAtn
-' The same launched probe, but cog 0 does NOTHING during init: it sleeps in WAITATN, exactly as
-' it does when it is the caller. No poll loop, no stack scan, no debug output until the probe
-' wakes it.
+' The same launched probe, but cog 0 does NOTHING during init: it sleeps in WAITATN until the
+' probe wakes it.
 '
 ' @local staleAtn - Whatever attention request was already pending; cleared, never used
 
@@ -280,14 +246,41 @@ PRI launchSilent() : bFinished | probeCog, staleAtn
     bFinished := suite_done <> 0
 
 
-PRI park()
-' A parked cog: occupies its cog number and does nothing else.
+PRI launchMimic(pinField) : bFinished | probeCog, started, beat, pf
+' The removed heartbeat, re-created by hand on cog 0 while a launched probe runs init. Same
+' order and timing as observeSuiteCog() had: launch, drive the pins low, toggle them every
+' MIMIC_POLLS polls of MIMIC_POLL_MS, float them when the probe is done.
+'
+' pf is a RUNTIME copy of the pin field on purpose. A constant -1 guarded by a constant `>=`
+' is exactly what the compiler folds wrongly; here nothing is folded, so the shape reproduces
+' the mechanism by intent.
+'
+' @param pinField - -1 for the removed heartbeat's full field (P32..P63), or one pin
 
+    pf := pinField
+    suite_done := 0
+    wake_parent := 0
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    probeCog := cogspin(NEWCOG, probeBody(), @suite_stack)
+    if probeCog < 0
+        debug("COGSHAPE mimic: no cog free for the probe")
+        return false
+    pinlow(pf)
+    started := getms()
+    beat := 0
     repeat
-        waitatn()
+        waitms(MIMIC_POLL_MS)
+        if ++beat >= MIMIC_POLLS
+            beat := 0
+            pintoggle(pf)
+    while suite_done == 0 AND getms() - started < MIMIC_TIMEOUT_MS
+    pinfloat(pf)
+    if suite_done == 0
+        cogstop(probeCog)
+    bFinished := suite_done <> 0
 
 
-PRI report(pass, shape, preWorker, parkCog) | worker, started, role, rxTimeouts, stallSeq, stallOps, sckIn, sckZ, misoZ, probeBits, r1ms, polls, lastOp, cmd12R1, cmd0Tries, cmd0R1s, cmd0Last
+PRI report(pass, shape, preWorker) | worker, started, role, rxTimeouts, stallSeq, stallOps, sckIn, sckZ, misoZ, probeBits, r1ms, polls, lastOp, cmd12R1, cmd0Tries, cmd0R1s, cmd0Last
 ' Two greppable lines per shape, both from cog 0, while the worker is still running.
 
     started := lim_mask_after & !lim_mask_before
@@ -303,12 +296,14 @@ PRI report(pass, shape, preWorker, parkCog) | worker, started, role, rxTimeouts,
             role := @roObserver
         SH_SILENT:
             role := @roWaitatn
+        SH_MIMIC_ALL, SH_MIMIC_MISO:
+            role := @roMimic
         other:
             role := @roCaller
 
     debug("COGSHAPE pass=", udec_(pass), " shape=", zstr_(shapeName(shape)), ...
           " caller=", sdec_(lim_caller), " worker=", sdec_(worker), ...
-          " parked=", sdec_(parkCog), " cogs=", ubin_byte_(lim_mask_after), ...
+          " cogs=", ubin_byte_(lim_mask_after), ...
           " cog0=", zstr_(role), " prestart=", zstr_(preWorker >= 0 ? @yes : @no), ...
           " status=", sdec_(lim_status), " spiHz=", udec_(sd.getSPIFrequency()))
 
@@ -320,11 +315,9 @@ PRI report(pass, shape, preWorker, parkCog) | worker, started, role, rxTimeouts,
     r1ms, polls, lastOp := sd.getCmdR1Diag()
     cmd12R1, cmd0Tries, cmd0R1s, cmd0Last := sd.getInitCmdReplies()
 
-    ' status and caller are printed AGAIN here, on purpose. Crossing 40 caught this rig emitting
-    ' a debug line whose values disagreed with the line before it (status 0, then status 7 from
-    ' the same variable). Every value that decides a verdict now appears in two lines -- caller
-    ' also in COGSHAPE-CALL, printed by a different cog -- so a corrupted print shows up as a
-    ' disagreement instead of as a reading.
+    ' status and caller are printed AGAIN here, on purpose: every value that decides a verdict
+    ' appears in two lines -- caller also in COGSHAPE-CALL, printed by a different cog -- so a
+    ' corrupted print shows up as a disagreement instead of as a reading.
     debug("COGSITE pass=", udec_(pass), " shape=", zstr_(shapeName(shape)), ...
           " caller=", sdec_(lim_caller), " status=", sdec_(lim_status), ...
           " rxTimeouts=", udec_(rxTimeouts), " stallSeq=", uhex_long_(stallSeq), ...
@@ -346,13 +339,12 @@ PRI cogMask() : mask | cogNum
 PRI shapeName(shape) : pName
 
     case shape
-        SH_SUITE:     pName := @snSuite
-        SH_COG0:      pName := @snCog0
-        SH_COG0_PRE:  pName := @snCog0Pre
-        SH_COUNT3:    pName := @snCount3
-        SH_WORKER2:   pName := @snWorker2
-        SH_LAUNCH_W1: pName := @snLaunchW1
-        SH_SILENT:    pName := @snSilent
+        SH_COG0:       pName := @snCog0
+        SH_SUITE:      pName := @snSuite
+        SH_LAUNCH_W1:  pName := @snLaunchW1
+        SH_SILENT:     pName := @snSilent
+        SH_MIMIC_ALL:  pName := @snMimicAll
+        SH_MIMIC_MISO: pName := @snMimicMiso
 
 
 CON { license }

@@ -2,6 +2,12 @@
 
 **2026-09-12 · container-side · zero bench time · supersedes `MOUNT-REGRESSION-BISECT-2026-09-12.md`**
 
+> ⭐ **CURRENT STATE — ROOT CAUSE NAMED (§13).** It is not the driver. The test harness's
+> suite observer ran `pinlow(-1)` on cog 0 — all of P32..P63, including the SD socket's MISO —
+> because pnut-ts v1.55.5 folds the constant guard `HEARTBEAT_PIN >= 0` as unsigned. Proven in
+> the compiled bytecode; crossing 42 confirms it on silicon in both directions. §2-§12 are the
+> investigation that led there and are kept as its record.
+
 That document's suspect ranking rests on one filter — *"spares init, spares writing, hits the
 first data-sector READ"*. **The first clause is false, and the sweep's own transcript says so.**
 Everything ranked by that filter has to be re-ranked.
@@ -364,6 +370,69 @@ diagnostics, so §10.5 becomes a reading.
 caller-cog limb is superseded by this vehicle and it retires then. Its `CONTROL CELL: LEAN +
 initCardOnly must SUCCEED` line predates round 72 and is wrong for the launched limb — do not read it.
 
+## 13 · The root cause — the suite observer drove P32..P63 from cog 0
+
+### 13.1 What crossing 41 measured (run notes SESSION 150, `301aada`)
+
+Status identical in both passes, 14 of 14 shapes: **fail exactly where cog 0 ran
+`observeSuiteCog()` during init** (`suite`, `launchW1`), pass everywhere else — including `worker2`
+(worker on cog 2), `count3` (three cogs) and `silent` (launched caller, cog 0 asleep). ⚠ The brief
+labelled the `worker2 P · launchW1 F` row *"CALLER COG"*; that pair moves four variables, and only
+`suite F · silent P` moves one. Both fired rows read the same way: cog 0's observer.
+
+The new reply latch named the wire state. Failing: CMD12 and all five CMD0 attempts `$00` on the
+first poll, and `initProbe` `$000B_89xx` — MISO still LOW ~2 950 clocks after the recovery flush.
+Passing: `flush_extra` 0, CMD0 `$01` on the first try. **The P2 was reading MISO low.**
+
+### 13.2 The mechanism — found in the compiled bytecode, not inferred
+
+`observeSuiteCog()` gained a heartbeat on 2026-09-04, guarded by `if HEARTBEAT_PIN >= 0` with
+`HEARTBEAT_PIN = -1`. **pnut-ts v1.55.5 folds a constant `>` / `>=` as unsigned**
+(`PNUT-TS-CONSTANT-FOLD-GT-2026-09-12.md`: 96-case truth table, 12 wrong, all `>`/`>=` with a negative
+operand). The guard compiled to `A0 13 03 A0 35` — push TRUE, push -1, `PINLOW` — and the same
+pattern for `PINTOGGLE` and `PINFLOAT`, **present in every suite binary built on 2026-09-12**.
+
+A pin field of `-1` is base 63 plus 31 pins, wrapping within the group: **P32..P63.** So on cog 0,
+for the whole life of every launched-cog suite:
+
+| what cog 0 did | what it produced |
+|---|---|
+| `pinlow` on entry: DIR high, OUT low on every port-B pin | MISO (P58) became an **output driven low** — nothing else holds its OUT high. CMD12 and CMD0 read `$00` (§13.1, §10.5) |
+| `pintoggle` every 250 ms | MISO alternating low and high — the flush saw it release ~60 ms in (`flush_extra` ≈ 2 950); cold and warm runs differ in where init lands in the cycle (§10.1's order-dependent stall count) |
+| DIR held high on MISO from another cog | the driver's `DIRL`/`DIRH` on MISO can no longer reset or restart the receive smart pin — **the receive stalls with SCK's transitions complete** (§5, crossing 39) |
+| `pinfloat` on exit | the next shape after a failure starts clean (crossing 41, §6 of the hand-back) |
+
+It accounts for every standing fact in §10.7: **(a)** only the launched shapes run the observer;
+**(b)** the 09-03 green run had the observer but not the heartbeat, which arrived in `62871fe`, the
+first tree to hang; **(c)** CMD0's first poll reads a driven-low MISO; **(d)** the receiver cannot be
+reset while another cog holds its DIR. And it explains the gate-1 collapse (26 of 29 suites) and
+round 73's one-binary split, since `SD_init_tier_bisect`'s launched limb is observed and its cog-0
+limb is not.
+
+⛔ **The driver is not the cause of the regression.** D-a, D-b and D-c (§7) are still real defects
+that a user can reach, and are fixed on their own terms before the two-card certification.
+
+### 13.3 What else the observer's pins reached — carried, not yet claimed
+
+P62/P63 are the debug serial pair and P56/P57 the LEDs; P57 carries the bench's 100 Ω jumper to SCK.
+Cog 0 held all of them as outputs, toggling at 2 Hz. **S8** (wrong values in debug output, §11.2)
+and the export campaign's symptoms from 2026-09-04 onward (`EXPORT-SYMPTOM-SET-2026-09-07.md`) ran
+under this condition in any vehicle that used `observeSuiteCog()`. ⚠ Symptoms from before 2026-09-04
+(S3 on 08-31, «#167» parked 09-01) cannot be this — the heartbeat did not exist yet. Each is
+re-examined against a heartbeat-free run before anything is concluded.
+
+### 13.4 The fix, and how it is verified
+
+- **Removed, not re-guarded.** The heartbeat is deleted from `isp_rt_utilities`; the observer drives
+  no pin. Rebuilt `SD_RT_mount_tests` and `SD_RT_recovery_tests` contain **zero** instances of the
+  three folded patterns. `check_compiles` green.
+- **Tree sweep:** the three heartbeat guards were the only constant `>`/`>=` with a negative operand
+  in `src/` or `diagnostic-tests/`. The driver has none.
+- **Crossing 42, both directions in one binary:** the observed shapes must now PASS, and a hand-made
+  replica of the removed heartbeat on cog 0 (`mimicAll`, runtime pin field `-1`) must FAIL with the
+  same signature. `mimicMiso` drives MISO alone, to name the pin. Then `SD_RT_mount_tests` must pass.
+- **After that:** D-a/D-b/D-c, then gate 1 on the red Lexar A1 64GB and on the Gigastone 8GB (§8).
+
 ---
 
 ## Revision history
@@ -373,3 +442,9 @@ initCardOnly must SUCCEED` line predates round 72 and is wrong for the launched 
   39 §B — marked in place. §10 and §11 added: the cog-shape record of 09-05/06 that the first draft
   did not read, the 09-03 launched-shape pass at identical driver source, the confounded mailbox-check
   correlation, the unrecorded CMD0 reply, and crossing 40.
+- **2026-09-12, after crossing 40.** §11.1-§11.2 and §12 added: the mailbox check eliminated, the
+  cog-shape split confirmed on today's driver, symptom S8, and the crossing-41 design.
+- **2026-09-12, after crossing 41.** Root cause named in §13 and stated at the top of the document:
+  the suite observer's heartbeat, compiled live by a pnut-ts constant-fold defect, drove P32..P63
+  from cog 0. The crossing-41 brief's *"CALLER COG"* label for the `worker2 P · launchW1 F` row was
+  wrong — that pair moves four variables — and is corrected in §13.1.

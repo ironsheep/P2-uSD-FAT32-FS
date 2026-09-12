@@ -9244,7 +9244,7 @@ stop it).
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-09-12, CROSSING 41. *** THIS IS THE ORDER ***
+# BENCH RUN ORDER — 2026-09-12, CROSSING 41. *** SPENT — RAN as session 150 (301aada): init failed exactly where cog 0 ran the suite observer, 14 of 14, both passes; CMD0 read $00. ***
 
 **PLAN ITEM:** «#188» the mount regression, step (1) — name the proximate cause. Stephen,
 2026-09-12: *"figure out how to get to the root cause of the mount problem. Focus only on the mount
@@ -9345,6 +9345,102 @@ named.
 
 ⛔ **`SD_init_tier_bisect` is not run.** Its caller-cog limb is superseded by B1; its `CONTROL CELL: LEAN +
 initCardOnly must SUCCEED` line predates round 72 and does not apply to the launched limb.
+
+## THE HAND-BACK
+
+One row per run: invocation · UTC start · md5 · result · log. The verbatim lines above, which rows fired,
+and the state left behind (board, card, anything left running and how to stop it).
+
+---
+
+# ⭐ BENCH RUN ORDER — 2026-09-12, CROSSING 42. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#188» the mount regression, step (1) — confirm the proximate cause on silicon, both
+ways, before anything is fixed on top of it. Stephen, 2026-09-12: *"figure out how to get to the root
+cause of the mount problem."*
+
+**ROOT CAUSE:** `DOCs/Analysis/MOUNT-ROOT-CAUSE-2026-09-12.md` §13 — **named, and proven in the compiled
+bytecode; this crossing confirms it on silicon.** `isp_rt_utilities.observeSuiteCog()` carried a heartbeat
+guarded by `if HEARTBEAT_PIN >= 0` with the pin at `-1`. pnut-ts v1.55.5 folds a constant `>=` as
+unsigned (`DOCs/Analysis/PNUT-TS-CONSTANT-FOLD-GT-2026-09-12.md`), so cog 0 ran `pinlow(-1)` — P32..P63,
+the SD socket's MISO included — toggled it every 250 ms and floated it on exit. That is crossing 41's
+14-of-14 split and its `$00` CMD0 replies. **The heartbeat is removed.** It is not the driver.
+
+**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print the crossing-42 commit.
+
+⭐ **TOTAL BOARD TIME: TWO RUNS, UNDER FIVE MINUTES.** No format.
+
+⚠ **POWER-CYCLE THE BOARD FIRST** («#167»).
+
+**CARD:** the violet Gigastone Camera Plus 64GB `$0000_0F14`, seated. Nothing formats. If a different
+card is seated, say so and stop.
+
+---
+
+## A. TWO RUNS
+
+```bash
+cd tools
+# C1 — the fix and its negative control, six shapes, forward then reverse, one binary
+./run_test.sh ../diagnostic-tests/SD_init_cog_shape.spin2 -t 180
+# C2 — the failing suite, now with a heartbeat-free observer
+./run_test.sh ../src/regression-tests/SD_RT_mount_tests.spin2 -t 180
+```
+
+| run | expected md5 (container, pnut-ts v1.55.5) |
+|---|---|
+| C1 | `531ed0c8caec0ff000151fed6d77b405` |
+| C2 | `023e6c88109f99dc13fc4394e9ef0596` |
+
+⛔ md5 each `.bin` before reading its result; a mismatch is a STOP.
+
+**Read, verbatim, into the hand-back:** every `COGSHAPE-CALL`, `COGSHAPE` and `COGSITE` line from C1
+(both passes, twelve shapes) plus `COGSHAPE-BEGIN` / `-END` / `-STOPPED`; C2's totals, and the DIAG block
+of any test that fails.
+
+## Pre-registered outcomes
+
+**⛔ First, self-consistency.** Each `COGSHAPE` / `COGSITE` pair must agree on `caller=` and `status=`, and
+`COGSHAPE-CALL`'s `caller=` must match. A disagreement voids that shape for that pass.
+
+**⛔ Second, the controls — in BOTH passes.** `shape=cog0` must be `status=0`. `shape=mimicAll` must be
+`status=-3`. If either does not hold, **report only the controls** — the other four prove nothing.
+
+**⛔ Third, the identities.**
+
+| shape | caller | worker | cog0 | prestart |
+|---|---|---|---|---|
+| cog0 | 0 | 1 | caller | no |
+| suite | 1 | 2 | observer | no |
+| launchW1 | 2 | 1 | observer | yes |
+| silent | 1 | 2 | waitatn | no |
+| mimicAll | 1 | 2 | mimic | no |
+| mimicMiso | 1 | 2 | mimic | no |
+
+**Then name which rows fired** (`P` = `status=0`, `F` = `status=-3`):
+
+| reading | verdict |
+|---|---|
+| suite **P** and launchW1 **P**, both passes | ⭐⭐⭐ **the fix is confirmed** — the observer no longer breaks init |
+| mimicAll **F**, with `cmd0R1s=$0000_0000` | ⭐⭐⭐ **the mechanism is reproduced on purpose** — root cause confirmed both ways |
+| mimicMiso **F** | ⭐ MISO is the pin that matters |
+| mimicMiso **P** while mimicAll **F** | another pin in P32..P63 matters (CS, MOSI, SCK, or the P57 jumper) — report both COGSITE lines |
+| suite or launchW1 **F** | ⛔ the fix is incomplete — report their COGSITE lines and stop |
+| mimicAll **P** | ⛔ the mechanism did NOT reproduce — the observed shapes passed for some other reason. Report and stop |
+| silent or cog0 **F** | ⛔ something else moved — report and stop |
+
+**C2 — `SD_RT_mount_tests`:** expected **48 tests, 48 pass, 0 fail**. Any failure: quote its test number and
+DIAG block. Also report whether any `Value:` or other print ran away (§11.2, S8), and whether any line's
+values disagree with a neighbour.
+
+---
+
+## WHAT IS NOT IN THIS CROSSING, AND WHY
+
+⛔ **No driver fix yet.** D-a, D-b and D-c are next, container-side, once this crossing confirms the cause;
+then gate 1 on the red Lexar A1 64GB and the Gigastone 8GB (§8 of the analysis).
+
+⛔ **No format, no gate 1, no tier-bisect.**
 
 ## THE HAND-BACK
 
