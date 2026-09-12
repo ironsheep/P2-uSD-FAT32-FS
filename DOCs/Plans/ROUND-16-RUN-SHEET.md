@@ -9353,7 +9353,7 @@ and the state left behind (board, card, anything left running and how to stop it
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-09-12, CROSSING 42. *** THIS IS THE ORDER ***
+# BENCH RUN ORDER — 2026-09-12, CROSSING 42. *** SPENT — RAN as session 150 (6a62fca): the fix and the mimic both fired in both passes; mount_tests mounted, then hung after test #15 with the «#167» signature. ***
 
 **PLAN ITEM:** «#188» the mount regression, step (1) — confirm the proximate cause on silicon, both
 ways, before anything is fixed on top of it. Stephen, 2026-09-12: *"figure out how to get to the root
@@ -9446,3 +9446,84 @@ then gate 1 on the red Lexar A1 64GB and the Gigastone 8GB (§8 of the analysis)
 
 One row per run: invocation · UTC start · md5 · result · log. The verbatim lines above, which rows fired,
 and the state left behind (board, card, anything left running and how to stop it).
+
+---
+
+# ⭐ BENCH RUN ORDER — 2026-09-12, CROSSING 43. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#188» the mount regression — the precondition for step (3). The mount fix is confirmed on
+silicon (crossing 42), but the two-card certification cannot pass while `SD_RT_mount_tests` hangs after test
+#15. This crossing decides whether that hang belongs to this build or to the parked «#167» artifact.
+
+**ROOT CAUSE:** `DOCs/Analysis/MOUNT-ROOT-CAUSE-2026-09-12.md` §13 (named, confirmed both ways) and §14 (the
+new hang — ⚠ **NOT named; this crossing is measurement**). Crossing 42 C2: mount 0, tests 1-15 pass, then test
+#16's heading stopped at `* Test #`, one `0` arrived **98.17 s** later, and cog 0's observer went silent —
+«#167»'s signature (98.158-98.175 s per character, chip-wide). «#167»'s rule is *only the first run after a
+power cycle is trustworthy*, and C2 was the third. Its re-entry condition is *a suite failure that cannot be
+explained by the one-good-run-per-cycle rule*. **The product of this crossing is whether the hang survives
+being the FIRST run after a cycle.**
+
+**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print `8771442` — **unchanged; these are
+crossing 42's binaries exactly.** The driver fixes D-a/D-b/D-c are held container-side on purpose.
+
+⭐ **TOTAL BOARD TIME: TWO RUNS — under a minute each if they pass, up to five minutes each if they stall.**
+
+⚠ **POWER-CYCLE THE BOARD FIRST.**
+
+⛔⛔ **E1 MUST BE THE FIRST PROGRAM DOWNLOADED AFTER THE CYCLE. Nothing before it — no identify, no probe.**
+That is the variable. The card has not changed since crossing 42's identify (22:45:31Z) and nothing here
+formats. If the rig-state gap rule wants a re-identify, run it **after E2**, never before E1.
+
+**CARD:** the violet Gigastone Camera Plus 64GB `$0000_0F14`, seated. ⭐ **Tests #38-#42 write deliberate
+corruption to the card and restore it, and that is authorized** — Stephen's 2026-09-12 grant covers
+formatting every catalog card except the unmarked `$0000_0E2F`, and this is the card crossings 39-42 ran on.
+
+---
+
+## A. TWO RUNS, BACK TO BACK
+
+```bash
+cd tools
+# E1 — the FIRST program after the power cycle
+./run_test.sh ../src/regression-tests/SD_RT_mount_tests.spin2 -t 300
+# E2 — the same, immediately, no cycle
+./run_test.sh ../src/regression-tests/SD_RT_mount_tests.spin2 -t 300
+```
+
+| run | expected md5 |
+|---|---|
+| E1, E2 | `023e6c88109f99dc13fc4394e9ef0596` (crossing 42 C2's) |
+
+⛔ md5 each `.bin` first; a mismatch is a STOP.
+
+⭐ **`-t 300` is deliberate.** If a run stalls, 300 s lets two or three characters arrive, and **the interval
+between them is the measurement** — «#167» recorded 98.158-98.175 s.
+
+**Read, verbatim, into the hand-back, for EACH run:** the totals if printed. If it stalls: the last 20 lines
+before the stall with timestamps, **every** line that arrives after it with timestamps, and the observer's last
+`SUITE STACK: t=` line.
+
+## Pre-registered outcomes
+
+| E1 | E2 | verdict |
+|---|---|---|
+| **stalls** (anywhere) | — (still run it) | ⭐⭐ **the hang survives a fresh cycle.** The one-good-run rule cannot explain it, so «#167»'s re-entry condition is met and it is this build's to name. Report the test and the stall line |
+| 48 tests, 0 fail | **stalls** | ⭐ matches «#167»'s one-good-run rule; this build is not implicated |
+| 48/48 | 48/48 | C2's hang did not reproduce — a rate finding. Report it plainly |
+| fails without stalling | — | report the failing test and its DIAG block |
+| characters arrive during a stall | — | report the interval between consecutive ones to the millisecond |
+
+`DIAG: stall1 sckIn=4_294_967_295` is the suite printing a `-1` sentinel unsigned — known, not a finding.
+
+---
+
+## WHAT IS NOT IN THIS CROSSING, AND WHY
+
+⛔ **No driver fixes, no rebuild.** Crossing 42's binary, so the only variable is the run's position after the cycle.
+
+⛔ **No identify before E1, no gate 1, no format, no second cycle between E1 and E2.**
+
+## THE HAND-BACK
+
+One row per run: invocation · UTC start · md5 · result · log. The verbatim lines above, which rows fired, and the
+state left behind — including whether the P2 was left running a stalled program.

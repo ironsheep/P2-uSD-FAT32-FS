@@ -5,8 +5,10 @@
 > ⭐ **CURRENT STATE — ROOT CAUSE NAMED (§13).** It is not the driver. The test harness's
 > suite observer ran `pinlow(-1)` on cog 0 — all of P32..P63, including the SD socket's MISO —
 > because pnut-ts v1.55.5 folds the constant guard `HEARTBEAT_PIN >= 0` as unsigned. Proven in
-> the compiled bytecode; crossing 42 confirms it on silicon in both directions. §2-§12 are the
-> investigation that led there and are kept as its record.
+> the compiled bytecode and **confirmed on silicon in both directions by crossing 42** (§13.5).
+> ⚠ With mount working, `SD_RT_mount_tests` reaches a hang after test #15 that carries «#167»'s
+> signature (§14) — not named yet, and it blocks the two-card certification. §2-§12 are the
+> investigation that led to §13 and are kept as its record.
 
 That document's suspect ranking rests on one filter — *"spares init, spares writing, hits the
 first data-sector READ"*. **The first clause is false, and the sweep's own transcript says so.**
@@ -174,8 +176,16 @@ Each is real, each is reachable by a user, and each is fixed regardless of the r
 
 **D-a · An expiry that impersonates data.** `:10422-10428` — the expiry path does `DIRL _miso`,
 then falls through to `.rxdone` and `RDPIN raw_result, _miso`, **reading the pin it has just
-disabled**, and returns it as `rxByte` with no marker. Every caller reads a byte. Returning `$FF`
-(idle) would let each caller's own deadline expire and report `E_TIMEOUT` honestly.
+disabled**, and returns it as `rxByte` with no marker. Every caller reads a byte.
+
+⛔ **No in-range value is safe to return instead** — a survey of every call site, 2026-09-12, after §13:
+`$FF` is exactly what `waitBusyComplete` waits for, so a stalled receive would read as *"write
+finished"*; `$00` has bit 7 clear, so every R1 poll (`cmdWithCRC`, the CMD13 transaction, the register
+fetch) would accept it as a clean reply to a command that never answered. The fix returns
+`RX_EXPIRED = -1`, outside 0..255, which every waiting caller treats as "no byte yet"; the few that end a
+wait on "anything but `$FF`" exclude it by name. `sp_transfer_32` has no spare value, so it reports
+expiry as a second result, and `cmdWithCRC` turns an expired CMD8/CMD58 tail into a timeout rather
+than an OCR of 0.
 
 **D-b · A bound tighter than the deadline it serves.** `RX_POLL_LIMIT` ≈ 69 ms sits underneath
 `card_read_timeout_ms` = 100 ms. The outer loop is written to poll the full 100 ms the spec allows
@@ -433,6 +443,62 @@ re-examined against a heartbeat-free run before anything is concluded.
   same signature. `mimicMiso` drives MISO alone, to name the pin. Then `SD_RT_mount_tests` must pass.
 - **After that:** D-a/D-b/D-c, then gate 1 on the red Lexar A1 64GB and on the Gigastone 8GB (§8).
 
+### 13.5 Confirmed on silicon, both ways — crossing 42 (run notes SESSION 150 CROSSING 42, `6a62fca`)
+
+Every md5 matched; controls, self-consistency and all 12 identities held; status identical in both passes.
+
+| shape | status | CMD0 replies | reading |
+|---|---|---|---|
+| `suite`, `launchW1` (observer, heartbeat removed) | **0** | `$01` on the first try | ⭐ **the fix** — the observer no longer breaks init |
+| `mimicAll` (the old heartbeat by hand, P32..P63) | **-3** | `$0000_0000`, five tries | ⭐ **the mechanism reproduced on purpose**, crossing 41's signature exactly |
+| `mimicMiso` (the same, on MISO alone) | **-8** | no R1 in 42 091 polls, `$FF` | MISO alone breaks init, **with a different signature** |
+| `cog0`, `silent` | 0 | `$01` | controls |
+
+⚠ **What `mimicMiso` does and does not say.** Driving MISO alone is enough to break init, but it yields
+`E_NO_CARD` with no reply rather than `-3` with `$00` replies — so the exact crossing-41 signature needs
+more of the field than MISO. Which other pins take part is **not established**, and it does not change
+the root cause: the removed heartbeat drove all of them.
+
+`SD_RT_mount_tests` then **mounted** (`mount(): 0`, CRC match 3, 25 MHz) and passed tests 1-15.
+
+## 14 · A new failure, reachable now that mount works — the suite hangs after test #15
+
+### 14.1 What was measured (crossing 42 C2, `SD_RT_mount_tests_260912-164940.log`, read directly)
+
+- Test #14's `freeSpace()` took 10.4 s — normal for a 59 GB volume (the green 09-03 run took 10.1 s).
+- Test #15 `unmount(): 0 -> pass` at 16:46:52.336.
+- At 16:46:52.403 cog 1 printed `* Test #` and **the line stopped there**. Test #16's heading is printed
+  by `startTest()` *before* its only driver call (`freeSpace()` on an unmounted driver), so the stall
+  began inside a debug print, not inside the driver.
+- One bare `0` arrived at 16:48:30.572 — **98.17 s later** — then nothing until the 180 s timeout.
+- **Cog 0's observer went silent too**: its 5-second `SUITE STACK` line never printed again, and it makes
+  no driver calls.
+
+### 14.2 Why this is «#167»'s signature, and why that is not yet a conclusion
+
+«#167» (parked 2026-09-01 by Stephen) recorded a chip-wide slowdown in which the P2 emits **one character
+every 98.158-98.175 s**, across unrelated cogs, cured by a power cycle — with the practical rule *only the
+first run after a cycle is trustworthy* and the re-entry condition *a suite failure that cannot be
+explained by the one-good-run-per-cycle rule*. C2 was the **third** program after its cycle (identify,
+C1, C2), so that rule can still explain it. ⛔ Nothing about this build is concluded from the match.
+
+⚠ **One candidate mechanism was checked and does not survive, recorded so it is not retried.**
+98.17 s is 8 × 2³² sysclks at 350 MHz, which invites "a bit-timing wait missed its deadline and waited for
+the 32-bit counter to wrap". P2KB `p2kbPasm2Waitct1`: the CT event is set when the counter has *passed*
+the target (MSB of CT − CT1 is 0), so a missed deadline fires at once rather than after a wrap. The
+2³²-hub-slot fit was already rejected in «#167». Neither is raised.
+
+`DIAG: stall1 sckIn=4_294_967_295` beside `sckZ=$FFFF_FFFF` is not corruption: the suite prints the `-1`
+"not captured" sentinel with `udec_`. A test-print defect, fixed with the D-a/D-b/D-c batch.
+
+### 14.3 Crossing 43 — does the hang survive being the first run after a cycle?
+
+The same binary as C2 (md5 `023e6c88…`), as the **first program downloaded after a power cycle**, then
+once more immediately. First run hangs → the cycle rule cannot explain it, «#167»'s re-entry condition
+is met, and it is this build's problem to name. Only the second hangs → it matches «#167», and this build
+is not implicated. `-t 300` lets a stall emit two or three characters, whose spacing is the measurement.
+The D-a/D-b/D-c fixes are held container-side until it reports, so the comparison is exact.
+
 ---
 
 ## Revision history
@@ -448,3 +514,8 @@ re-examined against a heartbeat-free run before anything is concluded.
   the suite observer's heartbeat, compiled live by a pnut-ts constant-fold defect, drove P32..P63
   from cog 0. The crossing-41 brief's *"CALLER COG"* label for the `worker2 P · launchW1 F` row was
   wrong — that pair moves four variables — and is corrected in §13.1.
+- **2026-09-12, after crossing 42.** §13.5 added: the fix and the hand-made mechanism both confirmed on
+  silicon in both passes; MISO alone breaks init with a different signature. §14 added: with mount
+  working, the suite hangs after test #15 with «#167»'s signature — not named — and crossing 43's design.
+  §7 D-a corrected in place: returning `$FF` on an expired receive was recorded as safe; a survey of every
+  call site showed it would report a stalled write as finished.
