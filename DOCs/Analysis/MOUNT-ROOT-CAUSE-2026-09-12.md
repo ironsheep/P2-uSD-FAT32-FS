@@ -112,15 +112,25 @@ not a side-effect of the failure — they ARE the 662 ms.**
 
 ⛔ **A stall cannot be the card.** `p2kbArchSmartPin11101SyncSerialReceive`: SYNC_RX raises IN when
 the configured count of **B-input clock edges** has arrived; the A-input data is merely sampled. A
-card that is not ready leaves MISO at the pull-up **and IN still rises on schedule**. So
-`rxTimeouts` counts transfers in which **SCK did not deliver its edges** — a clock-side fault. The
-card is exonerated by mechanism, not merely by the absence of evidence against it.
+card that is not ready leaves MISO idle **and IN still rises on schedule**. The card is exonerated
+by mechanism, not merely by the absence of evidence against it.
 
-The transfer is `sp_transfer_8` (`:10338`). Its clock is one instruction: `WYPIN #16, _sck`. **It
-never sets SCK's DIR** — it inherits an SCK that `applySPISpeed()` enabled with `pinl(sck)` (DRVL,
-`:10195`). `initSPIPins()` deliberately leaves SCK disabled (`:10100`, *"awaiting applySPISpeed"*).
+⛔ **And it is not the clock generator either — measured, crossing 39.** At the first stall the
+driver reads SCK's own IN flag before tearing anything down: **`stall1 sckIn=1` in all four runs.**
+`p2kbArchSmartPin00101TransitionOutput`: IN is raised when the Y transitions complete, and
+`initSPIPins()` resets the SCK smart pin immediately before transfer 1, so for the first stall the
+reading is not stale. **SCK's 16 transitions finished, and MISO's receiver still did not report a
+byte.** The fault is on the P2's receive side of the transfer.
 
-## 6 · The leading candidate, stated as a candidate
+The transfer is `sp_transfer_8` (`:10338`). Its clock is one instruction: `WYPIN #16, _sck`. It
+never sets SCK's DIR — it inherits an SCK that `applySPISpeed()` enabled with `pinl(sck)` (DRVL).
+The receiver is re-armed on every call with `WXPIN #$27` · `AKPIN` · `DIRH` on MISO.
+
+## 6 · The candidate this section carried — ELIMINATED by crossing 39
+
+⛔ **Worker-cog debug participation is not the cause.** Crossing 39 §B built the suite with the
+worker outside `DEBUG_COGS` (a different binary, md5 verified) and it failed identically:
+`rxTimeouts=4`, 25 of 48. The reasoning below is kept because it is why the run was made.
 
 ⭐ **The worker cog is debug-enabled, and nobody chose that.**
 
@@ -207,3 +217,106 @@ Format authority for both: Stephen's 2026-09-12 grant covering every catalog car
 - `p2kbArchDebugInterrupt`, `p2kbArchSmartPin11101SyncSerialReceive`, `p2kbPasm2Djnz` via `p2kb_get`.
 - Commit dates from `git log` (UTC) reconciled against bench log timestamps (MDT, UTC-6).
 - Nothing reverted, no checkout, no mixed tree, no bench time.
+
+## 10 · After crossing 39 — what the whole record says, including the part §2-§6 never read
+
+### 10.1 ⛔ This document was written without the cog-shape evidence of 2026-09-05/06
+
+`DOCs/Analysis/MOUNT-BLOCKER-COG-DEPENDENCE.md` and run-notes rounds 71-73 hold the strongest
+measurement this campaign has made on this failure, and §2-§6 above do not cite them. **That
+document is live evidence and is NOT superseded by this one.** What it measured:
+
+| | |
+|---|---|
+| **one binary, one invocation** (round 73) | `callerCog=launched` → `-3`, every time · `callerCog=cog0` → `0`, `spiHz=25_000_000`, every time |
+| order (`-D COG0_FIRST`) | does not move the verdict — only the stall count |
+| ⭐ **warm launched limb** | `-3` with **`rxTimeouts=0`**, twice — **the four stalls are not necessary for the `-3`**; they belong to the cold path |
+| flag tier, entry point | flat in both cog shapes (rounds 71-72) |
+| `-3` producer | three sites inside `initCard()`; the `TIERSITE` line built to separate them was **never captured** |
+
+### 10.2 ⭐ Four variables move together between the two shapes, not three
+
+The 09-06 document named caller cog id, worker cog id (`cogspin(NEWCOG, fs_worker(), ...)`) and cog
+count. **The fourth is what cog 0 is doing while the worker runs `initCard()`:** in the cog-0 shape
+cog 0 *is* the caller and sleeps in `WAITATN`; in the launched shape it runs
+`isp_rt_utilities.observeSuiteCog()` — a `waitms` poll loop that emits debug lines at t=0 and every
+5 s. No run has separated any of the four.
+
+### 10.3 ⭐⭐ The launched shape was NOT sufficient on 2026-09-03, with identical driver source
+
+- `tools/logs/SD_RT_mount_tests_260903-141453.log` — the test body is **`Cog1`** (launched), card
+  `$0000_0F14`, **48 pass / 0 fail**, mount 216 ms. Suites have run on a launched cog since `eee9d93`
+  (2026-08-30).
+- Round 60, the first hang, ran driver `96345a7`. **`git diff 96345a7 8c8b30d -- src/micro_sd_fat32_fs.spin2`
+  is empty.** The driver that first failed is the driver that had just passed.
+- What changed in `src/` between them: `e74853b` added `SD_INCLUDE_MAILBOX_CHECK` and
+  `registerMailboxWatch()` to 27 suites; `isp_rt_utilities` gained a heartbeat compiled **disabled**
+  (`HEARTBEAT_PIN = -1`) and one `MAILBOX: NOT ARMED` debug line; fatchain and recovery suites.
+  `tools/run_test.sh` did not change.
+
+So a mechanism has to explain **both** a runtime axis inside one binary (10.1) **and** a build axis
+at fixed driver source (10.3). Neither alone is the whole account.
+
+### 10.4 The `SD_INCLUDE_MAILBOX_CHECK` correlation — real, and confounded
+
+Every failing `SD_RT` suite exports it; the only one that does not (fifo, cardless) passed; the four
+utilities that init the same card fine do not. ⛔ **But every suite calls the driver from a launched
+cog and every utility calls it from cog 0**, so the correlation cannot separate the flag from 10.1.
+Round 72's `TIER_LEAN` launched limb (no flag) failed and round 73's `TIER_SUITE` cog-0 limb (flag)
+passed — on driver `6825c18`, not today's. **Nobody has built the failing suite without the flag.**
+Crossing 40 §A does.
+
+### 10.5 ⭐ The failing command is CMD0, and the byte it got back was never recorded
+
+Crossing 39, all four runs: `lastCmd op=0 r1_ms=0 polls=1`, `initProbe` bit 1 set, `flush_extra`
+2 180 (`$0008_8402`). The CMD0 frame was sent (the R1 poll loop ran; the forged-R1 path exists only
+under `SD_INCLUDE_TEST_HOOKS`, which the suite does not export), a reply with bit 7 clear arrived on
+the **first** poll, and it was not `$01` — on every one of the five attempts, because the loop quits
+only on `R1_IN_IDLE`. **This is site A.** ⛔ The driver latches no CMD0 reply byte, so the one value
+that says what the card thinks it is doing has never been observed.
+
+### 10.6 Eliminated by reading, 2026-09-12
+
+- **The caller cog drives no SD pin.** `start()` and `mount()`/`initCardOnly()` on the caller do
+  `LOCKNEW`, `cogspin` and `send_command` only, so per-cog OUT/DIR ORing cannot make the caller's
+  identity matter.
+- **The observer touches no pin.** Its tick is hub reads and debug output.
+- **No `SD_INCLUDE_MAILBOX_CHECK` code runs inside `initCard()`.** Of its 14 blocks, the only one on
+  the worker before init is `mb_worker_seq := mb_seq`, one hub copy. What the flag does change is
+  image layout: 13 DAT longs and a byte inserted at `:1218`, one local in `send_command`.
+- Spin2 locals are zeroed on entry (`p2kbSpin2MethodDefinition`), so `bForged` in `cmdWithCRC` is a
+  real `FALSE` in builds without `TEST_HOOKS`.
+
+### 10.7 Standing — the proximate cause is NOT named
+
+Any mechanism must account for all four: **(a)** one binary, cog-0 caller passes and launched caller
+fails; **(b)** the launched shape passed on 09-03 with identical driver source; **(c)** CMD0 answered
+on its first poll, not idle, five times; **(d)** four cold receive stalls with SCK's transitions
+complete. D-a, D-b and D-c (§7) remain held.
+
+## 11 · Crossing 40 — what it decides
+
+Four runs, one card (violet Gigastone 64GB `$0000_0F14`, already seated), nothing formatted.
+
+| run | build | md5 (container, pnut-ts v1.55.5) | decides |
+|---|---|---|---|
+| A1 | `SD_RT_mount_tests` | `30673f19285d32500fdbf3697372176a` | control — **byte-identical to crossing 39's bench-built A1/A2/B1**, so the two compilers agree |
+| A2 | `SD_RT_mount_tests -D MT_NO_MAILBOX_CHECK` | `d57f516704845c317259c9941cdbc1a3` | 10.4 on the failing suite itself |
+| A3 | `SD_init_tier_bisect -D TIER_LEAN` | `41fbe0495a6dc9a56b557e9c52c0007b` | whether round 73's cog-shape split still holds on today's driver |
+| A4 | `SD_init_tier_bisect -D TIER_SUITE -D ENTRY_MOUNT` | `27ee06400ba4fb7bfb1f0db3dc65aaec` | the flag present with a cog-0 caller; first `TIERSITE` capture |
+
+⭐ **The next crossing is already designed and does not wait on this one's verdict to be built:** one
+binary that runs the four variables of 10.2 one at a time (worker forced to cog 2 under a cog-0
+caller; worker held at cog 1 under a launched caller; a third cog parked; cog 0 silent instead of
+observing), plus a HEALTH-tier latch of every init command's reply byte so 10.5 is observed rather
+than inferred.
+
+---
+
+## Revision history
+
+- **2026-09-12, after crossing 39.** §5 said the stall was *"clock-side by mechanism"*; crossing 39
+  read `sckIn=1` and it is receive-side — corrected in place. §6's candidate eliminated by crossing
+  39 §B — marked in place. §10 and §11 added: the cog-shape record of 09-05/06 that the first draft
+  did not read, the 09-03 launched-shape pass at identical driver source, the confounded mailbox-check
+  correlation, the unrecorded CMD0 reply, and crossing 40.

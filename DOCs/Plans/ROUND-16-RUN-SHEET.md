@@ -8986,7 +8986,7 @@ the pass/fail is what decides the verdict.
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-09-12, CROSSING 39. *** THIS IS THE ORDER ***
+# BENCH RUN ORDER — 2026-09-12, CROSSING 39. *** SPENT — RAN as session 149 (6fe3820): the signature reproduced 4 for 4 (21 for 21); format-proximity and worker debug participation both ELIMINATED. ***
 
 **PLAN ITEM:** the mount regression. Stephen, 2026-09-12: *"figure out how to get to the root
 cause of the mount problem. Focus only on the mount problem."* ⛔ «#182» section B is DEFERRED,
@@ -9143,3 +9143,101 @@ three things at once would forfeit that.
 
 ⛔ **`a9647a9` IS NOT REVERTED.** It fixed a real wedge — crossing 11's mount hang, 2 for 2.
 It converted a hang into a wrong answer; it did not create the underlying condition.
+
+---
+
+# ⭐ BENCH RUN ORDER — 2026-09-12, CROSSING 40. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#188» the mount regression, step (1) — name the proximate cause. Stephen,
+2026-09-12: *"figure out how to get to the root cause of the mount problem. Focus only on the mount
+problem."* ⛔ «#182» section B stays DEFERRED.
+
+**ROOT CAUSE:** `DOCs/Analysis/MOUNT-ROOT-CAUSE-2026-09-12.md` §10 — ⚠ **NOT named, and this crossing
+does not claim to name it.** What is established: the failing command is CMD0, answered on its first
+poll with a non-idle reply (§10.5); in ONE binary a cog-0 caller passes and a launched caller fails
+(round 73, §10.1); and the launched shape PASSED on 2026-09-03 with byte-identical driver source
+(§10.3). This crossing is measurement: its product is whether `SD_INCLUDE_MAILBOX_CHECK` participates,
+measured on the failing suite itself, and whether the cog-shape split still holds on today's driver.
+
+**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print the crossing-40 commit.
+
+⭐ **TOTAL BOARD TIME: FOUR RUNS, ABOUT FIVE MINUTES.** No format, no gate 1, no sweep.
+
+⚠ **POWER-CYCLE THE BOARD FIRST** and treat the first run after it as the trustworthy one («#167»).
+
+**CARD:** the violet Gigastone Camera Plus 64GB `$0000_0F14`, **already seated** from crossing 39.
+Nothing in this crossing formats, so no PSN gate applies — but if a different card is seated, say so
+and stop. ⛔ Never the unmarked twin `$0000_0E2F` for anything that formats (nothing here does).
+
+---
+
+## A. FOUR RUNS, IN THIS ORDER, NO CYCLE BETWEEN THEM
+
+```bash
+cd tools
+# A1 — control. Byte-identical to crossing 39's A1/A2/B1 build.
+./run_test.sh ../src/regression-tests/SD_RT_mount_tests.spin2
+# A2 — the suite WITHOUT SD_INCLUDE_MAILBOX_CHECK, nothing else changed
+./run_test.sh ../src/regression-tests/SD_RT_mount_tests.spin2 -D MT_NO_MAILBOX_CHECK
+# A3 — one binary, both caller shapes, flag ABSENT
+./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_LEAN -t 120
+# A4 — one binary, both caller shapes, flag PRESENT
+./run_test.sh ../diagnostic-tests/SD_init_tier_bisect.spin2 -D TIER_SUITE -D ENTRY_MOUNT -t 120
+```
+
+⛔ **md5 EVERY `.bin` BEFORE READING ITS RESULT.** The container built these with pnut-ts v1.55.5, and
+A1 came out byte-identical to your crossing-39 build — so the two compilers agree, and **a mismatch
+here is a STOP: report it, do not interpret that run.**
+
+| run | expected md5 |
+|---|---|
+| A1 | `30673f19285d32500fdbf3697372176a` |
+| A2 | `d57f516704845c317259c9941cdbc1a3` |
+| A3 | `41fbe0495a6dc9a56b557e9c52c0007b` |
+| A4 | `27ee06400ba4fb7bfb1f0db3dc65aaec` |
+
+**Read, verbatim, into the hand-back:**
+- A1 and A2: the whole `DIAG:` block, the `mount(): ` line of test #12, and the pass/fail totals.
+  In A2 the monitor should print `MAILBOX: NOT ARMED` rather than a `MAILBOX: idle` line — that is the
+  arm's own evidence that it took effect.
+- A3 and A4: **every `TIERBISECT` and `TIERSITE` line, both limbs.** ⭐ `TIERSITE` has never been
+  captured; it is the reason A3/A4 are here as much as the cog shape is.
+
+## Pre-registered outcomes — name which rows fired
+
+**A1 against A2 — does the flag participate?**
+
+| A1 | A2 | verdict |
+|---|---|---|
+| fails, `rxTimeouts=4` | fails alike | ⭐ **`SD_INCLUDE_MAILBOX_CHECK` ELIMINATED** on the failing suite; the correlation was the cog-shape confound |
+| fails | **passes 48/48** | ⭐⭐ **the flag participates on today's driver** — report it plainly; A3/A4 still run |
+| fails | fails differently (other `rxTimeouts`, other `lastCmd op`) | partial — report both blocks, claim nothing |
+| passes | — | the prior does not hold this session. ⛔ STOP after A1 and hand back |
+
+**A3 and A4 — does the cog-shape split still hold?**
+
+| reading | verdict |
+|---|---|
+| in BOTH, `callerCog=launched` → `status=-3`, `callerCog=cog0` → `status=0` | round 73 holds on today's driver, with and without the flag. The next crossing separates the four variables of §10.2 |
+| in A3, **both** limbs `-3` | ⭐ the cog-0 success no longer holds on today's driver — the shape axis moved since 09-05. Report and stop |
+| in A3, **both** limbs `0` | the vehicle does not reproduce today. Report and stop |
+| launched limb times out and the cog-0 limb is REFUSED | by design — report the observer's lines, claim nothing about cog 0 |
+| any `TIERSITE` on a failing limb shows `lastCmdOp=` other than `0` | ⭐ that limb failed at a different site than crossing 39's suite — name the opcode |
+
+---
+
+## WHAT IS NOT IN THIS CROSSING, AND WHY
+
+⛔ **No fix, no revert.** D-a, D-b and D-c (§7 of the analysis) are still held until the proximate
+cause is named, and `a9647a9` is not reverted.
+
+⛔ **No format and no gate 1.** Every run is one suite or one probe, on the card already seated.
+
+⛔ **Do not build a cog-shape grid of your own if A3 surprises you.** The four-variable vehicle is being
+built container-side while this runs; report and hand back.
+
+## THE HAND-BACK
+
+One table row per run: invocation · UTC start · md5 · result · log name. Then the verbatim blocks
+above, which rows fired, and the state left behind (board, card, anything left running and how to
+stop it).

@@ -28,9 +28,12 @@ CON
 ' STACK / MAILBOX lines) and cog 1 runs the test body -- silencing either would destroy
 ' the transcript this arm is read from. Cog 2 is the driver's worker, and it is the only
 ' cog this removes from debug participation.
-' ⚠ THE COG-2 ASSUMPTION IS SELF-EVIDENCING, NOT ASSUMED BLIND: every transcript carries
-' the worker's own "CogN INIT" line, so a run in which the worker is not cog 2 says so in
-' its own log and the arm is void for that run. Check it before reading the result.
+' ⚠ THE WORKER'S COG NUMBER DOES NOT MATTER TO THIS ARM, AND ITS LOG CANNOT SHOW IT. A cog
+' outside DEBUG_COGS takes no debug interrupt, so the worker's own "CogN INIT" line is the
+' very line this mask removes -- the transcript of this arm can never name the worker's
+' cog. It does not need to: cogs 0 and 1 are occupied by the monitor and the test body
+' before the driver starts, so the worker lands on cog 2 or higher, and every cog from 2
+' up is outside this mask whichever one it is.
     DEBUG_COGS      = %0000_0011
 #endif
 
@@ -96,7 +99,16 @@ CON
 ' SD_INCLUDE_ALL does NOT imply this, for the same reason it does not imply STACK_CHECK: the
 ' stamp is a hub write inside the timed path, and the characterization instruments must not
 ' be measuring it. A regression suite is not a characterization instrument.
+'
+' -D MT_NO_MAILBOX_CHECK builds this suite WITHOUT it, and changes nothing else: the export
+' below and the watch registration in go() are the only two uses in this file. It exists
+' for crossing 40 section A, which asks whether this flag participates in the mount failure
+' -- the flag entered every failing suite in e74853b, between the last green sweep and the
+' first failed mount. A -D is visible to #ifdef here; an exportdef is not, which is why the
+' arm keys on MT_NO_MAILBOX_CHECK and not on SD_INCLUDE_MAILBOX_CHECK.
+#ifndef MT_NO_MAILBOX_CHECK
 #pragma exportdef SD_INCLUDE_MAILBOX_CHECK
+#endif
 
 OBJ
     sd    : "micro_sd_fat32_fs"
@@ -141,7 +153,9 @@ PUB go() | suiteCog
 '' Emitted from the body it would end the harness capture before the stack was read.
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+#ifndef MT_NO_MAILBOX_CHECK
     utils.registerMailboxWatch(sd.mailboxWatchPtr())
+#endif
     suiteCog := cogspin(NEWCOG, runSuiteBody(), @suite_stack)
     utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS)
 
