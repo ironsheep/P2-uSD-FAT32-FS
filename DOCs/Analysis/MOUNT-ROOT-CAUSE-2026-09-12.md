@@ -175,7 +175,27 @@ with a disabled clock and stalls forever after. The successful streamer paths ar
 Latent — it needs a streamer timeout to arm, so it is not the mount cause — but it converts one
 transient into a permanently dead bus.
 
-## 8 · Provenance
+## 8 · What closes this — the acceptance criterion, set by Stephen
+
+Stephen, 2026-09-12: *"I want the regression test to pass on two different cards after the mount
+problem fix."* And on which cards: *"the 8GB gigastone and the red lexar is fine"*.
+
+The mount work is **not done** until all of these are true, in this order:
+
+1. **Proximate cause named** — crossing 39 decides it; §6's candidate is confirmed or eliminated.
+2. **Fixed by root cause**, plus D-a, D-b and D-c from §7, which are fixed regardless of the verdict.
+3. **Gate 1 passes 100 % on the red Lexar A1 64GB `$3354_9024`** — the full `run_regression.sh`,
+   reformat-before-every-suite, from a fully green transcript.
+4. **Gate 1 passes 100 % on the Gigastone 8GB SDHC** — same run, same standard.
+
+⭐ **Why these two are a strong pair:** different manufacturers and controllers (Longsys/Lexar
+`MSSD0` SDXC 6.x against Gigastone SDHC 3.x), and different capacity classes. A fault that is
+really one card's quirk cannot pass on both, and a fix that only suits one cannot certify.
+
+⛔ **Neither is the `$0000_0E2F` unmarked 64GB Gigastone**, which is never formatted.
+Format authority for both: Stephen's 2026-09-12 grant covering every catalog card but that one.
+
+## 9 · Provenance
 
 - All 29 per-suite logs and 29 format logs of `tools/logs/sweep_260911-233253.txt`, read directly.
 - `tools/logs/sweep_260903-140711.txt` and `SD_RT_mount_tests_260903-141453.log` for the healthy

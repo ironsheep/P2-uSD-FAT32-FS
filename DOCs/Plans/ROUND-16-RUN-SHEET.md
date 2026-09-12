@@ -9013,21 +9013,27 @@ before it starts.
 ⚠ **POWER-CYCLE THE BOARD FIRST and treat the first run after the cycle as the trustworthy one**
 («#167», parked but its practical output stands).
 
-⛔⛔ **IDENTIFY THE SEATED CARD BEFORE RUN A2, AND A2 IS THE ONLY STEP THIS GATES.**
-`./run_regression.sh --reformat-only` FORMATS. The format grant is **closed on the violet
-Gigastone `$0000_0F14`** and reaches no other card (`.claude/rig-state`). Two cards are live in
-this campaign and the last two sessions each used a different one:
+⛔⛔ **IDENTIFY THE SEATED CARD BY PSN BEFORE RUN A2, AND A2 IS THE ONLY STEP THIS GATES.**
+`./run_regression.sh --reformat-only` FORMATS.
+
+⭐ **THE FORMAT GRANT WAS WIDENED BY STEPHEN, 2026-09-12, AND IT SUPERSEDES THE CLOSED 2026-08-30
+ROSTER STILL WRITTEN IN `.claude/rig-state`.** His words, verbatim: *"all cards in the catalog can be
+formatted, with one exception that is the one held back (64GB Gigasonte unmarked) - they are in the
+catalog for this purpose"*.
 
 | card | A1 · settled | A2 · reformat | B1/B2 |
 |---|---|---|---|
-| Gigastone Camera Plus 64GB **VIOLET**, `$0000_0F14` | ✅ | ✅ **grant reaches it** | ✅ |
-| Lexar A1 V30 U3 64GB **RED**, `$3354_9024` | ✅ | ⛔ **STOP — hand back, do not format** | ✅ |
-| UNMARKED twin `$0000_0E2F` | ✅ read-only | ⛔⛔ **NEVER** | ✅ |
+| any catalog card — violet Gigastone 64GB `$0000_0F14`, red Lexar A1 64GB `$3354_9024`, Gigastone 8GB SDHC | ✅ | ✅ | ✅ |
+| **UNMARKED** Gigastone Camera Plus 64GB `$0000_0E2F` | ✅ read-only | ⛔⛔ **NEVER — hand A2 back** | ✅ |
+| Kingston 2GB | ⛔ never seat (heats) | — | — |
 
-⭐ **The violet mark is the safety discriminator, not a detail** — `$0000_0F14` and `$0000_0E2F`
-are a twin pair and the unmarked twin may be READ BUT NEVER FORMATTED. **Confirm by PSN**, never
-by body colour alone. If the seated card is not `$0000_0F14`: run A1, B1 and B2 — all three are
-non-destructive and all three still answer their questions — and hand A2 back.
+⭐ **`$0000_0E2F` is the violet `$0000_0F14`'s twin** — the unmarked one may be read but never
+formatted. **Confirm by PSN, never by body colour alone.**
+
+⚠ **FOR THE BENCH — THIS IS A RELAYED PERMISSION, AND YOUR RULE ABOUT THOSE STILL APPLIES.** Record
+the widening in `rig-state` as `asserted: Stephen` with his words above. If your standing rule
+requires hearing it from him before the first format of a card the old roster did not cover, ask
+him — he has been told to expect that. A1, B1 and B2 are non-destructive and never need to wait.
 
 ---
 
