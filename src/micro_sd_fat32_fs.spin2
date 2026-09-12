@@ -1547,6 +1547,14 @@ DAT  ' ---- Singleton Control ----
         diag_init_miso_held                     LONG    0                        ' MISO state sampled after the recovery flush: 1 = still held LOW (card present and holding), 0 = high
         diag_init_flush_extra                   LONG    0                        ' Extra flush clocks spent waiting for MISO to release; == RECOVERY_BUSY_TIMEOUT_CLKS means it never did
         diag_init_got_response                  LONG    0                        ' 1 = at least one CMD0 attempt drew a non-timeout response
+        ' The reply BYTES initCard() received, not merely whether one arrived. Read back through
+        ' getInitCmdReplies(). $FF in any byte means no R1 arrived for that command -- a real R1
+        ' always has bit 7 clear, so $FF can never be mistaken for a reply. -1 in a whole field
+        ' means the last init never reached that command.
+        diag_init_cmd12_r1                      LONG    -1                       ' R1 byte CMD12 drew, ahead of CMD0
+        diag_init_cmd0_tries                    LONG    0                        ' CMD0 attempts the last initCard() made
+        diag_init_cmd0_r1s                      LONG    -1                       ' CMD0 R1 bytes: attempt 1 in bits [7..0] through attempt 4 in bits [31..24]
+        diag_init_cmd0_last                     LONG    -1                       ' R1 byte of the LAST CMD0 attempt made
         diag_crc_retries                        LONG    0                        ' Count of CRC retry attempts
         diag_rx_timeouts                        LONG    0                        ' Count of smart-pin receive waits that hit RX_POLL_LIMIT
 #endif
@@ -3857,6 +3865,39 @@ PUB getLastInitProbe() : probeBits
 '' @returns probeBits - miso_held | (got_response << 1) | (flush_extra << 8)
 
   probeBits := (diag_init_miso_held & 1) | ((diag_init_got_response & 1) << 1) | (diag_init_flush_extra << 8)
+#endif
+#ifdef SD_INCLUDE_HEALTH
+PUB getInitCmdReplies() : cmd12R1, cmd0Tries, cmd0R1s, cmd0Last
+'' DIAG: the reply bytes the last initCard() received for CMD12 and for each CMD0 attempt.
+''
+'' getLastInitProbe() says whether ANY CMD0 drew a reply. It cannot say what the card
+'' answered, and when init fails with E_BAD_RESPONSE at CMD0 the answer is the one reading
+'' that says what state the card believes it is in: $01 is idle (success), $00 is "ready,
+'' not idle", and any other value names the error bits the card raised. Without the byte,
+'' a CMD0 failure can be counted but not read.
+''
+'' A byte of $FF means the command drew NO R1 at all (a real R1 always has bit 7 clear).
+''
+'' @returns cmd12R1 - R1 byte from the CMD12 sent ahead of CMD0; -1 if init never reached it
+'' @returns cmd0Tries - CMD0 attempts made (0 if init never reached CMD0)
+'' @returns cmd0R1s - Attempts 1..4, one byte each, attempt 1 in bits [7..0]; bytes beyond
+''                    cmd0Tries are $FF and carry no meaning
+'' @returns cmd0Last - R1 byte of the final attempt made, which may be attempt 5; -1 if none
+
+  cmd12R1 := diag_init_cmd12_r1
+  cmd0Tries := diag_init_cmd0_tries
+  cmd0R1s := diag_init_cmd0_r1s
+  cmd0Last := diag_init_cmd0_last
+
+PRI initReplyByte(response) : replyByte
+' The R1 byte cmd() returned, or $FF when no R1 arrived. cmd() returns 0 both for a timeout
+' and for a genuine R1 of $00, so cmd_r1_ms is what separates them -- the same discriminator
+' initCard() uses to decide presence.
+'
+' @param response - Value returned by cmd()
+' @returns replyByte - The R1 byte, or $FF if the command timed out
+
+  replyByte := (cmd_r1_ms >= 0) ? (response & $FF) : $FF
 #endif
 #ifdef SD_INCLUDE_DEBUG
 
@@ -10566,6 +10607,12 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
   ' total instead of the per-init count the getter documents.
 #ifdef SD_INCLUDE_HEALTH
   diag_rx_timeouts := 0
+  ' -1 / 0 per init, so a failure before CMD12 or CMD0 reads as "never reached" rather than
+  ' as the previous init's replies.
+  diag_init_cmd12_r1 := -1
+  diag_init_cmd0_tries := 0
+  diag_init_cmd0_r1s := -1
+  diag_init_cmd0_last := -1
 #endif
 #ifdef SD_INCLUDE_DEBUG
   ' -1, NOT 0. Zero is a real reading on sck_in (it says the clock never finished), so
@@ -10760,7 +10807,10 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
   ' on the card that had wedged on the first attempt in every previous session,
   ' each pair followed by a build WITHOUT this step run warm on the same card --
   ' which wedged both times. See DOCs/Plans/SOCKET-SHMOO-RUN-NOTES.md round 15b.
-  cmd(CMD12, 0)
+  resp := cmd(CMD12, 0)                                                         '  the R1 is ignored for control flow -- see above
+#ifdef SD_INCLUDE_HEALTH
+  diag_init_cmd12_r1 := initReplyByte(resp)                                     '  ...but recorded: it is the first reply of this init
+#endif
   pinh(cs)                                                                      '  deselect
   sp_transfer_8($FF)                                                            '  NCS recovery clocks (SD spec)
   waitms(CMD_RETRY_DELAY_MS)
@@ -10771,6 +10821,14 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
   repeat CMD0_MAX_RETRIES                                                       '  try up to 5 times
     resp := cmd(CMD0, 0)
     DEBUG[CH_INIT]("    [initCard] CMD0 response: ", uhex_(resp))
+#ifdef SD_INCLUDE_HEALTH
+    ' Every attempt's reply byte, for getInitCmdReplies(). Between commands, never inside a
+    ' transfer, so it adds nothing to a timed window.
+    if diag_init_cmd0_tries < 4
+      diag_init_cmd0_r1s := (diag_init_cmd0_r1s & !($FF << (diag_init_cmd0_tries * 8))) | (initReplyByte(resp) << (diag_init_cmd0_tries * 8))
+    diag_init_cmd0_last := initReplyByte(resp)
+    diag_init_cmd0_tries++
+#endif
     ' *** PRESENCE IS DECIDED ON WHETHER AN R1 ARRIVED, NOT ON WHAT IT SAID. ***
     ' This tested `resp <> 0` until 2026-09-04, and cmd() returns 0 in TWO different
     ' situations: it timed out with nothing on the wire, or a card answered R1 = $00.

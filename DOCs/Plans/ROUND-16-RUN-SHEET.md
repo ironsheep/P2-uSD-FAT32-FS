@@ -9146,7 +9146,7 @@ It converted a hang into a wrong answer; it did not create the underlying condit
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-09-12, CROSSING 40. *** THIS IS THE ORDER ***
+# BENCH RUN ORDER — 2026-09-12, CROSSING 40. *** SPENT — RAN as session 149 (b9ce7ef): mailbox check ELIMINATED on the failing suite; cog-shape split HOLDS on todays driver; both mount_tests runs ended in a runaway debug print. ***
 
 **PLAN ITEM:** «#188» the mount regression, step (1) — name the proximate cause. Stephen,
 2026-09-12: *"figure out how to get to the root cause of the mount problem. Focus only on the mount
@@ -9241,3 +9241,112 @@ built container-side while this runs; report and hand back.
 One table row per run: invocation · UTC start · md5 · result · log name. Then the verbatim blocks
 above, which rows fired, and the state left behind (board, card, anything left running and how to
 stop it).
+
+---
+
+# ⭐ BENCH RUN ORDER — 2026-09-12, CROSSING 41. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#188» the mount regression, step (1) — name the proximate cause. Stephen,
+2026-09-12: *"figure out how to get to the root cause of the mount problem. Focus only on the mount
+problem."* ⛔ «#182» section B stays DEFERRED.
+
+**ROOT CAUSE:** `DOCs/Analysis/MOUNT-ROOT-CAUSE-2026-09-12.md` §10-§12 — ⚠ **NOT named.** Crossing 40
+eliminated `SD_INCLUDE_MAILBOX_CHECK` and confirmed the cog-shape split on today's driver (§11.1). What
+remains confounded is §10.2: between the shape that passes and the shape that fails, the caller's cog,
+the worker's cog, the cog count and cog 0's activity all move together. This crossing is measurement:
+one binary moves each of the four alone (§12), and the driver now records the reply byte CMD12 and
+every CMD0 attempt drew (§10.5).
+
+**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print the crossing-41 commit.
+
+⭐ **TOTAL BOARD TIME: TWO RUNS, UNDER FIVE MINUTES.** No format.
+
+⚠ **POWER-CYCLE THE BOARD FIRST** («#167»).
+
+**CARD:** the violet Gigastone Camera Plus 64GB `$0000_0F14`, seated since crossing 39. Nothing formats.
+If a different card is seated, say so and stop.
+
+---
+
+## A. TWO RUNS
+
+```bash
+cd tools
+# B1 — seven cog shapes, forward then reverse, one binary
+./run_test.sh ../diagnostic-tests/SD_init_cog_shape.spin2 -t 180
+# B2 — the failing suite, now printing the card's CMD0 reply bytes in its DIAG block
+./run_test.sh ../src/regression-tests/SD_RT_mount_tests.spin2 -t 180
+```
+
+⚠ **`-t 180` on both.** Crossing 40 ran the suite at the 60 s default and both runs were cut off.
+
+| run | expected md5 (container, pnut-ts v1.55.5) |
+|---|---|
+| B1 | `c087c60817e231bebe8d65a3b1e20520` |
+| B2 | `5f3c7050134da65568b57a97ad31b07c` |
+
+⛔ md5 each `.bin` before reading its result; a mismatch is a STOP.
+
+**Read, verbatim, into the hand-back:**
+- B1: every `COGSHAPE-CALL`, `COGSHAPE` and `COGSITE` line — both passes, fourteen shapes — plus
+  `COGSHAPE-BEGIN`, `COGSHAPE-END` and any `COGSHAPE-STOPPED`.
+- B2: the whole `DIAG:` block, including the new `DIAG: initReplies` line, and the totals if it prints them.
+
+## Pre-registered outcomes
+
+**⛔ First, the self-consistency of each line.** Every `COGSHAPE` line and its `COGSITE` partner carry
+`caller=` and `status=`; `COGSHAPE-CALL` carries `caller=` from a different cog. **If any pair disagrees,
+that shape is void for that pass** — quote both lines, claim nothing from it. (Crossing 40 caught this rig
+printing `status=0` and then `status 7` from one variable.)
+
+**⛔ Second, the controls — in BOTH passes.** `shape=suite` must show `status=-3`; `shape=cog0` must show
+`status=0`. If either does not, **discard the other five shapes** and report only the controls.
+
+**⛔ Third, the identities.** Each `COGSHAPE` line must match its row. A mismatch voids that shape for
+that pass.
+
+| shape | caller | worker | parked | cog0 | prestart |
+|---|---|---|---|---|---|
+| suite | 1 | 2 | -1 | observer | no |
+| cog0 | 0 | 1 | -1 | caller | no |
+| cog0pre | 0 | 1 | -1 | caller | yes |
+| count3 | 0 | 1 | 2 | caller | yes |
+| worker2 | 0 | 2 | 1 | caller | no |
+| launchW1 | 2 | 1 | -1 | observer | yes |
+| silent | 1 | 2 | -1 | waitatn | no |
+
+**Then name which of these fired** (each moves one variable; `P` = `status=0`, `F` = `status=-3`):
+
+| comparison | reading | verdict |
+|---|---|---|
+| cog0 P · cog0pre F | starting the worker ahead of the call breaks it | ⭐ the start-to-init adjacency matters, not a cog |
+| cog0pre P · count3 F | a third cog breaks it, worker still on 1 | ⭐ **COUNT** |
+| count3 P · worker2 F | the worker moving from cog 1 to cog 2 breaks it, caller on 0 | ⭐⭐ **WORKER COG** |
+| worker2 F · launchW1 P | a launched caller passes when the worker is on cog 1 | ⭐⭐ **WORKER COG**, from the other side |
+| worker2 P · launchW1 F | cog-0 caller passes with the worker on 2; launched caller fails with it on 1 | ⭐⭐ **CALLER COG** |
+| suite F · silent P | the same launched shape passes when cog 0 sleeps | ⭐⭐ **COG 0's ACTIVITY during init** |
+| every interior shape F | only cog0 passes | the four do not separate this way — report, no verdict |
+| a shape differs between pass 1 and pass 2 | order | report both; order is not excluded for seven shapes |
+| `COGSHAPE-STOPPED` | a probe never finished | report where; the remaining shapes are not evidence |
+
+**From every failing shape's `COGSITE`, and from B2's `DIAG: initReplies`:** `cmd12R1`, `cmd0R1s` (attempt 1
+in the low byte) and `cmd0Last` are the bytes the card sent. `$FF` / `255` means no R1 arrived.
+**Report them as read — do not decode them into a verdict.**
+
+**B2 only:** if a `Value:` or other print runs away again (§11.2, S8), note the test number and the first
+line of it, and let the timeout end the run. It is a reading, not a stop.
+
+---
+
+## WHAT IS NOT IN THIS CROSSING, AND WHY
+
+⛔ **No fix, no revert, no format, no gate 1.** D-a, D-b and D-c stay held until the proximate cause is
+named.
+
+⛔ **`SD_init_tier_bisect` is not run.** Its caller-cog limb is superseded by B1; its `CONTROL CELL: LEAN +
+initCardOnly must SUCCEED` line predates round 72 and does not apply to the launched limb.
+
+## THE HAND-BACK
+
+One row per run: invocation · UTC start · md5 · result · log. The verbatim lines above, which rows fired,
+and the state left behind (board, card, anything left running and how to stop it).

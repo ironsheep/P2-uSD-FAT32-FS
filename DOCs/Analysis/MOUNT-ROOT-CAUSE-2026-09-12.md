@@ -305,11 +305,64 @@ Four runs, one card (violet Gigastone 64GB `$0000_0F14`, already seated), nothin
 | A3 | `SD_init_tier_bisect -D TIER_LEAN` | `41fbe0495a6dc9a56b557e9c52c0007b` | whether round 73's cog-shape split still holds on today's driver |
 | A4 | `SD_init_tier_bisect -D TIER_SUITE -D ENTRY_MOUNT` | `27ee06400ba4fb7bfb1f0db3dc65aaec` | the flag present with a cog-0 caller; first `TIERSITE` capture |
 
-⭐ **The next crossing is already designed and does not wait on this one's verdict to be built:** one
-binary that runs the four variables of 10.2 one at a time (worker forced to cog 2 under a cog-0
-caller; worker held at cog 1 under a launched caller; a third cog parked; cog 0 silent instead of
-observing), plus a HEALTH-tier latch of every init command's reply byte so 10.5 is observed rather
-than inferred.
+### 11.1 What crossing 40 measured (run notes SESSION 149 CROSSING 40, `b9ce7ef`) — every md5 matched
+
+- ⭐ **`SD_INCLUDE_MAILBOX_CHECK` is ELIMINATED on the failing suite itself.** A2 (built without it, the
+  monitor printing `MAILBOX: NOT ARMED`) produced A1's DIAG block field for field — `rxTimeouts=4`,
+  `stallSeq=$0403_0201`, `stall1 sckIn=1`, `lastCmd op=0 r1_ms=0 polls=1` — except `flush_extra`
+  (2 138 against 2 180). §10.4's correlation was the cog-shape confound.
+- ⭐ **The cog-shape split holds on today's driver, with and without the flag.** A3 (`TIER_LEAN`) and A4
+  (`TIER_SUITE`, `mount`): launched caller `status=-3 rxTimeouts=4`; cog-0 caller `status=0`,
+  `spiHz=25_000_000`.
+- `flush_extra` on the cold launched limb is 2 954 (A3); on the warm cog-0 limb that follows it, 0. The
+  suites read 2 138-2 189. Recorded; not yet interpreted.
+
+### 11.2 ⚠ A new symptom — the P2's debug output emitted wrong values, after the mount had failed
+
+| | |
+|---|---|
+| **S8a** | A1 — the binary crossing 39 B1 ran to completion — printed `Value: 7 0 0 0 0 …` without end at test #42 (`evaluateSubBool`, *"remount green + volume label readable"*), ~65 600-character lines every ~330 ms until the 60 s timeout. Crossing 39 passed that sub-test's print normally. |
+| **S8b** | A2 printed `freeSpace(): 0_000_000_000_…` without end at test #25. |
+| **S8c** | A4's cog-0 limb printed `TIERBISECT … status=0`, and the very next line, from the same variable, `callerCog=` (empty) `… status 7`. |
+
+All three are on the P2 side: Stephen has ruled that the host chain transfers what it receives without
+loss. All three come **after** an init has failed on this rig, and S8a shows the same image behaving
+differently on two runs. ⛔ **No mechanism is claimed.** What it does establish for the measurement:
+**a single printed value from this rig can be wrong**, so every value that decides a verdict must be
+printed twice, from separate lines, before it is read. Crossing 41's vehicle does that.
+
+⚠ Kept in view, not adopted: a value print that never terminates is what a debugger reading corrupted
+debug data would produce, and hub memory is only written from outside by the driver's buffers and the
+streamer. §7 D-c (a streamer expiry path that leaves SCK disabled) is the nearest named defect in that
+family. S8 is a candidate data-integrity defect and is carried with the mount work, not filed apart
+from it.
+
+## 12 · Crossing 41 — the four variables, one at a time, in one binary
+
+`diagnostic-tests/SD_init_cog_shape.spin2`. Seven shapes, each one `initCardOnly()` then `sd.stop()`,
+run forward and then in reverse:
+
+| shape | caller | worker | cogs | cog 0 during init | worker started | |
+|---|---|---|---|---|---|---|
+| suite | launched 1 | 2 | 3 | observer | inside the call | control: must FAIL |
+| cog0 | cog 0 | 1 | 2 | caller | inside the call | control: must PASS |
+| cog0pre | cog 0 | 1 | 2 | caller | before the call | |
+| count3 | cog 0 | 1 | 3 (cog 2 parked) | caller | before the call | |
+| worker2 | cog 0 | 2 | 3 (cog 1 parked) | caller | inside the call | |
+| launchW1 | launched 2 | 1 | 3 | observer | before the call | |
+| silent | launched 1 | 2 | 3 | asleep in `WAITATN` | inside the call | |
+
+Identities are measured (`COGID()`, the cog that started during the call, the running-cog mask), not
+assumed. Caller and status each print in two lines (S8).
+
+**The driver now records what the card answered.** `getInitCmdReplies()` (HEALTH) returns the R1 byte
+CMD12 drew and the byte from each CMD0 attempt, `$FF` for no R1; it is written between commands, never
+inside a transfer. `SD_RT_mount_tests` and `SD_RT_recovery_tests` print it in their mount-failure
+diagnostics, so §10.5 becomes a reading.
+
+⛔ Still held: D-a, D-b, D-c. `SD_init_tier_bisect` is kept until crossing 41's controls behave; its
+caller-cog limb is superseded by this vehicle and it retires then. Its `CONTROL CELL: LEAN +
+initCardOnly must SUCCEED` line predates round 72 and is wrong for the launched limb — do not read it.
 
 ---
 
