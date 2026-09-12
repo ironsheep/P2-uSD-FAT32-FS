@@ -24,6 +24,40 @@ than assuming it.
 ⭐ **The asymmetry is the filter: whatever this is spares card init, spares writing, and hits
 the first data-sector READ.**
 
+## 1a · ⭐⭐ EVERY FAILURE WAS ON A FRESHLY FORMATTED CARD, AND NOBODY HAD NAMED THAT
+
+Stephen asked the question this section exists to answer: *is this failure after a new
+format?* **It is — every one of the 26.**
+
+`tools/run_regression.sh:176` sets `CLEAN_EACH=true` as the **default**, and `:1409` acts on
+it by reformatting before **every** suite. That is why 29 suites produced 29 reformats. So
+all 26 mount failures share a precondition that appears nowhere in the failure description:
+
+> **the card had been completely rewritten seconds earlier, and the format itself succeeded
+> every time** — 29 of 29 OK, 11-13 s each, 356 s total.
+
+⛔ **We have no observation of `mount()` failing on a settled card.** That is a hole in the
+evidence, not a property of the driver.
+
+⛔ **And it means the ranked bisect below may be looking in the wrong place.** The suspect
+list in §6 was built from one filter — *spares init, spares writing, hits the first read*.
+Format-proximity is a **second, independent** filter that was never applied, and it admits a
+suspect set the first one excludes entirely: post-format card state, an internal-busy or
+garbage-collection window the driver does not wait out, or whatever the format utility leaves
+behind on its way out of its temporary cog.
+
+⭐ **The discriminator is two runs and needs no new code** — `run_test.sh` alone does not
+format, so a settled-card mount and a format-then-mount, compared, separate the two readings.
+Crossing 38 §A is built on exactly that, and its first draft got this wrong: it called for
+`run_test.sh` alone and pre-registered that as *the* regression test, when it is a
+**different experiment from the one that failed** and a pass there would have exonerated
+nothing.
+
+⚠ **The scope of the bisect was also narrower than the change surface.** §6 ranks the 21
+commits to `micro_sd_fat32_fs.spin2`; **58 commits touched `src/`**. The format utility took
+one (`604d727`, a comment/tier-name edit) and `SD_RT_mount_tests.spin2` itself took three.
+None of those were examined against this failure.
+
 ## 2 · Where `-3` is born
 
 `src/micro_sd_fat32_fs.spin2:11390`, inside `readSector()`'s data-start-token poll. `$FE`

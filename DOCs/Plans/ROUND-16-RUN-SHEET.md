@@ -8826,63 +8826,75 @@ question that was written down before it started.
 
 ---
 
-## A. THE MOUNT REGRESSION — ONE SUITE, ONE NUMBER
+## A. THE MOUNT REGRESSION - TWO RUNS, AND THE AXIS IS FORMAT-PROXIMITY
 
-⛔ **DO NOT RE-RUN GATE 1.** We already know 26 of 29 suites fail and we know why they look
-alike. Re-running it costs ~6 minutes and 29 reformats to re-learn one fact. **This section
-runs ONE suite and reads ONE counter.**
+⭐⭐ **STEPHEN ASKED THE QUESTION THAT REFRAMED THIS: *is this failure after a new format?*
+IT IS. Every single one.** `run_regression.sh` has `CLEAN_EACH=true` as its default
+(`tools/run_regression.sh:176`, acted on at `:1409`), so **every suite reformats the card
+immediately before it runs** - which is why 29 suites produced 29 reformats. All 26 mount
+failures therefore share a precondition nobody had named: **the card had been fully rewritten
+seconds earlier, and the format itself succeeded every time (11-13 s each, 29 of 29 OK).**
+
+⛔ **We have NO observation of `mount()` failing on a settled card.** That is a hole in the
+evidence, not a property of the driver, and it is what §A now closes.
+
+⛔ **This also corrects an error in the first draft of this section.** It called for
+`run_test.sh` alone - which does **not** format - and pre-registered that as the regression
+test. It is not: it is a *different* experiment from the one that failed, and a pass there
+would have exonerated nothing.
+
+### The two runs
 
 ```bash
 cd tools
+# A1 - SETTLED CARD. run_test.sh does not format; whatever is on the card stays.
+./run_test.sh ../src/regression-tests/SD_RT_mount_tests.spin2
+
+# A2 - FRESHLY FORMATTED, the actual failing precondition, reproduced in two commands.
+./run_regression.sh --reformat-only
 ./run_test.sh ../src/regression-tests/SD_RT_mount_tests.spin2
 ```
 
-**Read the line `DIAG: rxTimeouts=` in the log.** It is new — this crossing added it to the
-mount-failure diagnostic path, because the suite was reporting `error()=-3` and
-`readSectorRaw(0) FAILED` while withholding the one number that says what `-3` MEANS.
+⛔ **Run A1 FIRST and do not format before it** - a format is exactly the variable under
+test, and doing one first destroys A1.
 
-### Why this number decides it
+**In BOTH logs read the line `DIAG: rxTimeouts=`.** It is new; this crossing added it, because
+the suite was reporting `error()=-3` and `readSectorRaw(0) FAILED` while withholding the one
+number that says what `-3` means.
 
-`a9647a9` bounded `sp_transfer_8`'s MISO wait with `RX_POLL_LIMIT` — the primitive under
-**every byte of every command**. It was an unbounded spin before, and bounding it was right.
+### Pre-registered outcomes - the 2x2 is the whole point
 
-⛔ **But look at what the expiry path does** (`src/micro_sd_fat32_fs.spin2:10422-10428`):
+| A1 settled | A2 after format | verdict |
+|---|---|---|
+| **FAILS** | **FAILS** | ⭐⭐ Format-proximity is **ELIMINATED**. The fault is driver-wide and the bisect stands as written - go to the `rxTimeouts` reading below |
+| **PASSES** | **FAILS** | ⭐⭐⭐ **THE FAULT REQUIRES A FRESH FORMAT**, and the whole suspect set changes: post-format card state, an internal-busy or GC window the driver does not wait out, or what the format utility leaves behind. The 21-commit driver bisect would have been looking in the wrong place entirely |
+| **PASSES** | **PASSES** | ⛔ Not reproducible standalone; it needs the full sweep context. Say so and stop - do NOT re-run gate 1 to chase it without a new design |
+| **FAILS** | **PASSES** | ⚠ Inverted and surprising. Report both logs verbatim and claim nothing |
 
-```
-DIRL      _miso          ' reset the half-run receiver
-MOV       rx_late, #1
-.rxdone
-RDPIN     raw_result, _miso     <-- reads the pin DIRL just disabled
-MOV       rxByte, raw_result
-```
+### And in either failing case, `rxTimeouts` decides what `-3` MEANS
 
-**On expiry it falls through and returns an unmarked byte.** `rx_late` is set and
-`diag_rx_timeouts` is counted, but *the value handed to the caller carries no marker*.
-`readSector`'s token poll (`:11390`) treats any byte that is neither `$FE` nor `$FF` as
-`E_BAD_RESPONSE`. So a stalled receive arrives at the caller **wearing a bad-response
-costume**, and before `a9647a9` the same stall would have hung the worker cog instead.
+`a9647a9` bounded `sp_transfer_8`'s MISO wait - correctly; it was an unbounded spin that
+wedged mount twice at crossing 11. ⛔ **But its expiry path**
+(`src/micro_sd_fat32_fs.spin2:10422-10428`) **does `DIRL _miso`, then falls through to
+`.rxdone` and `RDPIN raw_result, _miso` - reading the pin it just disabled - and returns that
+as an ordinary byte with no marker.** `readSector`'s token poll (`:11390`) reads anything that
+is neither `$FE` nor `$FF` as `E_BAD_RESPONSE`.
 
-⭐ **That is a reporting defect either way and it will be fixed.** What this run decides is
-whether it is also the PROXIMATE CAUSE of tonight's collapse.
-
-### Pre-registered outcomes
-
-| `rxTimeouts` | verdict |
+| `rxTimeouts` | reading |
 |---|---|
-| **> 0** | ⭐⭐ The bound FIRED. `-3` is a stalled receive mis-reported, not an unexpected card byte. `a9647a9` is the proximate cause of the *signature*; the real question becomes **what stalls a single byte for ~69 ms**, and `getRxStallOps()` says which command it was |
-| **= 0** | ⛔ The bound never fired. The bad byte is genuinely unexpected and came from somewhere else — `a9647a9` is EXONERATED as proximate cause and the bisect moves to its next suspect. **This is the more useful answer of the two**, because it eliminates the prime suspect rather than confirming a defect we already intend to fix |
+| **> 0** | The bound FIRED. `-3` is a stalled receive mis-reported, not an unexpected card byte. The real question becomes **what stalls a byte for ~69 ms**, and `getRxStallOps()` names which command it was |
+| **= 0** | The bound never fired; the byte was genuinely unexpected. `a9647a9` is **exonerated as proximate cause** - the more useful of the two answers, because it eliminates the prime suspect instead of confirming a defect we already intend to fix |
 | line absent | ⛔ The build is not the one this crossing staged. Stop and say so |
 
-⚠ **Either way, report `getRxStallOps()` if the log carries it** — it packs which command each
-of the first four stalls belonged to, and that is the difference between "a byte stalled" and
-"CMD17's byte stalled".
+⚠ **The expiry-returns-unmarked-data defect gets fixed regardless of this reading.** An
+expiry must never be able to impersonate data. What these runs decide is whether it is also
+the proximate cause.
 
-### ⭐ OPTIONAL SECOND ARM — only if Stephen is at the bench
+### ⭐ OPTIONAL THIRD ARM - only if Stephen is at the bench
 
-The bench offered this and it is his hands, not yours: **seat a different card and repeat the
-single run.** Same `-3` on different silicon ⇒ driver-wide. Clean mount ⇒ card-specific, and
-the violet Gigastone becomes evidence rather than a victim. ⛔ Do not swap cards unattended and
-do not format the substitute.
+Seat a different card and repeat whichever arm failed. Same `-3` on different silicon =>
+driver-wide. Clean => card-specific, and the violet Gigastone becomes evidence rather than a
+victim. ⛔ Do not swap cards unattended and do not format the substitute.
 
 ---
 
