@@ -32624,3 +32624,109 @@ not read it and I am not claiming it.** Named because it is cheap to eliminate.
 - **FIXTURES:** untouched, none requested.
 - **Left running: nothing.** The beat-daemon exits on the custody flip by design; verified.
 - **Uncommitted:** none beyond this note.
+
+---
+
+# SESSION 149 — CROSSING 39. ⭐ ALL FOUR RUNS MADE. THE SIGNATURE REPRODUCED IN EVERY ONE, AND §B FIRED ITS "ALIKE" ROW
+
+**Bench (executing agent, macOS host).** Source under test `819739b` (`git log --oneline -1 -- src/`),
+tree `aa1921f`, both verified before the first run. Card: **violet Gigastone Camera Plus 64GB
+`$0000_0F14`**, seated by Stephen ("you have the gigastone 64gb violet card rdy") and **verified by
+`SD_card_identify` after A1 and before A2** (`CARD-ID $12_ASTC_2.0_00000F14_202306`,
+`warnings=$00 caps=$08`, command-CRC ENFORCES; `tools/logs/SD_card_identify_260912-131455.log`).
+Board: power cycle **asserted by Stephen's reply** ("ok, you are clear") to a request to cycle and
+say go — the cycle is inferred from that reply, not stated in his words. A1 was the first run after.
+
+## 1. The four runs, as run
+
+| run | invocation | UTC start | result | log |
+|---|---|---|---|---|
+| **A1** settled | `run_test.sh ../src/regression-tests/SD_RT_mount_tests.spin2 -t 180` | 19:14:00 | 48 tests, **25 pass / 23 fail** | `SD_RT_mount_tests_260912-131422.log` |
+| identify | `run_test.sh ../src/UTILS/SD_card_identify.spin2` | 19:14:44 | psn `$0000_0F14` | `SD_card_identify_260912-131455.log` |
+| **A2** reformat | `run_regression.sh --reformat-only` | 19:15:26 | OK [18 s], `FORMAT SUCCESSFUL!`, 59_638 MB | `SD_format_card_260912-131544.log` |
+| **A2** mount | same as A1 | 19:15:44 | 48 tests, **25 pass / 23 fail** | `SD_RT_mount_tests_260912-131558.log` |
+| **B1** control | same as A1 | 19:16:16 | 48 tests, **25 pass / 23 fail** | `SD_RT_mount_tests_260912-131629.log` |
+| **B2** no worker debug | same `-D MT_NO_WORKER_DEBUG` | 19:16:29 | 48 tests, **25 pass / 23 fail** | `SD_RT_mount_tests_260912-131650.log` |
+
+All logs under `tools/logs/`. No gate-1 run, no other suite, nothing else touched the board.
+
+**Binaries (md5):** A1 = A2 = B1 = `30673f19285d32500fdbf3697372176a`. **B2 = `c2dc5678045d2ae66e22a7ad776070db`
+— DIFFERS, as required.** All four are 58_250 bytes. B2's compile line carries `-D MT_NO_WORKER_DEBUG`.
+
+## 2. The DIAG block, verbatim
+
+A1, A2 and B1 are **identical in every DIAG field**:
+
+```
+DIAG: error()=-3
+DIAG: lastCMD13=$0 lastCMD13Error=$0
+DIAG: CRC match=0 mismatch=0 retry=0
+DIAG: recvCRC=$0 calcCRC=$0
+DIAG: rxTimeouts=4
+DIAG: stallSeq=$0403_0201 stallOps=$BFBF_BFBF
+DIAG: stall1 sckIn=1 sckZ=$0000_0001 misoZ=$0000_0000
+DIAG: initProbe=$0008_8402
+DIAG: lastCmd op=0 r1_ms=0 polls=1
+DIAG: readSectorRaw(0) FAILED
+DIAG: rxTimeouts after raw read=4
+DIAG: error() after raw read=-3
+```
+
+B2 is identical **except one field**: `DIAG: initProbe=$0008_8D02` (B1: `$0008_8402`).
+
+## 3. Whole-log diffs, timestamps stripped — not a grep
+
+A grep confirms what you expected; these diff every line.
+
+- **A1 vs A2:** only A1 carries the pre-download `Cog0 INIT … load/jump` + `* Hi! from FLASH *` lines,
+  and the `Download completed` line sits at a different position. **Nothing in the test body differs.**
+- **A1 vs B1:** only the `Download completed` line position. **Nothing in the test body differs.**
+- **B1 vs B2:** exactly two differences — B2 has **no `Cog2 INIT $0000_0FA8 $0000_4B68 jump` line**, and
+  the `initProbe` value above. Every other line, including all 23 FAILs and
+  `Worker cog stack: 104 of 192 longs used`, is the same.
+
+## 4. Which pre-registered rows fired
+
+**§A**
+- `rxTimeouts=4, stallSeq=$0403_0201, stallOps=$BFBF_BFBF` → **fired in all four runs.** With the 17 of
+  2026-09-05 that is **21 for 21**.
+- `stall1 sckIn=1` → **fired in all four.** The brief's row for it: *"the transitions DID complete and
+  MISO's IN still did not rise. The question moves to the receiver, and §B's candidate weakens sharply."*
+- `initProbe` bit 1 SET → **fired in all four** (low byte `$02` in every run).
+- A1 FAILS and A2 FAILS alike → neither "A1 passes, A2 fails" nor "both pass" fired. Crossing 38's 2x2
+  row for this cell: *format-proximity is ELIMINATED.*
+
+**§B**
+- B1 `rxTimeouts=4`, fails · B2 `rxTimeouts=4`, fails alike → the **"debug participation ELIMINATED"**
+  row fired. "B1 passes" did not fire, so the prior held this session.
+
+## 5. ⚠ THE COG-2 CHECK, STATED AT ITS TRUE CONFIDENCE
+
+The brief says to confirm the worker is cog 2 **in both logs** via the worker's own `CogN INIT` line, and
+that the arm is void for a run where it is not.
+
+- **B1:** `Cog2 INIT $0000_0FA8 $0000_4B68 jump` present. **Confirmed.**
+- **B2:** **no worker INIT line at all** — not cog 2, and no `Cog3`..`Cog7` INIT either. The line the
+  brief names as the check is the line the arm removes (a cog outside `DEBUG_COGS` takes no debug
+  interrupt, so it emits no INIT), so **the positive check cannot be made in B2 as written.**
+- What the log does show: the diff against B1 is that one INIT line and one `initProbe` value, and the
+  worker ran (`Worker cog stack: 104 of 192 longs used`, same as B1). That is consistent with the
+  worker being cog 2 and silenced — **it is inference, not the measurement the brief specified.**
+  Whether B2 stands or is void is the container's call; I claim nothing past this.
+- ⚠ **For the container, not acted on:** the arm's own comment at
+  `src/regression-tests/SD_RT_mount_tests.spin2:34-36` says the cog-2 assumption is *"SELF-EVIDENCING
+  … a run in which the worker is not cog 2 says so in its own log"*. In the arm that sets the mask, the
+  worker cannot emit that line, so the B2 transcript cannot say so either way.
+
+## 6. What I did NOT do
+
+- No analysis of `initProbe` `$0008_8402` vs `$0008_8D02` — reported, not decoded.
+- No fix, no source touched, no extra arm, no repeat run, no gate 1. Crossing 38 §B not folded in.
+- Card left as A2's reformat left it (`P2-BENCH`), then three read-mostly mount_tests runs on top.
+
+## 7. ⛔ STATE LEFT BEHIND
+
+- **Board:** powered. Not cycled since A1. **Card:** violet Gigastone `$0000_0F14`, seated.
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh beat-daemon` until the flip (exits on custody leaving), then
+  `baton.sh wait` for the bench, at Stephen's instruction. Stop with `pkill -f "baton.sh wait"`.
