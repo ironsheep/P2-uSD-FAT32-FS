@@ -33052,3 +33052,191 @@ Every "corruption landed on card" sub-test (#38-#41) and #42's "FSInfo sector lo
 - **Fixtures:** untouched. Stephen's reply did not address them; this crossing arms no wire question.
 - **Left running:** `baton.sh beat-daemon` (PID 72612) until the flip, when it exits on custody leaving. After the flip,
   `baton.sh wait` for the bench. Stop with `pkill -f "baton.sh wait"`.
+
+---
+
+# SESSION 150 — CROSSING 42. BOTH md5 MATCHED. C1: THE FIX AND THE MIMIC BOTH FIRED, IN BOTH PASSES; mimicMiso RETURNED -8. ⛔ C2 MOUNTED, THEN HUNG AFTER TEST #15 AND TIMED OUT AT 180 s
+
+**Bench (executing agent, macOS host).** Source under test `8771442` (`git log --oneline -1 -- src/ diagnostic-tests/`),
+verified before the first run; `src/` and `diagnostic-tests/` clean. Board: power cycle **asserted by Stephen**
+("rdy" to the request to cycle and say go, ~22:44Z). ⚠ **About an hour passed between the request (21:42Z) and his
+reply**, which trips the rig-state gap rule, so the card was **re-identified** before C1:
+`SD_card_identify` at 22:45:31Z — `psn=$00000F14 mid=$12 pnm=ASTC prv=2.0 mdt=2023/6`, warnings `$00`, caps `$08`,
+CRC ENFORCES (`SD_card_identify_260912-164531.log`). That identify is the only operation between the cycle and C1.
+No cycle between runs, no format, no gate 1. Both logs were read whole with the Read tool (C1 93 lines, C2 146 lines).
+
+## 1. The runs, as run
+
+| run | invocation (from `tools/`) | UTC start | md5 (expected = got) | result | log (`tools/logs/`) |
+|---|---|---|---|---|---|
+| (identify) | `run_test.sh ../src/UTILS/SD_card_identify.spin2` | 22:45:29 | not in brief | exit 0, `END_SESSION` | `SD_card_identify_260912-164531.log` |
+| **C1** | `run_test.sh ../diagnostic-tests/SD_init_cog_shape.spin2 -t 180` | 22:45:47 | `531ed0c8caec0ff000151fed6d77b405` ✅ | exit 0, `END_SESSION`, 24 s | `SD_init_cog_shape_260912-164611.log` |
+| **C2** | `run_test.sh ../src/regression-tests/SD_RT_mount_tests.spin2 -t 180` | 22:46:40 | `023e6c88109f99dc13fc4394e9ef0596` ✅ | ⛔ **exit 3, TIMEOUT at 180 s, no totals** | `SD_RT_mount_tests_260912-164940.log` |
+
+## 2. C1 — every COGSHAPE line, verbatim (log lines 18-88)
+
+```
+Cog0  COGSHAPE-BEGIN clk=350_000_000 shapes=6 passes=2
+Cog0  COGSHAPE-CALL pass=1 shape=cog0 caller=0
+Cog0  COGSHAPE pass=1 shape=cog0 caller=0 worker=1 cogs=%00000011 cog0=caller prestart=no status=0 spiHz=25_000_000
+Cog0  COGSITE pass=1 shape=cog0 caller=0 status=0 rxTimeouts=0 stallSeq=$0000_0000 stallOps=$0000_0000 stall1SckIn=-1 initProbe=$0000_0002 lastCmdOp=17 lastCmdR1ms=0 lastCmdPolls=2 cmd12R1=0 cmd0Tries=1 cmd0R1s=$FFFF_FF01 cmd0Last=1
+Cog1  COGSHAPE-CALL pass=1 shape=suite caller=1
+Cog0  COGSHAPE pass=1 shape=suite caller=1 worker=2 cogs=%00000111 cog0=observer prestart=no status=0 spiHz=25_000_000
+Cog0  COGSITE pass=1 shape=suite caller=1 status=0 rxTimeouts=0 stallSeq=$0000_0000 stallOps=$0000_0000 stall1SckIn=-1 initProbe=$0000_0002 lastCmdOp=17 lastCmdR1ms=0 lastCmdPolls=2 cmd12R1=0 cmd0Tries=1 cmd0R1s=$FFFF_FF01 cmd0Last=1
+Cog2  COGSHAPE-CALL pass=1 shape=launchW1 caller=2
+Cog0  COGSHAPE pass=1 shape=launchW1 caller=2 worker=1 cogs=%00000111 cog0=observer prestart=yes status=0 spiHz=25_000_000
+Cog0  COGSITE pass=1 shape=launchW1 caller=2 status=0 rxTimeouts=0 stallSeq=$0000_0000 stallOps=$0000_0000 stall1SckIn=-1 initProbe=$0000_0002 lastCmdOp=17 lastCmdR1ms=0 lastCmdPolls=2 cmd12R1=0 cmd0Tries=1 cmd0R1s=$FFFF_FF01 cmd0Last=1
+Cog1  COGSHAPE-CALL pass=1 shape=silent caller=1
+Cog0  COGSHAPE pass=1 shape=silent caller=1 worker=2 cogs=%00000111 cog0=waitatn prestart=no status=0 spiHz=25_000_000
+Cog0  COGSITE pass=1 shape=silent caller=1 status=0 rxTimeouts=0 stallSeq=$0000_0000 stallOps=$0000_0000 stall1SckIn=-1 initProbe=$0000_0002 lastCmdOp=17 lastCmdR1ms=0 lastCmdPolls=2 cmd12R1=0 cmd0Tries=1 cmd0R1s=$FFFF_FF01 cmd0Last=1
+Cog1  COGSHAPE-CALL pass=1 shape=mimicAll caller=1
+Cog0  COGSHAPE pass=1 shape=mimicAll caller=1 worker=2 cogs=%00000111 cog0=mimic prestart=no status=-3 spiHz=399_543
+Cog0  COGSITE pass=1 shape=mimicAll caller=1 status=-3 rxTimeouts=0 stallSeq=$0000_0000 stallOps=$0000_0000 stall1SckIn=-1 initProbe=$000B_3F02 lastCmdOp=0 lastCmdR1ms=0 lastCmdPolls=1 cmd12R1=0 cmd0Tries=5 cmd0R1s=$0000_0000 cmd0Last=0
+Cog1  COGSHAPE-CALL pass=1 shape=mimicMiso caller=1
+Cog0  COGSHAPE pass=1 shape=mimicMiso caller=1 worker=2 cogs=%00000111 cog0=mimic prestart=no status=-8 spiHz=399_543
+Cog0  COGSITE pass=1 shape=mimicMiso caller=1 status=-8 rxTimeouts=0 stallSeq=$0000_0000 stallOps=$0000_0000 stall1SckIn=-1 initProbe=$000B_3F00 lastCmdOp=0 lastCmdR1ms=-1 lastCmdPolls=42_091 cmd12R1=255 cmd0Tries=5 cmd0R1s=$FFFF_FFFF cmd0Last=255
+Cog1  COGSHAPE-CALL pass=2 shape=mimicMiso caller=1
+Cog0  COGSHAPE pass=2 shape=mimicMiso caller=1 worker=2 cogs=%00000111 cog0=mimic prestart=no status=-8 spiHz=399_543
+Cog0  COGSITE pass=2 shape=mimicMiso caller=1 status=-8 rxTimeouts=0 stallSeq=$0000_0000 stallOps=$0000_0000 stall1SckIn=-1 initProbe=$000B_3F00 lastCmdOp=0 lastCmdR1ms=-1 lastCmdPolls=42_091 cmd12R1=255 cmd0Tries=5 cmd0R1s=$FFFF_FFFF cmd0Last=255
+Cog1  COGSHAPE-CALL pass=2 shape=mimicAll caller=1
+Cog0  COGSHAPE pass=2 shape=mimicAll caller=1 worker=2 cogs=%00000111 cog0=mimic prestart=no status=-3 spiHz=399_543
+Cog0  COGSITE pass=2 shape=mimicAll caller=1 status=-3 rxTimeouts=0 stallSeq=$0000_0000 stallOps=$0000_0000 stall1SckIn=-1 initProbe=$000B_3F02 lastCmdOp=0 lastCmdR1ms=0 lastCmdPolls=1 cmd12R1=0 cmd0Tries=5 cmd0R1s=$0000_0000 cmd0Last=0
+Cog1  COGSHAPE-CALL pass=2 shape=silent caller=1
+Cog0  COGSHAPE pass=2 shape=silent caller=1 worker=2 cogs=%00000111 cog0=waitatn prestart=no status=0 spiHz=25_000_000
+Cog0  COGSITE pass=2 shape=silent caller=1 status=0 rxTimeouts=0 stallSeq=$0000_0000 stallOps=$0000_0000 stall1SckIn=-1 initProbe=$0000_0002 lastCmdOp=17 lastCmdR1ms=0 lastCmdPolls=2 cmd12R1=5 cmd0Tries=1 cmd0R1s=$FFFF_FF01 cmd0Last=1
+Cog2  COGSHAPE-CALL pass=2 shape=launchW1 caller=2
+Cog0  COGSHAPE pass=2 shape=launchW1 caller=2 worker=1 cogs=%00000111 cog0=observer prestart=yes status=0 spiHz=25_000_000
+Cog0  COGSITE pass=2 shape=launchW1 caller=2 status=0 rxTimeouts=0 stallSeq=$0000_0000 stallOps=$0000_0000 stall1SckIn=-1 initProbe=$0000_0002 lastCmdOp=17 lastCmdR1ms=0 lastCmdPolls=2 cmd12R1=0 cmd0Tries=1 cmd0R1s=$FFFF_FF01 cmd0Last=1
+Cog1  COGSHAPE-CALL pass=2 shape=suite caller=1
+Cog0  COGSHAPE pass=2 shape=suite caller=1 worker=2 cogs=%00000111 cog0=observer prestart=no status=0 spiHz=25_000_000
+Cog0  COGSITE pass=2 shape=suite caller=1 status=0 rxTimeouts=0 stallSeq=$0000_0000 stallOps=$0000_0000 stall1SckIn=-1 initProbe=$0000_0002 lastCmdOp=17 lastCmdR1ms=0 lastCmdPolls=2 cmd12R1=0 cmd0Tries=1 cmd0R1s=$FFFF_FF01 cmd0Last=1
+Cog0  COGSHAPE-CALL pass=2 shape=cog0 caller=0
+Cog0  COGSHAPE pass=2 shape=cog0 caller=0 worker=1 cogs=%00000011 cog0=caller prestart=no status=0 spiHz=25_000_000
+Cog0  COGSITE pass=2 shape=cog0 caller=0 status=0 rxTimeouts=0 stallSeq=$0000_0000 stallOps=$0000_0000 stall1SckIn=-1 initProbe=$0000_0002 lastCmdOp=17 lastCmdR1ms=0 lastCmdPolls=2 cmd12R1=0 cmd0Tries=1 cmd0R1s=$FFFF_FF01 cmd0Last=1
+```
+
+⚠ **No `COGSHAPE-END` and no `COGSHAPE-STOPPED` line**, as in crossing 41. The last COGSITE (line 88, 16:46:10.835
+local) is followed directly by `END_SESSION` (line 89). Both passes are complete: six shapes each, the second in reverse.
+
+## 3. C1 — the three gates
+
+1. **Self-consistency — every pair agrees, both passes.** All 12 `COGSHAPE`/`COGSITE` pairs share `caller=` and `status=`,
+   and each `COGSHAPE-CALL`'s `caller=` matches and is emitted by that cog. No shape is void.
+2. **Controls — hold in both passes.** `shape=cog0` `status=0` (pass 1, pass 2). `shape=mimicAll` `status=-3` (pass 1,
+   pass 2). The other four are reported.
+3. **Identities — all 12 match** (caller · worker · cog0 · prestart): cog0 0·1·caller·no · suite 1·2·observer·no ·
+   launchW1 2·1·observer·yes · silent 1·2·waitatn·no · mimicAll 1·2·mimic·no · mimicMiso 1·2·mimic·no.
+   (The line no longer carries `parked=`; the brief's table has no parked column.)
+
+## 4. C1 — which rows fired
+
+| shape | cog0 | suite | launchW1 | silent | mimicAll | mimicMiso |
+|---|---|---|---|---|---|---|
+| pass 1 status | 0 | 0 | 0 | 0 | -3 | **-8** |
+| pass 2 status | 0 | 0 | 0 | 0 | -3 | **-8** |
+
+| reading | fired? |
+|---|---|
+| **suite P and launchW1 P, both passes** | ⭐ **FIRED** — brief's verdict: *the fix is confirmed* |
+| **mimicAll F, with `cmd0R1s=$0000_0000`** | ⭐ **FIRED, both passes** — brief's verdict: *the mechanism is reproduced on purpose* |
+| mimicMiso F | ⚠ **not as written** — the brief defines F as `status=-3`; mimicMiso is `status=-8` in both passes |
+| mimicMiso P while mimicAll F | **no** — mimicMiso is not `status=0` |
+| suite or launchW1 F | no |
+| mimicAll P | no |
+| silent or cog0 F | no |
+
+⚠ **mimicMiso's result is outside the pre-registered table.** Its COGSITE, both passes identical:
+`status=-8 initProbe=$000B_3F00 lastCmdOp=0 lastCmdR1ms=-1 lastCmdPolls=42_091 cmd12R1=255 cmd0Tries=5 cmd0R1s=$FFFF_FFFF
+cmd0Last=255`. mimicAll, for comparison: `status=-3 initProbe=$000B_3F02 lastCmdR1ms=0 lastCmdPolls=1 cmd12R1=0
+cmd0R1s=$0000_0000 cmd0Last=0`. Reported as read, not decoded. None of the brief's stop rows fired, so C2 ran.
+
+## 5. C1 — bytes as read, and ANOMALIES
+
+- Every passing instance (8): `cmd0Tries=1 cmd0R1s=$FFFF_FF01 cmd0Last=1 lastCmdOp=17 initProbe=$0000_0002 spiHz=25_000_000`.
+- `cmd12R1`: **`5`** on pass 2 silent, the one passing shape that directly follows a failing one (mimicAll). **`0`** on the
+  other seven passing instances. mimicMiso reads `255` both passes.
+- **Timing:** each mimicMiso shape took ~6.3 s (CALL 16:45:53.522 → COGSHAPE 16:45:59.873; 16:46:00.425 → 16:46:06.775).
+  Every other shape completed in under 0.6 s.
+- `rxTimeouts=0` and zero stall fields on **all 12** lines, failing ones included (crossing 41's pass 1 suite read `rxTimeouts=4`).
+- No `COGSHAPE-END` (§2).
+
+## 6. ⛔ C2 — MOUNTED, THEN HUNG. Verbatim from test #12 to the end (log lines 95-143)
+
+```
+16:46:41.717  * Test #12: mount() with valid pins
+16:46:41.733  Cog2  INIT $0000_0FA8 $0000_4B8C jump
+16:46:41.933    mount(): 0
+16:46:41.933     -> pass
+16:46:41.934    DIAG: error()=0
+16:46:41.934    DIAG: lastCMD13=$0 lastCMD13Error=$0
+16:46:41.934    DIAG: CRC match=3 mismatch=0 retry=0
+16:46:41.934    DIAG: recvCRC=$B0A0 calcCRC=$B0A0
+16:46:41.934    DIAG: rxTimeouts=0
+16:46:41.935    DIAG: stallSeq=$0000_0000 stallOps=$0000_0000
+16:46:41.935    DIAG: stall1 sckIn=4_294_967_295 sckZ=$FFFF_FFFF misoZ=$FFFF_FFFF
+16:46:41.935    DIAG: initProbe=$0000_0002
+16:46:41.935    DIAG: lastCmd op=17 r1_ms=0 polls=2
+16:46:41.936    DIAG: initReplies cmd12=0 cmd0Tries=1 cmd0R1s=$FFFF_FF01 cmd0Last=1
+16:46:41.936    DIAG MBR: sig=$55 $AA
+16:46:41.937    DIAG MBR: part1 type=$0C lba=$00, $00, $20, $00
+16:46:41.937    DIAG MBR[0..7]: $00 $00 $00 $00 $00 $00 $00 $00
+16:46:41.937  * Test #13: Verify card is accessible - get volume label
+16:46:41.938    volumeLabel() pointer: 22_133
+16:46:41.938     -> pass
+16:46:41.953  * Test #14: Verify free space is reasonable
+16:46:42.436  [SYSTEM] Download completed successfully: SD_RT_mount_tests.bin
+16:46:46.704  Cog0  * SUITE STACK: t=5s depth=74 of 1_024 guard=intact
+16:46:46.719  Cog0    MAILBOX: cog 1 waiting on cmd 15 seq 3
+16:46:51.707  Cog0  * SUITE STACK: t=10s depth=74 of 1_024 guard=intact
+16:46:51.722  Cog0    MAILBOX: cog 1 waiting on cmd 15 seq 3
+16:46:52.330    freeSpace(): 122_134_336
+16:46:52.331     -> pass
+16:46:52.331    Card Info:
+16:46:52.331      Volume Label: P2-BENCH
+16:46:52.331      Free Space: 122_134_336 sectors (59_635 MB)
+16:46:52.332  * Test Group: Unmount SD card
+16:46:52.332    GROUP STACK: 74 of 1_024 longs guard=intact
+16:46:52.336  * Test #15: unmount() card
+16:46:52.336    unmount(): 0
+16:46:52.336     -> pass
+16:46:52.403  Cog1  * Test #
+16:48:30.572  0
+16:49:40.086  [SYSTEM] Timeout expired
+```
+
+(All lines before 16:46:52.403 are `Cog1` except the two `Cog0` observer pairs, as marked.)
+
+**What the log shows, in order:**
+1. Tests #1-#15 all `-> pass`. `mount()` returned 0 at test #12 (crossing 41's B2 returned -3 there).
+2. Test #14's `freeSpace()` took **10.4 s** (16:46:41.953 → 16:46:52.330). During it the observer printed
+   `cog 1 waiting on cmd 15 seq 3` twice.
+3. At 16:46:52.403 `Cog1` printed `* Test #` and the line **stopped there**: no number, no title.
+4. **98 s later** (16:48:30.572) one line holding only `0` arrived, with no `CogN` prefix.
+5. **Nothing else for the remaining 70 s until the timeout.** ⚠ **Cog 0's observer went silent too**: its 5 s cadence
+   printed t=5s and t=10s, and **no t=15s line** (due ~16:46:56.7) or any later one appeared in the ~168 s before the timeout.
+
+**Totals: none printed.** Partial tally from the log: **15 `-> pass`, 0 `-> FAIL`.** No test printed a failure, so there
+is no failing test's DIAG block; the DIAG block above is test #12's, which prints on a pass too.
+
+**§11.2 / S8:** not a runaway print this time. A print **truncated mid-line**, then one bare `0`, then silence.
+**Neighbour disagreement:** `stall1 sckIn=4_294_967_295` beside `sckZ=$FFFF_FFFF misoZ=$FFFF_FFFF` (the same all-ones
+value in decimal and in hex). Crossing 41's COGSITE printed the same field as `stall1SckIn=-1`.
+
+## 7. Stop, and what I did NOT do
+
+- ⛔ **§4.5 hang: stopped.** C2 was the last run on the sheet, so nothing runnable was skipped.
+- **No confirming re-run of C2.** §4.1 allows one, but mount now works on this card, so a re-run would be the first run in
+  this state to reach tests #38-#42, **which write corruption to the card and restore it.** That is not a repeat of the
+  observed step, and §4.1's carve-out says not to re-run a writing step on a subject in a questionable state.
+  ⭐ **Offered, not run:** one re-run of C2 with the same binary, to learn whether the hang at #16 is deterministic.
+- No decoding of mimicMiso's `-8`, `initProbe`, `cmd12R1`, or the truncated line. No source touched.
+
+## 8. ⛔ STATE LEFT BEHIND
+
+- **Board:** powered. Cycled once (Stephen, ~22:44Z), not since. ⚠ **The P2 was left running C2's hung program**: the
+  host closed the serial port at the timeout and nothing reset the board. The next download resets it.
+- **Card:** violet Gigastone Camera Plus 64GB `$0000_0F14`, seated, verified 22:45:31Z. **No format.** C2 mounted and
+  unmounted the card once (#12-#15) and never reached a writing test. The hang began after `unmount()` returned 0.
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh beat-daemon` until the flip, when it exits on custody leaving. After the flip,
+  `baton.sh wait` for the bench. Stop with `pkill -f "baton.sh wait"`.
