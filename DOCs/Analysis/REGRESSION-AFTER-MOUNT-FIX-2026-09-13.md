@@ -82,3 +82,39 @@ Nothing is drained, retried or re-waited — that would be a workaround that hid
 
 Crossing 44's summary table and the dirhandle, error_injection logs read directly; `send_command`, the worker's
 completion and rejection paths, and the async drains read at `4bead7f`; commit `6ec5949` read.
+
+## 6 · Crossing 45 — the desync did not reproduce (run notes SESSION 150 CROSSING 45, `86ff8fe`)
+
+`SD_RT_dirhandle_tests`, the first program after a power cycle (after one reformat), **passed 25/25 with no
+`MAILBOX DESYNC` and no `DESYNC DETAIL`**. Its `freeSpace()` took 10.03 s, exactly the shape that preceded crossing
+44's desync; structure creation then took 222 ms. The wake-accounting readings could not be evaluated.
+
+**The bench's two anomalies are baseline behaviour, not findings.** The green `SD_RT_dirhandle_tests_260903-142944.log`
+has the same 13 `[exec=N decl=1]` lines and the same test #25 result printed by `Cog0` after the suite watermark
+(the framework flushes the last sub-test from `ShowTestEndCounts`, which runs on cog 0).
+
+### 6.1 What crossing 44's run order says
+
+Failures are **interleaved, not clustered late**: suites 1-5 pass, 6 stalls, 7 passes, 8-10 fail, 11 passes with 0
+tests, 12 passes, 13-19 fail, 20-21 pass, 22 fails, 23 passes, 24-25 fail, 26 passes, 27 fails, 28 passes, 29 fails.
+
+| | typical green-era duration | long `freeSpace()` scan early |
+|---|---|---|
+| passing suites (raw_sector, multiblock, v180, guard_limb, subdir_ops, fifo, async …) | 3-4 s | mostly no |
+| failing suites (crc_diag, file_ops, multihandle, seek, dirhandle, fatchain, read_write, stress, volume …) | 13-46 s | mostly yes |
+
+Every stall in crossings 42-44 followed a ~10 s FAT scan — but the scan does not fail every time: `mount_tests`
+passed it in crossing 44, `dirhandle` in crossing 45. ⚠ n = 1, recorded not claimed: `mount_tests` stalled 3 of 3 on
+`8771442` (once as the first program after a cycle) and passed as the first suite on `4bead7f`.
+
+### 6.2 Crossing 46 — suite-specific or position-dependent?
+
+Power cycle, then the **16 failing suites run one at a time, each after a reformat, in the REVERSE of crossing 44's
+order**. Pre-registered:
+
+| reading | means |
+|---|---|
+| the same suites fail as in crossing 44, wherever they now run | suite-specific defects — each gets its own root cause |
+| failures follow POSITION (late runs fail, early runs pass) regardless of suite | accumulation since the power cycle — «#167»'s territory (its re-entry condition is already met) |
+| everything passes | the suites that ran between them in the sweep matter, or the failures are rate-limited |
+| a suite fails differently than in crossing 44 | report both; neither reading is claimed |

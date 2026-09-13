@@ -9598,7 +9598,7 @@ formatted or not, anything left running and how to stop it).
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-09-13, CROSSING 45. *** THIS IS THE ORDER ***
+# BENCH RUN ORDER — 2026-09-13, CROSSING 45. *** SPENT — RAN as session 150 (86ff8fe): dirhandle first after a cycle PASSED 25/25, no desync; wake accounting not evaluable. ***
 
 **PLAN ITEM:** «#188» — get back to a working regression. Crossing 44 showed mount fixed in all 29 suites and 16
 suites still failing; this crossing takes the one concrete driver-side signal among them to a named source.
@@ -9658,3 +9658,86 @@ last 20 lines and anything that arrives afterwards with timestamps.
 ## THE HAND-BACK
 
 Invocation · UTC start · md5 · result · log name; the verbatim lines above; which reading fired; state left behind.
+
+---
+
+# ⭐ BENCH RUN ORDER — 2026-09-13, CROSSING 46. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#188» — get back to a working regression.
+
+**ROOT CAUSE:** `DOCs/Analysis/REGRESSION-AFTER-MOUNT-FIX-2026-09-13.md` §6 — ⚠ **NOT named; this crossing is
+measurement.** Crossing 44 failed 16 suites in a sweep; crossing 45 ran one of them (`dirhandle`) alone as the first
+program after a cycle and it passed. Failures in crossing 44 are interleaved with passes and mostly follow a ~10 s
+`freeSpace()` scan, but the scan does not always fail. **Product: whether failures belong to SUITES or to POSITION
+after the power cycle.**
+
+**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print `dca12da` — **unchanged; no rebuild of
+source.** (This commit touches documents only.)
+
+⭐ **BOARD TIME: 16 SUITES + 16 REFORMATS — about 15 minutes if they pass, up to ~60 if many stall.**
+
+⚠ **POWER-CYCLE THE BOARD FIRST.** The first reformat is the first program after it.
+
+**CARD:** the violet Gigastone Camera Plus 64GB `$0000_0F14`, seated; reformats authorized (never `$0000_0E2F`). If a
+different card is seated, stop.
+
+---
+
+## A. SIXTEEN SUITES, ONE AT A TIME, IN THIS ORDER (the reverse of crossing 44)
+
+For each suite, in order, run the pair and record it before moving on:
+
+```bash
+cd tools
+./run_regression.sh --reformat-only
+./run_test.sh ../src/regression-tests/<SUITE>.spin2 -t 180
+```
+
+| # | suite |
+|---|---|
+| 1 | `SD_RT_defrag_tests` |
+| 2 | `SD_RT_stress_tests` |
+| 3 | `SD_RT_cogcwd_tests` |
+| 4 | `SD_RT_multicog_tests` |
+| 5 | `SD_RT_dirhandle_tests` |
+| 6 | `SD_RT_volume_tests` |
+| 7 | `SD_RT_seek_tests` |
+| 8 | `SD_RT_multihandle_tests` |
+| 9 | `SD_RT_fatchain_tests` |
+| 10 | `SD_RT_write_integrity_tests` |
+| 11 | `SD_RT_read_write_tests` |
+| 12 | `SD_RT_file_ops_tests` |
+| 13 | `SD_RT_recovery_tests` |
+| 14 | `SD_RT_crc_validation_tests` |
+| 15 | `SD_RT_error_injection_tests` |
+| 16 | `SD_RT_crc_diag_tests` |
+
+⛔ **Do not stop at the first failure** — the whole map is the product. No cycle between suites. No re-runs.
+
+## Read into the hand-back
+
+One row per suite: position · suite · UTC start · result (totals, or the shape: stall with the 98 s arrival, silence,
+collapse) · log name. For each failure, the first failing test or the last 10 lines before silence, and whether a long
+`freeSpace()` scan preceded it. Put crossing 44's result for the same suite in the row beside it.
+
+## Pre-registered readings
+
+| reading | means |
+|---|---|
+| the same suites fail as in crossing 44, wherever they now run | suite-specific defects |
+| failures follow position (late fail, early pass) whatever the suite | accumulation since the power cycle |
+| everything passes | the suites between them in a sweep matter, or the failures are rate-limited |
+| a suite fails differently than in crossing 44 | report both; claim neither |
+
+Known framework behaviour, NOT findings: `[exec=N decl=1]` on passing tests, and a suite's last sub-test result printed
+by `Cog0` after the watermark — both are in the green 09-03 logs.
+
+---
+
+## WHAT IS NOT IN THIS CROSSING, AND WHY
+
+⛔ No gate 1, no `--include-format`, no other card, no held vehicles, no nearest-neighbour capture, no source change.
+
+## THE HAND-BACK
+
+The sixteen-row table, the per-failure detail, and the state left behind (card formatted or not, anything left running).
