@@ -1272,6 +1272,17 @@ DAT  ' ---- Singleton Control ----
         mb_inflight_cog                         LONG    -1                       ' Cog waiting in WAITATN, -1 when none
         mb_inflight_cmd                         LONG    0                        ' The command it is waiting on
         mb_inflight_seq                         LONG    0                        ' The sequence it stamped
+
+        ' WAKE ACCOUNTING -- printed only on a desync. An echo one behind means a caller woke
+        ' on an attention request that was not its own command's completion. Two sources can
+        ' do that and nothing else in the mailbox tells them apart: the worker sent TWO wakes
+        ' for one command, or something OTHER than the worker sent one. Counting both ends
+        ' separates them: wakes received == wakes sent says the worker over-woke; received >
+        ' sent says a foreign source. (Totals are global across caller cogs and async
+        ' completions wake a cog that is not waiting, so read them in a single-caller suite.)
+        mb_atn_sent                             LONG    0                        ' COGATNs the worker has issued, both sites
+        mb_wakes                                LONG    0                        ' WAITATNs callers have returned from
+        mb_done_ms                              LONG    0                        ' GETMS() at the worker's most recent completion wake
 #endif
 
         ' WORKER LOOP STATE (idle flush + clock tick)
@@ -5804,6 +5815,8 @@ PRI fs_worker() | cur_cmd, wr_status
         pb_data0 := E_NOT_MOUNTED
 #ifdef SD_INCLUDE_MAILBOX_CHECK
         mb_seq_echo := mb_worker_seq                                            ' Echo before the wake, always
+        mb_atn_sent++                                                           ' wake accounting: this is a wake
+        mb_done_ms := GETMS()
 #endif
         pb_cmd := CMD_NONE
         COGATN(1 << pb_caller)
@@ -6111,6 +6124,8 @@ PRI fs_worker() | cur_cmd, wr_status
 #else
     mb_seq_echo := mb_worker_seq
 #endif
+    mb_atn_sent++                                                               ' wake accounting: this is a wake
+    mb_done_ms := GETMS()
 #endif
     pb_cmd := CMD_NONE
     COGATN(1 << pb_caller)                                                      ' Wake the caller
@@ -6160,7 +6175,7 @@ PRI isLeapYear(year) : bLeapYear
     bLeapYear := false
 
 #ifdef SD_INCLUDE_MAILBOX_CHECK
-PRI send_command(op_cmd, p0, p1, p2, p3) : status | my_seq
+PRI send_command(op_cmd, p0, p1, p2, p3) : status | my_seq, wake_cmd, wake_ms
 #else
 PRI send_command(op_cmd, p0, p1, p2, p3) : status
 #endif
@@ -6281,8 +6296,16 @@ PRI send_command(op_cmd, p0, p1, p2, p3) : status
     ' is the discriminating test -- in the reap race pb_caller has already been
     ' overwritten with the NEW caller's id, so the caller test alone passes while the
     ' echo still names the command that actually ran.
+    wake_cmd := pb_cmd                                                          ' still our command = the worker had NOT finished
+    wake_ms := GETMS()
+    mb_wakes++
     mb_inflight_cog := -1
     if mb_seq_echo <> my_seq OR pb_caller <> COGID()
+      ' WHICH WAKE WAS THIS. pb_cmd_at_wake = this command's opcode -> woke before the worker
+      ' finished it (not our completion). atn_sent == wakes -> every wake had a worker COGATN
+      ' behind it, so the worker woke this cog twice; wakes > atn_sent -> a wake came from
+      ' something other than the worker. ms_since_done is the gap from the last completion.
+      debug("  [send_command] DESYNC DETAIL: pb_cmd_at_wake ", udec_(wake_cmd), " atn_sent ", udec_(mb_atn_sent), " wakes ", udec_(mb_wakes), " ms_since_done ", sdec_(wake_ms - mb_done_ms))
       if mb_mismatch_count == 0
         mb_bad_expect := my_seq
         mb_bad_echo := mb_seq_echo

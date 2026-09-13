@@ -1,0 +1,84 @@
+# Back to a working regression — what fails once mount works
+
+**2026-09-13 · container-side · follows `MOUNT-ROOT-CAUSE-2026-09-12.md`, whose §13 cause is fixed and confirmed**
+
+Stephen, 2026-09-12: *"We had a working regression before all of this happened, so we're on the hunt here.
+We have to get back to working regression."*
+
+---
+
+## 1 · The baseline and the gap
+
+| sweep | source | result |
+|---|---|---|
+| `tools/logs/sweep_260903-140711.txt` | `8c8b30d` (2026-09-03), the last green-era sweep | **508 pass / 8 fail**; every suite below that fails today passed or ran |
+| crossing 44, `tools/logs/sweep_crossing44.txt` | `4bead7f` (heartbeat removed, pin fixes, D-a/D-b/D-c) | **275 pass / 2 fail; 13 suites pass, 16 fail. No suite fails at `mount()`** |
+
+Between them sit **23 driver commits** and **7 test-utility commits**. The heartbeat's mount failure hid every
+one of them from 2026-09-04 to 2026-09-12, so none has run past mount on silicon until now.
+
+## 2 · The symptom set — crossing 44 (run notes SESSION 150 CROSSING 44, `ed968e0`), gathered before any theory
+
+| shape | suites | what was measured |
+|---|---|---|
+| **A · 98 s stall** | crc_diag, crc_validation, fatchain, multihandle, seek, defrag | a numeric field cut off mid-line, one `0` arriving 98.155-98.173 s later (`MOUNT-ROOT-CAUSE` §14) |
+| **B · silence, observer too** | file_ops, read_write, dirhandle, multicog, stress | output stops and cog 0's observer stops with it |
+| **C · cog 1 silent, observer keeps printing `idle`** | volume, write_integrity | write_integrity first: **seven content failures** `VERDICT: OTHER … Value: 3 (expected 0)` |
+| **D · collapse** | error_injection | after test #13 sat ~20 s in `freeSpace()`: cog `INIT` lines with garbage addresses, 424 control bytes |
+| **E · completed but wrong** | error_handling (19 ≠ 18), cogcwd (setup writes FILE_A/FILE_B failed), **recovery_tests green with 0 tests** | |
+
+**Anomalies with a specific shape** (each read from the log, not decoded):
+- `dirhandle`: four `MAILBOX DESYNC` lines, **each echo exactly one behind** — the first on the command
+  immediately after a 10.4 s `freeSpace()`.
+- `multicog`: reap roster `0 4 5` for workers launched on cogs 3, 4, 5.
+- `file_ops` #22: `[exec=4 decl=1]`.
+- error_injection's and the stalls' printed values contain `~` and `0_000_…` where numbers belong.
+
+⛔ **No candidate list is built from this yet.** Most shapes show *values that are wrong* — echoes, rosters,
+counts, printed numbers — which is where the one concrete driver-side signal (the desync) points.
+
+## 3 · The lead — a second wake after a long command
+
+`dirhandle_tests_260912-191817.log:40-41`:
+
+```
+19:16:28.915  Free Space: sd.freeSpace() = 122_134_336 sectors      <- cmd 15, seq 2, ~10.4 s, echo matched
+19:16:28.917  [send_command] MAILBOX DESYNC: cmd 12 cog 1 sent seq 3 got echo 2
+```
+
+Command 15's own echo matched, so its caller woke **after** the worker finished. Command 12's caller woke at
+once with command 15's echo, and every later command stayed one behind. So **a second attention request was
+already latched for cog 1** when command 12's `WAITATN()` began.
+
+**What the source rules out (read 2026-09-13):**
+- ⛔ **REFUTED — "send_command's wait was bounded and gave up during the long command."** `send_command` waits
+  with a bare, unbounded `WAITATN()`; commit `6ec5949` bounded the streamer's `WAITXFI`, not the caller.
+- The only `COGATN` senders in the driver and test utilities are the worker's two (mode rejection, normal
+  completion); the only drains are async's (`getResult`/`cancelAsync`), and dirhandle makes no async calls.
+
+**Two readings remain, and reading cannot separate them:** the worker issued **two** wakes for one command,
+or something **other** than the worker issued one.
+
+## 4 · The instrument — wake accounting (observe only, failure path)
+
+Under `SD_INCLUDE_MAILBOX_CHECK` (which every suite already exports):
+- the worker counts every `COGATN` it issues (`mb_atn_sent`) and stamps `mb_done_ms` at each;
+- `send_command` captures `pb_cmd` and `GETMS()` the instant `WAITATN()` returns and counts the wake (`mb_wakes`);
+- **on a desync only**, it prints `DESYNC DETAIL: pb_cmd_at_wake · atn_sent · wakes · ms_since_done`.
+
+Nothing is drained, retried or re-waited — that would be a workaround that hides the second wake.
+
+**Pre-registered readings, for the dirhandle desync:**
+
+| reading | means |
+|---|---|
+| `pb_cmd_at_wake` = the command's own opcode | the caller woke **before** the worker finished that command — not its completion wake |
+| `pb_cmd_at_wake` = 0 | the worker had finished (and cleared `pb_cmd`) when the caller woke |
+| `wakes` = `atn_sent` | every wake had a worker `COGATN` behind it → **the worker woke this cog twice** |
+| `wakes` > `atn_sent` | a wake came from **something other than the worker** |
+| no desync at all | not reproduced this run — report plainly; the counter build itself may have moved timing |
+
+## 5 · Provenance
+
+Crossing 44's summary table and the dirhandle, error_injection logs read directly; `send_command`, the worker's
+completion and rejection paths, and the async drains read at `4bead7f`; commit `6ec5949` read.

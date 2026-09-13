@@ -9530,7 +9530,7 @@ state left behind — including whether the P2 was left running a stalled progra
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-09-13, CROSSING 44. *** THIS IS THE ORDER ***
+# BENCH RUN ORDER — 2026-09-13, CROSSING 44. *** SPENT — RAN as session 150 (ed968e0): NO suite failed at mount (mount_tests 48/48); 13 of 29 pass, 16 fail; six show the 98 s stall; dirhandle shows MAILBOX DESYNC one-behind right after freeSpace. ***
 
 **PLAN ITEM:** «#188» the mount regression — step toward (3): get back to a working regression. Stephen,
 2026-09-12: *"We had a working regression before all of this happened, so we're on the hunt here. We have
@@ -9595,3 +9595,66 @@ test -f "$BATON_FILE" && echo "baton: $BATON_FILE"      # a silent no-op beats z
 
 The summary table, the per-failure detail above, the sweep log name, and the state left behind (card
 formatted or not, anything left running and how to stop it).
+
+---
+
+# ⭐ BENCH RUN ORDER — 2026-09-13, CROSSING 45. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#188» — get back to a working regression. Crossing 44 showed mount fixed in all 29 suites and 16
+suites still failing; this crossing takes the one concrete driver-side signal among them to a named source.
+
+**ROOT CAUSE:** `DOCs/Analysis/REGRESSION-AFTER-MOUNT-FIX-2026-09-13.md` §3-§4 — ⚠ **NOT named; this crossing is
+measurement.** In `dirhandle` the command right after a 10.4 s `freeSpace()` woke with the previous command's echo,
+and every later command stayed one behind: a second attention request was latched for the caller. The source rules
+out a bounded caller wait. Two readings remain — the worker woke the caller twice, or something else did — and a
+wake-accounting diagnostic added in this commit separates them.
+
+**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print the crossing-45 commit.
+
+⭐ **BOARD TIME: ONE REFORMAT AND ONE SUITE, UNDER FOUR MINUTES.**
+
+⚠ **POWER-CYCLE THE BOARD FIRST.** The reformat, then the suite, as the first programs after it.
+
+**CARD:** the violet Gigastone Camera Plus 64GB `$0000_0F14`, seated. The reformat is authorized (Stephen's
+2026-09-12 grant; never the unmarked `$0000_0E2F`). If the seated card is not `$0000_0F14`, stop.
+
+---
+
+## A. TWO STEPS
+
+```bash
+cd tools
+./run_regression.sh --reformat-only
+./run_test.sh ../src/regression-tests/SD_RT_dirhandle_tests.spin2 -t 180
+```
+
+| build | expected md5 (container, pnut-ts v1.55.5) |
+|---|---|
+| `SD_RT_dirhandle_tests` | `0a3880e4d2a4131698e0d4f4da1ce0e8` |
+
+⛔ md5 the `.bin` first; a mismatch is a STOP.
+
+**Read, verbatim, into the hand-back:** every `MAILBOX DESYNC` line and the `DESYNC DETAIL` line that follows each
+one; the 10 lines before the first desync with timestamps; the totals if printed; and if the suite goes silent, the
+last 20 lines and anything that arrives afterwards with timestamps.
+
+## Pre-registered readings — for the FIRST desync
+
+| reading | means |
+|---|---|
+| `pb_cmd_at_wake` = the desync line's `cmd` | the caller woke **before** the worker finished that command |
+| `pb_cmd_at_wake` = 0 | the worker had already finished when the caller woke |
+| `wakes` = `atn_sent` | every wake had a worker `COGATN` behind it → **the worker woke the caller twice** |
+| `wakes` > `atn_sent` | a wake came from **something other than the worker** |
+| `wakes` < `atn_sent` | the worker sent a wake nobody consumed — report the numbers |
+| no desync at all | not reproduced — report plainly and whether the suite then passed |
+
+---
+
+## WHAT IS NOT IN THIS CROSSING, AND WHY
+
+⛔ No other suite, no gate 1, no re-run. ⛔ No retirement or use of the held vehicles; no nearest-neighbour capture.
+
+## THE HAND-BACK
+
+Invocation · UTC start · md5 · result · log name; the verbatim lines above; which reading fired; state left behind.
