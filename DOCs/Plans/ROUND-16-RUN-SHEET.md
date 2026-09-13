@@ -9527,3 +9527,71 @@ before the stall with timestamps, **every** line that arrives after it with time
 
 One row per run: invocation · UTC start · md5 · result · log. The verbatim lines above, which rows fired, and the
 state left behind — including whether the P2 was left running a stalled program.
+
+---
+
+# ⭐ BENCH RUN ORDER — 2026-09-13, CROSSING 44. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#188» the mount regression — step toward (3): get back to a working regression. Stephen,
+2026-09-12: *"We had a working regression before all of this happened, so we're on the hunt here. We have
+to get back to working regression."* This sweep is **reconnaissance, not certification**: its product is
+the list of what still fails now that the mount cause is removed.
+
+**ROOT CAUSE:** `DOCs/Analysis/MOUNT-ROOT-CAUSE-2026-09-12.md` §13 — **named, confirmed on silicon both ways
+(crossing 42)**: the suite observer's heartbeat drove P32..P63 from cog 0. Removed in `8771442`. Commit
+`4bead7f` adds: the driver's two caller-cog `WXPIN` writes moved onto the worker, and the D-a/D-b/D-c bus
+defects fixed. ⚠ **Still open, §14:** `SD_RT_mount_tests` stalled after a long `freeSpace()` scan with
+one character every 98.17 s (crossings 42-43) — not named, and expected to show up in this sweep.
+
+**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print the crossing-44 commit.
+
+⭐ **BOARD TIME: ONE FULL GATE-1 SWEEP, ROUGHLY AN HOUR.**
+
+⚠ **POWER-CYCLE THE BOARD FIRST.**
+
+**CARD:** the violet Gigastone Camera Plus 64GB `$0000_0F14`, seated. **The sweep reformats before every
+suite, and that is authorized** — Stephen's 2026-09-12 grant covers every catalog card except the unmarked
+`$0000_0E2F`. The preflight identify confirms the PSN; if it is not `$0000_0F14`, stop before anything formats.
+
+---
+
+## A. ONE SWEEP
+
+```bash
+cd tools
+export BATON_FILE="$(git rev-parse --show-toplevel)/.claude/baton-round-16"
+export BATON_HOLDER=bench
+test -f "$BATON_FILE" && echo "baton: $BATON_FILE"      # a silent no-op beats zero times
+./run_regression.sh --log logs/sweep_crossing44.txt
+```
+
+## Read into the hand-back
+
+- The final summary table **verbatim**: every suite, its state, pass/fail counts, and reason.
+- For **every** failing suite: the first failing test's title and DIAG/diagnostic lines, and the log name.
+- For any suite that **stalled or timed out**: its last 20 lines with timestamps, **every** character that
+  arrived afterwards with timestamps, and whether it followed a long `freeSpace()`/FAT scan.
+
+## Pre-registered readings
+
+| reading | means |
+|---|---|
+| no suite fails at `mount()` | ⭐ the mount cause stays removed across all 29 suites |
+| any suite fails at `mount()` with `-3` | ⛔ the root cause is NOT fully closed — quote `error=`, `rxTimeouts=`, and the `init replies` / `DIAG: initReplies` line |
+| a suite stalls with characters ~98 s apart | the §14 stall — report its position and the preceding operation; not a stop, let the sweep continue |
+| a `STREAMER TIMEOUT` line anywhere | D-c's path ran on silicon — quote it and what the next transfer did |
+| a failure that names `RX_EXPIRED`, `E_TIMEOUT`, or a changed error code | possibly the D-a change surfacing — quote the test, expected and actual |
+| every suite passes | ⭐⭐ report it plainly; certification on the two named cards is the next crossing |
+
+---
+
+## WHAT IS NOT IN THIS CROSSING, AND WHY
+
+⛔ **No re-runs of a failing suite** — the list of failures is the product. ⛔ **No `--include-format`.**
+⛔ **No other card.** ⛔ **Do not retire or run** `SD_soft_la_test`, `SD_edge_wedge_probe`, `SD_la_pin_ident`
+(held candidates), and do not use `SD_bus_capture`'s nearest-neighbour form (must be re-certified first).
+
+## THE HAND-BACK
+
+The summary table, the per-failure detail above, the sweep log name, and the state left behind (card
+formatted or not, anything left running and how to stop it).
