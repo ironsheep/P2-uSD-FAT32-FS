@@ -9744,7 +9744,7 @@ The sixteen-row table, the per-failure detail, and the state left behind (card f
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-09-13, CROSSING 47. *** THIS IS THE ORDER ***
+# BENCH RUN ORDER — 2026-09-13, CROSSING 47. *** SPENT (PARTIAL) — RAN as session 150 (443cc72): pairs 1-8; green 8c8b30d stalls 3 of 7, dca12da 4 of 7 — not our commits. Pairs 9-11 not run. ***
 
 **PLAN ITEM:** «#188» — get back to a working regression.
 

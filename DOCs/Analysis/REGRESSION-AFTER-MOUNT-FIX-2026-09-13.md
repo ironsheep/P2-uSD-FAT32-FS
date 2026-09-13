@@ -173,3 +173,51 @@ pair **alternating** so neither arm owns the early slot. Pre-registered:
 | A passes the seven, B fails them | **our commits** — bisect the 23 driver + 7 framework commits (heartbeat patched out in the range) |
 | A and B both pass the seven | the **measurement build rescues HEAD** — layout or stack size is implicated; ordinary vs measurement next |
 | mixed within an arm | report the rates per arm; neither reading is claimed |
+
+## 8 · Crossing 47 (partial) — the green commit fails too (run notes SESSION 150 CROSSING 47, `443cc72`)
+
+Pairs 1-8 ran; Stephen stopped for the night before pairs 9-11 (recovery, cogcwd, stress). The seven regression pairs —
+the crossing's product — are complete. Both arms `--stack-report`, same card `$0000_0F14`, PNut-TS v1.55.5, one cycle.
+
+| pair | suite | A = green `8c8b30d` | B = `dca12da` |
+|---|---|---|---|
+| 1 | dirhandle | ✅ 25/25 | ✅ 25/25 |
+| 2 | multicog | ✅ 16/16 | ⛔ workers reaped at #8 and #10, wedge at #13 |
+| 3 | volume | ✅ 38/38 | ✅ 38/38 |
+| 4 | seek | ⛔ collapse after #5 (`Cog5 INIT $FA9B_ABD5 $0000_0000 load` + binary) | ⛔ 98 s stall at #8 |
+| 5 | multihandle | ⛔ silence at #6, 66 ms after the scan line | ⛔ silence after #5, 67 ms after the scan line |
+| 6 | error_injection | ⛔ silence at #38, ~141 s | ⛔ silence after #35, ~141 s |
+| 7 | crc_diag | ✅ 19/19 | ✅ 19/19 |
+| 8 | write_integrity (already failing) | ✅ 13/13 | ⚠ 9/4 (#8-#11) |
+
+**Tally over the seven: A 4 pass / 3 stall · B 3 pass / 4 stall. Pre-registered row fired: "A fails the seven at a rate
+like B".**
+
+### 8.1 What is now established
+
+1. ⭐ **The post-mount-fix failures are NOT caused by the 23 driver + 7 framework commits since 09-03.** Source that passed
+   all seven on 09-03 stalls three of them today, with the same shapes — including a collapse into a garbage-address cog
+   `INIT`, which is memory or stream corruption in code that predates every change under suspicion. **A bisect would
+   have been wasted bench time and is struck.**
+2. **Something outside the source has moved since the 09-03 sweep** — or that sweep was a good draw from a rig that was
+   already marginal. «#167»'s 98 s signature was first seen 2026-09-01, before it; the rule it left behind was *only the
+   first run after a cycle is trustworthy*.
+3. **The failures are non-deterministic per run** (crossings 45-47): one binary passes and fails; pairs 5 and 6 fail at
+   nearly the same point in both arms, so the failure point tracks the SUITE's activity, not the build.
+4. **The long `freeSpace()` scan is still the strongest co-occurrence** — pair 5 in both arms goes silent 66-67 ms after it.
+   It does not cover multicog (no scan) or pair 6's late silence.
+5. **Stack exonerated for these stalls** (§7.1) — the measurement build (512 longs) stalls just as the shipping build does.
+
+### 8.2 Not claimed
+
+- `write_integrity` A 13/13 vs B 9/4 — n = 1, and A's own 09-03 sweep scored 9/4. Recorded, not a lead.
+- Which non-source variable moved. The candidates the record allows, none yet discriminated: **the card** (`$0000_0F14`,
+  reformatted ~50 times since 2026-09-12), **the board** (the «#167» state), **the host link** (PNut-Term-TS v1.0.5 on both
+  dates; the terminal's decode of a corrupted stream is not separable from the P2's emit on these logs), **the compiler**
+  (v1.55.5 on both dates as far as recorded; the 09-03 build was not logged).
+
+### 8.3 Next — short, one variable at a time (Stephen, 2026-09-13: *"we need shorter bench runs"*)
+
+The cheapest discriminator is **the card**, and it is also on the plan's path: gate 1 must pass on the red Lexar A1 64GB and
+the Gigastone 8GB. A crossing of **one card swap and the three suites that failed in BOTH arms** (seek, multihandle,
+error_injection; ~70 s of suites + reformats, ≤ 15 min board time with `-t` capped near 3× green) answers *card or not*.
