@@ -33378,3 +33378,210 @@ Both binaries compiled with `Object cache: 2 hit(s), 0 miss(es)`.
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh beat-daemon` until the flip, when it exits on custody leaving. After the flip,
   `baton.sh wait` for the bench. Stop with `pkill -f "baton.sh wait"`.
+
+---
+
+# SESSION 150 — CROSSING 44. THE SWEEP RAN TO THE END: 13 SUITES PASS, 16 FAIL. NO SUITE FAILED AT mount(). SIX SUITES SHOW THE ~98 s STALL
+
+**Bench (executing agent, macOS host).** Source under test `4bead7f` (`git log --oneline -1 -- src/ diagnostic-tests/`),
+verified before the sweep; `src/` and `diagnostic-tests/` clean; the sweep banner reports the same `Source: 4bead7f`.
+Board: power cycle **asserted by Stephen** ("rdy"); the sweep was the first program after it. Card: the sweep's own
+preflight identify read `SN:$0000_0F14` (violet Gigastone Camera Plus 64GB) before anything formatted. Invocation, from
+`tools/`, as one command because exports do not persist between the bench's shell calls:
+`BATON_FILE=<abs>/.claude/baton-round-16 BATON_HOLDER=bench ./run_regression.sh --log logs/sweep_crossing44.txt`.
+`run_regression.sh` was checked to read both variables (lines 1365-1384) before the run.
+
+**How the logs were read.** A read-only `bench-evaluator` was dispatched over the 16 failing logs plus `recovery_tests`.
+It returned only its cross-log block, not the per-log blocks the brief asks for, and **two of its numbers were wrong**
+(below), so every figure in this hand-back was read or recomputed by the bench from the log lines cited. The bench read the
+**tails** of all 17 logs (ranges given per suite) and `cogcwd`, `recovery`, `error_handling` (120-164) in full or near-full;
+`error_injection` lines 100-187 were read with each line clipped to 240 characters because the file is too large to open.
+⚠ **Where this hand-back says a string is absent from a whole log, that rests on the evaluator's full reads, not the bench's.**
+
+## 1. The summary table, verbatim (`logs/sweep_crossing44.txt`)
+
+```
+  #    Suite                                   Pass  Fail  Time
+  --   --------------------------------------  ----  ----  ----
+   1  SD_RT_mount_tests                         48     0   58s
+   2  SD_RT_raw_sector_tests                    14     0    3s
+   3  SD_RT_multiblock_tests                    10     0    3s
+   4  SD_RT_register_tests                      17     0   13s
+   5  SD_RT_speed_tests                         21     0   15s
+   6  SD_RT_crc_diag_tests                       0     0  120s
+   7  SD_RT_v180_contract_tests                 18     0    3s
+   8  SD_RT_error_handling_tests                18     1    4s  (count-mismatch)
+   9  SD_RT_error_injection_tests                0     0  181s  (count-mismatch)
+  10  SD_RT_crc_validation_tests                 0     0  121s
+  11  SD_RT_recovery_tests                       0     0    3s
+  12  SD_RT_guard_limb_tests                    36     0    4s
+  13  SD_RT_file_ops_tests                       0     0  121s
+  14  SD_RT_read_write_tests                     0     0  180s
+  15  SD_RT_write_integrity_tests                0     0  180s
+  16  SD_RT_fatchain_tests                       0     0  121s
+  17  SD_RT_multihandle_tests                    0     0  121s
+  18  SD_RT_seek_tests                           0     0  121s
+  19  SD_RT_volume_tests                         0     0  121s
+  20  SD_RT_subdir_ops_tests                    18     0    3s
+  21  SD_RT_directory_tests                     33     0   26s
+  22  SD_RT_dirhandle_tests                      0     0  121s
+  23  SD_RT_fifo_tests                          21     0    3s
+  24  SD_RT_multicog_tests                       0     0  121s
+  25  SD_RT_cogcwd_tests                         0     1    3s
+  26  SD_RT_timestamp_tests                      8     0   13s
+  27  SD_RT_stress_tests                         0     0  121s
+  28  SD_RT_async_tests                         13     0    4s
+  29  SD_RT_defrag_tests                         0     0  121s
+  --   --------------------------------------  ----  ----  ----
+       TOTAL                                    275     2 2029s
+       card reformats (29)                                 335s
+```
+
+Around it: compile 29/29 · consumer compile 15 programs · singleton-diamond check PASS · preflight identify OK
+(`SN:$0000_0F14`) · sweep-start fsck `clean, nothing to reclaim` · baseline reformat OK · **every reformat OK** ·
+closing audit `OK (23/23)`. `FAILED SUITES (16)` as listed in the transcript. Sweep exit code 1.
+
+⚠ **`SD_RT_recovery_tests` is shown PASSING with 0 tests** (row 11, not in the failed list). See §3.
+
+## 2. Pre-registered readings
+
+| reading | fired? |
+|---|---|
+| **no suite fails at `mount()`** | ⭐ **FIRED.** `mount_tests` 48/0; every failing suite whose log the bench read got past mount (volume label `P2-BENCH` printed in crc_diag:29, crc_validation:29, dirhandle:27, read_write:28, volume:28, recovery:28). The evaluator reports no mount error in any of the 17. |
+| any suite fails at `mount()` with `-3` | **no** |
+| **a suite stalls with characters ~98 s apart** | ⭐ **FIRED in SIX suites** (table in §4) |
+| a `STREAMER TIMEOUT` line anywhere | **no** in any line the bench read; the evaluator reports none in its full reads |
+| a failure naming `RX_EXPIRED`, `E_TIMEOUT`, or a changed error code | **no** named string. `write_integrity` has content failures `Value: 3 (expected 0)` (§3) |
+| every suite passes | no |
+
+## 3. Every failing suite — first failure, diagnostics, stall detail (local time; log in `tools/logs/`)
+
+The suites fall into five shapes, **as read**:
+
+**A. ~98 s stall: a numeric field cut off, one `0` ~98 s later, then the 120 s timeout** (six suites, §4).
+
+**B. Silence with no arrival — the observer goes quiet too:**
+
+- **`file_ops_tests`** (`_260912-185958.log`, read 164-195) — #20 and #21 pass (earlier lines not read by the bench). Last lines:
+  `18:58:10.658 * Test #22: Open all 3 files simultaneously` · `18:58:10.673 Sub-Test Results: count=4, Pass: 4, Fail: 0 [exec=4 decl=1]`
+  — ⚠ **exec=4 against decl=1**, and the `-> pass` line never printed. Then nothing for **107.389 s** to
+  `18:59:58.062 [SYSTEM] Timeout expired`. 11 control bytes sanitized.
+- **`read_write_tests`** (`_260912-190310.log`, read 20-54) — no test ran. After `freeSpace()` (cmd 15 twice) and a second
+  cmd 15 (seq 14, two observer lines), `19:00:32.887 * Geometry: secPerClus = 64 ... freeClus = 1_908_349`, the group-separator
+  line at .888, then **`19:00:32.955 ��~��~`** (2 control bytes sanitized), then nothing for **157.842 s** to the timeout.
+- **`dirhandle_tests`** (`_260912-191817.log`, read 15-45) — no test ran. After `freeSpace()`:
+  `19:16:28.917 [send_command] MAILBOX DESYNC: cmd 12 cog 1 sent seq 3 got echo 2 pb_caller 1`, then three more at
+  `.999 cmd 35 seq 19/echo 18`, `29.014 cmd 35 seq 22/echo 21`, `29.098 cmd 35 seq 30/echo 29` — each echo one behind.
+  `19:16:29.162 * Test structure created`, then nothing for **107.794 s** to the timeout.
+- **`multicog_tests`** (`_260912-192044.log`, read 70-109) — #8 printed `-> pass` (earlier lines not read by the bench). #8 launched `Cog3/4/5 INIT`; the observer then read
+  `MAILBOX: cog 3 waiting on cmd 0 seq 8` six times (t=5..30s). `19:19:15.764 *** waitForWorkers TIMEOUT (30s): reaping hung
+  worker cog(s) ***`, `MAILBOX BEFORE REAP: in-flight cog ~ cmd ~ seq ~ desyncs so far` (control bytes in the values),
+  `19:19:15.779 REAP ROSTER: 0 4 5 (-1 = already stopped; status 1 1 1)` — ⚠ **the roster reads `0 4 5`; the workers were
+  launched on cogs 3, 4, 5.** `19:19:15.830 * Test #` (number missing), then nothing for **88.162 s** to the timeout.
+  9 control bytes sanitized.
+- **`stress_tests`** (`_260912-192337.log`, read 18-47) — after `freeSpace()`, geometry, `Created STRESS_R.TXT (5_120 bytes)`,
+  `Created STRESS_W.TXT (empty)`, `* Test #1: Reader integrity during concurrent write`, `19:21:49.506 Cog3 INIT $0000_0FA8
+  $0000_1900 jump`, then nothing for **107.796 s** to the timeout.
+
+**C. Cog 1 silent, the OBSERVER KEEPS RUNNING (`MAILBOX: idle (no caller waiting)` every 5 s to the timeout):**
+
+- **`volume_tests`** (`_260912-191512.log`, read 14-80) — no test ran. After `freeSpace()`:
+  `19:13:24.839 Original Label saved: [P2-BENCH   ]`, then cog 1 printed nothing more; the observer printed `t=15s` through
+  `t=115s`, every line `idle (no caller waiting)`, depth 83, to `19:15:12.518 Timeout expired`.
+- **`write_integrity_tests`** (`_260912-190623.log`, read 20-185) — **SEVEN CONTENT FAILURES**, then the same silence.
+  First failure, verbatim:
+  ```
+  19:03:25.651  * Test #2: Write/verify at sector boundary
+  19:03:25.660      VERDICT: OTHER -- content wrong but NOT a bit shift; look elsewhere
+  19:03:25.660    Sub-Test: content verdict
+  19:03:25.661    Value: 3 (expected 0)
+  19:03:25.661     -> Sub-FAIL
+  19:03:25.661    Sub-Test Results: count=1, Pass: 0, Fail: 1 [exec=3 decl=3]
+  19:03:25.661     -> FAIL
+  ```
+  The same three lines (`VERDICT: OTHER`, `Value: 3 (expected 0)`, `-> FAIL`) for **#2, #5, #7** (sector boundary) and
+  **#8, #9, #10, #11** (cluster boundary). #1, #3, #4, #6 pass. ⚠ The evaluator counted six; it is seven.
+  Then `19:03:26.907 * Test #12: Three files written interleaved`, and cog 1 printed nothing more; the observer printed
+  `t=5s` to `t=175s`, all `idle`, depth 151, to `19:06:23.820 Timeout expired`. No totals.
+
+**D. `error_injection_tests` — output collapses into garbage** (`_260912-185501.log`, lines 100-187 read clipped):
+#13-#18 and "#~" (19) pass; #13 took 21 s with the observer showing `cog 1 waiting on cmd 15`. #17's line already reads
+`Sub-Test Results: count=~, Pass: ~, Fail: ~ [exec=~ decl=~]` and #19's heading `* Test #~:`. Then:
+`18:52:26.007 * Test #20: Failed move never leaves the file in two directories`, and within 70 ms
+`Cog5 INIT $0000_0000 $0000_0000 load`, `Cog6 ... load`, `Cog7 ... load`, `Cog4 ... load`, `Cog4 INIT $0000_0000 $0000_0000 jump`,
+a line of binary ending `Cog4  *  BAD TEST COUNTS: 0 <> 0 ( 0 tests)`, `Cog1 INIT $0000_0000 $0000_0000 jump`,
+`Cog0 INIT $FD67_CE28 $0000_01E4 load`, more binary, then a run of `Cog0`/`Cog2`/`Cog3` `INIT` lines with non-address values
+(e.g. `Cog1 INIT $4367_6E6F $2006_0074 jump`). Last output `18:52:28.547` (binary); nothing for **153.047 s** to
+`18:55:01.594 Timeout expired`. **424 control bytes sanitized.** The sweep labelled it `count-mismatch`. Not decoded.
+
+**E. Completed, but wrong:**
+
+- **`error_handling_tests`** (`_260912-185149.log`, read 120-164) — every test line read shows `-> pass` (#14-#19); the suite
+  printed `Error Handling Tests Complete`, then `18:51:48.430 *  BAD TEST COUNTS: 19 <> 18 (missing 1 tests)` and
+  `* 19 Tests - Pass: 18, Fail: 1`, then `END_SESSION`. The one "fail" is the count mismatch; lines 1-119 were not read by the
+  bench, so whether a `-> FAIL` exists earlier rests on the evaluator (it reports none).
+- **`cogcwd_tests`** (`_260912-192059.log`, read in full, 46 lines) — first and only failure, verbatim:
+  ```
+  19:20:58.610    Creating test directories...
+  19:20:58.626    Test directories cleaned up
+  19:20:58.690      FAILED to write FILE_A.TXT
+  19:20:58.798      FAILED to write FILE_B.TXT
+  19:20:58.798  * init VAR
+  19:20:58.798  * Test #1: SETUP: create CWD test directories
+  19:20:58.814    SETUP FAILED - skipping dependent tests
+  19:20:58.814     -> FAIL
+  ```
+  `1 Tests - Pass: 0, Fail: 1`, `END_SESSION`. No DIAG printed. ⚠ "Test directories cleaned up" is printed immediately after
+  "Creating test directories...".
+- **`recovery_tests`** (`_260912-185729.log`, read in full, 39 lines) — shown PASSING. It mounted, printed
+  `Dummy-CRC card: dummyCRC = 0`, `SD Card Information:`, `Volume Label: P2-BENCH`, then **directly** the watermarks and
+  `18:57:28.656 * 0 Tests - Pass: 0, Fail: 0`, then `END_SESSION`. **No test group and no test ran.**
+
+## 4. The ~98 s stalls — every arriving character, recomputed by the bench
+
+| suite (log) | line cut off (verbatim) | stall line time | arrival | interval | preceded by |
+|---|---|---|---|---|---|
+| crc_diag (`185118`, 20-47) | `* Test #0_000_000_..._000_0` (the first heading in the CRC Counter Initial State group) | 18:49:30.721 | `0` 18:51:08.876 | **98.155 s** | `freeSpace()` ~10.3 s (cmd 15 ×2) then group header; no test yet |
+| crc_validation (`185714`, 18-44) | `Sub-Test Results: count=` (Test #1, forced read CRC; prior line `retries before=0 after=1 errCount=1`) | 18:55:16.126 | `0` 18:56:54.284 | **98.158 s** | a forced-CRC-error read |
+| fatchain (`190836`, 10-36) | `* Geometry: secPerClus = ` | 19:06:48.127 | `0` 19:08:26.300 | **98.173 s** | `freeSpace()` (cmd 15 ×2), no test yet |
+| multihandle (`191048`, 164-191) | `GROUP STACK: ` (Handle Pool Recycling group; #19-#21 read, all pass) | 19:09:00.437 | `0` 19:10:38.594 | **98.157 s** | #21 use-after-close pass |
+| seek (`191300`, 73-100) | `GROUP STACK: 0_000_..._000_0` (Cross-Sector Seeks group; #8-#11 read, all pass) | 19:11:12.351 | `0` 19:12:50.510 | **98.159 s** | #11 read byte at 256 pass |
+| defrag (`192604`, 66-93) | `* Test #0_000_..._000_0` (Compaction Does Not Touch Other Files group; #6-#9 read, all pass) | 19:24:19.372 | `0` 19:25:57.530 | **98.158 s** | #9 compactFile on empty file pass |
+
+- Each suite ran at the 120 s timeout, so **only one arrival fits**; the timeout followed it by 6.7-19.8 s.
+- In five of the six the cut line came **51-68 ms** after the Cog1 line before it (crc_diag .653→.721, crc_validation
+  .075→.126, multihandle .386→.437, seek .283→.351, defrag .306→.372). In fatchain it came 371 ms after an observer line
+  (47.756→48.127).
+- ⚠ **The evaluator reported crc_diag at 108.155 s**, having "corrected" the stall line to 18:49:20.721. Line 42 reads
+  **18:49:30.721**; the interval is **98.155 s**, inside the cluster.
+- Crossings 42-43 on `8771442` recorded 98.167-98.169 s for the same signature in `mount_tests`; here all six are
+  **98.155-98.173 s**. `mount_tests` itself did **not** stall this sweep.
+
+## 5. ANOMALIES — recorded, not decoded
+
+1. **`recovery_tests` passes with zero tests** (§3E) — the sweep counts it green.
+2. **`file_ops` #22: `[exec=4 decl=1]`**, and its `-> pass` never printed.
+3. **`multicog` reap roster `0 4 5`** for workers launched on 3, 4, 5.
+4. **`dirhandle` four `MAILBOX DESYNC` lines, each echo exactly one behind the sent sequence.**
+5. **Two silence classes differ in the observer**: in B and A the observer stops with cog 1; in C it keeps printing `idle`.
+6. **Control bytes in the debug stream**: error_injection 424, file_ops 11, multicog 9, read_write 2 (the evaluator also
+   reports error_handling 4; not read by the bench).
+7. **`cogcwd`** prints "Test directories cleaned up" straight after "Creating test directories..." and before the writes fail.
+8. Worker-stack watermarks: deepest 143/192 (`error_handling`, `subdir_ops`); suites that stalled report `-`.
+9. The evaluator's report omitted `cogcwd` entirely and miscounted two figures (§3, §4) — its output was used only as a
+   pointer to line numbers.
+
+## 6. What I did NOT do
+
+- **No re-runs** of any failing suite (brief). No `--include-format`, no other card, none of the held vehicles.
+- No decoding of `Value: 3`, the reap roster, the desync echoes, the `INIT` values, or the 98 s interval. No source touched.
+
+## 7. ⛔ STATE LEFT BEHIND
+
+- **Board:** powered. Cycled once (Stephen's "rdy") before the sweep, not since. The sweep ended with the closing audit, which
+  completed (`23/23`), so the P2 last ran the audit program, not a stalled suite.
+- **Card:** violet Gigastone `$0000_0F14`, seated. **REFORMATTED by the sweep** (baseline + before each suite + after fatchain,
+  29 reported), last reformat before `defrag_tests`; `defrag_tests` then ran and stalled; the closing audit read it `23/23`.
+- **Fixtures:** untouched, none requested.
+- **Left running:** nothing from the sweep (exited). `baton.sh beat-daemon` (restarted once after its 2 h cap) until the flip,
+  when it exits on custody leaving. After the flip, `baton.sh wait` for the bench. Stop with `pkill -f "baton.sh wait"`.
