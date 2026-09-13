@@ -33883,3 +33883,143 @@ The only cmd 15 scan ran during #13 (~21 s, ended 23:40:17.005). No stray `INIT`
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh beat-daemon` until the flip, when it exits on custody leaving. After the flip, `baton.sh wait` for the
   bench. Stop with `pkill -f "baton.sh wait"`.
+
+---
+
+# SESSION 150 — CROSSING 47 (PARTIAL). PAIRS 1-8 RUN, 9-11 NOT RUN. THE GREEN COMMIT FAILS THE SEVEN AT A RATE LIKE TODAY'S: A 4 PASS / 3 STALL, B 3 PASS / 4 STALL
+
+**Bench (executing agent, macOS host).** ⛔ **PARTIAL HAND-BACK.** Stephen stopped the session for the night after pair 8
+(*"when you are at a breaking point we need to stop for the night"*). **Pairs 9-11 (recovery, cogcwd, stress — six runs) were
+not run.** The seven regression pairs (1-7), which carry the brief's product, are complete.
+
+Arm B source `dca12da` (`git log --oneline -1 -- src/ diagnostic-tests/`), unchanged, clean. Arm A: `8c8b30d` extracted with
+`git archive | tar` into `/tmp/green8c8b` (the directory did not exist beforehand); `grep -c HEARTBEAT
+/tmp/green8c8b/src/regression-tests/isp_rt_utilities.spin2` → **0**. `pnut-ts --version` → **PNut-TS: v1.55.5**. Board: power cycle
+**asserted by Stephen** ("rdy"); reformat #1 was the first program after it. Card: violet Gigastone Camera Plus 64GB `$0000_0F14`,
+identified at 05:47:11Z (crossing 46) and not reseated. Every run was `--stack-report -t 180`, preceded by a live-tree
+`--reformat-only` (16 reformats, all OK, 11-13 s). Arm A logs are copied to `tools/logs/c47_armA/`.
+
+## 1. The runs
+
+UTC starts from each log's first timestamp (local MDT + 6 h). "WM" = the `* STACK WATERMARK` line (worker stack, this build 512 longs).
+
+| run | pair | arm | suite | UTC start | md5 | result | WM | log |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 1 | A | dirhandle | 06:08:24 | `47de9eca` | ✅ **25/25 PASS**, 12 s | 135 of 512 | `c47_armA/SD_RT_dirhandle_tests_260913-000836.log` |
+| 2 | 1 | B | dirhandle | 06:12:03 | `f192ad59` | ✅ **25/25 PASS**, 13 s | 136 of 512 | `SD_RT_dirhandle_tests_260913-001215.log` |
+| 3 | 2 | B | multicog | 06:12:45 | `e32c34ca` | ⛔ **wedge**: #8 and #10 workers reaped, #9 and #11 FAIL, #13 stuck with the observer alive | — | `SD_RT_multicog_tests_260913-001545.log` |
+| 4 | 2 | A | multicog | 07:19:39 | `0f6f5563` | ✅ **16/16 PASS**, 3 s | 135 of 512 | `c47_armA/SD_RT_multicog_tests_260913-011942.log` |
+| 5 | 3 | A | volume | 07:24:42 | `d943b492` | ✅ **38/38 PASS**, 45 s | 138 of 512 | `c47_armA/SD_RT_volume_tests_260913-012527.log` |
+| 6 | 3 | B | volume | 07:32:06 | `619f0964` | ✅ **38/38 PASS**, 46 s | 147 of 512 | `SD_RT_volume_tests_260913-013253.log` |
+| 7 | 4 | B | seek | 07:33:22 | `98b7b4c8` | ⛔ **98 s stall** at #8 (`seekHandle(255): ` cut, `0` after 98.157 s) | — | `SD_RT_seek_tests_260913-013622.log` |
+| 8 | 4 | A | seek | 08:09:19 | `69e14db4` | ⛔ **collapse** after #5: `Cog5 INIT $FA9B_ABD5 $0000_0000 load` + 107 control bytes, then silence | — | `c47_armA/SD_RT_seek_tests_260913-021219.log` |
+| 9 | 5 | A | multihandle | 08:15:04 | `797a3774` | ⛔ **silence** at the #6 heading, 168.348 s | — | `c47_armA/SD_RT_multihandle_tests_260913-021804.log` |
+| 10 | 5 | B | multihandle | 09:07:08 | `0a10ca9b` | ⛔ **silence** after #5, 168.022 s | — | `SD_RT_multihandle_tests_260913-031008.log` |
+| 11 | 6 | B | error_injection | 09:10:54 | `7e694dcb` | ⛔ **silence** after #35, 140.901 s (no FAIL line in #1-#35) | — | `SD_RT_error_injection_tests_260913-031354.log` |
+| 12 | 6 | A | error_injection | 09:16:47 | `925b010b` | ⛔ **silence** at the #38 heading, 141.669 s (no FAIL line) | — | `c47_armA/SD_RT_error_injection_tests_260913-031947.log` |
+| 13 | 7 | A | crc_diag | 09:20:44 | `61f62fdb` | ✅ **19/19 PASS**, 13 s | 135 of 512 | `c47_armA/SD_RT_crc_diag_tests_260913-032057.log` |
+| 14 | 7 | B | crc_diag | 09:28:25 | `ccc70ba5` | ✅ **19/19 PASS**, 13 s | 136 of 512 | `SD_RT_crc_diag_tests_260913-032838.log` |
+| 15 | 8 | B | write_integrity | 09:30:11 | `134c38f1` | ⚠ **completed 9 pass / 4 FAIL** (#8-#11, `Value: 3 (expected 0)`), 5 s | 147 of 512 | `SD_RT_write_integrity_tests_260913-033016.log` |
+| 16 | 8 | A | write_integrity | 09:34:50 | `7e7eca74` | ✅ **13/13 PASS**, 5 s (A's own 09-03 sweep: 9/4) | 138 of 512 | `c47_armA/SD_RT_write_integrity_tests_260913-033455.log` |
+| — | 9 | A, B | recovery | — | — | **NOT RUN** (stopped for the night) | — | — |
+| — | 10 | B, A | cogcwd | — | — | **NOT RUN** | — | — |
+| — | 11 | A, B | stress | — | — | **NOT RUN** | — | — |
+
+## 2. Per-arm tally over the seven regression suites (pairs 1-7)
+
+| arm | pass | complete-with-fails | stall |
+|---|---|---|---|
+| **A** (green `8c8b30d`) | **4** (dirhandle, multicog, volume, crc_diag) | 0 | **3** (seek collapse, multihandle silence, error_injection late silence) |
+| **B** (`dca12da`) | **3** (dirhandle, volume, crc_diag) | 0 | **4** (multicog wedge, seek 98 s, multihandle silence, error_injection late silence) |
+
+Against A's own 09-03 sweep, which passed all seven: A now stalls three of them.
+
+## 3. Pre-registered readings
+
+| reading | fired? |
+|---|---|
+| **A fails the seven at a rate like B** | ⭐ **FIRED** — A 3 of 7 stall, B 4 of 7 stall |
+| A passes the seven, B fails them | **no** |
+| A and B both pass the seven | **no** |
+| **mixed within an arm** | ⭐ **also true of both arms** — rates reported above; nothing further claimed |
+
+## 4. Per-failure detail (local time in the quotes)
+
+**Run 3, B multicog** (read with the repeating observer lines filtered out). #1 `start() cog ID: 2`. #1-#8 pass. After #8:
+`00:13:16.922 *** waitForWorkers TIMEOUT (30s): reaping hung worker cog(s) ***` · `MAILBOX BEFORE REAP: in-flight cog 5 cmd 38 seq 11
+desyncs so far 0` · `REAP ROSTER: 3 4 5 (-1 = already stopped; status 1 1 1)`. #9 FAIL: all three workers `STATUS_FAIL`,
+`Failed workers (0-2 acceptable): 3`. #10 launched `Cog2 INIT $0000_0FA8 $0000_1907 jump`, `Cog3 …`, `Cog4 …`, then
+`MAILBOX: cog 2 waiting on cmd 30 seq 12` to a second reap (`REAP ROSTER: 2 3 4`). #11 FAIL (`Workers that didn't complete Value: 3`).
+#12 pass. `00:13:46.956 * Test #13: One cog's failure does not disturb another cog's slot`, then the observer printed
+`MAILBOX: cog 1 waiting on cmd 10 seq 14` every 5 s to t=175s, and
+`00:14:51.691 *** WEDGE: cog 1 has been on cmd 10 seq 14 with stack depth 76 for 60 s and nothing has moved. ***` /
+`*** The caller published that command and slept. The worker never answered.` No `freeSpace()` in this suite.
+
+**Run 7, B seek.** #1-#7 pass (the log's opening lines were not read), `01:33:34.434 * Test #8: seek(255) - position 255`,
+`01:33:34.486 seekHandle(255): ` (cut, 52 ms after the heading), `01:35:12.643 0` (98.157 s), timeout. Same test and interval as
+crossing 46's seek.
+
+**Run 8, A seek.** `freeSpace()` ~10 s ended `02:09:31.102`; #1-#5 pass by `.128`; then `02:09:31.128 Cog5 INIT $FA9B_ABD5
+$0000_0000 load` and three lines of binary to `02:09:31.275`; silence to the timeout at `02:12:19.502`. 107 control bytes.
+
+**Run 9, A multihandle.** `freeSpace()` ended `02:15:15.828`; `Created: MHTEST1.TXT` … `MHTEST4.TXT`; #1-#5 pass;
+`02:15:15.894 * Test #6: Opening 7th file returns E_TOO_MANY_FILES` (66 ms after the scan line); nothing to `02:18:04.242`.
+
+**Run 10, B multihandle.** `freeSpace()` ended `03:07:20.146`; four `Created: ` lines **with empty names**; #1-#5 pass; one blank
+`Cog1` line at `03:07:20.213` (67 ms after the scan line); nothing to `03:10:08.235`.
+
+**Run 11, B error_injection.** Filtered for `FAIL|STREAMER|INIT|cmd 15|Tests - `: no `FAIL`, no `STREAMER`; `cmd 15` observer
+lines at seq 180/182 (log lines 108-114) and seq 500 (lines 223-225); the only mid-run `INIT` is `03:11:33.388 Cog2 INIT $0000_0FA8 $0000_714C jump` during #35.
+`#35: stop() returns the outcome of its final unmount` → pass at `03:11:33.605`, a blank line, then nothing to `03:13:54.506`.
+The observer printed nothing after t=35s.
+
+**Run 12, A error_injection.** Same filter: no `FAIL`, no `STREAMER`; one mid-run `Cog2 INIT` at `03:17:25.281`. #36, #37 pass
+(`[sticky] wrote=512 errCount=1 close=-5`); `03:17:25.888 * Test #38: A later clean write does not erase the report`; nothing to
+`03:19:47.557`.
+
+**Run 15, B write_integrity.** #8, #9, #10, #11 (cluster boundary) each `Value: 3 (expected 0)` / `-> FAIL`; #1-#7, #12, #13 pass;
+`13 Tests - Pass: 9, Fail: 4`.
+
+## 5. Deviations from the brief — how the runs were actually issued
+
+1. **Runs 1-4** used the brief's `cd /tmp/green8c8b/tools && ./run_test.sh …` for arm A. The harness resets the shell's working
+   directory out of `/tmp`, so that form cannot be a plain call and **each arm-A run raised an approval prompt**. **Run 4 started
+   ~63 min after reformat #4** (~06:16Z → 07:19:39Z) while the prompt waited.
+2. **Runs 5, 8, 9, 12, 13**: the arm-A reformat and run were issued as **one command** (`./run_regression.sh --reformat-only && cd
+   /tmp/green8c8b/tools && ./run_test.sh …`) so a prompt wait could not separate them. Each still prompted; run 8's command waited
+   ~33 min before starting. The reformat always ran immediately before its suite.
+3. **Stephen, at run 14:** *"you need to stop using commands that prompt... it's just burning wall clock."*
+4. **Run 16, first attempt (~09:33Z): an invocation error by the bench.** The live `./run_test.sh` was given arm A's absolute test
+   path on the claim that it would compile arm A's sources; it computes `-I` from **its own** project root, so the compile failed
+   (`Cannot find micro_sd_fat32_fs.spin2`). Nothing was downloaded; the card had no program after reformat #16.
+5. **Run 16, as run:** `bash /tmp/green8c8b/tools/run_test.sh /tmp/green8c8b/src/regression-tests/SD_RT_write_integrity_tests.spin2
+   --stack-report -t 180`, which matches the allowlisted `bash:*` and does not prompt. Verified by **reading both scripts**:
+   `SCRIPT_DIR` comes from `$0`, `PROJECT_ROOT=SCRIPT_DIR/..`, `-I` is computed from `PROJECT_ROOT/src` relative to the test directory,
+   the script `cd`s into that directory itself, logs go to `SCRIPT_DIR/logs`, the cache to `PROJECT_ROOT/.pnut-cache`. The printed
+   compile line is identical to runs 1-13's arm-A lines (`--cache-dir /tmp/green8c8b/.pnut-cache -D SD_INCLUDE_STACK_REPORT -I ../
+   -I ../UTILS/ -I ../DEMO/ -I ./`). Reformat #16 served run 16.
+6. Other gaps between runs (log reading, approvals) are visible in the UTC column; e.g. ~48 min between run 9's end and run 10.
+7. The bench heartbeat lapsed from 07:57:33Z (daemon cap) to its restart ~08:15Z; custody never changed.
+
+## 6. ANOMALIES — recorded, not decoded
+
+1. **Arm A stalls three of the seven suites its own 09-03 sweep passed**, including a collapse (`Cog5 INIT $FA9B_ABD5 … load` +
+   binary) of the shape crossing 44 saw in B's error_injection.
+2. **Pair 5 fails at nearly the same point in both arms** — A at the #6 heading, B one blank line earlier — 66 / 67 ms after the
+   `freeSpace()` scan line, each silent ~168 s.
+3. **Pair 6 fails late in both arms**, each silent ~141 s (B after #35, A at #38).
+4. **Run 3**: after the first reap, #10's workers start on **cog 2**, the cog id #1 reported for the driver.
+5. **Run 10 prints empty `Created: ` names; run 9 (A) prints `MHTEST1.TXT`-`MHTEST4.TXT`.**
+6. **Arm A's observer prints no `MAILBOX:` lines** (A's test utilities predate them).
+7. **Pair 8, an already-failing suite: A passed 13/13; B failed the four cluster-boundary tests.**
+
+## 7. ⛔ STATE LEFT BEHIND
+
+- **Board:** powered. Cycled once (Stephen's "rdy"), not since. The last program was run 16 (A write_integrity), which ended with
+  `END_SESSION` — not a stalled suite.
+- **Card:** violet Gigastone `$0000_0F14`, seated, **reformatted 16 times**; last written by run 16.
+- **`/tmp/green8c8b`:** **left in place** for pairs 9-11. Its logs are also copied to `tools/logs/c47_armA/`.
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh beat-daemon` until the flip, when it exits on custody leaving. ⛔ **No `baton.sh wait` is armed** —
+  Stephen stopped the session for the night, so the bench is **not listening**; a container flip will not be picked up until a
+  bench session starts.
