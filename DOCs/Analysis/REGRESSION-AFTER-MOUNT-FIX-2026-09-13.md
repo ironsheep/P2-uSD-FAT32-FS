@@ -118,3 +118,58 @@ order**. Pre-registered:
 | failures follow POSITION (late runs fail, early runs pass) regardless of suite | accumulation since the power cycle — «#167»'s territory (its re-entry condition is already met) |
 | everything passes | the suites that ran between them in the sweep matter, or the failures are rate-limited |
 | a suite fails differently than in crossing 44 | report both; neither reading is claimed |
+
+## 7 · Crossing 46 — not the suites, not the position (run notes SESSION 150 CROSSING 46, `5f44c36`)
+
+Power cycle, then the 16 crossing-44 failures one at a time after a reformat, reverse order, source `dca12da`:
+**5 pass** (defrag, fatchain, read_write, file_ops, crc_validation) · **2 complete with failures** (write_integrity 7/6,
+recovery 8/1) · **9 stall or go silent** (stress, cogcwd, multicog, dirhandle, volume, seek, multihandle, error_injection,
+crc_diag). By position: 1 P · 2-8 F · 9 P · 10 C · 11 P · 12 P · 13 C · 14 P · 15-16 F.
+
+**Pre-registered row that fired: "a suite fails differently than in crossing 44" — for all 11 that did not pass.**
+Neither suite identity nor position predicts the result. ⭐ **The same `dirhandle` binary (md5 `0a3880e4`) passed 25/25
+first after a cycle in crossing 45 and went silent right after mount as the fifth program here.** The failure is
+non-deterministic at the binary level.
+
+### 7.1 Worker stack — measured, and not the cause on these numbers
+
+Every suite that completes prints `* STACK WATERMARK`. Shipping stack is 192 longs; the green 09-03 sweep was a
+`--stack-report` build (512).
+
+| suite | 09-03 green (of 512) | crossings 44/46 (of 192) |
+|---|---|---|
+| mount · recovery · cogcwd | 135 | 136 |
+| error_handling · subdir_ops · file_ops | 135 | 143 |
+| defrag · fatchain | 138 | 147 · 144 |
+| write_integrity | 135 | 147 |
+| **crc_validation** | **153** (08-31, certifying sweep) | **166** |
+
+Worker depth has grown **8-13 longs** since the green sweep. The suites that stall read 135-138 at green, so on the same
+growth they would sit near 145-150 — about 45 longs short of an overflow, and `dirhandle` stalled on mount's 136-long
+path. ⛔ **Not named as the cause.** ⚠ **But a real finding on its own:** 166 + 32 = 198 > 192, so the shipping
+`STACK_SIZE` is below its own headroom rule (punch list). The guard between `cog_stack` and the pin variables reports only
+through a masked `DEBUG[CH_API]` or `E_STACK_OVERFLOW`, which a hung caller never reaches — recorded as a gap, not a lead.
+
+### 7.2 The green references were not all green
+
+At `8c8b30d` (`sweep_260903-140711.txt`, same card `$0000_0F14`) four of the eleven already failed: **recovery 6/1,
+write_integrity 9/4, cogcwd 3/2, stress 0/0 in 121 s**. Only seven are true regressions — **crc_diag 19/0,
+error_injection 39/0, multihandle 22/0, seek 38/0, volume 38/0, dirhandle 25/0, multicog 16/0**.
+
+### 7.3 Crossing 47 — our commits, or the rig?
+
+Every variable that is NOT our source has moved or may have since 09-03: compiler build (v1.55.5 dated 2026-08-30; the
+green sweep's version was not logged), bench environment, host terminal, card wear, and «#167»'s 98 s signature, which
+was first seen on 2026-09-01 — before the green sweep. `8c8b30d` has no heartbeat, no pin code in the test framework,
+and no negative-operand constant `>`/`>=` (checked 2026-09-13); three of its suites compile clean on v1.55.5 today.
+
+**Design:** power cycle, then the 11 suites, each run as an **A/B pair** — A = `8c8b30d` extracted with `git archive`,
+B = `dca12da` — **both `--stack-report`** (the build the green sweep used), each after a reformat, the order within the
+pair **alternating** so neither arm owns the early slot. Pre-registered:
+
+| reading | means |
+|---|---|
+| A fails the seven regressions at a rate like B | **not our commits** — the rig, compiler, host or card moved |
+| A passes the seven, B fails them | **our commits** — bisect the 23 driver + 7 framework commits (heartbeat patched out in the range) |
+| A and B both pass the seven | the **measurement build rescues HEAD** — layout or stack size is implicated; ordinary vs measurement next |
+| mixed within an arm | report the rates per arm; neither reading is claimed |

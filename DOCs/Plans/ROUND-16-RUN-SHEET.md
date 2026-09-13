@@ -9661,7 +9661,7 @@ Invocation · UTC start · md5 · result · log name; the verbatim lines above; 
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-09-13, CROSSING 46. *** THIS IS THE ORDER ***
+# BENCH RUN ORDER — 2026-09-13, CROSSING 46. *** SPENT — RAN as session 150 (5f44c36): 5 pass, 2 complete with fails, 9 stall; not by suite, not by position. ***
 
 **PLAN ITEM:** «#188» — get back to a working regression.
 
@@ -9741,3 +9741,92 @@ by `Cog0` after the watermark — both are in the green 09-03 logs.
 ## THE HAND-BACK
 
 The sixteen-row table, the per-failure detail, and the state left behind (card formatted or not, anything left running).
+
+---
+
+# ⭐ BENCH RUN ORDER — 2026-09-13, CROSSING 47. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#188» — get back to a working regression.
+
+**ROOT CAUSE:** `DOCs/Analysis/REGRESSION-AFTER-MOUNT-FIX-2026-09-13.md` §7 — ⚠ **NOT named; this crossing is
+measurement.** Crossing 46 showed the failures follow neither suite nor position, and the same binary passes one run and
+fails the next. **Product: whether the green commit `8c8b30d` fails on today's rig the way `dca12da` does — our commits
+versus everything else.**
+
+**SHA to run (arm B):** `git log --oneline -1 -- src/ diagnostic-tests/` must print `dca12da` — unchanged.
+**Arm A:** the green commit `8c8b30d`, extracted OUTSIDE the tree (step 0). Documents-only commit; no source changed.
+
+⭐ **BOARD TIME: 22 SUITE RUNS + 22 REFORMATS — about 40 minutes if they pass, up to ~90 if many stall.**
+
+⚠ **POWER-CYCLE THE BOARD FIRST.** The first reformat is the first program after it.
+
+**CARD:** the violet Gigastone Camera Plus 64GB `$0000_0F14`, seated; reformats authorized (never `$0000_0E2F`). If a
+different card is seated, stop.
+
+---
+
+## 0. EXTRACT ARM A (no git state changes — not a branch, not a worktree)
+
+```bash
+rm -rf /tmp/green8c8b && mkdir -p /tmp/green8c8b
+git -C <repo> archive 8c8b30d | tar -x -C /tmp/green8c8b
+grep -c HEARTBEAT /tmp/green8c8b/src/regression-tests/isp_rt_utilities.spin2     # must print 0
+```
+
+Arm A's logs land in `/tmp/green8c8b/tools/logs/`; **copy every one into `tools/logs/c47_armA/`** before the hand-back.
+Record `pnut-ts --version` once.
+
+## A. ELEVEN PAIRS, IN THIS ORDER
+
+Every run is preceded by a reformat from the **live tree**: `cd <repo>/tools && ./run_regression.sh --reformat-only`.
+
+- **Arm A:** `cd /tmp/green8c8b/tools && ./run_test.sh ../src/regression-tests/<SUITE>.spin2 --stack-report -t 180`
+- **Arm B:** `cd <repo>/tools && ./run_test.sh ../src/regression-tests/<SUITE>.spin2 --stack-report -t 180`
+
+| pair | suite | first | second | green 09-03 (A's own sweep) |
+|---|---|---|---|---|
+| 1 | `SD_RT_dirhandle_tests` | A | B | 25/0 |
+| 2 | `SD_RT_multicog_tests` | B | A | 16/0 |
+| 3 | `SD_RT_volume_tests` | A | B | 38/0 |
+| 4 | `SD_RT_seek_tests` | B | A | 38/0 |
+| 5 | `SD_RT_multihandle_tests` | A | B | 22/0 |
+| 6 | `SD_RT_error_injection_tests` | B | A | 39/0 |
+| 7 | `SD_RT_crc_diag_tests` | A | B | 19/0 |
+| 8 | `SD_RT_write_integrity_tests` | B | A | 9/4 (already failing) |
+| 9 | `SD_RT_recovery_tests` | A | B | 6/1 (already failing) |
+| 10 | `SD_RT_cogcwd_tests` | B | A | 3/2 (already failing) |
+| 11 | `SD_RT_stress_tests` | A | B | 0/0, 121 s (already failing) |
+
+⛔ **Do not stop at a failure.** No cycle between runs. No re-runs. If arm A fails to COMPILE, record the error and run
+arm B alone for that pair.
+
+## Read into the hand-back
+
+One row per run: order · pair · arm · suite · UTC start · md5 · result (totals, or the shape: 98 s stall, silence,
+control bytes) · `* STACK WATERMARK` line if printed · log name. Then a per-arm tally over the seven regression suites
+(pairs 1-7): pass / complete-with-fails / stall.
+
+## Pre-registered readings
+
+| reading | means |
+|---|---|
+| A fails the seven at a rate like B | not our commits — rig, compiler, host or card |
+| A passes the seven, B fails them | our commits — bisect next |
+| A and B both pass the seven | the measurement build rescues HEAD — layout or stack size implicated |
+| mixed within an arm | report the rates; claim neither |
+
+Known framework behaviour, NOT findings: `[exec=N decl=1]` on passing tests, a last sub-test printed by `Cog0` after the
+watermark, and 11 control bytes on file_ops' `DIAG: Entry1` line.
+
+---
+
+## WHAT IS NOT IN THIS CROSSING, AND WHY
+
+⛔ No gate 1, no `--include-format`, no other card, no held vehicles, no source change, no `git checkout` of the green
+commit in the live tree.
+
+## THE HAND-BACK
+
+The 22-row table, the per-arm tally, `pnut-ts --version`, and state left behind (card, `/tmp/green8c8b` left or removed,
+anything left running). Stop anything you start in the background before reporting; if you leave anything running, name
+it and how to stop it.
