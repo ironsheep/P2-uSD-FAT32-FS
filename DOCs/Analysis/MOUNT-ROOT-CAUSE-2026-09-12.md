@@ -172,6 +172,11 @@ disturbing anything else. Whether it *is* the cause is what crossing 39 §B deci
 
 ## 7 · Three defects found by inspection, independent of which one is proximate
 
+> ✅ **All three FIXED IN THE TREE, 2026-09-12, after §13 named the proximate cause** — awaiting bench
+> certification (gate 1). D-a as corrected below (`RX_EXPIRED`, plus `bExpired` for 32 bits); D-b closed
+> by D-a, confirmed against every call site; D-c by re-enabling SCK at all six expiry sites and restoring
+> MISO/MOSI before the timeout check. They landed with the fix for the driver's two caller-cog pin writes.
+
 Each is real, each is reachable by a user, and each is fixed regardless of the run's verdict.
 
 **D-a · An expiry that impersonates data.** `:10422-10428` — the expiry path does `DIRL _miso`,

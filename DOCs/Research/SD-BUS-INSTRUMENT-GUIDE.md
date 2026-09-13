@@ -598,6 +598,20 @@ Neither is available as an observer pin, and the reason P62 looks available is e
 If you take one thing from this: **a measurement that returns a clean zero from a pin something
 else owns is not a measurement.** Check what else is configured on the pin before you believe it.
 
+> ⚠⚠ **RULING 2026-09-12 (Stephen) — THE NEAREST-NEIGHBOUR FORM, AND IT MUST BE RE-CERTIFIED.**
+> The instrument has two legitimate capture forms: **landed pads** (the wiring in use today) and
+> **nearest neighbour** (a smart pin whose A-input is routed from a bus pin within ±3). Nearest neighbour
+> was blocked by an accidental pin setting that is now understood and preventable, and Stephen believes it
+> has been tested and already works. In that form the P2's debug **receive** line, **P63**, is unused and
+> may be the capture cog's observer for the connector's high-order pin (P61, SCK) — the only legal
+> neighbour for it, since P58–P60 are bus pins and P62 is the debug transmitter.
+>
+> ⛔ **Before the nearest-neighbour form is used for any measurement, RE-CERTIFY it.** "Believed tested"
+> is not certified. The re-certification must explain the P63 observation above (a counter on P63 killed
+> the transcript) — for instance, whether the debugger configures P63 at startup (`DEBUG_PIN_RX` defaults
+> to 63) — and must show P63 is the capture cog's alone. **What to do about P62 is decided then**, not now.
+> Every pin still has exactly one owning cog (`.claude/doctrine-overlay.md`, D6).
+
 ### 3.8 Electrical notes
 
 - The P2 is a **3.3 V** part and is not natively 5 V tolerant. Everything here assumes 3.3 V

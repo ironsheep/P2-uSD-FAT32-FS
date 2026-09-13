@@ -460,6 +460,12 @@ CON ' command codes for worker cog
   CMD_SET_SPI_SPEED        = 85                                               ' Set SPI clock frequency: param0=target Hz, returns data0=actual Hz
 #endif
 
+#ifdef SD_INCLUDE_INSTRUMENT
+  ' Apply sysclk- and sample-mode-dependent state to SCK and MISO. Sent by debugOnClockChange()
+  ' and debugSetSampleMode(): they run on the CALLER's cog, and the pins belong to the worker.
+  CMD_APPLY_CLOCK_STATE    = 86                                               ' Recompute clock state and apply it to SCK/MISO on the worker
+#endif
+
   ' Handle-Based File Commands (multi-file support)
   CMD_OPEN_READ            = 30                                               ' Open file for reading: param0=path ptr, returns data0=handle
   CMD_OPEN_WRITE           = 31                                               ' Open file for writing (append): param0=path ptr, returns data0=handle
@@ -595,8 +601,25 @@ CON ' card WARNING flags -- things that are WRONG or DEGRADED about this card
   ' 7_000 at the 400 kHz init speed, which is the slowest this driver ever clocks. The
   ' bound is over three thousand times the slowest legitimate byte.
   '
-  ' It is a LAST RESORT, not a knob: reaching it means the MISO smart pin never raised IN.
+  ' *** IT IS A POLL SLICE, NOT A DEADLINE. *** Reaching it means the MISO smart pin never
+  ' raised IN. The primitive then returns RX_EXPIRED (8-bit) or reports bExpired (32-bit), and
+  ' every caller that is WAITING -- the R1 poll, the data start-token wait, the busy wait --
+  ' treats that as "no byte yet" and polls again until ITS OWN deadline: 1 s for R1, up to
+  ' 5 s for an SDSC read token, 1 s for write busy. So this bound never has to be as long as
+  ' any of those deadlines; it only has to exceed one legitimate byte, which it does
+  ' three thousand times over.
   RX_POLL_LIMIT        = 4_000_000
+
+  ' What sp_transfer_8 returns when no byte arrived inside RX_POLL_LIMIT.
+  '
+  ' *** OUTSIDE 0..255 ON PURPOSE, AND NEITHER $FF NOR $00. *** Both in-range candidates
+  ' impersonate a real reply somewhere: $00 has bit 7 clear, so every R1 poll would take it
+  ' as a clean R1 and report a command that never answered as a success; $FF is exactly what
+  ' waitBusyComplete waits FOR, so a stalled receive would read as "write finished". -1 fails
+  ' the R1 test (bit 7 set), is not $FF, can never equal a start token, and makes any CRC it
+  ' is assembled into mismatch -- so every caller keeps waiting or fails, and none succeeds.
+  ' Callers that end a wait on "anything but $FF" must exclude it by name.
+  RX_EXPIRED           = -1
 
   ' *** THE STALL-SLOT ENCODING, AND IT EXISTS BECAUSE THE FIRST ONE COULD NOT SPEAK. ***
   ' Crossing 14 packed the raw opcode with an OR. CMD0's opcode is 0, so packing a CMD0
@@ -3765,16 +3788,16 @@ PUB debugOnClockChange() : status
 '' clkset() is to unmount() and mount() again. Calling this method in
 '' production constitutes undefined behavior.
 ''
-'' Caller is responsible for ensuring no SD operation is in flight at the
-'' time of the call. The worker cog's command mailbox is checked; if a
-'' command is mid-dispatch, this method returns E_BAD_RESPONSE without
-'' modifying state.
+'' The work runs ON THE WORKER COG, through the command mailbox, serialized with
+'' every other command -- so it never lands while a transfer is in flight, and no
+'' pin is touched from the calling cog. With no worker running, only the host-side
+'' values are recomputed; nothing is driving the pins, and start() applies them.
 ''
 '' Recomputes:
 ''   - spi_period (smart-pin half-period, derived from new clkfreq)
-''   - WXPIN(sck, spi_period) so the smart pin uses the new period
+''   - WXPIN(sck, spi_period) so the smart pin uses the new period (worker only)
 ''   - miso_wxpin (Phase 2 sample mode reflects new hp)
-''   - WXPIN(miso, miso_wxpin) so MISO uses the new sample mode
+''   - WXPIN(miso, miso_wxpin) so MISO uses the new sample mode (worker only)
 ''   - idle_flush_clocks (auto-flush threshold in new sysclks)
 ''   - ct_tick_clocks (clock-tick threshold in new sysclks)
 ''
@@ -3782,13 +3805,13 @@ PUB debugOnClockChange() : status
 '' ACMD41/CMD58 results) is preserved across the call. Card register
 '' caches (CID/CSD/SCR) are also preserved.
 ''
-'' @returns status - 0 on success, E_BAD_RESPONSE if a command is in flight
+'' @returns status - 0 on success, or the error send_command() reports
 
-  if pb_cmd <> CMD_NONE
-    status := E_BAD_RESPONSE                                                '  Worker is busy; refuse to touch state
-    return
-  recompute_clock_state()
-  status := 0
+  if cog_id == -1
+    recompute_clock_state()                                                 '  no worker: nothing drives the pins yet
+    status := SUCCESS
+  else
+    status := send_command(CMD_APPLY_CLOCK_STATE, 0, 0, 0, 0)               '  the worker recomputes AND applies -- it owns the pins
 #endif
 #ifdef SD_INCLUDE_HEALTH
 PUB getWriteDiag() : result_code, r1_resp, data_resp, sector_num
@@ -4549,27 +4572,18 @@ PUB debugSetSampleMode(mode)
 ''    1 = force on-edge (%1_00111): sample ~2 sysclks past SCK rising edge.
 ''        Optimal for modern fast cards; this is the historical default.
 ''
-'' Out-of-range modes are silently ignored. Mode change re-applies WXPIN to
-'' MISO immediately so subsequent transfers use the new value.
+'' Out-of-range modes are silently ignored. The new mode is applied to MISO by the
+'' worker cog, which owns the pin, before this method returns -- between commands,
+'' never mid-transfer. With no worker running it is taken up when one starts.
 ''
 '' @param mode - -1 (auto), 0 (pre-edge), or 1 (on-edge)
 
   if mode < -1 or mode > 1
     return                                                                  '  silently ignore invalid input
   sample_mode_override := mode
-  ' Recompute miso_wxpin against current half-period
-  case sample_mode_override
-    0:        miso_wxpin := %0_00111
-    1:        miso_wxpin := %1_00111
-    other:                                                                  '  -1 = auto
-      if spi_period <= PRE_EDGE_HP_THRESH
-        miso_wxpin := %0_00111
-      else
-        miso_wxpin := %1_00111
-  ' Re-apply to MISO smart pin so the next byte-by-byte transfer uses it.
-  ' WXPIN is safe to write while the smart pin is running (DIR=1) per
-  ' p2kbArchSmartPins live-update behavior.
-  WXPIN(miso, miso_wxpin)
+  ' The worker recomputes miso_wxpin against the current half-period and applies it.
+  if cog_id <> -1
+    send_command(CMD_APPLY_CLOCK_STATE, 0, 0, 0, 0)
 
 PUB debugSetAlignDelayOffset(offset)
 '' DIAGNOSTIC ONLY: set the signed integer offset added to spi_period (= hp)
@@ -5669,7 +5683,8 @@ PRI recompute_clock_state() | half_period
 ' S.3 helper: recompute host-side sysclk-dependent state against the new
 ' clkfreq, using the cached current_spi_target_hz to drive the SPI rate
 ' calculation. Same formula as applySPISpeed (ceiling division clamped to >=4).
-' Called only by debugOnClockChange() [SD_INCLUDE_DEBUG].
+' ARITHMETIC ONLY -- it touches no pin, so it is safe on any cog. The worker's
+' CMD_APPLY_CLOCK_STATE handler is what applies the result to SCK and MISO.
 
   ' Recompute spi_period (= hp) from new clkfreq against cached SPI target
   half_period := (clkfreq + (current_spi_target_hz * 2) - 1) / (current_spi_target_hz * 2)
@@ -5694,11 +5709,6 @@ PRI recompute_clock_state() | half_period
   else
     miso_wxpin := %1_00111
 #endif
-
-  ' Apply new period and sample mode to smart pins (live-update is safe per
-  ' p2kbArchSmartPins live-update behavior for WXPIN with DIR=1)
-  WXPIN(sck, half_period)
-  WXPIN(miso, miso_wxpin)
 
   ' Recompute worker-cog timing thresholds against new clkfreq
   idle_flush_clocks := clkfreq / 1000 * IDLE_FLUSH_MS
@@ -5949,6 +5959,18 @@ PRI fs_worker() | cur_cmd, wr_status
           applyDefaultSpeedMode()
         applySPISpeed(clampUserSpeed(pb_param0))
         pb_data0 := spi_freq
+        pb_status := SUCCESS
+#endif
+
+#ifdef SD_INCLUDE_INSTRUMENT
+      CMD_APPLY_CLOCK_STATE:
+        ' *** THE ONLY PLACE RECOMPUTED CLOCK STATE REACHES THE PINS. *** Every I/O pin belongs
+        ' to this cog. The PUBs that ask for this run on the caller's cog, and a WXPIN from there
+        ' would reconfigure SCK or MISO under whatever this cog was doing -- smart-pin config is
+        ' per pin, not per cog. Here it lands between commands, with no transfer in flight.
+        recompute_clock_state()
+        WXPIN(sck, spi_period)
+        WXPIN(miso, miso_wxpin)
         pb_status := SUCCESS
 #endif
 
@@ -10359,18 +10381,22 @@ PRI calcCommandCRC(op, arg) : crcByte | frame_hi, frame_lo, crc_acc, bit_ctr
               MOV       crcByte, crc_acc
   END
 
-PRI sp_transfer(txData, bits) : rxData
+PRI sp_transfer(txData, bits) : rxData | rxExpired
 ' Smart pin SPI transfer (variable bits) - dispatches to 8-bit or 32-bit transfer.
 ' For now, only support 8-bit and 32-bit transfers.
 '
 ' @param txData - Data to transmit
 ' @param bits - Number of bits to transfer (8 or 32)
-' @returns rxData - Received data
+' @returns rxData - Received data; for 8 bits, RX_EXPIRED if no byte arrived
+' @local rxExpired - sp_transfer_32's expiry flag, DROPPED here: every 32-bit call through
+'                    this wrapper transmits a command argument and discards the reply. The
+'                    one 32-bit reply that is consumed, the R3/R7 tail in cmdWithCRC, calls
+'                    sp_transfer_32 directly so it can see the flag.
 
   if bits == 8
     rxData := sp_transfer_8(txData)
   elseif bits == 32
-    rxData := sp_transfer_32(txData)
+    rxData, rxExpired := sp_transfer_32(txData)
   else
     ' Fallback to bit-bang for unsupported sizes
     rxData := transfer(txData, bits)
@@ -10386,7 +10412,7 @@ PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result, rx
 ' RX: wait on MISO IN flag, rdpin, rev, zerox #7
 '
 ' @param txByte - Byte to transmit
-' @returns rxByte - Byte received
+' @returns rxByte - Byte received (0..255), or RX_EXPIRED if none arrived inside RX_POLL_LIMIT
 ' @local _sck - Local copy of SCK pin number
 ' @local _mosi - Local copy of MOSI pin number
 ' @local _miso - Local copy of MISO pin number
@@ -10462,12 +10488,19 @@ PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result, rx
 #endif
               DIRL      _miso                               '  reset the half-run receiver before anyone reads it
               MOV       rx_late, #1                         '  fell out with IN still low -- read by Spin2 below
+              '  *** AND NEVER READ IT. *** RDPIN on the receiver just reset returns whatever its
+              '  register held, and ZEROX makes that a plausible byte that no caller could tell
+              '  from data. The expiry path hands back RX_EXPIRED instead and skips the read.
+              '  Success costs nothing: this jump is only on the expiry path.
+              MOV       rxByte, ##RX_EXPIRED
+              JMP       #.rxexit
 .rxdone
               ' Read received data - keep raw value for debug
               RDPIN     raw_result, _miso
               MOV       rxByte, raw_result
               REV       rxByte                          ' Reverse for MSB-first
               ZEROX     rxByte, #7                      ' Limit to 8 bits
+.rxexit
   END
 #ifdef SD_INCLUDE_DEBUG
   diag_rx_calls++                                       ' every call, so a stall can be stamped with its ordinal
@@ -10503,11 +10536,14 @@ PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result, rx
     DEBUG[CH_INIT]("    [sp_transfer_8] pins: miso=", udec_(_miso), " sck=", udec_(_sck), " raw=", uhex_long_(raw_result), " final=", uhex_byte_(rxByte))
     sp_debug_ctr++
 
-PRI sp_transfer_32(txLong) : rxLong | _sck, _mosi, _miso, tx_data, rx_wait, rx_late
+PRI sp_transfer_32(txLong) : rxLong, bExpired | _sck, _mosi, _miso, tx_data, rx_wait, rx_late
 ' 32-bit smart pin SPI transfer - full-duplex 32-bit SPI transfer using smart pins.
 '
 ' @param txLong - 32-bit data to transmit
-' @returns rxLong - 32-bit data received
+' @returns rxLong - 32-bit data received; 0 and meaningless when bExpired is TRUE
+' @returns bExpired - TRUE if no reply arrived inside RX_POLL_LIMIT. A separate result
+'                     because a 32-bit reply has no spare value to mark it with: every
+'                     pattern is a legal OCR or R7.
 ' @local _sck - Local copy of SCK pin number
 ' @local _mosi - Local copy of MOSI pin number
 ' @local _miso - Local copy of MISO pin number
@@ -10559,10 +10595,15 @@ PRI sp_transfer_32(txLong) : rxLong | _sck, _mosi, _miso, tx_data, rx_wait, rx_l
               '  next to the site and the first cut of this fix did not carry it across.
               DIRL      _miso                               '  reset the half-run receiver before anyone reads it
               MOV       rx_late, #1                         '  fell out with IN still low -- read by Spin2 below
+              '  *** AND NEVER READ IT. *** See sp_transfer_8: the reset receiver's register is not
+              '  a reply. rxLong stays 0 and bExpired says why. Only the expiry path takes this jump.
+              MOV       bExpired, ##-1
+              JMP       #.rxexit
 .rxdone
               ' Read received data
               RDPIN     rxLong, _miso
               REV       rxLong                          ' Reverse for MSB-first
+.rxexit
   END
 #ifdef SD_INCLUDE_DEBUG
   diag_rx_calls++                                       ' every call, so a stall can be stamped with its ordinal
@@ -11148,7 +11189,7 @@ PRI cmd(op, parm) : response
 
   response := cmdWithCRC(op, parm, calcCommandCRC(op, parm))
 
-PRI cmdWithCRC(op, parm, crc_byte) : response | timeout, timed_out, r1_start_ms, bForged
+PRI cmdWithCRC(op, parm, crc_byte) : response | timeout, timed_out, r1_start_ms, bForged, tail_expired
 
 ' Send a SPI command using smart pins - sends command byte, argument, and the CRC
 ' byte it is GIVEN. Handles R1, R3, and R7 response formats based on command type.
@@ -11275,7 +11316,16 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | timeout, timed_out, r1_start_ms,
       ' in the fallback, silently downgrading an SDHC card to legacy init.
       cmd_resp_r1_only := ((response & R1_COLLAPSE_MASK) <> 0) ? 1 : 0
       ifnot cmd_resp_r1_only
-        response := sp_transfer(-1,32)                                              '  (memory card interface condition and operation conditions register
+        response, tail_expired := sp_transfer_32(-1)                                '  (memory card interface condition and operation conditions register
+        ' *** A TAIL THAT DID NOT ARRIVE IS A TIMEOUT, NOT A VALUE. *** sp_transfer_32 returns 0
+        ' with tail_expired set. Parsed as an OCR, that 0 clears the CCS bit and selects byte
+        ' addressing on a block-addressed card -- the same data-integrity class as the all-ones
+        ' filler described above. So it is reported exactly as an R1 timeout is, and every
+        ' caller already checks cmd_r1_ms for that.
+        if tail_expired
+          response := false
+          timed_out := true
+          cmd_r1_ms := -1
     if op <> CMD17 AND op <> CMD24 AND op <> CMD18 AND op <> CMD25 AND op <> CMD55  '  keep cs asserted for sector read/write and application commands
       pinh(cs)                                                                      '  CS HIGH = deselected (standard active-LOW)
 #ifdef SD_INCLUDE_DEBUG
@@ -11434,7 +11484,7 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
         loop_ctr++
         if rxByte == $FE
           quit                                                                  ' Got start token
-        if rxByte <> $FF
+        if rxByte <> $FF AND rxByte <> RX_EXPIRED                               ' an expired receive is no byte: keep waiting
 #ifdef SD_INCLUDE_DEBUG
           diag_last_token := rxByte                                               '  capture the actual byte the card sent (failure path - was left stale)
 #endif
@@ -11535,14 +11585,26 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
               DJNZ      xfi_wait, #.xfiwA                '  bounded by COUNT: no GETCT, no wrap, no CT resource
               XSTOP                                         '  abort the streamer -- never leave it half-run
               DIRL      _sck                                '  stop and RESET the clock smart pin
+              DRVL      _sck                                '  ...and RE-ENABLE it, Y=0: the byte transfers that follow issue only WYPIN and never set SCK's DIR
               MOV       xfi_late, #1                        '  read by Spin2 below
       .xfidA
       END
 
+      ' Re-enable MISO smart pin for CRC reads (sp_transfer_8 needs it) -- on BOTH paths.
+      ' *** BEFORE the timeout check, never after it. *** pinclear(_miso) above wiped this
+      ' pin's smart-pin mode for the burst. A timeout that left before this point would leave
+      ' MISO with no receiver at all, and every later byte transfer would stall until the next
+      ' init -- one transient turned into a dead bus. SCK is re-enabled by the PASM expiry path.
+      WRPIN(_miso, spi_rx_mode)                                                 ' P_SYNC_RX | B-input->SCK
+      WXPIN(_miso, miso_wxpin)                                                  ' Phase 2: adaptive sample mode
+      pinh(_miso)                                                               ' DIRH - enable smart pin
+      ' TIMING WINDOW CLOSES HERE.
+
       ' *** A BOUNDED WAIT THAT NOBODY READS IS STILL A HANG, JUST A QUIETER ONE. ***
-      ' The streamer did not finish inside XFI_TIMEOUT_CLKS. XSTOP and DIRL have already
-      ' torn it down inside the PASM block, so the bus is safe to abandon; what is left is
-      ' to make sure the caller is TOLD rather than handed a buffer that was never filled.
+      ' The streamer did not finish inside XFI_TIMEOUT_CLKS. The PASM block has torn it down
+      ' and re-enabled SCK, and MISO's receiver is restored above, so the bus is left usable;
+      ' what is left is to make sure the caller is TOLD rather than handed a buffer that was
+      ' never filled.
       if xfi_late
         DEBUG[CH_RECOVER]("  [readSector] STREAMER TIMEOUT -- burst did not complete, torn down")
         pinh(cs)                                              '  deselect: the transfer is abandoned
@@ -11560,12 +11622,6 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
         ' the cache tag is not committed (status <> 0), exactly as before.
         status := E_TIMEOUT
         quit
-
-      ' Re-enable MISO smart pin for CRC reads (sp_transfer_8 needs it)
-      WRPIN(_miso, spi_rx_mode)                                                 ' P_SYNC_RX | B-input->SCK
-      WXPIN(_miso, miso_wxpin)                                                  ' Phase 2: adaptive sample mode
-      pinh(_miso)                                                               ' DIRH - enable smart pin
-      ' TIMING WINDOW CLOSES HERE.
 
       ' DIAGNOSTIC (staged AFTER the timing window): post-burst capture, moved out
       ' from between END and the MISO restore. It sits before the CRC read rather
@@ -11799,23 +11855,27 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
               DJNZ      xfi_wait, #.xfiwB                '  bounded by COUNT: no GETCT, no wrap, no CT resource
               XSTOP                                         '  abort the streamer -- never leave it half-run
               DIRL      _sck                                '  stop and RESET the clock smart pin
+              DRVL      _sck                                '  ...and RE-ENABLE it, Y=0: the byte transfers that follow issue only WYPIN and never set SCK's DIR
               MOV       xfi_late, #1                        '  read by Spin2 below
       .xfidB
         END
 
+        ' Re-enable MISO smart pin for CRC reads -- on BOTH paths, BEFORE the timeout check.
+        ' pinclear(_miso) above wiped its smart-pin mode; a timeout that quit first would
+        ' leave every later byte transfer with no receiver. See readSector for the full note.
+        WRPIN(_miso, spi_rx_mode)
+        WXPIN(_miso, miso_wxpin)                                                ' Phase 2: adaptive sample mode
+        pinh(_miso)
+
         ' *** A BOUNDED WAIT THAT NOBODY READS IS STILL A HANG, JUST A QUIETER ONE. ***
-        ' The streamer did not finish inside XFI_TIMEOUT_CLKS. XSTOP and DIRL have already
-        ' torn it down inside the PASM block, so the bus is safe to abandon; what is left is
-        ' to make sure the caller is TOLD rather than handed a buffer that was never filled.
+        ' The streamer did not finish inside XFI_TIMEOUT_CLKS. The PASM block has torn it down
+        ' and re-enabled SCK, and MISO's receiver is restored above, so the bus is left usable;
+        ' what is left is to make sure the caller is TOLD rather than handed a buffer that was
+        ' never filled.
         if xfi_late
           DEBUG[CH_RECOVER]("  [readSectors] STREAMER TIMEOUT -- burst did not complete, torn down")
           pinh(cs)                                              '  deselect: the transfer is abandoned
           quit                                                '  stop the run; the caller sees a SHORT COUNT
-
-        ' Re-enable MISO smart pin for CRC reads
-        WRPIN(_miso, spi_rx_mode)
-        WXPIN(_miso, miso_wxpin)                                                ' Phase 2: adaptive sample mode
-        pinh(_miso)
 
         ' Read and capture 2 CRC bytes, validate against calculated CRC
         crc_recv := sp_transfer_8($FF) << 8
@@ -11911,7 +11971,7 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
           ' Verify: clock one byte - if card stopped, MISO should be $FF (idle)
           resp := sp_transfer_8($FF)
           last_cmd23_verify := resp
-          if resp <> $FF
+          if resp <> $FF AND resp <> RX_EXPIRED                                 ' an expired receive is no evidence either way
             DEBUG[CH_SECTOR]("  [readSectors] CMD23 WARNING: card still outputting after count reached (", uhex_byte_(resp), ")")
             ' Card didn't honor CMD23 auto-stop - fall back to CMD12 for this and future reads
             cmd23_supported := FALSE
@@ -12290,6 +12350,7 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
               DJNZ      xfi_wait, #.xfiwC                '  bounded by COUNT: no GETCT, no wrap, no CT resource
               XSTOP                                         '  abort the streamer -- never leave it half-run
               DIRL      _sck                                '  stop and RESET the clock smart pin
+              DRVL      _sck                                '  ...and RE-ENABLE it, Y=0: the byte transfers that follow issue only WYPIN and never set SCK's DIR
               MOV       xfi_late, #1                        '  read by Spin2 below
       .xfidC
       END
@@ -12338,6 +12399,7 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
               DJNZ      xfi_wait, #.xfiwD                '  bounded by COUNT: no GETCT, no wrap, no CT resource
               XSTOP                                         '  abort the streamer -- never leave it half-run
               DIRL      _sck                                '  stop and RESET the clock smart pin
+              DRVL      _sck                                '  ...and RE-ENABLE it, Y=0: the byte transfers that follow issue only WYPIN and never set SCK's DIR
               MOV       xfi_late, #1                        '  read by Spin2 below
       .xfidD
       END
@@ -12358,24 +12420,28 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
               DJNZ      xfi_wait, #.xfiwE                '  bounded by COUNT: no GETCT, no wrap, no CT resource
               XSTOP                                         '  abort the streamer -- never leave it half-run
               DIRL      _sck                                '  stop and RESET the clock smart pin
+              DRVL      _sck                                '  ...and RE-ENABLE it, Y=0: the byte transfers that follow issue only WYPIN and never set SCK's DIR
               MOV       xfi_late, #1                        '  read by Spin2 below
       .xfidE
     END
 #endif
 
+    ' Rebuild MOSI smart pin for CRC and response byte transfers -- on BOTH paths, BEFORE the
+    ' timeout check. pinclear(_mosi) above wiped its smart-pin mode; a timeout that returned
+    ' first would leave every later byte transfer driving a plain low instead of transmitting.
+    WRPIN(_mosi, spi_tx_mode)                                                   ' P_SYNC_TX | P_OE | B-input->SCK
+    WXPIN(_mosi, %1_00111)                                                      ' Start-stop mode, 8 bits
+    pinh(_mosi)                                                                 ' DIRH - enable smart pin
+
     ' *** A BOUNDED WAIT THAT NOBODY READS IS STILL A HANG, JUST A QUIETER ONE. ***
-    ' The streamer did not finish inside XFI_TIMEOUT_CLKS. XSTOP and DIRL have already
-    ' torn it down inside the PASM block, so the bus is safe to abandon; what is left is
-    ' to make sure the caller is TOLD rather than handed a buffer that was never filled.
+    ' The streamer did not finish inside XFI_TIMEOUT_CLKS. The PASM block has torn it down
+    ' and re-enabled SCK, and MOSI's transmitter is rebuilt above, so the bus is left usable;
+    ' what is left is to make sure the caller is TOLD rather than handed a success for a
+    ' sector that was never sent.
     if xfi_late
       DEBUG[CH_RECOVER]("  [writeSector] STREAMER TIMEOUT -- burst did not complete, torn down")
       pinh(cs)                                              '  deselect: the transfer is abandoned
       return E_TIMEOUT
-
-    ' Rebuild MOSI smart pin for CRC and response byte transfers
-    WRPIN(_mosi, spi_tx_mode)                                                   ' P_SYNC_TX | P_OE | B-input->SCK
-    WXPIN(_mosi, %1_00111)                                                      ' Start-stop mode, 8 bits
-    pinh(_mosi)                                                                 ' DIRH - enable smart pin
 
     ' SD protocol: CRC high byte first, then low byte. EVERY card gets the real
     ' calculated CRC -- no fork, no branch, spec behaviour for all silicon.
@@ -12651,23 +12717,27 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
               DJNZ      xfi_wait, #.xfiwF                '  bounded by COUNT: no GETCT, no wrap, no CT resource
               XSTOP                                         '  abort the streamer -- never leave it half-run
               DIRL      _sck                                '  stop and RESET the clock smart pin
+              DRVL      _sck                                '  ...and RE-ENABLE it, Y=0: the byte transfers that follow issue only WYPIN and never set SCK's DIR
               MOV       xfi_late, #1                        '  read by Spin2 below
       .xfidF
         END
 
+        ' Rebuild MOSI smart pin for CRC and response -- on BOTH paths, BEFORE the timeout
+        ' check. pinclear(_mosi) above wiped its smart-pin mode; a timeout that quit first
+        ' would leave every later byte transfer driving a plain low. See writeSector.
+        WRPIN(_mosi, spi_tx_mode)
+        WXPIN(_mosi, %1_00111)
+        pinh(_mosi)
+
         ' *** A BOUNDED WAIT THAT NOBODY READS IS STILL A HANG, JUST A QUIETER ONE. ***
-        ' The streamer did not finish inside XFI_TIMEOUT_CLKS. XSTOP and DIRL have already
-        ' torn it down inside the PASM block, so the bus is safe to abandon; what is left is
-        ' to make sure the caller is TOLD rather than handed a buffer that was never filled.
+        ' The streamer did not finish inside XFI_TIMEOUT_CLKS. The PASM block has torn it down
+        ' and re-enabled SCK, and MOSI's transmitter is rebuilt above, so the bus is left usable;
+        ' what is left is to make sure the caller is TOLD rather than handed a success for a
+        ' sector that was never sent.
         if xfi_late
           DEBUG[CH_RECOVER]("  [writeSectors] STREAMER TIMEOUT -- burst did not complete, torn down")
           pinh(cs)                                              '  deselect: the transfer is abandoned
           quit                                                '  stop the run; the caller sees a SHORT COUNT
-
-        ' Rebuild MOSI smart pin for CRC and response
-        WRPIN(_mosi, spi_tx_mode)
-        WXPIN(_mosi, %1_00111)
-        pinh(_mosi)
 
         ' Calculate and send CRC-16 for this sector's data. EVERY card gets the
         ' real calculated CRC -- no fork, no branch, spec behaviour for all silicon.
@@ -12947,7 +13017,7 @@ PRI waitDataToken() : status | timeout, resp
       last_cmd18_result := 0                                                    ' Success
       status := 0                                                               ' Success
       quit
-    if resp <> $FF                                                              ' Error token (not $FF, not $FE)
+    if resp <> $FF AND resp <> RX_EXPIRED                                       ' Error token (not $FF, not $FE, not an expired receive)
       last_cmd18_token := resp
       last_cmd18_result := 2                                                    ' Error token
       DEBUG[CH_RECOVER]("  [waitDataToken] ERROR token: ", uhex_byte_(resp))
@@ -13115,7 +13185,7 @@ PRI sendStopTransmission() : status | resp, idx, timeout
     if idx < 16
       cmd12_capture[idx] := resp
       idx++
-    if resp <> $FF
+    if resp <> $FF AND resp <> RX_EXPIRED               ' an expired receive is not CMD12's R1: keep waiting
       cmd12_capture_len := idx                          ' Record position of first non-$FF
       last_cmd12_r1 := resp
       quit
@@ -13547,8 +13617,8 @@ PRI probeDataCrc() | rxByte, idx, timeout, recv_crc, calc_crc, got_token
     if rxByte == $FE
       got_token := TRUE
       quit
-    if rxByte <> $FF OR GETMS() - timeout > 0
-      quit                                                                      ' error token or timeout
+    if (rxByte <> $FF AND rxByte <> RX_EXPIRED) OR GETMS() - timeout > 0
+      quit                                                                      ' error token or timeout (an expired receive is neither)
 
   if NOT got_token
     DEBUG[CH_INIT]("    [probeDataCrc] no start token (got ", uhex_byte_(rxByte), ") - probe skipped")
@@ -13678,7 +13748,7 @@ PRI probeSpiCeiling() | saved_target_hz, default_hp, hp, idx, status, truth_crc,
     if rxByte == $FE
       got_token := TRUE
       quit
-    if rxByte <> $FF OR GETMS() - timeout > 0
+    if (rxByte <> $FF AND rxByte <> RX_EXPIRED) OR GETMS() - timeout > 0     ' an expired receive is no byte: keep waiting
       quit
 
   if NOT got_token
@@ -14526,7 +14596,7 @@ PRI readSectorSlow(sector, p_buffer) : status | rxByte, idx, timeout
     if rxByte == $FE
       status := 0                                       '  got start token
       quit
-    if rxByte <> $FF
+    if rxByte <> $FF AND rxByte <> RX_EXPIRED           '  an expired receive is no byte: keep waiting
       status := E_BAD_RESPONSE
       quit                                              '  error token
     if GETMS() - timeout > 0
