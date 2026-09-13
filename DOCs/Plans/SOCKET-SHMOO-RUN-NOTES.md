@@ -33680,3 +33680,206 @@ followed by structure creation in 222 ms and 25 passing tests.
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh beat-daemon` until the flip, when it exits on custody leaving. After the flip, `baton.sh wait` for the
   bench. Stop with `pkill -f "baton.sh wait"`.
+
+---
+
+# SESSION 150 — CROSSING 46. ALL 16 PAIRS RUN. 5 PASS, 2 COMPLETE WITH FAILURES, 9 STALL — INTERLEAVED, NOT BY POSITION, AND NOT THE SAME AS CROSSING 44
+
+**Bench (executing agent, macOS host).** Source under test `dca12da` (`git log --oneline -1 -- src/ diagnostic-tests/`),
+unchanged, verified before the first step; `src/` and `diagnostic-tests/` clean. Board: power cycle **asserted by Stephen**
+("rdy" to the request to cycle without swapping the card). ⚠ **His reply came ~05:07Z, about 73 minutes after the 03:54Z
+request.** The brief makes the first reformat the first program after the cycle, so no identify ran before it; a read-only
+`SD_card_identify` ran **after suite #16** instead and read `SN:$0000_0F14`, warnings `$00`, command-CRC ENFORCES, at
+05:47:11Z (`SD_card_identify_260912-234711.log`). No cycle between pairs, no re-runs, no stop at a failure.
+
+Every pair was `./run_regression.sh --reformat-only` (all 16 OK, 11-13 s each) then
+`./run_test.sh ../src/regression-tests/<SUITE>.spin2 -t 180`, from `tools/`. The brief gives no md5 table (source unchanged);
+each `.bin` md5 is recorded below. Each result was read before the next pair started: full logs for the short ones,
+`awk`-clipped views (long lines cut to 160-200 characters) for `cogcwd`, `multicog`, `multihandle`, `error_injection` and
+`crc_diag`.
+
+## 1. The sixteen rows
+
+Times are UTC; logs are in `tools/logs/`. "c44" is crossing 44's result for the same suite (SESSION 150 CROSSING 44 above).
+
+| # | suite | UTC start | md5 | crossing 46 result | c44 result | log |
+|---|---|---|---|---|---|---|
+| 1 | defrag | 05:07:52 | `082aadbe` | ✅ **14/14 PASS**, 38 s | 98 s stall at the first test heading of the compaction group, after #9 | `SD_RT_defrag_tests_260912-230830.log` |
+| 2 | stress | 05:09:18 | `e04668b8` | ⛔ **silence**: #1-#2 pass, `Cog3 INIT` at #3, nothing for 167.251 s | silence after `Cog3 INIT` at #1 | `SD_RT_stress_tests_260912-231218.log` |
+| 3 | cogcwd | 05:12:53 | `c28ce730` | ⛔ **control-byte stream**: setup OK, #1-#3 pass, `Cog3 INIT` at #4, then 329 lines of lone control bytes to the timeout | 0/1, SETUP FAILED writing FILE_A/FILE_B, 3 s | `SD_RT_cogcwd_tests_260912-231553.log` |
+| 4 | multicog | 05:16:33 | `3eea5f88` | ⛔ **silence**: #1-#10 pass, one garbage line, nothing for 177.991 s | reap roster `0 4 5` after #8, then silence | `SD_RT_multicog_tests_260912-231934.log` |
+| 5 | dirhandle | 05:20:11 | `0a3880e4` | ⛔ **silence right after mount**: no test ran, nothing for 178.232 s | 4 `MAILBOX DESYNC`, silence after structure creation | `SD_RT_dirhandle_tests_260912-232311.log` |
+| 6 | volume | 05:23:55 | `4a5fe2e7` | ⛔ **silence incl. the observer**, after the `setVolumeLabel` group heading, 167.629 s | same spot, but the observer kept printing `idle` | `SD_RT_volume_tests_260912-232655.log` |
+| 7 | seek | 05:27:26 | `073e81a5` | ⛔ **98 s stall** at #8: `seekHandle(255): ` cut, `0` after **98.157 s** | 98 s stall after #11 | `SD_RT_seek_tests_260912-233026.log` |
+| 8 | multihandle | 05:31:01 | `be98a887` | ⛔ **garbage then silence**: #3 result with no `-> pass`, 7 garbage lines, nothing for 166.720 s | 98 s stall after #21 | `SD_RT_multihandle_tests_260912-233401.log` |
+| 9 | fatchain | 05:34:48 | `0561c743` | ✅ **2/2 PASS**, 13 s | 98 s stall at the geometry line | `SD_RT_fatchain_tests_260912-233501.log` |
+| 10 | write_integrity | 05:35:33 | `6954abda` | ⚠ **completed, 7 pass / 6 FAIL**, 4 s | 7 content fails then silence at #12 | `SD_RT_write_integrity_tests_260912-233537.log` |
+| 11 | read_write | 05:36:12 | `f732fba3` | ✅ **49/49 PASS**, 47 s | 2 garbage bytes, silence, no test ran | `SD_RT_read_write_tests_260912-233700.log` |
+| 12 | file_ops | 05:37:37 | `ecffd73a` | ✅ **35/35 PASS**, 13 s | silence after #22 | `SD_RT_file_ops_tests_260912-233750.log` |
+| 13 | recovery | 05:38:35 | `3e707a1e` | ⚠ **completed, 8 pass / 1 FAIL**, 4 s | 0 tests, counted green | `SD_RT_recovery_tests_260912-233839.log` |
+| 14 | crc_validation | 05:39:15 | `6f0c4777` | ✅ **31/31 PASS**, 7 s | 98 s stall at #1 | `SD_RT_crc_validation_tests_260912-233922.log` |
+| 15 | error_injection | 05:39:53 | `164ae40d` | ⛔ **98 s stall** after #24: `* Test #0_000_…_0` cut, `0` after **98.159 s** | collapse at #20 into cog re-INIT, 424 control bytes | `SD_RT_error_injection_tests_260912-234253.log` |
+| 16 | crc_diag | 05:43:46 | `053ad17b` | ⛔ **98 s stall** after #18: `* Test #0_000_…_0` cut, `0` after **98.158 s** | 98 s stall at the first test heading (98.155 s) | `SD_RT_crc_diag_tests_260912-234646.log` |
+
+`dirhandle`'s md5 `0a3880e4` is the binary that passed 25/25 in crossing 45 as the first program after a cycle.
+
+## 2. Per-failure detail (local time in the quotes, as the logs print it)
+
+**#2 stress** — after `freeSpace()` (~10.5 s, cmd 15, ended 23:09:30.225) and file creation, #1 `Reader: 50 iters x 10
+sectors, 0 errors` pass, #2 pass. Last lines:
+```
+23:09:30.795  * Test Group: High-Contention Interleaved Ops
+23:09:30.795  * Test #3: Both cogs read same file simultaneously
+23:09:30.811  Cog3  INIT $0000_0FA8 $0000_1900 jump
+23:12:18.062  [SYSTEM] Timeout expired
+```
+The observer printed nothing after t=10s. The scan ended 0.6 s before the silence, with #1 and #2 in between.
+
+**#3 cogcwd** — setup succeeded this time (`Created CWDTEST1/FILE_A.TXT`, `Created CWDTEST2/FILE_B.TXT`); #1-#3 pass. Then:
+```
+23:12:55.654  * Test #4: CWD survives repeated file operations
+23:12:55.654  Cog3  INIT $0000_0FA8 $0000_1960 jump
+23:12:55.878  ~
+23:12:56.517  ~
+...           (329 lines holding one control byte each; one line holds two)
+23:15:53.067  ~
+23:15:53.512  [SYSTEM] Timeout expired
+```
+330 control bytes sanitized. Intervals between the lines range from ~0.09 s to ~7 s. No suite text and no observer line after
+#4. This suite has no `freeSpace()` scan.
+
+**#4 multicog** — #1-#10 all pass, including #8 and #9 (`Worker 0/1/2: read 28 bytes OK`), where crossing 44 reaped hung workers.
+```
+23:16:35.786  * Test #10: Launch workers for stress test
+23:16:35.786  Cog3  INIT … / 23:16:35.786 Cog4 INIT … / 23:16:35.803 Cog5 INIT …
+23:16:35.803     -> pass
+23:16:35.898  ���������~����~��~~
+23:19:33.889  [SYSTEM] Timeout expired
+```
+4 control bytes sanitized. No `freeSpace()` scan in this suite; the whole suite ran in 0.45 s before the silence.
+
+**#5 dirhandle** — whole log, 30 lines:
+```
+23:20:13.258  Cog2  INIT $0000_0FA8 $0000_4130 jump
+23:20:13.273  Cog0    MAILBOX: cog 1 waiting on cmd 1 seq 1
+23:20:13.482  Cog1
+23:20:13.993  [SYSTEM] Download completed successfully: SD_RT_dirhandle_tests.bin
+23:23:11.714  [SYSTEM] Timeout expired
+```
+It never printed `SD Card Information:`, which in crossing 45 followed the same blank line in the same millisecond. No test ran.
+No `freeSpace()` was reached.
+
+**#6 volume** — `freeSpace()` ~10.4 s (cmd 15 ×2), then:
+```
+23:24:07.852     Free Space: sd.freeSpace() = 122_134_336 sectors
+23:24:07.858     Original Label saved: [P2-BENCH   ]
+23:24:07.858  * init VAR
+23:24:07.874   ------------------------------------------------------------
+23:24:07.874  * Test Group: setVolumeLabel
+23:26:55.503  [SYSTEM] Timeout expired
+```
+The observer printed nothing after t=10s. In crossing 44 it kept printing `MAILBOX: idle (no caller waiting)` here.
+
+**#7 seek** — `freeSpace()` ~10.1 s ended 23:27:38.573; #1-#7 pass. Then:
+```
+23:27:38.611  * Test #8: seek(255) - position 255
+23:27:38.662    seekHandle(255): 
+23:29:16.819  0
+23:30:26.671  [SYSTEM] Timeout expired
+```
+98.157 s; the cut line came 51 ms after the heading; the scan ended 89 ms before the cut.
+
+**#8 multihandle** — `freeSpace()` ~10.1 s ended 23:31:12.995. Setup printed four `Created: ` lines **with no file name**.
+#1-#2 pass. Then:
+```
+23:31:13.039  * Test #3: Same file on 2 handles have independent positions
+23:31:13.055    Sub-Test Results: count=5, Pass: 5, Fail: 0 [exec=5 decl=1]
+23:31:13.290  ~��
+...           (7 such lines to 23:31:14.371)
+23:34:01.091  [SYSTEM] Timeout expired
+```
+7 control bytes sanitized. `-> pass` for #3 never printed.
+
+**#10 write_integrity** — first failure, verbatim:
+```
+23:35:35.485  * Test #6: Write/verify at sector boundary
+23:35:35.498      VERDICT: OTHER -- content wrong but NOT a bit shift; look elsewhere
+23:35:35.498    Sub-Test: content verdict
+23:35:35.498    Value: 3 (expected 0)
+23:35:35.498     -> Sub-FAIL
+23:35:35.499    Sub-Test Results: count=1, Pass: 0, Fail: 1 [exec=3 decl=3]
+23:35:35.499     -> FAIL
+```
+Also FAIL: #8, #9, #10, #11 (same three lines) and #12 `Sub-Test: file B content` / `Value: 3 (expected 0)`. Pass: #1-#5, #7,
+#13 (raw multi-block round trip). `13 Tests - Pass: 7, Fail: 6`. Crossing 44 failed #2, #5, #7, #8-#11 and went silent at #12.
+No `freeSpace()` scan in this suite.
+
+**#13 recovery** — #1-#7 pass. First (only) failure, verbatim:
+```
+23:38:38.156  * Test #8: streamer that cannot finish times out instead of hanging
+23:38:38.156    Sub-Test: armed: short clock yields E_TIMEOUT
+23:38:38.156    Value: -7 (expected -1)
+23:38:38.156     -> Sub-FAIL
+23:38:38.157    Sub-Test: recovery: bus still works after the timeout
+23:38:38.157    Value: -7 (expected 0)
+23:38:38.157     -> Sub-FAIL
+23:38:38.158     -> FAIL
+```
+#9 `CMD0 answering $00 is a present card, not an empty socket` pass. `9 Tests - Pass: 8, Fail: 1`. No `freeSpace()` scan.
+
+**#15 error_injection** — no `FAIL` line in #1-#24 (the log was filtered for `FAIL`, `cmd 15`, `Test #`, `STREAMER`, `INIT`).
+The only cmd 15 scan ran during #13 (~21 s, ended 23:40:17.005). No stray `INIT` line after startup. Then:
+```
+23:40:18.900  * Test #24: A read failure at the first sector returns an error, not a zero that reads as EOF
+23:40:19.327     -> pass
+23:40:19.392  * Test #0_000_000_000_…_000_0
+23:41:57.551  0
+23:42:53.676  [SYSTEM] Timeout expired
+```
+98.159 s; the cut came 65 ms after the previous line.
+
+**#16 crc_diag** — `freeSpace()` (cmd 15 at t=5s and t=10s) ran before #1; no `FAIL` line in #1-#18. Then:
+```
+23:43:58.874  * Test #18: write ceiling is one fixed value for every card class
+23:43:58.875     -> pass
+23:43:58.942  * Test #0_000_000_000_…_000_0
+23:45:37.100  0
+23:46:46.496  [SYSTEM] Timeout expired
+```
+98.158 s; the cut came 67 ms after the previous line.
+
+## 3. Pre-registered readings
+
+| reading | fired? |
+|---|---|
+| the same suites fail as in crossing 44, wherever they now run | **no** — 5 of the 16 now pass (defrag, fatchain, read_write, file_ops, crc_validation) |
+| failures follow position (late fail, early pass) whatever the suite | **no** — by position: 1 P · 2-8 F · 9 P · 10 C · 11 P · 12 P · 13 C · 14 P · 15 F · 16 F (C = completed with failures) |
+| everything passes | **no** |
+| **a suite fails differently than in crossing 44** | ⭐ **FIRED for every one of the 11 that did not pass.** Both results are in the table; neither is claimed |
+
+## 4. ANOMALIES — recorded, not decoded
+
+1. **`dirhandle` with the same binary** passed 25/25 as the first program after a cycle (crossing 45) and stalled right after
+   mount as the fifth pair here.
+2. **The 98 s signature appears in three suites** (seek, error_injection, crc_diag), at 98.157-98.159 s, each on a numeric field
+   cut 51-67 ms after the line before it. Crossings 42-44 recorded 98.155-98.173 s for the same shape.
+3. **`recovery` #8** — the bounded-streamer test returns `-7` where it expects `-1` and then `0`.
+4. **`multihandle` setup printed four `Created: ` lines with empty names.**
+5. **Control-byte output**: cogcwd 330 (a stream of single-byte lines), multihandle 7, multicog 4. In `file_ops` (a pass) all 11
+   bytes sit on one line, `DIAG: Entry1 (32-63): [~~~~~~~~~~~] attr=$00`, a raw 11-byte name-field dump (log line 46).
+6. **In every silence** (stress, cogcwd, multicog, dirhandle, volume, multihandle) the observer on cog 0 also printed nothing more.
+
+## 5. What I did NOT do
+
+- No re-runs, no cycle between pairs, no stop at failures, no gate 1, no other card, no held vehicles, no source touched.
+- The identify ran **after** #16 only; it was not in the brief, it is read-only, and it changes nothing the pairs measured.
+
+## 6. ⛔ STATE LEFT BEHIND
+
+- **Board:** powered. Cycled once (Stephen's "rdy", ~05:07Z), not since. The last program was `SD_card_identify`, which ended
+  with `END_SESSION`, so the P2 is **not** left running a stalled suite.
+- **Card:** violet Gigastone `$0000_0F14`, seated, **verified 05:47:11Z**. **Reformatted 16 times**; the last reformat was before
+  `crc_diag`, which then ran and stalled.
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh beat-daemon` until the flip, when it exits on custody leaving. After the flip, `baton.sh wait` for the
+  bench. Stop with `pkill -f "baton.sh wait"`.
