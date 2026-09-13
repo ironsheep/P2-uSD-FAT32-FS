@@ -33585,3 +33585,98 @@ a line of binary ending `Cog4  *  BAD TEST COUNTS: 0 <> 0 ( 0 tests)`, `Cog1 INI
 - **Fixtures:** untouched, none requested.
 - **Left running:** nothing from the sweep (exited). `baton.sh beat-daemon` (restarted once after its 2 h cap) until the flip,
   when it exits on custody leaving. After the flip, `baton.sh wait` for the bench. Stop with `pkill -f "baton.sh wait"`.
+
+---
+
+# SESSION 150 — CROSSING 45. md5 MATCHED. NO MAILBOX DESYNC ANYWHERE; `SD_RT_dirhandle_tests` PASSED 25/25
+
+**Bench (executing agent, macOS host).** Source under test `dca12da` (`git log --oneline -1 -- src/ diagnostic-tests/`),
+verified before the first step; `src/` and `diagnostic-tests/` clean. Board: power cycle **asserted by Stephen** ("rdy" to
+the request to cycle without swapping the card). The reformat and then the suite were the first two programs after it.
+Card: violet Gigastone Camera Plus 64GB `$0000_0F14`, identified by crossing 44's sweep preflight and not reseated since.
+⚠ `run_regression.sh --reformat-only` does **not** identify the card before formatting (script lines 602-617 call
+`_reformat_card` directly); no identify was added, because the brief requires the reformat to be the first program after
+the cycle and the card had not moved. No other step.
+
+## 1. The steps, as run
+
+| step | invocation (from `tools/`) | UTC start | md5 (expected = got) | result | log (`tools/logs/`) |
+|---|---|---|---|---|---|
+| reformat | `run_regression.sh --reformat-only` | ~03:45 | n/a | `[reformat] on request OK [20s]`, `Card reformatted — clean FAT32 baseline restored.` | (console only) |
+| **suite** | `run_test.sh ../src/regression-tests/SD_RT_dirhandle_tests.spin2 -t 180` | 03:45:49 | `0a3880e4d2a4131698e0d4f4da1ce0e8` ✅ | exit 0, `END_SESSION`, 13 s, **25 Tests - Pass: 25, Fail: 0** | `SD_RT_dirhandle_tests_260912-214602.log` |
+
+## 2. The lines the brief asked for
+
+**`MAILBOX DESYNC` lines: NONE. `DESYNC DETAIL` lines: NONE.** The log was read in full (180 lines) with the Read tool.
+
+The window where crossing 44's first desync appeared, verbatim (log lines 24-45, local time):
+
+```
+21:45:51.368  Cog0    MAILBOX: cog 1 waiting on cmd 1 seq 1
+21:45:51.568  Cog1
+21:45:51.568  Cog1  * SD Card Information:
+21:45:51.583  Cog1     Volume Label: P2-BENCH
+21:45:52.086  [SYSTEM] Download completed successfully: SD_RT_dirhandle_tests.bin
+21:45:56.355  Cog0  * SUITE STACK: t=5s depth=72 of 1_024 guard=intact
+21:45:56.370  Cog0    MAILBOX: cog 1 waiting on cmd 15 seq 2
+21:46:01.357  Cog0  * SUITE STACK: t=10s depth=72 of 1_024 guard=intact
+21:46:01.373  Cog0    MAILBOX: cog 1 waiting on cmd 15 seq 2
+21:46:01.612  Cog1     Free Space: sd.freeSpace() = 122_134_336 sectors
+21:46:01.628  Cog1
+21:46:01.628  Cog1  * Creating test directory structure...
+21:46:01.850  Cog1  * Test structure created
+21:46:01.850  Cog1
+21:46:01.850  Cog1  * init VAR
+...
+21:46:01.853  Cog1  * Test #1: openDirectory(.) enumerates current directory
+```
+
+Crossing 44 at the same point: `freeSpace()` (cmd 15 seq 2, two observer lines), then
+`[send_command] MAILBOX DESYNC: cmd 12 cog 1 sent seq 3 got echo 2 pb_caller 1` 2 ms later, three more during structure
+creation, then silence to the timeout. Here the same `freeSpace()` shape (cmd 15 seq 2, ~10 s, two observer lines) is
+followed by structure creation in 222 ms and 25 passing tests.
+
+**Totals, verbatim:** `21:46:02.010 Cog0 * 25 Tests - Pass: 25, Fail: 0`. No silence; no timeout.
+
+## 3. Which reading fired
+
+| reading | fired? |
+|---|---|
+| `pb_cmd_at_wake` = the desync line's `cmd` | not evaluable — no desync |
+| `pb_cmd_at_wake` = 0 | not evaluable — no desync |
+| `wakes` = `atn_sent` | not evaluable — no desync |
+| `wakes` > `atn_sent` | not evaluable — no desync |
+| `wakes` < `atn_sent` | not evaluable — no desync |
+| **no desync at all** | ⭐ **FIRED.** Not reproduced. **The suite then passed, 25/25.** |
+
+## 4. ANOMALIES — recorded, not decoded
+
+1. **Test #25's result lines are printed by `Cog0`, after the suite watermark** (log lines 166-171):
+   ```
+   21:46:01.914  Cog1  * Test #25: openDirectory does not change CWD
+   21:46:01.978  Cog1
+   21:46:02.009  Cog0  * SUITE STACK WATERMARK: 95 of 1_024 longs
+   21:46:02.009  Cog0    Sub-Test Results: count=1, Pass: 1, Fail: 0 [exec=1 decl=1]
+   21:46:02.009  Cog0     -> pass
+   21:46:02.009  Cog0  * STACK WATERMARK: 136 of 192 longs
+   ```
+   Every other test's result lines carry `Cog1`.
+2. **`exec=` exceeds `decl=` on 13 of the 25 tests' sub-test lines**, e.g. #1 `count=2, Pass: 2, Fail: 0 [exec=2 decl=1]`,
+   #6 `[exec=6 decl=1]`, #18 `[exec=4 decl=1]` (also #2, #3, #4, #5, #7, #19, #20, #21, #22, #23). All pass. Same shape as
+   crossing 44's `file_ops` #22 `[exec=4 decl=1]`. #9, #24, #25 read `exec` = `decl`; #8 and #10-#17 print no sub-test line.
+3. This run's `freeSpace()` took **10.029 s**, measured from the `Volume Label` line to the `Free Space` line
+   (21:45:51.583 → 21:46:01.612). Crossing 44's `dirhandle` log, same two lines: **10.198 s** (19:16:18.717 → 19:16:28.915).
+
+## 5. What I did NOT do
+
+- No other suite, no gate 1, no re-run. No held vehicle. No source touched. No attempt to provoke the desync.
+
+## 6. ⛔ STATE LEFT BEHIND
+
+- **Board:** powered. Cycled once (Stephen's "rdy") before the reformat, not since. The P2 last ran `dirhandle_tests`, which ended
+  with `END_SESSION` — not a stalled program.
+- **Card:** violet Gigastone `$0000_0F14`, seated. **REFORMATTED once** (`--reformat-only`), then `dirhandle_tests` created and
+  used its test directory structure.
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh beat-daemon` until the flip, when it exits on custody leaving. After the flip, `baton.sh wait` for the
+  bench. Stop with `pkill -f "baton.sh wait"`.
