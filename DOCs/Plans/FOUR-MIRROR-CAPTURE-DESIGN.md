@@ -29,7 +29,7 @@ ADC mode instead of as a plain digital input. It is answered in §9, alongside t
 
 | front | state |
 |---|---|
-| Streamer capture of SCK | **Dead, structurally.** A live smart pin blocks the streamer's read of that pin, and `SCK`'s `P_TRANSITION` can never be disabled — it *is* the clock |
+| Streamer capture of SCK | **Direct capture is dead, structurally.** The streamer captures from `IN`, and on a pin running a smart-pin mode `IN` is the flag; `SCK`'s `P_TRANSITION` can never be disabled — it *is* the clock. ⚠ Capture through a routed non-smart neighbour is documented to work and is **reopened** (§10.7.2 correction, 2026-09-19) |
 | Edge counting via jumper | **Working.** 4,736 SCK rises per sector read, decomposing exactly (4,096 + 16 CRC + 624 command/R1/poll/trailing); MOSI 15 |
 | hp=5 write cliff | **Fixed and proven on silicon.** Losing pad ≡ −6 (mod hp); `effectiveTxAlignDelay()` moves 4 → 6 at hp=5 only |
 | Read side | **Different mechanism** — one clean window, ~11 ns fixed time constant, not a phase |
@@ -1350,6 +1350,17 @@ whatever the label turns out to be.
 
 #### 10.7.2 ⛔⛔ REFUTED ON HARDWARE — SESSION 71 ALREADY RAN THIS, AND IT WAS INERT
 
+> ⛔ **CORRECTION, 2026-09-19 — THIS SECTION'S REFUTATION DOES NOT HOLD, AND THE THREE "DEAD"
+> VERDICTS BELOW ARE REOPENED.** Session 71's SCK mirror sat on **P62**, which every `debug()`
+> reconfigures as the serial transmitter (found in session 132: a P62 counter counted 1,009 of
+> 1,009 only when read before the first `debug()`). That run printed before it captured, so its
+> mirror was gone before the capture began, and the inert result could not decide the question.
+> The documented mechanism is the opposite of this section's conclusion: **the streamer captures
+> from `{INB, INA}`**, and a non-smart neighbour whose A input is routed from a bus pin carries that
+> pin's level (Silicon Doc v35; Parallax's Spin2 v55 LOGIC example; P2KB `p2kbArchPinCapture`).
+> Neighbour capture from a pin running a live smart-pin mode has **not** been measured on silicon,
+> here or by P2KB. The text below is kept as the record of what was concluded at the time.
+
 **Everything §10.7.3–§10.7.4a proposed rests on the streamer sampling a pin's redirected `IN`. It
 does not. That was measured, not reasoned, and it was measured before this document existed.**
 
@@ -1597,8 +1608,11 @@ Not needed tonight, and none of it blocks the three runs above:
    **10 bytes / 32 transitions**. The capture had been reporting an empty sector correctly for
    twelve sessions. **`secBuf` had held the card's own answer since session 42 and was read zero
    times.** *Suspect the reference before the hardware.*
-2. ⛔ **The mux cannot feed the streamer** (§10.7.2) — measured inert, session 71. Every wire-free
-   capture scheme in §10.7 is dead. **The streamer reads the pad.**
+2. ⚠ **~~The mux cannot feed the streamer~~ — WITHDRAWN 2026-09-19** (see the correction at
+   §10.7.2). Session 71's inert result was confounded by its mirror sitting on P62, which every
+   `debug()` reconfigures. The documented mechanism is that the streamer captures from `IN`, which a
+   non-smart neighbour's routed A input drives, so the wire-free schemes in §10.7 are **reopened**,
+   not dead. Neither outcome has yet been measured on a clean rig.
 3. ⭐ **Only the clock ever needs a mirror.** The data line is **released for its own burst** —
    MISO for reads, MOSI for writes — so one jumper per socket serves both directions. **The
    4-mirror harness in §10.5.1 was over-specified by 3 wires.**

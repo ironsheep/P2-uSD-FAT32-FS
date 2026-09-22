@@ -162,7 +162,7 @@ Note: in this driver, several Spin2 pin helper calls implement the same effect:
 
 **Per-pin Phase 1.5 timing invariant verdict:** **FAIL.** Two non-pin instructions (`SETXFRQ`, `WRFAST`) are between `DRVL _sck` (DIRH-equivalent at line 5834) and `WYPIN clk_count, _sck` (line 5837). Each PASM instruction is 2 sysclks. Time from DIR-rise to WYPIN execution: 2 (SETXFRQ) + 2 (WRFAST) + 2 (WYPIN itself) = 6 sysclks. For hp ≤ 6, the next base-period boundary after Y is written falls at `2·hp` instead of `hp`, slipping the first SCK transition by a full half-period. **This is the verified Claim B mechanism. Phase 1.5 (sprint task #5) addresses this exact site.**
 
-**Cross-pin verdict:** PASS. MISO is reset *before* SCK is re-enabled and starts clocking; MISO is re-enabled *after* the streamer completes. The streamer reads the pin directly — MISO smart pin is intentionally disabled during the streamer window.
+**Cross-pin verdict:** PASS. MISO is reset *before* SCK is re-enabled and starts clocking; MISO is re-enabled *after* the streamer completes. The MISO smart pin is intentionally disabled during the streamer window, because the streamer captures from IN and IN carries the pin's level only while no smart-pin mode is running.
 
 ### H. `readSector` streamer-write verify-read (lines 5961–5979)
 

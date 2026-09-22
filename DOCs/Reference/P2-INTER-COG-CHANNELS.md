@@ -84,9 +84,13 @@ and cog assignment is not usually something a design controls.
   offending bit need not be the cog you are watching. Recorded 2026-09-08; see also the
   standing note that a streamer-driven pin needs `DRVL` (not `OUTL`, not `FLTL`) before
   `XINIT`, because the streamer's word is ANDed with `DIR` and ORed with `OUT`.
-- **`DEBUG_COGS` gates emission, not the ISR.** A `-d` build installs the debug ISR in every
-  cog; clearing a cog's `DEBUG_COGS` bit stops it *emitting*, which is not the same as the cog
-  being uninvolved in the debug mechanism. See `DOCs/P2-DEVELOPMENT-TECHNIQUES.md` §2.
+- **`DEBUG_COGS` is the per-cog debug-interrupt enable, so it bears on the `COGBRK` row.** The
+  debugger's `HUBSET` carries the per-cog enables, all eight by default. A cog in the mask takes
+  a debug interrupt at every `COGINIT` aimed at it, whether or not it ever prints. A cog outside
+  it takes none, so clearing a cog's bit removes it from the debug mechanism, not just from
+  emitting. See `DOCs/P2-DEVELOPMENT-TECHNIQUES.md` §2.1. *(Corrected 2026-09-19: this bullet
+  previously said `DEBUG_COGS` gates emission only and that a `-d` build installs the ISR in
+  every cog regardless.)*
 
 ---
 

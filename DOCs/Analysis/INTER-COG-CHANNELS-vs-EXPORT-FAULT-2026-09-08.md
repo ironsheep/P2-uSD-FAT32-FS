@@ -50,8 +50,10 @@ thing doing the crossing.**
 
 - Debug is the **highest-priority interrupt** and "can interrupt any code including other
   interrupt service routines" (`p2kbArchDebugInterrupt`).
-- **A `-d` build installs the debug ISR in every cog.** So every cog satisfies `COGBRK`'s
-  opt-in — `brk_mode[08]` plus hub-side `brk_ena` — whether or not that cog ever emits.
+- **A `-d` build enables the debug interrupt in every cog in `DEBUG_COGS`, which by default is all
+  eight.** So by default every cog satisfies the hub-side half of `COGBRK`'s opt-in, and takes a
+  debug interrupt at each `COGINIT`, whether or not that cog ever emits. A cog outside
+  `DEBUG_COGS` takes no debug interrupt.
 - `COGBRK` is **all-to-all with no attribution**.
 
 ⭐ **Adding a cog to a `-d` build therefore adds a participant to an all-to-all, unattributed
@@ -147,13 +149,15 @@ go away would be exactly the regression this project forbids.
 `#ifdef DEBUG_COGS_MAIN → DEBUG_COGS = %0000_0001`. ⚠ **It is in the capture vehicle, not in
 `SD_transport_soak.spin2`** — porting the two lines is trivial.
 
-⭐ **The table tells you what a null result means, which it could not before.** `DEBUG_COGS`
-gates **emission**, not the ISR — a `-d` build installs the ISR in every cog regardless. So:
+⭐ **`DEBUG_COGS` is the per-cog debug-interrupt enable**, not just an emission filter. A cog
+outside it takes no debug interrupt at all, including the one at its `COGINIT`
+(`DEBUG-COG-PARTICIPATION-2026-09-12.md`). So this arm removes the worker from the debug
+mechanism entirely, and both results are informative:
 
 | Result | Reading |
 |---|---|
-| Truncation **unchanged** with only cog 0 able to emit | ⭐ Emission capability is **not** the mechanism. Implicates the ISR / `COGBRK` layer, which `DEBUG_COGS` does not gate. **A null result here is informative, not a dead end.** |
-| Truncation **rate moves** | Other cogs' emission capability is implicated. |
+| Truncation **vanishes** with only cog 0 in `DEBUG_COGS` | ⭐ The worker's **debug participation** owns the fault, and `DEBUG_COGS` is the fix |
+| Truncation **unchanged** | Debug participation is **eliminated**. What remains is the worker's pin configuration (D-A), its hub traffic, or its `LOCKNEW` |
 
 ### D-C · Sweep the alphabet to settle index-31 vs every-4th-byte
 
@@ -174,3 +178,13 @@ table.
   frame does not by itself explain a stop at record 220.
 - **The bimodal stop points remain confounded** — power cycle versus what ran before it. This
   analysis adds nothing to that and does not attempt to.
+
+---
+
+## Revision history
+
+- **2026-09-08** — written.
+- **2026-09-19** — §3 and §6 D-B corrected. Both said a `-d` build installs the debug ISR in every
+  cog regardless, and that `DEBUG_COGS` gates emission only. `DEBUG_COGS` is the per-cog
+  debug-interrupt enable (all eight by default), so a cog outside it takes no debug interrupt, and
+  D-B's reading table is restated to match.

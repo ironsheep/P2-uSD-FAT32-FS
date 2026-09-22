@@ -117,6 +117,15 @@ independent, they fail silently, and two of them are routinely mistaken for each
 An **8-bit mask, bit N = cog N**, default `%1111_1111`. A cog whose bit is clear produces no
 debug output *even though the code compiled and is executing*. This is **runtime** control.
 
+⭐ **What it actually sets is the per-cog debug-INTERRUPT enable**, not an output filter. The
+debugger issues `HUBSET` with the per-cog enables in its low bits, locked until reset. Building
+with `DEBUG_COGS = %0000_0001` changes exactly one byte of the binary, `$FF → $01` (measured
+2026-09-12). So every cog in the mask takes a debug interrupt at every `COGINIT` aimed at it,
+whether or not it ever prints. A cog outside the mask takes none. ⛔ `DEBUG_MASK = 0` in an object
+does **not** take its cog out of the mechanism, because it removes code and does not disable an
+interrupt. P2KB's streamer guidance is to restrict `DEBUG_COGS` to the reporting cog before
+trusting any capture (`p2kbArchPinCapture` → `measurement_hygiene`).
+
 **In this tree it is set at exactly one site**, and it is worth knowing why:
 `diagnostic-tests/SD_bus_capture.spin2:1336-1337` sets `DEBUG_COGS = %0000_0001` (cog 0 only)
 behind `#ifdef DEBUG_COGS_MAIN`. ⚠ **That is an ARM, not a fix** — a deliberate one-constant
@@ -183,8 +192,9 @@ of 160 bytes (`:78`), filled by `fmt.sFormatStr4/5(@keyBuf, ...)`, then emitted 
 
 After `sd.stop()`, output dies **mid-word in the very next `debug()`** — measured, and
 recorded in `DOCs/Plans/SOCKET-SHMOO-RUN-NOTES.md` as "debug output dies mid-word at the stop
-call, zero payload lines." A `-d` build installs the debug ISR in every cog, and stopping the
-driver's cog takes the channel with it.
+call, zero payload lines." No mechanism is established. The candidate is that a `-d` build
+enables the debug interrupt in every cog in `DEBUG_COGS` (all eight by default, §2.1), so the
+driver's cog takes part in the debug mechanism and stopping it can take the channel with it.
 
 ⚠ **The practical rule: do not put diagnostics after `sd.stop()` and expect to read them.**
 Take the final reading *before* the stop.
