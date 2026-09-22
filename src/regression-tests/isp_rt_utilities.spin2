@@ -875,6 +875,48 @@ PUB prepWatchedStack(pStack, nStackLongs)
   watchedStack := pStack
   watchedLongs := nStackLongs
 
+PUB prepWorkerStacks(pStacks, nWorkers, nLongs) | idx, strideBytes
+'' Fill each launched-worker stack with the measurement sentinel and write the guard long
+'' that follows it. The suites that launch workers lay their stacks back to back in one
+'' DAT array; the stride is nLongs + 1 so that every stack owns the guard slot after it,
+'' and a worker that overruns hits its OWN guard before it reaches the next stack, the
+'' buffers, or the launched_cogs table below them (study of 2026-09-22, F27).
+''
+'' Call once, before the first launch. Launch each worker at @stacks[idx * (nLongs + 1)].
+''
+'' @param pStacks - Base of the array: nWorkers stacks of nLongs longs each, PLUS one guard long per stack
+'' @param nWorkers - How many stacks
+'' @param nLongs - The usable length of each stack in longs (NOT counting its guard long)
+
+    strideBytes := (nLongs + 1) * 4                     ' the stack plus its one guard long
+    repeat idx from 0 to nWorkers - 1
+        stk.prepStackForCheck(pStacks + idx * strideBytes, nLongs)
+
+PUB reportWorkerStacks(pStacks, nWorkers, nLongs) | idx, strideBytes, pStack, depth, bGuardOk
+'' One line per launched-worker stack: high-water depth and guard verdict, the same
+'' reading the suite stack gets. A broken guard is a failing test in its own right, for the
+'' same reason the suite guard is: everything that worker reported after the overrun came
+'' from a cog writing memory it does not own.
+''
+'' Call before ShowTestEndCounts(), after the last worker has been reaped or joined.
+''
+'' @param pStacks - Same base as prepWorkerStacks()
+'' @param nWorkers - Same count
+'' @param nLongs - Same usable length
+
+    strideBytes := (nLongs + 1) * 4                     ' same stride as prepWorkerStacks()
+    repeat idx from 0 to nWorkers - 1
+        pStack := pStacks + idx * strideBytes
+        depth := stk.getStackDepth(pStack, nLongs)
+        bGuardOk := stk.isStackGuardIntact(pStack, nLongs)
+        debug("* WORKER STACK ", udec_(idx), ": depth=", udec_(depth), " of ", udec_(nLongs), " guard=", zstr_(bGuardOk ? @"intact" : @"BROKEN"))
+        if NOT bGuardOk
+            startTest(@"worker cog stayed inside its stack")
+            recordFail()
+        elseif depth >= nLongs
+            startTest(@"worker stack watermark within bounds")
+            recordFail()
+
 PUB registerMailboxWatch(pState)
 '' Register the driver's in-flight mailbox triple so the progress line can report it.
 ''
@@ -1041,10 +1083,14 @@ PRI reportStackTick(elapsedMs, pStack, nStackLongs) | depth
 
     depth := stk.getStackDepth(pStack, nStackLongs)
 
+    ' clkfreq/clkmode are the hub longs at $14/$18 that every cog's timing derives from. They
+    ' ride on this line so that, when the 98 s per-character drip begins (study of 2026-09-22,
+    ' Q1), the log shows whether those words still read 350_000_000 / the boot mode -- a
+    ' corrupted clock word is the one candidate that fits every recorded property of the drip.
     if depth >= nStackLongs
-        debug("* SUITE STACK: t=", udec_(elapsedMs / 1000), "s depth=SATURATED at ", udec_(nStackLongs), " (a floor, not a peak) guard=", zstr_(guardText(pStack, nStackLongs)))
+        debug("* SUITE STACK: t=", udec_(elapsedMs / 1000), "s depth=SATURATED at ", udec_(nStackLongs), " (a floor, not a peak) guard=", zstr_(guardText(pStack, nStackLongs)), " clkfreq=", udec_(LONG[$14]), " clkmode=", uhex_long_(LONG[$18]))
     else
-        debug("* SUITE STACK: t=", udec_(elapsedMs / 1000), "s depth=", udec_(depth), " of ", udec_(nStackLongs), " guard=", zstr_(guardText(pStack, nStackLongs)))
+        debug("* SUITE STACK: t=", udec_(elapsedMs / 1000), "s depth=", udec_(depth), " of ", udec_(nStackLongs), " guard=", zstr_(guardText(pStack, nStackLongs)), " clkfreq=", udec_(LONG[$14]), " clkmode=", uhex_long_(LONG[$18]))
 
     reportMailboxTick()
 
