@@ -9830,3 +9830,120 @@ commit in the live tree.
 The 22-row table, the per-arm tally, `pnut-ts --version`, and state left behind (card, `/tmp/green8c8b` left or removed,
 anything left running). Stop anything you start in the background before reporting; if you leave anything running, name
 it and how to stop it.
+
+
+---
+
+# ⭐ BENCH RUN ORDER — 2026-09-22, CROSSING 48. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#194» — bench visit 1 of the *driver back on the air* sprint (`DOCs/Plans/DRIVER-BACK-ON-THE-AIR-SPRINT-PLAN.md` §2, run table §2.2).
+
+**ROOT CAUSE:** `DOCs/Analysis/DRIVER-REGRESSION-STUDY-2026-09-22.md` — six root-cause groups, three of which are
+undetermined for want of ONE datum each. **This crossing is a DIAGNOSIS visit: it changes nothing in the driver and reads
+the instruments commit `8213362` put into the tree.** Every run below names the decision it feeds and the reading that
+is pre-registered for it.
+
+**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print `8213362` — and so must the driver line
+(`-- src/micro_sd_fat32_fs.spin2`) and the roster line (`-- src/regression-tests/`). Anything else: stop, hand back.
+
+**BUILD:** the harness's ordinary suite build — `./run_test.sh <suite> -t N` from `tools/`, nothing more. Each suite's own
+pragmas give `STACK_CHECK` + `MAILBOX_CHECK`. ⛔ **NOT `--stack-report`**: that sets `STACK_SIZE` to 512 and the
+watermark against **256** is one of the readings (run 5).
+
+⭐ **BOARD TIME: 15 suite runs, ≤ 40 s each, + 15 reformats — about 25 minutes if they pass, under 40 if some stall.**
+Product first: stopping after ANY run leaves a readable answer.
+
+⚠ **POWER-CYCLE THE BOARD FIRST.** The first reformat is the first program after it.
+
+**CARDS, in order:**
+1. **The VIOLET Gigastone Camera Plus 64GB (`$0000_0F14`)** for runs 1–5 — the card every recorded shape was measured on.
+   Reformats authorised (the 2026-08-30 grant). ⛔ Never the UNMARKED twin `$0000_0E2F`: identify by PSN before the first
+   reformat.
+2. **The RED Lexar A1 V30 U3 64GB (`$3354_9024`)** for run 6 only, swapped in after run 5. **Format authority:** Stephen,
+   2026-09-12, verbatim: *"all cards in the catalog can be formatted, with one exception that is the one held back (64GB
+   Gigasonte unmarked) - they are in the catalog for this purpose"* — which supersedes the closed 2026-08-30 roster in
+   `.claude/rig-state`. The bench may confirm that with him directly before its first format of the Lexar (its relayed-
+   permission rule), and should record his words in `rig-state` when it does. A card swap IS a power cycle — do not ask
+   for both.
+
+⛔ **Every command is an allowlisted form run from `tools/`**: `./run_regression.sh --reformat-only` and
+`./run_test.sh ../src/regression-tests/<SUITE>.spin2 -t N`. No `cd` outside the tree, no pipes, nothing that prompts.
+Check the first command of each form against the allowlist BEFORE the first run, not after the first prompt.
+
+---
+
+## A. THE RUNS — reformat before EVERY run (`./run_regression.sh --reformat-only`), no cycle between runs, no re-runs
+
+| # | suite | `-t` | decision it feeds | THE READING to copy into the hand-back, with log:line |
+|---|---|---|---|---|
+| 1a 1b 1c | `SD_RT_write_integrity_tests` ×3 | 40 | **Q2 / G-STRAYWRITE** (plan §3) | the first `STACK GUARD VIOLATION at offset N: $xx (expected $CC) end_mark=$........ guard=$........ $........ $........ $........` line, verbatim, and the test that was running when it printed; or *no such line in 13/13*; plus the final totals |
+| 2a 2b | `SD_RT_multicog_tests` ×2 | 20 | **Q4 / G-TESTCOG** (plan §4) | the `* WORKER STACK n: depth=D of 128 guard=intact|BROKEN` lines (there should be one per worker); if the suite wedges before they print, the last 10 lines before silence and the last `* SUITE STACK:` tick |
+| 3a | `SD_RT_stress_tests` ×1 | 40 | same as run 2 | same as run 2 |
+| 3b | `SD_RT_cogcwd_tests` ×1 | 15 | same as run 2 | same as run 2 |
+| 4a 4b | `SD_RT_seek_tests` ×2 | 40 | **Q1 / G-HANDOFF** (plan §7) | if a 98 s per-character drip or a silence begins: the `* SUITE STACK: t=Ns ... clkfreq=N clkmode=$xxxxxxxx` tick immediately BEFORE it and the tick after, if any; if the suite completes: its totals and the LAST tick's `clkfreq=`/`clkmode=` values |
+| 4c 4d | `SD_RT_multihandle_tests` ×2 | 40 | same as run 4 | same as run 4 |
+| 5 | `SD_RT_crc_validation_tests` ×1 | 40 | **F12 / G-STACK** (plan §2 run 5) | the `* STACK WATERMARK: N of 256 longs` line, verbatim, plus totals |
+| — | **swap to the RED Lexar A1 64GB `$3354_9024`**; identify by PSN; first reformat is the first program after the swap | | | |
+| 6a | `SD_RT_write_integrity_tests` ×1 | 40 | **Q6** — card or not (plan §8) | as run 1 |
+| 6b | `SD_RT_seek_tests` ×1 | 40 | **Q6** | as run 4 |
+| 6c | `SD_RT_multihandle_tests` ×1 | 40 | **Q6** | as run 4 |
+
+⛔ **Do not stop at a failure — a failure IS the datum this visit exists to read.** No re-runs: a shape that did not
+reproduce is a finding (*non-reproduced on this build*), and a second attempt would turn a measurement into sampling.
+
+## Pre-registered readings — the container decides from these, the bench copies them
+
+| run | reading | means |
+|---|---|---|
+| 1 | guard breaks, bytes printed | §3 reads the writer class from the values: `$FF`/data bytes → a burst; a small integer → a counter; a hub address (`$0xxxx`, cf. the map table in plan §2.1) → a pointer; `$addee5e5` → the sentinel writer |
+| 1 | never breaks in 3 runs | non-reproduced on `8213362`; §3 proceeds from the reading audit alone |
+| 1 | breaks with NO line printed (status −26 / `E_STACK_OVERFLOW` with no `STACK GUARD VIOLATION` line) | ⛔ **the instrument, not the defect — hard stop for runs 1/6a**: capture the log, read `src/micro_sd_fat32_fs.spin2:3082` against it, hand back |
+| 2, 3 | every worker `depth < 128`, `guard=intact` | the 128-long test stacks are exonerated for that suite |
+| 2, 3 | any `guard=BROKEN` or `depth ≥ 128` | §4.2 confirmed as a cause |
+| 2, 3 | wedge before the lines print | the reap path (§4.1) is the lead |
+| 2, 3 | suite COMPLETES with no `* WORKER STACK` line at all | ⛔ **instrument fault — hard stop for that suite**: source-vs-log check, hand back |
+| 4 | drip/silence begins with `clkfreq` ≠ 350000000 or `clkmode` changed from its first tick | Q1's corrupted-clock-word candidate is LIVE; §7 branch A |
+| 4 | drip/silence with both unchanged | the candidate is dead; §7 branch B |
+| 4 | no drip, no silence in four runs | non-reproduced; §7 branch C |
+| 5 | `N + 32 ≤ 256` | the headroom rule holds |
+| 5 | `N ≥ 224` | 256 is not enough; §3 weighs depth again |
+| 6 | the same shapes on the Lexar as on the violet Gigastone | the card is out (Q6) |
+| 6 | clean on the Lexar | recorded, not claimed (n = 1); §8 decides |
+
+**Known framework behaviour, NOT findings:** `[exec=N decl=1]` on passing tests; a suite's last sub-test result printed
+by `Cog0` after the watermark; 11 control bytes on file_ops' `DIAG: Entry1` line (not in this order anyway).
+
+## The seven attributes (SKILLS-AUTHORING, *the bench visit*)
+
+**purpose** diagnosis — read instruments, change nothing · **hardware risk** none beyond formatting the two authorised
+cards · **who can observe** the bench agent alone; no human observation needed · **runs that carry state** none — every
+run is preceded by a reformat · **run length** ≤ 40 s each, 15 runs, ~25 min board time · **repeatability** each run
+stands alone; repeats are counted, never averaged · **variant matrix** one build (`8213362`, each suite's own pragmas),
+two cards.
+
+## Read into the hand-back
+
+One row per run: order · suite · card · UTC start · result (totals, or the shape: 98 s drip, silence, wedge) · **the
+pre-registered reading for that run, verbatim, with `log:line`** · log name. Then one line per pre-registered reading
+above saying whether it FIRED and which plan section it feeds. Record `pnut-ts --version` once.
+
+---
+
+## WHAT IS NOT IN THIS CROSSING, AND WHY
+
+⛔ No gate 1, no `--include-format`, no third card, no `--stack-report`, no held vehicles, no source change, no re-runs,
+no `/tmp` arm — `/tmp/green8c8b` from crossing 47 may be deleted or left; it is not used.
+
+## THE HAND-BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first** (the 15-row table, the readings table, the deviations if any,
+`pnut-ts --version`, and **state left behind**: which card is seated, its last identify, board power, anything left
+running and how to stop it), commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+Stop anything you start in the background before reporting. Nothing in this crossing edits source; if the SHA gate
+fails, hand back without running.
