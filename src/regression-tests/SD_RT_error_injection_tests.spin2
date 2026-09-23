@@ -217,7 +217,7 @@ PRI runSuiteBody()
     runTests()
     suite_done := 1
 
-PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, mismatchBefore, mismatchAfter, retryBefore, retryAfter, diagResult, diagR1, diagResp, diagSector, writeCalls, freeBefore, freeAfter, nameMatches, handleB, dataSector, secPerClus, entriesPerClstr, firstErr, closeStatus, mbCount, mbCmd12R1, mbCmd12Result, mbRecoverCount
+PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, mismatchBefore, mismatchAfter, retryBefore, retryAfter, diagResult, diagR1, diagResp, diagSector, writeCalls, freeBefore, freeAfter, nameMatches, handleB, dataSector, secPerClus, entriesPerClstr, firstErr, closeStatus, mbCount, mbCmd12R1, mbCmd12Result, mbRecoverCount, mbWriteCount, mbCmd25Stop, mbRecoverReadCount, mbRecoverWriteCount
 '' Main entry point for fault-injection facility regression tests
 
     debug(" ")
@@ -1493,6 +1493,57 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' a real multi-block read right after fully succeeds again.
     mbRecoverCount := sd.readSectorsRaw(testSector, 2, @spanBuffer)
     utils.evaluateSubValue(mbRecoverCount, @"recovery: a later CMD18 read succeeds again", sd.SUCCESS)
+    utils.showSubTestResults()
+
+    ' ======================================================================
+    ' TEST GROUP: Multi-Block Streamer Expiry Leaves The Stop Tran To CMD25
+    ' ======================================================================
+    ' Punch item WRITE-EXPIRY-PARTIAL-BLOCK-STOP. Mirror of the read-side test,
+    ' but for CMD25. A streamer expiry mid-CMD25 tears down the burst partway
+    ' through a data block but leaves failure_path at 0, which causes the post-loop
+    ' code to take the PATHS 0/2 arm and send the $FD Stop Tran token. The
+    ' measurement confirms: (1) a short count returns E_IO_ERROR, (2) the count
+    ' is zero, (3) the stop mechanism is WS_STOP_FD (not CMD12 or recovery),
+    ' (4) the next CMD18 gets a clean bus, and (5) the next CMD25 also succeeds.
+    ' The punch entry's inference (a $FD sent to a card still mid-block) is
+    ' INFERRED from the spec and the source, NOT measured.
+    utils.startTestGroup(@"Multi-Block Streamer Expiry Leaves The Stop Tran To CMD25")
+
+    utils.startTest(@"CMD25 streamer expiry: $FD stop is sent correctly, and the bus still works after")
+    utils.setCheckCountPerTest(6)
+    sd.clearTestErrors()
+
+    ' LIMB 1 -- the disarmed control: a genuine 2-sector multi-block write succeeds,
+    ' or the armed limbs below say nothing. writeSectorsRaw() returns a STATUS, not a
+    ' count (v1.8.0) -- SUCCESS (0) on success.
+    mbWriteCount := sd.writeSectorsRaw(testSector, 2, @spanBuffer)
+    utils.evaluateSubValue(mbWriteCount, @"control: normal 2-sector CMD25 write succeeds", sd.SUCCESS)
+
+    ' LIMB 2 -- armed. The first block's streamer burst is starved, so the loop
+    ' quits before sectors_written ever advances past 0. failure_path is left at 0
+    ' (unset), so cmd25FailStatus() itself answers the dispatch's short-count
+    ' catch-all: E_IO_ERROR. The validated count (zero) is read through the getter.
+    sd.setTestForceShortClock(8)
+    mbWriteCount := sd.writeSectorsRaw(testSector, 2, @spanBuffer)
+    utils.evaluateSubValue(mbWriteCount, @"armed: expiry on the first block reports a failure status", sd.E_IO_ERROR)
+    utils.evaluateSubValue(sd.lastRawSectorCount(), @"armed: zero sectors written", 0)
+
+    ' LIMB 3 -- THE DECISIVE CHECK. getLastCMD25Stop() is the stop mechanism
+    ' the post-loop sent. On this driver failure_path is still 0 after an expiry,
+    ' so the PATHS 0/2 branch sends the $FD Stop Tran token (spec 7.2.4) as for
+    ' normal termination, not CMD12 as the spec's 7.3.3.1 might suggest.
+    mbCmd25Stop := sd.getLastCMD25Stop()
+    utils.evaluateSubValue(mbCmd25Stop, @"post-expiry stop mechanism is WS_STOP_FD (not NONE or CMD12)", sd.WS_STOP_FD)
+
+    ' LIMB 4 -- recovery: the stop sequence left the bus usable, so
+    ' a real multi-block read right after fully succeeds.
+    mbRecoverReadCount := sd.readSectorsRaw(testSector, 2, @spanBuffer)
+    utils.evaluateSubValue(mbRecoverReadCount, @"recovery: a later CMD18 read succeeds again", sd.SUCCESS)
+
+    ' LIMB 5 -- and a following write also succeeds
+    mbRecoverWriteCount := sd.writeSectorsRaw(testSector, 2, @spanBuffer)
+    utils.evaluateSubValue(mbRecoverWriteCount, @"recovery: a later CMD25 write succeeds again", sd.SUCCESS)
+
     utils.showSubTestResults()
 
     ' ======================================================================
