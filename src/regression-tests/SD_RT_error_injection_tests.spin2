@@ -6,7 +6,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... JUL 2026
-''   Updated.... 12 AUG 2026
+''   Updated.... 23 SEP 2026
 ''
 '' =================================================================================================
 ''
@@ -66,6 +66,13 @@
 CON
 
      _CLKFREQ        = 350_000_000
+
+     ' The two multi-block streamer-expiry groups (CMD18 and CMD25): a 2-sector span is the
+     ' smallest genuine multi-block transfer, and starving 8 SCK transitions is the
+     ' mechanism the recovery suite proved (setTestForceShortClock withholds edges so the
+     ' streamer can never raise its finished flag).
+     EXPIRY_SPAN_SECTORS       = 2
+     EXPIRY_STARVE_TRANSITIONS = 8
 
      ' SD card pin assignments
      ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL
@@ -1465,7 +1472,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' LIMB 1 -- the disarmed control: a genuine 2-sector multi-block read succeeds,
     ' or the armed limbs below say nothing. readSectorsRaw() returns a STATUS, not a
     ' count (v1.8.0) -- SUCCESS (0) on success.
-    mbCount := sd.readSectorsRaw(testSector, 2, @spanBuffer)
+    mbCount := sd.readSectorsRaw(testSector, EXPIRY_SPAN_SECTORS, @spanBuffer)
     utils.evaluateSubValue(mbCount, @"control: normal 2-sector CMD18 read succeeds", sd.SUCCESS)
 
     ' LIMB 2 -- armed. The first block's streamer burst is starved, so the loop
@@ -1475,8 +1482,8 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' short-count catch-all (CMD_READ_SECTORS, micro_sd_fat32_fs.spin2 ~:5910) that
     ' converts a count short of what was asked into E_IO_ERROR. The validated count
     ' (zero) is read through the getter, not the return.
-    sd.setTestForceShortClock(8)
-    mbCount := sd.readSectorsRaw(testSector, 2, @spanBuffer)
+    sd.setTestForceShortClock(EXPIRY_STARVE_TRANSITIONS)
+    mbCount := sd.readSectorsRaw(testSector, EXPIRY_SPAN_SECTORS, @spanBuffer)
     utils.evaluateSubValue(mbCount, @"armed: expiry on the first block reports a failure status", sd.E_IO_ERROR)
     utils.evaluateSubValue(sd.lastRawSectorCount(), @"armed: zero sectors validated", 0)
 
@@ -1491,7 +1498,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
 
     ' LIMB 4 -- recovery: the stop sequence's own deselect left the bus usable, so
     ' a real multi-block read right after fully succeeds again.
-    mbRecoverCount := sd.readSectorsRaw(testSector, 2, @spanBuffer)
+    mbRecoverCount := sd.readSectorsRaw(testSector, EXPIRY_SPAN_SECTORS, @spanBuffer)
     utils.evaluateSubValue(mbRecoverCount, @"recovery: a later CMD18 read succeeds again", sd.SUCCESS)
     utils.showSubTestResults()
 
@@ -1516,15 +1523,15 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' LIMB 1 -- the disarmed control: a genuine 2-sector multi-block write succeeds,
     ' or the armed limbs below say nothing. writeSectorsRaw() returns a STATUS, not a
     ' count (v1.8.0) -- SUCCESS (0) on success.
-    mbWriteCount := sd.writeSectorsRaw(testSector, 2, @spanBuffer)
+    mbWriteCount := sd.writeSectorsRaw(testSector, EXPIRY_SPAN_SECTORS, @spanBuffer)
     utils.evaluateSubValue(mbWriteCount, @"control: normal 2-sector CMD25 write succeeds", sd.SUCCESS)
 
     ' LIMB 2 -- armed. The first block's streamer burst is starved, so the loop
     ' quits before sectors_written ever advances past 0. failure_path is left at 0
     ' (unset), so cmd25FailStatus() itself answers the dispatch's short-count
     ' catch-all: E_IO_ERROR. The validated count (zero) is read through the getter.
-    sd.setTestForceShortClock(8)
-    mbWriteCount := sd.writeSectorsRaw(testSector, 2, @spanBuffer)
+    sd.setTestForceShortClock(EXPIRY_STARVE_TRANSITIONS)
+    mbWriteCount := sd.writeSectorsRaw(testSector, EXPIRY_SPAN_SECTORS, @spanBuffer)
     utils.evaluateSubValue(mbWriteCount, @"armed: expiry on the first block reports a failure status", sd.E_IO_ERROR)
     utils.evaluateSubValue(sd.lastRawSectorCount(), @"armed: zero sectors written", 0)
 
@@ -1537,11 +1544,11 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
 
     ' LIMB 4 -- recovery: the stop sequence left the bus usable, so
     ' a real multi-block read right after fully succeeds.
-    mbRecoverReadCount := sd.readSectorsRaw(testSector, 2, @spanBuffer)
+    mbRecoverReadCount := sd.readSectorsRaw(testSector, EXPIRY_SPAN_SECTORS, @spanBuffer)
     utils.evaluateSubValue(mbRecoverReadCount, @"recovery: a later CMD18 read succeeds again", sd.SUCCESS)
 
     ' LIMB 5 -- and a following write also succeeds
-    mbRecoverWriteCount := sd.writeSectorsRaw(testSector, 2, @spanBuffer)
+    mbRecoverWriteCount := sd.writeSectorsRaw(testSector, EXPIRY_SPAN_SECTORS, @spanBuffer)
     utils.evaluateSubValue(mbRecoverWriteCount, @"recovery: a later CMD25 write succeeds again", sd.SUCCESS)
 
     utils.showSubTestResults()

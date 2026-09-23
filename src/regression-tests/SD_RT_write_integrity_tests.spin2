@@ -59,6 +59,8 @@ CON
     GUARD_SIZE = 16
     GUARD_BYTE = $CC
 
+    MISMATCH_SHOW_BYTES = 8                     ' reportMismatch() prints at most this many actual bytes from the first bad offset
+
     ' Sanctioned scratch LBAs -- same as SD_RT_raw_sector_tests
     RAW_LBA    = 100_000
     RAW_COUNT  = 2
@@ -342,10 +344,10 @@ PRI roundTripOne(pName, len, seed) | handle, off, accepted, closeStatus, verdict
     utils.showSubTestResults()
 
 
-'' Fill wrBuf with the pattern for this chunk and hand it to writeHandle(). Returns what
-'' writeHandle() returned. When that differs from the request, the request, the return
-'' and the handle's reason are printed HERE -- otherwise a short or failed write is
-'' invisible until the read-back, which then reports the read for bytes never written.
+' Fill wrBuf with the pattern for this chunk and hand it to writeHandle(). Returns what
+' writeHandle() returned. When that differs from the request, the request, the return
+' and the handle's reason are printed HERE -- otherwise a short or failed write is
+' invisible until the read-back, which then reports the read for bytes never written.
 PRI writeChunk(handle, off, len, seed) : accepted | idx, thisLen
 
     thisLen := len - off
@@ -358,16 +360,16 @@ PRI writeChunk(handle, off, len, seed) : accepted | idx, thisLen
         debug("    SHORT WRITE: off=", udec_(off), " asked=", udec_(thisLen), " writeHandle=", sdec_(accepted), " handleError=", sdec_(sd.handleError(handle)))
 
 
-'' Reopen, read back in chunks, and judge each chunk. Stops at the FIRST chunk that is not
-'' V_CORRECT and returns why -- it does not rank severity across chunks. Each stopping
-'' point prints its own values before it returns, because the verdict code says WHICH
-'' check fired but not what the driver handed back:
-''   V_OPEN_FAILED -- openFileRead()'s code
-''   V_READ_GUARD  -- the chunk, the count read, and the first guard byte that changed
-''   V_SHORT_READ  -- the chunk, asked, got, and handleError() (read before the close)
-''   V_LATE/EARLY/OTHER -- from classify(); reportMismatch() prints where and how much
-'' Also sets reportedSize: what fileSizeHandle() reports at this open, which is the size
-'' the preceding close published.
+' Reopen, read back in chunks, and judge each chunk. Stops at the FIRST chunk that is not
+' V_CORRECT and returns why -- it does not rank severity across chunks. Each stopping
+' point prints its own values before it returns, because the verdict code says WHICH
+' check fired but not what the driver handed back:
+'   V_OPEN_FAILED -- openFileRead()'s code
+'   V_READ_GUARD  -- the chunk, the count read, and the first guard byte that changed
+'   V_SHORT_READ  -- the chunk, asked, got, and handleError() (read before the close)
+'   V_LATE/EARLY/OTHER -- from classify(); reportMismatch() prints where and how much
+' Also sets reportedSize: what fileSizeHandle() reports at this open, which is the size
+' the preceding close published.
 PRI verifyFile(pName, len, seed) : verdict | handle, off, got, thisLen, chunkVerdict, idx
 
     verdict := V_CORRECT
@@ -375,45 +377,46 @@ PRI verifyFile(pName, len, seed) : verdict | handle, off, got, thisLen, chunkVer
     if handle < 0
         reportedSize := handle                              ' no size to report -- carry the open's code instead
         debug("    VERIFY STOPPED (open failed): openFileRead=", sdec_(handle))
-        return V_OPEN_FAILED
-    reportedSize := sd.fileSizeHandle(handle)
+        verdict := V_OPEN_FAILED
+    else
+        reportedSize := sd.fileSizeHandle(handle)
 
-    off := 0
-    repeat while off < len
-        thisLen := len - off
-        if thisLen > CHUNK
-            thisLen := CHUNK
-        bytefill(@rdBuf, $5A, CHUNK)
-        bytefill(@rdGuard, GUARD_BYTE, GUARD_SIZE)
-        got := sd.readHandle(handle, @rdBuf, thisLen)
-        ' The guard is checked on EVERY chunk, and first. The next pass refills it, so the
-        ' single check that used to follow the loop saw only the final chunk's read.
-        repeat idx from 0 to GUARD_SIZE - 1
-            if rdGuard[idx] <> GUARD_BYTE
-                debug("    VERIFY STOPPED (read guard breached): off=", udec_(off), " asked=", udec_(thisLen), " got=", sdec_(got), " guard[", udec_(idx), "]=", uhex_byte_(rdGuard[idx]), " expected ", uhex_byte_(GUARD_BYTE))
-                verdict := V_READ_GUARD
+        off := 0
+        repeat while off < len
+            thisLen := len - off
+            if thisLen > CHUNK
+                thisLen := CHUNK
+            bytefill(@rdBuf, $5A, CHUNK)
+            bytefill(@rdGuard, GUARD_BYTE, GUARD_SIZE)
+            got := sd.readHandle(handle, @rdBuf, thisLen)
+            ' The guard is checked on EVERY chunk, and first. The next pass refills it, so the
+            ' single check that used to follow the loop saw only the final chunk's read.
+            repeat idx from 0 to GUARD_SIZE - 1
+                if rdGuard[idx] <> GUARD_BYTE
+                    debug("    VERIFY STOPPED (read guard breached): off=", udec_(off), " asked=", udec_(thisLen), " got=", sdec_(got), " guard[", udec_(idx), "]=", uhex_byte_(rdGuard[idx]), " expected ", uhex_byte_(GUARD_BYTE))
+                    verdict := V_READ_GUARD
+                    quit
+            if verdict <> V_CORRECT
                 quit
-        if verdict <> V_CORRECT
-            quit
-        if got <> thisLen
-            debug("    VERIFY STOPPED (short read): off=", udec_(off), " asked=", udec_(thisLen), " got=", sdec_(got), " handleError=", sdec_(sd.handleError(handle)))
-            verdict := V_SHORT_READ
-            quit
-        chunkVerdict := classify(@rdBuf, thisLen, off, seed)
-        if chunkVerdict <> V_CORRECT
-            reportMismatch(@rdBuf, thisLen, off, seed)
-            verdict := chunkVerdict
-            quit
-        off += thisLen
+            if got <> thisLen
+                debug("    VERIFY STOPPED (short read): off=", udec_(off), " asked=", udec_(thisLen), " got=", sdec_(got), " handleError=", sdec_(sd.handleError(handle)))
+                verdict := V_SHORT_READ
+                quit
+            chunkVerdict := classify(@rdBuf, thisLen, off, seed)
+            if chunkVerdict <> V_CORRECT
+                reportMismatch(@rdBuf, thisLen, off, seed)
+                verdict := chunkVerdict
+                quit
+            off += thisLen
 
-    sd.closeFileHandle(handle)
+        sd.closeFileHandle(handle)
 
 
-'' Say where a chunk departs from the expected pattern, and by how much: the first and last
-'' differing absolute offsets, the expected and actual byte at the first, how many bytes in
-'' the chunk differ, and up to eight actual bytes from the first difference -- enough to
-'' tell a whole foreign sector (every byte, first..last spanning the sector) from a few
-'' damaged bytes, and to recognise what the foreign bytes are.
+' Say where a chunk departs from the expected pattern, and by how much: the first and last
+' differing absolute offsets, the expected and actual byte at the first, how many bytes in
+' the chunk differ, and up to eight actual bytes from the first difference -- enough to
+' tell a whole foreign sector (every byte, first..last spanning the sector) from a few
+' damaged bytes, and to recognise what the foreign bytes are.
 PRI reportMismatch(pBuf, len, baseOff, seed) | idx, firstIdx, lastIdx, nBad, nShow
 
     firstIdx := -1
@@ -429,10 +432,10 @@ PRI reportMismatch(pBuf, len, baseOff, seed) | idx, firstIdx, lastIdx, nBad, nSh
         ' classify() rejects a chunk only for a byte this loop also counts, so reaching here
         ' means the two disagree -- report that rather than index the buffer at -1.
         debug("    CONTENT MISMATCH reported for chunk off=", udec_(baseOff), " but no byte differs from the pattern")
-        return
-    nShow := (len - firstIdx) <# 8
-    debug("    CONTENT MISMATCH: first bad off=", udec_(baseOff + firstIdx), " expected=", uhex_byte_(patByte(baseOff + firstIdx, seed)), " actual=", uhex_byte_(BYTE[pBuf][firstIdx]), " last bad off=", udec_(baseOff + lastIdx), " bad bytes=", udec_(nBad), " of ", udec_(len), " in chunk off=", udec_(baseOff))
-    debug("    actual bytes from first bad off: ", uhex_byte_array_(pBuf + firstIdx, nShow))
+    else
+        nShow := (len - firstIdx) <# MISMATCH_SHOW_BYTES
+        debug("    CONTENT MISMATCH: first bad off=", udec_(baseOff + firstIdx), " expected=", uhex_byte_(patByte(baseOff + firstIdx, seed)), " actual=", uhex_byte_(BYTE[pBuf][firstIdx]), " last bad off=", udec_(baseOff + lastIdx), " bad bytes=", udec_(nBad), " of ", udec_(len), " in chunk off=", udec_(baseOff))
+        debug("    actual bytes from first bad off: ", uhex_byte_array_(pBuf + firstIdx, nShow))
 
 
 '' The whole point of the suite: compare against an INDEPENDENTLY GENERATED expectation,
