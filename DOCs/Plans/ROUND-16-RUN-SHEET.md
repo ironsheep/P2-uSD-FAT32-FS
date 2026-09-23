@@ -10175,3 +10175,89 @@ $(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 cont
 ```
 
 Stop anything you start in the background before reporting. If the SHA gate fails after the power cycle, hand back without running.
+
+
+---
+
+# ⭐ BENCH RUN ORDER — 2026-09-23, CROSSING 51. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#208» — plan §10: the phase-instrument build (6cc9a61) regressed the tree in crossing 50; this crossing bisects the instrument into its halves.
+
+**ROOT CAUSE:** `DOCs/Plans/DRIVER-BACK-ON-THE-AIR-SPRINT-PLAN.md` §10 (the crossing-50 paragraph) — **not named; this crossing is a
+BISECT with a named product: which half of the instrument, or neither.** Container-side reading established that between crossing
+49's build (72eab45) and crossing 50's (6cc9a61) the only code that changed for stress/async/raw_sector is the instrument, and that
+the debug-data size is under the 16 KB cap on every suite. The instrument has two halves — the worker's phase WRITES (driver) and
+the observer's WORKER LINE (framework) — plus a third candidate that is neither: the 20-byte DAT layout shift the five new longs
+cause (hazard register TIM-5). Two `-D` symbols remove one half each while leaving the DAT in place.
+
+**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print `181df06`; the driver line `181df06`; the roster line
+`181df06`. Anything else: stop, hand back.
+
+**BUILD:** the harness's ordinary suite build, plus the `-D` symbols exactly as written per run. ⛔ No `--stack-report`.
+
+⭐ **BOARD TIME: 10 runs, each ≤ 20 s (the collapses came within seconds of test 2-5; a green multicog is ~10 s) — about 12 minutes.**
+
+⚠ **POWER-CYCLE THE BOARD FIRST.** The first program after it is the identify.
+
+**CARD: the RED Lexar A1 V30 U3 64GB (`$3354_9024`)**, seated; not reformatted after crossing 50's run 13 — the first checked
+reformat clears it. Identify by PSN first; format authority: Stephen, 2026-09-23 01:11Z. Record the identify's L2 line (crossing 50
+saw it change after a hung run).
+
+⛔ **Every command is one bare allowlisted call from `tools/`**; checked reformat before every run; never chain, never parallel.
+
+---
+
+## A. THE RUNS — four arms on multicog, then stress on the two extremes
+
+| # | suite / arm | `-t` | THE READING to copy into the hand-back |
+|---|---|---|---|
+| 1a 1b | `SD_RT_multicog_tests` (plain — the crossing-50 control) | 20 | totals or the die point (test number, last line, whether any tick came after t=0); the t=0 `WORKER:` line |
+| 2a 2b | `SD_RT_multicog_tests -D SD_NO_PHASE_WRITES` | 20 | the same; the `WORKER:` line reads `phase=idle doneSeq=0 marks=0` on every tick in this arm (the writes are gone) |
+| 3a 3b | `SD_RT_multicog_tests -D OBS_NO_PHASE_LINE` | 20 | the same; no `WORKER:` line at all in this arm |
+| 4a 4b | `SD_RT_multicog_tests -D SD_NO_PHASE_WRITES -D OBS_NO_PHASE_LINE` | 20 | the same — only the DAT layout differs from 72eab45 |
+| 5a | `SD_RT_stress_tests` (plain) | 40 | totals or the die point; the t=0 `WORKER:` line (`phase=dispatch cmd=1` in crossing 50, then silence) |
+| 5b | `SD_RT_stress_tests -D SD_NO_PHASE_WRITES -D OBS_NO_PHASE_LINE` | 40 | the same |
+
+⛔ **Do not stop at a failure — each die point is the datum.** No re-runs. Let each dead run reach its `-t`; the next download resets
+the P2.
+
+## Pre-registered readings — the container decides from these, the bench copies them
+
+| reading | means |
+|---|---|
+| 1 dies (2/2 or 1/2) and 4 passes (2/2) | the instrument's code is the cause; 2 vs 3 says which half: **2 passes, 3 dies → the observer's WORKER line**; **3 passes, 2 dies → the worker's phase writes**; **both 2 and 3 die → the halves interact, or each is enough** |
+| 1 dies and 4 dies | **neither half — the DAT layout shift alone** (TIM-5): the 20-byte move of every driver buffer is the subject, and the next step is the layout-invariance sweep (§10 phase 2 pivots) |
+| 1 passes 2/2 | crossing 50's collapse is not reproduced on this build — report every die point anyway; the identify L2 line and the card state become the lead |
+| 5b passes, 5a dies | confirms the multicog reading on a second suite |
+
+Known framework behaviour, NOT findings: `[exec=N decl=1]` on passing tests; `rxTimeouts=not-built` on multicog; INIT lines for
+cogs 3-5 at test 5.
+
+## The seven attributes
+
+**purpose** bisect (a named product: which half) · **hardware risk** none beyond formatting the Lexar · **who can observe** the bench
+agent alone · **runs that carry state** none · **run length** ≤ 40 s, 10 runs, ~12 min · **repeatability** each arm twice · **variant
+matrix** one SHA, four `-D` arms, two suites.
+
+## Read into the hand-back
+
+One row per run: order · arm · UTC start · result · die point (test, last line, tick after t=0 yes/no) · the t=0 `WORKER:` line ·
+log name. Then the four-arm 2×2 table (arm × pass/die) — that table IS the product. Versions once; false-abort count; the identify L2 line.
+
+---
+
+## WHAT IS NOT IN THIS CROSSING, AND WHY
+
+⛔ No other suite, no gate 1, no card swap, no `--stack-report`, no source change, no re-runs. The crossing-49 remainder waits until
+the instrument is either fixed or removed by root cause.
+
+## THE HAND-BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+Stop anything you start in the background before reporting. If the SHA gate fails at pickup, hand back without running.
