@@ -116,7 +116,7 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
   ' Program-global by the same argument as the ledger: one suite in flight per binary.
   watchedStack      LONG    0            ' Base of the launched suite cog's stack, 0 = none registered
   watchedLongs      LONG    0            ' Its length in longs
-  watchedMailbox    LONG    0            ' Driver's in-flight triple (cog, cmd, seq), 0 = not registered
+  watchedMailbox    LONG    0            ' Driver's watch block (in-flight triple, worker phase, counter addresses), 0 = not registered
 
   ' *** WEDGE DECLARATION -- state for saying it ONCE. ***
   ' ROUND 60 produced 120 IDENTICAL mailbox lines across 600 s. The diagnosis was in the
@@ -947,9 +947,10 @@ PUB registerMailboxWatch(pState)
 ''
 '' An ADDRESS and not an object: this file declares no driver and must not. The suite,
 '' which already has one, passes sd.mailboxWatchPtr() here. Builds without
-'' SD_INCLUDE_MAILBOX_CHECK simply never call this and the line stays silent.
+'' SD_INCLUDE_MAILBOX_CHECK never call this, and the tick then says NOT ARMED.
 ''
-'' @param pState - From the driver's mailboxWatchPtr(); three contiguous longs
+'' @param pState - From the driver's mailboxWatchPtr(); eight contiguous longs -- the
+''                 in-flight triple, the worker phase triple, and two counter addresses
 
     watchedMailbox := pState
 
@@ -1144,6 +1145,68 @@ PRI reportMailboxTick()
         debug("  MAILBOX: idle (no caller waiting)")
     else
         debug("  MAILBOX: cog ", udec_(LONG[watchedMailbox][0]), " waiting on cmd ", udec_(LONG[watchedMailbox][1]), " seq ", udec_(LONG[watchedMailbox][2]))
+
+    reportWorkerPhase()
+
+PRI reportWorkerPhase() | phase, arg, marks, pRxTimeouts, pRxStallSeq
+' Where the driver's WORKER is, printed as the one line right after the MAILBOX line.
+'
+' The MAILBOX line names the caller that is stuck; this one names what the worker is doing
+' about it. Pre-registered readings for a pinned MAILBOX line, compared tick to tick:
+'   marks MOVING, phase/value changing -> a loop of bounded operations; the value sequence
+'                                         names the walk.
+'   marks FROZEN, phase/value constant -> the worker stopped at that point: an unbounded
+'                                         wait there, or a cog no longer running.
+'                                         rxTimeouts climbing says it is stalling there.
+'   phase=idle                          -> the worker is not on this command. doneSeq equal to
+'                                         the waiting seq: it answered and the caller never
+'                                         woke. doneSeq below it: it never picked it up.
+' Words, not numbers, so the reading is pre-registered on words. The counter fields print
+' "not-built" rather than a number when the driver was compiled without their tier (the
+' driver fills their addresses in mailboxWatchPtr(), so 0 means that and nothing else): an
+' absent counter is not a zero.
+
+    phase := LONG[watchedMailbox][3]
+    arg := LONG[watchedMailbox][4]
+    marks := LONG[watchedMailbox][5]
+    pRxTimeouts := LONG[watchedMailbox][6]
+    pRxStallSeq := LONG[watchedMailbox][7]
+
+    if pRxTimeouts == 0
+        debug("  WORKER: phase=", zstr_(phaseName(phase)), " ", zstr_(phaseArgName(phase)), "=", udec_(arg), " marks=", udec_(marks), " rxTimeouts=not-built stallSeq=not-built")
+    elseif pRxStallSeq == 0
+        debug("  WORKER: phase=", zstr_(phaseName(phase)), " ", zstr_(phaseArgName(phase)), "=", udec_(arg), " marks=", udec_(marks), " rxTimeouts=", udec_(LONG[pRxTimeouts]), " stallSeq=not-built")
+    else
+        debug("  WORKER: phase=", zstr_(phaseName(phase)), " ", zstr_(phaseArgName(phase)), "=", udec_(arg), " marks=", udec_(marks), " rxTimeouts=", udec_(LONG[pRxTimeouts]), " stallSeq=", uhex_long_(LONG[pRxStallSeq]))
+
+PRI phaseName(phase) : pText
+' The driver's WP_* phase code as a word. Mirrors micro_sd_fat32_fs's WP_* CON list in its
+' Mailbox Handshake Self-Check section, in the same order -- keep the two in lockstep.
+' This file declares no driver, so it cannot name the driver's constants.
+
+    case phase
+        0:     pText := @"idle"
+        1:     pText := @"dispatch"
+        2:     pText := @"idle-flush"
+        3:     pText := @"dir-search"
+        4:     pText := @"chain-hop"
+        5:     pText := @"read-dir"
+        6:     pText := @"read-fat"
+        7:     pText := @"read-data"
+        8:     pText := @"write-dir"
+        9:     pText := @"write-fat"
+        10:    pText := @"write-data"
+        other: pText := @"UNKNOWN-CODE"
+
+PRI phaseArgName(phase) : pText
+' What the phase argument holds for that phase, so the line never calls a cluster a sector.
+
+    case phase
+        0, 2:  pText := @"doneSeq"
+        1:     pText := @"cmd"
+        4:     pText := @"cluster"
+        3, 5..10: pText := @"sector"
+        other: pText := @"arg"
 
 PRI declareWedgeIfPinned() | cogNow, cmdNow, seqNow, depthNow
 ' Say ONCE, out loud, that nothing has moved -- rather than leaving it to be inferred from

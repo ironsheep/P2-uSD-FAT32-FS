@@ -12,8 +12,9 @@
 '' =================================================================================================
 
 CON
-' *** TWO TEST-ONLY ARMS FOR THE REAP/LAUNCH CHANGE (task #197 phase 2). ***
-' Both default OFF -- an ordinary build carries zero bytes from either. Build with
+' *** TWO TEST-ONLY ARMS FOR THE REAP/LAUNCH CHANGE (task #197 phase 2), AND A THIRD FOR
+' THE STRESS-GROUP WEDGE (task #208). ***
+' All three default OFF -- an ordinary build carries zero bytes from any of them. Build with
 ' `-D <SYMBOL>` (tools/run_test.sh appends `-D $2` to the compile line) to exercise one.
 '
 '   MC_ARM_WORKER_TIMEOUT (edge) -- reuses the existing "Per-Cog Error Storage" group's
@@ -31,6 +32,42 @@ CON
 '     scores it: look for "* WORKER STACK 2: ... guard=BROKEN" and the two sub-tests it
 '     fails ("worker cog stayed inside its stack" / "worker stack watermark within bounds").
 '     See worker_deep_recurse()'s header for the recursion-depth arithmetic.
+'
+'   MC_NO_WORKER_DEBUG (task #208) -- the debug-cog mask below. Separates the debug
+'     interrupt from the driver as a cause of the three-cog wedge in the stress group.
+
+#ifdef MC_NO_WORKER_DEBUG
+' *** RUNTIME debug-cog mask -- SD_RT_mount_tests' MT_NO_WORKER_DEBUG arm, carried here. ***
+'
+' P2KB p2kbArchDebugInterrupt, authoritative on both halves:
+'   "A debug-enabled cog takes a debug interrupt on every (re)start from a COGINIT
+'    exercised upon it"
+'   "$1F8..$1FC -- saves $000..$00F to hub, loads the debugger, JMP #0"
+'   and under limitations: "Debug ISR hub access affects timing."
+'
+' *** THE DEFAULT IS DEBUG_COGS = $FF -- ALL EIGHT COGS DEBUG-ENABLED -- AND NOBODY CHOSE
+' IT. *** Crossing 49 run 7 (tools/logs/SD_RT_multicog_tests_260922-214135.log) wrote ten
+' raw bytes to the debug port and then went silent, observer included, 100 ms after the
+' stress group's three test cogs printed their INIT lines -- and each of those lines is
+' the COGINIT debug interrupt of a debug-enabled cog.
+'
+' *** THIS MASK KEEPS COGS 0 AND 1. *** Cog 0 runs the observer (SUITE STACK, MAILBOX and
+' WORKER lines, the WORKER STACK lines, END_SESSION) and cog 1 runs the test body, which
+' prints and scores every test -- silencing either would destroy the transcript this arm
+' is read from. Every cog from 2 up is outside the mask: the driver's worker (it lands on
+' cog 2, the first cog free after 0 and 1) and the three test cogs each group launches
+' (3, 4 and 5; stopped between groups and relaunched on the lowest free cogs).
+'
+' WHAT VANISHES, AND WHY THAT IS EXPECTED, NOT A FAULT. A cog outside DEBUG_COGS takes no
+' debug interrupt, and a debug() statement produces output only when its cog's bit is set
+' (P2KB p2kbSpin2SpecialConfigurationSymbols, DEBUG_COGS). So the "CogN INIT" lines of cogs
+' 2-5 disappear, and so does any debug() those cogs execute: a test cog's own "openFileRead
+' FAILED" line, and send_command's unconditional MAILBOX DESYNC line when the desynced
+' caller is a test cog. Scoring does not move: the test cogs report through worker_status
+' and worker_result, cog 1 prints and scores those, and the observer on cog 0 still reads
+' the mailbox and the worker phase through memory.
+    DEBUG_COGS      = %0000_0011
+#endif
 
      _CLKFREQ        = 350_000_000
 
