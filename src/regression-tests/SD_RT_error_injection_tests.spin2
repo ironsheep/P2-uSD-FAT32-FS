@@ -217,7 +217,7 @@ PRI runSuiteBody()
     runTests()
     suite_done := 1
 
-PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, mismatchBefore, mismatchAfter, retryBefore, retryAfter, diagResult, diagR1, diagResp, diagSector, writeCalls, freeBefore, freeAfter, nameMatches, handleB, dataSector, secPerClus, entriesPerClstr, firstErr, closeStatus
+PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, mismatchBefore, mismatchAfter, retryBefore, retryAfter, diagResult, diagR1, diagResp, diagSector, writeCalls, freeBefore, freeAfter, nameMatches, handleB, dataSector, secPerClus, entriesPerClstr, firstErr, closeStatus, mbCount, mbCmd12R1, mbCmd12Result, mbRecoverCount
 '' Main entry point for fault-injection facility regression tests
 
     debug(" ")
@@ -1443,6 +1443,50 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     utils.evaluateSubValue(closeStatus, @"clean close reports SUCCESS", 0)
     utils.showSubTestResults()
     sd.deleteFile(@stickyFileB)
+
+    ' ======================================================================
+    ' TEST GROUP: Multi-Block Streamer Expiry Leaves The Deselect To CMD12
+    ' ======================================================================
+    ' Task #198 / study F19. A streamer expiry mid-CMD18 used to deselect (pinh(cs))
+    ' BEFORE the post-loop CMD12 stop, so the stop command was clocked with CS
+    ' already high -- not a valid frame at all (spec 7.2: "the host starts every
+    ' bus transaction by asserting the CS signal low"). The fix leaves CS low
+    ' through the expiry and lets sendStopTransmission() own the deselect.
+    ' setTestForceShortClock() is the MECHANISM proven in the recovery suite
+    ' (withholds SCK edges so the streamer can never raise its finished flag);
+    ' here it is armed against a genuine multi-block CMD18 burst instead of a
+    ' single-block one, which is the shape this task's fix actually touches.
+    utils.startTestGroup(@"Multi-Block Streamer Expiry Leaves The Deselect To CMD12")
+
+    utils.startTest(@"CMD18 streamer expiry: CMD12 gets a clean R1, and the bus still works after")
+    utils.setCheckCountPerTest(5)
+    sd.clearTestErrors()
+
+    ' LIMB 1 -- the disarmed control: a genuine 2-sector multi-block read succeeds,
+    ' or the armed limbs below say nothing.
+    mbCount := sd.readSectorsRaw(testSector, 2, @spanBuffer)
+    utils.evaluateSubValue(mbCount, @"control: normal 2-sector CMD18 read succeeds", 2)
+
+    ' LIMB 2 -- armed. The first block's streamer burst is starved, so the loop
+    ' quits before sectors_read ever advances past 0.
+    sd.setTestForceShortClock(8)
+    mbCount := sd.readSectorsRaw(testSector, 2, @spanBuffer)
+    utils.evaluateSubValue(mbCount, @"armed: expiry on the first block reports zero sectors", 0)
+
+    ' LIMB 3 -- THE DECISIVE CHECK. getLastCMD12R1() is the R1 sendStopTransmission()
+    ' captured from the post-loop CMD12. On the unfixed driver CS was already high
+    ' when CMD12 went out, so the card was never actually addressed by it; on this
+    ' driver CMD12 is clocked while still selected and gets a real R1 back.
+    mbCmd12R1 := sd.getLastCMD12R1()
+    utils.evaluateSubValue(mbCmd12R1, @"post-expiry CMD12 R1 is clean ($00), not garbage or a timeout", 0)
+    mbCmd12Result := sd.getLastCMD12Result()
+    utils.evaluateSubValue(mbCmd12Result, @"post-expiry CMD12 outcome is 0=ok, not an R1/busy fault", 0)
+
+    ' LIMB 4 -- recovery: the stop sequence's own deselect left the bus usable, so
+    ' a real multi-block read right after fully succeeds again.
+    mbRecoverCount := sd.readSectorsRaw(testSector, 2, @spanBuffer)
+    utils.evaluateSubValue(mbRecoverCount, @"recovery: a later CMD18 read succeeds again", 2)
+    utils.showSubTestResults()
 
     ' ======================================================================
     ' Cleanup and Summary

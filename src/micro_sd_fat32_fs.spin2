@@ -11911,8 +11911,14 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
         ' never filled.
         if xfi_late
           DEBUG[CH_RECOVER]("  [readSectors] STREAMER TIMEOUT -- burst did not complete, torn down")
-          pinh(cs)                                              '  deselect: the transfer is abandoned
-          quit                                                '  stop the run; the caller sees a SHORT COUNT
+          ' CS STAYS LOW HERE -- do NOT deselect. The card is still mid-CMD18 stream, and CMD12
+          ' is an ordinary command frame: spec 7.2 (SPI Bus Protocol) says "the host starts every
+          ' bus transaction by asserting the CS signal low", so a CMD12 clocked after CS has
+          ' already gone high is not a valid frame -- the card meets it mid-stream instead of as
+          ' a command. The post-loop stop (sendStopTransmission()/recoverToIdle(), reached below
+          ' through the shared CMD12-path code) owns the deselect; raising CS here first is what
+          ' used to hand CMD12 to an already-deselected card.
+          quit                                                '  stop the run; the caller sees a SHORT COUNT -- sendStopTransmission()/recoverToIdle() below deselects
 
         ' Read and capture 2 CRC bytes, validate against calculated CRC
         crc_recv := sp_transfer_8($FF) << 8
@@ -12773,8 +12779,14 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
         ' sector that was never sent.
         if xfi_late
           DEBUG[CH_RECOVER]("  [writeSectors] STREAMER TIMEOUT -- burst did not complete, torn down")
-          pinh(cs)                                              '  deselect: the transfer is abandoned
-          quit                                                '  stop the run; the caller sees a SHORT COUNT
+          ' CS STAYS LOW HERE -- do NOT deselect. failure_path is still 0 (unset), so the
+          ' post-loop code below takes the PATHS 0/2 branch and sends the $FD Stop Tran token
+          ' directly (spec 7.2.4: "the stop transmission will be done by sending 'Stop Tran'
+          ' token instead of 'Start Block' token") -- a token, not a command frame, but it still
+          ' has to go out while the card is selected, same as every other byte on this bus
+          ' (spec 7.2: "the host starts every bus transaction by asserting the CS signal low").
+          ' Deselecting here first was handing that token to an already-deselected card.
+          quit                                                '  stop the run; the caller sees a SHORT COUNT -- the post-loop stop below deselects
 
         ' Calculate and send CRC-16 for this sector's data. EVERY card gets the
         ' real calculated CRC -- no fork, no branch, spec behaviour for all silicon.
