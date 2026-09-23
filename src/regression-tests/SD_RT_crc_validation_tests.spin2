@@ -401,9 +401,10 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     ' DEBUG line and counted the sector as read anyway, and no test could reach
     ' it. TF_READ now covers the multi-block path, naming the absolute LBA.
     '
-    ' The assertion is the comparison readSectorsRaw's own docstring tells a
-    ' caller to make: compare the return against count, never against zero.
-    utils.startTest(@"Multi-block CRC mismatch reports a short count")
+    ' The assertion is the shape readSectorsRaw's own docstring now describes (v1.8.0):
+    ' the RETURN is the status, and the count that validated before the fault is read
+    ' separately, through lastRawSectorCount().
+    utils.startTest(@"Multi-block CRC mismatch reports a failure status")
     utils.setCheckCountPerTest(4)
     sd.clearTestErrors()
     bytefill(@mbBuffer, $00, MB_COUNT * BUFFER_SIZE)
@@ -413,17 +414,18 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     utils.checkGuard(@mbBuffer_guard, @"mbBuffer guard")
     errCount := sd.getTestErrorCount()
     failPath := sd.getLastCMD18FailPath()
-    debug("  readCt=", udec_(readCt), " errCount=", udec_(errCount), " failPath=", udec_(failPath))
+    debug("  readCt=", sdec_(readCt), " lastRawSectorCount=", udec_(sd.lastRawSectorCount()), " errCount=", udec_(errCount), " failPath=", udec_(failPath))
     utils.evaluateSubValue(errCount, @"injection fired inside the CMD18 stream", 1)
-    utils.evaluateSubBool(readCt <> MB_COUNT, @"short count reported to the caller", true)
+    utils.evaluateSubValue(readCt, @"reports the failure status (E_CRC_ERROR)", sd.E_CRC_ERROR)
     utils.evaluateSubValue(failPath, @"CMD18 fail path 7 (data CRC mismatch)", 7)
-    ' *** "SHORT" IS SATISFIED BY ZERO, WHICH IS WHY THIS CHECK EXISTS. *** readSectors()
-    ' preserved the validated count on purpose ("Leave sectors_read at the count actually
-    ' validated"), and readSectorsRaw() then threw it away and returned 0 on every failure
-    ' -- defeating the fix one level up, invisibly, because <> MB_COUNT passes either way.
-    ' The sectors before the injected one validated against their own CRCs and are in the
-    ' caller's buffer; MB_FAIL_OFF is where the stream stopped.
-    utils.evaluateSubValue(readCt, @"reports the sectors that validated", MB_FAIL_OFF)
+    ' *** THE VALIDATED COUNT NOW LIVES BEHIND lastRawSectorCount(), NOT THE RETURN. ***
+    ' readSectors() preserved the validated count on purpose ("Leave sectors_read at the
+    ' count actually validated"), and pre-v1.8.0 readSectorsRaw() threw it away and
+    ' returned 0 on every failure -- defeating the fix one level up, invisibly, because
+    ' <> MB_COUNT passed either way. The sectors before the injected one validated against
+    ' their own CRCs and are in the caller's buffer; MB_FAIL_OFF is where the stream
+    ' stopped, and it is now read from the getter, never from the return.
+    utils.evaluateSubValue(sd.lastRawSectorCount(), @"reports the sectors that validated", MB_FAIL_OFF)
     utils.showSubTestResults()
 
     ' Test 8: the stream recovers -- the same range reads clean once disarmed
@@ -433,8 +435,8 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     utils.initGuard(@mbBuffer_guard)
     readCt := sd.readSectorsRaw(MB_START, MB_COUNT, @mbBuffer)
     utils.checkGuard(@mbBuffer_guard, @"mbBuffer guard")
-    debug("  readCt=", udec_(readCt))
-    utils.evaluateSingleValue(readCt, @"all sectors read after disarming", MB_COUNT)
+    debug("  readCt=", sdec_(readCt))
+    utils.evaluateSingleValue(readCt, @"read succeeds after disarming (status SUCCESS)", sd.SUCCESS)
 
     ' ======================================================================
     ' TEST GROUP: Register CRC
@@ -957,8 +959,8 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     bCmd23Before := sd.getCmd23Supported()                                      ' what the probe decided, before the abort
     bytefill(@mbBuffer, $00, MB_COUNT * BUFFER_SIZE)
     sd.setTestFailSector(MB_START + MB_FAIL_OFF, sd.TF_READ)
-    readCt := sd.readSectorsRaw(MB_START, MB_COUNT, @mbBuffer)
-    utils.evaluateSubBool(readCt <> MB_COUNT, @"the abort happened -- short count returned", true)
+    readCt := sd.readSectorsRaw(MB_START, MB_COUNT, @mbBuffer)                   ' status, not count (v1.8.0)
+    utils.evaluateSubBool(readCt <> sd.SUCCESS, @"the abort happened -- failure status returned", true)
     utils.evaluateSubValue(sd.getCmd23Supported(), @"CMD23 support unchanged by our own abort", bCmd23Before)
     utils.evaluateSubBool(((sd.cardCapabilities() & sd.CC_CMD23_SUPPORTED) <> 0) == ((sd.getCmd23Supported()) <> 0), @"published capability agrees with the flag", true)
     ' *** DISARM BEFORE THE RE-READ. *** This last check asks whether the BUS
@@ -972,8 +974,8 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     ' bench session 138.
     sd.setCmd23SupportOverride(0)
     sd.clearTestErrors()
-    readCt := sd.readSectorsRaw(MB_START, MB_COUNT, @mbBuffer)
-    utils.evaluateSubValue(readCt, @"and the bus was left usable", MB_COUNT)
+    readCt := sd.readSectorsRaw(MB_START, MB_COUNT, @mbBuffer)                   ' status, not count (v1.8.0)
+    utils.evaluateSubValue(readCt, @"and the bus was left usable", sd.SUCCESS)
     utils.showSubTestResults()
     sd.clearTestErrors()
 

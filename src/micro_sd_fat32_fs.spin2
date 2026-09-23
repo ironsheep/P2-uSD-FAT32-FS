@@ -1298,6 +1298,14 @@ DAT  ' ---- Singleton Control ----
         ' later clean flush must not erase it before anyone has looked -- and cleared only
         ' by clearFlushError(), never by reading. Read via lastFlushError().
         flush_error                             LONG    0                        ' First failure seen by an automatic idle flush (0 = none since last clear)
+
+        ' Written by readSectorsRaw()/writeSectorsRaw() themselves, AFTER send_command
+        ' returns -- never inside the worker's timed path. The public methods now return
+        ' the negative status on failure (mirroring readHandle()), so the validated/written
+        ' count from a failed call would otherwise be unreachable; this is where it lands.
+        ' Read via lastRawSectorCount(). Overwritten by every call, success or failure --
+        ' it describes the MOST RECENT raw multi-sector call, not a sticky first failure.
+        last_raw_sector_count                   LONG    0                        ' pb_data0 from the last readSectorsRaw()/writeSectorsRaw() call
         ct_active                               BYTE    0                        ' TRUE when live clock is enabled (set by setDate)
         ct_last_tick                            LONG    0                        ' getct() at last clock tick
         ct_tick_clocks                          LONG    0                        ' Clock ticks per 2-second interval (set at mount)
@@ -3404,75 +3412,96 @@ PUB writeSectorRaw(sector, p_buffer) : status
     else
       DEBUG[CH_SECTOR]("  [writeSectorRaw] FAILED to write sector ", udec(sector))
 
-PUB readSectorsRaw(start_sector, count, p_buffer) : sectorCount | status
+PUB readSectorsRaw(start_sector, count, p_buffer) : status | validated
 '' Read multiple consecutive sectors - multi-block read using CMD18.
 '' More efficient than calling readSectorRaw() in a loop.
 ''
-'' *** THE COUNT AND THE REASON ARE TWO SEPARATE CHANNELS. CHECK BOTH. *** The count says
-'' how many sectors are in your buffer; ERROR() says whether anything went wrong. Compare
-'' the count against what you asked for rather than testing it for zero, and consult
-'' ERROR() even on a full count.
+'' *** THE RETURN IS A STATUS, NOT A COUNT. *** SUCCESS (0) means every sector you asked
+'' for is in your buffer and validated; anything else is the negative error code, the same
+'' shape readHandle() uses. Before v1.8.0 this returned the validated count even on
+'' failure -- a caller comparing it to the requested count saw a full count and never
+'' learned the transfer had failed; SD_RT_write_integrity_tests #13 passed that way on
+'' 2026-09-03 with the worker guard broken. It does not do that anymore.
 ''
-'' *** A FULL COUNT WITH AN ERROR IS POSSIBLE, AND IT IS NOT A CONTRADICTION. *** Every
-'' sector arrived and matched its own data CRC, and THEN the card reported a fault about
-'' itself in the CMD13 status check that follows the transfer. Your data is there and is
-'' validated; the card is telling you it is unwell. Before v1.8.0 that case returned 0,
-'' discarding a complete, verified transfer because a follow-up status byte went wrong.
-''
-'' *** A SHORT COUNT NAMES THE SECTORS THAT VALIDATED. *** Those sectors are in your
-'' buffer and each one matched its own data CRC; the sectors from the short count onward
-'' were not delivered. Before v1.8.0 this returned 0 for every failure, which threw away
-'' a count readSectors() had deliberately preserved one level down.
+'' *** THE VALIDATED COUNT IS STILL AVAILABLE -- THROUGH lastRawSectorCount(), NOT THE
+'' RETURN. *** A full validated transfer followed by a CMD13 fault reported by the card
+'' about ITSELF, or a data CRC mismatch partway through, both leave the sectors that DID
+'' validate sitting in your buffer; lastRawSectorCount() names how many. Call it after
+'' this method returns non-zero if you need to know what survived.
 ''
 '' @param start_sector - First sector to read (absolute LBA)
 '' @param count - Number of sectors to read
 '' @param p_buffer - Pointer to buffer (must be count * 512 bytes)
-'' @returns sectorCount - Sectors read and validated; check ERROR() too, even on a full count
-'' @local status - Worker status for this transfer
+'' @returns status - SUCCESS (0) if every sector was read and validated; otherwise the
+''                   negative error code -- see lastRawSectorCount() for how many validated
+'' @local validated - Sectors validated per the worker, staged into last_raw_sector_count
 
   status := send_command(CMD_READ_SECTORS, start_sector, count, p_buffer, 0)
   if status == SUCCESS
-    sectorCount := pb_data0
+    validated := pb_data0
   else
     ' FLOOR AT ZERO ON PURPOSE -- see writeSectorsRaw(): send_command's pre-worker exits
     ' leave their own error code in pb_data0, which read as a count would be negative.
-    sectorCount := pb_data0 #> 0                                                ' the sectors that validated, not a blanket 0
+    validated := pb_data0 #> 0                                                  ' the sectors that validated, not a blanket 0
     set_error(status)                                                           ' ERROR() now carries the reason -- E_CRC_ERROR for a data CRC mismatch
+  last_raw_sector_count := validated                                            ' written here, AFTER send_command -- never in the worker's timed path
 
-PUB writeSectorsRaw(start_sector, count, p_buffer) : sectorCount | status
+PUB writeSectorsRaw(start_sector, count, p_buffer) : status | written
 '' Write multiple consecutive sectors - multi-block write using CMD25.
 '' More efficient than calling writeSectorRaw() in a loop.
 ''
-'' A count short of what was asked for -- including 0 -- means the transfer failed;
-'' ERROR() carries the reason. Compare the return against count rather than testing it
-'' for zero, or a partial multi-block write reads as a complete one.
+'' *** THE RETURN IS A STATUS, NOT A COUNT. *** SUCCESS (0) means every sector you asked
+'' for reached the card and was programmed; anything else is the negative error code, the
+'' same shape readHandle() uses. Before v1.8.0 this returned the written count even on
+'' failure -- a caller comparing it to the requested count saw a full count and never
+'' learned the write had failed. It does not do that anymore.
 ''
-'' *** A SHORT COUNT NAMES THE BLOCKS THAT REACHED THE CARD. *** It is not a placeholder
-'' for "the transfer failed" -- those sectors were acknowledged by the card and their
-'' programming completed, so the range is partly overwritten and the count tells you
-'' exactly where. Before v1.8.0 every failure reported 0, which told a caller doing
-'' recovery that an overwritten range was untouched.
+'' *** THE PARTIAL COUNT IS STILL AVAILABLE -- THROUGH lastRawSectorCount(), NOT THE
+'' RETURN. *** A short or failed multi-block write still programmed however many blocks
+'' the card acknowledged before it stopped -- those sectors are overwritten, and
+'' lastRawSectorCount() names exactly how many so recovery code knows where the range
+'' actually ends.
 ''
 '' *** THE SAME MOUNTED-VOLUME RESTRICTION AS writeSectorRaw() APPLIES. *** If a
 '' filesystem is mounted and start_sector is below its boot sector, the whole transfer is
-'' refused before the card is addressed: nothing is written, the return is 0, and ERROR()
-'' carries E_METADATA_PROTECTED. Use initCardOnly() instead of mount() to write there.
+'' refused before the card is addressed: nothing is written, the return is the negative
+'' E_METADATA_PROTECTED, and lastRawSectorCount() reads 0. Use initCardOnly() instead of
+'' mount() to write there.
 ''
 '' @param start_sector - First sector to write (absolute LBA)
 '' @param count - Number of sectors to write
 '' @param p_buffer - Pointer to buffer with data (must be count * 512 bytes)
-'' @returns sectorCount - Sectors written; short of count means failure, see ERROR()
-'' @local status - Worker status for this transfer
+'' @returns status - SUCCESS (0) if every sector was written; otherwise the negative error
+''                   code -- see lastRawSectorCount() for how many were actually programmed
+'' @local written - Sectors the card acknowledged, staged into last_raw_sector_count
 
   status := send_command(CMD_WRITE_SECTORS, start_sector, count, p_buffer, 0)
   if status == SUCCESS
-    sectorCount := pb_data0
+    written := pb_data0
   else
     ' FLOOR AT ZERO ON PURPOSE. send_command has exits that never reach the worker
     ' (E_NOT_MOUNTED, E_ASYNC_BUSY), and the E_NOT_MOUNTED one leaves its own code in
     ' pb_data0 -- reading that as a count would return a NEGATIVE number of sectors.
-    sectorCount := pb_data0 #> 0                                                ' partial count when the worker ran; 0 when it never did
+    written := pb_data0 #> 0                                                    ' partial count when the worker ran; 0 when it never did
     set_error(status)                                                           ' explicit, mirroring readSectorsRaw; send_command's write-on-exit already recorded it
+  last_raw_sector_count := written                                              ' written here, AFTER send_command -- never in the worker's timed path
+
+PUB lastRawSectorCount() : sectorCount
+'' Get the sector count from the LAST readSectorsRaw()/writeSectorsRaw() call.
+''
+'' Those two methods now return a STATUS, not a count (v1.8.0 breaking change), so this is
+'' how the validated/written count reaches you when the call failed. On SUCCESS it equals
+'' the count you asked for; on failure it is the sectors that validated (read) or that the
+'' card acknowledged (write) before the transfer stopped -- 0 if the transfer never reached
+'' the worker at all (e.g. E_NOT_MOUNTED, or the E_METADATA_PROTECTED floor on a write).
+''
+'' Overwritten by every call to either method, success or failure -- it describes the MOST
+'' RECENT raw multi-sector call, not a sticky first failure. This is a pure accessor -- it
+'' reads a DAT variable directly and issues no command, so it does not disturb ERROR().
+''
+'' @returns sectorCount - Sectors validated/written by the last raw multi-sector call
+
+  sectorCount := last_raw_sector_count
 
 PUB readVBRRaw(p_buf) : status
 '' Read Volume Boot Record (512 bytes) into buffer.
@@ -4071,9 +4100,10 @@ PUB getLastCMD25Stop() : mechanism
 PUB getLastCMD25SectorsWritten() : count
 '' Get sectors the card ACCEPTED AND PROGRAMMED in the last CMD25 operation.
 ''
-'' This is the same figure writeSectorsRaw() returns, kept reachable in its own right
-'' so a caller can ask after the fact. Before v1.8.0 it went to a debug line and nowhere
-'' else, on a driver shipping DEBUG_MASK = 0.
+'' This is the same figure writeSectorsRaw() writes into lastRawSectorCount() (v1.8.0:
+'' writeSectorsRaw() itself now returns a STATUS, not this count), kept reachable in its
+'' own right so a caller can ask after the fact. Before v1.8.0 it went to a debug line and
+'' nowhere else, on a driver shipping DEBUG_MASK = 0.
 ''
 '' @returns count - Number of sectors written
 
@@ -5895,7 +5925,8 @@ PRI fs_worker() | cur_cmd, wr_status
 #ifdef SD_INCLUDE_RAW
       CMD_READ_SECTORS:
         ' A short count IS a failed transfer, and the reason has to travel with
-        ' it: readSectorsRaw()'s contract is "0 on failure, see ERROR()", and an
+        ' it: readSectorsRaw()'s contract (v1.8.0) is "the negative status on
+        ' failure, see lastRawSectorCount() for how many validated", and an
         ' unconditional SUCCESS here is what made a detected CRC mismatch
         ' indistinguishable from a clean read.
         pb_data0 := readSectors(pb_param0, pb_param1, pb_param2)

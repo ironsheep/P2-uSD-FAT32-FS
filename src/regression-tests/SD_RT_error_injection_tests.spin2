@@ -1459,19 +1459,26 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     utils.startTestGroup(@"Multi-Block Streamer Expiry Leaves The Deselect To CMD12")
 
     utils.startTest(@"CMD18 streamer expiry: CMD12 gets a clean R1, and the bus still works after")
-    utils.setCheckCountPerTest(5)
+    utils.setCheckCountPerTest(6)
     sd.clearTestErrors()
 
     ' LIMB 1 -- the disarmed control: a genuine 2-sector multi-block read succeeds,
-    ' or the armed limbs below say nothing.
+    ' or the armed limbs below say nothing. readSectorsRaw() returns a STATUS, not a
+    ' count (v1.8.0) -- SUCCESS (0) on success.
     mbCount := sd.readSectorsRaw(testSector, 2, @spanBuffer)
-    utils.evaluateSubValue(mbCount, @"control: normal 2-sector CMD18 read succeeds", 2)
+    utils.evaluateSubValue(mbCount, @"control: normal 2-sector CMD18 read succeeds", sd.SUCCESS)
 
     ' LIMB 2 -- armed. The first block's streamer burst is starved, so the loop
-    ' quits before sectors_read ever advances past 0.
+    ' quits before sectors_read ever advances past 0. last_cmd18_fail is left at 0
+    ' by this path (the clean CMD12/CMD13 that follow record no fault of their own),
+    ' so cmd18FailStatus() itself answers SUCCESS -- it is the dispatch arm's own
+    ' short-count catch-all (CMD_READ_SECTORS, micro_sd_fat32_fs.spin2 ~:5910) that
+    ' converts a count short of what was asked into E_IO_ERROR. The validated count
+    ' (zero) is read through the getter, not the return.
     sd.setTestForceShortClock(8)
     mbCount := sd.readSectorsRaw(testSector, 2, @spanBuffer)
-    utils.evaluateSubValue(mbCount, @"armed: expiry on the first block reports zero sectors", 0)
+    utils.evaluateSubValue(mbCount, @"armed: expiry on the first block reports a failure status", sd.E_IO_ERROR)
+    utils.evaluateSubValue(sd.lastRawSectorCount(), @"armed: zero sectors validated", 0)
 
     ' LIMB 3 -- THE DECISIVE CHECK. getLastCMD12R1() is the R1 sendStopTransmission()
     ' captured from the post-loop CMD12. On the unfixed driver CS was already high
@@ -1485,7 +1492,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' LIMB 4 -- recovery: the stop sequence's own deselect left the bus usable, so
     ' a real multi-block read right after fully succeeds again.
     mbRecoverCount := sd.readSectorsRaw(testSector, 2, @spanBuffer)
-    utils.evaluateSubValue(mbRecoverCount, @"recovery: a later CMD18 read succeeds again", 2)
+    utils.evaluateSubValue(mbRecoverCount, @"recovery: a later CMD18 read succeeds again", sd.SUCCESS)
     utils.showSubTestResults()
 
     ' ======================================================================
