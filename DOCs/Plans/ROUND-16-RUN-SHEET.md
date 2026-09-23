@@ -9947,3 +9947,122 @@ $(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 cont
 
 Stop anything you start in the background before reporting. Nothing in this crossing edits source; if the SHA gate
 fails, hand back without running.
+
+
+---
+
+# ⭐ BENCH RUN ORDER — 2026-09-23, CROSSING 49. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#201» — bench visit 2 of the *driver back on the air* sprint (`DOCs/Plans/DRIVER-BACK-ON-THE-AIR-SPRINT-PLAN.md` §6.1 second half and the bench halves of §3, §4, §5); plus «#207» half A's first reading.
+
+**ROOT CAUSE:** `DOCs/Analysis/DRIVER-REGRESSION-STUDY-2026-09-22.md` for the landed fixes; **for «#207» this crossing is
+MEASUREMENT** — the container's trace (task record «#207») found no cluster-boundary branch that can produce the
+failure and inferred from run timings that the failed read-backs stopped mid-cluster; the suite now prints WHICH
+check fired, the first bad offset, the expected and actual bytes. That printed value is the product.
+
+**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print `72eab45` — and so must the driver line
+(`-- src/micro_sd_fat32_fs.spin2`) and the roster line (`-- src/regression-tests/`). Anything else: stop, hand back.
+
+**BUILD:** the harness's ordinary suite build (`./run_test.sh <suite> -t N`, each suite's own pragmas); the two
+multicog arms add `-D <SYMBOL>` as written below. ⛔ No `--stack-report`.
+
+⭐ **BOARD TIME: 17 runs + 17 reformats, every run ≤ 60 s — about 25 minutes if they pass, under 40 if some stall.**
+Product first: stopping after ANY run leaves a readable answer.
+
+⚠ **POWER-CYCLE THE BOARD FIRST.** The first program after it is the identify.
+
+**CARD: the RED Lexar A1 V30 U3 64GB (`$3354_9024`)** — already seated and formatted at the end of crossing 48.
+⚠ Deviation from the plan's `$0000_0F14`, deliberate: crossing 48 showed the content failure on BOTH cards, so the
+card is out of the question and a swap would spend Stephen's attention for nothing. Identify by PSN before the first
+reformat (`SD_card_identify` first — it reads the PSN; `--reformat-only` does not). Format authority for the Lexar:
+Stephen, 2026-09-23 01:11Z, *"rdy can be formatted"* (crossing 48 §2).
+
+⛔ **Every command is one bare allowlisted call from `tools/`**: `./run_regression.sh --reformat-only`, then
+`./run_test.sh ../src/regression-tests/<SUITE>.spin2 -t N [-D SYMBOL]`. **Never chain the reformat and the suite in one
+command and never issue them in parallel** — check the reformat's own `Card reformatted` line before the suite
+(crossing 48 §4.2: two suites ran on half-formatted cards because the host download fault killed the reformat and
+nothing checked). No `cd` outside the tree, no pipes, nothing that prompts.
+
+⚠ **Host download false-abort** (punch `HOST-DOWNLOAD-FALSE-ABORT`, 5 of 36 downloads in crossing 48): a run that
+dies with *"P2 checksum verification did not complete"* before its first test line is re-issued ONCE (the harness's
+own INFRA rule), and counted in the hand-back as a host fault, not a run.
+
+---
+
+## A. THE RUNS — reformat before EVERY run, check it, no re-runs except the host-fault rule above
+
+| # | suite | `-t` | decision it feeds | THE READING to copy into the hand-back, with log:line |
+|---|---|---|---|---|
+| 1a 1b 1c | `SD_RT_write_integrity_tests` ×3 | 40 | **«#207»** (the values) and «#195»'s normal case | for every FAILED test #8-#11: the `VERDICT:` line, the `VERIFY STOPPED …` or `CONTENT MISMATCH: first bad off=… expected=… actual=…` line, the `actual bytes from first bad off:` line, and the `TRIP: requested= accepted= close= size= clusterBytes=` line, verbatim; for a 13/13 run: the four `TRIP:` lines of #8-#11; plus `STACK WATERMARK` and any `STACK GUARD` line (expected: none) |
+| 2 | `SD_RT_cogcwd_tests` | 15 | «#199»/«#202» (values) · «#197» normal | totals; every `(openFileRead status, 0 = opened)` or `(worker status, 2 = STATUS_PASS)` line that FAILED with its value; the `WORKER STACK 0:` line |
+| 3 | `SD_RT_fatchain_tests` | 40 | «#202» | totals; any `SETUP FAIL: step … returned …` line |
+| 4 | `SD_RT_error_handling_tests` | 15 | «#202» | totals; any `PRECONDITION FAILED: … returned …` line; the `Tests -` summary line (the 19≠18 count question) |
+| 5 | `SD_RT_recovery_tests` | 15 | «#202» | totals; any `FAILED to seed …: … returned …` / `EARLY EXIT` line |
+| 6 | `SD_RT_read_write_tests` | 60 | «#202» | totals; the first failing test's lines |
+| 7 | `SD_RT_multicog_tests` | 20 | «#197» normal | 16/16; the three `WORKER STACK n:` lines |
+| 8 | `SD_RT_multicog_tests -D MC_ARM_WORKER_TIMEOUT` | 60 | «#197» EDGE | the `*** waitForWorkers TIMEOUT (30s): worker cog(s) still in a driver call ***` line, the `WORKER 0 cog … still in a driver call -- left running, mailbox …` line, the two `EDGE ARM:` sub-check lines with their values, and that `END_SESSION` was reached |
+| 9 | `SD_RT_multicog_tests -D MC_ARM_STACK_OVERRUN` | 20 | «#197» ERROR | the `WORKER STACK 2: depth=… of 128 guard=…` line (expected `guard=BROKEN`, scored as a fail), the `worker_buffers guard` line, and the suite's totals |
+| 10 | `SD_RT_stress_tests` | 40 | «#197» normal | totals; the `WORKER STACK 0:` line |
+| 11 | `SD_RT_raw_sector_tests` | 15 | «#198»/«#200» normal | totals |
+| 12 | `SD_RT_multiblock_tests` | 15 | «#198»/«#200» normal | totals; any failing test's `status`/`lastRawSectorCount=` line |
+| 13 | `SD_RT_error_injection_tests` | 60 | «#198» EDGE (read) · punch `WRITE-EXPIRY-PARTIAL-BLOCK-STOP` (write) | the two groups `Multi-Block Streamer Expiry …`: every sub-check line with its value (CMD12 R1, CMD12 result, lastRawSectorCount, CMD25 stop mechanism, the recovery reads/writes' status); totals |
+| 14 | `SD_RT_crc_validation_tests` | 40 | «#200» normal (re-pinned assertions) | totals; `STACK WATERMARK: n of 256` |
+| 15 | `SD_RT_guard_limb_tests` | 40 | «#200» edge (metadata floor) | the `[multiblock floor] written= lastRawSectorCount= error=` line and its two sub-checks |
+| 16 | `SD_RT_seek_tests` | 40 | «#196» instrument | the first `* SUITE STACK:` tick's `clkfreq=` and `clkmode=` values (expected `clkfreq=350000000`) |
+| 17 | `SD_RT_async_tests` | 60 | «#197» (helper stack guard) | totals; the `WORKER STACK 0:` line the suite now prints |
+
+⛔ **Do not stop at a failure — a failure IS the datum.** No re-runs (the host-fault rule is the only exception).
+
+## Pre-registered readings — the container decides from these, the bench copies them
+
+| run | reading | means |
+|---|---|---|
+| 1 | a failed test prints `VERIFY STOPPED (short read)` with `got=` and `handleError=` | «#207» candidate (ii): a mid-file `readSector` failure — `handleError` names the code |
+| 1 | a failed test prints `CONTENT MISMATCH` with a whole sector of foreign bytes (the 8 actual bytes look like data of another pattern or FAT-like small integers) | «#207» candidate (iii)/(iv): a wrong or stale sector served — the offset says which sector |
+| 1 | a failed test prints `CONTENT MISMATCH` with scattered bad bytes in a chunk | damaged bytes — the shift classifier already said not a shift; «#207» reads the pattern |
+| 1 | `TRIP:` shows `accepted <` requested or `size <>` requested | the write side — half A's writeChunk scoring |
+| 1 | 13/13 ×3 | non-reproduced on this SHA; «#207» stays open on the study's history |
+| 8 | the TIMEOUT line, the still-in-a-driver-call line, both EDGE ARM sub-checks pass, END_SESSION reached | «#197» edge case met |
+| 8 | the suite wedges or never reaches END_SESSION | the reap path itself, stop and report |
+| 9 | `WORKER STACK 2: … guard=BROKEN` and the `worker_buffers guard` line intact | «#197» error case met (the overrun stayed inside the stride) |
+| 9 | `guard=intact` | the recursion depth did not reach the guard — `MC_ARM_DEPTH` needs retuning, report the depth line |
+| 13 | read group: CMD12 R1 = 0, result 0, lastRawSectorCount 0, recovery read SUCCESS | «#198» edge met |
+| 13 | write group: recovery read and write both SUCCESS after the armed write | the card re-syncs on its own — punch `WRITE-EXPIRY-PARTIAL-BLOCK-STOP` closes |
+| 13 | write group: a recovery status ≠ SUCCESS | the punch entry's inference is live — its own plan section |
+| 16 | `clkfreq=350000000` on the first tick | the «#196» instrument reads the right words |
+| 2-6 | a failing test prints its value | «#202»'s input; a failing test with NO value is an instrument fault — stop and confirm |
+
+Known framework behaviour, NOT findings: `[exec=N decl=1]` on passing tests; a suite's last sub-test result printed by
+`Cog0` after the watermark.
+
+## The seven attributes (SKILLS-AUTHORING, *the bench visit*)
+
+**purpose** diagnosis («#207» values) plus first confirmation of five landed fixes · **hardware risk** none beyond
+formatting the Lexar (authorised) · **who can observe** the bench agent alone · **runs that carry state** none — a
+checked reformat before each · **run length** ≤ 60 s each, 17 runs, ~25 min · **repeatability** each run stands alone
+· **variant matrix** one build, one card, two `-D` arms.
+
+## Read into the hand-back
+
+One row per run: order · suite · UTC start · result (totals, or the shape) · the pre-registered reading for that run,
+verbatim, with `log:line` · log name. Then one line per pre-registered reading saying whether it FIRED. Record
+`pnut-ts --version` and `pnut-term-ts` version once, and the count of host false-aborts.
+
+---
+
+## WHAT IS NOT IN THIS CROSSING, AND WHY
+
+⛔ No gate 1, no `--include-format`, no card swap, no `--stack-report`, no held vehicles, no source change.
+
+## THE HAND-BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first** (the 17-row table, the readings table, deviations, versions,
+false-abort count, and **state left behind**: card seated, its last identify, board power, anything left running and
+how to stop it), commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+Stop anything you start in the background before reporting. If the SHA gate fails, hand back without running.
