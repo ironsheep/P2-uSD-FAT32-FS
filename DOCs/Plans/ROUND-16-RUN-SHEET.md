@@ -10068,3 +10068,110 @@ $(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 cont
 ```
 
 Stop anything you start in the background before reporting. If the SHA gate fails, hand back without running.
+
+
+---
+
+# ⭐ BENCH RUN ORDER — 2026-09-23, CROSSING 50. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#208» — the worker wedge inside `CMD_OPEN_READ` (plan §10, phase 1's reading); then the runs crossing 49 did not reach (plan §2.2 rows 9-17 → «#197», «#198», «#200», «#196» normal cases).
+
+**ROOT CAUSE:** `DOCs/Plans/DRIVER-BACK-ON-THE-AIR-SPRINT-PLAN.md` §10 — **not named; this crossing is MEASUREMENT with a
+pre-registered instrument.** Crossing 49 pinned the hang to one command (`cmd 30`, `CMD_OPEN_READ`, caller cog 5) under
+three-cog contention at multicog test 10, twice. The build now carries a worker-phase word beside the mailbox triple: on
+every observer tick a `WORKER: phase=<name> <sector|cluster|cmd|doneSeq>=<n> marks=<n> …` line says the last convergence
+point the worker passed and whether it is still passing them. That line, on the tick series after the wedge, is the product.
+
+**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print `6cc9a61`; the driver line
+(`-- src/micro_sd_fat32_fs.spin2`) `6cc9a61`; the roster line (`-- src/regression-tests/`) `6cc9a61`. Anything else: stop,
+hand back.
+
+**BUILD:** the harness's ordinary suite build (`./run_test.sh <suite> -t N`, each suite's own pragmas); the `-D` arms exactly as
+written. ⛔ No `--stack-report`.
+
+⭐ **BOARD TIME: 15 runs, every run ≤ 60 s — about 25 minutes if they pass, under 40 if the wedge repeats.** Product first.
+
+⚠ **POWER-CYCLE THE BOARD FIRST** — the P2 is still running crossing 49's hung run-8 program. The first program after the cycle
+is the identify.
+
+**CARD: the RED Lexar A1 V30 U3 64GB (`$3354_9024`)**, seated since crossing 48; NOT reformatted after the hung run — the first
+checked reformat clears it. Identify by PSN first (`SD_card_identify`); format authority: Stephen, 2026-09-23 01:11Z.
+
+⛔ **Every command is one bare allowlisted call from `tools/`**: `./run_regression.sh --reformat-only`, then
+`./run_test.sh ../src/regression-tests/<SUITE>.spin2 -t N [-D SYMBOL]`. **Check each reformat's own `Card reformatted` line
+before the suite; never chain, never parallel.** No `cd` outside the tree, no pipes, nothing that prompts.
+
+---
+
+## A. THE RUNS — checked reformat before EVERY run; no re-runs (the host-fault rule of crossing 49 stays: a download that dies before the first test line is re-issued once and counted as a host fault)
+
+| # | suite | `-t` | decision it feeds | THE READING to copy into the hand-back, with log:line |
+|---|---|---|---|---|
+| 1a 1b 1c | `SD_RT_multicog_tests` ×3 | 60 | **«#208» phase 1** | if the suite passes: totals and the three `WORKER STACK n:` lines. If it wedges: EVERY `MAILBOX:` + `WORKER:` line pair from the tick before test 10 to the end, verbatim (the whole series, not a sample) — and whether any tick came at all after the wedge |
+| 2a 2b | `SD_RT_multicog_tests -D MC_NO_WORKER_DEBUG` ×2 | 60 | **«#208»** — the debug-ISR discriminator | as run 1. NOTE: cogs 2-5 are outside the debug mask in this build, so their `INIT` lines and any debug from them vanish; the observer (cog 0) and the suite (cog 1) still print |
+| 3 | `SD_RT_multicog_tests -D MC_ARM_WORKER_TIMEOUT` | 60 | «#197» EDGE (unmeasured in 49) | the `TIMEOUT`, `still in a driver call` and two `EDGE ARM:` lines; the `WORKER:` line at the tick before the timeout (expected `phase=idle`); `END_SESSION` reached |
+| 4 | `SD_RT_multicog_tests -D MC_ARM_STACK_OVERRUN` | 20 | «#197» ERROR | `WORKER STACK 2: … guard=…` (expected BROKEN, scored as a fail), the `worker_buffers guard` line, totals |
+| 5 | `SD_RT_stress_tests` | 40 | «#197» normal | totals; `WORKER STACK 0:`; on a wedge, the `MAILBOX:`/`WORKER:` series |
+| 6 | `SD_RT_raw_sector_tests` | 15 | «#198»/«#200» normal | totals |
+| 7 | `SD_RT_multiblock_tests` | 15 | «#198»/«#200» normal | totals; any failing test's `status`/`lastRawSectorCount=` line |
+| 8 | `SD_RT_error_injection_tests` | 60 | «#198» EDGE (read) · punch `WRITE-EXPIRY-PARTIAL-BLOCK-STOP` (write) | every sub-check line of the two `Multi-Block Streamer Expiry …` groups with its value; totals |
+| 9 | `SD_RT_crc_validation_tests` | 40 | «#200» normal | totals; `STACK WATERMARK: n of 256` |
+| 10 | `SD_RT_guard_limb_tests` | 40 | «#200» edge | the `[multiblock floor] …` line and its two sub-checks |
+| 11 | `SD_RT_seek_tests` | 40 | «#196» instrument | the first `* SUITE STACK:` tick's `clkfreq=`/`clkmode=` and the `WORKER:` line beside it |
+| 12 | `SD_RT_async_tests` | 60 | «#197» (helper stack guard) | totals; the `WORKER STACK 0:` line |
+| 13 | `SD_RT_recovery_tests` | 15 | «#209» baseline on this SHA | test 8's two `Value:` lines (expected still −7 / −7 until «#209» lands — this is the before-measurement) |
+
+⛔ **Do not stop at a failure — a failure IS the datum.** The only stop: a run whose observer prints NO tick for 30 s AND the
+harness has not timed out — then the debug channel is the subject; note the time, let the harness time out, continue.
+
+## Pre-registered readings — the container decides from these, the bench copies them
+
+| run | reading (on the `WORKER:` line series after a wedge) | means |
+|---|---|---|
+| 1, 2 | `marks` climbing and phase/value changing tick to tick | a loop of BOUNDED operations: the value sequence names the walk (repeating `read-dir` sectors → a directory walk the hop cap missed; `read-fat`/`chain-hop` → a FAT walk) |
+| 1, 2 | `marks`, phase and value all FROZEN, `MAILBOX:` pinned on cog 5 cmd 30 | the worker stopped at that point: an unbounded wait there, or a cog no longer running; `rxTimeouts` reads `not-built` on this suite (by design, one variable at a time) |
+| 1, 2 | `phase=idle doneSeq=` equal to the waiting seq | the worker answered and the caller never woke — a lost wake, the mailbox half |
+| 1, 2 | `phase=idle doneSeq=` below the waiting seq | the worker never picked the command up — dead cog or a halted worker |
+| 1 vs 2 | wedges in 1, NOT in 2a/2b | the debug interrupt on the worker/test cogs is implicated — «#208» phase 2 starts there |
+| 1 vs 2 | wedges in both | the debug ISR is cleared; the driver is the subject, read from the phase series |
+| 1, 2 | 16/16 every time | non-reproduced on this SHA; the phase line on the last tick before `END_SESSION` reads `idle` |
+| 1 | no tick at all after the wedge (the run-7 shape) | the debug channel itself; run 2's outcome is the discriminator |
+| 3 | timeout + still-in-a-driver-call + both `EDGE ARM:` pass + END_SESSION | «#197» edge met |
+| 4 | `guard=BROKEN` and `worker_buffers guard` intact | «#197» error met; `guard=intact` → `MC_ARM_DEPTH` retune, report the depth |
+| 8 | read group clean R1/result/count/recovery; write group recovery read+write SUCCESS | «#198» edge met; punch `WRITE-EXPIRY-PARTIAL-BLOCK-STOP` closes |
+| 13 | test 8 `-7` / `-7` | the «#209» before-measurement, as expected |
+
+Known framework behaviour, NOT findings: `[exec=N decl=1]` on passing tests; a suite's last sub-test printed by `Cog0` after
+the watermark; `rxTimeouts=not-built stallSeq=not-built` on every suite built without HEALTH/DEBUG (multicog, stress, seek,
+async, multihandle).
+
+## The seven attributes (SKILLS-AUTHORING, *the bench visit*)
+
+**purpose** measurement («#208» phase 1) plus the crossing-49 remainder · **hardware risk** none beyond formatting the Lexar ·
+**who can observe** the bench agent alone · **runs that carry state** none — a checked reformat before each · **run length** ≤ 60 s
+each, 15 runs, ~25 min · **repeatability** each run stands alone · **variant matrix** one build, one card, three `-D` arms.
+
+## Read into the hand-back
+
+One row per run: order · suite · UTC start · result · the pre-registered reading verbatim with `log:line` · log name. For every
+wedge, the FULL `MAILBOX:`/`WORKER:` series. Then one line per pre-registered reading saying whether it FIRED. `pnut-ts` and
+`pnut-term-ts` versions once; the host false-abort count.
+
+---
+
+## WHAT IS NOT IN THIS CROSSING, AND WHY
+
+⛔ No gate 1, no `--include-format`, no card swap, no `--stack-report`, no held vehicles, no source change, no re-runs, no
+`write_integrity` (clean ×3 in crossing 49; §8's parades are its falsification).
+
+## THE HAND-BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first** (the run table, the readings table, every wedge's full series, versions,
+false-abort count, **state left behind**), commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+Stop anything you start in the background before reporting. If the SHA gate fails after the power cycle, hand back without running.
