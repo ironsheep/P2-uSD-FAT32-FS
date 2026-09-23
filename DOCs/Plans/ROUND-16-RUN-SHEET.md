@@ -9960,8 +9960,10 @@ MEASUREMENT** — the container's trace (task record «#207») found no cluster-
 failure and inferred from run timings that the failed read-backs stopped mid-cluster; the suite now prints WHICH
 check fired, the first bad offset, the expected and actual bytes. That printed value is the product.
 
-**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print `72eab45` — and so must the driver line
-(`-- src/micro_sd_fat32_fs.spin2`) and the roster line (`-- src/regression-tests/`). Anything else: stop, hand back.
+**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print `72eab45`; the driver line
+(`-- src/micro_sd_fat32_fs.spin2`) also `72eab45`; the roster line (`-- src/regression-tests/`) prints `8793108`
+(the last commit that touched the suites — the driver commit after it touched only the driver). Anything else: stop,
+hand back.
 
 **BUILD:** the harness's ordinary suite build (`./run_test.sh <suite> -t N`, each suite's own pragmas); the two
 multicog arms add `-D <SYMBOL>` as written below. ⛔ No `--stack-report`.
