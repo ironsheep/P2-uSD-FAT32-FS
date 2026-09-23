@@ -34023,3 +34023,110 @@ The observer printed nothing after t=35s.
 - **Left running:** `baton.sh beat-daemon` until the flip, when it exits on custody leaving. ⛔ **No `baton.sh wait` is armed** —
   Stephen stopped the session for the night, so the bench is **not listening**; a container flip will not be picked up until a
   bench session starts.
+
+---
+
+# SESSION 151 — CROSSING 48 (plan item «#194», bench visit 1). ALL 15 SLOTS ISSUED; 13 READINGS, 2 LOST TO A HOST DOWNLOAD FALSE-ABORT. THE CLUSTER-BOUNDARY `VERDICT: OTHER` APPEARS ON BOTH CARDS, WITH NO GUARD LINE
+
+**Side: BENCH.** Written before reading any container response. Build `8213362` (all three scope lines verified before the first
+run), each suite's own pragmas, no `--stack-report`. `pnut-ts --version` → `PNut-TS: v1.55.8`. Host tool `pnut-term-ts` v1.0.9.
+UTC below = log timestamp (Mac local, MDT) + 6 h.
+
+## 1. Tree state
+
+`git status --short -- src/ diagnostic-tests/` → empty at the start of the crossing and at this writing. No source touched.
+
+## 2. Preconditions
+
+- Board: Stephen, ~00:40Z: *"hardwe is powered up, you have 64GB Gigastone violet"* — his words; he said powered up, not
+  explicitly "cycled".
+- Violet Gigastone identified **before** the first reformat: `SN:$0000_0F14` — `SD_card_identify_260922-184109.log:14`.
+  ⚠ Deviation, deliberate: the brief asks for the first reformat to be the first program after the cycle **and** for a PSN
+  identify before the first reformat; `--reformat-only` reads no PSN, so the read-only identify ran first.
+- Lexar: Stephen swapped (board off to swap) and, asked directly by the bench, gave format permission for it, ~01:11Z: *"rdy can
+  be formatted"*. Identified `SN:$3354_9024` — `SD_card_identify_260922-191147.log:15` (the first attempt, `…191142.log`, was lost
+  to the host fault below).
+
+## 3. The runs
+
+| # | suite | card | UTC start | result | the pre-registered reading, verbatim | log |
+|---|---|---|---|---|---|---|
+| 1a | write_integrity | violet 0F14 | 00:41:49 | **13/13** | no `STACK GUARD` line; `STACK WATERMARK: 147 of 256` (:96) | `SD_RT_write_integrity_tests_260922-184154.log` |
+| 1b | write_integrity | violet 0F14 | 00:46:12 | **LOST** — host abort during #8; #1-#7 passed | none — capture ended `:62 [ERROR] Download failed: P2 checksum verification did not complete` | `…_260922-184612.log` |
+| 1c | write_integrity | violet 0F14 | 00:48:25 | **11/13** — #10, #11 FAIL | no `STACK GUARD` line; #10 `:71 VERDICT: OTHER -- content wrong but NOT a bit shift; look elsewhere` / `:73 Value: 3 (expected 0)`; #11 same at `:79`/`:81`; `:107 13 Tests - Pass: 11, Fail: 2` | `…_260922-184829.log` |
+| 2a | multicog | violet 0F14 | 00:49:14 | **16/16** | `:143-145 WORKER STACK 0/1/2: depth=63 of 128 guard=intact` | `SD_RT_multicog_tests_260922-184915.log` |
+| 2b | multicog | violet 0F14 | 00:52:31 | **16/16** | `:143-145 WORKER STACK 0/1/2: depth=63 of 128 guard=intact` | `…_260922-185232.log` |
+| 3a | stress | violet 0F14 | 00:57:14 | **5/5** | `:76 WORKER STACK 0: depth=70 of 128 guard=intact` | `SD_RT_stress_tests_260922-185725.log` |
+| 3b | cogcwd | violet 0F14 | 01:00:37 | **5/5** — ⚠ NOT from a fresh format (see §4.2) | `:72 WORKER STACK 0: depth=65 of 128 guard=intact` | `SD_RT_cogcwd_tests_260922-190039.log` |
+| 4a | seek | violet 0F14 | 01:01:34 | **38/38**, no drip, no silence, ~12 s | last tick `:31 t=10s … clkfreq=0 clkmode=$0000_0000` — see §5.1 | `SD_RT_seek_tests_260922-190145.log` |
+| 4b | seek | violet 0F14 | 01:02:02 | **38/38**, no drip, no silence | last tick `:31 t=10s … clkfreq=0 clkmode=$0000_0000` | `…_260922-190213.log` |
+| 4c | multihandle | violet 0F14 | 01:02:29 | **22/22**, no drip, no silence | last tick `:31 t=10s … clkfreq=0 clkmode=$0000_0000` | `SD_RT_multihandle_tests_260922-190240.log` |
+| 4d | multihandle | violet 0F14 | 01:02:55 | **LOST** — host abort at 19:02:56.970 local, right after `Volume Label: P2-BENCH`, before test #1 | none | `…_260922-190257.log` |
+| 5 | crc_validation | violet 0F14 | 01:03:23 | **31/31** | `:223 * STACK WATERMARK: 166 of 256 longs` | `SD_RT_crc_validation_tests_260922-190329.log` |
+| 6a | write_integrity | RED Lexar 3354_9024 | 01:12:11 | **12/13** — #11 FAIL | no `STACK GUARD` line; #11 `:78 VERDICT: OTHER -- content wrong but NOT a bit shift; look elsewhere` / `:80 Value: 3 (expected 0)`; `:106 13 Tests - Pass: 12, Fail: 1` | `SD_RT_write_integrity_tests_260922-191214.log` |
+| 6b | seek | RED Lexar 3354_9024 | 01:12:34 | **38/38**, no drip, no silence | last tick `:32 t=5s … clkfreq=0 clkmode=$0000_0000` | `SD_RT_seek_tests_260922-191243.log` |
+| 6c | multihandle | RED Lexar 3354_9024 | 01:12:51 | **22/22** — ⚠ NOT from a fresh format (see §4.2) | last tick `:32 t=5s … clkfreq=0 clkmode=$0000_0000` | `SD_RT_multihandle_tests_260922-191300.log` |
+
+## 4. The pre-registered readings — which FIRED
+
+| run | reading | fired? | feeds |
+|---|---|---|---|
+| 1 | guard breaks, bytes printed | **NO** — 0 `STACK GUARD` lines in 1a, 1c (1b lost before the cluster group) | §3 |
+| 1 | never breaks in 3 runs | **2 of 3 runs readable, neither broke** — but 1c's content failed with the guard intact | §3 |
+| 1 | breaks with NO line printed | NO — no −26 / `E_STACK_OVERFLOW` in 1a or 1c | — |
+| 2, 3 | every worker `depth < 128`, `guard=intact` | **YES** — 63/63/63 (×2), 70, 65 | §4 |
+| 2, 3 | any `guard=BROKEN` or `depth ≥ 128` | NO | — |
+| 2, 3 | wedge before the lines print | NO | — |
+| 2, 3 | completes with no `WORKER STACK` line | NO | — |
+| 4 | drip/silence with `clkfreq` ≠ 350000000 | ⛔ **CANNOT BE READ** — no drip or silence occurred, and every tick prints `clkfreq=0` regardless (§5.1) | §7 |
+| 4 | drip/silence with both unchanged | NO (no drip/silence) | — |
+| 4 | no drip, no silence in four runs | **3 readable runs of 4 (4d lost): no drip, no silence**; plus 6b/6c on the Lexar also clean | §7 branch C |
+| 5 | `N + 32 ≤ 256` | **YES** — N = 166 | plan §2 run 5 |
+| 5 | `N ≥ 224` | NO | — |
+| 6 | same shapes on the Lexar as on the violet Gigastone | **YES for write_integrity** — the cluster-boundary `VERDICT: OTHER` recurs (#11); seek/multihandle clean on both | §8 (Q6) |
+| 6 | clean on the Lexar | NO | — |
+
+## 4.1 Stops considered
+
+- **Run 1c is central §4.3 (corruption).** Not stopped on, because the brief says, in so many words, *"Do not stop at a failure — a
+  failure IS the datum this visit exists to read"*, and every run is preceded by a reformat. Recorded here so the override is
+  visible.
+
+## 4.2 ⛔ Deviations — two runs NOT from a fresh format, both the bench's own procedural error
+
+- **3b.** The reformat before it was killed by the host fault (§5.2) after writing MBR, VBR, FSInfo and backup boot and zeroing FAT1
+  to sector 2_049 of 14_909 (`SD_format_card_260922-190035.log:44-60`). The bench had chained reformat and suite in one command and
+  did not check the reformat's result, so cogcwd ran on that half-re-initialised card.
+- **6c.** Same: the bench issued the reformat and the suite as parallel calls; the reformat died at FAT1 2_049 of 14_924
+  (`SD_format_card_260922-191248.log:47-63`) and multihandle ran anyway on the card as 6b left it plus that partial format.
+- Both passed. Neither was re-run (the brief forbids re-runs). A final checked reformat after 6c left the Lexar in a known state.
+- **Prompts:** runs 1a-3b were issued as compound shell lines (`date; …; $(ls -t …); grep`) that raised approval prompts; Stephen
+  asked mid-crossing *"can you run in a way that doesn't cause prompts?"*. From 4a on, every call was one bare allowlisted command.
+
+## 5. ANOMALIES — recorded, not decoded
+
+1. **The `SUITE STACK` tick's clock words read 0 on every tick of every suite this crossing** (`clkfreq=0 clkmode=$0000_0000`,
+   t=0/5/10 s), while the suites run and time normally at 350 MHz. The emitter is `src/regression-tests/isp_rt_utilities.spin2:1091`
+   and `:1093`, which print `LONG[$14]` and `LONG[$18]`. P2KB `p2kbSpin2VarClkfreq`: *"CLKFREQ … Maintained at fixed HUB address
+   $00044."* So run 4's pre-registered clock reading cannot discriminate as instrumented: any drip would fire *"clkfreq ≠
+   350000000"*, whether or not the clock word was corrupted. (Central §4.4 shape; it did not stop anything this crossing, because no
+   drip occurred.)
+2. **Host download false-abort: 5 of 36 downloads.** `pnut-term-ts` v1.0.9 reports *"P2 checksum verification did not complete (no .
+   or ! received)"* / *"P2 checksum response timeout after 1000ms"* and closes the capture, **after** the `.` is visibly in the log
+   glued to the next line (`.Cog0  INIT $0000_0000 $0000_0000 load`). In a good download the log shows `[SYSTEM] Download completed
+   successfully` directly after that same line (`SD_card_identify_260922-191147.log`); in every failed one it is absent. Instances:
+   run 1b, the reformat before 3b, run 4d, the Lexar identify `…191142`, the reformat before 6c. When it hits the formatter it
+   leaves a partially formatted card.
+3. **Run 1c vs 6a:** the violet card failed #10 and #11; the Lexar failed #11 only. #8/#9 passed on both. Crossing 47 run 15 (B)
+   failed #8-#11.
+4. `run_test.sh` banners a completed-with-FAIL run as *"RUN COMPLETED WITH ERRORS"* (seen at 6a); 1c returned exit 0 to the shell.
+
+## 6. ⛔ STATE LEFT BEHIND
+
+- **Board:** powered. Last program: the final `--reformat-only` (OK, 11 s) after 6c.
+- **Card:** **RED Lexar A1 V30 U3 64GB `$3354_9024`**, seated, freshly formatted `P2-BENCH`. The violet Gigastone `$0000_0F14` is out
+  of the socket.
+- **`/tmp/green8c8b`:** left in place, unused.
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh wait … bench` after the flip (stop with `pkill -f "baton.sh wait"`); the beat-daemon exits on custody
+  leaving.
