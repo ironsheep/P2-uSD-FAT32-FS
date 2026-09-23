@@ -1,0 +1,82 @@
+# Migration Guide -- P2-uSD-FAT32-FS v1.8.0
+
+If you have code written for v1.7.x, this guide covers what changed in v1.8.0 for the raw
+multi-sector calls.
+
+For the full picture of how error reporting now works, see
+[ERROR-HANDLING-GUIDE.md](ERROR-HANDLING-GUIDE.md).
+
+---
+
+## 1. `readSectorsRaw()` / `writeSectorsRaw()` now return a STATUS, not a count
+
+**Before:** both methods returned the number of sectors transferred and validated (read) or
+written (write), even on failure -- a caller comparing that count against the number
+requested could see a full count sitting beside a broken worker and never learn the
+transfer had failed. `SD_RT_write_integrity_tests #13` passed that way on 2026-09-03 with
+the worker stack guard broken.
+
+**Now:** `SUCCESS` (0) means every sector you asked for was transferred and validated;
+anything else is the negative error code, the same shape `readHandle()`/`writeHandle()`
+use.
+
+**What to change:** any code that compared the return against the requested count now
+always sees a mismatch, even on success, and must be rewritten to test the return against
+`SUCCESS`/0:
+
+```spin2
+' Before -- worked by comparing the return to the requested count
+n := sd.readSectorsRaw(lba, 8, @buf)
+if n <> 8
+    handle_short_read()
+
+' After -- test the status
+status := sd.readSectorsRaw(lba, 8, @buf)
+if status <> sd.SUCCESS
+    handle_short_read()
+```
+
+## 2. The count is still available -- through the new `lastRawSectorCount()`
+
+The sector count the return used to carry is not gone; it moved. `lastRawSectorCount()`
+reports how many sectors validated (read) or were acknowledged by the card (write) before
+the transfer stopped -- the count you asked for on success, and the partial count on
+failure. It describes the most recent raw multi-sector call and is overwritten by every
+call to either method, success or failure:
+
+```spin2
+status := sd.readSectorsRaw(lba, 8, @buf)
+if status <> sd.SUCCESS
+    n := sd.lastRawSectorCount()        ' how many of the 8 actually validated
+```
+
+A full validated transfer can still carry a fault: every sector can arrive and match its
+own data CRC, and the card then reports a fault about itself in the status check that
+follows the transfer. In that case `lastRawSectorCount()` reads the full count while
+`status` is non-zero -- the data is there and is validated, the card is telling you it is
+unwell.
+
+## 3. `writeSectorRaw()` / `writeSectorsRaw()` can return `E_METADATA_PROTECTED` (-27)
+
+A raw write below a mounted volume's boot sector -- the region the driver read its
+geometry from at `mount()` -- is now refused rather than allowed through. On the
+multi-sector call the whole transfer is refused before the card is addressed: the return
+is the negative `E_METADATA_PROTECTED`, and `lastRawSectorCount()` reads 0.
+
+**What to change:** if your code intentionally writes below the boot sector (as
+`isp_format_utility` does), use `initCardOnly()` instead of `mount()`, or call
+`unmount()` first. That is not a retry case and not a card fault -- it is a mode question.
+
+---
+
+## Summary: what actually breaks
+
+1. Any comparison of `readSectorsRaw()`/`writeSectorsRaw()`'s return against the requested
+   sector count -- rewrite to compare against `SUCCESS`/0, and read
+   `lastRawSectorCount()` for the count.
+2. Code that writes raw sectors below a mounted volume's boot sector -- now refused with
+   `E_METADATA_PROTECTED`; use `initCardOnly()` or `unmount()` first if that write is
+   intentional.
+
+Everything else about these two methods -- their parameters, and the shape of a partial
+transfer -- is unchanged.

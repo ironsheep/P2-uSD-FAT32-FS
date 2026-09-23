@@ -1257,8 +1257,9 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | `cardSizeSectors() : sectors` | Total 512-byte sectors on card |
 | `readSectorRaw(sector, pBuf) : result` | Read sector at absolute LBA |
 | `writeSectorRaw(sector, pBuf) : result` | Write sector at absolute LBA |
-| `readSectorsRaw(start, count, pBuf) : sectors` | Multi-block read (CMD18) |
-| `writeSectorsRaw(start, count, pBuf) : sectors` | Multi-block write (CMD25) |
+| `readSectorsRaw(start, count, pBuf) : status` | Multi-block read (CMD18); SUCCESS (0) or negative error -- see `lastRawSectorCount()` |
+| `writeSectorsRaw(start, count, pBuf) : status` | Multi-block write (CMD25); SUCCESS (0) or negative error -- see `lastRawSectorCount()` |
+| `lastRawSectorCount() : sectors` | Sectors validated/written by the last `readSectorsRaw()`/`writeSectorsRaw()` call |
 | `testCMD13() : r2` | Send CMD13, return raw R2 response |
 
 ### SD_INCLUDE_REGISTERS

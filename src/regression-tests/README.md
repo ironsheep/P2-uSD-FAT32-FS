@@ -310,6 +310,24 @@ PUB testExample()
 
 These helpers prevent tests from accidentally measuring card-physics issues (erase-block stress, slow-card timeouts) when they intend to measure driver behavior.
 
+**Worker Stack Guard Helpers (v1.8.0+):**
+| Function | Purpose |
+|----------|---------|
+| `prepWorkerStacks(pStacks, nWorkers, nLongs)` | Fill each launched-worker stack with the measurement sentinel and write the guard long that follows it; call once, before the first launch |
+| `workerStack(pStacks, idx, nLongs)` | The guarded base address for worker `idx`'s stack, to pass as `cogspin()`'s stack argument |
+| `reportWorkerStacks(pStacks, nWorkers, nLongs)` | One line per launched-worker stack -- high-water depth and guard verdict; call before `ShowTestEndCounts()`, after the last worker has been reaped or joined |
+
+The three worker-launching suites (`SD_RT_multicog_tests`, `SD_RT_stress_tests`,
+`SD_RT_cogcwd_tests`) lay their worker stacks back to back in one DAT array using this
+framework's stride so a worker that overruns hits its own guard before it reaches the next
+stack, the buffers, or the launched-cog table (`SD_RT_async_tests` guards its helper stack
+the same way). **Reap semantics changed in v1.8.0:** a worker that has timed out while
+still inside a driver call (asleep in `WAITATN`) is no longer `cogstop`'d -- `COGSTOP`
+releases the lock the stopped cog held, so the next caller takes `api_lock` and overwrites
+the mailbox while the worker is still finishing the stopped caller's command. The suites
+instead score the timeout as a failure, print the mailbox triple, and leave the cog running,
+clearing its slot in the launched-cog roster (`-1`) without stopping it.
+
 ---
 
 ## Hardware Configuration

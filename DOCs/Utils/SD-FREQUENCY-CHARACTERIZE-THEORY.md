@@ -183,10 +183,10 @@ Each test does:
 4. `readSectorsRaw(TEST_SECTOR_BASE, 8, read_buf)`
 5. Compare every byte; count mismatches.
 
-A PASS is zero mismatches across all 4 KB. A FAIL is any mismatch. A short
-return from `writeSectorsRaw` or `readSectorsRaw` (less than 8 sectors)
-also fails, and the first three byte mismatches are dumped for diagnostic
-context.
+A PASS is zero mismatches across all 4 KB. A FAIL is any mismatch. A non-`SUCCESS`
+status from `writeSectorsRaw` or `readSectorsRaw` (both return a status, not a
+count, since v1.8.0) also fails, and the first three byte mismatches are dumped
+for diagnostic context.
 
 ## Boundary Analysis
 

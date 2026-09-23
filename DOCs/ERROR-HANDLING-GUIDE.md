@@ -85,8 +85,8 @@ failure. Each has a designated second question:
 | `writeHandle()` | a positive count shorter than requested | `handleError(handle)` |
 | `readDirectoryHandle()` | `0` — end of directory *or* a failed read | `ERROR()` |
 | `readDirectory()` | `0` — no such entry *or* a failed read | `ERROR()` |
-| `readSectorsRaw()` | a count short of what was asked — **and see below, a FULL count can also carry an error** | `ERROR()` |
-| `writeSectorsRaw()` | a count short of what was asked | `ERROR()` |
+| `readSectorsRaw()` | returns a **status**, not a count — see below | `lastRawSectorCount()` |
+| `writeSectorsRaw()` | returns a **status**, not a count — see below | `lastRawSectorCount()` |
 | `freeSpace()` | `0` — genuinely full *or* an incomplete scan | `ERROR()` |
 | `eofHandle()` | `TRUE` — at EOF *or* the query failed | `ERROR()` |
 | `isFileContiguous()` | `FALSE` — fragmented *or* the query failed | `ERROR()` |
@@ -146,29 +146,34 @@ the caller loses track of how much of the file is valid, and `handleError()` car
 reason. When *nothing* was transferred there is no count worth returning, so both return
 the error code.
 
-### ⚠ `readSectorsRaw()` can return a FULL count together with an error
+### `readSectorsRaw()` / `writeSectorsRaw()` return a STATUS, not a count (v1.8.0 breaking change)
 
-This is the one place where a complete count is not by itself an all-clear, and it is worth a
-sentence because it looks like a contradiction.
-
-Every sector arrived and matched its own data CRC, and **then** the card reported a fault about
-*itself* in the status check that follows the transfer. Your data is there and is validated; the card
-is telling you it is unwell. So:
+Before v1.8.0 these two returned a sector count, and a caller comparing that count to the
+number requested could not tell a genuine full transfer from a full-looking count sitting
+beside a broken worker — `SD_RT_write_integrity_tests #13` passed that way on 2026-09-03 with
+the worker guard broken. They no longer return a count at all:
 
 ```spin2
-  n := sd.readSectorsRaw(lba, 8, @buf)
-  if n <> 8
-    ' short — the first n sectors are valid, ERROR() says where it stopped
-  elseif sd.ERROR() <> 0
-    ' ALL 8 sectors are valid and in your buffer, but the card reported a fault.
-    ' Use the data; treat the card as suspect.
+  status := sd.readSectorsRaw(lba, 8, @buf)
+  if status == SUCCESS
+    ' all 8 sectors are in your buffer and validated
+  else
+    ' fewer than 8 may have validated -- ask lastRawSectorCount() how many
+    n := sd.lastRawSectorCount()
 ```
 
-Before v1.8.0 that case returned `0`, discarding a complete and verified transfer because a follow-up
-status byte went wrong. **Check the count for how much you got, and `ERROR()` for whether anything
-went wrong — they are two separate questions.** A garbled stop-command response on an otherwise
-perfect transfer is deliberately *not* reported as an error, so a non-zero `ERROR()` here means the
-card raised a genuine fault rather than merely stumbling on the way out.
+`SUCCESS` (0) means every sector you asked for arrived and was validated. Anything else is the
+negative error code, the same shape `readHandle()`/`writeHandle()` use. The count — how many
+sectors actually validated (read) or were acknowledged by the card (write) before the transfer
+stopped — is a separate question, answered by `lastRawSectorCount()`, which describes the most
+recent raw multi-sector call and is overwritten by every call to either method, success or
+failure.
+
+A full validated transfer can still carry a fault: every sector can arrive and match its own
+data CRC, and **then** the card reports a fault about *itself* in the status check that follows
+the transfer. `lastRawSectorCount()` reads the full count, but `status` is non-zero — the data is
+there and is validated, the card is telling you it is unwell. Use the data; treat the card as
+suspect.
 
 **This is why `0` is trustworthy.** A zero from `readHandle()` means a genuine end of file
 and nothing else; a zero from `writeHandle()` means you asked it to write nothing. Both
@@ -334,7 +339,8 @@ there, you wanted the raw tier without a mount: use `initCardOnly()` instead of 
 `unmount()` first. That is what `isp_format_utility` does, which is why formatting a card is
 unaffected by this. Both `writeSectorRaw()` and `writeSectorsRaw()` enforce it; on the
 multi-sector call the whole transfer is refused before the card is addressed, so the returned
-count is 0 and nothing was written.
+status is the negative `E_METADATA_PROTECTED` and `lastRawSectorCount()` reads 0 — nothing
+was written.
 
 ### File level (-40 … -65)
 

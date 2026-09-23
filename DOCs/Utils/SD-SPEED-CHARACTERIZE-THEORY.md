@@ -38,7 +38,7 @@ Testing proceeds from lowest to highest. The first failure stops all further tes
 
 **Timeout detection**: If `readSectorRaw()` returns FALSE, it counts as a timeout (card didn't respond or command failed).
 
-**Multi-sector error detection**: For CMD18 reads, `readSectorsRaw()` returns the count of sectors successfully read. Any shortfall is counted as an error.
+**Multi-sector error detection**: For CMD18 reads, `readSectorsRaw()` returns `SUCCESS` (0) or a negative error code, not a count. A non-`SUCCESS` return is counted as an error; the number of sectors that validated before it is read separately from `lastRawSectorCount()`.
 
 ## Timing Accuracy Analysis
 

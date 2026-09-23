@@ -156,15 +156,35 @@ behave alike, and high-speed mode can be left without stranding the card.
 - **`unmount()` returns the card in default speed mode**, rather than handing the
   next user a card in a mode they never asked for.
 
+- **A multi-block transfer that times out no longer leaves the card mid-stream.** The
+  multi-block paths behind `readSectorsRaw()` and `writeSectorsRaw()` deselected the card
+  before sending the stop sequence on a streamer expiry, so the stop was clocked with the
+  card no longer selected and the card stayed mid-transfer; the next command could then
+  meet live data instead of a response. The card is now kept selected through the stop
+  sequence, matching the SD specification's own stop procedure.
+
+- **`checkStackGuard()` now always reports a detected overflow.** A worker-stack overflow
+  is diagnosed by printing the corrupted bytes, the end marker and the guard values; that
+  report was previously gated by the driver's debug mask and, in a shipped build (which
+  defaults the mask off), never appeared. The report now always prints on a detected
+  violation, in every build.
+
+- **The worker cog's stack headroom was raised**, lowering the chance of a spurious
+  `E_STACK_OVERFLOW` under legitimate deep call chains.
+
 ### Breaking Changes
 
-- **`writeSectorsRaw()` and `readSectorsRaw()` report how many sectors reached the card.**
-  A run that stops early now returns the number of sectors transferred — for a write, the
-  sectors the card accepted and finished writing; for a read, the sectors delivered whose
-  data check passed — rather than zero. **If your program tests either return for zero to
-  detect failure, change it to compare against the count you asked for**; a partial
-  transfer now returns a positive number. This is what both methods' documentation has
-  always told callers to expect.
+- **`writeSectorsRaw()` and `readSectorsRaw()` now return a status, not a count.**
+  `SUCCESS` (0) means every sector requested was transferred and validated; any other
+  return is the negative error code, the same shape `readHandle()` and `writeHandle()`
+  use. **If your program compares either return against the number of sectors requested,
+  rewrite it to test against `SUCCESS`/0 instead** — that comparison now fails even on a
+  full, successful transfer. The count the return used to carry is still available,
+  through the new `lastRawSectorCount()`: it reports how many sectors validated (read) or
+  were acknowledged by the card (write) before the transfer stopped — the requested count
+  on success, a partial count on failure. A raw write below a mounted volume's boot sector
+  is now refused rather than allowed through, returning `E_METADATA_PROTECTED`; use
+  `initCardOnly()` or `unmount()` first if that write is intentional.
 
 - **`isHighSpeedActive()` reports the card's mode, not a clock threshold.** It
   previously answered `TRUE` only at 50 MHz or above. The SPI clock is

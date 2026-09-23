@@ -1568,8 +1568,9 @@ For low-level operations like formatting, partitioning, or direct sector manipul
 | `cardSizeSectors()` | Total 512-byte sectors on card |
 | `readSectorRaw(sector, buffer)` | Read sector at absolute LBA |
 | `writeSectorRaw(sector, buffer)` | Write sector at absolute LBA |
-| `readSectorsRaw(start, count, buffer)` | Multi-block read (CMD18) |
-| `writeSectorsRaw(start, count, buffer)` | Multi-block write (CMD25) |
+| `readSectorsRaw(start, count, buffer)` | Multi-block read (CMD18); returns SUCCESS (0) or negative error, not a count -- see `lastRawSectorCount()` |
+| `writeSectorsRaw(start, count, buffer)` | Multi-block write (CMD25); returns SUCCESS (0) or negative error, not a count -- see `lastRawSectorCount()` |
+| `lastRawSectorCount()` | Sectors validated/written by the last raw multi-sector call |
 | `testCMD13()` | Send CMD13, return raw R2 response |
 
 ### SD_INCLUDE_REGISTERS - Card Register Access
