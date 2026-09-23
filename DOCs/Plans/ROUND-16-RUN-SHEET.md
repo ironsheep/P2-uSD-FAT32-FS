@@ -9834,7 +9834,7 @@ it and how to stop it.
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-09-22, CROSSING 48. *** THIS IS THE ORDER ***
+# BENCH RUN ORDER — 2026-09-22, CROSSING 48. *** SPENT — RAN as session 151 (0102de6): 13 of 15 readings (1b, 4d lost to a host download false-abort); guard never broke; workers 63-70/128 intact; watermark 166/256; no drip in 5 runs (clock instrument read $14/$18, unmeasurable); write_integrity cluster-boundary VERDICT OTHER on BOTH cards → «#207». ***
 
 **PLAN ITEM:** «#194» — bench visit 1 of the *driver back on the air* sprint (`DOCs/Plans/DRIVER-BACK-ON-THE-AIR-SPRINT-PLAN.md` §2, run table §2.2).
 
