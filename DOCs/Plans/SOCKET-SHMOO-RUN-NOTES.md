@@ -34130,3 +34130,85 @@ UTC below = log timestamp (Mac local, MDT) + 6 h.
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh wait … bench` after the flip (stop with `pkill -f "baton.sh wait"`); the beat-daemon exits on custody
   leaving.
+
+---
+
+# SESSION 151 — CROSSING 49 (plan item «#201»). STOPPED AT RUN 8 BY THE BRIEF'S OWN RULE: THE WORKER-TIMEOUT ARM NEVER REACHED END_SESSION. RUNS 1-8 DONE, 9-17 NOT RUN. write_integrity 13/13 ×3; multicog normal (run 7) WEDGED WITH A RAW-BYTE BURST
+
+**Side: BENCH.** Written before reading any container response. Card: RED Lexar A1 V30 U3 64GB `$3354_9024` throughout.
+`pnut-ts` v1.55.8 · **`pnut-term-ts` v1.0.10 (Build date 9/23/2026)** — Stephen updated it at the start of this crossing
+(it was 1.0.9 in crossing 48). UTC = log timestamp (Mac local, MDT) + 6 h.
+
+## 1. Tree state
+
+`git status --short -- src/ diagnostic-tests/` → empty. No source touched.
+
+## 2. Preconditions
+
+- **SHA gate — brief edited after the flip.** The baton flipped to bench at 01:58:41Z; `d54cb2f` corrected this block's roster line
+  at 01:59:04Z. The bench's first read of the brief saw the OLD text (roster `72eab45`) and the gate printed `8793108`; re-reading
+  after finding `d54cb2f` in the log, the corrected text says `8793108`. **Passed against the corrected text:** `72eab45` / `72eab45`
+  / `8793108`. `git diff HEAD -- DOCs/Plans/ROUND-16-RUN-SHEET.md` empty at the time of running.
+- Board: Stephen, while updating `pnut-term-ts`: *"stand by, updating pnut-term-ts"*, then *"ok test the pnut-term-ts install then
+  hardware is ready... you stil have lexar red"*. His words; not explicitly "cycled".
+- Identify (first program; also the install test): `SN:$3354_9024` — `SD_card_identify_260922-213639.log`, `'.' received after 4ms`.
+  ⚠ v1.0.10 logs `[SYSTEM] Download completed successfully` **before** the `.Cog0  INIT … load` line; 1.0.9 logged it after.
+
+## 3. The runs (every reformat checked OK before its suite; one bare call each)
+
+| # | suite | UTC start | result | the pre-registered reading, verbatim | log |
+|---|---|---|---|---|---|
+| 1a | write_integrity | 03:37:15 | **13/13** | #8-#11 `TRIP:` `:73 requested=32_767 accepted=32_767 close=0 size=32_767 clusterBytes=32_768 verdict=0` · `:78 requested=32_768 accepted=32_768 … size=32_768 … verdict=0` · `:83 requested=32_769 accepted=32_769 … size=32_769 … verdict=0` · `:88 requested=65_537 accepted=65_537 … size=65_537 … verdict=0`; `:110 STACK WATERMARK: 147 of 256`; no `STACK GUARD` line | `SD_RT_write_integrity_tests_260922-213720.log` |
+| 1b | write_integrity | 03:37:37 | **13/13** | the same four `TRIP:` lines, same values, same line numbers; `:110 147 of 256`; no `STACK GUARD` | `…_260922-213742.log` |
+| 1c | write_integrity | 03:37:58 | **13/13** | the same four `TRIP:` lines, same values; `:110 147 of 256`; no `STACK GUARD` | `…_260922-213803.log` |
+| 2 | cogcwd | 03:38:20 | **5/5** | no failed status line; `WORKER STACK 0: depth=65 of 128 guard=intact` | `SD_RT_cogcwd_tests_260922-213822.log` |
+| 3 | fatchain | 03:38:47 | **2/2** | no `SETUP FAIL` line | `SD_RT_fatchain_tests_260922-213857.log` |
+| 4 | error_handling | 03:39:21 | **19/19** | no `PRECONDITION FAILED` line; summary `* 19 Tests - Pass: 19, Fail: 0` | `SD_RT_error_handling_tests_260922-213923.log` |
+| 5 | recovery | 03:39:49 | **8/9** — #8 FAIL | no `FAILED to seed` / `EARLY EXIT` line. #8 *streamer that cannot finish times out instead of hanging*: `:92-93 armed: short clock yields E_TIMEOUT / Value: -7 (expected -1)`; `:95-96 recovery: bus still works after the timeout / Value: -7 (expected 0)`. #9 then passed | `SD_RT_recovery_tests_260922-213952.log` |
+| 6 | read_write | 03:40:14 | **49/49**, 38 s | — | `SD_RT_read_write_tests_260922-214052.log` |
+| 7 | multicog | 03:41:16 | ⛔ **WEDGE** — host timeout at 20 s | tests #1-#9 pass; `:99 Test #10: Launch workers for stress test`, cogs 3/4/5 `INIT`, `-> pass`, then at 21:41:17.239 a line of **10 raw control bytes** (sanitised to `~` by `run_test.sh`), then **nothing — including no further `SUITE STACK` tick** (first and only tick `:26 t=0s … clkfreq=350_000_000 clkmode=$0104_22FB`). No `WORKER STACK` lines (suite never finished) | `SD_RT_multicog_tests_260922-214135.log` |
+| 8 | multicog `-D MC_ARM_WORKER_TIMEOUT` | 03:42:12 | ⛔ **never reached END_SESSION** — host timeout at 60 s | `:116 *** waitForWorkers TIMEOUT (30s): worker cog(s) still in a driver call ***` · `:117 MAILBOX AT TIMEOUT: in-flight cog 5 cmd 30 seq 32 desyncs so far 0` · `:118 ROSTER AT TIMEOUT: 3 4 5 (-1 = already reaped; status 1 1 1)` · `:119-121 WORKER 0/1/2 cog 3/4/5 still in a driver call -- left running, mailbox cog 5 cmd 30 seq 32`. **No `EDGE ARM:` line anywhere in the log.** Then #11, #12 pass, `:142 Test #13: One cog's failure does not disturb another cog's slot`, and silence from the tests while the observer keeps ticking: `MAILBOX: cog 5 waiting on cmd 30 seq 32` at every tick t=5 s … t=55 s (`:105`-`:152`) | `…_260922-214311.log` |
+| 9-17 | — | — | **NOT RUN** — stopped per the run-8 reading below | — | — |
+
+## 4. The pre-registered readings — which FIRED
+
+| run | reading | fired? |
+|---|---|---|
+| 1 | `VERIFY STOPPED (short read)` … | NO |
+| 1 | `CONTENT MISMATCH` with foreign sector / scattered bytes | NO |
+| 1 | `TRIP:` shows `accepted <` requested or `size <>` requested | NO — all 33 TRIP lines `accepted = size = requested` |
+| 1 | **13/13 ×3** | **YES** — «#207» non-reproduced on `72eab45` (3 of 3, Lexar) |
+| 8 | TIMEOUT line, still-in-a-driver-call line, both EDGE ARM sub-checks pass, END_SESSION | **NO** — the first two printed; **no EDGE ARM line; END_SESSION not reached** |
+| 8 | **the suite wedges or never reaches END_SESSION → "the reap path itself, stop and report"** | **YES → crossing stopped after run 8** |
+| 2-6 | a failing test prints its value | YES for run 5 (#8 printed `-7` for both sub-checks); no failure without a value |
+| 16 | `clkfreq=350000000` on the first tick | not run as run 16 — but every tick in runs 7 and 8 reads `clkfreq=350_000_000 clkmode=$0104_22FB` (run 7 `:26`, run 8 `:26`) |
+| 9, 13 | — | not run |
+
+## 4.1 Stops, and the order of them
+
+- **Run 7's wedge** is a central §4.5 hang. The bench **continued** past it on the brief's general rule (*"Do not stop at a failure —
+  a failure IS the datum"*): run 7 has no stop-reading of its own, the next download resets the P2, and each run starts from a checked
+  reformat.
+- **Run 8's wedge** matched a reading the brief pre-registered as *"stop and report"*, so the bench **stopped** — the specific rule
+  over the general one. Recorded so the container can see both calls.
+
+## 5. ANOMALIES — recorded, not decoded
+
+1. **Runs 7 and 8 die at the same test.** Both are past test #10 *Launch workers for stress test*. In run 8, cog 5's mailbox entry
+   `cmd 30 seq 32` is already in flight at the t=5 s tick (`:105`, 21:42:17.787, ~4.8 s after #10 launched) and never changes
+   through t=55 s. Run 7 gave no tick after t=0 to compare against.
+2. **Run 7's raw-byte burst** (10 control bytes, 100 ms after the worker launch) plus the observer going silent is the "collapse"
+   shape crossings 44 and 47 recorded; run 8 did not collapse — its observer kept ticking.
+3. **Host download false-abort: 0 of 21 downloads** (1 identify + 10 reformats + 10 suite runs) this crossing on `pnut-term-ts` 1.0.10 (crossing 48 on 1.0.9: 5 of 36). No
+   re-issue was needed.
+4. The run-5 `-7` (E_IO_ERROR) appears on the recovery read as well as on the armed read.
+
+## 6. ⛔ STATE LEFT BEHIND
+
+- **Board:** powered, and **the P2 is still running run 8's program** — the host timed out, nothing reset the chip; last seen with
+  cog 5 in a driver call (`cmd 30 seq 32`) and the observer ticking. The next download resets it.
+- **Card:** RED Lexar `$3354_9024`, seated, **NOT reformatted after run 8** — its state is whatever the hung multicog run left
+  (a test file may be open mid-write). Left as-is so nothing is destroyed; the next brief's first reformat clears it.
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh wait … bench` after the flip (stop with `pkill -f "baton.sh wait"`); the beat-daemon exits on custody
+  leaving.
