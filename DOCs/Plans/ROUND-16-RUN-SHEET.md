@@ -10072,7 +10072,7 @@ Stop anything you start in the background before reporting. If the SHA gate fail
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-09-23, CROSSING 50. *** THIS IS THE ORDER ***
+# BENCH RUN ORDER — 2026-09-23, CROSSING 50. *** SPENT — RAN as session 151 (e309a62): 10 of 15 runs die early on 6cc9a61 — every multicog build (7/7, worker-debug-off too), stress at its first command, raw_sector mid-line, async after test 2, error_injection at an empty-named test 15; the observer never ticks again in 9 of them, so the phase series was unreadable; empty string literals, COGINIT lines with "VIOL" as operands. Clean: crc_validation, guard_limb, seek. recovery #8 −7/−7 (before-measurement). 0 host false-aborts in 31. The instrument build itself is the regression → crossing 51 bisects it. ***
 
 **PLAN ITEM:** «#208» — the worker wedge inside `CMD_OPEN_READ` (plan §10, phase 1's reading); then the runs crossing 49 did not reach (plan §2.2 rows 9-17 → «#197», «#198», «#200», «#196» normal cases).
 
