@@ -34209,6 +34209,14 @@ UTC below = log timestamp (Mac local, MDT) + 6 h.
   cog 5 in a driver call (`cmd 30 seq 32`) and the observer ticking. The next download resets it.
 - **Card:** RED Lexar `$3354_9024`, seated, **NOT reformatted after run 8** — its state is whatever the hung multicog run left
   (a test file may be open mid-write). Left as-is so nothing is destroyed; the next brief's first reformat clears it.
+
+## 7. ⚠ Found at the flip — a commit into the source scope during bench custody
+
+The flip banner printed `buildable : c827185` / `roster : c827185`, not the briefed `72eab45` / `8793108`. `c827185` (*Documentation
+for the v1.8.0 driver changes…*, task 203) was committed at **02:06:56Z** — after the bench's SHA gate (~02:05Z), **before every
+run** (first run 03:37Z) — while the baton read `holder: bench`. Measured: `git diff --stat 72eab45 c827185 -- src/ diagnostic-tests/`
+→ **only `src/regression-tests/README.md` (+18)**. No `.spin2` moved, so every binary in this crossing is the briefed build and the
+results stand. Recorded because the scope SHA moved under custody, and the gate cannot see a move that lands after it runs.
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh wait … bench` after the flip (stop with `pkill -f "baton.sh wait"`); the beat-daemon exits on custody
   leaving.
