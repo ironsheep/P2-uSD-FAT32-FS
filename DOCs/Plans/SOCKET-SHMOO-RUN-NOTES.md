@@ -34217,6 +34217,84 @@ for the v1.8.0 driver changes…*, task 203) was committed at **02:06:56Z** — 
 run** (first run 03:37Z) — while the baton read `holder: bench`. Measured: `git diff --stat 72eab45 c827185 -- src/ diagnostic-tests/`
 → **only `src/regression-tests/README.md` (+18)**. No `.spin2` moved, so every binary in this crossing is the briefed build and the
 results stand. Recorded because the scope SHA moved under custody, and the gate cannot see a move that lands after it runs.
+
+---
+
+# SESSION 151 — CROSSING 50 (plan item «#208» phase 1). ALL 15 RUNS ISSUED. 10 OF 15 DIE EARLY — EVERY MULTICOG BUILD (7 of 7), PLUS stress, raw_sector, error_injection, async; IN 9 OF THEM THE OBSERVER NEVER TICKS AGAIN AFTER t=0. CLEAN: crc_validation, guard_limb, seek
+
+**Side: BENCH.** Written before reading any container response. Build `6cc9a61` (all three scope lines, verified before running;
+`src/` clean). Card: RED Lexar `$3354_9024` throughout. `pnut-ts` v1.55.8 · `pnut-term-ts` v1.0.10. Board power-cycled on request:
+Stephen *"rdy"* (~04:33Z). UTC = log timestamp (Mac local, MDT) + 6 h.
+
+## 1. Tree state
+
+`git status --short -- src/ diagnostic-tests/` → empty. No source touched. HEAD at pickup `640c51b`.
+
+## 2. Preconditions
+
+- Identify `SN:$3354_9024` — `SD_card_identify_260922-223317.log`. ⚠ Its **L2 line differs from every earlier identify of this card**:
+  `L2: Class 7, U0, V0, SPI 0 MHz  []` here, vs `L2: Class 10, U3, V30, SPI 25 MHz  [P2FMTER]` at 21:36:38 local (crossing 49,
+  `…213639.log`). L1, L3, L4, CRC-SCAN, SILICON-KEY, CARD-ID identical. This identify followed crossing 49's hung run 8 with no
+  reformat in between.
+
+## 3. The runs (every reformat checked `Card reformatted` before its suite; one bare call each)
+
+| # | suite / arm | UTC start | result | the pre-registered reading | log |
+|---|---|---|---|---|---|
+| 1a | multicog | 04:33:53 | ⛔ **WEDGE, test #5** | only tick `:26 t=0s` / `:34 MAILBOX: idle (no caller waiting)` / `:36 WORKER: phase=idle doneSeq=0 marks=0 rxTimeouts=not-built stallSeq=not-built`. `:63 Test #5: Launch worker cogs to call start()`, cogs 3/4/5 `INIT … jump` at 22:33:53.722 local, then **nothing for 58 s — no tick** | `SD_RT_multicog_tests_260922-223452.log` |
+| 1b | multicog | 04:35:16 | ⛔ **COLLAPSE, test #2** | only the t=0 tick (`:26`/`:34`/`:36`, same values). After `second start(): 2` / `-> ` (result word cut): at 22:35:16.773 **`Cog0`, `Cog3`, `Cog4`, `Cog6`, `Cog7  INIT $0C13_A7D6 $0000_0000 load`**, a line broken mid-print (`Cog5  I…Cog6`), `Cog5  INIT $0C13_A7D6 $0000_0000 jump`; then 58 s silent, no tick | `…_260922-223615.log` |
+| 1c | multicog | 04:36:35 | ⛔ **WEDGE, test #2 heading** | only the t=0 tick (`:26`/`:34`/`:36`, same values); last line `Test #2: Second start() returns SAME cog ID (singleton)` at 22:36:35.999 local; 58 s silent, no tick | `…_260922-223734.log` |
+| 2a | multicog `-D MC_NO_WORKER_DEBUG` | 04:38:02 | ⛔ **WEDGE, test #5** | only the t=0 tick (`:26`/`:34`/`:36`, same values). `Test #5 … -> pass`, then **raw bytes at 22:38:03.531, .611, 07.371, 07.813, 08.011 local** (7 control bytes, sanitised), then silent, no tick | `…_260922-223901.log` |
+| 2b | multicog `-D MC_NO_WORKER_DEBUG` | 04:39:20 | ⛔ **WEDGE, test #5** | only the t=0 tick (`:26`/`:34`/`:36`, same values). **`* Test #5: ` with an EMPTY name**, `SETUP FAILED - skipping dependent tests`, `-> FAIL` (22:39:20.442 local), then silent, no tick | `…_260922-224018.log` |
+| 3 | multicog `-D MC_ARM_WORKER_TIMEOUT` | 04:40:47 | ⛔ **COLLAPSE at start** | only the t=0 tick (`:26`/`:34`/`:36`). At 22:40:47.360 local: `Cog0  INIT $0000_0000 $000F_98B0 load`, `Cog6`/`Cog7  INIT $0000_000D $0000_0000 jump`, `Cog3  INIT $6304_5204 $000F_C017 load`, **`Cog1  INIT $4C4F_4956 $000F_C1A7 load`**, `Cog3  INIT $2B2B_0604 …`, `Cog5  INIT $B305_8F05 …`; then **112 control bytes** of binary including the text `VIOL`; silent. No `TIMEOUT` / `EDGE ARM:` line | `…_260922-224145.log` |
+| 4 | multicog `-D MC_ARM_STACK_OVERRUN` | 04:42:17 | ⛔ **WEDGE, test #5** | only the t=0 tick. `Test #5`, `Cog3 INIT … jump` (22:42:17.911 local), raw bytes at 18.147 / 18.237, silent to the 20 s timeout. No `WORKER STACK` / `worker_buffers guard` line | `…_260922-224236.log` |
+| 5 | stress | 04:43:04 | ⛔ **HANG at the first command** | `SUITE STACK: t=0s …` / `MAILBOX: cog 1 waiting on cmd 1 seq 1` / **`WORKER: phase=dispatch cmd=1 marks=1 rxTimeouts=0 stallSeq=$0000_0000`** (22:43:04.300 local); then 38 s silent, no tick | `SD_RT_stress_tests_260922-224342.log` |
+| 6 | raw_sector | 04:44:09 | ⛔ **SILENT mid-line** | `:25 t=0s` / `:30 MAILBOX: cog 1 waiting on cmd 22 seq 1` / `:31 WORKER: phase=dispatch cmd=22 marks=1 rxTimeouts=0 stallSeq=$0000_0000`; `Card initialized successfully`; last line **`GROUP STACK: 7`** — cut mid-number (22:44:09.642 local); 13 s silent, no tick | `SD_RT_raw_sector_tests_260922-224422.log` |
+| 7 | multiblock | 04:44:57 | **8/11**, `BAD TEST COUNTS: 11 <> 10` | #8 `:107 [mid-stream] written=-4 lastRawSectorCount=2 ERROR()=-4 errCount=1` pass. **#9 `:116` heading only, no result line** (the missing count). #10 `:119 SETUP FAILED`. #11 `:128 [error-stop] written=-5 lastRawSectorCount=0 stop=0 ERROR()=-5 errCount=0`; sub-checks `:130 the rejection injection actually fired Value: 0 (expected 4_294_967_295)`, `:133 accepted blocks still reported Value: 0 (expected 2)`, `:136 stopped with the $FD token Value: 0 (expected 1)` | `SD_RT_multiblock_tests_260922-224458.log` |
+| 8 | error_injection | 04:45:23 | ⛔ **STALL at test #15** — observer alive | #1-#14 print; #13 took ~18 s (22:45:23.250 → 41.327 local). **`:127 * Test #15: ` EMPTY name**, then nothing from cog 1; observer ticks to t=55 s with `MAILBOX: idle (no caller waiting)` / `WORKER: phase=idle doneSeq=326 marks=30_930 rxTimeouts=0 stallSeq=$0000_0000` on every tick from t≈25 s. The two `Multi-Block Streamer Expiry` groups were **never reached** | `SD_RT_error_injection_tests_260922-224621.log` |
+| 9 | crc_validation | 04:46:44 | **31/31** | `STACK WATERMARK: 166 of 256 longs` | `SD_RT_crc_validation_tests_260922-224651.log` |
+| 10 | guard_limb | 04:47:18 | **36/36** | `:50 [multiblock floor] written=-27 lastRawSectorCount=0 error=-27 refusedBefore=1`, `:51 Sub-Test Results: count=1, Pass: 1, Fail: 0` | `SD_RT_guard_limb_tests_260922-224720.log` |
+| 11 | seek | 04:47:37 | **38/38** | first tick `:26 clkfreq=350_000_000 clkmode=$0104_22FB`; beside it `:29 WORKER: phase=dispatch cmd=1 marks=1 rxTimeouts=not-built stallSeq=not-built`. (Next tick `:35 WORKER: phase=read-fat sector=16_684 marks=8_468`.) | `SD_RT_seek_tests_260922-224747.log` |
+| 12 | async | 04:48:14 | ⛔ **COLLAPSE after test #2** | `:29 MAILBOX: cog 1 waiting on cmd 1 seq 1` / `:30 WORKER: phase=dispatch cmd=1 marks=1 …` at t=0. #1 pass; #2 pass with **`Sub-Test Results: count=1, Pass: 1, Fail: 0` printed twice** (22:48:14.589 local); raw bytes at 14.737; silent, no tick. No `WORKER STACK 0:` line | `SD_RT_async_tests_260922-224912.log` |
+| 13 | recovery | 04:49:31 | **7/9** | #8 `:93-94 armed: short clock yields E_TIMEOUT / Value: -7 (expected -1)`, `:96-97 recovery: bus still works after the timeout / Value: -7 (expected 0)`. **#9 now FAILS** (passed in c49): **`Sub-Test: ` with an EMPTY label**, `Value: 0 (expected -3)` | `SD_RT_recovery_tests_260922-224932.log` |
+
+## 4. The pre-registered readings — which FIRED
+
+| run | reading | fired? |
+|---|---|---|
+| 1, 2 | `marks` climbing, phase changing | **CANNOT BE READ** — no tick after the wedge in any of 1a/1b/1c/2a/2b |
+| 1, 2 | frozen phase/marks, mailbox pinned cog 5 cmd 30 | **CANNOT BE READ** — same; cmd 30 never appeared (every multicog run died at or before test #5, before any worker issued a file command) |
+| 1, 2 | `phase=idle doneSeq=` = / < waiting seq | CANNOT BE READ |
+| 1 vs 2 | wedges in 1, NOT in 2a/2b | **NO** |
+| 1 vs 2 | **wedges in both** | **YES** — 3/3 and 2/2 |
+| 1, 2 | 16/16 every time | NO — 0 of 5 |
+| 1 | **no tick at all after the wedge (the run-7 shape)** | **YES** — 3/3 in run 1, and 2/2 in run 2 |
+| 3 | timeout + still-in-call + both EDGE ARM + END_SESSION | **NO** — collapsed at start, none printed |
+| 4 | `guard=BROKEN`, `worker_buffers guard` intact | **NO** — never printed |
+| 8 | read/write expiry groups clean | **NOT REACHED** — stalled at #15 |
+| 13 | test 8 `-7` / `-7` | **YES** |
+| stop rule | observer prints NO tick for 30 s while the harness has not timed out | **YES** in 1a, 1b, 1c, 2a, 2b, 3, 5, 12 (and 4/6 until their shorter `-t`); each noted, harness left to time out, continued as briefed |
+
+## 5. ANOMALIES — recorded, not decoded
+
+1. **Early death is not multicog-specific on this build.** stress (first command), raw_sector (first group), async (test #2) and
+   error_injection (#15) also die; crossing 48/49 ran stress 5/5 and multicog to test #10 on this card with the previous builds.
+   Between crossing 49 and 50 the build changed (`72eab45`/`8793108` → `6cc9a61`); card, host tool, board and socket did not.
+2. **Empty strings where a literal belongs, three times:** 2b `* Test #5: `, error_injection `* Test #15: `, recovery #9 `Sub-Test: `.
+3. **COGINIT-shaped lines with nonsense operands** in 1b (`$0C13_A7D6` on six cogs) and 3 (`$4C4F_4956` — bytes `56 49 4F 4C`,
+   ASCII `VIOL` — plus `$6304_5204`, `$2B2B_0604`, `$B305_8F05`), and `VIOL` again inside run 3's 112-byte burst.
+4. **A line printed twice** (async #2 `Sub-Test Results`).
+5. **The identify L2 change** in §2.
+6. **Host download false-abort: 0 of 31 downloads** (1 identify + 15 reformats + 15 suites) on `pnut-term-ts` 1.0.10.
+7. Every reformat (15) and the identify ran normally throughout, including between collapses.
+
+## 6. ⛔ STATE LEFT BEHIND
+
+- **Board:** powered; last program run 13 (recovery), which reached `END_SESSION`.
+- **Card:** RED Lexar `$3354_9024`, seated; last written by run 13; **not reformatted after it**.
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh wait … bench` after the flip (stop with `pkill -f "baton.sh wait"`); the beat-daemon exits on custody
+  leaving.
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh wait … bench` after the flip (stop with `pkill -f "baton.sh wait"`); the beat-daemon exits on custody
   leaving.
