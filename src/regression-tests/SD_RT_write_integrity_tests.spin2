@@ -23,6 +23,15 @@
 ''               streamer ordering; OTHER points somewhere else entirely. That distinction
 ''               cost days to make by hand in August 2026.
 ''
+''               A READ-BACK THAT STOPS FOR ANOTHER REASON SAYS SO. A short read, a
+''               breached read guard and a failed reopen are not content comparisons, and
+''               each carries its own verdict code and prints its own values -- never
+''               OTHER, which would send the reader looking at content that was never
+''               judged. Every write's accepted count is printed when it falls short of
+''               the request and summed into a value assertion, and the size the close
+''               published is read back and asserted, so a short write or a wrong size
+''               cannot surface later disguised as a read-back fault.
+''
 ''               THE PATTERN IS A FUNCTION OF ABSOLUTE FILE OFFSET, not of buffer
 ''               position. Any chunk can therefore be verified independently without
 ''               holding the whole file, which is what lets the cluster-boundary groups
@@ -36,7 +45,7 @@
 ''               streamer path cannot hide behind the file API.
 ''
 ''   Author..... Iron Sheep Productions, LLC
-''   Updated.... 14 AUG 2026
+''   Updated.... 23 SEP 2026
 ''
 '' =================================================================================================
 
@@ -54,11 +63,17 @@ CON
     RAW_LBA    = 100_000
     RAW_COUNT  = 2
 
-    ' Verdict codes (same encoding as SD_tx_phase_shmoo / SD_buffer_alignment_sweep)
-    V_CORRECT = 0
-    V_LATE    = 1
-    V_EARLY   = 2
-    V_OTHER   = 3
+    ' Verdict codes. 0..3 are classify()'s content verdicts, the same encoding as
+    ' SD_tx_phase_shmoo / SD_buffer_alignment_sweep. 4..6 are this suite's own: the three
+    ' reasons verifyFile() stops WITHOUT judging content. All three were scored V_OTHER
+    ' until 2026-09-23, so each printed "content wrong" about content nobody had compared.
+    V_CORRECT     = 0
+    V_LATE        = 1
+    V_EARLY       = 2
+    V_OTHER       = 3
+    V_SHORT_READ  = 4                           ' readHandle() moved fewer bytes than the chunk asked for
+    V_READ_GUARD  = 5                           ' rdGuard changed during a read -- something wrote past rdBuf
+    V_OPEN_FAILED = 6                           ' openFileRead() refused the file just written
 
 #pragma exportdef SD_INCLUDE_ALL
 #pragma exportdef SD_INCLUDE_STACK_CHECK
@@ -90,6 +105,8 @@ VAR
     BYTE    rdGuard[GUARD_SIZE]
     BYTE    rawWr[RAW_COUNT * 512]
     BYTE    rawRd[RAW_COUNT * 512]
+    ' Declared LAST so nothing can land between rdBuf and rdGuard, whose adjacency is the guard.
+    LONG    reportedSize                        ' fileSizeHandle() at verifyFile()'s open; openFileRead()'s code if the open failed
 
 CON { suite cog }
 
@@ -269,12 +286,12 @@ PRI rawRoundTripGroup() | idx, written, readBack, verdict
     repeat idx from 0 to (RAW_COUNT * 512) - 1
         rawWr[idx] := patByte(idx, 0)
 
-    written := sd.writeSectorsRaw(RAW_LBA, RAW_COUNT, @rawWr)
-    utils.evaluateSubValue(written, @"sectors written", RAW_COUNT)
+    written := sd.writeSectorsRaw(RAW_LBA, RAW_COUNT, @rawWr)                     ' status, not count (v1.8.0) -- SUCCESS (0) or negative
+    utils.evaluateSubValue(written, @"write status (SUCCESS)", sd.SUCCESS)
 
     bytefill(@rawRd, $5A, RAW_COUNT * 512)
-    readBack := sd.readSectorsRaw(RAW_LBA, RAW_COUNT, @rawRd)
-    utils.evaluateSubValue(readBack, @"sectors read back", RAW_COUNT)
+    readBack := sd.readSectorsRaw(RAW_LBA, RAW_COUNT, @rawRd)                     ' status, not count (v1.8.0) -- SUCCESS (0) or negative
+    utils.evaluateSubValue(readBack, @"read status (SUCCESS)", sd.SUCCESS)
 
     verdict := classify(@rawRd, RAW_COUNT * 512, 0, 0)
     reportVerdict(verdict)
@@ -285,51 +302,81 @@ PRI rawRoundTripGroup() | idx, written, readBack, verdict
 '' -------------------------------------------------------------------------------------
 '' Helpers
 '' -------------------------------------------------------------------------------------
-PRI roundTripOne(pName, len, seed) | handle, off, verdict
+PRI roundTripOne(pName, len, seed) | handle, off, accepted, closeStatus, verdict
 
-    utils.setCheckCountPerTest(3)
+    utils.setCheckCountPerTest(5)
 
     sd.deleteFile(pName)                                    ' ignore result -- may not exist
     handle := sd.createFileNew(pName)
     if handle < 0
+        debug("    createFileNew=", sdec_(handle))
         utils.evaluateSubBool(false, @"file created", true)
-        utils.evaluateSubBool(false, @"(skipped)", true)
-        utils.evaluateSubBool(false, @"(skipped)", true)
+        repeat 4
+            utils.evaluateSubBool(false, @"(skipped)", true)
         utils.showSubTestResults()
         return
     utils.evaluateSubBool(true, @"file created", true)
 
+    ' The SUM of what writeHandle() accepted, asserted as a value. A chunk that came up
+    ' short has already printed its own values in writeChunk(); a negative return counts
+    ' here as nothing accepted, which is what it means.
+    accepted := 0
     off := 0
     repeat while off < len
-        writeChunk(handle, off, len, seed)
+        accepted += writeChunk(handle, off, len, seed) #> 0
         off += CHUNK
-    utils.evaluateSubValue(sd.closeFileHandle(handle), @"file closed", sd.SUCCESS)
+    utils.evaluateSubValue(accepted, @"bytes accepted by writeHandle()", len)
+    closeStatus := sd.closeFileHandle(handle)
+    utils.evaluateSubValue(closeStatus, @"file closed", sd.SUCCESS)
 
     verdict := verifyFile(pName, len, seed)
+    ' The size the close published to the directory entry, as a fresh open reports it. A
+    ' size short of len turns the read-back's stopping point into a clean end of file, and
+    ' this is the check that says so directly.
+    utils.evaluateSubValue(reportedSize, @"size reported after close (fileSizeHandle)", len)
     reportVerdict(verdict)
     utils.evaluateSubValue(verdict, @"content verdict", V_CORRECT)
+    ' One line per round trip, pass or fail: a passing record that keeps its operands is a
+    ' measurement, and the next failure can be compared against it.
+    debug("    TRIP: requested=", udec_(len), " accepted=", udec_(accepted), " close=", sdec_(closeStatus), " size=", sdec_(reportedSize), " clusterBytes=", udec_(sd.clusterBytes()), " verdict=", udec_(verdict))
     utils.showSubTestResults()
 
 
-PRI writeChunk(handle, off, len, seed) | idx, thisLen
+'' Fill wrBuf with the pattern for this chunk and hand it to writeHandle(). Returns what
+'' writeHandle() returned. When that differs from the request, the request, the return
+'' and the handle's reason are printed HERE -- otherwise a short or failed write is
+'' invisible until the read-back, which then reports the read for bytes never written.
+PRI writeChunk(handle, off, len, seed) : accepted | idx, thisLen
 
     thisLen := len - off
     if thisLen > CHUNK
         thisLen := CHUNK
     repeat idx from 0 to thisLen - 1
         wrBuf[idx] := patByte(off + idx, seed)
-    sd.writeHandle(handle, @wrBuf, thisLen)
+    accepted := sd.writeHandle(handle, @wrBuf, thisLen)
+    if accepted <> thisLen
+        debug("    SHORT WRITE: off=", udec_(off), " asked=", udec_(thisLen), " writeHandle=", sdec_(accepted), " handleError=", sdec_(sd.handleError(handle)))
 
 
-'' Reopen, read back in chunks, classify. Stops at the FIRST chunk that is not
-'' V_CORRECT and returns that chunk's verdict -- it does not rank severity across
-'' chunks. A guard-zone violation after the loop overrides the verdict with V_OTHER.
-PRI verifyFile(pName, len, seed) : verdict | handle, off, got, thisLen, chunkVerdict
+'' Reopen, read back in chunks, and judge each chunk. Stops at the FIRST chunk that is not
+'' V_CORRECT and returns why -- it does not rank severity across chunks. Each stopping
+'' point prints its own values before it returns, because the verdict code says WHICH
+'' check fired but not what the driver handed back:
+''   V_OPEN_FAILED -- openFileRead()'s code
+''   V_READ_GUARD  -- the chunk, the count read, and the first guard byte that changed
+''   V_SHORT_READ  -- the chunk, asked, got, and handleError() (read before the close)
+''   V_LATE/EARLY/OTHER -- from classify(); reportMismatch() prints where and how much
+'' Also sets reportedSize: what fileSizeHandle() reports at this open, which is the size
+'' the preceding close published.
+PRI verifyFile(pName, len, seed) : verdict | handle, off, got, thisLen, chunkVerdict, idx
 
     verdict := V_CORRECT
     handle := sd.openFileRead(pName)
     if handle < 0
-        return V_OTHER
+        reportedSize := handle                              ' no size to report -- carry the open's code instead
+        debug("    VERIFY STOPPED (open failed): openFileRead=", sdec_(handle))
+        return V_OPEN_FAILED
+    reportedSize := sd.fileSizeHandle(handle)
 
     off := 0
     repeat while off < len
@@ -339,21 +386,53 @@ PRI verifyFile(pName, len, seed) : verdict | handle, off, got, thisLen, chunkVer
         bytefill(@rdBuf, $5A, CHUNK)
         bytefill(@rdGuard, GUARD_BYTE, GUARD_SIZE)
         got := sd.readHandle(handle, @rdBuf, thisLen)
+        ' The guard is checked on EVERY chunk, and first. The next pass refills it, so the
+        ' single check that used to follow the loop saw only the final chunk's read.
+        repeat idx from 0 to GUARD_SIZE - 1
+            if rdGuard[idx] <> GUARD_BYTE
+                debug("    VERIFY STOPPED (read guard breached): off=", udec_(off), " asked=", udec_(thisLen), " got=", sdec_(got), " guard[", udec_(idx), "]=", uhex_byte_(rdGuard[idx]), " expected ", uhex_byte_(GUARD_BYTE))
+                verdict := V_READ_GUARD
+                quit
+        if verdict <> V_CORRECT
+            quit
         if got <> thisLen
-            verdict := V_OTHER
+            debug("    VERIFY STOPPED (short read): off=", udec_(off), " asked=", udec_(thisLen), " got=", sdec_(got), " handleError=", sdec_(sd.handleError(handle)))
+            verdict := V_SHORT_READ
             quit
         chunkVerdict := classify(@rdBuf, thisLen, off, seed)
         if chunkVerdict <> V_CORRECT
+            reportMismatch(@rdBuf, thisLen, off, seed)
             verdict := chunkVerdict
             quit
         off += thisLen
 
     sd.closeFileHandle(handle)
 
-    ' Guard: a read that overran its buffer invalidates the verdict above
-    repeat off from 0 to GUARD_SIZE - 1
-        if rdGuard[off] <> GUARD_BYTE
-            verdict := V_OTHER
+
+'' Say where a chunk departs from the expected pattern, and by how much: the first and last
+'' differing absolute offsets, the expected and actual byte at the first, how many bytes in
+'' the chunk differ, and up to eight actual bytes from the first difference -- enough to
+'' tell a whole foreign sector (every byte, first..last spanning the sector) from a few
+'' damaged bytes, and to recognise what the foreign bytes are.
+PRI reportMismatch(pBuf, len, baseOff, seed) | idx, firstIdx, lastIdx, nBad, nShow
+
+    firstIdx := -1
+    lastIdx := -1
+    nBad := 0
+    repeat idx from 0 to len - 1                            ' len >= 1: verifyFile() never judges an empty chunk
+        if BYTE[pBuf][idx] <> patByte(baseOff + idx, seed)
+            if firstIdx < 0
+                firstIdx := idx
+            lastIdx := idx
+            nBad++
+    if firstIdx < 0
+        ' classify() rejects a chunk only for a byte this loop also counts, so reaching here
+        ' means the two disagree -- report that rather than index the buffer at -1.
+        debug("    CONTENT MISMATCH reported for chunk off=", udec_(baseOff), " but no byte differs from the pattern")
+        return
+    nShow := (len - firstIdx) <# 8
+    debug("    CONTENT MISMATCH: first bad off=", udec_(baseOff + firstIdx), " expected=", uhex_byte_(patByte(baseOff + firstIdx, seed)), " actual=", uhex_byte_(BYTE[pBuf][firstIdx]), " last bad off=", udec_(baseOff + lastIdx), " bad bytes=", udec_(nBad), " of ", udec_(len), " in chunk off=", udec_(baseOff))
+    debug("    actual bytes from first bad off: ", uhex_byte_array_(pBuf + firstIdx, nShow))
 
 
 '' The whole point of the suite: compare against an INDEPENDENTLY GENERATED expectation,
@@ -412,10 +491,14 @@ PRI patByte(absOff, seed) : patternByte
 PRI reportVerdict(verdict)
 
     case verdict
-        V_CORRECT: return
-        V_LATE:    debug("    VERDICT: SHIFTED-LATE -- write-phase signature, see SPI-PHASE-MARGIN-API.md")
-        V_EARLY:   debug("    VERDICT: SHIFTED-EARLY -- write-phase signature, see SPI-PHASE-MARGIN-API.md")
-        other:     debug("    VERDICT: OTHER -- content wrong but NOT a bit shift; look elsewhere")
+        V_CORRECT:     return
+        V_LATE:        debug("    VERDICT: SHIFTED-LATE -- write-phase signature, see SPI-PHASE-MARGIN-API.md")
+        V_EARLY:       debug("    VERDICT: SHIFTED-EARLY -- write-phase signature, see SPI-PHASE-MARGIN-API.md")
+        V_OTHER:       debug("    VERDICT: OTHER -- content wrong but NOT a bit shift; look elsewhere")
+        V_SHORT_READ:  debug("    VERDICT: SHORT READ -- readHandle() moved fewer bytes than asked; no content was judged")
+        V_READ_GUARD:  debug("    VERDICT: READ GUARD BREACHED -- something wrote past rdBuf during a read; no content was judged")
+        V_OPEN_FAILED: debug("    VERDICT: OPEN FAILED -- the file just written could not be reopened; no content was judged")
+        other:         debug("    VERDICT: unknown code ", udec_(verdict))
 
 
 PRI cleanup()
