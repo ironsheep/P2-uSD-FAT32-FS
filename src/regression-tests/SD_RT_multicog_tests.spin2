@@ -12,6 +12,25 @@
 '' =================================================================================================
 
 CON
+' *** TWO TEST-ONLY ARMS FOR THE REAP/LAUNCH CHANGE (task #197 phase 2). ***
+' Both default OFF -- an ordinary build carries zero bytes from either. Build with
+' `-D <SYMBOL>` (tools/run_test.sh appends `-D $2` to the compile line) to exercise one.
+'
+'   MC_ARM_WORKER_TIMEOUT (edge) -- reuses the existing "Per-Cog Error Storage" group's
+'     single worker (worker_error_slot_test). After that worker's normal sd.readHandle()
+'     call returns, it parks in a waitms() poll on edge_release_flag instead of finishing,
+'     so waitForWorkers()'s 30s budget (WORKER_TIMEOUT_POLLS x 10ms) genuinely expires.
+'     Look for "waitForWorkers TIMEOUT" and "WORKER 0 cog c still in a driver call" with
+'     the mailbox triple in the log -- the triple reads idle/no-command, because this arm
+'     never holds a real in-flight mailbox: it exercises the REPORTING and no-cogstop
+'     REAP paths, not a real desync. The suite still reaches END_SESSION.
+'
+'   MC_ARM_STACK_OVERRUN (error) -- adds one new group that launches a dedicated worker
+'     (the LAST slot, NUM_WORKER_COGS-1) which recurses past its own 128-long stack on
+'     purpose, then returns normally. reportWorkerStacks() (isp_rt_utilities.spin2) is what
+'     scores it: look for "* WORKER STACK 2: ... guard=BROKEN" and the two sub-tests it
+'     fails ("worker cog stayed inside its stack" / "worker stack watermark within bounds").
+'     See worker_deep_recurse()'s header for the recursion-depth arithmetic.
 
      _CLKFREQ        = 350_000_000
 
@@ -69,7 +88,7 @@ testfile3       BYTE    "MCOG3.TXT", 0
 testContent     BYTE    "Multi-cog test content 12345", 0
 
 ' Worker cog stacks: STACK_SIZE usable longs + 1 guard long each (stride STACK_SIZE + 1;
-' see utils.prepWorkerStacks). Launch at @worker_stacks[idx * (STACK_SIZE + 1)].
+' see utils.prepWorkerStacks). Launch at utils.workerStack(@worker_stacks, idx, STACK_SIZE).
 worker_stacks   LONG    0[NUM_WORKER_COGS * (STACK_SIZE + 1)]
 
 ' Read buffers for worker cogs (separate from stacks!)
@@ -88,6 +107,13 @@ test_phase      LONG    0                     ' Current test phase
 
 ' Cog IDs of launched workers
 launched_cogs   LONG    0[NUM_WORKER_COGS]
+
+#ifdef MC_ARM_WORKER_TIMEOUT
+' EDGE ARM flag: main cog sets this only AFTER waitForWorkers() has returned and scored
+' the timeout, so the parked worker cog (see worker_error_slot_test) exits its poll loop
+' on its own -- never cogstop'd, matching the reap change this task is measuring.
+edge_release_flag LONG 0
+#endif
 
 CON { suite cog }
 
@@ -213,7 +239,7 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors
     ' Launch worker cogs
     repeat idx from 0 to NUM_WORKER_COGS - 1
         worker_status[idx] := STATUS_RUNNING
-        launched_cogs[idx] := cogspin(NEWCOG, worker_singleton_test(idx), @worker_stacks[idx * (STACK_SIZE + 1)])
+        launched_cogs[idx] := cogspin(NEWCOG, worker_singleton_test(idx), utils.workerStack(@worker_stacks, idx, STACK_SIZE))
         if launched_cogs[idx] == -1
             debug("  FAIL: Could not launch worker cog ", udec_(idx))
             worker_status[idx] := STATUS_FAIL
@@ -264,7 +290,7 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors
 
     ' Launch worker cogs
     repeat idx from 0 to NUM_WORKER_COGS - 1
-        launched_cogs[idx] := cogspin(NEWCOG, worker_read_test(idx), @worker_stacks[idx * (STACK_SIZE + 1)])
+        launched_cogs[idx] := cogspin(NEWCOG, worker_read_test(idx), utils.workerStack(@worker_stacks, idx, STACK_SIZE))
         if launched_cogs[idx] == -1
             debug("  FAIL: Could not launch worker cog ", udec_(idx))
             worker_status[idx] := STATUS_FAIL
@@ -320,7 +346,7 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors
 
     ' Launch worker cogs
     repeat idx from 0 to NUM_WORKER_COGS - 1
-        launched_cogs[idx] := cogspin(NEWCOG, worker_stress_test(idx), @worker_stacks[idx * (STACK_SIZE + 1)])
+        launched_cogs[idx] := cogspin(NEWCOG, worker_stress_test(idx), utils.workerStack(@worker_stacks, idx, STACK_SIZE))
         if launched_cogs[idx] == -1
             debug("  FAIL: Could not launch worker cog ", udec_(idx))
             worker_status[idx] := STATUS_FAIL
@@ -372,7 +398,11 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors
     ' success as well as failure, so a shared slot would let one cog's success
     ' erase another cog's error (or vice versa) on every single call.
     utils.startTest(@"One cog's failure does not disturb another cog's slot")
+#ifdef MC_ARM_WORKER_TIMEOUT
+    utils.setCheckCountPerTest(5)     ' the usual 3 plus the 2 EDGE ARM sub-checks below
+#else
     utils.setCheckCountPerTest(3)
+#endif
 
     ' Main cog: land a known-good operation so its own slot holds SUCCESS
     sd.deleteFile(@testfile3)
@@ -388,7 +418,10 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors
     worker_result[0] := 0
     worker_status[0] := STATUS_RUNNING
     sync_barrier := 0
-    launched_cogs[0] := cogspin(NEWCOG, worker_error_slot_test(0), @worker_stacks[0])
+#ifdef MC_ARM_WORKER_TIMEOUT
+    edge_release_flag := 0
+#endif
+    launched_cogs[0] := cogspin(NEWCOG, worker_error_slot_test(0), utils.workerStack(@worker_stacks, 0, STACK_SIZE))
     if launched_cogs[0] == -1
         debug("  FAIL: Could not launch worker cog 0")
         worker_status[0] := STATUS_FAIL
@@ -397,8 +430,64 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors
 
     utils.evaluateSubValue(worker_result[0], @"worker cog sees its own error", sd.E_INVALID_HANDLE)
     utils.evaluateSubValue(sd.error(), @"main cog slot still SUCCESS", sd.SUCCESS)
+#ifdef MC_ARM_WORKER_TIMEOUT
+    ' EDGE ARM scoring. *** ASSERTS STATUS_FAIL, NOT STATUS_RUNNING. *** waitForWorkers()'s
+    ' own timeout branch (see its comment above) already flips a still-RUNNING worker to
+    ' STATUS_FAIL and clears its roster entry BEFORE this line runs -- that branch is the
+    ' phase-1 change this arm exists to exercise, and it is unconditional, so by the time
+    ' waitForWorkers() returns here the worker's status can only read STATUS_FAIL. What
+    ' proves the no-cogstop reap fired is launched_cogs[0] == -1 (cleared, not cogstop'd)
+    ' while the physical cog is still alive and parked on edge_release_flag below.
+    utils.evaluateSubValue(worker_status[0], @"EDGE ARM: timed-out worker scored FAIL by the reap, not left RUNNING", STATUS_FAIL)
+    utils.evaluateSubValue(launched_cogs[0], @"EDGE ARM: roster entry cleared -- no cogstop reached this cog", -1)
+    ' Let the parked worker cog exit its poll loop now that the timeout has been scored.
+    edge_release_flag := 1
+#endif
     utils.showSubTestResults()
     stopWorkerCogs()
+
+#ifdef MC_ARM_STACK_OVERRUN
+    ' ----------------------------------
+    ' TEST GROUP: Stack Overrun (error arm, test-only)
+    ' ----------------------------------
+    ' ERROR ARM: proves the per-worker guard (isp_rt_utilities.reportWorkerStacks, called
+    ' once at the very end of go()) catches and SCORES a worker that overruns its own
+    ' stack, and that nothing else in the suite's memory is disturbed by it. Look for
+    ' "* WORKER STACK 2: ... guard=BROKEN" in the log, plus the two sub-tests
+    ' reportWorkerStacks() fails for it ("worker cog stayed inside its stack" /
+    ' "worker stack watermark within bounds"). See worker_deep_recurse's CON header
+    ' (above, in the WORKER COG METHODS section) for the recursion-depth arithmetic.
+    '
+    ' "No other suite memory is touched" is checked the same way every OTHER group in
+    ' this file already checks it: the utils.checkGuard(@worker_buffers_guard, ...) call
+    ' below (same idiom as lines checking the same guard after the Singleton/Concurrent
+    ' Read/Stress groups above), plus reportWorkerStacks()'s OWN guard read for workers 0
+    ' and 1 at the end of go() -- their guards must still read "intact" since this arm's
+    ' overrun is bounded to worker 2's own guard and worker_buffers, never another
+    ' worker's stack (see the arithmetic comment for why).
+    utils.startTestGroup(@"Stack Overrun (error arm, test-only)")
+
+    utils.startTest(@"Launch worker for deliberate stack overrun")
+    test_phase := 4
+    sync_barrier := 0
+    utils.initGuard(@worker_buffers_guard)
+    worker_status[NUM_WORKER_COGS - 1] := STATUS_RUNNING
+    worker_result[NUM_WORKER_COGS - 1] := 0
+    launched_cogs[NUM_WORKER_COGS - 1] := cogspin(NEWCOG, worker_stack_overrun_test(NUM_WORKER_COGS - 1), utils.workerStack(@worker_stacks, NUM_WORKER_COGS - 1, STACK_SIZE))
+    if launched_cogs[NUM_WORKER_COGS - 1] == -1
+        debug("  FAIL: Could not launch stack-overrun worker cog")
+        worker_status[NUM_WORKER_COGS - 1] := STATUS_FAIL
+    sync_barrier := 1
+    utils.recordPass()
+
+    waitForWorkers()
+    utils.checkGuard(@worker_buffers_guard, @"worker_buffers guard (unaffected by stack-overrun arm)")
+
+    utils.startTest(@"Overrun worker returned normally (the guard, not this status, scores the failure)")
+    utils.evaluateSingleValue(worker_status[NUM_WORKER_COGS - 1], @"worker finished", STATUS_PASS)
+
+    stopWorkerCogs()
+#endif
 
     ' ----------------------------------
     ' TEST GROUP: Cleanup
@@ -507,6 +596,20 @@ PRI worker_error_slot_test(worker_id)
 
     sd.readHandle(99, @worker_buffers[worker_id * 64], 10)   ' invalid handle
     worker_result[worker_id] := sd.error()
+
+#ifdef MC_ARM_WORKER_TIMEOUT
+    ' EDGE ARM: the normal driver call above has already returned and worker_result is
+    ' already filled -- everything the main cog checks for the ORDINARY 3 sub-tests is
+    ' correct at this point. From here we deliberately do NOT set worker_status: we park,
+    ' touching no pin, no lock, and making no further driver call, until the main cog sets
+    ' edge_release_flag (which it does only AFTER waitForWorkers() has already timed out
+    ' and scored this worker). This is what makes waitForWorkers() genuinely exhaust its
+    ' 30s budget (WORKER_TIMEOUT_POLLS x 10ms) and take the "still in a driver call" reap
+    ' path -- see the CON block at the top of this file for the log lines to look for.
+    repeat until edge_release_flag <> 0
+    return
+#endif
+
     worker_status[worker_id] := STATUS_PASS
 
 PRI worker_stress_test(worker_id) | iter, handle, bytesRead, expectedLen
@@ -544,6 +647,54 @@ PRI worker_stress_test(worker_id) | iter, handle, bytesRead, expectedLen
     else
         worker_status[worker_id] := STATUS_FAIL
 
+#ifdef MC_ARM_STACK_OVERRUN
+CON { MC_ARM_STACK_OVERRUN depth }
+' ARITHMETIC, cited against p2kbSpin2MethodDefinition's "stack_usage" note (each call
+' consumes stack space for its return address, parameters, and local variables; stack
+' lives in hub RAM): worker_deep_recurse's frame is 1 return address + 1 parameter
+' (level) + 6 named locals (pad0..pad5) = 8 longs/call. This is a lower-bound estimate --
+' the 6 named locals cannot stay in the 16 register-mapped slots once recursion forces the
+' interpreter to keep one live copy per activation, so the true cost can only be this or
+' higher, never lower. STACK_SIZE is 128 longs; 128 / 8 = 16 calls exactly fill the stack
+' without reaching the guard. MC_ARM_DEPTH = 17 calls therefore uses ~136 longs: 8 longs
+' past the last usable long (index 127), i.e. 7 longs past the guard long itself (index
+' 128) -- inside the task's "<8 longs past the guard" bound. The worker below runs on the
+' LAST slot (NUM_WORKER_COGS-1), so what follows its guard is worker_buffers (48 spare
+' longs before worker_buffers' OWN 16-byte guard), not another worker's stack -- even if
+' the true per-call cost turns out several longs higher than this estimate, the overrun
+' still cannot reach worker_buffers_guard or any other worker's memory.
+    MC_ARM_DEPTH = 17
+
+PRI worker_deep_recurse(level) | pad0, pad1, pad2, pad3, pad4, pad5
+    ' ERROR ARM: recurse MC_ARM_DEPTH levels deep on purpose, then return normally. Holds
+    ' no pin, no lock, makes no driver call -- the only thing under test is whether this
+    ' cog's OWN guard long (the stride's last long, see isp_rt_utilities.prepWorkerStacks)
+    ' catches the overrun. Touch every local so the compiler cannot elide the frame.
+    pad0 := level
+    pad1 := level
+    pad2 := level
+    pad3 := level
+    pad4 := level
+    pad5 := level
+    if level > 0
+        worker_deep_recurse(level - 1)
+    worker_result[NUM_WORKER_COGS - 1] := pad0 + pad1 + pad2 + pad3 + pad4 + pad5
+
+PRI worker_stack_overrun_test(worker_id)
+    ' Worker cog: deliberately overrun its own stack, then return normally. The guard
+    ' violation is scored by reportWorkerStacks() in go() -- not here -- so this worker
+    ' reports STATUS_PASS: the point being tested is that the GUARD catches what this
+    ' worker's own status word does not.
+    '
+    ' @param worker_id - Worker cog identifier (always NUM_WORKER_COGS-1 for this arm)
+
+    ' Wait for barrier
+    repeat until sync_barrier <> 0
+
+    worker_deep_recurse(MC_ARM_DEPTH)
+    worker_status[worker_id] := STATUS_PASS
+#endif
+
 
 ' ═══════════════════════════════════════════════════════════════════════════
 ' HELPER METHODS
@@ -556,8 +707,9 @@ PRI waitForWorkers() | idx, allDone
     ' completion) so the design intent survives: a worker that never finishes
     ' is a driver bug this suite exists to EXPOSE. The timeout exposes it
     ' loudly -- hung workers are marked STATUS_FAIL (their result checks then
-    ' fail by name) and reaped -- instead of silently, by hanging the harness
-    ' and costing the run its totals line.
+    ' fail by name) and left running rather than stopped -- see the timeout
+    ' branch below -- instead of silently, by hanging the harness and costing
+    ' the run its totals line.
 
     repeat WORKER_TIMEOUT_POLLS
         allDone := true
@@ -571,46 +723,38 @@ PRI waitForWorkers() | idx, allDone
 
         waitms(10)
 
-    debug("  *** waitForWorkers TIMEOUT (30s): reaping hung worker cog(s) ***")
+    debug("  *** waitForWorkers TIMEOUT (30s): worker cog(s) still in a driver call ***")
 
-    ' *** THE REAP IS THE SUSPECT EVENT, SO SAY WHAT THE MAILBOX LOOKED LIKE BEFORE IT. ***
+    ' *** WHY THE REAP NO LONGER STOPS ANYTHING. ***
     ' A caller reaped while asleep in WAITATN leaves the mailbox unowned: COGSTOP releases
-    ' the LOCK, which is measured, but nothing binds the parameter block to the caller that
-    ' filled it, which was never measured and is a different claim. The released lock does
-    ' not make the reap safe -- it makes the mailbox reachable.
-    debug("  MAILBOX BEFORE REAP: in-flight cog ", sdec_(sd.mailboxInflightCog()), " cmd ", udec_(sd.mailboxInflightCmd()), " seq ", udec_(sd.mailboxInflightSeq()), " desyncs so far ", udec_(sd.mailboxDesyncCount()))
-
-    ' *** THE ROSTER IS ANNOUNCED BEFORE THE LOOP, AND NOTHING IS EMITTED INSIDE IT. ***
-    ' This line used to sit between `if launched_cogs[idx] <> -1` and `cogstop()` -- one
-    ' serial debug() emission in the exact window candidate B is about, which is COGSTOP on
-    ' a caller asleep in WAITATN. At 2 Mbaud that string is a real delay placed immediately
-    ' in front of the race it was added to observe, and both suites came back GREEN on the
-    ' first run that carried it (bench ROUND 48) after failing before it existed. That green
-    ' therefore CANNOT be attributed to the driver fix, and the bench said so rather than
-    ' claiming a repair. Moving the emission out of the loop keeps every fact it carried and
-    ' returns the reap window to the timing it had when the failure was reproducing.
-    debug("  REAP ROSTER: ", udec_(launched_cogs[0]), " ", udec_(launched_cogs[1]), " ", udec_(launched_cogs[2]), " (-1 = already stopped; status ", udec_(worker_status[0]), " ", udec_(worker_status[1]), " ", udec_(worker_status[2]), ")")
+    ' the LOCK (measured), but nothing binds the parameter block to the caller that filled
+    ' it -- so a stopped caller's pb_caller/pb_cmd get overwritten by the next caller in,
+    ' and the worker (still finishing the stopped caller's command) clears the NEW caller's
+    ' command and wakes it with the OLD caller's status (study F28, limbs X4/X5). A worker
+    ' still inside send_command is therefore never fed to cogstop -- it is left to finish on
+    ' its own, which it always does: every wait under the worker is bounded since 4bead7f.
+    ' This suite simply stops waiting for it and reports what it left behind.
+    debug("  MAILBOX AT TIMEOUT: in-flight cog ", sdec_(sd.mailboxInflightCog()), " cmd ", udec_(sd.mailboxInflightCmd()), " seq ", udec_(sd.mailboxInflightSeq()), " desyncs so far ", udec_(sd.mailboxDesyncCount()))
+    debug("  ROSTER AT TIMEOUT: ", udec_(launched_cogs[0]), " ", udec_(launched_cogs[1]), " ", udec_(launched_cogs[2]), " (-1 = already reaped; status ", udec_(worker_status[0]), " ", udec_(worker_status[1]), " ", udec_(worker_status[2]), ")")
 
     repeat idx from 0 to NUM_WORKER_COGS - 1
         if worker_status[idx] == STATUS_RUNNING
             worker_status[idx] := STATUS_FAIL
-            if launched_cogs[idx] <> -1
-                ' A stopped cog's held lock comes free on this silicon -- measured
-                ' 2026-08-31, both limbs, 3/3, see the note at
-                ' micro_sd_fat32_fs.send_command(). Nothing RELEASES it: the ownership
-                ' condition stops holding once the cog's enable drops. That covers the
-                ' LOCK STATE ONLY. It says nothing about the MAILBOX, and this comment
-                ' used to be read as though it did -- nor about the lock NUMBER, which a
-                ' stop leaks rather than reclaims.
-                cogstop(launched_cogs[idx])
-                launched_cogs[idx] := -1
+            debug("  WORKER ", udec_(idx), " cog ", sdec_(launched_cogs[idx]), " still in a driver call -- left running, mailbox cog ", sdec_(sd.mailboxInflightCog()), " cmd ", udec_(sd.mailboxInflightCmd()), " seq ", udec_(sd.mailboxInflightSeq()))
+            ' Clear the roster entry, not the cog: this is what keeps stopWorkerCogs()
+            ' below from ever reaching a cogstop() on it too.
+            launched_cogs[idx] := -1
 
 
 PRI stopWorkerCogs() | idx
-    ' Stop all launched worker cogs
+    ' Stop launched worker cogs that finished normally (published their status and
+    ' returned). A cog still reported STATUS_RUNNING here has already been left alone by
+    ' waitForWorkers()'s timeout path and its roster entry cleared, so it is never reached
+    ' by this loop either -- the condition below is the same rule applied a second time,
+    ' in case a future caller reaches this without going through the timeout branch first.
 
     repeat idx from 0 to NUM_WORKER_COGS - 1
-        if launched_cogs[idx] <> -1
+        if launched_cogs[idx] <> -1 and worker_status[idx] <> STATUS_RUNNING
             cogstop(launched_cogs[idx])
             launched_cogs[idx] := -1
 

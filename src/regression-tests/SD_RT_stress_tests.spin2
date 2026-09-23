@@ -610,7 +610,7 @@ PRI launchWorker0()
     ' every bounded wait gives up promptly instead of spinning on a status no
     ' cog will ever set.
 
-    launched_cogs[0] := cogspin(NEWCOG, workerDispatch(0), @worker_stacks[0])
+    launched_cogs[0] := cogspin(NEWCOG, workerDispatch(0), utils.workerStack(@worker_stacks, 0, STACK_SIZE))
     if launched_cogs[0] == -1
         debug("  FAIL: Could not launch worker cog")
         worker_status[0] := STATUS_FAIL
@@ -634,25 +634,40 @@ PRI waitForWorkers()
     '
     ' Bounded by a generous timeout (30s against seconds-typical completion):
     ' a hung worker is recorded as a named failure (STATUS_FAIL fails the
-    ' caller's worker checks) and reaped, instead of hanging the harness and
-    ' costing the run its totals line.
+    ' caller's worker checks) and left running rather than stopped -- see the
+    ' timeout branch below -- instead of hanging the harness and costing the
+    ' run its totals line.
 
     repeat WORKER_TIMEOUT_POLLS
         if worker_status[0] <> STATUS_RUNNING
             return
         waitms(10)
 
-    debug("  *** waitForWorkers TIMEOUT (30s): reaping hung worker cog ***")
+    debug("  *** waitForWorkers TIMEOUT (30s): worker cog still in a driver call ***")
+
+    ' *** WHY THIS NO LONGER STOPS THE COG. ***
+    ' A caller reaped while asleep in WAITATN leaves the mailbox unowned: COGSTOP releases
+    ' the LOCK (measured), but nothing binds the parameter block to the caller that filled
+    ' it -- so a stopped caller's pb_caller/pb_cmd get overwritten by the next caller in,
+    ' and the worker (still finishing the stopped caller's command) clears the NEW caller's
+    ' command and wakes it with the OLD caller's status (study F28, limbs X4/X5). A worker
+    ' still inside send_command is therefore never fed to cogstop -- it is left to finish on
+    ' its own, which it always does: every wait under the worker is bounded since 4bead7f.
     worker_status[0] := STATUS_FAIL
-    if launched_cogs[0] <> -1
-        cogstop(launched_cogs[0])
-        launched_cogs[0] := -1
+    debug("  WORKER 0 cog ", sdec_(launched_cogs[0]), " still in a driver call -- left running, mailbox cog ", sdec_(sd.mailboxInflightCog()), " cmd ", udec_(sd.mailboxInflightCmd()), " seq ", udec_(sd.mailboxInflightSeq()))
+    ' Clear the roster entry, not the cog: this is what keeps stopWorkerCogs() below from
+    ' ever reaching a cogstop() on it too.
+    launched_cogs[0] := -1
 
 
 PRI stopWorkerCogs()
-    ' Stop launched worker cog
+    ' Stop the launched worker cog if it finished normally (published its status and
+    ' returned). A cog still STATUS_RUNNING here has already been left alone by
+    ' waitForWorkers()'s timeout path and its roster entry cleared, so this condition is the
+    ' same rule applied a second time, in case a future caller reaches this without going
+    ' through the timeout branch first.
 
-    if launched_cogs[0] <> -1
+    if launched_cogs[0] <> -1 and worker_status[0] <> STATUS_RUNNING
         cogstop(launched_cogs[0])
         launched_cogs[0] := -1
 
