@@ -209,8 +209,12 @@ PRI runTests() | result, handle, handle0, handle1, handle2, bytesRead, bytesRead
     ' these, so a failed seed is one named, scored setup failure -- not a
     ' cascade of opaque read failures.
     ifnot utils.requireSetup(createRecoveryFiles(), @"SETUP: create recovery pattern files")
+        ' seedPatternFile() has already printed WHICH file and WHICH call failed, with its
+        ' status; this line says what the exit itself did, so a 0-test run reads as a
+        ' decision and not as silence.
         deleteRecoveryFiles()
-        sd.unmount()
+        result := sd.unmount()
+        debug("  EARLY EXIT: recovery fixtures could not be seeded (see FAILED to seed lines above); unmount() returned ", sdec_(result))
         return
 
     ' Ensure test hooks are clean
@@ -564,8 +568,11 @@ PRI createRecoveryFiles() : bOk
     bOk := seedPatternFile(@recFile2, $42, 1) and bOk
     bOk := seedPatternFile(@recFile3, $53, 1) and bOk
 
-PRI seedPatternFile(pFile, pattern, sectorCount) : bOk | handle, idx
+PRI seedPatternFile(pFile, pattern, sectorCount) : bOk | handle, idx, written, closeStatus
 ' Create one fixture of sectorCount sectors filled with pattern
+'
+' Every failing step prints its VALUE (the status the driver returned) on the line that
+' names the step, so a 0-test early exit in runTests() is never silent about WHY.
 '
 ' @param pFile - Pointer to filename string
 ' @param pattern - Byte pattern for fillBufferWithPattern
@@ -578,12 +585,16 @@ PRI seedPatternFile(pFile, pattern, sectorCount) : bOk | handle, idx
     if handle >= 0
         bOk := true
         repeat idx from 1 to sectorCount
-            if sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE) <> BUFFER_SIZE
+            written := sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)
+            if written <> BUFFER_SIZE
                 bOk := false
-        if sd.closeFileHandle(handle) < 0
+                debug("  FAILED to seed ", zstr_(pFile), ": writeHandle returned ", sdec_(written), " of ", udec_(BUFFER_SIZE), " at sector ", udec_(idx), " handleError=", sdec_(sd.handleError(handle)))
+        closeStatus := sd.closeFileHandle(handle)
+        if closeStatus < 0
             bOk := false
-    ifnot bOk
-        debug("  FAILED to seed ", zstr_(pFile))
+            debug("  FAILED to seed ", zstr_(pFile), ": closeFileHandle returned ", sdec_(closeStatus))
+    else
+        debug("  FAILED to seed ", zstr_(pFile), ": createFileNew returned ", sdec_(handle), " error=", sdec_(sd.error()))
 
 con { license }
 
