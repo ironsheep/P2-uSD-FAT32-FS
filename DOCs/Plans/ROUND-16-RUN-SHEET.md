@@ -9951,7 +9951,7 @@ fails, hand back without running.
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-09-23, CROSSING 49. *** THIS IS THE ORDER ***
+# BENCH RUN ORDER — 2026-09-23, CROSSING 49. *** SPENT — RAN as session 151 (4788b06): stopped at run 8 by its own rule. write_integrity 13/13 ×3 («#207» non-reproduced on 72eab45); cogcwd/fatchain/error_handling/read_write green; recovery 8/9 (#8: −7 where −1 and 0 were expected — the single-block expiry leaves the bus unusable); multicog WEDGED twice at test 10, the worker stuck in CMD_OPEN_READ for cog 5 (run 7 with a raw-byte burst and observer silence, run 8 with the observer ticking); clock words 350_000_000; pnut-term-ts 1.0.10: 0 false-aborts in 21. Runs 9-17 not run. ***
 
 **PLAN ITEM:** «#201» — bench visit 2 of the *driver back on the air* sprint (`DOCs/Plans/DRIVER-BACK-ON-THE-AIR-SPRINT-PLAN.md` §6.1 second half and the bench halves of §3, §4, §5); plus «#207» half A's first reading.
 
