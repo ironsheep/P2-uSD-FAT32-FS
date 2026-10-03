@@ -34387,3 +34387,84 @@ run that ends in < 5 s — 1a, 1c and 1d each lasted well under a second of test
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh wait … bench` after the flip; the beat-daemon exits on custody leaving.
 - `.claude/rig-state`'s `updated:` block **collapsed to this moment**, as the sheet requested.
+
+---
+
+# SESSION 152 — CROSSING 53 (plan items «#197», «#198», «#200»). ALL 6 RUNS ISSUED, CONTROL BUILD. 3a 5/5 · 3b 14/14 · 3c 8/11 · 3d 13/13 · 3e WEDGED AT TEST #14 (no guard line) · 3f 16/16 WITH TIMEOUT + STILL-IN-CALL BUT NO `EDGE ARM:` LINE
+
+**Side: BENCH.** Written before reading any container response. Build `69d4f9c` (all three scope lines printed `69d4f9c` at
+pickup; HEAD `ce58678`; `src/` clean). Card: RED Lexar `$3354_9024` throughout. `pnut-ts` v1.55.8 · `pnut-term-ts` v1.1.1.
+UTC = log timestamp (Mac local, MDT) + 6 h.
+
+## 1. Power cycle and identify
+
+- **Cycle:** Stephen *"rdy"* on request; bench clock read 2026-10-03T00:27:40Z on receipt. ⚠ The identify's own log is stamped
+  **19:30:51 local = 01:30:51Z** — about an hour later — and Stephen sent a second *"rdy"* while it ran. The cause of the gap was
+  not observed by the bench. Either way, **the identify was the first program after the cycle**, and nothing else ran between.
+- Identify `SD_card_identify_261002-193054.log`: `L1: … SN:$3354_9024 2024/11`. **L2 verbatim: `L2: Class 10, U3, V30, SPI 25 MHz  [P2FMTER]`**
+  (unchanged from crossing 52). L3/L4/CARD-ID identical to crossing 52.
+
+## 2. The runs (every suite preceded by a reformat checked `Card reformatted`; one bare call each; **no reformat failed**)
+
+| # | arm (all `-D NO_PHASE_INSTRUMENT`) | bin bytes | UTC start | first after cycle? | totals / die point | log |
+|---|---|---|---|---|---|---|
+| 3a | stress | 61_144 | 01:31:31Z | 1st suite (identify, reformat, then this) | **5/5** | `SD_RT_stress_tests_261002-193143.log` |
+| 3b | raw_sector | 61_248 | 01:32:03Z | no | **14/14** | `SD_RT_raw_sector_tests_261002-193206.log` |
+| 3c | multiblock | 64_221 | 01:32:34Z | no | **8/11**, `BAD TEST COUNTS: 11 <> 10 (missing 1 tests)` | `SD_RT_multiblock_tests_261002-193237.log` |
+| 3d | async | 65_914 | 01:33:20Z | no | **13/13** | `SD_RT_async_tests_261002-193323.log` |
+| 3e | multicog `-D MC_ARM_STACK_OVERRUN` | 54_103 | 01:33:50Z | no | ⛔ **WEDGE at test #14**; harness timeout 20 s (exit 3) | `SD_RT_multicog_tests_261002-193410.log` |
+| 3f | multicog `-D MC_ARM_WORKER_TIMEOUT` | 53_784 | 01:34:56Z | no | **16/16**, END_SESSION reached (32 s) | `SD_RT_multicog_tests_261002-193529.log` |
+
+## 3. The pre-registered readings, verbatim
+
+- **3a:** `* WORKER STACK 0: depth=70 of 128 guard=intact` · `5 Tests - Pass: 5, Fail: 0`.
+- **3b:** `14 Tests - Pass: 14, Fail: 0` (`Worker cog stack: 123 of 256 longs used`).
+- **3c:** #1-#8 pass; #8 `:106 [mid-stream] written=-4 lastRawSectorCount=2 ERROR()=-4 errCount=1` → pass.
+  **#9 `:115` heading only, no result line** (the missing count). #10 `:118 SETUP FAILED - skipping dependent tests` → FAIL.
+  #11 `:127 [error-stop] written=-5 lastRawSectorCount=0 stop=0 ERROR()=-5 errCount=0`; sub-checks
+  `:129 the rejection injection actually fired Value: 0 (expected 4_294_967_295)`, `:132 the accepted blocks are still reported
+  Value: 0 (expected 2)`, `:135 the error path stopped with the $FD token Value: 0 (expected 1)` → FAIL.
+  ⭐ **Line-for-line the same shape as crossing 50 run 7** (instrument build `6cc9a61`), now on the control build.
+- **3d:** `* WORKER STACK 0: depth=51 of 128 guard=intact` · `13 Tests - Pass: 13, Fail: 0`.
+- **3e:** #1-#13 pass (#9 `Worker 0/1/2: read 28 bytes OK`; #11 `Worker 0/1/2: 10 iterations, 0 errors`). Group `Stack Overrun
+  (error arm, test-only)`; `:… * Test #14: Launch worker for deliberate stack overrun`, `Cog3 INIT $0000_0FA8 $0000_1D17 jump`,
+  `-> pass` (19:33:52.229 local); **one raw non-text byte at 19:33:52.376**; then silent to the timeout at 19:34:10.321.
+  **The observer printed NO tick after `t=0s`** (18 s with none). **Never printed:** any `WORKER STACK 2:` line, the
+  `worker_buffers guard` line, totals.
+- **3f:** #1-#12 pass; #13 `One cog's failure does not disturb another cog's slot` launched `Cog3 INIT … $0000_1907 jump`
+  (19:34:58.326), observer ticked t=5…t=30 s with `MAILBOX: idle (no caller waiting)` every tick, then:
+  - `:135 *** waitForWorkers TIMEOUT (30s): worker cog(s) still in a driver call ***`
+  - `:136 MAILBOX AT TIMEOUT: in-flight cog -1 cmd 34 seq 113 desyncs so far 0`
+  - `:137 ROSTER AT TIMEOUT: 3 4_294_967_295 4_294_967_295 (-1 = already reaped; status 1 0 0)`
+  - `:138 WORKER 0 cog 3 still in a driver call -- left running, mailbox cog -1 cmd 34 seq 113`
+  - `:139 Sub-Test Results: count=1, Pass: 1, Fail: 0 [exec=5 decl=5]` → #13 pass
+  - #14 `mailbox desyncs: 0`, #15 unmount, #16 stop — all pass. `WORKER STACK 0/1/2: depth=63 of 128 guard=intact`.
+  - ⛔ **`grep "EDGE ARM"` over the whole log: zero lines.** The two `EDGE ARM:` lines the reading names were never printed.
+
+## 4. Which pre-registered readings FIRED
+
+| run | reading | fired? |
+|---|---|---|
+| 3a | totals green, `WORKER STACK 0: … guard=intact` | **YES** |
+| 3d | totals green, `WORKER STACK 0: … guard=intact` | **YES** |
+| 3b | totals green | **YES** |
+| 3c | totals green | **NO** — 8/11 (#9 no result, #10 setup fail, #11 three sub-fails) |
+| 3e | `guard=BROKEN` and `worker_buffers guard` intact | **NOT READABLE** — wedged at #14 before either line printed; observer silent after t=0 |
+| 3f | TIMEOUT + still-in-a-driver-call + both `EDGE ARM:` pass + END_SESSION | **PARTIAL** — TIMEOUT ✅, still-in-a-driver-call ✅, END_SESSION ✅, **`EDGE ARM:` lines absent (0 of 2)**. It did **not** wedge at test 10. |
+
+## 5. ANOMALIES — recorded, not decoded
+
+1. **3e's observer went silent with the suite** — no tick for 18 s after t=0, the crossing-50 S50 signature, on the control build,
+   at the overrun arm's own test.
+2. **3c reproduces crossing 50's multiblock shape exactly on the control build** (same values on every line quoted).
+3. **3f has no `EDGE ARM:` output at all**, yet #13 scored pass `[exec=5 decl=5]`.
+4. **No reformat failed to init** this crossing, including the one straight after 3e's wedge.
+5. The ~1 h gap between the cycle *"rdy"* and the identify (§1).
+6. **Host download false-abort: 0 of 13 downloads** (1 identify + 6 reformats + 6 suites) on `pnut-term-ts` 1.1.1.
+
+## 6. ⛔ STATE LEFT BEHIND
+
+- **Board:** powered; last cycled at Stephen's *"rdy"* before the identify. Last program 3f, reached `END_SESSION`.
+- **Card:** RED Lexar `$3354_9024`, seated; last written by 3f; **not reformatted after it**.
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh wait … bench` after the flip.
