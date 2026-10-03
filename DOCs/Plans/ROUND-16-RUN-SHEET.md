@@ -383,36 +383,39 @@ run observed is in `SOCKET-SHMOO-RUN-NOTES.md`.
 | — | BENCH RUN ORDER — 2026-10-02, CROSSING 52 (at `44d7de2`). SPENT — RAN as session 152 (`6527639`): step 1 only. No run was S50, so crossing 50's collapse was not reproduced in 4 runs (2 control, 2 instrument). 1a control 14/16 (`-40` ×3 at test 8); 1b instrument wedged at test 10 with every open stuck reading the root-dir sector 38_072, after which the card would not initialise until a power cycle; 1c/1d both 16/16. The bench scored 1a *other* and handed back. ⛔ That was the brief's defect, not the bench's: S49's "observer keeps ticking" cannot be seen on a run under 5 s. Read correctly, the branch was N, and step 3 is re-issued as crossing 53. |
 | — | BENCH RUN ORDER — 2026-10-03, CROSSING 53 (at `ce58678`, src `69d4f9c`, control build throughout). SPENT — RAN as session 152 (`f8c2524`). **Met:** stress 5/5 and async 13/13 with `WORKER STACK 0 … guard=intact` («#197» normal); raw_sector 14/14 («#198»/«#200» normal); the timeout arm 16/16 with TIMEOUT, still-in-a-driver-call and END_SESSION, and its two `EDGE ARM` sub-checks passed silently (`[exec=5 decl=5]`; `evaluateSubValue` prints only on failure, so the brief's "two `EDGE ARM:` lines" was a mis-registered reading) («#197» edge). **Findings:** multiblock 8/11, the same as crossing 50, now on the control build (#9 no result, #10 setup failed, #11 first write `-5`): every write after test 8's injected mid-stream rejection fails, and these tests have never passed in any log that carries them. The overrun arm wedged at test 14 with the observer silent after t=0 (the S50 signature), before any guard line printed. No reformat failed to init. |
 | — | BENCH RUN ORDER — 2026-10-03, CROSSING 54 (at `365e138`, default build). SPENT — RAN as session 152 (`be0e178`). **Verified:** «#211» (multiblock 10/10 ×2, #8 `-4`/`2`, the `$FD` test `stop=1`); «#212» (`guard=BROKEN`, END_SESSION, `worker_buffers` intact — `checkGuard` prints only on a violation); «#209»'s real single-block stall (recovery #8 pass, mid-block `0`); multicog READ-BACK `28 of 28 match` 3 of 3 (H1 out). **Findings:** a short-clocked burst leaves the bus misframed — R1 `$0F`, `$4F`, CMD12 `$F0` (a clean `$00` four bits out of step) — recovery #9 `-7`; error_injection's misaligned read broke everything after it, controls included, so the stall group's reading was contamination; the card would not init after error_injection until a cycle. multicog 7b: stress `-3` on all three workers with every counter 0, then `error()`/`unmount()` `-3`. ⛔ The brief's own defects: "observer ticking" again asked of a run under 1 s, and multiblock's test count was named 11 (it is 10). Analysis `DOCs/Analysis/POST-FAULT-CARD-STATE-2026-10-03.md` §5 (H4, the half-byte slip). |
+| — | BENCH RUN ORDER — 2026-10-03, CROSSING 55 (at `f6bcc98`, default build). SPENT — RAN as session 152 (`5050b59`). **The CMD18 stall group passes** run first — «#198»'s CS-before-stop fix and the changelog's "no longer leaves the card mid-stream" are MEASURED. **A whole-byte short clock recovers** (`RC_ARM_SHORT_CLOCK_16`: armed `-4` R1 `$00`, recovery `0` R1 `$00`), so the half-byte PHASE is the mechanism (analysis §6, H4′). multicog 16/16 ×3, no `-3`, no R1 captured. Misaligned read fails as c54; misaligned write's armed and `$FD`-stop checks now pass (its control is broken by the read group before it). No reformat failed; error_injection ran last, so its card-kill was not tested. |
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-10-03, CROSSING 55. *** THIS IS THE ORDER ***
+# ⭐ BENCH RUN ORDER — 2026-10-03, CROSSING 56. *** THIS IS THE ORDER ***
 
-**PLAN ITEM:** «#209», «#208» — the half-byte misframing hypothesis (H4): discriminate where the slip lives, read the R1 at multicog's spontaneous `-3`, and take the CMD18 stall reading uncontaminated.
+**PLAN ITEM:** «#209», «#208» — test the phase model of the misframed bus (H4′), measure whether re-initialisation undoes a slip (the remedy question), find whether error_injection's multi-block misalignment leaves the card un-initialisable, and keep hunting multicog's spontaneous `-3` with its R1 captured.
 
-**ROOT CAUSE:** DOCs/Analysis/POST-FAULT-CARD-STATE-2026-10-03.md §5 — **not named; this crossing is a DISCRIMINATION** with three named products: whether a byte-aligned short clock recovers (where the slip lives), the R1 value behind a spontaneous `-3`, and the stall group's four values.
+**ROOT CAUSE:** DOCs/Analysis/POST-FAULT-CARD-STATE-2026-10-03.md §6 — **not named; this crossing is a DISCRIMINATION** with named products: whether persistence follows the slip modulo 8 bits (the 24 / 32 arms), whether a remount realigns (the remedy), whether the card initialises after error_injection, and the R1 behind any multicog `-3`.
 
-**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print **`047503a`**; `git log --oneline -1 -- src/micro_sd_fat32_fs.spin2`
-must print **`e67c743`**; `git log --oneline -1 -- src/regression-tests/` must print **`047503a`**. Anything else: stop, hand back
+**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print **`58a783e`**; `git log --oneline -1 -- src/micro_sd_fat32_fs.spin2`
+must print **`e67c743`**; `git log --oneline -1 -- src/regression-tests/` must print **`58a783e`**. Anything else: stop, hand back
 without running.
 
 **BUILD:** the harness's ordinary suite build (default — the instrument is in), plus the `-D` symbols exactly as written per run.
 ⛔ No `--stack-report`.
 
-⚠ **POWER-CYCLE THE BOARD FIRST.** The first program after it is the identify: `./run_test.sh ../src/UTILS/SD_card_identify.spin2`
-(read-only, no reformat before it). Record its L2 line verbatim.
+⚠ **POWER-CYCLE THE BOARD FIRST.** Crossing 55 left the card un-reformatted after error_injection, which killed the next init in
+crossing 54. The first program after the cycle is the identify: `./run_test.sh ../src/UTILS/SD_card_identify.spin2` (read-only,
+no reformat before it). Record its L2 line verbatim.
 
 **CARD: the RED Lexar A1 V30 U3 64GB (`$3354_9024`)**, seated. Identify by PSN before anything writes. Format authority: Stephen
 2026-09-12 (every catalog card except `$0000_0E2F`) and 2026-09-23 01:11Z for this card.
 
 ⚠ **If a checked reformat reports `Could not initialize SD card`**, record which run came before it — that run is the datum — ask
-Stephen for a power cycle, and continue with the next run. Do not re-run the one that preceded it.
+Stephen for a power cycle, and continue with the next run. Do not re-run the one that preceded it. (Run 5's closing reformat is
+the one exception: there, a failure IS the reading — record it and hand back.)
 
 ⛔ **Every command is one bare allowlisted call from `tools/`**: `./run_regression.sh --reformat-only` (checked) before **every**
 run, then `./run_test.sh ../src/regression-tests/<suite>.spin2 [-D …] -t N`. Never chain, never parallel, no re-runs (a download
 that dies before the first test line is re-issued once and counted as a host fault).
 
-⭐ **BOARD TIME: about 6 minutes.** error_injection runs LAST because its misaligned groups leave the card needing a cycle.
+⭐ **BOARD TIME: about 8 minutes**, plus a cycle if a reformat fails to init.
 
 ---
 
@@ -420,10 +423,13 @@ that dies before the first test line is re-issued once and counted as a host fau
 
 | # | suite / arm | `-t` | task | THE READING to copy into the hand-back |
 |---|---|---|---|---|
-| 1 | `SD_RT_multicog_tests` (first suite after the identify) | 20 | «#208» | totals; the `READ-BACK` line; **every `LAST R1 (…)` line and every `BUS HEALTH` line, verbatim**; every failing worker line |
-| 2 | `SD_RT_recovery_tests -D RC_ARM_SHORT_CLOCK_16 -D RC_ARM_CAPTURE_R1` | 15 | «#209» | totals; test 9's failing sub-checks with values (passes print nothing); the two `RC_ARM_CAPTURE_R1` lines verbatim |
+| 1 | `SD_RT_multicog_tests` (first suite after the identify) | 20 | «#208» | totals; every `LAST R1 (…)` and `BUS HEALTH` line verbatim, if any |
+| 2a | `SD_RT_recovery_tests -D RC_ARM_SHORT_CLOCK_24 -D RC_ARM_CAPTURE_R1` | 15 | «#209» | totals; test 9's failing sub-checks with values; the two `RC_ARM_CAPTURE_R1` lines |
+| 2b | `SD_RT_recovery_tests -D RC_ARM_SHORT_CLOCK_32 -D RC_ARM_CAPTURE_R1` | 15 | «#209» | as 2a |
+| 2c | `SD_RT_recovery_tests -D RC_ARM_REMOUNT -D RC_ARM_CAPTURE_R1` | 15 | «#209» remedy | as 2a, plus both `RC_ARM_REMOUNT` lines (unmount and mount status) |
 | 3a 3b | `SD_RT_multicog_tests` ×2 | 20 | «#208» | as run 1 |
-| 4 | `SD_RT_error_injection_tests` (**last**) | 60 | «#209» / «#198» / changelog | totals; every FAILING sub-check with its value in `Multi-Block Streamer Stall…` (**now first of the three**), `Multi-Block Misaligned Read…`, `Multi-Block Misaligned Write…` |
+| 4 | `SD_RT_error_injection_tests` | 60 | «#209» | totals; the three groups' failing sub-checks (expected as crossing 55) |
+| 5 | `./run_regression.sh --reformat-only` **straight after run 4** | — | «#209» card-kill | **whether it initialises**: `Card reformatted` or `Could not initialize SD card` (and how long after `Initializing`) |
 
 ⛔ **Do not stop at a failure — each die point is the datum.** Let each dead run reach its `-t`; the next download resets the P2.
 
@@ -431,29 +437,31 @@ that dies before the first test line is re-issued once and counted as a host fau
 
 | run | reading | means |
 |---|---|---|
-| 1, 3 | 16/16, no `LAST R1` line | not reproduced on that run |
-| 1, 3 | a `LAST R1` at a `-3` reads **`$0F`, `$F0`, `$4F`** or another byte with a whole nibble of `F` | the spontaneous failure is the same half-byte misframing H4 describes — no hook involved |
-| 1, 3 | a `LAST R1` reads anything else | record it verbatim; it names a different mechanism |
-| 2 | test 9 passes (`recovery … succeeds`, nothing printed) | **the half-byte PHASE is the mechanism**: a whole-byte short clock recovers, a half-byte one does not |
-| 2 | test 9's recovery still fails `-7`, R1 printed | **the card's transaction state** is the mechanism, not the bit phase |
-| 4 | `Multi-Block Streamer Stall…` passes (nothing printed) | «#198»'s CS-before-stop fix and the changelog's "no longer leaves the card mid-stream" are MEASURED |
-| 4 | the stall group fails | its four values are the measurement — copy each |
-| 4 | the two misaligned groups fail as in crossing 54 | expected (H4, open) — not a new finding |
+| 2a | test 9's recovery fails `-7`; R1 misframed | **H4′ holds:** 12 bits slipped, 4 left over → persists like 8 |
+| 2a | test 9's recovery succeeds | H4′ is wrong — persistence is not the slip modulo 8 |
+| 2b | test 9's recovery succeeds (nothing printed but the predicted armed value) | **H4′ holds:** 16 bits, whole bytes → recovers like 16 |
+| 2b | recovery fails | H4′ is wrong |
+| 2c | mount `0` and the recovery read succeeds | **re-initialisation realigns a half-byte slip** — "re-init on a misframed R1" is a remedy the driver can take |
+| 2c | mount fails, or the read still fails | re-init does NOT realign — the fix needs bit-level realignment |
+| 5 | `Could not initialize SD card` | error_injection's multi-block misalignment leaves the card un-initialisable — a second mechanism, distinct from the single-block slip |
+| 5 | `Card reformatted` | not reproduced (crossing 54's kill was not deterministic) |
+| 1, 3 | a `LAST R1` at a `-3` with a whole `F` nibble | multicog's spontaneous failure is the same half-byte family |
 
 Known framework behaviour, NOT findings: `[exec=N decl=1]` on passing tests; runs under 5 s show only the `t=0s` observer tick;
-INIT lines for cogs 3-5.
+INIT lines for cogs 3-5; test 9's `armed …` sub-check fails on the 24/32 arms because its prediction is written for 8.
 
 ## WHAT IS NOT IN THIS CROSSING, AND WHY
 
-⛔ No multiblock, no overrun arm: verified in crossing 54. ⛔ No plain recovery: its 8-transition reading is crossing 54 run 4.
-⛔ No gate 1, no card swap, no `--stack-report`, no source change.
+⛔ No multiblock, no overrun arm, no plain recovery: verified or measured in crossings 54/55. ⛔ No gate 1, no card swap, no
+`--stack-report`, no source change.
 
 ## The seven attributes
 
-**purpose** discrimination (where the half-byte slip lives; the R1 behind a spontaneous `-3`) plus the uncontaminated CMD18 stall
-reading · **hardware risk** none beyond formatting the Lexar (authorised) · **who can observe** the bench agent alone · **runs that
-carry state** none (checked reformat before every run) · **run length** ≤ 60 s each, 5 runs · **repeatability** multicog ×3 ·
-**variant matrix** one SHA set; one two-symbol `-D` arm.
+**purpose** discrimination (the phase model, the remedy, the multi-block card-kill) plus the multicog `-3` hunt · **hardware risk**
+none beyond formatting the Lexar (authorised); run 5 may leave the card needing a cycle, which is the reading · **who can observe**
+the bench agent alone · **runs that carry state** run 5 deliberately reads run 4's after-state; every other run starts from a
+checked reformat · **run length** ≤ 60 s each, 8 runs + one reformat · **repeatability** multicog ×3 · **variant matrix** one SHA
+set; three two-symbol recovery arms.
 
 ## Read into the hand-back
 

@@ -120,6 +120,36 @@ that wait times out, path 2 falls to path 3's recovery (no stop to a busy card).
 - **7b's spontaneous `-3`** is the case that matters, because no hook was armed. multicog now builds the DEBUG tier and
   prints the last R1 on every failure path. A `$0F`/`$F0` there would put «#208»'s stress failure in the same family.
 
+## 6 · Crossing 55 (hand-back `5050b59`) — the phase is the mechanism; the CMD18 stall is measured
+
+**Settled:**
+- **The CMD18 stall group passes**, run first and uncontaminated. «#198»'s CS-before-stop fix and the v1.8.0
+  changelog's *"no longer leaves the card mid-stream"* are now **measured**, not just claimed.
+- **A whole-byte short clock recovers.** Recovery with `RC_ARM_SHORT_CLOCK_16`: the armed read fails `-4`
+  (`E_CRC_ERROR`) with a clean R1 `$00`, and the recovery read succeeds (status 0, R1 `$00`).
+- **The misaligned write's armed and `$FD`-stop sub-checks pass now** (they failed in crossing 54). That fits «#211»'s
+  busy wait. Its control still fails, but only because the misaligned read before it broke the bus.
+- **multicog 16/16 ×3**; no spontaneous `-3`, so no R1 captured yet.
+
+**The arithmetic that makes it a phase (traced by reading, `readSector`).** The short-clock hook shortens every burst of
+the armed read; the count is computed once, ahead of the retry loop. `MAX_READ_CRC_RETRIES = 3`.
+- **8 transitions:** the first burst slips 4 bits. The retry's CMD17 R1 is then misframed, and the read quits `-7` after
+  that one burst. The slip is **4 bits**, and every later R1 is misframed.
+- **16 transitions:** each of three attempts slips 8 bits, all three fail their CRC, and the R1s stay clean. The slip is
+  **24 bits, whole bytes**, and recovery succeeds.
+
+So H4 is refined to **H4′: persistence follows the slip modulo 8 bits, not its size** (INFERRED; crossing 56 tests it).
+
+**And re-initialisation probably undoes a single-block slip.** In crossing 54, test 10 passed after test 9's 8-transition
+misalignment, and the next program's reformat worked. It was the **multi-block** misaligned groups after which the card
+would not initialise. That is a second mechanism, still OPEN.
+
+**Crossing 56's discriminators** (recovery arms, no driver change):
+- **`_24`** (12 bits, 4 left over): predicted to persist.
+- **`_32`** (16 bits, whole bytes): predicted to recover.
+- **`RC_ARM_REMOUNT`**: after an 8-transition slip, unmount and mount, then read. If the read succeeds, "re-initialise on
+  a misframed R1" is a remedy the driver can take, which is the design question for the fix.
+
 ## Revision history
 
 - 2026-10-03 — created after crossing 53's hand-back (`f8c2524`). It supersedes the scratchpad draft written while
