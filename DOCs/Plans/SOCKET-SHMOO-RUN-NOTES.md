@@ -34298,3 +34298,92 @@ Stephen *"rdy"* (~04:33Z). UTC = log timestamp (Mac local, MDT) + 6 h.
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh wait … bench` after the flip (stop with `pkill -f "baton.sh wait"`); the beat-daemon exits on custody
   leaving.
+
+---
+
+# SESSION 152 — CROSSING 52 (plan item «#208»). STEP 1 RAN (4 of 4). NO RUN IS S50. 1a IS *OTHER* → HANDED BACK AFTER STEP 1 PER THE BRANCH TABLE. 1c AND 1d BOTH 16/16. THE CARD WOULD NOT INIT AFTER 1b's WEDGE UNTIL A POWER CYCLE
+
+**Side: BENCH.** Written before reading any container response. Build `69d4f9c` (all three scope lines printed `69d4f9c` at
+pickup; `src/` clean). HEAD at pickup `44d7de2`. Card: RED Lexar `$3354_9024` throughout. `pnut-ts` v1.55.8 ·
+**`pnut-term-ts` v1.1.1 (Build 9/30/2026)** — new since crossing 50's 1.0.10. `check_doc_version.sh` exit 0 (1.8.0).
+UTC = log timestamp (Mac local, MDT) + 6 h.
+
+## 1. Power cycles — two, both asserted by Stephen
+
+- **Cycle 1:** Stephen *"rdy"* @ 2026-10-02T23:46:18Z, on request. First program after it: the identify.
+- **Cycle 2:** Stephen *"rdy"* @ ~2026-10-02T23:59Z, on request, **after the reformat before 1c FAILED** (§3). First program
+  after it: the reformat before 1c, then 1c.
+
+## 2. Identify (first program after cycle 1)
+
+`SD_card_identify_261002-174631.log`, 23:46:28Z. `L1: Longsys/Lexar MSSD0 SDXC 58GB [FAT32] SD 6.x rev6.1 SN:$3354_9024 2024/11`.
+**L2 verbatim: `L2: Class 10, U3, V30, SPI 25 MHz  [P2FMTER]`** — back to the pre-crossing-49 reading (crossing 50 read
+`Class 7, U0, V0, SPI 0 MHz  []`). L3 `TRAN_SPEED = 25 MHz; cardWarnings() = $00`; L4 `command-CRC ENFORCES (probe=1);
+capabilities=$08, warnings=$00`; CARD-ID `$AD_MSSD0_6.1_33549024_202411`.
+
+## 3. STEP 1 — the runs (every suite preceded by a reformat checked `Card reformatted`; one bare call each)
+
+Binary sizes as written by pnut-ts: **arm 0 (`-D NO_PHASE_INSTRUMENT`) 53_616 bytes** both times; **arm 1 54_449 bytes** both
+times. (md5 not taken — the harness overwrites the `.bin` per build.)
+
+| # | arm | UTC start | first after cycle? | shape | die point / totals | log |
+|---|---|---|---|---|---|---|
+| 1a | arm 0 control | 23:47:08Z | 2nd program after cycle 1 (identify, reformat, then this) | **other** | ran to `END_SESSION` in ~0.6 s: **14/16**. Fails #9 and #11. Only tick `:26 t=0s` (run ended before t=5s) | `SD_RT_multicog_tests_261002-174710.log` |
+| 1b | arm 1 instrument | 23:47:47Z | no | **S49** | **wedged after `Test #10 … -> pass`** (`:107`, 17:47:48.963 local); ticks t=5/10/15 s; harness timeout 20 s (exit 3) | `SD_RT_multicog_tests_261002-174807.log` |
+| — | reformat before 1c | 23:48:18Z | first program after 1b's wedge | — | ⛔ **FAILED**: `:36 ERROR: Could not initialize SD card!` ~6.2 s after `* Initializing SD card...`, then `FORMAT FAILED!`; `run_regression.sh` exit 1 `CARD REFORMAT FAILED — on request` | `SD_format_card_261002-174826.log` |
+| 1c | arm 0 control | 00:00:04Z (10-03) | **yes — first suite after cycle 2** (reformat OK in between) | S49 (went on to pass) | **16/16**. Only tick t=0 (run < 5 s) | `SD_RT_multicog_tests_261002-180007.log` |
+| 1d | arm 1 instrument | 00:00:32Z | no | S49 (went on to pass) | **16/16**. Only tick t=0 (run < 5 s) | `SD_RT_multicog_tests_261002-180035.log` |
+
+### 1a — the readings (control build, 14/16)
+
+- #4 `mount(): 0`, `Created: MCOG1.TXT`. #5-#7 pass (`Worker failures: 0`).
+- #8 `:86-88` **`Worker 0/1/2: openFileRead FAILED, handle=-40 error=-40`** (all three).
+- #9 `:94 Failed workers (0-2 acceptable): 3 (expected 0 to 2)` → FAIL.
+- #10 pass. #11 `:109-111` **`Worker 0/1/2: 10 iterations, 10 errors`**; three `worker had at least one clean iteration Value: 0` Sub-FAILs → FAIL.
+- #12-#16 pass, incl. `#14 mailbox desyncs: 0`, `unmount(): 0`.
+- `WORKER STACK 0/1/2: depth=55 of 128 guard=intact` (1c/1d read **63**). `STACK WATERMARK: 136 of 256`.
+- Observer lines: `:26 SUITE STACK: t=0s depth=19 … clkfreq=350_000_000 clkmode=$0104_22FB`, `:34 MAILBOX: idle (no caller waiting)`. No `WORKER:` line (control build).
+
+### 1b — the readings (instrument, S49) — every `WORKER:` line
+
+- #8 `:87-89` **`Worker 0: openFileRead FAILED, handle=-3 error=-3`**, `Worker 2: … -7`, `Worker 1: … -7`. #9 FAIL `3 (expected 0 to 2)`.
+- `:36 WORKER: phase=idle doneSeq=0 marks=0 rxTimeouts=not-built stallSeq=not-built` (t=0)
+- `:108-110` t=5s · `MAILBOX: cog 3 waiting on cmd 30 seq 16` · **`WORKER: phase=read-dir sector=38_072 marks=69`**
+- `:111-113` t=10s · `MAILBOX: cog 3 waiting on cmd 30 seq 20` · **`WORKER: phase=read-dir sector=38_072 marks=85`**
+- `:114-116` t=15s · `MAILBOX: cog 4 waiting on cmd 30 seq 25` · **`WORKER: phase=read-dir sector=38_072 marks=105`**
+- (all with `rxTimeouts=not-built stallSeq=not-built`; suite depth 76 guard intact on every tick)
+
+### 1c / 1d — the readings (both 16/16)
+
+#9 `Worker 0/1/2: read 28 bytes OK`; #11 `Worker 0/1/2: 10 iterations, 0 errors`; `WORKER STACK 0/1/2: depth=63 of 128 guard=intact`.
+1d `:36 WORKER: phase=idle doneSeq=0 marks=0 …` at t=0 is its only `WORKER:` line.
+
+## 4. THE BRANCH — taken from the table, one line
+
+**Hand back after step 1:** no run is S50 (so not R, not I), but **1a is *other*** — it passed test #10 and went on, yet did not
+*pass* (14/16) — and the table's *other* row allows STEP 3 only if both 1a and 1c are S49. Steps 2 and 3 not run.
+
+⚠ **Shape-reading caveat, for the container to rule on:** the S49 clause *"observer keeps ticking every 5 s"* is unobservable on a
+run that ends in < 5 s — 1a, 1c and 1d each lasted well under a second of test time, so each shows only the t=0 tick. I scored
+1c/1d S49 on *"goes on to pass"*, and 1a *other* on its two failures. A reading that scores 1a S49 would have made this branch
+**N** and sent the bench to STEP 3.
+
+## 5. ANOMALIES — recorded, not decoded
+
+1. **The control build failed on its first run and passed on its second.** 1a (first suite after cycle 1) 14/16 with `-40` in #8;
+   1c (first suite after cycle 2) 16/16. Same binary size, same card, reformatted before each.
+2. **Test #8's worker error differs between 1a and 1b:** `-40`×3 on the control vs `-3`/`-7`/`-7` on the instrument.
+3. **The card did not initialise after 1b's wedge** (§3 row —): the next program's init failed after ~6 s; a power cycle cleared it
+   and every program since ran normally.
+4. **Neither instrument run collapsed early.** Crossing 50's S50 shape did not appear in 4 runs.
+5. 1b's wedge: `phase=read-dir sector=38_072` on all three ticks with `marks` climbing 69 → 85 → 105 while the waiting cog/seq
+   moved (cog 3 seq 16 → cog 3 seq 20 → cog 4 seq 25).
+6. **Host download false-abort: 0 of 10 downloads** (1 identify + 5 reformats + 4 suites) on `pnut-term-ts` 1.1.1.
+
+## 6. ⛔ STATE LEFT BEHIND
+
+- **Board:** powered; last cycled ~23:59Z (cycle 2). Last program 1d (multicog, instrument), reached `END_SESSION`.
+- **Card:** RED Lexar `$3354_9024`, seated; last written by 1d; **not reformatted after it**.
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh wait … bench` after the flip; the beat-daemon exits on custody leaving.
+- `.claude/rig-state`'s `updated:` block **collapsed to this moment**, as the sheet requested.
