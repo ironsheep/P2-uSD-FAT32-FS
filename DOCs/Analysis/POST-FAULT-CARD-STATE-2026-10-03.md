@@ -1,0 +1,67 @@
+# After a fault, the next command fails: three suites, one candidate family
+
+**Tasks:** «#208» phase 2 (plan §10), «#209» (plan §11), and the multiblock finding from crossing 53. **Date:**
+2026-10-03, container-side. **Status:** symptom set gathered and hypotheses labelled. **No root cause is named**,
+and this document does not claim one.
+
+## 1 · Symptom set — every observation, with its log
+
+| # | run | build | what happened | log |
+|---|---|---|---|---|
+| S1 | c52 1a | control (`72eab45` bytes) | multicog test 8: all three workers' `openFileRead("MCOG1.TXT")` return **`-40` (`E_FILE_NOT_FOUND`) within 1-11 ms**; test 11: 10/10 iterations fail per worker; tests 12-16 pass | `SD_RT_multicog_tests_261002-174710.log:86-88, :109-111` |
+| S2 | c52 1b | instrument | multicog test 8: **`-3` (`E_BAD_RESPONSE`)**, then **`-7` (`E_IO_ERROR`)** ×2; test 10: opens served at about 1 per second, each in `read-dir` on **sector 38_072, the root directory's first sector** (FAT2 23_148 + 14_924) | `…_261002-174807.log:87-89, :108-116` |
+| S3 | after c52 1b | — | the next program **cannot initialise the card**; a power cycle clears it | `SD_format_card_261002-174826.log:36` |
+| S4 | c52 1c/1d, c53 3a/3e/3f | control and instrument | multicog/stress after a fresh cycle: tests 8-11 clean (`read 28 bytes OK`, `10 iterations, 0 errors`) | c52, c53 logs |
+| S5 | c53 3c | control | multiblock: #8 (injected mid-stream rejection) passes with `written=-4 lastRawSectorCount=2`; **#9 prints no result; #10's setup write fails; #11's first write returns `-5` (`E_WRITE_REJECTED`) before its injection can fire**. Line-for-line identical to c50 run 7 on the instrument build | `SD_RT_multiblock_tests_261002-193237.log:106-135` |
+| S6 | history | — | multiblock #9-#11 (added 2026-08-31, `7dab832`, `d8accd9`) **have failed in every log that carries them**: 08-31 ×2 (9/11), 09-22 (8/11), 10-02 (8/11) | `tools/logs/SD_RT_multiblock_tests_*.log` |
+| S7 | 09-12, c49, c50 | several | recovery #8: after a short-clocked single-block read, the armed read returns `-7`, **and the clean read after it returns `-7` too** (plan §11; the short clock misaligns a burst, it does not expire one) | recovery logs 09-12, 09-22 |
+| S8 | c53 3e | control | multicog `MC_ARM_STACK_OVERRUN`: a deliberate worker-stack overrun at test 14 → **the observer goes silent after t=0 (the S50 signature)**; no guard line is printed | `SD_RT_multicog_tests_261002-193410.log` |
+
+**What the failing runs carry about the bus: almost nothing.** multicog exports only `SD_INCLUDE_STACK_CHECK` and
+`SD_INCLUDE_MAILBOX_CHECK` (`SD_RT_multicog_tests.spin2:106, :113`). So there is no receive-timeout counter, no stall
+ordinals, no CRC counter and no R1 at the failure.
+
+## 2 · The shape these share
+
+In S2/S3, S5 and S7, **one operation goes wrong, and every command after it fails until something resets the card**
+(a power cycle in S3; the next reformat in S5/S7, which re-runs init). The operation is different each time: a
+directory write and close (S2, inferred), an injected mid-stream write rejection (S5), a misaligned read burst (S7).
+**What the card is left doing afterwards is the common candidate.** If it is still inside a data transfer (receiving
+a block, or still clocking one out), every following command frame lands in the middle of data.
+
+S1 does not fit cleanly: a clean `-40` is a successful read that did not find the entry. A directory write that did
+not land (the same event, seen from the read side) would explain it.
+
+## 3 · Hypotheses — labelled, none confirmed
+
+- **H1 — an error-path or teardown exit leaves the card mid-transfer, and nothing re-synchronises it.** *Read
+  side (OPEN): plan §11 already records that `readSector`'s expiry branch quits with `pinh(cs)` and no stop. Write
+  side (OPEN): the CMD25 rejection path in S5, reached in test 8, must end with the `$FD` stop token and a busy
+  wait. Test 11 exists to check exactly that, and has never passed (S6).*
+- **H2 — three cogs entering `send_command` together corrupt the handshake or a shared buffer** (OPEN, weakened). It
+  fits test 8 being the first concurrent call. It does not explain S5 or S7, which are single-cog, or S3's survival
+  across a program reload.
+- **H3 — S8 is a test-side defect, not a driver one** (OPEN). The overrun arm's depth estimate is a *lower bound* by
+  its own comment (`SD_RT_multicog_tests.spin2`, `MC_ARM_STACK_OVERRUN` block), so the overrun can run past the
+  worker stride into the suite's own DAT. The silent observer it produces is the clearest evidence yet that **S50 is
+  what memory corruption looks like here**.
+
+## 4 · The discriminating measurements — container-buildable, cheapest first
+
+1. **multiblock, single cog, no concurrency (S5/S6).** Read the CMD25 rejection path that test 8 drives, and decide by
+   reading whether it leaves the card in receive state. The test already prints the stop mechanism (`stop=`). Then
+   one bench run with `SD_INCLUDE_HEALTH` counters printed in #9-#11's failure branches.
+2. **multicog: read the fixture back on the suite cog alone** between test 4 and test 5 (open, read 28 bytes, compare,
+   close, every status with its value).
+   - **Fails:** H1, with no concurrency involved.
+   - **Passes, and test 8 still fails:** H2.
+   Build multicog with **`SD_INCLUDE_HEALTH`** and print its counters in every worker's open-failure branch.
+   `doctrine-overlay` D6: a failure-path diagnostic is permanent and never gated.
+3. **recovery #8 (S7):** «#209»'s held patch (`.claude/held/209-phase2-on-6cc9a61.patch`) — the NCO-starving hook and
+   the CRC-completing teardown. It lands now that the control arm's job is done.
+4. **The overrun arm (S8):** bound the overrun to the guard long itself, instead of recursing to an estimated depth.
+
+## Revision history
+
+- 2026-10-03 — created after crossing 53's hand-back (`f8c2524`). It supersedes the scratchpad draft written while
+  the bench held crossing 53, which covered the multicog half only.
