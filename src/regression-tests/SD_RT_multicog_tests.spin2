@@ -112,6 +112,13 @@ CON
 ' path, and the characterization instruments must not be measuring it.
 #pragma exportdef SD_INCLUDE_MAILBOX_CHECK
 
+' Bus health counters, so a failing open says what the bus was doing. Crossing 52's
+' test-8 failures (-3, -7, then a card that would not initialise) ran with none of these
+' built, and so carried no evidence about the bus at all. HEALTH is the observe tier a
+' product may ship; its items run outside the timed windows. Printed only on a failure path
+' (reportBusHealth), so a healthy run prints nothing extra.
+#pragma exportdef SD_INCLUDE_HEALTH
+
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
@@ -607,6 +614,7 @@ PRI worker_read_test(worker_id) | handle, bytesRead
         ' E_TIMEOUT collide at -1. worker_result carries the real code now.
         worker_result[worker_id] := sd.error()
         debug("  Worker ", udec_(worker_id), ": openFileRead FAILED, handle=", sdec_(handle), " error=", sdec_(worker_result[worker_id]))
+        reportBusHealth(@"read worker")
         worker_errors[worker_id]++
         worker_status[worker_id] := STATUS_FAIL
         return
@@ -666,11 +674,19 @@ PRI worker_stress_test(worker_id) | iter, handle, bytesRead, expectedLen
         ' Open file
         handle := sd.openFileRead(@testfile1)
         if handle < 0
+            ' The FIRST failure per worker carries its value and the bus counters; ten
+            ' identical lines per worker would bury the one that matters.
+            if worker_errors[worker_id] == 0
+                debug("  Stress worker ", udec_(worker_id), " iter ", udec_(iter), ": openFileRead FAILED, handle=", sdec_(handle), " error=", sdec_(sd.error()))
+                reportBusHealth(@"stress worker")
             worker_errors[worker_id]++
         else
             ' Read into worker's dedicated buffer (NOT stack!)
             bytesRead := sd.readHandle(handle, @worker_buffers[worker_id * 64], expectedLen)
             if bytesRead <> expectedLen
+                if worker_errors[worker_id] == 0
+                    debug("  Stress worker ", udec_(worker_id), " iter ", udec_(iter), ": readHandle returned ", sdec_(bytesRead), " of ", udec_(expectedLen), " error=", sdec_(sd.error()))
+                    reportBusHealth(@"stress worker")
                 worker_errors[worker_id]++
 
             ' Close file
@@ -810,11 +826,14 @@ PRI readFileToBuffer(worker_id, handle) : bytesRead | fileSize, toRead
     bytesRead := sd.readHandle(handle, @worker_buffers[worker_id * 64], toRead)
 
     if bytesRead <> toRead
+        debug("  Worker ", udec_(worker_id), ": readHandle returned ", sdec_(bytesRead), " of ", udec_(toRead), " error=", sdec_(sd.error()))
+        reportBusHealth(@"read worker")
         worker_errors[worker_id]++
 
 
-PRI createTestFiles() : bOk | handle, contentLen
-    ' Create the one fixture the worker cogs actually consume.
+PRI createTestFiles() : bOk | handle, contentLen, written, closed, got
+    ' Create the one fixture the worker cogs actually consume, then READ IT BACK on
+    ' this cog alone before any worker starts.
     '
     ' Only MCOG1.TXT is ever READ: every worker deliberately hammers the same
     ' file (single-file contention is what the stress test measures). MCOG2.TXT
@@ -823,9 +842,21 @@ PRI createTestFiles() : bOk | handle, contentLen
     ' over it. Neither is a fixture, so neither is created -- the cleanup still
     ' deletes all three names to clear residue from older runs.
     '
-    ' @returns bOk - TRUE only when the file was created, fully written, and closed
-    ' @local handle - File handle from createFileNew()
+    ' WHY THE READ-BACK. Crossing 52 failed test 8's very first opens: -40 on the
+    ' control build, -3/-7 on the instrument build, then a card that would not
+    ' initialise. Those were the first card I/O after this fixture's create/write/close
+    ' (DOCs/Analysis/POST-FAULT-CARD-STATE-2026-10-03.md). A single-cog read-back here
+    ' separates the two hypotheses: if THIS read fails, no concurrency is involved; if
+    ' it passes and test 8 still fails, the fault needs concurrent callers. Either way,
+    ' a fixture the suite never verified was never a precondition.
+    '
+    ' @returns bOk - TRUE only when the file was created, fully written, closed, and
+    '                read back intact on this cog
+    ' @local handle - File handle from createFileNew(), then from openFileRead()
     ' @local contentLen - Content length the write must land in full
+    ' @local written - writeHandle()'s return (bytes, or a negative error)
+    ' @local closed - closeFileHandle()'s return
+    ' @local got - readHandle()'s return on the read-back
 
     debug("  Creating test file for worker cogs...")
 
@@ -834,15 +865,43 @@ PRI createTestFiles() : bOk | handle, contentLen
     sd.deleteFile(@testfile2)
     sd.deleteFile(@testfile3)
 
+    contentLen := strsize(@testContent)
     handle := sd.createFileNew(@testfile1)
-    if handle >= 0
-        contentLen := strsize(@testContent)
-        bOk := (sd.writeHandle(handle, @testContent, contentLen) == contentLen)
-        if sd.closeFileHandle(handle) < 0
-            bOk := false
-        debug("    Created: ", zstr_(@testfile1))
-    ifnot bOk
-        debug("    FAILED to create: ", zstr_(@testfile1))
+    if handle < 0
+        debug("    FAILED to create ", zstr_(@testfile1), ": createFileNew=", sdec_(handle), " error=", sdec_(sd.error()))
+        reportBusHealth(@"fixture create")
+    else
+        written := sd.writeHandle(handle, @testContent, contentLen)
+        closed := sd.closeFileHandle(handle)
+        debug("    Created: ", zstr_(@testfile1), " write=", sdec_(written), " of ", udec_(contentLen), " close=", sdec_(closed))
+        if written <> contentLen or closed < 0
+            debug("    FAILED to create ", zstr_(@testfile1), ": error=", sdec_(sd.error()))
+            reportBusHealth(@"fixture write/close")
+        else
+            handle := sd.openFileRead(@testfile1)
+            if handle < 0
+                debug("    READ-BACK (suite cog alone) FAILED: openFileRead=", sdec_(handle), " error=", sdec_(sd.error()))
+                reportBusHealth(@"fixture read-back")
+            else
+                bytefill(@worker_buffers, 0, 64)
+                got := sd.readHandle(handle, @worker_buffers, contentLen)
+                closed := sd.closeFileHandle(handle)
+                bOk := (got == contentLen) and strcomp(@worker_buffers, @testContent) and closed >= 0
+                debug("    READ-BACK (suite cog alone): read=", sdec_(got), " of ", udec_(contentLen), " content=", zstr_(bOk ? @"match" : @"MISMATCH or short"), " close=", sdec_(closed))
+                ifnot bOk
+                    reportBusHealth(@"fixture read-back")
+
+PRI reportBusHealth(pWho) | result_code, r1_resp, data_resp, sector_num
+    ' One line of what the bus was doing, for a failure path only. A failing call's
+    ' error code says THAT it failed; these counters say whether the card stopped
+    ' answering (rxTimeouts), answered wrongly (CRC mismatch/retry), refused a write
+    ' (the last write's R1 and data response, and refusals), or left a busy wait
+    ' unfinished. Callable from any cog: every getter is a DAT read.
+    '
+    ' @param pWho - Which caller is reporting, for the reader of the log
+
+    result_code, r1_resp, data_resp, sector_num := sd.getWriteDiag()
+    debug("    BUS HEALTH (", zstr_(pWho), "): rxTimeouts=", udec_(sd.getRxTimeoutCount()), " crcMismatch=", udec_(sd.getCRCMismatchCount()), " crcRetry=", udec_(sd.getCRCRetryCount()), " lastWrite=", sdec_(result_code), " r1=", uhex_byte_(r1_resp), " dataResp=", uhex_byte_(data_resp), " sector=", udec_(sector_num), " writeRefused=", udec_(sd.debugGetWriteRefusedCount()), " busyTimedOut=", udec_(sd.debugGetLastBusyTimedOut()))
 
 
 PRI cleanupTestFiles()

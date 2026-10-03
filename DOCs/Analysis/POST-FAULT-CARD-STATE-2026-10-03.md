@@ -46,6 +46,34 @@ not land (the same event, seen from the read side) would explain it.
   worker stride into the suite's own DAT. The silent observer it produces is the clearest evidence yet that **S50 is
   what memory corruption looks like here**.
 
+## 3a · S5/S6 NAMED BY READING (2026-10-03, «#211»): the `$FD` is sent before the rejected block's busy period ends
+
+*Traced by reading; the bench confirms or refutes it.*
+
+- **The test-side candidate is ruled out.** Test 8 arms `setTestForceDataResponseAfter(DATA_CRC_ERROR, 3)`. The hook is
+  one-shot (`src/micro_sd_fat32_fs.spin2` `:13292`, `test_force_dresp := -1`), and `clearTestErrors()` disarms it too
+  (`:5492-5493`). Nothing is left armed into test 9.
+- **The driver's path 2** (a data response other than ACCEPTED, `writeSectors` `:12990-12997`) quits the block loop at
+  once, then sends `TOKEN_STOP_TRAN` (`:13058`) **without first waiting for the card to release DataOut**. The
+  success path (`:13000`) and path 3 both wait. The code's own comment at path 3 says *"$FD to busy card is
+  undefined"*.
+- **Spec §7.2.4** (`DOCs/Specs/Part1PhysicalLayer.txt`): the stop is sent *"by sending 'Stop Tran' token instead of
+  'Start Block' token at the beginning of the next block"*. The next block begins after the previous block's busy
+  stream, during which *"a continuous stream of busy tokens will be sent to the host (effectively holding the DataOut
+  line low)"*.
+- **Test 8's injected rejection makes the busy period certain.** The card received block 3 without error, so it is
+  programming it. The driver sees a forged CRC rejection and sends `$FD` into that busy period. The stop is lost, so
+  the card stays in the multi-block receive state, and every later command frame lands in data. #9 gets no result,
+  #10's setup write fails, and #11's first write is refused (`-5`).
+- **It is deterministic**, which matches S6: tests 9-11 have failed in every log since they were added.
+- **What a real rejection does:** the spec does not say whether a card that rejected a block holds busy. Waiting is
+  correct either way. `waitBusyComplete()` returns on the first poll that reads `$FF`, so it costs one byte when the
+  card is idle.
+
+**Fix (stage 2, placed before the next bench visit, which runs multiblock):** path 2 waits for busy before `$FD`. If
+that wait times out, path 2 falls to path 3's recovery (no stop to a busy card). Verify on the bench: multiblock 11/11,
+#8's values unchanged (`written=-4 lastRawSectorCount=2`), and #11 reports `stop=1` (`WS_STOP_FD`).
+
 ## 4 · The discriminating measurements — container-buildable, cheapest first
 
 1. **multiblock, single cog, no concurrency (S5/S6).** Read the CMD25 rejection path that test 8 drives, and decide by
