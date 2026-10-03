@@ -24,6 +24,9 @@
 ''
 '' Discriminator arms (compile-time, off by default):
 ''   -D RC_ARM_SHORT_CLOCK_16   withhold 16 SCK transitions (byte-aligned) instead of 8
+''   -D RC_ARM_SHORT_CLOCK_24   withhold 24 (12 bits: a half-byte left over) -- the phase model's persist case
+''   -D RC_ARM_SHORT_CLOCK_32   withhold 32 (16 bits: whole bytes) -- the phase model's recover case
+''   -D RC_ARM_REMOUNT          after the misaligned read, unmount and mount before the recovery read
 ''   -D RC_ARM_CAPTURE_R1       print the last R1 cmd() saw after the misaligned read and
 ''                              after the read that follows it
 ''
@@ -564,10 +567,24 @@ PRI runTests() | result, handle, handle0, handle1, handle2, bytesRead, bytesRead
     ' carries a bit of R1_FATAL_MASK -- readSector() reports E_IO_ERROR. No E_TIMEOUT is
     ' reachable on this path. (The 2026-09-22 run measured -7 here against the old
     ' E_TIMEOUT expectation -- the value this prediction names.)
+    ' THE PHASE ARMS (crossing 56). Crossings 54/55 measured: 8 withheld transitions (a 4-bit
+    ' slip on the first burst) leave every later R1 misframed; 16 per burst over three CRC
+    ' retries (24 bits, whole bytes) leave them clean and recovery succeeds. The phase model
+    ' says persistence follows (bits slipped) mod 8, not the size of the slip:
+    '   _24 -- 12 bits on the first burst, 4 left over: predicted to PERSIST like _8
+    '   _32 -- 16 bits per burst, whole bytes: predicted to RECOVER like _16
 #ifdef RC_ARM_SHORT_CLOCK_16
     sd.setTestForceShortClock(16)
 #else
+#ifdef RC_ARM_SHORT_CLOCK_24
+    sd.setTestForceShortClock(24)
+#else
+#ifdef RC_ARM_SHORT_CLOCK_32
+    sd.setTestForceShortClock(32)
+#else
     sd.setTestForceShortClock(8)
+#endif
+#endif
 #endif
     result := sd.readSectorRaw(RAW_PROBE_SECTOR, @readBuffer)
 #ifdef RC_ARM_CAPTURE_R1
@@ -575,6 +592,19 @@ PRI runTests() | result, handle, handle0, handle1, handle2, bytesRead, bytesRead
     debug("  RC_ARM_CAPTURE_R1 after ARMED read: status=", sdec_(result), " last cmd=CMD", udec_(cmdR1Op), " R1=", sdec_(cmdR1), " (", uhex_byte_(cmdR1), ")")
 #endif
     utils.evaluateSubValue(result, @"armed: short clock fails the read E_IO_ERROR (predicted from the trace, measured at the next crossing)", sd.E_IO_ERROR)
+
+#ifdef RC_ARM_REMOUNT
+    ' THE REMEDY ARM (crossing 56): does a full re-initialisation realign a half-byte slip?
+    ' Every init clock count is whole bytes (INIT_DUMMY_BYTES, POST_INIT_DUMMY_REPS,
+    ' RECOVERY_FLUSH_CLKS), so if the offset lived in the card's bit counter a re-init could
+    ' not undo it. Crossing 54 suggests it does: the test after this one re-initialises and
+    ' passed. If the read below succeeds, "re-initialise on a misframed R1" is a remedy the
+    ' driver can take; if the mount fails, it is not.
+    result := sd.unmount()
+    debug("  RC_ARM_REMOUNT unmount after the misaligned read: ", sdec_(result))
+    result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    debug("  RC_ARM_REMOUNT mount after the misaligned read: ", sdec_(result))
+#endif
 
     ' LIMB 3 -- the FALSIFICATION. Nothing about a misaligned burst should stop the NEXT
     ' read from succeeding; measured -7 on 2026-09-22, and the discriminator arms above
