@@ -34468,3 +34468,123 @@ UTC = log timestamp (Mac local, MDT) + 6 h.
 - **Card:** RED Lexar `$3354_9024`, seated; last written by 3f; **not reformatted after it**.
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh wait … bench` after the flip.
+
+---
+
+# SESSION 152 — CROSSING 54 (plan items «#211», «#209», «#212», «#208»). ALL 9 RUNS ISSUED. multiblock 10/10 ×2 · real-stall test PASSES (mid-block 0) · overrun arm `guard=BROKEN` + END_SESSION · multicog READ-BACK clean 3 of 3, but 7b's STRESS group fails -3 with BUS HEALTH lines · error_injection's three target groups FAIL and the card would not init after it
+
+**Side: BENCH.** Written before reading any container response. SHA gates at pickup: `src/ diagnostic-tests/` `3079d69`, driver
+`e67c743`, `regression-tests/` `3079d69` — all as briefed; HEAD `365e138`; `src/` clean. DEFAULT build (instrument in). Card: RED
+Lexar `$3354_9024` throughout. `pnut-ts` v1.55.8 · `pnut-term-ts` v1.1.1. UTC = log timestamp (Mac local, MDT) + 6 h.
+
+## 1. Power cycles — two, both asserted by Stephen
+
+- **Cycle 1:** Stephen *"rdy"* (bench clock 02:36:16Z on receipt; a second *"rdy"* arrived while the identify ran, which is stamped
+  **02:56:32Z** — a ~20 min gap the bench did not observe the cause of; same shape as crossing 53's). First program: the identify.
+- **Cycle 2:** Stephen *"rdy"* ~03:14Z, on request, after the reformat following **run 5** failed to init (§3). First program after it:
+  the reformat before run 6.
+
+## 2. Identify
+
+`SD_card_identify_261002-205635.log`: `SN:$3354_9024`. **L2 verbatim: `L2: Class 10, U3, V30, SPI 25 MHz  [P2FMTER]`.** L3/L4/CARD-ID unchanged.
+
+## 3. The runs (every suite preceded by a reformat; one bare call each)
+
+| # | arm | UTC start | first after cycle? | totals / die point | log |
+|---|---|---|---|---|---|
+| 1 | multicog | 02:57:14Z | 1st suite after cycle 1 | **16/16** | `SD_RT_multicog_tests_261002-205717.log` |
+| 2a | multiblock | 02:57:53Z | no | **10/10** (no BAD TEST COUNTS) | `SD_RT_multiblock_tests_261002-205756.log` |
+| 2b | multiblock | 02:58:30Z | no | **10/10** | `SD_RT_multiblock_tests_261002-205833.log` |
+| 3 | recovery | 02:58:58Z | no | **9/10** (#9 fails) | `SD_RT_recovery_tests_261002-205901.log` |
+| 4 | recovery `-D RC_ARM_CAPTURE_R1` | 02:59:40Z | no | **9/10** (#9 fails) | `SD_RT_recovery_tests_261002-205944.log` |
+| 5 | error_injection | 03:00:12Z | no | **39/42**, END_SESSION (37 s) | `SD_RT_error_injection_tests_261002-210049.log` |
+| — | reformat before run 6 | 03:01:04Z | first program after run 5 | ⛔ **FAILED**: `:36 ERROR: Could not initialize SD card!` **0.29 s** after `* Initializing SD card...`, `FORMAT FAILED!` → **the run before it is run 5**. Cycle requested. | `SD_format_card_261002-210106.log` |
+| 6 | multicog `-D MC_ARM_STACK_OVERRUN` | 03:14:57Z | **yes — 1st suite after cycle 2** | **18/19**, END_SESSION | `SD_RT_multicog_tests_261002-211500.log` |
+| 7a | multicog | 03:15:32Z | no | **16/16** | `SD_RT_multicog_tests_261002-211535.log` |
+| 7b | multicog | 03:15:59Z | no | **14/16** (#13, #15) | `SD_RT_multicog_tests_261002-211601.log` |
+
+## 4. The readings, verbatim
+
+**Run 1 (multicog):** `:57 READ-BACK (suite cog alone): read=28 of 28 content=match close=0` · test 8/9 `Worker 0/1/2: read 28 bytes
+OK` · **no `BUS HEALTH` line printed** · `:36 WORKER: phase=idle doneSeq=0 marks=0 rxTimeouts=0 stallSeq=not-built` (t=0 only;
+run < 5 s) · 16/16.
+
+**Runs 2a / 2b (multiblock), identical:** the suite now runs **10** tests (no `SETUP` test, no `BAD TEST COUNTS`); the `$FD` test is
+**#10** (was #11). `#8 [mid-stream] written=-4 lastRawSectorCount=2 ERROR()=-4 errCount=1` pass · `#9 [cmd13-fault] readStatus=-7
+lastRawSectorCount=8 ERROR()=-7 failPath=4 errCount=1` pass · **`#10 [error-stop] written=-4 lastRawSectorCount=2 stop=1 ERROR()=-4
+errCount=1` pass**. 10/10 both.
+
+**Run 3 (recovery):** **#8 `a streamer stall is bounded and the teardown leaves the card between blocks` → pass**, `:93 stall
+teardowns that left the card mid-block (expect 0): 0` (passing sub-checks print no values). **#9 `short-clocked burst fails its
+CRC, and the card is still readable after` → FAIL**: `recovery: a clean read succeeds after the misaligned one Value: -7 (expected 0)`.
+#10 pass. 9/10.
+
+**Run 4 (recovery `RC_ARM_CAPTURE_R1`), the two lines verbatim:**
+- `:98 RC_ARM_CAPTURE_R1 after ARMED read: status=-7 last cmd=CMD17 R1=15 ($0F)`
+- `:99 RC_ARM_CAPTURE_R1 after RECOVERY read: status=-7 last cmd=CMD17 R1=79 ($4F)`
+- same #9 failure (`-7` expected `0`); 9/10.
+
+**Run 5 (error_injection), 39/42 — #1-#39 pass; every failing sub-check in the three groups:**
+- **`Multi-Block Misaligned Read Stops With A Clean CMD12`, #40 → FAIL:** `armed: misaligned first block fails E_CRC_ERROR (predicted
+  from the trace, measured at the next crossing) Value: -7 (expected -4)` · `post-mismatch CMD12 R1 is clean ($00) … Value: 240
+  (expected 0)` · `post-mismatch CMD12 outcome is 0=ok … Value: 2 (expected 0)` · `recovery: a later CMD18 read succeeds again
+  Value: -7 (expected 0)`.
+- **`Multi-Block Streamer Stall Stops With A Clean CMD12`, #41 → FAIL:** **`control: normal 2-sector CMD18 read succeeds Value: -7
+  (expected 0)`** · `post-expiry CMD12 R1 is clean ($00) … Value: 240 (expected 0)` · `post-expiry CMD12 outcome is 0=ok … Value: 2
+  (expected 0)` · `recovery: a later CMD18 read succeeds after the expiry Value: -7 (expected 0)`.
+- **`Multi-Block Misaligned Write Stops With The $FD Token`, #42 → FAIL:** **`control: normal 2-sector CMD25 write succeeds Value: -5
+  (expected 0)`** · `armed: misaligned first block fails E_WRITE_REJECTED (predicted …) Value: -1 (expected -5)` · `post-rejection
+  stop mechanism is WS_STOP_FD (not NONE or CMD12) Value: 0 (expected 1)` · `recovery: a later CMD18 read succeeds again Value: -7
+  (expected 0)` · `recovery: a later CMD25 write succeeds again Value: -1 (expected 0)`.
+- Order fact: #40 ran first of the three; both later groups' **control** operations already failed.
+
+**Run 6 (overrun arm), 18/19, END_SESSION reached:** `:163 * WORKER STACK 2: depth=63 of 128 guard=BROKEN` (0/1 intact) →
+`* Test #19: worker cog stayed inside its stack -> FAIL` (the one fail). `#15 Overrun worker returned normally (the guard, not this
+status, scores the failure)` pass. ⛔ **No `worker_buffers guard` line anywhere** (`grep -i buffer` → none). Observer: t=0 tick only
+(suite ran < 1 s, so a t=5 s tick was never due). READ-BACK `28 of 28 content=match close=0`.
+
+**Run 7a (multicog):** `READ-BACK … read=28 of 28 content=match close=0` · `Worker 0/1/2: read 28 bytes OK` · no BUS HEALTH · 16/16.
+
+**Run 7b (multicog), 14/16:**
+- `:56 Created: MCOG1.TXT write=28 of 28 close=0` · `:57 READ-BACK (suite cog alone): read=28 of 28 content=match close=0`.
+- Test 8/9 **pass**: `Worker 0/1/2: read 28 bytes OK`, `Failed workers … 0`.
+- Test 10 stress: `:106 Stress worker 0 iter 6: openFileRead FAILED, handle=-3 error=-3` · `:107 Stress worker 1 iter 7: … -3` ·
+  `:108 Stress worker 2 iter 6: … -3`, then **every `BUS HEALTH` line**:
+  - `:109 Cog3 BUS HEALTH (stress worker): rxTimeouts=0 crcMismatch=0 crcRetry=0 lastWrite=7 r1=$00 dataResp=$05 sector=38_072 writeRefused=0 busyTimedOut=0`
+  - `:110 Cog4` — identical values
+  - `:111 Cog5` — identical values
+- #11 `Worker 0: 10 iterations, 5 errors` / `1: … 4 errors` / `2: … 5 errors` → **pass** (each had a clean iteration).
+- **#13 FAIL:** `main cog starts at SUCCESS Value: -3 (expected 0)` · `worker cog sees its own error Value: -3 (expected -91)` ·
+  `main cog slot still SUCCESS Value: -3 (expected 0)`.
+- #14 `mailbox desyncs: 0` pass · **#15 FAIL `unmount(): -3 (expected 0)`** · #16 pass. `WORKER STACK 0/1/2: depth=63 guard=intact`.
+
+## 5. Which pre-registered readings FIRED
+
+| run | reading | fired? |
+|---|---|---|
+| 1, 7a | READ-BACK 28/28 match and 16/16 | **YES** — «#208» not reproduced on those runs |
+| 7b | READ-BACK passes, **test 8 fails** (H2) | **NO as written** — READ-BACK passed AND test 8 passed; the failure came at **test 10 (stress)**, with the BUS HEALTH lines above |
+| any | READ-BACK fails (H1) | **NO** — 3 of 3 passed |
+| 2 | 11/11 both, #8 `-4`/`2`, #11 passes | **YES in substance** — 10/10 both (the suite now counts 10), #8 `written=-4 lastRawSectorCount=2`, the `$FD` test (now #10) passes `stop=1` |
+| 3 | real-stall test passes, mid-block count 0 | **YES** (#8 pass, `0`) — but #9 (misaligned) fails `-7` |
+| 5 | the stall group passes | **NO** — #41 fails, and its *control* read already failed `-7` |
+| 5 | a `predicted …` sub-check fails | **YES ×2** — #40 measured `-7` (predicted −4); #42 measured `-1` (predicted −5) |
+| 6 | `guard=BROKEN`, `worker_buffers guard` intact, END_SESSION, observer ticking | **PARTIAL** — `guard=BROKEN` ✅, END_SESSION ✅; **no `worker_buffers guard` line printed**; observer only t=0 (run < 5 s) |
+
+## 6. ANOMALIES — recorded, not decoded
+
+1. **The card would not init after run 5** (error_injection), failing in 0.29 s (crossing 52's post-wedge failure took ~6 s). Run 5
+   itself reached END_SESSION; its last three groups had every operation failing, controls included.
+2. **7b's stress failures all carry `sector=38_072`** — the same sector crossing 52's 1b `WORKER: phase=read-dir sector=38_072` wedge sat on.
+3. In 7b after the stress group, **`error()` reads -3 on the main cog and the worker** (#13), and `unmount()` returns -3.
+4. Run 4's R1 after the recovery read is `$4F`; after the armed read `$0F`.
+5. multiblock now counts 10 tests, not the 11 the sheet's reading names.
+6. ~20 min gap between cycle 1's *"rdy"* and the identify (§1), as in crossing 53.
+7. **Host download false-abort: 0 of 20 downloads** (1 identify + 10 reformats + 9 suites).
+
+## 7. ⛔ STATE LEFT BEHIND
+
+- **Board:** powered; last cycled ~03:14Z (cycle 2). Last program 7b, reached `END_SESSION`.
+- **Card:** RED Lexar `$3354_9024`, seated; last written by 7b (unmount returned -3); **not reformatted after it**.
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh wait … bench` after the flip.
