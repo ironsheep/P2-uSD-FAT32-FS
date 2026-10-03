@@ -18,6 +18,14 @@
 ''   - Remount recovery after errors
 ''   - Handle isolation (error on one handle doesn't corrupt others)
 ''   - Handle reuse after error close
+''   - A genuine streamer stall is bounded and its teardown leaves the card between blocks
+''   - A short-clocked (misaligned) read burst fails its CRC, and the card is still readable
+''   - CMD0 answering $00 is a present card, not an empty socket
+''
+'' Discriminator arms (compile-time, off by default):
+''   -D RC_ARM_SHORT_CLOCK_16   withhold 16 SCK transitions (byte-aligned) instead of 8
+''   -D RC_ARM_CAPTURE_R1       print the last R1 cmd() saw after the misaligned read and
+''                              after the read that follows it
 ''
 '' Depends on: Phase 4 CRC error injection test hooks
 ''
@@ -43,7 +51,7 @@ CON
 #endif
      BUFFER_SIZE = 512
 
-     ' Sector for the raw-read limbs of the bounded-WAITXFI test. Sector 0 is the MBR:
+     ' Sector for the raw-read limbs of the streamer-stall and short-clock tests. Sector 0 is the MBR:
      ' present on every card this suite can run against, readable without a filesystem,
      ' and never written here -- so the test cannot depend on a fixture it also creates.
      RAW_PROBE_SECTOR = 0
@@ -151,7 +159,7 @@ PRI runSuiteBody()
     runTests()
     suite_done := 1
 
-PRI runTests() | result, handle, handle0, handle1, handle2, bytesRead, bytesRead2, crcBaseline, dummyCRC, stallSckIn, stallSckZ, stallMisoZ, cmd12R1, cmd0Tries, cmd0R1s, cmd0Last
+PRI runTests() | result, handle, handle0, handle1, handle2, bytesRead, bytesRead2, crcBaseline, dummyCRC, stallSckIn, stallSckZ, stallMisoZ, cmd12R1, cmd0Tries, cmd0R1s, cmd0Last, cmdR1, cmdR1Op
 '' Main entry point for recovery scenario regression tests
 
     debug(" ")
@@ -473,41 +481,110 @@ PRI runTests() | result, handle, handle0, handle1, handle2, bytesRead, bytesRead
     ' ======================================================================
     ' GROUP: the two 2026-09-04 driver fixes, each proved by its own cause
     ' ======================================================================
-    ' *** THESE TWO TESTS EXIST TO FAIL ON THE UNFIXED DRIVER. ***
+    ' *** THE STALL TEST AND THE CMD0 TEST EXIST TO FAIL ON THE UNFIXED DRIVER. ***
     ' Both arm the CAUSE rather than the symptom, and both carry a disarmed control,
     ' because a discriminator whose negative case has never been measured is a
-    ' discriminator that could be inverted and nobody would know.
+    ' discriminator that could be inverted and nobody would know. The short-clock test
+    ' between them is kept for what it genuinely measures (the CRC-retry path after a
+    ' misaligned burst); its own comment says why it is not the expiry test.
     utils.startTestGroup(@"Bounded WAITXFI and CMD0 presence (2026-09-04 fixes)")
 
     ' ------------------------------------------------------------------
-    ' Test: a streamer that cannot finish returns E_TIMEOUT instead of hanging
+    ' Test: a streamer stall is bounded, and the teardown leaves the card between blocks
     ' ------------------------------------------------------------------
-    ' MECHANISM, not simulation: setTestForceShortClock withholds SCK edges from the
-    ' next burst, so the streamer is asked for 512 bytes and given fewer clocks than
-    ' that needs. It can never raise its finished flag.
+    ' The test the short-clock test below was meant to be. setTestForceStreamerStall()
+    ' starves the streamer's NCO for one burst (TEST_STALL_XFRQ: one rollover takes longer
+    ' than the whole poll bound), so the burst genuinely cannot finish and the
+    ' bounded-WAITXFI expiry path runs. SCK is left alone and delivers every transition, so
+    ' the card still owes only its CRC when the bound fires -- the state a real expiry
+    ' leaves -- and readSector()'s teardown reads that CRC before deselecting.
     '
-    ' ON THE UNFIXED DRIVER THIS TEST DOES NOT FAIL -- IT HANGS THE WORKER COG FOREVER,
-    ' and the suite dies exactly as the bench measured on 2026-09-04: a caller asleep in
-    ' WAITATN, 600 s, twice. A harness timeout is therefore the OLD driver's signature
-    ' and a reported result is the NEW one.
-    utils.startTest(@"streamer that cannot finish times out instead of hanging")
+    ' RUN FIRST IN THE GROUP ON PURPOSE: the short-clock test below leaves an OPEN failure
+    ' (its recovery read measured -7 on 2026-09-22), and this test must not inherit
+    ' whatever state that leaves the card in.
+    '
+    ' ON A DRIVER WITHOUT THE BOUND THIS TEST DOES NOT FAIL -- IT HANGS THE WORKER COG
+    ' FOREVER, as the bench measured on 2026-09-04 (a caller asleep in WAITATN, 600 s,
+    ' twice). A harness timeout is that driver's signature; a reported result is this one's.
+    utils.startTest(@"a streamer stall is bounded and the teardown leaves the card between blocks")
     utils.setCheckCountPerTest(3)
 
-    ' LIMB 1 -- the disarmed control. If this does not pass, the two limbs below say
-    ' nothing: a bound that fires on a healthy burst would also "pass" limb 2.
+    ' LIMB 1 -- the disarmed control: a bound that fired on a healthy burst would also
+    ' "pass" limb 2, so this must pass first.
     result := sd.readSectorRaw(RAW_PROBE_SECTOR, @readBuffer)
     utils.evaluateSubValue(result, @"control: normal raw read succeeds", 0)
 
-    ' LIMB 2 -- armed. The burst cannot complete, so the bound must engage.
-    sd.setTestForceShortClock(8)
+    ' LIMB 2 -- armed. The burst cannot complete, so the bound must engage: E_TIMEOUT,
+    ' after about 0.37 s at 350 MHz.
+    sd.setTestForceStreamerStall()
     result := sd.readSectorRaw(RAW_PROBE_SECTOR, @readBuffer)
-    utils.evaluateSubValue(result, @"armed: short clock yields E_TIMEOUT", sd.E_TIMEOUT)
+    utils.evaluateSubValue(result, @"armed: stalled streamer yields E_TIMEOUT", sd.E_TIMEOUT)
 
-    ' LIMB 3 -- recovery. XSTOP and DIRL tore the streamer and clock pin down inside the
-    ' PASM block; this is what shows they left something USABLE behind. A fix that
-    ' escapes the hang but bricks the bus for every later transfer is not a fix.
+    ' LIMB 3 -- recovery. XSTOP and DIRL tore the streamer and clock pin down, and the
+    ' teardown drained the CRC so the card ended between blocks. A bound that escapes the
+    ' hang but leaves the card mid-block, or the bus unusable, fails HERE.
     result := sd.readSectorRaw(RAW_PROBE_SECTOR, @readBuffer)
-    utils.evaluateSubValue(result, @"recovery: bus still works after the timeout", 0)
+    utils.evaluateSubValue(result, @"recovery: bus and card still work after the stall", 0)
+    debug("  stall teardowns that left the card mid-block (expect 0): ", udec_(sd.getStreamerMidBlockCount()))
+    utils.showSubTestResults()
+
+    ' ------------------------------------------------------------------
+    ' Test: a short-clocked (misaligned) burst fails its CRC, and the card is still readable
+    ' ------------------------------------------------------------------
+    ' *** THIS IS NOT THE STREAMER-EXPIRY TEST, AND IT NEVER WAS. *** It was written as one
+    ' and titled "streamer that cannot finish times out instead of hanging"; the trace in
+    ' task 209 showed it cannot reach the expiry. setTestForceShortClock() withholds SCK
+    ' edges, but the streamer counts bits on its own NCO rollovers, not on SCK edges, so it
+    ' finishes on time and xfi_late is never set. What the withheld edges DO is leave the
+    ' card still owing bits: 8 transitions is 4 bits, so the CRC read after the burst is shifted
+    ' by half a byte, the CRC check fails, and every retry is short-clocked the same way
+    ' (the count is computed once, ahead of the retry loop).
+    '
+    ' So what it measures is real, just different: the CRC-retry path, and how the card
+    ' answers the next command after a misaligned burst. The expiry itself is the test
+    ' above, driven by setTestForceStreamerStall().
+    '
+    ' TWO DISCRIMINATOR ARMS, for the one reading the trace left OPEN -- why the clean
+    ' read that follows was measured failing E_IO_ERROR (2026-09-22 213952):
+    '   -D RC_ARM_SHORT_CLOCK_16  withholds 16 transitions (8 bits, byte-aligned) instead of
+    '                             8. The recovery read passes -> the 4-bit framing drift was
+    '                             the cause; still E_IO_ERROR -> the card is still in its data
+    '                             state, or a leftover data byte is being read as R1.
+    '   -D RC_ARM_CAPTURE_R1      prints the R1 byte cmd() last saw after the armed read and
+    '                             after the recovery read -- the refused CMD17 R1 itself.
+    utils.startTest(@"short-clocked burst fails its CRC, and the card is still readable after")
+    utils.setCheckCountPerTest(3)
+
+    ' LIMB 1 -- the disarmed control. If this does not pass, the two limbs below say nothing.
+    result := sd.readSectorRaw(RAW_PROBE_SECTOR, @readBuffer)
+    utils.evaluateSubValue(result, @"control: normal raw read succeeds", 0)
+
+    ' LIMB 2 -- armed. PREDICTED FROM THE TRACE, MEASURED AT THE NEXT CROSSING: every
+    ' attempt is short, so attempt 1 fails its CRC and retries, and a retry's CMD17 R1
+    ' carries a bit of R1_FATAL_MASK -- readSector() reports E_IO_ERROR. No E_TIMEOUT is
+    ' reachable on this path. (The 2026-09-22 run measured -7 here against the old
+    ' E_TIMEOUT expectation -- the value this prediction names.)
+#ifdef RC_ARM_SHORT_CLOCK_16
+    sd.setTestForceShortClock(16)
+#else
+    sd.setTestForceShortClock(8)
+#endif
+    result := sd.readSectorRaw(RAW_PROBE_SECTOR, @readBuffer)
+#ifdef RC_ARM_CAPTURE_R1
+    cmdR1, cmdR1Op := sd.getCmdLastR1()
+    debug("  RC_ARM_CAPTURE_R1 after ARMED read: status=", sdec_(result), " last cmd=CMD", udec_(cmdR1Op), " R1=", sdec_(cmdR1), " (", uhex_byte_(cmdR1), ")")
+#endif
+    utils.evaluateSubValue(result, @"armed: short clock fails the read E_IO_ERROR (predicted from the trace, measured at the next crossing)", sd.E_IO_ERROR)
+
+    ' LIMB 3 -- the FALSIFICATION. Nothing about a misaligned burst should stop the NEXT
+    ' read from succeeding; measured -7 on 2026-09-22, and the discriminator arms above
+    ' exist to say why. Left expecting success on purpose.
+    result := sd.readSectorRaw(RAW_PROBE_SECTOR, @readBuffer)
+#ifdef RC_ARM_CAPTURE_R1
+    cmdR1, cmdR1Op := sd.getCmdLastR1()
+    debug("  RC_ARM_CAPTURE_R1 after RECOVERY read: status=", sdec_(result), " last cmd=CMD", udec_(cmdR1Op), " R1=", sdec_(cmdR1), " (", uhex_byte_(cmdR1), ")")
+#endif
+    utils.evaluateSubValue(result, @"recovery: a clean read succeeds after the misaligned one", 0)
     utils.showSubTestResults()
 
     ' ------------------------------------------------------------------

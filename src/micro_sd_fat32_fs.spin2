@@ -584,6 +584,29 @@ CON ' card WARNING flags -- things that are WRONG or DEGRADED about this card
   ' It is a LAST RESORT, not a performance knob: reaching it means the streamer stopped.
   XFI_POLL_LIMIT       = 16_000_000
 
+  ' What readSector()'s expiry path found on the SCK smart pin, carried out of the PASM
+  ' block in xfi_late (0 = the burst finished, no expiry). The pin is read with TESTP
+  ' BEFORE the DIRL teardown resets it -- after DIRL its IN flag is gone.
+  XFI_LATE_SCK_SHORT   = 1                                                      ' expiry, and SCK had NOT delivered every WYPIN transition
+  XFI_LATE_SCK_DONE    = 2                                                      ' expiry, and SCK HAD delivered every transition: the card owes only the CRC
+
+  ' The streamer NCO rate setTestForceStreamerStall() substitutes for one read burst.
+  '
+  ' The streamer's bit count decrements on NCO ROLLOVERS (p2kbPasm2Xinit, D[15:0]), never
+  ' on SCK transitions, so the only way to keep a burst from finishing is to starve the
+  ' NCO. The accumulator masks its MSB before each add (p2kbArchNcoTiming), so one
+  ' rollover takes $8000_0000 / xfrq sysclks, and a 4_096-bit burst needs at least 4_095
+  ' full rollover periods after the first.
+  '
+  ' The expiry fires after XFI_POLL_LIMIT passes of 8 sysclks each (see above), so after
+  ' 128_000_000 sysclks. A burst is therefore guaranteed to expire when
+  '     4_095 * $8000_0000 / xfrq  >  128_000_000,  i.e.  xfrq <= 68_702.
+  ' At xfrq = 1 one rollover takes $8000_0000 = 2_147_483_648 sysclks, nearly 17 times the
+  ' whole poll bound, so at most ONE bit can be sampled whatever phase XINIT starts from --
+  ' and that stays true even if a poll pass cost 16 times what it does. The completion
+  ' condition misses by a factor of about 68_700, not by a margin.
+  TEST_STALL_XFRQ      = 1
+
   ' Ceiling on ONE smart-pin byte/long receive, the twin of XFI_POLL_LIMIT above and
   ' counted the same way, in POLL ITERATIONS.
   '
@@ -1656,7 +1679,8 @@ DAT  ' ---- Singleton Control ----
 #ifdef SD_INCLUDE_DEBUG
         diag_cmd_r1_polls                       LONG    0                        ' Bytes polled in last cmd() before R1 arrived (or timeout)
         diag_cmd_last_op                        LONG    0                        ' Op code of last cmd() call (for context)
-        diag_rx_stall_ops                       LONG    0                        ' First FOUR receive stalls, one packed byte each, lowest byte first
+        diag_cmd_last_r1                        LONG    -1                       ' R1 byte the last cmd() call reported, latched after its poll loop exits; -1 = no R1 arrived (timed out) or no command yet
+        diag_rx_stall_ops                       LONG    0                       ' First FOUR receive stalls, one packed byte each, lowest byte first
         diag_cmd_in_flight                      BYTE    RX_OP_NONE, 0[3]         ' (padded to a long: a lone BYTE here shifts every later DAT item by 1 mod 4 in DEBUG builds -- pnut-ts does not auto-align DAT longs) Opcode of the command frame currently in flight, RX_OP_NONE between frames
         diag_rx_calls                           LONG    0                        ' Bounded-primitive calls since initCard began -- the ordinal a stall is stamped with
         diag_rx_stall_seq                       LONG    0                        ' That ordinal for each of the first FOUR stalls, one byte each, lowest byte first
@@ -1675,6 +1699,7 @@ DAT  ' ---- Singleton Control ----
         diag_stall1_sck_in                      LONG    -1                       ' SCK IN flag at first stall: 1 = the 16 transitions completed, 0 = they did not, -1 = not captured
         diag_stall1_sck_z                       LONG    -1                       ' SCK smart-pin Z result at first stall, read with RQPIN (no acknowledge)
         diag_stall1_miso_z                      LONG    -1                       ' MISO smart-pin Z result at first stall, read with RQPIN (no acknowledge)
+        diag_xfi_mid_block                      LONG    0                        ' readSector() streamer expiries whose teardown left the card MID-BLOCK (SCK had not delivered every transition, so nothing was clocked to finish the block)
 #endif
 
 #ifdef SD_INCLUDE_TEST_HOOKS
@@ -1720,14 +1745,23 @@ DAT  ' ---- Singleton Control ----
 #ifdef SD_INCLUDE_MAILBOX_CHECK
         test_force_mailbox_skew                 BYTE    0                        ' Flag: make the worker echo a sequence that is not the one it latched, ONCE (one-shot; self-disarming)
 #endif
-        test_force_fc_fat_sector                LONG    -1
-        ' *** THE DISCRIMINATOR FOR THE BOUNDED WAITXFI. ***
-        ' SCK transitions WITHHELD from the next streamer burst. The streamer is armed to
-        ' move 512 bytes and the clock pin is then told to produce fewer edges than that
-        ' needs, so the streamer can NEVER finish. It reproduces the CAUSE rather than
-        ' simulating the symptom, and it touches nothing in the timeout path -- so a bound
+        test_force_fc_fat_sector                LONG    -1                       ' Force the ABSOLUTE LBA freeClusterChain()'s next mid-walk FAT1/FAT2 sector write targets, substituted right where the write's own sector is computed from the chain-walked cluster (one-shot; -1 = disarmed) -- guard 1, filesystem tier
+        ' SCK transitions WITHHELD from every streamer burst of the next transfer -- each CRC
+        ' retry of a single-block read, each block of a multi-block read or write, because the
+        ' shortened count is computed once, ahead of those loops.
+        ' *** THIS DOES NOT STALL THE STREAMER. *** The streamer's bit count decrements on
+        ' its own NCO rollovers, not on SCK edges, so the burst still finishes on time; what
+        ' is lost is the card's side -- it is clocked fewer bits than the streamer moved, so
+        ' the CRC after the burst is misaligned on the wire and the transfer fails its CRC.
+        ' It exercises the CRC-retry path and the card's framing after a misaligned burst.
+        ' It never reaches the expiry path -- see test_force_streamer_stall for that. One-shot.
+        test_force_short_clock                  LONG    0                        ' Transitions to withhold (0 = disarmed)
+        ' *** THE DISCRIMINATOR FOR THE BOUNDED WAITXFI. *** Substitutes TEST_STALL_XFRQ for
+        ' the streamer NCO rate on the next READ burst, so the streamer genuinely cannot
+        ' finish inside XFI_POLL_LIMIT and the expiry path runs. SCK is left untouched and
+        ' delivers every transition. Touches nothing in the timeout path itself, so a bound
         ' that is inverted, dead, or never read still fails the test. One-shot.
-        test_force_short_clock                  LONG    0                        ' 0 = disarmed                       ' Force the ABSOLUTE LBA freeClusterChain()'s next mid-walk FAT1/FAT2 sector write targets, substituted right where the write's own sector is computed from the chain-walked cluster (one-shot; -1 = disarmed) -- guard 1, filesystem tier
+        test_force_streamer_stall               LONG    0                        ' Flag: stall the next read burst's streamer NCO (0 = disarmed)
 #endif
 
         ' BUFFERS (must be in DAT for worker cog access)
@@ -3969,6 +4003,35 @@ PUB getCmdR1Diag() : r1_ms, polls, op
   polls := diag_cmd_r1_polls
   op    := diag_cmd_last_op
 
+PUB getCmdLastR1() : r1, op
+'' Get the R1 byte the last cmd() call reported, and which command it was for.
+''
+'' Latched once per command, after the R1 poll loop has exited, so it is the byte the
+'' caller's R1 checks acted on -- a refused command's refusal included. A forged R1 from
+'' setTestForceR1() is reported as the value cmd() returned, exactly as a caller saw it.
+''
+'' @returns r1 - The R1 byte (0..$7F from a card; a forged one is whatever was forged),
+''               or -1 if no R1 arrived (the poll timed out) or no command has run yet.
+''               Never 0 for "nothing": 0 is a clean R1.
+'' @returns op - CMD opcode of that call (same field getCmdR1Diag() reports)
+
+  r1 := diag_cmd_last_r1
+  op := diag_cmd_last_op
+
+PUB getStreamerMidBlockCount() : count
+'' Count readSector() streamer expiries whose teardown left the card MID-BLOCK.
+''
+'' On an expiry the teardown asks the SCK smart pin whether it delivered every transition.
+'' If it did, the card has sent the whole data block and still owes only its 16-bit CRC,
+'' which the teardown reads before deselecting -- the card ends between blocks and this
+'' count does not move. If it did NOT, the teardown clocks nothing (it cannot know how many
+'' bits the card still owes), deselects, and counts one here: the card may be left
+'' mid-block, and the next command can meet leftover data.
+''
+'' @returns count - Such expiries since the driver image loaded (never reset)
+
+  count := diag_xfi_mid_block
+
 #endif
 #ifdef SD_INCLUDE_HEALTH
 PUB getCommandCRCProbe() : code
@@ -5217,29 +5280,66 @@ PUB debugForceCMD13Response(r1Value, statusValue, count)
 
 
 PUB setTestForceShortClock(transitions)
-'' TEST HOOK: withhold `transitions` SCK edges from the next streamer burst.
+'' TEST HOOK: withhold `transitions` SCK edges from every streamer burst of the next
+'' sector transfer, so the burst's last bits are never clocked to the card.
 ''
-'' *** THIS PROVES THE BOUNDED WAITXFI BY REPRODUCING ITS CAUSE. ***
-'' The streamer is armed to move 512 bytes; the SCK smart pin is then told to produce
-'' FEWER edges than that needs, so the streamer runs out of clocks and never raises its
-'' finished flag. That is the real mechanism behind the wedge measured on 2026-09-04 --
-'' a caller asleep in WAITATN on CMD_MOUNT for 600 s, on two separate runs -- rather than
-'' a simulation of its symptom.
+'' *** THIS DOES NOT STALL THE STREAMER, AND IT NEVER REACHES THE STREAMER-EXPIRY PATH. ***
+'' The streamer counts its bits on its own NCO rollovers, not on SCK edges, so it still
+'' samples (or drives) all 4_096 bits and finishes on time. What the missing edges take
+'' away is the CARD's side: the card is clocked `transitions`/2 fewer bits than the
+'' streamer moved, so it is that many data bits behind when the burst ends, and the
+'' CRC bytes that follow are shifted by that amount on the wire. For 8 transitions the
+'' shift is 4 bits -- half a byte -- and the card is left misaligned against the byte
+'' framing for the rest of the transaction.
 ''
-'' Nothing in this hook touches the timeout logic itself, so a bound that is inverted,
-'' dead, or never read by the Spin2 above still fails the test.
+'' What that exercises, by direction:
+''  - single-block read: the CRC check fails, the read retries, and every retry is short
+''    too (the count is computed once, ahead of the retry loop). It exercises the
+''    CRC-retry path and how the card answers the next command after a misaligned burst.
+''  - multi-block read: with data-CRC validation on, the first block fails its CRC and
+''    the stream stops there (path 7, E_CRC_ERROR).
+''  - writes: the card receives misaligned data and CRC; what it answers depends on
+''    whether it is checking data CRC, and the response token is read through the same
+''    misalignment.
 ''
-'' BEFORE the fix this call would HANG THE WORKER COG FOREVER, and with it every caller.
-'' AFTER it, the burst is abandoned inside XFI_POLL_LIMIT, the streamer is XSTOPped, the
-'' clock pin is reset with DIRL, and the caller is told E_TIMEOUT.
+'' For a streamer that genuinely cannot finish -- the bounded-WAITXFI expiry -- use
+'' setTestForceStreamerStall().
 ''
-'' One-shot: it disarms itself as it fires, so a suite can arm it, observe the timeout,
-'' and then immediately prove the bus still works -- which is the limb that shows the
-'' teardown left something usable behind.
+'' One-shot: the transfer that consumes it disarms it.
 ''
-'' @param transitions - edges to withhold; any value >= 1 starves the burst. 0 disarms.
+'' @param transitions - SCK edges to withhold from each burst (2 per bit). 0 disarms.
 
   test_force_short_clock := (transitions > 0) ? transitions : 0
+
+PUB setTestForceStreamerStall()
+'' TEST HOOK: make the next single- or multi-block READ burst's streamer genuinely unable
+'' to finish, so the bounded-WAITXFI expiry path runs.
+''
+'' *** THIS REPRODUCES THE EXPIRY, WHICH setTestForceShortClock() NEVER DID. *** The
+'' streamer's bit count decrements on NCO rollovers (p2kbPasm2Xinit), so the one way to
+'' keep a burst from finishing is to starve the NCO. The consuming read substitutes
+'' TEST_STALL_XFRQ for its computed rate, at which one rollover takes longer than the whole
+'' XFI_POLL_LIMIT window: the streamer samples at most one bit, never finishes, and the
+'' poll loop expires. The CON carries the arithmetic.
+''
+'' SCK is NOT touched. The clock pin is given every one of its 8_192 transitions and
+'' delivers them in microseconds, so by the time the poll bound expires the card has been
+'' clocked through the whole data block and still owes only its 16-bit CRC -- which is the
+'' state a real expiry leaves, and the state readSector()'s teardown is built to finish.
+''
+'' Nothing here touches the timeout logic itself, so a bound that is inverted, dead, or
+'' never read still fails the test. What a caller sees:
+''  - readSectorRaw(): E_TIMEOUT, after about XFI_POLL_LIMIT * 8 sysclks (0.37 s at
+''    350 MHz), and the card left between blocks so the next read succeeds.
+''  - readSectorsRaw(): the stream stops at the first block with CS still low, the
+''    multi-block stop sequence runs, and the call fails E_IO_ERROR with a count of 0 (the
+''    dispatch's short-count catch-all: an expiry records no failure path of its own).
+'' Writes do not consume it.
+''
+'' One-shot: the read that consumes it disarms it, so a suite can arm it, observe the
+'' timeout, and immediately prove the bus still works.
+
+  test_force_streamer_stall := 1
 
 PUB setTestForceRegisterCrcError(count)
 '' Corrupt the CRC received with the next `count` register reads - CSD (CMD9),
@@ -5510,6 +5610,7 @@ PUB clearTestErrors()
 #endif
   test_force_fc_fat_sector := -1
   test_force_short_clock := 0
+  test_force_streamer_stall := 0
 
 #endif                                                  ' SD_INCLUDE_TEST_HOOKS (fault injection)
 
@@ -11493,6 +11594,14 @@ PRI cmdWithCRC(op, parm, crc_byte) : response | timeout, timed_out, r1_start_ms,
         timed_out := true
         cmd_r1_ms := -1                                                        '  marker for timeout
         quit
+#ifdef SD_INCLUDE_DEBUG
+  ' The R1 this call is about to act on, latched HERE: after the poll loop has exited (or
+  ' the forge supplied it), and before the CMD8/CMD58 tail can widen `response` to 32 bits.
+  ' Nothing is timed at this point -- every byte of SPI is clocked by us, so the card waits
+  ' on our next clock, and no streamer window is open. A timeout records -1, never the 0
+  ' `response` holds, because 0 is a clean R1.
+  diag_cmd_last_r1 := timed_out ? -1 : response
+#endif
   if NOT timed_out
     if op == CMD8 OR op == CMD58                                                    '  read 32-bit reply for cmd8 and cmd58
       ' *** DO NOT CLOCK A TAIL THE CARD NEVER SENT. *** Spec 7.3.2: "Multiple bytes
@@ -11625,12 +11734,17 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
     clk_count := SECTOR_SIZE * 8 * 2                                            ' 8192 clock transitions
 #ifdef SD_INCLUDE_TEST_HOOKS
     if test_force_short_clock > 0
-      clk_count -= test_force_short_clock                                       '  starve the streamer: it can never finish
+      clk_count -= test_force_short_clock                                       '  withhold SCK edges from EVERY attempt: the streamer still finishes on its NCO, the card still owes bits, and the CRC read is misaligned
       test_force_short_clock := 0                                               '  one-shot
 #endif
     xfrq := $4000_0000 / spi_period                                             ' One sample per full clock period
     if ($4000_0000 // spi_period) == 0                                          ' Exact division (power-of-2 hp)?
       xfrq -= 1                                                                 ' Match write-path NCO fix: ensure 1-cycle late rollover
+#ifdef SD_INCLUDE_TEST_HOOKS
+    if test_force_streamer_stall
+      xfrq := TEST_STALL_XFRQ                                                   '  starve the NCO: this burst cannot finish inside XFI_POLL_LIMIT, so the expiry path runs
+      test_force_streamer_stall := 0                                            '  one-shot -- and the expiry quits without retrying, so at most one burst is stalled
+#endif
     init_phase := $4000_0000                                                    ' Sample mid-bit for stability
     align_delay := effectiveAlignDelay()                                        ' Phase 3: tunable streamer phase (hp=4 rule inside)
 
@@ -11789,10 +11903,17 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
       .xfiwA  POLLXFI                         wc  '  C = streamer finished
         if_c    JMP       #.xfidA
               DJNZ      xfi_wait, #.xfiwA                '  bounded by COUNT: no GETCT, no wrap, no CT resource
+              '  *** READ THE CLOCK PIN BEFORE ANYTHING DESTROYS IT. *** Its IN flag rises when all
+              '  WYPIN transitions are delivered (p2kbArchSmartPin00101TransitionOutput), and the DIRL
+              '  below resets it to 0. FLTL at the top of this block reset it too, so what C holds
+              '  here is THIS burst's clock and nothing inherited. The Spin2 teardown below decides
+              '  whether the card may be clocked on from this one reading.
+              TESTP     _sck                        wc  '  C = 1: SCK delivered every transition
               XSTOP                                         '  abort the streamer -- never leave it half-run
               DIRL      _sck                                '  stop and RESET the clock smart pin
               DRVL      _sck                                '  ...and RE-ENABLE it, Y=0: the byte transfers that follow issue only WYPIN and never set SCK's DIR
-              MOV       xfi_late, #1                        '  read by Spin2 below
+              MOV       xfi_late, #XFI_LATE_SCK_SHORT       '  read by Spin2 below
+        if_c  MOV       xfi_late, #XFI_LATE_SCK_DONE        '  ...upgraded when the clock pin finished
       .xfidA
       END
 
@@ -11807,12 +11928,40 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
       ' TIMING WINDOW CLOSES HERE.
 
       ' *** A BOUNDED WAIT THAT NOBODY READS IS STILL A HANG, JUST A QUIETER ONE. ***
-      ' The streamer did not finish inside XFI_TIMEOUT_CLKS. The PASM block has torn it down
+      ' The streamer did not finish inside XFI_POLL_LIMIT. The PASM block has torn it down
       ' and re-enabled SCK, and MISO's receiver is restored above, so the bus is left usable;
-      ' what is left is to make sure the caller is TOLD rather than handed a buffer that was
-      ' never filled.
+      ' what is left is to leave the CARD in a known place and make sure the caller is TOLD
+      ' rather than handed a buffer that was never filled.
       if xfi_late
-        DEBUG[CH_RECOVER]("  [readSector] STREAMER TIMEOUT -- burst did not complete, torn down")
+        DEBUG[CH_RECOVER]("  [readSector] STREAMER TIMEOUT -- burst did not complete, torn down, xfi_late=", udec_(xfi_late), " (2 = SCK finished, CRC drained)")
+        ' *** FINISH THE CARD'S TRANSACTION IF, AND ONLY IF, THE CLOCK PIN SAYS WE CAN. ***
+        ' Spec 7.2.3: a single-block read's data block is the data plus a 16-bit CRC, and
+        ' 7.2 counts bytes from the assertion of CS. So once SCK has delivered every
+        ' transition WYPIN asked for -- which the PASM block measured with TESTP before its
+        ' DIRL reset the pin -- the card has sent the whole 512-byte block and still owes
+        ' exactly its CRC. (WYPIN asks for all 8_192 unless setTestForceShortClock() is armed
+        ' on the same read; that hook never reaches this branch on its own.) Reading those
+        ' two bytes with CS still low is the transaction's own remainder, bounded at 2
+        ' bytes, and it leaves the card between blocks, where the next CMD17 finds it. The
+        ' CRC is kept in crc_recv like any other: it is the one part of this block that did
+        ' arrive. No CMD12: spec 7.3.1.3, Table 7-3, defines STOP_TRANSMISSION for Multiple
+        ' Block Read only.
+        '
+        ' In a real expiry this is the expected branch -- XFI_POLL_LIMIT is thousands of
+        ' times longer than any burst's clocking -- but it is TAKEN ON A MEASUREMENT, not on
+        ' that expectation: "the card is between blocks" is a claim, and it is only as good
+        ' as the reading behind it. If the clock pin did NOT finish, how many bits the card
+        ' still owes is unknown, so nothing is clocked: guessing a count would plant a
+        ' misaligned byte stream that a later command would meet. Deselect as before, and
+        ' COUNT it (getStreamerMidBlockCount) -- a teardown that could not finish must say
+        ' so rather than look identical to one that did.
+        if xfi_late == XFI_LATE_SCK_DONE
+          crc_recv := sp_transfer_8($FF) << 8                 '  the CRC's high byte, exactly as the success path reads it
+          crc_recv |= sp_transfer_8($FF)                      '  ...and its low byte: the block is complete on the card's side
+#ifdef SD_INCLUDE_DEBUG
+        else
+          diag_xfi_mid_block++                                '  the card may be mid-block: nothing was clocked to finish it
+#endif
         pinh(cs)                                              '  deselect: the transfer is abandoned
         ' NOT retried. The CRC retry loop exists for a DATA error, where a re-read can
         ' plausibly succeed. A streamer that never finished is a hardware-level
@@ -11959,12 +12108,17 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
     clk_count := SECTOR_SIZE * 8 * 2                                            ' 8192 clock transitions
 #ifdef SD_INCLUDE_TEST_HOOKS
     if test_force_short_clock > 0
-      clk_count -= test_force_short_clock                                       '  starve the streamer: it can never finish
+      clk_count -= test_force_short_clock                                       '  withhold SCK edges from EVERY block's burst: the streamer still finishes on its NCO, the card still owes bits, and the CRC read is misaligned
       test_force_short_clock := 0                                               '  one-shot
 #endif
     xfrq := $4000_0000 / spi_period                                             ' One sample per full clock period
     if ($4000_0000 // spi_period) == 0                                          ' Exact division (power-of-2 hp)?
       xfrq -= 1                                                                 ' Match write-path NCO fix: ensure 1-cycle late rollover
+#ifdef SD_INCLUDE_TEST_HOOKS
+    if test_force_streamer_stall
+      xfrq := TEST_STALL_XFRQ                                                   '  starve the NCO: the first block's burst cannot finish inside XFI_POLL_LIMIT, so the expiry path runs
+      test_force_streamer_stall := 0                                            '  one-shot -- and the expiry quits the run, so no later block is stalled
+#endif
     init_phase := $4000_0000                                                    ' Sample mid-bit for stability
     align_delay := effectiveAlignDelay()                                        ' Phase 3: tunable streamer phase (hp=4 rule inside)
 
@@ -12462,7 +12616,7 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
     clk_count := SECTOR_SIZE * 8 * 2                                            ' 8192 clock transitions
 #ifdef SD_INCLUDE_TEST_HOOKS
     if test_force_short_clock > 0
-      clk_count -= test_force_short_clock                                       '  starve the streamer: it can never finish
+      clk_count -= test_force_short_clock                                       '  withhold SCK edges: the streamer still finishes on its NCO, the card receives fewer data bits than were driven, and the CRC after it arrives misaligned
       test_force_short_clock := 0                                               '  one-shot
 #endif
     tx_pad := effectiveTxAlignDelay()                                           '  hp-aware; floor 2 applied inside
@@ -12881,7 +13035,7 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
     clk_count := SECTOR_SIZE * 8 * 2                                            ' 8192 clock transitions
 #ifdef SD_INCLUDE_TEST_HOOKS
     if test_force_short_clock > 0
-      clk_count -= test_force_short_clock                                       '  starve the streamer: it can never finish
+      clk_count -= test_force_short_clock                                       '  withhold SCK edges from EVERY block's burst: the streamer still finishes on its NCO, the card receives fewer data bits than were driven, and the CRC after it arrives misaligned
       test_force_short_clock := 0                                               '  one-shot
 #endif
     xfrq := $4000_0000 / spi_period                                             ' One output per full clock period
