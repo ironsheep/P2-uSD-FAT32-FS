@@ -27,11 +27,12 @@ CON
 '     REAP paths, not a real desync. The suite still reaches END_SESSION.
 '
 '   MC_ARM_STACK_OVERRUN (error) -- adds one new group that launches a dedicated worker
-'     (the LAST slot, NUM_WORKER_COGS-1) which recurses past its own 128-long stack on
-'     purpose, then returns normally. reportWorkerStacks() (isp_rt_utilities.spin2) is what
-'     scores it: look for "* WORKER STACK 2: ... guard=BROKEN" and the two sub-tests it
-'     fails ("worker cog stayed inside its stack" / "worker stack watermark within bounds").
-'     See worker_deep_recurse()'s header for the recursion-depth arithmetic.
+'     (the LAST slot, NUM_WORKER_COGS-1) which overruns its own 128-long stack by exactly
+'     one long, its guard, then returns normally. reportWorkerStacks() (isp_rt_utilities.spin2)
+'     is what scores it: look for "* WORKER STACK 2: ... guard=BROKEN" and the ONE test it
+'     fails for a broken guard, "worker cog stayed inside its stack" (the watermark check is
+'     its elseif, so it is not reached). See worker_stack_overrun_test() for why the overrun
+'     is exact.
 '
 '   MC_NO_WORKER_DEBUG (task #208) -- the debug-cog mask below. Separates the debug
 '     interrupt from the driver as a cause of the three-cog wedge in the stress group.
@@ -497,18 +498,17 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors
     ' ERROR ARM: proves the per-worker guard (isp_rt_utilities.reportWorkerStacks, called
     ' once at the very end of go()) catches and SCORES a worker that overruns its own
     ' stack, and that nothing else in the suite's memory is disturbed by it. Look for
-    ' "* WORKER STACK 2: ... guard=BROKEN" in the log, plus the two sub-tests
-    ' reportWorkerStacks() fails for it ("worker cog stayed inside its stack" /
-    ' "worker stack watermark within bounds"). See worker_deep_recurse's CON header
-    ' (above, in the WORKER COG METHODS section) for the recursion-depth arithmetic.
+    ' "* WORKER STACK 2: ... guard=BROKEN" in the log, plus the one test
+    ' reportWorkerStacks() fails for it ("worker cog stayed inside its stack"). The overrun
+    ' is exactly the guard long; see worker_stack_overrun_test() for why it is not a
+    ' recursion any more.
     '
     ' "No other suite memory is touched" is checked the same way every OTHER group in
     ' this file already checks it: the utils.checkGuard(@worker_buffers_guard, ...) call
     ' below (same idiom as lines checking the same guard after the Singleton/Concurrent
     ' Read/Stress groups above), plus reportWorkerStacks()'s OWN guard read for workers 0
     ' and 1 at the end of go() -- their guards must still read "intact" since this arm's
-    ' overrun is bounded to worker 2's own guard and worker_buffers, never another
-    ' worker's stack (see the arithmetic comment for why).
+    ' overrun is exactly worker 2's own guard long and nothing else.
     utils.startTestGroup(@"Stack Overrun (error arm, test-only)")
 
     utils.startTest(@"Launch worker for deliberate stack overrun")
@@ -700,50 +700,30 @@ PRI worker_stress_test(worker_id) | iter, handle, bytesRead, expectedLen
         worker_status[worker_id] := STATUS_FAIL
 
 #ifdef MC_ARM_STACK_OVERRUN
-CON { MC_ARM_STACK_OVERRUN depth }
-' ARITHMETIC, cited against p2kbSpin2MethodDefinition's "stack_usage" note (each call
-' consumes stack space for its return address, parameters, and local variables; stack
-' lives in hub RAM): worker_deep_recurse's frame is 1 return address + 1 parameter
-' (level) + 6 named locals (pad0..pad5) = 8 longs/call. This is a lower-bound estimate --
-' the 6 named locals cannot stay in the 16 register-mapped slots once recursion forces the
-' interpreter to keep one live copy per activation, so the true cost can only be this or
-' higher, never lower. STACK_SIZE is 128 longs; 128 / 8 = 16 calls exactly fill the stack
-' without reaching the guard. MC_ARM_DEPTH = 17 calls therefore uses ~136 longs: 8 longs
-' past the last usable long (index 127), i.e. 7 longs past the guard long itself (index
-' 128) -- inside the task's "<8 longs past the guard" bound. The worker below runs on the
-' LAST slot (NUM_WORKER_COGS-1), so what follows its guard is worker_buffers (48 spare
-' longs before worker_buffers' OWN 16-byte guard), not another worker's stack -- even if
-' the true per-call cost turns out several longs higher than this estimate, the overrun
-' still cannot reach worker_buffers_guard or any other worker's memory.
-    MC_ARM_DEPTH = 17
-
-PRI worker_deep_recurse(level) | pad0, pad1, pad2, pad3, pad4, pad5
-    ' ERROR ARM: recurse MC_ARM_DEPTH levels deep on purpose, then return normally. Holds
-    ' no pin, no lock, makes no driver call -- the only thing under test is whether this
-    ' cog's OWN guard long (the stride's last long, see isp_rt_utilities.prepWorkerStacks)
-    ' catches the overrun. Touch every local so the compiler cannot elide the frame.
-    pad0 := level
-    pad1 := level
-    pad2 := level
-    pad3 := level
-    pad4 := level
-    pad5 := level
-    if level > 0
-        worker_deep_recurse(level - 1)
-    worker_result[NUM_WORKER_COGS - 1] := pad0 + pad1 + pad2 + pad3 + pad4 + pad5
-
-PRI worker_stack_overrun_test(worker_id)
-    ' Worker cog: deliberately overrun its own stack, then return normally. The guard
-    ' violation is scored by reportWorkerStacks() in go() -- not here -- so this worker
-    ' reports STATUS_PASS: the point being tested is that the GUARD catches what this
-    ' worker's own status word does not.
+PRI worker_stack_overrun_test(worker_id) | pGuard
+    ' Worker cog: overrun its own stack by EXACTLY ONE LONG -- the guard long that follows
+    ' it -- then return normally. The guard violation is scored by reportWorkerStacks() in
+    ' go(), not here, so this worker reports STATUS_PASS: the point being tested is that the
+    ' GUARD catches what this worker's own status word does not.
+    '
+    ' *** WHY AN EXACT WRITE AND NOT A RECURSION (2026-10-03, task 212). *** This arm used to
+    ' recurse 17 deep on a frame size its own comment called a LOWER BOUND (8 longs/call).
+    ' At that bound it would end 7 longs past the guard; at any larger true frame it runs on
+    ' through worker_buffers, its guard and launched_cogs, into the suite's own state.
+    ' Crossing 53 run 3e measured that: the observer went silent after t=0 and no guard line
+    ' ever printed, so the arm corrupted the instrument meant to score it. The guard detects
+    ' one changed long as surely as a hundred, so the overrun is now the one long it watches.
+    ' Nothing outside this worker's own stride is touched.
     '
     ' @param worker_id - Worker cog identifier (always NUM_WORKER_COGS-1 for this arm)
+    ' @local pGuard - Address of this worker's guard long: the long right after its stack
 
     ' Wait for barrier
     repeat until sync_barrier <> 0
 
-    worker_deep_recurse(MC_ARM_DEPTH)
+    pGuard := utils.workerStack(@worker_stacks, worker_id, STACK_SIZE) + STACK_SIZE * 4
+    LONG[pGuard] := !LONG[pGuard]                                               ' the first long past the stack, and only that one
+    worker_result[worker_id] := pGuard
     worker_status[worker_id] := STATUS_PASS
 #endif
 
