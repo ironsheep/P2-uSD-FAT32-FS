@@ -231,19 +231,25 @@ Questions, never predictions: an agent who knows what is expected explores towar
 it. `dual-agent-handoff` §5b's exploration derives from this list; measuring the CONTROL or
 NEGATIVE limb of anything here is a deepening, not a new question.
 
-1. **Is crossing 50's collapse caused by the worker-phase instrument, or did the rig change
-   after crossing 49?** («#208»; `DOCs/Analysis/CROSSING-50-REGRESSION-CONTROL-2026-10-02.md`)
-2. **If the instrument — which part of it:** the worker's writes, the observer's line, or what
-   is left when both are off?
-3. **At the multicog test-10 wedge, has the worker stopped, or did it answer a caller that never
-   woke?** («#208»)
+1. ~~Is crossing 50's collapse caused by the instrument, or did the rig change?~~ **Not reproduced
+   in crossing 52** (0 of 4: two control, two instrument runs). Between crossings 50 and 52 the host's
+   `pnut-term-ts` went 1.0.10 → 1.1.1 and the Lexar's identify L2 line returned to normal. Neither is
+   claimed as the cause.
+2. ~~Which part of the instrument?~~ Moot unless 1 reproduces.
+3. **At the multicog test-10 wedge, has the worker stopped?** *Crossing 52 1b: NO.* `marks` climbed
+   69 → 85 → 105 and the waiting seq advanced 16 → 20 → 25. Every open sat in `read-dir` on sector
+   38_072, the root directory's first sector. The worker is serving commands at about 1 per second,
+   each stuck on the root read. **Open now: why the root read fails (`-3`/`-7`) from test 8 on, why the
+   card then will not init until a power cycle, and why the control's test 8 got a clean `-40`
+   instead.** («#208»)
 4. **Does a single-block read expiry leave the card between blocks** once the teardown reads
    the CRC the card still owes? («#209» — needs the NCO-starving hook, not the short-clock one)
 5. **Does the cluster-boundary content failure recur** (write_integrity #10/#11, N·cluster+1)?
    Not reproduced 3 of 3 on `72eab45`. («#207»)
-6. **Does the Lexar `$3354_9024`'s changed identify line** (`Class 10, U3, V30, SPI 25 MHz` →
-   `Class 7, U0, V0, SPI 0 MHz`, first seen after crossing 49's hung run) **describe the card,
-   or the read of it?**
+6. **Does the Lexar `$3354_9024`'s changed identify line describe the card, or the read of it?**
+   It read `Class 7, U0, V0, SPI 0 MHz` after crossing 49's hung run, then back to `Class 10, U3,
+   V30, SPI 25 MHz` at crossing 52's first identify after a power cycle. So the bad reading tracks
+   the state a hung run leaves behind, not the card.
 
 *Parked, not this sprint:* the MISO presence-detection questions (empty-socket MISO level, the
 15K pull-up at DIR=0, `flush_extra`'s separation, configuration order) — full text at `69d4f9c`
@@ -374,77 +380,40 @@ run observed is in `SOCKET-SHMOO-RUN-NOTES.md`.
 | 9954 | BENCH RUN ORDER — 2026-09-23, CROSSING 49. SPENT — RAN as session 151 (4788b06): stopped at run 8 by its own rule. write_integrity 13/13 ×3 («#207» non-repro… |
 | 10075 | BENCH RUN ORDER — 2026-09-23, CROSSING 50. SPENT — RAN as session 151 (e309a62): 10 of 15 runs die early on 6cc9a61 — every multicog build (7/7, worker-debug… |
 | 10182 | BENCH RUN ORDER — 2026-09-23, CROSSING 51. **SUPERSEDED 2026-10-02 — NEVER FLIPPED, NEVER RAN.** Its bisect had no control arm; replaced, on Stephen's ruling, by a combined crossing with `-D NO_PHASE_INSTRUMENT` as the control (`69d4f9c`, `DOCs/Analysis/CROSSING-50-REGRESSION-CONTROL-2026-10-02.md`). |
+| — | BENCH RUN ORDER — 2026-10-02, CROSSING 52 (at `44d7de2`). SPENT — RAN as session 152 (`6527639`): step 1 only. No run was S50, so crossing 50's collapse was not reproduced in 4 runs (2 control, 2 instrument). 1a control 14/16 (`-40` ×3 at test 8); 1b instrument wedged at test 10 with every open stuck reading the root-dir sector 38_072, after which the card would not initialise until a power cycle; 1c/1d both 16/16. The bench scored 1a *other* and handed back. ⛔ That was the brief's defect, not the bench's: S49's "observer keeps ticking" cannot be seen on a run under 5 s. Read correctly, the branch was N, and step 3 is re-issued as crossing 53. |
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-10-02, CROSSING 52. *** THIS IS THE ORDER ***
+# ⭐ BENCH RUN ORDER — 2026-10-03, CROSSING 53. *** THIS IS THE ORDER ***
 
-**PLAN ITEM:** «#208» — plan §10: is crossing 50's collapse the worker-phase instrument or the rig, then the runs crossing 49 never reached.
+**PLAN ITEM:** «#197», «#198», «#200» — plan §4.2/§5/§6.3: the normal, edge and error readings crossing 49 never reached, on the control build. (Crossing 52's step 3, re-issued unchanged.)
 
-**ROOT CAUSE:** DOCs/Analysis/CROSSING-50-REGRESSION-CONTROL-2026-10-02.md §5 — **not named; this crossing is a DISCRIMINATION
-with a named product: which of three readings §5 pre-registers.** Container measurement ruled out the debug-data cap and
-«#167»'s power-cycle effect, and found that crossing 51 (superseded, never run) had no control arm. This crossing has one:
-`-D NO_PHASE_INSTRUMENT` builds **byte-for-byte what crossing 49 ran** (md5-verified for every binary below).
+**ROOT CAUSE:** n/a -- measurement run, product is the six pre-registered readings below (totals, the WORKER STACK lines, the guard verdict of the overrun arm, the four lines of the timeout arm), each on a binary md5-identical to its pre-instrument build
 
 **SHA to run:** all three of `git log --oneline -1 -- src/ diagnostic-tests/`, `git log --oneline -1 -- src/micro_sd_fat32_fs.spin2`
 and `git log --oneline -1 -- src/regression-tests/` must print **`69d4f9c`**. Anything else: stop, hand back without running.
 
 **BUILD:** the harness's ordinary suite build, plus the `-D` symbols exactly as written per run. ⛔ No `--stack-report`.
 
-⚠ **POWER-CYCLE THE BOARD FIRST.** The first program after it is the identify:
-`./run_test.sh ../src/UTILS/SD_card_identify.spin2` (read-only; no reformat before it).
+⚠ **POWER-CYCLE THE BOARD FIRST** (crossing 52 left the board un-cycled after 1d). The first program after it is the identify:
+`./run_test.sh ../src/UTILS/SD_card_identify.spin2` (read-only; no reformat before it). Record its L2 line verbatim.
 
-**CARD: the RED Lexar A1 V30 U3 64GB (`$3354_9024`)**, seated. Identify by PSN before anything writes, and **record the identify's
-L2 line verbatim** (open question 6: it read `Class 7, U0, V0, SPI 0 MHz` after crossing 49's hung run, where it had read `Class 10,
-U3, V30, SPI 25 MHz`). Format authority: Stephen 2026-09-12 (every catalog card except `$0000_0E2F`) and 2026-09-23 01:11Z for this
-card.
+**CARD: the RED Lexar A1 V30 U3 64GB (`$3354_9024`)**, seated. Identify by PSN before anything writes. Format authority: Stephen
+2026-09-12 (every catalog card except `$0000_0E2F`) and 2026-09-23 01:11Z for this card.
+
+⚠ **If a checked reformat reports `Could not initialize SD card`** (crossing 52 saw this after 1b's wedge), record which run came
+before it. That run is the datum. Ask Stephen for a power cycle and continue with the next run. Do not re-run the one that
+preceded it.
 
 ⛔ **Every command is one bare allowlisted call from `tools/`**: `./run_regression.sh --reformat-only` (checked) before **every**
 run, then `./run_test.sh ../src/regression-tests/<suite>.spin2 [-D …] -t N`. Never chain, never parallel, no re-runs (a download
 that dies before the first test line is re-issued once and counted as a host fault).
 
-⭐ **BOARD TIME: about 15 minutes on the longest branch, and 5 on the shortest.** The STEP 1 table decides which.
+⭐ **BOARD TIME: about 8 minutes, plus a cycle if a reformat fails to init.**
 
 ---
 
-## THE TWO SHAPES — read every multicog run as one of these, never as pass/fail
-
-| shape | what the log shows |
-|---|---|
-| **S50** (crossing 50's) | the last line printed is in tests **#1-#9**, AND the observer prints **no `* SUITE STACK: t=` tick after `t=0s`** |
-| **S49** (crossing 49's) | reaches **`Test #10: Launch workers for stress test`** (and wedges there, or goes on to pass), AND the observer **keeps ticking** every 5 s |
-| *other* | anything else — copy the last 15 lines verbatim; it counts as neither |
-
-⛔ **multicog wedging at test #10 is NOT a failure of this crossing** — it is «#208» itself, and it happened on the control build
-in crossing 49 twice. A 20 s timeout on an S49 run is the expected end of that run.
-
-## STEP 1 — ALWAYS: the control against the instrument (4 runs, ~3 minutes)
-
-| # | suite / arm | `-t` | THE READING to copy into the hand-back |
-|---|---|---|---|
-| 1a | `SD_RT_multicog_tests -D NO_PHASE_INSTRUMENT` — **arm 0, the control** (first program after the identify) | 20 | the shape; the test number and last line; every observer tick line |
-| 1b | `SD_RT_multicog_tests` — **arm 1, the instrument** | 20 | the shape; the same; **and every `WORKER:` line** |
-| 1c | `SD_RT_multicog_tests -D NO_PHASE_INSTRUMENT` | 20 | as 1a |
-| 1d | `SD_RT_multicog_tests` | 20 | as 1b |
-
-### Then branch — the bench applies this table itself, without asking
-
-| step 1 reads | branch | do next |
-|---|---|---|
-| **1a or 1c is S50** (the control collapsed) | **R — the rig or card changed; the instrument is CLEARED** | **skip steps 2 and 3.** Run the identify once more and `SD_RT_crc_validation_tests -D NO_PHASE_INSTRUMENT -t 40` once (md5-identical to its pre-instrument build) (crossing 50's cleanest suite), then hand back |
-| 1a and 1c are both S49, and **1b or 1d is S50** | **I — the instrument is the cause** | STEP 2, then STEP 3 |
-| all four are S49 | **N — crossing 50 not reproduced** | skip STEP 2; go to STEP 3. 1b/1d's `WORKER:` lines at the wedge are «#208»'s phase reading — copy every one |
-| any *other* | — | STEP 3 only if both 1a and 1c are S49; otherwise hand back after step 1 |
-
-## STEP 2 — ONLY on branch I: which part of the instrument (4 runs, ~3 minutes)
-
-| # | suite / arm | `-t` | THE READING |
-|---|---|---|---|
-| 2a 2b | `SD_RT_multicog_tests -D SD_NO_PHASE_WRITES -D OBS_NO_PHASE_LINE` (both halves off; **still carries 653 bytes** of instrument code and data) | 20 | the shape |
-| 2c | `SD_RT_multicog_tests -D SD_NO_PHASE_WRITES` (the worker's writes off) | 20 | the shape; the `WORKER:` lines (they should read `phase=idle doneSeq=0 marks=0` on every tick) |
-| 2d | `SD_RT_multicog_tests -D OBS_NO_PHASE_LINE` (the observer's line off) | 20 | the shape; no `WORKER:` line should appear |
-
-## STEP 3 — the runs crossing 49 never reached, all on the CONTROL build (6 runs, ~8 minutes)
+## THE RUNS — the runs crossing 49 never reached, all on the CONTROL build (6 runs)
 
 Every binary here is md5-identical to its pre-instrument build, so these results compare directly with crossing 49.
 
@@ -459,7 +428,7 @@ Every binary here is md5-identical to its pre-instrument build, so these results
 
 ⛔ **Do not stop at a failure — each die point is the datum.** Let each dead run reach its `-t`; the next download resets the P2.
 
-## Pre-registered readings for step 3 — the container decides from these, the bench copies them
+## Pre-registered readings — the container decides from these, the bench copies them
 
 | run | reading | means |
 |---|---|---|
@@ -474,33 +443,29 @@ Known framework behaviour, NOT findings: `[exec=N decl=1]` on passing tests; `rx
 
 ⛔ No error_injection: its two "streamer expiry" groups use the short-clock hook, which cannot cause an expiry (plan §11);
 they wait for «#209»'s NCO-starving hook. ⛔ No recovery: test 8's before-measurement (−7/−7) is already taken. ⛔ No seek,
-guard_limb, crc_validation (except branch R's single check): crossing 50 already read them clean. ⛔ No gate 1, no card swap,
-no `--stack-report`, no source change.
+guard_limb, crc_validation: crossing 50 already read them clean. ⛔ No more plain multicog runs: crossing 52's test-8 failures
+(`-40` on the control, `-3`/`-7` on the instrument, then a card that would not init) go to container analysis before any
+bench time (D4). ⛔ No gate 1, no card swap, no `--stack-report`, no source change.
 
 ## The seven attributes
 
-**purpose** discrimination (product: R / I / N, then which part on I) plus crossing 49's unreached normal/edge/error readings ·
-**hardware risk** none beyond formatting the Lexar (authorised) · **who can observe** the bench agent alone · **runs that carry
-state** none (checked reformat before every run) · **run length** ≤ 60 s each; 6 runs on R, 10 on N, 14 on I · **repeatability**
-every step-1 arm twice, interleaved, so drift across the visit shows · **variant matrix** one SHA; arms 0 and 1 always, three
-bisect arms on I only.
+**purpose** crossing 49's unreached normal / edge / error readings for «#197», «#198», «#200» · **hardware risk** none beyond
+formatting the Lexar (authorised) · **who can observe** the bench agent alone · **runs that carry state** none (checked reformat
+before every run) · **run length** ≤ 60 s each, 6 runs · **repeatability** each run stands alone · **variant matrix** one SHA,
+the control build throughout.
 
 ## Read into the hand-back
 
-One row per run: order · arm · UTC start · whether it was the first after the cycle · **shape** (S50 / S49 / other) · die point
-(test number, last line, last tick time) · log name. Then **the branch taken and why, in one line**. The identify's L2 line, versions
-once, the false-abort count.
-
-⭐ **And one rig-state request, from the container:** `.claude/rig-state`'s single `updated:` block still carries crossing 48's
-and 49's close records inside it. Under central v14 (`dual-agent-handoff` §9) it is a current-state record and holds ONE moment —
-please collapse it to the present when you write it at this crossing's close. (It is yours; the container does not write it.)
+One row per run: order · arm · UTC start · whether it was the first after the cycle · totals or die point (test number, last
+line) · the pre-registered reading verbatim · log name. Any reformat that failed to init, and the run before it. The identify's
+L2 line, versions once, the false-abort count.
 
 ## THE HAND-BACK
 
 Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
 
 ```bash
-$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, the branch, what it showed>"
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
 ~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
 ```
 
