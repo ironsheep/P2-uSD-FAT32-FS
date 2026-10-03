@@ -34588,3 +34588,77 @@ status, scores the failure)` pass. ⛔ **No `worker_buffers guard` line anywhere
 - **Card:** RED Lexar `$3354_9024`, seated; last written by 7b (unmount returned -3); **not reformatted after it**.
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh wait … bench` after the flip.
+
+---
+
+# SESSION 152 — CROSSING 55 (plan items «#209», «#208»). ALL 5 RUNS ISSUED. WHOLE-BYTE SHORT CLOCK RECOVERS (status 0, R1 $00) · CMD18 STALL GROUP PASSES (run first) · multicog 16/16 ×3, no `LAST R1` line ever printed · misaligned groups fail as in crossing 54
+
+**Side: BENCH.** Written before reading any container response. SHA gates at pickup: `src/ diagnostic-tests/` `047503a`, driver
+`e67c743`, `regression-tests/` `047503a` — all as briefed; HEAD `f6bcc98`; `src/` clean. DEFAULT build. Card: RED Lexar
+`$3354_9024` throughout. `pnut-ts` v1.55.8 · `pnut-term-ts` v1.1.1. UTC = log timestamp (Mac local, MDT) + 6 h.
+
+## 1. Power cycle and identify
+
+- **Cycle:** Stephen *"rdy"*, on request. First program: the identify, stamped **03:50:17Z**. (No gap this time — the identify
+  followed his reply directly.)
+- `SD_card_identify_261002-215020.log`: `SN:$3354_9024`. **L2 verbatim: `L2: Class 10, U3, V30, SPI 25 MHz  [P2FMTER]`.** L3/L4/CARD-ID unchanged.
+
+## 2. The runs (every suite preceded by a reformat checked `Card reformatted`; one bare call each; **no reformat failed**)
+
+| # | arm | UTC start | first after cycle? | totals | log |
+|---|---|---|---|---|---|
+| 1 | multicog | 03:50:55Z | 1st suite after the cycle | **16/16** | `SD_RT_multicog_tests_261002-215058.log` |
+| 2 | recovery `-D RC_ARM_SHORT_CLOCK_16 -D RC_ARM_CAPTURE_R1` | 03:51:39Z | no | **9/10** (#9: one `predicted` sub-check) | `SD_RT_recovery_tests_261002-215142.log` |
+| 3a | multicog | 03:52:11Z | no | **16/16** | `SD_RT_multicog_tests_261002-215214.log` |
+| 3b | multicog | 03:52:40Z | no | **16/16** | `SD_RT_multicog_tests_261002-215243.log` |
+| 4 | error_injection (last) | 03:53:17Z | no | **40/42**, END_SESSION (36 s) | `SD_RT_error_injection_tests_261002-215353.log` |
+
+## 3. The readings, verbatim
+
+**Runs 1, 3a, 3b (multicog), identical:** `:57 READ-BACK (suite cog alone): read=28 of 28 content=match close=0` · 16/16 ·
+**`grep "LAST R1\|BUS HEALTH\|FAILED"` → no line in any of the three** (only the READ-BACK line matches).
+
+**Run 2 (recovery, 16-clock short arm), 9/10:**
+- #8 (real stall) pass, `:93 stall teardowns that left the card mid-block (expect 0): 0`.
+- #9 `short-clocked burst fails its CRC, and the card is still readable after` → FAIL, on exactly one sub-check:
+  - `:98 RC_ARM_CAPTURE_R1 after ARMED read: status=-4 last cmd=CMD17 R1=0 ($00)`
+  - `:99-100 Sub-Test: armed: short clock fails the read E_IO_ERROR (predicted from the trace, measured at the next crossing) Value: -4 (expected -7)`
+  - `:102 RC_ARM_CAPTURE_R1 after RECOVERY read: status=0 last cmd=CMD17 R1=0 ($00)`
+  - **No `recovery: a clean read succeeds …` sub-check printed** (passes print nothing) — the recovery read **succeeded**, status 0.
+- #10 pass.
+
+**Run 4 (error_injection), 40/42 — #1-#39 pass:**
+- **`Multi-Block Streamer Stall Stops With A Clean CMD12` (now FIRST), #40 → `-> pass`** (`:281`), nothing printed.
+- **`Multi-Block Misaligned Read Stops With A Clean CMD12`, #41 → FAIL:** `armed: misaligned first block fails E_CRC_ERROR (predicted …)
+  Value: -7 (expected -4)` · `post-mismatch CMD12 R1 is clean ($00) … Value: 240 (expected 0)` · `post-mismatch CMD12 outcome is
+  0=ok … Value: 2 (expected 0)` · `recovery: a later CMD18 read succeeds again Value: -7 (expected 0)`. (Identical to crossing 54's.)
+- **`Multi-Block Misaligned Write Stops With The $FD Token`, #42 → FAIL**, three sub-checks: `control: normal 2-sector CMD25 write
+  succeeds Value: -1 (expected 0)` · `recovery: a later CMD18 read succeeds again Value: -7 (expected 0)` · `recovery: a later CMD25
+  write succeeds again Value: -5 (expected 0)`. **The `armed … E_WRITE_REJECTED` and `stop mechanism is WS_STOP_FD` sub-checks
+  did NOT print** (i.e. passed) — both failed in crossing 54.
+
+## 4. Which pre-registered readings FIRED
+
+| run | reading | fired? |
+|---|---|---|
+| 1, 3 | 16/16, no `LAST R1` line | **YES ×3** — not reproduced on any run |
+| 1, 3 | a `LAST R1` reads a nibble-of-`F` byte / anything else | **NO** — no `LAST R1` line was printed |
+| 2 | test 9 passes (recovery succeeds, nothing printed) | **YES for the recovery limb** — recovery read status 0, R1 `$00`, no recovery sub-check printed. #9 still scores FAIL on its `predicted` armed value (−4, predicted −7) |
+| 2 | test 9's recovery still fails −7, R1 printed | **NO** |
+| 4 | stall group passes | **YES** |
+| 4 | the two misaligned groups fail as in crossing 54 | **read: YES, identical. write: fails, but differently** — control −1 (c54 −5); armed and `$FD`-stop sub-checks now pass; recovery write −5 (c54 −1) |
+
+## 5. ANOMALIES — recorded, not decoded
+
+1. Run 2's armed R1 is `$00` with status −4 (crossing 54's 8-transition arm read R1 `$0F`/`$4F` with −7/−7).
+2. #42's control write already fails (−1) — after #41's misaligned read, as in crossing 54 when the stall group ran between them.
+3. **No reformat failed this crossing**, and error_injection ran last, so whether it left the card un-initialisable was not tested.
+4. **Host download false-abort: 0 of 11 downloads** (1 identify + 5 reformats + 5 suites).
+
+## 6. ⛔ STATE LEFT BEHIND
+
+- **Board:** powered; last cycled before the identify (03:50Z). Last program run 4 (error_injection), reached `END_SESSION`.
+- **Card:** RED Lexar `$3354_9024`, seated; last written by run 4; **not reformatted after it** — crossing 54 needed a cycle after
+  this suite, so expect the next reformat to need one.
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh wait … bench` after the flip.
