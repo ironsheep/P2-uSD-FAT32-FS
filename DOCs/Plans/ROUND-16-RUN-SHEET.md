@@ -386,4 +386,87 @@ run observed is in `SOCKET-SHMOO-RUN-NOTES.md`.
 
 ---
 
-*No live crossing — crossing 55 is authored after the stall-group reorder and multicog's last-R1 reading are gated.*
+# ⭐ BENCH RUN ORDER — 2026-10-03, CROSSING 55. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#209», «#208» — the half-byte misframing hypothesis (H4): discriminate where the slip lives, read the R1 at multicog's spontaneous `-3`, and take the CMD18 stall reading uncontaminated.
+
+**ROOT CAUSE:** DOCs/Analysis/POST-FAULT-CARD-STATE-2026-10-03.md §5 — **not named; this crossing is a DISCRIMINATION** with three named products: whether a byte-aligned short clock recovers (where the slip lives), the R1 value behind a spontaneous `-3`, and the stall group's four values.
+
+**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print **`047503a`**; `git log --oneline -1 -- src/micro_sd_fat32_fs.spin2`
+must print **`e67c743`**; `git log --oneline -1 -- src/regression-tests/` must print **`047503a`**. Anything else: stop, hand back
+without running.
+
+**BUILD:** the harness's ordinary suite build (default — the instrument is in), plus the `-D` symbols exactly as written per run.
+⛔ No `--stack-report`.
+
+⚠ **POWER-CYCLE THE BOARD FIRST.** The first program after it is the identify: `./run_test.sh ../src/UTILS/SD_card_identify.spin2`
+(read-only, no reformat before it). Record its L2 line verbatim.
+
+**CARD: the RED Lexar A1 V30 U3 64GB (`$3354_9024`)**, seated. Identify by PSN before anything writes. Format authority: Stephen
+2026-09-12 (every catalog card except `$0000_0E2F`) and 2026-09-23 01:11Z for this card.
+
+⚠ **If a checked reformat reports `Could not initialize SD card`**, record which run came before it — that run is the datum — ask
+Stephen for a power cycle, and continue with the next run. Do not re-run the one that preceded it.
+
+⛔ **Every command is one bare allowlisted call from `tools/`**: `./run_regression.sh --reformat-only` (checked) before **every**
+run, then `./run_test.sh ../src/regression-tests/<suite>.spin2 [-D …] -t N`. Never chain, never parallel, no re-runs (a download
+that dies before the first test line is re-issued once and counted as a host fault).
+
+⭐ **BOARD TIME: about 6 minutes.** error_injection runs LAST because its misaligned groups leave the card needing a cycle.
+
+---
+
+## THE RUNS — product-first
+
+| # | suite / arm | `-t` | task | THE READING to copy into the hand-back |
+|---|---|---|---|---|
+| 1 | `SD_RT_multicog_tests` (first suite after the identify) | 20 | «#208» | totals; the `READ-BACK` line; **every `LAST R1 (…)` line and every `BUS HEALTH` line, verbatim**; every failing worker line |
+| 2 | `SD_RT_recovery_tests -D RC_ARM_SHORT_CLOCK_16 -D RC_ARM_CAPTURE_R1` | 15 | «#209» | totals; test 9's failing sub-checks with values (passes print nothing); the two `RC_ARM_CAPTURE_R1` lines verbatim |
+| 3a 3b | `SD_RT_multicog_tests` ×2 | 20 | «#208» | as run 1 |
+| 4 | `SD_RT_error_injection_tests` (**last**) | 60 | «#209» / «#198» / changelog | totals; every FAILING sub-check with its value in `Multi-Block Streamer Stall…` (**now first of the three**), `Multi-Block Misaligned Read…`, `Multi-Block Misaligned Write…` |
+
+⛔ **Do not stop at a failure — each die point is the datum.** Let each dead run reach its `-t`; the next download resets the P2.
+
+## Pre-registered readings — the container decides from these, the bench copies them
+
+| run | reading | means |
+|---|---|---|
+| 1, 3 | 16/16, no `LAST R1` line | not reproduced on that run |
+| 1, 3 | a `LAST R1` at a `-3` reads **`$0F`, `$F0`, `$4F`** or another byte with a whole nibble of `F` | the spontaneous failure is the same half-byte misframing H4 describes — no hook involved |
+| 1, 3 | a `LAST R1` reads anything else | record it verbatim; it names a different mechanism |
+| 2 | test 9 passes (`recovery … succeeds`, nothing printed) | **the half-byte PHASE is the mechanism**: a whole-byte short clock recovers, a half-byte one does not |
+| 2 | test 9's recovery still fails `-7`, R1 printed | **the card's transaction state** is the mechanism, not the bit phase |
+| 4 | `Multi-Block Streamer Stall…` passes (nothing printed) | «#198»'s CS-before-stop fix and the changelog's "no longer leaves the card mid-stream" are MEASURED |
+| 4 | the stall group fails | its four values are the measurement — copy each |
+| 4 | the two misaligned groups fail as in crossing 54 | expected (H4, open) — not a new finding |
+
+Known framework behaviour, NOT findings: `[exec=N decl=1]` on passing tests; runs under 5 s show only the `t=0s` observer tick;
+INIT lines for cogs 3-5.
+
+## WHAT IS NOT IN THIS CROSSING, AND WHY
+
+⛔ No multiblock, no overrun arm: verified in crossing 54. ⛔ No plain recovery: its 8-transition reading is crossing 54 run 4.
+⛔ No gate 1, no card swap, no `--stack-report`, no source change.
+
+## The seven attributes
+
+**purpose** discrimination (where the half-byte slip lives; the R1 behind a spontaneous `-3`) plus the uncontaminated CMD18 stall
+reading · **hardware risk** none beyond formatting the Lexar (authorised) · **who can observe** the bench agent alone · **runs that
+carry state** none (checked reformat before every run) · **run length** ≤ 60 s each, 5 runs · **repeatability** multicog ×3 ·
+**variant matrix** one SHA set; one two-symbol `-D` arm.
+
+## Read into the hand-back
+
+One row per run: order · arm · UTC start · whether it was the first after the cycle · totals or die point · the reading verbatim ·
+log name. Any reformat that failed to init, and the run before it. The identify's L2 line, versions once, the false-abort count.
+
+## THE HAND-BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+Stop anything you start in the background before reporting. If the SHA gate fails at pickup, hand back without running.
