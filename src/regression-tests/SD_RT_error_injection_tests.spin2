@@ -1510,6 +1510,47 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     utils.showSubTestResults()
 
     ' ======================================================================
+    ' TEST GROUP: Multi-Block Streamer Stall Stops With A Clean CMD12
+    ' ======================================================================
+    ' *** THE TEST TASK #198 NEEDED AND NEVER HAD. *** setTestForceStreamerStall() starves
+    ' the first burst's NCO, so the streamer genuinely cannot finish inside XFI_POLL_LIMIT:
+    ' readSectors()'s expiry branch runs (xfi_late set), quits with CS STILL LOW, and the
+    ' post-loop CMD12 owns the deselect -- the order #198 put in. The v1.8.0 changelog says a
+    ' timed-out multi-block transfer "no longer leaves the card mid-stream"; until this group
+    ' ran on a card, nothing had measured that sentence.
+    utils.startTestGroup(@"Multi-Block Streamer Stall Stops With A Clean CMD12")
+
+    utils.startTest(@"CMD18 streamer stall: CMD12 gets a clean R1, and the bus still works after")
+    utils.setCheckCountPerTest(6)
+    sd.clearTestErrors()
+
+    ' LIMB 1 -- the disarmed control, as in the group above.
+    mbReadStatus := sd.readSectorsRaw(testSector, MISALIGN_SPAN_SECTORS, @spanBuffer)
+    utils.evaluateSubValue(mbReadStatus, @"control: normal 2-sector CMD18 read succeeds", sd.SUCCESS)
+
+    ' LIMB 2 -- armed. PREDICTED BY READING, MEASURED AT THE NEXT CROSSING. The expiry quit
+    ' records no failure path, so with a clean CMD12 the CMD_READ_SECTORS dispatch sees
+    ' SUCCESS from cmd18FailStatus() beside a short count and reports E_IO_ERROR ("short
+    ' count with no recorded path -- still a failure"). Zero sectors validated: the first
+    ' block's burst never completed.
+    sd.setTestForceStreamerStall()
+    mbReadStatus := sd.readSectorsRaw(testSector, MISALIGN_SPAN_SECTORS, @spanBuffer)
+    utils.evaluateSubValue(mbReadStatus, @"armed: stalled first block fails E_IO_ERROR (predicted by reading, measured at the next crossing)", sd.E_IO_ERROR)
+    utils.evaluateSubValue(sd.lastRawSectorCount(), @"armed: zero sectors validated", 0)
+
+    ' LIMB 3 -- the stop #198 is about: CMD12 sent with CS still low after a REAL expiry.
+    mbCmd12R1 := sd.getLastCMD12R1()
+    utils.evaluateSubValue(mbCmd12R1, @"post-expiry CMD12 R1 is clean ($00), not garbage or a timeout", 0)
+    mbCmd12Result := sd.getLastCMD12Result()
+    utils.evaluateSubValue(mbCmd12Result, @"post-expiry CMD12 outcome is 0=ok, not an R1/busy fault", 0)
+
+    ' LIMB 4 -- the changelog's claim itself: the card was left between transfers, so the
+    ' next multi-block read succeeds.
+    mbRecoverStatus := sd.readSectorsRaw(testSector, MISALIGN_SPAN_SECTORS, @spanBuffer)
+    utils.evaluateSubValue(mbRecoverStatus, @"recovery: a later CMD18 read succeeds after the expiry", sd.SUCCESS)
+    utils.showSubTestResults()
+
+    ' ======================================================================
     ' TEST GROUP: Multi-Block Misaligned Write Stops With The $FD Token
     ' ======================================================================
     ' *** WRITTEN AS THE TEST FOR PUNCH ITEM WRITE-EXPIRY-PARTIAL-BLOCK-STOP, AND IT
