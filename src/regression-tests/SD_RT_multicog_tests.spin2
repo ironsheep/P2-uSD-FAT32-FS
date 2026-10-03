@@ -113,12 +113,14 @@ CON
 ' path, and the characterization instruments must not be measuring it.
 #pragma exportdef SD_INCLUDE_MAILBOX_CHECK
 
-' Bus health counters, so a failing open says what the bus was doing. Crossing 52's
-' test-8 failures (-3, -7, then a card that would not initialise) ran with none of these
-' built, and so carried no evidence about the bus at all. HEALTH is the observe tier a
-' product may ship; its items run outside the timed windows. Printed only on a failure path
+' Bus health counters AND the last R1, so a failing open says what the bus was doing.
+' Crossing 52's test-8 failures (-3, -7, then a card that would not initialise) ran with none
+' of these built, and so carried no evidence about the bus at all. DEBUG is the observe-only
+' tier (it implies HEALTH and changes no behaviour); it is named rather than HEALTH alone
+' because getCmdLastR1() -- the one reading that classifies a -3 -- is DEBUG-tier, and so are
+' the receive-stall ordinals the WORKER line prints. Printed only on a failure path
 ' (reportBusHealth), so a healthy run prints nothing extra.
-#pragma exportdef SD_INCLUDE_HEALTH
+#pragma exportdef SD_INCLUDE_DEBUG
 
 OBJ
     sd    : "micro_sd_fat32_fs"
@@ -871,7 +873,7 @@ PRI createTestFiles() : bOk | handle, contentLen, written, closed, got
                 ifnot bOk
                     reportBusHealth(@"fixture read-back")
 
-PRI reportBusHealth(pWho) | result_code, r1_resp, data_resp, sector_num
+PRI reportBusHealth(pWho) | result_code, r1_resp, data_resp, sector_num, lastR1, lastOp
     ' One line of what the bus was doing, for a failure path only. A failing call's
     ' error code says THAT it failed; these counters say whether the card stopped
     ' answering (rxTimeouts), answered wrongly (CRC mismatch/retry), refused a write
@@ -881,6 +883,12 @@ PRI reportBusHealth(pWho) | result_code, r1_resp, data_resp, sector_num
     ' @param pWho - Which caller is reporting, for the reader of the log
 
     result_code, r1_resp, data_resp, sector_num := sd.getWriteDiag()
+    ' The R1 the last command acted on. A -3 (E_BAD_RESPONSE) is a refused R1, and no counter
+    ' records it: crossing 54 run 7b's stress failures carried -3 with every counter at 0.
+    ' A $0F / $F0 here is a clean $00 read four bits out of step -- the misframed-bus signature
+    ' the short-clock test produces on purpose (task 209).
+    lastR1, lastOp := sd.getCmdLastR1()
+    debug("    LAST R1 (", zstr_(pWho), "): CMD", udec_(lastOp), " R1=", sdec_(lastR1), " (", uhex_byte_(lastR1), ")")
     debug("    BUS HEALTH (", zstr_(pWho), "): rxTimeouts=", udec_(sd.getRxTimeoutCount()), " crcMismatch=", udec_(sd.getCRCMismatchCount()), " crcRetry=", udec_(sd.getCRCRetryCount()), " lastWrite=", sdec_(result_code), " r1=", uhex_byte_(r1_resp), " dataResp=", uhex_byte_(data_resp), " sector=", udec_(sector_num), " writeRefused=", udec_(sd.debugGetWriteRefusedCount()), " busyTimedOut=", udec_(sd.debugGetLastBusyTimedOut()))
 
 
