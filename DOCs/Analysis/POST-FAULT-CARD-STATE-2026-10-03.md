@@ -89,6 +89,37 @@ that wait times out, path 2 falls to path 3's recovery (no stop to a busy card).
    the CRC-completing teardown. It lands now that the control arm's job is done.
 4. **The overrun arm (S8):** bound the overrun to the guard long itself, instead of recursing to an estimated depth.
 
+## 5 · Crossing 54 (hand-back `be0e178`) — what it settled, and the misframing hypothesis it raised
+
+**Settled:**
+- **«#211» verified:** multiblock 10/10 twice. #8 is unchanged at `written=-4 lastRawSectorCount=2`. The `$FD` test
+  passes with `stop=1`. §3a's named cause holds.
+- **«#212» verified:** `guard=BROKEN`, one scored failure, END_SESSION reached, and `worker_buffers` intact
+  (`checkGuard` prints only on a violation).
+- **«#209»'s real stall verified for the single-block read:** recovery #8 passes and the mid-block count reads 0.
+- **H1 is out for multicog test 8:** the single-cog read-back passed 3 of 3 (`28 of 28 content=match close=0`).
+
+**Not settled — and the shape it shows:**
+
+| run | reading | byte |
+|---|---|---|
+| recovery #9, armed (short clock, 8 transitions) | `CMD17 R1 = $0F` | a clean `$00` four bits out of step, beside `$FF` filler |
+| recovery #9, the clean read after | `CMD17 R1 = $4F`, status `-7` | still out of step |
+| error_injection #40, CMD12 after the misaligned CMD18 | `R1 = 240 = $F0` | `$00` four bits out of step the other way |
+| error_injection #41/#42 | their **controls** fail `-7` / `-5` | everything after #40 fails |
+| after error_injection | the next program **cannot initialise the card** (0.29 s) | — |
+| multicog 7b stress, no hook armed | `openFileRead -3` (`E_BAD_RESPONSE`) at iterations 6-7 on all three workers, every counter 0; then `error() = -3`, `unmount() = -3` | not captured — the R1 is not in that build |
+
+- **H4 (OPEN, new) — a half-byte framing slip that persists.** Once a transfer ends 4 SCK transitions short, every later
+  R1 the host reads arrives four bits out of step, until the card is re-initialised. Whether the slip lives in the card
+  (still owing bits) or in the host's sync-RX/TX smart pins (a bit counter left mid-byte) is undetermined.
+  The card refusing to initialise in a *new program*, which reconfigures every pin from reset, points at the card.
+- **The discriminator already exists:** recovery's `-D RC_ARM_SHORT_CLOCK_16` withholds a whole byte instead of half.
+  - **Recovery succeeds:** the half-byte phase is the mechanism.
+  - **It still fails:** the card's transaction state is.
+- **7b's spontaneous `-3`** is the case that matters, because no hook was armed. multicog now builds the DEBUG tier and
+  prints the last R1 on every failure path. A `$0F`/`$F0` there would put «#208»'s stress failure in the same family.
+
 ## Revision history
 
 - 2026-10-03 — created after crossing 53's hand-back (`f8c2524`). It supersedes the scratchpad draft written while
