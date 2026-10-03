@@ -12993,7 +12993,9 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
           last_cmd25_sector := start_sector + sectors_written
           last_cmd25_dresp := resp                                              ' $0B = CRC rejection, $0D = write error -- the dispatch reads this to pick the error code
           last_cmd25_fail := 4
-          failure_path := 2                                                     ' clean rejection; per spec, $FD is the required next move
+          failure_path := 2                                                     ' clean rejection; per spec, $FD is the required next move...
+          if waitBusyComplete() < 0                                             ' ...at the start of the NEXT block, i.e. after this one's busy (see below)
+            failure_path := 3                                                   ' still busy at the ceiling: no stop to a busy card; recover instead
           quit
 
         ' Wait for card to finish programming this block
@@ -13043,6 +13045,18 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
       ' those three passages produced three answers, and the only thing that ever settled it
       ' was running it on a card. getLastCMD25Stop() exists so the next attempt is at least
       ' observable.
+      '
+      ' *** AND PATH 2'S $FD WAITS FOR THE CARD TO RELEASE DataOut FIRST (2026-10-03). *** The
+      ' stop goes "instead of 'Start Block' token at the beginning of the next block" (7.2.4),
+      ' and the next block begins only after the current one's busy stream -- the card holds
+      ' DataOut low while it programs. Path 2 used to quit straight from the data response and
+      ' send $FD at once. A card that rejected the block may not program it, but one that
+      ' accepted it and was REPORTED as rejecting it (test 8's injected rejection) is certainly
+      ' busy, and a $FD sent into that busy period is lost: the card stays in multi-block
+      ' receive, and every command after it lands in data. That is why multiblock tests 9-11
+      ' failed in every run since they were written
+      ' (DOCs/Analysis/POST-FAULT-CARD-STATE-2026-10-03.md sec 3a). The wait costs one byte when the
+      ' card is not busy. A busy that outlasts the ceiling turns path 2 into path 3.
       if failure_path == 1 OR failure_path == 3
         last_cmd25_stop := WS_STOP_NONE
         recoverToIdle()                                                         ' Force card back to idle
