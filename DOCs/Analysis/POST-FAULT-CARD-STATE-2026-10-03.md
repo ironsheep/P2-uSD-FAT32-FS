@@ -2,8 +2,9 @@
 
 **Tasks:** «#208» phase 2 (plan §10), «#209» (plan §11), and the multiblock finding from crossing 53. **Date:**
 2026-10-03, container-side. **Status:** S5/S6 named (§3a, fixed and verified). S7 and error_injection #41/#42 have a
-measured shape, H4′ (persistence follows the slip modulo 8 bits), and a measured remedy (§7). Where the slip lives —
-the host's MOSI pin (H5) or the card — is open, with a one-arm discriminator. multicog's `-3` (S2) is not named.
+measured root cause (§8): the read burst clocks MOSI's transmit shifter and never resets it (H5, confirmed); the
+write path has the same hole on MISO (H5w, by reading). The fix is specified in §8. The run-4 hang (S9) and
+multicog's `-3` (S2) are not named. multicog's `-3` (S2) is not named.
 
 ## 1 · Symptom set — every observation, with its log
 
@@ -215,6 +216,51 @@ would not initialise. That is a second mechanism, still OPEN.
    production the same split needs the streamer and SCK to lose lockstep (`p2kbPasm2StreamerSmartpinControl`,
    *bit_edge_lockstep*). Name the production path before choosing where detection lives.
 
+## 8 · Crossing 57 (hand-back `899ecd5`) — H5 CONFIRMED: the slip is the host's MOSI shifter; the write path has the mirror hole
+
+**Measured** (RED Lexar `$3354_9024`, build `b165fe9`, no power cycle since crossing 56, every md5 pair distinct):
+
+| run | arm | result | log |
+|---|---|---|---|
+| 1 | recovery `-D RC_ARM_REBUILD_MOSI` (8 withheld) | `marker=1`; armed `-4` R1 `$00`; recovery **`0`** R1 `$00`; **10/10** | `SD_RT_recovery_tests_261004-165216.log:98-101` |
+| 2 | recovery `-D RC_ARM_CAPTURE_R1` (same-session control) | armed `-7` R1 `$0F`; recovery `-7` R1 `$4F`; 9/10 | `…_261004-165252.log:98-101` |
+| 3 | error_injection `-D SD_TEST_REBUILD_MOSI_AFTER_READ` | **#41 passes** (failed in c54-c56); #42 fails a NEW set; 41/42 | `SD_RT_error_injection_tests_261004-165358.log:281-290` |
+| 4 | error_injection, default | **hung after #22**; observer line cut mid-word, 38 s silence, `-t 60` | `…_261004-165528.log:167-169` |
+
+- **H5 is CONFIRMED.** Rebuilding MOSI after the burst, and nothing else, turns the persistent slip into a clean CRC
+  failure followed by a clean read, against a control that reproduced the slip in the same session. The card obeys
+  §7.2. **H4′-card is REFUTED.** H4′ (persistence follows the slip modulo 8 bits) stands as the *shape*; its mechanism
+  is MOSI's transmit shifter, clocked by SCK through a read burst and never reset.
+- **#41 (multi-block misaligned read) passes under the same arm**, so the multi-block slip is the same mechanism.
+- **H5w (NAMED BY READING, not yet measured) — the write path's mirror image.** `writeSector` / `writeSectors` clear
+  and rebuild MOSI around their burst (`:12630`, `:12808`; `:13067`, `:13104`) but never touch MISO, whose
+  `P_SYNC_RX` pin is clocked by the same SCK for the whole burst. `sp_transfer_8` re-arms MISO with `WXPIN`/`AKPIN`/
+  `DIRH` only (`:10720-10722`), never a reset. So a write burst short by half a byte leaves MISO's receiver 4 bits into
+  a word, and every byte read after it — the data-response token, the busy bytes, the next R1 — is misframed. #42's new
+  set is exactly that: the armed write returns `-1` (`E_TIMEOUT`, not the predicted `-5`), its stop mechanism reads
+  `NONE`, and the CMD18 read after it fails `-7`. Its control write now passes, because the read group before it no
+  longer breaks the bus.
+- ⭐ **The family, stated once (D5):** *every streamer burst leaves the OTHER data pin's smart pin clocked by SCK and
+  un-reset.* Reads: MOSI. Writes: MISO. Four sites: `readSector`, `readSectors`, `writeSector`, `writeSectors`. A
+  full-length burst is 4096 SCK cycles (≡ 0 mod 8), which is why no healthy transfer has ever shown it — but a smart
+  pin clocked through thousands of edges it was never armed for is a pattern no design would choose, and it is
+  removed, not characterised (D5, correct by construction).
+
+**The fix (container):** at each of the four sites, take the other data pin out of smart-pin mode for the burst and
+rebuild it after, exactly as each site already does for its own data pin — so no SCK edge of the burst reaches a
+shifter it was not armed for. MOSI is held HIGH while out of smart mode (the card expects DataIn high during a read);
+MISO floats. The rebuild runs on every exit, before any expiry test, as the existing rebuilds do. The test arms
+(`SD_TEST_REBUILD_MOSI_AFTER_READ`, `RC_ARM_REBUILD_MOSI`) are superseded by the fix and are removed in the same
+change; recovery #9's default expectation becomes the measured H5 values (armed `-4`, recovery `0`) on every arm.
+
+**S9 (OPEN, recorded, not decoded) — run 4 hung in the DEFAULT build after #22**, the suite that completed 40/42 in
+35-36 s in crossings 55 and 56 on the same card. It died before #23's header with cog 0's observer line cut mid-word,
+then 38 s of silence. #13 walked the FAT for 18 s first, with the phase instrument reading `read-fat` on changing
+sectors and `rxTimeouts=0`. It was the ninth program since the last power cycle. It is not the slip: the misaligned
+groups (#40-#42) never ran. The cut observer line is the shape of the parked «#167» (a chip-wide slow-down that reads as
+silence), but 38 s is shorter than one 98 s character, so the log cannot tell the two apart. ⛔ Not dismissed: it is
+re-run, first program after a power cycle, on the fixed build.
+
 ## Revision history
 
 - 2026-10-03 — created after crossing 53's hand-back (`f8c2524`). It supersedes the scratchpad draft written while
@@ -223,3 +269,4 @@ would not initialise. That is a second mechanism, still OPEN.
 - 2026-10-04 — §7 corrected the same evening: "the slip lives in the card" was inferred without reading spec §7.2,
   which says the card counts from CS assertion, and without checking MOSI, which the read burst clocks and never
   resets. H5 (host MOSI) added with its discriminator.
+- 2026-10-04 — §8 added from crossing 57 (`899ecd5`): H5 confirmed, H4′-card refuted, H5w named by reading, S9 recorded.
