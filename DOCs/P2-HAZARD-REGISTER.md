@@ -43,7 +43,7 @@ with file:line) · `RS §n` = `DOCs/Agent-Reports/P2KB-RESEARCH-DEBUG-AND-STACK-
 | put an instrument on a pin | **DBG-11, PIN-1 … PIN-4** |
 | add a diagnostic inside the driver or its worker | **DBG-17, TCH-18, HRN-10** |
 | read a pin, or watch a bus | **PIN-5, PIN-6, STR-1, STR-2** |
-| use the streamer | **STR-1 … STR-9, MEM-2** |
+| use the streamer | **STR-1 … STR-10, MEM-2** |
 | add a build arm or a `-D` flag | **TCH-1 … TCH-5, TCH-17 … TCH-19** |
 | change compiler version | **TCH-6, TCH-7, TCH-8, TCH-20, HRN-7** |
 | size, guard or check a stack | **MEM-2 … MEM-8** |
@@ -114,6 +114,7 @@ of your program.
 | **STR-7** | To make streamer **output** visible on a pin you must issue **`DRVL` on that pin immediately before `XINIT`**. The streamer's word is ANDed with `DIR` and ORed with `OUT`, and only `DRVL` sets both in one instruction — `OUTL` leaves `DIR` alone, `FLTL` leaves the pin undriven. While an output smart-pin mode runs, the pin ignores `OUT` entirely, so a **stale high `OUT` bit goes unnoticed until the streamer takes over** | `DRVL` immediately before `XINIT`, every time. ⚠ **Not measured on silicon here** — the mechanism is Stephen's and P2KB agrees with it (EF-062: 4 of 8 with `DIR` low, 8 of 8 with `DIRH`), but this tree carries it as a candidate | taught·D · P2 · AN §19, memory `reference_streamer_pin_needs_drvl` |
 | **STR-8** | The streamer writes at **sysclk rate with no bounds check of any kind** — it stops when its count runs out and not one instruction sooner | Sentinel bytes **after** every buffer the streamer writes: they are the only thing that will ever tell you it ran long. Guard sizes differ by purpose here — 64 bytes on the 224 KB capture target, 16 on regression-test buffers | M · P2 · AN §19, DT §4.3 |
 | **STR-9** | Any change to the streamer's **`xfrq` (NCO) arithmetic must touch every call site.** This driver has four; fixing the two in front of you leaves a driver that works until it doesn't | Sweep all four call sites in the same change | M · TREE · AN §19 |
+| **STR-10** | **SCK clocks every sync-serial smart pin whose B-input it drives — including the one NOT in the streamer burst.** During a read burst MOSI's `P_SYNC_TX` counts every edge; during a write burst MISO's `P_SYNC_RX` does. A burst whose SCK count is not a multiple of 8 cycles leaves that shifter mid-word, and **every later byte through it is misframed** until something resets the pin — read as a run of impossible R1s (`$0F`, `$4F`, `$F0`) that a remount alone cured | Take the other data pin out of smart-pin mode for the burst too (MOSI held high, MISO floating), and **reset** it afterwards — `pinfloat` then `WRPIN`/`WXPIN`/`pinh`, on every exit path. Re-arming with `WXPIN`/`WYPIN` or `AKPIN`/`DIRH` is not a reset | M (read side, MOSI) · I (write side, MISO) · P2 · `DOCs/Analysis/POST-FAULT-CARD-STATE-2026-10-03.md` §7-§8 |
 
 ---
 

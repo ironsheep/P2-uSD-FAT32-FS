@@ -306,6 +306,7 @@ Reference implementation: `flash_loader.spin2` by Chip Gracey demonstrates this 
 ### Critical Implementation Notes
 
 - For READS: Disable MISO smart pin before streamer capture (the streamer captures from IN, and while a smart-pin mode runs IN is its event flag, not the pin level)
+- For BOTH: Take the OTHER data pin out of smart-pin mode for the burst too — MOSI (held high) on a read, MISO (floating) on a write — and reset and rebuild it afterwards. SCK clocks every sync-serial pin whose B-input it drives, so a pin left in `P_SYNC_TX`/`P_SYNC_RX` counts every SCK edge of a burst it is not part of; a burst whose SCK count is not a multiple of 8 cycles then leaves its shifter mid-word, and every later byte through it is misframed (task 209, 2026-10-04)
 - For READS: Clock starts first, then streamer (`wypin` → `waitx` → `xinit`)
 - For WRITES: Streamer starts first, then clock (`xinit` → `wypin`)
 - SCK base-period counter is reset (`dirl`/`drvl`) before each transfer for deterministic clock phase alignment

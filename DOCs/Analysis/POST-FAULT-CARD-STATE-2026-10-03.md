@@ -253,6 +253,14 @@ MISO floats. The rebuild runs on every exit, before any expiry test, as the exis
 (`SD_TEST_REBUILD_MOSI_AFTER_READ`, `RC_ARM_REBUILD_MOSI`) are superseded by the fix and are removed in the same
 change; recovery #9's default expectation becomes the measured H5 values (armed `-4`, recovery `0`) on every arm.
 
+**The fix as landed (2026-10-04, container gates green, NOT yet bench-verified):** `readSector` / `readSectors` clear
+MOSI and drive it high for the burst, then rebuild it with `initSPIPins`' sequence; `writeSector` / `writeSectors`
+clear MISO for the burst and rebuild it with `pinfloat` + `readSector`'s MISO sequence. All new statements are Spin2
+outside the `ORG…END` burst blocks, so the SCK-reset-to-`XINIT` phase is untouched. The arms are deleted; recovery #9
+expects armed `-4`, recovery `0` on every short-clock arm. Predicted for error_injection: #41 passes; #42's armed
+write returns `E_WRITE_REJECTED` with stop `WS_STOP_FD`; its recovery limbs depend on whether the card finds a `$FD`
+sent off its grid (not derivable by reading). Write-path half (H5w) is inferred and is what crossing 58 measures.
+
 **S9 (OPEN, recorded, not decoded) — run 4 hung in the DEFAULT build after #22**, the suite that completed 40/42 in
 35-36 s in crossings 55 and 56 on the same card. It died before #23's header with cog 0's observer line cut mid-word,
 then 38 s of silence. #13 walked the FAT for 18 s first, with the phase instrument reading `read-fat` on changing

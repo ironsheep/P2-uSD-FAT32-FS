@@ -283,6 +283,24 @@ dirh(miso)                      ' Re-enable
 - The streamer can now read the raw pin state directly
 - After capture, smart pin can be re-enabled for command/response handling
 
+### The Other Data Pin (added 2026-10-04, task 209)
+
+SCK clocks **every** sync-serial smart pin whose B-input it drives — not only the pin the
+streamer is using. MOSI (`P_SYNC_TX`) and MISO (`P_SYNC_RX`) both take their clock from SCK, so
+whichever of them is not in the transfer is clocked by every SCK edge of the burst unless it is
+taken out of smart-pin mode. A burst whose SCK count is not a multiple of 8 cycles then leaves that
+pin's shifter part-way through a word, and every later byte through it is misframed until the pin
+is reset. The driver therefore treats the other pin exactly like the transfer pin:
+
+- **Read burst:** `pinclear(mosi)` then `pinh(mosi)` — out of smart-pin mode and held high (a
+  DataIn held high carries no command start bit). Afterwards `pinfloat(mosi)`, `WRPIN`, `WXPIN`,
+  `pinh(mosi)` — `initSPIPins`' own sequence, so the shifter restarts at a word boundary.
+- **Write burst:** `pinclear(miso)` — out of smart-pin mode, a floating input. Afterwards
+  `pinfloat(miso)`, `WRPIN`, `WXPIN`, `pinh(miso)`.
+
+Both rebuilds run on every exit from the burst, before the timeout check, as the transfer pin's own
+rebuild does.
+
 ### Test Evidence
 
 From `SD_streamer_lut_test.spin2` on 2026-01-23:
@@ -339,6 +357,8 @@ PRI readSector_streamer(sector) : result | xfrq, stream_mode, clk_count, init_ph
 
   ' 1. DISABLE MISO smart pin before streamer capture
   fltl    miso                              ' Reset smart pin
+  ' 1b. Take MOSI out of smart-pin mode and hold it high (see "The Other Data Pin");
+  '     reset and rebuild it after the burst, beside MISO in step 6
 
   ' 2. Calculate NCO for SPI speed
   xfrq := $4000_0000 / spi_half_period      ' e.g., $0924_9249 for wxpin #7
@@ -383,8 +403,10 @@ PRI writeSector_streamer(sector) : result | xfrq, stream_mode, clk_count
 
   ' === STREAMER TRANSFER ===
 
-  ' For writes, smart pin on MOSI can stay active or be disabled
-  ' Streamer drives the pin directly
+  ' For writes, take MOSI out of smart-pin mode and DRVL it before XINIT -- the streamer
+  ' drives the pin directly, and a P_SYNC_TX left running corrupts its output
+  ' (TECHNICAL-DECISIONS.md TD-007). Take MISO out of smart-pin mode too (see "The Other
+  ' Data Pin"), and rebuild both after the burst.
 
   ' 1. Calculate NCO for SPI speed
   xfrq := $4000_0000 / spi_half_period
@@ -416,7 +438,7 @@ When streamer transfers fail, verify:
 1. **NCO Calculation**: `xfrq = $4000_0000 / wxpin_value`
 2. **Mode Word**: Correct mode, pin position, bit count
 3. **Order**: wypin → waitx → xinit (for reads), xinit → wypin (for writes)
-4. **Smart Pin Interference**: MISO smart pin disabled before read
+4. **Smart Pin Interference**: MISO smart pin disabled before read; the OTHER data pin (MOSI on a read, MISO on a write) out of smart-pin mode for the burst and reset after it
 5. **FIFO Setup**: wrfast/rdfast before xinit
 6. **X_WRITE_ON**: Bit 23 set for capture modes
 7. **X_ALT_ON**: Bit 16 set for MSB-first SPI

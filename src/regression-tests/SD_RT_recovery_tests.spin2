@@ -6,7 +6,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... FEB 2026
-''   Updated.... 23 SEP 2026
+''   Updated.... 4 OCT 2026
 ''
 '' =================================================================================================
 ''
@@ -24,14 +24,11 @@
 ''
 '' Discriminator arms (compile-time, off by default):
 ''   -D RC_ARM_SHORT_CLOCK_16   withhold 16 SCK transitions (byte-aligned) instead of 8
-''   -D RC_ARM_SHORT_CLOCK_24   withhold 24 (12 bits: a half-byte left over) -- the phase model's persist case
-''   -D RC_ARM_SHORT_CLOCK_32   withhold 32 (16 bits: whole bytes) -- the phase model's recover case
+''   -D RC_ARM_SHORT_CLOCK_24   withhold 24 (12 bits: a half-byte left over)
+''   -D RC_ARM_SHORT_CLOCK_32   withhold 32 (16 bits: whole bytes)
 ''   -D RC_ARM_REMOUNT          after the misaligned read, unmount and mount before the recovery read
 ''   -D RC_ARM_CAPTURE_R1       print the last R1 cmd() saw after the misaligned read and
 ''                              after the read that follows it
-''   -D RC_ARM_REBUILD_MOSI     compile the driver's MOSI rebuild after every read burst
-''                              (SD_TEST_REBUILD_MOSI_AFTER_READ) and turn on RC_ARM_CAPTURE_R1:
-''                              the H5 discriminator -- does the slip live in the host's MOSI pin?
 ''
 '' Depends on: Phase 4 CRC error injection test hooks
 ''
@@ -94,38 +91,6 @@ CON
 ' stamp is a hub write inside the timed path, and the characterization instruments must not
 ' be measuring it. A regression suite is not a characterization instrument.
 #pragma exportdef SD_INCLUDE_MAILBOX_CHECK
-
-' THE H5 ARM (task 209, POST-FAULT-CARD-STATE section 7). The driver symbol is EXPORTED, not defined:
-' a plain #define is file-local and would never reach micro_sd_fat32_fs.spin2. The test below
-' names sd.TEST_REBUILD_MOSI_AFTER_READ, a constant the driver declares only under that symbol,
-' so a build where the export did not arrive fails to compile rather than running the
-' unrebuilt driver under this arm's name.
-#ifdef RC_ARM_REBUILD_MOSI
-#pragma exportdef SD_TEST_REBUILD_MOSI_AFTER_READ
-#ifndef RC_ARM_CAPTURE_R1
-#define RC_ARM_CAPTURE_R1
-#endif
-#endif
-
-' What the short-clocked read in the misaligned-burst test must return FOLLOWS THE ARM
-' (sections 6 and 7 arithmetic, measured in crossings 55 and 56). A half-byte slip (8 or 24 withheld)
-' misframes the retry's CMD17 R1 and the read quits E_IO_ERROR; a whole-byte slip (16 or 32)
-' leaves the R1s clean, every attempt fails its CRC, and the read returns E_CRC_ERROR. Under
-' RC_ARM_REBUILD_MOSI the expectation is H5's prediction, E_CRC_ERROR on every arm: with MOSI
-' rebuilt the retries' R1s are clean too.
-#ifdef RC_ARM_SHORT_CLOCK_16
-#define RC_EXPECT_ARMED_CRC_ERROR
-#endif
-#ifdef RC_ARM_SHORT_CLOCK_32
-#ifndef RC_EXPECT_ARMED_CRC_ERROR
-#define RC_EXPECT_ARMED_CRC_ERROR
-#endif
-#endif
-#ifdef RC_ARM_REBUILD_MOSI
-#ifndef RC_EXPECT_ARMED_CRC_ERROR
-#define RC_EXPECT_ARMED_CRC_ERROR
-#endif
-#endif
 
 OBJ
     sd    : "micro_sd_fat32_fs"
@@ -537,9 +502,9 @@ PRI runTests() | result, handle, handle0, handle1, handle2, bytesRead, bytesRead
     ' the card still owes only its CRC when the bound fires -- the state a real expiry
     ' leaves -- and readSector()'s teardown reads that CRC before deselecting.
     '
-    ' RUN FIRST IN THE GROUP ON PURPOSE: the short-clock test below leaves an OPEN failure
-    ' (its recovery read measured -7 on 2026-09-22), and this test must not inherit
-    ' whatever state that leaves the card in.
+    ' RUN FIRST IN THE GROUP ON PURPOSE: the short-clock test below deliberately misaligns
+    ' a burst (its recovery read measured -7 from 2026-09-22 until task 209 fixed the cause),
+    ' and this test must not inherit whatever state that leaves the card in.
     '
     ' ON A DRIVER WITHOUT THE BOUND THIS TEST DOES NOT FAIL -- IT HANGS THE WORKER COG
     ' FOREVER, as the bench measured on 2026-09-04 (a caller asleep in WAITATN, 600 s,
@@ -582,14 +547,26 @@ PRI runTests() | result, handle, handle0, handle1, handle2, bytesRead, bytesRead
     ' answers the next command after a misaligned burst. The expiry itself is the test
     ' above, driven by setTestForceStreamerStall().
     '
-    ' TWO DISCRIMINATOR ARMS, for the one reading the trace left OPEN -- why the clean
-    ' read that follows was measured failing E_IO_ERROR (2026-09-22 213952):
-    '   -D RC_ARM_SHORT_CLOCK_16  withholds 16 transitions (8 bits, byte-aligned) instead of
-    '                             8. The recovery read passes -> the 4-bit framing drift was
-    '                             the cause; still E_IO_ERROR -> the card is still in its data
-    '                             state, or a leftover data byte is being read as R1.
+    ' WHAT A SHORT BURST USED TO BREAK, AND WHY IT NO LONGER DOES (task 209). SCK clocks
+    ' every sync-serial pin whose B-input it drives, and MOSI's P_SYNC_TX is one. It used to
+    ' stay in smart-pin mode through the read burst, so a burst whose SCK count was not a
+    ' multiple of 8 cycles left its shifter part-way through a word, and every later command
+    ' went out misframed by the leftover bits until a remount: 8 or 24 withheld (a half-byte
+    ' left over) read -7 with R1 $0F, then -7 with R1 $4F, every time (crossings 54-56).
+    ' readSector now takes MOSI out of smart-pin mode for the burst and resets it after, so
+    ' only the card's own framing is disturbed -- and raising CS between attempts restarts
+    ' that (spec 7.2: the card counts clocks from the assertion of CS).
+    '
+    ' PRE-REGISTERED for EVERY arm -- 8 (default), 16, 24, 32, and REMOUNT after 8:
+    '   armed read -4 (E_CRC_ERROR) with R1 $00 -- each attempt's CMD17 is answered cleanly
+    '       and each attempt fails its data CRC, until the retries run out
+    '   recovery read 0 with R1 $00
+    ' Crossing 57 measured exactly this with the default 8 withheld and MOSI reset after
+    ' the burst (suite 10/10), against a same-session control that still read -7. ANY -7
+    ' here means the fix is incomplete: a shifter is still being clocked through a burst it
+    ' was not armed for.
     '   -D RC_ARM_CAPTURE_R1      prints the R1 byte cmd() last saw after the armed read and
-    '                             after the recovery read -- the refused CMD17 R1 itself.
+    '                             after the recovery read -- the two R1s named above.
     utils.startTest(@"short-clocked burst fails its CRC, and the card is still readable after")
     utils.setCheckCountPerTest(3)
 
@@ -597,30 +574,9 @@ PRI runTests() | result, handle, handle0, handle1, handle2, bytesRead, bytesRead
     result := sd.readSectorRaw(RAW_PROBE_SECTOR, @readBuffer)
     utils.evaluateSubValue(result, @"control: normal raw read succeeds", 0)
 
-    ' LIMB 2 -- armed. PREDICTED FROM THE TRACE, MEASURED AT THE NEXT CROSSING: every
-    ' attempt is short, so attempt 1 fails its CRC and retries, and a retry's CMD17 R1
-    ' carries a bit of R1_FATAL_MASK -- readSector() reports E_IO_ERROR. No E_TIMEOUT is
-    ' reachable on this path. (The 2026-09-22 run measured -7 here against the old
-    ' E_TIMEOUT expectation -- the value this prediction names.)
-    ' THE PHASE ARMS (crossing 56). Crossings 54/55 measured: 8 withheld transitions (a 4-bit
-    ' slip on the first burst) leave every later R1 misframed; 16 per burst over three CRC
-    ' retries (24 bits, whole bytes) leave them clean and recovery succeeds. The phase model
-    ' says persistence follows (bits slipped) mod 8, not the size of the slip:
-    '   _24 -- 12 bits on the first burst, 4 left over: predicted to PERSIST like _8
-    '   _32 -- 16 bits per burst, whole bytes: predicted to RECOVER like _16
-    '
-    ' THE H5 ARM (task 209), -D RC_ARM_REBUILD_MOSI, run with the default 8 withheld. The
-    ' driver resets and rebuilds MOSI after every read burst, as initSPIPins does at mount.
-    ' PRE-REGISTERED, read from the two RC_ARM_CAPTURE_R1 lines:
-    '   recovery read status 0, R1 $00 (armed read -4, R1 $00)   -> H5: the slip lived in the
-    '       host's MOSI shifter, and the fix belongs in the read path's MOSI handling
-    '   recovery read -7, R1 $4F (armed read -7, R1 $0F)          -> the CARD carries the slip
-    '       across CS, against spec 7.2, and re-initialisation is the measured remedy
-    '   anything else -> a third behaviour; stop and read it before choosing a fix
-    ' Both sub-checks below expect H5's values, so the card verdict fails both of them.
-#ifdef RC_ARM_REBUILD_MOSI
-    debug("  RC_ARM_REBUILD_MOSI: driver MOSI rebuild compiled in, marker=", udec_(sd.TEST_REBUILD_MOSI_AFTER_READ))
-#endif
+    ' LIMB 2 -- armed. Every attempt is short-clocked the same way, so every attempt fails
+    ' its CRC and readSector() returns E_CRC_ERROR after MAX_READ_CRC_RETRIES. No E_TIMEOUT
+    ' is reachable on this path: the streamer finishes on its NCO.
 #ifdef RC_ARM_SHORT_CLOCK_16
     sd.setTestForceShortClock(16)
 #else
@@ -639,19 +595,13 @@ PRI runTests() | result, handle, handle0, handle1, handle2, bytesRead, bytesRead
     cmdR1, cmdR1Op := sd.getCmdLastR1()
     debug("  RC_ARM_CAPTURE_R1 after ARMED read: status=", sdec_(result), " last cmd=CMD", udec_(cmdR1Op), " R1=", sdec_(cmdR1), " (", uhex_byte_(cmdR1), ")")
 #endif
-#ifdef RC_EXPECT_ARMED_CRC_ERROR
-    utils.evaluateSubValue(result, @"armed: short clock with clean R1s fails the read E_CRC_ERROR (whole-byte slip, or MOSI rebuilt)", sd.E_CRC_ERROR)
-#else
-    utils.evaluateSubValue(result, @"armed: short clock fails the read E_IO_ERROR (predicted from the trace, measured at the next crossing)", sd.E_IO_ERROR)
-#endif
+    utils.evaluateSubValue(result, @"armed: short clock fails the CRC on every attempt, the read returns E_CRC_ERROR", sd.E_CRC_ERROR)
 
 #ifdef RC_ARM_REMOUNT
-    ' THE REMEDY ARM (crossing 56): does a full re-initialisation realign a half-byte slip?
-    ' Every init clock count is whole bytes (INIT_DUMMY_BYTES, POST_INIT_DUMMY_REPS,
-    ' RECOVERY_FLUSH_CLKS), so if the offset lived in the card's bit counter a re-init could
-    ' not undo it. Crossing 54 suggests it does: the test after this one re-initialises and
-    ' passed. If the read below succeeds, "re-initialise on a misframed R1" is a remedy the
-    ' driver can take; if the mount fails, it is not.
+    ' THE REMOUNT ARM (crossing 56): an unmount and mount between the misaligned read and
+    ' the recovery read. Before task 209 this was the only thing that cleared the slip,
+    ' because initSPIPins reset MOSI. With the fix it should change nothing: the armed read
+    ' is -4, the unmount and mount are 0, and the recovery read is 0, as on every other arm.
     result := sd.unmount()
     debug("  RC_ARM_REMOUNT unmount after the misaligned read: ", sdec_(result))
     result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
@@ -659,8 +609,8 @@ PRI runTests() | result, handle, handle0, handle1, handle2, bytesRead, bytesRead
 #endif
 
     ' LIMB 3 -- the FALSIFICATION. Nothing about a misaligned burst should stop the NEXT
-    ' read from succeeding; measured -7 on 2026-09-22, and the discriminator arms above
-    ' exist to say why. Left expecting success on purpose.
+    ' read from succeeding. Measured -7 from 2026-09-22 until task 209 found the cause in
+    ' MOSI's shifter; a -7 here now says a shifter is still being clocked through a burst.
     result := sd.readSectorRaw(RAW_PROBE_SECTOR, @readBuffer)
 #ifdef RC_ARM_CAPTURE_R1
     cmdR1, cmdR1Op := sd.getCmdLastR1()

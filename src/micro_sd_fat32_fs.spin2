@@ -998,13 +998,6 @@ CON ' CMD8 / ACMD41 / OCR constants
   CMD59_CRC_OFF       = 0                                                     ' ... and 0 turns it off. This is the state the SPI interface powers up in
   OCR_CCS_SHIFT       = 30                                                    ' Card Capacity Status bit position
 
-#ifdef SD_TEST_REBUILD_MOSI_AFTER_READ
-CON ' Measurement arm marker (task 209) -- exists ONLY when the arm is compiled in
-  ' A consumer that asks for the arm names this constant, so a build where the arm's symbol
-  ' did not reach this file fails to compile instead of running a silent default-path control.
-  TEST_REBUILD_MOSI_AFTER_READ = 1
-#endif
-
 CON ' Card initialization timing
   POWER_ON_DELAY_MS        = 100                                              ' VDD stabilization delay (spec: 1ms minimum)
   INIT_SPI_FREQ            = 400_000                                          ' 400 kHz per SD spec during init
@@ -11836,8 +11829,8 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
       ' DIAGNOSTIC (staged AHEAD of the timing window): buffer state as it stood
       ' before the streamer burst. This capture used to sit between the MISO
       ' teardown and the ORG block, which is inside the window. Staging it here
-      ' reports identical values: only pinclear(_miso)/pinf(_miso) intervene, and
-      ' neither writes hub memory nor changes spi_period.
+      ' reports identical values: only the MISO and MOSI pin clears intervene, and
+      ' none of them writes hub memory or changes spi_period.
 #ifdef SD_INCLUDE_DEBUG
       diag_before_b0 := BYTE[p_buf]
       diag_before_b1 := BYTE[p_buf+1]
@@ -11850,9 +11843,9 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
       ' Pattern: SETXFRQ -> WRFAST -> WYPIN(clk) -> WAITX -> XINIT -> WAITXFI
       ' CRITICAL: Must disable MISO smart pin before streamer capture!
       '
-      ' TIMING WINDOW OPENS at the pinclear below and CLOSES at the pinh(_miso)
-      ' restore after END. Nothing but the transfer itself belongs between those
-      ' two points -- instrumentation least of all, gated or not.
+      ' TIMING WINDOW OPENS at the pinclear below and CLOSES at the MOSI rebuild
+      ' after END. Nothing but the transfer itself belongs between those two
+      ' points -- instrumentation least of all, gated or not.
 
       ' CRITICAL FIX: Disable MISO smart pin before streamer capture
       ' The streamer captures from IN, and while a smart-pin mode runs on MISO its IN is
@@ -11862,6 +11855,19 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
       ' Verified fix: 2026-01-23 in SD_streamer_lut_test.spin2
       pinclear(_miso)                                                           ' Clear smart pin mode
       pinf(_miso)                                                               ' Float pin (input mode)
+
+      ' *** MOSI LEAVES SMART-PIN MODE FOR THE BURST TOO, AND IS HELD HIGH. *** SCK clocks
+      ' every sync-serial pin whose B-input it drives, and MOSI's P_SYNC_TX takes its clock
+      ' from SCK (initSPIPins). Left in that mode, its shifter counts every SCK edge of this
+      ' burst with no word loaded for them, and a burst whose SCK count is not a multiple of
+      ' 8 cycles leaves it part-way through a word -- so every later command goes out
+      ' misframed by the leftover bits until something resets the pin (task 209: measured,
+      ' and cured by resetting MOSI after the burst). With the mode cleared there is no shifter to
+      ' clock. HIGH because the host has nothing to send during a data block, and a DataIn
+      ' held high carries no command start bit (spec 7.3.1.1, Table 7-1: a command starts
+      ' with a '0') -- which matters in a CMD18 stream, where the card listens for CMD12.
+      pinclear(mosi)                                                            ' Clear smart pin mode (WRPIN=0, DIR=0)
+      pinh(mosi)                                                                ' Drive high as plain GPIO (DIR=1, OUT=1)
 
       ' STREAMER BULK TRANSFER: 512 bytes from MISO to hub via DMA
       ' Phase 1.5 reorder (per @evanh, KB-verified against
@@ -11932,31 +11938,23 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
       WRPIN(_miso, spi_rx_mode)                                                 ' P_SYNC_RX | B-input->SCK
       WXPIN(_miso, miso_wxpin)                                                  ' Phase 2: adaptive sample mode
       pinh(_miso)                                                               ' DIRH - enable smart pin
-      ' TIMING WINDOW CLOSES HERE.
 
-#ifdef SD_TEST_REBUILD_MOSI_AFTER_READ
-      ' *** MEASUREMENT ARM, -D SD_TEST_REBUILD_MOSI_AFTER_READ (task 209). NOT THE FIX, NOT
-      ' SHIPPABLE, AND ABSENT FROM EVERY BUILD THAT DOES NOT DEFINE IT. ***
-      ' MISO and SCK are reset around this burst; MOSI never is. Its P_SYNC_TX smart pin takes
-      ' its clock from SCK (initSPIPins), so it sees every SCK edge of the burst, and
-      ' sp_transfer_8 only writes X and Y to it and never resets it. H5 says a burst whose SCK
-      ' count is not a multiple of 8 cycles leaves MOSI's shifter part-way through a word, so
-      ' every later command frame goes out that many bits out of step -- and a remount cures it
-      ' only because initSPIPins resets MOSI. This rebuilds MOSI here with initSPIPins' own
-      ' sequence (reset, mode, X, enable), outside the timing window and ahead of the expiry
-      ' test so both paths take it. If a short-clocked read then recovers without a remount,
-      ' the slip lived in MOSI; if it still fails, it lives in the card.
-      pinfloat(mosi)                                                            ' FLTL - reset smart pin, as initSPIPins does
+      ' Rebuild MOSI's transmitter -- on BOTH paths, BEFORE the timeout check, for the same
+      ' reason as MISO: the CRC bytes, the expiry path's CRC drain and every later command
+      ' go out through it. initSPIPins' own sequence, so the pin comes back exactly as mount
+      ' left it: pinfloat() is the reset (DIR low holds a smart pin in reset), then mode, X,
+      ' and enable -- an empty shifter starting at a word boundary.
+      pinfloat(mosi)                                                            ' FLTL - reset smart pin
       WRPIN(mosi, spi_tx_mode)                                                  ' P_SYNC_TX | P_OE | B-input->SCK
       WXPIN(mosi, %1_00111)                                                     ' Start-stop mode, 8 bits
       pinh(mosi)                                                                ' DIRH - enable smart pin
-#endif
+      ' TIMING WINDOW CLOSES HERE.
 
       ' *** A BOUNDED WAIT THAT NOBODY READS IS STILL A HANG, JUST A QUIETER ONE. ***
       ' The streamer did not finish inside XFI_POLL_LIMIT. The PASM block has torn it down
-      ' and re-enabled SCK, and MISO's receiver is restored above, so the bus is left usable;
-      ' what is left is to leave the CARD in a known place and make sure the caller is TOLD
-      ' rather than handed a buffer that was never filled.
+      ' and re-enabled SCK, and MISO's receiver and MOSI's transmitter are rebuilt above, so
+      ' the bus is left usable; what is left is to leave the CARD in a known place and make
+      ' sure the caller is TOLD rather than handed a buffer that was never filled.
       if xfi_late
         DEBUG[CH_RECOVER]("  [readSector] STREAMER TIMEOUT -- burst did not complete, torn down, xfi_late=", udec_(xfi_late), " (2 = SCK finished, CRC drained)")
         ' *** FINISH THE CARD'S TRANSACTION IF, AND ONLY IF, THE CLOCK PIN SAYS WE CAN. ***
@@ -12010,7 +12008,7 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
       ' place and on some paths is never reached. This point is the first one outside
       ' the window that is still straight-line from the old site, so every path
       ' records exactly what it recorded before. Nothing between END and here writes
-      ' p_buf, data, sector or buf_type: WRPIN/WXPIN/pinh touch pin registers only.
+      ' p_buf, data, sector or buf_type: pinfloat/WRPIN/WXPIN/pinh touch pin registers only.
 #ifdef SD_INCLUDE_DEBUG
       diag_last_sector := sector
       diag_last_buftype := buf_type
@@ -12193,6 +12191,11 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
         ' Disable MISO smart pin before streamer capture
         pinclear(_miso)
         pinf(_miso)
+        ' ...and take MOSI out of smart-pin mode, held high, for every block's burst: SCK
+        ' clocks every sync-serial pin whose B-input it drives, so a P_SYNC_TX MOSI would be
+        ' clocked through the burst and could be left mid-word. See readSector for the note.
+        pinclear(mosi)                                                          ' Clear smart pin mode (WRPIN=0, DIR=0)
+        pinh(mosi)                                                              ' Drive high as plain GPIO (DIR=1, OUT=1)
 
         ' Streamer bulk transfer: 512 bytes from MISO to hub.
         ' LAYOUT-INVARIANCE (2026-08-12): SETXFRQ/WRFAST hoisted above the SCK
@@ -12251,19 +12254,19 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
         WRPIN(_miso, spi_rx_mode)
         WXPIN(_miso, miso_wxpin)                                                ' Phase 2: adaptive sample mode
         pinh(_miso)
-#ifdef SD_TEST_REBUILD_MOSI_AFTER_READ
-        ' MEASUREMENT ARM (task 209), the same four lines as readSector's: see the note there.
-        pinfloat(mosi)                                                          ' FLTL - reset smart pin, as initSPIPins does
+        ' Rebuild MOSI with initSPIPins' sequence -- on BOTH paths, BEFORE the timeout check:
+        ' the CRC bytes, the next block's token wait and the closing CMD12 all go out through
+        ' it. pinfloat() is the reset, so the shifter restarts at a word boundary.
+        pinfloat(mosi)                                                          ' FLTL - reset smart pin
         WRPIN(mosi, spi_tx_mode)                                                ' P_SYNC_TX | P_OE | B-input->SCK
         WXPIN(mosi, %1_00111)                                                   ' Start-stop mode, 8 bits
         pinh(mosi)                                                              ' DIRH - enable smart pin
-#endif
 
         ' *** A BOUNDED WAIT THAT NOBODY READS IS STILL A HANG, JUST A QUIETER ONE. ***
         ' The streamer did not finish inside XFI_TIMEOUT_CLKS. The PASM block has torn it down
-        ' and re-enabled SCK, and MISO's receiver is restored above, so the bus is left usable;
-        ' what is left is to make sure the caller is TOLD rather than handed a buffer that was
-        ' never filled.
+        ' and re-enabled SCK, and MISO's receiver and MOSI's transmitter are rebuilt above, so
+        ' the bus is left usable; what is left is to make sure the caller is TOLD rather than
+        ' handed a buffer that was never filled.
         if xfi_late
           DEBUG[CH_RECOVER]("  [readSectors] STREAMER TIMEOUT -- burst did not complete, torn down")
           ' CS STAYS LOW HERE -- do NOT deselect. The card is still mid-CMD18 stream, and CMD12
@@ -12662,6 +12665,17 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
     pinclear(_mosi)                                                             ' Clear smart pin mode (WRPIN=0, DIR=0)
     pinl(_mosi)                                                                 ' Drive pin low (DIR=1, output mode)
 
+    ' *** MISO LEAVES SMART-PIN MODE FOR THE BURST TOO -- the mirror image of the read
+    ' path's MOSI. *** SCK clocks every sync-serial pin whose B-input it drives, and MISO's
+    ' P_SYNC_RX takes its clock from SCK (initSPIPins). Left in that mode, its receiver
+    ' counts every SCK edge of this burst, and a burst whose SCK count is not a multiple of
+    ' 8 cycles leaves it part-way through a word -- so the data-response token, the busy
+    ' bytes and every later reply would be read misframed by the leftover bits (task 209).
+    ' sp_transfer_8 re-arms it with WXPIN/AKPIN/DIRH, which is not a reset. With the mode
+    ' cleared there is nothing to clock, and the host reads nothing while it sends a data
+    ' block, so the pin is left a floating input.
+    pinclear(miso)                                                              ' Clear smart pin mode (WRPIN=0, DIR=0): a floating input
+
     ' Streamer TX with LAYOUT-INVARIANT clock alignment (2026-08-12):
     '   1. SETXFRQ and RDFAST execute BEFORE the SCK reset. RDFAST's blocking
     '      FIFO fill is documented at 10-17 sysclks (p2kbPasm2Rdfast) -- an
@@ -12841,11 +12855,20 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
     WXPIN(_mosi, %1_00111)                                                      ' Start-stop mode, 8 bits
     pinh(_mosi)                                                                 ' DIRH - enable smart pin
 
+    ' Rebuild MISO's receiver -- on BOTH paths, BEFORE the timeout check: the data-response
+    ' token, the busy bytes and every later reply arrive through it. The sequence readSector
+    ' uses for MISO, preceded by the reset: pinfloat() holds DIR low, which is what resets a
+    ' smart pin, so the receiver restarts at a word boundary.
+    pinfloat(miso)                                                              ' FLTL - reset smart pin
+    WRPIN(miso, spi_rx_mode)                                                    ' P_SYNC_RX | B-input->SCK
+    WXPIN(miso, miso_wxpin)                                                     ' Phase 2: adaptive sample mode
+    pinh(miso)                                                                  ' DIRH - enable smart pin
+
     ' *** A BOUNDED WAIT THAT NOBODY READS IS STILL A HANG, JUST A QUIETER ONE. ***
     ' The streamer did not finish inside XFI_TIMEOUT_CLKS. The PASM block has torn it down
-    ' and re-enabled SCK, and MOSI's transmitter is rebuilt above, so the bus is left usable;
-    ' what is left is to make sure the caller is TOLD rather than handed a success for a
-    ' sector that was never sent.
+    ' and re-enabled SCK, and MOSI's transmitter and MISO's receiver are rebuilt above, so the
+    ' bus is left usable; what is left is to make sure the caller is TOLD rather than handed a
+    ' success for a sector that was never sent.
     if xfi_late
       DEBUG[CH_RECOVER]("  [writeSector] STREAMER TIMEOUT -- burst did not complete, torn down")
       pinh(cs)                                              '  deselect: the transfer is abandoned
@@ -13098,6 +13121,10 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
 
         pinclear(_mosi)                                                         ' Clear smart pin mode
         pinl(_mosi)                                                             ' Drive pin low (output mode)
+        ' ...and take MISO out of smart-pin mode for every block's burst: SCK clocks every
+        ' sync-serial pin whose B-input it drives, so a P_SYNC_RX MISO would be clocked
+        ' through the burst and could be left mid-word. See writeSector for the note.
+        pinclear(miso)                                                          ' Clear smart pin mode (WRPIN=0, DIR=0): a floating input
 
         ' The bounded-WAITXFI pair: cleared before every burst so a timeout can never be
         ' inherited from an earlier one, and the limit is passed in as a register because
@@ -13136,12 +13163,19 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
         WRPIN(_mosi, spi_tx_mode)
         WXPIN(_mosi, %1_00111)
         pinh(_mosi)
+        ' Rebuild MISO -- on BOTH paths, BEFORE the timeout check: this block's data-response
+        ' token and busy bytes, and the stop sequence after the loop, all arrive through it.
+        ' pinfloat() is the reset, so the receiver restarts at a word boundary.
+        pinfloat(miso)                                                          ' FLTL - reset smart pin
+        WRPIN(miso, spi_rx_mode)                                                ' P_SYNC_RX | B-input->SCK
+        WXPIN(miso, miso_wxpin)                                                 ' Phase 2: adaptive sample mode
+        pinh(miso)                                                              ' DIRH - enable smart pin
 
         ' *** A BOUNDED WAIT THAT NOBODY READS IS STILL A HANG, JUST A QUIETER ONE. ***
         ' The streamer did not finish inside XFI_TIMEOUT_CLKS. The PASM block has torn it down
-        ' and re-enabled SCK, and MOSI's transmitter is rebuilt above, so the bus is left usable;
-        ' what is left is to make sure the caller is TOLD rather than handed a success for a
-        ' sector that was never sent.
+        ' and re-enabled SCK, and MOSI's transmitter and MISO's receiver are rebuilt above, so
+        ' the bus is left usable; what is left is to make sure the caller is TOLD rather than
+        ' handed a success for a sector that was never sent.
         if xfi_late
           DEBUG[CH_RECOVER]("  [writeSectors] STREAMER TIMEOUT -- burst did not complete, torn down")
           ' CS STAYS LOW HERE -- do NOT deselect. failure_path is still 0 (unset), so the

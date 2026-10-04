@@ -874,6 +874,15 @@ Symptoms: `$A3→$D1`, `$D0→$E8`, `DEADBEEF→EF56DF77`, `$55AA→$2AD5`.
 
 **Note:** readSector uses the same `pinclear(_miso)` / `pinf(_miso)` pattern for MISO before the streamer RX. This works correctly on all cards tested.
 
+**Addendum 2026-10-04 (task 209): the cycle covers the OTHER data pin too.** Finding 4's "SCK is
+safe" holds for SCK itself, but SCK clocks every sync-serial smart pin whose B-input it drives — and
+during a write burst that includes MISO (`P_SYNC_RX`), which this decision left in smart-pin mode;
+during a read burst, MOSI. A burst whose SCK count is not a multiple of 8 cycles leaves that pin's
+shifter mid-word, and every later byte through it is misframed until the pin is reset (measured on
+the read side, crossing 57). Every streamer burst now also takes the other data pin out of
+smart-pin mode — MISO floating on a write, MOSI driven high on a read — and resets and rebuilds it
+afterwards with `pinfloat` → `WRPIN` → `WXPIN` → `pinh`, on every exit path.
+
 ---
 
 ## TD-008: FAT High 4 Bits Not Preserved on Delete
