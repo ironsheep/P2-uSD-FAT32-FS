@@ -385,40 +385,37 @@ run observed is in `SOCKET-SHMOO-RUN-NOTES.md`.
 | — | BENCH RUN ORDER — 2026-10-03, CROSSING 54 (at `365e138`, default build). SPENT — RAN as session 152 (`be0e178`). **Verified:** «#211» (multiblock 10/10 ×2, #8 `-4`/`2`, the `$FD` test `stop=1`); «#212» (`guard=BROKEN`, END_SESSION, `worker_buffers` intact — `checkGuard` prints only on a violation); «#209»'s real single-block stall (recovery #8 pass, mid-block `0`); multicog READ-BACK `28 of 28 match` 3 of 3 (H1 out). **Findings:** a short-clocked burst leaves the bus misframed — R1 `$0F`, `$4F`, CMD12 `$F0` (a clean `$00` four bits out of step) — recovery #9 `-7`; error_injection's misaligned read broke everything after it, controls included, so the stall group's reading was contamination; the card would not init after error_injection until a cycle. multicog 7b: stress `-3` on all three workers with every counter 0, then `error()`/`unmount()` `-3`. ⛔ The brief's own defects: "observer ticking" again asked of a run under 1 s, and multiblock's test count was named 11 (it is 10). Analysis `DOCs/Analysis/POST-FAULT-CARD-STATE-2026-10-03.md` §5 (H4, the half-byte slip). |
 | — | BENCH RUN ORDER — 2026-10-03, CROSSING 55 (at `f6bcc98`, default build). SPENT — RAN as session 152 (`5050b59`). **The CMD18 stall group passes** run first — «#198»'s CS-before-stop fix and the changelog's "no longer leaves the card mid-stream" are MEASURED. **A whole-byte short clock recovers** (`RC_ARM_SHORT_CLOCK_16`: armed `-4` R1 `$00`, recovery `0` R1 `$00`), so the half-byte PHASE is the mechanism (analysis §6, H4′). multicog 16/16 ×3, no `-3`, no R1 captured. Misaligned read fails as c54; misaligned write's armed and `$FD`-stop checks now pass (its control is broken by the read group before it). No reformat failed; error_injection ran last, so its card-kill was not tested. |
 | — | BENCH RUN ORDER — 2026-10-04, CROSSING 56 (at `d8b788e`, default build). SPENT — RAN as session 153 (`45e0e9d`). **H4′ measured on four arms:** 24 withheld persists (armed `-7` R1 `$0F`, recovery `-7` R1 `$4F`), 32 recovers (armed `-4`, recovery `0` R1 `$00`). **A remount realigns** (unmount `-7`, mount `0`, recovery `0`). The closing reformat straight after error_injection initialised (S3 not reproduced); #41/#42 as c55. multicog 16/16 ×3, no `-3`. Read into analysis §7, which then found spec §7.2 against a card-side slip and named H5 (the host's MOSI shifter). |
+| — | BENCH RUN ORDER — 2026-10-04, CROSSING 57 (at `b165fe9`). SPENT — RAN as session 153 (`899ecd5`). **H5 CONFIRMED:** the MOSI-rebuild arm recovered the 8-withheld slip 10/10 (`marker=1`, armed `-4` R1 `$00`, recovery `0`) against a same-session control that reproduced it (`-7` `$0F`/`$4F`); #41 passed under the arm; #42 failed a new set (H5w, the write path's MISO, named by reading). The default error_injection HUNG after #22 (S9, analysis §8). Every md5 pair differed. Fixed at root in `6fd3172`. |
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-10-04, CROSSING 57. *** THIS IS THE ORDER ***
+# ⭐ BENCH RUN ORDER — 2026-10-04, CROSSING 58. *** THIS IS THE ORDER ***
 
-**PLAN ITEM:** «#209» — decide WHERE the half-byte slip lives: in the host's MOSI smart pin (H5) or in the card (H4′-card). The answer picks the fix.
+**PLAN ITEM:** «#209» — verify the root-cause fix (`6fd3172`: every streamer burst takes the other data pin out of smart mode) on the read path (confirmed mechanism) and the write path (H5w, inferred), and re-run S9 — the default error_injection that hung after #22 in crossing 57 — as the first suite after a power cycle.
 
-**ROOT CAUSE:** DOCs/Analysis/POST-FAULT-CARD-STATE-2026-10-03.md §7 — **not named; this crossing is a DISCRIMINATION** with one named product. Spec §7.2 says the card counts clocks from CS assertion, so a card that carries a slip across CS breaks the spec; the read burst resets MISO and SCK but never MOSI, whose sync-TX pin is clocked by the same SCK. The arm rebuilds MOSI after every read burst. The recovery read then succeeding without a remount names H5; still failing names the card.
+**ROOT CAUSE:** DOCs/Analysis/POST-FAULT-CARD-STATE-2026-10-03.md §8 — **NAMED and fixed:** SCK clocks every sync-serial pin whose B-input it drives; a read burst left MOSI's shifter, and a write burst left MISO's receiver, clocked and un-reset. This crossing is the VERIFICATION, plus one re-run of an unnamed hang (S9) whose product is a named quantity: does it recur, and where.
 
-**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print **`b165fe9`**; `git log --oneline -1 -- src/micro_sd_fat32_fs.spin2`
-must print **`b165fe9`**; `git log --oneline -1 -- src/regression-tests/` must print **`b165fe9`**. Anything else: stop, hand back
+**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print **`6fd3172`**; `git log --oneline -1 -- src/micro_sd_fat32_fs.spin2`
+must print **`6fd3172`**; `git log --oneline -1 -- src/regression-tests/` must print **`6fd3172`**. Anything else: stop, hand back
 without running.
 
 **BUILD:** the harness's ordinary suite build (default), plus the `-D` symbols exactly as written per run. ⛔ No `--stack-report`.
+⛔ `RC_ARM_REBUILD_MOSI` and `SD_TEST_REBUILD_MOSI_AFTER_READ` NO LONGER EXIST — the fix replaced them; never pass either.
 
-**NO POWER CYCLE NEEDED.** Crossing 56 left the board powered, its last program a reformat that completed, and the card freshly
-reformatted. Start with run 1's reformat. If that reformat cannot initialise, ask Stephen for a cycle, then start again at run 1.
+⚠ **ASK STEPHEN FOR A POWER CYCLE FIRST.** Crossing 57 left the P2 hung (run 4) and the card un-reformatted after it. After the
+cycle, run 1's reformat is the first program; run 1's suite is the first suite.
 
-**CARD: the RED Lexar A1 V30 U3 64GB (`$3354_9024`)**, seated, unchanged from crossing 56. Format authority: Stephen 2026-09-12
-(every catalog card except `$0000_0E2F`) and 2026-09-23 01:11Z for this card.
+**CARD: the RED Lexar A1 V30 U3 64GB (`$3354_9024`)**, seated, unchanged. Format authority: Stephen 2026-09-12 (every catalog
+card except `$0000_0E2F`) and 2026-09-23 01:11Z for this card.
 
 ⚠ **If a checked reformat reports `Could not initialize SD card`**, record which run came before it — that run is the datum — ask
 Stephen for a power cycle, and continue with the next run. Do not re-run the one that preceded it.
 
 ⛔ **Every command is one bare allowlisted call from `tools/`**: `./run_regression.sh --reformat-only` (checked) before **every**
-run, then `./run_test.sh ../src/regression-tests/<suite>.spin2 [-D …] -t N`, then **`md5 ../src/regression-tests/<suite>.bin`**
-(one bare call, straight after the run, before the next reformat — the reformat does not touch a suite's `.bin`). Never chain,
-never parallel, no re-runs (a download that dies before the first test line is re-issued once and counted as a host fault).
+run, then `./run_test.sh ../src/regression-tests/<suite>.spin2 [-D …] -t N`. Never chain, never parallel, no re-runs (a download
+that dies before the first test line is re-issued once and counted as a host fault).
 
-⭐ **WHY THE md5s.** `run_test.sh` downloads on every path, so the container cannot compile an arm without the board, and
-`P2-DEVELOPMENT-TECHNIQUES.md` §1.2 requires the md5s before trusting an arm: three arms once produced one binary. Runs 1 and 2
-must differ, and runs 3 and 4 must differ. Run 1 also prints a compile-time marker that exists only if the arm reached the driver.
-
-⭐ **BOARD TIME: about 4 minutes.**
+⭐ **BOARD TIME: about 6 minutes**, plus the cycle.
 
 ---
 
@@ -426,10 +423,12 @@ must differ, and runs 3 and 4 must differ. Run 1 also prints a compile-time mark
 
 | # | suite / arm | `-t` | task | THE READING to copy into the hand-back |
 |---|---|---|---|---|
-| 1 | `SD_RT_recovery_tests -D RC_ARM_REBUILD_MOSI` | 15 | «#209» **the product** | totals; the `RC_ARM_REBUILD_MOSI: … marker=` line; both `RC_ARM_CAPTURE_R1` lines; test 9's failing sub-checks with values; the md5 |
-| 2 | `SD_RT_recovery_tests -D RC_ARM_CAPTURE_R1` | 15 | «#209» same-session control | as run 1 (no marker line expected) |
-| 3 | `SD_RT_error_injection_tests -D SD_TEST_REBUILD_MOSI_AFTER_READ` | 60 | «#209» multi-block | totals; every failing sub-check of #40, #41, #42 with values; the md5 |
-| 4 | `SD_RT_error_injection_tests` | 60 | «#209» md5 control | totals; the md5 |
+| 1 | `SD_RT_error_injection_tests` (first suite after the cycle) | 60 | S9 + «#209» write path | totals or die point (last `-> pass`, last line, its timestamp); every failing sub-check of #40, #41, #42 with values; any observer line after #22 verbatim |
+| 2 | `SD_RT_recovery_tests -D RC_ARM_CAPTURE_R1` | 15 | «#209» read path | totals; both `RC_ARM_CAPTURE_R1` lines; any failing sub-check with values |
+| 3 | `SD_RT_recovery_tests -D RC_ARM_SHORT_CLOCK_24 -D RC_ARM_CAPTURE_R1` | 15 | «#209» read path, second phase | as run 2 |
+| 4 | `SD_RT_multiblock_tests` | 30 | write-path no-regression («#211») | totals; #8's `written=` / `lastRawSectorCount=` line; any failing sub-check |
+| 5 | `SD_RT_multicog_tests` | 20 | «#208», heavy traffic on the new burst sites | totals; any `LAST R1` / `BUS HEALTH` / `FAILED` line |
+| 6 | `SD_RT_error_injection_tests` | 60 | S9 repeat | as run 1 |
 
 ⛔ **Do not stop at a failure — each die point is the datum.** Let each dead run reach its `-t`; the next download resets the P2.
 
@@ -437,35 +436,37 @@ must differ, and runs 3 and 4 must differ. Run 1 also prints a compile-time mark
 
 | run | reading | means |
 |---|---|---|
-| 1 | **no `marker=1` line, or md5 equal to run 2's** | **the arm did not build — nothing in run 1 counts.** Run the rest and hand back |
-| 1 | recovery read `status=0 … R1=0 ($00)`, armed read `-4` R1 `$00` — **10/10** | **H5: the slip lived in the host's MOSI shifter.** The fix belongs in the read path's MOSI handling |
-| 1 | recovery read `-7` R1 `$4F`, armed read `-7` R1 `$0F` — 8/10 (both sub-checks fail; they are written for H5) | **the card carries the slip across CS**, against spec §7.2; re-initialisation is the measured remedy |
-| 1 | anything else | a third behaviour — copy every line of test 9 verbatim |
-| 2 | armed `-7` R1 `$0F`, recovery `-7` R1 `$4F` (9/10, the recovery sub-check) | the slip reproduces this session, so a run-1 success is the arm and not the card's state |
-| 2 | recovery succeeds | the control did NOT reproduce — run 1 cannot discriminate today; say so |
-| 3 | md5 equal to run 4's | the `-D` did not reach the driver — run 3 does not count |
-| 3 | #41 and #42 pass (42/42, or only #40's known shape) | H5 holds in the multi-block path too |
-| 3 | #41/#42 fail as crossings 54-56 (CMD12 R1 `$F0`, recovery `-7`/`-5`) | the multi-block slip is not MOSI's, or the readSectors arm does not reach it |
+| 1, 6 | reaches END_SESSION | S9 did not recur (on the fixed build, first after a cycle) — it stays OPEN as an observation, not closed |
+| 1, 6 | dies again after #22 / before #23 | S9 is deterministic on this card at this point in the suite — it becomes its own plan section |
+| 1, 6 | dies elsewhere | S9 is a hang that moves — record the die point; it joins the parked «#167» shape census |
+| 1, 6 | **#41 passes** | the read-path fix holds in the multi-block path |
+| 1, 6 | **#42 passes** (armed `-5`, zero written, stop `WS_STOP_FD`, both recoveries `0`) | **H5w confirmed and fixed** |
+| 1, 6 | #42 armed `-5` with stop `WS_STOP_FD`, but a recovery limb fails | the MISO fix holds; the card does not find a `$FD` sent off its grid — a separate, card-side question |
+| 1, 6 | #42 armed `-1`, stop `NONE` (as crossing 57) | H5w is not the write-path mechanism, or the fix does not reach it |
+| 2, 3 | **10/10**: armed `-4` R1 `$00`, recovery `0` R1 `$00` | **the read-path fix works** at 4 left-over bits (8 and 24 withheld) |
+| 2, 3 | any `-7` | the fix is incomplete |
+| 4 | **10/10**, #8 `written=-4 lastRawSectorCount=2` | the write path is unchanged where it was healthy |
+| 5 | **16/16** | no regression under contention |
 
 Known framework behaviour, NOT findings: `[exec=N decl=1]` on passing tests; runs under 5 s show only the `t=0s` observer tick;
-`evaluateSubValue` prints only on a failure, so a passing sub-check leaves no line.
+`evaluateSubValue` prints only on a failure, so a passing sub-check leaves no line; INIT lines for cogs 3-5 in multicog.
 
 ## WHAT IS NOT IN THIS CROSSING, AND WHY
 
-⛔ No multicog (6 clean runs across two crossings; it returns when the fix lands), no 24/32/remount arms (measured in crossing
-56), no gate 1, no card swap, no `--stack-report`, no source change.
+⛔ No gate 1 (it follows once this crossing is green, «#205»), no card swap, no `--stack-report`, no source change, no 16/32/
+remount arms (whole-byte and remount behaviour were measured before the fix and the fix does not touch them).
 
 ## The seven attributes
 
-**purpose** discrimination: where the half-byte slip lives · **hardware risk** none beyond formatting the Lexar (authorised) ·
-**who can observe** the bench agent alone · **runs that carry state** none; every run starts from a checked reformat ·
-**run length** ≤ 60 s each, 4 runs · **repeatability** run 2 is the same-session control for run 1 · **variant matrix** one
-SHA; two arm/control pairs, each pair separated by md5.
+**purpose** verification of a root-cause fix, plus one re-run of an unnamed hang · **hardware risk** none beyond formatting the
+Lexar (authorised) · **who can observe** the bench agent alone · **runs that carry state** none; every run starts from a checked
+reformat · **run length** ≤ 60 s each, 6 runs · **repeatability** error_injection ×2 · **variant matrix** one SHA; two
+recovery arms.
 
 ## Read into the hand-back
 
-One row per run: order · arm · UTC start · totals or die point · the reading verbatim · the md5 · log name. Any reformat that
-failed to init, and the run before it. Versions once, the false-abort count.
+One row per run: order · arm · UTC start · whether it was the first after the cycle · totals or die point · the reading verbatim
+· log name. Any reformat that failed to init, and the run before it. Versions once, the false-abort count.
 
 ## THE HAND-BACK
 
