@@ -390,7 +390,72 @@ run observed is in `SOCKET-SHMOO-RUN-NOTES.md`.
 
 ---
 
-# BENCH RUN ORDER — 2026-10-04, CROSSING 58. SPENT — see the status table; no crossing is open.
+# ⭐ BENCH RUN ORDER — 2026-10-04, CROSSING 59. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#205» (plan §8, DOCs/Plans/DRIVER-BACK-ON-THE-AIR-SPRINT-PLAN.md) — gate-1 CERTIFICATION, card 1 of 2: the full
+regression parade on the RED Lexar. Card 2 (the Gigastone 8GB SDHC) is crossing 60, after a card swap planned with Stephen.
+
+**ROOT CAUSE:** not applicable — this is a CERTIFICATION, not a diagnosis. Its product is one transcript whose verdict is
+`FAILED SUITES (0)` or names the suites that failed. Every code task the plan requires has landed; the last driver change,
+`6fd3172`, was verified in crossing 58.
+
+**SHA to run (SEALED):** `git log --oneline -1 -- src/ diagnostic-tests/` must print **`6fd3172`**;
+`git log --oneline -1 -- src/micro_sd_fat32_fs.spin2` must print **`6fd3172`**; `git log --oneline -1 -- src/regression-tests/`
+must print **`6fd3172`**. Anything else: stop, hand back without running. ⛔ Any source edit after this parade decertifies it.
+
+**BUILD:** the suites exactly as the harness builds them. No `-D`, no `--stack-report`, no `--include-format`, no `--from`, no
+`--stop-on-failure`.
+
+⚠ **ASK STEPHEN FOR A POWER CYCLE FIRST.** The parade's preflight (card identify, sweep-start fsck) is then the first program.
+
+**CARD: the RED Lexar A1 V30 U3 64GB (`$3354_9024`)**, seated. Format authority: Stephen 2026-09-12 and 2026-09-23 01:11Z.
+
+**THE COMMAND — one bare allowlisted call from `tools/`:**
+
+```
+./run_regression.sh
+```
+
+It runs every gate-1 suite in order with a reformat before each, scores each suite (silence is a FAIL), and tees a transcript to
+`tools/logs/sweep_<stamp>.txt`. ⛔ Do not interrupt it, do not re-run a suite, do not resume with `--from`. A red suite is a
+reading, not a reason to stop: let the parade finish.
+
+⭐ **BOARD TIME: about 30 minutes.** Stephen is needed only for the cycle at the start.
+
+## Pre-registered readings
+
+| reading | means |
+|---|---|
+| `FAILED SUITES (0)` | card 1 certifies; crossing 60 (the Gigastone 8GB) follows after the swap |
+| a suite fails | its shape is read from its log here; it reopens the plan section that owns that shape, and the certification restarts from zero on BOTH cards after the fix |
+| a suite dies silent (no totals) | the same, and its die point and last observer line are the datum (S9's shape is the first candidate) |
+
+## The seven attributes
+
+**purpose** certification · **hardware risk** formatting the Lexar (authorised) · **who can observe** the bench agent alone ·
+**runs that carry state** none; the harness reformats before every suite · **run length** about 30 min, one invocation ·
+**repeatability** the same parade runs on card 2 in crossing 60 · **variant matrix** one SHA, one card.
+
+## Read into the hand-back
+
+The transcript's name, and verbatim: its banner (invocation, SHA, compiler version), its preflight identify line, the final summary
+table, and the `FAILED SUITES` line. For each failing suite: its log name, the failing test numbers and sub-checks with values, or
+its die point and the last two lines it printed. Versions once, the false-abort count.
+
+## THE HAND-BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+Stop anything you start in the background before reporting. If the SHA gate fails at pickup, hand back without running.
+
+---
+
+# BENCH RUN ORDER — 2026-10-04, CROSSING 58. SPENT — see the status table.
 
 **PLAN ITEM:** «#209» — verify the root-cause fix (`6fd3172`: every streamer burst takes the other data pin out of smart mode) on the read path (confirmed mechanism) and the write path (H5w, inferred), and re-run S9 — the default error_injection that hung after #22 in crossing 57 — as the first suite after a power cycle.
 
