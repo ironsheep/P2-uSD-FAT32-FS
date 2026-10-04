@@ -34662,3 +34662,102 @@ status, scores the failure)` pass. ⛔ **No `worker_buffers guard` line anywhere
   this suite, so expect the next reformat to need one.
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh wait … bench` after the flip.
+
+---
+
+# SESSION 153 — CROSSING 56 (plan items «#209», «#208»). ALL RUNS ISSUED. 24-CLOCK ARM: recovery FAILS −7 (R1 `$0F`/`$4F`) · 32-CLOCK ARM: recovery SUCCEEDS (status 0, R1 `$00`) · REMOUNT ARM: unmount −7, mount 0, recovery SUCCEEDS · closing reformat after error_injection: `Card reformatted` · multicog 16/16 ×3, no `LAST R1` line
+
+**Side: BENCH.** Written before reading any container response. SHA gates at pickup: `src/ diagnostic-tests/` `58a783e`, driver
+`e67c743`, `regression-tests/` `58a783e` — all as briefed; HEAD `d8b788e`; tree clean. `check_doc_version.sh` → 1.8.0 consistent.
+DEFAULT build plus the `-D` symbols per run; no `--stack-report`. Card: RED Lexar `$3354_9024` throughout. `pnut-ts` v1.55.8 ·
+`pnut-term-ts` v1.1.1. UTC = log timestamp (Mac local, MDT) + 6 h — offset checked this session: `date -u` 22:24:35Z immediately
+before the identify, whose log stamps 16:24:46-48 local.
+
+## 1. Power cycle and identify
+
+- **Cycle:** Stephen, at session start: *"ok hardware is power cycled and you ahve red lexar, can be formatted"* (before 22:23Z,
+  ahead of the flip). First program: the identify, **22:24:46Z**, no reformat before it.
+- `SD_card_identify_261004-162448.log`: `L1: Longsys/Lexar MSSD0 SDXC 58GB [FAT32] SD 6.x rev6.1 SN:$3354_9024 2024/11`.
+  **L2 verbatim: `L2: Class 10, U3, V30, SPI 25 MHz  [P2FMTER]`.** L3/L4/CARD-ID unchanged (`$AD_MSSD0_6.1_33549024_202411`).
+
+## 2. The runs (every suite preceded by a reformat checked `Card reformatted`; one bare call each; **no reformat failed**)
+
+| # | arm | UTC start | first after cycle? | totals | log |
+|---|---|---|---|---|---|
+| 1 | multicog | 22:25:28Z | 1st suite after the cycle | **16/16** | `SD_RT_multicog_tests_261004-162531.log` |
+| 2a | recovery `-D RC_ARM_SHORT_CLOCK_24 -D RC_ARM_CAPTURE_R1` | 22:26:01Z | no | **9/10** (#9: recovery sub-check) | `SD_RT_recovery_tests_261004-162605.log` |
+| 2b | recovery `-D RC_ARM_SHORT_CLOCK_32 -D RC_ARM_CAPTURE_R1` | 22:26:35Z | no | **9/10** (#9: `predicted` armed sub-check) | `SD_RT_recovery_tests_261004-162639.log` |
+| 2c | recovery `-D RC_ARM_REMOUNT -D RC_ARM_CAPTURE_R1` | 22:27:07Z | no | **10/10** | `SD_RT_recovery_tests_261004-162711.log` |
+| 3a | multicog | 22:27:34Z | no | **16/16** | `SD_RT_multicog_tests_261004-162736.log` |
+| 3b | multicog | 22:27:55Z | no | **16/16** | `SD_RT_multicog_tests_261004-162758.log` |
+| 4 | error_injection | 22:28:27Z | no | **40/42**, END_SESSION (35 s) | `SD_RT_error_injection_tests_261004-162902.log` |
+| 5 | `--reformat-only` straight after run 4 (no other command between) | ≈22:29Z | no | **`Card reformatted — clean FAT32 baseline restored.`** `[reformat] on request OK [ 11s]` | (console only) |
+
+## 3. The readings, verbatim
+
+**Runs 1, 3a, 3b (multicog), identical:** `:57 READ-BACK (suite cog alone): read=28 of 28 content=match close=0` · `mailbox desyncs: 0`
+· 16/16 · **no `LAST R1`, `BUS HEALTH` or `FAILED` line in any of the three** (whole log read for each).
+
+**Run 2a (24 withheld transitions), 9/10:**
+- #8 pass, `:93 stall teardowns that left the card mid-block (expect 0): 0`.
+- #9 → FAIL, one sub-check:
+  - `:98 RC_ARM_CAPTURE_R1 after ARMED read: status=-7 last cmd=CMD17 R1=15 ($0F)`
+  - `:99 RC_ARM_CAPTURE_R1 after RECOVERY read: status=-7 last cmd=CMD17 R1=79 ($4F)`
+  - `:100-101 Sub-Test: recovery: a clean read succeeds after the misaligned one  Value: -7 (expected 0)`
+  - **The `armed …` sub-check did NOT print** (passed: armed status −7 = its expected −7).
+- #10 pass.
+
+**Run 2b (32 withheld transitions), 9/10:**
+- #9 → FAIL, one sub-check:
+  - `:98 RC_ARM_CAPTURE_R1 after ARMED read: status=-4 last cmd=CMD17 R1=0 ($00)`
+  - `:99-100 Sub-Test: armed: short clock fails the read E_IO_ERROR (predicted from the trace, measured at the next crossing)  Value: -4 (expected -7)`
+  - `:102 RC_ARM_CAPTURE_R1 after RECOVERY read: status=0 last cmd=CMD17 R1=0 ($00)`
+  - **No recovery sub-check printed** — the recovery read succeeded.
+- #8, #10 pass.
+
+**Run 2c (remount after the slip), 10/10:**
+- `:98 RC_ARM_CAPTURE_R1 after ARMED read: status=-7 last cmd=CMD17 R1=15 ($0F)`
+- `:99 RC_ARM_REMOUNT unmount after the misaligned read: -7`
+- `:100 RC_ARM_REMOUNT mount after the misaligned read: 0`
+- `:101 RC_ARM_CAPTURE_R1 after RECOVERY read: status=0 last cmd=CMD17 R1=0 ($00)`
+- #9 `Sub-Test Results: count=1, Pass: 1, Fail: 0 [exec=3 decl=3]` → pass.
+
+**Run 4 (error_injection), 40/42 — #1-#39 pass:**
+- `Multi-Block Streamer Stall Stops With A Clean CMD12`, #40 → `-> pass` (`:281`).
+- `Multi-Block Misaligned Read Stops With A Clean CMD12`, #41 → FAIL: `armed: misaligned first block fails E_CRC_ERROR (predicted …)
+  Value: -7 (expected -4)` · `post-mismatch CMD12 R1 is clean ($00) … Value: 240 (expected 0)` · `post-mismatch CMD12 outcome is
+  0=ok … Value: 2 (expected 0)` · `recovery: a later CMD18 read succeeds again Value: -7 (expected 0)`. (Identical to crossings 54 and 55.)
+- `Multi-Block Misaligned Write Stops With The $FD Token`, #42 → FAIL, three sub-checks: `control: normal 2-sector CMD25 write
+  succeeds Value: -1 (expected 0)` · `recovery: a later CMD18 read succeeds again Value: -7 (expected 0)` · `recovery: a later CMD25
+  write succeeds again Value: -5 (expected 0)`. Armed and `$FD`-stop sub-checks did not print (passed). (Identical to crossing 55.)
+
+**Run 5:** the reformat initialised and completed in 11 s, same as every other reformat this crossing.
+
+## 4. Which pre-registered readings FIRED
+
+| run | reading | fired? |
+|---|---|---|
+| 2a | test 9's recovery fails `-7`; R1 misframed | **YES** — recovery status −7, R1 `$4F`; armed R1 `$0F` |
+| 2a | test 9's recovery succeeds | NO |
+| 2b | test 9's recovery succeeds (nothing printed but the predicted armed value) | **YES** — recovery status 0, R1 `$00`; only the armed sub-check printed (−4 vs −7) |
+| 2b | recovery fails | NO |
+| 2c | mount `0` and the recovery read succeeds | **YES** — mount 0, recovery status 0, R1 `$00` (unmount returned −7) |
+| 2c | mount fails, or the read still fails | NO |
+| 5 | `Could not initialize SD card` | NO |
+| 5 | `Card reformatted` | **YES** |
+| 1, 3 | a `LAST R1` at a `-3` with a whole `F` nibble | **NO** — no `-3`, no `LAST R1` line on any of the three runs |
+
+## 5. ANOMALIES — recorded, not decoded
+
+1. The sheet's known-behaviour note expected test 9's `armed …` sub-check to fail on BOTH the 24 and 32 arms. It failed on 32
+   (−4) but **did not fail on 24** — the 24 arm's armed status was −7, matching the 8-written prediction.
+2. 2c's `unmount` after the misaligned read returned **−7**, before the mount that returned 0.
+3. 2a's armed/recovery R1 pair (`$0F` / `$4F`) is the same pair crossing 54's 8-transition arm read.
+4. **Host download false-abort: 0 of 16 downloads** (1 identify + 8 reformats + 7 suites).
+
+## 6. ⛔ STATE LEFT BEHIND
+
+- **Board:** powered; last cycled before the identify (≈22:23Z, Stephen). Last program: run 5's reformat, completed OK.
+- **Card:** RED Lexar `$3354_9024`, seated; **freshly reformatted** (run 5) — clean FAT32 baseline.
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh wait … bench` after the flip.
