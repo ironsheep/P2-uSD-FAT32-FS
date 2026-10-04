@@ -34761,3 +34761,89 @@ before the identify, whose log stamps 16:24:46-48 local.
 - **Card:** RED Lexar `$3354_9024`, seated; **freshly reformatted** (run 5) — clean FAT32 baseline.
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh wait … bench` after the flip.
+
+---
+
+# SESSION 153 — CROSSING 57 (plan item «#209»). ALL 4 RUNS ISSUED. MOSI-REBUILD ARM: `marker=1`, armed −4 R1 `$00`, recovery **0** R1 `$00`, **10/10** · CONTROL: armed −7 `$0F`, recovery −7 `$4F`, 9/10 · error_injection + `SD_TEST_REBUILD_MOSI_AFTER_READ`: **41/42, #41 PASSES**, #42 fails on new sub-checks · error_injection default: **HUNG after #22, timed out at 60 s** · all md5 pairs differ
+
+**Side: BENCH.** Written before reading any container response. SHA gates at pickup: `src/ diagnostic-tests/` `b165fe9`, driver
+`b165fe9`, `regression-tests/` `b165fe9` — all as briefed; HEAD `7597678`; tree clean. DEFAULT build plus the `-D` symbols per run;
+no `--stack-report`. Card: RED Lexar `$3354_9024` throughout (unchanged from crossing 56, identify-verified 22:24:48Z). **No power
+cycle** (per the sheet). `pnut-ts` v1.55.8 · `pnut-term-ts` v1.1.1. UTC = log timestamp (Mac local, MDT) + 6 h (offset measured
+this session, crossing 56 §header).
+
+## 1. The runs (every suite preceded by a reformat checked `Card reformatted`; one bare call each; **no reformat failed**)
+
+| # | arm | UTC start | totals | md5 of the suite `.bin` | log |
+|---|---|---|---|---|---|
+| 1 | recovery `-D RC_ARM_REBUILD_MOSI` | 22:52:12Z | **10/10** | `9d92f2a9ea947734d8c243452b6f2676` (64_367 B) | `SD_RT_recovery_tests_261004-165216.log` |
+| 2 | recovery `-D RC_ARM_CAPTURE_R1` | 22:52:48Z | **9/10** (#9 recovery sub-check) | `10fe706e62fdaf4ec3e726294a2fd0a0` (64_281 B) | `SD_RT_recovery_tests_261004-165252.log` |
+| 3 | error_injection `-D SD_TEST_REBUILD_MOSI_AFTER_READ` | 22:53:22Z | **41/42**, END_SESSION (36 s) | `87e829173cd5616051016a66d24aad26` (77_164 B) | `SD_RT_error_injection_tests_261004-165358.log` |
+| 4 | error_injection (default) | 22:54:27Z | **NO TOTALS — timeout at 60 s**, last pass #22 | `bea844a2999adc2ab33a7371d327d93f` (77_112 B) | `SD_RT_error_injection_tests_261004-165528.log` |
+
+**md5 pairs:** run 1 ≠ run 2 · run 3 ≠ run 4. (Run 2's 64_281 B and run 4's 77_112 B equal crossing 56's default/capture builds' sizes.)
+
+## 2. The readings, verbatim
+
+**Run 1 (MOSI rebuild), 10/10 — test 9:**
+- `:98 RC_ARM_REBUILD_MOSI: driver MOSI rebuild compiled in, marker=1`
+- `:99 1 after ARMED read: status=-4 last cmd=CMD17 R1=0 ($00)`
+- `:100 1 after RECOVERY read: status=0 last cmd=CMD17 R1=0 ($00)`
+- `:101 Sub-Test Results: count=1, Pass: 1, Fail: 0 [exec=3 decl=3]` → pass.
+- ⚠ The two capture lines print with the prefix **`1 after …`**, not `RC_ARM_CAPTURE_R1 after …` as in run 2 — copied as printed.
+- #8 pass, `stall teardowns that left the card mid-block (expect 0): 0`. #10 pass.
+
+**Run 2 (control), 9/10 — test 9:**
+- `:98 RC_ARM_CAPTURE_R1 after ARMED read: status=-7 last cmd=CMD17 R1=15 ($0F)`
+- `:99 RC_ARM_CAPTURE_R1 after RECOVERY read: status=-7 last cmd=CMD17 R1=79 ($4F)`
+- `:100-101 Sub-Test: recovery: a clean read succeeds after the misaligned one  Value: -7 (expected 0)`. Armed sub-check did not print.
+
+**Run 3 (error_injection + MOSI rebuild), 41/42 — #1-#39 pass:**
+- #40 `CMD18 streamer stall …` → `-> pass` (`:281`).
+- **#41 `CMD18 misaligned block: CMD12 gets a clean R1, and the bus still works after` → `Sub-Test Results: count=1, Pass: 1, Fail: 0 [exec=6 decl=6]` → `-> pass` (`:289-290`).** Failed in crossings 54, 55, 56.
+- #42 `CMD25 misaligned block: $FD stop is sent, and the bus still works after` → FAIL, four sub-checks:
+  - `armed: misaligned first block fails E_WRITE_REJECTED (predicted from the trace, measured at the next crossing)  Value: -1 (expected -5)`
+  - `armed: zero sectors written  Value: 1 (expected 0)`
+  - `post-rejection stop mechanism is WS_STOP_FD (not NONE or CMD12)  Value: 0 (expected 1)`
+  - `recovery: a later CMD18 read succeeds again  Value: -7 (expected 0)`
+  - **Did NOT print** (passed): `control: normal 2-sector CMD25 write succeeds` and `recovery: a later CMD25 write succeeds again` — both failed in crossings 55/56 (−1 / −5).
+
+**Run 4 (error_injection default) — DIED, reached `-t 60`:**
+- #1-#22 all `-> pass`. #13 (`Failed FAT read aborts delete …`) took 30.0 → 47.9 s local; the observer during it:
+  `t=5s … MAILBOX: cog 1 waiting on cmd 15 seq 180 · WORKER: phase=read-fat sector=15_656 marks=8_040 rxTimeouts=0`,
+  `t=10s … seq 182 · phase=read-fat sector=9_268 marks=16_585`, `t=15s … seq 182 · phase=read-fat sector=17_809 marks=25_126` — then pass.
+- Last suite line: `:167 [16:54:49.756] Cog1     -> pass` (#22 `A genuinely absent file still reports FILE_NOT_FOUND`).
+- **Next line, and the last line the target sent: `:168 [16:54:49.807] Cog0  * SUITE STACK: t=` — cut mid-line** (the t=20s observer tick).
+- Then nothing until `:169 [16:55:27.883] [SYSTEM] Timeout expired` — **38 s of silence**. No `Test #23` header was printed.
+- Not re-run (the sheet: a die point is the datum; the download completed and test lines printed, so it is not a host fault).
+
+## 3. Which pre-registered readings FIRED
+
+| run | reading | fired? |
+|---|---|---|
+| 1 | no `marker=1` line, or md5 equal to run 2's | **NO** — `marker=1` printed; md5 differs |
+| 1 | recovery `status=0 … R1=0 ($00)`, armed `-4` R1 `$00` — 10/10 | **YES, exactly** |
+| 1 | recovery `-7` R1 `$4F`, armed `-7` R1 `$0F` — 8/10 | NO |
+| 2 | armed `-7` R1 `$0F`, recovery `-7` R1 `$4F` (9/10) | **YES** — the slip reproduced this session |
+| 2 | recovery succeeds | NO |
+| 3 | md5 equal to run 4's | **NO** — they differ |
+| 3 | #41 and #42 pass | **#41 YES; #42 NO** (fails, four sub-checks above) |
+| 3 | #41/#42 fail as crossings 54-56 | **NO for #41; #42 fails, but on a different sub-check set** than crossings 55/56 |
+
+## 4. ANOMALIES — recorded, not decoded
+
+1. **Run 4 hung** in the default build — the same suite that completed 40/42 in 35-36 s in crossings 55 and 56. The die point is
+   after #22's pass, during or before #23, with the observer's own t=20s line cut mid-word.
+2. Run 1's capture lines carry the prefix `1` where run 2's carry `RC_ARM_CAPTURE_R1`.
+3. #42 under the rebuild arm: the control write now passes and the post-rejection stop is not `WS_STOP_FD` (value 0); `zero sectors
+   written` reads 1.
+4. **Host download false-abort: 0 of 8 downloads** (4 reformats + 4 suites).
+
+## 5. ⛔ STATE LEFT BEHIND
+
+- **Board:** powered; last cycled ≈22:23Z (before crossing 56's identify). **Last program: run 4, HUNG — not reset** (the next
+  download resets the P2).
+- **Card:** RED Lexar `$3354_9024`, seated; last written by run 4 (which died after #22); **not reformatted after it**. Whether it
+  initialises is unknown — the next reformat is the reading; if it fails, ask Stephen for a cycle.
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh wait … bench` after the flip.
