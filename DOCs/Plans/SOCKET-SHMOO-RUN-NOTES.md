@@ -34847,3 +34847,91 @@ this session, crossing 56 §header).
   initialises is unknown — the next reformat is the reading; if it fails, ask Stephen for a cycle.
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh wait … bench` after the flip.
+
+---
+
+# SESSION 153 — CROSSING 58 (plan item «#209»). ALL 6 RUNS ISSUED, ALL GREEN. error_injection **42/42 ×2** (first after the cycle, and repeat) · recovery 8-arm **10/10** and 24-arm **10/10** (armed −4 R1 `$00`, recovery 0 R1 `$00` both) · multiblock **10/10** · multicog **16/16**, no `LAST R1` · S9 did not recur
+
+**Side: BENCH.** Written before reading any container response. SHA gates at pickup: `src/ diagnostic-tests/` `6fd3172`, driver
+`6fd3172`, `regression-tests/` `6fd3172` — all as briefed; HEAD `0d6d30f`; tree clean. DEFAULT build plus the `-D` symbols per run;
+no `--stack-report`; neither retired `REBUILD_MOSI` symbol passed. Card: RED Lexar `$3354_9024` throughout (unchanged, identify-
+verified 22:24:48Z). `pnut-ts` v1.55.8 · `pnut-term-ts` v1.1.1. UTC = log timestamp (Mac local, MDT) + 6 h.
+
+## 1. Power cycle
+
+- Requested per the sheet (crossing 57 left the P2 hung); Stephen: *"rdy"*. **Run 1's reformat was the first program after it,
+  and it initialised:** `[reformat] on request OK [ 19s]` → `Card reformatted` — so the card initialises after crossing 57's
+  hang + a cycle.
+
+## 2. The runs (every suite preceded by a reformat checked `Card reformatted`; one bare call each; **no reformat failed**)
+
+| # | arm | UTC start | first after cycle? | totals | `.bin` size | log |
+|---|---|---|---|---|---|---|
+| 1 | error_injection | 23:38:43Z | **1st suite after the cycle** | **42/42**, END_SESSION (35 s) | 77_252 B | `SD_RT_error_injection_tests_261004-173919.log` |
+| 2 | recovery `-D RC_ARM_CAPTURE_R1` | 23:39:53Z | no | **10/10** | 64_397 B | `SD_RT_recovery_tests_261004-173957.log` |
+| 3 | recovery `-D RC_ARM_SHORT_CLOCK_24 -D RC_ARM_CAPTURE_R1` | 23:40:23Z | no | **10/10** | 64_397 B | `SD_RT_recovery_tests_261004-174027.log` |
+| 4 | multiblock | 23:40:48Z | no | **10/10** | 65_350 B | `SD_RT_multiblock_tests_261004-174051.log` |
+| 5 | multicog | 23:41:23Z | no | **16/16** | 58_298 B | `SD_RT_multicog_tests_261004-174125.log` |
+| 6 | error_injection | 23:41:44Z | no | **42/42**, END_SESSION (36 s) | 77_252 B | `SD_RT_error_injection_tests_261004-174220.log` |
+
+## 3. The readings, verbatim
+
+**Runs 1 and 6 (error_injection), 42/42 each** (line numbers below are run 1's; run 6's #42 line was read directly, its #40/#41
+pass is from its `42 Tests - Pass: 42, Fail: 0` total):
+- #40 `:280-281 Sub-Test Results: count=1, Pass: 1, Fail: 0 [exec=6 decl=6]` → pass.
+- **#41** `:289-290 Sub-Test Results: count=1, Pass: 1, Fail: 0 [exec=6 decl=6]` → **pass**.
+- **#42** `CMD25 misaligned block: $FD stop is sent, and the bus still works after` → `Sub-Test Results: count=1, Pass: 1, Fail: 0
+  [exec=6 decl=6]` → **pass** (no sub-check printed — armed, zero-written, `WS_STOP_FD`, both recoveries all passed).
+- **Around the S9 point (run 1):** `:162-164 [17:39:05.614] Cog0 * SUITE STACK: t=20s depth=92 of 1_024 guard=intact …` /
+  `MAILBOX: cog 1 waiting on cmd 1 seq 405` / `WORKER: phase=dispatch cmd=1 marks=31_545 rxTimeouts=0 stallSeq=$0000_0000` — printed
+  in full, during #21. Then #22 pass (`:170`), #23 header and pass (`:177-179`). **No observer line between #22 and #23.** Next
+  observer line is t=25s during #33. Run 6: the same t=20s tick during #21 (`:162-164`, identical seq 405 / marks 31_545), #22→#23
+  likewise clean.
+- #13 took ~18 s in both runs (run 1: 45.906 → 03.864), observer `phase=read-fat` with rising marks, as in crossing 57.
+
+**Run 2 (recovery, 8 withheld), 10/10 — test 9:**
+- `RC_ARM_CAPTURE_R1 after ARMED read: status=-4 last cmd=CMD17 R1=0 ($00)`
+- `RC_ARM_CAPTURE_R1 after RECOVERY read: status=0 last cmd=CMD17 R1=0 ($00)`
+- `Sub-Test Results: count=1, Pass: 1, Fail: 0 [exec=3 decl=3]` → pass. No failing sub-check anywhere.
+
+**Run 3 (recovery, 24 withheld), 10/10 — test 9:** identical two lines (`-4 … R1=0 ($00)` / `0 … R1=0 ($00)`), pass.
+
+**Run 4 (multiblock), 10/10:**
+- #8 `:107 [mid-stream] written=-4 lastRawSectorCount=2 ERROR()=-4 errCount=1` → pass.
+- #9 `[cmd13-fault] readStatus=-7 lastRawSectorCount=8 ERROR()=-7 failPath=4 errCount=1` → pass.
+- #10 `[error-stop] written=-4 lastRawSectorCount=2 stop=1 ERROR()=-4 errCount=1` → pass.
+
+**Run 5 (multicog), 16/16:** `READ-BACK (suite cog alone): read=28 of 28 content=match close=0` · `mailbox desyncs: 0` · **no
+`LAST R1`, `BUS HEALTH` or `FAILED` line.**
+
+## 4. Which pre-registered readings FIRED
+
+| run | reading | fired? |
+|---|---|---|
+| 1, 6 | reaches END_SESSION | **YES ×2** |
+| 1, 6 | dies again after #22 / before #23 | NO |
+| 1, 6 | dies elsewhere | NO |
+| 1, 6 | #41 passes | **YES ×2** |
+| 1, 6 | #42 passes (armed −5, zero written, `WS_STOP_FD`, both recoveries 0) | **YES ×2** |
+| 1, 6 | #42 armed −5 with `WS_STOP_FD`, but a recovery limb fails | NO |
+| 1, 6 | #42 armed −1, stop `NONE` | NO |
+| 2, 3 | 10/10: armed −4 R1 `$00`, recovery 0 R1 `$00` | **YES ×2** |
+| 2, 3 | any −7 | NO |
+| 4 | 10/10, #8 `written=-4 lastRawSectorCount=2` | **YES** |
+| 5 | 16/16 | **YES** |
+
+## 5. ANOMALIES — recorded, not decoded
+
+1. Runs 2 and 3 compiled to the same size (64_397 B) with different `-D` sets; no md5 was asked for this crossing. (Crossing 56's
+   24 / 32 / capture-only builds were also all 64_281 B and behaved differently.)
+2. The two error_injection runs printed the t=20s observer tick at the same suite point (#21) with identical `seq 405` /
+   `marks=31_545`; in crossing 57 the t=20s tick fell after #22 and was the line cut mid-word.
+3. **Host download false-abort: 0 of 12 downloads** (6 reformats + 6 suites).
+
+## 6. ⛔ STATE LEFT BEHIND
+
+- **Board:** powered; cycled at the start of this crossing (Stephen "rdy", ≈23:38Z). Last program: run 6 (error_injection),
+  reached `END_SESSION`.
+- **Card:** RED Lexar `$3354_9024`, seated; last written by run 6; not reformatted after it.
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh wait … bench` after the flip.
