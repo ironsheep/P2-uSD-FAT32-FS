@@ -29,6 +29,9 @@
 ''   -D RC_ARM_REMOUNT          after the misaligned read, unmount and mount before the recovery read
 ''   -D RC_ARM_CAPTURE_R1       print the last R1 cmd() saw after the misaligned read and
 ''                              after the read that follows it
+''   -D RC_ARM_REBUILD_MOSI     compile the driver's MOSI rebuild after every read burst
+''                              (SD_TEST_REBUILD_MOSI_AFTER_READ) and turn on RC_ARM_CAPTURE_R1:
+''                              the H5 discriminator -- does the slip live in the host's MOSI pin?
 ''
 '' Depends on: Phase 4 CRC error injection test hooks
 ''
@@ -91,6 +94,38 @@ CON
 ' stamp is a hub write inside the timed path, and the characterization instruments must not
 ' be measuring it. A regression suite is not a characterization instrument.
 #pragma exportdef SD_INCLUDE_MAILBOX_CHECK
+
+' THE H5 ARM (task 209, POST-FAULT-CARD-STATE section 7). The driver symbol is EXPORTED, not defined:
+' a plain #define is file-local and would never reach micro_sd_fat32_fs.spin2. The test below
+' names sd.TEST_REBUILD_MOSI_AFTER_READ, a constant the driver declares only under that symbol,
+' so a build where the export did not arrive fails to compile rather than running the
+' unrebuilt driver under this arm's name.
+#ifdef RC_ARM_REBUILD_MOSI
+#pragma exportdef SD_TEST_REBUILD_MOSI_AFTER_READ
+#ifndef RC_ARM_CAPTURE_R1
+#define RC_ARM_CAPTURE_R1
+#endif
+#endif
+
+' What the short-clocked read in the misaligned-burst test must return FOLLOWS THE ARM
+' (sections 6 and 7 arithmetic, measured in crossings 55 and 56). A half-byte slip (8 or 24 withheld)
+' misframes the retry's CMD17 R1 and the read quits E_IO_ERROR; a whole-byte slip (16 or 32)
+' leaves the R1s clean, every attempt fails its CRC, and the read returns E_CRC_ERROR. Under
+' RC_ARM_REBUILD_MOSI the expectation is H5's prediction, E_CRC_ERROR on every arm: with MOSI
+' rebuilt the retries' R1s are clean too.
+#ifdef RC_ARM_SHORT_CLOCK_16
+#define RC_EXPECT_ARMED_CRC_ERROR
+#endif
+#ifdef RC_ARM_SHORT_CLOCK_32
+#ifndef RC_EXPECT_ARMED_CRC_ERROR
+#define RC_EXPECT_ARMED_CRC_ERROR
+#endif
+#endif
+#ifdef RC_ARM_REBUILD_MOSI
+#ifndef RC_EXPECT_ARMED_CRC_ERROR
+#define RC_EXPECT_ARMED_CRC_ERROR
+#endif
+#endif
 
 OBJ
     sd    : "micro_sd_fat32_fs"
@@ -573,6 +608,19 @@ PRI runTests() | result, handle, handle0, handle1, handle2, bytesRead, bytesRead
     ' says persistence follows (bits slipped) mod 8, not the size of the slip:
     '   _24 -- 12 bits on the first burst, 4 left over: predicted to PERSIST like _8
     '   _32 -- 16 bits per burst, whole bytes: predicted to RECOVER like _16
+    '
+    ' THE H5 ARM (task 209), -D RC_ARM_REBUILD_MOSI, run with the default 8 withheld. The
+    ' driver resets and rebuilds MOSI after every read burst, as initSPIPins does at mount.
+    ' PRE-REGISTERED, read from the two RC_ARM_CAPTURE_R1 lines:
+    '   recovery read status 0, R1 $00 (armed read -4, R1 $00)   -> H5: the slip lived in the
+    '       host's MOSI shifter, and the fix belongs in the read path's MOSI handling
+    '   recovery read -7, R1 $4F (armed read -7, R1 $0F)          -> the CARD carries the slip
+    '       across CS, against spec 7.2, and re-initialisation is the measured remedy
+    '   anything else -> a third behaviour; stop and read it before choosing a fix
+    ' Both sub-checks below expect H5's values, so the card verdict fails both of them.
+#ifdef RC_ARM_REBUILD_MOSI
+    debug("  RC_ARM_REBUILD_MOSI: driver MOSI rebuild compiled in, marker=", udec_(sd.TEST_REBUILD_MOSI_AFTER_READ))
+#endif
 #ifdef RC_ARM_SHORT_CLOCK_16
     sd.setTestForceShortClock(16)
 #else
@@ -591,7 +639,11 @@ PRI runTests() | result, handle, handle0, handle1, handle2, bytesRead, bytesRead
     cmdR1, cmdR1Op := sd.getCmdLastR1()
     debug("  RC_ARM_CAPTURE_R1 after ARMED read: status=", sdec_(result), " last cmd=CMD", udec_(cmdR1Op), " R1=", sdec_(cmdR1), " (", uhex_byte_(cmdR1), ")")
 #endif
+#ifdef RC_EXPECT_ARMED_CRC_ERROR
+    utils.evaluateSubValue(result, @"armed: short clock with clean R1s fails the read E_CRC_ERROR (whole-byte slip, or MOSI rebuilt)", sd.E_CRC_ERROR)
+#else
     utils.evaluateSubValue(result, @"armed: short clock fails the read E_IO_ERROR (predicted from the trace, measured at the next crossing)", sd.E_IO_ERROR)
+#endif
 
 #ifdef RC_ARM_REMOUNT
     ' THE REMEDY ARM (crossing 56): does a full re-initialisation realign a half-byte slip?

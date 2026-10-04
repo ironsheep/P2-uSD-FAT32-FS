@@ -998,6 +998,13 @@ CON ' CMD8 / ACMD41 / OCR constants
   CMD59_CRC_OFF       = 0                                                     ' ... and 0 turns it off. This is the state the SPI interface powers up in
   OCR_CCS_SHIFT       = 30                                                    ' Card Capacity Status bit position
 
+#ifdef SD_TEST_REBUILD_MOSI_AFTER_READ
+CON ' Measurement arm marker (task 209) -- exists ONLY when the arm is compiled in
+  ' A consumer that asks for the arm names this constant, so a build where the arm's symbol
+  ' did not reach this file fails to compile instead of running a silent default-path control.
+  TEST_REBUILD_MOSI_AFTER_READ = 1
+#endif
+
 CON ' Card initialization timing
   POWER_ON_DELAY_MS        = 100                                              ' VDD stabilization delay (spec: 1ms minimum)
   INIT_SPI_FREQ            = 400_000                                          ' 400 kHz per SD spec during init
@@ -11927,6 +11934,24 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
       pinh(_miso)                                                               ' DIRH - enable smart pin
       ' TIMING WINDOW CLOSES HERE.
 
+#ifdef SD_TEST_REBUILD_MOSI_AFTER_READ
+      ' *** MEASUREMENT ARM, -D SD_TEST_REBUILD_MOSI_AFTER_READ (task 209). NOT THE FIX, NOT
+      ' SHIPPABLE, AND ABSENT FROM EVERY BUILD THAT DOES NOT DEFINE IT. ***
+      ' MISO and SCK are reset around this burst; MOSI never is. Its P_SYNC_TX smart pin takes
+      ' its clock from SCK (initSPIPins), so it sees every SCK edge of the burst, and
+      ' sp_transfer_8 only writes X and Y to it and never resets it. H5 says a burst whose SCK
+      ' count is not a multiple of 8 cycles leaves MOSI's shifter part-way through a word, so
+      ' every later command frame goes out that many bits out of step -- and a remount cures it
+      ' only because initSPIPins resets MOSI. This rebuilds MOSI here with initSPIPins' own
+      ' sequence (reset, mode, X, enable), outside the timing window and ahead of the expiry
+      ' test so both paths take it. If a short-clocked read then recovers without a remount,
+      ' the slip lived in MOSI; if it still fails, it lives in the card.
+      pinfloat(mosi)                                                            ' FLTL - reset smart pin, as initSPIPins does
+      WRPIN(mosi, spi_tx_mode)                                                  ' P_SYNC_TX | P_OE | B-input->SCK
+      WXPIN(mosi, %1_00111)                                                     ' Start-stop mode, 8 bits
+      pinh(mosi)                                                                ' DIRH - enable smart pin
+#endif
+
       ' *** A BOUNDED WAIT THAT NOBODY READS IS STILL A HANG, JUST A QUIETER ONE. ***
       ' The streamer did not finish inside XFI_POLL_LIMIT. The PASM block has torn it down
       ' and re-enabled SCK, and MISO's receiver is restored above, so the bus is left usable;
@@ -12226,6 +12251,13 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
         WRPIN(_miso, spi_rx_mode)
         WXPIN(_miso, miso_wxpin)                                                ' Phase 2: adaptive sample mode
         pinh(_miso)
+#ifdef SD_TEST_REBUILD_MOSI_AFTER_READ
+        ' MEASUREMENT ARM (task 209), the same four lines as readSector's: see the note there.
+        pinfloat(mosi)                                                          ' FLTL - reset smart pin, as initSPIPins does
+        WRPIN(mosi, spi_tx_mode)                                                ' P_SYNC_TX | P_OE | B-input->SCK
+        WXPIN(mosi, %1_00111)                                                   ' Start-stop mode, 8 bits
+        pinh(mosi)                                                              ' DIRH - enable smart pin
+#endif
 
         ' *** A BOUNDED WAIT THAT NOBODY READS IS STILL A HANG, JUST A QUIETER ONE. ***
         ' The streamer did not finish inside XFI_TIMEOUT_CLKS. The PASM block has torn it down
