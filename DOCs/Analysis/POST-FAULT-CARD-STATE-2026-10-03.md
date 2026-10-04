@@ -269,6 +269,25 @@ groups (#40-#42) never ran. The cut observer line is the shape of the parked «#
 silence), but 38 s is shorter than one 98 s character, so the log cannot tell the two apart. ⛔ Not dismissed: it is
 re-run, first program after a power cycle, on the fixed build.
 
+## 9 · Crossing 58 (hand-back `93d62ae`) — the fix is VERIFIED on both paths
+
+Build `6fd3172`, RED Lexar `$3354_9024`, one power cycle first, no reformat failed:
+
+| run | result | log |
+|---|---|---|
+| error_injection (first suite after the cycle) | **42/42**; #41 and #42 pass for the first time | `SD_RT_error_injection_tests_261004-173919.log:280-290` |
+| recovery, 8 withheld | **10/10**; armed `-4` R1 `$00`, recovery `0` R1 `$00` | `SD_RT_recovery_tests_261004-173957.log` |
+| recovery, 24 withheld | **10/10**; the same two lines | `…_261004-174027.log` |
+| multiblock | **10/10**; #8 `written=-4 lastRawSectorCount=2`, #10 `stop=1` (unchanged) | `SD_RT_multiblock_tests_261004-174051.log:107` |
+| multicog | **16/16**; no `LAST R1` | `SD_RT_multicog_tests_261004-174125.log` |
+| error_injection (repeat) | **42/42** | `…_261004-174220.log` |
+
+- **H5 and H5w are fixed at root.** #42 passing is the measurement of the write-path half, which had been inferred.
+- **S9 did not recur** in two runs, the first after a cycle. It stays OPEN as an observation: one hang in crossing 57,
+  none in two runs since. Gate 1 measures it again.
+- **Not measured:** the second card (carried to «#205»'s two-card certification) and the card-removal error limb
+  (punch list, `closes-by: measurement`).
+
 ## Revision history
 
 - 2026-10-03 — created after crossing 53's hand-back (`f8c2524`). It supersedes the scratchpad draft written while
@@ -277,4 +296,5 @@ re-run, first program after a power cycle, on the fixed build.
 - 2026-10-04 — §7 corrected the same evening: "the slip lives in the card" was inferred without reading spec §7.2,
   which says the card counts from CS assertion, and without checking MOSI, which the read burst clocks and never
   resets. H5 (host MOSI) added with its discriminator.
+- 2026-10-04 — §9 added from crossing 58 (`93d62ae`): the fix verified; «#209» closed.
 - 2026-10-04 — §8 added from crossing 57 (`899ecd5`): H5 confirmed, H4′-card refuted, H5w named by reading, S9 recorded.
