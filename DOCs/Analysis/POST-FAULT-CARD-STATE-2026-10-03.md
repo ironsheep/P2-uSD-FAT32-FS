@@ -1,8 +1,8 @@
 # After a fault, the next command fails: three suites, one candidate family
 
 **Tasks:** «#208» phase 2 (plan §10), «#209» (plan §11), and the multiblock finding from crossing 53. **Date:**
-2026-10-03, container-side. **Status:** symptom set gathered and hypotheses labelled. **No root cause is named**,
-and this document does not claim one.
+2026-10-03, container-side. **Status:** S5/S6 named (§3a, fixed and verified). S7 and error_injection #41/#42 have a
+measured mechanism, H4′, and a measured remedy (§7); the fix is not yet designed. multicog's `-3` (S2) is not named.
 
 ## 1 · Symptom set — every observation, with its log
 
@@ -150,7 +150,50 @@ would not initialise. That is a second mechanism, still OPEN.
 - **`RC_ARM_REMOUNT`**: after an 8-transition slip, unmount and mount, then read. If the read succeeds, "re-initialise on
   a misframed R1" is a remedy the driver can take, which is the design question for the fix.
 
+## 7 · Crossing 56 (hand-back `45e0e9d`) — H4′ measured, a remount realigns, the card reformats after error_injection
+
+**Measured** (RED Lexar `$3354_9024`, build `58a783e` / driver `e67c743`, one power cycle, no reformat failed):
+
+| arm | withheld | bits slipped | mod 8 | armed read | recovery read | logs |
+|---|---|---|---|---|---|---|
+| `_8` (c54) | 8 | 4 | 4 | `-7`, R1 `$0F` | `-7`, R1 `$4F` | c54 |
+| `_16` (c55) | 16 | 24 (3 attempts × 8) | 0 | `-4`, R1 `$00` | `0`, R1 `$00` | c55 |
+| `_24` | 24 | 12 | 4 | `-7`, R1 `$0F` | `-7`, R1 `$4F` | `SD_RT_recovery_tests_261004-162605.log:98-101` |
+| `_32` | 32 | 48 (3 × 16) | 0 | `-4`, R1 `$00` | `0`, R1 `$00` | `…_261004-162639.log:98-102` |
+| `REMOUNT` after `_8` | 8 | 4 | 4 | `-7`, R1 `$0F`; unmount `-7`; mount `0` | `0`, R1 `$00` | `…_261004-162711.log:98-101` |
+
+- **H4′ is CONFIRMED on four arms:** persistence follows the slip modulo 8 bits, never its size. 24 withheld (12 bits)
+  reproduces the 8-withheld pair `$0F`/`$4F` exactly; 32 withheld recovers exactly as 16 did.
+- **The slip lives in the card, by construction of the host side.** `readSector` clears the MISO smart pin before every
+  burst (`:11856`) and rebuilds it with direction low before enabling it (`:11925-11927`); SCK is reset at `:11875` and
+  `:11913`. P2KB (`p2kbArchSmartPin11101SyncSerialReceive`, `p2kbSpin2Pinclear`) gives that sequence a fresh receiver
+  with no bit count carried over. So no host state survives a burst, and what persists is the card's own byte framing
+  across CS deassertion — which a re-initialisation resets (the `REMOUNT` row). *Inferred from the host reset plus the
+  remount; the spec has not yet been read for whether SPI byte framing is defined relative to CS.*
+- **The remedy question is answered: re-initialising the card realigns it.** The unmount's own `-7` is the slip meeting
+  the unmount's commands, not a new symptom.
+- **The "card won't initialise after error_injection" shape (S3, c54) did not reproduce**: the closing reformat ran
+  straight after error_injection and completed in 11 s. It has not reproduced since c54.
+- **error_injection #41/#42 still fail exactly as in c54/c55** (CMD12 R1 `$F0`, recovery `-7` / `-5`). `$F0` is the
+  same 4-bit slip in the other direction, so these two are H4′ in the multi-block path and close with the same fix.
+- **multicog 16/16 ×3, no `LAST R1` line**: no spontaneous `-3` in 6 runs across two crossings. «#208»'s `-3` is still
+  seen once (c54 7b).
+
+**Test defect, not a driver one:** recovery #9's `armed` sub-check expects `-7` on every arm. The §6 arithmetic predicts
+`-4` (`E_CRC_ERROR`) for a whole-byte arm, and that is what `_16` and `_32` measured. The expectation must follow the arm.
+
+**What the fix must decide — the design question for «#209»:**
+1. **Detection.** The misframed R1s seen are `$0F`, `$4F` and `$F0`. A clean `$00` four bits out of step beside `$FF`
+   filler. Bit 7 is clear in `$0F` and `$4F`, so the R1 start-bit test cannot see them; the decode must recognise an
+   R1 whose error bits are an impossible combination (D2 overlay: every byte the card returns is a sync check).
+2. **Remedy.** Re-initialisation is measured to work. Whether a cheaper realignment (clocking the missing bits) is
+   sound depends on knowing the slip, which the host does not measure; re-initialisation does not need to.
+3. **Where the slip can arise outside the hook.** The hook withholds SCK while the streamer runs on its NCO. In
+   production the same split needs the streamer and SCK to lose lockstep (`p2kbPasm2StreamerSmartpinControl`,
+   *bit_edge_lockstep*). Name the production path before choosing where detection lives.
+
 ## Revision history
 
 - 2026-10-03 — created after crossing 53's hand-back (`f8c2524`). It supersedes the scratchpad draft written while
   the bench held crossing 53, which covered the multicog half only.
+- 2026-10-04 — §7 added from crossing 56's hand-back (`45e0e9d`): H4′ confirmed, remount realigns, S3 not reproduced.
