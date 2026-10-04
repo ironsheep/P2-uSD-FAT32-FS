@@ -2,7 +2,8 @@
 
 **Tasks:** «#208» phase 2 (plan §10), «#209» (plan §11), and the multiblock finding from crossing 53. **Date:**
 2026-10-03, container-side. **Status:** S5/S6 named (§3a, fixed and verified). S7 and error_injection #41/#42 have a
-measured mechanism, H4′, and a measured remedy (§7); the fix is not yet designed. multicog's `-3` (S2) is not named.
+measured shape, H4′ (persistence follows the slip modulo 8 bits), and a measured remedy (§7). Where the slip lives —
+the host's MOSI pin (H5) or the card — is open, with a one-arm discriminator. multicog's `-3` (S2) is not named.
 
 ## 1 · Symptom set — every observation, with its log
 
@@ -164,14 +165,35 @@ would not initialise. That is a second mechanism, still OPEN.
 
 - **H4′ is CONFIRMED on four arms:** persistence follows the slip modulo 8 bits, never its size. 24 withheld (12 bits)
   reproduces the 8-withheld pair `$0F`/`$4F` exactly; 32 withheld recovers exactly as 16 did.
-- **The slip lives in the card, by construction of the host side.** `readSector` clears the MISO smart pin before every
-  burst (`:11856`) and rebuilds it with direction low before enabling it (`:11925-11927`); SCK is reset at `:11875` and
-  `:11913`. P2KB (`p2kbArchSmartPin11101SyncSerialReceive`, `p2kbSpin2Pinclear`) gives that sequence a fresh receiver
-  with no bit count carried over. So no host state survives a burst, and what persists is the card's own byte framing
-  across CS deassertion — which a re-initialisation resets (the `REMOUNT` row). *Inferred from the host reset plus the
-  remount; the spec has not yet been read for whether SPI byte framing is defined relative to CS.*
-- **The remedy question is answered: re-initialising the card realigns it.** The unmount's own `-7` is the slip meeting
-  the unmount's commands, not a new symptom.
+- **WHERE THE SLIP LIVES IS OPEN, and the leading candidate is now the HOST'S MOSI pin, not the card.**
+  - **Against the card:** spec §7.2 (`DOCs/Specs/Part1PhysicalLayer.txt:27219-27221`) — *"The card starts to count SPI
+    bus clock cycle at the assertion of the CS signal. Every command or data token shall be aligned with 8-clock cycle
+    boundary."* Every command raises and re-asserts CS with 8 clocks either side (`cmdWithCRC`, `:11529-11533`), and
+    the retry loop raises CS between attempts. A card that obeys §7.2 cannot carry a slip across that.
+  - **MISO and SCK are cleared by construction.** `readSector` clears MISO before the burst (`:11856`) and rebuilds it
+    with direction low before enabling it (`:11925-11927`); SCK is reset at `:11875` and `:11913`. P2KB
+    (`p2kbArchSmartPin11101SyncSerialReceive`, `p2kbSpin2Pinclear`) gives that sequence a fresh receiver.
+  - **MOSI is NOT reset around the read burst.** Its `P_SYNC_TX` smart pin takes its clock from SCK
+    (`initSPIPins`, `:10413`, `:10441-10444`), so it sees every SCK edge of the 512-byte burst. `sp_transfer_8` never
+    resets it either — `WXPIN`, `WYPIN`, `DRVL` on a pin whose DIR is already high (`:10714-10716`). Only
+    re-initialisation (`initSPIPins`, `pinfloat` then `WRPIN`/`WXPIN`/`pinh`) and the write paths (`:12630`, `:12808`)
+    reset it.
+  - **H5 (OPEN) — the read burst leaves MOSI's transmit shifter part-way through a word when the burst's SCK count is
+    not a multiple of 8 cycles, and every later command frame goes out that many bits out of step.** It predicts
+    everything measured: a normal burst is 4096 cycles (≡ 0 mod 8) and never slips; 8 and 24 withheld transitions
+    leave 4 bits; 16 and 32 leave 0; a remount re-runs `initSPIPins` and cures it; and it needs no departure from
+    §7.2 by the card. *What it does not yet have:* the `P_SYNC_TX` start-stop rule for SCK edges that arrive with no
+    word loaded. P2KB's `%11100` page does not state it, so the discriminator must measure it rather than assume it.
+  - **H4′-card (OPEN) — the card keeps its framing across CS, against §7.2.** Still consistent with the data, but it
+    needs the card to break the spec, and H5 does not.
+  - **Discriminator (container-buildable, one bench arm):** rebuild MOSI after the read burst exactly as MISO is
+    rebuilt, and run the 8-transition arm. **Recovery succeeds without a remount → H5.** **Still fails `-7` → the
+    card.** ⚠ Either way the arm is a measurement, not the fix: an unreset MOSI clocked through a burst is a pattern
+    no design would choose (D5, correct by construction), so the read path's MOSI handling is a fix candidate in
+    its own right once the arm has said whether it is THIS defect.
+- **A remount realigns the slip.** That is true under both hypotheses, because re-initialisation resets MOSI and
+  re-runs CMD0. So it shows a remedy exists; it does not say where the slip lives. The unmount's own `-7` is the slip
+  meeting the unmount's commands, not a new symptom.
 - **The "card won't initialise after error_injection" shape (S3, c54) did not reproduce**: the closing reformat ran
   straight after error_injection and completed in 11 s. It has not reproduced since c54.
 - **error_injection #41/#42 still fail exactly as in c54/c55** (CMD12 R1 `$F0`, recovery `-7` / `-5`). `$F0` is the
@@ -186,8 +208,9 @@ would not initialise. That is a second mechanism, still OPEN.
 1. **Detection.** The misframed R1s seen are `$0F`, `$4F` and `$F0`. A clean `$00` four bits out of step beside `$FF`
    filler. Bit 7 is clear in `$0F` and `$4F`, so the R1 start-bit test cannot see them; the decode must recognise an
    R1 whose error bits are an impossible combination (D2 overlay: every byte the card returns is a sync check).
-2. **Remedy.** Re-initialisation is measured to work. Whether a cheaper realignment (clocking the missing bits) is
-   sound depends on knowing the slip, which the host does not measure; re-initialisation does not need to.
+2. **Remedy.** Decided by the H5 discriminator above. Under H5 the fix is at the source: the read burst must leave
+   MOSI's shifter at a word boundary, and no realignment is needed. Under H4′-card, re-initialisation is the
+   measured remedy.
 3. **Where the slip can arise outside the hook.** The hook withholds SCK while the streamer runs on its NCO. In
    production the same split needs the streamer and SCK to lose lockstep (`p2kbPasm2StreamerSmartpinControl`,
    *bit_edge_lockstep*). Name the production path before choosing where detection lives.
@@ -197,3 +220,6 @@ would not initialise. That is a second mechanism, still OPEN.
 - 2026-10-03 — created after crossing 53's hand-back (`f8c2524`). It supersedes the scratchpad draft written while
   the bench held crossing 53, which covered the multicog half only.
 - 2026-10-04 — §7 added from crossing 56's hand-back (`45e0e9d`): H4′ confirmed, remount realigns, S3 not reproduced.
+- 2026-10-04 — §7 corrected the same evening: "the slip lives in the card" was inferred without reading spec §7.2,
+  which says the card counts from CS assertion, and without checking MOSI, which the read burst clocks and never
+  resets. H5 (host MOSI) added with its discriminator.
