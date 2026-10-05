@@ -389,10 +389,89 @@ run observed is in `SOCKET-SHMOO-RUN-NOTES.md`.
 | — | BENCH RUN ORDER — 2026-10-04, CROSSING 58 (at `0d6d30f`, build `6fd3172`). SPENT — RAN as session 153 (`93d62ae`). **ALL GREEN, the fix VERIFIED:** error_injection 42/42 ×2 (#41 and #42 pass for the first time), recovery 10/10 at 8 and 24 withheld (armed `-4`, recovery `0`), multiblock 10/10, multicog 16/16. S9 did not recur. «#209» closed. |
 | — | BENCH RUN ORDER — 2026-10-04, CROSSING 59 (at `18bd923`, sealed `6fd3172`). SPENT — RAN as session 153 (`65f6aea`), transcript `sweep_261004-181324.txt`. **Gate 1 on the RED Lexar NOT certified: `FAILED SUITES (2)`** — fatchain #1 one-bit flip (`$E5`→`$F5`, byte 14 of one cluster-1 sector), stress silent after cog-3 `MAILBOX DESYNC` (echo = sent). 27 green, 634/1, audit 23/23. Analysis `DOCs/Analysis/GATE1-LEXAR-FAILURES-2026-10-05.md`. Card 2 not run; certification restarts on both cards after the fixes. |
 | — | BENCH RUN ORDER — 2026-10-05, CROSSING 60 (at `2dc5d9d`). SPENT — RAN as session 153 (`92d62e8`). **The card STORES a bad-CRC write with CMD59 off (status `0`, token `$05`) and DISCARDS it with CMD59 on (`-5`, `$0B`).** stress with the attention probe 5/5 ×3, self-test `1 1 0`, every probe `0`, no desync — the stall did not reproduce. fatchain 2/2. Stephen ruled Option A; landed `b45c340` (TD-011). |
+| — | BENCH RUN ORDER — 2026-10-05, CROSSING 61 (at `c82b699`, sealed `b45c340`). SPENT — RAN as session 153 (`270b669`), transcript `sweep_261004-221003.txt`. **Every named CRC reading fired as pre-registered** (OFF stores; ON 1-bad re-sent and stored; ON every-bad `-5` `$0B` seed kept; CMD24 refusal re-sent; ON after mount; OFF after `stop()`). **Gate 1 NOT certified: `FAILED SUITES (4)`, all silent 0/0 at 121 s** — multicog (worker `-40`, then ~1 KB of raw bytes every 5 s), cogcwd (WEDGE on cmd 35 seq 51, worker frozen at `dispatch`), stress (silent at #1), defrag (cut mid-line). Suites 1-23, 26, 28 green, 600/0. Worker stack deepest 166/256, as before. |
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-10-05, CROSSING 61. *** THIS IS THE ORDER ***
+# ⭐ BENCH RUN ORDER — 2026-10-05, CROSSING 62. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#205», with «#208» — decide what made crossing 61's four suites go silent: their POSITION in a long run after a
+power cycle (they were suites 24-29, all past ~25 minutes; the parked «#167» shape), or the new CRC-ON default of `b45c340`
+(crossing 59 at `6fd3172`, CRC off, lost only stress), or neither.
+
+**ROOT CAUSE:** not named — a DISCRIMINATION. Each of the four suites runs FIRST-ish after a power cycle, alternately on the default
+build (CRC on) and with `-D SD_TEST_CRC_DEFAULT_OFF` (init leaves CRC off, exactly as before TD-011), so position and CRC mode are
+not confounded.
+
+**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print **`34362c7`**; `git log --oneline -1 -- src/micro_sd_fat32_fs.spin2`
+must print **`34362c7`**; `git log --oneline -1 -- src/regression-tests/` must print **`b45c340`**. Anything else: stop, hand back.
+
+**BUILD:** the harness's ordinary suite build, plus `-D SD_TEST_CRC_DEFAULT_OFF` exactly where written. ⛔ No `--stack-report`.
+
+⚠ **ASK STEPHEN FOR A POWER CYCLE FIRST.** Run 1's reformat is the first program after it.
+
+**CARD: the RED Lexar A1 V30 U3 64GB (`$3354_9024`)**, seated. Format authority: Stephen 2026-09-12 and 2026-09-23 01:11Z.
+
+⚠ **If a checked reformat reports `Could not initialize SD card`**, record which run came before it, ask Stephen for a power cycle,
+and continue with the next run.
+
+⛔ **Every command is one bare allowlisted call from `tools/`**: `./run_regression.sh --reformat-only` (checked) before **every**
+run, then `./run_test.sh ../src/regression-tests/<suite>.spin2 [-D …] -t N`, and **after runs 1 and 2 only**, `md5
+../src/regression-tests/SD_RT_multicog_tests.bin` (one bare call, before the next reformat). Never chain, never parallel, no
+re-runs.
+
+⭐ **BOARD TIME: about 10 minutes**, plus the cycle.
+
+## THE RUNS — alternating, product-first
+
+| # | suite / arm | `-t` | THE READING to copy into the hand-back |
+|---|---|---|---|
+| 1 | `SD_RT_multicog_tests` (first suite after the cycle) | 30 | totals or die point (last line, its timestamp); any `LAST R1` / `BUS HEALTH` / `FAILED` line; the md5 |
+| 2 | `SD_RT_multicog_tests -D SD_TEST_CRC_DEFAULT_OFF` | 30 | as run 1, with its md5 |
+| 3 | `SD_RT_cogcwd_tests` | 30 | totals or die point; any `WEDGE` / `MAILBOX` line |
+| 4 | `SD_RT_cogcwd_tests -D SD_TEST_CRC_DEFAULT_OFF` | 30 | as run 3 |
+| 5 | `SD_RT_stress_tests` | 30 | totals or die point; any `MAILBOX DESYNC` line |
+| 6 | `SD_RT_stress_tests -D SD_TEST_CRC_DEFAULT_OFF` | 30 | as run 5 |
+| 7 | `SD_RT_defrag_tests` | 90 | totals or die point |
+| 8 | `SD_RT_defrag_tests -D SD_TEST_CRC_DEFAULT_OFF` | 90 | as run 7 |
+
+⛔ **Do not stop at a failure — each die point is the datum.** Let each dead run reach its `-t`; the next download resets the P2.
+
+## Pre-registered readings
+
+| reading | means |
+|---|---|
+| runs 1 and 2 md5s are equal | the arm did not reach the driver — every even run is void |
+| default runs FAIL, CRC-off runs PASS | **the CRC-ON default is implicated** — a command path, a response the card now sends, or the retry |
+| default and CRC-off runs both PASS | the silence is POSITION / time since the cycle (crossing 61 ran them past ~25 min) — the «#167» family, not this build |
+| default and CRC-off runs both FAIL | the build or the suites themselves, not the CRC mode — «#208» |
+| a mix that follows run order, not arm (early pass, late fail) | position again, with a shorter onset |
+
+## The seven attributes
+
+**purpose** discrimination: position vs CRC mode · **hardware risk** formatting the Lexar (authorised) · **who can observe** the
+bench agent alone · **runs that carry state** none; every run starts from a checked reformat · **run length** ≤ 90 s each, 8 runs ·
+**repeatability** each suite ×2, one per arm · **variant matrix** one SHA, one `-D` arm, alternating.
+
+## Read into the hand-back
+
+One row per run: order · arm · UTC start · minutes since the cycle · totals or die point · the reading verbatim · log name; the two
+md5s. Any reformat that failed to init. Versions once, the false-abort count.
+
+## THE HAND-BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+Stop anything you start in the background before reporting. If the SHA gate fails at pickup, hand back without running.
+
+---
+
+# BENCH RUN ORDER — 2026-10-05, CROSSING 61. SPENT — see the status table.
 
 **PLAN ITEM:** «#205» (plan §8) — gate-1 CERTIFICATION restarted from zero, card 1 of 2: the full parade on the RED Lexar at
 `b45c340`, which turns card-side CRC checking on by default and retries a CRC-rejected single-block write (Stephen's ruling
