@@ -35357,3 +35357,71 @@ defrag 63_665/63_661).
 - **Card:** RED Lexar `$3354_9024`, seated; last written by run 8; not reformatted after it.
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh wait … bench` after the flip.
+
+---
+
+# SESSION 154 — CROSSING 63 (plan item «#208», reopened by «#205»). ALL 6 RUNS ISSUED. **6 of 6 GREEN; NO WEDGE IN ANY RUN** · cogcwd 5/5 ×5 (3 default, 2 CRC-off) · stress 5/5, `mailbox desyncs: 0`
+
+**Side: BENCH.** Written before reading any container response. SHA gates at pickup (18:38:46Z, after the flip `bc6f8fa`):
+`src/ diagnostic-tests/` `05f0e66`, driver `05f0e66`, `regression-tests/` `05f0e66` — all as briefed; tree clean. **Power cycle:**
+Stephen cycled the board BEFORE the session started, unprompted, at resume — *"do a resume, your hardware is the same and is
+powercycled"*, received ≤18:36Z. So the sheet's ask was already satisfied; the bench did not ask again. Nothing was downloaded between
+his cycle and run 1's reformat, which was the first program. `pnut-ts` v1.55.8 · `pnut-term-ts` v1.1.1. UTC = log timestamp (Mac
+local, MDT) + 6 h; all 2026-10-05. ⚠ Minutes-since-cycle are **lower bounds from 18:36Z**; the true cycle time is earlier by an
+unknown amount (he cycled before speaking to me).
+
+## 1. The runs (every suite preceded by a reformat checked `Card reformatted`; one bare call each; **no reformat failed**)
+
+| # | arm | UTC start | min since cycle (≥) | totals / die point | log |
+|---|---|---|---|---|---|
+| 1 | cogcwd (default, CRC on) | 18:39:28Z | 3.5 | **5/5** | `SD_RT_cogcwd_tests_261005-123931.log` |
+| 2 | cogcwd `-D SD_TEST_CRC_DEFAULT_OFF` | 18:39:57Z | 4.0 | **5/5** | `SD_RT_cogcwd_tests_261005-124000.log` |
+| 3 | cogcwd (default) | 18:40:15Z | 4.3 | **5/5** | `SD_RT_cogcwd_tests_261005-124019.log` |
+| 4 | cogcwd `-D SD_TEST_CRC_DEFAULT_OFF` | 18:40:34Z | 4.6 | **5/5** | `SD_RT_cogcwd_tests_261005-124037.log` |
+| 5 | cogcwd (default) | 18:40:53Z | 4.9 | **5/5** | `SD_RT_cogcwd_tests_261005-124056.log` |
+| 6 | stress (default) | 18:41:12Z | 5.2 | **5/5** | `SD_RT_stress_tests_261005-124124.log` |
+
+Reformats: 20 s (the first, after the cycle), then 11 s each. Suite run times: cogcwd 3 s each, stress 12 s.
+Binary sizes: cogcwd default **61_725 B**, CRC-off **61_721 B** (crossing 62: 61_125/61_121 — +600 B, the `05f0e66` marks); stress
+default **62_977 B**. md5s not taken; the sheet did not ask for them.
+
+## 2. The readings, verbatim
+
+`grep -E 'WORKER:|MAILBOX:'` over all six logs — **every line there is**:
+
+- Runs 1-5 (cogcwd), each at log line 29-30, ~1 s after download, identical in content:
+  `MAILBOX: cog 1 waiting on cmd 1 seq 1` / `WORKER: phase=dispatch cmd=1 marks=1 rxTimeouts=0 stallSeq=$0000_0000 cog=running`
+- Run 6 (stress):
+  `[12:41:13.941] MAILBOX: cog 1 waiting on cmd 1 seq 1` / `[12:41:13.956] WORKER: phase=dispatch cmd=1 marks=1 rxTimeouts=0 stallSeq=$0000_0000 cog=running`
+  `[12:41:18.944] MAILBOX: cog 1 waiting on cmd 15 seq 2` / `[12:41:18.944] WORKER: phase=read-fat sector=16_427 marks=8_211 rxTimeouts=0 stallSeq=$0000_0000 cog=running`
+  `[12:41:23.375] MAILBOX AT READBACK: in-flight cog -1 desyncs 0` · `#5 mailbox handshake stayed synchronised — mailbox desyncs: 0`
+- **No `*** WEDGE` banner, no `MAILBOX DESYNC`, no `FAIL`** in any log. No `wrh-*` phase appears in any WORKER line.
+- Stack: cogcwd `WORKER STACK 0: depth=65 of 128 guard=intact`, ×5; stress `depth=70 of 128 guard=intact`. `STACK WATERMARK: 136 of 256` on all six.
+
+## 3. Pre-registered readings
+
+| reading | fired? |
+|---|---|
+| `cog=STOPPED` | NO |
+| `cog=running phase=dispatch` frozen | NO — only at seq 1 (cmd 1), and it was not frozen: the run went on to 5/5 |
+| a `wrh-*` phase frozen | NO — no `wrh-*` phase was printed at all |
+| `wrh-entry handle` outside 0..5 / `wrh-accepted count` not 9, 2, 64 | NO |
+| `wrh-flush sector=4_294_967_295` frozen | NO |
+| `wrh-loop remaining=` changing | NO |
+| `phase=idle`, done seq = waiting seq | NO |
+| **no wedge in any run** | **YES — 0 of 6** (cogcwd 0/5, of which 0/3 on the default arm) |
+
+## 4. ANOMALIES — recorded, not decoded
+
+1. **The new `cog=` field is live:** every WORKER line ends `cog=running`, in a format crossing 62's lines did not have. So the
+   observer printed on all six runs, and the new reading appeared.
+2. All six runs fell within ~3.5-5.2 min (lower bound) of the cycle, the same window as crossing 62's wedge at 1.6 min. This
+   crossing had no run before 3.5 min.
+3. Host download false-aborts: **0 of 12** (6 reformats + 6 suites).
+
+## 5. ⛔ STATE LEFT BEHIND
+
+- **Board:** powered; cycled by Stephen before this session (≤18:36Z). Last program: run 6 (stress, default), reached `END_SESSION`.
+- **Card:** RED Lexar A1 V30 U3 64GB `$3354_9024`, EDGE socket, seated; last written by run 6; not reformatted after it.
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh wait … bench` after the flip (the beat-daemon stops itself when custody leaves).
