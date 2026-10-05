@@ -68,6 +68,31 @@ closing audit 23/23, every reformat OK.
    has sent anything names a stray; the next question is its sender. D6: the read sits outside the timed path, at the
    caller's entry.
 
+## 5 · Crossing 60 (hand-back `92d62e8`) — the write direction is unprotected by default, and CMD59 protects it
+
+RED Lexar `$3354_9024`, build `011e90b` (driver `6fd3172`), every run green:
+
+| reading | log |
+|---|---|
+| **CMD59 OFF** (the mount default): bad-CRC raw write → status `0`, token `$05`, read-back **512 bytes as written: the card STORED the corrupt block** | `SD_RT_crc_validation_tests_261004-204153.log:62` |
+| **CMD59 ON:** the same write → status `-5`, token `$0B`, read-back **512 bytes as seeded: the card DISCARDED it** | `…:63` |
+| stress with the attention probe: self-test `1 1 0` ×3, every probe `0`, **no desync, no stall** in 3 runs | `SD_RT_stress_tests_261004-204236/204307/204339.log` |
+| fatchain 2/2, no mismatch | `SD_RT_fatchain_tests_261004-204417.log` |
+
+- **MEASURED: in every configuration the driver ships, a write's data CRC is not checked by the card.** A bit flipped on the wire
+  during a write is stored, and every later read returns it with a matching CRC. **H1 is the only hypothesis for F1 that needs
+  nothing new**, but it is not confirmed: no run has caught a flip in the act.
+- **MEASURED: CMD59 ON makes this card check write data**, so the spec's CRC ON mode covers data blocks, not only command frames.
+  ⛔ `setCommandCRCChecking()`'s documentation (`src/micro_sd_fat32_fs.spin2:3087-3125`) describes it as command-CRC-7 only and
+  omits this — a wrong comment in shipping source (doctrine overlay D5), and **its fix goes with whatever default is chosen.**
+- **The driver does not retry a CRC-rejected write** (`writeSector`, `DATA_CRC_ERROR` → `E_WRITE_REJECTED`), unlike the read
+  path's CRC retry. With CMD59 on, a wire flip becomes a visible `-5` that leaves the old data in place; with a retry it would
+  become a recovered write.
+- ⚠ **A card flagged `CW_NO_DATA_CRC` is sent `$FFFF` in the write CRC slot** (`:12900-12901`), so CMD59 ON would make it reject
+  every write. Any default-on rule must exclude those cards, as `setCommandCRCChecking` already excludes `CW_NO_CMD_CRC`.
+- **H5 is unanswered, not answered `0`:** the stall did not reproduce with the probe built in, so no probe reading coincides with
+  a desync. Probe-built and default stress differ only in instrumentation outside the timed path.
+
 ## Revision history
 
 - 2026-10-05 — created from crossing 59's hand-back (`65f6aea`) and the symptom census of every log on disk.
