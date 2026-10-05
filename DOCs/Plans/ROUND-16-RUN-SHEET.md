@@ -393,10 +393,11 @@ run observed is in `SOCKET-SHMOO-RUN-NOTES.md`.
 | — | BENCH RUN ORDER — 2026-10-05, CROSSING 62 (at `6dc7fda`, build `34362c7`). SPENT — RAN as session 153 (`77e60d4`). **7 of 8 green within 5.2 min of a cycle — position is OUT.** The one failure: cogcwd on the CRC-on default, wedged in #4 at 1.6 min (cog 1 on cmd 35 seq 125, `phase=dispatch cmd=35` frozen); its CRC-off twin 5/5. multicog, stress, defrag green on both arms; md5s differ. Analysis §6-§7. |
 | — | BENCH RUN ORDER — 2026-10-05, CROSSING 63 (at `bc6f8fa`, build `05f0e66`). SPENT — RAN as session 154 (`75d17ac`). **6 of 6 green, NO wedge** — cogcwd 5/5 ×5 (3 default, 2 CRC-off), stress 5/5, desyncs 0, all 3.5-5.2 min (lower bound) after a cycle. The `cog=running` field and live phases print; no `wrh-*` phase ever printed. Defect stays open. Analysis §8. |
 | — | BENCH RUN ORDER — 2026-10-05, CROSSING 64 (at `1264baa`, build `05f0e66` + md5-gated OLD tree `8213362`). SPENT — RAN as session 154 (`0acff86`). **Lexar 16/16, NO wedge** (cogcwd 12/12, 7 inside 3.5 min of the cycle). **Violet `$0000_0F14`:** OLD 12/13 ×4 — #13 only, a count-vs-status artifact of the arm's build (the container's error), every content test passed; SCK-ONLY and TODAY 13/13 ×4; cogcwd 5/5 ×3. «#207» positive control did NOT fire. Analysis §10. |
+| — | BENCH RUN ORDER — 2026-10-05, CROSSING 65 (at `1305688`, sealed `05f0e66`). SPENT — RAN as session 154 (`79ce95e`), transcripts `sweep_261005-135153.txt` / `sweep_261005-143437.txt`. **Gate 1 NOT certified on either card:** Lexar `FAILED SUITES (4)` 572/3, Gigastone 8GB `FAILED SUITES (15)` 293/1. **«#208» caught as `cog=STOPPED` twice** (Lexar multicog at `dispatch cmd=30`; 8GB cogcwd at `read-fat`); six cogs `INIT $0 $0` in 91 ms; impossible counter values. Lexar CRC readings all as worded; 8GB none reached. Analysis §11. |
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-10-05, CROSSING 65. *** THIS IS THE ORDER ***
+# BENCH RUN ORDER — 2026-10-05, CROSSING 65. SPENT — see the status table.
 
 **PLAN ITEM:** «#205» (plan §8) — gate-1 CERTIFICATION restarted from zero on BOTH cards in one crossing: the full parade on the RED
 Lexar, then on the Gigastone 8GB. Stephen 2026-10-05: *"maybe the right move next is to go back and run our full regression test on

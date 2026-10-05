@@ -231,9 +231,44 @@ with today's test. So the variable that changed is **not the driver**: what is l
 its own test, its own framework — on `$0000_0F14`.** Fails → the test-side changes since then hide it or fixed it (either way a named
 difference to read); 0/4 → «#207» is not reproducible by any build, and its remaining evidence is the 09-22 logs alone.
 
+## 11 · Crossing 65 (hand-back `79ce95e`) — gate 1 at `05f0e66` on both cards: the worker cog DIES, at different points
+
+Transcripts `sweep_261005-135153.txt` (Lexar, `FAILED SUITES (4)`, 572/3) and `sweep_261005-143437.txt` (Gigastone 8GB `$0001_B9D5`,
+`FAILED SUITES (15)`, 293/1). The hand-back's census is `79ce95e`; the lines below were re-read here from the logs.
+
+**Symptom set (OPEN — gathered, not explained):**
+
+| # | what | log : line |
+|---|---|---|
+| K1 | **The worker cog is STOPPED, latched on `OPEN_READ`:** `WORKER: phase=dispatch cmd=30 marks=153 … cog=STOPPED`, caller cog 4 seq 46, three caller cogs live, within 5 s of #10's launch; unchanged to `-t` | Lexar `SD_RT_multicog_tests_261005-141329.log:108` |
+| K2 | **The worker cog is STOPPED inside a FAT read:** `WORKER: phase=read-fat sector=8_224 marks=222 … cog=STOPPED`, caller cog 1 on `CREATE` (cmd 32) seq 47; preceded 4 s earlier by `Cog3 INIT $0000_0FA8 $0000_1960 jump` (the test's second cog) | 8GB `SD_RT_cogcwd_tests_261005-151928.log:60-63` |
+| K3 | **Six cogs (3, 5, 4, 0, 6, 7) print `INIT $0000_0000 $0000_0000 jump` within 91 ms**, then raw bytes on the debug port, at the start of error_injection #20 | 8GB `SD_RT_error_injection_tests_261005-144947.log:162-167` |
+| K4 | Further `INIT` lines nobody launched: `Cog4 INIT $0000_0000 $0022_CFE4 jump` (read_write), `Cog0 INIT … load` twice in 48 ms (multihandle) | 8GB read_write `…145813.log:78`; multihandle `…150416.log:112-113` |
+| K5 | **Values that cannot be true:** `count=4_294_967_295`; `in-flight cog 8_335 … desyncs so far 15_739`; DESYNC echo `3_675_832_368`; `Pass: 1, Fail: 0` then `-> FAIL`; `Test #0_000_…`; empty `Test Group:` | 8GB cogcwd, multicog, directory, async, directory, read_write |
+| K6 | **A content mismatch:** stress #3 *Both cogs read same file simultaneously* `main mismatches 1` — 7 ms after the second reader cog's `INIT` | Lexar `SD_RT_stress_tests_261005-141432.log:62-65` |
+| K7 | cogcwd #4/#5 `openFileRead` → `-7` in a CWD where the file was just created (two cogs) | Lexar `SD_RT_cogcwd_tests_261005-141344.log` |
+| K8 | read_write: all 49 tests pass, then instead of the totals a binary flood, one line per ~330 ms, to `-t` | Lexar `SD_RT_read_write_tests_261005-140725.log:330-332` |
+| K9 | 8GB crc_validation mounts, prints `bDummyCrcCard = 4_256_170_080` (Lexar: `0`), starts no test; worker `idle`, `cog=running` | 8GB `…145202.log:30` |
+| K10 | The 8GB is far worse (15 vs 4), its first failure at error_injection; preflight fsck reclaimed lost chains | both transcripts |
+
+**What the set says before any hypothesis:** the worker stops at two DIFFERENT convergence points (dispatch; inside a sector read),
+so this is not one code path wedging (§7's H7 is dead; H-halt fired). K3/K4 — cogs restarting with zero or garbage PTRA/PTRB — and
+K5 — test-framework DAT values that no code writes — are the signature of **hub RAM being written where nothing should write**, or of
+**a cog executing something that is not its program** (a Spin2 interpreter running corrupt bytecode executes `COGINIT`/`COGSTOP` like
+any other). Both cards, every failure involving ≥2 driver-calling cogs or an error-path test. Stack guards read intact throughout,
+which narrows but does not exclude a stack cause (task «#182», `b119ef9`: a guard on the wrong side reads intact forever).
+
+**Hypotheses (all OPEN):** **HW1** a wild hub write from a DMA or fast-path site — a streamer or `WRFAST` left running or re-armed
+with a stale address/count after an expiry or an error return; **HW2** a stack overrun that the guards cannot see (wrong side, or
+a cog with no guard); **HW3** a cog stopped by id — a `COGSTOP`/`COGINIT` with a stale, `-1`-derived or reused cog id (test framework or
+driver); **HW4** corrupt bytecode/object image (a dedup split or an overwritten method table). **Discriminator: by reading first** —
+every `COGSTOP`, `COGINIT`, streamer `XINIT`/`XCONT`, `WRFAST`/`SETQ`-block-write and computed hub write in the driver and in
+`isp_rt_utilities`, with what each does on an expiry or error return.
+
 ## Revision history
 
 - 2026-10-05 — created from crossing 59's hand-back (`65f6aea`) and the symptom census of every log on disk.
 - 2026-10-05 — §8 added from crossing 63 (`75d17ac`): 6 of 6 green, no wedge, instrument live.
 - 2026-10-05 — §9 added: «#207»'s full symptom census and the three-arm discriminator for crossing 64.
 - 2026-10-05 — §10 added from crossing 64 (`0acff86`): no wedge in 15; the OLD arm's #13 failure is a count-vs-status artifact.
+- 2026-10-05 — §11 added from crossing 65 (`79ce95e`): gate 1 red on both cards; the worker dies (`cog=STOPPED`) at two points.
