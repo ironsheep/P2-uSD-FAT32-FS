@@ -35288,3 +35288,72 @@ Allocation` header, then **last line `:132 [22:35:01.169] Cog1  * Test #` — cu
 - **Card:** RED Lexar `$3354_9024`, seated; last written by SD_RT_defrag_tests (died silent); audit 23/23 after it.
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh wait … bench` after the flip.
+
+---
+
+# SESSION 153 — CROSSING 62 (plan items «#205», «#208»). ALL 8 RUNS ISSUED. **7 of 8 GREEN; ONE WEDGE: run 3, cogcwd DEFAULT (CRC on), 1.6 min after the cycle — cog 1 on cmd 35, worker `phase=dispatch cmd=35`, unchanged to `-t 30`** · cogcwd CRC-off 5/5 · multicog, stress, defrag green on BOTH arms · md5s differ
+
+**Side: BENCH.** Written before reading any container response. SHA gates at pickup: `src/ diagnostic-tests/` `34362c7`, driver
+`34362c7`, `regression-tests/` `b45c340` — all as briefed; HEAD `6dc7fda`; tree clean. Power cycle requested per the sheet;
+Stephen *"rdy"*; `date -u` immediately after his reply: **05:12:05Z** (cycle ≤ that). Run 1's reformat was the first program.
+`pnut-ts` v1.55.8 · `pnut-term-ts` v1.1.1. UTC = log timestamp (Mac local, MDT) + 6 h; all 2026-10-05.
+
+## 1. The runs (every suite preceded by a reformat checked `Card reformatted`; one bare call each; **no reformat failed**)
+
+| # | arm | UTC start | min since cycle (≥) | totals / die point | log |
+|---|---|---|---|---|---|
+| 1 | multicog (default, CRC on) | 05:12:39Z | 0.6 | **16/16** | `SD_RT_multicog_tests_261004-231242.log` |
+| 2 | multicog `-D SD_TEST_CRC_DEFAULT_OFF` | 05:13:11Z | 1.1 | **16/16** | `SD_RT_multicog_tests_261004-231314.log` |
+| 3 | cogcwd (default) | 05:13:43Z | 1.6 | **WEDGE — no totals, timeout 30 s**, in #4 | `SD_RT_cogcwd_tests_261004-231413.log` |
+| 4 | cogcwd `-D SD_TEST_CRC_DEFAULT_OFF` | 05:14:44Z | 2.6 | **5/5** | `SD_RT_cogcwd_tests_261004-231447.log` |
+| 5 | stress (default) | 05:15:04Z | 3.0 | **5/5** | `SD_RT_stress_tests_261004-231516.log` |
+| 6 | stress `-D SD_TEST_CRC_DEFAULT_OFF` | 05:15:34Z | 3.5 | **5/5** | `SD_RT_stress_tests_261004-231546.log` |
+| 7 | defrag (default) | 05:16:16Z | 4.2 | **14/14** | `SD_RT_defrag_tests_261004-231650.log` |
+| 8 | defrag `-D SD_TEST_CRC_DEFAULT_OFF` | 05:17:16Z | 5.2 | **14/14** | `SD_RT_defrag_tests_261004-231750.log` |
+
+**md5s (`SD_RT_multicog_tests.bin`):** run 1 `5f64480ebf63c897e511bb5a775e1f78` (58_446 B) · run 2 `490ad97dcfcd2ccbb2c47d8d7fd2359b`
+(58_442 B) — **differ**. Every CRC-off build is 4 bytes smaller than its default build (cogcwd 61_125/61_121, stress 62_377/62_373,
+defrag 63_665/63_661).
+
+## 2. The readings, verbatim
+
+**Runs 1, 2 (multicog):** `grep -c -E "LAST R1|BUS HEALTH|FAILED|DESYNC"` → **0** on both logs. 16/16 each.
+
+**Run 3 (cogcwd default) — the wedge:**
+- #1, #2, #3 pass (`:45-56`; #3 `Sub-Test Results: count=1, Pass: 1, Fail: 0 [exec=8 decl=8]` — in crossing 61 #3 is where it wedged).
+- `:60 Test Group: CWD Persistence Under Load` · `:63 [23:13:45.370] * Test #4: CWD survives repeated file operations` ·
+  `:64 [23:13:45.386] Cog3  INIT $0000_0FA8 $0000_1960 jump`
+- Then, every 5 s from t=5s to t=25s, identical:
+  `MAILBOX: cog 1 waiting on cmd 35 seq 125` · `WORKER: phase=dispatch cmd=35 marks=769 rxTimeouts=0 stallSeq=$0000_0000`
+- Last two lines before the timeout: `[23:14:09.950] MAILBOX: cog 1 waiting on cmd 35 seq 125` / `[23:14:09.966] WORKER: phase=dispatch cmd=35 marks=769 rxTimeouts=0 stallSeq=$0000_0000`.
+- No `*** WEDGE` banner (it prints at 60 s; this run's `-t` was 30). No `MAILBOX DESYNC` line.
+
+**Run 4 (cogcwd CRC-off):** 5/5, incl. #4 and #5 pass; `WORKER STACK 0: depth=65 of 128 guard=intact`.
+
+**Runs 5, 6 (stress):** 5/5 each; `mailbox desyncs: 0`; `grep -c "MAILBOX DESYNC"` → **0** on both.
+
+**Runs 7, 8 (defrag):** 14/14 each; #14 `Sequential file creates are contiguous` passes on both (crossing 61 died at that header).
+
+## 3. Pre-registered readings
+
+| reading | fired? |
+|---|---|
+| runs 1 and 2 md5s equal | **NO** — they differ; the even runs count |
+| default runs FAIL, CRC-off runs PASS | **PARTLY** — cogcwd only: default wedged, CRC-off passed. multicog, stress, defrag passed on BOTH arms |
+| default and CRC-off runs both PASS | **YES for 3 of 4 suites** (multicog, stress, defrag) |
+| default and CRC-off runs both FAIL | NO |
+| a mix that follows run order (early pass, late fail) | **NO** — the one failure was run 3 (1.6 min); runs 4-8 later all passed |
+
+## 4. ANOMALIES — recorded, not decoded
+
+1. One wedge in eight; it is the **default arm of cogcwd**, on **cmd 35** — the same command as crossing 61's cogcwd WEDGE (seq 51,
+   in #3) and crossing 59's stress `MAILBOX DESYNC` lines (cmd 35, cog 3). Here seq 125, in #4.
+2. Crossing 61 lost multicog and defrag at ≥25 min after the cycle; here both passed on both arms at ≤5.2 min.
+3. Host download false-aborts: **0 of 16** (8 reformats + 8 suites).
+
+## 5. ⛔ STATE LEFT BEHIND
+
+- **Board:** powered; cycled at the start of this crossing (≤05:12:05Z). Last program: run 8 (defrag CRC-off), reached `END_SESSION`.
+- **Card:** RED Lexar `$3354_9024`, seated; last written by run 8; not reformatted after it.
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh wait … bench` after the flip.
