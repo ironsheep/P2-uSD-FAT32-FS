@@ -949,8 +949,9 @@ PUB registerMailboxWatch(pState)
 '' which already has one, passes sd.mailboxWatchPtr() here. Builds without
 '' SD_INCLUDE_MAILBOX_CHECK never call this, and the tick then says NOT ARMED.
 ''
-'' @param pState - From the driver's mailboxWatchPtr(); eight contiguous longs -- the
-''                 in-flight triple, the worker phase triple, and two counter addresses
+'' @param pState - From the driver's mailboxWatchPtr(); nine contiguous longs -- the
+''                 in-flight triple, the worker phase triple, two counter addresses, and
+''                 the address of the worker's cog id
 
     watchedMailbox := pState
 
@@ -1155,8 +1156,8 @@ PRI reportMailboxTick()
 
 #ifndef NO_PHASE_INSTRUMENT
 ' -D NO_PHASE_INSTRUMENT (crossing-51 control arm): the driver drops the worker-phase longs
-' this reads, so the three methods below go with them -- the image is the pre-instrument one.
-PRI reportWorkerPhase() | phase, arg, marks, pRxTimeouts, pRxStallSeq
+' this reads, so the four methods below go with them -- the image is the pre-instrument one.
+PRI reportWorkerPhase() | phase, arg, marks, pRxTimeouts, pRxStallSeq, pArgName
 ' Where the driver's WORKER is, printed as the one line right after the MAILBOX line.
 '
 ' The MAILBOX line names the caller that is stuck; this one names what the worker is doing
@@ -1173,6 +1174,10 @@ PRI reportWorkerPhase() | phase, arg, marks, pRxTimeouts, pRxStallSeq
 ' "not-built" rather than a number when the driver was compiled without their tier (the
 ' driver fills their addresses in mailboxWatchPtr(), so 0 means that and nothing else): an
 ' absent counter is not a zero.
+'
+' cog= SPLITS THE FROZEN-MARKS READING IN TWO (task #208). "running" with frozen marks is a
+' worker executing somewhere no mark is; "STOPPED" is a worker that is no longer executing at
+' all, and no amount of marking would ever have moved.
 
     phase := LONG[watchedMailbox][3]
     arg := LONG[watchedMailbox][4]
@@ -1180,12 +1185,36 @@ PRI reportWorkerPhase() | phase, arg, marks, pRxTimeouts, pRxStallSeq
     pRxTimeouts := LONG[watchedMailbox][6]
     pRxStallSeq := LONG[watchedMailbox][7]
 
+    ' WP_WRH_RETURNED carries do_write_h()'s result, which is negative on failure; udec_ would
+    ' print a code as a ten-digit number, so a failure is named and printed as its magnitude.
+    pArgName := phaseArgName(phase)
+    if phase == 18 and arg < 0
+        pArgName := @"result(negative code, magnitude)"
+        arg := -arg
+
     if pRxTimeouts == 0
-        debug("  WORKER: phase=", zstr_(phaseName(phase)), " ", zstr_(phaseArgName(phase)), "=", udec_(arg), " marks=", udec_(marks), " rxTimeouts=not-built stallSeq=not-built")
+        debug("  WORKER: phase=", zstr_(phaseName(phase)), " ", zstr_(pArgName), "=", udec_(arg), " marks=", udec_(marks), " rxTimeouts=not-built stallSeq=not-built cog=", zstr_(workerCogState()))
     elseif pRxStallSeq == 0
-        debug("  WORKER: phase=", zstr_(phaseName(phase)), " ", zstr_(phaseArgName(phase)), "=", udec_(arg), " marks=", udec_(marks), " rxTimeouts=", udec_(LONG[pRxTimeouts]), " stallSeq=not-built")
+        debug("  WORKER: phase=", zstr_(phaseName(phase)), " ", zstr_(pArgName), "=", udec_(arg), " marks=", udec_(marks), " rxTimeouts=", udec_(LONG[pRxTimeouts]), " stallSeq=not-built cog=", zstr_(workerCogState()))
     else
-        debug("  WORKER: phase=", zstr_(phaseName(phase)), " ", zstr_(phaseArgName(phase)), "=", udec_(arg), " marks=", udec_(marks), " rxTimeouts=", udec_(LONG[pRxTimeouts]), " stallSeq=", uhex_long_(LONG[pRxStallSeq]))
+        debug("  WORKER: phase=", zstr_(phaseName(phase)), " ", zstr_(pArgName), "=", udec_(arg), " marks=", udec_(marks), " rxTimeouts=", udec_(LONG[pRxTimeouts]), " stallSeq=", uhex_long_(LONG[pRxStallSeq]), " cog=", zstr_(workerCogState()))
+
+PRI workerCogState() : pText | pCogId, workerCog
+' Whether the driver's worker cog is still executing, read with COGCHK from this cog --
+' read-only, no pin, no driver call. The cog id comes through the watch block's ninth long,
+' an ADDRESS, because the watch is registered before mount() has launched the worker.
+
+    pCogId := LONG[watchedMailbox][8]
+    if pCogId == 0
+        pText := @"not-built"
+    else
+        workerCog := LONG[pCogId]
+        if workerCog < 0 or workerCog > 7
+            pText := @"not-started"
+        elseif cogchk(workerCog)
+            pText := @"running"
+        else
+            pText := @"STOPPED"
 
 PRI phaseName(phase) : pText
 ' The driver's WP_* phase code as a word. Mirrors micro_sd_fat32_fs's WP_* CON list in its
@@ -1204,6 +1233,14 @@ PRI phaseName(phase) : pText
         8:     pText := @"write-dir"
         9:     pText := @"write-fat"
         10:    pText := @"write-data"
+        11:    pText := @"wrh-entry"
+        12:    pText := @"wrh-accepted"
+        13:    pText := @"wrh-alloc"
+        14:    pText := @"wrh-flush"
+        15:    pText := @"wrh-advance"
+        16:    pText := @"wrh-loop"
+        17:    pText := @"wrh-copied"
+        18:    pText := @"wrh-returned"
         other: pText := @"UNKNOWN-CODE"
 
 PRI phaseArgName(phase) : pText
@@ -1212,8 +1249,13 @@ PRI phaseArgName(phase) : pText
     case phase
         0, 2:  pText := @"doneSeq"
         1:     pText := @"cmd"
-        4:     pText := @"cluster"
-        3, 5..10: pText := @"sector"
+        4, 15: pText := @"cluster"
+        3, 5..10, 14: pText := @"sector"
+        11, 13: pText := @"handle"
+        12:    pText := @"count"
+        16:    pText := @"remaining"
+        17:    pText := @"position"
+        18:    pText := @"result"
         other: pText := @"arg"
 #endif
 

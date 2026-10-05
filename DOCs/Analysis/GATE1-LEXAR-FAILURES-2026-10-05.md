@@ -125,6 +125,27 @@ default then CRC-off, alternating; md5s differ):
 phase instrument cannot see. **Discriminator:** phase marks at the convergence points inside the write-handle path (entry, buffer
 copy, cluster allocation, each flush), then cogcwd repeated on the default build.
 
+## 7 · H7 read against the code — the wedged command should take microseconds
+
+Both cogcwd wedges were a SHORT APPEND to a handle `createFileNew` had just returned (c61 #3: 9 bytes; c62 #4: 2 bytes). On that
+path `do_write_h` allocates nothing, flushes a clean buffer (no I/O), runs its `repeat while count > 0` once and copies — no sector
+operation, so no phase mark between `WP_DISPATCH` and `WP_IDLE`. Every loop and wait on the path is bounded or marks when it does
+I/O; there are no worker-side locks, `WAIT`s or unconditional `debug()`s; `checkStack` runs BEFORE `WP_DISPATCH` and prints before
+it halts (neither seen). So **H7 as stated is expected to die**: the worker is not in an unmarked loop of the code as written.
+
+**What is left, all OPEN:**
+- **H-wild — the worker is executing, but not the code as written** (corrupted control flow, stack or interpreter state; one unaudited
+  candidate is state left behind by the previous command's inline PASM).
+- **H-halt — the worker cog stopped** (a corrupted return out of `fs_worker` stops a `cogspin`'d cog).
+- **H-params — the worker ran `do_write_h` on another caller's parameters** (read after the latch; H5's early wake would release
+  `api_lock` under a busy worker). Cannot freeze anything on its own.
+- **Stranded caller — the worker answered and the caller never woke** (H5 family).
+
+**The instrument (`isp_rt_utilities` + driver, MAILBOX_CHECK only):** eight new phase codes through the write-handle path —
+`wrh-entry` (handle), `wrh-accepted` (count), `wrh-alloc`, `wrh-flush` (buffered sector), `wrh-advance` (cluster), `wrh-loop`
+(bytes remaining), `wrh-copied` (position), `wrh-returned` (result) — and a `cog=running|STOPPED` reading of the worker cog on
+every WORKER line, the only reading that separates a halted worker from one spinning where no mark is.
+
 ## Revision history
 
 - 2026-10-05 — created from crossing 59's hand-back (`65f6aea`) and the symptom census of every log on disk.
