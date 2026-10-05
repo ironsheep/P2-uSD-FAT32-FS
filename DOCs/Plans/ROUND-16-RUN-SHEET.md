@@ -394,7 +394,7 @@ run observed is in `SOCKET-SHMOO-RUN-NOTES.md`.
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-10-05, CROSSING 63. *** THIS IS THE ORDER *** — AUTHORED, NOT FLIPPED (Stephen: prepare, do not send)
+# ⭐ BENCH RUN ORDER — 2026-10-05, CROSSING 63. *** THIS IS THE ORDER *** — FLIPPED 2026-10-05 (Stephen: "bench is up")
 
 **PLAN ITEM:** «#208» (reopened by gate 1, «#205») — locate the cmd-35 (`WRITE_H`) wedge inside the worker: which of the eight
 new write-handle phase points it stops at, and whether the worker cog is still running.
