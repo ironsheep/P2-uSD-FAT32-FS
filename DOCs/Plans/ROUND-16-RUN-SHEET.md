@@ -388,10 +388,75 @@ run observed is in `SOCKET-SHMOO-RUN-NOTES.md`.
 | — | BENCH RUN ORDER — 2026-10-04, CROSSING 57 (at `b165fe9`). SPENT — RAN as session 153 (`899ecd5`). **H5 CONFIRMED:** the MOSI-rebuild arm recovered the 8-withheld slip 10/10 (`marker=1`, armed `-4` R1 `$00`, recovery `0`) against a same-session control that reproduced it (`-7` `$0F`/`$4F`); #41 passed under the arm; #42 failed a new set (H5w, the write path's MISO, named by reading). The default error_injection HUNG after #22 (S9, analysis §8). Every md5 pair differed. Fixed at root in `6fd3172`. |
 | — | BENCH RUN ORDER — 2026-10-04, CROSSING 58 (at `0d6d30f`, build `6fd3172`). SPENT — RAN as session 153 (`93d62ae`). **ALL GREEN, the fix VERIFIED:** error_injection 42/42 ×2 (#41 and #42 pass for the first time), recovery 10/10 at 8 and 24 withheld (armed `-4`, recovery `0`), multiblock 10/10, multicog 16/16. S9 did not recur. «#209» closed. |
 | — | BENCH RUN ORDER — 2026-10-04, CROSSING 59 (at `18bd923`, sealed `6fd3172`). SPENT — RAN as session 153 (`65f6aea`), transcript `sweep_261004-181324.txt`. **Gate 1 on the RED Lexar NOT certified: `FAILED SUITES (2)`** — fatchain #1 one-bit flip (`$E5`→`$F5`, byte 14 of one cluster-1 sector), stress silent after cog-3 `MAILBOX DESYNC` (echo = sent). 27 green, 634/1, audit 23/23. Analysis `DOCs/Analysis/GATE1-LEXAR-FAILURES-2026-10-05.md`. Card 2 not run; certification restarts on both cards after the fixes. |
+| — | BENCH RUN ORDER — 2026-10-05, CROSSING 60 (at `2dc5d9d`). SPENT — RAN as session 153 (`92d62e8`). **The card STORES a bad-CRC write with CMD59 off (status `0`, token `$05`) and DISCARDS it with CMD59 on (`-5`, `$0B`).** stress with the attention probe 5/5 ×3, self-test `1 1 0`, every probe `0`, no desync — the stall did not reproduce. fatchain 2/2. Stephen ruled Option A; landed `b45c340` (TD-011). |
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-10-05, CROSSING 60. *** THIS IS THE ORDER ***
+# ⭐ BENCH RUN ORDER — 2026-10-05, CROSSING 61. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#205» (plan §8) — gate-1 CERTIFICATION restarted from zero, card 1 of 2: the full parade on the RED Lexar at
+`b45c340`, which turns card-side CRC checking on by default and retries a CRC-rejected single-block write (Stephen's ruling
+2026-10-05, Option A, TD-011). Every suite now runs with CRC on, so the parade is also the change's broad verification.
+
+**ROOT CAUSE:** not applicable — a CERTIFICATION. Product: one transcript, `FAILED SUITES (0)` or the suites that failed, plus the
+named readings below from two suite logs. The stress stall («#208») is open and unreproduced since crossing 59; this parade
+measures it again.
+
+**SHA to run (SEALED):** `git log --oneline -1 -- src/ diagnostic-tests/` must print **`b45c340`**;
+`git log --oneline -1 -- src/micro_sd_fat32_fs.spin2` must print **`b45c340`**; `git log --oneline -1 -- src/regression-tests/`
+must print **`b45c340`**. Anything else: stop, hand back without running.
+
+**BUILD:** the suites exactly as the harness builds them. No `-D`, no `--stack-report`, no `--include-format`, no `--from`, no
+`--stop-on-failure`.
+
+⚠ **ASK STEPHEN FOR A POWER CYCLE FIRST.** The parade's preflight is then the first program.
+
+**CARD: the RED Lexar A1 V30 U3 64GB (`$3354_9024`)**, seated. Format authority: Stephen 2026-09-12 and 2026-09-23 01:11Z.
+
+**THE COMMAND — one bare allowlisted call from `tools/`:** `./run_regression.sh`. ⛔ Do not interrupt it, do not re-run a suite,
+do not resume with `--from`. A red suite is a reading: let the parade finish.
+
+⭐ **BOARD TIME: about 30 minutes.** Stephen is needed only for the cycle at the start.
+
+## Pre-registered readings
+
+| reading | means |
+|---|---|
+| `FAILED SUITES (0)` | card 1 certifies at `b45c340`; crossing 62 (the Gigastone 8GB) follows after a swap planned with Stephen |
+| a suite fails | its shape is read from its log here; it reopens the section that owns it; certification restarts on BOTH cards after the fix |
+| a suite dies silent | the same; its die point and last observer line are the datum |
+| crc_validation test 4: the `[write-crc CMD59 OFF]` line reads stored; the ON limbs read: one bad attempt → status `0`, re-sends +1, 512 as written; every attempt bad → `E_WRITE_REJECTED`, token `$0B`, re-sends +2, 512 as seeded | the default-on CRC and the single-block retry work on this card |
+| crc_validation, the CMD24-refusal test: refused once → `0`, re-sends 1, sector `$5A`; refused every time → `E_WRITE_REJECTED`, re-sends 2, seed `$A5` kept | the CMD24 CRC-7 retry works |
+| crc_validation test #23: `commandCRCChecking()` after mount is ON for this card | the enable rule fired |
+| error_injection test 35: `commandCRCChecking()` after `stop()` is FALSE | `stop()` hands the card back with checking off |
+
+## The seven attributes
+
+**purpose** certification · **hardware risk** formatting the Lexar (authorised) · **who can observe** the bench agent alone ·
+**runs that carry state** none; the harness reformats before every suite · **run length** about 30 min, one invocation ·
+**repeatability** the same parade runs on card 2 in crossing 62 · **variant matrix** one SHA, one card.
+
+## Read into the hand-back
+
+The transcript's name; verbatim its banner, preflight identify line, final summary table and `FAILED SUITES` line. **Verbatim from
+the crc_validation log:** test 4's `[write-crc …]` lines, the CMD24-refusal test's result lines, and test #23's lines; **from the
+error_injection log:** test 35's lines. For each failing suite: its log, the failing tests and sub-checks with values, or its die
+point and the last two lines it printed. Versions once, the false-abort count.
+
+## THE HAND-BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+Stop anything you start in the background before reporting. If the SHA gate fails at pickup, hand back without running.
+
+---
+
+# BENCH RUN ORDER — 2026-10-05, CROSSING 60. SPENT — see the status table.
 
 **PLAN ITEM:** «#207» (data integrity) and «#208» (multi-cog stall), reopened by gate 1 («#205») — two discriminations, product
 first: (1) does this card check the CRC-16 on WRITE data, with command CRC checking off (the mount default) and on; (2) does a
