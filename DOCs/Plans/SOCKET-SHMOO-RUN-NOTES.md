@@ -35136,3 +35136,155 @@ since crossing 59's cycle). Card: RED Lexar `$3354_9024` throughout. `pnut-ts` v
 - **Card:** RED Lexar `$3354_9024`, seated; last written by run 5; not reformatted after it.
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh wait … bench` after the flip.
+
+---
+
+# SESSION 153 — CROSSING 61 (plan item «#205», gate-1 restart at sealed `b45c340`, card 1 of 2). ONE SWEEP, RAN TO THE END. **`FAILED SUITES (4)` — all four SILENT (0/0, 121 s): multicog · cogcwd · stress · defrag** · 25 suites green, TOTAL 600/0 · every named CRC reading fired as pre-registered · closing audit 23/23
+
+**Side: BENCH.** Written before reading any container response. SHA gates at pickup: all three `b45c340` as sealed; HEAD `c82b699`;
+tree clean. Command exactly as briefed: `./run_regression.sh` from `tools/`, no flags; not interrupted, nothing re-run. Power cycle
+requested per the sheet; Stephen *"rdy"*; the sweep was the first program after it. `pnut-ts` v1.55.8 · `pnut-term-ts` v1.1.1.
+UTC = log timestamp (Mac local, MDT) + 6 h; all times below are 2026-10-05.
+
+## 1. Transcript and banner (verbatim)
+
+**Transcript:** `tools/logs/sweep_261004-221003.txt`
+
+```
+  Test suites: 29
+  Invocation:  ./run_regression.sh
+  Card state:  reformatted before EVERY suite -- each result independent
+  Tree:        v1.7.0-1100-gc82b699  (main @ c82b699)
+  Source:      b45c340  (src/ + diagnostic-tests/ -- what produced these binaries)
+  Format test: excluded
+  On failure:  record and CONTINUE to the end
+  compiler: PNut-TS: v1.55.8
+```
+
+Compile: **29 pass, 0 fail**; 4 vehicles OK; singleton-diamond **PASS**; **15 consumer programs compiled**.
+
+## 2. Preflight (verbatim)
+
+```
+  [card]      identify                             OK
+              L1: Longsys/Lexar MSSD0 SDXC 58GB [FAT32] SD 6.x rev6.1 SN:$3354_9024 2024/11
+              L2: Class 10, U3, V30, SPI 25 MHz  [P2FMTER]
+              L3: CSD claims TRAN_SPEED = 25 MHz; cardWarnings() = $00
+  [fsck]      sweep-start (audit + reclaim)        clean, nothing to reclaim [ 52s]
+  [reformat]  baseline (clean FAT32)               OK [ 11s]
+```
+
+## 3. Final summary (verbatim)
+
+```
+   1  SD_RT_mount_tests                         48     0   51s
+   2  SD_RT_raw_sector_tests                    14     0    3s
+   3  SD_RT_multiblock_tests                    10     0    3s
+   4  SD_RT_register_tests                      17     0   12s
+   5  SD_RT_speed_tests                         21     0   12s
+   6  SD_RT_crc_diag_tests                      19     0   12s
+   7  SD_RT_v180_contract_tests                 18     0    3s
+   8  SD_RT_error_handling_tests                19     0    3s
+   9  SD_RT_error_injection_tests               42     0   37s
+  10  SD_RT_crc_validation_tests                31     0    8s
+  11  SD_RT_recovery_tests                      10     0    5s
+  12  SD_RT_guard_limb_tests                    36     0    4s
+  13  SD_RT_file_ops_tests                      35     0   13s
+  14  SD_RT_read_write_tests                    49     0   40s
+  15  SD_RT_write_integrity_tests               13     0    7s
+  16  SD_RT_fatchain_tests                       2     0   12s
+  17  SD_RT_multihandle_tests                   22     0   12s
+  18  SD_RT_seek_tests                          38     0   12s
+  19  SD_RT_volume_tests                        38     0   42s
+  20  SD_RT_subdir_ops_tests                    18     0    4s
+  21  SD_RT_directory_tests                     33     0   22s
+  22  SD_RT_dirhandle_tests                     25     0   13s
+  23  SD_RT_fifo_tests                          21     0    2s
+  24  SD_RT_multicog_tests                       0     0  121s
+  25  SD_RT_cogcwd_tests                         0     0  121s
+  26  SD_RT_timestamp_tests                      8     0   13s
+  27  SD_RT_stress_tests                         0     0  121s
+  28  SD_RT_async_tests                         13     0    4s
+  29  SD_RT_defrag_tests                         0     0  121s
+       TOTAL                                    600     0  833s
+       card reformats (29)                                 317s
+
+  [audit]     closing (read-only)                  OK (23/23) [ 53s]
+
+  FAILED SUITES (4):
+    - SD_RT_multicog_tests  (tools/logs/SD_RT_multicog_tests_261004-222913.log)
+    - SD_RT_cogcwd_tests  (tools/logs/SD_RT_cogcwd_tests_261004-223125.log)
+    - SD_RT_stress_tests  (tools/logs/SD_RT_stress_tests_261004-223401.log)
+    - SD_RT_defrag_tests  (tools/logs/SD_RT_defrag_tests_261004-223628.log)
+```
+
+Every reformat printed `OK`. All four failures are the same class at the sweep level: no totals, 121 s = the suite's 120 s timeout.
+
+## 4. The named readings (verbatim)
+
+**crc_validation** (`SD_RT_crc_validation_tests_261004-222130.log`), test #4 → pass:
+- `:61 [write-crc] card: command-CRC probe=1 capabilities=$08 warnings=$00 CRC checking after mount=-1 (-1 = on) scratch sector=100_010 first data sector=38_072`
+- `:62 [write-crc CMD59 OFF] seed write=0 | bad-CRC write: status=0 last token=$05 diag=7 R1=$00 sector=100_010 hook fired=1 re-sends=0 | read-back status=0: 512 bytes as written, 0 as seeded -> the card STORED the bad-CRC block, no refusal`
+- `:63 [write-crc CMD59 ON, 1 bad attempt] seed write=0 | bad-CRC write: status=0 last token=$05 diag=7 R1=$00 sector=100_010 hook fired=1 re-sends=1 | read-back status=0: 512 bytes as written, 0 as seeded -> the card REFUSED the bad-CRC block and STORED the driver's clean re-send`
+- `:64 [write-crc CMD59 ON, every attempt bad] seed write=0 | bad-CRC write: status=-5 last token=$0B diag=3 R1=$00 sector=100_010 hook fired=3 re-sends=2 | read-back status=0: 0 bytes as written, 512 as seeded -> the card DISCARDED every attempt, the sector kept its seed`
+
+**crc_validation, the CMD24-refusal test (#25 `A CMD24 refused on its CRC is re-sent, and refused every time leaves the sector unchanged`) → pass:**
+- `:193 [cmd24-refused every attempt] status=-5 re-sends=2 seed kept=-1`
+- `:194 [cmd24-refused once] status=0 re-sends=1 new block stored=-1`
+
+**crc_validation test #23** → pass; the line printed immediately before its header: `:177 [crc-default] capabilities=$08 warnings=$00 expected after mount=-1 reported=-1 (-1 = on)`; `:180 Sub-Test Results: count=1, Pass: 1, Fail: 0 [exec=6 decl=6]`.
+
+**error_injection test #35** (`SD_RT_error_injection_tests_261004-222111.log`) → pass:
+- `:242 [stop] CRC checking before stop()=-1 after=0 (-1 = on)`
+
+## 5. The four silent suites — die points
+
+**SD_RT_multicog_tests** (start ≈04:27:13Z): #1-#10 pass. Then, from cog 4 during #10's workers:
+- `:106 [22:27:15.202] Cog4    Stress worker 1 iter 2: openFileRead FAILED, handle=-40 error=-40`
+- `:107 Cog4      LAST R1 (stress worker): CMD17 R1=0 ($00)`
+- `:108 [22:27:15.217] Cog4      BUS HEALTH (stress worker): rxTimeouts=0 crcMismatch=0 crcRetry=0 lastWrite=7 r1=$00 dataResp=$05 sector=38_072 writeRefused=0 busyTimedOut=0`
+- **Lines 109-114: six lines of non-text bytes at 22:27:20.016, :25.025, :30.033, :35.043, :40.050, :45.058** (5 s apart — the
+  observer's cadence), each ~1 KB of `~`; `run_test.sh` appended: `SANITIZED BY run_test.sh: 1877 non-text control byte(s) replaced
+  with '~'`. Nothing after 22:27:45 until `Timeout expired` at 22:29:13.
+
+**SD_RT_cogcwd_tests** (start ≈04:29:26Z): #1, #2 pass. #3 `Both cogs create files in their own CWD` started `:53 [22:29:27.286]`,
+`Cog3 INIT` at `.302`; then the observer, unchanged for the rest of the run:
+- `MAILBOX: cog 1 waiting on cmd 35 seq 51` · `WORKER: phase=dispatch cmd=35 marks=335 rxTimeouts=0 stallSeq=$0000_0000` (t=5s … t=115s, every tick identical)
+- `:92-93 [22:30:31.900] *** WEDGE: cog 1 has been on cmd 35 seq 51 with stack depth 83 for 60 s and nothing has moved. *** / *** The caller published that command and slept. The worker never answered.`
+- Last two lines: `:124-125 MAILBOX: cog 1 waiting on cmd 35 seq 51 / WORKER: phase=dispatch cmd=35 marks=335 …`.
+
+**SD_RT_stress_tests** (start ≈04:32:02Z): files created, #1 `Reader integrity during concurrent write` header `:45 [22:32:12.209]`,
+**last line `:46 [22:32:12.209] Cog3  INIT $0000_0FA8 $0000_1900 jump`**. Then nothing — **no observer tick after t=5s** — until
+`Timeout expired` 22:34:01. No `MAILBOX DESYNC` line this time.
+
+**SD_RT_defrag_tests** (start ≈04:34:28Z): #1-#13 pass (#13 took 18 s, observer `phase=read-fat` with rising marks). Group `Next-Fit
+Allocation` header, then **last line `:132 [22:35:01.169] Cog1  * Test #` — cut mid-line**. Nothing until `Timeout expired` 22:36:27.
+
+## 6. Pre-registered readings
+
+| reading | fired? |
+|---|---|
+| `FAILED SUITES (0)` | **NO** |
+| a suite fails | NO (no suite reported a failing test) |
+| a suite dies silent | **YES ×4** — multicog, cogcwd, stress, defrag |
+| crc_validation #4: OFF stored; ON 1-bad → `0`, re-sends +1, 512 as written; ON every-bad → `E_WRITE_REJECTED`, `$0B`, re-sends +2, 512 as seeded | **YES** — all three limbs exactly |
+| CMD24 refusal: once → `0`, re-sends 1, stored; every time → `E_WRITE_REJECTED`, re-sends 2, seed kept | **YES** (`stored=-1`, `seed kept=-1`; the log does not print the `$5A`/`$A5` byte values) |
+| #23: `commandCRCChecking()` after mount ON | **YES** — `reported=-1` |
+| error_injection #35: after `stop()` FALSE | **YES** — `after=0` |
+
+## 7. ANOMALIES — recorded, not decoded
+
+1. The four silent suites are suites 24, 25, 27, 29; suites 1-23, 26 (timestamp) and 28 (async) passed. In crossing 59
+   (`6fd3172`, CRC off by default) multicog 16/0, cogcwd 5/0 and defrag 14/0 passed, and only stress went silent.
+2. multicog emitted **~1 KB of raw bytes every 5 s for 30 s** after the worker's `-40`, then stopped.
+3. cogcwd's wedge is on **cmd 35** — the same command number in crossing 59's stress `MAILBOX DESYNC` lines.
+4. defrag's last line is cut mid-word, as crossing 57's error_injection observer line was.
+5. Sweep-start fsck: `clean, nothing to reclaim` (crossing 59's found 5 lost chains).
+6. Host download false-aborts: none reported in the transcript.
+
+## 8. ⛔ STATE LEFT BEHIND
+
+- **Board:** powered; cycled at the start of this crossing (Stephen "rdy"). Last program: the closing audit (read-only), 23/23.
+- **Card:** RED Lexar `$3354_9024`, seated; last written by SD_RT_defrag_tests (died silent); audit 23/23 after it.
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh wait … bench` after the flip.
