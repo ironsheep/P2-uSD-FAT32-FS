@@ -35066,3 +35066,73 @@ Every reformat in the sweep printed `OK`. Worker-stack deepest approach 166/256 
 - **Card:** RED Lexar `$3354_9024`, seated; last written by SD_RT_defrag_tests; audit 23/23 after it.
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh wait … bench` after the flip.
+
+---
+
+# SESSION 153 — CROSSING 60 (plan items «#207», «#208», reopened by «#205»). ALL 5 RUNS ISSUED, ALL GREEN. WRITE-CRC: **CMD59 OFF → status 0, token `$05`, the card STORED the bad-CRC block** · **CMD59 ON → status −5, token `$0B`, the card DISCARDED it** · stress + ATN probe **5/5 ×3**, self-test `1 1 0` ×3, every probe `0`, **0 desyncs, no stall** · fatchain **2/2**
+
+**Side: BENCH.** Written before reading any container response. SHA gates at pickup: `src/ diagnostic-tests/` `011e90b`, driver
+`6fd3172`, `regression-tests/` `011e90b` — all as briefed; HEAD `2dc5d9d`; tree clean. No power cycle (per the sheet; board powered
+since crossing 59's cycle). Card: RED Lexar `$3354_9024` throughout. `pnut-ts` v1.55.8 · `pnut-term-ts` v1.1.1. UTC = log timestamp
+(Mac local, MDT) + 6 h; all starts below are 2026-10-05.
+
+## 1. The runs (every suite preceded by a reformat checked `Card reformatted`; one bare call each; **no reformat failed**)
+
+| # | arm | UTC start | totals | log |
+|---|---|---|---|---|
+| 1 | crc_validation | 02:41:46Z | **31/31** (7 s) | `SD_RT_crc_validation_tests_261004-204153.log` |
+| 2 | stress `-D ST_ARM_ATN_PROBE` | 02:42:24Z | **5/5** (12 s) — compiled (63_222 B) | `SD_RT_stress_tests_261004-204236.log` |
+| 3 | as run 2 | 02:42:56Z | **5/5** (11 s) | `SD_RT_stress_tests_261004-204307.log` |
+| 4 | as run 2 | 02:43:27Z | **5/5** (12 s) | `SD_RT_stress_tests_261004-204339.log` |
+| 5 | fatchain | 02:44:05Z | **2/2** (12 s) | `SD_RT_fatchain_tests_261004-204417.log` |
+
+## 2. The readings, verbatim
+
+**Run 1 — test #4 `Forced write CRC error: the card's answer with command CRC off and on` → pass:**
+- `:61 [write-crc] card: command-CRC probe=1 warnings=$00 scratch sector=100_010 first data sector=38_072`
+- **`:62 [write-crc CMD59 OFF] seed write=0 | bad-CRC write: status=0 token=$05 diag=7 R1=$00 sector=100_010 hook fired=1 | read-back status=0: 512 bytes as written with the bad CRC, 0 as seeded -> the card STORED the bad-CRC block`**
+- **`:63 [write-crc CMD59 ON] seed write=0 | bad-CRC write: status=-5 token=$0B diag=3 R1=$00 sector=100_010 hook fired=1 | read-back status=0: 0 bytes as written with the bad CRC, 512 as seeded -> the card DISCARDED it, the sector kept its seed`**
+- `:64 the hook fired once per limb run: 2`
+- No failing sub-check anywhere in the suite. (`:138 [card] command-CRC probe=1 capabilities=$08 warnings=$00`.)
+
+**Runs 2, 3, 4 — stress + ATN probe, all three logs carry the same probe values** (run 2's lines; runs 3/4 identical except timestamps):
+- `:31 [atn probe] suite cog 1: ATN pending at entry=0 before first driver call=0 (non-clearing peek); last seq before that call=0; mount status=0`
+- `:48 [atn probe] caller cog 3 (test 6): ATN pending at entry=0 before first driver call=0 after last call=0 then POLLATN=0; last seq before its first call=19`
+- `:66 [atn probe] caller cog 3 (test 8): ATN pending at entry=0 before first driver call=0 after last call=0 then POLLATN=0; last seq before its first call=677`
+- `:72 [atn probe] caller cog 3 (test 9): ATN pending at entry=0 before first driver call=0 after last call=0 then POLLATN=0; last seq before its first call=761`
+- `:82 [atn probe] suite cog 1 after its last driver call: ATN pending=0 then POLLATN=0`
+- **`:83 [atn probe] CONTROL, COGATN to self: peek=1 POLLATN=1 peek after=0 -- must read 1 1 0, or every peek above is void`**
+- `mailbox desyncs: 0`, `MAILBOX AT READBACK: in-flight cog -1 desyncs 0`, `Reader: 50 iters x 10 sectors, 0 errors`.
+- **No `MAILBOX DESYNC` and no `DESYNC DETAIL` line in any of the three logs** (every line from the suite banner to END_SESSION read).
+
+**Run 5 — fatchain, 2/2:** `:43 SETUP: ok=-1 firstFailureCode=0 secPerClus=64` then #1 `Sub-Test Results: count=1, Pass: 1, Fail: 0
+[exec=4 decl=4]` → pass. **No `Value mismatch` line.** #2 pass.
+
+## 3. Which pre-registered readings FIRED
+
+| run | reading | fired? |
+|---|---|---|
+| 1 | OFF: status `0`, token `$05`, read-back 512 as written | **YES** |
+| 1 | ON: status `-5`, token `$0B`, read-back 512 as seeded | **YES** |
+| 1 | ON: status `0`, token `$05`, stored | NO |
+| 1 | anything else | NO |
+| 2-4 | self-test reads `1 1 0` | **YES ×3** — every probe reading counts |
+| 2-4 | a worker reads `1` at entry | NO |
+| 2-4 | `0` at entry, `1` before the first call | NO |
+| 2-4 | `0` / `0`, `1` after the last call | NO |
+| 2-4 | all `0` with a desync | **NO — all `0`, but NO desync occurred** in any of the three runs (the stall/desync did not reproduce) |
+| 5 | 2/2 | **YES** |
+
+## 4. ANOMALIES — recorded, not decoded
+
+1. **The stress desync/stall did not reproduce in 3 of 3 probe runs**, so no probe reading coincides with a desync — the H5 question is
+   unanswered by these runs, not answered `0`.
+2. The three stress logs are value-identical (same `last seq` 19 / 677 / 761 at each worker's first call).
+3. Host download false-aborts: **0 of 10** (5 reformats + 5 suites).
+
+## 5. ⛔ STATE LEFT BEHIND
+
+- **Board:** powered; last cycled at the start of crossing 59. Last program: run 5 (fatchain), reached `END_SESSION`.
+- **Card:** RED Lexar `$3354_9024`, seated; last written by run 5; not reformatted after it.
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh wait … bench` after the flip.
