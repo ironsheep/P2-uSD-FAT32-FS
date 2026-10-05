@@ -35425,3 +35425,122 @@ default **62_977 B**. md5s not taken; the sheet did not ask for them.
 - **Card:** RED Lexar A1 V30 U3 64GB `$3354_9024`, EDGE socket, seated; last written by run 6; not reformatted after it.
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh wait … bench` after the flip (the beat-daemon stops itself when custody leaves).
+
+---
+
+# SESSION 154 — CROSSING 64 (plan items «#208», «#207»). ALL 31 RUNS ISSUED + the identify. **Part L 16/16 GREEN — NO WEDGE, 10 runs inside 3.5 min of the cycle.** **Part V: OLD 12/13 ×4 (test #13 only, byte-identical every time), SCK-ONLY 13/13 ×4, TODAY 13/13 ×4, cogcwd 5/5 ×3**
+
+**Side: BENCH.** Written before reading any container response. Gates at pickup (19:05Z, flip `1264baa`): `src/ diagnostic-tests/`
+`05f0e66`, driver `05f0e66`; md5 OLD driver `0ac1371fb66f562dc2627bb3d9120dc6`, OLD and live write_integrity both
+`5dd5e535f1fd719b78bc73d7920889c7` — all as briefed; tree clean. `pnut-ts` v1.55.8 · `pnut-term-ts` v1.1.1. UTC = log timestamp (Mac
+local, MDT) + 6 h; all 2026-10-05. Start times are the headless log's init time.
+
+**Cycle 1 (Part L):** requested per the sheet; Stephen *"rdy"*; `date -u` immediately after his reply **19:07:35Z** (cycle ≤ that).
+L1's reformat was the first program. **Cycle 2 (swap):** Stephen pulled the Lexar, seated the violet card, cycled — *"rdy, can be
+formatted"*; `date -u` immediately after **19:30:49Z**. The identify was the first program. ⭐ His reply re-asserts format authority
+for this card (on top of 2026-09-12).
+
+**Identify (19:31:00Z, 0.2 min):** `L1: Gigastone OEM ASTC SDXC 58GB [FAT32] SD 6.x rev2.0 SN:$0000_0F14 2023/06` ·
+`L2: Class 10, U3, V30, SPI 25 MHz [P2FMTER]` · `L4: command-CRC ENFORCES (probe=1); capabilities=$08, warnings=$00` ·
+`CARD-ID: $12_ASTC_2.0_00000F14_202306`. **PSN `$0000_0F14` as required.** Log `SD_card_identify_261005-133103.log`.
+
+## 1. The runs (every suite preceded by a reformat checked `Card reformatted`; one bare call each; **no reformat failed — 31 of 31**)
+
+### Part L — RED Lexar A1 V30 U3 64GB `$3354_9024`, cycle ≤ 19:07:35Z
+
+| # | suite | UTC start | min since cycle (≥) | totals | log (`tools/logs/`) |
+|---|---|---|---|---|---|
+| L1 | cogcwd | 19:07:51Z | 0.3 | **5/5** | `SD_RT_cogcwd_tests_261005-130754.log` |
+| L2 | cogcwd | 19:08:10Z | 0.6 | **5/5** | `SD_RT_cogcwd_tests_261005-130813.log` |
+| L3 | write_integrity | 19:08:28Z | 0.9 | **13/13** | `SD_RT_write_integrity_tests_261005-130834.log` |
+| L4 | cogcwd | 19:08:50Z | 1.3 | **5/5** | `SD_RT_cogcwd_tests_261005-130853.log` |
+| L5 | cogcwd | 19:09:08Z | 1.6 | **5/5** | `SD_RT_cogcwd_tests_261005-130911.log` |
+| L6 | write_integrity | 19:09:26Z | 1.9 | **13/13** | `SD_RT_write_integrity_tests_261005-130932.log` |
+| L7 | cogcwd | 19:09:48Z | 2.2 | **5/5** | `SD_RT_cogcwd_tests_261005-130951.log` |
+| L8 | cogcwd | 19:10:06Z | 2.5 | **5/5** | `SD_RT_cogcwd_tests_261005-131009.log` |
+| L9 | write_integrity | 19:10:27Z | 2.9 | **13/13** | `SD_RT_write_integrity_tests_261005-131033.log` |
+| L10 | cogcwd | 19:10:49Z | 3.2 | **5/5** | `SD_RT_cogcwd_tests_261005-131052.log` |
+| L11 | cogcwd | 19:11:09Z | 3.6 | **5/5** | `SD_RT_cogcwd_tests_261005-131112.log` |
+| L12 | write_integrity | 19:11:29Z | 3.9 | **13/13** | `SD_RT_write_integrity_tests_261005-131135.log` |
+| L13 | cogcwd | 19:11:51Z | 4.3 | **5/5** | `SD_RT_cogcwd_tests_261005-131154.log` |
+| L14 | cogcwd | 19:12:10Z | 4.6 | **5/5** | `SD_RT_cogcwd_tests_261005-131213.log` |
+| L15 | cogcwd | 19:12:29Z | 4.9 | **5/5** | `SD_RT_cogcwd_tests_261005-131232.log` |
+| L16 | cogcwd | 19:12:48Z | 5.2 | **5/5** | `SD_RT_cogcwd_tests_261005-131251.log` |
+
+### Part V — VIOLET Gigastone Camera Plus 64GB `$0000_0F14`, cycle ≤ 19:30:49Z
+
+| # | arm | UTC start | min since cycle (≥) | totals | log |
+|---|---|---|---|---|---|
+| V1 | write_integrity **OLD** | 19:31:33Z | 0.7 | **12/13 — #13 FAIL** | `.claude/c64-old/tools/logs/SD_RT_write_integrity_tests_261005-133139.log` |
+| V2 | write_integrity **SCK-ONLY** | 19:32:00Z | 1.2 | **13/13** | `SD_RT_write_integrity_tests_261005-133206.log` |
+| V3 | write_integrity **TODAY** | 19:32:22Z | 1.6 | **13/13** | `SD_RT_write_integrity_tests_261005-133228.log` |
+| V4 | OLD | 19:32:47Z | 2.0 | **12/13 — #13 FAIL** | `.claude/c64-old/tools/logs/SD_RT_write_integrity_tests_261005-133253.log` |
+| V5 | SCK-ONLY | 19:33:14Z | 2.4 | **13/13** | `SD_RT_write_integrity_tests_261005-133320.log` |
+| V6 | TODAY | 19:33:37Z | 2.8 | **13/13** | `SD_RT_write_integrity_tests_261005-133344.log` |
+| V7 | OLD | 19:34:01Z | 3.2 | **12/13 — #13 FAIL** | `.claude/c64-old/tools/logs/SD_RT_write_integrity_tests_261005-133407.log` |
+| V8 | SCK-ONLY | 19:34:25Z | 3.6 | **13/13** | `SD_RT_write_integrity_tests_261005-133431.log` |
+| V9 | TODAY | 19:34:48Z | 4.0 | **13/13** | `SD_RT_write_integrity_tests_261005-133454.log` |
+| V10 | OLD | 19:35:10Z | 4.4 | **12/13 — #13 FAIL** | `.claude/c64-old/tools/logs/SD_RT_write_integrity_tests_261005-133516.log` |
+| V11 | SCK-ONLY | 19:35:34Z | 4.8 | **13/13** | `SD_RT_write_integrity_tests_261005-133540.log` |
+| V12 | TODAY | 19:35:57Z | 5.1 | **13/13** | `SD_RT_write_integrity_tests_261005-133603.log` |
+| V13 | cogcwd | 19:36:19Z | 5.5 | **5/5** | `SD_RT_cogcwd_tests_261005-133623.log` |
+| V14 | cogcwd | 19:36:39Z | 5.8 | **5/5** | `SD_RT_cogcwd_tests_261005-133642.log` |
+| V15 | cogcwd | 19:36:58Z | 6.2 | **5/5** | `SD_RT_cogcwd_tests_261005-133701.log` |
+
+Binary sizes: write_integrity TODAY **60_179 B**, SCK-ONLY **60_175 B**, OLD **58_285 B**; cogcwd **61_725 B** (as crossing 63).
+The OLD runs built from `.claude/c64-old/tools` with its own cache (`.claude/c64-old/.pnut-cache`); the allowlist did not prompt.
+
+## 2. The readings, verbatim
+
+**cogcwd, all 15 runs (12 Lexar + 3 violet): no wedge.** The only WORKER line in each is the startup sample at log line 30, identical
+in content every time: `WORKER: phase=dispatch cmd=1 marks=1 rxTimeouts=0 stallSeq=$0000_0000 cog=running` (with
+`MAILBOX: cog 1 waiting on cmd 1 seq 1`). Each run then reaches 5/5. `WORKER STACK 0: depth=65 of 128 guard=intact` on all 15.
+No `*** WEDGE`, no `MAILBOX DESYNC`, no `FAIL` in any cogcwd log.
+
+**write_integrity, the failing test — OLD, all four runs.** The block from V1 (`…133139.log` lines 103-111), verbatim:
+```
+[13:31:38.902] Cog1  * Test #13: Raw sectors store exactly what was written
+[13:31:38.902] Cog1    Sub-Test: write status (SUCCESS)
+[13:31:38.904] Cog1    Value: 2 (expected 0)
+[13:31:38.904] Cog1     -> Sub-FAIL
+[13:31:38.904] Cog1    Sub-Test: read status (SUCCESS)
+[13:31:38.904] Cog1    Value: 2 (expected 0)
+[13:31:38.916] Cog1     -> Sub-FAIL
+[13:31:38.932] Cog1    Sub-Test Results: count=1, Pass: 0, Fail: 1 [exec=3 decl=3]
+[13:31:38.932] Cog1     -> FAIL
+```
+- **V4, V7, V10 are byte-identical to V1** over log lines 95-112 once the timestamp column is stripped (`diff` → no output, all three).
+- Tests #1-#12 pass on every OLD run. **There is no `VERDICT`, `SHORT WRITE`, `VERIFY STOPPED` or mismatch/offset/expected/actual
+  line anywhere in the four OLD logs** (`grep -c` → 0 on each). The OLD failure is two status values of `2` where `0` was expected, in
+  #13 (the raw multi-block group, which bypasses the file layer). No content-comparison line was printed.
+- write_integrity prints **no `WORKER STACK` line** on any arm (OLD, SCK-ONLY or TODAY, either card). The sheet asks for one per run; the
+  suite does not emit it. What it does print: `SUITE STACK WATERMARK: 108 of 1_024 longs` · `STACK WATERMARK: 147 of 256 longs`, every run.
+
+**SCK-ONLY and TODAY, 8 runs:** 13/13 each; #13 `Sub-Test Results: count=1, Pass: 1, Fail: 0 [exec=3 decl=3]`. Lexar write_integrity
+(L3/L6/L9/L12, TODAY build): 13/13 each.
+
+## 3. Pre-registered readings
+
+| reading | fired? |
+|---|---|
+| a cogcwd WORKER line frozen | **NO** — none in 15 runs |
+| no cogcwd wedge in 19 runs, 4 inside 3.5 min of a cycle | **YES, and wider than the sheet's count** — 0 wedges in 15 cogcwd runs (12 L + 3 V); **7** cogcwd runs started inside 3.5 min of a cycle (L1 L2 L4 L5 L7 L8 L10), plus 3 write_integrity runs in that window. (The sheet says 19 cogcwd runs; its tables list 15 — 12 in Part L, 3 in Part V. All 15 were run.) |
+| OLD fails ≥1, TODAY 0/4, SCK-ONLY 0/4 | **YES, literally** — OLD 4/4 fail, TODAY 0/4, SCK-ONLY 0/4. ⚠ The OLD failure printed **no content values** — status `2`, not a byte mismatch (§2). |
+| OLD fails, SCK-ONLY fails, TODAY 0/4 | NO |
+| TODAY fails | NO — 0/4 on violet, 0/4 on Lexar |
+| OLD 0/4 | NO |
+
+## 4. ANOMALIES — recorded, not decoded
+
+1. The OLD failure is **deterministic** (4 of 4, identical lines) and is in **#13 only**: two status sub-tests both returning `2`, with
+   no data-comparison output. Recorded as observed; whether it is the «#207» positive control is not something the bench can tell.
+2. 15 cogcwd runs, 0 wedges, including runs at 0.3, 0.6, 1.3 and 1.6 min — the window where crossing 62's wedge came (1.6 min).
+3. Host download false-aborts: **0 of 63** (31 reformats + 31 suites + the identify).
+
+## 5. ⛔ STATE LEFT BEHIND
+
+- **Board:** powered; last cycled at the swap (≤19:30:49Z). Last program: V15 (cogcwd), reached `END_SESSION`.
+- **Card:** VIOLET Gigastone Camera Plus 64GB `$0000_0F14`, EDGE socket, seated; last written by V15; not reformatted after it.
+- **Other card:** RED Lexar `$3354_9024` — OUT of the socket (pulled by Stephen at the swap).
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh wait … bench` after the flip.
