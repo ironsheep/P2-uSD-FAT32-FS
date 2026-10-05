@@ -162,7 +162,52 @@ lines** — confirmed here against all six logs (`SD_RT_cogcwd_tests_261005-1239
   the rate is low, or the +600 B of marks moved a race (a timing-sensitive H-params / stranded-caller shape would do exactly that).
   No run fell inside the first 3.5 min after the cycle, where c62's wedge landed (1.6 min).
 
+## 9 · «#207» re-read: the symptom set is wider than "N·cBytes+1", and nothing since half A has failed
+
+Stephen asked whether «#207» can be **proven** still to need a fix. The census of every failing `SD_RT_write_integrity_tests` log on
+disk says the task's framing is narrower than its evidence (doctrine overlay D1, a candidate list is not a symptom set):
+
+| log | failed tests | verdict |
+|---|---|---|
+| `260830-144414` | #11 | OTHER |
+| `260831-140853` | #10, #11 | OTHER |
+| `260903-142438` | #9 (+3 more) | OTHER |
+| `260912-190623` | #2, #5, #7, #8, #9, #10 | OTHER |
+| `260912-233537` | #6, #8, #9, #10, #11 | OTHER |
+| `260913-033016` | #8, #9, #10, #11 | OTHER |
+| `260922-184829` (violet `$0000_0F14`, `8213362`) | #10, #11 | OTHER |
+| `260922-191214` (red Lexar, `8213362`) | #11 | OTHER |
+
+- **Not only N·cBytes+1:** #8 (cBytes−1), #9 (cBytes) and the sector-boundary tests #2/#5/#6/#7 have all failed.
+- **Failures concentrate in the LARGEST files.** #8-#11 write 64-128 sectors per file, three files each; the sector-boundary tests
+  write one or two. That is the shape of a **per-sector fault rate**, not of a boundary-logic bug.
+- **Crossing 60 (§5) measured a mechanism with that shape:** with CMD59 off — the default until `b45c340` — the card STORES a
+  bad-CRC write. Every failure above predates `b45c340` and the SCK fix `6fd3172` (task «#209»).
+- **Since half A (`b35047f`) the suite is 5 of 5 green, all on the red Lexar** (`260922-213720/213742/213803`, `261004-182648`,
+  `261004-222333`); it has not run on `$0000_0F14` since. No failure has ever printed its values.
+
+**Leading reading (OPEN, not confirmed): «#207» was write-direction wire corruption, now covered by CRC-on + retry and/or by
+`6fd3172`.** Passes cannot prove it — before either fix the suite also passed about half its runs on `$0000_0F14`.
+
+**The discriminator (crossing 64): three arms of the SAME test file (`5dd5e535…`), alternating, on `$0000_0F14`:**
+
+| arm | build | role |
+|---|---|---|
+| OLD | `.claude/c64-old/` = `git archive 8213362` + today's test file; driver md5 `0ac1371f…` | **positive control** — must fail ≥1 of 4 or nothing below counts |
+| SCK-ONLY | today, `-D SD_TEST_CRC_DEFAULT_OFF` | `6fd3172` alone |
+| TODAY | today's default | the shipping build |
+
+Container md5s of the three `write_integrity` binaries differ (`b8fa0707…` / `6efde4e8…` / `cc4e1778…`).
+
+| reading | means |
+|---|---|
+| OLD fails, TODAY 0/4 | fixed by something between; OLD's printed bytes name the mechanism (flip vs structure); SCK-ONLY says which change |
+| OLD fails, SCK-ONLY fails, TODAY 0/4 | CRC-on + retry is what covers it — then the WIRE fault itself is still live and is a named defect of its own |
+| TODAY fails | live on the shipping build; its offset/expected/actual is half B's symptom |
+| OLD 0/4 | **no control** — the rate fell or the card changed; nothing is concluded, and that is reported |
+
 ## Revision history
 
 - 2026-10-05 — created from crossing 59's hand-back (`65f6aea`) and the symptom census of every log on disk.
 - 2026-10-05 — §8 added from crossing 63 (`75d17ac`): 6 of 6 green, no wedge, instrument live.
+- 2026-10-05 — §9 added: «#207»'s full symptom census and the three-arm discriminator for crossing 64.

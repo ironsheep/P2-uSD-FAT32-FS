@@ -118,9 +118,9 @@ echo "  roster    : $sha_roster"
 # this project already fixed in run_regression.sh's staleness check and in check_debug_cap's
 # hand-maintained roster. Found 2026-09-03, before the first crossing could bake it in.
 #
-# The sheet's own invariant supplies the scope: "there is exactly one live entry point, and
-# it is the LAST section in the file". So the region searched is the last THIS IS THE ORDER
-# heading to EOF, and a PLAN ITEM line in a spent block is invisible to it.
+# The sheet's own invariant supplies the scope: "there is exactly one live entry point". So
+# the region searched is the THIS IS THE ORDER heading up to the next top-level heading, and
+# a PLAN ITEM line in a spent block -- above it or below it -- is invisible to it.
 #
 # ⛔ AND THE MARKER IS ONLY A MARKER ON A HEADING LINE. It was any line containing the
 # phrase, and that made the detector STEERABLE BY ITS OWN TARGET: the crossing-7 block
@@ -184,12 +184,18 @@ if [ -f "$SHEET_FOR_PLAN" ]; then
         echo "  Head the live block with it, as the sheet's own rule already requires." >&2
         exit 1
     fi
-    PLAN_LINE="$(sed -n "${LIVE_FROM},\$p" "$SHEET_FOR_PLAN" | grep -E '^\*?\*?PLAN ITEM:' | tail -1)" || true
+    # ⛔ THE LIVE BLOCK ENDS AT THE NEXT TOP-LEVEL HEADING, NOT AT EOF. Since the 2026-10-02
+    # collapse («#210») the sheet keeps the live block ABOVE the spent ones, so "heading to
+    # EOF" took in every spent block and `tail -1` returned the OLDEST plan item: crossing
+    # 63's flip printed crossing 58's «#209». Bounding the region works in either layout.
+    LIVE_TO="$(sed -n "$((LIVE_FROM + 1)),\$p" "$SHEET_FOR_PLAN" | grep -n '^# ' | head -1 | cut -d: -f1)" || true
+    if [ -n "$LIVE_TO" ]; then LIVE_TO=$((LIVE_FROM + LIVE_TO - 1)); else LIVE_TO='$'; fi
+    PLAN_LINE="$(sed -n "${LIVE_FROM},${LIVE_TO}p" "$SHEET_FOR_PLAN" | grep -E '^\*?\*?PLAN ITEM:' | tail -1)" || true
     if [ -z "$PLAN_LINE" ]; then
         echo "" >&2
         echo "REFUSING TO FLIP -- the LIVE run-order block names no PLAN ITEM." >&2
         echo "" >&2
-        echo "  Searched from line $LIVE_FROM (the last such HEADING) to the end of the sheet." >&2
+        echo "  Searched lines $LIVE_FROM-$LIVE_TO (the live block, up to the next top-level heading)." >&2
         echo "  A PLAN ITEM line in an earlier, spent block does NOT count -- that is the" >&2
         echo "  whole point of scoping the search to the live one." >&2
         echo "" >&2
@@ -241,12 +247,12 @@ if [ -f "$SHEET_FOR_PLAN" ]; then
     # EXISTS. It cannot read that analysis and cannot judge whether the cause named in
     # it is correct or whether this crossing actually tests it. It raises the floor from
     # "a sentence" to "a committed, reviewable artifact". It does not close the hole.
-    ROOT_LINE="$(sed -n "${LIVE_FROM},\$p" "$SHEET_FOR_PLAN" | grep -E '^\*?\*?ROOT CAUSE:' | tail -1)" || true
+    ROOT_LINE="$(sed -n "${LIVE_FROM},${LIVE_TO}p" "$SHEET_FOR_PLAN" | grep -E '^\*?\*?ROOT CAUSE:' | tail -1)" || true
     if [ -z "$ROOT_LINE" ]; then
         echo "" >&2
         echo "REFUSING TO FLIP -- the LIVE run-order block names no ROOT CAUSE." >&2
         echo "" >&2
-        echo "  Searched from line $LIVE_FROM (the last such HEADING) to the end of the sheet." >&2
+        echo "  Searched lines $LIVE_FROM-$LIVE_TO (the live block, up to the next top-level heading)." >&2
         echo "" >&2
         echo "  If this crossing investigates a SYMPTOM, take it to a named root cause" >&2
         echo "  FIRST and cite the analysis -- a committed file, written before the flip:" >&2

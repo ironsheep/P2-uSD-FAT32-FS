@@ -391,10 +391,138 @@ run observed is in `SOCKET-SHMOO-RUN-NOTES.md`.
 | — | BENCH RUN ORDER — 2026-10-05, CROSSING 60 (at `2dc5d9d`). SPENT — RAN as session 153 (`92d62e8`). **The card STORES a bad-CRC write with CMD59 off (status `0`, token `$05`) and DISCARDS it with CMD59 on (`-5`, `$0B`).** stress with the attention probe 5/5 ×3, self-test `1 1 0`, every probe `0`, no desync — the stall did not reproduce. fatchain 2/2. Stephen ruled Option A; landed `b45c340` (TD-011). |
 | — | BENCH RUN ORDER — 2026-10-05, CROSSING 61 (at `c82b699`, sealed `b45c340`). SPENT — RAN as session 153 (`270b669`), transcript `sweep_261004-221003.txt`. **Every named CRC reading fired as pre-registered** (OFF stores; ON 1-bad re-sent and stored; ON every-bad `-5` `$0B` seed kept; CMD24 refusal re-sent; ON after mount; OFF after `stop()`). **Gate 1 NOT certified: `FAILED SUITES (4)`, all silent 0/0 at 121 s** — multicog (worker `-40`, then ~1 KB of raw bytes every 5 s), cogcwd (WEDGE on cmd 35 seq 51, worker frozen at `dispatch`), stress (silent at #1), defrag (cut mid-line). Suites 1-23, 26, 28 green, 600/0. Worker stack deepest 166/256, as before. |
 | — | BENCH RUN ORDER — 2026-10-05, CROSSING 62 (at `6dc7fda`, build `34362c7`). SPENT — RAN as session 153 (`77e60d4`). **7 of 8 green within 5.2 min of a cycle — position is OUT.** The one failure: cogcwd on the CRC-on default, wedged in #4 at 1.6 min (cog 1 on cmd 35 seq 125, `phase=dispatch cmd=35` frozen); its CRC-off twin 5/5. multicog, stress, defrag green on both arms; md5s differ. Analysis §6-§7. |
+| — | BENCH RUN ORDER — 2026-10-05, CROSSING 63 (at `bc6f8fa`, build `05f0e66`). SPENT — RAN as session 154 (`75d17ac`). **6 of 6 green, NO wedge** — cogcwd 5/5 ×5 (3 default, 2 CRC-off), stress 5/5, desyncs 0, all 3.5-5.2 min (lower bound) after a cycle. The `cog=running` field and live phases print; no `wrh-*` phase ever printed. Defect stays open. Analysis §8. |
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-10-05, CROSSING 63. *** THIS IS THE ORDER *** — FLIPPED 2026-10-05 (Stephen: "bench is up")
+# ⭐ BENCH RUN ORDER — 2026-10-05, CROSSING 64. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#208» and «#207», both reopened by gate 1 («#205») — (1) catch the cmd-35 (`WRITE_H`) wedge on the instrumented
+build, including inside the first 3.5 min after a cycle, which crossing 63 never sampled; (2) settle whether «#207»'s content failure
+is still live on the shipping build, against a positive control on the card where it reproduced.
+
+**ROOT CAUSE:** DOCs/Analysis/GATE1-LEXAR-FAILURES-2026-10-05.md §7-§9 — **neither is named; this crossing is TWO DISCRIMINATIONS.**
+§8: the wedge did not come in crossing 63, so the rate is low or the marks moved a race. §9: «#207»'s failures fit a per-sector
+write fault that CRC-on and/or `6fd3172` may now cover; only an OLD-build positive control can tell "fixed" from "not seen".
+
+**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print **`05f0e66`**; `git log --oneline -1 -- src/micro_sd_fat32_fs.spin2`
+must print **`05f0e66`**. **The OLD arm is a gitignored tree, so it is gated by md5 instead:** `md5 -q ../.claude/c64-old/src/micro_sd_fat32_fs.spin2`
+must print **`0ac1371fb66f562dc2627bb3d9120dc6`** (= `git show 8213362:src/micro_sd_fat32_fs.spin2`), and
+`md5 -q ../.claude/c64-old/src/regression-tests/SD_RT_write_integrity_tests.spin2` and `md5 -q ../src/regression-tests/SD_RT_write_integrity_tests.spin2`
+must BOTH print **`5dd5e535f1fd719b78bc73d7920889c7`** (one test file, three drivers). Anything else: stop, hand back.
+
+**BUILD:** the harness's ordinary suite build; `-D SD_TEST_CRC_DEFAULT_OFF` exactly where written. ⛔ No `--stack-report`.
+**The OLD arm builds from its own tree:** `cd ../.claude/c64-old/tools && ./run_test.sh ../src/regression-tests/SD_RT_write_integrity_tests.spin2 -t 180`
+— its `run_test.sh` resolves `src/` from its own location, and its log lands in **`.claude/c64-old/tools/logs/`**, not `tools/logs/`.
+Return to `tools/` after each OLD run. ⚠ If the bench allowlist refuses the OLD tree's `run_test.sh`, ask Stephen once; do not
+substitute any other way of building it.
+
+⛔ **Every other command is one bare allowlisted call from `tools/`**: `./run_regression.sh --reformat-only` (checked `Card reformatted`)
+before **every** run — OLD arm included — then the run. Never chain, never parallel, no re-runs.
+
+⭐ **BOARD TIME: about 20 minutes if nothing wedges, plus the swap; at most about 45** (each wedge runs to its `-t`).
+
+## PART L — RED Lexar A1 V30 U3 64GB (`$3354_9024`), seated
+
+⚠ **ASK STEPHEN FOR A POWER CYCLE FIRST, and record its UTC time as he gives it.** Run L1's reformat is the first program after it —
+start it at once; L1-L4 are the under-3.5-min window crossing 63 missed. Format authority: Stephen 2026-09-12 and 2026-09-23 01:11Z.
+
+| # | suite / arm | `-t` |
+|---|---|---|
+| L1 | `SD_RT_cogcwd_tests` | 90 |
+| L2 | `SD_RT_cogcwd_tests` | 90 |
+| L3 | `SD_RT_write_integrity_tests` | 180 |
+| L4 | `SD_RT_cogcwd_tests` | 90 |
+| L5 | `SD_RT_cogcwd_tests` | 90 |
+| L6 | `SD_RT_write_integrity_tests` | 180 |
+| L7 | `SD_RT_cogcwd_tests` | 90 |
+| L8 | `SD_RT_cogcwd_tests` | 90 |
+| L9 | `SD_RT_write_integrity_tests` | 180 |
+| L10 | `SD_RT_cogcwd_tests` | 90 |
+| L11 | `SD_RT_cogcwd_tests` | 90 |
+| L12 | `SD_RT_write_integrity_tests` | 180 |
+| L13 | `SD_RT_cogcwd_tests` | 90 |
+| L14 | `SD_RT_cogcwd_tests` | 90 |
+| L15 | `SD_RT_cogcwd_tests` | 90 |
+| L16 | `SD_RT_cogcwd_tests` | 90 |
+
+## THE SWAP — Stephen's visit
+
+Ask Stephen to **pull the Lexar, seat the violet Gigastone Camera Plus 64GB `$0000_0F14`** (the violet-marked one — ⛔ NOT the
+unmarked `$0000_0E2F`, which is never formatted), **and power-cycle.** Record the cycle's UTC. **The first program after it is the identify** (the roster check, every seating —
+read-only, no reformat before it): `./run_test.sh ../src/UTILS/SD_card_identify.spin2`. It must read PSN **`$0000_0F14`**; any other
+PSN: stop, hand back. (The Lexar in Part L is not reseated — it stays in the socket from crossing 63 — so Part L starts straight at L1.) Format authority: Stephen 2026-09-12 (every catalog card
+except `$0000_0E2F`).
+
+## PART V — violet Gigastone 64GB (`$0000_0F14`), seated
+
+| # | suite / arm | `-t` |
+|---|---|---|
+| V1 | write_integrity **OLD** (from `.claude/c64-old/tools`) | 180 |
+| V2 | write_integrity **SCK-ONLY** `-D SD_TEST_CRC_DEFAULT_OFF` | 180 |
+| V3 | write_integrity **TODAY** | 180 |
+| V4 | OLD | 180 |
+| V5 | SCK-ONLY | 180 |
+| V6 | TODAY | 180 |
+| V7 | OLD | 180 |
+| V8 | SCK-ONLY | 180 |
+| V9 | TODAY | 180 |
+| V10 | OLD | 180 |
+| V11 | SCK-ONLY | 180 |
+| V12 | TODAY | 180 |
+| V13 | `SD_RT_cogcwd_tests` | 90 |
+| V14 | `SD_RT_cogcwd_tests` | 90 |
+| V15 | `SD_RT_cogcwd_tests` | 90 |
+
+⛔ **Do not stop at a failure — each die point and each failing verdict is the datum.** Let each dead run reach its `-t`.
+
+## THE READINGS to copy into the hand-back, verbatim
+
+- **cogcwd, any wedge:** the first and the last WORKER line (phase, arg, `cog=`), the MAILBOX line, the WEDGE banner, the test number.
+- **write_integrity, any failing test:** the test number and title, and **every line between its `Test #` line and its `VERDICT`** —
+  `SHORT WRITE`, `VERIFY STOPPED`, the offset / expected / actual / mismatch-count line, the size line. These values are the product.
+- **Every run:** totals or die point, `WORKER STACK` line, log name (OLD logs: under `.claude/c64-old/tools/logs/`).
+
+## Pre-registered readings
+
+| reading | means |
+|---|---|
+| a cogcwd WORKER line frozen | as crossing 63's table: `cog=STOPPED` → H-halt; `dispatch` or a `wrh-*` frozen with `cog=running` → H-wild at that point; bad `wrh-entry handle`/`wrh-accepted count` → H-params; `idle` with done seq = waiting seq → stranded caller |
+| no cogcwd wedge in 19 runs, 4 of them inside 3.5 min of a cycle | the marks likely moved a race (or the rate is very low) — itself a reading for §8 |
+| OLD fails ≥1, TODAY 0/4, SCK-ONLY 0/4 | `6fd3172` covers «#207»; OLD's bytes name the mechanism |
+| OLD fails, SCK-ONLY fails, TODAY 0/4 | CRC-on + retry covers it; the wire fault itself is still live |
+| TODAY fails | «#207» live on the shipping build; its values are half B's symptom |
+| OLD 0/4 | no positive control — nothing about «#207» is concluded |
+
+Known framework behaviour, NOT findings: `[exec=N decl=1]` on passing tests; INIT lines for cog 3; `evaluateSubValue` prints only on
+a failure.
+
+## The seven attributes
+
+**purpose** two discriminations: where the cmd-35 wedge stops; whether «#207» is live · **hardware risk** formatting the Lexar and
+`$0000_0F14` (both authorised) · **who can observe** the bench agent; Stephen for the cycles and the swap · **runs that carry state**
+none; every run starts from a checked reformat · **run length** ≤ 180 s each, 31 runs · **repeatability** cogcwd ×19, each
+write_integrity arm ×4 · **variant matrix** one SHA plus one md5-gated OLD tree, two cards, three arms.
+
+## Read into the hand-back
+
+One row per run: order · card · arm · UTC start · minutes since that card's cycle · totals or die point · the readings verbatim · log
+name. Both cycle times. Any reformat that failed to init. Versions once, the false-abort count.
+
+## THE HAND-BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+Stop anything you start in the background before reporting. If the SHA or md5 gate fails at pickup, hand back without running.
+
+---
+
+# BENCH RUN ORDER — 2026-10-05, CROSSING 63. SPENT — see the status table.
 
 **PLAN ITEM:** «#208» (reopened by gate 1, «#205») — locate the cmd-35 (`WRITE_H`) wedge inside the worker: which of the eight
 new write-handle phase points it stops at, and whether the worker cog is still running.
