@@ -1,0 +1,93 @@
+# Symptom Ledger — 2026-10-05
+
+**The rule (Stephen, 2026-10-05):** every symptom in the logs is accounted for — a root cause, the
+reasoning, and the test or proof that would confirm it — **before** any alternative is suggested and
+**before** the next bench run. Governing document: `DOCs/Plans/CURRENT-WORKING-STATE.md` §9.
+
+**Source:** a mechanical census (`census.py`, scratchpad) of **477 logs** — the 316 suite logs dated
+2026-09-12 or later, plus 161 earlier logs carrying a coordination signature — and 199 sweep transcripts.
+**1,219 symptom rows, 0 logs unreadable.** Every row is grouped into a family below; a family closes only
+when every instance in it is explained, including where it did NOT occur.
+
+**Reference build:** `05f0e66` (unchanged during the research). **No source changes until every row is
+closed.**
+
+## Status words
+
+`OPEN` no cause named · `CANDIDATE` a cause is named, reasoning incomplete · `EXPLAINED` cause traced in the
+code and consistent with every instance and every absence · `NOT-A-SYMPTOM` the census matched text the
+test prints by design (must be shown, not asserted) · `PROOF` the confirming test/proof is written.
+
+---
+
+## Partition 0 — two eras of binaries (cross-cuts every family)
+
+| era | dates | compiler | consequence |
+|---|---|---|---|
+| E1 | ≤ 2026-09-19 | **pnut-ts v1.55.5** | folds constant `>`/`>=` as unsigned; the harness's `HEARTBEAT_PIN = -1` guard was miscompiled so **cog 0 drove a pin during every launched-cog suite** — the mount regression's root cause (`DOCs/Analysis/PNUT-TS-CONSTANT-FOLD-GT-2026-09-12.md` :50-54, :93-99) |
+| E2 | ≥ 2026-09-19 | **pnut-ts v1.55.8** (certified 1,470/1,470) | no known miscompile |
+
+**Consequence for the ledger:** a symptom seen **only in E1** has a named candidate (the miscompile and
+the second pin driver); it is still not closed until its own mechanism through that cause is stated. A
+symptom seen **in E2** cannot be attributed to it.
+
+---
+
+## The families
+
+| ID | family | instances (logs) | era | cards | status | candidate cause(s) | excluded so far |
+|---|---|---|---|---|---|---|---|
+| **S1** | **Worker cog STOPPED** — multicog #10 (`dispatch cmd=30`), cogcwd #3 (`read-fat`) | 2 | E2 | Lexar, 8GB | OPEN | §C1 runaway execution; §C2 a stop by stale id | driver `COGSTOP` (one site, guarded); `fs_worker` cannot return; inline-PASM overruns (largest block 30 lines vs 288-long limit) |
+| **S2** | **Wedge / waitForWorkers TIMEOUT / caller never answered** — multicog #8, #10, #13; cogcwd #3, #4 | ~10 | E1+E2 | all three | OPEN | the pre-instrument face of S1; F-A/F-B cascade (working-state §5) | H7 unmarked loop (analysis §7) |
+| **S3** | **Restart storm** — several cogs `INIT … jump` at once, cog 0 reloading mid-run — error_injection #20 (×2), multihandle #8, read_write #4, seek "Cross-Sector Seeks" (08-29) | 5 | E1+E2 | Gigastone 64 (09-12, inferred), 8GB, (08-29 card unknown) | OPEN | §C1 runaway execution issuing `COGINIT`s | `moveFile`'s injected-failure path (R1: returns before any card I/O, card-independent, same branch passes in #7/#17/#19) |
+| **S4a** | **Mailbox desync, two callers** — stress #1 (10-04; `wakes > atn_sent`, `pb_cmd_at_wake 35`), directory #11 (10-05; `wakes 79 > atn_sent 49`, echo `3_675_832_368`), async #2/#11, dirhandle (09-12) | 5 | E1+E2 | Lexar, 8GB, 0F14 | CANDIDATE | F-A (wake trusted as completion) + a foreign ATN; F-B cascade | — |
+| **S4b** | **Mailbox desync, ONE caller** — seek #35, timestamp #3, write_integrity #9, #11; `echo = sent−1`, `pb_cmd_at_wake 0`, `wakes == atn_sent` | 4 | E2 | Lexar | OPEN | unreachable under the protocol as written → an assumption beneath it is wrong (§C1/§C3) | F-A/F-B (need two callers); the skew test hook (not compiled: these suites do not export `SD_INCLUDE_TEST_HOOKS`); any other writer of `mb_seq`/`mb_seq_echo` (only the caller and worker write them; the observer only reads) |
+| **S4c** | **guard_limb #33 "Precondition: no desync has been detected yet" FAILS** | 6 | E1+E2 | all three | OPEN | a real desync BEFORE the deliberate one in the same suite — to be read | — |
+| **S5** | **Impossible values** — `4_294_967_295` pass counts (cogcwd #1/#2 10-05), multicog #13 (10-02), mount #12 (09-12); `in-flight cog 8_335 … desyncs 15_739` | 6 | E1+E2 | all | OPEN | hub RAM written by a non-owner (§C1, F-B) | — |
+| **S6** | **Content mismatch** — write_integrity #2,#5-#11 (09-12→09-22, «#207»); fatchain #1 one-bit flip (10-04); stress #3 `main mismatches 1` (10-05) | ~20 | E1+E2 | 0F14, Lexar | CANDIDATE | E1: the second pin driver (MISO); E2: write-side wire flips stored with CMD59 off (measured, crossing 60) — but stress #3 is a READ with CRC on | — |
+| **S7** | **Silent suite, no storm, no STOPPED** — ~40 logs across 20 suites | ~40 | E1+E2 | all | OPEN | each must be sorted into S1/S2/S3 or its own cause by reading its last lines and whether the observer kept ticking | — |
+| **S8** | **Corrupt text output** — truncated or `0_000_…` `Test #` lines, duplicated headers, binary floods, sanitized-byte footers | ~45 | E1+E2 | all | OPEN | output assembled from corrupted strings/values (S5's cause), or interleaved debug output from two cogs (M6) | — |
+| **S9** | **cogcwd #4/#5 `-7` in a just-populated CWD; worker status `-1`** | 1 | E2 | Lexar | CANDIDATE | F-B(ii): `cog_dir_sec[pb_caller]` swap/restore landing in another cog's slot | — |
+| **S10** | **async #2 prints `Pass: 1, Fail: 0` then `-> FAIL`** | 1 | E2 | 8GB | OPEN | framework state corrupted (S5) | — |
+| **S11** | **mount-era failures** — mount #12-#48 fail (09-12 13:14-15:23), mount silent at #14/#15/#19/#25/#42 | ~12 | **E1 only** | 0F14 | CANDIDATE | the E1 miscompile + second pin driver (Partition 0) | — |
+| **S12** | **Error-path suite failures** — error_injection #40/#41/#42 (10-02→10-04), recovery #8/#9, multiblock #10/#11 | ~17 | E2 | Lexar | OPEN | must be matched to the commits that changed those paths, and whether they recur at `05f0e66` | — |
+| **S13** | **multicog misc** — #5, #9, #11, #15, #19 failures; #18 `guard=BROKEN` (10-02) | ~10 | E1+E2 | 0F14, Lexar | OPEN | — | — |
+| **S14** | **8GB crc_validation: mounts, starts no test; `bDummyCrcCard = 4_256_170_080`** | 1 | E2 | 8GB | OPEN | an uninitialised or overwritten value read as the dummy-CRC flag | — |
+| **S15** | **8GB preflight fsck reclaimed lost chains** | 1 | E2 | 8GB | OPEN | damage left by the previous crossing's runs on that card (it last ran on …?) | — |
+| **S16** | **Sweep-phase issues** (14 rows, census class OTHER) | 10 | E2 | — | OPEN | to be read | — |
+| **N1** | **Text the tests print by design** — crc_validation #2 "mismatch" wording, crc_validation #18 negative mount status, raw_sector #6-#10/#13 nested `-> pass`, cogcwd #5 `unmount() returned -7`, multicog #6 same-cog-ID `4_294_967_295` (pre-09-12) | ~40 | — | — | NOT-A-SYMPTOM **to be shown** | each must be shown to be the test's expected output by reading its source line | — |
+
+## Candidate causes (shared across families)
+
+These are causes under investigation, **not proposals**.
+
+- **§C1 · A cog executes something that is not its program.** Would produce S1 (a runaway executes a stop),
+  S3 (it executes `COGINIT`s), S5/S8 (it writes hub RAM), and S4b (a skipped latch). How a Spin2 cog could
+  get there is itself open: the interpreter's bytecode fetch runs through the cog's FIFO, and the driver's
+  inline PASM reprograms that FIFO (`WRFAST`) and stops the streamer mid-burst on expiry. **Whether the
+  interpreter re-arms its FIFO after an inline block is NOT settled by P2KB** (`p2kbSpin2InlinePasm` says only
+  that FIFO/streamer instructions are usable there) — an open fact, and the one this candidate rests on.
+- **§C2 · A cog is stopped by a stale id.** The harness `cogstop`s ids of workers that have already
+  returned (F-C); a freed id can be re-issued to a new cog.
+- **§C3 · The coordination protocol itself (F-A, F-B).** Wake trusted as completion; caller-owned memory
+  and `pb_caller` used after the caller may have left.
+- **§C4 · The debug subsystem (F-D).** Every cog debug-enabled; a debug interrupt on every `COGINIT` and
+  every `debug()`; P2KB: *"Debug can disrupt streamer operations."*
+- **§C5 · The E1 miscompile** (Partition 0).
+
+## Research queue (container-side; no source changes, no bench)
+
+1. **N1** — show each by-design line from the test source, and remove it from the symptom set.
+2. **S7** — sort every silent log into S1/S2/S3 or a new family.
+3. **S4c** — read guard_limb #33's precondition and the first desync in each of its six logs.
+4. **S12/S13/S16** — match each to its commits; does it recur at `05f0e66`?
+5. **§C1's open fact** — how the Spin2 interpreter fetches bytecode and what an inline block must leave the
+   FIFO in; P2KB `p2kbPasm2Rdfast`/`Wrfast`, the Spin2 v55 inline section.
+6. **R2** — model M1-M3 with two callers and a stray ATN; confirm or kill S4a's and S9's candidates; show
+   S4b unreachable under the protocol.
+7. **R4** — map S5's corrupted values to addresses in the `05f0e66` listing.
+8. **R6** — the harness's cog lifecycle, every suite (§C2's extent).
+
+## Revision history
+
+- 2026-10-05 — created from the census; 16 families + N1.
