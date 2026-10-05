@@ -792,8 +792,8 @@ The transformation:
 ### How the Driver Uses It
 
 - **Reads**: Card sends 512 bytes + 2-byte CRC. Driver calculates CRC over received data and validates against the card's CRC. Mismatch returns `E_CRC_ERROR`
-- **Writes**: Driver calculates CRC over outgoing data and sends valid CRC bytes. Card-side CRC checking is enabled via CMD59 during initialization. Card rejects corrupted writes with Data Response `$0B`
-- **Caller decides**: retry, abort, or report on `E_CRC_ERROR`
+- **Writes**: Driver calculates CRC over outgoing data and sends valid CRC bytes. Card-side CRC checking is enabled via CMD59 at the end of initialization **on every card that proves it enforces it** (TD-011, 2026-10-05; before that date CMD59 was never sent and this line overstated the driver). Such a card rejects a corrupted write with Data Response `$0B` and the driver re-sends the block, up to `MAX_WRITE_CRC_RETRIES` attempts; a card left with checking off stores whatever arrives
+- **Caller decides**: retry, abort, or report on `E_CRC_ERROR` -- after the driver's own bounded retries on single-block reads and writes are spent
 
 ### Decision
 **Validate CRC-16 on every sector transfer using P2 hardware GETCRC.** The 1.6% overhead is negligible, and it catches SPI transfer corruption that would otherwise be silent. This matches production-quality drivers (Linux, Windows).

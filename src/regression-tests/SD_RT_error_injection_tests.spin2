@@ -225,7 +225,7 @@ PRI runSuiteBody()
     runTests()
     suite_done := 1
 
-PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, mismatchBefore, mismatchAfter, retryBefore, retryAfter, diagResult, diagR1, diagResp, diagSector, writeCalls, freeBefore, freeAfter, nameMatches, handleB, dataSector, secPerClus, entriesPerClstr, firstErr, closeStatus, mbReadStatus, mbCmd12R1, mbCmd12Result, mbRecoverStatus, mbWriteStatus, mbCmd25Stop, mbRecoverReadStatus, mbRecoverWriteStatus
+PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, mismatchBefore, mismatchAfter, retryBefore, retryAfter, diagResult, diagR1, diagResp, diagSector, writeCalls, freeBefore, freeAfter, nameMatches, handleB, dataSector, secPerClus, entriesPerClstr, firstErr, closeStatus, mbReadStatus, mbCmd12R1, mbCmd12Result, mbRecoverStatus, mbWriteStatus, mbCmd25Stop, mbRecoverReadStatus, mbRecoverWriteStatus, bCrcWasOn
 '' Main entry point for fault-injection facility regression tests
 
     debug(" ")
@@ -1246,13 +1246,23 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' Test 35: stop() is the last chance buffered data has to reach the card, and it
     ' halts the worker immediately afterward. Its return value is the only place the
     ' outcome can still be seen.
+    '
+    ' AND IT HANDS THE CARD BACK IN ITS POWER-UP CRC MODE (2026-10-05, TD-011 item 4). On a
+    ' card that proves it enforces, mount leaves the card's CRC checking ON; stop() sends
+    ' CMD59(0) after the final unmount, and commandCRCChecking() -- a DAT read, valid with
+    ' the worker stopped -- then reads FALSE. PRE-REGISTERED: FALSE on every card, since a
+    ' card left OFF by the mount is already FALSE. The printed "before" says which case ran
+    ' (-1 on the RED Lexar, where the CMD59(0) is actually sent).
     utils.startTest(@"stop() returns the outcome of its final unmount")
-    utils.setCheckCountPerTest(2)
+    utils.setCheckCountPerTest(3)
     sd.unmount()
     sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     sd.clearTestErrors()
+    bCrcWasOn := sd.commandCRCChecking()
     status := sd.stop()
+    debug("  [stop] CRC checking before stop()=", sdec_(bCrcWasOn), " after=", sdec_(sd.commandCRCChecking()), " (-1 = on)")
     utils.evaluateSubValue(status, @"a clean shutdown returns SUCCESS", 0)
+    utils.evaluateSubBool(sd.commandCRCChecking(), @"stop() handed the card back with CRC checking OFF", false)
 
     ' Bring the driver back up for the cleanup below.
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
@@ -1587,9 +1597,15 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
 
     ' LIMB 2 -- armed. PREDICTED FROM THE TRACE, MEASURED AT THE NEXT CROSSING -- and the
     ' derivation rests on two premises that are named so the measurement can refute them:
-    '   (1) the card is NOT checking data CRC. init leaves it off (probeCommandCrc() ends
-    '       with CMD59(0)), and this suite never turns it on. So the card ACCEPTS the
-    '       misaligned block and goes busy programming it.
+    '   (1) the card is NOT checking data CRC. *** NOW TRUE BY CONSTRUCTION, NOT BY DEFAULT.
+    '       *** Until 2026-10-05 init left CMD59 off on every card; since then it leaves it
+    '       ON on a card that proves it enforces (the RED Lexar does), and with it on the
+    '       misaligned block is a CRC refusal read through a half-byte misalignment, which
+    '       no trace here predicts. So this limb turns checking OFF for the armed write and
+    '       the two recovery limbs, and restores the mount's choice afterwards. With it off
+    '       the card ACCEPTS the misaligned block and goes busy programming it -- the
+    '       configuration the 2026-10-04 sweep measured green on the RED Lexar (-5, zero
+    '       written, $FD stop, bus recovered; SD_RT_error_injection_tests_261004-182426.log).
     '   (2) the card's tokens are byte-framed on ITS OWN clock count (spec 7.2: bytes are
     '       aligned to CS), so each byte we read is the low nibble of one card byte and the
     '       high nibble of the next.
@@ -1600,6 +1616,10 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' dresp $0F, failure_path 2). cmd25FailStatus() maps a non-$0B rejection to
     ' E_WRITE_REJECTED. Were premise (1) false, the card would reject the CRC, no valid
     ' token would be read at all, and the call would end E_TIMEOUT with no stop sent.
+    bCrcWasOn := sd.commandCRCChecking()                                       ' the mount's choice for this card, restored after limb 5
+    status := sd.setCommandCRCChecking(false)                                   ' premise (1), by construction
+    if status <> sd.SUCCESS
+        debug("  [misaligned-write] WARNING: setCommandCRCChecking(false) returned ", sdec_(status), " -- premise (1) is NOT established, read limb 2 with that in mind")
     sd.setTestForceShortClock(MISALIGN_WITHHELD_TRANSITIONS)
     mbWriteStatus := sd.writeSectorsRaw(testSector, MISALIGN_SPAN_SECTORS, @spanBuffer)
     utils.evaluateSubValue(mbWriteStatus, @"armed: misaligned first block fails E_WRITE_REJECTED (predicted from the trace, measured at the next crossing)", sd.E_WRITE_REJECTED)
@@ -1619,6 +1639,13 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' LIMB 5 -- and a following write also succeeds
     mbRecoverWriteStatus := sd.writeSectorsRaw(testSector, MISALIGN_SPAN_SECTORS, @spanBuffer)
     utils.evaluateSubValue(mbRecoverWriteStatus, @"recovery: a later CMD25 write succeeds again", sd.SUCCESS)
+
+    ' Give the card back the CRC checking the mount chose, so cleanup and anything after
+    ' it run in the shipping configuration.
+    if bCrcWasOn
+        status := sd.setCommandCRCChecking(true)
+        if status <> sd.SUCCESS
+            debug("  [misaligned-write] WARNING: setCommandCRCChecking(true) returned ", sdec_(status), " -- the rest of this suite runs with CRC checking OFF")
 
     utils.showSubTestResults()
 

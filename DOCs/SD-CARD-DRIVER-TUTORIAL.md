@@ -1526,7 +1526,10 @@ OBJ
   sd : "micro_sd_fat32_fs"
 ```
 
-To enable all modules at once:
+To enable the eight feature modules at once — `ASYNC`, `DEFRAG`, `RAW`, `REGISTERS`,
+`SPEED`, `DEBUG`, `HEALTH` and `INSTRUMENT`. It does **not** enable `SD_INCLUDE_TEST_HOOKS`,
+`SD_INCLUDE_MAILBOX_CHECK`, `SD_INCLUDE_STACK_CHECK` or `SD_INCLUDE_STACK_REPORT`; export
+those by name if you want them:
 
 ```spin2
 #pragma exportdef SD_INCLUDE_ALL
@@ -1610,6 +1613,7 @@ For driver development, debugging, and regression testing. Includes CRC diagnost
 | `getCRCMatchCount()` | Count of reads where CRC matched |
 | `getCRCMismatchCount()` | Count of reads where CRC did not match |
 | `getCRCRetryCount()` | Count of CRC retries on reads |
+| `getWriteCRCRetryCount()` | Count of single-block write re-sends after the card refused a block's CRC or the write command's own CRC (`SD_INCLUDE_HEALTH`) |
 | `setCRCValidation(enabled)` | Enable/disable CRC checking |
 | `debugGetRootSec()` | Root directory sector number |
 | `debugGetDirSec()` | Current directory sector for calling cog |
@@ -1629,8 +1633,10 @@ For driver development, debugging, and regression testing. Includes CRC diagnost
 
 These make sector I/O fail on purpose, so that error-handling code can be tested
 against failures a healthy card will never produce. They are for the regression
-suites. `SD_INCLUDE_ALL` enables them; `SD_INCLUDE_DEBUG` deliberately does not,
-so turning on field diagnostics never turns on a method that corrupts your writes.
+suites. **Neither `SD_INCLUDE_ALL` nor `SD_INCLUDE_DEBUG` enables them** — a program
+that wants them exports `SD_INCLUDE_TEST_HOOKS` by name (alongside `SD_INCLUDE_ALL` if it
+uses that), so turning on every feature, or field diagnostics, never turns on a method
+that corrupts your writes.
 
 An injected failure is indistinguishable from a real one: same error code, same
 cache invalidation, same diagnostic counters.
@@ -1641,7 +1647,7 @@ cache invalidation, same diagnostic counters.
 | `setTestFailWriteAfter(writeIndex)` | Fail the nth subsequent `writeSector()` call -- names a write by its position in a sequence rather than by LBA |
 | `getTestWriteCallCount()` | How many `writeSector()` calls have happened since arming |
 | `setTestForceReadError(count)` | Inject N forced CRC mismatches on reads of any sector |
-| `setTestForceWriteError(enabled)` | Inject one-shot write CRC corruption on any sector |
+| `setTestForceWriteError(count)` | Corrupt the CRC of the next N single-block write attempts on any sector. On a card with CRC checking on, 1 is refused once and recovered by the driver's re-send; `MAX_WRITE_CRC_RETRIES` is refused every time |
 | `setTestMaxClusters(max)` | Artificial cluster limit, for disk-full testing |
 | `getTestErrorCount()` | Count of injected test errors triggered |
 | `clearTestErrors()` | Reset all injection state, leaving no residue for the next test |
@@ -1674,6 +1680,6 @@ The driver abstracts away all FAT32 complexity:
 - **Multi-cog safety:** Serializing access through a worker cog
 - **Multiple file handles:** Track up to 6 open files/directories simultaneously (configurable)
 - **Single-writer enforcement:** Prevent data corruption from concurrent writes
-- **CRC validation:** Hardware-accelerated CRC-16 on all data transfers
+- **CRC validation:** Hardware-accelerated CRC-16 on every data block. The driver checks it on reads; on writes the card checks it, on every card that proves at mount that it enforces CRC checking, and a block it refuses is sent again
 
 You just work with files and bytes; the driver handles the rest.

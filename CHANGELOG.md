@@ -214,26 +214,35 @@ behave alike, and high-speed mode can be left without stranding the card.
   mask is built after they are resolved, so it reports what the driver compiled
   rather than what was asked for.
 
-- **The card can now be asked to check the CRC on every command it receives.**
-  A command frame carries the opcode and a 32-bit argument, and on a read or a
-  write that argument is the sector address. Until now nothing verified it: a bit
-  disturbed on the wire produced a valid command addressing the wrong sector, and
-  no part of the system noticed. `setCommandCRCChecking(TRUE)` turns on the card's
-  own verification of that CRC. **It is off by default**, which is the state the
-  card powers up in, so nothing changes for an application that does not ask.
+- **Writes are now checked by the card, and a write the card refuses is sent
+  again.** Until now nothing verified the data the driver wrote: the card accepted
+  each block without checking the CRC sent with it, so a bit disturbed on the wire
+  during a write was stored, and every later read returned it as if it were good.
+  The same was true of every command, whose 32-bit argument is the sector address —
+  a disturbed bit there addressed the wrong sector, and nothing noticed.
 
-  Mounting now establishes whether asking is worth anything on the card in the
-  socket. Accepting the request and actually checking are different behaviours,
-  and a card doing the first while not doing the second looks identical from
-  outside — so the driver sends one command whose CRC is deliberately wrong and
-  sees whether the card objects. `cardCapabilities()` reports `CC_CRC_SUPPORTED`
-  only for a card that objected. A card that accepts the request and then stops
-  working is flagged, and the request is refused on that card afterwards rather
-  than repeated.
+  The card can check both, but only when asked. Mounting now asks every card that
+  proves it can: the driver sends one command whose CRC is deliberately wrong and
+  sees whether the card objects, and on a card that does it leaves the card's CRC
+  checking on. On such a card a corrupted write is refused instead of stored, and
+  a write command whose sector address arrived damaged is refused instead of
+  writing to the wrong sector; either way the driver sends the write again — up
+  to three attempts — before reporting `E_WRITE_REJECTED`. Measured on a card in the test rig: with checking off, a
+  block sent with a wrong CRC was stored; with checking on, it was refused and the
+  sector kept its previous contents.
 
-  `commandCRCChecking()` reports the current state. The setting is per-card:
-  mounting a card leaves checking off, so a choice made for one card never
-  carries into the next.
+  `cardCapabilities()` reports `CC_CRC_SUPPORTED` for a card that objected.
+  Checking is left off — as the card powers up — on a card that did not object, on
+  one that stopped working when asked (flagged `CW_NO_CMD_CRC`, and the request is
+  refused on it afterwards), and on one that returns a placeholder read CRC
+  (`CW_NO_DATA_CRC`). It costs one command per mount. `stop()` turns the card's
+  checking back off, so the card is handed back as it powered up; a reset or power
+  loss without `stop()` leaves it on until the card loses power. `commandCRCChecking()`
+  reports whether checking is on; `setCommandCRCChecking()` turns it on or off by
+  hand until the next mount; and `getWriteCRCRetryCount()` (`SD_INCLUDE_HEALTH`)
+  counts the writes that had to be sent again. A multi-block raw write is not
+  retried: a refused block stops it, `writeSectorsRaw()` returns `E_CRC_ERROR`, and
+  `lastRawSectorCount()` reports how many sectors landed.
 
 - **The driver can now report its own version.** `driverVersion()` returns the
   major, minor and patch numbers; `driverVersionString()` returns them as

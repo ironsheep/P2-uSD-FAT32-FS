@@ -152,8 +152,10 @@ The rule has one carve-out, and it is about the CODE PATH rather than the flag: 
 that method does not exist and there is nothing for it to record. `diag_crc_matches` is the
 example — incremented at HEALTH in the normal read paths, and again inside `readSectorSlow`,
 a `PRI` that lives entirely behind `#ifdef SD_INCLUDE_DEBUG`. A HEALTH build has no slow-read
-path, so the HEALTH getter still returns a complete count. Contrast `getWriteDiag`, whose
-DEBUG-gated writes sit inside `writeSector` — an ungated method every build runs.
+path, so the HEALTH getter still returns a complete count. Contrast `getWriteDiag`: its writes
+sit inside `writeSector`, an ungated method every build runs, so the carve-out cannot apply —
+and they are gated at `SD_INCLUDE_HEALTH`, the getter's own tier, which is what the rule
+requires. Gating them at `SD_INCLUDE_DEBUG` would be the inversion this section forbids.
 
 `SD_INCLUDE_ASYNC` is independent — it can be enabled alongside any other flags or alone. It **is** included by `SD_INCLUDE_ALL`.
 
@@ -173,7 +175,7 @@ With no feature flags, the driver provides all standard filesystem operations:
 - `makeDirectory()` / `changeDirectory()` / `readDirectory()`
 - `fileSize()` / `freeSpace()` / `sectorsPerCluster()` / `error()`
 - `cardWarnings()` / `cardCapabilities()` — what the init-time probes found out about this card
-- `setCommandCRCChecking()` / `commandCRCChecking()` — CMD59, the card-side check of the CRC-7 we send. Core rather than gated because the thing it controls is core: `cmd()` builds every command frame in every build, and the capability probe that decides whether the card can be asked runs in every init beside the CMD13 and CMD23 probes
+- `setCommandCRCChecking()` / `commandCRCChecking()` — CMD59, the card-side check of the CRC-7 we send with every command **and of the CRC-16 we send with every block of write data**. Core rather than gated because the thing it controls is core: `cmd()` builds every command frame in every build, the capability probe that decides whether the card can be asked runs in every init beside the CMD13 and CMD23 probes, and every build leaves the checking **on** at mount for a card that proves it enforces it. The single-block write retry that a refused block triggers is core for the same reason; only its counter, `getWriteCRCRetryCount()`, is `SD_INCLUDE_HEALTH`
 - `driverVersion()` / `driverVersionString()` — present in every build, including this one, so a core-only driver can still identify itself
 
 This is sufficient for the vast majority of applications. The example programs (`src/EXAMPLES/`) use no feature flags at all.
@@ -510,7 +512,7 @@ marker text itself rather than by an invented number:
 | `Raw Sector Access [SD_INCLUDE_RAW]` | `SD_INCLUDE_RAW` | `initCardOnly()`, `readSectors()`, `writeSectors()`, `cardSizeSectors()` |
 | `Card Registers [SD_INCLUDE_REGISTERS]` | `SD_INCLUDE_REGISTERS` | `readCIDRaw()`, `readCSDRaw()`, `readSCRRaw()`, `readSDStatusRaw()`, `getReadTimeout()`, `getWriteTimeout()`, `getCardMaxSpeed()` |
 | `Speed Control [SD_INCLUDE_SPEED] + Card Info` | `SD_INCLUDE_SPEED` | `attemptHighSpeed()`, `checkHighSpeedCapability()`, `setSPISpeed()`, `isHighSpeedActive()` |
-| `Debug / Diagnostics [SD_INCLUDE_DEBUG]` | `SD_INCLUDE_DEBUG` | `getReadDiag()`, `getWriteDiag()`, `getCommandCRCProbe()`, `debugReadSectorSlow()` |
+| `Debug / Diagnostics [SD_INCLUDE_DEBUG]` | `SD_INCLUDE_DEBUG` for most; **`SD_INCLUDE_HEALTH`** for the field-health getters inside it | `SD_INCLUDE_DEBUG`: `getCmdR1Diag()`, `getCmdLastR1()`, `debugReadSectorSlow()` (the last sits after the fault-injection block, under its own `SD_INCLUDE_DEBUG` gate). `SD_INCLUDE_HEALTH`: `getWriteDiag()`, `getCommandCRCProbe()` -- so a HEALTH-only build, the tier a product ships, has both |
 | `Fault injection [SD_INCLUDE_TEST_HOOKS]` | `SD_INCLUDE_TEST_HOOKS` | `setTestFailSector()`, `setTestForceReadError()`, `setTestForceWriteError()`, `setTestForceCmdCrcR1()`, `clearTestErrors()` |
 | `Destructive card operations [SD_INCLUDE_TEST_HOOKS]` | `SD_INCLUDE_TEST_HOOKS` | `debugZeroRootSector()`, `debugEraseBlock()` |
 
@@ -585,7 +587,7 @@ If you need to see what the driver is doing internally (for deep debugging), set
 
 2. This is a **temporary diagnostic change** -- restore `DEBUG_MASK = 0` before committing.
 
-3. An alternative approach: use the `SD_INCLUDE_DEBUG` feature flag to access the driver's diagnostic getters (`getReadDiag()`, `getWriteDiag()`, `getCRCDiag()`). These methods return internal diagnostic state through the normal API, without needing to enable the driver's debug output. This is the recommended approach for production debugging.
+3. An alternative approach: use the `SD_INCLUDE_HEALTH` feature flag to access the driver's field-diagnostic getters (`getWriteDiag()`, `getCRCMismatchCount()`, `getCRCRetryCount()`, `getWriteCRCRetryCount()`, `getCommandCRCProbe()`). These methods return internal diagnostic state through the normal API, without needing to enable the driver's debug output, and `SD_INCLUDE_HEALTH` is the tier a product may ship. This is the recommended approach for production debugging. `SD_INCLUDE_DEBUG` implies `SD_INCLUDE_HEALTH` and adds the developer getters (`getCmdR1Diag()`, `getCmdLastR1()`, ...).
 
 ### SD_INCLUDE_DEBUG vs DEBUG_MASK
 

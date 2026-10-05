@@ -12,7 +12,7 @@
 ''
 '' Tests the CRC error injection test hooks:
 ''   - setTestForceReadError(count) - Force N read CRC mismatches
-''   - setTestForceWriteError(enabled) - Corrupt next write CRC (one-shot)
+''   - setTestForceWriteError(count) - Corrupt the CRC of the next N write attempts
 ''   - setTestFailSector(lba, TF_READ) - Fail one named LBA, single- OR multi-block
 ''   - setTestForceRegisterCrcError(count) - Corrupt N received register CRCs
 ''   - setTestForceProbeCrcMismatch(on) - Force the init-time probe's mismatch arm
@@ -23,7 +23,8 @@
 ''
 '' Test groups:
 ''   - Forced Read CRC Errors (retry behavior, exhaustive failure, recovery)
-''   - Forced Write CRC Errors (the card's answer to a bad data CRC, CMD59 off and on; recovery)
+''   - Forced Write CRC Errors (the card's answer to a bad data CRC with CMD59 off and on, and
+''     the driver's re-send of a refused block; recovery)
 ''   - Test Hook State Management (clearTestErrors reset)
 ''   - Multi-Block Read CRC (CMD18 mismatch is reported, not counted as read)
 ''   - Register CRC (CSD/CID/SCR/CMD6/SD Status validation and its retry)
@@ -73,8 +74,10 @@ CON
      ' what the OFF limb left behind.
      WCRC_OFF_SEED   = $A5                                                      ' written first, good CRC, CMD59 off
      WCRC_OFF_BAD    = $5A                                                      ' then written with the CRC inverted
-     WCRC_ON_SEED    = $C3                                                      ' same, with CMD59 on
+     WCRC_ON_SEED    = $C3                                                      ' same, with CMD59 on and ONE corrupted attempt
      WCRC_ON_BAD     = $3C
+     WCRC_EX_SEED    = $96                                                      ' same, with CMD59 on and EVERY attempt corrupted
+     WCRC_EX_BAD     = $69                                                      ' ($96 vs $69 differ by $2D at every offset)
 
 ' SD_INCLUDE_ALL no longer implies TEST_HOOKS (2026-09-04) -- this suite
 ' uses fault injection, so it asks for the hooks by name.
@@ -173,7 +176,7 @@ PRI runSuiteBody()
     runTests()
     suite_done := 1
 
-PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, retryAfter, mismatchBefore, mismatchAfter, errCount, bDummyCrcCard, bPatternOk, readStatus, failPath, probeCode, probeCodeUnforced, bNoCmdCrcCard, cardSectors, bCmd23Before, rootSec, limbsRun
+PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, retryAfter, mismatchBefore, mismatchAfter, errCount, bDummyCrcCard, bPatternOk, readStatus, failPath, probeCode, probeCodeUnforced, bNoCmdCrcCard, cardSectors, bCmd23Before, rootSec, bCrcDefaultOn, bExpectCrcOn, writeStatus, retryDelta, diagToken, matchesNew, matchesSeed
 '' Main entry point for CRC validation regression tests
 
     debug(" ")
@@ -318,8 +321,36 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     ' ======================================================================
     utils.startTestGroup(@"Forced Write CRC Errors")
 
-    ' Test 4: what the CARD says to a data block whose CRC-16 is wrong -- with command-CRC
-    ' checking (CMD59) OFF, the mount default, and then ON.
+    ' Test 4: what the CARD says to a data block whose CRC-16 is wrong -- with its CRC
+    ' checking (CMD59) OFF and ON -- and what the DRIVER then does about a refusal.
+    '
+    ' *** REWRITTEN AGAIN, 2026-10-05, FOR THE RULING (Stephen, "yes A", TD-011). *** The
+    ' first rewrite below measured; this one asserts what the measurement licensed. Crossing
+    ' 60 read, on the RED Lexar: CMD59 OFF -> status 0, token $05, the block STORED; CMD59
+    ' ON -> status -5, token $0B, the block DISCARDED. So mount now leaves CMD59 ON on a card
+    ' that proves it enforces, and writeSector() re-sends a block refused with $0B. Three
+    ' limbs, each on the raw path, one named sector, one write:
+    '
+    '   OFF, one corrupted attempt -- turned off EXPLICITLY, since it is no longer the
+    '        default on this card. PRINTED, NOT SCORED beyond the hook count, for the reason
+    '        the first rewrite gave: it is the card's property, the driver does not run that
+    '        way by default on an enforcing card, and the driver makes no claim about it.
+    '        Crossing 60 read: status 0, token $05, 512 as written.
+    '   ON, one corrupted attempt (setTestForceWriteError(1)) -- SCORED. PRE-REGISTERED:
+    '        status 0 (the re-send landed), getWriteCRCRetryCount() up by exactly 1, and 512
+    '        bytes of the block as written. The token getWriteDiag() reports is the LAST
+    '        attempt's ($05), so the refusal itself shows in the retry count.
+    '   ON, every attempt corrupted (setTestForceWriteError(MAX_WRITE_CRC_RETRIES)) -- SCORED,
+    '        and it is the raw rejection made visible. PRE-REGISTERED: status E_WRITE_REJECTED
+    '        (-5), token $0B (DATA_CRC_ERROR), MAX_WRITE_CRC_RETRIES - 1 = 2 re-sends counted,
+    '        and 512 bytes as seeded -- the card discarded every attempt.
+    '
+    ' WHY THE ON LIMBS ARE SCORED WHEN THE OFF LIMB IS NOT. They are the protection the
+    ' driver now SHIPS AS DEFAULT and the documentation now CLAIMS. A card that earned
+    ' CC_CRC_SUPPORTED (command CRC-7) and then failed these would be a card on which that
+    ' claim is false -- the probe proves the command half only -- and that must read red,
+    ' not be printed past. They run only where the mount actually left checking on; on any
+    ' other card they are NOT RUN, which is unknown and not a pass.
     '
     ' *** WHY THIS TEST WAS REWRITTEN (2026-10-05, tasks 205/207). *** It used to be titled
     ' "Forced write CRC error causes card rejection" and never looked at the card's answer.
@@ -328,7 +359,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     ' every log printed bytesWritten=512 and the only assertion was that the hook FIRED --
     ' a title claiming a rejection that nothing checked.
     '
-    ' WHY IT MATTERS NOW. mount() leaves CMD59 off, and the 2026-10-04 RED Lexar sweep read
+    ' WHY IT MATTERED THEN. mount() left CMD59 off, and the 2026-10-04 RED Lexar sweep read
     ' back ONE flipped bit in one sector after every write returned success (fatchain #1,
     ' $E5 -> $F5). If this card ignores the data CRC by default, a bit flipped on MOSI
     ' during a write burst is stored and later read back with a matching CRC -- invisible.
@@ -351,54 +382,65 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     ' with the CRC inverted, then reads back and counts bytes matching each pattern -- a
     ' card that ignored the bad CRC stores the new data; one that rejected it keeps the seed.
     '
-    ' PRE-REGISTERED (written before the bench has run it on the RED Lexar):
+    ' WHAT THE FIRST REWRITE PRE-REGISTERED (written before the bench had run it on the RED
+    ' Lexar), and crossing 60 confirmed both lines:
     '   CMD59 OFF -> status 0, token $05, 512 bytes as written: the card does NOT check the
     '                data CRC by default, and F1's flip had nothing to stop it (H1 stands).
     '   CMD59 ON  -> status E_WRITE_REJECTED (-5), token $0B, 512 bytes as seeded: CMD59
-    '                protects write data on this card -- and setCommandCRCChecking()'s doc,
-    '                which speaks only of command CRC-7, omits what it most protects.
-    '   ANY OTHER COMBINATION is a reading to copy verbatim, not to interpret here. Notably:
-    '   $0B with CMD59 OFF (the card checks data CRC regardless -- H1's "unchecked" premise
-    '   fails on this card); $05 and stored with CMD59 ON (the card protects nothing even when
-    '   asked); $0B yet the block stored (rejected AND programmed).
+    '                protects write data on this card.
+    ' (That ON reading was taken before the driver re-sent a refused block. The one-shot ON
+    ' limb below now recovers, and the every-attempt limb is what reproduces it.)
     '
-    ' WHY THE READINGS ARE PRINTED AND NOT SCORED. The style guide asks for the VALUE wherever
-    ' a correct implementation produces a known one. Here no implementation of OURS produces
-    ' it -- the card does, and which answer this card gives is the open question. Scoring a
-    ' guess would make the suite assert the answer it exists to find out. The one value our
-    ' code does determine is scored: the hook fired exactly once per limb that ran.
+    ' THE OFF LIMB IS STILL PRINTED, NOT SCORED. The style guide asks for the VALUE wherever
+    ' a correct implementation produces a known one; no implementation of OURS produces the
+    ' OFF answer -- the card does, and the driver no longer runs an enforcing card that way.
+    ' Any OFF reading other than crossing 60's is a reading to copy verbatim. The hook count
+    ' is the one OFF value our code determines, and it is scored.
     cardSectors := sd.cardSizeSectors()
     rootSec := sd.debugGetRootSec()                                             ' first data sector: everything below is reserved + FATs
     if cardSectors > CRC_SCRATCH_SEC AND CRC_SCRATCH_SEC >= rootSec
-        utils.startTest(@"Forced write CRC error: the card's answer with command CRC off and on")
-        debug("  [write-crc] card: command-CRC probe=", udec_(sd.getCommandCRCProbe()), " warnings=", uhex_byte_(sd.cardWarnings()), " scratch sector=", udec_(CRC_SCRATCH_SEC), " first data sector=", udec_(rootSec))
-        limbsRun := 0
-        errCount := 0
+        utils.startTest(@"Forced write CRC error: stored with card CRC checking off, refused and re-sent with it on")
+        bCrcDefaultOn := sd.commandCRCChecking()                                ' what the MOUNT chose for this card
+        debug("  [write-crc] card: command-CRC probe=", udec_(sd.getCommandCRCProbe()), " capabilities=", uhex_byte_(sd.cardCapabilities()), " warnings=", uhex_byte_(sd.cardWarnings()), " CRC checking after mount=", sdec_(bCrcDefaultOn), " (-1 = on) scratch sector=", udec_(CRC_SCRATCH_SEC), " first data sector=", udec_(rootSec))
+        utils.setCheckCountPerTest(bCrcDefaultOn ? 10 : 1)
 
-        ' Limb 1: CMD59 OFF -- exactly as every mount leaves the card
-        errCount += measureWriteCrcLimb(@"CMD59 OFF", WCRC_OFF_SEED, WCRC_OFF_BAD)
-        limbsRun++
-
-        ' Limb 2: CMD59 ON. A CW_NO_CMD_CRC card already broke once under CMD59 and is refused
-        ' with E_NOT_SUPPORTED; the limb is then NOT RUN, which is unknown, not a pass.
-        status := sd.setCommandCRCChecking(true)
-        if status == sd.SUCCESS
-            errCount += measureWriteCrcLimb(@"CMD59 ON", WCRC_ON_SEED, WCRC_ON_BAD)
-            limbsRun++
-            status := sd.setCommandCRCChecking(false)                           ' back to the shipping default before anything else runs
-            if status <> sd.SUCCESS
-                debug("  [write-crc] WARNING: setCommandCRCChecking(false) returned ", sdec_(status), " -- later tests run with checking in an unknown state")
-        else
-            debug("  [write-crc CMD59 ON] NOT RUN: setCommandCRCChecking(true) returned ", sdec_(status), " (E_NOT_SUPPORTED is ", sdec_(sd.E_NOT_SUPPORTED), ": card flagged CW_NO_CMD_CRC) -- the ON reading is UNKNOWN")
-
-        ' The one value our code determines: one injection per limb that ran -- never "> 0",
-        ' which a hook firing on the wrong write would also satisfy. This holds on a dummy-CRC
-        ' card too: writeSector counts the injection BEFORE it overwrites the CRC slot with
-        ' $FFFF filler for CW_NO_DATA_CRC cards, so the hook fires there and the card is then
-        ' sent filler. (The old dummy-card branch asserted 0, which the driver cannot produce.)
+        ' Limb 1: CMD59 OFF -- turned off by hand, because on an enforcing card it is no
+        ' longer how the mount leaves it.
+        status := sd.setCommandCRCChecking(false)
+        if status <> sd.SUCCESS
+            debug("  [write-crc] WARNING: setCommandCRCChecking(false) returned ", sdec_(status), " -- the OFF limb may not be OFF")
+        errCount, writeStatus, retryDelta, diagToken, matchesNew, matchesSeed := measureWriteCrcLimb(@"CMD59 OFF", WCRC_OFF_SEED, WCRC_OFF_BAD, 1)
+        ' Exactly one, never "> 0", which a hook firing on the wrong write would also satisfy.
+        ' This holds on a dummy-CRC card too: writeSector counts the injection BEFORE it
+        ' overwrites the CRC slot with $FFFF filler for CW_NO_DATA_CRC cards.
+        utils.evaluateSubValue(errCount, @"OFF: the hook corrupted exactly one attempt", 1)
         if bDummyCrcCard
-            debug("  [write-crc] dummy-CRC card: the CRC slot carried $FFFF filler, so neither limb reads the card's CRC check")
-        utils.evaluateSingleValue(errCount, @"the hook fired once per limb run", limbsRun)
+            debug("  [write-crc] dummy-CRC card: the CRC slot carried $FFFF filler, so the OFF limb does not read the card's CRC check")
+
+        if bCrcDefaultOn
+            ' Back to the mount's choice before the ON limbs -- and it is the shipping state,
+            ' so everything after this test runs in it too.
+            status := sd.setCommandCRCChecking(true)
+            if status <> sd.SUCCESS
+                debug("  [write-crc] WARNING: setCommandCRCChecking(true) returned ", sdec_(status), " -- the ON limbs below run with checking in an unknown state")
+
+            ' Limb 2: CMD59 ON, ONE corrupted attempt -- the wire error the retry exists for
+            errCount, writeStatus, retryDelta, diagToken, matchesNew, matchesSeed := measureWriteCrcLimb(@"CMD59 ON, 1 bad attempt", WCRC_ON_SEED, WCRC_ON_BAD, 1)
+            utils.evaluateSubValue(errCount, @"ON, 1 bad attempt: the hook corrupted exactly one attempt", 1)
+            utils.evaluateSubValue(writeStatus, @"ON, 1 bad attempt: the re-send landed -- status 0", sd.SUCCESS)
+            utils.evaluateSubValue(retryDelta, @"ON, 1 bad attempt: exactly one re-send counted", 1)
+            utils.evaluateSubValue(matchesNew, @"ON, 1 bad attempt: the sector holds the block as written", BUFFER_SIZE)
+
+            ' Limb 3: CMD59 ON, EVERY attempt corrupted -- the card's raw refusal, made visible
+            errCount, writeStatus, retryDelta, diagToken, matchesNew, matchesSeed := measureWriteCrcLimb(@"CMD59 ON, every attempt bad", WCRC_EX_SEED, WCRC_EX_BAD, sd.MAX_WRITE_CRC_RETRIES)
+            utils.evaluateSubValue(errCount, @"ON, every attempt bad: the hook corrupted every attempt", sd.MAX_WRITE_CRC_RETRIES)
+            utils.evaluateSubValue(writeStatus, @"ON, every attempt bad: reported E_WRITE_REJECTED", sd.E_WRITE_REJECTED)
+            utils.evaluateSubValue(diagToken, @"ON, every attempt bad: the card's token is the CRC error ($0B)", sd.DATA_CRC_ERROR)
+            utils.evaluateSubValue(retryDelta, @"ON, every attempt bad: MAX_WRITE_CRC_RETRIES - 1 re-sends counted", sd.MAX_WRITE_CRC_RETRIES - 1)
+            utils.evaluateSubValue(matchesSeed, @"ON, every attempt bad: the card discarded them all -- the sector kept its seed", BUFFER_SIZE)
+        else
+            debug("  [write-crc CMD59 ON] NOT RUN: the mount left CRC checking OFF on this card (CC_CRC_SUPPORTED not earned, or CW_NO_CMD_CRC / CW_NO_DATA_CRC set) -- the ON readings are UNKNOWN, not a pass")
+        utils.showSubTestResults()
     else
         debug("  [skip] the write-CRC test needs a scratch sector inside the card (", udec_(cardSectors), " sectors) and past the FATs (first data sector ", udec_(rootSec), "); scratch is ", udec_(CRC_SCRATCH_SEC), " -- NOT RUN, which is UNKNOWN and not a pass")
 
@@ -808,17 +850,28 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     utils.evaluateSingleValue(sd.getCommandCRCProbe(), @"probe re-ran unforced", probeCodeUnforced)
 
-    ' Test 21: the public enable, default OFF, and its per-card refusal.
-    ' The driver must not be asking for command-CRC checking after a mount --
-    ' CRC OFF is the shipping default and the control the whole regression run
-    ' is measured against. Enabling is then either accepted or refused with
-    ' E_NOT_SUPPORTED, and which one depends on what the probe found: a card
-    ' flagged CW_NO_CMD_CRC already broke once under CMD59 and must not be
-    ' asked again.
+    ' Test 21: the public enable, the MOUNT'S DEFAULT, and the per-card refusal.
+    '
+    ' *** THE DEFAULT CHANGED ON 2026-10-05 (Stephen, "yes A", TD-011). *** This used to
+    ' assert "checking is OFF after mount" on every card. The mount now leaves the card's
+    ' CRC checking ON exactly when the card earned CC_CRC_SUPPORTED and carries neither
+    ' CW_NO_CMD_CRC nor CW_NO_DATA_CRC, and OFF otherwise -- so the expected value is
+    ' DERIVED here from the two published bitmasks, never from the getter under test.
+    ' PRE-REGISTERED for the certification card, the RED Lexar (probe ENFORCES, warnings
+    ' $00): ON. The test 20 remount just above is unforced, so this reads the card's own
+    ' default.
+    '
+    ' Enabling by hand is then either accepted or refused with E_NOT_SUPPORTED, and which
+    ' one depends on what the probe found: a card flagged CW_NO_CMD_CRC already broke once
+    ' under CMD59 and must not be asked again. Disabling is always accepted. The last check
+    ' puts the card back in the mount's state, so every test after this one runs in the
+    ' shipping configuration rather than in whatever this test left.
     bNoCmdCrcCard := (sd.cardWarnings() & sd.CW_NO_CMD_CRC) <> 0
+    bExpectCrcOn := ((sd.cardCapabilities() & sd.CC_CRC_SUPPORTED) <> 0) AND ((sd.cardWarnings() & (sd.CW_NO_CMD_CRC | sd.CW_NO_DATA_CRC)) == 0)
+    debug("  [crc-default] capabilities=", uhex_byte_(sd.cardCapabilities()), " warnings=", uhex_byte_(sd.cardWarnings()), " expected after mount=", sdec_(bExpectCrcOn), " reported=", sdec_(sd.commandCRCChecking()), " (-1 = on)")
     utils.startTest(@"setCommandCRCChecking honours the default and the per-card refusal")
-    utils.setCheckCountPerTest(5)
-    utils.evaluateSubBool(sd.commandCRCChecking(), @"checking is OFF after mount", false)
+    utils.setCheckCountPerTest(6)
+    utils.evaluateSubBool(sd.commandCRCChecking(), @"after mount, checking is ON exactly when the card proved it enforces and has no CW_NO_CMD_CRC / CW_NO_DATA_CRC", bExpectCrcOn)
     status := sd.setCommandCRCChecking(true)
     if bNoCmdCrcCard
         utils.evaluateSubValue(status, @"enable refused on a CW_NO_CMD_CRC card", sd.E_NOT_SUPPORTED)
@@ -829,11 +882,16 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     status := sd.setCommandCRCChecking(false)
     utils.evaluateSubValue(status, @"disable accepted", 0)
     utils.evaluateSubBool(sd.commandCRCChecking(), @"checking is OFF again", false)
+    if bExpectCrcOn
+        sd.setCommandCRCChecking(true)                                          ' back to the mount's choice; scored just below
+    utils.evaluateSubBool(sd.commandCRCChecking(), @"restored to the mount's default for the tests that follow", bExpectCrcOn)
     utils.showSubTestResults()
 
     ' Test 22: the card is still usable after the enable/disable round trip.
     ' A card that survives CMD59 in the probe but not in the API would leave
-    ' the filesystem broken with nothing pointing at the cause.
+    ' the filesystem broken with nothing pointing at the cause. Test 21 ends with the
+    ' card back in the mount's state, so on an enforcing card this read also runs
+    ' under the shipping default, checking ON.
     utils.startTest(@"Card still reads after the CMD59 round trip")
     utils.evaluateSingleValue(sd.readSectorRaw(0, @readBuffer), @"sector 0 reads back after CMD59 on and off", 0)
 
@@ -870,28 +928,65 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     ' IT TESTS. Suppressing the frame is what makes "the card never received it"
     ' true, which is what a rejection means.
     '
+    ' *** RE-PINNED 2026-10-05: A REFUSED CMD24 IS NOW RE-SENT (TD-011, decision 2). ***
+    ' A command-CRC refusal is a wire event -- the CMD24 frame, and with it the sector
+    ' address, arrived damaged and the card wrote nothing -- so writeSector deselects,
+    ' gives the recovery clocks and sends CMD24 again, as readSector does for CMD17
+    ' (test 25). This used to arm ONE refusal and expect E_WRITE_REJECTED; one refusal is
+    ' now recovered. So the test has both limbs, as test 25 does:
+    '   EVERY attempt refused (setTestForceR1(24, $08, MAX_WRITE_CRC_RETRIES)) --
+    '     PRE-REGISTERED: E_WRITE_REJECTED, MAX_WRITE_CRC_RETRIES - 1 = 2 re-sends counted,
+    '     and the sector still holds the $A5 seed (read back through a remount).
+    '   ONE refusal (setTestForceR1(24, $08, 1)) -- PRE-REGISTERED: status 0, exactly 1
+    '     re-send counted, and the sector holds the $5A block (the re-send landed).
+    ' Every forged refusal suppresses its frame, so the card sees only the final, real
+    ' CMD24 of the one-refusal limb and none of the exhausted limb's.
+    '
     ' RED, at a driver that ignores R1 bit 3: it sends a start token and 512 bytes
     ' to a card holding no write command, gets no data response, and returns
-    ' E_TIMEOUT -- so sub-check 2 fails. Sub-check 3 PASSES in red, because the
-    ' card ignored the orphaned block; the sector is safe either way, which is the
-    ' point of suppressing.
+    ' E_TIMEOUT -- so the exhausted limb's status check fails. The seed check PASSES
+    ' in red, because the card ignored the orphaned block; the sector is safe either
+    ' way, which is the point of suppressing. RED at a driver that does not re-send
+    ' (the pre-2026-10-05 one): the one-refusal limb reads -5, 0 re-sends and $A5.
     cardSectors := sd.cardSizeSectors()
     if cardSectors > CRC_SCRATCH_SEC
-        utils.startTest(@"A CMD24 refused on its CRC leaves the sector unchanged")
-        utils.setCheckCountPerTest(3)
+        utils.startTest(@"A CMD24 refused on its CRC is re-sent, and refused every time leaves the sector unchanged")
+        utils.setCheckCountPerTest(7)
         sd.clearTestErrors()
         utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $A5)
         utils.evaluateSubValue(sd.writeSectorRaw(CRC_SCRATCH_SEC, @writeBuffer), @"seed pattern written", 0)
+
+        ' Limb 1: every attempt refused
         utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $5A)
-        sd.setTestForceR1(24, $08, 1)                                           ' CRC-error R1 on the next CMD24
+        retryBefore := sd.getWriteCRCRetryCount()
+        sd.setTestForceR1(24, $08, sd.MAX_WRITE_CRC_RETRIES)                    ' CRC-error R1 on every CMD24 attempt
         status := sd.writeSectorRaw(CRC_SCRATCH_SEC, @writeBuffer)
+        retryAfter := sd.getWriteCRCRetryCount()
+        sd.setTestForceR1(-1, 0, 0)                                             ' disarm, in case an attempt never reached it
         sd.unmount()
         sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
         bytefill(@readBuffer, 0, BUFFER_SIZE)
         sd.readSectorRaw(CRC_SCRATCH_SEC, @readBuffer)
         bPatternOk := utils.verifyBufferPattern(@readBuffer, BUFFER_SIZE, $A5)
-        utils.evaluateSubValue(status, @"write refused, not reported as done", sd.E_WRITE_REJECTED)
-        utils.evaluateSubBool(bPatternOk, @"the card still holds the seed pattern", true)
+        debug("  [cmd24-refused every attempt] status=", sdec_(status), " re-sends=", udec_(retryAfter - retryBefore), " seed kept=", sdec_(bPatternOk))
+        utils.evaluateSubValue(status, @"refused every attempt: write refused, not reported as done", sd.E_WRITE_REJECTED)
+        utils.evaluateSubValue(retryAfter - retryBefore, @"refused every attempt: MAX_WRITE_CRC_RETRIES - 1 re-sends counted", sd.MAX_WRITE_CRC_RETRIES - 1)
+        utils.evaluateSubBool(bPatternOk, @"refused every attempt: the card still holds the seed pattern", true)
+
+        ' Limb 2: one refusal, recovered by the re-send
+        sd.clearTestErrors()
+        retryBefore := sd.getWriteCRCRetryCount()
+        sd.setTestForceR1(24, $08, 1)                                           ' CRC-error R1 on the next CMD24 only
+        status := sd.writeSectorRaw(CRC_SCRATCH_SEC, @writeBuffer)
+        retryAfter := sd.getWriteCRCRetryCount()
+        sd.setTestForceR1(-1, 0, 0)
+        bytefill(@readBuffer, 0, BUFFER_SIZE)
+        sd.readSectorRaw(CRC_SCRATCH_SEC, @readBuffer)                          ' a raw read re-reads the card -- the tag is invalidated first
+        bPatternOk := utils.verifyBufferPattern(@readBuffer, BUFFER_SIZE, $5A)
+        debug("  [cmd24-refused once] status=", sdec_(status), " re-sends=", udec_(retryAfter - retryBefore), " new block stored=", sdec_(bPatternOk))
+        utils.evaluateSubValue(status, @"refused once: the re-send landed -- status 0", sd.SUCCESS)
+        utils.evaluateSubValue(retryAfter - retryBefore, @"refused once: exactly one re-send counted", 1)
+        utils.evaluateSubBool(bPatternOk, @"refused once: the card holds the block as written", true)
         utils.showSubTestResults()
     else
         debug("  [skip] card has ", udec_(cardSectors), " sectors; the CMD24-refusal test needs > ", udec_(CRC_SCRATCH_SEC), " -- NOT RUN, and that is UNKNOWN rather than a pass")
@@ -1066,7 +1161,9 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     '
     ' *** AND IT IS STILL A GUARD. *** The hook substitutes the token the driver
     ' is TOLD about; the card really accepted the block. It proves the rejection
-    ' arm is taken and the card survives it. What it cannot prove is what that arm
+    ' arm is taken and the card survives it. $0D, not $0B, and that choice now matters:
+    ' since 2026-10-05 a $0B is re-sent and the write returns 0, while a write error is
+    ' not retried (TD-011) -- so $0D is the token that still reaches the caller. What it cannot prove is what that arm
     ' does to a card genuinely left programming by a real $0D -- the case C9's
     ' busy wait exists for. That remains untested by anything we own.
     if cardSectors > CRC_SCRATCH_SEC
@@ -1096,35 +1193,41 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
 
     debug(" ")
 
-PRI measureWriteCrcLimb(pLimbLabel, seedStart, badStart) : hookFired | seedStatus, writeStatus, diagCode, diagR1, diagToken, diagSector, readStatus, matchesBad, matchesSeed, byteIdx, pVerdict
-' One limb of test 4: seed the scratch sector, write it again with the data CRC inverted,
-' read it back, and print the card's answer on ONE line. Measures; asserts nothing.
+PRI measureWriteCrcLimb(pLimbLabel, seedStart, badStart, badAttempts) : hookFired, writeStatus, retryDelta, diagToken, matchesBad, matchesSeed | seedStatus, retryBefore, diagCode, diagR1, diagSector, readStatus, byteIdx, pVerdict
+' One limb of test 4: seed the scratch sector, write it again with the data CRC inverted
+' on the first badAttempts attempts, read it back, and print the card's answer and the
+' driver's re-sends on ONE line. Returns the readings; the CALLER decides which to score.
 '
-' @param pLimbLabel - Which limb this is, for the printed line ("CMD59 OFF" / "CMD59 ON")
+' @param pLimbLabel - Which limb this is, for the printed line ("CMD59 OFF" / "CMD59 ON, ...")
 ' @param seedStart - Pattern start value written first, under a good CRC
 ' @param badStart - Pattern start value then written with the CRC inverted
-' @returns hookFired - getTestErrorCount() after the armed write (1 = the injection ran)
+' @param badAttempts - setTestForceWriteError() count: how many attempts carry the bad CRC
+' @returns hookFired - getTestErrorCount() after the armed write (attempts actually corrupted)
+' @returns writeStatus - writeSectorRaw() status for the armed write: the outcome as a code
+' @returns retryDelta - getWriteCRCRetryCount() movement across the armed write (re-sends)
+' @returns diagToken - getWriteDiag() data-response token of the LAST attempt ($05 / $0B / $0D; $FF = none)
+' @returns matchesBad - read-back bytes equal to the armed pattern (512 = the block was stored)
+' @returns matchesSeed - read-back bytes equal to the seed (512 = the sector kept its old content)
 ' @local seedStatus - writeSectorRaw() status for the seed; non-zero voids the "as seeded" count
-' @local writeStatus - writeSectorRaw() status for the bad-CRC write: the card's verdict as a code
+' @local retryBefore - getWriteCRCRetryCount() just before the armed write
 ' @local diagCode - getWriteDiag() outcome (3 = CRC reject, 4 = write error, 7 = success, 2 = no token)
 ' @local diagR1 - getWriteDiag() CMD24 R1, so a refused COMMAND is not misread as a refused block
-' @local diagToken - getWriteDiag() data-response token, masked ($05 / $0B / $0D; $FF = none)
 ' @local diagSector - getWriteDiag() sector, proving the diagnostics belong to this write
 ' @local readStatus - readSectorRaw() status for the read-back
-' @local matchesBad - read-back bytes equal to the bad-CRC pattern (512 = the block was stored)
-' @local matchesSeed - read-back bytes equal to the seed (512 = the sector kept its old content)
 ' @local byteIdx - Read-back byte offset
 ' @local pVerdict - The content verdict as words, derived from the two counts
 
     utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, seedStart)
     seedStatus := sd.writeSectorRaw(CRC_SCRATCH_SEC, @writeBuffer)
 
-    ' Arm IMMEDIATELY before the write it targets: the hook is untargeted and one-shot,
-    ' so any write in between would take it instead.
+    ' Arm IMMEDIATELY before the write it targets: the hook is untargeted, so any write in
+    ' between would take it instead.
     sd.clearTestErrors()
     utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, badStart)
-    sd.setTestForceWriteError(1)
+    retryBefore := sd.getWriteCRCRetryCount()
+    sd.setTestForceWriteError(badAttempts)
     writeStatus := sd.writeSectorRaw(CRC_SCRATCH_SEC, @writeBuffer)
+    retryDelta := sd.getWriteCRCRetryCount() - retryBefore
     diagCode, diagR1, diagToken, diagSector := sd.getWriteDiag()
     hookFired := sd.getTestErrorCount()
     sd.clearTestErrors()                                                        ' disarm, in case the write never reached the hook
@@ -1146,14 +1249,16 @@ PRI measureWriteCrcLimb(pLimbLabel, seedStart, badStart) : hookFired | seedStatu
 
     if readStatus <> sd.SUCCESS
         pVerdict := @"read-back FAILED, content unknown"
+    elseif matchesBad == BUFFER_SIZE AND retryDelta == 0
+        pVerdict := @"the card STORED the bad-CRC block, no refusal"
     elseif matchesBad == BUFFER_SIZE
-        pVerdict := @"the card STORED the bad-CRC block"
+        pVerdict := @"the card REFUSED the bad-CRC block and STORED the driver's clean re-send"
     elseif matchesSeed == BUFFER_SIZE
-        pVerdict := @"the card DISCARDED it, the sector kept its seed"
+        pVerdict := @"the card DISCARDED every attempt, the sector kept its seed"
     else
         pVerdict := @"the sector holds NEITHER pattern -- copy this line verbatim"
 
-    debug("  [write-crc ", zstr_(pLimbLabel), "] seed write=", sdec_(seedStatus), " | bad-CRC write: status=", sdec_(writeStatus), " token=", uhex_byte_(diagToken), " diag=", udec_(diagCode), " R1=", uhex_byte_(diagR1), " sector=", udec_(diagSector), " hook fired=", udec_(hookFired), " | read-back status=", sdec_(readStatus), ": ", udec_(matchesBad), " bytes as written with the bad CRC, ", udec_(matchesSeed), " as seeded -> ", zstr_(pVerdict))
+    debug("  [write-crc ", zstr_(pLimbLabel), "] seed write=", sdec_(seedStatus), " | bad-CRC write: status=", sdec_(writeStatus), " last token=", uhex_byte_(diagToken), " diag=", udec_(diagCode), " R1=", uhex_byte_(diagR1), " sector=", udec_(diagSector), " hook fired=", udec_(hookFired), " re-sends=", udec_(retryDelta), " | read-back status=", sdec_(readStatus), ": ", udec_(matchesBad), " bytes as written, ", udec_(matchesSeed), " as seeded -> ", zstr_(pVerdict))
 
 con { license }
 

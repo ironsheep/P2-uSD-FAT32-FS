@@ -51,7 +51,7 @@ One sysclk tick at 350 MHz is **2.857 ns**. hp = 4 is a hardware floor: `applySP
 
 **The dummy-CRC card class.** A conforming card computes a CRC-16 over every data block it returns, and the host validates the read against it. Some cards do not: they return a fixed constant in the CRC position, so the check always passes and a corrupted payload is indistinguishable from a good one. Our driver detects this and raises `CW_NO_DATA_CRC` (`cardWarnings() = $04`). Two of the twenty-six cards in our catalog are in this class — both counterfeit SDSC parts, and both appear in the measurements below. §3.5 is where it changes what the data can prove.
 
-That is a separate gap from the one in §4.4, which affects **every** card and the other direction: in SPI mode a card does not check the CRC the host sends with a write unless CMD59 has enabled it, and our driver never sends CMD59. Reads from a conforming card are CRC-protected. Writes are not protected on any card.
+That is a separate gap from the one in §4.4, which affects **every** card and the other direction: in SPI mode a card does not check the CRC the host sends with a write unless CMD59 has enabled it, and at the time of these measurements our driver never sent CMD59. Reads from a conforming card are CRC-protected. Writes were not protected on any card. *(Updated 2026-10-05: the driver now leaves CMD59 on at mount for every card that proves it enforces it, and on such a card a block with a bad CRC is refused and re-sent — measured on the RED Lexar; see `DOCs/Decisions/TECHNICAL-DECISIONS.md` TD-011. The measurements below were all taken with it off.)*
 
 ---
 
@@ -254,7 +254,7 @@ One driver-side change therefore covers the whole population, and per-card calib
 
 `tx_align_delay = 4` was selected as the maximal distance from the losing phase at hp = 7 — distance 3 on both sides — and remains correct at 25 MHz on every card surveyed. At hp = 5 the teeth are at pads 4 and 9, and the shipped default is pad 4. On three of five cards that produces `DATA_MISMATCH`, 512 bytes of 512 wrong: silent whole-sector write corruption, with the write returning success and the damage visible only on readback.
 
-**Finding:** our driver computes a real CRC-16 over the write buffer, transmits it after the streamed payload, and decodes the card's data-response token, branching on the CRC-error and write-error codes. A card validating the data-block CRC would therefore have rejected a block whose payload no longer matched the CRC following it. These cards accepted it. SPI-mode CRC checking is off at reset and we never send CMD59 to enable it, so the write path has no referee and readback is the only detector.
+**Finding:** our driver computes a real CRC-16 over the write buffer, transmits it after the streamed payload, and decodes the card's data-response token, branching on the CRC-error and write-error codes. A card validating the data-block CRC would therefore have rejected a block whose payload no longer matched the CRC following it. These cards accepted it. SPI-mode CRC checking is off at reset and the driver measured here never sent CMD59 to enable it, so the write path had no referee and readback was the only detector. *(Since 2026-10-05 the driver enables CMD59 at mount on every card that proves it enforces it — TD-011.)*
 
 Distance from a cliff computed at one frequency does not transfer to another.
 

@@ -23,7 +23,9 @@ Features:
   read or write, and `lastFlushError()` surfaces failures of the background flush
 - Non-blocking file I/O so the calling cog keeps running during card operations
 - Low-level raw sector and multi-sector (CMD18/CMD25) bulk transfers
-- Hardware-accelerated CRC-16 validation on all data transfers
+- Hardware-accelerated CRC-16 on every data block: checked by the driver on reads, and
+  by the card on writes for every card that proves at mount that it enforces CRC
+  checking -- a block it refuses is sent again
 
 ### Using the Driver
 

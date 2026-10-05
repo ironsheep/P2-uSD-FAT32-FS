@@ -96,7 +96,10 @@
 '   OBJ
 '       sd : "micro_sd_fat32_fs"
 '
-' Or define SD_INCLUDE_ALL to include everything (except STACK_CHECK):
+' Or define SD_INCLUDE_ALL to include the EIGHT feature tiers below -- ASYNC, DEFRAG, RAW,
+' REGISTERS, SPEED, DEBUG, HEALTH and INSTRUMENT. It does NOT include TEST_HOOKS,
+' MAILBOX_CHECK, STACK_CHECK or STACK_REPORT; a program that wants one of those exports
+' it by name alongside ALL:
 '   #pragma exportdef SD_INCLUDE_ALL
 
 #ifdef SD_INCLUDE_ALL
@@ -441,7 +444,7 @@ CON ' command codes for worker cog
   CMD_DEBUG_ERASE_BLOCK    = 42                                               ' TEST: Erase one erase-block region: param0=start_sector
 #endif
 
-  CMD_SET_CMD_CRC          = 52                                               ' Send CMD59 (CRC_ON_OFF): param0=1 turns card-side command-CRC checking on, 0 turns it off
+  CMD_SET_CMD_CRC          = 52                                               ' Send CMD59 (CRC_ON_OFF): param0=1 turns the card's CRC checking on (command CRC-7 AND write-data CRC-16, measured 2026-10-05), 0 turns it off
 
   CMD_READ_SECTOR_RAW      = 20                                               ' Raw single sector read: param0=sector, param1=buffer ptr (infrastructure - used across multiple feature flags)
 
@@ -690,8 +693,8 @@ CON ' card WARNING flags -- things that are WRONG or DEGRADED about this card
 
   CW_NONE              = $00                                                  ' No warnings
   CW_CMD13_UNRELIABLE  = $01                                                  ' CMD13 probe failed at init; status checks disabled for this card
-  CW_NO_DATA_CRC       = $04                                                  ' Card returns a dummy data-block CRC; read-CRC validation disabled for this card
-  CW_NO_CMD_CRC        = $10                                                  ' Card took CMD59 and then failed a known-good frame; command-CRC checking is refused for this card
+  CW_NO_DATA_CRC       = $04                                                  ' Card returns a dummy data-block CRC; read-CRC validation disabled for this card, and CMD59 is never turned on for it by default
+  CW_NO_CMD_CRC        = $10                                                  ' Card took CMD59 and then failed a known-good frame; CRC checking (CMD59) is refused for this card and never turned on by default
 
 CON ' high-speed negotiation policy [SD_INCLUDE_SPEED]
   {Spin2_Doc_CON}
@@ -711,7 +714,7 @@ CON ' card CAPABILITY flags -- things this card CAN do
   ' collides and a flag can never be misread as the other kind.
   CC_NONE              = $00                                                  ' No capabilities detected
   CC_CMD23_SUPPORTED   = $02                                                  ' CMD23 (SET_BLOCK_COUNT) confirmed working in SPI mode
-  CC_CRC_SUPPORTED     = $08                                                  ' Card PROVED it checks command CRC-7 by rejecting a deliberately wrong one. Tolerating CMD59 does not earn this bit
+  CC_CRC_SUPPORTED     = $08                                                  ' Card PROVED it checks command CRC-7 by rejecting a deliberately wrong one. Tolerating CMD59 does not earn this bit. With no CW_NO_CMD_CRC / CW_NO_DATA_CRC beside it, init leaves CMD59 ON for this card
 
   ' Masks that split the internal store. Kept adjacent to the flags so adding a flag
   ' and forgetting to classify it is a visible omission rather than a silent one:
@@ -935,6 +938,7 @@ CON ' CRC-16-CCITT configuration (using P2 GETCRC instruction)
 
 CON ' CRC retry configuration
   MAX_READ_CRC_RETRIES  = 3                                                   ' Number of read retries on CRC mismatch (industry standard)
+  MAX_WRITE_CRC_RETRIES = 3                                                   ' writeSector() attempts when the card refuses on CRC -- the block's CRC-error token ($0B) or CMD24's own CRC-7 (R1 bit 3) -- the first included, so up to 2 re-sends. Mirrors MAX_READ_CRC_RETRIES. A write error ($0D) is the card's fault, not the wire's, and is not retried
   MAX_REG_CRC_ATTEMPTS  = 2                                                   ' fetchDataRegister() attempts before a register CRC mismatch is reported
   PROBE_SCK_SAMPLES     = 8                                                   ' probeSpiCeiling: clean reads required at each candidate hp; first mismatch derates
 
@@ -959,7 +963,7 @@ CON ' SD SPI command numbers (SD Physical Layer Spec)
   ACMD51  = 51                                                                ' SEND_SCR (requires CMD55 prefix)
   CMD55   = 55                                                                ' APP_CMD prefix
   CMD58   = 58                                                                ' READ_OCR
-  CMD59   = 59                                                                ' CRC_ON_OFF - the ONLY switch for command-CRC checking in SPI mode (spec 7.2.2)
+  CMD59   = 59                                                                ' CRC_ON_OFF - the ONLY CRC switch in SPI mode (spec 7.2.2). ON makes the card check the command CRC-7 AND the write-data CRC-16 (measured 2026-10-05, RED Lexar)
 
 CON ' SPI R1 response bit masks (SD Physical Layer Spec section 7.3.2.1)
   R1_IN_IDLE     = $01
@@ -994,7 +998,7 @@ CON ' CMD8 / ACMD41 / OCR constants
   CMD8_ECHO_MASK      = $FFF
   CMD8_ECHO_EXPECTED  = $1AA
   ACMD41_HCS_BIT      = $40000000                                             ' Host Capacity Support
-  CMD59_CRC_ON        = 1                                                     ' CMD59 argument bit [0] = 1 turns command-CRC checking ON; bits [31:1] are stuff bits
+  CMD59_CRC_ON        = 1                                                     ' CMD59 argument bit [0] = 1 turns the card's CRC checking ON (commands and write data); bits [31:1] are stuff bits
   CMD59_CRC_OFF       = 0                                                     ' ... and 0 turns it off. This is the state the SPI interface powers up in
   OCR_CCS_SHIFT       = 30                                                    ' Card Capacity Status bit position
 
@@ -1255,7 +1259,7 @@ DAT  ' ---- Singleton Control ----
         cmd13_reliable                          BYTE    TRUE                     ' FALSE if CMD13 probe failed at init (default: enabled)
         cmd23_supported                         BYTE    FALSE                    ' TRUE if card advertises CMD23 in SCR CMD_SUPPORT
         card_warning_flags                      BYTE    CW_NONE                  ' Advisory bitmask (queried via cardWarnings())
-        cmd_crc_on                              BYTE    FALSE                    ' TRUE while CMD59(1) is in force -- the card is checking the CRC-7 on every frame we send
+        cmd_crc_on                              BYTE    FALSE                    ' TRUE while CMD59(1) is in force -- the card is checking the CRC-7 on every frame we send AND the CRC-16 on every block we write. initCard() leaves it TRUE on a card that proved enforcement (enableCrcByDefault)
         cmd_crc_probe                           BYTE    CRCP_NOT_RUN             ' What probeCommandCrc() established about THIS card (CRCP_* codes)
         cmd13_pre_capture                       BYTE    0[7]                     ' MISO bytes received DURING CMD13 command transmission (full-duplex)
         cmd13_capture                           BYTE    0[8]                     ' Raw bytes post-command: NCR gap $FFs, R1, STATUS, extra bytes
@@ -1648,7 +1652,8 @@ DAT  ' ---- Singleton Control ----
         diag_init_cmd0_r1s                      LONG    -1                       ' CMD0 R1 bytes: attempt 1 in bits [7..0] through attempt 4 in bits [31..24]
         diag_init_cmd0_last                     LONG    -1                       ' R1 byte of the LAST CMD0 attempt made
         diag_crc_retries                        LONG    0                        ' Count of CRC retry attempts
-        diag_rx_timeouts                        LONG    0                        ' Count of smart-pin receive waits that hit RX_POLL_LIMIT
+        diag_write_crc_retries                  LONG    0                        ' Count of single-block write re-sends after a CRC refusal: the block's CRC-error token ($0B), or CMD24 refused on its CRC-7 (R1 bit 3)
+        diag_rx_timeouts                       LONG    0                        ' Count of smart-pin receive waits that hit RX_POLL_LIMIT
 #endif
         ' PRODUCTION STATE, NOT A DIAGNOSTIC. It was diag_crc_enabled until 2026-09-04,
         ' and the name was the whole hazard: readSector's CRC-skip predicate reads it
@@ -1662,7 +1667,11 @@ DAT  ' ---- Singleton Control ----
         ' WRITE DIAGNOSTICS (set by writeSector, readable from any cog)
         ' Codes: 0=not called, 1=CMD24 fatal-R1, 2=data-response timeout,
         '        3=data CRC reject, 4=data write-err reject, 5=data unknown reject,
-        '        6=busy timeout, 7=success, 8=CMD24 R1 never arrived (cmd() timed out)
+        '        6=busy timeout, 7=success, 8=CMD24 R1 never arrived (cmd() timed out),
+        '        9=CMD24 refused on its command CRC-7 (no data sent)
+        ' They describe the LAST ATTEMPT of a writeSector call: a block the card rejected
+        ' with $0B and that a re-send then landed reads 7 here, and the re-send is counted
+        ' by diag_write_crc_retries instead.
 #ifdef SD_INCLUDE_HEALTH
         diag_write_result                       LONG    0                        ' Outcome code of last writeSector call
         diag_write_r1                           LONG    0                        ' CMD24 R1 response byte
@@ -1707,7 +1716,7 @@ DAT  ' ---- Singleton Control ----
         ' Used by SD_RT_error_injection_tests, SD_RT_crc_validation_tests,
         ' SD_RT_recovery_tests, SD_RT_volume_tests and SD_RT_defrag_tests.
         test_force_read_crc_error               BYTE    0                        ' Counter: force N read CRC mismatches (any sector)
-        test_force_write_crc_error              BYTE    0                        ' Flag: corrupt next write CRC (one-shot, any sector)
+        test_force_write_crc_error              BYTE    0                        ' Counter: corrupt the CRC of the next N single-block write ATTEMPTS (any sector) -- a retry is an attempt
         test_error_count                        LONG    0                        ' Count of injected errors triggered
         test_max_clusters                       LONG    0                        ' Limit: max allocatable cluster number (0 = no limit)
 
@@ -1988,7 +1997,7 @@ PUB start(_cs, _mosi, _miso, _sck) : workerCogId
         workerCogId := cog_id
         set_error(SUCCESS)                              ' write-on-exit: start() never reaches send_command()
 
-PUB stop() : status
+PUB stop() : status | crc_status
 '' Stop worker cog - cleanly shut down the worker cog and release resources.
 '' Safe to call even if not started.
 ''
@@ -2004,7 +2013,29 @@ PUB stop() : status
 '' Safe to ignore the return value if the caller does not care -- Spin2 allows calling a
 '' value-returning method as a bare statement.
 ''
+'' THE CARD IS HANDED BACK IN THE CRC MODE IT POWERED UP IN. mount() and initCardOnly()
+'' turn the card's CRC checking ON for a card that proves it enforces it (see
+'' setCommandCRCChecking()), and the card keeps that setting until it loses power -- so
+'' whatever talks to it next would inherit it, and firmware that sends placeholder
+'' command CRCs would have every command refused. So stop(), after the final unmount and
+'' while the worker still owns the pins, sends CMD59(0) when checking is on. unmount()
+'' does NOT do this: after an unmount the card is still this driver's, and the next
+'' mount() re-probes it anyway. This costs one CMD59 frame, and nothing when checking is
+'' already off; on a card that no longer answers (pulled, wedged) it costs the 1 s R1
+'' timeout every command has. Its failure does not fail stop() and does not change the status returned:
+'' the caller is told about its data, and a card that will not answer CMD59 has nothing
+'' left to lose. Afterwards commandCRCChecking() reads FALSE if the card took the
+'' CMD59(0), and stays TRUE if it refused or never answered, because the card may then
+'' still be checking.
+''
+'' A P2 RESET OR A POWER LOSS WITHOUT stop() SKIPS THIS: the card stays in CRC ON until
+'' it loses power. Whether CMD0 alone (a software reset in SPI mode) returns it to CRC OFF
+'' is UNMEASURED -- the spec says checking follows CMD59 "after the card is put into SPI
+'' mode ... including CMD0" and says nothing about CMD0 clearing it. This driver's own
+'' next mount() is unaffected either way: every frame it sends carries a correct CRC-7.
+''
 '' @returns status - SUCCESS (0), or the negative error code from the final unmount
+'' @local crc_status - result of the CMD59(0) that restores the power-up CRC mode (logged, never returned)
 
   status := SUCCESS
   if cog_id <> -1
@@ -2013,6 +2044,15 @@ PUB stop() : status
       status := send_command(CMD_UNMOUNT, 0, 0, 0, 0)
       if status <> SUCCESS
         DEBUG[CH_API]("  [stop] Final unmount FAILED: ", sdec_(status))
+
+    ' Hand the card back in its power-up CRC mode -- AFTER the unmount (its last writes
+    ' still went out under checking) and BEFORE the COGSTOP (only the worker may drive
+    ' the pins). Through send_command like every other card access; the worker clears
+    ' cmd_crc_on only if the card takes the CMD59(0).
+    if cmd_crc_on
+      crc_status := send_command(CMD_SET_CMD_CRC, CMD59_CRC_OFF, 0, 0, 0)
+      if crc_status <> SUCCESS
+        DEBUG[CH_API]("  [stop] CMD59(0) did not restore the card's CRC OFF mode: ", sdec_(crc_status), " -- the card may still be checking CRCs")
 
     ' Stop the worker cog
     COGSTOP(cog_id)
@@ -3049,10 +3089,13 @@ PUB cardWarnings() : warning_flags
 ''   CW_CMD13_UNRELIABLE ($01) - CMD13 status checks disabled (broken SPI implementation)
 ''   CW_NO_DATA_CRC      ($04) - card sends a dummy data-block CRC; read-CRC validation
 ''                               is skipped, so a zero CRC-mismatch count on this card is
-''                               zero BY CONSTRUCTION, not by health
+''                               zero BY CONSTRUCTION, not by health. The driver also does
+''                               not turn the card's CRC checking on for it at mount, so its
+''                               writes are not CRC-checked by the card either
 ''   CW_NO_CMD_CRC       ($10) - card accepted CMD59 at init and then failed a known-good
-''                               command frame. setCommandCRCChecking(TRUE) is refused on
-''                               this card rather than repeating what broke it
+''                               command frame. CRC checking is left OFF at mount, and
+''                               setCommandCRCChecking(TRUE) is refused on this card rather
+''                               than repeating what broke it
 ''
 '' *** CHANGED IN v1.8.0: this no longer reports CMD23 support. *** It used to return one
 '' bitmask of warnings AND capabilities, so CW_CMD23_SUPPORTED -- which is GOOD news --
@@ -3078,45 +3121,99 @@ PUB cardCapabilities() : capability_flags
 ''                              it was sent one that was deliberately wrong and rejected
 ''                              it. *** A CARD THAT MERELY TOLERATES CMD59 DOES NOT GET
 ''                              THIS BIT *** -- see getCommandCRCProbe() for the codes
-''                              that separate "checks" from "was asked to and does not"
+''                              that separate "checks" from "was asked to and does not".
+''                              Unless cardWarnings() also reports CW_NO_CMD_CRC or
+''                              CW_NO_DATA_CRC, mount() leaves the card's CRC checking ON
+''                              for this card -- see setCommandCRCChecking()
 ''
 '' @returns capability_flags - Bitmask of CC_* constants (CC_NONE if none detected)
 
   capability_flags := card_warning_flags & CC_CAPABILITY_MASK
 
 PUB setCommandCRCChecking(enabled) : status | crc_arg
-'' Ask the CARD to verify the CRC-7 this driver sends with every command frame.
+'' Turn the CARD's own CRC checking on or off -- of the CRC-7 this driver sends with every
+'' command frame AND of the CRC-16 it sends after every block of WRITE data.
 ''
-'' DEFAULT IS OFF, and off is where the SPI interface powers up -- Physical Layer 7.2.2:
-'' "The SPI interface is initialized in the CRC OFF mode in default". CMD59 (CRC_ON_OFF)
-'' is the only switch the spec provides in SPI mode, and this is the only thing outside
-'' the init-time probe that sends it.
+'' *** THE NAME SAYS "COMMAND", BUT THE SWITCH COVERS WRITE DATA TOO, AND THAT IS THE HALF
+'' THAT MATTERS MOST. *** CMD59 (CRC_ON_OFF) is the only CRC switch the spec provides in
+'' SPI mode (Physical Layer 7.2.2). The spec text names only command CRC bits; what the
+'' switch does to WRITE DATA was measured, 2026-10-05, on the RED Lexar $3354_9024
+'' (DOCs/Analysis/GATE1-LEXAR-FAILURES-2026-10-05.md sec 5), with a block sent under a
+'' deliberately wrong CRC-16:
+''   checking OFF -> data-response token $05, and the card STORED the corrupt block
+''   checking ON  -> data-response token $0B, and the card DISCARDED it
+'' So with checking OFF a bit flipped on MOSI during a write is stored, and every later
+'' read returns it under a CRC that matches -- invisible. With checking ON the card
+'' refuses the block, and writeSector() re-sends it once the card is idle again (up to
+'' MAX_WRITE_CRC_RETRIES attempts; each re-send is counted by getWriteCRCRetryCount()).
+'' A CMD24 whose own CRC-7 arrived damaged is refused (R1 bit 3) instead of executed as
+'' a write to whatever sector the damaged argument named, and is re-sent the same way.
+'' Multi-block writes (writeSectorsRaw) are not re-sent: a refused block ends the transfer
+'' with E_CRC_ERROR and an exact count.
+''
+'' DEFAULT: ON FOR A CARD THAT PROVED IT ENFORCES, OFF FOR EVERY OTHER CARD. Ruling by
+'' Stephen, 2026-10-05 (DOCs/Decisions/TECHNICAL-DECISIONS.md TD-011). The SPI interface
+'' powers up with checking OFF (7.2.2: "The SPI interface is initialized in the CRC OFF
+'' mode in default"); at the end of every mount() and initCardOnly() the driver sends
+'' CMD59(1) when, and only when:
+''   - cardCapabilities() & CC_CRC_SUPPORTED -- the init probe sent a deliberately wrong
+''     CRC-7 and the card rejected it, so it is known to check, AND
+''   - cardWarnings() does NOT carry CW_NO_CMD_CRC -- the card did not break under CMD59
+''     in the probe, AND
+''   - cardWarnings() does NOT carry CW_NO_DATA_CRC -- a card that fabricates the CRC-16
+''     it SENDS on reads has not shown it computes the one it RECEIVES on writes, and a
+''     card that miscomputes it would refuse every good write. (In a build with
+''     SD_INCLUDE_TEST_HOOKS such a card is also sent $FFFF filler in the write CRC slot,
+''     which checking ON would refuse outright.)
+'' Every other card is left OFF, exactly as it powered up. commandCRCChecking() reports
+'' which state is in force. The cost is one CMD59 frame per init.
+''
+'' WHY IT IS NOT SENT BEFORE ACMD41, as 7.2.2 suggests ("Host should enable CRC
+'' verification before issuing ACMD41"). The decision needs evidence that exists only
+'' after initialization: the probe's wrong-CRC limb, and the sector-0 read that sets
+'' CW_NO_DATA_CRC. Enabling earlier would enable it on cards that break under it, before
+'' the driver could know. Every command frame carries its own correct CRC-7 regardless,
+'' and nothing is written during init, so the window before the enable carries reads and
+'' init commands only.
 ''
 '' *** THIS IS NOT setCRCValidation(), AND THE TWO CONTROL OPPOSITE DIRECTIONS. *** That
 '' one is a characterization knob [SD_INCLUDE_INSTRUMENT]: it controls the HOST checking
 '' the CRC-16 the CARD sends with READ DATA. This one controls the CARD checking the
-'' CRC-7 the HOST sends with a COMMAND. Different direction, different CRC, different
-'' checker. Neither implies the other and turning one off does not touch the other.
+'' CRCs the HOST sends -- with every COMMAND and with WRITE DATA. Different direction,
+'' different checker. Neither implies the other and turning one off does not touch the
+'' other.
 ''
-'' WHAT IT BUYS. A command frame carries the opcode and a 32-bit argument -- which on
-'' a read or a write is the LBA. With checking off, a bit flipped in that argument on
-'' the wire is a valid command to the wrong sector and nothing anywhere notices. This
-'' is the mechanism the spec provides to tell "the host computed a bad address" apart
-'' from "the address was corrupted in transit", and the metadata-region floor in
-'' writeSector() exists because a coherent FAT sector was once found written to LBA 0
-'' on a live card with no code path that computes 0.
+'' WHAT THE COMMAND HALF BUYS. A command frame carries the opcode and a 32-bit argument --
+'' which on a read or a write is the LBA. With checking off, a bit flipped in that
+'' argument on the wire is a valid command to the wrong sector and nothing anywhere
+'' notices. This is the mechanism the spec provides to tell "the host computed a bad
+'' address" apart from "the address was corrupted in transit", and the metadata-region
+'' floor in writeSector() exists because a coherent FAT sector was once found written to
+'' LBA 0 on a live card with no code path that computes 0.
 ''
-'' PER-CARD REFUSAL. A card the init probe found to accept CMD59 and then fail a
-'' known-good frame carries CW_NO_CMD_CRC, and enabling is refused on it with
-'' E_NOT_SUPPORTED rather than repeating the thing that broke it. Before relying on the
-'' protection, check cardCapabilities() & CC_CRC_SUPPORTED: a card can take CMD59 and
-'' check nothing, which is reported by getCommandCRCProbe() as CRCP_NO_ENFORCE and is a
-'' successful call to this method that buys you nothing.
+'' TURNING IT OFF. setCommandCRCChecking(FALSE) is always honoured and holds until the
+'' next mount() or initCardOnly(), which re-apply the default above. Turning it off on a
+'' card that enforces gives up write-data protection: a wire error during a write is then
+'' stored silently instead of refused and re-sent.
 ''
-'' PER-CARD LIFETIME. mount() and initCardOnly() re-run the probe and leave checking
-'' OFF, so a setting chosen for one card never survives into the next.
+'' TURNING IT ON YOURSELF. Refused with E_NOT_SUPPORTED on a CW_NO_CMD_CRC card, rather
+'' than repeating the thing that broke it. Accepted on any other card -- including one
+'' the default left off. Before relying on the protection, check cardCapabilities() &
+'' CC_CRC_SUPPORTED: a card can take CMD59 and check nothing, which getCommandCRCProbe()
+'' reports as CRCP_NO_ENFORCE and which makes this call succeed while buying nothing. On
+'' a CW_NO_DATA_CRC card, whether the card checks write data correctly is unmeasured.
 ''
-'' @param enabled - Non-zero turns card-side command-CRC checking ON, zero turns it OFF
+'' PER-CARD LIFETIME. mount() and initCardOnly() re-run the probe and re-apply the
+'' default, so a setting chosen for one card never survives into the next. The card
+'' itself keeps whatever CMD59 last told it until it loses power, so the driver hands it
+'' back as it found it: stop() sends CMD59(0) after its final unmount when checking is
+'' on (unmount() does not -- the card is still this driver's). A P2 reset or power loss
+'' WITHOUT stop() leaves the card in CRC ON until power-off, and whether CMD0 alone
+'' returns it to CRC OFF is UNMEASURED. Firmware that runs next and sends placeholder
+'' command CRCs would then have its commands refused; this driver's own next mount() is
+'' unaffected, since every frame it sends carries a correct CRC-7.
+''
+'' @param enabled - Non-zero turns the card's CRC checking ON, zero turns it OFF
 '' @returns status - SUCCESS (0), or E_NOT_MOUNTED, E_NOT_SUPPORTED or E_TIMEOUT
 '' @local crc_arg - CMD59 argument bit, normalized from the caller's flag
 
@@ -3127,14 +3224,21 @@ PUB setCommandCRCChecking(enabled) : status | crc_arg
     status := send_command(CMD_SET_CMD_CRC, crc_arg, 0, 0, 0)
 
 PUB commandCRCChecking() : bEnabled
-'' Report whether the card is checking the CRC-7 on our command frames right now.
+'' Report whether the card's CRC checking -- of our command frames and of our write data
+'' -- is in force right now.
 ''
 '' Bare-noun name, matching highSpeedNegotiation() and cardWarnings(): it reports a
 '' property of the link as it stands, not a register read. It says what was ASKED FOR
 '' and granted -- whether the card then does anything with it is cardCapabilities() &
 '' CC_CRC_SUPPORTED.
 ''
-'' @returns bEnabled - TRUE if CMD59(1) is in force, FALSE otherwise (the default)
+'' After mount() or initCardOnly() it is TRUE on a card that proved it enforces and
+'' carries neither CW_NO_CMD_CRC nor CW_NO_DATA_CRC, and FALSE on every other card --
+'' see setCommandCRCChecking() for the rule. One exception reads TRUE on a card the
+'' default left alone: getCommandCRCProbe() = CRCP_NO_RESTORE, where the card refused a
+'' known-good frame after CMD59(0), which is evidence it is STILL checking.
+''
+'' @returns bEnabled - TRUE if CMD59(1) is in force, FALSE otherwise
 
   bEnabled := cmd_crc_on ? TRUE : FALSE
 
@@ -3976,7 +4080,18 @@ PUB getWriteDiag() : result_code, r1_resp, data_resp, sector_num
 '' Get diagnostic info from last writeSector call.
 '' Codes: 0=not called, 1=CMD24 fatal, 2=data-response timeout,
 ''        3=data CRC reject, 4=data write-err, 5=data unknown reject,
-''        6=busy timeout, 7=success
+''        6=busy timeout, 7=success, 8=CMD24 R1 never arrived,
+''        9=CMD24 refused on its command CRC-7 (no data sent)
+''
+'' The values describe the call's LAST ATTEMPT. A block the card refused with the CRC-error
+'' token ($0B), and a CMD24 the card refused on its own CRC-7, are re-sent (see
+'' setCommandCRCChecking()), so a write that a re-send landed reports 7 and data_resp $05
+'' here; how many re-sends it took is getWriteCRCRetryCount(). Code 3 means the last
+'' attempt's block was refused and nothing followed it: every attempt was refused, or the
+'' card was still busy after a refusal and was not re-addressed. Code 9 means the last
+'' attempt's CMD24 was refused on its CRC-7 with no attempts left. data_resp is the last
+'' token the card actually sent, so after a code 9 it belongs to an earlier attempt or an
+'' earlier write, not to this one.
 ''
 '' @returns result_code - Outcome code
 '' @returns r1_resp - CMD24 R1 response byte
@@ -4397,6 +4512,30 @@ PUB getCRCRetryCount() : count
 '' @returns count - Total CRC retry attempts across all sector reads
 
   count := diag_crc_retries
+
+PUB getWriteCRCRetryCount() : count
+'' Get count of single-block WRITE re-sends -- how many times writeSector() sent a write
+'' again because the card refused it on a CRC: either the block's data-response token
+'' was the CRC-error token ($0B), or the CMD24 itself was refused on its CRC-7 (R1 bit 3).
+''
+'' The write-side twin of getCRCRetryCount(), and like it ONE count for both kinds: each
+'' is a wire error the driver recovered by sending again. A $0B is a block that arrived
+'' corrupted and that, with the card's CRC checking off, would have been STORED silently;
+'' a refused CMD24 is a command whose argument -- the sector address -- arrived damaged,
+'' which with checking off would have been a valid write to the WRONG sector. Both can
+'' only happen while that checking is on (commandCRCChecking() = TRUE), which mount()
+'' arranges for every card that proves it enforces -- see setCommandCRCChecking().
+''
+'' Counted once per writeSector() call, after its attempts are over, never inside the
+'' timed transfer. A write refused on every attempt adds MAX_WRITE_CRC_RETRIES - 1 here
+'' and returns E_WRITE_REJECTED. A refusal after which the card stays busy is not re-sent
+'' and adds nothing for that attempt. Multi-block writes (writeSectorsRaw) are not retried
+'' and are not counted here: a mid-stream $0B there ends the transfer with E_CRC_ERROR
+'' and an exact count of the blocks that landed.
+''
+'' @returns count - Write re-sends since the driver image loaded (never reset)
+
+  count := diag_write_crc_retries
 
 PUB getRxTimeoutCount() : count
 '' Get count of smart-pin receive timeouts - how many byte or long transfers gave up
@@ -5004,19 +5143,38 @@ PUB setTestForceReadError(count)
 
   test_force_read_crc_error := count
 
-PUB setTestForceWriteError(enabled)
-'' Arm one-shot CRC error injection for the next write. The next writeSector()
-'' will send a corrupted CRC, causing the card to reject the data.
+PUB setTestForceWriteError(count)
+'' Arm CRC corruption for the next COUNT single-block write ATTEMPTS: each one sends
+'' its block with the CRC-16 inverted, so a genuinely wrong CRC goes out on the wire
+'' and the data-response token is the CARD's own verdict.
 ''
-'' This hook is untargeted - it corrupts the next write of ANY sector - and it
-'' depends on the card choosing to reject a bad CRC, so it does nothing on a
-'' CW_NO_DATA_CRC card (which is sent idle filler in the CRC slot). Use
-'' setTestFailSector() or setTestFailWriteAfter() for a failure that is both
-'' named and card-independent.
+'' WHAT THE CARD DOES WITH IT DEPENDS ON ITS CRC CHECKING, and both answers were
+'' measured on 2026-10-05 (RED Lexar $3354_9024, SD_RT_crc_validation_tests test 4):
+''   checking OFF -> token $05, status 0, and the card STORES the corrupt-CRC block
+''   checking ON  -> token $0B and the card DISCARDS the block, which makes
+''                   writeSector() re-send it
+'' Checking is ON after mount() on any card that proved it enforces it (see
+'' setCommandCRCChecking()), so on such a card:
+''   count = 1                     -> the first attempt is refused, the re-send lands:
+''                                    status 0, getWriteCRCRetryCount() up by 1
+''   count = MAX_WRITE_CRC_RETRIES -> every attempt is refused: E_WRITE_REJECTED,
+''                                    getWriteDiag() code 3 / token $0B, the sector
+''                                    keeps its old content, and the retry count rises
+''                                    by MAX_WRITE_CRC_RETRIES - 1
+'' A re-send is an attempt, so it consumes the count. getTestErrorCount() rises once
+'' per corrupted attempt.
 ''
-'' @param enabled - Non-zero arms, zero disarms
+'' This hook is untargeted - it corrupts the next write of ANY sector - and the
+'' multi-block path (writeSectors) does not consult it. On a CW_NO_DATA_CRC card the
+'' CRC slot is overwritten with $FFFF filler AFTER the hook (and checking is left OFF
+'' there), so the wire never carries the inverted CRC: the hook still counts, but the
+'' card measures the filler. Use setTestFailSector() or setTestFailWriteAfter() for a
+'' failure that is both named and card-independent.
+''
+'' @param count - Number of write attempts whose CRC is corrupted (0 disarms; a
+''                negative value -- TRUE -- arms one, as the old on/off form did)
 
-  test_force_write_crc_error := (enabled <> 0) ? 1 : 0
+  test_force_write_crc_error := (count < 0) ? 1 : (count <# 255)
 
 PUB getTestErrorCount() : count
 '' Get count of injected test errors triggered since last clear.
@@ -5051,7 +5209,11 @@ PUB setTestFailSector(sector, mode)
 '' A read failure runs the real CRC retry loop, bumps the same CRC diagnostic
 '' counters, invalidates the same cache entry and returns E_CRC_ERROR. A write
 '' failure returns E_WRITE_REJECTED with the same cache invalidation and the
-'' same write-diagnostic code (3) as a card that rejected the data block.
+'' same write-diagnostic code (3) as a card that rejected the data block on EVERY
+'' attempt: it fires before CMD24 and outside writeSector()'s CRC retry, so it
+'' models a rejection the retry could not recover -- one-shot or sticky alike --
+'' and never moves getWriteCRCRetryCount(). A single wire error that a re-send
+'' recovers is setTestForceWriteError(1)'s job.
 ''
 '' Two properties are worth knowing before writing a test against this:
 ''  - A read failure fires only on a cache MISS. That is faithful: a genuine
@@ -5129,9 +5291,17 @@ PUB setTestForceDataResponse(token)
 '' the rig without this.
 ''
 '' *** WHAT IT CANNOT REPRODUCE, AND IT MATTERS FOR READING A RESULT. *** The card
-'' really did accept the block, so it is NOT programming, and the busy period a real
-'' rejection would leave behind does not exist here. This proves the driver takes the
-'' arm; it cannot prove what the arm does to a card that is genuinely busy.
+'' really did accept the block, so it IS programming it and STORES it: the busy period
+'' that follows is an accepted block's, not the one a genuine rejection would leave, and
+'' the sector holds the new data even though the driver was told it was refused. This
+'' proves the driver takes the arm; it cannot prove what the arm does to a card that
+'' genuinely refused the block.
+''
+'' A FORGED $0B IS RETRIED like a real one: writeSector() re-sends the block, the
+'' re-send's token is not forged (one-shot), and the write returns 0 with
+'' getWriteCRCRetryCount() up by 1. $0D and the unknown tokens are not retried and
+'' still return their codes. (The multi-block path does not retry -- see
+'' setTestForceDataResponseAfter().)
 ''
 '' One-shot: the next data response only.
 ''
@@ -5160,7 +5330,10 @@ PUB setTestForceDataResponseAfter(token, blockIndex)
 '' and then count the block anyway. writeSectors is correct today -- it quits before
 '' sectors_written++ -- but that correctness has only ever been read, never run.
 ''
-'' One-shot: the arming is consumed by the block it rejects.
+'' One-shot: the arming is consumed by the block it rejects. writeSectors() does not
+'' retry a rejected block -- $0B included -- so a forged rejection here ends the
+'' transfer exactly as before: the $FD stop, the exact count of blocks accepted before
+'' it, and E_CRC_ERROR ($0B) or E_WRITE_REJECTED ($0D).
 ''
 '' @param token - Data-response token to report ($0B CRC error, $0D write error, ...)
 '' @param blockIndex - 1-based block within the transfer to reject; 1 is the next response
@@ -5238,7 +5411,10 @@ PUB setTestForceR1(cmdIndex, r1Value, count)
 '' block -- measured as a corrupted scratch sector on 2026-08-29.
 ''
 '' The count is what selects the behaviour under test: 1 leaves a retry able to
-'' succeed, MAX_READ_CRC_RETRIES makes every attempt fail so exhaustion is reached.
+'' succeed, and the path's attempt bound makes every attempt fail so exhaustion is
+'' reached -- MAX_READ_CRC_RETRIES for CMD17, MAX_WRITE_CRC_RETRIES for CMD24 (which
+'' writeSector() re-sends on R1 bit 3 since 2026-10-05, so a count of 1 on CMD24 with
+'' $08 is now RECOVERED, returns 0 and adds one to getWriteCRCRetryCount()).
 ''
 '' *** MEANINGFUL FOR CMD8 AND CMD58, and it is the only way to reach their collapsed-
 '' response arms.*** Substitute an R1 carrying R1_CRC_ERROR or R1_ILLEGAL_CMD and the reply
@@ -10968,7 +11144,7 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
   fat_sec_in_buf := -1
   card_warning_flags := CW_NONE
   cmd23_supported := FALSE
-  cmd_crc_on := FALSE                                                           ' the SPI interface powers up in CRC OFF mode (spec 7.2.2); a new card is not asked for more
+  cmd_crc_on := FALSE                                                           ' the SPI interface powers up in CRC OFF mode (spec 7.2.2); the probe and enableCrcByDefault() below decide what this card ends at
   cmd_crc_probe := CRCP_NOT_RUN
   hcs := 0
   ocr_value := 0
@@ -11442,8 +11618,8 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
     ' STEP 10.5: Probe whether the card CHECKS the CRC-7 we send on every command.
     ' Grouped with the CMD13/CMD23 probes above because all three ask a command a
     ' question and read R1; the data-block probes below start moving sectors. It ends
-    ' by turning checking back off, which is also the only place this driver
-    ' establishes a KNOWN command-CRC state on a card that may have inherited one.
+    ' by turning checking back off, which establishes a KNOWN state on a card that may
+    ' have inherited one -- step 13 then decides whether this card ends with it on.
     probeCommandCrc()
 
     ' STEP 11: Probe data-block CRC behavior. Some cards (older SDSC and
@@ -11459,6 +11635,14 @@ PRI initCard() : bSuccess | timeout, resp, card_version, acmd41_arg, got_respons
     ' clean-read ceiling at init time. No-op for cards without CW_NO_DATA_CRC.
     ' See DOCs/Analysis/COUNTERFEIT-ASDFG-SDSC-INVESTIGATION.md
     probeSpiCeiling()
+
+    ' STEP 13: Leave the card's CRC checking ON -- commands AND write data -- on a card
+    ' that proved it enforces, and OFF on every other card. LAST, because the rule needs
+    ' two findings that only now both exist: CC_CRC_SUPPORTED (step 10.5) and
+    ' CW_NO_DATA_CRC (step 11). Ruling by Stephen, 2026-10-05 -- see
+    ' setCommandCRCChecking() for the rule, the measurement behind it, and why it is not
+    ' sent before ACMD41.
+    enableCrcByDefault()
 
     DEBUG[CH_INIT]("    [initCard] === INIT SUCCESS ===")
 
@@ -12463,7 +12647,7 @@ PRI invalidateCacheRange(first_sector, last_sector) | idx
     if h_buf_sector[idx] >= first_sector AND h_buf_sector[idx] <= last_sector AND NOT (h_flags[idx] & HF_DIRTY)
       h_buf_sector[idx] := -1
 
-PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, clk_count, xfrq, tx_pad, xfi_wait, xfi_late, resp, p_cache, inject_fail, post_status
+PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, clk_count, xfrq, tx_pad, xfi_wait, xfi_late, resp, p_cache, inject_fail, post_status, attempt, busy_status
 ' Write buffer into a sector using P2 streamer - hardware DMA for bulk 512-byte transfer.
 ' Reference: flash_loader.spin2 pattern for SPI writes
 '
@@ -12475,6 +12659,13 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 ' 5. Wait for data-response token ($x5 = accepted)
 ' 6. Wait for MISO to go HIGH ($FF = programming complete)
 ' CRITICAL: CS must stay LOW and clocking must continue during entire busy period!
+' A block answered with the CRC-error token ($0B), or a CMD24 refused on its own CRC-7
+' (R1 bit 3), is re-sent from step 1 once the card is idle again, up to
+' MAX_WRITE_CRC_RETRIES attempts in all -- see the retry loop.
+'
+' *** THE LOCAL LIST ORDER IS LOAD-BEARING. *** Inline PASM reaches only a method's first
+' 16 longs (parameters, result, locals). Every name the ORG blocks touch sits inside
+' them; attempt and busy_status are Spin2-only and go LAST, past the sixteenth.
 '
 ' @param sector - Sector number to write
 ' @param buf_type - Buffer type: BUF_DIR, BUF_FAT, or BUF_DATA
@@ -12490,6 +12681,8 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 ' @local inject_fail - Targeted fault injection armed for this write (test hooks only)
 ' @local tx_pad - WAITX phase pad between SCK reset and XINIT (from tx_align_delay)
 ' @local post_status - CMD13 result after a rejected block (recorded, never returned)
+' @local attempt - Write attempt number, 1..MAX_WRITE_CRC_RETRIES (CRC retry loop)
+' @local busy_status - waitBusyComplete() result after a rejected block; a re-send needs SUCCESS
 
 #ifdef SD_INCLUDE_MAILBOX_CHECK
   ' PHASE, at ENTRY: before the metadata floor and before any pin is touched.
@@ -12585,11 +12778,14 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 #ifdef SD_INCLUDE_TEST_HOOKS
   ' TEST HOOK: targeted write failure. Reported here, after cache invalidation
   ' and before CMD24, so the driver-visible outcome matches a card that rejected
-  ' the data block: nothing committed, every cache holding this sector already
-  ' invalidated above, E_WRITE_REJECTED returned with write-diagnostic code 3.
+  ' the data block on EVERY attempt: nothing committed, every cache holding this
+  ' sector already invalidated above, E_WRITE_REJECTED returned with write-diagnostic
+  ' code 3. It sits OUTSIDE the CRC retry loop below on purpose -- it models the
+  ' rejection the retry could not recover, which is what a filesystem caller sees.
   ' Short-circuiting rather than corrupting the CRC makes the failure independent
-  ' of whether a given card enforces write CRC - a CW_NO_DATA_CRC card is sent
-  ' idle filler in the CRC slot and would never reject.
+  ' of the card: a card with CRC checking off (every card the mount default leaves
+  ' off, CW_NO_DATA_CRC cards included) STORES a block with a corrupt CRC, and one
+  ' with checking on gets the block re-sent and stored.
   test_write_call_count++                                                       '  count every write, armed or not
   inject_fail := test_fail_write_after > 0 AND test_write_call_count == test_fail_write_after
   if inject_fail
@@ -12605,382 +12801,450 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
     return E_WRITE_REJECTED
 #endif
 
-  resp := cmd(CMD24, sector << hcs)
+  ' *** WRITE CRC RETRY LOOP -- the mirror of readSector's read retry. *** Ruling by
+  ' Stephen, 2026-10-05. With the card's CRC checking ON (the default on every card that
+  ' proves it enforces it -- see setCommandCRCChecking()), a block that arrives with a bit
+  ' flipped on the wire is answered with the CRC-error token ($0B) and DISCARDED, measured
+  ' on the RED Lexar: the sector keeps its old content, so sending the same block again
+  ' is safe and is the recovery. The same checking makes the card refuse a CMD24 whose
+  ' own CRC-7 arrived damaged (R1 bit 3), and that is re-sent too: the card never
+  ' executed it, so a second CMD24 is all the recovery needs -- the mirror of
+  ' readSector's CMD17 arm. Those are the ONLY two CRC events, and the only retries. A
+  ' write error ($0D) is the card reporting a fault of its own, an unknown token is not
+  ' understood, a fatal R1 is deterministic, and a CMD24 that never answered left the
+  ' card's state unknown -- none of those is re-sent. A $0B re-send follows the busy
+  ' wait the rejection branch already performs; a refused-CMD24 re-send follows the
+  ' deselect and recovery clocks, as readSector's does. Either way the card is idle
+  ' before it is addressed again.
+  '
+  ' Every path through an attempt ends in `quit` except the two `next`s below, each taken
+  ' only while attempts remain. So `attempt` on exit is exactly the number of attempts
+  ' made, and the HEALTH counter after the loop derives the re-sends from it -- both
+  ' kinds, as readSector's diag_crc_retries counts both of its kinds.
+  repeat attempt from 1 TO MAX_WRITE_CRC_RETRIES
+    status := SUCCESS                                                           ' each attempt is judged on its own
+    resp := cmd(CMD24, sector << hcs)
 #ifdef SD_INCLUDE_HEALTH
-  diag_write_r1 := resp                                                         ' Capture CMD24 R1 response
+    diag_write_r1 := resp                                                       ' Capture CMD24 R1 response
 #endif
-  if cmd_r1_ms < 0                                                         ' cmd() returns 0 on R1 timeout, byte-identical to a valid R1=$00 clean
-    DEBUG[CH_SECTOR]("  [writeSector] CMD24 R1 NEVER ARRIVED (cmd() timed out)")
+    if cmd_r1_ms < 0                                                            ' cmd() returns 0 on R1 timeout, byte-identical to a valid R1=$00 clean
+      DEBUG[CH_SECTOR]("  [writeSector] CMD24 R1 NEVER ARRIVED (cmd() timed out)")
 #ifdef SD_INCLUDE_HEALTH
-    diag_write_result := 8                                                      ' 8 = R1 timeout (not the same as R1-with-fatal-bits)
+      diag_write_result := 8                                                    ' 8 = R1 timeout (not the same as R1-with-fatal-bits)
 #endif
-    pinh(cs)
-    status := E_TIMEOUT
-  elseif resp & R1_FATAL_MASK                                                   ' Fatal R1 bits: illegal cmd ($04), address err ($20), parameter err ($40)
-    DEBUG[CH_SECTOR]("  [writeSector] CMD24 FATAL, R1=", uhex_byte_(resp))
+      pinh(cs)
+      status := E_TIMEOUT
+    elseif resp & R1_FATAL_MASK                                                 ' Fatal R1 bits: illegal cmd ($04), address err ($20), parameter err ($40)
+      DEBUG[CH_SECTOR]("  [writeSector] CMD24 FATAL, R1=", uhex_byte_(resp))
 #ifdef SD_INCLUDE_HEALTH
-    diag_write_result := 1                                                      ' 1 = CMD24 fatal-R1
+      diag_write_result := 1                                                    ' 1 = CMD24 fatal-R1
 #endif
-    pinh(cs)
-    status := E_IO_ERROR
-  elseif resp & R1_CRC_ERROR                                                    ' Bit 3: the card REFUSED this CMD24 on its CRC-7 and did not execute it
-    ' *** A REFUSED COMMAND MEANS THE CARD IS NOT LISTENING. *** This used to fall
-    ' through to the stale-bit log below and then send a start token and 512 bytes to
-    ' a card that never entered receive-data state, and report SUCCESS afterwards.
-    ' Spec 7.2.2: the card always responds and the response indicates acceptance or
-    ' rejection, with a failed command CRC among the rejections; 7.3.2.1: the bit
-    ' reports the CRC check of the LAST command, so it is this frame and not a
-    ' leftover. E_WRITE_REJECTED because that is exactly what happened -- the card
-    ' rejected the write -- and callers already handle it.
-    DEBUG[CH_SECTOR]("  [writeSector] CMD24 REFUSED on command CRC, R1=", uhex_byte_(resp), " - no data sent")
+      pinh(cs)
+      status := E_IO_ERROR
+    elseif resp & R1_CRC_ERROR                                                  ' Bit 3: the card REFUSED this CMD24 on its CRC-7 and did not execute it
+      ' *** A REFUSED COMMAND MEANS THE CARD IS NOT LISTENING. *** This used to fall
+      ' through to the stale-bit log below and then send a start token and 512 bytes to
+      ' a card that never entered receive-data state, and report SUCCESS afterwards.
+      ' Spec 7.2.2: the card always responds and the response indicates acceptance or
+      ' rejection, with a failed command CRC among the rejections; 7.3.2.1: the bit
+      ' reports the CRC check of the LAST command, so it is this frame and not a
+      ' leftover. E_WRITE_REJECTED because that is exactly what happened -- the card
+      ' rejected the write -- and callers already handle it.
+      '
+      ' *** RE-SENT, LIKE readSector's CMD17 REFUSAL (2026-10-05, TD-011). *** A command-
+      ' CRC refusal is a WIRE event: the frame was damaged in transit and the card did
+      ' nothing with it. Deselect, give the card its recovery clocks, and send CMD24
+      ' again while attempts remain; E_WRITE_REJECTED stands only once they are spent.
+      ' It is reachable on real silicon only while the card's CRC checking is on.
 #ifdef SD_INCLUDE_HEALTH
-    diag_write_result := 9                                                      ' 9 = CMD24 refused on its command CRC (card never entered receive-data state)
+      diag_write_result := 9                                                    ' 9 = CMD24 refused on its command CRC (card never entered receive-data state)
 #endif
-    pinh(cs)
-    status := E_WRITE_REJECTED
-  else
-    if resp & R1_STALE_MASK                                                     ' Stale R1 bits: idle ($01), erase reset ($02), erase seq ($10). Bit 3 cannot reach here -- it is a refusal, and is taken above
-      DEBUG[CH_SECTOR]("  [writeSector] CMD24 warning: R1=", uhex_byte_(resp), " (stale bits, proceeding)")
-    sp_transfer_8($FE)                                                          ' Data start token
+      pinh(cs)
+      sp_transfer_8($FF)                                                        ' 8 NCS recovery clocks (CS HIGH, SD spec) -- as readSector's CMD17 arm
+      status := E_WRITE_REJECTED
+      if attempt < MAX_WRITE_CRC_RETRIES
+        DEBUG[CH_SECTOR]("  [writeSector] CMD24 REFUSED on command CRC attempt ", udec_(attempt), "/", udec_(MAX_WRITE_CRC_RETRIES), " R1=", uhex_byte_(resp), " - re-sending")
+        next
+      DEBUG[CH_SECTOR]("  [writeSector] CMD24 REFUSED on command CRC after ", udec_(MAX_WRITE_CRC_RETRIES), " attempts, R1=", uhex_byte_(resp), " - no data sent")
+    else
+      if resp & R1_STALE_MASK                                                   ' Stale R1 bits: idle ($01), erase reset ($02), erase seq ($10). Bit 3 cannot reach here -- it is a refusal, and is taken above
+        DEBUG[CH_SECTOR]("  [writeSector] CMD24 warning: R1=", uhex_byte_(resp), " (stale bits, proceeding)")
+      sp_transfer_8($FE)                                                        ' Data start token
 
-    ' STREAMER BULK TRANSFER: Send 512 bytes from hub buffer to MOSI
-    ' Pattern: SETXFRQ -> RDFAST -> DIRL/DRVL(SCK) -> WAITX -> XINIT -> WYPIN(clk) -> WAITXFI
-    ' Mode word format: base_mode | (pin << 17) | bit_count
-    ' For 512 bytes: 512 * 8 = 4096 bits = $1000
-    stream_mode := STREAM_TX_BASE | (_mosi << 17) | (SECTOR_SIZE * 8)           ' TX mode + MOSI pin + bit count
-    clk_count := SECTOR_SIZE * 8 * 2                                            ' 8192 clock transitions
+      ' STREAMER BULK TRANSFER: Send 512 bytes from hub buffer to MOSI
+      ' Pattern: SETXFRQ -> RDFAST -> DIRL/DRVL(SCK) -> WAITX -> XINIT -> WYPIN(clk) -> WAITXFI
+      ' Mode word format: base_mode | (pin << 17) | bit_count
+      ' For 512 bytes: 512 * 8 = 4096 bits = $1000
+      stream_mode := STREAM_TX_BASE | (_mosi << 17) | (SECTOR_SIZE * 8)         ' TX mode + MOSI pin + bit count
+      clk_count := SECTOR_SIZE * 8 * 2                                          ' 8192 clock transitions
 #ifdef SD_INCLUDE_TEST_HOOKS
-    if test_force_short_clock > 0
-      clk_count -= test_force_short_clock                                       '  withhold SCK edges: the streamer still finishes on its NCO, the card receives fewer data bits than were driven, and the CRC after it arrives misaligned
-      test_force_short_clock := 0                                               '  one-shot
+      if test_force_short_clock > 0
+        clk_count -= test_force_short_clock                                     '  withhold SCK edges: the streamer still finishes on its NCO, the card receives fewer data bits than were driven, and the CRC after it arrives misaligned
+        test_force_short_clock := 0                                             '  one-shot: a re-send is clocked in full
 #endif
-    tx_pad := effectiveTxAlignDelay()                                           '  hp-aware; floor 2 applied inside
+      tx_pad := effectiveTxAlignDelay()                                         '  hp-aware; floor 2 applied inside
 
-    ' Calculate streamer NCO frequency to match SPI clock
-    ' Same formula as readSector: one bit per full clock period
-    xfrq := $4000_0000 / spi_period                                             ' One output per full clock period
-    if ($4000_0000 // spi_period) == 0                                          ' Exact division (power-of-2 hp)?
-      xfrq -= 1                                                                 ' Ensure 1-cycle late rollover like truncated values
+      ' Calculate streamer NCO frequency to match SPI clock
+      ' Same formula as readSector: one bit per full clock period
+      xfrq := $4000_0000 / spi_period                                           ' One output per full clock period
+      if ($4000_0000 // spi_period) == 0                                        ' Exact division (power-of-2 hp)?
+        xfrq -= 1                                                               ' Ensure 1-cycle late rollover like truncated values
 
-    pinclear(_mosi)                                                             ' Clear smart pin mode (WRPIN=0, DIR=0)
-    pinl(_mosi)                                                                 ' Drive pin low (DIR=1, output mode)
+      pinclear(_mosi)                                                           ' Clear smart pin mode (WRPIN=0, DIR=0)
+      pinl(_mosi)                                                               ' Drive pin low (DIR=1, output mode)
 
-    ' *** MISO LEAVES SMART-PIN MODE FOR THE BURST TOO -- the mirror image of the read
-    ' path's MOSI. *** SCK clocks every sync-serial pin whose B-input it drives, and MISO's
-    ' P_SYNC_RX takes its clock from SCK (initSPIPins). Left in that mode, its receiver
-    ' counts every SCK edge of this burst, and a burst whose SCK count is not a multiple of
-    ' 8 cycles leaves it part-way through a word -- so the data-response token, the busy
-    ' bytes and every later reply would be read misframed by the leftover bits (task 209).
-    ' sp_transfer_8 re-arms it with WXPIN/AKPIN/DIRH, which is not a reset. With the mode
-    ' cleared there is nothing to clock, and the host reads nothing while it sends a data
-    ' block, so the pin is left a floating input.
-    pinclear(miso)                                                              ' Clear smart pin mode (WRPIN=0, DIR=0): a floating input
+      ' *** MISO LEAVES SMART-PIN MODE FOR THE BURST TOO -- the mirror image of the read
+      ' path's MOSI. *** SCK clocks every sync-serial pin whose B-input it drives, and MISO's
+      ' P_SYNC_RX takes its clock from SCK (initSPIPins). Left in that mode, its receiver
+      ' counts every SCK edge of this burst, and a burst whose SCK count is not a multiple of
+      ' 8 cycles leaves it part-way through a word -- so the data-response token, the busy
+      ' bytes and every later reply would be read misframed by the leftover bits (task 209).
+      ' sp_transfer_8 re-arms it with WXPIN/AKPIN/DIRH, which is not a reset. With the mode
+      ' cleared there is nothing to clock, and the host reads nothing while it sends a data
+      ' block, so the pin is left a floating input.
+      pinclear(miso)                                                            ' Clear smart pin mode (WRPIN=0, DIR=0): a floating input
 
-    ' Streamer TX with LAYOUT-INVARIANT clock alignment (2026-08-12):
-    '   1. SETXFRQ and RDFAST execute BEFORE the SCK reset. RDFAST's blocking
-    '      FIFO fill is documented at 10-17 sysclks (p2kbPasm2Rdfast) -- an
-    '      8-value spread it does not pin to a single cause. Whatever drives
-    '      it, it is NOT a fixed instruction count, and pre-fix it sat between
-    '      DRVL and XINIT, so the MOSI-bitstream-to-SCK phase was not a
-    '      compile-time constant. Losing phases stored every sector shifted
-    '      one bit late at the card, silently (SPI-mode write CRC is not
-    '      enforced -- CMD59 is never sent, so dresp=$05 proves framing only).
-    '      DO NOT re-narrow this to "egg-beater slot wait for p_buf's address
-    '      slice." That attribution was asserted here through 2026-08-12 and
-    '      is NOT established: p2kbArchP2ArchitectureMentalModel states the
-    '      hub slot wait as "depending on when the COG's slot arrives" -- a
-    '      property of issue time, not of the address requested. The fix does
-    '      not depend on which it is; the correctness argument is only that a
-    '      variable-latency instruction must not sit inside the phase window.
-    '   2. dirl/drvl on SCK resets the P_TRANSITION base-period counter
-    '      (DIR=0 resets counter, output, Y without clearing WRPIN/WXPIN
-    '       config; drvl sets DIR=1 with OUT=0, enabled and ready)
-    '   3. From DRVL on, every op is a fixed-2-clock cog op: WAITX tx_pad,
-    '      XINIT at a compile-time-constant offset, WYPIN 2 clocks later.
-    '      SCK edges land on the base-period grid anchored at DIR-rise
-    '      (p2kbArchSmartPin00101TransitionOutput), so data-vs-clock phase is
-    '      now a build-independent constant, tuned once via tx_align_delay.
-    ' History: RDFAST sat inside this window in EVERY release from v0.9.3 through
-    ' v1.6.1 (verified by walking the tags). v1.5.2 additionally removed the WAITX
-    ' that had sat between XINIT and WYPIN, which moved the phase but did not
-    ' introduce the window problem. The fault was observed ONCE, at a41c839, and
-    ' confirmed at the card by reading the affected sectors back with a known-good
-    ' build (SD_stored_shift_probe: 495/495 bytes shifted, three patterns).
-    ' WHAT SELECTS THE FAILING PHASE IS NOT IDENTIFIED. Do not write "layout" here
-    ' as though it were the cause -- that attribution was withdrawn 2026-08-13, and
-    ' no released build has ever been shown to produce the fault.
-    ' DIAGNOSTIC ORDER B (2026-08-25) -- WYPIN EARLY, mirroring the READ path.
-    '
-    ' *** WHY THIS EXISTS. *** The read path's own comment states the rule it was fixed to
-    ' satisfy in Phase 1.5: "WYPIN must execute before the first base-period boundary after
-    ' DIR-rise on _sck, otherwise the first SCK transition slips by a full half-period when
-    ' hp <= 6." The WRITE path below does NOT satisfy that rule -- WAITX tx_pad sits between
-    ' DIR-rise and WYPIN, so WYPIN lands tx_pad+~4 sysclks late, and HOW late is a function
-    ' of the very knob we sweep. The pad therefore does two things at once: it sets streamer
-    ' phase AND it slips the clock start, and that interaction is not periodic in hp.
-    '
-    ' It predicts what bench session 43 measured, at every rung we have history for:
-    '   hp=7  pad 4 -> WYPIN at ~6 < 7  no slip  -> pad 4 has always been safe
-    '   hp=5  pad 4 -> WYPIN at ~6 > 5  SLIP     -> pad 4 "measured losing"
-    '   hp=4  pad 4 -> WYPIN at ~6 > 4  SLIP     -> pad 4 outside the measured band [27..29]
-    '
-    ' Satisfying the rule needs tx_pad + 2 < hp. At hp=4 that demands tx_pad < 2, which is
-    ' BELOW the WAITX floor of 2 -- so in the shipped order the write path cannot satisfy it
-    ' at hp=4 at all. That is a structural property, not a pad value, and it is why moving
-    ' production to pad 28 could be exactly the wrong fix.
-    '
-    ' Order B is the A/B test. Default is 0 -- SHIPPED BEHAVIOUR IS UNCHANGED.
+      ' Streamer TX with LAYOUT-INVARIANT clock alignment (2026-08-12):
+      '   1. SETXFRQ and RDFAST execute BEFORE the SCK reset. RDFAST's blocking
+      '      FIFO fill is documented at 10-17 sysclks (p2kbPasm2Rdfast) -- an
+      '      8-value spread it does not pin to a single cause. Whatever drives
+      '      it, it is NOT a fixed instruction count, and pre-fix it sat between
+      '      DRVL and XINIT, so the MOSI-bitstream-to-SCK phase was not a
+      '      compile-time constant. Losing phases stored every sector shifted
+      '      one bit late at the card, silently: CMD59 was never sent then, so
+      '      the card checked no write CRC and dresp=$05 proved framing only.
+      '      (Since 2026-10-05 a card that proves it enforces is left with CMD59
+      '      ON, and on it a shifted block is refused with $0B and re-sent --
+      '      see setCommandCRCChecking(). A card the default leaves OFF still
+      '      stores whatever arrives.)
+      '      DO NOT re-narrow this to "egg-beater slot wait for p_buf's address
+      '      slice." That attribution was asserted here through 2026-08-12 and
+      '      is NOT established: p2kbArchP2ArchitectureMentalModel states the
+      '      hub slot wait as "depending on when the COG's slot arrives" -- a
+      '      property of issue time, not of the address requested. The fix does
+      '      not depend on which it is; the correctness argument is only that a
+      '      variable-latency instruction must not sit inside the phase window.
+      '   2. dirl/drvl on SCK resets the P_TRANSITION base-period counter
+      '      (DIR=0 resets counter, output, Y without clearing WRPIN/WXPIN
+      '       config; drvl sets DIR=1 with OUT=0, enabled and ready)
+      '   3. From DRVL on, every op is a fixed-2-clock cog op: WAITX tx_pad,
+      '      XINIT at a compile-time-constant offset, WYPIN 2 clocks later.
+      '      SCK edges land on the base-period grid anchored at DIR-rise
+      '      (p2kbArchSmartPin00101TransitionOutput), so data-vs-clock phase is
+      '      now a build-independent constant, tuned once via tx_align_delay.
+      ' History: RDFAST sat inside this window in EVERY release from v0.9.3 through
+      ' v1.6.1 (verified by walking the tags). v1.5.2 additionally removed the WAITX
+      ' that had sat between XINIT and WYPIN, which moved the phase but did not
+      ' introduce the window problem. The fault was observed ONCE, at a41c839, and
+      ' confirmed at the card by reading the affected sectors back with a known-good
+      ' build (SD_stored_shift_probe: 495/495 bytes shifted, three patterns).
+      ' WHAT SELECTS THE FAILING PHASE IS NOT IDENTIFIED. Do not write "layout" here
+      ' as though it were the cause -- that attribution was withdrawn 2026-08-13, and
+      ' no released build has ever been shown to produce the fault.
+      ' DIAGNOSTIC ORDER B (2026-08-25) -- WYPIN EARLY, mirroring the READ path.
+      '
+      ' *** WHY THIS EXISTS. *** The read path's own comment states the rule it was fixed to
+      ' satisfy in Phase 1.5: "WYPIN must execute before the first base-period boundary after
+      ' DIR-rise on _sck, otherwise the first SCK transition slips by a full half-period when
+      ' hp <= 6." The WRITE path below does NOT satisfy that rule -- WAITX tx_pad sits between
+      ' DIR-rise and WYPIN, so WYPIN lands tx_pad+~4 sysclks late, and HOW late is a function
+      ' of the very knob we sweep. The pad therefore does two things at once: it sets streamer
+      ' phase AND it slips the clock start, and that interaction is not periodic in hp.
+      '
+      ' It predicts what bench session 43 measured, at every rung we have history for:
+      '   hp=7  pad 4 -> WYPIN at ~6 < 7  no slip  -> pad 4 has always been safe
+      '   hp=5  pad 4 -> WYPIN at ~6 > 5  SLIP     -> pad 4 "measured losing"
+      '   hp=4  pad 4 -> WYPIN at ~6 > 4  SLIP     -> pad 4 outside the measured band [27..29]
+      '
+      ' Satisfying the rule needs tx_pad + 2 < hp. At hp=4 that demands tx_pad < 2, which is
+      ' BELOW the WAITX floor of 2 -- so in the shipped order the write path cannot satisfy it
+      ' at hp=4 at all. That is a structural property, not a pad value, and it is why moving
+      ' production to pad 28 could be exactly the wrong fix.
+      '
+      ' Order B is the A/B test. Default is 0 -- SHIPPED BEHAVIOUR IS UNCHANGED.
 #ifdef SD_INCLUDE_INSTRUMENT
       ' The bounded-WAITXFI pair: cleared before every burst so a timeout can never be
       ' inherited from an earlier one, and the limit is passed in as a register because
       ' inline PASM cannot reach a CON directly.
       xfi_late := 0
-    if tx_wypin_early
-      ORG
-              SETXFRQ   xfrq                            ' Before DIR-rise
-              RDFAST    #0, p_buf                       ' Variable-latency op, outside the window
-              FLTL      _sck                            ' Reset SCK smart pin (as the read path does)
-              DIRH      _sck                            ' DIR=1 -- base period counter starts
-              WYPIN     clk_count, _sck                 ' Y written 2 sysclks after DIR-rise -- WITHIN first hp
-              WAITX     tx_pad                          ' Phase pad now AFTER the clock is armed
-              XINIT     stream_mode, #0                 ' Start streamer
-              '  *** BOUNDED. WAITXFI HAS NO TIMEOUT. ***
-              '  CORRECTED 2026-09-05: this comment used to end its first line with "AND THIS IS THE
-              '  ONLY UNBOUNDED WAIT IN THE DRIVER". THAT WAS FALSE, and the error was structural
-              '  rather than careless. The list below is a list of SPIN2 waits, and it is accurate --
-              '  every one of them is bounded and returns a code. What it never examined was the PASM
-              '  PRIMITIVE THEY ALL SIT ON: sp_transfer_8 and sp_transfer_32 spun on `TESTP _miso /
-              '  if_nz JMP` with no counter, on every byte of every command. Both are bounded now
-              '  (RX_POLL_LIMIT), and crossing 11 measured why it mattered -- a mount wedged where
-              '  the streamer had not yet run, so WAITXFI could not have been the site.
-              '  Measured 2026-09-04 (bench ROUND 60/61, n=2): a caller sat in WAITATN on CMD_MOUNT for
-              '  600 s, twice, byte-for-byte the same -- worker cog launched, stack guard intact, zero
-              '  corruption, a healthy reporter throughout. The SOFTWARE waits on that path are bounded
-              '  and return a code (cmd() R1, ACMD41, the start-token wait, the CRC retries,
-              '  waitWriteBusy, the bit-banged REP). WAITXFI was neither, so if the SCK smart pin does
-              '  not deliver every transition WYPIN was told to produce -- or the streamer's count and
-              '  the pin's disagree by one -- the cog parks here forever, never writes pb_status and
-              '  never issues COGATN. A public mount() then halts its caller permanently.
-              '
-              '  POLLXFI is 2 clocks and clears the flag it reports, so a poll loop loses nothing a
-              '  WAITXFI would have seen. THE TEARDOWN MATTERS AS MUCH AS THE BOUND: a half-run
-              '  streamer left in place would corrupt the NEXT transfer, so XSTOP aborts it and DIRL
-              '  stops and resets the clock pin before the caller is told.
-              MOV       xfi_wait, ##XFI_POLL_LIMIT
-      .xfiwC  POLLXFI                         wc  '  C = streamer finished
-        if_c    JMP       #.xfidC
-              DJNZ      xfi_wait, #.xfiwC                '  bounded by COUNT: no GETCT, no wrap, no CT resource
-              XSTOP                                         '  abort the streamer -- never leave it half-run
-              DIRL      _sck                                '  stop and RESET the clock smart pin
-              DRVL      _sck                                '  ...and RE-ENABLE it, Y=0: the byte transfers that follow issue only WYPIN and never set SCK's DIR
-              MOV       xfi_late, #1                        '  read by Spin2 below
-      .xfidC
-      END
-    else
-      ' *** TWIN COPY -- KEEP IDENTICAL TO THE #else BLOCK BELOW. ***
-      ' The shipped order appears twice because the production build must compile it with
-      ' no enclosing `if`. Hoisting it into a PRI is NOT an option: that would change cog
-      ' register allocation inside the phase window. Editing one copy and not the other
-      ' makes the instrumented and production builds diverge on the shipped path itself,
-      ' which is the one difference no test here would catch.
-      ' The duplication is temporary -- when B1 retires the losing arm, the `if` and this
-      ' copy go together and the #else block becomes the only one.
-      ORG
-              SETXFRQ   xfrq                            ' Set streamer bit rate (before SCK reset)
-              RDFAST    #0, p_buf                       ' Prime FIFO -- variable-latency op lands HERE, outside the phase window
-              DIRL      _sck                            ' Reset SCK: counter stops, output LOW, Y=0
-              DRVL      _sck                            ' Re-enable: DIR=1 restarts base period counter fresh
-              WAITX     tx_pad                          ' Engineered phase pad (tx_align_delay, floor 2)
-              XINIT     stream_mode, #0                 ' Start streamer; NCO ramps from zero -- fixed offset from DRVL
-              WYPIN     clk_count, _sck                 ' Start clock -- fixed offset from DRVL
-              '  *** BOUNDED. WAITXFI HAS NO TIMEOUT. ***
-              '  CORRECTED 2026-09-05: this comment used to end its first line with "AND THIS IS THE
-              '  ONLY UNBOUNDED WAIT IN THE DRIVER". THAT WAS FALSE, and the error was structural
-              '  rather than careless. The list below is a list of SPIN2 waits, and it is accurate --
-              '  every one of them is bounded and returns a code. What it never examined was the PASM
-              '  PRIMITIVE THEY ALL SIT ON: sp_transfer_8 and sp_transfer_32 spun on `TESTP _miso /
-              '  if_nz JMP` with no counter, on every byte of every command. Both are bounded now
-              '  (RX_POLL_LIMIT), and crossing 11 measured why it mattered -- a mount wedged where
-              '  the streamer had not yet run, so WAITXFI could not have been the site.
-              '  Measured 2026-09-04 (bench ROUND 60/61, n=2): a caller sat in WAITATN on CMD_MOUNT for
-              '  600 s, twice, byte-for-byte the same -- worker cog launched, stack guard intact, zero
-              '  corruption, a healthy reporter throughout. The SOFTWARE waits on that path are bounded
-              '  and return a code (cmd() R1, ACMD41, the start-token wait, the CRC retries,
-              '  waitWriteBusy, the bit-banged REP). WAITXFI was neither, so if the SCK smart pin does
-              '  not deliver every transition WYPIN was told to produce -- or the streamer's count and
-              '  the pin's disagree by one -- the cog parks here forever, never writes pb_status and
-              '  never issues COGATN. A public mount() then halts its caller permanently.
-              '
-              '  POLLXFI is 2 clocks and clears the flag it reports, so a poll loop loses nothing a
-              '  WAITXFI would have seen. THE TEARDOWN MATTERS AS MUCH AS THE BOUND: a half-run
-              '  streamer left in place would corrupt the NEXT transfer, so XSTOP aborts it and DIRL
-              '  stops and resets the clock pin before the caller is told.
-              MOV       xfi_wait, ##XFI_POLL_LIMIT
-      .xfiwD  POLLXFI                         wc  '  C = streamer finished
-        if_c    JMP       #.xfidD
-              DJNZ      xfi_wait, #.xfiwD                '  bounded by COUNT: no GETCT, no wrap, no CT resource
-              XSTOP                                         '  abort the streamer -- never leave it half-run
-              DIRL      _sck                                '  stop and RESET the clock smart pin
-              DRVL      _sck                                '  ...and RE-ENABLE it, Y=0: the byte transfers that follow issue only WYPIN and never set SCK's DIR
-              MOV       xfi_late, #1                        '  read by Spin2 below
-      .xfidD
-      END
+      if tx_wypin_early
+        ORG
+                SETXFRQ   xfrq                            ' Before DIR-rise
+                RDFAST    #0, p_buf                       ' Variable-latency op, outside the window
+                FLTL      _sck                            ' Reset SCK smart pin (as the read path does)
+                DIRH      _sck                            ' DIR=1 -- base period counter starts
+                WYPIN     clk_count, _sck                 ' Y written 2 sysclks after DIR-rise -- WITHIN first hp
+                WAITX     tx_pad                          ' Phase pad now AFTER the clock is armed
+                XINIT     stream_mode, #0                 ' Start streamer
+                '  *** BOUNDED. WAITXFI HAS NO TIMEOUT. ***
+                '  CORRECTED 2026-09-05: this comment used to end its first line with "AND THIS IS THE
+                '  ONLY UNBOUNDED WAIT IN THE DRIVER". THAT WAS FALSE, and the error was structural
+                '  rather than careless. The list below is a list of SPIN2 waits, and it is accurate --
+                '  every one of them is bounded and returns a code. What it never examined was the PASM
+                '  PRIMITIVE THEY ALL SIT ON: sp_transfer_8 and sp_transfer_32 spun on `TESTP _miso /
+                '  if_nz JMP` with no counter, on every byte of every command. Both are bounded now
+                '  (RX_POLL_LIMIT), and crossing 11 measured why it mattered -- a mount wedged where
+                '  the streamer had not yet run, so WAITXFI could not have been the site.
+                '  Measured 2026-09-04 (bench ROUND 60/61, n=2): a caller sat in WAITATN on CMD_MOUNT for
+                '  600 s, twice, byte-for-byte the same -- worker cog launched, stack guard intact, zero
+                '  corruption, a healthy reporter throughout. The SOFTWARE waits on that path are bounded
+                '  and return a code (cmd() R1, ACMD41, the start-token wait, the CRC retries,
+                '  waitWriteBusy, the bit-banged REP). WAITXFI was neither, so if the SCK smart pin does
+                '  not deliver every transition WYPIN was told to produce -- or the streamer's count and
+                '  the pin's disagree by one -- the cog parks here forever, never writes pb_status and
+                '  never issues COGATN. A public mount() then halts its caller permanently.
+                '
+                '  POLLXFI is 2 clocks and clears the flag it reports, so a poll loop loses nothing a
+                '  WAITXFI would have seen. THE TEARDOWN MATTERS AS MUCH AS THE BOUND: a half-run
+                '  streamer left in place would corrupt the NEXT transfer, so XSTOP aborts it and DIRL
+                '  stops and resets the clock pin before the caller is told.
+                MOV       xfi_wait, ##XFI_POLL_LIMIT
+        .xfiwC  POLLXFI                         wc  '  C = streamer finished
+          if_c    JMP       #.xfidC
+                DJNZ      xfi_wait, #.xfiwC                '  bounded by COUNT: no GETCT, no wrap, no CT resource
+                XSTOP                                         '  abort the streamer -- never leave it half-run
+                DIRL      _sck                                '  stop and RESET the clock smart pin
+                DRVL      _sck                                '  ...and RE-ENABLE it, Y=0: the byte transfers that follow issue only WYPIN and never set SCK's DIR
+                MOV       xfi_late, #1                        '  read by Spin2 below
+        .xfidC
+        END
+      else
+        ' *** TWIN COPY -- KEEP IDENTICAL TO THE #else BLOCK BELOW. ***
+        ' The shipped order appears twice because the production build must compile it with
+        ' no enclosing `if`. Hoisting it into a PRI is NOT an option: that would change cog
+        ' register allocation inside the phase window. Editing one copy and not the other
+        ' makes the instrumented and production builds diverge on the shipped path itself,
+        ' which is the one difference no test here would catch.
+        ' The duplication is temporary -- when B1 retires the losing arm, the `if` and this
+        ' copy go together and the #else block becomes the only one.
+        ORG
+                SETXFRQ   xfrq                            ' Set streamer bit rate (before SCK reset)
+                RDFAST    #0, p_buf                       ' Prime FIFO -- variable-latency op lands HERE, outside the phase window
+                DIRL      _sck                            ' Reset SCK: counter stops, output LOW, Y=0
+                DRVL      _sck                            ' Re-enable: DIR=1 restarts base period counter fresh
+                WAITX     tx_pad                          ' Engineered phase pad (tx_align_delay, floor 2)
+                XINIT     stream_mode, #0                 ' Start streamer; NCO ramps from zero -- fixed offset from DRVL
+                WYPIN     clk_count, _sck                 ' Start clock -- fixed offset from DRVL
+                '  *** BOUNDED. WAITXFI HAS NO TIMEOUT. ***
+                '  CORRECTED 2026-09-05: this comment used to end its first line with "AND THIS IS THE
+                '  ONLY UNBOUNDED WAIT IN THE DRIVER". THAT WAS FALSE, and the error was structural
+                '  rather than careless. The list below is a list of SPIN2 waits, and it is accurate --
+                '  every one of them is bounded and returns a code. What it never examined was the PASM
+                '  PRIMITIVE THEY ALL SIT ON: sp_transfer_8 and sp_transfer_32 spun on `TESTP _miso /
+                '  if_nz JMP` with no counter, on every byte of every command. Both are bounded now
+                '  (RX_POLL_LIMIT), and crossing 11 measured why it mattered -- a mount wedged where
+                '  the streamer had not yet run, so WAITXFI could not have been the site.
+                '  Measured 2026-09-04 (bench ROUND 60/61, n=2): a caller sat in WAITATN on CMD_MOUNT for
+                '  600 s, twice, byte-for-byte the same -- worker cog launched, stack guard intact, zero
+                '  corruption, a healthy reporter throughout. The SOFTWARE waits on that path are bounded
+                '  and return a code (cmd() R1, ACMD41, the start-token wait, the CRC retries,
+                '  waitWriteBusy, the bit-banged REP). WAITXFI was neither, so if the SCK smart pin does
+                '  not deliver every transition WYPIN was told to produce -- or the streamer's count and
+                '  the pin's disagree by one -- the cog parks here forever, never writes pb_status and
+                '  never issues COGATN. A public mount() then halts its caller permanently.
+                '
+                '  POLLXFI is 2 clocks and clears the flag it reports, so a poll loop loses nothing a
+                '  WAITXFI would have seen. THE TEARDOWN MATTERS AS MUCH AS THE BOUND: a half-run
+                '  streamer left in place would corrupt the NEXT transfer, so XSTOP aborts it and DIRL
+                '  stops and resets the clock pin before the caller is told.
+                MOV       xfi_wait, ##XFI_POLL_LIMIT
+        .xfiwD  POLLXFI                         wc  '  C = streamer finished
+          if_c    JMP       #.xfidD
+                DJNZ      xfi_wait, #.xfiwD                '  bounded by COUNT: no GETCT, no wrap, no CT resource
+                XSTOP                                         '  abort the streamer -- never leave it half-run
+                DIRL      _sck                                '  stop and RESET the clock smart pin
+                DRVL      _sck                                '  ...and RE-ENABLE it, Y=0: the byte transfers that follow issue only WYPIN and never set SCK's DIR
+                MOV       xfi_late, #1                        '  read by Spin2 below
+        .xfidD
+        END
 #else
-    ' *** TWIN COPY -- KEEP IDENTICAL TO THE `else` BLOCK ABOVE. *** See the note there.
-    ORG
-              SETXFRQ   xfrq                            ' Set streamer bit rate (before SCK reset)
-              RDFAST    #0, p_buf                       ' Prime FIFO -- variable-latency op lands HERE, outside the phase window
-              DIRL      _sck                            ' Reset SCK: counter stops, output LOW, Y=0
-              DRVL      _sck                            ' Re-enable: DIR=1 restarts base period counter fresh
-              WAITX     tx_pad                          ' Engineered phase pad (tx_align_delay, floor 2)
-              XINIT     stream_mode, #0                 ' Start streamer; NCO ramps from zero -- fixed offset from DRVL
-              WYPIN     clk_count, _sck                 ' Start clock -- fixed offset from DRVL
-              '  *** BOUNDED -- see the twin block above; WAITXFI has no timeout. ***
-              MOV       xfi_wait, ##XFI_POLL_LIMIT
-      .xfiwE  POLLXFI                         wc  '  C = streamer finished
-        if_c    JMP       #.xfidE
-              DJNZ      xfi_wait, #.xfiwE                '  bounded by COUNT: no GETCT, no wrap, no CT resource
-              XSTOP                                         '  abort the streamer -- never leave it half-run
-              DIRL      _sck                                '  stop and RESET the clock smart pin
-              DRVL      _sck                                '  ...and RE-ENABLE it, Y=0: the byte transfers that follow issue only WYPIN and never set SCK's DIR
-              MOV       xfi_late, #1                        '  read by Spin2 below
-      .xfidE
-    END
+      ' *** TWIN COPY -- KEEP IDENTICAL TO THE `else` BLOCK ABOVE. *** See the note there.
+      ORG
+                SETXFRQ   xfrq                            ' Set streamer bit rate (before SCK reset)
+                RDFAST    #0, p_buf                       ' Prime FIFO -- variable-latency op lands HERE, outside the phase window
+                DIRL      _sck                            ' Reset SCK: counter stops, output LOW, Y=0
+                DRVL      _sck                            ' Re-enable: DIR=1 restarts base period counter fresh
+                WAITX     tx_pad                          ' Engineered phase pad (tx_align_delay, floor 2)
+                XINIT     stream_mode, #0                 ' Start streamer; NCO ramps from zero -- fixed offset from DRVL
+                WYPIN     clk_count, _sck                 ' Start clock -- fixed offset from DRVL
+                '  *** BOUNDED -- see the twin block above; WAITXFI has no timeout. ***
+                MOV       xfi_wait, ##XFI_POLL_LIMIT
+        .xfiwE  POLLXFI                         wc  '  C = streamer finished
+          if_c    JMP       #.xfidE
+                DJNZ      xfi_wait, #.xfiwE                '  bounded by COUNT: no GETCT, no wrap, no CT resource
+                XSTOP                                         '  abort the streamer -- never leave it half-run
+                DIRL      _sck                                '  stop and RESET the clock smart pin
+                DRVL      _sck                                '  ...and RE-ENABLE it, Y=0: the byte transfers that follow issue only WYPIN and never set SCK's DIR
+                MOV       xfi_late, #1                        '  read by Spin2 below
+        .xfidE
+      END
 #endif
 
-    ' Rebuild MOSI smart pin for CRC and response byte transfers -- on BOTH paths, BEFORE the
-    ' timeout check. pinclear(_mosi) above wiped its smart-pin mode; a timeout that returned
-    ' first would leave every later byte transfer driving a plain low instead of transmitting.
-    WRPIN(_mosi, spi_tx_mode)                                                   ' P_SYNC_TX | P_OE | B-input->SCK
-    WXPIN(_mosi, %1_00111)                                                      ' Start-stop mode, 8 bits
-    pinh(_mosi)                                                                 ' DIRH - enable smart pin
+      ' Rebuild MOSI smart pin for CRC and response byte transfers -- on BOTH paths, BEFORE the
+      ' timeout check. pinclear(_mosi) above wiped its smart-pin mode; a timeout that returned
+      ' first would leave every later byte transfer driving a plain low instead of transmitting.
+      WRPIN(_mosi, spi_tx_mode)                                                 ' P_SYNC_TX | P_OE | B-input->SCK
+      WXPIN(_mosi, %1_00111)                                                    ' Start-stop mode, 8 bits
+      pinh(_mosi)                                                               ' DIRH - enable smart pin
 
-    ' Rebuild MISO's receiver -- on BOTH paths, BEFORE the timeout check: the data-response
-    ' token, the busy bytes and every later reply arrive through it. The sequence readSector
-    ' uses for MISO, preceded by the reset: pinfloat() holds DIR low, which is what resets a
-    ' smart pin, so the receiver restarts at a word boundary.
-    pinfloat(miso)                                                              ' FLTL - reset smart pin
-    WRPIN(miso, spi_rx_mode)                                                    ' P_SYNC_RX | B-input->SCK
-    WXPIN(miso, miso_wxpin)                                                     ' Phase 2: adaptive sample mode
-    pinh(miso)                                                                  ' DIRH - enable smart pin
+      ' Rebuild MISO's receiver -- on BOTH paths, BEFORE the timeout check: the data-response
+      ' token, the busy bytes and every later reply arrive through it. The sequence readSector
+      ' uses for MISO, preceded by the reset: pinfloat() holds DIR low, which is what resets a
+      ' smart pin, so the receiver restarts at a word boundary.
+      pinfloat(miso)                                                            ' FLTL - reset smart pin
+      WRPIN(miso, spi_rx_mode)                                                  ' P_SYNC_RX | B-input->SCK
+      WXPIN(miso, miso_wxpin)                                                   ' Phase 2: adaptive sample mode
+      pinh(miso)                                                                ' DIRH - enable smart pin
 
-    ' *** A BOUNDED WAIT THAT NOBODY READS IS STILL A HANG, JUST A QUIETER ONE. ***
-    ' The streamer did not finish inside XFI_TIMEOUT_CLKS. The PASM block has torn it down
-    ' and re-enabled SCK, and MOSI's transmitter and MISO's receiver are rebuilt above, so the
-    ' bus is left usable; what is left is to make sure the caller is TOLD rather than handed a
-    ' success for a sector that was never sent.
-    if xfi_late
-      DEBUG[CH_RECOVER]("  [writeSector] STREAMER TIMEOUT -- burst did not complete, torn down")
-      pinh(cs)                                              '  deselect: the transfer is abandoned
-      return E_TIMEOUT
+      ' *** A BOUNDED WAIT THAT NOBODY READS IS STILL A HANG, JUST A QUIETER ONE. ***
+      ' The streamer did not finish inside XFI_TIMEOUT_CLKS. The PASM block has torn it down
+      ' and re-enabled SCK, and MOSI's transmitter and MISO's receiver are rebuilt above, so the
+      ' bus is left usable; what is left is to make sure the caller is TOLD rather than handed a
+      ' success for a sector that was never sent. A QUIT, not a return: the HEALTH counter
+      ' after the loop must still see the re-sends that came before this attempt, and the
+      ' post-loop success steps are skipped because status is not SUCCESS.
+      if xfi_late
+        DEBUG[CH_RECOVER]("  [writeSector] STREAMER TIMEOUT -- burst did not complete, torn down")
+        pinh(cs)                                            '  deselect: the transfer is abandoned
+        status := E_TIMEOUT
+        quit                                                '  never re-sent: the retry is for the card's CRC verdict, not for a burst that did not finish
 
-    ' SD protocol: CRC high byte first, then low byte. EVERY card gets the real
-    ' calculated CRC -- no fork, no branch, spec behaviour for all silicon.
-    crc_sent := calcDataCRC(p_buf, SECTOR_SIZE)
+      ' SD protocol: CRC high byte first, then low byte. EVERY card gets the real
+      ' calculated CRC -- no fork, no branch, spec behaviour for all silicon.
+      crc_sent := calcDataCRC(p_buf, SECTOR_SIZE)
 #ifdef SD_INCLUDE_TEST_HOOKS
-    ' TEST HOOK: Corrupt write CRC for error injection testing (one-shot)
-    if test_force_write_crc_error
-      crc_sent ^= $FFFF
-      test_force_write_crc_error := 0
-      test_error_count++
-    ' TEST HOOK -- EXPERIMENT 3 (asdfg counterfeit wedge investigation, 2026-05-26).
-    ' Send $FF $FF idle filler in the CRC packet slot for CW_NO_DATA_CRC cards, which
-    ' return placeholder $0000/$FFFF as CRC on reads. Per SD spec section 7.2 CRC
-    ' validation is OFF by default in SPI mode and the two CRC bytes are packet
-    ' framing the card is supposed to ignore; on counterfeit silicon "supposed to
-    ' ignore" and "actually ignores" may differ, and the experiment asks whether the
-    ' real CRC bytes confuse the card's data-response state machine.
-    ' *** THIS IS NOT PRODUCTION BEHAVIOUR. *** It shipped ungated on the write hot
-    ' path until v1.8.0; production now sends the real CRC to every card. The arm
-    ' lives here, beside the corruption hook above and under the same flag, so the
-    ' question stays measurable on an asdfg-class card. A confirmed result promotes
-    ' it to a documented capability -- it does not get restored to the hot path.
-    ' Written last, so it wins over the corruption hook: that is why the hook does
-    ' nothing on a flagged card (see setTestForceWriteError).
-    if card_warning_flags & CW_NO_DATA_CRC
-      crc_sent := $FFFF
+      ' TEST HOOK: Corrupt the write CRC of the next N ATTEMPTS (setTestForceWriteError).
+      ' Counted per attempt, not per call, so N = 1 corrupts only the first send and the
+      ' re-send goes out clean, while N = MAX_WRITE_CRC_RETRIES corrupts every attempt.
+      if test_force_write_crc_error > 0
+        crc_sent ^= $FFFF
+        test_force_write_crc_error--
+        test_error_count++
+      ' TEST HOOK -- EXPERIMENT 3 (asdfg counterfeit wedge investigation, 2026-05-26).
+      ' Send $FF $FF idle filler in the CRC packet slot for CW_NO_DATA_CRC cards, which
+      ' return placeholder $0000/$FFFF as CRC on reads. With the card's CRC checking OFF
+      ' -- the power-up state, and the state the driver leaves every CW_NO_DATA_CRC card
+      ' in (see setCommandCRCChecking()) -- the two CRC bytes are packet framing the card
+      ' is supposed to ignore; on counterfeit silicon "supposed to ignore" and "actually
+      ' ignores" may differ, and the experiment asks whether the real CRC bytes confuse
+      ' the card's data-response state machine. (Turn checking ON for such a card by hand
+      ' and the filler is a wrong CRC the card refuses on every attempt.)
+      ' *** THIS IS NOT PRODUCTION BEHAVIOUR. *** It shipped ungated on the write hot
+      ' path until v1.8.0; production now sends the real CRC to every card. The arm
+      ' lives here, beside the corruption hook above and under the same flag, so the
+      ' question stays measurable on an asdfg-class card. A confirmed result promotes
+      ' it to a documented capability -- it does not get restored to the hot path.
+      ' Written last, so it wins over the corruption hook: that is why the hook does
+      ' nothing on a flagged card (see setTestForceWriteError).
+      if card_warning_flags & CW_NO_DATA_CRC
+        crc_sent := $FFFF
 #endif
-    sp_transfer_8(crc_sent >> 8)                                                ' CRC high byte
-    sp_transfer_8(crc_sent & $FF)                                               ' CRC low byte
+      sp_transfer_8(crc_sent >> 8)                                              ' CRC high byte
+      sp_transfer_8(crc_sent & $FF)                                             ' CRC low byte
 
-    ' Wait for data-response token (should be immediate, within a few bytes)
-    resp := waitDataResponse()
-    if resp < 0
+      ' Wait for data-response token (should be immediate, within a few bytes)
+      resp := waitDataResponse()
+      if resp < 0
 #ifdef SD_INCLUDE_HEALTH
-      diag_write_result := 2                                                    ' 2 = data-response timeout
-      diag_write_dresp := $FF
+        diag_write_result := 2                                                  ' 2 = data-response timeout
+        diag_write_dresp := $FF
 #endif
-      pinh(cs)
-      status := E_TIMEOUT
-    else
-#ifdef SD_INCLUDE_HEALTH
-      diag_write_dresp := resp                                                  ' Capture data response token (masked)
-#endif
-      ' Verify data-response token: bits [3:1] decode as: 010=accepted, 101=CRC error, 110=write error
-      if resp <> DATA_ACCEPTED
-        if resp == DATA_CRC_ERROR
-          DEBUG[CH_SECTOR]("  [writeSector] Data REJECTED: CRC error (response=", uhex_byte_(resp), ")")
-#ifdef SD_INCLUDE_HEALTH
-          diag_write_result := 3                                                ' 3 = CRC reject
-#endif
-          status := E_WRITE_REJECTED
-        elseif resp == DATA_WRITE_ERROR
-          DEBUG[CH_SECTOR]("  [writeSector] Data REJECTED: Write error (response=", uhex_byte_(resp), ")")
-#ifdef SD_INCLUDE_HEALTH
-          diag_write_result := 4                                                ' 4 = write error reject
-#endif
-          status := E_WRITE_REJECTED
-        else
-          DEBUG[CH_SECTOR]("  [writeSector] Data REJECTED: Unknown status (response=", uhex_byte_(resp), ")")
-#ifdef SD_INCLUDE_HEALTH
-          diag_write_result := 5                                                ' 5 = unknown reject
-#endif
-          status := E_IO_ERROR
-
-        ' *** A REJECTED BLOCK DOES NOT MEAN AN IDLE CARD. *** This used to drop CS and
-        ' return. Spec 7.2.4: "While the card is busy, resetting the CS signal will not
-        ' terminate the programming process... If the card is reselected before the
-        ' programming is finished... all commands will be rejected." So the cost of
-        ' skipping the busy wait is not paid here -- it is paid by the NEXT operation,
-        ' which fails for a reason that has nothing to do with itself.
-        if waitBusyComplete() < 0
-          DEBUG[CH_SECTOR]("  [writeSector] card STILL BUSY after a rejected block - next command may be refused")
         pinh(cs)
-
-        ' $0D is the token for which the spec names CMD13 as the way to learn the cause
-        ' (7.3.3.1). Observability only: the write is already rejected and this does not
-        ' change what the caller is told.
-        if resp == DATA_WRITE_ERROR
-          post_status := checkCardStatus(@"writeSector rejected")
-          DEBUG[CH_SECTOR]("  [writeSector] post-rejection CMD13 status ", sdec_(post_status))
-
-    if status == SUCCESS
-      ' Wait for card to finish programming (busy period)
-      ' CRITICAL for PNY: Keep CS LOW and keep clocking until card releases MISO!
-      if waitBusyComplete() < 0
+        status := E_TIMEOUT
+      else
 #ifdef SD_INCLUDE_HEALTH
-        diag_write_result := 6                                                  ' 6 = busy timeout
+        diag_write_dresp := resp                                                ' Capture data response token (masked)
 #endif
-        ' *** THIS pinh(cs) IS SECTION 4.3 STEP 3. *** Dropping CS does not stop the
-        ' program: the card tri-states DataOut and keeps going, so the caller's NEXT
-        ' command reselects it mid-program and is rejected -- measured as -3 in
-        ' session 79, arm A. Section 7.4 item 4 proposed NOT deselecting, and that
-        ' proposal was measured rather than adopted: holding CS asserted across the
-        ' timeout still returned -3. The deselect is therefore not what arms step 5,
-        ' the question is answered, and the A/B knob that asked it has been removed.
-        pinh(cs)
-        status := E_CARD_BUSY
+        ' Verify data-response token: bits [3:1] decode as: 010=accepted, 101=CRC error, 110=write error
+        if resp <> DATA_ACCEPTED
+          if resp == DATA_CRC_ERROR
+            DEBUG[CH_SECTOR]("  [writeSector] Data REJECTED: CRC error (response=", uhex_byte_(resp), ") attempt ", udec_(attempt), "/", udec_(MAX_WRITE_CRC_RETRIES))
+#ifdef SD_INCLUDE_HEALTH
+            diag_write_result := 3                                              ' 3 = CRC reject
+#endif
+            status := E_WRITE_REJECTED
+          elseif resp == DATA_WRITE_ERROR
+            DEBUG[CH_SECTOR]("  [writeSector] Data REJECTED: Write error (response=", uhex_byte_(resp), ")")
+#ifdef SD_INCLUDE_HEALTH
+            diag_write_result := 4                                              ' 4 = write error reject
+#endif
+            status := E_WRITE_REJECTED
+          else
+            DEBUG[CH_SECTOR]("  [writeSector] Data REJECTED: Unknown status (response=", uhex_byte_(resp), ")")
+#ifdef SD_INCLUDE_HEALTH
+            diag_write_result := 5                                              ' 5 = unknown reject
+#endif
+            status := E_IO_ERROR
 
-    if status == SUCCESS
+          ' *** A REJECTED BLOCK DOES NOT MEAN AN IDLE CARD. *** This used to drop CS and
+          ' return. Spec 7.2.4: "While the card is busy, resetting the CS signal will not
+          ' terminate the programming process... If the card is reselected before the
+          ' programming is finished... all commands will be rejected." So the cost of
+          ' skipping the busy wait is not paid here -- it is paid by the NEXT operation,
+          ' which fails for a reason that has nothing to do with itself. The re-send below
+          ' IS that next operation, which is why it is taken only once the card is idle.
+          busy_status := waitBusyComplete()
+          if busy_status < 0
+            DEBUG[CH_SECTOR]("  [writeSector] card STILL BUSY after a rejected block - next command may be refused")
+          pinh(cs)
+
+          ' $0D is the token for which the spec names CMD13 as the way to learn the cause
+          ' (7.3.3.1). Observability only: the write is already rejected and this does not
+          ' change what the caller is told.
+          if resp == DATA_WRITE_ERROR
+            post_status := checkCardStatus(@"writeSector rejected")
+            DEBUG[CH_SECTOR]("  [writeSector] post-rejection CMD13 status ", sdec_(post_status))
+
+          ' THE RE-SEND. The card discarded the block, it is idle, and attempts remain:
+          ' send the same block again under a new CMD24. A card still busy is not
+          ' re-addressed -- E_WRITE_REJECTED stands, as it did before the retry existed.
+          if resp == DATA_CRC_ERROR AND busy_status == SUCCESS AND attempt < MAX_WRITE_CRC_RETRIES
+            DEBUG[CH_SECTOR]("  [writeSector] re-sending sector ", udec_(sector), " after a CRC rejection")
+            next
+    quit                                                                        ' every outcome but a retryable CRC event ($0B, or R1 bit 3 on CMD24) ends the loop here
+
+#ifdef SD_INCLUDE_HEALTH
+  ' HEALTH counter DERIVED at the retry loop's convergence point, never inside the timed
+  ' transfer -- the same construction as readSector's diag_crc_retries. Each `next` above
+  ' (a $0B refusal or a CMD24 refused on its CRC-7) is one re-send and is followed by
+  ' exactly one more attempt, and the loop never runs out on its own (both `next`s are
+  ' guarded by attempt < MAX), so attempt - 1 re-sends were made. ONE counter for both
+  ' kinds, deliberately: it answers "how many wire errors did the write path recover
+  ' from", which is what getCRCRetryCount() answers for reads with its two kinds, and a
+  ' sibling would need an increment INSIDE the loop to tell them apart. The kind of a
+  ' refusal the retries did NOT recover still shows in getWriteDiag() (code 9 vs 3),
+  ' and the DEBUG[CH_SECTOR] lines name every one. The clamp only protects that
+  ' arithmetic.
+  diag_write_crc_retries += (attempt <# MAX_WRITE_CRC_RETRIES) - 1
+#endif
+
+  if status == SUCCESS
+    ' Wait for card to finish programming (busy period)
+    ' CRITICAL for PNY: Keep CS LOW and keep clocking until card releases MISO!
+    if waitBusyComplete() < 0
+#ifdef SD_INCLUDE_HEALTH
+      diag_write_result := 6                                                    ' 6 = busy timeout
+#endif
+      ' *** THIS pinh(cs) IS SECTION 4.3 STEP 3. *** Dropping CS does not stop the
+      ' program: the card tri-states DataOut and keeps going, so the caller's NEXT
+      ' command reselects it mid-program and is rejected -- measured as -3 in
+      ' session 79, arm A. Section 7.4 item 4 proposed NOT deselecting, and that
+      ' proposal was measured rather than adopted: holding CS asserted across the
+      ' timeout still returned -3. The deselect is therefore not what arms step 5,
+      ' the question is answered, and the A/B knob that asked it has been removed.
       pinh(cs)
+      status := E_CARD_BUSY
+
+  if status == SUCCESS
+    pinh(cs)
 #ifdef SD_INCLUDE_HEALTH
-      diag_write_result := 7                                                    ' 7 = success
+    diag_write_result := 7                                                      ' 7 = success
 #endif
 
-      ' CMD13: Verify card internal state after write
-      ' Data response $05 confirms wire-level acceptance; CMD13 validates card-internal state
-      if checkCardStatus(@"writeSector") < 0
-        status := E_IO_ERROR
+    ' CMD13: Verify card internal state after write
+    ' Data response $05 confirms wire-level acceptance; CMD13 validates card-internal state
+    if checkCardStatus(@"writeSector") < 0
+      status := E_IO_ERROR
 
 PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi, p_buf, stream_mode, clk_count, xfrq, tx_pad, xfi_wait, xfi_late, resp, failure_path, failure_msg_ptr, postloop_msg_ptr
 ' Write multiple consecutive sectors using CMD25 (WRITE_MULTIPLE_BLOCK).
@@ -13208,6 +13472,14 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
           last_cmd25_fail := 3
           failure_path := 1                                                     ' card never sent dresp; state indeterminate
           quit
+        ' *** A REJECTED BLOCK IS NOT RE-SENT HERE, $0B INCLUDED -- unlike writeSector(). ***
+        ' With the card's CRC checking on by default (setCommandCRCChecking()), a genuine
+        ' $0B can now reach this path. What a card does after REALLY refusing a block
+        ' mid-stream -- whether the $FD stop below still lands, whether a new CMD25 is then
+        ' accepted -- has never been run: the measured path-2 runs all forged the token on a
+        ' block the card had accepted, and no hook here can put a wrong CRC on the wire. So
+        ' the transfer stops with the exact count and E_CRC_ERROR, and the caller re-issues
+        ' the remainder, until a bench run measures the real case.
         if (resp & $0F) <> DATA_ACCEPTED
           failure_msg_ptr := @msg_ws_rejected
           last_cmd25_sector := start_sector + sectors_written
@@ -13938,13 +14210,21 @@ PRI probeCommandCrc() | resp, msg_ptr
 ' ONE EARLIER. *** Spec 7.2.2 says checking follows the CMD59 setting "after the card
 ' is put into SPI mode ... including CMD0", and says nothing about a soft CMD0
 ' clearing it -- so a card left ON by a bootloader or by a previous run of this driver
-' arrives in a state we would otherwise inherit blind. Sending CMD59(0) before ACMD41,
+' (which, since 2026-10-05, leaves every card that proves enforcement ON until stop()
+' turns it back off -- so a P2 reset without stop() hands it over ON) arrives in a
+' state we would otherwise inherit blind. Sending CMD59(0) before ACMD41,
 ' as the mirror of the spec's own advice, was considered and rejected: since C2 every
 ' frame we send carries its own correct CRC, so an inherited ON state is benign rather
 ' than fatal, and a card that mishandles CMD59 would be broken in a window where the
 ' failure is indistinguishable from a dead card. Here the same normalization costs
 ' nothing extra -- the probe has to restore anyway -- and any failure of it lands as
 ' an attributable probe code instead of a mystery mount failure.
+'
+' THE PROBE DOES NOT DECIDE THE CARD'S FINAL STATE. It ends with checking OFF (or, on
+' CRCP_NO_RESTORE, unconfirmed); enableCrcByDefault() at the end of initCard() then turns
+' it back ON if this probe earned CC_CRC_SUPPORTED and the data-CRC probe that runs after
+' it did not flag CW_NO_DATA_CRC. Turning it on here would be one CMD59 cheaper, and
+' wrong: CW_NO_DATA_CRC is not known yet.
 '
 ' *** PRE-REGISTERED PREDICTION, WRITTEN BEFORE THE CATALOG SURVEY RUNS. *** The two
 ' "asdfg" counterfeits are expected to break first: Lerdisk 1GB $0000_01F4 and
@@ -14030,10 +14310,11 @@ PRI probeCommandCrc() | resp, msg_ptr
   DEBUG[CH_STATUS]("    [probeCommandCrc] ", zstr_(msg_ptr))
 
 PRI do_set_cmd_crc(bEnable) : status | resp
-' Worker-side CMD59. The whole contract, including why a card can refuse, is on
-' setCommandCRCChecking().
+' Worker-side CMD59. The whole contract, including why a card can refuse and what the
+' switch covers (command CRC-7 AND write-data CRC-16), is on setCommandCRCChecking().
+' Called by the CMD_SET_CMD_CRC dispatch and by enableCrcByDefault() at init.
 '
-' @param bEnable - Non-zero to turn card-side command-CRC checking on
+' @param bEnable - Non-zero to turn the card's CRC checking on
 ' @returns status - SUCCESS, E_TIMEOUT or E_NOT_SUPPORTED
 ' @local resp - R1 response byte
 
@@ -14046,6 +14327,36 @@ PRI do_set_cmd_crc(bEnable) : status | resp
     cmd_crc_on := bEnable ? TRUE : FALSE
     status := SUCCESS
   DEBUG[CH_STATUS]("    [do_set_cmd_crc] enable=", udec_(bEnable), " R1=", uhex_byte_(resp), " status=", sdec_(status))
+
+PRI enableCrcByDefault() | status
+' Init step 13: leave the card's CRC checking ON -- command CRC-7 and write-data CRC-16 --
+' on a card that proved it enforces, and OFF on every other card.
+'
+' Ruling by Stephen, 2026-10-05 ("yes A"), recorded as TD-011 in
+' DOCs/Decisions/TECHNICAL-DECISIONS.md. The rule, the measurement behind it and the
+' reasons for each exclusion are on setCommandCRCChecking(); in short, ON when and only
+' when:
+'   CC_CRC_SUPPORTED  -- probeCommandCrc() saw the card reject a deliberately wrong CRC-7
+'   no CW_NO_CMD_CRC  -- the card did not break under CMD59 in that probe
+'   no CW_NO_DATA_CRC -- probeDataCrc() did not find a card that fabricates its read CRC
+'
+' COST: one CMD59 frame and its R1, at the operating SPI clock (setOptimalSpeed() ran at
+' step 8), on an eligible card; nothing at all on any other card.
+'
+' A REFUSED OR UNANSWERED ENABLE DOES NOT FAIL THE INIT. Every frame the driver sends
+' carries its own correct CRC-7 either way, so the card works in both states and the
+' only thing lost is the write-data protection. do_set_cmd_crc() changes cmd_crc_on only
+' on a clean R1, so commandCRCChecking() reports FALSE after a refusal, which is the
+' truth. After a TIMEOUT it also reports FALSE and the card's state is unknown -- it
+' either took the command or never saw it -- which the debug line below names.
+'
+' @local status - do_set_cmd_crc() result
+
+  if (card_warning_flags & CC_CRC_SUPPORTED) AND NOT (card_warning_flags & (CW_NO_CMD_CRC | CW_NO_DATA_CRC))
+    status := do_set_cmd_crc(TRUE)
+    DEBUG[CH_INIT]("    [initCard] Step 13: CRC checking ON by default -- CMD59(1) status=", sdec_(status))
+  else
+    DEBUG[CH_INIT]("    [initCard] Step 13: CRC checking left as the probe ended it (cmd_crc_on=", uhex_byte_(cmd_crc_on), ") -- card not eligible, flags=", uhex_byte_(card_warning_flags))
 
 PRI probeDataCrc() | rxByte, idx, timeout, recv_crc, calc_crc, got_token
 ' Probe the card's data-block CRC behavior at init time.

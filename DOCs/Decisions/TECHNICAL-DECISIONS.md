@@ -545,6 +545,11 @@ PUB open(filename) : handle
 
 **Layer 3: API-Level Retries** (caller's responsibility)
 
+> **Superseded in part (2026-10-05, TD-011):** single-block reads retry a CRC mismatch or a CRC-refused CMD17, and
+> single-block writes re-send a block the card refused with the CRC-error token or a CRC-refused CMD24, each up to 3
+> attempts, before reporting. What follows still holds
+> for every other failure.
+
 The driver does NOT automatically retry failed operations. The caller decides:
 
 ```spin2
@@ -1019,9 +1024,93 @@ Research confirms both are normal. Every mainstream OS mounts such volumes witho
 
 ---
 
-## TD-011: (Reserved for next decision)
+## TD-011: Card CRC Checking (CMD59) On by Default for Cards That Prove Enforcement, and a Bounded Write Retry
+
+**Date**: 2026-10-05
+**Status**: DECIDED — Stephen, 2026-10-05: *"yes A"* (Option A). Tasks «#205», «#207».
+**Analysis**: [GATE1-LEXAR-FAILURES-2026-10-05.md](../Analysis/GATE1-LEXAR-FAILURES-2026-10-05.md) §5
+
+### Background
+
+The gate-1 sweep of 2026-10-04 on the RED Lexar read back one sector with a single flipped bit after every write had
+returned success (fatchain #1, `$E5` → `$F5`). The driver left CMD59 off after every mount, and the leading hypothesis
+was that a bit flipped on MOSI during a write had been stored unchecked. The spec (Physical Layer 7.2.2) names only
+*command* CRC bits as "don't care" in CRC OFF mode and does not say whether CRC ON makes the card check write data, so
+crossing 60 measured it on the RED Lexar `$3354_9024` (`SD_RT_crc_validation_tests_261004-204153.log:62-63`), writing a
+block with its CRC-16 deliberately inverted:
+
+| CMD59 | status | token | read-back |
+|---|---|---|---|
+| off (the mount default then) | `0` | `$05` | 512 bytes as written — the card **stored** the corrupt block |
+| on | `-5` (`E_WRITE_REJECTED`) | `$0B` | 512 bytes as seeded — the card **discarded** it |
+
+So in every configuration the driver shipped, a write's data CRC was not checked by the card, and CMD59 ON protects
+write data as well as command frames. The driver also did not retry a CRC-rejected write, unlike the read path.
+
+### Decision
+
+1. **Default ON.** At the end of every card initialization (`mount()` and `initCardOnly()`), the driver sends CMD59(1)
+   when, and only when, the card earned `CC_CRC_SUPPORTED` (the init probe sent a deliberately wrong CRC-7 and the card
+   rejected it) **and** carries neither `CW_NO_CMD_CRC` (it broke under CMD59 in the probe) nor `CW_NO_DATA_CRC` (it
+   fabricates its read CRC, so whether it computes the one it receives is unproven, and a `SD_INCLUDE_TEST_HOOKS` build
+   sends such a card `$FFFF` filler in the write CRC slot). Every other card is left off, as it powered up.
+   `setCommandCRCChecking(FALSE)` still turns it off; `setCommandCRCChecking(TRUE)` is unchanged; `commandCRCChecking()`
+   reports the state in force.
+2. **Bounded single-block write retry.** `writeSector()` re-sends a block the card answers with the CRC-error token
+   (`$0B`), after the card's busy period clears, up to `MAX_WRITE_CRC_RETRIES` = 3 attempts in all (mirroring
+   `MAX_READ_CRC_RETRIES`). A write error (`$0D`), an unknown token, a fatal R1 and a CMD24 that never answered do not
+   retry. Exhausted retries return `E_WRITE_REJECTED`, as before.
+   *Extended 2026-10-05 (arbiter, same ruling's intent — a wire flip never fails a write a re-send would complete):* a
+   **CMD24 refused on its own CRC-7** (R1 bit 3) is re-sent too, in the same loop and under the same bound, after a
+   deselect and 8 recovery clocks — exactly as `readSector()` re-sends a refused CMD17. With checking on, that refusal
+   is now reachable on real silicon: it is a damaged sector address the card declined to execute, where with checking
+   off it would have been a write to the wrong sector.
+3. **A HEALTH counter**, `getWriteCRCRetryCount()`, derived after the retry loop and never inside the timed transfer.
+   One counter for both re-send kinds, as `getCRCRetryCount()` counts both of the read path's: each is a wire error
+   recovered, and a sibling counter would need an increment inside the loop to tell them apart.
+4. **`stop()` hands the card back in its power-up CRC mode** *(added 2026-10-05, arbiter's implementation call)*. The
+   card keeps its CMD59 setting until it loses power, so the driver leaves it as it found it: `stop()` sends CMD59(0),
+   through the worker, after the final unmount and before `COGSTOP`, whenever `cmd_crc_on` is TRUE. Its failure is
+   logged and never fails `stop()` or changes its returned status; `commandCRCChecking()` then reads FALSE if the card
+   took it, TRUE if it refused or never answered. `unmount()` does not do this — the card stays under the driver, and
+   the next `mount()` re-probes it. **A P2 reset or power loss without `stop()` leaves the card in CRC ON until
+   power-off. Whether CMD0 alone returns a card to CRC OFF is UNMEASURED.** Firmware that runs next and sends
+   placeholder command CRCs would have its commands refused; this driver's own next mount is unaffected, since every
+   frame it sends carries a correct CRC-7.
+
+### Where the enable runs, and why not before ACMD41
+
+7.2.2 says the host *"should enable CRC verification before issuing ACMD41"*. The enable instead runs last in
+`initCard()`, after `probeSpiCeiling()`, because the rule needs two findings that exist only after initialization: the
+probe's wrong-CRC limb (`CC_CRC_SUPPORTED`, step 10.5) and the sector-0 read that sets `CW_NO_DATA_CRC` (step 11).
+Enabling before ACMD41 would enable it blind, including on the catalog cards that break under it. Every command frame
+carries its own correct CRC-7 regardless (since C2), and nothing is written during init, so the unprotected window
+carries init commands and reads only. Cost: one CMD59 frame and its R1 per init, at the operating SPI clock, on an
+eligible card.
+
+### Multi-block writes are not retried
+
+`writeSectors()` (CMD25) keeps its behaviour: a rejected block ends the transfer with the `$FD` stop, the exact count of
+blocks that landed, and `E_CRC_ERROR` for `$0B`. What a card does after **genuinely** refusing a block mid-stream —
+whether the `$FD` stop still lands, whether a fresh CMD25 is then accepted — has never been run: every measured path-2
+run forged the token on a block the card had accepted, and no hook can put a wrong CRC on the wire in that path. A
+retry stacked on an unmeasured termination was judged too risky to land without bench evidence. What it would need: a
+TEST_HOOKS arm that corrupts the CRC of block N inside `writeSectors()`; a bench reading of the card's state after a
+real mid-stream `$0B` (stop accepted, busy, CMD13 clean, next CMD25 accepted); then a retry that, after a clean stop,
+re-issues CMD25 from `start_sector + sectors_written` for the remainder, bounded, with `sectors_written` accumulating
+across attempts so the count stays exact.
+
+### Supersedes
+
+TD-004 §3 ("The driver does NOT automatically retry failed operations") no longer describes the single-block paths:
+reads already retried a CRC mismatch (`MAX_READ_CRC_RETRIES`), and writes now retry a CRC-refused block or a
+CRC-refused CMD24.
+
+---
+
+## TD-012: (Reserved for next decision)
 
 ---
 
 *Document created: 2026-01-17*
-*Last updated: 2026-03-05*
+*Last updated: 2026-10-05*
