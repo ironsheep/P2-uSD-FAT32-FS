@@ -161,7 +161,10 @@ driver's `api_lock := LOCKNEW()` (`:1961`) collides with it if the allocator eve
 the debugger reserves 15 in the allocator is unknown; (b) `COGSTOP` releases locks the stopped cog holds
 (measured in this project, memory `reference_cogstop_releases_held_locks`), so a cog stopped inside a debug
 print releases the debugger's lock under it. S5/S8/S14 — wrong values in DEBUG OUTPUT — are exactly what a
-corrupted debug ISR context would print. **Source needed:** the Spin2 debugger's ISR (P2KB cites
+corrupted debug ISR context would print. **(b) narrowed:** no test worker prints after publishing its
+status — the status write is each worker's last statement before it returns (multicog `:590-594`, cogcwd
+`:531-539`, stress `:617-620`) — so the harness's `cogstop` cannot catch a worker mid-print; the remaining
+`cogstop` is the suite-cog timeout (`isp_rt_utilities.spin2:1021`). **Source needed:** the Spin2 debugger's ISR (P2KB cites
 `Spin2_debugger.spin2` v51 but exposes no entry for it).
 
 **§C6 · A hub access that does not happen (lost write / stale read).** What S4b requires and what R4 shows
