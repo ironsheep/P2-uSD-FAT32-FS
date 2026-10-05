@@ -67,6 +67,17 @@ These are causes under investigation, **not proposals**.
   inline PASM reprograms that FIFO (`WRFAST`) and stops the streamer mid-burst on expiry. **Whether the
   interpreter re-arms its FIFO after an inline block is NOT settled by P2KB** (`p2kbSpin2InlinePasm` says only
   that FIFO/streamer instructions are usable there) — an open fact, and the one this candidate rests on.
+  - **Narrowed by reasoning:** the interpreter fetches bytecode through the FIFO and the streamer bursts work
+    in thousands of runs, so the interpreter must re-arm its FIFO after an inline block on the ordinary path.
+    What stays exposed is the **expiry** path (`XSTOP` mid-burst with a `WRFAST` pending): P2KB
+    `p2kbPasm2Rdfast` says a waiting `RDFAST` *"waits for any previous WRFAST to finish"* — if a stopped
+    burst's `WRFAST` never finishes, the interpreter's next fetch waits forever: a cog that **hangs while
+    running** (S2's shape, `cog=running` frozen), not one that stops (S1). **Source needed:** the Spin2
+    interpreter's inline-return sequence (Parallax interpreter source or Spin2 v55 doc; neither is in P2KB
+    or on disk).
+  - **Excluded: P2 erratum E7** (a hub op within 16 clocks of a NO-WAIT `RDFAST` reads the previous hub
+    read's data / loses a write). All six driver FIFO sites use the waiting form `#0` (`:12173`, `:12499`,
+    `:13076`, `:13125`, `:13167`, `:13509`).
 - **§C2 · A cog is stopped by a stale id.** The harness `cogstop`s ids of workers that have already
   returned (F-C); a freed id can be re-issued to a new cog.
 - **§C3 · The coordination protocol itself (F-A, F-B).** Wake trusted as completion; caller-owned memory
