@@ -168,7 +168,10 @@ constraint the ledger must account for: an interrupt with register save/restore 
 every enabled cog** (S18); **"Leaving the default [DEBUG_COGS] corrupted streamer accumulators by
 1,000,000-7,000,000"** (measured — the worker streams); the top 16 KB of hub write-protected with writes
 **silently dropped**; P62 reconfigured by every `debug()`; and a **16 KB debug-data cap that fails
-silently — "output dies partway through a report with no end marker"** (S3c's shape). **(b) narrowed:** no test worker prints after publishing its
+silently — "output dies partway through a report with no end marker"** (S3c's shape) — **cap EXCLUDED
+for S3c**: measured at `05f0e66` as `-d` minus non-`-d` binary size for all 30 suites, the largest is
+11,177 B (raw_sector), and the top three (raw_sector, multiblock 11,110, format 10,804) are suites that
+PASS; the failing suites sit mid-table (cogcwd 7,933, error_injection 8,008, multicog 9,418). **(b) narrowed:** no test worker prints after publishing its
 status — the status write is each worker's last statement before it returns (multicog `:590-594`, cogcwd
 `:531-539`, stress `:617-620`) — so the harness's `cogstop` cannot catch a worker mid-print; the remaining
 `cogstop` is the suite-cog timeout (`isp_rt_utilities.spin2:1021`). **Source needed:** the Spin2 debugger's ISR (P2KB cites
