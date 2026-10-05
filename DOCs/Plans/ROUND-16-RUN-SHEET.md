@@ -387,10 +387,103 @@ run observed is in `SOCKET-SHMOO-RUN-NOTES.md`.
 | — | BENCH RUN ORDER — 2026-10-04, CROSSING 56 (at `d8b788e`, default build). SPENT — RAN as session 153 (`45e0e9d`). **H4′ measured on four arms:** 24 withheld persists (armed `-7` R1 `$0F`, recovery `-7` R1 `$4F`), 32 recovers (armed `-4`, recovery `0` R1 `$00`). **A remount realigns** (unmount `-7`, mount `0`, recovery `0`). The closing reformat straight after error_injection initialised (S3 not reproduced); #41/#42 as c55. multicog 16/16 ×3, no `-3`. Read into analysis §7, which then found spec §7.2 against a card-side slip and named H5 (the host's MOSI shifter). |
 | — | BENCH RUN ORDER — 2026-10-04, CROSSING 57 (at `b165fe9`). SPENT — RAN as session 153 (`899ecd5`). **H5 CONFIRMED:** the MOSI-rebuild arm recovered the 8-withheld slip 10/10 (`marker=1`, armed `-4` R1 `$00`, recovery `0`) against a same-session control that reproduced it (`-7` `$0F`/`$4F`); #41 passed under the arm; #42 failed a new set (H5w, the write path's MISO, named by reading). The default error_injection HUNG after #22 (S9, analysis §8). Every md5 pair differed. Fixed at root in `6fd3172`. |
 | — | BENCH RUN ORDER — 2026-10-04, CROSSING 58 (at `0d6d30f`, build `6fd3172`). SPENT — RAN as session 153 (`93d62ae`). **ALL GREEN, the fix VERIFIED:** error_injection 42/42 ×2 (#41 and #42 pass for the first time), recovery 10/10 at 8 and 24 withheld (armed `-4`, recovery `0`), multiblock 10/10, multicog 16/16. S9 did not recur. «#209» closed. |
+| — | BENCH RUN ORDER — 2026-10-04, CROSSING 59 (at `18bd923`, sealed `6fd3172`). SPENT — RAN as session 153 (`65f6aea`), transcript `sweep_261004-181324.txt`. **Gate 1 on the RED Lexar NOT certified: `FAILED SUITES (2)`** — fatchain #1 one-bit flip (`$E5`→`$F5`, byte 14 of one cluster-1 sector), stress silent after cog-3 `MAILBOX DESYNC` (echo = sent). 27 green, 634/1, audit 23/23. Analysis `DOCs/Analysis/GATE1-LEXAR-FAILURES-2026-10-05.md`. Card 2 not run; certification restarts on both cards after the fixes. |
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-10-04, CROSSING 59. *** THIS IS THE ORDER ***
+# ⭐ BENCH RUN ORDER — 2026-10-05, CROSSING 60. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#207» (data integrity) and «#208» (multi-cog stall), reopened by gate 1 («#205») — two discriminations, product
+first: (1) does this card check the CRC-16 on WRITE data, with command CRC checking off (the mount default) and on; (2) does a
+stress caller cog hold an attention it was never sent.
+
+**ROOT CAUSE:** DOCs/Analysis/GATE1-LEXAR-FAILURES-2026-10-05.md §3-§4 — **not named; this crossing is a DISCRIMINATION** with
+two named products: the card's data-response token and read-back for a deliberately bad write CRC in each CMD59 state (H1, the
+unprotected write direction), and the attention flag at each caller cog's entry, first call and last call (H5).
+
+**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print **`011e90b`**; `git log --oneline -1 -- src/micro_sd_fat32_fs.spin2`
+must print **`6fd3172`**; `git log --oneline -1 -- src/regression-tests/` must print **`011e90b`**. Anything else: stop, hand back
+without running.
+
+**BUILD:** the harness's ordinary suite build, plus the `-D` symbols exactly as written per run. ⛔ No `--stack-report`.
+⚠ `-D ST_ARM_ATN_PROBE` is not built by the container's compile gate (it builds defaults only). If run 2 fails to COMPILE, copy
+the compiler's error lines verbatim, skip runs 3-4, and continue with run 5.
+
+**NO POWER CYCLE NEEDED.** Crossing 59 ended with the closing audit OK and the board powered. If a reformat cannot initialise, ask
+Stephen for a cycle.
+
+**CARD: the RED Lexar A1 V30 U3 64GB (`$3354_9024`)**, seated, unchanged. Format authority: Stephen 2026-09-12 and 2026-09-23
+01:11Z. Run 1 overwrites one raw scratch sector past the FATs (the same one crc_validation tests 23 and 29 already write).
+
+⚠ **If a checked reformat reports `Could not initialize SD card`**, record which run came before it, ask Stephen for a power
+cycle, and continue with the next run.
+
+⛔ **Every command is one bare allowlisted call from `tools/`**: `./run_regression.sh --reformat-only` (checked) before **every**
+run, then `./run_test.sh ../src/regression-tests/<suite>.spin2 [-D …] -t N`. Never chain, never parallel, no re-runs (a download
+that dies before the first test line is re-issued once and counted as a host fault).
+
+⭐ **BOARD TIME: about 6 minutes.**
+
+## THE RUNS — product-first
+
+| # | suite / arm | `-t` | task | THE READING to copy into the hand-back |
+|---|---|---|---|---|
+| 1 | `SD_RT_crc_validation_tests` | 30 | «#207» **product 1** | totals; **both `[write-crc CMD59 OFF]` and `[write-crc CMD59 ON]` lines verbatim** (or the NOT RUN / skip line); any failing sub-check with values |
+| 2 | `SD_RT_stress_tests -D ST_ARM_ATN_PROBE` | 60 | «#208» **product 2** | totals or die point; **every ATN-probe line verbatim** (self-test, suite cog, each worker cog); every `MAILBOX DESYNC` / `DESYNC DETAIL` line |
+| 3 | as run 2 | 60 | «#208» | as run 2 |
+| 4 | as run 2 | 60 | «#208» | as run 2 |
+| 5 | `SD_RT_fatchain_tests` | 40 | «#207» | totals; any `Value mismatch` line verbatim |
+
+⛔ **Do not stop at a failure — each die point is the datum.** Let each dead run reach its `-t`; the next download resets the P2.
+
+## Pre-registered readings — the container decides from these, the bench copies them
+
+| run | reading | means |
+|---|---|---|
+| 1 | OFF: status `0`, token `$05`, read-back 512 as written | the card does NOT check write-data CRC by default — **H1 stands**: a wire flip on a write is stored silently |
+| 1 | ON: status `-5`, token `$0B`, read-back 512 as seeded | **CMD59 ON protects write data on this card** — the default-off question goes to Stephen with this reading |
+| 1 | ON: status `0`, token `$05`, stored | CMD59 does not protect write data on this card even when asked |
+| 1 | anything else (e.g. `$0B` with CMD59 off) | a third behaviour — copy verbatim |
+| 2-4 | self-test reads `1 1 0` | the probe works; every other probe reading in that log counts |
+| 2-4 | self-test reads anything else | that log's probe readings are void |
+| 2-4 | a worker reads `1` at entry | an attention was delivered at or before COGINIT (H5, the stray's origin is next) |
+| 2-4 | `0` at entry, `1` before the first call | the stray arrived between entry and the first call |
+| 2-4 | `0` / `0`, `1` after the last call | a leftover attention at the end — fits the +1 offset model |
+| 2-4 | all `0` with a desync | rules out a stray pending BEFORE the first call only |
+| 5 | 2/2 | the flip did not recur standalone (one sample; not a verdict on F1) |
+
+Known framework behaviour, NOT findings: `[exec=N decl=1]` on passing tests; runs under 5 s show only the `t=0s` observer tick;
+`evaluateSubValue` prints only on a failure; INIT lines for worker cogs.
+
+## WHAT IS NOT IN THIS CROSSING, AND WHY
+
+⛔ No gate 1 (it restarts on both cards after the fixes), no card swap, no `--stack-report`, no source change.
+
+## The seven attributes
+
+**purpose** discrimination: write-CRC protection, stray attention · **hardware risk** formatting the Lexar and one raw scratch
+sector (authorised) · **who can observe** the bench agent alone · **runs that carry state** none; every run starts from a checked
+reformat · **run length** ≤ 60 s each, 5 runs · **repeatability** the stress arm ×3 · **variant matrix** one SHA; one `-D` arm.
+
+## Read into the hand-back
+
+One row per run: order · arm · UTC start · totals or die point · the reading verbatim · log name. Any reformat that failed to
+init, and the run before it. Versions once, the false-abort count.
+
+## THE HAND-BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+Stop anything you start in the background before reporting. If the SHA gate fails at pickup, hand back without running.
+
+---
+
+# BENCH RUN ORDER — 2026-10-04, CROSSING 59. SPENT — see the status table.
 
 **PLAN ITEM:** «#205» (plan §8, DOCs/Plans/DRIVER-BACK-ON-THE-AIR-SPRINT-PLAN.md) — gate-1 CERTIFICATION, card 1 of 2: the full
 regression parade on the RED Lexar. Card 2 (the Gigastone 8GB SDHC) is crossing 60, after a card swap planned with Stephen.
