@@ -35544,3 +35544,128 @@ No `*** WEDGE`, no `MAILBOX DESYNC`, no `FAIL` in any cogcwd log.
 - **Other card:** RED Lexar `$3354_9024` — OUT of the socket (pulled by Stephen at the swap).
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh wait … bench` after the flip.
+
+---
+
+# SESSION 154 — CROSSING 65 (plan item «#205»). BOTH PARADES RAN TO THE END. **GATE 1 NOT CERTIFIED ON EITHER CARD.** Lexar `FAILED SUITES (4)` (572/3) · Gigastone 8GB `FAILED SUITES (15)` (293/1, 14 suites silent to `-t`) · ⭐ **«#208» CAUGHT AS `cog=STOPPED` — twice** (Lexar multicog cmd 30; 8GB cogcwd cmd 32)
+
+**Side: BENCH.** Written before reading any container response. SHA gate at pickup (19:50Z, flip `1305688`): `src/ diagnostic-tests/`,
+driver and `regression-tests/` all `05f0e66` — as briefed; tree clean. Both transcripts' banners: `Tree: v1.7.0-1115-g1305688 (main @ 1305688)`
+· `Source: 05f0e66` · `Format test: excluded` · `On failure: record and CONTINUE to the end` · compile `29 pass, 0 fail`. `pnut-ts` v1.55.8 ·
+`pnut-term-ts` v1.1.1. UTC = log timestamp (Mac local, MDT) + 6 h.
+
+⚠ **Method note (Stephen, mid-crossing: *"why the prompting?"*).** While Part 2 ran, the bench read Part 1's failure logs with piped /
+looped Bash (`grep | cut`, `for`, `sed | od`, `<(…)`) — each one an approval prompt. Read-only, board untouched, Part 2 unaffected; but
+it broke the overlay's D10 rule. The 15 Part 2 logs were then extracted by a **read-only evaluator agent using the Read tool only**;
+the bench spot-checked four of its claims against the logs (8GB cogcwd :43-66, Lexar crc_validation :58-65, 8GB crc_validation :25-38,
+8GB error_injection :155-169) — all four match.
+
+## PART 1 — RED Lexar A1 V30 U3 64GB `$3354_9024`
+
+**Cycle:** Stephen swapped violet → Lexar and cycled; *"rdy"*; `date -u` after **19:51:47Z**. **Identify** (first program, 19:51:51Z):
+`L1: Longsys/Lexar MSSD0 SDXC 58GB [FAT32] SD 6.x rev6.1 SN:$3354_9024 2024/11` — PSN as required. Log `SD_card_identify_261005-135151.log`.
+**Transcript `tools/logs/sweep_261005-135153.txt`.** Preflight: `identify OK` · L1 as above · `L2: Class 10, U3, V30, SPI 25 MHz [P2FMTER]` ·
+fsck `clean, nothing to reclaim`. Closing audit `OK (23/23)`. All 30 `[reformat]` lines `OK`. **`TOTAL 572 3 660s`.**
+**`FAILED SUITES (4)`: read_write, multicog, cogcwd, stress.** Suites 1-13, 15-23, 26, 28, 29 green. Deepest worker stack 166/256 (crc_validation).
+
+**read_write** (`SD_RT_read_write_tests_261005-140725.log`) — table `0 0 184s`. **All 49 tests printed `-> pass`, 0 FAIL.** Then
+`:330 * Read/Write Tests Complete`, and from `:332 [14:05:04.207]` instead of the totals: a burst of non-text bytes then
+`( = %00000000_00000000 %00000000_00000000 …`, one line every ~330 ms, to `[SYSTEM] Timeout expired` at 14:07:25. No END_SESSION.
+Footer: `SANITIZED BY run_test.sh: 19 non-text control byte(s)`. During #44 the WORKER lines moved normally (`phase=read-fat`, marks rising,
+`rxTimeouts=not-built stallSeq=not-built cog=running`).
+
+**multicog** (`SD_RT_multicog_tests_261005-141329.log`) — table `0 0 120s`. Tests #1-#10 pass. **Within 5 s of #10 launching three
+caller cogs (3, 4, 5), the worker is STOPPED and never moves again:**
+- `:107-108 [14:11:36.327] MAILBOX: cog 4 waiting on cmd 30 seq 46` / `WORKER: phase=dispatch cmd=30 marks=153 rxTimeouts=0 stallSeq=$0000_0000 cog=STOPPED`
+- identical every 5 s to the last pair `:175-176 [14:12:41]`.
+- `:131-136` `*** waitForWorkers TIMEOUT (30s)` · `MAILBOX AT TIMEOUT: in-flight cog 4 cmd 30 seq 46 desyncs so far 0` ·
+  `ROSTER AT TIMEOUT: 3 4 5 (… status 1 1 1)` · all three workers `still in a driver call`.
+- #11 `Workers that didn't complete` `Value: 3 (expected 0)` → FAIL (iterations 3, 3, 1, 0 errors). #12 pass. #13 *One cog's failure
+  does not disturb another cog's slot* started and printed nothing more.
+- `:170 [14:12:36.366] *** WEDGE: cog 4 has been on cmd 30 seq 46 with stack depth 79 for 60 s and nothing has moved. ***`
+  `*** The caller published that command and slept. The worker never answered.`
+- Last two lines: `[14:12:41.385] WORKER: phase=dispatch cmd=30 … cog=STOPPED` · `[14:12:46.431] Cog0 * SUITE STACK: t=7` (cut). Timeout 14:13:29.
+
+**cogcwd** (`SD_RT_cogcwd_tests_261005-141344.log`) — 3/2, ran to END_SESSION. #1-#3 pass.
+`#4 CWD survives repeated file operations`: `main CWD intact (openFileRead status, 0 = opened)` `Value: -7 (expected 0)` · `worker CWD intact
+(worker status, 2 = STATUS_PASS)` `Value: -1 (expected 2)` · `worker: openFileRead(VERIFY.TXT) in CWDTEST2 returned -7` → FAIL.
+`#5 CWD isolation when worker resets to root`: `main CWD unaffected (openFileRead status, 0 = opened)` `Value: -7 (expected 0)` → FAIL.
+Only WORKER line: startup `phase=dispatch cmd=1 … cog=running`.
+
+**stress** (`SD_RT_stress_tests_261005-141432.log`) — 4/1, ran to END_SESSION. #1 (reader 50 × 10 sectors, 0 errors) and #2 pass.
+`#3 Both cogs read same file simultaneously`: `Sub-Test: main mismatches` `Value: 1 (expected 0)` → FAIL. #4 pass; #5 `mailbox desyncs: 0`.
+
+**Named readings, Part 1** (logs found by time + title; the transcript lists only failed suites): crc_validation `…140318.log` 31/31,
+error_injection `…140259.log` 42/42.
+- test 4 `:62 [write-crc CMD59 OFF] … status=0 last token=$05 … re-sends=0 | read-back … 512 bytes as written … -> the card STORED the bad-CRC block, no refusal`
+- `:63 [write-crc CMD59 ON, 1 bad attempt] … status=0 last token=$05 … re-sends=1 | … 512 bytes as written … -> the card REFUSED the bad-CRC block and STORED the driver's clean re-send`
+- `:64 [write-crc CMD59 ON, every attempt bad] … status=-5 last token=$0B diag=3 … hook fired=3 re-sends=2 | … 0 bytes as written, 512 as seeded -> the card DISCARDED every attempt, the sector kept its seed`
+- #25 `:193 [cmd24-refused every attempt] status=-5 re-sends=2 seed kept=-1` · `:194 [cmd24-refused once] status=0 re-sends=1 new block stored=-1` → pass
+- `:177 [crc-default] capabilities=$08 warnings=$00 expected after mount=-1 reported=-1 (-1 = on)` · #23 pass
+- error_injection #35 `:242 [stop] CRC checking before stop()=-1 after=0 (-1 = on)` → pass
+
+## PART 2 — Gigastone High Endurance 8GB SDHC `$0001_B9D5`
+
+**Cycle:** Stephen swapped Lexar → 8GB and cycled; *"rdy"*; `date -u` after **20:34:32Z**. **Identify** (first program, 20:34:34Z):
+`L1: SharedOEM 00000 SDHC 7GB [FAT32] SD 3.x rev0.0 SN:$0001_B9D5 2021/09` · `L2: Class 10, U1, V10, SPI 25 MHz [P2FMTER]` · `L4: command-CRC
+ENFORCES (probe=1)` — PSN as required. Log `SD_card_identify_261005-143435.log`.
+**Transcript `tools/logs/sweep_261005-143437.txt`.** Preflight identify as above · fsck **`clean after 1 repairs (reclaimed lost chains)`**.
+Closing audit `OK (23/23)`. All 30 `[reformat]` lines `OK` (14-15 s each). **`TOTAL 293 1 2141s`.**
+**`FAILED SUITES (15)`: error_injection, crc_validation, file_ops, read_write, write_integrity, multihandle, seek, subdir_ops, directory,
+dirhandle, multicog, cogcwd, stress, async, defrag.** Green: mount, raw_sector, multiblock, register, speed, crc_diag, v180_contract,
+error_handling, recovery, guard_limb, fatchain, volume, fifo, timestamp. ⚠ The table prints `0 pass 0 fail` for every timed-out suite even
+where the log has passes (counts below are `-> pass` lines in the log).
+
+| suite (log `…261005-`) | `-> pass` in log | die point | reading |
+|---|---|---|---|
+| error_injection `144947` | 14 | #20 *Failed move never leaves the file in two directories* | `:162-167 [14:47:22.1-.2]` **Cog3, 5, 4, 0, 6, 7 `INIT $0000_0000 $0000_0000 jump`**, then non-text bytes to 14:48:29; 50 control bytes. #13 took ~29 s in `read-fat`. #35 not reached |
+| crc_validation `145202` | 0 — **no `Test #` line at all** | after `:33 Volume Label: P2-BENCH` | `:30 Dummy-CRC card: bDummyCrcCard = 4_256_170_080` (Lexar log: `= 0`). Worker then `phase=idle doneSeq=4 marks=28 … cog=running`, `MAILBOX: idle`, unchanged to `-t` |
+| file_ops `145458` | 0 | after the banner, before #1 | only WORKER = startup `dispatch cmd=1`; **no periodic SUITE STACK / MAILBOX / WORKER lines for 120 s** |
+| read_write `145813` | 4 | `:77 Test Group: ` (empty title) | `:78 Cog4 INIT $0000_0000 $0022_CFE4 jump`, then non-text bytes; 102 control bytes; periodic lines stop at 14:55:40 |
+| write_integrity `150128` | 12 | after #12 (#12 printed its `Sub-Test Results` line **twice**) | periodic lines absent after startup; no #13 |
+| multihandle `150416` | 7 | #8 *Write persists through close/reopen cycle* | `:112-113 Cog0 INIT $0000_0000 $0003_A315 load` / `… $0009_ECC8 load` |
+| seek `150632` | 5 | #6 *seek(100)* | lines 78-389 are each 30-65k tokens — **unread, content unknown**; no sanitize footer |
+| subdir_ops `151010` | 12 | `:108 * Test #` (cut) | `:109 [15:09:52] 0` |
+| directory `151226` | 12 | `:122 * Test #0_000_000_…` | in #11 (which passed): `:108 [send_command] DESYNC DETAIL: pb_cmd_at_wake 0 atn_sent 49 wakes 79 ms_since_done 0` · `:109 [send_command] MAILBOX DESYNC: cmd 33 cog 1 sent seq 49 got echo 3_675_832_368 pb_caller 1` |
+| dirhandle `151441` | 12 | #13 *readDirectoryHandle on file handle returns 0* | `:119 readDirHandle(fileHandle): 0_000_000_…` · `:120 0` |
+| multicog `151713` | 10 | after #10 (launch workers) | `:110-111 MAILBOX: cog 4 waiting on cmd 0 seq 25` / `WORKER: phase=idle doneSeq=24 marks=93 rxTimeouts=1 stallSeq=$0000_00FF cog=running` · `:112 MAILBOX AT TIMEOUT: in-flight cog 8_335 cmd 0 seq 0 desyncs so far 15_739` · no WEDGE banner |
+| **cogcwd** `151928` | 1 | #3 *Both cogs create files in their own CWD* | **`:62-63 [15:17:35] MAILBOX: cog 1 waiting on cmd 32 seq 47` / `WORKER: phase=read-fat sector=8_224 marks=222 rxTimeouts=0 stallSeq=$0000_0000 cog=STOPPED`**, unchanged to the end · `:98 *** WEDGE: cog 1 has been on cmd 32 seq 47 with stack depth 83 for 60 s and nothing has moved. ***` · #1 FAIL `main open FILE_A Value: 0 (expected 1)`, `main read AAAA Value: 0 (expected 4_294_967_295)`, `Sub-Test Results: count=4_294_967_295, Pass: 4_294_967_295, Fail: 0` |
+| stress `152213` | 0 | #1 *Reader integrity during concurrent write* | one non-text byte at `:53`; periodic lines stop at 15:20:29 |
+| async `152232` | 12 | ran to END_SESSION; #2 *Async write verified by blocking read* → FAIL | `startWriteHandle returned status=1` · `getResult returned=32` · `Sub-Test Results: count=1, Pass: 1, Fail: 0 [exec=4 decl=4]` then `-> FAIL` — no Sub-FAIL/Value line |
+| defrag `152447` | 5 | #6 *compactFile() on contiguous file returns SUCCESS* | last WORKER `phase=write-data sector=38_662 … cog=running`, `MAILBOX: cog 1 waiting on cmd 35 seq 146`; lines 80-364 oversize — **unread** |
+
+**Named readings, Part 2:** crc_validation reached **none** of tests 4, 23, 25 (no test started). error_injection died at #20, so **#35
+was not reached**. The CRC-on default therefore has **no measurement on the 8GB** from this parade.
+
+## Pre-registered readings
+
+| reading | fired? |
+|---|---|
+| both `FAILED SUITES (0)` | **NO** — 4 and 15 |
+| a suite fails | **YES** — 19 suite failures across the two cards |
+| a suite dies silent with a frozen WORKER line | **YES, H-halt, twice** — Lexar multicog `phase=dispatch cmd=30 … cog=STOPPED` (caller cog 4, seq 46, three callers live); 8GB cogcwd `phase=read-fat sector=8_224 … cog=STOPPED` (caller cog 1, cmd 32, seq 47). Both with the WEDGE banner |
+| write_integrity or fatchain prints a content verdict | **NO** — no `VERDICT`/mismatch line in either; Lexar write_integrity 13/13, fatchain 2/2 both cards. (A content mismatch DID print in Lexar **stress #3**, `main mismatches 1`) |
+| `read_write`/`cogcwd`/`multicog`/`seek` stall on the 8GB only | **NO, not "only"** — all four stalled on the 8GB, but read_write, cogcwd and multicog also failed on the Lexar |
+| crc_validation readings as listed | **Lexar: YES, every one, as worded.** 8GB: not reached |
+
+## ANOMALIES — recorded, not decoded
+
+1. 8GB error_injection: six cogs print `INIT $0000_0000 $0000_0000 jump` within 91 ms (14:47:22.116-.207), then raw bytes.
+2. 8GB multihandle: Cog0 `INIT … load` twice in 48 ms right after #8's title.
+3. `rxTimeouts=not-built stallSeq=not-built` in read_write, multihandle, seek, dirhandle WORKER lines (both parades); `=0 / $0000_0000` in the others.
+4. 8GB `bDummyCrcCard = 4_256_170_080` vs Lexar `0`; 8GB error_injection `:31 (sd.cardWarnings() & sd.CW_NO_DATA_CRC) <> 0 = 0`.
+5. Counters that cannot be true: 8GB cogcwd `count=4_294_967_295, Pass: 4_294_967_295`; multicog `in-flight cog 8_335 … desyncs so far 15_739`;
+   async #2 `Pass: 1, Fail: 0` then `-> FAIL`; directory MAILBOX DESYNC echo `3_675_832_368`.
+6. Truncated/flooded prints: `Test #`, `Test #0_000_…`, `Test Group: ` (empty), `readDirHandle(fileHandle): 0_000_…`, the Lexar read_write `%00000000_00000000` stream.
+7. In 8 of the 8GB silent suites the observer's own periodic lines also stop (file_ops, write_integrity, subdir_ops, stress, read_write,
+   seek, multihandle, dirhandle); in crc_validation, cogcwd, multicog they continue to `-t`.
+8. 8GB preflight fsck `reclaimed lost chains` (the Lexar's: nothing to reclaim).
+9. Host download false-aborts: none reported in either transcript or the two identifies.
+
+## ⛔ STATE LEFT BEHIND
+
+- **Board:** powered; last cycled at the Part 2 swap (≤20:34:32Z). Last program: the Part 2 closing audit (read-only), `OK (23/23)`.
+- **Card:** Gigastone High Endurance 8GB `$0001_B9D5`, EDGE socket, seated; last written by the Part 2 defrag suite.
+- **Out of the socket:** RED Lexar `$3354_9024`, VIOLET Gigastone `$0000_0F14`.
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh wait … bench` after the flip.
