@@ -172,6 +172,36 @@ status — the status write is each worker's last statement before it returns (m
 needs a no-wait `RDFAST` — not in the driver. Whether the Spin2 interpreter or the debugger issues one is
 unknown (interpreter source needed). OPEN.
 
+## Sorting pass (agent, spot-checked here) — N1, S4c, S7
+
+**N1 — CLOSED as NOT-A-SYMPTOM, except one.** crc_validation #2 (`:287`, expects `-4` and `after > before`),
+crc_validation #18 (`:772`, expects `-3`), raw_sector #6-#10/#13 (`verifyPattern` prints `-> pass` at `:545`
+and `recordPass` prints it again, `isp_rt_utilities.spin2:381`), multicog #6 (pre-`548cf0e` rendering of
+TRUE as `4_294_967_295`; every row ≤ 09-01), multicog #13 `ROSTER … 4_294_967_295` (`-1 = already reaped`,
+self-describing) — each shown passing in ≥2 logs. **cogcwd #5 `unmount() returned -7` is a REAL failure**
+(printed only when `status < 0`, `SD_RT_cogcwd_tests.spin2:218-220`; suite 3/2 in all 4 logs) → moved to S9.
+
+**S4c — CLOSED as NOT-A-SYMPTOM.** #33 passes in every log (`desync count: 0`); the DESYNC line is the
+deliberate skew armed at `SD_RT_guard_limb_tests.spin2:527-528` after #33's check, before #34's header —
+the census attached it by position. Same line in all 9 logs (`cmd 40 … seq 51 echo 50`), as #35 asserts.
+
+**S7 — 75 silent logs (35 E1, 40 E2), sorted:** S1 ×2 (both 10-05) · S2 ×5 · S3 storm/reload/flood ×8 ·
+array-style flood ×4 · suite silent with worker idle and observer alive ×4 (NEW-A) · harness download abort
+×2 (NEW-B, harness) · cut by a 20 s timeout while progressing ×1 (NEW-C, harness) · observer dead after t=0
+×3 (NEW-D) · **46 "stream stops within one observer tick"** (S3c) — the whole port goes quiet together, so
+whether the worker or the observer died first is not decidable from these logs. Per-log table:
+`census-2026-10-05/s7.md`.
+
+**New rows from the sort:**
+
+| ID | family | evidence | status |
+|---|---|---|---|
+| **S17** | **The drip** — in 10 S3c logs a single `0` arrives every **98.15-98.17 s**, mid-way through a debug record's decimal field; 19 of the 46 S3c logs end inside a decimal field | logs 3-6, 8, 12-14, 69, 71 of `s7.md` | OPEN — **this is the phenomenon parked as «#167»**, now inside the ledger. The interval is recorded as measured; the 2³⁵-clock reading Stephen rejected as numerology is NOT adopted. It is DEBUG OUTPUT that drips — M8 |
+| **S4b (widened)** | single-caller `echo = sent−1` also in **E1**: dirhandle 09-12 (`…191817.log:34`, cmd 12 seq 3, no TEST_HOOKS), stress 10-04 (`…183320.log:36-37`, cog 1) | verified here | OPEN — predates every recent change |
+| **S18** | **Death follows a cog launch** — every failing stress log, multicog #5/#8/#10 and cogcwd #3/#4 go silent at or just after a worker cog's `INIT` | verified for stress: failing runs stop after `Cog3 INIT`; **passing runs launch `Cog3` too and continue** | a CONSTRAINT any cause must meet (launch precedes death; launch does not always cause it), not a cause |
+| **S8 (widened)** | empty test titles (`* Test #15: `, `* Test #5: `) — a literal read as empty | logs 44, 49 | OPEN, joins S5's wrong-address shape |
+| **S19** | `clkfreq=0 clkmode=$0000_0000` on every 09-22 observer line | logs 36-37 | EXPLAINED — the observer read CLKFREQ/CLKMODE from the wrong hub longs; fixed by `ec269a8` (task 196), 350 MHz from 10-02 on |
+
 ## Research queue (container-side; no source changes, no bench)
 
 1. **N1** — show each by-design line from the test source, and remove it from the symptom set.
