@@ -109,6 +109,18 @@ latched `S−1`, so the caller's write `mb_seq := S` was not seen — a lost or 
 `MB_INFLIGHT_COG $02A60` (map of the multicog build). **Hub RAM inside the driver's own DAT was written by
 a non-owner.** The writer is not yet named.
 
+**S14 — the impossible value IS a word of the Spin2 interpreter.** crc_validation (8GB,
+`…145202.log:30`) prints `bDummyCrcCard = 4_256_170_080` = `$FDB0_0060` one statement after
+`bDummyCrcCard := (… & CW_NO_DATA_CRC) <> 0` (`SD_RT_crc_validation_tests.spin2:197-198`) — a `<>` result
+can only be `0` or `-1`. `$FDB0_0060` occurs in the `05f0e66` image exactly once, at offset **`$6AC`**, the
+same offset in every suite's binary; the map puts the program's hub base at **`$1888`**, so `$6AC` is
+**inside the Spin2 interpreter** at the bottom of hub RAM. So either the suite cog's local was overwritten
+with an interpreter code word, or the read used a near-zero base and landed in the interpreter. **The
+shape of S5 is therefore "an access at the wrong address", not random noise** — which a wrong base pointer
+(the cog's frame/variable base) produces, and a stray write does not explain as neatly. The other impossible
+values (`8_335`, `15_739`, `$DB18_C030`) do not occur in the image as longs; `4_294_967_295` is `-1`, i.e. a
+TRUE read where a count was expected — also consistent with a read from the wrong slot. OPEN: which base.
+
 **Misaligned stacks — a harness design flaw, excluded as the common cause.** Spin2 does not align a `LONG`
 that follows odd-length `BYTE` data: multicog's `WORKER_STACKS $00083` and `SUITE_STACK $007A3`, async's
 `HELPER_STACK $00573`, guard_limb's `SUITE_STACK $000AF` are unaligned. But cogcwd (`$000D8`, `$00398`) and
