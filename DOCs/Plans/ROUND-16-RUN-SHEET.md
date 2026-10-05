@@ -396,6 +396,83 @@ run observed is in `SOCKET-SHMOO-RUN-NOTES.md`.
 
 ---
 
+# ⭐ BENCH RUN ORDER — 2026-10-05, CROSSING 65. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#205» (plan §8) — gate-1 CERTIFICATION restarted from zero on BOTH cards in one crossing: the full parade on the RED
+Lexar, then on the Gigastone 8GB. Stephen 2026-10-05: *"maybe the right move next is to go back and run our full regression test on
+two cards, as planned."* The parade is also the widest hunt for «#208» on the instrumented build (crossing 61's four silent suites
+came from a parade) and the broad check of «#207» on both cards.
+
+**ROOT CAUSE:** not applicable — a CERTIFICATION. Product: two transcripts, each `FAILED SUITES (0)` or the suites that failed, plus
+the named readings below. Open and unreproduced since `05f0e66`: «#208» (DOCs/Analysis/GATE1-LEXAR-FAILURES-2026-10-05.md §8, §10)
+and «#207» (§9-§10); this parade measures both again.
+
+**SHA to run (SEALED):** `git log --oneline -1 -- src/ diagnostic-tests/` must print **`05f0e66`**;
+`git log --oneline -1 -- src/micro_sd_fat32_fs.spin2` must print **`05f0e66`**; `git log --oneline -1 -- src/regression-tests/`
+must print **`05f0e66`**. Anything else: stop, hand back without running. The same SHA for BOTH parades.
+
+**BUILD:** the suites exactly as the harness builds them. No `-D`, no `--stack-report`, no `--include-format`, no `--from`, no
+`--stop-on-failure`. ⛔ Nothing from `.claude/c64-old/` — that tree is spent.
+
+**THE COMMAND, each part — one bare allowlisted call from `tools/`:** `./run_regression.sh`. ⛔ Do not interrupt it, do not re-run a
+suite, do not resume with `--from`. A red suite is a reading: let the parade finish.
+
+⭐ **BOARD TIME: about 65 minutes — two 30-minute parades and the swap.** Stephen is needed at the start (seat + cycle) and at the swap.
+
+## PART 1 — RED Lexar A1 V30 U3 64GB (`$3354_9024`)
+
+⚠ The violet `$0000_0F14` is in the socket from crossing 64. **Ask Stephen to pull it, seat the RED Lexar, and power-cycle.** The
+first program after the cycle is the identify (roster check, read-only, no reformat before it):
+`./run_test.sh ../src/UTILS/SD_card_identify.spin2` — it must read PSN **`$3354_9024`**; any other PSN: stop, hand back. Then the
+parade. Format authority: Stephen 2026-09-12 and 2026-09-23 01:11Z.
+
+## PART 2 — Gigastone High Endurance 8GB SDHC (`$0001_B9D5`) — run it WHATEVER Part 1 shows
+
+**Ask Stephen to pull the Lexar, seat the Gigastone 8GB, and power-cycle.** Identify first, as in Part 1: it must read PSN
+**`$0001_B9D5`**; any other PSN: stop, hand back. Then the parade. Format authority: Stephen 2026-09-12 (every catalog card except
+`$0000_0E2F`). *Why regardless of Part 1:* a red Lexar suite restarts certification on both cards after its fix, but the 8GB
+parade's failures, if any, belong to the same symptom set and should be in hand before that fix is designed — and punch 7605
+(4 KB-cluster stalls) is measured only on this card.
+
+## Pre-registered readings
+
+| reading | means |
+|---|---|
+| both `FAILED SUITES (0)` | gate 1 certifies at `05f0e66` on two cards; counts move once from these two transcripts; «#205» and «#188» close |
+| a suite fails | its shape is read from its log here; it reopens the section that owns it; certification restarts on BOTH cards after the fix |
+| a suite dies silent with a frozen WORKER line | «#208» caught on the instrumented build — read by crossing 63's table (`cog=STOPPED` → H-halt; `dispatch`/`wrh-*` frozen, `cog=running` → H-wild there; bad `wrh-entry handle`/`wrh-accepted count` → H-params; `idle` with done seq = waiting seq → stranded caller) |
+| write_integrity or fatchain prints a content verdict | «#207»'s family live on the shipping build; its offset/expected/actual are the symptom |
+| `read_write`, `cogcwd`, `multicog` or `seek` stall on the 8GB only | punch 7605 reproduces — it becomes its own plan section |
+| crc_validation: the `[write-crc CMD59 OFF]` line reads stored; ON, one bad attempt → `0`, re-sends +1, 512 as written; every attempt bad → `E_WRITE_REJECTED`, token `$0B`, re-sends +2, seed kept; CMD24 refusal once → `0`, every time → `E_WRITE_REJECTED`; test #23 ON after mount; error_injection test 35 FALSE after `stop()` | the CRC-on default works on that card (crossing 61 measured it on the Lexar; this is its first measurement on the 8GB) |
+
+## The seven attributes
+
+**purpose** certification, two cards · **hardware risk** formatting the Lexar and the Gigastone 8GB (both authorised) · **who can
+observe** the bench agent; Stephen for the two seatings and cycles · **runs that carry state** none; the harness reformats before
+every suite · **run length** about 30 min per parade, two invocations · **repeatability** one parade per card, as the plan sets it
+· **variant matrix** one sealed SHA, two cards.
+
+## Read into the hand-back
+
+Per part: both cycle times; the identify's PSN line; the transcript's name; verbatim its banner, preflight identify line, final
+summary table and `FAILED SUITES` line. **Verbatim from each crc_validation log:** test 4's `[write-crc …]` lines, the
+CMD24-refusal test's result lines, test #23's lines; **from each error_injection log:** test 35's lines. For each failing suite:
+its log, the failing tests and sub-checks with values, or its die point, its last WORKER and MAILBOX lines, and the last two lines
+it printed. Versions once, the false-abort count.
+
+## THE HAND-BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+Stop anything you start in the background before reporting. If the SHA gate fails at pickup, hand back without running.
+
+---
+
 # BENCH RUN ORDER — 2026-10-05, CROSSING 64. SPENT — see the status table.
 
 **PLAN ITEM:** «#208» and «#207», both reopened by gate 1 («#205») — (1) catch the cmd-35 (`WRITE_H`) wedge on the instrumented
