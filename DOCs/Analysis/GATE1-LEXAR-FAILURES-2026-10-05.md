@@ -93,6 +93,38 @@ RED Lexar `$3354_9024`, build `011e90b` (driver `6fd3172`), every run green:
 - **H5 is unanswered, not answered `0`:** the stall did not reproduce with the probe built in, so no probe reading coincides with
   a desync. Probe-built and default stress differ only in instrumentation outside the timed path.
 
+## 6 · Crossing 61 (gate-1 restart at `b45c340`, CRC on by default) and crossing 62 (position vs CRC mode)
+
+**Crossing 61** (`270b669`, `sweep_261004-221003.txt`): every named CRC reading fired as pre-registered, but **`FAILED SUITES
+(4)`, all silent at 121 s** — multicog (worker `-40`, then ~1 KB of raw bytes every 5 s), cogcwd (cog 1 on cmd 35 seq 51, worker
+`phase=dispatch cmd=35` frozen, 60 s WEDGE banner), stress (silent at #1), defrag (cut mid-line). Suites 1-23, 26, 28 green. Worker
+stack deepest 166/256, unchanged.
+
+**Crossing 62** (`77e60d4`, build `34362c7` with the measurement arm `-D SD_TEST_CRC_DEFAULT_OFF`, power cycle first, each suite
+default then CRC-off, alternating; md5s differ):
+
+| suite | default (CRC on) | CRC off |
+|---|---|---|
+| multicog | 16/16 (0.6 min after the cycle) | 16/16 |
+| cogcwd | **WEDGE in #4, 1.6 min after the cycle: cog 1 on cmd 35 seq 125, `phase=dispatch cmd=35 marks=769`, unchanged to the timeout** | 5/5 |
+| stress | 5/5 | 5/5 |
+| defrag | 14/14 | 14/14 |
+
+- **Position is OUT as the explanation.** The one failure came 1.6 min after the cycle; every later run passed.
+- **The CRC-on default is NOT established as the cause.** One wedge against one pass is n=1, and crossing 59's cmd-35 desyncs
+  happened with CRC off. CRC-on may change the rate; it is not shown to be necessary.
+- **The constant across crossings 59, 61 and 62 is cmd 35 (`CMD_WRITE_H`) under two caller cogs** (stress cog 3; cogcwd cogs 1
+  and 3).
+- **What the frozen phase means, by reading `fs_worker` (`src/micro_sd_fat32_fs.spin2:6147-6215`):** the worker never sleeps on
+  attention. It spins on `pb_cmd`, so a lost wakeup cannot strand it. `WP_DISPATCH` is written when a command is latched, and
+  `WP_IDLE` when it is answered. A frozen `dispatch cmd=35` with frozen marks therefore says **the worker took `WRITE_H` and
+  reached no later convergence point** — no sector read or write entry, no chain hop, no answer. Either a loop in the
+  write-handle path with no phase mark, or a worker that is no longer executing.
+
+**H7 (OPEN, leading) — the worker is stuck inside the `CMD_WRITE_H` path before its first sector operation**, in a loop or wait the
+phase instrument cannot see. **Discriminator:** phase marks at the convergence points inside the write-handle path (entry, buffer
+copy, cluster allocation, each flush), then cogcwd repeated on the default build.
+
 ## Revision history
 
 - 2026-10-05 — created from crossing 59's hand-back (`65f6aea`) and the symptom census of every log on disk.
