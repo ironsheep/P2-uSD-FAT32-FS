@@ -86,6 +86,60 @@ These are causes under investigation, **not proposals**.
   every `debug()`; P2KB: *"Debug can disrupt streamer operations."*
 - **§C5 · The E1 miscompile** (Partition 0).
 
+## Findings so far (each verified here, not taken from an agent)
+
+**R2 — the mailbox protocol, modelled exhaustively** (`census-2026-10-05/../` scratch `mbmodel.py`; every
+interleaving of 1-2 callers × the worker, each step one hub access, mirroring `:6697-6768` and
+`:6170-6562`):
+
+| configuration | reachable |
+|---|---|
+| 1 or 2 callers, no stray ATN | **nothing** — no desync, no wrong-caller read. The protocol is correct as written. |
+| + one stray ATN | desyncs, **always `wakes > atn_sent`** (S4a's shape); with 2 callers also a CWD read with another cog's `pb_caller` (S9's candidate) |
+| S4b's shape (`wakes == atn_sent`, echo `seq−1`, `cmd_at_wake 0`) | **unreachable in every configuration** |
+
+Consequences: **F-A/F-B are fragilities, not causes** — they need a stray wake to fire (working-state §5
+is corrected by this). S4a needs a named stray-ATN source. **S4b is beneath the protocol**: the worker
+latched `S−1`, so the caller's write `mb_seq := S` was not seen — a lost or stale hub access (§C6 below).
+
+**R4 — the driver's mailbox DAT itself is overwritten.** 8GB multicog (`SD_RT_multicog_tests_261005-151713.log`
+:107-112): the caller is "waiting on cmd **0** seq 25" with the worker idle at doneSeq 24 — a command code of
+0 is `CMD_NONE`, so the worker never takes it (a wedge, S2) — and three seconds later the same fields read
+`in-flight cog 8_335 … desyncs 15_739`. In the `05f0e66` image those are driver DAT `MB_SEQ_ECHO $02A40`,
+`MB_INFLIGHT_COG $02A60` (map of the multicog build). **Hub RAM inside the driver's own DAT was written by
+a non-owner.** The writer is not yet named.
+
+**Misaligned stacks — a harness design flaw, excluded as the common cause.** Spin2 does not align a `LONG`
+that follows odd-length `BYTE` data: multicog's `WORKER_STACKS $00083` and `SUITE_STACK $007A3`, async's
+`HELPER_STACK $00573`, guard_limb's `SUITE_STACK $000AF` are unaligned. But cogcwd (`$000D8`, `$00398`) and
+stress (`$00078`, `$0070C`) are aligned and fail anyway. P2KB does not state what an unaligned SETQ block
+transfer does — open fact, recorded for completeness.
+
+**S12 — EXPLAINED (fixed before `05f0e66`), commits verified:** multiblock #10/#11 by `8f380e3` (busy before
+the `$FD` stop; its message: failing since 08-31); recovery #8 by `e67c743` (the short-clock hook never
+expired the streamer — test replaced); recovery #9 and error_injection CMD18/CMD25 by `6fd3172` (the
+half-byte slip; error_injection attribution INFERRED — no `Source:` line on the passing run). At `05f0e66`:
+recovery 10/10 and multiblock 10/10 on both cards; error_injection 42/42 on the Lexar, **silent on the 8GB
+(that is S3, not S12)**.
+
+**S13 — split.** `guard=BROKEN` is the deliberate overrun arm (`1b3d0b8`) → NOT-A-SYMPTOM. The 10-02 multicog
+`-40/-3/-7` failures: **OPEN** — no fixing commit found; intermittent (21:15 clean, 21:16 failed). At
+`05f0e66` multicog fails differently (S1/S2/S5).
+
+**S16 — mostly harness:** two download-handshake failures (09-22, pnut-term-ts v1.0.9); two compiles of a
+dirty tree (09-23, 10-05); six census-classifier false positives (normal `OK` reformat lines). **One real
+row: 10-02 21:01 `Could not initialize SD card` 15 s after error_injection's CMD18/CMD25 failures** — OPEN
+(post-fault card state; likely the 6fd3172 family, not shown).
+
+**Excluded by reading:** E7 in driver code (all FIFO sites wait); inline-PASM size overrun (largest 30
+lines vs 288 longs); `moveFile`'s injected-failure path as the storm source (R1); the skew hook as S4b's
+source (not compiled in those suites); other writers of `mb_seq`/`mb_seq_echo`.
+
+**§C6 · A hub access that does not happen (lost write / stale read).** What S4b requires and what R4 shows
+(a caller's `op_cmd`/`mb_inflight_cmd` reading 0). The only documented P2 mechanism found so far is E7, which
+needs a no-wait `RDFAST` — not in the driver. Whether the Spin2 interpreter or the debugger issues one is
+unknown (interpreter source needed). OPEN.
+
 ## Research queue (container-side; no source changes, no bench)
 
 1. **N1** — show each by-design line from the test source, and remove it from the symptom set.
