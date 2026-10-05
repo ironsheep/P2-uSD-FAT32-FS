@@ -265,6 +265,27 @@ driver); **HW4** corrupt bytecode/object image (a dedup split or an overwritten 
 every `COGSTOP`, `COGINIT`, streamer `XINIT`/`XCONT`, `WRFAST`/`SETQ`-block-write and computed hub write in the driver and in
 `isp_rt_utilities`, with what each does on an expiry or error return.
 
+### 11.1 · The reading (survey agent, re-checked here) — no site found that explains K1-K10
+
+- **Driver:** one `cogspin` (`:1994`) and one `COGSTOP(cog_id)` (`:2063`, guarded, `cog_id := -1` after). `fs_worker` is a `repeat`
+  with no exit; no `ABORT`, no `cogstop(cogid())`. Every streamer burst (`:12172`, `:12497`, `:13074`, `:13123`, `:13165`, `:13507`) is
+  bounded by `POLLXFI`/`DJNZ` and ends in `XSTOP` on expiry — **no path returns with DMA running.** No `SETQ` block write, no
+  `WRLONG`/`WRBYTE` through a computed pointer in any inline PASM; the only PASM hub writes are the `WRFAST #0,p_buf` bursts (512 B).
+  So **HW1 has no candidate writer in the driver by reading.**
+- **Harness:** the timeout path (`SD_RT_multicog_tests.spin2:774-781`) leaves a still-running worker running and clears its roster
+  entry; the next launch at that index reuses **the same stack slot** while the old cog may still be on it — **two cogs on one stack.**
+  Real, but it needs a prior timeout: **K1's worker died 5 s into #10, with no timeout before it, so this does not explain K1.**
+- **Below `cog_stack`** (`:1395`) sit two `BYTE` flags; no bulk buffer adjoins the stack's unguarded bottom end.
+- **Not settled by reading:** whether a pending `WRFAST` after an expiry is flushed harmlessly by the interpreter's next `RDFAST`;
+  why the worker in multicog (`DEBUG_COGS = %11`) vs every other suite (`$FF`) behaves alike.
+
+**Consequence:** reading has run out of candidates for "who wrote hub RAM / who stopped the cog". The symptom set (cogs STOPPED at
+arbitrary points, cogs restarting with zero PTRA, framework DAT holding impossible values) is what corrupted shared hub RAM produces,
+and the next step is an instrument that **names the address and the moment** hub RAM changes where nothing should write: a per-1 KB
+checksum of the program image (code, bytecode, method tables, the debugger's region) taken by the observer cog at every tick, which
+prints the first block whose checksum changed and the tick it changed on. The block's address names the object; the time aligns it
+with the suite's own lines; the extent says whether it is a 512 B burst, a stack, or a scattered write.
+
 ## Revision history
 
 - 2026-10-05 — created from crossing 59's hand-back (`65f6aea`) and the symptom census of every log on disk.
