@@ -34935,3 +34935,134 @@ pass is from its `42 Tests - Pass: 42, Fail: 0` total):
 - **Card:** RED Lexar `$3354_9024`, seated; last written by run 6; not reformatted after it.
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh wait … bench` after the flip.
+
+---
+
+# SESSION 153 — CROSSING 59 (plan item «#205», gate-1 certification, card 1 of 2). ONE SWEEP, RAN TO THE END. **`FAILED SUITES (2)`: SD_RT_fatchain_tests (1/2) · SD_RT_stress_tests (silent, 0/0, 121 s)** · 27 suites green · TOTAL 634 pass / 1 fail · closing audit 23/23
+
+**Side: BENCH.** Written before reading any container response. SHA gates at pickup: `src/ diagnostic-tests/` `6fd3172`, driver
+`6fd3172`, `regression-tests/` `6fd3172` — all as sealed; HEAD `18bd923`; tree clean. Command exactly as briefed: `./run_regression.sh`
+from `tools/`, no flags; not interrupted, nothing re-run. Power cycle requested per the sheet; Stephen *"rdy"*; the sweep was the
+first program after it. `pnut-ts` v1.55.8 · `pnut-term-ts` v1.1.1. UTC = log timestamp (Mac local, MDT) + 6 h.
+
+## 1. Transcript and banner (verbatim)
+
+**Transcript:** `tools/logs/sweep_261004-181324.txt`
+
+```
+  Test suites: 29
+  Invocation:  ./run_regression.sh
+  Card state:  reformatted before EVERY suite -- each result independent
+  Tree:        v1.7.0-1092-g18bd923  (main @ 18bd923)
+  Source:      6fd3172  (src/ + diagnostic-tests/ -- what produced these binaries)
+  Format test: excluded
+  Card:        SCRATCH — baseline reformat + reformat around destructive suites
+  Preflight:   card identify + sweep-start fsck (reclaim) / closing audit
+  On failure:  record and CONTINUE to the end
+  compiler: PNut-TS: v1.55.8
+```
+
+Compile: **29 pass, 0 fail**; 4 vehicles OK; singleton-diamond check **PASS** (5 roots); **15 consumer programs compiled**.
+
+## 2. Preflight (verbatim)
+
+```
+  [card]      identify                             OK
+              L1: Longsys/Lexar MSSD0 SDXC 58GB [FAT32] SD 6.x rev6.1 SN:$3354_9024 2024/11
+              L2: Class 10, U3, V30, SPI 25 MHz  [P2FMTER]
+              L3: CSD claims TRAN_SPEED = 25 MHz; cardWarnings() = $00
+  [fsck]      sweep-start (audit + reclaim)        clean after 5 repairs (reclaimed lost chains) [ 52s]
+  [reformat]  baseline (clean FAT32)               OK [ 11s]
+```
+
+## 3. Final summary table (verbatim)
+
+```
+  #    Suite                                   Pass  Fail  Time
+   1  SD_RT_mount_tests                         48     0   50s
+   2  SD_RT_raw_sector_tests                    14     0    3s
+   3  SD_RT_multiblock_tests                    10     0    4s
+   4  SD_RT_register_tests                      17     0   12s
+   5  SD_RT_speed_tests                         21     0   12s
+   6  SD_RT_crc_diag_tests                      19     0   12s
+   7  SD_RT_v180_contract_tests                 18     0    3s
+   8  SD_RT_error_handling_tests                19     0    4s
+   9  SD_RT_error_injection_tests               42     0   36s
+  10  SD_RT_crc_validation_tests                31     0    8s
+  11  SD_RT_recovery_tests                      10     0    4s
+  12  SD_RT_guard_limb_tests                    36     0    5s
+  13  SD_RT_file_ops_tests                      35     0   12s
+  14  SD_RT_read_write_tests                    49     0   41s
+  15  SD_RT_write_integrity_tests               13     0    6s
+  16  SD_RT_fatchain_tests                       1     1   13s
+  17  SD_RT_multihandle_tests                   22     0   11s
+  18  SD_RT_seek_tests                          38     0   11s
+  19  SD_RT_volume_tests                        38     0   42s
+  20  SD_RT_subdir_ops_tests                    18     0    3s
+  21  SD_RT_directory_tests                     33     0   23s
+  22  SD_RT_dirhandle_tests                     25     0   12s
+  23  SD_RT_fifo_tests                          21     0    2s
+  24  SD_RT_multicog_tests                      16     0    3s
+  25  SD_RT_cogcwd_tests                         5     0    4s
+  26  SD_RT_timestamp_tests                      8     0   13s
+  27  SD_RT_stress_tests                         0     0  121s
+  28  SD_RT_async_tests                         13     0    4s
+  29  SD_RT_defrag_tests                        14     0   34s
+       TOTAL                                    634     1  508s
+       card reformats (29)                                 319s
+
+  [audit]     closing (read-only)                  OK (23/23) [ 53s]
+
+  FAILED SUITES (2):
+    - SD_RT_fatchain_tests  (tools/logs/SD_RT_fatchain_tests_261004-182712.log)
+    - SD_RT_stress_tests  (tools/logs/SD_RT_stress_tests_261004-183320.log)
+```
+
+Every reformat in the sweep printed `OK`. Worker-stack deepest approach 166/256 (crc_validation); suite cog deepest 128/1024 (fifo).
+
+## 4. The failing suites
+
+**SD_RT_fatchain_tests — 1 pass, 1 fail, END_SESSION reached** (`SD_RT_fatchain_tests_261004-182712.log`, start 00:27:00Z):
+- `:34 Geometry: secPerClus = 64 sec/clus, clusterBytes = 32_768 bytes/clus, freeClus = 1_910_269 free clusters`
+- **#1 `3-cluster overwrite-first-2 preserves tail` → FAIL:**
+  - `:43 SETUP: ok=-1 firstFailureCode=0 secPerClus=64`
+  - `:44 Value mismatch at 14: got $F5 expected $E5`
+  - `:45-47 Sub-Test: first two clusters overwritten  Value: 0 (expected 4_294_967_295)  -> Sub-FAIL`
+  - `:48 Sub-Test Results: count=1, Pass: 0, Fail: 1 [exec=4 decl=4]`
+- #2 `append at position==size keeps leading bytes` → pass.
+- Observer lines in this suite print `rxTimeouts=not-built stallSeq=not-built` (other suites print numbers).
+
+**SD_RT_stress_tests — SILENT, 0 pass 0 fail, reached its 120 s timeout** (`SD_RT_stress_tests_261004-183320.log`, start 00:31:20Z):
+- Before any test: `:36 [send_command] DESYNC DETAIL: pb_cmd_at_wake 0 atn_sent 5 wakes 5 ms_since_done 0` /
+  `:37 [send_command] MAILBOX DESYNC: cmd 32 cog 1 sent seq 5 got echo 4 pb_caller 1` — then `Created STRESS_R.TXT (5_120 bytes)`,
+  `Created STRESS_W.TXT (empty)`.
+- #1 `Reader integrity during concurrent write` started `:47 [18:31:31.046]`; Cog3 INIT; then four lines from cog 3:
+  - `:49 Cog3 [send_command] DESYNC DETAIL: pb_cmd_at_wake 35 atn_sent 23 wakes 24 ms_since_done 9_315`
+  - `:50 Cog3 [send_command] MAILBOX DESYNC: cmd 35 cog 3 sent seq 24 got echo 24 pb_caller 3`
+  - `:51 Cog3 [send_command] DESYNC DETAIL: pb_cmd_at_wake 35 atn_sent 26 wakes 27 ms_since_done 0`
+  - **`:52 [18:31:31.064] Cog3 [send_command] MAILBOX DESYNC: cmd 35 cog 3 sent seq 27 got echo 27 pb_caller 3`** ← last line the target sent
+- Then nothing until `:53 [18:33:20.398] Timeout expired` — **109 s of silence**. **No observer tick after t=5s** (t=10s onward never
+  printed). Last observer line: `:31-33 t=5s … MAILBOX: cog 1 waiting on cmd 15 seq 2 · WORKER: phase=read-fat sector=16_396`.
+
+## 5. Pre-registered readings
+
+| reading | fired? |
+|---|---|
+| `FAILED SUITES (0)` | **NO** |
+| a suite fails | **YES** — SD_RT_fatchain_tests (#1, the Bug-A tail check) |
+| a suite dies silent (no totals) | **YES** — SD_RT_stress_tests, during #1, after four cog-3 `MAILBOX DESYNC` lines; not S9's position (different suite) |
+
+## 6. ANOMALIES — recorded, not decoded
+
+1. Sweep-start fsck **repaired 5 lost chains** before the baseline reformat (the card's previous content was crossing 58's
+   error_injection run 6).
+2. Stress's MAILBOX DESYNC lines are printed by **two** cogs (1 before the tests, 3 during #1), with `echo == sent` on cog 3's two.
+3. Fatchain's observer reports `not-built` for `rxTimeouts`/`stallSeq`.
+4. Host download false-aborts: **none reported** in the transcript (61 downloads: identify, fsck, 29 reformats, 29 suites, audit).
+
+## 7. ⛔ STATE LEFT BEHIND
+
+- **Board:** powered; cycled at the start of this crossing (Stephen "rdy"). Last program: the closing audit (read-only), OK.
+- **Card:** RED Lexar `$3354_9024`, seated; last written by SD_RT_defrag_tests; audit 23/23 after it.
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh wait … bench` after the flip.
