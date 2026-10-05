@@ -146,6 +146,23 @@ it halts (neither seen). So **H7 as stated is expected to die**: the worker is n
 (bytes remaining), `wrh-copied` (position), `wrh-returned` (result) — and a `cog=running|STOPPED` reading of the worker cog on
 every WORKER line, the only reading that separates a halted worker from one spinning where no mark is.
 
+## 8 · Crossing 63 (hand-back `75d17ac`, build `05f0e66`) — the instrument is live and the wedge did not come
+
+Six runs on the red Lexar, 3.5-5.2 min (lower bound) after a power cycle: `SD_RT_cogcwd_tests` ×5 (3 default, 2
+`-D SD_TEST_CRC_DEFAULT_OFF`) and `SD_RT_stress_tests` ×1. **All six 5/5, `END_SESSION` reached, zero `FAIL`/`WEDGE`/`DESYNC`
+lines** — confirmed here against all six logs (`SD_RT_cogcwd_tests_261005-123931`, `-124000`, `-124019`, `-124037`, `-124056`,
+`SD_RT_stress_tests_261005-124124`), not taken from the hand-back. Worker stack `guard=intact` on all six (cogcwd depth 65, stress
+70, of 128).
+
+**The reading is the pre-registered "no wedge in any run".** Two things it does and does not establish:
+- **It establishes the instrument works:** every WORKER line carries the new `cog=running` field, and stress's mid-run tick showed a
+  live phase (`read-fat sector=16_427 marks=8_211`). A future wedge on `05f0e66` will print a position, not a silence.
+- **It does NOT establish the wedge is gone.** The cogcwd default arm wedged once in c61 and once in c62; here it ran 0 of 3. No fix
+  has landed, so by `CLAUDE.md` zero tolerance the defect stays open. Two readings fit equally and this crossing cannot separate them:
+  the rate is low, or the +600 B of marks moved a race (a timing-sensitive H-params / stranded-caller shape would do exactly that).
+  No run fell inside the first 3.5 min after the cycle, where c62's wedge landed (1.6 min).
+
 ## Revision history
 
 - 2026-10-05 — created from crossing 59's hand-back (`65f6aea`) and the symptom census of every log on disk.
+- 2026-10-05 — §8 added from crossing 63 (`75d17ac`): 6 of 6 green, no wedge, instrument live.
