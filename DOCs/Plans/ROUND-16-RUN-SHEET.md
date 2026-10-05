@@ -403,8 +403,8 @@ Lexar, then on the Gigastone 8GB. Stephen 2026-10-05: *"maybe the right move nex
 two cards, as planned."* The parade is also the widest hunt for «#208» on the instrumented build (crossing 61's four silent suites
 came from a parade) and the broad check of «#207» on both cards.
 
-**ROOT CAUSE:** not applicable — a CERTIFICATION. Product: two transcripts, each `FAILED SUITES (0)` or the suites that failed, plus
-the named readings below. Open and unreproduced since `05f0e66`: «#208» (DOCs/Analysis/GATE1-LEXAR-FAILURES-2026-10-05.md §8, §10)
+**ROOT CAUSE:** n/a -- measurement run, product is two gate-1 transcripts (a CERTIFICATION), each `FAILED SUITES (0)` or the suites
+that failed, plus the named readings below. Open and unreproduced since `05f0e66`: «#208» (DOCs/Analysis/GATE1-LEXAR-FAILURES-2026-10-05.md §8, §10)
 and «#207» (§9-§10); this parade measures both again.
 
 **SHA to run (SEALED):** `git log --oneline -1 -- src/ diagnostic-tests/` must print **`05f0e66`**;
