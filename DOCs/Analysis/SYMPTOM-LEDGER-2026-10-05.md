@@ -88,7 +88,7 @@ These are causes under investigation, **not proposals**.
 
 ## Findings so far (each verified here, not taken from an agent)
 
-**R2 — the mailbox protocol, modelled exhaustively** (`census-2026-10-05/../` scratch `mbmodel.py`; every
+**R2 — the mailbox protocol, modelled exhaustively** (`census-2026-10-05/mbmodel.py`, `python3` it; every
 interleaving of 1-2 callers × the worker, each step one hub access, mirroring `:6697-6768` and
 `:6170-6562`):
 
