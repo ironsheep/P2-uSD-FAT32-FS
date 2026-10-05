@@ -167,6 +167,14 @@ we are not allowed to suggest [alternatives] until our root cause depth search i
 - **No fix, no design alternative, no source change** until every row is closed. §5's faults are candidate
   causes for rows, not proposals; the earlier wording here that offered a protocol change is withdrawn.
 - **«#207» is a row like any other**, not a decision to close.
+- **The bench comes last.** Stephen: *"before we go to the bench, next, we must have ALL symptoms we see in
+  the logs accounted for in our reasoning/causes/and tests/proofs."* Every row carries its cause, its
+  reasoning and the test/proof that confirms it before any crossing is authored; that crossing then carries
+  every row's proof.
+- **Ledger scope:** every failure on disk since the 09-12 build era, plus every coordination signature
+  (desync, STOPPED, restart storm, impossible value) from any date. **Suspects:** driver, harness, debugger
+  configuration, toolchain/build structure. **Reference build:** `05f0e66`, unchanged during the research.
+- **Ledger file:** `DOCs/Analysis/SYMPTOM-LEDGER-2026-10-05.md`.
 - Doctrine: `.claude/doctrine-overlay.md`, *Instantiates D1*.
 
 ## Revision history
