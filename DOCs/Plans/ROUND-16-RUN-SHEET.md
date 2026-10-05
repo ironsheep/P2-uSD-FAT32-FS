@@ -390,11 +390,92 @@ run observed is in `SOCKET-SHMOO-RUN-NOTES.md`.
 | — | BENCH RUN ORDER — 2026-10-04, CROSSING 59 (at `18bd923`, sealed `6fd3172`). SPENT — RAN as session 153 (`65f6aea`), transcript `sweep_261004-181324.txt`. **Gate 1 on the RED Lexar NOT certified: `FAILED SUITES (2)`** — fatchain #1 one-bit flip (`$E5`→`$F5`, byte 14 of one cluster-1 sector), stress silent after cog-3 `MAILBOX DESYNC` (echo = sent). 27 green, 634/1, audit 23/23. Analysis `DOCs/Analysis/GATE1-LEXAR-FAILURES-2026-10-05.md`. Card 2 not run; certification restarts on both cards after the fixes. |
 | — | BENCH RUN ORDER — 2026-10-05, CROSSING 60 (at `2dc5d9d`). SPENT — RAN as session 153 (`92d62e8`). **The card STORES a bad-CRC write with CMD59 off (status `0`, token `$05`) and DISCARDS it with CMD59 on (`-5`, `$0B`).** stress with the attention probe 5/5 ×3, self-test `1 1 0`, every probe `0`, no desync — the stall did not reproduce. fatchain 2/2. Stephen ruled Option A; landed `b45c340` (TD-011). |
 | — | BENCH RUN ORDER — 2026-10-05, CROSSING 61 (at `c82b699`, sealed `b45c340`). SPENT — RAN as session 153 (`270b669`), transcript `sweep_261004-221003.txt`. **Every named CRC reading fired as pre-registered** (OFF stores; ON 1-bad re-sent and stored; ON every-bad `-5` `$0B` seed kept; CMD24 refusal re-sent; ON after mount; OFF after `stop()`). **Gate 1 NOT certified: `FAILED SUITES (4)`, all silent 0/0 at 121 s** — multicog (worker `-40`, then ~1 KB of raw bytes every 5 s), cogcwd (WEDGE on cmd 35 seq 51, worker frozen at `dispatch`), stress (silent at #1), defrag (cut mid-line). Suites 1-23, 26, 28 green, 600/0. Worker stack deepest 166/256, as before. |
+| — | BENCH RUN ORDER — 2026-10-05, CROSSING 62 (at `6dc7fda`, build `34362c7`). SPENT — RAN as session 153 (`77e60d4`). **7 of 8 green within 5.2 min of a cycle — position is OUT.** The one failure: cogcwd on the CRC-on default, wedged in #4 at 1.6 min (cog 1 on cmd 35 seq 125, `phase=dispatch cmd=35` frozen); its CRC-off twin 5/5. multicog, stress, defrag green on both arms; md5s differ. Analysis §6-§7. |
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-10-05, CROSSING 62. *** THIS IS THE ORDER ***
+# ⭐ BENCH RUN ORDER — 2026-10-05, CROSSING 63. *** THIS IS THE ORDER *** — AUTHORED, NOT FLIPPED (Stephen: prepare, do not send)
 
+**PLAN ITEM:** «#208» (reopened by gate 1, «#205») — locate the cmd-35 (`WRITE_H`) wedge inside the worker: which of the eight
+new write-handle phase points it stops at, and whether the worker cog is still running.
+
+**ROOT CAUSE:** DOCs/Analysis/GATE1-LEXAR-FAILURES-2026-10-05.md §6-§7 — **not named; this crossing is a DISCRIMINATION.** By
+reading, the wedged command is a short append that should take microseconds with no card I/O, so the pinned WORKER line names one
+of H-wild (running but not the code as written), H-halt (the cog stopped), H-params (another caller's parameters) or a stranded
+caller.
+
+**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print **`05f0e66`**; `git log --oneline -1 -- src/micro_sd_fat32_fs.spin2`
+must print **`05f0e66`**; `git log --oneline -1 -- src/regression-tests/` must print **`05f0e66`**. Anything else: stop, hand back.
+
+**BUILD:** the harness's ordinary suite build, plus `-D SD_TEST_CRC_DEFAULT_OFF` exactly where written. ⛔ No `--stack-report`.
+
+⚠ **ASK STEPHEN FOR A POWER CYCLE FIRST.** Run 1's reformat is the first program after it (crossing 62's wedge came 1.6 min in).
+
+**CARD: the RED Lexar A1 V30 U3 64GB (`$3354_9024`)**, seated. Format authority: Stephen 2026-09-12 and 2026-09-23 01:11Z.
+
+⚠ **If a checked reformat reports `Could not initialize SD card`**, record which run came before it, ask Stephen for a power cycle,
+and continue with the next run.
+
+⛔ **Every command is one bare allowlisted call from `tools/`**: `./run_regression.sh --reformat-only` (checked) before **every**
+run, then `./run_test.sh ../src/regression-tests/<suite>.spin2 [-D …] -t N`. Never chain, never parallel, no re-runs.
+
+⭐ **BOARD TIME: about 4 minutes if nothing wedges; at most about 15** (each wedge runs to its `-t`, chosen so the 60 s WEDGE banner
+prints).
+
+## THE RUNS — product-first, alternating
+
+| # | suite / arm | `-t` | THE READING to copy into the hand-back |
+|---|---|---|---|
+| 1 | `SD_RT_cogcwd_tests` (first suite after the cycle) | 90 | totals or die point; **if it wedges: the first and the last WORKER line verbatim (phase, arg, `cog=`), the MAILBOX line, the WEDGE banner**, and the test number |
+| 2 | `SD_RT_cogcwd_tests -D SD_TEST_CRC_DEFAULT_OFF` | 90 | as run 1 |
+| 3 | `SD_RT_cogcwd_tests` | 90 | as run 1 |
+| 4 | `SD_RT_cogcwd_tests -D SD_TEST_CRC_DEFAULT_OFF` | 90 | as run 1 |
+| 5 | `SD_RT_cogcwd_tests` | 90 | as run 1 |
+| 6 | `SD_RT_stress_tests` | 120 | totals or die point; as run 1 if it stalls; every `MAILBOX DESYNC` line |
+
+⛔ **Do not stop at a failure — each die point is the datum.** Let each dead run reach its `-t`; the next download resets the P2.
+
+## Pre-registered readings — of a WORKER line that stops changing
+
+| reading | means |
+|---|---|
+| `cog=STOPPED` | **H-halt** — the worker cog died; its phase is the last point it passed |
+| `cog=running phase=dispatch` | stuck between the latch and `do_write_h`'s first statement → **H-wild** |
+| `wrh-entry` / `wrh-accepted` / `wrh-copied` / `wrh-returned` frozen, `cog=running`, args sane | **H-wild** at that point |
+| `wrh-entry handle` outside 0..5, or `wrh-accepted count` not 9, 2 or 64 | **H-params** — another caller's parameters |
+| `wrh-flush sector=4_294_967_295` frozen, no `write-data` after it | stuck in a flush of a clean buffer (straight-line code) → **H-wild** |
+| `wrh-loop remaining=` changing while marks move | **H7** — an unmarked loop after all |
+| `phase=idle`, done seq equal to the waiting seq | the worker answered and the caller never woke — **stranded caller** (H5 family) |
+| no wedge in any run | the rate is low or the added marks moved a race — itself a reading |
+
+Known framework behaviour, NOT findings: `[exec=N decl=1]` on passing tests; INIT lines for cog 3; `evaluateSubValue` prints only on
+a failure.
+
+## The seven attributes
+
+**purpose** discrimination: where the cmd-35 wedge stops · **hardware risk** formatting the Lexar (authorised) · **who can observe**
+the bench agent alone · **runs that carry state** none; every run starts from a checked reformat · **run length** ≤ 120 s each,
+6 runs · **repeatability** cogcwd ×5 · **variant matrix** one SHA, one `-D` arm, alternating.
+
+## Read into the hand-back
+
+One row per run: order · arm · UTC start · minutes since the cycle · totals or die point · the reading verbatim · log name. Any
+reformat that failed to init. Versions once, the false-abort count.
+
+## THE HAND-BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+Stop anything you start in the background before reporting. If the SHA gate fails at pickup, hand back without running.
+
+---
+
+# BENCH RUN ORDER — 2026-10-05, CROSSING 62. SPENT — see the status table.
 **PLAN ITEM:** «#205», with «#208» — decide what made crossing 61's four suites go silent: their POSITION in a long run after a
 power cycle (they were suites 24-29, all past ~25 minutes; the parked «#167» shape), or the new CRC-ON default of `b45c340`
 (crossing 59 at `6fd3172`, CRC off, lost only stress), or neither.
