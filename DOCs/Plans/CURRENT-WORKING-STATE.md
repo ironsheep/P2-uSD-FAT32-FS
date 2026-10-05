@@ -157,14 +157,17 @@ unclaimed.
 
 ---
 
-## 9 · Decisions that are Stephen's
+## 9 · The rule this research runs under (Stephen, 2026-10-05)
 
-1. Approve the research order in §7 (R1 + R2 first, R5 alongside).
-2. When F-A/F-B are confirmed by R2, whether the mailbox protocol change (wait on a condition, latch all
-   parameters and the caller at dispatch) lands before gate 1 restarts — it changes the hottest path in the
-   driver.
-3. «#207»: close as "not reproducible; the mechanism that fits is covered and measured", or keep open
-   pending R1/R5 (it may belong to the corruption class).
+*"We do deep root-cause research until we have explained everything we have with a root cause for each …
+we are not allowed to suggest [alternatives] until our root cause depth search is fully complete."*
+
+- **The deliverable is a symptom ledger with every row closed** — each observed failure, its named root
+  cause, the code that produces it, and why it does not occur where it did not occur.
+- **No fix, no design alternative, no source change** until every row is closed. §5's faults are candidate
+  causes for rows, not proposals; the earlier wording here that offered a protocol change is withdrawn.
+- **«#207» is a row like any other**, not a decision to close.
+- Doctrine: `.claude/doctrine-overlay.md`, *Instantiates D1*.
 
 ## Revision history
 
