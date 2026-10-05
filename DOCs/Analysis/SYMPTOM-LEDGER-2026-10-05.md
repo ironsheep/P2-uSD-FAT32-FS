@@ -147,6 +147,23 @@ row: 10-02 21:01 `Could not initialize SD card` 15 s after error_injection's CMD
 lines vs 288 longs); `moveFile`'s injected-failure path as the storm source (R1); the skew hook as S4b's
 source (not compiled in those suites); other writers of `mb_seq`/`mb_seq_echo`.
 
+**Inline PASM writing interpreter registers — EXCLUDED.** All 11 inline blocks reference only locals within
+the method's first 16 longs (highest index 13; `census-2026-10-05/` scratch `inline_locals.py`), none uses
+`PTRA`/`PTRB`/`PA`/`PB`, block moves, hub writes, calls or the LUT. The one event write is `SETSE1`
+(`configureEvent`, `:10747`) — open whether the interpreter or debugger relies on SE1.
+
+**§C7 · The debugger is an eighth coordination mechanism, serialized by hardware `LOCK[15]`.** P2KB
+`p2kbSpin2Debug`: *"DLY(ms) … RELEASES LOCK[15] while it waits, so other cogs can emit DEBUG output"* — the
+debugger takes lock 15 by number. Every debug-enabled cog (all eight under `DEBUG_COGS $FF`) contends for
+it on every `debug()`, and the debug ISR saves and restores the cog's registers through the upper 16 KB of
+hub (`p2kbArchDebugInterrupt`). Two interactions with our own code are now named and OPEN: (a) the
+driver's `api_lock := LOCKNEW()` (`:1961`) collides with it if the allocator ever hands out 15 — whether
+the debugger reserves 15 in the allocator is unknown; (b) `COGSTOP` releases locks the stopped cog holds
+(measured in this project, memory `reference_cogstop_releases_held_locks`), so a cog stopped inside a debug
+print releases the debugger's lock under it. S5/S8/S14 — wrong values in DEBUG OUTPUT — are exactly what a
+corrupted debug ISR context would print. **Source needed:** the Spin2 debugger's ISR (P2KB cites
+`Spin2_debugger.spin2` v51 but exposes no entry for it).
+
 **§C6 · A hub access that does not happen (lost write / stale read).** What S4b requires and what R4 shows
 (a caller's `op_cmd`/`mb_inflight_cmd` reading 0). The only documented P2 mechanism found so far is E7, which
 needs a no-wait `RDFAST` — not in the driver. Whether the Spin2 interpreter or the debugger issues one is

@@ -82,6 +82,7 @@ in the symptom set is a violation of one of them.
 | M4 | **Cog lifecycle** (`cogspin`, `COGSTOP`, `COGCHK`, cog ids) | driver `:1994`, `:2063`; harness launches/reaps in multicog, cogcwd, stress, the suite cog in every suite | a cog id names the cog it was issued for; a stack serves one cog at a time |
 | M5 | **Shared memory ownership** (DAT buffers, stacks, framework ledger) | driver DAT; `isp_rt_utilities` DAT; per-suite stacks | every hub byte has one writer at a time, and only its owner writes it |
 | M6 | **The debug subsystem** (debug ISR, upper 16 KB of hub, the shared serial TX) | every `debug()` in every debug-enabled cog; `DEBUG_COGS` `$FF` by default (multicog `%11`) | a debug interrupt is invisible to the interrupted code, and nothing but the debugger writes its hub region |
+| M8 | **The debugger's own lock** — hardware `LOCK[15]`, taken by number (P2KB `p2kbSpin2Debug`: `DLY()` releases it) | every `debug()` from every debug-enabled cog | exactly one cog emits at a time, and no other code takes or releases lock 15 |
 | M7 | **Pins** (one owning cog per pin) | worker owns the SD pins; debug TX pin owned by the debugger | exactly one cog drives each pin (doctrine-overlay D6) |
 
 ---
