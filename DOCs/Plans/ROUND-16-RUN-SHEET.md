@@ -392,10 +392,11 @@ run observed is in `SOCKET-SHMOO-RUN-NOTES.md`.
 | — | BENCH RUN ORDER — 2026-10-05, CROSSING 61 (at `c82b699`, sealed `b45c340`). SPENT — RAN as session 153 (`270b669`), transcript `sweep_261004-221003.txt`. **Every named CRC reading fired as pre-registered** (OFF stores; ON 1-bad re-sent and stored; ON every-bad `-5` `$0B` seed kept; CMD24 refusal re-sent; ON after mount; OFF after `stop()`). **Gate 1 NOT certified: `FAILED SUITES (4)`, all silent 0/0 at 121 s** — multicog (worker `-40`, then ~1 KB of raw bytes every 5 s), cogcwd (WEDGE on cmd 35 seq 51, worker frozen at `dispatch`), stress (silent at #1), defrag (cut mid-line). Suites 1-23, 26, 28 green, 600/0. Worker stack deepest 166/256, as before. |
 | — | BENCH RUN ORDER — 2026-10-05, CROSSING 62 (at `6dc7fda`, build `34362c7`). SPENT — RAN as session 153 (`77e60d4`). **7 of 8 green within 5.2 min of a cycle — position is OUT.** The one failure: cogcwd on the CRC-on default, wedged in #4 at 1.6 min (cog 1 on cmd 35 seq 125, `phase=dispatch cmd=35` frozen); its CRC-off twin 5/5. multicog, stress, defrag green on both arms; md5s differ. Analysis §6-§7. |
 | — | BENCH RUN ORDER — 2026-10-05, CROSSING 63 (at `bc6f8fa`, build `05f0e66`). SPENT — RAN as session 154 (`75d17ac`). **6 of 6 green, NO wedge** — cogcwd 5/5 ×5 (3 default, 2 CRC-off), stress 5/5, desyncs 0, all 3.5-5.2 min (lower bound) after a cycle. The `cog=running` field and live phases print; no `wrh-*` phase ever printed. Defect stays open. Analysis §8. |
+| — | BENCH RUN ORDER — 2026-10-05, CROSSING 64 (at `1264baa`, build `05f0e66` + md5-gated OLD tree `8213362`). SPENT — RAN as session 154 (`0acff86`). **Lexar 16/16, NO wedge** (cogcwd 12/12, 7 inside 3.5 min of the cycle). **Violet `$0000_0F14`:** OLD 12/13 ×4 — #13 only, a count-vs-status artifact of the arm's build (the container's error), every content test passed; SCK-ONLY and TODAY 13/13 ×4; cogcwd 5/5 ×3. «#207» positive control did NOT fire. Analysis §10. |
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-10-05, CROSSING 64. *** THIS IS THE ORDER ***
+# BENCH RUN ORDER — 2026-10-05, CROSSING 64. SPENT — see the status table.
 
 **PLAN ITEM:** «#208» and «#207», both reopened by gate 1 («#205») — (1) catch the cmd-35 (`WRITE_H`) wedge on the instrumented
 build, including inside the first 3.5 min after a cycle, which crossing 63 never sampled; (2) settle whether «#207»'s content failure

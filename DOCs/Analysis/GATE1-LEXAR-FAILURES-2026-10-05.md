@@ -206,8 +206,34 @@ Container md5s of the three `write_integrity` binaries differ (`b8fa0707…` / `
 | TODAY fails | live on the shipping build; its offset/expected/actual is half B's symptom |
 | OLD 0/4 | **no control** — the rate fell or the card changed; nothing is concluded, and that is reported |
 
+## 10 · Crossing 64 (hand-back `0acff86`) — neither defect reproduced, and the OLD arm's failure is ours
+
+All 31 transcripts were read here (16 Lexar, 15 violet; OLD logs under `.claude/c64-old/tools/logs/`), not taken from the hand-back.
+
+**«#208» — 0 wedges in 15 cogcwd runs** (12 Lexar, 3 violet), **7 of them started inside 3.5 min of a cycle** (0.3-3.2 min), every
+one `cog=running`, `WORKER STACK depth=65 guard=intact`. Tally on the cogcwd default arm: **before the `05f0e66` marks, 2 wedges in 2
+default runs** (c61, c62); **after them, 0 in 18** (c63 3, c64 15). The rate before is n=2 and cannot be called a rate, but 0/18 at a
+2/2 prior is not what "the rate is merely low" predicts. **Leading reading (OPEN): the +600 B of marks moved a timing-dependent race**
+— the shape H-params and the stranded caller (§7) would both have. Discriminator: the same suite on `34362c7` (the c62 build, the
+last without the marks) alternating with `05f0e66`, from a cycle.
+
+**«#207» — the positive control did NOT fire.** The OLD arm (driver `8213362`, the build that failed #10/#11 on this card on 09-22)
+passed **every content test, #1-#12, 4 of 4**. Its one failure, #13 at `2` where `0` was expected on both the write and the read
+status, is **an artifact of how the arm was built, and the error is the container's**: at `8213362` `writeSectorsRaw` and
+`readSectorsRaw` returned a **sector count** (`RAW_COUNT = 2`); task 200 made them return a **status**, and today's test asserts
+the status. The arm was verified to COMPILE and its binaries to DIFFER — not that the test's contract matched the old driver. So the
+pre-registered row that fired is **"OLD 0/4 — no control, nothing concluded"**. SCK-ONLY and TODAY were 13/13 ×4 each on violet;
+TODAY 13/13 ×4 on the Lexar.
+
+**What this does establish:** the 09-22 content failure does not reproduce on the driver it occurred on, on the card it occurred on,
+with today's test. So the variable that changed is **not the driver**: what is left is the test file and framework (today's vs
+`8213362`'s, 131 lines plus `isp_rt_utilities`), the host/harness, or board/card state. **Discriminator: the pure `8213362` tree —
+its own test, its own framework — on `$0000_0F14`.** Fails → the test-side changes since then hide it or fixed it (either way a named
+difference to read); 0/4 → «#207» is not reproducible by any build, and its remaining evidence is the 09-22 logs alone.
+
 ## Revision history
 
 - 2026-10-05 — created from crossing 59's hand-back (`65f6aea`) and the symptom census of every log on disk.
 - 2026-10-05 — §8 added from crossing 63 (`75d17ac`): 6 of 6 green, no wedge, instrument live.
 - 2026-10-05 — §9 added: «#207»'s full symptom census and the three-arm discriminator for crossing 64.
+- 2026-10-05 — §10 added from crossing 64 (`0acff86`): no wedge in 15; the OLD arm's #13 failure is a count-vs-status artifact.
