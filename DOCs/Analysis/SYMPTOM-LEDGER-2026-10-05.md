@@ -161,7 +161,14 @@ driver's `api_lock := LOCKNEW()` (`:1961`) collides with it if the allocator eve
 the debugger reserves 15 in the allocator is unknown; (b) `COGSTOP` releases locks the stopped cog holds
 (measured in this project, memory `reference_cogstop_releases_held_locks`), so a cog stopped inside a debug
 print releases the debugger's lock under it. S5/S8/S14 — wrong values in DEBUG OUTPUT — are exactly what a
-corrupted debug ISR context would print. **(b) narrowed:** no test worker prints after publishing its
+corrupted debug ISR context would print. **(a) EXCLUDED:** P2KB `p2kbSpin2Locknew` — *"A DEBUG build takes one of the sixteen locks before your
+program runs"*; lock 15 is reserved in the allocator, so `api_lock` can never be 15. **What a debug build
+takes** (P2KB `p2kbSpin2DbgDebugStrategyGuide`, *what_a_debug_build_takes_from_your_program*), each now a
+constraint the ledger must account for: an interrupt with register save/restore **at every COGINIT on
+every enabled cog** (S18); **"Leaving the default [DEBUG_COGS] corrupted streamer accumulators by
+1,000,000-7,000,000"** (measured — the worker streams); the top 16 KB of hub write-protected with writes
+**silently dropped**; P62 reconfigured by every `debug()`; and a **16 KB debug-data cap that fails
+silently — "output dies partway through a report with no end marker"** (S3c's shape). **(b) narrowed:** no test worker prints after publishing its
 status — the status write is each worker's last statement before it returns (multicog `:590-594`, cogcwd
 `:531-539`, stress `:617-620`) — so the harness's `cogstop` cannot catch a worker mid-print; the remaining
 `cogstop` is the suite-cog timeout (`isp_rt_utilities.spin2:1021`). **Source needed:** the Spin2 debugger's ISR (P2KB cites
