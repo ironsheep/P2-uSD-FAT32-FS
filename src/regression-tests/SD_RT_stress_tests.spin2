@@ -7,7 +7,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... MAR 2026
-''   Updated.... 23 SEP 2026
+''   Updated.... 5 OCT 2026
 ''
 '' =================================================================================================
 
@@ -55,6 +55,15 @@ CON
      STATUS_PASS      = 2
      STATUS_FAIL      = -1
 
+#ifdef ST_ARM_ATN_PROBE
+     ' ATN probe (see the arm's note below the #pragma lines)
+     ATN_ROLE_SUITE   = 0            ' record slot: the suite cog (runSuiteBody)
+     ATN_ROLE_WORKER  = 1            ' record slot: the stress worker (workerDispatch)
+     ATN_ROLES        = 2
+     ATN_EVENT_BIT    = 14           ' event 14 = "attention requested by another cog" (Silicon Doc v35 EVENTS)
+     ATN_UNSAMPLED    = -1           ' a record slot no sample point has reached
+#endif
+
 ' Enable all features for testing
 #pragma exportdef SD_INCLUDE_ALL
 #pragma exportdef SD_INCLUDE_STACK_CHECK
@@ -65,6 +74,49 @@ CON
 ' same reason it does not imply STACK_CHECK: the stamp is a hub write inside the timed
 ' path, and the characterization instruments must not be measuring it.
 #pragma exportdef SD_INCLUDE_MAILBOX_CHECK
+
+' -------------------------------------------------------------------------------------------
+' MEASUREMENT ARM, OFF BY DEFAULT: -D ST_ARM_ATN_PROBE  (tasks 207/208, hypothesis H5 in
+' DOCs/Analysis/GATE1-LEXAR-FAILURES-2026-10-05.md section 3)
+'
+' The question: does a caller cog's WAITATN in send_command return early because an
+' attention was ALREADY PENDING on that cog? Every caller cog this suite launches -- the
+' suite cog (runSuiteBody, cog 1 in the 2026-10-04 log) and the stress worker (workerDispatch,
+' cog 3) -- samples its own ATN event flag at ENTRY, again IMMEDIATELY BEFORE ITS FIRST
+' DRIVER CALL, and again AFTER ITS LAST ONE. Samples are stored, never printed where they
+' are taken, and nothing is emitted between driver calls in a loop. The stress worker prints
+' its record once, after its last call; the suite cog prints its entry/pre-call pair right
+' after mount() -- before any other caller cog exists -- so it survives a later stall, and
+' its after-last-call sample at the very end. A worker that hangs inside a call cannot
+' print; waitForWorkers()'s timeout branch prints its record from the suite cog instead.
+'
+' *** THE SAMPLE MUST NOT CONSUME WHAT IT MEASURES. *** POLLATN() returns the flag AND
+' CLEARS IT, so polling at entry would itself remove a stale attention before the first
+' WAITATN -- the arm would then be testing "clear a stale ATN at entry", a different
+' experiment. The entry and pre-call samples therefore use atnPeek(): GETBRK D WC returns
+' the cog's 16 event flags in D[15:0] without clearing them, and ATN is event 14 (P2KB
+' p2kbPasm2Getbrk and p2kbArchEventSystem, from Silicon Doc v35). That reading is
+' DOCUMENT-DERIVED and UNMEASURED on this silicon, so the suite cog ends with a CONTROL:
+' it sends COGATN to itself and reads peek / POLLATN / peek, which must print 1 1 0. Any
+' other triple means atnPeek() is not reading the ATN flag and the entry readings are void.
+' POLLATN() is used only after a cog's last driver call, where clearing changes nothing.
+'
+' PRE-REGISTERED READINGS (per caller cog):
+'   entry=1                       an attention reached the cog before it had sent anything --
+'                                 at COGINIT or before it existed. The next question is the
+'                                 sender: the DEBUG interrupt taken on COGINIT, or a worker
+'                                 COGATN aimed at a stale pb_caller.
+'   entry=0, before-first-call=1  something between entry and the first call delivered it.
+'   0 / 0, after-last-call=1      an attention arrived DURING the cog's run and was left over:
+'                                 the +1 offset of section 2 (a real worker COGATN outliving an
+'                                 early wake) predicts exactly one left pending at the end.
+'   0 / 0 / 0 and a desync        no stray was pending at entry or left at exit. This does NOT
+'                                 by itself exclude a stray arriving mid-run that a later wake
+'                                 absorbed; it excludes H5 in its "pending before the first
+'                                 call" form, which is the form this arm tests.
+'   after-last-call caveat        a worker COGATN for the cog's LAST command can land after the
+'                                 exit sample, so after-last-call=0 is not proof of no leftover.
+' -------------------------------------------------------------------------------------------
 
 OBJ
     sd    : "micro_sd_fat32_fs"
@@ -114,6 +166,16 @@ test_phase      LONG    0
 sector_errors   LONG    0             ' Data mismatch count (main reader)
 main_cycles_ok  LONG    0             ' Successful open/close cycles (main)
 
+#ifdef ST_ARM_ATN_PROBE
+' ATN probe records, one slot per caller-cog role (ATN_ROLE_SUITE, ATN_ROLE_WORKER). -1 means
+' "not sampled yet", so a cog that never reached a sample point reads as such, not as 0.
+atn_entry       LONG    ATN_UNSAMPLED[ATN_ROLES]    ' atnPeek() at the cog's first statement
+atn_precall     LONG    ATN_UNSAMPLED[ATN_ROLES]    ' atnPeek() immediately before its first driver call
+atn_seq_floor   LONG    ATN_UNSAMPLED[ATN_ROLES]    ' last mailbox seq stamped before that call; its own first seq is greater
+atn_exit        LONG    ATN_UNSAMPLED[ATN_ROLES]    ' atnPeek() after its last driver call returned
+atn_exit_poll   LONG    ATN_UNSAMPLED[ATN_ROLES]    ' POLLATN() right after that (clears; the run is over)
+#endif
+
 
 CON { suite cog }
 
@@ -161,7 +223,13 @@ PRI runSuiteBody()
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
 
+#ifdef ST_ARM_ATN_PROBE
+    atn_entry[ATN_ROLE_SUITE] := atnPeek()                                      ' FIRST statement: nothing has run on this cog yet
+#endif
     runTests()
+#ifdef ST_ARM_ATN_PROBE
+    reportSuiteAtnExit()
+#endif
     suite_done := 1
 
 PRI runTests() | status, secPerClus, cBytes, freeSec, freeClus, needClus
@@ -180,7 +248,16 @@ PRI runTests() | status, secPerClus, cBytes, freeSec, freeClus, needClus
     launched_cogs[0] := -1
 
     ' Mount the filesystem
+#ifdef ST_ARM_ATN_PROBE
+    atn_seq_floor[ATN_ROLE_SUITE] := sd.mailboxInflightSeq()                    ' a DAT read, no send_command
+    atn_precall[ATN_ROLE_SUITE] := atnPeek()                                    ' IMMEDIATELY before this cog's first driver call
+#endif
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+#ifdef ST_ARM_ATN_PROBE
+    ' Printed HERE, after mount and before any other caller cog exists, so the reading
+    ' survives a later stall -- and no timed path is running for it to perturb.
+    debug("  [atn probe] suite cog ", udec_(COGID()), ": ATN pending at entry=", sdec_(atn_entry[ATN_ROLE_SUITE]), " before first driver call=", sdec_(atn_precall[ATN_ROLE_SUITE]), " (non-clearing peek); last seq before that call=", sdec_(atn_seq_floor[ATN_ROLE_SUITE]), "; mount status=", sdec_(status))
+#endif
     ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")
         debug("ERROR: Could not mount SD card - aborting stress tests!")
         return
@@ -496,12 +573,27 @@ PRI workerDispatch(worker_id)
     '
     ' @param worker_id - Worker identifier (always 0)
 
+#ifdef ST_ARM_ATN_PROBE
+    atn_entry[ATN_ROLE_WORKER] := atnPeek()                                     ' FIRST statement: nothing has run on this cog yet
+#endif
     repeat until sync_barrier <> 0
 
+#ifdef ST_ARM_ATN_PROBE
+    atn_seq_floor[ATN_ROLE_WORKER] := sd.mailboxInflightSeq()                   ' a DAT read, no send_command
+    atn_precall[ATN_ROLE_WORKER] := atnPeek()                                   ' IMMEDIATELY before this cog's first driver call
+#endif
     case test_phase
         6: workerTest6_Writer(worker_id)
         8: workerTest8_DualReader(worker_id)
         9: workerTest9_RapidOpenClose(worker_id)
+#ifdef ST_ARM_ATN_PROBE
+    ' Every worker test returns here on its normal AND its failure path, so this is the
+    ' single print point, after the cog's last driver call. A worker that hangs inside a
+    ' call never gets here; waitForWorkers()'s timeout branch prints its record instead.
+    atn_exit[ATN_ROLE_WORKER] := atnPeek()
+    atn_exit_poll[ATN_ROLE_WORKER] := (POLLATN() <> 0) ? 1 : 0                  ' clears -- harmless now, the run is over
+    debug("  [atn probe] caller cog ", udec_(COGID()), " (test ", udec_(test_phase), "): ATN pending at entry=", sdec_(atn_entry[ATN_ROLE_WORKER]), " before first driver call=", sdec_(atn_precall[ATN_ROLE_WORKER]), " after last call=", sdec_(atn_exit[ATN_ROLE_WORKER]), " then POLLATN=", sdec_(atn_exit_poll[ATN_ROLE_WORKER]), "; last seq before its first call=", sdec_(atn_seq_floor[ATN_ROLE_WORKER]))
+#endif
 
 
 PRI workerTest6_Writer(worker_id) | handle, iter, bytesWritten, startVal
@@ -602,6 +694,15 @@ PRI resetWorker()
     worker_status[0] := STATUS_RUNNING
     worker_result[0] := 0
     worker_errors[0] := 0
+#ifdef ST_ARM_ATN_PROBE
+    ' Each launch is a new cog and gets a fresh record; "not sampled" must not inherit
+    ' the previous launch's values.
+    atn_entry[ATN_ROLE_WORKER] := ATN_UNSAMPLED
+    atn_precall[ATN_ROLE_WORKER] := ATN_UNSAMPLED
+    atn_seq_floor[ATN_ROLE_WORKER] := ATN_UNSAMPLED
+    atn_exit[ATN_ROLE_WORKER] := ATN_UNSAMPLED
+    atn_exit_poll[ATN_ROLE_WORKER] := ATN_UNSAMPLED
+#endif
 
 
 PRI launchWorker0()
@@ -655,6 +756,11 @@ PRI waitForWorkers()
     ' its own, which it always does: every wait under the worker is bounded since 4bead7f.
     worker_status[0] := STATUS_FAIL
     debug("  WORKER 0 cog ", sdec_(launched_cogs[0]), " still in a driver call -- left running, mailbox cog ", sdec_(sd.mailboxInflightCog()), " cmd ", udec_(sd.mailboxInflightCmd()), " seq ", udec_(sd.mailboxInflightSeq()))
+#ifdef ST_ARM_ATN_PROBE
+    ' The hung worker cannot print its own record, so its entry and pre-call samples are
+    ' printed from here. after-last-call reads -1 (never sampled) because it never returned.
+    debug("  [atn probe] HUNG caller cog ", sdec_(launched_cogs[0]), " (test ", udec_(test_phase), "): ATN pending at entry=", sdec_(atn_entry[ATN_ROLE_WORKER]), " before first driver call=", sdec_(atn_precall[ATN_ROLE_WORKER]), " after last call=", sdec_(atn_exit[ATN_ROLE_WORKER]), "; last seq before its first call=", sdec_(atn_seq_floor[ATN_ROLE_WORKER]))
+#endif
     ' Clear the roster entry, not the cog: this is what keeps stopWorkerCogs() below from
     ' ever reaching a cogstop() on it too.
     launched_cogs[0] := -1
@@ -720,6 +826,56 @@ PRI cleanupStressFiles()
     sd.deleteFile(@stressReadFile)
     sd.deleteFile(@stressWriteFile)
     debug("  Stress test files cleaned up")
+
+#ifdef ST_ARM_ATN_PROBE
+
+PRI atnPeek() : bPending | eventFlags
+    ' Read THIS cog's ATN event flag WITHOUT clearing it.
+    '
+    ' POLLATN() would answer the same question and then clear the flag, which at a cog's
+    ' entry removes the very stale attention the probe is looking for. GETBRK D WC returns
+    ' the 16 event flags in D[15:0] and clears nothing (P2KB p2kbPasm2Getbrk, Silicon Doc
+    ' v35); ATN is event 14. Document-derived, not yet measured here -- the self-COGATN
+    ' control in reportSuiteAtnExit() is what confirms or voids it.
+    '
+    ' @returns bPending - 1 if an attention is pending on this cog, 0 if not
+    ' @local eventFlags - GETBRK WC result; bits 15:0 are the event flags
+
+    ORG
+              GETBRK    eventFlags              WC      '  D[15:0] = event flags, none cleared
+    END
+    bPending := (eventFlags >> ATN_EVENT_BIT) & 1
+
+PRI reportSuiteAtnExit() | controlPeek, controlPoll, controlAfter
+    ' The suite cog's after-last-call sample, then the CONTROL that validates atnPeek().
+    '
+    ' Runs after runTests() has returned, so every driver call this cog makes is behind it
+    ' and the stress worker has finished (or, hung, been left alone) -- nothing timed is
+    ' left to perturb, and clearing the flag with POLLATN() can no longer change any outcome.
+    '
+    ' THE CONTROL: this cog strobes its own ATN, so the flag is KNOWN to be set. A peek
+    ' that reads it, a POLLATN() that consumes it and a second peek that then finds it
+    ' gone must print 1 1 0. Any other triple voids every atnPeek() reading in this log:
+    '   0 1 0  -- GETBRK D[14] is not the ATN flag (the peek is blind)
+    '   1 1 1  -- the peek reads something that POLLATN() does not clear
+    '   0 0 0  -- a cog's COGATN to itself did not set its own flag; the control could
+    '             not be built this way, so the peek is UNVALIDATED rather than wrong
+    '
+    ' @local controlPeek - atnPeek() after the self-COGATN (expect 1)
+    ' @local controlPoll - POLLATN() after that (expect 1, and it clears)
+    ' @local controlAfter - atnPeek() after the clear (expect 0)
+
+    atn_exit[ATN_ROLE_SUITE] := atnPeek()
+    atn_exit_poll[ATN_ROLE_SUITE] := (POLLATN() <> 0) ? 1 : 0
+
+    COGATN(1 << COGID())
+    controlPeek := atnPeek()
+    controlPoll := (POLLATN() <> 0) ? 1 : 0
+    controlAfter := atnPeek()
+
+    debug("  [atn probe] suite cog ", udec_(COGID()), " after its last driver call: ATN pending=", sdec_(atn_exit[ATN_ROLE_SUITE]), " then POLLATN=", sdec_(atn_exit_poll[ATN_ROLE_SUITE]))
+    debug("  [atn probe] CONTROL, COGATN to self: peek=", udec_(controlPeek), " POLLATN=", udec_(controlPoll), " peek after=", udec_(controlAfter), " -- must read 1 1 0, or every peek above is void")
+#endif
 
 con { license }
 

@@ -6,7 +6,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... FEB 2026
-''   Updated.... 23 SEP 2026
+''   Updated.... 5 OCT 2026
 ''
 '' =================================================================================================
 ''
@@ -23,7 +23,7 @@
 ''
 '' Test groups:
 ''   - Forced Read CRC Errors (retry behavior, exhaustive failure, recovery)
-''   - Forced Write CRC Errors (card rejection, recovery)
+''   - Forced Write CRC Errors (the card's answer to a bad data CRC, CMD59 off and on; recovery)
 ''   - Test Hook State Management (clearTestErrors reset)
 ''   - Multi-Block Read CRC (CMD18 mismatch is reported, not counted as read)
 ''   - Register CRC (CSD/CID/SCR/CMD6/SD Status validation and its retry)
@@ -65,6 +65,16 @@ CON
      ' Same scratch region SD_RT_raw_sector_tests uses (100_000..100_004), clear
      ' of it, and guarded by a capacity check rather than assumed.
      CRC_SCRATCH_SEC = 100_010
+
+     ' Test 4's patterns (fillBufferWithPattern start values). Each SEED/BAD pair differs
+     ' at EVERY byte offset ($A5 vs $5A differ by $4B, $C3 vs $3C by $87, never 0 mod 256),
+     ' so a read-back byte belongs to exactly one of the two and the counts are exact. The ON
+     ' limb uses a different pair from the OFF limb so its read-back cannot be satisfied by
+     ' what the OFF limb left behind.
+     WCRC_OFF_SEED   = $A5                                                      ' written first, good CRC, CMD59 off
+     WCRC_OFF_BAD    = $5A                                                      ' then written with the CRC inverted
+     WCRC_ON_SEED    = $C3                                                      ' same, with CMD59 on
+     WCRC_ON_BAD     = $3C
 
 ' SD_INCLUDE_ALL no longer implies TEST_HOOKS (2026-09-04) -- this suite
 ' uses fault injection, so it asks for the hooks by name.
@@ -163,7 +173,7 @@ PRI runSuiteBody()
     runTests()
     suite_done := 1
 
-PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, retryAfter, mismatchBefore, mismatchAfter, errCount, bDummyCrcCard, bPatternOk, readStatus, failPath, probeCode, probeCodeUnforced, bNoCmdCrcCard, cardSectors, bCmd23Before
+PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, retryAfter, mismatchBefore, mismatchAfter, errCount, bDummyCrcCard, bPatternOk, readStatus, failPath, probeCode, probeCodeUnforced, bNoCmdCrcCard, cardSectors, bCmd23Before, rootSec, limbsRun
 '' Main entry point for CRC validation regression tests
 
     debug(" ")
@@ -308,31 +318,89 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     ' ======================================================================
     utils.startTestGroup(@"Forced Write CRC Errors")
 
-    ' Test 4: Forced write CRC error causes card rejection
-    ' NOTE: Hook must be armed AFTER createFileNew to avoid corrupting directory write
-    utils.startTest(@"Forced write CRC error causes card rejection")
-    sd.clearTestErrors()
-    bytesWritten := 0                                                           ' Zeroed: the checks below run on the skip path too
-    handle := sd.createFileNew(@crcFile2)
-    if handle >= 0
-        utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $55)
-        sd.setTestForceWriteError(1)
-        bytesWritten := sd.writeHandle(handle, @writeBuffer, BUFFER_SIZE)
-        sd.closeFileHandle(handle)
-    errCount := sd.getTestErrorCount()
-    debug("  bytesWritten=", sdec_(bytesWritten), " errCount=", udec_(errCount))
-    if bDummyCrcCard
-        ' Dummy-CRC card: write-side CRC injection is INAPPLICABLE on this card class.
-        ' The driver (commit de9998a) sends $FF $FF idle bytes in place of a calculated
-        ' CRC because the card does not validate write CRC anyway. This bypasses the
-        ' test_force_write_crc_error hook entirely - errCount stays 0 and the write
-        ' completes normally. Pass condition: hook correctly bypassed.
-        utils.evaluateSingleValue(errCount, @"error count == 0 (write-CRC injection bypassed on dummy-CRC card)", 0)
+    ' Test 4: what the CARD says to a data block whose CRC-16 is wrong -- with command-CRC
+    ' checking (CMD59) OFF, the mount default, and then ON.
+    '
+    ' *** WHY THIS TEST WAS REWRITTEN (2026-10-05, tasks 205/207). *** It used to be titled
+    ' "Forced write CRC error causes card rejection" and never looked at the card's answer.
+    ' It armed the hook and called writeHandle(), which only copies into the handle buffer;
+    ' the real writeSector() ran inside closeFileHandle(), whose status was discarded. So
+    ' every log printed bytesWritten=512 and the only assertion was that the hook FIRED --
+    ' a title claiming a rejection that nothing checked.
+    '
+    ' WHY IT MATTERS NOW. mount() leaves CMD59 off, and the 2026-10-04 RED Lexar sweep read
+    ' back ONE flipped bit in one sector after every write returned success (fatchain #1,
+    ' $E5 -> $F5). If this card ignores the data CRC by default, a bit flipped on MOSI
+    ' during a write burst is stored and later read back with a matching CRC -- invisible.
+    ' The spec text names only COMMAND CRC bits as "don't care" in CRC OFF and does not say
+    ' whether CRC ON makes the card check the DATA CRC. That is a property to measure.
+    '
+    ' WHAT THE HOOK PROVES AND WHAT IT CANNOT. setTestForceWriteError() inverts the CRC-16
+    ' writeSector() SENDS, so a genuinely wrong CRC goes out on the wire and the card's
+    ' data-response token is the card's own verdict -- end to end, not our reaction logic.
+    ' The STATUS alone cannot say why a block was refused -- a CRC error and a write error
+    ' both return E_WRITE_REJECTED -- but the token's three bits can ($05 accepted, $0B CRC
+    ' error, $0D write error), so the token is printed, not inferred. On a CW_NO_DATA_CRC card the driver
+    ' overrides the CRC slot with $FFFF AFTER the hook, so the wire never carries the
+    ' inverted CRC there and these readings measure the filler, not the injection.
+    '
+    ' THE RAW PATH, ONE NAMED SECTOR, ONE COMMAND: writeSectorRaw() is a single CMD24 whose
+    ' status is the card's answer, and readSectorRaw() forces a re-read from the card
+    ' (CMD_READ_SECTOR_RAW invalidates the data cache tag first). Each limb seeds the
+    ' scratch sector with a known pattern under a GOOD CRC, then writes a different pattern
+    ' with the CRC inverted, then reads back and counts bytes matching each pattern -- a
+    ' card that ignored the bad CRC stores the new data; one that rejected it keeps the seed.
+    '
+    ' PRE-REGISTERED (written before the bench has run it on the RED Lexar):
+    '   CMD59 OFF -> status 0, token $05, 512 bytes as written: the card does NOT check the
+    '                data CRC by default, and F1's flip had nothing to stop it (H1 stands).
+    '   CMD59 ON  -> status E_WRITE_REJECTED (-5), token $0B, 512 bytes as seeded: CMD59
+    '                protects write data on this card -- and setCommandCRCChecking()'s doc,
+    '                which speaks only of command CRC-7, omits what it most protects.
+    '   ANY OTHER COMBINATION is a reading to copy verbatim, not to interpret here. Notably:
+    '   $0B with CMD59 OFF (the card checks data CRC regardless -- H1's "unchecked" premise
+    '   fails on this card); $05 and stored with CMD59 ON (the card protects nothing even when
+    '   asked); $0B yet the block stored (rejected AND programmed).
+    '
+    ' WHY THE READINGS ARE PRINTED AND NOT SCORED. The style guide asks for the VALUE wherever
+    ' a correct implementation produces a known one. Here no implementation of OURS produces
+    ' it -- the card does, and which answer this card gives is the open question. Scoring a
+    ' guess would make the suite assert the answer it exists to find out. The one value our
+    ' code does determine is scored: the hook fired exactly once per limb that ran.
+    cardSectors := sd.cardSizeSectors()
+    rootSec := sd.debugGetRootSec()                                             ' first data sector: everything below is reserved + FATs
+    if cardSectors > CRC_SCRATCH_SEC AND CRC_SCRATCH_SEC >= rootSec
+        utils.startTest(@"Forced write CRC error: the card's answer with command CRC off and on")
+        debug("  [write-crc] card: command-CRC probe=", udec_(sd.getCommandCRCProbe()), " warnings=", uhex_byte_(sd.cardWarnings()), " scratch sector=", udec_(CRC_SCRATCH_SEC), " first data sector=", udec_(rootSec))
+        limbsRun := 0
+        errCount := 0
+
+        ' Limb 1: CMD59 OFF -- exactly as every mount leaves the card
+        errCount += measureWriteCrcLimb(@"CMD59 OFF", WCRC_OFF_SEED, WCRC_OFF_BAD)
+        limbsRun++
+
+        ' Limb 2: CMD59 ON. A CW_NO_CMD_CRC card already broke once under CMD59 and is refused
+        ' with E_NOT_SUPPORTED; the limb is then NOT RUN, which is unknown, not a pass.
+        status := sd.setCommandCRCChecking(true)
+        if status == sd.SUCCESS
+            errCount += measureWriteCrcLimb(@"CMD59 ON", WCRC_ON_SEED, WCRC_ON_BAD)
+            limbsRun++
+            status := sd.setCommandCRCChecking(false)                           ' back to the shipping default before anything else runs
+            if status <> sd.SUCCESS
+                debug("  [write-crc] WARNING: setCommandCRCChecking(false) returned ", sdec_(status), " -- later tests run with checking in an unknown state")
+        else
+            debug("  [write-crc CMD59 ON] NOT RUN: setCommandCRCChecking(true) returned ", sdec_(status), " (E_NOT_SUPPORTED is ", sdec_(sd.E_NOT_SUPPORTED), ": card flagged CW_NO_CMD_CRC) -- the ON reading is UNKNOWN")
+
+        ' The one value our code determines: one injection per limb that ran -- never "> 0",
+        ' which a hook firing on the wrong write would also satisfy. This holds on a dummy-CRC
+        ' card too: writeSector counts the injection BEFORE it overwrites the CRC slot with
+        ' $FFFF filler for CW_NO_DATA_CRC cards, so the hook fires there and the card is then
+        ' sent filler. (The old dummy-card branch asserted 0, which the driver cannot produce.)
+        if bDummyCrcCard
+            debug("  [write-crc] dummy-CRC card: the CRC slot carried $FFFF filler, so neither limb reads the card's CRC check")
+        utils.evaluateSingleValue(errCount, @"the hook fired once per limb run", limbsRun)
     else
-        ' Real-CRC card: hook should fire and corrupt the CRC sent to the card.
-        ' The card may reject or accept the bad CRC depending on its CRC enforcement,
-        ' but the hook should have triggered at least once.
-        utils.evaluateBool(errCount > 0, @"error was injected", true)
+        debug("  [skip] the write-CRC test needs a scratch sector inside the card (", udec_(cardSectors), " sectors) and past the FATs (first data sector ", udec_(rootSec), "); scratch is ", udec_(CRC_SCRATCH_SEC), " -- NOT RUN, which is UNKNOWN and not a pass")
 
     ' Test 5: Normal write after forced error succeeds
     utils.startTest(@"Normal write after forced error succeeds")
@@ -1027,6 +1095,65 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
 
 
     debug(" ")
+
+PRI measureWriteCrcLimb(pLimbLabel, seedStart, badStart) : hookFired | seedStatus, writeStatus, diagCode, diagR1, diagToken, diagSector, readStatus, matchesBad, matchesSeed, byteIdx, pVerdict
+' One limb of test 4: seed the scratch sector, write it again with the data CRC inverted,
+' read it back, and print the card's answer on ONE line. Measures; asserts nothing.
+'
+' @param pLimbLabel - Which limb this is, for the printed line ("CMD59 OFF" / "CMD59 ON")
+' @param seedStart - Pattern start value written first, under a good CRC
+' @param badStart - Pattern start value then written with the CRC inverted
+' @returns hookFired - getTestErrorCount() after the armed write (1 = the injection ran)
+' @local seedStatus - writeSectorRaw() status for the seed; non-zero voids the "as seeded" count
+' @local writeStatus - writeSectorRaw() status for the bad-CRC write: the card's verdict as a code
+' @local diagCode - getWriteDiag() outcome (3 = CRC reject, 4 = write error, 7 = success, 2 = no token)
+' @local diagR1 - getWriteDiag() CMD24 R1, so a refused COMMAND is not misread as a refused block
+' @local diagToken - getWriteDiag() data-response token, masked ($05 / $0B / $0D; $FF = none)
+' @local diagSector - getWriteDiag() sector, proving the diagnostics belong to this write
+' @local readStatus - readSectorRaw() status for the read-back
+' @local matchesBad - read-back bytes equal to the bad-CRC pattern (512 = the block was stored)
+' @local matchesSeed - read-back bytes equal to the seed (512 = the sector kept its old content)
+' @local byteIdx - Read-back byte offset
+' @local pVerdict - The content verdict as words, derived from the two counts
+
+    utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, seedStart)
+    seedStatus := sd.writeSectorRaw(CRC_SCRATCH_SEC, @writeBuffer)
+
+    ' Arm IMMEDIATELY before the write it targets: the hook is untargeted and one-shot,
+    ' so any write in between would take it instead.
+    sd.clearTestErrors()
+    utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, badStart)
+    sd.setTestForceWriteError(1)
+    writeStatus := sd.writeSectorRaw(CRC_SCRATCH_SEC, @writeBuffer)
+    diagCode, diagR1, diagToken, diagSector := sd.getWriteDiag()
+    hookFired := sd.getTestErrorCount()
+    sd.clearTestErrors()                                                        ' disarm, in case the write never reached the hook
+
+    bytefill(@readBuffer, 0, BUFFER_SIZE)
+    utils.initGuard(@readBuffer_guard)
+    readStatus := sd.readSectorRaw(CRC_SCRATCH_SEC, @readBuffer)
+    utils.checkGuard(@readBuffer_guard, @"readBuffer guard")
+
+    ' Silent count rather than verifyBufferPattern(), which prints a "mismatch" line that a
+    ' reader would take for a failure -- here a mismatch against one pattern is a READING.
+    matchesBad := 0
+    matchesSeed := 0
+    repeat byteIdx from 0 to BUFFER_SIZE - 1
+        if BYTE[@readBuffer][byteIdx] == ((badStart + byteIdx) & $FF)
+            matchesBad++
+        elseif BYTE[@readBuffer][byteIdx] == ((seedStart + byteIdx) & $FF)
+            matchesSeed++
+
+    if readStatus <> sd.SUCCESS
+        pVerdict := @"read-back FAILED, content unknown"
+    elseif matchesBad == BUFFER_SIZE
+        pVerdict := @"the card STORED the bad-CRC block"
+    elseif matchesSeed == BUFFER_SIZE
+        pVerdict := @"the card DISCARDED it, the sector kept its seed"
+    else
+        pVerdict := @"the sector holds NEITHER pattern -- copy this line verbatim"
+
+    debug("  [write-crc ", zstr_(pLimbLabel), "] seed write=", sdec_(seedStatus), " | bad-CRC write: status=", sdec_(writeStatus), " token=", uhex_byte_(diagToken), " diag=", udec_(diagCode), " R1=", uhex_byte_(diagR1), " sector=", udec_(diagSector), " hook fired=", udec_(hookFired), " | read-back status=", sdec_(readStatus), ": ", udec_(matchesBad), " bytes as written with the bad CRC, ", udec_(matchesSeed), " as seeded -> ", zstr_(pVerdict))
 
 con { license }
 
