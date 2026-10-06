@@ -130,6 +130,24 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
   wedgeTicks        LONG    0            ' consecutive ticks with ALL FOUR unchanged
   wedgeSaid         LONG    0            ' non-zero once the declaration has been printed
 
+  ' *** INVARIANT WATCH -- the observer checks the mailbox between ticks, not only on them. ***
+  ' Five-second ticks bracket a fault to within five seconds and cannot say what moved first.
+  ' Between ticks cog 0 has nothing to do, so it re-reads the fields the driver ALREADY
+  ' publishes and checks rules the protocol itself guarantees; the FIRST violation of each rule
+  ' is printed at once, with the whole mailbox, because the run may not live to the next tick.
+  ' Read-only: no driver line, no driver call, no pin. See INSTRUMENT-SELECTION-2026-10-06.md.
+  invTripped        LONG    0            ' bit per invariant: set once it has been reported
+  invAllowUncalled  LONG    0            ' non-zero: a suite that issues commands outside send_command (async)
+  invLastMarks      LONG    0            ' phase marks at the previous consistent sample
+  invLastAtn        LONG    0            ' atn_sent at the previous consistent sample
+  invLastWakes      LONG    0            ' wakes at the previous consistent sample
+  invHaveLast       LONG    0            ' non-zero once one consistent sample has been taken
+  invStoppedCount   LONG    0            ' consecutive samples with the worker cog not running
+  invSamples        LONG    0            ' consistent samples taken -- printed with every trip
+  invLockValue      LONG    0            ' api_lock at the previous sample
+  invLockCog        LONG    -1           ' worker cog at the previous sample (a restart may take a new lock)
+  invLockSeen       LONG    0            ' non-zero once api_lock has been sampled under a running worker
+
 DAT { card profile cache - populated by cacheCardProfile() }
 
 ' Also class state: one card is under test at a time, and the profile describes THAT card.
@@ -951,11 +969,27 @@ PUB registerMailboxWatch(pState)
 ''
 '' @param pState - From the driver's mailboxWatchPtr(); nine contiguous longs -- the
 ''                 in-flight triple, the worker phase triple, two counter addresses, and
-''                 the address of the worker's cog id
+''                 the address of the worker's cog id -- followed in the driver's DAT by
+''                 mb_atn_sent, mb_wakes and mb_done_ms ([9]..[11]), which the invariant
+''                 watch also reads
 
     watchedMailbox := pState
 
-PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak | elapsed, started, nextTick
+PUB invariantTrippedMask() : mask
+'' Which mailbox invariants have tripped (bit n = INV_* n). For the watch's own self-test,
+'' which plants each violation and must see each bit set.
+
+    mask := invTripped
+
+PUB allowUncalledDispatch()
+'' Tell the invariant watch that this suite legitimately issues driver commands outside
+'' send_command(). The async API (startReadHandle/startWriteHandle) writes pb_cmd without the
+'' in-flight caller fields, so for such a suite "a command with no caller in flight" is the
+'' design, not a phantom. Call once, before the first async start.
+
+    invAllowUncalled := 1
+
+PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak | elapsed, started, nextTick, pollStart
 '' Watch a launched suite cog until it finishes, then report what its stack did.
 ''
 '' *** COG 0 IS A MONITOR HERE, NOT A PARTICIPANT. *** It touches no SD hardware, allocates
@@ -1005,7 +1039,12 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak 
   reportStackTick(0, pStack, nStackLongs)
 
   repeat
-    waitms(POLL_MS)
+    ' Spend the poll interval checking the mailbox invariants instead of sleeping through it.
+    ' Cog 0 has no other work here, and its hub reads use its own slot, so no other cog waits.
+    pollStart := getms()
+    repeat
+      checkMailboxInvariants(getms() - started)
+    while getms() - pollStart < POLL_MS
     elapsed := getms() - started
     ' One short line per tick. The suite that HANGS is the one whose stack we most want,
     ' and it is exactly the one that never reaches the summary below -- so the reading has
@@ -1016,6 +1055,7 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak 
   while LONG[pDoneFlag] == 0 AND elapsed < timeoutMs
 
   peak := stk.getStackDepth(pStack, nStackLongs)
+  reportInvariantWatch()
 
   if LONG[pDoneFlag] == 0
     cogstop(suiteCog)
@@ -1257,6 +1297,134 @@ PRI phaseArgName(phase) : pText
         17:    pText := @"position"
         18:    pText := @"result"
         other: pText := @"arg"
+#endif
+
+CON ' ---- Mailbox invariant watch ----
+
+  INV_PHANTOM        = 0          ' a caller-only phase while no caller is in flight
+  INV_CMD_MISMATCH   = 1          ' the worker latched a command other than the in-flight caller's
+  INV_IMPLAUSIBLE    = 2          ' a published field holds a value no code writes
+  INV_COUNTER_BACK   = 3          ' a monotonic counter went backwards
+  INV_FOREIGN_WAKE   = 4          ' callers woke more often than the worker signalled
+  INV_WORKER_STOPPED = 5          ' the worker cog is no longer executing
+  INV_LOCK           = 6          ' api_lock is not an allocatable lock, or changed under a running worker
+  INV_LAST_PHASE     = 18         ' highest WP_* code (WP_WRH_RETURNED) -- lockstep with phaseName()
+
+  ' Where pb_cmd sits relative to the registered pointer (@mb_inflight_cog). In the driver's DAT,
+  ' pb_cmd..pb_data1 (9 longs) are followed under SD_INCLUDE_MAILBOX_CHECK by mb_seq..mb_bad_cmd
+  ' (9 longs) and then mb_inflight_cog; the watch is only ever registered in a MAILBOX_CHECK
+  ' build, so the offset is fixed. Used ONLY to print the snapshot, never to decide a trip.
+  MB_PB_CMD_INDEX    = -18
+
+PRI checkMailboxInvariants(tMs) | ph1, arg, mk1, cog, cmd, seq, ph2, mk2, wakes, atn, pCogId, workerCog
+' One consistent sample of the driver's published mailbox state, checked against rules the
+' protocol itself guarantees. Called continuously by observeSuiteCog() between ticks.
+'
+' CONSISTENCY. Phase and marks are read on both sides of the other fields, and the sample is
+' used only if neither moved. The worker marks WP_IDLE BEFORE it wakes a caller (driver
+' fs_worker, "written before the wake"), and a caller clears mb_inflight_cog only AFTER it
+' wakes (send_command), so with marks unchanged the caller fields and the phase belong to the
+' same moment -- a completion cannot straddle the sample.
+
+#ifndef NO_PHASE_INSTRUMENT
+  if watchedMailbox == 0
+    return
+
+  ph1 := LONG[watchedMailbox][3]
+  mk1 := LONG[watchedMailbox][5]
+  arg := LONG[watchedMailbox][4]
+  cog := LONG[watchedMailbox][0]
+  cmd := LONG[watchedMailbox][1]
+  seq := LONG[watchedMailbox][2]
+  ph2 := LONG[watchedMailbox][3]
+  mk2 := LONG[watchedMailbox][5]
+  if ph1 <> ph2 or mk1 <> mk2
+    return
+  invSamples++
+
+  ' PHANTOM. The caller sets mb_inflight_cog before it writes pb_cmd and clears it only after
+  ' the worker has marked idle, so a phase that only a caller's command reaches -- the latch
+  ' (1) or the write-handle path (11..18) -- can never coexist with "no caller in flight".
+  ' Idle-flush phases are excluded: the worker runs them with no caller by design.
+  if cog == -1 and invAllowUncalled == 0
+    if ph1 == 1 or (ph1 >= 11 and ph1 <= INV_LAST_PHASE)
+      tripInvariant(INV_PHANTOM, @"PHANTOM (a command phase with no caller in flight)", tMs, ph1, arg, cog, cmd, seq)
+
+  ' WRONG COMMAND. At the latch the worker publishes the command it took (phase 1, arg = cmd).
+  ' Required on two consecutive consistent samples, so an arg written for the NEXT phase but not
+  ' yet followed by its phase write cannot be read as a mismatch.
+  if ph1 == 1 and cog <> -1 and arg <> cmd
+    if invHaveLast and mk1 == invLastMarks
+      tripInvariant(INV_CMD_MISMATCH, @"WRONG COMMAND (worker latched a command other than the in-flight caller's)", tMs, ph1, arg, cog, cmd, seq)
+
+  ' IMPOSSIBLE VALUES. No code writes these.
+  if cog < -1 or cog > 7 or ph1 < 0 or ph1 > INV_LAST_PHASE or seq < 0
+    tripInvariant(INV_IMPLAUSIBLE, @"IMPOSSIBLE VALUE in the published mailbox", tMs, ph1, arg, cog, cmd, seq)
+
+  ' FOREIGN WAKE. wakes is read FIRST: atn_sent only grows, so reading it second can only make
+  ' wakes > atn_sent harder to see, never invent it. Callers' wakes++ are not atomic across
+  ' cogs, which can only lose counts (wakes LOW), never add them.
+  wakes := LONG[watchedMailbox][10]
+  atn := LONG[watchedMailbox][9]
+  if wakes > atn
+    tripInvariant(INV_FOREIGN_WAKE, @"FOREIGN WAKE (callers woke more often than the worker signalled)", tMs, ph1, arg, cog, cmd, seq)
+
+  if invHaveLast
+    if mk1 - invLastMarks < 0 or atn - invLastAtn < 0 or wakes - invLastWakes < 0
+      tripInvariant(INV_COUNTER_BACK, @"COUNTER WENT BACKWARDS (marks, atn_sent or wakes)", tMs, ph1, arg, cog, cmd, seq)
+  invLastMarks := mk1
+  invLastAtn := atn
+  invLastWakes := wakes
+  invHaveLast := 1
+
+  ' WORKER STOPPED. stop() runs COGSTOP and then cog_id := -1 one statement later, so a single
+  ' sample can land between them; two consecutive samples cannot.
+  pCogId := LONG[watchedMailbox][8]
+  if pCogId <> 0
+    workerCog := LONG[pCogId]
+    if workerCog >= 0 and workerCog <= 7 and NOT cogchk(workerCog)
+      if ++invStoppedCount == 2
+        tripInvariant(INV_WORKER_STOPPED, @"WORKER STOPPED (cog_id names a cog that is not executing)", tMs, ph1, arg, cog, cmd, seq)
+    else
+      invStoppedCount := 0
+
+    ' LOCK. api_lock is the long after cog_id in the driver's DAT. LOCKTRY uses only D[3:0]
+    ' (P2KB p2kbPasm2Locktry), so a value outside 0..14 while the worker runs makes a caller take
+    ' LOCK[15] -- the debugger's lock, which every printing or starting cog then waits on -- and
+    ' a value that CHANGES under a running worker splits the lock between callers. stop() sets
+    ' it to -1 only after cog_id is -1, so "worker running" excludes that legitimate value.
+    if workerCog >= 0 and workerCog <= 7
+      if LONG[pCogId][1] < 0 or LONG[pCogId][1] > 14
+        tripInvariant(INV_LOCK, @"LOCK NUMBER INVALID (api_lock not 0..14 while the worker runs)", tMs, ph1, LONG[pCogId][1], cog, cmd, seq)
+      elseif invLockSeen and workerCog == invLockCog and LONG[pCogId][1] <> invLockValue
+        tripInvariant(INV_LOCK, @"LOCK NUMBER CHANGED under a running worker", tMs, ph1, LONG[pCogId][1], cog, cmd, seq)
+      invLockValue := LONG[pCogId][1]
+      invLockCog := workerCog
+      invLockSeen := 1
+#endif
+
+#ifndef NO_PHASE_INSTRUMENT
+PRI tripInvariant(bit, pName, tMs, ph, arg, cog, cmd, seq) | pBlock
+' Report the FIRST violation of one invariant, with the whole mailbox as it stands now. Later
+' violations of the same rule stay silent -- the first is the one that precedes the damage.
+
+  if invTripped & (1 << bit)
+    return
+  invTripped |= 1 << bit
+  pBlock := watchedMailbox
+  debug("  *** INVARIANT: ", zstr_(pName), " at t=", udec_(tMs), " ms, consistent sample ", udec_(invSamples))
+  debug("  *** INVARIANT SAMPLE: phase=", zstr_(phaseName(ph)), " arg=", sdec_(arg), " inflight cog=", sdec_(cog), " cmd=", sdec_(cmd), " seq=", sdec_(seq), " worker cog=", zstr_(workerCogState()))
+  debug("  *** INVARIANT PB: cmd=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX]), " status=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 1]), " caller=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 2]), " p0=", uhex_long_(LONG[pBlock][MB_PB_CMD_INDEX + 3]), " p1=", uhex_long_(LONG[pBlock][MB_PB_CMD_INDEX + 4]), " p2=", uhex_long_(LONG[pBlock][MB_PB_CMD_INDEX + 5]), " p3=", uhex_long_(LONG[pBlock][MB_PB_CMD_INDEX + 6]), " d0=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 7]))
+  debug("  *** INVARIANT MB: seq=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 9]), " echo=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 10]), " next=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 11]), " workerSeq=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 12]), " mismatches=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 13]), " marks=", sdec_(LONG[pBlock][5]), " atnSent=", sdec_(LONG[pBlock][9]), " wakes=", sdec_(LONG[pBlock][10]), " doneMs=", sdec_(LONG[pBlock][11]))
+#endif
+
+PRI reportInvariantWatch()
+' One closing line, so a run with NO trip still proves the watch was alive and sampling --
+' a silent watch and a watch that never ran must not read the same.
+
+#ifndef NO_PHASE_INSTRUMENT
+  if watchedMailbox <> 0
+    debug("* INVARIANT WATCH: ", udec_(invSamples), " consistent samples, tripped=", uhex_byte_(invTripped))
 #endif
 
 PRI declareWedgeIfPinned() | cogNow, cmdNow, seqNow, depthNow
