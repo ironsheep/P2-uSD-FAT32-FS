@@ -34,6 +34,29 @@ cog already passes; **high** = changes timing in the windows under suspicion.
 | 14 | **Static shape inventory** (running now) | every instance of each code shape, by reading | none | no bench |
 | 15 | **Debugger breakpoint on trap** — halt all cogs and read their registers through the Spin2 debugger | each cog's PC at the instant | high; interactive | not automatable in a parade |
 
+## ⭐ Final pick — maximum findings for the least implementation (Stephen: "the maximum amount of findings in the shortest possible time")
+
+**Reuse the observer that already exists.** `isp_rt_utilities.observeSuiteCog()` already runs on cog 0 in
+EVERY suite and already reads the driver's published mailbox/phase state through the registered pointer —
+it just sleeps (`waitms(POLL_MS)`, `:1007-1016`) and prints every 5 s. Convert it to sample continuously and
+check read-only invariants: ~20-30 lines of Spin2 in the framework, **zero driver lines, no new cog, no PASM**,
+~10 µs per pass.
+
+| invariant (fields the driver already publishes) | a violation names |
+|---|---|
+| `pb_cmd ≠ CMD_NONE` while `mb_inflight_cog = -1` (the caller sets `mb_inflight_cog` before `pb_cmd`, `:6713`/`:6719`, and clears it only after the worker has cleared `pb_cmd`) | a phantom command (S4b), at the moment it appears |
+| caller in flight and `pb_caller ≠ mb_inflight_cog` | the mailbox overwritten under a live command (S9, R4) |
+| `mb_inflight_cog` ∉ −1..7, `mb_phase` outside its enum, `mb_atn_sent`/`mb_wakes`/`mb_phase_marks` decreasing | memory overwritten (R4, S5), to within one pass |
+| `COGCHK(worker)` false | the moment the worker stops (S1), with its phase and sector |
+
+On each invariant's FIRST violation: copy the mailbox and state block (fixed DAT addresses, read twice to
+reject torn reads) into the observer's own buffer; print it on the next tick. **Coverage is the multiplier:**
+the observer is in all 30 suites, so the two-card parade itself is the reproducer (19 failing suites last
+time) — one run yields a timestamped snapshot per fault event across every suite.
+
+**Held:** the PASM watchpoint cog (#1) — only if a ~10 µs pass is too coarse or the writes land outside what
+the observer watches; recorder/poison/invariants inside the driver — only at the site the snapshots name.
+
 ## Revised ranking — evidence per run AND least implementation in the code under test (Stephen, same day)
 
 *"you want the least amount of implementation possible when you're choosing your tools … the more
