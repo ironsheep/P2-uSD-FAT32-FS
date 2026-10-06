@@ -249,6 +249,24 @@ capture fields `$2994-$2A17`, **the mailbox `PB_CMD $2A18` … `MB_DONE_MS $2A8C
   `DIAG_WRITE_REFUSED_COUNT $29E3`, `FLUSH_ERROR $2A99`, `LAST_RAW_SECTOR_COUNT $2A9D`, `CT_LAST_TICK $2AA2`,
   `CT_TICK_CLOCKS $2AA6`.
 
+## `DEBUG_COGS` — how our suites configure the debug interrupt (Stephen's question, 2026-10-06)
+
+P2KB `p2kbSpin2SpecialConfigurationSymbols`: `DEBUG_COGS` is the top-level, per-cog debug INTERRUPT enable
+(not only an output filter); an enabled cog takes the highest-priority interrupt at every COGINIT with the
+register save/restore it implies; default `%1111_1111`; applied by `HUBSET` with its lock bit (fixed until
+reset; debugger `_hubset_ long $2003_00FF`, `Spin2_debugger.spin2:172`); `DEBUG_MASK = 0` in a child does
+not remove its cog. **In our tree only two of thirty suites set it** — `SD_RT_multicog_tests.spin2:70` and
+`SD_RT_mount_tests.spin2:37`, both `%0000_0011` (cogs 0 and 1); the other 28 leave the default.
+
+- **Harness shape (new, "I"): one driver, two interrupt regimes.** In 28 suites the driver's worker (cog 2) and
+  every test worker are debug-enabled (an interrupt at each start, waiting on `LOCK[15]`); in multicog and
+  mount they are not. Timing-dependent results do not transfer between the two groups.
+- **Consequence for evidence:** in multicog, any `debug()` on cogs 2-7 produces nothing — including the
+  driver's caller-side `MAILBOX DESYNC`/`DESYNC DETAIL` lines from the worker cogs. "No desync seen" in
+  multicog logs says nothing about cogs 3-5.
+- **Consequence for the rows:** multicog's STOPPED worker (S1, K1) and its death-after-launch (S18) occurred
+  with the worker and the launched cogs NOT debug-enabled — the debug interrupt is not the mechanism there.
+
 ## ⭐ S4b's trigger is identified by its shape: a write to `pb_cmd` that no caller made
 
 Neither the interpreter nor the debugger raises or consumes ATN (`Spin2_interpreter.spin2:930-932,
