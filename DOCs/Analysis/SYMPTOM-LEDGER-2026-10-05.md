@@ -249,6 +249,34 @@ capture fields `$2994-$2A17`, **the mailbox `PB_CMD $2A18` … `MB_DONE_MS $2A8C
   `DIAG_WRITE_REFUSED_COUNT $29E3`, `FLUSH_ERROR $2A99`, `LAST_RAW_SECTOR_COUNT $2A9D`, `CT_LAST_TICK $2AA2`,
   `CT_TICK_CLOCKS $2AA6`.
 
+## Crossing 66 (hand-back `ae0368b`) — the invariant watch, read
+
+**Self-test 3/3** (`$00` benign, `$7F` planted): the traps fire and stay quiet on a static benign mailbox.
+Parades: 8GB `FAILED SUITES (14)`, **Lexar `FAILED SUITES (19)` — against 4 in crossing 65 on the same
+driver**; the only change is the framework's watch (`d89d78c`). Unexplained; NOT yet attributable to the
+instrument (one sample each, a power cycle before each, «#167»'s environment effect unexcluded).
+
+**What the trips show, read against the image (verified here):**
+- **Most "impossible" values are words of the program image, read at UNALIGNED offsets** — `$CD640E28` at
+  `$2AC`, `$4E003DC9` at `$22B3`, `$410B0041` at `$5CF8…`, `$3DDB8000` at `$5E96`, `$DC938001` at `$1E32`,
+  `$F603ABD0` at `$1FF4`, `$CC14CC14` at `$1E13` (`d89d78c` binaries). The mailbox fields are long-aligned, so
+  these are not image bytes copied INTO the mailbox: they are **reads through a wrong address**.
+- **The observer's own state is corrupted:** trip blocks with a blank rule name, `t=3_445_886_504 ms` with
+  `consistent sample 0` (a trip is only reachable after a counted sample), the ledger's `BAD TEST COUNTS: 17
+  <> 26`. Cog 0 runs ONLY framework code in this loop — no driver call, no SD pin — so **the corruption reaches
+  a cog that never touches the driver**. Its trips therefore cannot all be read as statements about the
+  mailbox; each must be re-validated.
+- **Excluded by measurement — DEBUG data overlapping the debugger's shared save buffer.** The debugger maps
+  DEBUG data at `$FC000` and the one shared register save buffer at `$FEA00` (`Spin2_debugger.spin2:7-10`):
+  10,752 bytes of room. The DEBUG-data length word (at `DEBUGGER_END = $B74` in every `-d` image) is at most
+  7,101 B (c65) / 7,520 B (c66) across all 30 suites; the watch added 419 B to each. No overlap.
+- **Excluded by reading — concurrent `start()` in multicog:** the driver is started once, sequentially
+  (`SD_RT_multicog_tests.spin2:245`), before workers call `start()`, so the singleton check holds.
+- **Events whose shape matches earlier evidence** (to be re-read with the above caveat): Lexar multicog
+  `WORKER STOPPED` at `phase=dispatch arg=30`, caller cog 4, seq 25, 1 ms after the stress workers launched
+  — the same signature as crossing 65's K1; 8GB read_write `PHANTOM` at `phase=dispatch arg=10` with
+  `echo=136` vs `seq=137`; Lexar multiblock #6 content corruption (bytes 32,177+ read `$00`).
+
 ## `DEBUG_COGS` — how our suites configure the debug interrupt (Stephen's question, 2026-10-06)
 
 P2KB `p2kbSpin2SpecialConfigurationSymbols`: `DEBUG_COGS` is the top-level, per-cog debug INTERRUPT enable
