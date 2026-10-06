@@ -215,6 +215,40 @@ unknown (interpreter source needed). OPEN.
   (`:352-360`) and writes it back at exit (`:394-395`). Anything that disturbs P63 corrupts every later
   debug message's timing.
 
+- **⭐ C1's FIFO mechanism EXCLUDED.** Every hub bytecode — inline PASM included (`bc_org`/`bc_orgh` are
+  hub bytecodes, `:79-80`) — returns through **`resume  _ret_ rdfast #0,pb  'restart bytecode stream`**
+  (`:830-845`): the interpreter re-arms its bytecode FIFO with the WAITING `RDFAST` after every inline block,
+  which waits for any pending `WRFAST` to finish — on the normal path and after an expiry's `XSTOP` alike.
+- **The worker is never debug-interrupted in normal operation.** The driver's four unconditional `debug()`s
+  run on the CALLER side (`:3274-3276` stack-guard violation, `:6739`, `:6749` desync); `isp_stack_check`
+  prints only on overflow (`:76`). With `DEBUG_MASK = 0` the worker takes a debug interrupt only at its own
+  COGINIT. Debug-ISR disturbance of the worker's bursts — EXCLUDED.
+- **The INIT banner** (`coginit_`): prints `PTRB`, `PTRA`, and `load`/`jump` (= started cogexec/hubexec).
+  Each storm line is a real COGINIT in hub-exec with both pointers zero. Cogs 1 (suite) and 2 (worker) never
+  re-announce in the 10-05 storm — the instigator is one of them.
+
+## R4 continued — what a 512-byte write at the wrong place does (map of the `05f0e66` multicog image)
+
+The driver's state block, in address order: `COG_ID $2988`, `API_LOCK $298C`, `DRIVER_MODE $2990`, error and
+capture fields `$2994-$2A17`, **the mailbox `PB_CMD $2A18` … `MB_DONE_MS $2A8C`**, `IDLE_TIMER $2A90` …
+`ASYNC_CALLER $2AAB`, then **`COG_STACK $2AAC`** (the worker's stack, base frame first). `H_BUF $3788`,
+`BUF $3484`, `FAT_BUF $3284`, `DIR_BUF $3084`.
+- **A 512-byte write starting anywhere in `$2988-$2A18` covers the whole mailbox AND the bottom of the
+  worker's stack** — R4's FAT-like mailbox values (`8_335`, `15_739` look like FAT32 cluster entries on a
+  4 KB-cluster card, and the worker's last phase was `read-fat`) AND, through `task_return`, S1. One event,
+  three rows. This is the shape to look for; the WRITER is not named.
+- **Excluded:** `getHandleBuffer(-7)` = `$3788 − 7×512` = `$2988` would be exactly that write, but every
+  caller of `getHandleBuffer`/`flushHandleBuffer` validates the handle first (`do_read_h`, `do_write_h`,
+  `do_seek_h`, `do_sync_h`) and the handle is a by-value local. `readSector`/`writeSector` target only the
+  three fixed caches (`:11985-11994`, `:12802-12811`).
+- **Still exposed (needs the S4a stray wake):** `CMD_READ_SECTOR` copies 512 bytes to `pb_param1` read from the
+  mailbox AFTER the card I/O (`:6310-6312`); `CMD_READ_SECTORS`/`WRITE_SECTORS` use `pb_param1` as a caller
+  pointer for `count×512` (`:6321`, `:6341`, `:12470`, `:13484`).
+- **Design flaw, recorded:** the driver's own DAT carries unaligned LONGs after odd-sized `BYTE` captures —
+  `LAST_CMD18_CMD13_ERR $29CD`, `LAST_CMD25_SECTOR $29D9`, `DIAG_WRITE_REFUSED_SECTOR $29DF`,
+  `DIAG_WRITE_REFUSED_COUNT $29E3`, `FLUSH_ERROR $2A99`, `LAST_RAW_SECTOR_COUNT $2A9D`, `CT_LAST_TICK $2AA2`,
+  `CT_TICK_CLOCKS $2AA6`.
+
 ## ⭐ E1 explained — one mechanism, many rows
 
 The E1 miscompile (Partition 0) did not just "drive MISO". `pinlow(-1)` is a **pin field: base 63 plus 31,
