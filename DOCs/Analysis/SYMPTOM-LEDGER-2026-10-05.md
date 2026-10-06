@@ -311,9 +311,10 @@ checker, all 27 suites, interpreter, debugger — has been read and excluded. Wh
 (a) **pnut-ts's code generation for our program** (the bytecode after `$1888`) — the toolchain produced a
 miscompile once already (E1), and no second, independent compiler output has been compared; and (b) the
 **silicon and environment** — the parked «#167» established a chip-wide degradation that a power cycle
-clears, and the c65 failures cluster LATE in each parade (Lexar: first failure at suite 14; 8GB: from
-error_injection on), which is the shape «#167» recorded ("one good run per power cycle"; accumulation gates
-whether).
+clears. In c65 the Lexar's failures are late (suites 14, 24, 25, 27 of 29, after 13 straight greens); the
+8GB's begin at error_injection but are interleaved with greens (fatchain, volume, fifo, timestamp pass
+after it) — so "accumulates over the run" fits the Lexar and only loosely the 8GB. «#167» recorded "one good
+run per power cycle; accumulation gates whether".
 
 **New defect found on the way (D1, latent, user-affecting — not a cause of any logged row):** `setDate()`
 (`:2609-2632`) runs on the CALLER's cog and writes `FIELD[fld_yr…fld_sec][0]`; those field pointers are
