@@ -255,17 +255,23 @@ P2KB `p2kbSpin2SpecialConfigurationSymbols`: `DEBUG_COGS` is the top-level, per-
 (not only an output filter); an enabled cog takes the highest-priority interrupt at every COGINIT with the
 register save/restore it implies; default `%1111_1111`; applied by `HUBSET` with its lock bit (fixed until
 reset; debugger `_hubset_ long $2003_00FF`, `Spin2_debugger.spin2:172`); `DEBUG_MASK = 0` in a child does
-not remove its cog. **In our tree only two of thirty suites set it** — `SD_RT_multicog_tests.spin2:70` and
-`SD_RT_mount_tests.spin2:37`, both `%0000_0011` (cogs 0 and 1); the other 28 leave the default.
+not remove its cog.
 
-- **Harness shape (new, "I"): one driver, two interrupt regimes.** In 28 suites the driver's worker (cog 2) and
-  every test worker are debug-enabled (an interrupt at each start, waiting on `LOCK[15]`); in multicog and
-  mount they are not. Timing-dependent results do not transfer between the two groups.
-- **Consequence for evidence:** in multicog, any `debug()` on cogs 2-7 produces nothing — including the
-  driver's caller-side `MAILBOX DESYNC`/`DESYNC DETAIL` lines from the worker cogs. "No desync seen" in
-  multicog logs says nothing about cogs 3-5.
-- **Consequence for the rows:** multicog's STOPPED worker (S1, K1) and its death-after-launch (S18) occurred
-  with the worker and the launched cogs NOT debug-enabled — the debug interrupt is not the mechanism there.
+⛔ **CORRECTED 2026-10-06 — the first version of this section was WRONG.** It said two suites restrict
+`DEBUG_COGS`. Both `DEBUG_COGS = %0000_0011` lines are inside `#ifdef` arms — `MC_NO_WORKER_DEBUG`
+(`SD_RT_multicog_tests.spin2:40`) and `MT_NO_WORKER_DEBUG` (`SD_RT_mount_tests.spin2:14`) — that no harness
+run defines, and the logs prove the default was in force: the 8GB multicog run prints `Cog2 INIT` (the
+driver's worker) and `Cog3`/`Cog4 INIT` (the test workers), which only debug-enabled cogs print
+(`SD_RT_multicog_tests_261005-151713.log:40`, `:65-66`). **Every suite, as run, has all eight cogs
+debug-enabled**: the driver's worker and every launched cog take a debug interrupt at each COGINIT and contend
+for `LOCK[15]`. The conclusion drawn from the wrong reading — "multicog's STOPPED worker occurred with no
+debug interrupt on the worker" — is WITHDRAWN. Error source: the `#ifdef` above the constant was not read
+(shape-inventory agent caught it; verified here).
+
+**A second fact from the same lines:** the multicog test workers start with `PTRA = $190B`, `$1B0F` — their
+stacks are at **unaligned hub addresses** (`WORKER_STACKS` at image offset `$83`, hub base `$1888`), so these
+cogs run Spin2 on a misaligned stack. Aligned-stack suites (cogcwd, stress) fail too, so this is not the
+common cause, but it is live in the failing runs.
 
 ## ⭐ S4b's trigger is identified by its shape: a write to `pb_cmd` that no caller made
 
