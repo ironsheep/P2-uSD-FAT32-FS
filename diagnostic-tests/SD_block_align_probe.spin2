@@ -1,0 +1,151 @@
+'' =================================================================================================
+''
+''   File....... SD_block_align_probe.spin2
+''   Purpose.... Measure what a SETQ block transfer and Spin2 longmove() do at an UNALIGNED hub address
+''   Author..... Stephen M. Moraco
+''               Copyright (c) 2026 Iron Sheep Productions, LLC
+''               -- see below for terms of use
+''   E-mail..... stephen@ironsheep.biz
+''   Started.... Oct 2026
+''
+''   No driver, no card, no pins. P2KB documents that a SINGLE unaligned RDLONG works (+1 clock) but is
+''   silent on a SETQ BLOCK transfer at an unaligned address. Some of our cogs run on unaligned stacks
+''   (SD_RT_multicog's workers start at PTRA = $190B) and start() copies its pin parameters with
+''   longmove() off the caller's stack, so the answer decides a candidate cause in the symptom ledger
+''   (S20). For each misalignment k = 0..3 this measures, against single reads/known bytes:
+''     - SETQ #3 + RDLONG from base+k            (block read)
+''     - SETQ #3 + WRLONG to   base+k            (block write, with the bytes either side guarded)
+''     - longmove() from base+k, and longmove() to base+k
+''   Every comparison is printed with its values; k = 0 is the control that must pass.
+''
+'' =================================================================================================
+
+CON
+    _CLKFREQ = 350_000_000
+
+OBJ
+    utils : "isp_rt_utilities"
+
+DAT
+                alignl
+    src         BYTE    $00[64]                 ' filled with 0..63 at run time
+                alignl
+    dst         BYTE    $00[64]
+
+PUB go() | k
+
+    utils.startTestGroup(@"SETQ block transfers and longmove at unaligned hub addresses")
+    repeat k from 0 to 3
+        probeBlockRead(k)
+        probeBlockWrite(k)
+        probeLongmoveFrom(k)
+        probeLongmoveTo(k)
+
+    utils.ShowTestEndCounts(0, 0)
+    debug(" ")
+    debug("END_SESSION")
+
+PRI fillSource() | idx
+
+    repeat idx from 0 to 63
+        src[idx] := idx
+
+PRI probeBlockRead(k) : bOk | r0, r1, r2, r3, addr, idx
+' SETQ #3 + RDLONG r0 from src+k+4 must equal four single LONG[] reads at the same addresses.
+
+    fillSource()
+    addr := @src + 4 + k
+    org
+                setq    #3
+                rdlong  r0, addr
+    end
+    bOk := (r0 == LONG[addr][0]) and (r1 == LONG[addr][1]) and (r2 == LONG[addr][2]) and (r3 == LONG[addr][3])
+    debug("  [block read  k=", udec_(k), "] block=", uhex_long_(r0), " ", uhex_long_(r1), " ", uhex_long_(r2), " ", uhex_long_(r3), "  single=", uhex_long_(LONG[addr][0]), " ", uhex_long_(LONG[addr][1]), " ", uhex_long_(LONG[addr][2]), " ", uhex_long_(LONG[addr][3]))
+    utils.startTest(@"SETQ block read at base+k equals single reads")
+    utils.evaluateBool(bOk, @"block read matches", true)
+
+PRI probeBlockWrite(k) : bOk | r0, r1, r2, r3, addr, idx, expected
+' SETQ #3 + WRLONG to dst+k+4 must put exactly 16 known bytes at dst+k+4 and leave the bytes before and
+' after untouched.
+
+    bytefill(@dst, $EE, 64)
+    r0 := $03020100
+    r1 := $07060504
+    r2 := $0B0A0908
+    r3 := $0F0E0D0C
+    addr := @dst + 4 + k
+    org
+                setq    #3
+                wrlong  r0, addr
+    end
+    bOk := true
+    repeat idx from 0 to 63
+        if idx >= 4 + k and idx < 4 + k + 16
+            expected := idx - (4 + k)
+        else
+            expected := $EE
+        if dst[idx] <> expected
+            bOk := false
+    debug("  [block write k=", udec_(k), "] dst[0..31]=", uhex_byte_array_(@dst, 32))
+    utils.startTest(@"SETQ block write at base+k lands exactly there")
+    utils.evaluateBool(bOk, @"block write exact, neighbours untouched", true)
+
+PRI probeLongmoveFrom(k) : bOk | idx
+' longmove(aligned dst, src+k+4, 4) must copy the 16 bytes starting at src+k+4.
+
+    fillSource()
+    bytefill(@dst, $EE, 64)
+    longmove(@dst + 4, @src + 4 + k, 4)
+    bOk := true
+    repeat idx from 0 to 15
+        if dst[4 + idx] <> 4 + k + idx
+            bOk := false
+    debug("  [longmove from k=", udec_(k), "] dst[4..19]=", uhex_byte_array_(@dst + 4, 16))
+    utils.startTest(@"longmove from an unaligned source copies the right bytes")
+    utils.evaluateBool(bOk, @"longmove from base+k exact", true)
+
+PRI probeLongmoveTo(k) : bOk | idx, expected
+' longmove(dst+k+4, aligned src, 4) must put src[4..19] at dst+k+4 and nothing anywhere else.
+
+    fillSource()
+    bytefill(@dst, $EE, 64)
+    longmove(@dst + 4 + k, @src + 4, 4)
+    bOk := true
+    repeat idx from 0 to 63
+        if idx >= 4 + k and idx < 4 + k + 16
+            expected := 4 + idx - (4 + k)
+        else
+            expected := $EE
+        if dst[idx] <> expected
+            bOk := false
+    debug("  [longmove to   k=", udec_(k), "] dst[0..31]=", uhex_byte_array_(@dst, 32))
+    utils.startTest(@"longmove to an unaligned destination lands exactly there")
+    utils.evaluateBool(bOk, @"longmove to base+k exact, neighbours untouched", true)
+
+CON ' License
+{{
+
+ -------------------------------------------------------------------------------------------------
+  MIT License
+
+  Copyright (c) 2026 Iron Sheep Productions, LLC
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+ -------------------------------------------------------------------------------------------------
+}}

@@ -147,6 +147,7 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
   invLockValue      LONG    0            ' api_lock at the previous sample
   invLockCog        LONG    -1           ' worker cog at the previous sample (a restart may take a new lock)
   invLockSeen       LONG    0            ' non-zero once api_lock has been sampled under a running worker
+  invPinSeen        LONG    0            ' OR of every P15..P14 reading that was not zero
 
 DAT { card profile cache - populated by cacheCardProfile() }
 
@@ -1044,6 +1045,7 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak 
     pollStart := getms()
     repeat
       checkMailboxInvariants(getms() - started)
+      checkForeignPins(getms() - started)
     while getms() - pollStart < POLL_MS
     elapsed := getms() - started
     ' One short line per tick. The suite that HANGS is the one whose stack we most want,
@@ -1308,6 +1310,14 @@ CON ' ---- Mailbox invariant watch ----
   INV_FOREIGN_WAKE   = 4          ' callers woke more often than the worker signalled
   INV_WORKER_STOPPED = 5          ' the worker cog is no longer executing
   INV_LOCK           = 6          ' api_lock is not an allocatable lock, or changed under a running worker
+  INV_PIN_ONE        = 7          ' P14 or P15 read high -- the third socket's LED / card-power pins
+  INV_PIN_BOTH       = 8          ' P14 and P15 read high together (the symptom as seen on the bench)
+
+  ' The third socket's adapter (P8-P15): P14 drives an indicator LED, P15 switches 3.3 V to the card.
+  ' No code in any suite or the driver addresses them, so either reading high means something drove
+  ' a pin it does not own. Read with pinread() only -- this cog never drives them.
+  WATCH_PIN_LED      = 14
+  WATCH_PIN_POWER    = 15
   INV_LAST_PHASE     = 18         ' highest WP_* code (WP_WRH_RETURNED) -- lockstep with phaseName()
 
   ' Where pb_cmd sits relative to the registered pointer (@mb_inflight_cog). In the driver's DAT,
@@ -1371,7 +1381,10 @@ PRI checkMailboxInvariants(tMs) | ph1, arg, mk1, cog, cmd, seq, ph2, mk2, wakes,
 
   if invHaveLast
     if mk1 - invLastMarks < 0 or atn - invLastAtn < 0 or wakes - invLastWakes < 0
-      tripInvariant(INV_COUNTER_BACK, @"COUNTER WENT BACKWARDS (marks, atn_sent or wakes)", tMs, ph1, arg, cog, cmd, seq)
+      if (invTripped & (1 << INV_COUNTER_BACK)) == 0
+        tripInvariant(INV_COUNTER_BACK, @"COUNTER WENT BACKWARDS (marks, atn_sent or wakes)", tMs, ph1, arg, cog, cmd, seq)
+        ' The values it went back FROM -- without these the report cannot say which counter moved.
+        debug("  *** INVARIANT PREVIOUS SAMPLE: marks=", sdec_(invLastMarks), " atnSent=", sdec_(invLastAtn), " wakes=", sdec_(invLastWakes), " | this sample: marks=", sdec_(mk1), " atnSent=", sdec_(atn), " wakes=", sdec_(wakes))
   invLastMarks := mk1
   invLastAtn := atn
   invLastWakes := wakes
@@ -1418,14 +1431,36 @@ PRI tripInvariant(bit, pName, tMs, ph, arg, cog, cmd, seq) | pBlock
   debug("  *** INVARIANT MB: seq=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 9]), " echo=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 10]), " next=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 11]), " workerSeq=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 12]), " mismatches=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 13]), " marks=", sdec_(LONG[pBlock][5]), " atnSent=", sdec_(LONG[pBlock][9]), " wakes=", sdec_(LONG[pBlock][10]), " doneMs=", sdec_(LONG[pBlock][11]))
 #endif
 
+PRI checkForeignPins(tMs) | pins
+' P14/P15 must never go high: nothing we wrote addresses them (symptom S20). Read-only. Reported the
+' first time either rises and the first time both are high together, each at once, so the line lands
+' beside the test that was running. Works whether or not the mailbox watch is armed.
+
+  pins := pinread(WATCH_PIN_LED addpins 1)              ' bit 0 = P14, bit 1 = P15
+  if pins <> 0
+    invPinSeen |= pins
+    tripPins(INV_PIN_ONE, @"FOREIGN PIN (P14 or P15 high -- never addressed by any of our code)", tMs, pins)
+    if pins == %11
+      tripPins(INV_PIN_BOTH, @"FOREIGN PINS (P14 AND P15 high together -- the bench symptom)", tMs, pins)
+
+PRI tripPins(bit, pName, tMs, pins)
+' Report a foreign-pin event once, with whatever the mailbox watch can add.
+
+  if invTripped & (1 << bit)
+    return
+  invTripped |= 1 << bit
+  debug("  *** INVARIANT: ", zstr_(pName), " at t=", udec_(tMs), " ms, P15..P14=", ubin_(pins))
+#ifndef NO_PHASE_INSTRUMENT
+  if watchedMailbox <> 0
+    debug("  *** INVARIANT PIN CONTEXT: worker phase=", zstr_(phaseName(LONG[watchedMailbox][3])), " arg=", sdec_(LONG[watchedMailbox][4]), " inflight cog=", sdec_(LONG[watchedMailbox][0]), " cmd=", sdec_(LONG[watchedMailbox][1]), " seq=", sdec_(LONG[watchedMailbox][2]), " worker cog=", zstr_(workerCogState()))
+#endif
+
 PRI reportInvariantWatch()
 ' One closing line, so a run with NO trip still proves the watch was alive and sampling --
 ' a silent watch and a watch that never ran must not read the same.
 
-#ifndef NO_PHASE_INSTRUMENT
-  if watchedMailbox <> 0
-    debug("* INVARIANT WATCH: ", udec_(invSamples), " consistent samples, tripped=", uhex_byte_(invTripped))
-#endif
+  ' Printed in every suite: the foreign-pin watch runs whether or not a mailbox is registered.
+  debug("* INVARIANT WATCH: ", udec_(invSamples), " consistent samples, tripped=", uhex_word_(invTripped), " foreign pins seen P15..P14=", ubin_(invPinSeen))
 
 PRI declareWedgeIfPinned() | cogNow, cmdNow, seqNow, depthNow
 ' Say ONCE, out loud, that nothing has moved -- rather than leaving it to be inferred from
