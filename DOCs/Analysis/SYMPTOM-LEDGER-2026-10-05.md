@@ -182,6 +182,63 @@ status — the status write is each worker's last statement before it returns (m
 needs a no-wait `RDFAST` — not in the driver. Whether the Spin2 interpreter or the debugger issues one is
 unknown (interpreter source needed). OPEN.
 
+## The Parallax sources (Stephen, 2026-10-06: `DOCs/REF-NO-COMMIT/pnut-v55/` — gitignored, cited by line, never committed)
+
+`Spin2_interpreter.spin2` (v55, 3,042 lines) and `Spin2_debugger.spin2` (v51 2025.04.02, 1,262 lines).
+
+**Interpreter — what it settles:**
+- **E7 EXCLUDED for the interpreter too.** Every `RDFAST` it issues is the waiting form `#0` (`:713`, `:845`,
+  `:1099`, `:1209`, `:1373`, `:1447`, `:1621`, `:1660`, `:3027` and the rest). No no-wait `RDFAST` exists
+  anywhere in the code a Spin2 cog runs (driver sites already excluded).
+- **Inline PASM call** (`:2087-2129`): loads 16 longs `dbase → $1E0..$1EF` (the interpreter's own scratch
+  `rd/wr/sz/ad/fd/fb/fm/fx/a..h`, `:463-491`), `call`s the block (*"can use pa/pb/ptra/ptrb/stack"*),
+  restores `pb` and `ptra`, and **writes all 16 longs back to `dbase` whatever the method's local count**.
+  Safe while a frame sits ≥16 longs below its stack's end; the worker's peak is 166/256 — EXCLUDED, recorded
+  as a constraint on any future stack size.
+- **⭐ S1's mechanism, from the source:** `task_return` (`:56`, `:2985-2990`) — when a cog's top-level method
+  returns and no other task runs, the interpreter executes **`cogid v` / `cogstop v`**. A Spin2 cog therefore
+  stops ITSELF whenever its call chain unwinds to the base frame. The driver and its child object contain
+  **no `ABORT`** (grep), and `fs_worker` is a `repeat` with no exit, so the only way the worker reaches its
+  base frame is **a corrupted return frame or bytecode that is not its program** — S1 joins the
+  wrong-address family as a consequence, not a separate cause.
+
+**Debugger — what it settles:**
+- **Lock 15 is reserved** by allocating all 16 and returning 0-14 (`:77-84`) — C7(a) excluded, confirmed.
+- **One shared save buffer for every cog** (`sav_addr $FEA00`, `:8`, `:24`): on every debug interrupt a cog
+  spins `LOCKTRY #15` (`:201`), saves `$010..$1F7` into it (`:204-205`), restores (`:232-233`), then
+  `LOCKREL #15` (`:235`). The protocol is sound: only the owner can release; the upper 16 KB is write-protected
+  from user code (`HUBSET`, `:121`); and the only way the lock frees mid-interrupt is the cog being STOPPED,
+  which then never restores. **A register swap between cogs is EXCLUDED.** A stop mid-print would let other
+  cogs' output into a half-sent line — one mechanism for S8's spliced text.
+- **⭐ The debugger's baud is derived from P63** — every interrupt re-reads the clock frequency from P63's
+  smart-pin repository (`:327`), computes the bit period from it (`:338-350`), reconfigures P62/P63
+  (`:352-360`) and writes it back at exit (`:394-395`). Anything that disturbs P63 corrupts every later
+  debug message's timing.
+
+## ⭐ E1 explained — one mechanism, many rows
+
+The E1 miscompile (Partition 0) did not just "drive MISO". `pinlow(-1)` is a **pin field: base 63 plus 31,
+wrapping across P32..P63** (`PNUT-TS-CONSTANT-FOLD-GT-2026-09-12.md` §*What it did*): cog 0 drove **all of
+P32-P63** low, then **`pintoggle(-1)` every 250 ms** for the whole suite — the SD socket's MISO/MOSI/CS/SCK
+(P58-P61), the debugger's **TX (P62)** and its **frequency repository (P63)**. Rows this accounts for, in E1
+only:
+
+| row | how |
+|---|---|
+| S11 mount-era failures | the card's CS/SCK/MOSI toggled under the worker |
+| S6 (E1) write_integrity 09-12/13 content | the same, during the file round trips |
+| S3c (E1, 35 logs), S8 (E1) | P62 (TX) driven and toggled: output cut, spliced, garbled |
+| **S17 (E1, 8 of 10 drips)** | P63 driven: the repository is destroyed, every later message's bit period is derived from garbage |
+| S4b (E1, dirhandle) | **NOT accounted** — a pin cannot change a hub value; stays OPEN |
+| S3 (E1) storms (error_injection 09-12, seek 08-29) | **NOT accounted** — a pin cannot COGINIT a cog; stays OPEN |
+
+**Proof available on the bench (later, with the rest):** an E1-built binary run with a logic analyser on P62/
+P63 shows the 250 ms toggle; the same source at v1.55.8 does not. The listing difference (`A0`/`A1` at the
+guard) is already recorded.
+
+**E2 drips (S17, 2 logs: subdir_ops and dirhandle, 8GB, 10-05)** occur inside the 15-suite run where hub
+corruption is rampant — consequence of the open wrong-address family until shown otherwise.
+
 ## Sorting pass (agent, spot-checked here) — N1, S4c, S7
 
 **N1 — CLOSED as NOT-A-SYMPTOM, except one.** crc_validation #2 (`:287`, expects `-4` and `after > before`),
