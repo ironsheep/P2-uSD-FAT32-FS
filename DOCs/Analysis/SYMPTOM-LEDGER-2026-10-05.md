@@ -360,6 +360,19 @@ only:
 P63 shows the 250 ms toggle; the same source at v1.55.8 does not. The listing difference (`A0`/`A1` at the
 guard) is already recorded.
 
+**S17 has THREE populations, and the earliest is NOT explained by E1** (corrected 2026-10-06): (i) the
+original sightings recorded in «#167» on 2026-08-31/09-01 — **before** the P32-P63 pin-field toggle existed
+(it arrived with the heartbeat disable on 09-04; the earlier P57 heartbeat, `62871fe`, was held by the bench
+and never run); (ii) the 8 drips of 09-12, explained by the pin-field toggle destroying P63; (iii) the 2 E2
+drips of 10-05 below. «#167» is not a separate investigation — it is population (i) of this row, and its
+recorded facts are evidence here: a power cycle restores normal operation with no code change; one good run
+per power cycle; the chip keeps emitting (one character per ~98.16 s, 98.158-98.175 s over 11 intervals,
+two unrelated cogs) and a cog making no driver calls slows identically, so it is the shared debug output,
+not one cog; time-to-collapse not monotonic (32 s, 78 s, 2 s); the driver never calls `clkset`/`hubset`.
+Population (i) stays OPEN. The P63 mechanism read today (the debugger re-derives its baud from P63 on every
+message, `Spin2_debugger.spin2:327`, `:338-350`, `:394-395`) is the place to look: anything that disturbs
+P63's repository slows every cog's output identically.
+
 **E2 drips (S17, 2 logs: subdir_ops and dirhandle, 8GB, 10-05)** occur inside the 15-suite run where hub
 corruption is rampant — consequence of the open wrong-address family until shown otherwise.
 
