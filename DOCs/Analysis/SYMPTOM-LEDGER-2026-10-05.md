@@ -292,6 +292,29 @@ Every computed-destination write in `micro_sd_fat32_fs.spin2`, `isp_rt_utilities
   pointer the driver cannot bound — `:6312`, `:12389`, `:13352`, `:7774`); or something beneath the
   software.
 
+**The test-side pointer audit (agent, all ~340 call sites in 27 suites):** every destination buffer a test
+hands the driver is in DAT or VAR and at least as large as the bytes the driver writes into it; the only
+method-local destinations (file_ops `runTests`, `debugGetReadSectorDiag*`) are bounded single-LONG writes on
+a 1,024-long suite stack. **Test-side writer EXCLUDED.** Two harness defects recorded (timeout path only, not
+the writer): a timed-out worker is left running while its replacement reuses the same stack and buffer
+(multicog `:737-780`, stress `:742-765`, cogcwd `:656-686`); async `cogstop`s a helper that may still be
+inside `send_command` (`SD_RT_async_tests.spin2:489`, `:589`, `:657`).
+
+**The embedded interpreter — EXCLUDED.** pnut-ts assembles Parallax's `Spin2_interpreter.spin2` (v55) to
+6,280 bytes = `$1888`, exactly the programs' hub base. Byte-compared with the first 6,280 bytes of the
+`05f0e66` crc_validation and multicog images (non-debug builds): **23 bytes differ, all compiler-patched
+per-program fields** — `PBASE_INIT`/`VBASE_INIT`/`DBASE_INIT`/`VAR_LONGS`/`CLKMODE_HUB`/`CLKFREQ_HUB`
+(`$30-$47`) and `_DEBUGNOP1-3` (`$F78-$F83`). The interpreter every cog runs is Parallax v55, unmodified.
+
+**Where elimination leaves the writer:** every software writer that can be read — driver, harness, stack
+checker, all 27 suites, interpreter, debugger — has been read and excluded. What has NOT been verified is
+(a) **pnut-ts's code generation for our program** (the bytecode after `$1888`) — the toolchain produced a
+miscompile once already (E1), and no second, independent compiler output has been compared; and (b) the
+**silicon and environment** — the parked «#167» established a chip-wide degradation that a power cycle
+clears, and the c65 failures cluster LATE in each parade (Lexar: first failure at suite 14; 8GB: from
+error_injection on), which is the shape «#167» recorded ("one good run per power cycle"; accumulation gates
+whether).
+
 **New defect found on the way (D1, latent, user-affecting — not a cause of any logged row):** `setDate()`
 (`:2609-2632`) runs on the CALLER's cog and writes `FIELD[fld_yr…fld_sec][0]`; those field pointers are
 DAT `0` until the worker executes `:6160-6165`. A `setDate()` before the worker has started writes into
