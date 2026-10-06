@@ -269,6 +269,13 @@ from a caller frame on an UNALIGNED stack (multicog's workers run at `PTRA = $19
 block transfer honours an unaligned hub address is not stated in P2KB (`p2kbPasm2Rdlong`: single unaligned
 reads cost +1 clock; block behaviour unstated). **Needed from the bench: which tests light them.**
 
+**Rig fact, measured in crossing 67** (`SD_invariant_watch_selftest_261006-174358.log:31`, no driver, 3 ms after
+a power cycle): **P15 idles HIGH (pulled up by the adapter) and P14 idles LOW.** P15's card-power switch is
+therefore active-LOW: driving P15 low powers the card and lights its LED. So "both LEDs lit" is most likely
+**both pins moved from their idle levels** — P15 pulled low, P14 changed — not "both driven high"; a two-pin
+write of LOW (a pin field driven low) fits as well as one driven high. The pin watch now reports departure
+from each pin's level at program start (`3122985`), which needs neither polarity.
+
 ## Crossing 66 (hand-back `ae0368b`) — the invariant watch, read
 
 **Self-test 3/3** (`$00` benign, `$7F` planted): the traps fire and stay quiet on a static benign mailbox.

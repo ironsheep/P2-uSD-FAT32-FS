@@ -395,21 +395,23 @@ run observed is in `SOCKET-SHMOO-RUN-NOTES.md`.
 | — | BENCH RUN ORDER — 2026-10-05, CROSSING 64 (at `1264baa`, build `05f0e66` + md5-gated OLD tree `8213362`). SPENT — RAN as session 154 (`0acff86`). **Lexar 16/16, NO wedge** (cogcwd 12/12, 7 inside 3.5 min of the cycle). **Violet `$0000_0F14`:** OLD 12/13 ×4 — #13 only, a count-vs-status artifact of the arm's build (the container's error), every content test passed; SCK-ONLY and TODAY 13/13 ×4; cogcwd 5/5 ×3. «#207» positive control did NOT fire. Analysis §10. |
 | — | BENCH RUN ORDER — 2026-10-05, CROSSING 65 (at `1305688`, sealed `05f0e66`). SPENT — RAN as session 154 (`79ce95e`), transcripts `sweep_261005-135153.txt` / `sweep_261005-143437.txt`. **Gate 1 NOT certified on either card:** Lexar `FAILED SUITES (4)` 572/3, Gigastone 8GB `FAILED SUITES (15)` 293/1. **«#208» caught as `cog=STOPPED` twice** (Lexar multicog at `dispatch cmd=30`; 8GB cogcwd at `read-fat`); six cogs `INIT $0 $0` in 91 ms; impossible counter values. Lexar CRC readings all as worded; 8GB none reached. Analysis §11. |
 | — | BENCH RUN ORDER — 2026-10-06, CROSSING 66 (at `99ec9d0`, `d89d78c`, driver `05f0e66`). SPENT — RAN as session 154 (`ae0368b`). Self-test 3/3. 8GB `FAILED SUITES (14)`, **Lexar `FAILED SUITES (19)`** (c65 same driver: 4). Watch tripped in failing AND passing suites; impossible values are image words read at unaligned offsets; corruption reaches cog 0. Ledger "Crossing 66". |
+| — | BENCH RUN ORDER — 2026-10-06, CROSSING 67 (at `1b52741`, `aaf9ac7`). SPENT — STOPPED at Part 0 per the sheet (`ffde124`): the pin watch keyed on "high", and **P15 idles HIGH on this rig** (adapter pull-up; P14 idles low) — read 3 ms after a cycle, no driver. All seven mailbox rules fired as planted; `PREVIOUS SAMPLE` line works. Probe and parade not run. Fixed in `3122985` (departure from idle level). |
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-10-06, CROSSING 67. *** THIS IS THE ORDER ***
+# ⭐ BENCH RUN ORDER — 2026-10-06, CROSSING 68. *** THIS IS THE ORDER ***
 
 **PLAN ITEM:** «#208», «#205» — name the tests that drive P14/P15 (symptom S20, the third socket's two LEDs),
 and measure what a SETQ block transfer and `longmove` do at an unaligned hub address. Stephen 2026-10-06: the
 LEDs light in some tests, but *"I have no way of knowing which tests cause this since they are run in batch"* —
-so the observer now reads P14/P15 (`pinread`, never drives them) and reports the first time either rises,
-beside the test that was running (`aaf9ac7`). Still zero driver lines.
+so the observer reads P14/P15 (`pinread`, never drives them) and reports the first time either LEAVES ITS IDLE
+LEVEL (taken at the observer's first sample — crossing 67 measured P15 pulled high, P14 low), beside the test
+that was running (`3122985`). Still zero driver lines. Crossing 67's order, re-issued with the corrected watch.
 
 **ROOT CAUSE:** DOCs/Analysis/SYMPTOM-LEDGER-2026-10-05.md — not named; S20 and the crossing-66 reading. This
 crossing names WHERE (which test, which worker state) and settles one fact (unaligned block transfers).
 
-**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print **`aaf9ac7`**;
+**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print **`3122985`**;
 `git log --oneline -1 -- src/micro_sd_fat32_fs.spin2` must print **`05f0e66`**. Anything else: stop, hand back.
 
 **BUILD:** as the harness builds. No `-D`, no `--stack-report`, no `--include-format`, no `--from`, no
@@ -424,16 +426,16 @@ Stephen 2026-09-12 and 2026-09-23 01:11Z.
 
 ⚠ **Ask Stephen for a power cycle first.** Then, from `tools/`, one bare call each:
 
-1. `./run_test.sh ../diagnostic-tests/SD_invariant_watch_selftest.spin2 -t 60` — lights the P14 LED for 250 ms
-   by design (it never touches P15).
+1. `./run_test.sh ../diagnostic-tests/SD_invariant_watch_selftest.spin2 -t 60` — drives P14 (the LED) to the
+   opposite of its idle level for 250 ms by design; it never touches P15.
 2. `./run_test.sh ../diagnostic-tests/SD_block_align_probe.spin2 -t 60`
 
 | reading | means |
 |---|---|
-| self-test: `benign mailbox trips nothing` pass (`$0000`), `every planted violation …` pass (`$00FF`), free cog pass | the watch fires on every rule, stays quiet on a benign mailbox, and **undriven P14/P15 read low on this rig** — continue |
-| self-test fails, OR its benign step shows a pin bit | the pin watch cannot be trusted on this rig (P14/P15 float high) — **STOP, hand back** |
+| self-test: `benign mailbox trips nothing` pass (`$0000`), `every planted violation …` pass (`$00FF`), free cog pass | the watch fires on every rule (including P14 moved alone), stays quiet on a benign mailbox, and **undriven P14/P15 hold their idle levels** — continue |
+| self-test fails, OR its benign step shows a pin bit | the pin watch cannot be trusted on this rig (a pin wanders on its own) — **STOP, hand back** |
 | align probe: all 16 tests pass | block transfers and `longmove` honour unaligned addresses — candidate (c) of S20 is excluded |
-| align probe: any k ≥ 1 test fails (k = 0 must pass) | they do NOT — the printed bytes show how; candidate (c) is live, and so is every unaligned stack in our suites |
+| align probe: any offset ≥ 1 test fails (offset 0 must pass) | they do NOT — the printed bytes show how; candidate (c) is live, and so is every unaligned stack in our suites |
 
 ## PART 1 — the parade, Lexar
 
@@ -444,7 +446,7 @@ From `tools/`: `./run_regression.sh`. ⛔ Do not stop at a failure.
 | reading | means |
 |---|---|
 | `*** INVARIANT: FOREIGN PIN …` / `FOREIGN PINS (P14 AND P15 …)` in a suite | **that suite's test drove the pins** — the test is the one whose lines surround it; the `PIN CONTEXT` line says what the worker was doing |
-| every suite's `* INVARIANT WATCH:` line shows `foreign pins seen P15..P14=%0` | the parade never drove them this time — S20 did not occur (rate, not absence) |
+| every suite's `* INVARIANT WATCH:` line shows `pins moved P15..P14=%0` (and `idle P15..P14=2`, i.e. P15 high, P14 low) | the parade never moved them this time — S20 did not occur (rate, not absence) |
 | `COUNTER WENT BACKWARDS` now followed by `PREVIOUS SAMPLE:` | the from→to values name which counter moved and by how much |
 | the other rules | as crossing 66's table |
 
