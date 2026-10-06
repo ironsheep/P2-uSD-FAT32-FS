@@ -147,7 +147,8 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
   invLockValue      LONG    0            ' api_lock at the previous sample
   invLockCog        LONG    -1           ' worker cog at the previous sample (a restart may take a new lock)
   invLockSeen       LONG    0            ' non-zero once api_lock has been sampled under a running worker
-  invPinSeen        LONG    0            ' OR of every P15..P14 reading that was not zero
+  invPinSeen        LONG    0            ' OR of every P15..P14 bit that has left its idle level
+  invPinBase        LONG    -1           ' P15..P14 at the first sample -- the adapter's idle levels; -1 = not yet read
 
 DAT { card profile cache - populated by cacheCardProfile() }
 
@@ -1431,17 +1432,24 @@ PRI tripInvariant(bit, pName, tMs, ph, arg, cog, cmd, seq) | pBlock
   debug("  *** INVARIANT MB: seq=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 9]), " echo=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 10]), " next=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 11]), " workerSeq=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 12]), " mismatches=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 13]), " marks=", sdec_(LONG[pBlock][5]), " atnSent=", sdec_(LONG[pBlock][9]), " wakes=", sdec_(LONG[pBlock][10]), " doneMs=", sdec_(LONG[pBlock][11]))
 #endif
 
-PRI checkForeignPins(tMs) | pins
-' P14/P15 must never go high: nothing we wrote addresses them (symptom S20). Read-only. Reported the
-' first time either rises and the first time both are high together, each at once, so the line lands
-' beside the test that was running. Works whether or not the mailbox watch is armed.
+PRI checkForeignPins(tMs) | pins, moved
+' P14/P15 must keep the levels they had when the program started: nothing we wrote addresses them
+' (symptom S20). Their idle levels are set by the adapter, not by us -- crossing 67 measured P15 pulled
+' HIGH (its card-power switch is active-low) and P14 low -- so the rule is "moved from the level read at
+' the first sample", which needs no knowledge of either polarity. Read-only. Reported the first time
+' either moves and the first time both have moved, each at once, so the line lands beside the test that
+' was running. Works whether or not the mailbox watch is armed.
 
   pins := pinread(WATCH_PIN_LED addpins 1)              ' bit 0 = P14, bit 1 = P15
-  if pins <> 0
-    invPinSeen |= pins
-    tripPins(INV_PIN_ONE, @"FOREIGN PIN (P14 or P15 high -- never addressed by any of our code)", tMs, pins)
-    if pins == %11
-      tripPins(INV_PIN_BOTH, @"FOREIGN PINS (P14 AND P15 high together -- the bench symptom)", tMs, pins)
+  if invPinBase < 0
+    invPinBase := pins                                  ' the adapter's idle levels, taken before any test runs
+    return
+  moved := pins ^ invPinBase
+  if moved <> 0
+    invPinSeen |= moved
+    tripPins(INV_PIN_ONE, @"FOREIGN PIN (P14 or P15 left its idle level -- never addressed by any of our code)", tMs, pins)
+    if moved == %11
+      tripPins(INV_PIN_BOTH, @"FOREIGN PINS (P14 AND P15 both left their idle levels -- the bench symptom)", tMs, pins)
 
 PRI tripPins(bit, pName, tMs, pins)
 ' Report a foreign-pin event once, with whatever the mailbox watch can add.
@@ -1449,7 +1457,7 @@ PRI tripPins(bit, pName, tMs, pins)
   if invTripped & (1 << bit)
     return
   invTripped |= 1 << bit
-  debug("  *** INVARIANT: ", zstr_(pName), " at t=", udec_(tMs), " ms, P15..P14=", ubin_(pins))
+  debug("  *** INVARIANT: ", zstr_(pName), " at t=", udec_(tMs), " ms, P15..P14=", ubin_(pins), " idle was ", ubin_(invPinBase))
 #ifndef NO_PHASE_INSTRUMENT
   if watchedMailbox <> 0
     debug("  *** INVARIANT PIN CONTEXT: worker phase=", zstr_(phaseName(LONG[watchedMailbox][3])), " arg=", sdec_(LONG[watchedMailbox][4]), " inflight cog=", sdec_(LONG[watchedMailbox][0]), " cmd=", sdec_(LONG[watchedMailbox][1]), " seq=", sdec_(LONG[watchedMailbox][2]), " worker cog=", zstr_(workerCogState()))
@@ -1460,7 +1468,7 @@ PRI reportInvariantWatch()
 ' a silent watch and a watch that never ran must not read the same.
 
   ' Printed in every suite: the foreign-pin watch runs whether or not a mailbox is registered.
-  debug("* INVARIANT WATCH: ", udec_(invSamples), " consistent samples, tripped=", uhex_word_(invTripped), " foreign pins seen P15..P14=", ubin_(invPinSeen))
+  debug("* INVARIANT WATCH: ", udec_(invSamples), " consistent samples, tripped=", uhex_word_(invTripped), " pins moved P15..P14=", ubin_(invPinSeen), " idle P15..P14=", sdec_(invPinBase))
 
 PRI declareWedgeIfPinned() | cogNow, cmdNow, seqNow, depthNow
 ' Say ONCE, out loud, that nothing has moved -- rather than leaving it to be inferred from
