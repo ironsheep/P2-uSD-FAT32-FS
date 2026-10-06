@@ -316,6 +316,11 @@ clears. In c65 the Lexar's failures are late (suites 14, 24, 25, 27 of 29, after
 after it) — so "accumulates over the run" fits the Lexar and only loosely the 8GB. «#167» recorded "one good
 run per power cycle; accumulation gates whether".
 
+**(a) staged 2026-10-06:** `DOCs/REF-NO-COMMIT/pnut-v55/multicog-05f0e66/` holds the four sources of
+`SD_RT_multicog_tests` at `05f0e66` (md5-verified against the tree), flat, for Stephen to compile by hand in
+PNut v55 with DEBUG. pnut-ts reference: 59,046 B, md5 `b3ce1794…` — identical to the harness's `-I`-path
+build. Comparison pending his `.bin`.
+
 **New defect found on the way (D1, latent, user-affecting — not a cause of any logged row):** `setDate()`
 (`:2609-2632`) runs on the CALLER's cog and writes `FIELD[fld_yr…fld_sec][0]`; those field pointers are
 DAT `0` until the worker executes `:6160-6165`. A `setDate()` before the worker has started writes into
