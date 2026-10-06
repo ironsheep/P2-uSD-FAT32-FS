@@ -249,6 +249,26 @@ capture fields `$2994-$2A17`, **the mailbox `PB_CMD $2A18` … `MB_DONE_MS $2A8C
   `DIAG_WRITE_REFUSED_COUNT $29E3`, `FLUSH_ERROR $2A99`, `LAST_RAW_SECTOR_COUNT $2A9D`, `CT_LAST_TICK $2AA2`,
   `CT_TICK_CLOCKS $2AA6`.
 
+## S20 — the third socket's two LEDs light during some tests (Stephen, 2026-10-06)
+
+**Observed by Stephen:** the adapter on P8-P15 has two blue LEDs; in some tests BOTH light, never one. **The
+driver must never write those pins.** Per the socket's record (`project_third_sd_socket_6bit_at_p8`):
+**P14 drives an indicator LED; P15 switches 3.3 V to the card, and the powered card lights the second LED.**
+So "both, never one" = **P14 and P15 driven together** — a write covering two adjacent pins in one act
+(a pin FIELD, base 14 count 2, or a port write touching bits 14-15), not one stray pin.
+
+**By reading (verified here):** nothing in any compiled source names P8-P15 — no `DIRA/OUTA/DIRB/OUTB`, no
+literal pin numbers in pin calls, no pin-field construction (`addpins`, `..`, `<< 6`). Every pin operation
+goes through a pin VARIABLE (`cs`, `mosi`, `miso`, `sck`, or local copies). In Spin2 a pin argument is a pin
+field (bits 0-5 base, bits 6-10 additional pins), so **a pin variable holding e.g. `14 + (1 << 6) = 78`
+drives exactly P14-P15**. The driver's pin variables (`CS $2EC8`, `MOSI $2ECC`, `MISO $2ED0`, `SCK` next,
+multicog `05f0e66` map) have ONE writer: `start()`'s `longmove(@cs, @_cs, 4)` (`:1958`), copying the four
+parameters off the CALLING cog's stack. Candidates (OPEN): (a) a pin variable or a local copy of one holding a
+field value; (b) a cog executing something that is not its program (S3/S1 family); (c) the parameter copy
+from a caller frame on an UNALIGNED stack (multicog's workers run at `PTRA = $190B`) — whether a `SETQ`
+block transfer honours an unaligned hub address is not stated in P2KB (`p2kbPasm2Rdlong`: single unaligned
+reads cost +1 clock; block behaviour unstated). **Needed from the bench: which tests light them.**
+
 ## Crossing 66 (hand-back `ae0368b`) — the invariant watch, read
 
 **Self-test 3/3** (`$00` benign, `$7F` planted): the traps fire and stay quiet on a static benign mailbox.
