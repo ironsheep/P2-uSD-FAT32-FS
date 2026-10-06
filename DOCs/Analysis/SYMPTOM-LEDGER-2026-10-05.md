@@ -319,7 +319,18 @@ run per power cycle; accumulation gates whether".
 **(a) staged 2026-10-06:** `DOCs/REF-NO-COMMIT/pnut-v55/multicog-05f0e66/` holds the four sources of
 `SD_RT_multicog_tests` at `05f0e66` (md5-verified against the tree), flat, for Stephen to compile by hand in
 PNut v55 with DEBUG. pnut-ts reference: 59,046 B, md5 `b3ce1794…` — identical to the harness's `-I`-path
-build. Comparison pending his `.bin`.
+build. **RESULT 2026-10-06: IDENTICAL.** Stephen compiled the PNut-compatible copy
+(`multicog-05f0e66-pnut/`, the three `exportdef`s converted to driver `#define`s — proven byte-exact under
+pnut-ts, and its negative control without them fails to compile) by hand in PNut v55 with DEBUG:
+`SD_RT_multicog_tests.bin.GOLD` is 59,046 B, md5 `b3ce179448cf30f93b849bdade189832`, **0 differing bytes**
+from pnut-ts v1.55.8's output. **(a) pnut-ts code generation — EXCLUDED** for the suite whose failures carry
+the STOPPED worker, the wedge and the corrupt mailbox. The binary the bench ran is the binary Parallax's
+own compiler produces.
+
+**State of elimination after (a):** every software layer that can be read or rebuilt has been checked and
+excluded — driver, harness, stack checker, all 27 suites' pointers, the debugger, the interpreter (byte-exact
+v55) and the compiler (byte-exact PNut v55). What remains for the wrong-address family is (b), the silicon
+and environment, or a reading gap in the audits above.
 
 **New defect found on the way (D1, latent, user-affecting — not a cause of any logged row):** `setDate()`
 (`:2609-2632`) runs on the CALLER's cog and writes `FIELD[fld_yr…fld_sec][0]`; those field pointers are
