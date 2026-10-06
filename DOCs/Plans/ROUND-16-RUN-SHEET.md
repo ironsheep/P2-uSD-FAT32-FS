@@ -397,6 +397,93 @@ run observed is in `SOCKET-SHMOO-RUN-NOTES.md`.
 
 ---
 
+# ⭐ BENCH RUN ORDER — 2026-10-06, CROSSING 66. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#208», «#205» — LOCATE the code whose side effect writes the driver's mailbox and stops its
+worker. Stephen 2026-10-06: *"We need to find the problem … the maximum number of symptoms that lead us the
+quickest to finding the root cause."* The suites' observer (cog 0) now checks the driver's mailbox invariants
+continuously between its 5-second ticks and prints the FIRST violation of each rule at once, with the whole
+mailbox (`d89d78c`). The instrument adds zero driver lines.
+
+**ROOT CAUSE:** DOCs/Analysis/SYMPTOM-LEDGER-2026-10-05.md — not named; this crossing is the LOCATING run
+chosen in DOCs/Analysis/INSTRUMENT-SELECTION-2026-10-06.md (most findings for the least implementation).
+
+**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print **`d89d78c`**;
+`git log --oneline -1 -- src/micro_sd_fat32_fs.spin2` must print **`05f0e66`** (the driver is unchanged).
+Anything else: stop, hand back without running.
+
+**BUILD:** as the harness builds. No `-D`, no `--stack-report`, no `--include-format`, no `--from`, no
+`--stop-on-failure`.
+
+⭐ **BOARD TIME: about 60 minutes** — 1 min self-test, ~36 min 8GB parade, the swap, ~15 min Lexar parade.
+Stephen is needed for the cycle at the start and the swap.
+
+## PART 0 — the instrument proves itself first (any card seated; it touches no card)
+
+⚠ **Ask Stephen for a power cycle first.** Then, from `tools/`: `./run_test.sh ../diagnostic-tests/SD_invariant_watch_selftest.spin2 -t 60`
+
+| reading | means |
+|---|---|
+| `benign mailbox trips nothing` → pass (`tripped mask` = `$00`) AND `every planted violation trips its invariant` → pass (`$7F`) AND `a free cog existed` → pass | the watch fires on every rule and stays quiet on a benign mailbox — **continue** |
+| any of the three fails | the instrument is not trustworthy — **STOP, hand back** with the log; do not run the parades |
+
+## PART 1 — Gigastone High Endurance 8GB SDHC (`$0001_B9D5`) — seated since crossing 65
+
+No reseat, so no identify needed; the cycle for Part 0 serves. From `tools/`: `./run_regression.sh`.
+Format authority: Stephen 2026-09-12 (every catalog card except `$0000_0E2F`).
+
+## PART 2 — RED Lexar A1 V30 U3 64GB (`$3354_9024`)
+
+Ask Stephen to pull the 8GB, seat the RED Lexar, and power-cycle. Identify first (roster check, read-only):
+`./run_test.sh ../src/UTILS/SD_card_identify.spin2` — must read PSN **`$3354_9024`**; any other PSN: stop,
+hand back. Then `./run_regression.sh`. Format authority: Stephen 2026-09-12 and 2026-09-23 01:11Z.
+
+⛔ **Do not stop at a failure** — every invariant trip and every die point is the datum. Let each parade finish.
+
+## Pre-registered readings — each `*** INVARIANT` block (four lines) names a fault class
+
+| first line reads | means | names |
+|---|---|---|
+| `PHANTOM (a command phase with no caller in flight)` | a command ran that no caller sent — S4b caught when it happens | the phase and arg (the command or the write-handle step), and `pb_cmd`/`caller`/params in the PB line: what the replay was running on |
+| `WRONG COMMAND …` | the worker latched a command other than the in-flight caller's — the mailbox changed under a live command | the in-flight caller (cog/cmd/seq) vs the latched cmd |
+| `IMPOSSIBLE VALUE …` | the published mailbox was written by a non-owner — R4 caught to within a sample | the values, and the worker's phase at that instant |
+| `COUNTER WENT BACKWARDS …` | the same class, on a monotonic counter | which counter, and when |
+| `FOREIGN WAKE …` | a caller woke with no worker signal — S4a | the in-flight caller and the counts |
+| `WORKER STOPPED …` | the worker cog stopped — S1 | its last phase and arg (the code it was in) |
+| `LOCK NUMBER INVALID` / `LOCK NUMBER CHANGED` | callers can take the debugger's `LOCK[15]` or split the API lock | the lock value (in the `arg=` field) and the phase |
+| no trip in a suite that FAILS | the fault lies outside the published mailbox — the suite's own memory or the cog that died; that itself narrows it | — |
+
+**Every suite** must also print `* INVARIANT WATCH: N consistent samples, tripped=$xx` with N > 0 — that line
+proves the watch was alive in that suite; a missing line or N = 0 means the suite's silence carries no
+information.
+
+## The seven attributes
+
+**purpose** locate the fault (instrument run) · **hardware risk** formatting the 8GB and the Lexar (both
+authorised) · **who can observe** the bench agent; Stephen for the cycles and the swap · **runs that carry
+state** none; the harness reformats before every suite · **run length** ~60 min · **repeatability** one parade
+per card · **variant matrix** one SHA, two cards, plus the self-test.
+
+## Read into the hand-back
+
+Part 0: the three test results verbatim. Per parade: transcript name; the `FAILED SUITES` line; **every
+`*** INVARIANT` block verbatim (all four lines) with its suite, the test that was running, and the log line
+numbers**; every suite's `* INVARIANT WATCH:` line; for each failing suite its die point and last WORKER/
+MAILBOX lines. Versions once, the false-abort count.
+
+## THE HAND-BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+Stop anything you start in the background before reporting. If the SHA gate fails at pickup, hand back without running.
+
+---
+
 # BENCH RUN ORDER — 2026-10-05, CROSSING 65. SPENT — see the status table.
 
 **PLAN ITEM:** «#205» (plan §8) — gate-1 CERTIFICATION restarted from zero on BOTH cards in one crossing: the full parade on the RED
