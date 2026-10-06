@@ -274,6 +274,31 @@ by something that does not own it.** The writer is still unnamed.
 makes `status := cmd13_capture[8]` read the length byte, `:14144`); `CMD12_CAPTURE` (bounded `idx < 16`,
 `:14021`, `:14036`).
 
+## The writer audit — no computed write in the driver or harness reaches the mailbox
+
+Every computed-destination write in `micro_sd_fat32_fs.spin2`, `isp_rt_utilities.spin2` and
+`isp_stack_check.spin2` was enumerated (agent; bounds spot-checked here): **none can reach `$2988-$2B88`**.
+- **Nothing lies below to overrun upward:** `$2530-$2987` is the driver image's header and method table;
+  the test objects' DAT ends at `$17B7`.
+- Every FAT-cell write is `@fat_buf + (… & SECTOR_OFFSET_MASK)` (`:9793-9834`, `:10095`, `:10526-10549`): a
+  garbage cluster number yields a wrong SECTOR, never a wrong hub address. Every directory-entry write is
+  `@dir_buf + (32-aligned & MASK)`. `cog_dir_sec[pb_caller]` and `last_error[COGID()]` sit ABOVE the mailbox.
+- **Streamer overrun EXCLUDED:** the transfer count is the constant `SECTOR_SIZE * 8` at all four sites
+  (`:12020`, `:12417`, `:12981`, `:13455`); `WRFAST/RDFAST #0` (max block count) leaves the count as the only
+  limit, and it is fixed. (The pin is shifted into the mode word, `_miso << 17` — only an out-of-range pin
+  value could alter the mode, which presupposes earlier corruption.)
+- **Remaining writers, by elimination:** a caller handing the driver a bad pointer or length (the raw paths
+  `readSectorRaw`/`readSectorsRaw`/`writeSectorsRaw` and `readHandle` write `count`/`512` bytes to a caller
+  pointer the driver cannot bound — `:6312`, `:12389`, `:13352`, `:7774`); or something beneath the
+  software.
+
+**New defect found on the way (D1, latent, user-affecting — not a cause of any logged row):** `setDate()`
+(`:2609-2632`) runs on the CALLER's cog and writes `FIELD[fld_yr…fld_sec][0]`; those field pointers are
+DAT `0` until the worker executes `:6160-6165`. A `setDate()` before the worker has started writes into
+**hub `$0`, the Spin2 interpreter that every later `cogspin` loads**. No logged run exercises it — only
+`timestamp` and `volume` call `setDate()`, both after `mount()` — so it explains no row; it is recorded for
+the punch list.
+
 ## ⭐ E1 explained — one mechanism, many rows
 
 The E1 miscompile (Partition 0) did not just "drive MISO". `pinlow(-1)` is a **pin field: base 63 plus 31,
