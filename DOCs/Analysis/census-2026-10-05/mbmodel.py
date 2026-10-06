@@ -16,7 +16,7 @@ CMDS_PER_CALLER = 2
 def run(ncallers, stray_atn):
     # state: shared + per-caller pc/locals + worker pc/locals
     init = dict(
-        lock=None, pb_caller=None, next_seq=0, mb_seq=0, pb_cmd=0, echo=0,
+        lock=None, pb_caller=0, next_seq=0, mb_seq=0, pb_cmd=0, echo=0,
         atn_sent=0, wakes=0, atn=tuple([0] * ncallers), stray_left=1 if stray_atn else 0,
         c=tuple([(0, 0, None, None, None)] * ncallers),  # (pc, done_cmds, my_seq, tmp, wake_cmd)
         w=(0, None, None),                                  # (pc, worker_seq, latched_caller)
@@ -96,7 +96,14 @@ def run(ncallers, stray_atn):
     def stray(s, i):
         if not s['stray_left']:
             return None
-        n = dict(s); a = list(s['atn']); a[i] = 1; n['atn'] = tuple(a); n['stray_left'] = 0
+        n = dict(s)
+        if STRAY_KIND == 'atn':
+            a = list(s['atn']); a[i] = 1; n['atn'] = tuple(a)
+        else:                                   # 'cmd': something writes pb_cmd non-zero (no caller)
+            if s['pb_cmd'] != 0:
+                return None
+            n['pb_cmd'] = 99
+        n['stray_left'] = 0
         return n
 
     stack = [init]
@@ -112,10 +119,12 @@ def run(ncallers, stray_atn):
                 stack.append(t)
     return shapes, cwd_events, len(seen)
 
+STRAY_KIND = sys.argv[1] if len(sys.argv) > 1 else 'atn'
+print(f"stray event kind = {STRAY_KIND}")
 for ncallers in (1, 2):
     for stray_atn in (False, True):
         shapes, cwd, n = run(ncallers, stray_atn)
-        print(f"callers={ncallers} stray_atn={stray_atn} states={n}")
+        print(f"callers={ncallers} stray={stray_atn} states={n}")
         for sh in sorted(shapes):
             print("   DESYNC", sh[2:])
         for e in sorted(cwd):

@@ -249,6 +249,31 @@ capture fields `$2994-$2A17`, **the mailbox `PB_CMD $2A18` … `MB_DONE_MS $2A8C
   `DIAG_WRITE_REFUSED_COUNT $29E3`, `FLUSH_ERROR $2A99`, `LAST_RAW_SECTOR_COUNT $2A9D`, `CT_LAST_TICK $2AA2`,
   `CT_TICK_CLOCKS $2AA6`.
 
+## ⭐ S4b's trigger is identified by its shape: a write to `pb_cmd` that no caller made
+
+Neither the interpreter nor the debugger raises or consumes ATN (`Spin2_interpreter.spin2:930-932,
+1109, 1125` are the user bytecodes only; the debugger has none), so the only ATN sources are the driver's two
+`COGATN(1 << pb_caller)`. The R2 model (`census-2026-10-05/mbmodel.py atn|cmd`) was extended with a second
+kind of single stray event:
+
+| stray event | reachable desync shape |
+|---|---|
+| one stray **ATN** | `wakes > atn_sent` always — S4a's shape (stress 10-04, directory 10-05) |
+| one stray **write making `pb_cmd` non-zero** | **`cmd_at_wake 0`, `wakes == atn_sent`, echo `seq−1`, caller ok — S4b's exact shape, with ONE caller**; with two callers also the wrong-cog CWD write (S9) |
+
+**Mechanism (the "phantom dispatch"):** with `pb_cmd` set by no caller, the worker latches it with the
+previous sequence `S−1`, runs it on the **previous command's parameters still in the mailbox** (a replay),
+then clears `pb_cmd` — erasing the real command the caller wrote meanwhile — and wakes that caller with the
+replay's status. A replayed READ writes into a buffer its caller has already left (its stack), which is a
+mechanism for the first wrong-address write with no second cog involved. **So S4a and S4b are two different
+triggers, distinguished in the field by `wakes` vs `atn_sent`, and both are writes into the mailbox block
+by something that does not own it.** The writer is still unnamed.
+
+**Excluded as that writer:** the `CMD13_CAPTURE[8]`/`CMD13_CAPTURE_LEN` bytes that sit immediately below
+`PB_CMD $2A18` (both writes bounded `idx < 8`, `:14125`, `:14139` — a read-only flaw remains: R1 in byte 8
+makes `status := cmd13_capture[8]` read the length byte, `:14144`); `CMD12_CAPTURE` (bounded `idx < 16`,
+`:14021`, `:14036`).
+
 ## ⭐ E1 explained — one mechanism, many rows
 
 The E1 miscompile (Partition 0) did not just "drive MISO". `pinlow(-1)` is a **pin field: base 63 plus 31,
