@@ -34,7 +34,26 @@ cog already passes; **high** = changes timing in the windows under suspicion.
 | 14 | **Static shape inventory** (running now) | every instance of each code shape, by reading | none | no bench |
 | 15 | **Debugger breakpoint on trap** — halt all cogs and read their registers through the Spin2 debugger | each cog's PC at the instant | high; interactive | not automatable in a parade |
 
-## Ranking — evidence per run
+## Revised ranking — evidence per run AND least implementation in the code under test (Stephen, same day)
+
+*"you want the least amount of implementation possible when you're choosing your tools … the more
+implementation you have, the more risk of the tool causing problems."* The first ranking (below) put new code
+in every cog's path (#2) and in the driver's completion path (#5, #6). Re-ranked:
+
+1. **#1 alone, reading what the driver ALREADY publishes, run on #9.** A watchpoint cog owned by the test
+   framework — **zero lines added to the driver**. It only READS hub RAM (its own guaranteed hub slot; no
+   other cog is slowed) and writes its own capture block. Context at the trap comes from fields the driver
+   already maintains under `MAILBOX_CHECK` — `mb_phase`, `mb_phase_arg`, `mb_phase_marks`, `mb_inflight_cog/
+   cmd/seq`, `mb_atn_sent`, `mb_wakes`, `mb_worker_seq`, `pb_caller`, `pb_cmd` — snapshotted with the region at
+   the instant of the change. The cog-0 observer prints the capture block; the watchpoint never calls
+   `debug()`.
+2. **#4 as one extra instruction in #1** (raise a spare pin on the trap) — the logic analyser then places the
+   instant against the SD bus.
+3. **Second line, only where #1's snapshot points:** #2 (flight recorder), #5 (poison), #6 (invariants), #7
+   (canaries) — each adds code inside or beside the subject, so each is spent at ONE site the first run has
+   named, not everywhere.
+
+## First ranking (superseded by the revision above; kept for the reasoning)
 
 1. **#1 + #2 + #3 together, run on #9.** One run that reproduces the fault yields: the written address, the
    old and new values, the exact time, and what every cog was executing just before — the context that names
