@@ -35830,3 +35830,50 @@ error_handling, recovery, guard_limb, file_ops, dirhandle, fifo, async.
 - **Out of the socket:** Gigastone 8GB `$0001_B9D5`, VIOLET Gigastone `$0000_0F14`.
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh wait … bench` after the flip.
+
+---
+
+# SESSION 154 — CROSSING 67 (plan items «#208», «#205»). **STOPPED AT PART 0 PER THE SHEET: the self-test FAILED 1/2 — its benign step shows a pin bit. P15 read HIGH at t=3 ms, before any test, with nothing driving it.** Alignment probe and parade NOT run.
+
+**Side: BENCH.** Written before reading any container response. SHA gate at pickup (23:17Z, flip `1b52741`): `src/ diagnostic-tests/`
+`aaf9ac7`, driver `05f0e66`; tree clean. `pnut-ts` v1.55.8 · `pnut-term-ts` v1.1.1. **Cycle:** requested per the sheet; Stephen
+*"rdy"*; `date -u` after **23:43:51Z**. The self-test was the first program after it (download 23:43:54Z). Card: RED Lexar `$3354_9024`,
+seated since crossing 66, not reseated, not touched by this crossing (the self-test touches no card).
+
+## PART 0 — `SD_invariant_watch_selftest_261006-174358.log` (UTC = log + 6 h)
+
+- `:30 [17:43:55.250] WORKER: phase=idle doneSeq=0 marks=0 rxTimeouts=not-built stallSeq=not-built cog=running`
+- **`:31 [17:43:55.251] *** INVARIANT: FOREIGN PIN (P14 or P15 high -- never addressed by any of our code) at t=3 ms, P15..P14=%10`**
+- **`:32 [17:43:55.267] *** INVARIANT PIN CONTEXT: worker phase=idle arg=0 inflight cog=-1 cmd=0 seq=0 worker cog=running`**
+- `:34 * Test #1: benign mailbox trips nothing` · **`:35 tripped mask: $0000_0080 (expected $0000_0000)`** · `:36 -> FAIL`
+- `:37-65` the planted blocks, in order: PHANTOM (t=503) · WRONG COMMAND (t=753) · IMPOSSIBLE VALUE (t=1_003) · FOREIGN WAKE (t=1_253) ·
+  COUNTER WENT BACKWARDS (t=1_753), now with `:57 *** INVARIANT PREVIOUS SAMPLE: marks=100 atnSent=5 wakes=5 | this sample: marks=50
+  atnSent=5 wakes=5` · WORKER STOPPED (t=2_003) · LOCK NUMBER INVALID (t=2_503, `arg=15`)
+- `:66 [17:43:58.001] *** INVARIANT: FOREIGN PINS (P14 AND P15 high together -- the bench symptom) at t=2_753 ms, P15..P14=%11`
+- `:67 *** INVARIANT PIN CONTEXT: worker phase=idle arg=35 inflight cog=-1 cmd=30 seq=5 worker cog=running`
+- `:69 * Test #2: every planted violation trips its invariant` · **`:70 tripped mask: $0000_01FF (expected $0000_00FF)`** · `:71 -> FAIL`
+- `* Test #3: a free cog existed for the STOPPED limb` · `free cog found: TRUE` · `-> pass`
+- `* INVARIANT WATCH: 109_496 consistent samples, tripped=$01FF foreign pins seen P15..P14=%11` · `3 Tests - Pass: 1, Fail: 2` · END_SESSION.
+
+## Pre-registered readings
+
+| reading | fired? |
+|---|---|
+| self-test: `$0000` benign, `$00FF` planted, free cog — continue | **NO** |
+| **self-test fails, OR its benign step shows a pin bit — STOP, hand back** | **YES, both limbs** — #1 `$0000_0080` with `FOREIGN PIN … P15..P14=%10` at t=3 ms; #2 `$0000_01FF`. **Stopped. `SD_block_align_probe` and the Lexar parade were not run.** |
+
+## ANOMALIES — recorded, not decoded
+
+1. The first pin reading is **P15 alone** (`%10`), at **t=3 ms**, worker `phase=idle`, nothing in flight — before Test #1 began and
+   before the self-test lights P14. The `%11` reading at t=2_753 ms is the one the sheet says the self-test produces by design (P14 lit).
+2. The extra bit in #2's mask (`$100` over `$00FF`) and the extra bit in #1's mask (`$80`) are both pin bits; every one of the seven
+   mailbox rules fired as planted.
+3. Host download false-aborts: none.
+
+## ⛔ STATE LEFT BEHIND
+
+- **Board:** powered; cycled for this crossing (≤23:43:51Z). Last program: the self-test, reached `END_SESSION`.
+- **Card:** RED Lexar A1 V30 U3 64GB `$3354_9024`, EDGE socket, seated; last written by crossing 66's defrag run — **not touched by this crossing**.
+- **Out of the socket:** Gigastone 8GB `$0001_B9D5`, VIOLET Gigastone `$0000_0F14`.
+- **Fixtures:** untouched, none requested. (The bench has no instrument for whether anything is wired to P15.)
+- **Left running:** `baton.sh wait … bench` after the flip.
