@@ -35669,3 +35669,164 @@ was not reached**. The CRC-on default therefore has **no measurement on the 8GB*
 - **Out of the socket:** RED Lexar `$3354_9024`, VIOLET Gigastone `$0000_0F14`.
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh wait … bench` after the flip.
+
+---
+
+# SESSION 154 — CROSSING 66 (plan items «#208», «#205»). Part 0 self-test **3/3**; 8GB parade `FAILED SUITES (14)` (329/0); Lexar parade `FAILED SUITES (19)` (265/10). **The watch tripped in failing AND passing suites; six of seven rules fired on each card; `WORKER STOPPED` caught at t=256 ms in Lexar multicog.** ⚠ The Lexar lost 19 suites at the same driver (`05f0e66`) where crossing 65 lost 4 — the only change is the observer (`d89d78c`).
+
+**Side: BENCH.** Written before reading any container response. SHA gate at pickup (19:50Z, flip `99ec9d0`): `src/ diagnostic-tests/`
+`d89d78c`, driver `05f0e66`; tree clean. Both banners: `Tree: v1.7.0-1148-g99ec9d0 (main @ 99ec9d0)` · `Source: d89d78c` · `Format test:
+excluded`. `pnut-ts` v1.55.8 · `pnut-term-ts` v1.1.1. UTC = log timestamp (Mac local, MDT) + 6 h; all 2026-10-06.
+
+**Cycles.** Part 0/1: Stephen *"ok, hardware is reset, is 8GB card"* — received ≤ **19:42:17Z** (overnight gap; before the flip). Nothing
+was downloaded between it and the self-test, so the bench took it as the sheet's cycle and did not ask again (crossing 63's precedent).
+Part 2: Stephen swapped 8GB → Lexar and cycled; *"rdy"*; `date -u` after **21:35:38Z**.
+
+**Method.** Parade logs were read with the Read tool, single plain `ls`/`grep` calls, and two read-only evaluator agents (Read only) for
+the 14 + 19 failing logs. The bench spot-checked four agent claims against the logs (8GB volume :27-41, 8GB read_write :246-252, Lexar
+multiblock :86-98, Lexar multicog :105-116) — all four match.
+
+## PART 0 — the self-test (`SD_invariant_watch_selftest_261006-135012.log`, 19:50:07Z, first program after the reset)
+
+`#1 benign mailbox trips nothing` · `tripped mask: $0000_0000` → pass · `#2 every planted violation trips its invariant` · `tripped mask:
+$0000_007F` → pass · `#3 a free cog existed for the STOPPED limb` · `free cog found: TRUE` → pass · `* INVARIANT WATCH: 123_432 consistent
+samples, tripped=$7F` · `3 Tests - Pass: 3, Fail: 0`. Seven rule blocks printed, in order: PHANTOM, WRONG COMMAND, IMPOSSIBLE VALUE, FOREIGN
+WAKE, COUNTER WENT BACKWARDS, WORKER STOPPED, LOCK NUMBER INVALID. **Pre-registered: continue.**
+
+## PART 1 — Gigastone High Endurance 8GB `$0001_B9D5` — `tools/logs/sweep_261006-135021.txt`
+
+Preflight `identify OK` · `L1: SharedOEM 00000 SDHC 7GB [FAT32] SD 3.x rev0.0 SN:$0001_B9D5 2021/09` · fsck `clean, nothing to reclaim`.
+Closing audit `OK (23/23)`. All `[reformat]` OK. **`TOTAL 329 0 1993s`. `FAILED SUITES (14)`: multiblock, crc_diag, error_injection,
+read_write, fatchain, multihandle, seek, volume, subdir_ops, directory, multicog, cogcwd, stress, defrag** — every one silent to `-t`.
+Green: mount, raw_sector, register, speed, v180_contract, error_handling, crc_validation, recovery, guard_limb, file_ops, write_integrity,
+dirhandle, fifo, timestamp, async. (Crossing 65 on this card at `05f0e66`: 15 failed — crc_validation, file_ops, write_integrity,
+dirhandle, async failed THEN and passed now; multiblock, crc_diag, fatchain, volume passed THEN and failed now.)
+
+### Passing suites — `* INVARIANT WATCH:` line and every block
+
+| suite (log `…261006-`) | WATCH line | blocks |
+|---|---|---|
+| mount `135917` | `3_450_999 consistent samples, tripped=$04` | `:234 IMPOSSIBLE VALUE … at t=44_771 ms, consistent sample 2_070_573` · `:236 SAMPLE: phase=idle arg=16 inflight cog=-1 cmd=1 seq=-167_531_568 worker cog=running` · `:238 PB: cmd=0 status=0 caller=1 … d0=15_210_472` · `:240 MB: seq=16 echo=16 next=16 workerSeq=16 mismatches=0 marks=44_634 atnSent=16 wakes=16 doneMs=45_102` |
+| raw_sector `135937` | `61_385, tripped=$00` | — |
+| register `140156` | `736_658, tripped=$08` | `:36 COUNTER WENT BACKWARDS … t=5_698 ms` · `:37 SAMPLE: phase=read-fat arg=13_014 inflight cog=1 cmd=15 seq=2 worker cog=running` · `:38 PB: cmd=15 … caller=1 … d0=0` · `:39 MB: seq=2 echo=1 next=2 workerSeq=2 … marks=4_800 atnSent=1 wakes=1 doneMs=1_545` |
+| speed `140229` | `731_692, tripped=$04` | `:37 IMPOSSIBLE VALUE … t=5_261 ms` · `:38 SAMPLE: phase=read-fat arg=12_479 inflight cog=1 cmd=15 seq=2 worker cog=running` · `:39 PB: cmd=15 …` · `:40 MB: seq=2 echo=1 next=2 workerSeq=2 … marks=4_264 atnSent=1 wakes=1 doneMs=1_550` |
+| v180_contract `140503` | `70_050, tripped=$00` | — |
+| error_handling `140522` | `83_420, tripped=$00` | — |
+| crc_validation `140900` | `270_473, tripped=$00` | — |
+| recovery `140920` | `121_417, tripped=$00` | — |
+| guard_limb `140940` | `128_274, tripped=$00` | — |
+| file_ops `141015` | `763_222, tripped=$01` | `:179 PHANTOM … t=15_790 ms` · `:181 SAMPLE: phase=idle arg=70 inflight cog=-1 cmd=10 seq=70 worker cog=running` · `:182 PB: cmd=10 status=0 caller=1 p0=$0000_18B8 … d0=15` · `:183 MB: seq=71 echo=70 next=71 workerSeq=71 … marks=15_218 atnSent=70 wakes=70 doneMs=16_125` |
+| write_integrity `141350` | `124_016, tripped=$08` | `:39 COUNTER WENT BACKWARDS … t=1_295 ms` (SAMPLE `phase=idle arg=16 inflight cog=-1 cmd=34 seq=16`); `:88 *** INVARIANT:  at t=114 ms, consistent sample 90_071` + `:89 SAMPLE: phase=UNKNOWN-CODE arg=0 inflight cog=35 cmd=114 seq=0`; `:92 *** INVARIANT:  at t=126 ms, consistent sample 93_498` + `:93 SAMPLE: phase=UNKNOWN-CODE arg=0 inflight cog=34 cmd=126 seq=0` (blank rule names) |
+| dirhandle `142756` | `722_585, tripped=$00` | — |
+| fifo `142812` | **ABSENT** — no `INVARIANT` text in the log | — |
+| timestamp `143311` | `516_442, tripped=$09` | `:47 COUNTER WENT BACKWARDS … t=1_531 ms` (SAMPLE `phase=read-data arg=8_193 inflight cog=-1 cmd=33 seq=21`); `:54 PHANTOM … t=5_568 ms` (SAMPLE `phase=idle arg=21 inflight cog=-1 cmd=33 seq=21`; MB `marks=125 atnSent=21 wakes=21`) |
+| async `143546` | `74_361, tripped=$58` | `:37 LOCK NUMBER CHANGED under a running worker at t=1_241 ms` (SAMPLE `phase=idle arg=~ inflight cog=-~ cmd=~ seq=~`; MB `seq=5 … marks=32 atnSent=5 wakes=5`); `:100 MB: seq=161 echo=34 next=42 workerSeq=20_192 … marks=-871_052_268 atnSent=-1_407_838_187 wakes=-1_407_865_835 doneMs=672_540_693`; `:108 *** INVARIANT:  at t=7 ms, consistent sample 0` (SAMPLE `phase=idle arg=50 inflight cog=-1 cmd=51 seq=49`; PB `cmd=34 status=-4`; MB `seq=52 … atnSent=52 wakes=42`); `:116 FOREIGN WAKE … t=1_378 ms` (SAMPLE `phase=idle arg=66 inflight cog=-1 cmd=35 seq=66`; MB `seq=71 echo=70 … atnSent=70 wakes=60`) |
+
+### Failing suites — die point and blocks (no failing log contains a `* INVARIANT WATCH:` line)
+
+| suite (log `…261006-`) | `-> pass` | die point | blocks / readings |
+|---|---|---|---|
+| multiblock `140123` | 1 | #2 *Multi-write, single-read (8 sectors)*, after `Writing 8 sectors with writeSectorsRaw at 200_010` | `:57-62` six lines `*** INVARIANT:  at t=0 ms, consistent sample 0`, no SAMPLE/PB/MB |
+| crc_diag `140444` | 19 | after #19 *busy poll limit plumbing* | none |
+| error_injection `140837` | 42 | after #42 (all 42 printed pass) | none |
+| read_write `141330` | 49 | after `Read/Write Tests Complete` (no totals) | `:88 FOREIGN WAKE … t=28_899 ms` (in #6; SAMPLE `phase=idle arg=40 inflight cog=-1 cmd=30 seq=40`; MB `seq=40 … atnSent=40 wakes=40`) · `:124 IMPOSSIBLE VALUE … at t=3_445_886_504 ms, consistent sample 0` (SAMPLE `inflight cog=1_308_639_049 cmd=33 seq=48`) · `:190 COUNTER WENT BACKWARDS … t=29_056 ms` (in #22; SAMPLE `phase=idle arg=70 … cmd=33 seq=70`) · **`:248 PHANTOM … t=29_266 ms` · `:249 SAMPLE: phase=dispatch arg=10 inflight cog=-1 cmd=10 seq=137 worker cog=running` · `:250 PB: cmd=10 status=0 caller=1 p0=$0000_18EA … d0=512` · `:251 MB: seq=137 echo=136 next=137 workerSeq=137 mismatches=0 marks=30_377 atnSent=136 wakes=136 doneMs=29_601`** (in #34 *Sector + 1 boundary - 513 bytes*) |
+| fatchain `141605` | 2 | #2 *append at position==size keeps leading bytes* | `:50 *** INVARIANT:  at t=6_280 ms, consistent sample 709_793` (blank rule) · `:51 SAMPLE: phase=UNKNOWN-CODE arg=47_468 inflight cog=0 cmd=0 seq=84_946_243` · `:52 PB: cmd=34 status=0 caller=1 p1=$0000_1B07 p2=$0000_0200 d0=512` |
+| multihandle `141821` | 0 | #1 *Open 4 files for read returns unique handles 0-3* | none |
+| seek `142036` | 21 | #22 *Random seeks and reads* | `:153 IMPOSSIBLE VALUE … t=15_085 ms` · `:155 SAMPLE: phase=idle arg=34 inflight cog=-1 cmd=34 seq=34` · `:156 PB: cmd=34 … p1=$0000_20CF p2=$0000_0001 d0=1` · `:158 MB: seq=36 echo=36 next=33 workerSeq=0 mismatches=-889_192_448 marks=-2_013_265_722 atnSent=-939_524_072 wakes=-1_895_825_211 doneMs=33` · then **`:159-162 Cog5, Cog6, Cog7, Cog4 INIT $0000_0000 $0000_0000 jump`** (14:18:52.759-.775), last lines |
+| volume `142252` | 3 | #4 *Label persists through unmount/remount* | **`:30 WRONG COMMAND … at t=194 ms` · `:31 SAMPLE: phase=dispatch arg=1 inflight cog=1 cmd=1_308_638_665 seq=1 worker cog=running` · `:32 PB: cmd=1 status=0 caller=1 …` · `:33 MB: seq=1 echo=0 next=1 workerSeq=1 … marks=1 atnSent=0 wakes=0`** (during mount) · **`:37 WORKER STOPPED … at t=1_223 ms` · `:38 SAMPLE: phase= arg=7 inflight cog=0 cmd=0 seq=0 worker cog=` · `:39 PB: cmd=15 status=0 caller=1 …` · `:40 MB: seq=2 echo=1 next=2 workerSeq=2 … marks=12 atnSent=1 wakes=1 doneMs=1_554`** — the suite then ran #1-#3 to pass |
+| subdir_ops `142507` | 0 | `:41 * Test #7: ` (empty title, first test line) | none |
+| directory `142723` | 0 | `Test Group: Directory Creation` · `GROUP STACK: ` (empty) | none |
+| multicog `143028` | 11 | #13; **#11 FAIL** `Workers that didn't complete Value: 3 (expected 0)` | none; `:106 *** waitForWorkers TIMEOUT (30s)` · `MAILBOX AT TIMEOUT: in-flight cog 4 cmd 30 seq 25 desyncs so far 0` · `ROSTER AT TIMEOUT: 3 4 0`; only WORKER line `phase=idle … cog=not-started` (no periodic lines after t=0) |
+| cogcwd `143243` | 0 | after `Test directories created` | `:34 COUNTER WENT BACKWARDS … t=1_339 ms` (SAMPLE `phase=idle arg=24 inflight cog=-1 cmd=12 seq=24`; PB `cmd=32 … p0=$0000_1917 d0=4`; MB `seq=25 echo=24 … marks=136 atnSent=24 wakes=24`) |
+| stress `143527` | 0 | `:76 * Test #56_240: l~`; **#2 FAIL** `WRITER STATE AT READBACK: status 1 cog 3 writer STILL RUNNING` · `file size Value: 0 (expected 3_200)` · `data pattern OK Value: 0 (expected 4_294_967_295)` | `:37 IMPOSSIBLE VALUE … t=10_843 ms` (SAMPLE `phase=read-fat arg=18_388 inflight cog=1_037_795_328 cmd=15 seq=2`) |
+| defrag `143801` | 0 | `Test Group: Fragment Query API` | `:33 COUNTER WENT BACKWARDS … t=1_296 ms` (PB `cmd=15 status=-40`); `:52 PHANTOM … t=15_406 ms` (SAMPLE `phase=idle arg=10 inflight cog=-1 cmd=15 seq=10`), its PB line `:55` cut into a `0_000_000…` flood |
+
+## PART 2 — RED Lexar A1 V30 U3 64GB `$3354_9024` — `tools/logs/sweep_261006-153543.txt`
+
+Identify (first program after the cycle, 21:35:40Z): `L1: Longsys/Lexar MSSD0 SDXC 58GB [FAT32] SD 6.x rev6.1 SN:$3354_9024 2024/11` —
+PSN as required. Preflight fsck `clean, nothing to reclaim`. Closing audit `OK (23/23)`. **`TOTAL 265 10 2436s`. `FAILED SUITES (19)`:
+multiblock, register (26/9 `count-mismatch`), speed, crc_diag, error_injection, crc_validation, read_write, write_integrity, fatchain (0/1),
+multihandle, seek, volume, subdir_ops, directory, multicog, cogcwd, timestamp, stress, defrag.** Green: mount, raw_sector, v180_contract,
+error_handling, recovery, guard_limb, file_ops, dirhandle, fifo, async.
+
+### Passing suites
+
+| suite (log `…261006-`) | WATCH line | blocks |
+|---|---|---|
+| mount `154356` | `2_170_701, tripped=$00` | — |
+| raw_sector `154410` | `14_033, tripped=$00` | — |
+| v180_contract `155053` | `23_303, tripped=$00` | — |
+| error_handling `155108` | `23_059, tripped=$00` | — |
+| recovery `155647` | `67_547, tripped=$04` | `:102 IMPOSSIBLE VALUE … t=1_172 ms` · `:103 SAMPLE: phase=idle arg=73 inflight cog=-594_313_215 cmd=1 seq=73` · `:104 PB: cmd=1 status=-3 caller=1 … d0=512` · `:105 MB: seq=74 echo=73 next=74 …` |
+| guard_limb `155702` | `69_391, tripped=$00` | — |
+| file_ops `155726` | `439_742, tripped=$09` | `:60 PHANTOM … t=9_057 ms` (SAMPLE `phase=idle arg=9 inflight cog=-1 cmd=15 seq=9`; PB `cmd=10 status=-40 … d0=122_257_216`) · `:90 COUNTER WENT BACKWARDS … t=9_072 ms` (SAMPLE `phase=idle arg=31 inflight cog=-1 cmd=32 seq=31`; PB `status=-41`) |
+| dirhandle `161724` | `417_989, tripped=$00` | — |
+| fifo `161738` | **ABSENT** (as on the 8GB) | — |
+| async `162640` | `18_297, tripped=$58` | `:72 LOCK NUMBER CHANGED … t=268 ms` (SAMPLE `phase=idle arg=0 inflight cog=-1 cmd=33 seq=33`; PB `p0=$0000_0001 d0=32`; MB `atnSent=33 wakes=28`) · `:107 COUNTER WENT BACKWARDS … t=301 ms` · `:111` MB line preceded by ~30 non-text bytes · `:115 MB: seq=339 echo=67 next=77 workerSeq=20_192 … marks=1_672_089_341 … doneMs=-2_085_890_570` · `:116 FOREIGN WAKE … t=315 ms` (MB `atnSent=80 wakes=69`) |
+
+### Failing suites (only register prints a `* INVARIANT WATCH:` line: `440_079, tripped=$08`)
+
+| suite (log `…261006-`) | `-> pass` | die point | blocks / readings |
+|---|---|---|---|
+| **multiblock** `154552` | 9 | after #10 (ran to the end of its tests, no totals) | **#6 *Large multi-block (64 sectors = 32KB)* CONTENT FAIL:** `:92 ERROR at byte 32_177: expected $43 got $00` · `:93-95` bytes 32_178/179/180 `expected $44/$45/$46 got $00` · `:96 ERROR at byte 32_185: expected $4B got $45` · `:97 -> FAIL: 120 byte mismatches in 32KB` · `:98 -> FAIL`. Interleaved Cog0 lines `:88 *** INVARIANT:  at t=3_569_221_632 ms, consistent sample 25_428_224` · `:89 Cog0 ERROR at byte 724_183_336: expected $2C got $30` · `:90`, `:91` blank-rule INVARIANT lines with huge t= values |
+| register `154615` | 26 | ran to END_SESSION | `:168 BAD TEST COUNTS: 17 <> 26 (extra 9 tests)` · `:169 17 Tests - Pass: 26, Fail: 9` — no FAIL/Sub-FAIL/Value line anywhere (the 9 are not itemised); `:100 COUNTER WENT BACKWARDS … t=9_186 ms`; `:109-110` CID lines with trailing non-text bytes |
+| speed `154827` | 5 | #6 | `:37 IMPOSSIBLE VALUE … t=7_540 ms` (SAMPLE `phase=read-fat arg=20_779 inflight cog=1 cmd=15 seq=2`); `:80 Sub-Test Results: count=1, Pass: 1, Fail: 5�~…_620 [exec=49_360 decl=54_620]` |
+| crc_diag `155039` | 19 | after #19 | none; `:57 * Test #7: ` (blank title) between #3 and #5 |
+| error_injection `155419` | 12 | #13 *Failed FAT read aborts delete instead of freeing a stale chain* | none |
+| crc_validation `155631` | 31 | after #31 (all pass, no totals) | none |
+| read_write `160038` | 49 | after `Read/Write Tests Complete` (no totals) | `:50 IMPOSSIBLE VALUE … t=17_169 ms` (SAMPLE `inflight cog=1_091_240_001 cmd=15 seq=14`) · `:138 COUNTER WENT BACKWARDS … t=17_225 ms` (in #16) |
+| write_integrity `160350` | 7 | #8 *Write/verify at cluster boundary* | `:44 COUNTER WENT BACKWARDS … t=273 ms` (in #3; SAMPLE `phase=idle arg=24 … cmd=34 seq=24`) |
+| fatchain `160602` | 0 | #1, after `SETUP: ok=-1 firstFailureCode=0 secPerClus=64` | `:36 0 Tests - Pass: 0, Fail: 1` printed BEFORE `:43 Test #1`; `:38 COUNTER WENT BACKWARDS … t=9_201 ms` (PB `cmd=35 … p1=$0000_1907 p2=$0000_0200 d0=512`; MB `seq=19 echo=18`) |
+| multihandle `160814` | 7 | `:102 Test Group: ` (blank) | none; `:103 GROUP STACK: 0_000_000…` flood |
+| seek `161025` | 0 | after `Volume Label: P2-BENCH` | none; **`:33 Cog0 INIT $0000_0000 $0000_1632 load`** · `:34` ~70 non-text bytes then `Cog4 INIT $0000_01C3 $0000_0000 load` |
+| volume `161237` | 6 | #6 *rename() cannot address the volume label* | **`:36 WORKER STOPPED … at t=7_038 ms`** · `:37 SAMPLE: phase=read-fat arg=19_837 inflight cog=1 cmd=15 seq=2 worker cog=running` (sample says running) · then the suite ran #1-#6 to pass |
+| subdir_ops `161449` | 9 | #10 | none |
+| directory `161701` | 0 | #1 *newDirectory() creates a directory* | none |
+| **multicog** `161950` | 11 | #13; **#11 FAIL** `Worker 0/1/2: 0 iterations, 0 errors` · `Workers that didn't complete Value: 3 (expected 0)` | **`:87 LOCK NUMBER CHANGED under a running worker at t=249 ms`** (in #8 *Launch workers for concurrent file reads*; PB `caller=4 p0=$0000_0001 d0=28`) · **`:109 [16:17:52.056] WORKER STOPPED … at t=256 ms, consistent sample 11_563` · `:111 SAMPLE: phase=dispatch arg=30 inflight cog=4 cmd=30 seq=25 worker cog=STOPPED` · `:112 PB: cmd=30 status=-3 caller=4 p0=$0000_18D0 … d0=28` · `:113 MB: seq=25 echo=24 next=25 workerSeq=25 mismatches=0 marks=90 atnSent=24 wakes=24 doneMs=585`** — 1 ms after `:106-108` cogs 3, 4, 5 INIT for #10 *Launch workers for stress test*. Then `:162 FOREIGN WAKE` and `:166 COUNTER WENT BACKWARDS` (t=37_326 ms, same SAMPLE/PB/MB), `:179 IMPOSSIBLE VALUE` (t=50_220 ms; MB `atnSent=11 wakes=24`). `:132 waitForWorkers TIMEOUT` · `MAILBOX AT TIMEOUT: in-flight cog 4 cmd 30 seq 25 desyncs so far 0` · `ROSTER AT TIMEOUT: 3 4 5`. WORKER `cog=STOPPED` from `:116` on; `:160 MAILBOX: cog 7 waiting on cmd 0 seq 0`; `:183 SUITE STACK: t=0_000_000…` flood last |
+| cogcwd `162202` | 0 | after `Test directories created` | none; `:36 ~~~~` |
+| timestamp `162414` | 1 | #2 *Mod timestamp updated on close* | `:36 PHANTOM … t=229 ms` (SAMPLE `phase=idle arg=3 inflight cog=-1 cmd=10 seq=3`; PB `status=-40 p0=$0000_18D0`) · `:47 COUNTER WENT BACKWARDS … at t=0_000_000…` flood |
+| stress `162625` | 0 | #1 | `:34 IMPOSSIBLE VALUE … t=5_476 ms` (SAMPLE `phase=read-fat arg=17_235 inflight cog=1_037_795_328 cmd=15 seq=2`) |
+| defrag `162852` | 0 | after `SD Card mounted OK` | `:33 COUNTER WENT BACKWARDS … t=228 ms` (SAMPLE `phase=idle arg=2 inflight cog=1 cmd=10 seq=2`; PB `cmd=15 status=-40`; MB `seq=10 echo=9`) |
+
+## Pre-registered readings
+
+| reading | fired? |
+|---|---|
+| Part 0 three passes | **YES** — `$00`, `$7F`, free cog `TRUE`; continued |
+| `PHANTOM` | **YES** — 8GB read_write `:248` (`phase=dispatch arg=10`, PB `cmd=10 p0=$0000_18EA d0=512`, MB `echo=136 atnSent=136` vs `seq=137`), defrag, file_ops (pass), timestamp (pass); Lexar file_ops (pass), timestamp |
+| `WRONG COMMAND` | **YES, once** — 8GB volume, during mount: in-flight `cmd=1_308_638_665` |
+| `IMPOSSIBLE VALUE` | **YES** — both cards, many suites incl. passing ones (8GB mount, speed; Lexar recovery) |
+| `COUNTER WENT BACKWARDS` | **YES** — both cards, many suites incl. passing ones |
+| `FOREIGN WAKE` | **YES** — 8GB read_write, async (pass); Lexar multicog, async (pass) |
+| `WORKER STOPPED` | **YES** — 8GB volume (SAMPLE fields empty); Lexar volume (SAMPLE says `cog=running`); **Lexar multicog `phase=dispatch arg=30`, caller cog 4, seq 25, 1 ms after the stress workers launched** |
+| `LOCK NUMBER INVALID` / `CHANGED` | **CHANGED, YES** — async on both cards (passing suite); Lexar multicog at t=249 ms in #8. INVALID: no |
+| no trip in a suite that FAILS | **YES** — 8GB: crc_diag, error_injection, multihandle, subdir_ops, directory, multicog; Lexar: crc_diag, error_injection, crc_validation, multihandle, seek, subdir_ops, directory, cogcwd |
+| every suite prints `* INVARIANT WATCH:` with N > 0 | **NO** — absent in all 14 failing 8GB suites, 18 of 19 failing Lexar suites (present only in register), and in **fifo on both cards although fifo passed**. Every other passing suite printed it with N > 0 |
+
+## ANOMALIES — recorded, not decoded
+
+1. **The watch trips in suites that PASS** — 8GB: 7 of 15 passing suites (mount `$04`, register `$08`, speed `$04`, file_ops `$01`,
+   write_integrity `$08`, timestamp `$09`, async `$58`); Lexar: 3 of 10 (recovery `$04`, file_ops `$09`, async `$58`). The self-test
+   exercised a static benign mailbox and planted violations; it did not exercise a live mailbox under traffic.
+2. **Blocks with fields that cannot be true** — blank rule names (8GB multiblock ×6 at `t=0 ms`, fatchain, write_integrity ×2, async;
+   Lexar multiblock ×3), `phase=UNKNOWN-CODE`, `phase=` / `worker cog=` empty, `t=` of 3_445_886_504 / 3_569_221_632 ms, negative counters,
+   `inflight cog=` values of 1_037_795_328 / 1_091_240_001 / 1_308_639_049 / -594_313_215, `0_000_000…` floods inside INVARIANT lines.
+3. **Same driver, same card, far more failures:** the Lexar lost 4 suites in crossing 65 at `05f0e66` and 19 here at `05f0e66` + observer
+   `d89d78c`. Suites that were green on the Lexar in crossing 65 and failed here include multiblock, register, speed, crc_diag,
+   error_injection, crc_validation, write_integrity, fatchain, multihandle, seek, volume, subdir_ops, directory, timestamp, defrag.
+4. **Lexar multiblock #6 content failure**: 120 byte mismatches in 32 KB, first at byte 32_177 (`$43`→`$00`, four bytes zero, then
+   `32_185 $4B`→`$45`). A Cog0-tagged `ERROR at byte 724_183_336: expected $2C got $30` line is interleaved with the observer's lines.
+5. Mid-run cog INITs with zero or odd addresses: 8GB seek `:159-162` (cogs 4-7 `$0000_0000 $0000_0000 jump`); Lexar seek `:33-34`
+   (`Cog0 INIT $0000_0000 $0000_1632 load`, `Cog4 INIT $0000_01C3 $0000_0000 load`).
+6. Out-of-order or impossible framework output: register `BAD TEST COUNTS: 17 <> 26` with no FAIL lines; fatchain totals before Test #1;
+   `Test #7: ` blank titles first (8GB subdir_ops, Lexar crc_diag/subdir_ops); `Test #56_240: l~` (8GB stress); speed `Fail: 5�~…`.
+7. 8GB multicog printed no periodic observer lines after t=0 (`cog=not-started` only); the Lexar multicog did.
+8. Host download false-aborts: none reported in either transcript, the self-test or the identify.
+
+## ⛔ STATE LEFT BEHIND
+
+- **Board:** powered; last cycled at the Part 2 swap (≤21:35:38Z). Last program: the Lexar closing audit (read-only), `OK (23/23)`.
+- **Card:** RED Lexar A1 V30 U3 64GB `$3354_9024`, EDGE socket, seated; last written by the Lexar defrag suite run.
+- **Out of the socket:** Gigastone 8GB `$0001_B9D5`, VIOLET Gigastone `$0000_0F14`.
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh wait … bench` after the flip.
