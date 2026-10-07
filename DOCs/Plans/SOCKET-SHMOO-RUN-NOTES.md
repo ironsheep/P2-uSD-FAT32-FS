@@ -36318,3 +36318,77 @@ No TODAY test printed `-> FAIL`.
 - **Out of the socket:** Gigastone 8GB `$0001_B9D5`, VIOLET Gigastone `$0000_0F14`.
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh wait … bench` after the flip. The runner agent left nothing running (pgrep-verified).
+
+---
+
+# SESSION 154 — CROSSING 74 (plan items «#208», «#205»; the known-good swap on the Gigastone 8GB). ALL 8 RUNS ISSUED. **V170 `mount() returned -7` in 4 of 4 on the 8GB as well** — the card v1.6.1 certified on. TODAY mounted 4 of 4, reached totals 0 of 4. No `LEFT` / `STOPPED without finishing` line anywhere.
+
+**Side: BENCH.** Written before reading any container response. SHA gate at pickup (21:56Z, flip `c5592fb`): `src/ diagnostic-tests/`
+`0f6f7f8`, driver `0f6f7f8` (crossing 73's builds); tree clean. `pnut-ts` v1.55.8 · `pnut-term-ts` v1.1.1. UTC = stamp (MDT) + 6 h.
+All `clkfreq=350_000_000`.
+
+**Swap + cycle.** Stephen swapped the RED Lexar out, seated the Gigastone 8GB in the EDGE socket and cycled; *"rdy"*; `date -u` after
+**21:57:39Z**. ⚠ **The first identify could not download: `[HEADLESS ERROR] No device specified`; `pnut-term-ts -n` → `USB - no PropPlug
+Serial Devices Found!`** (`User-default PropPlug "P703czo4" not found, will try auto-detect`; this rig's plug `P9whu7bn` had enumerated all
+session). Nothing reached the board. Stephen reseated the PropPlug USB; *"rdy"*; `pnut-term-ts -n` at **22:05:15Z** → `USB #1
+[/dev/tty.usbserial-P9whu7bn]`. **Identify** (first program after the cycle, 22:05:21Z, `SD_card_identify_261007-160521.log`):
+`L1: SharedOEM 00000 SDHC 7GB [FAT32] SD 3.x rev0.0 SN:$0001_B9D5 2021/09` · `L2: Class 10, U1, V10, SPI 25 MHz [P2FMTER]` · `L4: command-CRC
+ENFORCES (probe=1)` — **PSN `$0001_B9D5` as required.**
+
+**Method.** One dispatched RUNNER agent, crossing 70's command form, one bare call each; it read all 8 logs in full with Read. Reformats
+issued **exactly 8, all 8 `Card reformatted`** (14-15 s each); downloads 8 of 8 `SUCCESS`, 0 false-aborts. **The bench verified**: run 4
+`…161217` `:30 KNOWN-GOOD ARM: v1.7.0 mount() returned -7`; run 6 `…161502` `:73 OBSERVER DOWN: cog 0 is RUNNING but not polling (hung) --
+beat frozen at 694_203 for 1_913 ms, seen at test #5` · `:194 IMAGE DIFF END: 119 runs`; run 8 `…161849` `:108 IMAGE DIFF END: 66 runs`;
+bounded `grep` for `LEFT (fs_worker|ITS TOP)` / `STOPPED without finishing` → none. Orphan check: `pgrep` finds none.
+
+## 1. The runs (logs `tools/logs/SD_RT_<suite>_tests_261007-<stamp>.log`)
+
+| # | suite / arm | UTC start | stamp | V170 `mount()` | result | END_SESSION | `OBSERVER DOWN` | WATCH | IMAGE DIFF END | `*** INVARIANT:` |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | read_write / V170 | 22:06:03Z | 160607 | **`-7`** | `1 Tests - Pass: 0, Fail: 1` (#1 mount → `Could not mount SD card!`) | yes | none | `60_600, tripped=$0000 … idle P15..P14=2` | — | 0 |
+| 2 | read_write / TODAY | 22:06:29Z | 160929 | — | **no totals** — #36 *Create 128KB file (256 sectors)*; last line `:339 ~��`; no `Tests Complete` | no | none | absent | `:186` 75 runs (cog 0, after its trip) | 2 — `:59 COUNTER WENT BACKWARDS … t=29_010 ms, consistent sample 1_160_617`; `:222 IMPOSSIBLE VALUE … t=29_131 ms`; `SANITIZED … 1` |
+| 3 | directory / TODAY | 22:09:53Z | 161153 | — | **no totals** — #33 pass, `:247 Worker cog stack: 154 of 256 longs used`, **`:249 Directory Tests Complete`**, then 85 s silent | no | none | absent | none | 0 |
+| 4 | directory / V170 | 22:12:14Z | 161217 | **`-7`** | `1 Tests - Pass: 0, Fail: 1` (mount) | yes | none | `60_604, tripped=$0000` | — | 0 |
+| 5 | defrag / V170 | 22:12:38Z | 161241 | **`-7`** | `1 Tests - Pass: 0, Fail: 1` (mount) | yes | none | `60_875, tripped=$0000` | — | 0 |
+| 6 | defrag / TODAY | 22:13:02Z | 161502 | — | **no totals** — #5-#14 pass AFTER the observer went down; last `-> pass` 16:14:03.687 MDT, then silent | no | **`:73 Cog1 *** OBSERVER DOWN: cog 0 is RUNNING but not polling (hung) -- beat frozen at 694_203 for 1_913 ms, seen at test #5`** | absent | `:194` 119 runs (cog 1, after OBSERVER DOWN) | 0 |
+| 7 | read_write / V170 | 22:15:24Z | 161527 | **`-7`** | `1 Tests - Pass: 0, Fail: 1` (mount) | yes | none | `60_602, tripped=$0000` | — | 0 |
+| 8 | read_write / TODAY | 22:15:49Z | 161849 | — | **no totals** — #5 *writeHandle() - write test strings*; last line `:158 ��` | no | none | absent | `:108` 66 runs (cog 0, after its trip) | 2 — `:37 COUNTER WENT BACKWARDS … t=8_187 ms`; `:117 IMPOSSIBLE VALUE … t=15_093 ms` |
+
+V170: `WORKER: … cog=not-built` (expected). No log has `*** WEDGE`, `cog=STOPPED`, `MAILBOX DESYNC`, or a mid-run `INIT`. No TODAY test
+printed `-> FAIL`.
+
+## 2. Tally
+
+| suite | V170 | TODAY |
+|---|---|---|
+| read_write | 2 of 2 `mount() -7`; cog 0 alive | 0 of 2 totals (died in #36, in #5); WATCH absent, no OBSERVER DOWN |
+| directory | 1 of 1 `-7`; cog 0 alive | 0 of 1 — `Directory Tests Complete` printed, then nothing |
+| defrag | 1 of 1 `-7`; cog 0 alive | 0 of 1 — OBSERVER DOWN (hung) at #5, tests then ran on to #14 |
+
+## 3. Pre-registered readings
+
+| reading | fired? |
+|---|---|
+| **V170 `mount() returned` non-zero → v1.7.0 cannot mount this card either; the swap still has no subject** | **YES — `-7`, 4 of 4, on the 8GB** |
+| V170 mounts and reaches totals with cog 0 alive where TODAY loses cog 0 | NO |
+| V170 mounts and loses cog 0 the same way | NO |
+| TODAY reaches totals on this card where it died on the Lexar | **NO** — 0 of 4 |
+| any `LEFT … TOP METHOD` / `LEFT fs_worker()` / `STOPPED without finishing` line | **NO** — none in 8 runs |
+
+## 4. ANOMALIES — recorded, not decoded
+
+1. **V170 returns the same `-7` on two different cards** (Lexar in crossing 73, Gigastone 8GB here) — and the 8GB is the card v1.6.1
+   certified on.
+2. **The PropPlug dropped off USB between the end of crossing 73 and this crossing's swap**; it came back after a reseat. The pnut-term-ts
+   default-plug setting names `P703czo4`, not this rig's `P9whu7bn` — auto-detect has been finding `P9whu7bn` all session.
+3. Run 6: after `OBSERVER DOWN (hung)` at #5, the suite cog ran tests #5-#14 to pass, then went silent with no totals.
+4. Run 3 printed `Directory Tests Complete` and the worker-stack line, then nothing — no WATCH, no totals, no END_SESSION.
+
+## ⛔ STATE LEFT BEHIND
+
+- **Board:** powered; cycled at the swap (≤21:57:39Z 10-07). Last program: run 8 (read_write TODAY), timed out.
+- **Card:** **Gigastone High Endurance 8GB `$0001_B9D5`, EDGE socket, seated** (per the sheet: leave it seated); last written by run 8.
+- **Out of the socket:** RED Lexar `$3354_9024`, VIOLET Gigastone `$0000_0F14`.
+- **PropPlug:** `/dev/tty.usbserial-P9whu7bn`, enumerated after Stephen's reseat at 22:05Z.
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh wait … bench` after the flip. The runner agent left nothing running (pgrep-verified).
