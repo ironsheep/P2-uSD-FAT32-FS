@@ -35996,3 +35996,100 @@ recovery, guard_limb, fifo.
 - **Out of the socket:** Gigastone 8GB `$0001_B9D5`, VIOLET Gigastone `$0000_0F14`.
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh wait … bench` after the flip.
+
+---
+
+# SESSION 154 — CROSSING 69 (plan items «#208», «#205»; ledger candidate C8). ALL 24 RUNS ISSUED. **350 MHz: 12 of 12 died silent, no totals. 250 MHz: 12 of 12 reached totals with `Fail: 0`.** Every `clkfreq=` matched its arm.
+
+**Side: BENCH.** Written before reading any container response. SHA gate at pickup (02:51Z, flip `227f06e`): `src/ diagnostic-tests/`
+`f9a5b1f`, driver `05f0e66`; tree clean. **Cycle:** requested per the sheet; Stephen *"rdy"*; `date -u` after **03:30:44Z 10-07**; run 1's
+reformat was the first program (run 1 starts 03:32:04Z). Card: RED Lexar `$3354_9024`, seated, not reseated. `pnut-ts` v1.55.8 ·
+`pnut-term-ts` v1.1.1. UTC = log stamp (MDT) + 6 h.
+
+**Method.** The 48 commands were executed by one dispatched RUNNER agent (bench dispatch grant, arbiter-serial), briefed to one bare
+allowlisted call per Bash invocation, a checked reformat before every run, no re-runs, no stop at failure. ⚠ **Substitution, recorded per
+the overlay:** in the agent's shell the working directory did not persist between calls, so its first `./run_regression.sh` from `tools/`
+failed with exit 127 (nothing ran); it then called the same scripts as `tools/run_regression.sh --reformat-only` and `tools/run_test.sh
+src/regression-tests/<suite>.spin2 [-D SD_TEST_CLK_250] -t N` from the repo root, reporting that both resolve their own directory from `$0`
+(`SCRIPT_DIR`). The printed compile commands carry the usual `-I ../ …` paths and `-D SD_TEST_CLK_250` exactly on the 250 arm. **The bench
+verified** against the logs: run 22 (defrag 250) and run 23 (directory 250) read `clkfreq=250_000_000` on every tick and `14 Tests - Pass: 14,
+Fail: 0` / `33 Tests - Pass: 33, Fail: 0`; run 21 (defrag 350) reads `clkfreq=350_000_000` and its `:45` WEDGE line is as quoted below.
+Orphan check after return: `pgrep` finds no run_test / run_regression / pnut process.
+
+Every reformat printed `Card reformatted — clean FAT32 baseline restored.` (24 of 24). Download false-aborts: 0 (every run `P2 checksum
+verification: SUCCESS`). 350 runs print `clkfreq=350_000_000 clkmode=$0104_22FB`; 250 runs `clkfreq=250_000_000 clkmode=$0104_18FB`. **No
+clock mismatch.** Each suite compiled to the same byte size on both arms (multicog 61_310, cogcwd 63_989, read_write 68_749, stress 65_241,
+defrag 66_529, directory 65_381).
+
+## 1. The runs (log names `tools/logs/SD_RT_<suite>_tests_261006-<stamp>.log`)
+
+| # | suite | arm | UTC start | stamp | result | `*** INVARIANT:` | readings |
+|---|---|---|---|---|---|---|---|
+| 1 | multicog | 350 | 03:32:04Z | 213404 | **no totals** — after #10 *Launch workers for stress test* `-> pass`, silent 118 s | 0 | WATCH absent |
+| 2 | multicog | 250 | 03:34:40Z | 213443 | **`16 Tests - Pass: 16, Fail: 0`** | 1 | `:144 LOCK NUMBER CHANGED under a running worker at t=407 ms` during #16 stop(); WATCH `12_982 consistent samples, tripped=$0040 pins moved P15..P14=%0 idle P15..P14=3` |
+| 3 | cogcwd | 250 | 03:35:18Z | 213521 | **`5 Tests - Pass: 5, Fail: 0`** | 0 | WATCH `25_905, tripped=$0000 … idle P15..P14=3` |
+| 4 | cogcwd | 350 | 03:35:50Z | 213750 | **no totals** — #4 *CWD survives repeated file operations*, Cog3 INIT, silent | 0 | WATCH absent |
+| 5 | read_write | 350 | 03:38:18Z | 214118 | **no totals** — no `Test #` reached; last `Volume Label: P2-BENCH` | 3 | `:34 LOCK NUMBER INVALID … t=240 ms`; `:38 COUNTER WENT BACKWARDS` with PB `cmd=1_610_750_717 status=521_725 caller=67_371_263 p0=$741E_06F6 …`, MB `seq=67_739_903 echo=-2_147_479_557 …`; `:43 *** INVARIANT:  at t=6_280 ms` (blank rule; SAMPLE `phase=UNKNOWN-CODE arg=60_532 … seq=84_950_510`) |
+| 6 | read_write | 250 | 03:41:48Z | 214236 | **`49 Tests - Pass: 49, Fail: 0`** | 0 | WATCH `1_301_684, tripped=$0000` |
+| 7 | stress | 250 | 03:42:56Z | 214310 | **`5 Tests - Pass: 5, Fail: 0`** | 0 | WATCH `334_496, tripped=$0000` |
+| 8 | stress | 350 | 03:43:30Z | 214530 | **no totals** — #1 *Reader integrity during concurrent write*, Cog3 INIT, silent; observer ticks stop after t=5s | 1 | `:31 COUNTER WENT BACKWARDS … t=3_650 ms`, PB/MB the same values as run 5 `:38`; `MAILBOX: cog 0 waiting on cmd 0 seq 0`, `WORKER … cog=not-built` |
+| 9 | defrag | 350 | 03:46:01Z | 214802 | **no totals** — #5 *Data integrity preserved after compactFile* (#1-#4 pass) | 5 | `:33 COUNTER WENT BACKWARDS … t=2_966 ms`; `:47` FOREIGN WAKE, `:54` WRONG COMMAND, `:58` IMPOSSIBLE VALUE, `:62` LOCK NUMBER INVALID (impossible values); `MAILBOX: cog 25_487 waiting on cmd 63`, `WORKER phase=UNKNOWN-CODE`; non-text from `:91` (21:46:13.854); **`SANITIZED BY run_test.sh: 107 non-text control byte(s)`** |
+| 10 | defrag | 250 | 03:48:32Z | 214913 | **`14 Tests - Pass: 14, Fail: 0`** | 0 | WATCH `1_105_182, tripped=$0000` |
+| 11 | directory | 250 | 03:49:41Z | 215007 | **`33 Tests - Pass: 33, Fail: 0`** | 0 | WATCH `687_158, tripped=$0000` |
+| 12 | directory | 350 | 03:50:35Z | 215235 | **no totals** — no `Test #`; last `Free Space: sd.freeSpace() = 122_257_216 sectors`; ticks stop after t=10s | 2 | `:33 COUNTER WENT BACKWARDS … t=260 ms` (PB/MB = run 5 `:38`); `:42 IMPOSSIBLE VALUE` (`inflight cog=198_432_242`); `WORKER … cog=not-built` |
+| 13 | multicog | 350 | 03:52:56Z | 215456 | **no totals** — #8 *Launch workers for concurrent file reads*, no result | 0 | third worker started on **`Cog0 INIT $0000_0FA8 $0000_1D13 jump`** (other runs: Cog5) |
+| 14 | multicog | 250 | 03:55:17Z | 215520 | **`16 Tests - Pass: 16, Fail: 0`** | 0 | WATCH `11_494, tripped=$0000` |
+| 15 | cogcwd | 250 | 03:55:39Z | 215542 | **`5 Tests - Pass: 5, Fail: 0`** | 0 | WATCH `24_465, tripped=$0000` |
+| 16 | cogcwd | 350 | 03:56:02Z | 215802 | **no totals** — #3 *Both cogs create files in their own CWD*, no result | 1 | `:55 COUNTER WENT BACKWARDS … t=425 ms`, cut after its first line; silent from 21:56:04.382 |
+| 17 | read_write | 350 | 03:58:21Z | 220122 | **no totals** — no `Test #`; last `Volume Label: P2-BENCH` | 2 | `:34 LOCK NUMBER INVALID … t=279 ms`; `:38 *** INVARIANT:  at t=6_280 ms, consistent sample 12_513` (blank rule; SAMPLE identical to run 5 `:43`) |
+| 18 | read_write | 250 | 04:01:45Z | 220232 | **`49 Tests - Pass: 49, Fail: 0`** | 0 | WATCH `1_293_078, tripped=$0000` |
+| 19 | stress | 250 | 04:02:54Z | 220308 | **`5 Tests - Pass: 5, Fail: 0`** | 0 | WATCH `334_296, tripped=$0000` |
+| 20 | stress | 350 | 04:03:28Z | 220529 | **no totals** — #1 | 3 | `:47 LOCK NUMBER INVALID … t=8_951 ms`; `:51` COUNTER WENT BACKWARDS; `:56` IMPOSSIBLE VALUE (all fields huge); **`:60 Cog0 INIT $0000_0000 $0001_C99B load`** (22:03:39.580), then silent |
+| 21 | defrag | 350 | 04:05:48Z | 220748 | **no totals** — no `Test #`; last `SD Card mounted OK` | 3 | `:33 IMPOSSIBLE VALUE … t=229 ms`; `:37` COUNTER WENT BACKWARDS; **`:45 *** WEDGE: cog 3_992_977_408 has been on cmd 4_127_195_217 seq 16_777_265 with stack depth 251_658_240 for 167_772_160 s and nothing has moved. ***`** (~8 s after start); `:46 *** INVARIANT:  at t=20_974 ms` (blank rule); **`SANITIZED BY run_test.sh: 140 non-text control byte(s)`** |
+| 22 | defrag | 250 | 04:08:12Z | 220853 | **`14 Tests - Pass: 14, Fail: 0`** | 0 | WATCH `1_114_314, tripped=$0000` |
+| 23 | directory | 250 | 04:09:13Z | 220940 | **`33 Tests - Pass: 33, Fail: 0`** | 0 | WATCH `685_917, tripped=$0000` |
+| 24 | directory | 350 | 04:09:59Z | 221159 | **no totals** — no `Test #`; last `Volume Label: P2-BENCH` | 1 | `COUNTER WENT BACKWARDS … t=1_563 ms` (PB/MB = run 5 `:38`); `worker cog=not-built`; silent from 22:10:02.779 |
+
+No run printed `-> FAIL` or `Sub-FAIL`; every 350 failure is a silent stop run out to its `-t`. No 350 run printed a WATCH line; every 250
+run did.
+
+## 2. Tally
+
+| suite | 350 MHz | 250 MHz |
+|---|---|---|
+| multicog | 0 clean / 2 died | 2 reached totals `16/0` (run 2 has one INVARIANT block, LOCK NUMBER CHANGED at stop()) |
+| cogcwd | 0 / 2 died | 2 clean `5/0` |
+| read_write | 0 / 2 died (impossible values) | 2 clean `49/0` |
+| stress | 0 / 2 died (run 20 odd INIT) | 2 clean `5/0` |
+| defrag | 0 / 2 died, **both garbled** (107 and 140 non-text bytes; run 21 WEDGE banner) | 2 clean `14/0` |
+| directory | 0 / 2 died | 2 clean `33/0` |
+| **total** | **0 of 12 reached totals** | **12 of 12 reached totals with Fail 0; 11 with no INVARIANT block** |
+
+## 3. Pre-registered readings
+
+| reading | fired? |
+|---|---|
+| **250 MHz arm clean where the 350 arm fails or garbles → clock margin** | **YES** — 11 of 12 fully clean, the 12th (run 2) reached `16/0` with one INVARIANT block; all 12 of 350 died, 2 garbled |
+| both arms fail alike → clock excluded | NO |
+| 250 better but not clean | only if run 2's single `LOCK NUMBER CHANGED` at `stop()` counts against "clean"; every 250 run reached totals with Fail 0 |
+| `clkfreq=` on the 250 arm not `250_000_000` → the run proves nothing | **NO** — every 250 run reads `250_000_000` |
+
+## 4. ANOMALIES — recorded, not decoded
+
+1. The **same wrong PB/MB values** (`cmd=1_610_750_717 status=521_725 caller=67_371_263 p0=$741E_06F6 …`) appear in runs 5, 8, 12 and 24 —
+   four different suites at 350 MHz. (Crossing 68's directory `:36` printed this same PB.)
+2. The blank-rule block `*** INVARIANT:  at t=6_280 ms` with SAMPLE `phase=UNKNOWN-CODE arg=60_532 … seq=84_950_510` recurs (runs 5, 17;
+   crossing 68 read_write and v180_contract printed `t=6_280 ms` blank-rule blocks too).
+3. Odd cog starts at 350 MHz only: run 13's third worker on Cog0; run 20 `Cog0 INIT $0000_0000 $0001_C99B load` (crossing 68 stress printed
+   the identical line).
+4. 250 MHz idle pin levels read `P15..P14=3` (both high); crossing 68 at 350 MHz read `=2`.
+5. Object cache: `1 hit(s), 3 miss(es)` on runs 1-6 and 9-12; `2 hit(s), 0 miss(es)` on 7-8 and 13-24.
+
+## ⛔ STATE LEFT BEHIND
+
+- **Board:** powered; cycled for this crossing (≤03:30:44Z 10-07). Last program: run 24 (directory, 350 MHz), timed out silent.
+- **Card:** RED Lexar A1 V30 U3 64GB `$3354_9024`, EDGE socket, seated; last written by run 24 (after its reformat). The crossing-68 FSInfo
+  finding was cleared by the reformats.
+- **Out of the socket:** Gigastone 8GB `$0001_B9D5`, VIOLET Gigastone `$0000_0F14`.
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh wait … bench` after the flip. The runner agent left nothing running (pgrep-verified).
