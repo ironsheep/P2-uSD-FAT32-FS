@@ -160,6 +160,15 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
   shadowLongs       LONG    0            ' longs copied from hub $0 at launch; 0 = no snapshot taken
   shadowDumped      LONG    0            ' non-zero once the diff has been printed
 
+  ' *** A SECOND WITNESS FOR THE FIRST ONE (crossing 70). *** Cog 0 died silently mid-suite -- no trip, so
+  ' no diff -- and only showed as missing totals. Cog 0 bumps obsBeat on every poll; the suite cog looks at
+  ' it from startTest(), and when it has not moved for OBS_DOWN_MS it says whether cog 0 is STOPPED or
+  ' running-but-hung, and takes the image diff itself. Once.
+  obsBeat           LONG    0            ' cog 0's poll counter
+  obsLastBeat       LONG    0            ' obsBeat as the suite cog last saw it
+  obsLastMoveMs     LONG    0            ' when the suite cog last saw it move
+  obsDownSaid       LONG    0            ' non-zero once OBSERVER DOWN has been printed
+
 DAT { card profile cache - populated by cacheCardProfile() }
 
 ' Also class state: one card is under test at a time, and the profile describes THAT card.
@@ -218,6 +227,7 @@ PUB startTest(pTestDescription)
     '  now show new test info
     debug(" ")  ' blank line
     debug("* Test #", udec_(numberTests), ": ", zstr_(pTestDescription))
+    checkObserver()
 
 
 PUB showSubTestResults() | passScaled, failScaled, total, executed
@@ -1058,6 +1068,7 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak 
     repeat
       checkMailboxInvariants(getms() - started)
       checkForeignPins(getms() - started)
+      obsBeat++
     while getms() - pollStart < POLL_MS
     elapsed := getms() - started
     ' One short line per tick. The suite that HANGS is the one whose stack we most want,
@@ -1344,6 +1355,8 @@ CON ' ---- Mailbox invariant watch ----
   SHADOW_BASE        = $4_0000
   SHADOW_MAX_LONGS   = $3_0000 >> 2   ' copy no more than 192 KB, so the copy stays below $7_0000
   SHADOW_MAX_RUNS    = 400            ' bound the printout; a flood says as much as its first 400 runs
+  SHADOW_STACK_BYTES = 1024           ' cog 0's frames above the snapshot point -- their return words say where it was
+  OBS_DOWN_MS        = 500            ' cog 0 polls every ~25 us; half a second without a beat is not a slow poll
 
 PRI checkMailboxInvariants(tMs) | ph1, arg, mk1, cog, cmd, seq, ph2, mk2, wakes, atn, pCogId, workerCog
 ' One consistent sample of the driver's published mailbox state, checked against rules the
@@ -1455,7 +1468,7 @@ PRI takeImageShadow(pEnd)
 ' Copy hub $0 up to pEnd -- the whole program image, its VAR blocks and the base of cog 0's stack --
 ' to SHADOW_BASE, so the first trip can say which longs changed since. Called once, at launch.
 
-  shadowLongs := (pEnd >> 2) <# SHADOW_MAX_LONGS
+  shadowLongs := ((pEnd + SHADOW_STACK_BYTES) >> 2) <# SHADOW_MAX_LONGS   ' and cog 0's live frames above it
   longmove(SHADOW_BASE, 0, shadowLongs)
 
 PRI dumpImageDiff() | idx, runStart, runCount
@@ -1480,6 +1493,23 @@ PRI dumpImageDiff() | idx, runStart, runCount
         debug("  *** IMAGE DIFF: TRUNCATED at ", udec_(SHADOW_MAX_RUNS), " runs")
         quit
   debug("  *** IMAGE DIFF END: ", udec_(runCount), " runs")
+
+PRI checkObserver() | beat
+' Run by the SUITE cog from startTest(): is cog 0 still polling? Only meaningful once the observer has
+' taken its snapshot, and never on cog 0 itself (its own timeout path calls startTest too).
+
+  if shadowLongs == 0 or obsDownSaid or cogid() == 0
+    return
+  beat := obsBeat
+  if beat <> obsLastBeat or obsLastMoveMs == 0
+    obsLastBeat := beat
+    obsLastMoveMs := getms()
+    return
+  if getms() - obsLastMoveMs < OBS_DOWN_MS
+    return
+  obsDownSaid := 1
+  debug("  *** OBSERVER DOWN: cog 0 is ", zstr_(cogchk(0) ? @"RUNNING but not polling (hung)" : @"STOPPED"), " -- beat frozen at ", udec_(beat), " for ", udec_(getms() - obsLastMoveMs), " ms, seen at test #", udec_(numberTests))
+  dumpImageDiff()
 
 PRI checkForeignPins(tMs) | pins, moved
 ' P14/P15 must keep the levels they had when the program started: nothing we wrote addresses them

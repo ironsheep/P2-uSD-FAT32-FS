@@ -342,6 +342,42 @@ snapshots hub `$0`..image end at launch and, at its FIRST trip, prints every run
 into CODE (never legitimately written — any run there is the finding), low hub, VAR, DAT, and the stack
 above the image, with old/new longs to fingerprint the writer (sector bytes, frame words, a pointer).
 
+## Crossing 70 (hand-back `17e8b63`) — read 2026-10-07 against maps built from `faef77f`
+
+**Sample mode is NOT the lever.** 250 MHz forced ON-edge: cogcwd 2/2, stress 2/2 clean. 350 MHz forced PRE-edge:
+cogcwd 2/2 clean, stress 2/2 died. Every 250 MHz run in crossings 69-70 (16 of 16) is clean, whatever the sample
+mode.
+
+**The image diffs (4 taken) show NO illegitimate write into code.** Every CODE-region run is one of three driver
+string literals the driver deliberately uses as scratch buffers — `fileName()` `@"filename.txt"` (`:2933`),
+`do_movefile` `@"FILENAME.TXT"` (`:9155`), `searchDirectory` `@"FILENAMETXT"` (`:9575`); old bytes are the
+literal, new bytes a filename. By design, not the writer (a shared mutable literal is its own question: `fileName()`
+is PUB and runs on the caller's cog). The DAT runs are the expected ones (stacks, buffers, mailbox, counters).
+
+**⭐ The 350 MHz "deaths after the last test passed" are COG 0 dying EARLIER, silently.** In read_write `124448`
+cog 0's last output is its t=15 s tick at 12:42:05.4; its next tick never comes, while cog 1 runs 49 tests and
+prints `Complete` at 12:42:27. Same in both stress 350-PRE runs, directory `123435`, both defrag runs. With cog 0
+gone nobody prints the WATCH line, totals or END_SESSION — the suite only LOOKS dead at the end. Crossing 69's
+multicog showed the same death from the other side: `Cog0 INIT $0000_0FA8 $0000_1D13 jump` — a later `cogspin`
+landed ON cog 0, which a NEWCOG can only do if cog 0 had stopped. Nothing in any compiled source stops cog 0
+(every `cogstop`/`COGSTOP` and `cogspin` listed: `isp_rt_utilities:1075` `cogstop(suiteCog)`, driver `:1994`,
+`:2063`) — so cog 0 stops or hangs BY ITSELF.
+
+**⭐ Where: during cmd 15, `freeSpace()`.** In read_write, stress and directory the last tick reads `cog 1 waiting
+on cmd 15` / `phase=read-fat`, and the next never comes. Crossing 69's read_write trips were at cmd 15 too (240,
+279 ms). `do_freespace` (`:8909`) is a plain loop of `readSector(n_sec++, BUF_FAT)` over the whole FAT — on the
+64 GB Lexar ~15,000 single-sector streamer reads in ~16 s. So the deaths ride the single-sector read path's
+REPETITION at 350 MHz, and the victim is a cog that never touches it.
+
+**One death inside the debugger:** read_write `123155` died printing the diff — `IMGDIFF $0000_6A64
+n=0_000_000_000_…` (an endless decimal from `decout`, `Spin2_debugger.spin2:917-943`, whose loop ends on `pb`
+going negative), then a lone `0` 98 s later. The debug ISR's own code on cog 0 misbehaved.
+
+**Instrument for the next crossing — a second witness** (`isp_rt_utilities`): cog 0 bumps `obsBeat` each poll;
+the suite cog checks it at every `startTest()` and, after 500 ms frozen, prints `*** OBSERVER DOWN: cog 0 is
+STOPPED` or `RUNNING but not polling (hung)` and takes the image diff itself, now including 1 KB of cog 0's stack
+above the snapshot point — its last frames carry the return addresses that say where it was.
+
 ## S20 — the third socket's two LEDs light during some tests (Stephen, 2026-10-06)
 
 **Observed by Stephen:** the adapter on P8-P15 has two blue LEDs; in some tests BOTH light, never one. **The
