@@ -20,6 +20,30 @@ test prints by design (must be shown, not asserted) · `PROOF` the confirming te
 
 ---
 
+## ⭐ REDUCTION — families onto causes (2026-10-07)
+
+**Why this table leads the ledger.** Stephen, 2026-10-07: *"we collect symptoms and trace symptoms to root
+cause. That reduces the number of things we're fixing to essential fixes. If we don't attribute a root cause,
+we likely haven't gone that far."* The ledger's health is its ratio of rows to named causes. Until today it
+was ~20 families against 8 candidate causes. Below, each family is placed on the cause it collapses onto, with
+how firm the attribution is. **No family is EXPLAINED by this table**; it is the shape the research must now
+close, cause by cause. Evidence: `DOCs/Analysis/KNOWN-GOOD-DIFF-2026-10-07.md` §2b-§2d.
+
+| cause | families it would account for | attribution | what closes it |
+|---|---|---|---|
+| **R1 · A cog executes bytecode we did not compile** — a return through a damaged stack frame (§2c: the only route by which our cogs can stop) | **S1** worker STOPPED · **S3** restart storms · **S5** impossible values · **S8** corrupt output (part) · **S10** framework state · **S14** impossible flag · **S17** the drip (the debugger's `decout` stalled on cog 0, crossing 70) · **S20** foreign pins · cog 0's silent death (crossings 70-72) | CANDIDATE — direct evidence: cog 0 handed its own frame words as arguments (c69); a ~32-deep call chain in cog 0's stack that no code of ours makes (c72); one `+1` written into framework bytecode (c72). Writer unnamed | the overwritten frame and the writer's bytes, from a top-of-cog guard's report or the stack diff |
+| **R2 · The harness shape** — since 08-30 cog 0 prints totals and `END_SESSION`, so a cog-0 death reads as a silent suite | **S7** (~40 logs) · part of **S2** | RESHAPES only — 17 of 111 resolvable silent suites are cog 0 dying first, all from 10-06 | R1 for the deaths themselves; S7 is re-sorted, not fixed |
+| **R3 · The `MAILBOX_CHECK` instrument reports** | **S4a, S4b, S4c**; **S9** (rides S4a); the DESYNC lines in **S8** | REVEALS — the stamps are ordered correctly and cannot themselves produce `echo = seq−1` | whether the stray `pb_cmd` write / stray ATN they detect is R1 |
+| **R4 · Era E1 compiler fold** (`pinlow(-1)`, `HEARTBEAT_PIN`) | **S11** · E1 populations of **S17**, **S6** | CANDIDATE (named; mechanism per instance owed) | already fixed by v1.55.8; rows close by instance |
+| **R5 · Write path with card CRC off** (wire flips stored, crossing 60) | **S6** writes (E2) | CANDIDATE, measured | fixed by `b45c340` (CRC on by default) — confirm no E2 write flip after 10-05 |
+| **R6 · Error-path sequencing** (`$FD` before busy release; half-byte slip) | **S12** | partly EXPLAINED and fixed (`8f380e3`, `6fd3172`) | re-check each S12 instance against those fixes |
+| unattributed | **S13** multicog misc · **S15** 8GB fsck reclaim · **S16** sweep-phase · **S18** death after a cog launch (fits R1) · stress #3 READ mismatch with CRC on (S6) | OPEN | read each |
+
+**So the essential fixes, if the attributions hold, are about three: R1's writer, and (already landed) R4, R5,
+R6.** R2 and R3 are not faults to fix but readings to correct.
+
+---
+
 ## Partition 0 — two eras of binaries (cross-cuts every family)
 
 | era | dates | compiler | consequence |
