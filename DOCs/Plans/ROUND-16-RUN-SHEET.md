@@ -399,10 +399,87 @@ run observed is in `SOCKET-SHMOO-RUN-NOTES.md`.
 | — | BENCH RUN ORDER — 2026-10-06, CROSSING 68 (at `7c7cc63`, `3122985`). SPENT — RAN as session 154 (`55efc85`). Self-test 3/3; **align probe 16/16** (unaligned block transfers and longmove exact). Lexar **`FAILED SUITES (22)`**, closing audit REPAIRS NEEDED (FSInfo free count). No FOREIGN PIN in any reporting suite. Failures scale with the read-only observer (4 → 19 → 22); cog 0 computes wrongly. Ledger "Crossing 68" (candidate C8, the clock). |
 | — | BENCH RUN ORDER — 2026-10-07, CROSSING 69 (at `f9a5b1f`, driver `05f0e66`). SPENT — RAN as session 154 (`1310880`). **350 MHz 12 of 12 died silent; 250 MHz 12 of 12 reached totals, Fail 0**; `clkfreq` matched every arm. Stephen: the clock is the lever, not the cause. **Confounded** — the arms also differ in MISO sample mode (on-edge at hp=7, pre-edge at hp=5). Ledger "C8" and its 2026-10-07 reading. |
 | — | BENCH RUN ORDER — 2026-10-07, CROSSING 70 (at `cb5423a`, `faef77f`). SPENT — RAN as session 154 (`17e8b63`). **Sample mode is not the lever**: 250-ON clean 4/4, 350-PRE cogcwd clean 2/2 / stress died 2/2. Image diffs: no illegitimate code write. **Cog 0 dies silently during `freeSpace()`'s FAT scan**; the suites only look dead at their end. Ledger "Crossing 70". |
+| — | BENCH RUN ORDER — 2026-10-07, CROSSING 71 (at `b7f07e2`). **SUPERSEDED — NEVER FLIPPED, NEVER RAN.** Stephen held the inward line of reasoning: anchor on the last known-good state. Replaced by crossing 72, the known-good swap (`811d33d`, `DOCs/Analysis/KNOWN-GOOD-DIFF-2026-10-07.md`). Its second witness stays in the harness. |
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-10-07, CROSSING 71. *** THIS IS THE ORDER ***
+# ⭐ BENCH RUN ORDER — 2026-10-07, CROSSING 72. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#208», «#205» — the known-good swap. Stephen 2026-10-07: *"This driver was rock stable … This
+effort has somehow resulted in causing this problem"*; approved the swap first.
+
+**ROOT CAUSE:** DOCs/Analysis/KNOWN-GOOD-DIFF-2026-10-07.md — not named. This crossing decides whether the driver
+diff since v1.7.0 or the harness/observer around it owns cog 0's silent death at 350 MHz.
+
+**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print **`811d33d`**;
+`git log --oneline -1 -- src/micro_sd_fat32_fs.spin2` must print **`05f0e66`**. Anything else: stop, hand back.
+
+**BUILD:** two arms. **TODAY** = the harness's ordinary build (no `-D`). **V170** = `-D SD_TEST_KNOWN_GOOD` — the
+v1.7.0 driver, verbatim, under today's harness and observer. 350 MHz both. Container verified: TODAY is
+byte-identical to the previous build; V170 links `micro_sd_fat32_fs_v170.spin2` (map). On V170 the observer's
+`MAILBOX:` tick line reads idle and `WORKER: … cog=not-built` — EXPECTED (v1.7.0 publishes no mailbox). V170 may fail
+individual tests (API changed since v1.7.0) — record them, they are not the reading.
+
+The suite cog prints `*** OBSERVER DOWN: cog 0 is STOPPED …` or `… (hung) …` when cog 0 stops polling, followed by
+an `IMAGE DIFF` block. Long `IMGDIFF` blocks are EXPECTED.
+
+**CARD: RED Lexar A1 V30 U3 64GB `$3354_9024`** — seated; no reseat. Format authority: Stephen 2026-09-12 and
+2026-09-23 01:11Z.
+
+⭐ **BOARD TIME: about 35 minutes** — 12 runs, each after a checked reformat.
+
+⚠ **Ask Stephen for a power cycle first.** Run 1's reformat is the first program after it.
+
+⛔ **Every command is one bare allowlisted call**: `--reformat-only` (checked `Card reformatted`) before **every**
+run, then `run_test.sh …/<suite>.spin2 [-D SD_TEST_KNOWN_GOOD] -t N`. Never chain, never parallel, no re-runs.
+⛔ Do not stop at a failure.
+
+## THE RUNS — alternating arms
+
+| # | suite | arm | `-t` |
+|---|---|---|---|
+| 1 | `SD_RT_read_write_tests` | V170 | 180 |
+| 2 | `SD_RT_read_write_tests` | TODAY | 180 |
+| 3 | `SD_RT_directory_tests` | TODAY | 120 |
+| 4 | `SD_RT_directory_tests` | V170 | 120 |
+| 5 | `SD_RT_defrag_tests` | V170 | 120 |
+| 6 | `SD_RT_defrag_tests` | TODAY | 120 |
+| 7-12 | runs 1-6 again, in the same order | | |
+
+## Pre-registered readings — the container decides from these, the bench copies them
+
+| reading | means |
+|---|---|
+| V170 reaches totals with cog 0 alive (`INVARIANT WATCH` line, totals, END_SESSION, no `OBSERVER DOWN`) where TODAY loses cog 0 | **the driver diff since v1.7.0 is implicated** — bisect it next |
+| V170 loses cog 0 the same way (`OBSERVER DOWN`, or no totals after the last test) | **the harness / observer / toolchain is implicated**, not the driver diff |
+| both arms clean | the death did not reproduce this session — say so; no conclusion |
+| V170 dies some OTHER way | record the shape exactly; the container reads it |
+
+## The seven attributes
+
+**purpose** known-good swap · **hardware risk** formatting the Lexar (authorised) · **who can observe** the bench
+agent; Stephen for the cycle · **runs that carry state** none · **run length** ~35 min · **repeatability** ×2 per
+arm per suite · **variant matrix** one SHA, two arms, alternating.
+
+## Read into the hand-back
+
+One row per run: order · suite · arm · UTC start · totals or die point · the `OBSERVER DOWN` line verbatim (or none) ·
+whether `INVARIANT WATCH` printed · `IMAGE DIFF END` count · failing test numbers · log name. Versions once.
+
+## THE HAND-BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+Stop anything you start in the background before reporting. If the SHA gate fails at pickup, hand back without running.
+
+---
+
+# BENCH RUN ORDER — 2026-10-07, CROSSING 71. SUPERSEDED — NEVER FLIPPED, NEVER RAN (Stephen: hold that line; the known-good swap first).
 
 **PLAN ITEM:** «#208», «#205» — catch cog 0's silent death from a second cog.
 
