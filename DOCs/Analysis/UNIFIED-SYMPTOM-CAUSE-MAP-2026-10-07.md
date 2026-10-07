@@ -121,6 +121,16 @@ stack guard BROKEN (`1_540 of 4_255_356 longs`), and `WORKER COG 2 LEFT fs_worke
 
 **Note on the rule in force:** this was a measurement before the ledger closed, on Stephen's explicit go.
 
+**⭐ TOOLCHAIN EXCLUDED, by one binary compare (2026-10-07, Stephen: "compile with that version and do a binary
+compare, once").** The certifying compiler is bracketed by the record and the release dates (v1.55.1 07-11, v1.55.2
+and v1.55.3 08-08, v1.55.4 08-24; bench on v1.55.3 by 08-21): one of v1.55.0-v1.55.3. The v1.7.0 tree's three
+crossing-76 suites, built with EACH of v1.55.0, .1, .2, .3 and today's v1.55.8, same flags, no cache: **all
+byte-identical** — read_write `34f7a89721d9…` 54,443 B, directory `a88be5032cd9…` 48,922 B, defrag
+`1f3e518e3f62…` 48,692 B. The binary carries the interpreter and debugger, so they are excluded with the compiler.
+**The certified tree that failed in crossing 76 is the same bytes that certified 574/574 on 08-12.** What changed is
+the conditions, and the shape is in the code — `.claude/doctrine-overlay.md` D1 (a), "not in the diff never means
+not in our code".
+
 ## 3 · What the full picture says
 
 **Ratio.** 27 rows; 2 EXPLAINED (S19, S27), 3 constraints (S18, S24, S25), 5 unread (S13, S15, S16, S26, and
