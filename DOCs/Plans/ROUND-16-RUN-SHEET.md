@@ -398,10 +398,79 @@ run observed is in `SOCKET-SHMOO-RUN-NOTES.md`.
 | — | BENCH RUN ORDER — 2026-10-06, CROSSING 67 (at `1b52741`, `aaf9ac7`). SPENT — STOPPED at Part 0 per the sheet (`ffde124`): the pin watch keyed on "high", and **P15 idles HIGH on this rig** (adapter pull-up; P14 idles low) — read 3 ms after a cycle, no driver. All seven mailbox rules fired as planted; `PREVIOUS SAMPLE` line works. Probe and parade not run. Fixed in `3122985` (departure from idle level). |
 | — | BENCH RUN ORDER — 2026-10-06, CROSSING 68 (at `7c7cc63`, `3122985`). SPENT — RAN as session 154 (`55efc85`). Self-test 3/3; **align probe 16/16** (unaligned block transfers and longmove exact). Lexar **`FAILED SUITES (22)`**, closing audit REPAIRS NEEDED (FSInfo free count). No FOREIGN PIN in any reporting suite. Failures scale with the read-only observer (4 → 19 → 22); cog 0 computes wrongly. Ledger "Crossing 68" (candidate C8, the clock). |
 | — | BENCH RUN ORDER — 2026-10-07, CROSSING 69 (at `f9a5b1f`, driver `05f0e66`). SPENT — RAN as session 154 (`1310880`). **350 MHz 12 of 12 died silent; 250 MHz 12 of 12 reached totals, Fail 0**; `clkfreq` matched every arm. Stephen: the clock is the lever, not the cause. **Confounded** — the arms also differ in MISO sample mode (on-edge at hp=7, pre-edge at hp=5). Ledger "C8" and its 2026-10-07 reading. |
+| — | BENCH RUN ORDER — 2026-10-07, CROSSING 70 (at `cb5423a`, `faef77f`). SPENT — RAN as session 154 (`17e8b63`). **Sample mode is not the lever**: 250-ON clean 4/4, 350-PRE cogcwd clean 2/2 / stress died 2/2. Image diffs: no illegitimate code write. **Cog 0 dies silently during `freeSpace()`'s FAT scan**; the suites only look dead at their end. Ledger "Crossing 70". |
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-10-07, CROSSING 70. *** THIS IS THE ORDER ***
+# ⭐ BENCH RUN ORDER — 2026-10-07, CROSSING 71. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#208», «#205» — catch cog 0's silent death from a second cog.
+
+**ROOT CAUSE:** DOCs/Analysis/SYMPTOM-LEDGER-2026-10-05.md "Crossing 70" — not named. At 350 MHz cog 0 (the
+observer) stops polling during `freeSpace()`'s FAT scan and the suite only looks dead at its end. The suite cog now
+checks cog 0's heartbeat at every test start and, when frozen, says STOPPED or hung and takes the image diff.
+
+**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print **`b9bd19f`**;
+`git log --oneline -1 -- src/micro_sd_fat32_fs.spin2` must print **`05f0e66`**. Anything else: stop, hand back.
+
+**BUILD:** the harness's ordinary build only — no `-D`. 350 MHz.
+
+**NEW:** a line `*** OBSERVER DOWN: cog 0 is STOPPED …` or `… RUNNING but not polling (hung) …`, printed by Cog1,
+followed by an `IMAGE DIFF` block (`IMGDIFF` lines, `IMAGE DIFF END`). Long `IMGDIFF` blocks are EXPECTED.
+
+**CARD: RED Lexar A1 V30 U3 64GB `$3354_9024`** — seated; no reseat. Format authority: Stephen 2026-09-12 and
+2026-09-23 01:11Z.
+
+⭐ **BOARD TIME: about 15 minutes** — 6 runs, each after a checked reformat.
+
+⚠ **Ask Stephen for a power cycle first.** Run 1's reformat is the first program after it.
+
+⛔ **Every command is one bare allowlisted call**: `--reformat-only` (checked `Card reformatted`) before **every**
+run, then `run_test.sh …/<suite>.spin2 -t N`. Never chain, never parallel, no re-runs. ⛔ Do not stop at a failure.
+
+## THE RUNS
+
+| # | suite | `-t` |
+|---|---|---|
+| 1 | `SD_RT_read_write_tests` | 180 |
+| 2 | `SD_RT_stress_tests` | 120 |
+| 3 | `SD_RT_directory_tests` | 120 |
+| 4-6 | runs 1-3 again | |
+
+## Pre-registered readings — the container decides from these, the bench copies them
+
+| reading | means |
+|---|---|
+| `OBSERVER DOWN: cog 0 is STOPPED` | cog 0 stopped itself (nothing of ours stops it): its stack frames in the diff say from where |
+| `OBSERVER DOWN: … RUNNING but not polling (hung)` | cog 0 is alive in a loop or a wait — the diff's stack frames say which |
+| no `OBSERVER DOWN`, totals reached | cog 0 survived — say so |
+| no `OBSERVER DOWN`, no totals | the suite cog died too, or before its next test — say where its output ends |
+
+## The seven attributes
+
+**purpose** catch cog 0's death · **hardware risk** formatting the Lexar (authorised) · **who can observe** the
+bench agent; Stephen for the cycle · **runs that carry state** none · **run length** ~15 min · **repeatability** ×2
+· **variant matrix** one SHA, one build.
+
+## Read into the hand-back
+
+One row per run: order · suite · UTC start · totals or die point · the `OBSERVER DOWN` line verbatim (or none) ·
+`IMAGE DIFF END` run count · log name. Versions once.
+
+## THE HAND-BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+Stop anything you start in the background before reporting. If the SHA gate fails at pickup, hand back without running.
+
+---
+
+# BENCH RUN ORDER — 2026-10-07, CROSSING 70. SPENT — see the status table.
 
 **PLAN ITEM:** «#208», «#205» — name the writer, and separate sample mode from clock.
 
