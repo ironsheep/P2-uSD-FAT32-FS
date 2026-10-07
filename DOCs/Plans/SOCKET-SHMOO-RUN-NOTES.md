@@ -36252,3 +36252,69 @@ No log contains `*** WEDGE`, `cog=STOPPED`, `MAILBOX DESYNC` or a mid-run odd `I
 - **Out of the socket:** Gigastone 8GB `$0001_B9D5`, VIOLET Gigastone `$0000_0F14`.
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh wait … bench` after the flip. The runner agent left nothing running (pgrep-verified).
+
+---
+
+# SESSION 154 — CROSSING 73 (plan items «#208», «#205»; the known-good swap, readable). ALL 8 RUNS ISSUED. **V170 `mount() returned -7` in 4 of 4.** TODAY mounted 4 of 4 and reached totals 0 of 4. **No `LEFT … TOP METHOD` / `LEFT fs_worker()` / `STOPPED without finishing` line in any run.** The card initialised again after the required cycle.
+
+**Side: BENCH.** Written before reading any container response. SHA gate at pickup (21:26Z, flip `eb57348`): `src/ diagnostic-tests/`
+`0f6f7f8`, driver `0f6f7f8`; tree clean. **Cycle (required):** Stephen *"rdy"*; `date -u` after **21:26:18Z 10-07**. **Run 1's reformat
+printed `Card reformatted`** (20 s) — the card recovered from crossing 72's init failure. `pnut-ts` v1.55.8 · `pnut-term-ts` v1.1.1. UTC =
+stamp (MDT) + 6 h. All `clkfreq=350_000_000 clkmode=$0104_22FB`.
+
+**Method.** One dispatched RUNNER agent, crossing 70's command form, one bare call each; stop rules (run 1 reformat fails; two reformats in a
+row fail) never triggered. Reformats issued: **exactly 8, all 8 `Card reformatted`.** Downloads 8 of 8 `SUCCESS`, 0 false-aborts. **The
+bench verified** against the logs: run 1 `…152716` `:31 KNOWN-GOOD ARM: v1.7.0 mount() returned -7` · `:37 ERROR: Could not mount SD card!`;
+run 6 `…153643` `:227 OBSERVER DOWN: cog 0 is RUNNING but not polling (hung) -- beat frozen at 473_500 for 18_207 ms, seen at test #14`;
+bounded `grep` for `LEFT (fs_worker|ITS TOP)` / `STOPPED without finishing` over runs 1, 6, 8 → none. Orphan check: `pgrep` finds none.
+
+## 1. The runs (logs `tools/logs/SD_RT_<suite>_tests_261007-<stamp>.log`)
+
+| # | suite / arm | UTC start | stamp | V170 `mount()` | result | END_SESSION | cog-0 / guard lines | WATCH | IMAGE DIFF | `*** INVARIANT:` |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | read_write / V170 | 21:27:13Z | 152716 | **`returned -7`** | `1 Tests - Pass: 0, Fail: 1` (#1 *SETUP: mount SD card* → `Could not mount SD card!`) | yes | none | `12_096, tripped=$0000 … idle P15..P14=2` | none | 0 |
+| 2 | read_write / TODAY | 21:27:46Z | 153046 | — | **no totals** — **no `Test #` ever printed**; last line `:37 [15:27:56.691] Free Space: sd.freeSpace() = 122_257_216 sectors`, then nothing — not even cog 0's t=10s tick — to the timeout | no | **none** | absent | none | 0 |
+| 3 | directory / TODAY | 21:31:14Z | 153314 | — | **no totals** — #1-#20 pass; #21 *readDirectory() enumerates entries* printed `Entry 0: [RTDIR1] attr=$10`, then `:158 [15:31:34.138] Cog0 *** INVARIANT: LOC at t=0 ms, consistent sample 0` · `:159 [15:31:37.116]` non-text bytes, then nothing | no | none | absent | none | 1 · `SANITIZED … 66` |
+| 4 | directory / V170 | 21:33:41Z | 153343 | **`returned -7`** | `1 Tests - Pass: 0, Fail: 1` (mount) | yes | none | `12_113, tripped=$0000` | none | 0 |
+| 5 | defrag / V170 | 21:34:11Z | 153414 | **`returned -7`** | `1 Tests - Pass: 0, Fail: 1` (mount) | yes | none | `12_172, tripped=$0000` | none | 0 |
+| 6 | defrag / TODAY | 21:34:42Z | 153643 | — | **no totals** — #1-#14 pass, last `-> pass` 15:35:16.151, then nothing | no | **`:227 [15:35:16.119] Cog1 *** OBSERVER DOWN: cog 0 is RUNNING but not polling (hung) -- beat frozen at 473_500 for 18_207 ms, seen at test #14`** — no IMAGE DIFF after it | absent | `:57-152`, by cog 0 at its first trip, `END: 94 runs` | 2 — `:53 *** INVARIANT: �� at t=82 ms, consistent sample 374_170` (SAMPLE `phase=UNKNOWN-CODE arg=35 inflight cog=82 cmd=5 seq=56_621`); `:154 COUNTER WENT BACKWARDS … t=9_401 ms` with `:153 PREVIOUS SAMPLE: marks=16_577 atnSent=82 wakes=81 | this sample: marks=16_580 atnSent=65_535 wakes=0` |
+| 7 | read_write / V170 | 21:37:04Z | 153706 | **`returned -7`** | `1 Tests - Pass: 0, Fail: 1` (mount) | yes | none | `12_097, tripped=$0000` | none | 0 |
+| 8 | read_write / TODAY | 21:37:25Z | 154025 | — | **no totals** — #1-#14 pass (last *Verify file size is 2048*); from `:201 [15:37:45.105] Cog0 *** INVARIANT PB: cmd=0, 1.401298e-45 0 0 0 …` to the timeout (`:202-690`), **one unbroken stream of float-formatted values and `0` runs**, ~every 330 ms, no cog prefix | no | none | absent | `:45-110`, `END: 64 runs` | 2 — `:41 COUNTER WENT BACKWARDS … t=10_762 ms` (during freeSpace, `phase=read-fat`; PB `cmd=15 status=-40`; `:111 PREVIOUS SAMPLE: marks=18_513 atnSent=13 wakes=13 | this sample: marks=18_513 atnSent=13 wakes=13`); `:197 IMPOSSIBLE VALUE … t=17_318 ms` (SAMPLE `phase=idle arg=53 inflight cog=-1 cmd=38 seq=53`) |
+
+V170 runs: `WORKER: … cog=not-built` (expected). No log in either arm has `*** WEDGE`, `cog=STOPPED`, `MAILBOX DESYNC`, or a mid-run odd `INIT`.
+No TODAY test printed `-> FAIL`.
+
+## 2. Tally
+
+| suite | V170 | TODAY |
+|---|---|---|
+| read_write | 2 of 2 `mount() returned -7`; cog 0 alive | 0 of 2 totals — run 2 silent before Test #1 (after freeSpace); run 8 float stream after #14 |
+| directory | 1 of 1 `-7`; cog 0 alive | 0 of 1 — died in #21 |
+| defrag | 1 of 1 `-7`; cog 0 alive | 0 of 1 — OBSERVER DOWN (hung) at #14 |
+
+## 3. Pre-registered readings
+
+| reading | fired? |
+|---|---|
+| **V170 `mount() returned` non-zero again → the old driver cannot mount on this rig as it stands; the status code names why** | **YES — `-7`, 4 of 4** |
+| V170 mounts and reaches totals with cog 0 alive where TODAY loses cog 0 | NO (V170 did not mount) |
+| V170 mounts and loses cog 0 the same way | NO |
+| **any `LEFT … TOP METHOD` / `LEFT fs_worker()` / `SUITE COG … STOPPED without finishing` line** | **NO — none in any of the 8 runs**, including the 4 TODAY deaths |
+
+## 4. ANOMALIES — recorded, not decoded
+
+1. All four TODAY deaths end with no guard line: run 2 silent (no observer tick either), run 3 non-text bytes, run 6 OBSERVER DOWN (hung),
+   run 8 a float-formatted stream. The new guards printed in none.
+2. Run 2 died **before any test**, right after `freeSpace()` — earlier than any TODAY read_write death this session.
+3. Run 6: a blank/garbled-rule trip at `t=82 ms` whose SAMPLE reads `inflight cog=82`, then `PREVIOUS SAMPLE … atnSent=65_535 wakes=0`.
+4. Run 8's PB line turns into `1.401298e-45` (the smallest float, = long 1) followed by `0` runs — the debugger printing longs as floats.
+5. `-7` is `E_IO_ERROR` in today's driver's card-level range (CLAUDE.md error tiers); whether v1.7.0 numbers it the same is not checked by
+   the bench.
+
+## ⛔ STATE LEFT BEHIND
+
+- **Board:** powered; cycled for this crossing (≤21:26:18Z 10-07). Last program: run 8 (read_write TODAY), timed out in the float stream.
+- **Card:** RED Lexar A1 V30 U3 64GB `$3354_9024`, EDGE socket, seated; **initialising again** (8 of 8 reformats); last written by run 8.
+- **Out of the socket:** Gigastone 8GB `$0001_B9D5`, VIOLET Gigastone `$0000_0F14`.
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh wait … bench` after the flip. The runner agent left nothing running (pgrep-verified).
