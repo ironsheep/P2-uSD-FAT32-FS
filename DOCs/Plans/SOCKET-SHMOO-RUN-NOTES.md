@@ -36392,3 +36392,85 @@ printed `-> FAIL`.
 - **PropPlug:** `/dev/tty.usbserial-P9whu7bn`, enumerated after Stephen's reseat at 22:05Z.
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh wait … bench` after the flip. The runner agent left nothing running (pgrep-verified).
+
+---
+
+# SESSION 154 — CROSSING 75 (plan items «#208», «#205»; the NO-WIRES run). ALL 8 RUNS ISSUED. **V170 `mount() returned 0` in 4 of 4 with the capture wires off** (crossing 74, wires on: `-7` in 4 of 4). **Both arms now lose cog 0: 0 of 8 runs reached totals.** **First top-method guard line of the round: `cog 0 (the observer) LEFT ITS TOP METHOD`** (run 6).
+
+**Side: BENCH.** Written before reading any container response. SHA gate at pickup (22:41Z, flip `a3659fc`): `src/ diagnostic-tests/`
+`0f6f7f8`, driver `0f6f7f8` (crossing 74's builds; per-arm binary sizes read_write V170 65_768 / TODAY 69_993, directory 60_252 / 66_617,
+defrag 61_432 / 67_769). `pnut-ts` v1.55.8 · `pnut-term-ts` v1.1.1. UTC = stamp (MDT) + 6 h. All `clkfreq=350_000_000`.
+
+**RIG CHANGE (recorded in `rig-state` before any run).** Stephen, verbatim: *"fyi- wires are removed from rig for upcoming test... (4 sd
+socket 100ohm wires)"* (≤22:41:30Z). Recorded as **`[fixture: V2 mirror harness]` → REMOVED** (the four-wire set on the SD socket lines,
+P58-P61 → P50-P53); the record states that mapping is the bench's reading of his words. **`[fixture: 100 ohm jumper P61 -> P57]` stays
+`unknown:`** — his note does not say whether that single jumper was among the four. **Cycle:** requested per the sheet; Stephen *"rdy"*;
+`date -u` after **22:49:20Z**; `pnut-term-ts -n` → `USB #1 [/dev/tty.usbserial-P9whu7bn]`. Card: Gigastone 8GB `$0001_B9D5`, EDGE, seated
+since crossing 74 (not reseated). Run 1's reformat was the first program.
+
+**Method.** One dispatched RUNNER agent, crossing 70's command form, one bare call each. Reformats issued **exactly 8, all 8 `Card
+reformatted`**; downloads 8 of 8 `SUCCESS`, 0 false-aborts; compile cache `2 hit(s), 0 miss(es)` every run. **The bench verified**: run 1
+`…165301` `:31 KNOWN-GOOD ARM: v1.7.0 mount() returned 0` · `:238 Value: -1 (expected 512)` · `:336 OBSERVER DOWN: cog 0 is RUNNING but not
+polling (hung) -- beat frozen at 1_456_962 for 1_619 ms, seen at test #37`; run 4 `…170130` `:30 … mount() returned 0` · `:256 OBSERVER DOWN
+… hung … seen at test #28`; run 6 `…170633` `:33 … LEFT ITS TOP METHOD -- unexpected return or abort; parked so the cog stays inspectable` ·
+`:60 OBSERVER DOWN … beat frozen at 113_862 for 2_556 ms, seen at test #4`. Orphan check: `pgrep` finds none.
+
+## 1. The runs (logs `tools/logs/SD_RT_<suite>_tests_261007-<stamp>.log`). No run printed totals or END_SESSION; all ran to `-t`.
+
+| # | suite / arm | UTC start | stamp | V170 `mount()` | die point | failing tests | cog-0 / guard lines (verbatim) | IMAGE DIFF | `*** INVARIANT:` |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | read_write / V170 | 22:50:01Z | 165301 | **`0`** | #49 pass, **`Read/Write Tests Complete`** (16:51:06.875 MDT), then silent | **#34 *Sector + 1 boundary - 513 bytes*: `Sub-Test: read first 512` · `Value: -1 (expected 512)` · `count=5, Pass: 4, Fail: 1` → FAIL** (the only FAIL in the crossing) | `:336 OBSERVER DOWN: cog 0 is RUNNING but not polling (hung) -- beat frozen at 1_456_962 for 1_619 ms, seen at test #37` | `:316` END 67 runs | 1 — `:243 COUNTER WENT BACKWARDS … t=29_361 ms` (right after the #34 FAIL) |
+| 2 | read_write / TODAY | 22:53:35Z | 165635 | — | **no `Test #`**; last `:130 GROUP STACK: 75 of 1_024 longs guard=intact` under *Byte-level write/read*, then nothing from any cog for ~149 s | none | none | `:116` END 67 runs | 1 — `:44 COUNTER WENT BACKWARDS … t=16_379 ms` (SAMPLE `phase=read-fat arg=9_593 inflight cog=1 cmd=15 seq=14`; PB `cmd=15 status=-40 … d0=15_210_472`; PREVIOUS `marks=16_277 atnSent=13 wakes=13`) |
+| 3 | directory / TODAY | 22:57:04Z | 165905 | — | #7 *changeDirectory() to root with /*, `changeDirectory(/): 0`, no verdict, silent | none | none | none | 0 |
+| 4 | directory / V170 | 22:59:30Z | 170130 | **`0`** | #30 *Empty directory listing*, no verdict, silent | none | `:256 OBSERVER DOWN: cog 0 is RUNNING but not polling (hung) -- beat frozen at 730_303 for 593 ms, seen at test #28` | `:93` END 50 runs | 1 — `:40 *** INVARIANT:  at t=0 ms, P15..P14=%1 idle was %10` · `PIN CONTEXT: worker phase=idle arg=0 inflight cog=-1 cmd=0 seq=0 worker cog=not-built` |
+| 5 | defrag / V170 | 23:01:59Z | 170359 | **`0`** | #4 *compactFile() makes fragmented file contiguous*, no verdict; #1's verdict printed as a bare `->` (`:44`) | none | `:60 OBSERVER DOWN: cog 0 is RUNNING but not polling (hung) -- beat frozen at 61_192 for 2_740 ms, seen at test #4` | by cog 1 from `:61` (`hub $0..$0000_D514`); **no END** — its last IMGDIFF line `$0000_D480 n=0_000_000_…` floods for ~98 s (oversize, unread), then `0` | 0 |
+| 6 | defrag / TODAY | 23:04:33Z | 170633 | — | #4 *compactFile() …*, no verdict (#1-#3 pass) | none | **`:33 [17:04:37.927] *** cog 0 (the observer) LEFT ITS TOP METHOD -- unexpected return or abort; parked so the cog stays inspectable`** (before Geometry printed) · `:60 OBSERVER DOWN: cog 0 is RUNNING but not polling (hung) -- beat frozen at 113_862 for 2_556 ms, seen at test #4` | by cog 1 (`hub $0..$0000_EC74`); **no END** — `:80 IMGDIFF $0000_4E70 n=0_000_000_…` floods ~98 s (oversize, unread) | 0 |
+| 7 | read_write / V170 | 23:07:01Z | 171001 | **`0`** (at `:85`) | **no `Test #`**; last `Free Space: sd.freeSpace() = 15_210_472 sectors` (17:07:18.092), silent ~163 s | none | none | `:79` END 43 runs | 2 — `:31 COUNTER WENT BACKWARDS … t=292 ms`; `:81 IMPOSSIBLE VALUE … t=558 ms` (SAMPLE `seq=-536_813_031 worker cog=not-built`) — both before the mount line |
+| 8 | read_write / TODAY | 23:10:26Z | 171327 | — | **no `Test #`**; `Volume Label: P2-BENCH`; last line the observer's `WORKER: phase=read-fat sector=12_288 marks=4_072 … cog=running` (17:10:33.793), then nothing from any cog ~173 s | none | none | `:88` END 52 runs | 2 — `:31 COUNTER WENT BACKWARDS … t=1_122 ms`; `:93 IMPOSSIBLE VALUE … t=2_605 ms` (SAMPLE `phase=read-fat arg=9_700 inflight cog=1 cmd=15 seq=-536_813_031`) |
+
+`* INVARIANT WATCH:` absent in all 8. No `*** WEDGE`, `cog=STOPPED`, `MAILBOX DESYNC`, `SANITIZED`, or mid-run `INIT` in any log.
+
+## 2. Tally, side by side with crossing 74 (same builds, same card, same order; wires ON there, OFF here)
+
+| suite / arm | crossing 74 (wires ON) | crossing 75 (wires OFF) |
+|---|---|---|
+| read_write / V170 | 2 × `mount() -7`, `1/0/1` totals, cog 0 alive | 2 × **mount `0`**; run 1 ran all 49 tests (one FAIL, #34) → `Complete`, OBSERVER DOWN at #37, no totals; run 7 silent before Test #1 |
+| read_write / TODAY | 0 of 2 totals (died #36, #5) | 0 of 2 totals — **both silent before Test #1** |
+| directory / TODAY | 0 of 1 (`Complete`, then silent) | 0 of 1 (silent at #7) |
+| directory / V170 | `mount() -7` | **mount `0`**; ran to #30, OBSERVER DOWN at #28 |
+| defrag / V170 | `mount() -7` | **mount `0`**; died at #4, OBSERVER DOWN at #4 |
+| defrag / TODAY | 0 of 1 (OBSERVER DOWN #5, ran on to #14) | 0 of 1 — **cog 0 LEFT ITS TOP METHOD**, OBSERVER DOWN at #4 |
+| **totals reached** | V170 4 (all `1/0/1` mount failures) · TODAY 0 | **V170 0 · TODAY 0** |
+
+## 3. Pre-registered readings
+
+| reading | fired? |
+|---|---|
+| **V170 `mount() returned 0` (it reads sector 0 again) → R7 confirmed: the capture fixtures shifted the bus timing** | **YES — 4 of 4** |
+| V170 still `-7` → R7 excluded | NO |
+| TODAY reaches totals with cog 0 alive where it lost cog 0 with the wires on | **NO** — 0 of 4 |
+| **TODAY still loses cog 0 → the fixtures are not the whole story for R1** | **YES** |
+| V170 mounts AND reaches totals with cog 0 alive where TODAY loses cog 0 → driver diff in R1's trigger | **NO — V170 mounts and then loses cog 0 too** (OBSERVER DOWN in runs 1, 4, 5; run 7 silent before Test #1) |
+
+(The crossing-73 sheet's row "V170 mounts and loses cog 0 the same way → the harness/observer is implicated, not the driver diff" is the
+shape observed here; crossing 75's own table has no such row.)
+
+## 4. ANOMALIES — recorded, not decoded
+
+1. **First top-method guard line of the round**: run 6, cog 0 (the observer) left its top method at 17:04:37.927 MDT — before the suite
+   printed its geometry — and was parked; cog 1 then reported OBSERVER DOWN at #4.
+2. **Run 4: a pin trip** — `*** INVARIANT:  at t=0 ms, P15..P14=%1 idle was %10` (blank rule name; P14 read high where idle was low) with
+   `worker cog=not-built`. No other run tripped a pin rule.
+3. The same impossible `seq=-536_813_031` appears in runs 7 (V170) and 8 (TODAY).
+4. Three of the four read_write runs died **before Test #1** (two of them right after mount/freeSpace) — earlier than in crossing 74.
+5. Run 1's #34 failure (`read first 512` → `-1`) came on V170, immediately before its COUNTER WENT BACKWARDS trip.
+6. Two image diffs (runs 5, 6; both printed by cog 1 after OBSERVER DOWN) never reached END; each ends in a ~98-s `0_000_000…` flood line.
+
+## ⛔ STATE LEFT BEHIND
+
+- **Board:** powered; cycled for this crossing (≤22:49:20Z 10-07). Last program: run 8 (read_write TODAY), timed out.
+- **Card:** Gigastone High Endurance 8GB `$0001_B9D5`, EDGE socket, seated; last written by run 8.
+- **Out of the socket:** RED Lexar `$3354_9024`, VIOLET Gigastone `$0000_0F14`.
+- **Fixtures:** **V2 mirror harness REMOVED** (Stephen, this crossing). 100 Ω P61→P57 jumper `unknown:`.
+- **PropPlug:** `/dev/tty.usbserial-P9whu7bn`.
+- **Left running:** `baton.sh wait … bench` after the flip. The runner agent left nothing running (pgrep-verified).
