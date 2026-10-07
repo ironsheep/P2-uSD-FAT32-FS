@@ -103,6 +103,21 @@ unknown). Code read here at HEAD; "no" means read and found no path.
 (restart storms) still need a cog running something that is not its program, and nothing in this diff supplies one
 directly. Both S1 instances are in `MAILBOX_CHECK` + `STACK_CHECK` builds.
 
+**S7 re-sorted (2026-10-07, every E2 suite log with an observer and no totals, 111 logs).** Which cog went quiet first,
+by the gap between cog 0's last line and the suite cog's last line. Resolution is one observer tick (5 s), so a gap
+inside ±5.5 s is ambiguous.
+
+| verdict | logs | dates |
+|---|---|---|
+| **cog 0 died first** (gap > 5.5 s, suite kept printing) | **17** | **every one 10-06 or later** — read_write ×5, directory ×2, defrag ×2, error_injection ×2, multicog ×2, volume ×2, crc_diag ×2, stress ×1 |
+| suite cog died first (cog 0 kept ticking > 5.5 s) | 10 | 09-22 → 10-06 |
+| within one tick — ambiguous | 84 | throughout |
+
+**The observer dying ahead of the suite has never been seen before 10-06 — the day the continuous invariant poll
+(`d89d78c`) made cog 0 busy.** Before it, every resolvable silent suite was the suite cog dying with cog 0 still
+watching. So the busy observer is not only raising the failure RATE (4 → 19 → 22): it has become a VICTIM in its
+own right, and from 10-06 the silent-suite count mixes two different deaths.
+
 **What the audit changes in the plan.** (1) S7 is in large part an artifact of the harness shape, and every S7 log
 has to be re-read for "did cog 0 keep ticking". (2) S4 is a detector's output, not evidence of a new fault. (3) The one
 mechanism that could create S2 by itself — the worker's `checkStack` lockup — is excluded by a search of every log.
