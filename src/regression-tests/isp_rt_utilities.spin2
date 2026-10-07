@@ -168,6 +168,7 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
   obsLastBeat       LONG    0            ' obsBeat as the suite cog last saw it
   obsLastMoveMs     LONG    0            ' when the suite cog last saw it move
   obsDownSaid       LONG    0            ' non-zero once OBSERVER DOWN has been printed
+  sessionEnded      LONG    0            ' non-zero once endSession() has printed END_SESSION
 
 DAT { card profile cache - populated by cacheCardProfile() }
 
@@ -1011,6 +1012,25 @@ PUB allowUncalledDispatch()
 
     invAllowUncalled := 1
 
+PUB endSession()
+'' Print the harness's END_SESSION marker, and record that the run reached it on purpose -- so
+'' parkTop() can tell a finished run from one that fell out of its top method.
+
+    sessionEnded := 1
+    debug("END_SESSION")
+
+PUB parkTop(pWho)
+'' The last statement of a cog's base frame. Without it, a Spin2 cog whose top method returns or
+'' aborts is COGSTOPped by the interpreter in silence. A finished run (END_SESSION printed) parks
+'' quietly; anything else got here by an unexpected return or abort and says so. Never returns:
+'' the cog stays alive so its state can still be inspected.
+''
+'' @param pWho - Text naming the cog, for the report
+
+    ifnot sessionEnded
+        debug("  *** ", zstr_(pWho), " LEFT ITS TOP METHOD -- unexpected return or abort; parked so the cog stays inspectable")
+    repeat
+
 PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak | elapsed, started, nextTick, pollStart
 '' Watch a launched suite cog until it finishes, then report what its stack did.
 ''
@@ -1077,12 +1097,23 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak 
     if elapsed >= nextTick
       nextTick += PROGRESS_MS
       reportStackTick(elapsed, pStack, nStackLongs)
+    ' The suite cog's base frame cannot tell its own legitimate end from a fall-out, but the
+    ' observer can: the suite sets its done flag on the way out, so a stopped cog with the flag
+    ' still clear left its top method by an unexpected return or abort.
+    if LONG[pDoneFlag] == 0 and not cogchk(suiteCog)
+      debug("  *** SUITE COG ", udec_(suiteCog), " STOPPED without finishing -- unexpected return or abort out of its top method")
+      dumpImageDiff()
+      quit
   while LONG[pDoneFlag] == 0 AND elapsed < timeoutMs
 
   peak := stk.getStackDepth(pStack, nStackLongs)
   reportInvariantWatch()
 
-  if LONG[pDoneFlag] == 0
+  if LONG[pDoneFlag] == 0 and not cogchk(suiteCog)
+    debug("* SUITE COG: STOPPED without finishing after ", udec_(elapsed), " ms -- reporting anyway")
+    startTest(@"suite cog finished without leaving its top method early")
+    recordFail()
+  elseif LONG[pDoneFlag] == 0
     cogstop(suiteCog)
     debug("* SUITE COG: TIMED OUT after ", udec_(elapsed), " ms -- reporting anyway")
     startTest(@"suite cog finished within its budget")
@@ -1487,7 +1518,7 @@ PRI dumpImageDiff() | idx, runStart, runCount
       if runStart < 0
         runStart := idx
     elseif runStart >= 0
-      debug("  IMGDIFF ", uhex_long_(runStart << 2), " n=", udec_(idx - runStart), " old=", uhex_long_(LONG[SHADOW_BASE][runStart]), " ", uhex_long_(LONG[SHADOW_BASE][runStart + 1]), " new=", uhex_long_(LONG[0][runStart]), " ", uhex_long_(LONG[0][runStart + 1]))
+      debug("  IMGDIFF ", uhex_long_(runStart << 2), " n=", udec_(idx - runStart), " old=", uhex_long_(LONG[SHADOW_BASE][runStart]), " ", uhex_long_(LONG[SHADOW_BASE][runStart + 1]), " new=", uhex_long_(LONG[0][runStart]), " ", uhex_long_(LONG[0][runStart + 1]), " ", uhex_long_(LONG[0][runStart + 2]), " ", uhex_long_(LONG[0][runStart + 3]))
       runStart := -1
       if ++runCount >= SHADOW_MAX_RUNS
         debug("  *** IMAGE DIFF: TRUNCATED at ", udec_(SHADOW_MAX_RUNS), " runs")

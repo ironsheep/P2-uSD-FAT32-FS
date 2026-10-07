@@ -148,6 +148,37 @@ the snapshot point). Leading theory, not yet evidenced by a capture: a write lan
 (return linkage or `dbase`/`pbase`), and the cog later returns through it. The writer is still unnamed; the
 second witness's diff of cog 0's stack is the first instrument that can show the overwritten frame and its bytes.
 
+## 2d · Crossing 72 (hand-back `71370b3`) — read 2026-10-07 against maps built from `811d33d`
+
+**The swap measured nothing.** V170 failed `mount()` at test #1 in 4 of 4 runs, 0.2 s in, cog 0 alive (WATCH and
+totals printed). The suite tests only `== 0` and v1.7.0's debug channels are masked, so the failing status was
+never printed. Same return convention as today (`SUCCESS` 0). The CRC-state-left-on hypothesis is weak: the
+format utility runs `sd.stop()` (`isp_format_utility.spin2:312`), which turns card CRC checking back off. **Open:
+print the status, then re-run.** Then the card stopped initialising after run 9 (three `FORMAT FAILED`), and has
+not been power-cycled.
+
+**TODAY lost cog 0 three times, and the second witness fired for the first time:** read_write `135746`
+`OBSERVER DOWN: cog 0 is STOPPED` (beat frozen 1,108 ms, test #42); read_write `145022` `RUNNING but not polling
+(hung)` (test #42); defrag `144630` `RUNNING but not polling (hung)` (17.6 s, test #14). **So cog 0 both stops AND
+hangs** — the same fault leaving it in either state. (Its diffs were taken at the earlier first trip, so they
+show the stack at the trip, not at the death.)
+
+**⭐ A genuine stray write INTO CODE** — directory `144251` (the run that reached 33/0): `isp_rt_utilities`
+`EVALUATESUBVALUEHEX` bytecode, long `$0CCF0` `$9E00_4C49` → `$9E00_4C4A`: **the low byte incremented by one**, in a
+string literal no code writes. The only increments through a computed address in our source are the clock tick's
+`FIELD[fld_*][0]++` (`:6581-6596`) — excluded here: directory never calls `setDate()`, so `ct_active` is false and
+the diff shows `date_stamp` and every `fld_*` unchanged. A `++` on a DAT counter addressed through a WRONG object
+base was tested: no known object base puts any of the 8 framework counters or 19 driver counters on `$CCF0`. Writer
+unnamed.
+
+**⭐ Cog 0 ran a runaway call chain and survived.** The same run's cog-0 stack holds ~32 frames, $18 bytes apart,
+each `[link = own address − $14, $0000_C9AC]` — `$C9AC` is `isp_rt_utilities`' runtime base. Cog 0's normal depth
+is 4-5 frames; no framework method recurses. So cog 0 executed a chain of ~32 nested calls into the framework that
+our code does not contain, then came back (the suite finished 33/33 with cog 0 printing). This is the "executing
+something other than what was compiled" that §2c's theory requires, caught on the cog that dies. The diff line now
+prints four new longs per run (landed with the top-of-cog guards), so the next capture decodes each frame's return
+linkage.
+
 ## 3 · The next discriminator — the known-good swap
 
 `src/regression-tests/micro_sd_fat32_fs_v170.spin2` is the v1.7.0 driver **verbatim** (md5

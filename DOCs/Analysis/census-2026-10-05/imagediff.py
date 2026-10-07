@@ -69,12 +69,13 @@ def main():
     print('runtime hub base of the top object: $%05X' % base)
     rows = []
     for l in lines:
-        m = re.search(r'IMGDIFF \$([0-9A-F_]+) n=(\d+) old=\$([0-9A-F_]+) \$([0-9A-F_]+) new=\$([0-9A-F_]+) \$([0-9A-F_]+)', l)
+        m = re.search(r'IMGDIFF \$([0-9A-F_]+) n=(\d+) old=\$([0-9A-F_]+) \$([0-9A-F_]+) new=\$([0-9A-F_]+) \$([0-9A-F_]+)((?: \$[0-9A-F_]+)*)', l)
         if not m:
             continue
         hub = int(m.group(1).replace('_', ''), 16)
         kind, where = classify(hub - base, images, var_blocks, methods, dats)
-        rows.append((kind, hub, int(m.group(2)), where, m.group(3), m.group(4), m.group(5), m.group(6)))
+        more = m.group(7).replace('$', '').strip()          # new longs 3 and 4, when the observer printed them
+        rows.append((kind, hub, int(m.group(2)), where, m.group(3), m.group(4), m.group(5), (m.group(6) + ' ' + more).strip()))
     order = {'CODE': 0, 'LOW': 1, 'TABLE': 2, 'ABOVE': 3, 'VAR': 4, 'DAT': 5}
     for r in sorted(rows, key=lambda r: (order[r[0]], r[1])):
         print('%-5s $%05X n=%-5d %-60s old=%s %s new=%s %s' % r)
