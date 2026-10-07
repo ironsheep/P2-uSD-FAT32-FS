@@ -35877,3 +35877,122 @@ seated since crossing 66, not reseated, not touched by this crossing (the self-t
 - **Out of the socket:** Gigastone 8GB `$0001_B9D5`, VIOLET Gigastone `$0000_0F14`.
 - **Fixtures:** untouched, none requested. (The bench has no instrument for whether anything is wired to P15.)
 - **Left running:** `baton.sh wait … bench` after the flip.
+
+---
+
+# SESSION 154 — CROSSING 68 (plan items «#208», «#205»; crossing 67 re-issued). Self-test **3/3** · align probe **16/16** · Lexar parade **`FAILED SUITES (22)`** (171/10) · **CLOSING AUDIT FAILED** (`REPAIRS NEEDED`: FSInfo free count) · **ZERO `FOREIGN PIN` blocks in all 29 logs** — but the watch line printed in only 9
+
+**Side: BENCH.** Written before reading any container response. SHA gate at pickup (23:55Z, flip `7c7cc63`): `src/ diagnostic-tests/`
+`3122985`, driver `05f0e66`; tree clean. Banner: `Tree: v1.7.0-1156-g7c7cc63 (main @ 7c7cc63)` · `Source: 3122985`. `pnut-ts` v1.55.8 ·
+`pnut-term-ts` v1.1.1. **Cycle:** requested per the sheet; Stephen *"rdy"*; `date -u` after **00:16:56Z 10-07**; the self-test was the first
+program. Card: RED Lexar `$3354_9024`, seated, not reseated. UTC = log + 6 h.
+
+**Method.** Read tool + single plain `grep`/`ls` calls; one read-only evaluator agent (Read only) for the 22 failing logs and the audit.
+The bench closed the agent's one gap itself (multicog lines 81-346 were each too large to Read) with a bounded `grep -o`, and spot-checked
+the audit's lines 88-101 — both match.
+
+## PART 0
+
+**Self-test** (`SD_invariant_watch_selftest_261006-181703.log`): `:33 Test #1 … tripped mask: $0000_0000` → pass · `Test #2 … tripped mask:
+$0000_00FF` → pass · `Test #3 … free cog found: TRUE` → pass · `FOREIGN PIN (P14 or P15 left its idle level -- never addressed by any of our
+code) at t=2_752 ms, P15..P14=%11 idle was %10` (the self-test's own P14 drive) · `PIN CONTEXT: worker phase=idle arg=35 inflight cog=-1
+cmd=30 seq=5 worker cog=running` · `* INVARIANT WATCH: 113_390 consistent samples, tripped=$00FF pins moved P15..P14=%1 idle P15..P14=2` ·
+`3 Tests - Pass: 3, Fail: 0`. **No pin moved before the self-test drove P14. Pre-registered: continue.**
+
+**Align probe** (`SD_block_align_probe_261006-181711.log`) — `16 Tests - Pass: 16, Fail: 0`. Every line, offsets 0-3:
+- `[block read  offset=0] block=$0706_0504 $0B0A_0908 $0F0E_0D0C $1312_1110  single=$0706_0504 $0B0A_0908 $0F0E_0D0C $1312_1110`
+- `[block write offset=0] dst[0..31]=$EE $EE $EE $EE $00 $01 … $0F $EE …(12× $EE)`
+- `[longmove from offset=0] dst[4..19]=$04 $05 … $13` · `[longmove to   offset=0] dst[0..31]=$EE×4 $04 … $13 $EE×12`
+- `[block read  offset=1] block=$0807_0605 $0C0B_0A09 $100F_0E0D $1413_1211  single=` (identical)
+- `[block write offset=1] dst[0..31]=$EE×5 $00 … $0F $EE×11` · `[longmove from offset=1] dst[4..19]=$05 … $14` · `[longmove to   offset=1] dst[0..31]=$EE×5 $04 … $13 $EE×11`
+- `[block read  offset=2] block=$0908_0706 $0D0C_0B0A $1110_0F0E $1514_1312  single=` (identical)
+- `[block write offset=2] dst[0..31]=$EE×6 $00 … $0F $EE×10` · `[longmove from offset=2] dst[4..19]=$06 … $15` · `[longmove to   offset=2] dst[0..31]=$EE×6 $04 … $13 $EE×10`
+- `[block read  offset=3] block=$0A09_0807 $0E0D_0C0B $1211_100F $1615_1413  single=` (identical)
+- `[block write offset=3] dst[0..31]=$EE×7 $00 … $0F $EE×9` · `[longmove from offset=3] dst[4..19]=$07 … $16` · `[longmove to   offset=3] dst[0..31]=$EE×7 $04 … $13 $EE×9`
+- every test `-> pass` (`block read matches: TRUE` · `block write exact, neighbours untouched: TRUE` · `longmove from base+offset exact: TRUE` · `longmove to base+offset exact, neighbours untouched: TRUE`).
+(`$EE×n` abbreviates n consecutive `$EE` bytes; the byte runs are contiguous in the log.) **Pre-registered: candidate (c) excluded.**
+
+## PART 1 — RED Lexar — `tools/logs/sweep_261006-181713.txt`
+
+Closing audit **`23 pass, 0 FAIL, 0 errors, 1 repairs`** → harness: `CLOSING AUDIT FAILED — the sweep left the card unhealthy.` Audit log
+`SD_FAT32_audit_261006-191840.log`: `:91 needs repair: FSInfo free count wrong (says 1909804, actually 1909798)` · `:92 Pass 4: 1 repairs` ·
+`:96 Errors: 0  Repairs needed: 1` · `:98 Structural checks: 23 pass, 0 fail` · `:100 Nothing was repaired -- run SD_FAT32_fsck to fix what
+is listed above.` · `:101 STATUS: REPAIRS NEEDED`. **`TOTAL 171 10 2881s`. `FAILED SUITES (22)`:** mount, multiblock (19/9), register,
+crc_diag, v180_contract, error_injection, file_ops, read_write, write_integrity, fatchain (0/1), multihandle, seek, volume, subdir_ops,
+directory, dirhandle, multicog, cogcwd, timestamp, stress, async, defrag. **Green (7):** raw_sector, speed, error_handling, crc_validation,
+recovery, guard_limb, fifo.
+
+### The pins — the crossing's product
+
+**`grep -c "FOREIGN PIN"` → 0 in all 29 logs.** `* INVARIANT WATCH:` lines (all of them):
+
+| suite | WATCH line |
+|---|---|
+| mount (failed) | `1_874_087 consistent samples, tripped=$0002 pins moved P15..P14=%0 idle P15..P14=2` |
+| raw_sector | `12_131, tripped=$0000 pins moved P15..P14=%0 idle P15..P14=2` |
+| multiblock (failed) | `20_148, tripped=$0000 pins moved P15..P14=%0 idle P15..P14=2` |
+| speed | `369_914, tripped=$0004 pins moved P15..P14=%0 idle P15..P14=2` |
+| error_handling | `20_324, tripped=$0008 pins moved P15..P14=%0 idle P15..P14=2` |
+| crc_validation | `190_383, tripped=$0000 pins moved P15..P14=%0 idle P15..P14=2` |
+| recovery | `58_463, tripped=$0000 pins moved P15..P14=%0 idle P15..P14=2` |
+| guard_limb | `55_441, tripped=$0008 pins moved P15..P14=%0 idle P15..P14=2` |
+| **fifo** | **`0 consistent samples, tripped=$0000 pins moved P15..P14=%0 idle P15..P14=3`** — N = 0; idle taken as **both pins high** |
+| the other 20 failing suites | **absent** (incl. multicog: bounded `grep -o` over the whole file finds no INVARIANT/WEDGE/WATCH text) |
+
+**Pre-registered:** "every suite's WATCH line shows `pins moved %0`" — true for the 8 with a live watch; **20 suites carry no information**
+(no WATCH line), and fifo's N = 0 carries none either.
+
+### Failing suites — die points and invariant blocks
+
+| suite (log `…261006-`) | `-> pass` | die point | blocks / readings |
+|---|---|---|---|
+| mount `182834` | 48 | after `Mount/Unmount Tests Complete` and the WATCH line — no END_SESSION; timed out 3 min later | `:187 WRONG COMMAND … t=18_187 ms` (in #22 *mount() cycle 2*) · `SAMPLE: phase=dispatch arg=1 inflight cog=1 cmd=0 seq=11` · `PB: cmd=1 … d0=122_257_216` · `MB: seq=11 echo=10 … atnSent=10 wakes=10` |
+| multiblock `182903` | 20 | ran to END_SESSION | `BAD TEST COUNTS: 10 <> 19 (extra 9 tests)` · `10 Tests - Pass: 19, Fail: 9`; no `-> FAIL` line; `Sub-Test Results` lines such as `:90 count=6_568, Pass: 0, Fail: 6_568 [exec=6_568 decl=1]`, `:151 count=32_939, Pass: 0, Fail: 32_939 [exec=131_756 decl=4]`; no INVARIANT block |
+| register `183115` | 0 | before any test | `:42 LOCK NUMBER INVALID … t=8_722 ms` · `:44 SAMPLE: phase=idle arg=0_000_000…` flood · `:45 0` |
+| crc_diag `183350` | 7 | #19 (no result) | `:30 COUNTER WENT BACKWARDS … t=228 ms` · `PREVIOUS SAMPLE: marks=5 atnSent=0 wakes=0 | this sample: marks=6 atnSent=1 wakes=1` |
+| v180_contract `183601` | 18 | after #18 → silent, no END_SESSION | `:101 *** INVARIANT:  at t=6_280 ms, consistent sample 9_666` (blank rule) · `SAMPLE: phase=UNKNOWN-CODE arg=54_036 inflight cog=0 cmd=0 seq=84_945_134` |
+| error_injection `183928` | 36 | after #42 → silent | FAILs #35 `driver remounts after stop() Value: -22 (expected 0)` · #36 `SETUP FAILED` · #37 `write injection actually fired Value: 0`, `close … Value: -20 (expected -5)` · #38 `handleError … Value: -91 (expected 0)` · #39 `clean write accepted every byte Value: -20 (expected 512)` · #41 `armed: misaligned first block fails E_CRC_ERROR … Value: -7 (expected -4)`; `:111 COUNTER WENT BACKWARDS … t=301 ms` (`PREVIOUS SAMPLE: marks=227 atnSent=49 wakes=49 | this sample: marks=230 atnSent=50 wakes=50`); `:116 PHANTOM … t=379 ms` (SAMPLE `phase=idle arg=114 … cmd=35 seq=114`) |
+| file_ops `184230` | 2 | #2 | `:90 IMPOSSIBLE VALUE … t=9_075 ms`; `:93 PB: cmd=0_000_000…` flood |
+| read_write `184542` | 0 | before any test | `:32 LOCK NUMBER INVALID … t=227 ms` · `:38 COUNTER WENT BACKWARDS` (`PREVIOUS SAMPLE: marks=5_500 … | this sample: marks=5_500 …` — equal values) · **`:43 IMPOSSIBLE VALUE … t=3_917 ms` · `:44 SAMPLE: phase=UNKNOWN-CODE arg=128_582_129 inflight cog=198_432_242 cmd=61_598_450 seq=-1_610_620_810` · `:45 PB: cmd=-2_085_904_123 status=-408_288_779 caller=1_671_041_541 p0=$63A6_11FD p1=$800D_0CFD p2=$800D_28FD p3=$63D0_13FD d0=61_330_941`** · `:47 *** INVARIANT:  at t=6_280 ms` (blank rule) |
+| write_integrity `184853` | 13 | after #13 → silent | `:39 COUNTER WENT BACKWARDS … t=246 ms` (PREVIOUS = this sample, equal) · `:44 LOCK NUMBER INVALID … t=255 ms` |
+| fatchain `185106` | 0 | #1, `SETUP: ok=-1 firstFailureCode=0 secPerClus=64` | `:41 0 Tests - Pass: 0, Fail: 1` before #1; `:31 COUNTER WENT BACKWARDS … t=618 ms` (`PREVIOUS SAMPLE: marks=695 … | this sample: marks=696 …`); `:43-45` SAMPLE `phase= arg=0 …` / PB / MB with no header line; WORKER `phase=idle doneSeq=328 marks=18_315` unchanged for 105 s |
+| multihandle `185317` | 0 | `Creating test files...` | none |
+| seek `185529` | 8 | #38, `:394 Value: -` | 29 FAILs: `openFileRead(): FALSE (expected TRUE)` · `seekHandle(0): -91 (expected 0)` · `GUARD VIOLATION: readBuffer guard at offset 0: $00 (expected $CC)` in every read test · `:152 [send_command] DESYNC DETAIL: pb_cmd_at_wake 0 atn_sent 28 wakes 28 ms_since_done 18` · `:153 [send_command] MAILBOX DESYNC: cmd 34 cog 1 sent seq 28 got echo 27 pb_caller 1`; `:36 IMPOSSIBLE VALUE … t=5_372 ms` (`inflight cog=1_048_577`) |
+| volume `185741` | 6 | after #6, `~~~~` | none |
+| subdir_ops `185953` | 17 | `:139 * Test #` (cut), `:140 0` | none |
+| directory `190205` | 0 | after `Volume Label: P2-BENCH` | `:30 IMPOSSIBLE VALUE … t=119 ms` (`inflight cog=1_629_737_440`) · `:34 COUNTER WENT BACKWARDS … t=224 ms` (SAMPLE `worker cog=not-built`; PB `cmd=1_610_750_717 … p0=$741E_06F6 p1=$9FFF_F8FD p2=$67CE_283D p3=$6020_02FD`) |
+| dirhandle `190417` | 0 | `Creating test directory structure...` | `:33 LOCK NUMBER CHANGED under a running worker at t=3_464 ms` (SAMPLE `phase=read-fat arg=0 inflight cog=1 cmd=15 seq=2`) |
+| multicog `190642` | 5 | #7, `Worker 0 status: -1` | `:69 waitForWorkers TIMEOUT (30s)` · `MAILBOX AT TIMEOUT: in-flight cog -1 cmd 33 seq 10` · `ROSTER AT TIMEOUT: 3 4 5 (… status 1 2 2)`; #6 FAIL `Worker 0 got cog ID -1 (expected 2)`; lines 81-346 oversize (raw flood); no INVARIANT text anywhere |
+| cogcwd `190858` | 2 | #3 (no result) | `:45 IMPOSSIBLE VALUE … t=369 ms` (PB `caller=3`) · `:59 COUNTER WENT BACKWARDS … t=388 ms` (SAMPLE `phase=write-fat arg=8_224 inflight cog=3 cmd=32 seq=48`; PB `status=-40`; PREVIOUS = this sample) |
+| timestamp `191110` | 7 | `:82 *** WEDGE: cog ` (cut), `:83 0` | `:47 COUNTER WENT BACKWARDS … t=273 ms` (PREVIOUS = this sample) · `:55 IMPOSSIBLE VALUE … t=5_270 ms` (SAMPLE `cmd=44 seq=27`; PB `d0=17_984`) |
+| stress `191323` | 0 | `Created STRESS_W.TXT (empty)` | `:31 IMPOSSIBLE VALUE` + `:35 COUNTER WENT BACKWARDS` at t=2_331 ms, every field garbage (`PREVIOUS SAMPLE: marks=3_618 atnSent=1 wakes=1 | this sample: marks=575_920_105 atnSent=1_443_081_680 wakes=-167_513_648`); **`:40 Cog0 INIT $0000_0000 $0001_C99B load`** mid-run |
+| async `191535` | 0 | `Test Group: Async Read Operations`, `GROUP STACK: ` (cut), `0` | none |
+| defrag `191747` | 9 | #10 *Bystander file intact after compacting a fragmented file* (no result) | `:33 COUNTER WENT BACKWARDS … t=229 ms` (`PREVIOUS SAMPLE: marks=21 atnSent=4 wakes=4 | this sample: marks=22 atnSent=5 wakes=5`); **from `:94` (19:16:02.308) ~1 175 lines of binary to the timeout, 1 573 non-text bytes**, incl. `:94-101` INIT lines with garbage addresses (`Cog0 INIT $0000_0000 $7887_C0C9 load` · `Cog5 INIT $7265_7461 $788F_C1E1 load` · `Cog3 INIT $066F_0020 $788F_C539 jump` …); lines 701-1099 unread |
+
+## Pre-registered readings
+
+| reading | fired? |
+|---|---|
+| self-test `$0000` / `$00FF` / free cog → continue | **YES** |
+| align probe: all 16 pass → candidate (c) excluded | **YES** |
+| a `FOREIGN PIN` block in a suite | **NO** — 0 of 29 logs |
+| every suite's WATCH line shows `pins moved %0` (idle `=2`) | **PARTLY** — the 8 suites with a live watch line: yes. 20 suites: no WATCH line. fifo: `0 consistent samples`, idle `=3` |
+| `COUNTER WENT BACKWARDS` followed by `PREVIOUS SAMPLE` | **YES** — every one; in read_write, write_integrity, cogcwd, timestamp the previous and current values are **equal**; in crc_diag, error_injection, fatchain, defrag they **rise** by 1-3; in stress the "current" is garbage |
+
+## ANOMALIES — recorded, not decoded
+
+1. **The PREVIOUS SAMPLE lines never show a counter going down.** In 4 suites the two samples are equal; in 4 they rise by 1-3.
+2. The audit's only finding is the FSInfo free count, 6 clusters high (1_909_804 vs 1_909_798); nothing structural; nothing repaired.
+3. Mid-run cog INITs with odd or garbage addresses: stress `:40` (`$0001_C99B load`); defrag `:94-121` (ASCII-like address words, e.g. `$7265_7461`).
+4. fifo — a passing suite — printed `0 consistent samples` and idle `P15..P14=3`.
+5. Same driver `05f0e66` on the Lexar across sessions: crossing 65 lost 4 suites, crossing 66 lost 19, crossing 68 lost 22; crossings 66 and 68 ran the observer (`d89d78c`, then `3122985`).
+6. Host download false-aborts: none.
+
+## ⛔ STATE LEFT BEHIND
+
+- **Board:** powered; cycled for this crossing (≤00:16:56Z 10-07). Last program: the closing audit (read-only).
+- **Card:** RED Lexar A1 V30 U3 64GB `$3354_9024`, EDGE socket, seated; last written by the defrag suite run. **The audit lists one repair
+  needed (FSInfo free count) and repaired nothing** — the card carries that until the next reformat.
+- **Out of the socket:** Gigastone 8GB `$0001_B9D5`, VIOLET Gigastone `$0000_0F14`.
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh wait … bench` after the flip.
