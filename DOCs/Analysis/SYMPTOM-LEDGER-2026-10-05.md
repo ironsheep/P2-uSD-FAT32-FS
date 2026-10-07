@@ -249,6 +249,38 @@ capture fields `$2994-$2A17`, **the mailbox `PB_CMD $2A18` … `MB_DONE_MS $2A8C
   `DIAG_WRITE_REFUSED_COUNT $29E3`, `FLUSH_ERROR $2A99`, `LAST_RAW_SECTOR_COUNT $2A9D`, `CT_LAST_TICK $2AA2`,
   `CT_TICK_CLOCKS $2AA6`.
 
+## Crossing 68 (hand-back `55efc85`) — the trend, and what a read-only cog cannot do
+
+**Excluded by measurement:** unaligned `SETQ` block transfers and `longmove` (align probe 16/16, offsets 0-3
+byte-exact, neighbours untouched) — S20's candidate (c), and unaligned harness stacks at the transfer level.
+**S20 not reproduced:** no pin left its idle level in any of the 9 suites whose watch reported (20 suites died
+before reporting).
+
+**⭐ The trend, same driver `05f0e66`, same Lexar:** crossing 65 (observer sleeps between ticks) 4 failing suites;
+crossing 66 (observer samples continuously) 19; crossing 68 (same, plus a pin read) 22. The observer only READS
+shared memory and prints — it writes nothing another cog uses — yet the failures scale with it.
+
+**⭐ Cog 0 computes wrongly.** Every `COUNTER WENT BACKWARDS` trip printed a previous sample EQUAL to or LOWER
+than the current one (read_write, write_integrity, cogcwd, timestamp: equal; crc_diag, error_injection,
+fatchain, defrag: rising 1-3) — the rule's condition was false when it fired. In stress the "current" values
+are garbage (`marks=575_920_105 atnSent=1_443_081_680`). With crossing 66's image-words-at-unaligned-reads,
+this is a cog whose own reads and arithmetic go wrong — a cog running only framework code.
+
+**New symptoms:** closing audit `REPAIRS NEEDED` (FSInfo free count 6 high); multiblock ledger counts absurd
+(`count=6_568 … Fail: 6_568`, `count=32_939`); seek `GUARD VIOLATION: readBuffer guard at offset 0: $00
+(expected $CC)` in every read test; error_injection remount after `stop()` `-22`, injection not firing; mid-run
+`INIT`s with ASCII-like address words (defrag `$7265_7461`) and a cog 0 reload (stress).
+
+**⭐ Candidate C8 — the clock (OPEN, the hypothesis the trend points at).** What a continuously running cog
+changes is PHYSICAL: cog 0 used to stall in `waitms`; now it executes non-stop, raising core current and heat.
+Every suite sets `_CLKFREQ = 350_000_000`; P2KB (`p2kbSpin2SpecialConfigurationSymbols`, `_CLKFREQ.silicon_limit`):
+the datasheet rates the PLL **180 MHz typical, 320 MHz MAXIMUM**; 350 MHz is the documented overclock ceiling
+(VCO/1). A clock past its margin predicts every recorded shape: wrong reads and arithmetic in ANY cog including
+one that runs no driver code; "impossible" values that are real program words (a read that latched the wrong
+word); stopped and restarted cogs; worse with more activity (multi-cog suites; the busy observer); worse later in
+a run (heat); better after a power cycle («#167»: "one good run per power cycle", chip-wide). It is a choice in
+OUR code. **Discriminator:** the same build at a lower `_CLKFREQ`, alternated with 350 MHz, on the failing suites.
+
 ## S20 — the third socket's two LEDs light during some tests (Stephen, 2026-10-06)
 
 **Observed by Stephen:** the adapter on P8-P15 has two blue LEDs; in some tests BOTH light, never one. **The
