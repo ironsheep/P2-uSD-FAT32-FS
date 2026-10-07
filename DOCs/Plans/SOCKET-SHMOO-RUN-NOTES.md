@@ -36093,3 +36093,88 @@ run did.
 - **Out of the socket:** Gigastone 8GB `$0001_B9D5`, VIOLET Gigastone `$0000_0F14`.
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh wait … bench` after the flip. The runner agent left nothing running (pgrep-verified).
+
+---
+
+# SESSION 154 — CROSSING 70 (plan items «#208», «#205»). ALL 14 RUNS ISSUED. **Sample-mode arms: cogcwd clean on BOTH (350-PRE 2/2, 250-ON 2/2); stress 250-ON clean 2/2, stress 350-PRE died 2/2 — after `Tests Complete`, all 5 tests passed.** Image diffs: 4 complete (81, 77, 83 runs + run 9), 1 cut (run 1). Every arm took.
+
+**Side: BENCH.** Written before reading any container response. SHA gate at pickup (18:16Z, flip `cb5423a`): `src/ diagnostic-tests/`
+`faef77f`, driver `05f0e66`; tree clean. **Cycle:** requested per the sheet; Stephen *"rdy"*; `date -u` after **18:28:00Z 10-07**; run 1's
+reformat was the first program. Card: RED Lexar `$3354_9024`, seated, not reseated. `pnut-ts` v1.55.8 · `pnut-term-ts` v1.1.1. UTC = log
+stamp (MDT) + 6 h.
+
+**Method.** One dispatched RUNNER agent executed the 28 commands as `tools/run_regression.sh --reformat-only` / `tools/run_test.sh
+src/regression-tests/<suite>.spin2 [-D …] -t N` from the repo root (crossing 69's recorded form; scripts resolve their directory from `$0`),
+one bare call each. **The bench verified** against the logs: run 7 (`…124122`) `clkfreq=350_000_000`, `SPI SAMPLING: hp=7
+miso_wxpin=%00000111 (%1_00111 on-edge, %0_00111 pre-ed…`, `Tests Complete`, no totals; run 6 (`…123901`) `clkfreq=250_000_000`, `SPI
+SAMPLING: hp=5 miso_wxpin=%00100111 …`, `5 Tests - Pass: 5, Fail: 0`; run 3 (`…123712`) `:99 IMAGE DIFF: hub $0..$0000_E6E0 against the
+launch snapshot` · `:181 IMAGE DIFF END: 81 runs`; run 1 (`…123155`) `:74 IMAGE DIFF: hub $0..$0000_ED68 …`, no END line. Orphan check:
+`pgrep` finds no run process. Download false-aborts 0 of 14. ⚠ The agent reported "15 reformats … one before each run, plus nothing
+extra" — 14 runs; the count of 15 is unreconciled in its report (every reformat it reported printed `Card reformatted`).
+
+**The `SPI SAMPLING` format.** The line prints the wxpin as 8 binary digits, not the brief's `%x_00111`: **350-PRE `%00000111`** (bit 5 = 0,
+low five bits `00111` → `%0_00111`, pre-edge) and **250-ON `%00100111`** (bit 5 = 1 → `%1_00111`, on-edge). `hp=7` on every 350-PRE run,
+`hp=5` on every 250-ON run. **All 8 arm runs took.** `clkfreq=` matched its arm in all 14 runs. PRE and ON binaries are the same size per
+suite (cogcwd 64_465, stress 65_713).
+
+## 1. The runs (logs `tools/logs/SD_RT_<suite>_tests_261007-<stamp>.log`)
+
+| # | suite / arm | UTC start | stamp | result | `SPI SAMPLING` | `*** INVARIANT:` | IMAGE DIFF | WATCH | other |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | read_write / 350 | 18:28:55Z | 123155 | **no totals** — #10 *Verify bytes read count* | — | 1: `:66 PHANTOM (a command phase with no caller in flight) at t=17_180 ms, consistent sample 695_829` | `:74` header; **END never printed** — output ends mid-diff in `IMGDIFF $0000_6A64 n=0_000_000_…`, then a lone `0` (12:30:52 MDT), silent to `-t` | absent | |
+| 2 | directory / 350 | 18:32:35Z | 123435 | **no totals** — #33 pass, `:240 Directory Tests Complete`, silent | — | 0 | none | absent | |
+| 3 | defrag / 350 | 18:35:11Z | 123712 | **no totals** — #14 pass, silent | — | 2: `:95 COUNTER WENT BACKWARDS … t=11_535 ms, consistent sample 467_552`; `:183 FOREIGN WAKE … at t=~ ms, consistent sample Cog0 *** INVARIANT SAMPLE: phase=F� arg=~ i` (garbled) | `:99` header · **`:181 END: 81 runs`** | absent | `SANITIZED … 5 non-text control byte(s)` |
+| 4 | cogcwd / 350-PRE | 18:37:44Z | 123747 | **`5 Tests - Pass: 5, Fail: 0`** | `hp=7 miso_wxpin=%00000111` | 0 | none | `34_499 consistent samples, tripped=$0000 pins moved P15..P14=%0 idle P15..P14=2` | |
+| 5 | cogcwd / 250-ON | 18:38:20Z | 123823 | **`5 Tests - Pass: 5, Fail: 0`** | `hp=5 miso_wxpin=%00100111` | 0 | none | `26_040, tripped=$0000` | |
+| 6 | stress / 250-ON | 18:38:47Z | 123901 | **`5 Tests - Pass: 5, Fail: 0`** | `hp=5 miso_wxpin=%00100111` | 0 | none | `340_293, tripped=$0000` | |
+| 7 | stress / 350-PRE | 18:39:22Z | 124122 | **no totals** — all 5 tests pass (#5 `mailbox desyncs: 0`), `:78 Concurrent Stress Tests Complete`, silent to `-t` | `hp=7 miso_wxpin=%00000111` | 0 | none | **absent** | |
+| 8 | read_write / 350 | 18:41:48Z | 124448 | **no totals** — #49 pass, `:319 Read/Write Tests Complete`, silent | — | 0 | none | absent | |
+| 9 | directory / 350 | 18:45:11Z | 124533 | **`33 Tests - Pass: 33, Fail: 0`** | — | 2: `:144 IMPOSSIBLE VALUE … t=18_031 ms, consistent sample 731_866`; `:282 FOREIGN WAKE … t=18_031 ms, consistent sample 731_866` | `:150` header (`hub $0..$0000_E0B0`) · **`:281 END: 77 runs`** | `784_593, tripped=$0014 pins moved P15..P14=%0 idle P15..P14=2` | `:149 MAILBOX DESYNC: cmd 30 cog 1 sent seq 71 got echo 1_061_296_254 pb_caller 1` |
+| 10 | defrag / 350 | 18:45:55Z | 124755 | **no totals** — #14 pass, silent | — | 2: `:53 IMPOSSIBLE VALUE … t=9_264 ms, consistent sample 375_734`; `:159 COUNTER WENT BACKWARDS … t=10_742 ms` | `:57` header · **`:141 END: 83 runs`** | absent | |
+| 11 | cogcwd / 350-PRE | 18:48:19Z | 124822 | **`5 Tests - Pass: 5, Fail: 0`** | `hp=7 miso_wxpin=%00000111` | 0 | none | `34_466, tripped=$0000` | |
+| 12 | cogcwd / 250-ON | 18:48:44Z | 124847 | **`5 Tests - Pass: 5, Fail: 0`** | `hp=5 miso_wxpin=%00100111` | 0 | none | `26_029, tripped=$0000` | |
+| 13 | stress / 250-ON | 18:49:09Z | 124923 | **`5 Tests - Pass: 5, Fail: 0`** | `hp=5 miso_wxpin=%00100111` | 0 | none | `340_306, tripped=$0000` | |
+| 14 | stress / 350-PRE | 18:49:45Z | 125145 | **no totals** — all 5 pass, `:78 Concurrent Stress Tests Complete`, silent | `hp=7 miso_wxpin=%00000111` | 0 | none | **absent** | |
+
+No log contains `-> FAIL`, `Sub-FAIL`, `*** WEDGE` or `cog=STOPPED`. Every 350 death EXCEPT run 1 came **after** the suite's last test
+passed (directory, defrag, read_write run 8, stress 350-PRE ×2): the suite's own `… Tests Complete` or last `-> pass` printed, then nothing —
+no WATCH line, no totals, no END_SESSION.
+
+## 2. Tally
+
+| suite / arm | reached totals, Fail 0 | died |
+|---|---|---|
+| read_write / 350 | 0 | 2 (run 1 mid-test #10; run 8 after Complete) |
+| directory / 350 | 1 (run 9, with 2 INVARIANT trips + a MAILBOX DESYNC) | 1 (run 2, after Complete) |
+| defrag / 350 | 0 | 2 (both after #14 passed) |
+| cogcwd / 350-PRE | **2** | 0 |
+| cogcwd / 250-ON | **2** | 0 |
+| stress / 250-ON | **2** | 0 |
+| stress / 350-PRE | 0 | **2** (both after Complete, 5/5 tests passed) |
+
+## 3. Pre-registered readings
+
+| reading | fired? |
+|---|---|
+| a 350 (plain) run prints an IMAGE DIFF | **YES** — runs 1 (cut, no END), 3 (81 runs), 9 (77 runs), 10 (83 runs). For the container |
+| a 350 run dies with NO `*** INVARIANT` trip — no diff taken | **YES** — runs 2, 8 (and stress 350-PRE 7, 14) |
+| 350-PRE clean AND 250-ON dies → sample mode | NO |
+| **350-PRE dies AND 250-ON clean → the clock is the lever** | **stress: YES, 2/2** (but its deaths are after all tests passed) |
+| **both die, or both clean → neither alone** | **cogcwd: YES — both clean, 2/2 each** |
+| `SPI SAMPLING` not the arm's expected pair → arm did not take | **NO** — all 8 match, in an 8-digit print format (§ above) |
+
+## 4. ANOMALIES — recorded, not decoded
+
+1. The 350 deaths moved to the **end** of the suite: in 6 of 8 they come after the last test passed (cf. crossing 69, where 350 runs died
+   at or before mount/early tests). Only run 1 died mid-test.
+2. Run 9 reached `33/0` yet tripped twice at the same `t=18_031 ms, consistent sample 731_866`, with a MAILBOX DESYNC echo `1_061_296_254`.
+3. Run 1's image diff was cut inside an IMGDIFF line by a `0_000_000…` flood.
+4. Run 3's second INVARIANT line is fused with the next line's text (`consistent sample Cog0 *** INVARIANT SAMPLE: phase=F�`).
+
+## ⛔ STATE LEFT BEHIND
+
+- **Board:** powered; cycled for this crossing (≤18:28:00Z 10-07). Last program: run 14 (stress 350-PRE), timed out silent.
+- **Card:** RED Lexar A1 V30 U3 64GB `$3354_9024`, EDGE socket, seated; last written by run 14.
+- **Out of the socket:** Gigastone 8GB `$0001_B9D5`, VIOLET Gigastone `$0000_0F14`.
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh wait … bench` after the flip. The runner agent left nothing running (pgrep-verified).
