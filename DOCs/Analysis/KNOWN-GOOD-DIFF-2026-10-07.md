@@ -45,6 +45,37 @@ commits.
 50), and every later instrument moved the failure rate or the failure point. It does not yet say whether the
 cause is an instrument, a burst-path change, or their interaction.
 
+## 2a · The full classification (option 3) — what runs PER SECTOR in `freeSpace()` today and did not at v1.7.0
+
+From a read-only survey of every driver and harness commit `v1.7.0..HEAD` (~135 driver commits; the ~90 pure
+logic/doc commits classified from titles, every timed-path commit from its diff). `do_freespace` itself is
+unchanged apart from its error code; what changed is everything `readSector` does on each of its ~15,000 calls.
+
+| # | per-sector change | commit | gate | in all failing suites? |
+|---|---|---|---|---|
+| P1 | **Phase marks at `readSector` entry** — `mb_phase_arg`, `mb_phase` writes + `mb_phase_marks++` RMW, on every call incl. cache hits (`:11978-11980`) | `6cc9a61` 09-23 | `SD_INCLUDE_MAILBOX_CHECK` | **yes** — read_write, directory, defrag, stress, cogcwd, multicog all export it |
+| P2 | **Read phase pad `hp` → `hp+5`** (`effectiveAlignDelay`, a Spin2 call before every burst) | `a1d8b08` 08-19 | default | yes |
+| P3 | **`WAITXFI` → `POLLXFI` loop** with `XSTOP` teardown; `xfi_late := 0` Spin2 statement before `ORG` | `6ec5949` 09-04 | default | yes |
+| P4 | **Bounded receive in `sp_transfer_8/_32`** (`TESTP`/`DJNZ` loop, `RX_EXPIRED`) on every byte | `a9647a9` 09-05, `4bead7f` 09-13 | default | yes |
+| P5 | **MOSI out of smart mode and rebuilt around every burst** — `pinclear`/`pinh` before, `pinfloat`/`WRPIN`/`WXPIN`/`pinh` after (`:12156-12157`, `:12234-12237`) | `6fd3172` 10-04 | default | yes |
+| P6 | CMD17's R1 checked (`R1_FATAL_MASK`, `R1_CRC_ERROR` branches) | C2 family | default | yes |
+| P7 | Per-command CRC-7 computed by a `calcCommandCRC` inline-PASM block | `0f0696f` 08-29 | default | yes |
+| P8 | Card CRC enforcement on (CMD59 at init) | `b45c340` 10-05 | default | yes |
+| P9 | `diag_rx_calls++` per byte, `diag_cmd_*`, `diag_crc_*` | 09-04/05 | `DEBUG`/`HEALTH` | directory, defrag; **not read_write** |
+| P10 | `test_read_call_count++` and hook checks | 08-29..31 | `TEST_HOOKS` | directory, defrag; **not read_write** |
+
+And on the other side: v1.7.0 wrote 13 `diag_*` longs INSIDE the burst window, ungated; `16a5248` moved them out
+and behind `DEBUG`. Coordination calls (`COGATN`/`WAITATN`/`LOCK*`/`COGSTOP`/`cogspin`) are one-for-one the same in
+the driver; what changed around them is the `MAILBOX_CHECK` stamping (`548cf0e`, `dca12da`). The harness changed
+shape entirely at `eee9d93` (08-30): suites moved off cog 0 onto a launched cog, and cog 0 became the observer —
+since `d89d78c` (10-06) a continuous poll with no sleep.
+
+**What this narrows.** read_write dies without P9 and P10, so they are not necessary. Everything that runs per
+sector in EVERY dying suite is P1-P8 plus the observer shape. The bisect, if crossing 72 implicates the driver,
+walks P1-P8 — P1 first, because it is the only per-sector change that is an INSTRUMENT, it arrived the day the
+silent-observer death first appeared (crossing 50), and `-D SD_NO_PHASE_WRITES` / `-D NO_PHASE_INSTRUMENT` already
+exist to remove it.
+
 ## 3 · The next discriminator — the known-good swap
 
 `src/regression-tests/micro_sd_fat32_fs_v170.spin2` is the v1.7.0 driver **verbatim** (md5
