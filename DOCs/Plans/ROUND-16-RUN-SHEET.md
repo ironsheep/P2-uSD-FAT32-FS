@@ -400,10 +400,90 @@ run observed is in `SOCKET-SHMOO-RUN-NOTES.md`.
 | — | BENCH RUN ORDER — 2026-10-07, CROSSING 69 (at `f9a5b1f`, driver `05f0e66`). SPENT — RAN as session 154 (`1310880`). **350 MHz 12 of 12 died silent; 250 MHz 12 of 12 reached totals, Fail 0**; `clkfreq` matched every arm. Stephen: the clock is the lever, not the cause. **Confounded** — the arms also differ in MISO sample mode (on-edge at hp=7, pre-edge at hp=5). Ledger "C8" and its 2026-10-07 reading. |
 | — | BENCH RUN ORDER — 2026-10-07, CROSSING 70 (at `cb5423a`, `faef77f`). SPENT — RAN as session 154 (`17e8b63`). **Sample mode is not the lever**: 250-ON clean 4/4, 350-PRE cogcwd clean 2/2 / stress died 2/2. Image diffs: no illegitimate code write. **Cog 0 dies silently during `freeSpace()`'s FAT scan**; the suites only look dead at their end. Ledger "Crossing 70". |
 | — | BENCH RUN ORDER — 2026-10-07, CROSSING 71 (at `b7f07e2`). **SUPERSEDED — NEVER FLIPPED, NEVER RAN.** Stephen held the inward line of reasoning: anchor on the last known-good state. Replaced by crossing 72, the known-good swap (`811d33d`, `DOCs/Analysis/KNOWN-GOOD-DIFF-2026-10-07.md`). Its second witness stays in the harness. |
+| — | BENCH RUN ORDER — 2026-10-07, CROSSING 72 (at `6572475`, src `811d33d`). SPENT — RAN as session 154 (`71370b3`), 9 of 12. **V170 never mounted (4/4) — the swap measured nothing**; TODAY lost cog 0 three times (`OBSERVER DOWN`: STOPPED ×1, hung ×2); one +1 written into framework bytecode; cog 0's stack shows a ~32-deep call chain. The card then would not initialise (3 × `FORMAT FAILED`); runs 10-12 not run. `DOCs/Analysis/KNOWN-GOOD-DIFF-2026-10-07.md` §2d. |
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-10-07, CROSSING 72. *** THIS IS THE ORDER ***
+# ⭐ BENCH RUN ORDER — 2026-10-07, CROSSING 73. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#208», «#205» — the known-good swap again, now able to say why v1.7.0 fails to mount, and with
+every cog's top method guarded.
+
+**ROOT CAUSE:** DOCs/Analysis/KNOWN-GOOD-DIFF-2026-10-07.md §2c-§2d — not named. Leading theory: the dying cog
+returns through a corrupted stack frame.
+
+**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print **`0f6f7f8`**;
+`git log --oneline -1 -- src/micro_sd_fat32_fs.spin2` must print **`0f6f7f8`** (the driver gained only the
+worker's top guard). Anything else: stop, hand back.
+
+**BUILD:** as crossing 72 — **TODAY** (no `-D`) and **V170** (`-D SD_TEST_KNOWN_GOOD`), 350 MHz.
+
+**NEW LINES, all EXPECTED when they fire, none a garbling:**
+- V170: `* KNOWN-GOOD ARM: v1.7.0 mount() returned <n>` — copy `<n>` into the hand-back.
+- `*** WORKER COG n LEFT fs_worker() …`, `*** cog 0 (the observer) LEFT ITS TOP METHOD …`, `*** SUITE COG n STOPPED
+  without finishing …` — a cog fell out of its top method; it now parks instead of stopping. Copy verbatim.
+- `IMGDIFF` lines now carry four `new=` longs.
+
+**CARD: RED Lexar A1 V30 U3 64GB `$3354_9024`** — seated; no reseat. **It would not initialise after crossing 72's run
+9 and has not been power-cycled since.** Format authority: Stephen 2026-09-12 and 2026-09-23 01:11Z.
+
+⚠ **Ask Stephen for a power cycle first — REQUIRED, not optional this time.** Then run 1's reformat must print
+`Card reformatted`; if it prints `FORMAT FAILED`, stop and hand back.
+
+⭐ **BOARD TIME: about 25 minutes** — 8 runs, each after a checked reformat.
+
+⛔ **Every command is one bare allowlisted call**: `--reformat-only` (checked `Card reformatted`) before **every**
+run, then `run_test.sh …/<suite>.spin2 [-D SD_TEST_KNOWN_GOOD] -t N`. Never chain, never parallel, no re-runs.
+⛔ Do not stop at a test failure. **Do stop** if two reformats in a row print `FORMAT FAILED` — hand back.
+
+## THE RUNS — alternating arms
+
+| # | suite | arm | `-t` |
+|---|---|---|---|
+| 1 | `SD_RT_read_write_tests` | V170 | 180 |
+| 2 | `SD_RT_read_write_tests` | TODAY | 180 |
+| 3 | `SD_RT_directory_tests` | TODAY | 120 |
+| 4 | `SD_RT_directory_tests` | V170 | 120 |
+| 5 | `SD_RT_defrag_tests` | V170 | 120 |
+| 6 | `SD_RT_defrag_tests` | TODAY | 120 |
+| 7 | `SD_RT_read_write_tests` | V170 | 180 |
+| 8 | `SD_RT_read_write_tests` | TODAY | 180 |
+
+## Pre-registered readings — the container decides from these, the bench copies them
+
+| reading | means |
+|---|---|
+| V170 `mount() returned` non-zero again | the old driver cannot mount on this rig as it stands — the status code names why; the swap waits on that |
+| V170 mounts and reaches totals with cog 0 alive where TODAY loses cog 0 | the driver diff since v1.7.0 is implicated — bisect it (`KNOWN-GOOD-DIFF` §2a, P1 first) |
+| V170 mounts and loses cog 0 the same way | the harness/observer is implicated, not the driver diff |
+| any `LEFT … TOP METHOD` / `LEFT fs_worker()` / `SUITE COG … STOPPED without finishing` line | a cog fell out of its top method — the theory's mechanism caught directly; the container decodes the frames from the diff |
+
+## The seven attributes
+
+**purpose** the known-good swap, readable this time · **hardware risk** formatting the Lexar (authorised); the card
+already failed to initialise once this session · **who can observe** the bench agent; Stephen for the cycle · **runs
+that carry state** none · **run length** ~25 min · **repeatability** read_write ×2 per arm, the others ×1 ·
+**variant matrix** one SHA, two arms, alternating.
+
+## Read into the hand-back
+
+One row per run: order · suite · arm · UTC start · the V170 `mount() returned` value · totals or die point · every
+`OBSERVER DOWN` / `LEFT` / `STOPPED without finishing` line verbatim · `IMAGE DIFF END` count · log name. Versions once.
+
+## THE HAND-BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+Stop anything you start in the background before reporting. If the SHA gate fails at pickup, hand back without running.
+
+---
+
+# BENCH RUN ORDER — 2026-10-07, CROSSING 72. SPENT — see the status table.
 
 **PLAN ITEM:** «#208», «#205» — the known-good swap. Stephen 2026-10-07: *"This driver was rock stable … This
 effort has somehow resulted in causing this problem"*; approved the swap first.
