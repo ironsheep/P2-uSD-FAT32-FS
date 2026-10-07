@@ -402,10 +402,11 @@ run observed is in `SOCKET-SHMOO-RUN-NOTES.md`.
 | — | BENCH RUN ORDER — 2026-10-07, CROSSING 71 (at `b7f07e2`). **SUPERSEDED — NEVER FLIPPED, NEVER RAN.** Stephen held the inward line of reasoning: anchor on the last known-good state. Replaced by crossing 72, the known-good swap (`811d33d`, `DOCs/Analysis/KNOWN-GOOD-DIFF-2026-10-07.md`). Its second witness stays in the harness. |
 | — | BENCH RUN ORDER — 2026-10-07, CROSSING 72 (at `6572475`, src `811d33d`). SPENT — RAN as session 154 (`71370b3`), 9 of 12. **V170 never mounted (4/4) — the swap measured nothing**; TODAY lost cog 0 three times (`OBSERVER DOWN`: STOPPED ×1, hung ×2); one +1 written into framework bytecode; cog 0's stack shows a ~32-deep call chain. The card then would not initialise (3 × `FORMAT FAILED`); runs 10-12 not run. `DOCs/Analysis/KNOWN-GOOD-DIFF-2026-10-07.md` §2d. |
 | — | BENCH RUN ORDER — 2026-10-07, CROSSING 73 (at `eb57348`, src `0f6f7f8`). SPENT — RAN as session 154 (`096ced2`), 8 of 8; card recovered after the cycle. **V170 `mount()` -7 in 4/4: v1.7.0 cannot read the MBR on the Lexar** (init succeeds; v1.7.0 was never certified on this card and predates the `+5` read pad) — the swap is invalid on this card. TODAY 0/4 totals; no top-method guard fired. **No further crossing is authored: per Stephen's 2026-10-07 ruling the bench next runs as ONE proof crossing after the ledger closes.** `KNOWN-GOOD-DIFF` §2e. |
+| — | BENCH RUN ORDER — 2026-10-07, CROSSING 74 (at `c5592fb`, src `0f6f7f8`). SPENT — RAN as session 154 (`697ec9c`), 8 of 8, Gigastone 8GB `$0001_B9D5` (identify verified; a PropPlug drop-out fixed by reseat). **V170 `mount()` -7 in 4/4 on the card v1.7.0 was certified on (574/574, 08-12)** — the environment changed since certification; the rig's capture fixtures (V2 mirror harness on P58-P61) named as candidate R7. TODAY 0/4 totals; no guard fired. `UNIFIED-SYMPTOM-CAUSE-MAP` S27. |
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-10-07, CROSSING 74. *** THIS IS THE ORDER ***
+# BENCH RUN ORDER — 2026-10-07, CROSSING 74. SPENT — see the status table.
 
 **PLAN ITEM:** «#208», «#205» — the known-good swap on a card the known-good lineage was good on. Stephen
 2026-10-07: *"I don't mind running against a card that it can be run on"* — after crossing 73 showed v1.7.0
