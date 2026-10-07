@@ -122,6 +122,32 @@ own right, and from 10-06 the silent-suite count mixes two different deaths.
 has to be re-read for "did cog 0 keep ticking". (2) S4 is a detector's output, not evidence of a new fault. (3) The one
 mechanism that could create S2 by itself — the worker's `checkStack` lockup — is excluded by a search of every log.
 
+## 2c · How a cog can stop at all (Stephen, 2026-10-07: *"do you have a theory about why any of our cogs are
+stopping? they shouldn't..."*)
+
+From the v55 interpreter source, a Spin2 cog stops by exactly three routes:
+
+| route | where | in our code |
+|---|---|---|
+| its top method RETURNS | `task_return_` → `cogid`/`cogstop` (`Spin2_interpreter.spin2:2985-2990`) | normal only for the suite cog and test workers at their end; `fs_worker` is an endless `repeat`; cog 0's `go()` returns only after printing totals |
+| an untrapped `ABORT` unwinds to the top | `aborth` (`:1471-1477`) → the same `task_return` | **no `ABORT` anywhere** in `src/` (grep) |
+| someone executes `COGSTOP` with its id | — | `stop()` (`COGSTOP(cog_id)`, guarded) and the observer's timeout `cogstop(suiteCog)`; neither names cog 0 |
+
+(v55 also has in-cog TASKs — `TASKSTOP`/`task_return` per task — which no code of ours uses.)
+
+So every stop we have seen — the worker (S1), cog 0 (crossing 70), cogs reloaded in storms (S3) — means **that cog
+executed bytecode other than what we compiled**: a return reached through a corrupted frame, or garbage taken as
+a return/abort/stop. Crossing 69's read_write trip is direct evidence of the frame form: cog 0 received its own
+frame-header words (`$1888` = the top object's base, `$EC74` = an address in its own stack) as method arguments.
+
+**Code is not being overwritten** — four image diffs show no illegitimate write into bytecode, and the three
+in-code scratch literals the driver writes are written strictly in bounds (`"FILENAMETXT"` 12 B incl. NUL, written
+to byte 11; `"FILENAME.TXT"` 13 B, to byte 11; `"filename.txt"` 13 B, to byte 12 — `idx` ≤ 9). **What remains is
+the STACK of the dying cog** — the one region the diff did not cover until `b9bd19f` (cog 0's live frames sit above
+the snapshot point). Leading theory, not yet evidenced by a capture: a write lands in the dying cog's stack frames
+(return linkage or `dbase`/`pbase`), and the cog later returns through it. The writer is still unnamed; the
+second witness's diff of cog 0's stack is the first instrument that can show the overwritten frame and its bytes.
+
 ## 3 · The next discriminator — the known-good swap
 
 `src/regression-tests/micro_sd_fat32_fs_v170.spin2` is the v1.7.0 driver **verbatim** (md5
