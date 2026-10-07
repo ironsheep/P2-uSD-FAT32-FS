@@ -403,10 +403,73 @@ run observed is in `SOCKET-SHMOO-RUN-NOTES.md`.
 | — | BENCH RUN ORDER — 2026-10-07, CROSSING 72 (at `6572475`, src `811d33d`). SPENT — RAN as session 154 (`71370b3`), 9 of 12. **V170 never mounted (4/4) — the swap measured nothing**; TODAY lost cog 0 three times (`OBSERVER DOWN`: STOPPED ×1, hung ×2); one +1 written into framework bytecode; cog 0's stack shows a ~32-deep call chain. The card then would not initialise (3 × `FORMAT FAILED`); runs 10-12 not run. `DOCs/Analysis/KNOWN-GOOD-DIFF-2026-10-07.md` §2d. |
 | — | BENCH RUN ORDER — 2026-10-07, CROSSING 73 (at `eb57348`, src `0f6f7f8`). SPENT — RAN as session 154 (`096ced2`), 8 of 8; card recovered after the cycle. **V170 `mount()` -7 in 4/4: v1.7.0 cannot read the MBR on the Lexar** (init succeeds; v1.7.0 was never certified on this card and predates the `+5` read pad) — the swap is invalid on this card. TODAY 0/4 totals; no top-method guard fired. **No further crossing is authored: per Stephen's 2026-10-07 ruling the bench next runs as ONE proof crossing after the ledger closes.** `KNOWN-GOOD-DIFF` §2e. |
 | — | BENCH RUN ORDER — 2026-10-07, CROSSING 74 (at `c5592fb`, src `0f6f7f8`). SPENT — RAN as session 154 (`697ec9c`), 8 of 8, Gigastone 8GB `$0001_B9D5` (identify verified; a PropPlug drop-out fixed by reseat). **V170 `mount()` -7 in 4/4 on the card v1.7.0 was certified on (574/574, 08-12)** — the environment changed since certification; the rig's capture fixtures (V2 mirror harness on P58-P61) named as candidate R7. TODAY 0/4 totals; no guard fired. `UNIFIED-SYMPTOM-CAUSE-MAP` S27. |
+| — | BENCH RUN ORDER — 2026-10-07, CROSSING 75 (at `a3659fc`, src `0f6f7f8`, wires OFF). SPENT — RAN as session 154 (`44e8568`), 8 of 8. **R7 confirmed: v1.7.0 mounts 4/4 with the capture wires off** (-7 with them on). **v1.7.0 also loses cog 0** (OBSERVER DOWN ×3), 0/8 totals → R1's trigger is not the driver diff. First guard line: `cog 0 (the observer) LEFT ITS TOP METHOD`. `UNIFIED-SYMPTOM-CAUSE-MAP` §2a. |
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-10-07, CROSSING 75. *** THIS IS THE ORDER ***
+# ⭐ BENCH RUN ORDER — 2026-10-07, CROSSING 76. *** THIS IS THE ORDER (flip only on Stephen's go) ***
+
+**PLAN ITEM:** «#208», «#205» — the FULL known-good tree. Crossing 75: with the wires off v1.7.0 mounts, and
+**v1.7.0 still loses cog 0** under today's harness — so R1's trigger is in what both arms shared: today's harness /
+observer, the debugger configuration, the toolchain, or the rig. This crossing removes the harness too.
+
+**ROOT CAUSE:** `UNIFIED-SYMPTOM-CAUSE-MAP-2026-10-07.md` §2a — R1's trigger, candidate set {harness/observer,
+toolchain, rig}. Readings below name which.
+
+**ARMS:**
+- **FULL-V170** — the whole v1.7.0 tree: its driver, its suites (tests run ON cog 0, no observer, no continuous
+  poll) and its framework, built by its own `run_test.sh` with today's pnut-ts. Gitignored, so gated by md5:
+  `md5 -q ../.claude/v170-full/src/micro_sd_fat32_fs.spin2` must print **`6cfbc8c48a856ebd2f6bb24de30b7f82`**
+  (= `git show v1.7.0:src/micro_sd_fat32_fs.spin2`). Container verified: read_write, directory and defrag compile
+  (54,443 / 48,922 / 48,692 bytes).
+  **Run it from its own tree:** `cd ../.claude/v170-full/tools && ./run_test.sh ../src/regression-tests/<suite>.spin2
+  -t N` — its log lands in `.claude/v170-full/tools/logs/`.
+- **TODAY** — the ordinary build, from `tools/`, as crossings 73-75. SHA: `git log --oneline -1 -- src/
+  diagnostic-tests/` must print **`0f6f7f8`**.
+
+**RIG:** wires OFF, as crossing 75 (P61→P57 jumper `unknown:`, do not ask). **CARD:** Gigastone 8GB `$0001_B9D5`,
+seated. Reformat before every run with the MAIN tree's `tools/run_regression.sh --reformat-only`.
+
+⚠ **Ask Stephen for a power cycle first.** ⭐ **BOARD TIME: about 20 minutes** — 6 runs.
+
+⛔ One bare call per command. Never chain, never parallel, no re-runs. Do not stop at a test failure; stop and
+hand back if two reformats in a row print `FORMAT FAILED`.
+
+## THE RUNS
+
+| # | suite | arm | `-t` |
+|---|---|---|---|
+| 1 | `SD_RT_read_write_tests` | FULL-V170 | 180 |
+| 2 | `SD_RT_read_write_tests` | TODAY | 180 |
+| 3 | `SD_RT_directory_tests` | FULL-V170 | 120 |
+| 4 | `SD_RT_defrag_tests` | FULL-V170 | 120 |
+| 5 | `SD_RT_read_write_tests` | FULL-V170 | 180 |
+| 6 | `SD_RT_read_write_tests` | TODAY | 180 |
+
+## Pre-registered readings
+
+| reading | means |
+|---|---|
+| FULL-V170 reaches totals in every run (END_SESSION, `Tests - Pass`) where TODAY does not | **the harness/observer since 08-30 is R1's trigger** — H1/H2/H3, not the driver, not the toolchain, not the rig |
+| FULL-V170 dies too (no totals, silent, garbled) | **the toolchain or the rig** — neither the driver diff nor today's harness; next: the unknown jumper and the compiler |
+| FULL-V170 reaches totals with individual test FAILs | record them; failures are not deaths — the reading is totals vs silence |
+
+## Read into the hand-back
+
+The md5 gate result. One row per run: order · suite · arm · UTC start · totals or die point · log path. Versions once.
+
+## THE HAND-BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+---
+
+# BENCH RUN ORDER — 2026-10-07, CROSSING 75. SPENT — see the status table.
 
 **PLAN ITEM:** «#208», «#205» — the NO-WIRES run. Crossing 74: v1.7.0 could not read sector 0 on the card it was
 certified on (Gigastone 8GB, 574/574 at 350 MHz, 2026-08-12), so the environment changed since certification.
