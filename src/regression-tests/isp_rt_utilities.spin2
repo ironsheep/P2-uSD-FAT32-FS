@@ -150,6 +150,16 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
   invPinSeen        LONG    0            ' OR of every P15..P14 bit that has left its idle level
   invPinBase        LONG    -1           ' P15..P14 at the first sample -- the adapter's idle levels; -1 = not yet read
 
+  ' *** IMAGE DIFF -- WHO WROTE WHERE (symptom ledger, crossing 69 reading). *** The 350 MHz deaths
+  ' showed this file's own DAT overwritten (watchedMailbox read back as $137) and cog 0 reading
+  ' call-frame words as its arguments. Neither says WHO wrote. The bytes do: the observer copies
+  ' the whole program image to SHADOW_BASE before the suite runs, and at the FIRST trip prints
+  ' every run of longs that differs. Offline, the map sorts each run into code (never written --
+  ' any run there is the finding), DAT variables and stacks; the old/new values fingerprint the
+  ' writer (sector bytes, frame words, a pointer). Read-only against the image; prints once.
+  shadowLongs       LONG    0            ' longs copied from hub $0 at launch; 0 = no snapshot taken
+  shadowDumped      LONG    0            ' non-zero once the diff has been printed
+
 DAT { card profile cache - populated by cacheCardProfile() }
 
 ' Also class state: one card is under test at a time, and the profile describes THAT card.
@@ -1033,6 +1043,7 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak 
 
   started := getms()
   nextTick := PROGRESS_MS
+  takeImageShadow(@started)                             ' everything below this frame: the image, its VAR, cog 0's base
 
   ' A reading BEFORE the first tick. Without it the earliest sample is PROGRESS_MS in,
   ' and for a suite that saturates its stack early -- which is what 2026-09-01 did -- the
@@ -1327,6 +1338,13 @@ CON ' ---- Mailbox invariant watch ----
   ' build, so the offset is fixed. Used ONLY to print the snapshot, never to decide a trip.
   MB_PB_CMD_INDEX    = -18
 
+  ' The image diff's copy lives in free hub well above every suite image (the largest is under
+  ' 80 KB) and well below the debugger's protected top 16 KB. Cog 0's own stack starts at the
+  ' image end and grows only a few hundred longs, so nothing of ours reaches here.
+  SHADOW_BASE        = $4_0000
+  SHADOW_MAX_LONGS   = $3_0000 >> 2   ' copy no more than 192 KB, so the copy stays below $7_0000
+  SHADOW_MAX_RUNS    = 400            ' bound the printout; a flood says as much as its first 400 runs
+
 PRI checkMailboxInvariants(tMs) | ph1, arg, mk1, cog, cmd, seq, ph2, mk2, wakes, atn, pCogId, workerCog
 ' One consistent sample of the driver's published mailbox state, checked against rules the
 ' protocol itself guarantees. Called continuously by observeSuiteCog() between ticks.
@@ -1430,7 +1448,38 @@ PRI tripInvariant(bit, pName, tMs, ph, arg, cog, cmd, seq) | pBlock
   debug("  *** INVARIANT SAMPLE: phase=", zstr_(phaseName(ph)), " arg=", sdec_(arg), " inflight cog=", sdec_(cog), " cmd=", sdec_(cmd), " seq=", sdec_(seq), " worker cog=", zstr_(workerCogState()))
   debug("  *** INVARIANT PB: cmd=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX]), " status=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 1]), " caller=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 2]), " p0=", uhex_long_(LONG[pBlock][MB_PB_CMD_INDEX + 3]), " p1=", uhex_long_(LONG[pBlock][MB_PB_CMD_INDEX + 4]), " p2=", uhex_long_(LONG[pBlock][MB_PB_CMD_INDEX + 5]), " p3=", uhex_long_(LONG[pBlock][MB_PB_CMD_INDEX + 6]), " d0=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 7]))
   debug("  *** INVARIANT MB: seq=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 9]), " echo=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 10]), " next=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 11]), " workerSeq=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 12]), " mismatches=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 13]), " marks=", sdec_(LONG[pBlock][5]), " atnSent=", sdec_(LONG[pBlock][9]), " wakes=", sdec_(LONG[pBlock][10]), " doneMs=", sdec_(LONG[pBlock][11]))
+  dumpImageDiff()
 #endif
+
+PRI takeImageShadow(pEnd)
+' Copy hub $0 up to pEnd -- the whole program image, its VAR blocks and the base of cog 0's stack --
+' to SHADOW_BASE, so the first trip can say which longs changed since. Called once, at launch.
+
+  shadowLongs := (pEnd >> 2) <# SHADOW_MAX_LONGS
+  longmove(SHADOW_BASE, 0, shadowLongs)
+
+PRI dumpImageDiff() | idx, runStart, runCount
+' Print every run of longs that differs from the launch snapshot, once. Each line gives the run's
+' hub address and length in longs and its first two longs before and after. Most runs are data the
+' suite legitimately wrote; the map tells them apart offline (census-2026-10-05/imagediff.py).
+
+  if shadowLongs == 0 or shadowDumped
+    return
+  shadowDumped := 1
+  debug("  *** IMAGE DIFF: hub $0..", uhex_long_(shadowLongs << 2), " against the launch snapshot")
+  runStart := -1
+  runCount := 0
+  repeat idx from 0 to shadowLongs
+    if idx < shadowLongs and LONG[0][idx] <> LONG[SHADOW_BASE][idx]
+      if runStart < 0
+        runStart := idx
+    elseif runStart >= 0
+      debug("  IMGDIFF ", uhex_long_(runStart << 2), " n=", udec_(idx - runStart), " old=", uhex_long_(LONG[SHADOW_BASE][runStart]), " ", uhex_long_(LONG[SHADOW_BASE][runStart + 1]), " new=", uhex_long_(LONG[0][runStart]), " ", uhex_long_(LONG[0][runStart + 1]))
+      runStart := -1
+      if ++runCount >= SHADOW_MAX_RUNS
+        debug("  *** IMAGE DIFF: TRUNCATED at ", udec_(SHADOW_MAX_RUNS), " runs")
+        quit
+  debug("  *** IMAGE DIFF END: ", udec_(runCount), " runs")
 
 PRI checkForeignPins(tMs) | pins, moved
 ' P14/P15 must keep the levels they had when the program started: nothing we wrote addresses them
@@ -1462,6 +1511,7 @@ PRI tripPins(bit, pName, tMs, pins)
   if watchedMailbox <> 0
     debug("  *** INVARIANT PIN CONTEXT: worker phase=", zstr_(phaseName(LONG[watchedMailbox][3])), " arg=", sdec_(LONG[watchedMailbox][4]), " inflight cog=", sdec_(LONG[watchedMailbox][0]), " cmd=", sdec_(LONG[watchedMailbox][1]), " seq=", sdec_(LONG[watchedMailbox][2]), " worker cog=", zstr_(workerCogState()))
 #endif
+  dumpImageDiff()
 
 PRI reportInvariantWatch()
 ' One closing line, so a run with NO trip still proves the watch was alive and sampling --

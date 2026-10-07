@@ -311,6 +311,37 @@ SCK is a separate smart pin emitting its own transitions, and nothing waits for 
 that reaches a freshly rebuilt shifter is the half-byte misframe that commit was written to prevent. An
 inventory of every unsynchronised hardware handoff is running.
 
+**⚠ Crossing 69 is CONFOUNDED (inventory, verified here).** The two arms differ in more than the clock: the
+driver CHOOSES its MISO sample mode from the half-period — `half_period <= PRE_EDGE_HP_THRESH` (`= 5`, `:690`;
+`applySPISpeed` `:10790-10805`) gives pre-edge `%0_00111` at hp=5 (250 MHz) and on-edge `%1_00111` at hp=7
+(350 MHz) — and the read phase pad is `hp + 5` sysclks (`effectiveAlignDelay` `:15261-15269`: 12 vs 10).
+So "350 dies, 250 lives" is equally "on-edge dies, pre-edge lives". The INSTRUMENT-tier
+`debugSetSampleMode()` (`:4897`) can separate them in the two suites that export `SD_INCLUDE_ALL` (cogcwd,
+stress).
+
+**⭐ What the 350 MHz deaths actually show — read 2026-10-07 against maps built from `258e0f2`.**
+- **They die EARLY and in the same place.** 10 of 12 first trip between 229 ms and 3 s — at or just after
+  mount; read_write both times during the SECOND command (cmd 15, `read-fat`, 240 / 279 ms).
+- **The runtime hub base of every top object is `$1888`** (suite cog `PTRA` minus the map's `SUITE_STACK`
+  offset: read_write `$2DB2 − $152A`, directory `$1BD5 − $34D`). Cog 0's stack starts exactly at image end.
+- **Directory (`221159`): the observer's own DAT long `watchedMailbox` held `$137` at the trip.** Every
+  garbage value in its PB and MB lines is, long for long, the image's low-hub words at `$EF..$11F` — the
+  read went through `$137 + 4·index`. `watchedMailbox` has ONE writer (`registerMailboxWatch`, at launch).
+  **A long in `isp_rt_utilities`' DAT was overwritten.**
+- **Read_write (`220122`, `214118`): both runs print `t=6_280 ms` — `$1888`, the top object's base — and
+  `arg=$EC74`, an address inside cog 0's own stack.** Those are Spin2 call-frame header words arriving as
+  arguments: cog 0 read its parameters from the wrong place in its frame, identically in two runs. And its
+  first trip contradicts itself — `api_lock` tested out of 0..14, then re-read as 0 for the printout.
+  **Cog 0 was executing something other than what was compiled, or reading its frame through a wrong base.**
+- Both sit in the top ~5 KB of the image (`isp_rt_utilities` DAT + code, `isp_stack_check`, VAR) and cog
+  0's stack directly above it. Cog 0 runs only framework code.
+
+**So the question is WHO WROTE THERE, and reasoning has not named it. The bytes can:** the observer now
+snapshots hub `$0`..image end at launch and, at its FIRST trip, prints every run that differs
+(`dumpImageDiff`, `isp_rt_utilities.spin2`); `census-2026-10-05/imagediff.py <log> <map>` sorts each run
+into CODE (never legitimately written — any run there is the finding), low hub, VAR, DAT, and the stack
+above the image, with old/new longs to fingerprint the writer (sector bytes, frame words, a pointer).
+
 ## S20 — the third socket's two LEDs light during some tests (Stephen, 2026-10-06)
 
 **Observed by Stephen:** the adapter on P8-P15 has two blue LEDs; in some tests BOTH light, never one. **The
