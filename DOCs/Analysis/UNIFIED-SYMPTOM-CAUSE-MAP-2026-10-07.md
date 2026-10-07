@@ -68,6 +68,36 @@ Relation key: **CREATES** can produce a symptom by itself · **RESHAPES** change
 | **S27** | **v1.7.0 cannot read sector 0 — on the Lexar (c73) AND on the Gigastone 8GB `$0001_B9D5` (c74), the card v1.7.0 was CERTIFIED on: 574/574 at 350 MHz, 2026-08-12** (`archive/2026-08-13-v1.7.0-Closeout.md:27`) | c72-74 | **"never certified on this card" is REFUTED by c74.** The certified build fails on its own certification card, so the ENVIRONMENT changed: **R7 (rig)** — `rig-state` [fixtures]: the **V2 mirror harness FITTED, P58→P50 P59→P51 P60→P52 P61→P53** (asserted 09-03, after certification; never continuity-tested) and a 100 Ω jumper P61→P57 — wire on every SD line moves edge timing and so the read sampling band, exactly where v1.7.0's `+0` and today's `+5` differ (B1); or the toolchain (pnut-ts then vs v1.55.8 — no 08-12 binary hash to compare); or the harness (mount from a launched cog under the observer) | init succeeds; -7 is `readSector(0)` | **OPEN — the swap cannot be read until it closes** | the certified rig: fixtures off, v1.7.0 on the 8GB |
 | **R7?** | **the rig's capture fixtures on the SD lines** (new cause candidate, 2026-10-07) | fitted after 08-12 | MISO/SCK timing is what B1 (+5 pad), S24 (350 vs 250) and S27 all turn on | — | CANDIDATE | as S27 |
 
+## 2a · Crossing 75 (hand-back `44e8568`, the NO-WIRES run) — read 2026-10-07
+
+**S27 / R7 CONFIRMED.** With the capture wires removed (Stephen: *"4 sd socket 100ohm wires"*; the P61→P57 jumper
+stays `unknown:`), **v1.7.0 `mount()` returned 0 in 4 of 4** — it returned -7 in 4 of 4 with them on (c74), same
+card, same builds, same order. The fixtures shifted the SD bus timing enough to move v1.7.0's `+0` read pad out of
+its passing band. **Every bench result since the fixtures were fitted (asserted 09-03) was measured on a bus
+electrically different from the certified one** — including the `+5` read-pad characterization's later
+corroborations, the 350/250 split (S24), and every gate-1 run.
+
+**⭐ R1's trigger is NOT the driver diff.** With the wires off **v1.7.0 also loses cog 0**: OBSERVER DOWN in 3 of 4
+V170 runs, 0 of 8 runs reach totals in either arm. Pre-registered reading: *"V170 mounts and loses cog 0 the same
+way → the harness/observer is in R1's trigger, not the driver diff."* **P1-P8 (the per-sector driver changes) are
+out of the trigger** — they are absent from the V170 build and the death persists. What both arms share: today's
+harness and observer (H1, H2, H3), the debugger configuration (D0), the toolchain (pnut-ts v1.55.8), and the rig
+(P61→P57 jumper `unknown:`).
+
+**Further evidence, both arms:**
+- **The cog-0 guard fired** — defrag TODAY `170633:33`, 4 s in: `cog 0 (the observer) LEFT ITS TOP METHOD --
+  unexpected return or abort` → R1's return/abort route caught on the dying cog; parked, then OBSERVER DOWN.
+- **The V170 arm's static mailbox stand-in was overwritten** — read_write V170 `171001:81` `IMPOSSIBLE VALUE …
+  seq=-536_813_031`, from `kg_watch`, a DAT block in the TOP object that nothing writes after launch → R1's writer
+  is active with the v1.7.0 driver too.
+- **S20 caught with V170** — directory V170 `170130:40` `P15..P14=%1 idle was %10`: BOTH pins left their idle levels.
+- V170 read_write #34 FAIL (`read first 512` → `-1`) — not yet read (API change since v1.7.0, or a real failure).
+
+**Where this points.** The trigger is in what both arms share. The decisive discriminator is the FULL v1.7.0 tree —
+driver AND its suites AND its framework (suites on cog 0, no observer, no continuous poll) — built with today's
+compiler on the no-wires rig: clean → the harness/observer since 08-30 is the trigger; dies → the toolchain or the
+rig (the unknown jumper) is.
+
 ## 3 · What the full picture says
 
 **Ratio.** 27 rows; 2 EXPLAINED (S19, S27), 3 constraints (S18, S24, S25), 5 unread (S13, S15, S16, S26, and
