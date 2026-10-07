@@ -76,6 +76,37 @@ walks P1-P8 — P1 first, because it is the only per-sector change that is an IN
 silent-observer death first appeared (crossing 50), and `-D SD_NO_PHASE_WRITES` / `-D NO_PHASE_INSTRUMENT` already
 exist to remove it.
 
+## 2b · Mechanism × symptom audit (Stephen, 2026-10-07: *"Is it possible that any of these new mechanisms contribute
+to some of those symptoms?"*)
+
+Each new mechanism read against the ledger's families (`SYMPTOM-LEDGER-2026-10-05.md`). Four kinds of relation:
+**CREATES** (the mechanism can produce the symptom by itself), **RESHAPES** (it changes what a failure LOOKS like),
+**REVEALS** (the symptom is only visible because of it), **RATE** (it moves how often a failure appears, mechanism
+unknown). Code read here at HEAD; "no" means read and found no path.
+
+| mechanism | relation | symptoms | evidence |
+|---|---|---|---|
+| **Observer harness** (`eee9d93`, 08-30): suites on a launched cog; cog 0 prints totals and `END_SESSION` | **RESHAPES** | **S7, S2** | Any cog-0 death now reads as a *silent suite*. Crossing 70: 6 of 8 "deaths after the last test" were cog 0 dying 4-22 s earlier while the suite ran on. Before 08-30 the suite cog WAS cog 0, so this shape did not exist. S7's ~40 logs must be re-sorted by "did cog 0 keep ticking". |
+| **Continuous invariant polling** (`d89d78c`, 10-06) | **RATE** | S5, S7, S8 | Lexar failing suites 4 → 19 → 22 on the same driver as the poll got busier. It only reads; how a reader raises failures is unexplained. |
+| **Phase marks** (`6cc9a61`, 09-23): 2 writes + 1 RMW at every `readSector` entry; +20 B DAT shift | **RATE** (+ layout) | S7 (crossing 50's S50), S5 | The silent-observer death first appeared on this build (10/15). The observer's `phase=UNKNOWN-CODE` and garbage `arg` values in S5 are this field read back wrong. No path found by which the writes themselves corrupt anything. |
+| **MAILBOX_CHECK stamping** (`548cf0e`, `dca12da`) | **REVEALS** (+ prints) | S4a, S4b, S4c; part of S8 | The desync families are DETECTIONS of this instrument; S4c's precondition reads its counter. The `DESYNC DETAIL`/`MAILBOX DESYNC` lines are its own output. Ordering checked: `mb_seq` is written before `pb_cmd` and latched after it — the stamp cannot itself produce `echo = seq−1`. |
+| **Stack check in the worker dispatch** (`checkStack` every command) | **could CREATE — EXCLUDED** | S2 (worker frozen at `dispatch`) | If the end mark were ever not intact, `lockupForAnly()` would park the WORKER in `repeat` at dispatch — S2's exact shape. But it prints `^^^ STACK Overflow!` / `stopping here for Analysis` first, from a debug-enabled cog, and **0 of 9,798 logs in `tools/logs/` contain either line** (searched 2026-10-07). |
+| **Read phase pad `hp+5`** (`a1d8b08`, 08-19, after certification) | **CREATES — data** | S6 (reads), CRC retries | Moves the streamer's sample instant on every sector read. Wrong bits are caught by CRC on reads; stress #3's read mismatch WITH CRC on is not explained by it. |
+| **MOSI out of smart mode around every burst** (`6fd3172`, 10-04) | **CREATES — bus** / timeline | S12 fixed by it; S7 rises after it | Fixed the half-byte slip (crossing 58 all green). The first gate-1 silent suite under E2 is crossing 59, the same build. Adds 6 Spin2 pin statements per burst; MISO's smart pin is re-enabled with nothing waiting for SCK's last edge (ledger's first suspect). |
+| **CRC enforcement on** (`b45c340`, 10-05) | **RATE?** | S7, S2 | Crossing 61 (first gate after it): 4 silent suites. Crossing 62: cogcwd wedged CRC-on, its CRC-off twin clean — one pair, not a measurement. Crossing 63: 6/6 green CRC-on. Open. |
+| **Bounded `POLLXFI` / bounded receive** (`6ec5949`, `a9647a9`, `4bead7f`) | **CREATES — expiry paths only** | S12 | Their effects run only on expiry. **Excluded for the cog-0 deaths by measurement**: every crossing-70 death tick reads `rxTimeouts=0`, no `STREAMER TIMEOUT` line. |
+| **Per-command CRC-7 PASM** (`0f0696f`) | no | — | Pure register arithmetic, own locals, no hub, no pins (`:10871-10933`). |
+| **DEBUG / TEST_HOOKS captures** in `readSector` | not necessary | S14? | read_write compiles neither and dies the same way. |
+| **Our image snapshot + second witness** (`2856a21`, `b9bd19f`, 10-07) | **RATE / RESHAPES** | S7 | The 350 MHz death point moved from ~250 ms (crossing 69) to mid-run (crossing 70) when the 60 KB snapshot `longmove` landed at launch. |
+
+**No new mechanism issues `COGINIT` or `COGSTOP`, or redirects a cog's execution** — S1 (worker STOPPED) and S3
+(restart storms) still need a cog running something that is not its program, and nothing in this diff supplies one
+directly. Both S1 instances are in `MAILBOX_CHECK` + `STACK_CHECK` builds.
+
+**What the audit changes in the plan.** (1) S7 is in large part an artifact of the harness shape, and every S7 log
+has to be re-read for "did cog 0 keep ticking". (2) S4 is a detector's output, not evidence of a new fault. (3) The one
+mechanism that could create S2 by itself — the worker's `checkStack` lockup — is excluded by a search of every log.
+
 ## 3 · The next discriminator — the known-good swap
 
 `src/regression-tests/micro_sd_fat32_fs_v170.spin2` is the v1.7.0 driver **verbatim** (md5
