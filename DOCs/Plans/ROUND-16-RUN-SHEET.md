@@ -413,8 +413,8 @@ run observed is in `SOCKET-SHMOO-RUN-NOTES.md`.
 **v1.7.0 still loses cog 0** under today's harness — so R1's trigger is in what both arms shared: today's harness /
 observer, the debugger configuration, the toolchain, or the rig. This crossing removes the harness too.
 
-**ROOT CAUSE:** `UNIFIED-SYMPTOM-CAUSE-MAP-2026-10-07.md` §2a — R1's trigger, candidate set {harness/observer,
-toolchain, rig}. Readings below name which.
+**ROOT CAUSE:** DOCs/Analysis/UNIFIED-SYMPTOM-CAUSE-MAP-2026-10-07.md sec 2a — R1's trigger, candidate set
+{harness/observer, toolchain, rig}. Readings below name which.
 
 **ARMS:**
 - **FULL-V170** — the whole v1.7.0 tree: its driver, its suites (tests run ON cog 0, no observer, no continuous
