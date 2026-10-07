@@ -36178,3 +36178,77 @@ no WATCH line, no totals, no END_SESSION.
 - **Out of the socket:** Gigastone 8GB `$0001_B9D5`, VIOLET Gigastone `$0000_0F14`.
 - **Fixtures:** untouched, none requested.
 - **Left running:** `baton.sh wait … bench` after the flip. The runner agent left nothing running (pgrep-verified).
+
+---
+
+# SESSION 154 — CROSSING 72 (plan items «#208», «#205»; the known-good swap). 9 OF 12 RUNS ISSUED. **The V170 arm never got past mount — `Could not mount SD card!` at Test #1 in 4 of 4 runs — so the swap measured nothing.** TODAY reproduced cog 0's loss (OBSERVER DOWN ×3). **After run 9 the card could not be initialised: three reformats `FORMAT FAILED!`; runs 10-12 not run.**
+
+**Side: BENCH.** Written before reading any container response. SHA gate at pickup (19:30Z, flip `6572475`): `src/ diagnostic-tests/`
+`811d33d`, driver `05f0e66`; tree clean. **Cycle:** requested per the sheet; Stephen *"rdy"*; `date -u` after **19:53:21Z 10-07**; run 1's
+reformat was the first program. Card: RED Lexar `$3354_9024`, seated. `pnut-ts` v1.55.8 · `pnut-term-ts` v1.1.1. UTC = stamp (MDT) + 6 h.
+
+**Method.** One dispatched RUNNER agent, crossing 70's command form (`tools/run_regression.sh --reformat-only`, `tools/run_test.sh
+src/regression-tests/<suite>.spin2 [-D SD_TEST_KNOWN_GOOD] -t N` from the repo root), one bare call each. Reformats issued: **exactly 12**;
+9 printed `Card reformatted`, 3 printed `CARD REFORMAT FAILED`. Downloads: 9 of 9 `P2 checksum verification: SUCCESS`, 0 false-aborts.
+**The bench verified** against the logs: run 1 (`…135416`) `:33 * Test #1: SETUP: mount SD card` · `:34 SETUP FAILED - skipping dependent
+tests` · `:35 -> FAIL` · `:36 ERROR: Could not mount SD card!` (13:54:15.618, 0.2 s after `init VAR`) · `:30 WORKER: phase=idle doneSeq=0
+marks=0 rxTimeouts=not-built stallSeq=not-built cog=not-built` · `:37 * INVARIANT WATCH: 12_241 consistent samples, tripped=$0000 …` ·
+`:39 * STACK WATERMARK: 111 of 160 longs`; and the first failed reformat `SD_format_card_261007-145314.log` `:37 ERROR: Could not initialize
+SD card!` · `:39 FORMAT FAILED!`. Orphan check: `pgrep` finds no run process.
+
+## 1. The runs (logs `tools/logs/SD_RT_<suite>_tests_261007-<stamp>.log`; all `clkfreq=350_000_000`)
+
+| # | suite / arm | UTC start | stamp | result | END_SESSION | `*** OBSERVER DOWN` | WATCH | IMAGE DIFF | `*** INVARIANT:` |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | read_write / V170 | 19:54:13Z | 135416 | `1 Tests - Pass: 0, Fail: 1` — #1 *SETUP: mount SD card*, `Could not mount SD card!` | yes | none | `12_241, tripped=$0000` | none | 0 |
+| 2 | read_write / TODAY | 19:54:46Z | 135746 | **no totals** — #49 pass, `:418 Read/Write Tests Complete`, timeout | no | **`:368 *** OBSERVER DOWN: cog 0 is STOPPED -- beat frozen at 718_868 for 1_108 ms, seen at test #42`** | absent | `:248 IMAGE DIFF: hub $0..$0000_F210 …` · `:339 END: 90 runs` | 1 — `:244 COUNTER WENT BACKWARDS … t=17_650 ms` |
+| 3 | directory / TODAY | **20:42:25Z** | 144251 | **`33 Tests - Pass: 33, Fail: 0`** | yes | none | `779_914, tripped=$0008` | `:236 IMAGE DIFF: hub $0..$0000_E558 …` · `:363 END: 125 runs` | 1 — `:232 COUNTER WENT BACKWARDS … t=19_172 ms` |
+| 4 | directory / V170 | 20:43:22Z | 144325 | `1 Tests - Pass: 0, Fail: 1` — #1 mount, `Could not mount SD card!` | yes | none | `12_260, tripped=$0000` | none | 0 |
+| 5 | defrag / V170 | 20:43:55Z | 144357 | `1 Tests - Pass: 0, Fail: 1` — #1 mount, `Could not mount SD card!` | yes | none | `12_248, tripped=$0000` | none | 0 |
+| 6 | defrag / TODAY | 20:44:29Z | 144630 | **no totals** — #14 pass (14:45:02 MDT), timeout | no | **`:236 *** OBSERVER DOWN: cog 0 is RUNNING but not polling (hung) -- beat frozen at 548_472 for 17_636 ms, seen at test #14`** | absent | `:49` header (`$0000_EB88`) · `:146 END: 88 runs` | 6 — `:42 IMPOSSIBLE VALUE … t=9_023 ms`, then COUNTER WENT BACKWARDS, FOREIGN WAKE, WRONG COMMAND, LOCK NUMBER INVALID, WORKER STOPPED; `:171 MAILBOX: cog 25_487 waiting on cmd 63 seq 1` · `:172 WORKER: phase=UNKNOWN-CODE arg=25_544 marks=511 rxTimeouts=0 stallSeq=$8C14_8C14 cog=not-started` |
+| 7 | read_write / V170 | 20:46:56Z | 144659 | `1 Tests - Pass: 0, Fail: 1` — #1 mount, `Could not mount SD card!` | yes | none | `12_244, tripped=$0000` | none | 0 |
+| 8 | read_write / TODAY | 20:47:21Z | 145022 | **no totals** — #49 pass, `:422 Read/Write Tests Complete`, timeout | no | **`:372 *** OBSERVER DOWN: cog 0 is RUNNING but not polling (hung) -- beat frozen at 722_671 for 1_091 ms, seen at test #42`** | absent | `:169` header (`$0000_F210`) · `:297 END: 74 runs` | 6 — `:161 PHANTOM … t=17_249 ms`; FOREIGN WAKE, COUNTER WENT BACKWARDS, IMPOSSIBLE VALUE, LOCK NUMBER INVALID; `:341` blank-rule line continuing `at t=1_979_952_106 ms`; `SANITIZED … 4` |
+| 9 | directory / TODAY | 20:50:48Z | 145248 | **no totals** — #22 *List subdirectory contents* (Entry 0-3 printed), then **binary from `:177` to the end of the log (~16 k lines)** | no | none | absent | `:143` header (`$0000_E558`) · `:155 END: 3 runs` | 1 — `:136 COUNTER WENT BACKWARDS … t=18_018 ms`; **`SANITIZED BY run_test.sh: 504572 non-text control byte(s)`** |
+| 10 | defrag / V170 | — | — | **NOT RUN** — reformat `SD_format_card_261007-145314.log`: `ERROR: Could not initialize SD card!` · `FORMAT FAILED!` | | | | | |
+| 11 | defrag / TODAY | — | — | **NOT RUN** — reformat `…145329.log`: same | | | | | |
+| 12 | read_write / V170 | — | — | **NOT RUN** — reformat `…145342.log`: same | | | | | |
+
+No log contains `*** WEDGE`, `cog=STOPPED`, `MAILBOX DESYNC` or a mid-run odd `INIT`.
+
+## 2. Tally
+
+| suite | V170 | TODAY |
+|---|---|---|
+| read_write | 2 of 2 **mount failed** at #1 (cog 0 alive: WATCH printed) | 2 of 2 all 49 tests pass, then cog 0 lost (OBSERVER DOWN at #42: STOPPED, hung) — no totals |
+| directory | 1 of 1 mount failed | 1 reached `33/0`, cog 0 alive; 1 died at #22 into a 504 572-byte binary stream |
+| defrag | 1 of 1 mount failed (run 10 not run) | 1 died after #14, OBSERVER DOWN (hung) (run 11 not run) |
+
+## 3. Pre-registered readings
+
+| reading | fired? |
+|---|---|
+| V170 reaches totals with cog 0 alive where TODAY loses cog 0 → driver diff implicated | **NO — V170 never reached a test** |
+| V170 loses cog 0 the same way → harness/observer/toolchain implicated | **NO** — cog 0 stayed alive on V170 (WATCH printed every time) |
+| both arms clean → no conclusion | NO |
+| **V170 dies some OTHER way → record the shape exactly** | **YES — 4 of 4: `Test #1: SETUP: mount SD card` → `Could not mount SD card!` within 0.2 s of `init VAR`; worker `cog=not-built`; END_SESSION reached** |
+
+**The swap did not discriminate**: the V170 arm, as built, cannot mount this card under today's harness.
+
+## 4. ANOMALIES — recorded, not decoded
+
+1. **A ~45-minute gap between run 2 and run 3** (run 2's log ends 13:57:46 MDT; run 3 starts 14:42:25 MDT). The agent's report gives no
+   cause. Every other inter-run gap is under a minute.
+2. **The card stopped initialising after run 9**, whose output turned to a 504 572-byte binary stream. Three consecutive reformats then
+   failed `Could not initialize SD card!` — the first card-init failure in crossings 63-72.
+3. TODAY's OBSERVER DOWN came at **test #42** in both read_write runs, ~1.1 s frozen, once `STOPPED` and once `hung`.
+4. Run 2 printed `* STACK WATERMARK: 54_884 of 320_144 longs` after its image diff.
+
+## ⛔ STATE LEFT BEHIND
+
+- **Board:** powered; cycled for this crossing (≤19:53:21Z 10-07). Last program: the third failed reformat (`SD_format_card_261007-145342`).
+- **Card:** RED Lexar A1 V30 U3 64GB `$3354_9024`, EDGE socket, seated. **It does not initialise** (three failed reformats); last
+  successfully written by run 9. **Not power-cycled since** — the bench did not ask, because the crossing's question cannot be answered
+  until the V170 arm mounts. A power cycle will be needed before the next card operation.
+- **Out of the socket:** Gigastone 8GB `$0001_B9D5`, VIOLET Gigastone `$0000_0F14`.
+- **Fixtures:** untouched, none requested.
+- **Left running:** `baton.sh wait … bench` after the flip. The runner agent left nothing running (pgrep-verified).
