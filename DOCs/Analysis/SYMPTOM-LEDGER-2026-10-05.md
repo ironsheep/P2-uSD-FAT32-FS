@@ -286,6 +286,15 @@ margin at 350 MHz, and the discriminator then asks what. One dated fact bears on
 architecture arrived 2026-08-30 (`eee9d93`, "The tests now run somewhere we can watch them"), after v1.7.0's
 certification on 2026-08-14. Arm: `-D SD_TEST_CLK_250` (`f9a5b1f`, six suites).
 
+**⭐⭐ RESULT — crossing 69 (`1310880`), verified here against all 24 logs:** the six worst-failing suites, same
+SHA, same observer, same Lexar, arms alternated from a power cycle. **350 MHz: 12 of 12 runs died silent (no
+totals).** **250 MHz: 12 of 12 reached totals with Fail 0** — multicog 16/16, cogcwd 5/5, read_write 49/49, stress
+5/5, defrag 14/14, directory 33/33, twice each. `clkfreq` on every tick matched its arm. The only 250 MHz trap:
+one `LOCK NUMBER CHANGED` in multicog at its `stop()` — most likely the watch misreading a legitimate
+stop/restart that reuses the cog number with a new lock (to verify). **C8 fires: at 350 MHz this build, on this
+board, runs past the margin the silicon delivers; at 250 MHz the same code is clean.** What remains open is WHAT
+consumed the margin since the 350 MHz certifications, and which ledger rows (if any) survive at 250 MHz.
+
 ## S20 — the third socket's two LEDs light during some tests (Stephen, 2026-10-06)
 
 **Observed by Stephen:** the adapter on P8-P15 has two blue LEDs; in some tests BOTH light, never one. **The
