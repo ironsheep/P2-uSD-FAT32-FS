@@ -20,6 +20,11 @@ test prints by design (must be shown, not asserted) · `PROOF` the confirming te
 
 ---
 
+## ⭐ THE UNIFIED VIEW IS `DOCs/Analysis/UNIFIED-SYMPTOM-CAUSE-MAP-2026-10-07.md`
+
+It crosses every symptom (27 rows, incl. S21-S27 added 2026-10-07) against BOTH cause axes — the root causes
+below AND the 16 changes since v1.7.0 (instruments included) — and says where to go. Read it before this file.
+
 ## ⭐ REDUCTION — families onto causes (2026-10-07)
 
 **Why this table leads the ledger.** Stephen, 2026-10-07: *"we collect symptoms and trace symptoms to root
