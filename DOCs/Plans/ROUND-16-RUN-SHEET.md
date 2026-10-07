@@ -396,10 +396,92 @@ run observed is in `SOCKET-SHMOO-RUN-NOTES.md`.
 | — | BENCH RUN ORDER — 2026-10-05, CROSSING 65 (at `1305688`, sealed `05f0e66`). SPENT — RAN as session 154 (`79ce95e`), transcripts `sweep_261005-135153.txt` / `sweep_261005-143437.txt`. **Gate 1 NOT certified on either card:** Lexar `FAILED SUITES (4)` 572/3, Gigastone 8GB `FAILED SUITES (15)` 293/1. **«#208» caught as `cog=STOPPED` twice** (Lexar multicog at `dispatch cmd=30`; 8GB cogcwd at `read-fat`); six cogs `INIT $0 $0` in 91 ms; impossible counter values. Lexar CRC readings all as worded; 8GB none reached. Analysis §11. |
 | — | BENCH RUN ORDER — 2026-10-06, CROSSING 66 (at `99ec9d0`, `d89d78c`, driver `05f0e66`). SPENT — RAN as session 154 (`ae0368b`). Self-test 3/3. 8GB `FAILED SUITES (14)`, **Lexar `FAILED SUITES (19)`** (c65 same driver: 4). Watch tripped in failing AND passing suites; impossible values are image words read at unaligned offsets; corruption reaches cog 0. Ledger "Crossing 66". |
 | — | BENCH RUN ORDER — 2026-10-06, CROSSING 67 (at `1b52741`, `aaf9ac7`). SPENT — STOPPED at Part 0 per the sheet (`ffde124`): the pin watch keyed on "high", and **P15 idles HIGH on this rig** (adapter pull-up; P14 idles low) — read 3 ms after a cycle, no driver. All seven mailbox rules fired as planted; `PREVIOUS SAMPLE` line works. Probe and parade not run. Fixed in `3122985` (departure from idle level). |
+| — | BENCH RUN ORDER — 2026-10-06, CROSSING 68 (at `7c7cc63`, `3122985`). SPENT — RAN as session 154 (`55efc85`). Self-test 3/3; **align probe 16/16** (unaligned block transfers and longmove exact). Lexar **`FAILED SUITES (22)`**, closing audit REPAIRS NEEDED (FSInfo free count). No FOREIGN PIN in any reporting suite. Failures scale with the read-only observer (4 → 19 → 22); cog 0 computes wrongly. Ledger "Crossing 68" (candidate C8, the clock). |
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-10-06, CROSSING 68. *** THIS IS THE ORDER ***
+# ⭐ BENCH RUN ORDER — 2026-10-07, CROSSING 69. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#208», «#205» — the clock-margin discriminator (ledger candidate C8). Stephen 2026-10-06 approved:
+*"you may but this driver has been certified at prior releases at 350MHz"* — so a difference here would mean
+something since certification has consumed the margin at 350 MHz, not that 350 MHz was always wrong.
+
+**ROOT CAUSE:** DOCs/Analysis/SYMPTOM-LEDGER-2026-10-05.md — candidate C8 (not named). Failures scale with a
+read-only observer (4 → 19 → 22 suites, same driver, same Lexar) and cog 0 computes wrongly; a cog that writes
+nothing shared cannot do that in software. This crossing separates "clock margin" from "code".
+
+**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print **`f9a5b1f`**;
+`git log --oneline -1 -- src/micro_sd_fat32_fs.spin2` must print **`05f0e66`**. Anything else: stop, hand back.
+
+**BUILD:** two arms of six suites — the harness's ordinary build (**350 MHz**) and the same with
+`-D SD_TEST_CLK_250` (**250 MHz**). Nothing else differs; the observer stays in both (it is the aggravator).
+Container verified: every pair of binaries differs, and the 250 MHz images carry `250_000_000` in the debugger's
+clock word. Every observer tick prints `clkfreq=` — check it reads `250_000_000` on the 250 arm.
+
+**CARD: RED Lexar A1 V30 U3 64GB `$3354_9024`** — seated since crossing 66; no reseat. Format authority: Stephen
+2026-09-12 and 2026-09-23 01:11Z.
+
+⭐ **BOARD TIME: about 50 minutes** — 24 runs, each after a checked reformat; failing runs reach their `-t`.
+
+⚠ **Ask Stephen for a power cycle first.** Run 1's reformat is the first program after it.
+
+⛔ **Every command is one bare allowlisted call from `tools/`**: `./run_regression.sh --reformat-only` (checked
+`Card reformatted`) before **every** run, then `./run_test.sh ../src/regression-tests/<suite>.spin2 [-D SD_TEST_CLK_250] -t N`.
+Never chain, never parallel, no re-runs. ⛔ Do not stop at a failure.
+
+## THE RUNS — alternating arms, so warming and position fall on both equally
+
+| # | suite | arm | `-t` |
+|---|---|---|---|
+| 1 | `SD_RT_multicog_tests` | 350 | 120 |
+| 2 | `SD_RT_multicog_tests` | **250** | 120 |
+| 3 | `SD_RT_cogcwd_tests` | **250** | 120 |
+| 4 | `SD_RT_cogcwd_tests` | 350 | 120 |
+| 5 | `SD_RT_read_write_tests` | 350 | 180 |
+| 6 | `SD_RT_read_write_tests` | **250** | 180 |
+| 7 | `SD_RT_stress_tests` | **250** | 120 |
+| 8 | `SD_RT_stress_tests` | 350 | 120 |
+| 9 | `SD_RT_defrag_tests` | 350 | 120 |
+| 10 | `SD_RT_defrag_tests` | **250** | 120 |
+| 11 | `SD_RT_directory_tests` | **250** | 120 |
+| 12 | `SD_RT_directory_tests` | 350 | 120 |
+| 13-24 | runs 1-12 again, in the same order | | |
+
+## Pre-registered readings
+
+| reading | means |
+|---|---|
+| 250 MHz arm clean (totals reached, no `*** INVARIANT` other than none, no garbled lines) where the 350 arm fails or garbles | **clock margin** — at 350 MHz something in this build runs past what the chip delivers; the next question is what consumed the margin since certification |
+| both arms fail alike | **clock excluded** — the fault is in the code's logic at any clock |
+| 250 better but not clean | margin is a factor, not the whole cause — both questions stay open |
+| `clkfreq=` on the 250 arm's ticks reads anything but `250_000_000` | the arm did not take — the run proves nothing; say so |
+
+## The seven attributes
+
+**purpose** discriminate clock margin (C8) · **hardware risk** formatting the Lexar (authorised) · **who can
+observe** the bench agent; Stephen for the cycle · **runs that carry state** none (reformat each) · **run length**
+~50 min · **repeatability** each suite ×2 per arm · **variant matrix** one SHA, two arms, alternating.
+
+## Read into the hand-back
+
+One row per run: order · suite · arm · UTC start · totals or die point · count of `*** INVARIANT` blocks · any
+garbled/impossible line · the `clkfreq=` of the first tick · log name. Then a per-suite, per-arm tally (clean /
+failed / garbled). Versions once.
+
+## THE HAND-BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+Stop anything you start in the background before reporting. If the SHA gate fails at pickup, hand back without running.
+
+---
+
+# BENCH RUN ORDER — 2026-10-06, CROSSING 68. SPENT — see the status table.
 
 **PLAN ITEM:** «#208», «#205» — name the tests that drive P14/P15 (symptom S20, the third socket's two LEDs),
 and measure what a SETQ block transfer and `longmove` do at an unaligned hub address. Stephen 2026-10-06: the

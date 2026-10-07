@@ -280,6 +280,11 @@ one that runs no driver code; "impossible" values that are real program words (a
 word); stopped and restarted cogs; worse with more activity (multi-cog suites; the busy observer); worse later in
 a run (heat); better after a power cycle («#167»: "one good run per power cycle", chip-wide). It is a choice in
 OUR code. **Discriminator:** the same build at a lower `_CLKFREQ`, alternated with 350 MHz, on the failing suites.
+**Constraint (Stephen, 2026-10-06): "this driver has been certified at prior releases at 350MHz."** So the
+clock ALONE is not the cause; what C8 would mean is that something since certification has consumed the
+margin at 350 MHz, and the discriminator then asks what. One dated fact bears on that: the suite-cog + observer
+architecture arrived 2026-08-30 (`eee9d93`, "The tests now run somewhere we can watch them"), after v1.7.0's
+certification on 2026-08-14. Arm: `-D SD_TEST_CLK_250` (`f9a5b1f`, six suites).
 
 ## S20 — the third socket's two LEDs light during some tests (Stephen, 2026-10-06)
 
