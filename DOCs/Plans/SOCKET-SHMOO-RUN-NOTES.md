@@ -36474,3 +36474,82 @@ shape observed here; crossing 75's own table has no such row.)
 - **Fixtures:** **V2 mirror harness REMOVED** (Stephen, this crossing). 100 Ω P61→P57 jumper `unknown:`.
 - **PropPlug:** `/dev/tty.usbserial-P9whu7bn`.
 - **Left running:** `baton.sh wait … bench` after the flip. The runner agent left nothing running (pgrep-verified).
+
+---
+
+# SESSION 154 — CROSSING 76 (plan items «#208», «#205»; the FULL v1.7.0 tree). ALL 6 RUNS ISSUED. **FULL-V170 (no observer) reached totals in 2 of 4 and died in 2 of 4 — run 1 `49/0`, run 5 (the same binary) silent after #19.** TODAY 0 of 2; run 2 printed the suite-cog and worker guard lines.
+
+**Side: BENCH.** Written before reading any container response. Gates at pickup (23:21:47Z, flip `d87db1e`): `src/ diagnostic-tests/`
+`0f6f7f8`; **md5 `.claude/v170-full/src/micro_sd_fat32_fs.spin2` = `6cfbc8c48a856ebd2f6bb24de30b7f82` — PASS**; tree clean. **Cycle:**
+Stephen, unprompted, *"test coming shortly, just cycled the rig -FYI"* — `date -u` at receipt **23:22:10Z**; taken as the sheet's cycle
+(crossing 63's precedent); run 1's reformat was the first program. **Rig:** wires OFF as crossing 75; jumper `unknown:`. **Card:** Gigastone
+8GB `$0001_B9D5`, EDGE, seated since crossing 74. `pnut-ts` v1.55.8 · `pnut-term-ts` v1.1.1. UTC = stamp (MDT) + 6 h.
+
+**Method.** Before dispatch the bench READ the v1.7.0 tree's `tools/run_test.sh` (`:37` `SCRIPT_DIR` from `$0`, `:40` requires its basename
+`tools`, `:46` `PROJECT_ROOT` = its parent, `:130` test file resolved absolute, `:183-186` `-I` paths computed relative to that tree's own
+`src/`) — so `.claude/v170-full/tools/run_test.sh .claude/v170-full/src/regression-tests/<suite>.spin2 -t N` from the repo root compiles the
+v1.7.0 sources against the v1.7.0 tree. One dispatched RUNNER agent, one bare call each; reformats with the MAIN tree's `tools/run_regression.sh
+--reformat-only`: **exactly 6, all 6 `Card reformatted`**; downloads 6 of 6 `SUCCESS`, 0 false-aborts. **The bench verified**: run 1
+`…172416` `:296 49 Tests - Pass: 49, Fail: 0`; run 5 `…173534` reaches `:133 Test #19: Verify file size after first write` and has no
+totals line; run 3 `…173025` `:89 Test #12: Cluster-0 fixture teardown (restore + delete)`; run 2 `…172746` the STOPPED and `LEFT
+fs_worker()` lines below. Orphan check: `pgrep` finds none.
+
+## 1. The runs
+
+| # | suite / arm | UTC start | log | `.bin` | result | END_SESSION |
+|---|---|---|---|---|---|---|
+| 1 | read_write / FULL-V170 | 23:23:10Z | `.claude/v170-full/tools/logs/SD_RT_read_write_tests_261007-172416.log` | 54_443 | **`49 Tests - Pass: 49, Fail: 0`** (66 s) · `Worker cog stack: 119 of 160 longs used` | **yes** |
+| 2 | read_write / TODAY | 23:24:46Z | `tools/logs/SD_RT_read_write_tests_261007-172746.log` | 69_993 | **no totals** — see below | no |
+| 3 | directory / FULL-V170 | 23:28:25Z | `.claude/v170-full/tools/logs/SD_RT_directory_tests_261007-173025.log` | 48_922 | **no totals** — #1-#11 pass; after `:89 Test #12: Cluster-0 fixture teardown (restore + delete)`, from `:90` (17:28:56.733 MDT, `: 7 0 0 0 0 …`) every line to the timeout is a **flood of decimal numbers** (mixed values, e.g. `4_251_167_251`, `20_695_374`, runs of `0`; lines too long to read whole) | no |
+| 4 | defrag / FULL-V170 | 23:31:15Z | `.claude/v170-full/tools/logs/SD_RT_defrag_tests_261007-173208.log` | 48_692 | **`13 Tests - Pass: 13, Fail: 0`** (53 s) | **yes** |
+| 5 | read_write / FULL-V170 | 23:32:34Z | `.claude/v170-full/tools/logs/SD_RT_read_write_tests_261007-173534.log` | 54_443 | **no totals** — #19 *Verify file size after first write* `fileSizeHandle(): 100` → pass (17:33:05.301 MDT), then **silence** to the timeout | no |
+| 6 | read_write / TODAY | 23:36:02Z | `tools/logs/SD_RT_read_write_tests_261007-173902.log` | 69_993 | **no totals** — 35-line log: startup, `MAILBOX: cog 1 waiting on cmd 1 seq 1`, `WORKER: phase=dispatch cmd=1 …`, then `:31 [17:36:05.476] Cog0 *** INVARIANT:  at t=7` (line ends there), then nothing — no Volume Label, no `Test #` | no |
+
+FULL-V170 prints no `clkfreq=` (its suites carry no observer tick); TODAY reads `clkfreq=350_000_000`. No FULL-V170 log has non-text bytes,
+a SANITIZED footer, a WEDGE, or a mid-run `INIT`; none printed `-> FAIL`.
+
+**Run 2 (TODAY), in order.** Cog 1 mounted (`Volume Label` 17:24:49) and sat on `cmd 15 seq 2` (`phase=read-fat`); `17:25:03.327 Free Space:
+sd.freeSpace() = 15_210_472 sectors`; then the suite cog stopped and was re-launched repeatedly (`INIT $0000_0FA8 $0000_2DB6 jump` at `:117`
+Cog3, `:132` / `:153` Cog4, `:168` / `:188` / `:209` Cog5), each restart failing `Test #1/#4/#7 SETUP: mount SD card` → `Could not mount SD
+card!`. Verbatim:
+- `:115 *** SUITE COG 6_280 STOPPED without finishing -- unexpected return or abort out of its top method` · `:116 * SUITE COG: STOPPED without
+  finishing after 6_280 ms -- reporting anyway`
+- `:129` / `:165` / `:206 *** SUITE COG 4_294_967_295 STOPPED without finishing -- unexpected return or abort out of its top method`
+- `:151` / `:186 *** SUITE COG 6_282 STOPPED without finishing …` · `:152 … after 4 ms …` · `:187 … after 5 ms …`
+- `:130-131`, `:166-167`, `:207-208` `* SUITE STACK WATERMARK: 1_540 of 4_255_356 longs` · `SUITE STACK GUARD BROKEN -- the suite cog wrote
+  past the end of its stack`
+- **`:218 [17:25:05.158] Cog2 *** WORKER COG 2 LEFT fs_worker() -- unexpected return or abort; parked so the cog stays inspectable`**
+- `:34 COUNTER WENT BACKWARDS … t=2_779 ms`; `:147 IMPOSSIBLE VALUE … t=13 ms, consistent sample 605_679` (SAMPLE `seq=-594_313_215`; PB
+  `status=-40 … d0=15_210_472`); `:103 IMAGE DIFF END: 64 runs`; `:219` (17:27:05.014) one line of non-text bytes; `SANITIZED BY
+  run_test.sh: 546 non-text control byte(s)`. No OBSERVER DOWN; WATCH absent.
+
+## 2. Tally
+
+| arm | reached totals (END_SESSION) | died |
+|---|---|---|
+| **FULL-V170** (no observer, its own suites/framework) | **2 of 4** — read_write `49/0` (run 1), defrag `13/0` (run 4) | **2 of 4** — directory: decimal flood after #12; read_write (same binary as run 1): silent after #19 |
+| TODAY | 0 of 2 | 2 of 2 — run 2 suite cog stopping/relaunching + worker LEFT fs_worker(); run 6 silent after a cut INVARIANT line at t=7 ms |
+
+## 3. Pre-registered readings
+
+| reading | fired? |
+|---|---|
+| FULL-V170 reaches totals in every run where TODAY does not → today's harness/observer is R1's trigger | **NO** — FULL-V170 died in 2 of 4 |
+| **FULL-V170 dies too (no totals, silent, garbled) → the toolchain or the rig; next: the unknown jumper and the compiler** | **YES — 2 of 4** (one silent, one decimal flood) |
+| FULL-V170 reaches totals with individual test FAILs | NO — no FAIL in any FULL-V170 run |
+
+## 4. ANOMALIES — recorded, not decoded
+
+1. **The same FULL-V170 binary (read_write, 54_443 B) finished `49/0` in run 1 and died silent after #19 in run 5**, ~9 min apart.
+2. **Every guard reports in one TODAY run**: run 2 printed the suite-cog STOPPED line six times (cog id `6_280`, `6_282`, `4_294_967_295` —
+   none a valid cog number) with a broken suite stack guard and watermark `of 4_255_356 longs`, and the worker's `LEFT fs_worker()`.
+3. The `6_280` value recurs: crossing 69's blank-rule blocks were `at t=6_280 ms`; here a suite-cog id and an elapsed time read `6_280`.
+4. FULL-V170 directory's flood begins at #12, the cluster-0 fixture teardown.
+
+## ⛔ STATE LEFT BEHIND
+
+- **Board:** powered; cycled by Stephen before this crossing (≤23:22:10Z). Last program: run 6 (read_write TODAY), timed out.
+- **Card:** Gigastone High Endurance 8GB `$0001_B9D5`, EDGE socket, seated; last written by run 6.
+- **Out of the socket:** RED Lexar `$3354_9024`, VIOLET Gigastone `$0000_0F14`.
+- **Fixtures:** V2 mirror harness REMOVED; P61→P57 jumper `unknown:`.
+- **Left running:** `baton.sh wait … bench` after the flip. The runner agent left nothing running (pgrep-verified).
