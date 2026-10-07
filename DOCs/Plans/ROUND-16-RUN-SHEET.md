@@ -407,7 +407,7 @@ run observed is in `SOCKET-SHMOO-RUN-NOTES.md`.
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-10-07, CROSSING 76. *** THIS IS THE ORDER (flip only on Stephen's go) ***
+# ⭐ BENCH RUN ORDER — 2026-10-07, CROSSING 76. *** THIS IS THE ORDER *** (Stephen 2026-10-07: "yes, run...")
 
 **PLAN ITEM:** «#208», «#205» — the FULL known-good tree. Crossing 75: with the wires off v1.7.0 mounts, and
 **v1.7.0 still loses cog 0** under today's harness — so R1's trigger is in what both arms shared: today's harness /
