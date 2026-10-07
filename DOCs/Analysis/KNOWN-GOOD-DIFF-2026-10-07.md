@@ -179,6 +179,30 @@ something other than what was compiled" that §2c's theory requires, caught on t
 prints four new longs per run (landed with the top-of-cog guards), so the next capture decodes each frame's return
 linkage.
 
+## 2e · Crossing 73 (hand-back `096ced2`) — read 2026-10-07
+
+**V170 `mount() returned -7` in 4 of 4 — and the swap was invalid on this card from the start.** Read in
+`micro_sd_fat32_fs_v170.spin2`: `initCard()` can fail only with `E_NO_CARD`, `E_BAD_RESPONSE` or `E_TIMEOUT`, so
+init SUCCEEDED — the card accepted v1.7.0's commands, which carry CMD8's `$87` CRC byte on everything but CMD0
+(`cmd()`, `CRC_CMD8 = $87`; no CMD59 anywhere), so the card was not checking CRCs: the CRC-state hypothesis is
+dead. `do_mount` maps ANY `readSector(0)` failure to `E_IO_ERROR` (-7): **v1.7.0 cannot read the MBR on the red
+Lexar at 350 MHz.** The reason is on record: v1.7.0 was certified on the Gigastone 64GB (574/574, release config
+08-13), never on the Lexar; its read phase pad is `hp + 0`, and the `+5` default arrived after the release
+(`a1d8b08`, 08-19, inside a commit about high-speed state) from a five-card survey that found cards needing it
+(`RESEARCH-HEADS.md:585`, `SPI-PHASE-MARGIN-API.md`). **A known-good swap is only valid on a card the known-good
+build was good on** — the Gigastone 64GB, or the Gigastone 8GB `$0001_B9D5` (v1.6.1's certification card, and
+gate 1's second card, on which today's driver also fails: crossing 65, 15 suites). Under the 2026-10-07 bench
+ruling that swap waits for the ledger or rides in the proof crossing.
+
+**TODAY, 0 of 4 reached totals; no top-method guard fired anywhere.** read_write silent before test #1 right after
+`freeSpace()` (cog 0's tick stopped too); directory died in #21 after an invariant trip with a garbled rule name;
+defrag `OBSERVER DOWN … hung` at #14; read_write ran on into an unbroken stream of float-formatted values with no
+cog prefix — the debugger formatting records with the wrong format bytes, which is what a `BRK` issued from
+garbage bytecode produces. **No guard line means the deaths are not clean returns out of a top method through an
+intact base frame**: they are hangs, or execution that never comes back to the guard — consistent with R1
+(execution off the compiled program), and it narrows R1 away from "a frame that returns early" toward "a cog
+running elsewhere".
+
 ## 3 · The next discriminator — the known-good swap
 
 `src/regression-tests/micro_sd_fat32_fs_v170.spin2` is the v1.7.0 driver **verbatim** (md5
