@@ -405,6 +405,88 @@ run observed is in `SOCKET-SHMOO-RUN-NOTES.md`.
 
 ---
 
+# ⭐ BENCH RUN ORDER — 2026-10-07, CROSSING 74. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#208», «#205» — the known-good swap on a card the known-good lineage was good on. Stephen
+2026-10-07: *"I don't mind running against a card that it can be run on"* — after crossing 73 showed v1.7.0
+cannot read the Lexar's MBR (it predates the `+5` read pad and was never certified on the Lexar).
+
+**ROOT CAUSE:** `DOCs/Analysis/UNIFIED-SYMPTOM-CAUSE-MAP-2026-10-07.md` — R1 (a cog executing bytecode we did not
+compile), trigger unnamed. This crossing decides whether the driver diff since v1.7.0 is in the trigger (row S27
+explains why the Lexar could not answer it).
+
+**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print **`0f6f7f8`**;
+`git log --oneline -1 -- src/micro_sd_fat32_fs.spin2` must print **`0f6f7f8`**. Anything else: stop, hand back.
+(The builds are crossing 73's exactly.)
+
+**BUILD:** **TODAY** (no `-D`) and **V170** (`-D SD_TEST_KNOWN_GOOD`), 350 MHz. Expected lines as crossing 73:
+V170 prints `* KNOWN-GOOD ARM: v1.7.0 mount() returned <n>`; the top-method guard lines and `OBSERVER DOWN`
+are expected if they fire.
+
+**CARD: Gigastone 8GB SDHC `$0001_B9D5`** (SharedOEM, MID `$9F`) — v1.6.1's certification card, gate 1's card 2,
+and a card today's driver fails on (crossing 65: 15 failing suites). **Seat it in the EDGE socket in place of the
+Lexar** — a card swap, so identify it before run 1 (`SD_card_identify` or the first mount's identify line must
+show PSN `$0001_B9D5`). Format authority: Stephen 2026-09-12 — every catalog card may be formatted except
+`$0000_0E2F`.
+
+⚠ **Ask Stephen for the card swap and a power cycle first.** Run 1's reformat is the first program after them.
+**Stop and hand back** if the identify does not show `$0001_B9D5`, or if two reformats in a row print `FORMAT FAILED`.
+
+⭐ **BOARD TIME: about 25 minutes** — 8 runs, each after a checked reformat.
+
+⛔ **Every command is one bare allowlisted call**: `--reformat-only` (checked `Card reformatted`) before **every**
+run, then `run_test.sh …/<suite>.spin2 [-D SD_TEST_KNOWN_GOOD] -t N`. Never chain, never parallel, no re-runs.
+⛔ Do not stop at a test failure.
+
+## THE RUNS — alternating arms
+
+| # | suite | arm | `-t` |
+|---|---|---|---|
+| 1 | `SD_RT_read_write_tests` | V170 | 180 |
+| 2 | `SD_RT_read_write_tests` | TODAY | 180 |
+| 3 | `SD_RT_directory_tests` | TODAY | 120 |
+| 4 | `SD_RT_directory_tests` | V170 | 120 |
+| 5 | `SD_RT_defrag_tests` | V170 | 120 |
+| 6 | `SD_RT_defrag_tests` | TODAY | 120 |
+| 7 | `SD_RT_read_write_tests` | V170 | 180 |
+| 8 | `SD_RT_read_write_tests` | TODAY | 180 |
+
+## Pre-registered readings — the container decides from these, the bench copies them
+
+| reading | means |
+|---|---|
+| V170 `mount() returned` non-zero | v1.7.0 cannot mount this card either — the status names why; the swap still has no subject |
+| V170 mounts and reaches totals with cog 0 alive where TODAY loses cog 0 | **the driver diff since v1.7.0 is in R1's trigger** — the unified map's §3 interaction narrows to the worker side |
+| V170 mounts and loses cog 0 the same way | **the harness/observer is in R1's trigger**, not the driver diff |
+| TODAY reaches totals on this card where it died on the Lexar | the card is part of the trigger — record it; the map's S24 constraint gains a card term |
+| any `LEFT … TOP METHOD` / `LEFT fs_worker()` / `STOPPED without finishing` line | a cog fell out of its top method — copy verbatim |
+
+## The seven attributes
+
+**purpose** the known-good swap on a valid card · **hardware risk** a card swap and formatting the 8GB (authorised)
+· **who can observe** the bench agent; Stephen for the swap and the cycle · **runs that carry state** none ·
+**run length** ~25 min · **repeatability** read_write ×2 per arm, the others ×1 · **variant matrix** one SHA, two
+arms, alternating, one card.
+
+## Read into the hand-back
+
+The card's identify line (PSN) once. One row per run: order · suite · arm · UTC start · the V170 `mount() returned`
+value · totals or die point · every `OBSERVER DOWN` / `LEFT` / `STOPPED without finishing` line verbatim · `IMAGE
+DIFF END` count · log name. Versions once. Leave the 8GB seated at the end and say so in `rig-state`.
+
+## THE HAND-BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+Stop anything you start in the background before reporting. If the SHA gate fails at pickup, hand back without running.
+
+---
+
 # BENCH RUN ORDER — 2026-10-07, CROSSING 73. SPENT — see the status table.
 
 **PLAN ITEM:** «#208», «#205» — the known-good swap again, now able to say why v1.7.0 fails to mount, and with
