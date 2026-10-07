@@ -98,6 +98,29 @@ driver AND its suites AND its framework (suites on cog 0, no observer, no contin
 compiler on the no-wires rig: clean → the harness/observer since 08-30 is the trigger; dies → the toolchain or the
 rig (the unknown jumper) is.
 
+## 2b · Crossing 76 (hand-back `795644b`, the FULL v1.7.0 tree) — read 2026-10-07
+
+**The certified tree dies too.** FULL-V170 — v1.7.0's driver (md5 `6cfbc8c4…`, the certified source), its suites
+running ON cog 0, its framework, **no observer, no continuous poll** — built with today's pnut-ts v1.55.8, wires
+off, Gigastone 8GB (its own certification card): **2 of 4 reached totals** (read_write 49/0, defrag 13/0), **2 of 4
+died** — read_write, **the same binary that passed 49/0**, silent after #19; directory into a flood of decimal
+numbers after #12 (S17's shape — the debugger's decimal output). Pre-registered reading fired: **"the toolchain or
+the rig"** — neither the driver diff (c75) nor today's harness (c76) is NECESSARY for the death.
+
+**What is left — everything that differs between 2026-08-12 (574/574) and now, with this tree:**
+| candidate | then | now | evidence |
+|---|---|---|---|
+| compiler + the interpreter and debugger it embeds (`-d`) | pre-v1.55.4 (v1.55.4 in use by 08-26; v1.53.2 and v1.55.0-.3 recorded before) | v1.55.8 | no 08-12 binary hash to compare; today's builds were checked byte-identical to PNut v55 (`DOCs/REF-NO-COMMIT/pnut-v55`) |
+| download / debug terminal | PNut-Term-TS **v1.0.0** (08-12 logs) | **v1.1.1** | S17/S8 (decimal and float floods, the drip) are failures of the DEBUG OUTPUT path |
+| rig | as certified | P8-P15 third-socket adapter fitted 08-28; capture wires fitted ~09-03 and removed 10-07; 100 Ω P61→P57 jumper `unknown:` | R7 showed the rig CAN change behaviour |
+| card formatting | v1.7.0-era formatter | today's `--reformat-only` before every run | a filesystem layout cannot silence a cog |
+
+**Today's tree, run 2, with every guard reporting:** the suite cog STOPPED six times (`SUITE COG 6_280 / 4_294_967_295 /
+6_282 STOPPED without finishing` — the cog number itself printed as garbage), relaunched onto cogs 3-5, the suite
+stack guard BROKEN (`1_540 of 4_255_356 longs`), and `WORKER COG 2 LEFT fs_worker()`. Run 6 died at t=7 ms.
+
+**Note on the rule in force:** this was a measurement before the ledger closed, on Stephen's explicit go.
+
 ## 3 · What the full picture says
 
 **Ratio.** 27 rows; 2 EXPLAINED (S19, S27), 3 constraints (S18, S24, S25), 5 unread (S13, S15, S16, S26, and

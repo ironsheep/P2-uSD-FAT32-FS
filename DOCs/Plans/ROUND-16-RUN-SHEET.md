@@ -404,10 +404,11 @@ run observed is in `SOCKET-SHMOO-RUN-NOTES.md`.
 | — | BENCH RUN ORDER — 2026-10-07, CROSSING 73 (at `eb57348`, src `0f6f7f8`). SPENT — RAN as session 154 (`096ced2`), 8 of 8; card recovered after the cycle. **V170 `mount()` -7 in 4/4: v1.7.0 cannot read the MBR on the Lexar** (init succeeds; v1.7.0 was never certified on this card and predates the `+5` read pad) — the swap is invalid on this card. TODAY 0/4 totals; no top-method guard fired. **No further crossing is authored: per Stephen's 2026-10-07 ruling the bench next runs as ONE proof crossing after the ledger closes.** `KNOWN-GOOD-DIFF` §2e. |
 | — | BENCH RUN ORDER — 2026-10-07, CROSSING 74 (at `c5592fb`, src `0f6f7f8`). SPENT — RAN as session 154 (`697ec9c`), 8 of 8, Gigastone 8GB `$0001_B9D5` (identify verified; a PropPlug drop-out fixed by reseat). **V170 `mount()` -7 in 4/4 on the card v1.7.0 was certified on (574/574, 08-12)** — the environment changed since certification; the rig's capture fixtures (V2 mirror harness on P58-P61) named as candidate R7. TODAY 0/4 totals; no guard fired. `UNIFIED-SYMPTOM-CAUSE-MAP` S27. |
 | — | BENCH RUN ORDER — 2026-10-07, CROSSING 75 (at `a3659fc`, src `0f6f7f8`, wires OFF). SPENT — RAN as session 154 (`44e8568`), 8 of 8. **R7 confirmed: v1.7.0 mounts 4/4 with the capture wires off** (-7 with them on). **v1.7.0 also loses cog 0** (OBSERVER DOWN ×3), 0/8 totals → R1's trigger is not the driver diff. First guard line: `cog 0 (the observer) LEFT ITS TOP METHOD`. `UNIFIED-SYMPTOM-CAUSE-MAP` §2a. |
+| — | BENCH RUN ORDER — 2026-10-07, CROSSING 76 (at `d87db1e`). SPENT — RAN as session 154 (`795644b`), 6 of 6. **The FULL certified v1.7.0 tree (no observer) died in 2 of 4** (same read_write binary: 49/0 once, silent once; directory decimal flood) → **toolchain or rig**, not the driver diff, not the harness. TODAY: suite cog STOPPED ×6, stack guard broken, `WORKER COG 2 LEFT fs_worker()`. `UNIFIED-SYMPTOM-CAUSE-MAP` §2b. |
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-10-07, CROSSING 76. *** THIS IS THE ORDER *** (Stephen 2026-10-07: "yes, run...")
+# BENCH RUN ORDER — 2026-10-07, CROSSING 76. SPENT — see the status table.
 
 **PLAN ITEM:** «#208», «#205» — the FULL known-good tree. Crossing 75: with the wires off v1.7.0 mounts, and
 **v1.7.0 still loses cog 0** under today's harness — so R1's trigger is in what both arms shared: today's harness /
