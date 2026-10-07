@@ -397,10 +397,95 @@ run observed is in `SOCKET-SHMOO-RUN-NOTES.md`.
 | — | BENCH RUN ORDER — 2026-10-06, CROSSING 66 (at `99ec9d0`, `d89d78c`, driver `05f0e66`). SPENT — RAN as session 154 (`ae0368b`). Self-test 3/3. 8GB `FAILED SUITES (14)`, **Lexar `FAILED SUITES (19)`** (c65 same driver: 4). Watch tripped in failing AND passing suites; impossible values are image words read at unaligned offsets; corruption reaches cog 0. Ledger "Crossing 66". |
 | — | BENCH RUN ORDER — 2026-10-06, CROSSING 67 (at `1b52741`, `aaf9ac7`). SPENT — STOPPED at Part 0 per the sheet (`ffde124`): the pin watch keyed on "high", and **P15 idles HIGH on this rig** (adapter pull-up; P14 idles low) — read 3 ms after a cycle, no driver. All seven mailbox rules fired as planted; `PREVIOUS SAMPLE` line works. Probe and parade not run. Fixed in `3122985` (departure from idle level). |
 | — | BENCH RUN ORDER — 2026-10-06, CROSSING 68 (at `7c7cc63`, `3122985`). SPENT — RAN as session 154 (`55efc85`). Self-test 3/3; **align probe 16/16** (unaligned block transfers and longmove exact). Lexar **`FAILED SUITES (22)`**, closing audit REPAIRS NEEDED (FSInfo free count). No FOREIGN PIN in any reporting suite. Failures scale with the read-only observer (4 → 19 → 22); cog 0 computes wrongly. Ledger "Crossing 68" (candidate C8, the clock). |
+| — | BENCH RUN ORDER — 2026-10-07, CROSSING 69 (at `f9a5b1f`, driver `05f0e66`). SPENT — RAN as session 154 (`1310880`). **350 MHz 12 of 12 died silent; 250 MHz 12 of 12 reached totals, Fail 0**; `clkfreq` matched every arm. Stephen: the clock is the lever, not the cause. **Confounded** — the arms also differ in MISO sample mode (on-edge at hp=7, pre-edge at hp=5). Ledger "C8" and its 2026-10-07 reading. |
 
 ---
 
-# ⭐ BENCH RUN ORDER — 2026-10-07, CROSSING 69. *** THIS IS THE ORDER ***
+# ⭐ BENCH RUN ORDER — 2026-10-07, CROSSING 70. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#208», «#205» — name the writer, and separate sample mode from clock.
+
+**ROOT CAUSE:** DOCs/Analysis/SYMPTOM-LEDGER-2026-10-05.md — not named. Crossing 69's 350 MHz deaths showed the
+framework's own DAT overwritten (`watchedMailbox` read back as `$137`) and cog 0 reading call-frame words as its
+arguments. Nothing yet says WHO wrote; this crossing makes the bytes say it.
+
+**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print **`faef77f`**;
+`git log --oneline -1 -- src/micro_sd_fat32_fs.spin2` must print **`05f0e66`**. Anything else: stop, hand back.
+
+**BUILD:** the harness's ordinary build plus, on four runs, `-D` arms (pass each `-D` as its own flag):
+- **350-PRE** = `-D SD_TEST_SAMPLE_PRE` (350 MHz, MISO forced pre-edge)
+- **250-ON** = `-D SD_TEST_CLK_250 -D SD_TEST_SAMPLE_ON` (250 MHz, MISO forced on-edge)
+
+Container verified: all eight cogcwd/stress arm binaries differ. cogcwd and stress print
+`* SPI SAMPLING: hp=… miso_wxpin=…` after mount — **350-PRE must read `hp=7 miso_wxpin=%0_00111`, 250-ON
+`hp=5 miso_wxpin=%1_00111`**; anything else means the arm did not take.
+
+**NEW IN EVERY SUITE — the image diff.** At its FIRST `*** INVARIANT` trip the observer prints
+`*** IMAGE DIFF: …`, then one `IMGDIFF $addr n=… old=… new=…` line per changed run (up to 400), then
+`*** IMAGE DIFF END: N runs`. A long block of these lines is EXPECTED — do not treat it as garbling. Copy nothing
+out of it by hand; the container reads the logs.
+
+**CARD: RED Lexar A1 V30 U3 64GB `$3354_9024`** — seated; no reseat. Format authority: Stephen 2026-09-12 and
+2026-09-23 01:11Z.
+
+⭐ **BOARD TIME: about 30 minutes** — 14 runs, each after a checked reformat.
+
+⚠ **Ask Stephen for a power cycle first.** Run 1's reformat is the first program after it.
+
+⛔ **Every command is one bare allowlisted call from `tools/`**: `./run_regression.sh --reformat-only` (checked
+`Card reformatted`) before **every** run, then `./run_test.sh ../src/regression-tests/<suite>.spin2 [-D …] -t N`.
+Never chain, never parallel, no re-runs. ⛔ Do not stop at a failure.
+
+## THE RUNS
+
+| # | suite | arm | `-t` |
+|---|---|---|---|
+| 1 | `SD_RT_read_write_tests` | 350 (plain) | 180 |
+| 2 | `SD_RT_directory_tests` | 350 (plain) | 120 |
+| 3 | `SD_RT_defrag_tests` | 350 (plain) | 120 |
+| 4 | `SD_RT_cogcwd_tests` | **350-PRE** | 120 |
+| 5 | `SD_RT_cogcwd_tests` | **250-ON** | 120 |
+| 6 | `SD_RT_stress_tests` | **250-ON** | 120 |
+| 7 | `SD_RT_stress_tests` | **350-PRE** | 120 |
+| 8-14 | runs 1-7 again, in the same order | | |
+
+## Pre-registered readings — the container decides from these, the bench copies them
+
+| reading | means |
+|---|---|
+| a 350 (plain) run prints an IMAGE DIFF | the container classifies every run against the map (`census-2026-10-05/imagediff.py`); a run inside method bytecode names the overwritten place, its new longs fingerprint the writer |
+| a 350 run dies with NO `*** INVARIANT` trip | no diff was taken — say so; the death came before the watch could see it |
+| 350-PRE clean AND 250-ON dies | **the sample mode is the lever**, not the clock — the deaths ride on-edge sampling |
+| 350-PRE dies AND 250-ON clean | **the clock is the lever**, not the sample mode |
+| both die, or both clean | neither alone — the two interact, or the lever is something else that moved with the clock |
+| `SPI SAMPLING` reads anything but the arm's expected pair | the arm did not take — that run proves nothing; say so |
+
+## The seven attributes
+
+**purpose** name the writer; separate sample mode from clock · **hardware risk** formatting the Lexar
+(authorised) · **who can observe** the bench agent; Stephen for the cycle · **runs that carry state** none
+(reformat each) · **run length** ~30 min · **repeatability** ×2 each · **variant matrix** one SHA, three builds.
+
+## Read into the hand-back
+
+One row per run: order · suite · arm · UTC start · totals or die point · the `SPI SAMPLING` line (cogcwd/stress) ·
+count of `*** INVARIANT` blocks · whether an `IMAGE DIFF END` line appeared and its run count · log name.
+Versions once.
+
+## THE HAND-BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+Stop anything you start in the background before reporting. If the SHA gate fails at pickup, hand back without running.
+
+---
+
+# BENCH RUN ORDER — 2026-10-07, CROSSING 69. SPENT — see the status table.
 
 **PLAN ITEM:** «#208», «#205» — the clock-margin discriminator (ledger candidate C8). Stephen 2026-10-06 approved:
 *"you may but this driver has been certified at prior releases at 350MHz"* — so a difference here would mean
