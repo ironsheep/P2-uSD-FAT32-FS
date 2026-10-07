@@ -295,6 +295,22 @@ stop/restart that reuses the cog number with a new lock (to verify). **C8 fires:
 board, runs past the margin the silicon delivers; at 250 MHz the same code is clean.** What remains open is WHAT
 consumed the margin since the 350 MHz certifications, and which ledger rows (if any) survive at 250 MHz.
 
+⛔ **CORRECTED (Stephen, 2026-10-07): the clock is the LEVER, not the cause.** *"This chip runs fine at 350 …
+This is a code problem, not a chip performance problem"* and *"Something is timing-sensitive … it's not the
+clock rate."* "Runs past the silicon's margin" is WITHDRAWN. What crossing 69 proves is that OUR CODE contains a
+timing-sensitive point whose window is closed at 250 MHz and open at 350 MHz. **Reasoning that locates it:** a
+race between two of our own cogs cannot be clock-sensitive — every cog scales with sysclk together. What does
+NOT scale: the SPI bus (held at ~25 MHz — half-period 7 sysclks at 350, 5 at 250), the card's own timing, the
+debug serial line (2 Mbaud), `waitms`/`waitus`. So the bug is where our code hands work to fixed-time hardware
+and proceeds WITHOUT a completion signal; at 350 MHz the code arrives ~40% sooner in real time.
+**Excluded by reading:** iteration-count bounds too tight at 350 (`XFI_POLL_LIMIT` 16,000,000, `RX_POLL_LIMIT`
+4,000,000 — both ~0.1 s or more at 350 MHz); 32-bit clock overflow (`idle_flush_clocks` 70 M at 350,
+`ct_tick_clocks` 700 M); `waitms` past the ~6.1 s ceiling (longest is 5,000 ms). **First suspect (OPEN):**
+`6fd3172`'s MOSI/MISO teardown and rebuild after each burst proceeds on the STREAMER's completion (`WAITXFI`);
+SCK is a separate smart pin emitting its own transitions, and nothing waits for its last edge — a trailing edge
+that reaches a freshly rebuilt shifter is the half-byte misframe that commit was written to prevent. An
+inventory of every unsynchronised hardware handoff is running.
+
 ## S20 — the third socket's two LEDs light during some tests (Stephen, 2026-10-06)
 
 **Observed by Stephen:** the adapter on P8-P15 has two blue LEDs; in some tests BOTH light, never one. **The
