@@ -406,6 +406,82 @@ run observed is in `SOCKET-SHMOO-RUN-NOTES.md`.
 
 ---
 
+# ⭐ BENCH RUN ORDER — 2026-10-07, CROSSING 75. *** THIS IS THE ORDER ***
+
+**PLAN ITEM:** «#208», «#205» — the NO-WIRES run. Crossing 74: v1.7.0 could not read sector 0 on the card it was
+certified on (Gigastone 8GB, 574/574 at 350 MHz, 2026-08-12), so the environment changed since certification.
+Candidate R7: the capture fixtures on the SD lines. **Stephen, 2026-10-07: "wires are off, ready for no-wires run."**
+
+**ROOT CAUSE:** `DOCs/Analysis/UNIFIED-SYMPTOM-CAUSE-MAP-2026-10-07.md` S27 / R7 — candidate. This crossing tests it.
+
+**RIG CHANGE TO RECORD FIRST (bench-owned `rig-state`):** the capture wires are OFF — asserted: Stephen @ this
+session. Replace the [fixtures] V2-mirror line accordingly; record exactly what he says was removed if he names it.
+
+**SHA to run:** `git log --oneline -1 -- src/ diagnostic-tests/` must print **`0f6f7f8`**;
+`git log --oneline -1 -- src/micro_sd_fat32_fs.spin2` must print **`0f6f7f8`** (crossing 73/74's builds, unchanged).
+
+**BUILD:** **TODAY** (no `-D`) and **V170** (`-D SD_TEST_KNOWN_GOOD`), 350 MHz, exactly as crossing 74.
+
+**CARD: Gigastone 8GB `$0001_B9D5`** — seated since crossing 74, EDGE socket. Format authority: Stephen 2026-09-12.
+
+⚠ **Ask Stephen for a power cycle first** (the rig was just handled). Run 1's reformat is the first program after it.
+**Stop and hand back** if two reformats in a row print `FORMAT FAILED`.
+
+⭐ **BOARD TIME: about 25 minutes** — 8 runs, each after a checked reformat.
+
+⛔ **Every command is one bare allowlisted call**: `--reformat-only` (checked `Card reformatted`) before **every**
+run, then `run_test.sh …/<suite>.spin2 [-D SD_TEST_KNOWN_GOOD] -t N`. Never chain, never parallel, no re-runs.
+⛔ Do not stop at a test failure.
+
+## THE RUNS — alternating arms (crossing 74's order, so the two are directly comparable)
+
+| # | suite | arm | `-t` |
+|---|---|---|---|
+| 1 | `SD_RT_read_write_tests` | V170 | 180 |
+| 2 | `SD_RT_read_write_tests` | TODAY | 180 |
+| 3 | `SD_RT_directory_tests` | TODAY | 120 |
+| 4 | `SD_RT_directory_tests` | V170 | 120 |
+| 5 | `SD_RT_defrag_tests` | V170 | 120 |
+| 6 | `SD_RT_defrag_tests` | TODAY | 120 |
+| 7 | `SD_RT_read_write_tests` | V170 | 180 |
+| 8 | `SD_RT_read_write_tests` | TODAY | 180 |
+
+## Pre-registered readings — the container decides from these, the bench copies them
+
+| reading | means |
+|---|---|
+| **V170 `mount() returned 0`** (it reads sector 0 again) | **R7 confirmed: the capture fixtures shifted the bus timing.** Every result since they went on was measured on a different electrical bus |
+| V170 still `-7` | R7 excluded for S27 — the toolchain or the harness is next |
+| TODAY reaches totals with cog 0 alive, where it lost cog 0 with the wires on | the fixtures are in the cog-death trigger too |
+| TODAY still loses cog 0 | the fixtures are not the whole story for R1 |
+| V170 mounts AND reaches totals with cog 0 alive where TODAY loses cog 0 | the known-good swap finally reads: the driver diff is in R1's trigger |
+
+## The seven attributes
+
+**purpose** test R7 (fixtures) and read the swap on the certified rig · **hardware risk** formatting the 8GB
+(authorised) · **who can observe** the bench agent; Stephen for the cycle · **runs that carry state** none · **run
+length** ~25 min · **repeatability** read_write ×2 per arm, others ×1 · **variant matrix** one SHA, two arms, one card,
+no wires.
+
+## Read into the hand-back
+
+The rig change as recorded in `rig-state`. One row per run: order · suite · arm · UTC start · V170 `mount() returned`
+value · totals or die point · every `OBSERVER DOWN` / `LEFT` / `STOPPED without finishing` line verbatim · `IMAGE
+DIFF END` count · log name. A side-by-side tally against crossing 74. Versions once.
+
+## THE HAND-BACK
+
+Observations into `SOCKET-SHMOO-RUN-NOTES.md` **first**, commit, then flip and enter the wait:
+
+```bash
+$(git rev-parse --show-toplevel)/tools/baton_flip.sh .claude/baton-round-16 container "<what you ran, what it showed>"
+~/.claude/skills/dual-agent-handoff/references/baton.sh wait .claude/baton-round-16 bench
+```
+
+Stop anything you start in the background before reporting. If the SHA gate fails at pickup, hand back without running.
+
+---
+
 # BENCH RUN ORDER — 2026-10-07, CROSSING 74. SPENT — see the status table.
 
 **PLAN ITEM:** «#208», «#205» — the known-good swap on a card the known-good lineage was good on. Stephen
