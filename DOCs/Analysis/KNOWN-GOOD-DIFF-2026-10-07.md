@@ -1,0 +1,60 @@
+# Known-good diff — what changed since v1.7.0, and when the failures appeared
+
+**Task:** «#208», «#205». **Date:** 2026-10-07. **Why this exists:** Stephen, 2026-10-07 — *"This driver was rock
+stable, and the purpose of this effort was to add instrumentation so we could analyze the transactions and timing
+of the transactions on the SPI bus … This effort has somehow resulted in causing this problem … Is there any
+relationship between the two efforts? Yes."* The hunt is anchored on the last certified state (v1.7.0, tag
+`v1.7.0` = `450b057`, 2026-08-14) and on the diff since. This is the CHEAP pass (Stephen: option 3's dated table
+first, then the known-good swap, then all of option 3). The full classification of the diff is still owed.
+
+**Scale:** the driver is 9,741 lines at v1.7.0 and ~15,700 now; `diff` reports ~8,400 changed lines over 141
+commits.
+
+## 1 · The changes that sit in the timed path or change the test architecture
+
+| change | commit | date | where it runs | motivated by |
+|---|---|---|---|---|
+| Read phase pad `align_delay = hp` → `hp + ALIGN_OFFSET_DEFAULT` (+5) | `0c6de31` | 08-26 | every streamer read burst | socket characterization 08-17 |
+| Write path WYPIN fix, hp=5 write cliff fix | `61c4811`, `30be195` | 08-25/26 | every write burst | phase sweeps |
+| Thirteen diagnostic captures moved out of the read window | `16a5248` | 08-27 | read burst | capture vehicle |
+| **Observer harness**: suites run on a launched cog; cog 0 watches | `eee9d93` | 08-30 | every suite | "the tests now run somewhere we can watch them" |
+| Mailbox sequence stamp/check (`SD_INCLUDE_MAILBOX_CHECK`) | `548cf0e` | 09-02 | `send_command` and worker dispatch, hub writes | desync hunt |
+| `WAITXFI` → bounded `POLLXFI` loop + `XSTOP` teardown | `6ec5949` | 09-04 | every burst (6 sites) | capture vehicle wedges |
+| Clock state applied by the worker (`CMD_APPLY_CLOCK_STATE`) | `4bead7f` | 09-13 | speed changes | bus ownership |
+| Streamer-captures-IN corrections | `745c19f` | 09-22 | burst sites | capture study |
+| **Worker phase marks** (phase instrument) | `6cc9a61` | 09-23 | ~10 hub writes in the worker incl. every sector read | wedge hunt |
+| MOSI/MISO out of smart mode and rebuilt around EVERY burst | `6fd3172` | 10-04 | every burst | half-byte slip found by capture (crossing 57) |
+| Card CRC checking on by default + write retry | `b45c340` | 10-05 | every command | TD-011 |
+| Observer invariant watch (continuous polling) | `d89d78c` | 10-06 | cog 0 | crossing 66 |
+
+## 2 · When the failures appeared (compiler era E2 only — E1 ≤ 09-19 is confounded by the pnut-ts v1.55.5 fold)
+
+| crossing | date | build | what it showed |
+|---|---|---|---|
+| 49 | 09-23 | `72eab45` | multicog wedge at test #10; observer ticking |
+| **50** | 09-23 | `6cc9a61` (+ phase instrument) | **10 of 15 runs die early, observer silent after t=0 (S50)** |
+| 52-53 | 10-02/03 | control `69d4f9c` | S50 not reproduced in 4 runs; S50 seen on the deliberate stack-overrun arm |
+| 58 | 10-04 | `6fd3172` | targeted suites all green |
+| 59 | 10-04 | `6fd3172` | gate 1 Lexar `FAILED SUITES (2)` |
+| 61 | 10-05 | `b45c340` | 4 suites silent |
+| 65 | 10-05 | `05f0e66` | Lexar 4 / 8GB 15 failing |
+| 66, 68 | 10-06 | + invariant watch | Lexar 19, then 22 failing — same driver |
+| 69-70 | 10-07 | + image diff | 350 MHz: cog 0 dies silently during `freeSpace()`; 250 MHz: 16 of 16 clean |
+
+**What the table says:** the silent-observer death first appears the day the phase instrument landed (crossing
+50), and every later instrument moved the failure rate or the failure point. It does not yet say whether the
+cause is an instrument, a burst-path change, or their interaction.
+
+## 3 · The next discriminator — the known-good swap
+
+`src/regression-tests/micro_sd_fat32_fs_v170.spin2` is the v1.7.0 driver **verbatim** (md5
+`6cfbc8c48a856ebd2f6bb24de30b7f82`, equal to `git show v1.7.0:src/micro_sd_fat32_fs.spin2`). `-D
+SD_TEST_KNOWN_GOOD` links it into read_write, directory and defrag under today's harness and observer; v1.7.0 has
+no mailbox watch, so the arm registers a static stand-in block and cog 0 keeps the same polling reads. Without the
+symbol the three suites are byte-identical to the previous build (verified by md5). stress is not armed: it calls
+five mailbox getters v1.7.0 does not have.
+
+Readings: v1.7.0 survives at 350 MHz where today's driver loses cog 0 → **the driver diff is implicated** (next:
+bisect it along §1). v1.7.0 loses cog 0 the same way → **the harness/observer/toolchain is implicated**, not the
+driver diff. API changes since v1.7.0 (e.g. `f9047b2`'s count→status) may fail individual tests on the old driver;
+the reading is the death shape, not the pass count.
