@@ -30,7 +30,7 @@ and quietly does something other than what its source says. Every row marked **S
 | **P2** | true of any P2 project · **TREE** — this tree's own arrangement, arguable elsewhere |
 
 **Pointers:** `AN §n` = `DOCs/Agent-Reports/P2KB-CONTRIBUTIONS-RUNNING-LOG.md` (the application
-note — mechanism and worked cases) · `DT §n` = `DOCs/P2-DEVELOPMENT-TECHNIQUES.md` (our practice,
+note — mechanism and worked cases) · `DT §n` = `DOCs/Plans/ext-agents/P2-DEVELOPMENT-TECHNIQUES.md` (our practice,
 with file:line) · `RS §n` = `DOCs/Agent-Reports/P2KB-RESEARCH-DEBUG-AND-STACK-2026-08-30.md`
 (primary sources for the DEBUG region, the ISR and the stacks).
 
@@ -341,7 +341,7 @@ check whether anything else writes the pins involved — **the debugger included
 | document | what it adds beyond this register |
 |---|---|
 | `DOCs/Agent-Reports/P2KB-CONTRIBUTIONS-RUNNING-LOG.md` | The application note: mechanism, evidence tags, and three worked cases end to end (the mount regression, the export truncation, twenty sessions measuring a completion flag) |
-| `DOCs/P2-DEVELOPMENT-TECHNIQUES.md` | The same ground as **practice in this tree**, with `file:line` citations and the technique written out |
+| `DOCs/Plans/ext-agents/P2-DEVELOPMENT-TECHNIQUES.md` | The same ground as **practice in this tree**, with `file:line` citations and the technique written out. ⚠ A handoff file, gitignored, so a fresh clone does not carry it. Its project-independent sibling, `P2-DEBUG-AND-INSTRUMENTATION-TECHNIQUES.md`, sits beside it |
 | `DOCs/Agent-Reports/P2KB-RESEARCH-DEBUG-AND-STACK-2026-08-30.md` | Primary sources for the DEBUG region, the debug ISR, the Spin2 stacks and inline PASM, plus an applicability table against this tree |
 | `DOCs/Reference/P2-LOCK-SEMANTICS.md` | The hub-RTL study behind LCK-1 … LCK-4 |
 | `DOCs/Reference/P2-INTER-COG-CHANNELS.md` | The full inter-cog channel table behind PIN-1 |

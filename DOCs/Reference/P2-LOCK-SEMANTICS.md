@@ -113,4 +113,4 @@ per §2 it is the *only* thing that reclaims the number.
 ---
 
 *Recorded 2026-09-08. Cross-references: `P2-INTER-COG-CHANNELS.md` (the lock row this explains),
-`../P2-DEVELOPMENT-TECHNIQUES.md` §7.1 (the entry this supersedes).*
+`../Plans/ext-agents/P2-DEVELOPMENT-TECHNIQUES.md` §7.1 (the entry this supersedes).*
