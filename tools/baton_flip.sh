@@ -40,17 +40,31 @@
 # `fatal:` and no remedy. Verified by shimming `git log` to fail while `git status`
 # succeeds -- the actual shape of the intermittent failure.
 #
-# Usage:  tools/baton_flip.sh <baton-file> <new-holder> "<doing text>"
+# WHAT IS PASSED THROUGH TO CENTRAL. Central's baton-flip.sh needs `--from <side>` (the
+# side handing the baton over) and, for any holder other than the authoring side, the
+# run sheet (RUN_SHEET) and, for a diagnosis, the hypothesis ledger (HYPOTHESIS_DOC).
+# This wrapper supplies the sheet itself, defaults the ledger to
+# DOCs/Analysis/HYPOTHESIS-LEDGER.md (the caller's HYPOTHESIS_DOC overrides it)
+# and clears SEPARATE_CLONE: the bench shares this working tree, so there is nothing
+# to push and the sheet is read in place.
+#
+# Usage:  tools/baton_flip.sh --from <side> <baton-file> <new-holder> "<doing text>"
+#   <side> is `container` or `bench`: the side that holds the baton now.
+#   Pass the doing text in single quotes, or `-` and put it on stdin.
 set -e
-BATON="${1:?usage: baton_flip.sh <baton-file> <holder> <doing>}"
-HOLDER="${2:?}"
-DOING="${3:?}"
+USAGE='usage: baton_flip.sh --from <side> <baton-file> <holder> <doing>'
+[ "${1:-}" = "--from" ] || { echo "$USAGE" >&2; echo "baton_flip: --from <side> is required -- say which side is handing the baton over." >&2; exit 1; }
+FROM="${2:?$USAGE}"
+shift 2
+BATON="${1:?$USAGE}"
+HOLDER="${2:?$USAGE}"
+DOING="${3:?$USAGE}"
 
 GIT_TOPLEVEL="$(cd "$(dirname "$0")/.." && pwd)"
 
 SCOPE="src/ diagnostic-tests/"
 # The live run sheet, for the plan-item precondition below.
-SHEET_FOR_PLAN="$(cd "$(dirname "$0")/.." && pwd)/DOCs/Plans/ROUND-16-RUN-SHEET.md"
+SHEET_FOR_PLAN="$GIT_TOPLEVEL/DOCs/Plans/ROUND-16-RUN-SHEET.md"
 CENTRAL="$HOME/.claude/skills/dual-agent-handoff/references/baton-flip.sh"
 
 [ -x "$CENTRAL" ] || {
@@ -306,6 +320,13 @@ if [ -f "$SHEET_FOR_PLAN" ]; then
     printf 'root cause : %s\n' "$ROOT_TEXT"
 fi
 
-# Central owns the decision. It re-checks clean+staged and execs `baton.sh hold`;
-# if it refuses, the banner above is informational and the exit code is central's.
-exec "$CENTRAL" "$BATON" "$HOLDER" "$DOING" $SCOPE
+# Central owns the decision. It re-checks clean+staged, checks the run sheet's PURPOSE /
+# SETTLES / CERTIFIES lines (and, for a diagnosis, the hypothesis ledger) when the
+# holder is not the authoring side, then execs `baton.sh hold --from`; if it refuses,
+# the banner above is informational and the exit code is central's.
+RUN_SHEET="$SHEET_FOR_PLAN"
+export RUN_SHEET
+unset SEPARATE_CLONE
+HYPOTHESIS_DOC="${HYPOTHESIS_DOC:-$GIT_TOPLEVEL/DOCs/Analysis/HYPOTHESIS-LEDGER.md}"
+export HYPOTHESIS_DOC
+exec "$CENTRAL" --from "$FROM" "$BATON" "$HOLDER" "$DOING" $SCOPE

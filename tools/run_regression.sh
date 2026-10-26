@@ -1381,7 +1381,7 @@ _baton_beat() {
         if [[ "$_BATON_WARNED" != true ]]; then
             echo -e "${YELLOW}  ⚠ baton: beat REFUSED — '${holder}' does not hold ${BATON_FILE}.${NC}"
             echo -e "${YELLOW}     This sweep will emit NO heartbeats. Take custody first:${NC}"
-            echo -e "${YELLOW}     baton.sh hold \"\$BATON_FILE\" ${holder} \"regression sweep\"${NC}"
+            echo -e "${YELLOW}     baton.sh hold --from <current holder, see baton.sh show> \"\$BATON_FILE\" ${holder} \"regression sweep\"${NC}"
             _BATON_WARNED=true
         fi
     fi
