@@ -80,7 +80,7 @@ Both defects occur only when **rewriting an existing file**. Create-once, write-
 
 ## 3. v1.7.0 — error reporting
 
-Source audit: `DOCs/Analysis/ERROR-REPORTING-AUDIT-2026-07-31.md`. 24 findings, 21 classified user-affecting.
+Source: the public-API error-flow audit of 2026-07-31. 24 findings, 21 classified user-affecting.
 
 ### 3.1 Unchecked metadata writes
 
@@ -195,7 +195,7 @@ A failing set that migrates between builds is evidence for a marginal phase that
 
 ### 4.2 Hypotheses refuted
 
-**Stack overflow corrupting SPI pin configuration.** The memory map made this plausible — 20 bytes separate the end of the worker stack from `cs`. *(Addresses below are quoted from `POST-V161-ROOT-CAUSE-ANALYSIS.md`, which read them from a build map. They have not been re-derived for the v1.7.0 tree, where `cog_stack_end_mark` now sits between the stack and the guard; treat them as the layout at the time of that investigation.)*
+**Stack overflow corrupting SPI pin configuration.** The memory map made this plausible — 20 bytes separate the end of the worker stack from `cs`. *(Addresses below are quoted from the post-v1.6.1 root-cause investigation, which read them from a build map. They have not been re-derived for the v1.7.0 tree, where `cog_stack_end_mark` now sits between the stack and the guard; treat them as the layout at the time of that investigation.)*
 
 | Symbol | Address | Offset past stack end |
 |---|---|---|
@@ -313,8 +313,8 @@ driver as tagged at v1.6.1 and again on v1.7.0.
 
 **Released exposure was confined to `writeSectorsRaw()`.** The filesystem never touches
 the multi-block path. Instruments: `SD_prefix_write_probe` (caller-buffer sweep, reaches
-multi-block only), `SD_prefix_single_probe` + `run_prefix_single_sweep.sh` (DAT-displacement
-sweep, the only way to move the internal buffer the single-block path streams from).
+multi-block only), `SD_prefix_single_probe` (DAT-displacement
+sweep, driven by a script that walks every pad value; the only way to move the internal buffer the single-block path streams from).
 
 Two methodological notes worth keeping:
 
@@ -340,7 +340,7 @@ Every one of the 32 points returned `CORRECT`, measured by a buffer-alignment sw
 
 **Coverage this does not reach.** The single-sector path. `writeSectorRaw()` bytemoves the caller's data into the driver's internal `buf` and writes from there, so its streamer source address is fixed by the DAT layout and cannot be varied at runtime. Its layout coverage remains incidental — the regression suites' 27 top-level binaries place `buf` at 27 different addresses, all green — rather than designed.
 
-The original acceptance test in `LAYOUT-SENSITIVITY-ROOTCAUSE-ANALYSIS.md` §6 step 4 specified N ∈ {1, 2, 4, 8, 12, 36, 60} bytes of DAT displacement. That set reaches four distinct slice positions with one duplicate; the runtime sweep above reaches all eight, once each, without recompiling.
+The original acceptance test, as planned in the layout-sensitivity root-cause investigation, specified N ∈ {1, 2, 4, 8, 12, 36, 60} bytes of DAT displacement. That set reaches four distinct slice positions with one duplicate; the runtime sweep above reaches all eight, once each, without recompiling.
 
 **Also confirmed, run first as the decisive fork:** a sector written by a failing build, read back by a passing build. Shifted data was present **on the card**, not introduced by the capture path — which located the defect on the write side.
 
@@ -430,10 +430,7 @@ A failure appearing on one card and not the other is treated as geometry-depende
 
 | Document | Contents |
 |---|---|
-| `DOCs/Analysis/ERROR-REPORTING-AUDIT-2026-07-31.md` | The 24 findings, per-finding, with call sites |
-| `DOCs/Analysis/LAYOUT-SENSITIVITY-ROOTCAUSE-ANALYSIS.md` | §4 in full: measurements, refuted hypotheses, fix ordering |
-| `DOCs/Analysis/POST-V161-ROOT-CAUSE-ANALYSIS.md` | §5.1/§5.2 attribution |
-| `DOCs/Analysis/REGRESSION-COVERAGE-ANALYSIS-2026-08-10.md` | The 12-finding coverage audit |
+| `DOCs/ERROR-HANDLING-GUIDE.md` | The error contract as it stands today |
 | `DOCs/SD-CARD-DRIVER-THEORY.md` | Architecture; current streamer sequences and the phase invariant |
 | `DOCs/SPI-PHASE-MARGIN-API.md` | Phase-margin diagnostic surface; sawtooth measurement |
 | `DOCs/MIGRATION-GUIDE-v1.7.0.md` | Consumer-visible changes; §0 data-recovery note |
@@ -462,8 +459,8 @@ comment at `writeSector()`; both corrected, and the DAT comment now carries an e
 instruction not to re-narrow it.
 
 **Why it survived review:** the claim appeared in three of our own artifacts, but the DAT
-comment and the sprint context note were both written *from*
-`LAYOUT-SENSITIVITY-ROOTCAUSE-ANALYSIS.md`. Agreement was propagation, not corroboration.
+comment and a working note were both written *from* the layout-sensitivity
+root-cause investigation. Agreement was propagation, not corroboration.
 
 **Retained and sufficient:** `RDFAST` has documented variable latency; it sat inside the
 phase window; phase was therefore not a compile-time constant.
@@ -475,8 +472,8 @@ phase window; phase was therefore not a compile-time constant.
 **Withdrawn because:** `36 mod 8` was computed on a byte count. Slices are long-granular
 (P2KB's "1 long per clock" / "4 bytes per clock" block-transfer rate requires it), so 36
 bytes is 9 longs ≡ 1 slice. Dropped rather than corrected — the quantity was never
-load-bearing. Origin `LAYOUT-SENSITIVITY-ROOTCAUSE-ANALYSIS.md:130`, which carries the
-same error at line 53 (`42 ≡ 2 (mod 8)`).
+load-bearing. It originated in the layout-sensitivity root-cause investigation, which
+carried the same error in a second place (`42 ≡ 2 (mod 8)`).
 
 **Retained:** the measurement itself — DAT symbol `$4A1F` → `$4A43`, +36 bytes.
 
@@ -485,8 +482,8 @@ same error at line 53 (`42 ≡ 2 (mod 8)`).
 **Was:** "The driver's DAT was deliberately displaced by 1, 2, 4, 8, 12, 36 and 60 bytes
 and the suites re-run at each: all pass."
 
-**Withdrawn because:** that is the *plan* at `LAYOUT-SENSITIVITY-ROOTCAUSE-ANALYSIS.md`
-§6 step 4 ("the actual acceptance test … All must pass"), not a result. No transcript
+**Withdrawn because:** that is the *plan* in the layout-sensitivity root-cause
+investigation ("the actual acceptance test … All must pass"), not a result. No transcript
 exists. The same claim had propagated to `SD-CARD-DRIVER-THEORY.md` and
 `SPI-PHASE-MARGIN-API.md`; both corrected. See §4.7 for current status.
 

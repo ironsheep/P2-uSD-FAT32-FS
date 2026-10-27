@@ -455,9 +455,9 @@ The write path is already spec-compliant. The card validates write CRC and retur
 ## 8. References
 
 - `DOCs/Research/CRC-INDUSTRY-PRACTICE.md` — Industry conventions from Perplexity research
-- `DOCs/Specs/Part1_chunks/chunk_ao` — Section 7.3.3 (SPI Data Response Token)
-- `DOCs/Specs/Part1_chunks/chunk_ad` — Section 4.3.4 (Data Write Protocol)
-- `DOCs/Specs/Part1_chunks/chunk_an` — Section 7.2.4 (SPI Write Operations)
-- SD Physical Layer Simplified Specification Version 9.10
+- SD Physical Layer Simplified Specification Version 9.10 (from the SD Association; see `DOCs/Specs/README.md`):
+  - Section 7.3.3 (SPI Data Response Token)
+  - Section 4.3.4 (Data Write Protocol)
+  - Section 7.2.4 (SPI Write Operations)
 
 ---

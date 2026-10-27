@@ -143,7 +143,7 @@ SCR: $02 $45 $84 $8F $33 $33 $30 $39
 | Mount | PASS | CMD18 warmup removed; CMD12 tolerance added |
 | Regression | PASS | 20/20 suites, 407+ tests (2026-03-05) |
 
-**CMD12 Anomaly (RESOLVED):** This card exhibits a CMD12 framing anomaly — the card's read-ahead pipeline starts streaming the next sector before CMD12 can stop it, producing an invalid R1 response ($E0). The driver handles this with CMD12 tolerance + CS deassert recovery. Data integrity is 100% — all sectors arrive with valid CRC-16. Full analysis: [CMD12-SPCE-ANALYSIS.md](../Analysis/CMD12-SPCE-ANALYSIS.md).
+**CMD12 Anomaly (RESOLVED):** This card exhibits a CMD12 framing anomaly — the card's read-ahead pipeline starts streaming the next sector before CMD12 can stop it, producing an invalid R1 response ($E0). The driver handles this with CMD12 tolerance + CS deassert recovery. Data integrity is 100% — all sectors arrive with valid CRC-16. Mechanism and the driver's response: [SD-CARD-DRIVER-THEORY.md](../SD-CARD-DRIVER-THEORY.md), *Stopping a multi-block read: CMD12 and the read-ahead race*.
 
 ### Benchmark Results (Smart Pin SPI + Multi-Sector)
 

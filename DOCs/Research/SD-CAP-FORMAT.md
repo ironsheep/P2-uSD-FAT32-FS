@@ -195,7 +195,6 @@ verdict — but **not which driver build produced the capture.** On 2026-09-01 t
 more than anything else in the file: the thirteen diagnostic statements `SD_INCLUDE_DEBUG` compiles
 into `readSector`'s S3 and S5 windows are *inside the intervals R6 and R12 measure*, so two captures
 with byte-identical headers can differ by three-fold in those rows and nothing in the file says why.
-(See `SD-EDGE-MEASUREMENT-RECORD.md` §4 and punch item (u).)
 
 **This field is NOT YET SPECIFIED, deliberately.** A header field that misreports a build is worse
 than no field at all — the format's own rule is that *integrity is not validity*, and a flawlessly
@@ -291,14 +290,14 @@ constant, so `HARNESS_CONTINUITY` and `CERT_EXPORT` emit it with no card present
 - A capture with **no** `features=` key predates 2026-09-06 and cannot identify its build. The caveat
   that used to apply to every capture now applies only to those.
 
-⚠ `SD-EDGE-MEASUREMENT-RECORD.md` section 4 records the case this field exists for. Its
+⚠ The three-fold row differences described above are the case this field exists for. The
 `host_tree_clean=no` caveat is separate and still stands: a populated `features=` does not make a
 capture attributable to an exact source state.
 
 ### ✅ SPECIFIED 2026-09-06 — `srcmir=` / `srcmirmodel=`, the source-vs-mirror observer gate (task #179)
 
 `gates=` grew from nine tokens to twelve with the three-channel standing observer gate
-(`DOCs/Analysis/OBSERVER-GATE-3CH-DESIGN.md`): `G10`/`G11`/`G12` are the source-vs-mirror
+(described in `SD-BUS-INSTRUMENT-GUIDE.md`): `G10`/`G11`/`G12` are the source-vs-mirror
 verdicts for MISO, MOSI and CS. The verdicts alone are an opinion with no numbers behind them,
 which is the gap these two keys close.
 

@@ -25,7 +25,7 @@ This section documents ALL fields available from SD card registers and indicates
 
 **Driver Usage:** MID is read and exposed via `getManufacturerID()` for card identification only. The driver applies **no manufacturer-specific behavior** — SPI speed is `min(TRAN_SPEED, 25 MHz)` for every card regardless of brand.
 
-> **Note (audited 2026-05-18):** Earlier revisions of this catalog and the driver comments claimed MID `$27` (Phison/PNY) triggered a 20 MHz SPI cap. This was never implemented — it originated as a *proposal* in `DOCs/Research/PNY-MICROSD-SPI-ISSUES.md` (Jan 2026). Characterization showed every Phison/`$27` card runs reliably at 25 MHz, so the per-brand speed cap was evaluated and **deliberately not adopted**. The stale claims were removed.
+> **Note (audited 2026-05-18):** Earlier revisions of this catalog and the driver comments claimed MID `$27` (Phison/PNY) triggered a 20 MHz SPI cap. This was never implemented — it originated as an early-2026 *proposal*. Characterization showed every Phison/`$27` card runs reliably at 25 MHz, so the per-brand speed cap was evaluated and **deliberately not adopted**. The stale claims were removed.
 
 ### CSD Register (Card Specific Data) - 16 bytes
 
@@ -195,11 +195,11 @@ A driver that hard-fails on a data-CRC mismatch rejects every card in this class
 
 > CRC-validation / CRC error-injection regression suites implicitly assume a *real-CRC* card. On a dummy-CRC card those specific tests are **inapplicable** and must not be read as failures.
 
-Full analysis, recognition procedure, and driver fix design: [`DOCs/Analysis/DUMMY-DATA-CRC-ANALYSIS.md`](../Analysis/DUMMY-DATA-CRC-ANALYSIS.md).
+Recognition procedure and what the driver does about it: [COUNTERFEIT-CARDS.md](COUNTERFEIT-CARDS.md).
 
 ### Counterfeit classification (preliminary, under refinement)
 
-Counterfeit SD cards (forged silicon, fake capacity, dummy CRC, lying CSD) cluster — many indicators show up together. Single indicators are noisy; combinations are diagnostic. The classifier below scores observed CID/CSD/empirical fields against a weighted rubric; design rationale and the running investigation log live in [`DOCs/Analysis/COUNTERFEIT-ASDFG-SDSC-INVESTIGATION.md`](../Analysis/COUNTERFEIT-ASDFG-SDSC-INVESTIGATION.md).
+Counterfeit SD cards (forged silicon, fake capacity, dummy CRC, lying CSD) cluster — many indicators show up together. Single indicators are noisy; combinations are diagnostic. The classifier below scores observed CID/CSD/empirical fields against a weighted rubric, applied by hand (the driver computes no score); how to read it and what the driver does about these cards is in [COUNTERFEIT-CARDS.md](COUNTERFEIT-CARDS.md).
 
 | # | Indicator | Weight |
 |:---:|---|:---:|
@@ -227,7 +227,7 @@ Counterfeit SD cards (forged silicon, fake capacity, dummy CRC, lying CSD) clust
 | `Samsung_00000_1.0_D9FB539C_201408` (Chinese #2) | **6** | #2 PNM zeros (+2), **#3 Samsung MID with `"00000"` PNM (+4)** | **LIKELY COUNTERFEIT** |
 | `SanDisk_SU08G_8.0_0AA81F11_201010` (Chinese #1) | 0 (from CID) | — | needs empirical re-characterization (CID alone looks legitimate; physical-card suspicion not yet confirmed in silicon) |
 
-Cards being investigated in `COUNTERFEIT-ASDFG-SDSC-INVESTIGATION.md` that will be added to this catalog once the investigation closes:
+The two `asdfg` SDSC cards, both catalogued above:
 
 | Card | Score | Classification |
 |---|:---:|---|

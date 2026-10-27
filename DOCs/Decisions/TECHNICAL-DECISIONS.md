@@ -879,12 +879,12 @@ Symptoms: `$A3→$D1`, `$D0→$E8`, `DEADBEEF→EF56DF77`, `$55AA→$2AD5`.
 
 **Note:** readSector uses the same `pinclear(_miso)` / `pinf(_miso)` pattern for MISO before the streamer RX. This works correctly on all cards tested.
 
-**Addendum 2026-10-04 (task 209): the cycle covers the OTHER data pin too.** Finding 4's "SCK is
+**Addendum 2026-10-04: the cycle covers the OTHER data pin too.** Finding 4's "SCK is
 safe" holds for SCK itself, but SCK clocks every sync-serial smart pin whose B-input it drives — and
 during a write burst that includes MISO (`P_SYNC_RX`), which this decision left in smart-pin mode;
 during a read burst, MOSI. A burst whose SCK count is not a multiple of 8 cycles leaves that pin's
 shifter mid-word, and every later byte through it is misframed until the pin is reset (measured on
-the read side, crossing 57). Every streamer burst now also takes the other data pin out of
+the read side). Every streamer burst now also takes the other data pin out of
 smart-pin mode — MISO floating on a write, MOSI driven high on a read — and resets and rebuilds it
 afterwards with `pinfloat` → `WRPIN` → `WXPIN` → `pinh`, on every exit path.
 
@@ -927,11 +927,11 @@ This clears the reserved high 4 bits along with the low 28.
 
 ## TD-009: CMD13 Compatibility — Probe + Advisory API
 
-> **Updated (2026-03-06):** Root cause corrected — driver R1 parsing error, not card defect. See **[CMD13-ROOT-CAUSE-ANALYSIS.md](../Analysis/CMD13-ROOT-CAUSE-ANALYSIS.md)**. Bypass infrastructure retained pending user validation.
+> **Updated (2026-03-06):** Root cause corrected — driver R1 parsing error, not card defect. See *Finding R1: skip bytes with bit 7 set* in **[SD-CARD-DRIVER-THEORY.md](../SD-CARD-DRIVER-THEORY.md)**. Bypass infrastructure retained as a safety net.
 
 **Date**: 2026-03-05
 **Status**: DECIDED — Strategy A (probe at init) + Strategy C (cardWarnings API). **Under review** pending bit-7 R1 fix validation.
-**Analysis**: ~~[CMD13-COMPATIBILITY-ANALYSIS.md](../Analysis/superseded/CMD13-COMPATIBILITY-ANALYSIS.md)~~ → [CMD13-ROOT-CAUSE-ANALYSIS.md](../Analysis/CMD13-ROOT-CAUSE-ANALYSIS.md)
+**Analysis**: the original "card defect" diagnosis was withdrawn; the corrected account is *Finding R1: skip bytes with bit 7 set* in [SD-CARD-DRIVER-THEORY.md](../SD-CARD-DRIVER-THEORY.md)
 
 ### Background
 
@@ -979,7 +979,7 @@ Six strategies were evaluated across two dimensions — detection and reporting:
 Once the bit-7 R1 fix (`(resp & $80) == 0`) is implemented in `cmd()` and `checkCardStatus()` and validated on the user's AData card:
 - If CMD13 works correctly on all cards → remove `cmd13_reliable` flag, probe, bypass, and `CW_CMD13_UNRELIABLE` warning
 - If edge cases remain → keep the probe infrastructure as a secondary safety net
-- CS deassert recovery for CMD12 is a separate mechanism and is unaffected — see [CMD12-SPCE-ANALYSIS.md](../Analysis/CMD12-SPCE-ANALYSIS.md)
+- CS deassert recovery for CMD12 is a separate mechanism and is unaffected — see *Stopping a multi-block read: CMD12 and the read-ahead race* in [SD-CARD-DRIVER-THEORY.md](../SD-CARD-DRIVER-THEORY.md)
 
 ---
 
@@ -987,7 +987,12 @@ Once the bit-7 R1 fix (`(resp & $80) == 0`) is implemented in `cmd()` and `check
 
 **Date**: 2026-03-05
 **Status**: DECIDED — Downgrade two checks; keep VBR backup as FAIL
-**Analysis**: [AUDIT-SEVERITY-ANALYSIS.md](../Analysis/AUDIT-SEVERITY-ANALYSIS.md)
+**Analysis**: *Which Inconsistencies Are Benign* in [SD-FAT32-AUDIT-THEORY.md](../Utils/SD-FAT32-AUDIT-THEORY.md)
+
+> **Current behaviour.** The audit now runs as the read-only mode of the fsck engine. It
+> accepts partition type `$0B` or `$0C`, and it reports a backup-VBR or backup-FSInfo
+> mismatch as a repair needed (`STATUS: REPAIRS NEEDED`) rather than as a `[FAIL]` or a
+> warning. The table below records the decision as made.
 
 ### Background
 
@@ -1027,8 +1032,8 @@ Research confirms both are normal. Every mainstream OS mounts such volumes witho
 ## TD-011: Card CRC Checking (CMD59) On by Default for Cards That Prove Enforcement, and a Bounded Write Retry
 
 **Date**: 2026-10-05
-**Status**: DECIDED — Stephen, 2026-10-05: *"yes A"* (Option A). Tasks «#205», «#207».
-**Analysis**: [GATE1-LEXAR-FAILURES-2026-10-05.md](../Analysis/GATE1-LEXAR-FAILURES-2026-10-05.md) §5
+**Status**: DECIDED — 2026-10-05.
+**Analysis**: the measurement is in *Background* below; the mechanism is in [SD-CARD-DRIVER-THEORY.md](../SD-CARD-DRIVER-THEORY.md), *Asking the card to check it — CMD59*
 
 ### Background
 
@@ -1036,7 +1041,7 @@ The gate-1 sweep of 2026-10-04 on the RED Lexar read back one sector with a sing
 returned success (fatchain #1, `$E5` → `$F5`). The driver left CMD59 off after every mount, and the leading hypothesis
 was that a bit flipped on MOSI during a write had been stored unchecked. The spec (Physical Layer 7.2.2) names only
 *command* CRC bits as "don't care" in CRC OFF mode and does not say whether CRC ON makes the card check write data, so
-crossing 60 measured it on the RED Lexar `$3354_9024` (`SD_RT_crc_validation_tests_261004-204153.log:62-63`), writing a
+it was measured on the RED Lexar `$3354_9024` (`SD_RT_crc_validation_tests`), writing a
 block with its CRC-16 deliberately inverted:
 
 | CMD59 | status | token | read-back |
@@ -1060,7 +1065,7 @@ write data as well as command frames. The driver also did not retry a CRC-reject
    (`$0B`), after the card's busy period clears, up to `MAX_WRITE_CRC_RETRIES` = 3 attempts in all (mirroring
    `MAX_READ_CRC_RETRIES`). A write error (`$0D`), an unknown token, a fatal R1 and a CMD24 that never answered do not
    retry. Exhausted retries return `E_WRITE_REJECTED`, as before.
-   *Extended 2026-10-05 (arbiter, same ruling's intent — a wire flip never fails a write a re-send would complete):* a
+   *Extended 2026-10-05 (same ruling's intent — a wire flip never fails a write a re-send would complete):* a
    **CMD24 refused on its own CRC-7** (R1 bit 3) is re-sent too, in the same loop and under the same bound, after a
    deselect and 8 recovery clocks — exactly as `readSector()` re-sends a refused CMD17. With checking on, that refusal
    is now reachable on real silicon: it is a damaged sector address the card declined to execute, where with checking
@@ -1068,7 +1073,7 @@ write data as well as command frames. The driver also did not retry a CRC-reject
 3. **A HEALTH counter**, `getWriteCRCRetryCount()`, derived after the retry loop and never inside the timed transfer.
    One counter for both re-send kinds, as `getCRCRetryCount()` counts both of the read path's: each is a wire error
    recovered, and a sibling counter would need an increment inside the loop to tell them apart.
-4. **`stop()` hands the card back in its power-up CRC mode** *(added 2026-10-05, arbiter's implementation call)*. The
+4. **`stop()` hands the card back in its power-up CRC mode** *(added 2026-10-05)*. The
    card keeps its CMD59 setting until it loses power, so the driver leaves it as it found it: `stop()` sends CMD59(0),
    through the worker, after the final unmount and before `COGSTOP`, whenever `cmd_crc_on` is TRUE. Its failure is
    logged and never fails `stop()` or changes its returned status; `commandCRCChecking()` then reads FALSE if the card

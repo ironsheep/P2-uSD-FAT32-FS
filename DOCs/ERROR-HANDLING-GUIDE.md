@@ -17,10 +17,11 @@ tutorial shows the happy path; this document covers everything after it.
 4. [handleError() — why a read or write came up short](#handleerror--why-a-read-or-write-came-up-short)
 5. [lastFlushError() — failures with no caller to return to](#lastflusherror--failures-with-no-caller-to-return-to)
 6. [Operations that can partially succeed](#operations-that-can-partially-succeed)
-7. [Booleans and status codes never mix](#booleans-and-status-codes-never-mix)
-8. [Async is one operation, owned by one cog](#async-is-one-operation-owned-by-one-cog)
-9. [Error code reference](#error-code-reference)
-10. [Checklist by program shape](#checklist-by-program-shape)
+7. [If the card is pulled — what is lost, and when](#if-the-card-is-pulled--what-is-lost-and-when)
+8. [Booleans and status codes never mix](#booleans-and-status-codes-never-mix)
+9. [Async is one operation, owned by one cog](#async-is-one-operation-owned-by-one-cog)
+10. [Error code reference](#error-code-reference)
+11. [Checklist by program shape](#checklist-by-program-shape)
 
 ---
 
@@ -181,6 +182,40 @@ and nothing else; a zero from `writeHandle()` means you asked it to write nothin
 v1.7.0 a read that failed on its very first sector returned `0`, which made a dying card
 indistinguishable from a finished file — see the migration guide.
 
+### The write contract: a short count is never benign
+
+When a write fails part-way, after some bytes were accepted, `writeHandle()` returns the
+**partial count** and leaves the reason in `handleError()`. It returns a negative code only
+when nothing was accepted. This is the C `fwrite` property, not the POSIX `write(2)` one:
+in POSIX a short write is routine and signals nothing, but here **a count shorter than
+you asked for always means something failed** — a card fault, a full disk
+(`E_DISK_FULL`) or a bad cluster chain (`E_BAD_CHAIN`) — and `handleError()` says which.
+The count alone is a reliable trigger to ask.
+
+Why a partial count rather than a bare error: it tells the caller how much of the file is
+valid. (A survey of FAT stacks found the same split: POSIX-style layers, including the
+ESP-IDF FAT filesystem layer, return a partial count; FatFs, SdFat and littlefs return a
+self-describing value instead. Both are defensible; this driver chose the first and
+supplies the second half of the answer through `handleError()`.)
+
+**A failed write is not forgotten.** A sector that fails to reach the card stays marked
+dirty in the handle's buffer. The next operation that needs that buffer tries again and,
+if it fails again, reports the failure; and the directory entry is **never updated to a
+size the card does not hold**. So the failure cannot quietly vanish behind a later
+success — the data is either still waiting to be written, or the failure is reported.
+
+**`closeFileHandle()` reports what you walked past.** It latches the *first* failure the
+handle saw. If the close itself succeeds but an earlier read or write on that handle
+failed, the close returns that earlier code instead of `SUCCESS`; a failure during the
+close itself takes precedence, because it describes the state the file is left in. So a
+`SUCCESS` from `closeFileHandle()` means every byte handed to the handle reached the card
+and the directory entry describes it. The latch is per handle, never per cog, and reading
+it does not clear it.
+
+**A failed close still frees the handle.** The status is returned, but the handle slot is
+released regardless, and anything still buffered for it is dropped with it. If you need
+the chance to retry, call `syncHandle()` first and close only when it returns `SUCCESS`.
+
 ---
 
 ## lastFlushError() — failures with no caller to return to
@@ -241,6 +276,61 @@ leaves behind:
 The governing rule behind the last few: **a leak costs space, a cross-link costs data.** On
 any partial failure the driver would rather strand a cluster than hand the same cluster to
 two files.
+
+---
+
+## If the card is pulled — what is lost, and when
+
+The microSD socket has no card-detect pin, so the driver learns a card is gone only when
+an access to it fails. By then the only question that matters is what had already reached
+the card. The driver holds exactly three kinds of not-yet-written state, and one kind it
+writes at once.
+
+| State | Where it waits | Reaches the card when |
+|---|---|---|
+| **Tail of a write handle's data** — the last partial sector, or a final full sector if the write ended exactly on a 512-byte boundary | the handle's 512-byte buffer, marked dirty | the next write moves past that sector, or on `syncHandle()`, `syncAllHandles()`, `sync()`, `closeFileHandle()`, the 200 ms idle flush, or `unmount()`/`stop()` |
+| **Directory entry** — the file's size and modification time | RAM only; on the card it still holds the size from the last sync (a newly created file: 0) | `syncHandle()`, `syncAllHandles()`, `sync()`, `closeFileHandle()`, the idle flush, `unmount()`/`stop()` |
+| **FSInfo** — the free-cluster count and next-free hint | RAM only | `sync()`, the idle flush, `unmount()`/`stop()`. Not `syncHandle()` or `closeFileHandle()` |
+| **FAT (the cluster chain)** — *written at once* | nowhere | both FAT copies are written, synchronously, as each cluster is allocated; the chain on the card always reflects every allocation |
+
+Full sectors are written to the card as the write moves on to the next one, so what is
+exposed is the tail, not the whole write.
+
+**What each pull costs**
+
+| Pulled | Result |
+|---|---|
+| After writes, before any sync or close, and less than 200 ms after the last driver call | The buffered tail is lost. The file shows its **old size** — 0 bytes for a file created this session. Sectors already written are on the card inside the file's cluster chain but beyond the recorded size, so no normal reader sees them |
+| 200 ms or more after the last driver call, when the idle flush has run | Nothing lost, provided the flush **succeeded**. It runs on its own, with no caller to return a failure to — poll `lastFlushError()` |
+| After `syncHandle()` / `sync()` | Nothing lost for the synced handles |
+| After `closeFileHandle()` | The file is complete. Only the FSInfo free-space hint may be stale; it changes only the free space shown on the next mount and is rebuilt by the driver |
+| After `unmount()` or `stop()` | Nothing lost; the card is released and may be removed or swapped |
+| During a sector write | That sector may be partly programmed. No software can prevent this, and the driver has no journal to roll it back |
+
+Two things move the idle flush further away than it looks. **The 200 ms timer restarts on
+every command the worker completes** — a read, a directory query or a write on another
+handle all count — so a program that keeps the driver busy never reaches an idle flush. And
+the flush is cancelled, to be retried at the next idle window, if a command arrives while
+it is running.
+
+**What this does and does not protect**
+
+- A failed flush leaves the handle dirty and the data in the driver's buffer, so while the
+  card is still present a later `syncHandle()` or `closeFileHandle()` can still land it.
+  Once the card is *gone* the buffered bytes exist only in RAM and cannot be saved.
+- Creating a file and writing to it is a sequence of independent sector writes, not one
+  atomic operation. A pull between them can leave an allocated cluster that no file owns.
+  That costs space, not data, and the fsck utility (`SD_FAT32_fsck`) frees it.
+- `closeFileHandle()` frees the handle even if its final flush fails (see above), so use
+  `syncHandle()` when you want to retry.
+
+**The practical rule.** If data must survive an unannounced pull, call `syncHandle()`
+(or `sync()`) at your checkpoints: a record is durable once the call returns `SUCCESS`.
+A sync costs up to three sector operations per dirty handle — the data sector, then a
+read and a write of the directory sector — so sync at the cadence your data needs, not
+after every byte. The idle flush is a safety net for the "write, then walk away, then
+pull" case, not a substitute for a checkpoint when something must be durable before the
+next line of code runs.
 
 ---
 

@@ -1,15 +1,19 @@
 # Specifications
 
-External SD and FAT32 specifications (not project-authored).
+External SD and FAT32 specifications (not project-authored). Only the MIT-licensed
+Microsoft FAT32 document is kept in this repository; the others are not redistributable
+by this project and are downloaded from their owners.
 
-## Contents
+## In this folder
 
 | Document | Description |
 |----------|-------------|
 | [MS-FAT32-Spec-MIT.pdf](MS-FAT32-Spec-MIT.pdf) | Microsoft FAT32 specification (MIT license) |
-| [MS-FAT32-Spec-fatgen103.pdf](MS-FAT32-Spec-fatgen103.pdf) | Microsoft FAT32 specification (fatgen103) |
-| [Maverick-OS-FAT32.html](Maverick-OS-FAT32.html) | Maverick OS FAT32 reference |
-| [Part1PhysicalLayer.txt](Part1PhysicalLayer.txt) | SD Physical Layer specification (text) |
-| [Part1PhysicalLayerSimplifiedSpecificationVer9.10Fin_20231201.pdf](Part1PhysicalLayerSimplifiedSpecificationVer9.10Fin_20231201.pdf) | SD Physical Layer Simplified Spec v9.10 (PDF) |
-| [SDUC-Host-Implementation-Guideline_Ver1.00.pdf](SDUC-Host-Implementation-Guideline_Ver1.00.pdf) | SDUC host implementation guideline v1.00 |
-| Part1_chunks/ | SD Physical Layer spec split into smaller sections |
+
+## Where to get the rest
+
+| Document | Where from |
+|----------|------------|
+| **SD Physical Layer Simplified Specification** (Part 1; the project's documents cite **v9.10**) | The SD Association, [sdcard.org](https://www.sdcard.org). Its licence does not allow redistribution, so this repository carries no copy. Section numbers cited in the project's documents (for example §7.2.4 Data Write, §7.3.3.1 Data Response Token) refer to that document |
+| **SDUC Host Implementation Guideline** (v1.00) | The SD Association, [sdcard.org](https://www.sdcard.org) |
+| **Microsoft FAT32 File System Specification** (`fatgen103`, the original Microsoft document) | Microsoft |

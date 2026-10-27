@@ -88,7 +88,7 @@ and cog assignment is not usually something a design controls.
   debugger's `HUBSET` carries the per-cog enables, all eight by default. A cog in the mask takes
   a debug interrupt at every `COGINIT` aimed at it, whether or not it ever prints. A cog outside
   it takes none, so clearing a cog's bit removes it from the debug mechanism, not just from
-  emitting. See `DOCs/Plans/ext-agents/P2-DEVELOPMENT-TECHNIQUES.md` §2.1. *(Corrected 2026-09-19: this bullet
+  emitting. *(Corrected 2026-09-19: this bullet
   previously said `DEBUG_COGS` gates emission only and that a `-d` build installs the ISR in
   every cog regardless.)*
 

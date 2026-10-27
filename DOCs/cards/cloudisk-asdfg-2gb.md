@@ -33,7 +33,7 @@
 
 *(Historical, superseded — see the banner above.)* This card was **supported on the External SD header only** (build flag `SD_PINS_EXTERNAL`, pins CS=20 / MOSI=19 / MISO=18 / SCK=21). On the P2 Edge module's onboard SD socket the card exhibited the same reproducible wedge as its twin Lerdisk: operations after a mount wedged until power-cycle. The wedge did **not** fire on the External SD header — believed at the time to be electrical margin (trace length / capacitance) at the Edge socket exacerbating already-buggy counterfeit silicon. That reading was wrong: the External header simply sits on ordinary GPIO rather than on the boot pins.
 
-*(Historical, superseded.)* A driver workaround routing single-block writes through multi-block CMD25 on `CW_NO_DATA_CRC` cards was designed (see `DOCs/Analysis/COUNTERFEIT-ASDFG-SDSC-INVESTIGATION.md` experiment 7 sequence). **It was never implemented and is not needed** — raw single-block writes were later shown not to wedge these cards at all.
+*(Historical, superseded.)* A driver workaround routing single-block writes through multi-block CMD25 on `CW_NO_DATA_CRC` cards was designed. **It was never implemented and is not needed** — raw single-block writes were later shown not to wedge these cards at all.
 
 ### Card Designator (post-format, FAT32, External connector, settled SPI from probe-fix)
 

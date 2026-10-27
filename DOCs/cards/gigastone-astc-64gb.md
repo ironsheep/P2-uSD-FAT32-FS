@@ -22,7 +22,7 @@
 >
 > Real-CRC card: `cardWarnings() = $00`.
 >
-> *Role recorded: 2026-08-09 (v1.7.0 sprint, «#61» §13)*
+> *Role recorded: 2026-08-09 (v1.7.0 release preparation)*
 
 ### Card Designator
 

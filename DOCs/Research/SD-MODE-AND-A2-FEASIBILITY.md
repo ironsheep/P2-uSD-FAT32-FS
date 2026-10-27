@@ -3,7 +3,7 @@
 **Date**: Feb 28, 2026
 **Context**: The current P2 uSD driver uses SPI mode (4 wires: CLK, CS, MOSI, MISO). This document examines what performance and feature gains are available by adding native SD mode with the 4-bit data bus (6 wires: CLK, CMD, DAT0-DAT3), and whether A2 Application Performance Class features are accessible and beneficial.
 
-**Source Material**: SD Physical Layer Simplified Specification Version 9.10 (local copy in DOCs/Specs/)
+**Source Material**: SD Physical Layer Simplified Specification Version 9.10 (from the SD Association; see DOCs/Specs/README.md)
 
 ---
 

@@ -486,11 +486,8 @@ md5=$(md5 -q "$binfile")    # or md5sum on Linux
 
 This produces a repeatable baseline. When you upgrade the compiler or refactor code, re-run the benchmark and diff against the previous run to detect size changes or binary drift.
 
-### Artifacts Produced by This Project's Audit
-
-| Artifact | Location | Purpose |
-|---|---|---|
-| Handle design exploration | `DOCs/Analysis/DESIGN-EXPLORATION-FILE-HANDLES.md` | Memory trade-off analysis for handle architecture |
+The memory trade-off behind the per-handle buffer design is covered under *Memory Cost*
+and *Choosing the Handle Count* in [SD-CARD-DRIVER-THEORY.md](../SD-CARD-DRIVER-THEORY.md).
 
 ---
 

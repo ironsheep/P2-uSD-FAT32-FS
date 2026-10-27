@@ -22,7 +22,7 @@ Reads sector 0 and validates the Master Boot Record:
 |------|----------------|
 | Boot signature | $AA55 at offset $1FE |
 | Bootable flag | $00 or $80 at offset $1BE |
-| Partition type | $0C (FAT32 LBA) at offset $1C2 |
+| Partition type | $0B (FAT32 CHS) or $0C (FAT32 LBA) at offset $1C2 |
 | Partition start | > 0 at offset $1C6 |
 | Partition size | > 0 at offset $1CA |
 
@@ -105,6 +105,28 @@ Uses the driver's high-level `mount()` API:
 | Free space > 0 | `freeSpace()` returns positive value |
 
 This verifies the filesystem is mountable by the actual driver, not just structurally correct at the raw sector level.
+
+## Which Inconsistencies Are Benign
+
+A card formatted by Linux `mkfs.fat`, or shipped from the factory, routinely differs from
+this driver's own formatter in three ways. All three are common on real media and every
+mainstream OS mounts such volumes, so the audit does not treat a card as defective because
+of them.
+
+| Finding | Meaning | Risk in normal use | Risk in recovery |
+|---|---|---|---|
+| **Partition type `$0B` instead of `$0C`** | Both are FAT32; `$0B` is the CHS-addressing code and `$0C` the LBA one. The on-disk format is identical | None. The driver locates the volume from the partition's LBA start field and never reads the type byte for addressing; `mount()` accepts both | None |
+| **Backup FSInfo differs from the primary** | FSInfo holds only the free-cluster count and a next-free hint, both recalculable from the FAT. Operating systems routinely update the primary and not the backup | None. Nothing reads the backup in normal operation | Negligible: a stale backup would give stale hints, and recovery rescans the FAT anyway |
+| **Backup VBR differs from the primary** | The backup boot sector (partition sector 6) is a complete copy of the BPB | None. Nothing reads the backup in normal operation | **Low but real.** If the primary boot sector became unreadable, the BPB geometry (sectors per cluster, FAT size, root cluster) cannot be recalculated from other on-disk data, so a stale backup would mislead recovery |
+
+The audit's checks follow that ranking. It **accepts** `$0B` or `$0C`. It does not check
+the MBR's CHS fields, which many tools leave unmaintained and the driver ignores. A
+backup-VBR or backup-FSInfo mismatch is reported as a repair the fsck utility would make
+("needs repair: backup VBR out of sync with the primary") and finishes the run with
+`STATUS: REPAIRS NEEDED`, not as an error: the volume is usable, and the fix --
+copying the primary over the backup -- is exactly what the fsck utility does. The MBR boot
+flag check (`$00` or `$80`) is the other place a non-standard but working card could trip
+the audit; no card has been reported to.
 
 ## Test Framework
 

@@ -6,8 +6,7 @@
 # (check_doc_counts.sh), output strings (check_doc_claims.sh), the API surface
 # (check_doc_api.sh) and source style (check_style.sh). None of them looks at whether
 # the driver notices its own failures, and that gap is the cross-cutting root cause
-# behind the July 2026 error-reporting audit
-# (DOCs/Analysis/ERROR-REPORTING-AUDIT-2026-07-31.md).
+# behind the July 2026 error-reporting audit.
 #
 # THE PATTERN THIS EXISTS TO CATCH. `writeSector()`, `readSector()`,
 # `allocateCluster()` and `searchDirectory()` all return a status a call site may

@@ -59,8 +59,8 @@ WRITE_PAD = {
     # CAVEAT THAT SURVIVES THE CORRECTION: that measurement was taken at 43.75 MHz
     # (sysclk 350, high speed). hp=4 is ALSO reached at 31.25 MHz (sysclk 250 HS) and at
     # 25.00 MHz (sysclk 200 std). Whether the residue is a function of hp or of BIT RATE
-    # has never been separated -- every residue below came from a different rate. See
-    # DOCs/Plans/BIT-CENTERING-RUN-BRIEF.md section 3; the constant-hp row settles it.
+    # has never been separated -- every residue below came from a different rate; a run
+    # holding hp constant across rates settles it.
     4:  ("safe*", "pad 4 mid-band, 2 clear each side (losing pads 2,6,10); "
                   "measured 2026-08-19 AT 43.75 MHz ONLY -- rate-transfer unverified"),
     5:  ("LOSES", "default pad 4 is on the losing phase; 3 of 5 cards surveyed corrupt"),

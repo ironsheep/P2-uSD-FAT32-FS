@@ -109,8 +109,8 @@ never-measured cell is no longer a hole in the interval scaling laws.
 
 ⛔ **This does not close `hp=6` generally.** What round 77 measured is the **interval cell**.
 The `hp=6` **pad map** — the tooth set and safe centre that the bit-centering campaign asks
-for — is a different measurand and **remains unmeasured**. Arm E of
-`../Plans/BIT-CENTERING-RUN-BRIEF.md` is what would collect it.
+for — is a different measurand and **remains unmeasured**. A bit-centering pad
+sweep at `hp=6` is what would collect it.
 
 ---
 
@@ -151,9 +151,6 @@ the card's, not ours, in which case `t_exit`'s base is the only part we can fix.
 
 | | |
 |---|---|
-| Run | Round 77, crossing 26, session 145, 2026-09-06 |
-| Plan item | B5 `«#136»` |
-| Hand-back | `../Plans/SOCKET-SHMOO-RUN-NOTES.md`, ROUND 77 |
-| Run order | `../Plans/ROUND-16-RUN-SHEET.md`, crossing 26 |
+| Run | 2026-09-06 |
 | Instrument | `diagnostic-tests/SD_bus_capture.spin2` at `bd65fcc` |
 | Driver | `6825c18` |

@@ -8,6 +8,7 @@ Tested card database with register data, benchmarks, and compatibility notes.
 |----------|-------------|
 | [CARD-CATALOG.md](CARD-CATALOG.md) | Master index of all tested SD cards |
 | [CARD-REFERENCE.md](CARD-REFERENCE.md) | Canonical 2-line designator specification |
+| [COUNTERFEIT-CARDS.md](COUNTERFEIT-CARDS.md) | Recognising counterfeit, dummy-CRC and fake-capacity cards, known examples, and what the driver does about them |
 
 ### Per-Card Data Sheets
 

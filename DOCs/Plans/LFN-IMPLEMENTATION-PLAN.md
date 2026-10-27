@@ -1183,7 +1183,6 @@ Update the `SD_INCLUDE_ALL` expansion to also define `SD_INCLUDE_LFN`:
 ### 14.1 Project Documents
 
 - `DOCs/Reference/FAT32-API-CONCEPTS-REFERENCE.md` — LFN entry structure and assembly algorithm
-- `DOCs/Analysis/REGRESSION-TEST-COVERAGE-ANALYSIS.md` — existing test coverage analysis
 - `DOCs/Plans/PUNCH-LIST.md` — outstanding issues list
 - `DOCs/SD-CARD-DRIVER-THEORY.md` — driver theory of operations
 
@@ -1191,7 +1190,7 @@ Update the `SD_INCLUDE_ALL` expansion to also define `SD_INCLUDE_LFN`:
 
 - Microsoft FAT32 File System Specification (fatgen103) — Section on VFAT long file names
 - SD Physical Layer Specification v9.10 — directory entry format
-- `DOCs/Specs/` folder — local copies of specifications
+- `DOCs/Specs/` folder — the MIT-licensed copy of the Microsoft FAT32 specification, and where to download the others
 
 ### 14.3 Driver Source (current line references, as of v1.4.2)
 
@@ -1362,10 +1361,10 @@ Phase 5 (Polish):
 ## Appendix D: Specification Compliance Audit
 
 **Audit date:** 2026-03-30
-**Source specs:** MS-FAT32-Spec-fatgen103.pdf (primary), MS-FAT32-Spec-MIT.pdf (secondary)
-**Source location:** `DOCs/Specs/`
+**Source specs:** Microsoft's FAT32 specification, `fatgen103` (primary; download it from Microsoft), and the MIT-licensed copy `MS-FAT32-Spec-MIT.pdf` (secondary)
+**Source location:** `DOCs/Specs/` holds the MIT-licensed copy; see `DOCs/Specs/README.md` for where to get the others
 
-**Note:** The SD Physical Layer spec chunks (`DOCs/Specs/Part1_chunks/chunk_aa` through `chunk_ar` and `Part1PhysicalLayer.txt`) contain zero filesystem or LFN information — they cover only the SD card hardware protocol. All LFN spec content resides in the two Microsoft FAT32 PDFs.
+**Note:** The SD Association's Physical Layer Simplified Specification contains zero filesystem or LFN information — it covers only the SD card hardware protocol. All LFN spec content resides in the two Microsoft FAT32 documents.
 
 ### D.1 Spec Requirements vs Plan Coverage
 

@@ -6,8 +6,8 @@
 **Physical mark:** unmarked (1st of pair)
 **Test Date:** 2026-08-24 (capability census)
 
-> **This record was bootstrapped from the whole-drawer capability census** —
-> `tools/bootstrap_card_records.py` against `census_drawer35_260824.log`, driver `v1.8.0`.
+> **This record was bootstrapped from the 2026-08-24 whole-drawer capability
+> census**, run on driver `v1.8.0`.
 > Every figure below is measured; nothing is inferred from a sibling card or a
 > catalog row. **No throughput figures**, because the census is read-only and
 > spends no rested write state — those belong to a later sweep.

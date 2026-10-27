@@ -221,8 +221,8 @@ reached, and a missing tier 3 is a recorded state, not a failed run.
 ### exFAT arrivals — the normal case for SDXC, and Stephen's standing ruling
 
 **Most never-seen cards above 32 GB arrive as exFAT.** The SD spec ties exFAT to
-the SDXC/SDUC classes (`DOCs/Specs/Part1PhysicalLayer.txt:15812` — *"the FAT Update
-sequence is based on the exFAT file system for SDXC/SDUC"*), and every 64 GB and
+the SDXC/SDUC classes (SD Physical Layer Simplified Specification v9.10, §4.13.2 —
+*"the FAT Update sequence is based on the exFAT file system for SDXC/SDUC"*), and every 64 GB and
 128 GB card in this drawer is SDXC. **This driver is FAT32-only.** So an exFAT
 arrival is the expected state for most of the catalog, not an anomaly and not a
 fault.
@@ -652,8 +652,8 @@ the catalog conflates "slow card" with "card the driver had to detune."
 
 > **Build the arm; do not edit the constant.** Until 2026-08-21 this step said to
 > hand-edit `_CLKFREQ` and restore it afterwards. That had two faults. It required a
-> source edit at the bench, which the bench agent is not permitted to make
-> (`dual-agent-handoff` §4.2), and *"restore when done"* is a manual step whose
+> source edit at the bench, which a measurement run should never need, and
+> *"restore when done"* is a manual step whose
 > omission is silent — every later row would carry the wrong sysclk and read as
 > correct data. `-D SYSCLK_250` cannot be left on by accident, because it lives in
 > the command rather than in the file.

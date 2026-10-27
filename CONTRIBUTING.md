@@ -1,5 +1,5 @@
-# P2-FLASH-FS - How to contribute code you write
-Propeller 2 Object for interaction with the P2 Edge onboard 16MB EEPROM
+# P2-uSD-FAT32-FS - How to contribute code you write
+Propeller 2 FAT32 filesystem driver for microSD cards
 
 ![Project Maintenance][maintenance-shield]
 

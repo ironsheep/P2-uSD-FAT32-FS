@@ -27,7 +27,7 @@ NEGATIVE LIMBS.
      on `registered` and 48 on `extended`, all `>` or `>=` (measured 2026-09-19, the day the
      container's v1.55.5 was replaced by v1.55.8). Re-run against a v1.55.5 binary if one is
      at hand; a harness that passes v1.55.5 is not measuring folding.
-History: DOCs/Analysis/PNUT-TS-CONSTANT-FOLD-GT-2026-09-12.md.
+History: DOCs/P2-HAZARD-REGISTER.md, row TCH-6.
 """
 import struct, subprocess, sys, os
 

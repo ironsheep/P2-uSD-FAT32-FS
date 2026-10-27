@@ -468,6 +468,8 @@ skips read-side CRC validation for that card — cards with real CRCs keep stric
 validation. Because such cards are also often timing-marginal, a per-card SCK
 ceiling probe (`probeSpiCeiling`, `PROBE_SCK_SAMPLES` clean reads required per
 candidate half-period, derating on the first mismatch) picks a safe clock rate.
+How to recognise such cards, and the known examples, are in
+[COUNTERFEIT-CARDS.md](cards/COUNTERFEIT-CARDS.md).
 
 **SDSC block length (CMD16).** SDHC/SDXC hardwire a 512-byte block; SDSC does
 not, and a macOS-formatted SDSC card may arrive with a different block length.
@@ -505,6 +507,27 @@ The half-period is clamped to a minimum of 4 system clocks (the hardware minimum
 - At 320 MHz: max SPI = 320/(4*2) = 40 MHz, but SD spec caps at 25 MHz
 - At 200 MHz: half_period=4 yields exactly 25 MHz
 - Below 200 MHz: SPI drops below 25 MHz (e.g., 160 MHz -> 20 MHz)
+
+Because the half-period is an integer, the clock the card actually sees is usually *below*
+the 25 MHz target, and it is the SCK on the pin -- not the sysclk -- that a card
+reacts to. A 25 MHz target lands exactly on 25.00 MHz only at sysclks that are multiples
+of 50 MHz (200, 250, 300, 350); in between, the half-period rounds up:
+
+| sysclk | half-period | actual SCK |
+|---|---|---|
+| 350 MHz | 7 | 25.00 MHz |
+| 340 MHz | 7 | 24.29 MHz |
+| 320 MHz | 7 | 22.86 MHz |
+| 300 MHz | 6 | 25.00 MHz |
+| 270 MHz | 6 | 22.50 MHz |
+| 250 MHz | 5 | 25.00 MHz |
+| 200 MHz | 4 | 25.00 MHz |
+
+So 320 MHz drives a card *slower* than 300 MHz, and a marginal card can fail at 340 or
+350 MHz while reading cleanly at 270 or 320 MHz because its bus is genuinely being
+clocked faster there. Where the clock lands exactly on the target there is no rounding
+margin, which is why the dummy-CRC clock probe starts one step slower in that case (see
+*Card Compatibility Handling*).
 
 The driver starts at 400 kHz for card initialization (SD specification requirement), then `setOptimalSpeed()` switches to the card's maximum speed (up to 25 MHz) after init.
 
@@ -572,6 +595,28 @@ host that drops its clock without switching the card back strands the link, and
 every subsequent transfer fails until re-init. All four exits — the three
 verification-failure paths, a user `setSPISpeed()`, and `unmount()` — route through
 the same switch-back.
+
+### Sharing the Bus with Another Device
+
+The driver does not arbitrate the bus: the worker cog configures SCK, MOSI, MISO and CS
+for itself at start-up (CS and MOSI high, SCK low, SPI mode 0) and owns them until
+`stop()`. A second SPI device on the same SCK/MOSI/MISO lines needs at least the
+following, all of which follow from how an SD card behaves in SPI mode:
+
+- **Its own chip select**, with only one device selected at a time.
+- **SPI mode 0**, the mode this driver uses.
+- **A deselected SD card ignores SCK and MOSI and releases MISO**, which is what lets
+  another device use the lines. One exception is observed: a card that is still
+  programming can hold MISO low even when deselected (`recoverToIdle()` relies on this),
+  so the other device should not run while a driver call, including a background flush or
+  an async operation, is in flight.
+The driver offers no bus-release call and does not re-establish its pin configuration on
+behalf of another user of the lines, so treat any sharing as a design to prove on your
+own board.
+
+The boot flash on the P2 Edge is the case where this is not under your control: it shares
+the card's pins with the roles of CLK and CS exchanged, which is why `initCard()` begins
+with a CMD12 (see above).
 
 ### Streamer DMA
 
@@ -712,6 +757,64 @@ If CID or CSD reads fail (rare but possible on marginal cards), the driver uses 
 4. Send CMD12 (STOP_TRANSMISSION) to end the transfer
 5. Verify card status with CMD13
 
+#### Stopping a multi-block read: CMD12 and the read-ahead race
+
+Some fast cards read ahead. SPI is full duplex -- every byte the host sends returns a
+byte from the card -- so while the host clocks out the seven bytes of CMD12 the card
+may already be sending the *next* block. A capture of the bytes returned during CMD12
+on two 64 GB cards (Silicon Power Elite, Lexar) showed `$FF $FF $FE $CC $CC $CC $FF`:
+the `$FE` data token of the next block arrives two byte-times after the previous block's
+CRC, and block data is streaming before the stop takes effect. On cards with an empty
+pipeline the same capture is all `$FF`.
+
+Most of the time the card's R1 still arrives intact (`$00`). On the Silicon Power Elite
+it occasionally arrives displaced, with residual data in front of it -- `$E0`, bit 7
+set, which is not a valid R1.
+
+**Why the driver cannot find R1 by scanning.** For ordinary commands the driver skips
+bytes with bit 7 set and takes the first byte with bit 7 clear (see *Finding R1*
+below). CMD12 is the exception: `sendStopTransmission()` takes the first byte that is
+not `$FF`, because during a stream a *data* byte can have any value, including one
+with bit 7 clear, so no byte-level rule can tell data from a response. SPI has no
+framing; position is the only evidence, and the displaced R1 destroys position.
+
+**What it does instead.** If CMD12's R1 is bad, `recoverToIdle()` deselects the card
+and clocks 80 times with CS high (160 more if MISO is still low afterwards). Chip select
+is the out-of-band reset the SD specification provides for an operation in progress, and
+it works whatever the pipeline depth. Then:
+
+- If every requested sector had already arrived and matched its own CRC-16, the read
+  **stands** (`getLastCMD18FailPath()`, under `SD_INCLUDE_HEALTH`, reports path 5, "CMD12 fail, tolerated"). The data
+  is trustworthy; only the stop handshake was garbled.
+- If sectors were missing, the call returns the count that did validate (path 3).
+
+The tolerance code is unreachable on a card that answers CMD12 cleanly.
+
+**CMD23 would remove the race, and cards cannot be trusted to offer it.** CMD23
+(SET_BLOCK_COUNT) tells the card how many blocks to send, so it stops by itself and no
+CMD12 is needed. Both cards in the original survey that advertised CMD23 in the SCR
+`CMD_SUPPORT` field refused it in SPI mode with R1 `$04` (illegal command), so the
+driver does not believe the SCR: `probeCmd23()` sends a real CMD23 at init and sets
+`CC_CMD23_SUPPORTED` only if the card accepts it. If a card that passed the probe later
+fails to stop after its count, the driver clears the flag and falls back to CMD12.
+
+#### Finding R1: skip bytes with bit 7 set
+
+A valid R1 always has bit 7 clear (Physical Layer §7.3.2.1). After a completed
+operation the bus can still carry residue -- a data token, CRC bytes, settling noise --
+and much of it has bit 7 set. The driver's R1 scan (`cmd()`, the CMD13 transaction,
+`waitR1Response()`) therefore passes over any byte with bit 7 set and latches the first
+byte with it clear. Earlier releases took the first byte that was not `$FF`; on an older
+16 GB card (MID `$1D`) that read a leftover `$C1` as R1, then the real R1 as the status
+byte, and reported a healthy card as failing every CMD13 with `STATUS=$3F` -- six error bits at
+once, which cannot happen. The card was never at fault. The CMD13 reliability probe
+(`CW_CMD13_UNRELIABLE`) remains as a safety net for a card that is still inconsistent
+after the correct scan.
+
+The bit-7 rule and the CS-deassert recovery above are complementary: the first finds R1
+on an idle or settling bus, the second terminates an active stream so the bus becomes
+idle.
+
 ### CMD25 (WRITE_MULTIPLE_BLOCK)
 
 `writeSectors(start_sector, count, p_buffer)` writes consecutive sectors:
@@ -726,10 +829,9 @@ Multi-sector operations are significantly faster than single-sector loops becaus
 #### Stopping a multi-block write: `$FD` normally, CMD12 on an error
 
 Step 3 above is the **normal** termination. The error path is different, and the
-specification's wording around it has been misread twice, so the reasoning is recorded
-here rather than left in a code comment.
+specification's wording around it is easy to misread, so the reasoning is recorded here.
 
-Three passages appear to be in tension, and are not:
+Three passages appear to be in tension:
 
 | passage | what it actually governs |
 |---|---|
@@ -738,32 +840,49 @@ Three passages appear to be in tension, and are not:
 | §7.3.3.1 — *"In case of any error (CRC or Write Error)… the host **shall** stop the data transmission using CMD12"* | the **error** case |
 
 **The "whether…or not" clause is the trap.** Read as "regardless of error" it manufactures
-a contradiction between §7.2.4 and §7.3.3.1, and two separate readings duly concluded the
-specification contradicts itself and picked a side. It qualifies pre-erase. Once that is
-seen there is nothing to adjudicate: **Stop Tran terminates a normal multi-block write,
-CMD12 terminates one that failed.**
+a contradiction between §7.2.4 and §7.3.3.1. It qualifies pre-erase. Read that way the
+text is consistent on paper: Stop Tran terminates a normal multi-block write, and CMD12
+terminates one that failed.
 
-`writeSectors()` classifies its exits into four paths, and three are already correct:
-path 0 (full success) and path 2 (a block cleanly rejected by its data-response token)
-send `$FD`; paths 1 (no data response) and 3 (card stuck busy) deliberately send no stop
-token at all, because the card's state is unknown or busy and `$FD` against either is
-undefined — they go straight to recovery.
+**What the driver does is different from what the §7.3.3.1 sentence says, on purpose.**
+`writeSectors()` classifies its exits into four paths:
 
-⚠ **Path 2 is the divergence, and it is scheduled rather than fixed.** A cleanly rejected
-block *is* an error, so §7.3.3.1 applies and CMD12 is owed; the driver sends `$FD`, and the
-comment at that site cites §7.3.3.1 as its authority for doing so. **Approved for change by
-Stephen, 2026-08-31; tracked as punch-list item (m).** Until it lands, this section
-describes `$FD` on path 2 because that is what the code does.
+| path | situation | what the driver sends |
+|---|---|---|
+| 0 | every block accepted | `$FD` Stop Tran, then busy wait, then CMD13 |
+| 1 | no data response arrived | no stop at all -- the card's state is unknown -- straight to `recoverToIdle()` |
+| 2 | a block cleanly rejected by its data-response token | wait for the card to release busy, then `$FD`, busy wait, CMD13 |
+| 3 | card stuck busy | no stop (`$FD` against a busy card is undefined) -- straight to `recoverToIdle()` |
 
-**Why it matters, and how much.** On a card implementing §7.3.3.1 literally the CMD25 state
-machine is never terminated, so the busy wait and CMD13 that follow run against a card
-still in receive-data state — where a data byte can be latched as an R1. That is the same
-bus-desync class already fixed on the read side.
+`getLastCMD25Stop()` reports which mechanism ended the last transfer (`WS_STOP_NONE`,
+`WS_STOP_FD`, `WS_STOP_CMD12`).
 
-⛔ **But no card of ours has ever been observed to do this.** It is a conformance argument
-from a document read, and the verdict flipped three times before settling. It is recorded
-at that weight deliberately: a reading that *explains* the apparent contradiction is worth
-more than one that declares a winner, but it is still a reading.
+**Path 2 sends `$FD` rather than CMD12, and that was settled on hardware.** CMD12 on this
+path was tried and the very next bench run regressed the write path: a forced mid-stream
+rejection was followed by a write that failed deterministically. The mechanism explains
+it. During a multi-block write the card is in a *data phase*: it is waiting for a token --
+`$FC` to start another block or `$FD` to stop -- not for a command frame. CMD12's first
+byte, `$4C`, is not a valid data token, so the card does not see a command at all. That is
+why §7.2.4 specifies the stop "instead of 'Start Block' token at the beginning of the next
+block": in SPI the stop has to arrive where the card is listening. §7.3.3.1 describes the
+transaction generically; §7.2.4 gives the SPI mechanism.
+
+**Path 2 waits for busy before the `$FD`.** The next block begins only after the current
+block's busy period, and the card holds DataOut low while it programs. A `$FD` sent into
+that period is lost: the card stays in multi-block receive and every following command
+lands in data. A busy that outlasts the ceiling turns path 2 into path 3.
+
+**The count is exact.** A block is counted only after its data response was "accepted" and
+its busy period completed, so `lastRawSectorCount()` is the number of blocks that landed.
+The driver does not issue ACMD22 (SEND_NUM_WR_BLOCKS), which §7.2.4 says the host shall
+use after a write error to fetch that number from the card; its own count is the figure
+available. A caller that retries after a failure may therefore rewrite blocks the card had
+already programmed, which is harmless for idempotent data.
+
+**Where the reading and the card disagree, the card won.** Three readings of those
+three passages produced three different answers; the only thing that settled the question
+was running it on a card. The driver follows the measured behaviour, which means it
+departs from the literal wording of §7.3.3.1 on this one path.
 
 ## CRC-16 Validation
 
@@ -887,8 +1006,8 @@ powers up with checking **off**, and says a CRC error is reported in R1
 
 **It covers write data, not only commands — measured, not read.** The spec text
 names only the command CRC bits. On 2026-10-05 a block was written to the RED Lexar
-(`$3354_9024`) with its CRC-16 deliberately inverted (`SD_RT_crc_validation_tests`,
-analysis in `DOCs/Analysis/GATE1-LEXAR-FAILURES-2026-10-05.md` §5):
+(`$3354_9024`) with its CRC-16 deliberately inverted (`SD_RT_crc_validation_tests`;
+the measurement is recorded in `DOCs/Decisions/TECHNICAL-DECISIONS.md` TD-011):
 
 | card CRC checking | data-response token | what the card did |
 |---|---|---|
@@ -970,6 +1089,35 @@ driver's, and the next `mount()` re-probes it. A P2 reset or power loss **withou
 `stop()` leaves the card in CRC ON until power-off, and whether `CMD0` alone returns it
 to CRC OFF is **unmeasured**. Firmware that runs next and sends placeholder command CRCs
 would have its commands refused; this driver's own next mount is unaffected.
+
+## Where the Driver Departs from the SD Specification
+
+Every place the driver does something other than what the Physical Layer Simplified
+Specification (v9.10) says, and the reason. Each is a decision, not an oversight; the
+detail lives in the section named.
+
+| Topic | The specification | The driver | Why |
+|---|---|---|---|
+| **CMD6 switch-status CRC error** (§4.3.10, carried into SPI by §7.2.13) | The host **should** issue a power cycle | Retries the read twice, then returns `E_CRC_ERROR` | It never trusts the status: it re-reads a real sector at the new speed and compares. See *CMD6 switch-status CRC* |
+| **Stopping a multi-block write after a rejected block** (§7.3.3.1) | The host **shall** use CMD12 | Sends the `$FD` Stop Tran token, after the busy period | A card in a write data phase does not see a command frame; measured. See *Stopping a multi-block write* |
+| **Learning how many blocks landed after a write error** (§7.2.4) | The host **shall** use ACMD22 | Uses its own count of acknowledged blocks | The count is exact for blocks the driver saw accepted and finished. See *Stopping a multi-block write* |
+| **Enabling CRC checking** (§7.2.2) | The host **should** enable it before ACMD41 | Enables it last in init, and only on a card that proved it enforces | The decision needs evidence that exists only after init. See *Asking the card to check it — CMD59* |
+| **Checking the CRC-16 on read data** | No requirement. The card cannot report a bad read CRC -- the data error token (§7.3.3.3) has no CRC bit | Validates every read, with retries | A host-chosen safety net beyond the specification |
+| **CRC-7 inside the CID/CSD registers** | The host recomputes it only when *writing* a CSD (CMD27) | Not validated on read; the CRC-16 that travels with the register block is | The specification imposes no read-side duty. The CID struct documents the field as unchecked |
+
+Three things in this area are easy to get wrong from the SD-mode chapters alone, and
+the driver is written to the SPI-mode rules:
+
+- **A command that fails its CRC check in SPI mode is rejected but still answered.** The
+  card reports it as R1 bit 3 ("communication CRC error", §7.2.8 and §7.3.2.1). SD mode
+  (§4.6.1) says the card stays silent. A rejected command was not executed.
+- **CMD0 is not a permanent CRC-exempt command.** Only the mode-switching CMD0 needs the
+  fixed `$95`; once the card is in SPI mode, CMD59 governs every command including CMD0.
+  CMD8's CRC is always checked.
+- **The specification is silent** on whether a later CMD0 clears the CMD59 setting, on
+  using chip-select deassert plus clocks as an abort, and on retry counts or clock counts.
+  `recoverToIdle()` works inside that silence, and `stop()` returns the card to its
+  power-up CRC mode rather than assume a reset would.
 
 ## Cluster Allocation
 

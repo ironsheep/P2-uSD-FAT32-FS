@@ -1306,8 +1306,8 @@ def m_W12(ctx):
     # truncated count can only be smaller than the true one, so clearing `at least 8`
     # with a floor clears it for real. Against an at-most bound the same number would
     # prove nothing. Say which of the two this is, in the row, rather than leaving a
-    # reader to work it out -- DOCs/Research/SD-EDGE-MEASUREMENT-RECORD.md published
-    # "they are: 504" from exactly this row and the true figure is "at least 504".
+    # reader to work it out -- a measurement record once published "they are: 504"
+    # from exactly this row and the true figure is "at least 504".
     if txn.envelope.cs_rise is None:
         detail["truncated_by_capture_end"] = True
         return _judge("W12", clocks, detail,
@@ -1396,9 +1396,8 @@ def check_relations(results):
 #
 # WHY THIS EXISTS: a bench run captures the SAME transaction on TWO driver
 # builds and the finding is the DELTA, not either report read alone. This
-# section encodes the pre-registration written into
-# DOCs/Plans/ROUND-16-RUN-SHEET.md, "Container hand-off -- 2026-09-01, session
-# 110", VERBATIM and BEFORE any such run happened. It is layered ON TOP OF the
+# section encodes a pre-registration written on 2026-09-01, VERBATIM and
+# BEFORE any such run happened. It is layered ON TOP OF the
 # 26-row PREREGISTRATION above, never folded into it: editing a registered
 # PreReg entry after its data has been seen is the one thing this project's
 # discipline exists to prevent, and this comparison's own expectations did not
