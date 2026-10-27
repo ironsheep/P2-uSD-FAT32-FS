@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 """reconcile_test_counts.py -- turn a GREEN sweep transcript into the corrected README rows.
 
-WHY THIS EXISTS. The documented test total has been wrong for weeks and could not simply be
-corrected, because the punch item that owns it says the number moves ONCE, at closeout, from
-a fully green certification transcript -- and two suites were red. Meanwhile three different
-figures were in circulation: the README's Grand Total (635), the sum of its own per-suite
-rows (658), and the count derived from source (682, a lower bound). Correcting the visible
-rows by hand while any suite was unverified would have produced a NEW wrong total with more
-confidence behind it, which is exactly what the item warns against.
+WHY THIS EXISTS. The documented test total moves ONCE, at closeout, from a fully green
+certification transcript. Until then three different figures can be in circulation: the
+README's Grand Total, the sum of its own per-suite rows, and the count derived from source
+(a lower bound). Correcting the visible rows by hand while any suite is unverified would
+produce a NEW wrong total with more confidence behind it.
 
 So this does the arithmetic from the artifact instead of from anyone's memory, and it
 REFUSES on a transcript that is not entitled to move the number:
@@ -16,10 +14,10 @@ REFUSES on a transcript that is not entitled to move the number:
   * any suite that tallied 0 tests -- a timeout tallies nothing, and "0 of 0" is not a pass
   * a transcript whose per-suite table cannot be found at all
 
-⛔ THE REFUSAL IS THE POINT, NOT A COURTESY. The 2026-09-01 sweep looked like 577 tests and
-0 failures, and it was NOT a certification: `multicog` and `stress` had died by timeout
-tallying nothing, so 19 documented tests were unverified. A tool that reported 577 from that
-file would have been correct about the arithmetic and wrong about the question.
+⛔ THE REFUSAL IS THE POINT, NOT A COURTESY. A sweep can look like N tests and 0 failures
+and NOT be a certification: if `multicog` and `stress` die by timeout tallying nothing,
+their documented tests are unverified. A tool that reported N from that file would be
+correct about the arithmetic and wrong about the question.
 
 WHAT IT PRINTS. Three columns per suite -- documented row, sweep tally, source-derived -- and
 the corrected Markdown rows. It EDITS NOTHING; a human applies the rows, and the third column

@@ -145,7 +145,7 @@ function crcstate(prev, raw) {
     # Combine one row`s crc_val into the running state for this cell.
     #
     # THREE STATES, NOT TWO, AND THE DISTINCTION MATTERS. A missing field means the
-    # log predates the 2026-08-22 emitters and says NOTHING about CRC health. A
+    # log predates the CRC emitters and says NOTHING about CRC health. A
     # crc_val of 0 means the driver skipped validation entirely -- the counterfeit
     # asdfg class sends idle filler in the CRC slot -- so that card scores zero
     # retries BY CONSTRUCTION, not by health. Rendering either of those as "0" would
@@ -176,14 +176,13 @@ function field(line, name,   m, rest) {
 function numfield(line, name,   raw) {
     # A numeric field, validated before it is trusted.
     #
-    # WHY THIS EXISTS (2026-08-19). The first build of the emitters printed these
-    # through debug()`s formatters, which digit-group longs for human eyes:
-    # "kbps=2_500", "sysclk=350_000_000". awk`s implicit "+0" parses "2_500" as 2
-    # and "350_000_000" as 350 -- so a whole swept catalog would have carried
-    # numbers silently truncated to their leading digits, with nothing anywhere
-    # looking wrong. A grouped value is now a hard error rather than a quiet
-    # miscount: the emitters were fixed, and this makes the fix enforceable
-    # against any old log or any future regression of the same kind.
+    # WHY THIS EXISTS. debug()`s formatters digit-group longs for human eyes, so
+    # emitters that print through them can produce "kbps=2_500", "sysclk=350_000_000".
+    # awk`s implicit "+0" parses "2_500" as 2 and "350_000_000" as 350 -- so a whole
+    # swept catalog would carry numbers silently truncated to their leading digits,
+    # with nothing anywhere looking wrong. A grouped value is a hard error rather than
+    # a quiet miscount, which keeps any old log or any future regression of the same
+    # kind from slipping through.
     raw = field(line, name)
     if (raw == "") return ""
     if (raw !~ /^-?[0-9]+$/) {
@@ -232,9 +231,9 @@ function numfield(line, name,   raw) {
 #
 # *** hs_active CANNOT IDENTIFY STAGE 4. *** Stage 4 IS the fallback to 25 MHz, so by the
 # time attemptHighSpeed() returns, isHighSpeedActive() is already 0 -- the pair we wanted
-# to key on is made contradictory by the fallback and can never occur. Bench session 32
-# caught a card that was asked, said yes, switched, and whose verify read then failed
-# being published as "could not be asked".
+# to key on is made contradictory by the fallback and can never occur. Keying on it would
+# publish a card that was asked, said yes, switched, and whose verify read then failed
+# as "could not be asked".
 #
 # The driver NAMES each failing exit on DEBUG[CH_HSPEED], so the stage is read from the
 # trace rather than inferred. These lines appear before the CATALOG-ROW for the same card.
@@ -249,7 +248,7 @@ function numfield(line, name,   raw) {
 
 # The vehicle reports its own truncation. A silently short CATALOG-ROW is worse than a
 # missing one -- a cut-off "crc_std=12" is indistinguishable from a measured "crc_std=1" --
-# so this is FATAL, not a warning. Bench session 33 found the capability row at 199 of 200.
+# so this is FATAL, not a warning. (A capability row cut off at 199 of 200 characters is the case.)
 /CENSUS-TRUNCATED:/ { truncated++; next }
 
 /CATALOG-ROW:/ {
@@ -257,17 +256,16 @@ function numfield(line, name,   raw) {
     instr = field($0, "instr")
 
     if (instr == "random_access") {
-        # WHICH ARM PRODUCED THIS ROW (2026-09-05). SD_speed_characterize has two arms:
+        # WHICH ARM PRODUCED THIS ROW. SD_speed_characterize has two arms:
         # arm=0 CATALOG (no DEBUG/INSTRUMENT -- the driver a user runs) and arm=1
         # OVERSPEED (-D OVERSPEED_ARM, whose INSTRUMENT pulls DEBUG and adds thirteen
-        # statements to readSector timed windows; R43 measured R6 +734 sysclks and
-        # R12 +952). Those two throughputs are NOT the same measurement.
+        # statements to readSector timed windows, measured at several hundred sysclks
+        # per sector). Those two throughputs are NOT the same measurement.
         #
-        # ⛔ A MISSING arm= IS "UNKNOWN", NEVER 0. Every log taken before 2026-09-05
-        # predates the field, and every one of those was the contaminated build -- so
-        # defaulting a missing field to 0 would relabel the entire historical archive
-        # as clean. That is the discovery-failure-renders-as-a-zero trap this project
-        # has been bitten by before, and it is why the arm joins the KEY: a clean row
+        # ⛔ A MISSING arm= IS "UNKNOWN", NEVER 0. A log taken before the field existed
+        # was the contaminated build -- so defaulting a missing field to 0 would
+        # relabel such logs as clean. That is the discovery-failure-renders-as-a-zero
+        # trap, and it is why the arm joins the KEY: a clean row
         # and a contaminated row for the same card at the same landed clock must not
         # merge into one kbps range.
         arm = field($0, "arm")
@@ -278,7 +276,7 @@ function numfield(line, name,   raw) {
         if (arm_label != "CATALOG") nonclean_rows++
         if (arm_label == "UNKNOWN") unknown_rows++
 
-        # *** CROSS-CHECK arm= AGAINST WHAT THE DRIVER SAYS IT COMPILED (2026-09-06). ***
+        # *** CROSS-CHECK arm= AGAINST WHAT THE DRIVER SAYS IT COMPILED. ***
         # arm= is what the VEHICLE believes it built -- CATALOG_ARM is derived from its own
         # `#ifdef OVERSPEED_ARM`, a restatement of how the driver was configured. features= is
         # the driver reporting what it ACTUALLY compiled, resolved after its own implication
@@ -292,8 +290,8 @@ function numfield(line, name,   raw) {
         # labelled, so this is FATAL rather than a warning: the same standing this file
         # already gives CENSUS-TRUNCATED, and for the same reason.
         #
-        # ⛔ A MISSING features= IS NOT A FAILURE. Every log before 2026-09-06 predates the
-        # field, and absence must not be read as "bit 6 clear" -- that is the
+        # ⛔ A MISSING features= IS NOT A FAILURE. A log from before the field existed
+        # lacks it, and absence must not be read as "bit 6 clear" -- that is the
         # discovery-failure-renders-as-a-zero trap the arm= block above is written against.
         # Absent means unverified, and unverified is counted, not failed.
         feat = field($0, "features")
@@ -347,7 +345,7 @@ function numfield(line, name,   raw) {
         } else {
             # REPEAT RUNS AGGREGATE AS A RANGE, NEVER AN AVERAGE.
             #
-            # Round 11b measured one physical card moving up to 3x between rounds.
+            # One physical card has been measured moving up to 3x between rounds.
             # An average over runs would report a single confident number for a
             # measurement that is not stable, and hide the very dispersion the
             # repeat run was performed to expose. Overwriting silently -- which
@@ -389,8 +387,8 @@ function numfield(line, name,   raw) {
             # Reset per-card so the next card in a looping census cannot inherit this one.
             hs_stage = 0; hs_switched = 0
         } else if (op == "probe") {
-            # SPLIT OFF THE CAPABILITY ROW, 2026-08-24. Carried together they measured 199
-            # of 200 characters and the last field was being cut off mid-value -- and the
+            # SPLIT OFF THE CAPABILITY ROW. Carried together they measured 199
+            # of 200 characters and the last field was cut off mid-value -- and the
             # truncation moved the wrong way, since flush_extra reaches 65_536 and
             # warnings/caps are non-zero on exactly the cards worth cataloguing.
             if (!(card in cen_seen)) { cen_seen[card] = 1; cen_order[++cen_n] = card }
@@ -402,7 +400,7 @@ function numfield(line, name,   raw) {
             # RECOVERY_BUSY_TIMEOUT_CLKS -- the loop gave up, so the true figure is
             # "at least this", and rendering a bare number invites reading it as one.
             cen_flush[card]   = (numfield($0, "flush_extra") + 0 >= 65536) ? "65536+" : numfield($0, "flush_extra")
-            # A pre-2026-08-24 census log has no crc_std/hs/post fields. Render those as "-"
+            # An older census log has no crc_std/hs/post fields. Render those as "-"
             # rather than a bare "/", which reads like a measured zero.
             split(field($0, "crc_std"),  _c, "/"); cen_crcRstd[card]  = (_c[1] == "" ? "-" : _c[1]); cen_crcMstd[card]  = (_c[2] == "" ? "-" : _c[2])
             split(field($0, "crc_hs"),   _c, "/"); cen_crcRhs[card]   = (_c[1] == "" ? "-" : _c[1]); cen_crcMhs[card]   = (_c[2] == "" ? "-" : _c[2])
@@ -416,11 +414,10 @@ function numfield(line, name,   raw) {
         }
     } else {
         # *** NO SILENT DROPS. ***
-        # Until 2026-08-24 an unrecognised instr= fell through every branch and was
-        # discarded with no counter and no message, so a whole sweep could emit good
+        # An unrecognised instr= that fell through every branch would be discarded
+        # with no counter and no message, so a whole sweep could emit good
         # rows, harvest to an empty table, and exit 0. That is a false green in the one
-        # instrument whose job is to prevent them, and it is the same defect class as
-        # the run_test.sh CR-1/CR-2 and run_regression.sh repairs.
+        # instrument whose job is to prevent them.
         unknown_instr[instr]++
     }
     next
@@ -458,10 +455,9 @@ END {
     # *** A ROW THAT CALLS ITSELF CLEAN ON A DEBUG BUILD IS FATAL. ***
     # arm= is what the vehicle believes; features= is the driver reporting what it actually
     # compiled. When they disagree, the LABEL is wrong and the throughput belongs to a build
-    # with thirteen extra statements inside the timed windows of readSector (R43: R6 +734,
-    # R12 +952). Harvesting it would publish a contaminated number as the shipped figure --
-    # which is the defect that put punch (u) on the list, arriving through a route arm= alone
-    # cannot see. Same standing as CENSUS-TRUNCATED above, and for the same reason: a wrong
+    # with thirteen extra statements inside the timed windows of readSector (several hundred
+    # sysclks per sector). Harvesting it would publish a contaminated number as the shipped
+    # figure, through a route arm= alone cannot see. Same standing as CENSUS-TRUNCATED above, and for the same reason: a wrong
     # number is worse than a missing one.
     if (arm_conflicts > 0) {
         printf "REFUSING: %d row(s) label themselves arm=0 (CATALOG) while features= says\n", arm_conflicts > "/dev/stderr"
@@ -475,7 +471,7 @@ END {
     }
 
     # UNVERIFIED ARM. Counted, never failed -- absence of features= means the log predates
-    # 2026-09-06, not that bit 6 is clear. Reading absence as "clean" is the
+    # the field, not that bit 6 is clear. Reading absence as "clean" is the
     # discovery-failure-renders-as-a-zero trap, and it would relabel the whole archive.
     if (unverified_arm_rows > 0) {
         printf "note: %d row(s) carry no features= field, so arm= is UNVERIFIED there\n", unverified_arm_rows > "/dev/stderr"
@@ -484,8 +480,8 @@ END {
 
     # ARM PROVENANCE. Not fatal -- an overspeed sweep is a legitimate thing to
     # harvest, and the historical archive is worth reading. But a capability table
-    # that silently mixes arms is exactly the defect that put punch (u) on the list,
-    # so the mixture is named here and in the table itself.
+    # that silently mixes arms would misreport throughput, so the mixture is named
+    # here and in the table itself.
     if (nonclean_rows > 0) {
         printf "WARNING: %d capability row(s) did NOT come from the CATALOG arm.\n", nonclean_rows > "/dev/stderr"
         if (unknown_rows > 0) {
@@ -643,8 +639,8 @@ END {
         print ""
     }
 
-    # Census rows count here too. Before 2026-08-24 this tested only cap_n and thr_n, so a
-    # pure-census harvest printed a full table underneath the words "No CATALOG-ROW lines
+    # Census rows count here too. Testing only cap_n and thr_n would let a
+    # pure-census harvest print a full table underneath the words "No CATALOG-ROW lines
     # found" -- a message contradicting the output directly below it.
     if (cap_n == 0 && thr_n == 0 && cen_n == 0)
         print "No CATALOG-ROW lines found in these logs." > "/dev/stderr"

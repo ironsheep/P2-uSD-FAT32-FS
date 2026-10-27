@@ -12,16 +12,15 @@
 ''
 '' WHY THIS EXISTS -- the sweep is split by what it COSTS
 ''
-'' The catalog sweep was one thing and is now two, because two different measurements were
-'' travelling under one word:
+'' The catalog sweep is two measurements, because two different measurements would
+'' otherwise travel under one word:
 ''
 ''   CAPABILITY (this tool)  read-only, spends NO rested write state, informs DRIVER SHAPE.
-''                           Runs BEFORE the driver change.
-''   THROUGHPUT              expensive, perishable, gate-bearing. Runs ONCE afterwards, on
-''                           the driver that ships.
+''                           Runs BEFORE any driver change.
+''   THROUGHPUT              expensive, perishable, gate-bearing. Runs ONCE, on the driver
+''                           that ships.
 ''
-'' Stephen, 2026-08-24: "if we can't tell from that first phase if the card will negotiate
-'' high speed, we're missing something we need from that first phase."
+'' A census must tell, from its first phase, whether the card will negotiate high speed.
 ''
 '' *** THAT RULES OUT A REGISTER-ONLY CENSUS. *** All three Lexars declare TRAN_SPEED = 25 MHz
 '' in their CSD and the Red negotiates 43_750 anyway. A register-derived prediction is a guess
@@ -31,10 +30,9 @@
 '' switch and a 50 MHz verify read -- ALL READS. No writes, so no card's rested one-shot is
 '' spent and every write cell survives for the throughput sweep.
 ''
-'' AND IT IS URGENT. Not one of the 28 card records documents a confirmed high-speed
-'' negotiation, while FOUR assert CMD6 FAIL -- two of them concluding "Recommended Max:
-'' 25 MHz". Every one was measured at 27 MHz, at SYSCLK 200 MHz, on a driver that no longer
-'' exists. The catalog currently publishes the wrong answer.
+'' AND IT MATTERS: card records measured at 27 MHz at SYSCLK 200 MHz, on an older driver,
+'' can assert CMD6 FAIL and a "Recommended Max: 25 MHz" that a current measurement does not
+'' support.
 ''
 '' ARRIVAL PROTOCOL -- initCardOnly(), NEVER mount()
 ''
@@ -108,7 +106,7 @@ CON
     LARGE_BYTES     = LARGE_SECTORS * 512
 
     ' Swap-loop poll interval. An init against an EMPTY socket takes ~6 s to fail
-    ' (measured, session 30), so the poll cost is dominated by that timeout, not by this.
+    ' (measured), so the poll cost is dominated by that timeout, not by this.
     POLL_MS         = 500
 
     ' Consecutive failed inits before the loop says so. An init against an empty or dead
@@ -120,19 +118,18 @@ CON
     ' Machine-line buffer. 256 matches SD_performance_benchmark, the sibling emitter, so
     ' the two instruments do not disagree about how long a CATALOG line may be.
     '
-    ' *** AND THE LENGTH IS CHECKED, NOT TRUSTED. *** Bench session 33 caught the capability
-    ' row at 199 characters against a 200-byte buffer, with crc_post silently cut off
-    ' mid-field. The truncation moved THE WRONG WAY: that row was at the cap carrying its
-    ' NARROWEST possible values, while flush_extra reaches 65_536 on a card that never
-    ' releases MISO and warnings/caps are non-zero on exactly the cards worth cataloguing.
+    ' *** AND THE LENGTH IS CHECKED, NOT TRUSTED. *** A capability row at 199 characters
+    ' against a 200-byte buffer silently cuts crc_post off mid-field. The truncation moves
+    ' THE WRONG WAY: a row at the cap carrying its NARROWEST possible values grows
+    ' on a card that never releases MISO (flush_extra reaches 65_536) and where
+    ' warnings/caps are non-zero -- exactly the cards worth cataloguing.
     ' *** THE CARDS THAT WOULD TRUNCATE MOST ARE THE ONES THE CENSUS EXISTS TO FIND *** --
     ' and a half-written number renders as a WRONG value, not an absent one.
-    ' It arrived as a correct fix (hs_traced, closing the stage-4 blocker) exhausting a
-    ' resource nobody was watching. So the row is now SPLIT in two, and emitRow() refuses
-    ' to let a truncation pass quietly.
+    ' Adding a field (hs_traced) can exhaust a resource nobody is watching. So the row is
+    ' SPLIT in two, and emitRow() refuses to let a truncation pass quietly.
     KEYBUF_LEN      = 256
 
-    ' CSD write-protect bits. Confirmed against DOCs/Specs/Part1PhysicalLayer.txt, NOT recall:
+    ' CSD write-protect bits. Confirmed against the SD Physical Layer specification, NOT recall:
     '   PERM_WRITE_PROTECT = CSD[13:13]      TMP_WRITE_PROTECT = CSD[12:12]
     ' readCSDRaw() returns 16 bytes MSB-first, so CSD bit n lives in byte (15 - n>>3), bit n&7.
     ' Both therefore land in byte 14: bit 5 and bit 4.
@@ -262,9 +259,9 @@ PRI cardPresent() : bPresent | status
 ' *** A BUS READING TAKEN OUTSIDE THE DRIVER MEASURES THE BOARD. *** The retired
 ' SD_miso_presence_probe read CS/MISO from its own cog with no OBJ block at all, so the
 ' driver never ran, no SPI power-up happened, and an unaddressed card drove nothing --
-' every reading described the Edge module. That cost three sessions. initCardOnly() is
-' the only honest presence question we have, and session 30 measured its cmd0_response
-' separating a seated card from an empty socket 5/5 against 0/10.
+' every reading described the Edge module. initCardOnly() is the only honest presence
+' question we have, and its cmd0_response measured separating a seated card from an empty
+' socket 5/5 against 0/10.
 
     status := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     bPresent := (status == 0)
@@ -281,11 +278,10 @@ PRI emitRow() | lineLen
 ' loudly enough that a sweep cannot bank it.
 '
 ' *** THE debug() BELOW IS THE ONE THAT ACTUALLY PRINTS. DO NOT LET A BLANKET EDIT TURN IT
-' INTO emitRow(). *** That is exactly how this method shipped broken on 2026-08-24: a
-' search-and-replace that routed every debug(zstr_(@keyBuf)) call through emitRow() also
-' rewrote the one INSIDE emitRow(), giving unbounded recursion. It hung the vehicle at the
-' 61 s timeout with 0 of 8 rows emitted, and the grep run to verify the change -- "no raw
-' debug(zstr_) calls remain" -- reported the BUG as if it were the success condition.
+' INTO emitRow(). *** A search-and-replace that routes every debug(zstr_(@keyBuf)) call
+' through emitRow() also rewrites the one INSIDE emitRow(), giving unbounded recursion that
+' hangs the vehicle with no rows emitted -- and a grep to verify the change ("no raw
+' debug(zstr_) calls remain") reports the BUG as if it were the success condition.
 
     lineLen := strsize(@keyBuf)
     debug(zstr_(@keyBuf))                                                       ' NOT emitRow() -- see below
@@ -367,11 +363,11 @@ PRI runCensus() | sd.cid_t cid, sd.scr_t scr, probe, ocr, sizeMB, psn, mdtYear, 
 
     ' ---- 4. read pair A, then B -- the CONTROL, nothing in between ---------------------------
     '
-    ' *** THREE CRC WINDOWS, NOT ONE. *** The shake-out (bench session 32) caught this: a
-    ' single delta spanning A, B, the high-speed attempt and C conflates the FAILED 50 MHz
-    ' verify reads with standard-speed bus margin. On $300E_D3B0 that published 2/3 where
-    ' the benchmark measured 0/0 on the same card at the same clock -- a stage-4 card would
-    ' have been reported as having CRC trouble at 25 MHz, which it does not.
+    ' *** THREE CRC WINDOWS, NOT ONE. *** A single delta spanning A, B, the high-speed
+    ' attempt and C conflates the FAILED 50 MHz verify reads with standard-speed bus margin.
+    ' On $300E_D3B0 that publishes 2/3 where the benchmark measures 0/0 on the same card at
+    ' the same clock -- a stage-4 card would be reported as having CRC trouble at 25 MHz,
+    ' which it does not.
     crcR0 := sd.getCRCRetryCount()
     crcM0 := sd.getCRCMismatchCount()
     timeRange(0, LBA_A)
@@ -457,13 +453,13 @@ PRI emitCensusRows(mid, prv, psn, mdtYear, mdtMonth, p_pnm, spiStd, spiHs, ...
     ' position is a precedence risk, and this line is the one the harvester keys on.
     hsFlag := hsOk ? 1 : 0
 
-    ' *** hs_active CANNOT IDENTIFY STAGE 4, AND THE SHAKE-OUT PROVED IT. ***
+    ' *** hs_active CANNOT IDENTIFY STAGE 4. ***
     '
     ' Stage 4 IS the driver falling back to 25 MHz after a failed 50 MHz verify -- so by the
-    ' time attemptHighSpeed() returns, isHighSpeedActive() is 0. The pair we wanted to key on
+    ' time attemptHighSpeed() returns, isHighSpeedActive() is 0. The pair one might key on
     ' (hs_active set, hs_ok clear) is made contradictory by the fallback itself and can never
-    ' occur. Bench session 32 caught $300E_D3B0 publishing as "could not be asked" when we
-    ' knew from five runs that it was asked, said yes, switched, and then OUR read failed.
+    ' occur. $300E_D3B0 would publish as "could not be asked" although it was asked, said
+    ' yes, switched, and then OUR read failed.
     '
     ' *** NOTHING THIS OBJECT CAN CALL DISTINGUISHES THEM. *** The driver knows which of the
     ' four exits it took, but says so only through DEBUG[CH_HSPEED] lines. So the stage is

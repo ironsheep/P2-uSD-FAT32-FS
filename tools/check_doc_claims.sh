@@ -47,13 +47,13 @@ GREEN=$'\033[0;32m'; RED=$'\033[0;31m'; YELLOW=$'\033[1;33m'; CYAN=$'\033[0;36m'
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-# Scope: EVERY user-facing Markdown file versioned in the repo. Project policy
-# (Stephen, 2026-07-26): all of them are audited with every release and current with
-# every release — patch releases included.
+# Scope: EVERY user-facing Markdown file versioned in the repo. All of them are
+# audited with every release and kept current with every release — patch releases
+# included.
 #
 # Discovered from git rather than hand-listed, because a hand-listed set goes stale
-# exactly the way the documents do. Only internal working areas are excluded: sprint
-# plans, agent reports, analyses, process procedures, and the skill overlays are our
+# exactly the way the documents do. Only internal working areas are excluded: planning
+# documents, agent reports, analyses, process procedures, and the skill overlays are our
 # own workspace, not something a user reads.
 DOCS=(); while IFS= read -r __l; do DOCS+=("$__l"); done < <(
     git -C "$ROOT" ls-files --full-name '*.md' 2>/dev/null \

@@ -13,7 +13,7 @@
 # If a number here is wrong, the transcript is wrong -- there is no third place for an
 # error to live.
 #
-# Deliberately bash 3.2 compatible: macOS ships bash 3.2 and this may run at the bench.
+# Deliberately bash 3.2 compatible: macOS ships bash 3.2 and this may run on a Mac.
 #
 # Usage: ./build_card_state.sh <census-log> [> DOCs/cards/CARD-STATE.md]
 

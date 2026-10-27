@@ -7,12 +7,12 @@ number is leaked even though the lock is not.**
 
 ## Provenance
 
-⭐ **Author: Stephen, 2026-09-08**, from a new P2 silicon study reading the hub RTL. Recorded
-as given; the RTL line references are his.
+⭐ **Source: a P2 silicon study reading the hub RTL.** The RTL line references are the study's.
 
-⛔ **This SUPERSEDES this project's own prior explanation** — not its observation. Our measured
-result (a held `api_lock` reads FREE immediately after the owner cog is stopped, 3/3 on
-2026-08-31) stands unchanged. What was wrong was the *mechanism* we attached to it. See §4.
+⛔ **This SUPERSEDES the older explanation of the mechanism** — not the observation. The
+measured result (a held `api_lock` reads FREE immediately after the owner cog is stopped, 3/3)
+stands unchanged. What was wrong in the older explanation was the *mechanism* attached to it.
+See §4.
 
 ---
 
@@ -72,26 +72,26 @@ off** rather than an error. That is a data-correctness failure wearing a null ch
 
 ---
 
-## 4 · What this corrects in this project
+## 4 · What this means for the driver
 
-Our observation was right and our explanation was wrong.
+The measured observation is right, and the mechanism "`COGSTOP` releases a held lock" is wrong.
 
-**Still true, unchanged:** a held `api_lock` reads FREE immediately after the owner cog is
-stopped. Measured 2026-08-31, 3/3, recorded at `src/micro_sd_fat32_fs.spin2:6089-6108`.
+**Observation, unchanged:** a held `api_lock` reads FREE immediately after the owner cog is
+stopped (measured 3/3; see the lock-ownership comments in `src/micro_sd_fat32_fs.spin2`).
 
-**Now corrected:**
+**The mechanism:**
 
 - ⛔ **"`COGSTOP` releases a held lock" is the wrong mechanism.** Nothing released it. The
   ownership condition stopped holding because the owner's enable dropped, and it would do the
-  same for **any** cause that drops a cog's enable — `COGSTOP` is merely the one we tested.
-- ⭐ **We were only ever looking at half of it.** The allocation half — the leak — was never
-  measured, never suspected, and is the half with an unbounded failure mode.
-- ⭐⭐ **Our own captured evidence already contained Consequence A and nobody read it.** The
-  driver comment records the raw `LOCKCHK` values:
+  same for **any** cause that drops a cog's enable — `COGSTOP` is merely the cause that was tested.
+- ⭐ **The state half is only half of it.** The allocation half — the leak — has an unbounded
+  failure mode.
+- ⭐⭐ **The measured evidence already contains Consequence A.** The driver comment records the
+  raw `LOCKCHK` values:
   `api_lock WHILE the victim held it: HELD by cog 2 (raw $8000_0002)` /
   `api_lock immediately after cogstop: FREE (raw $0000_0002)`.
   **The owner field still reads 2 after the state cleared.** That is a stale `lock_cog` on a
-  free lock, measured by us on 2026-08-31, sitting in a source comment unremarked.
+  free lock.
 
 ⚠ **The published `COGSTOP` page remains wrong in the direction that matters for design.**
 `p2kbSpin2Cogstop` states "Locks owned by cog are NOT released" and advises releasing locks
@@ -112,4 +112,4 @@ per §2 it is the *only* thing that reclaims the number.
 
 ---
 
-*Recorded 2026-09-08. Cross-reference: `P2-INTER-COG-CHANNELS.md` (the lock row this explains).*
+*Cross-reference: `P2-INTER-COG-CHANNELS.md` (the lock row this explains).*

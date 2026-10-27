@@ -7,25 +7,21 @@ into, and whether the effect can be attributed to its source.**
 
 ## Provenance
 
-⭐ **Author: Stephen, 2026-09-08.** Recorded verbatim from an outline he is writing — it is
-that document's third outline bullet, under a section whose §5.1 *"has already given the
-governing rule"*.
+⭐ **The table below was supplied by the project author.**
 
-⛔ **That governing rule is NOT reproduced here**, because it was not supplied with the
-excerpt. This page enumerates *what crosses between cogs and in what direction*; it does not
-state the rule that governs when you may rely on any of it. Fetch §5.1 from the source
-document before treating this table as design guidance.
+⛔ **The rule that governs when you may rely on any of it is NOT reproduced here.** This page
+enumerates *what crosses between cogs and in what direction*; it does not state that rule.
 
-⚠ Recorded as given. Nothing below has been re-derived from P2KB or measured in this tree;
-where this project has since checked a row against its own vehicles, that is called out in
-§"What this project has established", separately and below the table — never mixed into it.
+⚠ The table is recorded as supplied. Nothing in it has been re-derived from P2KB or measured
+in this tree; where this project has checked a row against its own vehicles, that is called
+out in §"What this project has established", separately and below the table — never mixed
+into it.
 
 ---
 
 ## The table
 
-*The third outline bullet.* §5.1 has already given the governing rule; this enumerates what
-actually crosses between cogs, and in what direction.
+This enumerates what actually crosses between cogs, and in what direction.
 
 | Channel | Direction | Opt-in | Attribution |
 |---|---|---|---|
@@ -67,32 +63,31 @@ and cog assignment is not usually something a design controls.
 
 ## What this project has established against this table
 
-⚠ Kept separate from the table above on purpose: the table is Stephen's, these are ours.
+⚠ Kept separate from the table above on purpose: the table is as supplied, these are this
+project's own findings.
 
 - **LUT write mirroring is EXCLUDED for this tree.** `SETLUTS` appears nowhere in any
-  `.spin2` file (checked 2026-09-08), and the table makes it the receiver's required opt-in.
+  `.spin2` file, and the table makes it the receiver's required opt-in.
   Neither LUT row can be live here.
-- **The lock row now has its mechanism** — see `P2-LOCK-SEMANTICS.md` (2026-09-08). The clear
+- **The lock row has its mechanism** — see `P2-LOCK-SEMANTICS.md`. The clear
   is a *standing hardware condition*, `!lock_ena[i]` where `lock_ena[i] = cog_ena[lock_cog[i]]`,
   not an event at `COGSTOP`; that is exactly why `lock_cog` is **stale for a free lock**, as the
   table says. ⭐⭐ And it adds a half the table does not cover: the lock **state** falls away but
   the **allocation** does not, so stopping a cog **leaks the lock number** — sixteen and
-  `LOCKNEW` returns nothing forever. Our own 3/3 measurement
-  (`src/micro_sd_fat32_fs.spin2:1223`) recorded the observation with the wrong mechanism
-  attached.
+  `LOCKNEW` returns nothing forever. The driver's 3/3 measurement of a lock reading FREE after its owner stops
+  is an observation of exactly this standing condition, not of an event at `COGSTOP`.
 - **Pin `DIR`/`OUT` merging is a flat OR across all sixteen cog slots**, so the cog holding an
-  offending bit need not be the cog you are watching. Recorded 2026-09-08; see also the
+  offending bit need not be the cog you are watching. See also the
   standing note that a streamer-driven pin needs `DRVL` (not `OUTL`, not `FLTL`) before
   `XINIT`, because the streamer's word is ANDed with `DIR` and ORed with `OUT`.
 - **`DEBUG_COGS` is the per-cog debug-interrupt enable, so it bears on the `COGBRK` row.** The
   debugger's `HUBSET` carries the per-cog enables, all eight by default. A cog in the mask takes
   a debug interrupt at every `COGINIT` aimed at it, whether or not it ever prints. A cog outside
   it takes none, so clearing a cog's bit removes it from the debug mechanism, not just from
-  emitting. *(Corrected 2026-09-19: this bullet
-  previously said `DEBUG_COGS` gates emission only and that a `-d` build installs the ISR in
-  every cog regardless.)*
+  emitting. *(`DEBUG_COGS` does not merely gate emission, and a `-d` build does not install the
+  ISR in every cog regardless.)*
 
 ---
 
-*Recorded 2026-09-08. ⛔ The table is Stephen's text and is not to be edited to match later
-findings — record a disagreement below it instead.*
+*⛔ The table is recorded as supplied and is not to be edited to match later findings —
+record a disagreement below it instead.*

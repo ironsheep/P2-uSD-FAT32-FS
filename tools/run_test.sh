@@ -93,7 +93,7 @@ shift
 
 TIMEOUT_SECS="60"
 PIN_DEFINE_FLAG=""
-# DEFAULT "auto" as of 2026-08-30 -- the decision is derived from the installed
+# DEFAULT "auto" -- the decision is derived from the installed
 # compiler's version, not hard-coded here. See the CACHE_FLAGS block below.
 # CACHE_VERIFY=0 forces it off for one run; CACHE_VERIFY=1 forces it on.
 CACHE_VERIFY=${CACHE_VERIFY:-auto}
@@ -124,7 +124,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -D|--define)
-            # Pass an arbitrary -D through to pnut-ts. Added 2026-08-14 for the
+            # Pass an arbitrary -D through to pnut-ts. Used by the
             # DAT-displacement probes, which need one build per pad size and cannot
             # express that as a runtime parameter. Accumulates, so several may be given.
             if [[ -z "${2:-}" ]]; then
@@ -136,9 +136,9 @@ while [[ $# -gt 0 ]]; do
         -u|--usb-dump)
             # *** PASS -u THROUGH TO pnut-term-ts: THE USB-LEVEL TX/RX BYTE DUMP. ***
             #
-            # WHY THIS EXISTS. Every symptom this project has gathered about the .cap export
-            # -- nine truncations, an empty record, a record re-sent byte-identically, 574
-            # lone garbage records -- was observed by comparing the DECODED LOG against what
+            # WHY THIS EXISTS. Every symptom of the .cap export seen so far
+            # -- truncations, an empty record, a record re-sent byte-identically, lone
+            # garbage records -- was observed by comparing the DECODED LOG against what
             # the producer was supposed to emit. That comparison merges FOUR segments into
             # one verdict: the P2's emit, the USB/serial link, pnut-term-ts's decode, and this
             # script's own sanitiser. So "the bytes that reached the log are wrong" has never
@@ -146,7 +146,7 @@ while [[ $# -gt 0 ]]; do
             #
             # -u dumps the bytes at the USB level, below the decode, which splits that chain
             # in the middle: producer-vs-link on one side, terminal-vs-harness on the other.
-            # It is a flag on a tool the bench already runs, so it costs a character.
+            # It is a flag on a tool the run already uses, so it costs a character.
             #
             # *** IT IS NOT ON BY DEFAULT, DELIBERATELY. *** A byte-level dump of a 2_390-line
             # export is large, and a run taken WITH it is a different arm from one taken
@@ -226,62 +226,54 @@ REGTEST_PATH="$(_relpath "$PROJECT_ROOT/src/regression-tests" "$TEST_DIR")/"
 CACHE_DIR="$PROJECT_ROOT/.pnut-cache"
 # Cache toggle: set USE_CACHE=0 to disable pnut-ts object cache. Default: enabled.
 #
-# *** --cache-verify IS ON BY DEFAULT HERE, AND THAT IS DELIBERATE (2026-08-30). ***
+# *** --cache-verify IS ON BY DEFAULT HERE, AND THAT IS DELIBERATE. ***
 #
 # It compiles twice -- once served by the cache, once clean -- and FAILS if the two
 # differ, so a binary that the cache alone would have produced can never be downloaded.
 # On failure pnut-ts exits 1 and leaves NO .bin on disk, which is the behaviour we want:
 # fail before the card, not on it.
 #
-# WHY IT IS ON. An earlier version of this comment asserted that v1.55.4 "fixes it and
-# discards any older cache on upgrade, so this is a GUARD, not a workaround." *** THAT
-# ASSERTION IS FALSE. *** On 2026-08-30 we reproduced a live cache defect in v1.55.4
-# itself: a cache hit emitted a child object's CODE while dropping its DEBUG data, and
-# renumbered the debug table of OTHER, UNRELATED objects in the same image. Reported
-# upstream with a two-file reproducer; a fix is expected in the next release. Until we
-# are running that release, every binary that reaches hardware is verified.
+# WHY IT IS ON. pnut-ts v1.55.4 had a live cache defect: a cache hit emitted a child
+# object's CODE while dropping its DEBUG data, and renumbered the debug table of OTHER,
+# UNRELATED objects in the same image. It is fixed in v1.55.5. A cache-served build is
+# verified against a clean one so that a binary the cache alone would have produced can
+# never reach hardware.
 #
-# WHY IT IS NOT SCOPED TO A LIST OF KNOWN-BAD TARGETS. The comment this replaces carried
-# exactly such a list -- five hand-curated paths "that reach the driver by two paths."
-# Two things were wrong with it. First, the shapes it named have since been designed away
-# (isp_rt_utilities no longer declares the driver), while the defect did NOT go away: it
-# merely stopped changing the binary's SIZE, so a list built from yesterday's shapes would
-# now be pointing at the wrong files. Second, and more important, it is the same failure
-# mode as tools/check_single_driver.sh -- a gate whose scope is hand-maintained certifies
-# only history, goes green forever as the tree moves underneath it, and READS as protection
+# WHY IT IS NOT SCOPED TO A LIST OF KNOWN-BAD TARGETS. A hand-curated list of paths that
+# reach the driver by two routes goes stale: the shapes it names get designed away while
+# the defect does not -- it merely stops changing the binary's SIZE, so a list built from
+# old shapes points at the wrong files. It is also the same failure mode as
+# tools/check_single_driver.sh -- a gate whose scope is hand-maintained certifies only
+# history, goes green forever as the tree moves underneath it, and READS as protection
 # while covering less and less. The thing being compiled is the target. There is no list.
 #
-# WHAT IT COSTS. Measured 2026-08-30 over six suites, cold: cache 29s, no-cache 48s,
-# cache-verify 78s -- about +8s per file over a cached build, +5s over an uncached one.
-# run_test.sh compiles one file per launch, so this is a few seconds per test and roughly
-# four minutes on a full 28-suite sweep. That is a fair price for never downloading an
-# image the compiler cannot reproduce.
+# WHAT IT COSTS. Over six suites, cold: cache 29s, no-cache 48s, cache-verify 78s --
+# about +8s per file over a cached build, +5s over an uncached one. run_test.sh compiles
+# one file per launch, so this is a few seconds per test and roughly four minutes on a
+# full sweep. That is a fair price for never downloading an image the compiler cannot
+# reproduce.
 #
 # TO OPT OUT for one run: CACHE_VERIFY=0 ./run_test.sh ...   (or USE_CACHE=0 for no cache
 # at all, which is also safe -- an uncached build has nothing to reuse and so cannot be
 # poisoned; it simply does not tell you whether the cache is still broken).
 #
-# *** WHEN THE NEW COMPILER LANDS: *** re-run the reproducer in
-# TEMP-NO-COMMIT/pnut-ts-cache-defect-2026-08-30.zip before deciding to turn this off, and
-# note that the second signature has IDENTICAL sizes -- only a byte compare sees it, which
+# The defect's second signature has IDENTICAL sizes -- only a byte compare sees it, which
 # is precisely what --cache-verify does and what a size check does not.
 #
-# *** THE GUARD NOW RETIRES ITSELF, PER MACHINE. ***
-# The defect above is fixed in pnut-ts v1.55.5. Two machines build this tree -- the
-# container and the bench -- and they upgrade independently, so "is the guard still
-# needed?" has two answers at once and a hand-flipped default can only ever hold one
-# of them. Whichever it held, the other machine would be wrong: still paying for a
+# *** THE GUARD RETIRES ITSELF, PER MACHINE. ***
+# Machines that build this tree upgrade pnut-ts independently, so "is the guard still
+# needed?" has several answers at once and a hand-flipped default can only ever hold one
+# of them. Whichever it held, another machine would be wrong: still paying for a
 # guard it does not need, or silently going without one it does. So ASK THE COMPILER
 # THAT IS ABOUT TO RUN. Below v1.55.5 the guard is on; at or above it, a plain cached
-# build. Nobody edits this line on upgrade day, and neither machine waits for the other.
+# build. Nobody edits this line on upgrade day, and no machine waits for another.
 
 # *** RECORD THE COMPILER VERSION ON EVERY RUN. ***
-# The container and the bench are two machines with two separately-installed pnut-ts
-# binaries, and NOTHING here ever recorded which one produced a given result. A compile
-# that is clean in one and fails -- or differs -- in the other was an invisible confound:
-# the logs captured pnut-term-ts's version but never the compiler's. Print it, so any
-# result can be attributed to the toolchain that actually produced it. It is now load
-# bearing as well as informative: the cache decision below is made from it.
+# Separate machines have separately-installed pnut-ts binaries. A compile that is clean
+# on one and fails -- or differs -- on another is an invisible confound unless the
+# compiler's version is recorded alongside the result. Print it, so any result can be
+# attributed to the toolchain that actually produced it. It is load bearing as well as
+# informative: the cache decision below is made from it.
 PNUT_VERSION="$(pnut-ts --version 2>&1 | head -1)"
 echo "  Compiler: ${PNUT_VERSION:-UNKNOWN -- pnut-ts did not report a version}"
 
@@ -384,7 +376,7 @@ if [[ -d "./logs" ]]; then
         fi
         if [[ "$FILE_TIME" -ge "$BEFORE_TIME" ]]; then
             LOG_FILE="$f"
-            # Copy to tools/logs with descriptive name
+            # Copy to the log directory with a descriptive name
             DEST_LOG="$LOG_DIR/${BASENAME}_$(date +%y%m%d-%H%M%S).log"
             cp "$LOG_FILE" "$DEST_LOG"
             LOG_FILE="$DEST_LOG"
@@ -395,21 +387,19 @@ fi
 
 # --- Report Results ---
 
-# RESULT-AWARE VERDICT (2026-08-21).
+# RESULT-AWARE VERDICT.
 #
-# The banner used to read "TEST PASSED" whenever END_SESSION appeared. That is a
-# claim this harness cannot support: it knows the run COMPLETED, not that the tool
-# was satisfied. A benchmark run that logged 15 errors and emitted zero catalog
-# rows was reported green, and would have been filed as a successful capture of a
-# card that does not come back. It was caught only because the bench counts rows by
-# habit -- nothing here would have said otherwise.
+# END_SESSION appearing is not a claim this harness can turn into "TEST PASSED": it
+# knows the run COMPLETED, not that the tool was satisfied. A benchmark run that logged
+# 15 errors and emitted zero catalog rows would otherwise be reported green, and filed
+# as a successful capture of a card that does not come back.
 #
-# So the wording now says what is actually known, and the transcript is scanned for
+# So the wording says what is actually known, and the transcript is scanned for
 # markers that mean a tool reported trouble. Patterns are deliberately narrow:
 # "-> FAIL" is the regression framework's per-check failure line, and matches
 # neither "Fail: 0" in its own summary nor the word "fail" in prose.
 #
-# Two defects were found in this block at the bench on 2026-08-22 and fixed here.
+# Three defect classes are guarded against in this block.
 #
 #   CR-1  `grep -c` PRINTS "0" and EXITS 1 when nothing matches, so the old
 #         `|| echo 0` fallback fired on every CLEAN run and left ERR_COUNT as the
@@ -423,15 +413,14 @@ fi
 #         "Could not scan" is now its own outcome, distinct from "scanned, clean".
 #
 # One pattern, one variable: the counting grep and the display grep read the same
-# string so they cannot drift apart. Kept bash 3.2 clean for the macOS bench --
+# string so they cannot drift apart. Kept bash 3.2 clean for the macOS --
 # no mapfile, no readarray, no ${var,,}, no declare -A.
-#   CR-3  FOUND AT THE BENCH 2026-09-07 (crossing 28), AND IT IS THE SAME CLASS AS CR-2.
+#   CR-3  THE SAME CLASS AS CR-2.
 #         The pattern matched the literal "-> FAIL" while isp_rt_utilities also emits
 #         "   -> GUARD FAIL" (:708) for a guard-byte breach. "-> GUARD FAIL" does not
-#         contain "-> FAIL", so A GUARD-ONLY FAILURE WAS REPORTED AS A CLEAN RUN. That
-#         marker had never appeared in tools/logs/ before that day, so the blindness was
-#         real and had simply never been exercised -- an instrument shown only healthy
-#         input, in the one instrument whose whole job is preventing false greens.
+#         contain "-> FAIL", so a guard-only failure would be reported as a clean run. That
+#         marker is rare, so the blindness would go unexercised -- an instrument shown only
+#         healthy input, in the one instrument whose whole job is preventing false greens.
 #
 #         Sweeping the framework for its ACTUAL failure vocabulary rather than fixing the
 #         one reported site found TWO MORE the scanner was blind to: "Sub-FAIL" (:344,
@@ -485,12 +474,12 @@ if [[ -n "$LOG_FILE" ]]; then
 
     # NUL-BYTE GUARD -- the property whose absence is silent.
     #
-    # Added 2026-08-21 after a benchmark transcript carried a NUL inside a CID PNM
+    # A benchmark transcript can carry a NUL inside a CID PNM
     # string. A single NUL makes the whole file `data` rather than text, and BSD
     # grep and awk on macOS then return NOTHING for any pattern in it: no match, no
     # error, and an exit status that does not distinguish "absent" from
     # "unreadable". GNU grep on Linux does not behave this way, so the failure is
-    # invisible from the container side and shows up only at the bench.
+    # invisible on Linux and shows up only on macOS.
     #
     # A warning, not a failure: the captured data may be perfectly good (it was),
     # and refusing a capture is worse than flagging it. But it must be LOUD,
@@ -499,10 +488,10 @@ if [[ -n "$LOG_FILE" ]]; then
     # Detected by byte-count difference, deliberately: a NUL cannot be passed as a
     # shell argument, so `grep $'\x00'` silently degrades to an empty pattern that
     # matches every clean file and is useless here. `tr -d` is portable across BSD
-    # and GNU, which matters because this runs on the macOS bench.
-    # Widened from NUL-only 2026-08-28. NUL is what makes BSD grep give up, but it is not
-    # the only thing that makes file(1) say "data": 260827-235111.log carried 8 NULs AND 51
-    # other C0/DEL bytes, so a NUL-only repair left it still typed as binary. The set below
+    # and GNU, which matters because this runs on macOS.
+    # NUL is what makes BSD grep give up, but it is not the only thing that makes file(1)
+    # say "data": a log can carry other C0/DEL bytes as well, so a NUL-only repair would
+    # leave it still typed as binary. The set below
     # is every control byte except TAB, LF and CR.
     CTRL_SET='\000-\010\013\014\016-\037\177'
     LOG_BYTES=$(LC_ALL=C wc -c < "$LOG_FILE" | tr -d ' ')
@@ -510,7 +499,7 @@ if [[ -n "$LOG_FILE" ]]; then
     if [[ "$LOG_BYTES" != "$TXT_BYTES" ]]; then
         NUL_COUNT=$(( LOG_BYTES - TXT_BYTES ))
 
-        # *** THE WARNING ALONE WAS NOT ENOUGH, AND THREE FIRINGS PROVED IT. ***
+        # *** THE WARNING ALONE IS NOT ENOUGH. ***
         # Detection has worked since it was added. What failed is DURABILITY: the
         # warning is printed to the CONSOLE, and the console scrolls away while the
         # log lives on. Whoever opens the transcript weeks later -- which is exactly
@@ -526,7 +515,7 @@ if [[ -n "$LOG_FILE" ]]; then
         # Lossless in the only sense that matters: a NUL in a serial transcript is
         # line noise from an emitter spraying raw bytes. Its COUNT and POSITION are
         # the whole signal, and both survive below. `tr` is POSIX 1:1 and works on
-        # the macOS bench; `perl -pe` would let the token be unambiguous but would
+        # macOS; `perl -pe` would let the token be unambiguous but would
         # shift every offset after the first NUL, which costs more than it buys.
         # '[~*]' pads string2 to the length of string1 -- POSIX, and it is what keeps this
         # a 1:1 map on both GNU and BSD tr, so every byte offset in the log survives the
@@ -570,14 +559,14 @@ fi
 # Exit with appropriate code.
 #
 # *** EXIT 2 MEANS "THE BINARY NEVER REACHED THE P2". DO NOT ASSERT IT FROM AN UNKNOWN
-# EXIT CODE ALONE. *** The blanket `*) exit 2` used to claim a download failure for ANY
+# EXIT CODE ALONE. *** A blanket `*) exit 2` would claim a download failure for ANY
 # non-zero pnut-term-ts status, which is a claim about something this script did not
-# observe. It cost a parade: pnut-term-ts v1.0.3 exits 1 after runs it has itself just
+# observe. pnut-term-ts v1.0.3 exits 1 after runs it has itself just
 # declared complete -- its own headless output prints "Initiating shutdown: End marker
-# detected (exit code: 0)" and then the process exits 1, reproduced 3 of 6 consecutive
+# detected (exit code: 0)" and then the process exits 1, on about half of consecutive
 # attempts on one suite. Every one of those runs had downloaded, executed, and passed.
-# run_regression.sh then scored them "suite never executed" and suppressed their counts,
-# under-reporting a 552-record parade as 505. (Bench sessions 22b/22c, 2026-08-24.)
+# run_regression.sh would score them "suite never executed" and suppress their counts,
+# under-reporting the total.
 #
 # The evidence that a run HAPPENED is in the log, not in the exit status: a log written
 # for THIS run, carrying the end marker and a totals line. Where that evidence exists,
@@ -585,16 +574,15 @@ fi
 # "it never downloaded", and only one of the two justifies discarding the result.
 #
 #   0 = clean          2 = never downloaded      3 = timeout
-#   4 = RAN TO COMPLETION, terminal exited non-zero  <-- new, and NOT a download failure
-# WHAT COUNTS AS EVIDENCE THAT A RUN HAPPENED -- corrected 2026-08-24 (bench session 31).
+#   4 = RAN TO COMPLETION, terminal exited non-zero  <-- NOT a download failure
+# WHAT COUNTS AS EVIDENCE THAT A RUN HAPPENED.
 #
-# This test used to require END_SESSION *and* a "Tests - Pass:" totals line. That second
+# Requiring END_SESSION *and* a "Tests - Pass:" totals line would be wrong. That second
 # clause is the REGRESSION FRAMEWORK's summary, and *** NO DIAGNOSTIC EMITS IT. *** So every
-# diagnostic that ran perfectly, produced good data, and hit its own end marker was reported
-# as exit 2 -- "the binary never reached the P2" -- whenever the terminal exited non-zero.
-# Session 31 lost three good phase-sweep arms that way. A false RED, and the mirror image of
-# the false GREEN that CR-2 fixed a few lines above: both assert something the harness did
-# not observe.
+# diagnostic that ran perfectly, produced good data, and hit its own end marker would be
+# reported as exit 2 -- "the binary never reached the P2" -- whenever the terminal exited
+# non-zero. A false RED, and the mirror image of the false GREEN that CR-2 guards: both
+# assert something the harness did not observe.
 #
 # END_SESSION is the vehicle's OWN declaration that it reached the end of its run, and it is
 # the last thing every vehicle here prints -- suite and diagnostic alike. Combined with the
@@ -609,12 +597,11 @@ fi
 #     End Markers: "END_SESSION", "DEBUG_END_SESSION"
 # in its header, BEFORE it has downloaded anything. A bare grep for END_SESSION therefore
 # matches on a run that never reached the P2, and this reported exit 4 -- "it ran" -- about
-# a failed download. Bench session 36 caught it firing on EVERY run.
+# a failed download.
 #
-# That is a FALSE GREEN, introduced here on 2026-08-24 while fixing the false RED directly
-# above it. Both halves of this gate have now been wrong in opposite directions, which is
-# the argument for testing it against a real failed-download transcript and not only a
-# passing one.
+# That is a FALSE GREEN, the opposite error to the false RED directly above it. Both
+# halves of this gate can be wrong in opposite directions, which is the argument for
+# testing it against a real failed-download transcript and not only a passing one.
 #
 # Excluding the banner LINE rather than matching the detection line is deliberate: the
 # detection wording is version-dependent (v1.0.3 said "Initiating shutdown: End marker

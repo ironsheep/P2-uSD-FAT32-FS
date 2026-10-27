@@ -10,8 +10,8 @@
 ''               nothing in the tree could provoke any of them -- "it can fail" was
 ''               structural, never demonstrated. This project's standing rule: a
 ''               discriminator is not verified until its NEGATIVE case is measured. The
-''               v1.8.0 card-presence discriminator shipped INVERTED because only its
-''               positive limb was ever seen (task #149).
+''               card-presence discriminator once shipped INVERTED because only its
+''               positive limb had been seen.
 ''
 ''               GUARD 1 -- writeSector()'s metadata-region floor (~:10533). Refuses any
 ''               filesystem-tier write below vbr_sec. Reached here through the REAL raw
@@ -23,12 +23,12 @@
 ''               genuine filesystem-tier write whose sector is COMPUTED by a chain walk,
 ''               which is the defect shape the floor actually exists to catch (the RAW-
 ''               tier case above pins CURRENT behaviour of a caller-supplied sector, an
-''               open question recorded as punch item (v) -- it is NOT this). Reached by
+''               open question -- it is NOT this). Reached by
 ''               substituting freeClusterChain()'s `fat_sector := clus >> 7` -- the FAT1/
 ''               FAT2 sector a real, already-validated chain-walked cluster resolves to --
 ''               right where that computation lands, before writeSector()'s own floor
-''               ever sees it. The top-level delete reports E_BAD_CHAIN: as of punch (w)'s
-''               fix (Stephen, 2026-09-02) every filesystem-tier caller of writeSector()
+''               ever sees it. The top-level delete reports E_BAD_CHAIN: every filesystem-tier
+''               caller of writeSector()
 ''               captures the return and propagates it, where all thirty used to test it
 ''               as a boolean and substitute E_IO_ERROR. That makes this group the
 ''               end-to-end proof of the fix -- the code has to survive five frames to
@@ -46,8 +46,8 @@
 ''
 ''               GUARD 2 -- freeClusterChain()'s below-ROOT_CLUSTER floor. Reached by
 ''               substituting the value the FAT link read really returned, at the exact
-''               line the real read landed, modeling the 2026-08-28 finding (FAT[0][0]
-''               read 0 where FAT32 requires an end-of-chain marker).
+''               line the real read landed, modeling a corrupted card (FAT[0][0]
+''               reading 0 where FAT32 requires an end-of-chain marker).
 ''
 ''               GUARD 3 -- freeClusterChain()'s loop cap. Reached by making the
 ''               substituted link read back the SAME cluster every time, building a real
@@ -200,14 +200,14 @@ PRI guard1Group() | status, refusedBefore, sectorBefore, writeStatus
     ' vbr_sec > 0 always holds once mounted, so sector 0 is always below it.
     '
     ' *** WHAT THIS TEST PINS, AND WHY THAT IS NOT THE SAME AS ENDORSING IT. ***
-    ' This asserts the driver's CURRENT behaviour, and that behaviour is an OPEN
-    ' QUESTION -- punch item (v). writeSectorRaw()'s own doc comment says "Bypasses
-    ' filesystem. Requires initCardOnly() or mount() first", which promises the call
-    ' works after mount(); the floor then refuses it for every sector below vbr_sec,
-    ' and does so with E_BAD_CHAIN, whose documented meaning is "cluster chain
-    ' disagrees with the directory entry" -- a description of something else entirely.
-    ' If Stephen rules the refusal wrong, or rules the code should differ, THIS TEST
-    ' IS EXPECTED TO GO RED and must be updated with the fix rather than worked around.
+    ' This asserts the driver's CURRENT behaviour. writeSectorRaw()'s own doc comment
+    ' says "Bypasses filesystem. Requires initCardOnly() or mount() first", which
+    ' promises the call works after mount(); the floor then refuses it for every
+    ' sector below vbr_sec, with E_METADATA_PROTECTED (not E_BAD_CHAIN, whose
+    ' documented meaning is "cluster chain disagrees with the directory entry" -- a
+    ' description of something else entirely). If that refusal policy changes, THIS
+    ' TEST IS EXPECTED TO GO RED and must be updated with the change rather than
+    ' worked around.
     '
     ' *** NOTE ALSO WHAT IS *NOT* COVERED HERE. This provokes the floor through the RAW
     ' tier, where the caller supplies sector 0 itself. The defect the floor exists to
@@ -217,7 +217,7 @@ PRI guard1Group() | status, refusedBefore, sectorBefore, writeStatus
     utils.fillBufferWithPattern(@sectorBuffer, sd.SECTOR_SIZE, 1)
     status := sd.writeSectorRaw(0, @sectorBuffer)
     utils.startTest(@"writeSectorRaw(0, ...) while mounted is refused")
-    ' E_METADATA_PROTECTED, not E_BAD_CHAIN, since punch (v)'s ruling (Stephen 2026-09-02).
+    ' E_METADATA_PROTECTED, not E_BAD_CHAIN.
     ' The RAW tier named this sector itself and the call is permitted -- what refuses it is
     ' the mount holding derived geometry, which is a different condition from a chain walk
     ' producing an address it cannot legitimately produce. The filesystem-tier arm below
@@ -230,24 +230,23 @@ PRI guard1Group() | status, refusedBefore, sectorBefore, writeStatus
     utils.startTest(@"Refused sector names the right sector")
     utils.evaluateSingleValue(sd.debugGetWriteRefusedSector(), @"refused sector", 0)
 
-    ' *** THE MULTI-BLOCK SIBLING, WHICH HAD NO FLOOR AT ALL UNTIL 2026-09-02. ***
+    ' *** THE MULTI-BLOCK SIBLING MUST CARRY THE FLOOR TOO. ***
     ' writeSectors() -- the CMD25 path behind writeSectorsRaw() -- is a different method
-    ' from writeSector() and never carried the guard, so writeSectorRaw(0, ..) was refused
-    ' while writeSectorsRaw(0, 1, ..) wrote LBA 0 straight through. Found while
-    ' implementing punch (v)'s ruling; the guard exists BECAUSE a coherent FAT sector was
-    ' found at LBA 0 on a live card, so a second raw route into that sector is the one
-    ' hole it could least afford. A count return cannot carry a code, so the refusal is
+    ' from writeSector(), so without its own guard writeSectorRaw(0, ..) would be refused
+    ' while writeSectorsRaw(0, 1, ..) wrote LBA 0 straight through. The guard exists
+    ' BECAUSE a coherent FAT sector was once found at LBA 0 on a live card, so a second
+    ' raw route into that sector is the one hole it could least afford. A count return cannot carry a code, so the refusal is
     ' staged through last_cmd25_fail and read back with error().
     refusedBefore := sd.debugGetWriteRefusedCount()
     writeStatus := sd.writeSectorsRaw(0, 1, @sectorBuffer)                          ' status, not count (v1.8.0) -- SUCCESS (0) or negative
     utils.startTest(@"writeSectorsRaw(0, 1, ...) while mounted is refused")
     utils.setCheckCountPerTest(4)
     ' PRINT THE PAIR, because passing sub-checks are silent and this is the proof that
-    ' most needs to be readable from the artifact. The bench observed (ROUND 45) that this
-    ' test -- the multi-block floor, the hole the guard could least afford -- was the one
-    ' contract item verified only by trusting "count=1", while its siblings printed raw
-    ' values. An independent reader could not tell "both limbs checked" from "one limb
-    ' checked and the other never evaluated". One line closes that.
+    ' most needs to be readable from the artifact. Without it, this test -- the
+    ' multi-block floor, the hole the guard could least afford -- would be verified only by
+    ' trusting "count=1", while its siblings print raw values. An independent reader could
+    ' not tell "both limbs checked" from "one limb checked and the other never evaluated".
+    ' One line closes that.
     debug("  [multiblock floor] written=", sdec_(writeStatus), " lastRawSectorCount=", udec_(sd.lastRawSectorCount()), " error=", sdec_(sd.error()), " refusedBefore=", udec_(refusedBefore))
     ' v1.8.0: writeSectorsRaw() returns the negative STATUS on refusal, not a count --
     ' the refused-write count of sectors is 0 and is read through lastRawSectorCount().
@@ -275,8 +274,8 @@ PRI guard1Group() | status, refusedBefore, sectorBefore, writeStatus
 '' (freeClusterChain()'s mid-walk FAT1/FAT2 sector write), which is the shape of defect
 '' the floor actually exists to catch. THIS is the group that proves the guard's real
 '' purpose -- guard1Group() above proves only that the RAW tier's caller-supplied
-'' sector 0 is refused, which pins CURRENT behaviour on an open question (punch (v)),
-'' not the chain-walk defect the floor's own header comment describes.
+'' sector 0 is refused, which pins CURRENT refusal policy, not the chain-walk defect
+'' the floor's own header comment describes.
 '' -------------------------------------------------------------------------------------
 PRI guard1fsGroup() | handle, status, refusedBefore
 
@@ -300,17 +299,15 @@ PRI guard1fsGroup() | handle, status, refusedBefore
         sd.setTestForceFreeChainFatSector(0)                                    ' one-shot: next mid-walk FAT sector write targets LBA 0
         status := sd.deleteFile(@fsChainFileA)
 
-        ' *** THIS ASSERTED E_IO_ERROR UNTIL 2026-09-02, AND THAT WAS THE DEFECT. ***
-        ' Every filesystem-tier caller of writeSector() used to test the return as a
-        ' boolean and substitute E_IO_ERROR, so the floor's own E_BAD_CHAIN could not
-        ' reach any caller. This test pinned that behaviour and said so, naming punch (w).
+        ' *** THIS MUST NOT ASSERT E_IO_ERROR. *** A filesystem-tier caller of
+        ' writeSector() that tested the return as a boolean and substituted E_IO_ERROR
+        ' would keep the floor's own E_BAD_CHAIN from reaching any caller.
         '
-        ' Stephen ruled (w) fixed: the call sites capture the value and propagate it. So
-        ' the assertion moves with the driver -- and this is the END-TO-END PROOF of that
-        ' fix, because the code has to survive writeSector -> freeClusterChain -> do_delete
+        ' The call sites capture the value and propagate it, and this is the
+        ' END-TO-END PROOF of that, because the code has to survive writeSector -> freeClusterChain -> do_delete
         ' -> the worker dispatch -> send_command -> deleteFile() to arrive here.
         '
-        ' *** E_IO_ERROR HERE IS NOW A REGRESSION, NOT A PASS. *** If this ever reads -7
+        ' *** E_IO_ERROR HERE IS A REGRESSION, NOT A PASS. *** If this ever reads -7
         ' again, a call site somewhere on that path went back to flattening, and
         ' check_error_handling.sh rule 5 is the thing that should have caught it first.
         ' The refused-count/sector assertions below stay: they prove WHICH guard fired,
@@ -431,7 +428,7 @@ PRI guard2Group() | handle, status
     utils.startTestGroup(@"Guard 2 -- freeClusterChain() below-ROOT_CLUSTER floor")
 
     ' Provoked case: a real file with a real chain, deleted with its first link
-    ' substituted to a value below ROOT_CLUSTER -- the 2026-08-28 shape (FAT[0][0] == 0).
+    ' substituted to a value below ROOT_CLUSTER -- the shape of a corrupted card (FAT[0][0] == 0).
     handle := sd.createFileNew(@chainFileA)
     utils.startTest(@"Create fixture file")
     utils.evaluateSingleValue(handle >= 0, @"handle valid", true)
@@ -561,7 +558,7 @@ PRI mailboxGroup() | before, after, expectSeq, echoSeq, badCaller, badCmd
 '' -------------------------------------------------------------------------------------
 '' Cluster-zero fixture helpers -- copy of the reference implementation in
 '' SD_RT_file_ops_tests/SD_RT_directory_tests, parameterized for this suite's two
-'' fixtures (idiom decided 2026-08-10; it cannot live in isp_rt_utilities -- that object
+'' fixtures (it cannot live in isp_rt_utilities -- that object
 '' deliberately holds no sd reference).
 '' -------------------------------------------------------------------------------------
 PRI makeClusterZeroFile(pName, pSfn) : bOk | rootSec, secIdx, entryOfs, pEntry, bDone

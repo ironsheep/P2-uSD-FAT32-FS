@@ -8,18 +8,16 @@
 ''
 ''   *** WHY THIS EXISTS AS ITS OWN PROGRAM. ***
 ''
-''   DOCs/Analysis/EXPORT-SYMPTOM-SET-2026-09-07.md gathered every symptom the .cap export has
-''   ever shown: 26 runs with capture blocks, NINE truncations at nine distinct points, one
-''   payload corruption, one EMPTY record, one STALE record re-sent byte-identically while its
-''   successor never appeared, and 574 lone garbage records. Four of those five are the same
+''   The symptoms the .cap export can show are: truncations at distinct points, a payload
+''   corruption, an EMPTY record, a STALE record re-sent byte-identically while its
+''   successor never appears, and lone garbage records. Several of those are the same
 ''   hand-off boundary in different states -- stale, empty, garbage, stopped.
 ''
-''   Every one of those observations came from a vehicle that ALSO runs a card, an SD
-''   transaction, the streamer and a worker cog. Three of the seven candidates in that
-''   investigation named exactly those. *** A FAULT OBSERVED THROUGH AN APPARATUS THAT CONTAINS
-''   THREE OF ITS OWN SUSPECTS CANNOT BE ATTRIBUTED. *** Stephen, 2026-09-07: "isolating the
-''   system you're chasing from the rest of the system as much as possible is the fastest way to
-''   audit and correct that system."
+''   Every such observation comes from a vehicle that ALSO runs a card, an SD
+''   transaction, the streamer and a worker cog, and each of those is a candidate cause.
+''   *** A FAULT OBSERVED THROUGH AN APPARATUS THAT CONTAINS ITS OWN SUSPECTS CANNOT BE
+''   ATTRIBUTED. *** Isolating the system under suspicion from the rest of the system as much
+''   as possible is the fastest way to audit and correct it.
 ''
 ''   So this program removes all of it. If the symptoms persist here, they belong to the emit
 ''   path or the host chain. If they vanish, they belong to what was removed. Either outcome is
@@ -37,8 +35,8 @@
 ''     [[TX-D]] <seq:6hex> <base64:32> <hex:48> <crc16:4>
 ''
 ''   * seq       -- ascending, no gaps. The ONLY thing that can see a dropped or duplicated
-''                  record. In 260831-221628 a record was emitted twice and its successor never
-''                  was; every checksum in that transcript passed.
+''                  record. A record can be emitted twice with its successor never emitted,
+''                  and every checksum in that transcript still passes.
 ''   * payload   -- 24 bytes DERIVED FROM seq by a rule the host recomputes: byte i = (seq + i)
 ''                  & $FF. *** STATELESS ON PURPOSE: *** the host needs no running LCG, and a
 ''                  STALE record is caught even if its seq field were intact, because the content
@@ -48,15 +46,14 @@
 ''                  AND IT IS THE POINT OF THE RECORD. *** A wire or receiver fault cannot tell
 ''                  one field from another, so it damages both. An alphabet or encoder fault
 ''                  damages ONE. The existing .cap format has this property by accident -- its
-''                  hex framing stayed clean through all 220 corrupted lines, which is what ruled
-''                  out the wire -- and here it is deliberate and per-record.
+''                  hex framing can stay clean through corrupted lines, which rules out the
+''                  wire -- and here it is deliberate and per-record.
 ''   * crc16     -- CCITT-FALSE over seq(4 bytes, big-endian) + the 24 payload bytes, exactly as
 ''                  crc16Line() binds them in the .cap format.
 ''
-''   *** AND THE PAYLOAD SWEEPS THE WHOLE ALPHABET, WHICH THE CAPTURE DATA NEVER DID. ***
-''   Section 4 of the symptom set records a question that CANNOT be answered from any capture
-''   log, present or future: the corrupted window is a constant $DF run whose base64 is "39/f"
-''   repeating, so "alphabet index 31 is corrupt" and "every 4th byte of the line is corrupt"
+''   *** AND THE PAYLOAD SWEEPS THE WHOLE ALPHABET, WHICH THE CAPTURE DATA DOES NOT. ***
+''   One question CANNOT be answered from capture logs: a corrupted window that is a constant
+''   $DF run has a base64 of "39/f" repeating, so "alphabet index 31 is corrupt" and "every 4th byte of the line is corrupt"
 ''   predict IDENTICAL output. With byte i = (seq + i) & $FF, 256 consecutive records put every
 ''   byte value at every position, so all 64 alphabet indices appear at all four quartet
 ''   positions. One run separates the two readings. That is why velocity and swept content are
@@ -66,9 +63,9 @@
 ''     (no flag)        emit TX_RECORDS records back to back, as fast as the path allows
 ''     -D TX_GAP        insert TX_GAP_US microseconds between records
 ''     -D TX_NEG_ALPHA  corrupt one alphabet entry mid-run -- the NEGATIVE limb
-''     -D TX_NEG_STALE  re-emit one record and skip its successor -- models the observed S3
+''     -D TX_NEG_STALE  re-emit one record and skip its successor -- models the stale-record symptom
 ''
-''   *** ON THE DELIBERATE DELAY, BECAUSE CLAUDE.md FORBIDS waitus AS A WORKAROUND. ***
+''   *** ON THE DELIBERATE DELAY: THE DRIVER MUST NEVER USE waitus AS A WORKAROUND. ***
 ''   That prohibition is about masking a timing fault in the driver, and it stands. TX_GAP is
 ''   the EXPERIMENTAL VARIABLE of this program: the whole question is whether spacing the
 ''   records changes the failure rate, and you cannot ask it without varying the spacing. It is
@@ -84,9 +81,9 @@ CON
 ' P2KB p2kbArchDebugInterrupt, authoritative: "A debug-enabled cog takes a debug
 ' interrupt on every (re)start from a COGINIT exercised upon it", and the debug ISR
 ' saves and restores cog registers THROUGH HUB.
-' *** THE DEFAULT IS DEBUG_COGS = $FF -- every cog debug-enabled. Every run this campaign
-' has ever made had the worker cog debug-enabled. This arm removes that and NOTHING else:
-' measured, the only difference in the whole image is one byte at offset 233.
+' *** THE DEFAULT IS DEBUG_COGS = $FF -- every cog debug-enabled, so the worker cog is
+' debug-enabled too. This arm removes that and NOTHING else: measured, the only difference
+' in the whole image is one byte at offset 233.
     DEBUG_COGS = %0000_0001
 #endif
     _CLKFREQ = 350_000_000
@@ -102,17 +99,17 @@ CON
 #ifdef TX_RECORDS_SMALL
     TX_RECORDS     = 2_390                      ' one .cap export's worth, for comparison
 #else
-    TX_RECORDS     = 50_000                     ' the soak: ~20x an export, minutes not crossings
+    TX_RECORDS     = 50_000                     ' the soak: ~20x an export, minutes not hours
 #endif
 
     TX_GAP_US      = 50                         ' only consulted under -D TX_GAP
 
     ' *** THE BISECTION ARMS. ***
-    ' Crossing 33 proved this vehicle carries 50_000 records clean while the capture vehicle
-    ' loses 17-25% of its 2_390-record exports. The soak removed FOUR things at once -- the
-    ' card, the streamer, the driver's worker cog, and the 224 KB capture buffer -- so a
-    ' failure needs one of them and NONE has ever been isolated. Three crossings tested
-    ' all-four-removed against all-four-present, which is one bit we already had.
+    ' This vehicle carries 50_000 records clean while the capture vehicle loses 17-25% of
+    ' its 2_390-record exports. The soak removes FOUR things at once -- the card, the
+    ' streamer, the driver's worker cog, and the 224 KB capture buffer -- so a failure
+    ' needs one of them, and testing all-four-removed against all-four-present gives only
+    ' one bit.
     '
     ' *** THIS VEHICLE IS A ~21x MORE SENSITIVE DETECTOR THAN AN EXPORT: *** 50_000 records
     ' against 2_390. And that is the point rather than a bonus -- if the hazard were per
@@ -185,7 +182,7 @@ PUB main() | idx
     repeat while idx < TX_RECORDS
         txEmitRecord(idx)
 #ifdef TX_NEG_STALE
-        ' *** MODELS SYMPTOM S3 EXACTLY: *** re-emit the SAME record and skip its successor, so
+        ' *** MODELS THE STALE-RECORD SYMPTOM EXACTLY: *** re-emit the SAME record and skip its successor, so
         ' the host sees a duplicate seq and a missing one. It is here to prove the host verifier
         ' can SEE that shape -- the observed instance passed every checksum in its transcript.
         if idx == TX_NEG_AT
@@ -199,18 +196,17 @@ PUB main() | idx
     txT1 := getms()
 
     ' *** THE COUNT IS WHAT WAS ACTUALLY EMITTED, NOT THE CONSTANT THAT WAS REQUESTED. ***
-    ' This printed TX_RECORDS, which a truncated run would state just as confidently as a
-    ' complete one -- so the field could never disagree with the plan and could never detect
-    ' the thing it exists to detect. The bench named it on 2026-09-07: "a finished run cannot
-    ' state its own count." txEmitted is incremented beside every emission, including the
+    ' Printing TX_RECORDS would state the plan just as confidently for a truncated run as for
+    ' a complete one -- so the field could never disagree with the plan and could never detect
+    ' the thing it exists to detect: a finished run cannot state its own count from the
+    ' plan. txEmitted is incremented beside every emission, including the
     ' extra one TX_NEG_STALE makes.
     '
-    ' *** AND THE ESSENTIAL FACT GETS ITS OWN SHORT LINE, EMITTED FIRST. *** On crossing 32
-    ' run 1 the trailer was CUT MID-STRING -- "[[TX-END]] records" and no more -- in the same
-    ' millisecond the terminal detected END_SESSION, after all 2_390 records had arrived
-    ' whole. Whatever cuts it, the count is the one field a reader cannot do without, so it is
-    ' now alone on the shortest line this program emits and everything expendable follows on a
-    ' separate one. *** That also makes the cut ORDERING observable: if [[TX-INFO]] is the line
+    ' *** AND THE ESSENTIAL FACT GETS ITS OWN SHORT LINE, EMITTED FIRST. *** The trailer can be
+    ' CUT MID-STRING -- "[[TX-END]] records" and no more -- in the same millisecond the
+    ' terminal detects END_SESSION, after all the records have arrived whole. Whatever cuts
+    ' it, the count is the one field a reader cannot do without, so it is alone on the
+    ' shortest line this program emits and everything expendable follows on a separate one. *** That also makes the cut ORDERING observable: if [[TX-INFO]] is the line
     ' that loses its tail while [[TX-END]] survives, the loss is at the end of the stream
     ' rather than inside any one record.
     txLineLen := 0

@@ -69,7 +69,7 @@ def synth_path(name, cfg, kind="read"):
 def synth_cmd13_only(arm):
     """A capture holding ONE CMD13 envelope and nothing else -- no read, no write.
 
-    This is the SHAPE of the 2026-09-03 busy-release capture that read as a broken
+    This is the SHAPE of a busy-release capture that reads as a broken
     tool: cap_decode frames it perfectly well, and there is simply no transaction of
     a kind any of the twenty-six rows anchors on. Built here so the reporting can be
     tested against a capture that legitimately measures nothing.

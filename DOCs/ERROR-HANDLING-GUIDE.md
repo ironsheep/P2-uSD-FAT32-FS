@@ -151,7 +151,7 @@ the error code.
 
 Before v1.8.0 these two returned a sector count, and a caller comparing that count to the
 number requested could not tell a genuine full transfer from a full-looking count sitting
-beside a broken worker — `SD_RT_write_integrity_tests #13` passed that way on 2026-09-03 with
+beside a broken worker — `SD_RT_write_integrity_tests #13` passed that way with
 the worker guard broken. They no longer return a count at all:
 
 ```spin2

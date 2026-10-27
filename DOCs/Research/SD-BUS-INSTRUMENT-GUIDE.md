@@ -84,7 +84,7 @@ of identical size.
 | `-D PROBE_MBR` | Reads sector 0 instead of the default probe sector. Read-only. |
 | `-D WRITE_CAPTURE` | Spends the capture window on the **write** rather than the read-back. Requires a `PATTERN_*` arm. |
 | `-D G9_COUNTER` | **No capture.** Silicon edge counters cross-check the landing pads on a mechanism that shares nothing with the streamer. |
-> **Retired 2026-08-28: `CERTIFY_ROUTING`, `WIDE_AT_40` and `LEGACY_CHUNK`.** 16-pin capture is gone
+> **Retired: `CERTIFY_ROUTING`, `WIDE_AT_40` and `LEGACY_CHUNK`.** 16-pin capture is gone
 > from the instrument, and with it the arm that certified mirror against source in one window. If you
 > are working from an older note that names any of those three, **the flag no longer exists and
 > passing it builds the DEFAULT ARM SILENTLY** — you would get an ordinary capture believing you had
@@ -263,7 +263,7 @@ A procedure with no stated failure mode is decoration. Each row below is a check
 | **G7** — mid-chain `SETXFRQ` | Rate change between chained `XCONT` commands, for the variable-rate write capture | **Not built.** It has no precedent in this project and is registered as the mechanism most likely to fail. Fallback if it does: two triggered captures. |
 | **G8** — four-stub loading | The bus behaves identically with four stubs fitted as with one | A bench comparison, not a software gate. **Not yet run.** |
 | **G9** — landing-pad neighbour | `-D G9_COUNTER`: a counter on P52 reading P51 returns 4,736 | Any other count. This is a cross-check on a mechanism that is not the streamer, taken on its own run. **Not yet run.** |
-| **G10/G11/G12** — standing observer gate, MISO/MOSI/CS (task #179) | Silicon edge counters on P55/P56/P57, `+3`-routed onto MISO/MOSI/CS, brought up every capture and compared against the streamer's own mirror rise count. A control on P47 (`+3` onto the MISO pad) proves the two measurement intervals agree, and an OUT-bit witness (a distinct prime injected after the reading is safely in hub) discriminates a dead counter from a real zero. | **A real zero**: source silent, mirror not — instrument/route fault, verdict FAIL. **A dead counter (VOID)**: the witness does not read back its prime — nothing was measured, verdict NOT-TESTED, never FAIL. **An off-model control**: the P47 reading disagrees with this run's MISO mirror — the interval-equivalence assumption failed on this run, all three verdicts become NOT-TESTED. `-D OBS_NO_MISO` withdraws the MISO channel (the P55-perturbation A/B); on that build G10 reads N/A, not FAIL or NOT-TESTED. ✅ **THAT A/B IS CLOSED BY MEASUREMENT (crossing 29 run 3, `632d30a`): MOSI, CS and the control read identical digit for digit across the two builds, only MISO moved, and the mirror was unchanged — so the P55 observer does not perturb the capture.** ⛔ Do not re-commission it. ⚠ And do not read that as exonerating `OBS_NO_MISO` of the HANGS: the same crossing recorded hangs both with the flag and without it, and the single completion was without it, so the flag is not the hang discriminator either way. |
+| **G10/G11/G12** — standing observer gate, MISO/MOSI/CS | Silicon edge counters on P55/P56/P57, `+3`-routed onto MISO/MOSI/CS, brought up every capture and compared against the streamer's own mirror rise count. A control on P47 (`+3` onto the MISO pad) proves the two measurement intervals agree, and an OUT-bit witness (a distinct prime injected after the reading is safely in hub) discriminates a dead counter from a real zero. | **A real zero**: source silent, mirror not — instrument/route fault, verdict FAIL. **A dead counter (VOID)**: the witness does not read back its prime — nothing was measured, verdict NOT-TESTED, never FAIL. **An off-model control**: the P47 reading disagrees with this run's MISO mirror — the interval-equivalence assumption failed on this run, all three verdicts become NOT-TESTED. `-D OBS_NO_MISO` withdraws the MISO channel (the P55-perturbation A/B); on that build G10 reads N/A, not FAIL or NOT-TESTED. ✅ **THAT A/B IS CLOSED BY MEASUREMENT: across a build with the flag and one without, MOSI, CS and the control read identical digit for digit, only MISO moved, and the mirror was unchanged — so the P55 observer does not perturb the capture.** ⛔ Do not repeat the A/B. ⚠ And do not read that as exonerating `OBS_NO_MISO` of the HANGS: hangs were recorded both with the flag and without it, and the single completion was without it, so the flag is not the hang discriminator either way. |
 | Buffer guard | *"guard: intact"* — 64 sentinel bytes after the DMA target are untouched | *"GUARD VIOLATED — THE STREAMER OVERRAN THE BUFFER"*, and the run aborts. A streamer writes at system-clock rate with no bounds check of any kind; a 16-pin mode issued with an 8-pin count once wrote 64 KB into a 32 KB buffer and straight through live driver state. |
 | Capture landed | The buffer is no longer all-sentinel | *"buffer still all-sentinel. The streamer never wrote."* Look at the reported stage marker: mode word, `WRFAST` setup, or the CS trigger. |
 | Reduction produced something | At least two events | *"THE REDUCER EMITTED n EVENT(S)"* and the run stops. Either nothing moved on the captured pins, or the reduction never ran. |
@@ -598,11 +598,11 @@ Neither is available as an observer pin, and the reason P62 looks available is e
 If you take one thing from this: **a measurement that returns a clean zero from a pin something
 else owns is not a measurement.** Check what else is configured on the pin before you believe it.
 
-> ⚠⚠ **RULING 2026-09-12 (Stephen) — THE NEAREST-NEIGHBOUR FORM, AND IT MUST BE RE-CERTIFIED.**
+> ⚠⚠ **THE NEAREST-NEIGHBOUR FORM MUST BE RE-CERTIFIED BEFORE USE.**
 > The instrument has two legitimate capture forms: **landed pads** (the wiring in use today) and
 > **nearest neighbour** (a smart pin whose A-input is routed from a bus pin within ±3). Nearest neighbour
-> was blocked by an accidental pin setting that is now understood and preventable, and Stephen believes it
-> has been tested and already works. In that form the P2's debug **receive** line, **P63**, is unused and
+> was blocked by an accidental pin setting that is understood and preventable, and is believed to
+> work. In that form the P2's debug **receive** line, **P63**, is unused and
 > may be the capture cog's observer for the connector's high-order pin (P61, SCK) — the only legal
 > neighbour for it, since P58–P60 are bus pins and P62 is the debug transmitter.
 >
@@ -610,7 +610,7 @@ else owns is not a measurement.** Check what else is configured on the pin befor
 > is not certified. The re-certification must explain the P63 observation above (a counter on P63 killed
 > the transcript) — for instance, whether the debugger configures P63 at startup (`DEBUG_PIN_RX` defaults
 > to 63) — and must show P63 is the capture cog's alone. **What to do about P62 is decided then**, not now.
-> Every pin still has exactly one owning cog (`.claude/doctrine-overlay.md`, D6).
+> Every pin still has exactly one owning cog.
 
 ### 3.8 Electrical notes
 
@@ -668,7 +668,7 @@ The general recipe, for any four-wire SPI peripheral on any P2:
 - Certify with the empty-socket continuity arm (§3.6) and the wrong-base arm before believing
   anything.
 
-Worked example for the second socket on this project's bench — an externally-wired microSD adapter
+Worked example for the second socket on the reference rig — an externally-wired microSD adapter
 on a header — where the bus signals are MISO P18, MOSI P19, CS P20, SCK P21: they are already
 consecutive and in the same order, so a single constant offset onto an 8-aligned group of four
 free pins reproduces the geometry exactly. **That socket is not currently instrumented, and stays
@@ -726,7 +726,7 @@ Stated plainly, because an instrument whose limits are not stated gets trusted p
 
 ## 6. Measured results
 
-**Empty by design.** The measurement campaigns have not been run.
+**Empty by design.** The certification measurements have not been taken.
 
 This section will carry the certification-gate results and the worked examples drawn from them.
 Until it does, treat every gate in §1.6 as **not yet run**, and note that an unrun gate is not a

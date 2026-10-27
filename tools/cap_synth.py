@@ -725,7 +725,7 @@ def build_transcript(cap, prefix=""):
 
     Having the synthesizer speak the transfer envelope as well as the sample
     stream means the whole host path -- extractor, decoder, measurements -- can
-    be exercised end to end without a bench.
+    be exercised end to end without hardware.
     """
     lines = [prefix + "[[CAP-BEGIN]]"]
     header = dict(cap.header)

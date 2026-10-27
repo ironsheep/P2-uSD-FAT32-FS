@@ -3,16 +3,15 @@
 # check_getter_reachability.sh — is every public getter the driver exposes
 # actually READ by something in this tree?
 #
-# *** WHY THIS EXISTS, AND IT IS A MISTAKE OF MINE, NOT A HYPOTHETICAL. ***
-# Crossing 12's run sheet minted getRxTimeoutCount() and, in the same breath,
-# made it the crossing's acceptance criterion: "It must read 0." The bench went
-# to check it and found that NOTHING IN THE TREE CALLS IT -- not a suite, not a
-# utility, not an example. The criterion was unreadable by any vehicle that
-# exists, so the run could neither satisfy nor violate it, and the bench
-# correctly reported it UNMET rather than met.
+# *** WHY THIS EXISTS: A GETTER NOTHING CALLS IS AN UNREADABLE INSTRUMENT. ***
+# Consider a getter such as getRxTimeoutCount() that is made an acceptance
+# criterion ("It must read 0.") while NOTHING IN THE TREE CALLS IT -- not a suite,
+# not a utility, not an example. The criterion is unreadable by any vehicle that
+# exists, so a run could neither satisfy nor violate it, and the only correct
+# report is UNMET rather than met.
 #
-# That is this project's own recurring shape, named twice before: the unread
-# counter reported as 0, and the health gate that could never report illness.
+# That is a recurring shape: the unread counter reported as 0, and the health
+# gate that could never report illness.
 # A check that cannot fail has verified nothing. An acceptance criterion whose
 # INSTRUMENT HAS NO CALLER is the same defect one layer up.
 #

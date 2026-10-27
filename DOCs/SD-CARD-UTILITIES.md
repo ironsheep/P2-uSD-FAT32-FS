@@ -315,14 +315,15 @@ pnut-term-ts -r SD_FAT32_audit.bin
 
 | Structure | Validations |
 |-----------|-------------|
-| **MBR** | Boot signature, partition type, partition boundaries |
+| **MBR** | Boot signature, boot flag, partition type, partition boundaries |
 | **VBR** | Jump instruction, BPB fields, extended signature |
 | **Backup VBR** | Matches primary VBR (sector 6) |
-| **FSInfo** | All three signatures valid, free cluster count reasonable |
+| **FSInfo** | All three signatures valid |
 | **Backup FSInfo** | Matches primary FSInfo (sector 7) |
-| **FAT Tables** | FAT1 and FAT2 match, media descriptor valid |
-| **Root Directory** | Volume label present, structure valid |
-| **Mount Test** | Driver can mount and read filesystem |
+| **FAT Tables** | FAT[0], FAT[1] and FAT[2] valid; FAT1 and FAT2 match in every sector |
+| **Directories and chains** | Every cluster chain valid, no cross-links, no stranded entries |
+| **Lost clusters** | Allocated clusters that no file or directory references |
+| **Free count** | FSInfo free count matches the FAT |
 
 **Sample Output** — captured on Card 1 (SharedOEM SDHC 7 GB), v1.6.1, 2026-07-26.
 Abridged: the MBR and VBR check lines are elided by count.

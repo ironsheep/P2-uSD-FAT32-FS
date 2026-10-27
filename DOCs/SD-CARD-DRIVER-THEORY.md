@@ -135,7 +135,7 @@ correcting a misleading diagnostic is worth more than preserving its spelling.
 Every other public method is covered by the usual promise: a rename or signature
 change is a breaking change and forces at least a minor bump.
 
-*Established 2026-07-26 (v1.6.1), when `debugClearRootDir()` was renamed
+*Established in v1.6.1, when `debugClearRootDir()` was renamed
 `debugZeroRootSector()` because the old name asserted the opposite of the code's
 actual behavior. That rename shipped in a patch release under this policy.*
 
@@ -669,22 +669,22 @@ What *drives* that variability is not established. P2KB describes a hub operatio
 
 **Why nothing caught it.** Two independent mechanisms that look like they should have:
 
-- **The card's data-response token said the write was fine.** In SPI mode, write-CRC checking is off unless the host enables it with CMD59, and at the time this driver never sent CMD59. So `dresp = $05` ("data accepted") only ever proved the *packet framing* was well-formed — never that the payload bits were the ones the caller supplied. A card with CRC checking on would have refused these writes outright — which is now measured, not inferred: on 2026-10-05 a card in the rig stored a block sent with a wrong CRC when checking was off and refused it when checking was on. Since then the driver leaves checking on at mount for every card that proves it enforces it, and re-sends a refused block (see *Asking the card to check it — CMD59* below).
+- **The card's data-response token said the write was fine.** In SPI mode, write-CRC checking is off unless the host enables it with CMD59, and at the time this driver never sent CMD59. So `dresp = $05` ("data accepted") only ever proved the *packet framing* was well-formed — never that the payload bits were the ones the caller supplied. A card with CRC checking on would have refused these writes outright — which is measured, not inferred: a card in the rig stored a block sent with a wrong CRC when checking was off and refused it when checking was on. Since then the driver leaves checking on at mount for every card that proves it enforces it, and re-sends a refused block (see *Asking the card to check it — CMD59* below).
 - **Reading the sector back matched.** The shifted bytes were genuinely what the card had stored, so a read returned them faithfully and a byte-compare against the card's contents agreed with itself. The comparison was tautological. The read path was hardened in an earlier phase and was never affected, which is exactly why the defect presented as "writes are fine, some builds just fail" rather than as a phase problem.
 
 **The fix.** `SETXFRQ` and `RDFAST` (and `WRFAST` on the read side) are hoisted **above** the SCK reset, so the variable latency is spent before the phase-critical window opens. From `DRVL` onward every instruction is a fixed-two-clock cog op, `XINIT` sits at a compile-time-constant offset from the reset, and the phase becomes a build-independent constant.
 
-**Then, and only then, is a single tuned default meaningful.** `tx_align_delay` pads the window to center that constant phase. Its value was measured on the bench: pad-to-phase is a sawtooth of period hp, so only hp distinct phases exist however far the pad is swept. At hp=7 exactly one loses — `pad ≡ 1 (mod 7)`, observed failing at pads 8, 15, 22 and 29 across three runs — and the shipped default of 4 is the centre of the measured passing band `2..7`.
+**Then, and only then, is a single tuned default meaningful.** `tx_align_delay` pads the window to center that constant phase. Its value was measured on hardware: pad-to-phase is a sawtooth of period hp, so only hp distinct phases exist however far the pad is swept. At hp=7 exactly one loses — `pad ≡ 1 (mod 7)`, observed failing at pads 8, 15, 22 and 29 across three runs — and the shipped default of 4 is the centre of the measured passing band `2..7`.
 
-Invariance is not merely argued — it was **measured on 2026-08-13**: sweeping the streamer's hub buffer through all eight long-aligned positions, on both the write and read paths, returned correct data at every point. See `DOCs/DRIVER-EVOLUTION-v1.6.0-to-v1.7.0.md` §4.7 and `DOCs/SPI-PHASE-MARGIN-API.md`.
+Invariance is not merely argued — it was **measured**: sweeping the streamer's hub buffer through all eight long-aligned positions, on both the write and read paths, returned correct data at every point. See `DOCs/DRIVER-EVOLUTION-v1.6.0-to-v1.7.0.md` §4.7 and `DOCs/SPI-PHASE-MARGIN-API.md`.
 
 **The general lesson, which outlives this bug.** When a smart pin's timing is anchored by an instruction you execute, every instruction between that anchor and the dependent event is part of the timing contract. A hub-touching instruction in that window silently converts a timing constant into something that is not one. What *else* it then depends on can be genuinely hard to pin down — in this driver's case it was never identified, and the fault was observed exactly once despite the ordering being present in eighteen releases. The remedy does not require knowing: move the variable-latency instruction out of the window and the question stops mattering.
 
 ### Receive Alignment and Socket Timing
 
-The read path's `align_delay` (the `WAITX` phase pad in the streamer read block above, computed as `hp` plus an offset that defaults to **+5** since v1.8.0) has the same character as `tx_align_delay`: it selects where, within the bit cell, the streamer samples MISO. A 2026-08-17 bench characterization campaign measured its passing band directly and produced three facts a reader of this driver should know.
+The read path's `align_delay` (the `WAITX` phase pad in the streamer read block above, computed as `hp` plus an offset that defaults to **+5** since v1.8.0) has the same character as `tx_align_delay`: it selects where, within the bit cell, the streamer samples MISO. Its passing band has been measured directly on hardware, with three results a reader of this driver should know.
 
-**The requirement rises with SPI frequency and with wiring delay.** The passing band's lower edge follows `align_delay ≥ hp + k`, where k grows as the SPI clock rises, because the card's clock-to-output delay (t_ODLY) plus the round-trip wire time consumes a growing fraction of the shrinking bit cell. When `align_delay` falls below the band, the streamer captures each bit one position early and the entire 512-byte payload arrives as a **one-bit right shift** — confirmed byte-for-byte on the bench (`$C1` stored, `$E0` received, uniformly across a whole sector). Slow-launching silicon (measured on a counterfeit-class SDSC card) exits the band at lower frequencies than mainstream cards; every card measured to date is inside the band at the production 25 MHz default.
+**The requirement rises with SPI frequency and with wiring delay.** The passing band's lower edge follows `align_delay ≥ hp + k`, where k grows as the SPI clock rises, because the card's clock-to-output delay (t_ODLY) plus the round-trip wire time consumes a growing fraction of the shrinking bit cell. When `align_delay` falls below the band, the streamer captures each bit one position early and the entire 512-byte payload arrives as a **one-bit right shift** — confirmed byte-for-byte on hardware (`$C1` stored, `$E0` received, uniformly across a whole sector). Slow-launching silicon (measured on a counterfeit-class SDSC card) exits the band at lower frequencies than mainstream cards; every card measured to date is inside the band at the production 25 MHz default.
 
 **The default now sits at the band's centre.** Through v1.7.0 the shipped
 `align_delay = hp + 0` sat at the band's *lower edge*. Five independent passing-band
@@ -695,7 +695,7 @@ to +5 in v1.8.0. One exception is carried: at hp=4 the positive offset is withhe
 because +5 exceeds the whole bit period there and that cell's band has not been
 characterized in the card state where it actually occurs.
 
-**Two physical sockets on the same board differ measurably.** On the reference bench (P2 Edge module), the module's onboard microSD socket and an external header-wired adapter socket were characterized against each other with cards swapped between them to separate card effects from socket effects. The adapter's extra wiring consumes one additional alignment tick at 350 MHz sysclk — as a physical quantity, **between 0 and ~5.7 ns of additional round-trip delay, most likely ~3 ns** (the method quantizes to one 2.857 ns sysclk tick; state this number in nanoseconds, since the tick count it costs depends on sysclk). The same extra delay lowers the adapter's command-response ceiling: R1 responses arrive bit-slipped above ~37 MHz on the adapter (out-of-spec territory — production 25 MHz carries wide margin), while the onboard socket is clean at every frequency the driver can generate at 350 MHz sysclk.
+**Two physical sockets on the same board differ measurably.** On the reference setup (P2 Edge module), the module's onboard microSD socket and an external header-wired adapter socket were characterized against each other with cards swapped between them to separate card effects from socket effects. The adapter's extra wiring consumes one additional alignment tick at 350 MHz sysclk — as a physical quantity, **between 0 and ~5.7 ns of additional round-trip delay, most likely ~3 ns** (the method quantizes to one 2.857 ns sysclk tick; state this number in nanoseconds, since the tick count it costs depends on sysclk). The same extra delay lowers the adapter's command-response ceiling: R1 responses arrive bit-slipped above ~37 MHz on the adapter (out-of-spec territory — production 25 MHz carries wide margin), while the onboard socket is clean at every frequency the driver can generate at 350 MHz sysclk.
 
 **CRC does not referee this failure on every card.** Cards in the dummy-data-CRC quirk class (`CW_NO_DATA_CRC`) return a constant in the CRC position, so a one-bit-shifted payload from such a card raises no CRC error — the corruption is silent. Detecting misalignment on these cards requires comparing a streamer read against a byte-by-byte smart-pin read of the same sector, which is how the characterization instruments (`diagnostic-tests/SD_socket_shmoo.spin2`, `SD_phase_sweep_test.spin2`) score them. This is why any alignment mitigation must be proactive (measure the band, sit inside it) rather than reactive to CRC errors.
 
@@ -858,8 +858,8 @@ terminates one that failed.
 `WS_STOP_FD`, `WS_STOP_CMD12`).
 
 **Path 2 sends `$FD` rather than CMD12, and that was settled on hardware.** CMD12 on this
-path was tried and the very next bench run regressed the write path: a forced mid-stream
-rejection was followed by a write that failed deterministically. The mechanism explains
+path regresses the write path: a forced mid-stream rejection is followed by a write that
+fails deterministically (measured on hardware). The mechanism explains
 it. During a multi-block write the card is in a *data phase*: it is waiting for a token --
 `$FC` to start another block or `$FD` to stop -- not for a command frame. CMD12's first
 byte, `$4C`, is not a valid data token, so the card does not see a command at all. That is
@@ -940,19 +940,18 @@ state this driver does not enter. The obligation is also *should*, not *shall*.
 unnecessary in general; it is that our recovery covers the case the advice is aimed at.
 A host without an empirical verification step should follow the specification.
 
-Ruled by Stephen, 2026-08-29, on the container's recommendation. Recorded here rather
+This is a deliberate divergence from the specification's advice, recorded here rather
 than left implicit, because a divergence nobody wrote down is indistinguishable from one
 nobody noticed.
 
-⛔ **RE-OPENED 2026-08-31 AND RE-AFFIRMED UNCHANGED. DO NOT RE-OPEN A THIRD TIME.** A later
-session put this back to Stephen as an open ruling, having failed to read this section, and
-argued that a corrupt switch status leaves the card in a mode we cannot know. **That argument
-is answered three paragraphs above:** the driver never trusts the switch status — it re-reads
-a sector and compares. Empirical verification is stronger than the blind reset that was
-proposed. Stephen restored his 2026-08-29 answer.
+⛔ **THIS DESIGN IS SETTLED: DO NOT REPLACE THE VERIFICATION WITH A BLIND RESET.** The
+obvious objection is that a corrupt switch status leaves the card in a mode the host cannot
+know. **That objection is answered three paragraphs above:** the driver never trusts the
+switch status — it re-reads a sector and compares. Empirical verification is stronger than
+a blind reset.
 
-One fact from that re-reading is worth keeping, because it corrects a premise this section
-never stated: §4.3.10 says all functions return to default *"after a power cycle, CMD6 (Mode 1
+One fact is worth keeping, because it corrects a premise this section
+might otherwise leave unstated: §4.3.10 says all functions return to default *"after a power cycle, CMD6 (Mode 1
 operation with Function 0…) **or CMD0**"*, so a host **can** honour the advice's intent
 without controlling card power. **We do not need to, because we measure instead** — but "the
 driver cannot perform a power cycle" is not the reason, and should not be offered as one.
@@ -974,19 +973,18 @@ commands that carry the traffic. A table would save work only on the
 initialization path, where it is not needed, while leaving a seam between the
 table and the frame builders on the path where it is.
 
-That seam is not hypothetical. Until 2026-08-29 the driver sent `CRC_CMD8 = $87`
-— the correct byte for CMD8 with argument `$1AA` and for no other frame — as the
-CRC byte of every command except CMD0, while a correct-but-unreferenced
-`CRC_CMD55` sat beside it in the same `CON` block.
+That seam is not hypothetical. A driver that sent `CRC_CMD8 = $87` — the correct byte
+for CMD8 with argument `$1AA` and for no other frame — as the CRC byte of every command
+except CMD0 would work, because the wrong byte is not observable by a card that is not
+checking.
 
-**Sending the wrong byte was legal, and no card could observe it.** In SPI mode
-the command CRC is a don't-care unless the host enables checking with CMD59, and
-before v1.8.0 the driver never sent CMD59; the two frames the spec makes mandatory
-(CMD0 and CMD8) were both already correct. What changed first is that the field
-now carries information: a bus capture decoded with `tools/cap_decode.py` verifies
-CRC-7 independently, so `crc7_ok=False` on a command frame is now evidence rather
-than the expected reading. What changed next is that the byte can now be checked
-by the card — see below.
+**Sending the wrong byte is legal, and no card can observe it.** In SPI mode
+the command CRC is a don't-care unless the host enables checking with CMD59; the two
+frames the spec makes mandatory (CMD0 and CMD8) must always be correct. Because every
+frame now carries a correct CRC-7, the field carries information: a bus capture decoded
+with `tools/cap_decode.py` verifies CRC-7 independently, so `crc7_ok=False` on a command
+frame is evidence rather than the expected reading. And the byte can be checked by the
+card — see below.
 
 The routine costs 8 ALU instructions per bit at 2 clocks each plus a 4-clock
 taken branch — 20 clocks a bit, 800 clocks for the frame, 2.3 µs at 350 MHz —
@@ -1005,7 +1003,7 @@ powers up with checking **off**, and says a CRC error is reported in R1
 "regardless of command index". `setCommandCRCChecking(enabled)` sends it.
 
 **It covers write data, not only commands — measured, not read.** The spec text
-names only the command CRC bits. On 2026-10-05 a block was written to the RED Lexar
+names only the command CRC bits. A block was written to the RED Lexar
 (`$3354_9024`) with its CRC-16 deliberately inverted (`SD_RT_crc_validation_tests`;
 the measurement is recorded in `DOCs/Decisions/TECHNICAL-DECISIONS.md` TD-011):
 
@@ -1018,7 +1016,7 @@ So with checking off, a bit flipped on MOSI during a write is stored, and every 
 read returns it under a CRC that matches — invisible to the read path's own check.
 
 **The default: on for a card that proves it enforces, off for every other card.**
-Ruling by Stephen, 2026-10-05 (`DOCs/Decisions/TECHNICAL-DECISIONS.md` TD-011). The
+Rationale in `DOCs/Decisions/TECHNICAL-DECISIONS.md` TD-011. The
 last step of every init sends `CMD59(1)` when the probe below earned
 `CC_CRC_SUPPORTED` and the card carries neither `CW_NO_CMD_CRC` (it broke under
 CMD59) nor `CW_NO_DATA_CRC` (it fabricates the CRC it sends on reads, so whether it

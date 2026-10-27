@@ -3,15 +3,13 @@
 # check_instrumentation.sh — report testability code that is living in the
 # production driver, and gating that is not real.
 #
-# WHY THIS EXISTS. Stephen's rule, session 91: "Never, never, never place
-# instrumentation in the critical path for timing-sensitive areas. Stage the
-# data that you need to learn from that location and then emit it outside of
-# the critical path. If you see any shape like that, that has to be eradicated."
-# And: "Does testability affect driver performance? Absolutely not."
+# WHY THIS EXISTS. The rule: never place instrumentation in the critical path
+# for timing-sensitive areas. Stage the data to be learned from that location
+# and emit it outside of the critical path. Any shape like that has to be
+# eradicated. Testability must not affect driver performance.
 #
-# The four-wire sprint's A0.1 audit could have been a list. A list is true on
-# the day it is written, and the driver gets rebuilt after this sprint -- that
-# is the whole point. "Do not let any slip by" has to hold THROUGH the rebuild,
+# A list of the instrumentation is true on the day it is written, and the
+# driver gets rebuilt afterwards -- that is the whole point. "Do not let any slip by" has to hold THROUGH the rebuild,
 # not just up to it. A script re-runs; a list rots.
 #
 # *** IT MUST FIND THE KNOWN CASES WITHOUT BEING TOLD ABOUT THEM. *** Nothing
@@ -303,8 +301,8 @@ echo ""
 # gated getters and by DEBUG[] statements. An ungated non-DEBUG[] read means the
 # production build depends on the value, so the repair is RENAME, never GATE.
 #
-# *** FALSE NEGATIVE FIXED 2026-09-04, AND IT WAS HIDING A LIVE INSTANCE. *** The
-# candidate set used to be "diag_/test_-named variables that have an UNGATED
+# *** A CANDIDATE SET KEYED ON UNGATED WRITES HIDES LIVE INSTANCES. *** The
+# candidate set is not "diag_/test_-named variables that have an UNGATED
 # WRITE". That is the wrong precondition: WHERE A VARIABLE IS WRITTEN SAYS
 # NOTHING ABOUT WHETHER PRODUCTION READS IT. diag_crc_enabled is written at
 # exactly one site, inside #ifdef SD_INCLUDE_INSTRUMENT (setCRCValidation), so it
@@ -356,8 +354,8 @@ echo ""
 # all. That is a gate that cannot go red, which is not a gate. The second pair
 # holds every other flag fixed and moves ONLY the instrument flag, so its delta
 # is the instrument surface and nothing else. A0.4 gate 2 asks for exactly this
-# comparison ("compile production and instrumented and diff"); until 2026-08-26
-# the heading claimed it and the code did not do it.
+# comparison ("compile production and instrumented and diff"), and the code does
+# exactly that.
 # ---------------------------------------------------------------------------
 echo -e "${CYAN}4. Size-delta gate -- production vs instrumented${NC}"
 

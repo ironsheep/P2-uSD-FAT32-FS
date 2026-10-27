@@ -172,7 +172,7 @@ P2-uSD-FAT32-FS/
 │   ├── Analysis/                    # Design explorations and studies
 │   ├── cards/                       # Per-card data sheets and catalog
 │   ├── Decisions/                   # Architecture decision records
-│   ├── Plans/                       # Active plans and punch list
+│   ├── Plans/                       # Active plans
 │   ├── Reference/                   # Technical references and guides
 │   ├── Research/                    # Hardware research and investigations
 │   └── Utils/                       # Utility theory of operations

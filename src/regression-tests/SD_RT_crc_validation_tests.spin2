@@ -79,7 +79,7 @@ CON
      WCRC_EX_SEED    = $96                                                      ' same, with CMD59 on and EVERY attempt corrupted
      WCRC_EX_BAD     = $69                                                      ' ($96 vs $69 differ by $2D at every offset)
 
-' SD_INCLUDE_ALL no longer implies TEST_HOOKS (2026-09-04) -- this suite
+' SD_INCLUDE_ALL does not imply TEST_HOOKS -- this suite
 ' uses fault injection, so it asks for the hooks by name.
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_ALL
@@ -98,13 +98,12 @@ CON
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #endif
 
-' Mailbox handshake self-check. ARMED ON EVERY SUITE THAT HAS A MONITOR COG, 2026-09-04.
+' Mailbox handshake self-check. ARMED ON EVERY SUITE THAT HAS A MONITOR COG.
 ' A caller stranded in WAITATN cannot report its own strandedness -- it is asleep -- and the
 ' suite summary that would report it is exactly the code a wedged suite never reaches. The
-' monitor cog IS still running: on 2026-09-03 it ticked 25 times through a 105 s fatchain
-' hang, reporting a stable depth and an intact guard, and it could say nothing about the
-' mailbox because only two of thirty suites had ever registered the watch. The instrument
-' that would have named the wedge existed, was already wired into that tick, and was mute.
+' monitor cog IS still running during such a hang, reporting a stable depth and an intact
+' guard, and it can say nothing about the mailbox unless the suite registered the watch.
+' With the check armed, the monitor can name the wedge.
 ' SD_INCLUDE_ALL does NOT imply this, for the same reason it does not imply STACK_CHECK: the
 ' stamp is a hub write inside the timed path, and the characterization instruments must not
 ' be measuring it. A regression suite is not a characterization instrument.
@@ -301,8 +300,8 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
         utils.evaluateSubValue(bytesRead, @"read returns 512 (validation skipped)", BUFFER_SIZE)
         utils.evaluateSubValue(mismatchAfter, @"mismatch count unchanged (validation skipped)", mismatchBefore)
     else
-        ' RE-PINNED 2026-09-03: exhausting MAX_READ_CRC_RETRIES makes readSector
-        ' return E_CRC_ERROR, and the filesystem call sites now propagate it
+        ' Exhausting MAX_READ_CRC_RETRIES makes readSector return E_CRC_ERROR,
+        ' and the filesystem call sites propagate it
         ' instead of substituting E_IO_ERROR. A CRC failure reported as a generic
         ' I/O error is precisely what this suite exists to catch.
         utils.evaluateSubValue(bytesRead, @"read returns E_CRC_ERROR (nothing transferred, so never a zero)", sd.E_CRC_ERROR)
@@ -332,18 +331,17 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     ' Test 4: what the CARD says to a data block whose CRC-16 is wrong -- with its CRC
     ' checking (CMD59) OFF and ON -- and what the DRIVER then does about a refusal.
     '
-    ' *** REWRITTEN AGAIN, 2026-10-05, FOR THE RULING (Stephen, "yes A", TD-011). *** The
-    ' first rewrite below measured; this one asserts what the measurement licensed. Crossing
-    ' 60 read, on the RED Lexar: CMD59 OFF -> status 0, token $05, the block STORED; CMD59
-    ' ON -> status -5, token $0B, the block DISCARDED. So mount now leaves CMD59 ON on a card
+    ' *** THIS TEST ASSERTS WHAT THE MEASUREMENT LICENSES (TD-011). *** Measured on a
+    ' Lexar card: CMD59 OFF -> status 0, token $05, the block STORED; CMD59
+    ' ON -> status -5, token $0B, the block DISCARDED. So mount leaves CMD59 ON on a card
     ' that proves it enforces, and writeSector() re-sends a block refused with $0B. Three
     ' limbs, each on the raw path, one named sector, one write:
     '
-    '   OFF, one corrupted attempt -- turned off EXPLICITLY, since it is no longer the
-    '        default on this card. PRINTED, NOT SCORED beyond the hook count, for the reason
-    '        the first rewrite gave: it is the card's property, the driver does not run that
+    '   OFF, one corrupted attempt -- turned off EXPLICITLY, since it is not the
+    '        default on an enforcing card. PRINTED, NOT SCORED beyond the hook count:
+    '        it is the card's property, the driver does not run that
     '        way by default on an enforcing card, and the driver makes no claim about it.
-    '        Crossing 60 read: status 0, token $05, 512 as written.
+    '        Measured: status 0, token $05, 512 as written.
     '   ON, one corrupted attempt (setTestForceWriteError(1)) -- SCORED. PRE-REGISTERED:
     '        status 0 (the re-send landed), getWriteCRCRetryCount() up by exactly 1, and 512
     '        bytes of the block as written. The token getWriteDiag() reports is the LAST
@@ -354,22 +352,20 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     '        and 512 bytes as seeded -- the card discarded every attempt.
     '
     ' WHY THE ON LIMBS ARE SCORED WHEN THE OFF LIMB IS NOT. They are the protection the
-    ' driver now SHIPS AS DEFAULT and the documentation now CLAIMS. A card that earned
+    ' driver SHIPS AS DEFAULT and the documentation CLAIMS. A card that earned
     ' CC_CRC_SUPPORTED (command CRC-7) and then failed these would be a card on which that
     ' claim is false -- the probe proves the command half only -- and that must read red,
     ' not be printed past. They run only where the mount actually left checking on; on any
     ' other card they are NOT RUN, which is unknown and not a pass.
     '
-    ' *** WHY THIS TEST WAS REWRITTEN (2026-10-05, tasks 205/207). *** It used to be titled
-    ' "Forced write CRC error causes card rejection" and never looked at the card's answer.
-    ' It armed the hook and called writeHandle(), which only copies into the handle buffer;
-    ' the real writeSector() ran inside closeFileHandle(), whose status was discarded. So
-    ' every log printed bytesWritten=512 and the only assertion was that the hook FIRED --
-    ' a title claiming a rejection that nothing checked.
+    ' *** WHY THIS TEST LOOKS AT THE CARD'S ANSWER. *** Arming the hook and calling
+    ' writeHandle() only copies into the handle buffer; the real writeSector() runs inside
+    ' closeFileHandle(). Asserting only that the hook FIRED would claim a rejection that
+    ' nothing checked, so this test goes to the raw path and reads the card's own verdict.
     '
-    ' WHY IT MATTERED THEN. mount() left CMD59 off, and the 2026-10-04 RED Lexar sweep read
-    ' back ONE flipped bit in one sector after every write returned success (fatchain #1,
-    ' $E5 -> $F5). If this card ignores the data CRC by default, a bit flipped on MOSI
+    ' WHY IT MATTERS. With CMD59 off, a Lexar card has been seen to read back
+    ' ONE flipped bit in one sector after every write returned success ($E5 -> $F5). If a
+    ' card ignores the data CRC by default, a bit flipped on MOSI
     ' during a write burst is stored and later read back with a matching CRC -- invisible.
     ' The spec text names only COMMAND CRC bits as "don't care" in CRC OFF and does not say
     ' whether CRC ON makes the card check the DATA CRC. That is a property to measure.
@@ -390,19 +386,18 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     ' with the CRC inverted, then reads back and counts bytes matching each pattern -- a
     ' card that ignored the bad CRC stores the new data; one that rejected it keeps the seed.
     '
-    ' WHAT THE FIRST REWRITE PRE-REGISTERED (written before the bench had run it on the RED
-    ' Lexar), and crossing 60 confirmed both lines:
+    ' WHAT THE RAW MEASUREMENT SHOWS on a Lexar card:
     '   CMD59 OFF -> status 0, token $05, 512 bytes as written: the card does NOT check the
-    '                data CRC by default, and F1's flip had nothing to stop it (H1 stands).
+    '                data CRC by default, so a flipped bit has nothing to stop it.
     '   CMD59 ON  -> status E_WRITE_REJECTED (-5), token $0B, 512 bytes as seeded: CMD59
     '                protects write data on this card.
-    ' (That ON reading was taken before the driver re-sent a refused block. The one-shot ON
-    ' limb below now recovers, and the every-attempt limb is what reproduces it.)
+    ' (That ON reading is the raw rejection. Because the driver re-sends a refused block, the
+    ' one-shot ON limb below recovers, and the every-attempt limb is what reproduces it.)
     '
-    ' THE OFF LIMB IS STILL PRINTED, NOT SCORED. The style guide asks for the VALUE wherever
+    ' THE OFF LIMB IS PRINTED, NOT SCORED. The style guide asks for the VALUE wherever
     ' a correct implementation produces a known one; no implementation of OURS produces the
-    ' OFF answer -- the card does, and the driver no longer runs an enforcing card that way.
-    ' Any OFF reading other than crossing 60's is a reading to copy verbatim. The hook count
+    ' OFF answer -- the card does, and the driver does not run an enforcing card that way.
+    ' Any OFF reading other than the one above is a reading to copy verbatim. The hook count
     ' is the one OFF value our code determines, and it is scored.
     cardSectors := sd.cardSizeSectors()
     rootSec := sd.debugGetRootSec()                                             ' first data sector: everything below is reserved + FATs
@@ -649,11 +644,10 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
 
     ' Test 13: pin the command CRC-7 to bytes published outside this project.
     '
-    ' Until 2026-08-29 cmd() sent $87 -- the correct byte for CMD8 with argument
-    ' $1AA and for no other frame -- as the CRC byte of every command except
-    ' CMD0. Nothing could see it, because the card ignores the field while CRC
-    ' checking is off and no test could reach the byte. calcCommandCRC() now
-    ' computes every frame's own byte, and this is where the PASM2 that does it
+    ' A constant $87 -- the correct byte for CMD8 with argument $1AA and for no
+    ' other frame -- as the CRC byte of every command except CMD0 would go
+    ' unseen, because the card ignores the field while CRC checking is off.
+    ' calcCommandCRC() computes every frame's own byte, and this is where the PASM2 that does it
     ' meets real silicon: tools/test_cmd_crc.py checks the same vectors against
     ' an independently written CRC-7 in Python, but nothing in a container can
     ' say that pnut-ts encoded those mnemonics as documented or that the P2
@@ -778,19 +772,19 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     sd.setTestForceR1(-1, 0, 0)
     debug("  [cmd8-collapse] mount status=", sdec_(status))
-    ' *** "REFUSED" IS NOT ENOUGH HERE, AND THE BENCH PROVED IT. *** This test asserted
-    ' only `status <> 0` and PASSED AT THE RED SHA, where the guard is disabled -- because
-    ' a mount refused for the WRONG reason still satisfies "refused". With the guard off,
-    ' the forged CMD8 is read as filler, the card is misclassified as Ver 1.x, ACMD41 goes
-    ' out with HCS clear, and the mount dies later on a BPB it had no business reaching.
-    ' Non-zero either way. The bench's tell was timing: identical elapsed time to the
-    ' millisecond at both SHAs (2.188 vs 2.187 s) against test 17's 0.2 s -- the signature
-    ' of a test doing the same work regardless of the defect.
+    ' *** "REFUSED" IS NOT ENOUGH HERE. *** Asserting only `status <> 0` would PASS with
+    ' the guard disabled -- because a mount refused for the WRONG reason still satisfies
+    ' "refused". With the guard off, the forged CMD8 is read as filler, the card is
+    ' misclassified as Ver 1.x, ACMD41 goes out with HCS clear, and the mount dies later
+    ' on a BPB it had no business reaching. Non-zero either way. The tell is timing:
+    ' identical elapsed time to the millisecond with and without the guard (about 2.19 s)
+    ' against test 17's 0.2 s -- the signature of a test doing the same work regardless
+    ' of the defect.
     '
     ' So assert the CODE, exactly as test 17 does. E_BAD_RESPONSE is reachable ONLY through
     ' initCard's collapsed-CMD8 arm; every incidental failure downstream carries a
-    ' filesystem-tier code instead. Same rule that caught the multi-block short count on
-    ' 2026-08-31: where a correct implementation produces a KNOWN value, assert that value.
+    ' filesystem-tier code instead. The general rule: where a correct implementation
+    ' produces a KNOWN value, assert that value.
     utils.evaluateSubBool(status <> 0, @"mount REFUSED -- card was never misclassified", true)
     utils.evaluateSubValue(status, @"and refused for THIS reason, not a later one", sd.E_BAD_RESPONSE)
     utils.showSubTestResults()
@@ -860,14 +854,12 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
 
     ' Test 21: the public enable, the MOUNT'S DEFAULT, and the per-card refusal.
     '
-    ' *** THE DEFAULT CHANGED ON 2026-10-05 (Stephen, "yes A", TD-011). *** This used to
-    ' assert "checking is OFF after mount" on every card. The mount now leaves the card's
+    ' *** THE MOUNT DEFAULT IS PER CARD (TD-011). *** The mount leaves the card's
     ' CRC checking ON exactly when the card earned CC_CRC_SUPPORTED and carries neither
     ' CW_NO_CMD_CRC nor CW_NO_DATA_CRC, and OFF otherwise -- so the expected value is
     ' DERIVED here from the two published bitmasks, never from the getter under test.
-    ' PRE-REGISTERED for the certification card, the RED Lexar (probe ENFORCES, warnings
-    ' $00): ON. The test 20 remount just above is unforced, so this reads the card's own
-    ' default.
+    ' For a card whose probe ENFORCES with warnings $00 (a Lexar card): ON. The test 20
+    ' remount just above is unforced, so this reads the card's own default.
     '
     ' Enabling by hand is then either accepted or refused with E_NOT_SUPPORTED, and which
     ' one depends on what the probe found: a card flagged CW_NO_CMD_CRC already broke once
@@ -914,11 +906,9 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     ' executed, so anything the driver does afterwards is addressed to a card
     ' that is not listening.
     '
-    ' These are reachable only through setTestForceR1(), which did not exist
-    ' before this group: the two older R1 hooks reach inside probeCommandCrc(),
-    ' the one place bit 3 was already handled correctly. Nothing could put a
-    ' rejection on an ordinary CMD17 or CMD24, which is why these paths were
-    ' never tested.
+    ' These are reachable only through setTestForceR1(): the two other R1 hooks
+    ' reach inside probeCommandCrc(), which handles bit 3 correctly by design.
+    ' Only setTestForceR1() can put a rejection on an ordinary CMD17 or CMD24.
     ' ======================================================================
     utils.startTestGroup(@"Command Rejection (R1 bit 3)")
 
@@ -928,20 +918,18 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     ' the refusal on the next CMD24, and re-reads through a remount so the read
     ' cannot be answered out of a cache.
     '
-    ' *** THE HOOK SUPPRESSES THE FRAME, AND THE FIRST VERSION OF THIS TEST DID
-    ' NOT. *** It sent CMD24 and forged only the answer, which left the card in
-    ' receive-data state waiting for a block that the (correctly fixed) driver
-    ' declined to send -- so the card took the next traffic on the bus as its data
-    ' and the sector came back $A2. The test failed AT THE COMMIT THAT FIXED WHAT
-    ' IT TESTS. Suppressing the frame is what makes "the card never received it"
-    ' true, which is what a rejection means.
+    ' *** THE HOOK SUPPRESSES THE FRAME. *** Sending CMD24 and forging only the
+    ' answer leaves the card in receive-data state waiting for a block that the driver
+    ' correctly declines to send -- so the card takes the next traffic on the bus as
+    ' its data and the sector comes back $A2. Suppressing the frame is what makes
+    ' "the card never received it" true, which is what a rejection means.
     '
-    ' *** RE-PINNED 2026-10-05: A REFUSED CMD24 IS NOW RE-SENT (TD-011, decision 2). ***
+    ' *** A REFUSED CMD24 IS RE-SENT (TD-011, decision 2). ***
     ' A command-CRC refusal is a wire event -- the CMD24 frame, and with it the sector
     ' address, arrived damaged and the card wrote nothing -- so writeSector deselects,
     ' gives the recovery clocks and sends CMD24 again, as readSector does for CMD17
-    ' (test 25). This used to arm ONE refusal and expect E_WRITE_REJECTED; one refusal is
-    ' now recovered. So the test has both limbs, as test 25 does:
+    ' (test 25). One refusal is therefore recovered rather than reported as
+    ' E_WRITE_REJECTED. So the test has both limbs, as test 25 does:
     '   EVERY attempt refused (setTestForceR1(24, $08, MAX_WRITE_CRC_RETRIES)) --
     '     PRE-REGISTERED: E_WRITE_REJECTED, MAX_WRITE_CRC_RETRIES - 1 = 2 re-sends counted,
     '     and the sector still holds the $A5 seed (read back through a remount).
@@ -950,12 +938,12 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     ' Every forged refusal suppresses its frame, so the card sees only the final, real
     ' CMD24 of the one-refusal limb and none of the exhausted limb's.
     '
-    ' RED, at a driver that ignores R1 bit 3: it sends a start token and 512 bytes
+    ' A driver that ignores R1 bit 3 sends a start token and 512 bytes
     ' to a card holding no write command, gets no data response, and returns
-    ' E_TIMEOUT -- so the exhausted limb's status check fails. The seed check PASSES
-    ' in red, because the card ignored the orphaned block; the sector is safe either
-    ' way, which is the point of suppressing. RED at a driver that does not re-send
-    ' (the pre-2026-10-05 one): the one-refusal limb reads -5, 0 re-sends and $A5.
+    ' E_TIMEOUT -- so the exhausted limb's status check fails. The seed check still
+    ' passes there, because the card ignores the orphaned block; the sector is safe either
+    ' way, which is the point of suppressing. A driver that does not re-send fails the
+    ' one-refusal limb: it reads -5, 0 re-sends and $A5.
     cardSectors := sd.cardSizeSectors()
     if cardSectors > CRC_SCRATCH_SEC
         utils.startTest(@"A CMD24 refused on its CRC is re-sent, and refused every time leaves the sector unchanged")
@@ -1079,7 +1067,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     '
     ' Detection and propagation are one question; what happens AFTERWARDS is
     ' another, and a wrong recovery contaminates the NEXT operation rather than
-    ' losing the current one. These three come from the recovery audit.
+    ' losing the current one. These three cover recovery.
     ' ======================================================================
     utils.startTestGroup(@"Recovery and Capability Agreement")
 
@@ -1091,7 +1079,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     ' CW_NO_CMD_CRC, which makes setCommandCRCChecking() refuse the card. The
     ' capability said supported while the driver refused to use it.
     '
-    ' Reached with the control-frame hook from C6, on the restore frame.
+    ' Reached with the control-frame hook (setTestForceCtrlR1), on the restore frame.
     utils.startTest(@"A NO_RESTORE verdict withdraws the capability it had earned")
     utils.setCheckCountPerTest(3)
     sd.unmount()
@@ -1139,10 +1127,9 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     ' the re-read runs the forced path again -- a COMPLETE read this time, which
     ' correctly reaches the auto-stop verification, correctly finds a card that
     ' never honoured the block count still streaming, correctly demotes it, and
-    ' zeroes the count on the CMD13 that follows. Every step of that is the driver
-    ' working; the test was simply asking the wrong question of a rigged
-    ' configuration. Measured as sub-check 4 failing at HEAD with 0 of 4 sectors,
-    ' bench session 138.
+    ' returns a failing status on the CMD13 that follows. Every step of that is the
+    ' driver working; the test would simply be asking the wrong question of a rigged
+    ' configuration.
     sd.setCmd23SupportOverride(0)
     sd.clearTestErrors()
     readStatus := sd.readSectorsRaw(MB_START, MB_COUNT, @mbBuffer)                   ' status, not count (v1.8.0)
@@ -1150,30 +1137,28 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, bSeedOk, retryBefore, 
     utils.showSubTestResults()
     sd.clearTestErrors()
 
-    ' Test 29: a rejected data-response token must leave the card usable. The
-    ' write path returned E_WRITE_REJECTED and dropped CS without waiting out the
-    ' card's busy period, and the spec is blunt that dropping CS does not stop
-    ' programming: "If the card is reselected before the programming is finished
+    ' Test 29: a rejected data-response token must leave the card usable. A write
+    ' path that returned E_WRITE_REJECTED and dropped CS without waiting out the
+    ' card's busy period would break the next operation, because the spec is blunt that
+    ' dropping CS does not stop programming: "If the card is reselected before the programming is finished
     ' ... all commands will be rejected." The damage lands on the NEXT operation.
     '
-    ' *** AN INJECTION WITHOUT A TARGET MEASURES NOTHING. *** The first version of
-    ' this test armed the hook around createFileNew() + writeHandle() on a new
-    ' file, where the first sector writes are the lazy first-cluster FAT update
-    ' and the directory entry -- and where a 512-byte writeHandle never flushes
-    ' the data sector at all, because do_write_h flushes only when the sector
-    ' fills AND bytes remain. So the forged $0D landed on a METADATA write, and
-    ' what followed was filesystem damage rather than the write path recovering.
-    ' It failed BYTE-IDENTICALLY with and without C9's fix, which is how we know
-    ' the fix was never what it was measuring. Raw write, one command, named
-    ' sector -- the same discipline tests 23 and 24 already use.
+    ' *** AN INJECTION WITHOUT A TARGET MEASURES NOTHING. *** Arming the hook around
+    ' createFileNew() + writeHandle() on a new file would land it on the lazy
+    ' first-cluster FAT update and the directory entry -- a 512-byte writeHandle never
+    ' flushes the data sector at all, because do_write_h flushes only when the sector
+    ' fills AND bytes remain. The forged $0D would land on a METADATA write, and what
+    ' followed would be filesystem damage rather than the write path recovering.
+    ' Hence: raw write, one command, named sector -- the same discipline tests 23 and
+    ' 24 use.
     '
     ' *** AND IT IS STILL A GUARD. *** The hook substitutes the token the driver
     ' is TOLD about; the card really accepted the block. It proves the rejection
-    ' arm is taken and the card survives it. $0D, not $0B, and that choice now matters:
-    ' since 2026-10-05 a $0B is re-sent and the write returns 0, while a write error is
-    ' not retried (TD-011) -- so $0D is the token that still reaches the caller. What it cannot prove is what that arm
-    ' does to a card genuinely left programming by a real $0D -- the case C9's
-    ' busy wait exists for. That remains untested by anything we own.
+    ' arm is taken and the card survives it. $0D, not $0B, and that choice matters:
+    ' a $0B is re-sent and the write returns 0, while a write error is
+    ' not retried (TD-011) -- so $0D is the token that still reaches the caller. What it
+    ' cannot prove is what that arm does to a card genuinely left programming by a real
+    ' $0D -- the case the busy wait exists for. That remains untested by anything we own.
     if cardSectors > CRC_SCRATCH_SEC
         utils.startTest(@"A rejected data response leaves the card usable")
         utils.setCheckCountPerTest(3)

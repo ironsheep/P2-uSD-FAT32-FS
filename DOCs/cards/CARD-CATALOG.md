@@ -173,7 +173,7 @@ This section documents ALL fields available from SD card registers and indicates
 | $89_NCard_1.0_0000058F_201008 | Maxell microSD HC 4GB C2 | Silicon Motion NCard ($89) | NCard | 3 GB | — | **Brand is MAXELL, not Maxwell** — corrected 2026-08-24. **No recognised filesystem** (`[???]`, 3 GB against a 4 GB label): raw-only in its current state. Negotiates high speed. |
 | $1B_GB1QT_3.0_55976740_202003 | Samsung 32GB EVO Select microSD HC I U3 | Samsung ($1B) | GB1QT | 29 GB | — | Negotiates high speed at 43_750 kHz. |
 | $03_SL32G_8.0_43694009_201611 | SanDisk Ultra 32GB microSD HC I C10 | SanDisk ($03) | SL32G | 29 GB | — | Declines CMD6 cleanly, consistent with the other SanDisk silicon here. |
-| $00__0.0_00000000_200000 | Samsung EVO 64GB | unreadable — card is dead | — | — | — | **FAULTY.** All-zero identity, fails at stage 1 on the SCR read; four attempts, two sockets, cleaned contacts, power cycle, byte- and microsecond-identical. Worked 2026-08-23 per Stephen; our driver did not touch it that day. |
+| $00__0.0_00000000_200000 | Samsung EVO 64GB | unreadable — card is dead | — | — | — | **FAULTY.** All-zero identity, fails at stage 1 on the SCR read; four attempts, two sockets, cleaned contacts, power cycle, byte- and microsecond-identical. The card was worked on separately from the driver; the driver did not touch it. |
 
 ## Card Quirks — Non-Standard Behaviors
 

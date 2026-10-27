@@ -24,8 +24,8 @@ NEGATIVE LIMBS.
      can see TRUE and FALSE in each context, independently of whether the compiler folds
      comparisons correctly -- so a buggy compiler still gets a FAIL, not a refusal.
  (2) HISTORICAL -- the defect itself. PNut-TS v1.55.5 FAILED with exactly 12 wrong per context
-     on `registered` and 48 on `extended`, all `>` or `>=` (measured 2026-09-19, the day the
-     container's v1.55.5 was replaced by v1.55.8). Re-run against a v1.55.5 binary if one is
+     on `registered` and 48 on `extended`, all `>` or `>=` (measured; fixed in
+     v1.55.8). Re-run against a v1.55.5 binary if one is
      at hand; a harness that passes v1.55.5 is not measuring folding.
 History: DOCs/P2-HAZARD-REGISTER.md, row TCH-6.
 """
@@ -56,7 +56,7 @@ def lit(v):
     return {NEGX: 'NEGX', POSX: 'POSX'}.get(v, str(v))
 
 def cases(which):
-    if which == 'registered':        # the 2026-09-12 table: 4 x 3 x 8 = 96
+    if which == 'registered':        # the registered table: 4 x 3 x 8 = 96
         A, B = [-1, 0, 1, -5], [0, -1, 3]
         ops = ['>=', '>', '<=', '<', '==', '<>', '+>=', '+<']
     elif which == 'extended':        # every comparison, boundary operands

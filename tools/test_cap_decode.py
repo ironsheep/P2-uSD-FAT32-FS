@@ -185,10 +185,9 @@ def _run():
           str(result.notes))
 
     # --- a wrong command CRC must be reported, not swallowed ---------------
-    # $87 is CMD8's byte, and it is what the driver sent on every command but
-    # CMD0 until 2026-08-29 -- so this is what every archived capture of a CMD17
-    # frame carries, and what a genuine bus error would look like on a capture
-    # taken since. The card ignores the field in SPI mode either way, so the
+    # $87 is CMD8's byte, and it is what an older driver sent on every command but
+    # CMD0 -- so this is what an archived capture of a CMD17 frame carries, and what
+    # a genuine bus error would look like on a current capture. The card ignores the field in SPI mode either way, so the
     # decoder is the only thing that can see it: it must report the mismatch,
     # name the byte the frame should have carried, and still parse the payload.
     driver_like = synth.synth_read(synth.Config(command_crc=0x87))
@@ -299,9 +298,8 @@ def _run():
     # *** AND THE OTHER LIMB, WHICH IS THE ONE THAT COST A DELIVERABLE. ***
     # Arming on the CS fall puts that edge a few sysclks ahead of sample 0 BY
     # CONSTRUCTION, so every capture taken that way opens "partial" while losing
-    # nothing. Until 2026-09-01 that was reported identically to a window that had
-    # truncated the block, and both of #130's real captures were held unqualified
-    # for it. The discriminator is a data CRC that validates over 512 bytes -- a
+    # nothing. Reporting that case identically to a window that had truncated the block
+    # held real captures unqualified, so the two must be told apart. The discriminator is a data CRC that validates over 512 bytes -- a
     # truncated block cannot produce one -- so cutting exactly AT the fall must
     # yield a note and NO failure, while the test above must keep failing.
     at_fall = read_cap.samples[read_cap.ledger["cs_fall"]:]

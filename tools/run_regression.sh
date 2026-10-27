@@ -54,17 +54,16 @@
 #
 #   1. Infrastructure failures are retried, not counted as test failures. A
 #      run_test.sh exit 2 (serial download / checksum glitch — a known USB
-#      transient on this bench) is retried once. If it fails twice it is
+#      transient) is retried once. If it fails twice it is
 #      reported as INFRA, kept distinct from a real test failure.
 #   2. After a failing suite that is listed in REFORMAT_AFTER, the card is returned
 #      to a clean FAT32 baseline before the next suite.
 #
 #      THAT LIST HOLDS ONLY fatchain AND format, AND IT IS NO LONGER THE WHOLE STORY.
-#      As of 2026-08-30 --clean-each is ON BY DEFAULT, so every suite starts from a clean
+#      --clean-each is ON BY DEFAULT, so every suite starts from a clean
 #      card and the list above only matters under --no-clean-each. Under that flag every
 #      OTHER suite starts on whatever the previous one left, cascade IS possible, and
-#      debris from an earlier suite reads as a defect in a later one. (This note replaces
-#      an earlier claim here that one failure "cannot cascade" -- the code never did that.)
+#      debris from an earlier suite reads as a defect in a later one.
 #
 # Use --stop-on-failure for DETECT-style forensic runs, where the on-card damage
 # left by the failing suite IS the evidence and must not be reformatted away.
@@ -84,7 +83,7 @@
 #
 # CARD IS SCRATCH (regression runner only)
 # ----------------------------------------
-# Project policy: authorizing a regression run authorizes formatting the card.
+# A regression run formats the card.
 # So a hardware run treats the card as scratch by default: it establishes a
 # clean FAT32 baseline before the first suite and reformats around the suites
 # that are genuinely destructive (see REFORMAT_BEFORE / REFORMAT_AFTER), so a
@@ -106,7 +105,7 @@
 # a failing destructive suite, because the run has to keep going.
 #
 # Exit codes:
-#   0 - All tests passed
+#   0 - Every selected suite passed
 #   1 - One or more tests failed, an INFRA failure persisted, a reformat failed,
 #       or the closing audit failed
 #
@@ -141,13 +140,13 @@ REGTEST_DIR="$PROJECT_ROOT/src/regression-tests"
 # in this file was [0-9]+, which stops at the first underscore and silently yields the
 # leading group. It went unnoticed for as long as every value stayed under 1000.
 #
-# Two live consequences, found 2026-08-30:
-#   - the new suite-cog column reported "128 of 1 longs, -127 spare", because 1_024 parsed
+# Two consequences:
+#   - a suite-cog column reporting "128 of 1 longs, -127 spare", because 1_024 parsed
 #     as 1. A spare-longs count that cannot exist is at least loud.
-#   - the QUIET one: RUN C's corrupted ledger printed "Fail: 4_294_967_295", which parses
+#   - the QUIET one: a corrupted ledger printing "Fail: 4_294_967_295", which parses
 #     as 4. An impossible number that would have screamed corruption is silently rendered
 #     as a plausible small failure count. That is a false green in the direction that
-#     matters, in the instrument we are using to hunt exactly that corruption.
+#     matters, in the instrument used to hunt exactly that corruption.
 #
 # Capture [0-9_]+ and pass it through here. Do not go back to [0-9]+.
 _ungroup() { echo "${1//_/}"; }
@@ -160,17 +159,14 @@ RUN_ONLY=false
 FROM_SUITE=""
 EXTERNAL_PINS=false
 REFORMAT=true
-# *** REFORMAT BEFORE EVERY SUITE, BY DEFAULT AS OF 2026-08-30. ***
-# This was opt-in, and the sweep therefore let each suite inherit whatever the previous
-# one left on the card. Stephen, 2026-08-30: we still have suites that damage the card
-# and leave it damaged, and those repairs are NOT done. Formatting between suites makes
-# every result trustworthy WITHOUT first having to know which suite did the damage --
-# it decouples "can I trust this result" from "have I fixed the damaging tests", which
-# is the cheaper order and the reason the damaging-test repairs are correctly not next.
+# *** REFORMAT BEFORE EVERY SUITE, BY DEFAULT. ***
+# Without it each suite inherits whatever the previous one left on the card, and a suite
+# that damages the card leaves it damaged. Formatting between suites makes every result
+# trustworthy WITHOUT first having to know which suite did the damage -- it decouples
+# "can I trust this result" from "does any suite damage the card".
 #
 # It costs about 29 s per suite, roughly 14 minutes on a full sweep. That is cheap against
-# re-running a sweep whose failures cannot be told apart from inherited debris -- which is
-# the state the 2026-08-30 board is in.
+# re-running a sweep whose failures cannot be told apart from inherited debris.
 #
 # --no-clean-each restores the old behaviour for a deliberately fast, non-certifying run.
 CLEAN_EACH=true
@@ -271,12 +267,10 @@ done
 # Done immediately after arg parsing so the banner and every phase land in the
 # file. Enables "launch in background, poll the log" instead of chunked runs.
 #
-# ALWAYS ON as of 2026-08-14. It used to require --log, and the 587/587 run that
-# certified 28 suites was launched without it: every per-suite log survived, but the
-# aggregate -- including the Tree: provenance line added that same morning, whose entire
-# purpose is tying a result to a commit -- went to the console and was lost. A record
-# that depends on the operator remembering a flag is not a record. --log still overrides
-# the default path.
+# ALWAYS ON, not conditional on --log: without it every per-suite log survives but the
+# aggregate -- including the Tree: provenance line, whose entire purpose is tying a
+# result to a commit -- goes to the console and is lost. A record that depends on the
+# operator remembering a flag is not a record. --log still overrides the default path.
 if [[ -z "$TEE_LOG" ]]; then
     TEE_LOG="${SCRIPT_DIR}/logs/sweep_$(date +%y%m%d-%H%M%S).txt"
 fi
@@ -333,7 +327,7 @@ REFORMAT_BEFORE=(
 # Suites that can leave the card unusable/altered on the way OUT.
 #   fatchain — on an unfixed driver its writes damage the FAT/VBR (Bug A)
 #   format   — leaves whatever label/geometry the format suite chose
-# Applied ONLY when the suite did not end ok (decision 7, 2026-08-09): a green
+# Applied ONLY when the suite did not end ok: a green
 # run of these suites leaves a healthy card — the closing audit proves it — so
 # the redundant format is skipped.
 REFORMAT_AFTER=(
@@ -540,7 +534,7 @@ _run_audit() {   # _run_audit <label>
 # Run the FAT32 fsck (check AND repair) — the sweep-start reclamation step.
 # Same four-pass engine as the audit, but repairs are APPLIED: lost cluster
 # chains left by a prior run are reclaimed here, once, before suite 1 — never
-# mid-sweep (decision 8, 2026-08-09). The Repairs count is the per-run leak
+# mid-sweep. The Repairs count is the per-run leak
 # metric: error_injection T13 leaks ~2 clusters by design; markedly more than
 # that is a signal worth reading the fsck log over.
 # Sets FSCK_ERRORS / FSCK_REPAIRS / FSCK_LOG. Returns non-zero if fsck did not
@@ -655,7 +649,7 @@ SUITES+=(
     # real code path with a paired disarmed control. Layer 4 because a guard that does
     # not fire is an error-contract failure, and every suite below would then be running
     # against chain handling that is not actually protected.
-    # Budget: the whole suite is 1.19 s of test time on silicon (bench, 2026-09-01),
+    # Budget: the whole suite is 1.19 s of test time on silicon,
     # of which guard 3's 100_001-iteration cap walk is 962 ms. 120 s is ~100x headroom.
     "SD_RT_guard_limb_tests.spin2:120"
 )
@@ -704,14 +698,11 @@ TOTAL_SUITES=${#SUITES[@]}
 #
 # WHY THIS EXISTS, AND WHY IT IS A HARD STOP RATHER THAN A WARNING.
 #
-# On 2026-09-01 the bench ran this sweep expecting 30 suites and got 28. The brief it
-# was working from said "suites are discovered by glob, so the new suite is picked up
-# automatically". THERE IS NO GLOB -- SUITES is the hand-maintained array above, and
-# SD_RT_guard_limb_tests.spin2 had been written, committed and proven green on silicon
-# an hour earlier without ever being added to it.
+# THERE IS NO GLOB -- SUITES is the hand-maintained array above, so a suite that is
+# written and proven green on silicon but never added to it is silently skipped.
 #
-# The damage is not that a suite was skipped. It is that THE SWEEP REPORTED A CLEAN
-# TOTAL FOR A ROSTER TWO SUITES SHORT, and nothing anywhere said so. A regression sweep
+# The damage is not that a suite was skipped. It is that THE SWEEP WOULD REPORT A CLEAN
+# TOTAL FOR A SHORT ROSTER, and nothing anywhere would say so. A regression sweep
 # is the project's certification mechanism; one that silently certifies less than it
 # claims is worse than one that fails, because the green is believed.
 #
@@ -804,18 +795,16 @@ else
 fi
 
 # INVOCATION -- the transcript must record the command that produced it.
-# Without it, "was 535 measured bare or with --clean-each?" is unanswerable after the
-# fact, and two runs that are NOT comparable look identical in the log. Owed since
-# session 17; the bench re-raised it 2026-08-24 having had to state by hand which form
-# it used, which is exactly the ambiguity this removes.
+# Without it, "was this measured bare or with --clean-each?" is unanswerable after the
+# fact, and two runs that are NOT comparable look identical in the log.
 echo "  Invocation:  ./$(basename "$0")${REGRESSION_ARGV:+ }${REGRESSION_ARGV}"
 
 # CARD-ISOLATION MODE -- stated OUTRIGHT, not left to be inferred from the invocation.
 # The invocation line above answers "was this run bare or with --clean-each?" only while
-# the default holds still. It flipped on 2026-08-30, so a bare command means the OPPOSITE
-# of what it meant in every earlier transcript, and comparing an old log to a new one on
-# argv alone now gives the wrong answer silently. Print the EFFECTIVE setting: a reader a
-# year from now needs no knowledge of when the default moved.
+# the default holds still. If the default ever moves, a bare command would mean the
+# OPPOSITE of what it meant in every earlier transcript, and comparing an old log to a new
+# one on argv alone gives the wrong answer silently. Print the EFFECTIVE setting: a reader
+# needs no knowledge of when the default moved.
 if [[ "$CLEAN_EACH" == true ]]; then
     echo "  Card state:  reformatted before EVERY suite -- each result independent"
 else
@@ -824,38 +813,34 @@ fi
 
 # TREE PROVENANCE -- stamp what was actually built, not just how.
 #
-# Added 2026-08-14. Pinning which tree produced the 2026-08-06..08-11 sweeps took
-# compiling sixteen commits and matching binary byte sizes, because the transcripts
-# recorded the suite count, the card and the pin config but never the commit. The
-# answer mattered: every sweep that showed the write-path failure turned out to have
-# run on a tree matching NO commit -- uncommitted bench edits -- which is the single
-# most important fact about that defect's exposure. Do not remove this.
+# Without the commit in the transcript, pinning which tree produced a sweep means
+# compiling candidate commits and matching binary byte sizes. A sweep run on a tree
+# matching NO commit -- uncommitted edits -- is the single most important fact about a
+# result's exposure. Do not remove this.
 #
 # --dirty is the load-bearing half. A clean describe is reproducible; a dirty one says
 # "this result cannot be tied to any commit" and must be read that way.
 #
-# SCOPED 2026-08-21. `git describe --dirty` sees every TRACKED file, so a document
-# edited anywhere in the repo stamped the run -dirty and printed "not reproducible".
-# That is false for documentation -- no Markdown file can change a binary -- and it
-# had a real cost: the container agent writes docs in the wait windows a sweep
-# creates, and the unscoped warning read as a stop signal, serializing two agents who
-# had no reason to serialize. The VERDICT is now scoped to the paths that actually
+# SCOPED: `git describe --dirty` sees every TRACKED file, so a document
+# edited anywhere in the repo would stamp the run -dirty and print "not reproducible".
+# That is false for documentation -- no Markdown file can change a binary -- and the
+# unscoped warning reads as a stop signal that serializes people who have no reason
+# to serialize. The VERDICT is scoped to the paths that actually
 # produce binaries; the full-tree stamp is still printed, because it is honest
 # provenance. Do not widen the verdict back to the whole tree.
 # Is git usable here AT ALL? Ask once, and treat "cannot tell" as its own outcome.
 #
-# Two defects lived in this block until 2026-08-22, both found in the dev container:
+# Two defects are guarded against in this block:
 #
-#   1. `GIT_SRC_DIRTY=$(... 2>/dev/null)` carried NO `||` guard while `set -e` is in
-#      force, so any git failure killed the entire run right here, exit 128, with the
-#      banner half-printed and no explanation. On the bench git always works, so this
-#      never fired there; in the container git reports "dubious ownership" unless
-#      safe.directory is set, so it fired EVERY time and `--compile-only` -- the
-#      project's declared container-side BUILD_COMMAND -- could not complete at all.
+#   1. `GIT_SRC_DIRTY=$(... 2>/dev/null)` needs a `||` guard while `set -e` is in
+#      force, or any git failure kills the entire run right here, exit 128, with the
+#      banner half-printed and no explanation. In a container git reports "dubious
+#      ownership" unless safe.directory is set, so it would fire EVERY time and
+#      `--compile-only` could not complete at all.
 #
-#   2. An empty `GIT_SRC_DIRTY` was read as "source is clean". That is only true if git
-#      actually ran. If git failed, empty means "no idea", and the banner went on to
-#      print "this result IS reproducible" on no evidence -- the same false-green shape
+#   2. An empty `GIT_SRC_DIRTY` must not be read as "source is clean". That is only true
+#      if git actually ran. If git failed, empty means "no idea", and a banner printing
+#      "this result IS reproducible" on no evidence is the same false-green shape
 #      as run_test.sh's CR-2, in the instrument whose entire job is provenance.
 #
 # So: probe git once, and if it cannot answer, say UNKNOWN rather than guessing in
@@ -950,7 +935,7 @@ CACHE_DIR="$PROJECT_ROOT/.pnut-cache"
 # on the four directories run_test.sh compiles with -- src/, src/UTILS/, src/DEMO/ and
 # the regression-test directory -- and the ONLY files there that are never a dependency
 # of another suite are the suites themselves, which the project's own naming convention
-# already identifies (SD_RT_<feature>_tests.spin2, per CLAUDE.md > Conventions > Naming).
+# already identifies (SD_RT_<feature>_tests.spin2).
 # A suite's own source is already covered by the -nt test below. Everything else on that
 # path is shared, so it goes in.
 #
@@ -1173,16 +1158,13 @@ fi
 # ⛔ A BINARY WITH TWO DRIVERS MUST NOT REACH HARDWARE. micro_sd_fat32_fs is a DAT
 # singleton -- one mailbox, one lock, one worker cog, one set of SPI pins -- and several
 # top-level files declare it twice. That only works because the compiler MERGES
-# byte-identical objects, which is a compiler BEHAVIOUR and not a language guarantee. The
-# sibling dual-uSD project tripped over exactly this when a cache defect left one copy
-# stale, and the failure presents as an intermittent HARDWARE fault, so the hunt goes to
-# the bench and the card catalogue rather than to the build.
+# byte-identical objects, which is a compiler BEHAVIOUR and not a language guarantee. A
+# cache defect that leaves one copy stale presents as an intermittent HARDWARE fault, so
+# the hunt goes to the card and the wiring rather than to the build.
 #
-# ⭐ WHY IT IS HERE AND NOT MERELY AVAILABLE. check_single_driver.sh was written
-# 2026-08-26, was correct, and was invoked by NOTHING -- not this script, not run_test.sh,
-# not any workflow. It went green whenever a human remembered to type it, which over eight
-# days was never. A gate nobody calls is a gate that does not exist; that is the same
-# lesson as its curated scope, arriving through the other door.
+# ⭐ WHY IT IS HERE AND NOT MERELY AVAILABLE. A check that nothing invokes goes green
+# only when a human remembers to type it. A gate nobody calls is a gate that does not
+# exist.
 #
 # Cost: five compiles, because the roster is computed and only roots with two or more
 # routes to the driver can exhibit the defect. Against a multi-minute hardware sweep that
@@ -1316,7 +1298,7 @@ CLOSING_AUDIT_FAIL=false
 # --- Preflight: identify the card, fsck its INCOMING state --------------------
 # Runs BEFORE the baseline reformat, while the card still holds whatever the last
 # run left. The fsck REPAIRS: lost cluster chains leaked by the previous run are
-# reclaimed here, once, at sweep start (decision 8, 2026-08-09 — never
+# reclaimed here, once, at sweep start (never
 # mid-sweep), and the reported Repairs count is the per-run leak metric.
 # Identify is fatal (no card, no run); a dirty or failed fsck is informational —
 # the baseline reformat below establishes a known state regardless.
@@ -1354,12 +1336,11 @@ if [[ "$REFORMAT" == true ]]; then
 fi
 
 # --- Baton heartbeat -----------------------------------------------------------
-# dual-agent-handoff section 2a wants a heartbeat while a side holds custody. Neither
-# the arbiter NOR a dispatched runner agent can emit one during a sweep: both are
-# blocked in this script for its whole duration, so the only thing that can report
-# liveness from inside a long run is the long run itself.
+# A heartbeat is wanted while a side holds the hand-off token. Nothing else can emit
+# one during a sweep: every caller is blocked in this script for its whole duration, so
+# the only thing that can report liveness from inside a long run is the long run itself.
 #
-# Beats once per suite. A sweep is the longest blocking call on this bench, and a
+# Beats once per suite. A sweep is the longest blocking call in the workflow, and a
 # per-suite beat is real progress ("suite 12 of 28"), not a synthetic tick.
 #
 # No-op unless BATON_FILE is exported AND the token already exists -- this script
@@ -1369,8 +1350,8 @@ fi
 # second one is the failure the heartbeat exists to prevent. baton.sh refuses a beat from
 # a non-holder (correct -- beating for a token you do not hold forges liveness for the
 # side that does), but swallowing that refusal means "forgot to `hold` first" reads
-# exactly like "no campaign token", and the sweep runs with ZERO heartbeats while nothing
-# says so. Found by the bench at brief validation, 2026-08-24. Warn ONCE; never fail --
+# exactly like "no token configured", and the sweep runs with ZERO heartbeats while nothing
+# says so. Warn ONCE; never fail --
 # a heartbeat problem is still not a test result.
 _BATON_WARNED=false
 _baton_beat() {
@@ -1425,7 +1406,7 @@ for i in "${!SUITES[@]}"; do
     # Run the test via run_test.sh.
     # run_test.sh exit 2 == download/serial failure: the binary never reached the
     # P2, so the suite did not execute. That is an INFRASTRUCTURE fault (the known
-    # USB checksum transient on this bench), not a test result — retry it once
+    # USB checksum transient), not a test result — retry it once
     # before believing it. Exit 3 (timeout) is NOT retried: a hang can be a real
     # driver defect and must not be papered over.
     RETRIED=false
@@ -1451,18 +1432,14 @@ for i in "${!SUITES[@]}"; do
     BAD_COUNTS=false
 
     # *** DO NOT REVERT THIS TO `ls -t ... | head -1`. ***
-    # That picked the newest log whose NAME matched the suite, across ALL history in
-    # tools/logs/ -- nothing bound it to the current run. On a genuine download failure
-    # no new log is written, so it returned a PREVIOUS SESSION'S log, the parse succeeded
-    # against stale content, and (with the accumulate that used to sit outside the state
-    # classification) that old run's passes were added to TOTAL_PASS. The row printed an
-    # honest `- -` while the TOTAL silently read FULL.
-    #
-    # The run sheet says "expect 552". An incomplete parade would have printed exactly
-    # 552, and the only line contradicting it sat 13 rows further down. That is a
-    # certification instrument structurally unable to report the illness it exists to
-    # catch. Found by the bench 2026-08-24 from source, without a reproduction; the
-    # sweep that exposed it got the right total only by luck.
+    # That picks the newest log whose NAME matches the suite, across ALL history in
+    # the log directory -- nothing binds it to the current run. On a genuine download
+    # failure no new log is written, so it returns a PREVIOUS RUN'S log, the parse succeeds
+    # against stale content, and that old run's passes are added to TOTAL_PASS. The row
+    # prints an honest `- -` while the TOTAL silently reads FULL. An incomplete parade
+    # could then print exactly the expected total, and the only line contradicting it
+    # would sit further down. That is a certification instrument structurally unable to
+    # report the illness it exists to catch.
     _POST_LOGS=$(ls "$LOG_DIR/${BASENAME}_"*.log 2>/dev/null | sort)
     LATEST_LOG=$(comm -13 <(echo "$_PRE_LOGS") <(echo "$_POST_LOGS") | grep -v '^$' | tail -1)
 
@@ -1496,9 +1473,9 @@ for i in "${!SUITES[@]}"; do
     # beside the totals). Absence is NOT a failure here — a suite that died before its
     # totals is already scored by the no-summary rule; "-" just marks the missing datum.
     #
-    # *** COLLECTED ON EVERY SWEEP AS OF 2026-08-30, NOT JUST --stack-report. *** All 28
-    # driver-driving suites now name SD_INCLUDE_STACK_CHECK, so an ordinary sweep emits a
-    # watermark and this used to throw it away. The two builds answer different questions
+    # *** COLLECTED ON EVERY SWEEP, NOT JUST --stack-report. *** The
+    # driver-driving suites name SD_INCLUDE_STACK_CHECK, so an ordinary sweep emits a
+    # watermark and discarding it would waste it. The two builds answer different questions
     # and both are worth having: --stack-report enlarges the worker stack and measures
     # PEAK DEMAND (the sizing input), while an ordinary sweep measures CLOSEST APPROACH TO
     # THE SHIPPING LIMIT -- which is the number that says whether what we ship has room.
@@ -1526,10 +1503,9 @@ for i in "${!SUITES[@]}"; do
     fi
     RESULT_STACK+=("$SUITE_STACK")
 
-    # The suite cog's own stack -- the one the TEST BODY runs on. Nothing measured this
-    # before 2026-08-30, because every suite ran on cog 0, whose stack belongs to the
-    # interpreter and carries no guard: a test that ran off the end of it corrupted
-    # whatever lay beyond and produced no signal at all.
+    # The suite cog's own stack -- the one the TEST BODY runs on. A suite running on
+    # cog 0 would have a stack belonging to the interpreter, with no guard: a test that
+    # ran off the end of it would corrupt whatever lay beyond and produce no signal at all.
     SUITE_COG_STACK="-"
     if [[ -n "$LATEST_LOG" ]]; then
         SWM_LINE=$(echo "$CLEAN_LOG" | grep -aE "SUITE STACK WATERMARK: [0-9_]+ of [0-9_]+" | tail -1)
@@ -1570,14 +1546,13 @@ for i in "${!SUITES[@]}"; do
         # run_test.sh exit 2 means "the binary never reached the P2". If a log from THIS
         # run nevertheless carries a complete totals line, those two statements cannot
         # both be true -- the download-success detection misfired on a suite that ran.
-        # Observed 2026-08-24: SD_RT_async_tests scored INFRA twice in-sweep while both
-        # its logs showed 13/13 and a clean END_SESSION; 0/2 standalone. Intermittent.
+        # This can happen intermittently: a suite scored INFRA in-sweep while its log
+        # carries a complete totals line and a clean END_SESSION.
         #
         # DO NOT silently resolve this in either direction. Trusting the exit code
         # discards a real result; trusting the log masks a real download failure. Name
-        # the contradiction and let a human route it -- this is the shape the executing
-        # agent's hard stop for "an instrument contradicting its own documented
-        # behaviour" exists to catch. Counts are still withheld (infra contributes
+        # the contradiction and let a human route it -- an instrument contradicting its
+        # own documented behaviour needs a person's judgement. Counts are still withheld (infra contributes
         # nothing), so the TOTAL goes visibly SHORT rather than quietly full.
         if [[ "$SUMMARY_FOUND" == true ]]; then
             SUITE_REASON="CONTRADICTION: exit 2 (never downloaded) but this run's log shows ${SUITE_PASS} pass / ${SUITE_FAIL} fail"
@@ -1642,7 +1617,7 @@ for i in "${!SUITES[@]}"; do
     fi
 
     # Default (continue) mode: return the card to a clean baseline after a
-    # destructive suite that did NOT end ok (decision 7, 2026-08-09). A GREEN
+    # destructive suite that did NOT end ok. A GREEN
     # destructive run leaves a healthy card — its own pass plus the closing
     # audit prove it — so the redundant format is skipped. A failing one still
     # reformats, because the run has to keep going and a damaged card would
@@ -1734,12 +1709,11 @@ if [[ ${#RESULT_NAMES[@]} -gt 0 ]]; then
             echo -e "  Max watermark: ${BOLD}${STACK_MAX}${NC} of ${STACK_MAX_SIZE} longs (${STACK_MAX_SUITE})"
 
             # ⛔⛔ THE SUGGESTION IS WITHHELD RATHER THAN QUALIFIED, AND HERE IS WHY.
-            # On 2026-09-03 this line printed "Suggested release STACK_SIZE: 176" from a
-            # sweep in which FOUR suites collapsed and reported no watermark at all -- one
-            # of them SD_RT_crc_validation_tests, which carries the deepest chain and is the
-            # only suite that has ever set this number. 176 is BELOW the 192 already in the
-            # tree, and below a figure this campaign had already measured. The "apply only
-            # after a full green sweep" caveat was printed underneath it and held, but a
+            # A sweep in which several suites collapse and report no watermark at all could
+            # print "Suggested release STACK_SIZE: 176" -- with SD_RT_crc_validation_tests,
+            # which carries the deepest chain, among the missing. 176 would be BELOW the
+            # value already in the tree, and below a figure already measured. An "apply only
+            # after a full green sweep" caveat printed underneath it may hold, but a
             # number is adopted far more readily than a caveat is obeyed, and a suggestion
             # that can be lower than what is known to be needed is a trap rather than an
             # instrument. A max over an incomplete set is a FLOOR, not a maximum.
@@ -1750,8 +1724,7 @@ if [[ ${#RESULT_NAMES[@]} -gt 0 ]]; then
             # ⚠ STRIP THE TRAILING COMMENT BEFORE READING THE NUMBER. The shipping line is
             # `STACK_SIZE = 192   ' 192 longs = 768 bytes (CERTIFIED: ...)` -- a naive number
             # grab returns "192 768" and every later arithmetic test then dies with a syntax
-            # error, which in a `[[ ]]` is silent enough to be missed. Caught in a bench-shaped
-            # rehearsal of this exact branch.
+            # error, which in a `[[ ]]` is silent enough to be missed.
             CURRENT_SS=$(grep -A2 '^#else' "$SCRIPT_DIR/../src/micro_sd_fat32_fs.spin2" 2>/dev/null \
                          | grep -m1 'STACK_SIZE' | sed "s/'.*//" \
                          | grep -oE '=[[:space:]]*[0-9_]+' | tr -d '=[:space:]_')

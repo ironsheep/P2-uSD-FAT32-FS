@@ -82,21 +82,22 @@ Two corrections apply, and together they mean **the grep is a hint, not the numb
 out to be right.*
 
 > ⚠ **THE TOTALS BELOW ARE STALE AND ARE DELIBERATELY NOT GUESSED.** The suite count is now **30**
-> (was 28 — `SD_RT_v180_contract_tests` was added and, until 2026-08-26, **was also missing from
-> `release.yml`, so it did not ship**; `SD_RT_guard_limb_tests` followed). The **grand totals need
+> (`SD_RT_v180_contract_tests` and `SD_RT_guard_limb_tests` were added after the 28 the rows
+> below were written for). The **grand totals need
 > the next regression run**, because `mount` and `write_integrity` cannot be resolved from source.
 > Substituting one unverified number for another would defeat the point of the check that caught
 > this.
 >
 > ⛔ **AND "PER-SUITE ROWS THAT ARE STATICALLY DETERMINABLE HAVE BEEN CORRECTED" WAS TRUE WHEN
-> WRITTEN AND IS NOT TRUE NOW.** As of 2026-09-07 nine rows disagree with
+> WRITTEN AND IS NOT TRUE NOW.** Some rows disagree with
 > `tools/derive_test_counts.py`. ⛔ **They are deliberately NOT corrected in place, for the same
 > reason the totals are not: a static derivation is a hint, not the number.** Take every figure
 > from the next run's `ShowTestEndCounts()`.
 >
-> ⚠ **The per-suite reconciliation checklist is NOT duplicated here.** It lives with the punch-list
-> entry that owns this drift, and a second copy in a shipped document is a second thing to go stale
-> — which is the defect this project already names for the three README variants. One row is worth
+> ⚠ **The per-suite reconciliation checklist is NOT duplicated here.** A second copy in a shipped
+> document is a second thing to go stale — which is the defect the README variants already
+> carry. `tools/reconcile_test_counts.py` produces the corrected rows from a green sweep
+> transcript. One row is worth
 > repeating only because it is the one most likely to be "fixed" wrongly: **`Write Integrity Tests`
 > reads 13 against a derived 4 and is CORRECT** (see correction 2 above). A row sitting *above* a
 > loop-bounded derivation is the expected shape, not a drift. ⛔ Do not correct 13 down to 4.

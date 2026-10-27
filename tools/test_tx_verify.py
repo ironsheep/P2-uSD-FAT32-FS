@@ -9,10 +9,10 @@ FIRST test here is the control: a perfect transcript must verify clean. Every ne
 below is built by mutating that same transcript in exactly one way, so whatever it reports
 is attributable to that mutation and to nothing else.
 
-The limbs are the symptom classes actually observed in tools/logs/, not invented ones:
-truncation (9 runs), a duplicated record with its successor missing (1 run, in a transcript
-that otherwise COMPLETED and whose every checksum passed), and a single alphabet entry
-destroyed (1 run). If this tool cannot see those three, it cannot testify about the soak.
+The limbs are symptom classes actually observed in soak transcripts, not invented ones:
+truncation, a duplicated record with its successor missing (in a transcript that otherwise
+COMPLETED and whose every checksum passed), and a single alphabet entry destroyed. If this
+tool cannot see those three, it cannot testify about the soak.
 """
 
 import os
@@ -107,22 +107,22 @@ def source_parity():
 def real_bench_log():
     """The regression limb, and it is the reason this section exists.
 
-    *** ON 2026-09-07 THIS TOOL REPORTED A CLEAN PASS ON A RUN THAT PROVED BOTH ITS LIMBS. ***
-    Crossing 32 run 1: the P2 emitted all 2_390 records, hex correct on every one, base64
+    *** A STRICT PARSER REPORTS A CLEAN PASS ON A RUN THAT PROVED BOTH ITS LIMBS. ***
+    The kept transcript: the P2 emitted all 2_390 records, hex correct on every one, base64
     wrong on exactly 542 and every one of those bearing the substitution, first damage at
-    seq 1_000 = TX_NEG_AT exactly. tx_verify reported neither base64-corrupt nor hex-corrupt,
-    and the bench stopped the crossing on that.
+    seq 1_000 = TX_NEG_AT exactly. A strict tx_verify reports neither base64-corrupt nor
+    hex-corrupt.
 
-    Two defects did it. The record pattern demanded a base64 field made only of base64
-    characters, so a DAMAGED record matched nothing, was never counted, and its sequence was
+    Two defects do it. The record pattern demanding a base64 field made only of base64
+    characters, so a DAMAGED record matches nothing, is never counted, and its sequence is
     reported MISSING -- base64-corrupt unreachable by construction, missing-seq manufactured.
-    And the trailer pattern demanded three fields, so a trailer cut mid-string made a complete
-    run read as TRUNCATED.
+    And a trailer pattern demanding three fields makes a trailer cut mid-string read a
+    complete run as TRUNCATED.
 
-    Synthetic fixtures did not catch either, because I built them with the same assumptions I
-    built the parser with. The real transcript is kept and checked here so that cannot recur:
-    it is the only input in this suite whose expectations came from OUTSIDE my own head --
-    the bench measured them independently, byte by byte, and disagreed with me.
+    Synthetic fixtures do not catch either, because they are built with the same assumptions
+    as the parser. The real transcript is kept and checked here so that cannot recur: it is
+    the only input in this suite whose expectations came from OUTSIDE the parser's author --
+    they were measured independently, byte by byte.
     """
     here = os.path.dirname(os.path.abspath(__file__))
     log = os.path.join(os.path.dirname(here), "diagnostic-tests", "fixtures",

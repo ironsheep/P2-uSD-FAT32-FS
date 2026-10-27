@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 #
-# check_style.sh — audit .spin2 sources against the central Spin2 authoring guide
-# (~/.claude/skills-docs/guides/spin2-authoring-guide.md; this script is that
-# guide's named reference implementation).
+# check_style.sh — audit .spin2 sources against the Spin2 authoring guide this
+# script is the reference implementation of (located by $GUIDE below).
 #
-# Project policy: all P2 code we produce conforms to that guide, and a release does
+# All P2 code in this tree conforms to that guide, and a release does
 # not ship with a finding outstanding.
 #
 # WHERE THIS RUNS IN THE CYCLE: after the feature is complete, BEFORE regression
@@ -13,31 +12,29 @@
 # certifies that source. Conform first, compile, then regression test, then hardware.
 # Reformatting after a green run silently invalidates it.
 #
-# This script is TIER 1 of a four-tier model (decided 2026-08-13; full model and the
-# rule-by-rule assignment in DOCs/procedures/RELEASE-CHECKLIST.md section 2):
+# This script is TIER 1 of a four-tier model:
 #
 #   T0  compiler already enforces it        (e.g. 1.6 local/DAT name collision)
 #   T1  script-checkable, gates             <- THIS SCRIPT
-#   T2  agent-auditable: semantic judgement, but repeatable and citable
-#   T3  genuinely Stephen's: architectural intent (5.8, 5.9)
+#   T2  reviewer-auditable: semantic judgement, but repeatable and citable
+#   T3  the maintainer's own: architectural intent (5.8, 5.9)
 #
-# What this script does NOT check is mostly T2, NOT "a human read". That distinction
-# was the old model's error -- "a shell script cannot check this" is not "a human
-# must". The T2 rules are naming correspondence (does the name describe what is
+# What this script does NOT check is mostly T2, NOT "a human read": "a shell script
+# cannot check this" is not "a human must". The T2 rules are naming correspondence (does the name describe what is
 # stored / returned), doc-comment SYNC (does it describe what the code does today --
 # not "is it good"), CON grouping, magic-number judgement.
 #
 # ⛔ NO RULE TALLY IS WRITTEN HERE, DELIBERATELY. This script DERIVES every count from
 # the guide's own tier tags at run time and prints them; a number copied into this
 # comment would be a second, unversioned answer that goes stale the first time the
-# guide moves -- which is precisely the defect that was found here on 2026-09-11.
+# guide moves.
 # Run it to see the counts. Do not transcribe them back.
 #
 # Exit codes: 0 = no FAIL findings (REVIEW items may still be listed), 1 = at least
 # one FAIL. Unlike the doc checks, this one CAN fail a release gate.
 
 # PORTABILITY: bash 3.2 (macOS system bash) has no `mapfile`/`readarray` and no
-# `${var,,}` case expansion. The bench runs these on macOS, so both are avoided
+# `${var,,}` case expansion. These run on macOS, so both are avoided
 # here deliberately -- a gate that cannot run in the environment that needs it is
 # not a gate. Do not "simplify" the read loops back to mapfile.
 
@@ -49,21 +46,15 @@ cd "$ROOT"
 
 GREEN=$'\033[0;32m'; RED=$'\033[0;31m'; YELLOW=$'\033[1;33m'; CYAN=$'\033[0;36m'; NC=$'\033[0m'
 
-# Scope: EVERY tracked .spin2 in the tree, wherever it lives (Stephen, 2026-08-13).
+# Scope: EVERY tracked .spin2 in the tree, wherever it lives.
 #
-# It was src/-only until then, on the rationale that diagnostic-tests/ holds throwaway
-# probes that never ship, and holding them to the shipped-code bar would discourage
-# writing them. That rationale did not survive contact: an ungated tree accumulates
-# violations (10 of 41 diagnostic-tests files carry Rule 1.1 non-ASCII), and a new file
-# modelled on an ungated one inherits them -- which is exactly how
-# SD_buffer_alignment_sweep.spin2 was written with two Rule 2.1 violations copied from
-# SD_tx_phase_shmoo.spin2. Style is a property of the language, not of the audience.
+# Restricting this to src/ on the rationale that diagnostic-tests/ holds throwaway probes
+# that never ship does not survive contact: an ungated tree accumulates violations, and a
+# new file modelled on an ungated one inherits them. Style is a property of the language,
+# not of the audience.
 #
-# GRACE PERIOD RETIRED at v1.8.0 -- task #124, 2026-08-27. It existed so that widening the
-# scope on 2026-08-13 could not retroactively fail the v1.7.0 tree, already certified green
-# under the narrower scope: findings outside src/ reported as non-gating DEBT until the debt
-# was cleared. IT IS CLEARED. The whole tree reached zero, so every tracked .spin2 now gates
-# identically wherever it lives and the DEBT-versus-gate distinction no longer exists.
+# Every tracked .spin2 gates identically wherever it lives. Findings outside src/ were once
+# reported as non-gating DEBT; that tier no longer exists.
 # --strict is kept as an accepted no-op because it is now the only behaviour, and older notes,
 # transcripts and checklists still name it.
 case "${1:-}" in
@@ -116,8 +107,7 @@ echo ""
 # massively -- this project's sources carry ~4000 box-drawing characters in comment
 # diagrams, all of them legal.
 #
-# The guide (rule 1.1, "The general rule, stated unambiguously" -- Stephen,
-# 2026-07-27) makes this absolute: the box-drawing (U+2500-U+257F) and block-element
+# The guide (rule 1.1, "The general rule, stated unambiguously") makes this absolute: the box-drawing (U+2500-U+257F) and block-element
 # (U+2580-U+259F) ranges are the ONLY non-ASCII permitted anywhere in a .spin2 file.
 # Every other codepoint above 127 is a FAIL wherever it appears, COMMENTS INCLUDED.
 #
@@ -213,7 +203,7 @@ done
 # PASS 2 — Spin2 example code inside user-facing Markdown
 # ================================================================================
 #
-# Project policy (Stephen, 2026-07-26): example code in the documents conforms to
+# Policy: example code in the documents conforms to
 # the same guide as the shipped source. A reader copies what we print; an example
 # that violates the guide teaches the violation.
 #
@@ -389,6 +379,25 @@ else
     [[ $found -eq 0 ]] && echo -e "  ${GREEN}None.${NC}"
 fi
 
+# --- Rule 4.11: comments describe the code, never how it was built or tested ----
+# A comment in shipped source is documentation. Work-tracking identifiers, development
+# schedule words and recorded test results describe our process, not the code, and go stale the day
+# they are written. tools/check-source-annotations.sh is a verbatim copy of the central
+# checker (it skips itself by content). The two driver copies it excludes are earlier
+# releases kept VERBATIM -- micro_sd_fat32_fs_v170.spin2 is md5-equal to the v1.7.0
+# tag's driver -- so their comments are history, not ours to edit.
+echo ""
+echo -e "${CYAN}Source annotations — no task ids, punch ids, sprint words or test results in comments${NC}"
+ANNOT_EXCLUDE="src/regression-tests/micro_sd_fat32_fs_v170.spin2, diagnostic-tests/micro_sd_fat32_fs_v161.spin2"
+annot_hits=$(SOURCE_ANNOTATION_EXCLUDE="$ANNOT_EXCLUDE" bash "$ROOT/tools/check-source-annotations.sh" \
+    --include '*.spin2' --include '*.spin2h' "$ROOT" 2>"$TMP/annot.err")
+annot_rc=$?
+case $annot_rc in
+    0)  echo -e "  ${GREEN}None.${NC} $(grep -m1 'examined' "$TMP/annot.err" | sed 's/^check-source-annotations: //')" ;;
+    1)  while IFS= read -r h; do fail "${h%%:*}" "at :$(echo "$h" | cut -d: -f2) —$(echo "$h" | cut -d: -f3-)"; done <<< "$annot_hits" ;;
+    *)  fail "tools/check-source-annotations.sh" "did not run (exit $annot_rc): $(head -1 "$TMP/annot.err")" ;;
+esac
+
 # --- summary -------------------------------------------------------------------
 
 echo ""
@@ -403,15 +412,13 @@ echo ""
 
 # --- COVERAGE: what passed, what was not checked, what is ASSIGNED BUT UNWRITTEN ---
 #
-# Added 2026-09-11 (skills v12 action (g)). A gate command must report THREE things,
-# and the third is the one that hides: an unimplemented T1 rule looks exactly like a
-# rule with nothing to say, so the gate reads green over rules it never wrote.
+# A gate command must report THREE things, and the third is the one that hides: an
+# unimplemented T1 rule looks exactly like a rule with nothing to say, so the gate reads
+# green over rules it never wrote.
 #
 # ⛔ EVERY NUMBER BELOW IS DERIVED AT RUN TIME -- from the guide's own tier tags and
 # from this script's own "# --- Rule N.N:" markers. Nothing is transcribed. A second
-# hand-maintained list would be the very defect "derive it, never restate it" names,
-# and the previous hard-coded wording ("53 rules, 24 of them T2") had already drifted
-# against a guide that now carries 55.
+# hand-maintained list would drift against a guide that moves.
 GUIDE="$HOME/.claude/skills-docs/guides/spin2-authoring-guide.md"
 
 if [ -r "$GUIDE" ]; then
@@ -425,7 +432,7 @@ if [ -r "$GUIDE" ]; then
     # What THIS script actually implements, from its own section markers.
     # ⛔ NOT "$0": this script cd's to $ROOT above, so a relative $0 no longer
     # resolves and grep fails -- which rendered the count as a clean "0 of 32",
-    # a DISCOVERY FAILURE PRESENTED AS A ZERO. Caught on the first run, 2026-09-11.
+    # a DISCOVERY FAILURE PRESENTED AS A ZERO.
     SELF="$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")"
     impl_ids=$(grep -oE '^[[:space:]]*# --- Rule [0-9]+(\.[0-9]+)*:' "$SELF" \
              | sed -E 's/.*Rule ([0-9]+(\.[0-9]+)*):/\1/' | sort -u)

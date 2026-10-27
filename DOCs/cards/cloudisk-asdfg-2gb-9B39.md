@@ -12,7 +12,7 @@
 > catalog row. **No throughput figures**, because the census is read-only and
 > spends no rested write state — those belong to a later sweep.
 >
-> **Label binding: REPORTED.** Stephen named the printed text during the run; it was
+> **Label binding: REPORTED.** The tester named the printed text during the run; it was
 > *not* confirmed by a live PSN read at binding time. **Weaker evidence than the
 > live-bound records, and deliberately not blended with them.**
 

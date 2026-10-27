@@ -120,13 +120,12 @@ CON
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #endif
 
-' Mailbox handshake self-check. ARMED ON EVERY SUITE THAT HAS A MONITOR COG, 2026-09-04.
+' Mailbox handshake self-check. ARMED ON EVERY SUITE THAT HAS A MONITOR COG.
 ' A caller stranded in WAITATN cannot report its own strandedness -- it is asleep -- and the
 ' suite summary that would report it is exactly the code a wedged suite never reaches. The
-' monitor cog IS still running: on 2026-09-03 it ticked 25 times through a 105 s fatchain
-' hang, reporting a stable depth and an intact guard, and it could say nothing about the
-' mailbox because only two of thirty suites had ever registered the watch. The instrument
-' that would have named the wedge existed, was already wired into that tick, and was mute.
+' monitor cog IS still running during such a hang, reporting a stable depth and an intact
+' guard, and it can say nothing about the mailbox unless the suite registered the watch.
+' With the check armed, the monitor can name the wedge.
 ' SD_INCLUDE_ALL does NOT imply this, for the same reason it does not imply STACK_CHECK: the
 ' stamp is a hub write inside the timed path, and the characterization instruments must not
 ' be measuring it. A regression suite is not a characterization instrument.
@@ -950,24 +949,22 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     utils.evaluateSubBool(errCount > 0, @"second-sector injection actually fired", true)
     utils.evaluateSubValue(bytesRead, @"first sector delivered, second refused", BUFFER_SIZE)
     utils.evaluateSubBool(bytesRead > 0, @"the short count is POSITIVE -- unreadable as an error", true)
-    ' RE-PINNED 2026-09-03 with the two above: a TF_READ injection returns
-    ' E_CRC_ERROR from readSector, and do_read_h propagates it now rather than
-    ' flattening it. See the block comment at the first of these three.
+    ' A TF_READ injection returns E_CRC_ERROR from readSector, and do_read_h
+    ' propagates it rather than flattening it. See the block comment at the first of
+    ' these three.
     utils.evaluateSubValue(status, @"handleError reports the read's own code", sd.E_CRC_ERROR)
     utils.showSubTestResults()
 
     ' Test 26: the write path's existing contract must not change. When NOTHING has
     ' been accepted, writeHandle() still returns the negative code, and handleError()
     ' agrees with it rather than contradicting it.
-    ' *** WRITE-SIDE ASSERTIONS RE-PINNED 2026-09-03, E_IO_ERROR -> E_WRITE_REJECTED. ***
-    ' A write injection returns E_WRITE_REJECTED (-5). Test 7 has always expected -5 from
-    ' the RAW path, which never flattened; the filesystem tier now agrees with it. Two of
-    ' these were not stale assertions but a DRIVER defect the bench's RUN B exposed --
-    ' micro_sd_fat32_fs.spin2:6869 and :7106 each assigned a literal E_IO_ERROR while the
-    ' real code sat in wr_status one line above, so writeHandle() and handleError()
-    ' disagreed inside a single call, and lastFlushError() and closeFileHandle() disagreed
-    ' about one flush. Punch (w) could not see either: both are plain ASSIGNMENTS, and (w)
-    ' swept call sites. Measured 2/2 deterministic before any of this was changed.
+    ' *** THE WRITE-SIDE ASSERTIONS EXPECT E_WRITE_REJECTED, NOT E_IO_ERROR. ***
+    ' A write injection returns E_WRITE_REJECTED (-5). Test 7 expects -5 from the RAW
+    ' path, which never flattens; the filesystem tier agrees with it. Assigning a literal
+    ' E_IO_ERROR while the real code sits in wr_status one line above would make
+    ' writeHandle() and handleError() disagree inside a single call, and lastFlushError()
+    ' and closeFileHandle() disagree about one flush. Such a defect is invisible to a
+    ' sweep of call sites, because the faulty lines are plain ASSIGNMENTS.
     utils.startTest(@"A write that accepts nothing still returns the error code")
     utils.setCheckCountPerTest(3)
     sd.clearTestErrors()
@@ -1148,7 +1145,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' permanently unobservable.
 
     ' Test 32: a failed handle sync must SAY so, and must keep the dirty data so a
-    ' later sync can still land it. (RETARGETED 2026-08-09, v1.7.0 task #50: the old
+    ' later sync can still land it. (Earlier: the
     ' form armed the injection against sd.sync() after createFileNew, on the premise
     ' that the create leaves a directory entry pending for sync -- it does not:
     ' do_create writes the entry inline and never sets F_NEWDIR, so the armed write
@@ -1202,7 +1199,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     utils.evaluateSubBool(freeAfter == 0 AND status < 0, @"failed scan returns 0 AND reports why", true)
     utils.showSubTestResults()
 
-    ' Test 34 (v1.7.0 task #50): an aborted move must STAY aborted. moveFile stages the
+    ' Test 34: an aborted move must STAY aborted. moveFile stages the
     ' destination entry (F_NEWDIR) before deleting the source; if the re-read of the
     ' source entry's sector then fails, the unfixed driver returned with the staged
     ' entry still pending, and the NEXT operation's do_close() wrote it -- one file
@@ -1255,12 +1252,12 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' halts the worker immediately afterward. Its return value is the only place the
     ' outcome can still be seen.
     '
-    ' AND IT HANDS THE CARD BACK IN ITS POWER-UP CRC MODE (2026-10-05, TD-011 item 4). On a
+    ' AND IT HANDS THE CARD BACK IN ITS POWER-UP CRC MODE (TD-011 item 4). On a
     ' card that proves it enforces, mount leaves the card's CRC checking ON; stop() sends
     ' CMD59(0) after the final unmount, and commandCRCChecking() -- a DAT read, valid with
     ' the worker stopped -- then reads FALSE. PRE-REGISTERED: FALSE on every card, since a
     ' card left OFF by the mount is already FALSE. The printed "before" says which case ran
-    ' (-1 on the RED Lexar, where the CMD59(0) is actually sent).
+    ' (-1 on a Lexar card, where the CMD59(0) is actually sent).
     utils.startTest(@"stop() returns the outcome of its final unmount")
     utils.setCheckCountPerTest(3)
     sd.unmount()
@@ -1473,18 +1470,18 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' ======================================================================
     ' TEST GROUP: Multi-Block Streamer Stall Stops With A Clean CMD12
     ' ======================================================================
-    ' *** THE TEST TASK #198 NEEDED AND NEVER HAD. *** setTestForceStreamerStall() starves
+    ' *** THE TEST THE EXPIRY FIX NEEDED AND NEVER HAD. *** setTestForceStreamerStall() starves
     ' the first burst's NCO, so the streamer genuinely cannot finish inside XFI_POLL_LIMIT:
     ' readSectors()'s expiry branch runs (xfi_late set), quits with CS STILL LOW, and the
-    ' post-loop CMD12 owns the deselect -- the order #198 put in. The v1.8.0 changelog says a
+    ' post-loop CMD12 owns the deselect -- the order the fix put in. The v1.8.0 changelog says a
     ' timed-out multi-block transfer "no longer leaves the card mid-stream"; until this group
     ' ran on a card, nothing had measured that sentence.
     '
-    ' *** IT RUNS BEFORE THE TWO MISALIGNED GROUPS, AND MUST. *** Crossing 54 (2026-10-03)
-    ' ran it after them: the misaligned read left the bus misframed (CMD12 R1 read $F0, a
+    ' *** IT RUNS BEFORE THE TWO MISALIGNED GROUPS, AND MUST. ***
+    ' Running it after them fails: the misaligned read left the bus misframed (CMD12 R1 read $F0, a
     ' clean $00 four bits out of step), so this group's CONTROL read failed -7 before its hook
     ' was armed and the reading measured the misalignment, not the stall. Until a misaligned
-    ' burst is recovered from (task 209), nothing that runs after those groups is a measurement.
+    ' burst is recovered from, nothing that runs after those groups is a measurement.
     utils.startTestGroup(@"Multi-Block Streamer Stall Stops With A Clean CMD12")
 
     utils.startTest(@"CMD18 streamer stall: CMD12 gets a clean R1, and the bus still works after")
@@ -1496,7 +1493,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     mbReadStatus := sd.readSectorsRaw(testSector, MISALIGN_SPAN_SECTORS, @spanBuffer)
     utils.evaluateSubValue(mbReadStatus, @"control: normal 2-sector CMD18 read succeeds", sd.SUCCESS)
 
-    ' LIMB 2 -- armed. PREDICTED BY READING, MEASURED AT THE NEXT CROSSING. The expiry quit
+    ' LIMB 2 -- armed. PREDICTED BY READING. The expiry quit
     ' records no failure path, so with a clean CMD12 the CMD_READ_SECTORS dispatch sees
     ' SUCCESS from cmd18FailStatus() beside a short count and reports E_IO_ERROR ("short
     ' count with no recorded path -- still a failure"). Zero sectors validated: the first
@@ -1506,7 +1503,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     utils.evaluateSubValue(mbReadStatus, @"armed: stalled first block fails E_IO_ERROR (predicted by reading, measured at the next crossing)", sd.E_IO_ERROR)
     utils.evaluateSubValue(sd.lastRawSectorCount(), @"armed: zero sectors validated", 0)
 
-    ' LIMB 3 -- the stop #198 is about: CMD12 sent with CS still low after a REAL expiry.
+    ' LIMB 3 -- the stop the expiry fix is about: CMD12 sent with CS still low after a REAL expiry.
     mbCmd12R1 := sd.getLastCMD12R1()
     utils.evaluateSubValue(mbCmd12R1, @"post-expiry CMD12 R1 is clean ($00), not garbage or a timeout", 0)
     mbCmd12Result := sd.getLastCMD12Result()
@@ -1521,17 +1518,17 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' ======================================================================
     ' TEST GROUP: Multi-Block Misaligned Read Stops With A Clean CMD12
     ' ======================================================================
-    ' *** THIS GROUP WAS WRITTEN AS THE TEST FOR TASK #198, AND IT CANNOT BE ONE. ***
-    ' Task #198 / study F19 fixed a streamer EXPIRY mid-CMD18 that deselected (pinh(cs))
+    ' *** THIS GROUP WAS WRITTEN AS THE TEST FOR THE EXPIRY FIX, AND IT CANNOT BE ONE. ***
+    ' The fix for a streamer EXPIRY mid-CMD18 that deselected (pinh(cs))
     ' BEFORE the post-loop CMD12 stop, so the stop was clocked with CS already high
     ' (spec 7.2: "the host starts every bus transaction by asserting the CS signal
     ' low"). But setTestForceShortClock() never reaches the expiry: the streamer counts
     ' bits on its NCO, not on SCK edges, so it finishes on time and xfi_late is never
-    ' set (traced in task 209). What the 8 withheld transitions DO is leave the card 4
+    ' set. What the 8 withheld transitions DO is leave the card 4
     ' bits short, so the first block's CRC read is misaligned, the data CRC check fails,
     ' and the stream stops at path 7 -- a data-CRC mismatch inside the stream.
     '
-    ' So this group measures something real, just not #198: after a misaligned block
+    ' So this group measures something real, just not the expiry: after a misaligned block
     ' the multi-block stop still gets a clean CMD12 R1, and the bus still works. (The
     ' streamer expiry itself is reachable through setTestForceStreamerStall(), which
     ' readSectors() also consumes.)
@@ -1547,7 +1544,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     mbReadStatus := sd.readSectorsRaw(testSector, MISALIGN_SPAN_SECTORS, @spanBuffer)
     utils.evaluateSubValue(mbReadStatus, @"control: normal 2-sector CMD18 read succeeds", sd.SUCCESS)
 
-    ' LIMB 2 -- armed. PREDICTED FROM THE TRACE, MEASURED AT THE NEXT CROSSING. The first
+    ' LIMB 2 -- armed. PREDICTED FROM THE TRACE. The first
     ' block's burst finishes on the NCO, its CRC is read 4 bits out of step, the data CRC
     ' check fails, and the loop quits at path 7 (last_cmd18_fail := 7) with sectors_read
     ' still 0. Neither stop arm overwrites a 7: the CMD23 arm never touches the path, and
@@ -1578,14 +1575,13 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' ======================================================================
     ' TEST GROUP: Multi-Block Misaligned Write Stops With The $FD Token
     ' ======================================================================
-    ' *** WRITTEN AS THE TEST FOR PUNCH ITEM WRITE-EXPIRY-PARTIAL-BLOCK-STOP, AND IT
-    ' CANNOT BE ONE. *** That item concerns a streamer EXPIRY mid-CMD25. As on the read
-    ' side, setTestForceShortClock() never reaches the expiry (the streamer finishes on its
-    ' NCO; traced in task 209). What the 8 withheld transitions do is leave the card 4 bits
+    ' *** THIS IS NOT A TEST OF A STREAMER EXPIRY MID-CMD25, AND IT CANNOT BE ONE. ***
+    ' As on the read side, setTestForceShortClock() never reaches the expiry (the streamer
+    ' finishes on its NCO). What the 8 withheld transitions do is leave the card 4 bits
     ' short of the 4_096 the streamer drove: it takes the first 4 bits of our CRC as its
     ' last data bits, and everything after -- the rest of the CRC and the data-response
-    ' token coming back -- is 4 bits out of step with our byte framing. The punch item's
-    ' inference (a $FD sent to a card still mid-block) remains INFERRED, not measured, and
+    ' token coming back -- is 4 bits out of step with our byte framing. The inference
+    ' that a streamer expiry sends $FD to a card still mid-block remains INFERRED, not measured, and
     ' nothing in this suite drives a write-side expiry (setTestForceStreamerStall() is
     ' consumed by reads only).
     '
@@ -1603,17 +1599,17 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     mbWriteStatus := sd.writeSectorsRaw(testSector, MISALIGN_SPAN_SECTORS, @spanBuffer)
     utils.evaluateSubValue(mbWriteStatus, @"control: normal 2-sector CMD25 write succeeds", sd.SUCCESS)
 
-    ' LIMB 2 -- armed. PREDICTED FROM THE TRACE, MEASURED AT THE NEXT CROSSING -- and the
-    ' derivation rests on two premises that are named so the measurement can refute them:
+    ' LIMB 2 -- armed. PREDICTED FROM THE TRACE -- and the derivation rests on two
+    ' premises that are named so a measurement can refute them:
     '   (1) the card is NOT checking data CRC. *** NOW TRUE BY CONSTRUCTION, NOT BY DEFAULT.
-    '       *** Until 2026-10-05 init left CMD59 off on every card; since then it leaves it
-    '       ON on a card that proves it enforces (the RED Lexar does), and with it on the
+    '       *** Init leaves CMD59 ON on a card that proves it enforces (a Lexar
+    '       does), and with it on the
     '       misaligned block is a CRC refusal read through a half-byte misalignment, which
     '       no trace here predicts. So this limb turns checking OFF for the armed write and
     '       the two recovery limbs, and restores the mount's choice afterwards. With it off
     '       the card ACCEPTS the misaligned block and goes busy programming it -- the
-    '       configuration the 2026-10-04 sweep measured green on the RED Lexar (-5, zero
-    '       written, $FD stop, bus recovered; SD_RT_error_injection_tests_261004-182426.log).
+    '       configuration that measured green on a Lexar card (-5, zero
+    '       written, $FD stop, bus recovered).
     '   (2) the card's tokens are byte-framed on ITS OWN clock count (spec 7.2: bytes are
     '       aligned to CS), so each byte we read is the low nibble of one card byte and the
     '       high nibble of the next.

@@ -38,10 +38,8 @@ CON
 
     ' SYSCLK -- the catalog convention is a 350 + 250 pair per card.
     ' Build the second arm with -D SYSCLK_250; do not edit this constant.
-    ' Hand-editing it was the documented procedure until 2026-08-21, and it had two
-    ' faults: it forced a source edit on the bench agent, which is not allowed to
-    ' make one, and its "restore when done" step silently mislabelled every later
-    ' row if it was missed.
+    ' Hand-editing it forces a source edit on whoever runs the benchmark, and a
+    ' missed "restore when done" step silently mislabels every later row.
 #ifdef SYSCLK_250
     _CLKFREQ        = 250_000_000       ' second catalog arm  (-D SYSCLK_250)
 #else
@@ -67,8 +65,8 @@ CON
 
     ' REPEAT RUNS -- measure RUN variance before INSTANCE variance.
     '
-    ' Round 11b measured the same physical PNY card moving by up to 3x between
-    ' rounds, with 6x dispersion inside a single measurement loop, while its
+    ' The same physical PNY card has been measured moving by up to 3x between
+    ' sessions, with 6x dispersion inside a single measurement loop, while its
     ' high-speed numbers repeated to 0.3%. So a difference between two cards means
     ' nothing until the run-to-run spread of one card is known. Set this above 1
     ' and the whole measurement set repeats on the mounted card; every emitted
@@ -81,8 +79,7 @@ CON
     ' Selected at build time -- pnut-ts -D defines a symbol, it cannot pass a
     ' value, so the useful counts are named. Default stays 1.
 #ifdef REPEAT_10
-    ' Deep window. REPEAT_5 was the ceiling, and it caps the question it was built to
-    ' answer: the Samsung EVO's write rate decays 405 -> 289 -> 153 across three passes,
+    ' Deep window. REPEAT_5 caps the question this arm answers: the Samsung EVO's write rate decays 405 -> 289 -> 153 across three passes,
     ' which is consistent with an SLC write cache being absorbed and then folded. Five
     ' passes cannot show whether the curve FLATTENS or keeps falling, and that difference
     ' decides whether every catalog write row is a sample of an unmeasured curve taken at
@@ -101,8 +98,8 @@ CON
 
     ' Line buffer for the machine-readable key lines. Sized for the WORST CASE
     ' CATALOG-ROW, which is the longest line this tool emits: every field at full
-    ' width plus the three CRC fields added 2026-08-22 runs to roughly 218 bytes.
-    ' The previous 200 would have truncated it silently, and a truncated row is
+    ' width plus the three CRC fields runs to roughly 218 bytes.
+    ' A 200-byte buffer would truncate it silently, and a truncated row is
     ' worse than no row -- the harvester would parse a short line as a valid one.
     ' Both the buffer and every maxLen bound read this symbol so they cannot drift.
     KEYBUF_LEN      = 256
@@ -124,7 +121,7 @@ CON
     TEST_SECTOR     = 200_000           ' Safe test sector (away from FAT/data area)
     CID_PNM_LEN     = 5                 ' CID product name field length
 
-    ' BUS-CEILING ATTRIBUTION (added 2026-08-18)
+    ' BUS-CEILING ATTRIBUTION
     ' A 512-byte sector is 4096 bits on a 1-bit SPI data line, so the bus can
     ' never carry more than spi_freq / 8 bytes per second no matter how good the
     ' card or the driver is. Every measured rate is reported as a percentage of
@@ -180,8 +177,7 @@ timings         LONG    0[ITERATIONS]
 
 ' What the high-speed negotiation actually did: 1 = negotiated, 2 = declined cleanly,
 ' 3 = FAILED with an error. Stamped into every CATALOG-ROW as arm=, because spi_hz cannot
-' tell a standard row from a failed-negotiation row and bench session 27b measured that
-' those are different measurements. Unused in a standard build.
+' tell a standard row from a failed-negotiation row, and those are different measurements. Unused in a standard build.
 hsOutcome       LONG    3
 
 ' Which pass over the measurement set is running (1..REPEAT_RUNS). Stamped into
@@ -195,10 +191,9 @@ currentRun      LONG    1
 '
 ' WHY THESE ARE ON THE ROW AT ALL. A high-speed write regression that is BYTE-CORRECT
 ' is the signature of retry-driven recovery -- the data lands, only time is lost. The
-' driver has counted retries all along (getCRCRetryCount), but no instrument reported
-' them, so a sweep could measure a card losing 52% of its write throughput and throw
-' away the one number that says whether the cause was our timing margin or the card's
-' own programming time. Non-zero retries on a losing card means the fault is ours and
+' driver counts retries (getCRCRetryCount); without reporting them, a sweep could measure
+' a card losing 52% of its write throughput and throw away the one number that says
+' whether the cause was our timing margin or the card's own programming time. Non-zero retries on a losing card means the fault is ours and
 ' is fixable; zero means it is the card.
 crcRetryMark    LONG    0
 crcMismMark     LONG    0
@@ -230,7 +225,7 @@ PUB go() | status, spi_hz, runIdx, fsAvailable
     debug(" ")
     ' The DRIVER version, not this tool's. Throughput is a property of the driver
     ' as much as of the card -- the align default, the production speed bound and
-    ' the init sequence have all moved these numbers between releases -- so a
+    ' the init sequence all move these numbers between releases -- so a
     ' transcript that does not name the driver cannot be placed in a catalog table.
     debug("Driver version: ", zstr_(sd.driverVersionString()))
     debug("SysClk: ", udec_(clkfreq / 1_000_000), " MHz")
@@ -238,15 +233,15 @@ PUB go() | status, spi_hz, runIdx, fsAvailable
     debug("Repeat runs: ", udec_(REPEAT_RUNS))
     debug(" ")
 
-    ' TIER GATE (2026-08-22). Mount is attempted FIRST and that ordering is
+    ' TIER GATE. Mount is attempted FIRST and that ordering is
     ' deliberate: a cold mount is what every catalogued mount-time figure measured,
     ' and initialising raw first would turn this into a MODE_RAW -> MODE_FILESYSTEM
     ' upgrade -- a cheaper operation, and no longer the same measurement.
     '
-    ' If the card has no FAT32 volume the tool used to stop dead, which made the
+    ' If the card has no FAT32 volume, stopping dead would make the
     ' arrival protocol's tier 2 (raw throughput, no filesystem required) a promise
     ' the tooling could not keep. Every raw arm here calls only readSectorsRaw /
-    ' writeSectorsRaw, which need MODE_RAW and nothing more. So a failed mount now
+    ' writeSectorsRaw, which need MODE_RAW and nothing more. So a failed mount
     ' falls back to initCardOnly() and the raw tier still yields its rows; only the
     ' file-level tier is skipped, and the transcript says which tier was reached.
     status := runMountBenchmark()
@@ -262,7 +257,7 @@ PUB go() | status, spi_hz, runIdx, fsAvailable
     if status >= 0
 
 #ifdef HIGH_SPEED
-        ' HIGH-SPEED ARM (added 2026-08-18). Negotiate CMD6 high speed BEFORE any
+        ' HIGH-SPEED ARM. Negotiate CMD6 high speed BEFORE any
         ' measurement, so every number below is taken at the faster clock. This is
         ' the explicit, opt-in form -- the driver does NOT do this at mount today.
         ' The whole point of this arm is to measure whether it is worth making it
@@ -282,17 +277,16 @@ PUB go() | status, spi_hz, runIdx, fsAvailable
         '      trouble reports 'high speed not supported' and sends you diagnosing the wrong
         '      thing."
         '
-        ' This instrument printed "card DECLINED" on the else branch REGARDLESS of ERROR(),
-        ' collapsing the exact distinction that paragraph exists to preserve. Caught by the
-        ' bench 2026-08-24 on Lexar Silver Plus $300E_D3B0, which returned -7 (E_IO_ERROR)
-        ' deterministically 3/3 and was labelled "DECLINED". Every genuine decline in this
-        ' campaign recorded ERROR() == 0 (both SanDisk Extremes); that was the first -7.
+        ' So the else branch must not print "card DECLINED" REGARDLESS of ERROR(); that would
+        ' collapse the exact distinction that paragraph exists to preserve. For example, Lexar
+        ' Silver Plus $300E_D3B0 returns -7 (E_IO_ERROR) deterministically 3/3 and must not be
+        ' labelled "DECLINED". Genuine declines (both SanDisk Extremes) record ERROR() == 0.
         '
         ' *** WHY A WRONG LABEL HERE IS EXPENSIVE: a catalog row would publish "declined high
         ' speed" for a card that ERRORED during negotiation, and -- worse -- an arm recorded
-        ' as "high speed" that actually ran at 25 MHz is the precise mechanism that
-        ' manufactured this campaign's withdrawn -52%. A rested card's arm is a ONE-SHOT, so
-        ' a mislabelled cell cannot be re-measured. ***
+        ' as "high speed" that actually ran at 25 MHz manufactures a spurious write-throughput
+        ' regression. A rested card's arm is a ONE-SHOT, so a mislabelled cell cannot be
+        ' re-measured. ***
         if sd.attemptHighSpeed()
             hsOutcome := 1
             debug("  HIGH-SPEED ARM: negotiated, running at ", udec_(sd.getSPIFrequency() / 1000), " kHz")
@@ -422,8 +416,8 @@ PRI identifyCard() : bIdentified | psn, mdt_year, mdt_month
 ' controller in any case -- Gigastone-branded cards in this project's own drawer
 ' carry three different MIDs.
 '
-' Until 2026-08-19 this printed MID and the 5-character product name only, which
-' cannot distinguish two cards of the same model. The PSN can.
+' MID and the 5-character product name alone cannot distinguish two cards of the
+' same model. The PSN can.
 '
 ' CID layout: [0]=MID, [1..2]=OID, [3..7]=PNM (5 ASCII), [8]=PRV, [9..12]=PSN,
 ' [13..14]=MDT (12 bits: 8-bit year offset from 2000, 4-bit month), [15]=CRC7
@@ -503,7 +497,7 @@ PRI runSingleSectorBenchmarks()
 ' Measure raw single-sector read and write performance.
 ' Uses readSectorsRaw/writeSectorsRaw with count=1 to avoid debug print overhead.
 '
-' READ_ONLY (2026-08-22). The raw tier is two halves with different consequences:
+' READ_ONLY. The raw tier is two halves with different consequences:
 ' raw READS touch nothing, raw WRITES scribble at TEST_SECTOR. Reaching the raw
 ' tier on a card whose contents must survive -- a customer's card, or one whose
 ' state is evidence -- therefore means reads only. Build with -D READ_ONLY.
@@ -601,13 +595,12 @@ PRI runRawReadTest(count) | iter, start_ct, elapsed_ct, min_us, max_us, total_us
 PRI emitCatalogCard(psn, mdt_year, mdt_month) | nLen
 ' Emit the canonical keys and the machine-parseable identity for this card.
 '
-' BUILT AS A STRING, NOT PRINTED WITH debug()'s FORMATTERS (2026-08-19, first
-' light). debug() formats for a human at a terminal, and three of its habits
+' BUILT AS A STRING, NOT PRINTED WITH debug()'s FORMATTERS. debug() formats for a human at a terminal, and three of its habits
 ' corrupt a machine key: uhex_* emit their own "$" (giving "$$AD"), longs are
 ' digit-grouped ("$3584_1E2E", "350_000_000"), and udec_ groups anything >= 1000
 ' so a 2025/7 date rendered "2_02507". The grouping is the dangerous one --
 ' harvest_catalog.sh reads numbers with awk`s "+0", and awk parses "2_500" as 2,
-' so every rate and timing in a swept catalog would have been silently truncated.
+' so every rate and timing in a swept catalog would be silently truncated.
 '
 ' Every CATALOG-ROW line after this one belongs to the card named here; the
 ' harvester associates rows with the most recent CATALOG-CARD.
@@ -647,11 +640,10 @@ PRI buildCidKeys()
 ' A NUL anywhere in a transcript makes the whole file `data` rather than text, and
 ' BSD grep and awk on macOS then return NOTHING for any pattern in it -- no match,
 ' no error, and an exit status that does not distinguish "absent" from
-' "unreadable". GNU grep on the container side does not behave that way, so the
-' failure is invisible from the authoring half of this project. Found at the bench
-' on 2026-08-21, on a card whose PNM is four characters; a five-character PNM has
-' no padding and would have read as clean, so the defect is deterministic per card
-' while looking intermittent across a drawer.
+' "unreadable". GNU grep does not behave that way, so the failure is invisible on
+' Linux hosts. It shows on a card whose PNM is four characters; a five-character PNM
+' has no padding and reads as clean, so the defect is deterministic per card while
+' looking intermittent across a drawer.
 
     bytemove(@pnmKey, @cid_buf[3], CID_PNM_LEN)
     pnmKey[CID_PNM_LEN] := 0
@@ -690,16 +682,15 @@ PRI crcValidated() : bValidated
 PRI emitCatalogRow(p_op, bytes_moved, avg_us, min_us, max_us, kbps, pct) | nLen
 ' Emit one machine-parseable row for the catalog harvester.
 '
-' WHY THIS EXISTS (2026-08-19). Catalog numbers have always been transcribed from
-' transcripts by hand, and the result is visible in the documents: three different
-' row labels across eras for the same measurement ("Read (1x512B)" / "RAW read
-' 1x512B" / "Read 1 sector"), and six cards whose measured data never reached the
-' summary table at all. A prefixed, fixed-shape line makes the table a
-' transformation of the log rather than a retyping of it.
+' WHY THIS EXISTS. Catalog numbers transcribed from transcripts by hand drift: the
+' same measurement acquires different row labels ("Read (1x512B)" / "RAW read
+' 1x512B" / "Read 1 sector"), and measured data can fail to reach the summary
+' table at all. A prefixed, fixed-shape line makes the table a transformation of
+' the log rather than a retyping of it.
 '
 ' ADDITIVE ONLY. The human-readable line above each of these is unchanged -- this
 ' is a second rendering of the same numbers, not a replacement, because the
-' transcripts are read by people during a bench session and by scripts afterwards.
+' transcripts are read by people at a terminal and by scripts afterwards.
 '
 ' Identity is NOT repeated per row; rows inherit the most recent CATALOG-CARD line.
 '
@@ -723,10 +714,10 @@ PRI emitCatalogRow(p_op, bytes_moved, avg_us, min_us, max_us, kbps, pct) | nLen
   ' *** WHICH ARM PRODUCED THIS ROW. WITHOUT IT THE CONTAMINATION BELOW IS INVISIBLE. ***
   '
   ' `spi_hz` alone CANNOT distinguish a standard-arm row from a high-speed-arm row taken on
-  ' a card whose negotiation failed -- both read 25000000. And bench session 27b measured
-  ' that those are NOT the same measurement: after a failed attemptHighSpeed(), reads are
-  ' systematically displaced -- large file reads +9 to +11 %, raw_read_512 -12 %, writes
-  ' untouched -- reproducible to the decimal across two physical cards.
+  ' a card whose negotiation failed -- both read 25000000. And those are NOT the same
+  ' measurement: after a failed attemptHighSpeed(), reads are systematically displaced --
+  ' large file reads +9 to +11 %, raw_read_512 -12 %, writes untouched -- reproducible
+  ' to the decimal across two physical cards.
   '
   ' So two rows that look identical in every recorded field can differ by ~10 % on reads
   ' for a reason that has nothing to do with the card. This field is what makes that
@@ -841,14 +832,13 @@ PRI runRawWriteTest(count) | iter, start_ct, elapsed_ct, min_us, max_us, total_u
 PRI verifyRawWrite(count) : status | sec, idx, bad, first_bad, exp, got, was_hs
 ' Read back what runRawWriteTest just wrote and compare it, byte for byte.
 '
-' WHY THIS EXISTS (2026-08-18). Round 10b measured writes getting dramatically
-' SLOWER in CMD6 high-speed mode -- PNY -64%, Samsung -55% -- with zero reported
-' errors. But "no errors" only meant no card REJECTIONS: nothing in this
-' benchmark had ever checked that the bytes on the card matched the bytes we
-' sent. Round 7b documented a driver-side tx phase that produces exactly that
-' failure -- silent whole-sector corruption the card accepts without complaint.
-' So until this check existed, "slower" and "corrupt" were indistinguishable in
-' the one measurement that mattered.
+' WHY THIS EXISTS. Writes can measure dramatically SLOWER in CMD6 high-speed
+' mode -- PNY -64%, Samsung -55% -- with zero reported errors. But "no errors"
+' only means no card REJECTIONS: without a read-back, nothing checks that the
+' bytes on the card match the bytes we sent. A driver-side tx phase can produce
+' exactly that failure -- silent whole-sector corruption the card accepts without
+' complaint. Without this check, "slower" and "corrupt" are indistinguishable in
+' the one measurement that matters.
 '
 ' RUN OUTSIDE THE TIMED REGION. Verification cost must not enter the throughput
 ' figure, so this is called once after the timed loop, never per iteration.
@@ -921,13 +911,13 @@ PRI runComparisonTest(count) | idx, start_ct, elapsed_ct, single_us, multi_us, s
 
     size := count * sd.SECTOR_SIZE
 
-    ' EVERY OPERATION IS CHECKED BEFORE ITS TIMING IS PUBLISHED (2026-08-21).
-    ' This routine used to time whatever happened, failed or not. On a card whose
-    ' multi-sector path was dead it printed "4_290_217_290 us" -- a wrapped negative
-    ' -- and then derived an "Improvement:" percentage from operations that never
+    ' EVERY OPERATION IS CHECKED BEFORE ITS TIMING IS PUBLISHED.
+    ' Timing whatever happened, failed or not, would on a card whose multi-sector
+    ' path was dead print something like "4_290_217_290 us" -- a wrapped negative
+    ' -- and then derive an "Improvement:" percentage from operations that never
     ' ran. A number that shape is obviously wrong to a human reading it once; it is
     ' not obviously wrong to a harvester, and this transcript feeds the catalog.
-    ' A failed comparison now reports the failure and publishes nothing.
+    ' A failed comparison reports the failure and publishes nothing.
 
     ' Ensure test data exists
     fillBuffer(size, $CC)
@@ -1163,12 +1153,11 @@ PRI runFileOpenCloseBenchmark() | iter, handle, start_ct, elapsed_ct, open_min, 
 PRI fillBuffer(size, seed)
 ' Fill the test buffer with a SHIFT-DETECTABLE pattern.
 '
-' This was a bytefill() of one repeated value until 2026-08-18. A uniform buffer
-' is worthless for verification: a read (or write) shifted by a bit or a byte
-' reproduces a uniform pattern EXACTLY, including its CRC, so the corruption
-' this benchmark now checks for would compare equal and pass. That is not a
-' hypothetical -- it is the aliasing that blinded the socket shmoo's Path B in
-' round 6 (SOCKET-SHMOO-RUN-NOTES.md) until the reference sector was changed.
+' A bytefill() of one repeated value would be worthless for verification: a read (or
+' write) shifted by a bit or a byte reproduces a uniform pattern EXACTLY, including
+' its CRC, so the corruption this benchmark checks for would compare equal and pass.
+' That is not a hypothetical -- it is the aliasing that blinds a socket shmoo whose
+' reference sector is uniform.
 '
 ' The pattern varies within a sector AND between sectors, so a shift, a dropped
 ' byte, and a wrong-sector read are all distinguishable, and the offset of a

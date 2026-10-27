@@ -294,7 +294,7 @@ constant, so `HARNESS_CONTINUITY` and `CERT_EXPORT` emit it with no card present
 `host_tree_clean=no` caveat is separate and still stands: a populated `features=` does not make a
 capture attributable to an exact source state.
 
-### ✅ SPECIFIED 2026-09-06 — `srcmir=` / `srcmirmodel=`, the source-vs-mirror observer gate (task #179)
+### ✅ SPECIFIED — `srcmir=` / `srcmirmodel=`, the source-vs-mirror observer gate
 
 `gates=` grew from nine tokens to twelve with the three-channel standing observer gate
 (described in `SD-BUS-INSTRUMENT-GUIDE.md`): `G10`/`G11`/`G12` are the source-vs-mirror

@@ -44,12 +44,11 @@ negotiated in the moment: run the synthetic fixtures first. If they pass and the
 real capture still disagrees with the driver, the disagreement is about the
 hardware and belongs in the record as a result.
 
-CRC-7 ON REAL CAPTURES CHANGED MEANING ON 2026-08-29, and a capture taken before
-that date reads differently from one taken after. Until then the driver sent a
+CRC-7 ON REAL CAPTURES DEPENDS ON THE DRIVER THAT TOOK THEM. An older driver sent a
 fixed CRC byte -- CMD8's -- on every command but CMD0, so every CMD17 and CMD24
-frame in an archived capture decodes with `crc7_ok=False`. That was the wire,
-not a decoder defect. The driver now computes each frame's own CRC-7, so on a
-capture taken since, `crc7_ok=False` on a command frame is a REAL finding: either
+frame in a capture from such a driver decodes with `crc7_ok=False`. That is the wire,
+not a decoder defect. The current driver computes each frame's own CRC-7, so on a
+capture taken with it, `crc7_ok=False` on a command frame is a REAL finding: either
 a bit went wrong between the P2 and the card, or the decoder is wrong. Do not
 wave it through. The card still ignores the field in SPI mode, so a mismatch
 costs nothing at the card and everything as evidence.
@@ -718,10 +717,9 @@ def _frame_read(transaction, cursor):
     want = crc16_ccitt_zero(payload)
     transaction.phases.append(Phase(
         "payload", "card", cursor, cursor + SECTOR_SIZE - 1,
-        # NOT a digest -- the first eight bytes only. Named "sha_hex" until 2026-09-01, while
-        # the write path called the identical value "head_hex". Read as a hash it invites the
-        # conclusion that two payloads AGREE when only eight bytes were compared, and the bench
-        # caught itself about to make exactly that claim. Whole-payload agreement is the DATA
+        # NOT a digest -- the first eight bytes only, so it is named "head_hex" (as on the write
+        # path) and not "sha_hex". Read as a hash it invites the conclusion that two payloads
+        # AGREE when only eight bytes were compared. Whole-payload agreement is the DATA
         # CRC, which covers all 512 bytes and is reported separately.
         {"length": SECTOR_SIZE, "head_hex": payload[:8].hex()}))
     transaction.phases.append(Phase(
@@ -846,8 +844,8 @@ def decode(capture):
         transaction = Transaction(envelope, byte_list, leftover)
         # *** FRAME FIRST, THEN JUDGE. ***
         #
-        # "The envelope opened before sample 0" and "the window cut data off" were the same
-        # verdict until 2026-09-01, and they are not the same condition. Arming on the CS FALL
+        # "The envelope opened before sample 0" and "the window cut data off" must not be the
+        # same verdict, because they are not the same condition. Arming on the CS FALL
         # puts that edge a few sysclks ahead of sample 0 BY CONSTRUCTION -- the instrument's own
         # arming comment says so -- and every capture taken that way is born "partial" while
         # losing nothing at all.

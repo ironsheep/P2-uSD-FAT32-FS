@@ -27,9 +27,9 @@ fault rather than merely reporting one:
   * seq missing / duplicated ...... a dropped or re-sent record.
 
 *** THE STALE CASE IS WHY THE PAYLOAD IS DERIVED FROM seq AND NOT FROM AN LCG. ***
-In tools/logs/SD_bus_capture_260831-221628.log a record was emitted twice, byte-identical,
-and its successor never appeared -- in a run that COMPLETED and whose trailer CRC-32
-passed. Every checksum in that transcript agreed. Only the sequence saw it.
+A record can be emitted twice, byte-identical, with its successor never appearing -- in a
+run that COMPLETES and whose trailer CRC-32 passes. Every checksum in such a transcript
+agrees. Only the sequence sees it.
 
 Exit 0 = every record verified and the counts agree. Exit 1 = at least one finding.
 """
@@ -41,19 +41,18 @@ import re
 import sys
 
 PAYLOAD_BYTES = 24
-# *** THE FIELD PATTERNS ARE PERMISSIVE ON PURPOSE, AND THIS IS A BUG FIX. ***
+# *** THE FIELD PATTERNS ARE PERMISSIVE ON PURPOSE. ***
 #
-# They used to be strict -- b64 as [A-Za-z0-9+/=]+ and hex as [0-9A-Fa-f]+ -- and that made
+# Strict patterns -- b64 as [A-Za-z0-9+/=]+ and hex as [0-9A-Fa-f]+ -- would make
 # this tool STRUCTURALLY INCAPABLE of reporting the thing it exists to report. A record whose
 # base64 field carries a corrupted character does not match a class that excludes it, so the
 # whole line failed the pattern, was never counted, and its sequence number was then reported
 # as MISSING. base64-corrupt was unreachable by construction and missing-seq was manufactured.
 #
-# Found at the bench on 2026-09-07, crossing 32 run 1: the P2 passed both limbs perfectly --
-# 2_390 of 2_390 records, hex correct on every one, base64 wrong on exactly 542 and every one
-# of those bearing the substitution -- and this tool reported neither class. It is the
-# discovery-failure-renders-as-something-else defect, built into the detector written to catch
-# it.
+# The case it must handle: a run where hex is correct on every record and base64 is wrong on
+# many, every one bearing the same substitution. A strict parser reports neither class. It is
+# the discovery-failure-renders-as-something-else defect, built into the detector written to
+# catch it.
 #
 # So the fields match any run of non-space, and the CHARACTER SET IS CHECKED EXPLICITLY below
 # where a violation can be named. A parser must be able to represent malformed input in order
@@ -65,10 +64,10 @@ B64_OK = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
 HEX_OK = set("0123456789ABCDEFabcdef")
 # *** TWO PATTERNS, BECAUSE "NO TRAILER" AND "A TRAILER THAT ARRIVED INCOMPLETE" ARE
 # *** DIFFERENT FINDINGS AND THE STRICT ONE COLLAPSED THEM. ***
-# The strict pattern below wants all three fields. When the bench's run 1 emitted a trailer
-# that was CUT MID-STRING -- "[[TX-END]] records" and nothing more -- it matched nothing, and
-# a run that had emitted every one of its 2_390 records was reported as TRUNCATED. That is a
-# false verdict on the single most important question this tool answers.
+# The strict pattern below wants all three fields. A trailer that is CUT MID-STRING --
+# "[[TX-END]] records" and nothing more -- matches nothing, and a run that emitted every one
+# of its records would be reported as TRUNCATED. That is a false verdict on the single most
+# important question this tool answers.
 RE_END = re.compile(r"\[\[TX-END\]\]\s+records=(?P<n>\d+)")
 RE_END_ANY = re.compile(r"\[\[TX-END\]\]")
 # The expendable half, on its own line so the count above survives without it.

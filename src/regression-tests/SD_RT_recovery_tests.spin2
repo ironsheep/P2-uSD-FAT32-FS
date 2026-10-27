@@ -61,7 +61,7 @@ CON
 
      MAX_READ_CRC_RETRIES = 3  ' Must match driver constant
 
-' SD_INCLUDE_ALL no longer implies TEST_HOOKS (2026-09-04) -- this program
+' SD_INCLUDE_ALL does not imply TEST_HOOKS -- this program
 ' uses fault injection, so it asks for the hooks by name.
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_ALL
@@ -80,13 +80,12 @@ CON
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #endif
 
-' Mailbox handshake self-check. ARMED ON EVERY SUITE THAT HAS A MONITOR COG, 2026-09-04.
+' Mailbox handshake self-check. ARMED ON EVERY SUITE THAT HAS A MONITOR COG.
 ' A caller stranded in WAITATN cannot report its own strandedness -- it is asleep -- and the
 ' suite summary that would report it is exactly the code a wedged suite never reaches. The
-' monitor cog IS still running: on 2026-09-03 it ticked 25 times through a 105 s fatchain
-' hang, reporting a stable depth and an intact guard, and it could say nothing about the
-' mailbox because only two of thirty suites had ever registered the watch. The instrument
-' that would have named the wedge existed, was already wired into that tick, and was mute.
+' monitor cog IS still running during such a hang, reporting a stable depth and an intact
+' guard, and it can say nothing about the mailbox unless the suite registered the watch.
+' With the check armed, the monitor can name the wedge.
 ' SD_INCLUDE_ALL does NOT imply this, for the same reason it does not imply STACK_CHECK: the
 ' stamp is a hub write inside the timed path, and the characterization instruments must not
 ' be measuring it. A regression suite is not a characterization instrument.
@@ -181,10 +180,9 @@ PRI runTests() | result, handle, handle0, handle1, handle2, bytesRead, bytesRead
     ' Mount the card first
     result := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     ifnot utils.requireSetup(result == 0, @"SETUP: mount SD card")
-        ' *** NAME THE FAILURE. *** This printed one bare string until 2026-09-05, and a
-        ' bench run then spent a whole crossing unable to say WHY mount failed while the
-        ' driver had maintained a tiered error code for exactly this moment. Two values
-        ' turn "could not mount" into a named site:
+        ' *** NAME THE FAILURE. *** A bare "could not mount" string cannot say WHY mount
+        ' failed while the driver maintains a tiered error code for exactly this moment.
+        ' Two values turn "could not mount" into a named site:
         '
         '   error()            -- WHICH failure the driver classified it as.
         '   getRxTimeoutCount()-- whether the bounded smart-pin receive wait EXPIRED.
@@ -290,14 +288,11 @@ PRI runTests() | result, handle, handle0, handle1, handle2, bytesRead, bytesRead
             utils.evaluateSubValue(bytesRead, @"read returns 512 (validation skipped)", BUFFER_SIZE)
             utils.evaluateSubValue(sd.getCRCMismatchCount(), @"mismatch count unchanged (validation skipped)", crcBaseline)
         else
-            ' *** RE-PINNED 2026-09-03: E_IO_ERROR -> E_CRC_ERROR, and this one was MISSED
-            ' *** BY THE FIRST SWEEP. Exhausting MAX_READ_CRC_RETRIES makes readSector return
-            ' E_CRC_ERROR, and the filesystem call sites propagate it now instead of
-            ' substituting E_IO_ERROR. The 2026-09-03 sweep of stale assertions keyed on
-            ' setTestFailReadAfter and setTestFailSector(TF_READ) and did not know about
-            ' setTestForceReadError, so this suite was not examined -- the bench then
-            ' reported it as a REAL DEFECT reproducing 3 for 3 on a cold board, which is
-            ' exactly what a correct driver meeting a stale expectation looks like.
+            ' *** THE EXPECTED CODE IS E_CRC_ERROR, NOT E_IO_ERROR. *** Exhausting
+            ' MAX_READ_CRC_RETRIES makes readSector return E_CRC_ERROR, and the filesystem
+            ' call sites propagate it instead of substituting E_IO_ERROR. A stale
+            ' E_IO_ERROR expectation would report a correct driver as a REAL DEFECT,
+            ' deterministically.
             utils.evaluateSubValue(bytesRead, @"read fails with the CRC code, never a zero", sd.E_CRC_ERROR)
             utils.evaluateSubBool(sd.getCRCMismatchCount() > crcBaseline, @"CRC mismatches counted", true)
 
@@ -492,7 +487,7 @@ PRI runTests() | result, handle, handle0, handle1, handle2, bytesRead, bytesRead
     utils.evaluateBool(result, @"reused handle reads OK", true)
 
     ' ======================================================================
-    ' GROUP: the two 2026-09-04 driver fixes, each proved by its own cause
+    ' GROUP: the bounded-WAITXFI and CMD0-presence driver behaviours, each proved by its own cause
     ' ======================================================================
     ' *** THE STALL TEST AND THE CMD0 TEST EXIST TO FAIL ON THE UNFIXED DRIVER. ***
     ' Both arm the CAUSE rather than the symptom, and both carry a disarmed control,
@@ -513,11 +508,10 @@ PRI runTests() | result, handle, handle0, handle1, handle2, bytesRead, bytesRead
     ' leaves -- and readSector()'s teardown reads that CRC before deselecting.
     '
     ' RUN FIRST IN THE GROUP ON PURPOSE: the short-clock test below deliberately misaligns
-    ' a burst (its recovery read measured -7 from 2026-09-22 until task 209 fixed the cause),
-    ' and this test must not inherit whatever state that leaves the card in.
+    ' a burst, and this test must not inherit whatever state that leaves the card in.
     '
     ' ON A DRIVER WITHOUT THE BOUND THIS TEST DOES NOT FAIL -- IT HANGS THE WORKER COG
-    ' FOREVER, as the bench measured on 2026-09-04 (a caller asleep in WAITATN, 600 s,
+    ' FOREVER (a caller asleep in WAITATN, 600 s,
     ' twice). A harness timeout is that driver's signature; a reported result is this one's.
     utils.startTest(@"a streamer stall is bounded and the teardown leaves the card between blocks")
     utils.setCheckCountPerTest(3)
@@ -544,9 +538,8 @@ PRI runTests() | result, handle, handle0, handle1, handle2, bytesRead, bytesRead
     ' ------------------------------------------------------------------
     ' Test: a short-clocked (misaligned) burst fails its CRC, and the card is still readable
     ' ------------------------------------------------------------------
-    ' *** THIS IS NOT THE STREAMER-EXPIRY TEST, AND IT NEVER WAS. *** It was written as one
-    ' and titled "streamer that cannot finish times out instead of hanging"; the trace in
-    ' task 209 showed it cannot reach the expiry. setTestForceShortClock() withholds SCK
+    ' *** THIS IS NOT THE STREAMER-EXPIRY TEST. *** It cannot reach the expiry:
+    ' setTestForceShortClock() withholds SCK
     ' edges, but the streamer counts bits on its own NCO rollovers, not on SCK edges, so it
     ' finishes on time and xfi_late is never set. What the withheld edges DO is leave the
     ' card still owing bits: 8 transitions is 4 bits, so the CRC read after the burst is shifted
@@ -557,13 +550,13 @@ PRI runTests() | result, handle, handle0, handle1, handle2, bytesRead, bytesRead
     ' answers the next command after a misaligned burst. The expiry itself is the test
     ' above, driven by setTestForceStreamerStall().
     '
-    ' WHAT A SHORT BURST USED TO BREAK, AND WHY IT NO LONGER DOES (task 209). SCK clocks
-    ' every sync-serial pin whose B-input it drives, and MOSI's P_SYNC_TX is one. It used to
-    ' stay in smart-pin mode through the read burst, so a burst whose SCK count was not a
-    ' multiple of 8 cycles left its shifter part-way through a word, and every later command
-    ' went out misframed by the leftover bits until a remount: 8 or 24 withheld (a half-byte
-    ' left over) read -7 with R1 $0F, then -7 with R1 $4F, every time (crossings 54-56).
-    ' readSector now takes MOSI out of smart-pin mode for the burst and resets it after, so
+    ' WHAT A SHORT BURST WOULD BREAK, AND WHY IT DOES NOT. SCK clocks
+    ' every sync-serial pin whose B-input it drives, and MOSI's P_SYNC_TX is one. Left in
+    ' smart-pin mode through the read burst, a burst whose SCK count was not a
+    ' multiple of 8 cycles would leave its shifter part-way through a word, and every later
+    ' command would go out misframed by the leftover bits until a remount: 8 or 24 withheld
+    ' (a half-byte left over) read -7 with R1 $0F, then -7 with R1 $4F, every time.
+    ' readSector takes MOSI out of smart-pin mode for the burst and resets it after, so
     ' only the card's own framing is disturbed -- and raising CS between attempts restarts
     ' that (spec 7.2: the card counts clocks from the assertion of CS).
     '
@@ -571,8 +564,8 @@ PRI runTests() | result, handle, handle0, handle1, handle2, bytesRead, bytesRead
     '   armed read -4 (E_CRC_ERROR) with R1 $00 -- each attempt's CMD17 is answered cleanly
     '       and each attempt fails its data CRC, until the retries run out
     '   recovery read 0 with R1 $00
-    ' Crossing 57 measured exactly this with the default 8 withheld and MOSI reset after
-    ' the burst (suite 10/10), against a same-session control that still read -7. ANY -7
+    ' This is measured with the default 8 withheld and MOSI reset after the burst
+    ' (suite 10/10), against a control build without the reset that still reads -7. ANY -7
     ' here means the fix is incomplete: a shifter is still being clocked through a burst it
     ' was not armed for.
     '   -D RC_ARM_CAPTURE_R1      prints the R1 byte cmd() last saw after the armed read and
@@ -608,9 +601,9 @@ PRI runTests() | result, handle, handle0, handle1, handle2, bytesRead, bytesRead
     utils.evaluateSubValue(result, @"armed: short clock fails the CRC on every attempt, the read returns E_CRC_ERROR", sd.E_CRC_ERROR)
 
 #ifdef RC_ARM_REMOUNT
-    ' THE REMOUNT ARM (crossing 56): an unmount and mount between the misaligned read and
-    ' the recovery read. Before task 209 this was the only thing that cleared the slip,
-    ' because initSPIPins reset MOSI. With the fix it should change nothing: the armed read
+    ' THE REMOUNT ARM: an unmount and mount between the misaligned read and
+    ' the recovery read. Without the MOSI reset this was the only thing that cleared the
+    ' slip, because initSPIPins resets MOSI. With it, it should change nothing: the armed read
     ' is -4, the unmount and mount are 0, and the recovery read is 0, as on every other arm.
     result := sd.unmount()
     debug("  RC_ARM_REMOUNT unmount after the misaligned read: ", sdec_(result))
@@ -619,8 +612,8 @@ PRI runTests() | result, handle, handle0, handle1, handle2, bytesRead, bytesRead
 #endif
 
     ' LIMB 3 -- the FALSIFICATION. Nothing about a misaligned burst should stop the NEXT
-    ' read from succeeding. Measured -7 from 2026-09-22 until task 209 found the cause in
-    ' MOSI's shifter; a -7 here now says a shifter is still being clocked through a burst.
+    ' read from succeeding. A -7 here says a shifter (MOSI's) is still being clocked
+    ' through a burst.
     result := sd.readSectorRaw(RAW_PROBE_SECTOR, @readBuffer)
 #ifdef RC_ARM_CAPTURE_R1
     cmdR1, cmdR1Op := sd.getCmdLastR1()

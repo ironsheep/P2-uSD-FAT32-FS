@@ -47,7 +47,7 @@ flattened; their line structure is unknown, not one line.
 capacity.
 
 **Where two retained units share one printed label, THE MARK IS PART OF THE LABEL.**
-Stephen, 2026-08-27: *"consider that violet attribution to be part of the label."*
+The violet mark counts as part of the label.
 A printed transcription cannot be unique when two physical cards carry the same
 print, so for those products the label identity is **printed text + mark**, and
 `label + PSN` is a complete card specification with nothing further needed.
@@ -117,7 +117,7 @@ append a disambiguator when the second one is found.
 
 ### lexar-silver-plus-128gb
 - **Printed:** Lexar Silver Plus 128GB
-- **Notes:** Two physical units, `$300E_D3B0` (unmarked, 1st) and `$300E_D10C` (violet, 2nd). Both bound on Stephen's report during the census, **not** on a live PSN read — weaker evidence than the live-bound entries here. Both are stage-4 on high speed, which is a driver-side failure and not a property of this product.
+- **Notes:** Two physical units, `$300E_D3B0` (unmarked, 1st) and `$300E_D10C` (violet, 2nd). Both bound on the tester's report during the census, **not** on a live PSN read — weaker evidence than the live-bound entries here. Both are stage-4 on high speed, which is a driver-side failure and not a property of this product.
 
 ### maxell-ncard-4gb
 - **Printed:** Maxell microSD HC 4GB C2

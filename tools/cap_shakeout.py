@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Decoder shakeout: drive the decoder over REAL captures and judge what it reconstructs.
 
-Task #131. The decoder was certified against SYNTHETIC content -- a generator, not a stored
-file. Synthetic content exercises the GRAMMAR; real captures exercise the ASSUMPTIONS. This is
-the gate between those two, and it runs before the measurement campaigns so that a decoder
+The decoder is certified against SYNTHETIC content -- a generator, not a stored file.
+Synthetic content exercises the GRAMMAR; real captures exercise the ASSUMPTIONS. This is
+the gate between those two, and it runs before the measurements so that a decoder
 which cannot frame a known-good transaction stops the work here instead of contaminating every
 reading built on it.
 
@@ -19,7 +19,7 @@ the disagreement is NOT automatically an instrument bug:
   - Anything that decodes the stamp correctly and STILL disagrees with the driver is a
     DRIVER finding until shown otherwise.
 
-The stamp is also false-negative-only for the fault this campaign exists to detect: a probe
+The stamp is also false-negative-only for the fault this tooling exists to detect: a probe
 that fails to spot an index slip reports clean, never shifted.
 """
 
@@ -31,8 +31,9 @@ SECTOR = 512
 # *** TWO STAMPS, BECAUSE CHANGING THE FIXTURE DOES NOT CHANGE THE CAPTURES ALREADY TAKEN. ***
 # STAMP_V2 is slip-complete: no rotation of 1..511 reproduces it, verified exhaustively.
 # STAMP_V1 (idx & $FF) has PERIOD 256, so a half-sector slip is invisible under it -- the $AA
-# critique one level up. Captures taken before 2026-09-01 carry V1 and are still readable here,
-# but a V1 result carries that blind spot and the report says so rather than implying otherwise.
+# critique one level up. Captures taken with the older fixture carry V1 and are still readable
+# here, but a V1 result carries that blind spot and the report says so rather than implying
+# otherwise.
 STAMP_V2 = bytes((i + (i >> 8)) & 0xFF for i in range(SECTOR))
 STAMP_V1 = bytes(i & 0xFF for i in range(SECTOR))
 
@@ -41,7 +42,7 @@ def stamp_offset(payload):
     """Return (verdict, detail) for a payload against a known-by-construction stamp.
 
     Tries the slip-complete V2 fixture first, then the legacy V1, so captures taken before
-    2026-09-01 still verify -- with their blind spot named in the detail rather than hidden.
+    the V2 fixture still verify -- with their blind spot named in the detail rather than hidden.
     """
     for stamp, label, caveat in ((STAMP_V2, "v2", ""),
                                  (STAMP_V1, "v1", " [v1 fixture: BLIND to a 256-byte slip]")):
@@ -135,9 +136,9 @@ def main(argv):
     # and the CRCs differ BY CONSTRUCTION -- different content, not a transport fault -- and a
     # tool that reports FAIL there manufactures a driver finding out of its own bookkeeping.
     #
-    # The bench hit exactly this on 2026-09-01 and declined to report it, which is the judgement
-    # the gate exists for. It should not have needed the judgement: the rule said "stamp EXACT +
-    # disagreement elsewhere -> DRIVER finding" and silently assumed matched vintages.
+    # A reader hitting this could decline to report it, which is the judgement the gate exists
+    # for. It should not need the judgement: the rule "stamp EXACT + disagreement elsewhere ->
+    # DRIVER finding" silently assumes matched vintages.
     #
     # REFUSED is not PASS and not FAIL. It says the comparison was not performed and why.
     if read_vintage != write_vintage:

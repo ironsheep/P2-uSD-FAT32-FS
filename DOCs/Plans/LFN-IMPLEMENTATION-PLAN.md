@@ -1183,7 +1183,6 @@ Update the `SD_INCLUDE_ALL` expansion to also define `SD_INCLUDE_LFN`:
 ### 14.1 Project Documents
 
 - `DOCs/Reference/FAT32-API-CONCEPTS-REFERENCE.md` — LFN entry structure and assembly algorithm
-- `DOCs/Plans/PUNCH-LIST.md` — outstanding issues list
 - `DOCs/SD-CARD-DRIVER-THEORY.md` — driver theory of operations
 
 ### 14.2 Specifications

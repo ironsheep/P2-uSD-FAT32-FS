@@ -16,7 +16,7 @@
 # future cause of a mismatch produces the same fatal binary.
 #
 # The .map answers this outright, so the assumption is CHECKABLE and this script checks it
-# instead of trusting it. ⛔ IT PARSES THE PNut-TS v1.55.8 FORMAT (2026-09-19). v1.55.8
+# instead of trusting it. ⛔ IT PARSES THE PNut-TS v1.55.8 FORMAT. v1.55.8
 # rewrote the .map: the MEMORY LAYOUT section now opens with an "Images" table, one row per
 # distinct compiled image (Range Size Image Source Instances), so merged copies are ONE row
 # whose Instances cell lists every instance path (e.g. "L,M.L") and a fork is TWO rows. The
@@ -30,14 +30,10 @@
 # and the same with one declaration overriding a constant its DAT uses (must FORK to 2). If
 # the parse cannot see both outcomes, the gate refuses rather than judging the tree.
 #
-# ⭐⭐ THE SCOPE IS COMPUTED, NOT CURATED (2026-09-03). Until this date the targets were a
-# five-entry array carrying its own expiry notice -- "derived by inspection 2026-08-26;
-# re-derive if OBJ blocks change" -- and by the time anyone looked it was wrong in BOTH
-# directions. It had missed `SD_stack_probe.spin2`, created three days later and never
-# added; and it still listed `SD_RT_mount_tests.spin2`, whose second declaration existed
-# only under `-D SD_INCLUDE_STACK_REPORT` and was designed away when `isp_rt_utilities`
-# stopped declaring the driver. One miss and one stale entry in eight days, on a gate whose
-# whole job is to notice a shape changing.
+# ⭐⭐ THE SCOPE IS COMPUTED, NOT CURATED. A hand-curated array of targets goes wrong in
+# BOTH directions: it misses a program created after the list was written, and it keeps
+# listing one whose second declaration was designed away. That is a bad property in a gate
+# whose whole job is to notice a shape changing.
 #
 # `find_singleton_diamonds.py` now derives the roster from the tree's own OBJ graph, and
 # `run_test.sh` already states the principle for its own map audit: *the thing being
@@ -137,9 +133,8 @@ for entry in "${TARGETS[@]}"; do
     map="$d/${b%.spin2}.map"
     if [[ ! -f "$map" ]]; then
         # ⛔ DISTINGUISH "the compiler was never reached" FROM "this root is broken".
-        # On 2026-09-03 this branch reported all five roots as unbuildable and blocked a
-        # regression sweep, when the real cause was `timeout`(1) missing on macOS and the
-        # tree was verifiably clean. A gate must not describe its own inability to run as a
+        # A missing `timeout`(1) on macOS once made this branch report every root as
+        # unbuildable when the tree was verifiably clean. A gate must not describe its own inability to run as a
         # property of what it was inspecting.
         probe="$( ( cd "$d" && $TMO pnut-ts -d --map $flags "$b" ) 2>&1 )"
         prc=$?

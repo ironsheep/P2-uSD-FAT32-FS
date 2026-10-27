@@ -48,8 +48,8 @@ def main():
     # Recorded as a test so the limitation is a KNOWN, ASSERTED property rather than something
     # a future session rediscovers from a confusing result.
     # *** THE BLIND SPOT IS CLOSED, AND THIS IS WHERE THAT IS PROVEN. ***
-    # It was found here on 2026-09-01 and the fixture was changed the same day. These two
-    # cases were the failures; they are now the proof.
+    # A 256-byte slip was invisible under the legacy fixture; these two
+    # cases are the proof that it is now caught.
     verdict, detail, _v = sh.stamp_offset(stamp[256:] + stamp[:256])
     check("a 256-byte slip -- the old blind spot -- is now detected and sized",
           verdict == "SLIPPED" and "by 256 byte" in detail, detail)

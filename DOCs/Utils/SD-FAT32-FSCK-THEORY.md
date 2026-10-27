@@ -34,9 +34,9 @@ Checks and repairs the foundational filesystem structures that must be correct b
   - Structure signature at offset 484: `$61417272` ("rrAa")
   - Trail signature at offset $1FC: `$AA550000`
 - **Backup FSInfo**: Sector 7 must match sector 1 (primary FSInfo).
-- **FAT[0]**: Must contain media type `$0FFFFFF8` (lower 28 bits). Upper 4 bits are preserved.
+- **FAT[0]**: Must contain `$0FFFFF00` plus the BPB media byte in its lower 28 bits — `$0FFFFFF8` for media `$F8`, `$0FFFFFF0` for `$F0`. Upper 4 bits are preserved.
 - **FAT[1]**: Must contain end-of-chain marker `$0FFFFFFF` (lower 28 bits).
-- **FAT[2]**: Must not be free (`$00000000`). This is the root directory cluster. If free, it is set to EOC. This check was added after discovering a critical bug where pass 3 could free the root cluster.
+- **FAT[2]**: Must not be free (`$00000000`). This is the root directory cluster. If free, it is set to EOC.
 
 ### Pass 2: Directory & Chain Validation (Windowed)
 

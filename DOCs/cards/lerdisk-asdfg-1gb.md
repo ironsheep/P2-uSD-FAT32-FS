@@ -280,7 +280,7 @@ Single→multi improvement (64 sectors via CMD18): **64%** speedup (42,677 → 1
 
 ### Notes
 
-- **Second SDSC card characterized** (after Cloudisk; addresses task #3262 / #3263 — needing a comparison data point).
+- **Second SDSC card characterized** (after Cloudisk, which needed a comparison data point).
 - **Drives label/silicon mismatch**: label says "Lerdisk" Class 4, silicon's SD Status reports Class 10, U1. Both can't be true; cheap counterfeit controllers commonly lie about speed class.
 - **Almost-twin of Cloudisk** — same PNM placeholder, same MID, same PRV, sequential MDT, sequential serial. Confirms an *active stream* of counterfeit `"asdfg"` cards in different marketed capacities. Catalog should treat them as a *card class*, not as one-offs.
 - **No format on arrival**: shipped as FAT16. This is normal for the actual capacity (sub-2GB cards typically default to FAT16); not a counterfeit indicator on its own.

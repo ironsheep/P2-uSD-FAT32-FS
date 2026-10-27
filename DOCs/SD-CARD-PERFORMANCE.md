@@ -367,11 +367,10 @@ Multi-sector operations carry 40% combined weight to reflect real embedded workl
   class markings. That is the SD specification's SPI-mode ceiling, and it is
   where the driver clamps.
 
-- **CMD6 High Speed mode DOES work on many cards** — corrected 2026-08-18. This
-  section previously stated that the switch "fails on all tested cards". That was
-  wrong, and it had been wrong for some time: the claim came from an era when the
-  driver's own high-speed verification could not succeed. Of four modern cards
-  retested, **three negotiate high speed and hold it**; only one declines.
+- **CMD6 High Speed mode DOES work on many cards.** A claim that the switch "fails on all
+  tested cards" belongs to an era when the driver's own high-speed verification could not
+  succeed. Of four modern cards tested, **three negotiate high speed and hold it**; only
+  one declines.
 
   What you get, and what it costs:
 
@@ -382,18 +381,17 @@ Multi-sector operations carry 40% combined weight to reflect real embedded workl
   | Single-sector reads | Little or no gain. Card seek latency dominates, and the bus was never the limit |
   | Writes | **Correct, and no confirmed loss.** Every write verified byte-for-byte at high speed across three cards. **All three measured write regressions have since been withdrawn** — see the correction below. Gains vary by card; do not assume writes benefit, but do not expect a penalty either |
 
-  **Correction (2026-08-24): the −52% write regression published here was
-  withdrawn on 2026-08-22 and should not have survived in this table.** It
-  compared a **rested** card on the standard arm against a **worked** card on the
+  **A −52% high-speed write regression is NOT a real effect; treat any such figure as
+  withdrawn.** It arises from comparing a **rested** card on the standard arm against a **worked** card on the
   high-speed arm — two variables moved, and the one that moved most was never
   named. Re-measured with arm order deliberately reversed on a second unit, the
   decay runs **monotonically straight through the arm switch with no step at the
   boundary**, and **high-speed-on-rested is the fastest of the four cells**. The
   effect is cumulative write volume, not the clock, and it is card-side and
-  specific to that family: every repeat-run log on disk was rescanned, and Lexar
-  and SanDisk are flat to ±3%.
+  specific to that family: across the repeat-run logs, Lexar and SanDisk are flat to
+  ±3%.
 
-  The other two regressions are also gone — the PNY figure was withdrawn as card
+  The other two apparent regressions are also gone — the PNY figure was card
   noise, and the third was never confirmed. *** SO THERE IS CURRENTLY NO
   CONFIRMED HIGH-SPEED WRITE LOSS ANYWHERE IN THE TESTED FLEET. *** The method
   rule that came out of it: never compare two arms without stating the card's
@@ -446,9 +444,9 @@ Multi-sector operations carry 40% combined weight to reflect real embedded workl
 
 ## 8. Socket Timing Differences
 
-Two physical sockets on the same P2 Edge bench — the module's onboard microSD
+Two physical sockets on the same P2 Edge setup — the module's onboard microSD
 socket and an external header-wired adapter socket — were characterized against
-each other on 2026-08-17 (13 runs, cards swapped between sockets to separate
+each other (13 runs, cards swapped between sockets to separate
 card effects from socket effects). The numbers below are **out-of-spec stress
 characterization**: the SD specification caps SPI at 25 MHz, and the boundaries
 were found by deliberately driving past it.

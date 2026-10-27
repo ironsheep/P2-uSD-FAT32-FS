@@ -1,8 +1,8 @@
 '' =================================================================
-''   SD Phase Sweep Test (Phase 4 of SPI margin-improvement sprint)
+''   SD Phase Sweep Test
 ''
-''   Walks the diagnostic tuning knobs added by Phase 2 (debugSetSampleMode)
-''   and Phase 3 (debugSetAlignDelayOffset) over a fixed grid at one compile-time
+''   Walks the diagnostic tuning knobs debugSetSampleMode
+''   and debugSetAlignDelayOffset over a fixed grid at one compile-time
 ''   sysclk, exercising both Path A (smart-pin direct via CSD read) and
 ''   Path B (streamer DMA, validated against a slow-path read of the same
 ''   sector). Path B PASS = streamer read matches the known-good slow read
@@ -12,9 +12,8 @@
 ''   Sweep grid: 2 sample modes x 25 align_delay offsets = 50 cells.
 ''   Sample modes: 0 = pre-edge, 1 = on-edge.
 ''   Align-delay offsets: -8 to +16 -- the driver's own accepted range, both ends
-''   (see debugSetAlignDelayOffset). The top was widened on 2026-08-17; the bottom
-''   was widened from -3 on 2026-09-03, because the old low end expressed where the
-''   OPTIMUM was expected to be rather than what a caller can set. See the CON block
+''   (see debugSetAlignDelayOffset). The range is what a caller can set, not where the
+''   OPTIMUM is expected to be. See the CON block
 ''   for why the four lowest offsets are expected to report identically.
 ''
 ''   The test is READ-ONLY. No writes are issued to the card during sweep.
@@ -25,21 +24,21 @@
 ''   offset is the statement that the index is 0 at that offset. That inference
 ''   needs the reference sector to actually change under a rotation, which is
 ''   PROVED on this card before the sweep runs (see certifyIndexClaim), not
-''   assumed. R9 had been answered at ONE offset, off the 2026-09-01 capture;
+''   assumed. A single-offset capture answers it at ONE offset only;
 ''   this is what answers it across the range.
 ''
 ''   Default _CLKFREQ is 250_000_000 to match @macca's failing case.
 ''   Recompile with a different _CLKFREQ to test other sysclks.
 ''
-''   Per Phase 4 section 4.5, output includes margin-summary post-processing
+''   Output includes margin-summary post-processing
 ''   identifying the largest contiguous passing-band per sample mode.
 ''
-''   Author: sprint task #12 (Phase 4 task A)
+''   Author: Iron Sheep Productions, LLC
 ''   Date:   2026-05-04
 '' =================================================================
 
 CON
-' Sysclk selection (added 2026-08-17 for the socket-timing study): default stays
+' Sysclk selection (for socket-timing studies): default stays
 ' 250 MHz (@macca's failing case); -D SYSCLK_350 rebuilds at 350 MHz so the SPI
 ' targets below land on the socket-shmoo grid (35.0 MHz = hp5, 29.17 MHz = hp6).
 #ifdef SYSCLK_350
@@ -49,12 +48,12 @@ CON
 #endif
     _XTLFREQ        = 20_000_000
 
-' SPI speed override (added 2026-08-17): the sweep historically ran at whatever
+' SPI speed override: by default the sweep runs at whatever
 ' speed initCardOnly settled, which cannot reach the region where the Lerdisk
 ' asdfg card corrupts Path B (onset 29.17-35.0 MHz per the socket shmoo). Select
 ' a target with -D SPI_35M / -D SPI_29M / -D SPI_25M; default (no define) keeps
 ' the historical init-settled behavior.
-' -D SPI_43M (added 2026-08-18) targets hp=4 / 43.75 MHz at 350 MHz sysclk -- the
+' -D SPI_43M targets hp=4 / 43.75 MHz at 350 MHz sysclk -- the
 ' FLOOR CELL. Two production guards have to be lifted to measure it at all: the
 ' speed bound (as with the other high arms) and the hp=4 floor-cell rule, which
 ' otherwise collapses every positive offset to the same align value and yields a
@@ -89,13 +88,12 @@ CON
 #endif
     DEBUG_BAUD      = 2_000_000
 
-    ' The sweep range is now the DRIVER'S OWN CLAMP, both ends. debugSetAlignDelayOffset()
+    ' The sweep range is the DRIVER'S OWN CLAMP, both ends. debugSetAlignDelayOffset()
     ' accepts [-8, +16] and silently ignores anything outside it, so any offset a caller can
-    ' actually set is now a cell here. The top was widened 2026-08-17 to reach the passing
-    ' band's upper edge; the bottom was -3 until 2026-09-03, justified by the I/O ring round
-    ' trip being positive, which is a reason the OPTIMUM is not down there -- not a reason the
-    ' range is unreachable. Plan item #133 asks the index question across the shipped clamp,
-    ' and a sweep that stops at -3 answers it across four fifths of one.
+    ' set is a cell here. The I/O ring round trip is positive, which is a reason the OPTIMUM
+    ' is not at the low end -- not a reason the range is unreachable. The index question is
+    ' asked across the whole shipped clamp, since a sweep that stops short answers it for
+    ' only part of one.
     '
     ' *** EXPECT REPEATED CELLS AT THE BOTTOM, AND DO NOT READ THEM AS AN INSTRUMENT FAULT. ***
     ' effectiveAlignDelay() computes hp + offset and then floors the result at 2 (the cog needs
@@ -180,27 +178,26 @@ PUB go() | mode, offset, status
     debug("  initCardOnly OK. hp = ", udec_(sd.debugGetCurrentHp()))
 
 #ifdef SPI_43M_HS
-    ' THE READ BAND AT hp=4, INSIDE VERIFIED HIGH-SPEED MODE (added 2026-08-19).
+    ' THE READ BAND AT hp=4, INSIDE VERIFIED HIGH-SPEED MODE.
     '
     ' Why a separate arm from SPI_43M. That arm reaches 43.75 MHz by SETTING the
     ' clock, which leaves the card in DEFAULT speed mode driven above spec. hp=4
     ' occurs in production only inside high-speed mode, where the card's own
     ' output timing is different by definition -- so the band SPI_43M measures
-    ' does not transfer to the case that actually ships. Round 9c measured that
-    ' band and it was mistakenly read as deciding the production exemption; it
-    ' does not.
+    ' does not transfer to the case that actually ships, and must not be read as
+    ' deciding the production exemption.
     '
     ' No speed change is needed during this sweep, which is what makes it
     ' possible at all: Path B compares the streamer read against
     ' debugReadSectorSlow() at the SAME clock, and the slow path's smart-pin
     ' sampling is hardware-synchronised to SCK and unaffected by align_delay.
-    ' Round 8b measured that byte-by-byte path clean at hp=4, so the reference is
+    ' That byte-by-byte path is measured clean at hp=4, so the reference is
     ' trustworthy here.
-    ' ORDER MATTERS (bench fix 2026-08-19): negotiate FIRST, with the floor rule
+    ' ORDER MATTERS: negotiate FIRST, with the floor rule
     ' still in force, and only then lift it for the sweep. Lifting it first puts
     ' align = hp + 5 at hp=4 on the CMD6 verify read -- which exceeds the whole
-    ' bit period (2*hp = 8 sysclks) and is the exact read that round 8a measured
-    ' breaking. That made attemptHighSpeed() fail verification and return FALSE
+    ' bit period (2*hp = 8 sysclks) and is a read that is measured to break.
+    ' That makes attemptHighSpeed() fail verification and return FALSE
     ' with ERROR() = E_IO_ERROR on a card that negotiates perfectly well.
     if not sd.attemptHighSpeed()
         if sd.error() == 0
@@ -221,10 +218,8 @@ PUB go() | mode, offset, status
     debug(" ")
 
     ' *** CERTIFY THE INDEX CLAIM BEFORE MAKING IT. ***
-    ' Row R9 of the capture pre-registration asks for the burst index in whole bits, and it
-    ' has been answered ONCE -- 0, at the shipped offset, off the clean 2026-09-01 capture.
-    ' Plan item #133 asks it across the whole clamp instead, and this sweep is what answers
-    ' it there: a whole-bit index slip rotates the streamer payload, and a rotated payload
+    ' The burst index is asked in whole bits. It has been answered ONCE -- 0, at the shipped
+    ' offset. This sweep asks it across the whole clamp instead: a whole-bit index slip rotates the streamer payload, and a rotated payload
     ' cannot match debugReadSectorSlow() byte-for-byte, so PATH_B_PASS at an offset IS the
     ' statement that the index is 0 at that offset.
     '
@@ -257,7 +252,7 @@ PUB go() | mode, offset, status
 
     debug(" ")
 
-    ' Section 4.5 margin-summary post-processing
+    ' Margin-summary post-processing
     print_margin_summary()
 
     debug(" ")
@@ -353,10 +348,10 @@ PRI test_path_b() : status | streamer_status, slow_status, idx, mismatches
 
 
 PRI print_margin_summary() | mode, offset, run_start, run_end, run_width, best_start, best_end, best_width, in_run, idx, plateau_count, plateau_starts[OFFSET_COUNT]
-' Section 4.5 margin-summary post-processing.
+' Margin-summary post-processing.
 ' For each sample mode, find the largest contiguous run of passing
-' align_delay_offset values (the "passing band"). Detect section 3 falsification
-' triggers: no band, multiple plateaus, or center far from predicted +5..+7.
+' align_delay_offset values (the "passing band"). Detect the conditions that
+' falsify the margin model: no band, multiple plateaus, or center far from predicted +5..+7.
 
     debug(" ")
     debug("============================================================")
@@ -406,7 +401,7 @@ PRI print_margin_summary() | mode, offset, run_start, run_end, run_width, best_s
             plateau_starts[plateau_count] := run_start
             plateau_count++
 
-        ' Report findings + section 3 falsification triggers
+        ' Report findings + falsification triggers
         if best_width == 0
             debug("    Path B: NO PASSING BAND -- model violation suspected")
             debug("            (no offset in [", sdec_(OFFSET_MIN), "..", sdec_(OFFSET_MAX), "] passed for this mode)")

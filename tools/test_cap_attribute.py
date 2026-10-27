@@ -106,9 +106,9 @@ def main():
     # *** THE SUMMARY MUST STATE THE SCOPE IT ACTUALLY COVERED. ***
     # This block used to print "N passed, 0 failed" and exit 0 whether or not the real
     # capture was there, and the only difference was a SKIP line further up that a reader
-    # scanning the last line never sees. Measured 2026-09-07: 9 passed with the archive, 6
-    # passed without it, "0 failed" and rc=0 both times -- three checks disappeared and the
-    # verdict did not change. That is the defect this project keeps finding: a gate whose
+    # scanning the last line never sees. With the archive, 9 checks run; without it, 6 run,
+    # and "0 failed" and rc=0 are reported both times -- three checks disappear and the
+    # verdict does not change. That is the defect this project keeps finding: a gate whose
     # exit code means less than its name promises.
     #
     # The archive is untracked on purpose (see the .cap retention ruling), so a fresh clone

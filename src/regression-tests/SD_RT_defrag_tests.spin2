@@ -68,13 +68,12 @@ CON
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #endif
 
-' Mailbox handshake self-check. ARMED ON EVERY SUITE THAT HAS A MONITOR COG, 2026-09-04.
+' Mailbox handshake self-check. ARMED ON EVERY SUITE THAT HAS A MONITOR COG.
 ' A caller stranded in WAITATN cannot report its own strandedness -- it is asleep -- and the
 ' suite summary that would report it is exactly the code a wedged suite never reaches. The
-' monitor cog IS still running: on 2026-09-03 it ticked 25 times through a 105 s fatchain
-' hang, reporting a stable depth and an intact guard, and it could say nothing about the
-' mailbox because only two of thirty suites had ever registered the watch. The instrument
-' that would have named the wedge existed, was already wired into that tick, and was mute.
+' monitor cog IS still running during such a hang, reporting a stable depth and an intact
+' guard, and it can say nothing about the mailbox unless the suite registered the watch.
+' With the check armed, the monitor can name the wedge.
 ' SD_INCLUDE_ALL does NOT imply this, for the same reason it does not imply STACK_CHECK: the
 ' stamp is a hub write inside the timed path, and the characterization instruments must not
 ' be measuring it. A regression suite is not a characterization instrument.
@@ -186,7 +185,7 @@ PRI runTests() | status, handle, hndl2, frags, bytesWritten, bytesRead, idx, sec
     ' Mount the card
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
 #ifdef SD_TEST_KNOWN_GOOD
-    debug("* KNOWN-GOOD ARM: v1.7.0 mount() returned ", sdec_(status))     ' crossing 72 failed here without saying why
+    debug("* KNOWN-GOOD ARM: v1.7.0 mount() returned ", sdec_(status))     ' a failure here must say why
 #endif
     ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")
         debug("ERROR: Could not mount SD card!")
@@ -420,24 +419,23 @@ PRI runTests() | status, handle, hndl2, frags, bytesWritten, bytesRead, idx, sec
     ' =========================================================================
     ' TEST GROUP 3: Compaction Does Not Touch Other Files
     ' =========================================================================
-    ' REGRESSION COVERAGE for the round-16 defect (fixed 2026-08-20). The FAT
-    ' free-run scan behind compactFile() never loaded the first FAT sector, so
-    ' every verdict for clusters 2..127 came from whatever the previous FAT
-    ' operation had left in the buffer -- and it reported ALLOCATED clusters as
-    ' FREE, which is the dangerous direction. compactFile() then built its
-    ' contiguous chain straight across a live file's clusters, and freeing the
-    ' old chain later left that file's directory entry pointing at a cluster
-    ' both FATs called free.
+    ' REGRESSION COVERAGE for a stale-buffer hazard. If the FAT free-run scan behind
+    ' compactFile() never loaded the first FAT sector, every verdict for clusters
+    ' 2..127 would come from whatever the previous FAT operation had left in the
+    ' buffer -- and it could report ALLOCATED clusters as FREE, which is the
+    ' dangerous direction. compactFile() would then build its contiguous chain
+    ' straight across a live file's clusters, and freeing the old chain later would
+    ' leave that file's directory entry pointing at a cluster both FATs call free.
     '
-    ' Nothing in this suite caught it. Every suite scored GREEN on cards that
-    ' ended the run damaged; only the closing filesystem audit ever saw it. So
-    ' the invariant is asserted here directly: a file that is not being compacted
-    ' must come through another file's compaction byte-for-byte intact.
+    ' A suite that only checks the compacted file would score GREEN on a card that
+    ' ended the run damaged; only a filesystem audit would see it. So the invariant
+    ' is asserted here directly: a file that is not being compacted must come
+    ' through another file's compaction byte-for-byte intact.
     '
     ' This does NOT reproduce the original stale-buffer condition on demand --
-    ' that needed the allocator to have climbed past cluster 128 first, which is
+    ' that needs the allocator to have climbed past cluster 128 first, which is
     ' allocation history, not something a test can stage. It asserts the property
-    ' the defect violated, which is what a regression test is for.
+    ' the defect violates, which is what a regression test is for.
     utils.startTestGroup(@"Compaction Does Not Touch Other Files")
 
     ' --- Test 10: a bystander file survives another file's compaction ---

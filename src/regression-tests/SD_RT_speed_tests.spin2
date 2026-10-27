@@ -78,13 +78,12 @@ CON
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #endif
 
-' Mailbox handshake self-check. ARMED ON EVERY SUITE THAT HAS A MONITOR COG, 2026-09-04.
+' Mailbox handshake self-check. ARMED ON EVERY SUITE THAT HAS A MONITOR COG.
 ' A caller stranded in WAITATN cannot report its own strandedness -- it is asleep -- and the
 ' suite summary that would report it is exactly the code a wedged suite never reaches. The
-' monitor cog IS still running: on 2026-09-03 it ticked 25 times through a 105 s fatchain
-' hang, reporting a stable depth and an intact guard, and it could say nothing about the
-' mailbox because only two of thirty suites had ever registered the watch. The instrument
-' that would have named the wedge existed, was already wired into that tick, and was mute.
+' monitor cog IS still running during such a hang, reporting a stable depth and an intact
+' guard, and it can say nothing about the mailbox unless the suite registered the watch.
+' With the check armed, the monitor can name the wedge.
 ' SD_INCLUDE_ALL does NOT imply this, for the same reason it does not imply STACK_CHECK: the
 ' stamp is a hub write inside the timed path, and the characterization instruments must not
 ' be measuring it. A regression suite is not a characterization instrument.
@@ -305,20 +304,19 @@ PRI runTests() | result, handle, spiFreq, maxSpeed, hsActive, cmd6Sup, hsCap, hs
       '   FALSE + SUCCESS     -> the card declined; it does not offer the feature
       '   FALSE + error code  -> the query, the switch, or the verification FAILED
       '
-      ' This test asserted FALSE => SUCCESS unconditionally, which models only the
-      ' first two and calls the third a defect. Round 16a found it on the Amazon
-      ' Basics 64GB: that card ADVERTISES CMD6 capability (the preceding test reads
+      ' Asserting FALSE => SUCCESS unconditionally would model only the
+      ' first two and call the third a defect. The Amazon Basics 64GB shows why:
+      ' that card ADVERTISES CMD6 capability (the preceding test reads
       ' hsCap TRUE with no error) but its switch fails -- behaviour its card record
-      ' has documented since characterization. The driver returned FALSE +
-      ' E_IO_ERROR exactly as documented and rolled back cleanly, and the test
-      ' called it a failure.
+      ' documents. The driver returns FALSE + E_IO_ERROR exactly as documented and
+      ' rolls back cleanly, and that is not a failure.
       '
       ' The capability answer already in hand is what disambiguates: a card that
       ' said it CAN and then did not is a failure and must carry an error code; a
       ' card that said it cannot is a clean decline and must not.
       '
-      ' "SAID IT CAN" IS BOTH ANSWERS, NOT JUST THE SECOND (fixed 2026-08-20).
-      ' This used hsCap alone and failed on the Lerdisk counterfeit in round 16b,
+      ' "SAID IT CAN" IS BOTH ANSWERS, NOT JUST THE SECOND.
+      ' Using hsCap alone fails on the Lerdisk counterfeit,
       ' where the two capability queries DISAGREE: checkCMD6Support() reads the SCR
       ' spec version and says SD 1.x (FALSE), while checkHighSpeedCapability() puts
       ' the CMD6 inquiry to the card and gets an affirmative (TRUE). The driver is
@@ -327,7 +325,7 @@ PRI runTests() | result, handle, spiFreq, maxSpeed, hsActive, cmd6Sup, hsCap, hs
       ' an SD 1.x card is a definite, correctly-obtained "no" and the clean-decline
       ' path with ERROR() == SUCCESS is exactly right. checkHighSpeedCapability()'s
       ' own docstring states the precondition -- "Requires CMD6 support - call
-      ' checkCMD6Support() first" -- and the test was the party not honouring it.
+      ' checkCMD6Support() first" -- and the test must honour it.
       ' Mirror the driver's gate: capable means BOTH answers, which is what makes a
       ' later refusal a genuine failure rather than a card that was never eligible.
       utils.setCheckCountPerTest(2)
@@ -363,12 +361,11 @@ PRI runTests() | result, handle, spiFreq, maxSpeed, hsActive, cmd6Sup, hsCap, hs
             printSurveyCoords()                         ' failure only -- green transcript unchanged
         utils.evaluateBool(result, @"data integrity post-HS", true)
     else
-        ' NOT card-specific, and not skippable. This branch was scored as a PASS until
-        ' 2026-08-18, which is why the sticky-CMD6 defect survived two certification
-        ' rounds wearing a green mark: leaving high-speed mode by hand-setting the clock
-        ' stranded the card on high-speed output timing, and every operation after it
-        ' returned E_IO_ERROR. A failure to create the file here IS the failure this
-        ' test exists to catch.
+        ' NOT card-specific, and not skippable. Scoring this branch as a PASS would
+        ' hide the sticky-CMD6 defect behind a green mark: leaving high-speed mode by
+        ' hand-setting the clock strands the card on high-speed output timing, and every
+        ' operation after it returns E_IO_ERROR. A failure to create the file here IS the
+        ' failure this test exists to catch.
         debug("  createFileNew failed after HS: ", sdec_(handle))
         printSurveyCoords()
         utils.evaluateBool(false, @"data integrity post-HS", true)
@@ -456,9 +453,8 @@ PRI runTests() | result, handle, spiFreq, maxSpeed, hsActive, cmd6Sup, hsCap, hs
 
     ' Test: getWriteTimeout() reports the driver's write-busy ceiling.
     ' EVERY CARD CLASS: 1000 ms (WRITE_TIMEOUT_MS), one number rather than two. The
-    ' spec fixes 250 for SDHC; the driver has never used it -- 500 previously, 1000
-    ' since 2026-08-26 -- and the SDSC R2W_FACTOR path, which could reach 30 s, is
-    ' retired. The range asserted below is deliberately loose so it survives that kind
+    ' spec fixes 250 for SDHC; the driver does not use it -- it uses 1000 -- and the
+    ' SDSC R2W_FACTOR path, which could reach 30 s, is retired. The range asserted below is deliberately loose so it survives that kind
     ' of change; the exact value is asserted where it is decided, not here.
     utils.startTest(@"getWriteTimeout() reasonable value")
     writeTimeout := sd.getWriteTimeout()
@@ -468,12 +464,11 @@ PRI runTests() | result, handle, spiFreq, maxSpeed, hsActive, cmd6Sup, hsCap, hs
     ' ======================================================================
     ' TEST GROUP: High-Speed Mode Exits
     ' ======================================================================
-    ' Added 2026-08-18. The CMD6 high-speed switch is STICKY at the card: a host
+    ' The CMD6 high-speed switch is STICKY at the card: a host
     ' that leaves high speed without switching the card back strands the link and
     ' every following operation fails with E_IO_ERROR. There are FOUR ways out of
-    ' high-speed mode, and until this group existed only the three failure paths
-    ' had any coverage at all -- the two exits below are the ones a working card
-    ' actually takes, and both were shipped untested.
+    ' high-speed mode: the three failure paths are covered elsewhere, and the two
+    ' exits below are the ones a working card actually takes.
     utils.startTestGroup(@"High-Speed Mode Exits")
 
     ' Test: setSPISpeed() exits high-speed mode
@@ -516,7 +511,7 @@ PRI runTests() | result, handle, spiFreq, maxSpeed, hsActive, cmd6Sup, hsCap, hs
         utils.evaluateSubBool(handle >= 0, @"file op works after HS unmount", true)
 
     ' ======================================================================
-    ' TX phase-cliff rule -- the hp-aware write pad (added 2026-08-26)
+    ' TX phase-cliff rule -- the hp-aware write pad
     ' ======================================================================
     ' WHY THIS GROUP EXISTS. The write-path streamer's WAITX pad maps to SCK phase
     ' as a SAWTOOTH of period hp, so exactly one residue per hp loses -- and losing

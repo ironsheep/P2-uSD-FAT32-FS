@@ -20,12 +20,11 @@
 # their contents cannot go stale. Re-capture them when a utility's output format
 # changes, not on a schedule.
 #
-# ⭐⭐ CONSISTENCY IS NOT TRUTH (2026-09-03). Until this date the test total was taken
-# FROM the suite README's Grand Total row -- called "the project's authority" -- and every
-# other copy was compared against it. So a number that was uniformly wrong in all five
-# places passed cleanly, which is precisely the failure mode a five-copy count has. The
-# bench measured it on silicon on 2026-09-01: six suites had grown without their row
-# moving, +26 tests, and this script reported green on that same tree.
+# ⭐⭐ CONSISTENCY IS NOT TRUTH. Taking the test total FROM the suite README's Grand Total
+# row and comparing every other copy against it would let a number that is uniformly wrong
+# in all five places pass cleanly, which is precisely the failure mode a five-copy count
+# has: suites can grow without their row moving, and such a check reports green on that
+# same tree.
 #
 # Two checks close that, and both compare the document against something that is not
 # another copy of the document:
@@ -39,11 +38,10 @@
 #     reported as a LOWER BOUND where one is -- the bound is printed rather than smoothed
 #     away, because a bound presented as a total is how this whole class of drift starts.
 #
-# ⛔ NEITHER CHECK EDITS A NUMBER, and the punch-list item that owns them says why: the
-# counts move ONCE, at closeout, from a fully green certification transcript. Two suites
-# are red today, so 19 documented tests are unverified and correcting the visible rows now
-# would manufacture a NEW wrong total with more confidence behind it. These checks exist to
-# make that closeout mechanical, not to pre-empt it.
+# ⛔ NEITHER CHECK EDITS A NUMBER. The counts move ONCE, at release, from a fully green
+# certification transcript. While any suite is red, its documented tests are unverified, and
+# correcting the visible rows now would manufacture a NEW wrong total with more confidence
+# behind it. These checks exist to make that release step mechanical, not to pre-empt it.
 
 set -uo pipefail
 
@@ -95,9 +93,8 @@ report "suites in release.yml" "$SUITES_ON_DISK" "$WORKFLOW_SUITES" ".github/wor
 # Every place the test total is repeated.
 #
 # SCAN SET includes .release/ -- those README variants are what release.yml copies
-# into the shipped bundle, so they are the ones a user actually reads. They were
-# omitted until 2026-08-12 and had drifted to 471/26 while the tracked tree said
-# 574/27.
+# into the shipped bundle, so they are the ones a user actually reads. Leaving them
+# out of the scan lets them drift away from the tracked tree's counts.
 #
 # PATTERN allows intervening words ("471 automated tests"), because requiring
 # "NNN tests" adjacency is what let that drift through a green run of this script.

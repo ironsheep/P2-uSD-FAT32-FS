@@ -311,10 +311,9 @@ def extract(transcript_path, out_dir, repo_root, verbose=True):
     # *** SAY WHERE IT STOPPED, NOT JUST THAT IT DID. ***
     # A truncated block is the signature of a run that HUNG, and the last sequence number
     # emitted localises the stall to a byte offset in the buffer. Reporting only "1 block
-    # opened and never closed" throws that away -- it was a real gap, raised by the bench on
-    # 2026-08-28 against a brief that promised this tool always names a sequence number. On a
-    # mid-stream CRC failure it did; on truncation-at-open it named nothing, which is the one
-    # case where the number is diagnostic rather than merely accurate.
+    # opened and never closed" throws that away. The tool should always name a sequence
+    # number: on a mid-stream CRC failure it does; on truncation-at-open the number is the
+    # one that is diagnostic rather than merely accurate.
     for partial in truncated if verbose else []:
         got = len(partial["lines"])
         if got:

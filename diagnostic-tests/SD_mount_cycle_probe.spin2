@@ -7,32 +7,30 @@
 ''
 '' =================================================================================================
 ''
-''   WHY THIS EXISTS. On 2026-08-31/09-01 SD_RT_mount_tests failed 8 of 9 runs across two power
-''   cycles, and experiment 1b proved it is NOT card state: three cycles from a VERIFIED-CLEAN card
-''   failed 3 for 3, and two of them left the card clean afterwards.
+''   WHY THIS EXISTS. A mount-state-transition stall (observed in SD_RT_mount_tests)
+''   is NOT card state: repeated runs from a VERIFIED-CLEAN card reproduce it, and the card is
+''   still clean afterwards.
 ''
-''   *** EVERY OBSERVED STALL POINT IS A MOUNT-STATE TRANSITION. *** Mapping the stall test numbers
-''   to the suite: #19 and #23 are both unmount() inside the repeated mount/unmount cycle block, and
-''   #39 sits in the RAW-mode block immediately after initCardOnly(). Eight of eight failures are at
-''   unmount or re-init. NOT ONE is in a data-path test -- and in the same sessions multiblock ran
-''   10/10 and fsck/audit ran 7-for-7, both of which mount ONCE.
+''   *** EVERY OBSERVED STALL POINT IS A MOUNT-STATE TRANSITION. *** The stalls sit at unmount()
+''   inside the repeated mount/unmount cycle block, and in the RAW-mode block immediately
+''   after initCardOnly(). NONE is in a data-path test; the suites that mount ONCE,
+''   multiblock and fsck/audit, do not stall.
 ''
-''   The one pass in nine was the FIRST LOAD AFTER A POWER CYCLE, twice over. So the first
-''   initialisation from a true power-on state works and later ones do not.
+''   The one pass was the FIRST LOAD AFTER A POWER CYCLE. So the first initialisation from a
+''   true power-on state works and later ones do not.
 ''
 ''   This probe strips away corruption tests, file I/O and fixtures. Just mount state transitions,
 ''   counted, with progress printed BEFORE each call so a hang is attributable to the operation that
 ''   never returned rather than to the one after it.
 ''
-''   *** IT IS NOT READ-ONLY, AND EARLIER REVISIONS OF THIS HEADER SAID IT WAS. *** Stephen asked
-''   whether media state was known before each run, which is what caught it: do_unmount() calls
-''   updateFSInfo() unconditionally, and that writes the FSInfo sector AND its backup at
-''   vbr_sec + 7. So EVERY CYCLE WRITES TWO SECTORS, ALWAYS THE SAME TWO -- hundreds of write/erase
-''   cycles concentrated on one erase block across this campaign, and the stall is at unmount(),
-''   the only operation here that writes.
+''   *** IT IS NOT READ-ONLY. *** do_unmount() calls updateFSInfo() unconditionally, and that
+''   writes the FSInfo sector AND its backup at vbr_sec + 7. So EVERY CYCLE WRITES TWO SECTORS,
+''   ALWAYS THE SAME TWO -- many write/erase cycles concentrated on one erase block, and the
+''   stall is at unmount(), the only operation here that writes. Know the media state before
+''   each run.
 ''
-''   The instrument was written to avoid SD_RT_mount_tests damaging its own fixture, and reproduced
-''   the same trap one level down. Nothing in the run data would have shown it.
+''   The instrument exists to avoid SD_RT_mount_tests damaging its own fixture; it must not
+''   reproduce the same trap one level down.
 ''
 ''   Usage: ./run_test.sh ../diagnostic-tests/SD_mount_cycle_probe.spin2 -t 180
 ''
@@ -62,11 +60,11 @@ DAT
 
 PUB go() | cycle, status, freeK, t0
 
-'' *** EVERY LINE CARRIES THE P2'S OWN CLOCK, AND THAT IS THE WHOLE POINT OF THIS REVISION. ***
+'' *** EVERY LINE CARRIES THE P2'S OWN CLOCK, AND THAT IS THE WHOLE POINT. ***
 ''
-'' Round 28 caught the stall emitting three characters 98.158 / 98.172 / 98.175 s apart -- regular
-'' to 17 ms. So the chip is EXECUTING, roughly 10^7 times too slowly, and every "whole-chip stall"
-'' verdict in this campaign was inferred from silence.
+'' A stall can emit three characters 98.158 / 98.172 / 98.175 s apart -- regular
+'' to 17 ms. So the chip is EXECUTING, roughly 10^7 times too slowly, and a "whole-chip
+'' stall" verdict inferred from silence would be wrong.
 ''
 '' Two explanations fit and they are opposites:
 ''   SLOW CHIP    -- the system clock collapsed, so the P2's own tick count advances slowly too.
@@ -78,17 +76,16 @@ PUB go() | cycle, status, freeK, t0
 '' spinning in send_command's `repeat until LOCKTRY(api_lock)` would look like, as opposed to one
 '' halted in WAITATN, which emits nothing at all.
 ''
-'' *** The driver never calls clkset or hubset -- verified by source sweep 2026-09-01 -- so a clock
-'' change would have to come from outside the driver, which is itself worth knowing.
+'' *** The driver never calls clkset or hubset, so a clock change would have to come from
+'' outside the driver, which is itself worth knowing.
 
   t0 := getms()
 
   ' *** LAUNCH THE HEARTBEAT BEFORE ANYTHING ELSE. ***
   '
-  ' R29 proved the previous instrument could not answer its own question, and the reason was
-  ' structural rather than bad luck: the per-line stamps print BEFORE a call, so a call that never
-  ' returns leaves nothing to stamp. R28 only produced post-stall characters because the slowdown
-  ' happened to catch a debug MID-EMISSION.
+  ' Per-line stamps alone cannot answer the question, for a structural reason: the stamps
+  ' print BEFORE a call, so a call that never returns leaves nothing to stamp. Post-stall
+  ' characters appear only if the slowdown happens to catch a debug MID-EMISSION.
   '
   ' So something must emit CONTINUOUSLY across the stall window. This cog does, and it touches NO
   ' SD driver state -- it measures the CHIP, not the driver, which is the whole point.
@@ -228,7 +225,7 @@ PUB go() | cycle, status, freeK, t0
             quit
         debug("[", udec_(getms() - t0), "ms] E", udec_(cycle), " ok")
 
-'' PHASE F -- RAW/FILESYSTEM boundary crossings, which is where stall #39 sat.
+'' PHASE F -- RAW/FILESYSTEM boundary transitions, which is where a stall has been seen.
 
     debug(" ")
     debug("PHASE F: RAW/FILESYSTEM crossings x ", udec_(XCYCLES))

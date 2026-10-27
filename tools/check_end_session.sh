@@ -1,7 +1,7 @@
 #!/bin/sh
 # check_end_session.sh -- catch a diagnostic whose END_SESSION is unreachable.
 #
-# WHY THIS EXISTS. Bench session 46 lost a full run to this: a band-report block was
+# WHY THIS EXISTS. A full hardware run can be lost to this: a band-report block was
 # wrapped in "if not isTooth" by a mechanical re-indent, and the closing waitms/
 # END_SESSION were carried INSIDE the conditional. On any periodic result the method
 # returned with no marker and run_test.sh sat until timeout -- and every rung on the
@@ -15,11 +15,10 @@
 # Deeper than that means it is nested inside a conditional or loop and some path returns
 # without it. Not a proof of reachability -- a cheap check for the shape that bit us.
 # *** A GATE THAT FINDS NO FILES HAS NOT PASSED; IT HAS NOT RUN. ***
-# This script was argument-driven only, so `./check_end_session.sh` with no arguments
-# fell straight through the loop and exited 0 having checked nothing -- a permanent
-# false green for any caller that invoked it bare. That is the same defect found in
-# four other gates on 2026-08-26, and it is why this one was invoked by nothing: it
-# could not be used as a standalone gate. It now defaults to finding its own work.
+# An argument-driven-only script run bare as `./check_end_session.sh` would fall
+# straight through the loop and exit 0 having checked nothing -- a permanent
+# false green for any caller that invoked it bare. So with no arguments this script
+# defaults to finding its own work.
 #
 # ROOT is overridable ONLY so this refusal can be falsified from an empty directory --
 # a guard nobody has watched fail is a guard nobody has tested.

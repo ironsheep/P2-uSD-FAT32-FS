@@ -1,24 +1,22 @@
 #!/usr/bin/env python3
 """derive_test_counts.py -- count the regression suite's tests from SOURCE, not from a document.
 
-WHY THIS EXISTS. `check_doc_counts.sh` verified that the five documented copies of the
-test total AGREED WITH EACH OTHER, and took the suite README's Grand Total row as "the
-project's authority". A count that is uniformly wrong in all five places therefore passed
-cleanly -- which is exactly the failure mode a five-copy count has. On 2026-09-01 the
-bench measured the drift on silicon for the first time: six suites had grown without their
-row moving, +26 tests, and this script's predecessor reported green on the same tree.
+WHY THIS EXISTS. A check that verifies the five documented copies of the test total
+AGREE WITH EACH OTHER, taking the suite README's Grand Total row as authority, passes a
+count that is uniformly wrong in all five places -- which is exactly the failure mode a
+five-copy count has: suites can grow without their row moving and the copies still agree.
 
 WHAT IT COUNTS. `utils.startTest(...)` call sites, resolved THROUGH THE CALL GRAPH inside
 each suite file. The call graph is not optional: `SD_RT_mount_tests` has 44 startTest sites
 in runTests() and one more inside `corruptCase()`, which runTests() calls FOUR times. The
-naive site count is 45; the truth is 48, and 48 is what the card tallied.
+naive site count is 45; the truth is 48, and 48 is what the suite tallies on hardware.
 
 EXACT vs LOWER BOUND, and why the distinction is printed rather than smoothed over. A
 startTest reached inside a `repeat` runs an unknown number of times, so its contribution
 cannot be derived statically. Those suites are reported with `>=`. Everything else is
-exact. Measured against the 2026-09-01 bench sweep, every suite WITHOUT a loop matched the
-card exactly (6 of 6 among the drifted ones, including mount's 48); `write_integrity`
-derives 4 and tallies 13, which is the bound doing its job rather than failing.
+exact. Against a hardware sweep, every suite WITHOUT a loop matches the
+tally exactly (including mount's 48); `write_integrity` derives 4 and tallies 13, which is
+the bound doing its job rather than failing.
 
 WHAT IT DOES NOT KNOW. Conditional compilation: a `startTest` inside an `#ifdef` arm is
 counted whether or not that arm is built. No suite currently does this in a way that

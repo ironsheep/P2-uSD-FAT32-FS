@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Where a transaction's time actually goes, named per phase rather than lumped.
 
-Sprint plan section 3, task #134 (B3). R4 already says a read costs about 18x its
-payload -- a bus efficiency near 5.5 % -- but a rate is not an attribution, and
-"a wrong attribution here misdirects every optimisation that follows" is the
-reason that task exists.
+A read costs about 18x its payload -- a bus efficiency near 5.5 % -- but a rate is not
+an attribution, and a wrong attribution here misdirects every optimisation that
+follows. That is why the time is split per phase.
 
 *** THE SPLIT THAT MAKES IT AN ATTRIBUTION AND NOT A TABLE. ***
 
@@ -21,9 +20,9 @@ which kind depends ENTIRELY on where the gap sits:
       except the interpreter itself. This is DRIVER COST, and it is the only part
       any optimisation can touch.
 
-That is the "driver polling $FF versus card holding busy" separation the task asks
-for, and it falls straight out of the framing the decoder already does -- which is
-the whole reason the task said it "needs the DECODER".
+That is the "driver polling $FF versus card holding busy" separation, and it falls
+straight out of the framing the decoder already does -- which is why this needs the
+DECODER.
 
 ⛔ ONE THING THIS DOES NOT SAY. The NUMBER of poll iterations is set by the card:
 the host polls until the card answers. So a poll phase's total cost is

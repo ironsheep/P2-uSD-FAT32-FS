@@ -114,9 +114,8 @@ def strip_negative_limb_branches(text):
     `capB64Alpha BYTE "..."` line in the source. `spin_dat_string()` takes the first
     match, so without this the certifier would parse the DELIBERATELY BROKEN table and
     then cheerfully certify the emitter against it -- a detector steered by the very
-    text it inspects, which is the failure this project already has a name for. Caught
-    on 2026-09-07 the moment the flag was added: 6 checks flipped to failed and the
-    reported alphabet had a 'U' at index 19.
+    text it inspects, which is a failure class to avoid. With the flag present and no
+    stripping, 6 checks flip to failed and the reported alphabet has a 'U' at index 19.
 
     Keeping the `#else` arm rather than dropping the whole block is what makes this a
     fix instead of a workaround: the healthy definition survives no matter which order

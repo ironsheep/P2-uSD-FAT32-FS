@@ -29,12 +29,12 @@ CON
   PROGRESS_MS        = 5_000      ' How often the observer says what the suite cog's stack is doing
 
   ' *** THE OBSERVER DRIVES NO PIN, AND THAT IS A RULE, NOT AN OMISSION. ***
-  ' A heartbeat pin lived here from 2026-09-04 to 2026-09-12, "compiled and off" behind
-  ' `if HEARTBEAT_PIN >= 0` with HEARTBEAT_PIN = -1. pnut-ts v1.55.5 folds a constant `>=`
-  ' as UNSIGNED, so the guard compiled TRUE and the observer ran pinlow(-1) -- a pin field
-  ' covering P32..P63 -- then toggled and floated it. That drove the SD socket's MISO from
-  ' cog 0 during every suite's mount, and it is the whole of the mount regression:
-  ' DOCs/Analysis/MOUNT-ROOT-CAUSE-2026-09-12.md section 13. Cog 0 observes; it touches no pin.
+  ' A heartbeat pin "compiled and off" behind `if HEARTBEAT_PIN >= 0` with
+  ' HEARTBEAT_PIN = -1 is a trap: pnut-ts v1.55.5 folds a constant `>=` as UNSIGNED, so the
+  ' guard compiles TRUE and the observer runs pinlow(-1) -- a pin field covering
+  ' P32..P63 -- then toggles and floats it. That drives the SD socket's MISO from cog 0
+  ' during every suite's mount and breaks mount outright.
+  ' Cog 0 observes; it touches no pin.
 
   ' *** DELIBERATELY LONGER THAN ANY HARNESS BUDGET (they run 90 s to 300 s). ***
   ' This timeout must never be the thing that ends a legitimate run: pre-empting the
@@ -70,12 +70,12 @@ CON
 
 OBJ ' suite-cog stack measurement
 
-  ' Safe to declare here, and that is a recent property rather than an obvious one.
-  ' isp_stack_check held four scratch DAT longs until 2026-08-30 -- one of them the loop
-  ' variable of getStackDepth() -- so two cogs measuring two stacks concurrently clobbered
-  ' each other's index and both came away with a wrong depth, silently. They are method
-  ' locals now and its DAT is read-only literals, so any number of declarations anywhere in
-  ' the tree are equivalent and any cog may call any method at any time.
+  ' Safe to declare here, and that is a property worth stating rather than assuming.
+  ' isp_stack_check keeps its scratch values (including the loop variable of
+  ' getStackDepth()) as method locals, and its DAT is read-only literals, so any number of
+  ' declarations anywhere in the tree are equivalent and any cog may call any method at any
+  ' time. (Scratch values in its DAT would let two cogs measuring two stacks concurrently
+  ' clobber each other's index and both come away with a wrong depth, silently.)
   stk   : "isp_stack_check"
 
 
@@ -86,9 +86,9 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
 ' images de-duplicate, so however many times this object is declared in one program, every
 ' declaration addresses the SAME ledger and the totals line adds up.
 '
-' They were VAR until 2026-08-30, which made "declared exactly once" a rule nobody could
+' As VAR they would make "declared exactly once" a rule nobody could
 ' see and a gate could not check: VAR always forks per instance, so a second declaration
-' anywhere in the tree would have silently split the ledger in two and the harness parses
+' anywhere in the tree would silently split the ledger in two and the harness parses
 ' only ONE totals line. In DAT that failure is not merely detected, it is unconstructable.
 '
 ' *** Anything added here must be genuinely program-global. Per-instance working state
@@ -109,8 +109,8 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
 
   ' THE WATCHED STACK, REMEMBERED SO THE SUITE COG CAN READ ITS OWN DEPTH.
   ' The observer on cog 0 samples every PROGRESS_MS, and its FIRST sample lands 5 s in --
-  ' which for the 2026-09-01 multicog wedge was already after the event, so the run holds
-  ' no reading from before the stack saturated and nothing names WHICH group did it.
+  ' which for a fast wedge is already after the event, so the run would hold
+  ' no reading from before the stack saturated and nothing would name WHICH group did it.
   ' Group boundaries are known only to the suite cog, so the reading has to be taken
   ' there; that cog does not know its own stack, and this is where it finds out.
   ' Program-global by the same argument as the ledger: one suite in flight per binary.
@@ -119,8 +119,8 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
   watchedMailbox    LONG    0            ' Driver's watch block (in-flight triple, worker phase, counter addresses), 0 = not registered
 
   ' *** WEDGE DECLARATION -- state for saying it ONCE. ***
-  ' ROUND 60 produced 120 IDENTICAL mailbox lines across 600 s. The diagnosis was in the
-  ' second tick; the other 119 lines were the same sentence repeated, and a reader has to
+  ' A wedged 600 s run would otherwise produce 120 IDENTICAL mailbox lines. The diagnosis is in
+  ' the second tick; the other 119 lines would be the same sentence repeated, and a reader has to
   ' scroll all of them to be sure nothing changed. These carry the previous reading so the
   ' observer can say "this has not moved for N ticks" once, in one line, and then stay quiet.
   wedgeCog          LONG    -1           ' cog id from the previous tick, -1 = none seen yet
@@ -135,7 +135,7 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
   ' Between ticks cog 0 has nothing to do, so it re-reads the fields the driver ALREADY
   ' publishes and checks rules the protocol itself guarantees; the FIRST violation of each rule
   ' is printed at once, with the whole mailbox, because the run may not live to the next tick.
-  ' Read-only: no driver line, no driver call, no pin. See INSTRUMENT-SELECTION-2026-10-06.md.
+  ' Read-only: no driver line, no driver call, no pin.
   invTripped        LONG    0            ' bit per invariant: set once it has been reported
   invAllowUncalled  LONG    0            ' non-zero: a suite that issues commands outside send_command (async)
   invLastMarks      LONG    0            ' phase marks at the previous consistent sample
@@ -150,8 +150,8 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
   invPinSeen        LONG    0            ' OR of every P15..P14 bit that has left its idle level
   invPinBase        LONG    -1           ' P15..P14 at the first sample -- the adapter's idle levels; -1 = not yet read
 
-  ' *** IMAGE DIFF -- WHO WROTE WHERE (symptom ledger, crossing 69 reading). *** The 350 MHz deaths
-  ' showed this file's own DAT overwritten (watchedMailbox read back as $137) and cog 0 reading
+  ' *** IMAGE DIFF -- WHO WROTE WHERE. *** A failing 350 MHz run can show this file's own DAT
+  ' overwritten (watchedMailbox reading back as $137) and cog 0 reading
   ' call-frame words as its arguments. Neither says WHO wrote. The bytes do: the observer copies
   ' the whole program image to SHADOW_BASE before the suite runs, and at the FIRST trip prints
   ' every run of longs that differs. Offline, the map sorts each run into code (never written --
@@ -160,8 +160,8 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
   shadowLongs       LONG    0            ' longs copied from hub $0 at launch; 0 = no snapshot taken
   shadowDumped      LONG    0            ' non-zero once the diff has been printed
 
-  ' *** A SECOND WITNESS FOR THE FIRST ONE (crossing 70). *** Cog 0 died silently mid-suite -- no trip, so
-  ' no diff -- and only showed as missing totals. Cog 0 bumps obsBeat on every poll; the suite cog looks at
+  ' *** A SECOND WITNESS FOR THE FIRST ONE. *** Cog 0 can die silently mid-suite -- no trip, so
+  ' no diff -- and show only as missing totals. Cog 0 bumps obsBeat on every poll; the suite cog looks at
   ' it from startTest(), and when it has not moved for OBS_DOWN_MS it says whether cog 0 is STOPPED or
   ' running-but-hung, and takes the image diff itself. Once.
   obsBeat           LONG    0            ' cog 0's poll counter
@@ -185,14 +185,14 @@ DAT { card profile cache - populated by cacheCardProfile() }
 
 ' *** THIS OBJECT DECLARES NO DRIVER, AND MUST NOT.
 '
-' Until 2026-08-30 a measurement build (-D SD_INCLUDE_STACK_REPORT) declared
-' micro_sd_fat32_fs here so it could read the worker-stack watermark itself. That single OBJ
-' line put a second path to the driver into all 28 driver-bearing suites -- a diamond -- and
-' put a driver into SD_RT_fifo_tests, which has no worker cog and wants none. It also
-' exposed a pnut-ts object-cache defect that emitted a grandchild object's CODE while
-' dropping its DEBUG data, producing a binary a clean compile never produces.
+' Declaring micro_sd_fat32_fs here (to read the worker-stack watermark itself in a
+' -D SD_INCLUDE_STACK_REPORT measurement build) would put a second path to the driver into
+' every driver-bearing suite -- a diamond -- and put a driver into SD_RT_fifo_tests, which
+' has no worker cog and wants none. It would also expose a pnut-ts object-cache defect that
+' emits a grandchild object's CODE while dropping its DEBUG data, producing a binary a
+' clean compile never produces.
 '
-' The watermark now arrives as VALUES, passed in by the suite -- which already has the
+' The watermark arrives as VALUES, passed in by the suite -- which already has the
 ' driver -- exactly as cacheCardProfile() has always taken its readings. See
 ' ShowTestEndCounts().
 
@@ -249,20 +249,18 @@ PUB showSubTestResults() | passScaled, failScaled, total, executed
         passScaled := passCountSub / subTestPer
         failScaled := total - passScaled
         ' *** exec= AND decl= ARE PRINTED ON EVERY PASS, NOT ONLY ON THE SHORTFALL. ***
-        ' Added 2026-09-03 after the bench hit central section 4.4 on this very line: the
-        ' same binary, the same card, two back-to-back runs whose logs differed in EXACTLY
-        ' ONE test -- one printed "count=1, Pass: 1" and the other "SUB-CHECK SHORTFALL: 31
-        ' executed, 2 declared", on a test whose source contains exactly two sub-checks and
-        ' no loop. The container could not reconcile it either: every writer of these two
-        ' counters was enumerated and none of them explains 31.
+        ' Two back-to-back runs of the same binary on the same card can differ in
+        ' EXACTLY ONE test -- one printing "count=1, Pass: 1" and the other
+        ' "SUB-CHECK SHORTFALL: 31 executed, 2 declared", on a test whose source contains
+        ' exactly two sub-checks and no loop. Printing both operands makes such a case
+        ' diagnosable from the artifact.
         '
-        ' *** THE POINT IS NOT THAT count= WAS WRONG. It is that a PASSING record printed a
-        ' quotient and threw away both operands, so a reader could not tell a healthy 2-of-2
-        ' from an unhealthy 4-of-2 -- both render as count=2 and both score pass. The
-        ' shortfall detector only ever catches a NON-MULTIPLE; a wrong-but-even count was
-        ' invisible by construction. Every earlier result in this campaign that rested on
-        ' "count=N, Pass: N" and printed no raw values is weakened by exactly that gap,
-        ' RUN A's multi-block floor proof among them.
+        ' *** THE POINT IS NOT THAT count= IS WRONG. It is that a PASSING record that printed a
+        ' quotient and threw away both operands would leave a reader unable to tell a healthy
+        ' 2-of-2 from an unhealthy 4-of-2 -- both render as count=2 and both score pass. The
+        ' shortfall detector only ever catches a NON-MULTIPLE; a wrong-but-even count would
+        ' be invisible by construction. A result that rests on "count=N, Pass: N" with no
+        ' raw values is weakened by exactly that gap.
         '
         ' An assertion whose evidence is a quotient is an assertion you have to trust. This
         ' costs one short line per test and makes the next occurrence diagnosable from the
@@ -320,10 +318,9 @@ PUB ShowTestEndCounts(stackDepth, stackSizeLongs) | pMsg
     ' the totals line this method just printed, which is the ONLY line run_regression.sh
     ' parses for a suite's score.
     '
-    ' That failure is silent and it lies in BOTH directions. Observed 2026-08-07 in one
-    ' sweep: SD_RT_speed_tests passed 15/0 but its totals line was cut to "* 15 " and the
-    ' suite was scored 0 pass / 0 fail; SD_RT_subdir_ops_tests had REAL failures cut to
-    ' "-> FA" and was likewise scored 0/0, hiding them. A truncated pass and a truncated
+    ' That failure is silent and it lies in BOTH directions. A suite that passed 15/0 can
+    ' have its totals line cut to "* 15 " and be scored 0 pass / 0 fail; REAL failures cut
+    ' to "-> FA" are likewise scored 0/0, hiding them. A truncated pass and a truncated
     ' failure are indistinguishable downstream.
     '
     ' 500 ms at 2 Mbaud is far more than the buffered text needs, and it is paid once per
@@ -894,10 +891,10 @@ PUB prepWatchedStack(pStack, nStackLongs)
   ' *** SAY NOTHING UNTIL THE LOADER HAS FINISHED. *** This runs before any suite's first
   ' debug output, which is why it is here and not in each of the thirty go() methods.
   '
-  ' MEASURED BY THE BENCH 2026-09-05, and it escalates with instrumentation rather than
-  ' being a fixed hazard: SD_RT_recovery_tests failed the loader's checksum verification
-  ' 8 of 15 times in one session against 4 of 130 across every prior log, and the rate ran
-  ' 0 of 3, then 1 of 3, then 7 of 9 across three crossings as debug output grew.
+  ' MEASURED, and it escalates with instrumentation rather than being a fixed hazard: a
+  ' suite with heavy early debug output failed the loader's checksum verification
+  ' 8 of 15 times in one session against 4 of 130 in earlier logs, and the rate rose
+  ' (0 of 3, then 1 of 3, then 7 of 9) as debug output grew.
   '
   ' IT IS A RACE, NOT A BAD BINARY. In every failed attempt the program downloaded and RAN
   ' -- cogs init, banner, tests -- and the "checksum verification FAILED (! received)" line
@@ -908,7 +905,7 @@ PUB prepWatchedStack(pStack, nStackLongs)
   '
   ' So the requirement is not "add a delay somewhere" -- it is that a P2 program must not
   ' transmit on the debug channel until the loader's handshake is done. This is that, stated
-  ' once, at the one point every suite passes through before it says anything.
+  ' at the point every suite goes through before it prints anything.
   waitms(LOADER_SETTLE_MS)
 
   stk.prepStackForCheck(pStack, nStackLongs)
@@ -925,7 +922,7 @@ PUB prepWorkerStacks(pStacks, nWorkers, nLongs) | idx, strideBytes
 '' that follows it. The suites that launch workers lay their stacks back to back in one
 '' DAT array; the stride is nLongs + 1 so that every stack owns the guard slot after it,
 '' and a worker that overruns hits its OWN guard before it reaches the next stack, the
-'' buffers, or the launched_cogs table below them (study of 2026-09-22, F27).
+'' buffers, or the launched_cogs table below them.
 ''
 '' Call once, before the first launch. Launch each worker at @stacks[idx * (nLongs + 1)].
 ''
@@ -1076,7 +1073,7 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak 
   takeImageShadow(@started)                             ' everything below this frame: the image, its VAR, cog 0's base
 
   ' A reading BEFORE the first tick. Without it the earliest sample is PROGRESS_MS in,
-  ' and for a suite that saturates its stack early -- which is what 2026-09-01 did -- the
+  ' and for a suite that saturates its stack early, the
   ' whole run holds no reading from before the event. A baseline that is only taken after
   ' the thing you are looking for is not a baseline.
   reportStackTick(0, pStack, nStackLongs)
@@ -1124,8 +1121,8 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak 
   ' A broken guard means the suite wrote past the end of its own stack. Everything it
   ' reported after that point was produced by a cog writing memory it does not own, so it
   ' is a failing test in its own right rather than a footnote under a green run. This is
-  ' the shape of the RUN C ledger corruption -- counters no input to showSubTestResults()
-  ' can produce -- and until now nothing in a sweep could have seen it.
+  ' the shape of a ledger corruption -- counters no input to showSubTestResults()
+  ' can produce -- which nothing else in a sweep would see.
   if NOT stk.isStackGuardIntact(pStack, nStackLongs)
     debug("  SUITE STACK GUARD BROKEN -- the suite cog wrote past the end of its stack")
     startTest(@"suite cog stayed inside its stack")
@@ -1148,11 +1145,10 @@ PRI reportStackWatermark(depth, stackSizeLongs)
 '   stackSizeLongs == 0            -- the caller has no driver at all (SD_RT_fifo_tests).
 '   depth == NO_STACK_INSTRUMENTATION -- there IS a driver, but this build was not compiled
 '                                     with SD_INCLUDE_STACK_CHECK, so nothing measured it.
-' Both emit nothing, because the alternative is a line that ASSERTS something false. The
-' 2026-08-30 sweep printed "n/a of 160 longs (worker never ran)" under 19 suites that had
-' just driven the worker through a full test run -- an absent instrument reported as a
-' finding about the worker. That is this project's own "never report an absent counter as
-' zero", built by the very change that removed a different instance of it.
+' Both emit nothing, because the alternative is a line that ASSERTS something false:
+' printing "n/a of 160 longs (worker never ran)" under suites that had just driven the
+' worker through a full test run would report an absent instrument as a finding about the
+' worker. That is this project's own "never report an absent counter as zero".
 '
 ' Silence is right here: a suite with no worker cog has no watermark, and printing "n/a"
 ' for it would put a line in the transcript that the parser would then take as the run's
@@ -1177,10 +1173,10 @@ PRI reportStackWatermark(depth, stackSizeLongs)
 PRI boolText(value) : pText
 ' Render a Spin2 boolean as a WORD, not as a number.
 '
-' Spin2's TRUE is -1 and udec_() prints it unsigned, so every passing boolean check read
-' "4_294_967_295" in the transcript -- a number that looks like corruption and had to be
-' recognised rather than read. The comparison itself was always correct; only its report
-' was unreadable.
+' Spin2's TRUE is -1 and udec_() prints it unsigned, so a passing boolean check would read
+' "4_294_967_295" in the transcript -- a number that looks like corruption and has to be
+' recognised rather than read. The comparison itself is correct; only its report
+' would be unreadable.
 
     pText := (value <> 0) ? @"TRUE" : @"FALSE"
 
@@ -1189,11 +1185,10 @@ PRI reportStackTick(elapsedMs, pStack, nStackLongs) | depth
 '
 ' *** THIS IS THE ONLY LINE A HUNG SUITE EVER PRINTS. *** The summary below the poll loop
 ' is unreachable for a suite that never sets its done flag, so everything the reader needs
-' in order to tell "died OF its stack" from "died near it" has to be on THIS line. It
-' carried the depth alone until 2026-09-02, which is why both wedged runs of that week
-' recorded a saturated number and no guard reading at all -- and a saturated number was
-' printed as though it were a depth, when a watermark equal to the stack size is a FLOOR
-' and the true depth is unknown and larger.
+' in order to tell "died OF its stack" from "died near it" has to be on THIS line: the
+' guard reading as well as the depth. A saturated number must not be printed as though it
+' were a depth, when a watermark equal to the stack size is a FLOOR and the true depth is
+' unknown and larger.
 '
 ' @param elapsedMs - Milliseconds since the suite cog was launched
 ' @param pStack - Base of the suite cog's stack
@@ -1202,11 +1197,10 @@ PRI reportStackTick(elapsedMs, pStack, nStackLongs) | depth
     depth := stk.getStackDepth(pStack, nStackLongs)
 
     ' clkfreq/clkmode ride on this line so that, when the 98 s per-character drip begins
-    ' (study of 2026-09-22, Q1), the log shows whether those words still read 350_000_000 /
+    ' the log shows whether those words still read 350_000_000 /
     ' the boot mode -- a corrupted clock word is the one candidate that fits every recorded
-    ' property of the drip. (Crossing 48 printed clkfreq=0 on every tick because this line
-    ' read $14/$18, which are not the clock words; the reading was unmeasurable there, not
-    ' clean.)
+    ' property of the drip. (The clock words live at CLKFREQ_HUB_ADDR / CLKMODE_HUB_ADDR;
+    ' reading other hub offsets prints clkfreq=0, which is unmeasurable, not clean.)
     if depth >= nStackLongs
         debug("* SUITE STACK: t=", udec_(elapsedMs / 1000), "s depth=SATURATED at ", udec_(nStackLongs), " (a floor, not a peak) guard=", zstr_(guardText(pStack, nStackLongs)), " clkfreq=", udec_(LONG[CLKFREQ_HUB_ADDR]), " clkmode=", uhex_long_(LONG[CLKMODE_HUB_ADDR]))
     else
@@ -1224,14 +1218,13 @@ PRI reportMailboxTick()
 ' the two mechanisms under test, and this line separates them without stopping anything.
 
     ' *** IT SAYS "NOT ARMED" RATHER THAN SAYING NOTHING. ***
-    ' This returned silently until 2026-09-04, on the reasoning that a build without
-    ' SD_INCLUDE_MAILBOX_CHECK simply never registers and the line stays silent. That
-    ' reasoning spends ABSENCE as evidence, and on 2026-09-03 the bench established that
-    ' absence is not evidence on this rig at all: a three-second, single-cog, read-only
-    ' identify emitted END_SESSION with EVERY ONE of its output lines dropped. So a tick
+    ' Returning silently would reason that a build without SD_INCLUDE_MAILBOX_CHECK simply
+    ' never registers and the line stays silent. That reasoning spends ABSENCE as evidence,
+    ' and absence is not evidence on this rig at all: a three-second, single-cog, read-only
+    ' identify can emit END_SESSION with EVERY ONE of its output lines dropped. So a tick
     ' with no MAILBOX line under it could mean the suite never armed the watch, or could
     ' mean the line was armed, printed, and lost -- and those are opposite readings of a
-    ' hang. The state is now on the line either way.
+    ' hang. The state is on the line either way.
     if watchedMailbox == 0
         debug("  MAILBOX: NOT ARMED -- no SD_INCLUDE_MAILBOX_CHECK, or this suite never registered")
         return
@@ -1245,13 +1238,13 @@ PRI reportMailboxTick()
 
 #ifndef NO_PHASE_INSTRUMENT
 #ifndef OBS_NO_PHASE_LINE
-    ' -D OBS_NO_PHASE_LINE: crossing-51 bisect arm -- the MAILBOX line stays, the WORKER line goes
+    ' -D OBS_NO_PHASE_LINE: the MAILBOX line stays, the WORKER line goes
     reportWorkerPhase()
 #endif
 #endif
 
 #ifndef NO_PHASE_INSTRUMENT
-' -D NO_PHASE_INSTRUMENT (crossing-51 control arm): the driver drops the worker-phase longs
+' -D NO_PHASE_INSTRUMENT (control arm): the driver drops the worker-phase longs
 ' this reads, so the four methods below go with them -- the image is the pre-instrument one.
 PRI reportWorkerPhase() | phase, arg, marks, pRxTimeouts, pRxStallSeq, pArgName
 ' Where the driver's WORKER is, printed as the one line right after the MAILBOX line.
@@ -1271,7 +1264,7 @@ PRI reportWorkerPhase() | phase, arg, marks, pRxTimeouts, pRxStallSeq, pArgName
 ' driver fills their addresses in mailboxWatchPtr(), so 0 means that and nothing else): an
 ' absent counter is not a zero.
 '
-' cog= SPLITS THE FROZEN-MARKS READING IN TWO (task #208). "running" with frozen marks is a
+' cog= SPLITS THE FROZEN-MARKS READING IN TWO. "running" with frozen marks is a
 ' worker executing somewhere no mark is; "STOPPED" is a worker that is no longer executing at
 ' all, and no amount of marking would ever have moved.
 
@@ -1505,7 +1498,7 @@ PRI takeImageShadow(pEnd)
 PRI dumpImageDiff() | idx, runStart, runCount
 ' Print every run of longs that differs from the launch snapshot, once. Each line gives the run's
 ' hub address and length in longs and its first two longs before and after. Most runs are data the
-' suite legitimately wrote; the map tells them apart offline (census-2026-10-05/imagediff.py).
+' suite legitimately wrote; the map tells them apart offline.
 
   if shadowLongs == 0 or shadowDumped
     return
@@ -1543,8 +1536,8 @@ PRI checkObserver() | beat
   dumpImageDiff()
 
 PRI checkForeignPins(tMs) | pins, moved
-' P14/P15 must keep the levels they had when the program started: nothing we wrote addresses them
-' (symptom S20). Their idle levels are set by the adapter, not by us -- crossing 67 measured P15 pulled
+' P14/P15 must keep the levels they had when the program started: nothing we wrote addresses them.
+' Their idle levels are set by the adapter, not by us -- P15 measures pulled
 ' HIGH (its card-power switch is active-low) and P14 low -- so the rule is "moved from the level read at
 ' the first sample", which needs no knowledge of either polarity. Read-only. Reported the first time
 ' either moves and the first time both have moved, each at once, so the line lands beside the test that
@@ -1585,17 +1578,17 @@ PRI declareWedgeIfPinned() | cogNow, cmdNow, seqNow, depthNow
 ' Say ONCE, out loud, that nothing has moved -- rather than leaving it to be inferred from
 ' a hundred identical lines.
 '
-' *** WHY A COUNT AND NOT A CLOCK. *** ROUND 57 saw the sequence PINNED across two ticks and
-' it was NOT a wedge: one driver command (the mount) simply took longer than the 5 s tick,
-' and the suite advanced afterwards. So two identical readings prove nothing, and the
-' pre-registered "pinned = wedge" rule needed exactly that qualification. WEDGE_TICKS is set
+' *** WHY A COUNT AND NOT A CLOCK. *** The sequence can be PINNED across two ticks without
+' being a wedge: one driver command (the mount) can simply take longer than the 5 s tick,
+' and the suite advances afterwards. So two identical readings prove nothing, and the
+' "pinned = wedge" rule needs exactly that qualification. WEDGE_TICKS is set
 ' well past any single command's plausible duration.
 '
 ' *** AND WHY IT DOES NOT STOP THE RUN. *** A suite that legitimately spends minutes inside
 ' one command -- format is the obvious one -- would be killed by an early-out keyed on this,
 ' and a watchdog that ends a healthy run is worse than a long wait. This DECLARES and keeps
-' going; SUITE_TIMEOUT_MS still owns the ending. Answering the bench's ROUND 60 question 3:
-' the watchdog is not what should be shortened, the DIAGNOSIS is.
+' going; SUITE_TIMEOUT_MS still owns the ending. The watchdog is not what should be
+' shortened; the DIAGNOSIS is.
 '
 ' All four fields have to be unchanged. The sequence alone is not enough: a caller can sit on
 ' one command while the suite cog moves through its own work, and depth is what sees that.

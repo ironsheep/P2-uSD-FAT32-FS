@@ -3,7 +3,7 @@
 # check_doc_version.sh — verify the driver's version constant, its printable
 # string, and the newest CHANGELOG heading all say the same thing.
 #
-# WHY THIS GATES. The driver gained a version constant on 2026-08-19 for one
+# WHY THIS GATES. The driver carries a version constant for one
 # reason: every performance figure in the card catalog is a measurement of the
 # driver as much as of the card, and until the driver could name itself, no
 # measurement could name the driver that produced it. Characterization tools now
@@ -19,8 +19,7 @@
 # It never edits anything and never needs hardware. Run it from anywhere.
 #
 # Deliberately bash 3.2 compatible (no associative arrays, no mapfile), unlike
-# the four older audit scripts — see the punch-list item on their bash 4+
-# requirement. macOS ships bash 3.2, and a release gate that cannot run on the
+# the four older audit scripts, which require bash 4+. macOS ships bash 3.2, and a release gate that cannot run on the
 # release machine is not a gate.
 
 set -uo pipefail

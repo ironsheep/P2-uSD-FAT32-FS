@@ -691,7 +691,7 @@ def _bit_string(data):
 
 # The position-stamped fixtures, known by construction, so a reference never has to be a file.
 # v1 (idx & $FF) has PERIOD 256 and is BLIND to a half-sector slip; v2 is slip-complete -- no
-# rotation of 1..511 reproduces it. See DOCs/Plans/PUNCH-LIST.md items (p) and (q).
+# rotation of 1..511 reproduces it.
 STAMPS = {
     "v1": bytes(i & 0xFF for i in range(SECTOR_SIZE)),
     "v2": bytes((i + (i >> 8)) & 0xFF for i in range(SECTOR_SIZE)),
@@ -1211,7 +1211,7 @@ def m_W5(ctx):
         # bit 0 undriven it measures a LATER bit's launch against bit 0's clock, so it comes
         # out negative on a transfer that is provably intact. Printing -206 in the headline
         # beside "as registered" invites a reader to treat the silent limb's arithmetic as the
-        # finding -- the same mislabelling #147 exists to stop being carried across. The
+        # finding. The
         # deciding fact is the payload slip, so that is what the headline carries; the edge
         # number stays in the detail where its caveat travels with it.
         detail["edge_limb_value_samples"] = value
@@ -1321,9 +1321,9 @@ def m_W12(ctx):
 def m_W13(ctx):
     """*** W13'S INTERVAL STRADDLES THE BUSY PERIOD FROM BOTH SIDES. ***
 
-    This row is silent on every capture the campaign has taken, and until 2026-09-04 it was
-    silent without saying why -- which read as an oversight rather than as the structural
-    result it is. The two silences have different causes and both are dead ends for a re-run:
+    This row is silent on every capture of the existing arms, and it says why -- silence
+    without a reason would read as an oversight rather than as the structural result it is.
+    The two silences have different causes and both are dead ends for a re-run:
 
       * a WRITE-armed capture runs out of sample depth before the CS rise, because the card's
         busy period outruns the budget. Every write capture we hold decodes `CS 0..(open)`.
@@ -1394,13 +1394,13 @@ def check_relations(results):
 # ---------------------------------------------------------------------------
 # Two-capture comparison ("--compare")
 #
-# WHY THIS EXISTS: a bench run captures the SAME transaction on TWO driver
+# WHY THIS EXISTS: a run captures the SAME transaction on TWO driver
 # builds and the finding is the DELTA, not either report read alone. This
-# section encodes a pre-registration written on 2026-09-01, VERBATIM and
-# BEFORE any such run happened. It is layered ON TOP OF the
+# section encodes a pre-registration, VERBATIM and written BEFORE any such run
+# happened. It is layered ON TOP OF the
 # 26-row PREREGISTRATION above, never folded into it: editing a registered
-# PreReg entry after its data has been seen is the one thing this project's
-# discipline exists to prevent, and this comparison's own expectations did not
+# PreReg entry after its data has been seen is the one thing the discipline
+# exists to prevent, and this comparison's own expectations did not
 # exist when the 26 single-capture rows were written.
 # ---------------------------------------------------------------------------
 
@@ -1430,7 +1430,7 @@ REQUIRED_HEADER_FIELDS = ("sysclk", "hp", "spihz", "psn", "sector", "arm")
 INFORMATIONAL_HEADER_FIELDS = ("host_tree", "host_tree_clean", "driver",
                                "gates", "fixture", "extracted_utc", "stage",
                                "guard", "capseq", "capver",
-                               # task #179: the source-vs-mirror observer gate's own numbers
+                               # The source-vs-mirror observer gate's own numbers
                                # (SD-CAP-FORMAT.md). Beside "gates" for the same reason: they
                                # describe the INSTRUMENT that took the capture, not the
                                # transaction being compared, so a difference is surfaced but
@@ -1718,12 +1718,12 @@ def capture_inventory(ctx):
     holding neither returns NO_DATA on all twenty-six, which is correct behaviour and
     reads exactly like a broken tool.
 
-    It was taken for one. On 2026-09-03 the bench reported cap_measure as saying "no data"
-    on all 26 rows "while cap_decode reads the file fine" -- and both statements were true.
-    cap_decode's job is to frame what is there; this tool's job is to measure a read or a
-    write, and that capture (armed at busy release, so it opened inside a transaction)
-    contained one unframeable fragment and one CMD13. There was nothing to measure. The
-    silence, not the measurement layer, was the defect.
+    It can be taken for a broken tool: cap_measure saying "no data" on all 26 rows "while
+    cap_decode reads the file fine" -- and both statements are true. cap_decode's job is
+    to frame what is there; this tool's job is to measure a read or a write, and a capture
+    armed at busy release (so it opens inside a transaction) contains one unframeable
+    fragment and one CMD13. There is nothing to measure. The silence, not the
+    measurement layer, would be the defect.
     """
     lines = []
     transactions = ctx.decode.transactions
@@ -1801,7 +1801,7 @@ def _load_reference(name):
 
     W5's and R9's payload limb compares the wire against what the sector SHOULD hold.
     Supply the wrong vintage and the comparison manufactures a slip out of a fixture
-    change -- which is exactly the mistake the shakeout's cross-check hit on 2026-09-01,
+    change -- which is exactly the mistake the shakeout's cross-check guards against,
     one tool over. A file argument invites it; a named stamp cannot be mistyped into a
     plausible-but-wrong 512 bytes.
     """

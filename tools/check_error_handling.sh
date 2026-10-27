@@ -51,16 +51,16 @@
 #   6. A LITERAL CODE SUBSTITUTED WHERE THE REAL ONE IS ALREADY IN HAND -- rules 1 and 5
 #      both watch CALL SITES, and that is where they stop. Once a branch has captured a
 #      status (`if (wr_status := writeSector(..)) < 0`), the code is IN A VARIABLE, and
-#      nothing was watching what the branch then reported. On 2026-09-03 the bench found
-#      two live defects of exactly that shape, in a driver that had passed rules 1-5 clean:
+#      nothing was watching what the branch then reported. Two live defects of exactly
+#      that shape passed rules 1-5 clean:
 #
 #          if (wr_status := flushHandleBuffer(handle)) < 0
 #              bytes_written := wr_status          ' the real code, correctly surfaced
 #              setHandleError(handle, E_IO_ERROR)  ' ...and a DIFFERENT one, one line later
 #
-#      That shipped `writeHandle()` returning -5 while `handleError()` said -7 for the SAME
-#      call, and `lastFlushError()` disagreeing with `closeFileHandle()` about one flush.
-#      Punch (w) could not see them: they are plain ASSIGNMENTS, not call sites, and one of
+#      That shape lets `writeHandle()` return -5 while `handleError()` says -7 for the SAME
+#      call, and `lastFlushError()` disagree with `closeFileHandle()` about one flush.
+#      Rules 1-5 cannot see it: these are plain ASSIGNMENTS, not call sites, and one of
 #      them carried a long comment correctly defending its inline placement while assigning
 #      the wrong constant.
 #
@@ -70,10 +70,8 @@
 #      `' code intentionally substituted: <reason>` where the branch genuinely reports a
 #      DIFFERENT condition from the one the call reported.
 #
-#      MEASURED BEFORE BEING ADOPTED: 2 findings on the pre-fix tree -- exactly the two real
-#      defects -- and 0 on the fixed one, across 13_578 lines. Precision 2 of 2, no false
-#      positives. A rule that fires only where the defect is is worth more than a broader
-#      one nobody trusts.
+#      A rule that fires only where the defect is is worth more than a broader one nobody
+#      trusts.
 #
 #   4. BOOLEAN XOR STATUS CODE — the governing convention for the driver (plan §14.4)
 #      is that a method returns EITHER a boolean OR a status code, never both, with
@@ -86,21 +84,19 @@
 #      and an error code (or tests that same variable for negativity, which proves it
 #      can hold one).
 #
-# WHAT IT DOES NOT CHECK, and why. This paragraph used to say `clearCluster()` and
-# `readNextSector()` have no return value at all, so there was nothing to grep -- they
-# were C3 in the audit -- and it ended "once they have one, add them to WATCHED below".
-# BOTH HAVE ONE NOW, and only clearCluster was ever added. readNextSector carried a
-# status for weeks while no list named it, so its two call sites flattened it
-# unobserved; they were found by hand on 2026-09-03, not by this gate. It is in
-# PROPAGATE from that date. THE LESSON IS THE LIST, NOT THE FUNCTION: a note that says
-# "add it later" is not a mechanism, and this file is where the omission hides.
+# WHAT IT DOES NOT CHECK, and why. A method with no return value has nothing to grep, so
+# it is not watched; once a method such as `clearCluster()` or `readNextSector()` carries a
+# status it must be added to the lists below. A status that no list names is flattened
+# unobserved at its call sites. `readNextSector` is in PROPAGATE for that reason. THE
+# LESSON IS THE LIST, NOT THE FUNCTION: a note that says "add it later" is not a
+# mechanism, and this file is where the omission hides.
 #
 # Advisory exit code (always 0), matching check_doc_counts.sh and check_doc_claims.sh,
 # so it can sit in a release checklist without failing the build. It never edits
 # anything and never needs hardware. Run it from tools/.
 
 # PORTABILITY: bash 3.2 (macOS system bash) has no `mapfile`/`readarray` and no
-# `${var,,}` case expansion. The bench runs these on macOS, so both are avoided
+# `${var,,}` case expansion. These run on macOS, so both are avoided
 # here deliberately -- a gate that cannot run in the environment that needs it is
 # not a gate. Do not "simplify" the read loops back to mapfile.
 
@@ -117,8 +113,8 @@ WATCHED='writeSector|readSector|allocateCluster|searchDirectory'
 
 # Rule 5's list. DELIBERATELY WIDER THAN $WATCHED, and it includes the multi-block
 # siblings: writeSector and writeSectors are different functions, `writeSector\(` cannot
-# match `writeSectors(`, and on 2026-09-02 the multi-block path was found missing a guard
-# the single-block path had carried for five days. Where an API has a batched sibling,
+# match `writeSectors(`, so a multi-block path can lack a guard
+# the single-block path carries. Where an API has a batched sibling,
 # both belong in every list that names either.
 PROPAGATE='writeSector|writeSectors|readSector|readSectors|allocateCluster|freeClusterChain|clearCluster|flushHandleBuffer|readNextSector'
 

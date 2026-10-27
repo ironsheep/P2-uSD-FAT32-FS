@@ -22,12 +22,12 @@ DAT { read-only literals ONLY -- this object deliberately holds NO mutable state
 ' remembered between calls, so any number of declarations of this object in one
 ' program are equivalent, and any cog may call any method at any time.
 '
-' It was not always so. Until 2026-08-30 the scratch values below lived in DAT --
-' including nStkChkIdx, which was the LOOP VARIABLE of getStackDepth(). Object images
-' de-duplicate, so every declaration shared one DAT region and two cogs scanning two
-' different stacks concurrently would clobber each other's loop index and both come
-' away with a wrong depth, silently. In a stack-measuring instrument that is the worst
-' possible defect: it does not fail, it lies. They are method locals now. Keep them so.
+' Scratch values must therefore be method locals, never DAT. Object images
+' de-duplicate, so every declaration shares one DAT region, and a loop variable held in
+' DAT would let two cogs scanning two different stacks concurrently clobber each other's
+' loop index and both come away with a wrong depth, silently. In a stack-measuring
+' instrument that is the worst possible defect: it does not fail, it lies. Keep them
+' method locals.
     rsltPass        BYTE    "pass",0
     rsltFail        BYTE    "FAIL",0
 
@@ -46,8 +46,8 @@ PUB prepStackForCheck(pStack, nStackLongCt) | pEndStackMark
 '' *** DO NOT LET THAT SENTINEL SHARE AN ADDRESS WITH ANY OTHER GUARD. *** A consumer
 '' that also keeps a byte-fill guard (see initByteGuard below) must place a spacer long
 '' between the two, because the two detectors demand DIFFERENT VALUES AT THE SAME ADDRESS
-'' ($addee5e5 vs the fill byte) and only the last writer wins. micro_sd_fat32_fs learned
-'' this the hard way: its own guard lost every time, checkStackGuard() became a stuck-at-FAIL
+'' ($addee5e5 vs the fill byte) and only the last writer wins. In micro_sd_fat32_fs a shared
+'' address made its own guard lose every time, so checkStackGuard() became a stuck-at-FAIL
 '' detector, and once that check was escalated to the caller every single command returned
 '' E_STACK_OVERFLOW (-26) on a stack that had not overflowed. See the DAT comment at
 '' micro_sd_fat32_fs.spin2 'WORKER COG STACK' for the full account.
@@ -63,9 +63,9 @@ PUB isStackGuardIntact(pStack, nStackLongCt) : bIntact
 '' @returns bIntact - TRUE if the guard long still holds DO_NOT_WRITE_MARK
 ''
 '' This is the predicate form of checkStack(). It emits nothing and halts nothing, so a
-'' TEST can detect an overflow, score it as a failure, and carry on. Added 2026-08-30
-'' because checkStack() only offered the halting form, and five separate consumers had
-'' each hand-rolled this comparison rather than halt their own run.
+'' TEST can detect an overflow, score it as a failure, and carry on. It exists because
+'' checkStack() only offers the halting form, and consumers would otherwise each hand-roll
+'' this comparison rather than halt their own run.
     bIntact := (LONG[pStack][nStackLongCt] == DO_NOT_WRITE_MARK)
 
 PUB checkStack(pStack, nStackLongCt)
@@ -80,15 +80,13 @@ PUB getStackDepth(pStack, nStackLongCt) : depth | idx
 '' Return number of stack longs used (high-water mark).
 '' Scans DOWNWARD from the top and stops at the deepest long that is no longer a sentinel.
 ''
-'' *** THE DIRECTION IS THE WHOLE MEASUREMENT, AND IT WAS WRONG UNTIL 2026-09-09. ***
+'' *** THE DIRECTION IS THE WHOLE MEASUREMENT. ***
 '' A Spin2 stack grows FORWARD, so the deepest long ever touched is the high-water mark.
-'' This scanned UPWARD from index 0 and stopped at the FIRST sentinel, which equals the
+'' A scan UPWARD from index 0 that stops at the FIRST sentinel equals the
 '' high-water mark ONLY if the used region is perfectly contiguous. Any hole -- a frame
-'' that reserves longs it never writes -- stopped the old scan early and UNDER-REPORTED,
+'' that reserves longs it never writes -- stops an upward scan early and UNDER-REPORTS,
 '' silently, as a plausible number. Scanning downward is never worse: with no holes the
 '' two agree exactly, and with holes only this one is right.
-'' Found by the 2026-09-08 comment audit: this object and SD_bus_capture's stackHighWater()
-'' scanned in OPPOSITE directions, and that one's comment already argued this case.
 ''
 '' @param pStack - Pointer to stack buffer (previously prepared with prepStackForCheck)
 '' @param nStackLongCt - Size of stack in longs
@@ -134,9 +132,8 @@ PUB firstCorruptOffset(pGuard, nGuardBytes, guardByte) : offset
 '' @returns offset - 0..nGuardBytes-1 of the first corrupted byte, or -1 when the guard is whole
 ''
 '' Returning the OFFSET rather than a bool lets each consumer keep its own message wording
-'' while sharing one scan. Added 2026-08-30: this loop existed in four places (the driver's
-'' checkStackGuard, isp_rt_utilities' checkGuard, SD_stack_guard_collision_probe's
-'' allGuardBytesAre, SD_bus_capture's guardIntact), identically, four times.
+'' while sharing one scan (consumers include the driver's checkStackGuard and
+'' isp_rt_utilities' checkGuard).
     repeat offset from 0 to nGuardBytes - 1
         if BYTE[pGuard][offset] <> guardByte
             return offset

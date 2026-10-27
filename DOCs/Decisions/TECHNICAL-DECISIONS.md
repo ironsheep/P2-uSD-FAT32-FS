@@ -380,8 +380,6 @@ After establishing baseline benchmarks (see `DOCs/Reference/BENCHMARK-RESULTS.md
 - Task 1.6: Integration with initCard()
 - Task 1.7: Regression testing
 
-See `DOCs/Plans/PHASE1-SMARTPIN-SPI.md` for full implementation plan.
-
 ---
 
 ## TD-003: Streamer Not Applicable for SPI (SUPERSEDED)
@@ -759,8 +757,6 @@ At 25 MHz SPI, 640 bytes = ~200µs saved per 64-sector operation.
 readSectors(start, count, p_buffer)   ' CMD18 + CMD12
 writeSectors(start, count, p_buffer)  ' CMD25 + $FD stop token
 ```
-
-See `DOCs/Plans/PHASE1-SMARTPIN-SPI.md` Tasks 1.8-1.10 for detailed implementation.
 
 ---
 

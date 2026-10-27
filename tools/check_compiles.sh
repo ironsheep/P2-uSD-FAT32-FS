@@ -27,12 +27,11 @@ echo "compiler: $(pnut-ts --version 2>&1 | head -1)"
 echo ""
 
 pass=0; fail=0; failed=""; stale_retries=0
-# COVERAGE NOTE, 2026-08-27 (task #124's Tier 2 audit). This glob used to stop at
-# EXAMPLES, so the six SHIPPING top-level programs in src/UTILS -- SD_card_identify,
-# SD_card_characterize, SD_performance_benchmark, SD_format_card, SD_FAT32_audit,
-# SD_FAT32_fsck -- and SD_demo_shell were compiled by NOTHING. A tree-wide rename
-# pass renamed signatures inside all seven and the matrix still reported green,
-# which is the exact hole the header above says this script exists to close.
+# COVERAGE: the glob must reach the SHIPPING top-level programs in src/UTILS --
+# SD_card_identify, SD_card_characterize, SD_performance_benchmark, SD_format_card,
+# SD_FAT32_audit, SD_FAT32_fsck -- and SD_demo_shell as well as EXAMPLES. A glob that
+# stops at EXAMPLES compiles none of them, so a tree-wide rename can leave all seven
+# broken while the matrix still reports green, which is the hole this script exists to close.
 # Every file in src/UTILS and src/DEMO compiles standalone, so both directories are
 # globbed whole rather than by a top-level-program list that would drift.
 for f in "$ROOT"/diagnostic-tests/*.spin2 \
@@ -45,8 +44,8 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
     # `pnut-ts -i` writes <name>__pre.spin2 beside the source and normally removes it, but
     # a run that is interrupted or killed leaves it on disk -- check_debug_cap.sh generates
     # one per vehicle it measures. These globs then pick it up as if it were a source, and
-    # it does not compile standalone: on 2026-08-30 a stray SD_bus_capture__pre.spin2
-    # reported FAIL from this gate with no source defect anywhere.
+    # it does not compile standalone: a stray SD_bus_capture__pre.spin2 reports FAIL
+    # from this gate with no source defect anywhere.
     #
     # A gate that invents a failure is worse than one that misses a real one, because the
     # false one costs an investigation. They are gitignored, so `git status` shows nothing
@@ -60,7 +59,7 @@ for f in "$ROOT"/diagnostic-tests/*.spin2 \
             "$b" 2>&1)"
     rc=$?
     # ⛔ 127 is NOT a compile failure -- see lib_timeout.sh. Counting it as one is how this
-    # gate reported 105 FAIL at the bench while reporting 105 pass in the container.
+    # gate report every file as FAIL on macOS while reporting all pass on Linux.
     if tmo_refuse_if_uninvokable "$rc" "$out" "pnut-ts"; then exit 2; fi
 
     # *** A STALE CACHE IS NOT A COMPILE FAILURE, AND IT COSTS TWENTY MINUTES TO SAY SO. ***

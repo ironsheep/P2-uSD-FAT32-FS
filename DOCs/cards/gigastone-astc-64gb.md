@@ -32,8 +32,7 @@ Class 10, U3, V30, SPI 25 MHz  [formatted by P2FMTER]
 ```
 
 Runs of `SD_card_identify` before 2026-08-09 print this card as **"Unknown ASTC"**
-rather than "Gigastone ASTC" - see
-`tools/logs/SD_card_identify_260807-155417.log`. That was a gap in the identify
+rather than "Gigastone ASTC". That was a gap in the identify
 utility's manufacturer table, which had no entry for MID `$12` while
 `SD_card_characterize` did. Fixed in the v1.7.0 sprint; older logs still show
 the old wording and are correct as recorded.

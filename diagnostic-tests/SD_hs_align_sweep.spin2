@@ -47,8 +47,8 @@
 ''    offsets at hp=4 in production, so without lifting it every positive offset would behave
 ''    as 0 and the sweep would measure one cell twelve times. Lifting it is what makes the
 ''    range reachable -- and it is also why large positive offsets are EXPECTED to fail: at
-''    hp=4 the whole bit period is 2*hp = 8 sysclks, so an offset of +5 exceeds it. Round 8a
-''    measured exactly that breakage. A failure at +5 is the instrument working.
+''    hp=4 the whole bit period is 2*hp = 8 sysclks, so an offset of +5 exceeds it, and
+''    that breakage is measured. A failure at +5 is the instrument working.
 ''
 '' 2. THE BASELINE READ RUNS AT hp=7, BEFORE THE SWITCH. A large offset can break THAT read
 ''    instead, which surfaces as stage 2 rather than stage 4. *** BUILD WITH -D SD_DBG_HSPEED
@@ -59,18 +59,17 @@
 
 CON
 
-    ' ---- SYSCLK ARMS (bit-centering campaign, 2026-08-25) -------------------------------
+    ' ---- SYSCLK ARMS (bit-centering) -----------------------------------------------------
     ' hp = ceil(sysclk / 50) for a 25 MHz target, so these four sysclks give FOUR DIFFERENT
-    ' hp VALUES AT EXACTLY 25.000 MHz -- a constant-rate row that isolates hp from bit rate
-    ' for the first time. High speed floors at hp=4 everywhere, so 350/250 HS plus 200 std
+    ' hp VALUES AT EXACTLY 25.000 MHz -- a constant-rate row that isolates hp from bit rate.
+    ' High speed floors at hp=4 everywhere, so 350/250 HS plus 200 std
     ' give hp=4 at three different rates: the constant-hp row.
     '
-    '   -D SYSCLK_200   hp=4 @ 25.00 MHz   (and HS is the SAME rung -- see the brief 3.1)
+    '   -D SYSCLK_200   hp=4 @ 25.00 MHz   (and HS is the SAME rung)
     '   -D SYSCLK_250   hp=5 @ 25.00 MHz   (HS -> hp=4 @ 31.25 MHz)
     '   -D SYSCLK_300   hp=6 @ 25.00 MHz   -- hp=6 HAS NEVER BEEN MEASURED
     '   (default)       hp=7 @ 25.00 MHz   (HS -> hp=4 @ 43.75 MHz)
     '
-    ' See DOCs/Plans/BIT-CENTERING-RUN-BRIEF.md section 3.
 #ifdef SYSCLK_200
     _CLKFREQ        = 200_000_000
 #elseifdef SYSCLK_250
@@ -100,15 +99,15 @@ CON
     OFF_MIN         = -8
     OFF_MAX         = 16
 
-    ' ---- STANDARD-SPEED ARM (-D STD_SPEED, added 2026-08-25 after session 40) -----------
-    ' *** THE GRID WAS NOT THE GRID, AND THIS IS THE FIX. ***
-    ' Session 40 ran the sysclk arms and found every cell landed at hp=4: attemptHighSpeed()
-    ' plus the driver's hp floor of 4 means high speed pins hp REGARDLESS of sysclk, so the
-    ' arms moved the RATE and never moved hp. What came back was an accidental constant-hp
+    ' ---- STANDARD-SPEED ARM (-D STD_SPEED) -----------------------------------------------
+    ' *** THE SYSCLK ARMS ALONE DO NOT VARY hp, AND THIS ARM IS THE REMEDY. ***
+    ' Running the sysclk arms lands every cell at hp=4: attemptHighSpeed() plus the
+    ' driver's hp floor of 4 means high speed pins hp REGARDLESS of sysclk, so the
+    ' arms move the RATE and never move hp. What comes back is a constant-hp
     ' row -- 25.00/31.25/37.50/43.75 MHz giving bands [-1..6]/[0..7]/[1..7]/[2..8], moving
-    ' monotonically at one offset per 6.25 MHz. Valuable, but it answers only half of Q2:
-    ' phase tracks BIT RATE, and hp's own contribution is still untested because hp never
-    ' varied.
+    ' monotonically at one offset per 6.25 MHz. Valuable, but it answers only half of the
+    ' question: phase tracks BIT RATE, and hp's own contribution is untested because hp
+    ' never varies.
     '
     ' This arm skips attemptHighSpeed() entirely and sweeps at the DEFAULT rung, where
     ' hp = ceil(sysclk/50) -- so sysclk 200/250/300/350 give hp 4/5/6/7 at EXACTLY
@@ -121,11 +120,11 @@ CON
     ' bare pass would hide that.
     PROBE_SECTOR    = $0000_5A5A
 
-    ' ---- ORDER CONTROLS (added 2026-08-25) ----------------------------------------------
-    ' WHY THESE EXIST. Session 39 reported that offset -8 clears the hp=7 baseline where
+    ' ---- ORDER CONTROLS -----------------------------------------------------------------
+    ' WHY THESE EXIST. Offset -8 has been seen to clear the hp=7 baseline where
     ' -7 does not, on 3 of 3 stage-4 cards, deterministically -- even though
     ' effectiveAlignDelay() computes an IDENTICAL floored delay of 2 for both. A source
-    ' read (micro_sd_fat32_fs.spin2:10035) confirmed the driver has no boundary case:
+    ' read of the driver confirms it has no boundary case:
     ' 7 + (-7) = 0 -> floored to 2, and 7 + (-8) = -1 -> floored to 2. align_delay_offset
     ' is read nowhere else in the driver.
     '
@@ -152,7 +151,7 @@ CON
     ' band the proposed +3 constant is derived from. Band cells are all mid-sweep and so
     ' probably sound, but "probably" is not the standard for a constant with one cell of
     ' margin on each side. REQUIRE FORWARD/REVERSE AGREEMENT CELL FOR CELL BEFORE +3 IS
-    ' TRUSTED. See DOCs/Plans/BIT-CENTERING-RUN-BRIEF.md section 10.1.
+    ' TRUSTED.
 
 #ifdef __SPINTOOLS__
 #define SD_INCLUDE_ALL
@@ -203,7 +202,7 @@ PUB go() | status, offset, bPass, err, hz, hp, nPass, inBand, readStatus, crc0, 
     sd.debugSetAlignFloorRuleEnabled(false)
     debug("  FLOOR-CELL RULE LIFTED for measurement (production keeps it)")
 
-    ' ---- SAMPLE MODE PINNING (bit-centering campaign, 2026-08-25) ----------------------
+    ' ---- SAMPLE MODE PINNING (bit-centering) ---------------------------------------------
     ' *** THE DRIVER CHANGES SAMPLE MODE INSIDE OUR OWN CONSTANT-RATE ROW. ***
     ' pre_edge_threshold defaults to 5, and auto mode picks PRE-edge when hp <= threshold.
     ' So across the sysclk arms: hp=4 and hp=5 run PRE-edge, hp=6 and hp=7 run ON-edge --
@@ -214,7 +213,7 @@ PUB go() | status, offset, bPass, err, hz, hp, nPass, inBand, readStatus, crc0, 
     '
     ' So every arm pins the mode EXPLICITLY, and the row is run twice -- once each way.
     ' The difference between the two passes IS the sample-mode contribution, at every hp,
-    ' at constant rate. That also gives the section 5 hypothesis four hp values of
+    ' at constant rate. That also gives the sample-mode hypothesis four hp values of
     ' evidence instead of one.
     '
     '   -D PIN_PREEDGE   force pre-edge  (%0_00111)
@@ -338,11 +337,10 @@ PUB go() | status, offset, bPass, err, hz, hp, nPass, inBand, readStatus, crc0, 
         ' ------------------------------------------------------------------------------
         ' NEVER REPORT A BAND AS MEASURED WHEN ITS EDGES ARE SWEEP LIMITS.
         '
-        ' The brief's section 6 made this rule for SD_tx_phase_shmoo after session 39
-        ' printed a "band centre" that was the centre of the sweep RANGE. Session 41 then
-        ' found THIS tool with the same defect: the constant-rate row passed all 25
-        ' offsets on every card at every hp, and it duly reported "band [-8..16]" as
-        ' though both edges had been found. They had not. They are OFF_MIN and OFF_MAX.
+        ' This rule applies to SD_tx_phase_shmoo too: printing a "band centre" that is the
+        ' centre of the sweep RANGE is a defect. When the constant-rate row passes all 25
+        ' offsets on every card at every hp, reporting "band [-8..16]" would imply that
+        ' both edges had been found. They have not. They are OFF_MIN and OFF_MAX.
         '
         ' A rule applied to one instrument and not its sibling is not a rule yet.
         ' ------------------------------------------------------------------------------
@@ -361,7 +359,7 @@ PUB go() | status, offset, bPass, err, hz, hp, nPass, inBand, readStatus, crc0, 
         ' ------------------------------------------------------------------------------
         ' THE BAND IN NANOSECONDS -- the unit the phenomenon may actually live in.
         '
-        ' Converting session 40's four rates to ns showed the stage-4 band's LOWER edge
+        ' Converting the four constant-hp rates to ns shows the stage-4 band's LOWER edge
         ' sitting at 15.0 / 16.0 / 16.7 / 17.1 ns across sysclk 200..350 -- essentially
         ' constant -- while the same edge in SYSCLKS ran 3, 4, 5, 6, a 100% spread. A
         ' quantity that is constant in TIME and variable in SYSCLKS is a propagation

@@ -67,7 +67,7 @@ RUN git config --system user.name 'Stephen M Moraco' \
 # AND THE COPY IS NOT MERELY REDUNDANT, IT IS ARMED. It carries filter.lfs and
 # filter.media at required=true with NEITHER BINARY INSTALLED. That is a hard
 # checkout failure the moment any .gitattributes routes a path through them --
-# not hypothetical: MEASURED LIVE 2026-09-11 in the workspace-root container,
+# not hypothetical: in the workspace-root container it fails with
 # "git-lfs: not found" / "fatal: the remote end hung up unexpectedly" on a
 # tracked path. It also carries an UltraCompare merge/difftool under
 # /Applications and an alias pointing at ~/bin/, neither of which exists here.

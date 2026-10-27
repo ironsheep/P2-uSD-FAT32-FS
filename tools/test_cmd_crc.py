@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """Cross-check the driver's command CRC-7 against the decoder's, with no card.
 
-WHAT THIS IS FOR. Until 2026-08-29 the driver sent CRC_CMD8 = $87 -- the correct
-byte for CMD8 with argument $1AA and for nothing else -- as the CRC byte of every
-command except CMD0. That is legal while CRC checking is off, and no card ever
-complained, so nothing in the tree could see it. It became visible only because
-cap_decode.py verifies CRC-7 independently and reported every real capture as
-crc7_ok=False. This module turns that accident into a standing check.
+WHAT THIS IS FOR. A driver that sends CRC_CMD8 = $87 -- the correct byte for CMD8
+with argument $1AA and for nothing else -- as the CRC byte of every command except
+CMD0 is legal while CRC checking is off, and no card ever complains, so nothing else
+in the tree can see it. cap_decode.py verifies CRC-7 independently and would report
+every real capture as crc7_ok=False. This module makes that a standing check.
 
 THE TWO IMPLEMENTATIONS. cap_synth.crc7_command() is a byte-at-a-time CRC-7
 written in Python against the SD spec and pinned by test_cap_synth.py to six
@@ -293,7 +292,7 @@ CALL_PATTERNS = [
     (re.compile(r"(?<![A-Za-z_])cmd\(\s*(A?CMD\d+)\s*,\s*([^)]*)\)"), 1, 2, "cmd()"),
     (re.compile(r"calcCommandCRC\(\s*(A?CMD\d+)\s*,\s*([^)]*)\)"), 1, 2, "hand-built frame"),
     (re.compile(r"fetchDataRegister\(\s*(A?CMD\d+)\s*,\s*([^,]*),"), 1, 2, "fetchDataRegister()"),
-    # readR3R7() landed 2026-08-31 with the CMD8/CMD58 collapse guard. It is not a
+    # readR3R7() carries the CMD8/CMD58 collapse guard. It is not a
     # frame builder of its own -- it calls cmd(op, arg) with a VARIABLE opcode and
     # so gets its CRC from calcCommandCRC() like everything else -- but it is the
     # only place CMD8 and CMD58 are now named. Without this pattern the inventory
@@ -464,8 +463,8 @@ def main():
     # named here, so adding a fifth without routing it through calcCommandCRC
     # fails this rather than passing unnoticed.
     #
-    # THE FIRST ONE CHANGED SHAPE ON 2026-08-29 AND THE REASON MATTERS. The general
-    # frame builder now TAKES the byte instead of computing it, because
+    # THE FIRST ONE'S SHAPE MATTERS. The general
+    # frame builder TAKES the byte instead of computing it, because
     # probeCommandCrc() has to send a frame whose CRC is wrong on purpose to find
     # out whether the card checks. cmd() is the wrapper that supplies the correct
     # byte for every other caller, and it is checked on its own below -- so the
@@ -552,12 +551,12 @@ def main():
                                        if "cmd_crc_probe :=" in l}))
     grants = [i for i, l in enumerate(probe_body)
               if l.strip() == "card_warning_flags |= CC_CRC_SUPPORTED"]
-    # Every non-comment mention of the bit, ACCOUNTED FOR BY ROLE. This used to be
-    # arithmetic -- "total == grants + 2", the 2 being the CON definition and the
-    # capability mask -- and a hand-counted total certifies only the tree that was
-    # standing when it was typed. The withdrawal arm landed 2026-09-01 and the sum
-    # went wrong while every role in it was correct. Naming the roles says what the
-    # check means, and an unaccounted site now reports itself instead of a number.
+    # Every non-comment mention of the bit, ACCOUNTED FOR BY ROLE. Arithmetic --
+    # "total == grants + 2", the 2 being the CON definition and the capability mask --
+    # would certify only the tree that was standing when it was typed: adding a
+    # withdrawal arm makes the sum go wrong while every role in it is correct. Naming
+    # the roles says what the check means, and an unaccounted site reports itself
+    # instead of a number.
     bit_lines = [l.strip() for l in strip_comments(source).splitlines()
                  if re.search(r"(?<![A-Za-z_])CC_CRC_SUPPORTED(?![A-Za-z0-9_])", l)]
     by_role = {

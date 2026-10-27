@@ -7,7 +7,7 @@
 **This re-cert date:** 2026-05-24
 **Socket:** P2 Edge onboard slot
 **Driver state:** `main` with uncommitted probe-fix WIP
-  (PROBE_SCK_SAMPLES=8, N-sample probe, exact-target SCK pre-backoff; see task #3242)
+  (PROBE_SCK_SAMPLES=8, N-sample probe, exact-target SCK pre-backoff)
 
 > **Why a re-cert sheet:** This card was re-run through the full catalog
 > procedure (identify → characterize → benchmark @ 350 → benchmark @ 250 →
@@ -75,7 +75,7 @@ focuses on performance and driver-behavior deltas.
 
 ## Performance Benchmark — sysclk 350 MHz, SPI 25 MHz
 
-Source log: `tools/logs/SD_performance_benchmark_260524-122252.log`
+Source: `SD_performance_benchmark` run of 2026-05-24, 12:22.
 
 ### Mount
 | Metric | Value |
@@ -124,7 +124,7 @@ Single-vs-multi (64 sectors): **64% improvement** with CMD18 vs 64×CMD17.
 
 ## Performance Benchmark — sysclk 250 MHz, SPI 25 MHz
 
-Source log: `tools/logs/SD_performance_benchmark_260524-132552.log`
+Source: `SD_performance_benchmark` run of 2026-05-24, 13:25.
 
 ### Mount
 | Metric | Value |
@@ -286,11 +286,8 @@ or other recent driver work.
 
 ---
 
-## Source Logs (this re-cert)
+## Runs (this re-cert)
 
-- Identify:      `tools/logs/SD_card_identify_260524-121955.log`
-- Characterize:  `tools/logs/SD_card_characterize_260524-122219.log`
-- Benchmark@350: `tools/logs/SD_performance_benchmark_260524-122252.log`
-- Benchmark@250: `tools/logs/SD_performance_benchmark_260524-132552.log`
-- Regression run: `/tmp/regression_recert_2026-05-24.log`
-  (per-suite logs in `tools/logs/SD_RT_*_260524-*.log`)
+All runs were taken on 2026-05-24: `SD_card_identify` (12:19), `SD_card_characterize`
+(12:22), `SD_performance_benchmark` at 350 MHz (12:22) and at 250 MHz (13:25), and the
+regression suites. The transcripts are not part of the repository.

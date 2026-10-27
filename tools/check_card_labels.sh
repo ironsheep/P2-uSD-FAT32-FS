@@ -31,7 +31,7 @@
 # It gates: a broken reference means a document is pointing at a label that does not
 # exist, and a card whose label cannot be resolved is a card we cannot identify.
 #
-# Deliberately bash 3.2 compatible -- macOS ships 3.2 and this runs at the bench.
+# Deliberately bash 3.2 compatible -- macOS ships 3.2 and this runs on a Mac.
 
 set -uo pipefail
 

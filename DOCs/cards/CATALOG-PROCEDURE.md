@@ -44,7 +44,7 @@ only honest because a full re-sweep is one afternoon — which is only true if e
 card carrying a performance row is still on the shelf.
 
 **Everything else is working stock**, needed elsewhere. Such a card may be measured
-while it is on the bench, but it then goes into service and never comes back.
+while it is on the test rig, but it then goes into service and never comes back.
 
 | | Catalog card | Working stock |
 |---|---|---|
@@ -67,11 +67,9 @@ effect for the 32 GB Gigastone pair and now deliberate:
 
 > **A violet permanent-marker mark means: this is the retained, catalogued unit.**
 
-**Use permanent marker, not highlighter.** The convention was green highlighter
-until 2026-08-20, when a mark rubbed off in handling. A do-not-deploy signal that
-can be wiped away by a thumb is not a signal — a catalogued card reading as
-unmarked is a retained card in the deploy pile. The cards were re-marked in violet
-permanent marker; the colour changed only because the medium had to.
+**Use permanent marker, not highlighter.** A highlighter mark can rub off in handling.
+A do-not-deploy signal that can be wiped away by a thumb is not a signal — a
+catalogued card reading as unmarked is a retained card in the deploy pile.
 
 That makes the mark carry information rather than being an arbitrary tiebreak, and
 it doubles as a **do-not-deploy** signal — a marked card is committed to the project,
@@ -79,14 +77,14 @@ and retained cards leave the population only by dying.
 
 #### When BOTH units of a pair are retained, the mark means something narrower
 
-**Amended 2026-08-24 (Stephen), prompted by the incoming Lexar Silver Plus 128GB
-pair — the first pair where both units are catalogued from the start.**
+**This applies to the Lexar Silver Plus 128GB pair — a pair where both units are
+catalogued from the start.**
 
 The rule above reads the mark as *catalogued vs. not*, which is correct only while
 exactly one twin of a pair is in the catalog. Where **both** are retained, that
 reading fails in the dangerous direction: the unmarked unit becomes a catalogued,
 retained card wearing a "deployable" signal — precisely the state the
-green-highlighter incident was about.
+do-not-deploy mark exists to prevent.
 
 *** SO THE MARK IS NOT A STATUS SIGNAL AT ALL. IT IS A VISUAL DISAMBIGUATOR AMONG
 IDENTICAL CARDS, AND NOTHING ELSE, EVER. *** It is applied only when there is
@@ -103,9 +101,9 @@ second — while an unmarked twin of a *non*-catalogued pair means something els
 again. Three situations, three meanings, one absent mark. The mark simply does not
 carry that information and never did reliably.
 
-In Stephen's words: *"when paired in the catalog (retained) I need to tell them
-apart from the label; the violet mark is my way of telling them apart with
-otherwise identical cards in the catalog, visually."*
+When two units are paired in the catalog (retained), they must be told apart from
+the label; the violet mark is the visual way of telling apart otherwise identical
+cards in the catalog.
 
 > *** THE `Disposition:` LINE IN THE RECORD IS THE AUTHORITY ON WHETHER A CARD MAY
 > LEAVE. THE MARK NEVER IS. ***
@@ -127,7 +125,7 @@ the run notes where it currently lives.
 
 Confirm the mark against the PSN once, in a transcript, and state it in the record.
 The 32 GB pair is the worked example: the marked unit is `$0000_01C9`, unmarked is
-`$0000_01C7`, PSN-confirmed in every socket-campaign run.
+`$0000_01C7`, PSN-confirmed in every socket-comparison run.
 
 ### Naming the second unit's record
 
@@ -165,9 +163,8 @@ different, uncatalogued 2 GB Kingston.
 
 ## Arrival protocol — what happens when a card reaches the socket
 
-*Set by Stephen at the bench, 2026-08-21. Two branches, and which one applies is
-decided by whether we have seen the card before — not by what the card appears to
-contain.*
+*Two branches, and which one applies is decided by whether we have seen the card
+before — not by what the card appears to contain.*
 
 ### Branch 1 — a card already in our catalog
 
@@ -182,16 +179,16 @@ meaningful and a divergence is a finding rather than a surprise.
 
 > **The audit-then-fsck rule routes every arriving card through `fsck`, so this branch
 > is still NOT safe to adopt as standing procedure — but the reason has changed.**
-> Status as of 2026-08-22, both defects addressed, neither fully closed:
+> Two defects are addressed, and one is not yet verified on hardware:
 >
 > - *Prints `repaired:` for a write it never verified* — **FIXED and VERIFIED on
 >   hardware.** `doRepairWrite()` checks the write status, reports failure, counts an
->   error and returns false; bench P1.3 exercised the failure path on `$0000_0E2F`
+>   error and returns false; the failure path was exercised on `$0000_0E2F`
 >   (`Errors: 2046`, `Repairs: 0`, zero successful writes).
 > - *Computes a repair from a read it already reported failed* — **FIXED, NOT YET
->   VERIFIED.** The pass-4 site (commit `0e6dbb6`) withholds the sync verdict, declares
->   the free count unmeasured, and leaves FSInfo untouched when the FAT scan aborts.
->   **It has not run on hardware.** Re-verification is scheduled for Phase 3.
+>   VERIFIED.** The pass-4 site withholds the sync verdict, declares the free count
+>   unmeasured, and leaves FSInfo untouched when the FAT scan aborts. **It has not run
+>   on hardware.**
 >
 > **Adopt this branch only after that hardware verification passes.** Its first real
 > exercise would otherwise be on arriving cards, some of them one-shot.
@@ -201,8 +198,8 @@ meaningful and a divergence is a finding rather than a surprise.
 **Assume nothing about the filesystem. It may be absent, damaged, non-FAT32, or a
 foreign format, and none of those mean the card is faulty.**
 
-The rule, in Stephen's words: *"our test sequence from here on out, for cards we
-have never seen, must not depend upon a usable filesystem."* And the corollary:
+The rule: *the test sequence for a card never seen before must not depend upon a
+usable filesystem.* And the corollary:
 **mount()-dependent tests cannot run until the card is formatted — but everything
 else can, and it runs first.**
 
@@ -218,7 +215,7 @@ Three tiers, in this order:
 still produce a complete, publishable row — the transcript says which tier was
 reached, and a missing tier 3 is a recorded state, not a failed run.
 
-### exFAT arrivals — the normal case for SDXC, and Stephen's standing ruling
+### exFAT arrivals — the normal case for SDXC, and the standing rule
 
 **Most never-seen cards above 32 GB arrive as exFAT.** The SD spec ties exFAT to
 the SDXC/SDUC classes (SD Physical Layer Simplified Specification v9.10, §4.13.2 —
@@ -227,7 +224,7 @@ the SDXC/SDUC classes (SD Physical Layer Simplified Specification v9.10, §4.13.
 arrival is the expected state for most of the catalog, not an anomaly and not a
 fault.
 
-**Standing ruling (Stephen, 2026-08-22): a never-seen card from our own stock that
+**Standing rule: a never-seen card from our own stock that
 arrives non-FAT32 is formatted to FAT32, and that is a no-cost operation.** These
 are new cards held for deployment; they are formatted again for their purpose when
 they are deployed, so **their arrival content is not wanted and nothing is lost by
@@ -237,7 +234,7 @@ of onboarding.
 
 **Do not add ceremony here.** Roster membership is the whole check — nothing on
 these cards is evidence, and a procedure that treats blank stock as if it were is a
-procedure the bench learns to skim, which is exactly how the caution gets missed on
+procedure the tester learns to skim, which is exactly how the caution gets missed on
 the card where it counts.
 
 **The pre-capture discipline applies where content can matter, and only there:**
@@ -250,10 +247,9 @@ the card where it counts.
 
 > *A note on ordering, for the two rows that are not blank stock.* Raw throughput
 > does **not** require a filesystem — every raw arm calls only `readSectorRaw` /
-> `writeSectorRaw`, which work under `initCardOnly()`. Today it requires one anyway
-> because `SD_performance_benchmark` gates **all** its arms behind a successful
-> `mount()`. **That shipped in `0bf1d47`:** a failed mount now falls back to
-> `initCardOnly()` and the raw arms still yield rows, and **`-D READ_ONLY`** runs
+> `writeSectorRaw`, which work under `initCardOnly()`. In `SD_performance_benchmark`
+> a failed `mount()` falls back to `initCardOnly()` and the raw arms still yield
+> rows, and **`-D READ_ONLY`** runs
 > the benchmark without writing at all. So the raw tier is reachable on a card we
 > may **not** format — the case where the ordering matters — and it buys nothing
 > extra for blank stock, which gets formatted anyway.
@@ -266,8 +262,8 @@ gets bypassed rather than followed. It is granted **per session, over an
 enumerated roster**.
 
 > *** FORMAT PERMISSION AND WRITE PERMISSION ARE NOT THE SAME GRANT, AND THIS ROSTER
-> GOVERNS FORMATTING. *** Stephen, 2026-08-22: *"write tests are not the issue, they are
-> needed here, but FORMATTING is how I distinguish."* Writing is ordinary test activity;
+> GOVERNS FORMATTING. *** Write tests are not the issue; FORMATTING is the distinction.
+> Writing is ordinary test activity;
 > **formatting is the destructive act**, because it replaces on-disk state that on some
 > cards *is* the evidence and cannot be recreated. A card can therefore be fully
 > write-testable and still absolutely not formattable — `$0000_0E2F` is the worked
@@ -299,15 +295,13 @@ enumerated roster**.
   to diagnose. Their content *is* the evidence.
 - **Any card whose current on-disk state is part of an open finding.** A card that
   produces a finding **drops out of the grant** the moment it does, and stays out
-  until the container releases it. `$0000_0E2F` on 2026-08-21 is the worked
+  until the finding is released. `$0000_0E2F` is the worked
   example: it arrived as ordinary stock and became a live reproducer mid-session,
   at which point formatting it would have destroyed the only instance we have.
 
-**A write grant covers formatting.** Stephen, 2026-08-22: *"when I say you have
-write perms that means the content is not needed, please format and complete the
-test."* There is no narrower reading where scratch writes are permitted but a
-reformat is not — the bench spent a round trip asking, and the answer is recorded
-here so it is not asked twice.
+**A write grant covers formatting.** A write grant means the content is not needed:
+format and complete the test. There is no narrower reading where scratch writes are
+permitted but a reformat is not.
 
 **Standing exception:** the regression card. Authorizing a regression run
 authorizes destroying and reformatting it.
@@ -319,8 +313,8 @@ widening to cover the one card nobody meant to include.
 
 ## Shape the measurement by what must be characterized, not by urgency
 
-**Standing instruction (Stephen, 2026-08-22): *"let's shape our testing based on
-what we need to characterize, not some sense of urgency."***
+**Standing instruction: *shape the testing by what needs to be characterized, not by
+a sense of urgency.***
 
 Cards bound for deployment are one-shot **at release**, not at seating. While a card
 is in hand it can be seated, measured, set aside and seated again. The rule that
@@ -362,7 +356,7 @@ repeated to 0.3%. So:
 4. **Any card showing wide dispersion needs repeat runs before a delta is
    believed** — including a delta against a previous release.
 4a. **A spread measured on one card family is NOT a threshold for another.**
-   Measured 2026-08-21: the Gigastone Camera Plus family spreads **17–34 %** on
+   Measured: the Gigastone Camera Plus family spreads **17–34 %** on
    writes while the Lexar red spreads **< 0.1 %** and the SanDisk Extreme **< 0.6 %**
    — same instrument, same day. A ~35 % attribution bar taken from the first would
    have dismissed the Lexar's real +43.4 % high-speed gain as noise. **Judge every
@@ -370,7 +364,7 @@ repeated to 0.3%. So:
    produces. And since which family a card belongs to is only knowable *after*
    measuring it, repeat runs cannot be dropped selectively.
 5. **The FIRST run is an outlier, and it deviates in either direction.** Measured
-   2026-08-21 on two units of one product, three runs each:
+   on two units of one product, three runs each:
 
    | | run 1 | run 2 | run 3 |
    |---|---|---|---|
@@ -387,11 +381,10 @@ repeated to 0.3%. So:
    LEAVE ARM ORDER UNCOUNTERBALANCED.** Rule 5 says the first *run* is an outlier;
    this says the first *arm* is too, and for a different reason. On some cards the
    write rate decays with **cumulative write volume** and recovers with idle, so
-   whichever arm runs first measures a more-rested card. Every two-armed run in this
-   campaign held the order constant — standard first — and it produced a false
-   finding that stood for four days.
+   whichever arm runs first measures a more-rested card. A two-armed run that holds the
+   order constant — standard first — produces a false finding.
 
-   Measured 2026-08-22, Samsung EVO Select 128 GB, single-sector raw write, KB/s:
+   Measured on a Samsung EVO Select 128 GB, single-sector raw write, KB/s:
 
    | | card RESTED | card WORKED |
    |---|---:|---:|
@@ -416,16 +409,14 @@ repeated to 0.3%. So:
    one-shot — **a card's rested state can be measured exactly once**, and it *is* the
    measurement. The mechanism consistent with this is an SLC write cache absorbing the
    first burst and then folding once exhausted; cache size scales with capacity, which
-   is an open question (see the punch list) rather than a settled fact.
+   is an open question rather than a settled fact.
 
 ## Look-alike units, and what actually distinguishes them
 
-Our set contains **cheap clones**, and Stephen's read as of 2026-08-22 is that **most of
-them differ by label in ways we can use — perhaps only two are genuinely identical to
-each other.** *(An earlier version of this section claimed labels were unreliable across
-the board. That was an overreach and is corrected: the printed label is real information
-for most of the set. The exact set of look-alike pairs will be settled as the sweep
-runs.)*
+Our set contains **cheap clones**, and **most of them differ by label in ways we can
+use — perhaps only two are genuinely identical to each other.** The printed label is
+real information for most of the set. The exact set of look-alike pairs is settled as
+the sweep runs.
 
 Counterfeits are catalog citizens here — the Lerdisk 1 GB and Cloudisk 2 GB both hold
 full records — so this is about telling units apart, not about excluding them.
@@ -441,55 +432,51 @@ full records — so this is about telling units apart, not about excluding them.
 **Why the PSN check is still mandatory even when the label is clear.** Not because labels
 are worthless — because **the roster is keyed on PSN, so permission is a PSN question.**
 "Read the serial, is it on the list?" is auditable and mechanical; "it looks like the
-Lexar red" is a judgement made at the bench with a card already in the socket. Identity
+Lexar red" is a judgement made at the socket with a card already seated. Identity
 precedes permission, and identity here means the CID.
 
 **The mark is doing more work than it looks like.** For a look-alike pair it is the only
 physical carrier of *which one is catalogued* — the labels agree and nothing else on the
-outside differs. That is the real reason the green highlighter rubbing off on 2026-08-20
-mattered: not untidiness, but a catalogued card silently returning to the "record owed"
-pile with nothing to flag it.
+outside differs. That is why a mark that can rub off matters: not untidiness, but a catalogued
+card silently returning to the "record owed" pile with nothing to flag it.
 
-### The closed roster stops a card admitting ITSELF — it never outranks Stephen
-
-**Clarified 2026-08-24, because the container got this wrong three times in one session.**
+### The closed roster stops a card admitting ITSELF — it never outranks catalog admission
 
 Two rules sit next to each other and look like they conflict:
 
-- **The standing grant:** *"any card in catalog is formattable but our known exceptions —
-  not our cards, dead cards, and our protected write-failing card."*
+- **The standing grant:** *any card in the catalog is formattable except the known
+  exceptions — not our cards, dead cards, and the protected write-failing card.*
 - **Closing the set:** *a card whose PSN matched no roster entry does not inherit format
   permission by being present; the roster closed when the grant was given.*
 
 *** THEY DO NOT CONFLICT. The second one governs a card that turns up; it says nothing
-about a card STEPHEN ADMITS. *** Admission to the catalog is his act, and once a card is
-admitted the standing grant covers it like any other catalogued card. The exemption list is
-what carves out — not the date the card arrived.
+about a card the project owner ADMITS. *** Admission to the catalog is the owner's act,
+and once a card is admitted the standing grant covers it like any other catalogued card.
+The exemption list is what carves out — not the date the card arrived.
 
-**The failure it produced:** the two Lexar Silver Plus 128GB units were explicitly accepted
-into the catalog, and the container went on reporting *"no format permission, needs an
-explicit grant"* on three consecutive hand-backs — manufacturing a decision he had already
-made and asking him to make it again.
+**The failure to avoid:** a card that has been explicitly accepted into the catalog, yet is
+reported as *"no format permission, needs an explicit grant"* — manufacturing a decision
+that has already been made and asking for it again.
 
-**The test, when it is unclear:** *has Stephen admitted this card to the catalog?* If yes,
+**The test, when it is unclear:** *has this card been admitted to the catalog?* If yes,
 the standing grant applies unless it is on the exemption list. If it merely appeared in the
-drawer, measure to the raw tier and stop. **Do not ask him to re-grant what the standing
+drawer, measure to the raw tier and stop. **Do not ask for a re-grant of what the standing
 rule already covers** — a question that re-asks a settled decision costs the same attention
-as a real one and teaches him to skim.
+as a real one and teaches the reader to skim.
 
 ### Censusing serials: one authoritative field per file, never a grep
 
-**Third time this trap has been walked into, so it is written down.** A census that
+**This is a recurring trap, so it is written down.** A census that
 greps every serial-shaped string and pipes to `uniq -d` reports duplicates that are
 not duplicates: records routinely repeat their own PSN in cross-references,
-comparison tables and designator blocks. The bench's first attempt this way flagged
+comparison tables and designator blocks. Done that way, the census flagged
 **ten** collisions, all spurious.
 
 > **Extract exactly ONE `**Unique ID:**` per record file, then look for repeats
 > ACROSS files.** The PSN is field 4 of `MID_PNM_PRV_PSN_MDT`.
 
-The same trap produced a wrong answer when the Phase 4 roster was built — a naive
-first-match grep returned a **cross-referenced** serial from another card's table
+The same trap produces a wrong answer when a roster is built — a naive
+first-match grep returns a **cross-referenced** serial from another card's table
 (`gigastone-astc-64gb` owns `00000F14`; the grep returned `$0001_B9D5`).
 `tools/harvest_catalog.sh` extracts this way for that reason.
 
@@ -618,11 +605,9 @@ the catalog conflates "slow card" with "card the driver had to detune."
 ./run_test.sh ../diagnostic-tests/SD_speed_characterize.spin2 -t 300
 ```
 
-- Populates the **card capability (random access)** table. This step was missing
-  from the procedure until 2026-08-19, which is why that table was never
-  systematically filled.
+- Populates the **card capability (random access)** table.
 - Walks a speed ladder and, at each level that passes, reports random-access
-  throughput and latency from Phase 2's 10,000 random single-sector reads.
+  throughput and latency from 10,000 random single-sector reads.
 - **This tool lifts the production speed bound** (`debugSetOverspeedAllowed`) so
   it can probe above the card ceiling, and says so unconditionally in its own
   transcript. It also prints the **LANDED** clock read back from the driver at
@@ -650,10 +635,9 @@ the catalog conflates "slow card" with "card the driver had to detune."
 ./run_test.sh ../src/UTILS/SD_performance_benchmark.spin2 -D SYSCLK_250 -t 180
 ```
 
-> **Build the arm; do not edit the constant.** Until 2026-08-21 this step said to
-> hand-edit `_CLKFREQ` and restore it afterwards. That had two faults. It required a
-> source edit at the bench, which a measurement run should never need, and
-> *"restore when done"* is a manual step whose
+> **Build the arm; do not edit the constant.** Hand-editing `_CLKFREQ` and restoring
+> it afterwards has two faults. It requires a source edit for a measurement run, which
+> should never need one, and *"restore when done"* is a manual step whose
 > omission is silent — every later row would carry the wrong sysclk and read as
 > correct data. `-D SYSCLK_250` cannot be left on by accident, because it lives in
 > the command rather than in the file.
@@ -680,8 +664,8 @@ the catalog conflates "slow card" with "card the driver had to detune."
 
 A release that touches the I/O path re-sweeps every working card, because every
 published figure is a measurement of the driver that produced it. This is a
-**gate for v1.8.0**, set by Stephen on 2026-08-19: nothing ships until the catalog
-carries numbers taken on the shipping driver.
+**gate for v1.8.0**: nothing ships until the catalog carries numbers taken on the
+shipping driver.
 
 The sweep is roughly one afternoon for the whole drawer, which is why the tables
 are pristine — one banner naming the driver version, no per-row provenance and no

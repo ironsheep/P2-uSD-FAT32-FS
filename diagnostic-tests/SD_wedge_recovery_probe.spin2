@@ -48,23 +48,22 @@
 ''      first clocks RECOVERY_FLUSH_CLKS (4096) plus up to RECOVERY_BUSY_TIMEOUT_CLKS (65536,
 ''      about 2 s) while MISO is held low. On $0000_0E2F initCardOnly() still failed.
 ''
-'' *** SO A NAIVE "ADD CMD0 TO THE RECOVERY PATH" FIX WOULD PROBABLY NOT HAVE WORKED, AND WE
-''     WOULD HAVE SHIPPED IT BELIEVING IT DID. ***
+'' *** SO A NAIVE "ADD CMD0 TO THE RECOVERY PATH" FIX WOULD PROBABLY NOT WORK, AND IT COULD BE
+''     SHIPPED BELIEVING IT DID. ***
 ''
-'' But that conclusion rests on inference, not observation: the audit run that produced the
-'' failure had DEBUG_MASK = 0, so nothing recorded whether CMD0 drew a response, a garbage byte,
-'' or silence.
+'' But that conclusion rests on inference, not observation: a run with DEBUG_MASK = 0 records
+'' nothing about whether CMD0 drew a response, a garbage byte, or silence.
 ''
-'' *** AND THIS PROBE DID NOT FIX THAT, THOUGH IT CLAIMED TO FOR THREE BENCH RUNS. ***
-'' It sets DEBUG_MASK in its own CON -- but DEBUG_MASK is a PER-OBJECT constant, so that
-'' governs only this file's debug statements and never the driver's. The driver compiled its
-'' DEBUG[CH_*] calls against its own DEBUG_MASK = 0, and every [initCard] line this header
-'' promised was omitted. P1.4, P1.4-R and the Phase 3 E_CARD_WEDGED verification all ran blind
-'' on precisely the channel the probe exists to expose. Measured 2026-08-23: this file compiles
-'' to 43_664 bytes either way, and only changing the DRIVER's mask moves it (52_319).
+'' *** SETTING DEBUG_MASK IN THIS FILE DOES NOT FIX THAT. ***
+'' DEBUG_MASK is a PER-OBJECT constant, so a DEBUG_MASK in this file's CON
+'' governs only this file's debug statements and never the driver's. The driver compiles its
+'' DEBUG[CH_*] calls against its own DEBUG_MASK = 0, and every [initCard] line is omitted.
+'' A probe built that way runs blind on precisely the channel it exists to expose. Measured:
+'' this file compiles to 43_664 bytes either way, and only changing the DRIVER's mask moves
+'' it (52_319).
 ''
-'' TWO THINGS FIXED IT, and both matter:
-''   1. The driver's DEBUG_MASK is now derived from -D build flags, so channels can be enabled
+'' TWO THINGS MAKE THE EVIDENCE REACHABLE, and both matter:
+''   1. The driver's DEBUG_MASK is derived from -D build flags, so channels can be enabled
 ''      WITHOUT editing the driver:
 ''          ./run_test.sh ../diagnostic-tests/SD_wedge_recovery_probe.spin2 -D SD_DBG_INIT -D SD_DBG_RECOVER
 ''   2. reportInitProbe() below reads getLastInitProbe() and prints what initCard() actually
@@ -90,7 +89,7 @@
 ''
 '' *** RUN THIS AFTER THE fsck 1b FAILURE-PATH RUN, NOT BEFORE. ***
 '' The spec warns CMD0 mid-programming "may destroy the data formats on the card." The card's
-'' outstanding fsck repairs are evidence for a separate punch-list item, and once destroyed they
+'' outstanding fsck repairs are evidence in their own right, and once destroyed they
 '' cannot be recreated. Harvest that first. The scratch LBA below is far outside the filesystem,
 '' but the warning is about the card's formats generally, not only the sector in flight.
 ''
@@ -143,10 +142,9 @@ CON
      ' *** waitms() CANNOT BE HANDED RUNG3_QUIET_MS DIRECTLY, AND IT FAILS SILENTLY. ***
      ' Spin2 computes waitms(ms) as WAITX((CLKFREQ/1000) * ms - 1) in 32-bit arithmetic, so at
      ' 350 MHz the tick product overflows past roughly 6_100 ms and the wait collapses to
-     ' nothing -- no error, no warning, an instant return. Session 15 lost rung 3 to exactly
-     ' this: waitms(45_000) returned in 250 ms and the probe then printed a verdict that rested
-     ' on a 45 s wait it had never taken. The same hazard is documented at
-     ' SD_la_streamer_read.spin2:63, which loops waitms(1000) for the same reason.
+     ' nothing -- no error, no warning, an instant return. A waitms(45_000) returns in
+     ' 250 ms and the probe would then print a verdict resting on a 45 s wait it never
+     ' took. SD_la_streamer_read.spin2 loops waitms(1000) for the same reason.
      '
      ' So the wait is sliced, and quietWait() MEASURES it with getms() instead of asserting it.
      ' 1_000 ms is 350M ticks at 350 MHz -- 16% of the ceiling, and safe at any P2 clock.
@@ -288,8 +286,8 @@ PUB go() | status, rung
         debug("RESULT: NOT RECOVERABLE ON THE BUS.")
         debug("=================================================================")
         ' Every claim below rests on rung 3 having actually waited. It is reported from the
-        ' MEASURED figure, and withheld entirely if the wait fell short -- session 15 printed
-        ' this verdict off a 45 s wait that took 250 ms, and the conclusions were unsupported.
+        ' MEASURED figure, and withheld entirely if the wait fell short -- a verdict printed
+        ' off a "45 s" wait that took 250 ms would be unsupported.
         if quietActualMs >= (RUNG3_QUIET_MS - QUIET_SLICE_MS)
             debug("  Every rung failed, including a ", udec_(quietActualMs / 1000), " s quiet wait with the bus idle (measured).")
             debug("  'Still programming' has run out of room as an explanation.")

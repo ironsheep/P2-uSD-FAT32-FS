@@ -8,9 +8,9 @@
 # diagnostic tier the driver has. Two of them are BENCHMARKS: a user runs
 # SD_performance_benchmark to find out how fast this driver is on their card,
 # and it was measuring a driver carrying ~1_686 sysclks/sector of DEBUG staging
-# that a production build compiles out (R43, 2026-09-02) -- about 2.9% on the
+# that a production build compiles out -- about 2.9% on the
 # read path at 25 MHz. Output that misdescribes what the shipped code does is
-# user-affecting by the CLAUDE.md release gate.
+# a user-affecting defect.
 #
 # check_instrumentation.sh audits the DRIVER's own staging. Nothing audited its
 # CONSUMERS' declarations, which is how six shipped programs came to carry the
@@ -25,8 +25,7 @@
 #   against their own card and IS the Test tier by definition.
 #
 #   WHICH FLAGS ARE SHIPPABLE comes from the Category column of the flag table
-#   in DOCs/CONDITIONAL-COMPILATION-GUIDE.md -- the same table the punch list
-#   classifies by. Application and Utility ship; Diagnostic, Test and All do
+#   in DOCs/CONDITIONAL-COMPILATION-GUIDE.md. Application and Utility ship; Diagnostic, Test and All do
 #   not. A flag the guide does not classify is reported as UNKNOWN rather than
 #   assumed innocent: an unclassified flag cannot be certified shippable.
 #

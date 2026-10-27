@@ -487,8 +487,6 @@ This provides:
 - `writeSectors(start, count, p_buffer)` - CMD25 + stop token
 - Fall back to single-sector for count=1
 
-See `DOCs/Plans/PHASE1-SMARTPIN-SPI.md` Tasks 1.8-1.10 for details.
-
 ---
 
 ## Decision 10: Single Path for All Card Access (Worker Cog Exclusive)

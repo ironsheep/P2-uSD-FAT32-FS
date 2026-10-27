@@ -2,10 +2,10 @@
 """Tests for reconcile_test_counts.py -- and the REFUSALS are what is being tested.
 
 Any script can add up a column. What matters about this one is that it declines a transcript
-that is not entitled to move a published number. The 2026-09-01 sweep is the case that
-motivated it: 577 tests, zero failures, and NOT a certification, because two suites had died
-by timeout tallying nothing. A tool that reported 577 from that file would have been right
-about the arithmetic and wrong about the question.
+that is not entitled to move a published number. The motivating case is a sweep showing
+zero failures that is NOT a certification, because two suites died by timeout tallying
+nothing. A tool that reported the total from that file would be right about the arithmetic
+and wrong about the question.
 """
 
 import os

@@ -83,9 +83,9 @@ Affects ONLY streamer-driven 512-byte sector transfers (Path B). Does NOT affect
 
 Returns the streamer-DMA `align_delay` value that will be used on the next streamer-driven sector transfer — the shared computation, including the floor-cell rule and the `WAITX` minimum of 2.
 
-**The hp=4 floor-cell rule.** At `spi_period = 4`, positive offsets are *not* applied; that cell keeps the historical `align_delay = hp`. The passing bands were measured at hp 5..7 only, and at hp=4 the default +5 exceeds the whole bit period (`2*hp` = 8 sysclks) — it was measured breaking the CMD6 high-speed verify read. Negative (diagnostic) offsets still apply. hp=4 arises at the 50 MHz high-speed request and at low-sysclk 25 MHz configurations (e.g. 200 MHz sysclk); both keep their long-certified alignment, and round 12d has since characterized that cell in the state it actually ships in -- see immediately below.
+**The hp=4 floor-cell rule.** At `spi_period = 4`, positive offsets are *not* applied; that cell keeps the historical `align_delay = hp`. The passing bands were measured at hp 5..7 only, and at hp=4 the default +5 exceeds the whole bit period (`2*hp` = 8 sysclks) — it was measured breaking the CMD6 high-speed verify read. Negative (diagnostic) offsets still apply. hp=4 arises at the 50 MHz high-speed request and at low-sysclk 25 MHz configurations (e.g. 200 MHz sysclk); both keep their long-certified alignment, and that cell has since been characterized in the state it actually ships in -- see immediately below.
 
-> **The floor-cell rule is load-bearing, and measurement proved it (2026-08-19).**
+> **The floor-cell rule is load-bearing, and measurement proved it.**
 > An earlier sweep found a band of `[+2..+8]` centred +5 at hp=4 and was read as
 > evidence the rule could be dropped. That sweep reached 43.75 MHz by *setting* the
 > clock, which leaves the card in default speed mode driven above spec — not the
@@ -132,7 +132,7 @@ Allows `setSPISpeed()` targets above the production ceiling (the card's declared
 `TRAN_SPEED`, capped at the SD SPI-mode 25 MHz; 50 MHz while verified high-speed
 mode is active).
 
-The bound exists because the socket-timing campaign measured **silent
+The bound exists because the socket-timing measurements found **silent
 whole-sector write corruption** above spec: the `tx_align_delay` losing phase
 moves with hp, and the shipped default lands on it at hp=5 / 35 MHz. Nothing at
 or below the ceiling can reach that configuration. Lifting the bound puts it back
@@ -216,7 +216,7 @@ At default settings (consumer does NOT export `SD_INCLUDE_DEBUG`, or does export
 
 These defaults are validated against the regression suite (530/530 at 350 MHz sysclk on the certification card, and 532/532 on a second 119GB / 64-sectors-per-cluster geometry). <!-- doc-count: historical --> Those two figures are the rosters AS THEY STOOD AT THAT CERTIFICATION and are deliberately not renumbered as the suite grows: they record what validated these defaults, not the current inventory. Re-running a larger suite does not change what the smaller one proved, and rewriting the number would claim a validation that never happened. Note that the read offset default changed in v1.8.0 from 0 to +5, so byte-on-the-wire output is **no longer identical** to pre-Phase-2/3 behaviour — that equivalence was a v1.7.0 property, deliberately given up in exchange for centring the read alignment on its measured band. The production driver does not expose any tunable surface for these — the right values are hardcoded internally.
 
-### The write-path pad was characterized on the bench (v1.7.0, 2026-08-11)
+### The write-path pad was characterized on hardware (v1.7.0)
 
 `tx_align_delay` shipped at 2 — the bare `WAITX` floor — while the layout-sensitivity fix was being proven. It is now **4**, chosen from a measured sweep rather than inherited from the floor.
 
@@ -224,7 +224,7 @@ Measured on Card 2b (SN `$0000_0F14`) in the P2 Edge slot at 350 MHz sysclk / 25
 
 4 is the maximal mod-7 distance (3) from the losing phase on both sides. The old floor value of 2 sat one sysclk from the cliff.
 
-### What the five-card survey added (2026-08-18)
+### What the five-card survey added
 
 The v1.7.0 characterization above was measured on **one card**. A survey across
 five cards revised it in three ways that matter:
@@ -245,7 +245,7 @@ since v1.8.0 the production speed bound makes it unreachable — a user cannot
 arrive there without `debugSetOverspeedAllowed()`. Any future change that raises
 production SPI speed **must re-derive this pad for its hp** before shipping.
 
-### hp=4, measured inside high-speed mode (2026-08-19)
+### hp=4, measured inside high-speed mode
 
 The pad was finally characterized at hp=4 — the cell verified CMD6 high-speed
 mode runs in — with the card actually in that mode. Failures land at pads **2, 6,
@@ -261,7 +261,7 @@ The residue offset now has four data points — hp=4 → 2, hp=5 → 4, hp=7 →
 hp=14 → 8 — and no formula fits them that is worth trusting. Treat each hp as
 requiring its own measurement.
 
-**Confirmed across three cards (2026-08-19).** Two controllers share the residue
+**Confirmed across three cards.** Two controllers share the residue
 `≡ 2 (mod 4)`; the third expresses no tooth at all, consistent with the earlier
 finding that only some cards are sensitive to it. **Pad 4 passes on all three**, so
 the shipped default is established safe at hp=4 rather than resting on one card.
@@ -281,8 +281,8 @@ write path rather than of one card.
 
 **Why the fix matters more than the pad.** With `RDFAST` hoisted out of the phase-critical window, every instruction between the SCK reset and `XINIT` is a fixed 2-clock cog operation, so `XINIT` sits at a compile-time-constant offset from the reset. That is what makes a *single* correct default possible; before the fix, the offset included a variable-latency instruction and no pad value could have been correct for every build.
 
-> **Verification status.** Invariance is **measured**, not only argued. On 2026-08-13
-> the streamer's hub buffer was swept through all eight long-aligned positions on both
+> **Verification status.** Invariance is **measured**, not only argued. The
+> streamer's hub buffer was swept through all eight long-aligned positions on both
 > the write (`RDFAST`) and read (`WRFAST`) paths: 32 of 32 points correct. Three full
 > 574-test sweeps at the shipped configuration support it further. See
 > `DOCs/DRIVER-EVOLUTION-v1.6.0-to-v1.7.0.md` §4.7. The single-sector path cannot be

@@ -2,14 +2,12 @@
 
 **What scales with the P2's clock, what scales with the SPI bus, and what does neither.**
 
-Round 77 (bench, 2026-09-06, crossing 26) drew both scaling axes of a single-block SD read
-for the first time. Diagnostics `bd65fcc`, driver `6825c18`. Card `$3354_9024`, P2 Edge
-socket, no swap; **card came up on all seven builds.**
+This record draws both scaling axes of a single-block SD read: measured with card
+`$3354_9024` on the P2 Edge socket, with no card swap; **the card came up on all seven builds.**
 
-This record exists because the result is a **driver** result, not an instrument result, and
-it was banked only in bench run notes. It answers a question this project had asked for
-months without a measurement able to settle it: *of the time an SD transaction costs, how
-much is ours to fix and how much is the interface charging us?*
+The result is a **driver** result, not an instrument result. It answers the question: *of
+the time an SD transaction costs, how much is ours to fix and how much is the interface
+charging us?*
 
 ---
 
@@ -103,13 +101,12 @@ which is why the decomposition is reported rather than a bucket.
 
 ## 4. ⭐ `hp=6` measured for the first time — as an interval cell
 
-`SYSCLK_300` / `hp=6` had never been run on this project. It ran clean, and it is
-**unremarkable** — it sits exactly on the trend its neighbours set. That is the result: the
-never-measured cell is no longer a hole in the interval scaling laws.
+`SYSCLK_300` / `hp=6` ran clean, and it is **unremarkable** — it sits exactly on the trend
+its neighbours set. That is the result: the cell is not a hole in the interval scaling laws.
 
-⛔ **This does not close `hp=6` generally.** What round 77 measured is the **interval cell**.
-The `hp=6` **pad map** — the tooth set and safe centre that the bit-centering campaign asks
-for — is a different measurand and **remains unmeasured**. A bit-centering pad
+⛔ **This does not close `hp=6` generally.** What was measured is the **interval cell**.
+The `hp=6` **pad map** — the tooth set and safe centre that bit-centering needs — is a
+different measurand and **remains unmeasured**. A bit-centering pad
 sweep at `hp=6` is what would collect it.
 
 ---
@@ -126,7 +123,7 @@ that makes it a **new finding, stated here as open.**
 
 ⛔ **No explanation is offered, and none should be manufactured.** Two bit cells is a
 suggestive quantity and a plausible story is easy to write; a plausible story fitted to a
-number is exactly what this project's pre-registration discipline exists to prevent. What is
+number is exactly what pre-registered expectations exist to prevent. What is
 established is the *shape* of the term and the fact that source does not account for it.
 
 **What would settle it:** an instrumented walk of the read-burst exit path with `hp` varied,
@@ -147,10 +144,9 @@ the card's, not ours, in which case `t_exit`'s base is the only part we can fix.
 
 ---
 
-## Provenance
+## Measurement configuration
 
 | | |
 |---|---|
-| Run | 2026-09-06 |
-| Instrument | `diagnostic-tests/SD_bus_capture.spin2` at `bd65fcc` |
-| Driver | `6825c18` |
+| Instrument | `diagnostic-tests/SD_bus_capture.spin2` |
+| Card | `$3354_9024`, P2 Edge socket |

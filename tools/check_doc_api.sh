@@ -4,10 +4,10 @@
 #
 # Third of the documentation audits. The other two check *numbers*
 # (check_doc_counts.sh) and *output strings* (check_doc_claims.sh). Neither looks at
-# the API surface, and that gap shipped: TEST-CARD-SPECIFICATION.md documented
-# sd.openFile(), sd.read(), sd.seek() and sd.closeFile() from January 2026 to July
-# 2026 — four methods that have never existed in the handle-based driver. A reader
-# who copied those snippets got code that does not compile.
+# the API surface, and a document can drift from it: a spec documenting
+# sd.openFile(), sd.read(), sd.seek() and sd.closeFile() would cite four methods that
+# do not exist in the handle-based driver. A reader who copied those snippets would get
+# code that does not compile.
 #
 # WHAT IT CHECKS: every qualified call `receiver.method(` appearing in a fenced
 # ```spin2 block or an inline code span, in any user-facing Markdown file. The

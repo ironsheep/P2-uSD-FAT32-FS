@@ -1,14 +1,11 @@
 #!/usr/bin/env python3
 """Prove the structural checks in test_cmd_crc.py can actually go RED.
 
-WHY THIS EXISTS. On 2026-09-01 three checks in test_cmd_crc.py failed at once,
-and every one of them failed for the same reason: the check had been written by
-pinning an exact line of driver source, and the driver had legitimately moved.
-Repairing them meant loosening what each check pinned. A loosened check that is
-never made to fail is indistinguishable from a check that CANNOT fail -- and
-this project has already shipped one discriminator (the v1.8.0 card-presence
-test) whose negative limb was never measured and which turned out to be
-inverted.
+WHY THIS EXISTS. A structural check written by pinning an exact line of driver
+source fails when the driver legitimately moves, and repairing it means loosening
+what it pins. A loosened check that is never made to fail is indistinguishable
+from a check that CANNOT fail -- and a discriminator whose negative limb was never
+measured can turn out to be inverted.
 
 So each repair below is paired with a mutation of the driver source that the
 check exists to catch. The mutation is applied in memory only; nothing on disk

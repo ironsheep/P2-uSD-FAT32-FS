@@ -180,7 +180,7 @@ DAT { singleton cog state }
 ' variables (the VAR block below). There is ONE launched cog, so its id, its done/result
 ' flags and ITS STACK are class state and must be DAT -- the cog is handed a pointer to that
 ' stack. Per-instance working state -- buffers, geometry, pin config -- stays in VAR.
-' Audited 2026-08-30: nothing in this DAT is per-instance state that leaked in.
+' Nothing in this DAT is per-instance state.
 ' Do not "tidy" these into VAR: a forked cog_id is two cogs believing each is the only one.
 
 cog_id      LONG    -1                   ' cog number (-1 = not running)
@@ -198,10 +198,8 @@ cog_guard   LONG    0[STACK_GUARD_LONGS]
 tmpStr      BYTE    0[32]                ' temp buffer for string extraction
 
 ' The 8.3 name of the directory entry whose chain is being validated, so a chain
-' finding can say WHICH object it is about. Added 2026-08-20: round 16b reported
-' an unterminated chain at cluster 19 and nothing in the transcript could tie it
-' to a file, which left "re-run the whole roster and guess" as the only way to
-' reach the code path that produced it. Set immediately before each
+' finding can say WHICH object it is about. Without it, a report such as an
+' unterminated chain at cluster 19 could not be tied to a file. Set immediately before each
 ' fsckValidateChain() call; "(root)" while the root directory is being walked.
 entryName   BYTE    0[16]
 
@@ -348,10 +346,9 @@ PRI run() | initStatus, cardSectors
     ' Initialize card for raw sector access
     initStatus := sd.initCardOnly(pin_cs, pin_mosi, pin_miso, pin_sck)
     if initStatus < 0
-        ' The code was captured, tested and thrown away until 2026-08-21. "Cannot
-        ' initialize card!" is the same sentence for a wedged card, an absent card
-        ' and a wiring fault, and on 2026-08-21 it cost the mechanism behind a
-        ' 17:23 failure permanently -- the run that could have named it was over.
+        ' The returned code is reported, not discarded. "Cannot
+        ' initialize card!" alone is the same sentence for a wedged card, an absent card
+        ' and a wiring fault, so the specific code is what lets a failure be named.
         fifo.putFmt1(@"FATAL: Cannot initialize card -- initCardOnly() returned %d", initStatus)
     else
         cardSectors := sd.cardSizeSectors()
@@ -544,9 +541,9 @@ PRI doRepairWrite(sector, pBuf) : bWritten | wrStatus
 ' Every fsck repair site routes its write through here so audit mode can
 ' exercise the same detection logic with zero risk to the card.
 '
-' THE WRITE STATUS IS CHECKED. It was discarded until 2026-08-21, so a repair that
-' never landed still printed "repaired:" and still counted toward the repair total.
-' An operator was told a volume had been fixed while nothing on the card had
+' THE WRITE STATUS IS CHECKED. Were it discarded, a repair that never landed would
+' still print "repaired:" and still count toward the repair total.
+' An operator would be told a volume had been fixed while nothing on the card had
 ' changed -- and the next thing anyone does with a volume believed repaired is
 ' trust it. A failed repair is reported here, counted as an error so the run cannot
 ' reach CLEAN, and returned FALSE so the caller does not count it as a repair.
@@ -1041,25 +1038,23 @@ PRI fsckValidateChain(startClus, fSize, isDir) | clus, nextClus, chainLen, expec
         ' Bad cluster reference?
         '
         ' THESE TWO SITES SAY WHAT THEY FOUND, NOT WHAT A DIFFERENT CHECK FINDS.
-        ' Until 2026-08-20 both reported "chain runs past the file size", which is
+        ' Neither message may say "chain runs past the file size", which is
         ' the language of the genuine size-vs-length check further down -- the one
         ' that compares chainLen against expectedLen and emits a WARNING. Neither
-        ' site here looks at fSize at all; they fire on a malformed next-pointer.
-        ' The wording came in with a rename (the advice-doc mapping table still
-        ' records the accurate original, "Truncated at cluster %d") and it cost real
-        ' time: a round 16b finding was first read as a length mismatch when the
-        ' actual state was a chain whose next-pointer the FAT calls free.
+        ' site here looks at fSize at all; they fire on a malformed next-pointer, and
+        ' a message that implied a length mismatch would misdirect the reader when the
+        ' actual state is a chain whose next-pointer the FAT calls free.
         '
-        ' The "ERROR:" line that preceded each of these is gone with them. It was
-        ' never counted -- these increment v_repairCount, not v_errorCount -- so a
-        ' log could print ERROR and then summarise "Errors: 0". One line now carries
-        ' the cluster, the bad reference and the repair state together.
+        ' There is no separate "ERROR:" line before each of these. It would never be
+        ' counted -- these increment v_repairCount, not v_errorCount -- so a log could
+        ' print ERROR and then summarise "Errors: 0". One line carries the cluster,
+        ' the bad reference and the repair state together.
         if nextClus < 2
             ' The zero-fill in readFAT is what makes an unreadable FAT sector SAFE to
             ' walk -- but it also makes it look exactly like a free entry, and this is
-            ' the site that would then "repair" a chain on the strength of it. On
-            ' 2026-08-21 that wrote a root-directory FAT entry from a sector whose own
-            ' transcript line said "contents unknown". Report, do not repair.
+            ' the site that would then "repair" a chain on the strength of it -- for
+            ' example writing a root-directory FAT entry from a sector whose own
+            ' transcript line says "contents unknown". Report, do not repair.
             if fatBufUnknown
                 fifo.putFmt2(@"  ERROR: chain at cluster %d cannot be judged -- its FAT sector was unreadable (next ref %d is substituted, not read)", clus, nextClus)
                 v_errorCount++
@@ -1209,15 +1204,13 @@ PRI fsckPass4() | fatSector, entIdx, clus, fatVal, freeCount, syncCount, mismatc
 ' *** A SCAN THAT ABORTED HAS NO VERDICT TO RENDER, AND NOTHING TO REPAIR FROM. ***
 ' readOrFail()'s contract is that FALSE means "this sector's contents are unknown -- skip
 ' whatever you were about to conclude from it", and that has to reach the VERDICT, not just
-' the loop. It previously reached only the loop: a quit left syncCount at 0, which fell into
-' the else branch and printed "[OK] FAT1 and FAT2 in sync", so an aborted scan and a completed
-' clean scan produced the identical line. The free count was printed from a partial tally,
-' indistinguishable from a genuinely full volume -- and then WRITTEN into both FSInfo copies
-' while calling itself "actually %d". On a card with a localized read failure and working
-' writes, that overwrites correct metadata with a count derived from a FAT never finished.
-' Observed on hardware 2026-08-22 (SD_FAT32_fsck_260822-154406.log): "[OK] FAT1 and FAT2 in
-' sync" and "Free clusters: 0" printed immediately below "ERROR: Could not read sector 8224".
-' This is lesson_no_repair_from_failed_read at a second site, so scanComplete gates all three.
+' the loop. A quit that reaches only the loop leaves syncCount at 0, which falls into
+' the else branch and prints "[OK] FAT1 and FAT2 in sync", so an aborted scan and a completed
+' clean scan would produce the identical line. The free count would be printed from a partial
+' tally, indistinguishable from a genuinely full volume -- and then WRITTEN into both FSInfo
+' copies while calling itself "actually %d". On a card with a localized read failure and
+' working writes, that overwrites correct metadata with a count derived from a FAT never
+' finished. So scanComplete gates all three: never repair from a failed read.
 
     fifo.put(@"--- Pass 4: FAT Sync & Free Count ---")
     startRepairs := v_repairCount

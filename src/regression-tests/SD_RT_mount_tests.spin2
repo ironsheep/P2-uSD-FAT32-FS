@@ -12,7 +12,7 @@
 
 CON
 #ifdef MT_NO_WORKER_DEBUG
-' *** RUNTIME debug-cog mask. THE EXPERIMENTAL VARIABLE OF CROSSING 39 SECTION B. ***
+' *** RUNTIME debug-cog mask. AN EXPERIMENTAL ARM, OFF BY DEFAULT. ***
 '
 ' P2KB p2kbArchDebugInterrupt, authoritative on both halves:
 '   "A debug-enabled cog takes a debug interrupt on every (re)start from a COGINIT
@@ -20,9 +20,8 @@ CON
 '   "$1F8..$1FC -- saves $000..$00F to hub, loads the debugger, JMP #0"
 '   and under limitations: "Debug ISR hub access affects timing."
 '
-' *** THE DEFAULT IS DEBUG_COGS = $FF -- ALL EIGHT COGS DEBUG-ENABLED -- AND NOBODY CHOSE
-' IT. *** Measured in-tree 2026-09-12 on the soak vehicle: adding this one CON changes
-' exactly one byte in the whole image (offset 233, $FF -> $01).
+' *** THE DEFAULT IS DEBUG_COGS = $FF -- ALL EIGHT COGS DEBUG-ENABLED. *** Measured:
+' adding this one CON changes exactly one byte in the whole image (offset 233, $FF -> $01).
 '
 ' *** THIS MASK KEEPS COGS 0 AND 1, NOT COG 0 ALONE. Cog 0 runs the suite monitor (SUITE
 ' STACK / MAILBOX lines) and cog 1 runs the test body -- silencing either would destroy
@@ -89,22 +88,19 @@ CON
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 #endif
 
-' Mailbox handshake self-check. ARMED ON EVERY SUITE THAT HAS A MONITOR COG, 2026-09-04.
+' Mailbox handshake self-check. ARMED ON EVERY SUITE THAT HAS A MONITOR COG.
 ' A caller stranded in WAITATN cannot report its own strandedness -- it is asleep -- and the
 ' suite summary that would report it is exactly the code a wedged suite never reaches. The
-' monitor cog IS still running: on 2026-09-03 it ticked 25 times through a 105 s fatchain
-' hang, reporting a stable depth and an intact guard, and it could say nothing about the
-' mailbox because only two of thirty suites had ever registered the watch. The instrument
-' that would have named the wedge existed, was already wired into that tick, and was mute.
+' monitor cog IS still running during such a hang, reporting a stable depth and an intact
+' guard, and it can say nothing about the mailbox unless the suite registered the watch.
+' With the check armed, the monitor can name the wedge.
 ' SD_INCLUDE_ALL does NOT imply this, for the same reason it does not imply STACK_CHECK: the
 ' stamp is a hub write inside the timed path, and the characterization instruments must not
 ' be measuring it. A regression suite is not a characterization instrument.
 '
 ' -D MT_NO_MAILBOX_CHECK builds this suite WITHOUT it, and changes nothing else: the export
 ' below and the watch registration in go() are the only two uses in this file. It exists
-' for crossing 40 section A, which asks whether this flag participates in the mount failure
-' -- the flag entered every failing suite in e74853b, between the last green sweep and the
-' first failed mount. A -D is visible to #ifdef here; an exportdef is not, which is why the
+' to answer whether this flag participates in a mount failure. A -D is visible to #ifdef here; an exportdef is not, which is why the
 ' arm keys on MT_NO_MAILBOX_CHECK and not on SD_INCLUDE_MAILBOX_CHECK.
 #ifndef MT_NO_MAILBOX_CHECK
 #pragma exportdef SD_INCLUDE_MAILBOX_CHECK
@@ -290,11 +286,10 @@ PRI runTests() | result, pLabel, freeSpace, handle, bytesRead, vbrSec, fsiSec, v
     ' sp_transfer_8's expiry path falls through to RDPIN on the pin it has just DIRL'd, so it
     ' hands its caller an unmarked byte no caller can tell from data.
     '
-    ' *** THE COMMENT THAT STOOD HERE NAMED THE WRONG CALLER, AND THE ERROR MATTERED. ***
-    ' It said the unmarked byte reaches "readSector's token poll", which put the fault on the
-    ' first data-sector READ. The 2026-09-11 sweep refutes that from its own transcript:
-    ' initCardOnly() -- which reads no sector at all -- returns -3 as well (tests 37, 43, 48).
-    ' The -3 is born in initCard(), not in readSector(). Corrected 2026-09-12.
+    ' *** THE UNMARKED BYTE DOES NOT REACH readSector'S TOKEN POLL FIRST. *** Attributing it
+    ' there would put the fault on the first data-sector READ. But initCardOnly() -- which
+    ' reads no sector at all -- returns -3 as well. The -3 is born in initCard(), not in
+    ' readSector().
     '
     ' initCard() has THREE E_BAD_RESPONSE sites -- CMD0 answering something other than $01
     ' after 5 retries, CMD8 still CRC-refused after MAX_R7_ATTEMPTS, and a CMD58 that
@@ -306,16 +301,16 @@ PRI runTests() | result, pLabel, freeSpace, handle, bytesRead, vbrSec, fsiSec, v
     ' stallSeq packs up to four transfer ORDINALS, lowest byte = first stall. stallOps packs
     ' the matching command opcodes with bit 7 set to mean OCCUPIED, so $BF = occupied|$3F =
     ' RX_OP_NONE = "outside a command frame", which is where the dummy-clock loop lives.
-    ' A reading of seq=$0403_0201 ops=$BFBF_BFBF is the signature bench ROUND 64/67/68
-    ' reproduced 17 times: the FIRST FOUR transfers of initCard, consecutive, then recovery.
+    ' A reading of seq=$0403_0201 ops=$BFBF_BFBF is a reproducible signature:
+    ' the FIRST FOUR transfers of initCard, consecutive, then recovery.
     debug("  DIAG: stallSeq=", uhex_long_(sd.getRxStallSeq()), " stallOps=", uhex_long_(sd.getRxStallOps()))
     ' *** WHICH SIDE OF THE FIRST STALLED TRANSFER FAILED. ***
     ' P2KB p2kbArchSmartPin11101SyncSerialReceive: SYNC_RX raises IN when the configured
     ' count of B-input CLOCK edges has arrived -- the A-input data is merely sampled, so a
     ' card that is not ready still lets IN rise on schedule. sckIn=0 says SCK's 16 transitions
     ' never completed; sckIn=1 says they did and the receiver still reported nothing, which
-    ' points at the MISO pin itself -- in the 2026-09 mount regression, another cog was driving
-    ' it (DOCs/Analysis/MOUNT-ROOT-CAUSE-2026-09-12.md section 13). sckIn=-1 means no transfer
+    ' points at the MISO pin itself -- in one mount regression, another cog was driving
+    ' it. sckIn=-1 means no transfer
     ' stalled, and all three fields are then "not captured", not readings.
     sckIn, sckZ, misoZ := sd.getRxStall1Pins()
     debug("  DIAG: stall1 sckIn=", sdec_(sckIn), " sckZ=", uhex_long_(sckZ), " misoZ=", uhex_long_(misoZ))
@@ -426,12 +421,13 @@ PRI runTests() | result, pLabel, freeSpace, handle, bytesRead, vbrSec, fsiSec, v
     ' ----------------------------------
     ' TEST GROUP: Pin validation AFTER a mount has happened
     ' ----------------------------------
-    ' *** THE PIN-OFFSET GROUP ABOVE RUNS BEFORE ANY MOUNT, AND THAT IS WHY IT PASSED WHILE
-    ' THE DRIVER WAS BROKEN. *** mount() consumed its pin arguments only through start(), and
-    ' called start() only when cog_id == -1; unmount() does not stop the worker. So validation
-    ' ran exactly once per boot, and every mount() after the first discarded its pins and
-    ' returned SUCCESS. Measured 2026-09-01 by SD_mount_cycle_probe: the SAME call this suite
-    ' proves is refused at :205 came back SUCCESS after 108 mount-state transitions.
+    ' *** THE PIN-OFFSET GROUP ABOVE RUNS BEFORE ANY MOUNT, AND THAT ALONE CANNOT SEE A
+    ' VALIDATION GAP AFTER ONE. *** If mount() consumed its pin arguments only through
+    ' start(), and called start() only when cog_id == -1 (unmount() does not stop the
+    ' worker), validation would run exactly once per boot, and every mount() after the first
+    ' would discard its pins and return SUCCESS. SD_mount_cycle_probe measures this: the SAME
+    ' call the group above proves is refused comes back SUCCESS after many mount-state
+    ' transitions if the driver validates only in start().
     '
     ' These two tests are the identical assertions, moved to where the driver has already
     ' mounted. A guard that only ever runs from a cold driver cannot see this class of defect.
@@ -620,7 +616,7 @@ PRI runTests() | result, pLabel, freeSpace, handle, bytesRead, vbrSec, fsiSec, v
         fsiSec := vbrSec + rd16(@sectorBuffer, $30)
     utils.evaluateSubBool(fsiSec > vbrSec, @"FSInfo sector located", true)
 
-    ' PRECONDITION -- PLANTED, NOT ASSUMED (2026-08-20).
+    ' PRECONDITION -- PLANTED, NOT ASSUMED.
     ' E_BAD_FSINFO at unmount is reachable ONLY when the driver cached a real
     ' free count at mount: updateFSInfo() gates on fsi_free_count <> $FFFF_FFFF,
     ' and do_mount sets exactly that sentinel whenever the FSInfo sector is

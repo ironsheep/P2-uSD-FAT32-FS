@@ -8,14 +8,10 @@ byte-identical objects back into one copy, and the merge is a compiler BEHAVIOUR
 language guarantee. `check_single_driver.sh` proves the merge happened; this computes what
 it must prove it for.
 
-⭐ IT REPLACES A HAND-MAINTAINED LIST, AND THAT LIST WAS ALREADY WRONG. The array said
-"derived by inspection 2026-08-26; re-derive if OBJ blocks change" and named five files.
-Run against the tree on 2026-09-03 this finds five as well -- but NOT the same five. It
-adds `SD_stack_probe.spin2`, created 2026-08-29, three days after the list was written and
-never added to it; and it drops `SD_RT_mount_tests.spin2`, which was on the list only for a
-`-D SD_INCLUDE_STACK_REPORT` build whose second declaration was designed away when
-`isp_rt_utilities` stopped declaring the driver. One miss and one stale entry, in eight
-days. A gate whose scope is hand-maintained certifies only history.
+⭐ IT REPLACES A HAND-MAINTAINED LIST, WHICH GOES WRONG IN BOTH DIRECTIONS. A curated array
+misses a probe created after the list was written, and keeps a suite whose second
+declaration was designed away when `isp_rt_utilities` stopped declaring the driver. A gate
+whose scope is hand-maintained certifies only history.
 
 WHAT COUNTS AS A DIAMOND. Paths, not reachability: a root that reaches the driver by one
 route cannot produce two copies of it, however deep that route is. A root with two or more
