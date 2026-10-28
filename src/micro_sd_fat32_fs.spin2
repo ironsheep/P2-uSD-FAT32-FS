@@ -52,8 +52,9 @@
 '   exclusion: SD_INCLUDE_ALL does NOT imply it. It stamps a monotonic sequence number
 '   into the parameter block on the caller side and has the worker echo the number it
 '   actually latched, so a caller that is woken for a command it did not issue says so
-'   instead of silently reading the previous command's status. That stamp is one hub
-'   write inside send_command's critical path, and measurement established what
+'   instead of silently reading the previous command's status. That stamp, with the
+'   in-flight snapshot and wake counter beside it, is several hub accesses inside
+'   send_command's critical path on every call, and measurement established what
 '   statements in a timed path cost -- so it must not ride on a flag
 '   the characterization instruments build with, or every one of them would be measuring
 '   this instead of the driver. It is opt-in for exactly the reason STACK_CHECK is.
@@ -148,16 +149,6 @@
 #ifdef SD_INCLUDE_STACK_REPORT
 #ifndef SD_INCLUDE_STACK_CHECK
 #define SD_INCLUDE_STACK_CHECK                  ' REPORT implies CHECK (file-local is enough; CHECK is consumed only in this file)
-#endif
-#endif
-
-' -D NO_PHASE_INSTRUMENT: the worker-phase instrument compiled out WHOLE -- its writes, its
-' six watch longs and its address stores -- so the image is the one built before
-' the instrument existed (a control arm for A/B comparison, checked by md5). The
-' observer in isp_rt_utilities tests the same symbol, which a -D makes visible to both.
-#ifdef NO_PHASE_INSTRUMENT
-#ifndef SD_NO_PHASE_WRITES
-#define SD_NO_PHASE_WRITES                      ' WHOLE implies WRITES (file-local is enough; the writes are only in this file)
 #endif
 #endif
 
@@ -1286,27 +1277,6 @@ DAT  ' ---- Singleton Control ----
         mb_inflight_cmd                         LONG    0                        ' The command it is waiting on
         mb_inflight_seq                         LONG    0                        ' The sequence it stamped
 
-        ' WORKER PHASE -- WHERE THE WORKER IS, NOT ONLY WHO IS WAITING ON IT. The three longs
-        ' above name the stranded caller; they cannot say what the worker is doing about it.
-        ' These are written by the WORKER at convergence points only (command latch, command
-        ' answer, idle-flush entry/exit, each path component of a directory search, each
-        ' cluster hop, readSector()/writeSector() entry, and the CMD_WRITE_H path's own
-        ' points, WP_WRH_*) -- never inside a burst or a poll
-        ' loop -- and read by an observer cog through mailboxWatchPtr(). The WP_* codes are in
-        ' the Mailbox Handshake Self-Check CON section. They MUST stay directly after
-        ' mb_inflight_seq: the observer indexes the whole block from mb_inflight_cog.
-#ifndef NO_PHASE_INSTRUMENT
-        mb_phase                                LONG    0                        ' WP_* code of the last convergence point the worker passed (0 = WP_IDLE)
-        mb_phase_arg                            LONG    0                        ' What that point was working on: sector, cluster, opcode or sequence -- see the WP_* codes
-        mb_phase_marks                          LONG    0                        ' Phase writes since boot: moving = the worker is still passing convergence points
-        mb_p_rx_timeouts                        LONG    0                        ' Address of diag_rx_timeouts, filled by mailboxWatchPtr(); 0 = SD_INCLUDE_HEALTH not built
-        mb_p_rx_stall_seq                       LONG    0                        ' Address of diag_rx_stall_seq, filled by mailboxWatchPtr(); 0 = SD_INCLUDE_DEBUG not built
-        ' Frozen marks have two readings the phase cannot separate: a worker spinning where no
-        ' mark is, or a worker that is no longer running. The observer runs COGCHK on the cog id
-        ' found here to tell them apart.
-        mb_p_worker_cog                         LONG    0                        ' Address of cog_id, filled by mailboxWatchPtr()
-#endif
-
         ' WAKE ACCOUNTING -- printed only on a desync. An echo one behind means a caller woke
         ' on an attention request that was not its own command's completion. Two sources can
         ' do that and nothing else in the mailbox tells them apart: the worker sent TWO wakes
@@ -1943,15 +1913,6 @@ PUB start(_cs, _mosi, _miso, _sck) : workerCogId
 
       ' Initialize stack guard zone before launching worker
       bytefill(@cog_stack_guard, STACK_GUARD_BYTE, STACK_GUARD_LONGS * 4)
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-      ' The new worker starts idle: a phase left by a previous session's worker describes a
-      ' cog that no longer runs.
-#ifndef SD_NO_PHASE_WRITES
-      ' -D SD_NO_PHASE_WRITES: the DAT stays, the writes go
-      mb_phase := WP_IDLE
-      mb_phase_arg := 0
-#endif
-#endif
 #ifdef SD_INCLUDE_STACK_CHECK
       ' Retain the outgoing session's high-water before the sentinel refill below
       ' erases it -- reportStackDepth() reports the max across ALL sessions, so a
@@ -3286,38 +3247,6 @@ PUB reportStackDepth() : depth
 CON ' ---- Mailbox Handshake Self-Check [SD_INCLUDE_MAILBOX_CHECK] ----
 
 #ifdef SD_INCLUDE_MAILBOX_CHECK
-  ' WORKER PHASE CODES -- the value of mb_phase, and what mb_phase_arg holds beside it.
-  ' Each names the LAST convergence point the worker passed, so a code stays in place
-  ' until the next point overwrites it: a cache-hit readSector() still writes its code.
-  ' isp_rt_utilities carries a name table for these in the same order -- keep the two in
-  ' lockstep.
-  WP_IDLE        = 0                                    ' Between commands; arg = sequence of the last command answered
-  WP_DISPATCH    = 1                                    ' Command latched, arm about to run; arg = the opcode
-  WP_IDLE_FLUSH  = 2                                    ' Background auto-flush, no caller involved; arg = sequence of the last command answered
-  WP_DIR_SEARCH  = 3                                    ' searchDirectory() starting one path component; arg = first sector of the directory scanned
-  WP_CHAIN_HOP   = 4                                    ' readNextSector() crossing into the next cluster; arg = the cluster whose FAT link is read
-  WP_READ_DIR    = 5                                    ' readSector() entered for the directory buffer; arg = sector
-  WP_READ_FAT    = 6                                    ' readSector() entered for the FAT buffer; arg = sector
-  WP_READ_DATA   = 7                                    ' readSector() entered for the data buffer; arg = sector
-  WP_WRITE_DIR   = 8                                    ' writeSector() entered from the directory buffer; arg = sector
-  WP_WRITE_FAT   = 9                                    ' writeSector() entered from the FAT buffer; arg = sector
-  WP_WRITE_DATA  = 10                                   ' writeSector() entered from the data buffer; arg = sector
-  ' CMD_WRITE_H's own convergence points. A short write that neither starts on
-  ' an owed sector boundary nor fills a sector -- every cogcwd write, and most of stress's
-  ' 64-byte ones -- does NO card I/O, so without these the whole command runs between
-  ' WP_DISPATCH and WP_IDLE with no mark at all, and a worker frozen anywhere in it reads
-  ' only as "dispatch cmd=35".
-  ' None of them sits inside a burst or a poll loop: the per-iteration ones (WP_WRH_LOOP,
-  ' WP_WRH_FLUSH, WP_WRH_COPIED) are written at most once each per sector the write touches.
-  WP_WRH_ENTRY    = 11                                  ' do_write_h() entered, before validation; arg = handle as received
-  WP_WRH_ACCEPTED = 12                                  ' do_write_h() validation passed and count > 0; arg = count as received
-  WP_WRH_ALLOC    = 13                                  ' do_write_h() about to allocateCluster() a lazy first cluster; arg = handle
-  WP_WRH_FLUSH    = 14                                  ' do_write_h() about to call flushHandleBuffer() (any of its three sites); arg = h_buf_sector, the sector a DIRTY buffer would write (-1 = none buffered; a clean buffer writes nothing and no write-data mark follows)
-  WP_WRH_ADVANCE  = 15                                  ' writeAdvanceCluster() entered: a write crossing a cluster boundary, before its FAT read (a SD_INCLUDE_DEFRAG reservation step does no I/O and is not marked); arg = the cluster being left
-  WP_WRH_LOOP     = 16                                  ' Head of one do_write_h() loop iteration, before the metadata guard; arg = bytes still to write
-  WP_WRH_COPIED   = 17                                  ' Caller's bytes copied into the handle buffer and position advanced; arg = new h_position
-  WP_WRH_RETURNED = 18                                  ' do_write_h() returned to the dispatcher; arg = its result (bytes written, or a negative code)
-
 PUB mailboxDesyncCount() : count
 '' How many times a caller woke to an echo that was not its own.
 ''
@@ -3365,45 +3294,6 @@ PUB mailboxInflightCmd() : op_cmd
 '' @returns op_cmd - Command opcode
 
   op_cmd := mb_inflight_cmd
-
-PUB mailboxWatchPtr() : p_state
-'' Address of the nine watch longs, in order: in-flight cog, command, sequence; then the
-'' worker's phase (a WP_* code), its argument, the phase-write count; then the address of
-'' the receive-timeout counter and of the receive-stall ordinals (each 0 when its tier is
-'' not built); then the address of the worker's cog id, so an observer can ask COGCHK
-'' whether the worker is still running.
-''
-'' *** THIS EXISTS SO AN OBSERVER CAN WATCH A WEDGE WITHOUT DECLARING THE DRIVER. ***
-'' isp_rt_utilities must not declare micro_sd_fat32_fs -- one OBJ line there put a second
-'' path to the driver into all 28 driver-bearing suites and a driver into a suite that
-'' wants none. Its established answer is that readings arrive as values passed in by the
-'' suite, which already has the driver. A timer-driven observer cannot use a value,
-'' because the value it needs is the one that changes while it watches; it can use this.
-''
-'' THE NINE LONGS ARE CONTIGUOUS BY DECLARATION AND MUST STAY THAT WAY. A reader indexes
-'' them as LONG[p_state][0..8]; anything inserted between them silently re-points every
-'' later index at the wrong field. They are declared together, in one block, for this.
-''
-'' THE THREE ADDRESSES ARE FILLED HERE, on the calling cog, before the address is
-'' handed out -- so they are in place before an observer's first read, even when that read
-'' comes before start(). Addresses rather than values: the observer declares no driver, so
-'' it cannot call getRxTimeoutCount()/getRxStallSeq(), and a copy would need a worker write
-'' on every stall. A tier that is not built leaves its address 0, which means exactly that.
-'' The worker cog id is an address for the same reason: suites register the watch before
-'' mount(), while cog_id is still -1.
-''
-'' @returns p_state - Address of mb_inflight_cog
-
-#ifndef NO_PHASE_INSTRUMENT
-#ifdef SD_INCLUDE_HEALTH
-  mb_p_rx_timeouts := @diag_rx_timeouts
-#endif
-#ifdef SD_INCLUDE_DEBUG
-  mb_p_rx_stall_seq := @diag_rx_stall_seq
-#endif
-  mb_p_worker_cog := @cog_id
-#endif
-  p_state := @mb_inflight_cog
 
 PUB mailboxInflightSeq() : seq_num
 '' The sequence the in-flight caller stamped. Paired with mailboxInflightCmd() it names
@@ -6161,12 +6051,6 @@ PRI fs_worker() | cur_cmd, wr_status
     ' Latched WITH the command and never re-read: from here on mb_seq may be overwritten
     ' by another caller at any instant, and the echo has to name the command we ran.
     mb_worker_seq := mb_seq
-    ' PHASE: the command is latched and no arm has run -- no pin has been touched.
-#ifndef SD_NO_PHASE_WRITES
-    mb_phase_arg := cur_cmd
-    mb_phase := WP_DISPATCH
-    mb_phase_marks++
-#endif
 #endif
 
     DEBUG[CH_API]("  [fs_worker] Received command ", udec_(cur_cmd))
@@ -6189,11 +6073,6 @@ PRI fs_worker() | cur_cmd, wr_status
         mb_seq_echo := mb_worker_seq                                            ' Echo before the wake, always
         mb_atn_sent++                                                           ' wake accounting: this is a wake
         mb_done_ms := GETMS()
-#ifndef SD_NO_PHASE_WRITES
-        mb_phase_arg := mb_worker_seq                                           ' PHASE: answered -- idle again, before the wake
-        mb_phase := WP_IDLE
-        mb_phase_marks++
-#endif
 #endif
         pb_cmd := CMD_NONE
         COGATN(1 << pb_caller)
@@ -6400,13 +6279,6 @@ PRI fs_worker() | cur_cmd, wr_status
 
       CMD_WRITE_H:
         pb_data0 := do_write_h(pb_param0, pb_param1, pb_param2)                 ' handle, buffer, count -> bytes_written
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-#ifndef SD_NO_PHASE_WRITES
-        mb_phase_arg := pb_data0                                                ' PHASE: the write arm returned -- only the answer is left
-        mb_phase := WP_WRH_RETURNED
-        mb_phase_marks++
-#endif
-#endif
         pb_status := pb_data0 < 0 ? pb_data0 : SUCCESS
 
       CMD_SEEK_H:
@@ -6510,13 +6382,6 @@ PRI fs_worker() | cur_cmd, wr_status
 #endif
     mb_atn_sent++                                                               ' wake accounting: this is a wake
     mb_done_ms := GETMS()
-    ' PHASE: the arm has returned and its status is published -- idle again, written
-    ' before the wake so an observer never sees a woken caller beside a busy phase.
-#ifndef SD_NO_PHASE_WRITES
-    mb_phase_arg := mb_worker_seq
-    mb_phase := WP_IDLE
-    mb_phase_marks++
-#endif
 #endif
     pb_cmd := CMD_NONE
     COGATN(1 << pb_caller)                                                      ' Wake the caller
@@ -7793,13 +7658,6 @@ PRI writeAdvanceCluster(handle) : ok | cluster, fat_addr, next_cluster, new_clus
 
   advance_cluster_error := SUCCESS
   cluster := h_cluster[handle]
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-#ifndef SD_NO_PHASE_WRITES
-  mb_phase_arg := cluster                               ' PHASE: a write crossing a cluster boundary -- before its FAT read
-  mb_phase := WP_WRH_ADVANCE
-  mb_phase_marks++
-#endif
-#endif
   if (rd_status := readSector(cluster >> 7 + fat_sec, BUF_FAT)) < 0
     DEBUG[CH_FILE]("  [writeAdvanceCluster] FAT read FAILED for cluster ", udec_(cluster))
     advance_cluster_error := rd_status
@@ -7844,13 +7702,6 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
 ' @local to_write - Bytes to write to current sector
 ' @local new_cluster - Newly allocated cluster
 
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-#ifndef SD_NO_PHASE_WRITES
-  mb_phase_arg := handle                                ' PHASE: the write arm is running -- nothing validated yet
-  mb_phase := WP_WRH_ENTRY
-  mb_phase_marks++
-#endif
-#endif
 ' Validate handle
 
   if NOT validateHandle(handle)
@@ -7870,13 +7721,6 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
   else
     setHandleError(handle, SUCCESS)                          ' Write-on-exit: overwritten below if we stop early
     DEBUG[CH_FILE]("  [do_write_h] handle=", udec_(handle), " pos=", udec_(h_position[handle]), " count=", udec_(count))
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-#ifndef SD_NO_PHASE_WRITES
-    mb_phase_arg := count                               ' PHASE: handle accepted -- the count as the worker received it
-    mb_phase := WP_WRH_ACCEPTED
-    mb_phase_marks++
-#endif
-#endif
 
     ' LAZY FIRST-CLUSTER ALLOCATION (S5): a PC-written empty file carries
     ' start cluster 0, so the first append is the moment its chain must begin.
@@ -7889,13 +7733,6 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
     ' size == 0), so the stale-boundary block below is inapplicable. The
     ' backstop STAYS -- it is the diagnosis this fix answers, not the bug.
     if h_start_clus[handle] < ROOT_CLUSTER AND h_size[handle] == 0
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-#ifndef SD_NO_PHASE_WRITES
-      mb_phase_arg := handle                            ' PHASE: lazy first-cluster allocation about to start
-      mb_phase := WP_WRH_ALLOC
-      mb_phase_marks++
-#endif
-#endif
       new_cluster := allocateCluster(0)                 ' no predecessor -- the do_create call shape
       if new_cluster < 0
         DEBUG[CH_FILE]("  [do_write_h] Lazy first-cluster allocation FAILED: ", sdec_(new_cluster))
@@ -7926,13 +7763,6 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
     ' Advance past sector boundary left by previous write that ended exactly at 512-byte boundary.
     ' Without this, the next write overwrites the unflushed handle buffer before it reaches disk.
     if (h_position[handle] & SECTOR_OFFSET_MASK) == 0 AND h_position[handle] > 0 AND h_buf_sector[handle] == h_sector[handle]
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-#ifndef SD_NO_PHASE_WRITES
-      mb_phase_arg := h_buf_sector[handle]              ' PHASE: the boundary flush a previous full-sector write left owed
-      mb_phase := WP_WRH_FLUSH
-      mb_phase_marks++
-#endif
-#endif
       if (wr_status := flushHandleBuffer(handle)) < 0
         bytes_written := wr_status                     ' Surface I/O failure (sector still dirty -- next sync retries)
         ' wr_status, not E_IO_ERROR: the line above already surfaces the real code, and this
@@ -7972,15 +7802,6 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
 
     bytes_written := 0
     repeat while count > 0
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-#ifndef SD_NO_PHASE_WRITES
-      ' PHASE, at the loop HEAD: once per sector the write touches -- a moving arg here is the
-      ' loop progressing, a frozen one names the iteration it stopped in.
-      mb_phase_arg := count
-      mb_phase := WP_WRH_LOOP
-      mb_phase_marks++
-#endif
-#endif
       ' Data-region write guard: file data lives at/after root_sec. A target below
       ' it means the chain walk landed in FAT/VBR/reserved space -- refuse rather
       ' than corrupt metadata. Correct-by-construction backstop; must never fire
@@ -7993,13 +7814,6 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
         quit                                            ' Otherwise return bytes_written so far (partial), never metadata corruption
       ' Ensure current sector is in handle's buffer
       if h_buf_sector[handle] <> h_sector[handle]
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-#ifndef SD_NO_PHASE_WRITES
-        mb_phase_arg := h_buf_sector[handle]            ' PHASE: evicting the buffered sector (-1 = nothing buffered)
-        mb_phase := WP_WRH_FLUSH
-        mb_phase_marks++
-#endif
-#endif
         ' Flush dirty buffer first if needed
         if (wr_status := flushHandleBuffer(handle)) < 0
           setHandleError(handle, wr_status)
@@ -8043,23 +7857,9 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
       ' Update file size if we've grown past it
       if h_position[handle] > h_size[handle]
         h_size[handle] := h_position[handle]
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-#ifndef SD_NO_PHASE_WRITES
-      mb_phase_arg := h_position[handle]                ' PHASE: this iteration's bytes are in the handle buffer
-      mb_phase := WP_WRH_COPIED
-      mb_phase_marks++
-#endif
-#endif
 
       ' If we've filled this sector, flush and advance to next
       if (h_position[handle] & SECTOR_OFFSET_MASK) == 0 AND count > 0
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-#ifndef SD_NO_PHASE_WRITES
-        mb_phase_arg := h_buf_sector[handle]            ' PHASE: flushing the sector this write just filled
-        mb_phase := WP_WRH_FLUSH
-        mb_phase_marks++
-#endif
-#endif
         ' Flush current (full) sector -- h_buf_sector == h_sector here: the
         ' load/zero-fill above set them equal and HF_DIRTY is set by the copy
         if (wr_status := flushHandleBuffer(handle)) < 0
@@ -8299,15 +8099,6 @@ PRI do_idle_flush() | idx, bAborted, status
     flush_done := true
     return
 
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-  ' PHASE: the worker is doing I/O no caller asked for. Without this, a flush's sector
-  ' writes would read as if they belonged to the last command.
-#ifndef SD_NO_PHASE_WRITES
-  mb_phase_arg := mb_worker_seq
-  mb_phase := WP_IDLE_FLUSH
-  mb_phase_marks++
-#endif
-#endif
   bAborted := false
   repeat idx from 0 TO MAX_OPEN_FILES - 1
     if pb_cmd <> CMD_NONE
@@ -8326,15 +8117,6 @@ PRI do_idle_flush() | idx, bAborted, status
       DEBUG[CH_MOUNT]("  [do_idle_flush] Background FSInfo update FAILED: ", sdec_(fsinfo_error))
       recordFlushError(fsinfo_error)
     flush_done := true
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-  ' PHASE: back to idle whether the flush finished or a command cut it short -- the
-  ' dispatch write for that command follows immediately.
-#ifndef SD_NO_PHASE_WRITES
-  mb_phase_arg := mb_worker_seq
-  mb_phase := WP_IDLE
-  mb_phase_marks++
-#endif
-#endif
 
 PRI recordFlushError(status)
 ' Record the FIRST failure seen by an automatic flush, and keep it.
@@ -9562,13 +9344,6 @@ PRI searchDirectory(name_ptr) : bFound | p_name_83, p_entry, idx, search_sec, jd
     idx := 0
     n_chain_hops := 0                                                                             '  each path component is its own walk -- readNextSector() bounds it against a cyclic chain
     search_parent_sec := n_sec                                                                    '  first sector of the directory this component is scanned in (do_rename's duplicate check starts here)
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-#ifndef SD_NO_PHASE_WRITES
-    mb_phase_arg := n_sec                                                                         '  PHASE: one path component's walk begins -- before its first readSector()
-    mb_phase := WP_DIR_SEARCH
-    mb_phase_marks++
-#endif
-#endif
     DEBUG[CH_DIR]("  [searchDir] Starting search at n_sec=", udec_(n_sec), " for [", lstr_(@entry_buffer, 11), "]")
     if (rd_status := readSector(n_sec, BUF_DIR)) < 0                                                             '  read 1st sector of directory
       DEBUG[CH_DIR]("  [searchDir] Directory read FAILED for sector ", udec_(n_sec))
@@ -9865,13 +9640,6 @@ PRI readNextSector(buf_type) : status | cluster, address, contents, rd_status
   n_sec++
   if ((n_sec - cluster_offset) & (sec_per_clus - 1)) == 0                       '  if next sector is in a different cluster
     cluster := sec2clus(n_sec-1)                                                '   find current cluster number
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-#ifndef SD_NO_PHASE_WRITES
-    mb_phase_arg := cluster                                                     '   PHASE: a cluster hop -- before its FAT readSector()
-    mb_phase := WP_CHAIN_HOP
-    mb_phase_marks++
-#endif
-#endif
     if (rd_status := readSector(cluster >> 7 + fat_sec, BUF_FAT)) < 0                          '   read sector of FAT containing cluster number (128 cluster entries in each FAT sector)
       DEBUG[CH_SECTOR]("  [readNextSector] FAT read FAILED for cluster ", udec_(cluster))
       status := rd_status
@@ -11900,17 +11668,6 @@ PRI readSector(sector, buf_type) : status | _sck, _miso, stream_mode, clk_count,
 ' @local attempt - CRC retry loop counter
 ' @local inject_fail - Targeted fault injection armed for this sector (test hooks only)
 
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-  ' PHASE, at ENTRY: before the cache test and before any pin is touched, so a cache hit
-  ' writes it too and a walk over cached sectors still shows its sector sequence.
-  ' WP_READ_DIR/FAT/DATA are consecutive in BUF_DIR/FAT/DATA order; anything else is data,
-  ' exactly as the case below treats it.
-#ifndef SD_NO_PHASE_WRITES
-  mb_phase_arg := sector
-  mb_phase := WP_READ_DIR + ((buf_type == BUF_DIR OR buf_type == BUF_FAT) ? buf_type : BUF_DATA)
-  mb_phase_marks++
-#endif
-#endif
 ' Select buffer and cache based on type
 
   case buf_type
@@ -12711,16 +12468,6 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 ' @local attempt - Write attempt number, 1..MAX_WRITE_CRC_RETRIES (CRC retry loop)
 ' @local busy_status - waitBusyComplete() result after a rejected block; a re-send needs SUCCESS
 
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-  ' PHASE, at ENTRY: before the metadata floor and before any pin is touched.
-  ' WP_WRITE_DIR/FAT/DATA are consecutive in BUF_DIR/FAT/DATA order; anything else is
-  ' data, exactly as the case below treats it.
-#ifndef SD_NO_PHASE_WRITES
-  mb_phase_arg := sector
-  mb_phase := WP_WRITE_DIR + ((buf_type == BUF_DIR OR buf_type == BUF_FAT) ? buf_type : BUF_DATA)
-  mb_phase_marks++
-#endif
-#endif
 ' Select buffer and cache based on type
 
   case buf_type

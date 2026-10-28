@@ -57,12 +57,6 @@ CON
   ' See prepWatchedStack() for the mechanism and the bench measurements.
   LOADER_SETTLE_MS   = 250
 
-  ' Consecutive UNCHANGED observer ticks before the wedge is declared. At PROGRESS_MS = 5_000
-  ' that is 60 s of a completely motionless mailbox AND stack depth. Deliberately well past
-  ' any single driver command: the write busy ceiling is 1 s, the read token wait is the
-  ' CSD-derived read timeout, and ACMD41 is 2 s -- so no ONE command can hold this pinned.
-  WEDGE_TICKS        = 12
-
   ' Mirrors micro_sd_fat32_fs.reportStackDepth()'s "this build cannot answer" return.
   ' Kept as a named constant rather than a bare -2 so the two files can be grepped together.
   NO_STACK_INSTRUMENTATION = -2
@@ -116,59 +110,6 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
   ' Program-global by the same argument as the ledger: one suite in flight per binary.
   watchedStack      LONG    0            ' Base of the launched suite cog's stack, 0 = none registered
   watchedLongs      LONG    0            ' Its length in longs
-  watchedMailbox    LONG    0            ' Driver's watch block (in-flight triple, worker phase, counter addresses), 0 = not registered
-
-  ' *** WEDGE DECLARATION -- state for saying it ONCE. ***
-  ' A wedged 600 s run would otherwise produce 120 IDENTICAL mailbox lines. The diagnosis is in
-  ' the second tick; the other 119 lines would be the same sentence repeated, and a reader has to
-  ' scroll all of them to be sure nothing changed. These carry the previous reading so the
-  ' observer can say "this has not moved for N ticks" once, in one line, and then stay quiet.
-  wedgeCog          LONG    -1           ' cog id from the previous tick, -1 = none seen yet
-  wedgeCmd          LONG    -1           ' command from the previous tick
-  wedgeSeq          LONG    -1           ' sequence from the previous tick
-  wedgeDepth        LONG    -1           ' suite-cog stack depth from the previous tick
-  wedgeTicks        LONG    0            ' consecutive ticks with ALL FOUR unchanged
-  wedgeSaid         LONG    0            ' non-zero once the declaration has been printed
-
-  ' *** INVARIANT WATCH -- the observer checks the mailbox between ticks, not only on them. ***
-  ' Five-second ticks bracket a fault to within five seconds and cannot say what moved first.
-  ' Between ticks cog 0 has nothing to do, so it re-reads the fields the driver ALREADY
-  ' publishes and checks rules the protocol itself guarantees; the FIRST violation of each rule
-  ' is printed at once, with the whole mailbox, because the run may not live to the next tick.
-  ' Read-only: no driver line, no driver call, no pin.
-  invTripped        LONG    0            ' bit per invariant: set once it has been reported
-  invAllowUncalled  LONG    0            ' non-zero: a suite that issues commands outside send_command (async)
-  invLastMarks      LONG    0            ' phase marks at the previous consistent sample
-  invLastAtn        LONG    0            ' atn_sent at the previous consistent sample
-  invLastWakes      LONG    0            ' wakes at the previous consistent sample
-  invHaveLast       LONG    0            ' non-zero once one consistent sample has been taken
-  invStoppedCount   LONG    0            ' consecutive samples with the worker cog not running
-  invSamples        LONG    0            ' consistent samples taken -- printed with every trip
-  invLockValue      LONG    0            ' api_lock at the previous sample
-  invLockCog        LONG    -1           ' worker cog at the previous sample (a restart may take a new lock)
-  invLockSeen       LONG    0            ' non-zero once api_lock has been sampled under a running worker
-  invPinSeen        LONG    0            ' OR of every P15..P14 bit that has left its idle level
-  invPinBase        LONG    -1           ' P15..P14 at the first sample -- the adapter's idle levels; -1 = not yet read
-
-  ' *** IMAGE DIFF -- WHO WROTE WHERE. *** A failing 350 MHz run can show this file's own DAT
-  ' overwritten (watchedMailbox reading back as $137) and cog 0 reading
-  ' call-frame words as its arguments. Neither says WHO wrote. The bytes do: the observer copies
-  ' the whole program image to SHADOW_BASE before the suite runs, and at the FIRST trip prints
-  ' every run of longs that differs. Offline, the map sorts each run into code (never written --
-  ' any run there is the finding), DAT variables and stacks; the old/new values fingerprint the
-  ' writer (sector bytes, frame words, a pointer). Read-only against the image; prints once.
-  shadowLongs       LONG    0            ' longs copied from hub $0 at launch; 0 = no snapshot taken
-  shadowDumped      LONG    0            ' non-zero once the diff has been printed
-
-  ' *** A SECOND WITNESS FOR THE FIRST ONE. *** Cog 0 can die silently mid-suite -- no trip, so
-  ' no diff -- and show only as missing totals. Cog 0 bumps obsBeat on every poll; the suite cog looks at
-  ' it from startTest(), and when it has not moved for OBS_DOWN_MS it says whether cog 0 is STOPPED or
-  ' running-but-hung, and takes the image diff itself. Once.
-  obsBeat           LONG    0            ' cog 0's poll counter
-  obsLastBeat       LONG    0            ' obsBeat as the suite cog last saw it
-  obsLastMoveMs     LONG    0            ' when the suite cog last saw it move
-  obsDownSaid       LONG    0            ' non-zero once OBSERVER DOWN has been printed
-  sessionEnded      LONG    0            ' non-zero once endSession() has printed END_SESSION
 
 DAT { card profile cache - populated by cacheCardProfile() }
 
@@ -228,8 +169,6 @@ PUB startTest(pTestDescription)
     '  now show new test info
     debug(" ")  ' blank line
     debug("* Test #", udec_(numberTests), ": ", zstr_(pTestDescription))
-    checkObserver()
-
 
 PUB showSubTestResults() | passScaled, failScaled, total, executed
 '' Display accumulated sub-test results and reset counters
@@ -975,60 +914,7 @@ PUB reportWorkerStacks(pStacks, nWorkers, nLongs) | idx, strideBytes, pStack, de
             startTest(@"worker stack watermark within bounds")
             recordFail()
 
-PUB registerMailboxWatch(pState)
-'' Register the driver's in-flight mailbox triple so the progress line can report it.
-''
-'' *** WHAT THIS BUYS: A WEDGE THAT SPEAKS. *** A caller stranded in WAITATN cannot report
-'' its own strandedness -- it is asleep -- and the suite summary that would have reported
-'' it is exactly the code a wedged suite never reaches. The observer on cog 0 is still
-'' running, and with this it can name the cog, the command and the handshake that stopped.
-''
-'' An ADDRESS and not an object: this file declares no driver and must not. The suite,
-'' which already has one, passes sd.mailboxWatchPtr() here. Builds without
-'' SD_INCLUDE_MAILBOX_CHECK never call this, and the tick then says NOT ARMED.
-''
-'' @param pState - From the driver's mailboxWatchPtr(); nine contiguous longs -- the
-''                 in-flight triple, the worker phase triple, two counter addresses, and
-''                 the address of the worker's cog id -- followed in the driver's DAT by
-''                 mb_atn_sent, mb_wakes and mb_done_ms ([9]..[11]), which the invariant
-''                 watch also reads
-
-    watchedMailbox := pState
-
-PUB invariantTrippedMask() : mask
-'' Which mailbox invariants have tripped (bit n = INV_* n). For the watch's own self-test,
-'' which plants each violation and must see each bit set.
-
-    mask := invTripped
-
-PUB allowUncalledDispatch()
-'' Tell the invariant watch that this suite legitimately issues driver commands outside
-'' send_command(). The async API (startReadHandle/startWriteHandle) writes pb_cmd without the
-'' in-flight caller fields, so for such a suite "a command with no caller in flight" is the
-'' design, not a phantom. Call once, before the first async start.
-
-    invAllowUncalled := 1
-
-PUB endSession()
-'' Print the harness's END_SESSION marker, and record that the run reached it on purpose -- so
-'' parkTop() can tell a finished run from one that fell out of its top method.
-
-    sessionEnded := 1
-    debug("END_SESSION")
-
-PUB parkTop(pWho)
-'' The last statement of a cog's base frame. Without it, a Spin2 cog whose top method returns or
-'' aborts is COGSTOPped by the interpreter in silence. A finished run (END_SESSION printed) parks
-'' quietly; anything else got here by an unexpected return or abort and says so. Never returns:
-'' the cog stays alive so its state can still be inspected.
-''
-'' @param pWho - Text naming the cog, for the report
-
-    ifnot sessionEnded
-        debug("  *** ", zstr_(pWho), " LEFT ITS TOP METHOD -- unexpected return or abort; parked so the cog stays inspectable")
-    repeat
-
-PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak | elapsed, started, nextTick, pollStart
+PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak | elapsed, started, nextTick
 '' Watch a launched suite cog until it finishes, then report what its stack did.
 ''
 '' *** COG 0 IS A MONITOR HERE, NOT A PARTICIPANT. *** It touches no SD hardware, allocates
@@ -1070,7 +956,6 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak 
 
   started := getms()
   nextTick := PROGRESS_MS
-  takeImageShadow(@started)                             ' everything below this frame: the image, its VAR, cog 0's base
 
   ' A reading BEFORE the first tick. Without it the earliest sample is PROGRESS_MS in,
   ' and for a suite that saturates its stack early, the
@@ -1079,14 +964,7 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak 
   reportStackTick(0, pStack, nStackLongs)
 
   repeat
-    ' Spend the poll interval checking the mailbox invariants instead of sleeping through it.
-    ' Cog 0 has no other work here, and its hub reads use its own slot, so no other cog waits.
-    pollStart := getms()
-    repeat
-      checkMailboxInvariants(getms() - started)
-      checkForeignPins(getms() - started)
-      obsBeat++
-    while getms() - pollStart < POLL_MS
+    waitms(POLL_MS)
     elapsed := getms() - started
     ' One short line per tick. The suite that HANGS is the one whose stack we most want,
     ' and it is exactly the one that never reaches the summary below -- so the reading has
@@ -1094,23 +972,11 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak 
     if elapsed >= nextTick
       nextTick += PROGRESS_MS
       reportStackTick(elapsed, pStack, nStackLongs)
-    ' The suite cog's base frame cannot tell its own legitimate end from a fall-out, but the
-    ' observer can: the suite sets its done flag on the way out, so a stopped cog with the flag
-    ' still clear left its top method by an unexpected return or abort.
-    if LONG[pDoneFlag] == 0 and not cogchk(suiteCog)
-      debug("  *** SUITE COG ", udec_(suiteCog), " STOPPED without finishing -- unexpected return or abort out of its top method")
-      dumpImageDiff()
-      quit
   while LONG[pDoneFlag] == 0 AND elapsed < timeoutMs
 
   peak := stk.getStackDepth(pStack, nStackLongs)
-  reportInvariantWatch()
 
-  if LONG[pDoneFlag] == 0 and not cogchk(suiteCog)
-    debug("* SUITE COG: STOPPED without finishing after ", udec_(elapsed), " ms -- reporting anyway")
-    startTest(@"suite cog finished without leaving its top method early")
-    recordFail()
-  elseif LONG[pDoneFlag] == 0
+  if LONG[pDoneFlag] == 0
     cogstop(suiteCog)
     debug("* SUITE COG: TIMED OUT after ", udec_(elapsed), " ms -- reporting anyway")
     startTest(@"suite cog finished within its budget")
@@ -1205,417 +1071,6 @@ PRI reportStackTick(elapsedMs, pStack, nStackLongs) | depth
         debug("* SUITE STACK: t=", udec_(elapsedMs / 1000), "s depth=SATURATED at ", udec_(nStackLongs), " (a floor, not a peak) guard=", zstr_(guardText(pStack, nStackLongs)), " clkfreq=", udec_(LONG[CLKFREQ_HUB_ADDR]), " clkmode=", uhex_long_(LONG[CLKMODE_HUB_ADDR]))
     else
         debug("* SUITE STACK: t=", udec_(elapsedMs / 1000), "s depth=", udec_(depth), " of ", udec_(nStackLongs), " guard=", zstr_(guardText(pStack, nStackLongs)), " clkfreq=", udec_(LONG[CLKFREQ_HUB_ADDR]), " clkmode=", uhex_long_(LONG[CLKMODE_HUB_ADDR]))
-
-    reportMailboxTick()
-
-PRI reportMailboxTick()
-' What the driver's mailbox is doing right now, for a suite that may never speak again.
-'
-' A cog id that stays PINNED across successive ticks, on the same command and the same
-' sequence, IS the stranded-caller limb: the worker woke somebody else and this caller
-' will sleep in WAITATN forever. A -1 says no caller is waiting, which for a suite making
-' no progress points away from the mailbox and back at the suite cog itself. Those are
-' the two mechanisms under test, and this line separates them without stopping anything.
-
-    ' *** IT SAYS "NOT ARMED" RATHER THAN SAYING NOTHING. ***
-    ' Returning silently would reason that a build without SD_INCLUDE_MAILBOX_CHECK simply
-    ' never registers and the line stays silent. That reasoning spends ABSENCE as evidence,
-    ' and absence is not evidence on this rig at all: a three-second, single-cog, read-only
-    ' identify can emit END_SESSION with EVERY ONE of its output lines dropped. So a tick
-    ' with no MAILBOX line under it could mean the suite never armed the watch, or could
-    ' mean the line was armed, printed, and lost -- and those are opposite readings of a
-    ' hang. The state is on the line either way.
-    if watchedMailbox == 0
-        debug("  MAILBOX: NOT ARMED -- no SD_INCLUDE_MAILBOX_CHECK, or this suite never registered")
-        return
-
-    declareWedgeIfPinned()
-
-    if LONG[watchedMailbox][0] < 0
-        debug("  MAILBOX: idle (no caller waiting)")
-    else
-        debug("  MAILBOX: cog ", udec_(LONG[watchedMailbox][0]), " waiting on cmd ", udec_(LONG[watchedMailbox][1]), " seq ", udec_(LONG[watchedMailbox][2]))
-
-#ifndef NO_PHASE_INSTRUMENT
-#ifndef OBS_NO_PHASE_LINE
-    ' -D OBS_NO_PHASE_LINE: the MAILBOX line stays, the WORKER line goes
-    reportWorkerPhase()
-#endif
-#endif
-
-#ifndef NO_PHASE_INSTRUMENT
-' -D NO_PHASE_INSTRUMENT (control arm): the driver drops the worker-phase longs
-' this reads, so the four methods below go with them -- the image is the pre-instrument one.
-PRI reportWorkerPhase() | phase, arg, marks, pRxTimeouts, pRxStallSeq, pArgName
-' Where the driver's WORKER is, printed as the one line right after the MAILBOX line.
-'
-' The MAILBOX line names the caller that is stuck; this one names what the worker is doing
-' about it. Pre-registered readings for a pinned MAILBOX line, compared tick to tick:
-'   marks MOVING, phase/value changing -> a loop of bounded operations; the value sequence
-'                                         names the walk.
-'   marks FROZEN, phase/value constant -> the worker stopped at that point: an unbounded
-'                                         wait there, or a cog no longer running.
-'                                         rxTimeouts climbing says it is stalling there.
-'   phase=idle                          -> the worker is not on this command. doneSeq equal to
-'                                         the waiting seq: it answered and the caller never
-'                                         woke. doneSeq below it: it never picked it up.
-' Words, not numbers, so the reading is pre-registered on words. The counter fields print
-' "not-built" rather than a number when the driver was compiled without their tier (the
-' driver fills their addresses in mailboxWatchPtr(), so 0 means that and nothing else): an
-' absent counter is not a zero.
-'
-' cog= SPLITS THE FROZEN-MARKS READING IN TWO. "running" with frozen marks is a
-' worker executing somewhere no mark is; "STOPPED" is a worker that is no longer executing at
-' all, and no amount of marking would ever have moved.
-
-    phase := LONG[watchedMailbox][3]
-    arg := LONG[watchedMailbox][4]
-    marks := LONG[watchedMailbox][5]
-    pRxTimeouts := LONG[watchedMailbox][6]
-    pRxStallSeq := LONG[watchedMailbox][7]
-
-    ' WP_WRH_RETURNED carries do_write_h()'s result, which is negative on failure; udec_ would
-    ' print a code as a ten-digit number, so a failure is named and printed as its magnitude.
-    pArgName := phaseArgName(phase)
-    if phase == 18 and arg < 0
-        pArgName := @"result(negative code, magnitude)"
-        arg := -arg
-
-    if pRxTimeouts == 0
-        debug("  WORKER: phase=", zstr_(phaseName(phase)), " ", zstr_(pArgName), "=", udec_(arg), " marks=", udec_(marks), " rxTimeouts=not-built stallSeq=not-built cog=", zstr_(workerCogState()))
-    elseif pRxStallSeq == 0
-        debug("  WORKER: phase=", zstr_(phaseName(phase)), " ", zstr_(pArgName), "=", udec_(arg), " marks=", udec_(marks), " rxTimeouts=", udec_(LONG[pRxTimeouts]), " stallSeq=not-built cog=", zstr_(workerCogState()))
-    else
-        debug("  WORKER: phase=", zstr_(phaseName(phase)), " ", zstr_(pArgName), "=", udec_(arg), " marks=", udec_(marks), " rxTimeouts=", udec_(LONG[pRxTimeouts]), " stallSeq=", uhex_long_(LONG[pRxStallSeq]), " cog=", zstr_(workerCogState()))
-
-PRI workerCogState() : pText | pCogId, workerCog
-' Whether the driver's worker cog is still executing, read with COGCHK from this cog --
-' read-only, no pin, no driver call. The cog id comes through the watch block's ninth long,
-' an ADDRESS, because the watch is registered before mount() has launched the worker.
-
-    pCogId := LONG[watchedMailbox][8]
-    if pCogId == 0
-        pText := @"not-built"
-    else
-        workerCog := LONG[pCogId]
-        if workerCog < 0 or workerCog > 7
-            pText := @"not-started"
-        elseif cogchk(workerCog)
-            pText := @"running"
-        else
-            pText := @"STOPPED"
-
-PRI phaseName(phase) : pText
-' The driver's WP_* phase code as a word. Mirrors micro_sd_fat32_fs's WP_* CON list in its
-' Mailbox Handshake Self-Check section, in the same order -- keep the two in lockstep.
-' This file declares no driver, so it cannot name the driver's constants.
-
-    case phase
-        0:     pText := @"idle"
-        1:     pText := @"dispatch"
-        2:     pText := @"idle-flush"
-        3:     pText := @"dir-search"
-        4:     pText := @"chain-hop"
-        5:     pText := @"read-dir"
-        6:     pText := @"read-fat"
-        7:     pText := @"read-data"
-        8:     pText := @"write-dir"
-        9:     pText := @"write-fat"
-        10:    pText := @"write-data"
-        11:    pText := @"wrh-entry"
-        12:    pText := @"wrh-accepted"
-        13:    pText := @"wrh-alloc"
-        14:    pText := @"wrh-flush"
-        15:    pText := @"wrh-advance"
-        16:    pText := @"wrh-loop"
-        17:    pText := @"wrh-copied"
-        18:    pText := @"wrh-returned"
-        other: pText := @"UNKNOWN-CODE"
-
-PRI phaseArgName(phase) : pText
-' What the phase argument holds for that phase, so the line never calls a cluster a sector.
-
-    case phase
-        0, 2:  pText := @"doneSeq"
-        1:     pText := @"cmd"
-        4, 15: pText := @"cluster"
-        3, 5..10, 14: pText := @"sector"
-        11, 13: pText := @"handle"
-        12:    pText := @"count"
-        16:    pText := @"remaining"
-        17:    pText := @"position"
-        18:    pText := @"result"
-        other: pText := @"arg"
-#endif
-
-CON ' ---- Mailbox invariant watch ----
-
-  INV_PHANTOM        = 0          ' a caller-only phase while no caller is in flight
-  INV_CMD_MISMATCH   = 1          ' the worker latched a command other than the in-flight caller's
-  INV_IMPLAUSIBLE    = 2          ' a published field holds a value no code writes
-  INV_COUNTER_BACK   = 3          ' a monotonic counter went backwards
-  INV_FOREIGN_WAKE   = 4          ' callers woke more often than the worker signalled
-  INV_WORKER_STOPPED = 5          ' the worker cog is no longer executing
-  INV_LOCK           = 6          ' api_lock is not an allocatable lock, or changed under a running worker
-  INV_PIN_ONE        = 7          ' P14 or P15 read high -- the third socket's LED / card-power pins
-  INV_PIN_BOTH       = 8          ' P14 and P15 read high together (the symptom as seen on the bench)
-
-  ' The third socket's adapter (P8-P15): P14 drives an indicator LED, P15 switches 3.3 V to the card.
-  ' No code in any suite or the driver addresses them, so either reading high means something drove
-  ' a pin it does not own. Read with pinread() only -- this cog never drives them.
-  WATCH_PIN_LED      = 14
-  WATCH_PIN_POWER    = 15
-  INV_LAST_PHASE     = 18         ' highest WP_* code (WP_WRH_RETURNED) -- lockstep with phaseName()
-
-  ' Where pb_cmd sits relative to the registered pointer (@mb_inflight_cog). In the driver's DAT,
-  ' pb_cmd..pb_data1 (9 longs) are followed under SD_INCLUDE_MAILBOX_CHECK by mb_seq..mb_bad_cmd
-  ' (9 longs) and then mb_inflight_cog; the watch is only ever registered in a MAILBOX_CHECK
-  ' build, so the offset is fixed. Used ONLY to print the snapshot, never to decide a trip.
-  MB_PB_CMD_INDEX    = -18
-
-  ' The image diff's copy lives in free hub well above every suite image (the largest is under
-  ' 80 KB) and well below the debugger's protected top 16 KB. Cog 0's own stack starts at the
-  ' image end and grows only a few hundred longs, so nothing of ours reaches here.
-  SHADOW_BASE        = $4_0000
-  SHADOW_MAX_LONGS   = $3_0000 >> 2   ' copy no more than 192 KB, so the copy stays below $7_0000
-  SHADOW_MAX_RUNS    = 400            ' bound the printout; a flood says as much as its first 400 runs
-  SHADOW_STACK_BYTES = 1024           ' cog 0's frames above the snapshot point -- their return words say where it was
-  OBS_DOWN_MS        = 500            ' cog 0 polls every ~25 us; half a second without a beat is not a slow poll
-
-PRI checkMailboxInvariants(tMs) | ph1, arg, mk1, cog, cmd, seq, ph2, mk2, wakes, atn, pCogId, workerCog
-' One consistent sample of the driver's published mailbox state, checked against rules the
-' protocol itself guarantees. Called continuously by observeSuiteCog() between ticks.
-'
-' CONSISTENCY. Phase and marks are read on both sides of the other fields, and the sample is
-' used only if neither moved. The worker marks WP_IDLE BEFORE it wakes a caller (driver
-' fs_worker, "written before the wake"), and a caller clears mb_inflight_cog only AFTER it
-' wakes (send_command), so with marks unchanged the caller fields and the phase belong to the
-' same moment -- a completion cannot straddle the sample.
-
-#ifndef NO_PHASE_INSTRUMENT
-  if watchedMailbox == 0
-    return
-
-  ph1 := LONG[watchedMailbox][3]
-  mk1 := LONG[watchedMailbox][5]
-  arg := LONG[watchedMailbox][4]
-  cog := LONG[watchedMailbox][0]
-  cmd := LONG[watchedMailbox][1]
-  seq := LONG[watchedMailbox][2]
-  ph2 := LONG[watchedMailbox][3]
-  mk2 := LONG[watchedMailbox][5]
-  if ph1 <> ph2 or mk1 <> mk2
-    return
-  invSamples++
-
-  ' PHANTOM. The caller sets mb_inflight_cog before it writes pb_cmd and clears it only after
-  ' the worker has marked idle, so a phase that only a caller's command reaches -- the latch
-  ' (1) or the write-handle path (11..18) -- can never coexist with "no caller in flight".
-  ' Idle-flush phases are excluded: the worker runs them with no caller by design.
-  if cog == -1 and invAllowUncalled == 0
-    if ph1 == 1 or (ph1 >= 11 and ph1 <= INV_LAST_PHASE)
-      tripInvariant(INV_PHANTOM, @"PHANTOM (a command phase with no caller in flight)", tMs, ph1, arg, cog, cmd, seq)
-
-  ' WRONG COMMAND. At the latch the worker publishes the command it took (phase 1, arg = cmd).
-  ' Required on two consecutive consistent samples, so an arg written for the NEXT phase but not
-  ' yet followed by its phase write cannot be read as a mismatch.
-  if ph1 == 1 and cog <> -1 and arg <> cmd
-    if invHaveLast and mk1 == invLastMarks
-      tripInvariant(INV_CMD_MISMATCH, @"WRONG COMMAND (worker latched a command other than the in-flight caller's)", tMs, ph1, arg, cog, cmd, seq)
-
-  ' IMPOSSIBLE VALUES. No code writes these.
-  if cog < -1 or cog > 7 or ph1 < 0 or ph1 > INV_LAST_PHASE or seq < 0
-    tripInvariant(INV_IMPLAUSIBLE, @"IMPOSSIBLE VALUE in the published mailbox", tMs, ph1, arg, cog, cmd, seq)
-
-  ' FOREIGN WAKE. wakes is read FIRST: atn_sent only grows, so reading it second can only make
-  ' wakes > atn_sent harder to see, never invent it. Callers' wakes++ are not atomic across
-  ' cogs, which can only lose counts (wakes LOW), never add them.
-  wakes := LONG[watchedMailbox][10]
-  atn := LONG[watchedMailbox][9]
-  if wakes > atn
-    tripInvariant(INV_FOREIGN_WAKE, @"FOREIGN WAKE (callers woke more often than the worker signalled)", tMs, ph1, arg, cog, cmd, seq)
-
-  if invHaveLast
-    if mk1 - invLastMarks < 0 or atn - invLastAtn < 0 or wakes - invLastWakes < 0
-      if (invTripped & (1 << INV_COUNTER_BACK)) == 0
-        tripInvariant(INV_COUNTER_BACK, @"COUNTER WENT BACKWARDS (marks, atn_sent or wakes)", tMs, ph1, arg, cog, cmd, seq)
-        ' The values it went back FROM -- without these the report cannot say which counter moved.
-        debug("  *** INVARIANT PREVIOUS SAMPLE: marks=", sdec_(invLastMarks), " atnSent=", sdec_(invLastAtn), " wakes=", sdec_(invLastWakes), " | this sample: marks=", sdec_(mk1), " atnSent=", sdec_(atn), " wakes=", sdec_(wakes))
-  invLastMarks := mk1
-  invLastAtn := atn
-  invLastWakes := wakes
-  invHaveLast := 1
-
-  ' WORKER STOPPED. stop() runs COGSTOP and then cog_id := -1 one statement later, so a single
-  ' sample can land between them; two consecutive samples cannot.
-  pCogId := LONG[watchedMailbox][8]
-  if pCogId <> 0
-    workerCog := LONG[pCogId]
-    if workerCog >= 0 and workerCog <= 7 and NOT cogchk(workerCog)
-      if ++invStoppedCount == 2
-        tripInvariant(INV_WORKER_STOPPED, @"WORKER STOPPED (cog_id names a cog that is not executing)", tMs, ph1, arg, cog, cmd, seq)
-    else
-      invStoppedCount := 0
-
-    ' LOCK. api_lock is the long after cog_id in the driver's DAT. LOCKTRY uses only D[3:0]
-    ' (P2KB p2kbPasm2Locktry), so a value outside 0..14 while the worker runs makes a caller take
-    ' LOCK[15] -- the debugger's lock, which every printing or starting cog then waits on -- and
-    ' a value that CHANGES under a running worker splits the lock between callers. stop() sets
-    ' it to -1 only after cog_id is -1, so "worker running" excludes that legitimate value.
-    if workerCog >= 0 and workerCog <= 7
-      if LONG[pCogId][1] < 0 or LONG[pCogId][1] > 14
-        tripInvariant(INV_LOCK, @"LOCK NUMBER INVALID (api_lock not 0..14 while the worker runs)", tMs, ph1, LONG[pCogId][1], cog, cmd, seq)
-      elseif invLockSeen and workerCog == invLockCog and LONG[pCogId][1] <> invLockValue
-        tripInvariant(INV_LOCK, @"LOCK NUMBER CHANGED under a running worker", tMs, ph1, LONG[pCogId][1], cog, cmd, seq)
-      invLockValue := LONG[pCogId][1]
-      invLockCog := workerCog
-      invLockSeen := 1
-#endif
-
-#ifndef NO_PHASE_INSTRUMENT
-PRI tripInvariant(bit, pName, tMs, ph, arg, cog, cmd, seq) | pBlock
-' Report the FIRST violation of one invariant, with the whole mailbox as it stands now. Later
-' violations of the same rule stay silent -- the first is the one that precedes the damage.
-
-  if invTripped & (1 << bit)
-    return
-  invTripped |= 1 << bit
-  pBlock := watchedMailbox
-  debug("  *** INVARIANT: ", zstr_(pName), " at t=", udec_(tMs), " ms, consistent sample ", udec_(invSamples))
-  debug("  *** INVARIANT SAMPLE: phase=", zstr_(phaseName(ph)), " arg=", sdec_(arg), " inflight cog=", sdec_(cog), " cmd=", sdec_(cmd), " seq=", sdec_(seq), " worker cog=", zstr_(workerCogState()))
-  debug("  *** INVARIANT PB: cmd=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX]), " status=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 1]), " caller=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 2]), " p0=", uhex_long_(LONG[pBlock][MB_PB_CMD_INDEX + 3]), " p1=", uhex_long_(LONG[pBlock][MB_PB_CMD_INDEX + 4]), " p2=", uhex_long_(LONG[pBlock][MB_PB_CMD_INDEX + 5]), " p3=", uhex_long_(LONG[pBlock][MB_PB_CMD_INDEX + 6]), " d0=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 7]))
-  debug("  *** INVARIANT MB: seq=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 9]), " echo=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 10]), " next=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 11]), " workerSeq=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 12]), " mismatches=", sdec_(LONG[pBlock][MB_PB_CMD_INDEX + 13]), " marks=", sdec_(LONG[pBlock][5]), " atnSent=", sdec_(LONG[pBlock][9]), " wakes=", sdec_(LONG[pBlock][10]), " doneMs=", sdec_(LONG[pBlock][11]))
-  dumpImageDiff()
-#endif
-
-PRI takeImageShadow(pEnd)
-' Copy hub $0 up to pEnd -- the whole program image, its VAR blocks and the base of cog 0's stack --
-' to SHADOW_BASE, so the first trip can say which longs changed since. Called once, at launch.
-
-  shadowLongs := ((pEnd + SHADOW_STACK_BYTES) >> 2) <# SHADOW_MAX_LONGS   ' and cog 0's live frames above it
-  longmove(SHADOW_BASE, 0, shadowLongs)
-
-PRI dumpImageDiff() | idx, runStart, runCount
-' Print every run of longs that differs from the launch snapshot, once. Each line gives the run's
-' hub address and length in longs and its first two longs before and after. Most runs are data the
-' suite legitimately wrote; the map tells them apart offline.
-
-  if shadowLongs == 0 or shadowDumped
-    return
-  shadowDumped := 1
-  debug("  *** IMAGE DIFF: hub $0..", uhex_long_(shadowLongs << 2), " against the launch snapshot")
-  runStart := -1
-  runCount := 0
-  repeat idx from 0 to shadowLongs
-    if idx < shadowLongs and LONG[0][idx] <> LONG[SHADOW_BASE][idx]
-      if runStart < 0
-        runStart := idx
-    elseif runStart >= 0
-      debug("  IMGDIFF ", uhex_long_(runStart << 2), " n=", udec_(idx - runStart), " old=", uhex_long_(LONG[SHADOW_BASE][runStart]), " ", uhex_long_(LONG[SHADOW_BASE][runStart + 1]), " new=", uhex_long_(LONG[0][runStart]), " ", uhex_long_(LONG[0][runStart + 1]), " ", uhex_long_(LONG[0][runStart + 2]), " ", uhex_long_(LONG[0][runStart + 3]))
-      runStart := -1
-      if ++runCount >= SHADOW_MAX_RUNS
-        debug("  *** IMAGE DIFF: TRUNCATED at ", udec_(SHADOW_MAX_RUNS), " runs")
-        quit
-  debug("  *** IMAGE DIFF END: ", udec_(runCount), " runs")
-
-PRI checkObserver() | beat
-' Run by the SUITE cog from startTest(): is cog 0 still polling? Only meaningful once the observer has
-' taken its snapshot, and never on cog 0 itself (its own timeout path calls startTest too).
-
-  if shadowLongs == 0 or obsDownSaid or cogid() == 0
-    return
-  beat := obsBeat
-  if beat <> obsLastBeat or obsLastMoveMs == 0
-    obsLastBeat := beat
-    obsLastMoveMs := getms()
-    return
-  if getms() - obsLastMoveMs < OBS_DOWN_MS
-    return
-  obsDownSaid := 1
-  debug("  *** OBSERVER DOWN: cog 0 is ", zstr_(cogchk(0) ? @"RUNNING but not polling (hung)" : @"STOPPED"), " -- beat frozen at ", udec_(beat), " for ", udec_(getms() - obsLastMoveMs), " ms, seen at test #", udec_(numberTests))
-  dumpImageDiff()
-
-PRI checkForeignPins(tMs) | pins, moved
-' P14/P15 must keep the levels they had when the program started: nothing we wrote addresses them.
-' Their idle levels are set by the adapter, not by us -- P15 measures pulled
-' HIGH (its card-power switch is active-low) and P14 low -- so the rule is "moved from the level read at
-' the first sample", which needs no knowledge of either polarity. Read-only. Reported the first time
-' either moves and the first time both have moved, each at once, so the line lands beside the test that
-' was running. Works whether or not the mailbox watch is armed.
-
-  pins := pinread(WATCH_PIN_LED addpins 1)              ' bit 0 = P14, bit 1 = P15
-  if invPinBase < 0
-    invPinBase := pins                                  ' the adapter's idle levels, taken before any test runs
-    return
-  moved := pins ^ invPinBase
-  if moved <> 0
-    invPinSeen |= moved
-    tripPins(INV_PIN_ONE, @"FOREIGN PIN (P14 or P15 left its idle level -- never addressed by any of our code)", tMs, pins)
-    if moved == %11
-      tripPins(INV_PIN_BOTH, @"FOREIGN PINS (P14 AND P15 both left their idle levels -- the bench symptom)", tMs, pins)
-
-PRI tripPins(bit, pName, tMs, pins)
-' Report a foreign-pin event once, with whatever the mailbox watch can add.
-
-  if invTripped & (1 << bit)
-    return
-  invTripped |= 1 << bit
-  debug("  *** INVARIANT: ", zstr_(pName), " at t=", udec_(tMs), " ms, P15..P14=", ubin_(pins), " idle was ", ubin_(invPinBase))
-#ifndef NO_PHASE_INSTRUMENT
-  if watchedMailbox <> 0
-    debug("  *** INVARIANT PIN CONTEXT: worker phase=", zstr_(phaseName(LONG[watchedMailbox][3])), " arg=", sdec_(LONG[watchedMailbox][4]), " inflight cog=", sdec_(LONG[watchedMailbox][0]), " cmd=", sdec_(LONG[watchedMailbox][1]), " seq=", sdec_(LONG[watchedMailbox][2]), " worker cog=", zstr_(workerCogState()))
-#endif
-  dumpImageDiff()
-
-PRI reportInvariantWatch()
-' One closing line, so a run with NO trip still proves the watch was alive and sampling --
-' a silent watch and a watch that never ran must not read the same.
-
-  ' Printed in every suite: the foreign-pin watch runs whether or not a mailbox is registered.
-  debug("* INVARIANT WATCH: ", udec_(invSamples), " consistent samples, tripped=", uhex_word_(invTripped), " pins moved P15..P14=", ubin_(invPinSeen), " idle P15..P14=", sdec_(invPinBase))
-
-PRI declareWedgeIfPinned() | cogNow, cmdNow, seqNow, depthNow
-' Say ONCE, out loud, that nothing has moved -- rather than leaving it to be inferred from
-' a hundred identical lines.
-'
-' *** WHY A COUNT AND NOT A CLOCK. *** The sequence can be PINNED across two ticks without
-' being a wedge: one driver command (the mount) can simply take longer than the 5 s tick,
-' and the suite advances afterwards. So two identical readings prove nothing, and the
-' "pinned = wedge" rule needs exactly that qualification. WEDGE_TICKS is set
-' well past any single command's plausible duration.
-'
-' *** AND WHY IT DOES NOT STOP THE RUN. *** A suite that legitimately spends minutes inside
-' one command -- format is the obvious one -- would be killed by an early-out keyed on this,
-' and a watchdog that ends a healthy run is worse than a long wait. This DECLARES and keeps
-' going; SUITE_TIMEOUT_MS still owns the ending. The watchdog is not what should be
-' shortened; the DIAGNOSIS is.
-'
-' All four fields have to be unchanged. The sequence alone is not enough: a caller can sit on
-' one command while the suite cog moves through its own work, and depth is what sees that.
-
-    cogNow   := LONG[watchedMailbox][0]
-    cmdNow   := LONG[watchedMailbox][1]
-    seqNow   := LONG[watchedMailbox][2]
-    depthNow := (watchedStack <> 0) ? stk.getStackDepth(watchedStack, watchedLongs) : -1
-
-    if cogNow == wedgeCog and cmdNow == wedgeCmd and seqNow == wedgeSeq and depthNow == wedgeDepth
-        wedgeTicks++
-    else
-        wedgeTicks := 0
-        wedgeSaid  := 0                                 ' it moved -- a later pin is a NEW finding
-    wedgeCog   := cogNow
-    wedgeCmd   := cmdNow
-    wedgeSeq   := seqNow
-    wedgeDepth := depthNow
-
-    ' A caller id of -1 means nobody is waiting, which is the idle state and not a wedge
-    ' however long it persists.
-    if cogNow >= 0 and wedgeTicks >= WEDGE_TICKS and wedgeSaid == 0
-        wedgeSaid := 1
-        debug("  *** WEDGE: cog ", udec_(cogNow), " has been on cmd ", udec_(cmdNow), ...
-              " seq ", udec_(seqNow), " with stack depth ", sdec_(depthNow), ...
-              " for ", udec_(wedgeTicks * PROGRESS_MS / 1000), " s and nothing has moved. ***")
-        debug("  *** The caller published that command and slept. The worker never answered.")
 
 PRI guardText(pStack, nStackLongs) : pText
 ' Whether the suite cog's stack guard is still intact, as a word for the tick line.

@@ -383,12 +383,11 @@ fi
 # A comment in shipped source is documentation. Work-tracking identifiers, development
 # schedule words and recorded test results describe our process, not the code, and go stale the day
 # they are written. tools/check-source-annotations.sh is a verbatim copy of the central
-# checker (it skips itself by content). The two driver copies it excludes are earlier
-# releases kept VERBATIM -- micro_sd_fat32_fs_v170.spin2 is md5-equal to the v1.7.0
-# tag's driver -- so their comments are history, not ours to edit.
+# checker (it skips itself by content). The one driver copy it excludes is an earlier
+# release kept VERBATIM (v1.6.1), so its comments are history, not ours to edit.
 echo ""
 echo -e "${CYAN}Source annotations — no task ids, punch ids, sprint words or test results in comments${NC}"
-ANNOT_EXCLUDE="src/regression-tests/micro_sd_fat32_fs_v170.spin2, diagnostic-tests/micro_sd_fat32_fs_v161.spin2"
+ANNOT_EXCLUDE="diagnostic-tests/micro_sd_fat32_fs_v161.spin2"
 annot_hits=$(SOURCE_ANNOTATION_EXCLUDE="$ANNOT_EXCLUDE" bash "$ROOT/tools/check-source-annotations.sh" \
     --include '*.spin2' --include '*.spin2h' "$ROOT" 2>"$TMP/annot.err")
 annot_rc=$?
