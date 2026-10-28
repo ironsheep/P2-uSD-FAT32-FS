@@ -28,6 +28,12 @@ CON
 
     _CLKFREQ        = 350_000_000
 
+    ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
+    ' so a cog outside it neither prints nor takes the debug interrupt. This suite's printing
+    ' cogs are the observer (cog 0) and the suite (cog 1); it starts no helper cog, and the
+    ' driver's worker (cog 2) is never in the mask. Cog map: isp_rt_utilities COG_*.
+    DEBUG_COGS      = %0000_0011
+
     ' SD card pin assignments
     ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL
     ' to use the external SD header (base pin 16).
@@ -127,8 +133,9 @@ PUB go() | suiteCog
 '' Emitted from the body it would end the harness capture before the stack was read.
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
-    suiteCog := cogspin(NEWCOG, runSuiteBody(), @suite_stack)
-    utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS)
 
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
     debug(" ")
@@ -140,6 +147,9 @@ PRI runSuiteBody()
 ' tells the observer the suite finished instead of leaving it to time out.
 
     runTests()
+    sd.unmount()                                        ' ends any session runTests() left mounted, early return included
+    utils.startTest(@"stop() returns SUCCESS")
+    utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
     suite_done := 1
 
 PRI runTests() | result, cardSectors
@@ -159,6 +169,9 @@ PRI runTests() | result, cardSectors
     ifnot utils.requireSetup(result == 0, @"SETUP: mount SD card")
         debug("ERROR: Mount failed!")
         return
+
+    utils.startTest(@"Driver worker runs on its mapped cog")
+    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
 
     debug("Card mounted successfully")
     ' v1.8.0 split these: warnings are what is WRONG with the card, capabilities are
@@ -263,12 +276,7 @@ PRI runTests() | result, cardSectors
     debug("* Worker cog stack: ", udec_(sd.reportStackDepth()), " of ", udec_(sd.STACK_SIZE), " longs used")
 #endif
 
-    ' Release the filesystem cleanly -- this suite left the card mounted, which
-    ' skipped the final cache flush that every other suite performs on teardown.
-    sd.unmount()
-
-    ' Framework totals, BAD TEST COUNTS cross-check, and (on measurement builds) the stack watermark
-
+    ' runSuiteBody() unmounts and stops, so the card is released with its caches flushed.
     debug(" ")
 
 

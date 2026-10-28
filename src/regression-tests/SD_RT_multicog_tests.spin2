@@ -7,14 +7,13 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... JAN 2026
-''   Updated.... 23 SEP 2026
+''   Updated.... 28 OCT 2026
 ''
 '' =================================================================================================
 
 CON
-' *** TWO TEST-ONLY ARMS FOR THE REAP/LAUNCH CHANGE, AND A THIRD FOR
-' THE STRESS-GROUP WEDGE. ***
-' All three default OFF -- an ordinary build carries zero bytes from any of them. Build with
+' *** TWO TEST-ONLY ARMS FOR THE REAP/LAUNCH PATHS. ***
+' Both default OFF -- an ordinary build carries zero bytes from either. Build with
 ' `-D <SYMBOL>` (tools/run_test.sh appends `-D $2` to the compile line) to exercise one.
 '
 '   MC_ARM_WORKER_TIMEOUT (edge) -- reuses the existing "Per-Cog Error Storage" group's
@@ -33,47 +32,19 @@ CON
 '     fails for a broken guard, "worker cog stayed inside its stack" (the watermark check is
 '     its elseif, so it is not reached). See worker_stack_overrun_test() for why the overrun
 '     is exact.
-'
-'   MC_NO_WORKER_DEBUG -- the debug-cog mask below. Separates the debug
-'     interrupt from the driver as a cause of the three-cog wedge in the stress group.
-
-#ifdef MC_NO_WORKER_DEBUG
-' *** RUNTIME debug-cog mask -- SD_RT_mount_tests' MT_NO_WORKER_DEBUG arm, carried here. ***
-'
-' P2KB p2kbArchDebugInterrupt, authoritative on both halves:
-'   "A debug-enabled cog takes a debug interrupt on every (re)start from a COGINIT
-'    exercised upon it"
-'   "$1F8..$1FC -- saves $000..$00F to hub, loads the debugger, JMP #0"
-'   and under limitations: "Debug ISR hub access affects timing."
-'
-' *** THE DEFAULT IS DEBUG_COGS = $FF -- ALL EIGHT COGS DEBUG-ENABLED. *** With that
-' default, a run can write only a few raw bytes to the debug port and then go silent,
-' observer included, shortly after the stress group's three test cogs print their INIT
-' lines -- and each of those lines is the COGINIT debug interrupt of a debug-enabled cog.
-'
-' *** THIS MASK KEEPS COGS 0 AND 1. *** Cog 0 runs the observer (SUITE STACK lines, the
-' WORKER STACK lines, END_SESSION) and cog 1 runs the test body, which
-' prints and scores every test -- silencing either would destroy the transcript this arm
-' is read from. Every cog from 2 up is outside the mask: the driver's worker (it lands on
-' cog 2, the first cog free after 0 and 1) and the three test cogs each group launches
-' (3, 4 and 5; stopped between groups and relaunched on the lowest free cogs).
-'
-' WHAT VANISHES, AND WHY THAT IS EXPECTED, NOT A FAULT. A cog outside DEBUG_COGS takes no
-' debug interrupt, and a debug() statement produces output only when its cog's bit is set
-' (P2KB p2kbSpin2SpecialConfigurationSymbols, DEBUG_COGS). So the "CogN INIT" lines of cogs
-' 2-5 disappear, and so does any debug() those cogs execute: a test cog's own "openFileRead
-' FAILED" line, and send_command's unconditional MAILBOX DESYNC line when the desynced
-' caller is a test cog. Scoring does not move: the test cogs report through worker_status
-' and worker_result, cog 1 prints and scores those, and the observer on cog 0 still reads
-' the suite and worker stack depths through memory.
-    DEBUG_COGS      = %0000_0011
-#endif
 
 #ifdef SD_TEST_CLK_250
      _CLKFREQ        = 250_000_000                ' clock-margin discriminator arm
 #else
      _CLKFREQ        = 350_000_000
 #endif
+
+     ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
+     ' so a cog outside it neither prints nor takes the debug interrupt. This suite's printing
+     ' cogs are the observer (cog 0), the suite (cog 1) and its three test cogs (3, 4 and 5,
+     ' launched at COG_HELPER_BASE + idx); the driver's worker (cog 2) is never in the mask.
+     ' Cog map: isp_rt_utilities COG_*.
+     DEBUG_COGS      = %0011_1011
 
      ' SD card pin assignments
      ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL
@@ -90,7 +61,7 @@ CON
      SD_SCK  = 61
 #endif
      ' Multi-cog test configuration
-     NUM_WORKER_COGS = 3             ' Number of concurrent test workers
+     NUM_WORKER_COGS = 3             ' Number of concurrent test workers: one per helper cog, 3-5
 
      ' Hang-proofing budget: bounded wait gives up, records, and reaps instead
      ' of hanging the harness (see waitForWorkers)
@@ -204,8 +175,9 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
     utils.prepWorkerStacks(@worker_stacks, NUM_WORKER_COGS, STACK_SIZE)
-    suiteCog := cogspin(NEWCOG, runSuiteBody(), @suite_stack)
-    utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS)
 
     utils.reportWorkerStacks(@worker_stacks, NUM_WORKER_COGS, STACK_SIZE)
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
@@ -216,8 +188,16 @@ PRI runSuiteBody()
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
+'
+' It is also the one place the driver session ends, so an early return from runTests() still
+' unmounts and stops. unmount() on a volume that is already unmounted, or on a driver that
+' never started, flushes nothing and its status is not scored; stop() then halts the worker
+' and returns the final unmount's status, which is scored.
 
     runTests()
+    sd.unmount()
+    utils.startTest(@"stop() returns SUCCESS")
+    utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
     suite_done := 1
 
 PRI runTests() | result, idx, firstCogId, allSame, totalErrors
@@ -263,8 +243,12 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors
 
     if result < 0
         debug("ERROR: Could not mount SD card - aborting multi-cog tests!")
-        utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)                       ' 4 results are already recorded -- score them
         return
+
+    ' The worker was launched by the first start() above; the singleton tests show every
+    ' later start() returns the same id.
+    utils.startTest(@"Driver worker runs on its mapped cog")
+    utils.evaluateSingleValue(firstCogId, @"worker cog", utils.COG_WORKER)
 
     ' Create the worker-cog fixture. Gated: every worker test reads this file,
     ' so a failed seed is one named, scored setup failure -- previously it
@@ -286,12 +270,13 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors
     sync_barrier := 0
     utils.initGuard(@worker_buffers_guard)
 
-    ' Launch worker cogs
+    ' Launch worker cogs, worker idx on cog COG_HELPER_BASE + idx. A refused launch leaves
+    ' launched_cogs[idx] at -1, so stopWorkerCogs() never stops a cog this suite did not start.
     repeat idx from 0 to NUM_WORKER_COGS - 1
         worker_status[idx] := STATUS_RUNNING
-        launched_cogs[idx] := cogspin(NEWCOG, worker_singleton_test(idx), utils.workerStack(@worker_stacks, idx, STACK_SIZE))
-        if launched_cogs[idx] == -1
-            debug("  FAIL: Could not launch worker cog ", udec_(idx))
+        if utils.cogFreeForLaunch(utils.COG_HELPER_BASE + idx, @"multicog test worker")
+            launched_cogs[idx] := cogspin(utils.COG_HELPER_BASE + idx, worker_singleton_test(idx), utils.workerStack(@worker_stacks, idx, STACK_SIZE))
+        else
             worker_status[idx] := STATUS_FAIL
 
     ' Release workers
@@ -340,9 +325,9 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors
 
     ' Launch worker cogs
     repeat idx from 0 to NUM_WORKER_COGS - 1
-        launched_cogs[idx] := cogspin(NEWCOG, worker_read_test(idx), utils.workerStack(@worker_stacks, idx, STACK_SIZE))
-        if launched_cogs[idx] == -1
-            debug("  FAIL: Could not launch worker cog ", udec_(idx))
+        if utils.cogFreeForLaunch(utils.COG_HELPER_BASE + idx, @"multicog test worker")
+            launched_cogs[idx] := cogspin(utils.COG_HELPER_BASE + idx, worker_read_test(idx), utils.workerStack(@worker_stacks, idx, STACK_SIZE))
+        else
             worker_status[idx] := STATUS_FAIL
 
     ' Release workers
@@ -396,9 +381,9 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors
 
     ' Launch worker cogs
     repeat idx from 0 to NUM_WORKER_COGS - 1
-        launched_cogs[idx] := cogspin(NEWCOG, worker_stress_test(idx), utils.workerStack(@worker_stacks, idx, STACK_SIZE))
-        if launched_cogs[idx] == -1
-            debug("  FAIL: Could not launch worker cog ", udec_(idx))
+        if utils.cogFreeForLaunch(utils.COG_HELPER_BASE + idx, @"multicog test worker")
+            launched_cogs[idx] := cogspin(utils.COG_HELPER_BASE + idx, worker_stress_test(idx), utils.workerStack(@worker_stacks, idx, STACK_SIZE))
+        else
             worker_status[idx] := STATUS_FAIL
 
     ' Release workers
@@ -471,9 +456,9 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors
 #ifdef MC_ARM_WORKER_TIMEOUT
     edge_release_flag := 0
 #endif
-    launched_cogs[0] := cogspin(NEWCOG, worker_error_slot_test(0), utils.workerStack(@worker_stacks, 0, STACK_SIZE))
-    if launched_cogs[0] == -1
-        debug("  FAIL: Could not launch worker cog 0")
+    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"multicog test worker")
+        launched_cogs[0] := cogspin(utils.COG_HELPER_BASE, worker_error_slot_test(0), utils.workerStack(@worker_stacks, 0, STACK_SIZE))
+    else
         worker_status[0] := STATUS_FAIL
     sync_barrier := 1
     waitForWorkers()
@@ -522,9 +507,9 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors
     utils.initGuard(@worker_buffers_guard)
     worker_status[NUM_WORKER_COGS - 1] := STATUS_RUNNING
     worker_result[NUM_WORKER_COGS - 1] := 0
-    launched_cogs[NUM_WORKER_COGS - 1] := cogspin(NEWCOG, worker_stack_overrun_test(NUM_WORKER_COGS - 1), utils.workerStack(@worker_stacks, NUM_WORKER_COGS - 1, STACK_SIZE))
-    if launched_cogs[NUM_WORKER_COGS - 1] == -1
-        debug("  FAIL: Could not launch stack-overrun worker cog")
+    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE + NUM_WORKER_COGS - 1, @"multicog stack-overrun worker")
+        launched_cogs[NUM_WORKER_COGS - 1] := cogspin(utils.COG_HELPER_BASE + NUM_WORKER_COGS - 1, worker_stack_overrun_test(NUM_WORKER_COGS - 1), utils.workerStack(@worker_stacks, NUM_WORKER_COGS - 1, STACK_SIZE))
+    else
         worker_status[NUM_WORKER_COGS - 1] := STATUS_FAIL
     sync_barrier := 1
     utils.recordPass()
@@ -559,11 +544,6 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors
     utils.startTest(@"unmount() succeeds")
     result := sd.unmount()
     utils.evaluateSingleValue(result, @"unmount()", sd.SUCCESS)
-
-    utils.startTest(@"stop() releases resources")
-    sd.stop()
-    debug("  stop(): completed")
-    utils.recordPass()
 
     ' ----------------------------------
     ' Summary

@@ -6,7 +6,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... JAN 2026
-''   Updated.... 23 SEP 2026
+''   Updated.... 28 OCT 2026
 ''
 '' =================================================================================================
 
@@ -60,6 +60,19 @@ CON
   ' Mirrors micro_sd_fat32_fs.reportStackDepth()'s "this build cannot answer" return.
   ' Kept as a named constant rather than a bare -2 so the two files can be grepped together.
   NO_STACK_INSTRUMENTATION = -2
+
+  ' *** THE COG MAP: ONE FIXED ID PER ROLE, THE SAME IN EVERY SUITE. ***
+  ' A suite launches its own cogs onto these ids with COGSPIN(id, ...), each behind
+  ' cogFreeForLaunch(); asserts after its first mount that the driver's worker is on
+  ' COG_WORKER; and sets DEBUG_COGS in its CON to the cogs that print -- the observer, the
+  ' suite, and exactly the helper cogs it starts. The worker is never in DEBUG_COGS.
+  COG_OBSERVER       = 0      ' go(): launches the suite, watches it, reports, END_SESSION
+  COG_SUITE          = 1      ' the suite body: COGSPIN(COG_SUITE, runSuiteBody(), @suite_stack)
+  COG_WORKER         = 2      ' the driver's worker: NEWCOG from mount() or start(), the lowest free cog
+  COG_HELPER_BASE    = 3      ' helper cogs a suite starts: COG_HELPER_BASE .. COG_HELPER_LAST
+  COG_HELPER_LAST    = 5
+  ' cog 6 is unassigned: no suite starts a cog there
+  COG_BUS_MONITOR    = 7      ' reserved for a bus monitor; never in DEBUG_COGS
 
 
 OBJ ' suite-cog stack measurement
@@ -856,6 +869,37 @@ PUB prepWatchedStack(pStack, nStackLongs)
   watchedStack := pStack
   watchedLongs := nStackLongs
 
+PUB cogFreeForLaunch(cogNum, pRole) : bFree
+'' The guard every fixed-id launch sits behind: TRUE when cog cogNum is stopped, so
+'' COGSPIN(cogNum, ...) may start there. Call it immediately before the launch, and launch
+'' only on TRUE.
+''
+'' A fixed-id COGSPIN does not look first. It stops whatever is running on that cog and
+'' starts the new method in its place (P2KB p2kbSpin2Cogspin), so a wrong id silently kills
+'' a running cog. COGCHK reads -1 for a running cog and 0 for a stopped one, and does not
+'' disturb the cog it reads (P2KB p2kbSpin2Cogchk).
+''
+'' On FALSE nothing may be launched, and the refusal is a scored failing test with a line
+'' naming the cog and the role that expected it. On TRUE it prints and scores nothing, so a
+'' healthy run's test count does not move.
+''
+'' The failing test is counted here rather than opened with startTest(), which would first
+'' flush a pending sub-check record: a launch made inside a record, between its
+'' setCheckCountPerTest() and its showSubTestResults(), leaves that record whole.
+''
+'' @param cogNum - The fixed cog id about to be launched on (see the cog map in CON)
+'' @param pRole - Pointer to the name of the role that expects this cog
+'' @returns bFree - TRUE when the cog is stopped and the launch may proceed
+
+    bFree := cogchk(cogNum) == 0
+    ifnot bFree
+        initIfNotAlready()
+        numberTests++
+        debug(" ")
+        debug("* Test #", udec_(numberTests), ": fixed-id cog is free before its launch")
+        debug("  COG MAP: cog ", udec_(cogNum), " is already running -- ", zstr_(pRole), " expected it free; NOT launched")
+        recordFail()
+
 PUB prepWorkerStacks(pStacks, nWorkers, nLongs) | idx, strideBytes
 '' Fill each launched-worker stack with the measurement sentinel and write the guard long
 '' that follows it. The suites that launch workers lay their stacks back to back in one
@@ -880,7 +924,8 @@ PUB workerStack(pStacks, idx, nLongs) : pStack
 '' reportWorkerStacks() use -- a suite computing its own stride is exactly how a launch and
 '' its guard can drift apart. cogspin() needs the method call written at the call site, so
 '' this cannot itself launch the cog; it hands back the address the suite launches at:
-'' cogspin(NEWCOG, worker(idx), utils.workerStack(@worker_stacks, idx, STACK_SIZE)).
+'' cogspin(COG_HELPER_BASE + idx, worker(idx), utils.workerStack(@worker_stacks, idx, STACK_SIZE)),
+'' behind cogFreeForLaunch(COG_HELPER_BASE + idx, ...).
 ''
 '' @param pStacks - Base of the array (same base passed to prepWorkerStacks/reportWorkerStacks)
 '' @param idx - Which worker

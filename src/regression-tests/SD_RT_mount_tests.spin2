@@ -6,42 +6,26 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... JAN 2026
-''   Updated.... 12 AUG 2026
+''   Updated.... 28 OCT 2026
 ''
 '' =================================================================================================
 
 CON
-#ifdef MT_NO_WORKER_DEBUG
-' *** RUNTIME debug-cog mask. AN EXPERIMENTAL ARM, OFF BY DEFAULT. ***
-'
-' P2KB p2kbArchDebugInterrupt, authoritative on both halves:
-'   "A debug-enabled cog takes a debug interrupt on every (re)start from a COGINIT
-'    exercised upon it"
-'   "$1F8..$1FC -- saves $000..$00F to hub, loads the debugger, JMP #0"
-'   and under limitations: "Debug ISR hub access affects timing."
-'
-' *** THE DEFAULT IS DEBUG_COGS = $FF -- ALL EIGHT COGS DEBUG-ENABLED. *** Measured:
-' adding this one CON changes exactly one byte in the whole image (offset 233, $FF -> $01).
-'
-' *** THIS MASK KEEPS COGS 0 AND 1, NOT COG 0 ALONE. Cog 0 runs the suite monitor (SUITE
-' STACK lines) and cog 1 runs the test body -- silencing either would destroy
-' the transcript this arm is read from. Cog 2 is the driver's worker, and it is the only
-' cog this removes from debug participation.
-' NOTE: THE WORKER'S COG NUMBER DOES NOT MATTER TO THIS ARM, AND ITS LOG CANNOT SHOW IT. A cog
-' outside DEBUG_COGS takes no debug interrupt, so the worker's own "CogN INIT" line is the
-' very line this mask removes -- the transcript of this arm can never name the worker's
-' cog. It does not need to: cogs 0 and 1 are occupied by the monitor and the test body
-' before the driver starts, so the worker lands on cog 2 or higher, and every cog from 2
-' up is outside this mask whichever one it is.
-    DEBUG_COGS      = %0000_0011
-#endif
-
      _CLKFREQ        = 350_000_000
 
-     ' Enable INIT + MOUNT + RECOVER debug channels for this diagnostic run.
-     ' Bits per driver: CH_INIT=0, CH_MOUNT=1, CH_RECOVER=9.
-     DEBUG_MASK      = (1 << 0) | (1 << 1) | (1 << 9)
-     DEBUG_BAUD      = 2_000_000
+     ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
+     ' so a cog outside it neither prints nor takes the debug interrupt. This suite's printing
+     ' cogs are the observer (cog 0) and the suite (cog 1); it starts no helper cog, and the
+     ' driver's worker (cog 2) is never in the mask. Cog map: isp_rt_utilities COG_*.
+     DEBUG_COGS      = %0000_0011
+
+#ifdef COGMAP_NEG
+     ' COGMAP_NEG arm (off by default; build with -D COGMAP_NEG): the cog it occupies and
+     ' then asks the guard to launch on again. A helper id, free in this suite.
+     NEG_PROBE_COG   = 3
+#endif
+
+     DEBUG_BAUD     = 2_000_000
 
      ' FSInfo precondition plant (test #39). Any values the driver will accept:
      ' the free count must not be $FFFF_FFFF (its "unknown" sentinel) or the
@@ -119,6 +103,12 @@ DAT { suite cog }
     suite_guard     LONG    0
     suite_done      LONG    0
 
+#ifdef COGMAP_NEG
+    neg_parked      LONG    0
+    neg_occupier_stack LONG 0[32]
+    neg_probe_stack LONG    0[32]
+#endif
+
 PUB go() | suiteCog
 '' Suite entry point. Cog 0 does NOT run the tests -- it launches them and watches.
 ''
@@ -131,8 +121,9 @@ PUB go() | suiteCog
 '' Emitted from the body it would end the harness capture before the stack was read.
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
-    suiteCog := cogspin(NEWCOG, runSuiteBody(), @suite_stack)
-    utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS)
 
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
     debug(" ")
@@ -142,8 +133,16 @@ PRI runSuiteBody()
 ' Runs on the launched cog. The done flag is set HERE rather than at the end of the body,
 ' so that an early return inside the body -- a failed mount, a missing fixture -- still
 ' tells the observer the suite finished instead of leaving it to time out.
+'
+' It is also the one place the driver session ends, so an early return from runTests() still
+' unmounts and stops. unmount() on a volume that is already unmounted, or on a driver that
+' never started, flushes nothing and its status is not scored; stop() then halts the worker
+' and returns the final unmount's status, which is scored.
 
     runTests()
+    sd.unmount()
+    utils.startTest(@"stop() returns SUCCESS")
+    utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
     suite_done := 1
 
 PRI runTests() | result, pLabel, freeSpace, handle, bytesRead, vbrSec, fsiSec, vMajor, vMinor, vPatch, sckIn, sckZ, misoZ, r1ms, r1polls, r1op, cmd12R1, cmd0Tries, cmd0R1s, cmd0Last
@@ -311,6 +310,15 @@ PRI runTests() | result, pLabel, freeSpace, handle, bytesRead, vbrSec, fsiSec, v
       ' failed and the counter may have moved across it.
       debug("  DIAG: rxTimeouts after raw read=", udec_(sd.getRxTimeoutCount()))
       debug("  DIAG: error() after raw read=", sdec_(sd.error()))
+
+    ' After the DIAG lines, because start() records SUCCESS in this cog's error() slot. On a
+    ' running driver it launches nothing and returns the worker's cog id.
+    utils.startTest(@"Driver worker runs on its mapped cog")
+    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+
+#ifdef COGMAP_NEG
+    cogMapNegative()
+#endif
 
     utils.startTest(@"Verify card is accessible - get volume label")
     pLabel := sd.volumeLabel()
@@ -706,8 +714,6 @@ PRI runTests() | result, pLabel, freeSpace, handle, bytesRead, vbrSec, fsiSec, v
     result := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     utils.evaluateSingleValue(result, @"initCardOnly() while mounted", sd.E_NOT_MOUNTED)
 
-    sd.unmount()
-
     ' ----------------------------------
     ' Summary
     ' ----------------------------------
@@ -753,6 +759,41 @@ PRI corruptCase(pTitle, lba, offset, newValue, expectedCode) | status
     utils.evaluateSubBool(status == 0 AND sectorBuffer[offset] == saveBuffer[offset], @"restore verified", true)
     utils.showSubTestResults()
 
+#ifdef COGMAP_NEG
+PRI cogMapNegative() | started
+' The cog-map guard's refusal, shown once on silicon. Cog NEG_PROBE_COG is occupied through
+' the guard (which must allow it), then a second launch onto it asks the guard again, which
+' must refuse: one scored failure, and the line
+'   COG MAP: cog 3 is already running -- COGMAP_NEG probe expected it free; NOT launched
+' Any other outcome means the guard is wrong. The occupier is stopped afterwards; a cog
+' this method did not launch is never stopped.
+'
+' @local started - getms() at the occupier's launch, bounding the wait for it to park
+
+    utils.startTestGroup(@"Cog map guard refuses an occupied cog (COGMAP_NEG)")
+
+    neg_parked := 0
+    ifnot utils.cogFreeForLaunch(NEG_PROBE_COG, @"COGMAP_NEG occupier")
+        return
+
+    cogspin(NEG_PROBE_COG, parkCog(), @neg_occupier_stack)
+    ' COGCHK is asked only once the occupier has provably run.
+    started := getms()
+    repeat until neg_parked <> 0 OR getms() - started > 1_000
+
+    if utils.cogFreeForLaunch(NEG_PROBE_COG, @"COGMAP_NEG probe")
+        cogspin(NEG_PROBE_COG, parkCog(), @neg_probe_stack)
+
+    cogstop(NEG_PROBE_COG)
+
+PRI parkCog()
+' Occupier for cogMapNegative(): says it is running, then waits for an attention no cog sends.
+
+    neg_parked := 1
+    repeat
+        waitatn()
+
+#endif
 PRI rd32(pBuf, offset) : longValue
 ' Little-endian 32-bit read, byte-assembled (no alignment assumption).
 '

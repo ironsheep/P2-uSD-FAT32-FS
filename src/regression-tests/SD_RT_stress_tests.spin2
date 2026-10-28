@@ -19,6 +19,13 @@ CON
      _CLKFREQ        = 350_000_000
 #endif
 
+     ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
+     ' so a cog outside it neither prints nor takes the debug interrupt. This suite's printing
+     ' cogs are the observer (cog 0), the suite (cog 1) and its one worker cog (3, launched at
+     ' COG_HELPER_BASE); the driver's worker (cog 2) is never in the mask. Cog map:
+     ' isp_rt_utilities COG_*.
+     DEBUG_COGS      = %0000_1011
+
      ' SD card pin assignments
      ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL
      ' to use the external SD header (base pin 16).
@@ -213,8 +220,9 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
     utils.prepWorkerStacks(@worker_stacks, NUM_WORKER_COGS, STACK_SIZE)
-    suiteCog := cogspin(NEWCOG, runSuiteBody(), @suite_stack)
-    utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS)
 
     utils.reportWorkerStacks(@worker_stacks, NUM_WORKER_COGS, STACK_SIZE)
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
@@ -233,6 +241,9 @@ PRI runSuiteBody()
 #ifdef ST_ARM_ATN_PROBE
     reportSuiteAtnExit()
 #endif
+    sd.unmount()                                        ' ends any session runTests() left mounted, early return included
+    utils.startTest(@"stop() returns SUCCESS")
+    utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
     suite_done := 1
 
 PRI runTests() | status, secPerClus, cBytes, freeSec, freeClus, needClus
@@ -274,6 +285,9 @@ PRI runTests() | status, secPerClus, cBytes, freeSec, freeClus, needClus
     ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")
         debug("ERROR: Could not mount SD card - aborting stress tests!")
         return
+
+    utils.startTest(@"Driver worker runs on its mapped cog")
+    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
     debug("* SPI SAMPLING: hp=", udec_(sd.debugGetCurrentHp()), " miso_wxpin=", ubin_byte_(sd.debugGetEffectiveSampleMode()), " (%1_00111 on-edge, %0_00111 pre-edge)")
 
     ' ------------------------------------------------------------------
@@ -336,11 +350,6 @@ PRI runTests() | status, secPerClus, cBytes, freeSec, freeClus, needClus
         sd.mailboxFirstDesync(@mb_expect, @mb_echo, @mb_caller, @mb_cmd)
         debug("  FIRST DESYNC: sent seq ", udec_(mb_expect), " got echo ", udec_(mb_echo), " pb_caller ", udec_(mb_caller), " on cmd ", udec_(mb_cmd))
     utils.evaluateSingleValue(status, @"mailbox desyncs", 0)
-
-    status := sd.unmount()
-    if status < 0
-        debug("WARNING: unmount() returned ", sdec_(status))
-
 
     debug(" ")
     debug("* Concurrent Stress Tests Complete")
@@ -725,9 +734,10 @@ PRI launchWorker0()
     ' every bounded wait gives up promptly instead of spinning on a status no
     ' cog will ever set.
 
-    launched_cogs[0] := cogspin(NEWCOG, workerDispatch(0), utils.workerStack(@worker_stacks, 0, STACK_SIZE))
-    if launched_cogs[0] == -1
-        debug("  FAIL: Could not launch worker cog")
+    launched_cogs[0] := -1
+    if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"stress test worker")
+        launched_cogs[0] := cogspin(utils.COG_HELPER_BASE, workerDispatch(0), utils.workerStack(@worker_stacks, 0, STACK_SIZE))
+    else
         worker_status[0] := STATUS_FAIL
 
 PRI writerAliveText() : pText

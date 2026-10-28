@@ -15,6 +15,13 @@ CON
 
      _CLKFREQ        = 350_000_000
 
+     ' Per-cog debug-INTERRUPT enable, one bit per cog (P2KB p2kbSpin2SpecialConfigurationSymbols),
+     ' so a cog outside it neither prints nor takes the debug interrupt. This suite's printing
+     ' cogs are the observer (cog 0), the suite (cog 1) and its one helper cog (3, launched at
+     ' COG_HELPER_BASE); the driver's worker (cog 2) is never in the mask. Cog map:
+     ' isp_rt_utilities COG_*.
+     DEBUG_COGS      = %0000_1011
+
      ' SD card pin assignments
      ' Default: P2 Edge module SD slot. Build with -D SD_PINS_EXTERNAL
      ' to use the external SD header (base pin 16).
@@ -132,8 +139,9 @@ PUB go() | suiteCog
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
     utils.prepWorkerStacks(@helper_stack, 1, STACK_SIZE)
-    suiteCog := cogspin(NEWCOG, runSuiteBody(), @suite_stack)
-    utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS)
 
     utils.reportWorkerStacks(@helper_stack, 1, STACK_SIZE)
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
@@ -146,6 +154,13 @@ PRI runSuiteBody()
 ' tells the observer the suite finished instead of leaving it to time out.
 
     runTests()
+    ' A helper that died inside a driver call owns api_lock for good, and unmount() or stop()
+    ' would wait on it forever, so the session is left alone in that one case (runTests()
+    ' has already scored it).
+    ifnot cleanup_unsafe
+        sd.unmount()                                    ' ends any session runTests() left mounted, early return included
+        utils.startTest(@"stop() returns SUCCESS")
+        utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
     suite_done := 1
 
 PRI runTests() | status
@@ -161,6 +176,9 @@ PRI runTests() | status
     ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")
         debug("ERROR: Could not mount SD card - aborting async tests!")
         return
+
+    utils.startTest(@"Driver worker runs on its mapped cog")
+    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
 
     ' Create test file with known content. Gated: every test below depends on
     ' this seed, so a failure is one named, scored setup failure -- not a dozen
@@ -219,10 +237,6 @@ PRI runTests() | status
         debug("  *** api_lock stranded by deadlocked helper -- driver cleanup skipped ***")
     else
         sd.deleteFile(@asyncTestFile)
-        status := sd.unmount()
-        if status < 0
-            debug("WARNING: unmount() returned ", sdec_(status))
-
 
     debug(" ")
     debug("* Async I/O Tests Complete")
@@ -453,7 +467,9 @@ PRI runTest5_AsyncInterleave() | hMain, hHelper, status, bytesMain, contentLen
         helper_status := STATUS_RUNNING
         helper_result := 0
         sync_barrier := 0
-        helper_cogid := cogspin(NEWCOG, helper_blocking_read(hHelper), utils.workerStack(@helper_stack, 0, STACK_SIZE))
+        helper_cogid := -1                                      ' a refused launch takes the branch below and never reaches cogstop
+        if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"async helper cog")
+            helper_cogid := cogspin(utils.COG_HELPER_BASE, helper_blocking_read(hHelper), utils.workerStack(@helper_stack, 0, STACK_SIZE))
         if helper_cogid == -1
             ' No cog free: a named failure, not a hang -- the wait below would
             ' spin forever on a status no cog will ever set.
@@ -545,7 +561,9 @@ PRI runTest7_ForeignCogRejected() | handle, status, bytesMain, contentLen
         foreign_complete := -99
         foreign_result := 0
         foreign_cancel := 0
-        helper_cogid := cogspin(NEWCOG, helper_foreign_collect(), utils.workerStack(@helper_stack, 0, STACK_SIZE))
+        helper_cogid := -1                                      ' a refused launch takes the branch below and never reaches cogstop
+        if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"async helper cog")
+            helper_cogid := cogspin(utils.COG_HELPER_BASE, helper_foreign_collect(), utils.workerStack(@helper_stack, 0, STACK_SIZE))
         if helper_cogid == -1
             ' No cog free: named failures, not a hang -- the wait below would
             ' spin forever on a status no cog will ever set.
@@ -618,7 +636,9 @@ PRI runTest8_SameCogAsyncBusy() | handle, contentLen
         samecog_read := -99
         samecog_close := -99
         samecog_collect := -99
-        helper_cogid := cogspin(NEWCOG, helper_samecog_busy(handle), utils.workerStack(@helper_stack, 0, STACK_SIZE))
+        helper_cogid := -1                                      ' a refused launch takes the branch below and never reaches cogstop
+        if utils.cogFreeForLaunch(utils.COG_HELPER_BASE, @"async helper cog")
+            helper_cogid := cogspin(utils.COG_HELPER_BASE, helper_samecog_busy(handle), utils.workerStack(@helper_stack, 0, STACK_SIZE))
         if helper_cogid == -1
             ' No cog free: named failures, not a hang
             utils.evaluateSubBool(false, @"own async started PENDING", true)

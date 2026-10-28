@@ -270,22 +270,95 @@ END_SESSION
 
 ## Test Utilities Framework
 
-All test files use the shared `isp_rt_utilities.spin2` framework:
+All test files use the shared `isp_rt_utilities.spin2` framework.
 
-<!-- api-audit: template — someOperation() is a placeholder for the reader's own call -->
+### The suite template
+
+This is the one full-suite template. Every `SD_RT_*_tests.spin2` suite has this shape; a suite
+that needs more adds to it and leaves the skeleton alone.
+
+<!-- api-audit: template — runTests() and the test names are the reader's own suite -->
 ```spin2
+CON
+    _CLKFREQ = 350_000_000
+
+    ' Per-cog debug-INTERRUPT enable, one bit per cog: a cog outside it neither prints nor
+    ' takes the debug interrupt. The printing cogs are the observer (cog 0), the suite (cog 1)
+    ' and exactly the helper cogs this suite starts. %0000_1011 adds the helper on cog 3.
+    ' The driver's worker (cog 2) is never in the mask.
+    DEBUG_COGS = %0000_0011
+
+    SD_CS = 60, SD_MOSI = 59, SD_MISO = 58, SD_SCK = 61
+
+    SUITE_STACK_LONGS = 1024
+
+#pragma exportdef SD_INCLUDE_ALL            ' or the specific SD_INCLUDE_* flags the suite needs
+#pragma exportdef SD_INCLUDE_STACK_CHECK    ' every driver suite: the only way it can see a worker-stack overflow
+
 OBJ
+    sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
 
-PUB testExample()
+DAT
+    suite_stack LONG 0[SUITE_STACK_LONGS]
+    suite_guard LONG 0                      ' MUST stay immediately after suite_stack
+    suite_done  LONG 0
+
+PUB go() | suiteCog
+    ' Cog 0 launches the suite, watches it, reports, and emits END_SESSION. It touches no SD hardware.
+    utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+    if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
+        suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS)
+
+    utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)   ' the only call to it
+    debug(" ")
+    debug("END_SESSION")                    ' REQUIRED, and never from the suite body
+
+PRI runSuiteBody()
+    runTests()
+    sd.unmount()                            ' ends any session runTests() left mounted, early return included
+    utils.startTest(@"stop() returns SUCCESS")
+    utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
+    suite_done := 1                         ' set here so an early return from runTests() still reaches it
+
+PRI runTests() | status, pLabel
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")
+        return
+
+    utils.startTest(@"Driver worker runs on its mapped cog")
+    utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
+
     utils.startTestGroup(@"Group Name")
 
     utils.startTest(@"Test description")
-    result := sd.someOperation()
-    utils.evaluateBool(result, @"operation succeeds", true)
-
-    utils.ShowTestEndCounts()
+    pLabel := sd.volumeLabel()
+    utils.evaluateNotZero(pLabel, @"volumeLabel() pointer")
 ```
+
+**The cog map.** Every suite launches onto the same fixed ids, each launch behind
+`utils.cogFreeForLaunch()`, which refuses (a scored failure, nothing launched) when the cog is
+already running:
+
+| Cog | Role |
+|-----|------|
+| 0 | Observer: `go()` |
+| 1 | Suite body: `COG_SUITE` |
+| 2 | Driver worker: `COG_WORKER`, started by `mount()` or `initCardOnly()` |
+| 3-5 | Helper cogs a suite starts: `COG_HELPER_BASE` .. `COG_HELPER_LAST` |
+| 6 | Unassigned |
+| 7 | Reserved for the bus monitor: `COG_BUS_MONITOR`, never in `DEBUG_COGS` |
+
+A suite that starts helpers launches helper `idx` with
+`cogspin(utils.COG_HELPER_BASE + idx, ...)` behind `cogFreeForLaunch()`.
+
+**Why `stop()` is required and scored.** `unmount()` releases the filesystem, but only `stop()`
+halts the worker cog, releases the API lock and returns the final unmount's status, and it is
+the last chance buffered data has to reach the card. A suite that never calls it leaves the
+worker running and the lock held. A suite that stops the driver mid-run for its own purposes (the
+register, error-injection and format suites) still ends through `runSuiteBody()`: `unmount()` on
+a stopped driver changes nothing, and `stop()` on one returns SUCCESS.
 
 **Key Functions:**
 | Function | Purpose |
