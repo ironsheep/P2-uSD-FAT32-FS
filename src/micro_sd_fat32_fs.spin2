@@ -1222,7 +1222,9 @@ DAT  ' ---- Singleton Control ----
         last_cmd12_busy                         BYTE    0                        ' CMD12 busy result: 0=ok, 1=timeout, 2=R1 error, 3=busy timeout
         cmd12_capture_len                       BYTE    0                        ' Number of bytes captured in cmd12_capture[]
         cmd12_capture                           BYTE    0[16]                    ' Raw byte stream after CMD12 stuff byte (for framing analysis)
+#ifdef SD_INCLUDE_DEBUG
         cmd12_pre_capture                       BYTE    0[7]                     ' MISO bytes received DURING CMD12 command transmission (full-duplex)
+#endif
         last_cmd23_r1                           BYTE    0                        ' Last R1 from CMD23 (SET_BLOCK_COUNT): $00=accepted, $FF=not sent
         last_cmd23_verify                       BYTE    0                        ' Post-read verification byte: $FF=card stopped, other=still streaming
         last_cmd23_used                         BYTE    FALSE                    ' TRUE if CMD23 path was used for the last multi-block read
@@ -1231,7 +1233,9 @@ DAT  ' ---- Singleton Control ----
         card_warning_flags                      BYTE    CW_NONE                  ' Advisory bitmask (queried via cardWarnings())
         cmd_crc_on                              BYTE    FALSE                    ' TRUE while CMD59(1) is in force -- the card is checking the CRC-7 on every frame we send AND the CRC-16 on every block we write. initCard() leaves it TRUE on a card that proved enforcement (enableCrcByDefault)
         cmd_crc_probe                           BYTE    CRCP_NOT_RUN             ' What probeCommandCrc() established about THIS card (CRCP_* codes)
+#ifdef SD_INCLUDE_DEBUG
         cmd13_pre_capture                       BYTE    0[7]                     ' MISO bytes received DURING CMD13 command transmission (full-duplex)
+#endif
         cmd13_capture                           BYTE    0[8]                     ' Raw bytes post-command: NCR gap $FFs, R1, STATUS, extra bytes
         cmd13_capture_len                       BYTE    0                        ' Position of first non-$FF byte in cmd13_capture (NCR gap length)
 
@@ -1383,7 +1387,6 @@ DAT  ' ---- Singleton Control ----
         spi_period                              LONG    0                        ' Current SPI half-period (for sysclk-independent timing)
         spi_freq                                LONG    0                        ' Actual achieved SPI frequency (Hz)
         spi_event                               LONG    0                        ' Event config for waitse1 (%01_000000 | sck)
-        sp_debug_ctr                            LONG    0                        ' Debug counter for sp_transfer_8
 
         ' PHASE 2 -- Adaptive Path A sample-mode tuning (WXPIN[5] for MISO)
         ' miso_wxpin holds the current X value used at every MISO WXPIN call site.
@@ -1959,7 +1962,7 @@ PUB start(_cs, _mosi, _miso, _sck) : workerCogId
 #endif
 
       ' Launch worker cog
-      cog_id := cogspin(NEWCOG, fs_worker_base(), @cog_stack)
+      cog_id := cogspin(NEWCOG, fs_worker(), @cog_stack)
       if cog_id == -1
         LOCKRET(api_lock)
         api_lock := -1
@@ -4226,10 +4229,15 @@ PUB getLastCMD13Capture(p_dest) : count
   count := cmd13_capture_len
 
 PUB getLastCMD13PreCapture(p_dest)
-'' Copy the 7 MISO bytes received DURING CMD13 command transmission (full-duplex capture).
+'' Copy the MISO bytes received DURING the most recent CMD13 command transmission
+'' (full-duplex capture). Bytes [0..5] are the six received while the command frame was
+'' sent; byte [6] is always $FF, because CMD13 has no stuff byte -- the 7-byte layout
+'' matches getLastCMD12PreCapture().
 '' These bytes reveal what the card was outputting while we were sending CMD13.
-'' If any byte is not $FF, the card was still active (e.g., streaming data from a
+'' If any of [0..5] is not $FF, the card was still active (e.g., streaming data from a
 '' previous operation that didn't fully terminate).
+'' The capture is taken only in an SD_INCLUDE_DEBUG build, which is also the only build
+'' this getter exists in; other builds send the same frame and keep nothing.
 '' Caller must provide a 7-byte buffer.
 ''
 '' @param p_dest - Pointer to 7-byte destination buffer
@@ -4400,9 +4408,12 @@ PUB getLastCMD12Capture(p_dest) : count
   count := cmd12_capture_len
 
 PUB getLastCMD12PreCapture(p_dest)
-'' Copy the 7 MISO bytes received DURING CMD12 command transmission (full-duplex capture).
+'' Copy the 7 MISO bytes received DURING the most recent CMD12 transmission (full-duplex
+'' capture): six during the command frame, then one during its stuff byte.
 '' These bytes reveal what the card was outputting while we were sending CMD12.
 '' If byte[0] is $FE, the card was already streaming the next data token.
+'' The capture is taken only in an SD_INCLUDE_DEBUG build, which is also the only build
+'' this getter exists in; other builds send the same bytes and keep nothing.
 '' Caller must provide a 7-byte buffer.
 ''
 '' @param p_dest - Pointer to 7-byte destination buffer
@@ -6088,17 +6099,6 @@ PRI set_error(error_code) : code_out
 
   LONG[@last_error][COGID()] := error_code
   code_out := error_code
-
-PRI fs_worker_base()
-' The worker cog's base frame. fs_worker() is an endless loop, so nothing comes back here
-' legitimately. Without this frame, an unexpected return or ABORT out of fs_worker() reaches the
-' interpreter's task_return, which COGSTOPs the cog in silence: the caller then waits forever on
-' a worker that no longer exists. Here the "\" traps an ABORT, a return lands on the next line,
-' and either way the cog says so and parks -- alive, so its state can still be inspected.
-
-  \fs_worker()
-  debug("  *** WORKER COG ", udec_(COGID()), " LEFT fs_worker() -- unexpected return or abort; parked so the cog stays inspectable")
-  repeat
 
 PRI fs_worker() | cur_cmd, wr_status
 ' Worker cog main loop - runs in the dedicated worker cog.
@@ -11031,10 +11031,6 @@ PRI sp_transfer_8(txByte) : rxByte | _sck, _mosi, _miso, tx_data, raw_result, rx
       diag_stall1_miso_z := pin_miso_z
 #endif
 #endif
-  ' Debug: show raw rdpin value and pin info occasionally
-  if sp_debug_ctr < 5
-    DEBUG[CH_INIT]("    [sp_transfer_8] pins: miso=", udec_(_miso), " sck=", udec_(_sck), " raw=", uhex_long_(raw_result), " final=", uhex_byte_(rxByte))
-    sp_debug_ctr++
 
 PRI sp_transfer_32(txLong) : rxLong, bExpired | _sck, _mosi, _miso, tx_data, rx_wait, rx_late
 ' 32-bit smart pin SPI transfer - full-duplex 32-bit SPI transfer using smart pins.
@@ -13912,8 +13908,10 @@ PRI sendStopTransmission() : status | resp, idx, timeout
 ' @local idx - Capture buffer index
 ' @local timeout - Timeout deadline
 
-' Capture MISO bytes during CMD12 transmission (full-duplex: card outputs while we send)
-
+  ' Send the CMD12 frame and its stuff byte. Both arms put the same seven bytes on the wire;
+  ' a DEBUG build also keeps the MISO bytes received during them (full-duplex: the card
+  ' outputs while we send) for getLastCMD12PreCapture().
+#ifdef SD_INCLUDE_DEBUG
   cmd12_pre_capture[0] := sp_transfer_8($40 | CMD12)    ' Command byte: 0x40 | 12 = 0x4C
   cmd12_pre_capture[1] := sp_transfer_8($00)            ' Argument bytes (ignored for CMD12)
   cmd12_pre_capture[2] := sp_transfer_8($00)
@@ -13921,6 +13919,15 @@ PRI sendStopTransmission() : status | resp, idx, timeout
   cmd12_pre_capture[4] := sp_transfer_8($00)
   cmd12_pre_capture[5] := sp_transfer_8(calcCommandCRC(CMD12, 0))  ' CRC7 + stop bit for CMD12
   cmd12_pre_capture[6] := sp_transfer_8($FF)            ' Stuff byte (required by spec)
+#else
+  sp_transfer_8($40 | CMD12)                            ' Command byte: 0x40 | 12 = 0x4C
+  sp_transfer_8($00)                                    ' Argument bytes (ignored for CMD12)
+  sp_transfer_8($00)
+  sp_transfer_8($00)
+  sp_transfer_8($00)
+  sp_transfer_8(calcCommandCRC(CMD12, 0))               ' CRC7 + stop bit for CMD12
+  sp_transfer_8($FF)                                    ' Stuff byte (required by spec)
+#endif
 
   ' Capture raw byte stream for framing analysis, then find R1
   bytefill(@cmd12_capture, $FF, 16)
@@ -14000,8 +14007,9 @@ PRI sendCmd13Transaction() : r1, status | idx, resp, timeout
 ' Send CMD13 with full-duplex MISO capture - shared wire transaction for probeCmd13
 ' and checkCardStatus. Sends dummy clocks with CS HIGH for recovery, then CMD13 with
 ' full-duplex capture of both pre-command MISO bytes and post-command response stream.
-' Populates cmd13_pre_capture[], cmd13_capture[], cmd13_capture_len for diagnostic
-' inspection. Stages last_cmd13_r1, last_cmd13_status, last_cmd13_error.
+' Populates cmd13_capture[] and cmd13_capture_len (and, in an SD_INCLUDE_DEBUG build,
+' cmd13_pre_capture[]) for diagnostic inspection. Stages last_cmd13_r1,
+' last_cmd13_status, last_cmd13_error.
 '
 ' @returns r1 - R1 response byte (-1 if timeout)
 ' @returns status - STATUS byte (second byte of R2 response), 0 if timeout
@@ -14011,7 +14019,9 @@ PRI sendCmd13Transaction() : r1, status | idx, resp, timeout
 
 ' Initialize capture buffers
 
+#ifdef SD_INCLUDE_DEBUG
   bytefill(@cmd13_pre_capture, $FF, 7)
+#endif
   bytefill(@cmd13_capture, $FF, 8)
   cmd13_capture_len := 0
 
@@ -14020,14 +14030,25 @@ PRI sendCmd13Transaction() : r1, status | idx, resp, timeout
   sp_transfer_8($FF)
   sp_transfer_8($FF)
 
-  ' Send CMD13 with full-duplex MISO capture (card may still be outputting)
+  ' Send CMD13. Both arms put the same six bytes on the wire; a DEBUG build also keeps the
+  ' MISO bytes received during them (the card may still be outputting) for
+  ' getLastCMD13PreCapture().
   pinl(cs)
+#ifdef SD_INCLUDE_DEBUG
   cmd13_pre_capture[0] := sp_transfer_8($40 | CMD13)    '  command byte
   cmd13_pre_capture[1] := sp_transfer_8($00)            '  argument bytes
   cmd13_pre_capture[2] := sp_transfer_8($00)
   cmd13_pre_capture[3] := sp_transfer_8($00)
   cmd13_pre_capture[4] := sp_transfer_8($00)
   cmd13_pre_capture[5] := sp_transfer_8(calcCommandCRC(CMD13, 0))  '  CRC7 + stop bit for CMD13
+#else
+  sp_transfer_8($40 | CMD13)                            '  command byte
+  sp_transfer_8($00)                                    '  argument bytes
+  sp_transfer_8($00)
+  sp_transfer_8($00)
+  sp_transfer_8($00)
+  sp_transfer_8(calcCommandCRC(CMD13, 0))               '  CRC7 + stop bit for CMD13
+#endif
 
   ' Capture raw byte stream and find R1 - skip bytes with bit 7 set (SD spec 7.3.2.1)
   ' v1.5.3: GETMS-based deadline (was GETCT-based, overflowed at low sysclk)
@@ -14099,7 +14120,9 @@ PRI probeCmd13() | r1, status
   r1, status := sendCmd13Transaction()
 
   ' Log full capture for diagnostics
+#ifdef SD_INCLUDE_DEBUG
   DEBUG[CH_STATUS]("    [probeCmd13] pre=[", uhex_byte_(cmd13_pre_capture[0]), " ", uhex_byte_(cmd13_pre_capture[1]), " ", uhex_byte_(cmd13_pre_capture[2]), " ", uhex_byte_(cmd13_pre_capture[3]), " ", uhex_byte_(cmd13_pre_capture[4]), " ", uhex_byte_(cmd13_pre_capture[5]), "]")
+#endif
   DEBUG[CH_STATUS]("    [probeCmd13] cap=[", uhex_byte_(cmd13_capture[0]), " ", uhex_byte_(cmd13_capture[1]), " ", uhex_byte_(cmd13_capture[2]), " ", uhex_byte_(cmd13_capture[3]), " ", uhex_byte_(cmd13_capture[4]), " ", uhex_byte_(cmd13_capture[5]), " ", uhex_byte_(cmd13_capture[6]), " ", uhex_byte_(cmd13_capture[7]), "] NCR=", udec_(cmd13_capture_len))
   DEBUG[CH_STATUS]("    [probeCmd13] R1=", uhex_byte_(r1), " STATUS=", uhex_byte_(status))
 
@@ -14658,8 +14681,12 @@ PRI checkCardStatus(caller) : status | r1, cmd_status, cmd13_do_check
   if cmd13_do_check
     r1, cmd_status := sendCmd13Transaction()
 
-    ' Log pre-capture for diagnostic visibility
+    ' Log the transaction for diagnostic visibility (the pre-capture exists only in a DEBUG build)
+#ifdef SD_INCLUDE_DEBUG
     DEBUG[CH_STATUS]("  [checkCardStatus] ", zstr_(caller), ": pre=[", uhex_byte_(cmd13_pre_capture[0]), " ", uhex_byte_(cmd13_pre_capture[1]), " ", uhex_byte_(cmd13_pre_capture[2]), " ", uhex_byte_(cmd13_pre_capture[3]), " ", uhex_byte_(cmd13_pre_capture[4]), " ", uhex_byte_(cmd13_pre_capture[5]), "] NCR=", udec_(cmd13_capture_len), " R1=", uhex_byte_(r1), " ST=", uhex_byte_(cmd_status))
+#else
+    DEBUG[CH_STATUS]("  [checkCardStatus] ", zstr_(caller), ": NCR=", udec_(cmd13_capture_len), " R1=", uhex_byte_(r1), " ST=", uhex_byte_(cmd_status))
+#endif
 
     ' Check for errors
     if r1 == -1
