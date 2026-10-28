@@ -26,7 +26,7 @@ CON
   ' and the timeout below would be whatever the loop happened to cost. Short waits plus
   ' getms() arithmetic is the only shape that measures what it claims to measure.
   POLL_MS            = 50
-  PROGRESS_MS        = 5_000      ' How often the observer says what the suite cog's stack is doing
+  PROGRESS_MS        = 5_000      ' How often the observer says what the suite's and the worker's stacks are doing
 
   ' *** THE OBSERVER DRIVES NO PIN, AND THAT IS A RULE, NOT AN OMISSION. ***
   ' A heartbeat pin "compiled and off" behind `if HEARTBEAT_PIN >= 0` with
@@ -73,6 +73,8 @@ CON
   COG_HELPER_LAST    = 5
   ' cog 6 is unassigned: no suite starts a cog there
   COG_BUS_MONITOR    = 7      ' reserved for a bus monitor; never in DEBUG_COGS
+
+  HELPER_SLOTS       = COG_HELPER_LAST - COG_HELPER_BASE + 1      ' helper stacks the stack verdict can report
 
 
 OBJ ' suite-cog stack measurement
@@ -124,6 +126,13 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
   watchedStack      LONG    0            ' Base of the launched suite cog's stack, 0 = none registered
   watchedLongs      LONG    0            ' Its length in longs
 
+  ' THE HELPER STACKS, REMEMBERED SO THE OBSERVER'S STACK VERDICT CAN READ THEM.
+  ' prepWorkerStacks() records them as it prepares them; the verdict reads them from hub at
+  ' a convergence point, whatever state the helper cogs are in.
+  helperStacks      LONG    0            ' Base of the helper-stack array, 0 = none registered
+  helperCount       LONG    0            ' How many helper stacks
+  helperLongs       LONG    0            ' The usable length of each, in longs
+
 DAT { card profile cache - populated by cacheCardProfile() }
 
 ' Also class state: one card is under test at a time, and the profile describes THAT card.
@@ -149,6 +158,14 @@ DAT { card profile cache - populated by cacheCardProfile() }
 ' The watermark arrives as VALUES, passed in by the suite -- which already has the
 ' driver -- exactly as cacheCardProfile() has always taken its readings. See
 ' ShowTestEndCounts().
+'
+' The observer needs the worker's stack state on every progress tick as well, including
+' after the suite cog that holds the driver is stranded and can hand over nothing. So the
+' suite passes observeSuiteCog() a METHOD POINTER to the driver's workerStackState(), and the
+' observer calls it on cog 0. That getter reads hub and sends no command, so it answers while
+' the worker is wedged, halted or stopped. It is a pointer, not a declaration: no second path
+' to the driver is compiled in. A suite with no driver, or whose driver is built without
+' SD_INCLUDE_STACK_CHECK (where the getter does not exist), passes 0.
 
 PUB null()
 '' This is not an application
@@ -917,6 +934,12 @@ PUB prepWorkerStacks(pStacks, nWorkers, nLongs) | idx, strideBytes
     repeat idx from 0 to nWorkers - 1
         stk.prepStackForCheck(pStacks + idx * strideBytes, nLongs)
 
+    ' Registered here, for the same reason prepWatchedStack() registers the suite stack: this
+    ' is the one call every suite with helper cogs already makes.
+    helperStacks := pStacks
+    helperCount := nWorkers
+    helperLongs := nLongs
+
 PUB workerStack(pStacks, idx, nLongs) : pStack
 '' The guarded base address for worker idx's stack, for the cogspin() call itself.
 ''
@@ -959,7 +982,7 @@ PUB reportWorkerStacks(pStacks, nWorkers, nLongs) | idx, strideBytes, pStack, de
             startTest(@"worker stack watermark within bounds")
             recordFail()
 
-PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak | elapsed, started, nextTick
+PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorkerState) : peak | elapsed, started, nextTick, bOverflow, pWhen
 '' Watch a launched suite cog until it finishes, then report what its stack did.
 ''
 '' *** COG 0 IS A MONITOR HERE, NOT A PARTICIPANT. *** It touches no SD hardware, allocates
@@ -984,6 +1007,21 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak 
 '' identical. Here the observer gives up on its own terms and still reports depth and
 '' guard, which is what says whether the suite died OF its stack or merely near it.
 ''
+'' STACK DEPTH IS NEVER AN UNKNOWN IN A FAILING OUTCOME.
+''   Every tick line (every PROGRESS_MS) carries the worker's depth, end mark and guard
+''   beside the suite cog's, so a run the harness kills at any moment holds a reading at
+''   most PROGRESS_MS old.
+''   One stack-verdict line (see reportStackVerdict()) closes the observation, labelled
+''   with how it ended: "suite end" (the done flag is set), "timeout" (timeoutMs ran out)
+''   or "overflow". A run that ends with BAD TEST COUNTS ends after that line, so it
+''   carries one too.
+''   "overflow": a tick that finds the worker's end mark broken ends the observation. The
+''   worker halts at its next command and the suite cog would wait for that command
+''   forever, so the observer stops the suite cog, prints the verdict, scores WORKER STACK
+''   OVERFLOW, and the run goes on to its totals instead of ending in silence.
+'' Every reading is from hub on cog 0; the worker's goes through pWorkerState, which sends
+'' the worker no command.
+''
 '' @param suiteCog - Cog the suite was launched on, negative if the launch failed. The
 ''                   obvious name for it is rejected: Spin2 is case-insensitive and COGID
 ''                   is a builtin, so that spelling is a duplicate rather than a shadow.
@@ -991,7 +1029,12 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak 
 '' @param nStackLongs - Its length in longs
 '' @param pDoneFlag - Pointer to the LONG the suite sets non-zero when it finishes
 '' @param timeoutMs - Give up after this many ms and report anyway
+'' @param pWorkerState - Method pointer to the driver's workerStackState()
+''                   (@sd.workerStackState), or 0 when there is no driver or its build has
+''                   no SD_INCLUDE_STACK_CHECK
 '' @returns peak - Deepest longs used, or -1 if the cog never launched
+'' @local bOverflow - TRUE once a tick has found the worker's end mark broken
+'' @local pWhen - How the observation ended, for the closing verdict
 
   if suiteCog < 0
     debug("* SUITE COG: launch FAILED -- no cog available")
@@ -1006,7 +1049,7 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak 
   ' and for a suite that saturates its stack early, the
   ' whole run holds no reading from before the event. A baseline that is only taken after
   ' the thing you are looking for is not a baseline.
-  reportStackTick(0, pStack, nStackLongs)
+  bOverflow := reportStackTick(0, pStack, nStackLongs, pWorkerState)
 
   repeat
     waitms(POLL_MS)
@@ -1016,16 +1059,25 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs) : peak 
     ' to already be in the log by the time the harness gives up on it.
     if elapsed >= nextTick
       nextTick += PROGRESS_MS
-      reportStackTick(elapsed, pStack, nStackLongs)
-  while LONG[pDoneFlag] == 0 AND elapsed < timeoutMs
+      bOverflow := reportStackTick(elapsed, pStack, nStackLongs, pWorkerState)
+  while LONG[pDoneFlag] == 0 AND elapsed < timeoutMs AND NOT bOverflow
 
   peak := stk.getStackDepth(pStack, nStackLongs)
 
-  if LONG[pDoneFlag] == 0
+  if LONG[pDoneFlag] <> 0
+    pWhen := @"suite end"
+  else
     cogstop(suiteCog)
-    debug("* SUITE COG: TIMED OUT after ", udec_(elapsed), " ms -- reporting anyway")
-    startTest(@"suite cog finished within its budget")
-    recordFail()
+    if bOverflow
+      pWhen := @"overflow"
+      debug("* SUITE COG: STOPPED after ", udec_(elapsed), " ms -- the worker's stack overflowed, so its next command never returns")
+    else
+      pWhen := @"timeout"
+      debug("* SUITE COG: TIMED OUT after ", udec_(elapsed), " ms -- reporting anyway")
+      startTest(@"suite cog finished within its budget")
+      recordFail()
+
+  reportStackVerdict(pWhen, pWorkerState, pStack, nStackLongs)
 
   debug("* SUITE STACK WATERMARK: ", udec_(peak), " of ", udec_(nStackLongs), " longs")
 
@@ -1091,7 +1143,7 @@ PRI boolText(value) : pText
 
     pText := (value <> 0) ? @"TRUE" : @"FALSE"
 
-PRI reportStackTick(elapsedMs, pStack, nStackLongs) | depth
+PRI reportStackTick(elapsedMs, pStack, nStackLongs, pWorkerState) : bOverflow | depth, wDepth, wLongs, bEndOk, bGuardOk
 ' One progress line for a suite cog that is still running.
 '
 ' *** THIS IS THE ONLY LINE A HUNG SUITE EVER PRINTS. *** The summary below the poll loop
@@ -1101,9 +1153,21 @@ PRI reportStackTick(elapsedMs, pStack, nStackLongs) | depth
 ' were a depth, when a watermark equal to the stack size is a FLOOR and the true depth is
 ' unknown and larger.
 '
+' The worker's stack rides on the same line, after " | worker=": its depth of STACK_SIZE,
+' its end mark and its byte guard, read through pWorkerState from hub with no command sent.
+' So whenever the harness kills a run, the last tick line, at most PROGRESS_MS old, says
+' whether the worker's stack can be excluded. Before the worker's first start() its depth
+' reads -1 (reportStackDepth()'s "never ran") and both marks read n/a. With pWorkerState 0
+' (no driver, or one built without SD_INCLUDE_STACK_CHECK) the worker part is left out.
+'
+' The line never contains "STACK WATERMARK:", so run_regression.sh's two watermark
+' patterns, which take the last match, cannot read a tick line as a watermark line.
+'
 ' @param elapsedMs - Milliseconds since the suite cog was launched
 ' @param pStack - Base of the suite cog's stack
 ' @param nStackLongs - Its length in longs
+' @param pWorkerState - Method pointer to the driver's workerStackState(), or 0
+' @returns bOverflow - TRUE when the worker has run and its end mark is broken
 
     depth := stk.getStackDepth(pStack, nStackLongs)
 
@@ -1112,15 +1176,92 @@ PRI reportStackTick(elapsedMs, pStack, nStackLongs) | depth
     ' the boot mode -- a corrupted clock word is the one candidate that fits every recorded
     ' property of the drip. (The clock words live at CLKFREQ_HUB_ADDR / CLKMODE_HUB_ADDR;
     ' reading other hub offsets prints clkfreq=0, which is unmeasurable, not clean.)
+    if pWorkerState == 0
+        if depth >= nStackLongs
+            debug("* SUITE STACK: t=", udec_(elapsedMs / 1000), "s depth=SATURATED at ", udec_(nStackLongs), " (a floor, not a peak) guard=", zstr_(guardText(pStack, nStackLongs)), " clkfreq=", udec_(LONG[CLKFREQ_HUB_ADDR]), " clkmode=", uhex_long_(LONG[CLKMODE_HUB_ADDR]))
+        else
+            debug("* SUITE STACK: t=", udec_(elapsedMs / 1000), "s depth=", udec_(depth), " of ", udec_(nStackLongs), " guard=", zstr_(guardText(pStack, nStackLongs)), " clkfreq=", udec_(LONG[CLKFREQ_HUB_ADDR]), " clkmode=", uhex_long_(LONG[CLKMODE_HUB_ADDR]))
+        return
+
+    wDepth, wLongs, bEndOk, bGuardOk := pWorkerState():4
+    bOverflow := wDepth >= 0 AND NOT bEndOk
     if depth >= nStackLongs
-        debug("* SUITE STACK: t=", udec_(elapsedMs / 1000), "s depth=SATURATED at ", udec_(nStackLongs), " (a floor, not a peak) guard=", zstr_(guardText(pStack, nStackLongs)), " clkfreq=", udec_(LONG[CLKFREQ_HUB_ADDR]), " clkmode=", uhex_long_(LONG[CLKMODE_HUB_ADDR]))
+        debug("* SUITE STACK: t=", udec_(elapsedMs / 1000), "s depth=SATURATED at ", udec_(nStackLongs), " (a floor, not a peak) guard=", zstr_(guardText(pStack, nStackLongs)), " | worker=", sdec_(wDepth), " of ", udec_(wLongs), " end=", zstr_(markText(wDepth, bEndOk)), " guard=", zstr_(markText(wDepth, bGuardOk)), " clkfreq=", udec_(LONG[CLKFREQ_HUB_ADDR]), " clkmode=", uhex_long_(LONG[CLKMODE_HUB_ADDR]))
     else
-        debug("* SUITE STACK: t=", udec_(elapsedMs / 1000), "s depth=", udec_(depth), " of ", udec_(nStackLongs), " guard=", zstr_(guardText(pStack, nStackLongs)), " clkfreq=", udec_(LONG[CLKFREQ_HUB_ADDR]), " clkmode=", uhex_long_(LONG[CLKMODE_HUB_ADDR]))
+        debug("* SUITE STACK: t=", udec_(elapsedMs / 1000), "s depth=", udec_(depth), " of ", udec_(nStackLongs), " guard=", zstr_(guardText(pStack, nStackLongs)), " | worker=", sdec_(wDepth), " of ", udec_(wLongs), " end=", zstr_(markText(wDepth, bEndOk)), " guard=", zstr_(markText(wDepth, bGuardOk)), " clkfreq=", udec_(LONG[CLKFREQ_HUB_ADDR]), " clkmode=", uhex_long_(LONG[CLKMODE_HUB_ADDR]))
 
 PRI guardText(pStack, nStackLongs) : pText
 ' Whether the suite cog's stack guard is still intact, as a word for the tick line.
 
     pText := stk.isStackGuardIntact(pStack, nStackLongs) ? @"intact" : @"BROKEN"
+
+PRI intactText(bIntact) : pText
+' A detector's state as a word for the stack-verdict line.
+
+    pText := bIntact ? @"intact" : @"BROKEN"
+
+PRI markText(depth, bIntact) : pText
+' A worker detector's state as a word for the tick line: n/a while the worker has never run
+' (depth -1), when its marks hold zeros and were not read.
+
+    pText := (depth < 0) ? @"n/a" : intactText(bIntact)
+
+PRI reportStackVerdict(pWhen, pWorkerState, pStack, nStackLongs) | depth, nLongs, bEndOk, bGuardOk, suiteDepth, nHelpers, idx, bHelpersOk, helperDepth[HELPER_SLOTS]
+' The ONE line that says whether stack depth can be excluded from a failing outcome, read
+' from hub on the observer's cog at a convergence point. It names the convergence point and
+' carries, in this order:
+'   worker  -- the driver worker's high-water mark of its STACK_SIZE, its end mark and its
+'              byte guard, or "never ran";
+'   suite   -- the suite cog's high-water mark and end mark;
+'   helpers -- each registered helper cog's high-water mark, and whether all their end marks
+'              are intact. Omitted when the suite registered none.
+' The line's shape, with its fields named:
+'   * STACK VERDICT (<when>): worker=<depth> of <size> end=<intact|BROKEN> guard=<intact|BROKEN> | suite=<depth> of <size> end=<intact|BROKEN> | helpers=<depth>, <depth> of <size> end=<intact|BROKEN>
+'
+' An outcome excludes stack depth only when every watermark is below its size and every end
+' mark and guard reads intact. A worker end mark that reads BROKEN is scored here as WORKER
+' STACK OVERFLOW. The suite's and the helpers' own scoring stays where it is, after the
+' suite ends (observeSuiteCog() and reportWorkerStacks()), so nothing is scored twice.
+'
+' Silent when there is no worker to report: pWorkerState is 0 when the suite has no driver
+' or its driver is built without SD_INCLUDE_STACK_CHECK. The suite stack is still on every
+' tick line and on the SUITE STACK WATERMARK line.
+'
+' @param pWhen - How the observation ended: "suite end", "overflow" or "timeout"
+' @param pWorkerState - Method pointer to the driver's workerStackState(), or 0
+' @param pStack - Base of the suite cog's stack
+' @param nStackLongs - Its length in longs
+' @local helperDepth - The helpers' high-water marks, contiguous so one formatter prints them
+
+    if pWorkerState == 0
+        return
+    depth, nLongs, bEndOk, bGuardOk := pWorkerState():4
+
+    suiteDepth := stk.getStackDepth(pStack, nStackLongs)
+    nHelpers := helperCount <# HELPER_SLOTS
+    bHelpersOk := true
+    idx := 0
+    repeat nHelpers
+        helperDepth[idx] := stk.getStackDepth(helperStacks + idx * (helperLongs + 1) * 4, helperLongs)
+        bHelpersOk &= stk.isStackGuardIntact(helperStacks + idx * (helperLongs + 1) * 4, helperLongs)
+        idx++
+
+    if depth < 0
+        if nHelpers > 0
+            debug("* STACK VERDICT (", zstr_(pWhen), "): worker=never ran | suite=", udec_(suiteDepth), " of ", udec_(nStackLongs), " end=", zstr_(guardText(pStack, nStackLongs)), " | helpers=", udec_long_array_(@helperDepth, nHelpers), " of ", udec_(helperLongs), " end=", zstr_(intactText(bHelpersOk)))
+        else
+            debug("* STACK VERDICT (", zstr_(pWhen), "): worker=never ran | suite=", udec_(suiteDepth), " of ", udec_(nStackLongs), " end=", zstr_(guardText(pStack, nStackLongs)))
+        return
+
+    if nHelpers > 0
+        debug("* STACK VERDICT (", zstr_(pWhen), "): worker=", udec_(depth), " of ", udec_(nLongs), " end=", zstr_(intactText(bEndOk)), " guard=", zstr_(intactText(bGuardOk)), " | suite=", udec_(suiteDepth), " of ", udec_(nStackLongs), " end=", zstr_(guardText(pStack, nStackLongs)), " | helpers=", udec_long_array_(@helperDepth, nHelpers), " of ", udec_(helperLongs), " end=", zstr_(intactText(bHelpersOk)))
+    else
+        debug("* STACK VERDICT (", zstr_(pWhen), "): worker=", udec_(depth), " of ", udec_(nLongs), " end=", zstr_(intactText(bEndOk)), " guard=", zstr_(intactText(bGuardOk)), " | suite=", udec_(suiteDepth), " of ", udec_(nStackLongs), " end=", zstr_(guardText(pStack, nStackLongs)))
+
+    if NOT bEndOk
+        debug("  WORKER STACK OVERFLOW: the worker wrote past the end of its ", udec_(nLongs), "-long stack. It halts at its next command, which never returns.")
+        startTest(@"worker stack end mark intact")
+        recordFail()
 
 PRI reportGroupStackDepth() | depth
 ' Depth of the watched suite stack at a test-group boundary, from the suite cog itself.

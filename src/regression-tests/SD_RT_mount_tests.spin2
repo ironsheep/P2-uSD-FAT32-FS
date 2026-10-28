@@ -123,7 +123,7 @@ PUB go() | suiteCog
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
-        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS)
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
 
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
     debug(" ")
@@ -714,6 +714,10 @@ PRI runTests() | result, pLabel, freeSpace, handle, bytesRead, vbrSec, fsiSec, v
     result := sd.initCardOnly(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     utils.evaluateSingleValue(result, @"initCardOnly() while mounted", sd.E_NOT_MOUNTED)
 
+#ifdef STACK_NEG
+    stackOverflowNegative()
+#endif
+
     ' ----------------------------------
     ' Summary
     ' ----------------------------------
@@ -794,6 +798,32 @@ PRI parkCog()
         waitatn()
 
 #endif
+
+#ifdef STACK_NEG
+PRI stackOverflowNegative() | pEndMark
+' A worker-stack overflow, shown once on silicon to be reported and scored, never silent.
+' The suite cog breaks the worker's end mark with ONE exact long write, the long one past
+' the worker's stack and nothing else, then sends one command. Before dispatching it the
+' worker finds the end mark broken and halts, so sync() never returns and this cog waits
+' forever. What must follow, from the observer on cog 0, at its next progress tick (within
+' PROGRESS_MS):
+'   * SUITE STACK: t=...s depth=... | worker=... end=BROKEN guard=intact ...
+'   * SUITE COG: STOPPED after ... ms -- the worker's stack overflowed ...
+'   * STACK VERDICT (overflow): worker=... end=BROKEN ...
+'     WORKER STACK OVERFLOW: ...                    (one scored failure)
+' then the totals, with the test opened here also scored as missing, and END_SESSION. Any
+' other outcome, above all a run that ends without its totals, means the instrument is wrong.
+'
+' @local pEndMark - Hub address of the worker's end mark
+
+    utils.startTestGroup(@"Worker stack overflow is reported, never silent (STACK_NEG)")
+
+    utils.startTest(@"command after the worker's end mark is broken")
+    pEndMark := sd.workerStackEndMark()
+    LONG[pEndMark] := !LONG[pEndMark]                   ' the end mark, and only that long
+    utils.evaluateSingleValue(sd.sync(), @"sync() after the end mark is broken", sd.SUCCESS)
+#endif
+
 PRI rd32(pBuf, offset) : longValue
 ' Little-endian 32-bit read, byte-assembled (no alignment assumption).
 '

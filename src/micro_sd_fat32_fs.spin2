@@ -48,8 +48,20 @@
 '   which is why altering is not on the flag a product may carry. Placement rule and
 '   the two-question test: DOCs/CONDITIONAL-COMPILATION-GUIDE.md.
 '
-'   SD_INCLUDE_MAILBOX_CHECK is shaped after SD_INCLUDE_STACK_CHECK and shares its
-'   exclusion: SD_INCLUDE_ALL does NOT imply it. It stamps a monotonic sequence number
+'   SD_INCLUDE_STACK_CHECK compiles in the worker-stack instrument, and SD_INCLUDE_ALL
+'   does NOT imply it. Its whole cost is on the worker side. Each start() folds the
+'   previous session's depth into a retained peak, fills the stack with a sentinel and
+'   writes an end mark one long past it. Before dispatching every command the worker
+'   checks that end mark (checkStack(), outside the timed windows) and, if it is broken,
+'   halts itself without publishing a status. send_command carries none of it. Reading
+'   the depth costs the worker nothing: reportStackDepth() and workerStackState() scan
+'   the stack in hub on the calling cog and send no command, so they answer while the
+'   worker is busy, and after it has stopped or halted. It is opt-in because that check
+'   sits on the path every command takes, and a characterization instrument built with
+'   it would measure the check as well as the driver.
+'
+'   SD_INCLUDE_MAILBOX_CHECK shares STACK_CHECK's exclusion: SD_INCLUDE_ALL does NOT
+'   imply it either. It stamps a monotonic sequence number
 '   into the parameter block on the caller side and has the worker echo the number it
 '   actually latched, so a caller that is woken for a command it did not issue says so
 '   instead of silently reading the previous command's status. That stamp, with the
@@ -57,7 +69,8 @@
 '   send_command's critical path on every call, and measurement established what
 '   statements in a timed path cost -- so it must not ride on a flag
 '   the characterization instruments build with, or every one of them would be measuring
-'   this instead of the driver. It is opt-in for exactly the reason STACK_CHECK is.
+'   this instead of the driver. Its cost is on the caller side, where STACK_CHECK's is
+'   on the worker side; both are opt-in because each sits on every command's path.
 '
 '   SD_INCLUDE_HEALTH is the OBSERVE tier a product may ship. It carries what a USER
 '   reads to answer "is my card and my wiring healthy?" -- CRC match/mismatch/retry
@@ -423,9 +436,6 @@ CON ' command codes for worker cog
   CMD_MOVEFILE             = 17                                               ' Move file: param0=name, param1=dest folder
 #ifdef SD_INCLUDE_DEBUG
   CMD_DEBUG_SLOW_READ      = 25                                               ' DEBUG: Byte-by-byte sector read (no streamer)
-#endif
-#ifdef SD_INCLUDE_STACK_CHECK
-  CMD_STACK_DEPTH          = 50                                               ' DIAG: Report stack depth used
 #endif
 #ifdef SD_INCLUDE_TEST_HOOKS
   CMD_TEST_INVAL_CACHES    = 51                                               ' TEST: Drop all three sector-cache tags (no I/O)
@@ -3178,17 +3188,24 @@ PUB commandCRCChecking() : bEnabled
 
 
 PUB checkStackGuard() : bIntact | idx
-'' Verify worker cog stack guard is intact.
-'' Returns TRUE if all guard bytes are $CC (no overflow detected).
-'' Returns FALSE and reports via debug if any guard byte is corrupted.
+'' Report whether the worker stack's byte guard is intact: the STACK_GUARD_LONGS longs of
+'' $CC that start() lays after the stack's end mark.
 ''
-'' The report is UNCONDITIONAL, not DEBUG[CH_API]: it is a failure-path diagnostic that
-'' executes zero times on a healthy run, and the values it prints -- the end mark and the
-'' four guard longs -- are the only evidence that names WHAT wrote there. A broken guard turns
-'' every later status into E_STACK_OVERFLOW, and a report gated behind a shipped DEBUG_MASK of
-'' 0 would tell nobody which bytes had landed.
+'' It reads hub memory on the calling cog and sends no command, so it answers from any cog
+'' at any time: while the worker is running a command, and after the worker has stopped or
+'' halted. send_command() runs it after every command and turns a broken guard into
+'' E_STACK_OVERFLOW. getResult() and cancelAsync() run it for an async operation, and in an
+'' SD_INCLUDE_STACK_CHECK build workerStackState() reports it to an observer on another cog.
 ''
-'' @returns bIntact - TRUE if stack guard is intact, FALSE if overflow detected
+'' On a broken guard it prints one line from the calling cog: the first bad offset and its
+'' byte, the end mark, the four guard longs and, in an SD_INCLUDE_STACK_CHECK build, the
+'' worker's live watermark. Those values are the only evidence of WHAT wrote there. The line
+'' is UNCONDITIONAL, not DEBUG[CH_API], because it executes zero times on a healthy run, and
+'' a report gated behind a shipped DEBUG_MASK of 0 would tell nobody which bytes had landed.
+''
+'' Before the first start() the guard holds zeros and reads as broken.
+''
+'' @returns bIntact - TRUE when every guard byte is $CC, FALSE when any is not
 
   bIntact := true
   repeat idx from 0 TO (STACK_GUARD_LONGS * 4) - 1
@@ -3207,13 +3224,21 @@ PUB checkStackGuard() : bIntact | idx
       quit
 
 PUB reportStackDepth() : depth
-'' DIAG: Report worker stack high-water mark (longs used), retained across worker
-'' sessions -- start() refills the measurement sentinel, so without retention a
-'' suite that stops/restarts the worker would report only its last session.
-'' Works even after stop(): the stack lives in hub DAT, so the last session is
-'' still readable from the calling cog. Compare against STACK_SIZE.
+'' DIAG: Report the worker stack's high-water mark in longs, as the maximum across every
+'' worker session since the program started. Compare it against STACK_SIZE.
 ''
-'' @returns depth - Number of longs used (max across all sessions);
+'' It scans the stack in hub on the calling cog and sends no command, so it answers while
+'' the worker is running a command, and after the worker has stopped, halted or died.
+''
+'' The scan is safe beside a running worker. The worker only ever turns sentinel longs into
+'' used ones, so a concurrent scan returns a depth the worker really reached, and at least
+'' the depth it had reached when the scan began. The one place the stack is cleared is
+'' start(), which folds the outgoing session's depth into a retained peak BEFORE it refills
+'' the sentinel. This method scans first and reads that peak second, so a scan that lands
+'' inside a refill is still covered by the peak start() has already stored. It writes
+'' nothing.
+''
+'' @returns depth - Longs used, the maximum across all sessions;
 ''                  -1 if the worker has never run;
 ''                  -2 if this build carries no stack instrumentation at all
 ''
@@ -3225,23 +3250,70 @@ PUB reportStackDepth() : depth
 '' negative result about the worker.
 ''
 '' *** THE METHOD IS ALWAYS PRESENT; ONLY ITS ANSWER IS CONDITIONAL. *** Every test suite
-'' now hands its watermark to utils.ShowTestEndCounts(), so this must be callable from a
-'' core build too -- otherwise all 32 call sites would need an #ifdef apiece, and a
-'' conditional spelled 32 times is a conditional that will be spelled wrong somewhere.
-'' Uninstrumented builds answer -2, which isp_rt_utilities names
+'' hands its watermark to utils.ShowTestEndCounts(), so this must be callable from a core
+'' build too -- otherwise every call site would need an #ifdef of its own, and a
+'' conditional spelled at every call site is a conditional that will be spelled wrong
+'' somewhere. Uninstrumented builds answer -2, which isp_rt_utilities names
 '' NO_STACK_INSTRUMENTATION and prints nothing for, and the measurement machinery itself
 '' stays behind SD_INCLUDE_STACK_CHECK where it belongs.
 
 #ifdef SD_INCLUDE_STACK_CHECK
-  if send_command(CMD_STACK_DEPTH, 0, 0, 0, 0) == SUCCESS
-    depth := pb_data0
-  elseif stack_prepped
-    stack_peak_longs #>= stackUtils.getStackDepth(@cog_stack, STACK_SIZE)
-    depth := stack_peak_longs
+  if stack_prepped
+    depth := stackUtils.getStackDepth(@cog_stack, STACK_SIZE)                 ' the live session first...
+    depth #>= stack_peak_longs                                                ' ...then the peak start() retained
   else
     depth := -1
 #else
   depth := -2                                                                 ' no instrumentation in this build -- NOT the same as "never ran"
+#endif
+
+#ifdef SD_INCLUDE_STACK_CHECK
+PUB workerStackState() : depth, nLongs, bEndMarkIntact, bGuardIntact
+'' DIAG: Report the worker stack's state to an observer on another cog: its high-water
+'' mark, its size, and whether each of its two overflow detectors is intact.
+''
+'' Present only in SD_INCLUDE_STACK_CHECK builds, so a build without the instrument carries
+'' none of it. A program that may be built either way passes its observer a 0 in place of
+'' a pointer to this method when the instrument is absent.
+''
+'' Like reportStackDepth() it reads hub memory on the calling cog and sends no command, so
+'' it answers when the worker is wedged, halted or stopped, which is when an observer needs
+'' it. A test observer calls it on its progress tick and at the suite's end or timeout.
+'' Nothing on the command path calls it.
+''
+'' The end mark is the long one past the stack that the worker checks before every command.
+'' A broken end mark means the worker wrote past its stack: it has halted, or will halt at
+'' its next command. The byte guard after it is checkStackGuard()'s, which prints its own
+'' line when it is broken.
+''
+'' @returns depth - As reportStackDepth(): longs used, the maximum across all sessions, or
+''                  -1 if the worker has never run
+'' @returns nLongs - STACK_SIZE, the stack's length in longs
+'' @returns bEndMarkIntact - TRUE when the end mark holds its sentinel
+'' @returns bGuardIntact - TRUE when every byte-guard byte is $CC
+''
+'' The two flags are read only when depth >= 0, and are FALSE otherwise. Before the
+'' worker's first start() the end mark and the guard hold zeros, and reading them then would
+'' report an overflow that never happened.
+
+  depth := reportStackDepth()
+  nLongs := STACK_SIZE
+  if depth >= 0
+    bEndMarkIntact := stackUtils.isStackGuardIntact(@cog_stack, STACK_SIZE)
+    bGuardIntact := checkStackGuard()
+
+PUB workerStackEndMark() : pEndMark
+'' DIAG: Hub address of the worker stack's end mark, the long one past the stack that the
+'' worker checks before every command and halts on when it does not hold its sentinel.
+''
+'' For a test that breaks the end mark on purpose, to show that a worker-stack overflow is
+'' reported and scored instead of ending a run in silence. Nothing in the driver calls it.
+'' Writing that long halts the worker at its next command, and the caller of that command
+'' then waits forever.
+''
+'' @returns pEndMark - Address of the end-mark long
+
+  pEndMark := @cog_stack_end_mark
 #endif
 
 CON ' ---- Mailbox Handshake Self-Check [SD_INCLUDE_MAILBOX_CHECK] ----
@@ -6347,15 +6419,6 @@ PRI fs_worker() | cur_cmd, wr_status
       CMD_CREATE_CONTIGUOUS:
         pb_data0 := do_create_contiguous(pb_param0, pb_param1)
         pb_status := pb_data0 < 0 ? pb_data0 : SUCCESS
-#endif
-
-#ifdef SD_INCLUDE_STACK_CHECK
-      CMD_STACK_DEPTH:
-        ' Fold the live depth into the retained cross-session peak and report that --
-        ' the meaning is "deepest this worker has EVER gone", not "deepest lately".
-        stack_peak_longs #>= stackUtils.getStackDepth(@cog_stack, STACK_SIZE)
-        pb_data0 := stack_peak_longs
-        pb_status := SUCCESS
 #endif
 
       other:
