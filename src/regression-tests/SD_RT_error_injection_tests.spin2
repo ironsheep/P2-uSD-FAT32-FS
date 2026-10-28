@@ -73,11 +73,13 @@ CON
      ' driver's worker (cog 2) is never in the mask. Cog map: isp_rt_utilities COG_*.
      DEBUG_COGS      = %0000_0011
 
-     ' The two multi-block misaligned-burst groups (CMD18 and CMD25): a 2-sector span is the
-     ' smallest genuine multi-block transfer, and withholding 8 SCK transitions leaves the
-     ' card 4 bits short of what the streamer moved. setTestForceShortClock() does NOT stall
-     ' the streamer -- it counts bits on its NCO, not on SCK edges, and finishes on time --
-     ' so these groups exercise a misaligned block, never the streamer-expiry path.
+     ' The multi-block groups (CMD18 and CMD25): a 2-sector span is the smallest genuine
+     ' multi-block transfer. In the two misaligned-burst groups, withholding 8 SCK
+     ' transitions leaves the card 4 bits short of what the streamer moved.
+     ' setTestForceShortClock() does NOT stall the streamer -- it counts bits on its NCO, not
+     ' on SCK edges, and finishes on time -- so those groups exercise a misaligned block,
+     ' never the streamer-expiry path. The two streamer-stall groups reach the expiry through
+     ' setTestForceStreamerStall() instead.
      MISALIGN_SPAN_SECTORS         = 2
      MISALIGN_WITHHELD_TRANSITIONS = 8
 
@@ -222,7 +224,7 @@ PRI runSuiteBody()
     utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
     suite_done := 1
 
-PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, mismatchBefore, mismatchAfter, retryBefore, retryAfter, diagResult, diagR1, diagResp, diagSector, writeCalls, freeBefore, freeAfter, nameMatches, handleB, dataSector, secPerClus, entriesPerClstr, firstErr, closeStatus, mbReadStatus, mbCmd12R1, mbCmd12Result, mbRecoverStatus, mbWriteStatus, mbCmd25Stop, mbRecoverReadStatus, mbRecoverWriteStatus, bCrcWasOn
+PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, mismatchBefore, mismatchAfter, retryBefore, retryAfter, diagResult, diagR1, diagResp, diagSector, writeCalls, freeBefore, freeAfter, nameMatches, handleB, dataSector, secPerClus, entriesPerClstr, firstErr, closeStatus, mbReadStatus, mbCmd12R1, mbCmd12Result, mbRecoverStatus, mbWriteStatus, mbCmd25Stop, mbRecoverReadStatus, mbRecoverWriteStatus, bCrcWasOn, stallWriteStatus, stallWritten, stallFailPath, stallStop, stallCmd13Err, stallReadStatus, stallReadBack
 '' Main entry point for fault-injection facility regression tests
 
     debug(" ")
@@ -1509,6 +1511,65 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     utils.showSubTestResults()
 
     ' ======================================================================
+    ' TEST GROUP: Multi-Block Streamer Stall On A Write Recovers
+    ' ======================================================================
+    ' The write-side twin of the group above. setTestForceStreamerStall() starves the
+    ' NCO of the next burst of either direction, so armed against a 2-sector
+    ' writeSectorsRaw() the first block's data burst cannot finish inside XFI_POLL_LIMIT and
+    ' writeSectors()'s expiry branch runs: the streamer is torn down, the run stops with
+    ' CS still low, and the post-loop $FD stop sequence follows. SCK still delivers every
+    ' transition, so the card has been clocked through the whole data block. What that
+    ' leaves the card in is the open question; this group asserts only what a USER sees:
+    ' the call reports an error, and the next read of known sectors succeeds with the right
+    ' bytes. It runs before the misaligned groups for the same reason as the read stall:
+    ' those leave the bus misframed.
+    '
+    ' The known bytes go down with the hook DISARMED, and the armed write carries the same
+    ' bytes, so the sectors hold the same pattern whether or not the card kept a partial
+    ' block -- the read-back is checkable either way. The hook never firing fails limb 2.
+    utils.startTestGroup(@"Multi-Block Streamer Stall On A Write Recovers")
+
+    utils.startTest(@"CMD25 streamer stall: the write reports an error, and the next read returns the right data")
+    utils.setCheckCountPerTest(5)
+    sd.clearTestErrors()
+
+    ' LIMB 1 -- the disarmed control: put the known pattern on the two scratch sectors.
+    utils.fillBufferWithPattern(@spanBuffer, BUFFER_SIZE * 2, $7D)
+    stallWriteStatus := sd.writeSectorsRaw(testSector, MISALIGN_SPAN_SECTORS, @spanBuffer)
+    utils.evaluateSubValue(stallWriteStatus, @"control: normal 2-sector CMD25 write of the known pattern succeeds", sd.SUCCESS)
+
+    ' LIMB 2 -- armed. The expiry quits the run before the first block counts, so the
+    ' call must fail. The exact code is not predicted here, only that it is an error.
+    sd.setTestForceStreamerStall()
+    stallWriteStatus := sd.writeSectorsRaw(testSector, MISALIGN_SPAN_SECTORS, @spanBuffer)
+    stallWritten := sd.lastRawSectorCount()
+    stallFailPath := sd.getLastCMD25FailPath()
+    stallStop := sd.getLastCMD25Stop()
+    stallCmd13Err := sd.getLastCMD13Error()
+    utils.evaluateSubBool(stallWriteStatus < 0, @"armed: stalled CMD25 write returns an error status (a pass means the hook fired)", true)
+    if stallWriteStatus >= 0
+        debug("  [write-stall] HOOK DID NOT FIRE OR WRITE REPORTED SUCCESS: writeSectorsRaw returned ", sdec_(stallWriteStatus), " (expected negative)")
+    debug("  [write-stall] writeSectorsRaw status=", sdec_(stallWriteStatus), " sectors_written=", sdec_(stallWritten), " cmd25_fail_path=", sdec_(stallFailPath), " (0=none, 3=no dresp, 4=rejected, 5=busy, 6=busy after stop, 7=CMD13 error)")
+    debug("  [write-stall] cmd25_stop=", sdec_(stallStop), " (0=none, 1=$FD token) last_cmd13_error=", uhex_word_(stallCmd13Err), " (R1 high byte, status low byte; 0 = none)")
+    utils.evaluateSubValue(stallWritten, @"armed: zero sectors counted as written", 0)
+
+    ' LIMB 3 -- the user-facing recovery: dirty the receiving buffer with a DIFFERENT pattern so
+    ' stale bytes cannot pass, then read the two sectors back.
+    utils.fillBufferWithPattern(@spanBuffer, BUFFER_SIZE * 2, $11)
+    stallReadStatus := sd.readSectorsRaw(testSector, MISALIGN_SPAN_SECTORS, @spanBuffer)
+    utils.evaluateSubValue(stallReadStatus, @"recovery: the next 2-sector CMD18 read succeeds after the write expiry", sd.SUCCESS)
+
+    ' LIMB 4 -- and the bytes are the known ones.
+    stallReadBack := utils.verifyBufferPattern(@spanBuffer, BUFFER_SIZE * 2, $7D)
+    utils.evaluateSubBool(stallReadBack, @"recovery: the 2 sectors read back hold the known pattern", true)
+    if stallReadStatus <> sd.SUCCESS OR NOT stallReadBack
+        debug("  [write-stall] RECOVERY READ FAILED: readSectorsRaw status=", sdec_(stallReadStatus), " pattern_ok=", sdec_(stallReadBack), " sectors_read=", sdec_(sd.lastRawSectorCount()), " cmd25_fail_path=", sdec_(sd.getLastCMD25FailPath()), " cmd13_error=", uhex_word_(sd.getLastCMD13Error()))
+        diagResult, diagR1, diagResp, diagSector := sd.getWriteDiag()
+        debug("  [write-stall] getWriteDiag (last single-block write diagnostic) code=", sdec_(diagResult), " r1=", uhex_byte_(diagR1), " data_resp=", uhex_byte_(diagResp), " sector=", udec_(diagSector))
+    utils.showSubTestResults()
+    sd.clearTestErrors()
+
+    ' ======================================================================
     ' TEST GROUP: Multi-Block Misaligned Read Stops With A Clean CMD12
     ' ======================================================================
     ' *** THIS GROUP WAS WRITTEN AS THE TEST FOR THE EXPIRY FIX, AND IT CANNOT BE ONE. ***
@@ -1574,9 +1635,9 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' short of the 4_096 the streamer drove: it takes the first 4 bits of our CRC as its
     ' last data bits, and everything after -- the rest of the CRC and the data-response
     ' token coming back -- is 4 bits out of step with our byte framing. The inference
-    ' that a streamer expiry sends $FD to a card still mid-block remains INFERRED, not measured, and
-    ' nothing in this suite drives a write-side expiry (setTestForceStreamerStall() is
-    ' consumed by reads only).
+    ' that a streamer expiry sends $FD to a card still mid-block is not what this group
+    ' drives; the write-side expiry is reached by setTestForceStreamerStall(), in the
+    ' "Multi-Block Streamer Stall On A Write Recovers" group above.
     '
     ' What this group does measure: how the write path classifies and stops a block whose
     ' response it reads through a half-byte misalignment, and whether the bus recovers.

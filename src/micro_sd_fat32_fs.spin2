@@ -592,7 +592,7 @@ CON ' card WARNING flags -- things that are WRONG or DEGRADED about this card
   XFI_LATE_SCK_SHORT   = 1                                                      ' expiry, and SCK had NOT delivered every WYPIN transition
   XFI_LATE_SCK_DONE    = 2                                                      ' expiry, and SCK HAD delivered every transition: the card owes only the CRC
 
-  ' The streamer NCO rate setTestForceStreamerStall() substitutes for one read burst.
+  ' The streamer NCO rate setTestForceStreamerStall() substitutes for one burst, read or write.
   '
   ' The streamer's bit count decrements on NCO ROLLOVERS (p2kbPasm2Xinit, D[15:0]), never
   ' on SCK transitions, so the only way to keep a burst from finishing is to starve the
@@ -1725,11 +1725,12 @@ DAT  ' ---- Singleton Control ----
         ' It never reaches the expiry path -- see test_force_streamer_stall for that. One-shot.
         test_force_short_clock                  LONG    0                        ' Transitions to withhold (0 = disarmed)
         ' *** THE DISCRIMINATOR FOR THE BOUNDED WAITXFI. *** Substitutes TEST_STALL_XFRQ for
-        ' the streamer NCO rate on the next READ burst, so the streamer genuinely cannot
+        ' the streamer NCO rate on the next streamer burst of EITHER direction -- a single- or
+        ' multi-block read or write, whichever runs first -- so the streamer genuinely cannot
         ' finish inside XFI_POLL_LIMIT and the expiry path runs. SCK is left untouched and
         ' delivers every transition. Touches nothing in the timeout path itself, so a bound
         ' that is inverted, dead, or never read still fails the test. One-shot.
-        test_force_streamer_stall               LONG    0                        ' Flag: stall the next read burst's streamer NCO (0 = disarmed)
+        test_force_streamer_stall               LONG    0                        ' Flag: stall the next burst's streamer NCO, read or write (0 = disarmed)
 #endif
 
         ' BUFFERS (must be in DAT for worker cog access)
@@ -5436,12 +5437,13 @@ PUB setTestForceShortClock(transitions)
   test_force_short_clock := (transitions > 0) ? transitions : 0
 
 PUB setTestForceStreamerStall()
-'' TEST HOOK: make the next single- or multi-block READ burst's streamer genuinely unable
-'' to finish, so the bounded-WAITXFI expiry path runs.
+'' TEST HOOK: make the next streamer burst -- a single- or multi-block READ or WRITE,
+'' whichever direction runs first -- genuinely unable to finish, so the bounded-WAITXFI
+'' expiry path runs.
 ''
 '' *** THIS REPRODUCES THE EXPIRY, WHICH setTestForceShortClock() NEVER DID. *** The
 '' streamer's bit count decrements on NCO rollovers (p2kbPasm2Xinit), so the one way to
-'' keep a burst from finishing is to starve the NCO. The consuming read substitutes
+'' keep a burst from finishing is to starve the NCO. The consuming transfer substitutes
 '' TEST_STALL_XFRQ for its computed rate, at which one rollover takes longer than the whole
 '' XFI_POLL_LIMIT window: the streamer samples at most one bit, never finishes, and the
 '' poll loop expires. The CON carries the arithmetic.
@@ -5449,7 +5451,9 @@ PUB setTestForceStreamerStall()
 '' SCK is NOT touched. The clock pin is given every one of its 8_192 transitions and
 '' delivers them in microseconds, so by the time the poll bound expires the card has been
 '' clocked through the whole data block and still owes only its 16-bit CRC -- which is the
-'' state a real expiry leaves, and the state readSector()'s teardown is built to finish.
+'' state a real expiry leaves on a read, and the state readSector()'s teardown is built to
+'' finish. On a write the card has been clocked through the whole data block while the
+'' streamer moved at most one bit of it.
 ''
 '' Nothing here touches the timeout logic itself, so a bound that is inverted, dead, or
 '' never read still fails the test. What a caller sees:
@@ -5458,9 +5462,14 @@ PUB setTestForceStreamerStall()
 ''  - readSectorsRaw(): the stream stops at the first block with CS still low, the
 ''    multi-block stop sequence runs, and the call fails E_IO_ERROR with a count of 0 (the
 ''    dispatch's short-count catch-all: an expiry records no failure path of its own).
-'' Writes do not consume it.
+''  - writeSectorRaw(): E_TIMEOUT; the transfer is abandoned and never re-sent.
+''  - writeSectorsRaw(): the run stops at the first block with CS still low, the $FD stop
+''    sequence runs, and the call fails with a count of 0 written.
 ''
-'' One-shot: the read that consumes it disarms it, so a suite can arm it, observe the
+'' A single arming is consumed by the next burst of either direction, so arm it
+'' immediately before the one transfer meant to expire.
+''
+'' One-shot: the burst that consumes it disarms it, so a suite can arm it, observe the
 '' timeout, and immediately prove the bus still works.
 
   test_force_streamer_stall := 1
@@ -12725,6 +12734,11 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
       xfrq := $4000_0000 / spi_period                                           ' One output per full clock period
       if ($4000_0000 // spi_period) == 0                                        ' Exact division (power-of-2 hp)?
         xfrq -= 1                                                               ' Ensure 1-cycle late rollover like truncated values
+#ifdef SD_INCLUDE_TEST_HOOKS
+      if test_force_streamer_stall
+        xfrq := TEST_STALL_XFRQ                                                 '  starve the NCO: this burst cannot finish inside XFI_POLL_LIMIT, so the expiry path runs
+        test_force_streamer_stall := 0                                          '  one-shot -- and the expiry quits without a re-send, so at most one burst is stalled
+#endif
 
       pinclear(_mosi)                                                           ' Clear smart pin mode (WRPIN=0, DIR=0)
       pinl(_mosi)                                                               ' Drive pin low (DIR=1, output mode)
@@ -13191,6 +13205,11 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
     xfrq := $4000_0000 / spi_period                                             ' One output per full clock period
     if ($4000_0000 // spi_period) == 0                                          ' Exact division (power-of-2 hp)?
       xfrq -= 1                                                                 ' Ensure 1-cycle late rollover like truncated values
+#ifdef SD_INCLUDE_TEST_HOOKS
+    if test_force_streamer_stall
+      xfrq := TEST_STALL_XFRQ                                                   '  starve the NCO: the first block's burst cannot finish inside XFI_POLL_LIMIT, so the expiry path runs
+      test_force_streamer_stall := 0                                            '  one-shot -- and the expiry quits the run, so no later block is stalled
+#endif
 
     ' Send CMD25 (WRITE_MULTIPLE_BLOCK) with starting sector
     ' Note: cmd() handles CS assertion and returns R1 response
