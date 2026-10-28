@@ -179,6 +179,37 @@ def main():
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
+    # --- the base-56 layout, beside the landed-pad one ----------------------
+    lay = synth.LAYOUT_BASE56
+    check("the default layout is still landed-pad at base 48",
+          synth.Config().layout is synth.LAYOUT_LANDED_PAD
+          and synth.LAYOUT_LANDED_PAD.base == 48)
+    for kind, capture in (("read", synth.synth_read(synth.Config(layout=lay))),
+                          ("write", synth.synth_write(synth.Config(
+                              command=synth.CMD24_WRITE_SINGLE, layout=lay)))):
+        check("base-56 %s: the header states chanmap and base 56" % kind,
+              capture.header["chanmap"] == "b0=MOSI,b1=MISO,b4=CS,b7=SCK"
+              and capture.header["base"] == capture.header["chanbase"] == "56",
+              capture.header["chanmap"])
+        stray = 0
+        for byte in capture.samples:
+            stray |= byte & ~lay.mask & 0xFF
+        check("base-56 %s: lanes 2, 3, 5 and 6 are never set" % kind, stray == 0,
+              "saw %02X" % stray)
+        rendered = [i for i, level in edges(capture.samples, 7) if level]
+        check("base-56 %s: SCK rises render on b7 at the ledger's indices" % kind,
+              rendered == capture.ledger["sck_rises"])
+        falls = [i for i, level in edges(capture.samples, 4) if not level]
+        check("base-56 %s: CS falls on b4 at the ledger's index" % kind,
+              falls[0] == capture.ledger["cs_fall"])
+    r48 = synth.synth_read()
+    r56 = synth.synth_read(synth.Config(layout=lay))
+    permuted = bytes(
+        sum(((b >> synth.LAYOUT_LANDED_PAD.bits[s]) & 1) << lay.bits[s] for s in lay.bits)
+        for b in r48.samples)
+    check("the two layouts carry the identical waveform, lane for lane",
+          permuted == r56.samples and r48.ledger["sck_rises"] == r56.ledger["sck_rises"])
+
     # --- a knob that cannot be honoured must raise, never silently shift ----
     try:
         synth.Config(no_such_knob=1)

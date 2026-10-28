@@ -345,9 +345,173 @@ def _run():
     check("an events payload whose first event is not at sample 0 is refused",
           refused, "expansion accepted a payload with no initial state")
 
+    _run_base56(read_cap, write_cap)
+
     # --- the digest check is the standard, not something of ours -----------
     check("the loader's digest is CRC-32/ISO-HDLC",
           binascii.crc32(b"123456789") & 0xFFFFFFFF == 0xCBF43926)
+
+
+def _chanmap_for(layout, **bits):
+    """The layout's chanmap text with some signals moved to other bits."""
+    lanes = dict(layout.bits)
+    lanes.update(bits)
+    return ",".join("b%d=%s" % (bit, sig) for sig, bit in sorted(lanes.items(),
+                                                                 key=lambda kv: kv[1]))
+
+
+def _run_base56(landed_read, landed_write):
+    """The base-56 nearest-neighbour layout: b0=MOSI b1=MISO b4=CS b7=SCK, base 56.
+
+    SD Physical Layer v9.10 sections, checked against DOCs/Specs/Part1PhysicalLayer.txt:
+    7.3.1.1 Command Format, 7.3.2.1 Format R1, 7.3.3.2 Start Block Tokens, 7.2.3 Data Read
+    (the 512-byte block plus its 16-bit CRC).
+    """
+    lay = synth.LAYOUT_BASE56
+    read56 = synth.synth_read(synth.Config(layout=lay))
+    write56 = synth.synth_write(synth.Config(command=synth.CMD24_WRITE_SINGLE, layout=lay))
+
+    # --- the layout is what the plan says, and the file states it ------------------
+    check("base-56 layout is b0=MOSI b1=MISO b4=CS b7=SCK at base 56",
+          lay.base == 56 and lay.bits == {"MOSI": 0, "MISO": 1, "CS": 4, "SCK": 7})
+    check("a base-56 capture writes that chanmap and chanbase into its header",
+          read56.header["chanmap"] == "b0=MOSI,b1=MISO,b4=CS,b7=SCK"
+          and read56.header["chanbase"] == "56" and read56.header["base"] == "56",
+          str(read56.header["chanmap"]))
+    check("lanes 2, 3, 5 and 6 of a base-56 capture are never driven",
+          all(byte & 0x6C == 0 for byte in read56.samples))
+
+    # --- edge: CMD17 read decodes to its SD Physical Layer parts -------------------
+    path = write("read56.cap", read56)
+    result = decode.decode_file(path)
+    check("a base-56 CMD17 read decodes with no parse failure", result.ok,
+          "; ".join(str(f) for t in result.transactions for f in t.failures))
+    check("the decoder reports the base-56 lanes it took from the header",
+          (result.capture.chan.mosi, result.capture.chan.miso,
+           result.capture.chan.cs, result.capture.chan.sck) == (0, 1, 4, 7))
+    txn = result.read_transactions()[0]
+    cmd = txn.phase("command").detail
+    check("base-56: command frame (7.3.1.1) is CMD17 with its argument, start/end bits "
+          "and a verified CRC-7",
+          cmd["index"] == 17 and cmd["arg"] == 0x0F14 and cmd["crc7_ok"] is True
+          and (bytes.fromhex(cmd["frame"])[0] & 0xC0) == 0x40
+          and bytes.fromhex(cmd["frame"])[5] & 1 == 1, str(cmd))
+    check("base-56: R1 (7.3.2.1) is $00, idle state clear, bit 7 clear",
+          txn.phase("response").detail["r1"] == 0x00
+          and txn.phase("response").detail["ncr_bytes"] == 1,
+          str(txn.phase("response").detail))
+    check("base-56: start-block token (7.3.3.2) is $FE",
+          txn.phase("data-token").detail["token"] == 0xFE)
+    check("base-56: 512 data bytes decode to exactly the block the card sent (7.2.3)",
+          txn.phase("payload").detail["length"] == 512
+          and txn.payload == read56.reference)
+    check("base-56: the data CRC-16 (7.2.3) verifies",
+          txn.phase("data-crc").detail["crc_ok"] is True
+          and txn.phase("data-crc").detail["crc_seen"]
+          == synth.crc16_ccitt_zero(read56.reference))
+    check("base-56: phases are the same named set as landed-pad, in order",
+          [p.name for p in txn.phases]
+          == ["command", "response", "token-poll", "data-token", "payload", "data-crc"])
+    landed_txn = decode.decode_file(write("read48.cap", landed_read)).read_transactions()[0]
+    check("the same transaction decodes identically from either layout",
+          landed_txn.payload == txn.payload
+          and landed_txn.phase("command").detail == txn.phase("command").detail
+          and [(p.name, p.first, p.last) for p in landed_txn.phases]
+          == [(p.name, p.first, p.last) for p in txn.phases])
+    check("base-56: the CMD13 follow-up envelope is its own transaction",
+          len([t for t in result.transactions if t.command == 13 and t.ok]) == 1)
+
+    wresult = decode.decode_file(write("write56.cap", write56))
+    wtxn = wresult.write_transactions()[0]
+    check("a base-56 CMD24 write decodes: block, data-response and busy",
+          wresult.ok and wtxn.payload == write56.reference
+          and wtxn.phase("data-response").detail["accepted"] is True
+          and wtxn.phase("busy") is not None)
+
+    # --- error: a chanmap that is not exactly one lane per signal -----------------
+    refuses("a chanmap naming MOSI twice is REFUSED",
+            write("dup_name.cap", read56, None,
+                  {"chanmap": "b0=MOSI,b1=MISO,b2=MOSI,b4=CS,b7=SCK"}),
+            "MOSI twice")
+    refuses("a chanmap putting two signals on one bit is REFUSED",
+            write("dup_bit.cap", read56, None,
+                  {"chanmap": "b0=MOSI,b0=MISO,b4=CS,b7=SCK"}),
+            "both MOSI and MISO on b0")
+    refuses("a chanmap omitting SCK is REFUSED",
+            write("no_sck.cap", read56, None, {"chanmap": "b0=MOSI,b1=MISO,b4=CS"}),
+            "SCK")
+    refuses("a chanmap omitting CS is REFUSED",
+            write("no_cs.cap", read56, None, {"chanmap": "b0=MOSI,b1=MISO,b7=SCK"}),
+            "CS")
+    refuses("a chanmap omitting MOSI is REFUSED",
+            write("no_mosi.cap", read56, None, {"chanmap": "b1=MISO,b4=CS,b7=SCK"}),
+            "MOSI")
+    refuses("a chanmap naming a signal that is not an SD lane is REFUSED",
+            write("alien.cap", read56, None,
+                  {"chanmap": "b0=MOSI,b1=MISO,b4=CS,b7=SCK,b2=MARK"}),
+            "not one of")
+    refuses("a chanmap with a lane outside the 8-bit sample is REFUSED",
+            write("wide.cap", read56, None,
+                  {"chanmap": "b0=MOSI,b1=MISO,b4=CS,b8=SCK"}),
+            "outside")
+
+    # --- error, the negative limb: a map that parses but is not TRUE ---------------
+    refuses("base-56 samples under a MOSI/MISO-swapped chanmap are REFUSED, not decoded",
+            write("swap_mosi_miso.cap", read56, None,
+                  {"chanmap": _chanmap_for(lay, MOSI=1, MISO=0)}),
+            "swapped")
+    refuses("a base-56 WRITE under a MOSI/MISO-swapped chanmap is REFUSED as well",
+            write("swap_write.cap", write56, None,
+                  {"chanmap": _chanmap_for(lay, MOSI=1, MISO=0)}),
+            "swapped")
+    refuses("landed-pad samples under a MOSI/MISO-swapped chanmap are REFUSED",
+            write("swap_landed.cap", landed_read, None,
+                  {"chanmap": _chanmap_for(synth.LAYOUT_LANDED_PAD, MOSI=2, MISO=3)}),
+            "swapped")
+    refuses("base-56 samples with SCK and CS swapped in the map are REFUSED",
+            write("swap_sck_cs.cap", read56, None,
+                  {"chanmap": _chanmap_for(lay, SCK=4, CS=7)}),
+            "quieter")
+    refuses("base-56 samples with SCK and MOSI swapped in the map are REFUSED",
+            write("swap_sck_mosi.cap", read56, None,
+                  {"chanmap": _chanmap_for(lay, SCK=0, MOSI=7)}),
+            "quieter")
+    refuses("base-56 samples read through the LANDED-PAD map are REFUSED (SCK lane silent)",
+            write("wrong_layout.cap", read56, None,
+                  {"chanmap": synth.LAYOUT_LANDED_PAD.chanmap_text()}),
+            "never rises")
+    refuses("landed-pad samples read through the BASE-56 map are REFUSED",
+            write("wrong_layout2.cap", landed_read, None,
+                  {"chanmap": lay.chanmap_text()}),
+            "never rises")
+    silent = bytes(b & ~(1 << lay.bits["SCK"]) & 0xFF for b in read56.samples)
+    refuses("a capture whose SCK lane never toggles is REFUSED",
+            write("no_clock.cap", read56, silent), "never rises")
+
+    # --- the swap detector is evidence, not a veto on every odd capture ------------
+    # An older driver's fixed CRC-7 byte must still decode under the CORRECT map: the swap
+    # rule looks for a CRC-valid command on the MISO lane, and finds a command on MOSI.
+    old_driver = synth.synth_read(synth.Config(command_crc=0x87, layout=lay))
+    result = decode.decode_file(write("old_crc56.cap", old_driver))
+    txn = result.read_transactions()[0]
+    check("a base-56 capture with a wrong CRC-7 under the correct map is still decoded",
+          txn.phase("command").detail["crc7_ok"] is False
+          and txn.payload == old_driver.reference)
+    swapped_map = {"chanmap": _chanmap_for(lay, MOSI=1, MISO=0)}
+    refuses("a swap is still caught when the CMD17 CRC-7 is bad but the CMD13 after it is good",
+            write("old_crc_swapped_full.cap", old_driver, None, swapped_map), "swapped")
+    # The documented limit: when NO command in the capture carries a valid CRC-7 the swap
+    # has no CRC evidence, so it is not REFUSED -- but it must never come out as a
+    # transaction. The window is cut before the (valid-CRC) CMD13 envelope.
+    only_cmd17 = old_driver.samples[:old_driver.ledger["cs_rise"] + 50]
+    result = decode.decode_file(write(
+        "old_crc_swapped.cap", old_driver, only_cmd17, swapped_map))
+    check("a swapped map on a bad-CRC capture yields parse failures and no payload",
+          all(t.payload is None for t in result.transactions) and not result.ok,
+          str([str(f) for t in result.transactions for f in t.failures]))
+    quiet_map = decode.decode_file(write("q56.cap", read56))
+    check("a correctly mapped base-56 capture is not refused by any lane rule",
+          quiet_map.ok)
 
 
 if __name__ == "__main__":

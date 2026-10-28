@@ -81,7 +81,59 @@ one is not.
 
 `chanmap` — which bit of each sample byte carries which signal, written out rather than implied by
 the base pin. A capture whose channel assignment has to be inferred from a build symbol is a capture
-whose meaning lives outside the file.
+whose meaning lives outside the file. Its encoding is specified in the next section.
+
+### The channel map (`chanmap=` and `chanbase=`)
+
+*Revision 2026-10-28: the base-56 layout added beside the landed-pad one
+(`RECERTIFY-AND-INSTRUMENT-SPRINT-PLAN.md` §6A item 5). Producers build against this section; the
+decoder, `tools/cap_decode.py`, reads it.*
+
+**Which header field.** `chanmap=` on the geometry `[[CAP-H]]` line, with `chanbase=` and `base=`
+beside it. It is not new: every capture the vehicle has emitted since the format began carries it.
+
+**Encoding.** `chanmap=` is a comma-separated list of `bN=SIGNAL` entries, no spaces, ascending by
+`N`:
+
+- `N` is a decimal sample-bit index, 0 to 7. A sample is one byte, and bit `k` is pin `chanbase + k`
+  (the streamer fixes that origin).
+- `SIGNAL` is one of `MOSI`, `MISO`, `CS`, `SCK`, in capitals.
+- **Exactly one entry per signal, on four distinct bits.** Any other signal name, a repeated signal,
+  a shared bit, a missing signal or a bit above 7 makes the map invalid. A bit that appears in no
+  entry carries no SD lane and is masked.
+- `chanbase=` is the pin number bit 0 refers to, decimal. `base=` is the pin the window actually
+  started at. They are equal on a healthy capture; `base` differing from `chanbase` marks a capture
+  that did not observe the window its map describes (the deliberate `-D WRONG_BASE` arm).
+
+**Worked examples.**
+
+| layout | `chanbase` | `chanmap=` | lane pins |
+|---|---|---|---|
+| landed-pad | 48 | `b2=MISO,b3=MOSI,b4=CS,b5=SCK` | bit 2 P50, 3 P51, 4 P52, 5 P53; bits 0, 1, 6, 7 undriven |
+| base-56 (nearest-neighbour) | 56 | `b0=MOSI,b1=MISO,b4=CS,b7=SCK` | bit 0 P56 (bus P59 routed in), bit 1 P57 (bus P58 routed in), bit 4 P60 (CS read directly), bit 7 P63 (bus P61 routed in); bits 2, 3, 5, 6 not SD lanes |
+
+For base-56 the plan's phrase `b0=MOSI b1=MISO b4=CS b7=SCK base=56` is written as the `chanmap=` and
+`chanbase=56` / `base=56` fields above; `base=56` is not part of the `chanmap=` value.
+
+**Backward compatibility.** The field predates this revision, so there is no older capture without
+it, and the rule is: **a capture with no `chanmap=` is refused, never defaulted.** (A silent default
+to landed-pad would decode a base-56 capture with a lost field into nonsense, which is the failure
+this field exists to prevent.) Landed-pad captures are valid exactly as they are, with no change to
+their header. A reader that meets a `chanmap=` it can parse needs no layout name and no build
+symbol: the layout is whatever the field says.
+
+**What a reader refuses.** A reader must refuse, not decode, a capture when:
+
+1. the map is invalid (the bullets above); or
+2. the map does not describe the samples. A self-consistent map cannot show a swap, so the evidence
+   is taken from the samples: the SCK lane must rise; it must carry at least as many edges as any
+   other named lane (two per bit against one, and two per transfer for CS); and in a CS window where
+   the MISO lane shows a command frame with start bits `01`, end bit 1 and a valid CRC-7 while the
+   MOSI lane shows none, MOSI and MISO are swapped. A command frame is SD Physical Layer v9.10
+   §7.3.1.1; the response and tokens that follow it are §7.3.2.1 (R1) and §7.3.3.2 (start block).
+
+A swap on a capture whose command CRC-7 is wrong everywhere (an older driver sent a fixed CRC byte) has
+no CRC evidence and is not refused. It decodes to parse failures and never to a payload.
 
 ### The trailer
 

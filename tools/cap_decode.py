@@ -119,21 +119,47 @@ class ChannelMap(object):
         self.sck = sck
         self.mask = (1 << miso) | (1 << mosi) | (1 << cs) | (1 << sck)
 
+    SIGNALS = ("MISO", "MOSI", "CS", "SCK")
+
     @classmethod
-    def parse(cls, text):
-        """`chanmap=b2=MISO,b3=MOSI,b4=CS,b5=SCK` -- the vehicle's own form."""
+    def parse(cls, text, width=8):
+        """`chanmap=b2=MISO,b3=MOSI,b4=CS,b5=SCK` -- the vehicle's own form.
+
+        The map must name EXACTLY ONE lane each for MOSI, MISO, CS and SCK, on distinct
+        bits inside the sample width. Anything else is refused here, before a single
+        sample is read: a signal named twice, a bit carrying two signals, a signal that
+        is not one of the four, a bit outside the sample byte, or a signal missing.
+        Whether the map is also TRUE of the samples is a separate question, answered by
+        `verify_lane_evidence`.
+        """
         wanted = {}
+        used_bits = {}
         for token in text.split(","):
             token = token.strip()
             if not token.startswith("b") or "=" not in token:
                 raise DecodeError("chanmap entry %r is not of the form bN=SIGNAL"
                                   % token)
             index, _, name = token.partition("=")
+            name = name.strip().upper()
             try:
-                wanted[name.strip().upper()] = int(index[1:])
+                bit = int(index[1:])
             except ValueError:
                 raise DecodeError("chanmap entry %r has a non-numeric bit" % token)
-        missing = {"MISO", "MOSI", "CS", "SCK"} - set(wanted)
+            if name not in cls.SIGNALS:
+                raise DecodeError("chanmap entry %r names %r, which is not one of "
+                                  "MOSI, MISO, CS, SCK" % (token, name))
+            if not 0 <= bit < width:
+                raise DecodeError("chanmap entry %r names bit %d, outside the %d-bit "
+                                  "sample" % (token, bit, width))
+            if name in wanted:
+                raise DecodeError("chanmap names %s twice (b%d and b%d)"
+                                  % (name, wanted[name], bit))
+            if bit in used_bits:
+                raise DecodeError("chanmap puts both %s and %s on b%d"
+                                  % (used_bits[bit], name, bit))
+            wanted[name] = bit
+            used_bits[bit] = name
+        missing = set(cls.SIGNALS) - set(wanted)
         if missing:
             raise DecodeError("chanmap names no bit for %s"
                               % ", ".join(sorted(missing)))
@@ -151,7 +177,14 @@ class Capture(object):
         self.path = path
         self.header = header
         self.samples = samples
-        self.chan = ChannelMap.parse(header["chanmap"])
+        try:
+            width = int(header.get("width", "8") or 8)
+        except ValueError:
+            raise DecodeError("%s declares width=%s, which is not a number"
+                              % (path, header.get("width")))
+        # Taken from the file's own chanmap, never from a constant or a base pin.
+        # A sample is one byte here, so no lane can sit above bit 7 whatever width says.
+        self.chan = ChannelMap.parse(header["chanmap"], min(width, 8))
         self.sysclk = int(header.get("sysclk", "0") or 0)
         self.hp = int(header.get("hp", "0") or 0)
         self.notes = []
@@ -832,6 +865,85 @@ class DecodeResult(object):
                 "transactions": [t.as_dict() for t in self.transactions]}
 
 
+def _first_frame(byte_list, lane):
+    """The six bytes starting at the first non-$FF byte on `lane`, or None.
+
+    This is where frame_protocol looks for a command, on MOSI. Asking the same question of
+    the MISO lane is how a swapped map is caught.
+    """
+    values = [getattr(b, lane) for b in byte_list]
+    index = 0
+    while index < len(values) and values[index] == 0xFF:
+        index += 1
+    if index + 6 > len(values):
+        return None
+    return bytes(values[index:index + 6])
+
+
+def _frame_is_command(frame):
+    """Start bit 0, transmission bit 1 (first byte %01xxxxxx) and end bit 1 (SD Physical
+    Layer v9.10 section 7.3.1.1). Says nothing about the CRC-7."""
+    return frame is not None and (frame[0] & 0xC0) == 0x40 and bool(frame[5] & 1)
+
+
+def _frame_crc7_valid(frame):
+    return _frame_is_command(frame) and frame[5] == (crc7_command(frame[:5]) << 1) | 1
+
+
+def verify_lane_evidence(capture, envelopes, sck_rises, framed):
+    """Is the chanmap TRUE of the samples? Raises DecodeError if the capture contradicts it.
+
+    A chanmap that parses is only self-consistent, and a self-consistent map cannot reveal
+    a swap. So the evidence is taken from the samples, each rule being a thing the lane
+    named must do:
+
+      1. SCK must toggle: the lane called SCK needs at least one rise.
+      2. SCK must be the busiest lane: it carries two edges per bit, a data lane at most
+         one, and CS two per transfer. A lane called SCK with fewer edges than CS or than
+         either data lane is not the clock.
+      3. MOSI must carry the command: in a CS window where the lane called MISO shows a
+         command frame whose start bits, end bit and CRC-7 all validate and the lane
+         called MOSI shows none, the two are swapped.
+
+    These refuse; they never repair. Rule 3 is positive evidence only, so a capture with no
+    command on either lane (idle bus, truncated window) still decodes and reports its own
+    parse failure. CS framing is carried by rule 2 (a lane called CS busier than SCK is
+    not a chip select) and by rule 3 running per CS window. NOT caught here: a swap that
+    leaves every rule satisfied, such as MOSI and MISO swapped on a capture whose command
+    carries a bad CRC-7 (it then decodes with a parse failure, never as a transaction).
+    """
+    chan = capture.chan
+    if not sck_rises:
+        raise DecodeError(
+            "%s: the lane the chanmap calls SCK (b%d) never rises; it is not a clock, or "
+            "no transfer was captured -- refusing to decode" % (capture.path, chan.sck))
+
+    def edge_count(bit):
+        rises, falls = signal_edges(capture.samples, bit)
+        return len(rises) + len(falls)
+
+    sck_edges = edge_count(chan.sck)
+    for name, bit in (("CS", chan.cs), ("MOSI", chan.mosi), ("MISO", chan.miso)):
+        other = edge_count(bit)
+        if other > sck_edges:
+            raise DecodeError(
+                "%s: the lane the chanmap calls SCK (b%d, %d edges) is quieter than the "
+                "lane it calls %s (b%d, %d edges); SCK is the busiest lane on an SPI bus, "
+                "so the map does not describe these samples -- refusing to decode"
+                % (capture.path, chan.sck, sck_edges, name, bit, other))
+
+    for envelope, byte_list, _ in framed:
+        on_mosi = _first_frame(byte_list, "mosi")
+        on_miso = _first_frame(byte_list, "miso")
+        if _frame_crc7_valid(on_miso) and not _frame_is_command(on_mosi):
+            raise DecodeError(
+                "%s: in the CS window at sample %d the command frame (start bits %%01, "
+                "end bit 1, valid CRC-7: %s) is on the lane the chanmap calls MISO (b%d) "
+                "and none is on the lane it calls MOSI (b%d); MOSI and MISO are swapped "
+                "in the map -- refusing to decode"
+                % (capture.path, envelope.cs_fall, on_miso.hex(), chan.miso, chan.mosi))
+
+
 def decode(capture):
     envelopes = cs_envelopes(capture)
     result = DecodeResult(capture)
@@ -839,8 +951,10 @@ def decode(capture):
     result.deselected_runs = deselected_clock_runs(capture, envelopes, sck_rises)
     if not envelopes:
         result.notes.append("CS never asserted anywhere in this capture")
-    for envelope in envelopes:
-        byte_list, leftover = clocked_bytes(capture, envelope, sck_rises)
+    framed = [(envelope,) + clocked_bytes(capture, envelope, sck_rises)
+              for envelope in envelopes]
+    verify_lane_evidence(capture, envelopes, sck_rises, framed)
+    for envelope, byte_list, leftover in framed:
         transaction = Transaction(envelope, byte_list, leftover)
         # *** FRAME FIRST, THEN JUDGE. ***
         #

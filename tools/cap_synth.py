@@ -44,6 +44,11 @@ a map keyed to the lowest pad happens to agree with the window only when the
 lowest pad IS the base, and a map that agrees by coincidence is a map that
 breaks silently the day the harness moves.
 
+That is the LANDED-PAD layout (base 48, the default). `Config(layout=LAYOUT_BASE56)`
+emits the nearest-neighbour layout instead: base 56, b0=MOSI b1=MISO b4=CS b7=SCK,
+the other four lanes undriven. Either way the header's chanmap and chanbase are
+written from the layout, so the file states which one it is.
+
 Run:  python3 tools/cap_synth.py --selftest
       python3 tools/cap_synth.py --kind read  --out /tmp/read.cap
       python3 tools/cap_synth.py --kind write --out /tmp/write.cap --slip-bits 1
@@ -69,6 +74,39 @@ CH_MASK = 0x3C
 CAP_BASE = 48
 
 CHAN_BITS = {"MISO": CH_MISO, "MOSI": CH_MOSI, "CS": CH_CS, "SCK": CH_SCK}
+
+
+class Layout(object):
+    """One capture pin layout: the capture base and which sample bit is which lane.
+
+    The header states it as `chanmap=` (the lanes) and `chanbase=` (the pin that bit 0
+    is). See DOCs/Research/SD-CAP-FORMAT.md, "The channel map".
+    """
+
+    def __init__(self, name, base, bits):
+        self.name = name
+        self.base = base
+        self.bits = dict(bits)
+        self.mask = 0
+        for bit in self.bits.values():
+            self.mask |= 1 << bit
+
+    def chanmap_text(self):
+        """Lanes in ascending bit order: `b0=MOSI,b1=MISO,b4=CS,b7=SCK`."""
+        return ",".join("b%d=%s" % (bit, sig)
+                        for sig, bit in sorted(self.bits.items(), key=lambda kv: kv[1]))
+
+
+# The mirror harness's landed pads: base P48, lanes 2..5. Header text is
+# `b2=MISO,b3=MOSI,b4=CS,b5=SCK`.
+LAYOUT_LANDED_PAD = Layout("landed-pad", CAP_BASE, CHAN_BITS)
+
+# The nearest-neighbour form: base P56. MOSI (P59) is routed to P56, MISO (P58) to
+# P57, CS (P60) is read directly, SCK (P61) is routed to P63. Lanes 2, 3, 5 and 6 are
+# not SD lanes.
+LAYOUT_BASE56 = Layout("base-56", 56, {"MOSI": 0, "MISO": 1, "CS": 4, "SCK": 7})
+
+LAYOUTS = {LAYOUT_LANDED_PAD.name: LAYOUT_LANDED_PAD, LAYOUT_BASE56.name: LAYOUT_BASE56}
 
 # The capture's streamer NCO word for one sample per sysclk. A capture taken at
 # any other rate has a different sample-to-sysclk scale, and every interval this
@@ -137,7 +175,8 @@ class Waveform:
     off-by-one to reason about at either end.
     """
 
-    def __init__(self, initial_levels):
+    def __init__(self, initial_levels, layout=None):
+        self.layout = layout or LAYOUT_LANDED_PAD
         self.levels = dict(initial_levels)
         self.events = []
 
@@ -151,7 +190,7 @@ class Waveform:
         state = 0
         for name, level in self.levels.items():
             if level:
-                state |= 1 << CHAN_BITS[name]
+                state |= 1 << self.layout.bits[name]
         buf = bytearray(length)
         events = sorted(self.events, key=lambda e: e[0])
         pos = 0
@@ -165,7 +204,7 @@ class Waveform:
                 buf[j] = state
             while k < len(events) and events[k][0] == index:
                 _, name, level = events[k]
-                bit = 1 << CHAN_BITS[name]
+                bit = 1 << self.layout.bits[name]
                 state = (state | bit) if level else (state & ~bit & 0xFF)
                 k += 1
             pos = index
@@ -242,6 +281,7 @@ class Config(object):
         # --- header -------------------------------------------------------
         self.arm = "EXPORT_CAP+CAPTURE"
         self.header_extra = {}
+        self.layout = LAYOUT_LANDED_PAD  # LAYOUT_BASE56 for the neighbour form
 
         for key, value in kw.items():
             if not hasattr(self, key):
@@ -303,7 +343,7 @@ class _Builder(object):
 
     def __init__(self, cfg):
         self.cfg = cfg
-        self.wf = Waveform({"MISO": 1, "MOSI": 1, "CS": 1, "SCK": 0})
+        self.wf = Waveform({"MISO": 1, "MOSI": 1, "CS": 1, "SCK": 0}, cfg.layout)
         self.phases = []
         self.sck_rises = []
         self.notes = {}
@@ -374,9 +414,9 @@ def _header(cfg, kind, nsamples):
     header = {
         "capver": str(cap_extract.CAP_GRAMMAR_VERSION),
         "capseq": "0",
-        "chanmap": "b%d=MISO,b%d=MOSI,b%d=CS,b%d=SCK" % (CH_MISO, CH_MOSI, CH_CS, CH_SCK),
-        "base": str(CAP_BASE),
-        "chanbase": str(CAP_BASE),
+        "chanmap": cfg.layout.chanmap_text(),
+        "base": str(cfg.layout.base),
+        "chanbase": str(cfg.layout.base),
         "width": "8",
         "samples": str(nsamples),
         "sysclk": str(cfg.sysclk),
@@ -768,23 +808,29 @@ def selftest():
     def check(name, condition, detail=""):
         (passed if condition else failed).append((name, detail))
 
-    for kind, fn in (("read", synth_read), ("write", synth_write)):
+    for layout, kind, fn in [(lay, k, f) for lay in LAYOUTS.values()
+                             for k, f in (("read", synth_read), ("write", synth_write))]:
         cap = fn(Config(command=CMD17_READ_SINGLE if kind == "read"
-                        else CMD24_WRITE_SINGLE))
+                        else CMD24_WRITE_SINGLE, layout=layout))
         samples = cap.samples
+        kind = "%s/%s" % (layout.name, kind)
 
         undriven = 0
         for byte in samples:
-            undriven |= byte & ~CH_MASK & 0xFF
+            undriven |= byte & ~layout.mask & 0xFF
         check("%s: undriven channels stay at zero" % kind, undriven == 0,
               "saw bits %02X outside the mask" % undriven)
 
-        rises = [i for i, level in _transitions(samples, CH_SCK) if level]
+        rises = [i for i, level in _transitions(samples, layout.bits["SCK"]) if level]
         check("%s: every scheduled SCK rise is rendered" % kind,
               rises == cap.ledger["sck_rises"],
               "rendered %d, scheduled %d" % (len(rises), len(cap.ledger["sck_rises"])))
 
-        cs_edges = _transitions(samples, CH_CS)
+        check("%s: the header chanmap and chanbase state the layout" % kind,
+              cap.header["chanmap"] == layout.chanmap_text()
+              and cap.header["chanbase"] == str(layout.base))
+
+        cs_edges = _transitions(samples, layout.bits["CS"])
         falls = [i for i, level in cs_edges if not level]
         check("%s: CS falls where the ledger says" % kind,
               falls and falls[0] == cap.ledger["cs_fall"],
@@ -854,6 +900,8 @@ def main(argv=None):
                         help="rotate the wire payload by N whole bits")
     parser.add_argument("--first-bit-late", type=int, default=None,
                         help="write only: drive burst bit 0 N samples LATE")
+    parser.add_argument("--layout", choices=sorted(LAYOUTS), default=LAYOUT_LANDED_PAD.name,
+                        help="capture pin layout; its chanmap is written into the header")
     parser.add_argument("--selftest", action="store_true")
     args = parser.parse_args(argv)
 
@@ -862,7 +910,7 @@ def main(argv=None):
 
     cfg = Config(hp=args.hp, sysclk=args.sysclk, launch=args.launch,
                  burst_launch=args.launch, slip_bits=args.slip_bits,
-                 first_bit_late=args.first_bit_late,
+                 first_bit_late=args.first_bit_late, layout=LAYOUTS[args.layout],
                  command=CMD17_READ_SINGLE if args.kind == "read"
                  else CMD24_WRITE_SINGLE)
     cap = synth_read(cfg) if args.kind == "read" else synth_write(cfg)
