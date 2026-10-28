@@ -735,13 +735,14 @@ CON ' command-CRC probe outcomes -- WHAT probeCommandCrc() ACTUALLY ESTABLISHED
   ' build a fallback for the wrong card. This project has shipped an inverted
   ' discriminator once already for exactly that reason; see the MISO presence note in
   ' initCard().
-' HOW THE LAST MULTI-BLOCK WRITE WAS STOPPED. The mechanism is chosen by WHY the
-' transfer ended (see writeSectors), so it is the one fact that distinguishes a
-' spec-correct error termination from a normal one. Without it the two are
-' indistinguishable from outside the driver, and the choice cannot be tested.
+' HOW THE LAST MULTI-BLOCK WRITE WAS STOPPED (see writeSectors). A write that ends
+' normally, and one that ends after the card rejected a block, BOTH stop with the $FD
+' Stop Tran token: during a multi-block write the card is in a data phase, listening for
+' $FC or $FD, not for a command frame, so spec 7.2.4's token is the stop it can see. No
+' stop is sent when the card's state is unknown or it is still busy. This is the fact
+' that makes that choice observable, and testable, from outside the driver.
   WS_STOP_NONE         = 0                                                    ' No stop sent -- card state was unknown or busy, went straight to recovery
-  WS_STOP_FD           = 1                                                    ' $FD Stop Tran token -- NORMAL termination (spec 7.2.4)
-  WS_STOP_CMD12        = 2                                                    ' CMD12 -- ERROR termination (spec 7.3.3.1)
+  WS_STOP_FD           = 1                                                    ' $FD Stop Tran token -- normal AND error termination (spec 7.2.4)
 
 ' WHERE A MULTI-BLOCK WRITE STOPPED, as staged in last_cmd25_fail for cmd25FailStatus().
 ' Paths 1-8 are card-side and are written as bare integers at their sites; this one is
@@ -1337,7 +1338,9 @@ DAT  ' ---- Singleton Control ----
         ' count from a failed call would otherwise be unreachable; this is where it lands.
         ' Read via lastRawSectorCount(). Overwritten by every call, success or failure --
         ' it describes the MOST RECENT raw multi-sector call, not a sticky first failure.
+#ifdef SD_INCLUDE_RAW
         last_raw_sector_count                   LONG    0                        ' pb_data0 from the last readSectorsRaw()/writeSectorsRaw() call
+#endif
         ct_active                               BYTE    0                        ' TRUE when live clock is enabled (set by setDate)
         ct_last_tick                            LONG    0                        ' getct() at last clock tick
         ct_tick_clocks                          LONG    0                        ' Clock ticks per 2-second interval (set at mount)
@@ -1831,7 +1834,6 @@ DAT  ' ---- Singleton Control ----
         msg_ws_busy_perblock    BYTE "Per-block busy timeout", 0
         msg_ws_busy_final       BYTE "Final busy timeout - card still programming", 0
         msg_ws_cmd13_failed     BYTE "CMD13 status check FAILED", 0
-        msg_ws_cmd12_failed     BYTE "CMD12 stop FAILED on the error path", 0
 
         ' Printable form of DRIVER_VERSION_MAJOR.MINOR.PATCH, for tools that stamp
         ' the driver version into a transcript banner. Held as text rather than
@@ -4317,6 +4319,8 @@ PUB getLastCMD25FailPath() : failPathCode
 ''   5 = card stuck busy at a block gap
 ''   6 = card still programming after the $FD stop token
 ''   7 = CMD13 reported an error after the transfer completed
+''   9 = WS_FAIL_METADATA_FLOOR: refused by the metadata-region floor before the card
+''       was addressed -- nothing was sent
 ''
 '' @returns failPathCode - Failure path code
 
@@ -4328,14 +4332,13 @@ PUB getLastCMD25Stop() : mechanism
 '' Get which stop terminated the last multi-block write.
 '' WS_STOP_NONE (0) -- no stop was sent; the card's state was unknown or busy, so the
 ''   driver went straight to recovery rather than issue a stop against it.
-'' WS_STOP_FD (1) -- the $FD Stop Tran token: NORMAL termination, spec 7.2.4.
-'' WS_STOP_CMD12 (2) -- CMD12: ERROR termination, spec 7.3.3.1 ("in case of any error...
-''   the host shall stop the data transmission using CMD12").
+'' WS_STOP_FD (1) -- the $FD Stop Tran token, spec 7.2.4. It ends a normal transfer AND
+''   one stopped by a rejected block: the card is in a data phase then, listening for a
+''   token, so a CMD12 frame sent there is not seen as a command at all.
 ''
-'' The mechanism is chosen by WHY the transfer ended, so this is the one fact that
-'' distinguishes a spec-correct error termination from a normal one from outside the driver.
+'' This is how a caller confirms which stop the driver chose.
 ''
-'' @returns mechanism - One of WS_STOP_NONE, WS_STOP_FD, WS_STOP_CMD12
+'' @returns mechanism - WS_STOP_NONE or WS_STOP_FD
 
   mechanism := last_cmd25_stop
 
@@ -13688,6 +13691,8 @@ PRI pinsDifferFromRunning(_cs, _mosi, _miso, _sck) : bDiffer
 
   bDiffer := _cs <> cs OR _mosi <> mosi OR _miso <> miso OR _sck <> sck
 
+#ifdef SD_INCLUDE_RAW
+' Both translators below serve only the raw multi-sector dispatch, so they exist only where it does.
 PRI cmd18FailStatus() : status
 ' Translate the CMD18 failure path into the error code ERROR() will carry.
 ' The read-side twin of cmd25FailStatus(), and it exists for the same reason: the worker
@@ -13737,10 +13742,10 @@ PRI cmd25FailStatus() : status
     5: status := E_CARD_BUSY                                                    ' stuck busy at a block gap
     6: status := E_CARD_BUSY                                                    ' still programming after the $FD stop token
     7: status := E_IO_ERROR                                                     ' CMD13 reported an error after the transfer
-    8: status := E_IO_ERROR                                                     ' CMD12 did not cleanly stop the stream after a rejection
     WS_FAIL_METADATA_FLOOR:
        status := E_METADATA_PROTECTED                                           ' refused before the card was addressed at all -- nothing was sent
     other: status := E_IO_ERROR                                                 ' short count with no recorded path -- still a failure
+#endif
 
 PRI waitDataToken() : status | timeout, resp
 ' Wait for data start token ($FE) - polls for data token before sector data.
@@ -13832,8 +13837,8 @@ PRI waitBusyComplete() : status | timeout, resp, started, polls, started_ct
 #else
   timeout := started + WRITE_TIMEOUT_MS                                         ' one ceiling for every card class
 #endif
-  polls := 0
 #ifdef SD_INCLUDE_HEALTH
+  polls := 0                                                                    ' poll count and the GETCT bracket below feed only the HEALTH record
   last_busy_timed_out := 0
 #endif
   ' sysclk-resolution bracket around the SAME poll loop
@@ -13861,10 +13866,14 @@ PRI waitBusyComplete() : status | timeout, resp, started, polls, started_ct
   ' rather than on the deadline: that bug PRE-COMPUTED a GETCT deadline for a 30s
   ' ceiling. Subtracting after the fact avoids forming the oversized quantity,
   ' but it does not make an oversized INTERVAL measurable.
+#ifdef SD_INCLUDE_HEALTH
   started_ct := GETCT()
+#endif
   repeat
     resp := sp_transfer_8($FF)
+#ifdef SD_INCLUDE_HEALTH
     polls++
+#endif
     if resp == $FF                                                              ' Card released MISO = done
       status := 0
       quit

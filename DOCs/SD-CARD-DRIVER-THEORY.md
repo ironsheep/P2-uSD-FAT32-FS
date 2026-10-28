@@ -854,8 +854,8 @@ terminates one that failed.
 | 2 | a block cleanly rejected by its data-response token | wait for the card to release busy, then `$FD`, busy wait, CMD13 |
 | 3 | card stuck busy | no stop (`$FD` against a busy card is undefined) -- straight to `recoverToIdle()` |
 
-`getLastCMD25Stop()` reports which mechanism ended the last transfer (`WS_STOP_NONE`,
-`WS_STOP_FD`, `WS_STOP_CMD12`).
+`getLastCMD25Stop()` reports which mechanism ended the last transfer: `WS_STOP_NONE` (paths 1
+and 3) or `WS_STOP_FD` (paths 0 and 2). There is no CMD12 value, because no path sends one.
 
 **Path 2 sends `$FD` rather than CMD12, and that was settled on hardware.** CMD12 on this
 path regresses the write path: a forced mid-stream rejection is followed by a write that
