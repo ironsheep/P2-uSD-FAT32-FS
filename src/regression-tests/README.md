@@ -272,6 +272,8 @@ END_SESSION
 
 All test files use the shared `isp_rt_utilities.spin2` framework.
 
+`isp_bus_monitor.spin2` is the SD-bus capture cog, which runs on fixed cog 7. Every suite declares it and leaves it idle, so the object is compiled into every suite but never armed. A bench build that arms it is the only path that starts the cog.
+
 ### The suite template
 
 This is the one full-suite template. Every `SD_RT_*_tests.spin2` suite has this shape; a suite
@@ -417,6 +419,10 @@ The microSD add-on board connects to any 8-pin header group on the P2. Pins are 
 | +1 | Insert Detect | Active low when card inserted (not used by driver) |
 
 The default configuration uses base pin 56 (P2 Edge Module). Modify the `CON` section in the test files if using a different 8-pin group.
+
+### Board requirements
+
+Every suite sets `DEBUG_PIN_RX = 44`. The debugger's receive pin defaults to P63, which is the bus monitor's SCK lane, so the suites move it to P44. The debugger also holds the clock frequency on its receive pin between debug interrupts. **P44 must be free (unconnected) on your board.** Nothing in the suites configures or drives P44.
 
 ---
 

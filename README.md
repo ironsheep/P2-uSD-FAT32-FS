@@ -153,6 +153,7 @@ P2-uSD-FAT32-FS/
 │   └── regression-tests/          # Regression test suite (635 tests as of v1.8.0)
 │       ├── SD_RT_*_tests.spin2        # 30 test files (mount, file ops, seek, fatchain, write integrity, async, defrag, guard limbs, etc.)
 │       ├── isp_rt_utilities.spin2     # Shared test framework
+│       ├── isp_bus_monitor.spin2      # SD-bus capture cog (cog 7), compiled idle into every suite
 │       └── TestCard/                  # Test card setup and validation
 │
 ├── diagnostic-tests/           # Characterization & diagnostic tests

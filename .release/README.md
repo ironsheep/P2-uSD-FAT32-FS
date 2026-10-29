@@ -54,7 +54,8 @@ sd-card-driver/
     └── regression-tests/                  Regression test suite
         ├── README.md                         Test infrastructure guide
         ├── SD_RT_*_tests.spin2               30 test suites (635 tests)
-        └── isp_rt_utilities.spin2            Shared test framework
+        ├── isp_rt_utilities.spin2            Shared test framework
+        └── isp_bus_monitor.spin2             SD-bus capture cog (cog 7), compiled idle into every suite
 ```
 
 ## Prerequisites
