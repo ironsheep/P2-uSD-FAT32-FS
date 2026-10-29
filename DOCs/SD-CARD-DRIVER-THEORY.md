@@ -125,8 +125,7 @@ The driver uses `#ifdef` / `#endif` blocks to exclude optional features from min
 | `SD_INCLUDE_INSTRUMENT` | Characterization knobs that change driver behaviour. Implies `SD_INCLUDE_DEBUG` |
 | `SD_INCLUDE_TEST_HOOKS` | Fault injection: `setTestFailSector()`, `setTestFailWriteAfter()`, the CRC error-injection hooks, `clearTestErrors()`, and the destructive card operations |
 | `SD_INCLUDE_STACK_CHECK` | Worker stack measurement: a worker-side end-mark check before each command; `reportStackDepth()` reads the stack from hub with no command |
-| `SD_INCLUDE_MAILBOX_CHECK` | Handshake self-check: a sequence stamp in `send_command` echoed by the worker |
-| `SD_INCLUDE_ALL` | Enables exactly eight: `ASYNC`, `DEFRAG`, `RAW`, `REGISTERS`, `SPEED`, `DEBUG`, `HEALTH`, `INSTRUMENT`. Not `TEST_HOOKS`, `MAILBOX_CHECK`, `STACK_CHECK` or `STACK_REPORT` |
+| `SD_INCLUDE_ALL` | Enables exactly eight: `ASYNC`, `DEFRAG`, `RAW`, `REGISTERS`, `SPEED`, `DEBUG`, `HEALTH`, `INSTRUMENT`. Not `TEST_HOOKS`, `STACK_CHECK` or `STACK_REPORT` |
 
 #### Compatibility policy for the `SD_INCLUDE_DEBUG` API
 

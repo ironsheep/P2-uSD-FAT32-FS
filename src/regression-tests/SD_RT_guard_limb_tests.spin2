@@ -90,13 +90,6 @@ CON
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
 #pragma exportdef SD_INCLUDE_STACK_CHECK                ' every driver suite: the only way it can see a worker-stack overflow
 
-' The mailbox handshake self-check is a guard of exactly this suite's kind -- a condition
-' that decides whether what a caller just read belongs to it -- and it arrives here for
-' the same reason the other four did: it has a failing limb that no ordinary run reaches.
-' SD_INCLUDE_ALL deliberately does not imply it (the stamp is a hub write in the timed
-' path), so it is named explicitly.
-#pragma exportdef SD_INCLUDE_MAILBOX_CHECK
-
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
@@ -188,7 +181,6 @@ PRI runTests()
     guard1bGroup()
     guard2Group()
     guard3Group()
-    mailboxGroup()
 
     sd.clearTestErrors()                                                        ' leave no hook armed behind us
 
@@ -517,52 +509,6 @@ PRI guard3Group() | handle, status
         status := sd.deleteFile(@"GLCTRL.BIN")
         utils.startTest(@"CONTROL: delete with NO injection succeeds")
         utils.evaluateSingleValue(status, @"status", sd.SUCCESS)
-
-
-'' -------------------------------------------------------------------------------------
-'' Mailbox handshake -- send_command()'s check that the completion it woke on belongs to
-'' the command it issued. The modelled fault is a caller reaped while asleep in WAITATN:
-'' the reaped cog's lock comes free at once -- nothing releases it, the ownership
-'' condition simply stops holding when that cog's enable drops -- the next caller fills
-'' the mailbox, and the worker, still finishing the stopped caller's command, overwrites
-'' the new command and wakes the new caller onto a status that is not its own. That race
-'' has no trigger a test can pull, so the hook supplies the one VALUE the race would have
-'' produced and the guard's own comparison runs for real.
-'' -------------------------------------------------------------------------------------
-PRI mailboxGroup() | before, after, expectSeq, echoSeq, badCaller, badCmd
-
-    utils.startTestGroup(@"Mailbox handshake -- send_command() sequence check")
-
-    before := sd.mailboxDesyncCount()
-    utils.startTest(@"Precondition: no desync has been detected yet")
-    utils.evaluateSingleValue(before, @"desync count", 0)
-
-    ' Provoked case. The command below runs normally and returns its own status; only the
-    ' ECHO is skewed, so this arm is safe against a real card and leaves nothing to repair.
-    sd.setTestForceMailboxSkew()                                                ' one-shot, self-disarming
-    sd.syncAllHandles()                                                         ' cheapest real worker round-trip: no handles are open, so it
-                                                                                '   walks an empty table and returns -- the handshake is what
-                                                                                '   is under test, not the command
-
-    after := sd.mailboxDesyncCount()
-    utils.startTest(@"A skewed echo is detected")
-    utils.evaluateSingleValue(after, @"desync count", 1)
-
-    sd.mailboxFirstDesync(@expectSeq, @echoSeq, @badCaller, @badCmd)
-    utils.startTest(@"The detected desync names the handshake that failed")
-    utils.setCheckCountPerTest(2)
-    utils.evaluateSubValue(expectSeq - echoSeq, @"echo is one behind what we sent", 1)
-    utils.evaluateSubValue(badCaller, @"pb_caller was still us", COGID())
-    utils.showSubTestResults()
-
-    ' Paired control. The hook is one-shot and disarmed itself above; an ordinary command
-    ' must not add a desync, which is what says the check is testing the handshake rather
-    ' than firing on everything. Without this arm the test above proves only that the
-    ' counter can increment.
-    before := sd.mailboxDesyncCount()
-    sd.syncAllHandles()
-    utils.startTest(@"CONTROL: an uninjected command adds no desync")
-    utils.evaluateSingleValue(sd.mailboxDesyncCount(), @"desync count unchanged", before)
 
 
 '' -------------------------------------------------------------------------------------

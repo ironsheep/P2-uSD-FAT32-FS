@@ -1528,7 +1528,7 @@ OBJ
 
 To enable the eight feature modules at once — `ASYNC`, `DEFRAG`, `RAW`, `REGISTERS`,
 `SPEED`, `DEBUG`, `HEALTH` and `INSTRUMENT`. It does **not** enable `SD_INCLUDE_TEST_HOOKS`,
-`SD_INCLUDE_MAILBOX_CHECK`, `SD_INCLUDE_STACK_CHECK` or `SD_INCLUDE_STACK_REPORT`; export
+`SD_INCLUDE_STACK_CHECK` or `SD_INCLUDE_STACK_REPORT`; export
 those by name if you want them:
 
 ```spin2

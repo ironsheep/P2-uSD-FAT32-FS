@@ -84,14 +84,6 @@ CON
 #pragma exportdef SD_INCLUDE_ALL
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 
-' Mailbox handshake self-check. This suite is one of the two that reap a caller asleep in
-' WAITATN, which is the only sequence known to leave the mailbox writable while the worker
-' is still finishing somebody else's command, and it asserts that no desync was counted.
-' SD_INCLUDE_ALL does NOT imply this, for the same reason it does not imply STACK_CHECK: the
-' stamp is a hub write inside the timed path, and the characterization instruments must not
-' be measuring it.
-#pragma exportdef SD_INCLUDE_MAILBOX_CHECK
-
 ' -------------------------------------------------------------------------------------------
 ' MEASUREMENT ARM, OFF BY DEFAULT: -D ST_ARM_ATN_PROBE
 '
@@ -126,7 +118,7 @@ CON
 '   0 / 0, after-last-call=1      an attention arrived DURING the cog's run and was left over:
 '                                 the +1 offset of section 2 (a real worker COGATN outliving an
 '                                 early wake) predicts exactly one left pending at the end.
-'   0 / 0 / 0 and a desync        no stray was pending at entry or left at exit. This does NOT
+'   0 / 0 / 0 and a failure       no stray was pending at entry or left at exit. This does NOT
 '                                 by itself exclude a stray arriving mid-run that a later wake
 '                                 absorbed; it excludes H5 in its "pending before the first
 '                                 call" form, which is the form this arm tests.
@@ -164,11 +156,6 @@ worker_buf_guard BYTE   0[16]
 ' Worker status and results
 worker_status   LONG    0[NUM_WORKER_COGS]
 
-' First-desync detail, filled only when the mailbox assertion fails
-mb_expect       LONG    0
-mb_echo         LONG    0
-mb_caller       LONG    0
-mb_cmd          LONG    0
 worker_result   LONG    0[NUM_WORKER_COGS]
 worker_errors   LONG    0[NUM_WORKER_COGS]
 
@@ -188,7 +175,6 @@ main_cycles_ok  LONG    0             ' Successful open/close cycles (main)
 ' "not sampled yet", so a cog that never reached a sample point reads as such, not as 0.
 atn_entry       LONG    ATN_UNSAMPLED[ATN_ROLES]    ' atnPeek() at the cog's first statement
 atn_precall     LONG    ATN_UNSAMPLED[ATN_ROLES]    ' atnPeek() immediately before its first driver call
-atn_seq_floor   LONG    ATN_UNSAMPLED[ATN_ROLES]    ' last mailbox seq stamped before that call; its own first seq is greater
 atn_exit        LONG    ATN_UNSAMPLED[ATN_ROLES]    ' atnPeek() after its last driver call returned
 atn_exit_poll   LONG    ATN_UNSAMPLED[ATN_ROLES]    ' POLLATN() right after that (clears; the run is over)
 #endif
@@ -279,14 +265,13 @@ PRI runTests() | status, secPerClus, cBytes, freeSec, freeClus, needClus
 
     ' Mount the filesystem
 #ifdef ST_ARM_ATN_PROBE
-    atn_seq_floor[ATN_ROLE_SUITE] := sd.mailboxInflightSeq()                    ' a DAT read, no send_command
     atn_precall[ATN_ROLE_SUITE] := atnPeek()                                    ' IMMEDIATELY before this cog's first driver call
 #endif
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
 #ifdef ST_ARM_ATN_PROBE
     ' Printed HERE, after mount and before any other caller cog exists, so the reading
     ' survives a later stall -- and no timed path is running for it to perturb.
-    debug("  [atn probe] suite cog ", udec_(COGID()), ": ATN pending at entry=", sdec_(atn_entry[ATN_ROLE_SUITE]), " before first driver call=", sdec_(atn_precall[ATN_ROLE_SUITE]), " (non-clearing peek); last seq before that call=", sdec_(atn_seq_floor[ATN_ROLE_SUITE]), "; mount status=", sdec_(status))
+    debug("  [atn probe] suite cog ", udec_(COGID()), ": ATN pending at entry=", sdec_(atn_entry[ATN_ROLE_SUITE]), " before first driver call=", sdec_(atn_precall[ATN_ROLE_SUITE]), " (non-clearing peek); mount status=", sdec_(status))
 #endif
     ifnot utils.requireSetup(status == 0, @"SETUP: mount SD card")
         debug("ERROR: Could not mount SD card - aborting stress tests!")
@@ -345,17 +330,6 @@ PRI runTests() | status, secPerClus, cBytes, freeSec, freeClus, needClus
     ' Cleanup and summary
     ' ----------------------------------
     cleanupStressFiles()
-
-    ' The outcome assertion, not the injection -- see the same test in the multicog suite.
-    ' This suite reaps a hung writer for its own reasons; this asks whether the mailbox
-    ' survived that, and a zero here is a real negative only because the reap path says
-    ' whether it was exercised.
-    utils.startTest(@"mailbox handshake stayed synchronised")
-    status := sd.mailboxDesyncCount()
-    if status <> 0
-        sd.mailboxFirstDesync(@mb_expect, @mb_echo, @mb_caller, @mb_cmd)
-        debug("  FIRST DESYNC: sent seq ", udec_(mb_expect), " got echo ", udec_(mb_echo), " pb_caller ", udec_(mb_caller), " on cmd ", udec_(mb_cmd))
-    utils.evaluateSingleValue(status, @"mailbox desyncs", 0)
 
     debug(" ")
     debug("* Concurrent Stress Tests Complete")
@@ -444,7 +418,6 @@ PRI runTest7_WriterIntegrity() | handle, fileSize, expectedSize, bytesRead, chun
     ' writer was still running when we looked, so the artifact records it. It costs two
     ' reads.
     debug("  WRITER STATE AT READBACK: status ", sdec_(worker_status[0]), " cog ", sdec_(launched_cogs[0]), " ", zstr_(writerAliveText()))
-    debug("  MAILBOX AT READBACK: in-flight cog ", sdec_(sd.mailboxInflightCog()), " desyncs ", udec_(sd.mailboxDesyncCount()))
 
     handle := sd.openFileRead(@stressWriteFile)
     if handle < 0
@@ -608,7 +581,6 @@ PRI workerDispatch(worker_id)
     repeat until sync_barrier <> 0
 
 #ifdef ST_ARM_ATN_PROBE
-    atn_seq_floor[ATN_ROLE_WORKER] := sd.mailboxInflightSeq()                   ' a DAT read, no send_command
     atn_precall[ATN_ROLE_WORKER] := atnPeek()                                   ' IMMEDIATELY before this cog's first driver call
 #endif
     case test_phase
@@ -621,7 +593,7 @@ PRI workerDispatch(worker_id)
     ' call never gets here; waitForWorkers()'s timeout branch prints its record instead.
     atn_exit[ATN_ROLE_WORKER] := atnPeek()
     atn_exit_poll[ATN_ROLE_WORKER] := (POLLATN() <> 0) ? 1 : 0                  ' clears -- harmless now, the run is over
-    debug("  [atn probe] caller cog ", udec_(COGID()), " (test ", udec_(test_phase), "): ATN pending at entry=", sdec_(atn_entry[ATN_ROLE_WORKER]), " before first driver call=", sdec_(atn_precall[ATN_ROLE_WORKER]), " after last call=", sdec_(atn_exit[ATN_ROLE_WORKER]), " then POLLATN=", sdec_(atn_exit_poll[ATN_ROLE_WORKER]), "; last seq before its first call=", sdec_(atn_seq_floor[ATN_ROLE_WORKER]))
+    debug("  [atn probe] caller cog ", udec_(COGID()), " (test ", udec_(test_phase), "): ATN pending at entry=", sdec_(atn_entry[ATN_ROLE_WORKER]), " before first driver call=", sdec_(atn_precall[ATN_ROLE_WORKER]), " after last call=", sdec_(atn_exit[ATN_ROLE_WORKER]), " then POLLATN=", sdec_(atn_exit_poll[ATN_ROLE_WORKER]))
 #endif
 
 
@@ -728,7 +700,6 @@ PRI resetWorker()
     ' the previous launch's values.
     atn_entry[ATN_ROLE_WORKER] := ATN_UNSAMPLED
     atn_precall[ATN_ROLE_WORKER] := ATN_UNSAMPLED
-    atn_seq_floor[ATN_ROLE_WORKER] := ATN_UNSAMPLED
     atn_exit[ATN_ROLE_WORKER] := ATN_UNSAMPLED
     atn_exit_poll[ATN_ROLE_WORKER] := ATN_UNSAMPLED
 #endif
@@ -776,20 +747,20 @@ PRI waitForWorkers()
 
     debug("  *** waitForWorkers TIMEOUT (30s): worker cog still in a driver call ***")
 
-    ' *** WHY THIS NO LONGER STOPS THE COG. ***
-    ' A caller reaped while asleep in WAITATN leaves the mailbox unowned: COGSTOP releases
-    ' the LOCK (measured), but nothing binds the parameter block to the caller that filled
-    ' it -- so a stopped caller's pb_caller/pb_cmd get overwritten by the next caller in,
-    ' and the worker (still finishing the stopped caller's command) clears the NEW caller's
-    ' command and wakes it with the OLD caller's status (study F28, limbs X4/X5). A worker
-    ' still inside send_command is therefore never fed to cogstop -- it is left to finish on
-    ' its own, which it always does: every wait under the worker is bounded since 4bead7f.
+    ' *** WHY THIS DOES NOT STOP THE COG. ***
+    ' A caller stopped while asleep in WAITATN leaves the mailbox unowned: COGSTOP frees
+    ' the LOCK, but nothing binds the parameter block to the caller that filled it -- so a
+    ' stopped caller's pb_caller/pb_cmd get overwritten by the next caller in, and the
+    ' worker (still finishing the stopped caller's command) clears the NEW caller's command
+    ' and wakes it with the OLD caller's status. A worker still inside send_command is
+    ' therefore never fed to cogstop -- it is left to finish on its own, which it always
+    ' does, because every wait under the worker is bounded.
     worker_status[0] := STATUS_FAIL
-    debug("  WORKER 0 cog ", sdec_(launched_cogs[0]), " still in a driver call -- left running, mailbox cog ", sdec_(sd.mailboxInflightCog()), " cmd ", udec_(sd.mailboxInflightCmd()), " seq ", udec_(sd.mailboxInflightSeq()))
+    debug("  WORKER 0 cog ", sdec_(launched_cogs[0]), " still in a driver call -- left running")
 #ifdef ST_ARM_ATN_PROBE
     ' The hung worker cannot print its own record, so its entry and pre-call samples are
     ' printed from here. after-last-call reads -1 (never sampled) because it never returned.
-    debug("  [atn probe] HUNG caller cog ", sdec_(launched_cogs[0]), " (test ", udec_(test_phase), "): ATN pending at entry=", sdec_(atn_entry[ATN_ROLE_WORKER]), " before first driver call=", sdec_(atn_precall[ATN_ROLE_WORKER]), " after last call=", sdec_(atn_exit[ATN_ROLE_WORKER]), "; last seq before its first call=", sdec_(atn_seq_floor[ATN_ROLE_WORKER]))
+    debug("  [atn probe] HUNG caller cog ", sdec_(launched_cogs[0]), " (test ", udec_(test_phase), "): ATN pending at entry=", sdec_(atn_entry[ATN_ROLE_WORKER]), " before first driver call=", sdec_(atn_precall[ATN_ROLE_WORKER]), " after last call=", sdec_(atn_exit[ATN_ROLE_WORKER]))
 #endif
     ' Clear the roster entry, not the cog: this is what keeps stopWorkerCogs() below from
     ' ever reaching a cogstop() on it too.

@@ -297,11 +297,11 @@ and `mode=` already use. Bits, from the driver's own `SD_FEAT_*` constants:
 | 1 | `SD_INCLUDE_DEFRAG` | 7 | `SD_INCLUDE_INSTRUMENT` |
 | 2 | `SD_INCLUDE_RAW` | 8 | `SD_INCLUDE_TEST_HOOKS` |
 | 3 | `SD_INCLUDE_REGISTERS` | 9 | `SD_INCLUDE_STACK_CHECK` |
-| 4 | `SD_INCLUDE_SPEED` | 10 | `SD_INCLUDE_MAILBOX_CHECK` |
+| 4 | `SD_INCLUDE_SPEED` | 10 | reserved: unassigned, must not be reused, must read 0 |
 | 5 | `SD_INCLUDE_HEALTH` | 11+ | reserved, must read 0 |
 
 **Source of the value: `sd.compiledFeatures()`, an UNGATED getter in the driver.** The vehicle asks;
-it does not compute, and sets no bit itself. Bit 11 and above read 0. `SD_INCLUDE_STACK_REPORT` has no
+it does not compute, and sets no bit itself. Bit 10 and above read 0. `SD_INCLUDE_STACK_REPORT` has no
 bit of its own: it implies `SD_INCLUDE_STACK_CHECK`, so a build that carries it reads bit 9. The bit
 numbers are the driver's `SD_FEAT_*` constants. The capture vehicle exports `SD_INCLUDE_RAW`,
 `SD_INCLUDE_REGISTERS` and `SD_INCLUDE_SPEED` and no other flag, so a capture it writes by default

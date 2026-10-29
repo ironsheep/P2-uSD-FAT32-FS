@@ -20,10 +20,9 @@ CON
 '     single worker (worker_error_slot_test). After that worker's normal sd.readHandle()
 '     call returns, it parks in a waitms() poll on edge_release_flag instead of finishing,
 '     so waitForWorkers()'s 30s budget (WORKER_TIMEOUT_POLLS x 10ms) genuinely expires.
-'     Look for "waitForWorkers TIMEOUT" and "WORKER 0 cog c still in a driver call" with
-'     the mailbox triple in the log -- the triple reads idle/no-command, because this arm
-'     never holds a real in-flight mailbox: it exercises the REPORTING and no-cogstop
-'     REAP paths, not a real desync. The suite still reaches END_SESSION.
+'     Look for "waitForWorkers TIMEOUT" and "WORKER 0 cog c still in a driver call" in
+'     the log. This arm exercises the REPORTING and no-cogstop REAP paths. The suite still
+'     reaches END_SESSION.
 '
 '   MC_ARM_STACK_OVERRUN (error) -- adds one new group that launches a dedicated worker
 '     (the LAST slot, NUM_WORKER_COGS-1) which overruns its own 128-long stack by exactly
@@ -84,14 +83,6 @@ CON
 ' so a suite that does not name it reports -2 ("this build cannot answer") rather
 ' than a watermark. Every suite that drives the worker names it.
 #pragma exportdef SD_INCLUDE_STACK_CHECK
-
-' Mailbox handshake self-check. This suite is one of the two that reap a caller asleep in
-' WAITATN, which is the only sequence known to leave the mailbox writable while the worker
-' is still finishing somebody else's command, and it asserts that no desync was counted.
-' SD_INCLUDE_ALL does NOT imply this, for the same reason it does not imply STACK_CHECK: the
-' stamp is a hub write inside the timed path, and the characterization instruments must not
-' be measuring it.
-#pragma exportdef SD_INCLUDE_MAILBOX_CHECK
 
 ' Bus health counters AND the last R1, so a failing open says what the bus was doing.
 ' Without these built, a failure such as test 8's (-3, -7, then a card that will not initialise)
@@ -161,12 +152,6 @@ DAT { suite cog }
     suite_stack     LONG    0[SUITE_STACK_LONGS]
     suite_guard     LONG    0
     suite_done      LONG    0
-
-    ' First-desync detail, filled only when the assertion below fails
-    mb_expect       LONG    0
-    mb_echo         LONG    0
-    mb_caller       LONG    0
-    mb_cmd          LONG    0
 
 PUB go() | suiteCog
 '' Suite entry point. Cog 0 does NOT run the tests -- it launches them and watches.
@@ -537,16 +522,6 @@ PRI runTests() | result, idx, firstCogId, allSame, totalErrors
     ' Clean up test files
     cleanupTestFiles()
 
-    ' *** THE OUTCOME ASSERTION, NOT THE INJECTION. *** Nothing here provokes a desync;
-    ' this suite reaps cogs because that is what it has always done, and this asks whether
-    ' the mailbox survived it.
-    utils.startTest(@"mailbox handshake stayed synchronised")
-    result := sd.mailboxDesyncCount()
-    if result <> 0
-        sd.mailboxFirstDesync(@mb_expect, @mb_echo, @mb_caller, @mb_cmd)
-        debug("  FIRST DESYNC: sent seq ", udec_(mb_expect), " got echo ", udec_(mb_echo), " pb_caller ", udec_(mb_caller), " on cmd ", udec_(mb_cmd))
-    utils.evaluateSingleValue(result, @"mailbox desyncs", 0)
-
     utils.startTest(@"unmount() succeeds")
     result := sd.unmount()
     utils.evaluateSingleValue(result, @"unmount()", sd.SUCCESS)
@@ -746,22 +721,21 @@ PRI waitForWorkers() | idx, allDone
 
     debug("  *** waitForWorkers TIMEOUT (30s): worker cog(s) still in a driver call ***")
 
-    ' *** WHY THE REAP NO LONGER STOPS ANYTHING. ***
-    ' A caller reaped while asleep in WAITATN leaves the mailbox unowned: COGSTOP releases
-    ' the LOCK (measured), but nothing binds the parameter block to the caller that filled
-    ' it -- so a stopped caller's pb_caller/pb_cmd get overwritten by the next caller in,
-    ' and the worker (still finishing the stopped caller's command) clears the NEW caller's
-    ' command and wakes it with the OLD caller's status (study F28, limbs X4/X5). A worker
-    ' still inside send_command is therefore never fed to cogstop -- it is left to finish on
-    ' its own, which it always does: every wait under the worker is bounded since 4bead7f.
+    ' *** WHY THE REAP DOES NOT STOP ANYTHING. ***
+    ' A caller stopped while asleep in WAITATN leaves the mailbox unowned: COGSTOP frees
+    ' the LOCK, but nothing binds the parameter block to the caller that filled it -- so a
+    ' stopped caller's pb_caller/pb_cmd get overwritten by the next caller in, and the
+    ' worker (still finishing the stopped caller's command) clears the NEW caller's command
+    ' and wakes it with the OLD caller's status. A worker still inside send_command is
+    ' therefore never fed to cogstop -- it is left to finish on its own, which it always
+    ' does, because every wait under the worker is bounded.
     ' This suite simply stops waiting for it and reports what it left behind.
-    debug("  MAILBOX AT TIMEOUT: in-flight cog ", sdec_(sd.mailboxInflightCog()), " cmd ", udec_(sd.mailboxInflightCmd()), " seq ", udec_(sd.mailboxInflightSeq()), " desyncs so far ", udec_(sd.mailboxDesyncCount()))
     debug("  ROSTER AT TIMEOUT: ", udec_(launched_cogs[0]), " ", udec_(launched_cogs[1]), " ", udec_(launched_cogs[2]), " (-1 = already reaped; status ", udec_(worker_status[0]), " ", udec_(worker_status[1]), " ", udec_(worker_status[2]), ")")
 
     repeat idx from 0 to NUM_WORKER_COGS - 1
         if worker_status[idx] == STATUS_RUNNING
             worker_status[idx] := STATUS_FAIL
-            debug("  WORKER ", udec_(idx), " cog ", sdec_(launched_cogs[idx]), " still in a driver call -- left running, mailbox cog ", sdec_(sd.mailboxInflightCog()), " cmd ", udec_(sd.mailboxInflightCmd()), " seq ", udec_(sd.mailboxInflightSeq()))
+            debug("  WORKER ", udec_(idx), " cog ", sdec_(launched_cogs[idx]), " still in a driver call -- left running")
             ' Clear the roster entry, not the cog: this is what keeps stopWorkerCogs()
             ' below from ever reaching a cogstop() on it too.
             launched_cogs[idx] := -1

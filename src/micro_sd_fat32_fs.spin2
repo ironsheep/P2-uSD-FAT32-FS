@@ -30,7 +30,6 @@
 '   #pragma exportdef SD_INCLUDE_DEBUG      ' Debug/diagnostic methods & CRC getters (OBSERVE)
 '   #pragma exportdef SD_INCLUDE_INSTRUMENT ' Characterization knobs (ALTER) -- implies SD_INCLUDE_DEBUG
 '   #pragma exportdef SD_INCLUDE_STACK_CHECK ' Worker cog stack depth measurement
-'   #pragma exportdef SD_INCLUDE_MAILBOX_CHECK ' Mailbox handshake self-check (see below)
 '   SD_INCLUDE_STACK_REPORT: measurement-build flag, normally injected by the tools
 '   as a compile-line define (-D SD_INCLUDE_STACK_REPORT), not a pragma. Implies
 '   SD_INCLUDE_STACK_CHECK, enlarges STACK_SIZE (see its CON), and lights the
@@ -60,18 +59,6 @@
 '   sits on the path every command takes, and a characterization instrument built with
 '   it would measure the check as well as the driver.
 '
-'   SD_INCLUDE_MAILBOX_CHECK shares STACK_CHECK's exclusion: SD_INCLUDE_ALL does NOT
-'   imply it either. It stamps a monotonic sequence number
-'   into the parameter block on the caller side and has the worker echo the number it
-'   actually latched, so a caller that is woken for a command it did not issue says so
-'   instead of silently reading the previous command's status. That stamp, with the
-'   in-flight snapshot and wake counter beside it, is several hub accesses inside
-'   send_command's critical path on every call, and every statement in a timed path
-'   costs measurable sysclks -- so it must not ride on a flag
-'   the characterization instruments build with, or every one of them would be measuring
-'   this instead of the driver. Its cost is on the caller side, where STACK_CHECK's is
-'   on the worker side; both are opt-in because each sits on every command's path.
-'
 '   SD_INCLUDE_HEALTH is the OBSERVE tier a product may ship. It carries what a USER
 '   reads to answer "is my card and my wiring healthy?" -- CRC match/mismatch/retry
 '   counters, write-refusal counts, busy timing, card capability verdicts, and the
@@ -96,8 +83,8 @@
 '   src/DEMO declare ALL -- so if ALL defined it, the flag a shipped utility
 '   naturally reaches for would compile in the one tier documented as never
 '   shippable. ALL cannot both mean "everything" and be safe for a product. This is
-'   the same exclusion STACK_CHECK and MAILBOX_CHECK carry, applied to the
-'   strongest case of the three. A program that needs hooks says so.
+'   the same exclusion STACK_CHECK carries, applied to the
+'   strongest case. A program that needs hooks says so.
 '
 '   SD_INCLUDE_TEST_HOOKS is deliberately NOT implied by SD_INCLUDE_DEBUG. A debug
 '   build is a legitimate production-diagnostic build that a user may ship enabled;
@@ -112,7 +99,7 @@
 '
 ' Or define SD_INCLUDE_ALL to include the EIGHT feature tiers below -- ASYNC, DEFRAG, RAW,
 ' REGISTERS, SPEED, DEBUG, HEALTH and INSTRUMENT. It does NOT include TEST_HOOKS,
-' MAILBOX_CHECK, STACK_CHECK or STACK_REPORT; a program that wants one of those exports
+' STACK_CHECK or STACK_REPORT; a program that wants one of those exports
 ' it by name alongside ALL:
 '   #pragma exportdef SD_INCLUDE_ALL
 
@@ -230,7 +217,7 @@ CON ' ---- Compiled feature set ----
   SD_FEAT_INSTRUMENT    = 1 << 7
   SD_FEAT_TEST_HOOKS    = 1 << 8
   SD_FEAT_STACK_CHECK   = 1 << 9
-  SD_FEAT_MAILBOX_CHECK = 1 << 10
+  ' Bit 10 is unassigned and reserved: never reuse it, so a recorded mask keeps its meaning.
 
 #ifdef SD_INCLUDE_ASYNC
   FEAT_IN_ASYNC         = SD_FEAT_ASYNC
@@ -282,16 +269,11 @@ CON ' ---- Compiled feature set ----
 #else
   FEAT_IN_STACK_CHECK   = 0
 #endif
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-  FEAT_IN_MAILBOX_CHECK = SD_FEAT_MAILBOX_CHECK
-#else
-  FEAT_IN_MAILBOX_CHECK = 0
-#endif
 
   ' One line on purpose: "..." continuation is used in this file only inside debug() calls,
   ' and there is no precedent for it in a CON expression. An unverified syntax risk in the one
   ' constant that identifies the build is not worth the tidier formatting.
-  SD_COMPILED_FEATURES = FEAT_IN_ASYNC | FEAT_IN_DEFRAG | FEAT_IN_RAW | FEAT_IN_REGISTERS | FEAT_IN_SPEED | FEAT_IN_HEALTH | FEAT_IN_DEBUG | FEAT_IN_INSTRUMENT | FEAT_IN_TEST_HOOKS | FEAT_IN_STACK_CHECK | FEAT_IN_MAILBOX_CHECK
+  SD_COMPILED_FEATURES = FEAT_IN_ASYNC | FEAT_IN_DEFRAG | FEAT_IN_RAW | FEAT_IN_REGISTERS | FEAT_IN_SPEED | FEAT_IN_HEALTH | FEAT_IN_DEBUG | FEAT_IN_INSTRUMENT | FEAT_IN_TEST_HOOKS | FEAT_IN_STACK_CHECK
 
 CON ' flags
   F_NEWDIR   = decod 1
@@ -1239,53 +1221,6 @@ DAT  ' ---- Singleton Control ----
         pb_data0                                LONG    0                        ' Result data 0 (handle, count, etc.)
         pb_data1                                LONG    0                        ' Result data 1
 
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-        ' MAILBOX HANDSHAKE SELF-CHECK -- see the flag's note in the file header.
-        '
-        ' WHAT IT IS LOOKING FOR. The api_lock serializes callers, but nothing binds a
-        ' mailbox to the caller that filled it. If a caller asleep in WAITATN is stopped,
-        ' its held lock comes free at once -- the ownership condition stops holding the
-        ' moment that cog's enable drops (a hardware property of this silicon; mechanism in
-        ' DOCs/Reference/P2-LOCK-SEMANTICS.md) -- so the NEXT caller
-        ' acquires the lock and writes pb_caller/params/pb_cmd while the worker is still
-        ' finishing the STOPPED caller's command. The worker then writes pb_cmd := CMD_NONE
-        ' over the new command and COGATNs the new caller, who wakes having never had its
-        ' command run and reads the PREVIOUS command's pb_status. From then on every
-        ' caller is one command out of phase, permanently, and nothing says so.
-        '
-        ' The released lock is what makes the mailbox REACHABLE, not what makes the reap
-        ' safe. Those are different claims, and only the first is a property of the hardware.
-        mb_seq                                  LONG    0                        ' Sequence the CALLER stamped with this command
-        mb_seq_echo                             LONG    0                        ' Sequence the WORKER actually latched and ran
-        mb_next_seq                             LONG    0                        ' Monotonic source for mb_seq (caller side)
-        mb_worker_seq                           LONG    0                        ' Worker's private latch, taken with cur_cmd
-        mb_mismatch_count                       LONG    0                        ' Handshakes where the echo was not ours
-        mb_bad_expect                           LONG    0                        ' First mismatch: sequence we sent
-        mb_bad_echo                             LONG    0                        ' First mismatch: sequence that came back
-        mb_bad_caller                           LONG    0                        ' First mismatch: pb_caller when we woke
-        mb_bad_cmd                              LONG    0                        ' First mismatch: the command we had issued
-
-        ' IN-FLIGHT SNAPSHOT. A mismatch can only be reported by a caller that WAKES. The
-        ' other limb of the same race strands a caller in WAITATN forever, and a stranded
-        ' caller reports nothing at all -- which is precisely the state a wedge
-        ' leaves. These three fields let a cog that is NOT the stranded one say what the
-        ' mailbox was doing, so a wedge stops being silent.
-        mb_inflight_cog                         LONG    -1                       ' Cog waiting in WAITATN, -1 when none
-        mb_inflight_cmd                         LONG    0                        ' The command it is waiting on
-        mb_inflight_seq                         LONG    0                        ' The sequence it stamped
-
-        ' WAKE ACCOUNTING -- printed only on a desync. An echo one behind means a caller woke
-        ' on an attention request that was not its own command's completion. Two sources can
-        ' do that and nothing else in the mailbox tells them apart: the worker sent TWO wakes
-        ' for one command, or something OTHER than the worker sent one. Counting both ends
-        ' separates them: wakes received == wakes sent says the worker over-woke; received >
-        ' sent says a foreign source. (Totals are global across caller cogs and async
-        ' completions wake a cog that is not waiting, so read them in a single-caller suite.)
-        mb_atn_sent                             LONG    0                        ' COGATNs the worker has issued, both sites
-        mb_wakes                                LONG    0                        ' WAITATNs callers have returned from
-        mb_done_ms                              LONG    0                        ' GETMS() at the worker's most recent completion wake
-#endif
-
         ' WORKER LOOP STATE (idle flush + clock tick)
         idle_timer                              LONG    0                        ' getct() at last command completion
         idle_flush_clocks                       LONG    0                        ' Threshold in clock ticks (set at mount time)
@@ -1684,9 +1619,6 @@ DAT  ' ---- Singleton Control ----
         test_force_write_sector                 LONG    -1                       ' Force h_sector[handle] below root_sec on the NEXT lazy first-cluster allocation in do_write_h (one-shot; -1 = disarmed)
         test_force_bad_fat_link                 LONG    -1                       ' Substitute the next FAT link freeClusterChain() reads with this value once (one-shot; -1 = disarmed)
         test_force_cyclic_chain                 BYTE    0                        ' Flag: make freeClusterChain() read back the SAME cluster it just followed, every time -- builds a real self-referential cycle (sticky; caller disarms)
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-        test_force_mailbox_skew                 BYTE    0                        ' Flag: make the worker echo a sequence that is not the one it latched, ONCE (one-shot; self-disarming)
-#endif
         test_force_fc_fat_sector                LONG    -1                       ' Force the ABSOLUTE LBA freeClusterChain()'s next mid-walk FAT1/FAT2 sector write targets, substituted right where the write's own sector is computed from the chain-walked cluster (one-shot; -1 = disarmed) -- guard 1, filesystem tier
         ' SCK transitions WITHHELD from every streamer burst of the next transfer -- each CRC
         ' retry of a single-block read, each block of a multi-block read or write, because the
@@ -2673,12 +2605,6 @@ PUB startReadHandle(handle, p_buffer, count) : status
     pb_param0 := handle
     pb_param1 := p_buffer
     pb_param2 := count
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-    ' An async submit fills the same mailbox, so it must advance the same sequence or
-    ' the next BLOCKING caller would compare its stamp against an echo from a command
-    ' that was never stamped and report a mismatch that is ours, not the driver's.
-    mb_seq := ++mb_next_seq
-#endif
     pb_cmd := CMD_READ_H
 
     ' Publish order matters for the lock-free readers (send_command's same-cog
@@ -2725,12 +2651,6 @@ PUB startWriteHandle(handle, p_buffer, count) : status
     pb_param0 := handle
     pb_param1 := p_buffer
     pb_param2 := count
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-    ' An async submit fills the same mailbox, so it must advance the same sequence or
-    ' the next BLOCKING caller would compare its stamp against an echo from a command
-    ' that was never stamped and report a mismatch that is ours, not the driver's.
-    mb_seq := ++mb_next_seq
-#endif
     pb_cmd := CMD_WRITE_H
 
     ' Publish order -- see startReadHandle(): caller before active flag
@@ -3284,67 +3204,6 @@ PUB workerStackEndMark() : pEndMark
 '' @returns pEndMark - Address of the end-mark long
 
   pEndMark := @cog_stack_end_mark
-#endif
-
-CON ' ---- Mailbox Handshake Self-Check [SD_INCLUDE_MAILBOX_CHECK] ----
-
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-PUB mailboxDesyncCount() : count
-'' How many times a caller woke to an echo that was not its own.
-''
-'' ZERO IS A RESULT ONLY IF THE CHECK COULD HAVE FIRED. This counts desynchronisations
-'' the driver DETECTED, and a caller stranded in WAITATN never wakes to detect anything
-'' -- so zero here alongside a hung suite means the OTHER limb, not a clean run. Read
-'' mailboxInflightCog() from a cog that is still moving to tell those apart.
-''
-'' @returns count - Mismatched handshakes since boot
-
-  count := mb_mismatch_count
-
-PUB mailboxFirstDesync(p_expect, p_echo, p_caller, p_cmd)
-'' Report the FIRST mismatch in full -- the only one whose surroundings are still true.
-''
-'' Deliberately the first and not the last: once the mailbox is one command out of phase
-'' it stays that way, so every later mismatch is the same fault re-observed and the last
-'' one tells you where the run ended rather than where it broke.
-''
-'' @param p_expect - Pointer to LONG receiving the sequence the caller sent
-'' @param p_echo - Pointer to LONG receiving the sequence that came back
-'' @param p_caller - Pointer to LONG receiving pb_caller as the caller found it
-'' @param p_cmd - Pointer to LONG receiving the command the caller had issued
-
-  LONG[p_expect] := mb_bad_expect
-  LONG[p_echo] := mb_bad_echo
-  LONG[p_caller] := mb_bad_caller
-  LONG[p_cmd] := mb_bad_cmd
-
-PUB mailboxInflightCog() : cog_num
-'' Which cog is asleep in WAITATN right now, or -1 if none is.
-''
-'' *** THIS IS THE ONE THAT MAKES A WEDGE SPEAK. *** A stranded caller cannot report its
-'' own strandedness; an observer cog reading this can. A value that stays fixed at one
-'' cog id across successive reads, while that cog makes no progress, IS the wedge.
-''
-'' @returns cog_num - Cog waiting on the worker, or -1
-
-  cog_num := mb_inflight_cog
-
-PUB mailboxInflightCmd() : op_cmd
-'' The command the in-flight caller is waiting on. Meaningless when mailboxInflightCog()
-'' is -1, and deliberately not cleared, so the last completed command stays readable.
-''
-'' @returns op_cmd - Command opcode
-
-  op_cmd := mb_inflight_cmd
-
-PUB mailboxInflightSeq() : seq_num
-'' The sequence the in-flight caller stamped. Paired with mailboxInflightCmd() it names
-'' the exact handshake an observer is watching stall.
-''
-'' @returns seq_num - Sequence number
-
-  seq_num := mb_inflight_seq
-
 #endif
 
 CON ' ---- Raw Sector Access [SD_INCLUDE_RAW] ----
@@ -5580,38 +5439,6 @@ PUB setTestForceCyclicChain(enabled)
 
   test_force_cyclic_chain := (enabled <> 0) ? 1 : 0
 
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-
-PUB setTestForceMailboxSkew()
-'' Arm a one-shot fault: the NEXT command the worker completes echoes a sequence that is
-'' NOT the one it latched, exactly as it would if it had finished a command belonging to
-'' a caller that is no longer there.
-''
-'' *** WHY THIS HOOK EXISTS, AND WHAT IT DELIBERATELY DOES NOT DO. *** It supplies a
-'' VALUE. The mismatch test in send_command() -- `mb_seq_echo <> my_seq` -- then runs for
-'' real, on the real handshake, on the real wake. Nothing here re-implements that test or
-'' short-circuits to its answer, which is the whole distinction between proving a detector
-'' can fire and asserting that it did.
-''
-'' It is needed because the fault it models cannot be provoked on demand. The real
-'' sequence is a reap landing in the window between a caller's mailbox write and the
-'' worker's completion of somebody else's command -- a race with no trigger a test can
-'' pull. Without this hook the desync counter could only ever be observed reading zero,
-'' and a counter that has only ever read zero cannot be distinguished from one that is
-'' not wired to anything.
-''
-'' *** THE SKEW IS HARMLESS TO DATA. *** The command itself runs normally and its status is
-'' published normally; only the ECHO is wrong, so the caller is told the handshake did
-'' not match and reads a status that is in fact its own. That makes the provoked arm safe
-'' to run against a real card and means a run needs no repair afterwards.
-''
-'' One-shot and self-disarming: a sticky skew would mark every later handshake and the
-'' paired control could not run in the same session. clearTestErrors() also clears it.
-
-  test_force_mailbox_skew := 1
-
-#endif
-
 PUB setTestForceFreeChainFatSector(sector)
 '' Arm a one-shot fault: the NEXT time freeClusterChain()'s walk crosses a FAT-sector
 '' boundary, the FAT1/FAT2 sector it is about to write -- computed as `clus >> 7`
@@ -5684,9 +5511,6 @@ PUB clearTestErrors()
   test_force_write_sector := -1
   test_force_bad_fat_link := -1
   test_force_cyclic_chain := 0
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-  test_force_mailbox_skew := 0
-#endif
   test_force_fc_fat_sector := -1
   test_force_short_clock := 0
   test_force_streamer_stall := 0
@@ -6072,12 +5896,6 @@ PRI fs_worker() | cur_cmd, wr_status
     stackUtils.checkStack(@cog_stack, STACK_SIZE)
 #endif
 
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-    ' Latched WITH the command and never re-read: from here on mb_seq may be overwritten
-    ' by another caller at any instant, and the echo has to name the command we ran.
-    mb_worker_seq := mb_seq
-#endif
-
     DEBUG[CH_API]("  [fs_worker] Received command ", udec_(cur_cmd))
 
 ' MODE ENFORCEMENT: Reject commands invalid for current mode
@@ -6094,11 +5912,6 @@ PRI fs_worker() | cur_cmd, wr_status
         DEBUG[CH_API]("  [fs_worker] REJECTED: File operation requires MODE_FILESYSTEM")
         pb_status := E_NOT_MOUNTED
         pb_data0 := E_NOT_MOUNTED
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-        mb_seq_echo := mb_worker_seq                                            ' Echo before the wake, always
-        mb_atn_sent++                                                           ' wake accounting: this is a wake
-        mb_done_ms := GETMS()
-#endif
         pb_cmd := CMD_NONE
         COGATN(1 << pb_caller)
         next                                                                    ' Skip to next command
@@ -6383,22 +6196,6 @@ PRI fs_worker() | cur_cmd, wr_status
     ' released) and RAW mode (nothing to flush, no FSInfo) must not schedule
     ' timer-driven I/O. Same predicate as do_idle_flush()'s backstop guard,
     ' which is pure defense-in-depth against arming paths that slip through.
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-    ' Echo BEFORE the wake. Written after COGATN it would race the caller's own check.
-#ifdef SD_INCLUDE_TEST_HOOKS
-    ' Injection point for setTestForceMailboxSkew(): substitutes the VALUE echoed, and
-    ' nothing else. The caller's own comparison is what decides, and it runs unmodified.
-    if test_force_mailbox_skew
-      test_force_mailbox_skew := 0                                              ' one-shot, disarmed before the wake
-      mb_seq_echo := mb_worker_seq - 1
-    else
-      mb_seq_echo := mb_worker_seq
-#else
-    mb_seq_echo := mb_worker_seq
-#endif
-    mb_atn_sent++                                                               ' wake accounting: this is a wake
-    mb_done_ms := GETMS()
-#endif
     pb_cmd := CMD_NONE
     COGATN(1 << pb_caller)                                                      ' Wake the caller
     idle_timer := GETCT()
@@ -6446,11 +6243,7 @@ PRI isLeapYear(year) : bLeapYear
   if year == 2100
     bLeapYear := false
 
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-PRI send_command(op_cmd, p0, p1, p2, p3) : status | my_seq, wake_cmd, wake_ms
-#else
 PRI send_command(op_cmd, p0, p1, p2, p3) : status
-#endif
 ' Send command to worker and wait - acquire lock, send command, wait for completion.
 '
 ' @param op_cmd - Command opcode to send
@@ -6539,51 +6332,11 @@ PRI send_command(op_cmd, p0, p1, p2, p3) : status
     pb_param2 := p2
     pb_param3 := p3
 
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-    ' Stamp BEFORE pb_cmd, for the same reason the parameters are written before it:
-    ' pb_cmd is the trigger, and anything the worker must see has to be in place first.
-    ' my_seq is a LOCAL -- it is the one copy of our identity the next caller cannot
-    ' overwrite, which is the whole point.
-    my_seq := ++mb_next_seq
-    mb_seq := my_seq
-    mb_inflight_cog := COGID()
-    mb_inflight_cmd := op_cmd
-    mb_inflight_seq := my_seq
-#endif
-
     ' Issue command (triggers worker)
     pb_cmd := op_cmd
 
     ' Wait for completion using WAITATN (efficient sleep)
     WAITATN()
-
-#ifdef SD_INCLUDE_MAILBOX_CHECK
-    ' We are awake. Two things must be true and neither is guaranteed by the lock:
-    ' the worker must have run OUR command, and it must have woken US. The sequence
-    ' is the discriminating test -- in the reap race pb_caller has already been
-    ' overwritten with the NEW caller's id, so the caller test alone passes while the
-    ' echo still names the command that actually ran.
-    wake_cmd := pb_cmd                                                          ' still our command = the worker had NOT finished
-    wake_ms := GETMS()
-    mb_wakes++
-    mb_inflight_cog := -1
-    if mb_seq_echo <> my_seq OR pb_caller <> COGID()
-      ' WHICH WAKE WAS THIS. pb_cmd_at_wake = this command's opcode -> woke before the worker
-      ' finished it (not our completion). atn_sent == wakes -> every wake had a worker COGATN
-      ' behind it, so the worker woke this cog twice; wakes > atn_sent -> a wake came from
-      ' something other than the worker. ms_since_done is the gap from the last completion.
-      debug("  [send_command] DESYNC DETAIL: pb_cmd_at_wake ", udec_(wake_cmd), " atn_sent ", udec_(mb_atn_sent), " wakes ", udec_(mb_wakes), " ms_since_done ", sdec_(wake_ms - mb_done_ms))
-      if mb_mismatch_count == 0
-        mb_bad_expect := my_seq
-        mb_bad_echo := mb_seq_echo
-        mb_bad_caller := pb_caller
-        mb_bad_cmd := op_cmd
-      mb_mismatch_count++
-      ' Unconditional, not DEBUG[] -- the driver ships DEBUG_MASK = 0, and a build that
-      ' asked for this check asked to be told. A mismatch means the status read below
-      ' belongs to somebody else's command.
-      debug("  [send_command] MAILBOX DESYNC: cmd ", udec_(op_cmd), " cog ", udec_(COGID()), " sent seq ", udec_(my_seq), " got echo ", udec_(mb_seq_echo), " pb_caller ", udec_(pb_caller))
-#endif
 
     ' Get result
     status := pb_status
