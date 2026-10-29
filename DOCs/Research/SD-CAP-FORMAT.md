@@ -260,7 +260,7 @@ behaviours were measured while scoping it, and any design that ignores one of th
    assertion the code does not verify.
 2. **`-D X` on the compile line IS visible to `#ifdef X` in the top file.** Proven by working code
    rather than a new experiment: `SD_bus_capture.spin2` selects its arms with `-D CAPTURE`,
-   `-D WRITE_CAPTURE`, `-D P62_PROBE`, `-D EXPORT_CAP` and tests them with `#ifdef` in that same file.
+   `-D WRITE_CAPTURE`, `-D WRONG_BASE`, `-D EXPORT_CAP` and tests them with `#ifdef` in that same file.
    **So for a symbol the vehicle does NOT export, `#ifdef` is authoritative** — the only other route
    in is `-D`, and that is visible.
 3. **⛔ The driver resolves its own implication rules with plain `#define`s INSIDE ITSELF, and a plain

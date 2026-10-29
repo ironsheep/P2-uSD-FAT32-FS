@@ -37,6 +37,11 @@
 ''       (CH_MASK = $3C); a floating input toggles at sample rate and would drown the
 ''       event stream. *** THE BIT ORIGIN IS THE CAPTURE BASE (48), NOT THE FIRST PAD. ***
 ''
+''   *** -D NEIGHBOUR_56 NEEDS NONE OF THESE WIRES. *** It captures P56..P63 through three
+''   monitor pins routed inside the P2 plus CS read directly: bit 0 P56 <- MOSI, bit 1 P57 <-
+''   MISO, bit 4 P60 CS, bit 7 P63 <- SCK (the channel-map CON block below). That form is not
+''   yet certified -- see the warning further down.
+''
 ''   ------------------------------------------------------------------------------------
 ''   WHY THE MIRRORS, AND WHAT THEY BUY THAT DIRECT PINS CANNOT
 ''   ------------------------------------------------------------------------------------
@@ -123,27 +128,32 @@
 ''       constant as a FRACTION of the cell   a true phase           the interface
 ''
 ''   ------------------------------------------------------------------------------------
-''   CUSTODY: THIS INSTRUMENT OBSERVES. THE ONE EXCEPTION IS NAMED AND BOUNDED.
+''   CUSTODY: EVERY PIN HAS EXACTLY ONE OWNING COG. THE ONE DIRECT TOUCH IS ITS OWN BUILD.
 ''   ------------------------------------------------------------------------------------
 ''
-''   On any CAPTURE arm no pad ever carries a smart pin and no pad is ever driven. All four
-''   landing pads are FLOATED (DIR cleared) and nothing else; the streamer capture mode
-''   enables WRFAST (hub writing), NOT pin output. The DRIVER'S OWN WORKER COG performs an
-''   ordinary transaction and we record the wires while it does.
-''   The G9 arm DOES put smart-pin counters on P52 and P53 -- and that is exactly why it
-''   cannot coexist with a capture, which is the exclusion stated further down.
+''   P58..P61 belong to the DRIVER'S WORKER COG in every build that opens a card, and no code
+''   in such a build configures or drives them. The worker performs an ordinary transaction
+''   and we record the wires while it does.
 ''
-''   THE SANCTIONED DIRECT TOUCHES ARE TWO, EACH ITS OWN BUILD, AND NEITHER IS REACHABLE
-''   FROM ANY OTHER ARM.
-''   -D HARNESS_CONTINUITY runs *** WITH NO CARD SEATED ***, takes no capture, and never
-''   calls initCardOnly(), mount() or any other card operation. No other build reaches it,
-''   and it reaches nothing else.
-''   -D P62_PROBE drives P61 and P56 and HOLDS CS HIGH, takes no capture, and performs no
-''   card operation either. *** IT NEVER ASSERTS CS ***, so a card left in the socket stays
-''   deselected and ignores every edge the arm drives -- which is why, unlike the continuity
-''   arm, it does not care whether the socket is empty. What it measures is a P2 pin against
-''   a P2 pin: the question is whether the SMART-PIN INPUT SELECTOR on P62 can be read at
-''   all, and the card is not a party to it.
+''   LANDED-PAD capture arms (the default): no pad ever carries a smart pin and no pad is ever
+''   driven. All four landing pads are FLOATED (DIR cleared) and nothing else; the streamer
+''   capture mode enables WRFAST (hub writing), NOT pin output. Cog 0 carries the standing
+''   observer counters on P47, P55, P56 and P57.
+''   -D NEIGHBOUR_56: the capture cog (cog 7) owns P56, P57 and P63 -- monitors with smart mode
+''   off and DIR low, configured by that cog alone and reset by it when it completes -- and
+''   reads P60 (CS) directly. No observer counter is built on that arm.
+''   The G9 arm puts smart-pin counters on P56 and P55 -- and that is exactly why it cannot
+''   coexist with a capture, which is the exclusion stated further down.
+''
+''   THE SANCTIONED DIRECT TOUCH IS ONE BUILD, AND NO OTHER ARM CAN REACH IT.
+''   -D HARNESS_CONTINUITY runs *** WITH NO CARD SEATED ***, takes no capture, and its binary
+''   contains no card operation at all: go()'s card path, the helpers only it calls and
+''   finish()'s unmount are compiled under MOUNT_PATH, which that build does not define, and
+''   asking for both is a compile-time #error. So the one build that drives P58..P61 cannot
+''   also start the driver's worker cog, which would be a second owner for those pins. Its
+''   monitor-pin check also configures P56, P57 and P63 from cog 0 -- that build launches no
+''   capture cog, so cog 0 is their only owner -- and every pin the arm touched is returned to
+''   WRPIN 0 and DIR low before it reports.
 ''
 ''   *** THAT IS WHAT LETS IT DRIVE P58, AND DRIVING P58 IS THE WHOLE GAIN. *** The check it
 ''   replaces could not: with a card seated the card owns MISO and driving it is contention,
@@ -172,42 +182,25 @@
 ''   at all inside the window -- derived from the already-reduced event stream, driving nothing
 ''   and reading no pin.
 ''
-''   *** NEVER CONFIGURE P63. *** A counter there kills the transcript mid-line and it never
-''   recovers. P2KB: DEBUG_PIN_TX default = 62, DEBUG_PIN_RX = 63.
+''   *** THE DEBUG SERIAL PINS, AND WHY P63 IS A MONITOR LANE. *** P62 is the debugger's
+''   transmit pin (DEBUG_PIN_TX, default 62); every debug() call reconfigures it. The
+''   debugger's receive pin is also its CLOCK-FREQUENCY REPOSITORY for the whole run: it holds
+''   clkfreq in a long-repository smart pin and reads it back at every debug interrupt to set
+''   the baud. A counter or monitor on that pin destroys the stored frequency and the
+''   transcript dies mid-line, which is what a counter on P63 did while P63 was the receive
+''   pin. This file sets DEBUG_PIN_RX = 44 (the streamer configuration block), so the
+''   repository lives on P44 and P63 is free. *** P44 MUST STAY FREE on the board. ***
 ''
-''   *** P62 IS AVAILABLE. IT OBSERVES P61/SCK AT AAAA rel -1. *** Settled on silicon:
-''
-''     CONTROL  P57 <- rel -1 -> P56 :   601   expect   601
-''     OBSERVER P62 <- rel -1 -> P61 : 1_009   expect 1_009
-''
-''   Both exact, against the first pre-registered branch. The control at 601 is what makes
-''   the 1_009 mean anything: the counter mechanism was demonstrably alive, so a zero would
-''   have been a real answer rather than a dead rig. Two distinct primes, so a cross-wired
-''   route could not have read as a pass.
-''
-''   *** WHAT THIS BUYS: SCK NOW HAS A SOURCE-SIDE OBSERVER, AND IT IS THE ONLY ONE. ***
 ''   The smart-pin AAAA input selector spans -3..+3, so P57 reaches P58 at +1, P59 at +2 and
 ''   P60 at +3 -- three of the four sources from one free pin. P61/SCK is reachable ONLY from
-''   P62 at -1 or P63 at -2, and P63 is permanently out (below). So observer coverage is four
-''   of four, not three.
+''   P62 at -1 or P63 at -2. P62 is the transmitter, so SCK's monitor is P63, and that is the
+''   -D NEIGHBOUR_56 layout.
 ''
-''   *** THE RULE THAT MAKES IT WORK, AND IT IS AN ORDERING RULE. *** Every debug() call
-''   reconfigures P62 as a serial transmitter. The counter is never prevented from COUNTING;
-''   it is prevented from SURVIVING TO BE READ. So: configure the counter, take the capture,
-''   and RDPIN into a variable BEFORE THE FIRST debug() CALL. The banner does not precede it.
-''   Any arm that prints before it reads P62 will report a zero and the zero will not be a
-''   reading. The DEBUG ISR touches the pin only inside debug(), which is precisely what the
-''   1_009 established.
-''
-''   *** EVERY OBSERVER NEEDS A LIVE CONTROL, AND THIS IS THE ARGUMENT FOR THE RULE. ***
+''   *** EVERY OBSERVER NEEDS A LIVE CONTROL. ***
 ''   An exact zero is not a measurement -- it is a dead counter OR a silent wire, and those
 ''   are different findings. An "exonerated" verdict printed on a zero is wrong. Name the
 ''   expected count as a constant, because "expect ~1" is not something a check can be
 ''   written against.
-''
-''   P63 STAYS OUT AND IS NOT PART OF THIS. A counter on P63 kills the transcript mid-line
-''   and it never recovers -- a lost run and lost evidence, which is a worse failure than a
-''   zero, and there is no equivalent argument that the RX pin is idle during the window.
 ''
 ''   ------------------------------------------------------------------------------------
 ''   THE ARMS -- WHAT THIS FILE STILL DOES
@@ -271,26 +264,34 @@
 ''   -D PROBE_MBR       read sector 0 instead of the default probe sector. Read-only.
 ''   -D WRITE_CAPTURE   capture the PATTERN WRITE instead of the read-back. Requires a
 ''                      PATTERN_* arm; delivers the W5/W7/W13 write edge pairs.
+''   -D NEIGHBOUR_56    the NEAREST-NEIGHBOUR layout: capture at base 56 (P56..P63) through
+''                      three monitors the capture cog configures -- P56 <- MOSI P59 (rel +3),
+''                      P57 <- MISO P58 (rel +1), P63 <- SCK P61 (rel -2) -- plus CS read
+''                      directly on P60. chanmap=b0=MOSI,b1=MISO,b4=CS,b7=SCK; bits 2, 3, 5, 6
+''                      masked. Needs no harness wire. Combines with every capture modifier
+''                      (EXPORT_CAP, WRITE_CAPTURE, PATTERN_*, ARM_AT_*, WRONG_BASE, ...); builds
+''                      no standing observer. *** NOT YET CERTIFIED -- see the warning below. ***
 ''   -D WRONG_BASE      capture at base 40 (P40..P47). Gate G4: the detection path must
-''                      FAIL. A pass here means every green result is vacuous.
-''   -D G9_COUNTER      NO CAPTURE. A silicon edge counter on P52 reading P51 (rel -1),
-''                      plus a control on P53 reading P50 (rel -3). Gate G9.
-''   -D P62_PROBE       NO CAPTURE AND NO CARD OPERATION. Settles whether P62 can serve as a
-''                      smart-pin observer at all -- the question the P62 block above states.
-''                      A counter on P62 (rel -1 -> P61/SCK) and a CONTROL counter on P57
-''                      (rel -1 -> P56), 1_009 rises driven on P61 and 601 on P56, and *** BOTH
-''                      COUNTERS RDPIN'd INTO HUB BEFORE THE ARM'S FIRST debug() CALL. *** The
-''                      banner prints AFTER the reading, which no other arm does and which is
-''                      the entire point. *** CS IS DRIVEN HIGH FIRST AND NEVER ASSERTED ***,
-''                      so a card left in the socket stays deselected throughout. Verdicts are
-''                      pre-registered in the P62 block above; the control is read first.
+''                      FAIL. A pass here means every green result is vacuous. On either layout.
+''   -D G9_COUNTER      NO CAPTURE. A silicon edge counter on P56 reading P53 (rel -3),
+''                      plus a control on P55 reading P52 (rel -3). Gate G9.
 ''   -D HARNESS_CONTINUITY
 ''                      *** NO CARD SEATED. *** No capture, and NO card operation of any
-''                      kind. Drives P58/P59/P60/P61 ONE AT A TIME and asserts that exactly
-''                      the mapped landing pad follows both levels while no other pad moves.
+''                      kind -- none is compiled. Drives P58/P59/P60/P61 ONE AT A TIME and
+''                      asserts that exactly the mapped landing pad follows both levels while
+''                      no other pad moves.
 ''                      *** THE ONLY ARM THAT DRIVES P58 *** -- with the socket empty, MISO
 ''                      has no other owner. Carries a hardware negative control on P54, a pin
 ''                      with no mirror wire, which MUST move no pad at all. Gate G2.
+''                      THEN THE MONITOR-PIN CHECK for -D NEIGHBOUR_56: each bus pin driven
+''                      again while P56, P57 and P63 are read as their own pads under a 15 kOhm
+''                      weak drive up and then down, and as their routed inputs. One truth-table
+''                      line and one verdict per monitor: the routed input must follow its own
+''                      bus pin only, and the pad must follow its pull and no bus pin -- a pad
+''                      that follows a bus pin against its pull is reported STRAPPED. P63 is
+''                      the programming link's PC->P2 line, so its pad may be held HIGH under
+''                      the pull down; it fails only on a strap or on reading LOW under the
+''                      pull up.
 ''   -D EXPORT_CAP      bolt the .cap EXPORT onto a capture arm: after the gate ledger is
 ''                      complete, capBuf leaves the board as marked lines inside the ordinary
 ''                      transcript -- [[CAP-BEGIN]], [[CAP-H]] header, 2_390 [[CAP-D]] lines of
@@ -325,10 +326,9 @@
 ''   every time. Sources are P58 MISO, P59 MOSI, P60 CS, P61 SCK. Reach is -3..+3, so:
 ''     P57 is FREE and reaches P58 (+1), P59 (+2) and P60 (+3) -- THREE OF FOUR FROM ONE PIN.
 ''     P61 needs an observer in P58..P64. P58..P61 are the SPI set itself, P64 does not
-''     exist, so the ONLY candidates are P62 (-1) and P63 (-2). P63 is permanently out, so
-''     that is why P62 matters: it is not a convenience, it is the only pin in the part that
-''     can observe SCK. *** -D P62_PROBE IS THE ARM THAT SETTLES WHETHER IT CAN BE USED ***,
-''     and until it reports, this project has no source-side view of SCK at all.
+''     exist, so the ONLY candidates are P62 (-1) and P63 (-2). P62 is the debug transmitter,
+''     and P63 is free once DEBUG_PIN_RX moves the debugger's receive pin to P44, so P63 is
+''     SCK's monitor in -D NEIGHBOUR_56.
 ''
 ''       *** THERE IS NO PIN THAT CAN OBSERVE P51 AND STAY OUTSIDE THE CAPTURE WINDOW. ***
 ''
@@ -345,13 +345,13 @@
 ''                                    the two requests is always silently discarded -- and the
 ''                                    discarded one would be driving MISO into a card that is
 ''                                    driving it back.
-''     P62_PROBE + any capture arm,   it takes no capture and no card operation, and its
-''     HARNESS_CONTINUITY or          reading is destroyed by the FIRST debug() that any other
-''     G9_COUNTER                     arm would print before it. Asked for together, one of the
-''                                    two requests is always silently discarded -- and if the
-''                                    discarded one is this arm's ordering, the run still
-''                                    prints a P62 count, which is the worst outcome available:
-''                                    a zero that looks like evidence.
+''     HARNESS_CONTINUITY +           MOUNT_PATH compiles initCardOnly(), which starts the
+''     MOUNT_PATH                     driver's worker cog and hands it P58..P61 -- the pins
+''                                    this arm drives. Two owners for one pin cannot be built.
+''     NEIGHBOUR_56 + G9_COUNTER,     each of those takes no capture or relies on the standing
+''     CERT_EXPORT, OBS_WIT_CAL or    observers, and the neighbour arm's monitor lanes P56/P57
+''     any OBS_NEG_* / OBS_NO_MISO    are the observers' pins, so it builds none. One of the
+''                                    two requests would be silently discarded.
 ''     PATTERN_LBA + PATTERN_AA       two different sectors written to the same LBA; the
 ''                                    last one to run would silently decide the reference.
 ''     WRITE_CAPTURE with no PATTERN  there is no write transaction to capture.
@@ -452,22 +452,31 @@
 ''       G9  landing-pad neighbour          -D G9_COUNTER.
 ''
 ''   ====================================================================================
-''   *** WARNING -- THE NEAREST-NEIGHBOUR FORM MUST BE RE-CERTIFIED ***
+''   *** WARNING -- THE NEAREST-NEIGHBOUR FORM IS NOT YET CERTIFIED ***
 ''   ====================================================================================
-''   This instrument has two legitimate capture forms: LANDED PADS (the P50..P53 harness above,
-''   in use today) and NEAREST NEIGHBOUR (a smart pin whose A-input is routed from a bus pin within
-''   +/-3, so the bus pin itself is never configured). Nearest neighbour was blocked by an accidental
-''   pin setting that is now understood, and is believed to have been tested and to work. In that
-''   form P63 -- the debug RECEIVE line, unused during capture -- may observe the connector's
-''   high-order pin, P61 SCK.
-''   *** DO NOT USE THE NEAREST-NEIGHBOUR FORM FOR ANY MEASUREMENT UNTIL IT IS RE-CERTIFIED. ***
-''   "Believed tested" is not certified. Re-certification must explain the recorded P63 failure
-''   (a counter on P63 killed the transcript; see DOCs/Research/SD-BUS-INSTRUMENT-GUIDE.md) and show
-''   P63 belongs to the capture cog alone. What to do with P62 -- including -D P62_PROBE below, which
-''   configures a counter ON the debug transmit pin -- is decided then.
-''   EVERY PIN HAS EXACTLY ONE OWNING COG. Known open items in this
-''   file: P62_PROBE (above), HARNESS_CONTINUITY drives P58..P61, and P55 is configured by cog 0's
-''   observer counters while it sits inside the capture cog's P48..P55 window.
+''   This instrument has two capture forms: LANDED PADS (the P50..P53 harness above, the
+''   default) and NEAREST NEIGHBOUR (-D NEIGHBOUR_56: monitor pins with smart mode off whose A
+''   input is routed from a bus pin within +/-3, so the bus pin itself is never configured).
+''   *** DO NOT USE -D NEIGHBOUR_56 FOR ANY MEASUREMENT UNTIL IT IS CERTIFIED ON SILICON. ***
+''   No neighbour waveform has been recorded on this rig. Certification is, in this order, the
+''   first failure stopping the sequence:
+''     1. P57 carries MISO and nothing else is strapped to it, nor to P56 or P63 -- the
+''        monitor-pin check in -D HARNESS_CONTINUITY, run with the socket empty;
+''     2. a build with the receive pin moved (DEBUG_PIN_RX = 44) downloads, prints a full
+''        transcript and reaches END_SESSION -- the showing that P63 belongs to the capture cog
+''        alone. The recorded P63 failure (a counter on P63 killed the transcript; see
+''        DOCs/Research/SD-BUS-INSTRUMENT-GUIDE.md) is explained by P63 having been the
+''        debugger's clock-frequency repository, which DEBUG_PIN_RX now moves;
+''     3. each monitor reproduces a known edge count on its own source, P63 <- P61 included;
+''     4. one captured sector read decodes to its CMD17 frame, R1, start token, 512 data bytes
+''        and CRC-16, and the PATTERN_LBA / PATTERN_AA payloads decode to exactly the bytes
+''        written;
+''     5. the direct CS lane and the routed lanes agree to within one sample.
+''   A silent lane is an instrument fault until shown otherwise: check its %SSSSS, DIR and
+''   %AAAA before believing the bus was quiet.
+''   EVERY PIN HAS EXACTLY ONE OWNING COG. Known open item: on the landed-pad capture arms P55
+''   carries cog 0's MISO observer counter while it sits inside the P48..P55 window the capture
+''   cog samples. The base-56 window does not contain P55.
 ''
 ''   ------------------------------------------------------------------------------------
 ''   RETIRED WITH THE ONE-WIRE RIG -- do not look for these, they are gone on purpose
@@ -491,13 +500,8 @@
 ''     MIRROR / GAP2 / EDGE_COUNTER   Software neighbour mirrors and the P62/P63 counters.
 ''                                    GAP-2 is answered where it matters: a landing pad is
 ''                                    a PLAIN pin, so neighbour-routing it is the easy case
-''                                    that already works. The hard case is not on the path.
-''                                    *** -D P62_PROBE IS NOT A RESURRECTION OF THIS. *** It
-''                                    asks a strictly smaller question -- can a counter on P62
-''                                    be READ AT ALL -- takes no capture, and never routes to
-''                                    a pin carrying a live smart pin. What was retired here
-''                                    was the MEASUREMENT; what the probe settles is whether
-''                                    the pin is usable for any measurement at all.
+''                                    that already works. -D NEIGHBOUR_56 is the streamer
+''                                    form of neighbour routing, not a software mirror.
 ''     SD_PINS_EXTERNAL               The harness is soldered to the ONBOARD socket's nets.
 ''                                    A different socket needs a different harness; change
 ''                                    the four SD_* pins and MIRROR_OFFSET together.
@@ -515,15 +519,18 @@
 ''                                    buffer that one arm alone used.
 ''
 ''       *** THE 16-PIN HANG IS CLOSED BY RETIREMENT, NOT BY DIAGNOSIS. *** CERTIFY_ROUTING
-''       hung where the 8-pin plain arm completed at IDENTICAL DEBUG size, and WIDE_AT_40
-''       existed to separate two candidates -- 16-pin mode itself, versus the window
-''       containing P62, the DEBUG TX. *** THAT DISCRIMINATOR NEVER RAN. *** The $FFFF
-''       perpetual-chunk finding was checked against the hang and DOES NOT EXPLAIN IT.
-''       *** SO THE CAUSE IS STILL UNKNOWN. *** What changed is that nothing depends on
-''       the answer any more: G3's method moved off this instrument entirely, so the arm
-''       is GONE rather than FIXED. If 16-pin capture is ever wanted again, THIS QUESTION
-''       IS STILL OPEN and the first thing to build is the WIDE_AT_40 discriminator --
-''       not a new capture, and not a fresh guess at the cause.
+''       hung where the 8-pin plain arm completed at IDENTICAL DEBUG size. WIDE_AT_40 -- a
+''       16-pin window at base 40, P40..P55, containing neither P62 nor P63 -- was measured
+''       to hang too, so the debug pins inside the window are not the cause; 16-pin capture
+''       mode itself is the remaining candidate. The $FFFF perpetual-chunk finding was
+''       checked against the hang and DOES NOT EXPLAIN IT. *** THE CAUSE IS UNDIAGNOSED. ***
+''       Nothing depends on the answer: G3's method moved off this instrument entirely, so
+''       the arm is GONE rather than FIXED, and the base-56 neighbour form is 8-pin. If
+''       16-pin capture is ever wanted again, diagnose the 16-pin mode first -- not a new
+''       capture, and not a fresh guess at the cause.
+''
+''     P62_PROBE                      A counter on the debugger's transmit pin. SCK's monitor
+''                                    is P63 on -D NEIGHBOUR_56, so no build configures P62.
 ''
 ''     LEGACY_CHUNK                   The control arm for the $FFFF perpetual-chunk
 ''                                    question, and *** THAT QUESTION IS SOLVED. ***
@@ -559,31 +566,6 @@
 #endif
 #endif
 
-' *** THE P62 PROBE IS EXCLUSIVE WITH EVERY OTHER ARM, AND FOR ITS OWN REASON. ***
-' The others are excluded by PIN GEOMETRY or by CARD PRESENCE. This one is excluded by
-' SEQUENCING: its whole content is that NOTHING PRINTS between configuring the P62 counter
-' and reading it, and every other arm prints a banner, a self-test or a build declaration
-' first. A build that asked for both would take the other arm's measurement and then report
-' a P62 count that had already been destroyed -- a zero indistinguishable from the earlier
-' P62 zero this arm exists to re-open. Each of these five is reachable from a real build command.
-#ifdef P62_PROBE
-#ifdef CAPTURE
-#error "P62_PROBE and CAPTURE are mutually exclusive: the P62 probe takes no capture at all, and its reading is only valid because nothing prints before it. A capture arm prints its banner, self-tests and build declaration first, which reconfigures P62 as the DEBUG transmitter and destroys the counter before RDPIN reaches it. Build them as separate runs."
-#endif
-#ifdef WRONG_BASE
-#error "P62_PROBE and WRONG_BASE are mutually exclusive: WRONG_BASE is a capture arm. The P62 probe takes no capture, so there is no base for it to get wrong -- and the capture path would print before the probe could read its counter."
-#endif
-#ifdef WRITE_CAPTURE
-#error "P62_PROBE and WRITE_CAPTURE are mutually exclusive: WRITE_CAPTURE captures a write to a card, and the P62 probe performs no card operation of any kind. It also prints before the probe's RDPIN, which is the ordering the probe exists to test."
-#endif
-#ifdef HARNESS_CONTINUITY
-#error "P62_PROBE and HARNESS_CONTINUITY are mutually exclusive: the continuity arm drives P58 with an EMPTY SOCKET and prints a full plan before it reads anything, while the P62 probe must reach its RDPIN before the first debug() call. Asked for together, one of the two requests is silently discarded. Build them as separate runs."
-#endif
-#ifdef G9_COUNTER
-#error "P62_PROBE and G9_COUNTER are mutually exclusive: the G9 arm initialises a card, prints its plan and then counts on P52/P53, while the P62 probe must take its reading before anything prints. Both are counter arms and only one of them can own the ordering. Build them as separate runs."
-#endif
-#endif
-
 ' *** THE NO-CARD ARM IS EXCLUSIVE WITH EVERY ARM THAT NEEDS A CARD. ***
 ' -D HARNESS_CONTINUITY drives the SD bus directly, P58 included, with NOTHING in the
 ' socket. Every other arm needs a card seated and a live transaction to observe. Asked for
@@ -601,6 +583,55 @@
 #endif
 #ifdef G9_COUNTER
 #error "HARNESS_CONTINUITY and G9_COUNTER are mutually exclusive: the G9 counter arm initialises a card and reads a sector; the continuity arm must be run with NO CARD SEATED."
+#endif
+#ifdef NEIGHBOUR_56
+#error "HARNESS_CONTINUITY and NEIGHBOUR_56 are mutually exclusive: NEIGHBOUR_56 is a capture arm that opens a card, and the continuity arm drives P58..P61 with NO CARD SEATED and takes no capture."
+#endif
+#endif
+
+' *** MOUNT_PATH: THE CODE THAT OPENS A CARD AND STARTS THE DRIVER'S WORKER COG. ***
+' sd.initCardOnly() starts the worker cog, and from then on the worker owns P58..P61. MOUNT_PATH
+' is defined in every build except the three that open no card, and it compiles go()'s card
+' path, the methods only that path calls, and finish()'s unmount. So a HARNESS_CONTINUITY
+' binary contains no call that could start the worker, and the one build that drives P58..P61
+' cannot also own a running driver. The #error below holds that by construction:
+' `-D HARNESS_CONTINUITY -D MOUNT_PATH` is the build command that trips it.
+#ifndef HARNESS_CONTINUITY
+#ifndef CERT_EXPORT
+#ifndef OBS_WIT_CAL
+#define MOUNT_PATH
+#endif
+#endif
+#endif
+#ifdef HARNESS_CONTINUITY
+#ifdef MOUNT_PATH
+#error "HARNESS_CONTINUITY and MOUNT_PATH are mutually exclusive: the continuity arm drives P58..P61 from cog 0, and MOUNT_PATH compiles initCardOnly(), which starts the driver's worker cog and hands it those same four pins. A pin has exactly one owning cog, so a build with both cannot be made."
+#endif
+#endif
+
+' *** THE NEIGHBOUR ARM IS EXCLUSIVE WITH EVERY ARM IT WOULD SILENTLY DISCARD. ***
+' -D NEIGHBOUR_56 is a capture arm whose monitor lanes P56 and P57 are the pins the standing
+' observer counters use, so it compiles no observer. A no-capture arm asked for alongside it
+' discards the capture, and an observer limb asked for alongside it is never compiled. Each of
+' these is reachable from a real build command.
+#ifdef NEIGHBOUR_56
+#ifdef G9_COUNTER
+#error "NEIGHBOUR_56 and G9_COUNTER are mutually exclusive: the G9 arm takes no capture, and its observer P56 is this arm's MOSI monitor lane."
+#endif
+#ifdef CERT_EXPORT
+#error "NEIGHBOUR_56 and CERT_EXPORT are mutually exclusive: the certification limb takes no capture and opens no card, so the neighbour layout would be silently discarded."
+#endif
+#ifdef OBS_WIT_CAL
+#error "NEIGHBOUR_56 and OBS_WIT_CAL are mutually exclusive: the witness calibration takes no capture and opens no card, so the neighbour layout would be silently discarded."
+#endif
+#ifdef OBS_NEG_MISROUTE
+#error "NEIGHBOUR_56 and OBS_NEG_MISROUTE are mutually exclusive: this arm compiles no observer counters, so the misroute this flag asks for would be silently discarded."
+#endif
+#ifdef OBS_NEG_DEAD
+#error "NEIGHBOUR_56 and OBS_NEG_DEAD are mutually exclusive: this arm compiles no observer counters, so the withheld counter this flag asks for would be silently discarded."
+#endif
+#ifdef OBS_NO_MISO
+#error "NEIGHBOUR_56 and OBS_NO_MISO are mutually exclusive: this arm compiles no observer counters, so the withheld MISO counter this flag asks for would be silently discarded."
 #endif
 #endif
 
@@ -623,7 +654,7 @@
 ' host can compare the delivered bytes against the same rule computed independently. The whole
 ' value of that comparison is that the content is known BY CONSTRUCTION. A build that also
 ' captured would overwrite the known content with measured content -- or, worse, would export
-' the synthetic buffer and let a reader believe a bus had been observed. Each of these six is
+' the synthetic buffer and let a reader believe a bus had been observed. Each of these five is
 ' reachable from a real build command.
 #ifdef CERT_EXPORT
 #ifdef CAPTURE
@@ -641,9 +672,6 @@
 #ifdef G9_COUNTER
 #error "CERT_EXPORT and G9_COUNTER are mutually exclusive: the G9 arm initialises a card and counts edges on a landing pad; the certification limb performs no card operation and reads no pin."
 #endif
-#ifdef P62_PROBE
-#error "CERT_EXPORT and P62_PROBE are mutually exclusive: the P62 probe must reach its RDPIN before the first debug() call, and the certification limb prints thousands of them. Asked for together, one of the two requests is silently discarded -- and if the discarded one is the probe's ordering, the run still prints a P62 count that had already been destroyed."
-#endif
 #endif
 
 ' *** -D EXPORT_CAP NEEDS A CAPTURE TO EXPORT. *** It is a BOLT-ON to a capture arm, not an
@@ -651,16 +679,13 @@
 ' capture there is nothing in capBuf but sentinel bytes, and a transcript carrying 2_390
 ' perfectly-checksummed lines of $CC is the most expensive way this instrument could lie. The
 ' certification limb is the supported way to export without a bus -- and it SAYS SO in its own
-' header fields. Each of these four is reachable from a real build command.
+' header fields. Each of these three is reachable from a real build command.
 #ifdef EXPORT_CAP
 #ifdef HARNESS_CONTINUITY
 #error "EXPORT_CAP and HARNESS_CONTINUITY are mutually exclusive: the continuity arm takes no capture, so there is nothing in capBuf to export but sentinel bytes. Use -D CERT_EXPORT if you want to exercise the export path without a bus."
 #endif
 #ifdef G9_COUNTER
 #error "EXPORT_CAP and G9_COUNTER are mutually exclusive: the G9 counter arm takes no capture, so there is nothing in capBuf to export but sentinel bytes. Use -D CERT_EXPORT if you want to exercise the export path without a bus."
-#endif
-#ifdef P62_PROBE
-#error "EXPORT_CAP and P62_PROBE are mutually exclusive: the P62 probe takes no capture and must print nothing before its RDPIN, which is the opposite of an arm whose whole content is thousands of debug() lines."
 #endif
 #ifdef CERT_EXPORT
 #error "EXPORT_CAP and CERT_EXPORT are mutually exclusive: the certification limb ALREADY exports, from a buffer it generated itself. Asking for both says nothing about which buffer was meant, and a capture the reader cannot attribute is worse than no capture."
@@ -684,9 +709,6 @@
 #ifdef G9_COUNTER
 #error "OBS_NEG_MISROUTE and G9_COUNTER are mutually exclusive: the G9 arm takes no capture, so OBSERVER_ARM never compiles and the misroute this flag asks for would be silently discarded."
 #endif
-#ifdef P62_PROBE
-#error "OBS_NEG_MISROUTE and P62_PROBE are mutually exclusive: the P62 probe takes no capture, so OBSERVER_ARM never compiles and the misroute this flag asks for would be silently discarded."
-#endif
 #ifdef CERT_EXPORT
 #error "OBS_NEG_MISROUTE and CERT_EXPORT are mutually exclusive: the certification limb takes no capture, so OBSERVER_ARM never compiles and the misroute this flag asks for would be silently discarded."
 #endif
@@ -698,9 +720,6 @@
 #endif
 #ifdef G9_COUNTER
 #error "OBS_NEG_DEAD and G9_COUNTER are mutually exclusive: the G9 arm takes no capture, so OBSERVER_ARM never compiles and the withheld counter this flag asks for would be silently discarded."
-#endif
-#ifdef P62_PROBE
-#error "OBS_NEG_DEAD and P62_PROBE are mutually exclusive: the P62 probe takes no capture, so OBSERVER_ARM never compiles and the withheld counter this flag asks for would be silently discarded."
 #endif
 #ifdef CERT_EXPORT
 #error "OBS_NEG_DEAD and CERT_EXPORT are mutually exclusive: the certification limb takes no capture, so OBSERVER_ARM never compiles and the withheld counter this flag asks for would be silently discarded."
@@ -727,9 +746,6 @@
 #ifdef G9_COUNTER
 #error "ARM_AT_BUSY_RELEASE and G9_COUNTER are mutually exclusive: the G9 counter arm takes no capture, so there is no window for a busy release to open."
 #endif
-#ifdef P62_PROBE
-#error "ARM_AT_BUSY_RELEASE and P62_PROBE are mutually exclusive: the P62 probe takes no capture and performs no card operation, so there is no busy to release."
-#endif
 #ifdef CERT_EXPORT
 #error "ARM_AT_BUSY_RELEASE and CERT_EXPORT are mutually exclusive: the certification limb performs no card operation of any kind and takes no capture."
 #endif
@@ -741,7 +757,7 @@
 ' has not started yet and it returns before any of it exists -- no warm-up read, no pattern
 ' write, no sector transaction, no CS-fall arming, no G4 evaluation. A flag that asks for work
 ' in that region is a request the build accepts and then silently discards, which is exactly
-' the failure every block above this one stops. Each of these twelve is reachable from a real
+' the failure every block above this one stops. Each of these eleven is reachable from a real
 ' build command.
 '
 ' PROBE_STAMPED, PROBE_MBR, FSPI_* and NO_WARMUP are deliberately NOT here. They name a probe
@@ -751,9 +767,6 @@
 #ifdef ARM_AT_INIT_CLOCKS
 #ifdef HARNESS_CONTINUITY
 #error "ARM_AT_INIT_CLOCKS and HARNESS_CONTINUITY are mutually exclusive: the continuity arm runs with NO CARD SEATED and calls no card API at all, and this arm's entire subject is initCardOnly() talking to a seated card. Build them as separate runs."
-#endif
-#ifdef P62_PROBE
-#error "ARM_AT_INIT_CLOCKS and P62_PROBE are mutually exclusive: the P62 probe takes no capture, performs no card operation and must reach its RDPIN before the first debug() call. This arm prints a banner, opens a card and takes a capture. Build them as separate runs."
 #endif
 #ifdef G9_COUNTER
 #error "ARM_AT_INIT_CLOCKS and G9_COUNTER are mutually exclusive: the G9 counter arm takes no capture, and the pins that could observe the SCK pad sit inside the capture window. Build them as separate runs."
@@ -846,8 +859,8 @@
 '     CERT_EXPORT          none        -- takes no capture at all; its whole output is the
 '                                         .cap block, which costs no format-string budget
 '     WRONG_BASE           CENSUS      -- G4 needs detection to FAIL, and G1 to show it
-'     (no define)          CENSUS,     -- full capture: G1, the window-placement artifact
-'                          WINDOW,        window-placement guard, and G5 decode round-trip
+'     (no define) and      CENSUS,     -- full capture: G1, the window-placement artifact
+'     NEIGHBOUR_56         WINDOW,        window-placement guard, and G5 decode round-trip
 '                          DECODE
 '
 '   Opt in with any of: RPT_CENSUS RPT_DECODE RPT_WINDOW RPT_LAUNCH RPT_REDUCE
@@ -863,7 +876,7 @@
 '   Verify with tools/check_debug_cap.sh, which builds each arm twice -- with and without
 '   -d -- and subtracts. It fails a breach AND flags a thin margin.
 '   ------------------------------------------------------------------------------------
-' NO_CAPTURE: the three arms that take no capture at all. A FAILURE report inside a method
+' NO_CAPTURE: the four arms that take no capture at all. A FAILURE report inside a method
 ' such an arm never calls is not a health gate -- it is unreachable code -- so those arms
 ' drop the capture path entirely, failure limbs included. Arms that DO capture keep every
 ' failure limb, always.
@@ -873,16 +886,13 @@
 #ifdef G9_COUNTER
 #define NO_CAPTURE
 #endif
-#ifdef P62_PROBE
-#define NO_CAPTURE
-#endif
-' CERT_EXPORT joins them, and for the plainest reason of the four: it never opens a card, never
+' CERT_EXPORT joins them, and for the plainest reason of the three: it never opens a card, never
 ' arms the streamer and never launches the capture cog. Its buffer is filled by ARITHMETIC.
 #ifdef CERT_EXPORT
 #define NO_CAPTURE
 #endif
-' OBS_WIT_CAL joins them for the same reason G9 and the P62 probe do: it brings up counters
-' and drives their own OUT bits, takes no capture, opens no card, and touches no bus pin.
+' OBS_WIT_CAL joins them for the same reason G9 does: it brings up counters and drives their
+' own OUT bits, takes no capture, opens no card, and touches no bus pin.
 #ifdef OBS_WIT_CAL
 #define NO_CAPTURE
 #endif
@@ -902,22 +912,21 @@
 #endif
 
 ' COUNTER_ARM: the arms that bring up a smart-pin edge counter, and therefore the arms that
-' need startCounter(). It is derived rather than typed at the use site because the two arms
-' share the MACHINERY and nothing else -- G9 counts a landing pad during a real transaction,
-' the P62 probe counts pins we drive ourselves with no card in the loop -- and a method
-' compiled into a build that cannot call it is dead weight in a file with a measured DEBUG
-' ceiling and a record-count ceiling behind it.
+' need startCounter(). It is derived rather than typed at the use site because G9 and the
+' standing observers share the MACHINERY and nothing else, and a method compiled into a build
+' that cannot call it is dead weight in a file with a measured DEBUG ceiling and a
+' record-count ceiling behind it.
 #ifdef G9_COUNTER
 #define COUNTER_ARM
 #endif
-#ifdef P62_PROBE
-#define COUNTER_ARM
-#endif
 
-' OBSERVER_ARM: every arm that takes a capture carries the standing source-side observers
-' Derived from the
-' ABSENCE of NO_CAPTURE rather than listed, so an arm added later is covered the day it is
-' written -- a hand-maintained arm list certifies only history.
+' OBSERVER_ARM: every landed-pad arm that takes a capture carries the standing source-side
+' observers. Derived from the ABSENCE of NO_CAPTURE rather than listed, so an arm added later
+' is covered the day it is written -- a hand-maintained arm list certifies only history.
+'
+' *** -D NEIGHBOUR_56 IS THE ONE CAPTURE ARM WITHOUT THEM. *** The observers are counters on
+' P55, P56 and P57, and P56 and P57 are that arm's MOSI and MISO monitor lanes, owned by the
+' capture cog. A pin has one owning cog, so the neighbour arm compiles no observer.
 '
 ' *** PLACEMENT MATTERS. *** pnut-ts's preprocessor is single-pass, so this must sit AFTER
 ' the NO_CAPTURE derivations above. Putting it earlier would silently compile the observers
@@ -926,7 +935,9 @@
 ' returns the SMART PIN'S IN FLAG, not the level, which would corrupt the one arm that can
 ' certify the harness.
 #ifndef NO_CAPTURE
+#ifndef NEIGHBOUR_56
 #define OBSERVER_ARM
+#endif
 #endif
 
 ' The observers ARE counters, so the machinery gate follows rather than being duplicated.
@@ -954,7 +965,6 @@
 #ifdef MINIMAL
 #elseifdef HARNESS_CONTINUITY
 #elseifdef G9_COUNTER
-#elseifdef P62_PROBE
 #elseifdef CERT_EXPORT
 #elseifdef WRONG_BASE
 #define RPT_CENSUS
@@ -1061,7 +1071,55 @@ CON ' ---- The four-wire harness ----
     ' 2/9, passing only the two that expected OPEN.
     '
     ' *** SO: CH_COUNT IS A POPULATION COUNT AND MUST NEVER BE A LOOP BOUND OR AN ARRAY SIZE.
-    ' Loop CH_FIRST..CH_LAST; size arrays CH_WINDOW, so a channel index is a legal subscript.
+    ' Loop CH_FIRST..CH_LAST and skip any bit outside CH_MASK; size arrays CH_WINDOW, so a
+    ' channel index is a legal subscript. On the landed-pad layout every bit from CH_FIRST to
+    ' CH_LAST is a lane; on the neighbour layout below four bits between them are not.
+    '
+    ' *** TWO LAYOUTS, ONE SET OF NAMES. *** Every reader in this file -- the reducer, the
+    ' census, the decoder, the export header -- works through CH_* and never through a pin
+    ' number, so the layout is chosen here and nowhere else.
+    '
+    '   landed pads (default)   window P48..P55. bit 2 P50 MISO', 3 P51 MOSI', 4 P52 CS',
+    '                           5 P53 SCK'; bits 0, 1, 6, 7 undriven and masked.
+    '   -D NEIGHBOUR_56         window P56..P63. bit 0 P56 <- MOSI P59 routed (rel +3),
+    '                           1 P57 <- MISO P58 (rel +1), 4 P60 CS read directly,
+    '                           7 P63 <- SCK P61 (rel -2). Bits 2, 3, 5, 6 are P58, P59, P61
+    '                           and P62: the bus pins themselves, whose IN is the driver's
+    '                           smart-pin flag, and the debug transmitter. All four masked.
+    '
+    ' The monitor constants are defined in every build: -D NEIGHBOUR_56 captures through them,
+    ' and -D HARNESS_CONTINUITY checks them with no card seated.
+    ' *** THE MONITOR LANES (P2KB p2kbArchPinCapture, neighbour_capture_composition). *** A
+    ' monitor pin with smart mode OFF presents on its own IN the level of the pin its %AAAA
+    ' selector names, so the bus pin is observed without being configured. The selector is the
+    ' offset FROM the monitor TO the bus pin, and it reaches -3..+3 only (p2kbPasm2Wrpin,
+    ' input_selectors). P61 can be reached only from P62 (-1, the debug transmitter) or P63
+    ' (-2), so SCK's monitor is P63, and that needs DEBUG_PIN_RX moved off it (see below).
+    ' CS needs no monitor: the driver drives it as plain GPIO and never gives it a smart pin,
+    ' so its own IN is its level.
+    MON_MOSI_PIN   = SD_MOSI - 3                ' 56, rel +3 -> P59
+    MON_MISO_PIN   = SD_MISO - 1                ' 57, rel +1 -> P58
+    MON_SCK_PIN    = SD_SCK + 2                 ' 63, rel -2 -> P61
+    ' WRPIN words: %AAAA in D[31:28], everything else zero -- %BBBB %0000, %FFF %000 (no
+    ' filter, so a routed lane adds no clocks against the direct CS lane: P2KB
+    ' p2kbArchPinCapture, filter_delay), %M..M zero, %TT %00 (output disabled), %SSSSS %00000
+    ' (smart mode off: the resultant A drives IN).
+    MON_ROUTE_MOSI = $3000_0000                 ' %AAAA %0011 = relative +3
+    MON_ROUTE_MISO = $1000_0000                 ' %AAAA %0001 = relative +1
+    MON_ROUTE_SCK  = $6000_0000                 ' %AAAA %0110 = relative -2
+
+#ifdef NEIGHBOUR_56
+    CH_BASE        = 56                         ' the ONE window base the channel map is keyed to
+    CH_MOSI        = MON_MOSI_PIN - CH_BASE     ' 0
+    CH_MISO        = MON_MISO_PIN - CH_BASE     ' 1
+    CH_CS          = SD_CS - CH_BASE            ' 4
+    CH_SCK         = MON_SCK_PIN - CH_BASE      ' 7
+    CH_COUNT       = 4                          ' LIVE channels. A COUNT. *** NEVER A LOOP BOUND.
+    CH_WINDOW      = 8                          ' window WIDTH -- array size, so ch 7 subscripts
+    CH_FIRST       = CH_MOSI                    ' 0  lowest live channel  -- THE loop bound
+    CH_LAST        = CH_SCK                     ' 7  highest live channel -- THE loop bound
+    CH_MASK        = (1 << CH_MOSI) | (1 << CH_MISO) | (1 << CH_CS) | (1 << CH_SCK)   ' $93
+#else
     CH_BASE        = 48                         ' the ONE window base the channel map is keyed to
     CH_MISO        = PAD_MISO - CH_BASE         ' 2
     CH_MOSI        = PAD_MOSI - CH_BASE         ' 3
@@ -1072,6 +1130,15 @@ CON ' ---- The four-wire harness ----
     CH_FIRST       = CH_MISO                    ' 2  lowest live channel  -- THE loop bound
     CH_LAST        = CH_SCK                     ' 5  highest live channel -- THE loop bound
     CH_MASK        = $3C                        ' bits 2..5 = P50..P53; P48/P49/P54/P55 undriven, MASKED
+#endif
+
+    ' The pin whose IN carries each signal: a landing pad, or a monitor / the CS pin. The capture
+    ' cog's triggers TESTP these, so they must be pins whose IN is a LEVEL -- a plain pin, or a
+    ' monitor with smart mode off -- never a pin running a smart pin.
+    LANE_MISO_PIN  = CH_BASE + CH_MISO
+    LANE_MOSI_PIN  = CH_BASE + CH_MOSI
+    LANE_CS_PIN    = CH_BASE + CH_CS
+    LANE_SCK_PIN   = CH_BASE + CH_SCK
 
     ' There is no SRC_CH_BASE. It named the channel a SOURCE pin occupied inside the 16-pin
     ' certification window, and no window in this file reaches a source pin any more. The
@@ -1165,26 +1232,6 @@ CON ' ---- The four-wire harness ----
     OBS_IDX_CTL     = 3
     OBS_IDX_COUNT   = 4
 
-    ' *** THE P62 PROBE. -D P62_PROBE IS THE ONLY BUILD THAT CONFIGURES P62. ***
-    ' P61/SCK cannot be observed from anywhere else in the part. The AAAA selector reaches
-    ' -3..+3; P58..P61 ARE the SPI set, P64 does not exist, and P63 is the DEBUG RX pin that
-    ' kills the transcript mid-line. That leaves P62 at rel -1 and nothing else, so
-    ' an unproven "P62 is unavailable" costs the only source-side view of SCK
-    ' there is -- which is what makes settling it worth a build of its own.
-    P62_OBSERVER   = SD_SCK + 1                 ' 62, AAAA rel -1 -> P61 SCK. THE PIN ON TRIAL.
-    ' The control shares the MECHANISM and avoids the pin under suspicion. Both are free pins
-    ' and neither is an SPI pin: P57 is outside the SD set, P56 is the pin it watches, and the
-    ' route is rel -1 on BOTH counters so the observer's route is not a second variable.
-    ' A stale one-wire-rig jumper on P57 would not disturb this: TT=%00 means the observer
-    ' never drives, and its count comes from P56's input, not from its own pin.
-    P62_CTL_OBS    = 57                         ' control observer -- free, not an SPI pin
-    P62_CTL_SRC    = P62_CTL_OBS - 1            ' 56, AAAA rel -1 from the observer above
-    ' *** TWO DISTINCT PRIMES, AND THE DISTINCTNESS IS LOAD-BEARING. *** Equal counts would
-    ' let a cross-wired route read as a pass; these two cannot be mistaken for one another,
-    ' and neither is reachable by counting anything else this arm drives.
-    P62_OBS_RISES  = 1009                       ' rises driven on P61, read back from P62
-    P62_CTL_RISES  = 601                        ' rises driven on P56, read back from P57
-
 CON ' ---- Harness continuity: the verdicts, the pin span, and the negative control ----
 
     ' *** THE VERDICT IS A VALUE, NOT A BOOLEAN, BECAUSE THE FAILURE MODES ARE DIFFERENT
@@ -1225,7 +1272,7 @@ CON ' ---- Harness continuity: the verdicts, the pin span, and the negative cont
     ' P54 is chosen, and every other candidate is excluded for a reason:
     '   P48..P51  ARE the landing pads.
     '   P58..P61  ARE the four real sources.
-    '   P62       is the DEBUG TX pin; P63 is DEBUG RX and is NEVER configured.
+    '   P62       is the DEBUG TX pin; P63 is the -D NEIGHBOUR_56 SCK monitor lane.
     '   P55, P57  The retired one-wire rig jumpered P61 to P55 and then to P57. Either
     '             jumper may still be physically fitted, and driving a pin that is
     '             strapped to P61 would drive SCK -- whose mirror P51 would then follow,
@@ -1239,6 +1286,49 @@ CON ' ---- Harness continuity: the verdicts, the pin span, and the negative cont
     ' capacitive coupling is the least likely thing to be misread as a follow. It is inside
     ' the 8-pin capture window P48..P55, which costs nothing here: this arm takes no capture.
     CONTROL_PIN    = 54
+
+    ' *** THE MONITOR-PIN CHECK: P56, P57 AND P63, PAD AND ROUTED. *** The same arm, after the
+    ' stub tests, drives each bus pin high then low again and reads each monitor three ways:
+    ' its own pad under a weak pull UP, its own pad under a weak pull DOWN, and its routed
+    ' input as -D NEIGHBOUR_56 configures it. A floating pad proves nothing; a pad held by a
+    ' weak pull follows a bus pin only if something stronger joins them -- a strap.
+    '
+    ' *** A P2 "PULL" IS A WEAK DRIVE, AND IT NEEDS DIR HIGH. *** P2KB
+    ' p2kbArchPinDriveConfiguration: %M..M selects DRIVE STRENGTH and the P2 has no bias
+    ' resistor; "with DIR = 0 the pin floats and the drive is inactive". So the weak pull up is
+    ' HHH = 15 kOhm with LLL = FLOAT, DIR 1, OUT 1, and the weak pull down is HHH = FLOAT with
+    ' LLL = 15 kOhm, DIR 1, OUT 0. The opposite side is FLOAT rather than the FAST default, so
+    ' the only drive the pin can ever present is the 15 kOhm one. Smart mode off (%SSSSS 0, so
+    ' DIR enables output) and %AAAA 0, so IN is the pin's own pad.
+    MC_WEAK_UP     = P_HIGH_15K | P_LOW_FLOAT   ' $1700: 15 kOhm high side, low side floats
+    MC_WEAK_DOWN   = P_HIGH_FLOAT | P_LOW_15K   ' $3A00: high side floats, 15 kOhm low side
+    ' Settle after every change of pull or bus level: a 15 kOhm drive into pin and wire
+    ' capacitance (the P2KB idiom for a weak drive waits 1 ms before reading).
+    MC_SETTLE_MS   = 1
+    MC_PULL_UP     = 0                          ' the three readings, in the order taken
+    MC_PULL_DOWN   = 1
+    MC_ROUTED      = 2
+    MC_MODES       = 3
+    MC_MONITORS    = 3                          ' 0 = P56, 1 = P57, 2 = P63
+    MC_BUS         = 4                          ' bus columns: 0 P58, 1 P59, 2 P61, 3 P60 (CS last)
+    MC_ALL         = $F
+    ' monitorVerdict() result: 0 is PASS; any set bit is a finding.
+    MCV_STRAP      = $0F                        ' bit s: the pad follows bus column s -- strapped
+    MCV_UP_HELD    = $10                        ' pad does not follow its pull UP (no strap explains it)
+    MCV_DN_HELD    = $20                        ' pad does not follow its pull DOWN
+    MCV_RT_DEAD    = $40                        ' routed input does not follow its own source
+    MCV_RT_SHIFT   = 8                          ' bits 8..11: routed input also moves with column s
+    ' *** P63 HAS ITS OWN PAD RULE. *** On the Edge module P63 is the programming link's PC->P2
+    ' line -- the ROM loader receives downloads on it -- and DEBUG_PIN_RX moves only the
+    ' debugger's receive pin, so the link may drive P63's pad and it idles HIGH. A pad held HIGH
+    ' against the pull DOWN is therefore EXPECTED there and is reported, not failed:
+    ' MCV_LINK_HIGH replaces MCV_DN_HELD for P63. P63 still fails on a strap, or on reading LOW
+    ' under its pull UP (MCV_UP_HELD), which would also break downloads.
+    MCV_LINK_HIGH  = $80                        ' informational: P63 pad held HIGH, as the link holds it
+    MCV_FAILS      = MCV_STRAP | MCV_UP_HELD | MCV_DN_HELD | MCV_RT_DEAD | ($F << MCV_RT_SHIFT)
+    MC_LINK_MON    = 2                          ' monitor index of P63, the pin with the link rule
+    MC_VEC_LONGS   = 9                          ' longs per self-test vector
+    MC_LINE_MAX    = 480                        ' report line buffer: the longest FAIL line fits
 
 CON ' ---- Streamer capture configuration ----
 
@@ -1287,13 +1377,17 @@ CON ' ---- Streamer capture configuration ----
     ' Gate G4. A channel map that has never failed is not yet known to be CAPABLE of
     ' failing. Base 40 is 8-ALIGNED (group %101 -> P40..P47) on purpose: an unaligned base
     ' would be silently realigned by the hardware and the diagnosis would be muddied by the
-    ' realignment instead of showing the wrong window. Nothing of ours lives at P40..P47.
+    ' realignment instead of showing the wrong window. No SD signal and no monitor lane lives at
+    ' P40..P47 on either layout; P44 is the debugger's receive pin (DEBUG_PIN_RX below) and P47
+    ' is the landed-pad arms' observer control, and neither carries an SD lane. The triggers
+    ' still poll the real LANE_* pins, so the window opens on real traffic and misses it.
     CAP_BASE   = 40
 #else
     ' NOT PAD_MISO. The base must be a multiple of 8 (it lives in D[22:20] as a group
     ' number); at offset -8 PAD_MISO is 50, and a base of 50 would silently select a
-    ' different streamer MODE rather than a different pin.
-    CAP_BASE   = 48
+    ' different streamer MODE rather than a different pin. The neighbour layout's base 56
+    ' selects group %111, whose low eight pins are P56..P63.
+    CAP_BASE   = CH_BASE
 #endif
 
     ' *** DEPTH IS THE LEVER, NOT RATE. *** The instrument already runs SETXFRQ $8000_0000 =
@@ -1318,27 +1412,46 @@ CON ' ---- Streamer capture configuration ----
     ' G1's rise count, the depth-shortfall refusal in reportReduction(), the chain-boundary
     ' count G6 walks, and the ARM_AT_BURST offset are all stated against 229_376 samples.
     ' Changing it is a MEASURED change with its own before-and-after, not a constant edit.
-' *** DEBUG_COGS: WHICH COGS MAY PRODUCE DEBUG OUTPUT AT RUNTIME. ***
+' *** THE CAPTURE COG HAS ONE FIXED ID. *** captureCog() is launched per capture, and per
+' reducer self-test, on cog 7 and no other, and only after COGCHK(CAPTURE_COG) reads 0:
+' COGSPIN on a fixed id STOPS a cog already running there (P2KB p2kbSpin2Cogspin), so the
+' check is what keeps this file from taking a cog it does not own. See launchCaptureCog().
+    CAPTURE_COG    = 7
+
+' *** DEBUG_COGS: THE PER-COG DEBUG INTERRUPT ENABLE. ***
 ' p2kbSpin2SpecialConfigurationSymbols: an 8-bit mask, bit N = cog N, DEFAULT %1111_1111.
-' "If a cog's bit is clear, debug() statements running on that cog will NOT produce output,
-' even if the code was compiled", and it is listed as "useful for reducing debug overhead in
-' multi-cog applications". It is a RUNTIME control and is independent of DEBUG_MASK, which is
-' compile-time.
+' It is NOT only an output filter: an enabled cog takes the P2's highest-priority interrupt at
+' every COGINIT exercised upon it, whether or not it ever prints, and p2kbArchPinCapture
+' (measurement_hygiene) records streamer captures confounded by that interrupt. It is a
+' RUNTIME control and is independent of DEBUG_MASK, which is compile-time.
 '
-' *** UNLESS -D DEBUG_COGS_MAIN IS GIVEN, THE DEFAULT APPLIES: ALL EIGHT COGS. *** This
-' vehicle runs three at once -- the main cog emitting the export, the
-' driver's worker cog (deliberately left alive, because sd.stop() was measured to kill the
-' debug channel), and the capture cog while a capture is in flight. Only the main cog ever
-' emits.
+' *** THE CAPTURE COG IS NEVER IN THE MASK. *** It prints nothing -- reporting is cog 0's job
+' after WAITXFI -- so clearing its bit removes the interrupt and costs no output.
 '
-' *** THIS IS AN ARM, NOT A FIX, AND IT IS ONE CONSTANT. *** If the truncation rate moves
-' between the default and cog 0 alone, other cogs' debug capability is implicated and the
-' measurement cost was a rebuild. If it does not move, that is a refutation worth having and
-' it removes a candidate rather than leaving it open. *** The comparison is only meaningful
-' against runs of the SAME binary otherwise, so change nothing else in the same comparison.
+' *** -D DEBUG_COGS_MAIN NARROWS IT TO COG 0. *** This vehicle runs three cogs at once -- the
+' main cog emitting the export, the driver's worker cog (deliberately left alive, because
+' sd.stop() was measured to kill the debug channel), and the capture cog while a capture is in
+' flight. Only the main cog ever emits. Without the flag every cog but the capture cog keeps
+' its bit, so the worker's interrupt is the one variable DEBUG_COGS_MAIN changes. *** The
+' comparison is only meaningful against runs of the SAME binary otherwise, so change nothing
+' else in the same comparison.
 #ifdef DEBUG_COGS_MAIN
     DEBUG_COGS     = %0000_0001                 ' cog 0 only -- the only cog that emits
+#else
+    DEBUG_COGS     = %1111_1111 & !(1 << CAPTURE_COG)   ' every cog but the capture cog
 #endif
+
+' *** DEBUG_PIN_RX: THE DEBUGGER'S RECEIVE PIN LEAVES P63. ***
+' P2KB p2kbSpin2SpecialConfigurationSymbols: DEBUG_PIN_RX "sets the DEBUG serial input pin for
+' PC interaction", default 63. The debugger also uses that pin as its CLOCK-FREQUENCY
+' REPOSITORY for the whole run: at start-up it sets it to long-repository mode holding clkfreq,
+' at every debug interrupt it reads the frequency back to set the baud, switches the pin to an
+' async receiver, and restores the repository when done (Spin2_debugger.spin2, the _rxpin_
+' long). A monitor on that pin destroys the stored frequency and every later message leaves at
+' a wrong baud. Moved to P44, the repository leaves P63, and P63 belongs to the capture cog
+' alone as SCK's monitor. *** P44 MUST BE FREE on any board this vehicle runs on; *** nothing
+' in this file configures or drives it. The transmit pin stays at its default, P62.
+    DEBUG_PIN_RX   = 44
 
     CAP_XFRQ       = $8000_0000                 ' 1 sample per sysclk (p2kbArchNcoTiming)
     CAP_BUF_BYTES  = 229_376                    ' 224 KB, 8-pin: 229_376 samples
@@ -2067,6 +2180,32 @@ DAT ' ---- capture target and the state shared with the capture cog ----
     ctFirst     LONG    0                       ' first verdict any vector produced (V_UNSET = none yet)
     ctVaried    LONG    0                       ' TRUE once a LATER vector produced a different one
 
+#ifdef HARNESS_CONTINUITY
+    ' The monitor-pin check's readings. Index [mode * MC_MONITORS + monitor]; bit s is bus
+    ' column s (0 P58, 1 P59, 2 P61, 3 P60), taken with that bus pin driven HIGH (mcHi) and
+    ' LOW (mcLo). Stored, then reported, so no debug() sits between a drive and its read.
+    mcHi        LONG    0[MC_MODES * MC_MONITORS]
+    mcLo        LONG    0[MC_MODES * MC_MONITORS]
+    ' One report line, assembled in hub and emitted through one debug() site -- the same
+    ' budget idiom the .cap export uses. A table this wide as debug() arguments would cost
+    ' hundreds of bytes of the format-string budget.
+    mcLine      BYTE    0[MC_LINE_MAX]
+    mcLen       LONG    0
+    ' The evaluator's hand-built vectors: srcIdx, linkRule, upHi, upLo, dnHi, dnLo, rtHi, rtLo,
+    ' want. The first six are the strict P56/P57 rule, built for P57 (route column 0, P58); the
+    ' last three are P63's link rule (route column 2, P61).
+    mcVec       LONG    0, FALSE, %1111, %1111, %0000, %0000, %0001, %0000, 0                  ' clean
+                LONG    0, FALSE, %1111, %1011, %0100, %0000, %0001, %0000, %0100             ' strapped to P61
+                LONG    0, FALSE, %1111, %1111, %1111, %1111, %0001, %0000, MCV_DN_HELD        ' held high: FAIL
+                LONG    0, FALSE, %1111, %1111, %0000, %0000, %0000, %0000, MCV_RT_DEAD        ' route dead
+                LONG    0, FALSE, %1111, %1111, %0000, %0000, %0101, %0000, %0100 << MCV_RT_SHIFT  ' route also moves with P61
+                LONG    0, FALSE, %1111, %1111, %0000, %0000, %0010, %0000, MCV_RT_DEAD | (%0010 << MCV_RT_SHIFT)  ' wrong route
+                LONG    2, TRUE,  %1111, %1111, %1111, %1111, %0100, %0000, MCV_LINK_HIGH      ' P63 link-held: PASS
+                LONG    2, TRUE,  %1111, %1011, %1111, %1011, %0100, %0000, %0100 | MCV_LINK_HIGH  ' P63 link-held + strapped to P61
+                LONG    2, TRUE,  %0000, %0000, %0000, %0000, %0100, %0000, MCV_UP_HELD        ' P63 low under pull UP: FAIL
+    mcVecCount  LONG    9
+#endif
+
     ' Everything censusWalk() computes, published so seamCensus() reports it, the self-test
     ' asserts it, and neither has to re-walk the stream to get it.
     census      LONG    0[CEN_LONGS]
@@ -2135,25 +2274,16 @@ DAT ' ---- capture target and the state shared with the capture cog ----
     crc32Tab    LONG    0[256]                  ' byte-wide ISO-HDLC, reflected
 #endif
 
-#ifdef P62_PROBE
-    ' *** THE P62 PROBE'S TWO READINGS, TAKEN BEFORE THE ARM'S FIRST debug() CALL. ***
-    ' In hub rather than in locals because the measurement and the report are DIFFERENT
-    ' METHODS on purpose: p62ProbeSilent() has to be auditable at a glance as containing no
-    ' debug() call at all, and a method that both measures and prints can never be read that
-    ' way. Passing the values through hub is what buys that separation.
-    p62ObsCount LONG    0
-    p62CtlCount LONG    0
-#endif
-
 
 PUB go() | status, halfPeriod, sckRises, capOk, spiHz
 '' Run whichever arm this build selected: the no-card continuity arm, the G9 counter arm, the
-'' P62 probe, or the default capture of one driver transaction followed by reduction, seam
-'' census, protocol decode and the gate summary.
+'' certification limb, or a capture of one driver transaction -- landed-pad or neighbour --
+'' followed by reduction, seam census, protocol decode and the gate summary. Every arm is
+'' dispatched after declareBuild() and gateInit().
 ''
-'' *** ONE ARM DOES NOT START WHERE THE OTHERS DO. *** -D P62_PROBE takes its measurement
-'' BEFORE the banner, because its whole content is that nothing printed first. Every other
-'' arm is dispatched after declareBuild() and gateInit() in the ordinary way.
+'' *** THE CARD PATH IS COMPILED ONLY UNDER MOUNT_PATH. *** The three arms that open no card
+'' return before it, and in their builds it does not exist at all, so -D HARNESS_CONTINUITY's
+'' binary holds no call that could start the driver's worker cog.
 ''
 ' @local status - Outcome of the captured readSectorRaw() / writeSectorRaw() call
 ' @local halfPeriod - SPI half-period (hp) the driver negotiated, read back from it
@@ -2166,22 +2296,13 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
 ' @local spiHz - Frequency setSPISpeed() landed on, on an -D FSPI_* arm
 
     waitms(50)
-#ifdef P62_PROBE
-    ' *** THE SEQUENCING IS THE ENTIRE EXPERIMENT, AND THIS CALL SITE IS THE SEQUENCING. ***
-    ' Every other arm prints a banner here. This one CANNOT, and the reason is the finding it
-    ' is chasing: every debug() call reconfigures P62 as the DEBUG serial transmitter, which
-    ' destroys the counter before RDPIN can read it. So the silent
-    ' phase runs FIRST -- ahead of the banner, declareBuild() and gateInit(), ahead of
-    ' anything at all that prints -- and both counts are already in hub before the first
-    ' character leaves the chip. *** MOVING THIS CALL BELOW ANY debug() UN-TESTS THE ARM
-    ' WITHOUT CHANGING ONE LINE INSIDE IT, and the transcript would look exactly the same.
-    ' The waitms(50) above stays ahead of it deliberately: it prints nothing, and it lets any
-    ' load-time serial traffic drain before the counter takes the pin.
-    p62ProbeSilent()
-#endif
     debug(" ")
     debug(zstr_(@pz000))
+#ifdef NEIGHBOUR_56
+    debug("  SD_bus_capture -- NEAREST-NEIGHBOUR bus capture, base ", udec_(CAP_BASE))
+#else
     debug("  SD_bus_capture -- FOUR-MIRROR bus capture, base ", udec_(CAP_BASE))
+#endif
     debug(zstr_(@pz001))
     declareBuild()
     gateInit()
@@ -2200,18 +2321,12 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
         debug(zstr_(@pz002))
         finish()
         return
+    if not monitorSelfTest()
+        debug(zstr_(@pz002))
+        finish()
+        return
     harnessContinuity()
-    reportGateSummary()
-    finish()
-    return
-#endif
-
-#ifdef P62_PROBE
-    ' *** PROTECTED ARM -- DO NOT STRIP. ***
-    ' The measurement is ALREADY TAKEN -- p62ProbeSilent() ran above the banner, which is the
-    ' whole arm. Nothing below measures anything; it reports two longs out of hub and rules on
-    ' them against verdicts registered in the header before the arm was written.
-    reportP62Probe()
+    monitorContinuity()
     reportGateSummary()
     finish()
     return
@@ -2276,6 +2391,7 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     return
 #endif
 
+#ifdef MOUNT_PATH
     ' *** THE ANALYSIS PROVES ITSELF BEFORE IT MEASURES ANYTHING. ***
     ' PROTECTED: this is the only thing standing between the new PASM reducer and a
     ' confident number that was never computed. It runs before the card is touched.
@@ -2564,6 +2680,7 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     exportCapture(@capBuf, capSamples(), halfPeriod, sd.getSPIFrequency())
 #endif
     finish()
+#endif
 
 
 PRI mark(stage)
@@ -2597,9 +2714,15 @@ PRI declareBuild()
 ' unchanged.
 
     debug("  SYSCLK = ", udec_(CLKFREQ / 1_000_000), " MHz -- SELF-DECLARED here, never inferred from the build command")
+#ifdef NEIGHBOUR_56
+    debug("  monitors (cog ", udec_(CAPTURE_COG), "): P", udec_(MON_MOSI_PIN), "<-P", udec_(SD_MOSI), ...
+          " MOSI  P", udec_(MON_MISO_PIN), "<-P", udec_(SD_MISO), " MISO  P", udec_(MON_SCK_PIN), ...
+          "<-P", udec_(SD_SCK), " SCK;  CS read on P", udec_(SD_CS), ";  chanmap mask ", uhex_byte_(CH_MASK))
+#else
     debug("  harness: P", udec_(SD_MISO), "->P", udec_(PAD_MISO), "  P", udec_(SD_MOSI), ...
           "->P", udec_(PAD_MOSI), "  P", udec_(SD_CS), "->P", udec_(PAD_CS), ...
           "  P", udec_(SD_SCK), "->P", udec_(PAD_SCK), "   (offset -", udec_(MIRROR_OFFSET), ")")
+#endif
     debug("  capture base=", udec_(CAP_BASE), "  samples=", udec_(capSamples()), ...
           "  buffer=", udec_(CAP_BUF_BYTES), " bytes")
     debug("  mode word (no count) = ", uhex_long_(modeFor(CAP_BASE)), ...
@@ -2635,14 +2758,11 @@ PRI declareBuild()
     debug(zstr_(@pz019))
     debug("  This is the ONLY build that drives P", udec_(SD_MISO), " -- with the socket empty,")
     debug("  nothing else owns that net. Negative control on P", udec_(CONTROL_PIN), ".")
-#elseifdef P62_PROBE
-    ' *** pz022's "drives no bus pin" WOULD BE A FALSE CUSTODY CLAIM ON THIS ARM. *** It
-    ' drives P61 and it holds P60 high, and a transcript that says otherwise is worse than one
-    ' that says nothing -- the custody statement is the thing a reader trusts when deciding
-    ' what a run could possibly have disturbed.
+#elseifdef NEIGHBOUR_56
+    ' pz022 says the instrument configures no capture pin, and on this arm the capture cog
+    ' configures three. The custody statement is the sentence a reader trusts when deciding
+    ' what a run could possibly have disturbed, so this arm states its own.
     debug(zstr_(@pz192))
-    debug("  observer P", udec_(P62_OBSERVER), " watches P", udec_(SD_SCK), " at rel -1;", ...
-          " control P", udec_(P62_CTL_OBS), " watches P", udec_(P62_CTL_SRC), " at rel -1.")
 #elseifdef CERT_EXPORT
     ' pz022's custody sentence is about a CAPTURE that observes a bus. This arm observes
     ' nothing at all -- it opens no card, arms no streamer and reads no pin -- and a custody
@@ -2974,8 +3094,325 @@ PRI verdictName(verdict) : pName
         other     : pName := @vdUnset
 
 
+PRI monitorContinuity() : allOk | mode, mon, slot
+' *** THE MONITOR-PIN CHECK, NO CARD SEATED. *** The -D NEIGHBOUR_56 capture cog owns three
+' monitor pins, P56, P57 and P63. This shows, electrically and without asking, whether
+' anything is strapped to them and whether each one's routed input follows its own bus pin
+' and nothing else. Same protocol as the stub tests: ONE bus pin driven at a time, HIGH then
+' LOW, CS held HIGH through every test but its own and tested LAST.
+'
+' Three passes, one per reading of the monitors (see the MC_* constants for why a pull here is
+' a weak DRIVE with DIR high, per P2KB p2kbArchPinDriveConfiguration):
+'   MC_PULL_UP    own pad, %AAAA 0, 15 kOhm up   -- must read 1 whatever the bus does
+'   MC_PULL_DOWN  own pad, %AAAA 0, 15 kOhm down -- must read 0 whatever the bus does
+'   MC_ROUTED     %AAAA as NEIGHBOUR_56 sets it, DIR low -- must follow its own bus pin only
+' A pad that follows a bus pin AGAINST its pull is joined to it by something stronger than
+' 15 kOhm, and is reported as strapped.
+'
+' This arm is cog 0 alone: it opens no card (no MOUNT_PATH) and launches no capture cog, so the
+' only pins it configures or drives are P54, P56, P57, P63 and the bus pins P58..P61. Every
+' one of them is returned to WRPIN 0 and DIR low (pinclear) before the report.
+'
+' @returns allOk - TRUE when all three monitors meet the pass condition
+
+    debug(" ")
+    debug(zstr_(@pz220))
+
+    pinh(SD_CS)
+    repeat mode from MC_PULL_UP to MC_ROUTED
+        mcConfigure(mode)
+        repeat mon from 0 to MC_MONITORS - 1
+            slot := mode * MC_MONITORS + mon
+            mcHi[slot] := 0
+            mcLo[slot] := 0
+        ' Every pin is named as a constant at its call, so each drive is auditable here and
+        ' resolvable by a static check. CS is the last column.
+        mcStep(mode, 0, SD_MISO)
+        mcStep(mode, 1, SD_MOSI)
+        mcStep(mode, 2, SD_SCK)
+        mcStep(mode, 3, SD_CS)
+        pinh(SD_CS)                             '  CS back HIGH for the next pass
+
+    ' Every pin this arm touched goes back to WRPIN 0 and DIR low.
+    pinclear(MON_MOSI_PIN ADDPINS 1)            '  P56, P57
+    pinclear(MON_SCK_PIN)                       '  P63
+    pinclear(SD_MISO ADDPINS BUS_SPAN)          '  P58..P61
+    pinclear(CONTROL_PIN)                       '  P54, driven by the stub tests
+
+    allOk := TRUE
+    repeat mon from 0 to MC_MONITORS - 1
+        if not mcReport(mon)
+            allOk := FALSE
+    if allOk
+        debug(zstr_(@pz221))
+    else
+        debug(zstr_(@pz222))
+    debug(" ")
+
+
+PRI mcStep(mode, sIdx, src) | hiRd, loRd, mon, slot
+' Drive one bus pin HIGH then LOW, read all three monitors at each level, and file the two
+' readings under bus column sIdx. The source is released afterwards; CS, the last column, is
+' put back HIGH by the caller.
+'
+' @param mode - The reading the monitors are in (MC_PULL_UP / MC_PULL_DOWN / MC_ROUTED)
+' @param sIdx - Bus column, 0..3
+' @param src - The bus pin to drive
+
+    pinh(src)
+    waitms(MC_SETTLE_MS)
+    hiRd := mcRead()
+    pinl(src)
+    waitms(MC_SETTLE_MS)
+    loRd := mcRead()
+    pinf(src)                                   '  released before the next pin is driven
+    repeat mon from 0 to MC_MONITORS - 1
+        slot := mode * MC_MONITORS + mon
+        mcHi[slot] |= ((hiRd >> mon) & 1) << sIdx
+        mcLo[slot] |= ((loRd >> mon) & 1) << sIdx
+
+
+PRI mcConfigure(mode)
+' Put all three monitors into one of the three readings, then let them settle.
+'
+' @param mode - MC_PULL_UP, MC_PULL_DOWN or MC_ROUTED
+
+    mcSetMonitor(MON_MOSI_PIN, mode, MON_ROUTE_MOSI)
+    mcSetMonitor(MON_MISO_PIN, mode, MON_ROUTE_MISO)
+    mcSetMonitor(MON_SCK_PIN, mode, MON_ROUTE_SCK)
+    waitms(MC_SETTLE_MS)
+
+
+PRI mcSetMonitor(pin, mode, route)
+' One monitor into one reading, configured from reset.
+'
+' @param pin - P56, P57 or P63
+' @param mode - MC_PULL_UP, MC_PULL_DOWN or MC_ROUTED
+' @param route - The WRPIN word -D NEIGHBOUR_56 gives this pin
+
+    pinclear(pin)                               '  WRPIN 0, DIR low: configure from reset
+    case mode
+        MC_PULL_UP:
+            WRPIN(pin, MC_WEAK_UP)
+            pinh(pin)                           '  DIR 1, OUT 1: the 15 kOhm high side
+        MC_PULL_DOWN:
+            WRPIN(pin, MC_WEAK_DOWN)
+            pinl(pin)                           '  DIR 1, OUT 0: the 15 kOhm low side
+        other:
+            WRPIN(pin, route)                   '  routed, DIR stays low
+
+
+PRI mcRead() : bits
+' The three monitors' IN, as bits 0 = P56, 1 = P57, 2 = P63.
+
+    bits := pinread(MON_MOSI_PIN ADDPINS 1)     '  bit 0 P56, bit 1 P57, sampled together
+    bits |= pinread(MON_SCK_PIN) << 2
+
+
+PRI mcBusPin(sIdx) : pin
+' Bus column to pin. CS is the LAST column, so its own low excursion comes after every other.
+
+    case sIdx
+        0    : pin := SD_MISO
+        1    : pin := SD_MOSI
+        2    : pin := SD_SCK
+        other: pin := SD_CS
+
+
+PRI mcMonPin(mon) : pin
+' Monitor index to pin.
+
+    case mon
+        0    : pin := MON_MOSI_PIN
+        1    : pin := MON_MISO_PIN
+        other: pin := MON_SCK_PIN
+
+
+PRI mcSrcIdx(mon) : sIdx
+' The bus column this monitor's route selects: P56 <- P59, P57 <- P58, P63 <- P61.
+
+    case mon
+        0    : sIdx := 1
+        1    : sIdx := 0
+        other: sIdx := 2
+
+
+PRI monitorVerdict(srcIdx, linkRule, upHi, upLo, dnHi, dnLo, rtHi, rtLo) : code | strap, srcBit
+' *** A PURE FUNCTION. IT TOUCHES NO PIN. *** monitorSelfTest() feeds it hand-built vectors
+' before any pin is driven, the discipline continuityVerdict() already follows.
+'
+' Each mask argument is four bits (bit s = bus column s). The monitor PASSES when
+' (code & MCV_FAILS) == 0. Bits:
+'   MCV_STRAP bits  the pad followed column s (1 with it HIGH, 0 with it LOW) under either pull
+'   MCV_UP_HELD     some column not explained by a strap did not read 1/1 under the pull up
+'   MCV_DN_HELD     some column not explained by a strap did not read 0/0 under the pull down
+'                   (strict rule: P56, P57)
+'   MCV_LINK_HIGH   the same reading under the LINK rule (P63) -- the programming link holds
+'                   the pad HIGH. Informational: not in MCV_FAILS.
+'   MCV_RT_DEAD     the routed input did not follow its own source column
+'   bits 8..11      columns OTHER than the source whose drive moved the routed input
+'
+' @param srcIdx - Bus column the monitor's route selects
+' @param linkRule - TRUE for P63, whose pad the programming link may hold HIGH
+
+    strap  := ((upHi & !upLo) | (dnHi & !dnLo)) & MC_ALL
+    code   := strap
+    if (!(upHi & upLo)) & MC_ALL & !strap
+        code |= MCV_UP_HELD
+    if (dnHi | dnLo) & MC_ALL & !strap
+        if linkRule
+            code |= MCV_LINK_HIGH
+        else
+            code |= MCV_DN_HELD
+    srcBit := 1 << srcIdx
+    if (rtHi & !rtLo & srcBit) == 0
+        code |= MCV_RT_DEAD
+    code |= ((rtHi ^ rtLo) & MC_ALL & !srcBit) << MCV_RT_SHIFT
+
+
+PRI monitorSelfTest() : ok | idx, base, got, want
+' Nine hand-built vectors through the real evaluator, each with a different expected answer.
+' Strict rule: clean, strapped to P61, held high against the pull down, route dead, route also
+' moving with P61, wrong route. P63's link rule: held HIGH by the link (a PASS), held HIGH and
+' strapped to P61 (a strap), and LOW under the pull up (a FAIL). An evaluator answering a
+' constant fails eight of them.
+
+    ok := TRUE
+    repeat idx from 0 to mcVecCount - 1
+        base := idx * MC_VEC_LONGS
+        got  := monitorVerdict(mcVec[base], mcVec[base + 1], mcVec[base + 2], mcVec[base + 3], ...
+                               mcVec[base + 4], mcVec[base + 5], mcVec[base + 6], mcVec[base + 7])
+        want := mcVec[base + 8]
+        if got <> want
+            ok := FALSE
+            debug("    *** FAIL: monitor evaluator vector ", udec_(idx), " gave ", uhex_word_(got), ...
+                  ", expected ", uhex_word_(want), " ***")
+    if ok
+        debug("    monitor evaluator self-test: ", udec_(mcVecCount), " of ", udec_(mcVecCount), ...
+              " vectors give their distinct expected verdicts")
+
+
+PRI mcReport(mon) : pass | code, pin, sIdx, mode, slot
+' Print one monitor's truth table on one line, then its verdict line.
+'
+' Table entries are "<bus pin> <level with it HIGH>/<level with it LOW>", one per bus column,
+' for the pad under each pull and for the routed input.
+'
+' @returns pass - TRUE if the monitor meets the pass condition
+
+    pin := mcMonPin(mon)
+    mcLen := 0
+    mcPutStr(@mcTxtIndent)
+    mcPutPin(pin)
+    repeat mode from MC_PULL_UP to MC_ROUTED
+        case mode
+            MC_PULL_UP  : mcPutStr(@mcTxtUp)
+            MC_PULL_DOWN: mcPutStr(@mcTxtDown)
+            other       :
+                mcPutStr(@mcTxtRouted)
+                mcPutPin(mcBusPin(mcSrcIdx(mon)))
+                mcPutStr(@mcTxtClose)
+        slot := mode * MC_MONITORS + mon
+        repeat sIdx from 0 to MC_BUS - 1
+            mcPutChar(" ")
+            mcPutPin(mcBusPin(sIdx))
+            mcPutChar(" ")
+            mcPutChar("0" + ((mcHi[slot] >> sIdx) & 1))
+            mcPutChar("/")
+            mcPutChar("0" + ((mcLo[slot] >> sIdx) & 1))
+    mcEmit()
+
+    code := monitorVerdict(mcSrcIdx(mon), mon == MC_LINK_MON, mcHi[MC_PULL_UP * MC_MONITORS + mon], ...
+                           mcLo[MC_PULL_UP * MC_MONITORS + mon], ...
+                           mcHi[MC_PULL_DOWN * MC_MONITORS + mon], ...
+                           mcLo[MC_PULL_DOWN * MC_MONITORS + mon], ...
+                           mcHi[MC_ROUTED * MC_MONITORS + mon], ...
+                           mcLo[MC_ROUTED * MC_MONITORS + mon])
+    pass := (code & MCV_FAILS) == 0
+
+    mcLen := 0
+    mcPutStr(@mcTxtIndent)
+    if pass
+        mcPutPin(pin)
+        mcPutStr(@mcTxtPass1)
+        mcPutPin(mcBusPin(mcSrcIdx(mon)))
+        if mon <> MC_LINK_MON
+            mcPutStr(@mcTxtPass2)
+        elseif code & MCV_LINK_HIGH
+            mcPutStr(@mcTxtLinkHeld)
+        else
+            mcPutStr(@mcTxtLinkIdle)
+    else
+        mcPutStr(@mcTxtFail)
+        ' A strap is the most actionable finding, so it is named first, once per bus pin.
+        repeat sIdx from 0 to MC_BUS - 1
+            if (code >> sIdx) & 1
+                mcPutPin(pin)
+                mcPutStr(@mcTxtPadFollows)
+                mcPutPin(mcBusPin(sIdx))
+                mcPutStr(@mcTxtStrapped)
+        ' "Held" is reported only when no strap explains the pad: a pad strapped to CS reads
+        ' HIGH through the other columns, because CS is held HIGH while they are tested.
+        if (code & MCV_STRAP) == 0
+            if code & MCV_UP_HELD
+                mcPutPin(pin)
+                mcPutStr(@mcTxtHeldUp)
+            if code & MCV_DN_HELD
+                mcPutPin(pin)
+                mcPutStr(@mcTxtHeldDown)
+        if code & MCV_RT_DEAD
+            mcPutPin(pin)
+            mcPutStr(@mcTxtRtDead)
+            mcPutPin(mcBusPin(mcSrcIdx(mon)))
+            mcPutStr(@mcTxtSemi)
+        repeat sIdx from 0 to MC_BUS - 1
+            if (code >> (MCV_RT_SHIFT + sIdx)) & 1
+                mcPutPin(pin)
+                mcPutStr(@mcTxtRtAlso)
+                mcPutPin(mcBusPin(sIdx))
+                mcPutStr(@mcTxtSemi)
+    mcEmit()
+
+
+PRI mcPutChar(chVal)
+' Append one character to the report line, refusing to run past the buffer.
+
+    if mcLen < MC_LINE_MAX - 1
+        mcLine[mcLen++] := chVal
+
+
+PRI mcPutStr(pStr) | idx
+' Append a zero-terminated string.
+
+    idx := 0
+    repeat while byte[pStr][idx]
+        mcPutChar(byte[pStr][idx++])
+
+
+PRI mcPutPin(pin)
+' Append "P<n>".
+
+    mcPutChar("P")
+    if pin >= 10
+        mcPutChar("0" + pin / 10)
+    mcPutChar("0" + pin // 10)
+
+
+PRI mcEmit()
+' Terminate and print the report line through the one debug() site.
+
+    mcLine[mcLen] := 0
+    debug(zstr_(@mcLine))
+
+
 #endif
 
+
+' -------------------------------------------------------------------------------------------
+' Card-path helpers -- compiled only under MOUNT_PATH, because only go()'s card path calls
+' them. A no-card build therefore carries no driver call at all.
+' -------------------------------------------------------------------------------------------
+#ifdef MOUNT_PATH
 
 PRI warmUpRead()
 ' Discard one read so the measured transaction is not the first after init.
@@ -3061,6 +3498,8 @@ PRI writeAlternating() : ok
         debug("  *** $AA x 512 WRITTEN to LBA ", udec_(PROBE_SECTOR), " ***")
 #endif
 
+#endif
+
 
 ' -------------------------------------------------------------------------------------------
 ' Capture -- one dedicated cog, one chained streamer command, one PASM reduction
@@ -3094,12 +3533,36 @@ PRI armCapture(nSamples)
         debug("  *** FATAL: computed sample count is ", udec_(nSamples), ". Refusing to arm. ***")
         return
 
-    fillCapStack()
-    capCog := COGSPIN(NEWCOG, captureCog(@capBuf, nSamples, @capEvents, @capCtl), @capStack) + 1
-    if capCog == 0
-        debug(zstr_(@pz050))
+    if not launchCaptureCog(nSamples)
         return
     waitms(2)                                   '  let it reach the trigger poll
+
+
+PRI launchCaptureCog(nSamples) : ok
+' Start captureCog() on CAPTURE_COG, and only if that cog is free. The ONE launch site: both
+' the capture (armCapture) and the reducer self-test (reduceSynthetic) come through here, so
+' the id, the guard and the stack fill cannot differ between them.
+'
+' *** COGCHK FIRST, BECAUSE COGSPIN ON A FIXED ID IS NOT A REQUEST. *** COGSPIN(n, ...) with
+' n in 0..7 starts cog n and STOPS it first if it is running (P2KB p2kbSpin2Cogspin), and
+' COGCHK(n) reads 0 only when cog n is stopped (p2kbSpin2Cogchk). Launching without the check
+' could silently take the cog from whatever owns it -- the driver's worker, if it ever landed
+' there -- which is a second owner for that cog's pins.
+'
+' *** THE FILL IS PER LAUNCH, NOT PER RUN. *** fillCapStack() lays the watermark baseline down
+' before EVERY launch; see its own header.
+'
+' @param nSamples - Samples the capture cog is to take, or reduce on the self-test path
+' @returns ok - TRUE if the cog was started; FALSE (and capCog left 0) if it was refused
+
+    capCog := 0
+    if COGCHK(CAPTURE_COG)
+        debug("  *** CAPTURE COG REFUSED: COGCHK(", udec_(CAPTURE_COG), ") reads RUNNING. ***")
+        debug(zstr_(@pz050))
+        return FALSE
+    fillCapStack()
+    capCog := COGSPIN(CAPTURE_COG, captureCog(@capBuf, nSamples, @capEvents, @capCtl), @capStack) + 1
+    ok := capCog <> 0
 
 
 PRI triggerCapture()
@@ -3113,8 +3576,9 @@ PRI captureCog(pBuf, nSamples, pEvents, pCtl) | mode, chunkCnt, remaining, tmp, 
 ' Runs in its own cog. Everything after ORG is cogexec, so the FIFO is ours.
 '
 ' Sequence, and the ORDER IS CERTIFIED -- do not reorder it:
-'   trigger poll -> pre-arm WRFAST/SETXFRQ -> wait the Nth CS fall -> XINIT -> XCONT chain
-'   -> WAITXFI -> GETCT stamps -> event reduction -> done.
+'   [NEIGHBOUR_56: configure monitors] -> trigger poll -> pre-arm WRFAST/SETXFRQ -> wait the
+'   Nth CS fall -> XINIT -> XCONT chain -> WAITXFI -> GETCT stamps -> event reduction ->
+'   [NEIGHBOUR_56: reset monitors] -> done.
 '
 ' *** THE REDUCTION RUNS STRICTLY AFTER WAITXFI, SO IT CANNOT PERTURB THE CAPTURE. *** It
 ' also re-purposes the FIFO for reading, and RDFAST waits for the prior WRFAST to finish
@@ -3126,10 +3590,19 @@ PRI captureCog(pBuf, nSamples, pEvents, pCtl) | mode, chunkCnt, remaining, tmp, 
 ' the dozen a full arm-up would cost. TESTP is an ordinary pin read, not a FIFO instruction,
 ' so polling here is legal.
 '
-' *** THE TRIGGER PIN IS THE LANDING PAD, NOT THE BUS. *** P50 is a PLAIN pin with no smart
-' pin on it, so TESTP returns its LEVEL. TESTP on a pin running a smart pin returns the
-' SMART PIN'S IN FLAG instead -- the trap that made an earlier skip loop count per-byte
-' completion flags and hang on a threshold it could never reach.
+' *** THE TRIGGER PINS ARE THE LANE PINS, NEVER A BUS PIN RUNNING A SMART PIN. *** Every
+' TESTP below names a LANE_* pin: on the landed-pad layout a landing pad, a PLAIN pin; on the
+' neighbour layout a monitor with smart mode off, or CS on P60, which the driver drives as
+' plain GPIO. Each one's IN is a LEVEL. TESTP on a pin running a smart pin returns the SMART
+' PIN'S IN FLAG instead -- the trap that made an earlier skip loop count per-byte completion
+' flags and hang on a threshold it could never reach.
+'
+' *** -D NEIGHBOUR_56: THIS COG OWNS THE THREE MONITOR PINS. *** It configures them before the
+' trigger poll -- smart mode off, %AAAA routed from the bus pin, DIR low -- and resets them to
+' the default (WRPIN #0) as its last act, so no other cog ever configures them and none is left
+' configured after a completed capture. The reducer self-test path skips the configuration.
+' DIRL clears only THIS cog's DIR bit; DIR is ORed across cogs, and nothing else in this
+' vehicle raises DIR on P56, P57 or P63 in this build.
 
     ORG
               MOV       addrTmp, pCtl
@@ -3140,6 +3613,18 @@ PRI captureCog(pBuf, nSamples, pEvents, pCtl) | mode, chunkCnt, remaining, tmp, 
               MOV       addrTmp, pCtl
               ADD       addrTmp, #CTLB_MODE
               RDLONG    mode, addrTmp           '  mode word WITHOUT the count field
+
+#ifdef NEIGHBOUR_56
+              '  Configure while DIR is low (p2kbPasm2Wrpin, critical_requirement); the monitors
+              '  are inputs and stay that way -- raising DIR would drive the net they watch
+              '  (p2kbArchPinCapture, dir_rule_does_not_apply_here).
+              DIRL      #MON_MOSI_PIN
+              DIRL      #MON_MISO_PIN
+              DIRL      #MON_SCK_PIN
+              WRPIN     ##MON_ROUTE_MOSI, #MON_MOSI_PIN  '  P56: smart off, A <- P59 MOSI
+              WRPIN     ##MON_ROUTE_MISO, #MON_MISO_PIN  '  P57: smart off, A <- P58 MISO
+              WRPIN     ##MON_ROUTE_SCK, #MON_SCK_PIN    '  P63: smart off, A <- P61 SCK
+#endif
 
 .poll         RDLONG    tmp, pCtl               '  CTL_TRIGGER is offset 0
               TJZ       tmp, #.poll
@@ -3203,9 +3688,9 @@ PRI captureCog(pBuf, nSamples, pEvents, pCtl) | mode, chunkCnt, remaining, tmp, 
               MOV       chunkCnt, #0                    '  last SCK level seen; chunk plan is unused here
               GETCT     busyRun
               ADD       busyRun, ##INIT_QUIET_SYSCLKS   '  deadline the quiet run must reach
-.icpoll       TESTP     #PAD_CS                  wc     '  C = pin level; CS must stay HIGH
+.icpoll       TESTP     #LANE_CS_PIN             wc     '  C = pin level; CS must stay HIGH
       if_nc   JMP       #.icover
-              TESTP     #PAD_SCK                 wc
+              TESTP     #LANE_SCK_PIN            wc
       if_nc   JMP       #.iclow
               GETCT     busyRun                         '  SCK high: the burst is alive, push the
               ADD       busyRun, ##INIT_QUIET_SYSCLKS   '  quiet deadline out again
@@ -3236,7 +3721,7 @@ PRI captureCog(pBuf, nSamples, pEvents, pCtl) | mode, chunkCnt, remaining, tmp, 
               SUB       prevState, csWait
               TJS       prevState, #.icrst
               JMP       #.noinit
-.icwatch      TESTP     #PAD_SCK                 wc     '  the first rise after the silence
+.icwatch      TESTP     #LANE_SCK_PIN            wc     '  the first rise after the silence
       if_c    JMP       #.icgo
               GETCT     prevState
               SUB       prevState, csWait
@@ -3261,7 +3746,7 @@ PRI captureCog(pBuf, nSamples, pEvents, pCtl) | mode, chunkCnt, remaining, tmp, 
               MOV       csIdx, #CS_ARM_NTH
               MOV       prevState, #1
               MOV       csWait, ##100_000_000   '  bounded spin, ~0.6 s at 350 MHz
-.cswait       TESTP     #PAD_CS                  wc  '  C = pin level; CS is active LOW
+.cswait       TESTP     #LANE_CS_PIN             wc  '  C = pin level; CS is active LOW
       if_nc   JMP       #.cslow
               MOV       prevState, #0           '  CS high: re-arm the fall detector
               JMP       #.csnext
@@ -3287,8 +3772,9 @@ PRI captureCog(pBuf, nSamples, pEvents, pCtl) | mode, chunkCnt, remaining, tmp, 
               '  cs_rise = None. Waiting the busy out here puts the window on the ONLY part of
               '  the transaction that carries the edges W13 asks for.
               '
-              '  This poll costs the bus NOTHING -- it is a separate cog reading a landing pad
-              '  with TESTP, which returns the pin LEVEL because the pads carry no smart pin.
+              '  This poll costs the bus NOTHING -- it is a separate cog reading the MISO lane
+              '  with TESTP, which returns a LEVEL because that lane is a plain landing pad or a
+              '  monitor with smart mode off.
               '
               '  FIRST find a LOW RUN long enough to be the busy hold (short runs of zero bits
               '  in ordinary traffic are rejected by BUSY_LOW_POLLS), THEN hold until it lifts.
@@ -3296,14 +3782,14 @@ PRI captureCog(pBuf, nSamples, pEvents, pCtl) | mode, chunkCnt, remaining, tmp, 
               '  than hanging the run.
               MOV       csWait, ##BUSY_ARM_SPIN
 .brnext       MOV       busyRun, ##BUSY_LOW_POLLS
-.brpoll       TESTP     #PAD_MISO                wc  '  C = pin level; busy is held LOW
+.brpoll       TESTP     #LANE_MISO_PIN           wc  '  C = pin level; busy is held LOW
       if_c    JMP       #.brhigh
               DJNZ      busyRun, #.brpoll        '  still low: keep counting this run
               JMP       #.brhold                 '  low long enough -- this IS the busy hold
 .brhigh       DJNZ      csWait, #.brnext         '  high: abandon the run, keep looking
               JMP       #.nobusy
 .brhold       MOV       csIdx, ##BUSY_ARM_SPIN   '  csIdx is free -- the CS arm finished with it
-.brrel        TESTP     #PAD_MISO                wc
+.brrel        TESTP     #LANE_MISO_PIN           wc
       if_c    JMP       #.brgo                   '  released: open the window HERE
               DJNZ      csIdx, #.brrel
 .nobusy       MOV       addrTmp, pCtl
@@ -3390,7 +3876,7 @@ PRI captureCog(pBuf, nSamples, pEvents, pCtl) | mode, chunkCnt, remaining, tmp, 
               MOV       evtPtr, pEvents
               MOV       prevState, ##$1FF       '  impossible nibble: forces an event at 0
 .redloop      RFBYTE    tmp
-              AND       tmp, #CH_MASK           '  P48/P49/P54/P55 undriven -- MASK THEM OUT
+              AND       tmp, #CH_MASK           '  bits that carry no SD lane -- MASK THEM OUT
               CMP       tmp, prevState           wz
       if_z    JMP       #.rednext
               MOV       prevState, tmp
@@ -3415,7 +3901,15 @@ PRI captureCog(pBuf, nSamples, pEvents, pCtl) | mode, chunkCnt, remaining, tmp, 
               WRLONG    tmp, addrTmp
               JMP       #.finish
 
-.finish       MOV       addrTmp, pCtl
+.finish
+#ifdef NEIGHBOUR_56
+              '  Release the monitors BEFORE reporting done, so the caller never sees a finished
+              '  capture with a monitor still routed. WRPIN #0 returns each to the default.
+              WRPIN     #0, #MON_MOSI_PIN
+              WRPIN     #0, #MON_MISO_PIN
+              WRPIN     #0, #MON_SCK_PIN
+#endif
+              MOV       addrTmp, pCtl
               ADD       addrTmp, #CTLB_DONE
               MOV       tmp, #1
               WRLONG    tmp, addrTmp
@@ -3462,7 +3956,7 @@ PRI reportStageStall()
 #endif
         STAGE_NO_CS:
 #ifndef NO_CAPTURE
-            debug("    2 = CS NEVER FELL on P", udec_(PAD_CS), ". Either the card was never")
+            debug("    2 = CS NEVER FELL on P", udec_(LANE_CS_PIN), ". Either the card was never")
 #endif
 #ifndef NO_CAPTURE
             debug(zstr_(@pz055))
@@ -4047,6 +4541,8 @@ PRI reportChannelLiveness(csFallAt) | chIdx, dead
     debug(zstr_(@pz081))
 #endif
     repeat chIdx from CH_FIRST to CH_LAST
+        if ((CH_MASK >> chIdx) & 1) == 0
+            next                                '  not an SD lane on this layout
         if chanMoves[chIdx] > 0
 #ifdef RPT_CHANNEL
             debug("      P", udec_(padPinFor(chIdx)), " ", zstr_(channelName(chIdx)), ...
@@ -4071,6 +4567,11 @@ PRI reportChannelLiveness(csFallAt) | chIdx, dead
         debug(zstr_(@pz083))
 #endif
     else
+#ifdef NEIGHBOUR_56
+        ' A monitor lane has no wire to come loose. A silent one is an instrument fault until
+        ' shown otherwise, and the three fields that decide it are named.
+        debug("      *** ", udec_(dead), " LANE(S) SILENT.", zstr_(@pz219))
+#else
 #ifndef NO_CAPTURE
         debug("      *** ", udec_(dead), " CHANNEL(S) SILENT. A stub that came loose since the")
 #endif
@@ -4082,6 +4583,7 @@ PRI reportChannelLiveness(csFallAt) | chIdx, dead
 #endif
 #ifndef NO_CAPTURE
         debug(zstr_(@pz086))
+#endif
 #endif
 
 
@@ -4920,9 +5422,10 @@ PRI launchDelayAuto(halfPeriod) | chIdx, trans, sckCh, dataCh, sckTrans, dataTra
     ' walk the same burst window four times over for four numbers a single XOR yields
     ' together. Same route to the same four numbers, so the signature-versus-harness-map
     ' cross-check below is unaffected -- it is exactly the shape censusWalk() uses on the
-    ' event stream. Masking with CH_MASK is a no-op for channels CH_FIRST..CH_LAST, which is
-    ' all this loop classifies -- and that is enforced by the loop bound rather than asserted
-    ' by this comment (walking bits 0..3 while claiming 2..5 is the trap).
+    ' event stream. Masking with CH_MASK zeroes every bit that is not a lane, so a non-lane bit
+    ' between CH_FIRST and CH_LAST never changes and is never counted -- and the lanes are
+    ' reached through the loop bound rather than asserted by this comment (walking bits 0..3
+    ' while claiming 2..5 is the trap).
     longfill(@chanTrans, 0, CH_WINDOW)
     prevSample := capBuf[lo] & CH_MASK
     repeat idx from lo + 1 to hi
@@ -4944,6 +5447,8 @@ PRI launchDelayAuto(halfPeriod) | chIdx, trans, sckCh, dataCh, sckTrans, dataTra
           " transitions,  data reference ", udec_(wantData), " (the $AA case)")
 #endif
     repeat chIdx from CH_FIRST to CH_LAST
+        if ((CH_MASK >> chIdx) & 1) == 0
+            next                                '  not an SD lane on this layout
 #ifndef NO_CAPTURE
         debug("      ch ", udec_(chIdx), " P", udec_(padPinFor(chIdx)), " ", ...
               zstr_(channelName(chIdx)), " : ", udec_(chanTrans[chIdx]), " transitions")
@@ -5459,133 +5964,13 @@ PRI runG9Counter() | observerBefore, observerAfter, controlBefore, controlAfter,
 
 
 ' -------------------------------------------------------------------------------------------
-' The P62 probe -- PROTECTED, and the only build in this file that configures P62.
-'
-' *** THE ORDERING IS THE ARM. *** A counter on P62 that is configured, printed past, and
-' then read gives exactly zero, and concluding from that zero that P62 is unavailable
-' outruns the evidence: every debug() call reconfigures P62 as the DEBUG serial
-' transmitter, so the counter is never stopped from COUNTING, only from SURVIVING TO BE READ.
-' The arm below is the arrangement that works around that -- configure, drive, RDPIN, and
-' only THEN print. See the P62 block in the header for the pre-registered verdicts.
-' -------------------------------------------------------------------------------------------
-#ifdef P62_PROBE
-
-PRI p62ProbeSilent()
-' *** PROTECTED -- DO NOT STRIP, AND DO NOT ADD A debug() CALL ANYWHERE BELOW THIS LINE. ***
-'
-' There is NOT ONE debug() in this method, and that absence IS the experiment rather than a
-' style choice. One print anywhere between startCounter() and RDPIN reconfigures P62 as the
-' DEBUG transmitter and destroys the observer's count -- after which the arm reports a zero
-' that is indistinguishable from the earlier P62 zero it exists to re-open. The method is kept
-' separate from its report for exactly that reason: this one can be AUDITED AT A GLANCE, and
-' a method that both measured and printed never could be.
-'
-' *** THE STANDING RULE IS NEVER TO TOUCH THE SD BUS DIRECTLY, and this arm drives P61. ***
-' The rule exists because a direct pin reading measures the BOARD instead of the card. HERE
-' NEITHER THE BOARD NOR THE CARD IS THE SUBJECT: the question is whether the SMART-PIN INPUT
-' SELECTOR on P62 can be read at all, which is a property of the silicon and is answered by
-' driving a P2 pin and counting it on another P2 pin. No card is needed, no card operation
-' runs, and the card -- if one is seated -- is held deselected throughout and is not a party
-' to the measurement.
-'
-' The order, and every step of it is load-bearing:
-'   1. CS HIGH FIRST, and NEVER asserted. A deselected card ignores every edge below and
-'      tri-states its DO output, so a card left in the socket by accident cannot participate.
-'   2. both counters configured. FROM HERE NOTHING MAY PRINT.
-'   3. 1_009 rises driven on P61 and 601 on P56 -- two distinct primes, so a cross-wired
-'      route shows up as the WRONG number rather than as a plausible one.
-'   4. RDPIN both, into hub. *** THIS IS THE STEP A PRINT-FIRST ORDERING NEVER REACHES. ***
-'   5. the stimulus pins released and CS LEFT HIGH. Only now may the caller print --
-'      reportP62Probe() does the ruling, and it measures nothing.
-
-    ' *** SAFETY FIRST, AND IT IS NOT A FORMALITY. *** P61 is SCK, and P60 is CS.
-    pinh(SD_CS)
-
-    ' Both stimulus pins START LOW, so the FIRST pinh() of each loop is a genuine rise and the
-    ' counts land on the two primes exactly rather than one short of them.
-    pinl(SD_SCK)
-    pinl(P62_CTL_SRC)
-
-    ' Same machinery as G9's observer and control, deliberately: TT=%00 throughout, so output
-    ' stays DISABLED regardless of DIR (p2kbArchSmartPins, non_dac_smart_pin_modes: "x0 =
-    ' disabled regardless of DIR"). An observer here CANNOT drive the pin it watches.
-    ' *** P63 IS NOT TOUCHED AND MUST NEVER BE. ***
-    startCounter(P62_OBSERVER, G9_ROUTE_MINUS1)
-    startCounter(P62_CTL_OBS, G9_ROUTE_MINUS1)
-
-    repeat P62_OBS_RISES
-        pinh(SD_SCK)
-        pinl(SD_SCK)
-
-    repeat P62_CTL_RISES
-        pinh(P62_CTL_SRC)
-        pinl(P62_CTL_SRC)
-
-    ' *** THE READING, AND IT IS ONLY POSSIBLE BECAUSE NOTHING HAS PRINTED YET. ***
-    ' X=0 makes each counter a continuous totaliser whose Z register always holds the current
-    ' net count (p2kbArchSmartPin01110CountAEdgesOptionalBDec), so ONE RDPIN off a counter
-    ' that started at zero IS the total. G9 differences a before and an after because its
-    ' counters run across a card transaction; nothing here needs that.
-    p62ObsCount := RDPIN(P62_OBSERVER)
-    p62CtlCount := RDPIN(P62_CTL_OBS)
-
-    ' Hand P62 back explicitly rather than leaving the first debug() to fight for it, and put
-    ' the two stimulus pins back to inputs. Both readings are in hub already, so nothing below
-    ' can change what this arm measured.
-    '
-    ' *** CS IS DELIBERATELY NOT RELEASED, WHICH IS WHERE THIS ARM DEPARTS FROM THE
-    ' *** CONTINUITY ARM'S BLANKET RELEASE -- AND THE DIFFERENCE IS THE CARD. The continuity
-    ' arm runs with the socket EMPTY, so floating CS on the way out cannot select anything.
-    ' This arm may legitimately be run with a card seated, and a floating CS on a seated card
-    ' is an UNDEFINED select line. Driven HIGH it is a DESELECTED one. Nothing clocks the bus
-    ' after this point either way, so the choice costs nothing and the safer terminal state
-    ' wins.
-    pinclear(P62_OBSERVER)
-    pinclear(P62_CTL_OBS)
-    pinf(SD_SCK)
-    pinf(P62_CTL_SRC)
-
-
-PRI reportP62Probe()
-' Print the two counts p62ProbeSilent() took and rule on them against verdicts registered in
-' the header BEFORE this arm was written. Nothing here measures anything.
-'
-' *** READ THE CONTROL FIRST, AND THE CODE BRANCHES IN THAT ORDER FOR A REASON. *** An exact
-' zero on the observer is not a measurement on its own: it means dead mechanism OR a P62 that
-' genuinely lost its count, and only the control separates those. THIS FILE HAS PRINTED AN
-' "EXONERATED" VERDICT ON A ZERO ONCE ALREADY.
-
-    debug(" ")
-    debug(zstr_(@pz191))
-    debug(zstr_(@pz193))
-    debug("    drove ", udec_(P62_OBS_RISES), " rises on P", udec_(SD_SCK), ...
-          " and ", udec_(P62_CTL_RISES), " rises on P", udec_(P62_CTL_SRC), " -- distinct primes")
-    debug("    CONTROL  P", udec_(P62_CTL_OBS), " <- rel -1 -> P", udec_(P62_CTL_SRC), " : ", ...
-          udec_(p62CtlCount), "   expect ", udec_(P62_CTL_RISES), "   <<< READ THIS FIRST")
-    debug("    OBSERVER P", udec_(P62_OBSERVER), " <- rel -1 -> P", udec_(SD_SCK), " : ", ...
-          udec_(p62ObsCount), "   expect ", udec_(P62_OBS_RISES))
-    debug(" ")
-    if p62CtlCount == 0
-        debug(zstr_(@pz194))
-    elseif p62CtlCount == P62_CTL_RISES and p62ObsCount == P62_OBS_RISES
-        debug(zstr_(@pz195))
-    elseif p62CtlCount == P62_CTL_RISES and p62ObsCount == 0
-        debug(zstr_(@pz196))
-    else
-        debug(zstr_(@pz197))
-    debug(" ")
-
-#endif
-
-
-' -------------------------------------------------------------------------------------------
 ' Shared counter machinery -- compiled into the arms that bring a counter up, and no others.
 ' -------------------------------------------------------------------------------------------
 #ifdef COUNTER_ARM
 
 PRI startCounter(pin, aRoute)
 ' Bring up one silicon edge counter on an observer pin, routed to a neighbour pin. G9 routes
-' to a landing pad; the P62 probe routes to a pin it drives itself. Order follows
+' to a landing pad; the standing observers route to the bus pins. Order follows
 ' p2kbPasm2Wrpin's universal sequence: reset (DIR=0), configure, enable, then operate --
 ' WYPIN comes AFTER DIRH.
 
@@ -5652,8 +6037,7 @@ PRI witnessOne(pin, nPrime)
 ' non_dac_smart_pin_modes: "x0 = disabled regardless of DIR"), so this drives nothing off-chip
 ' -- DIRH enables the COUNTER, not an output pad.
 '
-' pinl() first so the first pinh() is a genuine rise and the count lands on the prime exactly,
-' the same reasoning the P62 arm's stimulus already carries.
+' pinl() first so the first pinh() is a genuine rise and the count lands on the prime exactly.
 '
 ' @param pin - The observer pin to re-route and drive
 ' @param nPrime - How many rises to inject
@@ -5986,10 +6370,7 @@ PRI reduceSynthetic(nSamples) : events
 
     longfill(@capCtl, 0, CTL_LONGS)
     capCtl[CTL_REDUCE] := 1
-    fillCapStack()
-    capCog := COGSPIN(NEWCOG, captureCog(@capBuf, nSamples, @capEvents, @capCtl), @capStack) + 1
-    if capCog == 0
-        debug(zstr_(@pz167))
+    if not launchCaptureCog(nSamples)
         return
     waitCapture(CAP_WAIT_MS)
     events := capCtl[CTL_EVENTS]
@@ -6186,21 +6567,6 @@ PRI gateInit()
     gateResult[GATE_G10] := G_NA
     gateResult[GATE_G11] := G_NA
     gateResult[GATE_G12] := G_NA
-#elseifdef P62_PROBE
-    ' *** EVERY GATE IS N/A HERE, INCLUDING G9, AND THAT IS THE HONEST CODE. *** This arm
-    ' takes no capture, performs no card operation and reads no landing pad: it asks whether
-    ' ONE PIN can be used as an observer at all, which is a PRECONDITION for G9's mechanism
-    ' rather than a gate of its own. G9 in particular must not be marked from here -- it is a
-    ' statement about the P51 landing pad reproducing 4_736 rises during a real transaction,
-    ' and nothing on this arm touches either half of that sentence.
-    gateResult[GATE_G1] := G_NA
-    gateResult[GATE_G2] := G_NA
-    gateResult[GATE_G5] := G_NA
-    gateResult[GATE_G6] := G_NA
-    gateResult[GATE_G9] := G_NA
-    gateResult[GATE_G10] := G_NA
-    gateResult[GATE_G11] := G_NA
-    gateResult[GATE_G12] := G_NA
 #elseifdef CERT_EXPORT
     ' *** EVERY GATE IS N/A, AND THE LEDGER STILL PRINTS. *** This arm asks one question --
     ' does the export path deliver, byte for byte, what it was handed -- and that question is
@@ -6244,6 +6610,13 @@ PRI gateInit()
     ' own build because its observer pin sits inside the capture window.
     gateResult[GATE_G2] := G_NA
     gateResult[GATE_G9] := G_NA
+#ifdef NEIGHBOUR_56
+    ' G10/G11/G12 compare the standing observer counters against the captured lanes, and this
+    ' arm builds no observer: its monitor lanes P56/P57 are the observers' pins.
+    gateResult[GATE_G10] := G_NA
+    gateResult[GATE_G11] := G_NA
+    gateResult[GATE_G12] := G_NA
+#endif
 #endif
 #ifndef WRONG_BASE
     ' G4 asks whether a DELIBERATELY wrong base is detected. There is no wrong base to detect
@@ -6616,7 +6989,7 @@ PRI exportCapture(pBuf, nBytes, halfPeriod, spiHz) | offset, chunk, seqNo, idx
         capEmitLine()
 
 
-PRI exportHeader(nBytes, halfPeriod, spiHz)
+PRI exportHeader(nBytes, halfPeriod, spiHz) | chIdx, pTok, joined
 ' The [[CAP-H]] lines: everything about this capture that ONLY THE P2 CAN KNOW.
 '
 ' *** PROVENANCE IS PART OF INTEGRITY, AND SO ARE THE GATE VERDICTS. *** Integrity says the
@@ -6644,16 +7017,25 @@ PRI exportHeader(nBytes, halfPeriod, spiHz)
     ' we have no say in it -- so the map is written against chanbase, and a reader seeing
     ' base <> chanbase is looking at a capture that did NOT observe the window the map
     ' describes. That is exactly the -D WRONG_BASE arm, and it must be visible IN THE FILE.
+    '
+    ' *** WALKED IN BIT ORDER, SO THE ENTRIES ARE ASCENDING BY N ON EVERY LAYOUT. ***
+    ' SD-CAP-FORMAT.md, "The channel map": comma-separated bN=SIGNAL, no spaces, ascending by N.
+    ' Landed pads give b2=MISO,b3=MOSI,b4=CS,b5=SCK and the neighbour layout gives
+    ' b0=MOSI,b1=MISO,b4=CS,b7=SCK -- MOSI before MISO, which a fixed MISO-first emitter would
+    ' have written out of order. Bits that carry no lane are skipped.
     capPutStr(@kvChanmap)
-    capPutChar("b")
-    capPutDec(CH_MISO)
-    capPutStr(@kvIsMiso)
-    capPutDec(CH_MOSI)
-    capPutStr(@kvIsMosi)
-    capPutDec(CH_CS)
-    capPutStr(@kvIsCs)
-    capPutDec(CH_SCK)
-    capPutStr(@kvIsSck)
+    joined := FALSE
+    repeat chIdx from CH_FIRST to CH_LAST
+        pTok := laneToken(chIdx)
+        if pTok
+            if joined
+                capPutChar(",")
+            joined := TRUE
+            capPutChar("b")
+            capPutDec(chIdx)
+            capPutChar("=")
+            capPutStr(pTok)
+    capPutChar(" ")
     capField(@kvBase, CAP_BASE)
     capField(@kvChanbase, CH_BASE)
     capField(@kvSamples, nBytes)
@@ -6755,6 +7137,21 @@ PRI exportHeader(nBytes, halfPeriod, spiHz)
 #endif
 
 
+PRI laneToken(chIdx) : pTok
+' The chanmap= signal name a sample bit carries, or 0 for a bit that is not an SD lane. Bare
+' tokens, unpadded, because the value is whitespace-separated and comma-joined.
+'
+' @param chIdx - Sample bit index, CH_FIRST..CH_LAST
+' @returns pTok - Address of "MISO", "MOSI", "CS" or "SCK", or 0
+
+    case chIdx
+        CH_MISO: pTok := @tkMiso
+        CH_MOSI: pTok := @tkMosi
+        CH_CS  : pTok := @tkCs
+        CH_SCK : pTok := @tkSck
+        other  : pTok := 0
+
+
 PRI exportArmTokens()
 ' The arm= value: every build symbol that changes what was measured, '+'-joined, no spaces.
 '
@@ -6772,6 +7169,9 @@ PRI exportArmTokens()
 #endif
 #ifdef CAPTURE
     capArmToken(@bsymCapture)
+#endif
+#ifdef NEIGHBOUR_56
+    capArmToken(@bsymNeighbour56)
 #endif
 #ifdef WRONG_BASE
     capArmToken(@bsymWrongBase)
@@ -7614,10 +8014,12 @@ PRI finish()
     ' at the full 180 s with no END_SESSION. finish() is three statements, so the markers
     ' name which one rather than leaving a guess.
     debug("  [finish] entered, cardOpened=", udec_(cardOpened))
+#ifdef MOUNT_PATH
     if cardOpened
         debug(zstr_(@pz173))
         sd.unmount()
         debug(zstr_(@pz174))
+#endif
     debug(zstr_(@pz175))
     waitms(200)
     debug(zstr_(@pz176))
@@ -7726,6 +8128,41 @@ DAT ' ---- report strings ----
     ctInvert    BYTE    "INVERT  the mapped pad moves the WRONG WAY     ", 0
     ctCtlOk     BYTE    "CTRL-OK negative control: no pad responds      ", 0
     ctCtlNg     BYTE    "CTRL-NG negative control: a stray pad follows  ", 0
+
+    ' The monitor-pin check: its plan, its verdicts, and the pieces of its report lines.
+    pz220       BYTE    "  ---------------- MONITOR PINS P56 / P57 / P63 (no card seated) ----------------", 13, 10
+                BYTE    "    Each bus pin P58, P59, P61, then P60 (CS, held HIGH until its own turn) is", 13, 10
+                BYTE    "    driven HIGH then LOW, three times over. Each monitor is read as its OWN PAD", 13, 10
+                BYTE    "    under a 15 kOhm weak drive UP, then DOWN (P2 pulls are weak drives, DIR high),", 13, 10
+                BYTE    "    and as its ROUTED input exactly as -D NEIGHBOUR_56 configures it. Entries read", 13, 10
+                BYTE    "    <bus pin> <level with it HIGH>/<level with it LOW>.", 13, 10
+                BYTE    "    PASS: the routed input follows its own bus pin only, and the pad follows its", 13, 10
+                BYTE    "    pull and no bus pin. A pad that follows a bus pin against its pull is STRAPPED.", 13, 10
+                BYTE    "    P63 is the programming link's PC->P2 line, so its pad may read HIGH under the", 13, 10
+                BYTE    "    pull DOWN (the link holds it): expected. P63 fails its pad check only on a", 13, 10
+                BYTE    "    strap, or on reading LOW under the pull UP (which would also break downloads).", 0
+    pz221       BYTE    "    >>> MONITOR PINS: PASS -- all three route only from their own bus pin, and no", 13, 10
+                BYTE    "    >>> monitor pad is strapped to the bus.", 0
+    pz222       BYTE    "    >>> MONITOR PINS: *** FAIL *** -- read the per-pin lines above. A strapped or", 13, 10
+                BYTE    "    >>> held pad is a wiring finding; a dead or wandering route is an instrument", 13, 10
+                BYTE    "    >>> fault in %AAAA / %SSSSS / DIR. -D NEIGHBOUR_56 is not usable until it passes.", 0
+    mcTxtIndent BYTE    "    ", 0
+    mcTxtUp     BYTE    " pad pull-UP:", 0
+    mcTxtDown   BYTE    " | pad pull-DOWN:", 0
+    mcTxtRouted BYTE    " | routed (from ", 0
+    mcTxtClose  BYTE    "):", 0
+    mcTxtPass1  BYTE    ": PASS -- routed input follows ", 0
+    mcTxtPass2  BYTE    " only; the pad follows its pull up and its pull down and no bus pin", 0
+    mcTxtLinkHeld BYTE  " only; pad held HIGH by the programming link (expected); follows no bus pin", 0
+    mcTxtLinkIdle BYTE  " only; pad follows its pulls (the programming link was not driving); follows no bus pin", 0
+    mcTxtFail   BYTE    "*** FAIL *** ", 0
+    mcTxtPadFollows BYTE " pad follows ", 0
+    mcTxtStrapped BYTE  ": strapped; ", 0
+    mcTxtHeldUp BYTE    " pad does not follow its pull UP: something outside the bus holds it LOW; ", 0
+    mcTxtHeldDown BYTE  " pad does not follow its pull DOWN: something outside the bus holds it HIGH; ", 0
+    mcTxtRtDead BYTE    " routed input does not follow ", 0
+    mcTxtRtAlso BYTE    " routed input also moves with ", 0
+    mcTxtSemi   BYTE    "; ", 0
 #endif
     nmEntry     BYTE    "t_entry (last pre-burst rise -> first burst rise)", 0
     nmExit      BYTE    "t_exit  (last burst rise -> first post-burst rise)", 0
@@ -7857,10 +8294,10 @@ DAT ' ---- report strings ----
     kvCapver    BYTE    "capver=", 0
     kvCapseq    BYTE    "capseq=", 0
     kvChanmap   BYTE    "chanmap=", 0
-    kvIsMiso    BYTE    "=MISO,b", 0
-    kvIsMosi    BYTE    "=MOSI,b", 0
-    kvIsCs      BYTE    "=CS,b", 0
-    kvIsSck     BYTE    "=SCK ", 0
+    tkMiso      BYTE    "MISO", 0
+    tkMosi      BYTE    "MOSI", 0
+    tkCs        BYTE    "CS", 0
+    tkSck       BYTE    "SCK", 0
     kvBase      BYTE    "base=", 0
     kvChanbase  BYTE    "chanbase=", 0
     kvSamples   BYTE    "samples=", 0
@@ -7951,6 +8388,7 @@ DAT ' ---- report strings ----
     bsymCertExport   BYTE    "CERT_EXPORT", 0
     bsymExportCap    BYTE    "EXPORT_CAP", 0
     bsymWrongBase    BYTE    "WRONG_BASE", 0
+    bsymNeighbour56  BYTE    "NEIGHBOUR_56", 0
     bsymWriteCapture BYTE    "WRITE_CAPTURE", 0
     bsymPatternLba   BYTE    "PATTERN_LBA", 0
     bsymPatternAa    BYTE    "PATTERN_AA", 0
@@ -8086,7 +8524,9 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
     pz047    BYTE    "  *** NO WARM-UP: the measured transaction IS the first after init. ***", 13, 10
              BYTE    "  *** This class of card has been measured stalling ~26x on its first access. ***", 0
     pz049    BYTE    "  *** an unaligned value changes the MODE, not the window. Refusing to arm.", 0
-    pz050    BYTE    "  *** FATAL: no free cog for the capture ***", 0
+    pz050    BYTE    "  *** COGSPIN on a fixed id STOPS a cog already running there, so this build", 13, 10
+             BYTE    "  *** will not take the capture cog's id from whatever owns it. Nothing was", 13, 10
+             BYTE    "  *** captured. Find what started a cog on that id before re-running. ***", 0
     pz051    BYTE    "  *** capture cog did not report completion in time ***", 0
     pz052    BYTE    "    0 = NEVER SAW THE TRIGGER. Check COGSPIN launched and that the cog", 0
     pz053    BYTE    "        polls @capCtl -- CTL_TRIGGER is the first long of that block.", 0
@@ -8123,6 +8563,11 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
     pz084    BYTE    "      *** harness was certified reads as plausible zeros and nothing else in", 0
     pz085    BYTE    "      *** this report flags it. Re-run -D HARNESS_CONTINUITY with NO CARD", 0
     pz086    BYTE    "      *** SEATED before trusting anything measured from those channels.", 0
+#ifdef NEIGHBOUR_56
+    pz219    BYTE    " A silent monitor lane is an INSTRUMENT FAULT until shown otherwise:", 13, 10
+             BYTE    "      *** check that lane's %SSSSS (must be %00000), its DIR (must be low) and", 13, 10
+             BYTE    "      *** its %AAAA (must name the bus pin) before believing the bus was quiet.", 0
+#endif
     pz087    BYTE    "    bus efficiency: NOT MEASURABLE (the selection is not wholly in the window)", 0
     pz088    BYTE    "    largest gaps (the seams), sysclks @ sample:", 0
     pz089    BYTE    "  G6 (XCONT chain): NOT TESTABLE -- no burst was located to test across.", 0
@@ -8175,9 +8620,8 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
     pz130    BYTE    "    *** THE RAW MEAN IS NOT THE LAUNCH DELAY. *** SD SPI is mode 0: the card", 0
     pz131    BYTE    "    *** changes DO on the FALLING edge, so rise-to-change carries HALF A BIT", 0
     ' pz132..pz137 are absent: they were the retired 16-pin certification report.
-    ' pz137 carried the P62/P63 argument -- during a capture the main cog is asleep in WAITATN,
-    ' so a quiet reading on the DEBUG pins proves nothing. *** THAT ARGUMENT IS KEPT. ***
-    ' It is in the file header, under the P62 sequencing note.
+    ' *** A QUIET DEBUG PIN INSIDE A WINDOW PROVES NOTHING. *** During a capture the main cog is
+    ' asleep in WAITATN and prints nothing, so the debug pins are idle by construction there.
     pz142    BYTE    "  ---------------- G9: LANDING-PAD NEIGHBOUR COUNTERS ----------------", 0
     pz143    BYTE    "    HARNESS CONTINUITY IS NOT RUN HERE. It is its own build now, and it needs the", 13, 10
              BYTE    "    socket EMPTY: -D HARNESS_CONTINUITY, with no card seated. Run it first if this", 13, 10
@@ -8200,41 +8644,12 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
              BYTE    "    >>> wrong. It means the calibration channel is not behaving as modelled,", 13, 10
              BYTE    "    >>> and one CS envelope per transaction is the model. Count the envelopes.", 0
 
-    pz191    BYTE    "  ---------------- P62 PROBE: CAN P62 OBSERVE AT ALL? ----------------", 0
-    pz192    BYTE    "  *** P62 PROBE ARM: this build DRIVES P61 and P56 and HOLDS CS HIGH. ***", 13, 10
-             BYTE    "  It takes NO capture and performs NO card operation, so any PATTERN_* /", 13, 10
-             BYTE    "  PROBE_* / FSPI_* flag given alongside it is INERT here. A card may be seated", 13, 10
-             BYTE    "  or not: CS is driven HIGH before anything else and is NEVER asserted, so a", 13, 10
-             BYTE    "  seated card stays deselected and ignores every edge this arm drives.", 0
-    pz193    BYTE    "    *** NOTHING PRINTED BEFORE THE READING, WHICH IS THE WHOLE ARM. *** Both", 13, 10
-             BYTE    "    counters were RDPINd into hub before this arm reached its first debug()", 13, 10
-             BYTE    "    call -- the one ordering session 72 never tried. The banner above this", 13, 10
-             BYTE    "    line was printed AFTER the measurement, not before it.", 0
-    pz194    BYTE    "    >>> *** CONTROL ZERO -- THE COUNTER MECHANISM IS DEAD. THE RUN IS VOID. ***", 13, 10
-             BYTE    "    >>> The control counter sits on a free pin and watches a free pin: no SPI", 13, 10
-             BYTE    "    >>> pin, no card, and nothing under suspicion anywhere in its path. A zero", 13, 10
-             BYTE    "    >>> there means NOTHING WAS MEASURED, so *** P62 IS NEITHER EXONERATED NOR", 13, 10
-             BYTE    "    >>> CONVICTED *** and the observer count above says nothing at all. This", 13, 10
-             BYTE    "    >>> file has printed an exonerated verdict on a zero once already. Repair", 13, 10
-             BYTE    "    >>> the mechanism and re-run before reading the observer.", 0
-    pz195    BYTE    "    >>> *** P62 REHABILITATED. Both counts are exact. *** A smart-pin counter", 13, 10
-             BYTE    "    >>> on P62 SURVIVES TO BE READ so long as nothing prints between bringing", 13, 10
-             BYTE    "    >>> it up and RDPIN, so the DEBUG ISR touches the pin only inside debug()", 13, 10
-             BYTE    "    >>> and not asynchronously. P62 -- the ONLY pin in the part that can reach", 13, 10
-             BYTE    "    >>> P61 -- is available as a SOURCE-SIDE SCK observer, under that ordering", 13, 10
-             BYTE    "    >>> and no other. Update the P62 block in the header from this result.", 0
-    pz196    BYTE    "    >>> *** OBSERVER EXACTLY ZERO WITH THE CONTROL EXACT. *** The mechanism", 13, 10
-             BYTE    "    >>> works and P62 ALONE lost its count, so the DEBUG ISR FIRES", 13, 10
-             BYTE    "    >>> ASYNCHRONOUSLY rather than only inside a debug() call, and no ordering", 13, 10
-             BYTE    "    >>> can protect a counter from it. *** P62 IS GENUINELY OUT. *** THAT IS A", 13, 10
-             BYTE    "    >>> REAL ANSWER AND NOT A FAILED RUN: SCK has no source-side observer in", 13, 10
-             BYTE    "    >>> this part, and the question is closed rather than open.", 0
-    pz197    BYTE    "    >>> *** NEITHER REGISTERED PAIR. NO RULE IS MADE. *** Report both counts", 13, 10
-             BYTE    "    >>> above verbatim. A count that is neither the prime that was driven nor", 13, 10
-             BYTE    "    >>> zero is a THIRD mechanism -- a mis-routed AAAA selector, a stale strap", 13, 10
-             BYTE    "    >>> on an observer pin, or edges arriving from something this arm did not", 13, 10
-             BYTE    "    >>> drive -- and choosing between those from one number would be fitting a", 13, 10
-             BYTE    "    >>> story to it, which is the failure this arm exists to undo.", 0
+    pz192    BYTE    "  *** NEAREST-NEIGHBOUR ARM -- NOT YET CERTIFIED ON SILICON (see the header). ***", 13, 10
+             BYTE    "  The capture cog configures THREE monitor pins, P56, P57 and P63: smart mode", 13, 10
+             BYTE    "  off, A input routed from P59 (+3), P58 (+1) and P61 (-2), DIR low, so they", 13, 10
+             BYTE    "  drive nothing. It reads CS on P60 directly and never configures or drives", 13, 10
+             BYTE    "  P58..P61. The monitors are reset when the capture cog completes. No", 13, 10
+             BYTE    "  standing observer counter is built on this arm: P56/P57 are its lanes.", 0
 
     pz154    BYTE    "  ---------------- ANALYSIS SELF-TEST ----------------", 0
     pz155    BYTE    "    *** FAIL: three independent routes to the same count do not agree. ***", 0
@@ -8254,7 +8669,6 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
              BYTE    "    >>> it should and stayed silent where it should.", 0
     pz165    BYTE    "    *** reducer would truncate and every count below would measure the", 13, 10
              BYTE    "    *** truncation. Raise EVENT_MAX or lower the sample count.", 0
-    pz167    BYTE    "    *** no free cog for the reducer self-test ***", 0
     pz168    BYTE    "  ---------------- CONTINUITY EVALUATOR SELF-TEST ----------------", 0
     pz169    BYTE    "    >>> SELF-TEST PASSED. Every verdict the arm can report was reached from a", 13, 10
              BYTE    "    >>> hand-built vector, PASS and FAIL alike. The evaluator can say no.", 0
