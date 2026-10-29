@@ -837,6 +837,11 @@
 #pragma exportdef SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_SPEED
+' The shared monitor object defaults to the neighbour layout. Every build that is not
+' -D NEIGHBOUR_56 captures through the landed pads, so it exports the flag that selects them.
+#ifndef NEIGHBOUR_56
+#pragma exportdef MON_LANDED_PADS
+#endif
 
 
 '   ------------------------------------------------------------------------------------
@@ -1021,15 +1026,25 @@ CON ' ---- Clock arms: the two axes of the scaling test ----
     FSPI_TARGET = FSPI_UNCHANGED
 #endif
 
+' *** THE OBJECTS COME HERE, AHEAD OF THE CONSTANTS THAT ALIAS THE MONITOR'S. *** A CON block
+' can name busmon.CONSTANT only after the OBJ block that declares busmon. The monitor is declared
+' once, and its one override is MON_CLKFREQ, which tracks this vehicle's clock arms because a
+' child object cannot read _CLKFREQ. Its layout, pin and capture constants are the monitor's
+' own; this file aliases the ones it reads. The instance is not called mon because several
+' methods below use mon as a local.
+OBJ
+    sd     : "micro_sd_fat32_fs"
+    busmon : "isp_bus_monitor" | MON_CLKFREQ = _CLKFREQ
+
 CON ' ---- The four-wire harness ----
 
     ' The bus, and the pads it is mirrored onto. ONE offset for all four wires: that is what
     ' makes the stubs equal-length and the channel map trivial. A different socket needs a
     ' different harness -- change these five together or not at all.
-    SD_MISO        = 58
-    SD_MOSI        = 59
-    SD_CS          = 60
-    SD_SCK         = 61
+    SD_MISO        = busmon.SD_MISO
+    SD_MOSI        = busmon.SD_MOSI
+    SD_CS          = busmon.SD_CS
+    SD_SCK         = busmon.SD_SCK
     ' *** OFFSET -8, ORDER PRESERVED (pads P50..P53). ***
     ' Chosen so that BOTH extreme mirrors have a smart-pin watcher
     ' OUTSIDE the 8-pin capture window: P47 watches P50 at +3, P56 watches P53 at -3, and
@@ -1043,12 +1058,12 @@ CON ' ---- The four-wire harness ----
     ' questions (B4's float window, B4's drive strength) -- stay together in P48..P51. CS is
     ' plain GPIO with no smart pin at either end and SCK is a P_TRANSITION clock, so neither
     ' needs a domain, and both sit in P52..P55.
-    MIRROR_OFFSET  = 8
+    MIRROR_OFFSET  = busmon.MIRROR_OFFSET
 
-    PAD_MISO       = SD_MISO - MIRROR_OFFSET    ' 50  bottom ADC domain
-    PAD_MOSI       = SD_MOSI - MIRROR_OFFSET    ' 51  same ADC domain as MISO
-    PAD_CS         = SD_CS   - MIRROR_OFFSET    ' 52  top domain, no ADC need
-    PAD_SCK        = SD_SCK  - MIRROR_OFFSET    ' 53  watched from P56, OUTSIDE the window
+    PAD_MISO       = busmon.PAD_MISO               ' 50  bottom ADC domain
+    PAD_MOSI       = busmon.PAD_MOSI               ' 51  same ADC domain as MISO
+    PAD_CS         = busmon.PAD_CS                 ' 52  top domain, no ADC need
+    PAD_SCK        = busmon.PAD_SCK                ' 53  watched from P56, OUTSIDE the window
 
     ' Channel index within a captured sample = pad - capture base. These are ASSERTIONS the
     ' run tests, not assumptions it rests on: under -D WRONG_BASE they are all wrong, and
@@ -1097,48 +1112,39 @@ CON ' ---- The four-wire harness ----
     ' (-2), so SCK's monitor is P63, and that needs DEBUG_PIN_RX moved off it (see below).
     ' CS needs no monitor: the driver drives it as plain GPIO and never gives it a smart pin,
     ' so its own IN is its level.
-    MON_MOSI_PIN   = SD_MOSI - 3                ' 56, rel +3 -> P59
-    MON_MISO_PIN   = SD_MISO - 1                ' 57, rel +1 -> P58
-    MON_SCK_PIN    = SD_SCK + 2                 ' 63, rel -2 -> P61
+    MON_MOSI_PIN   = busmon.MON_MOSI_PIN           ' 56, rel +3 -> P59
+    MON_MISO_PIN   = busmon.MON_MISO_PIN           ' 57, rel +1 -> P58
+    MON_SCK_PIN    = busmon.MON_SCK_PIN            ' 63, rel -2 -> P61
     ' WRPIN words: %AAAA in D[31:28], everything else zero -- %BBBB %0000, %FFF %000 (no
     ' filter, so a routed lane adds no clocks against the direct CS lane: P2KB
     ' p2kbArchPinCapture, filter_delay), %M..M zero, %TT %00 (output disabled), %SSSSS %00000
     ' (smart mode off: the resultant A drives IN).
-    MON_ROUTE_MOSI = $3000_0000                 ' %AAAA %0011 = relative +3
-    MON_ROUTE_MISO = $1000_0000                 ' %AAAA %0001 = relative +1
-    MON_ROUTE_SCK  = $6000_0000                 ' %AAAA %0110 = relative -2
+    MON_ROUTE_MOSI = busmon.MON_ROUTE_MOSI         ' %AAAA %0011 = relative +3
+    MON_ROUTE_MISO = busmon.MON_ROUTE_MISO         ' %AAAA %0001 = relative +1
+    MON_ROUTE_SCK  = busmon.MON_ROUTE_SCK          ' %AAAA %0110 = relative -2
 
-#ifdef NEIGHBOUR_56
-    CH_BASE        = 56                         ' the ONE window base the channel map is keyed to
-    CH_MOSI        = MON_MOSI_PIN - CH_BASE     ' 0
-    CH_MISO        = MON_MISO_PIN - CH_BASE     ' 1
-    CH_CS          = SD_CS - CH_BASE            ' 4
-    CH_SCK         = MON_SCK_PIN - CH_BASE      ' 7
-    CH_COUNT       = 4                          ' LIVE channels. A COUNT. *** NEVER A LOOP BOUND.
-    CH_WINDOW      = 8                          ' window WIDTH -- array size, so ch 7 subscripts
-    CH_FIRST       = CH_MOSI                    ' 0  lowest live channel  -- THE loop bound
-    CH_LAST        = CH_SCK                     ' 7  highest live channel -- THE loop bound
-    CH_MASK        = (1 << CH_MOSI) | (1 << CH_MISO) | (1 << CH_CS) | (1 << CH_SCK)   ' $93
-#else
-    CH_BASE        = 48                         ' the ONE window base the channel map is keyed to
-    CH_MISO        = PAD_MISO - CH_BASE         ' 2
-    CH_MOSI        = PAD_MOSI - CH_BASE         ' 3
-    CH_CS          = PAD_CS   - CH_BASE         ' 4
-    CH_SCK         = PAD_SCK  - CH_BASE         ' 5
-    CH_COUNT       = 4                          ' LIVE channels. A COUNT. *** NEVER A LOOP BOUND.
-    CH_WINDOW      = 8                          ' window WIDTH -- array size, so ch 5 subscripts
-    CH_FIRST       = CH_MISO                    ' 2  lowest live channel  -- THE loop bound
-    CH_LAST        = CH_SCK                     ' 5  highest live channel -- THE loop bound
-    CH_MASK        = $3C                        ' bits 2..5 = P50..P53; P48/P49/P54/P55 undriven, MASKED
-#endif
+    ' The channel map is the monitor's: it selects the landed-pad window (P48..P55, bits 2..5)
+    ' or, under -D NEIGHBOUR_56, the neighbour window (P56..P63, bits 0, 1, 4, 7), and this file
+    ' reads it through these names. CH_COUNT is a population count and is never a loop bound or
+    ' an array size; loop CH_FIRST..CH_LAST and size arrays CH_WINDOW.
+    CH_BASE        = busmon.CH_BASE                ' the ONE window base the channel map is keyed to
+    CH_MOSI        = busmon.CH_MOSI
+    CH_MISO        = busmon.CH_MISO
+    CH_CS          = busmon.CH_CS
+    CH_SCK         = busmon.CH_SCK
+    CH_COUNT       = busmon.CH_COUNT               ' LIVE channels. A COUNT. *** NEVER A LOOP BOUND.
+    CH_WINDOW      = busmon.CH_WINDOW              ' window WIDTH -- array size
+    CH_FIRST       = busmon.CH_FIRST               ' lowest live channel  -- THE loop bound
+    CH_LAST        = busmon.CH_LAST                ' highest live channel -- THE loop bound
+    CH_MASK        = busmon.CH_MASK                ' bits that carry a lane; the rest are MASKED
 
     ' The pin whose IN carries each signal: a landing pad, or a monitor / the CS pin. The capture
     ' cog's triggers TESTP these, so they must be pins whose IN is a LEVEL -- a plain pin, or a
     ' monitor with smart mode off -- never a pin running a smart pin.
-    LANE_MISO_PIN  = CH_BASE + CH_MISO
-    LANE_MOSI_PIN  = CH_BASE + CH_MOSI
-    LANE_CS_PIN    = CH_BASE + CH_CS
-    LANE_SCK_PIN   = CH_BASE + CH_SCK
+    LANE_MISO_PIN  = busmon.LANE_MISO_PIN
+    LANE_MOSI_PIN  = busmon.LANE_MOSI_PIN
+    LANE_CS_PIN    = busmon.LANE_CS_PIN
+    LANE_SCK_PIN   = busmon.LANE_SCK_PIN
 
     ' There is no SRC_CH_BASE. It named the channel a SOURCE pin occupied inside the 16-pin
     ' certification window, and no window in this file reaches a source pin any more. The
@@ -1368,27 +1374,19 @@ CON ' ---- Streamer capture configuration ----
     ' that used it. One mode means ONE PACKING -- one byte per sample, everywhere -- which
     ' removes the samples-versus-WORDS unit mismatch that capSamples() names as one of the
     ' three that can silently corrupt an analysis of this file.
-    CAP_MODE_8P    = $E006_0000 | $0080_0000
-    CAP_GROUP_SHIFT = 20                        ' D[22:20], the 32-pin group selector
-    CAP_GROUP_SPAN  = 8                         ' pins per group step
+    ' The mode word itself (X_8P_4DAC2_WFBYTE with the WRFAST enable) is built by the monitor:
+    ' busmon.modeFor(base).
 
-#ifdef WRONG_BASE
     ' *** PROTECTED ARM -- DO NOT STRIP. ***
     ' Gate G4. A channel map that has never failed is not yet known to be CAPABLE of
-    ' failing. Base 40 is 8-ALIGNED (group %101 -> P40..P47) on purpose: an unaligned base
-    ' would be silently realigned by the hardware and the diagnosis would be muddied by the
-    ' realignment instead of showing the wrong window. No SD signal and no monitor lane lives at
-    ' P40..P47 on either layout; P44 is the debugger's receive pin (DEBUG_PIN_RX below) and P47
-    ' is the landed-pad arms' observer control, and neither carries an SD lane. The triggers
-    ' still poll the real LANE_* pins, so the window opens on real traffic and misses it.
-    CAP_BASE   = 40
-#else
-    ' NOT PAD_MISO. The base must be a multiple of 8 (it lives in D[22:20] as a group
-    ' number); at offset -8 PAD_MISO is 50, and a base of 50 would silently select a
-    ' different streamer MODE rather than a different pin. The neighbour layout's base 56
-    ' selects group %111, whose low eight pins are P56..P63.
-    CAP_BASE   = CH_BASE
-#endif
+    ' failing. Under -D WRONG_BASE the monitor's base is 40, 8-ALIGNED (group %101 -> P40..P47)
+    ' on purpose: an unaligned base would be silently realigned by the hardware and the
+    ' diagnosis would be muddied by the realignment instead of showing the wrong window. No SD
+    ' signal and no monitor lane lives at P40..P47 on either layout; P44 is the debugger's
+    ' receive pin (DEBUG_PIN_RX below) and P47 is the landed-pad arms' observer control, and
+    ' neither carries an SD lane. The triggers still poll the real LANE_* pins, so the window
+    ' opens on real traffic and misses it.
+    CAP_BASE   = busmon.CAP_BASE
 
     ' *** DEPTH IS THE LEVER, NOT RATE. *** The instrument already runs SETXFRQ $8000_0000 =
     ' one sample per sysclk, which p2kbArchNcoTiming documents as the ceiling. The three real
@@ -1412,11 +1410,11 @@ CON ' ---- Streamer capture configuration ----
     ' G1's rise count, the depth-shortfall refusal in reportReduction(), the chain-boundary
     ' count G6 walks, and the ARM_AT_BURST offset are all stated against 229_376 samples.
     ' Changing it is a MEASURED change with its own before-and-after, not a constant edit.
-' *** THE CAPTURE COG HAS ONE FIXED ID. *** captureCog() is launched per capture, and per
+' *** THE CAPTURE COG HAS ONE FIXED ID. *** The monitor's captureCog() is launched per capture, and per
 ' reducer self-test, on cog 7 and no other, and only after COGCHK(CAPTURE_COG) reads 0:
 ' COGSPIN on a fixed id STOPS a cog already running there (P2KB p2kbSpin2Cogspin), so the
-' check is what keeps this file from taking a cog it does not own. See launchCaptureCog().
-    CAPTURE_COG    = 7
+' check is what keeps this file from taking a cog it does not own. See busmon.launch().
+    CAPTURE_COG    = busmon.CAPTURE_COG
 
 ' *** DEBUG_COGS: THE PER-COG DEBUG INTERRUPT ENABLE. ***
 ' p2kbSpin2SpecialConfigurationSymbols: an 8-bit mask, bit N = cog N, DEFAULT %1111_1111.
@@ -1453,7 +1451,7 @@ CON ' ---- Streamer capture configuration ----
 ' in this file configures or drives it. The transmit pin stays at its default, P62.
     DEBUG_PIN_RX   = 44
 
-    CAP_XFRQ       = $8000_0000                 ' 1 sample per sysclk (p2kbArchNcoTiming)
+    CAP_XFRQ       = busmon.CAP_XFRQ               ' 1 sample per sysclk (p2kbArchNcoTiming)
     CAP_BUF_BYTES  = 229_376                    ' 224 KB, 8-pin: 229_376 samples
     ' *** 65_534, NOT 65_535, AND THE DIFFERENCE IS THE WHOLE BUG. ***
     '
@@ -1494,18 +1492,15 @@ CON ' ---- Streamer capture configuration ----
     ' The finding itself is NOT retired -- it is the paragraph above this one, and it stays
     ' whether or not any arm can reproduce the bug. What is gone is the ability to build a
     ' capture that runs through it BY ACCIDENT.
-    CAP_CHUNK_MAX  = 65_534                     ' $FFFE. NOT $FFFF: that is PERPETUAL.
+    CAP_CHUNK_MAX  = busmon.CAP_CHUNK_MAX          ' $FFFE. NOT $FFFF: that is PERPETUAL.
     CAP_SENTINEL   = $CC                        ' project guard-byte convention
     GUARD_SIZE     = 64                         ' CAP_SENTINEL bytes after the DMA target
-    ' *** capGuard IS ON THE WRONG SIDE OF THE STACK TO GUARD THE STACK. ***
-    ' capGuard sits BEFORE capStack and protects the END of capBuf against a streamer
-    ' overrun. A Spin2 cog stack grows FORWARD, so an overflowing capStack runs into capCtl
-    ' and capEvents and never touches capGuard. A transcript's "guard=intact" therefore only
-    ' means THE STREAMER STAYED IN BOUNDS. It says nothing at all about the stack, and the
-    ' vehicle does not declare isp_stack_check.
-    STACK_GUARD_LONGS = 4                       ' driver convention: 16 bytes after a stack
-    CAP_STACK_FILL = $CCCC_CCCC                 ' longwise CAP_SENTINEL, for the watermark
-    CAP_WAIT_MS    = 4_000                      ' longest wait for the capture cog to report done
+    ' *** capGuard DOES NOT GUARD THE CAPTURE COG'S STACK. ***
+    ' capGuard protects the END of capBuf against a streamer overrun. A transcript's
+    ' "guard=intact" therefore only means THE STREAMER STAYED IN BOUNDS. The capture cog's
+    ' stack and its guard belong to the monitor, which reports them through busmon.stackIntact()
+    ' and busmon.stackUsed(); the vehicle does not declare isp_stack_check.
+    CAP_WAIT_MS   = 4_000                      ' longest wait for the capture cog to report done
 
     ' *** WINDOW PLACEMENT: how long to wait AFTER the arming CS fall before opening. ***
     ' Every arm so far opens ON the CS fall, which puts the window at the head of the
@@ -1522,11 +1517,7 @@ CON ' ---- Streamer capture configuration ----
     ' *** IT ALSO GIVES THE CAMPAIGN THE PLACEMENT KNOB IT HAS BEEN MISSING. *** The archive's
     ' captures opened 58.5 % into the read; nothing we ship could reproduce that until now,
     ' which is why archive comparisons have had an uncontrolled variable in them all along.
-#ifdef ARM_AT_BURST
-    ARM_DELAY      = 96_217
-#else
-    ARM_DELAY      = 0
-#endif
+    ARM_DELAY      = busmon.ARM_DELAY
 
     ' Reduced event stream. One long per event: (sampleIdx << 8) | maskedNibble.
     ' 229_375 needs 18 bits, plus 8 for the state -- 26 bits, comfortably inside a long.
@@ -1547,9 +1538,9 @@ CON ' ---- Streamer capture configuration ----
     ' *** IT IS NOT SHRUNK IN THIS CHANGE. *** Every analyser above still walks it, so
     ' lowering it now would silently truncate the stream they read, and reduceSynthetic()'s
     ' refusal only catches the synthetic direction. Shrink it when the readers go, not before.
-    EVENT_MAX      = 20_480
-    EVENT_IDX_SHIFT = 8
-    EVENT_STATE_MASK = $FF
+    EVENT_MAX      = busmon.EVENT_MAX
+    EVENT_IDX_SHIFT = busmon.EVENT_IDX_SHIFT
+    EVENT_STATE_MASK = busmon.EVENT_STATE_MASK
 
 CON ' ---- Capture control block, shared with the capture cog ----
 
@@ -1558,37 +1549,27 @@ CON ' ---- Capture control block, shared with the capture cog ----
     ' An indexed array rather than adjacency between named longs: this file has been bitten
     ' twice by "the long immediately after" and once by an indexed COG move that never
     ' reached hub at all.
-    CTL_TRIGGER  = 0
-    CTL_DONE     = 1
-    CTL_STAGE    = 2
-    CTL_T0       = 3
-    CTL_T1       = 4
-    CTL_EVENTS   = 5
-    CTL_ENDPTR   = 6
-    CTL_MODE     = 7
-    CTL_REDUCE   = 8
-    CTL_LONGS    = 9
-
-    ' No CTLB_TRIGGER: the trigger is the FIRST long of the block, so the PASM poll reads it
-    ' with a bare `RDLONG tmp, pCtl` and never needs a byte offset for it.
-    CTLB_DONE    = 4
-    CTLB_STAGE   = 8
-    CTLB_T0      = 12
-    CTLB_T1      = 16
-    CTLB_EVENTS  = 20
-    CTLB_ENDPTR  = 24
-    CTLB_MODE    = 28
-    CTLB_REDUCE  = 32
+    ' The byte offsets (CTLB_*) the PASM uses are the monitor's.
+    CTL_TRIGGER  = busmon.CTL_TRIGGER
+    CTL_DONE     = busmon.CTL_DONE
+    CTL_STAGE    = busmon.CTL_STAGE
+    CTL_T0       = busmon.CTL_T0
+    CTL_T1       = busmon.CTL_T1
+    CTL_EVENTS   = busmon.CTL_EVENTS
+    CTL_ENDPTR   = busmon.CTL_ENDPTR
+    CTL_MODE     = busmon.CTL_MODE
+    CTL_REDUCE   = busmon.CTL_REDUCE
+    CTL_LONGS    = busmon.CTL_LONGS
 
     ' Stage markers. A cog that launches and never completes must say WHERE it stopped.
-    STAGE_IDLE      = 0                         ' never saw the software trigger
-    STAGE_TRIGGERED = 1                         ' trigger seen, FIFO pre-armed
-    STAGE_NO_CS     = 2                         ' CS never fell -- the bus was never selected
-    STAGE_CS_LOW    = 3                         ' armed on the Nth CS fall
-    STAGE_STREAMED  = 4                         ' WAITXFI returned
-    STAGE_REDUCED   = 5                         ' event reduction complete
-    STAGE_NO_BUSY   = 6                         ' -D ARM_AT_BUSY_RELEASE: no busy hold was ever seen
-    STAGE_NO_INIT_CLK = 7                       ' -D ARM_AT_INIT_CLOCKS: no CS-high clock burst was ever seen
+    STAGE_IDLE      = busmon.STAGE_IDLE            ' never saw the software trigger
+    STAGE_TRIGGERED = busmon.STAGE_TRIGGERED       ' trigger seen, FIFO pre-armed
+    STAGE_NO_CS     = busmon.STAGE_NO_CS           ' CS never fell -- the bus was never selected
+    STAGE_CS_LOW    = busmon.STAGE_CS_LOW          ' armed on the Nth CS fall
+    STAGE_STREAMED  = busmon.STAGE_STREAMED        ' WAITXFI returned
+    STAGE_REDUCED   = busmon.STAGE_REDUCED         ' event reduction complete
+    STAGE_NO_BUSY   = busmon.STAGE_NO_BUSY         ' -D ARM_AT_BUSY_RELEASE: no busy hold was ever seen
+    STAGE_NO_INIT_CLK = busmon.STAGE_NO_INIT_CLK   ' -D ARM_AT_INIT_CLOCKS: no CS-high clock burst was ever seen
 
     ' Milestones for mark(). Ascending in execution order, so the last one in a truncated
     ' transcript is the phase that did not return. See mark() for why they are numbers.
@@ -1617,8 +1598,8 @@ CON ' ---- Capture control block, shared with the capture cog ----
     ' counted in POLL ITERATIONS, not sysclks, and it says so: the poll is TESTP + DJNZ, about
     ' 4 sysclks, so 1_024 polls is on the order of 4_096 sysclks -- ~36x the longest run above
     ' and a small fraction of the shortest hold below.
-    BUSY_LOW_POLLS  = 1_024                     ' consecutive MISO-low polls that mean "busy"
-    BUSY_ARM_SPIN   = 100_000_000               ' bounded overall wait, ~0.6 s at 350 MHz
+    BUSY_LOW_POLLS  = busmon.BUSY_LOW_POLLS        ' consecutive MISO-low polls that mean "busy"
+    BUSY_ARM_SPIN   = busmon.BUSY_ARM_SPIN         ' bounded overall wait, ~0.6 s at 350 MHz
 
     ' *** THE INIT-CLOCK TRIGGER'S CONSTANTS, AND THE SEPARATION THAT JUSTIFIES THEM. ***
     ' -D ARM_AT_INIT_CLOCKS arms on SCK activity while CS is HIGH. "CS high" alone is not enough,
@@ -1672,13 +1653,13 @@ CON ' ---- Capture control block, shared with the capture cog ----
     ' _CLKFREQ rather than counted in poll iterations, because iterations scale with sysclk
     ' while waitus() does not: a hand-tuned poll count becomes a different DURATION on every
     ' -D SYSCLK_* arm, and past 400 ms it would never fire at all.
-    INIT_QUIET_SYSCLKS = _CLKFREQ / 25_000      ' 40 us at every sysclk arm
+    INIT_QUIET_SYSCLKS = busmon.INIT_QUIET_SYSCLKS ' 40 us at every sysclk arm (mon's MON_CLKFREQ is _CLKFREQ)
     ' Rises that make it a BURST rather than a floating pin. The flush supplies 4_096, so the
     ' bar costs nothing; what it buys is that noise on an undriven pin cannot accumulate its
     ' way to a false burst across the 100 ms power-on delay. Must stay <= 511: it is a MOV
     ' immediate in the trigger.
-    INIT_FLUSH_RISES   = 64
-    INIT_ARM_SPAN      = _CLKFREQ * 3           ' bounded overall wait, 3 s, under CAP_WAIT_MS
+    INIT_FLUSH_RISES   = busmon.INIT_FLUSH_RISES
+    INIT_ARM_SPAN      = busmon.INIT_ARM_SPAN      ' bounded overall wait, 3 s, under CAP_WAIT_MS
     ' Samples the measured cell may miss the commanded one by and still be the same clock. The
     ' thing this check separates -- the recovery flush against the dummy clocks -- differs by a
     ' FACTOR OF EIGHT, so the tolerance costs the discriminator nothing and buys back a false
@@ -1731,14 +1712,9 @@ CON ' ---- The probe transaction ----
     DECODE_MAX    = 96                          ' decoded byte pairs retained for the report
     DECODE_SCAN   = 24                          ' how far into the stream to hunt the opcode
 
-    ' How many CS falls to let pass before arming. 1 = the first fall.
-#ifdef ARM_CS2
-    CS_ARM_NTH = 2
-#elseifdef ARM_CS3
-    CS_ARM_NTH = 3
-#else
-    CS_ARM_NTH = 1
-#endif
+    ' How many CS falls to let pass before arming. 1 = the first fall. The monitor's PASM
+    ' carries it as an immediate, chosen by -D ARM_CS2 / -D ARM_CS3.
+    CS_ARM_NTH = busmon.CS_ARM_NTH
 
     ' The known answer, from six sector reads counted in silicon: 512*8 = 4_096 data,
     ' +16 CRC16 = 4_112, remaining 624 = CMD17 + R1 + token poll + trailing clocks.
@@ -2099,9 +2075,6 @@ CON ' ---- The .cap export: getting a capture OFF the board, verifiably ----
     CERT_LCG_ADD    = 12_345
     CERT_LCG_SHIFT  = 16                        ' the byte is bits 23..16 of the new state
 
-OBJ
-    sd : "micro_sd_fat32_fs"
-
 DAT ' ---- capture target and the state shared with the capture cog ----
 
     capBuf      BYTE    0[CAP_BUF_BYTES]
@@ -2112,17 +2085,11 @@ DAT ' ---- capture target and the state shared with the capture cog ----
     ' the guard is not a guard against THAT MODE -- a streamer writes at sysclk rate with no
     ' bounds check of any kind, and a wrong count is a wrong count in any packing.
     capGuard    BYTE    CAP_SENTINEL[GUARD_SIZE]
-    capStack    LONG    0[64]
-    ' *** THE MISSING HALF. *** Sentinels AFTER the stack, because that is the direction it
-    ' grows. capStackHigh reports MARGIN rather than a yes/no: the stack is filled with
-    ' CAP_STACK_FILL before COGSPIN and scanned downward afterwards, so a run that came within
-    ' one long of the wall reads differently from one that used half of it. A guard alone
-    ' cannot tell those apart, and "it did not overflow this time" is not a margin.
-    capStackGuard LONG  CAP_STACK_FILL[STACK_GUARD_LONGS]
+    ' The capture cog's stack, its guard and its launch record live in the monitor (mon), which
+    ' fills the stack before every launch and reports its margin through busmon.stackUsed().
     capCtl      LONG    0[CTL_LONGS]
     capEvents   LONG    0[EVENT_MAX]
-    capCog      LONG    0
-    secBuf      BYTE    0[SECTOR_BYTES]
+    secBuf     BYTE    0[SECTOR_BYTES]
 
     rdT0        LONG    0                       ' caller: before the captured transaction
     rdT1        LONG    0                       ' caller: after it
@@ -2519,7 +2486,7 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     bytefill(@capGuard, CAP_SENTINEL, GUARD_SIZE)
 
     armCapture(capSamples())
-    if capCog == 0
+    if not busmon.launched()
         finish()
         return
     mark(MK_ARMED)
@@ -2725,7 +2692,7 @@ PRI declareBuild()
 #endif
     debug("  capture base=", udec_(CAP_BASE), "  samples=", udec_(capSamples()), ...
           "  buffer=", udec_(CAP_BUF_BYTES), " bytes")
-    debug("  mode word (no count) = ", uhex_long_(modeFor(CAP_BASE)), ...
+    debug("  mode word (no count) = ", uhex_long_(busmon.modeFor(CAP_BASE)), ...
           "   xfrq = ", uhex_long_(CAP_XFRQ))
     debug("  window = ", udec_(capSamples()), " sysclks (", udec_(capSamples() / (CLKFREQ / 1_000_000)), " us)")
     debug("  CS_ARM_NTH = ", udec_(CS_ARM_NTH), "   probe sector = ", uhex_long_(PROBE_SECTOR))
@@ -2795,19 +2762,6 @@ PRI capSamples() : count
 ' should say so: the day a second packing returns, one edit here fixes every call site.
 
     count := CAP_BUF_BYTES                       ' WFBYTE: one byte per sample
-
-
-PRI modeFor(pinBase) : mode
-' Build the streamer mode word for a capture based at pinBase.
-'
-' The base lives ONLY in D[22:20], the 32-pin group selector, because at 8 pins and wider
-' D[19:16] is entirely fixed by the mode (p2kbArchModesReference, field_notation). So the
-' base MUST be a multiple of 8; anything else carries into the config nibble and silently
-' selects a DIFFERENT MODE rather than a different pin. Composed with OR, never with +,
-' for the same reason (p2kbArchModesReference, field_notation_caveat / EF-065).
-
-    mode := CAP_MODE_8P
-    mode |= (pinBase / CAP_GROUP_SPAN) << CAP_GROUP_SHIFT
 
 
 PRI padPinFor(chIdx) : padPin
@@ -3516,420 +3470,21 @@ PRI armCapture(nSamples)
 ' and TEARS DOWN the WRFAST the streamer was writing through. A few samples land and then
 ' nothing. So the capture owns a cog and its whole sequence runs uninterrupted in cogexec.
 
-    ' One longfill clears the whole block, exactly as reduceSynthetic() does. Only the longs
-    ' that are NOT zero are then assigned: re-zeroing what longfill just zeroed reads as if
-    ' those two fields were special when they are simply already correct.
-    longfill(@capCtl, 0, CTL_LONGS)
-    capCtl[CTL_T0]     := -1                    ' -1, NOT 0: 0 is a legal GETCT value
-    capCtl[CTL_T1]     := -1
-    capCtl[CTL_MODE]   := modeFor(CAP_BASE)
-
-    if (CAP_BASE // CAP_GROUP_SPAN) <> 0
-        debug("  *** FATAL: capture base ", udec_(CAP_BASE), " is not a multiple of ", ...
-              udec_(CAP_GROUP_SPAN), ". At 8 pins and wider the base lives in D[22:20] and")
-        debug(zstr_(@pz049))
-        return
-    if nSamples < 1
-        debug("  *** FATAL: computed sample count is ", udec_(nSamples), ". Refusing to arm. ***")
-        return
-
-    if not launchCaptureCog(nSamples)
-        return
-    waitms(2)                                   '  let it reach the trigger poll
-
-
-PRI launchCaptureCog(nSamples) : ok
-' Start captureCog() on CAPTURE_COG, and only if that cog is free. The ONE launch site: both
-' the capture (armCapture) and the reducer self-test (reduceSynthetic) come through here, so
-' the id, the guard and the stack fill cannot differ between them.
-'
-' *** COGCHK FIRST, BECAUSE COGSPIN ON A FIXED ID IS NOT A REQUEST. *** COGSPIN(n, ...) with
-' n in 0..7 starts cog n and STOPS it first if it is running (P2KB p2kbSpin2Cogspin), and
-' COGCHK(n) reads 0 only when cog n is stopped (p2kbSpin2Cogchk). Launching without the check
-' could silently take the cog from whatever owns it -- the driver's worker, if it ever landed
-' there -- which is a second owner for that cog's pins.
-'
-' *** THE FILL IS PER LAUNCH, NOT PER RUN. *** fillCapStack() lays the watermark baseline down
-' before EVERY launch; see its own header.
-'
-' @param nSamples - Samples the capture cog is to take, or reduce on the self-test path
-' @returns ok - TRUE if the cog was started; FALSE (and capCog left 0) if it was refused
-
-    capCog := 0
-    if COGCHK(CAPTURE_COG)
-        debug("  *** CAPTURE COG REFUSED: COGCHK(", udec_(CAPTURE_COG), ") reads RUNNING. ***")
-        debug(zstr_(@pz050))
-        return FALSE
-    fillCapStack()
-    capCog := COGSPIN(CAPTURE_COG, captureCog(@capBuf, nSamples, @capEvents, @capCtl), @capStack) + 1
-    ok := capCog <> 0
+    ' The result is unused: a refusal leaves busmon.launched() FALSE, which the callers test.
+    busmon.arm(@capBuf, nSamples, @capEvents, @capCtl)
 
 
 PRI triggerCapture()
 ' Fire the capture. Called immediately before the driver API call so the window opens as
 ' close as possible to the traffic rather than a guessed number of microseconds earlier.
 
-    capCtl[CTL_TRIGGER] := 1
+    busmon.trigger()
 
 
-PRI captureCog(pBuf, nSamples, pEvents, pCtl) | mode, chunkCnt, remaining, tmp, addrTmp, prevState, evtCount, evtPtr, sampleIdx, csWait, csIdx, busyRun
-' Runs in its own cog. Everything after ORG is cogexec, so the FIFO is ours.
-'
-' Sequence, and the ORDER IS CERTIFIED -- do not reorder it:
-'   [NEIGHBOUR_56: configure monitors] -> trigger poll -> pre-arm WRFAST/SETXFRQ -> wait the
-'   Nth CS fall -> XINIT -> XCONT chain -> WAITXFI -> GETCT stamps -> event reduction ->
-'   [NEIGHBOUR_56: reset monitors] -> done.
-'
-' *** THE REDUCTION RUNS STRICTLY AFTER WAITXFI, SO IT CANNOT PERTURB THE CAPTURE. *** It
-' also re-purposes the FIFO for reading, and RDFAST waits for the prior WRFAST to finish
-' (p2kbArchFifo, rdfast timing: "2 clocks, or waits for prior WRFAST to finish + 10-17
-' clocks"), which is what flushes the tail of the capture into hub before we read it back.
-'
-' *** WHY WRFAST IS PRE-ARMED BEFORE THE CS POLL. *** It leaves only XINIT between detecting
-' the CS fall and opening the window, so the blind spot is a handful of sysclks rather than
-' the dozen a full arm-up would cost. TESTP is an ordinary pin read, not a FIFO instruction,
-' so polling here is legal.
-'
-' *** THE TRIGGER PINS ARE THE LANE PINS, NEVER A BUS PIN RUNNING A SMART PIN. *** Every
-' TESTP below names a LANE_* pin: on the landed-pad layout a landing pad, a PLAIN pin; on the
-' neighbour layout a monitor with smart mode off, or CS on P60, which the driver drives as
-' plain GPIO. Each one's IN is a LEVEL. TESTP on a pin running a smart pin returns the SMART
-' PIN'S IN FLAG instead -- the trap that made an earlier skip loop count per-byte completion
-' flags and hang on a threshold it could never reach.
-'
-' *** -D NEIGHBOUR_56: THIS COG OWNS THE THREE MONITOR PINS. *** It configures them before the
-' trigger poll -- smart mode off, %AAAA routed from the bus pin, DIR low -- and resets them to
-' the default (WRPIN #0) as its last act, so no other cog ever configures them and none is left
-' configured after a completed capture. The reducer self-test path skips the configuration.
-' DIRL clears only THIS cog's DIR bit; DIR is ORed across cogs, and nothing else in this
-' vehicle raises DIR on P56, P57 or P63 in this build.
+PRI waitCapture(msLimit) : ok
+' Wait for the capture cog to report completion, then reclaim the cog (busmon.waitDone).
 
-    ORG
-              MOV       addrTmp, pCtl
-              ADD       addrTmp, #CTLB_REDUCE
-              RDLONG    tmp, addrTmp            '  self-test path: reduce a synthetic buffer
-              TJNZ      tmp, #.reduce
-
-              MOV       addrTmp, pCtl
-              ADD       addrTmp, #CTLB_MODE
-              RDLONG    mode, addrTmp           '  mode word WITHOUT the count field
-
-#ifdef NEIGHBOUR_56
-              '  Configure while DIR is low (p2kbPasm2Wrpin, critical_requirement); the monitors
-              '  are inputs and stay that way -- raising DIR would drive the net they watch
-              '  (p2kbArchPinCapture, dir_rule_does_not_apply_here).
-              DIRL      #MON_MOSI_PIN
-              DIRL      #MON_MISO_PIN
-              DIRL      #MON_SCK_PIN
-              WRPIN     ##MON_ROUTE_MOSI, #MON_MOSI_PIN  '  P56: smart off, A <- P59 MOSI
-              WRPIN     ##MON_ROUTE_MISO, #MON_MISO_PIN  '  P57: smart off, A <- P58 MISO
-              WRPIN     ##MON_ROUTE_SCK, #MON_SCK_PIN    '  P63: smart off, A <- P61 SCK
-#endif
-
-.poll         RDLONG    tmp, pCtl               '  CTL_TRIGGER is offset 0
-              TJZ       tmp, #.poll
-
-              MOV       addrTmp, pCtl
-              ADD       addrTmp, #CTLB_STAGE
-              MOV       tmp, #STAGE_TRIGGERED
-              WRLONG    tmp, addrTmp
-
-              WRFAST    #0, pBuf                '  block size 0 = max (1 MB): no wrap
-              SETXFRQ   ##CAP_XFRQ              '  1 sample per sysclk
-
-#ifdef ARM_AT_INIT_CLOCKS
-              '  *** ARM ON SCK ACTIVITY WHILE CS IS HIGH. THAT SIGNATURE IS INIT'S ALONE. ***
-              '  The SD spec requires the 74+ pre-CMD0 clocks be sent DESELECTED, and the driver
-              '  sends INIT_DUMMY_BYTES of them that way. Every framed transaction on this bus
-              '  pulls CS LOW first, always -- so a clock burst with CS high cannot be one, and
-              '  no CS-fall-armed window can ever contain these edges. That is the gap this arm
-              '  closes, and it is why the trigger cannot be a variation on the CS census above.
-              '
-              '  *** THE HARD PART IS NOT FINDING CLOCKS WITH CS HIGH. IT IS FINDING THE RIGHT
-              '  *** ONES: THERE ARE TWO SUCH BURSTS IN ONE initCard(), AND THE WRONG ONE COMES
-              '  *** FIRST. *** Step 3's recovery flush bit-bangs RECOVERY_FLUSH_CLKS = 4_096
-              '  cycles with pinh/pinl and waitus(10) either side, CS high throughout, ~82 ms of
-              '  them, and up to RECOVERY_BUSY_TIMEOUT_CLKS more while MISO stays low. A naive
-              '  first-rise-with-CS-high trigger lands there and photographs a bit-banged flush
-              '  while the transcript claims the dummy clocks.
-              '
-              '  *** SO THE TRIGGER IS ANCHORED ON THE FLUSH RATHER THAN AGAINST IT. *** The
-              '  order is structural and cannot be reordered by any build flag: flush, then a
-              '  silence, then the dummy clocks. Three states:
-              '
-              '    A  count INIT_FLUSH_RISES SCK rises with CS high -- positively identify the
-              '       flush. The count RESTARTS if SCK goes quiet before it completes, so a
-              '       floating pin cannot accumulate its way to a false burst over 100 ms.
-              '    B  wait for SCK to stay LOW for INIT_QUIET_SYSCLKS with CS still high. Inside
-              '       the flush the gaps are waitus(10) = 10 us; the gap AFTER it is the smart-pin
-              '       settle, >= 100 us in the shipping driver and 400 ms under the driver's
-              '       -D SD_INIT_SETTLE_PROBE limb. *** THE THRESHOLD IS BELOW BOTH SETTLES AND
-              '       ABOVE THE FLUSH GAP ON PURPOSE, so this arm behaves identically whichever
-              '       way the driver was built. A threshold tuned to the 400 ms probe limb would
-              '       never fire on the shipping driver at all.
-              '    C  the NEXT rise is the first dummy clock. The window opens there.
-              '
-              '  *** WHAT SAMPLE 0 IS, EXACTLY, AND WHAT IS THEREFORE NOT IN THE RECORD. *** The
-              '  detect loop is four instructions and XINIT is six more, so the window opens
-              '  within ~20 sysclks AFTER the arming rise -- roughly 2 % of one INIT_CELL. The
-              '  FIRST RISING EDGE ITSELF LANDS JUST BEFORE SAMPLE 0 AND IS NOT IN THE RECORD.
-              '  Sample 0 sits inside bit 1's high phase; bit 1's FALL and every edge after it
-              '  are captured, so cells 2..80 are complete and the first cell contributes its low
-              '  phase only. That is stated here, in declareBuild() and in the report, because an
-              '  edge missing from a waveform is exactly the kind of absence a reader will
-              '  otherwise attribute to the card.
-              '
-              '  The state-C loop deliberately drops the CS test that states A and B carry: it
-              '  buys back arming latency, and a CS fall inside the window is not silently
-              '  tolerated -- reportInitClocks() looks for one in the captured stream and says so.
-              GETCT     csWait
-              ADD       csWait, ##INIT_ARM_SPAN
-.icrst        MOV       csIdx, #INIT_FLUSH_RISES        '  rises still needed to call it a burst
-              MOV       chunkCnt, #0                    '  last SCK level seen; chunk plan is unused here
-              GETCT     busyRun
-              ADD       busyRun, ##INIT_QUIET_SYSCLKS   '  deadline the quiet run must reach
-.icpoll       TESTP     #LANE_CS_PIN             wc     '  C = pin level; CS must stay HIGH
-      if_nc   JMP       #.icover
-              TESTP     #LANE_SCK_PIN            wc
-      if_nc   JMP       #.iclow
-              GETCT     busyRun                         '  SCK high: the burst is alive, push the
-              ADD       busyRun, ##INIT_QUIET_SYSCLKS   '  quiet deadline out again
-              TJNZ      chunkCnt, #.icnext              '  already high: not a NEW rise
-              MOV       chunkCnt, #1
-              TJZ       csIdx, #.icnext                 '  already have enough rises
-              SUB       csIdx, #1
-              JMP       #.icnext
-.iclow        MOV       chunkCnt, #0
-              '  *** EVERY DEADLINE TEST BELOW IS A SIGNED DIFFERENCE, AND THAT IS NOT A STYLE
-              '  *** CHOICE. *** GETCT free-runs and wraps every 12.3 s at 350 MHz. An UNSIGNED
-              '  compare against `now + span` reads as EXPIRED for the whole interval after the
-              '  deadline wraps and before the counter does -- and with a 3 s span that is about
-              '  a quarter of every 12.3 s cycle, so roughly one run in four would refuse to arm
-              '  and report STAGE_NO_INIT_CLK with nothing wrong. SUB then TJS tests the SIGN of
-              '  the difference, which is wrap-correct for any span under 2^31; INIT_ARM_SPAN is
-              '  1_050_000_000 at 350 MHz, half of it.
-              GETCT     prevState
-              SUB       prevState, busyRun
-              TJS       prevState, #.icnext             '  negative: not yet at the quiet deadline
-              TJZ       csIdx, #.icwatch                '  quiet AND a burst preceded it: ARM
-              JMP       #.icover                        '  quiet with no burst behind it: restart
-.icnext       GETCT     prevState
-              SUB       prevState, csWait
-              TJS       prevState, #.icpoll             '  negative: still inside the overall bound
-              JMP       #.noinit
-.icover       GETCT     prevState
-              SUB       prevState, csWait
-              TJS       prevState, #.icrst
-              JMP       #.noinit
-.icwatch      TESTP     #LANE_SCK_PIN            wc     '  the first rise after the silence
-      if_c    JMP       #.icgo
-              GETCT     prevState
-              SUB       prevState, csWait
-              TJS       prevState, #.icwatch
-.noinit       MOV       addrTmp, pCtl
-              ADD       addrTmp, #CTLB_STAGE
-              MOV       tmp, #STAGE_NO_INIT_CLK
-              WRLONG    tmp, addrTmp
-              JMP       #.finish
-.icgo
-#else
-              '  *** EVERY ARM NOW WAITS FOR CS. *** The certify arm used to jump straight to
-              '  .gotcs and open on the software trigger, because G3 needed the CS EDGE ITSELF
-              '  inside the window and arming ON the fall puts that edge a few sysclks ahead of
-              '  sample 0 where nothing can measure it. That arm is retired, so the trigger-open
-              '  path went with it and there is one arming rule again.
-              '
-              '  *** ARM ON THE Nth CS FALL, AND ONLY AFTER CS HAS BEEN SEEN HIGH. ***
-              '  prevState starts at 1 -- "a low has already been seen" -- so a bus that is
-              '  ALREADY low when we begin polling cannot be mistaken for a fresh fall and
-              '  arm us in the middle of somebody else's transaction.
-              MOV       csIdx, #CS_ARM_NTH
-              MOV       prevState, #1
-              MOV       csWait, ##100_000_000   '  bounded spin, ~0.6 s at 350 MHz
-.cswait       TESTP     #LANE_CS_PIN             wc  '  C = pin level; CS is active LOW
-      if_nc   JMP       #.cslow
-              MOV       prevState, #0           '  CS high: re-arm the fall detector
-              JMP       #.csnext
-.cslow        TJNZ      prevState, #.csnext     '  already low: not a NEW fall
-              MOV       prevState, #1
-              DJNZ      csIdx, #.csnext         '  counted one fall; is it the Nth?
-              JMP       #.gotcs
-.csnext       DJNZ      csWait, #.cswait
-              MOV       addrTmp, pCtl
-              ADD       addrTmp, #CTLB_STAGE
-              MOV       tmp, #STAGE_NO_CS
-              WRLONG    tmp, addrTmp
-              JMP       #.finish
-
-.gotcs
-#endif
-#ifdef ARM_AT_BUSY_RELEASE
-              '  *** OPEN THE WINDOW ON THE BUSY RELEASE, NOT ON THE ARMING FALL. ***
-              '  Row W13 -- the trailing clocks and the CS rise at the end of a write -- is
-              '  unreachable from a fall-armed window: 229_376 samples is 655 us at 350 MHz and
-              '  the programming busy runs into the milliseconds, so the window closes with CS
-              '  still asserted. A fall-armed write capture is exactly that: one envelope,
-              '  cs_rise = None. Waiting the busy out here puts the window on the ONLY part of
-              '  the transaction that carries the edges W13 asks for.
-              '
-              '  This poll costs the bus NOTHING -- it is a separate cog reading the MISO lane
-              '  with TESTP, which returns a LEVEL because that lane is a plain landing pad or a
-              '  monitor with smart mode off.
-              '
-              '  FIRST find a LOW RUN long enough to be the busy hold (short runs of zero bits
-              '  in ordinary traffic are rejected by BUSY_LOW_POLLS), THEN hold until it lifts.
-              '  Both waits are bounded, and a bound that expires reports STAGE_NO_BUSY rather
-              '  than hanging the run.
-              MOV       csWait, ##BUSY_ARM_SPIN
-.brnext       MOV       busyRun, ##BUSY_LOW_POLLS
-.brpoll       TESTP     #LANE_MISO_PIN           wc  '  C = pin level; busy is held LOW
-      if_c    JMP       #.brhigh
-              DJNZ      busyRun, #.brpoll        '  still low: keep counting this run
-              JMP       #.brhold                 '  low long enough -- this IS the busy hold
-.brhigh       DJNZ      csWait, #.brnext         '  high: abandon the run, keep looking
-              JMP       #.nobusy
-.brhold       MOV       csIdx, ##BUSY_ARM_SPIN   '  csIdx is free -- the CS arm finished with it
-.brrel        TESTP     #LANE_MISO_PIN           wc
-      if_c    JMP       #.brgo                   '  released: open the window HERE
-              DJNZ      csIdx, #.brrel
-.nobusy       MOV       addrTmp, pCtl
-              ADD       addrTmp, #CTLB_STAGE
-              MOV       tmp, #STAGE_NO_BUSY
-              WRLONG    tmp, addrTmp
-              JMP       #.finish
-.brgo
-#endif
-#ifdef ARM_AT_BURST
-              '  *** DELIBERATE DELAY BETWEEN THE ARMING FALL AND THE WINDOW OPENING. ***
-              '  Compiled in only under ARM_AT_BURST so every other arm is byte-identical and
-              '  no existing measurement moves. WAITX is exact and adds no jitter; T0 is still
-              '  stamped immediately after XINIT, so the placement report stays truthful.
-              MOV       tmp, ##ARM_DELAY
-              WAITX     tmp
-#endif
-              MOV       remaining, nSamples
-              MOV       chunkCnt, remaining
-              FLE       chunkCnt, ##CAP_CHUNK_MAX
-              MOV       tmp, mode
-              OR        tmp, chunkCnt
-              XINIT     tmp, #0                 '  <<< THE WINDOW OPENS HERE
-              SUB       remaining, chunkCnt
-
-              GETCT     tmp                     '  stamp FIRST: T0 is ~2 clocks after XINIT
-              MOV       addrTmp, pCtl
-              ADD       addrTmp, #CTLB_T0
-              WRLONG    tmp, addrTmp
-              MOV       addrTmp, pCtl
-              ADD       addrTmp, #CTLB_STAGE
-              MOV       tmp, #STAGE_CS_LOW
-              WRLONG    tmp, addrTmp
-
-              '  *** THE CHAIN. XCONT continues PHASE, so the sample grid does not break at
-              '  a chunk boundary -- that is gate G6, and checkChainSeams() tests it on the
-              '  captured data rather than trusting this comment.
-              '
-              '  *** NO SETQ ANYWHERE NEAR THIS LOOP, AND THAT IS DELIBERATE. *** SETQ before
-              '  XINIT/XCONT sets the NCO frequency atomically with the command, which is how
-              '  a VARIABLE-RATE write capture would decimate through the programming busy
-              '  period (gate G7). It is NOT BUILT here. If it ever is, note
-              '  that SETQ immediately before WAITXMT arms a TIMEOUT instead
-              '  (p2kbPasm2Waitxmt) -- those two must never end up adjacent in that order.
-              '  This loop needs no WAITXMT at all: XCONT "stalls until the command buffer is
-              '  empty if the buffer is full" (p2kbPasm2Xcont), which is the whole handshake.
-              TJZ       remaining, #.waitfin
-.chain        MOV       chunkCnt, remaining
-              FLE       chunkCnt, ##CAP_CHUNK_MAX
-              MOV       tmp, mode
-              OR        tmp, chunkCnt
-              XCONT     tmp, #0
-              SUB       remaining, chunkCnt
-              TJNZ      remaining, #.chain
-
-.waitfin      WAITXFI                           '  block HERE, in cogexec, to completion
-              GETCT     tmp                     '  stamp: capture CLOSES
-              MOV       addrTmp, pCtl
-              ADD       addrTmp, #CTLB_T1
-              WRLONG    tmp, addrTmp
-
-              MOV       addrTmp, pCtl
-              ADD       addrTmp, #CTLB_STAGE
-              MOV       tmp, #STAGE_STREAMED
-              WRLONG    tmp, addrTmp
-
-              GETPTR    tmp                     '  where the FIFO write pointer stands
-              SUB       tmp, pBuf
-              MOV       addrTmp, pCtl
-              ADD       addrTmp, #CTLB_ENDPTR
-              WRLONG    tmp, addrTmp
-
-              '  *** THE PACKING TEST IS GONE, WITH THE ONLY PACKING THAT COULD FAIL IT. ***
-              '  Mode %1111 was 16-pin WFWORD -- two bytes per sample against a BYTE reducer --
-              '  so the cog tested D[31:28] here and took a .noreduce exit rather than run the
-              '  reducer under a model that did not hold. There is one capture mode now, it is
-              '  WFBYTE, and the reduction runs unconditionally. If a second packing is ever
-              '  added, THE TEST COMES BACK WITH IT: reducing under the wrong model produces a
-              '  number, not an error.
-
-.reduce       RDFAST    #0, pBuf                '  waits for the WRFAST to finish -> flushed
-              MOV       evtCount, #0
-              MOV       sampleIdx, #0
-              MOV       evtPtr, pEvents
-              MOV       prevState, ##$1FF       '  impossible nibble: forces an event at 0
-.redloop      RFBYTE    tmp
-              AND       tmp, #CH_MASK           '  bits that carry no SD lane -- MASK THEM OUT
-              CMP       tmp, prevState           wz
-      if_z    JMP       #.rednext
-              MOV       prevState, tmp
-              MOV       chunkCnt, sampleIdx     '  chunk plan is finished; reused as the event
-              SHL       chunkCnt, #EVENT_IDX_SHIFT
-              OR        chunkCnt, tmp
-              WRLONG    chunkCnt, evtPtr
-              ADD       evtPtr, #4
-              ADD       evtCount, #1
-              CMP       evtCount, ##EVENT_MAX    wc
-      if_nc   JMP       #.reddone
-.rednext      ADD       sampleIdx, #1
-              CMP       sampleIdx, nSamples      wc
-      if_c    JMP       #.redloop
-
-.reddone      MOV       addrTmp, pCtl
-              ADD       addrTmp, #CTLB_EVENTS
-              WRLONG    evtCount, addrTmp
-              MOV       addrTmp, pCtl
-              ADD       addrTmp, #CTLB_STAGE
-              MOV       tmp, #STAGE_REDUCED
-              WRLONG    tmp, addrTmp
-              JMP       #.finish
-
-.finish
-#ifdef NEIGHBOUR_56
-              '  Release the monitors BEFORE reporting done, so the caller never sees a finished
-              '  capture with a monitor still routed. WRPIN #0 returns each to the default.
-              WRPIN     #0, #MON_MOSI_PIN
-              WRPIN     #0, #MON_MISO_PIN
-              WRPIN     #0, #MON_SCK_PIN
-#endif
-              MOV       addrTmp, pCtl
-              ADD       addrTmp, #CTLB_DONE
-              MOV       tmp, #1
-              WRLONG    tmp, addrTmp
-    END
-
-
-PRI waitCapture(msLimit) : ok | deadline
-' Wait for the capture cog to report completion, then reclaim the cog.
-
-    deadline := GETMS() + msLimit
-    ok := FALSE
-    repeat
-        if capCtl[CTL_DONE] <> 0
-            ok := TRUE
-            quit
-        if GETMS() - deadline > 0
-            quit
-    if capCog > 0
-        cogstop(capCog - 1)
-        capCog := 0
+    ok := busmon.waitDone(msLimit)
 
 
 PRI reportStageStall()
@@ -4003,53 +3558,9 @@ PRI guardIntact() : ok | idx
             quit
 
 
-PRI stackGuardIntact() : ok | idx
-' Every sentinel past the capture cog's stack still CAP_STACK_FILL.
-'
-' *** THIS IS A DIFFERENT QUESTION FROM guardIntact() AND THE TWO MUST NOT BE CONFLATED. ***
-' guardIntact() asks whether the STREAMER stayed inside capBuf. This asks whether the capture
-' COG stayed inside its 64 longs. They fail in opposite directions in DAT and neither can see
-' the other's fault.
-'
-' @returns ok - TRUE if no sentinel past the stack has been disturbed
-
-    ok := TRUE
-    repeat idx from 0 to STACK_GUARD_LONGS - 1
-        if capStackGuard[idx] <> CAP_STACK_FILL
-            ok := FALSE
-            quit
-
-
-PRI stackHighWater() : used | idx
-' How many of capStack's 64 longs the capture cog actually touched.
-'
-' *** SCANNED DOWNWARD, AND THE DIRECTION IS THE WHOLE POINT. *** A stack is written from the
-' bottom up, so the first long from the TOP that is no longer CAP_STACK_FILL is the deepest
-' the cog ever reached. Scanning upward would stop at the first untouched long and report a
-' floor of whatever the current call happened to use.
-'
-' *** IT IS A FLOOR, NOT A PEAK, IN ONE CASE: if the cog wrote CAP_STACK_FILL as DATA, that long
-' reads as untouched. $CCCC_CCCC is not a value this capture cog computes, but the reading is
-' reported as "used" rather than "high water" so nobody promotes it to a guarantee.
-'
-' @returns used - Longs touched, 0..64
-
-    used := 0
-    repeat idx from 63 to 0
-        if capStack[idx] <> CAP_STACK_FILL
-            used := idx + 1
-            quit
-
-
-PRI fillCapStack() | idx
-' Lay the sentinel down before the cog is launched, so the watermark has a baseline.
-' *** MUST RUN BEFORE EVERY COGSPIN OF captureCog, NOT ONCE AT STARTUP: *** the second launch
-' would otherwise measure the first launch's marks and report a watermark nobody made.
-
-    repeat idx from 0 to 63
-        capStack[idx] := CAP_STACK_FILL
-    repeat idx from 0 to STACK_GUARD_LONGS - 1
-        capStackGuard[idx] := CAP_STACK_FILL
+' The capture cog's stack guard and high-water mark are the monitor's: busmon.stackIntact() asks
+' whether the COG stayed inside its stack, which guardIntact() above cannot see (it asks
+' whether the STREAMER stayed inside capBuf). The two fail in opposite directions in DAT.
 
 
 PRI captureLanded() : landed | idx, nonSentinel
@@ -5733,7 +5244,7 @@ PRI runInitClockCapture() : capUsable | status, capOk
     bytefill(@capGuard, CAP_SENTINEL, GUARD_SIZE)
 
     armCapture(capSamples())
-    if capCog == 0
+    if not busmon.launched()
         return
     mark(MK_ARMED)
     triggerCapture()
@@ -6370,7 +5881,7 @@ PRI reduceSynthetic(nSamples) : events
 
     longfill(@capCtl, 0, CTL_LONGS)
     capCtl[CTL_REDUCE] := 1
-    if not launchCaptureCog(nSamples)
+    if not busmon.launch(@capBuf, nSamples, @capEvents, @capCtl)
         return
     waitCapture(CAP_WAIT_MS)
     events := capCtl[CTL_EVENTS]
@@ -6964,9 +6475,9 @@ PRI exportCapture(pBuf, nBytes, halfPeriod, spiHz) | offset, chunk, seqNo, idx
     ' read only at the start certifies the start.
     '
     ' *** THE TWO GUARDS ANSWER DIFFERENT QUESTIONS AND BOTH ARE REPORTED SEPARATELY. capGuard
-    ' sits at the END of capBuf and catches a STREAMER overrun. capStackGuard sits past
-    ' capStack and catches the capture COG outgrowing its 64 longs -- which grows the other
-    ' way, into capCtl and capEvents, where capGuard could never see it.
+    ' sits at the END of capBuf and catches a STREAMER overrun. The monitor's stack guard sits
+    ' past its stack and catches the capture COG outgrowing its 64 longs -- which grows the
+    ' other way, into the monitor's own launch record, where capGuard could never see it.
     '
     ' *** THE WATERMARK IS A SNAPSHOT, NOT A FINAL FIGURE, WHENEVER THE CAPTURE COG IS STILL
     ' RUNNING. It is reported anyway: a reading taken while the cog lives is a FLOOR on what
@@ -6974,9 +6485,9 @@ PRI exportCapture(pBuf, nBytes, halfPeriod, spiHz) | offset, chunk, seqNo, idx
     capPutStr(@capPostGuard)
     capPutStr(verdictWord(guardIntact()))
     capPutStr(@capPostStack)
-    capPutStr(verdictWord(stackGuardIntact()))
+    capPutStr(verdictWord(busmon.stackIntact()))
     capPutStr(@capPostUsed)
-    capPutDec(stackHighWater())
+    capPutDec(busmon.stackUsed())
     capPutStr(@capPostOf)
     capEmitLine()
 
@@ -7049,7 +6560,7 @@ PRI exportHeader(nBytes, halfPeriod, spiHz) | chIdx, pTok, joined
     capField(@kvCellgap, halfPeriod * 2)
     capField(@kvSpihz, spiHz)
     capFieldHex(@kvXfrq, CAP_XFRQ, 8)
-    capFieldHex(@kvMode, modeFor(CAP_BASE), 8)
+    capFieldHex(@kvMode, busmon.modeFor(CAP_BASE), 8)
     capField(@kvChunkmax, CAP_CHUNK_MAX)
     capField(@kvArmdelay, ARM_DELAY)
     capField(@kvCsarm, CS_ARM_NTH)
@@ -8523,10 +8034,6 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
     pz046    BYTE    "  warm-up read OK -- the measured transaction is NOT the first after init", 0
     pz047    BYTE    "  *** NO WARM-UP: the measured transaction IS the first after init. ***", 13, 10
              BYTE    "  *** This class of card has been measured stalling ~26x on its first access. ***", 0
-    pz049    BYTE    "  *** an unaligned value changes the MODE, not the window. Refusing to arm.", 0
-    pz050    BYTE    "  *** COGSPIN on a fixed id STOPS a cog already running there, so this build", 13, 10
-             BYTE    "  *** will not take the capture cog's id from whatever owns it. Nothing was", 13, 10
-             BYTE    "  *** captured. Find what started a cog on that id before re-running. ***", 0
     pz051    BYTE    "  *** capture cog did not report completion in time ***", 0
     pz052    BYTE    "    0 = NEVER SAW THE TRIGGER. Check COGSPIN launched and that the cog", 0
     pz053    BYTE    "        polls @capCtl -- CTL_TRIGGER is the first long of that block.", 0
