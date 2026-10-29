@@ -30,8 +30,8 @@ CON
 
   ' *** THE OBSERVER DRIVES NO PIN, AND THAT IS A RULE, NOT AN OMISSION. ***
   ' A heartbeat pin "compiled and off" behind `if HEARTBEAT_PIN >= 0` with
-  ' HEARTBEAT_PIN = -1 is a trap: pnut-ts v1.55.5 folds a constant `>=` as UNSIGNED, so the
-  ' guard compiles TRUE and the observer runs pinlow(-1) -- a pin field covering
+  ' HEARTBEAT_PIN = -1 is a trap: a pnut-ts that folds a constant `>=` as UNSIGNED (v1.55.5
+  ' did) compiles the guard TRUE and the observer runs pinlow(-1) -- a pin field covering
   ' P32..P63 -- then toggles and floats it. That drives the SD socket's MISO from cog 0
   ' during every suite's mount and breaks mount outright.
   ' Cog 0 observes; it touches no pin.
@@ -50,11 +50,10 @@ CON
   SUITE_TIMEOUT_MS   = 600_000
 
   ' Quiet period between program start and a suite's first debug byte, so the loader's
-  ' checksum acknowledgement is not raced. 250 ms is chosen against the two measured points
-  ' rather than picked: a suite emitting within ~10 ms races it in the majority of attempts,
-  ' and SD_card_identify's incidental ~1.2 s gap never has. It costs 250 ms once per run
-  ' against runs that currently need several attempts to land one reading.
-  ' See prepWatchedStack() for the mechanism and the bench measurements.
+  ' checksum acknowledgement is not raced. A suite emitting within ~10 ms races it in the
+  ' majority of attempts, while a ~1.2 s gap never does; 250 ms sits well clear of the
+  ' former. It costs 250 ms once per run.
+  ' See prepWatchedStack() for the mechanism.
   LOADER_SETTLE_MS   = 250
 
   ' Mirrors micro_sd_fat32_fs.reportStackDepth()'s "this build cannot answer" return.
@@ -156,7 +155,7 @@ DAT { card profile cache - populated by cacheCardProfile() }
 ' clean compile never produces.
 '
 ' The watermark arrives as VALUES, passed in by the suite -- which already has the
-' driver -- exactly as cacheCardProfile() has always taken its readings. See
+' driver -- exactly as cacheCardProfile() takes its readings. See
 ' ShowTestEndCounts().
 '
 ' The observer needs the worker's stack state on every progress tick as well, including
@@ -205,7 +204,7 @@ PUB showSubTestResults() | passScaled, failScaled, total, executed
 ''
 '' A test whose executed sub-check count is not a whole multiple of the declared
 '' subTestPer FAILS -- a partial record means declared checks never ran, which
-'' previously scored as a full pass.
+'' would otherwise score as a full pass.
 
     executed := passCountSub + failCountSub
     if executed == 0
@@ -219,10 +218,9 @@ PUB showSubTestResults() | passScaled, failScaled, total, executed
         failScaled := total - passScaled
         ' *** exec= AND decl= ARE PRINTED ON EVERY PASS, NOT ONLY ON THE SHORTFALL. ***
         ' Two back-to-back runs of the same binary on the same card can differ in
-        ' EXACTLY ONE test -- one printing "count=1, Pass: 1" and the other
-        ' "SUB-CHECK SHORTFALL: 31 executed, 2 declared", on a test whose source contains
-        ' exactly two sub-checks and no loop. Printing both operands makes such a case
-        ' diagnosable from the artifact.
+        ' exactly one test -- one printing "count=1, Pass: 1" and the other
+        ' "SUB-CHECK SHORTFALL: 31 executed, 2 declared". Printing both operands makes
+        ' such a case diagnosable from the artifact.
         '
         ' *** THE POINT IS NOT THAT count= IS WRONG. It is that a PASSING record that printed a
         ' quotient and threw away both operands would leave a reader unable to tell a healthy
@@ -251,8 +249,8 @@ PUB ShowTestEndCounts(stackDepth, stackSizeLongs) | pMsg
 '' @param stackSizeLongs - the driver's compiled sd.STACK_SIZE. Pass 0 from a suite with
 ''                     no driver, which suppresses the watermark line entirely.
 ''
-'' WHY THE CALLER SUPPLIES THESE. This object used to declare its own micro_sd_fat32_fs and
-'' read them itself, which put a second path to the driver into every driver-bearing suite
+'' WHY THE CALLER SUPPLIES THESE. This object cannot declare its own micro_sd_fat32_fs and
+'' read them itself: that would put a second path to the driver into every driver-bearing suite
 '' and a whole driver into SD_RT_fifo_tests, which has no worker cog. The suite already holds
 '' the driver, so it reads the two values and hands them over -- the same shape
 '' cacheCardProfile() has always used.
@@ -273,8 +271,8 @@ PUB ShowTestEndCounts(stackDepth, stackSizeLongs) | pMsg
     if numberTests <> passCount + failCount
       pMsg := (numberTests > passCount + failCount) ? @"missing" : @"extra"
       debug("*  BAD TEST COUNTS: ", udec_(numberTests), " <> ", udec_(passCount + failCount), " (", zstr_(pMsg), " ", udec_(abs(numberTests - (passCount + failCount))), " tests)")
-      ' A startTest() whose body recorded nothing used to vanish GREEN: the only
-      ' trace was the warning line above, and the harness parses ONLY the totals
+      ' A startTest() whose body recorded nothing would vanish GREEN: the only
+      ' trace is the warning line above, and the harness parses ONLY the totals
       ' line below. Score the discrepancy as failures so the parsed line carries it.
       failCount += abs(numberTests - (passCount + failCount))
     debug("* ", udec_(numberTests), " Tests - Pass: ", udec_(passCount), ", Fail: ", udec_(failCount))
@@ -860,17 +858,15 @@ PUB prepWatchedStack(pStack, nStackLongs)
   ' *** SAY NOTHING UNTIL THE LOADER HAS FINISHED. *** This runs before any suite's first
   ' debug output, which is why it is here and not in each of the thirty go() methods.
   '
-  ' MEASURED, and it escalates with instrumentation rather than being a fixed hazard: a
-  ' suite with heavy early debug output failed the loader's checksum verification
-  ' 8 of 15 times in one session against 4 of 130 in earlier logs, and the rate rose
-  ' (0 of 3, then 1 of 3, then 7 of 9) as debug output grew.
+  ' The hazard escalates with instrumentation rather than being fixed: the more debug
+  ' output a suite emits early, the more often the loader's checksum verification fails.
   '
-  ' IT IS A RACE, NOT A BAD BINARY. In every failed attempt the program downloaded and RAN
+  ' IT IS A RACE, NOT A BAD BINARY. In a failed attempt the program downloaded and RAN
   ' -- cogs init, banner, tests -- and the "checksum verification FAILED (! received)" line
-  ' arrived about 700 ms AFTER it was already emitting. A suite that speaks within ~10 ms of
+  ' arrives about 700 ms AFTER it is already emitting. A suite that speaks within ~10 ms of
   ' load collides with the acknowledgement byte the host is still waiting to read.
-  ' SD_card_identify does not race it, and the control is instructive: nothing was designed
-  ' in, its initCardOnly() simply takes about 1.2 s before the first debug line.
+  ' A program that is quiet for about 1.2 s before its first debug line (as
+  ' SD_card_identify's initCardOnly() is) does not race it.
   '
   ' So the requirement is not "add a delay somewhere" -- it is that a P2 program must not
   ' transmit on the debug channel until the loader's handshake is done. This is that, stated
@@ -992,9 +988,9 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorker
 ''
 '' WHY THIS IS A SECOND WATERMARK AND NOT A DUPLICATE OF THE DRIVER'S.
 '' reportStackDepth() measures the WORKER cog's stack, which is the driver's business.
-'' This measures the stack the TEST BODY runs on, which nothing has ever measured: every
-'' suite ran on cog 0, whose stack belongs to the interpreter and carries no guard, so a
-'' test that ran off the end of it corrupted whatever lay beyond and produced no signal at
+'' This measures the stack the TEST BODY runs on, which nothing else measures: a suite on
+'' cog 0 would run on a stack that belongs to the interpreter and carries no guard, so a
+'' test that ran off the end of it would corrupt whatever lay beyond and produce no signal at
 '' all. P2KB states the stake plainly -- "Stack overflow is not detected." The only way to
 '' see one is to own the stack and look.
 ''
@@ -1002,8 +998,8 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorker
 '' run_regression.sh parses both and takes the last match, so a prefix one line shares with
 '' the other is a line that can be read as the other.
 ''
-'' A TIMEOUT IS A REPORT, NOT A HANG. A suite that never sets its done flag used to reach
-'' the harness timeout having said nothing at all, so a hung suite and a dead board looked
+'' A TIMEOUT IS A REPORT, NOT A HANG. A suite that never sets its done flag would reach
+'' the harness timeout having said nothing at all, so a hung suite and a dead board would look
 '' identical. Here the observer gives up on its own terms and still reports depth and
 '' guard, which is what says whether the suite died OF its stack or merely near it.
 ''
@@ -1171,10 +1167,10 @@ PRI reportStackTick(elapsedMs, pStack, nStackLongs, pWorkerState) : bOverflow | 
 
     depth := stk.getStackDepth(pStack, nStackLongs)
 
-    ' clkfreq/clkmode ride on this line so that, when the 98 s per-character drip begins
-    ' the log shows whether those words still read 350_000_000 /
-    ' the boot mode -- a corrupted clock word is the one candidate that fits every recorded
-    ' property of the drip. (The clock words live at CLKFREQ_HUB_ADDR / CLKMODE_HUB_ADDR;
+    ' clkfreq/clkmode ride on this line so that, if debug output ever slows to a
+    ' per-character drip, the log shows whether those words still read 350_000_000 /
+    ' the boot mode -- a corrupted clock word slows every cog's debug timing. (The clock
+    ' words live at CLKFREQ_HUB_ADDR / CLKMODE_HUB_ADDR;
     ' reading other hub offsets prints clkfreq=0, which is unmeasurable, not clean.)
     if pWorkerState == 0
         if depth >= nStackLongs

@@ -564,10 +564,10 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' ======================================================================
     utils.startTestGroup(@"Tier-1 Silent Corruption Paths")
 
-    ' Each test below fails ONE write inside a metadata update that used to ignore
+    ' Each test below fails ONE write inside a metadata update that must not ignore
     ' its result. The assertion is never merely "an error was returned" -- it is
-    ' that the on-disk state after the failure is the recoverable one. Reverting
-    ' any one of the driver fixes turns its test here red.
+    ' that the on-disk state after the failure is the recoverable one. A driver that
+    ' ignores any one of these results turns its test here red.
     '
     ' These are WRITE injections, so unlike the read tests above they need no
     ' cache-miss dance: writeSector short-circuits before the card is touched.
@@ -899,12 +899,11 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     sd.closeFileHandle(handle)
     utils.showSubTestResults()
 
-    ' Test 24: the finding itself, and the fix for it. A failure on the FIRST sector
-    ' transfers nothing. Returning 0 there would hand back the exact value test 23 just
-    ' established means "end of file", making a dying card and a finished file the same
-    ' event to every caller. The driver returns the error code instead, so the count
-    ' alone is now enough - and handleError() agrees with it rather than being the only
-    ' way to find out.
+    ' Test 24: a failure on the FIRST sector transfers nothing. Returning 0 there would
+    ' hand back the exact value test 23 just established means "end of file", making a
+    ' dying card and a finished file the same event to every caller. The driver returns
+    ' the error code instead, so the count alone is enough - and handleError() agrees
+    ' with it rather than being the only way to find out.
     utils.startTest(@"A read failure at the first sector returns an error, not a zero that reads as EOF")
     utils.setCheckCountPerTest(4)
     sd.clearTestErrors()
@@ -1138,22 +1137,19 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' ======================================================================
     utils.startTestGroup(@"Operations That Could Not Fail, Now Can")
 
-    ' Three methods used to report success no matter what happened underneath, because
-    ' the status was computed and then thrown away. sync()'s dispatcher hardcoded
-    ' SUCCESS while do_sync() swallowed both its read and its write; freeSpace()'s did
-    ' the same while an aborted FAT scan returned a partial count as fact; stop()
-    ' discarded the final unmount status and then halted the worker, making the failure
-    ' permanently unobservable.
+    ' Three methods must not report success no matter what happened underneath, which
+    ' is what happens when a status is computed and then thrown away. A dispatcher that
+    ' hardcodes SUCCESS while do_sync() swallows its read and its write; a freeSpace()
+    ' that does the same while an aborted FAT scan returns a partial count as fact; a
+    ' stop() that discards the final unmount status and then halts the worker, making
+    ' the failure permanently unobservable.
 
     ' Test 32: a failed handle sync must SAY so, and must keep the dirty data so a
-    ' later sync can still land it. (Earlier: the
-    ' form armed the injection against sd.sync() after createFileNew, on the premise
-    ' that the create leaves a directory entry pending for sync -- it does not:
-    ' do_create writes the entry inline and never sets F_NEWDIR, so the armed write
-    ' never fired, the "injection fired" check failed on every hardware run ever,
-    ' and the retry check passed vacuously against a no-op sync. The reachable
-    ' equivalent contract is syncHandle over a dirty handle buffer: do_sync_h
-    ' performs a real data write and retains the data on failure.)
+    ' later sync can still land it. (Arming the injection against sd.sync() after
+    ' createFileNew does not work: do_create writes the entry inline and never sets
+    ' F_NEWDIR, so the armed write never fires and the retry check would pass vacuously
+    ' against a no-op sync. The reachable contract is syncHandle over a dirty handle
+    ' buffer: do_sync_h performs a real data write and retains the data on failure.)
     utils.startTest(@"A failed syncHandle reports the error and retains the data")
     utils.setCheckCountPerTest(4)
     sd.clearTestErrors()
@@ -1202,11 +1198,11 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
 
     ' Test 34: an aborted move must STAY aborted. moveFile stages the
     ' destination entry (F_NEWDIR) before deleting the source; if the re-read of the
-    ' source entry's sector then fails, the unfixed driver returned with the staged
-    ' entry still pending, and the NEXT operation's do_close() wrote it -- one file
-    ' live in two directories. The fix abandons the move exactly as the source-delete
-    ' WRITE failure path always did. CAN-FAIL: against the unfixed driver the ghost
-    ' check below finds INJMVD/INJMVSRC.TXT.
+    ' source entry's sector then fails, a driver that returns with the staged
+    ' entry still pending lets the NEXT operation's do_close() write it -- one file
+    ' live in two directories. The driver abandons the move exactly as the source-delete
+    ' WRITE failure path does. CAN-FAIL: against a driver that leaks the pending entry the
+    ' ghost check below finds INJMVD/INJMVSRC.TXT.
     '
     ' Arming: setTestFailReadAfter(3) counts CARD reads (cache misses) from here --
     ' (1) do_open's root-sector search read (the create/close invalidated the dir
@@ -1216,8 +1212,8 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' root entries fit in the first root sector. If residue ever pushes the source
     ' entry to a later sector the injection fires during the search instead -- the
     ' move still fails, F_NEWDIR is never set, and every assertion still holds; only
-    ' the exact path exercised degrades, which the hardware shakedown would show as
-    ' this comment's read ordering no longer matching the debug log.
+    ' the exact path exercised degrades, which shows as this comment's read ordering
+    ' no longer matching the debug log.
     utils.startTest(@"An aborted move stays aborted -- no ghost destination entry")
     utils.setCheckCountPerTest(5)
     sd.clearTestErrors()
@@ -1240,7 +1236,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     utils.evaluateSubBool(status < 0, @"moveFile reports the failure", true)
 
     ' Provoke the ghost: do_delete runs do_close() first, which is exactly the call
-    ' that wrote a leaked pending entry on the unfixed driver.
+    ' that would write a leaked pending entry.
     sd.deleteFile(@"NOGHOST.XYZ")                       ' harmless -- the name does not exist
     handle := sd.openFileRead(@injMvChild)
     utils.evaluateSubBool(handle < 0, @"no ghost destination entry", true)
@@ -1344,7 +1340,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
             ' Armed one-shot: the extension's chain-link write to the subdir's
             ' FAT entry fails whichever FAT sector the new cluster lands in.
             ' allocateCluster maps the failed write to E_IO_ERROR -- the code
-            ' that used to be swallowed by the E_DISK_FULL flattening. (A
+            ' that must not be swallowed by an E_DISK_FULL flattening. (A
             ' failed extension may leak 1 cluster by doctrine -- reclaimed by
             ' the sweep-preflight fsck, same as the S3/S5 bounded leaks.)
             sd.setTestFailSector(testSector, sd.TF_WRITE)
@@ -1399,12 +1395,12 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' driver that has no latch at all -- a test that cannot fail for the right reason.
 
     ' A mid-file write failure the caller ignores must still reach closeFileHandle().
-    ' *** WHERE THE INJECTION ACTUALLY FIRES, because the first version of this test got it
-    ' wrong and the bench caught it. writeHandle() fills the per-handle buffer and defers the
-    ' sector write, so arming and then writing does NOT necessarily produce a writeSector
-    ' inside that call -- the flush can happen later, at the sync or at the close. Sampling
-    ' getTestErrorCount() straight after the write therefore read 0 and the PRECONDITION
-    ' failed while the outcome it guards was fine. An explicit sync() after the write forces
+    ' *** WHERE THE INJECTION ACTUALLY FIRES. *** writeHandle() fills the per-handle
+    ' buffer and defers the sector write, so arming and then writing does NOT necessarily
+    ' produce a writeSector inside that call -- the flush can happen later, at the sync or
+    ' at the close. Sampling getTestErrorCount() straight after the write would therefore
+    ' read 0 and fail the PRECONDITION while the outcome it guards was fine. An explicit
+    ' sync() after the write forces
     ' the attempt to have happened before anything is asserted about it.
     utils.startTest(@"Ignored write failure is reported by closeFileHandle")
     utils.setCheckCountPerTest(3)
@@ -1474,9 +1470,8 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' *** THE TEST THE EXPIRY FIX NEEDED AND NEVER HAD. *** setTestForceStreamerStall() starves
     ' the first burst's NCO, so the streamer genuinely cannot finish inside XFI_POLL_LIMIT:
     ' readSectors()'s expiry branch runs (xfi_late set), quits with CS STILL LOW, and the
-    ' post-loop CMD12 owns the deselect -- the order the fix put in. The v1.8.0 changelog says a
-    ' timed-out multi-block transfer "no longer leaves the card mid-stream"; until this group
-    ' ran on a card, nothing had measured that sentence.
+    ' post-loop CMD12 owns the deselect. A timed-out multi-block transfer must not leave the
+    ' card mid-stream; this group is what checks that on a card.
     '
     ' *** IT RUNS BEFORE THE TWO MISALIGNED GROUPS, AND MUST. ***
     ' Running it after them fails: the misaligned read left the bus misframed (CMD12 R1 read $F0, a
@@ -1668,7 +1663,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     '       no trace here predicts. So this limb turns checking OFF for the armed write and
     '       the two recovery limbs, and restores the mount's choice afterwards. With it off
     '       the card ACCEPTS the misaligned block and goes busy programming it -- the
-    '       configuration that measured green on a Lexar card (-5, zero
+    '       configuration that gives the expected outcome (-5, zero
     '       written, $FD stop, bus recovered).
     '   (2) the card's tokens are byte-framed on ITS OWN clock count (spec 7.2: bytes are
     '       aligned to CS), so each byte we read is the low nibble of one card byte and the

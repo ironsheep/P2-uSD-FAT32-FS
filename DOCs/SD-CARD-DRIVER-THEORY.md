@@ -390,11 +390,11 @@ Per-handle buffers eliminate thrashing when alternating between multiple open fi
 |-----------|------|
 | Shared buffers (buf + dir_buf + fat_buf) | 1,536 bytes |
 | Entry buffer | 32 bytes |
-| Per-handle state (32 bytes x 6) | 192 bytes |
+| Per-handle state (40 bytes x 6; 44 with `SD_INCLUDE_DEFRAG`) | 240 bytes |
 | Per-handle buffers (512 bytes x 6) | 3,072 bytes |
 | Per-cog CWD (8 LONGs) | 32 bytes |
-| Worker cog stack | ~512 bytes |
-| **Total (6 handles, default)** | **~5,376 bytes** |
+| Worker cog stack and its guard (`STACK_SIZE` 256 longs + 4 guard longs) | 1,040 bytes |
+| **Total (6 handles, default)** | **5,952 bytes** |
 
 ### Choosing the Handle Count
 
@@ -425,16 +425,16 @@ MAX_OPEN_FILES = (N × peak_handles_per_cog) + headroom
 | 3 cogs, single file + dir each | 3 | 2 | +1 | 7 |
 | 3 cogs, each does file copy | 3 | 2 | +2 | 8 |
 
-**Incremental memory cost** for additional handles (544 bytes each: 32 bytes state + 512 bytes buffer):
+**Incremental memory cost** for additional handles (552 bytes each: 40 bytes state + 512 bytes buffer; 556 with `SD_INCLUDE_DEFRAG`):
 
 | MAX_OPEN_FILES | Handle Memory | Delta from 4 |
 |----------------|---------------|--------------|
-| 4 (old default) | 2,176 bytes | — |
-| 6 (recommended) | 3,264 bytes | +1,088 |
-| 8 | 4,352 bytes | +2,176 |
-| 10 | 5,440 bytes | +3,264 |
+| 4 (old default) | 2,208 bytes | — |
+| 6 (recommended) | 3,312 bytes | +1,104 |
+| 8 | 4,416 bytes | +2,208 |
+| 10 | 5,520 bytes | +3,312 |
 
-**Recommended default: 6.** This covers the common case of 2–3 cogs with mixed file and directory operations, providing 2 handles per active cog plus room for a directory enumeration or transient open. The cost is 1,088 bytes above the previous default — a modest investment from the P2's 512KB hub RAM that avoids `E_TOO_MANY_FILES` errors during normal multi-cog operation. Applications with a single file-using cog can reduce to 2 or 3; applications where every cog does file I/O should size to their actual peak demand.
+**Recommended default: 6.** This covers the common case of 2–3 cogs with mixed file and directory operations, providing 2 handles per active cog plus room for a directory enumeration or transient open. The cost is 1,104 bytes above the previous default — a modest investment from the P2's 512KB hub RAM that avoids `E_TOO_MANY_FILES` errors during normal multi-cog operation. Applications with a single file-using cog can reduce to 2 or 3; applications where every cog does file I/O should size to their actual peak demand.
 
 To override, define `MAX_OPEN_FILES` in the top-level object's CON block before the OBJ declaration:
 
