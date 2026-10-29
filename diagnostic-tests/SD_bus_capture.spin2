@@ -1751,7 +1751,8 @@ CON ' ---- The probe transaction ----
     ' Does a known answer exist for the arm THIS build captures?
     '
     ' *** THE DEFAULT IS "NO", AND THE READ ARMS OPT IN. *** Keying on WRITE_CAPTURE alone is too
-    ' narrow: PATTERN_LBA and PATTERN_AA also capture a WRITE -- the stamp write is the whole
+    ' narrow: PATTERN_LBA and PATTERN_AA write a stamp first, so the transaction after it is not
+    ' the plain read -- the stamp write is the whole
     ' reason PROBE_STAMPED exists as a separate read-only arm. A PATTERN_LBA build judged against
     ' the read's answer would score 906 against 4_736.
     '
@@ -1819,9 +1820,9 @@ CON ' ---- The probe transaction ----
 #elseifdef PROBE_MBR
     G1_ANSWER_KNOWN = 1                         ' CMD17 read of sector 0, same transaction shape
 #elseifdef PATTERN_LBA
-    G1_ANSWER_KNOWN = 0                         ' stamps the fixture: the captured transaction is a WRITE
+    G1_ANSWER_KNOWN = 0                         ' stamps the fixture: the captured read follows a write, no established count
 #elseifdef PATTERN_AA
-    G1_ANSWER_KNOWN = 0                         ' likewise a WRITE
+    G1_ANSWER_KNOWN = 0                         ' likewise a read that follows a write
 #else
     G1_ANSWER_KNOWN = 1                         ' plain build: the CMD17 read the constant was counted from
 #endif
@@ -2520,7 +2521,7 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     elseif G1_ANSWER_KNOWN
         reportGate(@nmG1, sckRises == G1_ARM_RISES)
     else
-        debug("    ", zstr_(@nmG1), ": NOT-TESTED -- WRITE arm, no known answer exists yet")
+        debug("    ", zstr_(@nmG1), ": NOT-TESTED -- no known answer exists for this arm")
     if G1_ANSWER_KNOWN
         debug("      G1 measured ", udec_(sckRises), " SCK rises between CS fall and CS rise;", ...
               " expected ", udec_(G1_ARM_RISES), " (fixed part ", udec_(G1_FIXED_CLOCKS), ", rest is card poll latency)")
@@ -2529,8 +2530,8 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
         ' with the read's constant alongside for scale, clearly labelled as the OTHER arm's answer
         ' so nobody reads the difference as an error.
         debug("      G1 measured ", udec_(sckRises), " SCK rises between CS fall and CS rise;", ...
-              " no write-arm expectation yet (the READ arm's answer is ", udec_(G1_EXPECTED_RISES), ")")
-        debug("      >>> RECORD THIS COUNT: the first qualified write capture is what establishes it.")
+              " no expectation for this arm (the plain READ arm's answer is ", udec_(G1_EXPECTED_RISES), ")")
+        debug("      >>> This count is a reading, not a verdict: this arm's token poll is not the plain read's.")
 #ifdef WRONG_BASE
     ' Gate G4 inverts the whole report. State the dependency instead of claiming a pass the
     ' run cannot support: a broken instrument fails at every base, so a failure here proves
@@ -7462,21 +7463,19 @@ DAT ' ---- report strings ----
     nmSck       BYTE    "SCK ", 0
 
 #ifdef OBS_WIT_CAL
-    wcHead      BYTE    "  [witcal] OUT-bit witness calibration. Injected vs counted, both enable orders.", 0
+    wcHead      BYTE    "  [witcal] OUT-bit witness calibration. Injected vs counted, both enable levels.", 0
     wcRule      BYTE    "  [witcal] ---------------------------------------------------------------", 0
-    wcRead      BYTE    "  [witcal] READ IT LIKE THIS, registered before the run:", 13, 10
+    wcRead      BYTE    "  [witcal] READ IT LIKE THIS:", 13, 10
                 BYTE    "  [witcal] *** DELTA IS COUNTED MINUS INJECTED. A POSITIVE DELTA MEANS", 13, 10
-                BYTE    "  [witcal] THE COUNTER GAINED AN EDGE, NOT THAT IT LOST ONE. *** The", 13, 10
-                BYTE    "  [witcal] crossing-29 sheet wrote every row as minus one while the arm", 13, 10
-                BYTE    "  [witcal] printed plus one, so taken literally NO ROW FIRED. That is not", 13, 10
-                BYTE    "  [witcal] cosmetic: a LOST edge means hunt a missed count, a GAINED edge", 13, 10
+                BYTE    "  [witcal] THE COUNTER GAINED AN EDGE, NOT THAT IT LOST ONE. *** The sign", 13, 10
+                BYTE    "  [witcal] matters: a LOST edge means hunt a missed count, a GAINED edge", 13, 10
                 BYTE    "  [witcal] means hunt whatever generates an edge at enable time. Opposite", 13, 10
-                BYTE    "  [witcal] searches, and the bench caught it.", 13, 10
+                BYTE    "  [witcal] searches.", 13, 10
                 BYTE    "  [witcal]", 13, 10
                 BYTE    "  [witcal]   A delta +1 and B delta 0  -> CONFIRMED. Enabling with pinh()", 13, 10
                 BYTE    "  [witcal]        drives OUT high, and this counter's A input IS its own", 13, 10
                 BYTE    "  [witcal]        OUT bit, so the enable was itself the extra edge.", 13, 10
-                BYTE    "  [witcal]        witnessOne() now enables with pinl(). Primes unchanged.", 13, 10
+                BYTE    "  [witcal]        witnessOne() enables with pinl(). Primes unchanged.", 13, 10
                 BYTE    "  [witcal]   BOTH +1                   -> REFUTED. The enable level is not", 13, 10
                 BYTE    "  [witcal]        it either, and the edge is generated somewhere else.", 13, 10
                 BYTE    "  [witcal]   BOTH 0                    -> the fault is gone for a reason", 13, 10
@@ -7485,7 +7484,7 @@ DAT ' ---- report strings ----
                 BYTE    "  [witcal]        and report; something is understood backwards.", 13, 10
                 BYTE    "  [witcal] *** DO NOT change OBS_WIT_* to match a measured value. A prime", 13, 10
                 BYTE    "  [witcal] fitted to an observation can never disagree with anything again,", 13, 10
-                BYTE    "  [witcal] which is how G1_EXPECTED_RISES became wrong and stayed wrong.", 0
+                BYTE    "  [witcal] so a wrong constant fitted this way stays wrong.", 0
 #endif
     nmMosi      BYTE    "MOSI", 0
     nmMiso      BYTE    "MISO", 0
@@ -7847,12 +7846,11 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
              BYTE    "    *** G1 is forced to FAIL for exactly that reason -- do not read it as", 13, 10
              BYTE    "    *** a driver finding. Compare this endptr against the header's sample", 13, 10
              BYTE    "    *** count: their ratio names how much of the transaction was seen.", 0
-    pz189    BYTE    "    (halves differing means the launch DRIFTS across the burst -- which would", 13, 10
-             BYTE    "     explain the archived M1's lower mean and single bin as artifacts of a", 13, 10
-             BYTE    "     capture truncated to the early 57 %. Equal halves refutes that.)", 0
-    pz190    BYTE    "     well below it means the gradient STEEPENS, and the archive's window --", 13, 10
-             BYTE    "     32_768 samples opened 58.5 % into the read, so LATE -- would then be", 13, 10
-             BYTE    "     sampling a region that genuinely reads lower.)", 0
+    pz189    BYTE    "    (halves differing means the launch DRIFTS across the burst, so a window", 13, 10
+             BYTE    "     covering only the early or only the late part reads differently from the", 13, 10
+             BYTE    "     whole burst. Equal halves means no drift across the burst.)", 0
+    pz190    BYTE    "     well below it means the gradient STEEPENS, so a window placed late in the", 13, 10
+             BYTE    "     read samples a region that genuinely reads lower.)", 0
     ldvExact   BYTE    "EXACT    signature dead on, mapped channel  ", 0
     ldvLoBand  BYTE    "BAND-LO  95 % of the reference, accepted    ", 0
     ldvHiBand  BYTE    "BAND-HI  105 % of the reference, accepted   ", 0
@@ -7918,7 +7916,7 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
     pz045    BYTE    "    Every pin this arm drove is released. No card was touched.", 0
     pz046    BYTE    "  warm-up read OK -- the measured transaction is NOT the first after init", 0
     pz047    BYTE    "  *** NO WARM-UP: the measured transaction IS the first after init. ***", 13, 10
-             BYTE    "  *** This class of card has been measured stalling ~26x on its first access. ***", 0
+             BYTE    "  *** This class of card stalls ~26x on its first access. ***", 0
     pz051    BYTE    "  *** capture cog did not report completion in time ***", 0
     pz052    BYTE    "    0 = NEVER SAW THE TRIGGER. Check COGSPIN launched and that the cog", 0
     pz053    BYTE    "        polls @capCtl -- CTL_TRIGGER is the first long of that block.", 0
@@ -8000,8 +7998,8 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
     pz121    BYTE    "    the burst window, so there is no launch edge to measure it against.", 0
     pz122    BYTE    "    sector carrying INFORMATION. Only $AA reaches the reference, and it does so", 13, 10
              BYTE    "    by carrying none. Reported as commentary; the map, not the pattern, chose", 13, 10
-             BYTE    "    the channel. (Measured 2026-08-28: $AA 4_095 of 4_095, stamp 2_047, random", 13, 10
-             BYTE    "    2_038, all-zero 0.)", 0
+             BYTE    "    the channel. (Against a 4_095-transition reference: $AA gives 4_095, a", 13, 10
+             BYTE    "    position stamp about 2_047, a random sector about 2_038, all-zero 0.)", 0
     pz123    BYTE    "    >>> *** THE SIGNATURE DISAGREES WITH THE HARNESS MAP. *** The harness says", 0
     pz124    BYTE    "    *** the distribution's range. This is the high-oversampling regime; the", 0
     pz125    BYTE    "    *** structural gates above still hold, the margin figure does not.", 0
@@ -8027,11 +8025,10 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
              BYTE    "    >>> mechanism that shares nothing with the streamer.", 0
     pz153    BYTE    "    >>> A stub that rings ADDS edges; a stub that is marginal drops them.", 0
     pz198    BYTE    "    >>> *** BUT CHECK THE CONSTANT BEFORE THE HARNESS. *** G1_EXPECTED_RISES is", 13, 10
-             BYTE    "    >>> NOT an invariant: the token-poll length is CARD-DEPENDENT, ruled in", 13, 10
-             BYTE    "    >>> session 126 for G1. Session 132 read 4_576 here while the STREAMER", 13, 10
-             BYTE    "    >>> decode read 4_576 on the same sector in sessions 117 and 120 -- two", 13, 10
-             BYTE    "    >>> unrelated mechanisms agreeing to the digit, with the same 160 deficit.", 13, 10
-             BYTE    "    >>> THAT PATTERN MEANS THE MEASUREMENT IS RIGHT AND THE CONSTANT IS WRONG.", 0
+             BYTE    "    >>> NOT an invariant: the token-poll length is CARD-DEPENDENT. If this", 13, 10
+             BYTE    "    >>> counter and the STREAMER decode of the same sector agree on a count", 13, 10
+             BYTE    "    >>> below it -- two unrelated mechanisms agreeing to the digit -- then", 13, 10
+             BYTE    "    >>> THE MEASUREMENT IS RIGHT AND THE CONSTANT IS WRONG.", 0
     pz199    BYTE    "    >>> Verdict UNCHANGED -- an off-model control does not make the observer", 13, 10
              BYTE    "    >>> wrong. It means the calibration channel is not behaving as modelled,", 13, 10
              BYTE    "    >>> and one CS envelope per transaction is the model. Count the envelopes.", 0
@@ -8084,9 +8081,9 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
     pz202    BYTE    "  ---------------- INIT DUMMY CLOCKS: THE CS-HIGH WINDOW ----------------", 13, 10
              BYTE    "  The SD spec requires the pre-CMD0 clocks be sent DESELECTED, so initCard()", 13, 10
              BYTE    "  sends them with CS HIGH. Every other arm in this file waits for a CS FALL,", 13, 10
-             BYTE    "  which is why this window has never been on a wire anybody could look at.", 13, 10
-             BYTE    "  *** THE CAPTURED CALL IS initCardOnly() ITSELF, AND A NEGATIVE RETURN IS THE", 13, 10
-             BYTE    "  *** EXPECTED OUTCOME HERE. It is the thing this arm came to photograph.", 0
+             BYTE    "  so only this arm can see this window.", 13, 10
+             BYTE    "  *** THE CAPTURED CALL IS initCardOnly() ITSELF, AND A NEGATIVE RETURN IS AN", 13, 10
+             BYTE    "  *** EXPECTED OUTCOME HERE. A failing init is what this arm exists to record.", 0
 
     pz203    BYTE    "  *** THAT IS THE EXPECTED OUTCOME, NOT A BROKEN RUN. *** The failing init IS", 13, 10
              BYTE    "  the subject of this arm. The capture below was taken DURING it, and it is", 13, 10
