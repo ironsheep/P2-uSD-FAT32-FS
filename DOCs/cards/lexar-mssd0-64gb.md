@@ -2,7 +2,7 @@
 
 **Label:** [`lexar-a1-v30-u3-64gb`](CARD-LABELS.md#lexar-a1-v30-u3-64gb) — printed text is mastered there, not here
 **Disposition:** `retained`
-**Unique ID:** `Longsys/Lexar_MSSD0_6.1_33549024_202411`
+**Unique ID:** `Longsys/Lexar_MSSD0_6.1_31899471_202411`
 **Test Date:** 2026-02-17 (full re-characterization)
 
 ### Card Designator
@@ -12,7 +12,7 @@ Lexar MSSD0 SDXC 58GB [FAT32] SD 6.x rev6.1 SN:33549024 2024/11
 Class 10, U3, A2, V30, SPI 25 MHz  [P2FMTER]
 ```
 
-*Note: Two physical units tested. Current unit SN:33549024. Previous unit SN:31899471 had identical CSD/OCR/SCR registers. Both units labeled A1 on the physical card; ACMD13 register reports A2.*
+*Note: Two physical units tested. Current unit SN:31899471 (back in service 2026-10-29). Unit SN:33549024 became unreadable on 2026-10-29 (`initCardOnly()` error -1 in three powered identifies, nothing written to it) and is retired; the designator above and the registers below were read from it. The two units have identical CSD/OCR/SCR registers. Both units labeled A1 on the physical card; ACMD13 register reports A2.*
 
 ### Raw Registers
 

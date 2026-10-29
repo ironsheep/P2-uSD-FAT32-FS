@@ -230,7 +230,7 @@ PRI runSuiteBody()
     utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
     suite_done := 1
 
-PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, mismatchBefore, mismatchAfter, retryBefore, retryAfter, diagResult, diagR1, diagResp, diagSector, writeCalls, freeBefore, freeAfter, nameMatches, handleB, dataSector, secPerClus, entriesPerClstr, firstErr, closeStatus, mbReadStatus, mbCmd12R1, mbCmd12Result, mbRecoverStatus, mbWriteStatus, mbCmd25Stop, mbRecoverReadStatus, mbRecoverWriteStatus, bCrcWasOn, stallWriteStatus, stallWritten, stallFailPath, stallStop, stallCmd13Err, stallReadStatus, stallReadBack
+PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, mismatchBefore, mismatchAfter, retryBefore, retryAfter, diagResult, diagR1, diagResp, diagSector, writeCalls, freeBefore, freeAfter, nameMatches, handleB, dataSector, secPerClus, entriesPerClstr, firstErr, closeStatus, mbReadStatus, mbCmd12R1, mbCmd12Result, mbRecoverStatus, mbWriteStatus, mbCmd25Stop, mbRecoverReadStatus, mbRecoverWriteStatus, bCrcWasOn, stallWriteStatus, stallWritten, stallFailPath, stallStop, stallCmd13Err, stallReadStatus, stallReadBack, stallCrcOn, stallDresp
 '' Main entry point for fault-injection facility regression tests
 
     debug(" ")
@@ -1517,21 +1517,32 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' The write-side twin of the group above. setTestForceStreamerStall() starves the
     ' NCO of the next burst of either direction, so armed against a 2-sector
     ' writeSectorsRaw() the first block's data burst cannot finish inside XFI_POLL_LIMIT and
-    ' writeSectors()'s expiry branch runs: the streamer is torn down, the run stops with
-    ' CS still low, and the post-loop $FD stop sequence follows. SCK still delivers every
-    ' transition, so the card has been clocked through the whole data block. What that
-    ' leaves the card in is the open question; this group asserts only what a USER sees:
-    ' the call reports an error, and the next read of known sectors succeeds with the right
-    ' bytes. It runs before the misaligned groups for the same reason as the read stall:
-    ' those leave the bus misframed.
+    ' writeSectors()'s expiry branch runs. SCK still delivers every transition, so the card
+    ' has been clocked through the whole data block and owes only its CRC, and the clock
+    ' pin's reading (XFI_LATE_SCK_DONE) says so. The teardown therefore FINISHES the block:
+    ' it sends the CRC of the data it meant to send -- not of what the starved streamer
+    ' drove, which is a near-constant line -- reads the card's data response, waits out any
+    ' busy, and only then sends the $FD stop, at the start of the next block, CS still low.
+    ' The card is between blocks when the stop arrives, so the CMD13 after it, and the next
+    ' command, are seen as commands. It runs before the misaligned groups for the same
+    ' reason as the read stall: those leave the bus misframed.
+    '
+    ' *** WHAT THE CARD ANSWERS DEPENDS ON ONE PREMISE, READ BEFORE THE ARMED WRITE. ***
+    ' With the card's write-CRC checking ON (commandCRCChecking() -- the mount's choice for a
+    ' card that proved it enforces), the garbled block fails its CRC and is refused with $0B:
+    ' path WS_FAIL_XFI_REFUSED, E_TIMEOUT, nothing written, both sectors still hold the
+    ' known pattern. With it OFF the card cannot tell, ACCEPTS the block and stores it: path
+    ' WS_FAIL_XFI_PROGRAMMED, E_IO_ERROR, and the first sector no longer holds the pattern --
+    ' so on that card only the second sector, which the stopped run never reached, is
+    ' checked. The premise is the card's configuration, never the outcome being judged.
     '
     ' The known bytes go down with the hook DISARMED, and the armed write carries the same
-    ' bytes, so the sectors hold the same pattern whether or not the card kept a partial
-    ' block -- the read-back is checkable either way. The hook never firing fails limb 2.
+    ' bytes, so a refused block leaves the sectors exactly as limb 1 wrote them. The hook
+    ' never firing fails limb 2.
     utils.startTestGroup(@"Multi-Block Streamer Stall On A Write Recovers")
 
-    utils.startTest(@"CMD25 streamer stall: the write reports an error, and the next read returns the right data")
-    utils.setCheckCountPerTest(5)
+    utils.startTest(@"CMD25 streamer stall: the block is closed and answered, the call fails, and the next read returns the right data")
+    utils.setCheckCountPerTest(7)
     sd.clearTestErrors()
 
     ' LIMB 1 -- the disarmed control: put the known pattern on the two scratch sectors.
@@ -1540,33 +1551,108 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     utils.evaluateSubValue(stallWriteStatus, @"control: normal 2-sector CMD25 write of the known pattern succeeds", sd.SUCCESS)
 
     ' LIMB 2 -- armed. The expiry quits the run before the first block counts, so the
-    ' call must fail. The exact code is not predicted here, only that it is an error.
+    ' call must fail.
+    stallCrcOn := sd.commandCRCChecking()                                       ' the premise, read from the card's configuration
+    debug("  [write-stall] premise: card write-CRC checking ", sdec_(stallCrcOn), " (-1 = on: expect a refusal; 0 = off: expect the block stored)")
     sd.setTestForceStreamerStall()
     stallWriteStatus := sd.writeSectorsRaw(testSector, MISALIGN_SPAN_SECTORS, @spanBuffer)
     stallWritten := sd.lastRawSectorCount()
     stallFailPath := sd.getLastCMD25FailPath()
     stallStop := sd.getLastCMD25Stop()
     stallCmd13Err := sd.getLastCMD13Error()
+    stallDresp := sd.getLastCMD25DataResponse()
     utils.evaluateSubBool(stallWriteStatus < 0, @"armed: stalled CMD25 write returns an error status (a pass means the hook fired)", true)
     if stallWriteStatus >= 0
         debug("  [write-stall] HOOK DID NOT FIRE OR WRITE REPORTED SUCCESS: writeSectorsRaw returned ", sdec_(stallWriteStatus), " (expected negative)")
-    debug("  [write-stall] writeSectorsRaw status=", sdec_(stallWriteStatus), " sectors_written=", sdec_(stallWritten), " cmd25_fail_path=", sdec_(stallFailPath), " (0=none, 3=no dresp, 4=rejected, 5=busy, 6=busy after stop, 7=CMD13 error)")
-    debug("  [write-stall] cmd25_stop=", sdec_(stallStop), " (0=none, 1=$FD token) last_cmd13_error=", uhex_word_(stallCmd13Err), " (R1 high byte, status low byte; 0 = none)")
+    debug("  [write-stall] writeSectorsRaw status=", sdec_(stallWriteStatus), " sectors_written=", sdec_(stallWritten), " cmd25_fail_path=", sdec_(stallFailPath), " (0=none, 3=no dresp, 4=rejected, 5=busy, 6=busy after stop, 7=CMD13 error, 10=expired+refused, 11=expired+STORED, 12=expired+no dresp, 13=expired+SCK short)")
+    debug("  [write-stall] expired block's data response=", uhex_byte_(stallDresp), " ($0B CRC reject, $05 accepted, $FF none) cmd25_stop=", sdec_(stallStop), " (0=none, 1=$FD token) last_cmd13_error=", uhex_word_(stallCmd13Err), " (R1 high byte, status low byte; 0 = none)")
     utils.evaluateSubValue(stallWritten, @"armed: zero sectors counted as written", 0)
 
-    ' LIMB 3 -- the user-facing recovery: dirty the receiving buffer with a DIFFERENT pattern so
+    ' LIMB 3 -- THE FALSIFIER. The card's own verdict on the expired block, as the driver
+    ' recorded it. Before the block was finished there was no verdict to read: the stop token
+    ' was taken as the CRC and the answer went unread.
+    if stallCrcOn
+        utils.evaluateSubValueHex(stallDresp, @"armed: the expired block was answered with the CRC-reject token $0B", sd.DATA_CRC_ERROR)
+        utils.evaluateSubValue(stallFailPath, @"armed: fail path is WS_FAIL_XFI_REFUSED -- closed, refused, nothing written", sd.WS_FAIL_XFI_REFUSED)
+    else
+        utils.evaluateSubValueHex(stallDresp, @"armed: the expired block was answered ACCEPTED ($05) -- card not checking write CRC", sd.DATA_ACCEPTED)
+        utils.evaluateSubValue(stallFailPath, @"armed: fail path is WS_FAIL_XFI_PROGRAMMED -- the stored block is reported, not hidden", sd.WS_FAIL_XFI_PROGRAMMED)
+
+    ' LIMB 4 -- the user-facing recovery: dirty the receiving buffer with a DIFFERENT pattern so
     ' stale bytes cannot pass, then read the two sectors back.
     utils.fillBufferWithPattern(@spanBuffer, BUFFER_SIZE * 2, $11)
     stallReadStatus := sd.readSectorsRaw(testSector, MISALIGN_SPAN_SECTORS, @spanBuffer)
     utils.evaluateSubValue(stallReadStatus, @"recovery: the next 2-sector CMD18 read succeeds after the write expiry", sd.SUCCESS)
 
-    ' LIMB 4 -- and the bytes are the known ones.
-    stallReadBack := utils.verifyBufferPattern(@spanBuffer, BUFFER_SIZE * 2, $7D)
-    utils.evaluateSubBool(stallReadBack, @"recovery: the 2 sectors read back hold the known pattern", true)
+    ' LIMB 5 -- and the bytes are the known ones: both sectors on a card that refused the
+    ' block, the unreached second sector on one that stored it. The pattern repeats every
+    ' 256 bytes, so the second sector starts at the same value as the first.
+    if stallCrcOn
+        stallReadBack := utils.verifyBufferPattern(@spanBuffer, BUFFER_SIZE * 2, $7D)
+        utils.evaluateSubBool(stallReadBack, @"recovery: the 2 sectors read back hold the known pattern", true)
+    else
+        stallReadBack := utils.verifyBufferPattern(@spanBuffer + BUFFER_SIZE, BUFFER_SIZE, $7D)
+        utils.evaluateSubBool(stallReadBack, @"recovery: the sector the stopped run never reached holds the known pattern", true)
     if stallReadStatus <> sd.SUCCESS OR NOT stallReadBack
         debug("  [write-stall] RECOVERY READ FAILED: readSectorsRaw status=", sdec_(stallReadStatus), " pattern_ok=", sdec_(stallReadBack), " sectors_read=", sdec_(sd.lastRawSectorCount()), " cmd25_fail_path=", sdec_(sd.getLastCMD25FailPath()), " cmd13_error=", uhex_word_(sd.getLastCMD13Error()))
         diagResult, diagR1, diagResp, diagSector := sd.getWriteDiag()
         debug("  [write-stall] getWriteDiag (last single-block write diagnostic) code=", sdec_(diagResult), " r1=", uhex_byte_(diagR1), " data_resp=", uhex_byte_(diagResp), " sector=", udec_(diagSector))
+    utils.showSubTestResults()
+    sd.clearTestErrors()
+
+    ' ======================================================================
+    ' TEST GROUP: Single-Block Streamer Stall On A Write Recovers
+    ' ======================================================================
+    ' The CMD24 twin of the group above, through writeSectorRaw(). writeSector()'s expiry
+    ' closes the block the same way -- the intended data's CRC, then the card's data
+    ' response, then any busy, then the deselect -- and reports what the card did through
+    ' getWriteDiag(): code 10 for a refused block, 11 for one the card stored. Here the CALL'S
+    ' CODE is asserted too, because it is the one place a caller with no diagnostics sees the
+    ' difference: E_TIMEOUT when nothing was written, E_IO_ERROR when the sector was
+    ' overwritten with what the starved streamer drove.
+    '
+    ' Same premise as above, read the same way, and the read-back follows it: on a card that
+    ' refused the block the sector still holds the known pattern; on one that stored it, the
+    ' sector must NOT hold it -- that is what code 11 and E_IO_ERROR claim, so it is checked
+    ' rather than assumed.
+    utils.startTestGroup(@"Single-Block Streamer Stall On A Write Recovers")
+
+    utils.startTest(@"CMD24 streamer stall: the block is closed and answered, the code says what the card kept, and the next read agrees")
+    utils.setCheckCountPerTest(7)
+    sd.clearTestErrors()
+
+    ' LIMB 1 -- the disarmed control: put the known pattern on the scratch sector.
+    utils.fillBufferWithPattern(@spanBuffer, BUFFER_SIZE, $3E)
+    stallWriteStatus := sd.writeSectorRaw(testSector, @spanBuffer)
+    utils.evaluateSubValue(stallWriteStatus, @"control: normal CMD24 write of the known pattern succeeds", sd.SUCCESS)
+
+    ' LIMB 2 -- armed, carrying the same bytes.
+    stallCrcOn := sd.commandCRCChecking()                                       ' the premise, read from the card's configuration
+    sd.setTestForceStreamerStall()
+    stallWriteStatus := sd.writeSectorRaw(testSector, @spanBuffer)
+    diagResult, diagR1, diagResp, diagSector := sd.getWriteDiag()
+    debug("  [write-stall-1] premise CRC checking=", sdec_(stallCrcOn), " writeSectorRaw status=", sdec_(stallWriteStatus), " getWriteDiag code=", sdec_(diagResult), " (10=expired+refused, 11=expired+STORED, 12=expired+no dresp, 13=expired+SCK short) data_resp=", uhex_byte_(diagResp))
+    utils.evaluateSubBool(stallWriteStatus < 0, @"armed: stalled CMD24 write returns an error status (a pass means the hook fired)", true)
+
+    ' LIMB 3 -- the falsifier and the caller's code, on the premise.
+    if stallCrcOn
+        utils.evaluateSubValueHex(diagResp, @"armed: the expired block was answered with the CRC-reject token $0B", sd.DATA_CRC_ERROR)
+        utils.evaluateSubValue(diagResult, @"armed: getWriteDiag code 10 -- closed, refused, nothing written", sd.WS_FAIL_XFI_REFUSED)
+        utils.evaluateSubValue(stallWriteStatus, @"armed: a refused expired block returns E_TIMEOUT", sd.E_TIMEOUT)
+    else
+        utils.evaluateSubValueHex(diagResp, @"armed: the expired block was answered ACCEPTED ($05) -- card not checking write CRC", sd.DATA_ACCEPTED)
+        utils.evaluateSubValue(diagResult, @"armed: getWriteDiag code 11 -- the stored block is reported, not hidden", sd.WS_FAIL_XFI_PROGRAMMED)
+        utils.evaluateSubValue(stallWriteStatus, @"armed: a stored expired block returns E_IO_ERROR, never the refusal's E_TIMEOUT", sd.E_IO_ERROR)
+
+    ' LIMB 4 -- the next read, into a buffer dirtied with a DIFFERENT pattern.
+    utils.fillBufferWithPattern(@spanBuffer, BUFFER_SIZE, $11)
+    stallReadStatus := sd.readSectorRaw(testSector, @spanBuffer)
+    utils.evaluateSubValue(stallReadStatus, @"recovery: the next CMD17 read succeeds after the write expiry", sd.SUCCESS)
+    stallReadBack := utils.verifyBufferPattern(@spanBuffer, BUFFER_SIZE, $3E)
+    if stallCrcOn
+        utils.evaluateSubBool(stallReadBack, @"recovery: the sector still holds the known pattern -- the refused block wrote nothing", true)
+    else
+        utils.evaluateSubBool(stallReadBack, @"recovery: the sector no longer holds the known pattern -- code 11 was telling the truth", false)
     utils.showSubTestResults()
     sd.clearTestErrors()
 

@@ -564,9 +564,18 @@ CON ' card WARNING flags -- things that are WRONG or DEGRADED about this card
   ' It is a LAST RESORT, not a performance knob: reaching it means the streamer stopped.
   XFI_POLL_LIMIT       = 16_000_000
 
-  ' What readSector()'s expiry path found on the SCK smart pin, carried out of the PASM
-  ' block in xfi_late (0 = the burst finished, no expiry). The pin is read with TESTP
-  ' BEFORE the DIRL teardown resets it -- after DIRL its IN flag is gone.
+  ' What a single-block burst's expiry path found on the SCK smart pin, carried out of the
+  ' PASM block in xfi_late (0 = the burst finished, no expiry). readSector(), writeSector()
+  ' and writeSectors() all set it the same way. The pin is read with TESTP BEFORE the DIRL
+  ' teardown resets it -- after DIRL its IN flag is gone.
+  '
+  ' SCK is its own smart pin, counting its own transitions, so a streamer that stalls does
+  ' not stop the clock: the card is clocked through the whole data block either way, and
+  ' the reading says whether it was. DONE means the card stands at the end of the block's
+  ' data and owes exactly its 16-bit CRC -- the read side clocks the CRC in, the write side
+  ' sends one. SHORT means the card stopped at an unknown bit count inside the block, and
+  ' nothing may be clocked into it on a guess. (readSectors() alone does not take the
+  ' reading: it records only that the burst expired.)
   XFI_LATE_SCK_SHORT   = 1                                                      ' expiry, and SCK had NOT delivered every WYPIN transition
   XFI_LATE_SCK_DONE    = 2                                                      ' expiry, and SCK HAD delivered every transition: the card owes only the CRC
 
@@ -719,10 +728,19 @@ CON ' command-CRC probe outcomes -- WHAT probeCommandCrc() ACTUALLY ESTABLISHED
   WS_STOP_FD           = 1                                                    ' $FD Stop Tran token -- normal AND error termination (spec 7.2.4)
 
 ' WHERE A MULTI-BLOCK WRITE STOPPED, as staged in last_cmd25_fail for cmd25FailStatus().
-' Paths 1-8 are card-side and are written as bare integers at their sites; this one is
-' named because it is the only path that refuses BEFORE the card is addressed at all, so
-' nothing was sent and no card state is implied by it.
+' Paths 1-7 are card-side and are written as bare integers at their sites; 8 is unused.
+' Path 9 is named because it is the only path that refuses BEFORE the card is addressed
+' at all, so nothing was sent and no card state is implied by it.
   WS_FAIL_METADATA_FLOOR = 9                                                  ' Refused by the metadata-region floor -- see writeSectors()
+
+' Paths 10-13 are named because they share one cause -- a data burst whose streamer did
+' not finish inside XFI_POLL_LIMIT -- and differ in what the card did about it, which is
+' what a caller needs to know. writeSector() reports the same four outcomes under the same
+' numbers in getWriteDiag(). See writeSectors() for the teardown that produces them.
+  WS_FAIL_XFI_REFUSED    = 10                                                 ' Burst expired, the block was closed with the intended CRC, and the card REFUSED it: nothing was written
+  WS_FAIL_XFI_PROGRAMMED = 11                                                 ' Burst expired and the card ACCEPTED the block: the sector holds whatever the stalled streamer drove
+  WS_FAIL_XFI_NO_DRESP   = 12                                                 ' Burst expired, the CRC was sent, and no data response came back: the card's state is unknown
+  WS_FAIL_XFI_SCK_SHORT  = 13                                                 ' Burst expired before SCK finished: the card stopped mid-block, so nothing was clocked to close it
 
   CRCP_NOT_RUN         = 0                                                    ' The probe has not run since power-up (no successful initCard())
   CRCP_ENFORCES        = 1                                                    ' CMD59(1) taken, known-good frame OK, WRONG CRC-7 REJECTED with R1 bit 3 -- the card checks. The only code that sets CC_CRC_SUPPORTED
@@ -1177,9 +1195,9 @@ DAT  ' ---- Singleton Control ----
         ' last_cmd25_fail is CORE state, not diagnostic: the worker dispatch reads it to
         ' choose the status ERROR() will carry. The getLastCMD25*() accessors are gated
         ' with their CMD18 siblings under SD_INCLUDE_DEBUG.
-        last_cmd25_fail                         BYTE    0                        ' Failure path: 0=none, 1=R1 timeout, 2=R1 reject, 3=no dresp, 4=block rejected, 5=block-gap busy timeout, 6=final busy timeout, 7=CMD13 error
+        last_cmd25_fail                         BYTE    0                        ' Failure path: 0=none, 1=R1 timeout, 2=R1 reject, 3=no dresp, 4=block rejected, 5=block-gap busy timeout, 6=final busy timeout, 7=CMD13 error, 9=metadata floor, 10-13=burst expired (WS_FAIL_XFI_*)
         last_cmd25_r1                           BYTE    0                        ' R1 byte from CMD25 when it was rejected
-        last_cmd25_dresp                        BYTE    0                        ' Data-response token of a rejected block ($05=accepted, $0B=CRC, $0D=write error)
+        last_cmd25_dresp                        BYTE    0                        ' Data-response token of a rejected block, or of a block whose burst expired ($05=accepted, $0B=CRC, $0D=write error, $FF=none came)
         last_cmd25_written                      LONG    0                        ' Sectors the card ACCEPTED and PROGRAMMED -- survives every failure path
         last_cmd25_stop                         BYTE    WS_STOP_NONE             ' WHICH stop terminated the last CMD25 -- the only way to observe that an error took CMD12 and a normal end took $FD
         last_cmd25_sector                       LONG    -1                       ' Absolute sector that failed (-1 = no per-block failure)
@@ -1539,7 +1557,9 @@ DAT  ' ---- Singleton Control ----
         ' Codes: 0=not called, 1=CMD24 fatal-R1, 2=data-response timeout,
         '        3=data CRC reject, 4=data write-err reject, 5=data unknown reject,
         '        6=busy timeout, 7=success, 8=CMD24 R1 never arrived (cmd() timed out),
-        '        9=CMD24 refused on its command CRC-7 (no data sent)
+        '        9=CMD24 refused on its command CRC-7 (no data sent),
+        '        10-13=the data burst expired; same meanings as WS_FAIL_XFI_REFUSED,
+        '        _PROGRAMMED, _NO_DRESP and _SCK_SHORT
         ' They describe the LAST ATTEMPT of a writeSector call: a block the card rejected
         ' with $0B and that a re-send then landed reads 7 here, and the re-send is counted
         ' by diag_write_crc_retries instead.
@@ -1718,6 +1738,7 @@ DAT  ' ---- Singleton Control ----
         msg_ws_cmd25_fatal      BYTE "CMD25 rejected (fatal R1 bits)", 0
         msg_ws_no_dresp         BYTE "No data response (timeout)", 0
         msg_ws_rejected         BYTE "Data rejected", 0
+        msg_ws_xfi_expired      BYTE "Data burst expired - see the fail path for what the card did", 0
         msg_ws_busy_perblock    BYTE "Per-block busy timeout", 0
         msg_ws_busy_final       BYTE "Final busy timeout - card still programming", 0
         msg_ws_cmd13_failed     BYTE "CMD13 status check FAILED", 0
@@ -3851,7 +3872,16 @@ PUB getWriteDiag() : result_code, r1_resp, data_resp, sector_num
 '' Codes: 0=not called, 1=CMD24 fatal, 2=data-response timeout,
 ''        3=data CRC reject, 4=data write-err, 5=data unknown reject,
 ''        6=busy timeout, 7=success, 8=CMD24 R1 never arrived,
-''        9=CMD24 refused on its command CRC-7 (no data sent)
+''        9=CMD24 refused on its command CRC-7 (no data sent),
+''        10=data burst expired, block closed with its CRC and REFUSED (nothing written),
+''        11=data burst expired and the card ACCEPTED the block (the sector holds
+''           unknown data; the call returned E_IO_ERROR),
+''        12=data burst expired and no data response followed the CRC,
+''        13=data burst expired before SCK finished (card left mid-block)
+''
+'' After codes 10 and 11 data_resp is the token the card answered the expired block with;
+'' after 12 it is $FF; after 13 the card was never asked, so it is left from an earlier
+'' write.
 ''
 '' The values describe the call's LAST ATTEMPT. A block the card refused with the CRC-error
 '' token ($0B), and a CMD24 the card refused on its own CRC-7, are re-sent (see
@@ -4106,6 +4136,22 @@ PUB getLastCMD25FailPath() : failPathCode
 ''   9 = WS_FAIL_METADATA_FLOOR: refused by the metadata-region floor before the card
 ''       was addressed -- nothing was sent
 ''
+'' Paths 10-13 all mean a block's data burst did not finish inside the streamer's poll
+'' bound. SCK is a separate smart pin and normally still clocks the card through the whole
+'' block, so the driver closes the block with the CRC of the data it MEANT to send: a block
+'' the stall garbled then fails the card's CRC check. getLastCMD25Sector() names the block,
+'' which is never counted as written.
+''  10 = WS_FAIL_XFI_REFUSED: the card refused the expired block (getLastCMD25DataResponse()
+''       says how); nothing was written to it. The call returns E_TIMEOUT.
+''  11 = WS_FAIL_XFI_PROGRAMMED: the card ACCEPTED the expired block -- possible only when
+''       it is not checking write CRC (see setCommandCRCChecking()) -- so that sector now
+''       holds whatever the stalled streamer drove. The call returns E_IO_ERROR.
+''  12 = WS_FAIL_XFI_NO_DRESP: no data response followed the CRC; the card was recovered
+''       without a stop. The call returns E_TIMEOUT.
+''  13 = WS_FAIL_XFI_SCK_SHORT: SCK had not finished either, so the card stopped inside
+''       the block at an unknown bit count and nothing was clocked to close it; recovered
+''       without a stop. The call returns E_TIMEOUT.
+''
 '' @returns failPathCode - Failure path code
 
   failPathCode := last_cmd25_fail
@@ -4119,6 +4165,10 @@ PUB getLastCMD25Stop() : mechanism
 '' WS_STOP_FD (1) -- the $FD Stop Tran token, spec 7.2.4. It ends a normal transfer AND
 ''   one stopped by a rejected block: the card is in a data phase then, listening for a
 ''   token, so a CMD12 frame sent there is not seen as a command at all.
+''
+'' After an expired burst (getLastCMD25FailPath() 10-13) the $FD is sent only on paths 10
+'' and 11, where the card answered the block's CRC with a data response and so stands
+'' between blocks. Paths 12 and 13 report WS_STOP_NONE.
 ''
 '' This is how a caller confirms which stop the driver chose.
 ''
@@ -4158,6 +4208,11 @@ PUB getLastCMD25R1() : r1
 PUB getLastCMD25DataResponse() : dresp
 '' Get the data-response token of the block the card rejected.
 '' $0B = rejected on data CRC, $0D = rejected with a write error, 0 = no rejection.
+''
+'' After a block whose data burst expired (getLastCMD25FailPath() 10-13) it is the token
+'' the card answered that block with, ACCEPTED included: $05 there means the card stored
+'' the block (path 11). $FF means no token came (path 12), and 0 means the card was never
+'' asked (path 13).
 ''
 '' A $0D is the response for which the spec names CMD13 as the way to learn the cause,
 '' and the one for which ACMD22 - which this driver does not yet implement - is the
@@ -5267,9 +5322,14 @@ PUB setTestForceStreamerStall()
 ''  - readSectorsRaw(): the stream stops at the first block with CS still low, the
 ''    multi-block stop sequence runs, and the call fails E_IO_ERROR with a count of 0 (the
 ''    dispatch's short-count catch-all: an expiry records no failure path of its own).
-''  - writeSectorRaw(): E_TIMEOUT; the transfer is abandoned and never re-sent.
-''  - writeSectorsRaw(): the run stops at the first block with CS still low, the $FD stop
-''    sequence runs, and the call fails with a count of 0 written.
+''  - writeSectorRaw(): the block is closed with the CRC of the intended data and the card's
+''    data response is read. A card checking write CRC refuses it ($0B): E_TIMEOUT, and
+''    getWriteDiag() code 10. A card NOT checking accepts it, storing what the starved
+''    streamer drove: E_IO_ERROR, code 11. Never re-sent either way.
+''  - writeSectorsRaw(): the same close on the first block, then the $FD stop with CS still
+''    low; the call fails with a count of 0 written, and getLastCMD25FailPath() reads
+''    WS_FAIL_XFI_REFUSED (E_TIMEOUT) or WS_FAIL_XFI_PROGRAMMED (E_IO_ERROR) on the same
+''    terms.
 ''
 '' A single arming is consumed by the next burst of either direction, so arm it
 '' immediately before the one transfer meant to expire.
@@ -12495,10 +12555,15 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
         .xfiwC  POLLXFI                         wc  '  C = streamer finished
           if_c    JMP       #.xfidC
                 DJNZ      xfi_wait, #.xfiwC                '  bounded by COUNT: no GETCT, no wrap, no CT resource
+                '  *** READ THE CLOCK PIN BEFORE ANYTHING DESTROYS IT -- as readSector does. ***
+                '  Its IN flag rises when all WYPIN transitions are delivered, and the DIRL below
+                '  resets it. The FLTL at the top of this block reset it too, so C is THIS burst's.
+                TESTP     _sck                        wc  '  C = 1: SCK delivered every transition
                 XSTOP                                         '  abort the streamer -- never leave it half-run
                 DIRL      _sck                                '  stop and RESET the clock smart pin
                 DRVL      _sck                                '  ...and RE-ENABLE it, Y=0: the byte transfers that follow issue only WYPIN and never set SCK's DIR
-                MOV       xfi_late, #1                        '  read by Spin2 below
+                MOV       xfi_late, #XFI_LATE_SCK_SHORT       '  read by Spin2 below
+          if_c  MOV       xfi_late, #XFI_LATE_SCK_DONE        '  ...upgraded when the clock pin finished
         .xfidC
         END
       else
@@ -12543,10 +12608,15 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
         .xfiwD  POLLXFI                         wc  '  C = streamer finished
           if_c    JMP       #.xfidD
                 DJNZ      xfi_wait, #.xfiwD                '  bounded by COUNT: no GETCT, no wrap, no CT resource
+                '  *** READ THE CLOCK PIN BEFORE ANYTHING DESTROYS IT -- as readSector does. ***
+                '  Its IN flag rises when all WYPIN transitions are delivered, and the DIRL below
+                '  resets it. The DIRL at the top of this block reset it too, so C is THIS burst's.
+                TESTP     _sck                        wc  '  C = 1: SCK delivered every transition
                 XSTOP                                         '  abort the streamer -- never leave it half-run
                 DIRL      _sck                                '  stop and RESET the clock smart pin
                 DRVL      _sck                                '  ...and RE-ENABLE it, Y=0: the byte transfers that follow issue only WYPIN and never set SCK's DIR
-                MOV       xfi_late, #1                        '  read by Spin2 below
+                MOV       xfi_late, #XFI_LATE_SCK_SHORT       '  read by Spin2 below
+          if_c  MOV       xfi_late, #XFI_LATE_SCK_DONE        '  ...upgraded when the clock pin finished
         .xfidD
         END
 #else
@@ -12564,10 +12634,12 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
         .xfiwE  POLLXFI                         wc  '  C = streamer finished
           if_c    JMP       #.xfidE
                 DJNZ      xfi_wait, #.xfiwE                '  bounded by COUNT: no GETCT, no wrap, no CT resource
+                TESTP     _sck                        wc  '  C = 1: SCK delivered every transition -- read BEFORE the DIRL resets it (see the twin)
                 XSTOP                                         '  abort the streamer -- never leave it half-run
                 DIRL      _sck                                '  stop and RESET the clock smart pin
                 DRVL      _sck                                '  ...and RE-ENABLE it, Y=0: the byte transfers that follow issue only WYPIN and never set SCK's DIR
-                MOV       xfi_late, #1                        '  read by Spin2 below
+                MOV       xfi_late, #XFI_LATE_SCK_SHORT       '  read by Spin2 below
+          if_c  MOV       xfi_late, #XFI_LATE_SCK_DONE        '  ...upgraded when the clock pin finished
         .xfidE
       END
 #endif
@@ -12589,16 +12661,67 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
       pinh(miso)                                                                ' DIRH - enable smart pin
 
       ' *** A BOUNDED WAIT THAT NOBODY READS IS STILL A HANG, JUST A QUIETER ONE. ***
-      ' The streamer did not finish inside XFI_TIMEOUT_CLKS. The PASM block has torn it down
+      ' The streamer did not finish inside XFI_POLL_LIMIT. The PASM block has torn it down
       ' and re-enabled SCK, and MOSI's transmitter and MISO's receiver are rebuilt above, so the
-      ' bus is left usable; what is left is to make sure the caller is TOLD rather than handed a
-      ' success for a sector that was never sent. A QUIT, not a return: the HEALTH counter
-      ' after the loop must still see the re-sends that came before this attempt, and the
-      ' post-loop success steps are skipped because status is not SUCCESS.
+      ' bus is left usable; what is left is to leave the CARD in a known place and make sure
+      ' the caller is TOLD rather than handed a success for a sector that was never sent. A
+      ' QUIT, not a return: the HEALTH counter after the loop must still see the re-sends that
+      ' came before this attempt, and the post-loop success steps are skipped because status
+      ' is not SUCCESS.
+      '
+      ' *** DESELECTING DOES NOT END A DATA BLOCK. *** SCK is its own smart pin and does not
+      ' wait for the streamer, so in a real expiry it has normally clocked the card through
+      ' all 4_096 data bits. A block is the start token, 512 bytes and a 16-bit CRC, counted
+      ' in whole bytes from the assertion of CS (spec 7.2, 7.3.3.2), so the card then owes
+      ' exactly two CRC bytes and is still in its receive-data state. Raising CS does not
+      ' terminate programming (7.2.4) and nothing in the spec says it ends a data phase, so a
+      ' card left there takes the next command frame as the rest of its block.
+      '
+      ' So the block is FINISHED, but only when the clock pin says the card has reached its
+      ' CRC (the TESTP reading in xfi_late), and it is finished so that the card REFUSES it.
+      ' The CRC sent is the one for the data we INTENDED to send -- the same value the success
+      ' path sends -- not one for what the starved streamer actually drove. A card checking
+      ' write CRC therefore rejects the garbled block with $0B and discards it (4.3.4). Only
+      ' a card that is NOT checking (setCommandCRCChecking()) can store it, and then the
+      ' data response says $05 and the call reports E_IO_ERROR with diagnostic code 11 --
+      ' a sector holding unknown data must never read like a refusal that wrote nothing.
+      '
+      ' If the clock pin did NOT finish, the card stopped at an unknown bit count inside the
+      ' block and no byte count can be trusted to close it, so nothing is clocked; it is
+      ' deselected as before and the caller is told E_TIMEOUT (code 13).
       if xfi_late
-        DEBUG[CH_RECOVER]("  [writeSector] STREAMER TIMEOUT -- burst did not complete, torn down")
-        pinh(cs)                                            '  deselect: the transfer is abandoned
+        DEBUG[CH_RECOVER]("  [writeSector] STREAMER TIMEOUT -- burst did not complete, torn down, xfi_late=", udec_(xfi_late), " (2 = SCK finished, block closed with its CRC)")
         status := E_TIMEOUT
+        if xfi_late == XFI_LATE_SCK_DONE
+          crc_sent := calcDataCRC(p_buf, SECTOR_SIZE)                           '  the INTENDED data's CRC: a block the stall garbled fails the card's check
+          sp_transfer_8(crc_sent >> 8)                                          '  CRC high byte -- the block's own remainder, CS still low
+          sp_transfer_8(crc_sent & $FF)                                         '  CRC low byte: the card now holds a whole block and answers it
+          resp := waitDataResponse()
+          if resp < 0
+#ifdef SD_INCLUDE_HEALTH
+            diag_write_result := WS_FAIL_XFI_NO_DRESP                           '  12 = no data response after the CRC: the card's state is unknown
+            diag_write_dresp := $FF
+#endif
+          else
+#ifdef SD_INCLUDE_HEALTH
+            diag_write_dresp := resp                                            '  the card's verdict on the expired block, ACCEPTED included
+            diag_write_result := WS_FAIL_XFI_REFUSED                            '  10 = refused: discarded, nothing written
+#endif
+            if resp == DATA_ACCEPTED
+#ifdef SD_INCLUDE_HEALTH
+              diag_write_result := WS_FAIL_XFI_PROGRAMMED                       '  11 = ACCEPTED: the sector holds what the stalled streamer drove
+#endif
+              status := E_IO_ERROR                                              '  not E_TIMEOUT: the sector was overwritten, and the caller must be able to tell
+            ' A data response means the block is closed, and an accepted one starts a
+            ' program cycle. Wait it out with CS still low, exactly as the rejection branch
+            ' below does, so the next command does not reselect a busy card (7.2.4).
+            if waitBusyComplete() < 0
+              DEBUG[CH_SECTOR]("  [writeSector] card STILL BUSY after an expired block - next command may be refused")
+#ifdef SD_INCLUDE_HEALTH
+        else
+          diag_write_result := WS_FAIL_XFI_SCK_SHORT                            '  13 = SCK short: the card was left mid-block, unknown bit count
+#endif
+        pinh(cs)                                            '  deselect: the transfer is abandoned
         quit                                                '  never re-sent: the retry is for the card's CRC verdict, not for a burst that did not finish
 
       ' SD protocol: CRC high byte first, then low byte. EVERY card gets the real
@@ -12772,6 +12895,11 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
 ' use SEND_NUM_WR_BLOCKS (ACMD22) in order to get the number of well written write blocks",
 ' because a pipelined card may have committed a different number than the host can infer. We do
 ' not implement ACMD22; on that path this count is our best host-side figure.
+'
+' ONE BLOCK THE CARD PROGRAMMED IS DELIBERATELY LEFT OUT: a block whose data burst expired
+' and that the card then ACCEPTED (WS_FAIL_XFI_PROGRAMMED). It holds what the stalled
+' streamer drove, not the caller's bytes, so counting it would report a sector as written
+' that holds nobody's data. It is named instead, by last_cmd25_sector and its path code.
 ' @local _sck - Local copy of SCK pin
 ' @local _mosi - Local copy of MOSI pin
 ' @local p_buf - Current buffer position
@@ -12779,7 +12907,7 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
 ' @local clk_count - Number of clock transitions
 ' @local xfrq - Streamer NCO frequency
 ' @local resp - Response byte
-' @local failure_path - Per-block exit reason: 0=ok, 1=no dresp, 2=rejected, 3=stuck busy
+' @local failure_path - Per-block exit reason, which picks the stop: 0=ok, 1=card state unknown, 2=card answered the block, 3=stuck busy
 ' @local failure_msg_ptr - DAT pointer to per-block / CMD25 failure label (0 = no failure)
 ' @local postloop_msg_ptr - DAT pointer to post-loop ($FD/CMD13) failure label (0 = no failure)
 ' @local tx_pad - WAITX phase pad between SCK reset and XINIT (from tx_align_delay)
@@ -12870,7 +12998,7 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
     else
       ' Write each sector
       sectors_written := 0
-      failure_path := 0                                                         ' 0=ok, 1=no dresp, 2=rejected, 3=stuck busy
+      failure_path := 0                                                         ' 0=ok, 1=card state unknown, 2=card answered the block, 3=stuck busy
       repeat count
         p_buf := p_buffer + (sectors_written * SECTOR_SIZE)                     ' Calculate buffer position
 
@@ -12908,10 +13036,12 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
       .xfiwF  POLLXFI                         wc  '  C = streamer finished
         if_c    JMP       #.xfidF
               DJNZ      xfi_wait, #.xfiwF                '  bounded by COUNT: no GETCT, no wrap, no CT resource
+              TESTP     _sck                        wc  '  C = 1: SCK delivered every transition -- read BEFORE the DIRL resets it (see writeSector)
               XSTOP                                         '  abort the streamer -- never leave it half-run
               DIRL      _sck                                '  stop and RESET the clock smart pin
               DRVL      _sck                                '  ...and RE-ENABLE it, Y=0: the byte transfers that follow issue only WYPIN and never set SCK's DIR
-              MOV       xfi_late, #1                        '  read by Spin2 below
+              MOV       xfi_late, #XFI_LATE_SCK_SHORT       '  read by Spin2 below
+        if_c  MOV       xfi_late, #XFI_LATE_SCK_DONE        '  ...upgraded when the clock pin finished
       .xfidF
         END
 
@@ -12930,20 +13060,61 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
         pinh(miso)                                                              ' DIRH - enable smart pin
 
         ' *** A BOUNDED WAIT THAT NOBODY READS IS STILL A HANG, JUST A QUIETER ONE. ***
-        ' The streamer did not finish inside XFI_TIMEOUT_CLKS. The PASM block has torn it down
+        ' The streamer did not finish inside XFI_POLL_LIMIT. The PASM block has torn it down
         ' and re-enabled SCK, and MOSI's transmitter and MISO's receiver are rebuilt above, so
-        ' the bus is left usable; what is left is to make sure the caller is TOLD rather than
-        ' handed a success for a sector that was never sent.
+        ' the bus is left usable; what is left is to leave the CARD where a stop can reach it,
+        ' and make sure the caller is TOLD rather than handed a success for a sector that was
+        ' never sent.
+        '
+        ' *** THE $FD STOP BELONGS BETWEEN BLOCKS, AND AN EXPIRY LEAVES THE CARD INSIDE ONE. ***
+        ' SCK is its own smart pin and does not wait for the streamer, so it has normally
+        ' clocked the card through all 4_096 data bits. A block is the start token, 512 bytes
+        ' and a 16-bit CRC, counted in whole bytes from the assertion of CS (spec 7.2,
+        ' 7.3.3.2), so the card still owes two CRC bytes. A $FD sent now is taken AS that CRC:
+        ' the card answers it with a data response, which the busy wait reads as "not busy",
+        ' and stays in the data phase waiting for a token -- so the CMD13 frame after it gets
+        ' no R1, and neither does the next command. Some cards leave the data phase when
+        ' deselected and some do not; the spec promises neither (7.2.4).
+        '
+        ' So the block is FINISHED first, the way writeSector() finishes its own, and only
+        ' when the clock pin says the card reached its CRC: the CRC of the data we INTENDED
+        ' to send, so a card checking write CRC refuses the garbled block and discards it
+        ' (4.3.4), and the data response is read. Then:
+        '   - refused ($0B / $0D): failure_path 2, exactly a rejected block -- busy, then the
+        '     $FD at the start of the next block, CS still low.
+        '   - ACCEPTED ($05): only a card not checking write CRC can do this, and that sector
+        '     now holds what the starved streamer drove. The same stop, but its own path code
+        '     and E_IO_ERROR, so it can never read like a refusal that wrote nothing.
+        '   - no data response: failure_path 1, indeterminate -- recovery, no stop.
+        ' If the clock pin did NOT finish, the card stopped at an unknown bit count inside the
+        ' block and no byte count can be trusted to close it: failure_path 1, recovery, no stop.
+        '
+        ' Whatever happens, the expired block is NOT counted. Its sector is named in
+        ' last_cmd25_sector, and the path code says what the card did with it.
         if xfi_late
-          DEBUG[CH_RECOVER]("  [writeSectors] STREAMER TIMEOUT -- burst did not complete, torn down")
-          ' CS STAYS LOW HERE -- do NOT deselect. failure_path is still 0 (unset), so the
-          ' post-loop code below takes the PATHS 0/2 branch and sends the $FD Stop Tran token
-          ' directly (spec 7.2.4: "the stop transmission will be done by sending 'Stop Tran'
-          ' token instead of 'Start Block' token") -- a token, not a command frame, but it still
-          ' has to go out while the card is selected, same as every other byte on this bus
-          ' (spec 7.2: "the host starts every bus transaction by asserting the CS signal low").
-          ' Deselecting here first would hand that token to an already-deselected card.
-          quit                                                '  stop the run; the caller sees a SHORT COUNT -- the post-loop stop below deselects
+          DEBUG[CH_RECOVER]("  [writeSectors] STREAMER TIMEOUT -- burst did not complete, torn down, xfi_late=", udec_(xfi_late), " (2 = SCK finished, block closed with its CRC)")
+          failure_msg_ptr := @msg_ws_xfi_expired
+          last_cmd25_sector := start_sector + sectors_written
+          failure_path := 1                                                     ' indeterminate until the card answers the CRC
+          last_cmd25_fail := WS_FAIL_XFI_SCK_SHORT
+          if xfi_late == XFI_LATE_SCK_DONE
+            crc_sent := calcDataCRC(p_buf, SECTOR_SIZE)                         ' the INTENDED data's CRC: a block the stall garbled fails the card's check
+            sp_transfer_8(crc_sent >> 8)                                        ' CRC high byte -- the block's own remainder, CS still low
+            sp_transfer_8(crc_sent & $FF)                                       ' CRC low byte: the card now holds a whole block and answers it
+            resp := waitDataResponse()
+            if resp < 0
+              last_cmd25_dresp := $FF
+              last_cmd25_fail := WS_FAIL_XFI_NO_DRESP                           ' failure_path stays 1: recovery, no stop
+            else
+              last_cmd25_dresp := resp                                          ' the card's verdict on the expired block, ACCEPTED included
+              if (resp & $0F) == DATA_ACCEPTED
+                last_cmd25_fail := WS_FAIL_XFI_PROGRAMMED                       ' the sector holds what the stalled streamer drove
+              else
+                last_cmd25_fail := WS_FAIL_XFI_REFUSED                          ' discarded: nothing was written
+              failure_path := 2                                                 ' the card answered, so it stands between blocks: $FD after its busy...
+              if waitBusyComplete() < 0                                         ' ...exactly as for a rejected block (see below)
+                failure_path := 3                                               ' still busy at the ceiling: no stop to a busy card; recover instead
+          quit                                                                  ' stop the run; the caller sees a SHORT COUNT -- the post-loop arm stops or recovers, and deselects
 
         ' Calculate and send CRC-16 for this sector's data. EVERY card gets the
         ' real calculated CRC -- no fork, no branch, spec behaviour for all silicon.
@@ -12971,9 +13142,10 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
         ' $0B can reach this path. What a card does after REALLY refusing a block
         ' mid-stream -- whether the $FD stop below still lands, whether a new CMD25 is then
         ' accepted -- is not established: the path-2 tests forge the token on a block the
-        ' card had accepted, and no hook here can put a wrong CRC on the wire. So
-        ' the transfer stops with the exact count and E_CRC_ERROR, and the caller re-issues
-        ' the remainder.
+        ' card had accepted, and no hook puts a wrong CRC on the wire on THIS path. (The
+        ' stalled-burst close above does draw a genuine refusal, but on the expiry path, and
+        ' only for the first block.) So the transfer stops with the exact count and
+        ' E_CRC_ERROR, and the caller re-issues the remainder.
         if (resp & $0F) <> DATA_ACCEPTED
           failure_msg_ptr := @msg_ws_rejected
           last_cmd25_sector := start_sector + sectors_written
@@ -13002,6 +13174,10 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
       ' interpreted against unknown card state (path 1 may still be in
       ' data-reception) or against a busy card (path 3, undefined per spec).
       ' Skip the stop entirely and go straight to recovery.
+      '
+      ' An expired burst joins these by what the card did with the block, never by the
+      ' expiry itself: refused or accepted is path 2 (it answered, so it stands between
+      ' blocks), no answer or a short clock is path 1, a busy past the ceiling is path 3.
       '
       ' Path 0 (full success) is NORMAL termination and takes the $FD Stop Tran
       ' token -- spec 7.2.4, and Table 7-4 note 2 confirms $FD regardless of whether
@@ -13202,6 +13378,14 @@ PRI cmd25FailStatus() : status
 ' a wire/CRC event worth retrying, $0D is the card reporting a write problem and is the
 ' response for which spec 7.3.3.1 names CMD13 as the way to learn the cause.
 '
+' AN EXPIRED BURST SPLITS ON WHETHER THE CARD KEPT THE BLOCK. Refused, unanswered or
+' short-clocked, nothing of it was written and the fault is a transfer that did not finish
+' in time: E_TIMEOUT, the code readSector() and writeSector() return for the same expiry.
+' ACCEPTED, the sector was overwritten with bytes nobody sent on purpose, and that has to
+' reach the caller as something other than "it timed out": E_IO_ERROR. No code in the E_*
+' set says "the sector now holds unknown data"; E_IO_ERROR is the general data-path fault,
+' and getLastCMD25FailPath() and getLastCMD25Sector() say which sector and why.
+'
 ' @returns status - Negative error code describing where the multi-block write stopped
 
   case last_cmd25_fail
@@ -13217,6 +13401,14 @@ PRI cmd25FailStatus() : status
     7: status := E_IO_ERROR                                                     ' CMD13 reported an error after the transfer
     WS_FAIL_METADATA_FLOOR:
        status := E_METADATA_PROTECTED                                           ' refused before the card was addressed at all -- nothing was sent
+    WS_FAIL_XFI_REFUSED:
+       status := E_TIMEOUT                                                      ' burst expired; the card refused the block, nothing written
+    WS_FAIL_XFI_PROGRAMMED:
+       status := E_IO_ERROR                                                     ' burst expired and the card STORED the block: that sector holds unknown data
+    WS_FAIL_XFI_NO_DRESP:
+       status := E_TIMEOUT                                                      ' burst expired; no data response after the CRC
+    WS_FAIL_XFI_SCK_SHORT:
+       status := E_TIMEOUT                                                      ' burst expired before SCK finished; the card was left mid-block
     other: status := E_IO_ERROR                                                 ' short count with no recorded path -- still a failure
 #endif
 
@@ -13455,14 +13647,26 @@ PRI sendStopTransmission() : status | resp, idx, timeout
         last_cmd12_busy := 0                            ' Success
 
 PRI recoverToIdle() : status
-' Force the card's SPI state machine back to idle by deasserting CS and clocking.
-' In SPI mode, CS deassert aborts any pending operation (multi-block read/write, busy).
-' Dummy clocks with CS high allow the card to release MISO and transition to standby.
-' VERIFIES that the card actually released the bus (MISO goes high).
+' Deselect the card, give it 80 clocks with CS high, and check that it let go of MISO --
+' extending to 240 clocks if it has not.
 '
-' @returns status - 0 if card released bus, negative error code if card still holding MISO low
+' *** WHAT THIS DOES NOT DO: IT ABORTS NOTHING ON THE CARD. *** Raising CS does not
+' terminate programming -- spec 7.2.4: "resetting the CS signal will not terminate the
+' programming process" -- and nothing in the spec says it ends a multi-block data phase,
+' so a card that was mid-block or waiting for a $FC/$FD token may still be there when it
+' is next selected, and then takes the next command frame as data. Clocks sent with CS
+' high fall outside the card's byte count, which starts at the assertion of CS (7.2), so
+' they cannot finish a block either. Cards differ on whether a deselect alone returns them
+' to the command state, and the spec guarantees it for none of them. The one command the
+' spec says ends pending programming is CMD0 (7.2.4), which this method does not send.
+'
+' What it does establish: the host has let go of the bus, and the MISO check below reports
+' a card still holding DataOut low, which some cards do while busy even when deselected
+' (see the note at the check).
+'
+' @returns status - 0 if MISO read high, negative error code if card still holding MISO low
 
-  pinh(cs)                                              ' CS HIGH - abort any pending operation
+  pinh(cs)                                              ' CS HIGH - deselect; this does not end a pending operation on the card
   repeat 10
     sp_transfer_8($FF)                                  ' 80 clocks with CS deasserted - let card release bus
 

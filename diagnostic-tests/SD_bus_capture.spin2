@@ -263,6 +263,20 @@
 ''   -D PROBE_MBR       read sector 0 instead of the default probe sector. Read-only.
 ''   -D WRITE_CAPTURE   capture the PATTERN WRITE instead of the read-back. Requires a
 ''                      PATTERN_* arm; delivers the W5/W7/W13 write edge pairs.
+''   -D WRITE_STALL     capture the TEARDOWN OF A STALLED MULTI-BLOCK WRITE. Requires
+''                      -D WRITE_CAPTURE (and so a PATTERN_* arm). The captured call becomes a
+''                      one-sector writeSectorsRaw() -- CMD25 -- armed with the driver's
+''                      setTestForceStreamerStall(), so its data burst cannot finish and the
+''                      driver's expiry path runs. The window opens the driver's expiry bound
+''                      (busmon ARM_DELAY, checked at run time against XFI_POLL_LIMIT) after the
+''                      CMD25 CS fall, so it holds what the expiry does: the two CRC bytes that
+''                      close the block, the card's data response, the busy, the $FD stop, the
+''                      busy after it, the CS rise and the CMD13 frame. The CMD25 frame and the
+''                      burst itself are 0.37 s earlier and are NOT in it. *** THIS BUILD CARRIES
+''                      SD_INCLUDE_TEST_HOOKS, and no other build of this file does. *** It also
+''                      WRITES (the pattern, then the stalled block, which a card checking write
+''                      CRC refuses). G1 has no answer and G5 is N/A on it: the window is not on
+''                      the CS fall. It reports the decoded teardown on its own line.
 ''   -D NEIGHBOUR_56    the NEAREST-NEIGHBOUR layout: capture at base 56 (P56..P63) through
 ''                      three monitors the capture cog configures -- P56 <- MOSI P59 (rel +3),
 ''                      P57 <- MISO P58 (rel +1), P63 <- SCK P61 (rel -2) -- plus CS read
@@ -354,6 +368,11 @@
 ''     PATTERN_LBA + PATTERN_AA       two different sectors written to the same LBA; the
 ''                                    last one to run would silently decide the reference.
 ''     WRITE_CAPTURE with no PATTERN  there is no write transaction to capture.
+''     WRITE_STALL without            the stall is a write, so it is a variant of the write arm,
+''     WRITE_CAPTURE; WRITE_STALL +   and it PLACES the window, by the first CS fall plus the
+''     ARM_AT_BUSY_RELEASE,           expiry bound. A second placement flag, or an ordinal that
+''     ARM_AT_BURST, ARM_CS2 or       moves which fall the delay is counted from, would leave
+''     ARM_CS3                        the build not saying where the window goes.
 ''     CERT_EXPORT + any measuring    the certification limb fills capBuf FROM ARITHMETIC so
 ''     arm                            the host can compare against content known BY
 ''                                    CONSTRUCTION. A build that also captured would overwrite
@@ -423,7 +442,10 @@
 ''   CERTIFICATION GATES. NOTHING BELOW IS BELIEVED UNTIL THESE PASS.
 ''   ------------------------------------------------------------------------------------
 ''
-''       G1  reproduce the known answer     4_736 SCK rises per sector read, on P51.
+''       G1  reproduce the known answer     the selection's SCK rises are WHOLE BYTES and
+''                                          equal the structural count (G1_FIXED_CLOCKS)
+''                                          plus 8 per variable byte -- leading, NCR, token
+''                                          poll -- that the decode counts on board.
 ''                                          seamCensus(), every capture arm.
 ''       G2  stub transparency              -D HARNESS_CONTINUITY, run with NO CARD SEATED.
 ''                                          ALL FOUR stubs, MISO included, one driven pin
@@ -622,6 +644,29 @@
 #endif
 #endif
 
+' *** WRITE_STALL IS A VARIANT OF THE WRITE ARM, AND IT PLACES THE WINDOW. *** Its captured call
+' is a write, so it rides on WRITE_CAPTURE (and through it on a PATTERN_* arm); and its window
+' is the first CS fall plus the driver's expiry bound, so any other placement flag, or a CS
+' ordinal that moves which fall the bound is counted from, asks for a window this build does
+' not open. Every guard below is reachable from a real build command.
+#ifdef WRITE_STALL
+#ifndef WRITE_CAPTURE
+#error "WRITE_STALL needs WRITE_CAPTURE: the stalled transaction is a write, and the read arm's report would decode a CMD17 that never ran."
+#endif
+#ifdef ARM_AT_BUSY_RELEASE
+#error "WRITE_STALL and ARM_AT_BUSY_RELEASE are mutually exclusive: both place the window -- the expiry bound after the CMD25 CS fall, versus the end of a programming busy. Build them as separate runs."
+#endif
+#ifdef ARM_AT_BURST
+#error "WRITE_STALL and ARM_AT_BURST are mutually exclusive: both place the window by a fixed delay after the CS fall, and the two delays differ by four orders of magnitude."
+#endif
+#ifdef ARM_CS2
+#error "WRITE_STALL and ARM_CS2 are mutually exclusive: the expiry bound is counted from the CMD25's CS fall, which is the FIRST; the second fall is the CMD13 after the teardown."
+#endif
+#ifdef ARM_CS3
+#error "WRITE_STALL and ARM_CS3 are mutually exclusive: the expiry bound is counted from the CMD25's CS fall, which is the FIRST."
+#endif
+#endif
+
 ' *** THE CERTIFICATION LIMB IS EXCLUSIVE WITH EVERY MEASURING ARM, AND THE REASON IS WHAT
 ' *** THE LIMB IS FOR. *** -D CERT_EXPORT fills capBuf FROM ARITHMETIC and exports it, so the
 ' host can compare the delivered bytes against the same rule computed independently. The whole
@@ -807,6 +852,15 @@
 #pragma exportdef SD_INCLUDE_RAW
 #pragma exportdef SD_INCLUDE_REGISTERS
 #pragma exportdef SD_INCLUDE_SPEED
+' *** THE ONE EXCEPTION: -D WRITE_STALL, AND ONLY IT, EXPORTS SD_INCLUDE_TEST_HOOKS. *** Its
+' captured call needs setTestForceStreamerStall(), which exists nowhere else, so on that arm the
+' capability IS wanted. It still exports no DEBUG gate. The hooks add Spin2 statements to the
+' read and write paths outside their burst windows, so this arm's timings are not the shipped
+' driver's -- which costs nothing here, because its subject is the ORDER and CONTENT of the
+' expiry teardown, never its timing. No other arm can compile the hooks in.
+#ifdef WRITE_STALL
+#pragma exportdef SD_INCLUDE_TEST_HOOKS
+#endif
 ' The shared monitor object defaults to the neighbour layout. Every build that is not
 ' -D NEIGHBOUR_56 captures through the landed pads, so it exports the flag that selects them.
 #ifndef NEIGHBOUR_56
@@ -1475,7 +1529,16 @@ CON ' ---- Streamer capture configuration ----
     ' *** IT IS ALSO THE PLACEMENT KNOB FOR COMPARING AGAINST CAPTURES OPENED PART-WAY INTO
     ' *** A READ (for example 58.5 % in), where the window position is otherwise an
     ' *** uncontrolled variable.
+    '
+    ' -D WRITE_STALL uses the same mechanism with the driver's streamer expiry bound as the
+    ' delay, so the window lands on the expiry teardown; declareBuild() checks the monitor's
+    ' figure against sd.XFI_POLL_LIMIT, because the monitor cannot read it.
     ARM_DELAY      = busmon.ARM_DELAY
+
+    ' The cost of one pass of the driver's bounded streamer poll (POLLXFI, a not-taken branch,
+    ' DJNZ). The driver states it beside XFI_POLL_LIMIT; it is restated here only so the
+    ' WRITE_STALL check can multiply the two.
+    XFI_POLL_PASS_SYSCLKS = 8
 
     ' Reduced event stream. One long per event: (sampleIdx << 8) | maskedNibble.
     ' 229_375 needs 18 bits, plus 8 for the state -- 26 bits, comfortably inside a long.
@@ -1661,162 +1724,101 @@ CON ' ---- The probe transaction ----
     CMD17_OPCODE  = $51                         ' $40 | 17, READ_SINGLE_BLOCK
     CMD24_OPCODE  = $58                         ' $40 | 24, WRITE_BLOCK
     CMD_FRAME_LEN = 5                           ' opcode plus four argument bytes
-    DECODE_MAX    = 96                          ' decoded byte pairs retained for the report
+    ' Decoded byte pairs retained. Sized for G1, not for the report: G1 locates the read's data
+    ' token -- and on the write arm the data response, 515 bytes past the start token -- in
+    ' these bytes, so they must reach past a long token poll. A structure that lies beyond
+    ' them leaves G1 NOT-TESTED rather than judged. The report prints only the first 16.
+    DECODE_MAX    = 1_024
     DECODE_SCAN   = 24                          ' how far into the stream to hunt the opcode
 
     ' How many CS falls to let pass before arming. 1 = the first fall. The monitor's PASM
     ' carries it as an immediate, chosen by -D ARM_CS2 / -D ARM_CS3.
     CS_ARM_NTH = busmon.CS_ARM_NTH
 
-    ' The known answer, counted in silicon over sector reads: 512*8 = 4_096 data,
-    ' +16 CRC16 = 4_112, remaining 624 = CMD17 + R1 + token poll + trailing clocks.
-    '
-    ' *** THIS NUMBER IS A CMD17 READ'S ANSWER AND IT IS NOT THE WRITE ARM'S. *** It is defined
-    ' outside every #ifdef, so scoring a -D WRITE_CAPTURE build's CMD24 transaction against it would
-    ' render a PASS/FAIL verdict from the wrong answer. The 4_096 data rises are common
-    ' to both arms; the 624 remainder is the command-and-response tail -- CMD17 + R1 + token poll
-    ' versus CMD24 + R1 + start token + data response + busy poll -- and those are not the same.
-    '
-    ' *** THE WRITE ARM'S CONSTANT IS NOT DERIVED HERE, BECAUSE IT IS A MEASUREMENT. *** It is
-    ' G1_ARM_RISES below, calibrated from whole-transaction write captures. A number derived
-    ' by the same person reading the result would not be an independent known answer.
+    ' The plain read arm's whole-envelope count: 4_736 SCK rises between CS fall and CS rise
+    ' on the capture it was first counted from. *** IT IS NOT G1'S ANSWER. *** Most of an
+    ' envelope is fixed by the protocol, but the leading byte, the NCR bytes and above all
+    ' the token poll are the card deciding when to answer, so a faithful capture of the same
+    ' read can come in whole bytes short of it with every byte decoding. It remains the scale
+    ' G9's silicon counter is read against: G9 takes no capture, so it has no decode to
+    ' count the poll from (see runG9Counter()).
     G1_EXPECTED_RISES = 4_736
 
-    ' *** AND THE EXPECTED COUNT IS PER-ARM, BECAUSE THE TOKEN POLL IS NOT FIXED. ***
-    ' Only 522 of the envelope's bytes are structural -- command 6, R1 1, data token 1, payload
-    ' 512, data CRC 2 = 4_176 clocks. Everything above that is the card deciding when to answer.
-    ' A gate that tests the TOTAL for equality is testing card latency, not the instrument.
-    G1_FIXED_CLOCKS = 4_176                     ' command + R1 + token + payload + CRC, invariant
+    ' *** G1 COUNTS THE SKELETON, AND THE DECODE COUNTS THE REST. ***
+    ' A selection is a fixed protocol skeleton plus bytes whose number the card decides:
+    '   read  (CMD17): command 6, R1 1, data token 1, payload 512, data CRC 2   = 522 bytes
+    '   write (CMD24): command 6, R1 1, start token 1, payload 512, CRC 2,
+    '                  data response 1                                         = 523 bytes
+    ' Around the skeleton sit the leading byte, the NCR bytes, the read's token poll and the
+    ' write's wait for its data response -- every one of them $FF on MISO. g1Locate() finds
+    ' the skeleton in the decoded bytes (the command frame, the R1, the token, and on a write
+    ' the data response 514 bytes past the start token) and counts the variable bytes in
+    ' front of it. G1 then asks what the INSTRUMENT must get right: whole bytes, and on a read
+    ' exactly G1_FIXED_CLOCKS + 8 x the counted bytes, so the selection ends on the data CRC
+    ' with no stray and no missing clock. g1Verdict() says what this can and cannot see.
+    G1_READ_FIXED  = 4_176                      ' 522 structural bytes of a CMD17 read
+    G1_WRITE_FIXED = 4_184                      ' 523 structural bytes of a CMD24 write, through its data response
 
-' *** AN ARMING FLAG RELOCATES THE WINDOW, SO IT INVALIDATES EVERY CONSTANT BELOW, AND
-' THE ARMING TEST THEREFORE GOES FIRST IN BOTH CHAINS. ***
+    ' g1Locate()'s answers that are not a count.
+    G1S_NO_STRUCTURE  = -1                      ' the skeleton is not where whole-byte framing puts it -- FAIL
+    G1S_PAST_RETAINED = -2                      ' it lies past the DECODE_MAX bytes kept -- NOT-TESTED
+
+' *** AN ARMING FLAG RELOCATES THE WINDOW, SO IT GOES FIRST IN BOTH CHAINS. ***
 '
-' Every G1 constant counts the SCK rises of a DATA PHASE in a window armed on the CS fall.
-' ARM_AT_BUSY_RELEASE opens the window on the card's BUSY RELEASE instead -- long after the
-' data phase is over -- so what it captures is a TEARDOWN of a few clocks.
+' G1 reads the selection the window opens on, framed from its CS fall. ARM_AT_BUSY_RELEASE
+' opens the window on a programming busy release and WRITE_STALL on a streamer expiry, both
+' long after the command was sent, so neither window holds a skeleton -- and an inapplicable
+' gate reported anyway ("G1 measured 8 SCK rises") would have a reader file a defect that is
+' not there. After the arming tests the SHAPE follows the transaction captured: WRITE_CAPTURE
+' captures the CMD24 write, every other arm a CMD17 read.
 '
-' *** AN INAPPLICABLE GATE REPORTED ANYWAY MISLEADS: "G1 measured 8 SCK rises ... expected
-' 4_776" is not a gate failure, and a reader taking the line at face value would file a
-' defect that is not there.
-'
-' *** THE RULE THAT FAILS SAFE: ONE precedence order, mirrored in both chains, with the
-' arming test ahead of every content flag -- so a new arm cannot be caught by one chain and
+' *** THE RULE THAT FAILS SAFE: ONE precedence order, mirrored in both chains -- arming tests,
+' then WRITE_CAPTURE, then the read arms -- so a new arm cannot be caught by one chain and
 ' missed by the other.
 #ifdef ARM_AT_BUSY_RELEASE
-    G1_ARM_RISES = G1_EXPECTED_RISES            ' unused -- G1_ANSWER_KNOWN is 0 on this arm; kept so the CON always binds
-#elseifdef PROBE_STAMPED
-    ' *** BASED ON THE DE-GATED VEHICLE (no driver diagnostics in the window). ***
-    ' Driver diagnostic statements compiled into the window change the poll-byte count.
-    ' Calibrated on the de-gated vehicle, a full decode is 4_520 SCK rises (565 bytes): ONE
-    ' TOKEN-POLL byte, 8 rises, fewer than the 4_528 (566 bytes) a build with those statements
-    ' compiled in reads. A constant calibrated on the other vehicle makes G1 report FAIL on
-    ' every run for a reason already understood, and a gate that fails for a known reason
-    ' trains its reader to ignore it.
-    '
-    ' *** THIS CONSTANT IS PROVISIONAL (ONE CALIBRATION), AND ONE THING IS NOT EXPLAINED. ***
-    ' The read arm moves DOWN by one poll byte on the de-gated vehicle while the write arm
-    ' moves UP by 72 rises (W12 carries exactly that 72). The mechanism offered for the write
-    ' arm -- a host with the debug statements removed runs its poll loop faster and therefore
-    ' issues MORE poll bytes before a card whose readiness is fixed in wall-clock -- predicts
-    ' the read arm should move UP too. So that mechanism does not cover both arms. A
-    ' de-gated PROBE_STAMPED capture that reproduces 4_520 promotes the constant; one that
-    ' does not means the token poll varies run to run and G1 should gate on G1_FIXED_CLOCKS
-    ' with the poll remainder reported as data, never as a verdict -- which is what the
-    ' G1_FIXED_CLOCKS comment above argues for.
-    G1_ARM_RISES = 4_520                        ' de-gated vehicle, full decode; provisional
+    G1_FIXED_CLOCKS = G1_READ_FIXED             ' unused -- G1_ANSWER_KNOWN is 0 on this arm; kept so the CON always binds
+    G1_WRITE_SHAPE  = FALSE
+#elseifdef WRITE_STALL
+    G1_FIXED_CLOCKS = G1_READ_FIXED             ' unused -- G1_ANSWER_KNOWN is 0 on this arm; kept so the CON always binds
+    G1_WRITE_SHAPE  = FALSE
 #elseifdef WRITE_CAPTURE
-    ' *** BASED ON THE DE-GATED VEHICLE. ***
-    ' The token poll is card-latency dependent, so a gate constant needs more than one
-    ' sample behind it. A build that compiles the driver's diagnostic statements into the
-    ' window reads 4_704 (588 bytes); the de-gated vehicle reads 4_776 -- 72 SCK rises
-    ' HIGHER, and W12 in the same capture carries exactly that 72, which is what makes the
-    ' delta attributable rather than merely observed.
-    '
-    ' *** THE WRITE ARM'S DIRECTION HAS A MECHANISM AND THE READ ARM'S DOES NOT. The card's busy
-    ' time is fixed in wall-clock, so a host with the debug statements removed runs its poll loop
-    ' faster and issues MORE poll bytes across the same interval -- predicting exactly this rise.
-    ' *** But the read arm above moves DOWN one poll byte under the same change, which that
-    ' mechanism does not predict. One of the two needs a different explanation and this comment
-    ' does not supply it.
-    '
-    ' *** THIS CONSTANT IS PROVISIONAL (ONE CALIBRATION ON THE DE-GATED VEHICLE). *** A constant
-    ' calibrated on the other vehicle would fail on every run for a known reason, and a gate
-    ' failing for a known reason teaches its reader to skip it. A further de-gated write
-    ' capture that reproduces 4_776 promotes it.
-    G1_ARM_RISES = 4_776                        ' de-gated vehicle; provisional
+    G1_FIXED_CLOCKS = G1_WRITE_FIXED            ' the CMD24 skeleton, through the data response
+    G1_WRITE_SHAPE  = TRUE
 #else
-    G1_ARM_RISES = G1_EXPECTED_RISES
+    G1_FIXED_CLOCKS = G1_READ_FIXED             ' the CMD17 skeleton
+    G1_WRITE_SHAPE  = FALSE
 #endif
 
     ' Does a known answer exist for the arm THIS build captures?
     '
-    ' *** THE DEFAULT IS "NO", AND THE READ ARMS OPT IN. *** Keying on WRITE_CAPTURE alone is too
-    ' narrow: PATTERN_LBA and PATTERN_AA write a stamp first, so the transaction after it is not
-    ' the plain read -- the stamp write is the whole
-    ' reason PROBE_STAMPED exists as a separate read-only arm. A PATTERN_LBA build judged against
-    ' the read's answer would score 906 against 4_736.
+    ' *** THE ANSWER IS THE SKELETON, SO EVERY CS-FALL WINDOW OVER A PLAIN TRANSACTION HAS ONE. ***
+    ' The default read, PROBE_STAMPED, PROBE_MBR and the write arm all capture one CMD17 or CMD24
+    ' from its CS fall, and differ only in how long the card took to answer -- which the decode
+    ' counts. A selection that outlasts the window, or a skeleton past the bytes kept, is a
+    ' per-run NOT-TESTED from g1Verdict(), not an arm-wide one.
     '
-    ' Enumerating what a gate does NOT know is how it goes wrong, because a new arm is added and
-    ' nobody edits the exclusion list. Enumerating what it DOES know fails safe: an unlisted arm
-    ' reports NOT-TESTED, which is a coverage gap someone can see, rather than a verdict against a
-    ' constant that does not apply to it.
+    ' *** PATTERN_LBA AND PATTERN_AA STAY UNANSWERED. *** Their captured read follows the stamp
+    ' write, and the one count on record for such a read -- 906 rises -- is neither a whole
+    ' number of bytes nor explained. Judging it by the skeleton rule would print FAIL for a
+    ' cause no one has identified, so it is reported as a reading until it is.
+    '
+    ' *** WRITE_CAPTURE MUST COME AHEAD OF PATTERN_LBA. *** The write arm is always built with a
+    ' PATTERN_* arm beside it -- it must stamp the fixture in order to capture the write of it --
+    ' so a chain that tested PATTERN_LBA first would call the write arm unanswered while the shape
+    ' chain above calls it a write: two constants disagreeing about which arm this is. One
+    ' precedence order, mirrored in both chains.
     '
     ' A gate with no known answer reports NOT-TESTED and never a verdict -- the same rule the
-    ' capDepthShort branch already applies, and for the same reason: a transcript grepped for FAIL
+    ' capDepthShort branch applies, and for the same reason: a transcript grepped for FAIL
     ' would misreport a coverage gap as a finding.
-' *** AN ARMING FLAG RELOCATES THE WINDOW, SO IT INVALIDATES EVERY CONSTANT BELOW, AND
-' THE ARMING TEST THEREFORE GOES FIRST IN BOTH CHAINS. ***
-'
-' Every G1 constant counts the SCK rises of a DATA PHASE in a window armed on the CS fall.
-' ARM_AT_BUSY_RELEASE opens the window on the card's BUSY RELEASE instead -- long after the
-' data phase is over -- so what it captures is a TEARDOWN of a few clocks.
-'
-' *** AN INAPPLICABLE GATE REPORTED ANYWAY MISLEADS: "G1 measured 8 SCK rises ... expected
-' 4_776" is not a gate failure, and a reader taking the line at face value would file a
-' defect that is not there.
-'
-' *** THE RULE THAT FAILS SAFE: ONE precedence order, mirrored in both chains, with the
-' arming test ahead of every content flag -- so a new arm cannot be caught by one chain and
-' missed by the other.
 #ifdef ARM_AT_BUSY_RELEASE
-    G1_ANSWER_KNOWN = 0                         ' window relocated to the teardown: no data phase to count
-#elseifdef PROBE_STAMPED
-    ' *** THIS ARM HAS ITS OWN ANSWER, AND IT IS NOT THE DEFAULT ARM'S. *** Giving PROBE_STAMPED
-    ' G1_EXPECTED_RISES would be a wrong scoping of this gate: this arm's capture decodes
-    ' COMPLETELY at 566 bytes -- command 6, NCR 1, R1 1, token-poll 42, data token 1,
-    ' payload 512, data CRC 2 -- with CRC-7 valid, data CRC valid, and the position stamp
-    ' present in the payload. 566 * 8 = 4_528. Nothing is missing; the envelope is whole.
-    '
-    ' The 4_736 reference is the DEFAULT arm's. The 208-clock difference is 26 bytes
-    ' of TOKEN POLL -- how long the card took to produce its data token -- which is card- and
-    ' condition-dependent and is exactly what PROBE_STAMPED changes by not following a write.
-    '
-    ' 4_528 is the value on a build with the driver's diagnostics compiled into the window,
-    ' with a full decode behind it; G1_ARM_RISES carries the de-gated vehicle's 4_520.
-    G1_ANSWER_KNOWN = 1                         ' CMD17 read of the stamped sector, no write
-
-' *** WRITE_CAPTURE MUST COME AHEAD OF PATTERN_LBA -- THIS CHAIN MUST HAVE THE SAME ARM
-' PRECEDENCE AS G1_ARM_RISES ABOVE, OR THE CANONICAL WRITE INVOCATION FALLS THROUGH THE CRACK. ***
-'
-' The write arm is always built as `-D WRITE_CAPTURE -D PATTERN_LBA -D EXPORT_CAP` -- it must stamp
-' the fixture in order to capture the write of it. Both flags are therefore defined on every write
-' run. G1_ARM_RISES tests PROBE_STAMPED then WRITE_CAPTURE, so it correctly answers "write arm,
-' expect 4_776". A chain that tested PATTERN_LBA FIRST would simultaneously answer
-' "PATTERN_LBA, no known answer" -- two constants describing one arm, disagreeing about which arm
-' it is.
-'
-' *** THE CONSEQUENCE WOULD BE THAT G1 NEVER RENDERS A VERDICT ON THE WRITE ARM. It would
-' print the measured rises every time but the gate itself would always report NOT-TESTED,
-' although the expectation exists and is simply unreachable.
-'
-' *** The failure to avoid is two lists that are never made to agree. The rule that fails
-' safe is one precedence order, mirrored in both chains.
+    G1_ANSWER_KNOWN = 0                         ' window relocated to the busy release: no skeleton in it
+#elseifdef WRITE_STALL
+    G1_ANSWER_KNOWN = 0                         ' window relocated to the streamer expiry: no skeleton in it
 #elseifdef WRITE_CAPTURE
-    ' *** A KNOWN ANSWER REQUIRES THE CONSTANT TO REPRODUCE. *** The write arm's constant
-    ' reproduces on two different stamped fixtures, with every protocol element (all ten)
-    ' decoding on both. The read arm's constant is accepted on the same evidence standard:
-    ' reproduction, never a single sample.
-    G1_ANSWER_KNOWN = 1                         ' explicitly the write arm, constant reproduced
+    G1_ANSWER_KNOWN = 1                         ' the CMD24 write, judged on the write skeleton
+#elseifdef PROBE_STAMPED
+    G1_ANSWER_KNOWN = 1                         ' CMD17 read of the stamped sector, no write before it
 #elseifdef PROBE_MBR
     G1_ANSWER_KNOWN = 1                         ' CMD17 read of sector 0, same transaction shape
 #elseifdef PATTERN_LBA
@@ -2130,6 +2132,11 @@ DAT ' ---- capture target and the state shared with the capture cog ----
     ' rather than returned so the walk can hand back both numbers without a second walk.
     decTrailBits LONG   0
 
+    ' G1's count of the variable bytes around the skeleton (or a G1S_* code), as seamCensus()
+    ' decided it. Published so go()'s summary line prints the number the ledger was judged on
+    ' rather than recomputing it.
+    g1Var       LONG    0
+
     ' The content view, as analyseSector() measured it off the card's own answer. Published
     ' rather than kept local because TWO consumers need the same two numbers -- the prose
     ' report and the .cap header -- and a second walk over secBuf to recover them is exactly
@@ -2318,6 +2325,12 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
         debug(zstr_(@pz217))
         finish()
         return
+    ' *** AND SO DOES G1'S. *** g1Locate() and g1Verdict() decide the known-answer gate this
+    ' instrument rests on, so they are run over hand-built byte streams first, the same way.
+    if not g1SelfTest()
+        debug(zstr_(@pz232))
+        finish()
+        return
     mark(MK_SELFTEST_OK)
 
     ' *** THE HARNESS IS NOT DC-CHECKED HERE, AND THAT IS THE POINT. ***
@@ -2417,6 +2430,14 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     startObservers()
 #endif
 
+#ifdef WRITE_STALL
+    ' *** ARMED HERE, BEFORE THE CAPTURE COG EXISTS. *** The hook is a flag the next streamer
+    ' burst consumes, and nothing between here and the captured write runs a burst -- arming
+    ' the capture touches no bus -- so setting it outside the trigger-to-transaction interval
+    ' leaves that interval what it is on every other arm.
+    sd.setTestForceStreamerStall()
+#endif
+
     ' ---- capture around one ordinary driver transaction ---------------------------------
     bytefill(@capBuf, CAP_SENTINEL, CAP_BUF_BYTES)
     bytefill(@capGuard, CAP_SENTINEL, GUARD_SIZE)
@@ -2430,7 +2451,11 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     mark(MK_TRIGGERED)
 
     rdT0 := GETCT()
-#ifdef WRITE_CAPTURE
+#ifdef WRITE_STALL
+    ' ONE sector through CMD25: the first block's burst is the one that stalls, and the run
+    ' stops there, so a longer run would add nothing but a larger buffer.
+    status := sd.writeSectorsRaw(PROBE_SECTOR, 1, @secBuf)
+#elseifdef WRITE_CAPTURE
     status := sd.writeSectorRaw(PROBE_SECTOR, @secBuf)
 #else
     status := sd.readSectorRaw(PROBE_SECTOR, @secBuf)
@@ -2516,32 +2541,36 @@ PUB go() | status, halfPeriod, sckRises, capOk, spiHz
     ' transcript grepped for FAIL would misreport a coverage gap as a driver finding. The
     ' ledger is authoritative, so the summary defers to it rather than recomputing a verdict
     ' of its own.
+    ' The verdict is the LEDGER'S, decided once in seamCensus(); this line only prints it.
     if capDepthShort
         debug("    ", zstr_(@nmG1), ": NOT-TESTED -- capture short of its declared depth")
-    elseif G1_ANSWER_KNOWN
-        reportGate(@nmG1, sckRises == G1_ARM_RISES)
-    else
+    elseif not G1_ANSWER_KNOWN
         debug("    ", zstr_(@nmG1), ": NOT-TESTED -- no known answer exists for this arm")
-    if G1_ANSWER_KNOWN
-        debug("      G1 measured ", udec_(sckRises), " SCK rises between CS fall and CS rise;", ...
-              " expected ", udec_(G1_ARM_RISES), " (fixed part ", udec_(G1_FIXED_CLOCKS), ", rest is card poll latency)")
+    elseif gateResult[GATE_G1] == G_NOT_TESTED
+        debug("    ", zstr_(@nmG1), ": NOT-TESTED -- the selection outlasted the window, or its skeleton lies past the ", ...
+              udec_(DECODE_MAX), " decoded bytes kept")
     else
-        ' *** THE MEASURED COUNT IS THE DELIVERABLE ON THIS ARM, NOT A COMPARISON. *** Report it
-        ' with the read's constant alongside for scale, clearly labelled as the OTHER arm's answer
-        ' so nobody reads the difference as an error.
-        debug("      G1 measured ", udec_(sckRises), " SCK rises between CS fall and CS rise;", ...
-              " no expectation for this arm (the plain READ arm's answer is ", udec_(G1_EXPECTED_RISES), ")")
-        debug("      >>> This count is a reading, not a verdict: this arm's token poll is not the plain read's.")
+        reportGate(@nmG1, gateResult[GATE_G1] == G_PASS)
+    ' *** THE BREAKDOWN IS THE READING, ON EVERY ARM. *** The remainder is what is left once the
+    ' skeleton and the counted bytes are taken away: 0 on a passing read, the busy tail on a
+    ' write. On an arm with no answer it is printed all the same, clearly as a reading.
+    debug("      G1 measured ", udec_(sckRises), " SCK rises in the selection = ", udec_(G1_FIXED_CLOCKS), ...
+          " skeleton + 8 x ", sdec_(g1Var), " variable bytes counted from the decode, remainder ", ...
+          sdec_(sckRises - G1_FIXED_CLOCKS - 8 * g1Var), " (count -1 = skeleton not found, -2 = past the bytes kept)")
 #ifdef WRONG_BASE
-    ' Gate G4 inverts the whole report. State the dependency instead of claiming a pass the
-    ' run cannot support: a broken instrument fails at every base, so a failure here proves
-    ' nothing unless the right-base arm PASSED from the same seating.
-    if sckRises <> G1_EXPECTED_RISES
+    ' Gate G4 inverts the whole report, and it is decided FROM G1's verdict, so the two can never
+    ' disagree about whether the known answer was reproduced. State the dependency instead of
+    ' claiming a pass the run cannot support: a broken instrument fails at every base, so a
+    ' failure here proves nothing unless the right-base arm PASSED from the same seating. A G1
+    ' that could not be decided decides nothing here either.
+    if gateResult[GATE_G1] == G_FAIL
         debug(zstr_(@pz012))
         gateSet(GATE_G4, G_PASS)
-    else
+    elseif gateResult[GATE_G1] == G_PASS
         debug(zstr_(@pz014))
         gateSet(GATE_G4, G_FAIL)
+    else
+        gateSet(GATE_G4, G_NOT_TESTED)
 #endif
 
 #ifdef OBSERVER_ARM
@@ -2635,6 +2664,16 @@ PRI declareBuild()
 #endif
 #ifdef WRITE_CAPTURE
     debug(zstr_(@pz016))
+#endif
+#ifdef WRITE_STALL
+    debug(zstr_(@pz233))
+    ' *** THE DELAY IS STATED IN TWO OBJECTS, SO IT IS CHECKED HERE, WHERE BOTH ARE VISIBLE. ***
+    ' The monitor cannot read the driver's constant. A window placed by a stale copy of it would
+    ' open on dead air or after the teardown, and the decode below would report an absence as
+    ' if it were the card's.
+    debug("  window delay ", udec_(ARM_DELAY), " sysclks after the CMD25 CS fall; driver expiry bound ", ...
+          udec_(sd.XFI_POLL_LIMIT * XFI_POLL_PASS_SYSCLKS), " sysclks", ...
+          zstr_((ARM_DELAY == sd.XFI_POLL_LIMIT * XFI_POLL_PASS_SYSCLKS) ? @pz235 : @pz236))
 #endif
 #ifdef ARM_AT_BUSY_RELEASE
     debug("  *** WINDOW OPENS ON THE BUSY RELEASE, not on the arming CS fall -- row W13. ***")
@@ -3795,15 +3834,15 @@ PRI censusWalk(halfPeriod) | evtIdx, ev, state, prev, idx, chIdx, changed, prevR
     burstRises := bestRun
 
 
-PRI seamCensus(halfPeriod) : risesInCs | cellGap, csFallAt, csRiseAt, firstRise, sckRises, bestRun, bestLo, bestHi, entryGap, exitGap, seamGaps, seamSum, byteRegime, g1Res
+PRI seamCensus(halfPeriod) : risesInCs | cellGap, csFallAt, csRiseAt, firstRise, sckRises, bestRun, bestLo, bestHi, entryGap, exitGap, seamGaps, seamSum, byteRegime, g1Res, nDecoded
 ' *** THE RUNNING SCK COUNT FROM THE CS FALL. ***
 '
 ' SD Physical Layer 7.2 is spec, not inference: "Every command or data block is built of
 ' 8-bit bytes and is byte aligned with the CS signal... The card starts to count SPI bus
 ' clock cycle at the assertion of the CS signal." The card's byte frame has exactly ONE
 ' origin, the CS falling edge, and everything after it is a running count of SCK edges from
-' that origin. Our 4_736-edge budget IS that count -- and a TOTAL taken at the end leaves
-' the seams UNLOCATED.
+' that origin. The selection's rise count IS that count -- and a TOTAL taken at the end
+' leaves the seams UNLOCATED.
 '
 ' ONE extra or missing SCK edge anywhere between CS assertion and the burst RE-FRAMES EVERY
 ' BYTE THAT FOLLOWS for the rest of the selection. A total that comes out right can still be
@@ -3870,19 +3909,26 @@ PRI seamCensus(halfPeriod) : risesInCs | cellGap, csFallAt, csRiseAt, firstRise,
 #endif
 #ifdef RPT_CENSUS
     debug("    SCK rises between CS fall and rise : ", udec_(risesInCs), ...
-          "   <<< GATE G1, expected ", udec_(G1_ARM_RISES))
+          "   <<< GATE G1: whole bytes, and ", udec_(G1_FIXED_CLOCKS), " skeleton + 8 per counted variable byte")
 #endif
     ' G1 is DECIDED here, so it is RECORDED here. go() still prints its own G1 line at the
     ' end; the ledger takes its value from the site that computes the number.
     '
+    ' *** THE SKELETON IS FOUND IN THE DECODE, SO THE DECODE RUNS HERE TOO. *** decodeStream()
+    ' is the same walk decodeTransaction() reports from below and the analysis self-test
+    ' certifies; running it twice costs one walk and keeps G1 decided at this one site.
+    '
     ' *** A SHORT CAPTURE DISQUALIFIES G1 RATHER THAN FAILING IT ON THE COUNT. ***
-    ' G1 asks whether the bus carried 4_736 rises. A window holding a fraction of the
-    ' transaction cannot answer that question either way, and reporting the shortfall as a
-    ' rise-count FAIL would carry 144-versus-4_736 as a driver finding. NOT-TESTED is the
-    ' honest verdict and the ledger distinguishes it from a pass -- that distinction is the
-    ' whole reason the ledger exists.
+    ' A window holding a fraction of the transaction cannot answer the question either way,
+    ' and reporting the shortfall as a FAIL would carry a window fault as a driver finding.
+    ' NOT-TESTED is the honest verdict and the ledger distinguishes it from a pass -- that
+    ' distinction is the whole reason the ledger exists.
     ' Split rather than nested: pnut-ts rejects the method call in the argument list here.
-    g1Res := g1Verdict(risesInCs, capDepthShort)
+    nDecoded := decodeStream()
+    g1Var := g1Locate(nDecoded, G1_WRITE_SHAPE)
+    g1Res := g1Verdict(risesInCs, g1Var, csFallAt >= 0, csRiseAt >= 0, capDepthShort, G1_WRITE_SHAPE)
+    if not G1_ANSWER_KNOWN
+        g1Res := G_NOT_TESTED                                                    ' no skeleton in this arm's window: never a verdict
     gateSet(GATE_G1, g1Res)
     if capDepthShort
         debug(zstr_(@pz184))
@@ -4464,6 +4510,13 @@ PRI decodeTransaction() | nBytes, foundAt, opcode
     debug("    is outside it by construction. This is NOT a decode failure -- CMD13 and its R2")
     debug("    decode correctly in the same window.")
 #endif
+#elseifdef WRITE_STALL
+    ' Same reason as the busy-release arm, and the same honest code: the window opens on the
+    ' streamer expiry, 0.37 s after the CMD25 frame. What it holds instead is the subject of
+    ' the arm, so it is decoded and reported here.
+    gateResult[GATE_G5] := G_NA
+    debug(zstr_(@pz234))
+    reportStallTeardown(nBytes)
 #else
     if foundAt < 0
         gateSet(GATE_G5, G_FAIL)
@@ -4485,6 +4538,67 @@ PRI decodeTransaction() | nBytes, foundAt, opcode
 #endif
 #endif
     dumpDecoded(nBytes)
+
+
+#ifdef WRITE_STALL
+PRI reportStallTeardown(nBytes) | lim, respAt, fdAt, c13At, r1, idx
+' The stalled write's teardown, read off the decoded bytes. ONE debug() record.
+'
+' The window opens with CS already low and SCK idle -- the burst ended long before, and the
+' driver is still in its bounded poll -- so the first rise in the window is the first bit of
+' the CRC that closes the block, and decodeStream()'s framing from the window start is the
+' card's own. In order, the driver should be seen to send:
+'   +0, +1   the two CRC bytes, MOSI -- the CRC of the data it meant to send
+'   then     the card's data response on MISO, the first byte reading xxx0sss1:
+'            $x5 accepted, $xB CRC reject, $xD write error. No such byte = no response.
+'   then     any busy, and the $FD stop on MOSI -- only after a data response; a short clock
+'            or a missing response sends no stop and goes to recovery instead
+'   then     CS rises, two clocks with CS high (not decoded), CS falls, and CMD13 ($4D) on
+'            MOSI, whose R1 is the first non-$FF MISO byte after its six-byte frame.
+' -1 means "not in the decoded bytes", and a response printed beside index -1 is not one.
+' Every index is counted from the window's first byte.
+'
+' @param nBytes - Bytes decodeStream() framed in the window
+' @local lim - How many decoded bytes are actually held
+' @local respAt - Index of the data response, or -1
+' @local fdAt - Index of the $FD stop token, or -1
+' @local c13At - Index of the CMD13 opcode byte, or -1
+' @local r1 - CMD13's R1, or -1
+' @local idx - The walk position
+
+    lim := nBytes <# DECODE_MAX
+    respAt := -1
+    fdAt := -1
+    c13At := -1
+    r1 := -1
+    idx := 2
+    repeat while idx < lim and respAt < 0
+        if (decMiso[idx] & $11) == $01
+            respAt := idx
+        idx++
+    if respAt >= 0
+        repeat while idx < lim and fdAt < 0
+            if decMosi[idx] == $FD
+                fdAt := idx
+            idx++
+    ' The CMD13 is hunted from the last landmark found: with no data response there is no
+    ' stop either, and the driver goes from recovery straight to the CMD13.
+    idx := (fdAt #> respAt #> 1) + 1
+    repeat while idx < lim and c13At < 0
+        if decMosi[idx] == $4D
+            c13At := idx
+        idx++
+    if c13At >= 0
+        idx := c13At + CMD_FRAME_LEN + 1
+        repeat while idx < lim and r1 < 0
+            if decMiso[idx] <> $FF
+                r1 := decMiso[idx]
+            idx++
+    debug("    teardown: CRC sent ", uhex_word_((decMosi[0] << 8) | decMosi[1]), ...
+          "  data response ", uhex_byte_(decMiso[respAt #> 0]), " at +", sdec_(respAt), ...
+          "  $FD at +", sdec_(fdAt), "  CMD13 at +", sdec_(c13At), " R1 ", sdec_(r1), ...
+          "  (", udec_(nBytes), " bytes decoded)")
+#endif
 
 
 PRI buildExpectedCommand(opcode)
@@ -6025,7 +6139,72 @@ PRI gateInit()
 #endif
 
 
-PRI g1Verdict(rises, bDepthShort) : verdict
+PRI g1Locate(nBytes, bWrite) : variable | lim, idx
+' Find the transaction's skeleton in the decoded bytes and count the variable bytes around it.
+' A PURE function of decMosi/decMiso and its two arguments -- it reads no capture and touches no
+' pin -- so g1SelfTest() runs it over hand-built byte streams before any card is touched.
+'
+' Read (CMD17): the command frame, then $FF NCR bytes, then the R1 (bit 7 clear), then $FF poll
+' bytes, then the $FE data token. The variable bytes are everything in front of the token that
+' is not the command or the R1: leading + NCR + poll = token index - 7.
+' Write (CMD24): the same up to the R1, then the host's $FE start token on MOSI, then 512 payload
+' bytes and 2 CRC bytes, then $FF bytes, then the data response. The captured write is a write
+' the card ACCEPTS, so the response must read xxx00101: a byte stream misframed by even one
+' clock turns the accepted token into another value. The variable bytes are everything through
+' the data response that is not skeleton: data response index - 522.
+'
+' *** EVERY TEST IS ON A WHOLE-BYTE POSITION, AND THAT IS WHAT MAKES IT A FRAMING CHECK. *** A
+' clock lost or gained before the token shifts every later byte, so the token is no longer $FE
+' where the $FF run ends and the skeleton is reported absent.
+'
+' @param nBytes - Bytes decodeStream() framed (only the first DECODE_MAX are kept)
+' @param bWrite - TRUE for the CMD24 skeleton, FALSE for CMD17
+' @returns variable - Variable bytes counted, or G1S_NO_STRUCTURE / G1S_PAST_RETAINED
+' @local lim - How many decoded bytes are actually held
+' @local idx - The walk position
+
+    lim := nBytes <# DECODE_MAX
+    if bWrite
+        buildExpectedCommand(CMD24_OPCODE)
+    else
+        buildExpectedCommand(CMD17_OPCODE)
+    idx := findCommandFrame(nBytes)
+    if idx < 0
+        return G1S_NO_STRUCTURE
+    idx += CMD_FRAME_LEN + 1                    ' past the opcode, four argument bytes and the CRC-7 byte
+    repeat while idx < lim and decMiso[idx] == $FF
+        idx++                                   ' NCR
+    if idx >= lim
+        return G1S_PAST_RETAINED
+    if decMiso[idx] & $80
+        return G1S_NO_STRUCTURE                 ' bit 7 set: not an R1
+    idx++
+    if bWrite
+        repeat while idx < lim and decMosi[idx] == $FF
+            idx++                               ' host idle bytes before its start token
+        if idx >= lim
+            return G1S_PAST_RETAINED
+        if decMosi[idx] <> $FE
+            return G1S_NO_STRUCTURE
+        idx += 1 + SECTOR_BYTES + 2             ' past the start token, the payload and the CRC
+        repeat while idx < lim and decMiso[idx] == $FF
+            idx++                               ' the wait for the data response
+        if idx >= lim
+            return G1S_PAST_RETAINED
+        if (decMiso[idx] & $1F) <> $05
+            return G1S_NO_STRUCTURE             ' not an ACCEPTED data response on a whole byte
+        variable := idx - (G1_WRITE_FIXED / 8 - 1)
+    else
+        repeat while idx < lim and decMiso[idx] == $FF
+            idx++                               ' token poll
+        if idx >= lim
+            return G1S_PAST_RETAINED
+        if decMiso[idx] <> $FE
+            return G1S_NO_STRUCTURE             ' a data-error token, or a misframed one
+        variable := idx - 7
+
+
+PRI g1Verdict(rises, variable, bCsFell, bCsRose, bDepthShort, bWrite) : verdict
 ' The G1 verdict, decided ONCE and consumed by every site that reports it.
 '
 ' *** DECIDING IT IN TWO PLACES LETS THEM DRIFT APART, WHICH IS THE WHOLE POINT OF THIS METHOD. ***
@@ -6034,20 +6213,134 @@ PRI g1Verdict(rises, bDepthShort) : verdict
 ' never reaches the ledger. THE FIELD A DOWNSTREAM CONSUMER PARSES WOULD BE THE WRONG ONE.
 ' A transcript a human reads and a token a tool reads must not be able to
 ' disagree, and the only structural way to guarantee that is one decision with one caller-visible
-' answer.
+' answer. Whether the arm HAS an answer is the caller's question (G1_ANSWER_KNOWN), so that this
+' function is the same on every build and g1SelfTest() can exercise both shapes anywhere.
 '
-' @param rises - SCK rises counted between CS fall and CS rise
+' *** WHAT IT CAN SEE. *** On a read: a clock lost or gained anywhere from the CS fall to the
+' data CRC -- the total stops being whole bytes, the skeleton stops being found, or the bytes
+' after the token stop being exactly 514. On a write: the same from the CS fall to the data
+' response; the busy after it is uncounted, and is whole bytes only when CS rose in the window.
+' *** WHAT IT CANNOT SEE. *** A WHOLE BYTE lost or gained inside a run of $FF variable bytes is
+' indistinguishable from the card answering one byte sooner or later, so it passes. And the card
+' latency itself is no longer judged at all -- that was the defect in the gate this replaced.
+'
+' @param rises - SCK rises counted from the CS fall to the CS rise (to the window end if none)
+' @param variable - g1Locate()'s count, or its G1S_* code
+' @param bCsFell - TRUE when the window holds the arming CS fall
+' @param bCsRose - TRUE when the selection closed inside the window
 ' @param bDepthShort - TRUE when the capture is short of its declared depth
+' @param bWrite - TRUE for the CMD24 skeleton
 ' @returns verdict - G_NOT_TESTED, G_PASS or G_FAIL
 
   if bDepthShort
     verdict := G_NOT_TESTED                     ' a partial window cannot answer the question either way
-  elseif not G1_ANSWER_KNOWN
-    verdict := G_NOT_TESTED                     ' no established count for this arm yet
-  elseif rises == G1_ARM_RISES
-    verdict := G_PASS
+  elseif not bCsFell
+    verdict := G_FAIL                           ' a window armed ON a CS fall that shows none: the instrument is wrong
+  elseif variable == G1S_PAST_RETAINED
+    verdict := G_NOT_TESTED                     ' the skeleton is real but lies past the bytes kept
+  elseif variable < 0
+    verdict := G_FAIL                           ' no skeleton on a whole-byte position: misframed
+  elseif bCsRose and (rises // 8) <> 0
+    verdict := G_FAIL                           ' a stray or missing clock in a closed selection
+  elseif bWrite
+    verdict := G_PASS                           ' skeleton through the data response, framed; the busy tail is not counted
+  elseif not bCsRose
+    verdict := G_NOT_TESTED                     ' a read that outlasted the window has no whole total to check
+  elseif rises == G1_READ_FIXED + 8 * variable
+    verdict := G_PASS                           ' the selection ends exactly on the data CRC
   else
     verdict := G_FAIL
+
+
+#ifdef MOUNT_PATH
+' Compiled only where go() can call it: a self-test in a build that never runs it would still
+' spend DEBUG budget on its strings.
+PRI g1SelfTest() : ok | verdA, verdB, verdC, got
+' g1Locate() and g1Verdict() over hand-built inputs, BEFORE any pin is touched -- the discipline
+' observerVerdictSelfTest() applies to its own verdict function, for the same reason: a rule
+' that has only ever been seen to agree has been RUN, not verified.
+'
+' The byte streams are built in decMosi/decMiso, which decodeStream() clears before every real
+' walk, so nothing here survives into a measurement.
+'   read : leading 1, frame 6, NCR 1, R1, poll 3, token  -> 5 variable bytes
+'   write: leading 1, frame 6, NCR 1, R1, token, 514, dresp -> 2 variable bytes
+' Then the negatives: the read token misframed, the write response misframed, the read token
+' past the bytes kept. And the verdicts, which must include all three of PASS, FAIL and
+' NOT-TESTED -- the vacuous-pass guard.
+
+    ok := TRUE
+    debug(zstr_(@pz230))
+
+    bytefill(@decMosi, $FF, DECODE_MAX)
+    bytefill(@decMiso, $FF, DECODE_MAX)
+    buildExpectedCommand(CMD17_OPCODE)
+    bytemove(@decMosi + 1, @expCmd, CMD_FRAME_LEN)
+    decMiso[8] := $00                           ' R1 after one NCR byte
+    decMiso[12] := $FE                          ' token after three poll bytes
+    ' Split rather than nested throughout: pnut-ts rejects a method call in another call's
+    ' argument list.
+    got := g1Locate(100, FALSE)
+    ok &= g1Check(1, got, 5)
+    decMiso[12] := $FC                          ' a token one clock out of frame reads as something else
+    got := g1Locate(100, FALSE)
+    ok &= g1Check(2, got, G1S_NO_STRUCTURE)
+    decMiso[12] := $FE
+    got := g1Locate(12, FALSE)
+    ok &= g1Check(3, got, G1S_PAST_RETAINED)
+
+    bytefill(@decMiso, $FF, DECODE_MAX)
+    buildExpectedCommand(CMD24_OPCODE)
+    bytemove(@decMosi + 1, @expCmd, CMD_FRAME_LEN)
+    decMiso[8] := $00
+    decMosi[9] := $FE                           ' the host's start token right after the R1
+    decMiso[9 + 1 + SECTOR_BYTES + 2] := $E5    ' an accepted data response, no wait
+    got := g1Locate(DECODE_MAX, TRUE)
+    ok &= g1Check(4, got, 2)
+    decMiso[9 + 1 + SECTOR_BYTES + 2] := $CB    ' the same token one clock out of frame
+    got := g1Locate(DECODE_MAX, TRUE)
+    ok &= g1Check(5, got, G1S_NO_STRUCTURE)
+
+    verdA := g1Verdict(G1_READ_FIXED + 8 * 5, 5, TRUE, TRUE, FALSE, FALSE)
+    ok &= g1Check(6, verdA, G_PASS)
+    got := g1Verdict(G1_READ_FIXED + 8 * 6, 5, TRUE, TRUE, FALSE, FALSE)
+    ok &= g1Check(7, got, G_FAIL)
+    verdB := g1Verdict(G1_READ_FIXED + 8 * 5 + 1, 5, TRUE, TRUE, FALSE, FALSE)
+    ok &= g1Check(8, verdB, G_FAIL)
+    verdC := g1Verdict(G1_READ_FIXED + 8 * 5, 5, TRUE, FALSE, FALSE, FALSE)
+    ok &= g1Check(9, verdC, G_NOT_TESTED)
+    got := g1Verdict(0, G1S_PAST_RETAINED, TRUE, TRUE, FALSE, FALSE)
+    ok &= g1Check(10, got, G_NOT_TESTED)
+    got := g1Verdict(0, G1S_NO_STRUCTURE, TRUE, TRUE, FALSE, FALSE)
+    ok &= g1Check(11, got, G_FAIL)
+    got := g1Verdict(0, 5, FALSE, TRUE, FALSE, FALSE)
+    ok &= g1Check(12, got, G_FAIL)
+    got := g1Verdict(G1_WRITE_FIXED + 8 * 40, 2, TRUE, FALSE, FALSE, TRUE)
+    ok &= g1Check(13, got, G_PASS)
+    got := g1Verdict(G1_WRITE_FIXED + 8 * 40 + 3, 2, TRUE, TRUE, FALSE, TRUE)
+    ok &= g1Check(14, got, G_FAIL)
+    got := g1Verdict(G1_READ_FIXED + 8 * 5, 5, TRUE, TRUE, TRUE, FALSE)
+    ok &= g1Check(15, got, G_NOT_TESTED)
+
+    if verdA == verdB or verdB == verdC or verdA == verdC
+        ok := FALSE                             ' the three must differ, or the rule answers a constant
+    if ok
+        debug(zstr_(@pz231))
+    debug(" ")
+
+
+PRI g1Check(vecNo, got, want) : passed
+' One G1 self-test vector: compare, and say so only when it disagrees. ONE debug() record for
+' every vector, because the record count is what this file is capped on.
+'
+' @param vecNo - Vector number, for the report
+' @param got - What the function returned
+' @param want - What it should have returned
+' @returns passed - TRUE when they agree
+
+    passed := (got == want)
+    if not passed
+        debug("    *** FAIL: G1 vector ", udec_(vecNo), " returned ", sdec_(got), ", expected ", sdec_(want), " ***")
+#endif
 
 
 PRI observerVerdict(src, mir, wit, witExp, drift) : verdict
@@ -6577,6 +6870,9 @@ PRI exportArmTokens()
 #endif
 #ifdef WRITE_CAPTURE
     capArmToken(@bsymWriteCapture)
+#endif
+#ifdef WRITE_STALL
+    capArmToken(@bsymWriteStall)
 #endif
 #ifdef PATTERN_LBA
     capArmToken(@bsymPatternLba)
@@ -7786,6 +8082,7 @@ DAT ' ---- report strings ----
     bsymWrongBase    BYTE    "WRONG_BASE", 0
     bsymNeighbour56  BYTE    "NEIGHBOUR_56", 0
     bsymWriteCapture BYTE    "WRITE_CAPTURE", 0
+    bsymWriteStall   BYTE    "WRITE_STALL", 0
     bsymPatternLba   BYTE    "PATTERN_LBA", 0
     bsymPatternAa    BYTE    "PATTERN_AA", 0
     bsymProbeStamped BYTE    "PROBE_STAMPED", 0
@@ -7843,8 +8140,8 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
     pz183    BYTE    "    *** Every count, gap, seam and gate below is drawn from a window that", 13, 10
              BYTE    "    *** is SHORTER THAN THE ONE THE HEADER ANNOUNCED, so a low SCK-rise", 13, 10
              BYTE    "    *** count is a statement about the INSTRUMENT and not about the bus.", 13, 10
-             BYTE    "    *** G1 is forced to FAIL for exactly that reason -- do not read it as", 13, 10
-             BYTE    "    *** a driver finding. Compare this endptr against the header's sample", 13, 10
+             BYTE    "    *** G1 is NOT TESTED for exactly that reason -- do not read any of it", 13, 10
+             BYTE    "    *** as a driver finding. Compare this endptr against the header's sample", 13, 10
              BYTE    "    *** count: their ratio names how much of the transaction was seen.", 0
     pz189    BYTE    "    (halves differing means the launch DRIFTS across the burst, so a window", 13, 10
              BYTE    "     covering only the early or only the late part reads differently from the", 13, 10
@@ -8142,6 +8439,20 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
     pz217    BYTE    "  *** observerVerdict() SELF-TEST FAILED. *** The source-vs-mirror discrimination", 13, 10
              BYTE    "  *** is not proven, so G10/G11/G12 cannot be trusted this run. Fix the function,", 13, 10
              BYTE    "  *** not the vectors.", 0
+    pz230    BYTE    "  G1 self-test -- g1Locate() over a read and a write skeleton, both misframed, one past", 13, 10
+             BYTE    "  the bytes kept; g1Verdict() over every row:", 0
+    pz231    BYTE    "  G1 self-test: all vectors correct, PASS / FAIL / NOT-TESTED all seen", 0
+    pz232    BYTE    "  *** G1 SELF-TEST FAILED. *** The skeleton rule is not proven, so the known-answer", 13, 10
+             BYTE    "  *** gate cannot be trusted this run. Fix the function, not the vectors.", 0
+    pz233    BYTE    "  *** WRITE_STALL: the captured call is a ONE-SECTOR writeSectorsRaw() (CMD25) with", 13, 10
+             BYTE    "  *** setTestForceStreamerStall() armed, so its burst cannot finish. The window opens", 13, 10
+             BYTE    "  *** the driver's expiry bound after the CMD25 CS fall and holds the TEARDOWN: CRC,", 13, 10
+             BYTE    "  *** data response, busy, $FD, busy, CS rise, CMD13. The CMD25 frame and the burst", 13, 10
+             BYTE    "  *** are before it. G1 has no answer and G5 is N/A here. SD_INCLUDE_TEST_HOOKS is in.", 0
+    pz234    BYTE    "    G5 N/A on this arm: the window opens on the streamer expiry, so the command frame", 13, 10
+             BYTE    "    is outside it by construction. The teardown it does hold, decoded from the window:", 0
+    pz235    BYTE    " -- agree", 0
+    pz236    BYTE    " -- *** DISAGREE: THE WINDOW IS MISPLACED, AND NOTHING THIS RUN DECODES IS THE TEARDOWN ***", 0
 
     pz201    BYTE    "    6 = NO BUSY HOLD WAS EVER SEEN. -D ARM_AT_BUSY_RELEASE waits for MISO to be", 13, 10
              BYTE    "    held low long enough to be a programming busy, then opens the window when it", 13, 10
