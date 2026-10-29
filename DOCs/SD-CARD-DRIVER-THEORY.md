@@ -120,9 +120,13 @@ The driver uses `#ifdef` / `#endif` blocks to exclude optional features from min
 | `SD_INCLUDE_RAW` | Raw sector read/write, `initCardOnly()`, multi-block (CMD18/CMD25) |
 | `SD_INCLUDE_REGISTERS` | CID, CSD, SCR, SD Status register access, OCR, VBR read |
 | `SD_INCLUDE_SPEED` | CMD6 high-speed mode query and switch (50 MHz) |
-| `SD_INCLUDE_DEBUG` | Debug getters, CRC diagnostic methods, display utilities |
-| `SD_INCLUDE_TEST_HOOKS` | Fault injection: `setTestFailSector()`, `setTestFailWriteAfter()`, the CRC error-injection hooks, `clearTestErrors()` |
-| `SD_INCLUDE_ALL` | Enables all of the above (not STACK_CHECK) |
+| `SD_INCLUDE_HEALTH` | Card- and transfer-health readings a shipped program may report: CRC counters, busy timing (poll count and `GETCT` bracket), command forensics |
+| `SD_INCLUDE_DEBUG` | Observe-only debug getters, CRC diagnostic methods, display utilities, and the CMD12/CMD13 pre-captures (`getLastCMD12PreCapture()`, `getLastCMD13PreCapture()`, which exist only in this tier). Implies `SD_INCLUDE_HEALTH` |
+| `SD_INCLUDE_INSTRUMENT` | Characterization knobs that change driver behaviour. Implies `SD_INCLUDE_DEBUG` |
+| `SD_INCLUDE_TEST_HOOKS` | Fault injection: `setTestFailSector()`, `setTestFailWriteAfter()`, the CRC error-injection hooks, `clearTestErrors()`, and the destructive card operations |
+| `SD_INCLUDE_STACK_CHECK` | Worker stack measurement: a worker-side end-mark check before each command; `reportStackDepth()` reads the stack from hub with no command |
+| `SD_INCLUDE_MAILBOX_CHECK` | Handshake self-check: a sequence stamp in `send_command` echoed by the worker |
+| `SD_INCLUDE_ALL` | Enables exactly eight: `ASYNC`, `DEFRAG`, `RAW`, `REGISTERS`, `SPEED`, `DEBUG`, `HEALTH`, `INSTRUMENT`. Not `TEST_HOOKS`, `MAILBOX_CHECK`, `STACK_CHECK` or `STACK_REPORT` |
 
 #### Compatibility policy for the `SD_INCLUDE_DEBUG` API
 

@@ -264,8 +264,9 @@ behaviours were measured while scoping it, and any design that ignores one of th
    **So for a symbol the vehicle does NOT export, `#ifdef` is authoritative** — the only other route
    in is `-D`, and that is visible.
 3. **⛔ The driver resolves its own implication rules with plain `#define`s INSIDE ITSELF, and a plain
-   `#define` is file-local.** `micro_sd_fat32_fs.spin2:90-94` turns `SD_INCLUDE_INSTRUMENT` into
-   `SD_INCLUDE_DEBUG`, and the `SD_INCLUDE_ALL` block above it defines all six. **Those definitions are
+   `#define` is file-local.** the preprocessor preamble of `micro_sd_fat32_fs.spin2` turns `SD_INCLUDE_INSTRUMENT` into
+   `SD_INCLUDE_DEBUG`, `SD_INCLUDE_DEBUG` into `SD_INCLUDE_HEALTH`, and its `SD_INCLUDE_ALL` block
+   defines eight flags. **Those definitions are
    invisible to the consumer.** So a vehicle that exports `INSTRUMENT` and then asks
    `#ifdef SD_INCLUDE_DEBUG` gets **"absent"** while the driver is compiling `DEBUG` in — the exact
    case that produced this whole finding, reported backwards.
@@ -300,7 +301,12 @@ and `mode=` already use. Bits, from the driver's own `SD_FEAT_*` constants:
 | 5 | `SD_INCLUDE_HEALTH` | 11+ | reserved, must read 0 |
 
 **Source of the value: `sd.compiledFeatures()`, an UNGATED getter in the driver.** The vehicle asks;
-it does not compute.
+it does not compute, and sets no bit itself. Bit 11 and above read 0. `SD_INCLUDE_STACK_REPORT` has no
+bit of its own: it implies `SD_INCLUDE_STACK_CHECK`, so a build that carries it reads bit 9. The bit
+numbers are the driver's `SD_FEAT_*` constants. The capture vehicle exports `SD_INCLUDE_RAW`,
+`SD_INCLUDE_REGISTERS` and `SD_INCLUDE_SPEED` and no other flag, so a capture it writes by default
+reads `0000001c`. The bus monitor object (`isp_bus_monitor`) is compiled into regression suites and
+writes no `features=` field.
 
 ### ⭐ WHY THE DRIVER ANSWERS AND NOT THE VEHICLE — this is the whole design
 
@@ -318,7 +324,7 @@ Each trap is then discharged rather than worked around:
   Re-confirmed by compiling on 2026-09-06 anyway (`SD_bus_capture -D ARM_AT_BUSY_RELEASE` without
   `WRITE_CAPTURE` fires its `#error` at `:671`), so the property stays available to other designs.
 - **Trap 3** (file-local `#define`s invisible to the consumer) — **discharged at the root.** The mask
-  is built *after* the driver's implication block, so `ALL`->six, `INSTRUMENT`->`DEBUG` and
+  is built *after* the driver's implication block, so `ALL`->eight, `INSTRUMENT`->`DEBUG` and
   `DEBUG`->`HEALTH` are already applied. It reports **what was compiled**, never what was requested.
 
 ### ⛔ THE TIER IS CORE, AND A GATED FIELD WOULD HAVE BEEN WORSE THAN NONE

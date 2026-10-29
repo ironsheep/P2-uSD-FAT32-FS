@@ -27,14 +27,18 @@ Feature flags are declared in your **top-level application file** (the file that
 | `SD_INCLUDE_DEBUG` | Debug/diagnostic methods and CRC error getters — **observation only**. Implies `SD_INCLUDE_HEALTH` | Diagnostic | ~8 KB |
 | `SD_INCLUDE_INSTRUMENT` | Characterization knobs: sample edge, streamer phase, busy limits, CMD13 policy, speed ceiling — **these change what the driver does** | Diagnostic | ~0.6 KB |
 | `SD_INCLUDE_TEST_HOOKS` | Fault injection (make a named sector's read or write fail on purpose) **and the destructive card operations**: `debugZeroRootSector()`, `debugEraseBlock()` | Test | ~1 KB |
-| `SD_INCLUDE_STACK_CHECK` | Worker cog stack depth measurement | Diagnostic | ~1 KB |
-| `SD_INCLUDE_ALL` | Convenience: enables all of the above except STACK_CHECK | All | ~16 KB |
+| `SD_INCLUDE_STACK_CHECK` | Worker cog stack depth measurement: a sentinel fill per `start()` and an end-mark check by the worker before each command. Adds `workerStackState()` and `workerStackEndMark()` | Diagnostic | ~1 KB |
+| `SD_INCLUDE_STACK_REPORT` | Measurement-build flag, normally given as a compile-line define (`-D SD_INCLUDE_STACK_REPORT`). Implies `SD_INCLUDE_STACK_CHECK` and enlarges the worker stack | Diagnostic | — |
+| `SD_INCLUDE_MAILBOX_CHECK` | Worker-handshake self-check: a sequence number stamped by the caller in `send_command` and echoed by the worker, with `mailboxDesyncCount()`, `mailboxFirstDesync()` and `mailboxInflight*()` to report a mismatch | Diagnostic | — |
+| `SD_INCLUDE_ALL` | Convenience: enables exactly eight flags — `ASYNC`, `DEFRAG`, `RAW`, `REGISTERS`, `SPEED`, `DEBUG`, `HEALTH` and `INSTRUMENT` — and nothing else | All | ~16 KB |
 
 **Application** flags add user-facing capabilities to your program. **Utility** flags support standalone tools (format, benchmark, card characterization). **Diagnostic** flags are for development and debugging. The **Test** flag is for the regression suites and belongs in no shipped program.
 
-`SD_INCLUDE_TEST_HOOKS` is enabled by `SD_INCLUDE_ALL` but deliberately **not** by `SD_INCLUDE_DEBUG`. A debug build is a legitimate thing to ship -- diagnostic getters are how you get field data back from a card that misbehaves in the wild. The test hooks are not: they include methods whose whole purpose is to corrupt the next write, and a shipped product has no business being able to do that on request. Keeping them on their own flag means turning on field diagnostics never turns on fault injection.
+`SD_INCLUDE_ALL` does **not** enable `SD_INCLUDE_TEST_HOOKS`, `SD_INCLUDE_MAILBOX_CHECK`, `SD_INCLUDE_STACK_CHECK` or `SD_INCLUDE_STACK_REPORT`. A program that wants one of them names it alongside `ALL`. The driver's preprocessor preamble (`micro_sd_fat32_fs.spin2`, the block that begins `#ifdef SD_INCLUDE_ALL`) is the source of truth for the list.
 
-The same flag carries the two **destructive card operations**, `debugZeroRootSector()` and `debugEraseBlock()`. They do not make an operation fail -- they *succeed*, and take the card's contents with them. The objection is word-for-word the one above, with a strictly larger blast radius, so they answer to the same flag. They were behind `SD_INCLUDE_DEBUG` until v1.8.0; a program that calls either needs `#pragma exportdef SD_INCLUDE_TEST_HOOKS`, and one already using `SD_INCLUDE_ALL` needs no change.
+`SD_INCLUDE_TEST_HOOKS` is deliberately **not** enabled by `SD_INCLUDE_DEBUG` or by `SD_INCLUDE_ALL`. A debug build is a legitimate thing to ship -- diagnostic getters are how you get field data back from a card that misbehaves in the wild. The test hooks are not: they include methods whose whole purpose is to corrupt the next write, and a shipped product has no business being able to do that on request. Keeping them on their own flag means turning on field diagnostics never turns on fault injection.
+
+The same flag carries the two **destructive card operations**, `debugZeroRootSector()` and `debugEraseBlock()`. They do not make an operation fail -- they *succeed*, and take the card's contents with them. The objection is word-for-word the one above, with a strictly larger blast radius, so they answer to the same flag. They were behind `SD_INCLUDE_DEBUG` until v1.8.0; a program that calls either needs `#pragma exportdef SD_INCLUDE_TEST_HOOKS`, even if it also exports `SD_INCLUDE_ALL`.
 
 ### Which flag does a method go behind? — the observe / alter / break test
 
@@ -161,7 +165,21 @@ requires. Gating them at `SD_INCLUDE_DEBUG` would be the inversion this section 
 
 `SD_INCLUDE_DEFRAG` is independent — it can be enabled alongside any other flags or alone. It **is** included by `SD_INCLUDE_ALL`.
 
-`SD_INCLUDE_STACK_CHECK` is independent and is **not** included by `SD_INCLUDE_ALL`. It must be enabled separately when needed.
+`SD_INCLUDE_STACK_CHECK` is independent and is **not** included by `SD_INCLUDE_ALL`. It must be enabled separately when needed. `SD_INCLUDE_STACK_REPORT` implies it.
+
+**What `SD_INCLUDE_STACK_CHECK` costs, and where.** The cost is on the worker cog. Each `start()` folds the previous session's depth into a retained peak, fills the worker stack with a sentinel and writes an end mark one long past it. Before dispatching each command the worker checks that end mark, outside the timed windows, and halts itself without publishing a status if it is broken. `send_command` carries none of it. Reading the depth costs the worker nothing: `reportStackDepth()` scans the stack in hub on the calling cog and sends no command, so it answers while the worker is busy and after it has stopped. It returns the depth in longs, `-1` if the worker has never run, or `-2` in a build without the instrument. `workerStackState()` and `workerStackEndMark()` exist only in `SD_INCLUDE_STACK_CHECK` builds.
+
+**`SD_INCLUDE_MAILBOX_CHECK` costs on the other side.** It is also not included by `SD_INCLUDE_ALL`. The caller stamps a sequence number into the parameter block and the worker echoes the one it latched, so a caller woken for a command it did not issue says so. The stamp, the in-flight snapshot and the wake counter beside it are several hub accesses inside `send_command` on every call, so a characterization build should not carry it. Of the regression suites, only the stress, multi-cog and guard-limb suites export it.
+
+**Diagnostics that depend on the build.** These exist only at the tier shown:
+
+| Diagnostic | Present in |
+|------------|-----------|
+| `getLastCMD12PreCapture()`, `getLastCMD13PreCapture()` and the bytes behind them | `SD_INCLUDE_DEBUG` builds only. Other builds send the same bytes and keep nothing |
+| `waitBusyComplete()`'s MISO poll count and `GETCT` bracket, recorded after the busy loop (read back through `debugGetLastBusyPolls()` and `debugGetLastBusyTicks()`, which are `SD_INCLUDE_DEBUG` getters) | Recorded only in `SD_INCLUDE_HEALTH` builds and above |
+| The multi-block read and write failure statuses, and the sector count `readSectors()`/`writeSectors()` report | `SD_INCLUDE_RAW` builds only |
+
+A multi-block write ends with the `$FD` Stop Tran token on both the normal and the error path; `getLastCMD25Stop()` reports which stop ended the last one.
 
 ### What the Core Driver Includes (No Flags)
 
@@ -473,7 +491,7 @@ Inside the driver (`micro_sd_fat32_fs.spin2`), each optional feature is complete
 
 ### SD_INCLUDE_ALL Expansion
 
-The driver expands `SD_INCLUDE_ALL` into all six individual flags:
+The driver expands `SD_INCLUDE_ALL` into exactly eight individual flags. `SD_INCLUDE_INSTRUMENT` implies `DEBUG` and `DEBUG` implies `HEALTH`, in the lines that follow the expansion:
 
 ```spin2
 #ifdef SD_INCLUDE_ALL
@@ -494,6 +512,12 @@ The driver expands `SD_INCLUDE_ALL` into all six individual flags:
 #endif
 #ifndef SD_INCLUDE_DEBUG
 #define SD_INCLUDE_DEBUG
+#endif
+#ifndef SD_INCLUDE_HEALTH
+#define SD_INCLUDE_HEALTH
+#endif
+#ifndef SD_INCLUDE_INSTRUMENT
+#define SD_INCLUDE_INSTRUMENT
 #endif
 #endif
 ```

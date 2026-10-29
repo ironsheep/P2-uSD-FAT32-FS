@@ -60,10 +60,27 @@ run_test.sh (from tools/ directory)
                   └─ Log saved to tools/logs/
 ```
 
-- All output is via `debug()` statements (P2 debug channel on pin 62)
-- Tests signal completion with `debug("END_SESSION")`
+- All output is via `debug()` statements (P2 debug channel; transmit on pin 62). Every suite sets `DEBUG_PIN_RX = 44`, because the debugger's default receive pin, P63, is the bus monitor's clock lane. P44 must be free on the board
+- Tests signal completion with `debug("END_SESSION")`, emitted by cog 0 and never by the suite body
 - The test runner captures output until END_SESSION or timeout
-- Each test file is self-contained: mounts, runs tests, unmounts, reports summary
+- Each test file is self-contained and has the one shape given in the "The suite template" section of `README.md` in this directory (link to it; it is not repeated here)
+
+**Cog map.** Every suite launches onto fixed cog ids:
+
+| Cog | Role |
+|-----|------|
+| 0 | Observer: `go()` launches the suite, watches it, reports and emits `END_SESSION`. It touches no SD hardware |
+| 1 | Suite body, started with `cogspin(COG_SUITE, runSuiteBody(), ...)` behind `cogFreeForLaunch()`, which refuses a launch onto a running cog and scores the refusal as a failure |
+| 2 | Driver worker, asserted to be on cog 2 |
+| 3-5 | Helper cogs a suite starts |
+| 6 | Unassigned |
+| 7 | The bus monitor (`isp_bus_monitor`), compiled idle into every suite and never armed by a suite |
+
+`DEBUG_COGS` lists only the cogs that print: the observer, the suite and the helpers that suite starts. The worker and the bus monitor are never in it.
+
+**Session end.** `runSuiteBody()` runs the tests, then calls `unmount()` and a scored `stop()`, so every session ends with the worker halted and the API lock released even when the tests returned early. Cog 0 then prints the end counts.
+
+**Stack observation.** A line is printed every 5 s while the suite runs, carrying the worker's stack depth, end mark and guard and the suite stack's depth. A `STACK VERDICT` line closes every suite. A broken worker end mark is scored as `WORKER STACK OVERFLOW`. The worker's figures are present only in suites that build the driver with `SD_INCLUDE_STACK_CHECK`; the template exports it.
 
 ### 2.3 Test Identification
 
