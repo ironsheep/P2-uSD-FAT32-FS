@@ -209,7 +209,7 @@
 ''                      then PASM event reduction, seam census, and protocol decode.
 ''   -D CAPTURE         names the default explicitly. Only needed to make the G9 exclusion
 ''                      below a check that can actually fire.
-''   -D PATTERN_LBA     write a POSITION-STAMPED sector (byte[idx] := idx) first, then read
+''   -D PATTERN_LBA     write a POSITION-STAMPED sector (byte[idx] := (idx + idx>>8) & $FF) first, then read
 ''                      it back. The one pattern that makes an INDEX error
 ''                      visible in the payload. *** THIS ARM WRITES TO THE CARD. ***
 ''   -D PATTERN_AA      write $AA x 512 first. Preserves launchDelayAuto()'s certified 2:1
@@ -2687,7 +2687,7 @@ PRI declareBuild()
           udec_(INIT_QUIET_SYSCLKS), " sysclks after ", udec_(INIT_FLUSH_RISES), " flush rises")
 #endif
 #ifdef PATTERN_LBA
-    debug("  *** THIS ARM WRITES: position-stamped sector (byte[idx] := idx) to LBA ", ...
+    debug("  *** THIS ARM WRITES: position-stamped sector (byte[idx] := (idx + idx>>8) & $FF) to LBA ", ...
           udec_(PROBE_SECTOR), " ***")
 #endif
 #ifdef PATTERN_AA
@@ -3373,7 +3373,7 @@ PRI writePositionStamp() : ok | idx
 ' $AA has UNIFORM RUN LENGTH, and a one-bit rotation of an alternating pattern IS IDENTICAL
 ' TO ITSELF. A capture of $AA is therefore maximally blind to the precise
 ' fault class this driver can exhibit: a whole-sector INDEX slip, every byte shifted.
-' byte[idx] := idx makes the CONTENT ITSELF name the slip and
+' a position stamp makes the CONTENT ITSELF name the slip and
 ' its size, with no capture, no wires and no alignment argument -- and it is
 ' false-negative-only: a probe that fails to detect a slip reports clean, never shifted.
 
@@ -3393,7 +3393,7 @@ PRI writePositionStamp() : ok | idx
 
     ok := TRUE
     repeat idx from 0 to SECTOR_BYTES - 1
-        secBuf[idx] := (idx + (idx >> 8)) & $FF
+        secBuf[idx] := stampByte(idx)
     if sd.writeSectorRaw(PROBE_SECTOR, @secBuf) < 0
         debug("  *** PATTERN WRITE FAILED: ", sdec_(sd.error()), " -- everything below is moot ***")
         ok := FALSE
@@ -3995,7 +3995,7 @@ PRI seamCensus(halfPeriod) : risesInCs | cellGap, csFallAt, csRiseAt, firstRise,
 #endif
 
 
-PRI reportChannelLiveness(csFallAt) | chIdx, dead
+PRI reportChannelLiveness(csFallAt) | chIdx, dead, deadTxt
 ' *** THE PER-CAPTURE HARNESS RECEIPT, AND IT DRIVES NOTHING. ***
 '
 ' A wire that comes loose BETWEEN certification and a measurement otherwise yields
@@ -4017,6 +4017,11 @@ PRI reportChannelLiveness(csFallAt) | chIdx, dead
 ' certainly does not.
 
     dead := 0
+    ' A window that closed before the transaction did has not watched the end of it, and a
+    ' lane that carries only that part is silent for that reason, not necessarily a dead wire.
+    deadTxt := @pzDeadWire
+    if capCtl[CTL_T1] - rdT1 < 0
+        deadTxt := @pzDeadShort
 #ifdef RPT_CHANNEL
     debug(zstr_(@pz081))
 #endif
@@ -4040,7 +4045,7 @@ PRI reportChannelLiveness(csFallAt) | chIdx, dead
             dead++
 #ifndef NO_CAPTURE
             debug("      P", udec_(padPinFor(chIdx)), " ", zstr_(channelName(chIdx)), ...
-                  " : *** NEVER TRANSITIONED -- SUSPECTED DEAD WIRE OR DEAD STUB ***")
+                  " : *** NEVER TRANSITIONED -- ", zstr_(deadTxt), " ***")
 #endif
     if dead == 0
 #ifdef RPT_CHANNEL
@@ -4541,7 +4546,7 @@ PRI decodeTransaction() | nBytes, foundAt, opcode
 
 
 #ifdef WRITE_STALL
-PRI reportStallTeardown(nBytes) | lim, respAt, fdAt, c13At, r1, idx
+PRI reportStallTeardown(nBytes) | lim, respAt, fdAt, c13At, r1, idx, c13Txt
 ' The stalled write's teardown, read off the decoded bytes. ONE debug() record.
 '
 ' The window opens with CS already low and SCK idle -- the burst ended long before, and the
@@ -4565,6 +4570,7 @@ PRI reportStallTeardown(nBytes) | lim, respAt, fdAt, c13At, r1, idx
 ' @local c13At - Index of the CMD13 opcode byte, or -1
 ' @local r1 - CMD13's R1, or -1
 ' @local idx - The walk position
+' @local c13Txt - Address of the sentence saying what the CMD13 index and R1 mean on this run
 
     lim := nBytes <# DECODE_MAX
     respAt := -1
@@ -4594,10 +4600,23 @@ PRI reportStallTeardown(nBytes) | lim, respAt, fdAt, c13At, r1, idx
             if decMiso[idx] <> $FF
                 r1 := decMiso[idx]
             idx++
+    ' A CMD13 absent from the decode means one of two different things, and the line says
+    ' which: the window closed with CS still low, so the card was still held busy and the
+    ' CMD13 had not been sent when the capture ended, or CS did rise inside the window and no
+    ' CMD13 followed it. A CMD13 found without an R1 is the third case: its response had not
+    ' arrived when the capture ended.
+    if c13At < 0 and (capEvents[capCtl[CTL_EVENTS] - 1] & BIT_CS) == 0
+        c13Txt := @pzCmd13Late
+    elseif c13At < 0
+        c13Txt := @pzCmd13Absent
+    elseif r1 < 0
+        c13Txt := @pzCmd13NoR1
+    else
+        c13Txt := @pzCmd13Ok
     debug("    teardown: CRC sent ", uhex_word_((decMosi[0] << 8) | decMosi[1]), ...
           "  data response ", uhex_byte_(decMiso[respAt #> 0]), " at +", sdec_(respAt), ...
           "  $FD at +", sdec_(fdAt), "  CMD13 at +", sdec_(c13At), " R1 ", sdec_(r1), ...
-          "  (", udec_(nBytes), " bytes decoded)")
+          " [", zstr_(c13Txt), "]  (", udec_(nBytes), " bytes decoded)")
 #endif
 
 
@@ -4733,7 +4752,7 @@ PRI reportPositionStamp() | shift
     shift := positionStampShift()
     if shift == 0
 #ifdef RPT_SECTOR
-        debug("    POSITION STAMP INTACT: byte[idx] == idx for all ", udec_(SECTOR_BYTES), " bytes.")
+        debug("    POSITION STAMP INTACT: byte[idx] == stamp[idx] for all ", udec_(SECTOR_BYTES), " bytes.")
 #endif
 #ifdef RPT_SECTOR
         debug(zstr_(@pz110))
@@ -4760,8 +4779,15 @@ PRI reportPositionStamp() | shift
 #endif
 
 
+PRI stampByte(pos) : value
+' The byte the position stamp holds at byte position pos. The one definition both the writer
+' and the checker use, so the two cannot disagree about what the stamp is.
+
+    value := (pos + (pos >> 8)) & $FF
+
+
 PRI positionStampShift() : shift | idx, offset
-' Whole-byte shift that reconciles the sector with byte[idx] := idx, 0 if none is needed,
+' Whole-byte shift that reconciles the sector with the stamp stampByte() defines, 0 if none is needed,
 ' or -1 if no whole-byte shift explains it.
 '
 ' Sixteen offsets over 512 bytes each. Both loops exit at their answer: a mismatch settles
@@ -4773,7 +4799,7 @@ PRI positionStampShift() : shift | idx, offset
     repeat offset from 0 to 15
         idx := 0
         repeat SECTOR_BYTES
-            if secBuf[idx] <> ((idx + offset) & $FF)
+            if secBuf[idx] <> stampByte(idx + offset)
                 quit
             idx++
         if idx == SECTOR_BYTES
@@ -8453,6 +8479,12 @@ DAT ' ---- prose pool: fixed text moved OUT of the DEBUG format-string budget --
              BYTE    "    is outside it by construction. The teardown it does hold, decoded from the window:", 0
     pz235    BYTE    " -- agree", 0
     pz236    BYTE    " -- *** DISAGREE: THE WINDOW IS MISPLACED, AND NOTHING THIS RUN DECODES IS THE TEARDOWN ***", 0
+    pzDeadWire    BYTE "SUSPECTED DEAD WIRE OR DEAD STUB", 0
+    pzDeadShort   BYTE "the window closed before the transaction ended, so this may be a lane that only moves later", 0
+    pzCmd13Late   BYTE "CMD13 NOT IN THE WINDOW: CS still low at the window end, the card still busy", 0
+    pzCmd13Absent BYTE "no CMD13 decoded after the CS rise", 0
+    pzCmd13NoR1   BYTE "CMD13 captured, its R1 not in the window", 0
+    pzCmd13Ok     BYTE "CMD13 and its R1 captured", 0
 
     pz201    BYTE    "    6 = NO BUSY HOLD WAS EVER SEEN. -D ARM_AT_BUSY_RELEASE waits for MISO to be", 13, 10
              BYTE    "    held low long enough to be a programming busy, then opens the window when it", 13, 10
