@@ -1,8 +1,8 @@
 # Derived dev image for P2-uSD-FAT32-FS.
 #
-# Bakes the network-heavy installs that previously ran in postCreateCommand on
-# EVERY container create (pnut-ts compiler + Claude CLI) into cached layers, so
-# rebuilds are cheap and offline.
+# Bakes setup into cached layers rather than running it in postCreateCommand on
+# every container create (the pnut-ts compiler), so rebuilds are cheap and
+# offline.
 #
 # No apt packages are installed: the base image already provides unzip/curl, and
 # image-tools-mcp no longer needs libtesseract5 at runtime (removed 2026-07-04).
@@ -27,7 +27,7 @@ RUN git config --system --add safe.directory '/workspaces/*'
 # which produces a NEW inode, leaving the container's mount pointed at the old
 # unlinked one. The container then reads frozen content until it is recreated.
 # That is the "stale .gitconfig" failure; it stranded the fleet on 2026-08-28 and
-# cleared only on reboot. The other host mounts (.ssh, .claude, container-tools)
+# cleared only on reboot. The other host mounts (.ssh and the local override's)
 # are DIRECTORIES and are immune, because each lookup inside them resolves fresh.
 # .gitconfig was the fleet's only single-file mount. Retired 2026-09-10.
 #
@@ -126,11 +126,3 @@ RUN cd /tmp/pnut \
          ! -name 'pnut-ts' ! -name 'pnut_ts' -exec cp {} /opt/pnut-ts-docs/ \; \
     && cd / && rm -rf /tmp/pnut \
     && pnut-ts --version
-
-# --- Claude CLI (was: curl | bash in postCreateCommand) ----------------------
-# Installed as the `node` user so it lands in /home/node/.local/bin.
-USER node
-RUN curl -fsSL https://claude.ai/install.sh | bash \
-    && grep -q '\.local/bin' ~/.bashrc 2>/dev/null \
-       || echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
-USER root
