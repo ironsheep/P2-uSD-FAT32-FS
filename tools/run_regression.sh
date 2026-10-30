@@ -14,6 +14,7 @@
 #   --include-format   Include format test (WARNING: erases SD card!)
 #   --compile-only     Only compile all tests, do not run on hardware
 #   --no-reformat      Do NOT reformat the card during the run (see below)
+#   --no-audit-each    Skip the read-only audit after each suite (on by default)
 #   --reformat-only    Reformat the card and exit (recovery after a failed run)
 #   --stop-on-failure  Halt at the first failing suite (forensic runs — see below)
 #   --no-preflight     Skip the card-identify / sweep-start-fsck preflight
@@ -170,6 +171,15 @@ REFORMAT=true
 #
 # --no-clean-each restores the old behaviour for a deliberately fast, non-certifying run.
 CLEAN_EACH=true
+# *** AUDIT THE CARD AFTER EVERY SUITE, BY DEFAULT. ***
+# The reformat before each suite erases whatever the previous suite left on the card, so
+# without this the only structural check is the closing audit, which sees the last suite
+# alone. The read-only audit runs after each suite and before anything reformats, and
+# anything it reports -- an error, a repair it would make, a warning -- fails THAT suite.
+# It costs about one minute per suite.
+#
+# --no-audit-each turns it off for a deliberately fast, non-certifying run.
+AUDIT_EACH=true
 REFORMAT_ONLY=false
 STOP_ON_FAILURE=false
 PREFLIGHT=true
@@ -201,6 +211,8 @@ while [[ $# -gt 0 ]]; do
         --no-reformat)     REFORMAT=false; shift ;;
         --clean-each)      CLEAN_EACH=true; shift ;;
         --no-clean-each)   CLEAN_EACH=false; shift ;;
+        --audit-each)      AUDIT_EACH=true; shift ;;
+        --no-audit-each)   AUDIT_EACH=false; shift ;;
         --reformat-only)   REFORMAT_ONLY=true; shift ;;
         --stop-on-failure) STOP_ON_FAILURE=true; shift ;;
         --no-preflight)    PREFLIGHT=false; shift ;;
@@ -226,6 +238,10 @@ while [[ $# -gt 0 ]]; do
             echo "  --no-clean-each    Do NOT reformat between suites. Faster, and NOT"
             echo "                     certifying: a failure may be the previous suite's"
             echo "                     debris rather than a defect."
+            echo "  --audit-each       Run the read-only audit after EVERY suite, before any"
+            echo "                     reformat; anything it reports fails that suite."
+            echo "                     *** ON BY DEFAULT. ***"
+            echo "  --no-audit-each    Skip the per-suite audit. Faster, and NOT certifying."
             echo "  --reformat-only    Reformat the card and exit (recovery after a failed run)"
             echo "  --stop-on-failure  Halt at the first failing suite, preserving on-card"
             echo "                     evidence. Default: record it and CONTINUE to the end."
@@ -493,7 +509,7 @@ _run_audit() {   # _run_audit <label>
     # Shallow audit (pre-v1.6.0):
     #   Tests: 39  Pass: 39
     #   Fail: 0
-    AUDIT_PASS=""; AUDIT_FAIL=""; AUDIT_ERRORS=""; AUDIT_REPAIRS=""
+    AUDIT_PASS=""; AUDIT_FAIL=""; AUDIT_ERRORS=""; AUDIT_REPAIRS=""; AUDIT_WARNINGS=""
     summary=$(echo "$clean" | grep -aE "Structural checks: *[0-9]+ pass" | tail -1)
     if [[ -n "$summary" ]]; then
         AUDIT_PASS=$(_ungroup "$(echo "$summary" | sed -E 's/.*checks: *([0-9_]+) pass.*/\1/')")
@@ -505,6 +521,9 @@ _run_audit() {   # _run_audit <label>
         # on Errors would pass a damaged card, so the repair count gates too.
         summary=$(echo "$clean" | grep -aE "Repairs( needed)?: *[0-9]+" | tail -1)
         [[ -n "$summary" ]] && AUDIT_REPAIRS=$(_ungroup "$(echo "$summary" | sed -E 's/.*Repairs( needed)?: *([0-9_]+).*/\2/')")
+        # Warnings gate too: a regression run leaves a card with nothing to warn about.
+        summary=$(echo "$clean" | grep -aE "Warnings: *[0-9]+" | tail -1)
+        [[ -n "$summary" ]] && AUDIT_WARNINGS=$(_ungroup "$(echo "$summary" | sed -E 's/.*Warnings: *([0-9_]+).*/\1/')")
     else
         summary=$(echo "$clean" | grep -a "Tests:.*Pass:" | tail -1)
         [[ -n "$summary" ]] && AUDIT_PASS=$(_ungroup "$(echo "$summary" | sed -E 's/.*Pass: *([0-9_]+).*/\1/')")
@@ -521,13 +540,16 @@ _run_audit() {   # _run_audit <label>
     fi
     [[ "$AUDIT_ERRORS" =~ ^[0-9]+$ ]] || AUDIT_ERRORS=0
     [[ "$AUDIT_REPAIRS" =~ ^[0-9]+$ ]] || AUDIT_REPAIRS=0
+    [[ "$AUDIT_WARNINGS" =~ ^[0-9]+$ ]] || AUDIT_WARNINGS=0
 
-    if [[ $AUDIT_FAIL -gt 0 || $AUDIT_ERRORS -gt 0 || $AUDIT_REPAIRS -gt 0 ]]; then
-        printf "${RED}%d pass, %d FAIL, %d errors, %d repairs${NC} [%3ds]\n" \
-            "$AUDIT_PASS" "$AUDIT_FAIL" "$AUDIT_ERRORS" "$AUDIT_REPAIRS" "$elapsed"
+    # The "structural checks" count is the audit's boot-sector header checks only. The FAT,
+    # chain, directory and FSInfo passes report through the errors, repairs and warnings.
+    if [[ $AUDIT_FAIL -gt 0 || $AUDIT_ERRORS -gt 0 || $AUDIT_REPAIRS -gt 0 || $AUDIT_WARNINGS -gt 0 ]]; then
+        printf "${RED}header checks %d pass, %d FAIL; %d errors, %d repairs needed, %d warnings${NC} [%3ds]\n" \
+            "$AUDIT_PASS" "$AUDIT_FAIL" "$AUDIT_ERRORS" "$AUDIT_REPAIRS" "$AUDIT_WARNINGS" "$elapsed"
         return 1
     fi
-    printf "${GREEN}OK${NC} (%d/%d) [%3ds]\n" "$AUDIT_PASS" "$AUDIT_PASS" "$elapsed"
+    printf "${GREEN}OK${NC} (header checks %d pass; 0 errors, 0 repairs needed, 0 warnings) [%3ds]\n" "$AUDIT_PASS" "$elapsed"
     return 0
 }
 
@@ -1269,7 +1291,7 @@ declare -a RESULT_PASS=()
 declare -a RESULT_FAIL=()
 declare -a RESULT_TIME=()
 declare -a RESULT_STATE=()   # ok | fail | infra
-declare -a RESULT_REASON=()  # "" | no-summary | count-mismatch
+declare -a RESULT_REASON=()  # "" | no-summary | count-mismatch | card audit: ...
 declare -a RESULT_STACK=()   # worker cog: "<used>/<size>" | "n/a" | "-" -- EVERY sweep
 declare -a RESULT_SUITE_STACK=()  # suite cog: "<used>/<size>" | "-" -- EVERY sweep
 SUITE_STACK_MAX=0
@@ -1285,6 +1307,7 @@ SUITES_RUN=0
 FAILED_SUITE=""
 declare -a FAILED_SUITES=()
 declare -a INFRA_SUITES=()
+declare -a AUDIT_FAILED_SUITES=()   # suites whose own tests may have passed, but the card audit after them did not
 # Suites that RAN and produced a result while pnut-term-ts exited non-zero. Not failures,
 # not infra -- reported separately so a flaky terminal is visible without contaminating
 # either tally. See run_test.sh's exit 4.
@@ -1567,6 +1590,17 @@ for i in "${!SUITES[@]}"; do
         SUITE_STATE="fail"
     fi
 
+    # The card as this suite left it, before anything reformats it. A suite that passed every
+    # test but left a damaged card has failed: the audit's findings are charged to it.
+    if [[ "$AUDIT_EACH" == true && "$SUITE_STATE" != "infra" ]]; then
+        if ! _run_audit "after $BASENAME (read-only)"; then
+            SUITE_STATE="fail"
+            AUDIT_REASON="card audit: ${AUDIT_ERRORS:-?} errors, ${AUDIT_REPAIRS:-?} repairs needed, ${AUDIT_WARNINGS:-?} warnings, header ${AUDIT_FAIL:-?} fail; ${AUDIT_LOG:-no log}"
+            SUITE_REASON="${SUITE_REASON:+$SUITE_REASON; }$AUDIT_REASON"
+            AUDIT_FAILED_SUITES+=("$BASENAME")
+        fi
+    fi
+
     # Store results
     RESULT_NAMES+=("$BASENAME")
     RESULT_PASS+=("$SUITE_PASS")
@@ -1778,6 +1812,12 @@ if [[ ${#FAILED_SUITES[@]} -gt 0 ]]; then
         echo -e "  ${RED}FAILED SUITES (${#FAILED_SUITES[@]}):${NC}"
         for f in "${FAILED_SUITES[@]}"; do
             echo -e "    ${RED}- $f${NC}  ($(_latest_log "$f"))"
+        done
+    fi
+    if [[ ${#AUDIT_FAILED_SUITES[@]} -gt 0 ]]; then
+        echo -e "  ${RED}OF WHICH THE CARD AUDIT FAILED AFTER (${#AUDIT_FAILED_SUITES[@]}) — each one's reason line names the audit log:${NC}"
+        for f in "${AUDIT_FAILED_SUITES[@]}"; do
+            echo -e "    ${RED}- $f${NC}"
         done
     fi
     RUN_OK=false
