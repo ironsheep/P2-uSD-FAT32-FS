@@ -1072,13 +1072,20 @@ else
     cd "$REGTEST_DIR"
 
     # Cache toggle: set USE_CACHE=0 to disable pnut-ts object cache. Default: enabled.
-    # When enabled on a full run, clear cache once at start (skip on --from resume).
+    # When enabled on a run that flashes, clear cache once at start (skip on --from resume),
+    # so the binaries that reach hardware are built from nothing.
+    # A --compile-only run keeps the cache: the cached build was verified byte-identical to
+    # a clean one on the installed compiler (pnut-ts --cache-verify over every suite), the
+    # defect that once made a cache hit drop a child's DEBUG data is fixed there, and
+    # nothing compiled in this mode is downloaded. Flashing runs still start clean.
     if [[ "$USE_CACHE" == "0" ]]; then
         CACHE_FLAGS=""
         echo "  Cache DISABLED (override: USE_CACHE=0)"
     else
         CACHE_FLAGS="--cache --cache-dir $CACHE_DIR"
-        if [[ -z "$FROM_SUITE" && -d "$CACHE_DIR" ]]; then
+        if [[ "$COMPILE_ONLY" == true ]]; then
+            echo "  Cache kept (--compile-only; $CACHE_DIR)"
+        elif [[ -z "$FROM_SUITE" && -d "$CACHE_DIR" ]]; then
             rm -rf "$CACHE_DIR"
             echo "  Cache cleared (rm -rf $CACHE_DIR)"
         fi
