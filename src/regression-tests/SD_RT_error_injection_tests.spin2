@@ -104,6 +104,9 @@ CON
 #endif
      BUFFER_SIZE = 512
 
+     ' Sectors per multi-block read when comparing FAT1 with FAT2.
+     FAT_CMP_SECTORS = 8
+
      ' An LBA the driver can never reach on any card we test with. Arming here
      ' proves an armed-but-untouched injection stays out of the way.
      UNREACHABLE_LBA = $7FFF_FFFF
@@ -180,6 +183,17 @@ spanBuffer_guard BYTE   0[utils.GUARD_SIZE]
 diagLastSector  LONG    0
 diagScratch     LONG    0[7]
 
+' Volume geometry as the MBR and boot sector record it, read raw by readVolumeGeometry().
+geoFat1Sector   LONG    0                       ' first sector of FAT1
+geoFat2Sector   LONG    0                       ' first sector of FAT2
+geoFatSectors   LONG    0                       ' sectors per FAT copy
+geoDataSector   LONG    0                       ' first sector of cluster 2
+geoSecPerClus   LONG    0
+
+' The two FAT copies, compared FAT_CMP_SECTORS sectors at a time.
+fatCmpCopy1     BYTE    0[BUFFER_SIZE * FAT_CMP_SECTORS]
+fatCmpCopy2     BYTE    0[BUFFER_SIZE * FAT_CMP_SECTORS]
+
 CON { suite cog }
 
   ' Stack for the launched suite cog. Deliberately GENEROUS to begin with: the watermark
@@ -230,7 +244,7 @@ PRI runSuiteBody()
     utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
     suite_done := 1
 
-PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, mismatchBefore, mismatchAfter, retryBefore, retryAfter, diagResult, diagR1, diagResp, diagSector, writeCalls, freeBefore, freeAfter, nameMatches, handleB, dataSector, secPerClus, entriesPerClstr, firstErr, closeStatus, mbReadStatus, mbCmd12R1, mbCmd12Result, mbRecoverStatus, mbWriteStatus, mbCmd25Stop, mbRecoverReadStatus, mbRecoverWriteStatus, bCrcWasOn, stallWriteStatus, stallWritten, stallFailPath, stallStop, stallCmd13Err, stallReadStatus, stallReadBack, stallCrcOn, stallDresp
+PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, mismatchBefore, mismatchAfter, retryBefore, retryAfter, diagResult, diagR1, diagResp, diagSector, writeCalls, freeBefore, freeAfter, nameMatches, handleB, dataSector, secPerClus, entriesPerClstr, extFatSector, firstErr, closeStatus, mbReadStatus, mbCmd12R1, mbCmd12Result, mbRecoverStatus, mbWriteStatus, mbCmd25Stop, mbRecoverReadStatus, mbRecoverWriteStatus, bCrcWasOn, stallWriteStatus, stallWritten, stallFailPath, stallStop, stallCmd13Err, stallReadStatus, stallReadBack, stallCrcOn, stallDresp
 '' Main entry point for fault-injection facility regression tests
 
     debug(" ")
@@ -247,11 +261,22 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     utils.startTest(@"Driver worker runs on its mapped cog")
     utils.evaluateSingleValue(sd.start(SD_CS, SD_MOSI, SD_MISO, SD_SCK), @"worker cog", utils.COG_WORKER)
 
-    ' A sector at mid-card: well past FAT32 metadata, and every write below
-    ' writes back the content just read from it.
+    ' The scratch sector: mid-card, well past FAT32 metadata. testSector holds this one
+    ' sector for the whole suite and is never reassigned -- every raw read and write
+    ' aimed at "the scratch sector" uses it. The early groups write back the content
+    ' read from it; the streamer-stall and misaligned groups write known patterns, and
+    ' the closing group writes the original content back and checks it.
     testSector := sd.cardSizeSectors() / 2
     debug("   Test sector (mid-card): ", udec(testSector))
     debug("   Dummy-CRC card: ", udec((sd.cardWarnings() & sd.CW_NO_DATA_CRC) <> 0))
+
+    ' Raw writes to the scratch sector are only harmless if no file owns it. The
+    ' geometry comes from the MBR and the boot sector, read raw, and the cluster's
+    ' FAT1 cell must read free before anything is written there.
+    ifnot utils.requireSetup(readVolumeGeometry(), @"SETUP: volume geometry read from the MBR and boot sector")
+        return
+    ifnot utils.requireSetup(fatEntry(clusterOfSector(testSector)) == 0, @"SETUP: scratch sector lies in a free cluster")
+        return
 
     ' Start from a known-disarmed state, with no fixture residue from an
     ' aborted prior run (an interrupted suite never reaches its teardown).
@@ -1316,8 +1341,8 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
             ' for this driver's format; a debugFatSectorForCluster() getter
             ' would make this exact. Backlogged.)
             dataSector := sd.debugGetDirSec()                                   ' subdir's first sector (reused for the raw fill)
-            testSector := (dataSector - sd.debugGetRootSec()) / secPerClus + 2  ' subdir's cluster number
-            testSector := sd.debugGetFatSec() + (testSector >> 7)               ' FAT sector holding its entry
+            extFatSector := (dataSector - sd.debugGetRootSec()) / secPerClus + 2    ' subdir's cluster number
+            extFatSector := sd.debugGetFatSec() + (extFatSector >> 7)               ' FAT sector holding its entry
 
             ' Occupy every slot except the cluster's LAST ('.' and '..' hold
             ' 0-1): exactly one slot remains, so the NEXT create triggers the
@@ -1343,7 +1368,7 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
             ' that must not be swallowed by an E_DISK_FULL flattening. (A
             ' failed extension may leak 1 cluster by doctrine -- reclaimed by
             ' the sweep-preflight fsck, same as the S3/S5 bounded leaks.)
-            sd.setTestFailSector(testSector, sd.TF_WRITE)
+            sd.setTestFailSector(extFatSector, sd.TF_WRITE)
             status := sd.createFileNew(@extWitName)
             utils.evaluateSubValue(status, @"armed extend returns the allocator's true code", sd.E_WRITE_REJECTED)
             if status >= 0
@@ -1801,7 +1826,114 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     sd.clearTestErrors()
     cleanupTestItems()
 
+    ' ======================================================================
+    ' TEST GROUP: The Card Is Left As The Suite Found It
+    ' ======================================================================
+    ' Runs after the cleanup, so it judges the card the next suite would inherit.
+    utils.startTestGroup(@"Card Left As Found")
+
+    utils.startTest(@"Scratch sector holds its original content again")
+    utils.setCheckCountPerTest(3)
+    status := sd.writeSectorRaw(testSector, @sectorBuffer)
+    utils.evaluateSubValue(status, @"write of the original content succeeds", sd.SUCCESS)
+    bytefill(@compareBuffer, 0, BUFFER_SIZE)
+    status := sd.readSectorRaw(testSector, @compareBuffer)
+    utils.evaluateSubValue(status, @"read-back succeeds", sd.SUCCESS)
+    utils.evaluateSubBool(bytesMatch(@compareBuffer, @sectorBuffer, BUFFER_SIZE), @"content matches the baseline captured at the start", true)
+    utils.showSubTestResults()
+
+    ' Every FAT write the driver makes goes to both copies, so after a flush the two
+    ' copies are identical byte for byte. A raw write that lands on one copy, or a
+    ' mirror write that fails silently, shows up here.
+    utils.startTest(@"FAT1 and FAT2 are identical")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(sd.sync(), @"sync() flushes everything pending", sd.SUCCESS)
+    utils.evaluateSubValue(fatCopiesFirstDiff(), @"first FAT sector where the copies differ (-1 = none)", -1)
+    utils.showSubTestResults()
+
     debug(" ")
+
+PRI readVolumeGeometry() : bOk | vbrSector, reservedSectors, fatCount
+' Read the volume layout from the card itself: the MBR's first partition entry
+' gives the boot sector, and the boot sector's BPB gives the FAT and data
+' regions (FAT32 spec field offsets). The values come from the media, never from
+' the driver's own geometry, so they can judge what the driver wrote.
+'
+' @returns bOk - TRUE when both sectors read and describe a 2-FAT FAT32 volume
+
+  if sd.readSectorRaw(0, @readBuffer) <> sd.SUCCESS
+    return false
+  if word[@readBuffer + 510] <> $AA55 or (byte[@readBuffer + 450] <> $0B and byte[@readBuffer + 450] <> $0C)
+    return false
+  vbrSector := long[@readBuffer + 454]
+
+  if sd.readSectorRaw(vbrSector, @readBuffer) <> sd.SUCCESS
+    return false
+  if word[@readBuffer + 510] <> $AA55 or word[@readBuffer + 11] <> BUFFER_SIZE
+    return false
+  geoSecPerClus := byte[@readBuffer + 13]
+  reservedSectors := word[@readBuffer + 14]
+  fatCount := byte[@readBuffer + 16]
+  geoFatSectors := long[@readBuffer + 36]
+  if fatCount <> 2 or geoSecPerClus == 0 or geoFatSectors == 0
+    return false
+
+  geoFat1Sector := vbrSector + reservedSectors
+  geoFat2Sector := geoFat1Sector + geoFatSectors
+  geoDataSector := geoFat2Sector + geoFatSectors
+  debug("   Geometry: FAT1 @", udec_(geoFat1Sector), " FAT2 @", udec_(geoFat2Sector), " sectors/FAT=", udec_(geoFatSectors), " data @", udec_(geoDataSector), " sectors/cluster=", udec_(geoSecPerClus))
+  return true
+
+PRI clusterOfSector(sector) : cluster
+' The cluster a data-region sector belongs to (FAT32: the data region starts at cluster 2).
+'
+' @param sector - LBA inside the data region
+' @returns cluster - Its cluster number
+
+  cluster := (sector - geoDataSector) / geoSecPerClus + 2
+
+PRI fatEntry(cluster) : value
+' Read a cluster's cell from FAT1 on the card.
+'
+' @param cluster - Cluster number
+' @returns value - The 28-bit cell (0 = free), or -1 when the FAT sector cannot be read
+
+  if sd.readSectorRaw(geoFat1Sector + (cluster >> 7), @readBuffer) <> sd.SUCCESS
+    return -1
+  value := long[@readBuffer + ((cluster & 127) << 2)] & $0FFF_FFFF
+
+PRI fatCopiesFirstDiff() : firstDiff | sectorIdx, count, longIdx, startMs
+' Compare FAT1 with FAT2 on the card, every sector of both copies.
+'
+' @returns firstDiff - -1 when the copies are identical, else the offset within the
+'                      FAT of the first sector that differs or could not be read
+
+  startMs := getms()
+  firstDiff := -1
+  sectorIdx := 0
+  repeat while sectorIdx < geoFatSectors and firstDiff == -1
+    count := (geoFatSectors - sectorIdx) <# FAT_CMP_SECTORS
+    if sd.readSectorsRaw(geoFat1Sector + sectorIdx, count, @fatCmpCopy1) <> sd.SUCCESS or sd.readSectorsRaw(geoFat2Sector + sectorIdx, count, @fatCmpCopy2) <> sd.SUCCESS
+      debug("  [fatCopiesFirstDiff] read failed at FAT offset ", udec_(sectorIdx))
+      firstDiff := sectorIdx
+    else
+      repeat longIdx from 0 to count * (BUFFER_SIZE / 4) - 1
+        if long[@fatCmpCopy1][longIdx] <> long[@fatCmpCopy2][longIdx]
+          firstDiff := sectorIdx + longIdx / (BUFFER_SIZE / 4)
+          debug("  [fatCopiesFirstDiff] FAT sector offset ", udec_(firstDiff), " long ", udec_(longIdx // (BUFFER_SIZE / 4)), ": FAT1=", uhex_long_(long[@fatCmpCopy1][longIdx]), " FAT2=", uhex_long_(long[@fatCmpCopy2][longIdx]))
+          quit
+    sectorIdx += count
+  debug("  [fatCopiesFirstDiff] compared ", udec_(sectorIdx), " sectors per copy in ", udec_(getms() - startMs), " ms")
+
+PRI bytesMatch(pActual, pExpected, length) : bMatch | idx
+' Compare two buffers without scoring.
+'
+' @returns bMatch - TRUE when every byte is equal
+
+  repeat idx from 0 to length - 1
+    if byte[pActual][idx] <> byte[pExpected][idx]
+      return false
+  return true
 
 PRI fillSlot(pEntry)
 ' Stamp one synthetic occupied directory entry: an empty 8.3 file
