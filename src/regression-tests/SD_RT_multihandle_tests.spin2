@@ -57,7 +57,7 @@ CON
 OBJ
     sd    : "micro_sd_fat32_fs"
     utils : "isp_rt_utilities"
-    mon   : "isp_bus_monitor"                   ' declared idle: never armed, so cog 7 stays free
+    mon   : "isp_bus_monitor"                   ' idle (cog 7 free) unless built with BUS_RECORDER
 
 DAT
 
@@ -88,7 +88,53 @@ CON { suite cog }
   ' is the measurement, and a stack sized before anyone has measured one would report
   ' saturation (a floor) rather than a peak. Size this DOWN from real watermarks once a
   ' full sweep has reported them -- never up from a guess.
+#ifdef BUS_RECORDER
+  ' The recorder build pays for go()'s recorder code with this stack, so this image keeps its
+  ' stock size and every image after it keeps its address. The observer's watermark line says
+  ' how much of it the suite uses.
+  SUITE_STACK_LONGS = 1024 - 76
+#else
   SUITE_STACK_LONGS = 1024
+#endif
+
+#ifdef BUS_RECORDER
+CON { flight recorder: a build that defines BUS_RECORDER }
+
+  ' The bus monitor runs as a flight recorder for the whole run (isp_bus_monitor, THE RECORDER).
+  ' After the observer returns -- the suite finished or timed out -- go() freezes it and dumps,
+  ' through utils.dbgMemDump(), three blocks a host reassembles (tools/rec_extract.py,
+  ' tools/hub_diff.py):
+  '
+  '   ** REC META:  mon.REC_NOTE .. mon.REC_RING: the notes below, the recorder's control block
+  '                 and its segment table
+  '   ** REC RING:  the whole ring, mon.REC_RING_BYTES from mon.REC_RING
+  '   ** REC HUB:   hub from $00000 to REC_STACK_SPAN past go()'s frame on cog 0's stack: the
+  '                 program, its VAR and cog 0's stack, to diff against the .bin
+  '
+  ' Each row's leading $xxxx_xxxx is the offset from its block's start address.
+  REC_OBSERVE_MS   = 30_000                     ' the observer's budget; a passing run takes about 11 s
+  REC_FREEZE_MS    = 100                        ' freeze() to CTL_DONE takes microseconds
+  REC_STACK_SPAN   = $1000                      ' bytes of cog 0's stack, past go()'s frame, in REC HUB
+  REC_MAGIC        = $3143_4552                 ' "REC1" in hub byte order
+
+  ' The notes go() writes at mon.REC_NOTE, one long each, so the dump describes itself.
+  NOTE_MAGIC       = 0                          ' REC_MAGIC
+  NOTE_SELF        = 1                          ' mon.REC_NOTE: the REC META block's start address
+  NOTE_CTL         = 2                          ' mon.REC_CTL
+  NOTE_SEGS        = 3                          ' mon.REC_SEGS
+  NOTE_SEG_MAX     = 4                          ' mon.REC_SEG_MAX
+  NOTE_RING        = 5                          ' mon.REC_RING
+  NOTE_RING_BYTES  = 6                          ' mon.REC_RING_BYTES
+  NOTE_HUB_BYTES   = 7                          ' the REC HUB block's length, from $00000
+  NOTE_ANCHOR_DAT  = 8                          ' @suite_stack at run time: fixes the hub base
+  NOTE_ANCHOR_STK  = 9                          ' @suiteCog at run time: go()'s frame on cog 0's stack
+  NOTE_CLKFREQ     = 10                         ' clkfreq
+  NOTE_SUITE_DONE  = 11                         ' suite_done at the freeze: 0 means the observer gave up
+  NOTE_FROZEN      = 12                         ' TRUE when the recorder reported done after freeze()
+  NOTE_QUIET       = 13                         ' mon.REC_QUIET_CLKS
+  NOTE_MARGIN      = 14                         ' mon.REC_MARGIN
+  NOTE_XFRQ        = 15                         ' mon.REC_XFRQ
+#endif
 
 DAT { suite cog }
 
@@ -100,6 +146,11 @@ DAT { suite cog }
     suite_stack     LONG    0[SUITE_STACK_LONGS]
     suite_guard     LONG    0
     suite_done      LONG    0
+#ifdef BUS_RECORDER
+' Padding, and nothing else: the bytes the shorter stack freed and go()'s recorder code did not
+' use, so this image keeps its stock size. Re-size it from the build map after any change here.
+    rec_pad         BYTE    0[1]
+#endif
 
 PUB go() | suiteCog
 '' Suite entry point. Cog 0 does NOT run the tests -- it launches them and watches.
@@ -111,11 +162,51 @@ PUB go() | suiteCog
 ''
 '' END_SESSION is emitted HERE, after the observer has reported, and never from the body.
 '' Emitted from the body it would end the harness capture before the stack was read.
+''
+'' A BUS_RECORDER build also starts the bus recorder on cog 7 before the suite cog, gives the
+'' observer REC_OBSERVE_MS, and freezes and dumps the recording (see the flight-recorder CON
+'' block) after the observer returns, pass or timeout, and before anything else runs. Nothing
+'' in that path sends the worker a command.
 
     utils.prepWatchedStack(@suite_stack, SUITE_STACK_LONGS)
+#ifdef BUS_RECORDER
+    if mon.arm(mon.REC_RING, mon.REC_RING_BYTES, mon.REC_SEGS, mon.REC_CTL)
+        mon.trigger()
+#endif
     if utils.cogFreeForLaunch(utils.COG_SUITE, @"suite body")
         suiteCog := cogspin(utils.COG_SUITE, runSuiteBody(), @suite_stack)
+#ifdef BUS_RECORDER
+        utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, REC_OBSERVE_MS, @sd.workerStackState)
+#else
         utils.observeSuiteCog(suiteCog, @suite_stack, SUITE_STACK_LONGS, @suite_done, utils.SUITE_TIMEOUT_MS, @sd.workerStackState)
+#endif
+
+#ifdef BUS_RECORDER
+    ' Freeze before anything else, so the ring ends where the run ended. An arm() the monitor
+    ' refused leaves the control block cleared and NOTE_FROZEN FALSE, and the dump still runs.
+    long[mon.REC_NOTE][NOTE_FROZEN] := FALSE
+    if mon.launched()
+        mon.freeze()
+        long[mon.REC_NOTE][NOTE_FROZEN] := mon.waitDone(REC_FREEZE_MS)
+    long[mon.REC_NOTE][NOTE_MAGIC] := REC_MAGIC
+    long[mon.REC_NOTE][NOTE_SELF] := mon.REC_NOTE
+    long[mon.REC_NOTE][NOTE_CTL] := mon.REC_CTL
+    long[mon.REC_NOTE][NOTE_SEGS] := mon.REC_SEGS
+    long[mon.REC_NOTE][NOTE_SEG_MAX] := mon.REC_SEG_MAX
+    long[mon.REC_NOTE][NOTE_RING] := mon.REC_RING
+    long[mon.REC_NOTE][NOTE_RING_BYTES] := mon.REC_RING_BYTES
+    long[mon.REC_NOTE][NOTE_HUB_BYTES] := @suiteCog + REC_STACK_SPAN
+    long[mon.REC_NOTE][NOTE_ANCHOR_DAT] := @suite_stack
+    long[mon.REC_NOTE][NOTE_ANCHOR_STK] := @suiteCog
+    long[mon.REC_NOTE][NOTE_CLKFREQ] := clkfreq
+    long[mon.REC_NOTE][NOTE_SUITE_DONE] := suite_done
+    long[mon.REC_NOTE][NOTE_QUIET] := mon.REC_QUIET_CLKS
+    long[mon.REC_NOTE][NOTE_MARGIN] := mon.REC_MARGIN
+    long[mon.REC_NOTE][NOTE_XFRQ] := mon.REC_XFRQ
+    utils.dbgMemDump(@"REC META", mon.REC_NOTE, mon.REC_META_BYTES)
+    utils.dbgMemDump(@"REC RING", mon.REC_RING, mon.REC_RING_BYTES)
+    utils.dbgMemDump(@"REC HUB", 0, @suiteCog + REC_STACK_SPAN)
+#endif
 
     utils.ShowTestEndCounts(sd.reportStackDepth(), sd.STACK_SIZE)
     debug(" ")

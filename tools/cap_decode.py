@@ -200,6 +200,11 @@ class Capture(object):
                 "base=%s but the channel map is keyed to chanbase=%s -- this "
                 "capture did not observe the window its map describes" % (base, chanbase))
 
+        # Sysclks per sample. 1 at full rate; an exact divisor of the full-rate word (the
+        # recorder's $4000_0000 is 2) scales `hp`, which is in sysclks, into samples for the
+        # two places below that compare it with sample indices. Any other word leaves the
+        # scale at 1 and says so in the note.
+        self.sample_sysclks = 1
         xfrq = header.get("xfrq")
         if xfrq:
             try:
@@ -207,13 +212,19 @@ class Capture(object):
             except ValueError:
                 value = None
             if value is not None and value != XFRQ_FULL_RATE:
+                exact = bool(value) and XFRQ_FULL_RATE % value == 0
+                if exact:
+                    self.sample_sysclks = XFRQ_FULL_RATE // value
                 # Sample index equals sysclk count only at full rate. Anything
                 # else rescales every interval this tool reports, and a
                 # variable-rate capture rescales them PART WAY THROUGH.
                 self.notes.append(
                     "xfrq=%s is not the full-rate word %08X; sample indices are "
-                    "NOT sysclks and every interval below is in samples only"
-                    % (xfrq, XFRQ_FULL_RATE))
+                    "NOT sysclks and every interval below is in samples only%s"
+                    % (xfrq, XFRQ_FULL_RATE,
+                       " (one sample is %d sysclks)" % self.sample_sysclks if exact else ""))
+        self.hp_samples = (self.hp / float(self.sample_sysclks)
+                           if self.sample_sysclks != 1 else self.hp)
 
     @staticmethod
     def expand_events(payload, n_samples):
@@ -321,7 +332,7 @@ class Capture(object):
         """Sysclk count to nanoseconds, when the header says what a sysclk is."""
         if not self.sysclk:
             return None
-        return samples * 1e9 / self.sysclk
+        return samples * self.sample_sysclks * 1e9 / self.sysclk
 
 
 # ---------------------------------------------------------------------------
@@ -475,7 +486,7 @@ def clocked_bytes(capture, envelope, rises=None):
         hi = bisect.bisect_left(rises, envelope.cs_rise)
     inside = rises[lo:hi]
 
-    hp = capture.hp or 0
+    hp = capture.hp_samples or 0                # the half period in samples, not sysclks
     out = []
     for start in range(0, len(inside) - 7, 8):
         group = inside[start:start + 8]
@@ -491,7 +502,8 @@ def clocked_bytes(capture, envelope, rises=None):
                     # a coin toss at this resolution. Counted, never hidden.
                     marginal += 1
         if out:
-            gap = group[0] - out[-1].last_rise - 2 * hp if hp else group[0] - out[-1].last_rise
+            gap = (group[0] - out[-1].last_rise - int(round(2 * hp)) if hp
+                   else group[0] - out[-1].last_rise)
         else:
             gap = group[0] - envelope.cs_fall
         out.append(ClockedByte(len(out), group, mosi, miso, gap, marginal))
@@ -524,7 +536,7 @@ def deselected_clock_runs(capture, envelopes, rises=None):
             outside.append(rise)
     runs = []
     for rise in outside:
-        if runs and rise - runs[-1][-1] <= 4 * (capture.hp or 1):
+        if runs and rise - runs[-1][-1] <= 4 * (capture.hp_samples or 1):
             runs[-1].append(rise)
         else:
             runs.append([rise])

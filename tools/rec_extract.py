@@ -1,0 +1,569 @@
+#!/usr/bin/env python3
+"""Rebuild a bus flight-recorder dump from a PNut-Term transcript, unroll it, decode it.
+
+WHAT THIS READS
+---------------
+A suite built with `-D BUS_RECORDER` runs isp_bus_monitor as a flight recorder (that
+file's THE RECORDER section) and, after its observer returns, dumps three blocks through
+isp_rt_utilities.dbgMemDump(), 16 bytes a row:
+
+    ** REC META:   the suite's notes, the recorder's control block, its segment table
+    ** REC RING:   the ring the streamer wrote, one byte per sample, 1 sample per 2 sysclks
+    ** REC HUB:    hub from $00000 up through cog 0's stack
+
+Each row reads `$xxxx_xxxx: $hh, $hh, ...`; the long is the row's offset from its block's
+start, so a lost row shows up as a jump in the offsets. This tool never repairs one: a row
+that is missing is a HOLE, holes are reported, and a segment that touches a hole is not
+decoded.
+
+WHAT IT PRODUCES
+----------------
+1. The blocks as bytes (`-o DIR`: <stem>.meta.bin, <stem>.ring.bin, <stem>.hub.bin, and
+   <stem>.rec.json describing them).
+2. The ring unrolled into time-ordered segments, older segments the ring has since
+   overwritten discarded, each with its start time, the gap before it and its length.
+3. Each segment as a .cap (`-o DIR`: <stem>.rec.NNNN.cap) in the shape cap_decode.py reads,
+   and decoded here with cap_decode into SD commands, responses and data tokens.
+
+HOW THE RING IS UNROLLED
+------------------------
+A table entry is {startPtr, startCT, lastPtr, lastCT}: the ring address the segment opened
+at, GETCT just after its XINIT, and the FIFO pointer and GETCT at its last edge. The
+segment's data runs from startPtr to lastPtr + margin, wrapping at the ring's end. Its true
+length can exceed the ring, so the number of whole wraps is taken from the CT span (one
+sample per sample_sysclks sysclks) and the pointer supplies the remainder. Positions are
+then laid on one absolute axis; a byte at absolute position p survives only if nothing
+was written at p + ring size, i.e. if p >= frontier + margin - ring size, where the frontier
+is where the streamer last stopped (CTL_STOPPTR / CTL_STOPCT). Everything older is gone.
+
+CT is the low 32 bits of the system counter and wraps every 2^32 sysclks (12.3 s at
+350 MHz); every time this tool reports is modulo that.
+
+Run:  python3 tools/rec_extract.py transcript.log
+      python3 tools/rec_extract.py transcript.log -o out/ --bytes
+      python3 tools/rec_extract.py transcript.log --json
+"""
+
+import argparse
+import binascii
+import json
+import os
+import re
+import struct
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import cap_decode  # noqa: E402
+import cap_synth  # noqa: E402
+
+HEAD_META = "REC META"
+HEAD_RING = "REC RING"
+HEAD_HUB = "REC HUB"
+
+# The suite's NOTE_* indices (SD_RT_multihandle_tests.spin2, flight-recorder CON block).
+NOTE_LONGS = 16
+NOTE_MAGIC, NOTE_SELF, NOTE_CTL, NOTE_SEGS, NOTE_SEG_MAX, NOTE_RING, NOTE_RING_BYTES, \
+    NOTE_HUB_BYTES, NOTE_ANCHOR_DAT, NOTE_ANCHOR_STK, NOTE_CLKFREQ, NOTE_SUITE_DONE, \
+    NOTE_FROZEN, NOTE_QUIET, NOTE_MARGIN, NOTE_XFRQ = range(NOTE_LONGS)
+REC_MAGIC = 0x3143_4552                         # "REC1" in hub byte order
+
+# isp_bus_monitor's CTL_* indices under BUS_RECORDER.
+CTL_LONGS = 16
+CTL_TRIGGER, CTL_DONE, CTL_STAGE, CTL_T0, CTL_T1 = 0, 1, 2, 3, 4
+CTL_MODE, CTL_FREEZE, CTL_SEGS, CTL_STOPPTR, CTL_STOPCT = 7, 9, 10, 11, 12
+SEG_LONGS = 4
+STAGE_NAMES = {0: "idle (never triggered)", 1: "triggered", 8: "quiet", 9: "segment open",
+               10: "frozen"}
+
+XFRQ_FULL_RATE = 0x8000_0000
+CT_MOD = 1 << 32
+
+# A heading line, and a row line, anywhere in a transcript line (the harness prefixes a
+# timestamp and "CogN  "). Rows are attributed to the cog that printed the heading.
+RE_HEAD = re.compile(r"Cog(?P<cog>\d)\s+\*\* (?P<head>.+?):\s*$")
+RE_ROW = re.compile(r"Cog(?P<cog>\d)\s+\$(?P<off>[0-9A-Fa-f]{4}_?[0-9A-Fa-f]{4}):\s*"
+                    r"(?P<bytes>\$[0-9A-Fa-f]{2}(?:[\s,]+\$[0-9A-Fa-f]{2})*)\s*$")
+RE_BYTE = re.compile(r"\$([0-9A-Fa-f]{2})")
+
+
+def render_dump(heading, data, cog=0, prefix="[2026-01-01T00:00:00.000] "):
+    """The transcript lines dbgMemDump() produces for `data`: the heading, then one row per
+    16 bytes, `$oooo_oooo: $hh, $hh, ...` after the debugger's `CogN  ` prefix. The
+    producer's side of the format, so a test can speak it without hardware."""
+    lines = [prefix + "Cog%d  ** %s:" % (cog, heading)]
+    for off in range(0, len(data), 16):
+        row = data[off:off + 16]
+        lines.append(prefix + "Cog%d   $%04X_%04X: %s"
+                     % (cog, off >> 16, off & 0xFFFF, ", ".join("$%02X" % b for b in row)))
+    return lines
+
+
+class RecError(Exception):
+    """The transcript cannot be read as a recorder dump."""
+
+
+class Dump(object):
+    """One dbgMemDump block: bytes by offset, plus the holes where rows never arrived."""
+
+    def __init__(self, heading, cog):
+        self.heading = heading
+        self.cog = cog
+        self.data = bytearray()
+        self.known = bytearray()                # 1 per byte that arrived
+        self.rows = 0
+        self.disorder = []                      # offsets that arrived out of order
+
+    def add_row(self, offset, values):
+        if offset < len(self.data):
+            self.disorder.append(offset)
+            return
+        if offset > len(self.data):
+            pad = offset - len(self.data)
+            self.data.extend(b"\x00" * pad)
+            self.known.extend(b"\x00" * pad)
+        self.data.extend(values)
+        self.known.extend(b"\x01" * len(values))
+        self.rows += 1
+
+    def finish(self, expected_len=None):
+        if expected_len is not None and expected_len > len(self.data):
+            pad = expected_len - len(self.data)
+            self.data.extend(b"\x00" * pad)
+            self.known.extend(b"\x00" * pad)
+
+    def holes(self):
+        """[(offset, length)] of bytes that never arrived."""
+        out = []
+        start = None
+        for i, flag in enumerate(self.known):
+            if not flag and start is None:
+                start = i
+            elif flag and start is not None:
+                out.append((start, i - start))
+                start = None
+        if start is not None:
+            out.append((start, len(self.known) - start))
+        return out
+
+    def all_known(self, lo, hi):
+        return all(self.known[lo:hi])
+
+
+def parse_dumps(lines):
+    """Every dbgMemDump block in a transcript, by heading. A heading seen twice keeps the
+    last; rows from a cog other than the heading's are ignored."""
+    dumps = {}
+    current = None
+    for raw in lines:
+        match = RE_HEAD.search(raw)
+        if match:
+            current = Dump(match.group("head").strip(), match.group("cog"))
+            dumps[current.heading] = current
+            continue
+        if current is None:
+            continue
+        match = RE_ROW.search(raw)
+        if match and match.group("cog") == current.cog:
+            offset = int(match.group("off").replace("_", ""), 16)
+            values = bytes(int(h, 16) for h in RE_BYTE.findall(match.group("bytes")))
+            current.add_row(offset, values)
+    return dumps
+
+
+def longs(blob, offset, count):
+    return list(struct.unpack_from("<%dI" % count, bytes(blob), offset))
+
+
+class Meta(object):
+    """The notes, the control block and the segment table, read out of REC META."""
+
+    def __init__(self, dump):
+        if len(dump.data) < NOTE_LONGS * 4 or not dump.all_known(0, NOTE_LONGS * 4):
+            raise RecError("REC META does not carry its %d note longs" % NOTE_LONGS)
+        self.note = longs(dump.data, 0, NOTE_LONGS)
+        if self.note[NOTE_MAGIC] != REC_MAGIC:
+            raise RecError("REC META's first long is $%08X, not the REC1 magic $%08X"
+                           % (self.note[NOTE_MAGIC], REC_MAGIC))
+        self.base = self.note[NOTE_SELF]
+        ctl_off = self.note[NOTE_CTL] - self.base
+        seg_off = self.note[NOTE_SEGS] - self.base
+        self.seg_max = self.note[NOTE_SEG_MAX]
+        need = seg_off + self.seg_max * SEG_LONGS * 4
+        dump.finish(need)
+        if not dump.all_known(ctl_off, ctl_off + CTL_LONGS * 4):
+            raise RecError("REC META is missing rows of the control block")
+        self.ctl = longs(dump.data, ctl_off, CTL_LONGS)
+        self.seg_off = seg_off
+        self.dump = dump
+        self.ring = self.note[NOTE_RING]
+        self.ring_bytes = self.note[NOTE_RING_BYTES]
+        self.margin = self.note[NOTE_MARGIN]
+        self.quiet = self.note[NOTE_QUIET]
+        self.clkfreq = self.note[NOTE_CLKFREQ] or 350_000_000
+        xfrq = self.note[NOTE_XFRQ] or XFRQ_FULL_RATE
+        self.xfrq = xfrq
+        self.sample_sysclks = XFRQ_FULL_RATE // xfrq if XFRQ_FULL_RATE % xfrq == 0 else 1
+        self.segs_closed = self.ctl[CTL_SEGS]
+
+    def entry(self, index):
+        """Table entry for closed segment `index`, or None if its row never arrived."""
+        off = self.seg_off + (index % self.seg_max) * SEG_LONGS * 4
+        if not self.dump.all_known(off, off + SEG_LONGS * 4):
+            return None
+        return longs(self.dump.data, off, SEG_LONGS)
+
+    def channel_base(self):
+        """The window base the mode word selected: D[22:20] * 8."""
+        return ((self.ctl[CTL_MODE] >> 20) & 7) * 8
+
+    def summary(self):
+        note, ctl = self.note, self.ctl
+        return {
+            "meta_base": "$%05X" % self.base,
+            "ring": "$%05X..$%05X" % (self.ring, self.ring + self.ring_bytes - 1),
+            "ring_bytes": self.ring_bytes,
+            "seg_max": self.seg_max,
+            "segments_closed": self.segs_closed,
+            "frozen": bool(note[NOTE_FROZEN]),
+            "suite_finished": bool(note[NOTE_SUITE_DONE]),
+            "done": ctl[CTL_DONE],
+            "stage": STAGE_NAMES.get(ctl[CTL_STAGE], str(ctl[CTL_STAGE])),
+            "trigger_ct": ctl[CTL_T0],
+            "freeze_ct": ctl[CTL_T1],
+            "stop_ptr": "$%05X" % ctl[CTL_STOPPTR],
+            "stop_ct": ctl[CTL_STOPCT],
+            "clkfreq": self.clkfreq,
+            "sample_sysclks": self.sample_sysclks,
+            "quiet_sysclks": self.quiet,
+            "margin_bytes": self.margin,
+            "hub_bytes": note[NOTE_HUB_BYTES],
+            "anchor_suite_stack": "$%05X" % note[NOTE_ANCHOR_DAT],
+            "anchor_cog0_frame": "$%05X" % note[NOTE_ANCHOR_STK],
+        }
+
+
+class Segment(object):
+    def __init__(self, index, start_ptr, start_ct, last_ptr, last_ct):
+        self.index = index
+        self.start_ptr = start_ptr
+        self.start_ct = start_ct
+        self.last_ptr = last_ptr
+        self.last_ct = last_ct
+        self.abs_start = None
+        self.abs_last = None
+        self.abs_end = None
+        self.valid_from = None
+        self.samples = None
+        self.status = "ok"
+        self.notes = []
+        self.gap_before = None                  # sysclks from the previous segment's last edge
+        self.since_trigger = None               # sysclks from the trigger to this segment
+        self.decoded = None
+        self.decode_error = None
+
+
+def _span(meta, from_ptr, from_ct, to_ptr, to_ct):
+    """Bytes the streamer wrote between two (pointer, CT) readings, wraps included."""
+    size = meta.ring_bytes
+    mod_len = (to_ptr - from_ptr) % size
+    expect = ((to_ct - from_ct) % CT_MOD) // meta.sample_sysclks
+    wraps = max(0, int(round((expect - mod_len) / float(size))))
+    return mod_len + wraps * size
+
+
+def unroll(meta, ring):
+    """The segments still in the ring, oldest first, with their samples cut out."""
+    size = meta.ring_bytes
+    first = max(0, meta.segs_closed - meta.seg_max)
+    segs = []
+    for index in range(first, meta.segs_closed):
+        entry = meta.entry(index)
+        if entry is None:
+            seg = Segment(index, 0, 0, 0, 0)
+            seg.status = "table row lost"
+            segs.append(seg)
+            continue
+        segs.append(Segment(index, *entry))
+    live = [s for s in segs if s.status == "ok"]
+    if not live:
+        return segs, None
+
+    # One absolute axis: abs mod size is the ring offset.
+    prev = None
+    for seg in live:
+        off = (seg.start_ptr - meta.ring) % size
+        if prev is None:
+            seg.abs_start = off
+        else:
+            want = -(-(prev.abs_last + meta.margin) // 64) * 64
+            seg.abs_start = want
+            if want % size != off:
+                # The device derives each start from the previous last edge; a mismatch
+                # means a segment between them is missing from the table.
+                seg.notes.append("start $%05X is not where the previous segment's end puts "
+                                 "it; a segment between them is missing"
+                                 % seg.start_ptr)
+                seg.abs_start = want + ((off - want) % size)
+        seg.abs_last = seg.abs_start + _span(meta, seg.start_ptr, seg.start_ct,
+                                             seg.last_ptr, seg.last_ct)
+        prev = seg
+
+    last = live[-1]
+    stop_ptr, stop_ct = meta.ctl[CTL_STOPPTR], meta.ctl[CTL_STOPCT]
+    frontier = last.abs_start + _span(meta, last.start_ptr, last.start_ct, stop_ptr, stop_ct)
+    floor = frontier + meta.margin - size
+
+    t0 = meta.ctl[CTL_T0]
+    for k, seg in enumerate(live):
+        seg.abs_end = min(seg.abs_last + meta.margin, frontier)
+        if k + 1 < len(live):
+            seg.abs_end = min(seg.abs_end, live[k + 1].abs_start)
+        seg.valid_from = max(seg.abs_start, floor)
+        seg.since_trigger = (seg.start_ct - t0) % CT_MOD
+        if k:
+            seg.gap_before = (seg.start_ct - live[k - 1].last_ct) % CT_MOD
+        if seg.valid_from >= seg.abs_end:
+            seg.status = "overwritten"
+            continue
+        if seg.valid_from > seg.abs_start:
+            seg.notes.append("first %d bytes overwritten by later segments"
+                             % (seg.valid_from - seg.abs_start))
+        lo = seg.valid_from % size
+        n = seg.abs_end - seg.valid_from
+        idx = [(lo + i) % size for i in range(n)]
+        if not all(ring.known[i] for i in idx):
+            seg.status = "ring rows lost"
+            continue
+        seg.samples = bytes(ring.data[i] for i in idx)
+    return segs, frontier
+
+
+def segment_header(meta, seg, layout):
+    """The .cap header for one segment, in the fields cap_decode.py reads."""
+    hp = int(round(meta.clkfreq / 25_000_000 / 2.0)) or 7
+    return {
+        "capver": "1",
+        "capseq": str(seg.index),
+        "chanmap": layout.chanmap_text(),
+        "base": str(layout.base),
+        "chanbase": str(layout.base),
+        "width": "8",
+        "samples": str(len(seg.samples)),
+        "sysclk": str(meta.clkfreq),
+        "hp": str(hp),
+        "xfrq": "%08X" % meta.xfrq,
+        "arm": "BUS_RECORDER",
+        "rec_segment": str(seg.index),
+        "rec_start_ct": str(seg.start_ct),
+        "rec_valid_from_sample": str(seg.valid_from - seg.abs_start),
+        "verified_bytes": str(len(seg.samples)),
+        "verified_crc32": "%08X" % (binascii.crc32(seg.samples) & 0xFFFFFFFF),
+    }
+
+
+def layout_for(meta):
+    base = meta.channel_base()
+    for layout in cap_synth.LAYOUTS.values():
+        if layout.base == base:
+            return layout
+    raise RecError("the mode word selects base P%d, for which no channel map is known" % base)
+
+
+def decode_segments(meta, segs, layout, out_dir=None, stem="rec"):
+    for seg in segs:
+        if seg.samples is None:
+            continue
+        header = segment_header(meta, seg, layout)
+        if out_dir:
+            path = os.path.join(out_dir, "%s.rec.%04d.cap" % (stem, seg.index))
+            with open(path, "wb") as handle:
+                for key in sorted(header):
+                    handle.write(("%s=%s\n" % (key, header[key])).encode("ascii"))
+                handle.write(b"\n")
+                handle.write(seg.samples)
+        capture = cap_decode.Capture("segment %d" % seg.index, header, seg.samples)
+        try:
+            seg.decoded = cap_decode.decode(capture)
+        except cap_decode.DecodeError as exc:
+            seg.decode_error = str(exc)
+
+
+def _us(sysclks, meta):
+    return sysclks * 1e6 / meta.clkfreq
+
+
+def describe_transaction(txn):
+    parts = []
+    cmd = txn.phase("command")
+    if cmd:
+        parts.append("CMD%d arg=$%08X%s" % (txn.command, cmd.detail["arg"],
+                                            "" if cmd.detail["crc7_ok"] else " CRC7-BAD"))
+    rsp = txn.phase("response")
+    if rsp:
+        text = "R1=$%02X" % rsp.detail["r1"]
+        if rsp.detail["extra"]:
+            text += "+" + "".join("%02X" % b for b in rsp.detail["extra"])
+        parts.append(text)
+    for name in ("data-token", "start-token"):
+        tok = txn.phase(name)
+        if tok:
+            parts.append("%s=$%02X" % (name, tok.detail["token"]))
+    err = txn.phase("data-error-token")
+    if err:
+        parts.append("data-error-token=$%02X" % err.detail["token"])
+    pay = txn.phase("payload")
+    if pay:
+        parts.append("payload %d head=%s" % (pay.detail["length"], pay.detail["head_hex"]))
+    crc = txn.phase("data-crc")
+    if crc:
+        parts.append("crc16 %s" % ("ok" if crc.detail["crc_ok"] else "BAD"))
+    resp = txn.phase("data-response")
+    if resp:
+        parts.append("data-response=$%02X %s" % (resp.detail["raw"], resp.detail["meaning"]))
+    busy = txn.phase("busy")
+    if busy:
+        parts.append("busy %d bytes" % busy.detail["whole_busy_bytes"])
+    if not parts:
+        parts.append("no command frame")
+    return ", ".join(parts)
+
+
+def report(meta, segs, dumps, show_bytes=False, stream=None):
+    stream = stream or sys.stdout
+    info = meta.summary()
+    print("recorder  stage=%s done=%s frozen=%s suite_finished=%s"
+          % (info["stage"], info["done"], info["frozen"], info["suite_finished"]),
+          file=stream)
+    print("          ring %s (%d bytes), %d segments closed, table of %d, "
+          "1 sample / %d sysclks, quiet %d sysclks, margin %d bytes"
+          % (info["ring"], info["ring_bytes"], info["segments_closed"], info["seg_max"],
+             info["sample_sysclks"], info["quiet_sysclks"], info["margin_bytes"]),
+          file=stream)
+    print("          trigger->freeze %.3f ms (mod 2^32 sysclks)"
+          % (_us((meta.ctl[CTL_T1] - meta.ctl[CTL_T0]) % CT_MOD, meta) / 1000.0), file=stream)
+    for head in (HEAD_META, HEAD_RING, HEAD_HUB):
+        dump = dumps.get(head)
+        if dump is None:
+            print("  BLOCK %-9s MISSING from the transcript" % head, file=stream)
+            continue
+        holes = dump.holes()
+        print("  block %-9s %7d bytes, %5d rows%s%s"
+              % (head, len(dump.data), dump.rows,
+                 ", HOLES %s" % ", ".join("$%05X+%d" % h for h in holes[:8]) if holes else "",
+                 ", %d rows out of order" % len(dump.disorder) if dump.disorder else ""),
+              file=stream)
+
+    kept = [s for s in segs if s.samples is not None]
+    print("", file=stream)
+    print("segments: %d indexed, %d still in the ring" % (len(segs), len(kept)), file=stream)
+    for seg in segs:
+        if seg.samples is None:
+            print("  #%-5d %s" % (seg.index, seg.status), file=stream)
+            continue
+        gap = "" if seg.gap_before is None else "gap %10.3f us" % _us(seg.gap_before, meta)
+        print("  #%-5d t=%12.3f us  %-17s  %7d samples (%9.3f us)  ring $%05X"
+              % (seg.index, _us(seg.since_trigger, meta), gap, len(seg.samples),
+                 _us(len(seg.samples) * meta.sample_sysclks, meta),
+                 meta.ring + seg.valid_from % meta.ring_bytes), file=stream)
+        for note in seg.notes:
+            print("         note: %s" % note, file=stream)
+        if seg.decode_error:
+            print("         not decoded: %s" % seg.decode_error, file=stream)
+            continue
+        result = seg.decoded
+        for run in result.deselected_runs:
+            print("         deselected clocks: %d" % len(run), file=stream)
+        for txn in result.transactions:
+            print("         CS %s..%s  %s"
+                  % (txn.envelope.cs_fall,
+                     txn.envelope.cs_rise if txn.envelope.cs_rise is not None else "open",
+                     describe_transaction(txn)), file=stream)
+            for failure in txn.failures:
+                print("           PARSE FAILURE: %s" % failure, file=stream)
+            if show_bytes:
+                for item in txn.bytes:
+                    print("           #%-4d MOSI %02X  MISO %02X"
+                          % (item.ordinal, item.mosi, item.miso), file=stream)
+
+
+def as_json(meta, segs):
+    out = {"recorder": meta.summary(), "segments": []}
+    for seg in segs:
+        item = {"index": seg.index, "status": seg.status, "notes": seg.notes,
+                "start_ptr": seg.start_ptr, "start_ct": seg.start_ct,
+                "last_ptr": seg.last_ptr, "last_ct": seg.last_ct,
+                "since_trigger_sysclks": seg.since_trigger,
+                "gap_before_sysclks": seg.gap_before}
+        if seg.samples is not None:
+            item["samples"] = len(seg.samples)
+            if seg.decode_error:
+                item["decode_error"] = seg.decode_error
+            elif seg.decoded is not None:
+                item["transactions"] = [t.as_dict() for t in seg.decoded.transactions]
+        out["segments"].append(item)
+    return out
+
+
+def load(transcript_path):
+    with open(transcript_path, "r", errors="replace") as handle:
+        return parse_dumps(handle.readlines())
+
+
+def build(dumps):
+    """(meta, ring_dump, segments, frontier) from parsed dumps."""
+    if HEAD_META not in dumps:
+        raise RecError("no '** %s:' block in the transcript" % HEAD_META)
+    meta = Meta(dumps[HEAD_META])
+    ring = dumps.get(HEAD_RING)
+    if ring is None:
+        raise RecError("no '** %s:' block in the transcript" % HEAD_RING)
+    ring.finish(meta.ring_bytes)
+    hub = dumps.get(HEAD_HUB)
+    if hub is not None:
+        hub.finish(meta.note[NOTE_HUB_BYTES])
+    segs, frontier = unroll(meta, ring)
+    return meta, ring, segs, frontier
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Rebuild, unroll and decode a BUS_RECORDER dump from a transcript.")
+    parser.add_argument("transcript", help="PNut-Term transcript (tools/logs/*.log)")
+    parser.add_argument("-o", "--out-dir", help="write the blocks and one .cap per segment here")
+    parser.add_argument("--json", action="store_true", help="machine-readable output")
+    parser.add_argument("--bytes", action="store_true", dest="show_bytes",
+                        help="list every decoded byte")
+    args = parser.parse_args(argv)
+
+    dumps = load(args.transcript)
+    try:
+        meta, ring, segs, _ = build(dumps)
+        layout = layout_for(meta)
+    except RecError as exc:
+        print("  REFUSED: %s" % exc, file=sys.stderr)
+        return 2
+
+    stem = os.path.splitext(os.path.basename(args.transcript))[0]
+    if args.out_dir:
+        os.makedirs(args.out_dir, exist_ok=True)
+        for head, name in ((HEAD_META, "meta"), (HEAD_RING, "ring"), (HEAD_HUB, "hub")):
+            if head in dumps:
+                with open(os.path.join(args.out_dir, "%s.%s.bin" % (stem, name)), "wb") as fh:
+                    fh.write(bytes(dumps[head].data))
+    decode_segments(meta, segs, layout, args.out_dir, stem)
+
+    if args.json:
+        print(json.dumps(as_json(meta, segs), indent=2))
+    else:
+        report(meta, segs, dumps, show_bytes=args.show_bytes)
+    if args.out_dir:
+        with open(os.path.join(args.out_dir, "%s.rec.json" % stem), "w") as fh:
+            json.dump(as_json(meta, segs), fh, indent=2)
+    holes = any(d.holes() for d in dumps.values()
+                if d.heading in (HEAD_META, HEAD_RING, HEAD_HUB))
+    return 1 if holes else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
