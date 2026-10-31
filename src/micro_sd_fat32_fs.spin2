@@ -500,7 +500,7 @@ CON ' error codes
   E_IO_ERROR               = -7                                               ' General I/O error during read/write
   E_NO_CARD                = -8                                               ' No card detected in slot (MISO idle during CMD0 probe)
   E_CARD_WEDGED            = -9                                               ' RESERVED, NOT CURRENTLY PRODUCED. Means: card PRESENT but no longer answering; only a power cycle clears it, and any volume on it may be inconsistent. Nothing returns it until presence can be detected soundly
-  E_BAD_PIN_CONFIG         = -9                                               ' SPI pins too far apart (SCK must be within +/-3 of MOSI and MISO)
+  E_BAD_PIN_CONFIG         = -9                                               ' A pin above 63, or SPI pins too far apart (SCK must be within +/-3 of MOSI and MISO)
   E_NOT_SUPPORTED          = -10                                              ' The card was ASKED and would not do it -- it refused the command, or took it and then misbehaved. Distinct from E_BAD_RESPONSE, which means the card answered WRONGLY rather than declined
   E_NOT_MOUNTED            = -20                                              ' Filesystem not mounted
   E_INIT_FAILED            = -21                                              ' RESERVED, NOT CURRENTLY PRODUCED. Meant: card initialization failed, generically. Nothing returns it: initCard() records a SPECIFIC cause in last_init_error (E_NO_CARD, E_BAD_RESPONSE or E_TIMEOUT) and mount()/initCardOnly() return that instead. The specific causes replace it -- see DOCs/Reference/CARD-PRESENCE-DETECTION.md. The code and its meaning stand; do not document it as a possible return
@@ -1829,8 +1829,8 @@ PUB start(_cs, _mosi, _miso, _sck) : workerCogId
     ' configuration into cs/mosi/miso/sck and leave it there. Nothing downstream is
     ' supposed to read those without a successful start, but leaving a refused configuration in
     ' the driver's live pin registers is a state nobody should have to reason about.
-    if pinGeometryBad(_mosi, _miso, _sck)
-      DEBUG[CH_API]("  [start] FAIL: SPI pins too far apart (SCK must be within +/-3 of MOSI and MISO)")
+    if pinGeometryBad(_cs, _mosi, _miso, _sck)
+      DEBUG[CH_API]("  [start] FAIL: SPI pin above 63, or pins too far apart (SCK must be within +/-3 of MOSI and MISO)")
       DEBUG[CH_API]("  [start]   SCK=P", udec_(_sck), " MOSI=P", udec_(_mosi), " (offset=", sdec_(_sck - _mosi), ") MISO=P", udec_(_miso), " (offset=", sdec_(_sck - _miso), ")")
       workerCogId := set_error(E_BAD_PIN_CONFIG)
       return
@@ -1992,8 +1992,8 @@ PUB mount(_cs, _mosi, _miso, _sck) : status
   '
   ' *** THE PINS ARE NEVER DRIVEN BY A REJECTED CALL: start() is the only consumer of these
   ' arguments, and it is not called. Nothing touches the pins named in a rejected call. ***
-  if pinGeometryBad(_mosi, _miso, _sck)
-    DEBUG[CH_API]("  [mount] FAIL: SPI pins too far apart -- SCK=P", udec_(_sck), " MOSI=P", udec_(_mosi), " MISO=P", udec_(_miso))
+  if pinGeometryBad(_cs, _mosi, _miso, _sck)
+    DEBUG[CH_API]("  [mount] FAIL: SPI pin above 63 or pins too far apart -- SCK=P", udec_(_sck), " MOSI=P", udec_(_mosi), " MISO=P", udec_(_miso))
     return set_error(E_BAD_PIN_CONFIG)
 
   if cog_id <> -1 AND pinsDifferFromRunning(_cs, _mosi, _miso, _sck)
@@ -3263,8 +3263,8 @@ PUB initCardOnly(_cs, _mosi, _miso, _sck) : status
   ' Same unconditional pin check as mount(), and for the same reason: these arguments are consumed
   ' only by start(), which runs only while the worker cog is stopped. Without this, every call
   ' after the first would silently discard its pins and answer SUCCESS.
-  if pinGeometryBad(_mosi, _miso, _sck)
-    DEBUG[CH_INIT]("  [initCardOnly] FAIL: SPI pins too far apart -- SCK=P", udec_(_sck), " MOSI=P", udec_(_mosi), " MISO=P", udec_(_miso))
+  if pinGeometryBad(_cs, _mosi, _miso, _sck)
+    DEBUG[CH_INIT]("  [initCardOnly] FAIL: SPI pin above 63 or pins too far apart -- SCK=P", udec_(_sck), " MOSI=P", udec_(_mosi), " MISO=P", udec_(_miso))
     return set_error(E_BAD_PIN_CONFIG)
 
   if cog_id <> -1 AND pinsDifferFromRunning(_cs, _mosi, _miso, _sck)
@@ -13397,19 +13397,24 @@ PRI setPostLoopFail(code)
   if last_cmd25_fail == 0
     last_cmd25_fail := code
 
-PRI pinGeometryBad(_mosi, _miso, _sck) : bBad
+PRI pinGeometryBad(_cs, _mosi, _miso, _sck) : bBad
 ' Is this SPI pin set outside what the smart pin B-input selector can reach?
 '
-' The selector reaches +/-3 pins, so SCK must be within 3 of BOTH MOSI and MISO. Kept apart from
-' start() because start() is reached only when the worker cog is not already running -- a check
-' made only there would be skipped on every mount after the first. See mount().
+' Every pin must be a single pin, 0..63. A larger value is not an error to the pin instructions:
+' bits above the pin number select a GROUP of pins (ADDPINS), so every pinh/pinl/wxpin on it would
+' drive or configure several pins at once, and the streamer's pin field would take the extra bits.
+' The selector reaches +/-3 pins, so SCK must also be within 3 of BOTH MOSI and MISO. Kept apart
+' from start() because start() is reached only when the worker cog is not already running -- a
+' check made only there would be skipped on every mount after the first. See mount().
 '
+' @param _cs - CS pin
 ' @param _mosi - MOSI pin
 ' @param _miso - MISO pin
 ' @param _sck - SCK pin
-' @returns bBad - TRUE if the geometry cannot work
+' @returns bBad - TRUE if the pin set cannot work
 
-  bBad := ABS(_sck - _mosi) > 3 OR ABS(_sck - _miso) > 3
+  bBad := (_cs +> 63) OR (_mosi +> 63) OR (_miso +> 63) OR (_sck +> 63)
+  bBad := bBad OR ABS(_sck - _mosi) > 3 OR ABS(_sck - _miso) > 3
 
 PRI pinsDifferFromRunning(_cs, _mosi, _miso, _sck) : bDiffer
 ' Does this pin set differ from the one the running worker is already driving?

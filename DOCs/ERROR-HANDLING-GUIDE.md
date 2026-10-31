@@ -398,7 +398,7 @@ Codes are grouped in tiers so a range test tells you what kind of problem you ha
 | -6 | `E_CARD_BUSY` | Card busy |
 | -7 | `E_IO_ERROR` | General I/O error during read or write |
 | -8 | `E_NO_CARD` | No card detected in slot |
-| -9 | `E_BAD_PIN_CONFIG` | SPI pins too far apart |
+| -9 | `E_BAD_PIN_CONFIG` | A pin number above 63, or SPI pins too far apart |
 
 ### Filesystem level (-20 … -26)
 
