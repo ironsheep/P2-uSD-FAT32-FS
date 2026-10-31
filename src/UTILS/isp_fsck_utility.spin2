@@ -122,10 +122,11 @@ CON { FAT32 structure constants }
 #pragma exportdef SD_INCLUDE_RAW
 #endif
 
-' Build with -D SD_AUDIT_READ_DIAG -D SD_INCLUDE_DEBUG to report, for the first
-' READ_DIAG_LIMIT failed reads, the byte the card sent where the start token belongs and the
-' R1 of the last command. The driver's getters for both exist only in its debug build, and
-' a shipped program never declares that build itself.
+' Build with -D SD_AUDIT_READ_DIAG -D SD_INCLUDE_DEBUG to report the card's warning flags
+' and CRC state once after init, then, for the first READ_DIAG_LIMIT failed reads, the byte
+' the card sent where the start token belongs, the R1 of the last command and the last
+' CMD13 response. The driver's getters exist only in its debug build, and a shipped program
+' never declares that build itself.
 #ifdef SD_AUDIT_READ_DIAG
 #ifndef SD_INCLUDE_DEBUG
 #error "SD_AUDIT_READ_DIAG needs -D SD_INCLUDE_DEBUG on the same build"
@@ -369,6 +370,9 @@ PRI run() | initStatus, cardSectors
         fifo.putFmt1(@"FATAL: Cannot initialize card -- initCardOnly() returned %d", initStatus)
     else
         cardSectors := sd.cardSizeSectors()
+#ifdef SD_AUDIT_READ_DIAG
+        fifo.putFmt3(@"    init diag: cardWarnings $%x, command CRC on %d, sample hp %d", sd.cardWarnings(), sd.commandCRCChecking(), sd.debugGetCurrentHp())
+#endif
 
         ' One 4-pass engine for both modes; MODE_AUDIT runs it read-only (dryRun).
         runFsck(cardSectors)
@@ -568,14 +572,16 @@ PRI readOrFail(sector, pBuf) : bRead | rdStatus
 PRI reportReadDiag() | dSector, dBufType, dToken, b0, b1, b2, b3, pBuf, r1, op
 ' Report what the driver saw on the read that just failed: the byte that arrived where the
 ' start token belongs ($FE on success, $FF if the card stayed silent; unchanged from the
-' previous read when the command's R1 refused it first) and the R1 of the last command
-' (-1 if none arrived). Only the first READ_DIAG_LIMIT failures are reported, so a run of
-' thousands stays readable.
+' previous read when the command's R1 refused it first), the R1 of the last command
+' (-1 if none arrived), and the last CMD13 response (R1 in the high byte, status in the
+' low), which is what a read whose data arrived intact fails on. Only the first
+' READ_DIAG_LIMIT failures are reported, so a run of thousands stays readable.
 
     if v_readDiagCount++ < READ_DIAG_LIMIT
         sd.debugGetReadSectorDiag(@dSector, @dBufType, @dToken, @b0, @b1, @b2, @b3, @pBuf)
         r1, op := sd.getCmdLastR1()
         fifo.putFmt3(@"    read diag: token $%x, last R1 $%x (CMD%d)", dToken, r1, op)
+        fifo.putFmt1(@"    read diag: last CMD13 $%x", sd.getLastCMD13())
 #endif
 
 
