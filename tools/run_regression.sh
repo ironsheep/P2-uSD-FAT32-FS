@@ -469,7 +469,9 @@ _identify_card() {
     return 0
 }
 
-# Run the read-only FAT32 audit. Sets AUDIT_PASS / AUDIT_FAIL / AUDIT_LOG.
+# Run the read-only FAT32 audit. Sets AUDIT_PASS / AUDIT_FAIL / AUDIT_LOG, and AUDIT_OUTCOME:
+# empty when the audit produced a summary, else what went wrong instead ("did not run",
+# "incomplete", "unparseable"). The counts mean something only when AUDIT_OUTCOME is empty.
 # Returns non-zero if the audit reported failures or did not complete.
 _run_audit() {   # _run_audit <label>
     local why="$1"
@@ -477,6 +479,8 @@ _run_audit() {   # _run_audit <label>
     AUDIT_PASS=0
     AUDIT_FAIL=0
     AUDIT_LOG=""
+    AUDIT_OUTCOME=""
+    AUDIT_ERRORS=""; AUDIT_REPAIRS=""; AUDIT_WARNINGS=""
 
     printf "  ${CYAN}[audit]${NC}     %-36s " "$why"
     start=$(date +%s)
@@ -491,6 +495,7 @@ _run_audit() {   # _run_audit <label>
     AUDIT_LOG=$(_latest_log "$AUDIT_VEHICLE_BASE")
     if [[ $exit_code -ne 0 || -z "$AUDIT_LOG" ]]; then
         printf "${RED}DID NOT RUN${NC} [%3ds]\n" "$elapsed"
+        AUDIT_OUTCOME="did not run (run_test.sh exit $exit_code)"
         return 1
     fi
 
@@ -500,6 +505,7 @@ _run_audit() {   # _run_audit <label>
     # "AUDIT COMPLETE". Accept either so archived logs still parse.
     if ! echo "$clean" | grep -qaE "AUDIT COMPLETE|FSCK COMPLETE"; then
         printf "${RED}INCOMPLETE${NC} [%3ds]\n" "$elapsed"
+        AUDIT_OUTCOME="incomplete"
         return 1
     fi
 
@@ -536,6 +542,7 @@ _run_audit() {   # _run_audit <label>
     if ! [[ "$AUDIT_PASS" =~ ^[0-9]+$ && "$AUDIT_FAIL" =~ ^[0-9]+$ ]]; then
         printf "${RED}UNPARSEABLE${NC} [%3ds]\n" "$elapsed"
         AUDIT_PASS=0; AUDIT_FAIL=0
+        AUDIT_OUTCOME="unparseable"
         return 1
     fi
     [[ "$AUDIT_ERRORS" =~ ^[0-9]+$ ]] || AUDIT_ERRORS=0
@@ -1602,7 +1609,11 @@ for i in "${!SUITES[@]}"; do
     if [[ "$AUDIT_EACH" == true && "$SUITE_STATE" != "infra" ]]; then
         if ! _run_audit "after $BASENAME (read-only)"; then
             SUITE_STATE="fail"
-            AUDIT_REASON="card audit: ${AUDIT_ERRORS:-?} errors, ${AUDIT_REPAIRS:-?} repairs needed, ${AUDIT_WARNINGS:-?} warnings, header ${AUDIT_FAIL:-?} fail; ${AUDIT_LOG:-no log}"
+            if [[ -n "$AUDIT_OUTCOME" ]]; then
+                AUDIT_REASON="card audit ${AUDIT_OUTCOME}, no summary; ${AUDIT_LOG:-no log}"
+            else
+                AUDIT_REASON="card audit: ${AUDIT_ERRORS:-?} errors, ${AUDIT_REPAIRS:-?} repairs needed, ${AUDIT_WARNINGS:-?} warnings, header ${AUDIT_FAIL:-?} fail; ${AUDIT_LOG:-no log}"
+            fi
             SUITE_REASON="${SUITE_REASON:+$SUITE_REASON; }$AUDIT_REASON"
             AUDIT_FAILED_SUITES+=("$BASENAME")
         fi
