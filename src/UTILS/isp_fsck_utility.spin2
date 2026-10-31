@@ -122,6 +122,20 @@ CON { FAT32 structure constants }
 #pragma exportdef SD_INCLUDE_RAW
 #endif
 
+' Build with -D SD_AUDIT_READ_DIAG -D SD_INCLUDE_DEBUG to report, for the first
+' READ_DIAG_LIMIT failed reads, the byte the card sent where the start token belongs and the
+' R1 of the last command. The driver's getters for both exist only in its debug build, and
+' a shipped program never declares that build itself.
+#ifdef SD_AUDIT_READ_DIAG
+#ifndef SD_INCLUDE_DEBUG
+#error "SD_AUDIT_READ_DIAG needs -D SD_INCLUDE_DEBUG on the same build"
+#endif
+
+CON { read diagnostics }
+
+  READ_DIAG_LIMIT = 8
+#endif
+
 OBJ
 
   sd   : "micro_sd_fat32_fs"
@@ -170,6 +184,9 @@ VAR
   LONG    windowEnd             ' last cluster+1 in current window (exclusive)
   LONG    currentWindow         ' current window index (0-based)
   LONG    windowCount           ' total windows needed
+#ifdef SD_AUDIT_READ_DIAG
+  LONG    v_readDiagCount       ' failed reads reported so far (see reportReadDiag)
+#endif
 
   ' Cluster bitmap (256KB)
   LONG    bitmapData[BITMAP_LONGS]
@@ -462,6 +479,9 @@ PRI readGeometry() : bGeometryOk | numFats, rdStatus
     rdStatus := sd.readSectorRaw(0, @buf)
     if rdStatus < 0
         fifo.putFmt1(@"  ERROR: MBR (sector 0) read failed, status %d", rdStatus)
+#ifdef SD_AUDIT_READ_DIAG
+        reportReadDiag()
+#endif
     elseif WORD[@buf + sd.BOOT_SIG_OFFSET] <> sd.BOOT_SIGNATURE
         fifo.putFmt1(@"  ERROR: Invalid MBR signature (got $%x, expected $AA55)", WORD[@buf + sd.BOOT_SIG_OFFSET])
     elseif LONG[@buf + MBR_PART_LBA_START] == 0
@@ -473,6 +493,9 @@ PRI readGeometry() : bGeometryOk | numFats, rdStatus
         rdStatus := sd.readSectorRaw(partitionStart, @buf)
         if rdStatus < 0
             fifo.putFmt1(@"  ERROR: VBR read failed, status %d", rdStatus)
+#ifdef SD_AUDIT_READ_DIAG
+            reportReadDiag()
+#endif
         elseif WORD[@buf + sd.BOOT_SIG_OFFSET] <> sd.BOOT_SIGNATURE
             fifo.putFmt1(@"  ERROR: Invalid VBR signature (got $%x)", WORD[@buf + sd.BOOT_SIG_OFFSET])
         else
@@ -533,9 +556,27 @@ PRI readOrFail(sector, pBuf) : bRead | rdStatus
     rdStatus := sd.readSectorRaw(sector, pBuf)
     if rdStatus < 0
         fifo.putFmt2(@"  ERROR: Could not read sector %d (status %d) -- contents unknown", sector, rdStatus)
+#ifdef SD_AUDIT_READ_DIAG
+        reportReadDiag()
+#endif
         v_errorCount++
         return false
     return true
+
+#ifdef SD_AUDIT_READ_DIAG
+
+PRI reportReadDiag() | dSector, dBufType, dToken, b0, b1, b2, b3, pBuf, r1, op
+' Report what the driver saw on the read that just failed: the byte that arrived where the
+' start token belongs ($FE on success, $FF if the card stayed silent; unchanged from the
+' previous read when the command's R1 refused it first) and the R1 of the last command
+' (-1 if none arrived). Only the first READ_DIAG_LIMIT failures are reported, so a run of
+' thousands stays readable.
+
+    if v_readDiagCount++ < READ_DIAG_LIMIT
+        sd.debugGetReadSectorDiag(@dSector, @dBufType, @dToken, @b0, @b1, @b2, @b3, @pBuf)
+        r1, op := sd.getCmdLastR1()
+        fifo.putFmt3(@"    read diag: token $%x, last R1 $%x (CMD%d)", dToken, r1, op)
+#endif
 
 
 PRI doRepairWrite(sector, pBuf) : bWritten | wrStatus

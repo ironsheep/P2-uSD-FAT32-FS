@@ -2,9 +2,11 @@
 #
 # compile_one.sh - Scoped compile gate: build only what one changed path can reach
 #
-# Usage: ./compile_one.sh <path>
+# Usage: ./compile_one.sh [-D <sym>]... <path>
 #
 #   <path>  ONE path, relative to tools/ or to the repo root, or absolute.
+#   -D      Passed through to pnut-ts for every program built (repeatable), as run_test.sh
+#           passes it, so a build arm can be compiled here before it reaches the bench.
 #
 # WHAT IT IS FOR
 #   The full compile gate (./run_regression.sh --compile-only) rebuilds every suite,
@@ -82,9 +84,21 @@ fi
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 CACHE_DIR="$PROJECT_ROOT/.pnut-cache"
 
+DEFINE_FLAGS=""
+while [[ "${1-}" == "-D" ]]; do
+    if [[ -z "${2-}" || "$2" == -* ]]; then
+        echo "Usage: $0 [-D <sym>]... <path>"
+        exit 4
+    fi
+    DEFINE_FLAGS+=" -D $2"
+    shift 2
+done
+
 if [[ $# -ne 1 || "$1" == -* ]]; then
-    echo "Usage: $0 <path>"
+    echo "Usage: $0 [-D <sym>]... <path>"
     echo "  <path> is ONE file, relative to tools/ or the repo root, or absolute."
+    echo "  -D <sym> is passed through to pnut-ts for every program built (repeatable), as"
+    echo "  run_test.sh does, so a build arm can be compiled before it reaches the bench."
     exit 4
 fi
 
@@ -173,7 +187,7 @@ _compile() {
     local out
     out="$(mktemp)"
     rm -f "$dir/$base.bin"
-    if (cd "$dir" && pnut-ts $flags "$base.spin2") >"$out" 2>&1 && [[ -f "$dir/$base.bin" ]]; then
+    if (cd "$dir" && pnut-ts $flags $DEFINE_FLAGS "$base.spin2") >"$out" 2>&1 && [[ -f "$dir/$base.bin" ]]; then
         local size
         size=$(wc -c < "$dir/$base.bin" | tr -d ' ')
         echo -e "  ${GREEN}OK${NC}: $rel (${size} bytes)"
