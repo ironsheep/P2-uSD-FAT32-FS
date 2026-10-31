@@ -436,8 +436,9 @@ pnut-term-ts -r SD_FAT32_fsck.bin
 ### A Checker That Cannot Read the Media Never Reports CLEAN
 
 Every sector read in the scan engine is checked. A failed read is reported as
-`ERROR: Could not read sector N -- contents unknown` and counted, which is what keeps the
-run off the CLEAN verdict — that verdict is computed from the error count.
+`ERROR: Could not read sector N (status S) -- contents unknown`, where S is the error code
+the driver returned, and counted, which is what keeps the run off the CLEAN verdict — that
+verdict is computed from the error count.
 
 This matters more here than anywhere else in the codebase. An unchecked read leaves the
 *previous* sector's contents in the buffer, and the caller then validates those stale
