@@ -79,7 +79,7 @@
 '   *** SD_INCLUDE_ALL DOES NOT IMPLY SD_INCLUDE_TEST_HOOKS, because implying it
 '   would ship the unshippable. ***
 '   TEST_HOOKS carries fault injection AND the destructive card operations
-'   (debugZeroRootSector, debugEraseBlock). Programs under src/UTILS and
+'   (debugZeroRootSector, debugEraseBlock, debugFreeLostCluster). Programs under src/UTILS and
 '   src/DEMO declare ALL -- so if ALL defined it, the flag a shipped utility
 '   naturally reaches for would compile in the one tier documented as never
 '   shippable. ALL cannot both mean "everything" and be safe for a product. This is
@@ -90,9 +90,9 @@
 '   build is a legitimate production-diagnostic build that a user may ship enabled;
 '   the injection hooks include methods that corrupt a write on purpose and have no
 '   place in a shipped product. Only a program that exports it by name turns them on. The same flag
-'   carries the destructive card operations -- debugZeroRootSector() and
-'   debugEraseBlock() -- which do not fail an operation, they SUCCEED and take the
-'   card's contents with them. Same objection, larger blast radius, same flag.
+'   carries the destructive card operations -- debugZeroRootSector(),
+'   debugEraseBlock() and debugFreeLostCluster() -- which do not fail an operation,
+'   they SUCCEED and take the card's contents with them. Same objection, larger blast radius, same flag.
 '
 '   OBJ
 '       sd : "micro_sd_fat32_fs"
@@ -421,6 +421,7 @@ CON ' command codes for worker cog
   CMD_TEST_INVAL_CACHES    = 51                                               ' TEST: Drop all three sector-cache tags (no I/O)
   CMD_DEBUG_ZERO_ROOT_SEC  = 26                                               ' TEST: Zero the FIRST root-directory sector only (leaks chains)
   CMD_DEBUG_ERASE_BLOCK    = 42                                               ' TEST: Erase one erase-block region: param0=start_sector
+  CMD_DEBUG_FREE_LOST_CLUS = 53                                               ' TEST: Free one lost cluster in FAT1 and FAT2 and count it: param0=cluster
 #endif
 
   CMD_SET_CMD_CRC          = 52                                               ' Send CMD59 (CRC_ON_OFF): param0=1 turns the card's CRC checking on (command CRC-7 AND write-data CRC-16), 0 turns it off
@@ -5493,7 +5494,9 @@ PUB setTestForceCyclicChain(enabled)
 '' The cycle stays entirely in the cached FAT sector: the substituted cluster
 '' never changes, so the sector-boundary write inside the loop never triggers
 '' and the final "always write" block is skipped because status is E_BAD_CHAIN,
-'' not SUCCESS -- no corrupted FAT sector is ever committed to the card.
+'' not SUCCESS -- no corrupted FAT sector is ever committed to the card. The
+'' cached sector is dropped and the free count is left as it was, so the
+'' cluster the walk was looping on stays allocated, as a lost cluster.
 ''
 '' @param enabled - Non-zero arms (every cluster visited becomes a self-loop), zero disarms
 
@@ -5784,7 +5787,7 @@ PUB displayFAT(cluster) | fat_sector, local_buf[128]
 
 CON ' ---- Destructive card operations [SD_INCLUDE_TEST_HOOKS] ----
 
-' These two methods do not observe and do not merely alter: they DESTROY card
+' These three methods do not observe and do not merely alter: they DESTROY card
 ' contents on request, and they succeed doing it. That is the same objection the
 ' fault-injection hooks answer to -- a shipped product has no business being able
 ' to ask for it -- with a strictly larger blast radius, so they sit on the same
@@ -5851,6 +5854,37 @@ PUB debugEraseBlock(start_sector) : status
 '' @returns status - 0 on success, negative error code on timeout/IO error
 
   status := send_command(CMD_DEBUG_ERASE_BLOCK, start_sector, 0, 0, 0)
+
+PUB debugFreeLostCluster(cluster) : status
+'' DESTRUCTIVE [SD_INCLUDE_TEST_HOOKS]: Return one LOST cluster to the free pool:
+'' zero its cell in FAT1 and in FAT2, and count it free.
+''
+'' A lost cluster is allocated in the FAT while no directory entry's chain reaches
+'' it. The driver leaves one behind on purpose when a failure stops it part-way: a
+'' delete whose chain walk is refused after the entry was already marked deleted, an
+'' allocation whose later write failed, a new directory whose ./.. write failed. A
+'' leak costs space where the alternative costs data (see allocateCluster() and
+'' do_delete()). A test that provokes one of those failures asserts the leak and
+'' then puts the card back with this call.
+''
+'' *** NOTHING HERE CHECKS THAT THE CLUSTER IS LOST. *** Only the caller knows that,
+'' from having watched the failure that orphaned it. Freeing a cluster that a live
+'' chain still reaches hands that file's data to the next allocation. That is why
+'' this sits with the destructive card operations, behind SD_INCLUDE_TEST_HOOKS.
+''
+'' The cell is read from the card, not from the FAT cache, and it must read
+'' allocated: a cell that already reads free is refused, so it is never counted
+'' twice. The free count moves when the FAT1 write lands, the rule freeClusterChain()
+'' follows. A FAT2 failure after that is returned with FAT1 already free. The
+'' next-free hint does not move.
+''
+'' @param cluster - The lost cluster to free
+'' @returns status - SUCCESS when both FAT copies hold the cell free, E_NOT_MOUNTED
+''                   without a mounted filesystem, E_INVALID_PARAM when the cluster
+''                   lies outside this FAT or its cell already reads free, else the
+''                   failing read's or write's own code
+
+  status := send_command(CMD_DEBUG_FREE_LOST_CLUS, cluster, 0, 0, 0)
 
 #endif                                                  ' SD_INCLUDE_TEST_HOOKS (destructive card operations)
 
@@ -6041,6 +6075,10 @@ PRI fs_worker() | cur_cmd, wr_status
       CMD_DEBUG_ERASE_BLOCK:
         ' TEST: Erase one erase-block-sized region starting at param0
         pb_status := do_erase_block(pb_param0)
+
+      CMD_DEBUG_FREE_LOST_CLUS:
+        ' TEST: see debugFreeLostCluster() for the contract
+        pb_status := do_free_lost_cluster(pb_param0)
 #endif
 
       CMD_READ_SECTOR_RAW:
@@ -9275,8 +9313,10 @@ PRI allocateCluster(cluster) : clstrNum | fat_idx, buf_idx, high_bits, start_fat
 ' in use and owned by no file, recoverable by fsck. The alternative, handing the
 ' number back after a partial write, is a cross-link: the same cluster given to a
 ' second file later, both reported as successful writes, and unrecoverable. A leak
-' costs space; a cross-link costs data. Free-count and next-free bookkeeping are
-' therefore applied only when all required writes landed.
+' costs space; a cross-link costs data. The free count follows the card: it drops when
+' the new cell's FAT1 write lands, because from then on FAT1 holds the cluster in use
+' whether or not the rest lands (freeClusterChain() follows the same rule). The
+' next-free hint moves only when all required writes landed.
 '
 ' @param cluster - Previous cluster to link (0 for new chain)
 ' @returns clstrNum - Cluster number on success, E_DISK_FULL when the whole FAT has been
@@ -9361,6 +9401,8 @@ PRI allocateCluster(cluster) : clstrNum | fat_idx, buf_idx, high_bits, start_fat
           DEBUG[CH_SECTOR]("  [allocateCluster] FAT1 write FAILED for cluster ", udec_(clstrNum))
           clstrNum := wr_status                                                   '   nothing landed: the card still shows this
           quit                                                                   '   cluster free, so it must NOT be handed out
+        if fsi_free_count <> $FFFF_FFFF                                          '  FAT1 holds the cluster in use now: count it
+          fsi_free_count--                                                       '   (incremental, avoids a FAT scan on unmount)
         if (wr_status := writeSector(fat2_sec + clstrNum >> 7, BUF_FAT)) < 0                      '  write FAT2 sector (MIRROR)
           DEBUG[CH_SECTOR]("  [allocateCluster] FAT2 mirror write FAILED for cluster ", udec_(clstrNum))
           clstrNum := wr_status                                                   '   see HALF-WRITTEN STATE above: cluster leaks
@@ -9379,9 +9421,7 @@ PRI allocateCluster(cluster) : clstrNum | fat_idx, buf_idx, high_bits, start_fat
             elseif (wr_status := writeSector(fat2_sec + cluster >> 7, BUF_FAT)) < 0             '  write FAT2 sector (MIRROR)
               DEBUG[CH_SECTOR]("  [allocateCluster] chain-link FAT2 mirror write FAILED")
               clstrNum := wr_status
-        if clstrNum >= 0                                                           '  bookkeeping only when the allocation truly landed
-          if fsi_free_count <> $FFFF_FFFF                                        '   track free count incrementally
-            fsi_free_count--                                                     '   (avoids slow FAT scan on unmount)
+        if clstrNum >= 0                                                           '  the hint moves only when the allocation truly landed
           fsi_nxt_free := clstrNum + 1                                             '   update next-free hint
         quit
       fat_idx += 4                                                               '  advance index to next cluster cell
@@ -9578,18 +9618,40 @@ PRI countFreeClusters() : count | fat_idx, entry
     fat_idx += 4
   fat_sec_in_buf := -1                                                          '  invalidate FAT buffer
 
-PRI freeClusterChain(first_cluster) : status | clus, next_clus, last_clus, fat_sector, loop_count, wr_status
+PRI freeClusterChain(first_cluster) : status | clus, next_clus, last_clus, fat_sector, loop_count, wr_status, p_cell, unwritten
 ' Walk a FAT chain and mark every cluster as free (zero entry).
 ' Writes both FAT1 and FAT2 (mirror) at sector boundaries and at end.
 ' Used by do_delete() and compactFile().
 '
+' *** THE FREE COUNT MOVES WITH THE CARD, NOT WITH THE CACHE. *** Cells are zeroed in
+' fat_buf and reach the card one FAT sector at a time, so at any moment the buffer can
+' hold zeroes the card has never seen. `unwritten` counts only the cells in the sector now
+' in fat_buf that changed from allocated to free -- a cell that already reads free is
+' not counted again -- and it joins fsi_free_count only when that sector's FAT1 write
+' has landed. A walk that stops early (a link below ROOT_CLUSTER, the loop cap, a FAT
+' read or write failure) drops `unwritten` and invalidates the FAT cache, so the
+' half-zeroed buffer is neither written out by the next FAT operation nor served to a
+' later readFat() as if it were the card's contents. What such a stop leaves on the card
+' is the part of the chain not yet written: allocated cells that no directory entry
+' reaches, because do_delete() marks the entry deleted first. fsck reports those as lost
+' clusters, and the free count, which never counted them, agrees with the FAT.
+'
+' *** FAT1 LANDS, FAT2 FAILS: THE SECTOR'S CELLS COUNT AS FREED. *** FAT1 is the copy
+' this driver reads for every allocation and chain walk, so after that write the
+' allocator will hand those clusters out; a count that left them out would describe
+' FAT2 instead. The FAT2 write's own code is returned, the walk stops there, and the
+' mirror is left disagreeing with FAT1 until fsck re-copies it.
+'
 ' @param first_cluster - First cluster of the chain to free
 ' @returns status - SUCCESS, or E_BAD_CHAIN on a link below ROOT_CLUSTER or the loop cap, or a card-level code on a FAT read/write failure
+' @local p_cell - Address in fat_buf of the cell being freed
+' @local unwritten - Cells freed in fat_buf since its sector was last written to FAT1
 
   status := SUCCESS
   clus := first_cluster
   last_clus := first_cluster
   loop_count := 0
+  unwritten := 0
   if clus >= ROOT_CLUSTER
     repeat
       next_clus := LONG[readFat(clus)] & FAT32_ENTRY_MASK                       '  top 4 bits reserved -- 28-bit cluster number
@@ -9625,9 +9687,10 @@ PRI freeClusterChain(first_cluster) : status | clus, next_clus, last_clus, fat_s
         DEBUG[CH_FILE]("  [freeClusterChain] REFUSING link below ROOT_CLUSTER: ", udec_(next_clus))
         status := E_BAD_CHAIN
         quit
-      LONG[@fat_buf + ((clus << 2) & SECTOR_OFFSET_MASK)] := 0                  '  zero the FAT entry
-      if fsi_free_count <> $FFFF_FFFF                                           '  track free count incrementally
-        fsi_free_count++
+      p_cell := @fat_buf + ((clus << 2) & SECTOR_OFFSET_MASK)
+      if (LONG[p_cell] & FAT32_ENTRY_MASK) <> 0                                 '  counted only if it was allocated: freeing
+        unwritten++                                                             '   a cell that is already free changes nothing
+      LONG[p_cell] := 0                                                         '  zero the FAT entry
       last_clus := clus
       if (next_clus >> 7) - (clus >> 7) <> 0                                    '  different FAT sector? (explicit precedence)
         fat_sector := clus >> 7
@@ -9644,6 +9707,9 @@ PRI freeClusterChain(first_cluster) : status | clus, next_clus, last_clus, fat_s
           DEBUG[CH_FILE]("  [freeClusterChain] FAT1 write FAILED at sector ", udec_(fat_sector))
           status := wr_status
           quit
+        if fsi_free_count <> $FFFF_FFFF                                         '  FAT1 holds these cells free now:
+          fsi_free_count += unwritten                                           '   count them (see header)
+        unwritten := 0
         if (wr_status := writeSector(fat_sector + fat2_sec, BUF_FAT)) < 0
           DEBUG[CH_FILE]("  [freeClusterChain] FAT2 write FAILED at sector ", udec_(fat_sector))
           status := wr_status
@@ -9681,9 +9747,17 @@ PRI freeClusterChain(first_cluster) : status | clus, next_clus, last_clus, fat_s
       if (wr_status := writeSector(fat_sector + fat_sec, BUF_FAT)) < 0
         DEBUG[CH_FILE]("  [freeClusterChain] final FAT1 write FAILED at sector ", udec_(fat_sector))
         status := wr_status
-      elseif (wr_status := writeSector(fat_sector + fat2_sec, BUF_FAT)) < 0
-        DEBUG[CH_FILE]("  [freeClusterChain] final FAT2 write FAILED at sector ", udec_(fat_sector))
-        status := wr_status
+      else
+        if fsi_free_count <> $FFFF_FFFF                                         '  FAT1 holds these cells free now
+          fsi_free_count += unwritten
+        if (wr_status := writeSector(fat_sector + fat2_sec, BUF_FAT)) < 0
+          DEBUG[CH_FILE]("  [freeClusterChain] final FAT2 write FAILED at sector ", udec_(fat_sector))
+          status := wr_status
+    ' A stopped walk can leave fat_buf holding zeroes that never reached the card, still
+    ' tagged as that sector when no write was attempted on it. Drop the tag so the next
+    ' FAT access re-reads the card. Any `unwritten` count is dropped with it.
+    if status <> SUCCESS
+      fat_sec_in_buf := -1
 
 #ifdef SD_INCLUDE_DEFRAG
 
@@ -10044,16 +10118,23 @@ PRI findContiguousRun(cluster_count) : first_cluster | fat_idx, entry, run_start
     first_cluster := E_NO_CONTIGUOUS_SPACE                                      '  no run found
   fat_sec_in_buf := -1
 
-PRI allocateContiguousChain(first_cluster, count) : status | clus, fat_idx, buf_idx, high_bits, prev_fat_sector, wr_status, rd_status
+PRI allocateContiguousChain(first_cluster, count) : status | clus, fat_idx, buf_idx, high_bits, prev_fat_sector, wr_status, rd_status, unwritten
 ' Mark N consecutive clusters as a linked sequential chain in the FAT.
 ' Writes both FAT1 and FAT2 (mirror). Preserves high 4 reserved bits.
+'
+' The free count follows the card, as in allocateCluster(): the clusters marked in a FAT
+' sector are counted in use when that sector's FAT1 write lands, so a run that stops
+' part-way leaves the count agreeing with FAT1. The next-free hint moves only when
+' the whole chain landed.
 '
 ' @param first_cluster - First cluster of the contiguous run
 ' @param count - Number of clusters to link
 ' @returns status - SUCCESS, or the failing read's or write's own card-level code
+' @local unwritten - Clusters marked in fat_buf since its sector was last written to FAT1
 
   status := SUCCESS
   prev_fat_sector := -1
+  unwritten := 0
   repeat clus from first_cluster TO first_cluster + count - 1
     fat_idx := clus << 2
     buf_idx := fat_idx & SECTOR_OFFSET_MASK
@@ -10064,6 +10145,9 @@ PRI allocateContiguousChain(first_cluster, count) : status | clus, fat_idx, buf_
           DEBUG[CH_SECTOR]("  [allocateContiguousChain] FAT1 write FAILED at sector ", udec_(prev_fat_sector))
           status := wr_status
           quit
+        if fsi_free_count <> $FFFF_FFFF                                         '  FAT1 holds these clusters in use now
+          fsi_free_count -= unwritten
+        unwritten := 0
         if (wr_status := writeSector(fat2_sec + prev_fat_sector, BUF_FAT)) < 0
           DEBUG[CH_SECTOR]("  [allocateContiguousChain] FAT2 write FAILED at sector ", udec_(prev_fat_sector))
           status := wr_status
@@ -10079,18 +10163,19 @@ PRI allocateContiguousChain(first_cluster, count) : status | clus, fat_idx, buf_
       LONG[@fat_buf + buf_idx] := high_bits | ((clus + 1) & FAT32_ENTRY_MASK)   '  link to next cluster
     else
       LONG[@fat_buf + buf_idx] := high_bits | FAT32_EOC_MARK                    '  end of chain
+    unwritten++
   ' Write final FAT sector
   if prev_fat_sector >= 0 AND status == SUCCESS
     if (wr_status := writeSector(fat_sec + prev_fat_sector, BUF_FAT)) < 0
       DEBUG[CH_SECTOR]("  [allocateContiguousChain] final FAT1 write FAILED at sector ", udec_(prev_fat_sector))
       status := wr_status
-    elseif (wr_status := writeSector(fat2_sec + prev_fat_sector, BUF_FAT)) < 0
-      DEBUG[CH_SECTOR]("  [allocateContiguousChain] final FAT2 write FAILED at sector ", udec_(prev_fat_sector))
-      status := wr_status
-  ' Update free cluster tracking
+    else
+      if fsi_free_count <> $FFFF_FFFF                                           '  FAT1 holds these clusters in use now
+        fsi_free_count -= unwritten
+      if (wr_status := writeSector(fat2_sec + prev_fat_sector, BUF_FAT)) < 0
+        DEBUG[CH_SECTOR]("  [allocateContiguousChain] final FAT2 write FAILED at sector ", udec_(prev_fat_sector))
+        status := wr_status
   if status == SUCCESS
-    if fsi_free_count <> $FFFF_FFFF
-      fsi_free_count -= count
     fsi_nxt_free := first_cluster + count                                       '  update next-free hint
 
 PRI copyClusterData(src_cluster, dst_cluster) : status | idx, wr_status, rd_status
@@ -15199,6 +15284,34 @@ PRI do_erase_block(start_sector) : status | resp, end_sector, timeout, failed_cm
   ' makes which-command/which-failure unambiguous.
   if failed_msg_ptr <> 0
     DEBUG[CH_SECTOR]("  [do_erase_block] CMD", udec_(failed_cmd), " ", zstr_(failed_msg_ptr), " R1=", uhex_byte_(failed_r1))
+
+PRI do_free_lost_cluster(cluster) : status | fat_sector, p_cell, wr_status, rd_status
+' Worker-side handler for CMD_DEBUG_FREE_LOST_CLUS: zero one allocated cell in both
+' FAT copies and count it free. The contract, and why nothing checks that the
+' cluster is really lost, is at debugFreeLostCluster().
+'
+' @param cluster - The lost cluster to free
+' @returns status - SUCCESS, E_NOT_MOUNTED, E_INVALID_PARAM, or the failing read's or write's own code
+' @local fat_sector - The cluster's sector within a FAT copy
+' @local p_cell - Address of the cluster's cell in fat_buf
+
+  if driver_mode <> MODE_FILESYSTEM
+    return E_NOT_MOUNTED
+  if cluster < ROOT_CLUSTER OR cluster +>= sec_per_fat << 7
+    return E_INVALID_PARAM
+  fat_sector := cluster >> 7
+  fat_sec_in_buf := -1                                  '  read the card, not the cache
+  if (rd_status := readSector(fat_sec + fat_sector, BUF_FAT)) < 0
+    return rd_status
+  p_cell := @fat_buf + ((cluster << 2) & SECTOR_OFFSET_MASK)
+  if (LONG[p_cell] & FAT32_ENTRY_MASK) == 0
+    return E_INVALID_PARAM                              '  already free: nothing to return, nothing to count
+  LONG[p_cell] := 0
+  if (wr_status := writeSector(fat_sec + fat_sector, BUF_FAT)) < 0
+    return wr_status
+  if fsi_free_count <> $FFFF_FFFF                       '  FAT1 holds the cell free now: count it
+    fsi_free_count++
+  status := writeSector(fat2_sec + fat_sector, BUF_FAT)
 
 #endif                                                  ' SD_INCLUDE_TEST_HOOKS (destructive card operations)
 

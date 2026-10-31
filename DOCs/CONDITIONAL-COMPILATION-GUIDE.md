@@ -26,7 +26,7 @@ Feature flags are declared in your **top-level application file** (the file that
 | `SD_INCLUDE_HEALTH` | Card- and transfer-health readings a SHIPPED program may report: CRC match/mismatch/retry counts, the command-CRC probe verdict, last-command diagnostics, busy timings — **observation only, and shippable** | Utility | ~2 KB |
 | `SD_INCLUDE_DEBUG` | Debug/diagnostic methods and CRC error getters — **observation only**. Implies `SD_INCLUDE_HEALTH` | Diagnostic | ~8 KB |
 | `SD_INCLUDE_INSTRUMENT` | Characterization knobs: sample edge, streamer phase, busy limits, CMD13 policy, speed ceiling — **these change what the driver does** | Diagnostic | ~0.6 KB |
-| `SD_INCLUDE_TEST_HOOKS` | Fault injection (make a named sector's read or write fail on purpose) **and the destructive card operations**: `debugZeroRootSector()`, `debugEraseBlock()` | Test | ~1 KB |
+| `SD_INCLUDE_TEST_HOOKS` | Fault injection (make a named sector's read or write fail on purpose) **and the destructive card operations**: `debugZeroRootSector()`, `debugEraseBlock()`, `debugFreeLostCluster()` | Test | ~1 KB |
 | `SD_INCLUDE_STACK_CHECK` | Worker cog stack depth measurement: a sentinel fill per `start()` and an end-mark check by the worker before each command. Adds `workerStackState()` and `workerStackEndMark()` | Diagnostic | ~1 KB |
 | `SD_INCLUDE_STACK_REPORT` | Measurement-build flag, normally given as a compile-line define (`-D SD_INCLUDE_STACK_REPORT`). Implies `SD_INCLUDE_STACK_CHECK` and enlarges the worker stack | Diagnostic | — |
 | `SD_INCLUDE_ALL` | Convenience: enables exactly eight flags — `ASYNC`, `DEFRAG`, `RAW`, `REGISTERS`, `SPEED`, `DEBUG`, `HEALTH` and `INSTRUMENT` — and nothing else | All | ~16 KB |
@@ -37,7 +37,7 @@ Feature flags are declared in your **top-level application file** (the file that
 
 `SD_INCLUDE_TEST_HOOKS` is deliberately **not** enabled by `SD_INCLUDE_DEBUG` or by `SD_INCLUDE_ALL`. A debug build is a legitimate thing to ship -- diagnostic getters are how you get field data back from a card that misbehaves in the wild. The test hooks are not: they include methods whose whole purpose is to corrupt the next write, and a shipped product has no business being able to do that on request. Keeping them on their own flag means turning on field diagnostics never turns on fault injection.
 
-The same flag carries the two **destructive card operations**, `debugZeroRootSector()` and `debugEraseBlock()`. They do not make an operation fail -- they *succeed*, and take the card's contents with them. The objection is word-for-word the one above, with a strictly larger blast radius, so they answer to the same flag. They were behind `SD_INCLUDE_DEBUG` until v1.8.0; a program that calls either needs `#pragma exportdef SD_INCLUDE_TEST_HOOKS`, even if it also exports `SD_INCLUDE_ALL`.
+The same flag carries the three **destructive card operations**, `debugZeroRootSector()`, `debugEraseBlock()` and `debugFreeLostCluster()`. They do not make an operation fail -- they *succeed*, and take the card's contents with them. The objection is word-for-word the one above, with a strictly larger blast radius, so they answer to the same flag. The first two were behind `SD_INCLUDE_DEBUG` until v1.8.0; a program that calls any of the three needs `#pragma exportdef SD_INCLUDE_TEST_HOOKS`, even if it also exports `SD_INCLUDE_ALL`. `debugFreeLostCluster()` zeroes one cluster's cell in both FAT copies and counts it free, so a regression suite can return a cluster its own injected failure left lost; it does not check that the cluster is really lost, which is why it is destructive.
 
 ### Which flag does a method go behind? — the observe / alter / break test
 
@@ -96,10 +96,10 @@ opposite: they **succeed**, and the card's contents are gone. Read literally, th
 cover them, which is why they sat on `SD_INCLUDE_DEBUG` until v1.8.0. But the axis is not really
 *how* the method misbehaves; the shippability column is the axis, and it asks **what a build
 carrying this flag is safe to do**. On that question the two are identical: a shipped product has
-no business being able to ask for either, and the destructive pair is the larger blast radius of
-the two. Minting a fourth symbol needs evidence of a coherent collection to hold — two methods and
-one worker-side helper is not that, and a flag nothing ships is not made safer by being split in
-half. So the third row reads *breaks **or** destroys*, and the flag stays one flag. If a genuine
+no business being able to ask for either, and the destructive operations are the larger blast
+radius of the two. Minting a fourth symbol needs evidence of a coherent collection to hold — three
+methods and their worker-side helpers is not that, and a flag nothing ships is not made safer by
+being split in half. So the third row reads *breaks **or** destroys*, and the flag stays one flag. If a genuine
 collection of destructive operations ever accumulates, that is the evidence, and this paragraph is
 the place the split gets argued.
 
@@ -110,7 +110,7 @@ test wins and the block boundary moves.
 ### ⭐ `SD_INCLUDE_TEST_HOOKS` stands alone — and until v1.8.0 it did not
 
 Every method behind this flag — the twelve fault-injection `setTest*`/`getTest*` methods and the
-two destructive operations — compiles from `SD_INCLUDE_TEST_HOOKS` **by itself**, with no other
+three destructive operations — compiles from `SD_INCLUDE_TEST_HOOKS` **by itself**, with no other
 flag set.
 
 **That was not true before v1.8.0, and the failure is worth recording because nothing could see
@@ -535,7 +535,7 @@ marker text itself rather than by an invented number:
 | `Speed Control [SD_INCLUDE_SPEED] + Card Info` | `SD_INCLUDE_SPEED` | `attemptHighSpeed()`, `checkHighSpeedCapability()`, `setSPISpeed()`, `isHighSpeedActive()` |
 | `Debug / Diagnostics [SD_INCLUDE_DEBUG]` | `SD_INCLUDE_DEBUG` for most; **`SD_INCLUDE_HEALTH`** for the field-health getters inside it | `SD_INCLUDE_DEBUG`: `getCmdR1Diag()`, `getCmdLastR1()`, `debugReadSectorSlow()` (the last sits after the fault-injection block, under its own `SD_INCLUDE_DEBUG` gate). `SD_INCLUDE_HEALTH`: `getWriteDiag()`, `getCommandCRCProbe()` -- so a HEALTH-only build, the tier a product ships, has both |
 | `Fault injection [SD_INCLUDE_TEST_HOOKS]` | `SD_INCLUDE_TEST_HOOKS` | `setTestFailSector()`, `setTestForceReadError()`, `setTestForceWriteError()`, `setTestForceCmdCrcR1()`, `clearTestErrors()` |
-| `Destructive card operations [SD_INCLUDE_TEST_HOOKS]` | `SD_INCLUDE_TEST_HOOKS` | `debugZeroRootSector()`, `debugEraseBlock()` |
+| `Destructive card operations [SD_INCLUDE_TEST_HOOKS]` | `SD_INCLUDE_TEST_HOOKS` | `debugZeroRootSector()`, `debugEraseBlock()`, `debugFreeLostCluster()` |
 
 If a flag is not defined, calling any of its methods causes a **linker error** at compile time. There is no silent failure -- you get a clear "method not found" message pointing you to the missing feature flag.
 

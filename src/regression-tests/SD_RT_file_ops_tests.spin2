@@ -48,6 +48,10 @@ CON
      SD_SCK  = 61
 #endif
 
+     ' FAT32 on-disk offsets for the raw FSInfo reads (FAT32 specification).
+     BPB_FSINFO_OFFSET     = 48             ' boot sector: FSInfo's sector, relative to the boot sector
+     FSI_FREE_COUNT_OFFSET = 488            ' FSInfo: free cluster count
+
 ' Enable raw sector access and debug methods for diagnostic tests
 ' TEST_HOOKS powers the cluster-0 fixture (setTestInvalidateCaches,
 ' setTestMaxClusters); DEFRAG provides fileFragments() for the lazy-alloc
@@ -116,6 +120,9 @@ czOfs           LONG    0
 czOrigHi        WORD    0
 czOrigLo        WORD    0
 
+' Raw FAT and FSInfo reads by the lost-cluster helpers.
+fatScratch      BYTE    0[sd.SECTOR_SIZE]
+
 CON { suite cog }
 
   ' Stack for the launched suite cog. Deliberately GENEROUS to begin with: the watermark
@@ -166,7 +173,7 @@ PRI runSuiteBody()
     utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
     suite_done := 1
 
-PRI runTests() | result, handle, hndl1, hndl2, hndl3, fileSize, bytesWritten, bytesRead, root_sec, idx, d_sec, d_buftype, d_token, d_b0, d_b1, d_b2, d_b3, d_pbuf, d_bef0, d_bef1, d_bef2, d_bef3, d_spi
+PRI runTests() | result, handle, hndl1, hndl2, hndl3, fileSize, bytesWritten, bytesRead, root_sec, idx, d_sec, d_buftype, d_token, d_b0, d_b1, d_b2, d_b3, d_pbuf, d_bef0, d_bef1, d_bef2, d_bef3, d_spi, freeAtCzero, hiddenCluster
 '' Main entry point for file operations regression tests
 ''
 '' Tests file create, open, close, delete, rename
@@ -734,15 +741,22 @@ PRI runTests() | result, handle, hndl1, hndl2, hndl3, fileSize, bytesWritten, by
     ' (idiom established by SD_RT_directory_tests' makeClusterZeroFile); the
     ' append must lazily allocate a real first cluster, publish it to the
     ' on-disk entry, and the data must read back.
-    ' KNOWN BOUNDED LEAK: fabrication hides the create-allocated cluster, and
-    ' a SUCCESSFUL lazy append owns a NEW cluster, orphaning the hidden one --
-    ' one cluster per run, reclaimed by the sweep-preflight fsck. The
-    ' disk-full case restores its fixture and leaks nothing.
+    ' THE HIDDEN CLUSTER: fabrication hides the cluster createFileNew() gave the
+    ' file, and a SUCCESSFUL lazy append gives the entry a NEW cluster, so the
+    ' delete frees the new one and nothing reaches the hidden one. Its number is
+    ' the one the patch saved; after the delete the group asserts by raw FAT read
+    ' that exactly it is still allocated, returns it with debugFreeLostCluster(),
+    ' and checks that the free count is the one the group started with. The
+    ' disk-full case restores its fixture and leaves nothing behind.
     utils.startTestGroup(@"Cluster-Zero Lazy Allocation")
+
+    sd.sync()                                                                   ' FSInfo now holds the driver's own count
+    freeAtCzero := fsInfoLong(FSI_FREE_COUNT_OFFSET)
 
     utils.startTest(@"Fabricate cluster-0 empty file (raw patch)")
     result := makeClusterZeroFile(@czFile, @sfnCzero)
     utils.evaluateBool(result, @"fixture fabricated", true)
+    hiddenCluster := (czOrigHi << 16) | czOrigLo                                ' saved by the patch; meaningful only when result is TRUE
 
     ' Gated on the fixture: probing a missing/unpatched file would exercise
     ' the ordinary append path and score green for the wrong reason
@@ -787,7 +801,10 @@ PRI runTests() | result, handle, hndl1, hndl2, hndl3, fileSize, bytesWritten, by
 
     utils.startTest(@"Lazy-alloc fixture cleanup")
     utils.evaluateSingleValue(sd.deleteFile(@czFile), @"delete appended file", sd.SUCCESS)
-    czSec := -1                                                                 ' happy path never restores (see leak note above)
+    czSec := -1                                                                 ' happy path never restores (see the hidden-cluster note above)
+
+    if result
+        reclaimLostCluster(@"Fabrication left exactly the hidden cluster allocated", hiddenCluster, sd.FAT32_EOC_MARK)
 
     utils.startTest(@"Disk-full during lazy allocation fails closed")
     utils.setCheckCountPerTest(4)
@@ -818,6 +835,14 @@ PRI runTests() | result, handle, hndl1, hndl2, hndl3, fileSize, bytesWritten, by
 
     utils.startTest(@"Disk-full fixture teardown (restore + delete)")
     utils.evaluateBool(restoreClusterZeroFile(@czFullFile), @"fixture removed, nothing leaked", true)
+
+    ' Both fixtures are gone and the hidden cluster is back, so the group has freed
+    ' every cluster it took.
+    utils.startTest(@"Free count is what it was when the group began")
+    utils.setCheckCountPerTest(2)
+    utils.evaluateSubValue(sd.sync(), @"sync() publishes the driver's count", sd.SUCCESS)
+    utils.evaluateSubValue(fsInfoLong(FSI_FREE_COUNT_OFFSET), @"FSInfo free count", freeAtCzero)
+    utils.showSubTestResults()
 
     ' ----------------------------------
     ' Cleanup: Delete test files
@@ -962,6 +987,58 @@ PRI sfnMatches(pEntry, pSfn) : bMatch | idx
         if BYTE[pEntry + idx] <> BYTE[pSfn + idx]
             bMatch := false
             quit
+
+PRI reclaimLostCluster(pWhat, cluster, expectedCell)
+' Two scored tests for one lost cluster. The first reads its cell from both FAT copies
+' on the card and expects exactly the value the fixture left there: the leak, asserted
+' as a value. The second returns the cluster with debugFreeLostCluster(), which zeroes
+' the cell in both copies and counts it in the driver's own free count, and reads both
+' copies back. The driver does the freeing, so no cached FAT sector or count is left
+' behind to contradict the card. SD_RT_guard_limb_tests and SD_RT_error_injection_tests
+' carry the same helper; isp_rt_utilities cannot, because it holds no sd reference.
+'
+' @param pWhat - Name of the first test: what left the cluster lost
+' @param cluster - The lost cluster
+' @param expectedCell - The cell the fixture left (an end-of-chain mark)
+
+    utils.startTest(pWhat)
+    utils.setCheckCountPerTest(2)
+    debug("  lost cluster ", udec_(cluster), ", expected cell ", uhex_long_(expectedCell))
+    utils.evaluateSubValueHex(fatCell(1, cluster), @"FAT1 cell", expectedCell)
+    utils.evaluateSubValueHex(fatCell(2, cluster), @"FAT2 cell", expectedCell)
+    utils.showSubTestResults()
+
+    utils.startTest(@"Lost cluster returned to the free pool in both FATs")
+    utils.setCheckCountPerTest(3)
+    utils.evaluateSubValue(sd.debugFreeLostCluster(cluster), @"debugFreeLostCluster()", sd.SUCCESS)
+    utils.evaluateSubValueHex(fatCell(1, cluster), @"FAT1 cell", 0)
+    utils.evaluateSubValueHex(fatCell(2, cluster), @"FAT2 cell", 0)
+    utils.showSubTestResults()
+
+PRI fatCell(fatCopy, cluster) : value
+' One cluster's cell in FAT1 or FAT2, read from the card past every driver cache.
+'
+' @param fatCopy - 1 for FAT1, 2 for FAT2
+' @param cluster - Cluster number
+' @returns value - The 28-bit cell (0 = free), or -1 when the FAT sector cannot be read
+
+    if sd.readSectorRaw(sd.debugGetFatSec() + (fatCopy - 1) * sd.debugGetSecPerFat() + (cluster >> 7), @fatScratch) <> sd.SUCCESS
+        return -1
+    value := LONG[@fatScratch + ((cluster & 127) << 2)] & sd.FAT32_ENTRY_MASK
+
+PRI fsInfoLong(offset) : value | vbrSec
+' One long of the FSInfo sector, read from the card. Call sync() first: FSInfo holds the
+' driver's own free count only once sync() has published it.
+'
+' @param offset - Byte offset within FSInfo
+' @returns value - The long, or -1 when the boot sector or FSInfo cannot be read
+
+    vbrSec := sd.debugGetVbrSec()
+    if sd.readSectorRaw(vbrSec, @fatScratch) <> sd.SUCCESS
+        return -1
+    if sd.readSectorRaw(vbrSec + WORD[@fatScratch + BPB_FSINFO_OFFSET], @fatScratch) <> sd.SUCCESS
+        return -1
+    value := LONG[@fatScratch + offset]
 
 con { license }
 

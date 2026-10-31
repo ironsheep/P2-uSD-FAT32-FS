@@ -51,15 +51,17 @@
 '' read moments earlier. If an injection fails to fire - the very defect these tests
 '' would be catching - the card is rewritten with the bytes it already held.
 ''
-'' KNOWN RESIDUE (by design): Test 13 fails a FAT read mid-delete, and the correct
-'' on-disk outcome it asserts is the recoverable one - directory entry already marked
-'' deleted, cluster chain still allocated. The recovery pass cannot reattach that
-'' chain (the entry is gone), so each run strands the test file's ~2 clusters as a
-'' lost chain. This is intentional: repairing it here would mean a FAT edit under the
-'' very cache the injection just poisoned. SEQUENCING: the regression runner's
-'' sweep-start fsck reclaims lost chains, so the leak never accumulates across sweeps.
-'' A standalone run of this suite leaves the ~2 clusters stranded until the next
-'' fsck or reformat - harmless residue, invisible to every other suite.
+'' THE CARD IS LEFT AS THE SUITE FOUND IT. Some injected failures stop an operation
+'' after it has committed something, and the safe outcome the driver leaves is a LOST
+'' cluster: allocated, with no directory entry reaching it. Test 13's aborted delete
+'' leaves the test file's two-cluster chain (the entry is already marked deleted), and
+'' test 18's failed ./.. write leaves the new directory's cluster. Each of those tests
+'' learns the clusters before its injection, asserts by raw FAT read that exactly they
+'' are still allocated in both FAT copies, returns them with debugFreeLostCluster(), and
+'' checks that the free count is back where it was. The directory-extend group arms its
+'' failure on the first write the extension makes, so nothing lands, and it removes the
+'' directory it filled with synthetic slots. The suite ends by asserting that the free
+'' count is the one it started with.
 ''
 '' =================================================================================================
 
@@ -106,6 +108,11 @@ CON
 
      ' Sectors per multi-block read when comparing FAT1 with FAT2.
      FAT_CMP_SECTORS = 8
+
+     ' FAT32 on-disk offsets for the raw FSInfo reads (FAT32 specification).
+     BPB_FSINFO_OFFSET     = 48             ' boot sector: FSInfo's sector, relative to the boot sector
+     FSI_FREE_COUNT_OFFSET = 488            ' FSInfo: free cluster count
+     FSI_NEXT_FREE_OFFSET  = 492            ' FSInfo: next-free hint
 
      ' An LBA the driver can never reach on any card we test with. Arming here
      ' proves an armed-but-untouched injection stays out of the way.
@@ -189,6 +196,10 @@ geoFat2Sector   LONG    0                       ' first sector of FAT2
 geoFatSectors   LONG    0                       ' sectors per FAT copy
 geoDataSector   LONG    0                       ' first sector of cluster 2
 geoSecPerClus   LONG    0
+geoFsInfoSector LONG    0                       ' the FSInfo sector
+
+' Raw FAT and FSInfo reads by the lost-cluster helpers.
+fatScratch      BYTE    0[BUFFER_SIZE]
 
 ' The two FAT copies, compared FAT_CMP_SECTORS sectors at a time.
 fatCmpCopy1     BYTE    0[BUFFER_SIZE * FAT_CMP_SECTORS]
@@ -244,7 +255,7 @@ PRI runSuiteBody()
     utils.evaluateSingleValue(sd.stop(), @"stop()", sd.SUCCESS)
     suite_done := 1
 
-PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, mismatchBefore, mismatchAfter, retryBefore, retryAfter, diagResult, diagR1, diagResp, diagSector, writeCalls, freeBefore, freeAfter, nameMatches, handleB, dataSector, secPerClus, entriesPerClstr, extFatSector, firstErr, closeStatus, mbReadStatus, mbCmd12R1, mbCmd12Result, mbRecoverStatus, mbWriteStatus, mbCmd25Stop, mbRecoverReadStatus, mbRecoverWriteStatus, bCrcWasOn, stallWriteStatus, stallWritten, stallFailPath, stallStop, stallCmd13Err, stallReadStatus, stallReadBack, stallCrcOn, stallDresp
+PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, mismatchBefore, mismatchAfter, retryBefore, retryAfter, diagResult, diagR1, diagResp, diagSector, writeCalls, freeBefore, freeAfter, nameMatches, handleB, dataSector, secPerClus, entriesPerClstr, extFatSector, firstErr, closeStatus, mbReadStatus, mbCmd12R1, mbCmd12Result, mbRecoverStatus, mbWriteStatus, mbCmd25Stop, mbRecoverReadStatus, mbRecoverWriteStatus, bCrcWasOn, stallWriteStatus, stallWritten, stallFailPath, stallStop, stallCmd13Err, stallReadStatus, stallReadBack, stallCrcOn, stallDresp, freeAtStart, freeAtChain, chainHead, chainTail, freeAtDir, dirOrphan, freeAtExtend, extCluster, extNext, extCell1, extCell2, bExtMade, bExtArmed
 '' Main entry point for fault-injection facility regression tests
 
     debug(" ")
@@ -275,13 +286,18 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     ' FAT1 cell must read free before anything is written there.
     ifnot utils.requireSetup(readVolumeGeometry(), @"SETUP: volume geometry read from the MBR and boot sector")
         return
-    ifnot utils.requireSetup(fatEntry(clusterOfSector(testSector)) == 0, @"SETUP: scratch sector lies in a free cluster")
+    ifnot utils.requireSetup(fatCell(1, clusterOfSector(testSector)) == 0, @"SETUP: scratch sector lies in a free cluster")
         return
 
     ' Start from a known-disarmed state, with no fixture residue from an
     ' aborted prior run (an interrupted suite never reaches its teardown).
     sd.clearTestErrors()
     cleanupTestItems()
+
+    ' The free count the card carries now is the one it must carry when the suite ends.
+    sd.sync()
+    freeAtStart := fsInfoLong(FSI_FREE_COUNT_OFFSET)
+    debug("   Free clusters at start: ", udec(freeAtStart))
 
     ' ======================================================================
     ' TEST GROUP: Disarmed Behavior
@@ -521,6 +537,13 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     utils.setCheckCountPerTest(4)
     sd.clearTestErrors()
     sd.deleteFile(@injFile)
+    ' The aborted delete leaves this file's chain lost, and the suite returns it after the
+    ' test, so the chain is learned first. sync() publishes the driver's next-free hint,
+    ' which names the cluster createFileNew() is about to take, and the free count the
+    ' card must carry again once the chain is returned.
+    sd.sync()
+    freeAtChain := fsInfoLong(FSI_FREE_COUNT_OFFSET)
+    chainHead := nextAllocation()
     utils.fillBufferWithPattern(@writeBuffer, BUFFER_SIZE, $30)
     handle := sd.createFileNew(@injFile)
     bytesWritten := 0
@@ -533,6 +556,8 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
 
     sd.unmount()
     sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    chainTail := fatCell(1, chainHead)                  ' read raw, so the FAT cache stays cold for the injection
+    debug("  test file's chain: ", udec_(chainHead), " -> ", udec_(chainTail))
     freeBefore := sd.freeSpace()
     sd.setTestFailSector(sd.debugGetFatSec(), sd.TF_READ | sd.TF_STICKY)
     status := sd.deleteFile(@injFile)
@@ -546,12 +571,16 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     utils.evaluateSubValue(freeAfter, @"no clusters freed from a stale chain", freeBefore)
     utils.showSubTestResults()
 
-    ' Recover the card: the entry may already be marked deleted with its clusters
-    ' still allocated, which is the correct on-disk outcome above (an undeleted
-    ' file is recoverable; a chain freed under a live entry is not).
+    ' The entry was marked deleted before the walk failed, and its clusters are still
+    ' allocated: the correct on-disk outcome (an undeleted file is recoverable; a chain
+    ' freed under a live entry is not). No deleteFile() can reach that chain now, so it
+    ' is lost. The remount drops every cache the injection touched; then the chain is
+    ' asserted cell by cell, exactly as the file left it, in both FAT copies, and returned.
     sd.unmount()
     sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
-    sd.deleteFile(@injFile)
+    reclaimLostCluster(@"Aborted delete left the chain's first cluster exactly as it was", chainHead, chainTail)
+    reclaimLostCluster(@"Aborted delete left the chain's second cluster exactly as it was", chainTail, sd.FAT32_EOC_MARK)
+    checkFreeCount(@"Returning the chain brings the free count back", freeAtChain)
 
     ' Test 14: the same failure reached through a different caller. A fragment count
     ' derived from a garbage chain is a number with no meaning, so it must not be
@@ -719,6 +748,11 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     utils.evaluateSubBool(writeCalls > 1, @"healthy newDirectory write count measured", true)
 
     sd.sync()
+    ' The failure leaves the new directory's cluster lost: allocated, cleared, and named
+    ' by no entry. The sync() above published the driver's next-free hint, which names the
+    ' cluster newDirectory() is about to take, and the free count to come back to.
+    freeAtDir := fsInfoLong(FSI_FREE_COUNT_OFFSET)
+    dirOrphan := nextAllocation()
     sd.clearTestErrors()
     sd.setTestFailWriteAfter(writeCalls - 1)            ' The ./.. write, not the parent entry
     status := sd.newDirectory(@dirBad)
@@ -729,6 +763,9 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     utils.evaluateSubBool(sd.changeDirectory(@dirBad) < 0, @"parent has no entry for it", true)
     utils.showSubTestResults()
     sd.changeDirectory(@rootPath)
+
+    reclaimLostCluster(@"Failed ./.. write left exactly the new directory's cluster allocated", dirOrphan, sd.FAT32_EOC_MARK)
+    checkFreeCount(@"Returning it brings the free count back", freeAtDir)
 
     ' Test 19 (2.5): the rewritten 8.3 entry IS the whole product of a rename. If it
     ' does not land, the file keeps its old name -- so success must not be reported.
@@ -1330,19 +1367,22 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
             sd.changeDirectory(@rootPath)
             sd.deleteFile(@extDirName)
 
+        ' The free count the teardown below must come back to.
+        bExtArmed := false
+        sd.sync()
+        freeAtExtend := fsInfoLong(FSI_FREE_COUNT_OFFSET)
+
         status := sd.newDirectory(@extDirName)
+        bExtMade := status == 0
         if status == 0
             status := sd.changeDirectory(@extDirName)
         utils.evaluateSubValue(status, @"EXTDIR created and entered", 0)
         if status == 0
-            ' The subdirectory's FAT sector, derived at runtime: first sector
-            ' from the CWD getter, cluster from the root-relative offset.
-            ' (Assumes root at cluster 2 and 128 FAT entries/sector -- true
-            ' for this driver's format; a debugFatSectorForCluster() getter
-            ' would make this exact. Backlogged.)
+            ' The subdirectory's cluster, derived at runtime: first sector from the
+            ' CWD getter, cluster from the root-relative offset. (Assumes root at
+            ' cluster 2 -- true for this driver's format.)
             dataSector := sd.debugGetDirSec()                                   ' subdir's first sector (reused for the raw fill)
-            extFatSector := (dataSector - sd.debugGetRootSec()) / secPerClus + 2    ' subdir's cluster number
-            extFatSector := sd.debugGetFatSec() + (extFatSector >> 7)               ' FAT sector holding its entry
+            extCluster := (dataSector - sd.debugGetRootSec()) / secPerClus + 2  ' subdir's cluster number
 
             ' Occupy every slot except the cluster's LAST ('.' and '..' hold
             ' 0-1): exactly one slot remains, so the NEXT create triggers the
@@ -1362,17 +1402,24 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
                 sd.closeFileHandle(status)
             sd.clearTestErrors()
 
-            ' Armed one-shot: the extension's chain-link write to the subdir's
-            ' FAT entry fails whichever FAT sector the new cluster lands in.
-            ' allocateCluster maps the failed write to E_IO_ERROR -- the code
-            ' that must not be swallowed by an E_DISK_FULL flattening. (A
-            ' failed extension may leak 1 cluster by doctrine -- reclaimed by
-            ' the sweep-preflight fsck, same as the S3/S5 bounded leaks.)
+            ' Armed one-shot: the FAT1 write of the cluster the extension is
+            ' taking. allocateCluster() starts its scan one past the directory's
+            ' own cluster, so that cluster is the first free one from there, and
+            ' its FAT1 write is the first write the create makes. The allocator
+            ' returns the failed write's own code -- the code that must not be
+            ' swallowed by an E_DISK_FULL flattening. Nothing lands before that
+            ' write, so the failure leaves the card exactly as it was: no cell
+            ' marked and no link made, which is asserted after this test.
+            extNext := nextFreeCluster(extCluster + 1)
+            extFatSector := sd.debugGetFatSec() + (extNext >> 7)                ' FAT1 sector holding that cluster's cell
             sd.setTestFailSector(extFatSector, sd.TF_WRITE)
             status := sd.createFileNew(@extWitName)
             utils.evaluateSubValue(status, @"armed extend returns the allocator's true code", sd.E_WRITE_REJECTED)
             if status >= 0
                 sd.closeFileHandle(status)
+            extCell1 := fatCell(1, extNext)                                     ' read now: the retry below takes this cluster
+            extCell2 := fatCell(2, extNext)
+            bExtArmed := true
 
             ' Disarmed retry: same create now lands the entry and extends
             sd.clearTestErrors()
@@ -1387,17 +1434,40 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
             utils.evaluateSubBool(false, @"disarmed retry succeeds", true)
         utils.showSubTestResults()
 
+        if bExtArmed
+            utils.startTest(@"Failed extend wrote nothing: the cluster it was taking still reads free")
+            utils.setCheckCountPerTest(2)
+            debug("  extension cluster ", udec_(extNext), " (directory's own cluster ", udec_(extCluster), ")")
+            utils.evaluateSubValueHex(extCell1, @"FAT1 cell after the failure", 0)
+            utils.evaluateSubValueHex(extCell2, @"FAT2 cell after the failure", 0)
+            utils.showSubTestResults()
+
         ' Child-first cleanup on every path -- the witness file goes by name,
         ' the synthetics go by raw wipe (which also clears any extension
         ' cluster's visibility), then the emptied directory is deleted,
         ' freeing its whole chain. Misses are free. The chdir guard keeps a
         ' failed created-and-entered path from raw-writing stale sectors.
+        '
+        ' *** THE ROOT COMES FIRST. *** The group leaves this cog inside EXTDIR, where a
+        ' relative changeDirectory(EXTDIR) finds nothing. Without the root first the guard
+        ' fails, the wipe and the witness delete are both skipped, and the delete of the
+        ' still-populated directory is refused, leaving every synthetic slot on the card.
         sd.clearTestErrors()
+        sd.changeDirectory(@rootPath)
         if sd.changeDirectory(@extDirName) == 0
             sd.deleteFile(@extWitName)
             rawWipeExtDir(sd.debugGetDirSec(), secPerClus)
         sd.changeDirectory(@rootPath)
-        sd.deleteFile(@extDirName)
+        status := sd.deleteFile(@extDirName)
+        if bExtMade
+            utils.startTest(@"Directory-extend fixture removed and the free count restored")
+            utils.setCheckCountPerTest(4)
+            utils.evaluateSubValue(status, @"delete of the wiped directory", sd.SUCCESS)
+            utils.evaluateSubValue(sd.changeDirectory(@extDirName), @"the directory is gone", sd.E_FILE_NOT_FOUND)
+            sd.changeDirectory(@rootPath)
+            utils.evaluateSubValue(sd.sync(), @"sync() publishes the driver's count", sd.SUCCESS)
+            utils.evaluateSubValue(fsInfoLong(FSI_FREE_COUNT_OFFSET), @"FSInfo free count", freeAtExtend)
+            utils.showSubTestResults()
 
     ' ======================================================================
     ' TEST GROUP: A Failure The Caller Walked Past Still Reaches Close
@@ -1851,6 +1921,10 @@ PRI runTests() | status, handle, bytesRead, bytesWritten, errCount, testSector, 
     utils.evaluateSubValue(fatCopiesFirstDiff(), @"first FAT sector where the copies differ (-1 = none)", -1)
     utils.showSubTestResults()
 
+    ' Every cluster a test allocated has been freed again, by a delete or by returning
+    ' what an injected failure left lost, so the count is the one the suite started with.
+    checkFreeCount(@"Free count is what it was when the suite began", freeAtStart)
+
     debug(" ")
 
 PRI readVolumeGeometry() : bOk | vbrSector, reservedSectors, fatCount
@@ -1878,6 +1952,7 @@ PRI readVolumeGeometry() : bOk | vbrSector, reservedSectors, fatCount
   if fatCount <> 2 or geoSecPerClus == 0 or geoFatSectors == 0
     return false
 
+  geoFsInfoSector := vbrSector + word[@readBuffer + BPB_FSINFO_OFFSET]
   geoFat1Sector := vbrSector + reservedSectors
   geoFat2Sector := geoFat1Sector + geoFatSectors
   geoDataSector := geoFat2Sector + geoFatSectors
@@ -1892,15 +1967,102 @@ PRI clusterOfSector(sector) : cluster
 
   cluster := (sector - geoDataSector) / geoSecPerClus + 2
 
-PRI fatEntry(cluster) : value
-' Read a cluster's cell from FAT1 on the card.
+PRI fatCell(fatCopy, cluster) : value
+' Read a cluster's cell from FAT1 or FAT2 on the card, past every driver cache.
 '
+' @param fatCopy - 1 for FAT1, 2 for FAT2
 ' @param cluster - Cluster number
 ' @returns value - The 28-bit cell (0 = free), or -1 when the FAT sector cannot be read
 
-  if sd.readSectorRaw(geoFat1Sector + (cluster >> 7), @readBuffer) <> sd.SUCCESS
+  if sd.readSectorRaw((fatCopy == 1 ? geoFat1Sector : geoFat2Sector) + (cluster >> 7), @fatScratch) <> sd.SUCCESS
     return -1
-  value := long[@readBuffer + ((cluster & 127) << 2)] & $0FFF_FFFF
+  value := long[@fatScratch + ((cluster & 127) << 2)] & sd.FAT32_ENTRY_MASK
+
+PRI fsInfoLong(offset) : value
+' Read one long of the FSInfo sector from the card. Call sync() first: FSInfo holds the
+' driver's own free count and next-free hint only once sync() has published them.
+'
+' @param offset - Byte offset within FSInfo (FSI_FREE_COUNT_OFFSET or FSI_NEXT_FREE_OFFSET)
+' @returns value - The long, or -1 when the sector cannot be read
+
+  if sd.readSectorRaw(geoFsInfoSector, @fatScratch) <> sd.SUCCESS
+    return -1
+  value := long[@fatScratch + offset]
+
+PRI nextFreeCluster(fromCluster) : cluster | limit
+' The first cluster at or after fromCluster whose FAT1 cell reads free on the card.
+'
+' @param fromCluster - Where the search starts
+' @returns cluster - That cluster, or -1 when none lies before the end of the FAT or a
+'                    FAT sector cannot be read
+
+  limit := geoFatSectors << 7
+  cluster := fromCluster
+  repeat while cluster < limit
+    if sd.readSectorRaw(geoFat1Sector + (cluster >> 7), @fatScratch) <> sd.SUCCESS
+      return -1
+    repeat
+      if (long[@fatScratch + ((cluster & 127) << 2)] & sd.FAT32_ENTRY_MASK) == 0
+        return cluster
+      cluster++
+    while (cluster & 127) <> 0 and cluster < limit
+  return -1
+
+PRI nextAllocation() : cluster | hint
+' The cluster the driver's next fresh allocation will take: a new file's first cluster,
+' or a new directory's. Both come from allocateCluster(0), which starts its scan at the
+' next-free hint and wraps to cluster 2; this does the same from the hint FSInfo holds.
+' Call sync() first so FSInfo holds the driver's hint.
+'
+' @returns cluster - The predicted cluster, or -1 when the FAT or FSInfo cannot be read
+
+  hint := fsInfoLong(FSI_NEXT_FREE_OFFSET)
+  if hint < 2 or hint +>= geoFatSectors << 7                                  ' the allocator's own sanity test on the hint
+    hint := 2
+  cluster := nextFreeCluster(hint)
+  if cluster < 0
+    cluster := nextFreeCluster(2)
+  debug("  next allocation predicted at cluster ", sdec_(cluster), " (hint ", sdec_(hint), ")")
+
+PRI reclaimLostCluster(pWhat, cluster, expectedCell)
+' Two scored tests for one lost cluster. The first reads its cell from both FAT copies
+' on the card and expects exactly the value the injected failure left there: the leak,
+' asserted as a value. The second returns the cluster with debugFreeLostCluster(), which
+' zeroes the cell in both copies and counts it in the driver's own free count, and reads
+' both copies back. The driver does the freeing, so no cached FAT sector or count is
+' left behind to contradict the card. SD_RT_guard_limb_tests and SD_RT_file_ops_tests
+' carry the same helper; isp_rt_utilities cannot, because it holds no sd reference.
+'
+' @param pWhat - Name of the first test: what left the cluster lost
+' @param cluster - The lost cluster
+' @param expectedCell - The cell the failure left (an end-of-chain mark, or a link)
+
+  utils.startTest(pWhat)
+  utils.setCheckCountPerTest(2)
+  debug("  lost cluster ", udec_(cluster), ", expected cell ", uhex_long_(expectedCell))
+  utils.evaluateSubValueHex(fatCell(1, cluster), @"FAT1 cell", expectedCell)
+  utils.evaluateSubValueHex(fatCell(2, cluster), @"FAT2 cell", expectedCell)
+  utils.showSubTestResults()
+
+  utils.startTest(@"Lost cluster returned to the free pool in both FATs")
+  utils.setCheckCountPerTest(3)
+  utils.evaluateSubValue(sd.debugFreeLostCluster(cluster), @"debugFreeLostCluster()", sd.SUCCESS)
+  utils.evaluateSubValueHex(fatCell(1, cluster), @"FAT1 cell", 0)
+  utils.evaluateSubValueHex(fatCell(2, cluster), @"FAT2 cell", 0)
+  utils.showSubTestResults()
+
+PRI checkFreeCount(pWhat, expected)
+' One scored test: sync() publishes the driver's free count to FSInfo, and FSInfo, read
+' from the card, must hold the expected count.
+'
+' @param pWhat - The test's name
+' @param expected - The free count the card must carry
+
+  utils.startTest(pWhat)
+  utils.setCheckCountPerTest(2)
+  utils.evaluateSubValue(sd.sync(), @"sync() publishes the driver's count", sd.SUCCESS)
+  utils.evaluateSubValue(fsInfoLong(FSI_FREE_COUNT_OFFSET), @"FSInfo free count", expected)
+  utils.showSubTestResults()
 
 PRI fatCopiesFirstDiff() : firstDiff | sectorIdx, count, longIdx, startMs
 ' Compare FAT1 with FAT2 on the card, every sector of both copies.
@@ -2019,6 +2181,11 @@ PRI cleanupTestItems()
   sd.deleteFile(@dirGood)
   sd.deleteFile(@dirBad)                                ' Its creation is DESIGNED to fail (test 18)
   sd.deleteFile(@dirFull)                               ' Its creation is DESIGNED to fail (test 16)
+  if sd.changeDirectory(@extDirName) == 0               ' Test 36's directory: its synthetic slots go by raw wipe, then it can be deleted
+    sd.deleteFile(@extWitName)
+    rawWipeExtDir(sd.debugGetDirSec(), sd.sectorsPerCluster())
+    sd.changeDirectory(@rootPath)
+  sd.deleteFile(@extDirName)
 
 PRI discoverDataSector(fileOffset) : sector | handle
 ' Find the LBA of the data sector holding a given offset of the test file.
