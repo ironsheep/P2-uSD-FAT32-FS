@@ -133,7 +133,8 @@ sets it — `SUCCESS` included — so it always describes the most recent one. A
 of file reports `SUCCESS`.
 
 **Read it before you close.** Closing returns the slot to the pool; a closed handle
-reports `E_INVALID_HANDLE`, not a misleading `SUCCESS`.
+reports `E_INVALID_HANDLE`, not a misleading `SUCCESS` — and keeps reporting it after the
+slot has been given to another open, rather than answering for that file.
 
 ### Read and write follow the same rule
 
@@ -456,7 +457,7 @@ was written.
 | Code | Constant | Meaning |
 |---|---|---|
 | -90 | `E_TOO_MANY_FILES` | All file handles in use |
-| -91 | `E_INVALID_HANDLE` | Handle out of range, not open, or closed |
+| -91 | `E_INVALID_HANDLE` | Not a handle the driver issued, or one that has been closed (even if its slot has since been reused) |
 | -92 | `E_FILE_ALREADY_OPEN` | File already open for writing (single-writer policy) |
 | -93 | `E_NOT_A_DIR_HANDLE` | Wrong handle type for the operation |
 | -94 | `E_INVALID_PARAM` | Parameter value out of range |

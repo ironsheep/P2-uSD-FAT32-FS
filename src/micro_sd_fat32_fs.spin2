@@ -531,7 +531,7 @@ CON ' error codes
 
   ' Multi-File Handle Error Codes
   E_TOO_MANY_FILES         = -90                                              ' All file handles are in use
-  E_INVALID_HANDLE         = -91                                              ' Handle out of range or not open
+  E_INVALID_HANDLE         = -91                                              ' Not an issued handle, or one already closed
   E_FILE_ALREADY_OPEN      = -92                                              ' File is already open for writing (single-writer policy)
   E_NOT_A_DIR_HANDLE       = -93                                              ' Handle is not a directory handle (or vice versa)
   E_INVALID_PARAM          = -94                                              ' Parameter value out of valid range
@@ -767,10 +767,36 @@ CON ' targeted fault-injection modes [SD_INCLUDE_TEST_HOOKS]
 CON ' Multi-file handle configuration
   {Spin2_Doc_CON}
   ' FILE HANDLE SYSTEM - supports multiple simultaneously open files
-  ' User can override MAX_OPEN_FILES in their top-level CON section before OBJ
-  ' Memory cost: 552 bytes per handle (40 bytes state + 512 bytes buffer; 556 with SD_INCLUDE_DEFRAG)
+  ' Override MAX_OPEN_FILES on the OBJ declaration: sd : "micro_sd_fat32_fs" | MAX_OPEN_FILES = 8
+  ' (a constant of the same name in your own CON block does not reach this object). The driver
+  ' is a singleton, so every declaration of it in the program must give the same value.
+  ' Memory cost: 556 bytes per handle (44 bytes state + 512 bytes buffer; 560 with SD_INCLUDE_DEFRAG)
   ' Default 6 covers 2-3 cogs with mixed file/directory operations
-  MAX_OPEN_FILES  = 6                                                         ' Default number of handles (user-overridable)
+  MAX_OPEN_FILES  = 6                                                         ' Default number of handles (user-overridable, at most 256)
+
+  ' A HANDLE IS A TOKEN, NOT A SLOT NUMBER. Every open returns
+  '
+  '     (generation << 8) | slot
+  '
+  ' where slot (bits 0-7) is the handle table entry and generation (bits 8-30) is that
+  ' entry's h_gen count. Bit 31 is always clear, so a handle is never negative and can never
+  ' be mistaken for an error code. Every handle method checks the slot is in range and in
+  ' use AND that the generation matches h_gen, then works on the slot alone.
+  '
+  ' h_gen advances every time a slot is released, so a handle that has been closed -- even
+  ' after its slot has been handed to another open, in this cog or any other -- is refused
+  ' with E_INVALID_HANDLE instead of acting on someone else's file. The count lives in DAT
+  ' and nothing but program load ever zeroes it: not a close, not unmount or mount, not
+  ' stop() or start(). A handle held across any of those stays refused. It wraps within 23
+  ' bits, so a token value recurs only after 8,388,608 releases of one slot.
+  '
+  ' Callers must treat a handle as opaque: only its sign means anything. Inside the driver,
+  ' `handle` in the h_* array code always names the decoded slot.
+  HANDLE_SLOT_BITS = 8                                                        ' Slot field width in a handle
+  HANDLE_SLOT_MASK = (1 << HANDLE_SLOT_BITS) - 1                              ' Slot field: bits 0-7
+  HANDLE_GEN_MASK  = $7F_FFFF                                                 ' Generation field: 23 bits, so bit 31 stays clear
+  ' Fails the build (constant division by zero) when MAX_OPEN_FILES does not fit the slot field
+  _HANDLE_SLOTS_FIT = 1 / (MAX_OPEN_FILES <= HANDLE_SLOT_MASK + 1 ? 1 : 0)
 
   ' Handle state flags (stored in h_flags array):
   '  HF_FREE  (0)   - Handle slot is available for allocation
@@ -1671,8 +1697,12 @@ DAT  ' ---- Singleton Control ----
                                                 LONG    0                        ' fileSize
         vol_label                               BYTE    0[12]                    ' Volume label (11 chars + null)
 
-        ' FILE HANDLE TABLE - 28 bytes of state per handle here, plus the error slots and buffer bookkeeping below
+        ' FILE HANDLE TABLE - 28 bytes of state per handle here, plus the generation, the error slots and buffer bookkeeping below
         ' Each handle tracks an independently open file with its own state
+        ' HANDLE GENERATION - one per slot, the upper field of every handle token (see the
+        ' handle configuration CON block). Advanced by freeHandle() on every release and
+        ' NEVER reset: no fill, clear or init in this driver may cover it.
+        h_gen                                   LONG    0[MAX_OPEN_FILES]        ' Current generation of each slot (23 bits)
         h_flags                                 BYTE    0[MAX_OPEN_FILES]        ' Handle state: HF_FREE, HF_READ, HF_WRITE (| HF_DIRTY)
         h_attr                                  BYTE    0[MAX_OPEN_FILES]        ' FAT directory entry attributes byte
         h_dir_offset                            WORD    0[MAX_OPEN_FILES]        ' Offset of dir entry within sector (0-511)
@@ -2060,7 +2090,8 @@ PUB openFileRead(p_path) : handle
 '' Use closeFileHandle() when done.
 ''
 '' @param p_path - Pointer to null-terminated path string
-'' @returns handle - File handle (0 to MAX_OPEN_FILES-1) on success, negative error code on failure
+'' @returns handle - Non-negative file handle on success, negative error code on failure.
+''                   Treat the value as opaque: only its sign is meaningful
 
   handle := send_command(CMD_OPEN_READ, p_path, 0, 0, 0)
   if handle == SUCCESS
@@ -2082,7 +2113,8 @@ PUB openFileWrite(p_path) : handle
 '' first writeHandle(), so the file is appendable like any other.
 ''
 '' @param p_path - Pointer to null-terminated path string
-'' @returns handle - File handle (0 to MAX_OPEN_FILES-1) on success, negative error code on failure
+'' @returns handle - Non-negative file handle on success, negative error code on failure.
+''                   Treat the value as opaque: only its sign is meaningful
 
   handle := send_command(CMD_OPEN_WRITE, p_path, 0, 0, 0)
   if handle == SUCCESS
@@ -2098,7 +2130,8 @@ PUB createFileNew(p_path) : handle
 '' Use closeFileHandle() when done to flush data and finalize size.
 ''
 '' @param p_path - Pointer to null-terminated path string
-'' @returns handle - File handle (0 to MAX_OPEN_FILES-1) on success, negative error code on failure
+'' @returns handle - Non-negative file handle on success, negative error code on failure.
+''                   Treat the value as opaque: only its sign is meaningful
 
   handle := send_command(CMD_CREATE, p_path, 0, 0, 0)
   if handle == SUCCESS
@@ -2111,7 +2144,8 @@ PUB createFileNew(p_path) : handle
 PUB closeFileHandle(handle) : status
 '' Close file handle - closes handle, flushing pending writes.
 '' For write handles, updates directory with final file size.
-'' After close, handle is invalid and slot is available for reuse.
+'' After close, the handle is refused with E_INVALID_HANDLE by every method, and stays
+'' refused after the driver reuses its slot for another open.
 ''
 '' *** IT ALSO REPORTS A FAILURE YOU MAY HAVE WALKED PAST. *** A mid-file write failure
 '' returns a PARTIAL COUNT rather than a negative code, so a caller who does not check the
@@ -2303,7 +2337,8 @@ PUB openDirectory(p_path) : handle
 '' Handles share the existing file handle pool (MAX_OPEN_FILES total).
 ''
 '' @param p_path - Pointer to null-terminated path string
-'' @returns handle - Handle (0 to MAX_OPEN_FILES-1) on success, negative error code on failure
+'' @returns handle - Non-negative directory handle on success, negative error code on failure.
+''                   Treat the value as opaque: only its sign is meaningful
 
   handle := send_command(CMD_OPEN_DIR, p_path, 0, 0, 0)
   if handle == SUCCESS
@@ -2554,7 +2589,8 @@ PUB createFileContiguous(p_path, file_size) : handle
 ''
 '' @param p_path - Pointer to null-terminated path string
 '' @param file_size - Expected file size in bytes (determines cluster count)
-'' @returns handle - Handle (0 to MAX_OPEN_FILES-1) on success, or negative error code
+'' @returns handle - Non-negative file handle on success, or negative error code.
+''                   Treat the value as opaque: only its sign is meaningful
 
   handle := send_command(CMD_CREATE_CONTIGUOUS, p_path, file_size, 0, 0)
   if handle == SUCCESS
@@ -2598,6 +2634,10 @@ PUB startReadHandle(handle, p_buffer, count) : status
 '' blocking API call from that cog (readHandle, closeFileHandle, unmount, ...)
 '' returns E_ASYNC_BUSY until the op is collected or cancelled. Other cogs' blocking
 '' calls serialize behind the lock as usual.
+''
+'' THE HANDLE IS CHECKED BY THE WORKER, NOT HERE. A handle that is closed, stale or was
+'' never issued still starts and returns PENDING; the operation then does nothing, and
+'' getResult() returns E_INVALID_HANDLE.
 ''
 '' @param handle - Valid read handle
 '' @param p_buffer - Pointer to destination buffer
@@ -2646,7 +2686,9 @@ PUB startWriteHandle(handle, p_buffer, count) : status
 ''
 '' ONE ASYNC OPERATION AT A TIME, ACROSS THE WHOLE DRIVER -- see startReadHandle(),
 '' including the prompt-busy and in-flight blocking-API rules. The operation belongs
-'' to the cog that started it; only that cog may collect or cancel it.
+'' to the cog that started it; only that cog may collect or cancel it. A closed, stale
+'' or unissued handle is refused by the worker, as for startReadHandle(): getResult()
+'' returns E_INVALID_HANDLE and nothing is written.
 ''
 '' @param handle - Valid write handle
 '' @param p_buffer - Pointer to source data
@@ -2860,7 +2902,7 @@ PUB ERROR() : status
 
   status := LONG[@last_error][COGID()]
 
-PUB handleError(handle) : status
+PUB handleError(handle) : status | slot
 '' Get why the last read or write on this handle came up short.
 '' Returns SUCCESS (0) if that operation transferred everything it was asked for --
 '' or stopped at a genuine end of file -- and the negative error code if it did not.
@@ -2891,12 +2933,14 @@ PUB handleError(handle) : status
 ''
 '' @param handle - Handle previously read from or written to
 '' @returns status - SUCCESS (0), or the negative error code from the last read/write on
-''                   this handle; E_INVALID_HANDLE if the handle is out of range or closed
+''                   this handle; E_INVALID_HANDLE if the handle is not one the driver issued
+''                   or has been closed, even when its slot now belongs to another open
+' @local slot - The handle's slot, decoded by validateHandle()
 
-  if NOT validateHandle(handle)
+  if (slot := validateHandle(handle)) < 0
     status := E_INVALID_HANDLE                          ' Better than the SUCCESS a freed slot holds -- a closed handle has no outcome to report
   else
-    status := h_error[handle]
+    status := h_error[slot]
 
 PUB lastFlushError() : status
 '' Get the first failure seen by an AUTOMATIC background flush since the last clear.
@@ -5938,11 +5982,16 @@ PRI set_error(error_code) : code_out
   LONG[@last_error][COGID()] := error_code
   code_out := error_code
 
-PRI fs_worker() | cur_cmd, wr_status
+PRI fs_worker() | cur_cmd, wr_status, slot
 ' Worker cog main loop - runs in the dedicated worker cog.
 ' Owns the SPI pins and handles all filesystem operations.
 '
+' HANDLE TOKENS EXIST ONLY AT THIS BOUNDARY. A handle command's pb_param0 is decoded here
+' by validateHandle() into a slot, and only the slot goes on to a do_*_h worker; an open's
+' slot is encoded here by handleToken() on the way out. Every worker below works on slots.
+'
 ' @local cur_cmd - Current command being processed
+' @local slot - Handle slot decoded from pb_param0 by a handle command
 
   DEBUG[CH_API]("  [fs_worker] Starting on cog ", udec_(COGID()))
 
@@ -6194,80 +6243,101 @@ PRI fs_worker() | cur_cmd, wr_status
 #endif
 
       ' Handle-Based File Commands
+      ' An open returns a slot or an error; handleToken() gives the caller the token.
+      ' Every other handle command decodes pb_param0 with validateHandle() and hands the
+      ' worker the slot -- an invalid or stale token is answered E_INVALID_HANDLE here.
       CMD_OPEN_READ:
-        pb_data0 := do_open_read(pb_param0)                                     ' Returns handle or error
+        pb_data0 := handleToken(do_open_read(pb_param0))                        ' Returns handle token or error
         pb_status := pb_data0 < 0 ? pb_data0 : SUCCESS
 
       CMD_OPEN_WRITE:
-        pb_data0 := do_open_write(pb_param0)                                    ' Returns handle or error
+        pb_data0 := handleToken(do_open_write(pb_param0))                       ' Returns handle token or error
         pb_status := pb_data0 < 0 ? pb_data0 : SUCCESS
 
       CMD_CREATE:
-        pb_data0 := do_create(pb_param0)                                        ' Returns handle or error
+        pb_data0 := handleToken(do_create(pb_param0))                           ' Returns handle token or error
         pb_status := pb_data0 < 0 ? pb_data0 : SUCCESS
 
       CMD_CLOSE_H:
-        pb_status := do_close_h(pb_param0)                                      ' param0 = handle
+        if (slot := validateHandle(pb_param0)) < 0                              ' param0 = handle token
+          pb_status := slot
+        else
+          pb_status := do_close_h(slot)
 
       CMD_READ_H:
-        pb_data0 := do_read_h(pb_param0, pb_param1, pb_param2)                  ' handle, buffer, count -> bytes_read
+        if (slot := validateHandle(pb_param0)) < 0
+          pb_data0 := slot
+        else
+          pb_data0 := do_read_h(slot, pb_param1, pb_param2)                     ' slot, buffer, count -> bytes_read
         pb_status := pb_data0 < 0 ? pb_data0 : SUCCESS
 
       CMD_WRITE_H:
-        pb_data0 := do_write_h(pb_param0, pb_param1, pb_param2)                 ' handle, buffer, count -> bytes_written
+        if (slot := validateHandle(pb_param0)) < 0
+          pb_data0 := slot
+        else
+          pb_data0 := do_write_h(slot, pb_param1, pb_param2)                    ' slot, buffer, count -> bytes_written
         pb_status := pb_data0 < 0 ? pb_data0 : SUCCESS
 
       CMD_SEEK_H:
-        pb_status := do_seek_h(pb_param0, pb_param1)                            ' handle, position
+        if (slot := validateHandle(pb_param0)) < 0
+          pb_status := slot
+        else
+          pb_status := do_seek_h(slot, pb_param1)                               ' slot, position
 
       CMD_TELL_H:
-        if validateHandle(pb_param0)
-          if h_flags[pb_param0] & HF_DIR
-            pb_status := E_NOT_A_DIR_HANDLE
-          else
-            pb_data0 := h_position[pb_param0]
-            pb_status := SUCCESS
+        if (slot := validateHandle(pb_param0)) < 0
+          pb_status := slot
+        elseif h_flags[slot] & HF_DIR
+          pb_status := E_NOT_A_DIR_HANDLE
         else
-          pb_status := E_INVALID_HANDLE
+          pb_data0 := h_position[slot]
+          pb_status := SUCCESS
 
       CMD_FILESIZE_H:
-        if validateHandle(pb_param0)
-          if h_flags[pb_param0] & HF_DIR
-            pb_status := E_NOT_A_DIR_HANDLE
-          else
-            pb_data0 := h_size[pb_param0]
-            pb_status := SUCCESS
+        if (slot := validateHandle(pb_param0)) < 0
+          pb_status := slot
+        elseif h_flags[slot] & HF_DIR
+          pb_status := E_NOT_A_DIR_HANDLE
         else
-          pb_status := E_INVALID_HANDLE
+          pb_data0 := h_size[slot]
+          pb_status := SUCCESS
 
       CMD_SYNC_H:
-        pb_status := do_sync_h(pb_param0)                                       ' handle
+        if (slot := validateHandle(pb_param0)) < 0
+          pb_status := slot
+        else
+          pb_status := do_sync_h(slot)
 
       CMD_SYNC_ALL:
         pb_status := do_sync_all()
 
       CMD_EOF_H:
-        if validateHandle(pb_param0)
-          if h_flags[pb_param0] & HF_DIR
-            pb_status := E_NOT_A_DIR_HANDLE
-          else
-            pb_data0 := h_position[pb_param0] >= h_size[pb_param0] ? 1 : 0
-            pb_status := SUCCESS
+        if (slot := validateHandle(pb_param0)) < 0
+          pb_status := slot
+        elseif h_flags[slot] & HF_DIR
+          pb_status := E_NOT_A_DIR_HANDLE
         else
-          pb_status := E_INVALID_HANDLE
+          pb_data0 := h_position[slot] >= h_size[slot] ? 1 : 0
+          pb_status := SUCCESS
 
       ' Directory Handle Commands
       CMD_OPEN_DIR:
-        pb_data0 := do_open_dir(pb_param0)                                      ' Returns handle or error
+        pb_data0 := handleToken(do_open_dir(pb_param0))                         ' Returns handle token or error
         pb_status := pb_data0 < 0 ? pb_data0 : SUCCESS
 
       CMD_READ_DIR_H:
-        pb_status := do_read_dir_h(pb_param0)
+        if (slot := validateHandle(pb_param0)) < 0
+          pb_status := slot
+        else
+          pb_status := do_read_dir_h(slot)
         if pb_status == SUCCESS
           pb_data0 := @entry_buffer
 
       CMD_CLOSE_DIR_H:
-        pb_status := do_close_dir_h(pb_param0)
+        if (slot := validateHandle(pb_param0)) < 0
+          pb_status := slot
+        else
+          pb_status := do_close_dir_h(slot)
 
       CMD_SET_VOL_LABEL:
         pb_status := do_set_vol_label(pb_param0)
@@ -6281,7 +6351,7 @@ PRI fs_worker() | cur_cmd, wr_status
         pb_status := do_compact_file(pb_param0)
 
       CMD_CREATE_CONTIGUOUS:
-        pb_data0 := do_create_contiguous(pb_param0, pb_param1)
+        pb_data0 := handleToken(do_create_contiguous(pb_param0, pb_param1))     ' Returns handle token or error
         pb_status := pb_data0 < 0 ? pb_data0 : SUCCESS
 #endif
 
@@ -6459,10 +6529,12 @@ PRI send_command(op_cmd, p0, p1, p2, p3) : status
 CON ' ---- Handle Management ----
 
 PRI allocateHandle() : handle | idx
-' Find and allocate a free handle slot by searching the handle table.
+' Find and allocate the lowest free handle slot by searching the handle table.
 ' NOTE: Does not set h_flags - caller must do that after populating handle state.
+' Returns the SLOT, which the open workers index with; the dispatcher turns it into the
+' caller's token with handleToken() once the open has succeeded.
 '
-' @returns handle - Handle index (0 to MAX_OPEN_FILES-1) on success, E_TOO_MANY_FILES if all in use
+' @returns handle - Slot (0 to MAX_OPEN_FILES-1) on success, E_TOO_MANY_FILES if all in use
 
   handle := E_TOO_MANY_FILES                            ' Default: no free slots
   repeat idx from 0 TO MAX_OPEN_FILES - 1
@@ -6470,13 +6542,30 @@ PRI allocateHandle() : handle | idx
       handle := idx
       quit                                              ' Found a free slot
 
+PRI handleToken(slot) : token
+' Turn an open worker's result into what the caller receives: a slot becomes its token,
+' (generation << 8) | slot, and an error code passes through unchanged.
+'
+' @param slot - Slot just opened, or a negative error code
+' @returns token - Handle token (never negative) for a slot, or the error code itself
+
+  if slot < 0
+    token := slot
+  else
+    token := (h_gen[slot] << HANDLE_SLOT_BITS) | slot   ' h_gen is kept within HANDLE_GEN_MASK, so bit 31 stays clear
+
 PRI freeHandle(handle)
 ' Release a handle back to the free pool - clears all state and marks slot as available.
 ' Does NOT validate handle - caller must ensure handle is valid.
 ' Does NOT flush dirty buffers - caller must do that before calling.
 '
-' @param handle - Handle index to release
+' Advances the slot's generation, so every token issued for the slot until now stops
+' validating. That is the whole of the stale-handle defence, and it is why h_gen is the one
+' piece of slot state this method never clears.
+'
+' @param handle - Slot to release
 
+  h_gen[handle] := (h_gen[handle] + 1) & HANDLE_GEN_MASK
   h_flags[handle] := HF_FREE
   h_attr[handle] := 0
   h_dir_offset[handle] := 0
@@ -6489,6 +6578,9 @@ PRI freeHandle(handle)
   h_buf_sector[handle] := -1                            ' Mark buffer as invalid
   h_error[handle] := SUCCESS                            ' Slot is reusable -- never hand a new file a stale error
   h_first_error[handle] := SUCCESS                      ' Ditto for the sticky latch -- do_close_h has already read it by now
+#ifdef SD_INCLUDE_DEFRAG
+  h_prealloc_end[handle] := 0                           ' A slot released with a contiguous file open must not hand its reservation to the next file
+#endif
 
 PRI setHandleError(handle, code)
 ' Record the reason for a handle operation's outcome in BOTH slots that need it.
@@ -6518,25 +6610,33 @@ PRI setHandleError(handle, code)
 ' structural rather than remembered. A stopping point added later cannot forget to latch,
 ' because there is nowhere else to record.
 '
-' @param handle - Valid handle index; caller has already validated it
+' @param handle - Slot of an open handle; caller has already validated it
 ' @param code - The reason: SUCCESS, or a negative error code
 
   h_error[handle] := code
   if code < 0 AND h_first_error[handle] == SUCCESS
     h_first_error[handle] := code                       ' First one wins -- a later failure does not displace it
 
-PRI validateHandle(handle) : bValid
-' Check if handle is valid and in use - fast guard function for handle operations.
+PRI validateHandle(token) : slot
+' Check a caller's handle token and decode it - the ONE place a token becomes a slot.
+' Every handle command and handle accessor calls this first and indexes the h_* arrays
+' only with what it returns; nothing else may mask or shift a token.
 '
-' @param handle - Handle index to validate
-' @returns bValid - TRUE if valid and in use, FALSE if invalid or free
+' A token is valid when it is non-negative, its slot field is below MAX_OPEN_FILES, that
+' slot is in use, and its generation field equals the slot's h_gen. A closed handle fails
+' the last test even after its slot has been reissued, because the release advanced h_gen.
+'
+' @param token - Handle token as the caller holds it
+' @returns slot - The slot (0 to MAX_OPEN_FILES-1) if the token is valid, otherwise
+'                 E_INVALID_HANDLE
 
-  if handle < 0 OR handle >= MAX_OPEN_FILES
-    bValid := FALSE
-  elseif h_flags[handle] == HF_FREE
-    bValid := FALSE
-  else
-    bValid := TRUE                                      ' Handle is valid and in use
+  slot := token & HANDLE_SLOT_MASK
+  if token < 0 OR slot >= MAX_OPEN_FILES
+    DEBUG[CH_FILE]("  [validateHandle] Not a handle (negative or slot out of range): ", sdec_(token))
+    slot := E_INVALID_HANDLE
+  elseif h_flags[slot] == HF_FREE OR (token >> HANDLE_SLOT_BITS) <> h_gen[slot]
+    DEBUG[CH_FILE]("  [validateHandle] Closed or stale handle: ", uhex_long_(token))
+    slot := E_INVALID_HANDLE                            ' Free, or a token from the slot's earlier occupant
 
 PRI isFileOpenForWrite(dir_sector, dir_offset) : bOpenForWrite
 ' Check if file is already open for write - enforces single-writer policy.
@@ -6587,14 +6687,15 @@ PRI getHandleBuffer(handle) : p_buffer
 ' Get pointer to handle's data buffer - each handle has a dedicated 512-byte buffer.
 ' Does NOT validate handle - caller must do that first.
 '
-' @param handle - Handle index
+' @param handle - Slot, never a caller's token
 ' @returns p_buffer - Address of the 512-byte buffer for this handle
 
   p_buffer := @h_buf + (handle << SECTOR_SHIFT)         ' handle * 512
 
 PRI initHandleTable() | idx
 ' Initialize all handles to free state - called during mount() for clean state.
-' Releases all handles and invalidates all buffer cache tracking.
+' Releases all handles and invalidates all buffer cache tracking. Each release advances the
+' slot's generation (freeHandle), so no handle issued before this mount validates after it.
 '
 ' @local idx - Loop variable
 
@@ -7097,7 +7198,8 @@ PRI do_open_read(p_path) : handle | start_cluster
 ' Each handle has its own position, enabling interleaved reads.
 '
 ' @param p_path - Pointer to null-terminated path string
-' @returns handle - Handle (0 to MAX_OPEN_FILES-1) on success, negative error code on failure
+' @returns handle - Slot (0 to MAX_OPEN_FILES-1) on success, which the dispatcher turns
+'                  into the caller's token; negative error code on failure
 ' @local start_cluster - Starting cluster of the file
 
 ' Allocate a handle slot
@@ -7141,7 +7243,8 @@ PRI do_open_write(p_path) : handle | start_cluster, current_cluster, fat_addr, f
 ' Position is set to end of file for appending.
 '
 ' @param p_path - Pointer to null-terminated path string
-' @returns handle - Handle (0 to MAX_OPEN_FILES-1) on success, negative error code on failure
+' @returns handle - Slot (0 to MAX_OPEN_FILES-1) on success, which the dispatcher turns
+'                  into the caller's token; negative error code on failure
 ' @local start_cluster - Starting cluster of the file
 ' @local current_cluster - Current cluster during FAT chain walk
 ' @local fat_addr - Address of FAT entry
@@ -7219,7 +7322,8 @@ PRI do_create(p_path) : handle | temp, first_cluster, wr_status, rd_status
 ' masquerade as a full disk.
 '
 ' @param p_path - Pointer to null-terminated path string
-' @returns handle - Handle (0 to MAX_OPEN_FILES-1) on success, E_FILE_EXISTS if the name
+' @returns handle - Slot (0 to MAX_OPEN_FILES-1) on success, which the dispatcher turns
+'                  into the caller's token; E_FILE_EXISTS if the name
 '                  is taken, E_TOO_MANY_FILES if the handle pool is exhausted,
 '                  E_DIR_FULL if the directory has no free slot and its chain has ended,
 '                  E_FILE_NOT_FOUND if the path itself is bad (these two share one branch
@@ -7316,16 +7420,11 @@ PRI do_close_h(handle) : status
 ' Close file handle - closes handle, flushing writes and updating directory.
 ' For write handles, the directory entry is updated with the final file size.
 '
-' @param handle - Handle to close
-' @returns status - SUCCESS (0), E_INVALID_HANDLE for a bad or closed handle,
-'                   E_NOT_A_DIR_HANDLE if the handle is a directory handle
+' @param handle - Slot to close, already decoded by validateHandle() in the dispatcher
+' @returns status - SUCCESS (0), E_NOT_A_DIR_HANDLE if the handle is a directory handle
+'                   (the dispatcher answers E_INVALID_HANDLE for a bad or closed token)
 
-' Validate handle
-
-  if NOT validateHandle(handle)
-    DEBUG[CH_FILE]("  [do_close_h] Invalid handle: ", sdec_(handle))
-    status := E_INVALID_HANDLE
-  elseif h_flags[handle] & HF_DIR
+  if h_flags[handle] & HF_DIR
     status := E_NOT_A_DIR_HANDLE
   else
     ' Close IS "sync, then free": the data flush, the publish gate (no size
@@ -7369,7 +7468,7 @@ PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset,
 ' before any byte moved, the exit guard at the tail of this method returns h_error rather
 ' than a zero, because zero is the value every read loop is written to stop on.
 '
-' @param handle - Valid read handle
+' @param handle - Slot of a read handle, already decoded by validateHandle() in the dispatcher
 ' @param p_buffer - Pointer to destination buffer
 ' @param count - Number of bytes to read
 ' @returns bytes_read - Bytes actually read; 0 ONLY at a genuine end of file; negative on
@@ -7382,12 +7481,7 @@ PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset,
 ' @local fat_addr - Address of FAT entry
 ' @local next_cluster - Next cluster in chain
 
-' Validate handle
-
-  if NOT validateHandle(handle)
-    DEBUG[CH_FILE]("  [do_read_h] Invalid handle: ", sdec_(handle))
-    bytes_read := E_INVALID_HANDLE
-  elseif h_flags[handle] & HF_DIR
+  if h_flags[handle] & HF_DIR
     bytes_read := E_NOT_A_DIR_HANDLE
     setHandleError(handle, E_NOT_A_DIR_HANDLE)
   elseif h_size[handle] - h_position[handle] <= 0
@@ -7554,7 +7648,8 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
 ' reason to h_error[handle]: SUCCESS on entry, the specific code at each stopping point.
 ' Public writers get it from handleError().
 '
-' @param handle - Valid write handle (must have HF_WRITE set)
+' @param handle - Slot of a write handle (must have HF_WRITE set), already decoded by
+'                 validateHandle() in the dispatcher
 ' @param p_buffer - Pointer to source data buffer
 ' @param count - Number of bytes to write
 ' @returns bytes_written - Number of bytes written, negative on error
@@ -7564,12 +7659,7 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
 ' @local to_write - Bytes to write to current sector
 ' @local new_cluster - Newly allocated cluster
 
-' Validate handle
-
-  if NOT validateHandle(handle)
-    DEBUG[CH_FILE]("  [do_write_h] Invalid handle: ", sdec_(handle))
-    bytes_written := E_INVALID_HANDLE
-  elseif h_flags[handle] & HF_DIR
+  if h_flags[handle] & HF_DIR
     bytes_written := E_NOT_A_DIR_HANDLE
     setHandleError(handle, E_NOT_A_DIR_HANDLE)
   elseif NOT (h_flags[handle] & HF_WRITE)
@@ -7756,7 +7846,7 @@ PRI do_seek_h(handle, position) : status | target_cluster_idx, cluster, idx, fat
 ' Handle-based seek - seeks to absolute position in file.
 ' Position must be <= file size (no seeking past EOF).
 '
-' @param handle - Valid file handle
+' @param handle - Slot of a file handle, already decoded by validateHandle() in the dispatcher
 ' @param position - Absolute byte position to seek to
 ' @returns status - SUCCESS (0) on success, negative error code on failure
 ' @local target_cluster_idx - Target cluster index from start
@@ -7765,12 +7855,7 @@ PRI do_seek_h(handle, position) : status | target_cluster_idx, cluster, idx, fat
 ' @local fat_addr - Address of FAT entry
 ' @local sector_in_cluster - Sector offset within cluster
 
-' Validate handle
-
-  if NOT validateHandle(handle)
-    DEBUG[CH_FILE]("  [do_seek_h] Invalid handle: ", sdec_(handle))
-    status := E_INVALID_HANDLE
-  elseif h_flags[handle] & HF_DIR
+  if h_flags[handle] & HF_DIR
     status := E_NOT_A_DIR_HANDLE
   elseif position > h_size[handle]
     ' Validate position is within file
@@ -7838,7 +7923,7 @@ PRI flushHandleBuffer(handle) : status | p_buf, wr_status
 ' and invalidateCacheRange()'s dirty-handle exemption depends on this exact
 ' ordering -- writeSector is called while HF_DIRTY is still set).
 '
-' @param handle - Valid file handle
+' @param handle - Slot of an open file handle
 ' @returns status - SUCCESS (0), or the write's own card-level code if it failed
 ' @local p_buf - Pointer to handle's buffer
 
@@ -7878,17 +7963,15 @@ PRI do_sync_h(handle) : status | wr_status, rd_status
 ' Sync handle buffer to disk - flushes pending writes and updates directory.
 ' Does NOT close handle - file remains open for further operations.
 '
-' @param handle - Valid file handle
-' @returns status - SUCCESS (0), E_INVALID_HANDLE for a bad or closed handle,
-'                   E_NOT_A_DIR_HANDLE if the handle is a directory handle,
+' Takes a SLOT that is in use, never a caller's token: CMD_SYNC_H decodes the token in the
+' dispatcher, and do_close_h, do_sync_all and do_idle_flush pass slots they have already
+' checked.
+'
+' @param handle - Slot of an open file handle
+' @returns status - SUCCESS (0), E_NOT_A_DIR_HANDLE if the handle is a directory handle,
 '                   the failing write's or read's own card-level code
 
-' Validate handle
-
-  if NOT validateHandle(handle)
-    DEBUG[CH_FILE]("  [do_sync_h] Invalid handle: ", sdec_(handle))
-    status := E_INVALID_HANDLE
-  elseif h_flags[handle] & HF_DIR
+  if h_flags[handle] & HF_DIR
     status := E_NOT_A_DIR_HANDLE
   else
     DEBUG[CH_FILE]("  [do_sync_h] Syncing handle=", udec_(handle), " flags=", uhex_byte_(h_flags[handle]))
@@ -8016,7 +8099,8 @@ PRI do_open_dir(p_path) : handle | start_cluster
 ' Directory handles share the existing handle pool with file handles.
 '
 ' @param p_path - Pointer to null-terminated path string ("." or "" for CWD)
-' @returns handle - Handle (0 to MAX_OPEN_FILES-1) on success, negative error code on failure
+' @returns handle - Slot (0 to MAX_OPEN_FILES-1) on success, which the dispatcher turns
+'                  into the caller's token; negative error code on failure
 ' @local start_cluster - Starting cluster of the directory
 
 ' Allocate a handle slot
@@ -8066,9 +8150,10 @@ PRI do_read_dir_h(handle) : status | p_hbuf, offset, char, attrib, cluster, fat_
 ' volume-label entries.
 ' Copies valid entry into entry_buffer for caller to inspect via fileName()/attributes().
 '
-' @param handle - Valid directory handle (must have HF_DIR flag)
+' @param handle - Slot of a directory handle (must have HF_DIR flag), already decoded by
+'                 validateHandle() in the dispatcher
 ' @returns status - SUCCESS on a valid entry, E_FILE_NOT_FOUND at end of directory,
-'                   E_INVALID_HANDLE for a bad or non-directory handle, E_BAD_CHAIN when the
+'                   E_INVALID_HANDLE for a non-directory handle, E_BAD_CHAIN when the
 '                   directory's cluster chain is cyclic (the card is fine, the volume is not),
 '                   the read's own code if a FAT or data sector read failed part-way through
 '                   the enumeration
@@ -8081,11 +8166,7 @@ PRI do_read_dir_h(handle) : status | p_hbuf, offset, char, attrib, cluster, fat_
 ' @local next_cluster - Next cluster in chain
 ' @local hops - Cluster hops taken by THIS call's scan (see the cap below)
 
-' Validate handle
-
-  if NOT validateHandle(handle)
-    status := E_INVALID_HANDLE
-  elseif NOT (h_flags[handle] & HF_DIR)
+  if NOT (h_flags[handle] & HF_DIR)
     status := E_INVALID_HANDLE
   else
     p_hbuf := getHandleBuffer(handle)
@@ -8164,12 +8245,11 @@ PRI do_read_dir_h(handle) : status | p_hbuf, offset, char, attrib, cluster, fat_
 PRI do_close_dir_h(handle) : status
 ' Close directory handle - releases handle back to pool.
 '
-' @param handle - Valid directory handle
-' @returns status - SUCCESS on success, E_INVALID_HANDLE if invalid
+' @param handle - Slot of a directory handle, already decoded by validateHandle() in the
+'                 dispatcher
+' @returns status - SUCCESS on success, E_INVALID_HANDLE if it is not a directory handle
 
-  if NOT validateHandle(handle)
-    status := E_INVALID_HANDLE
-  elseif NOT (h_flags[handle] & HF_DIR)
+  if NOT (h_flags[handle] & HF_DIR)
     status := E_INVALID_HANDLE
   else
     DEBUG[CH_DIR]("  [do_close_dir_h] Closing handle=", udec_(handle))
@@ -9774,7 +9854,8 @@ PRI do_create_contiguous(p_path, file_size) : handle | cluster_count, new_first,
 '
 ' @param p_path - Pointer to null-terminated path string
 ' @param file_size - Expected file size in bytes
-' @returns handle - Handle on success, negative error code on failure
+' @returns handle - Slot on success, which the dispatcher turns into the caller's token;
+'                  negative error code on failure
 
 ' Calculate clusters needed
 

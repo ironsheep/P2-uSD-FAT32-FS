@@ -1,7 +1,7 @@
 # Migration Guide -- P2-uSD-FAT32-FS v1.8.0
 
 If you have code written for v1.7.x, this guide covers what changed in v1.8.0 for the raw
-multi-sector calls.
+multi-sector calls and for file and directory handles.
 
 For the full picture of how error reporting now works, see
 [ERROR-HANDLING-GUIDE.md](ERROR-HANDLING-GUIDE.md).
@@ -69,6 +69,26 @@ is the negative `E_METADATA_PROTECTED`, and `lastRawSectorCount()` reads 0.
 
 ---
 
+## 4. A handle is an opaque token, not a slot number
+
+In v1.7.x `openFileRead()`, `openFileWrite()`, `createFileNew()` and `openDirectory()`
+returned the pool slot itself, 0 to `MAX_OPEN_FILES`-1. In v1.8.0 they return a token: the
+slot in the low byte and, above it, a count of how many times that slot has been reused.
+The value is still non-negative on success and negative on error, so the usual
+`if h < 0` check is unchanged.
+
+Why: in v1.7.x a closed handle's number was handed to the next file opened. A cog still
+holding the old number would then read, write or close that other file without any error.
+A token for a closed handle is now refused with `E_INVALID_HANDLE` (-91), even after its
+slot has been reused.
+
+**What to change:** if your code uses a handle as an array index (`myState[h]`), keep your
+own mapping, or index by `h & sd.HANDLE_SLOT_MASK`, which is the slot. Do not compare a
+handle against 0..5, and do not store a handle across an `unmount()` and `mount()`: every
+handle from before the mount is refused afterwards.
+
+---
+
 ## Summary: what actually breaks
 
 1. Any comparison of `readSectorsRaw()`/`writeSectorsRaw()`'s return against the requested
@@ -77,6 +97,8 @@ is the negative `E_METADATA_PROTECTED`, and `lastRawSectorCount()` reads 0.
 2. Code that writes raw sectors below a mounted volume's boot sector -- now refused with
    `E_METADATA_PROTECTED`; use `initCardOnly()` or `unmount()` first if that write is
    intentional.
+3. Code that uses a file or directory handle as an array index, or expects handles to be
+   0 to `MAX_OPEN_FILES`-1. Use `h & sd.HANDLE_SLOT_MASK` or your own mapping.
 
 Everything else about these two methods -- their parameters, and the shape of a partial
 transfer -- is unchanged.

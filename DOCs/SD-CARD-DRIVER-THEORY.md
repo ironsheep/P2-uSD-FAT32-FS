@@ -274,7 +274,19 @@ All cog-to-worker communication flows through shared hub RAM variables:
 
 ### Unified Handle Pool
 
-File handles and directory handles share a single pool of `MAX_OPEN_FILES` slots (default 6, user-configurable). Each slot can hold either a file or a directory enumeration handle.
+File handles and directory handles share a single pool of `MAX_OPEN_FILES` slots (default 6, user-configurable, at most 256). Each slot can hold either a file or a directory enumeration handle.
+
+### Handle Tokens
+
+The value an open returns is not the slot number. It is a token:
+
+```
+handle = (generation << 8) | slot      bits 0-7 slot, bits 8-30 generation, bit 31 clear
+```
+
+`h_gen[slot]` holds each slot's generation. `freeHandle()` advances it on every release, and nothing else ever writes it: not `initHandleTable()`, mount, unmount, `stop()` or `start()`. Only program load zeroes it. Every handle command is decoded once, in the worker's dispatcher, by `validateHandle()`: the token must be non-negative, its slot below `MAX_OPEN_FILES` and in use, and its generation equal to `h_gen[slot]`. The `do_*_h` workers receive the slot only. The open commands return a slot, and the dispatcher turns it into the token with `handleToken()`. `handleError()` runs in the caller's cog and uses the same `validateHandle()`.
+
+The reason is a closed handle whose slot has been reused. With bare slot numbers, a stale copy of a closed handle, in this cog or any other, names whichever file next takes the slot, and a write or close through it acts on that file. With tokens it fails the generation check and is refused with `E_INVALID_HANDLE`. The generation wraps within 23 bits, so a token value recurs only after 8,388,608 releases of one slot. Bit 31 is always clear, so a token can never be mistaken for an error code. Callers must treat a handle as opaque; only its sign means anything.
 
 ### Handle Flags
 
@@ -292,6 +304,7 @@ Each handle slot contains:
 
 | Array | Type | File Use | Directory Use |
 |-------|------|----------|---------------|
+| `h_gen` | LONG | Slot generation (upper field of the token); never cleared | Same |
 | `h_flags` | BYTE | HF_READ or HF_WRITE | HF_DIR |
 | `h_attr` | BYTE | FAT attributes byte | Directory attributes |
 | `h_start_clus` | LONG | First cluster of file | First cluster of directory |
@@ -308,20 +321,24 @@ Each handle slot contains:
 ### Handle Lifecycle
 
 ```
-allocateHandle()     Find free slot (h_flags == HF_FREE)
+allocateHandle()     Find lowest free slot (h_flags == HF_FREE)
        |
        v
   Populate state     Caller sets h_flags, h_start_clus, h_sector, etc.
        |
        v
+  handleToken()      Dispatcher returns (h_gen[slot] << 8) | slot to the caller
+       |
+       v
   Use handle          readHandle / writeHandle / readDirectoryHandle
+                      (validateHandle() decodes the token to the slot)
        |
        v
   closeFileHandle()   Flush dirty buffer, update dir entry, freeHandle()
   or closeDirectoryHandle()
        |
        v
-  freeHandle()        Clear all state, h_flags := HF_FREE
+  freeHandle()        Advance h_gen[slot], clear all other state, h_flags := HF_FREE
 ```
 
 ### Handle Type Guards
@@ -424,26 +441,29 @@ MAX_OPEN_FILES = (N × peak_handles_per_cog) + headroom
 | 3 cogs, single file + dir each | 3 | 2 | +1 | 7 |
 | 3 cogs, each does file copy | 3 | 2 | +2 | 8 |
 
-**Incremental memory cost** for additional handles (552 bytes each: 40 bytes state + 512 bytes buffer; 556 with `SD_INCLUDE_DEFRAG`):
+**Incremental memory cost** for additional handles (556 bytes each: 44 bytes state + 512 bytes buffer; 560 with `SD_INCLUDE_DEFRAG`):
 
 | MAX_OPEN_FILES | Handle Memory | Delta from 4 |
 |----------------|---------------|--------------|
-| 4 (old default) | 2,208 bytes | — |
-| 6 (recommended) | 3,312 bytes | +1,104 |
-| 8 | 4,416 bytes | +2,208 |
-| 10 | 5,520 bytes | +3,312 |
+| 4 (old default) | 2,224 bytes | — |
+| 6 (recommended) | 3,336 bytes | +1,112 |
+| 8 | 4,448 bytes | +2,224 |
+| 10 | 5,560 bytes | +3,336 |
 
-**Recommended default: 6.** This covers the common case of 2–3 cogs with mixed file and directory operations, providing 2 handles per active cog plus room for a directory enumeration or transient open. The cost is 1,104 bytes above the previous default — a modest investment from the P2's 512KB hub RAM that avoids `E_TOO_MANY_FILES` errors during normal multi-cog operation. Applications with a single file-using cog can reduce to 2 or 3; applications where every cog does file I/O should size to their actual peak demand.
+**Recommended default: 6.** This covers the common case of 2–3 cogs with mixed file and directory operations, providing 2 handles per active cog plus room for a directory enumeration or transient open. The cost is 1,112 bytes above the previous default — a modest investment from the P2's 512KB hub RAM that avoids `E_TOO_MANY_FILES` errors during normal multi-cog operation. Applications with a single file-using cog can reduce to 2 or 3; applications where every cog does file I/O should size to their actual peak demand.
 
-To override, define `MAX_OPEN_FILES` in the top-level object's CON block before the OBJ declaration:
+The value may be at most 256, the size of a handle token's slot field; a larger one fails the build with a divide-by-zero error at the driver's `_HANDLE_SLOTS_FIT` constant.
+
+To override, set `MAX_OPEN_FILES` on the OBJ declaration. A constant of the same name in your own CON block does
+not reach the driver; Spin2 passes a child's constant only through the declaration's override list:
 
 ```spin2
-CON
-  MAX_OPEN_FILES = 8          ' 3 cogs doing file copy + headroom
-
 OBJ
-  sd : "micro_sd_fat32_fs"
+  sd : "micro_sd_fat32_fs" | MAX_OPEN_FILES = 8     ' 3 cogs doing file copy + headroom
 ```
+
+The driver is a singleton, so every declaration of it in the program must give the same value. A declaration with a
+different value builds a second, independent copy of the driver's state, and nothing reports it.
 
 ## Card Compatibility Handling
 
@@ -1352,7 +1372,7 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | `E_NO_LOCK` | -64 | Could not acquire hardware lock |
 | `E_NO_COG` | -65 | No free cog to run the worker (all eight in use) |
 | `E_TOO_MANY_FILES` | -90 | All handle slots in use |
-| `E_INVALID_HANDLE` | -91 | Handle out of range or not open |
+| `E_INVALID_HANDLE` | -91 | Not a handle the driver issued, or a closed one (even after its slot is reused) |
 | `E_FILE_ALREADY_OPEN` | -92 | File already open for writing |
 | `E_NOT_A_DIR_HANDLE` | -93 | Wrong handle type for operation |
 | `E_ASYNC_BUSY` | -95 | An async operation is already in flight -- returned by a second `start*()`, and by ANY blocking API call from the cog that owns the in-flight operation |

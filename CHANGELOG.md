@@ -186,6 +186,20 @@ behave alike, and high-speed mode can be left without stranding the card.
   is now refused rather than allowed through, returning `E_METADATA_PROTECTED`; use
   `initCardOnly()` or `unmount()` first if that write is intentional.
 
+- **A file or directory handle is now an opaque value, and a closed one stays closed.**
+  Handles used to be the number of a slot in the driver's handle pool, 0 to 5 with the
+  default six, and closing a handle gave its number straight to the next open. A copy of
+  a closed handle — kept by mistake, or held by another cog — then named whichever file
+  opened next, and a write or a close through it acted on that file without any error.
+  Each handle now also carries a count of how many times its slot has been released, so
+  a closed handle is refused with `E_INVALID_HANDLE` by every handle method, even after
+  its slot has gone to another open, and so is a handle kept across `unmount()` and the
+  next `mount()`. A valid handle is still never negative and every error code still is,
+  so `if h < 0` and `if h >= 0` work as before. **If your program uses a handle as an
+  array index, or expects it to be smaller than `MAX_OPEN_FILES`, keep your own mapping
+  instead** — handle values are now large and should be treated as opaque. Only the sign
+  is meaningful.
+
 - **`isHighSpeedActive()` reports the card's mode, not a clock threshold.** It
   previously answered `TRUE` only at 50 MHz or above. The SPI clock is
   `sysclk / (2 x hp)` with integer `hp`, so most system clocks cannot produce

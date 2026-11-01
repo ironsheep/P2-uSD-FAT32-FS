@@ -76,7 +76,7 @@ The driver uses a handle-based file API that supports **multiple files and direc
 
 ### Key Concepts
 
-**File Handles:** Each open file returns a handle (0-5, with the default 6 handles). Use this handle for all subsequent operations on that file.
+**File Handles:** Each open file returns a handle: a non-negative value on success, a negative error code on failure. Use this handle for all subsequent operations on that file. Treat the value as opaque — only its sign is meaningful. It is not a small index (do not use it to index your own arrays), and a closed handle stays closed: every method refuses it with `E_INVALID_HANDLE`, even after the driver has given its pool slot to another open.
 
 **Single-Writer Policy:** Only one write handle per file is allowed. Different files can be open for writing simultaneously.
 
@@ -860,7 +860,7 @@ The P2 has 8 cogs, and the SD driver is designed for safe concurrent access from
 
 - **Its own current working directory (CWD)** — cog A can navigate to `/LOGS` while cog B works in `/DATA`
 - **Its own error slot** — `error()` returns the last error for the calling cog only
-- **Shared file handles** — handles are allocated from a common pool and can be used from any cog
+- **Shared file handles** — handles are allocated from a common pool and can be used from any cog. A handle one cog has closed is refused (`E_INVALID_HANDLE`) in every cog, so a stale copy held elsewhere cannot act on the file that next takes its slot
 
 ### Singleton Pattern
 
