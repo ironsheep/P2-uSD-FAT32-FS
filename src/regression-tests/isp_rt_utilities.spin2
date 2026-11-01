@@ -75,6 +75,21 @@ CON
 
   HELPER_SLOTS       = COG_HELPER_LAST - COG_HELPER_BASE + 1      ' helper stacks the stack verdict can report
 
+#ifdef RT_MEM_WATCH
+  ' *** THE MEMORY WATCH (build with -D RT_MEM_WATCH). *** Cog 0 copies hub from $0 up to its
+  ' own stack when the suite starts, then on every poll compares each MW_BLOCK-byte block with
+  ' its copy and prints the bytes that changed: address, old value, new value, and when. Code
+  ' never changes, so a reported address that a .map of the same build places inside a
+  ' method is a write by something that must not have written there. Blocks that hold
+  ' variables, buffers and stacks change legitimately, so each block is reported at most
+  ' MW_REPORTS times and MW_DIFFS bytes per report, which bounds the output.
+  MW_BLOCK           = 512
+  MW_COPY_BYTES      = 128 * 1024   ' larger than any suite's hub use below cog 0's stack
+  MW_MAX_BLOCKS      = MW_COPY_BYTES / MW_BLOCK + 8
+  MW_REPORTS         = 2
+  MW_DIFFS           = 4
+  MW_CRC_POLY        = $EDB8_8320
+#endif
 
 OBJ ' suite-cog stack measurement
 
@@ -131,6 +146,20 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
   helperStacks      LONG    0            ' Base of the helper-stack array, 0 = none registered
   helperCount       LONG    0            ' How many helper stacks
   helperLongs       LONG    0            ' The usable length of each, in longs
+
+#ifdef RT_MEM_WATCH
+DAT { memory watch -- written and read by cog 0 only }
+
+' The watch's own state lies inside the range it watches, so it skips itself: every block
+' that overlaps mwBlockCrc .. the end of mwCopy is left out, and the baseline line says so.
+  mwBlockCrc        LONG    0[MW_MAX_BLOCKS]   ' CRC of each watched block at its last copy
+  mwReports         BYTE    0[MW_MAX_BLOCKS]   ' How many times each block has been reported
+  mwEnd             LONG    0                  ' First address past the watched range
+  mwSkipLo          LONG    0                  ' First skipped block (the watch's own state)
+  mwSkipHi          LONG    0                  ' First block after the skipped ones
+  mwChanged         LONG    0                  ' Blocks reported at least once
+  mwCopy            BYTE    0[MW_COPY_BYTES]
+#endif
 
 DAT { card profile cache - populated by cacheCardProfile() }
 
@@ -1040,6 +1069,9 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorker
 
   started := getms()
   nextTick := PROGRESS_MS
+#ifdef RT_MEM_WATCH
+  memWatchBaseline(@pWhen)
+#endif
 
   ' A reading BEFORE the first tick. Without it the earliest sample is PROGRESS_MS in,
   ' and for a suite that saturates its stack early, the
@@ -1050,6 +1082,9 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorker
   repeat
     waitms(POLL_MS)
     elapsed := getms() - started
+#ifdef RT_MEM_WATCH
+    memWatchScan(elapsed)
+#endif
     ' One short line per tick. The suite that HANGS is the one whose stack we most want,
     ' and it is exactly the one that never reaches the summary below -- so the reading has
     ' to already be in the log by the time the harness gives up on it.
@@ -1073,6 +1108,9 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorker
       startTest(@"suite cog finished within its budget")
       recordFail()
 
+#ifdef RT_MEM_WATCH
+  debug("* MEM WATCH END: ", udec_(mwChanged), " block(s) changed after the baseline")
+#endif
   reportStackVerdict(pWhen, pWorkerState, pStack, nStackLongs)
 
   debug("* SUITE STACK WATERMARK: ", udec_(peak), " of ", udec_(nStackLongs), " longs")
@@ -1092,6 +1130,62 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorker
     recordFail()
 
 CON ' ---- Private helpers ----
+#ifdef RT_MEM_WATCH
+PRI memWatchBaseline(pTop) | addr, blk
+' Copy every watched block and record its CRC. The range is $0 up to the block that holds
+' pTop, an address on cog 0's own stack: below it are the interpreter, every object image
+' and every VAR block; from it up is cog 0's stack, which changes on every call.
+'
+' @param pTop - An address in the observer's own stack frame
+' @local addr - Start of the block being copied
+' @local blk - Index of that block in mwBlockCrc, mwReports and mwCopy
+
+  mwSkipLo := @mwBlockCrc & !(MW_BLOCK - 1)
+  mwSkipHi := (@mwCopy + MW_COPY_BYTES + MW_BLOCK - 1) & !(MW_BLOCK - 1)
+  mwEnd := pTop & !(MW_BLOCK - 1)
+  if mwEnd - (mwSkipHi - mwSkipLo) > MW_COPY_BYTES
+    mwEnd := MW_COPY_BYTES + (mwSkipHi - mwSkipLo)
+  blk := 0
+  repeat addr from 0 to mwEnd - MW_BLOCK step MW_BLOCK
+    if addr < mwSkipLo OR addr >= mwSkipHi
+      bytemove(@mwCopy + blk * MW_BLOCK, addr, MW_BLOCK)
+      mwBlockCrc[blk] := getcrc(addr, MW_CRC_POLY, MW_BLOCK)
+      blk++
+  debug("* MEM WATCH BASELINE: $0 to ", uhex_long_(mwEnd), ", skipping ", uhex_long_(mwSkipLo), " to ", uhex_long_(mwSkipHi), " (the watch itself), ", udec_(blk), " blocks of ", udec_(MW_BLOCK))
+
+PRI memWatchScan(elapsedMs) | addr, blk, crc, offset, shown, pOld
+' Compare every watched block with its copy and report the bytes that changed, then take
+' the block's new contents as its copy.
+'
+' @param elapsedMs - Milliseconds since the suite cog was launched, printed with each change
+' @local addr - Start of the block being checked
+' @local blk - Its index in mwBlockCrc, mwReports and mwCopy
+' @local crc - Its CRC now
+' @local offset - Byte offset inside the block
+' @local shown - Changed bytes printed for this report
+' @local pOld - The block's copy
+
+  blk := 0
+  repeat addr from 0 to mwEnd - MW_BLOCK step MW_BLOCK
+    if addr < mwSkipLo OR addr >= mwSkipHi
+      crc := getcrc(addr, MW_CRC_POLY, MW_BLOCK)
+      if crc <> mwBlockCrc[blk]
+        pOld := @mwCopy + blk * MW_BLOCK
+        if mwReports[blk] < MW_REPORTS
+          if mwReports[blk] == 0
+            mwChanged++
+          mwReports[blk]++
+          shown := 0
+          repeat offset from 0 to MW_BLOCK - 1
+            if BYTE[addr + offset] <> BYTE[pOld + offset]
+              debug("* MEM WATCH t=", udec_(elapsedMs), " ms ", uhex_long_(addr + offset), " ", uhex_byte_(BYTE[pOld + offset]), " -> ", uhex_byte_(BYTE[addr + offset]), " (block ", uhex_long_(addr), " report ", udec_(mwReports[blk]), ")")
+              if ++shown >= MW_DIFFS
+                quit
+        bytemove(pOld, addr, MW_BLOCK)
+        mwBlockCrc[blk] := crc
+      blk++
+
+#endif
 
 PRI reportStackWatermark(depth, stackSizeLongs)
 ' Print the worker-cog stack high-water mark (retained across worker sessions by the

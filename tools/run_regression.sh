@@ -185,6 +185,7 @@ STOP_ON_FAILURE=false
 PREFLIGHT=true
 TEE_LOG=""
 STACK_REPORT=false
+MEM_WATCH=false
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -217,10 +218,12 @@ while [[ $# -gt 0 ]]; do
         --stop-on-failure) STOP_ON_FAILURE=true; shift ;;
         --no-preflight)    PREFLIGHT=false; shift ;;
         --stack-report)    STACK_REPORT=true; shift ;;
+        --mem-watch)       MEM_WATCH=true; shift ;;
         -h|--help)
             echo "Usage: $0 [--from <name>] [--include-format] [--compile-only] [--run-only]"
             echo "          [--external] [--no-reformat] [--reformat-only]"
             echo "          [--stop-on-failure] [--no-preflight] [--log <file>] [--stack-report]"
+            echo "          [--mem-watch]"
             echo "          [--no-clean-each]"
             echo ""
             echo "Options:"
@@ -252,6 +255,10 @@ while [[ $# -gt 0 ]]; do
             echo "                     per-suite watermark line) and collect the watermarks"
             echo "                     into the sweep summary. Release sizing input; see the"
             echo "                     formula at the STACK_SIZE CON in the driver."
+            echo "  --mem-watch        DIAGNOSTIC BUILD: compile every suite with"
+            echo "                     -D RT_MEM_WATCH. The observer on cog 0 copies hub at the"
+            echo "                     start and prints every byte that changes afterwards"
+            echo "                     (\"* MEM WATCH\" lines; see isp_rt_utilities.spin2)."
             echo ""
             echo "The card is treated as SCRATCH on hardware runs: a clean FAT32 baseline is"
             echo "established before the first suite and the card is reformatted around the"
@@ -311,6 +318,13 @@ STACK_DEFINE_FLAG=""
 if [[ "$STACK_REPORT" == "true" ]]; then
     STACK_FLAG="--stack-report"
     STACK_DEFINE_FLAG="-D SD_INCLUDE_STACK_REPORT"
+fi
+# The memory watch rides on the same two variables: run_test.sh passes `-D <sym>` through
+# to pnut-ts, and the compile phases append STACK_DEFINE_FLAG to theirs. Suites only, like
+# --stack-report: the support vehicles do not use the test framework.
+if [[ "$MEM_WATCH" == "true" ]]; then
+    STACK_FLAG="$STACK_FLAG -D RT_MEM_WATCH"
+    STACK_DEFINE_FLAG="$STACK_DEFINE_FLAG -D RT_MEM_WATCH"
 fi
 
 # --- Card-as-scratch (reformat) machinery -------------------------------------
@@ -936,6 +950,9 @@ else
 fi
 if [[ "$STACK_REPORT" == true ]]; then
     echo "  Build:       STACK MEASUREMENT (-D SD_INCLUDE_STACK_REPORT, enlarged worker stack)"
+fi
+if [[ "$MEM_WATCH" == true ]]; then
+    echo "  Build:       MEMORY WATCH (-D RT_MEM_WATCH, cog 0 reports every hub byte that changes)"
 fi
 echo ""
 
