@@ -2,7 +2,7 @@
 #
 # compile_one.sh - Scoped compile gate: build only what one changed path can reach
 #
-# Usage: ./compile_one.sh [-D <sym>]... <path>
+# Usage: ./compile_one.sh [--map] [-D <sym>]... <path>
 #
 #   <path>  ONE path, relative to tools/ or to the repo root, or absolute.
 #   -D      Passed through to pnut-ts for every program built (repeatable), as run_test.sh
@@ -85,9 +85,15 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 CACHE_DIR="$PROJECT_ROOT/.pnut-cache"
 
 DEFINE_FLAGS=""
-while [[ "${1-}" == "-D" ]]; do
+MAP_FLAG=""
+while [[ "${1-}" == "-D" || "${1-}" == "--map" ]]; do
+    if [[ "$1" == "--map" ]]; then
+        MAP_FLAG="--map"
+        shift
+        continue
+    fi
     if [[ -z "${2-}" || "$2" == -* ]]; then
-        echo "Usage: $0 [-D <sym>]... <path>"
+        echo "Usage: $0 [--map] [-D <sym>]... <path>"
         exit 4
     fi
     DEFINE_FLAGS+=" -D $2"
@@ -95,7 +101,9 @@ while [[ "${1-}" == "-D" ]]; do
 done
 
 if [[ $# -ne 1 || "$1" == -* ]]; then
-    echo "Usage: $0 [-D <sym>]... <path>"
+    echo "Usage: $0 [--map] [-D <sym>]... <path>"
+    echo "  --map also writes <program>.map beside each .bin: the hub address of every"
+    echo "  object's DAT, VAR and symbols, for questions about where something landed."
     echo "  <path> is ONE file, relative to tools/ or the repo root, or absolute."
     echo "  -D <sym> is passed through to pnut-ts for every program built (repeatable), as"
     echo "  run_test.sh does, so a build arm can be compiled before it reaches the bench."
@@ -187,7 +195,7 @@ _compile() {
     local out
     out="$(mktemp)"
     rm -f "$dir/$base.bin"
-    if (cd "$dir" && pnut-ts $flags $DEFINE_FLAGS "$base.spin2") >"$out" 2>&1 && [[ -f "$dir/$base.bin" ]]; then
+    if (cd "$dir" && pnut-ts $flags $MAP_FLAG $DEFINE_FLAGS "$base.spin2") >"$out" 2>&1 && [[ -f "$dir/$base.bin" ]]; then
         local size
         size=$(wc -c < "$dir/$base.bin" | tr -d ' ')
         echo -e "  ${GREEN}OK${NC}: $rel (${size} bytes)"
