@@ -19,6 +19,15 @@
 #   --stop-on-failure  Halt at the first failing suite (forensic runs — see below)
 #   --no-preflight     Skip the card-identify / sweep-start-fsck preflight
 #   --log <file>       Tee all output to <file> (poll it while a background run works)
+#   --layer <L>        Run only the suites in layer L0..L3 of the ladder (comma list allowed)
+#   --diagnostic       Diagnostic build: memory watch + the stress suite's ATN probe arm
+#
+# HANG SIGNATURES
+# ---------------
+# A suite that hangs is classified, not just timed out: run_test.sh (or the observer on
+# cog 0, for the two kinds it can see) writes one "HANG SIGNATURE:" line into the suite's
+# log -- A channel-dead, B suite-silent, C worker-wiped -- and this runner carries it into
+# the suite's reason and into a HANG SIGNATURES block at the end.
 #
 # SCORING: SILENCE IS NOT SUCCESS
 # -------------------------------
@@ -186,6 +195,8 @@ PREFLIGHT=true
 TEE_LOG=""
 STACK_REPORT=false
 MEM_WATCH=false
+ATN_PROBE=false
+LAYER_SEL=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -219,11 +230,20 @@ while [[ $# -gt 0 ]]; do
         --no-preflight)    PREFLIGHT=false; shift ;;
         --stack-report)    STACK_REPORT=true; shift ;;
         --mem-watch)       MEM_WATCH=true; shift ;;
+        --diagnostic)      MEM_WATCH=true; ATN_PROBE=true; shift ;;
+        --layer)
+            if [[ -z "$2" || "$2" == -* ]]; then
+                echo -e "${RED}Error: --layer requires L0, L1, L2 or L3 (comma list allowed, e.g. L0,L1)${NC}"
+                exit 1
+            fi
+            LAYER_SEL="$2"
+            shift 2
+            ;;
         -h|--help)
             echo "Usage: $0 [--from <name>] [--include-format] [--compile-only] [--run-only]"
             echo "          [--external] [--no-reformat] [--reformat-only]"
             echo "          [--stop-on-failure] [--no-preflight] [--log <file>] [--stack-report]"
-            echo "          [--mem-watch]"
+            echo "          [--mem-watch] [--diagnostic] [--layer L0|L1|L2|L3[,...]]"
             echo "          [--no-clean-each]"
             echo ""
             echo "Options:"
@@ -259,6 +279,31 @@ while [[ $# -gt 0 ]]; do
             echo "                     -D RT_MEM_WATCH. The observer on cog 0 copies hub at the"
             echo "                     start and prints every byte that changes afterwards"
             echo "                     (\"* MEM WATCH\" lines; see isp_rt_utilities.spin2)."
+            echo "  --diagnostic       DIAGNOSTIC SWEEP: --mem-watch, plus -D ST_ARM_ATN_PROBE so"
+            echo "                     the stress suite samples each caller cog's ATN flag at"
+            echo "                     entry, before its first driver call and after its last"
+            echo "                     (\"[atn probe]\" lines). Other suites ignore that symbol."
+            echo "                     A different build from a certifying sweep: use it to"
+            echo "                     attribute hangs, never to certify."
+            echo "  --layer <L>        Run only the suites in the given layer(s) of the ladder,"
+            echo "                     in the usual order. Comma list allowed: --layer L0,L1"
+            echo "                       L0  card and raw I/O: mount raw_sector multiblock"
+            echo "                           crc_validation crc_diag register speed (and format,"
+            echo "                           still only with --include-format)"
+            echo "                       L1  single-file filesystem: read_write write_integrity"
+            echo "                           file_ops seek timestamp fatchain directory subdir_ops"
+            echo "                           dirhandle volume error_handling"
+            echo "                       L2  multi-handle, faults and recovery: multihandle"
+            echo "                           recovery error_injection guard_limb defrag v180_contract"
+            echo "                       L3  multi-cog: multicog cogcwd async stress"
+            echo "                     fifo is outside the ladder and runs only without --layer."
+            echo "                     A layer run is a subset: it does not certify."
+            echo ""
+            echo "A suite that hangs is CLASSIFIED in its log and in the summary, on the line"
+            echo "\"HANG SIGNATURE: <A|B|C> ...\":"
+            echo "  A channel-dead  the observer's own ticks stopped too (debug channel died)"
+            echo "  B suite-silent  the suite cog stopped moving while the observer ticked"
+            echo "  C worker-wiped  the worker was seen running, then its state read never-ran"
             echo ""
             echo "The card is treated as SCRATCH on hardware runs: a clean FAT32 baseline is"
             echo "established before the first suite and the card is reformatted around the"
@@ -280,6 +325,7 @@ while [[ $# -gt 0 ]]; do
             echo "  $0 --stop-on-failure            # Forensic run: halt + preserve evidence"
             echo "  $0 --log ../DOCs/sweep.txt      # Full sweep, transcript teed to a file"
             echo "  $0 --stack-report               # Measurement sweep: collect stack watermarks"
+            echo "  $0 --diagnostic --layer L3      # Diagnostic build, multi-cog suites only"
             exit 0
             ;;
         *) echo -e "${RED}Error: Unknown option: $1${NC}"; exit 1 ;;
@@ -325,6 +371,12 @@ fi
 if [[ "$MEM_WATCH" == "true" ]]; then
     STACK_FLAG="$STACK_FLAG -D RT_MEM_WATCH"
     STACK_DEFINE_FLAG="$STACK_DEFINE_FLAG -D RT_MEM_WATCH"
+fi
+# --diagnostic adds the stress suite's ATN probe arm the same way. The symbol is defined for
+# every suite because the flag is per sweep, not per suite; only SD_RT_stress_tests reads it.
+if [[ "$ATN_PROBE" == "true" ]]; then
+    STACK_FLAG="$STACK_FLAG -D ST_ARM_ATN_PROBE"
+    STACK_DEFINE_FLAG="$STACK_DEFINE_FLAG -D ST_ARM_ATN_PROBE"
 fi
 
 # --- Card-as-scratch (reformat) machinery -------------------------------------
@@ -794,6 +846,66 @@ if [[ ${#ROSTER_MISSING[@]} -gt 0 ]]; then
     exit 1
 fi
 
+# --- --layer: run one or more layers of the ladder -----------------------------
+#
+# The ladder groups suites by what they exercise, lowest first: L0 card and raw I/O, L1 the
+# single-file filesystem, L2 multi-handle, faults and recovery, L3 multi-cog. Filtering
+# keeps the SUITES order, so a layer still runs foundational-first. It runs AFTER the
+# roster check above, which must always see the whole roster, and BEFORE --from, which then
+# resumes within the selected layers. format stays behind --include-format: it is in L0
+# only when that flag put it in SUITES. fifo is outside the ladder.
+_suite_layer() {   # _suite_layer <suite basename> -> L0..L3, or empty when outside the ladder
+    case "$1" in
+        SD_RT_mount_tests|SD_RT_raw_sector_tests|SD_RT_multiblock_tests|SD_RT_crc_validation_tests|\
+        SD_RT_crc_diag_tests|SD_RT_register_tests|SD_RT_speed_tests|SD_RT_format_tests)
+            echo "L0" ;;
+        SD_RT_read_write_tests|SD_RT_write_integrity_tests|SD_RT_file_ops_tests|SD_RT_seek_tests|\
+        SD_RT_timestamp_tests|SD_RT_fatchain_tests|SD_RT_directory_tests|SD_RT_subdir_ops_tests|\
+        SD_RT_dirhandle_tests|SD_RT_volume_tests|SD_RT_error_handling_tests)
+            echo "L1" ;;
+        SD_RT_multihandle_tests|SD_RT_recovery_tests|SD_RT_error_injection_tests|\
+        SD_RT_guard_limb_tests|SD_RT_defrag_tests|SD_RT_v180_contract_tests)
+            echo "L2" ;;
+        SD_RT_multicog_tests|SD_RT_cogcwd_tests|SD_RT_async_tests|SD_RT_stress_tests)
+            echo "L3" ;;
+        *)  echo "" ;;
+    esac
+}
+
+if [[ -n "$LAYER_SEL" ]]; then
+    for _l in ${LAYER_SEL//,/ }; do
+        case "$_l" in
+            L0|L1|L2|L3) ;;
+            *) echo -e "${RED}Error: --layer takes L0, L1, L2 or L3 (comma list allowed); got '$_l'${NC}"; exit 1 ;;
+        esac
+    done
+    _SELECTED=()
+    _OUTSIDE=()
+    for entry in "${SUITES[@]}"; do
+        _base="${entry%%:*}"
+        _base="${_base%.spin2}"
+        _layer="$(_suite_layer "$_base")"
+        if [[ -z "$_layer" ]]; then
+            [[ "$_base" != "SD_RT_fifo_tests" ]] && _OUTSIDE+=("$_base")
+            continue
+        fi
+        [[ ",${LAYER_SEL}," == *",${_layer},"* ]] && _SELECTED+=("$entry")
+    done
+    # A suite added to the roster but not to the ladder would never run under --layer.
+    # Say so instead of leaving it out silently.
+    if [[ ${#_OUTSIDE[@]} -gt 0 ]]; then
+        echo -e "${YELLOW}--layer: these suites are in no layer and do NOT run; add them to _suite_layer():${NC}"
+        for _s in "${_OUTSIDE[@]}"; do echo -e "  ${YELLOW}${_s}${NC}"; done
+        echo ""
+    fi
+    if [[ ${#_SELECTED[@]} -eq 0 ]]; then
+        echo -e "${RED}Error: --layer ${LAYER_SEL} selects no suite${NC}"
+        exit 1
+    fi
+    SUITES=("${_SELECTED[@]}")
+    TOTAL_SUITES=${#SUITES[@]}
+fi
+
 # --- Resolve --from to a starting index ---
 START_INDEX=0
 
@@ -953,6 +1065,13 @@ if [[ "$STACK_REPORT" == true ]]; then
 fi
 if [[ "$MEM_WATCH" == true ]]; then
     echo "  Build:       MEMORY WATCH (-D RT_MEM_WATCH, cog 0 reports every hub byte that changes)"
+fi
+if [[ "$ATN_PROBE" == true ]]; then
+    echo "  Build:       ATN PROBE (-D ST_ARM_ATN_PROBE, the stress suite samples each caller cog's ATN flag)"
+    echo "               --diagnostic: a diagnostic build, not the certified one -- attributes, never certifies"
+fi
+if [[ -n "$LAYER_SEL" ]]; then
+    echo "  Layers:      ${LAYER_SEL} only (${TOTAL_SUITES} suites) -- a subset, NOT certifying"
 fi
 echo ""
 
@@ -1339,6 +1458,7 @@ FAILED_SUITE=""
 declare -a FAILED_SUITES=()
 declare -a INFRA_SUITES=()
 declare -a AUDIT_FAILED_SUITES=()   # suites whose own tests may have passed, but the card audit after them did not
+declare -a HANG_LINES=()            # "<suite>: <HANG SIGNATURE payload>" for every suite that hung
 # Suites that RAN and produced a result while pnut-term-ts exited non-zero. Not failures,
 # not infra -- reported separately so a flaky terminal is visible without contaminating
 # either tally. See run_test.sh's exit 4.
@@ -1484,6 +1604,7 @@ for i in "${!SUITES[@]}"; do
     SUITE_FAIL=0
     SUMMARY_FOUND=false
     BAD_COUNTS=false
+    HANG_SIG=""
 
     # *** DO NOT REVERT THIS TO `ls -t ... | head -1`. ***
     # That picks the newest log whose NAME matches the suite, across ALL history in
@@ -1521,6 +1642,12 @@ for i in "${!SUITES[@]}"; do
         if echo "$CLEAN_LOG" | grep -qa "BAD TEST COUNTS"; then
             BAD_COUNTS=true
         fi
+
+        # Which KIND of hang, when the suite hung: one "HANG SIGNATURE:" line, written into
+        # this log by the observer on cog 0 (C) or by run_test.sh on a timeout (A, B, C).
+        # Read from the raw log, not CLEAN_LOG: run_test.sh's line has no "Cog" prefix and
+        # CLEAN_LOG would glue it onto the line before it.
+        HANG_SIG=$(grep -a "HANG SIGNATURE: " "$LATEST_LOG" 2>/dev/null | tail -1 | tr -d '\r' | sed 's/.*HANG SIGNATURE: //')
     fi
 
     # Capture the per-suite worker-stack watermark line (emitted by isp_rt_utilities
@@ -1619,6 +1746,17 @@ for i in "${!SUITES[@]}"; do
         SUITE_REASON="count-mismatch"
     elif [[ ( $RUN_EXIT -ne 0 && $RUN_EXIT -ne 4 ) || $SUITE_FAIL -gt 0 ]]; then
         SUITE_STATE="fail"
+    fi
+
+    # A classified hang is a failure whatever else the log says, and its kind rides in the
+    # reason: the letter, its name and the test it stopped in. The full line is repeated in
+    # the HANG SIGNATURES block at the end.
+    if [[ -n "$HANG_SIG" && "$SUITE_STATE" != "infra" ]]; then
+        SUITE_STATE="fail"
+        # last_test is a quoted "#<n> <title>" from run_test.sh, a bare number from the observer.
+        HANG_SHORT=$(echo "$HANG_SIG" | sed -E 's/^([^ ]+ [^ ]+).*(last_test=("[^"]*"|[^ ]*)).*/\1 \2/')
+        SUITE_REASON="${SUITE_REASON:+$SUITE_REASON; }HANG ${HANG_SHORT}"
+        HANG_LINES+=("${BASENAME}: ${HANG_SIG}")
     fi
 
     # The card as this suite left it, before anything reformats it. A suite that passed every
@@ -1853,6 +1991,12 @@ if [[ ${#FAILED_SUITES[@]} -gt 0 ]]; then
         echo -e "  ${RED}OF WHICH THE CARD AUDIT FAILED AFTER (${#AUDIT_FAILED_SUITES[@]}) — each one's reason line names the audit log:${NC}"
         for f in "${AUDIT_FAILED_SUITES[@]}"; do
             echo -e "    ${RED}- $f${NC}"
+        done
+    fi
+    if [[ ${#HANG_LINES[@]} -gt 0 ]]; then
+        echo -e "  ${RED}HANG SIGNATURES (${#HANG_LINES[@]}) — A channel-dead, B suite-silent, C worker-wiped:${NC}"
+        for _h in "${HANG_LINES[@]}"; do
+            echo -e "    ${RED}- ${_h}${NC}"
         done
     fi
     RUN_OK=false

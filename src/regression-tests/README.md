@@ -266,6 +266,42 @@ END_SESSION
     -> FAIL
 ```
 
+### Count Check Output
+
+The count check at the end compares test **identities**, not only totals: a test that scored
+twice and another that scored nothing would balance to the right total. Every test number that
+scored nothing is listed, and every score beyond one per test is counted, and each one is added
+to the failures:
+
+```
+*  BAD TEST COUNTS: 81 <> 81 (1 test(s) scored nothing, 1 surplus score(s), first in test #79)
+*  SCORED NOTHING: test #80
+```
+
+A broken buffer guard (`checkGuard()`) fails the test it happens in exactly once: it adds no score
+of its own, so it is not counted a second time by the count check.
+
+### Hang Output
+
+A suite that hangs is classified by one line, `HANG SIGNATURE: <letter> <name> ...`:
+
+| Signature | Meaning | Who names it |
+|-----------|---------|--------------|
+| `A channel-dead` | The observer's own tick lines stopped as well: cog 0 fell silent too, so the debug channel (or every printing cog) died | `run_test.sh`, from the log, at the harness timeout |
+| `B suite-silent` | The run reached the harness timeout while the observer's ticks kept running | `run_test.sh`, at the harness timeout. The observer only notes a 60 s stall with one `* SUITE STALL:` line (and `* SUITE RESUMED` if the suite moves again), because a long legitimate driver call (a format, a full FAT scan) looks the same from cog 0 |
+| `C worker-wiped` | The driver's worker was seen running and its state later read "never ran": the hub holding it was overwritten | The observer, which then ends the run with its totals; `run_test.sh` from the ticks or an all-zero `STACK GUARD VIOLATION` end mark |
+
+```
+Cog0  * SUITE STALL: B? suite-still last_test=23 t=72 silent=60 seen=1 worker=137,256,-1,-1 worker_cog=running
+[SYSTEM] run_test.sh HANG SIGNATURE: B suite-silent last_tick=t115s@01:15:49.824 ticks_silent=3s suite_silent=103s ...
+[SYSTEM] run_test.sh HANG SIGNATURE: A channel-dead last_tick=t15s@01:00:20.378 ticks_silent=103s suite_silent=102s raw_bytes=0 last_test="#27 Minimum-length filename (1 char)" worker="137 of 256 end=intact guard=intact"
+```
+
+The observer's `worker=` field is `workerStackState()`'s four words raw: depth (`-1` never ran),
+size in longs, end-mark flag and guard flag (`-1` intact, `0` broken or not read).
+`run_regression.sh` carries the letter and the test into the suite's reason and lists every
+full line in a `HANG SIGNATURES` block at the end of the sweep.
+
 ---
 
 ## Test Utilities Framework
@@ -341,7 +377,9 @@ PRI runTests() | status, pLabel
 
 **The cog map.** Every suite launches onto the same fixed ids, each launch behind
 `utils.cogFreeForLaunch()`, which refuses (a scored failure, nothing launched) when the cog is
-already running:
+already running. A cog the suite deliberately left running after a worker timed out inside a
+driver call, recorded with `utils.noteLeftRunning()`, is refused without a second score: the
+refusal is a consequence of that timeout, which the suite has already scored.
 
 | Cog | Role |
 |-----|------|
@@ -392,6 +430,7 @@ These helpers prevent tests from accidentally measuring card-physics issues (era
 | `prepWorkerStacks(pStacks, nWorkers, nLongs)` | Fill each launched-worker stack with the measurement sentinel and write the guard long that follows it; call once, before the first launch |
 | `workerStack(pStacks, idx, nLongs)` | The guarded base address for worker `idx`'s stack, to pass as `cogspin()`'s stack argument |
 | `reportWorkerStacks(pStacks, nWorkers, nLongs)` | One line per launched-worker stack -- high-water depth and guard verdict; call before `ShowTestEndCounts()`, after the last worker has been reaped or joined |
+| `noteLeftRunning(cogNum)` | Record that a worker which timed out inside a driver call is being left running; a later `cogFreeForLaunch()` onto that cog is then reported as a consequence of that timeout, not scored as a new finding |
 
 The three worker-launching suites (`SD_RT_multicog_tests`, `SD_RT_stress_tests`,
 `SD_RT_cogcwd_tests`) lay their worker stacks back to back in one DAT array using this

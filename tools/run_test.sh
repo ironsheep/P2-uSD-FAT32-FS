@@ -79,6 +79,11 @@ usage() {
     echo "  2 - Download/run failed"
     echo "  3 - Timeout (END_SESSION not found)"
     echo "  4 - Usage error"
+    echo ""
+    echo "A hang is classified from the log and the verdict is printed and appended to the log:"
+    echo "  HANG SIGNATURE: A channel-dead | B suite-silent | C worker-wiped  <key=value ...>"
+    echo "The observer on cog 0 names C itself and ends the run; its line is used as-is."
+    echo "It only notes a possible B (\"SUITE STALL\"); B is decided here, at the timeout."
     exit 4
 }
 
@@ -417,14 +422,14 @@ fi
 # no mapfile, no readarray, no ${var,,}, no declare -A.
 #   CR-3  THE SAME CLASS AS CR-2.
 #         The pattern matched the literal "-> FAIL" while isp_rt_utilities also emits
-#         "   -> GUARD FAIL" (:708) for a guard-byte breach. "-> GUARD FAIL" does not
+#         "   -> GUARD FAIL" (isp_rt_utilities checkGuard()) for a guard-byte breach. "-> GUARD FAIL" does not
 #         contain "-> FAIL", so a guard-only failure would be reported as a clean run. That
 #         marker is rare, so the blindness would go unexercised -- an instrument shown only
 #         healthy input, in the one instrument whose whole job is preventing false greens.
 #
 #         Sweeping the framework for its ACTUAL failure vocabulary rather than fixing the
-#         one reported site found TWO MORE the scanner was blind to: "Sub-FAIL" (:344,
-#         :362, :380 -- a failed sub-check) and "SETUP FAILED" (:440 -- the line that
+#         one reported site found TWO MORE the scanner was blind to: "Sub-FAIL" (the
+#         evaluateSub*() methods -- a failed sub-check) and "SETUP FAILED" (requireSetup() -- the line that
 #         announces dependent tests are being SKIPPED, which is the most expensive one to
 #         miss, because skipped tests still count as not-failed).
 #
@@ -544,6 +549,117 @@ if [[ -n "$LOG_FILE" ]]; then
         echo -e "${YELLOW}     ${SANITIZED}${NC}"
         echo -e "${YELLOW}     An emitter is writing raw bytes to the debug port -- fix that too,${NC}"
         echo -e "${YELLOW}     because this repair makes the transcript readable, not correct.${NC}"
+    fi
+
+    # HANG SIGNATURE -- WHICH KIND OF HANG, NAMED FROM THE LOG.
+    #
+    # A timeout used to end as one red line and nothing else, so three different failures
+    # were the same silence. They are told apart here, AFTER the sanitizer so the log is
+    # text (control bytes are '~' now, 1:1). The verdict is appended to the log itself as
+    # well as printed: run_regression.sh discards this script's console, and a verdict that
+    # lives only on a console scrolls away while the log is what gets read.
+    #
+    #   A channel-dead  the observer's own tick lines stopped before the timeout: cog 0 fell
+    #                   silent too, so the debug channel (or every printing cog) died.
+    #                   raw_bytes counts the non-text bytes after the last clean line.
+    #   B suite-silent  the ticks ran to the end while the suite printed nothing.
+    #   C worker-wiped  a tick read the worker as "never ran" after a tick had read it as
+    #                   running, or a STACK GUARD VIOLATION printed an all-zero end mark.
+    # The observer names C itself and ends the run (see isp_rt_utilities
+    # reportHangSignature()); when its line is present, it is the verdict, and this
+    # classifier does not second-guess it. The observer's "SUITE STALL" line is only a note
+    # (a long legitimate driver call looks the same), so B is decided here.
+    #
+    # The tick period is isp_rt_utilities PROGRESS_MS (5 s); ticks are "running" when the
+    # last one is within two periods, plus slack, of the timeout. Plain awk, bash 3.2 and
+    # BSD awk clean: string matching by index(), no regex escapes that differ by awk.
+    TICK_STALE_SECS=12
+    HANG_AWK='
+function secs(line) {
+    if (substr(line, 1, 1) != "[" || substr(line, 12, 1) != "T" || substr(line, 25, 1) != "]") return -1
+    return substr(line, 13, 2) * 3600 + substr(line, 16, 2) * 60 + substr(line, 19, 6)
+}
+function since(later, earlier,   d) {
+    if (later < 0 || earlier < 0) return -1
+    d = later - earlier
+    if (d < 0) d += 86400
+    return int(d)
+}
+BEGIN { lastTickTs = -1; lastSuiteTs = -1; timeoutTs = -1; rawAfter = 0 }
+{
+    ts = secs($0)
+    cog = ""
+    if (ts >= 0 && substr($0, 26, 4) == " Cog" && substr($0, 30, 1) ~ /[0-7]/) cog = substr($0, 30, 1)
+    # Raw bytes are counted on timestamped lines only: the lines this script appends
+    # (the sanitizer note quotes a literal tilde) carry no timestamp.
+    if (ts >= 0) {
+        tmp = $0
+        raw = gsub(/[^ -}\t\r]/, "", tmp)
+        if (cog != "" && raw == 0) rawAfter = 0
+        else rawAfter += raw
+    }
+    if (cog != "" && index($0, "HANG SIGNATURE: ") > 0) obsSig = substr($0, index($0, "HANG SIGNATURE: ") + 16)
+    if (index($0, "[SYSTEM] Timeout expired") > 0) { timedOut = 1; timeoutTs = ts }
+    if (cog == "0" && index($0, "* SUITE STACK: t=") > 0) {
+        ticks++
+        lastTickTs = ts
+        lastTickWall = substr($0, 13, 12)
+        if (match($0, /t=[0-9_]+s/)) lastTickT = substr($0, RSTART + 2, RLENGTH - 3)
+        w = ""
+        i = index($0, "| worker=")
+        if (i > 0) { w = substr($0, i + 9); j = index(w, " clkfreq="); if (j > 0) w = substr(w, 1, j - 1) }
+        lastWorker = w
+        split(w, parts, " ")
+        wd = parts[1]
+        gsub(/_/, "", wd)
+        if (wd ~ /^[0-9]+$/) workerSeen = 1
+        else if (wd == "-1" && workerSeen) wipedByTicks = 1
+    } else if (cog != "" && cog != "0") lastSuiteTs = ts
+    i = index($0, "* Test #")
+    if (i > 0) {
+        t = substr($0, i + 7)
+        if (t ~ /^#[0-9_]+: /) { sub(/: /, " ", t); gsub(/"/, "", t); lastTest = substr(t, 1, 70); garbled = 0 }
+        else garbled = 1
+    }
+    if (index($0, "STACK GUARD VIOLATION") > 0 && index($0, "end_mark=$0000_0000") > 0) guardZero = 1
+}
+END {
+    if (obsSig != "") { print "OBSERVER " obsSig; exit }
+    if (!timedOut) exit
+    tickSilent = since(timeoutTs, lastTickTs)
+    if (ticks == 0) tickState = "none"
+    else if (tickSilent >= 0 && tickSilent <= stale) tickState = "running"
+    else tickState = "stopped"
+    common = "last_tick=" (ticks ? "t" lastTickT "s@" lastTickWall : "none") " ticks_silent=" tickSilent "s suite_silent=" since(timeoutTs, lastSuiteTs) "s raw_bytes=" rawAfter " last_test=\"" (lastTest != "" ? lastTest : "none") "\"" (garbled ? " garbled_header=yes" : "") " worker=\"" lastWorker "\""
+    if (wipedByTicks || guardZero) print "C worker-wiped evidence=" (wipedByTicks ? "ticks" : "guard-zero-end-mark") " ticks=" tickState " " common
+    else if (tickState == "none") print "? unclassified no-observer-ticks " common
+    else if (tickState == "stopped") print "A channel-dead " common
+    else print "B suite-silent " common
+}
+'
+    HANG_SIG=""
+    HANG_SRC=""
+    if [[ -r "$LOG_FILE" ]]; then
+        _hang=$(LC_ALL=C awk -v stale="$TICK_STALE_SECS" "$HANG_AWK" "$LOG_FILE" 2>/dev/null)
+        case "$_hang" in
+            "OBSERVER "*) HANG_SIG="${_hang#OBSERVER }"; HANG_SRC="the observer on cog 0" ;;
+            "")           ;;
+            *)            HANG_SIG="$_hang"; HANG_SRC="run_test.sh, from the log" ;;
+        esac
+    fi
+    # A timeout the classifier could not read is still a hang, and says so rather than nothing.
+    if [[ -z "$HANG_SIG" && $PNUT_EXIT_CODE -eq 124 ]]; then
+        HANG_SIG="? unclassified log-unreadable"
+        HANG_SRC="run_test.sh, from the log"
+    fi
+    if [[ -n "$HANG_SIG" ]]; then
+        echo ""
+        echo -e "${RED}  HANG SIGNATURE: ${HANG_SIG}${NC}"
+        echo -e "${RED}    named by ${HANG_SRC}. A = debug channel died (observer ticks stopped),${NC}"
+        echo -e "${RED}    B = suite silent while the observer ran, C = worker state wiped.${NC}"
+        if [[ "$HANG_SRC" == run_test.sh* ]]; then
+            echo "[SYSTEM] run_test.sh HANG SIGNATURE: ${HANG_SIG}" >> "$LOG_FILE"
+        fi
     fi
 
     echo ""

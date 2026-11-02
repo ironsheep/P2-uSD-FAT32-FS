@@ -6,7 +6,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... JAN 2026
-''   Updated.... 28 OCT 2026
+''   Updated.... 2 NOV 2026
 ''
 '' =================================================================================================
 
@@ -48,6 +48,27 @@ CON
   ' PROGRESS_MS instead, so the last one before the harness gives up is already in the log.
   ' A hung suite reports its stack without anyone having predicted how long it would hang.
   SUITE_TIMEOUT_MS   = 600_000
+
+  ' *** A SILENT SUITE IS NOTED BY THE OBSERVER, AND JUDGED BY THE HARNESS. ***
+  ' The observer watches two things the suite cog cannot move without executing: the test
+  ' ledger below and the contents of the suite cog's own stack. Every call the suite makes
+  ' rewrites stack longs, and the ledger moves on every assertion. A suite cog that changes
+  ' neither for STALL_MS is either parked in a driver call whose reply never came, or inside
+  ' one legitimately long driver call -- a format or a full FAT scan on a large card holds
+  ' the caller in one wait for tens of seconds. The observer cannot tell those apart, so it
+  ' prints one "* SUITE STALL:" line with the worker's state and keeps watching; if the suite
+  ' moves again it prints "* SUITE RESUMED". It never ends the run for this. A stall that
+  ' lasts to the harness timeout is classified there, with this line already in the log.
+  STALL_MS           = 60_000
+  MOVE_CRC_POLY      = $EDB8_8320 ' Fingerprints the ledger and the suite stack between polls
+  LEDGER_LONGS       = 6          ' numberTests .. failCountSub in the ledger DAT, in order
+
+  ' Test identities: one bit per test number records that the test has scored, so the totals
+  ' check can name WHICH test recorded nothing or twice. Tests numbered at or above
+  ' ID_TRACK_TESTS fall back to the totals comparison alone.
+  ID_TRACK_TESTS     = 512
+  ID_MAP_LONGS       = ID_TRACK_TESTS / 32
+  ID_LIST_MAX        = 8          ' Test numbers printed per identity line
 
   ' Quiet period between program start and a suite's first debug byte, so the loader's
   ' checksum acknowledgement is not raced. A suite emitting within ~10 ms races it in the
@@ -124,6 +145,26 @@ DAT { test stats -- CLASS state, deliberately DAT and not VAR }
   failCount         LONG    0            ' Running count of failed tests
   passCountSub      LONG    0            ' Running count of passed sub-checks within a test
   failCountSub      LONG    0            ' Running count of failed sub-checks within a test
+  ' The six longs above are contiguous on purpose: the observer fingerprints them as one
+  ' block (LEDGER_LONGS) to see whether the suite has scored anything since its last poll.
+
+  ' Test identities (see ID_TRACK_TESTS). Bit n of recordedMap is set when test #n scores,
+  ' and bit n of failedMap when that score is a failure.
+  ' Scores are charged to openTest, the test the last startTest() opened, and NOT to
+  ' numberTests: a test the framework opens and scores on the spot (a refused launch, a guard
+  ' broken outside any test) takes a number of its own without taking over the scores of the
+  ' test it interrupted.
+  openTest          LONG    0            ' Test number subsequent scores are charged to, 0 = none yet
+  recordedMap       LONG    0[ID_MAP_LONGS]
+  failedMap         LONG    0[ID_MAP_LONGS]
+  surplusRecords    LONG    0            ' Scores beyond one per test, or made before any test began
+  firstSurplus      LONG    0            ' Test number of the first surplus score
+  guardFailTest     LONG    0            ' Test whose buffer guard broke before it scored, 0 = none
+
+  ' Cogs a suite deliberately left running after a worker timed out inside a driver call.
+  ' A later launch onto one of them is refused as a consequence of that timeout, which the
+  ' suite has already scored, and is not scored again.
+  leftRunningMask   LONG    0
 
   varSignature      LONG    0            ' Sentinel value for detecting uninitialized state
 
@@ -224,6 +265,7 @@ PUB startTest(pTestDescription)
     subTestPer := 1     ' reset AFTER the flush so the prior test scores with its own divisor
 
     numberTests++
+    openTest := numberTests
     '  now show new test info
     debug(" ")  ' blank line
     debug("* Test #", udec_(numberTests), ": ", zstr_(pTestDescription))
@@ -270,7 +312,7 @@ PUB showSubTestResults() | passScaled, failScaled, total, executed
     failCountSub := 0
 
 
-PUB ShowTestEndCounts(stackDepth, stackSizeLongs) | pMsg
+PUB ShowTestEndCounts(stackDepth, stackSizeLongs) | missing, adjust, idx, ids[ID_LIST_MAX]
 '' Display final summary of all tests with pass/fail counts
 ''
 '' @param stackDepth - worker-stack high-water mark in longs, from sd.reportStackDepth();
@@ -295,15 +337,32 @@ PUB ShowTestEndCounts(stackDepth, stackSizeLongs) | pMsg
     ' the totals are computed so a full/overflowed stack still scores as a failure.
     reportStackWatermark(stackDepth, stackSizeLongs)
 
+    ' *** THE COUNT CHECK COMPARES IDENTITIES, NOT ONLY TOTALS. *** One test that scored
+    ' twice and another that scored nothing balance to the right total, so a totals-only
+    ' check passes a run in which a test silently never ran. Every test number that never
+    ' scored is listed, and every score beyond one per test is counted.
+    missing := 0
+    if numberTests > 0                  ' repeat from 1 to 0 would count DOWN, through test #0
+        repeat idx from 1 to (numberTests <# (ID_TRACK_TESTS - 1))
+            if ((recordedMap[idx >> 5] >> (idx & 31)) & 1) == 0
+                if missing < ID_LIST_MAX
+                    ids[missing] := idx
+                missing++
+    adjust := missing + surplusRecords
+    if adjust == 0
+        ' Only tests numbered past the identity map can differ here; their totals still count.
+        adjust := abs(numberTests - (passCount + failCount))
+
     debug(" ")  ' blank line
     debug(" ============================================================")
-    if numberTests <> passCount + failCount
-      pMsg := (numberTests > passCount + failCount) ? @"missing" : @"extra"
-      debug("*  BAD TEST COUNTS: ", udec_(numberTests), " <> ", udec_(passCount + failCount), " (", zstr_(pMsg), " ", udec_(abs(numberTests - (passCount + failCount))), " tests)")
+    if adjust <> 0
+      debug("*  BAD TEST COUNTS: ", udec_(numberTests), " <> ", udec_(passCount + failCount), " (", udec_(missing), " test(s) scored nothing, ", udec_(surplusRecords), " surplus score(s), first in test #", udec_(firstSurplus), ")")
+      if missing > 0
+        debug("*  SCORED NOTHING: test #", udec_long_array_(@ids, missing <# ID_LIST_MAX))
       ' A startTest() whose body recorded nothing would vanish GREEN: the only
       ' trace is the warning line above, and the harness parses ONLY the totals
       ' line below. Score the discrepancy as failures so the parsed line carries it.
-      failCount += abs(numberTests - (passCount + failCount))
+      failCount += adjust
     debug("* ", udec_(numberTests), " Tests - Pass: ", udec_(passCount), ", Fail: ", udec_(failCount))
     debug(" ============================================================")
 
@@ -387,7 +446,7 @@ PUB evaluateSubBool(actualBool, pMessage, expectedBool) | bPassed, pPassFail
         debug("   -> ", zstr_(pPassFail))
 
 
-PUB evaluateBool(actualBool, pMessage, expectedBool) | bPassed, pPassFail
+PUB evaluateBool(actualBool, pMessage, expectedBool) | bPassed
 '' Evaluate a boolean result (true/false)
 ''
 '' @param actualBool - the boolean produced by the code under test
@@ -395,14 +454,11 @@ PUB evaluateBool(actualBool, pMessage, expectedBool) | bPassed, pPassFail
 '' @param expectedBool - the boolean the code under test should have produced
 
     bPassed := (actualBool <> 0) == (expectedBool <> 0)
-    pPassFail := !bPassed ? @"FAIL" : @"pass"
     ifnot bPassed
         debug("  ", zstr_(pMessage), ": ", zstr_(boolText(actualBool)), " (expected ", zstr_(boolText(expectedBool)), ")")
-        failCount++
     else
         debug("  ", zstr_(pMessage), ": ", zstr_(boolText(actualBool)))
-        passCount++
-    debug("   -> ", zstr_(pPassFail))
+    scoreRecord(bPassed)
 
 
 PUB recordPass()
@@ -410,16 +466,12 @@ PUB recordPass()
 ''
 '' Use after startTest() when the test verifies success implicitly
 
-    initIfNotAlready()
-    passCount++
-    debug("   -> pass")
+    scoreRecord(true)
 
 PUB recordFail()
 '' Record a fail for a test that doesn't use evaluate functions
 
-    initIfNotAlready()
-    failCount++
-    debug("   -> FAIL")
+    scoreRecord(false)
 
 
 PUB requireSetup(condition, pLabel) : bOk
@@ -455,7 +507,7 @@ PUB perRunNonce() : nonce
     nonce := nonceValue
 
 
-PUB evaluateSingleValue(actualValue, pMessage, expectedValue) | bPassed, pPassFail
+PUB evaluateSingleValue(actualValue, pMessage, expectedValue) | bPassed
 '' Evaluate a single test result value
 ''
 '' @param actualValue - the value produced by the code under test
@@ -463,16 +515,13 @@ PUB evaluateSingleValue(actualValue, pMessage, expectedValue) | bPassed, pPassFa
 '' @param expectedValue - the value the code under test should have produced
 
     bPassed := actualValue == expectedValue
-    pPassFail := !bPassed ? @"FAIL" : @"pass"
     ifnot bPassed
         debug("  ", zstr_(pMessage), ": ", sdec_long_(actualValue), " (expected ", sdec_long_(expectedValue), ")")
-        failCount++
     else
         debug("  ", zstr_(pMessage), ": ", sdec_long_(actualValue))
-        passCount++
-    debug("   -> ", zstr_(pPassFail))
+    scoreRecord(bPassed)
 
-PUB evaluateSingleValueHex(actualValue, pMessage, expectedValue) | bPassed, pPassFail
+PUB evaluateSingleValueHex(actualValue, pMessage, expectedValue) | bPassed
 '' Evaluate a single test result value in hex
 ''
 '' @param actualValue - the value produced by the code under test
@@ -480,16 +529,13 @@ PUB evaluateSingleValueHex(actualValue, pMessage, expectedValue) | bPassed, pPas
 '' @param expectedValue - the value the code under test should have produced
 
     bPassed := actualValue == expectedValue
-    pPassFail := !bPassed ? @"FAIL" : @"pass"
     ifnot bPassed
         debug("  ", zstr_(pMessage), ": ", uhex_long_(actualValue), " (expected ", uhex_long_(expectedValue), ")")
-        failCount++
     else
         debug("  ", zstr_(pMessage), ": ", uhex_long_(actualValue))
-        passCount++
-    debug("   -> ", zstr_(pPassFail))
+    scoreRecord(bPassed)
 
-PUB evaluateRange(actualValue, pMessage, minExpected, maxExpected) | bPassed, pPassFail
+PUB evaluateRange(actualValue, pMessage, minExpected, maxExpected) | bPassed
 '' Evaluate that result is within a range
 ''
 '' @param actualValue - the value produced by the code under test
@@ -498,32 +544,26 @@ PUB evaluateRange(actualValue, pMessage, minExpected, maxExpected) | bPassed, pP
 '' @param maxExpected - maximum acceptable value
 
     bPassed := actualValue >= minExpected and actualValue <= maxExpected
-    pPassFail := !bPassed ? @"FAIL" : @"pass"
     ifnot bPassed
         debug("  ", zstr_(pMessage), ": ", sdec_long_(actualValue), " (expected ", sdec_long_(minExpected), " to ", sdec_long_(maxExpected), ")")
-        failCount++
     else
         debug("  ", zstr_(pMessage), ": ", sdec_long_(actualValue))
-        passCount++
-    debug("   -> ", zstr_(pPassFail))
+    scoreRecord(bPassed)
 
-PUB evaluateNotZero(actualValue, pMessage) | bPassed, pPassFail
+PUB evaluateNotZero(actualValue, pMessage) | bPassed
 '' Evaluate that result is not zero
 ''
 '' @param actualValue - the value produced by the code under test
 '' @param pMessage - pointer to description string
 
     bPassed := actualValue <> 0
-    pPassFail := !bPassed ? @"FAIL" : @"pass"
     ifnot bPassed
         debug("  ", zstr_(pMessage), ": ", sdec_long_(actualValue), " (expected non-zero)")
-        failCount++
     else
         debug("  ", zstr_(pMessage), ": ", sdec_long_(actualValue))
-        passCount++
-    debug("   -> ", zstr_(pPassFail))
+    scoreRecord(bPassed)
 
-PUB evaluateStringMatch(pActualStr, pMessage, pExpectedStr) | bPassed, pPassFail
+PUB evaluateStringMatch(pActualStr, pMessage, pExpectedStr) | bPassed
 '' Evaluate that two strings match
 ''
 '' @param pActualStr - pointer to the string produced by the code under test
@@ -531,16 +571,13 @@ PUB evaluateStringMatch(pActualStr, pMessage, pExpectedStr) | bPassed, pPassFail
 '' @param pExpectedStr - pointer to the string the code under test should have produced
 
     bPassed := strcomp(pActualStr, pExpectedStr)
-    pPassFail := !bPassed ? @"FAIL" : @"pass"
     ifnot bPassed
         debug("  ", zstr_(pMessage), ": [", zstr_(pActualStr), "] (expected [", zstr_(pExpectedStr), "])")
-        failCount++
     else
         debug("  ", zstr_(pMessage), ": [", zstr_(pActualStr), "]")
-        passCount++
-    debug("   -> ", zstr_(pPassFail))
+    scoreRecord(bPassed)
 
-PUB evaluateBufferMatch(pActualBuf, pExpectedBuf, length, pMessage) | bPassed, pPassFail, idx, mismatchIdx
+PUB evaluateBufferMatch(pActualBuf, pExpectedBuf, length, pMessage) | bPassed, idx, mismatchIdx
 '' Evaluate that two buffers match
 ''
 '' @param pActualBuf - pointer to the buffer produced by the code under test (reported as "Got")
@@ -555,15 +592,12 @@ PUB evaluateBufferMatch(pActualBuf, pExpectedBuf, length, pMessage) | bPassed, p
             bPassed := false
             mismatchIdx := idx
             quit
-    pPassFail := !bPassed ? @"FAIL" : @"pass"
     ifnot bPassed
         debug("  ", zstr_(pMessage), ": mismatch at offset ", udec_(mismatchIdx))
         debug("    Got: ", uhex_(BYTE[pActualBuf][mismatchIdx]), " Expected: ", uhex_(BYTE[pExpectedBuf][mismatchIdx]))
-        failCount++
     else
         debug("  ", zstr_(pMessage), ": ", udec_(length), " bytes match")
-        passCount++
-    debug("   -> ", zstr_(pPassFail))
+    scoreRecord(bPassed)
 
 
 PUB showError(pCaller, bSucceeded)
@@ -693,7 +727,13 @@ PUB checkGuard(pGuardStart, pMessage) : bIntact | idx
 '' @returns bIntact - true if all guard bytes are $CC
 ''
 '' Call AFTER driver operation. Reports offset and corrupt value on failure.
-'' Silent on pass. A violation scores one test failure.
+'' Silent on pass.
+''
+'' A violation fails the test it happens in, ONCE. It adds no score of its own: a score
+'' with no test of its own would make the count check find one score too many and fail the
+'' run a second time for the same violation. Instead the test in progress is marked, so its
+'' own score becomes a failure -- whether it scored already or scores later. A violation
+'' outside any test opens a failing test of its own, as cogFreeForLaunch() does.
 
     bIntact := true
     repeat idx from 0 to GUARD_SIZE - 1
@@ -703,8 +743,8 @@ PUB checkGuard(pGuardStart, pMessage) : bIntact | idx
             quit
     ifnot bIntact
         initIfNotAlready()
-        failCount++
         debug("   -> GUARD FAIL")
+        failCurrentTest()
 
 PUB initAndCheckGuard(pGuardStart, pMessage) : bIntact
 '' Combined check + re-init for use inside loops
@@ -934,13 +974,41 @@ PUB cogFreeForLaunch(cogNum, pRole) : bFree
 '' @returns bFree - TRUE when the cog is stopped and the launch may proceed
 
     bFree := cogchk(cogNum) == 0
-    ifnot bFree
-        initIfNotAlready()
-        numberTests++
-        debug(" ")
-        debug("* Test #", udec_(numberTests), ": fixed-id cog is free before its launch")
-        debug("  COG MAP: cog ", udec_(cogNum), " is already running -- ", zstr_(pRole), " expected it free; NOT launched")
-        recordFail()
+    if bFree
+        leftRunningMask &= !(1 << cogNum)                   ' a left-running cog that has since stopped is ordinary again
+        return
+
+    initIfNotAlready()
+    ' A cog the suite deliberately left running after a worker timed out inside a driver
+    ' call (see noteLeftRunning()) is still busy because of THAT timeout, which the suite has
+    ' already scored. Refused, and said so, but not scored a second time as a new finding.
+    if leftRunningMask & (1 << cogNum)
+        debug("  COG MAP: cog ", udec_(cogNum), " still running from an earlier worker timeout -- ", zstr_(pRole), " NOT launched, not scored again")
+        return
+
+    ' Its own test, scored against its own number: a test this launch interrupts keeps the
+    ' scores it records afterwards (see openTest).
+    numberTests++
+    debug(" ")
+    debug("* Test #", udec_(numberTests), ": fixed-id cog is free before its launch")
+    debug("  COG MAP: cog ", udec_(cogNum), " is already running -- ", zstr_(pRole), " expected it free; NOT launched")
+    scoreRecordFor(numberTests, false)
+
+PUB noteLeftRunning(cogNum)
+'' Record that the suite is deliberately leaving cog cogNum running: a worker that timed out
+'' while still inside a driver call, which stopping would leave the mailbox unowned.
+''
+'' Call it at the point the suite gives up on the worker, after it has scored the timeout.
+'' A later cogFreeForLaunch() onto that cog then reports the refusal as a consequence of this
+'' timeout instead of scoring it as a new finding. The record clears itself once the cog has
+'' stopped on its own.
+''
+'' @param cogNum - The cog being left running; a value outside 0..7 is ignored
+
+    initIfNotAlready()
+    if cogNum >= 0 AND cogNum <= 7
+        leftRunningMask |= 1 << cogNum
+        debug("  COG MAP: cog ", udec_(cogNum), " left running; a later launch onto it is not scored again")
 
 PUB prepWorkerStacks(pStacks, nWorkers, nLongs) | idx, strideBytes
 '' Fill each launched-worker stack with the measurement sentinel and write the guard long
@@ -1007,7 +1075,7 @@ PUB reportWorkerStacks(pStacks, nWorkers, nLongs) | idx, strideBytes, pStack, de
             startTest(@"worker stack watermark within bounds")
             recordFail()
 
-PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorkerState) : peak | elapsed, started, nextTick, bOverflow, pWhen
+PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorkerState) : peak | elapsed, started, nextTick, bOverflow, pWhen, wDepth, wLongs, bEndOk, bGuardOk, seenMs, movedMs, ledgerCrc, stackCrc, crc, bWiped, bStalled
 '' Watch a launched suite cog until it finishes, then report what its stack did.
 ''
 '' *** COG 0 IS A MONITOR HERE, NOT A PARTICIPANT. *** It touches no SD hardware, allocates
@@ -1047,6 +1115,22 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorker
 '' Every reading is from hub on cog 0; the worker's goes through pWorkerState, which sends
 '' the worker no command.
 ''
+'' ONE HANG THE OBSERVER NAMES ITSELF, with one "* HANG SIGNATURE:" line (see
+'' reportHangSignature()) before it stops the suite cog and the run goes on to its totals:
+''   C worker-wiped -- the worker was seen running, and a later tick reads its state as
+''                     "never ran". The driver only ever sets the flag behind that reading,
+''                     so a worker that has run cannot read as one that has not: the hub
+''                     holding its state was overwritten. Without the latch the two readings
+''                     are identical, and a wiped worker looked like a suite that had simply
+''                     not mounted yet. The latch is taken on every poll until it is set,
+''                     because a worker can start and be wiped between two ticks.
+'' ONE IT ONLY NOTES: a suite cog that has moved neither the ledger nor its own stack for
+'' STALL_MS gets one "* SUITE STALL:" line in the same shape, and "* SUITE RESUMED" if it
+'' moves again. A long legitimate driver call looks the same from here, so the run is not
+'' ended; run_test.sh names it B suite-silent if it lasts to the harness timeout. The kind
+'' where this cog falls silent too (A) cannot be seen from here at all; run_test.sh names it
+'' from the log.
+''
 '' @param suiteCog - Cog the suite was launched on, negative if the launch failed. The
 ''                   obvious name for it is rejected: Spin2 is case-insensitive and COGID
 ''                   is a builtin, so that spelling is a duplicate rather than a shadow.
@@ -1060,6 +1144,15 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorker
 '' @returns peak - Deepest longs used, or -1 if the cog never launched
 '' @local bOverflow - TRUE once a tick has found the worker's end mark broken
 '' @local pWhen - How the observation ended, for the closing verdict
+'' @local wDepth - The worker's depth word as last read; with wLongs, bEndOk and bGuardOk,
+''                 the four words workerStackState() returns
+'' @local seenMs - When the worker was first seen running (depth >= 0), -1 until then
+'' @local movedMs - When the suite last moved its ledger or its stack
+'' @local ledgerCrc - Fingerprint of the ledger at movedMs
+'' @local stackCrc - Fingerprint of the suite cog's stack at movedMs
+'' @local crc - This poll's fingerprint, compared with the two above
+'' @local bWiped - TRUE once a tick reads "never ran" from a worker already seen running
+'' @local bStalled - TRUE while a printed SUITE STALL has not yet been followed by movement
 
   if suiteCog < 0
     debug("* SUITE COG: launch FAILED -- no cog available")
@@ -1069,6 +1162,12 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorker
 
   started := getms()
   nextTick := PROGRESS_MS
+  seenMs := -1
+  movedMs := 0
+  bWiped := false
+  bStalled := false
+  ledgerCrc := getcrc(@numberTests, MOVE_CRC_POLY, LEDGER_LONGS * 4)
+  stackCrc := getcrc(pStack, MOVE_CRC_POLY, nStackLongs * 4)
 #ifdef RT_MEM_WATCH
   memWatchBaseline(@pWhen)
 #endif
@@ -1077,7 +1176,9 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorker
   ' and for a suite that saturates its stack early, the
   ' whole run holds no reading from before the event. A baseline that is only taken after
   ' the thing you are looking for is not a baseline.
-  bOverflow := reportStackTick(0, pStack, nStackLongs, pWorkerState)
+  bOverflow, wDepth := reportStackTick(0, pStack, nStackLongs, pWorkerState)
+  if wDepth >= 0
+    seenMs := 0
 
   repeat
     waitms(POLL_MS)
@@ -1085,20 +1186,62 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorker
 #ifdef RT_MEM_WATCH
     memWatchScan(elapsed)
 #endif
+    ' Progress: anything the suite cog scored, or any change to its stack, since last poll.
+    crc := getcrc(@numberTests, MOVE_CRC_POLY, LEDGER_LONGS * 4)
+    if crc <> ledgerCrc
+      ledgerCrc := crc
+      movedMs := elapsed
+    crc := getcrc(pStack, MOVE_CRC_POLY, nStackLongs * 4)
+    if crc <> stackCrc
+      stackCrc := crc
+      movedMs := elapsed
+
+    ' Noted once per stall, never acted on: a long legitimate call looks the same.
+    if bStalled
+      if movedMs == elapsed
+        bStalled := false
+        debug("* SUITE RESUMED: t=", udec_(elapsed / 1000))
+    elseif elapsed - movedMs >= STALL_MS
+      bStalled := true
+      reportHangSignature(@"* SUITE STALL: ", @"B? suite-still", elapsed, elapsed - movedMs, seenMs, pWorkerState)
+
+    ' The latch, on every poll until it is set. Before the worker's first start() this
+    ' reads only the depth word and prints nothing; it stops calling once it has its answer.
+    if seenMs < 0 AND pWorkerState <> 0
+      wDepth, wLongs, bEndOk, bGuardOk := pWorkerState():4
+      if wDepth >= 0
+        seenMs := elapsed
+
     ' One short line per tick. The suite that HANGS is the one whose stack we most want,
     ' and it is exactly the one that never reaches the summary below -- so the reading has
     ' to already be in the log by the time the harness gives up on it.
     if elapsed >= nextTick
       nextTick += PROGRESS_MS
-      bOverflow := reportStackTick(elapsed, pStack, nStackLongs, pWorkerState)
-  while LONG[pDoneFlag] == 0 AND elapsed < timeoutMs AND NOT bOverflow
+      bOverflow, wDepth := reportStackTick(elapsed, pStack, nStackLongs, pWorkerState)
+      if wDepth >= 0
+        if seenMs < 0
+          seenMs := elapsed
+      elseif seenMs >= 0 AND wDepth <> NO_STACK_INSTRUMENTATION
+        bWiped := true
+  while LONG[pDoneFlag] == 0 AND elapsed < timeoutMs AND NOT bOverflow AND NOT bWiped
 
   peak := stk.getStackDepth(pStack, nStackLongs)
 
-  if LONG[pDoneFlag] <> 0
+  if bWiped
+    ' Named even when the suite has also finished: the run's results came from a program
+    ' whose memory was overwritten underneath it.
+    pWhen := @"worker wiped"
+    if LONG[pDoneFlag] == 0
+      cogstop(suiteCog)
+      abandonInFlight()
+    reportHangSignature(@"* HANG SIGNATURE: ", @"C worker-wiped", elapsed, elapsed - movedMs, seenMs, pWorkerState)
+    startTest(@"worker state stayed intact while the suite ran")
+    recordFail()
+  elseif LONG[pDoneFlag] <> 0
     pWhen := @"suite end"
   else
     cogstop(suiteCog)
+    abandonInFlight()
     if bOverflow
       pWhen := @"overflow"
       debug("* SUITE COG: STOPPED after ", udec_(elapsed), " ms -- the worker's stack overflowed, so its next command never returns")
@@ -1111,7 +1254,7 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorker
 #ifdef RT_MEM_WATCH
   debug("* MEM WATCH END: ", udec_(mwChanged), " block(s) changed after the baseline")
 #endif
-  reportStackVerdict(pWhen, pWorkerState, pStack, nStackLongs)
+  reportStackVerdict(pWhen, pWorkerState, pStack, nStackLongs, bWiped)
 
   debug("* SUITE STACK WATERMARK: ", udec_(peak), " of ", udec_(nStackLongs), " longs")
 
@@ -1233,7 +1376,7 @@ PRI boolText(value) : pText
 
     pText := (value <> 0) ? @"TRUE" : @"FALSE"
 
-PRI reportStackTick(elapsedMs, pStack, nStackLongs, pWorkerState) : bOverflow | depth, wDepth, wLongs, bEndOk, bGuardOk
+PRI reportStackTick(elapsedMs, pStack, nStackLongs, pWorkerState) : bOverflow, wDepth | depth, wLongs, bEndOk, bGuardOk
 ' One progress line for a suite cog that is still running.
 '
 ' *** THIS IS THE ONLY LINE A HUNG SUITE EVER PRINTS. *** The summary below the poll loop
@@ -1258,7 +1401,10 @@ PRI reportStackTick(elapsedMs, pStack, nStackLongs, pWorkerState) : bOverflow | 
 ' @param nStackLongs - Its length in longs
 ' @param pWorkerState - Method pointer to the driver's workerStackState(), or 0
 ' @returns bOverflow - TRUE when the worker has run and its end mark is broken
+' @returns wDepth - The worker's depth word as read, for the observer's wipe latch;
+'                   NO_STACK_INSTRUMENTATION when pWorkerState is 0
 
+    wDepth := NO_STACK_INSTRUMENTATION
     depth := stk.getStackDepth(pStack, nStackLongs)
 
     ' clkfreq/clkmode ride on this line so that, if debug output ever slows to a
@@ -1296,7 +1442,7 @@ PRI markText(depth, bIntact) : pText
 
     pText := (depth < 0) ? @"n/a" : intactText(bIntact)
 
-PRI reportStackVerdict(pWhen, pWorkerState, pStack, nStackLongs) | depth, nLongs, bEndOk, bGuardOk, suiteDepth, nHelpers, idx, bHelpersOk, helperDepth[HELPER_SLOTS]
+PRI reportStackVerdict(pWhen, pWorkerState, pStack, nStackLongs, bWiped) | depth, nLongs, bEndOk, bGuardOk, suiteDepth, nHelpers, idx, bHelpersOk, pNever, helperDepth[HELPER_SLOTS]
 ' The ONE line that says whether stack depth can be excluded from a failing outcome, read
 ' from hub on the observer's cog at a convergence point. It names the convergence point and
 ' carries, in this order:
@@ -1317,10 +1463,14 @@ PRI reportStackVerdict(pWhen, pWorkerState, pStack, nStackLongs) | depth, nLongs
 ' or its driver is built without SD_INCLUDE_STACK_CHECK. The suite stack is still on every
 ' tick line and on the SUITE STACK WATERMARK line.
 '
-' @param pWhen - How the observation ended: "suite end", "overflow" or "timeout"
+' @param pWhen - How the observation ended: "suite end", "overflow", "timeout", "suite silent"
+'                or "worker wiped"
 ' @param pWorkerState - Method pointer to the driver's workerStackState(), or 0
 ' @param pStack - Base of the suite cog's stack
 ' @param nStackLongs - Its length in longs
+' @param bWiped - TRUE when the worker was seen running and now reads "never ran", so the
+'                 worker field says WIPED instead of repeating a reading known to be false
+' @local pNever - The worker field's text when the depth word reads "never ran"
 ' @local helperDepth - The helpers' high-water marks, contiguous so one formatter prints them
 
     if pWorkerState == 0
@@ -1337,10 +1487,11 @@ PRI reportStackVerdict(pWhen, pWorkerState, pStack, nStackLongs) | depth, nLongs
         idx++
 
     if depth < 0
+        pNever := bWiped ? @"WIPED (seen running, now reads never ran)" : @"never ran"
         if nHelpers > 0
-            debug("* STACK VERDICT (", zstr_(pWhen), "): worker=never ran | suite=", udec_(suiteDepth), " of ", udec_(nStackLongs), " end=", zstr_(guardText(pStack, nStackLongs)), " | helpers=", udec_long_array_(@helperDepth, nHelpers), " of ", udec_(helperLongs), " end=", zstr_(intactText(bHelpersOk)))
+            debug("* STACK VERDICT (", zstr_(pWhen), "): worker=", zstr_(pNever), " | suite=", udec_(suiteDepth), " of ", udec_(nStackLongs), " end=", zstr_(guardText(pStack, nStackLongs)), " | helpers=", udec_long_array_(@helperDepth, nHelpers), " of ", udec_(helperLongs), " end=", zstr_(intactText(bHelpersOk)))
         else
-            debug("* STACK VERDICT (", zstr_(pWhen), "): worker=never ran | suite=", udec_(suiteDepth), " of ", udec_(nStackLongs), " end=", zstr_(guardText(pStack, nStackLongs)))
+            debug("* STACK VERDICT (", zstr_(pWhen), "): worker=", zstr_(pNever), " | suite=", udec_(suiteDepth), " of ", udec_(nStackLongs), " end=", zstr_(guardText(pStack, nStackLongs)))
         return
 
     if nHelpers > 0
@@ -1375,6 +1526,121 @@ PRI reportGroupStackDepth() | depth
     else
         debug("  GROUP STACK: ", udec_(depth), " of ", udec_(watchedLongs), " longs guard=", zstr_(guardText(watchedStack, watchedLongs)))
 
+PRI scoreRecord(bPassed)
+' Score one result against the open test (see openTest).
+'
+' @param bPassed - TRUE for a pass, FALSE for a failure
+
+    scoreRecordFor(openTest, bPassed)
+
+PRI scoreRecordFor(testNum, bPassed) | slot, bitMask
+' THE ONE PLACE A TEST'S RESULT IS COUNTED. Prints the "-> pass" / "-> FAIL" line, counts
+' the result, and records which test it belongs to, so ShowTestEndCounts() can name a test
+' that scored nothing or twice instead of comparing totals that can balance by accident.
+'
+' A pass for a test whose buffer guard broke before it scored is counted as a failure, so a
+' guard violation fails its test exactly once (see checkGuard()).
+'
+' @param testNum - The test this result belongs to; 0 means no test was open
+' @param bPassed - TRUE for a pass, FALSE for a failure
+' @local slot - The long in recordedMap / failedMap that holds testNum's bit
+' @local bitMask - testNum's bit in that long
+
+    initIfNotAlready()
+    if bPassed AND testNum > 0 AND guardFailTest == testNum
+        bPassed := false
+        debug("   -> FAIL (guard broke in this test)")
+    else
+        debug("   -> ", zstr_(bPassed ? @"pass" : @"FAIL"))
+    if guardFailTest == testNum
+        guardFailTest := 0
+
+    if testNum <= 0
+        surplusRecords++                                ' a result scored before any test began
+    elseif testNum < ID_TRACK_TESTS
+        slot := testNum >> 5
+        bitMask := 1 << (testNum & 31)
+        if recordedMap[slot] & bitMask
+            surplusRecords++
+            if firstSurplus == 0
+                firstSurplus := testNum
+        else
+            recordedMap[slot] |= bitMask
+            ifnot bPassed
+                failedMap[slot] |= bitMask
+
+    if bPassed
+        passCount++
+    else
+        failCount++
+
+PRI failCurrentTest() | slot, bitMask
+' Fail the open test, once, for a buffer guard that broke inside it (see checkGuard()).
+'   not scored yet    -- marked, so the score it records later is counted as a failure
+'   scored a pass     -- that pass is moved to the failures
+'   scored a failure  -- nothing more: it already fails
+' With no open test, or one past the identity map, the violation gets a failing test of its
+' own instead.
+'
+' @local slot - The long in recordedMap / failedMap that holds the open test's bit
+' @local bitMask - The open test's bit in that long
+
+    if openTest <= 0 OR openTest >= ID_TRACK_TESTS
+        numberTests++
+        debug("* Test #", udec_(numberTests), ": buffer guard intact")
+        scoreRecordFor(numberTests, false)
+        return
+
+    slot := openTest >> 5
+    bitMask := 1 << (openTest & 31)
+    if (recordedMap[slot] & bitMask) == 0
+        guardFailTest := openTest
+    elseif (failedMap[slot] & bitMask) == 0
+        failedMap[slot] |= bitMask
+        passCount--
+        failCount++
+        debug("   -> FAIL (test #", udec_(openTest), " re-scored: guard broke)")
+
+PRI abandonInFlight() | executed
+' Discard the sub-checks of a test the observer interrupted. Without this the next flush, in
+' startTest() or ShowTestEndCounts(), would score the partial record -- and a partial record
+' whose executed count happens to divide evenly scores as a PASS for a test that never
+' finished. Discarded, the test scores nothing and the count check names it.
+'
+' @local executed - Sub-checks the interrupted test had run
+
+    executed := passCountSub + failCountSub
+    if executed <> 0
+        debug("  test #", udec_(openTest), " interrupted: ", udec_(executed), " sub-check(s) discarded")
+        passCountSub := 0
+        failCountSub := 0
+
+PRI reportHangSignature(pLead, pSignature, elapsedMs, silentMs, seenMs, pWorkerState) | wDepth, wLongs, bEndOk, bGuardOk
+' The observer's classification line, in a fixed shape. With the lead "* HANG SIGNATURE: "
+' it names a run the observer ends early, and run_test.sh and run_regression.sh read it
+' as-is; with "* SUITE STALL: " it is an advisory note they do not score:
+'   <lead><letter> <name> last_test=<n> t=<s> silent=<s> seen=<s> worker=<depth>,<size>,<end>,<guard> worker_cog=<running|stopped>
+' worker= carries workerStackState()'s four words raw: depth (-1 "never ran", -2 no
+' instrument), size in longs, and the end-mark and guard flags (-1 intact, 0 broken or not
+' read). seen= is when the worker was first seen running, -1 if never. Every value is read
+' from hub on cog 0; nothing is sent to the worker.
+'
+' @param pLead - "* HANG SIGNATURE: " or "* SUITE STALL: "
+' @param pSignature - "<letter> <name>", e.g. "C worker-wiped"
+' @param elapsedMs - Milliseconds since the suite cog was launched
+' @param silentMs - Milliseconds since the suite last moved its ledger or its stack
+' @param seenMs - Milliseconds at which the worker was first seen running, -1 if never
+' @param pWorkerState - Method pointer to the driver's workerStackState(), or 0
+
+    if pWorkerState == 0
+        wDepth := NO_STACK_INSTRUMENTATION
+        wLongs := 0
+        bEndOk := 0
+        bGuardOk := 0
+    else
+        wDepth, wLongs, bEndOk, bGuardOk := pWorkerState():4
+    debug(zstr_(pLead), zstr_(pSignature), " last_test=", udec_(openTest), " t=", udec_(elapsedMs / 1000), " silent=", udec_(silentMs / 1000), " seen=", sdec_(seenMs < 0 ? -1 : seenMs / 1000), " worker=", sdec_(wDepth), ",", udec_(wLongs), ",", sdec_(bEndOk), ",", sdec_(bGuardOk), " worker_cog=", zstr_(cogchk(COG_WORKER) ? @"running" : @"stopped"))
+
 PRI initIfNotAlready()
 ' Initialize test counters if not already done
 '
@@ -1387,6 +1653,13 @@ PRI initIfNotAlready()
         failCount := 0
         passCountSub := 0
         failCountSub := 0
+        openTest := 0
+        longfill(@recordedMap, 0, ID_MAP_LONGS)
+        longfill(@failedMap, 0, ID_MAP_LONGS)
+        surplusRecords := 0
+        firstSurplus := 0
+        guardFailTest := 0
+        leftRunningMask := 0
         varSignature := TEST_SIGNATURE
         debug("* init VAR")
 
