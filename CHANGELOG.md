@@ -28,6 +28,36 @@ behave alike, and high-speed mode can be left without stranding the card.
   values are kept for error codes, so a size or position never looks like one; the new
   `isHandleError()` tells them apart (see Breaking Changes).
 
+- **Appending to a reopened file no longer overwrites its last 512 bytes.** When a file
+  whose size was an exact multiple of 512 bytes was opened with `openFileWrite()` and
+  written to, the new bytes were written over the file's last 512 bytes instead of after
+  them, while the size still grew as if they had been added. Appending in the same session
+  that wrote the file was not affected, which is why the damage could go unnoticed until
+  the file was read back. An append now starts after the last byte whatever the size. A
+  file whose cluster chain is shorter than its directory entry says is now refused by
+  `openFileWrite()` with `E_BAD_CHAIN`, rather than opened for an append that would write
+  outside the file.
+
+- **`seekHandle()` to the end of a file that fills whole clusters now succeeds.** Seeking
+  to a file's exact size is legal, but on a file whose size was an exact number of clusters
+  it returned `E_END_OF_FILE`. It now succeeds, and a write there appends.
+
+- **A short seek no longer leaves a handle reading or writing the wrong sector.** A seek to
+  a position in the same 512-byte block as the current one only moved the position. When
+  either position fell exactly on a 512-byte boundary, that could leave the handle on the
+  neighbouring sector: after reading or writing exactly up to a boundary, a seek a few bytes
+  further on read the previous sector's bytes and wrote over them, and a seek back to the
+  start of the current sector sent the next read or write to the sector after it. Such
+  seeks now place the handle from scratch.
+
+- **Retrying a write or read after a failed step to the next cluster no longer touches
+  another file's data.** When a write or read reached the end of a cluster and could not
+  move on to the next one, for example because the card was full or the allocation-table
+  read failed, the handle was left pointing at the sector just past its cluster, which
+  can belong to another file. A later write retried there wrote into that sector, and a
+  read returned its bytes. The handle is now left exactly where it was, so a retry tries
+  the step again.
+
 - **A multi-block raw write that failed part-way reported success.** `writeSectorsRaw()`
   writes a run of sectors in one operation. When the card rejected a sector partway
   through the run, the driver returned a count of zero — and `ERROR()`, the method its

@@ -6,7 +6,7 @@
 ''               -- see below for terms of use
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... JAN 2026
-''   Updated.... 1 NOV 2026
+''   Updated.... 2 NOV 2026
 ''
 '' =================================================================================================
 ''
@@ -24,6 +24,10 @@
 ''   - Data that must reach the card: close, sync, append after reopen, seek to the
 ''     exact size, a close whose flush fails, unmount with handles open. Each is
 ''     proved by unmounting, mounting again and reading back through a fresh handle.
+''   - A seek to a nearby position, forward or back, reads and writes at that position
+''   - A step to the next cluster that fails leaves the handle where it was, for a write
+''     refused for want of space and for a read whose FAT read fails
+''   - A file whose cluster chain is shorter than its size is refused at append-open
 ''   - Files of 2 GB and over: size, seek, a write across 2 GB read back from the card,
 ''     and the MAX_FILE_SIZE cap at open and at createFileContiguous()
 ''   - The suite returns every cluster it takes: free space at the end equals the start
@@ -68,8 +72,10 @@ CON
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 ' Fault injection: the failed-close tests make one sector write fail with
 ' setTestFailWriteAfter(), and the sync test drops the sector-cache tags with
-' setTestInvalidateCaches() so its read-back comes from the card. The 2 GB group sets a
-' closed file's directory-entry size with setTestEntrySize().
+' setTestInvalidateCaches() so its read-back comes from the card. The failed-cluster-step
+' groups refuse every cluster allocation with setTestMaxClusters() and fail one card read
+' with setTestFailReadAfter(). The 2 GB group and the short-chain group set a closed file's
+' directory-entry size with setTestEntrySize().
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
 ' The 2 GB group reserves its file's cluster chain with createFileContiguous(): FAT writes
 ' only, where writing 2 GB of data would take most of an hour.
@@ -89,6 +95,13 @@ CON { fixtures }
   NAME_POS           = 12                       ' offset of "file ONE" in content1
   NAME_LEN           = 8                        ' length of "file ONE"
   WORD_LEN           = 7                        ' length of "Content", the first word of every content string
+  NEAR_POS           = 600                      ' a position in sector 1 of a pattern file, 88 bytes in
+  NEAR_POS_OFFSET    = 88                       ' that position's offset in its sector
+  NEAR_LEN           = 10                       ' bytes read or written at the position seeked to
+  NEAR_NEW_SEED_OFFSET = $41                    ' odd, so the bytes written over sector 1 never repeat any sector's (even) seed
+  STEP_LEN           = 10                       ' bytes of the write or read whose step to the next cluster fails
+  STEP_B_SEED_OFFSET = 1                        ' odd: the file beside the grown one never repeats any of its sector seeds
+  STEP_TAIL_SEED_OFFSET = 3                     ' odd, and not STEP_B_SEED_OFFSET: the bytes written after the refusal
   OUT_OF_RANGE       = 99                       ' a handle value far outside any pool
   TWO_GB             = $8000_0000               ' 2 GB: the first size and position that is negative as a signed long
   BIG_SIZE           = TWO_GB + 512             ' size the 2 GB file's entry is given: 2 GB and one sector
@@ -134,6 +147,13 @@ appendClusFile  BYTE    "MHAPCLU.BIN", 0      ' append after reopen at one clust
 seek1CFile      BYTE    "MHSK1C.BIN", 0       ' seek to the size of a one-cluster file
 seek2CFile      BYTE    "MHSK2C.BIN", 0       ' seek to the size of a two-cluster file
 seekSecFile     BYTE    "MHSKSEC.BIN", 0      ' seek to a size one sector past a cluster
+nearReadFile    BYTE    "MHNEARR.BIN", 0      ' reads after a seek to a nearby position
+nearWriteFile   BYTE    "MHNEARW.BIN", 0      ' a write after a seek to a nearby position
+stepWriteA      BYTE    "MHSTWA.BIN", 0       ' a write whose step to the next cluster is refused for want of space
+stepWriteB      BYTE    "MHSTWB.BIN", 0       ' its neighbour: the file whose cluster follows A's
+stepReadA       BYTE    "MHSTRA.BIN", 0       ' a read whose step to the next cluster fails; chain not contiguous
+stepReadB       BYTE    "MHSTRB.BIN", 0       ' its neighbour: holds the cluster between A's two
+shortChainFile  BYTE    "MHSHORT.BIN", 0      ' entry size one byte above its one-cluster chain
 failCloseFile   BYTE    "MHFCLOSE.BIN", 0     ' a close whose flush fails
 unmountFile     BYTE    "MHUMOUNT.BIN", 0     ' a write handle left open across unmount
 cohFile         BYTE    "MHCOHER.TXT", 0      ' cross-handle cache coherence
@@ -357,6 +377,12 @@ PRI runTests() | status, freeAtStart, freeAtEnd, bFreeKnown
     ifnot testAppendAfterReopen()
         return
     ifnot testSeekToSize()
+        return
+    ifnot testNearbySeek()
+        return
+    ifnot testFailedClusterStep()
+        return
+    ifnot testChainShorterThanSize()
         return
     ifnot testFailedClose()
         return
@@ -1334,6 +1360,303 @@ PRI testSeekToSize() : bMounted | clusBytes, secBytes, seed1C, seed2C, seedSec, 
         checkPatternFile(@seekSecFile, secBytes, seedSec, APPEND_BYTES, seedSec + APPEND_SEED_OFFSET)
         utils.showSubTestResults()
 
+PRI testNearbySeek() : bMounted | seed, newSeed, bSeeded, writer, bWritten, seekStatus, written, handle, count
+' A seek whose target lies in the sector the handle already holds, or in the sector next to
+' it, must leave the handle on the sector that holds the target. A seek to the start of
+' sector 1 from inside it, and a seek into sector 1 from the end of sector 0, are the two
+' positions where the handle's idea of its sector and the position's can part.
+'
+' The read proof compares the bytes read with the file's pattern at the position; the write
+' proof reads the whole file back from the card after a remount.
+'
+' @returns bMounted - FALSE when the card could not be mounted again
+' @local seed - pattern seed of the files' first sector
+' @local newSeed - pattern seed of the bytes written over sector 1
+' @local bSeeded - TRUE when the file the reads use was written
+' @local writer - write handle of the write test
+' @local bWritten - TRUE when the 600 bytes of the write test were accepted
+' @local seekStatus - status of the seek that gates the write
+' @local written - writeHandle() count
+' @local handle - read handle of the read-back
+' @local count - readHandle() count
+
+    utils.startTestGroup(@"Seek To A Nearby Position")
+    bMounted := true
+
+    seed := utils.perRunNonce() + $B0
+    newSeed := seed + NEAR_NEW_SEED_OFFSET
+
+    bSeeded := utils.requireSetup(writePatternFile(@nearReadFile, 2 * sd.SECTOR_SIZE, seed), @"SETUP: write a 1024-byte file")
+    if bSeeded
+        ' The handle holds sector 0 at position 512; position 600 is in sector 1
+        utils.startTest(@"Read 512 bytes then seek to 600: the next read returns the bytes at offset 600")
+        utils.setCheckCountPerTest(7)
+        readAfterSeek(@nearReadFile, sd.SECTOR_SIZE, NEAR_POS, seed + SEED_STEP + NEAR_POS_OFFSET)
+        utils.showSubTestResults()
+
+        ' The handle holds sector 1 at position 600; position 512 is the start of that sector
+        utils.startTest(@"Read 600 bytes then seek to 512: the next read returns the bytes at offset 512")
+        utils.setCheckCountPerTest(7)
+        readAfterSeek(@nearReadFile, NEAR_POS, sd.SECTOR_SIZE, seed + SEED_STEP)
+        utils.showSubTestResults()
+
+    sd.deleteFile(@nearWriteFile)                       ' a leftover from an earlier run, or E_FILE_NOT_FOUND
+    writer := sd.createFileNew(@nearWriteFile)
+    if utils.requireSetup(writer >= 0, @"SETUP: create the file written across a nearby seek")
+        bWritten := true
+        utils.startTest(@"Write 600 bytes, seek to 512 and write 10: the position and size are right")
+        utils.setCheckCountPerTest(6)
+        utils.evaluateSubBool(writePatternRun(writer, 0, NEAR_POS, seed), @"600 bytes accepted", true)
+        seekStatus := sd.seekHandle(writer, sd.SECTOR_SIZE)
+        utils.evaluateSubValue(seekStatus, @"seek to 512", sd.SUCCESS)
+        ' Written only after a seek that succeeded, so a refused seek cannot send the bytes
+        ' to the end of the file
+        if seekStatus == sd.SUCCESS
+            utils.fillBufferWithPattern(@ioBuffer, NEAR_LEN, newSeed)
+            written := sd.writeHandle(writer, @ioBuffer, NEAR_LEN)
+            utils.evaluateSubValue(written, @"bytes accepted at 512", NEAR_LEN)
+        else
+            utils.evaluateSubBool(false, @"write not attempted: the seek was refused", true)
+        utils.evaluateSubValue(sd.tellHandle(writer), @"position after the write", sd.SECTOR_SIZE + NEAR_LEN)
+        utils.evaluateSubValue(sd.fileSizeHandle(writer), @"size after the write: unchanged", NEAR_POS)
+        utils.evaluateSubValue(closeIfOpen(writer), @"close", sd.SUCCESS)
+        utils.showSubTestResults()
+    else
+        bWritten := false
+        closeIfOpen(writer)
+
+    bMounted := remountCard()
+    ifnot bMounted
+        return
+
+    if bWritten
+        utils.startTest(@"After a remount, bytes 512 to 521 hold the new pattern, every other byte the old, and the size is 600")
+        utils.setCheckCountPerTest(9)
+        handle := sd.openFileRead(@nearWriteFile)
+        utils.evaluateSubBool(handle >= 0, @"a fresh read handle opens the file", true)
+        utils.evaluateSubValue(sd.fileSizeHandle(handle), @"file size", NEAR_POS)
+        bytefill(@ioBuffer, 0, sd.SECTOR_SIZE)
+        utils.initGuard(@ioBuffer_guard)
+        count := sd.readHandle(handle, @ioBuffer, sd.SECTOR_SIZE)
+        utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
+        utils.evaluateSubValue(count, @"read of bytes 0 to 511", sd.SECTOR_SIZE)
+        utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, sd.SECTOR_SIZE, seed), @"bytes 0 to 511 hold sector 0's pattern", true)
+        bytefill(@ioBuffer, 0, sd.SECTOR_SIZE)
+        utils.initGuard(@ioBuffer_guard)
+        count := sd.readHandle(handle, @ioBuffer, NEAR_LEN)
+        utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
+        utils.evaluateSubValue(count, @"read of bytes 512 to 521", NEAR_LEN)
+        utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, NEAR_LEN, newSeed), @"bytes 512 to 521 hold the new pattern", true)
+        bytefill(@ioBuffer, 0, sd.SECTOR_SIZE)
+        utils.initGuard(@ioBuffer_guard)
+        count := sd.readHandle(handle, @ioBuffer, sd.SECTOR_SIZE)
+        utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
+        ' Sector 1 offsets 10 to 87: the rest of the 600 bytes, which the second write must not touch
+        utils.evaluateSubValue(count, @"read of bytes 522 to 599, which stops at the size", NEAR_POS - sd.SECTOR_SIZE - NEAR_LEN)
+        utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, NEAR_POS - sd.SECTOR_SIZE - NEAR_LEN, seed + SEED_STEP + NEAR_LEN), @"bytes 522 to 599 hold sector 1's pattern from offset 10", true)
+        utils.evaluateSubValue(closeIfOpen(handle), @"close the read handle", sd.SUCCESS)
+        utils.showSubTestResults()
+
+PRI testFailedClusterStep() : bMounted | clusBytes, seedA, seedB, seedTail, writerA, writerB, bFixture, bFixtureW, written, reader, count, injected, readsMade, invalStatus
+' Where a handle ends a cluster, the next read or write steps to the next cluster: it follows
+' the chain, or grows it. When that step fails the handle must be left as it was, on the
+' last sector of the cluster it filled, so that the same call made again does the same step.
+' A handle left on the sector after the cluster's end names a sector that belongs to
+' whatever is stored there, and the retry reads or writes it.
+'
+' Each fixture holds two files, A and B, whose clusters are made adjacent by creating them in
+' turn: a create allocates the next free cluster. B's cluster follows A's, so the sector after
+' A's last sector is B's first, and a handle that steps to it by mistake meets B. When the
+' clusters are not adjacent the write test still fails, for A's readback; only its check of
+' B passes without cause.
+'
+' The write test fills A's cluster exactly, then writes more with every allocation refused.
+' The read test builds A as cluster 1, then B in cluster 2, then grows A, whose next cluster
+' is the third; it reads to the end of the first, then fails the one FAT read of the step.
+' setTestInvalidateCaches() drops the FAT cache first, so that read is a card read and is
+' the first the armed hook sees: the sector reads come after it.
+'
+' @returns bMounted - FALSE when the card could not be mounted again
+' @local clusBytes - bytes per cluster
+' @local seedA - pattern seed of file A's first sector
+' @local seedB - pattern seed of file B's only sector
+' @local seedTail - pattern seed of the bytes written to A after the refusal
+' @local writerA - write handle of file A
+' @local writerB - write handle of file B
+' @local bFixture - TRUE when the fixture being built is complete
+' @local bFixtureW - TRUE when the write test's files were built
+' @local written - writeHandle() count
+' @local reader - read handle of file A
+' @local count - readHandle() count
+' @local injected - injected-failure count after the failed read
+' @local readsMade - card reads counted from arming to the end of the failed read
+' @local invalStatus - setTestInvalidateCaches() status
+
+    utils.startTestGroup(@"A Failed Step To The Next Cluster")
+    bMounted := true
+
+    clusBytes := sd.clusterBytes()
+    seedA := utils.perRunNonce() + $C0
+    seedB := seedA + STEP_B_SEED_OFFSET
+    seedTail := seedA + STEP_TAIL_SEED_OFFSET
+
+    ' ---- Write: the step is refused for want of space ----
+    sd.deleteFile(@stepWriteA)                          ' a leftover from an earlier run, or E_FILE_NOT_FOUND
+    sd.deleteFile(@stepWriteB)
+    writerA := sd.createFileNew(@stepWriteA)
+    writerB := sd.createFileNew(@stepWriteB)
+    bFixtureW := utils.requireSetup(clusBytes > 0 and writerA >= 0 and writerB >= 0, @"SETUP: create the two files of the refused cluster step")
+    if bFixtureW
+        bFixtureW := writePatternRun(writerB, 0, sd.SECTOR_SIZE, seedB)
+        bFixtureW := (sd.closeFileHandle(writerB) == sd.SUCCESS) and bFixtureW
+        bFixtureW := writePatternRun(writerA, 0, clusBytes, seedA) and bFixtureW
+        bFixtureW := utils.requireSetup(bFixtureW, @"SETUP: write B's sector and fill A's cluster")
+        ifnot bFixtureW
+            closeIfOpen(writerA)
+    else
+        closeIfOpen(writerA)
+        closeIfOpen(writerB)
+
+    if bFixtureW
+        ' The hook is armed for the one call and disarmed before anything is checked
+        utils.startTest(@"A write at the end of a full cluster with no cluster to take returns E_DISK_FULL and leaves the handle where it was")
+        utils.setCheckCountPerTest(4)
+        utils.fillBufferWithPattern(@ioBuffer, STEP_LEN, seedTail)
+        sd.setTestMaxClusters(1)
+        written := sd.writeHandle(writerA, @ioBuffer, STEP_LEN)
+        sd.setTestMaxClusters(0)
+        utils.evaluateSubValue(written, @"writeHandle with every allocation refused", sd.E_DISK_FULL)
+        utils.evaluateSubValue(sd.handleError(writerA), @"handleError", sd.E_DISK_FULL)
+        utils.evaluateSubValue(sd.tellHandle(writerA), @"position", clusBytes)
+        utils.evaluateSubValue(sd.fileSizeHandle(writerA), @"size", clusBytes)
+        utils.showSubTestResults()
+
+        utils.startTest(@"The same write made again once allocation is allowed is accepted in full, and the file closes")
+        utils.setCheckCountPerTest(3)
+        written := sd.writeHandle(writerA, @ioBuffer, STEP_LEN)
+        utils.evaluateSubValue(written, @"writeHandle after the refusal", STEP_LEN)
+        utils.evaluateSubValue(sd.fileSizeHandle(writerA), @"size", clusBytes + STEP_LEN)
+        utils.evaluateSubValue(closeIfOpen(writerA), @"close", sd.SUCCESS)
+        utils.showSubTestResults()
+
+    bMounted := remountCard()
+    ifnot bMounted
+        return
+
+    if bFixtureW
+        utils.startTest(@"After a remount, file A holds its cluster and the write made after the refusal, intact")
+        utils.setCheckCountPerTest(5)
+        checkPatternFile(@stepWriteA, clusBytes, seedA, STEP_LEN, seedTail)
+        utils.showSubTestResults()
+
+        utils.startTest(@"After a remount, file B's sector still holds its pattern")
+        utils.setCheckCountPerTest(5)
+        checkPatternFile(@stepWriteB, sd.SECTOR_SIZE, seedB, 0, 0)
+        utils.showSubTestResults()
+
+    ' ---- Read: the FAT read of the step fails ----
+    sd.deleteFile(@stepReadA)                           ' a leftover from an earlier run, or E_FILE_NOT_FOUND
+    sd.deleteFile(@stepReadB)
+    writerA := sd.createFileNew(@stepReadA)
+    writerB := sd.createFileNew(@stepReadB)
+    bFixture := utils.requireSetup(clusBytes > 0 and writerA >= 0 and writerB >= 0, @"SETUP: create the two files of the failed FAT read")
+    if bFixture
+        bFixture := writePatternRun(writerA, 0, clusBytes, seedA)
+        bFixture := writePatternRun(writerB, 0, sd.SECTOR_SIZE, seedB) and bFixture
+        bFixture := (sd.closeFileHandle(writerB) == sd.SUCCESS) and bFixture
+        ' B holds the cluster after A's first, so the write that grows A takes a later one
+        bFixture := writePatternRun(writerA, clusBytes, sd.SECTOR_SIZE, seedA) and bFixture
+        bFixture := (sd.closeFileHandle(writerA) == sd.SUCCESS) and bFixture
+        bFixture := utils.requireSetup(bFixture, @"SETUP: build A over two clusters with B between them")
+        if bFixture
+            bFixture := utils.requireSetup(sd.fileFragments(@stepReadA) == 2, @"SETUP: A's chain is in two fragments")
+    else
+        closeIfOpen(writerA)
+        closeIfOpen(writerB)
+
+    if bFixture
+        reader := sd.openFileRead(@stepReadA)
+        bFixture := utils.requireSetup(reader >= 0, @"SETUP: open A for reading")
+
+    if bFixture
+        utils.startTest(@"A read at the end of a cluster whose FAT read fails returns E_CRC_ERROR after that one card read")
+        utils.setCheckCountPerTest(6)
+        utils.evaluateSubValue(readAndDiscard(reader, clusBytes), @"bytes read up to the end of the first cluster", clusBytes)
+        invalStatus := sd.setTestInvalidateCaches()
+        utils.evaluateSubValue(invalStatus, @"sector-cache tags dropped", sd.SUCCESS)
+        sd.clearTestErrors()
+        sd.setTestFailReadAfter(1)
+        count := sd.readHandle(reader, @ioBuffer, STEP_LEN)
+        readsMade := sd.getTestReadCallCount()
+        injected := sd.getTestErrorCount()
+        sd.clearTestErrors()                            ' disarmed whatever the read did
+        utils.evaluateSubValue(count, @"readHandle with the next card read failing", sd.E_CRC_ERROR)
+        utils.evaluateSubValue(injected, @"injected failures", 1)
+        utils.evaluateSubValue(readsMade, @"card reads made: the FAT read and no data sector", 1)
+        utils.evaluateSubValue(sd.tellHandle(reader), @"position", clusBytes)
+        utils.showSubTestResults()
+
+        utils.startTest(@"The same read made again returns the bytes of A's second cluster, not of the sector after its first")
+        utils.setCheckCountPerTest(4)
+        bytefill(@ioBuffer, 0, sd.SECTOR_SIZE)
+        utils.initGuard(@ioBuffer_guard)
+        count := sd.readHandle(reader, @ioBuffer, STEP_LEN)
+        utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
+        utils.evaluateSubValue(count, @"readHandle after the failure", STEP_LEN)
+        utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, STEP_LEN, seedA + (clusBytes / sd.SECTOR_SIZE) * SEED_STEP), @"the bytes are A's bytes at the end of its first cluster", true)
+        utils.evaluateSubValue(sd.tellHandle(reader), @"position", clusBytes + STEP_LEN)
+        utils.evaluateSubValue(closeIfOpen(reader), @"close", sd.SUCCESS)
+        utils.showSubTestResults()
+
+PRI testChainShorterThanSize() : bMounted | clusBytes, seed, freeBefore, bSeeded, handle, probe
+' A file whose cluster chain ends before its entry's size does is refused when opened for
+' append. The file is one cluster long and its entry is given a size one byte past it: the
+' open walks to the cluster that would hold the size's last byte and finds the end of the
+' chain there. The entry's size is put back before the delete, and the free-space count
+' taken before the file was made must come back, so the delete returned every cluster.
+'
+' @returns bMounted - always TRUE: this group never unmounts
+' @local clusBytes - bytes per cluster
+' @local seed - pattern seed of the file's first sector
+' @local freeBefore - free sectors before the file was made
+' @local bSeeded - TRUE when the file was written and its entry size set
+' @local handle - the open that is refused
+' @local probe - a read handle opened after the refusal, to show which slot is free
+
+    utils.startTestGroup(@"A Chain Shorter Than The Entry's Size")
+    bMounted := true
+
+    clusBytes := sd.clusterBytes()
+    seed := utils.perRunNonce() + $E0
+
+    sd.deleteFile(@shortChainFile)                      ' a leftover from an earlier run, or E_FILE_NOT_FOUND
+    freeBefore := sd.freeSpace()
+    bSeeded := utils.requireSetup(clusBytes > 0 and freeBefore > 0, @"SETUP: freeSpace() before the file is made returns a count")
+    if bSeeded
+        bSeeded := utils.requireSetup(writePatternFile(@shortChainFile, clusBytes, seed), @"SETUP: write a one-cluster file")
+    if bSeeded
+        bSeeded := utils.requireSetup(sd.setTestEntrySize(@shortChainFile, clusBytes + 1) == sd.SUCCESS, @"SETUP: give the entry a size one byte above its chain")
+        ifnot bSeeded
+            sd.deleteFile(@shortChainFile)
+
+    if bSeeded
+        utils.startTest(@"openFileWrite of a file one byte longer than its chain returns E_BAD_CHAIN and takes no handle")
+        utils.setCheckCountPerTest(3)
+        handle := sd.openFileWrite(@shortChainFile)
+        utils.evaluateSubValue(handle, @"openFileWrite", sd.E_BAD_CHAIN)
+        probe := sd.openFileRead(@testfile1)
+        utils.evaluateSubValue(slotOf(probe), @"the next open takes slot 0: the refused open left the pool empty", 0)
+        utils.evaluateSubValue(closeIfOpen(probe), @"close the probe", sd.SUCCESS)
+        closeIfOpen(handle)                             ' closes only an open that should have been refused
+        utils.showSubTestResults()
+
+        utils.startTest(@"With the entry's size put back, the file deletes and every cluster it took is free")
+        utils.setCheckCountPerTest(3)
+        utils.evaluateSubValue(sd.setTestEntrySize(@shortChainFile, clusBytes), @"put the entry's size back", sd.SUCCESS)
+        utils.evaluateSubValue(sd.deleteFile(@shortChainFile), @"deleteFile", sd.SUCCESS)
+        utils.evaluateSubValue(sd.freeSpace(), @"free sectors after the delete", freeBefore)
+        utils.showSubTestResults()
+
 PRI testFailedClose() : bMounted | seed, writer, written, closeStatus, injected, retryStatus, retryWrites
 ' A close whose flush fails keeps the handle open with its data, so a second close can
 ' land it once the fault has cleared. setTestFailWriteAfter(1) fails the next sector
@@ -1741,7 +2064,74 @@ PRI seekToSizeAndAppend(pName, size, appendSeed) | writer, seekStatus, written
     utils.evaluateSubValue(sd.fileSizeHandle(writer), @"size after the append", size + APPEND_BYTES)
     utils.evaluateSubValue(closeIfOpen(writer), @"close", sd.SUCCESS)
 
-PRI writePatternFile(pName, nBytes, seed) : bOk | handle, offset, chunk, closeStatus
+PRI readAndDiscard(handle, nBytes) : total | chunk, count
+' Read nBytes from a read handle into ioBuffer, one sector at a time, to bring the handle's
+' position to a known place. Stops at the first read that returns no bytes.
+'
+' @param handle - A read handle
+' @param nBytes - Bytes to read
+' @returns total - Bytes read
+' @local chunk - bytes asked for by the next read: a whole sector, or what is left
+' @local count - readHandle() count
+
+    total := 0
+    repeat while total < nBytes
+        chunk := (nBytes - total) <# sd.SECTOR_SIZE
+        utils.initGuard(@ioBuffer_guard)
+        count := sd.readHandle(handle, @ioBuffer, chunk)
+        utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
+        if count <= 0
+            quit
+        total += count
+
+PRI readAfterSeek(pName, firstLen, seekPos, expectSeed) | handle, count
+' Seven sub-checks: openFileRead opens the file; firstLen bytes read from the start leave the
+' handle at firstLen; a seek to seekPos succeeds; tellHandle reports seekPos; a read of
+' NEAR_LEN bytes returns them all; they are the pattern run that starts at expectSeed; the
+' close returns SUCCESS.
+'
+' @param pName - Pointer to a file written by writePatternFile()
+' @param firstLen - Bytes read before the seek
+' @param seekPos - Position seeked to
+' @param expectSeed - Seed of the pattern the file holds at seekPos
+' @local handle - read handle
+' @local count - readHandle() count
+
+    handle := sd.openFileRead(pName)
+    utils.evaluateSubBool(handle >= 0, @"openFileRead opens the file", true)
+    utils.evaluateSubValue(readAndDiscard(handle, firstLen), @"bytes read before the seek", firstLen)
+    utils.evaluateSubValue(sd.seekHandle(handle, seekPos), @"seek", sd.SUCCESS)
+    utils.evaluateSubValue(sd.tellHandle(handle), @"position after the seek", seekPos)
+    bytefill(@ioBuffer, 0, sd.SECTOR_SIZE)
+    utils.initGuard(@ioBuffer_guard)
+    count := sd.readHandle(handle, @ioBuffer, NEAR_LEN)
+    utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
+    utils.evaluateSubValue(count, @"bytes read after the seek", NEAR_LEN)
+    utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, NEAR_LEN, expectSeed), @"the bytes are the file's bytes at the position seeked to", true)
+    utils.evaluateSubValue(closeIfOpen(handle), @"close", sd.SUCCESS)
+
+PRI writePatternRun(handle, startOffset, nBytes, seed) : bOk | done, chunk
+' Write nBytes of the sector pattern to an open write handle, one sector at a time. The
+' handle's position must be startOffset, a multiple of the sector size: the file's sector N
+' carries an incrementing byte pattern that starts at seed + N * SEED_STEP.
+'
+' @param handle - A write handle positioned at startOffset
+' @param startOffset - File offset of the first byte written, a multiple of sd.SECTOR_SIZE
+' @param nBytes - Bytes to write
+' @param seed - Pattern seed of the file's first sector
+' @returns bOk - TRUE only when every chunk was accepted in full
+' @local done - bytes written so far
+' @local chunk - bytes in the next chunk: a whole sector, or what is left
+
+    bOk := true
+    done := 0
+    repeat while done < nBytes and bOk
+        chunk := (nBytes - done) <# sd.SECTOR_SIZE
+        utils.fillBufferWithPattern(@ioBuffer, chunk, seed + ((startOffset + done) / sd.SECTOR_SIZE) * SEED_STEP)
+        bOk := sd.writeHandle(handle, @ioBuffer, chunk) == chunk
+        done += chunk
+
+PRI writePatternFile(pName, nBytes, seed) : bOk | handle, closeStatus
 ' Create pName holding nBytes of the sector pattern: the file's sector N carries an
 ' incrementing byte pattern that starts at seed + N * SEED_STEP.
 '
@@ -1750,21 +2140,13 @@ PRI writePatternFile(pName, nBytes, seed) : bOk | handle, offset, chunk, closeSt
 ' @param seed - Pattern seed of the file's first sector
 ' @returns bOk - TRUE only when the file was created, fully written and closed
 ' @local handle - handle from createFileNew()
-' @local offset - file offset of the next chunk
-' @local chunk - bytes in the next chunk: a whole sector, or what is left
 ' @local closeStatus - closeFileHandle() status
 
     bOk := false
     sd.deleteFile(pName)                                ' a leftover from an earlier run, or E_FILE_NOT_FOUND
     handle := sd.createFileNew(pName)
     if handle >= 0
-        bOk := true
-        offset := 0
-        repeat while offset < nBytes and bOk
-            chunk := (nBytes - offset) <# sd.SECTOR_SIZE
-            utils.fillBufferWithPattern(@ioBuffer, chunk, seed + (offset / sd.SECTOR_SIZE) * SEED_STEP)
-            bOk := sd.writeHandle(handle, @ioBuffer, chunk) == chunk
-            offset += chunk
+        bOk := writePatternRun(handle, 0, nBytes, seed)
         closeStatus := sd.closeFileHandle(handle)
         if closeStatus <> sd.SUCCESS
             bOk := false
@@ -1928,6 +2310,13 @@ PRI cleanupTestFiles()
     sd.deleteFile(@seek1CFile)
     sd.deleteFile(@seek2CFile)
     sd.deleteFile(@seekSecFile)
+    sd.deleteFile(@nearReadFile)
+    sd.deleteFile(@nearWriteFile)
+    sd.deleteFile(@stepWriteA)
+    sd.deleteFile(@stepWriteB)
+    sd.deleteFile(@stepReadA)
+    sd.deleteFile(@stepReadB)
+    sd.deleteFile(@shortChainFile)
     sd.deleteFile(@failCloseFile)
     sd.deleteFile(@unmountFile)
     sd.deleteFile(@cohFile)

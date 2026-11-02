@@ -2133,6 +2133,10 @@ PUB openFileWrite(p_path) : handle
 '' E_FILE_TOO_LARGE, as in openFileRead(). A file at exactly MAX_FILE_SIZE opens, and every
 '' write to it at the end returns E_FILE_TOO_LARGE.
 ''
+'' Opening a file whose size is a multiple of 512 bytes reads its last sector, so the open
+'' can fail with that read's error. A file whose cluster chain is shorter than its size is
+'' refused with E_BAD_CHAIN.
+''
 '' @param p_path - Pointer to null-terminated path string
 '' @returns handle - Non-negative file handle on success, negative error code on failure.
 ''                   Treat the value as opaque: only its sign is meaningful
@@ -2272,6 +2276,10 @@ PUB seekHandle(handle, position) : status
 '' The position is UNSIGNED: $8000_0000 is 2 GB into the file, not a negative offset. A
 '' position above the file's size is refused with E_END_OF_FILE whatever its value. No size
 '' is ever above MAX_FILE_SIZE, so that one rule also refuses every position above the cap.
+''
+'' A seek to the size of a file whose size is a multiple of 512 bytes reads the file's last
+'' sector, unless the handle already holds it. If that read fails, the seek returns its
+'' error and the position is unchanged.
 ''
 '' @param handle - Valid file handle
 '' @param position - Absolute byte position to seek to, unsigned, 0 to the file's size
@@ -7351,19 +7359,31 @@ PRI do_open_read(p_path) : handle | start_cluster
     h_flags[handle] := HF_READ
     DEBUG[CH_FILE]("  [do_open_read] Success: handle=", udec_(handle), " size=", udec_(h_size[handle]), " cluster=", udec_(start_cluster))
 
-PRI do_open_write(p_path) : handle | start_cluster, current_cluster, fat_addr, file_size, cluster_count
+PRI do_open_write(p_path) : handle | start_cluster, current_cluster, fat_addr, file_size, cluster_count, rd_status
 ' Open file for writing/append - opens existing file for appending.
 ' Enforces single-writer policy: only one write handle per file allowed.
 ' Position is set to end of file for appending.
 '
+' The handle is placed on the sector holding the file's last byte. When the size is a
+' non-zero multiple of 512 that sector ends exactly at the position, and it is read into
+' the handle buffer, tagged and clean: the state a write ending on that boundary leaves.
+' do_write_h's boundary advance then carries the first write onto the next sector, and at
+' a cluster boundary follows or grows the chain. Without the read, the first write would
+' be taken into the last sector at offset 0 and written over its 512 bytes.
+'
+' A cluster chain that ends before the size does is refused with E_BAD_CHAIN, as
+' do_read_h refuses an entry and a chain that disagree.
+'
 ' @param p_path - Pointer to null-terminated path string
 ' @returns handle - Slot (0 to MAX_OPEN_FILES-1) on success, which the dispatcher turns
-'                  into the caller's token; negative error code on failure
+'                  into the caller's token; negative error code on failure (E_BAD_CHAIN
+'                  for a chain shorter than the size, or the last sector's read status)
 ' @local start_cluster - Starting cluster of the file
 ' @local current_cluster - Current cluster during FAT chain walk
 ' @local fat_addr - Address of FAT entry
 ' @local file_size - Size of file in bytes
 ' @local cluster_count - Number of clusters to walk
+' @local rd_status - Status of the last sector's read
 
 ' Allocate a handle slot
 
@@ -7403,6 +7423,7 @@ PRI do_open_write(p_path) : handle | start_cluster, current_cluster, fat_addr, f
     ' Position at end of file for append mode
     ' Walk FAT chain to find the last cluster
     h_position[handle] := file_size
+    h_buf_sector[handle] := -1                          ' No sector cached yet
     if file_size <> 0                                   ' The size is unsigned: 2 GB and over is negative as a signed long
       ' Calculate which cluster contains the last byte (unsigned divide, same reason)
       cluster_count := (file_size - 1) +/ (sec_per_clus << SECTOR_SHIFT)
@@ -7414,10 +7435,26 @@ PRI do_open_write(p_path) : handle | start_cluster, current_cluster, fat_addr, f
           freeHandle(handle)                            '  a garbage chain would write into another file
           return fat_io_status
         current_cluster := LONG[fat_addr] & FAT32_ENTRY_MASK  ' top 4 bits reserved -- 28-bit cluster number
-        if current_cluster +>= FAT32_EOC_MIN            ' End of chain - shouldn't happen
-          quit
+        if current_cluster +>= FAT32_EOC_MIN
+          ' The chain ends before the size does: the entry and the chain disagree. Taken as
+          ' a cluster number, the end-of-chain marker would place the append at a sector far
+          ' above the data region, where the write loop's metadata floor cannot see it.
+          DEBUG[CH_FILE]("  [do_open_write] Chain ends before the size")
+          freeHandle(handle)
+          return E_BAD_CHAIN
       h_cluster[handle] := current_cluster
       h_sector[handle] := clus2sec(current_cluster) + ((file_size - 1) >> SECTOR_SHIFT) & (sec_per_clus - 1)
+      ' A size on a sector boundary: hold the last sector, as a write that ended there does.
+      ' A cluster below ROOT_CLUSTER here is a corrupt entry (start cluster 0 or 1 with a
+      ' size); its sector lies below the data region and stays untagged, so the write
+      ' loop's metadata floor refuses the first write.
+      if (file_size & SECTOR_OFFSET_MASK) == 0 AND current_cluster >= ROOT_CLUSTER
+        if (rd_status := readSector(h_sector[handle], BUF_DATA)) < 0
+          DEBUG[CH_FILE]("  [do_open_write] Last sector read FAILED for sector ", udec_(h_sector[handle]))
+          freeHandle(handle)
+          return rd_status
+        bytemove(getHandleBuffer(handle), @buf, SECTOR_SIZE)
+        h_buf_sector[handle] := h_sector[handle]        ' Tagged and clean: HF_DIRTY is not set
     else
       ' Empty file (size 0) - position at start. A PC-written empty file
       ' carries start cluster 0; clus2sec(0) lands BELOW root_sec and
@@ -7429,7 +7466,6 @@ PRI do_open_write(p_path) : handle | start_cluster, current_cluster, fat_addr, f
       h_cluster[handle] := start_cluster
       h_sector[handle] := (start_cluster < ROOT_CLUSTER) ? 0 : clus2sec(start_cluster)
 
-    h_buf_sector[handle] := -1                          ' No sector cached yet
     h_flags[handle] := HF_WRITE
     DEBUG[CH_FILE]("  [do_open_write] Success: handle=", udec_(handle), " size=", udec_(file_size), " pos=", udec_(h_position[handle]))
 
@@ -7634,6 +7670,10 @@ PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset,
         setHandleError(handle, wr_status)                    ' Zero bytes read, and it is NOT end of file
         count := 0                                      ' Skip advance and main loop
       else
+        ' A failed step to the next cluster is undone: h_sector steps back and the clean
+        ' buffer is tagged again, so the handle is left exactly as it was and a retry
+        ' re-enters this block. Left stepped, h_sector would name the sector after the
+        ' cluster's end, which belongs to whatever is stored there.
         h_buf_sector[handle] := -1
         h_sector[handle]++
         if ((h_sector[handle] - cluster_offset) & (sec_per_clus - 1)) == 0
@@ -7643,6 +7683,8 @@ PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset,
             DEBUG[CH_FILE]("  [do_read_h] FAT chain follow FAILED at boundary advance")
             setHandleError(handle, rd_status)               ' Zero bytes read, and it is NOT end of file
             count := 0                                  ' Skip main loop
+            h_sector[handle]--                          ' Undo the step: back on the sector ending here,
+            h_buf_sector[handle] := h_sector[handle]    '  which the clean buffer still holds
           else
             fat_addr := @fat_buf + ((cluster << 2) & SECTOR_OFFSET_MASK)
             next_cluster := LONG[fat_addr] & FAT32_ENTRY_MASK  ' top 4 bits reserved -- 28-bit cluster number
@@ -7650,6 +7692,8 @@ PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset,
               DEBUG[CH_FILE]("  [do_read_h] End of chain at boundary advance")
               setHandleError(handle, E_BAD_CHAIN)            ' Bytes remain per h_size, but the chain ended -- entry and chain disagree
               count := 0                                ' Skip main loop
+              h_sector[handle]--                        ' Undo the step, as above
+              h_buf_sector[handle] := h_sector[handle]
             else
               h_cluster[handle] := next_cluster
               h_sector[handle] := clus2sec(next_cluster)
@@ -7684,7 +7728,10 @@ PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset,
       bytes_read += to_read
       count -= to_read
 
-      ' If we've finished this sector, advance to next
+      ' If we've finished this sector, advance to next. The buffer keeps its tag here, so a
+      ' failed step to the next cluster is undone by stepping h_sector back alone: the
+      ' handle is left on the sector it finished, tagged, and a retry re-enters the
+      ' boundary advance above.
       if (h_position[handle] & SECTOR_OFFSET_MASK) == 0 AND count > 0
         h_sector[handle]++
         ' Check if we crossed a cluster boundary
@@ -7694,6 +7741,7 @@ PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset,
           if (rd_status := readSector(cluster >> 7 + fat_sec, BUF_FAT)) < 0
             DEBUG[CH_FILE]("  [do_read_h] FAT read FAILED for cluster ", udec_(cluster))
             setHandleError(handle, rd_status)               ' Short count follows -- say why, or it reads as EOF
+            h_sector[handle]--                          ' Undo the step
             quit                                        ' Return partial read count
           fat_addr := @fat_buf + ((cluster << 2) & SECTOR_OFFSET_MASK)
           next_cluster := LONG[fat_addr] & FAT32_ENTRY_MASK  ' top 4 bits reserved -- 28-bit cluster number
@@ -7701,6 +7749,7 @@ PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset,
             ' End of chain - shouldn't happen if h_size is correct
             DEBUG[CH_FILE]("  [do_read_h] Unexpected end of FAT chain")
             setHandleError(handle, E_BAD_CHAIN)              ' Chain ran out before h_size did -- entry and chain disagree
+            h_sector[handle]--                          ' Undo the step
             quit
           h_cluster[handle] := next_cluster
           h_sector[handle] := clus2sec(next_cluster)
@@ -7853,8 +7902,12 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
     ' Get pointer to handle's buffer
     p_hbuf := getHandleBuffer(handle)
 
-    ' Advance past sector boundary left by previous write that ended exactly at 512-byte boundary.
-    ' Without this, the next write overwrites the unflushed handle buffer before it reaches disk.
+    ' Advance past the sector boundary the handle is parked on: the position is a non-zero
+    ' multiple of 512 and the buffer holds, tagged, the sector that ends there. A previous
+    ' write that ended exactly on the boundary leaves this state, and so do do_open_write
+    ' and do_seek_h for a position at a size that is a multiple of 512. Without the advance
+    ' the write would land in that sector again, over its bytes, whether the buffer is still
+    ' unflushed or was loaded clean from the card.
     ' `<> 0`, not `> 0`: the position is unsigned, and one of 2 GB or more is negative.
     if (h_position[handle] & SECTOR_OFFSET_MASK) == 0 AND h_position[handle] <> 0 AND h_buf_sector[handle] == h_sector[handle]
       if (wr_status := flushHandleBuffer(handle)) < 0
@@ -7865,6 +7918,11 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
         ' one pass wr_status for the same reason.
         setHandleError(handle, wr_status)
         return
+      ' A failed step to the next cluster is undone: h_sector steps back and the clean
+      ' buffer is tagged again, so the handle is left exactly as it was and a retry
+      ' re-enters this block. Left stepped, h_sector would name the sector after the
+      ' cluster's end, which belongs to whatever is stored there, and the retry would
+      ' write into it.
       h_buf_sector[handle] := -1
       h_sector[handle]++
       if ((h_sector[handle] - cluster_offset) & (sec_per_clus - 1)) == 0
@@ -7878,6 +7936,8 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
             DEBUG[CH_FILE]("  [do_write_h] Pre-allocated space exhausted")
             setHandleError(handle, E_NO_CONTIGUOUS_SPACE)     ' The contiguous reservation ran out -- not a card fault
             bytes_written := E_NO_CONTIGUOUS_SPACE
+            h_sector[handle]--                          ' Undo the step: back on the sector ending here,
+            h_buf_sector[handle] := h_sector[handle]    '  which the clean buffer still holds
             return
           else
             h_cluster[handle] := new_cluster
@@ -7891,6 +7951,8 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
             DEBUG[CH_FILE]("  [do_write_h] Cluster advance FAILED: ", sdec_(advance_cluster_error))
             bytes_written := advance_cluster_error
             setHandleError(handle, advance_cluster_error)
+            h_sector[handle]--                          ' Undo the step, as above: writeAdvanceCluster
+            h_buf_sector[handle] := h_sector[handle]    '  changes h_cluster and h_sector only on success
             return
 
     bytes_written := 0
@@ -7961,6 +8023,9 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
           quit                                         ' Return partial write count -- this sector's bytes were already counted but did not reach disk
         h_buf_sector[handle] := -1
 
+        ' A failed step to the next cluster is undone, as in the boundary advance above:
+        ' the handle is left on the sector it filled, tagged and clean, and the next write
+        ' re-enters that boundary advance.
         h_sector[handle]++
         ' Check if we crossed a cluster boundary
         if ((h_sector[handle] - cluster_offset) & (sec_per_clus - 1)) == 0
@@ -7971,6 +8036,8 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
             if new_cluster > h_prealloc_end[handle]
               DEBUG[CH_FILE]("  [do_write_h] Pre-allocated space exhausted")
               setHandleError(handle, E_NO_CONTIGUOUS_SPACE)   ' The contiguous reservation ran out -- not a card fault
+              h_sector[handle]--                        ' Undo the step
+              h_buf_sector[handle] := h_sector[handle]
               quit                                      '  Return what we've written so far
             h_cluster[handle] := new_cluster
             h_sector[handle] := clus2sec(new_cluster)
@@ -7982,6 +8049,8 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
               ' an error; advance_cluster_error holds why the file could not grow further.
               DEBUG[CH_FILE]("  [do_write_h] Cluster advance FAILED mid-write: ", sdec_(advance_cluster_error))
               setHandleError(handle, advance_cluster_error)  ' E_IO_ERROR or E_DISK_FULL -- the caller cannot tell from a short count
+              h_sector[handle]--                        ' Undo the step
+              h_buf_sector[handle] := h_sector[handle]
               quit                                      ' Return what we've written so far (partial)
 
     ' A write cut at the cap is short, and a short count always has a reason in h_error. A
@@ -7992,13 +8061,32 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
 
     DEBUG[CH_FILE]("  [do_write_h] Wrote ", udec_(bytes_written), " bytes, size now ", udec_(h_size[handle]))
 
-PRI do_seek_h(handle, position) : status | target_cluster_idx, cluster, idx, fat_addr, sector_in_cluster, rd_status
+PRI do_seek_h(handle, position) : status | target_cluster_idx, cluster, idx, fat_addr, sector_in_cluster, rd_status, walk_pos, target_sector, bEndOnBoundary, bOnBoundary
 ' Handle-based seek - seeks to absolute position in file.
 ' Position must be <= file size (no seeking past EOF).
 '
 ' The position and the size are unsigned, and so are the compare and the divide below. No
 ' size is above MAX_FILE_SIZE, so the one E_END_OF_FILE test also keeps every position at or
 ' below the cap.
+'
+' AT A NON-ZERO MULTIPLE OF 512 THE HANDLE HAS TWO STATES, told apart by the buffer's tag.
+' With the buffer tagged as h_sector, h_sector is the sector ENDING at the position, and the
+' next read or write first advances past it. Untagged, h_sector is the sector STARTING at
+' the position. The fast path below only moves the position within one sector, so it is
+' taken only where it cannot carry a handle from one meaning into the other: neither the old
+' nor the new position is a non-zero multiple of 512, or the position does not change.
+' Every other seek builds the state from scratch.
+'
+' A SEEK TO THE SIZE, WHEN THE SIZE IS A NON-ZERO MULTIPLE OF 512, is placed differently.
+' The sector at the position starts past the end of the file, and for a file of whole
+' clusters it lies past the end of the chain. The handle is placed instead on the sector
+' holding byte position-1, which the chain does hold, with that sector read into the handle
+' buffer, tagged and clean, and the position at its end: the state a write ending on that
+' boundary leaves. do_write_h's boundary advance carries a later write onto the next
+' sector, and at a cluster boundary follows or grows the chain. If the read fails, the seek
+' is refused and the handle keeps its position, sector and buffer. Every other position,
+' including a multiple of 512 below the size, is placed on the sector holding the position,
+' and a non-zero multiple of 512 below the size is always left untagged.
 '
 ' @param handle - Slot of a file handle, already decoded by validateHandle() in the dispatcher
 ' @param position - Absolute byte position to seek to
@@ -8008,6 +8096,11 @@ PRI do_seek_h(handle, position) : status | target_cluster_idx, cluster, idx, fat
 ' @local idx - Loop counter
 ' @local fat_addr - Address of FAT entry
 ' @local sector_in_cluster - Sector offset within cluster
+' @local rd_status - Status of a FAT read, or of the last sector's read
+' @local walk_pos - The byte whose sector the handle is placed on
+' @local target_sector - The sector holding walk_pos
+' @local bEndOnBoundary - TRUE for a seek to a size that is a non-zero multiple of 512
+' @local bOnBoundary - TRUE for a seek to any non-zero multiple of 512
 
   if h_flags[handle] & HF_DIR
     status := E_NOT_A_DIR_HANDLE
@@ -8017,9 +8110,13 @@ PRI do_seek_h(handle, position) : status | target_cluster_idx, cluster, idx, fat
     status := E_END_OF_FILE
   else
     DEBUG[CH_FILE]("  [do_seek_h] handle=", udec_(handle), " pos ", udec_(h_position[handle]), " -> ", udec_(position))
+    bOnBoundary := position <> 0 AND (position & SECTOR_OFFSET_MASK) == 0
+    bEndOnBoundary := bOnBoundary AND position == h_size[handle]
 
-    ' Fast path: if position is in the same sector, just update position
-    if (position >> SECTOR_SHIFT) == (h_position[handle] >> SECTOR_SHIFT)
+    ' Fast path: the position moves within the sector the handle already holds. Taken only
+    ' when no boundary state can change meaning (see the header): the position is
+    ' unchanged, or neither it nor the old one is a non-zero multiple of 512.
+    if position == h_position[handle] OR ((position >> SECTOR_SHIFT) == (h_position[handle] >> SECTOR_SHIFT) AND NOT bOnBoundary AND ((h_position[handle] & SECTOR_OFFSET_MASK) <> 0 OR h_position[handle] == 0))
       h_position[handle] := position
       DEBUG[CH_FILE]("  [do_seek_h] Same sector, fast path")
     else
@@ -8029,9 +8126,13 @@ PRI do_seek_h(handle, position) : status | target_cluster_idx, cluster, idx, fat
       ' flush the seek is refused and the handle state is left untouched.
       status := flushHandleBuffer(handle)
       if status == SUCCESS
-        ' Calculate which cluster the target position is in
+        ' The byte whose sector the handle is placed on: the file's last byte for a seek to
+        ' a size on a boundary, the target byte for every other seek
+        walk_pos := bEndOnBoundary ? position - 1 : position
+
+        ' Calculate which cluster that byte is in
         ' target_cluster_idx = how many clusters from the start
-        target_cluster_idx := position +/ (sec_per_clus << SECTOR_SHIFT)
+        target_cluster_idx := walk_pos +/ (sec_per_clus << SECTOR_SHIFT)
 
         ' Walk the FAT chain from the file's start cluster
         cluster := h_start_clus[handle]
@@ -8057,14 +8158,37 @@ PRI do_seek_h(handle, position) : status | target_cluster_idx, cluster, idx, fat
 
         if status == 0
           ' Calculate sector within cluster
-          sector_in_cluster := (position >> SECTOR_SHIFT) & (sec_per_clus - 1)
+          sector_in_cluster := (walk_pos >> SECTOR_SHIFT) & (sec_per_clus - 1)
+          target_sector := clus2sec(cluster) + sector_in_cluster
 
+          ' A seek to a size on a boundary holds the last sector, as a write that ended there
+          ' does. It is read the way do_write_h loads a sector, and nothing in the handle
+          ' changes until the read has succeeded. A buffer already holding it was made clean
+          ' by the flush above and is kept. A cluster below ROOT_CLUSTER is a corrupt entry
+          ' (start cluster 0 or 1 with a size): its sector is below the data region and is
+          ' not read; it is left untagged below, so the write loop's metadata floor refuses
+          ' a write there.
+          if bEndOnBoundary AND cluster >= ROOT_CLUSTER AND h_buf_sector[handle] <> target_sector
+            if (rd_status := readSector(target_sector, BUF_DATA)) < 0
+              DEBUG[CH_FILE]("  [do_seek_h] Last sector read FAILED for sector ", udec_(target_sector))
+              status := rd_status
+            else
+              bytemove(getHandleBuffer(handle), @buf, SECTOR_SIZE)
+              h_buf_sector[handle] := target_sector     ' Tagged and clean: HF_DIRTY was cleared by the flush
+
+        if status == 0
           ' Update handle state
           h_cluster[handle] := cluster
-          h_sector[handle] := clus2sec(cluster) + sector_in_cluster
+          h_sector[handle] := target_sector
           h_position[handle] := position
-          if h_buf_sector[handle] <> h_sector[handle]
-            h_buf_sector[handle] := -1                  ' Invalidate only when the buffer holds a different sector
+          ' Keep the buffer only when it holds h_sector and the tag means what this
+          ' position needs. At a non-zero multiple of 512 a tag means "the sector ending
+          ' here", which is right only for the size on a boundary of a sound entry; below
+          ' the size, h_sector starts at the position, and a tag would make the next read
+          ' or write advance past it. The flush above left the buffer clean, so dropping
+          ' the tag loses nothing.
+          if h_buf_sector[handle] <> h_sector[handle] OR (bOnBoundary AND NOT (bEndOnBoundary AND cluster >= ROOT_CLUSTER))
+            h_buf_sector[handle] := -1
           DEBUG[CH_FILE]("  [do_seek_h] Seek complete: cluster=", udec_(cluster), " sector=", udec_(h_sector[handle]))
 
 PRI flushHandleBuffer(handle) : status | p_buf, wr_status
