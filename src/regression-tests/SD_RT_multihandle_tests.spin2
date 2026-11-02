@@ -24,6 +24,8 @@
 ''   - Data that must reach the card: close, sync, append after reopen, seek to the
 ''     exact size, a close whose flush fails, unmount with handles open. Each is
 ''     proved by unmounting, mounting again and reading back through a fresh handle.
+''   - Files of 2 GB and over: size, seek, a write across 2 GB read back from the card,
+''     and the MAX_FILE_SIZE cap at open and at createFileContiguous()
 ''   - The suite returns every cluster it takes: free space at the end equals the start
 ''
 '' A handle is treated as opaque. Its low byte is the pool slot, and that is the only part
@@ -66,8 +68,12 @@ CON
 #pragma exportdef SD_INCLUDE_STACK_CHECK
 ' Fault injection: the failed-close tests make one sector write fail with
 ' setTestFailWriteAfter(), and the sync test drops the sector-cache tags with
-' setTestInvalidateCaches() so its read-back comes from the card.
+' setTestInvalidateCaches() so its read-back comes from the card. The 2 GB group sets a
+' closed file's directory-entry size with setTestEntrySize().
 #pragma exportdef SD_INCLUDE_TEST_HOOKS
+' The 2 GB group reserves its file's cluster chain with createFileContiguous(): FAT writes
+' only, where writing 2 GB of data would take most of an hour.
+#pragma exportdef SD_INCLUDE_DEFRAG
 
 CON { fixtures }
 
@@ -84,6 +90,12 @@ CON { fixtures }
   NAME_LEN           = 8                        ' length of "file ONE"
   WORD_LEN           = 7                        ' length of "Content", the first word of every content string
   OUT_OF_RANGE       = 99                       ' a handle value far outside any pool
+  TWO_GB             = $8000_0000               ' 2 GB: the first size and position that is negative as a signed long
+  BIG_SIZE           = TWO_GB + 512             ' size the 2 GB file's entry is given: 2 GB and one sector
+  BIG_SPAN_POS       = TWO_GB - 256             ' the write across 2 GB starts 256 bytes below it
+  BIG_SPAN_LEN       = 512                      ' ...and ends 256 bytes above it
+  BIG_TAIL_LEN       = BIG_SIZE - BIG_SPAN_POS - BIG_SPAN_LEN  ' bytes between the end of that write and the size: 256
+  BIG_FREE_MARGIN    = 1024                     ' clusters left free beyond the 2 GB chain, for the files the suite holds
 
 OBJ
     sd    : "micro_sd_fat32_fs"
@@ -125,6 +137,8 @@ seekSecFile     BYTE    "MHSKSEC.BIN", 0      ' seek to a size one sector past a
 failCloseFile   BYTE    "MHFCLOSE.BIN", 0     ' a close whose flush fails
 unmountFile     BYTE    "MHUMOUNT.BIN", 0     ' a write handle left open across unmount
 cohFile         BYTE    "MHCOHER.TXT", 0      ' cross-handle cache coherence
+bigFile         BYTE    "MHBIG.BIN", 0        ' 2 GB + 1 cluster chain, entry size set to 2 GB and over
+bigNoFile       BYTE    "MHBIGNO.BIN", 0      ' createFileContiguous() above the cap: must never exist
 
 persistText     BYTE    "Persistence Test Data", 0
 syncFirstText   BYTE    "Sync Test", 0
@@ -152,7 +166,7 @@ CON { suite cog }
   ' The recorder build pays for go()'s recorder code with this stack, so this image keeps its
   ' stock size and every image after it keeps its address. The observer's watermark line says
   ' how much of it the suite uses.
-  SUITE_STACK_LONGS = 1024 - 76
+  SUITE_STACK_LONGS = 1024 - 77
 #else
   SUITE_STACK_LONGS = 1024
 #endif
@@ -172,7 +186,7 @@ CON { flight recorder: a build that defines BUS_RECORDER }
   '                 program, its VAR and cog 0's stack, to diff against the .bin
   '
   ' Each row's leading $xxxx_xxxx is the offset from its block's start address.
-  REC_OBSERVE_MS   = 90_000                     ' the observer's budget; a passing run is estimated at 30-40 s
+  REC_OBSERVE_MS   = 90_000                     ' the observer's budget; a passing run is estimated at 40-60 s
   REC_FREEZE_MS    = 100                        ' freeze() to CTL_DONE takes microseconds
   REC_STACK_SPAN   = $1000                      ' bytes of cog 0's stack, past go()'s frame, in REC HUB
   REC_MAGIC        = $3143_4552                 ' "REC1" in hub byte order
@@ -209,7 +223,7 @@ DAT { suite cog }
 #ifdef BUS_RECORDER
 ' Padding, and nothing else: the bytes the shorter stack freed and go()'s recorder code did not
 ' use, so this image keeps its stock size. Re-size it from the build map after any change here.
-    rec_pad         BYTE    0[1]
+    rec_pad         BYTE    0[3]
 #endif
 
 PUB go() | suiteCog
@@ -347,6 +361,8 @@ PRI runTests() | status, freeAtStart, freeAtEnd, bFreeKnown
     ifnot testFailedClose()
         return
     ifnot testUnmountWithOpenHandles()
+        return
+    ifnot testLargeFiles(freeAtStart, bFreeKnown)
         return
 
     cleanupTestFiles()
@@ -1484,6 +1500,199 @@ PRI testUnmountWithOpenHandles() : bMounted | seed, writer, written, reader, dir
     checkPatternFile(@unmountFile, APPEND_BYTES, seed, 0, 0)
     utils.showSubTestResults()
 
+PRI testLargeFiles(freeAtStart, bFreeKnown) : bMounted | clusBytes, chainClusters, startMs, seed, handle, writer, size, position, seekStatus, written, count, refusedRead, refusedWrite
+' Files of 2 GB and over, and the MAX_FILE_SIZE cap. A size or position of 2 GB or more is
+' negative as a signed long, so each test here fails while any signed comparison, division
+' or clamp of one is left in the driver.
+'
+' Writing 2 GB would take most of an hour, so the file is built from metadata:
+' createFileContiguous() reserves a chain of 2 GB and one cluster, which is FAT writes only,
+' and setTestEntrySize() then gives the closed file's entry the size under test. Every read,
+' seek and write below stays inside that chain, and every write follows a seek that walked
+' the chain to its position. Only 512 bytes of data are written: the run across 2 GB.
+'
+' The cap itself is tested at open, by an entry above it, and not by a write up to it: a
+' write at MAX_FILE_SIZE needs a 4 GB chain, twice the setup and cleanup cost of this one.
+'
+' The card must hold the chain; that is a named setup failure when it does not. The cost
+' grows as the cluster size shrinks: at 4 KB clusters the chain is 524_289 clusters, so the
+' reserve, the seeks and the delete each walk or write about 4_096 FAT sectors.
+'
+' @param freeAtStart - free sectors at the start of the run
+' @param bFreeKnown - TRUE when that count is known
+' @returns bMounted - FALSE when the card could not be mounted again
+' @local clusBytes - bytes per cluster
+' @local chainClusters - clusters in a chain of 2 GB and one cluster
+' @local startMs - getms() at the start of a timed step
+' @local seed - pattern seed of the bytes written across 2 GB
+' @local handle - read handle, or the handle createFileContiguous() returns
+' @local writer - write handle
+' @local size - fileSizeHandle() result
+' @local position - tellHandle() result
+' @local seekStatus - seekHandle() status that gates the write and the read-back
+' @local written - writeHandle() count
+' @local count - readHandle() count
+' @local refusedRead - openFileRead() of an entry above the cap
+' @local refusedWrite - openFileWrite() of an entry above the cap
+
+    utils.startTestGroup(@"Files Of 2 GB And Over")
+    bMounted := true
+
+    utils.startTest(@"isHandleError() is TRUE for -1 to -255 and FALSE for every size and position")
+    utils.setCheckCountPerTest(7)
+    utils.evaluateSubBool(sd.isHandleError(-1), @"isHandleError(-1)", true)
+    utils.evaluateSubBool(sd.isHandleError(sd.ERROR_CODE_FLOOR), @"isHandleError(-255)", true)
+    utils.evaluateSubBool(sd.isHandleError(sd.E_FILE_TOO_LARGE), @"isHandleError(E_FILE_TOO_LARGE)", true)
+    utils.evaluateSubBool(sd.isHandleError(0), @"isHandleError(0)", false)
+    utils.evaluateSubBool(sd.isHandleError(TWO_GB), @"isHandleError(2 GB)", false)
+    utils.evaluateSubBool(sd.isHandleError(sd.MAX_FILE_SIZE), @"isHandleError(MAX_FILE_SIZE), -256 as a signed long", false)
+    utils.evaluateSubBool(sd.isHandleError(sd.MAX_FILE_SIZE - 1), @"isHandleError(MAX_FILE_SIZE - 1)", false)
+    utils.showSubTestResults()
+
+    utils.startTest(@"createFileContiguous() above MAX_FILE_SIZE returns E_FILE_TOO_LARGE and creates nothing")
+    utils.setCheckCountPerTest(2)
+    sd.deleteFile(@bigNoFile)                           ' a leftover from an earlier run, or E_FILE_NOT_FOUND
+    handle := sd.createFileContiguous(@bigNoFile, sd.MAX_FILE_SIZE + 1)
+    utils.evaluateSubValue(handle, @"createFileContiguous(MAX_FILE_SIZE + 1)", sd.E_FILE_TOO_LARGE)
+    closeIfOpen(handle)                                 ' closes only a create that should have been refused
+    handle := sd.openFileRead(@bigNoFile)
+    utils.evaluateSubValue(handle, @"openFileRead of the refused name", sd.E_FILE_NOT_FOUND)
+    closeIfOpen(handle)
+    utils.showSubTestResults()
+
+    clusBytes := sd.clusterBytes()
+    chainClusters := TWO_GB +/ clusBytes + 1
+    ifnot utils.requireSetup(clusBytes > 0, @"SETUP: the volume reports its cluster size")
+        return
+    ifnot utils.requireSetup(bFreeKnown and freeAtStart +/ sd.sectorsPerCluster() > chainClusters + BIG_FREE_MARGIN, @"SETUP: the card has room for a 2 GB chain")
+        return
+
+    sd.deleteFile(@bigFile)                             ' a leftover from an earlier run, or E_FILE_NOT_FOUND
+    startMs := getms()
+    handle := sd.createFileContiguous(@bigFile, TWO_GB + clusBytes)
+    ifnot utils.requireSetup(handle >= 0, @"SETUP: createFileContiguous() reserves a chain of 2 GB and one cluster")
+        return
+    debug("  ", udec_(chainClusters), " clusters reserved in ", udec_(getms() - startMs), " ms")
+    ifnot utils.requireSetup(sd.closeFileHandle(handle) == sd.SUCCESS, @"SETUP: close the new 2 GB file")
+        sd.deleteFile(@bigFile)
+        return
+    ifnot utils.requireSetup(sd.setTestEntrySize(@bigFile, BIG_SIZE) == sd.SUCCESS, @"SETUP: give the closed file's entry a size of 2 GB + 512")
+        sd.deleteFile(@bigFile)
+        return
+
+    utils.startTest(@"A file of 2 GB + 512 bytes opens with its whole size, and is not empty")
+    utils.setCheckCountPerTest(6)
+    handle := sd.openFileRead(@bigFile)
+    utils.evaluateSubBool(handle >= 0, @"openFileRead opens the file", true)
+    size := sd.fileSizeHandle(handle)
+    utils.evaluateSubValueHex(size, @"fileSizeHandle", BIG_SIZE)
+    utils.evaluateSubBool(sd.isHandleError(size), @"isHandleError(the size)", false)
+    utils.evaluateSubBool(sd.eofHandle(handle), @"eofHandle at position 0", false)
+    utils.initGuard(@ioBuffer_guard)
+    count := sd.readHandle(handle, @ioBuffer, sd.SECTOR_SIZE)
+    utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
+    utils.evaluateSubValue(count, @"read of the first sector", sd.SECTOR_SIZE)
+    utils.evaluateSubValue(closeIfOpen(handle), @"close", sd.SUCCESS)
+    utils.showSubTestResults()
+
+    utils.startTest(@"Seeks to 2 GB and over succeed, tellHandle reports them, and a seek past the size is refused")
+    utils.setCheckCountPerTest(13)
+    handle := sd.openFileRead(@bigFile)
+    utils.evaluateSubBool(handle >= 0, @"openFileRead opens the file", true)
+    utils.evaluateSubValue(sd.seekHandle(handle, TWO_GB - 1), @"seek to 2 GB - 1", sd.SUCCESS)
+    utils.evaluateSubValue(sd.seekHandle(handle, TWO_GB), @"seek to 2 GB", sd.SUCCESS)
+    position := sd.tellHandle(handle)
+    utils.evaluateSubValueHex(position, @"tellHandle after the seek to 2 GB", TWO_GB)
+    utils.evaluateSubBool(sd.isHandleError(position), @"isHandleError(the position)", false)
+    utils.evaluateSubBool(sd.eofHandle(handle), @"eofHandle at 2 GB, 512 bytes before the size", false)
+    utils.evaluateSubValue(sd.seekHandle(handle, BIG_SIZE), @"seek to the size", sd.SUCCESS)
+    utils.evaluateSubBool(sd.eofHandle(handle), @"eofHandle at the size", true)
+    utils.initGuard(@ioBuffer_guard)
+    count := sd.readHandle(handle, @ioBuffer, sd.SECTOR_SIZE)
+    utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
+    utils.evaluateSubValue(count, @"read at the size", 0)
+    utils.evaluateSubValue(sd.handleError(handle), @"handleError after the read at the size", sd.SUCCESS)
+    utils.evaluateSubValue(sd.seekHandle(handle, BIG_SIZE + 1), @"seek to the size + 1", sd.E_END_OF_FILE)
+    utils.evaluateSubValueHex(sd.tellHandle(handle), @"tellHandle after the refused seek", BIG_SIZE)
+    utils.evaluateSubValue(closeIfOpen(handle), @"close", sd.SUCCESS)
+    utils.showSubTestResults()
+
+    seed := utils.perRunNonce() + $A0
+    utils.startTest(@"A write across 2 GB is accepted and leaves the size as it was")
+    utils.setCheckCountPerTest(8)
+    writer := sd.openFileWrite(@bigFile)
+    utils.evaluateSubBool(writer >= 0, @"openFileWrite opens the file", true)
+    utils.evaluateSubValueHex(sd.tellHandle(writer), @"position after the open is the size", BIG_SIZE)
+    seekStatus := sd.seekHandle(writer, BIG_SPAN_POS)
+    utils.evaluateSubValue(seekStatus, @"seek to 256 bytes below 2 GB", sd.SUCCESS)
+    ' Written only once the seek has walked the chain to this position, so the bytes land in
+    ' clusters the chain holds
+    if seekStatus == sd.SUCCESS
+        utils.fillBufferWithPattern(@ioBuffer, BIG_SPAN_LEN, seed)
+        written := sd.writeHandle(writer, @ioBuffer, BIG_SPAN_LEN)
+        utils.evaluateSubValue(written, @"bytes accepted across 2 GB", BIG_SPAN_LEN)
+    else
+        utils.evaluateSubBool(false, @"write not attempted: the seek was refused", true)
+    utils.evaluateSubValue(sd.handleError(writer), @"handleError after the write", sd.SUCCESS)
+    utils.evaluateSubValueHex(sd.tellHandle(writer), @"position after the write", BIG_SPAN_POS + BIG_SPAN_LEN)
+    utils.evaluateSubValueHex(sd.fileSizeHandle(writer), @"size after the write", BIG_SIZE)
+    utils.evaluateSubValue(closeIfOpen(writer), @"close", sd.SUCCESS)
+    utils.showSubTestResults()
+
+    bMounted := remountCard()
+    ifnot bMounted
+        return
+
+    utils.startTest(@"After a remount, the bytes across 2 GB read back, and the read stops at the size")
+    utils.setCheckCountPerTest(9)
+    handle := sd.openFileRead(@bigFile)
+    utils.evaluateSubBool(handle >= 0, @"a fresh read handle opens the file", true)
+    utils.evaluateSubValueHex(sd.fileSizeHandle(handle), @"file size", BIG_SIZE)
+    utils.evaluateSubValue(sd.seekHandle(handle, BIG_SPAN_POS), @"seek to 256 bytes below 2 GB", sd.SUCCESS)
+    bytefill(@ioBuffer, 0, sd.SECTOR_SIZE)
+    utils.initGuard(@ioBuffer_guard)
+    count := sd.readHandle(handle, @ioBuffer, BIG_SPAN_LEN)
+    utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
+    utils.evaluateSubValue(count, @"bytes read across 2 GB", BIG_SPAN_LEN)
+    utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, BIG_SPAN_LEN, seed), @"the bytes across 2 GB hold their pattern", true)
+    utils.initGuard(@ioBuffer_guard)
+    count := sd.readHandle(handle, @ioBuffer, sd.SECTOR_SIZE)
+    utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
+    utils.evaluateSubValue(count, @"read of the rest: the bytes up to the size", BIG_TAIL_LEN)
+    utils.initGuard(@ioBuffer_guard)
+    count := sd.readHandle(handle, @ioBuffer, sd.SECTOR_SIZE)
+    utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
+    utils.evaluateSubValue(count, @"read at the size", 0)
+    utils.evaluateSubValue(sd.handleError(handle), @"handleError after the read at the size", sd.SUCCESS)
+    utils.evaluateSubValue(closeIfOpen(handle), @"close the read handle", sd.SUCCESS)
+    utils.showSubTestResults()
+
+    ' Only opens and a size query: nothing here walks the chain, which is far shorter than
+    ' these sizes
+    utils.startTest(@"An entry whose size is above MAX_FILE_SIZE is refused at open, and one at the cap opens")
+    utils.setCheckCountPerTest(9)
+    utils.evaluateSubValue(sd.setTestEntrySize(@bigFile, sd.MAX_FILE_SIZE + 1), @"set the entry's size to MAX_FILE_SIZE + 1", sd.SUCCESS)
+    refusedRead := sd.openFileRead(@bigFile)
+    utils.evaluateSubValue(refusedRead, @"openFileRead", sd.E_FILE_TOO_LARGE)
+    closeIfOpen(refusedRead)                            ' closes only an open that should have been refused
+    refusedWrite := sd.openFileWrite(@bigFile)
+    utils.evaluateSubValue(refusedWrite, @"openFileWrite", sd.E_FILE_TOO_LARGE)
+    closeIfOpen(refusedWrite)                           ' closes only an open that should have been refused
+    utils.evaluateSubValue(sd.setTestEntrySize(@bigFile, sd.MAX_FILE_SIZE), @"set the entry's size to MAX_FILE_SIZE", sd.SUCCESS)
+    handle := sd.openFileRead(@bigFile)
+    utils.evaluateSubBool(handle >= 0, @"openFileRead at exactly MAX_FILE_SIZE opens the file", true)
+    utils.evaluateSubValue(slotOf(handle), @"it takes slot 0: the refused opens left the pool empty", 0)
+    size := sd.fileSizeHandle(handle)
+    utils.evaluateSubValueHex(size, @"fileSizeHandle", sd.MAX_FILE_SIZE)
+    utils.evaluateSubBool(sd.isHandleError(size), @"isHandleError(MAX_FILE_SIZE)", false)
+    utils.evaluateSubValue(closeIfOpen(handle), @"close", sd.SUCCESS)
+    utils.showSubTestResults()
+
+    utils.startTest(@"deleteFile() frees the 2 GB chain")
+    startMs := getms()
+    utils.evaluateSingleValue(sd.deleteFile(@bigFile), @"deleteFile", sd.SUCCESS)
+    debug("  ", udec_(chainClusters), " clusters freed in ", udec_(getms() - startMs), " ms")
+
 PRI appendAfterReopen(pName, size, appendSeed) | writer, written
 ' Five sub-checks: openFileWrite opens the file; its position is the size; APPEND_BYTES of
 ' the append pattern are accepted; the size grew by APPEND_BYTES; the close returns SUCCESS.
@@ -1722,6 +1931,8 @@ PRI cleanupTestFiles()
     sd.deleteFile(@failCloseFile)
     sd.deleteFile(@unmountFile)
     sd.deleteFile(@cohFile)
+    sd.deleteFile(@bigFile)
+    sd.deleteFile(@bigNoFile)
 
 PRI createTestFiles() : bOk
 ' Create the four test files with known content

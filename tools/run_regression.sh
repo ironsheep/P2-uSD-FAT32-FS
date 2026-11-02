@@ -703,7 +703,7 @@ SUITES+=(
     "SD_RT_read_write_tests.spin2:180"
     "SD_RT_write_integrity_tests.spin2:180"
     "SD_RT_fatchain_tests.spin2:120"
-    "SD_RT_multihandle_tests.spin2:120"
+    "SD_RT_multihandle_tests.spin2:300"         # a 2 GB file built from metadata: at 4 KB clusters its reserve, seeks and delete walk ~4_096 FAT sectors each
 )
 
 # Layer 6: File operations

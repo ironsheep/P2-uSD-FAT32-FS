@@ -422,6 +422,7 @@ CON ' command codes for worker cog
   CMD_DEBUG_ZERO_ROOT_SEC  = 26                                               ' TEST: Zero the FIRST root-directory sector only (leaks chains)
   CMD_DEBUG_ERASE_BLOCK    = 42                                               ' TEST: Erase one erase-block region: param0=start_sector
   CMD_DEBUG_FREE_LOST_CLUS = 53                                               ' TEST: Free one lost cluster in FAT1 and FAT2 and count it: param0=cluster
+  CMD_TEST_SET_ENTRY_SIZE  = 87                                               ' TEST: Set a closed file's directory-entry size, FAT untouched: param0=path ptr, param1=size
 #endif
 
   CMD_SET_CMD_CRC          = 52                                               ' Send CMD59 (CRC_ON_OFF): param0=1 turns the card's CRC checking on (command CRC-7 AND write-data CRC-16), 0 turns it off
@@ -520,6 +521,7 @@ CON ' error codes
   E_FILE_OPEN              = -47                                              ' File has an open handle (delete refused; close it first)
   E_FILE_PROTECTED         = -48                                              ' Entry is read-only, hidden, system or a volume label -- it EXISTS and the delete was refused. Distinct from E_FILE_NOT_FOUND, which means it is not there at all
   E_DIR_FULL               = -49                                              ' Directory has no free entry slot and its cluster chain has ended -- the PATH IS VALID, there is simply nowhere to put the new entry. Distinct from E_FILE_NOT_FOUND, which means the path itself was not found
+  E_FILE_TOO_LARGE         = -50                                              ' The file would pass MAX_FILE_SIZE: a write stopped at the cap, an entry whose size is above the cap was refused at open, or createFileContiguous() was asked for more than the cap
   E_DISK_FULL              = -60                                              ' No free clusters
 #ifdef SD_INCLUDE_DEFRAG
   E_NO_CONTIGUOUS_SPACE    = -61                                              ' No contiguous run of sufficient length
@@ -839,6 +841,20 @@ CON ' sector geometry
   {Spin2_Doc_CON}
   SECTOR_SIZE  = 512                                                          ' Bytes per sector (FAT32 standard)
 
+CON ' file size limit
+  {Spin2_Doc_CON}
+  ' FAT32 stores a file's size as an UNSIGNED 32-bit value, so sizes and positions run past
+  ' $7FFF_FFFF, where a Spin2 long reads negative. The driver treats both as unsigned
+  ' everywhere, and caps both at MAX_FILE_SIZE, which is 4 GB - 256 rather than 4 GB - 1.
+  '
+  ' THE TOP 255 VALUES ARE RESERVED FOR ERROR CODES. Every driver error code lies between -1
+  ' and -255 ($FFFF_FFFF down to $FFFF_FF01), and no size or position can take one of those
+  ' values. So a method that returns a size, a position or an error -- tellHandle(),
+  ' fileSizeHandle() -- has one unambiguous error test, isHandleError(), and a sign test
+  ' (`< 0`) is NOT that test: a size of 2 GB or more is negative as a signed long.
+  MAX_FILE_SIZE       = $FFFF_FF00                                            ' Largest file size and position (4 GB - 256). A write stops here with E_FILE_TOO_LARGE
+  ERROR_CODE_FLOOR    = -255                                                  ' Lowest value reserved for error codes; see isHandleError()
+
 CON ' sector geometry (internal)
   SECTOR_SHIFT        = 9                                                     ' log2(SECTOR_SIZE) -- byte-to-sector conversion
   SECTOR_OFFSET_MASK  = 511                                                   ' SECTOR_SIZE - 1 -- byte offset within sector
@@ -860,9 +876,7 @@ CON ' FAT32 directory entry markers
 
 CON ' FAT32 cluster chain markers (FAT32 File System Spec)
 
-  FREE_CHAIN_LOOP_LIMIT = 100_000       ' freeClusterChain safety cap -- tested BEFORE any
-                                        ' zeroing, so a cyclic chain destroys nothing
-  FAT32_EOC_MIN        = $0FFF_FFF8                                           ' Minimum end-of-chain marker
+  FAT32_EOC_MIN       = $0FFF_FFF8                                           ' Minimum end-of-chain marker
   FAT32_EOC_MARK       = $0FFF_FFFF                                           ' End-of-chain marker for new allocations
   FAT32_ENTRY_MASK     = $0FFF_FFFF                                           ' Low 28 bits: cluster number
   FAT32_RESERVED_MASK  = $F000_0000                                           ' High 4 bits: reserved (preserve on write)
@@ -2089,6 +2103,9 @@ PUB openFileRead(p_path) : handle
 '' Multiple files can be open simultaneously with independent positions.
 '' Use closeFileHandle() when done.
 ''
+'' A file whose directory entry gives a size above MAX_FILE_SIZE is refused with
+'' E_FILE_TOO_LARGE. Only another system can write such an entry; this driver never does.
+''
 '' @param p_path - Pointer to null-terminated path string
 '' @returns handle - Non-negative file handle on success, negative error code on failure.
 ''                   Treat the value as opaque: only its sign is meaningful
@@ -2111,6 +2128,10 @@ PUB openFileWrite(p_path) : handle
 '' A 0-byte file whose entry carries start cluster 0 (what a PC writes for an
 '' empty file) opens normally; its first cluster is allocated lazily by the
 '' first writeHandle(), so the file is appendable like any other.
+''
+'' A file whose directory entry gives a size above MAX_FILE_SIZE is refused with
+'' E_FILE_TOO_LARGE, as in openFileRead(). A file at exactly MAX_FILE_SIZE opens, and every
+'' write to it at the end returns E_FILE_TOO_LARGE.
 ''
 '' @param p_path - Pointer to null-terminated path string
 '' @returns handle - Non-negative file handle on success, negative error code on failure.
@@ -2181,6 +2202,10 @@ PUB readHandle(handle, p_buffer, count) : bytes_read
 '' and the two look identical here. Call handleError(handle) after any short count to
 '' tell them apart; it reports SUCCESS for a clean end of file.
 ''
+'' Files up to MAX_FILE_SIZE (4 GB - 256) read normally, including every position of
+'' 2 GB and over. The count is never larger than the count you asked for, so it stays
+'' positive and `< 0` is a correct error test here; isHandleError() gives the same answer.
+''
 '' @param handle - Valid read handle
 '' @param p_buffer - Pointer to destination buffer
 '' @param count - Number of bytes to read
@@ -2219,6 +2244,13 @@ PUB writeHandle(handle, p_buffer, count) : bytes_written
 '' find out what without guessing. A caller who ignores it still learns of the failure
 '' from closeFileHandle(), which reports the first one this handle saw.
 ''
+'' A FILE STOPS AT MAX_FILE_SIZE (4 GB - 256). A write that would take the position past
+'' it writes the bytes up to the cap and stops: the return is that partial count, and
+'' handleError() reports E_FILE_TOO_LARGE. With the position already at the cap, nothing is
+'' accepted and the return is E_FILE_TOO_LARGE itself. The count is never larger than the
+'' count you asked for, so it stays positive and `< 0` is a correct error test here;
+'' isHandleError() gives the same answer.
+''
 '' @param handle - Valid write handle
 '' @param p_buffer - Pointer to source data buffer
 '' @param count - Number of bytes to write
@@ -2237,9 +2269,14 @@ PUB seekHandle(handle, position) : status
 '' Seek to position in file - seeks to absolute byte position.
 '' Position must be <= file size (cannot seek past EOF).
 ''
+'' The position is UNSIGNED: $8000_0000 is 2 GB into the file, not a negative offset. A
+'' position above the file's size is refused with E_END_OF_FILE whatever its value. No size
+'' is ever above MAX_FILE_SIZE, so that one rule also refuses every position above the cap.
+''
 '' @param handle - Valid file handle
-'' @param position - Absolute byte position to seek to
+'' @param position - Absolute byte position to seek to, unsigned, 0 to the file's size
 '' @returns status - SUCCESS (0) on success, negative error code on failure
+''                   (E_END_OF_FILE for a position above the size)
 
   status := send_command(CMD_SEEK_H, handle, position, 0, 0)
   if status <> SUCCESS
@@ -2248,8 +2285,14 @@ PUB seekHandle(handle, position) : status
 PUB tellHandle(handle) : position
 '' Get current position - returns current byte position in file.
 ''
+'' *** TEST THE RESULT WITH isHandleError(), NOT WITH `< 0`. *** The position is an
+'' UNSIGNED value from 0 to MAX_FILE_SIZE, and every position of 2 GB and over is negative
+'' as a signed long. An error is always a value from -1 to -255, a band no position can
+'' take.
+''
 '' @param handle - Valid file handle
-'' @returns position - Current position (0-based), negative on error
+'' @returns position - Current position (0-based, unsigned), or an error code from -1 to
+''                     -255 (see isHandleError())
 
   position := send_command(CMD_TELL_H, handle, 0, 0, 0)
   if position == SUCCESS
@@ -2279,12 +2322,36 @@ PUB fileSizeHandle(handle) : size
 '' Get file size - returns total size in bytes.
 '' For write handles, reflects current size including pending writes.
 ''
+'' *** TEST THE RESULT WITH isHandleError(), NOT WITH `< 0`. *** The size is an UNSIGNED
+'' value from 0 to MAX_FILE_SIZE, and every size of 2 GB and over is negative as a signed
+'' long. An error is always a value from -1 to -255, a band no size can take.
+''
 '' @param handle - Valid file handle
-'' @returns size - File size in bytes, negative on error
+'' @returns size - File size in bytes (unsigned), or an error code from -1 to -255
+''                 (see isHandleError())
 
   size := send_command(CMD_FILESIZE_H, handle, 0, 0, 0)
   if size == SUCCESS
     size := pb_data0                                    ' Same rule as readHandle: completed commands only
+
+PUB isHandleError(value) : bIsError
+'' Tell an error code from a size or a position.
+''
+'' tellHandle() and fileSizeHandle() return an unsigned size or position, or an error code.
+'' A size of 2 GB or more is negative as a signed long, so `value < 0` would call it an
+'' error. Every driver error code lies from -1 to -255 (ERROR_CODE_FLOOR), and the driver
+'' never lets a size or position reach that band: both stop at MAX_FILE_SIZE, which is -256
+'' as a signed long. So this test is exact.
+''
+'' It also works on the counts readHandle() and writeHandle() return, and on every other
+'' status this driver returns, since none of those is ever below -255.
+''
+'' This is a pure accessor: it issues no command and does not touch ERROR().
+''
+'' @param value - A value returned by a driver method
+'' @returns bIsError - TRUE when value is an error code (-1 to -255), FALSE otherwise
+
+  bIsError := value < 0 AND value >= ERROR_CODE_FLOOR
 
 PUB syncHandle(handle) : status
 '' Flush handle to disk - flushes pending writes and updates directory.
@@ -2587,8 +2654,13 @@ PUB createFileContiguous(p_path, file_size) : handle
 '' Check-then-allocate: the name is checked first, so a rejected create
 '' (E_FILE_EXISTS, invalid path) allocates nothing -- free space is unchanged.
 ''
+'' file_size is UNSIGNED and may be as large as MAX_FILE_SIZE (4 GB - 256); the cluster
+'' count is rounded up from it without overflow. A size above MAX_FILE_SIZE is refused with
+'' E_FILE_TOO_LARGE before anything is allocated. The new file's size is 0: it grows as
+'' writeHandle() fills the reserved chain.
+''
 '' @param p_path - Pointer to null-terminated path string
-'' @param file_size - Expected file size in bytes (determines cluster count)
+'' @param file_size - Expected file size in bytes, unsigned (determines cluster count)
 '' @returns handle - Non-negative file handle on success, or negative error code.
 ''                   Treat the value as opaque: only its sign is meaningful
 
@@ -2839,7 +2911,10 @@ PUB fileName() : pName | p_name_83, idx
 PUB fileSize() : size
 '' Return the size of the currently opened file in bytes.
 ''
-'' @returns size - File size from directory entry
+'' The size is UNSIGNED, as FAT32 stores it: a file of 2 GB or more reads negative as a
+'' signed long. Compare it with the unsigned operators (+<, +>, +<=, +>=).
+''
+'' @returns size - File size from directory entry, unsigned
 
   size := dirEntFileSize(@entry_buffer)
 
@@ -2889,9 +2964,10 @@ PUB ERROR() : status
 '' Pure accessors -- methods that only read already-known state and perform no
 '' operation -- deliberately do NOT touch the slot. Among them: fileName(), fileSize(),
 '' attributes(), volumeLabel(), sectorsPerCluster(), clusterBytes(), getDate(),
-'' isComplete(), handleError(), lastFlushError() and ERROR() itself. Without that carve-out
-'' a diagnostic call would erase the error being diagnosed -- debug(sd.fileName()) between
-'' a failed openFileRead() and the ERROR() check would store SUCCESS over it.
+'' isComplete(), handleError(), isHandleError(), lastFlushError() and ERROR() itself.
+'' Without that carve-out a diagnostic call would erase the error being diagnosed --
+'' debug(sd.fileName()) between a failed openFileRead() and the ERROR() check would store
+'' SUCCESS over it.
 ''
 '' Reading does not clear the slot -- only the next operation on this cog overwrites
 '' it. That is the rule across this driver's error accessors: reading never changes
@@ -5524,11 +5600,12 @@ PUB setTestForceCyclicChain(enabled)
 '' Arm/disarm a sticky fault: every FAT link freeClusterChain() reads is
 '' substituted with the CLUSTER IT WAS JUST FOLLOWING, so the walk loops on
 '' itself forever -- a real self-referential cycle -- instead of ever reaching
-'' end-of-chain. This is what makes the loop-cap guard (FREE_CHAIN_LOOP_LIMIT)
-'' reachable from an actual chain walk: nothing about the value is out of range
-'' (it is always >= ROOT_CLUSTER), so the below-ROOT_CLUSTER guard does not fire
-'' first and the walk genuinely runs FREE_CHAIN_LOOP_LIMIT + 1 iterations before
-'' the cap's own comparison and return trigger.
+'' end-of-chain. This is what makes the loop-cap guard (the volume's cluster count,
+'' maxChainClusters()) reachable from an actual chain walk: nothing about the value is
+'' out of range (it is always >= ROOT_CLUSTER), so the below-ROOT_CLUSTER guard does not
+'' fire first and the walk genuinely runs one iteration past the cluster count before
+'' the cap's own comparison and return trigger. On a large card that is millions of
+'' iterations, all inside the FAT cache, so the refused delete takes seconds.
 ''
 '' Sticky by necessity, not by convention (see the header rule): a one-shot
 '' substitution corrupts exactly one link and then the walk resumes following
@@ -5831,7 +5908,7 @@ PUB displayFAT(cluster) | fat_sector, local_buf[128]
 
 CON ' ---- Destructive card operations [SD_INCLUDE_TEST_HOOKS] ----
 
-' These three methods do not observe and do not merely alter: they DESTROY card
+' These four methods do not observe and do not merely alter: they DESTROY card
 ' contents on request, and they succeed doing it. That is the same objection the
 ' fault-injection hooks answer to -- a shipped product has no business being able
 ' to ask for it -- with a strictly larger blast radius, so they sit on the same
@@ -5929,6 +6006,33 @@ PUB debugFreeLostCluster(cluster) : status
 ''                   failing read's or write's own code
 
   status := send_command(CMD_DEBUG_FREE_LOST_CLUS, cluster, 0, 0, 0)
+
+PUB setTestEntrySize(p_path, size) : status
+'' DESTRUCTIVE [SD_INCLUDE_TEST_HOOKS]: Set a closed file's directory-entry size to size,
+'' and change nothing else.
+''
+'' It exists so a test can reach file sizes no test could afford to write: a file of 2 GB
+'' or more, or one at the MAX_FILE_SIZE cap. The size is written into the directory
+'' sector, through the directory cache, and the sector is written to the card.
+''
+'' *** THE FAT IS NOT TOUCHED. *** The cluster chain stays exactly as long as it was, so a
+'' size the chain does not back describes data that does not exist. Every read, seek or
+'' write the caller then makes must stay inside clusters the chain really holds. The
+'' intended pairing is createFileContiguous() with a size large enough to back the size set
+'' here, then closeFileHandle(), then this call. A delete frees the chain, whatever the
+'' size says.
+''
+'' Refused, with nothing written: E_FILE_OPEN when any file handle has the file open (a
+'' handle holds its own copy of the size, and its next sync would overwrite this one),
+'' E_NOT_A_FILE for a directory, E_FILE_PROTECTED for a read-only, hidden, system or
+'' volume-label entry, E_FILE_NOT_FOUND when there is no such file.
+''
+'' @param p_path - Pointer to null-terminated path string of an existing, closed file
+'' @param size - The size to store, unsigned (any 32-bit value, including above MAX_FILE_SIZE)
+'' @returns status - SUCCESS, E_NOT_MOUNTED without a mounted filesystem, one of the
+''                   refusals above, or the failing read's or write's own code
+
+  status := send_command(CMD_TEST_SET_ENTRY_SIZE, p_path, size, 0, 0)
 
 #endif                                                  ' SD_INCLUDE_TEST_HOOKS (destructive card operations)
 
@@ -6128,6 +6232,10 @@ PRI fs_worker() | cur_cmd, wr_status, slot
       CMD_DEBUG_FREE_LOST_CLUS:
         ' TEST: see debugFreeLostCluster() for the contract
         pb_status := do_free_lost_cluster(pb_param0)
+
+      CMD_TEST_SET_ENTRY_SIZE:
+        ' TEST: see setTestEntrySize() for the contract
+        pb_status := do_set_entry_size(pb_param0, pb_param1)
 #endif
 
       CMD_READ_SECTOR_RAW:
@@ -6317,7 +6425,7 @@ PRI fs_worker() | cur_cmd, wr_status, slot
         elseif h_flags[slot] & HF_DIR
           pb_status := E_NOT_A_DIR_HANDLE
         else
-          pb_data0 := h_position[slot] >= h_size[slot] ? 1 : 0
+          pb_data0 := h_position[slot] +>= h_size[slot] ? 1 : 0           ' Unsigned: sizes and positions run to MAX_FILE_SIZE
           pb_status := SUCCESS
 
       ' Directory Handle Commands
@@ -7217,6 +7325,12 @@ PRI do_open_read(p_path) : handle | start_cluster
     DEBUG[CH_FILE]("  [do_open_read] Path is a directory, not a file")
     freeHandle(handle)
     handle := E_NOT_A_FILE
+  elseif fileSize() +> MAX_FILE_SIZE
+    ' A size in the band reserved for error codes would come back from fileSizeHandle()
+    ' looking like an error, so no handle may hold one.
+    DEBUG[CH_FILE]("  [do_open_read] Size above MAX_FILE_SIZE: ", uhex_long_(fileSize()))
+    freeHandle(handle)
+    handle := E_FILE_TOO_LARGE
   else
     ' Populate handle state from directory entry
     start_cluster := firstCluster()
@@ -7266,6 +7380,11 @@ PRI do_open_write(p_path) : handle | start_cluster, current_cluster, fat_addr, f
     DEBUG[CH_FILE]("  [do_open_write] Path is a directory, not a file")
     freeHandle(handle)
     handle := E_NOT_A_FILE
+  elseif fileSize() +> MAX_FILE_SIZE
+    ' Refused before the chain walk below: see do_open_read
+    DEBUG[CH_FILE]("  [do_open_write] Size above MAX_FILE_SIZE: ", uhex_long_(fileSize()))
+    freeHandle(handle)
+    handle := E_FILE_TOO_LARGE
   elseif isFileOpenForWrite(entry_address >> SECTOR_SHIFT, entry_address & SECTOR_OFFSET_MASK)
     ' Check single-writer policy
     DEBUG[CH_FILE]("  [do_open_write] File already open for write")
@@ -7284,9 +7403,9 @@ PRI do_open_write(p_path) : handle | start_cluster, current_cluster, fat_addr, f
     ' Position at end of file for append mode
     ' Walk FAT chain to find the last cluster
     h_position[handle] := file_size
-    if file_size > 0
-      ' Calculate which cluster contains the last byte
-      cluster_count := (file_size - 1) / (sec_per_clus << SECTOR_SHIFT)
+    if file_size <> 0                                   ' The size is unsigned: 2 GB and over is negative as a signed long
+      ' Calculate which cluster contains the last byte (unsigned divide, same reason)
+      cluster_count := (file_size - 1) +/ (sec_per_clus << SECTOR_SHIFT)
       current_cluster := start_cluster
       repeat cluster_count
         fat_addr := readFat(current_cluster)
@@ -7484,15 +7603,20 @@ PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset,
   if h_flags[handle] & HF_DIR
     bytes_read := E_NOT_A_DIR_HANDLE
     setHandleError(handle, E_NOT_A_DIR_HANDLE)
-  elseif h_size[handle] - h_position[handle] <= 0
-    ' Calculate how many bytes we can actually read
+  elseif h_position[handle] +>= h_size[handle]
+    ' Unsigned: a size or position of 2 GB and over is negative as a signed long, so a
+    ' signed test here would read every such file as empty
     DEBUG[CH_FILE]("  [do_read_h] EOF reached")
     bytes_read := 0                                     ' EOF
     setHandleError(handle, SUCCESS)                          ' A genuine EOF is a clean stop, and must read as one
   else
     setHandleError(handle, SUCCESS)                          ' Write-on-exit: overwritten below if we stop early
-    available := h_size[handle] - h_position[handle]
-    count := count <# available                         ' Cap at available bytes
+    available := h_size[handle] - h_position[handle]    ' Unsigned, and above 0: the test above ruled out position >= size
+    ' Cap at available bytes. <# is a SIGNED limit, so the cap is an unsigned compare. Only a
+    ' positive count is capped: a count of 0 or below is left as it is, and the loop below
+    ' never runs for it.
+    if count > 0 AND count +> available
+      count := available
     DEBUG[CH_FILE]("  [do_read_h] handle=", udec_(handle), " pos=", udec_(h_position[handle]), " count=", udec_(count))
 
     ' Get pointer to handle's buffer
@@ -7500,7 +7624,8 @@ PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset,
 
     ' Advance past sector boundary left by previous read that ended exactly at 512-byte boundary.
     ' Without this, the next read returns stale data from the previous sector's buffer.
-    if (h_position[handle] & SECTOR_OFFSET_MASK) == 0 AND h_position[handle] > 0 AND h_buf_sector[handle] == h_sector[handle]
+    ' `<> 0`, not `> 0`: the position is unsigned, and one of 2 GB or more is negative.
+    if (h_position[handle] & SECTOR_OFFSET_MASK) == 0 AND h_position[handle] <> 0 AND h_buf_sector[handle] == h_sector[handle]
       ' Read-after-write at a sector boundary: a dirty buffer must reach the
       ' card before its identity is discarded (reads on write handles are
       ' legal). On a failed flush the advance is refused and the handle state
@@ -7636,7 +7761,7 @@ PRI writeAdvanceCluster(handle) : ok | cluster, fat_addr, next_cluster, new_clus
     h_sector[handle] := clus2sec(next_cluster)
   return true
 
-PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_write, new_cluster, wr_status, rd_status
+PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_write, new_cluster, wr_status, rd_status, bCapped
 ' Handle-based write - writes data from user buffer to file handle.
 ' Uses per-handle buffer with dirty tracking. File grows as needed.
 ' Clusters allocated when extending past current allocation.
@@ -7648,6 +7773,11 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
 ' reason to h_error[handle]: SUCCESS on entry, the specific code at each stopping point.
 ' Public writers get it from handleError().
 '
+' THE POSITION NEVER PASSES MAX_FILE_SIZE. A write that would cross it is cut to the bytes
+' that fit, and stops there with E_FILE_TOO_LARGE in h_error -- the partial-count shape
+' every other stopping point uses. With the position already at the cap it returns
+' E_FILE_TOO_LARGE with nothing accepted. Sizes and positions are unsigned throughout.
+'
 ' @param handle - Slot of a write handle (must have HF_WRITE set), already decoded by
 '                 validateHandle() in the dispatcher
 ' @param p_buffer - Pointer to source data buffer
@@ -7658,6 +7788,7 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
 ' @local offset - Offset within current sector
 ' @local to_write - Bytes to write to current sector
 ' @local new_cluster - Newly allocated cluster
+' @local bCapped - TRUE when count was cut to the bytes that fit below MAX_FILE_SIZE
 
   if h_flags[handle] & HF_DIR
     bytes_written := E_NOT_A_DIR_HANDLE
@@ -7670,8 +7801,19 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
   elseif count <= 0
     bytes_written := 0
     setHandleError(handle, SUCCESS)                          ' Nothing asked for, nothing wrong
+  elseif h_position[handle] +>= MAX_FILE_SIZE
+    ' The file is at its cap. Nothing fits, so nothing is accepted.
+    DEBUG[CH_FILE]("  [do_write_h] Position at MAX_FILE_SIZE -- nothing fits")
+    bytes_written := E_FILE_TOO_LARGE
+    setHandleError(handle, E_FILE_TOO_LARGE)
   else
     setHandleError(handle, SUCCESS)                          ' Write-on-exit: overwritten below if we stop early
+
+    ' Cut the write to the bytes that fit below the cap. count is positive and below 2 GB,
+    ' and the room is unsigned and may be far larger, so the compare is unsigned.
+    bCapped := count +> MAX_FILE_SIZE - h_position[handle]
+    if bCapped
+      count := MAX_FILE_SIZE - h_position[handle]
     DEBUG[CH_FILE]("  [do_write_h] handle=", udec_(handle), " pos=", udec_(h_position[handle]), " count=", udec_(count))
 
     ' LAZY FIRST-CLUSTER ALLOCATION: a PC-written empty file carries
@@ -7713,7 +7855,8 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
 
     ' Advance past sector boundary left by previous write that ended exactly at 512-byte boundary.
     ' Without this, the next write overwrites the unflushed handle buffer before it reaches disk.
-    if (h_position[handle] & SECTOR_OFFSET_MASK) == 0 AND h_position[handle] > 0 AND h_buf_sector[handle] == h_sector[handle]
+    ' `<> 0`, not `> 0`: the position is unsigned, and one of 2 GB or more is negative.
+    if (h_position[handle] & SECTOR_OFFSET_MASK) == 0 AND h_position[handle] <> 0 AND h_buf_sector[handle] == h_sector[handle]
       if (wr_status := flushHandleBuffer(handle)) < 0
         bytes_written := wr_status                     ' Surface I/O failure (sector still dirty -- next sync retries)
         ' wr_status, not E_IO_ERROR: the line above already surfaces the real code, and
@@ -7775,8 +7918,9 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
         ' Load when this sector's FIRST byte is within the file, so a mid-sector
         ' append (pos == size, both mid-sector) preserves the existing leading
         ' bytes instead of zero-filling them. SECTOR_OFFSET_MASK is
-        ' bitwise-negated to sector-align the position.
-        if (h_position[handle] & !SECTOR_OFFSET_MASK) < h_size[handle]
+        ' bitwise-negated to sector-align the position. Unsigned compare: both
+        ' values run to MAX_FILE_SIZE.
+        if (h_position[handle] & !SECTOR_OFFSET_MASK) +< h_size[handle]
           ' Within existing file - load sector
           if (rd_status := readSector(h_sector[handle], BUF_DATA)) < 0
             DEBUG[CH_FILE]("  [do_write_h] Sector read FAILED for sector ", udec_(h_sector[handle]))
@@ -7804,8 +7948,8 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
       bytes_written += to_write
       count -= to_write
 
-      ' Update file size if we've grown past it
-      if h_position[handle] > h_size[handle]
+      ' Update file size if we've grown past it (unsigned: both run to MAX_FILE_SIZE)
+      if h_position[handle] +> h_size[handle]
         h_size[handle] := h_position[handle]
 
       ' If we've filled this sector, flush and advance to next
@@ -7840,11 +7984,21 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
               setHandleError(handle, advance_cluster_error)  ' E_IO_ERROR or E_DISK_FULL -- the caller cannot tell from a short count
               quit                                      ' Return what we've written so far (partial)
 
+    ' A write cut at the cap is short, and a short count always has a reason in h_error. A
+    ' failure that stopped the loop earlier has already recorded its own, and keeps it.
+    if bCapped AND h_error[handle] == SUCCESS
+      DEBUG[CH_FILE]("  [do_write_h] Stopped at MAX_FILE_SIZE")
+      setHandleError(handle, E_FILE_TOO_LARGE)
+
     DEBUG[CH_FILE]("  [do_write_h] Wrote ", udec_(bytes_written), " bytes, size now ", udec_(h_size[handle]))
 
 PRI do_seek_h(handle, position) : status | target_cluster_idx, cluster, idx, fat_addr, sector_in_cluster, rd_status
 ' Handle-based seek - seeks to absolute position in file.
 ' Position must be <= file size (no seeking past EOF).
+'
+' The position and the size are unsigned, and so are the compare and the divide below. No
+' size is above MAX_FILE_SIZE, so the one E_END_OF_FILE test also keeps every position at or
+' below the cap.
 '
 ' @param handle - Slot of a file handle, already decoded by validateHandle() in the dispatcher
 ' @param position - Absolute byte position to seek to
@@ -7857,7 +8011,7 @@ PRI do_seek_h(handle, position) : status | target_cluster_idx, cluster, idx, fat
 
   if h_flags[handle] & HF_DIR
     status := E_NOT_A_DIR_HANDLE
-  elseif position > h_size[handle]
+  elseif position +> h_size[handle]
     ' Validate position is within file
     DEBUG[CH_FILE]("  [do_seek_h] Position ", udec_(position), " > size ", udec_(h_size[handle]))
     status := E_END_OF_FILE
@@ -7877,7 +8031,7 @@ PRI do_seek_h(handle, position) : status | target_cluster_idx, cluster, idx, fat
       if status == SUCCESS
         ' Calculate which cluster the target position is in
         ' target_cluster_idx = how many clusters from the start
-        target_cluster_idx := position / (sec_per_clus << SECTOR_SHIFT)
+        target_cluster_idx := position +/ (sec_per_clus << SECTOR_SHIFT)
 
         ' Walk the FAT chain from the file's start cluster
         cluster := h_start_clus[handle]
@@ -9804,19 +9958,19 @@ PRI freeClusterChain(first_cluster) : status | clus, next_clus, last_clus, fat_s
       ' would stop "before anything is destroyed", could never fire -- loop_count is
       ' incremented only here, so this test always catches the value first -- and the
       ' reasoning does not hold either: moving a COUNTER check to the top of the same loop
-      ' still permits 100_001 cells to be zeroed, it only forbids the 100_002nd. A loop
-      ' cap bounds the damage; it is not a cycle detector and must not be read as one.
-      ' *** DO NOT RAISE THIS TO maxChainClusters() WITHOUT REWORKING A TEST. ***
-      ' A REAL cycle never reaches this cap: the walk zeroes each entry as it visits it, so
-      ' the first revisit reads 0, trips the below-ROOT_CLUSTER floor above, and aborts after
-      ' N+1 hops. What DOES reach it is setTestForceCyclicChain(), which SUBSTITUTES the link
-      ' rather than letting the walk read the zeroed cell -- which is exactly why that hook
-      ' exists and why SD_RT_guard_limb_tests depends on the cap firing at 100_001 iterations.
-      ' So the round constant is reachable ONLY under injection and, in production, ONLY by a
-      ' legitimate chain longer than 100_000 clusters -- where refusing to delete an ordinary
-      ' large file is the wrong answer. Changing the bound means
-      ' reworking the guard test with it, which is not a change to make in passing.
-      if loop_count > FREE_CHAIN_LOOP_LIMIT
+      ' still permits one more cell to be zeroed than the cap allows. A loop cap bounds
+      ' the damage; it is not a cycle detector and must not be read as one.
+      '
+      ' *** THE BOUND IS THE VOLUME'S OWN CLUSTER COUNT -- see maxChainClusters(). *** No
+      ' chain a correct FAT can express is longer, so a legitimate file of any size is
+      ' freed in full. A round constant here refused to delete an ordinary large file (at
+      ' 4 KB clusters, anything over about 400 MB) and leaked its chain, because the entry
+      ' is already marked deleted when the walk starts. A REAL cycle never reaches this
+      ' cap: the walk zeroes each entry as it visits it, so the first revisit reads 0, trips
+      ' the below-ROOT_CLUSTER floor above, and aborts after N+1 hops. What does reach it
+      ' is setTestForceCyclicChain(), which substitutes the link rather than letting the
+      ' walk read the zeroed cell; SD_RT_guard_limb_tests drives it that way.
+      if loop_count +> maxChainClusters()
         DEBUG[CH_FILE]("  [freeClusterChain] safety limit at cluster ", udec_(clus))
         status := E_BAD_CHAIN
         quit
@@ -9853,13 +10007,22 @@ PRI do_create_contiguous(p_path, file_size) : handle | cluster_count, new_first,
 ' E_IO_ERROR), matching do_create/do_newdir.
 '
 ' @param p_path - Pointer to null-terminated path string
-' @param file_size - Expected file size in bytes
+' @param file_size - Expected file size in bytes, unsigned, at most MAX_FILE_SIZE
 ' @returns handle - Slot on success, which the dispatcher turns into the caller's token;
-'                  negative error code on failure
+'                  E_FILE_TOO_LARGE for a size above MAX_FILE_SIZE, before anything is
+'                  allocated; another negative error code on failure
 
-' Calculate clusters needed
+' Calculate clusters needed. UNSIGNED, AND ROUNDED UP WITHOUT AN ADD: file_size runs to
+' MAX_FILE_SIZE, so `file_size + cluster_bytes - 1` would wrap past 4 GB, and a signed
+' divide would read any size of 2 GB or more as negative. The quotient, plus one cluster
+' for a remainder, cannot overflow.
 
-  cluster_count := (file_size + (sec_per_clus << SECTOR_SHIFT) - 1) / (sec_per_clus << SECTOR_SHIFT)
+  if file_size +> MAX_FILE_SIZE
+    DEBUG[CH_FILE]("  [do_create_contiguous] Size above MAX_FILE_SIZE: ", uhex_long_(file_size))
+    return E_FILE_TOO_LARGE
+  cluster_count := file_size +/ (sec_per_clus << SECTOR_SHIFT)
+  if file_size +// (sec_per_clus << SECTOR_SHIFT) <> 0
+    cluster_count++
   if cluster_count < 1
     cluster_count := 1                                  '  minimum 1 cluster
 
@@ -15398,6 +15561,39 @@ PRI do_free_lost_cluster(cluster) : status | fat_sector, p_cell, wr_status, rd_s
   if fsi_free_count <> $FFFF_FFFF                       '  FAT1 holds the cell free now: count it
     fsi_free_count++
   status := writeSector(fat2_sec + fat_sector, BUF_FAT)
+
+PRI do_set_entry_size(p_path, size) : status | dir_sec, wr_status, rd_status
+' Worker-side handler for CMD_TEST_SET_ENTRY_SIZE: store size in a closed file's directory
+' entry and write the entry's sector to the card. The FAT is not touched. The contract,
+' and why the caller must keep within the clusters the chain holds, is at setTestEntrySize().
+'
+' @param p_path - Pointer to null-terminated path string
+' @param size - The size to store, unsigned
+' @returns status - SUCCESS, E_NOT_MOUNTED, E_FILE_NOT_FOUND, E_NOT_A_FILE, E_FILE_PROTECTED,
+'                   E_FILE_OPEN, or the failing read's or write's own code
+' @local dir_sec - Sector holding the file's directory entry
+
+  if driver_mode <> MODE_FILESYSTEM
+    return E_NOT_MOUNTED
+  do_close()                                            ' searchDirectory() reuses entry_buffer: land a staged entry first, as do_delete() does
+  if searchDirectory(p_path) == 0
+    status := (search_io_status < 0) ? search_io_status : E_FILE_NOT_FOUND
+  elseif attributes() & ATTR_DIRECTORY
+    status := E_NOT_A_FILE
+  elseif attributes() & ATTR_LFN                        ' read-only, hidden, system or volume label
+    status := E_FILE_PROTECTED
+  elseif isFileOpen(entry_address >> SECTOR_SHIFT, entry_address & SECTOR_OFFSET_MASK)
+    status := E_FILE_OPEN                               ' An open handle's next sync would write its own size over this one
+  else
+    dir_sec := entry_address >> SECTOR_SHIFT
+    if (rd_status := readSector(dir_sec, BUF_DIR)) < 0  '  a cache hit when the search just read it
+      status := rd_status
+    else
+      LONG[@dir_buf + (entry_address & SECTOR_OFFSET_MASK) + DE_FILESIZE_OFFSET] := size
+      if (wr_status := writeSector(dir_sec, BUF_DIR)) < 0
+        status := wr_status
+      else
+        dirEntSetFileSize(@entry_buffer, size)          ' fileSize() describes the entry as the card now holds it
 
 #endif                                                  ' SD_INCLUDE_TEST_HOOKS (destructive card operations)
 

@@ -1,7 +1,8 @@
 # Migration Guide -- P2-uSD-FAT32-FS v1.8.0
 
 If you have code written for v1.7.x, this guide covers what changed in v1.8.0 for the raw
-multi-sector calls and for file and directory handles.
+multi-sector calls, for file and directory handles, and for file sizes and positions of
+2 GB and over.
 
 For the full picture of how error reporting now works, see
 [ERROR-HANDLING-GUIDE.md](ERROR-HANDLING-GUIDE.md).
@@ -89,6 +90,45 @@ handle from before the mount is refused afterwards.
 
 ---
 
+## 5. Sizes and positions are unsigned: test them with `isHandleError()`, not `< 0`
+
+In v1.7.x a file of 2 GB or more did not work: it read as empty, its size could not grow
+past 2 GB, and seeks and appends in it went wrong. In v1.8.0 files work up to
+`MAX_FILE_SIZE` (`$FFFF_FF00`, 4 GB − 256), and every size and position is an unsigned
+32-bit value. A size or position of 2 GB or more is negative as a signed long.
+
+So `fileSizeHandle(h) < 0` and `tellHandle(h) < 0` are no longer error tests: each calls a
+large file a failure. An error from either method is always a value from -1 to -255, and
+the driver never lets a size or position reach that band. `isHandleError(value)` returns
+TRUE exactly for it:
+
+```spin2
+' Before -- wrong for any file of 2 GB or more
+size := sd.fileSizeHandle(h)
+if size < 0
+    handle_error(size)
+
+' After
+size := sd.fileSizeHandle(h)
+if sd.isHandleError(size)
+    handle_error(size)
+```
+
+In your own arithmetic on sizes and positions, use the unsigned operators: `+<`, `+<=`,
+`+>`, `+>=` to compare and `+/`, `+//` to divide. Print them with `udec()`, not `sdec()`.
+
+A file now stops at `MAX_FILE_SIZE`. A write that would pass it writes the bytes that fit
+and returns that partial count, with `handleError()` reporting the new `E_FILE_TOO_LARGE`
+(-50). Opening a file whose directory entry gives a larger size, and
+`createFileContiguous()` with a larger size, are refused with the same code.
+
+**What to change:** replace every `< 0` (or `>= 0`) test of a `fileSizeHandle()` or
+`tellHandle()` result with `isHandleError()`. Counts from `readHandle()` and
+`writeHandle()` are never larger than the count you asked for, so `< 0` stays correct for
+them.
+
+---
+
 ## Summary: what actually breaks
 
 1. Any comparison of `readSectorsRaw()`/`writeSectorsRaw()`'s return against the requested
@@ -99,6 +139,8 @@ handle from before the mount is refused afterwards.
    intentional.
 3. Code that uses a file or directory handle as an array index, or expects handles to be
    0 to `MAX_OPEN_FILES`-1. Use `h & sd.HANDLE_SLOT_MASK` or your own mapping.
+4. A `fileSizeHandle(h) < 0` or `tellHandle(h) < 0` error test: it is wrong for a file of
+   2 GB or more. Use `sd.isHandleError()`.
 
 Everything else about these two methods -- their parameters, and the shape of a partial
 transfer -- is unchanged.

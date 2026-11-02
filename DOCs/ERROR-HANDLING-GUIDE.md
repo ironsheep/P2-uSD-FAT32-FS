@@ -190,8 +190,45 @@ When a write fails part-way, after some bytes were accepted, `writeHandle()` ret
 when nothing was accepted. This is the C `fwrite` property, not the POSIX `write(2)` one:
 in POSIX a short write is routine and signals nothing, but here **a count shorter than
 you asked for always means something failed** — a card fault, a full disk
-(`E_DISK_FULL`) or a bad cluster chain (`E_BAD_CHAIN`) — and `handleError()` says which.
-The count alone is a reliable trigger to ask.
+(`E_DISK_FULL`), a bad cluster chain (`E_BAD_CHAIN`) or a file at its size limit
+(`E_FILE_TOO_LARGE`) — and `handleError()` says which. The count alone is a reliable
+trigger to ask.
+
+### Sizes and positions are unsigned, up to 4 GB − 256
+
+FAT32 stores a file's size as an unsigned 32-bit value. The driver treats every size and
+position the same way, so files of 2 GB and over read, seek, write and append normally.
+Both stop at `MAX_FILE_SIZE` (`$FFFF_FF00`, 4 GB − 256):
+
+- A write that would pass it writes the bytes that fit, returns that partial count, and
+  `handleError()` reports `E_FILE_TOO_LARGE`. At the cap itself, nothing is accepted and the
+  return is `E_FILE_TOO_LARGE`.
+- Opening a file whose directory entry gives a size above the cap (only another system can
+  write one) is refused with `E_FILE_TOO_LARGE`.
+- `createFileContiguous()` with a size above the cap is refused with `E_FILE_TOO_LARGE`
+  before anything is allocated.
+- `seekHandle()` refuses any position above the file's size with `E_END_OF_FILE`, as
+  before. No size is above the cap, so no position is either.
+
+**Test a size or a position with `isHandleError()`, not with `< 0`.** `tellHandle()` and
+`fileSizeHandle()` return an unsigned value or an error code. A size of 2 GB or more is
+negative as a signed long, so `if sd.fileSizeHandle(h) < 0` treats a large file as a
+failure. The driver reserves the top 255 values for error codes: every error code lies
+from −1 to −255, and no size or position can take one of them. `isHandleError(value)`
+returns TRUE exactly for that band.
+
+```spin2
+size := sd.fileSizeHandle(h)
+if sd.isHandleError(size)
+    debug("size query failed: ", sdec(size))
+else
+    debug("size: ", udec(size))           ' udec: the value is unsigned
+```
+
+Counts from `readHandle()` and `writeHandle()` are never larger than the count you asked
+for, so `< 0` stays a correct test for them; `isHandleError()` gives the same answer. Compare
+sizes and positions in your own code with the unsigned operators `+<`, `+<=`, `+>`, `+>=`
+and divide them with `+/`.
 
 Why a partial count rather than a bare error: it tells the caller how much of the file is
 valid. (A survey of FAT stacks found the same split: POSIX-style layers, including the
@@ -364,7 +401,8 @@ The owning cog gets the same answer from its own **blocking** calls: `readHandle
 `closeFileHandle()`, `unmount()`, or any other blocking API called while that cog's async
 operation is in flight returns `E_ASYNC_BUSY` instead of deadlocking on the non-re-entrant
 lock. Collect with `getResult()` or cancel first. Info getters that return a value rather
-than a status (`tellHandle()`, `fileSizeHandle()`) return the code itself; boolean and
+than a status (`tellHandle()`, `fileSizeHandle()`) return the code itself, which
+`isHandleError()` recognises; boolean and
 count getters return their safe value (`eofHandle()` TRUE, counts 0) with `ERROR()`
 holding `E_ASYNC_BUSY`.
 
@@ -445,6 +483,7 @@ was written.
 | -45 | `E_FILE_NOT_OPEN` | **Reserved** — never produced; a closed handle reports `E_INVALID_HANDLE` |
 | -46 | `E_END_OF_FILE` | Read past end of file |
 | -47 | `E_FILE_OPEN` | `deleteFile()` on a file that still has an open handle — close it first |
+| -50 | `E_FILE_TOO_LARGE` | The file would pass `MAX_FILE_SIZE` (4 GB − 256). From `handleError()` after a short write: the write stopped at the cap. From `writeHandle()` itself: the position is already at the cap. From an open: the directory entry gives a size above the cap. From `createFileContiguous()`: the size asked for is above the cap |
 | -60 | `E_DISK_FULL` | No free clusters. A create that had to grow its directory reports this only for a genuinely full disk — a physical failure during the extend reports its own code (e.g. `E_IO_ERROR`) |
 | -61 | `E_NO_CONTIGUOUS_SPACE` | No contiguous run of sufficient length |
 | -62 | `E_FILE_OPEN_FOR_COMPACT` | File is open; cannot compact |

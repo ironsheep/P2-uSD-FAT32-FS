@@ -730,7 +730,8 @@ PUB readRecordAt(record_num) | handle, record[16]
 size := sd.fileSizeHandle(handle)
 ```
 
-Returns the size of the file in bytes.
+Returns the size of the file in bytes, as an unsigned value: files run up to
+`MAX_FILE_SIZE` (4 GB − 256), and a size of 2 GB or more is negative as a signed long.
 
 ### Getting Current Position
 
@@ -738,7 +739,16 @@ Returns the size of the file in bytes.
 pos := sd.tellHandle(handle)
 ```
 
-Returns the current read/write position.
+Returns the current read/write position, unsigned like the size.
+
+**Test either result with `isHandleError()`, not with `< 0`.** An error is always a value
+from −1 to −255, a band no size or position can take:
+
+```spin2
+size := sd.fileSizeHandle(handle)
+if sd.isHandleError(size)
+  debug("size query failed: ", sdec(size))
+```
 
 ### Checking for End of File
 
@@ -1173,6 +1183,7 @@ Returns the error code from the most recent operation. Thread-safe (each cog has
 | -43 | `E_NOT_A_DIR` | Expected directory, found file |
 | -45 | `E_FILE_NOT_OPEN` | RESERVED -- never produced; a closed handle reports `E_INVALID_HANDLE` |
 | -46 | `E_END_OF_FILE` | Read past end of file |
+| -50 | `E_FILE_TOO_LARGE` | The file would pass `MAX_FILE_SIZE` (4 GB − 256): a write stopped at the cap, an entry above the cap was refused at open, or `createFileContiguous()` was asked for more |
 | -60 | `E_DISK_FULL` | No free clusters |
 | -64 | `E_NO_LOCK` | Couldn't allocate hardware lock |
 | -65 | `E_NO_COG` | No free cog to run the worker (all eight in use) |
@@ -1459,9 +1470,10 @@ These methods are always available in the core driver (no feature flags required
 | `readHandle(handle, buffer, count)` | Read bytes; count read, `0` only at EOF, negative if nothing moved (short count: see `handleError()`) |
 | `writeHandle(handle, buffer, count)` | Write bytes; count written, negative if nothing accepted (short count: see `handleError()`) |
 | `seekHandle(handle, position)` | Set file position, returns SUCCESS (0) or error |
-| `tellHandle(handle)` | Get current position |
+| `tellHandle(handle)` | Get current position (unsigned; test with `isHandleError()`) |
 | `eofHandle(handle)` | Check if at end of file (TRUE if the query failed too -- see `error()`) |
-| `fileSizeHandle(handle)` | Get file size by handle |
+| `fileSizeHandle(handle)` | Get file size by handle (unsigned; test with `isHandleError()`) |
+| `isHandleError(value)` | TRUE when a value from `tellHandle()` or `fileSizeHandle()` is an error code (-1 to -255) |
 | `syncHandle(handle)` | Flush writes on handle |
 | `syncAllHandles()` | Flush all open handles |
 

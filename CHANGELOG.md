@@ -13,6 +13,21 @@ behave alike, and high-speed mode can be left without stranding the card.
 
 ### Bug Fixes
 
+- **Files of 2 GB and over now work, up to 4 GB − 256 bytes.** FAT32 stores a file's
+  size as an unsigned 32-bit number, but the driver compared and divided sizes and
+  positions as signed ones, where every value of 2 GB or more is negative. A file of
+  2 GB or more read as empty, a write could not grow a file's size past 2 GB, a seek in
+  such a file was refused below 2 GB and landed in the file's first cluster at 2 GB and
+  over, appending to such a file wrote the new bytes over its first sector, and
+  `createFileContiguous()` reserved a single cluster when asked for 2 GB or more. Nothing stopped a file at the FAT32 limit either, so a write could run
+  its position past 4 GB and wrap. Every size and position is now unsigned, and a file
+  stops at the new `MAX_FILE_SIZE` (`$FFFF_FF00`, 4 GB − 256). A write that would pass it
+  writes the bytes that fit and stops, with `handleError()` reporting the new
+  `E_FILE_TOO_LARGE` (-50); an open of a file whose entry says it is larger, and a
+  `createFileContiguous()` asked for more, are refused with the same code. The top 255
+  values are kept for error codes, so a size or position never looks like one; the new
+  `isHandleError()` tells them apart (see Breaking Changes).
+
 - **A multi-block raw write that failed part-way reported success.** `writeSectorsRaw()`
   writes a run of sectors in one operation. When the card rejected a sector partway
   through the run, the driver returned a count of zero — and `ERROR()`, the method its
@@ -199,6 +214,14 @@ behave alike, and high-speed mode can be left without stranding the card.
   array index, or expects it to be smaller than `MAX_OPEN_FILES`, keep your own mapping
   instead** — handle values are now large and should be treated as opaque. Only the sign
   is meaningful.
+
+- **`fileSizeHandle(h) < 0` and `tellHandle(h) < 0` are no longer error tests.** Both
+  return an unsigned value up to `MAX_FILE_SIZE` (4 GB − 256), and every size or position
+  of 2 GB or more is negative as a signed long, so a sign test calls a large file a
+  failure. An error from either is always a value from -1 to -255, a band no size or
+  position can take. **Test the result with the new `isHandleError(value)`**, which
+  returns TRUE exactly for that band. Counts from `readHandle()` and `writeHandle()` are
+  never larger than the count asked for, so `< 0` remains correct for them.
 
 - **`isHighSpeedActive()` reports the card's mode, not a clock threshold.** It
   previously answered `TRUE` only at 50 MHz or above. The SPI clock is

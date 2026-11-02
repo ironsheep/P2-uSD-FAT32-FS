@@ -1365,6 +1365,7 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | `E_FILE_NOT_OPEN` | -45 | RESERVED -- never produced; a closed handle reports `E_INVALID_HANDLE` |
 | `E_END_OF_FILE` | -46 | Read past end of file |
 | `E_FILE_OPEN` | -47 | File has an open handle; `deleteFile()` refused. Close it first |
+| `E_FILE_TOO_LARGE` | -50 | The file would pass `MAX_FILE_SIZE` (4 GB − 256): a write stopped at the cap, an entry above the cap was refused at open, or `createFileContiguous()` was asked for more |
 | `E_DISK_FULL` | -60 | No free clusters available |
 | `E_NO_CONTIGUOUS_SPACE` | -61 | No contiguous run of sufficient length (defrag) |
 | `E_FILE_OPEN_FOR_COMPACT` | -62 | File is open, cannot compact (defrag) |
