@@ -1,8 +1,8 @@
 # Migration Guide -- P2-uSD-FAT32-FS v1.8.0
 
 If you have code written for v1.7.x, this guide covers what changed in v1.8.0 for the raw
-multi-sector calls, for file and directory handles, and for file sizes and positions of
-2 GB and over.
+multi-sector calls, for file and directory handles, for file sizes and positions of
+2 GB and over, and for a failed close and an unmount with handles open.
 
 For the full picture of how error reporting now works, see
 [ERROR-HANDLING-GUIDE.md](ERROR-HANDLING-GUIDE.md).
@@ -129,6 +129,42 @@ them.
 
 ---
 
+## 6. A failed close keeps the handle; an unmount releases every handle
+
+In v1.7.x `closeFileHandle()` released the handle whatever happened. When the close could
+not write the buffered bytes or the directory entry, it returned the error and dropped the
+data with the handle, so nothing could retry it.
+
+In v1.8.0 a close that cannot write keeps the handle open: it is still valid, still holds
+the unwritten data, and is at the same position and size. Close it again once the cause is
+resolved; a close that then writes everything releases it. A close that writes everything
+but finds an earlier failure latched on the handle (a short read or write) still releases
+the handle and returns that earlier failure, as before.
+
+`unmount()`, and `stop()` through it, now release every handle. Each write handle's data
+is written first, then every handle is released, including one whose last write failed:
+that data is discarded, because the card may be removed or swapped once it is unmounted,
+and the failure is what `unmount()` returns.
+
+**What to change:**
+- Code that ignores a failed close now leaves that slot in use until it closes the handle
+  again or unmounts. A program that keeps opening files after failed closes can run out of
+  handles (`E_TOO_MANY_FILES`). Retry the close, or unmount:
+
+  ```spin2
+  status := sd.closeFileHandle(h)
+  if status <> sd.SUCCESS and sd.handleError(h) <> sd.E_INVALID_HANDLE
+      ' the handle is still open with its data -- fix the cause, then close it again
+      status := sd.closeFileHandle(h)
+  ```
+
+- Handles do not survive an unmount. After `unmount()` every handle method returns
+  `E_NOT_MOUNTED`, `handleError(h)` returns `E_INVALID_HANDLE`, and after the next
+  `mount()` every handle from before is refused. Read `handleError(h)`, or close each
+  handle yourself, before you unmount if you want each handle's own report.
+
+---
+
 ## Summary: what actually breaks
 
 1. Any comparison of `readSectorsRaw()`/`writeSectorsRaw()`'s return against the requested
@@ -141,6 +177,9 @@ them.
    0 to `MAX_OPEN_FILES`-1. Use `h & sd.HANDLE_SLOT_MASK` or your own mapping.
 4. A `fileSizeHandle(h) < 0` or `tellHandle(h) < 0` error test: it is wrong for a file of
    2 GB or more. Use `sd.isHandleError()`.
+5. Code that ignores a failed `closeFileHandle()`: the handle now stays open, holding its
+   slot, until it is closed again or the card is unmounted. And no handle survives an
+   `unmount()`.
 
 Everything else about these two methods -- their parameters, and the shape of a partial
 transfer -- is unchanged.

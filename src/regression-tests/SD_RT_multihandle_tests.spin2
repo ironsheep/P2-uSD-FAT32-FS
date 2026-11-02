@@ -156,6 +156,8 @@ stepReadB       BYTE    "MHSTRB.BIN", 0       ' its neighbour: holds the cluster
 shortChainFile  BYTE    "MHSHORT.BIN", 0      ' entry size one byte above its one-cluster chain
 failCloseFile   BYTE    "MHFCLOSE.BIN", 0     ' a close whose flush fails
 unmountFile     BYTE    "MHUMOUNT.BIN", 0     ' a write handle left open across unmount
+unmountFailFile BYTE    "MHUMFAIL.BIN", 0     ' a write handle whose flush fails during unmount
+unmountLatchFile BYTE   "MHUMLTCH.BIN", 0     ' a write handle with an earlier failure latched, then a clean unmount
 cohFile         BYTE    "MHCOHER.TXT", 0      ' cross-handle cache coherence
 bigFile         BYTE    "MHBIG.BIN", 0        ' 2 GB + 1 cluster chain, entry size set to 2 GB and over
 bigNoFile       BYTE    "MHBIGNO.BIN", 0      ' createFileContiguous() above the cap: must never exist
@@ -387,6 +389,8 @@ PRI runTests() | status, freeAtStart, freeAtEnd, bFreeKnown
     ifnot testFailedClose()
         return
     ifnot testUnmountWithOpenHandles()
+        return
+    ifnot testUnmountReportsFailures()
         return
     ifnot testLargeFiles(freeAtStart, bFreeKnown)
         return
@@ -1657,11 +1661,11 @@ PRI testChainShorterThanSize() : bMounted | clusBytes, seed, freeBefore, bSeeded
         utils.evaluateSubValue(sd.freeSpace(), @"free sectors after the delete", freeBefore)
         utils.showSubTestResults()
 
-PRI testFailedClose() : bMounted | seed, writer, written, closeStatus, injected, retryStatus, retryWrites
+PRI testFailedClose() : bMounted | seed, writer, written, closeStatus, injected, retryStatus
 ' A close whose flush fails keeps the handle open with its data, so a second close can
 ' land it once the fault has cleared. setTestFailWriteAfter(1) fails the next sector
 ' write, which is the close's own flush of the dirty buffer; it fails before the command
-' reaches the card, so the card never sees the data until the retry.
+' reaches the card, so the card never sees the data until a later flush or close.
 '
 ' @returns bMounted - FALSE when the card could not be mounted again
 ' @local seed - pattern seed of the written bytes
@@ -1670,7 +1674,6 @@ PRI testFailedClose() : bMounted | seed, writer, written, closeStatus, injected,
 ' @local closeStatus - status of the failed close
 ' @local injected - injected-failure count after the failed close
 ' @local retryStatus - status of the second close
-' @local retryWrites - sector writes the second close made
 
     utils.startTestGroup(@"Failed Close")
     bMounted := true
@@ -1699,13 +1702,16 @@ PRI testFailedClose() : bMounted | seed, writer, written, closeStatus, injected,
     utils.evaluateSubValue(sd.fileSizeHandle(writer), @"the handle still holds its size", APPEND_BYTES)
     utils.showSubTestResults()
 
-    ' The retry writes the data sector and then the directory sector
-    utils.startTest(@"A second close after the fault clears returns SUCCESS and writes the data and the entry")
+    ' No count of the retry's sector writes is asserted: the driver offers no way to hold
+    ' the idle flush (about 200 ms) off, and one that ran between the two closes would land
+    ' the data itself and change that count. What the retry owes the caller does not depend
+    ' on who landed the sectors: it returns SUCCESS, the handle is released, and the file
+    ' read back after the remount holds every byte.
+    utils.startTest(@"A second close after the fault clears returns SUCCESS and releases the handle")
     utils.setCheckCountPerTest(2)
     retryStatus := sd.closeFileHandle(writer)
-    retryWrites := sd.getTestWriteCallCount()
     utils.evaluateSubValue(retryStatus, @"second close", sd.SUCCESS)
-    utils.evaluateSubValue(retryWrites, @"sector writes by the second close", 2)
+    utils.evaluateSubValue(sd.handleError(writer), @"handleError after the second close", sd.E_INVALID_HANDLE)
     utils.showSubTestResults()
 
     bMounted := remountCard()
@@ -1773,6 +1779,15 @@ PRI testUnmountWithOpenHandles() : bMounted | seed, writer, written, reader, dir
     utils.evaluateSubValue(sd.openFileRead(@testfile1), @"openFileRead", sd.E_NOT_MOUNTED)
     utils.showSubTestResults()
 
+    ' handleError reads the handle's slot without asking the worker, so it answers while
+    ' unmounted. A handle the unmount released has no outcome to report.
+    utils.startTest(@"After unmount and before the next mount, handleError of each handle held across it returns E_INVALID_HANDLE")
+    utils.setCheckCountPerTest(3)
+    utils.evaluateSubValue(sd.handleError(writer), @"handleError(writer)", sd.E_INVALID_HANDLE)
+    utils.evaluateSubValue(sd.handleError(reader), @"handleError(reader)", sd.E_INVALID_HANDLE)
+    utils.evaluateSubValue(sd.handleError(dirHandle), @"handleError(dir)", sd.E_INVALID_HANDLE)
+    utils.showSubTestResults()
+
     status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     bMounted := utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount after the unmount")
     ifnot bMounted
@@ -1821,6 +1836,133 @@ PRI testUnmountWithOpenHandles() : bMounted | seed, writer, written, reader, dir
     utils.startTest(@"Unmount flushed the open write handle: its size and bytes read back from the card")
     utils.setCheckCountPerTest(5)
     checkPatternFile(@unmountFile, APPEND_BYTES, seed, 0, 0)
+    utils.showSubTestResults()
+
+PRI testUnmountReportsFailures() : bMounted | seed, oldBytes, writer, written, status, injected, partial, rest, handleStatus, handleLeft, bPrefix, bBody, count
+' What unmount() returns when a write handle it releases has a failure to report. A final
+' flush that fails is returned and discards that handle's data; a failure latched earlier
+' on a handle whose data did land is returned when the unmount's own steps all succeed.
+'
+' @returns bMounted - FALSE when the card could not be mounted again
+' @local seed - pattern seed of the files' bytes
+' @local oldBytes - size of the file whose unmount flush fails, before the append
+' @local writer - the write handle held across the unmount
+' @local written - a write's count
+' @local status - unmount() and mount() status
+' @local injected - injected-failure count
+' @local partial - bytes the failing write counted before it stopped
+' @local rest - bytes of that write's data that the retry wrote
+' @local handleStatus - handleError() after the unmount
+' @local handleLeft - sd.handleError() read before the unmount
+' @local bPrefix - TRUE when the file's first APPEND_BYTES are the pattern
+' @local bBody - TRUE when the SECTOR_SIZE bytes after them are the pattern
+' @local count - readHandle() count
+
+    utils.startTestGroup(@"Unmount Reports Handle Failures")
+    bMounted := true
+
+    seed := utils.perRunNonce() + $A0
+    oldBytes := sd.SECTOR_SIZE + APPEND_BYTES
+
+    ' (b) The final flush fails
+    sd.deleteFile(@unmountFailFile)                     ' a leftover from an earlier run, or E_FILE_NOT_FOUND
+    ifnot utils.requireSetup(writePatternFile(@unmountFailFile, oldBytes, seed), @"SETUP: write the file whose unmount flush fails")
+        return
+    writer := sd.openFileWrite(@unmountFailFile)
+    utils.fillBufferWithPattern(@ioBuffer, APPEND_BYTES, seed + APPEND_SEED_OFFSET)
+    written := sd.writeHandle(writer, @ioBuffer, APPEND_BYTES)
+    ifnot utils.requireSetup(writer >= 0 and written == APPEND_BYTES, @"SETUP: a write handle with an unflushed append")
+        closeIfOpen(writer)
+        return
+
+    ' The arming and the unmount follow the write at once, so no idle flush can take the
+    ' injected failure in the unmount's place.
+    utils.startTest(@"unmount whose dirty write handle cannot be flushed returns E_WRITE_REJECTED and releases the handle")
+    utils.setCheckCountPerTest(3)
+    sd.clearTestErrors()
+    sd.setTestFailWriteAfter(1)
+    status := sd.unmount()
+    injected := sd.getTestErrorCount()
+    sd.clearTestErrors()                                ' disarmed whatever the unmount did
+    handleStatus := sd.handleError(writer)
+    utils.evaluateSubValue(status, @"unmount with the flush failing", sd.E_WRITE_REJECTED)
+    utils.evaluateSubValue(injected, @"injected failures", 1)
+    utils.evaluateSubValue(handleStatus, @"handleError of the released handle", sd.E_INVALID_HANDLE)
+    utils.showSubTestResults()
+
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    bMounted := utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount after the failed flush")
+    ifnot bMounted
+        return
+
+    utils.startTest(@"After the remount, the file holds its old size and bytes: the append that did not land is not there")
+    utils.setCheckCountPerTest(5)
+    checkPatternFile(@unmountFailFile, oldBytes, seed, 0, 0)
+    utils.showSubTestResults()
+
+    ' (c) An earlier failure is latched on a handle whose data then lands. The first write
+    ' leaves the buffer holding APPEND_BYTES of sector 0. The second takes 412 bytes to fill
+    ' that sector, counts them, and fails flushing it to step on: a partial count, with the
+    ' failure latched on the handle. The data it could not flush is still in the buffer, so
+    ' the write that follows flushes it and lands the rest, and every byte reaches the card.
+    sd.deleteFile(@unmountLatchFile)                    ' a leftover from an earlier run, or E_FILE_NOT_FOUND
+    writer := sd.createFileNew(@unmountLatchFile)
+    utils.fillBufferWithPattern(@ioBuffer, sd.SECTOR_SIZE, seed)
+    written := sd.writeHandle(writer, @ioBuffer, APPEND_BYTES)
+    ifnot utils.requireSetup(writer >= 0 and written == APPEND_BYTES, @"SETUP: create the file whose handle carries an earlier failure")
+        closeIfOpen(writer)
+        return
+
+    utils.startTest(@"A write that fails flushing a full sector returns a partial count and leaves E_WRITE_REJECTED on the handle")
+    utils.setCheckCountPerTest(3)
+    sd.clearTestErrors()
+    sd.setTestFailWriteAfter(1)
+    partial := sd.writeHandle(writer, @ioBuffer, sd.SECTOR_SIZE)
+    injected := sd.getTestErrorCount()
+    sd.clearTestErrors()                                ' disarmed whatever the write did
+    handleLeft := sd.handleError(writer)
+    utils.evaluateSubValue(partial, @"bytes counted before the failed flush", sd.SECTOR_SIZE - APPEND_BYTES)
+    utils.evaluateSubValue(injected, @"injected failures", 1)
+    utils.evaluateSubValue(handleLeft, @"handleError", sd.E_WRITE_REJECTED)
+    utils.showSubTestResults()
+
+    ifnot utils.requireSetup(partial == sd.SECTOR_SIZE - APPEND_BYTES and injected == 1, @"SETUP: the earlier failure is latched")
+        closeIfOpen(writer)
+        return
+
+    rest := sd.SECTOR_SIZE - partial
+    written := sd.writeHandle(writer, @ioBuffer + partial, rest)
+    ifnot utils.requireSetup(written == rest, @"SETUP: the rest of the write lands once the fault is gone")
+        closeIfOpen(writer)
+        return
+
+    utils.startTest(@"unmount returns the failure latched earlier on a handle whose data landed")
+    utils.setCheckCountPerTest(2)
+    status := sd.unmount()
+    utils.evaluateSubValue(status, @"unmount with a clean flush and an earlier failure latched", sd.E_WRITE_REJECTED)
+    utils.evaluateSubValue(sd.handleError(writer), @"handleError of the released handle", sd.E_INVALID_HANDLE)
+    utils.showSubTestResults()
+
+    status := sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
+    bMounted := utils.requireSetup(status == sd.SUCCESS, @"SETUP: mount after the latched-failure unmount")
+    ifnot bMounted
+        return
+
+    ' The file is the first APPEND_BYTES, then the whole buffer: the failed write's bytes
+    ' were kept and written once, not lost and not twice.
+    utils.startTest(@"After the remount, the file holds every byte of both writes")
+    utils.setCheckCountPerTest(4)
+    writer := sd.openFileRead(@unmountLatchFile)
+    utils.evaluateSubBool(writer >= 0, @"a fresh read handle opens the file", true)
+    utils.evaluateSubValue(sd.fileSizeHandle(writer), @"file size", APPEND_BYTES + sd.SECTOR_SIZE)
+    bytefill(@ioBuffer, 0, sd.SECTOR_SIZE)
+    count := sd.readHandle(writer, @ioBuffer, APPEND_BYTES)
+    bPrefix := count == APPEND_BYTES and utils.verifyBufferPattern(@ioBuffer, APPEND_BYTES, seed)
+    bytefill(@ioBuffer, 0, sd.SECTOR_SIZE)
+    count := sd.readHandle(writer, @ioBuffer, sd.SECTOR_SIZE)
+    bBody := count == sd.SECTOR_SIZE and utils.verifyBufferPattern(@ioBuffer, sd.SECTOR_SIZE, seed)
+    utils.evaluateSubBool(bPrefix and bBody, @"the bytes are the two writes' bytes in order", true)
+    utils.evaluateSubValue(closeIfOpen(writer), @"close the read handle", sd.SUCCESS)
     utils.showSubTestResults()
 
 PRI testLargeFiles(freeAtStart, bFreeKnown) : bMounted | clusBytes, chainClusters, startMs, seed, handle, writer, size, position, seekStatus, written, count, refusedRead, refusedWrite
@@ -2319,6 +2461,8 @@ PRI cleanupTestFiles()
     sd.deleteFile(@shortChainFile)
     sd.deleteFile(@failCloseFile)
     sd.deleteFile(@unmountFile)
+    sd.deleteFile(@unmountFailFile)
+    sd.deleteFile(@unmountLatchFile)
     sd.deleteFile(@cohFile)
     sd.deleteFile(@bigFile)
     sd.deleteFile(@bigNoFile)

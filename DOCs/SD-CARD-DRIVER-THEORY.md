@@ -334,8 +334,9 @@ allocateHandle()     Find lowest free slot (h_flags == HF_FREE)
                       (validateHandle() decodes the token to the slot)
        |
        v
-  closeFileHandle()   Flush dirty buffer, update dir entry, freeHandle()
-  or closeDirectoryHandle()
+  closeFileHandle()   Flush dirty buffer, update dir entry, freeHandle() if both
+  or closeDirectoryHandle()  landed (a failed close keeps the handle open);
+  or unmount()        initHandleTable() releases every handle after the last flush
        |
        v
   freeHandle()        Advance h_gen[slot], clear all other state, h_flags := HF_FREE
@@ -1388,7 +1389,7 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | Method | Description |
 |--------|-------------|
 | `mount(cs, mosi, miso, sck)` | Initialize card and mount filesystem |
-| `unmount()` | Flush all handles, update FSInfo, unmount |
+| `unmount()` | Flush all handles, update FSInfo, release every handle, unmount |
 | `stop()` | Stop worker cog and release hardware lock; returns the final unmount's status |
 | `error()` | Last error code for calling cog |
 | `handleError(handle)` | Why the last read/write on this handle came up short |

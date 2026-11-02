@@ -250,9 +250,41 @@ close itself takes precedence, because it describes the state the file is left i
 and the directory entry describes it. The latch is per handle, never per cog, and reading
 it does not clear it.
 
-**A failed close still frees the handle.** The status is returned, but the handle slot is
-released regardless, and anything still buffered for it is dropped with it. If you need
-the chance to retry, call `syncHandle()` first and close only when it returns `SUCCESS`.
+**A failed close keeps the handle open.** When the close cannot write the buffered data or
+the directory entry, it returns that error and leaves the handle exactly as it was: still
+valid, still holding the unwritten data, at the same position and size. Close it again once
+the cause is resolved. A close that then writes everything releases the handle.
+
+A failure return alone does not say whether the handle was kept. Ask `handleError(h)`:
+`E_INVALID_HANDLE` means the close released it (the close landed and the status is an
+earlier failure on the handle, or the handle was not open to begin with); anything else
+means the handle is still open with its data.
+
+```spin2
+  status := sd.closeFileHandle(h)
+  if status <> sd.SUCCESS and sd.handleError(h) <> sd.E_INVALID_HANDLE
+    ' kept: the close itself failed and the data is still buffered.
+    ' Resolve the cause, then close again.
+    status := sd.closeFileHandle(h)
+```
+
+A close's own failure is reported once, by the close that returns it, so it does not stay
+in the latch: a retried close that writes every byte returns `SUCCESS`, unless an *earlier*
+failure (a short read or write you walked past) is still latched, in which case that is
+what the successful close returns. A handle you never retry holds its slot until
+`unmount()` or `stop()`, which make one last attempt and then release it.
+
+**Unmount releases every handle.** `unmount()` (and `stop()`, which unmounts) first writes
+each write handle's buffered data and directory entry, then releases every handle, file or
+directory, including one whose final write failed. Once unmounted the card may be removed
+or swapped, so buffered data must never survive to be written to a different card: that
+data is discarded, and the failure is what `unmount()` returns. Afterwards every handle
+method returns `E_NOT_MOUNTED`, `handleError()` returns `E_INVALID_HANDLE`, and no handle
+from before the unmount is accepted after the next `mount()`. `unmount()` returns the first
+failure of its own steps; if every step succeeded, it returns instead the first earlier
+failure latched on an open handle (a short write the caller walked past), as
+`closeFileHandle()` would. Only one such failure is returned: close each handle yourself
+first if you want every handle's own report.
 
 ---
 
@@ -287,7 +319,8 @@ clean one would otherwise erase the report before you looked. Reading does not c
 call `clearFlushError()` once handled.
 
 **A failed flush leaves the handle dirty**, so the data is still in the driver's buffer and
-a later `syncHandle()` or `closeFileHandle()` can still land it.
+a later `syncHandle()` or `closeFileHandle()` can still land it. `unmount()` and `stop()`
+are the exception: they make one last attempt and then release the handle.
 
 A flush cut short because one of your commands arrived is **not** a failure and is not
 reported — the buffers stay dirty and the next idle window picks them up.
@@ -305,7 +338,8 @@ leaves behind:
 | `readHandle()` | partial count if any byte moved, else the error code; position advanced only by what was delivered |
 | `sync()` | continues through every open write handle, reports the **first** error; failed handles stay dirty, so a later `sync()` retries them |
 | `syncHandle()` | the handle stays dirty; the data is still recoverable |
-| `unmount()` / `stop()` | reports the failure; the shutdown still completes |
+| `closeFileHandle()` | the handle stays open and dirty; close it again to retry |
+| `unmount()` / `stop()` | reports the failure; the shutdown still completes, and every handle is released, so data that could not be written is lost |
 | `freeSpace()` | returns 0 rather than a plausible-but-wrong count |
 | `deleteFile()` | the file is left **intact** rather than half-deleted |
 | `rename()` / `moveFile()` | the original is left in place; the file never exists in two directories |
@@ -342,7 +376,7 @@ exposed is the tail, not the whole write.
 | 200 ms or more after the last driver call, when the idle flush has run | Nothing lost, provided the flush **succeeded**. It runs on its own, with no caller to return a failure to — poll `lastFlushError()` |
 | After `syncHandle()` / `sync()` | Nothing lost for the synced handles |
 | After `closeFileHandle()` | The file is complete. Only the FSInfo free-space hint may be stale; it changes only the free space shown on the next mount and is rebuilt by the driver |
-| After `unmount()` or `stop()` | Nothing lost; the card is released and may be removed or swapped |
+| After `unmount()` or `stop()` | Nothing lost, provided it returned `SUCCESS`; the card is released and may be removed or swapped. On a failure, the data that could not be written was discarded with its handle |
 | During a sector write | That sector may be partly programmed. No software can prevent this, and the driver has no journal to roll it back |
 
 Two things move the idle flush further away than it looks. **The 200 ms timer restarts on
@@ -359,8 +393,9 @@ it is running.
 - Creating a file and writing to it is a sequence of independent sector writes, not one
   atomic operation. A pull between them can leave an allocated cluster that no file owns.
   That costs space, not data, and the fsck utility (`SD_FAT32_fsck`) frees it.
-- `closeFileHandle()` frees the handle even if its final flush fails (see above), so use
-  `syncHandle()` when you want to retry.
+- A `closeFileHandle()` whose final flush fails keeps the handle open (see above), so you
+  can retry the close. `unmount()` and `stop()` do not keep it: a handle whose last write
+  fails there is released, and its buffered bytes are lost.
 
 **The practical rule.** If data must survive an unannounced pull, call `syncHandle()`
 (or `sync()`) at your checkpoints: a record is durable once the call returns `SUCCESS`.

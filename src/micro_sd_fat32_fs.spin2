@@ -1927,6 +1927,9 @@ PUB stop() : status | crc_status
 '' stop() does is halt the worker cog, after which no retry is possible and nothing can
 '' report what happened. The unmount's status is therefore returned here.
 ''
+'' That unmount releases every open handle, as unmount() does, including one kept open by
+'' a failed closeFileHandle(), and none is accepted after a later start() and mount().
+''
 '' The shutdown itself always completes: a failed unmount does not leave the cog running
 '' or the lock held, because there would be no way to recover either. What the caller
 '' gets is the truth about whether the data landed.
@@ -2091,7 +2094,22 @@ PUB mount(_cs, _mosi, _miso, _sck) : status
 PUB unmount() : status
 '' Unmount SD card (multi-cog safe) - cleanly unmounts, flushing data and updating FSInfo.
 ''
-'' @returns status - SUCCESS (0) on success, negative error code on failure
+'' *** EVERY OPEN HANDLE IS CLOSED, AND NONE SURVIVES THE UNMOUNT. *** Each write handle's
+'' buffered data and directory entry are written first. Then every handle -- file or
+'' directory, read or write -- is released, including one whose final write failed: once
+'' unmounted the card may be removed or swapped, and buffered data must never reach a
+'' different card. That data is lost, and its failure is what unmount() returns. After the
+'' unmount every handle method returns E_NOT_MOUNTED, handleError() returns
+'' E_INVALID_HANDLE, and no handle from before it is accepted after the next mount().
+''
+'' unmount() returns the first failure of its own steps. If every step succeeded, it returns
+'' instead the first failure latched on an open handle -- a short write the caller may have
+'' walked past, as closeFileHandle() would have reported. Only that one is returned, so close
+'' each handle yourself first if you want every handle's own report.
+''
+'' @returns status - SUCCESS (0) on success, negative error code of the first step that
+''                   failed, or else of the first earlier failure on an open handle.
+''                   The unmount always completes
 
   status := send_command(CMD_UNMOUNT, 0, 0, 0, 0)
   DEBUG[CH_API]("  [unmount] Card unmounted")
@@ -2167,24 +2185,38 @@ PUB createFileNew(p_path) : handle
     DEBUG[CH_API]("  [createFileNew] Failed: ", sdec_(handle))
 
 PUB closeFileHandle(handle) : status
-'' Close file handle - closes handle, flushing pending writes.
-'' For write handles, updates directory with final file size.
-'' After close, the handle is refused with E_INVALID_HANDLE by every method, and stays
-'' refused after the driver reuses its slot for another open.
+'' Close file handle - flushes pending writes and, for a write handle, updates the
+'' directory entry with the final file size, then releases the handle. A released handle
+'' is refused with E_INVALID_HANDLE by every method, and stays refused after the driver
+'' reuses its slot for another open.
+''
+'' *** A CLOSE THAT CANNOT WRITE THE DATA OR THE DIRECTORY ENTRY KEEPS THE HANDLE OPEN. ***
+'' It returns that error and leaves the handle exactly as it was: still valid, still
+'' holding its unwritten data, at the same position and size. Call closeFileHandle() again
+'' once the cause is resolved (syncHandle() works too); a close that then writes everything
+'' releases the handle. A handle you never retry holds its slot until unmount() or stop(),
+'' which make one last attempt and then release it, discarding the data if that fails.
 ''
 '' *** IT ALSO REPORTS A FAILURE YOU MAY HAVE WALKED PAST. *** A mid-file write failure
 '' returns a PARTIAL COUNT rather than a negative code, so a caller who does not check the
 '' count against what they asked for never sees it. If the close itself succeeds and an
-'' earlier operation on this handle failed, that FIRST failure is returned here instead of
-'' SUCCESS. A failure during the close supersedes it, because that one describes the state
-'' the file is actually left in.
+'' earlier operation on this handle failed, the handle is released and that FIRST failure
+'' is returned here instead of SUCCESS. A failure during the close supersedes it for that
+'' call, because that one describes the state the file is actually left in -- but the
+'' earlier failure is not dropped: it is what the close that finally succeeds returns.
+'' The close's own failure is reported once, by the call that returns it, so a retried
+'' close that writes every byte of a handle with no earlier failure returns SUCCESS.
 ''
 '' So a SUCCESS from this method means what a caller would assume it means: every byte
 '' handed to this handle reached the card, and the directory entry describes it.
 ''
+'' A failure return does not by itself say whether the handle was kept or released. To
+'' find out, ask handleError(handle): E_INVALID_HANDLE means this close released it.
+''
 '' @param handle - File handle to close
-'' @returns status - SUCCESS (0) only if nothing failed on this handle at any point;
-''                   otherwise the close's own error, or the first earlier failure
+'' @returns status - SUCCESS (0) only if nothing failed on this handle at any point, and
+''                   the handle is released; the first earlier failure, with the handle
+''                   released; or the close's own error, with the handle kept open
 
   status := send_command(CMD_CLOSE_H, handle, 0, 0, 0)
   if status == SUCCESS
@@ -3010,7 +3042,8 @@ PUB handleError(handle) : status | slot
 '' Attributed to the handle, so it is unambiguous when several files are open at once, and
 '' unlike ERROR() it is not disturbed by another cog's work. A CLOSED handle reports
 '' E_INVALID_HANDLE rather than SUCCESS -- its slot is back in the pool and has no outcome
-'' to report -- so read this BEFORE closeFileHandle().
+'' to report -- so read this BEFORE closeFileHandle() or unmount(), which releases every
+'' handle. A handle kept open by a failed closeFileHandle() is not closed, and still answers.
 ''
 '' This is a pure accessor -- it reads a DAT variable directly and issues no command, so it
 '' does not disturb ERROR().
@@ -3043,7 +3076,10 @@ PUB lastFlushError() : status
 ''
 '' A failed flush leaves the handle DIRTY, so the data is still in the driver's buffer: a
 '' later syncHandle() or closeFileHandle() can still get it to the card once whatever
-'' caused the failure is resolved.
+'' caused the failure is resolved. A closeFileHandle() whose own flush fails keeps the
+'' handle open for the same reason, so it can be retried as well. unmount() and stop() are
+'' the exception: they make one last attempt and then release the handle, and data that
+'' attempt could not write is discarded.
 ''
 '' A flush cut short because a command arrived is NOT a failure and is not reported here --
 '' the handles stay dirty and the next idle window retries.
@@ -6693,7 +6729,7 @@ PRI freeHandle(handle)
   h_cluster[handle] := 0
   h_buf_sector[handle] := -1                            ' Mark buffer as invalid
   h_error[handle] := SUCCESS                            ' Slot is reusable -- never hand a new file a stale error
-  h_first_error[handle] := SUCCESS                      ' Ditto for the sticky latch -- do_close_h has already read it by now
+  h_first_error[handle] := SUCCESS                      ' Ditto for the sticky latch -- a close has already reported it, an unmount discards it
 #ifdef SD_INCLUDE_DEFRAG
   h_prealloc_end[handle] := 0                           ' A slot released with a contiguous file open must not hand its reservation to the next file
 #endif
@@ -6710,7 +6746,9 @@ PRI setHandleError(handle, code)
 '                    later failure, and never cleared by a later success. do_close_h reports
 '                    it when the close itself has nothing worse to say, so a caller who
 '                    ignored a short count still learns that the file is not what they asked
-'                    for. Cleared only by freeHandle, when the slot goes back to the pool.
+'                    for. Cleared by freeHandle, when the slot goes back to the pool. A
+'                    close that fails returns its own failure and takes it back out of
+'                    the latch, leaving whatever the latch held before that close.
 '
 ' This is the same shape as lastFlushError(), for the same stated reason -- it keeps the
 ' FIRST failure "because a later clean one could otherwise erase the report before you ever
@@ -6809,9 +6847,13 @@ PRI getHandleBuffer(handle) : p_buffer
   p_buffer := @h_buf + (handle << SECTOR_SHIFT)         ' handle * 512
 
 PRI initHandleTable() | idx
-' Initialize all handles to free state - called during mount() for clean state.
+' Initialize all handles to free state - called by do_mount() for clean state and by
+' do_unmount() to release every handle, so no handle outlives the card it was opened on.
 ' Releases all handles and invalidates all buffer cache tracking. Each release advances the
-' slot's generation (freeHandle), so no handle issued before this mount validates after it.
+' slot's generation (freeHandle), so no handle issued before the call validates after it.
+' Discards any dirty buffer, so do_unmount makes its last flush attempt before calling
+' this. At do_mount no handle is normally open, because the unmount before it released
+' them all.
 '
 ' @local idx - Loop variable
 
@@ -7171,8 +7213,9 @@ PRI do_mount() : status | reserved, pPart, pVBR, pFSI, idx, p_entry, cluster, se
           if card_warning_flags & CW_CMD13_UNRELIABLE
             DEBUG[CH_MOUNT]("  [do_mount] WARNING: CMD13 unreliable on this card - status checks disabled")
 
-PRI do_unmount() : status | sync_status, close_status
-' Internal unmount operation - syncs all handles and updates FSInfo.
+PRI do_unmount() : status | sync_status, close_status, idx
+' Internal unmount operation - syncs all handles, updates FSInfo, then releases every
+' handle and clears every cache and the volume geometry.
 '
 ' Continues through the full unmount sequence even when an earlier step fails,
 ' so as much state as possible reaches disk; the first error encountered is
@@ -7181,7 +7224,10 @@ PRI do_unmount() : status | sync_status, close_status
 ' @returns status - SUCCESS on clean unmount; first non-SUCCESS encountered
 '                   among (do_sync_all, do_close, updateFSInfo) otherwise.
 '                   An FSInfo failure reports its own reason (a card-level code or
-'                   E_BAD_FSINFO); a card with no FSInfo is not a failure.
+'                   E_BAD_FSINFO); a card with no FSInfo is not a failure. When all of
+'                   those succeed, the first failure latched on an open handle
+'                   (h_first_error) is returned instead of SUCCESS.
+' @local idx - Handle slot index for the latch scan
 
 ' Sync all open handles before unmount
 
@@ -7221,12 +7267,29 @@ PRI do_unmount() : status | sync_status, close_status
   ' From this moment the card belongs to the user (may be pulled or swapped).
   ' No cache may keep describing it: a stale tag surviving into the next
   ' initCardOnly()/mount() window could serve the OLD card's bytes as a cache
-  ' hit on the new one. Handle-buffer tags are cleared for the same reason --
-  ' every dirty buffer already reached disk (or was reported) via do_sync_all().
+  ' hit on the new one.
   dir_sec_in_buf := -1
   fat_sec_in_buf := -1
   sec_in_buf := -1
-  longfill(@h_buf_sector, -1, MAX_OPEN_FILES)
+
+  ' *** EVERY HANDLE IS RELEASED, DIRTY OR NOT. *** A handle is a position in a file on
+  ' THIS card, so none may outlive the unmount: a dirty buffer kept past it would be
+  ' written to whatever card is mounted next. do_sync_all() above made the last attempt
+  ' for every write handle; a handle whose flush failed is released anyway, its data is
+  ' discarded, and that failure is what this unmount returns. freeHandle advances each
+  ' slot's generation, so every handle issued before now is refused from here on, and
+  ' it clears the handle-buffer tags along with the rest of the slot state.
+  '
+  ' Like do_close_h, an unmount that succeeded at every step reports the first failure
+  ' latched on an open handle (a short write the caller may have walked past), because
+  ' releasing the slot is the last point that failure can be reported. A failure of the
+  ' unmount's own steps stands in its place. Read BEFORE initHandleTable clears the latches.
+  if status == SUCCESS
+    repeat idx from 0 to MAX_OPEN_FILES - 1
+      if h_flags[idx] <> HF_FREE AND h_first_error[idx] < 0
+        status := h_first_error[idx]
+        quit
+  initHandleTable()
 
   ' *** AND THE VOLUME GEOMETRY GOES WITH THEM, FOR THE SAME REASON. ***
   ' The tags above stop a stale BUFFER describing the old card. These fields are the
@@ -7571,13 +7634,22 @@ PRI do_create(p_path) : handle | temp, first_cluster, wr_status, rd_status
           h_flags[handle] := HF_WRITE
           DEBUG[CH_FILE]("  [do_create] Success: handle=", udec_(handle), " cluster=", udec_(first_cluster))
 
-PRI do_close_h(handle) : status
-' Close file handle - closes handle, flushing writes and updating directory.
-' For write handles, the directory entry is updated with the final file size.
+PRI do_close_h(handle) : status | earlier_error
+' Close file handle - flushes writes, updates the directory entry with the final file
+' size, and releases the slot ONLY if both of those landed.
+'
+' *** A CLOSE WHOSE SYNC FAILS KEEPS THE HANDLE. *** Releasing the slot would drop the
+' dirty sector with it, and the caller would hold an error and no way to act on it. So on
+' a failed sync the slot is left exactly as do_sync_h left it -- flags (HF_DIRTY and
+' HF_DIRSTALE included), position, size, buffer and, under DEFRAG, its reservation -- and
+' a later closeFileHandle() or syncHandle() retries the same work.
 '
 ' @param handle - Slot to close, already decoded by validateHandle() in the dispatcher
-' @returns status - SUCCESS (0), E_NOT_A_DIR_HANDLE if the handle is a directory handle
+' @returns status - SUCCESS (0) and the slot released; the first earlier failure latched
+'                   on the handle, with the slot released; the sync's own error, with the
+'                   slot kept; or E_NOT_A_DIR_HANDLE if the handle is a directory handle
 '                   (the dispatcher answers E_INVALID_HANDLE for a bad or closed token)
+' @local earlier_error - The first-error latch as it stood before this close
 
   if h_flags[handle] & HF_DIR
     status := E_NOT_A_DIR_HANDLE
@@ -7585,29 +7657,32 @@ PRI do_close_h(handle) : status
     ' Close IS "sync, then free": the data flush, the publish gate (no size
     ' update over unlanded bytes), and the directory update are exactly
     ' do_sync_h's -- one copy means close can never drift from sync.
+    earlier_error := h_first_error[handle]
     status := do_sync_h(handle)
 
-    ' *** THE LAST CHANCE TO REPORT A FAILURE THE CALLER WALKED PAST. ***
-    ' A mid-file write failure returns the PARTIAL COUNT, not a negative code, so a caller
-    ' who does not compare the count against what they asked for never learns of it. The
-    ' data itself is not lost -- flushHandleBuffer clears HF_DIRTY only on success, so the
-    ' sector stays pending and do_sync_h above retries it and refuses to publish a size for
-    ' bytes that never landed. What WAS perishable is the reason code, and this is where it
-    ' surfaces.
-    '
-    ' A newer failure supersedes: if the close itself failed, that status stands, because it
-    ' describes the state the file is actually being left in. The latch only fills a silence.
-    ' Read BEFORE freeHandle, which clears both slots.
-    if status == SUCCESS AND h_first_error[handle] < 0
-      status := h_first_error[handle]
-      DEBUG[CH_FILE]("  [do_close_h] Close succeeded, but reporting first failure on this handle: ", sdec_(status))
+    if status < 0
+      ' *** THE FAILURE IS DELIVERED BY THIS RETURN, SO IT DOES NOT STAY IN THE LATCH. ***
+      ' A failed flush latched its own code in flushHandleBuffer. Left there, it would make a
+      ' retried close that lands every byte report this failure again instead of SUCCESS.
+      ' Restoring the value from before the close removes exactly that, and nothing else: a
+      ' failure latched EARLIER (a short write the caller may have walked past) is not what
+      ' this return describes, so it stays for the close that finally succeeds to report.
+      h_first_error[handle] := earlier_error
+      DEBUG[CH_FILE]("  [do_close_h] Close failed, handle kept open for a retry: ", sdec_(status))
+    else
+      ' *** THE LAST CHANCE TO REPORT A FAILURE THE CALLER WALKED PAST. ***
+      ' A mid-file write failure returns the PARTIAL COUNT, not a negative code, so a caller
+      ' who does not compare the count against what they asked for never learns of it. The
+      ' data itself is not lost -- flushHandleBuffer clears HF_DIRTY only on success, so the
+      ' sector stays pending and do_sync_h above retries it and refuses to publish a size for
+      ' bytes that never landed. What WAS perishable is the reason code, and this is where it
+      ' surfaces. Read BEFORE freeHandle, which clears both slots.
+      if h_first_error[handle] < 0
+        status := h_first_error[handle]
+        DEBUG[CH_FILE]("  [do_close_h] Close succeeded, but reporting first failure on this handle: ", sdec_(status))
 
-#ifdef SD_INCLUDE_DEFRAG
-    ' Clear pre-allocation tracking
-    h_prealloc_end[handle] := 0
-#endif
-    ' Free the handle
-    freeHandle(handle)
+      ' freeHandle also clears the DEFRAG reservation, so a kept handle keeps it
+      freeHandle(handle)
 
 PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset, to_read, cluster, fat_addr, next_cluster, wr_status, rd_status
 ' Handle-based read - reads data from file handle into user buffer.

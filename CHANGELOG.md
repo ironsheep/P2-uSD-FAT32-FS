@@ -58,6 +58,13 @@ behave alike, and high-speed mode can be left without stranding the card.
   read returned its bytes. The handle is now left exactly where it was, so a retry tries
   the step again.
 
+- **A close that failed no longer throws away the data it could not write.** When
+  `closeFileHandle()` could not write a handle's buffered bytes or its directory entry, it
+  returned the error but released the handle anyway, and the unwritten bytes went with it.
+  The documentation said a later close could retry; no later close could, because the
+  handle was gone. A failed close now keeps the handle open with its data, so closing it
+  again once the fault has cleared writes everything (see Breaking Changes).
+
 - **A multi-block raw write that failed part-way reported success.** `writeSectorsRaw()`
   writes a run of sectors in one operation. When the card rejected a sector partway
   through the run, the driver returned a count of zero — and `ERROR()`, the method its
@@ -244,6 +251,22 @@ behave alike, and high-speed mode can be left without stranding the card.
   array index, or expects it to be smaller than `MAX_OPEN_FILES`, keep your own mapping
   instead** — handle values are now large and should be treated as opaque. Only the sign
   is meaningful.
+
+- **A failed `closeFileHandle()` keeps the handle open, and `unmount()` releases every
+  handle.** A close that cannot write the handle's data or directory entry now returns the
+  error and leaves the handle valid, with its data, position and size, so a second close
+  can land it; a retried close that writes everything returns `SUCCESS` unless an earlier
+  failure on the handle is still unreported. **A program that ignores a failed close now
+  keeps that slot in use** until it closes the handle again or unmounts, so a pool can run
+  out (`E_TOO_MANY_FILES`) where it used to recycle. To tell a kept handle from a released
+  one after a failure, `handleError(h)` returns `E_INVALID_HANDLE` only for a released one.
+  `unmount()`, and `stop()` through it, now writes every write handle's data and then
+  releases every handle, including one whose last write failed — that data is discarded,
+  because the card may be swapped once unmounted, and the failure is what `unmount()`
+  returns. Handles used to stay marked open until the next `mount()`; now `handleError(h)`
+  answers `E_INVALID_HANDLE` as soon as the unmount returns. When every unmount step
+  succeeds but a handle still holds an earlier failure (a short write nobody checked),
+  `unmount()` returns that failure, as `closeFileHandle()` would have.
 
 - **`fileSizeHandle(h) < 0` and `tellHandle(h) < 0` are no longer error tests.** Both
   return an unsigned value up to `MAX_FILE_SIZE` (4 GB − 256), and every size or position
