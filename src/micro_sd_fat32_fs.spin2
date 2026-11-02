@@ -518,7 +518,7 @@ CON ' error codes
   E_DIR_NOT_EMPTY          = -44                                              ' Directory still contains entries (delete refused; empty it first)
   E_FILE_NOT_OPEN          = -45                                              ' RESERVED -- never produced; the driver reports E_INVALID_HANDLE for a closed handle
   E_END_OF_FILE            = -46                                              ' Read past end of file
-  E_FILE_OPEN              = -47                                              ' File has an open handle (delete refused; close it first)
+  E_FILE_OPEN              = -47                                              ' File has an open handle (delete, rename or move refused; close it first)
   E_FILE_PROTECTED         = -48                                              ' Entry is read-only, hidden, system or a volume label -- it EXISTS and the delete was refused. Distinct from E_FILE_NOT_FOUND, which means it is not there at all
   E_DIR_FULL               = -49                                              ' Directory has no free entry slot and its cluster chain has ended -- the PATH IS VALID, there is simply nowhere to put the new entry. Distinct from E_FILE_NOT_FOUND, which means the path itself was not found
   E_FILE_TOO_LARGE         = -50                                              ' The file would pass MAX_FILE_SIZE: a write stopped at the cap, an entry whose size is above the cap was refused at open, or createFileContiguous() was asked for more than the cap
@@ -533,10 +533,11 @@ CON ' error codes
 
   ' Multi-File Handle Error Codes
   E_TOO_MANY_FILES         = -90                                              ' All file handles are in use
-  E_INVALID_HANDLE         = -91                                              ' Not an issued handle, or one already closed
+  E_INVALID_HANDLE         = -91                                              ' Not a live handle: never issued, out of range, closed, or stale. Also a write on a handle opened for reading
   E_FILE_ALREADY_OPEN      = -92                                              ' File is already open for writing (single-writer policy)
-  E_NOT_A_DIR_HANDLE       = -93                                              ' Handle is not a directory handle (or vice versa)
-  E_INVALID_PARAM          = -94                                              ' Parameter value out of valid range
+  E_WRONG_HANDLE_KIND      = -93                                              ' A live handle of the wrong kind for this operation, in either direction: a directory handle given to a file method, or a file handle given to a directory method
+  E_NOT_A_DIR_HANDLE       = E_WRONG_HANDLE_KIND                              ' Former name of E_WRONG_HANDLE_KIND, kept so existing code compiles; same value, same meaning
+  E_INVALID_PARAM          = -94                                              ' Parameter value out of valid range (for example a negative transfer count)
 
 CON ' card WARNING flags -- things that are WRONG or DEGRADED about this card
   {Spin2_Doc_CON}
@@ -2124,6 +2125,12 @@ PUB openFileRead(p_path) : handle
 '' A file whose directory entry gives a size above MAX_FILE_SIZE is refused with
 '' E_FILE_TOO_LARGE. Only another system can write such an entry; this driver never does.
 ''
+'' A READER SEES WHAT A WRITER HAS PUBLISHED, AND NOTHING ELSE. While another handle has
+'' the same file open for writing, this handle sees the size and the bytes that writer has
+'' synced (syncHandle(), syncAllHandles(), sync(), the background flush) or closed, and
+'' nothing the writer has not yet flushed. Its size grows when the writer's directory entry
+'' is written, and its position never moves on its own.
+''
 '' @param p_path - Pointer to null-terminated path string
 '' @returns handle - Non-negative file handle on success, negative error code on failure.
 ''                   Treat the value as opaque: only its sign is meaningful
@@ -2226,8 +2233,12 @@ PUB closeFileHandle(handle) : status
 
 PUB readHandle(handle, p_buffer, count) : bytes_read
 '' Read from file handle - reads up to count bytes into buffer.
-'' Returns actual bytes read. Returns 0 ONLY at a genuine end of file.
+'' Returns actual bytes read: 0 at end of file, or when count is 0.
 '' Position advances by the number of bytes read.
+''
+'' A NEGATIVE COUNT IS A CALLER ERROR, not a request for nothing: it returns E_INVALID_PARAM,
+'' reads nothing and leaves the position unchanged. A later closeFileHandle() does not
+'' report it.
 ''
 '' A NEGATIVE RETURN MEANS NOTHING WAS TRANSFERRED. A read that fails before moving a
 '' single byte returns its error code rather than 0, so that `repeat while n > 0` and
@@ -2244,8 +2255,8 @@ PUB readHandle(handle, p_buffer, count) : bytes_read
 ''
 '' @param handle - Valid read handle
 '' @param p_buffer - Pointer to destination buffer
-'' @param count - Number of bytes to read
-'' @returns bytes_read - Bytes actually read; 0 ONLY at a genuine end of file; negative
+'' @param count - Number of bytes to read, 0 or more
+'' @returns bytes_read - Bytes actually read; 0 at end of file or when count is 0; negative
 ''                       on error (see handleError() when a positive count is short)
 
   bytes_read := send_command(CMD_READ_H, handle, p_buffer, count, 0)
@@ -2287,9 +2298,12 @@ PUB writeHandle(handle, p_buffer, count) : bytes_written
 '' count you asked for, so it stays positive and `< 0` is a correct error test here;
 '' isHandleError() gives the same answer.
 ''
+'' A count of 0 returns 0. A NEGATIVE COUNT returns E_INVALID_PARAM, writes nothing and
+'' leaves the position and the size unchanged; a later closeFileHandle() does not report it.
+''
 '' @param handle - Valid write handle
 '' @param p_buffer - Pointer to source data buffer
-'' @param count - Number of bytes to write
+'' @param count - Number of bytes to write, 0 or more
 '' @returns bytes_written - Number of bytes written, negative on error
 ''                          (see handleError() when the count is short but not negative)
 
@@ -2360,7 +2374,9 @@ PUB eofHandle(handle) : is_eof
 
 PUB fileSizeHandle(handle) : size
 '' Get file size - returns total size in bytes.
-'' For write handles, reflects current size including pending writes.
+'' For write handles, reflects current size including pending writes. For read handles, it
+'' is the size on the card: the size at open, or the size a writer on the same file has
+'' since synced or closed (see openFileRead()).
 ''
 '' *** TEST THE RESULT WITH isHandleError(), NOT WITH `< 0`. *** The size is an UNSIGNED
 '' value from 0 to MAX_FILE_SIZE, and every size of 2 GB and over is negative as a signed
@@ -2462,6 +2478,8 @@ PUB readDirectoryHandle(handle) : p_entry
 '' ERROR() separates them: E_FILE_NOT_FOUND is the clean end, E_IO_ERROR is not. Check it
 '' after the loop, the same way a short read is checked with handleError().
 ''
+'' A file handle returns 0 with E_WRONG_HANDLE_KIND in ERROR(), and is left as it was.
+''
 '' @param handle - Directory handle from openDirectory()
 '' @returns p_entry - Pointer to entry_buffer on success, 0 at end of directory OR on error
 ''                    (see ERROR() to tell those apart)
@@ -2475,6 +2493,9 @@ PUB closeDirectoryHandle(handle) : status
 ''
 '' Safe to call as a bare statement if the caller does not care about the outcome --
 '' Spin2 allows a value-returning method to be called that way.
+''
+'' A file handle is refused with E_WRONG_HANDLE_KIND and stays open; close it with
+'' closeFileHandle(). A closed or never-issued handle returns E_INVALID_HANDLE.
 ''
 '' @param handle - Directory handle from openDirectory()
 '' @returns status - SUCCESS (0) on success, negative error code on failure
@@ -2553,18 +2574,27 @@ PUB deleteFile(name_ptr) : status
 PUB rename(old_name, new_name) : status
 '' Rename file or directory (multi-cog safe).
 ''
+'' A file any handle has open, for reading or writing, is refused with E_FILE_OPEN (-47),
+'' as deleteFile() refuses it; so is a directory that openDirectory() has open. Close the
+'' handle first. A directory with files open inside it can be renamed.
+''
 '' @param old_name - Pointer to current filename string
 '' @param new_name - Pointer to new filename string
 '' @returns status - SUCCESS (0) on success, negative error code on failure
+''                   (E_FILE_NOT_FOUND, E_FILE_OPEN, E_FILE_EXISTS, or a card-level code)
 
   status := send_command(CMD_RENAME, old_name, new_name, 0, 0)
 
 PUB moveFile(name_ptr, dest_folder) : status
 '' Move file to another directory (multi-cog safe).
 ''
+'' A file any handle has open, for reading or writing, is refused with E_FILE_OPEN (-47),
+'' as deleteFile() refuses it, and is left where it is. Close the handle first.
+''
 '' @param name_ptr - Pointer to null-terminated filename to move
 '' @param dest_folder - Pointer to null-terminated destination folder name
 '' @returns status - SUCCESS (0) on success, negative error code on failure
+''                   (E_FILE_NOT_FOUND, E_FILE_OPEN, E_FILE_EXISTS, or a card-level code)
 
   status := send_command(CMD_MOVEFILE, name_ptr, dest_folder, 0, 0)
 
@@ -2749,7 +2779,9 @@ PUB startReadHandle(handle, p_buffer, count) : status
 ''
 '' THE HANDLE IS CHECKED BY THE WORKER, NOT HERE. A handle that is closed, stale or was
 '' never issued still starts and returns PENDING; the operation then does nothing, and
-'' getResult() returns E_INVALID_HANDLE.
+'' getResult() returns E_INVALID_HANDLE. The count is checked the same way: a negative
+'' count starts, does nothing, and getResult() returns E_INVALID_PARAM, as readHandle()
+'' would. A directory handle gives E_WRONG_HANDLE_KIND at getResult().
 ''
 '' @param handle - Valid read handle
 '' @param p_buffer - Pointer to destination buffer
@@ -2800,7 +2832,8 @@ PUB startWriteHandle(handle, p_buffer, count) : status
 '' including the prompt-busy and in-flight blocking-API rules. The operation belongs
 '' to the cog that started it; only that cog may collect or cancel it. A closed, stale
 '' or unissued handle is refused by the worker, as for startReadHandle(): getResult()
-'' returns E_INVALID_HANDLE and nothing is written.
+'' returns E_INVALID_HANDLE and nothing is written. A negative count is refused there too:
+'' getResult() returns E_INVALID_PARAM, as writeHandle() would, and nothing is written.
 ''
 '' @param handle - Valid write handle
 '' @param p_buffer - Pointer to source data
@@ -6440,7 +6473,7 @@ PRI fs_worker() | cur_cmd, wr_status, slot
         if (slot := validateHandle(pb_param0)) < 0
           pb_status := slot
         elseif h_flags[slot] & HF_DIR
-          pb_status := E_NOT_A_DIR_HANDLE
+          pb_status := E_WRONG_HANDLE_KIND
         else
           pb_data0 := h_position[slot]
           pb_status := SUCCESS
@@ -6449,7 +6482,7 @@ PRI fs_worker() | cur_cmd, wr_status, slot
         if (slot := validateHandle(pb_param0)) < 0
           pb_status := slot
         elseif h_flags[slot] & HF_DIR
-          pb_status := E_NOT_A_DIR_HANDLE
+          pb_status := E_WRONG_HANDLE_KIND
         else
           pb_data0 := h_size[slot]
           pb_status := SUCCESS
@@ -6467,7 +6500,7 @@ PRI fs_worker() | cur_cmd, wr_status, slot
         if (slot := validateHandle(pb_param0)) < 0
           pb_status := slot
         elseif h_flags[slot] & HF_DIR
-          pb_status := E_NOT_A_DIR_HANDLE
+          pb_status := E_WRONG_HANDLE_KIND
         else
           pb_data0 := h_position[slot] +>= h_size[slot] ? 1 : 0           ' Unsigned: sizes and positions run to MAX_FILE_SIZE
           pb_status := SUCCESS
@@ -6762,7 +6795,8 @@ PRI setHandleError(handle, code)
 '
 ' EVERY reason goes through here rather than assigning h_error directly, so latching is
 ' structural rather than remembered. A stopping point added later cannot forget to latch,
-' because there is nowhere else to record.
+' because there is nowhere else to record. The one exception is a refusal, which goes
+' through setHandleRefusal() below.
 '
 ' @param handle - Slot of an open handle; caller has already validated it
 ' @param code - The reason: SUCCESS, or a negative error code
@@ -6770,6 +6804,21 @@ PRI setHandleError(handle, code)
   h_error[handle] := code
   if code < 0 AND h_first_error[handle] == SUCCESS
     h_first_error[handle] := code                       ' First one wins -- a later failure does not displace it
+
+PRI setHandleRefusal(handle, code)
+' Record a call that was refused before it was attempted: a handle of the wrong kind, or a
+' bad argument such as a negative count. The refusal is the call's own return, so it sets
+' h_error, the last operation's reason, and leaves h_first_error alone.
+'
+' The latch exists for failures hidden behind a partial count, which a caller can walk past.
+' A refusal moves nothing and returns its code, so nothing about it is hidden. Latched, it
+' would come back from a later closeFileHandle() or unmount() as though the file had been
+' damaged, when nothing was written and the file is exactly as it was.
+'
+' @param handle - Slot of an open handle; caller has already validated it
+' @param code - The refusal's negative error code
+
+  h_error[handle] := code
 
 PRI validateHandle(token) : slot
 ' Check a caller's handle token and decode it - the ONE place a token becomes a slot.
@@ -6806,7 +6855,9 @@ PRI isFileOpen(dir_sector, dir_offset) : bOpen
 ' Check if ANY open file handle (read or write) references the directory entry
 ' at (dir_sector, dir_offset). Used by do_delete: deleting a file that a handle
 ' still references lets a later flush write the handle's dirty buffer into
-' freed -- possibly already reallocated -- clusters.
+' freed -- possibly already reallocated -- clusters. Used by do_rename and
+' do_movefile too: a handle names its file by the entry's coordinates, so a moved
+' entry would leave a later sync writing the size into the slot the file has left.
 '
 ' @param dir_sector - Directory sector containing the file entry
 ' @param dir_offset - Offset within sector of the file entry
@@ -6814,15 +6865,36 @@ PRI isFileOpen(dir_sector, dir_offset) : bOpen
 
   bOpen := handleReferencesEntry(dir_sector, dir_offset, HF_READ | HF_WRITE)
 
+PRI isDirectoryOpen(start_cluster) : bOpen | idx
+' Check if any open DIRECTORY handle enumerates the directory whose first cluster is
+' start_cluster. A directory handle holds no entry coordinates (do_open_dir never sets
+' them), so it is matched on the cluster it enumerates. Used by do_rename, which refuses
+' a directory that a directory handle has open, as it refuses a file that a file handle
+' has open. An entry with no cluster (below ROOT_CLUSTER) names no directory a handle can
+' hold.
+'
+' @param start_cluster - First cluster of the directory, from its directory entry
+' @returns bOpen - TRUE if a directory handle enumerates that directory, FALSE otherwise
+' @local idx - Handle slot being checked
+
+  bOpen := FALSE
+  if start_cluster >= ROOT_CLUSTER
+    repeat idx from 0 TO MAX_OPEN_FILES - 1
+      if (h_flags[idx] & HF_DIR) AND h_start_clus[idx] == start_cluster
+        bOpen := TRUE
+        quit
+
 PRI handleReferencesEntry(dir_sector, dir_offset, flag_mask) : bMatch | handle
 ' Core handle-table scan shared by the isFileOpen* predicates: does any handle
 ' whose flags intersect flag_mask reference the entry at (dir_sector, dir_offset)?
 '
 ' CHOOSE THE MASK DELIBERATELY. h_dir_sector/h_dir_offset are only ever set by
-' the file-open paths; do_open_dir() leaves them at their previous values, so a
-' mask that admits HF_DIR handles (e.g. $FF) can match a recycled directory
-' handle on STALE coordinates from its previous life. HF_READ|HF_WRITE is the
-' safe mask when the caller means "a live file handle".
+' the file-open paths. do_open_dir() never sets them, so a directory handle holds
+' the zeros freeHandle() and initHandleTable() leave in a released slot: a mask that
+' admits HF_DIR handles (e.g. $FF) matches every directory handle against sector 0,
+' offset 0, and no directory handle against the entry of the directory it
+' enumerates. HF_READ|HF_WRITE is the right mask when the caller means "a live file
+' handle"; isDirectoryOpen() is the check for a directory handle.
 '
 ' @param dir_sector - Directory sector containing the file entry
 ' @param dir_offset - Offset within sector of the file entry
@@ -7647,12 +7719,12 @@ PRI do_close_h(handle) : status | earlier_error
 ' @param handle - Slot to close, already decoded by validateHandle() in the dispatcher
 ' @returns status - SUCCESS (0) and the slot released; the first earlier failure latched
 '                   on the handle, with the slot released; the sync's own error, with the
-'                   slot kept; or E_NOT_A_DIR_HANDLE if the handle is a directory handle
+'                   slot kept; or E_WRONG_HANDLE_KIND if the handle is a directory handle
 '                   (the dispatcher answers E_INVALID_HANDLE for a bad or closed token)
 ' @local earlier_error - The first-error latch as it stood before this close
 
   if h_flags[handle] & HF_DIR
-    status := E_NOT_A_DIR_HANDLE
+    status := E_WRONG_HANDLE_KIND
   else
     ' Close IS "sync, then free": the data flush, the publish gate (no size
     ' update over unlanded bytes), and the directory update are exactly
@@ -7694,15 +7766,20 @@ PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset,
 ' SUCCESS on entry, and the specific code at each stopping point. Public readers get it
 ' from handleError().
 '
-' ZERO IS DIFFERENT, AND IS RESERVED FOR END OF FILE. When a stopping point is reached
-' before any byte moved, the exit guard at the tail of this method returns h_error rather
-' than a zero, because zero is the value every read loop is written to stop on.
+' ZERO IS DIFFERENT, AND IS RESERVED FOR END OF FILE AND A COUNT OF 0. When a stopping
+' point is reached before any byte moved, the exit guard at the tail of this method returns
+' h_error rather than a zero, because zero is the value every read loop is written to stop on.
+'
+' A NEGATIVE COUNT IS REFUSED with E_INVALID_PARAM before anything else is looked at:
+' nothing moves, the position stays where it was, and the first-error latch is not set
+' (see setHandleRefusal()).
 '
 ' @param handle - Slot of a read handle, already decoded by validateHandle() in the dispatcher
 ' @param p_buffer - Pointer to destination buffer
 ' @param count - Number of bytes to read
-' @returns bytes_read - Bytes actually read; 0 ONLY at a genuine end of file; negative on
-'                       error (see handleError() for why a positive count came up short)
+' @returns bytes_read - Bytes actually read; 0 at a genuine end of file or for a count of 0;
+'                       negative on error (see handleError() for why a positive count came
+'                       up short)
 ' @local p_hbuf - Pointer to handle's buffer
 ' @local available - Bytes available to read
 ' @local offset - Offset within current sector
@@ -7712,8 +7789,12 @@ PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset,
 ' @local next_cluster - Next cluster in chain
 
   if h_flags[handle] & HF_DIR
-    bytes_read := E_NOT_A_DIR_HANDLE
-    setHandleError(handle, E_NOT_A_DIR_HANDLE)
+    bytes_read := E_WRONG_HANDLE_KIND
+    setHandleRefusal(handle, E_WRONG_HANDLE_KIND)
+  elseif count < 0
+    DEBUG[CH_FILE]("  [do_read_h] Negative count refused: ", sdec_(count))
+    bytes_read := E_INVALID_PARAM
+    setHandleRefusal(handle, E_INVALID_PARAM)
   elseif h_position[handle] +>= h_size[handle]
     ' Unsigned: a size or position of 2 GB and over is negative as a signed long, so a
     ' signed test here would read every such file as empty
@@ -7723,9 +7804,9 @@ PRI do_read_h(handle, p_buffer, count) : bytes_read | p_hbuf, available, offset,
   else
     setHandleError(handle, SUCCESS)                          ' Write-on-exit: overwritten below if we stop early
     available := h_size[handle] - h_position[handle]    ' Unsigned, and above 0: the test above ruled out position >= size
-    ' Cap at available bytes. <# is a SIGNED limit, so the cap is an unsigned compare. Only a
-    ' positive count is capped: a count of 0 or below is left as it is, and the loop below
-    ' never runs for it.
+    ' Cap at available bytes. <# is a SIGNED limit, so the cap is an unsigned compare. The
+    ' count is not negative here; a count of 0 is left as it is, and the loop below never
+    ' runs for it.
     if count > 0 AND count +> available
       count := available
     DEBUG[CH_FILE]("  [do_read_h] handle=", udec_(handle), " pos=", udec_(h_position[handle]), " count=", udec_(count))
@@ -7902,6 +7983,11 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
 ' every other stopping point uses. With the position already at the cap it returns
 ' E_FILE_TOO_LARGE with nothing accepted. Sizes and positions are unsigned throughout.
 '
+' THREE REFUSALS COME FIRST: a directory handle (E_WRONG_HANDLE_KIND), a handle opened for
+' reading (E_INVALID_HANDLE) and a negative count (E_INVALID_PARAM). Each returns its code
+' with nothing accepted and the handle unchanged, and none sets the first-error latch (see
+' setHandleRefusal()). A count of 0 returns 0.
+'
 ' @param handle - Slot of a write handle (must have HF_WRITE set), already decoded by
 '                 validateHandle() in the dispatcher
 ' @param p_buffer - Pointer to source data buffer
@@ -7915,14 +8001,19 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
 ' @local bCapped - TRUE when count was cut to the bytes that fit below MAX_FILE_SIZE
 
   if h_flags[handle] & HF_DIR
-    bytes_written := E_NOT_A_DIR_HANDLE
-    setHandleError(handle, E_NOT_A_DIR_HANDLE)
+    bytes_written := E_WRONG_HANDLE_KIND
+    setHandleRefusal(handle, E_WRONG_HANDLE_KIND)
   elseif NOT (h_flags[handle] & HF_WRITE)
     ' Verify handle is open for writing
     DEBUG[CH_FILE]("  [do_write_h] Handle not open for write")
     bytes_written := E_INVALID_HANDLE
-    setHandleError(handle, E_INVALID_HANDLE)
-  elseif count <= 0
+    setHandleRefusal(handle, E_INVALID_HANDLE)
+  elseif count < 0
+    ' A caller error, not "write nothing": refused, with the position and size unchanged
+    DEBUG[CH_FILE]("  [do_write_h] Negative count refused: ", sdec_(count))
+    bytes_written := E_INVALID_PARAM
+    setHandleRefusal(handle, E_INVALID_PARAM)
+  elseif count == 0
     bytes_written := 0
     setHandleError(handle, SUCCESS)                          ' Nothing asked for, nothing wrong
   elseif h_position[handle] +>= MAX_FILE_SIZE
@@ -8178,7 +8269,7 @@ PRI do_seek_h(handle, position) : status | target_cluster_idx, cluster, idx, fat
 ' @local bOnBoundary - TRUE for a seek to any non-zero multiple of 512
 
   if h_flags[handle] & HF_DIR
-    status := E_NOT_A_DIR_HANDLE
+    status := E_WRONG_HANDLE_KIND
   elseif position +> h_size[handle]
     ' Validate position is within file
     DEBUG[CH_FILE]("  [do_seek_h] Position ", udec_(position), " > size ", udec_(h_size[handle]))
@@ -8320,12 +8411,16 @@ PRI do_sync_h(handle) : status | wr_status, rd_status
 ' dispatcher, and do_close_h, do_sync_all and do_idle_flush pass slots they have already
 ' checked.
 '
+' THIS IS THE ONE POINT A WRITE HANDLE'S SIZE IS PUBLISHED. Once the directory entry has
+' landed, every other read handle on the same entry is given the published size, so a reader
+' sees what the writer has synced or closed and nothing it has not. See publishToReaders().
+'
 ' @param handle - Slot of an open file handle
-' @returns status - SUCCESS (0), E_NOT_A_DIR_HANDLE if the handle is a directory handle,
+' @returns status - SUCCESS (0), E_WRONG_HANDLE_KIND if the handle is a directory handle,
 '                   the failing write's or read's own card-level code
 
   if h_flags[handle] & HF_DIR
-    status := E_NOT_A_DIR_HANDLE
+    status := E_WRONG_HANDLE_KIND
   else
     DEBUG[CH_FILE]("  [do_sync_h] Syncing handle=", udec_(handle), " flags=", uhex_byte_(h_flags[handle]))
 
@@ -8359,10 +8454,39 @@ PRI do_sync_h(handle) : status | wr_status, rd_status
       ' do_idle_flush selects on either flag; success clears the debt.
       if status == SUCCESS
         h_flags[handle] &= !HF_DIRSTALE
+        publishToReaders(handle)                        ' The entry is on the card: its size is now published
       else
         h_flags[handle] |= HF_DIRSTALE
 
     DEBUG[CH_FILE]("  [do_sync_h] Sync complete, status=", sdec_(status))
+
+PRI publishToReaders(handle) | idx
+' Give every read handle on the writer's file the size the writer has just published.
+'
+' "WHAT HAS BEEN PUBLISHED IS VISIBLE, AND NOTHING UNPUBLISHED IS" -- the rule the data
+' already follows. A reader's bytes come from the card: writeSector() drops every clean
+' handle buffer holding a sector it writes, so a reader re-reads what the writer flushed.
+' Its size came only from the directory entry at open, so a reader never saw the file grow.
+' do_sync_h calls this only after the entry carrying the new size has landed, so a reader
+' sees exactly the size on the card: never a size whose bytes have not reached it.
+'
+' Read handles only, matched on the entry's coordinates. A reader's position is never
+' touched. A reader opened on a file that had no cluster (a PC-written empty file, start
+' cluster 0) has size 0 and position 0; the writer's first write allocated the file's first
+' cluster, which the entry now names, so the reader is placed on it as an open would place
+' it, with no sector cached.
+'
+' @param handle - Slot of the write handle whose directory entry just landed
+' @local idx - Handle slot being checked
+
+  repeat idx from 0 TO MAX_OPEN_FILES - 1
+    if idx <> handle AND (h_flags[idx] & HF_READ) AND h_dir_sector[idx] == h_dir_sector[handle] AND h_dir_offset[idx] == h_dir_offset[handle]
+      if h_start_clus[idx] < ROOT_CLUSTER AND h_start_clus[handle] >= ROOT_CLUSTER
+        h_start_clus[idx] := h_start_clus[handle]
+        h_cluster[idx] := h_start_clus[handle]
+        h_sector[idx] := clus2sec(h_start_clus[handle])
+        h_buf_sector[idx] := -1
+      h_size[idx] := h_size[handle]
 
 PRI do_idle_flush() | idx, bAborted, status
 ' Auto-flush dirty handles after idle period. Scans all handles for HF_DIRTY,
@@ -8506,7 +8630,7 @@ PRI do_read_dir_h(handle) : status | p_hbuf, offset, char, attrib, cluster, fat_
 ' @param handle - Slot of a directory handle (must have HF_DIR flag), already decoded by
 '                 validateHandle() in the dispatcher
 ' @returns status - SUCCESS on a valid entry, E_FILE_NOT_FOUND at end of directory,
-'                   E_INVALID_HANDLE for a non-directory handle, E_BAD_CHAIN when the
+'                   E_WRONG_HANDLE_KIND for a file handle, E_BAD_CHAIN when the
 '                   directory's cluster chain is cyclic (the card is fine, the volume is not),
 '                   the read's own code if a FAT or data sector read failed part-way through
 '                   the enumeration
@@ -8520,7 +8644,7 @@ PRI do_read_dir_h(handle) : status | p_hbuf, offset, char, attrib, cluster, fat_
 ' @local hops - Cluster hops taken by THIS call's scan (see the cap below)
 
   if NOT (h_flags[handle] & HF_DIR)
-    status := E_INVALID_HANDLE
+    status := E_WRONG_HANDLE_KIND
   else
     p_hbuf := getHandleBuffer(handle)
     status := E_FILE_NOT_FOUND                                                        ' Default: end of directory
@@ -8600,10 +8724,11 @@ PRI do_close_dir_h(handle) : status
 '
 ' @param handle - Slot of a directory handle, already decoded by validateHandle() in the
 '                 dispatcher
-' @returns status - SUCCESS on success, E_INVALID_HANDLE if it is not a directory handle
+' @returns status - SUCCESS on success, E_WRONG_HANDLE_KIND for a file handle, which stays
+'                   open (the dispatcher answers E_INVALID_HANDLE for a bad or closed token)
 
   if NOT (h_flags[handle] & HF_DIR)
-    status := E_INVALID_HANDLE
+    status := E_WRONG_HANDLE_KIND
   else
     DEBUG[CH_DIR]("  [do_close_dir_h] Closing handle=", udec_(handle))
     freeHandle(handle)
@@ -8998,9 +9123,15 @@ PRI do_rename(old_name, new_name) : status | bookmark, temp_sec, idx, saved_entr
 ' Internal rename operation - renames file/directory by updating directory entry.
 ' Finds old file, saves entry, parses new_name into 8.3 format, writes back.
 '
+' E_FILE_OPEN, AS do_delete REFUSES: a file any read or write handle has open, and a
+' directory a directory handle has open, are refused before anything is written. A
+' directory with open files inside it is renamed: only its own entry, in its parent,
+' changes, and the entries those handles name stay where they are.
+'
 ' @param old_name - Pointer to current filename string
 ' @param new_name - Pointer to new filename string
 ' @returns status - SUCCESS, E_FILE_NOT_FOUND if the source name has no entry,
+'                   E_FILE_OPEN if a handle has the file or directory open,
 '                   E_FILE_EXISTS if the destination name is taken,
 '                   a card-level code if a directory sector read or write failed
 ' @local bookmark - Saved entry address
@@ -9014,6 +9145,9 @@ PRI do_rename(old_name, new_name) : status | bookmark, temp_sec, idx, saved_entr
   if NOT searchDirectory(old_name)
     DEBUG[CH_DIR]("  [do_rename] Old file NOT FOUND")
     status := (search_io_status < 0) ? search_io_status : E_FILE_NOT_FOUND
+  elseif isFileOpen(entry_address >> SECTOR_SHIFT, entry_address & SECTOR_OFFSET_MASK) OR ((attributes() & ATTR_DIRECTORY) AND isDirectoryOpen(firstCluster()))
+    DEBUG[CH_DIR]("  [do_rename] Refused: a handle has it open")
+    status := E_FILE_OPEN                                                       ' See header: the same refusal as do_delete
   else
     DEBUG[CH_DIR]("  [do_rename] Found old file, entry_address=", uhex_(entry_address))
     bookmark := entry_address
@@ -9167,11 +9301,17 @@ PRI do_set_vol_label(p_label) : status | idx, ch, p_entry, label_83[3], pVBR, wr
 PRI do_movefile(name_ptr, dest_folder) : status | bookmark, p_name_83, temp_sec, wr_status, rd_status
 ' Internal move file operation - moves file from current directory to destination.
 '
+' E_FILE_OPEN, AS do_delete REFUSES: a file any read or write handle has open is refused
+' before anything is written. A move gives the file a new directory entry, and a handle
+' names its file by the old one, so a later sync would write the size into the slot the
+' file has left. do_open() admits files only, so a directory is never moved here.
+'
 ' @param name_ptr - Pointer to null-terminated filename to move
 ' @param dest_folder - Pointer to null-terminated destination folder name
 ' @returns status - SUCCESS, E_FILE_NOT_FOUND if the source or the destination folder is
-'                   not there, E_FILE_EXISTS if the file is already in the destination
-'                   folder, a card-level code if a directory sector read or write failed
+'                   not there, E_FILE_OPEN if a handle has the file open, E_FILE_EXISTS if
+'                   the file is already in the destination folder, a card-level code if a
+'                   directory sector read or write failed
 ' @local bookmark - Saved entry address
 ' @local p_name_83 - Pointer to temporary filename buffer
 ' @local temp_sec - Saved directory sector
@@ -9179,6 +9319,9 @@ PRI do_movefile(name_ptr, dest_folder) : status | bookmark, p_name_83, temp_sec,
   status := E_FILE_NOT_FOUND
   p_name_83 := @"FILENAME.TXT"
   if do_open(name_ptr) == SUCCESS
+    if isFileOpen(entry_address >> SECTOR_SHIFT, entry_address & SECTOR_OFFSET_MASK)
+      DEBUG[CH_DIR]("  [do_movefile] Refused: a handle has the file open")
+      return E_FILE_OPEN                                ' See header; nothing is staged or redirected yet
     bookmark := entry_address
     bytemove(p_name_83, filename(), 12)
     temp_sec := cog_dir_sec[pb_caller]
@@ -10674,8 +10817,9 @@ PRI isFileOpenAny(dir_sector, dir_offset) : bOpen
 ' @param dir_offset - Offset within sector of the file entry
 ' @returns bOpen - TRUE if file is open in any mode, FALSE otherwise
 
-  ' $FF admits every mode including HF_DIR -- pre-existing semantics for the
-  ' compaction guard; see handleReferencesEntry for the stale-coordinate caveat.
+  ' $FF admits every mode including HF_DIR. A directory handle holds sector 0,
+  ' offset 0 (see handleReferencesEntry), where no file entry lies, so in effect
+  ' this matches file handles only.
   bOpen := handleReferencesEntry(dir_sector, dir_offset, $FF)
 
 #endif                                                  ' SD_INCLUDE_DEFRAG

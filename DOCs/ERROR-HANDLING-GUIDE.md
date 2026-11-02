@@ -517,7 +517,7 @@ was written.
 | -44 | `E_DIR_NOT_EMPTY` | `deleteFile()` on a directory that still has entries — empty it first |
 | -45 | `E_FILE_NOT_OPEN` | **Reserved** — never produced; a closed handle reports `E_INVALID_HANDLE` |
 | -46 | `E_END_OF_FILE` | Read past end of file |
-| -47 | `E_FILE_OPEN` | `deleteFile()` on a file that still has an open handle — close it first |
+| -47 | `E_FILE_OPEN` | `deleteFile()`, `rename()` or `moveFile()` on a file that still has an open handle (and `rename()` on a directory a directory handle has open) — close it first |
 | -50 | `E_FILE_TOO_LARGE` | The file would pass `MAX_FILE_SIZE` (4 GB − 256). From `handleError()` after a short write: the write stopped at the cap. From `writeHandle()` itself: the position is already at the cap. From an open: the directory entry gives a size above the cap. From `createFileContiguous()`: the size asked for is above the cap |
 | -60 | `E_DISK_FULL` | No free clusters. A create that had to grow its directory reports this only for a genuinely full disk — a physical failure during the extend reports its own code (e.g. `E_IO_ERROR`) |
 | -61 | `E_NO_CONTIGUOUS_SPACE` | No contiguous run of sufficient length |
@@ -531,10 +531,10 @@ was written.
 | Code | Constant | Meaning |
 |---|---|---|
 | -90 | `E_TOO_MANY_FILES` | All file handles in use |
-| -91 | `E_INVALID_HANDLE` | Not a handle the driver issued, or one that has been closed (even if its slot has since been reused) |
+| -91 | `E_INVALID_HANDLE` | Not a handle the driver issued, or one that has been closed (even if its slot has since been reused). Also `writeHandle()` on a read handle |
 | -92 | `E_FILE_ALREADY_OPEN` | File already open for writing (single-writer policy) |
-| -93 | `E_NOT_A_DIR_HANDLE` | Wrong handle type for the operation |
-| -94 | `E_INVALID_PARAM` | Parameter value out of range |
+| -93 | `E_WRONG_HANDLE_KIND` | A live handle of the wrong kind for this operation, in either direction: a directory handle given to a file method, or a file handle given to a directory method. The handle stays open. `E_NOT_A_DIR_HANDLE` is the former name, kept as an alias |
+| -94 | `E_INVALID_PARAM` | Parameter value out of range, including a negative `readHandle()` or `writeHandle()` count (nothing moves, and the position is unchanged) |
 | -95 | `E_ASYNC_BUSY` | An async operation is already in flight — from a second `start*()`, or from any blocking API call by the cog that owns it |
 | -96 | `E_NO_ASYNC_OP` | No async operation, or it belongs to another cog |
 
@@ -543,7 +543,8 @@ was written.
 ## Two refusals that mean "do something first", not "this failed"
 
 `E_DIR_NOT_EMPTY` (-44) and `E_FILE_OPEN` (-47) are both returned by `deleteFile()`, and
-both are recoverable by the caller. Treating them as ordinary failures produces programs
+both are recoverable by the caller. `rename()` and `moveFile()` return `E_FILE_OPEN` too,
+for the same reason, and the same close-then-retry step applies. Treating them as ordinary failures produces programs
 that give up where they should take one more step.
 
 ```spin2

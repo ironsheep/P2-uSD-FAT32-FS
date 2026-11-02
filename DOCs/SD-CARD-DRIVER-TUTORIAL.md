@@ -80,7 +80,9 @@ The driver uses a handle-based file API that supports **multiple files and direc
 
 **Single-Writer Policy:** Only one write handle per file is allowed. Different files can be open for writing simultaneously.
 
-**Handle Type Enforcement:** `writeHandle()` on a read-only handle returns `E_INVALID_HANDLE` — you must open the file with `openFileWrite()` or `createFileNew()` to write. Reading from a write handle is permitted (useful for verify-after-write patterns).
+**Handle Type Enforcement:** `writeHandle()` on a read-only handle returns `E_INVALID_HANDLE` — you must open the file with `openFileWrite()` or `createFileNew()` to write. Reading from a write handle is permitted (useful for verify-after-write patterns). A directory handle given to a file method, or a file handle given to a directory method, returns `E_WRONG_HANDLE_KIND` (-93) and the handle stays open.
+
+**Readers and a writer on one file:** a read handle sees the size and the bytes a writer on the same file has synced or closed, and nothing the writer has not yet flushed. A file with any handle open cannot be deleted, renamed or moved (`E_FILE_OPEN`).
 
 **Singleton Architecture:** The driver uses a singleton pattern - all OBJ instances share the same worker cog. Calling `stop()` from any instance affects all instances.
 
@@ -177,9 +179,9 @@ PUB copyFile(src_name, dest_name) | src_h, dest_h, buf[128], bytes
 | Code | Constant | Description |
 |------|----------|-------------|
 | -90 | `E_TOO_MANY_FILES` | All file handles in use |
-| -91 | `E_INVALID_HANDLE` | Handle not valid or not open |
+| -91 | `E_INVALID_HANDLE` | Not a live handle: never issued, closed, or stale. Also `writeHandle()` on a read handle |
 | -92 | `E_FILE_ALREADY_OPEN` | File already open (same path) |
-| -93 | `E_NOT_A_DIR_HANDLE` | Expected directory handle, got file handle |
+| -93 | `E_WRONG_HANDLE_KIND` | A live handle of the wrong kind for this operation, in either direction: a directory handle given to a file method, or a file handle given to a directory method. The handle stays open. `E_NOT_A_DIR_HANDLE` is the former name, kept as an alias |
 
 ---
 
@@ -1183,15 +1185,17 @@ Returns the error code from the most recent operation. Thread-safe (each cog has
 | -43 | `E_NOT_A_DIR` | Expected directory, found file |
 | -45 | `E_FILE_NOT_OPEN` | RESERVED -- never produced; a closed handle reports `E_INVALID_HANDLE` |
 | -46 | `E_END_OF_FILE` | Read past end of file |
+| -47 | `E_FILE_OPEN` | `deleteFile()`, `rename()` or `moveFile()` on a file that has an open handle -- close it first |
 | -50 | `E_FILE_TOO_LARGE` | The file would pass `MAX_FILE_SIZE` (4 GB − 256): a write stopped at the cap, an entry above the cap was refused at open, or `createFileContiguous()` was asked for more |
 | -60 | `E_DISK_FULL` | No free clusters |
 | -64 | `E_NO_LOCK` | Couldn't allocate hardware lock |
 | -65 | `E_NO_COG` | No free cog to run the worker (all eight in use) |
 | -7 | `E_IO_ERROR` | I/O error during read or write |
 | -90 | `E_TOO_MANY_FILES` | All file handles in use |
-| -91 | `E_INVALID_HANDLE` | Handle not valid or not open |
+| -91 | `E_INVALID_HANDLE` | Not a live handle: never issued, closed, or stale. Also `writeHandle()` on a read handle |
 | -92 | `E_FILE_ALREADY_OPEN` | File already open (same path) |
-| -93 | `E_NOT_A_DIR_HANDLE` | Expected directory handle, got file handle |
+| -93 | `E_WRONG_HANDLE_KIND` | A live handle of the wrong kind for this operation, in either direction (former name `E_NOT_A_DIR_HANDLE`, kept as an alias) |
+| -94 | `E_INVALID_PARAM` | A parameter out of range, such as a negative `readHandle()` or `writeHandle()` count |
 
 ### Error Handling Pattern
 
@@ -1348,7 +1352,7 @@ CON
 OBJ
   sd : "micro_sd_fat32_fs"
 
-PUB readRecord(filename, record_num, p_dest) : success | handle
+PUB readRecord(filename, record_num, p_dest) : success | handle, size
   if not sd.mount(SD_CS, SD_MOSI, SD_MISO, SD_SCK)
     return false
 
@@ -1357,8 +1361,10 @@ PUB readRecord(filename, record_num, p_dest) : success | handle
     sd.unmount()
     return false
 
-  ' Check if record exists
-  if (record_num + 1) * RECORD_SIZE > sd.fileSizeHandle(handle)
+  ' Check if record exists. The size is unsigned, so test for an error first, then compare
+  ' with +> (a file of 2 GB or more is negative as a signed long)
+  size := sd.fileSizeHandle(handle)
+  if sd.isHandleError(size) or (record_num + 1) * RECORD_SIZE +> size
     sd.closeFileHandle(handle)
     sd.unmount()
     return false

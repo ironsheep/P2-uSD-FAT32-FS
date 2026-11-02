@@ -344,10 +344,19 @@ allocateHandle()     Find lowest free slot (h_flags == HF_FREE)
 
 ### Handle Type Guards
 
-File operations reject directory handles and vice versa:
+File operations reject directory handles and vice versa, with the same code both ways, `E_WRONG_HANDLE_KIND` (-93; the former name `E_NOT_A_DIR_HANDLE` is kept as an alias). The handle stays open either way:
 
-- `readHandle()`, `writeHandle()`, `seekHandle()`, etc. check `h_flags[handle] & HF_DIR` and return `E_NOT_A_DIR_HANDLE` if set
-- `readDirectoryHandle()` checks `h_flags[handle] <> HF_DIR` and returns `E_INVALID_HANDLE` if not a directory handle
+- `readHandle()`, `writeHandle()`, `seekHandle()`, `tellHandle()`, `fileSizeHandle()`, `eofHandle()`, `syncHandle()` and `closeFileHandle()` check `h_flags[handle] & HF_DIR` and return `E_WRONG_HANDLE_KIND` if set
+- `readDirectoryHandle()` and `closeDirectoryHandle()` check that `HF_DIR` is set and return `E_WRONG_HANDLE_KIND` for a file handle
+- `E_INVALID_HANDLE` (-91) is kept for a value that is not a live handle (never issued, closed, or stale), and for `writeHandle()` on a read handle
+
+A refusal (the wrong kind of handle, a write on a read handle, or a negative count, `E_INVALID_PARAM`) is the call's own return. It sets the handle's last-operation error, `handleError()`, but not the first-error latch that `closeFileHandle()` and `unmount()` report, because nothing was attempted.
+
+### Readers and a Writer on One File
+
+A read handle takes its size from the directory entry at open. When a write handle on the same entry syncs or closes, `do_sync_h` writes the entry and then gives every read handle on that entry the published size; a reader's position is never moved. The bytes follow the same rule: `writeSector()` drops every clean handle buffer that holds a sector it writes, so a reader re-reads what the writer flushed. A reader therefore sees what the writer has synced or closed, and nothing it has not.
+
+`deleteFile()`, `rename()` and `moveFile()` refuse a file that any read or write handle has open, with `E_FILE_OPEN`: each would leave the handle naming a directory entry that no longer holds its file. `rename()` also refuses a directory that a directory handle has open.
 
 ### Single-Writer Policy
 
@@ -1365,7 +1374,7 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | `E_DIR_NOT_EMPTY` | -44 | Directory still contains entries; `deleteFile()` refused. Empty it first |
 | `E_FILE_NOT_OPEN` | -45 | RESERVED -- never produced; a closed handle reports `E_INVALID_HANDLE` |
 | `E_END_OF_FILE` | -46 | Read past end of file |
-| `E_FILE_OPEN` | -47 | File has an open handle; `deleteFile()` refused. Close it first |
+| `E_FILE_OPEN` | -47 | File has an open handle; `deleteFile()`, `rename()` or `moveFile()` refused. Close it first |
 | `E_FILE_TOO_LARGE` | -50 | The file would pass `MAX_FILE_SIZE` (4 GB − 256): a write stopped at the cap, an entry above the cap was refused at open, or `createFileContiguous()` was asked for more |
 | `E_DISK_FULL` | -60 | No free clusters available |
 | `E_NO_CONTIGUOUS_SPACE` | -61 | No contiguous run of sufficient length (defrag) |
@@ -1374,9 +1383,10 @@ All structs are packed (Spin2 default) with offsets matching their respective ha
 | `E_NO_LOCK` | -64 | Could not acquire hardware lock |
 | `E_NO_COG` | -65 | No free cog to run the worker (all eight in use) |
 | `E_TOO_MANY_FILES` | -90 | All handle slots in use |
-| `E_INVALID_HANDLE` | -91 | Not a handle the driver issued, or a closed one (even after its slot is reused) |
+| `E_INVALID_HANDLE` | -91 | Not a handle the driver issued, or a closed one (even after its slot is reused). Also `writeHandle()` on a read handle |
 | `E_FILE_ALREADY_OPEN` | -92 | File already open for writing |
-| `E_NOT_A_DIR_HANDLE` | -93 | Wrong handle type for operation |
+| `E_WRONG_HANDLE_KIND` | -93 | A live handle of the wrong kind for this operation, in either direction: a directory handle given to a file method, or a file handle given to a directory method. `E_NOT_A_DIR_HANDLE` is the former name, kept as an alias |
+| `E_INVALID_PARAM` | -94 | A parameter out of range, such as a negative `readHandle()` or `writeHandle()` count |
 | `E_ASYNC_BUSY` | -95 | An async operation is already in flight -- returned by a second `start*()`, and by ANY blocking API call from the cog that owns the in-flight operation |
 | `E_NO_ASYNC_OP` | -96 | No async operation to get result from |
 

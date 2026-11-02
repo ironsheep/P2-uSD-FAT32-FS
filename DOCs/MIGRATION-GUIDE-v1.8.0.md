@@ -2,7 +2,8 @@
 
 If you have code written for v1.7.x, this guide covers what changed in v1.8.0 for the raw
 multi-sector calls, for file and directory handles, for file sizes and positions of
-2 GB and over, and for a failed close and an unmount with handles open.
+2 GB and over, for a failed close and an unmount with handles open, and for three handle
+refusals: the wrong kind of handle, renaming or moving an open file, and a negative count.
 
 For the full picture of how error reporting now works, see
 [ERROR-HANDLING-GUIDE.md](ERROR-HANDLING-GUIDE.md).
@@ -165,6 +166,48 @@ and the failure is what `unmount()` returns.
 
 ---
 
+## 7. Three handle refusals: the wrong kind of handle, an open file, a negative count
+
+**-93 in both directions.** In v1.7.x a file method given a directory handle returned
+`E_NOT_A_DIR_HANDLE` (-93), but `readDirectoryHandle()` and `closeDirectoryHandle()` given a
+file handle returned `E_INVALID_HANDLE` (-91). In v1.8.0 both directions return -93, renamed
+`E_WRONG_HANDLE_KIND`, and the handle stays open. `E_NOT_A_DIR_HANDLE` is kept as an alias
+with the same value. -91 now means a value that is not a live handle (never issued, closed or
+stale), and `writeHandle()` on a read handle.
+
+```spin2
+' Before -- a file handle given to a directory method
+if sd.closeDirectoryHandle(h) == sd.E_INVALID_HANDLE
+    ...
+
+' After
+if sd.closeDirectoryHandle(h) == sd.E_WRONG_HANDLE_KIND
+    ...
+```
+
+**`rename()` and `moveFile()` refuse an open file.** In v1.7.x they renamed or moved a
+file that a handle still had open, and the handle's next sync or close then wrote the size
+into the directory slot the file had left. In v1.8.0 they return `E_FILE_OPEN` (-47), as
+`deleteFile()` always has, when any read or write handle has the file open, and the file
+is left as it was. `rename()` also refuses a directory that `openDirectory()` has open.
+
+**A negative count is `E_INVALID_PARAM` (-94).** In v1.7.x `readHandle()` and
+`writeHandle()` with a negative count returned 0, which a read loop takes as end of file.
+In v1.8.0 they return `E_INVALID_PARAM`, transfer nothing and leave the position unchanged;
+`startReadHandle()` and `startWriteHandle()` give the same code at `getResult()`. A later
+`closeFileHandle()` does not report it. A count of 0 still returns 0.
+
+**What to change:**
+- Code that tests a directory method's result for `E_INVALID_HANDLE` to catch a file
+  handle: test for `E_WRONG_HANDLE_KIND`. Code using the name `E_NOT_A_DIR_HANDLE` needs no
+  change.
+- Code that renames or moves a file it has open: close the handle first, then rename or
+  move, then reopen if needed.
+- Code that passes a count computed by subtraction (`last - first`) can now get -94 where
+  it used to get 0. Check the count, or treat -94 as the caller error it is.
+
+---
+
 ## Summary: what actually breaks
 
 1. Any comparison of `readSectorsRaw()`/`writeSectorsRaw()`'s return against the requested
@@ -180,6 +223,12 @@ and the failure is what `unmount()` returns.
 5. Code that ignores a failed `closeFileHandle()`: the handle now stays open, holding its
    slot, until it is closed again or the card is unmounted. And no handle survives an
    `unmount()`.
+6. A test for `E_INVALID_HANDLE` after `readDirectoryHandle()` or `closeDirectoryHandle()`
+   on a file handle: that is now `E_WRONG_HANDLE_KIND` (-93). `E_NOT_A_DIR_HANDLE` still
+   compiles, as an alias.
+7. `rename()` or `moveFile()` on a file that is still open: now refused with `E_FILE_OPEN`.
+   Close the handle first.
+8. A negative count to `readHandle()` or `writeHandle()`: now `E_INVALID_PARAM`, not 0.
 
 Everything else about these two methods -- their parameters, and the shape of a partial
 transfer -- is unchanged.

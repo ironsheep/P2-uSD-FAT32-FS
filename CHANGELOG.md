@@ -65,6 +65,28 @@ behave alike, and high-speed mode can be left without stranding the card.
   handle was gone. A failed close now keeps the handle open with its data, so closing it
   again once the fault has cleared writes everything (see Breaking Changes).
 
+- **Renaming or moving a file that has an open handle is now refused.** `deleteFile()`
+  already refused a file with an open handle, but `rename()` and `moveFile()` went ahead. A
+  handle remembers where its file's directory entry is, so after a move the handle's next
+  sync or close wrote the file's size into the slot the file had left, and the file's real
+  entry kept a stale size. Both now return `E_FILE_OPEN` (-47) when any read or write handle
+  has the file open, and leave it unchanged; `rename()` also refuses a directory that
+  `openDirectory()` has open (see Breaking Changes).
+
+- **A reader now sees a writer's file grow.** A read handle took the file's size once, at
+  open, and kept it, so a handle reading a file that another handle was appending to never
+  saw the new bytes, even after the writer had synced them: it reached end of file at the
+  old size. A read handle now takes the size a writer on the same file publishes with
+  `syncHandle()`, `sync()`, the background flush or `closeFileHandle()`. It still sees
+  nothing the writer has not flushed, and its position never moves on its own.
+
+- **A negative count no longer reads as end of file.** `readHandle()` with a negative count
+  returned 0, the value a read loop stops on at end of file, and `writeHandle()` returned 0
+  as though nothing had been asked for. Both now return `E_INVALID_PARAM` (-94), transfer
+  nothing and leave the position unchanged; so do `startReadHandle()` and
+  `startWriteHandle()`, at `getResult()`. The refusal is not reported again by a later
+  `closeFileHandle()` or `unmount()`. A count of 0 still returns 0.
+
 - **A multi-block raw write that failed part-way reported success.** `writeSectorsRaw()`
   writes a run of sectors in one operation. When the card rejected a sector partway
   through the run, the driver returned a count of zero — and `ERROR()`, the method its
@@ -275,6 +297,21 @@ behave alike, and high-speed mode can be left without stranding the card.
   position can take. **Test the result with the new `isHandleError(value)`**, which
   returns TRUE exactly for that band. Counts from `readHandle()` and `writeHandle()` are
   never larger than the count asked for, so `< 0` remains correct for them.
+
+- **-93 is renamed `E_WRONG_HANDLE_KIND` and now means the wrong kind of handle in either
+  direction.** A file method given a directory handle returned `E_NOT_A_DIR_HANDLE` (-93),
+  but `readDirectoryHandle()` and `closeDirectoryHandle()` given a file handle returned
+  `E_INVALID_HANDLE` (-91), the code for a handle that is not open at all. Both directions
+  now return -93, under its new name `E_WRONG_HANDLE_KIND`, and the handle stays open.
+  `E_NOT_A_DIR_HANDLE` is kept as an alias with the same value, so existing code compiles
+  unchanged. **If your program tests a directory method's result for `E_INVALID_HANDLE` to
+  catch a file handle, test for `E_WRONG_HANDLE_KIND` instead.** -91 now means only a value
+  that is not a live handle (never issued, closed or stale), and `writeHandle()` on a read
+  handle.
+
+- **`rename()` and `moveFile()` refuse a file that has an open handle.** They return
+  `E_FILE_OPEN` (-47), as `deleteFile()` does, where they used to succeed. **A program that
+  renames or moves a file it still has open must close the handle first.**
 
 - **`isHighSpeedActive()` reports the card's mode, not a clock threshold.** It
   previously answered `TRUE` only at 50 MHz or above. The SPI clock is
