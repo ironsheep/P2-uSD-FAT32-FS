@@ -1,6 +1,8 @@
 # CRC Error Handling Study
 
-**Status:** Plan proposed — awaiting review
+**Status:** Historical. The CRC handling this study proposed is in the driver, which checks CRC on commands and data
+in both directions. The current behaviour is described in `CHANGELOG.md` and `DOCs/SD-CARD-DRIVER-THEORY.md`; read
+those, not this study, for how the driver works today.
 **Date:** 2026-02-15
 **Context:** Investigation of openFileRead -40 bug exposed gaps in our CRC error handling
 
