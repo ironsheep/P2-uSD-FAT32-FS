@@ -80,7 +80,7 @@ The driver uses a handle-based file API that supports **multiple files and direc
 
 **Single-Writer Policy:** Only one write handle per file is allowed. Different files can be open for writing simultaneously.
 
-**Handle Type Enforcement:** `writeHandle()` on a read-only handle returns `E_INVALID_HANDLE` — you must open the file with `openFileWrite()` or `createFileNew()` to write. Reading from a write handle is permitted (useful for verify-after-write patterns). A directory handle given to a file method, or a file handle given to a directory method, returns `E_WRONG_HANDLE_KIND` (-93) and the handle stays open.
+**Handle Type Enforcement:** `writeHandle()` on a read-only handle returns `E_WRONG_HANDLE_KIND` (-93) and the handle stays open — you must open the file with `openFileWrite()` or `createFileNew()` to write. Reading from a write handle is permitted (useful for verify-after-write patterns). A directory handle given to a file method, or a file handle given to a directory method, returns `E_WRONG_HANDLE_KIND` (-93) and the handle stays open.
 
 **Readers and a writer on one file:** a read handle sees the size and the bytes a writer on the same file has synced or closed, and nothing the writer has not yet flushed. A file with any handle open cannot be deleted, renamed or moved (`E_FILE_OPEN`).
 
@@ -179,9 +179,9 @@ PUB copyFile(src_name, dest_name) | src_h, dest_h, buf[128], bytes
 | Code | Constant | Description |
 |------|----------|-------------|
 | -90 | `E_TOO_MANY_FILES` | All file handles in use |
-| -91 | `E_INVALID_HANDLE` | Not a live handle: never issued, closed, or stale. Also `writeHandle()` on a read handle |
+| -91 | `E_INVALID_HANDLE` | Not a live handle: out of range, never issued, closed, or stale |
 | -92 | `E_FILE_ALREADY_OPEN` | File already open (same path) |
-| -93 | `E_WRONG_HANDLE_KIND` | A live handle of the wrong kind for this operation, in either direction: a directory handle given to a file method, or a file handle given to a directory method. The handle stays open. `E_NOT_A_DIR_HANDLE` is the former name, kept as an alias |
+| -93 | `E_WRONG_HANDLE_KIND` | A live handle of the wrong kind for this operation: a directory handle given to a file method, a file handle given to a directory method, or `writeHandle()` on a handle opened for reading. The handle stays open. `E_NOT_A_DIR_HANDLE` is the former name, kept as an alias |
 
 ---
 
@@ -1192,9 +1192,9 @@ Returns the error code from the most recent operation. Thread-safe (each cog has
 | -65 | `E_NO_COG` | No free cog to run the worker (all eight in use) |
 | -7 | `E_IO_ERROR` | I/O error during read or write |
 | -90 | `E_TOO_MANY_FILES` | All file handles in use |
-| -91 | `E_INVALID_HANDLE` | Not a live handle: never issued, closed, or stale. Also `writeHandle()` on a read handle |
+| -91 | `E_INVALID_HANDLE` | Not a live handle: out of range, never issued, closed, or stale |
 | -92 | `E_FILE_ALREADY_OPEN` | File already open (same path) |
-| -93 | `E_WRONG_HANDLE_KIND` | A live handle of the wrong kind for this operation, in either direction (former name `E_NOT_A_DIR_HANDLE`, kept as an alias) |
+| -93 | `E_WRONG_HANDLE_KIND` | A live handle of the wrong kind for this operation: a directory handle for a file method, a file handle for a directory method, or a write on a read handle (former name `E_NOT_A_DIR_HANDLE`, kept as an alias) |
 | -94 | `E_INVALID_PARAM` | A parameter out of range, such as a negative `readHandle()` or `writeHandle()` count |
 
 ### Error Handling Pattern

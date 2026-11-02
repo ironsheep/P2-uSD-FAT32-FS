@@ -21,6 +21,8 @@
 ''   - Use after close, and stale handles whose slot has been handed to another file
 ''   - Delete, rename and move of a file that has an open handle
 ''   - A reader and a writer open on one file
+''   - A reader that stopped on a sector boundary reads on past it after another handle
+''     rewrites the sector that ends there
 ''   - Data that must reach the card: close, sync, append after reopen, seek to the
 ''     exact size, a close whose flush fails, unmount with handles open. Each is
 ''     proved by unmounting, mounting again and reading back through a fresh handle.
@@ -88,6 +90,9 @@ CON { fixtures }
   APPEND_SEED_OFFSET = 1                        ' odd, so an appended run never repeats any sector's (even) seed
   RW_BASE_BYTES      = 100                      ' reader/writer: bytes on the card when the reader opens
   RW_GROW_BYTES      = 50                       ' reader/writer: bytes appended but not synced, in the same sector
+  WARM_FILE_BYTES    = 1024                     ' boundary reader: two sectors of the sector pattern
+  WARM_NEW_SEED_OFFSET = $43                    ' odd, so the bytes written over sector 0 never repeat any sector's (even) seed
+  WARM_SEEK_POS      = 100                      ' a position in sector 0, where the second reader seeks back to
   STALE_FILE_BYTES   = 64                       ' size of the file whose handle takes over a stale handle's slot
   STALE_SEEK_POS     = 10                       ' that handle's position, which the stale handle must not move
   COUNT_READ_POS     = 5                        ' the read handle's position in the transfer-count tests
@@ -138,6 +143,7 @@ renamedFile     BYTE    "MHGUARD2.TXT", 0     ' where a rename that should have 
 moveDir         BYTE    "MHDIR", 0            ' destination of the refused move
 moveDest        BYTE    "MHDIR/MHGUARD.TXT", 0 ' where a move that should have been refused puts guardFile
 rwFile          BYTE    "MHRW.BIN", 0         ' a reader and a writer on one file
+warmFile        BYTE    "MHWARM.BIN", 0       ' readers on a sector boundary while another handle rewrites the sector before it
 staleFile       BYTE    "MHSTALE.BIN", 0      ' the file whose handle takes over a stale handle's slot
 persistFile     BYTE    "MHPERS.TXT", 0       ' write, close, read back from the card
 syncFile        BYTE    "MHSYNC.TXT", 0       ' sync while open, read back from the card
@@ -373,6 +379,7 @@ PRI runTests() | status, freeAtStart, freeAtEnd, bFreeKnown
     testCacheCoherence()
     testOpenFileRefusals()
     testReaderAndWriter()
+    testReaderOnBoundary()
     testStaleHandles()
     ifnot testWritePersistence()
         return
@@ -1108,6 +1115,68 @@ PRI testReaderAndWriter() | seed, writer, baseWritten, syncStatus, growWritten, 
     utils.evaluateSubBool(utils.verifyBufferPattern(@readBuffer, RW_GROW_BYTES, seed + RW_BASE_BYTES), @"reader's new bytes", true)
     utils.evaluateSubValue(closeIfOpen(reader), @"close the reader", sd.SUCCESS)
     utils.evaluateSubValue(sd.closeFileHandle(writer), @"close the writer", sd.SUCCESS)
+    utils.showSubTestResults()
+
+PRI testReaderOnBoundary() | seed, bSeeded, reader, seekReader, firstRead, secondRead, writer, count
+' A reader that has read exactly up to a sector boundary holds the sector that ends there,
+' and its next read moves on to the sector after it. Another handle rewriting the sector the
+' reader holds must leave the reader where it is: its next read returns the following
+' sector's bytes, not the rewritten sector a second time. A second reader parked at the same
+' boundary then seeks back into the rewritten sector, and must read the new bytes there.
+'
+' @local seed - pattern seed of the file's first sector
+' @local bSeeded - TRUE when the two-sector file was written
+' @local reader - read handle that reads on from the boundary
+' @local seekReader - read handle that seeks back into the rewritten sector
+' @local firstRead - bytes reader read to reach the boundary
+' @local secondRead - bytes seekReader read to reach the boundary
+' @local writer - handle that rewrites the file's first sector
+' @local count - readHandle() count
+
+    utils.startTestGroup(@"Reader on a Sector Boundary")
+
+    seed := utils.perRunNonce() + $66
+    bSeeded := writePatternFile(@warmFile, WARM_FILE_BYTES, seed)
+    reader := sd.openFileRead(@warmFile)
+    seekReader := sd.openFileRead(@warmFile)
+    firstRead := readAndDiscard(reader, sd.SECTOR_SIZE)
+    secondRead := readAndDiscard(seekReader, sd.SECTOR_SIZE)
+    ifnot utils.requireSetup(bSeeded and reader >= 0 and seekReader >= 0 and firstRead == sd.SECTOR_SIZE and secondRead == sd.SECTOR_SIZE, @"SETUP: two readers that have read exactly the first sector of a two-sector file")
+        closeIfOpen(reader)
+        closeIfOpen(seekReader)
+        sd.deleteFile(@warmFile)
+        return
+
+    utils.startTest(@"After another handle rewrites the sector a reader has just finished, the reader reads the next sector")
+    utils.setCheckCountPerTest(7)
+    writer := sd.openFileWrite(@warmFile)
+    utils.evaluateSubBool(writer >= 0, @"openFileWrite opens the file", true)
+    utils.evaluateSubValue(sd.seekHandle(writer, 0), @"seek the writer to 0", sd.SUCCESS)
+    utils.fillBufferWithPattern(@ioBuffer, sd.SECTOR_SIZE, seed + WARM_NEW_SEED_OFFSET)
+    utils.evaluateSubValue(sd.writeHandle(writer, @ioBuffer, sd.SECTOR_SIZE), @"rewrite sector 0 with a new pattern", sd.SECTOR_SIZE)
+    utils.evaluateSubValue(sd.syncHandle(writer), @"sync the writer", sd.SUCCESS)
+    utils.evaluateSubValue(sd.tellHandle(reader), @"reader's position is still the boundary", sd.SECTOR_SIZE)
+    bytefill(@ioBuffer, 0, sd.SECTOR_SIZE)
+    utils.initGuard(@ioBuffer_guard)
+    count := sd.readHandle(reader, @ioBuffer, NEAR_LEN)
+    utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
+    utils.evaluateSubValue(count, @"bytes read from the boundary", NEAR_LEN)
+    utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, NEAR_LEN, seed + SEED_STEP), @"the bytes are sector 1's, not sector 0's again", true)
+    utils.showSubTestResults()
+
+    utils.startTest(@"A reader on the same boundary that seeks back into the rewritten sector reads its new bytes")
+    utils.setCheckCountPerTest(7)
+    utils.evaluateSubValue(sd.seekHandle(seekReader, WARM_SEEK_POS), @"seek back into sector 0", sd.SUCCESS)
+    bytefill(@ioBuffer, 0, sd.SECTOR_SIZE)
+    utils.initGuard(@ioBuffer_guard)
+    count := sd.readHandle(seekReader, @ioBuffer, NEAR_LEN)
+    utils.checkGuard(@ioBuffer_guard, @"ioBuffer guard")
+    utils.evaluateSubValue(count, @"bytes read after the seek", NEAR_LEN)
+    utils.evaluateSubBool(utils.verifyBufferPattern(@ioBuffer, NEAR_LEN, seed + WARM_NEW_SEED_OFFSET + WARM_SEEK_POS), @"the bytes are the rewritten ones", true)
+    utils.evaluateSubValue(closeIfOpen(writer), @"close the writer", sd.SUCCESS)
+    utils.evaluateSubValue(closeIfOpen(reader), @"close the reader", sd.SUCCESS)
+    utils.evaluateSubValue(closeIfOpen(seekReader), @"close the seeking reader", sd.SUCCESS)
+    utils.evaluateSubValue(sd.deleteFile(@warmFile), @"delete the file", sd.SUCCESS)
     utils.showSubTestResults()
 
 PRI testStaleHandles() | seed, bSeeded, staleHandle, staleClose, reissued, seekStatus
@@ -2443,6 +2512,7 @@ PRI cleanupTestFiles()
     sd.deleteFile(@renamedFile)
     sd.deleteFile(@moveDir)
     sd.deleteFile(@rwFile)
+    sd.deleteFile(@warmFile)
     sd.deleteFile(@staleFile)
     sd.deleteFile(@persistFile)
     sd.deleteFile(@syncFile)

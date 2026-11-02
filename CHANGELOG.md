@@ -80,6 +80,25 @@ behave alike, and high-speed mode can be left without stranding the card.
   `syncHandle()`, `sync()`, the background flush or `closeFileHandle()`. It still sees
   nothing the writer has not flushed, and its position never moves on its own.
 
+- **A reader that stopped on a 512-byte boundary no longer reads the same block twice.**
+  When a read handle had read exactly up to a multiple of 512 bytes, and another handle
+  then rewrote the 512 bytes just before that position, the reader's next read returned
+  those bytes again, as if they came after themselves, instead of the bytes that do. A
+  reader that stops at the end of what a writer has published, while the writer goes back
+  and rewrites, meets exactly this. A handle holding a block that another handle writes now
+  takes the new bytes and keeps its place, so its next read continues from where it was.
+
+- **fsck and audit now handle large files and large cards.** `SD_FAT32_fsck` and
+  `SD_FAT32_audit` printed file sizes of 2 GB and over as negative numbers, and would have
+  done the same for sector counts on a card of 1 TB or more. They also reported "Chain too
+  long" for the valid chain of a file near 4 GB on a card with small clusters (2 KB or
+  less), because a chain was capped at two million clusters; the cap is now the volume's own
+  cluster count, which no valid chain can exceed. The card and volume arithmetic, and the
+  MBR and VBR size checks, are now unsigned, so a volume of 1 TB or more is measured and
+  checked correctly. A file whose directory entry names a start cluster outside the volume
+  is now reported as an error, as a directory's already was, rather than passed over. The
+  string formatter gains a `%u` (unsigned decimal) conversion for these numbers.
+
 - **A negative count no longer reads as end of file.** `readHandle()` with a negative count
   returned 0, the value a read loop stops on at end of file, and `writeHandle()` returned 0
   as though nothing had been asked for. Both now return `E_INVALID_PARAM` (-94), transfer
@@ -305,9 +324,12 @@ behave alike, and high-speed mode can be left without stranding the card.
   now return -93, under its new name `E_WRONG_HANDLE_KIND`, and the handle stays open.
   `E_NOT_A_DIR_HANDLE` is kept as an alias with the same value, so existing code compiles
   unchanged. **If your program tests a directory method's result for `E_INVALID_HANDLE` to
-  catch a file handle, test for `E_WRONG_HANDLE_KIND` instead.** -91 now means only a value
-  that is not a live handle (never issued, closed or stale), and `writeHandle()` on a read
-  handle.
+  catch a file handle, test for `E_WRONG_HANDLE_KIND` instead.** `writeHandle()` on a
+  handle opened for reading is the wrong kind of handle too, and now returns -93 where it
+  returned -91; the read handle stays open, as before. **If your program tests a write's
+  result for `E_INVALID_HANDLE` to catch a read handle, test for `E_WRONG_HANDLE_KIND`
+  instead.** -91 now means exactly one thing: a value that is not a live handle (out of
+  range, never issued, closed or stale).
 
 - **`rename()` and `moveFile()` refuse a file that has an open handle.** They return
   `E_FILE_OPEN` (-47), as `deleteFile()` does, where they used to succeed. **A program that

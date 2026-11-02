@@ -531,9 +531,9 @@ was written.
 | Code | Constant | Meaning |
 |---|---|---|
 | -90 | `E_TOO_MANY_FILES` | All file handles in use |
-| -91 | `E_INVALID_HANDLE` | Not a handle the driver issued, or one that has been closed (even if its slot has since been reused). Also `writeHandle()` on a read handle |
+| -91 | `E_INVALID_HANDLE` | Not a live handle: out of range, never issued, or closed (even if its slot has since been reused) |
 | -92 | `E_FILE_ALREADY_OPEN` | File already open for writing (single-writer policy) |
-| -93 | `E_WRONG_HANDLE_KIND` | A live handle of the wrong kind for this operation, in either direction: a directory handle given to a file method, or a file handle given to a directory method. The handle stays open. `E_NOT_A_DIR_HANDLE` is the former name, kept as an alias |
+| -93 | `E_WRONG_HANDLE_KIND` | A live handle of the wrong kind for this operation: a directory handle given to a file method, a file handle given to a directory method, or `writeHandle()` on a handle opened for reading. The handle stays open. `E_NOT_A_DIR_HANDLE` is the former name, kept as an alias |
 | -94 | `E_INVALID_PARAM` | Parameter value out of range, including a negative `readHandle()` or `writeHandle()` count (nothing moves, and the position is unchanged) |
 | -95 | `E_ASYNC_BUSY` | An async operation is already in flight — from a second `start*()`, or from any blocking API call by the cog that owns it |
 | -96 | `E_NO_ASYNC_OP` | No async operation, or it belongs to another cog |

@@ -5,7 +5,7 @@
 ''   Author..... Stephen M Moraco
 ''   E-mail..... stephen@ironsheep.biz
 ''   Started.... 21 FEB 2026
-''   Updated.... 12 AUG 2026
+''   Updated.... 2 NOV 2026
 ''
 '' =========================================================================================
 
@@ -102,7 +102,10 @@ CON { FAT32 structure constants }
   ' loop, and the look-ahead runs on damaged filesystems by definition, so it must not be
   ' able to spin forever. Far above any real directory.
   MAX_DIR_CHAIN_HOPS  = 4096
-  MAX_CHAIN_LENGTH    = 2_000_000
+  ' A file's chain has no constant ceiling: a valid chain visits each of the volume's
+  ' clusters at most once, so the bound is the volume's own cluster count (totalClusters,
+  ' see fsckValidateChain). A round constant would call a long valid chain "too long" --
+  ' a file near 4 GB on clusters of 2 KB has a chain of about two million clusters.
 
   ' Audit fail tracking
   MAX_FAIL_NAMES    = 16
@@ -412,7 +415,8 @@ PRI runFsck(cardSectors)
         fifo.put(@"Read-only -- nothing on this card is changed.")
     else
         fifo.put(@"=== FAT32 Filesystem Check & Repair ===")
-    fifo.putFmt2(@"Card: %d sectors (%d MB)", cardSectors, cardSectors / 2048)
+    ' Unsigned: a card of 1 TB or more has 2^31 sectors or more, negative as a signed long
+    fifo.putFmt2(@"Card: %u sectors (%u MB)", cardSectors, cardSectors +/ 2048)
     fifo.put(@" ")
 
     ' Read filesystem geometry
@@ -517,23 +521,29 @@ PRI readGeometry() : bGeometryOk | numFats, rdStatus
                 fifo.put(@"  ERROR: Zero in critical VBR field")
             elseif numFats < 1 or numFats > 2
                 fifo.putFmt1(@"  ERROR: Invalid number of FATs: %d", numFats)
+            elseif totalSectors +<= reservedSectors + (numFats * sectorsPerFat)
+                ' No data region: the cluster count below would be computed from a
+                ' difference that wrapped, and every pass would walk a volume that is not there
+                fifo.put(@"  ERROR: VBR geometry leaves no data region (reserved + FAT sectors >= total sectors)")
             else
                 bGeometryOk := true
 
     if bGeometryOk
-        ' Compute derived values
+        ' Compute derived values. The sector count is unsigned (a volume of 1 TB or more has
+        ' 2^31 sectors or more, negative as a signed long), so the divide is +/. A FAT32
+        ' volume has fewer than 2^28 clusters, so the count it gives is positive either way.
         fat1Start := partitionStart + reservedSectors
         fat2Start := fat1Start + sectorsPerFat
         dataStart := fat1Start + (numFats * sectorsPerFat)
-        totalClusters := (totalSectors - reservedSectors - (numFats * sectorsPerFat)) / sectorsPerCluster
+        totalClusters := (totalSectors - reservedSectors - (numFats * sectorsPerFat)) +/ sectorsPerCluster
 
         fifo.put(@"  Geometry:")
-        fifo.putFmt1(@"    Partition start:  %d", partitionStart)
-        fifo.putFmt1(@"    Sectors/cluster:  %d", sectorsPerCluster)
-        fifo.putFmt1(@"    Sectors/FAT:      %d", sectorsPerFat)
-        fifo.putFmt1(@"    Total clusters:   %d", totalClusters)
-        fifo.putFmt1(@"    Root cluster:     %d", rootCluster)
-        fifo.putFmt1(@"    Data start:       %d", dataStart)
+        fifo.putFmt1(@"    Partition start:  %u", partitionStart)
+        fifo.putFmt1(@"    Sectors/cluster:  %u", sectorsPerCluster)
+        fifo.putFmt1(@"    Sectors/FAT:      %u", sectorsPerFat)
+        fifo.putFmt1(@"    Total clusters:   %u", totalClusters)
+        fifo.putFmt1(@"    Root cluster:     %u", rootCluster)
+        fifo.putFmt1(@"    Data start:       %u", dataStart)
         fifo.put(@" ")
 
 
@@ -559,7 +569,7 @@ PRI readOrFail(sector, pBuf) : bRead | rdStatus
 
     rdStatus := sd.readSectorRaw(sector, pBuf)
     if rdStatus < 0
-        fifo.putFmt2(@"  ERROR: Could not read sector %d (status %d) -- contents unknown", sector, rdStatus)
+        fifo.putFmt2(@"  ERROR: Could not read sector %u (status %d) -- contents unknown", sector, rdStatus)
 #ifdef SD_AUDIT_READ_DIAG
         reportReadDiag()
 #endif
@@ -605,7 +615,7 @@ PRI doRepairWrite(sector, pBuf) : bWritten | wrStatus
         return true                                                             '  MODE_AUDIT -- detection only, no writes
     wrStatus := sd.writeSectorRaw(sector, pBuf)
     if wrStatus < 0
-        fifo.putFmt2(@"  ERROR: repair write to sector %d FAILED (status %d) -- the card was NOT changed", sector, wrStatus)
+        fifo.putFmt2(@"  ERROR: repair write to sector %u FAILED (status %d) -- the card was NOT changed", sector, wrStatus)
         v_errorCount++
         return false
     return true
@@ -649,13 +659,15 @@ PRI auditMBR() | mbrField
     mbrField := buf[MBR_PART_TYPE_OFF]
     auditRunTest(@"Partition type FAT32 ($0B or $0C)", mbrField == sd.PART_TYPE_FAT32_LBA OR mbrField == sd.PART_TYPE_FAT32_LBA28)
 
+    ' Both LBA fields are unsigned: a partition of 1 TB or more has a size of 2^31 sectors or
+    ' more, negative as a signed long, so the tests are <> 0
     mbrField := LONG[@buf + MBR_PART_LBA_START]
-    auditRunTest(@"Partition start > 0", mbrField > 0)
-    fifo.putFmt1(@"    Partition start: sector %d", mbrField)
+    auditRunTest(@"Partition start > 0", mbrField <> 0)
+    fifo.putFmt1(@"    Partition start: sector %u", mbrField)
 
     mbrField := LONG[@buf + MBR_PART_LBA_SIZE]
-    auditRunTest(@"Partition size > 0", mbrField > 0)
-    fifo.putFmt1(@"    Partition size: %d sectors", mbrField)
+    auditRunTest(@"Partition size > 0", mbrField <> 0)
+    fifo.putFmt1(@"    Partition size: %u sectors", mbrField)
     fifo.put(@" ")
 
 
@@ -678,7 +690,7 @@ PRI auditVBR() | vbrField
 
     vbrField := buf[BPB_SEC_PER_CLUS]
     auditRunTest(@"Sectors/cluster power of 2", vbrField >= 1 AND vbrField <= 128 AND (vbrField & (vbrField - 1)) == 0)
-    fifo.putFmt1(@"    Sectors/cluster: %d", vbrField)
+    fifo.putFmt1(@"    Sectors/cluster: %u", vbrField)
 
     vbrField := WORD[@buf + BPB_RESERVED_SECS]
     auditRunTest(@"Reserved sectors = 32", vbrField == 32)
@@ -703,13 +715,14 @@ PRI auditVBR() | vbrField
     vbrField := LONG[@buf + BPB_HIDDEN_SECS]
     ' Informational BPB field -- macOS writes 0, others write the partition LBA; both OK
     auditRunTest(@"Hidden sectors valid (0 or partition start)", vbrField == partitionStart OR vbrField == 0)
-    fifo.putFmt1(@"    Hidden sectors: %d", vbrField)
+    fifo.putFmt1(@"    Hidden sectors: %u", vbrField)
 
-    auditRunTest(@"Total sectors 32-bit > 0", totalSectors > 0)
-    fifo.putFmt1(@"    Total sectors: %d", totalSectors)
+    ' Unsigned, as in auditMBR: a volume of 1 TB or more has 2^31 sectors or more
+    auditRunTest(@"Total sectors 32-bit > 0", totalSectors <> 0)
+    fifo.putFmt1(@"    Total sectors: %u", totalSectors)
 
-    auditRunTest(@"Sectors per FAT > 0", sectorsPerFat > 0)
-    fifo.putFmt1(@"    Sectors/FAT: %d", sectorsPerFat)
+    auditRunTest(@"Sectors per FAT > 0", sectorsPerFat <> 0)
+    fifo.putFmt1(@"    Sectors/FAT: %u", sectorsPerFat)
 
     vbrField := LONG[@buf + BPB_ROOT_CLUSTER]
     auditRunTest(@"Root cluster = 2", vbrField == sd.ROOT_CLUSTER)
@@ -864,7 +877,7 @@ PRI fsckPass2() | startRepairs
     ' Compute number of windows needed
     windowCount := (totalClusters + 2 + MAX_BITMAP_CLUSTERS - 1) / MAX_BITMAP_CLUSTERS
     if windowCount > 1
-        fifo.putFmt2(@"  Using %d bitmap windows for %d clusters", windowCount, totalClusters + 2)
+        fifo.putFmt2(@"  Using %d bitmap windows for %u clusters", windowCount, totalClusters + 2)
 
     repeat currentWindow from 0 to windowCount - 1
         ' Set up window boundaries
@@ -898,7 +911,7 @@ PRI fsckPass2() | startRepairs
 
     fifo.putFmt2(@"  Dirs: %d  Files: %d", v_dirCount, v_fileCount)
     if v_lostCount > 0
-        fifo.putFmt2(@"  %s: %d lost clusters", repairTag(), v_lostCount)
+        fifo.putFmt2(@"  %s: %u lost clusters", repairTag(), v_lostCount)
         v_repairCount += v_lostCount
     else
         fifo.put(@"  [OK] No lost clusters")
@@ -1004,24 +1017,30 @@ PRI fsckScanDir(dirCluster) | dirDone, sector, entSector, entIdx, pEntry, attr, 
                                 dirDone := true                                 '  buf no longer holds this directory -- do not keep walking it
                                 quit
                         elseif currentWindow == 0
-                            fifo.putFmt1(@"  ERROR: Bad dir start cluster %d", startClus)
+                            fifo.putFmt1(@"  ERROR: Bad dir start cluster %u", startClus)
                             v_errorCount++
                     elseif startClus <> 0
                         if currentWindow == 0
-                            fifo.putFmt1(@"  ERROR: Bad dir start cluster %d", startClus)
+                            fifo.putFmt1(@"  ERROR: Bad dir start cluster %u", startClus)
                             v_errorCount++
                 else
                     ' --- Regular file ---
+                    ' The start cluster is unsigned (two 16-bit halves), so the range test
+                    ' is too. One that is neither 0 nor a cluster of this volume names no
+                    ' chain fsck can walk, and is reported as the subdirectory branch
+                    ' reports it, rather than passed over.
                     if currentWindow == 0
                         v_fileCount++
-                    if startClus >= 2
-                        if startClus < (totalClusters + 2)
-                            fsckValidateChain(startClus, fSize, false)
                     if startClus == 0
                         if fSize <> 0                                   '  unsigned: a size of 2 GB or more is negative as a signed long
                             if currentWindow == 0
-                                fifo.putFmt1(@"  ERROR: File has size %d but no cluster", fSize)
+                                fifo.putFmt1(@"  ERROR: File has size %u but no cluster", fSize)
                                 v_errorCount++
+                    elseif startClus +>= 2 and startClus +< (totalClusters + 2)
+                        fsckValidateChain(startClus, fSize, false)
+                    elseif currentWindow == 0
+                        fifo.putFmt1(@"  ERROR: Bad file start cluster %u", startClus)
+                        v_errorCount++
 
         ' Advance to next cluster in directory chain
         if not dirDone
@@ -1030,18 +1049,18 @@ PRI fsckScanDir(dirCluster) | dirDone, sector, entSector, entIdx, pEntry, attr, 
                 quit
             if nextClus < 2
                 if currentWindow == 0
-                    fifo.putFmt1(@"  ERROR: Bad cluster in dir chain: %d", nextClus)
+                    fifo.putFmt1(@"  ERROR: Bad cluster in dir chain: %u", nextClus)
                     v_errorCount++
                 quit
             if nextClus >= (totalClusters + 2)
                 if currentWindow == 0
-                    fifo.putFmt1(@"  ERROR: Bad cluster in dir chain: %d", nextClus)
+                    fifo.putFmt1(@"  ERROR: Bad cluster in dir chain: %u", nextClus)
                     v_errorCount++
                 quit
             hops++
             if hops > MAX_DIR_CHAIN_HOPS                                        '  a cycle, or a chain no directory can have
                 if currentWindow == 0
-                    fifo.putFmt1(@"  ERROR: Dir chain longer than %d clusters (cycle?)", MAX_DIR_CHAIN_HOPS)
+                    fifo.putFmt1(@"  ERROR: Dir chain longer than %u clusters (cycle?)", MAX_DIR_CHAIN_HOPS)
                     v_errorCount++
                 quit
             dirCluster := nextClus
@@ -1070,7 +1089,7 @@ PRI fsckValidateChain(startClus, fSize, isDir) | clus, nextClus, chainLen, expec
         ' Check for cross-link (cluster already referenced by another chain)
         if testBit(clus)
             if currentWindow == 0
-                fifo.putFmt1(@"  ERROR: Cross-linked cluster %d", clus)
+                fifo.putFmt1(@"  ERROR: Cross-linked cluster %u", clus)
                 v_errorCount++
             quit
 
@@ -1078,10 +1097,13 @@ PRI fsckValidateChain(startClus, fSize, isDir) | clus, nextClus, chainLen, expec
         setBit(clus)
         chainLen++
 
-        ' Safety: detect infinite loops
-        if chainLen > MAX_CHAIN_LENGTH
+        ' Safety: detect infinite loops. A valid chain visits each of the volume's clusters
+        ' at most once, so a walk that has visited more than totalClusters is a cycle, never
+        ' a long file. The cross-link test above catches a cycle only inside the current
+        ' bitmap window; this catches the rest.
+        if chainLen +> totalClusters
             if currentWindow == 0
-                fifo.putFmt1(@"  ERROR: Chain too long from cluster %d", startClus)
+                fifo.putFmt1(@"  ERROR: Chain too long from cluster %u", startClus)
                 v_errorCount++
             quit
 
@@ -1113,13 +1135,13 @@ PRI fsckValidateChain(startClus, fSize, isDir) | clus, nextClus, chainLen, expec
             ' example writing a root-directory FAT entry from a sector whose own
             ' transcript line says "contents unknown". Report, do not repair.
             if fatBufUnknown
-                fifo.putFmt2(@"  ERROR: chain at cluster %d cannot be judged -- its FAT sector was unreadable (next ref %d is substituted, not read)", clus, nextClus)
+                fifo.putFmt2(@"  ERROR: chain at cluster %u cannot be judged -- its FAT sector was unreadable (next ref %u is substituted, not read)", clus, nextClus)
                 v_errorCount++
                 quit
             if currentWindow == 0
                 writeFAT(clus, sd.FAT32_EOC_MARK)
-                fifo.putFmt3(@"  %s: chain unterminated at cluster %d -- next ref %d is a free/reserved entry", repairTag(), clus, nextClus)
-                fifo.putFmt3(@"      in: %s  start=%d  dirSize=%d", @entryName, startClus, fSize)
+                fifo.putFmt3(@"  %s: chain unterminated at cluster %u -- next ref %u is a free/reserved entry", repairTag(), clus, nextClus)
+                fifo.putFmt3(@"      in: %s  start=%u  dirSize=%u", @entryName, startClus, fSize)
                 v_repairCount++
             quit
 
@@ -1127,8 +1149,8 @@ PRI fsckValidateChain(startClus, fSize, isDir) | clus, nextClus, chainLen, expec
             if nextClus <> FAT_BAD
                 if currentWindow == 0
                     writeFAT(clus, sd.FAT32_EOC_MARK)
-                    fifo.putFmt3(@"  %s: chain leaves the volume at cluster %d -- next ref %d is past the last cluster", repairTag(), clus, nextClus)
-                    fifo.putFmt3(@"      in: %s  start=%d  dirSize=%d", @entryName, startClus, fSize)
+                    fifo.putFmt3(@"  %s: chain leaves the volume at cluster %u -- next ref %u is past the last cluster", repairTag(), clus, nextClus)
+                    fifo.putFmt3(@"      in: %s  start=%u  dirSize=%u", @entryName, startClus, fSize)
                     v_repairCount++
                 quit
 
@@ -1157,7 +1179,7 @@ PRI fsckValidateChain(startClus, fSize, isDir) | clus, nextClus, chainLen, expec
             if fSize <> 0
                 expectedLen := (fSize - 1) +/ (sectorsPerCluster * sd.SECTOR_SIZE) + 1
                 if chainLen <> expectedLen
-                    fifo.putFmt2(@"  WARNING: Chain %d clusters, expected %d", chainLen, expectedLen)
+                    fifo.putFmt2(@"  WARNING: Chain %u clusters, expected %u", chainLen, expectedLen)
                     v_warningCount++
 
 
@@ -1267,7 +1289,7 @@ PRI fsckPass4() | fatSector, entIdx, clus, fatVal, freeCount, syncCount, mismatc
 ' the else branch and prints "[OK] FAT1 and FAT2 in sync", so an aborted scan and a completed
 ' clean scan would produce the identical line. The free count would be printed from a partial
 ' tally, indistinguishable from a genuinely full volume -- and then WRITTEN into both FSInfo
-' copies while calling itself "actually %d". On a card with a localized read failure and
+' copies while calling itself "actually %u". On a card with a localized read failure and
 ' working writes, that overwrites correct metadata with a count derived from a FAT never
 ' finished. So scanComplete gates all three: never repair from a failed read.
 
@@ -1317,7 +1339,7 @@ PRI fsckPass4() | fatSector, entIdx, clus, fatVal, freeCount, syncCount, mismatc
     ' repairs and are reported either way. What an aborted scan cannot support is the [OK]:
     ' nothing was compared past the failure, and "no mismatch seen" is not "no mismatch".
     if syncCount > 0
-        fifo.putFmt2(@"  %s: %d FAT sectors out of sync with the backup", repairTag(), syncCount)
+        fifo.putFmt2(@"  %s: %u FAT sectors out of sync with the backup", repairTag(), syncCount)
         v_repairCount += syncCount
     elseif scanComplete
         fifo.put(@"  [OK] FAT1 and FAT2 in sync")
@@ -1331,14 +1353,14 @@ PRI fsckPass4() | fatSector, entIdx, clus, fatVal, freeCount, syncCount, mismatc
         fifo.put(@" ")
         return
 
-    fifo.putFmt1(@"  Free clusters: %d", freeCount)
+    fifo.putFmt1(@"  Free clusters: %u", freeCount)
 
     ' Update FSInfo free cluster count
     if not readOrFail(partitionStart + 1, @buf)
         return
 
     if LONG[@buf + FSINFO_FREE_COUNT_OFFSET] <> freeCount
-        fifo.putFmt3(@"  %s: FSInfo free count wrong (says %d, actually %d)", repairTag(), LONG[@buf + FSINFO_FREE_COUNT_OFFSET], freeCount)
+        fifo.putFmt3(@"  %s: FSInfo free count wrong (says %u, actually %u)", repairTag(), LONG[@buf + FSINFO_FREE_COUNT_OFFSET], freeCount)
         LONG[@buf + FSINFO_FREE_COUNT_OFFSET] := freeCount
         ' One repair, two copies, counted once. The primary's return used to be discarded
         ' while only the backup's was checked, so a primary-only success scored zero repairs.
@@ -1429,7 +1451,10 @@ PRI flushFAT()
 ' Write cached FAT sector to disk (both FAT1 and FAT2) if dirty.
 
     if fatBufDirty
-        if fatBufSector >= 0
+        ' -1 is the "nothing cached" sentinel, and it is tested for itself rather than as
+        ' "< 0": a sector number is unsigned, and a signed test would drop the repair of any
+        ' FAT sector at 2^31 or above without a word.
+        if fatBufSector <> -1
             doRepairWrite(fatBufSector, @fatBuf)
             doRepairWrite(fatBufSector - fat1Start + fat2Start, @fatBuf)
             fatBufDirty := false

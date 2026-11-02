@@ -1000,7 +1000,7 @@ Focused testing of error conditions and edge cases:
 - `changeDirectory()` to non-existent directory returns false
 - Handle slot reuse after close
 - Same file open for write AND read simultaneously
-- `writeHandle()` on read-only handle returns E_INVALID_HANDLE
+- `writeHandle()` on read-only handle returns E_WRONG_HANDLE_KIND
 - `tellHandle()`, `fileSizeHandle()`, `eofHandle()`, `syncHandle()` on dir handle return E_NOT_A_DIR_HANDLE
 
 #### SD_RT_error_injection_tests.spin2

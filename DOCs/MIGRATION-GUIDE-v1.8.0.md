@@ -172,8 +172,10 @@ and the failure is what `unmount()` returns.
 `E_NOT_A_DIR_HANDLE` (-93), but `readDirectoryHandle()` and `closeDirectoryHandle()` given a
 file handle returned `E_INVALID_HANDLE` (-91). In v1.8.0 both directions return -93, renamed
 `E_WRONG_HANDLE_KIND`, and the handle stays open. `E_NOT_A_DIR_HANDLE` is kept as an alias
-with the same value. -91 now means a value that is not a live handle (never issued, closed or
-stale), and `writeHandle()` on a read handle.
+with the same value. `writeHandle()` on a handle opened for reading is the wrong kind of
+handle too: it returned -91 in v1.7.x and returns -93 in v1.8.0, and the read handle stays
+open, as before. -91 now means exactly one thing: a value that is not a live handle (out of
+range, never issued, closed or stale).
 
 ```spin2
 ' Before -- a file handle given to a directory method
@@ -182,6 +184,14 @@ if sd.closeDirectoryHandle(h) == sd.E_INVALID_HANDLE
 
 ' After
 if sd.closeDirectoryHandle(h) == sd.E_WRONG_HANDLE_KIND
+    ...
+
+' Before -- a write on a read handle
+if sd.writeHandle(h, @buf, n) == sd.E_INVALID_HANDLE
+    ...
+
+' After
+if sd.writeHandle(h, @buf, n) == sd.E_WRONG_HANDLE_KIND
     ...
 ```
 
@@ -201,6 +211,8 @@ In v1.8.0 they return `E_INVALID_PARAM`, transfer nothing and leave the position
 - Code that tests a directory method's result for `E_INVALID_HANDLE` to catch a file
   handle: test for `E_WRONG_HANDLE_KIND`. Code using the name `E_NOT_A_DIR_HANDLE` needs no
   change.
+- Code that tests `writeHandle()`'s result for `E_INVALID_HANDLE` to catch a read handle:
+  test for `E_WRONG_HANDLE_KIND`.
 - Code that renames or moves a file it has open: close the handle first, then rename or
   move, then reopen if needed.
 - Code that passes a count computed by subtraction (`last - first`) can now get -94 where
@@ -224,8 +236,8 @@ In v1.8.0 they return `E_INVALID_PARAM`, transfer nothing and leave the position
    slot, until it is closed again or the card is unmounted. And no handle survives an
    `unmount()`.
 6. A test for `E_INVALID_HANDLE` after `readDirectoryHandle()` or `closeDirectoryHandle()`
-   on a file handle: that is now `E_WRONG_HANDLE_KIND` (-93). `E_NOT_A_DIR_HANDLE` still
-   compiles, as an alias.
+   on a file handle, or after `writeHandle()` on a read handle: that is now
+   `E_WRONG_HANDLE_KIND` (-93). `E_NOT_A_DIR_HANDLE` still compiles, as an alias.
 7. `rename()` or `moveFile()` on a file that is still open: now refused with `E_FILE_OPEN`.
    Close the handle first.
 8. A negative count to `readHandle()` or `writeHandle()`: now `E_INVALID_PARAM`, not 0.

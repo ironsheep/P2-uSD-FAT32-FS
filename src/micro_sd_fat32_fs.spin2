@@ -533,9 +533,9 @@ CON ' error codes
 
   ' Multi-File Handle Error Codes
   E_TOO_MANY_FILES         = -90                                              ' All file handles are in use
-  E_INVALID_HANDLE         = -91                                              ' Not a live handle: never issued, out of range, closed, or stale. Also a write on a handle opened for reading
+  E_INVALID_HANDLE         = -91                                              ' Not a live handle: never issued, out of range, closed, or stale
   E_FILE_ALREADY_OPEN      = -92                                              ' File is already open for writing (single-writer policy)
-  E_WRONG_HANDLE_KIND      = -93                                              ' A live handle of the wrong kind for this operation, in either direction: a directory handle given to a file method, or a file handle given to a directory method
+  E_WRONG_HANDLE_KIND      = -93                                              ' A live handle of the wrong kind for this operation: a directory handle given to a file method, a file handle given to a directory method, or a write on a handle opened for reading
   E_NOT_A_DIR_HANDLE       = E_WRONG_HANDLE_KIND                              ' Former name of E_WRONG_HANDLE_KIND, kept so existing code compiles; same value, same meaning
   E_INVALID_PARAM          = -94                                              ' Parameter value out of valid range (for example a negative transfer count)
 
@@ -2301,6 +2301,10 @@ PUB writeHandle(handle, p_buffer, count) : bytes_written
 '' A count of 0 returns 0. A NEGATIVE COUNT returns E_INVALID_PARAM, writes nothing and
 '' leaves the position and the size unchanged; a later closeFileHandle() does not report it.
 ''
+'' A handle opened for reading, or a directory handle, returns E_WRONG_HANDLE_KIND: it is a
+'' live handle of the wrong kind, and it stays open. A value that is not a live handle --
+'' out of range, closed or stale -- returns E_INVALID_HANDLE. Neither writes anything.
+''
 '' @param handle - Valid write handle
 '' @param p_buffer - Pointer to source data buffer
 '' @param count - Number of bytes to write, 0 or more
@@ -2588,6 +2592,9 @@ PUB rename(old_name, new_name) : status
 PUB moveFile(name_ptr, dest_folder) : status
 '' Move file to another directory (multi-cog safe).
 ''
+'' FILES ONLY. A directory is never moved: a name_ptr that names a directory returns
+'' E_FILE_NOT_FOUND, and the directory is left where it is.
+''
 '' A file any handle has open, for reading or writing, is refused with E_FILE_OPEN (-47),
 '' as deleteFile() refuses it, and is left where it is. Close the handle first.
 ''
@@ -2832,8 +2839,10 @@ PUB startWriteHandle(handle, p_buffer, count) : status
 '' including the prompt-busy and in-flight blocking-API rules. The operation belongs
 '' to the cog that started it; only that cog may collect or cancel it. A closed, stale
 '' or unissued handle is refused by the worker, as for startReadHandle(): getResult()
-'' returns E_INVALID_HANDLE and nothing is written. A negative count is refused there too:
-'' getResult() returns E_INVALID_PARAM, as writeHandle() would, and nothing is written.
+'' returns E_INVALID_HANDLE and nothing is written. A read handle or a directory handle gives
+'' E_WRONG_HANDLE_KIND at getResult(), as writeHandle() would. A negative count is refused
+'' there too: getResult() returns E_INVALID_PARAM, as writeHandle() would, and nothing is
+'' written.
 ''
 '' @param handle - Valid write handle
 '' @param p_buffer - Pointer to source data
@@ -7983,8 +7992,9 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
 ' every other stopping point uses. With the position already at the cap it returns
 ' E_FILE_TOO_LARGE with nothing accepted. Sizes and positions are unsigned throughout.
 '
-' THREE REFUSALS COME FIRST: a directory handle (E_WRONG_HANDLE_KIND), a handle opened for
-' reading (E_INVALID_HANDLE) and a negative count (E_INVALID_PARAM). Each returns its code
+' THREE REFUSALS COME FIRST: a directory handle and a handle opened for reading (both
+' E_WRONG_HANDLE_KIND: a live handle of the wrong kind) and a negative count
+' (E_INVALID_PARAM). Each returns its code
 ' with nothing accepted and the handle unchanged, and none sets the first-error latch (see
 ' setHandleRefusal()). A count of 0 returns 0.
 '
@@ -8006,8 +8016,8 @@ PRI do_write_h(handle, p_buffer, count) : bytes_written | p_hbuf, offset, to_wri
   elseif NOT (h_flags[handle] & HF_WRITE)
     ' Verify handle is open for writing
     DEBUG[CH_FILE]("  [do_write_h] Handle not open for write")
-    bytes_written := E_INVALID_HANDLE
-    setHandleRefusal(handle, E_INVALID_HANDLE)
+    bytes_written := E_WRONG_HANDLE_KIND
+    setHandleRefusal(handle, E_WRONG_HANDLE_KIND)
   elseif count < 0
     ' A caller error, not "write nothing": refused, with the position and size unchanged
     DEBUG[CH_FILE]("  [do_write_h] Negative count refused: ", sdec_(count))
@@ -8364,7 +8374,7 @@ PRI flushHandleBuffer(handle) : status | p_buf, wr_status
 ' Shared by EVERY path that evicts or invalidates a handle buffer, including
 ' all three do_write_h flush points (inline copies were collapsed into one:
 ' one copy owns the HF_DIRTY discipline,
-' and invalidateCacheRange()'s dirty-handle exemption depends on this exact
+' and refreshHandleBuffers()'s dirty-handle exemption depends on this exact
 ' ordering -- writeSector is called while HF_DIRTY is still set).
 '
 ' @param handle - Slot of an open file handle
@@ -8464,8 +8474,9 @@ PRI publishToReaders(handle) | idx
 ' Give every read handle on the writer's file the size the writer has just published.
 '
 ' "WHAT HAS BEEN PUBLISHED IS VISIBLE, AND NOTHING UNPUBLISHED IS" -- the rule the data
-' already follows. A reader's bytes come from the card: writeSector() drops every clean
-' handle buffer holding a sector it writes, so a reader re-reads what the writer flushed.
+' already follows. A reader's bytes are the card's: once writeSector() has written a
+' sector, every clean handle buffer holding it holds the bytes written (see
+' refreshHandleBuffers()), so a reader serves what the writer flushed.
 ' Its size came only from the directory entry at open, so a reader never saw the file grow.
 ' do_sync_h calls this only after the entry carrying the new size has landed, so a reader
 ' sees exactly the size on the card: never a size whose bytes have not reached it.
@@ -12859,24 +12870,18 @@ PRI readSectors(start_sector, count, p_buffer) : sectors_read | _sck, _miso, p_b
               last_cmd18_fail := 4                                              ' Path 4: CMD13 fail
             DEBUG[CH_SECTOR]("  [readSectors] CMD13 FAILED, count stands at ", udec_(sectors_read))
 
-PRI invalidateCacheRange(first_sector, last_sector) | idx
-' Cross-tier cache coherence for a written or erased LBA range: clear every
-' dir/FAT/data tag inside [first_sector, last_sector], and every CLEAN
-' per-handle buffer tag in the range.
+PRI invalidateCacheRange(first_sector, last_sector)
+' Shared-cache coherence for a written or erased LBA range: clear every dir/FAT/data tag
+' inside [first_sector, last_sector]. Called before the transfer, so a failed or partial
+' write can never leave a shared cache claiming to describe a sector in the range.
 '
-' DIRTY handle buffers are deliberately EXEMPT. Every handle-flush path copies
-' the handle buffer into buf and calls writeSector() while HF_DIRTY is still
-' set (the flag clears only after the call returns), so the exemption is what
-' stops a handle's own flush from discarding the very buffer it is flushing.
-' For any OTHER dirty overlap the handle's pending flush is the newest copy of
-' that sector and wins -- last-writer semantics; single-writer policy makes a
-' second dirty holder of the same sector impossible, and invalidating a dirty
-' tag would orphan the user's unflushed bytes and hand the later sync a -1
-' sector to write.
+' The per-handle buffers are not touched here. A handle's tag carries more than "this
+' buffer holds the sector": at a non-zero multiple of 512 it also says which sector
+' h_sector names (see do_seek_h), so clearing it would change the handle's place in the
+' file. They are kept coherent after the transfer instead -- see refreshHandleBuffers().
 '
 ' @param first_sector - First LBA of the invalidated range
 ' @param last_sector - Last LBA of the invalidated range (== first_sector for one sector)
-' @local idx - Handle index
 
   if dir_sec_in_buf >= first_sector AND dir_sec_in_buf <= last_sector
     dir_sec_in_buf := -1
@@ -12884,9 +12889,50 @@ PRI invalidateCacheRange(first_sector, last_sector) | idx
     fat_sec_in_buf := -1
   if sec_in_buf >= first_sector AND sec_in_buf <= last_sector
     sec_in_buf := -1
+
+PRI refreshHandleBuffers(first_sector, last_sector, p_source) | idx, tag
+' Per-handle cache coherence for a written or erased LBA range, run once the transfer is
+' over. Every CLEAN handle buffer tagged with a sector inside [first_sector, last_sector]
+' is given the bytes that sector now holds, from p_source, and keeps its tag.
+'
+' *** WHY A REFRESH AND NOT AN INVALIDATION. *** A clean handle at a non-zero multiple of
+' 512 whose buffer is tagged with h_sector holds the sector ENDING at its position, and
+' its next read or write first advances past it. Untagged at the same position, h_sector
+' would mean the sector STARTING there (do_seek_h's header gives both meanings). Clearing
+' the tag of such a handle turns one meaning into the other while h_sector stays put, and
+' the next read serves the sector it has just finished a second time, as if it came after
+' itself. A refresh keeps the tag and its meaning, and the buffer matches the card, so a
+' later seek back into the sector that keeps the buffer serves the bytes the card holds.
+'
+' p_source == 0 means the bytes on the card are not known -- a write that failed, a block
+' outside the count a multi-block write reports as programmed, or an erase. Those tags are
+' dropped, and the next access reads the card.
+'
+' DIRTY handle buffers are deliberately EXEMPT. Every handle-flush path copies
+' the handle buffer into buf and calls writeSector() while HF_DIRTY is still
+' set (the flag clears only after the call returns), so the exemption is what
+' stops a handle's own flush from touching the very buffer it is flushing.
+' For any OTHER dirty overlap the handle's pending flush is the newest copy of
+' that sector and wins -- last-writer semantics; single-writer policy makes a
+' second dirty holder of the same sector impossible, and dropping a dirty
+' tag would orphan the user's unflushed bytes and hand the later sync a -1
+' sector to write.
+'
+' @param first_sector - First LBA of the range
+' @param last_sector - Last LBA of the range (== first_sector for one sector; below
+'                      first_sector for an empty range, which touches nothing)
+' @param p_source - Hub address of first_sector's 512 bytes, the rest following in order;
+'                   0 when the sectors' contents are not known
+' @local idx - Handle index
+' @local tag - The sector the handle's buffer is tagged with
+
   repeat idx from 0 TO MAX_OPEN_FILES - 1
-    if h_buf_sector[idx] >= first_sector AND h_buf_sector[idx] <= last_sector AND NOT (h_flags[idx] & HF_DIRTY)
-      h_buf_sector[idx] := -1
+    tag := h_buf_sector[idx]
+    if tag >= first_sector AND tag <= last_sector AND NOT (h_flags[idx] & HF_DIRTY)
+      if p_source
+        bytemove(getHandleBuffer(idx), p_source + ((tag - first_sector) << SECTOR_SHIFT), SECTOR_SIZE)
+      else
+        h_buf_sector[idx] := -1
 
 PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, clk_count, xfrq, tx_pad, xfi_wait, xfi_late, resp, p_cache, inject_fail, post_status, attempt, busy_status
 ' Write buffer into a sector using P2 streamer - hardware DMA for bulk 512-byte transfer.
@@ -12988,12 +13034,11 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
   ' Invalidate cache for this buffer type after write
   LONG[p_cache] := -1
 
-  ' Cross-tier cache coherence: any other cache holding this sector -- the two
-  ' other DAT tiers AND any clean per-handle buffer -- is stale the moment this
-  ' write lands. (A sweep of only the three DAT tags would leave a handle holding
-  ' the sector serving pre-write bytes.) Runs before the transfer
-  ' so a failed/partial write can never leave a cache claiming to describe the
-  ' sector; see invalidateCacheRange for the dirty-handle exemption that
+  ' Cross-tier cache coherence: the two other DAT tiers holding this sector are stale
+  ' the moment this write lands. Dropped before the transfer, so a failed/partial write
+  ' can never leave one claiming to describe the sector. The per-handle buffers are
+  ' brought up to date at the end of the method, once the outcome is known -- see
+  ' refreshHandleBuffers(), which also explains the dirty-handle exemption that
   ' protects the flush-own-buffer path.
   invalidateCacheRange(sector, sector)
 
@@ -13006,8 +13051,10 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
 #ifdef SD_INCLUDE_TEST_HOOKS
   ' TEST HOOK: targeted write failure. Reported here, after cache invalidation
   ' and before CMD24, so the driver-visible outcome matches a card that rejected
-  ' the data block on EVERY attempt: nothing committed, every cache holding this
-  ' sector already invalidated above, E_WRITE_REJECTED returned with write-diagnostic
+  ' the data block on EVERY attempt: nothing committed, every shared cache holding
+  ' this sector already invalidated above and every clean handle buffer holding it
+  ' dropped below, as a failed write drops them at the end of the method,
+  ' E_WRITE_REJECTED returned with write-diagnostic
   ' code 3. It sits OUTSIDE the CRC retry loop below on purpose -- it models the
   ' rejection the retry could not recover, which is what a filesystem caller sees.
   ' Short-circuiting rather than corrupting the CRC makes the failure independent
@@ -13026,6 +13073,7 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
     diag_write_dresp := DATA_CRC_ERROR
     diag_write_result := 3                                                      '  3 = CRC reject, same as a genuine rejection
 #endif
+    refreshHandleBuffers(sector, sector, 0)                                     '  as the failure arm at the end of the method
     return E_WRITE_REJECTED
 #endif
 
@@ -13530,6 +13578,14 @@ PRI writeSector(sector, buf_type) : status | _sck, _mosi, p_buf, stream_mode, cl
     if checkCardStatus(@"writeSector") < 0
       status := E_IO_ERROR
 
+  ' Per-handle coherence, now that the outcome is known. On success the sector holds
+  ' p_buf's bytes, and every clean handle buffer tagged with it is given them; on any
+  ' failure what the card holds is not known, and those tags are dropped.
+  if status == SUCCESS
+    refreshHandleBuffers(sector, sector, p_buf)
+  else
+    refreshHandleBuffers(sector, sector, 0)
+
 PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi, p_buf, stream_mode, clk_count, xfrq, tx_pad, xfi_wait, xfi_late, resp, failure_path, failure_msg_ptr, postloop_msg_ptr
 ' Write multiple consecutive sectors using CMD25 (WRITE_MULTIPLE_BLOCK).
 ' More efficient than individual writeSector() calls because:
@@ -13628,11 +13684,12 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
     return 0                                                                    ' nothing transferred, so zero is the true count
 
   if count > 0
-    ' Every cache tag inside the written range -- all three DAT tiers and any
-    ' clean per-handle buffer -- is stale once blocks start landing. Invalidated
-    ' up front (conservatively covering the FULL range even if a per-block
-    ' failure stops the burst early) so no failure path can leave a cache
-    ' describing pre-write bytes.
+    ' Every shared cache tag inside the written range -- all three DAT tiers -- is
+    ' stale once blocks start landing. Invalidated up front (conservatively covering
+    ' the FULL range even if a per-block failure stops the burst early) so no failure
+    ' path can leave a cache describing pre-write bytes. The per-handle buffers are
+    ' brought up to date after the transfer, from the count it reports -- see the end
+    ' of the method.
     invalidateCacheRange(start_sector, start_sector + count - 1)
 
     ' Setup variables for streamer
@@ -13922,6 +13979,15 @@ PRI writeSectors(start_sector, count, p_buffer) : sectors_written | _sck, _mosi,
       ' needs to know before it retries or recovers the range.
 
   last_cmd25_written := sectors_written                                         ' The truth, published -- debug reports it below rather than owning it
+
+  ' Per-handle coherence, from that count (see refreshHandleBuffers()). The blocks it
+  ' counts hold the caller's bytes, sector N at p_buffer + (N - start_sector) * 512, and
+  ' every clean handle buffer tagged with one of them is given its bytes. What the card
+  ' holds in the rest of the range is not known -- the block in flight when the transfer
+  ' stopped is never counted -- so those tags are dropped. Either range may be empty.
+  if count > 0
+    refreshHandleBuffers(start_sector, start_sector + sectors_written - 1, p_buffer)
+    refreshHandleBuffers(start_sector + sectors_written, start_sector + count - 1, 0)
 
   ' Consolidated debug emit: one record for per-block/CMD25 failure family,
   ' one for post-loop ($FD/CMD13) failure family. Silent on full success.
@@ -15811,8 +15877,11 @@ PRI do_erase_block(start_sector) : status | resp, end_sector, timeout, failed_cm
   failed_msg_ptr := 0
 
   ' An erase rewrites on-card contents exactly as a write does: every cache tag
-  ' inside the erased range (all tiers + clean handle buffers) is stale.
+  ' inside the erased range (all tiers + clean handle buffers) is stale. What an
+  ' erased sector reads back as is the card's choice, so the handle tags are dropped
+  ' rather than refreshed.
   invalidateCacheRange(start_sector, end_sector)
+  refreshHandleBuffers(start_sector, end_sector, 0)
 
 ' CMD32: ERASE_WR_BLK_START_ADDR
 
