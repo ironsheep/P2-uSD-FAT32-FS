@@ -110,6 +110,29 @@ CON
   MW_REPORTS         = 2
   MW_DIFFS           = 4
   MW_CRC_POLY        = $EDB8_8320
+
+  ' *** THE COG-0 WITNESS (same build flag). *** A cog that is in no suite's DEBUG_COGS, so it
+  ' takes no debug interrupt and never touches the debugger's LOCK[15]. Cog 0 counts its polls
+  ' in obsBeat. When that count has not moved for WITNESS_FREEZE_MS while cog 0 is still
+  ' running, the witness records what can be read from outside -- the state of LOCK[15], the
+  ' debug TX pin's busy flag and level (WITNESS_SAMPLES readings, WITNESS_SAMPLE_MS apart),
+  ' 1 KB of cog 0's stack, the debugger's register save buffer and cog 0's registers
+  ' $000..$00F -- and then stops cog 0, which frees LOCK[15] so the suite cog can print it.
+  ' The addresses are fixed by the debugger: SAVE_BUF holds registers $010..$1F7 of the cog
+  ' inside its debug interrupt, COG0_REGBUF holds registers $000..$00F of cog 0.
+  COG_WITNESS        = 6
+  WITNESS_FREEZE_MS  = 1_000
+  WITNESS_SAMPLES    = 20
+  WITNESS_SAMPLE_MS  = 50
+  WITNESS_PIN        = 62            ' the debug TX pin
+  WITNESS_LOCK       = 15            ' the debugger's lock
+  WITNESS_STACK_LONGS = 64
+  WITNESS_FRAME_BACK = 256           ' the stack copy starts this far below the observer's frame
+  WITNESS_FRAME_BYTES = 1024
+  SAVE_BUF           = $FEA00
+  SAVE_BYTES         = 1_952         ' registers $010..$1F7, 488 longs
+  COG0_REGBUF        = $FFF80
+  COG0_REG_BYTES     = 64            ' registers $000..$00F, 16 longs
 #endif
 
 OBJ ' suite-cog stack measurement
@@ -199,6 +222,40 @@ DAT { memory watch -- written and read by cog 0 only }
   mwSkipLo          LONG    0                  ' First skipped block (the watch's own state)
   mwSkipHi          LONG    0                  ' First block after the skipped ones
   mwChanged         LONG    0                  ' Blocks reported at least once
+
+' The witness state lies here, between the CRC table and the copy, so the watch skips it too.
+' Cog 0 writes obsBeat, mwSerial, mwLast and witnessArmed; the witness cog writes everything
+' else in this group; the suite cog writes witnessSaid. Read the group as follows:
+'   obsBeat       cog 0's poll counter; it also moves just before each MEM WATCH record
+'   mwSerial      the number printed after "#" on each MEM WATCH record
+'   mwLast        the six values of the record cog 0 was building: t, address, old, new, block, report
+'   cog0Frame     an address in cog 0's stack frame; the stack copy starts WITNESS_FRAME_BACK below it
+'   witnessArmed  1 while cog 0 is polling; cleared when its poll loop ends, so the witness
+'                 never mistakes the end of the observation for a freeze
+'   witnessDone   1 once the capture is complete and cog 0 has been stopped
+'   witnessSaid   1 once the suite cog has printed the record
+'   witnessLock   LOCKCHK(WITNESS_LOCK): bit 31 = captured, bits 3:0 = owning cog
+'   witnessBeat   obsBeat at the freeze;  witnessFrozenMs  how long it had been frozen
+'   witnessBusy   P62 smart-pin busy flag, one reading per sample (1 = still shifting a byte)
+'   witnessIn     P62 level, one reading per sample
+'   witnessDump   1 KB of cog 0's stack;  witnessSave  the debugger's register save buffer;
+'   witnessRegs   cog 0's registers $000..$00F
+  obsBeat           LONG    0
+  mwSerial          LONG    0
+  mwLast            LONG    0[6]
+  cog0Frame         LONG    0
+  witnessArmed      LONG    0
+  witnessDone       LONG    0
+  witnessSaid       LONG    0
+  witnessLock       LONG    0
+  witnessBeat       LONG    0
+  witnessFrozenMs   LONG    0
+  witnessBusy       LONG    0[WITNESS_SAMPLES]
+  witnessIn         LONG    0[WITNESS_SAMPLES]
+  witnessStack      LONG    0[WITNESS_STACK_LONGS]
+  witnessDump       BYTE    0[WITNESS_FRAME_BYTES]
+  witnessSave       BYTE    0[SAVE_BYTES]
+  witnessRegs       BYTE    0[COG0_REG_BYTES]
   mwCopy            BYTE    0[MW_COPY_BYTES]
 #endif
 
@@ -269,6 +326,9 @@ PUB startTest(pTestDescription)
     '  now show new test info
     debug(" ")  ' blank line
     debug("* Test #", udec_(numberTests), ": ", zstr_(pTestDescription))
+#ifdef RT_MEM_WATCH
+    reportWitness()
+#endif
 
 PUB showSubTestResults() | passScaled, failScaled, total, executed
 '' Display accumulated sub-test results and reset counters
@@ -1170,6 +1230,10 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorker
   stackCrc := getcrc(pStack, MOVE_CRC_POLY, nStackLongs * 4)
 #ifdef RT_MEM_WATCH
   memWatchBaseline(@pWhen)
+  cog0Frame := @pWhen
+  witnessArmed := 1
+  if cogFreeForLaunch(COG_WITNESS, @"cog-0 witness")
+    cogspin(COG_WITNESS, witness(), @witnessStack)
 #endif
 
   ' A reading BEFORE the first tick. Without it the earliest sample is PROGRESS_MS in,
@@ -1181,6 +1245,9 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorker
     seenMs := 0
 
   repeat
+#ifdef RT_MEM_WATCH
+    obsBeat++
+#endif
     waitms(POLL_MS)
     elapsed := getms() - started
 #ifdef RT_MEM_WATCH
@@ -1225,6 +1292,9 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorker
         bWiped := true
   while LONG[pDoneFlag] == 0 AND elapsed < timeoutMs AND NOT bOverflow AND NOT bWiped
 
+#ifdef RT_MEM_WATCH
+  witnessArmed := 0
+#endif
   peak := stk.getStackDepth(pStack, nStackLongs)
 
   if bWiped
@@ -1321,12 +1391,99 @@ PRI memWatchScan(elapsedMs) | addr, blk, crc, offset, shown, pOld
           shown := 0
           repeat offset from 0 to MW_BLOCK - 1
             if BYTE[addr + offset] <> BYTE[pOld + offset]
-              debug("* MEM WATCH t=", udec_(elapsedMs), " ms ", uhex_long_(addr + offset), " ", uhex_byte_(BYTE[pOld + offset]), " -> ", uhex_byte_(BYTE[addr + offset]), " (block ", uhex_long_(addr), " report ", udec_(mwReports[blk]), ")")
+              mwLast[0] := elapsedMs
+              mwLast[1] := addr + offset
+              mwLast[2] := BYTE[pOld + offset]
+              mwLast[3] := BYTE[addr + offset]
+              mwLast[4] := addr
+              mwLast[5] := mwReports[blk]
+              obsBeat++
+              debug("* MEM WATCH t=", udec_(elapsedMs), " ms ", uhex_long_(addr + offset), " ", uhex_byte_(BYTE[pOld + offset]), " -> ", uhex_byte_(BYTE[addr + offset]), " (block ", uhex_long_(addr), " report ", udec_(mwReports[blk]), ") #", udec_(mwSerial++), " ", uhex_long_($5A5A_A5A5))
               if ++shown >= MW_DIFFS
                 quit
         bytemove(pOld, addr, MW_BLOCK)
         mwBlockCrc[blk] := crc
       blk++
+
+PRI witness() | lastBeat, movedMs, idx, busy, inLevel
+' Runs on COG_WITNESS. Watches cog 0's poll counter; when it has not moved for
+' WITNESS_FREEZE_MS while cog 0 is still running, records what an outside cog can see (see
+' the constants' header), stops cog 0 and sets witnessDone. It never calls debug(), and it
+' writes nothing outside its own DAT except the one COGSTOP of cog 0. It returns, ending
+' its own cog, when witnessArmed is cleared.
+'
+' @local lastBeat - obsBeat as last seen
+' @local movedMs - When obsBeat last moved
+' @local idx - Sample number
+' @local busy - P62's busy flag in this sample
+' @local inLevel - P62's level in this sample
+
+  lastBeat := obsBeat
+  movedMs := getms()
+  repeat
+    if witnessArmed == 0
+      return
+    waitms(1)
+    if obsBeat <> lastBeat
+      lastBeat := obsBeat
+      movedMs := getms()
+    elseif getms() - movedMs >= WITNESS_FREEZE_MS AND cogchk(0)
+      quit
+
+  witnessLock := lockchk(WITNESS_LOCK)
+  repeat idx from 0 to WITNESS_SAMPLES - 1
+    busy, inLevel := samplePin()
+    witnessBusy[idx] := busy
+    witnessIn[idx] := inLevel
+    waitms(WITNESS_SAMPLE_MS)
+  bytemove(@witnessDump, cog0Frame - WITNESS_FRAME_BACK, WITNESS_FRAME_BYTES)
+  bytemove(@witnessSave, SAVE_BUF, SAVE_BYTES)
+  bytemove(@witnessRegs, COG0_REGBUF, COG0_REG_BYTES)
+  witnessBeat := lastBeat
+  witnessFrozenMs := getms() - movedMs
+  cogstop(0)
+  witnessDone := 1
+
+PRI samplePin() : busy, inLevel | scratch
+' One reading of WITNESS_PIN: its smart-pin busy flag (RQPIN's C flag; the pin's result is
+' not acknowledged, so the reading does not disturb it) and its level (TESTP).
+'
+' @returns busy - 1 while the pin is still shifting a byte out, else 0
+' @returns inLevel - The pin's level, 0 or 1
+' @local scratch - RQPIN's result word, unused
+
+  org
+        rqpin   scratch, #WITNESS_PIN wc
+        wrc     busy
+        testp   #WITNESS_PIN wc
+        wrc     inLevel
+  end
+
+PRI reportWitness()
+' Run by the suite cog from startTest(). Once the witness has stopped cog 0, print what it
+' captured -- once -- then end the session; the suite is not run any further. Everything
+' printed here is read as follows:
+'   lock       LOCKCHK(15) at the freeze: captured=1 and owner=0 means cog 0 held the debugger's
+'              lock when it stopped moving; captured=0 means it did not
+'   mwLast     the six values of the MEM WATCH record cog 0 was building
+'   P62 busy   one reading per sample; all 1 = the debug TX pin never finished a byte
+'   P62 in     one reading per sample
+'   dumps      cog 0's stack (starting below its observer frame), the debugger's register save
+'              buffer, and cog 0's registers $000..$00F
+
+  if witnessDone == 0 OR witnessSaid <> 0 OR cogid() <> COG_SUITE
+    return
+  witnessSaid := 1
+  debug("* COG0 WITNESS: lock=", uhex_long_(witnessLock), " captured=", udec_((witnessLock >> 31) & 1), " owner=", udec_(witnessLock & $F), " beat=", udec_(witnessBeat), " frozen_ms=", udec_(witnessFrozenMs), " serial=", udec_(mwSerial), " frame=", uhex_long_(cog0Frame))
+  debug("* COG0 WITNESS: mwLast t=", udec_(mwLast[0]), " addr=", uhex_long_(mwLast[1]), " old=", uhex_byte_(mwLast[2]), " new=", uhex_byte_(mwLast[3]), " block=", uhex_long_(mwLast[4]), " report=", udec_(mwLast[5]))
+  debug("* COG0 WITNESS: P62 busy=", udec_long_array_(@witnessBusy, WITNESS_SAMPLES))
+  debug("* COG0 WITNESS: P62 in=  ", udec_long_array_(@witnessIn, WITNESS_SAMPLES))
+  dbgMemDump(@"COG0 WITNESS stack (from frame - 256)", @witnessDump, WITNESS_FRAME_BYTES)
+  dbgMemDump(@"COG0 WITNESS save buffer ($FEA00)", @witnessSave, SAVE_BYTES)
+  dbgMemDump(@"COG0 WITNESS cog 0 registers $000..$00F", @witnessRegs, COG0_REG_BYTES)
+  debug("END_SESSION")
+  repeat
+    waitms(1000)
 
 #endif
 
