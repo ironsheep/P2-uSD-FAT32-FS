@@ -81,8 +81,10 @@ usage() {
     echo "  4 - Usage error"
     echo ""
     echo "A hang is classified from the log and the verdict is printed and appended to the log:"
-    echo "  HANG SIGNATURE: A channel-dead | B suite-silent | C worker-wiped  <key=value ...>"
+    echo "  HANG SIGNATURE: A channel-dead | B suite-silent | C worker-wiped | D observer-frozen  <key=value ...>"
     echo "The observer on cog 0 names C itself and ends the run; its line is used as-is."
+    echo "D is named by the suite cog in a memory-watch build, when the witness cog found cog 0"
+    echo "frozen and stopped it; that line is used as-is too."
     echo "It only notes a possible B (\"SUITE STALL\"); B is decided here, at the timeout."
     exit 4
 }
@@ -642,7 +644,7 @@ END {
     if [[ -r "$LOG_FILE" ]]; then
         _hang=$(LC_ALL=C awk -v stale="$TICK_STALE_SECS" "$HANG_AWK" "$LOG_FILE" 2>/dev/null)
         case "$_hang" in
-            "OBSERVER "*) HANG_SIG="${_hang#OBSERVER }"; HANG_SRC="the observer on cog 0" ;;
+            "OBSERVER "*) HANG_SIG="${_hang#OBSERVER }"; HANG_SRC="the program itself (C: the observer on cog 0; D: the suite cog)" ;;
             "")           ;;
             *)            HANG_SIG="$_hang"; HANG_SRC="run_test.sh, from the log" ;;
         esac
@@ -656,7 +658,8 @@ END {
         echo ""
         echo -e "${RED}  HANG SIGNATURE: ${HANG_SIG}${NC}"
         echo -e "${RED}    named by ${HANG_SRC}. A = debug channel died (observer ticks stopped),${NC}"
-        echo -e "${RED}    B = suite silent while the observer ran, C = worker state wiped.${NC}"
+        echo -e "${RED}    B = suite silent while the observer ran, C = worker state wiped,${NC}"
+        echo -e "${RED}    D = the witness found the observer frozen and stopped it (memory-watch builds).${NC}"
         if [[ "$HANG_SRC" == run_test.sh* ]]; then
             echo "[SYSTEM] run_test.sh HANG SIGNATURE: ${HANG_SIG}" >> "$LOG_FILE"
         fi

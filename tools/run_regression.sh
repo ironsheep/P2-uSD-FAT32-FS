@@ -27,7 +27,8 @@
 # A suite that hangs is classified, not just timed out: run_test.sh (or the observer on
 # cog 0, for the two kinds it can see) writes one "HANG SIGNATURE:" line into the suite's
 # log -- A channel-dead, B suite-silent, C worker-wiped -- and this runner carries it into
-# the suite's reason and into a HANG SIGNATURES block at the end.
+# the suite's reason and into a HANG SIGNATURES block at the end. In a memory-watch build
+# the suite cog writes a fourth, D observer-frozen, when the witness cog found cog 0 frozen.
 #
 # SCORING: SILENCE IS NOT SUCCESS
 # -------------------------------
@@ -300,10 +301,11 @@ while [[ $# -gt 0 ]]; do
             echo "                     A layer run is a subset: it does not certify."
             echo ""
             echo "A suite that hangs is CLASSIFIED in its log and in the summary, on the line"
-            echo "\"HANG SIGNATURE: <A|B|C> ...\":"
-            echo "  A channel-dead  the observer's own ticks stopped too (debug channel died)"
-            echo "  B suite-silent  the suite cog stopped moving while the observer ticked"
-            echo "  C worker-wiped  the worker was seen running, then its state read never-ran"
+            echo "\"HANG SIGNATURE: <A|B|C|D> ...\":"
+            echo "  A channel-dead     the observer's own ticks stopped too (debug channel died)"
+            echo "  B suite-silent     the suite cog stopped moving while the observer ticked"
+            echo "  C worker-wiped     the worker was seen running, then its state read never-ran"
+            echo "  D observer-frozen  memory-watch builds: the witness found cog 0 frozen, stopped it"
             echo ""
             echo "The card is treated as SCRATCH on hardware runs: a clean FAT32 baseline is"
             echo "established before the first suite and the card is reformatted around the"
@@ -1994,7 +1996,7 @@ if [[ ${#FAILED_SUITES[@]} -gt 0 ]]; then
         done
     fi
     if [[ ${#HANG_LINES[@]} -gt 0 ]]; then
-        echo -e "  ${RED}HANG SIGNATURES (${#HANG_LINES[@]}) — A channel-dead, B suite-silent, C worker-wiped:${NC}"
+        echo -e "  ${RED}HANG SIGNATURES (${#HANG_LINES[@]}) — A channel-dead, B suite-silent, C worker-wiped, D observer-frozen:${NC}"
         for _h in "${HANG_LINES[@]}"; do
             echo -e "    ${RED}- ${_h}${NC}"
         done

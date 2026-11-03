@@ -104,12 +104,25 @@ CON
   ' method is a write by something that must not have written there. Blocks that hold
   ' variables, buffers and stacks change legitimately, so each block is reported at most
   ' MW_REPORTS times and MW_DIFFS bytes per report, which bounds the output.
+  '
+  ' *** COG 0 DOES NOT PRINT A RECORD WHEN IT FINDS IT. *** It queues it, and prints the queue
+  ' only while the suite cog is not printing: when the suite cog asks from startTest() and
+  ' waits for the answer, when the suite has been silent for STALL_MS, and once the suite has
+  ' finished. So the watch's records never compete with the suite cog for the debugger's
+  ' lock. (Cog 0's tick, baseline and stall lines are still printed when they fall due.) Each
+  ' print of the queue starts with a "MEM WATCH DRAIN BEGIN" line, and each record carries
+  ' the number of the test that was open when it was found. Building with
+  ' -D RT_MEM_WATCH_LIVE as well prints each record the moment it is found instead, while
+  ' the suite cog may also be printing.
   MW_BLOCK           = 512
   MW_COPY_BYTES      = 128 * 1024   ' larger than any suite's hub use below cog 0's stack
   MW_MAX_BLOCKS      = MW_COPY_BYTES / MW_BLOCK + 8
   MW_REPORTS         = 2
   MW_DIFFS           = 4
   MW_CRC_POLY        = $EDB8_8320
+  MW_QUEUE           = 1024          ' records held between two prints of the queue
+  MW_RECORD_LONGS    = 4             ' t, address, old | new << 8 | report << 16, test
+  MW_DRAIN_WAIT_MS   = 5_000         ' longer than the witness takes to catch a frozen cog 0
 
   ' *** THE COG-0 WITNESS (same build flag). *** A cog that is in no suite's DEBUG_COGS, so it
   ' takes no debug interrupt and never touches the debugger's LOCK[15]. Cog 0 counts its polls
@@ -223,6 +236,15 @@ DAT { memory watch -- written and read by cog 0 only }
   mwSkipHi          LONG    0                  ' First block after the skipped ones
   mwChanged         LONG    0                  ' Blocks reported at least once
 
+' The queue. Cog 0 alone writes the records and mwQueued and mwDropped; the suite cog writes
+' mwDrainReq, cog 0 answers by copying it into mwDrainAck once the queue is printed.
+  mwQueued          LONG    0                  ' Records waiting in mwQueue
+  mwDropped         LONG    0                  ' Records lost because the queue was full
+  mwDrainReq        LONG    0                  ' Raised by the suite cog to ask for a print
+  mwDrainAck        LONG    0                  ' Equal to mwDrainReq once cog 0 has printed
+  mwDrainSeen       LONG    0                  ' mwDrainReq as cog 0 read it before printing
+  mwQueue           LONG    0[MW_QUEUE * MW_RECORD_LONGS]
+
 ' The witness state lies here, between the CRC table and the copy, so the watch skips it too.
 ' Cog 0 writes obsBeat, mwSerial, mwLast and witnessArmed; the witness cog writes everything
 ' else in this group; the suite cog writes witnessSaid. Read the group as follows:
@@ -321,6 +343,11 @@ PUB startTest(pTestDescription)
     showSubTestResults()
     subTestPer := 1     ' reset AFTER the flush so the prior test scores with its own divisor
 
+#ifdef RT_MEM_WATCH
+#ifndef RT_MEM_WATCH_LIVE
+    awaitWatchDrain()
+#endif
+#endif
     numberTests++
     openTest := numberTests
     '  now show new test info
@@ -1252,6 +1279,16 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorker
     elapsed := getms() - started
 #ifdef RT_MEM_WATCH
     memWatchScan(elapsed)
+#ifndef RT_MEM_WATCH_LIVE
+    ' Printed only while the suite cog is not printing: it is waiting for this answer, or it
+    ' has been silent long enough to be named a stall.
+    mwDrainSeen := mwDrainReq
+    if mwDrainSeen <> mwDrainAck
+      memWatchDrain(@"test")
+      mwDrainAck := mwDrainSeen
+    elseif bStalled
+      memWatchDrain(@"stall")
+#endif
 #endif
     ' Progress: anything the suite cog scored, or any change to its stack, since last poll.
     crc := getcrc(@numberTests, MOVE_CRC_POLY, LEDGER_LONGS * 4)
@@ -1322,6 +1359,10 @@ PUB observeSuiteCog(suiteCog, pStack, nStackLongs, pDoneFlag, timeoutMs, pWorker
       recordFail()
 
 #ifdef RT_MEM_WATCH
+#ifndef RT_MEM_WATCH_LIVE
+  memWatchScan(elapsed)
+  memWatchDrain(@"final")
+#endif
   debug("* MEM WATCH END: ", udec_(mwChanged), " block(s) changed after the baseline")
 #endif
   reportStackVerdict(pWhen, pWorkerState, pStack, nStackLongs, bWiped)
@@ -1391,19 +1432,95 @@ PRI memWatchScan(elapsedMs) | addr, blk, crc, offset, shown, pOld
           shown := 0
           repeat offset from 0 to MW_BLOCK - 1
             if BYTE[addr + offset] <> BYTE[pOld + offset]
-              mwLast[0] := elapsedMs
-              mwLast[1] := addr + offset
-              mwLast[2] := BYTE[pOld + offset]
-              mwLast[3] := BYTE[addr + offset]
-              mwLast[4] := addr
-              mwLast[5] := mwReports[blk]
-              obsBeat++
-              debug("* MEM WATCH t=", udec_(elapsedMs), " ms ", uhex_long_(addr + offset), " ", uhex_byte_(BYTE[pOld + offset]), " -> ", uhex_byte_(BYTE[addr + offset]), " (block ", uhex_long_(addr), " report ", udec_(mwReports[blk]), ") #", udec_(mwSerial++), " ", uhex_long_($5A5A_A5A5))
+#ifdef RT_MEM_WATCH_LIVE
+              memWatchPrint(elapsedMs, addr + offset, BYTE[pOld + offset], BYTE[addr + offset], mwReports[blk], openTest)
+#else
+              memWatchQueue(elapsedMs, addr + offset, BYTE[pOld + offset], BYTE[addr + offset], mwReports[blk])
+#endif
               if ++shown >= MW_DIFFS
                 quit
         bytemove(pOld, addr, MW_BLOCK)
         mwBlockCrc[blk] := crc
       blk++
+
+PRI memWatchPrint(elapsedMs, addr, oldByte, newByte, report, testNum)
+' Print one MEM WATCH record. Runs on cog 0. The values go into mwLast first, so a witness
+' that finds cog 0 frozen inside this debug() can say what it was printing.
+'
+' @param elapsedMs - When the change was found, ms since the suite cog was launched
+' @param addr - The changed byte
+' @param oldByte - Its value in the copy
+' @param newByte - Its value now
+' @param report - How many times its block has now been reported
+' @param testNum - The test that was open when the change was found, 0 = before the first
+
+  mwLast[0] := elapsedMs
+  mwLast[1] := addr
+  mwLast[2] := oldByte
+  mwLast[3] := newByte
+  mwLast[4] := addr & !(MW_BLOCK - 1)
+  mwLast[5] := report
+  obsBeat++
+  debug("* MEM WATCH t=", udec_(elapsedMs), " ms ", uhex_long_(addr), " ", uhex_byte_(oldByte), " -> ", uhex_byte_(newByte), " (block ", uhex_long_(mwLast[4]), " report ", udec_(report), ") #", udec_(mwSerial++), " test ", udec_(testNum), " ", uhex_long_($5A5A_A5A5))
+
+#ifndef RT_MEM_WATCH_LIVE
+PRI memWatchQueue(elapsedMs, addr, oldByte, newByte, report) | pRec
+' Hold one record for the next memWatchDrain(). Runs on cog 0. A full queue counts the
+' record as dropped rather than overwriting one already held.
+'
+' @param elapsedMs, addr, oldByte, newByte, report - as for memWatchPrint()
+' @local pRec - The record's slot in mwQueue
+
+  if mwQueued >= MW_QUEUE
+    mwDropped++
+    return
+  pRec := @mwQueue + mwQueued * MW_RECORD_LONGS * 4
+  LONG[pRec][0] := elapsedMs
+  LONG[pRec][1] := addr
+  LONG[pRec][2] := oldByte | (newByte << 8) | (report << 16)
+  LONG[pRec][3] := openTest
+  mwQueued++
+
+PRI memWatchDrain(pWhy) | idx, pRec, packed
+' Print every queued record, oldest first, then empty the queue. Runs on cog 0, and only
+' while the suite cog is not printing (see the constants' header). A print that has records
+' starts with a "MEM WATCH DRAIN BEGIN" line naming why it runs, so a line cut short after it
+' is known to be part of a print of the queue.
+'
+' @param pWhy - "test" (the suite cog asked from startTest()), "stall" or "final"
+' @local idx - Record number
+' @local pRec - Its slot in mwQueue
+' @local packed - Its old byte, new byte and report count
+
+  if mwQueued > 0
+    debug("* MEM WATCH DRAIN BEGIN: ", zstr_(pWhy), " ", udec_(mwQueued), " record(s) open_test ", udec_(openTest))
+    repeat idx from 0 to mwQueued - 1
+      pRec := @mwQueue + idx * MW_RECORD_LONGS * 4
+      packed := LONG[pRec][2]
+      memWatchPrint(LONG[pRec][0], LONG[pRec][1], packed & $FF, (packed >> 8) & $FF, (packed >> 16) & $FF, LONG[pRec][3])
+  if mwDropped > 0
+    debug("* MEM WATCH DROPPED: ", udec_(mwDropped), " record(s), the queue was full")
+  mwQueued := 0
+  mwDropped := 0
+
+PRI awaitWatchDrain() | started
+' Run by the suite cog from startTest(), before it prints the new test's line: ask cog 0 to
+' print its queue and wait, printing nothing, until it answers. Only the suite cog asks, and
+' only while cog 0 is observing. A cog 0 that does not answer within MW_DRAIN_WAIT_MS is
+' named, and the suite goes on, so a frozen observer cannot hang the suite.
+'
+' @local started - When the request was raised
+
+  if cogid() <> COG_SUITE OR witnessArmed == 0
+    return
+  mwDrainReq++
+  started := getms()
+  repeat while mwDrainAck <> mwDrainReq
+    if getms() - started >= MW_DRAIN_WAIT_MS
+      if witnessDone == 0
+        debug("* MEM WATCH DRAIN: cog 0 did not answer in ", udec_(MW_DRAIN_WAIT_MS), " ms")
+      return
+#endif
 
 PRI witness() | lastBeat, movedMs, idx, busy, inLevel
 ' Runs on COG_WITNESS. Watches cog 0's poll counter; when it has not moved for
@@ -1461,7 +1578,8 @@ PRI samplePin() : busy, inLevel | scratch
 
 PRI reportWitness()
 ' Run by the suite cog from startTest(). Once the witness has stopped cog 0, print what it
-' captured -- once -- then end the session; the suite is not run any further. Everything
+' captured -- once -- then end the session; the suite is not run any further. The first line
+' is a "HANG SIGNATURE: D observer-frozen" line, so the sweep names the hang. Everything
 ' printed here is read as follows:
 '   lock       LOCKCHK(15) at the freeze: captured=1 and owner=0 means cog 0 held the debugger's
 '              lock when it stopped moving; captured=0 means it did not
@@ -1474,6 +1592,7 @@ PRI reportWitness()
   if witnessDone == 0 OR witnessSaid <> 0 OR cogid() <> COG_SUITE
     return
   witnessSaid := 1
+  debug("* HANG SIGNATURE: D observer-frozen last_test=", udec_(numberTests), " lock_owner=", udec_(witnessLock & $F), " frozen_ms=", udec_(witnessFrozenMs))
   debug("* COG0 WITNESS: lock=", uhex_long_(witnessLock), " captured=", udec_((witnessLock >> 31) & 1), " owner=", udec_(witnessLock & $F), " beat=", udec_(witnessBeat), " frozen_ms=", udec_(witnessFrozenMs), " serial=", udec_(mwSerial), " frame=", uhex_long_(cog0Frame))
   debug("* COG0 WITNESS: mwLast t=", udec_(mwLast[0]), " addr=", uhex_long_(mwLast[1]), " old=", uhex_byte_(mwLast[2]), " new=", uhex_byte_(mwLast[3]), " block=", uhex_long_(mwLast[4]), " report=", udec_(mwLast[5]))
   debug("* COG0 WITNESS: P62 busy=", udec_long_array_(@witnessBusy, WITNESS_SAMPLES))
@@ -1481,6 +1600,7 @@ PRI reportWitness()
   dbgMemDump(@"COG0 WITNESS stack (from frame - 256)", @witnessDump, WITNESS_FRAME_BYTES)
   dbgMemDump(@"COG0 WITNESS save buffer ($FEA00)", @witnessSave, SAVE_BYTES)
   dbgMemDump(@"COG0 WITNESS cog 0 registers $000..$00F", @witnessRegs, COG0_REG_BYTES)
+  debug(" ")    ' the host may stop capturing at END_SESSION; this keeps the dump's last line out of the way
   debug("END_SESSION")
   repeat
     waitms(1000)
